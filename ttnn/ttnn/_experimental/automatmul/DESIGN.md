@@ -284,8 +284,12 @@ Each bank (= channel = one GDDR6 controller) has 3 DRAM tiles, and each tile has
   - Measured limit: 46.9 B/clk = 63.3 GB/s per channel. Best aggregate 509.5 GB/s. [DM s10.6; CAT DRM-2]
 - **Request size:** 4 KB and up reach full rate; 2 KB = 0.99, 1 KB = 0.93 (with 4 readers). [DM s10.6; K/wstream.cpp line 94-98; R "Weight layout" line 101-114]
   - wstream still issues 16 KB pieces: "below 16 KB lose 10-25 %". (§5 C14 covers the conflict.)
-  - A DRAM-sharded weight with 1 KB rows is 1.4-2.4x slower.
+  - A DRAM-sharded weight with 1 KB rows is 1.4-2.4x slower. **ISR (2026-12-04): that was wstream's issue loop (6-7
+    divides per request, ~238 cycles), not the channel; with the division-free row loop 1-2 KB rows stream at
+    44.7-45.5 B/clk per bank with 4 readers (§2.24).** More than 4 readers per bank at <= 1.2 KB: ~32 cycles per
+    request at the door (§2.24 T_RESP_MIN).
 - **Channel occupancy per request:** REQ_A ~5 cycles (4-10) + bytes / 47 B/clk. [DM s2 run A, s10.6, s16.2; CB line 273-275]
+  ISR: weight reads use REQ_A_RD 0.5 (s10.6 endpoint-row readers); the 5 stays for writes (§2.24).
 - **Full-rate stream:** one channel needs 47.4 B/clk at 1.35 GHz, 74 % of a link. [EXP "The budget"; BV2]
   - Two full channels never fit on one link (94.8 > 63.75); measured 31-32 each.
   - One channel through one port needs f ≥ 1.004 GHz.
@@ -491,6 +495,8 @@ Dispatch rules:
 **Weight stream (wstream.cpp)**
 - **Reading:** each strip is read once, in K blocks into a ring, and unicast-forwarded to P−1 partners with credit flow control. With a K split, each band reads its own K part. [B docstring line 16-17; K/wstream.cpp line 4-12]
 - **Pieces of 16 KB;** up to 8 requests in flight; VC = bank & 3; stateful issue; row-strided source for dram_sharded / column split. [B program5 line 1048-1069; K/wstream.cpp line 94-98]
+  - ISR (2026-12-04): a row-strided strip with rows <= 16 KB and no slot padding issues its block's rows from running
+    offsets (`fast_rows`, 32 cycles per request); the generic piece loop costs ~238 cycles per piece (§2.24).
   - VC = bank & 3 is justified by DM s17.3 (§1.4). BSM (2026-11-26): it puts banks 0 and 4 (doors on row 11) on one VC; (bank & 3) ^ (bank >> 2)
     measured -4.7 % on the head, +1.1-1.5 % on k16k M=64 P1c1k2, neutral elsewhere (§4 BSM-3). Depth 8 has no recorded evidence (DESIGN_GAPS B1; Little's law: a reader at 4 per bank needs ~12 B/clk × ~1.75 k cycles loaded latency ≈ 21 KB in flight, and 8 blocks hold 32-128 KB, so depth does not bind).
   - **Stateful issue: kept (the only issue since 2026-11-25, S2; the plain-read alternative is in §3), measured neutral (K1, TTOP p02t03, 2026-11-24, traced, 2 reps).**
@@ -5023,6 +5029,108 @@ output shard's bytes off the room; test_io_sharded_large_shards).
 **Against tt-metal** (fp_model/nat/cmp, ABBA, P and 10-call, stamped AICLK; tt's best program config on the same I/O):
 SUPPORT_MATRIX.md "NAT: automatmul vs tt-metal" and NAT_HANDOVER §4.
 
+### 2.25 The in-place weight reader: issue cost, door per-response gap, own-piece waits (ISR, 2026-12-04)
+
+(Numbered 2.24 on tcheda/automatmul-isr; renumbered when merged next to NAT's §2.24. "§2.24" in ISR's own entries
+means this section.)
+
+The in-place DRAM-sharded / interleaved weight (`_sharded_strips`: 4 strips per bank, one request per strip row of
+1-5 tiles) lost to tt-metal's DRAM-sharded reader by up to 1.5x (CMP §4 loss A: l8_qkv 23.64 vs 15.66 us P). The
+measured bank stream fell with the request size (576 B 19 GB/s, 1-2 KB 37, 2.3 KB 52, >= 5 KB 60).
+
+- **Mechanism: the reader's issue loop, not the DRAM.** wstream's generic piece loop calls `piece_end` twice,
+  `src_off` and `l1_of` per request: 6-7 `divu` / `remu`, each 6-33 cycles on the BH baby RISC-V (ISA BabyRISCV README,
+  EX1). One request per strip row then costs its reader 175-262 cycles (in situ, pre-ISR kernel, p03t08: 235-247
+  cycles per row at 128-168 K rows, 175-181 at 576 B). Four readers per bank give the bank 4 x row bytes per ~238
+  cycles: 1-2 KB rows 37 GB/s, 2.3 KB 52, 2.9 KB 59, exactly the CMP curve. Evidence that it is the reader and not the
+  bank: kv512_bf4 P1c1k1 (2 readers per bank) 24.66 us vs P1c1k2 (4 readers, same requests) 13.38: doubling the
+  readers halved the time. MEAS_dm s10.6 had already measured 1-2 KB requests at 0.93-0.99 of the channel with 4
+  endpoint-row readers.
+- **Decision: a division-free row loop (wstream `fast_rows`).** For a row-strided strip (row_stride != 0) whose rows
+  fit one packet, whose ring is not slot-padded and whose block is whole rows (always: blk = kb rows), a block's
+  requests are issued from running source / L1 offsets. Disassembly (`fp_model/isr/ws_new.dis`, loop 0x6990-0x69c4):
+  14 instructions incl. the CMD_CTRL and per-trid outstanding polls, i.e. the poll floor C_ISS_FLOOR 32. The generic
+  loop is unchanged for contiguous strips (16 KB pieces: 69 B/clk at 238 cycles, never binding), slot-padded rings and
+  rows > 16 KB. Kernel-only A/B on the CMP harness (tmain host code, ABBA, P, p03t08, `fp_model/isr/out/a_*`):
+  l8_qkv 23.63 -> 15.16 us, ttt8_qkv 24.27 -> 15.25, q27_qkvg 30.04 -> 23.17, g31_qkv_sl 31.78 -> 29.48, kv512_bf4
+  13.38 -> 9.05 (P1c1k1 24.66 -> 9.83), q27_inproj 31.27 -> 29.34, g31_qkv_full 34.70 -> 33.63, l8_o 12.32 -> 11.83,
+  kv256_bf8 7.20 -> 6.58.
+- **Decision: price the issue loop (`C_ISS_ROW` 32, `C_ISS_PIECE` 238), not RD_REQ_CYC.** A reader's rate cap is
+  piece / (cycles of the loop it runs) x f. RD_REQ_CYC 50 ([M] MEAS_dm s2 run B, a lab kernel) is gone. C_ISS_PIECE is
+  the in-situ figure of the generic loop above (data-dependent divides; it binds only below ~16 KB pieces).
+- **Decision: weight-read channel occupancy REQ_A_RD 0.5 cycles per request.** MEAS_dm s10.6 (endpoint-row readers):
+  2-16 KB at 46.4-46.8 of 46.9 B/clk = 0.4-1.5 cycles per request; its 1 KB 43.5 was the lab kernel's own issue (91
+  cycles per request x 4 readers = 45 B/clk). In situ after the fix, 1-2 KB in-place rows stream at 44.7-45.5 B/clk per
+  bank (l8_qkv, ttt8_qkv, q27_qkvg; `fp_model/isr/hyp.py`). REQ_A_CYC 5 (s2 run A's placement-blind affine fit, link
+  sharing in its intercept) stays only for the output writes (`out_tail`).
+- **Decision: a door with more readers than response VC numbers holds each response at least `T_RESP_MIN` 32 cycles.**
+  Probes after the fix (p03t08, `fp_model/isr/out/b_new.*`, `hyp.py`): column splits of small rows are slow, and the
+  cost is per request at the bank, not per reader: 6-8 readers per bank at 1088-1152 B run 31.0-34.0 cycles per request
+  (l8_qkv c2 / c3 33.2, q27_qkvg c2 31.0, g31_qkv_sl c2 34.0) against 23-25 cycles of channel time; wider slices run at
+  the channel (q27_gateup c2 2304 / 2880 B 55.5 vs 55.3; l8_gateup c2 1728 / 2304 B 45.0 vs 43.0; q27_o c2 1152 / 1728 B
+  35.4 vs 34.4 priced). Priced as a stage after the channel's fetch: each response holds the door max(bytes / channel,
+  T_RESP_MIN) when the bank has more readers than _noc.N_VC_RESP (4) response VC numbers; with <= 4 readers (every cs = 1
+  decode layout) the channel binds (l8_qkv c1 1088 / 2176 B 35.9 vs 34.8 cycles; MEAS_dm s10.6 1 KB 23.5). [M]: the
+  value is these probes' (32 = the issue floor C_ISS_FLOOR by coincidence or not; the door's own mechanism is §4 ISR-2).
+  The additive form flits + PKT_GAP + L_INJ (16) fits <= 1152 B within 3 % but over-prices 1.7-2.9 KB slices by 4-12 %
+  and loses q27_gateup / l8_gateup's c2 picks: rejected. Off by +24 % on 12 readers of 576 B (q27_qkvg c3 25.8 vs 32:
+  c1 wins there anyway). Effect on picks: cs = 1 where splits make <= 1.2 KB requests (l8_qkv, q27_qkvg, g31_qkv_sl: c2 /
+  c3 measured 20.4-38.4 vs c1 15.2-29.5), splits of wide rows (q27_gateup c2 54.5 vs c1 58.3, l8_gateup c2 35.9 vs 36.5,
+  l8_o c2 11.3 vs 11.8, q27_lmh c2 / c3 98.6 / 95.8 vs c1 104.2).
+- **NoC1 weight readers keep REQ_A_CYC.** REQ_A_RD is a NoC0 endpoint-row measurement; priced on NoC1 too it made the
+  swap variant (weights on NoC1) of kv512_bf4 k2 the pick (8.14 priced) where it measures 10.89 vs 9.05 unswapped.
+- **Decision: a first response waits behind the other readers' own pieces.** `l_first` priced the door wait as (k - 1)
+  16 KB packets; a row-strided reader's queued request is its strip row. Now the sum of the other readers' pieces.
+- **Result (CMP protocol, ABBA, P / 10-call, stamped AICLK; amm = this tree, tt = main 21a3626 + #67360 re-timing
+  CMP's winners; `qwen38-mm-bw/fp_model/ISR_HANDOVER.md` §3).** QB2 (p04t01 die 0) L1-sharded decode, in place / tt best
+  same I/O: geomean 0.918 P / 0.908 10-call (CMP: 1.011 / 1.000), 16 / 2 / 2 (P); losses g31_qkv_sl 1.145 and l8_lmh 1.034
+  (ISR-1). L1-interleaved decode 0.813, prefill 0.854, no loss. Galaxy (d05u08 chip 0): Llama-70B decode 5 / 5 (l70_qkv
+  1.078 -> 0.810), qwen36 TP8 3 / 3, glx_l8_qkv 1.516 -> 0.970; losses g31_qkv_sl 1.056, l8_lmh 1.030 (ISR-1) and two
+  column-split picks the QB2 dies run fast and this die slow: q27_gateup c2 65.1 vs c1 58.3 (QB2 54.5 vs 60.5), l8_down
+  c2 43.6 vs c1 33.8 (QB2 34.5 vs 33.6). Profile (`fp_model/isr/out/prof_gx.jsonl.z`): bank 0's six row-11 readers end
+  11-12 us after every other bank's: ISR-1 again, made worse by the split's deeper door-4 backlog (§4 ISR-1).
+- **ISR-1 decision (2026-12-04, second round): the request VC map is chosen per program (`door_vcs`).** wstream's
+  static request VC was bank & 3, so banks 0 and 4 (doors (0,11) and (9,11)) shared VC 0 on row 11. With datelines
+  (`_noc.req_dateline`) bank 4's requests enter door 0's router on the link and dateline bit that bank 0's own requests
+  arrive on, and queue behind door 0's backlog (`_noc.req_crossings`); in column splits the off-row readers' requests
+  run down the door columns and cross more doors. Now program5, the L1S gather and C++ `bands_program` set each bank's
+  VC from `noc::assign_vcs` over the program's own (reader, bank) request routes (the exact 4-colouring with the fewest
+  crossings on a shared VC; zero for every c1 / c2 / k2 layout checked, one for c3). The price has no head-of-line term
+  then (none is left to price); REQ_HOL stays off.
+  - Evidence (forced plans, P, same die, `fp_model/isr/out/kvd_*`, kernel-only maps `kv_*`): door_vcs vs bank & 3 on
+    QB2 p04t01 / Galaxy d05u08: g31_qkv_sl c1 31.91 -> 27.41 / 29.42 -> 27.39; q27_gateup c1 60.40 -> 57.16 / 58.44 ->
+    57.54, c2 54.55 -> 54.61 / 65.11 -> 54.57; l8_down c2 34.51 -> 32.79 / 43.61 -> 32.73; l8_lmh c2 297.9 -> 289.7 /
+    298.7 -> 291.6, c3 303.3 -> 293.2 / 302.8 -> 289.8. Other single-bank VC changes (bank 1, 5, 6 alone) change nothing
+    (+-0.2 %); only separating banks 0 and 4 matters (bank 4 alone to VC 2: same gains and costs as any full map).
+  - Cost, measured, mechanism open (§4 ISR-5): the decoupled bank 0 / 4 pair costs +0.2-0.6 us (+1.0-3.1 %) on the c1 /
+    c2 plans whose coupling was benign (g31_qkv_full 33.72 -> 34.19, l8_gateup c1 36.58 -> 37.18, l8_o c1 11.87 ->
+    12.11, q27_o, q27_inproj +1.0 %); P and the 10-call metric agree, the device profiler does not reproduce it (with
+    zones on, door_vcs is the faster one).
+  - The die dependence (CMP / ISR item 2): the harvest moves the row-11 readers (p04t01 dev 0: ENABLED_TENSIX_COL 0x1FF7,
+    bank 0 readers at physical x 1-4, bank 4 at 11-14; p03t08 0x2FDF and d05u08 0x3FFE: 2-5 and 10-13), which changes how
+    deep the coupled backlog gets: g31_qkv_sl c1 31.9 on p04t01, 29.4 on the other two. Decoupled, it is 27.3-27.4 on all
+    three. AICLK (1.35 GHz under load, stamped) and GDDR speed (16000, tt-smi) are equal on the three dies. The coupling
+    test reads only rows and door columns, so the price needs no per-die harvest input once the map is coupling-free.
+- **Result, round 2 (merged with GRD, door_vcs; full CMP set, same protocol; b87056f re-run amm-only on the same
+  dies; `qwen38-mm-bw/fp_model/ISR_HANDOVER.md` round 2).** QB2 p04t01 L1-sharded decode in place / tt best same I/O
+  0.915 P / 0.906 10-call, 14 / 4 / 2 (P), 17 / 3 / 0 (10-call); Galaxy d05u08 0.875 / 0.867, 24 / 0 / 1 (P); every
+  Llama-70B / qwen36 TP8 / prefill case a win or tie. Left: g31_qkv_full 1.012 P on both (tie in 10-call; ISR-5),
+  l8_o 1.011 P on QB2 (ISR-5), q27_lmh vs b87056f +2.1 % QB2 / +0.7 % Galaxy (ISR-5 on its c2 pick), q27_gateup_p4k
+  vs b87056f +3.5 % (2D prefill, identical code: power-loop bimodality), l70_wo_p1k 10-call 1.036 (CMP F).
+  Validation: parity GREEN (cost 25662, call 540 / 350 / 24 both grids); QB2 suite 973 passed / 5 skipped, ccl 49 / 49,
+  trace 54 / 54; Galaxy 973 / 5 skipped, glxmesh 142 / 142 per case; kargs 7 / 7.
+- **Validation.** Parity (05f6f30964b): cost replay 25662 / 25662 bit-exact, call path 540 / 350 / 24 on the QB2 and
+  Galaxy grids. QB2 suite (p04t01): 951 passed / 5 skipped, ccl 49 / 49, traced C++ vs Python 54 / 54 equal. Galaxy
+  (d05u08 chip 0): 951 / 5 skipped, glxmesh 142 / 142 one process per case.
+- **Rejected (measured, not landed): the request VC map and a shallower ring for the in-place stream.** g31_qkv_sl
+  P1c1k1 loses to tt (29.40 vs 27.86 us): bank 0's readers (door (0,11)) end 3-4 us after the other banks' (profile
+  `fp_model/isr/out/prof_p.jsonl.z`); their row-11 requests pass door 4's router on the same VC (bank & 3 = 0), the
+  coupled backlog of BSM2-1 / BSM-3. Each fix wins g31_qkv_sl and loses elsewhere (kernel A/B, p03t08,
+  `fp_model/isr/out/{d,v,v4}_*`): VC (bank & 3) ^ (bank >> 2) 27.30 us, but g31_qkv_full 33.64 -> 34.17, l8_gateup c1
+  36.41 -> 37.11, l8_o c1 11.82 -> 12.12; bank 4 alone on VC 1: 27.29, but q27_gateup c2 54.53 -> 57.64, q27_lmh c3
+  95.83 -> 99.21; 2 or 4 blocks in flight: 27.32 / 27.18, but l8_o c1 +2 %, q27_lmh c3 +2-4 %. Choosing per plan needs
+  the request head-of-line priced (§4 BSM-3, BSM2-1, ISR-1).
+
 ## 3. Rejected or removed: do not retry
 
 Each row gives the measured reason. "Off" means the code is still in the tree behind a switch.
@@ -5931,6 +6039,30 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   FABRIC_1D_RING falls back per topology_mapper and the op runs whatever `_ccl.topology` reports (a line runs the line
   schedules, validated here under FABRIC_1D).
 
+- **ISR-1 (resolved by the per-program VC map, §2.24 "ISR-1 decision"; the text below is the first round's state)**
+  **bank 0 / bank 4 request coupling on row 11 (BSM-3, BSM2-1).** With
+  the issue loop fixed (§2.24) the bank queues are deep and g31_qkv_sl P1c1k1 runs bank 0 (door (0,11)) 3-4 us behind the
+  other banks (its readers' requests pass door 4's router on VC 0). Measured fixes (kernel A/B, p03t08): VC (bank & 3) ^
+  (bank >> 2) 29.40 -> 27.30 us, bank 4 alone on VC 1 27.29, 2-4 blocks in flight 27.18-27.32; each costs 0.5-6 % on
+  other cases (g31_qkv_full, l8_gateup, l8_o, q27_lmh, q27_gateup). The same coupling is CMP's loss D on the heads
+  (l8_lmh; BSM: VC map -4.7 % on the head), and on the Galaxy die d05u08 it turns two column-split picks into losses
+  (q27_gateup c2 65.1 us vs c1 58.3 vs tt 57.6; l8_down c2 43.6 vs c1 33.8 vs tt 33.7: bank 0's row-11 readers end 11-12
+  us late) that the QB2 dies run fast (q27_gateup c2 54.5 vs c1 60.5). The loss is die-dependent: g31_qkv_sl P1c1k1 with the new kernel 29.4 us on p03t08 and on Galaxy
+  d05u08 chip 0, 31.9 on p04t01 (old kernel 31.8-31.9 on p03t08 / p04t03). Price `req_hol` with the request tree's shares, then choose the VC map / depth per plan.
+- **ISR-2: the door's per-response floor (T_RESP_MIN 32).** Measured only at 1.35 GHz; whether it is AICLK cycles (an
+  NIU) or DRAM-side ns decides its Galaxy (0.8 GHz) value. It over-prices 12 readers of 576 B (q27_qkvg c3 25.8 vs 32
+  cycles). Probe: 1 bank, 4 / 6 / 8 / 12 endpoint-row and off-row readers, 576-2304 B, at 2 clocks.
+- **ISR-3: short-K tail (CMP loss C).** l8_o P1c1k1 11.83 measured vs 10.60 priced, c2 11.28 vs 10.41: the model
+  under-prices both, c1 by 1.2 us (q27_o c1 12.38 vs 10.79). Profile (`fp_model/isr/out/prof_p*`): the c1 output
+  writes end 1.6 us after the weight stream (c2 1.0). The price now picks c2 for l8_o / ttt8_wo (wins); the c1 tail term
+  is open.
+- **ISR-5: the cost of decoupling a benign pair.** door_vcs costs +0.2-0.6 us on c1 / c2 plans where bank 0 / 4's
+  shared VC did no harm (g31_qkv_full, l8_gateup, l8_o, q27_o, q27_inproj; §2.24). The profiler cannot see it (zones
+  invert it). Hypothesis: with the pair coupled, bank 4's farthest readers finish 4-6 us early and their output writes
+  leave before the last blocks, shortening the final write burst. Pricing it needs the output tail per member.
+- **ISR-4: the swap variant with small strided pieces.** kv512_bf4 k2 swap (weights on NoC1) measures 10.89 vs 9.05
+  unswapped and the model priced it 8.14 with REQ_A_RD on NoC1; NoC1 reads keep REQ_A_CYC 5 (no NoC1 measurement).
+
 ## 5. Contradictions between sources (latest state)
 
 | # | Topic | Conflict | Latest / resolution |
@@ -5948,7 +6080,7 @@ Each gap gives the suspected mechanism and the probe that would settle it.
 | C11 | "No fitted factors" | R line 122; CB docstring | T_START 0.2 us back-solved from the decode intercept (CB line 252-253); MC_RECV_SLOW 1.2, MC_CONFLICT_K 1.04, MC_RR_SPLIT_K 1.17, MC_RESP_Q / PG remain. Listed in DESIGN_GAPS |
 | C12 | First K block | LG #1 fix "smaller first K block" | Priced at −8 / −17 us only (CR "Not worth doing" 7). Pursue the output-tail overlap instead |
 | C13 | Unpack rate | CAT CMP-4 / CMP-7 64 B/c | 128 B/c bf16 / bf8 (CP s7, DM s10.7) |
-| C14 | DRAM request size | CAT DRM-5: 4 KB = 0.75 of 16 KB; K/wstream.cpp line 94-98 "< 16 KB loses 10-25 %" | DM s10.6: 4 KB = 1.0, 2 KB 0.99, 1 KB 0.93. The wstream comment rests on the older data; 16 KB pieces remain harmless |
+| C14 | DRAM request size | CAT DRM-5: 4 KB = 0.75 of 16 KB; K/wstream.cpp line 94-98 "< 16 KB loses 10-25 %"; CMP §4 A: in-place 1-2 KB rows 37 GB/s | DM s10.6: 4 KB = 1.0, 2 KB 0.99, 1 KB 0.93. The wstream comment rests on the older data; 16 KB pieces remain harmless. ISR: CMP's curve was wstream's ~238-cycle issue per row request, not the request size; division-free, 1-2 KB rows run at 0.95-0.97 of the channel (§2.24) |
 | C15 | Read queue | CP s6 "stalls once the request queue is full"; release Q_RD 16 | No reader queue below ~48; stalls are path saturation (DM s10A). NIU has per-trid counters, 255 ids (W8) |
 | C16 | Write cap | 236 (DM s1) vs 260 (LG floor) | DM s13: 205-260 B/clk whatever the NoC, DRAM-side ~30 B/clk per channel. WR1's −25 % is the read/write NoC0 arbitration (§1.3), not a cap change |
 | C17 | in0 landing slowdown | 22 / page (W4d, W7) → MC_RESP_Q 32 + 52 (W7b) | W8: no threshold, ~30 / page; W11: per-bank queue (G1). Code keeps 32 / 52 pending G1 |

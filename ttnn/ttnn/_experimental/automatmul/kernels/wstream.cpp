@@ -144,6 +144,16 @@ void kernel_main() {
     auto l1_of = [&](uint32_t p) -> uint32_t {
         return padded ? ring + ((p / blk_bytes) % slots) * slot_bytes + p % blk_bytes : ring + p % lap;
     };
+    // ISR (2026-12-04): row-strided fast path (an in-place DRAM-sharded / interleaved weight, a column-split slice).
+    // A block is kb whole rows (blk_bytes = kb * row_bytes) and never crosses a ring lap, so its requests are the
+    // rows at src_blk + r * row_stride -> l1_blk + r * row_bytes, kept as running offsets: no division in the issue
+    // loop. The generic path below spends 6-7 divu / remu per piece (piece_end twice, src_off, l1_of; 6-33 cycles each
+    // on the BH baby RISC-V, ISA BabyRISCV README "EX1"), which made a 1-5 tile row request cost its reader ~175-240
+    // cycles: with 4 readers per bank the bank ran at 4 x row bytes per ~238 cycles (DESIGN 2.3 "ISR").
+    const bool fast_rows = row_stride != 0 && !padded && row_bytes <= 16384 && blk_bytes % row_bytes == 0;
+    const uint32_t kb_rows = fast_rows ? blk_bytes / row_bytes : 0;
+    const uint32_t blk_src_step = kb_rows * row_stride;
+    uint32_t src_blk = 0, slot_i = 0;  // fast path: source offset and ring slot of block `issued`
     while (done < nb) {
         // issue reads while ring slots are free (never block here: a completed block may be waiting to go out)
         if (npart && !resident) {
@@ -152,7 +162,34 @@ void kernel_main() {
             // 13.2 us for 9.9 us of DRAM)
             noc_async_writes_flushed();
         }
-        while (issued < nb && issued - done < inflight) {
+        while (fast_rows && issued < nb && issued - done < inflight) {
+            // block `issued` = rows [issued * kb_rows, +kb_rows): ring room iff its slot is free (issued < pushed +
+            // slots; a resident strip never reuses a slot) and the CB can reserve up to it (the generic path's test)
+            if (!resident &&
+                (issued - pushed >= slots || !cb_pages_reservable_at_back(cb_in1, (issued - pushed + 1) * slot))) {
+                break;
+            }
+            if constexpr (!skip_read) {
+                const uint32_t trid = (issued % 15) + 1;
+                noc_async_read_set_trid(trid);
+                if (cur_pkt != row_bytes) {
+                    cur_pkt = row_bytes;
+                    noc_async_read_one_packet_set_state<true>(src, cur_pkt, vc);
+                    noc_async_read_set_trid(trid);
+                }
+                uint32_t s = src_blk, d = ring + slot_i * blk_bytes;
+                for (uint32_t r = 0; r < kb_rows; ++r) {
+                    noc_async_read_one_packet_with_state_with_trid(static_cast<uint32_t>(src), s, d, trid);
+                    s += row_stride;
+                    d += row_bytes;
+                }
+            }
+            src_blk += blk_src_step;
+            slot_i = slot_i + 1 == slots ? 0 : slot_i + 1;
+            rd += blk_bytes;
+            ++issued;
+        }
+        while (!fast_rows && issued < nb && issued - done < inflight) {
             const uint32_t bend = (issued + 1) * blk_bytes;
             uint32_t e = rd;  // end of the last piece starting in block `issued`
             bool ok = true;

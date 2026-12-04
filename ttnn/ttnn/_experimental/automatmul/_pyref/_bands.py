@@ -1151,12 +1151,17 @@ class AutoMatmulWeight:
         waddr = self.W.buffer_address()
         member_of = {}
         slots = []  # (kernel index, x, y, arg index, 'a' | 'o'): tensor addresses, patched on program reuse
+        # ISR (2026-12-04): the weight readers' static request VC per bank from the program's own request routes
+        # (_cost_bands.door_vcs: no bank's requests queue behind another door's backlog on a shared VC; DESIGN 2.24)
+        vcs = _cost_bands.door_vcs(self, [(rd, g["strip"].bank) for g in lay["groups"]
+                                          for _bi, rd, _p in wstream_readers(g, ks)],
+                                   1 if noc_w == ttnn.NOC.NOC_1 else 0)
         for g in lay["groups"]:
             st = g["strip"]
             rows = [st.w * self.tb, st.row_stride] if st.row_stride else [0, 0]
             wb = kb * st.w * self.tb
             Gw = chunk_blocks(NB, Dw[st.w], wb, 49152)
-            vc = st.bank & 3
+            vc = vcs[st.bank]
             # K split: every band's core reads its own K part of the strip (rows [g Kt/ks, (g+1) Kt/ks)); M bands:
             # one core per group reads the whole strip and forwards it to its partners
             for bi, rd, partners in wstream_readers(g, ks):
