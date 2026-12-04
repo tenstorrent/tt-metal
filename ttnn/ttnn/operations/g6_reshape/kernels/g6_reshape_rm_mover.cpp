@@ -65,10 +65,20 @@ void kernel_main() {
     constexpr bool kBankSplit = get_compile_time_arg_val(19) != 0;
     constexpr uint32_t kMoverIdx = get_compile_time_arg_val(20);
     constexpr uint32_t kMovers = get_compile_time_arg_val(21);
-    constexpr auto in_args = TensorAccessorArgs<22>();
+    // Refinement 6: L1 interleaved tensors (kAlign is then the L1 alignment): the bank groups are L1 banks.
+    constexpr bool kL1Banks = get_compile_time_arg_val(22) != 0;
+    // Refinement 6 page runs (rm_page_runs): both row sizes are multiples of kAlign, so every output page is
+    // kAlign-aligned byte runs of the input stream. An atom is one whole output page: the block's stream range is
+    // read straight into staging (one read per input row, landing at its stream offset) and every output page is
+    // written straight from staging. No image, no permute, no CPU copy.
+    constexpr bool kPageRuns = get_compile_time_arg_val(23) != 0;
+    constexpr auto in_args = TensorAccessorArgs<24>();
     constexpr auto out_args = TensorAccessorArgs<in_args.next_compile_time_args_offset()>();
 
-    constexpr uint32_t kNumBanks = NUM_DRAM_BANKS;
+    constexpr uint32_t kNumBanks = kL1Banks ? NUM_L1_BANKS : NUM_DRAM_BANKS;
+    // Group write addresses precomputed in the read shadow (DRAM: NB entries); L1 banks are many, so their
+    // addresses are computed at the write instead of in a bank-sized stack array.
+    constexpr uint32_t kGroupSlots = kL1Banks ? 1 : kNumBanks;
     constexpr uint32_t kAtomElems = kAlign / kElem;
     constexpr uint32_t kInPageBytes = kWIn * kElem;
     constexpr uint32_t kOutPageBytes = kWOut * kElem;
@@ -77,7 +87,7 @@ void kernel_main() {
     static_assert(kElem == 2 || kElem == 4, "rm_row_gather moves 2- or 4-byte elements");
     static_assert(!kSharedRead || (kLinearFold && kStageDepth == 1), "the shared read stages one linear-fold block");
     static_assert(
-        !kBankSplit || (kSharedRead && kAtomsPerPage == 1 && NUM_DRAM_BANKS % kMovers == 0),
+        !kBankSplit || (kSharedRead && kAtomsPerPage == 1 && kNumBanks % kMovers == 0),
         "the bank split needs the shared read, whole-page atoms and NB a multiple of the mover count");
     // Shared-read roles (RT arg 4).
     constexpr uint32_t kWaiter = 0;      // waits for the partner's reads
@@ -97,6 +107,62 @@ void kernel_main() {
     // Interleaved accessors align the page size to the DRAM alignment themselves (the slot pitch).
     const auto in = TensorAccessor(in_args, in_addr, kInPageBytes);
     const auto out = TensorAccessor(out_args, out_addr, kOutPageBytes);
+
+    // No device-profiler zones on this path: on tiny tensors their markers measured ~100 ns of a ~700 ns program.
+    if constexpr (kPageRuns) {
+        static_assert(
+            !kPageRuns || (kInPageBytes % kAlign == 0 && kOutPageBytes % kAlign == 0), "page runs need aligned rows");
+        static_assert(!kPageRuns || (!kSharedRead && kLinearFold), "page runs: one mover, one stream range per block");
+        // kAlign bytes of CB slack: the slots start aligned, so every run lands at its source's phase.
+        const uint32_t stage_cb_base = (get_write_ptr(cb_stage) + kAlign - 1) & ~(kAlign - 1);
+        uint32_t stage_slot = 0;
+        const uint32_t page_end = atom_begin + atom_count;
+        for (uint32_t p0 = atom_begin; p0 < page_end; p0 += kBlockAtoms) {
+            const uint32_t n = min_u32(kBlockAtoms, page_end - p0);
+            const uint32_t base = stage_cb_base + stage_slot * kStageSlotBytes;
+            {
+                if (p0 != atom_begin) {
+                    // An earlier block's writes may still source this staging slot.
+                    noc_async_writes_flushed(noc);
+                }
+                uint32_t pos = p0 * kOutPageBytes;  // stream byte offset
+                const uint32_t end = pos + n * kOutPageBytes;
+                uint32_t row = pos / kInPageBytes;
+                uint32_t off = pos - row * kInPageBytes;
+                uint32_t dst = base;
+                while (pos < end) {
+                    const uint32_t len = min_u32(end - pos, kInPageBytes - off);
+                    if constexpr (kInPageBytes <= NOC_MAX_BURST_SIZE) {
+                        noc_async_read_one_packet(in.get_noc_addr(row, off, noc), dst, len, noc);
+                    } else {
+                        noc_async_read(in.get_noc_addr(row, off, noc), dst, len, noc);
+                    }
+                    dst += len;
+                    pos += len;
+                    off = 0;
+                    ++row;
+                }
+            }
+            {
+                noc_async_read_barrier(noc);
+            }
+            {
+                for (uint32_t j = 0; j < n; ++j) {
+                    if constexpr (kOutPageBytes <= NOC_MAX_BURST_SIZE) {
+                        noc_async_write_one_packet(
+                            base + j * kOutPageBytes, out.get_noc_addr(p0 + j, 0, noc), kOutPageBytes, noc);
+                    } else {
+                        noc_async_write(base + j * kOutPageBytes, out.get_noc_addr(p0 + j, 0, noc), kOutPageBytes, noc);
+                    }
+                }
+            }
+            stage_slot = stage_slot + 1 == kStageDepth ? 0 : stage_slot + 1;
+        }
+        {
+            noc_async_write_barrier(noc);
+        }
+        return;
+    }
 
     // The CBs carry kAlign bytes of slack so the slots start DRAM-aligned whatever the CB base.
     const uint32_t stage_cb_base = (get_write_ptr(cb_stage) + kAlign - 1) & ~(kAlign - 1);
@@ -231,9 +297,14 @@ void kernel_main() {
             // In the read latency's shadow: every group's output NoC address (group g starts at page span_page + g,
             // chunk blk_chunk for group 0), so the store below only issues.
             const uint32_t num_groups = min_u32(kNumBanks, num_pages);
-            uint64_t group_dst[kNumBanks];
-            for (uint32_t g = kGroup0; g < num_groups; g += kGroupStep) {
-                group_dst[g] = out.get_noc_addr(span_page + g, (g == 0 ? blk_chunk : 0) * kAlign, noc);
+            uint64_t group_dst[kGroupSlots];
+            auto group_addr = [&](uint32_t g) -> uint64_t {
+                return out.get_noc_addr(span_page + g, (g == 0 ? blk_chunk : 0) * kAlign, noc);
+            };
+            if constexpr (!kL1Banks) {
+                for (uint32_t g = kGroup0; g < num_groups; g += kGroupStep) {
+                    group_dst[g] = group_addr(g);
+                }
             }
 
             {
@@ -313,7 +384,13 @@ void kernel_main() {
                         }
                     }
                     g6_reshape::fence_image(last_byte);
-                    noc_async_write(group_img, group_dst[g], img - group_img, noc);
+                    uint64_t dst;
+                    if constexpr (kL1Banks) {
+                        dst = group_addr(g);
+                    } else {
+                        dst = group_dst[g];
+                    }
+                    noc_async_write(group_img, dst, img - group_img, noc);
                 }
                 ASSERT(img - image_base == n_atoms * kAlign);
                 ASSERT(img - image_base <= kImageSlotBytes);

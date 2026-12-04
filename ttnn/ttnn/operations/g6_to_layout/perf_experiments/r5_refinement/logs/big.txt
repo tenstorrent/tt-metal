@@ -1,0 +1,15 @@
+== c1981
+block0: median=736694 all=[736958, 736430] cores=110
+block1: median=760632 all=[760114, 761150] cores=110
+== c1987
+block0: median=369086 all=[368597, 369574] cores=110
+block1: median=365244 all=[365126, 365362] cores=110
+== c2020
+block0: median=187686 all=[187485, 187886] cores=110
+block1: median=183418 all=[183035, 183800] cores=110
+== c283
+block0: median=300780 all=[302187, 299374] cores=110
+block1: median=302017 all=[301444, 302590] cores=110
+== c305
+block0: median=1193840 all=[1191486, 1196194] cores=110
+block1: median=1192974 all=[1190768, 1195179] cores=110

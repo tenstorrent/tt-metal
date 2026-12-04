@@ -1,0 +1,8336 @@
+[
+ {
+  "input": {
+   "shape": [
+    32,
+    64
+   ],
+   "padded": [
+    32,
+    64
+   ],
+   "dtype": "BFLOAT16",
+   "layout": "ROW_MAJOR",
+   "storage": "HOST",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": null,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "DRAM"
+   }
+  },
+  "args": [
+   [
+    64,
+    32
+   ]
+  ],
+  "kwargs": {},
+  "refusal_r19": "TypeError: ",
+  "test": "test_reshape[w=64-h=32]",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    1,
+    5,
+    16,
+    128
+   ],
+   "padded": [
+    1,
+    5,
+    32,
+    128
+   ],
+   "dtype": "FLOAT32",
+   "layout": "TILE",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 20,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "DRAM"
+   }
+  },
+  "args": [
+   [
+    1,
+    5,
+    8,
+    2,
+    128
+   ]
+  ],
+  "kwargs": {},
+  "refusal_r19": "ValueError: g6_reshape: output rank must be 1..4, got 5",
+  "test": "test_reshape_4d_5d_layout",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    1,
+    1,
+    1024,
+    1
+   ],
+   "padded": [
+    1,
+    1,
+    1024,
+    32
+   ],
+   "dtype": "BFLOAT16",
+   "layout": "TILE",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 32,
+   "mc": {
+    "layout": "BLOCK_SHARDED",
+    "buffer": "L1",
+    "shard": {
+     "grid": [
+      [
+       [
+        0,
+        0
+       ],
+       [
+        0,
+        7
+       ]
+      ]
+     ],
+     "shape": [
+      1024,
+      32
+     ],
+     "orientation": "ROW_MAJOR"
+    }
+   }
+  },
+  "args": [
+   [
+    1,
+    1024
+   ]
+  ],
+  "kwargs": {
+   "memory_config": {
+    "MemoryConfig": {
+     "layout": "BLOCK_SHARDED",
+     "buffer": "L1",
+     "shard": {
+      "grid": [
+       [
+        [
+         0,
+         0
+        ],
+        [
+         7,
+         0
+        ]
+       ]
+      ],
+      "shape": [
+       32,
+       1024
+      ],
+      "orientation": "ROW_MAJOR"
+     }
+    }
+   }
+  },
+  "refusal_r19": "ValueError: g6_reshape: memory_config MemoryConfig(memory_layout=TensorMemoryLayout::BLOCK_SHARDED,buffer_type=BufferType::L1,shard_spec=ShardSpec{grid=[{\"start",
+  "test": "test_reshape_block_shard[input_shape=[1, 1, 1024, 1]-input_shard_shape=[1, 1, 1024, 32]-input_core_grid=ttnn.CoreGrid(x=",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    1,
+    1024,
+    1
+   ],
+   "padded": [
+    1,
+    1024,
+    32
+   ],
+   "dtype": "BFLOAT16",
+   "layout": "TILE",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 32,
+   "mc": {
+    "layout": "BLOCK_SHARDED",
+    "buffer": "L1",
+    "shard": {
+     "grid": [
+      [
+       [
+        0,
+        0
+       ],
+       [
+        0,
+        7
+       ]
+      ]
+     ],
+     "shape": [
+      1024,
+      32
+     ],
+     "orientation": "ROW_MAJOR"
+    }
+   }
+  },
+  "args": [
+   [
+    1,
+    1024
+   ]
+  ],
+  "kwargs": {
+   "memory_config": {
+    "MemoryConfig": {
+     "layout": "BLOCK_SHARDED",
+     "buffer": "L1",
+     "shard": {
+      "grid": [
+       [
+        [
+         0,
+         0
+        ],
+        [
+         7,
+         0
+        ]
+       ]
+      ],
+      "shape": [
+       32,
+       1024
+      ],
+      "orientation": "ROW_MAJOR"
+     }
+    }
+   }
+  },
+  "refusal_r19": "ValueError: g6_reshape: memory_config MemoryConfig(memory_layout=TensorMemoryLayout::BLOCK_SHARDED,buffer_type=BufferType::L1,shard_spec=ShardSpec{grid=[{\"start",
+  "test": "test_reshape_block_shard[input_shape=[1, 1024, 1]-input_shard_shape=[1, 1024, 32]-input_core_grid=ttnn.CoreGrid(x=1, y=8",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    1,
+    128,
+    64
+   ],
+   "padded": [
+    1,
+    128,
+    64
+   ],
+   "dtype": "BFLOAT16",
+   "layout": "TILE",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 8,
+   "mc": {
+    "layout": "BLOCK_SHARDED",
+    "buffer": "L1",
+    "shard": {
+     "grid": [
+      [
+       [
+        0,
+        0
+       ],
+       [
+        0,
+        0
+       ]
+      ]
+     ],
+     "shape": [
+      128,
+      64
+     ],
+     "orientation": "ROW_MAJOR"
+    }
+   }
+  },
+  "args": [
+   [
+    64,
+    128
+   ]
+  ],
+  "kwargs": {
+   "memory_config": {
+    "MemoryConfig": {
+     "layout": "BLOCK_SHARDED",
+     "buffer": "L1",
+     "shard": {
+      "grid": [
+       [
+        [
+         0,
+         0
+        ],
+        [
+         0,
+         0
+        ]
+       ]
+      ],
+      "shape": [
+       64,
+       128
+      ],
+      "orientation": "ROW_MAJOR"
+     }
+    }
+   }
+  },
+  "refusal_r19": "ValueError: g6_reshape: memory_config MemoryConfig(memory_layout=TensorMemoryLayout::BLOCK_SHARDED,buffer_type=BufferType::L1,shard_spec=ShardSpec{grid=[{\"start",
+  "test": "test_reshape_block_shard[input_shape=[1, 128, 64]-input_shard_shape=[1, 1, 128, 64]-input_core_grid=ttnn.CoreGrid(x=1, y",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    1,
+    32,
+    512
+   ],
+   "padded": [
+    1,
+    32,
+    512
+   ],
+   "dtype": "BFLOAT16",
+   "layout": "TILE",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 16,
+   "mc": {
+    "layout": "BLOCK_SHARDED",
+    "buffer": "L1",
+    "shard": {
+     "grid": [
+      [
+       [
+        0,
+        0
+       ],
+       [
+        3,
+        0
+       ]
+      ]
+     ],
+     "shape": [
+      32,
+      128
+     ],
+     "orientation": "ROW_MAJOR"
+    }
+   }
+  },
+  "args": [
+   [
+    512,
+    32
+   ]
+  ],
+  "kwargs": {
+   "memory_config": {
+    "MemoryConfig": {
+     "layout": "BLOCK_SHARDED",
+     "buffer": "L1",
+     "shard": {
+      "grid": [
+       [
+        [
+         0,
+         0
+        ],
+        [
+         0,
+         3
+        ]
+       ]
+      ],
+      "shape": [
+       128,
+       32
+      ],
+      "orientation": "ROW_MAJOR"
+     }
+    }
+   }
+  },
+  "refusal_r19": "ValueError: g6_reshape: memory_config MemoryConfig(memory_layout=TensorMemoryLayout::BLOCK_SHARDED,buffer_type=BufferType::L1,shard_spec=ShardSpec{grid=[{\"start",
+  "test": "test_reshape_block_shard[input_shape=[1, 32, 512]-input_shard_shape=[32, 128]-input_core_grid=ttnn.CoreGrid(x=4, y=1)-ou",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    1024,
+    32,
+    4
+   ],
+   "padded": [
+    1024,
+    32,
+    32
+   ],
+   "dtype": "BFLOAT16",
+   "layout": "TILE",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 1024,
+   "mc": {
+    "layout": "BLOCK_SHARDED",
+    "buffer": "L1",
+    "shard": {
+     "grid": [
+      [
+       [
+        0,
+        0
+       ],
+       [
+        7,
+        7
+       ]
+      ]
+     ],
+     "shape": [
+      4096,
+      32
+     ],
+     "orientation": "ROW_MAJOR"
+    }
+   }
+  },
+  "args": [
+   [
+    32,
+    4,
+    1024
+   ]
+  ],
+  "kwargs": {
+   "memory_config": {
+    "MemoryConfig": {
+     "layout": "BLOCK_SHARDED",
+     "buffer": "L1",
+     "shard": {
+      "grid": [
+       [
+        [
+         0,
+         0
+        ],
+        [
+         7,
+         7
+        ]
+       ]
+      ],
+      "shape": [
+       128,
+       128
+      ],
+      "orientation": "ROW_MAJOR"
+     }
+    }
+   }
+  },
+  "refusal_r19": "ValueError: g6_reshape: memory_config MemoryConfig(memory_layout=TensorMemoryLayout::BLOCK_SHARDED,buffer_type=BufferType::L1,shard_spec=ShardSpec{grid=[{\"start",
+  "test": "test_reshape_block_shard[input_shape=[1024, 32, 4]-input_shard_shape=[4096, 32]-input_core_grid=ttnn.CoreGrid(x=8, y=8)-",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    1,
+    1,
+    8,
+    8,
+    1
+   ],
+   "padded": [
+    1,
+    1,
+    8,
+    32,
+    32
+   ],
+   "dtype": "BFLOAT16",
+   "layout": "TILE",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 8,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "DRAM"
+   }
+  },
+  "args": [
+   [
+    1,
+    1,
+    1,
+    8,
+    8
+   ]
+  ],
+  "kwargs": {},
+  "refusal_r19": "ValueError: g6_reshape: input rank must be 1..4, got 5",
+  "test": "test_reshape_conv2d[N=1-D=1-H=8-W=8-C=1]",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    1,
+    1,
+    256,
+    32
+   ],
+   "padded": [
+    1,
+    1,
+    256,
+    32
+   ],
+   "dtype": "BFLOAT16",
+   "layout": "ROW_MAJOR",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 256,
+   "mc": {
+    "layout": "HEIGHT_SHARDED",
+    "buffer": "L1",
+    "shard": {
+     "grid": [
+      [
+       [
+        0,
+        0
+       ],
+       [
+        0,
+        7
+       ]
+      ]
+     ],
+     "shape": [
+      32,
+      32
+     ],
+     "orientation": "ROW_MAJOR"
+    }
+   }
+  },
+  "args": [
+   [
+    1,
+    1,
+    32,
+    256
+   ]
+  ],
+  "kwargs": {},
+  "refusal_r19": "ExcludedCell: g6_reshape: unsupported (refinement candidate): a sharded input whose reshape is not a view and whose native output shard placement is not derived",
+  "test": "test_reshape_height_shard[layout=Layout.ROW_MAJOR]",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    32,
+    64,
+    1,
+    1
+   ],
+   "padded": [
+    32,
+    64,
+    1,
+    1
+   ],
+   "dtype": "BFLOAT16",
+   "layout": "ROW_MAJOR",
+   "storage": "HOST",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": null,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "DRAM"
+   }
+  },
+  "args": [
+   [
+    1,
+    1,
+    32,
+    64
+   ]
+  ],
+  "kwargs": {},
+  "refusal_r19": "TypeError: ",
+  "test": "test_reshape_in_4D[w=1-h=1-c=64_0-n=32_0]",
+  "native_raises": false,
+  "calls": 4
+ },
+ {
+  "input": {
+   "shape": [
+    32,
+    64,
+    4,
+    1
+   ],
+   "padded": [
+    32,
+    64,
+    4,
+    1
+   ],
+   "dtype": "BFLOAT16",
+   "layout": "ROW_MAJOR",
+   "storage": "HOST",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": null,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "DRAM"
+   }
+  },
+  "args": [
+   [
+    4,
+    1,
+    32,
+    64
+   ]
+  ],
+  "kwargs": {},
+  "refusal_r19": "TypeError: ",
+  "test": "test_reshape_in_4D[w=1-h=4-c=64_0-n=32_0]",
+  "native_raises": false,
+  "calls": 4
+ },
+ {
+  "input": {
+   "shape": [
+    32,
+    64,
+    1,
+    4
+   ],
+   "padded": [
+    32,
+    64,
+    1,
+    4
+   ],
+   "dtype": "BFLOAT16",
+   "layout": "ROW_MAJOR",
+   "storage": "HOST",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": null,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "DRAM"
+   }
+  },
+  "args": [
+   [
+    1,
+    4,
+    32,
+    64
+   ]
+  ],
+  "kwargs": {},
+  "refusal_r19": "TypeError: ",
+  "test": "test_reshape_in_4D[w=4-h=1-c=64_0-n=32_0]",
+  "native_raises": false,
+  "calls": 4
+ },
+ {
+  "input": {
+   "shape": [
+    32,
+    64,
+    4,
+    4
+   ],
+   "padded": [
+    32,
+    64,
+    4,
+    4
+   ],
+   "dtype": "BFLOAT16",
+   "layout": "ROW_MAJOR",
+   "storage": "HOST",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": null,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "DRAM"
+   }
+  },
+  "args": [
+   [
+    4,
+    4,
+    32,
+    64
+   ]
+  ],
+  "kwargs": {},
+  "refusal_r19": "TypeError: ",
+  "test": "test_reshape_in_4D[w=4-h=4-c=64_0-n=32_0]",
+  "native_raises": false,
+  "calls": 4
+ },
+ {
+  "input": {
+   "shape": [
+    32,
+    64
+   ],
+   "padded": [
+    32,
+    64
+   ],
+   "dtype": "BFLOAT16",
+   "layout": "ROW_MAJOR",
+   "storage": "HOST",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": null,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "DRAM"
+   }
+  },
+  "args": [
+   [
+    -1
+   ]
+  ],
+  "kwargs": {},
+  "refusal_r19": "TypeError: ",
+  "test": "test_reshape_negative_1[w=64-h=32]",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    1,
+    1,
+    90,
+    20,
+    768
+   ],
+   "padded": [
+    1,
+    1,
+    90,
+    20,
+    768
+   ],
+   "dtype": "BFLOAT16",
+   "layout": "ROW_MAJOR",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 1800,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "DRAM"
+   }
+  },
+  "args": [
+   [
+    1,
+    1,
+    90,
+    20,
+    2,
+    384
+   ]
+  ],
+  "kwargs": {},
+  "refusal_r19": "ValueError: g6_reshape: input rank must be 1..4, got 5",
+  "test": "test_reshape_oob",
+  "native_raises": false,
+  "calls": 2
+ },
+ {
+  "input": {
+   "shape": [
+    1,
+    1,
+    32,
+    32
+   ],
+   "padded": [
+    1,
+    1,
+    32,
+    32
+   ],
+   "dtype": "BFLOAT16",
+   "layout": "ROW_MAJOR",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 32,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "DRAM"
+   }
+  },
+  "args": [
+   [
+    -1,
+    65536,
+    65536,
+    65536,
+    65536
+   ]
+  ],
+  "kwargs": {},
+  "refusal_r19": "ValueError: g6_reshape: output rank must be 1..4, got 5",
+  "test": "test_reshape_rejects_overflowing_volume",
+  "native_raises": true,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    32,
+    256
+   ],
+   "padded": [
+    32,
+    256
+   ],
+   "dtype": "BFLOAT16",
+   "layout": "TILE",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 8,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "DRAM"
+   }
+  },
+  "args": [
+   {
+    "Shape": [
+     1,
+     256
+    ]
+   }
+  ],
+  "kwargs": {},
+  "refusal_r19": "ValueError: g6_reshape: shape [1, 256] holds 256 elements, input holds 8192",
+  "test": "test_reshape_replicated_tensor[silicon_arch_name=blackhole-input_shape=[32, 256]-output_shape=[1, 256]]",
+  "native_raises": true,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    1,
+    1445,
+    192
+   ],
+   "padded": [
+    1,
+    1445,
+    192
+   ],
+   "dtype": "BFLOAT16",
+   "layout": "ROW_MAJOR",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 1445,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "DRAM"
+   }
+  },
+  "args": [
+   [
+    1445,
+    192
+   ]
+  ],
+  "kwargs": {
+   "sub_core_grids": {
+    "CoreRangeSet": [
+     [
+      [
+       1,
+       0
+      ],
+      [
+       1,
+       0
+      ]
+     ]
+    ]
+   }
+  },
+  "refusal_r19": "TypeError: _g6_reshape_strict() got an unexpected keyword argument 'sub_core_grids'",
+  "test": "test_reshape_subgrid[sub_core_grids={[1-0 - 1-0]}-dtype=(torch.bfloat16, DataType.BFLOAT16)-layout=Layout.ROW_MAJOR-memo",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    1,
+    256
+   ],
+   "padded": [
+    1,
+    256
+   ],
+   "dtype": "BFLOAT16",
+   "layout": "ROW_MAJOR",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 1,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "DRAM"
+   }
+  },
+  "args": [
+   [
+    1,
+    1,
+    256
+   ]
+  ],
+  "kwargs": {
+   "sub_core_grids": {
+    "CoreRangeSet": [
+     [
+      [
+       1,
+       0
+      ],
+      [
+       1,
+       0
+      ]
+     ]
+    ]
+   }
+  },
+  "refusal_r19": "TypeError: _g6_reshape_strict() got an unexpected keyword argument 'sub_core_grids'",
+  "test": "test_reshape_subgrid[sub_core_grids={[1-0 - 1-0]}-dtype=(torch.bfloat16, DataType.BFLOAT16)-layout=Layout.ROW_MAJOR-memo",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    16,
+    1,
+    32
+   ],
+   "padded": [
+    16,
+    1,
+    32
+   ],
+   "dtype": "BFLOAT16",
+   "layout": "ROW_MAJOR",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 16,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "DRAM"
+   }
+  },
+  "args": [
+   [
+    16,
+    1,
+    32
+   ]
+  ],
+  "kwargs": {
+   "sub_core_grids": {
+    "CoreRangeSet": [
+     [
+      [
+       1,
+       0
+      ],
+      [
+       1,
+       0
+      ]
+     ]
+    ]
+   }
+  },
+  "refusal_r19": "TypeError: _g6_reshape_strict() got an unexpected keyword argument 'sub_core_grids'",
+  "test": "test_reshape_subgrid[sub_core_grids={[1-0 - 1-0]}-dtype=(torch.bfloat16, DataType.BFLOAT16)-layout=Layout.ROW_MAJOR-memo",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    1,
+    1445,
+    192
+   ],
+   "padded": [
+    1,
+    1445,
+    192
+   ],
+   "dtype": "BFLOAT16",
+   "layout": "ROW_MAJOR",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 1445,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "L1"
+   }
+  },
+  "args": [
+   [
+    1445,
+    192
+   ]
+  ],
+  "kwargs": {
+   "sub_core_grids": {
+    "CoreRangeSet": [
+     [
+      [
+       1,
+       0
+      ],
+      [
+       1,
+       0
+      ]
+     ]
+    ]
+   }
+  },
+  "refusal_r19": "TypeError: _g6_reshape_strict() got an unexpected keyword argument 'sub_core_grids'",
+  "test": "test_reshape_subgrid[sub_core_grids={[1-0 - 1-0]}-dtype=(torch.bfloat16, DataType.BFLOAT16)-layout=Layout.ROW_MAJOR-memo",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    1,
+    256
+   ],
+   "padded": [
+    1,
+    256
+   ],
+   "dtype": "BFLOAT16",
+   "layout": "ROW_MAJOR",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 1,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "L1"
+   }
+  },
+  "args": [
+   [
+    1,
+    1,
+    256
+   ]
+  ],
+  "kwargs": {
+   "sub_core_grids": {
+    "CoreRangeSet": [
+     [
+      [
+       1,
+       0
+      ],
+      [
+       1,
+       0
+      ]
+     ]
+    ]
+   }
+  },
+  "refusal_r19": "TypeError: _g6_reshape_strict() got an unexpected keyword argument 'sub_core_grids'",
+  "test": "test_reshape_subgrid[sub_core_grids={[1-0 - 1-0]}-dtype=(torch.bfloat16, DataType.BFLOAT16)-layout=Layout.ROW_MAJOR-memo",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    16,
+    1,
+    32
+   ],
+   "padded": [
+    16,
+    1,
+    32
+   ],
+   "dtype": "BFLOAT16",
+   "layout": "ROW_MAJOR",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 16,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "L1"
+   }
+  },
+  "args": [
+   [
+    16,
+    1,
+    32
+   ]
+  ],
+  "kwargs": {
+   "sub_core_grids": {
+    "CoreRangeSet": [
+     [
+      [
+       1,
+       0
+      ],
+      [
+       1,
+       0
+      ]
+     ]
+    ]
+   }
+  },
+  "refusal_r19": "TypeError: _g6_reshape_strict() got an unexpected keyword argument 'sub_core_grids'",
+  "test": "test_reshape_subgrid[sub_core_grids={[1-0 - 1-0]}-dtype=(torch.bfloat16, DataType.BFLOAT16)-layout=Layout.ROW_MAJOR-memo",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    1,
+    1445,
+    192
+   ],
+   "padded": [
+    1,
+    1472,
+    192
+   ],
+   "dtype": "BFLOAT16",
+   "layout": "TILE",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 276,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "DRAM"
+   }
+  },
+  "args": [
+   [
+    1445,
+    192
+   ]
+  ],
+  "kwargs": {
+   "sub_core_grids": {
+    "CoreRangeSet": [
+     [
+      [
+       1,
+       0
+      ],
+      [
+       1,
+       0
+      ]
+     ]
+    ]
+   }
+  },
+  "refusal_r19": "TypeError: _g6_reshape_strict() got an unexpected keyword argument 'sub_core_grids'",
+  "test": "test_reshape_subgrid[sub_core_grids={[1-0 - 1-0]}-dtype=(torch.bfloat16, DataType.BFLOAT16)-layout=Layout.TILE-memory_co",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    1,
+    256
+   ],
+   "padded": [
+    32,
+    256
+   ],
+   "dtype": "BFLOAT16",
+   "layout": "TILE",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 8,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "DRAM"
+   }
+  },
+  "args": [
+   [
+    1,
+    1,
+    256
+   ]
+  ],
+  "kwargs": {
+   "sub_core_grids": {
+    "CoreRangeSet": [
+     [
+      [
+       1,
+       0
+      ],
+      [
+       1,
+       0
+      ]
+     ]
+    ]
+   }
+  },
+  "refusal_r19": "TypeError: _g6_reshape_strict() got an unexpected keyword argument 'sub_core_grids'",
+  "test": "test_reshape_subgrid[sub_core_grids={[1-0 - 1-0]}-dtype=(torch.bfloat16, DataType.BFLOAT16)-layout=Layout.TILE-memory_co",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    16,
+    1,
+    32
+   ],
+   "padded": [
+    16,
+    32,
+    32
+   ],
+   "dtype": "BFLOAT16",
+   "layout": "TILE",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 16,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "DRAM"
+   }
+  },
+  "args": [
+   [
+    16,
+    1,
+    32
+   ]
+  ],
+  "kwargs": {
+   "sub_core_grids": {
+    "CoreRangeSet": [
+     [
+      [
+       1,
+       0
+      ],
+      [
+       1,
+       0
+      ]
+     ]
+    ]
+   }
+  },
+  "refusal_r19": "TypeError: _g6_reshape_strict() got an unexpected keyword argument 'sub_core_grids'",
+  "test": "test_reshape_subgrid[sub_core_grids={[1-0 - 1-0]}-dtype=(torch.bfloat16, DataType.BFLOAT16)-layout=Layout.TILE-memory_co",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    1,
+    1445,
+    192
+   ],
+   "padded": [
+    1,
+    1472,
+    192
+   ],
+   "dtype": "BFLOAT16",
+   "layout": "TILE",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 276,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "L1"
+   }
+  },
+  "args": [
+   [
+    1445,
+    192
+   ]
+  ],
+  "kwargs": {
+   "sub_core_grids": {
+    "CoreRangeSet": [
+     [
+      [
+       1,
+       0
+      ],
+      [
+       1,
+       0
+      ]
+     ]
+    ]
+   }
+  },
+  "refusal_r19": "TypeError: _g6_reshape_strict() got an unexpected keyword argument 'sub_core_grids'",
+  "test": "test_reshape_subgrid[sub_core_grids={[1-0 - 1-0]}-dtype=(torch.bfloat16, DataType.BFLOAT16)-layout=Layout.TILE-memory_co",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    1,
+    256
+   ],
+   "padded": [
+    32,
+    256
+   ],
+   "dtype": "BFLOAT16",
+   "layout": "TILE",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 8,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "L1"
+   }
+  },
+  "args": [
+   [
+    1,
+    1,
+    256
+   ]
+  ],
+  "kwargs": {
+   "sub_core_grids": {
+    "CoreRangeSet": [
+     [
+      [
+       1,
+       0
+      ],
+      [
+       1,
+       0
+      ]
+     ]
+    ]
+   }
+  },
+  "refusal_r19": "TypeError: _g6_reshape_strict() got an unexpected keyword argument 'sub_core_grids'",
+  "test": "test_reshape_subgrid[sub_core_grids={[1-0 - 1-0]}-dtype=(torch.bfloat16, DataType.BFLOAT16)-layout=Layout.TILE-memory_co",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    16,
+    1,
+    32
+   ],
+   "padded": [
+    16,
+    32,
+    32
+   ],
+   "dtype": "BFLOAT16",
+   "layout": "TILE",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 16,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "L1"
+   }
+  },
+  "args": [
+   [
+    16,
+    1,
+    32
+   ]
+  ],
+  "kwargs": {
+   "sub_core_grids": {
+    "CoreRangeSet": [
+     [
+      [
+       1,
+       0
+      ],
+      [
+       1,
+       0
+      ]
+     ]
+    ]
+   }
+  },
+  "refusal_r19": "TypeError: _g6_reshape_strict() got an unexpected keyword argument 'sub_core_grids'",
+  "test": "test_reshape_subgrid[sub_core_grids={[1-0 - 1-0]}-dtype=(torch.bfloat16, DataType.BFLOAT16)-layout=Layout.TILE-memory_co",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    1,
+    1445,
+    192
+   ],
+   "padded": [
+    1,
+    1445,
+    192
+   ],
+   "dtype": "FLOAT32",
+   "layout": "ROW_MAJOR",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 1445,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "DRAM"
+   }
+  },
+  "args": [
+   [
+    1445,
+    192
+   ]
+  ],
+  "kwargs": {
+   "sub_core_grids": {
+    "CoreRangeSet": [
+     [
+      [
+       1,
+       0
+      ],
+      [
+       1,
+       0
+      ]
+     ]
+    ]
+   }
+  },
+  "refusal_r19": "TypeError: _g6_reshape_strict() got an unexpected keyword argument 'sub_core_grids'",
+  "test": "test_reshape_subgrid[sub_core_grids={[1-0 - 1-0]}-dtype=(torch.float32, DataType.FLOAT32)-layout=Layout.ROW_MAJOR-memory",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    1,
+    256
+   ],
+   "padded": [
+    1,
+    256
+   ],
+   "dtype": "FLOAT32",
+   "layout": "ROW_MAJOR",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 1,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "DRAM"
+   }
+  },
+  "args": [
+   [
+    1,
+    1,
+    256
+   ]
+  ],
+  "kwargs": {
+   "sub_core_grids": {
+    "CoreRangeSet": [
+     [
+      [
+       1,
+       0
+      ],
+      [
+       1,
+       0
+      ]
+     ]
+    ]
+   }
+  },
+  "refusal_r19": "TypeError: _g6_reshape_strict() got an unexpected keyword argument 'sub_core_grids'",
+  "test": "test_reshape_subgrid[sub_core_grids={[1-0 - 1-0]}-dtype=(torch.float32, DataType.FLOAT32)-layout=Layout.ROW_MAJOR-memory",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    16,
+    1,
+    32
+   ],
+   "padded": [
+    16,
+    1,
+    32
+   ],
+   "dtype": "FLOAT32",
+   "layout": "ROW_MAJOR",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 16,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "DRAM"
+   }
+  },
+  "args": [
+   [
+    16,
+    1,
+    32
+   ]
+  ],
+  "kwargs": {
+   "sub_core_grids": {
+    "CoreRangeSet": [
+     [
+      [
+       1,
+       0
+      ],
+      [
+       1,
+       0
+      ]
+     ]
+    ]
+   }
+  },
+  "refusal_r19": "TypeError: _g6_reshape_strict() got an unexpected keyword argument 'sub_core_grids'",
+  "test": "test_reshape_subgrid[sub_core_grids={[1-0 - 1-0]}-dtype=(torch.float32, DataType.FLOAT32)-layout=Layout.ROW_MAJOR-memory",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    1,
+    1445,
+    192
+   ],
+   "padded": [
+    1,
+    1445,
+    192
+   ],
+   "dtype": "FLOAT32",
+   "layout": "ROW_MAJOR",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 1445,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "L1"
+   }
+  },
+  "args": [
+   [
+    1445,
+    192
+   ]
+  ],
+  "kwargs": {
+   "sub_core_grids": {
+    "CoreRangeSet": [
+     [
+      [
+       1,
+       0
+      ],
+      [
+       1,
+       0
+      ]
+     ]
+    ]
+   }
+  },
+  "refusal_r19": "TypeError: _g6_reshape_strict() got an unexpected keyword argument 'sub_core_grids'",
+  "test": "test_reshape_subgrid[sub_core_grids={[1-0 - 1-0]}-dtype=(torch.float32, DataType.FLOAT32)-layout=Layout.ROW_MAJOR-memory",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    1,
+    256
+   ],
+   "padded": [
+    1,
+    256
+   ],
+   "dtype": "FLOAT32",
+   "layout": "ROW_MAJOR",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 1,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "L1"
+   }
+  },
+  "args": [
+   [
+    1,
+    1,
+    256
+   ]
+  ],
+  "kwargs": {
+   "sub_core_grids": {
+    "CoreRangeSet": [
+     [
+      [
+       1,
+       0
+      ],
+      [
+       1,
+       0
+      ]
+     ]
+    ]
+   }
+  },
+  "refusal_r19": "TypeError: _g6_reshape_strict() got an unexpected keyword argument 'sub_core_grids'",
+  "test": "test_reshape_subgrid[sub_core_grids={[1-0 - 1-0]}-dtype=(torch.float32, DataType.FLOAT32)-layout=Layout.ROW_MAJOR-memory",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    16,
+    1,
+    32
+   ],
+   "padded": [
+    16,
+    1,
+    32
+   ],
+   "dtype": "FLOAT32",
+   "layout": "ROW_MAJOR",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 16,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "L1"
+   }
+  },
+  "args": [
+   [
+    16,
+    1,
+    32
+   ]
+  ],
+  "kwargs": {
+   "sub_core_grids": {
+    "CoreRangeSet": [
+     [
+      [
+       1,
+       0
+      ],
+      [
+       1,
+       0
+      ]
+     ]
+    ]
+   }
+  },
+  "refusal_r19": "TypeError: _g6_reshape_strict() got an unexpected keyword argument 'sub_core_grids'",
+  "test": "test_reshape_subgrid[sub_core_grids={[1-0 - 1-0]}-dtype=(torch.float32, DataType.FLOAT32)-layout=Layout.ROW_MAJOR-memory",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    1,
+    1445,
+    192
+   ],
+   "padded": [
+    1,
+    1472,
+    192
+   ],
+   "dtype": "FLOAT32",
+   "layout": "TILE",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 276,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "DRAM"
+   }
+  },
+  "args": [
+   [
+    1445,
+    192
+   ]
+  ],
+  "kwargs": {
+   "sub_core_grids": {
+    "CoreRangeSet": [
+     [
+      [
+       1,
+       0
+      ],
+      [
+       1,
+       0
+      ]
+     ]
+    ]
+   }
+  },
+  "refusal_r19": "TypeError: _g6_reshape_strict() got an unexpected keyword argument 'sub_core_grids'",
+  "test": "test_reshape_subgrid[sub_core_grids={[1-0 - 1-0]}-dtype=(torch.float32, DataType.FLOAT32)-layout=Layout.TILE-memory_conf",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    1,
+    256
+   ],
+   "padded": [
+    32,
+    256
+   ],
+   "dtype": "FLOAT32",
+   "layout": "TILE",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 8,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "DRAM"
+   }
+  },
+  "args": [
+   [
+    1,
+    1,
+    256
+   ]
+  ],
+  "kwargs": {
+   "sub_core_grids": {
+    "CoreRangeSet": [
+     [
+      [
+       1,
+       0
+      ],
+      [
+       1,
+       0
+      ]
+     ]
+    ]
+   }
+  },
+  "refusal_r19": "TypeError: _g6_reshape_strict() got an unexpected keyword argument 'sub_core_grids'",
+  "test": "test_reshape_subgrid[sub_core_grids={[1-0 - 1-0]}-dtype=(torch.float32, DataType.FLOAT32)-layout=Layout.TILE-memory_conf",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    16,
+    1,
+    32
+   ],
+   "padded": [
+    16,
+    32,
+    32
+   ],
+   "dtype": "FLOAT32",
+   "layout": "TILE",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 16,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "DRAM"
+   }
+  },
+  "args": [
+   [
+    16,
+    1,
+    32
+   ]
+  ],
+  "kwargs": {
+   "sub_core_grids": {
+    "CoreRangeSet": [
+     [
+      [
+       1,
+       0
+      ],
+      [
+       1,
+       0
+      ]
+     ]
+    ]
+   }
+  },
+  "refusal_r19": "TypeError: _g6_reshape_strict() got an unexpected keyword argument 'sub_core_grids'",
+  "test": "test_reshape_subgrid[sub_core_grids={[1-0 - 1-0]}-dtype=(torch.float32, DataType.FLOAT32)-layout=Layout.TILE-memory_conf",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    1,
+    1445,
+    192
+   ],
+   "padded": [
+    1,
+    1472,
+    192
+   ],
+   "dtype": "FLOAT32",
+   "layout": "TILE",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 276,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "L1"
+   }
+  },
+  "args": [
+   [
+    1445,
+    192
+   ]
+  ],
+  "kwargs": {
+   "sub_core_grids": {
+    "CoreRangeSet": [
+     [
+      [
+       1,
+       0
+      ],
+      [
+       1,
+       0
+      ]
+     ]
+    ]
+   }
+  },
+  "refusal_r19": "TypeError: _g6_reshape_strict() got an unexpected keyword argument 'sub_core_grids'",
+  "test": "test_reshape_subgrid[sub_core_grids={[1-0 - 1-0]}-dtype=(torch.float32, DataType.FLOAT32)-layout=Layout.TILE-memory_conf",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    1,
+    256
+   ],
+   "padded": [
+    32,
+    256
+   ],
+   "dtype": "FLOAT32",
+   "layout": "TILE",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 8,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "L1"
+   }
+  },
+  "args": [
+   [
+    1,
+    1,
+    256
+   ]
+  ],
+  "kwargs": {
+   "sub_core_grids": {
+    "CoreRangeSet": [
+     [
+      [
+       1,
+       0
+      ],
+      [
+       1,
+       0
+      ]
+     ]
+    ]
+   }
+  },
+  "refusal_r19": "TypeError: _g6_reshape_strict() got an unexpected keyword argument 'sub_core_grids'",
+  "test": "test_reshape_subgrid[sub_core_grids={[1-0 - 1-0]}-dtype=(torch.float32, DataType.FLOAT32)-layout=Layout.TILE-memory_conf",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    16,
+    1,
+    32
+   ],
+   "padded": [
+    16,
+    32,
+    32
+   ],
+   "dtype": "FLOAT32",
+   "layout": "TILE",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 16,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "L1"
+   }
+  },
+  "args": [
+   [
+    16,
+    1,
+    32
+   ]
+  ],
+  "kwargs": {
+   "sub_core_grids": {
+    "CoreRangeSet": [
+     [
+      [
+       1,
+       0
+      ],
+      [
+       1,
+       0
+      ]
+     ]
+    ]
+   }
+  },
+  "refusal_r19": "TypeError: _g6_reshape_strict() got an unexpected keyword argument 'sub_core_grids'",
+  "test": "test_reshape_subgrid[sub_core_grids={[1-0 - 1-0]}-dtype=(torch.float32, DataType.FLOAT32)-layout=Layout.TILE-memory_conf",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    1,
+    1445,
+    192
+   ],
+   "padded": [
+    1,
+    1445,
+    192
+   ],
+   "dtype": "UINT32",
+   "layout": "ROW_MAJOR",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 1445,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "DRAM"
+   }
+  },
+  "args": [
+   [
+    1445,
+    192
+   ]
+  ],
+  "kwargs": {
+   "sub_core_grids": {
+    "CoreRangeSet": [
+     [
+      [
+       1,
+       0
+      ],
+      [
+       1,
+       0
+      ]
+     ]
+    ]
+   }
+  },
+  "refusal_r19": "TypeError: _g6_reshape_strict() got an unexpected keyword argument 'sub_core_grids'",
+  "test": "test_reshape_subgrid[sub_core_grids={[1-0 - 1-0]}-dtype=(torch.int32, DataType.UINT32)-layout=Layout.ROW_MAJOR-memory_co",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    1,
+    256
+   ],
+   "padded": [
+    1,
+    256
+   ],
+   "dtype": "UINT32",
+   "layout": "ROW_MAJOR",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 1,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "DRAM"
+   }
+  },
+  "args": [
+   [
+    1,
+    1,
+    256
+   ]
+  ],
+  "kwargs": {
+   "sub_core_grids": {
+    "CoreRangeSet": [
+     [
+      [
+       1,
+       0
+      ],
+      [
+       1,
+       0
+      ]
+     ]
+    ]
+   }
+  },
+  "refusal_r19": "TypeError: _g6_reshape_strict() got an unexpected keyword argument 'sub_core_grids'",
+  "test": "test_reshape_subgrid[sub_core_grids={[1-0 - 1-0]}-dtype=(torch.int32, DataType.UINT32)-layout=Layout.ROW_MAJOR-memory_co",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    16,
+    1,
+    32
+   ],
+   "padded": [
+    16,
+    1,
+    32
+   ],
+   "dtype": "UINT32",
+   "layout": "ROW_MAJOR",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 16,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "DRAM"
+   }
+  },
+  "args": [
+   [
+    16,
+    1,
+    32
+   ]
+  ],
+  "kwargs": {
+   "sub_core_grids": {
+    "CoreRangeSet": [
+     [
+      [
+       1,
+       0
+      ],
+      [
+       1,
+       0
+      ]
+     ]
+    ]
+   }
+  },
+  "refusal_r19": "TypeError: _g6_reshape_strict() got an unexpected keyword argument 'sub_core_grids'",
+  "test": "test_reshape_subgrid[sub_core_grids={[1-0 - 1-0]}-dtype=(torch.int32, DataType.UINT32)-layout=Layout.ROW_MAJOR-memory_co",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    1,
+    1445,
+    192
+   ],
+   "padded": [
+    1,
+    1445,
+    192
+   ],
+   "dtype": "UINT32",
+   "layout": "ROW_MAJOR",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 1445,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "L1"
+   }
+  },
+  "args": [
+   [
+    1445,
+    192
+   ]
+  ],
+  "kwargs": {
+   "sub_core_grids": {
+    "CoreRangeSet": [
+     [
+      [
+       1,
+       0
+      ],
+      [
+       1,
+       0
+      ]
+     ]
+    ]
+   }
+  },
+  "refusal_r19": "TypeError: _g6_reshape_strict() got an unexpected keyword argument 'sub_core_grids'",
+  "test": "test_reshape_subgrid[sub_core_grids={[1-0 - 1-0]}-dtype=(torch.int32, DataType.UINT32)-layout=Layout.ROW_MAJOR-memory_co",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    1,
+    256
+   ],
+   "padded": [
+    1,
+    256
+   ],
+   "dtype": "UINT32",
+   "layout": "ROW_MAJOR",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 1,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "L1"
+   }
+  },
+  "args": [
+   [
+    1,
+    1,
+    256
+   ]
+  ],
+  "kwargs": {
+   "sub_core_grids": {
+    "CoreRangeSet": [
+     [
+      [
+       1,
+       0
+      ],
+      [
+       1,
+       0
+      ]
+     ]
+    ]
+   }
+  },
+  "refusal_r19": "TypeError: _g6_reshape_strict() got an unexpected keyword argument 'sub_core_grids'",
+  "test": "test_reshape_subgrid[sub_core_grids={[1-0 - 1-0]}-dtype=(torch.int32, DataType.UINT32)-layout=Layout.ROW_MAJOR-memory_co",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    16,
+    1,
+    32
+   ],
+   "padded": [
+    16,
+    1,
+    32
+   ],
+   "dtype": "UINT32",
+   "layout": "ROW_MAJOR",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 16,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "L1"
+   }
+  },
+  "args": [
+   [
+    16,
+    1,
+    32
+   ]
+  ],
+  "kwargs": {
+   "sub_core_grids": {
+    "CoreRangeSet": [
+     [
+      [
+       1,
+       0
+      ],
+      [
+       1,
+       0
+      ]
+     ]
+    ]
+   }
+  },
+  "refusal_r19": "TypeError: _g6_reshape_strict() got an unexpected keyword argument 'sub_core_grids'",
+  "test": "test_reshape_subgrid[sub_core_grids={[1-0 - 1-0]}-dtype=(torch.int32, DataType.UINT32)-layout=Layout.ROW_MAJOR-memory_co",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    1,
+    1445,
+    192
+   ],
+   "padded": [
+    1,
+    1472,
+    192
+   ],
+   "dtype": "UINT32",
+   "layout": "TILE",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 276,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "DRAM"
+   }
+  },
+  "args": [
+   [
+    1445,
+    192
+   ]
+  ],
+  "kwargs": {
+   "sub_core_grids": {
+    "CoreRangeSet": [
+     [
+      [
+       1,
+       0
+      ],
+      [
+       1,
+       0
+      ]
+     ]
+    ]
+   }
+  },
+  "refusal_r19": "TypeError: _g6_reshape_strict() got an unexpected keyword argument 'sub_core_grids'",
+  "test": "test_reshape_subgrid[sub_core_grids={[1-0 - 1-0]}-dtype=(torch.int32, DataType.UINT32)-layout=Layout.TILE-memory_config=",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    1,
+    256
+   ],
+   "padded": [
+    32,
+    256
+   ],
+   "dtype": "UINT32",
+   "layout": "TILE",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 8,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "DRAM"
+   }
+  },
+  "args": [
+   [
+    1,
+    1,
+    256
+   ]
+  ],
+  "kwargs": {
+   "sub_core_grids": {
+    "CoreRangeSet": [
+     [
+      [
+       1,
+       0
+      ],
+      [
+       1,
+       0
+      ]
+     ]
+    ]
+   }
+  },
+  "refusal_r19": "TypeError: _g6_reshape_strict() got an unexpected keyword argument 'sub_core_grids'",
+  "test": "test_reshape_subgrid[sub_core_grids={[1-0 - 1-0]}-dtype=(torch.int32, DataType.UINT32)-layout=Layout.TILE-memory_config=",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    16,
+    1,
+    32
+   ],
+   "padded": [
+    16,
+    32,
+    32
+   ],
+   "dtype": "UINT32",
+   "layout": "TILE",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 16,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "DRAM"
+   }
+  },
+  "args": [
+   [
+    16,
+    1,
+    32
+   ]
+  ],
+  "kwargs": {
+   "sub_core_grids": {
+    "CoreRangeSet": [
+     [
+      [
+       1,
+       0
+      ],
+      [
+       1,
+       0
+      ]
+     ]
+    ]
+   }
+  },
+  "refusal_r19": "TypeError: _g6_reshape_strict() got an unexpected keyword argument 'sub_core_grids'",
+  "test": "test_reshape_subgrid[sub_core_grids={[1-0 - 1-0]}-dtype=(torch.int32, DataType.UINT32)-layout=Layout.TILE-memory_config=",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    1,
+    1445,
+    192
+   ],
+   "padded": [
+    1,
+    1472,
+    192
+   ],
+   "dtype": "UINT32",
+   "layout": "TILE",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 276,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "L1"
+   }
+  },
+  "args": [
+   [
+    1445,
+    192
+   ]
+  ],
+  "kwargs": {
+   "sub_core_grids": {
+    "CoreRangeSet": [
+     [
+      [
+       1,
+       0
+      ],
+      [
+       1,
+       0
+      ]
+     ]
+    ]
+   }
+  },
+  "refusal_r19": "TypeError: _g6_reshape_strict() got an unexpected keyword argument 'sub_core_grids'",
+  "test": "test_reshape_subgrid[sub_core_grids={[1-0 - 1-0]}-dtype=(torch.int32, DataType.UINT32)-layout=Layout.TILE-memory_config=",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    1,
+    256
+   ],
+   "padded": [
+    32,
+    256
+   ],
+   "dtype": "UINT32",
+   "layout": "TILE",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 8,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "L1"
+   }
+  },
+  "args": [
+   [
+    1,
+    1,
+    256
+   ]
+  ],
+  "kwargs": {
+   "sub_core_grids": {
+    "CoreRangeSet": [
+     [
+      [
+       1,
+       0
+      ],
+      [
+       1,
+       0
+      ]
+     ]
+    ]
+   }
+  },
+  "refusal_r19": "TypeError: _g6_reshape_strict() got an unexpected keyword argument 'sub_core_grids'",
+  "test": "test_reshape_subgrid[sub_core_grids={[1-0 - 1-0]}-dtype=(torch.int32, DataType.UINT32)-layout=Layout.TILE-memory_config=",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    16,
+    1,
+    32
+   ],
+   "padded": [
+    16,
+    32,
+    32
+   ],
+   "dtype": "UINT32",
+   "layout": "TILE",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 16,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "L1"
+   }
+  },
+  "args": [
+   [
+    16,
+    1,
+    32
+   ]
+  ],
+  "kwargs": {
+   "sub_core_grids": {
+    "CoreRangeSet": [
+     [
+      [
+       1,
+       0
+      ],
+      [
+       1,
+       0
+      ]
+     ]
+    ]
+   }
+  },
+  "refusal_r19": "TypeError: _g6_reshape_strict() got an unexpected keyword argument 'sub_core_grids'",
+  "test": "test_reshape_subgrid[sub_core_grids={[1-0 - 1-0]}-dtype=(torch.int32, DataType.UINT32)-layout=Layout.TILE-memory_config=",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    1,
+    1445,
+    192
+   ],
+   "padded": [
+    1,
+    1445,
+    192
+   ],
+   "dtype": "BFLOAT16",
+   "layout": "ROW_MAJOR",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 1445,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "DRAM"
+   }
+  },
+  "args": [
+   [
+    1445,
+    192
+   ]
+  ],
+  "kwargs": {
+   "sub_core_grids": {
+    "CoreRangeSet": [
+     [
+      [
+       1,
+       0
+      ],
+      [
+       3,
+       6
+      ]
+     ],
+     [
+      [
+       5,
+       0
+      ],
+      [
+       6,
+       6
+      ]
+     ]
+    ]
+   }
+  },
+  "refusal_r19": "TypeError: _g6_reshape_strict() got an unexpected keyword argument 'sub_core_grids'",
+  "test": "test_reshape_subgrid[sub_core_grids={[1-0 - 3-6], [5-0 - 6-6]}-dtype=(torch.bfloat16, DataType.BFLOAT16)-layout=Layout.R",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    1,
+    256
+   ],
+   "padded": [
+    1,
+    256
+   ],
+   "dtype": "BFLOAT16",
+   "layout": "ROW_MAJOR",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 1,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "DRAM"
+   }
+  },
+  "args": [
+   [
+    1,
+    1,
+    256
+   ]
+  ],
+  "kwargs": {
+   "sub_core_grids": {
+    "CoreRangeSet": [
+     [
+      [
+       1,
+       0
+      ],
+      [
+       3,
+       6
+      ]
+     ],
+     [
+      [
+       5,
+       0
+      ],
+      [
+       6,
+       6
+      ]
+     ]
+    ]
+   }
+  },
+  "refusal_r19": "TypeError: _g6_reshape_strict() got an unexpected keyword argument 'sub_core_grids'",
+  "test": "test_reshape_subgrid[sub_core_grids={[1-0 - 3-6], [5-0 - 6-6]}-dtype=(torch.bfloat16, DataType.BFLOAT16)-layout=Layout.R",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    16,
+    1,
+    32
+   ],
+   "padded": [
+    16,
+    1,
+    32
+   ],
+   "dtype": "BFLOAT16",
+   "layout": "ROW_MAJOR",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 16,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "DRAM"
+   }
+  },
+  "args": [
+   [
+    16,
+    1,
+    32
+   ]
+  ],
+  "kwargs": {
+   "sub_core_grids": {
+    "CoreRangeSet": [
+     [
+      [
+       1,
+       0
+      ],
+      [
+       3,
+       6
+      ]
+     ],
+     [
+      [
+       5,
+       0
+      ],
+      [
+       6,
+       6
+      ]
+     ]
+    ]
+   }
+  },
+  "refusal_r19": "TypeError: _g6_reshape_strict() got an unexpected keyword argument 'sub_core_grids'",
+  "test": "test_reshape_subgrid[sub_core_grids={[1-0 - 3-6], [5-0 - 6-6]}-dtype=(torch.bfloat16, DataType.BFLOAT16)-layout=Layout.R",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    1,
+    1445,
+    192
+   ],
+   "padded": [
+    1,
+    1445,
+    192
+   ],
+   "dtype": "BFLOAT16",
+   "layout": "ROW_MAJOR",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 1445,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "L1"
+   }
+  },
+  "args": [
+   [
+    1445,
+    192
+   ]
+  ],
+  "kwargs": {
+   "sub_core_grids": {
+    "CoreRangeSet": [
+     [
+      [
+       1,
+       0
+      ],
+      [
+       3,
+       6
+      ]
+     ],
+     [
+      [
+       5,
+       0
+      ],
+      [
+       6,
+       6
+      ]
+     ]
+    ]
+   }
+  },
+  "refusal_r19": "TypeError: _g6_reshape_strict() got an unexpected keyword argument 'sub_core_grids'",
+  "test": "test_reshape_subgrid[sub_core_grids={[1-0 - 3-6], [5-0 - 6-6]}-dtype=(torch.bfloat16, DataType.BFLOAT16)-layout=Layout.R",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    1,
+    256
+   ],
+   "padded": [
+    1,
+    256
+   ],
+   "dtype": "BFLOAT16",
+   "layout": "ROW_MAJOR",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 1,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "L1"
+   }
+  },
+  "args": [
+   [
+    1,
+    1,
+    256
+   ]
+  ],
+  "kwargs": {
+   "sub_core_grids": {
+    "CoreRangeSet": [
+     [
+      [
+       1,
+       0
+      ],
+      [
+       3,
+       6
+      ]
+     ],
+     [
+      [
+       5,
+       0
+      ],
+      [
+       6,
+       6
+      ]
+     ]
+    ]
+   }
+  },
+  "refusal_r19": "TypeError: _g6_reshape_strict() got an unexpected keyword argument 'sub_core_grids'",
+  "test": "test_reshape_subgrid[sub_core_grids={[1-0 - 3-6], [5-0 - 6-6]}-dtype=(torch.bfloat16, DataType.BFLOAT16)-layout=Layout.R",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    16,
+    1,
+    32
+   ],
+   "padded": [
+    16,
+    1,
+    32
+   ],
+   "dtype": "BFLOAT16",
+   "layout": "ROW_MAJOR",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 16,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "L1"
+   }
+  },
+  "args": [
+   [
+    16,
+    1,
+    32
+   ]
+  ],
+  "kwargs": {
+   "sub_core_grids": {
+    "CoreRangeSet": [
+     [
+      [
+       1,
+       0
+      ],
+      [
+       3,
+       6
+      ]
+     ],
+     [
+      [
+       5,
+       0
+      ],
+      [
+       6,
+       6
+      ]
+     ]
+    ]
+   }
+  },
+  "refusal_r19": "TypeError: _g6_reshape_strict() got an unexpected keyword argument 'sub_core_grids'",
+  "test": "test_reshape_subgrid[sub_core_grids={[1-0 - 3-6], [5-0 - 6-6]}-dtype=(torch.bfloat16, DataType.BFLOAT16)-layout=Layout.R",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    1,
+    1445,
+    192
+   ],
+   "padded": [
+    1,
+    1472,
+    192
+   ],
+   "dtype": "BFLOAT16",
+   "layout": "TILE",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 276,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "DRAM"
+   }
+  },
+  "args": [
+   [
+    1445,
+    192
+   ]
+  ],
+  "kwargs": {
+   "sub_core_grids": {
+    "CoreRangeSet": [
+     [
+      [
+       1,
+       0
+      ],
+      [
+       3,
+       6
+      ]
+     ],
+     [
+      [
+       5,
+       0
+      ],
+      [
+       6,
+       6
+      ]
+     ]
+    ]
+   }
+  },
+  "refusal_r19": "TypeError: _g6_reshape_strict() got an unexpected keyword argument 'sub_core_grids'",
+  "test": "test_reshape_subgrid[sub_core_grids={[1-0 - 3-6], [5-0 - 6-6]}-dtype=(torch.bfloat16, DataType.BFLOAT16)-layout=Layout.T",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    1,
+    256
+   ],
+   "padded": [
+    32,
+    256
+   ],
+   "dtype": "BFLOAT16",
+   "layout": "TILE",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 8,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "DRAM"
+   }
+  },
+  "args": [
+   [
+    1,
+    1,
+    256
+   ]
+  ],
+  "kwargs": {
+   "sub_core_grids": {
+    "CoreRangeSet": [
+     [
+      [
+       1,
+       0
+      ],
+      [
+       3,
+       6
+      ]
+     ],
+     [
+      [
+       5,
+       0
+      ],
+      [
+       6,
+       6
+      ]
+     ]
+    ]
+   }
+  },
+  "refusal_r19": "TypeError: _g6_reshape_strict() got an unexpected keyword argument 'sub_core_grids'",
+  "test": "test_reshape_subgrid[sub_core_grids={[1-0 - 3-6], [5-0 - 6-6]}-dtype=(torch.bfloat16, DataType.BFLOAT16)-layout=Layout.T",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    16,
+    1,
+    32
+   ],
+   "padded": [
+    16,
+    32,
+    32
+   ],
+   "dtype": "BFLOAT16",
+   "layout": "TILE",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 16,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "DRAM"
+   }
+  },
+  "args": [
+   [
+    16,
+    1,
+    32
+   ]
+  ],
+  "kwargs": {
+   "sub_core_grids": {
+    "CoreRangeSet": [
+     [
+      [
+       1,
+       0
+      ],
+      [
+       3,
+       6
+      ]
+     ],
+     [
+      [
+       5,
+       0
+      ],
+      [
+       6,
+       6
+      ]
+     ]
+    ]
+   }
+  },
+  "refusal_r19": "TypeError: _g6_reshape_strict() got an unexpected keyword argument 'sub_core_grids'",
+  "test": "test_reshape_subgrid[sub_core_grids={[1-0 - 3-6], [5-0 - 6-6]}-dtype=(torch.bfloat16, DataType.BFLOAT16)-layout=Layout.T",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    1,
+    1445,
+    192
+   ],
+   "padded": [
+    1,
+    1472,
+    192
+   ],
+   "dtype": "BFLOAT16",
+   "layout": "TILE",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 276,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "L1"
+   }
+  },
+  "args": [
+   [
+    1445,
+    192
+   ]
+  ],
+  "kwargs": {
+   "sub_core_grids": {
+    "CoreRangeSet": [
+     [
+      [
+       1,
+       0
+      ],
+      [
+       3,
+       6
+      ]
+     ],
+     [
+      [
+       5,
+       0
+      ],
+      [
+       6,
+       6
+      ]
+     ]
+    ]
+   }
+  },
+  "refusal_r19": "TypeError: _g6_reshape_strict() got an unexpected keyword argument 'sub_core_grids'",
+  "test": "test_reshape_subgrid[sub_core_grids={[1-0 - 3-6], [5-0 - 6-6]}-dtype=(torch.bfloat16, DataType.BFLOAT16)-layout=Layout.T",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    1,
+    256
+   ],
+   "padded": [
+    32,
+    256
+   ],
+   "dtype": "BFLOAT16",
+   "layout": "TILE",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 8,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "L1"
+   }
+  },
+  "args": [
+   [
+    1,
+    1,
+    256
+   ]
+  ],
+  "kwargs": {
+   "sub_core_grids": {
+    "CoreRangeSet": [
+     [
+      [
+       1,
+       0
+      ],
+      [
+       3,
+       6
+      ]
+     ],
+     [
+      [
+       5,
+       0
+      ],
+      [
+       6,
+       6
+      ]
+     ]
+    ]
+   }
+  },
+  "refusal_r19": "TypeError: _g6_reshape_strict() got an unexpected keyword argument 'sub_core_grids'",
+  "test": "test_reshape_subgrid[sub_core_grids={[1-0 - 3-6], [5-0 - 6-6]}-dtype=(torch.bfloat16, DataType.BFLOAT16)-layout=Layout.T",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    16,
+    1,
+    32
+   ],
+   "padded": [
+    16,
+    32,
+    32
+   ],
+   "dtype": "BFLOAT16",
+   "layout": "TILE",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 16,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "L1"
+   }
+  },
+  "args": [
+   [
+    16,
+    1,
+    32
+   ]
+  ],
+  "kwargs": {
+   "sub_core_grids": {
+    "CoreRangeSet": [
+     [
+      [
+       1,
+       0
+      ],
+      [
+       3,
+       6
+      ]
+     ],
+     [
+      [
+       5,
+       0
+      ],
+      [
+       6,
+       6
+      ]
+     ]
+    ]
+   }
+  },
+  "refusal_r19": "TypeError: _g6_reshape_strict() got an unexpected keyword argument 'sub_core_grids'",
+  "test": "test_reshape_subgrid[sub_core_grids={[1-0 - 3-6], [5-0 - 6-6]}-dtype=(torch.bfloat16, DataType.BFLOAT16)-layout=Layout.T",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    1,
+    1445,
+    192
+   ],
+   "padded": [
+    1,
+    1445,
+    192
+   ],
+   "dtype": "FLOAT32",
+   "layout": "ROW_MAJOR",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 1445,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "DRAM"
+   }
+  },
+  "args": [
+   [
+    1445,
+    192
+   ]
+  ],
+  "kwargs": {
+   "sub_core_grids": {
+    "CoreRangeSet": [
+     [
+      [
+       1,
+       0
+      ],
+      [
+       3,
+       6
+      ]
+     ],
+     [
+      [
+       5,
+       0
+      ],
+      [
+       6,
+       6
+      ]
+     ]
+    ]
+   }
+  },
+  "refusal_r19": "TypeError: _g6_reshape_strict() got an unexpected keyword argument 'sub_core_grids'",
+  "test": "test_reshape_subgrid[sub_core_grids={[1-0 - 3-6], [5-0 - 6-6]}-dtype=(torch.float32, DataType.FLOAT32)-layout=Layout.ROW",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    1,
+    256
+   ],
+   "padded": [
+    1,
+    256
+   ],
+   "dtype": "FLOAT32",
+   "layout": "ROW_MAJOR",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 1,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "DRAM"
+   }
+  },
+  "args": [
+   [
+    1,
+    1,
+    256
+   ]
+  ],
+  "kwargs": {
+   "sub_core_grids": {
+    "CoreRangeSet": [
+     [
+      [
+       1,
+       0
+      ],
+      [
+       3,
+       6
+      ]
+     ],
+     [
+      [
+       5,
+       0
+      ],
+      [
+       6,
+       6
+      ]
+     ]
+    ]
+   }
+  },
+  "refusal_r19": "TypeError: _g6_reshape_strict() got an unexpected keyword argument 'sub_core_grids'",
+  "test": "test_reshape_subgrid[sub_core_grids={[1-0 - 3-6], [5-0 - 6-6]}-dtype=(torch.float32, DataType.FLOAT32)-layout=Layout.ROW",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    16,
+    1,
+    32
+   ],
+   "padded": [
+    16,
+    1,
+    32
+   ],
+   "dtype": "FLOAT32",
+   "layout": "ROW_MAJOR",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 16,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "DRAM"
+   }
+  },
+  "args": [
+   [
+    16,
+    1,
+    32
+   ]
+  ],
+  "kwargs": {
+   "sub_core_grids": {
+    "CoreRangeSet": [
+     [
+      [
+       1,
+       0
+      ],
+      [
+       3,
+       6
+      ]
+     ],
+     [
+      [
+       5,
+       0
+      ],
+      [
+       6,
+       6
+      ]
+     ]
+    ]
+   }
+  },
+  "refusal_r19": "TypeError: _g6_reshape_strict() got an unexpected keyword argument 'sub_core_grids'",
+  "test": "test_reshape_subgrid[sub_core_grids={[1-0 - 3-6], [5-0 - 6-6]}-dtype=(torch.float32, DataType.FLOAT32)-layout=Layout.ROW",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    1,
+    1445,
+    192
+   ],
+   "padded": [
+    1,
+    1445,
+    192
+   ],
+   "dtype": "FLOAT32",
+   "layout": "ROW_MAJOR",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 1445,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "L1"
+   }
+  },
+  "args": [
+   [
+    1445,
+    192
+   ]
+  ],
+  "kwargs": {
+   "sub_core_grids": {
+    "CoreRangeSet": [
+     [
+      [
+       1,
+       0
+      ],
+      [
+       3,
+       6
+      ]
+     ],
+     [
+      [
+       5,
+       0
+      ],
+      [
+       6,
+       6
+      ]
+     ]
+    ]
+   }
+  },
+  "refusal_r19": "TypeError: _g6_reshape_strict() got an unexpected keyword argument 'sub_core_grids'",
+  "test": "test_reshape_subgrid[sub_core_grids={[1-0 - 3-6], [5-0 - 6-6]}-dtype=(torch.float32, DataType.FLOAT32)-layout=Layout.ROW",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    1,
+    256
+   ],
+   "padded": [
+    1,
+    256
+   ],
+   "dtype": "FLOAT32",
+   "layout": "ROW_MAJOR",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 1,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "L1"
+   }
+  },
+  "args": [
+   [
+    1,
+    1,
+    256
+   ]
+  ],
+  "kwargs": {
+   "sub_core_grids": {
+    "CoreRangeSet": [
+     [
+      [
+       1,
+       0
+      ],
+      [
+       3,
+       6
+      ]
+     ],
+     [
+      [
+       5,
+       0
+      ],
+      [
+       6,
+       6
+      ]
+     ]
+    ]
+   }
+  },
+  "refusal_r19": "TypeError: _g6_reshape_strict() got an unexpected keyword argument 'sub_core_grids'",
+  "test": "test_reshape_subgrid[sub_core_grids={[1-0 - 3-6], [5-0 - 6-6]}-dtype=(torch.float32, DataType.FLOAT32)-layout=Layout.ROW",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    16,
+    1,
+    32
+   ],
+   "padded": [
+    16,
+    1,
+    32
+   ],
+   "dtype": "FLOAT32",
+   "layout": "ROW_MAJOR",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 16,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "L1"
+   }
+  },
+  "args": [
+   [
+    16,
+    1,
+    32
+   ]
+  ],
+  "kwargs": {
+   "sub_core_grids": {
+    "CoreRangeSet": [
+     [
+      [
+       1,
+       0
+      ],
+      [
+       3,
+       6
+      ]
+     ],
+     [
+      [
+       5,
+       0
+      ],
+      [
+       6,
+       6
+      ]
+     ]
+    ]
+   }
+  },
+  "refusal_r19": "TypeError: _g6_reshape_strict() got an unexpected keyword argument 'sub_core_grids'",
+  "test": "test_reshape_subgrid[sub_core_grids={[1-0 - 3-6], [5-0 - 6-6]}-dtype=(torch.float32, DataType.FLOAT32)-layout=Layout.ROW",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    1,
+    1445,
+    192
+   ],
+   "padded": [
+    1,
+    1472,
+    192
+   ],
+   "dtype": "FLOAT32",
+   "layout": "TILE",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 276,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "DRAM"
+   }
+  },
+  "args": [
+   [
+    1445,
+    192
+   ]
+  ],
+  "kwargs": {
+   "sub_core_grids": {
+    "CoreRangeSet": [
+     [
+      [
+       1,
+       0
+      ],
+      [
+       3,
+       6
+      ]
+     ],
+     [
+      [
+       5,
+       0
+      ],
+      [
+       6,
+       6
+      ]
+     ]
+    ]
+   }
+  },
+  "refusal_r19": "TypeError: _g6_reshape_strict() got an unexpected keyword argument 'sub_core_grids'",
+  "test": "test_reshape_subgrid[sub_core_grids={[1-0 - 3-6], [5-0 - 6-6]}-dtype=(torch.float32, DataType.FLOAT32)-layout=Layout.TIL",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    1,
+    256
+   ],
+   "padded": [
+    32,
+    256
+   ],
+   "dtype": "FLOAT32",
+   "layout": "TILE",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 8,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "DRAM"
+   }
+  },
+  "args": [
+   [
+    1,
+    1,
+    256
+   ]
+  ],
+  "kwargs": {
+   "sub_core_grids": {
+    "CoreRangeSet": [
+     [
+      [
+       1,
+       0
+      ],
+      [
+       3,
+       6
+      ]
+     ],
+     [
+      [
+       5,
+       0
+      ],
+      [
+       6,
+       6
+      ]
+     ]
+    ]
+   }
+  },
+  "refusal_r19": "TypeError: _g6_reshape_strict() got an unexpected keyword argument 'sub_core_grids'",
+  "test": "test_reshape_subgrid[sub_core_grids={[1-0 - 3-6], [5-0 - 6-6]}-dtype=(torch.float32, DataType.FLOAT32)-layout=Layout.TIL",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    16,
+    1,
+    32
+   ],
+   "padded": [
+    16,
+    32,
+    32
+   ],
+   "dtype": "FLOAT32",
+   "layout": "TILE",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 16,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "DRAM"
+   }
+  },
+  "args": [
+   [
+    16,
+    1,
+    32
+   ]
+  ],
+  "kwargs": {
+   "sub_core_grids": {
+    "CoreRangeSet": [
+     [
+      [
+       1,
+       0
+      ],
+      [
+       3,
+       6
+      ]
+     ],
+     [
+      [
+       5,
+       0
+      ],
+      [
+       6,
+       6
+      ]
+     ]
+    ]
+   }
+  },
+  "refusal_r19": "TypeError: _g6_reshape_strict() got an unexpected keyword argument 'sub_core_grids'",
+  "test": "test_reshape_subgrid[sub_core_grids={[1-0 - 3-6], [5-0 - 6-6]}-dtype=(torch.float32, DataType.FLOAT32)-layout=Layout.TIL",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    1,
+    1445,
+    192
+   ],
+   "padded": [
+    1,
+    1472,
+    192
+   ],
+   "dtype": "FLOAT32",
+   "layout": "TILE",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 276,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "L1"
+   }
+  },
+  "args": [
+   [
+    1445,
+    192
+   ]
+  ],
+  "kwargs": {
+   "sub_core_grids": {
+    "CoreRangeSet": [
+     [
+      [
+       1,
+       0
+      ],
+      [
+       3,
+       6
+      ]
+     ],
+     [
+      [
+       5,
+       0
+      ],
+      [
+       6,
+       6
+      ]
+     ]
+    ]
+   }
+  },
+  "refusal_r19": "TypeError: _g6_reshape_strict() got an unexpected keyword argument 'sub_core_grids'",
+  "test": "test_reshape_subgrid[sub_core_grids={[1-0 - 3-6], [5-0 - 6-6]}-dtype=(torch.float32, DataType.FLOAT32)-layout=Layout.TIL",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    1,
+    256
+   ],
+   "padded": [
+    32,
+    256
+   ],
+   "dtype": "FLOAT32",
+   "layout": "TILE",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 8,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "L1"
+   }
+  },
+  "args": [
+   [
+    1,
+    1,
+    256
+   ]
+  ],
+  "kwargs": {
+   "sub_core_grids": {
+    "CoreRangeSet": [
+     [
+      [
+       1,
+       0
+      ],
+      [
+       3,
+       6
+      ]
+     ],
+     [
+      [
+       5,
+       0
+      ],
+      [
+       6,
+       6
+      ]
+     ]
+    ]
+   }
+  },
+  "refusal_r19": "TypeError: _g6_reshape_strict() got an unexpected keyword argument 'sub_core_grids'",
+  "test": "test_reshape_subgrid[sub_core_grids={[1-0 - 3-6], [5-0 - 6-6]}-dtype=(torch.float32, DataType.FLOAT32)-layout=Layout.TIL",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    16,
+    1,
+    32
+   ],
+   "padded": [
+    16,
+    32,
+    32
+   ],
+   "dtype": "FLOAT32",
+   "layout": "TILE",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 16,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "L1"
+   }
+  },
+  "args": [
+   [
+    16,
+    1,
+    32
+   ]
+  ],
+  "kwargs": {
+   "sub_core_grids": {
+    "CoreRangeSet": [
+     [
+      [
+       1,
+       0
+      ],
+      [
+       3,
+       6
+      ]
+     ],
+     [
+      [
+       5,
+       0
+      ],
+      [
+       6,
+       6
+      ]
+     ]
+    ]
+   }
+  },
+  "refusal_r19": "TypeError: _g6_reshape_strict() got an unexpected keyword argument 'sub_core_grids'",
+  "test": "test_reshape_subgrid[sub_core_grids={[1-0 - 3-6], [5-0 - 6-6]}-dtype=(torch.float32, DataType.FLOAT32)-layout=Layout.TIL",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    1,
+    1445,
+    192
+   ],
+   "padded": [
+    1,
+    1445,
+    192
+   ],
+   "dtype": "UINT32",
+   "layout": "ROW_MAJOR",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 1445,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "DRAM"
+   }
+  },
+  "args": [
+   [
+    1445,
+    192
+   ]
+  ],
+  "kwargs": {
+   "sub_core_grids": {
+    "CoreRangeSet": [
+     [
+      [
+       1,
+       0
+      ],
+      [
+       3,
+       6
+      ]
+     ],
+     [
+      [
+       5,
+       0
+      ],
+      [
+       6,
+       6
+      ]
+     ]
+    ]
+   }
+  },
+  "refusal_r19": "TypeError: _g6_reshape_strict() got an unexpected keyword argument 'sub_core_grids'",
+  "test": "test_reshape_subgrid[sub_core_grids={[1-0 - 3-6], [5-0 - 6-6]}-dtype=(torch.int32, DataType.UINT32)-layout=Layout.ROW_MA",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    1,
+    256
+   ],
+   "padded": [
+    1,
+    256
+   ],
+   "dtype": "UINT32",
+   "layout": "ROW_MAJOR",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 1,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "DRAM"
+   }
+  },
+  "args": [
+   [
+    1,
+    1,
+    256
+   ]
+  ],
+  "kwargs": {
+   "sub_core_grids": {
+    "CoreRangeSet": [
+     [
+      [
+       1,
+       0
+      ],
+      [
+       3,
+       6
+      ]
+     ],
+     [
+      [
+       5,
+       0
+      ],
+      [
+       6,
+       6
+      ]
+     ]
+    ]
+   }
+  },
+  "refusal_r19": "TypeError: _g6_reshape_strict() got an unexpected keyword argument 'sub_core_grids'",
+  "test": "test_reshape_subgrid[sub_core_grids={[1-0 - 3-6], [5-0 - 6-6]}-dtype=(torch.int32, DataType.UINT32)-layout=Layout.ROW_MA",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    16,
+    1,
+    32
+   ],
+   "padded": [
+    16,
+    1,
+    32
+   ],
+   "dtype": "UINT32",
+   "layout": "ROW_MAJOR",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 16,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "DRAM"
+   }
+  },
+  "args": [
+   [
+    16,
+    1,
+    32
+   ]
+  ],
+  "kwargs": {
+   "sub_core_grids": {
+    "CoreRangeSet": [
+     [
+      [
+       1,
+       0
+      ],
+      [
+       3,
+       6
+      ]
+     ],
+     [
+      [
+       5,
+       0
+      ],
+      [
+       6,
+       6
+      ]
+     ]
+    ]
+   }
+  },
+  "refusal_r19": "TypeError: _g6_reshape_strict() got an unexpected keyword argument 'sub_core_grids'",
+  "test": "test_reshape_subgrid[sub_core_grids={[1-0 - 3-6], [5-0 - 6-6]}-dtype=(torch.int32, DataType.UINT32)-layout=Layout.ROW_MA",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    1,
+    1445,
+    192
+   ],
+   "padded": [
+    1,
+    1445,
+    192
+   ],
+   "dtype": "UINT32",
+   "layout": "ROW_MAJOR",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 1445,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "L1"
+   }
+  },
+  "args": [
+   [
+    1445,
+    192
+   ]
+  ],
+  "kwargs": {
+   "sub_core_grids": {
+    "CoreRangeSet": [
+     [
+      [
+       1,
+       0
+      ],
+      [
+       3,
+       6
+      ]
+     ],
+     [
+      [
+       5,
+       0
+      ],
+      [
+       6,
+       6
+      ]
+     ]
+    ]
+   }
+  },
+  "refusal_r19": "TypeError: _g6_reshape_strict() got an unexpected keyword argument 'sub_core_grids'",
+  "test": "test_reshape_subgrid[sub_core_grids={[1-0 - 3-6], [5-0 - 6-6]}-dtype=(torch.int32, DataType.UINT32)-layout=Layout.ROW_MA",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    1,
+    256
+   ],
+   "padded": [
+    1,
+    256
+   ],
+   "dtype": "UINT32",
+   "layout": "ROW_MAJOR",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 1,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "L1"
+   }
+  },
+  "args": [
+   [
+    1,
+    1,
+    256
+   ]
+  ],
+  "kwargs": {
+   "sub_core_grids": {
+    "CoreRangeSet": [
+     [
+      [
+       1,
+       0
+      ],
+      [
+       3,
+       6
+      ]
+     ],
+     [
+      [
+       5,
+       0
+      ],
+      [
+       6,
+       6
+      ]
+     ]
+    ]
+   }
+  },
+  "refusal_r19": "TypeError: _g6_reshape_strict() got an unexpected keyword argument 'sub_core_grids'",
+  "test": "test_reshape_subgrid[sub_core_grids={[1-0 - 3-6], [5-0 - 6-6]}-dtype=(torch.int32, DataType.UINT32)-layout=Layout.ROW_MA",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    16,
+    1,
+    32
+   ],
+   "padded": [
+    16,
+    1,
+    32
+   ],
+   "dtype": "UINT32",
+   "layout": "ROW_MAJOR",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 16,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "L1"
+   }
+  },
+  "args": [
+   [
+    16,
+    1,
+    32
+   ]
+  ],
+  "kwargs": {
+   "sub_core_grids": {
+    "CoreRangeSet": [
+     [
+      [
+       1,
+       0
+      ],
+      [
+       3,
+       6
+      ]
+     ],
+     [
+      [
+       5,
+       0
+      ],
+      [
+       6,
+       6
+      ]
+     ]
+    ]
+   }
+  },
+  "refusal_r19": "TypeError: _g6_reshape_strict() got an unexpected keyword argument 'sub_core_grids'",
+  "test": "test_reshape_subgrid[sub_core_grids={[1-0 - 3-6], [5-0 - 6-6]}-dtype=(torch.int32, DataType.UINT32)-layout=Layout.ROW_MA",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    1,
+    1445,
+    192
+   ],
+   "padded": [
+    1,
+    1472,
+    192
+   ],
+   "dtype": "UINT32",
+   "layout": "TILE",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 276,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "DRAM"
+   }
+  },
+  "args": [
+   [
+    1445,
+    192
+   ]
+  ],
+  "kwargs": {
+   "sub_core_grids": {
+    "CoreRangeSet": [
+     [
+      [
+       1,
+       0
+      ],
+      [
+       3,
+       6
+      ]
+     ],
+     [
+      [
+       5,
+       0
+      ],
+      [
+       6,
+       6
+      ]
+     ]
+    ]
+   }
+  },
+  "refusal_r19": "TypeError: _g6_reshape_strict() got an unexpected keyword argument 'sub_core_grids'",
+  "test": "test_reshape_subgrid[sub_core_grids={[1-0 - 3-6], [5-0 - 6-6]}-dtype=(torch.int32, DataType.UINT32)-layout=Layout.TILE-m",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    1,
+    256
+   ],
+   "padded": [
+    32,
+    256
+   ],
+   "dtype": "UINT32",
+   "layout": "TILE",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 8,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "DRAM"
+   }
+  },
+  "args": [
+   [
+    1,
+    1,
+    256
+   ]
+  ],
+  "kwargs": {
+   "sub_core_grids": {
+    "CoreRangeSet": [
+     [
+      [
+       1,
+       0
+      ],
+      [
+       3,
+       6
+      ]
+     ],
+     [
+      [
+       5,
+       0
+      ],
+      [
+       6,
+       6
+      ]
+     ]
+    ]
+   }
+  },
+  "refusal_r19": "TypeError: _g6_reshape_strict() got an unexpected keyword argument 'sub_core_grids'",
+  "test": "test_reshape_subgrid[sub_core_grids={[1-0 - 3-6], [5-0 - 6-6]}-dtype=(torch.int32, DataType.UINT32)-layout=Layout.TILE-m",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    16,
+    1,
+    32
+   ],
+   "padded": [
+    16,
+    32,
+    32
+   ],
+   "dtype": "UINT32",
+   "layout": "TILE",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 16,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "DRAM"
+   }
+  },
+  "args": [
+   [
+    16,
+    1,
+    32
+   ]
+  ],
+  "kwargs": {
+   "sub_core_grids": {
+    "CoreRangeSet": [
+     [
+      [
+       1,
+       0
+      ],
+      [
+       3,
+       6
+      ]
+     ],
+     [
+      [
+       5,
+       0
+      ],
+      [
+       6,
+       6
+      ]
+     ]
+    ]
+   }
+  },
+  "refusal_r19": "TypeError: _g6_reshape_strict() got an unexpected keyword argument 'sub_core_grids'",
+  "test": "test_reshape_subgrid[sub_core_grids={[1-0 - 3-6], [5-0 - 6-6]}-dtype=(torch.int32, DataType.UINT32)-layout=Layout.TILE-m",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    1,
+    1445,
+    192
+   ],
+   "padded": [
+    1,
+    1472,
+    192
+   ],
+   "dtype": "UINT32",
+   "layout": "TILE",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 276,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "L1"
+   }
+  },
+  "args": [
+   [
+    1445,
+    192
+   ]
+  ],
+  "kwargs": {
+   "sub_core_grids": {
+    "CoreRangeSet": [
+     [
+      [
+       1,
+       0
+      ],
+      [
+       3,
+       6
+      ]
+     ],
+     [
+      [
+       5,
+       0
+      ],
+      [
+       6,
+       6
+      ]
+     ]
+    ]
+   }
+  },
+  "refusal_r19": "TypeError: _g6_reshape_strict() got an unexpected keyword argument 'sub_core_grids'",
+  "test": "test_reshape_subgrid[sub_core_grids={[1-0 - 3-6], [5-0 - 6-6]}-dtype=(torch.int32, DataType.UINT32)-layout=Layout.TILE-m",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    1,
+    256
+   ],
+   "padded": [
+    32,
+    256
+   ],
+   "dtype": "UINT32",
+   "layout": "TILE",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 8,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "L1"
+   }
+  },
+  "args": [
+   [
+    1,
+    1,
+    256
+   ]
+  ],
+  "kwargs": {
+   "sub_core_grids": {
+    "CoreRangeSet": [
+     [
+      [
+       1,
+       0
+      ],
+      [
+       3,
+       6
+      ]
+     ],
+     [
+      [
+       5,
+       0
+      ],
+      [
+       6,
+       6
+      ]
+     ]
+    ]
+   }
+  },
+  "refusal_r19": "TypeError: _g6_reshape_strict() got an unexpected keyword argument 'sub_core_grids'",
+  "test": "test_reshape_subgrid[sub_core_grids={[1-0 - 3-6], [5-0 - 6-6]}-dtype=(torch.int32, DataType.UINT32)-layout=Layout.TILE-m",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    16,
+    1,
+    32
+   ],
+   "padded": [
+    16,
+    32,
+    32
+   ],
+   "dtype": "UINT32",
+   "layout": "TILE",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 16,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "L1"
+   }
+  },
+  "args": [
+   [
+    16,
+    1,
+    32
+   ]
+  ],
+  "kwargs": {
+   "sub_core_grids": {
+    "CoreRangeSet": [
+     [
+      [
+       1,
+       0
+      ],
+      [
+       3,
+       6
+      ]
+     ],
+     [
+      [
+       5,
+       0
+      ],
+      [
+       6,
+       6
+      ]
+     ]
+    ]
+   }
+  },
+  "refusal_r19": "TypeError: _g6_reshape_strict() got an unexpected keyword argument 'sub_core_grids'",
+  "test": "test_reshape_subgrid[sub_core_grids={[1-0 - 3-6], [5-0 - 6-6]}-dtype=(torch.int32, DataType.UINT32)-layout=Layout.TILE-m",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    1,
+    32,
+    4608
+   ],
+   "padded": [
+    1,
+    32,
+    4608
+   ],
+   "dtype": "BFLOAT16",
+   "layout": "TILE",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 144,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "DRAM"
+   }
+  },
+  "args": [
+   [
+    1,
+    32,
+    16,
+    3,
+    96
+   ]
+  ],
+  "kwargs": {},
+  "refusal_r19": "ValueError: g6_reshape: output rank must be 1..4, got 5",
+  "test": "test_reshape_tile[dtype=(torch.bfloat16, DataType.BFLOAT16)-layout=Layout.TILE-memory_config=MemoryConfig(memory_layout=",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    2888,
+    49,
+    96
+   ],
+   "padded": [
+    2888,
+    64,
+    96
+   ],
+   "dtype": "BFLOAT16",
+   "layout": "TILE",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 17328,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "DRAM"
+   }
+  },
+  "args": [
+   [
+    8,
+    19,
+    19,
+    7,
+    7,
+    96
+   ]
+  ],
+  "kwargs": {},
+  "refusal_r19": "ValueError: g6_reshape: output rank must be 1..4, got 6",
+  "test": "test_reshape_tile[dtype=(torch.bfloat16, DataType.BFLOAT16)-layout=Layout.TILE-memory_config=MemoryConfig(memory_layout=",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    1,
+    32,
+    4608
+   ],
+   "padded": [
+    1,
+    32,
+    4608
+   ],
+   "dtype": "BFLOAT16",
+   "layout": "TILE",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 144,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "L1"
+   }
+  },
+  "args": [
+   [
+    1,
+    32,
+    16,
+    3,
+    96
+   ]
+  ],
+  "kwargs": {},
+  "refusal_r19": "ValueError: g6_reshape: output rank must be 1..4, got 5",
+  "test": "test_reshape_tile[dtype=(torch.bfloat16, DataType.BFLOAT16)-layout=Layout.TILE-memory_config=MemoryConfig(memory_layout=",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    1,
+    32,
+    4608
+   ],
+   "padded": [
+    1,
+    32,
+    4608
+   ],
+   "dtype": "FLOAT32",
+   "layout": "TILE",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 144,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "DRAM"
+   }
+  },
+  "args": [
+   [
+    1,
+    32,
+    16,
+    3,
+    96
+   ]
+  ],
+  "kwargs": {},
+  "refusal_r19": "ValueError: g6_reshape: output rank must be 1..4, got 5",
+  "test": "test_reshape_tile[dtype=(torch.float32, DataType.FLOAT32)-layout=Layout.TILE-memory_config=MemoryConfig(memory_layout=Te",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    2888,
+    49,
+    96
+   ],
+   "padded": [
+    2888,
+    64,
+    96
+   ],
+   "dtype": "FLOAT32",
+   "layout": "TILE",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 17328,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "DRAM"
+   }
+  },
+  "args": [
+   [
+    8,
+    19,
+    19,
+    7,
+    7,
+    96
+   ]
+  ],
+  "kwargs": {},
+  "refusal_r19": "ValueError: g6_reshape: output rank must be 1..4, got 6",
+  "test": "test_reshape_tile[dtype=(torch.float32, DataType.FLOAT32)-layout=Layout.TILE-memory_config=MemoryConfig(memory_layout=Te",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    1,
+    32,
+    4608
+   ],
+   "padded": [
+    1,
+    32,
+    4608
+   ],
+   "dtype": "FLOAT32",
+   "layout": "TILE",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 144,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "L1"
+   }
+  },
+  "args": [
+   [
+    1,
+    32,
+    16,
+    3,
+    96
+   ]
+  ],
+  "kwargs": {},
+  "refusal_r19": "ValueError: g6_reshape: output rank must be 1..4, got 5",
+  "test": "test_reshape_tile[dtype=(torch.float32, DataType.FLOAT32)-layout=Layout.TILE-memory_config=MemoryConfig(memory_layout=Te",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    1,
+    32,
+    4608
+   ],
+   "padded": [
+    1,
+    32,
+    4608
+   ],
+   "dtype": "UINT32",
+   "layout": "TILE",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 144,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "DRAM"
+   }
+  },
+  "args": [
+   [
+    1,
+    32,
+    16,
+    3,
+    96
+   ]
+  ],
+  "kwargs": {},
+  "refusal_r19": "ValueError: g6_reshape: output rank must be 1..4, got 5",
+  "test": "test_reshape_tile[dtype=(torch.int32, DataType.UINT32)-layout=Layout.TILE-memory_config=MemoryConfig(memory_layout=Tenso",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    2888,
+    49,
+    96
+   ],
+   "padded": [
+    2888,
+    64,
+    96
+   ],
+   "dtype": "UINT32",
+   "layout": "TILE",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 17328,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "DRAM"
+   }
+  },
+  "args": [
+   [
+    8,
+    19,
+    19,
+    7,
+    7,
+    96
+   ]
+  ],
+  "kwargs": {},
+  "refusal_r19": "ValueError: g6_reshape: output rank must be 1..4, got 6",
+  "test": "test_reshape_tile[dtype=(torch.int32, DataType.UINT32)-layout=Layout.TILE-memory_config=MemoryConfig(memory_layout=Tenso",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    1,
+    32,
+    4608
+   ],
+   "padded": [
+    1,
+    32,
+    4608
+   ],
+   "dtype": "UINT32",
+   "layout": "TILE",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 144,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "L1"
+   }
+  },
+  "args": [
+   [
+    1,
+    32,
+    16,
+    3,
+    96
+   ]
+  ],
+  "kwargs": {},
+  "refusal_r19": "ValueError: g6_reshape: output rank must be 1..4, got 5",
+  "test": "test_reshape_tile[dtype=(torch.int32, DataType.UINT32)-layout=Layout.TILE-memory_config=MemoryConfig(memory_layout=Tenso",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    1,
+    8,
+    8
+   ],
+   "padded": [
+    1,
+    32,
+    32
+   ],
+   "dtype": "BFLOAT16",
+   "layout": "TILE",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 1,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "DRAM"
+   }
+  },
+  "args": [
+   [
+    1,
+    16,
+    4
+   ]
+  ],
+  "kwargs": {
+   "reshape_tile_mode": {
+    "repr": "TileReshapeMapMode.CACHE"
+   }
+  },
+  "refusal_r19": "TypeError: _g6_reshape_strict() got an unexpected keyword argument 'reshape_tile_mode'",
+  "test": "test_reshape_tile_program_cache[reshape_tile_mode=TileReshapeMapMode.CACHE]",
+  "native_raises": false,
+  "calls": 3
+ },
+ {
+  "input": {
+   "shape": [
+    16,
+    1,
+    5
+   ],
+   "padded": [
+    16,
+    32,
+    32
+   ],
+   "dtype": "BFLOAT16",
+   "layout": "TILE",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 16,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "DRAM"
+   }
+  },
+  "args": [
+   [
+    4,
+    2,
+    10
+   ]
+  ],
+  "kwargs": {
+   "reshape_tile_mode": {
+    "repr": "TileReshapeMapMode.CACHE"
+   }
+  },
+  "refusal_r19": "TypeError: _g6_reshape_strict() got an unexpected keyword argument 'reshape_tile_mode'",
+  "test": "test_reshape_tile_program_cache[reshape_tile_mode=TileReshapeMapMode.CACHE]",
+  "native_raises": false,
+  "calls": 3
+ },
+ {
+  "input": {
+   "shape": [
+    1,
+    8,
+    8
+   ],
+   "padded": [
+    1,
+    32,
+    32
+   ],
+   "dtype": "BFLOAT16",
+   "layout": "TILE",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 1,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "DRAM"
+   }
+  },
+  "args": [
+   [
+    1,
+    16,
+    4
+   ]
+  ],
+  "kwargs": {
+   "reshape_tile_mode": {
+    "repr": "TileReshapeMapMode.RECREATE"
+   }
+  },
+  "refusal_r19": "TypeError: _g6_reshape_strict() got an unexpected keyword argument 'reshape_tile_mode'",
+  "test": "test_reshape_tile_program_cache[reshape_tile_mode=TileReshapeMapMode.RECREATE]",
+  "native_raises": false,
+  "calls": 3
+ },
+ {
+  "input": {
+   "shape": [
+    16,
+    1,
+    5
+   ],
+   "padded": [
+    16,
+    32,
+    32
+   ],
+   "dtype": "BFLOAT16",
+   "layout": "TILE",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 16,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "DRAM"
+   }
+  },
+  "args": [
+   [
+    4,
+    2,
+    10
+   ]
+  ],
+  "kwargs": {
+   "reshape_tile_mode": {
+    "repr": "TileReshapeMapMode.RECREATE"
+   }
+  },
+  "refusal_r19": "TypeError: _g6_reshape_strict() got an unexpected keyword argument 'reshape_tile_mode'",
+  "test": "test_reshape_tile_program_cache[reshape_tile_mode=TileReshapeMapMode.RECREATE]",
+  "native_raises": false,
+  "calls": 3
+ },
+ {
+  "input": {
+   "shape": [
+    1,
+    1,
+    256,
+    256
+   ],
+   "padded": [
+    1,
+    1,
+    256,
+    256
+   ],
+   "dtype": "BFLOAT16",
+   "layout": "ROW_MAJOR",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 2048,
+   "mc": {
+    "layout": "WIDTH_SHARDED",
+    "buffer": "L1",
+    "shard": {
+     "grid": [
+      [
+       [
+        0,
+        0
+       ],
+       [
+        7,
+        0
+       ]
+      ]
+     ],
+     "shape": [
+      256,
+      32
+     ],
+     "orientation": "ROW_MAJOR"
+    }
+   }
+  },
+  "args": [
+   [
+    1,
+    1,
+    64,
+    1024
+   ]
+  ],
+  "kwargs": {
+   "memory_config": {
+    "MemoryConfig": {
+     "layout": "WIDTH_SHARDED",
+     "buffer": "L1",
+     "shard": {
+      "grid": [
+       [
+        [
+         0,
+         0
+        ],
+        [
+         7,
+         0
+        ]
+       ]
+      ],
+      "shape": [
+       64,
+       128
+      ],
+      "orientation": "ROW_MAJOR"
+     }
+    }
+   }
+  },
+  "refusal_r19": "ValueError: g6_reshape: memory_config MemoryConfig(memory_layout=TensorMemoryLayout::WIDTH_SHARDED,buffer_type=BufferType::L1,shard_spec=ShardSpec{grid=[{\"start",
+  "test": "test_reshape_width_shard[layout=Layout.ROW_MAJOR]",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    1,
+    1,
+    256,
+    256
+   ],
+   "padded": [
+    1,
+    1,
+    256,
+    256
+   ],
+   "dtype": "BFLOAT16",
+   "layout": "TILE",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 64,
+   "mc": {
+    "layout": "WIDTH_SHARDED",
+    "buffer": "L1",
+    "shard": {
+     "grid": [
+      [
+       [
+        0,
+        0
+       ],
+       [
+        7,
+        0
+       ]
+      ]
+     ],
+     "shape": [
+      256,
+      32
+     ],
+     "orientation": "ROW_MAJOR"
+    }
+   }
+  },
+  "args": [
+   [
+    1,
+    1,
+    64,
+    1024
+   ]
+  ],
+  "kwargs": {
+   "memory_config": {
+    "MemoryConfig": {
+     "layout": "WIDTH_SHARDED",
+     "buffer": "L1",
+     "shard": {
+      "grid": [
+       [
+        [
+         0,
+         0
+        ],
+        [
+         7,
+         0
+        ]
+       ]
+      ],
+      "shape": [
+       64,
+       128
+      ],
+      "orientation": "ROW_MAJOR"
+     }
+    }
+   }
+  },
+  "refusal_r19": "ValueError: g6_reshape: memory_config MemoryConfig(memory_layout=TensorMemoryLayout::WIDTH_SHARDED,buffer_type=BufferType::L1,shard_spec=ShardSpec{grid=[{\"start",
+  "test": "test_reshape_width_shard[layout=Layout.TILE]",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    0,
+    5
+   ],
+   "padded": [
+    0,
+    5
+   ],
+   "dtype": "BFLOAT16",
+   "layout": "ROW_MAJOR",
+   "storage": "HOST",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": null,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "DRAM"
+   }
+  },
+  "args": [
+   [
+    0,
+    0,
+    5
+   ]
+  ],
+  "kwargs": {},
+  "refusal_r19": "ValueError: g6_reshape: shape entries must be positive or a single -1, got [0, 0, 5]",
+  "test": "test_reshape_zero_element[use_device=False-memory_config=None-ttnn_reshape=True-layout=Layout.ROW_MAJOR-input_shape=[0, ",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    0
+   ],
+   "padded": [
+    0
+   ],
+   "dtype": "BFLOAT16",
+   "layout": "ROW_MAJOR",
+   "storage": "HOST",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": null,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "DRAM"
+   }
+  },
+  "args": [
+   [
+    0,
+    1
+   ]
+  ],
+  "kwargs": {},
+  "refusal_r19": "ValueError: g6_reshape: shape entries must be positive or a single -1, got [0, 1]",
+  "test": "test_reshape_zero_element[use_device=False-memory_config=None-ttnn_reshape=True-layout=Layout.ROW_MAJOR-input_shape=[0]-",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    0
+   ],
+   "padded": [
+    0
+   ],
+   "dtype": "BFLOAT16",
+   "layout": "ROW_MAJOR",
+   "storage": "HOST",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": null,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "DRAM"
+   }
+  },
+  "args": [
+   [
+    1,
+    0
+   ]
+  ],
+  "kwargs": {},
+  "refusal_r19": "ValueError: g6_reshape: shape entries must be positive or a single -1, got [1, 0]",
+  "test": "test_reshape_zero_element[use_device=False-memory_config=None-ttnn_reshape=True-layout=Layout.ROW_MAJOR-input_shape=[0]-",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    5,
+    0
+   ],
+   "padded": [
+    5,
+    0
+   ],
+   "dtype": "BFLOAT16",
+   "layout": "ROW_MAJOR",
+   "storage": "HOST",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": null,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "DRAM"
+   }
+  },
+  "args": [
+   [
+    0,
+    5,
+    0
+   ]
+  ],
+  "kwargs": {},
+  "refusal_r19": "ValueError: g6_reshape: shape entries must be positive or a single -1, got [0, 5, 0]",
+  "test": "test_reshape_zero_element[use_device=False-memory_config=None-ttnn_reshape=True-layout=Layout.ROW_MAJOR-input_shape=[5, ",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    0,
+    5
+   ],
+   "padded": [
+    0,
+    32
+   ],
+   "dtype": "BFLOAT16",
+   "layout": "TILE",
+   "storage": "HOST",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": null,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "DRAM"
+   }
+  },
+  "args": [
+   [
+    0,
+    0,
+    5
+   ]
+  ],
+  "kwargs": {},
+  "refusal_r19": "ValueError: g6_reshape: shape entries must be positive or a single -1, got [0, 0, 5]",
+  "test": "test_reshape_zero_element[use_device=False-memory_config=None-ttnn_reshape=True-layout=Layout.TILE-input_shape=[0, 5]-ou",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    0
+   ],
+   "padded": [
+    32,
+    0
+   ],
+   "dtype": "BFLOAT16",
+   "layout": "TILE",
+   "storage": "HOST",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": null,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "DRAM"
+   }
+  },
+  "args": [
+   [
+    0,
+    1
+   ]
+  ],
+  "kwargs": {},
+  "refusal_r19": "ValueError: g6_reshape: shape entries must be positive or a single -1, got [0, 1]",
+  "test": "test_reshape_zero_element[use_device=False-memory_config=None-ttnn_reshape=True-layout=Layout.TILE-input_shape=[0]-outpu",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    0
+   ],
+   "padded": [
+    32,
+    0
+   ],
+   "dtype": "BFLOAT16",
+   "layout": "TILE",
+   "storage": "HOST",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": null,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "DRAM"
+   }
+  },
+  "args": [
+   [
+    1,
+    0
+   ]
+  ],
+  "kwargs": {},
+  "refusal_r19": "ValueError: g6_reshape: shape entries must be positive or a single -1, got [1, 0]",
+  "test": "test_reshape_zero_element[use_device=False-memory_config=None-ttnn_reshape=True-layout=Layout.TILE-input_shape=[0]-outpu",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    5,
+    0
+   ],
+   "padded": [
+    32,
+    0
+   ],
+   "dtype": "BFLOAT16",
+   "layout": "TILE",
+   "storage": "HOST",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": null,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "DRAM"
+   }
+  },
+  "args": [
+   [
+    0,
+    5,
+    0
+   ]
+  ],
+  "kwargs": {},
+  "refusal_r19": "ValueError: g6_reshape: shape entries must be positive or a single -1, got [0, 5, 0]",
+  "test": "test_reshape_zero_element[use_device=False-memory_config=None-ttnn_reshape=True-layout=Layout.TILE-input_shape=[5, 0]-ou",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    0,
+    5
+   ],
+   "padded": [
+    0,
+    5
+   ],
+   "dtype": "BFLOAT16",
+   "layout": "ROW_MAJOR",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 0,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "L1"
+   }
+  },
+  "args": [
+   [
+    0,
+    0,
+    5
+   ]
+  ],
+  "kwargs": {},
+  "refusal_r19": "ValueError: g6_reshape: shape entries must be positive or a single -1, got [0, 0, 5]",
+  "test": "test_reshape_zero_element[use_device=True-memory_config=MemoryConfig(memory_layout=TensorMemoryLayout::INTERLEAVED,buffe",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    0
+   ],
+   "padded": [
+    0
+   ],
+   "dtype": "BFLOAT16",
+   "layout": "ROW_MAJOR",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 0,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "L1"
+   }
+  },
+  "args": [
+   [
+    0,
+    1
+   ]
+  ],
+  "kwargs": {},
+  "refusal_r19": "ValueError: g6_reshape: shape entries must be positive or a single -1, got [0, 1]",
+  "test": "test_reshape_zero_element[use_device=True-memory_config=MemoryConfig(memory_layout=TensorMemoryLayout::INTERLEAVED,buffe",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    0
+   ],
+   "padded": [
+    0
+   ],
+   "dtype": "BFLOAT16",
+   "layout": "ROW_MAJOR",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 0,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "L1"
+   }
+  },
+  "args": [
+   [
+    1,
+    0
+   ]
+  ],
+  "kwargs": {},
+  "refusal_r19": "ValueError: g6_reshape: shape entries must be positive or a single -1, got [1, 0]",
+  "test": "test_reshape_zero_element[use_device=True-memory_config=MemoryConfig(memory_layout=TensorMemoryLayout::INTERLEAVED,buffe",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    5,
+    0
+   ],
+   "padded": [
+    5,
+    0
+   ],
+   "dtype": "BFLOAT16",
+   "layout": "ROW_MAJOR",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 0,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "L1"
+   }
+  },
+  "args": [
+   [
+    0,
+    5,
+    0
+   ]
+  ],
+  "kwargs": {},
+  "refusal_r19": "ValueError: g6_reshape: shape entries must be positive or a single -1, got [0, 5, 0]",
+  "test": "test_reshape_zero_element[use_device=True-memory_config=MemoryConfig(memory_layout=TensorMemoryLayout::INTERLEAVED,buffe",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    0,
+    5
+   ],
+   "padded": [
+    0,
+    32
+   ],
+   "dtype": "BFLOAT16",
+   "layout": "TILE",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 0,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "L1"
+   }
+  },
+  "args": [
+   [
+    0,
+    0,
+    5
+   ]
+  ],
+  "kwargs": {},
+  "refusal_r19": "ValueError: g6_reshape: shape entries must be positive or a single -1, got [0, 0, 5]",
+  "test": "test_reshape_zero_element[use_device=True-memory_config=MemoryConfig(memory_layout=TensorMemoryLayout::INTERLEAVED,buffe",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    0
+   ],
+   "padded": [
+    32,
+    0
+   ],
+   "dtype": "BFLOAT16",
+   "layout": "TILE",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 0,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "L1"
+   }
+  },
+  "args": [
+   [
+    0,
+    1
+   ]
+  ],
+  "kwargs": {},
+  "refusal_r19": "ValueError: g6_reshape: shape entries must be positive or a single -1, got [0, 1]",
+  "test": "test_reshape_zero_element[use_device=True-memory_config=MemoryConfig(memory_layout=TensorMemoryLayout::INTERLEAVED,buffe",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    0
+   ],
+   "padded": [
+    32,
+    0
+   ],
+   "dtype": "BFLOAT16",
+   "layout": "TILE",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 0,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "L1"
+   }
+  },
+  "args": [
+   [
+    1,
+    0
+   ]
+  ],
+  "kwargs": {},
+  "refusal_r19": "ValueError: g6_reshape: shape entries must be positive or a single -1, got [1, 0]",
+  "test": "test_reshape_zero_element[use_device=True-memory_config=MemoryConfig(memory_layout=TensorMemoryLayout::INTERLEAVED,buffe",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    5,
+    0
+   ],
+   "padded": [
+    32,
+    0
+   ],
+   "dtype": "BFLOAT16",
+   "layout": "TILE",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 0,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "L1"
+   }
+  },
+  "args": [
+   [
+    0,
+    5,
+    0
+   ]
+  ],
+  "kwargs": {},
+  "refusal_r19": "ValueError: g6_reshape: shape entries must be positive or a single -1, got [0, 5, 0]",
+  "test": "test_reshape_zero_element[use_device=True-memory_config=MemoryConfig(memory_layout=TensorMemoryLayout::INTERLEAVED,buffe",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    0,
+    5
+   ],
+   "padded": [
+    0,
+    5
+   ],
+   "dtype": "BFLOAT16",
+   "layout": "ROW_MAJOR",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 0,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "DRAM"
+   }
+  },
+  "args": [
+   [
+    0,
+    0,
+    5
+   ]
+  ],
+  "kwargs": {},
+  "refusal_r19": "ValueError: g6_reshape: shape entries must be positive or a single -1, got [0, 0, 5]",
+  "test": "test_reshape_zero_element[use_device=True-memory_config=None-ttnn_reshape=True-layout=Layout.ROW_MAJOR-input_shape=[0, 5",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    0
+   ],
+   "padded": [
+    0
+   ],
+   "dtype": "BFLOAT16",
+   "layout": "ROW_MAJOR",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 0,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "DRAM"
+   }
+  },
+  "args": [
+   [
+    0,
+    1
+   ]
+  ],
+  "kwargs": {},
+  "refusal_r19": "ValueError: g6_reshape: shape entries must be positive or a single -1, got [0, 1]",
+  "test": "test_reshape_zero_element[use_device=True-memory_config=None-ttnn_reshape=True-layout=Layout.ROW_MAJOR-input_shape=[0]-o",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    0
+   ],
+   "padded": [
+    0
+   ],
+   "dtype": "BFLOAT16",
+   "layout": "ROW_MAJOR",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 0,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "DRAM"
+   }
+  },
+  "args": [
+   [
+    1,
+    0
+   ]
+  ],
+  "kwargs": {},
+  "refusal_r19": "ValueError: g6_reshape: shape entries must be positive or a single -1, got [1, 0]",
+  "test": "test_reshape_zero_element[use_device=True-memory_config=None-ttnn_reshape=True-layout=Layout.ROW_MAJOR-input_shape=[0]-o",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    5,
+    0
+   ],
+   "padded": [
+    5,
+    0
+   ],
+   "dtype": "BFLOAT16",
+   "layout": "ROW_MAJOR",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 0,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "DRAM"
+   }
+  },
+  "args": [
+   [
+    0,
+    5,
+    0
+   ]
+  ],
+  "kwargs": {},
+  "refusal_r19": "ValueError: g6_reshape: shape entries must be positive or a single -1, got [0, 5, 0]",
+  "test": "test_reshape_zero_element[use_device=True-memory_config=None-ttnn_reshape=True-layout=Layout.ROW_MAJOR-input_shape=[5, 0",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    0,
+    5
+   ],
+   "padded": [
+    0,
+    32
+   ],
+   "dtype": "BFLOAT16",
+   "layout": "TILE",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 0,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "DRAM"
+   }
+  },
+  "args": [
+   [
+    0,
+    0,
+    5
+   ]
+  ],
+  "kwargs": {},
+  "refusal_r19": "ValueError: g6_reshape: shape entries must be positive or a single -1, got [0, 0, 5]",
+  "test": "test_reshape_zero_element[use_device=True-memory_config=None-ttnn_reshape=True-layout=Layout.TILE-input_shape=[0, 5]-out",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    0
+   ],
+   "padded": [
+    32,
+    0
+   ],
+   "dtype": "BFLOAT16",
+   "layout": "TILE",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 0,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "DRAM"
+   }
+  },
+  "args": [
+   [
+    0,
+    1
+   ]
+  ],
+  "kwargs": {},
+  "refusal_r19": "ValueError: g6_reshape: shape entries must be positive or a single -1, got [0, 1]",
+  "test": "test_reshape_zero_element[use_device=True-memory_config=None-ttnn_reshape=True-layout=Layout.TILE-input_shape=[0]-output",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    0
+   ],
+   "padded": [
+    32,
+    0
+   ],
+   "dtype": "BFLOAT16",
+   "layout": "TILE",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 0,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "DRAM"
+   }
+  },
+  "args": [
+   [
+    1,
+    0
+   ]
+  ],
+  "kwargs": {},
+  "refusal_r19": "ValueError: g6_reshape: shape entries must be positive or a single -1, got [1, 0]",
+  "test": "test_reshape_zero_element[use_device=True-memory_config=None-ttnn_reshape=True-layout=Layout.TILE-input_shape=[0]-output",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    5,
+    0
+   ],
+   "padded": [
+    32,
+    0
+   ],
+   "dtype": "BFLOAT16",
+   "layout": "TILE",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 0,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "DRAM"
+   }
+  },
+  "args": [
+   [
+    0,
+    5,
+    0
+   ]
+  ],
+  "kwargs": {},
+  "refusal_r19": "ValueError: g6_reshape: shape entries must be positive or a single -1, got [0, 5, 0]",
+  "test": "test_reshape_zero_element[use_device=True-memory_config=None-ttnn_reshape=True-layout=Layout.TILE-input_shape=[5, 0]-out",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    32,
+    32
+   ],
+   "padded": [
+    32,
+    32
+   ],
+   "dtype": "BFLOAT16",
+   "layout": "TILE",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 1,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "DRAM"
+   }
+  },
+  "args": [
+   [
+    1024
+   ]
+  ],
+  "kwargs": {
+   "memory_config": {
+    "MemoryConfig": {
+     "layout": "INTERLEAVED",
+     "buffer": "DRAM"
+    }
+   },
+   "pad_value": 7.0
+  },
+  "refusal_r19": "TypeError: _g6_reshape_strict() got an unexpected keyword argument 'pad_value'",
+  "test": "test_explicit_pad_value_on_padded_output_runs_native[rank1]",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    50,
+    64
+   ],
+   "padded": [
+    64,
+    64
+   ],
+   "dtype": "BFLOAT16",
+   "layout": "TILE",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 4,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "DRAM"
+   }
+  },
+  "args": [
+   [
+    100,
+    32
+   ]
+  ],
+  "kwargs": {
+   "memory_config": {
+    "MemoryConfig": {
+     "layout": "INTERLEAVED",
+     "buffer": "DRAM"
+    }
+   },
+   "pad_value": 7.0
+  },
+  "refusal_r19": "TypeError: _g6_reshape_strict() got an unexpected keyword argument 'pad_value'",
+  "test": "test_explicit_pad_value_on_padded_output_runs_native[rank2_h50]",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    1,
+    1,
+    2048,
+    64
+   ],
+   "padded": [
+    1,
+    1,
+    2048,
+    64
+   ],
+   "dtype": "UINT16",
+   "layout": "TILE",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 128,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "DRAM"
+   }
+  },
+  "args": [
+   [
+    1,
+    1,
+    4096,
+    32
+   ]
+  ],
+  "kwargs": {
+   "memory_config": {
+    "MemoryConfig": {
+     "layout": "INTERLEAVED",
+     "buffer": "DRAM"
+    }
+   }
+  },
+  "refusal_r19": "UnsupportedAxisValue: g6_reshape: dtype=DataType.UINT16 not in SUPPORTED [DataType.BFLOAT16, DataType.FLOAT32, DataType.INT32, DataType.UINT32, DataType.BFLOAT8",
+  "test": "test_reshape_codegen_lcm_16bit_every_bit_pattern[uint16]",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    2,
+    3,
+    64,
+    64
+   ],
+   "padded": [
+    2,
+    3,
+    64,
+    64
+   ],
+   "dtype": "UINT16",
+   "layout": "TILE",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 24,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "DRAM"
+   }
+  },
+  "args": [
+   [
+    2,
+    3,
+    128,
+    32
+   ]
+  ],
+  "kwargs": {
+   "memory_config": {
+    "MemoryConfig": {
+     "layout": "INTERLEAVED",
+     "buffer": "DRAM"
+    }
+   }
+  },
+  "refusal_r19": "UnsupportedAxisValue: g6_reshape: dtype=DataType.UINT16 not in SUPPORTED [DataType.BFLOAT16, DataType.FLOAT32, DataType.INT32, DataType.UINT32, DataType.BFLOAT8",
+  "test": "test_reshape_codegen_lcm_edge_shapes[batched-uint16]",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    1,
+    1,
+    128,
+    256
+   ],
+   "padded": [
+    1,
+    1,
+    128,
+    256
+   ],
+   "dtype": "FLOAT32",
+   "layout": "TILE",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 32,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "DRAM"
+   }
+  },
+  "args": [
+   [
+    1,
+    1,
+    256,
+    128
+   ]
+  ],
+  "kwargs": {
+   "memory_config": {
+    "MemoryConfig": {
+     "layout": "INTERLEAVED",
+     "buffer": "DRAM"
+    }
+   },
+   "sub_core_grids": {
+    "CoreRangeSet": [
+     [
+      [
+       1,
+       0
+      ],
+      [
+       1,
+       0
+      ]
+     ]
+    ]
+   }
+  },
+  "refusal_r19": "TypeError: _g6_reshape_strict() got an unexpected keyword argument 'sub_core_grids'",
+  "test": "test_reshape_codegen_lcm_multi_chunk_one_core[multi_block]",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    1,
+    1,
+    256,
+    512
+   ],
+   "padded": [
+    1,
+    1,
+    256,
+    512
+   ],
+   "dtype": "UINT16",
+   "layout": "TILE",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 128,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "DRAM"
+   }
+  },
+  "args": [
+   [
+    1,
+    1,
+    512,
+    256
+   ]
+  ],
+  "kwargs": {
+   "memory_config": {
+    "MemoryConfig": {
+     "layout": "INTERLEAVED",
+     "buffer": "DRAM"
+    }
+   },
+   "sub_core_grids": {
+    "CoreRangeSet": [
+     [
+      [
+       1,
+       0
+      ],
+      [
+       1,
+       0
+      ]
+     ]
+    ]
+   }
+  },
+  "refusal_r19": "TypeError: _g6_reshape_strict() got an unexpected keyword argument 'sub_core_grids'",
+  "test": "test_reshape_codegen_lcm_multi_chunk_one_core[multi_block_uint16]",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    1,
+    1,
+    1280,
+    96
+   ],
+   "padded": [
+    1,
+    1,
+    1280,
+    96
+   ],
+   "dtype": "FLOAT32",
+   "layout": "TILE",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 120,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "DRAM"
+   }
+  },
+  "args": [
+   [
+    1,
+    1,
+    768,
+    160
+   ]
+  ],
+  "kwargs": {
+   "memory_config": {
+    "MemoryConfig": {
+     "layout": "INTERLEAVED",
+     "buffer": "DRAM"
+    }
+   },
+   "sub_core_grids": {
+    "CoreRangeSet": [
+     [
+      [
+       1,
+       0
+      ],
+      [
+       1,
+       0
+      ]
+     ]
+    ]
+   }
+  },
+  "refusal_r19": "TypeError: _g6_reshape_strict() got an unexpected keyword argument 'sub_core_grids'",
+  "test": "test_reshape_codegen_lcm_multi_chunk_one_core[wrap]",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    1,
+    1,
+    1280,
+    96
+   ],
+   "padded": [
+    1,
+    1,
+    1280,
+    96
+   ],
+   "dtype": "BFLOAT16",
+   "layout": "TILE",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 120,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "DRAM"
+   }
+  },
+  "args": [
+   [
+    1,
+    1,
+    768,
+    160
+   ]
+  ],
+  "kwargs": {
+   "memory_config": {
+    "MemoryConfig": {
+     "layout": "INTERLEAVED",
+     "buffer": "DRAM"
+    }
+   },
+   "sub_core_grids": {
+    "CoreRangeSet": [
+     [
+      [
+       1,
+       0
+      ],
+      [
+       1,
+       0
+      ]
+     ]
+    ]
+   }
+  },
+  "refusal_r19": "TypeError: _g6_reshape_strict() got an unexpected keyword argument 'sub_core_grids'",
+  "test": "test_reshape_codegen_lcm_multi_chunk_one_core[wrap_bf16]",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    1,
+    1,
+    192,
+    96
+   ],
+   "padded": [
+    1,
+    1,
+    192,
+    96
+   ],
+   "dtype": "FLOAT32",
+   "layout": "TILE",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 18,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "DRAM"
+   }
+  },
+  "args": [
+   [
+    1,
+    1,
+    96,
+    192
+   ]
+  ],
+  "kwargs": {
+   "memory_config": {
+    "MemoryConfig": {
+     "layout": "INTERLEAVED",
+     "buffer": "DRAM"
+    }
+   },
+   "sub_core_grids": {
+    "CoreRangeSet": [
+     [
+      [
+       1,
+       0
+      ],
+      [
+       1,
+       0
+      ]
+     ]
+    ]
+   }
+  },
+  "refusal_r19": "TypeError: _g6_reshape_strict() got an unexpected keyword argument 'sub_core_grids'",
+  "test": "test_reshape_codegen_lcm_shrinks_write_batch_under_l1_pressure",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    1,
+    1,
+    64,
+    96
+   ],
+   "padded": [
+    1,
+    1,
+    64,
+    96
+   ],
+   "dtype": "UINT16",
+   "layout": "TILE",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 6,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "DRAM"
+   }
+  },
+  "args": [
+   [
+    1,
+    1,
+    32,
+    192
+   ]
+  ],
+  "kwargs": {
+   "memory_config": {
+    "MemoryConfig": {
+     "layout": "INTERLEAVED",
+     "buffer": "DRAM"
+    }
+   }
+  },
+  "refusal_r19": "UnsupportedAxisValue: g6_reshape: dtype=DataType.UINT16 not in SUPPORTED [DataType.BFLOAT16, DataType.FLOAT32, DataType.INT32, DataType.UINT32, DataType.BFLOAT8",
+  "test": "test_reshape_codegen_routing[tile_width_uint16]",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    1,
+    1,
+    2048,
+    64
+   ],
+   "padded": [
+    1,
+    1,
+    2048,
+    64
+   ],
+   "dtype": "FLOAT32",
+   "layout": "TILE",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 128,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "DRAM"
+   }
+  },
+  "args": [
+   [
+    1,
+    1,
+    4096,
+    32
+   ]
+  ],
+  "kwargs": {
+   "memory_config": {
+    "MemoryConfig": {
+     "layout": "INTERLEAVED",
+     "buffer": "DRAM"
+    }
+   },
+   "sub_core_grids": {
+    "CoreRangeSet": [
+     [
+      [
+       1,
+       0
+      ],
+      [
+       3,
+       6
+      ]
+     ]
+    ]
+   }
+  },
+  "refusal_r19": "TypeError: _g6_reshape_strict() got an unexpected keyword argument 'sub_core_grids'",
+  "test": "test_reshape_codegen_sub_core_grids[lcm_fp32]",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    1,
+    256,
+    4096
+   ],
+   "padded": [
+    1,
+    256,
+    4096
+   ],
+   "dtype": "BFLOAT16",
+   "layout": "ROW_MAJOR",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 256,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "DRAM"
+   }
+  },
+  "args": [
+   [
+    1,
+    256,
+    32,
+    128
+   ]
+  ],
+  "kwargs": {
+   "memory_config": {
+    "MemoryConfig": {
+     "layout": "INTERLEAVED",
+     "buffer": "DRAM"
+    }
+   },
+   "sub_core_grids": {
+    "CoreRangeSet": [
+     [
+      [
+       1,
+       0
+      ],
+      [
+       3,
+       6
+      ]
+     ]
+    ]
+   }
+  },
+  "refusal_r19": "TypeError: _g6_reshape_strict() got an unexpected keyword argument 'sub_core_grids'",
+  "test": "test_reshape_codegen_sub_core_grids[rm_split]",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    1,
+    1,
+    32,
+    100
+   ],
+   "padded": [
+    1,
+    1,
+    32,
+    128
+   ],
+   "dtype": "FLOAT32",
+   "layout": "TILE",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 4,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "DRAM"
+   }
+  },
+  "args": [
+   [
+    1,
+    1,
+    100,
+    32
+   ]
+  ],
+  "kwargs": {
+   "memory_config": {
+    "MemoryConfig": {
+     "layout": "INTERLEAVED",
+     "buffer": "DRAM"
+    }
+   },
+   "sub_core_grids": {
+    "CoreRangeSet": [
+     [
+      [
+       1,
+       0
+      ],
+      [
+       3,
+       6
+      ]
+     ]
+    ]
+   }
+  },
+  "refusal_r19": "TypeError: _g6_reshape_strict() got an unexpected keyword argument 'sub_core_grids'",
+  "test": "test_reshape_codegen_sub_core_grids[tile_mapped_fp32]",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    1,
+    1,
+    4,
+    1000
+   ],
+   "padded": [
+    1,
+    1,
+    32,
+    1024
+   ],
+   "dtype": "BFLOAT16",
+   "layout": "TILE",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 32,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "DRAM"
+   }
+  },
+  "args": [
+   [
+    1,
+    1,
+    125,
+    32
+   ]
+  ],
+  "kwargs": {
+   "memory_config": {
+    "MemoryConfig": {
+     "layout": "INTERLEAVED",
+     "buffer": "DRAM"
+    }
+   },
+   "sub_core_grids": {
+    "CoreRangeSet": [
+     [
+      [
+       1,
+       0
+      ],
+      [
+       3,
+       6
+      ]
+     ]
+    ]
+   }
+  },
+  "refusal_r19": "TypeError: _g6_reshape_strict() got an unexpected keyword argument 'sub_core_grids'",
+  "test": "test_reshape_codegen_sub_core_grids[tile_mapped_sliced]",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    1,
+    64,
+    1024
+   ],
+   "padded": [
+    1,
+    64,
+    1024
+   ],
+   "dtype": "BFLOAT16",
+   "layout": "TILE",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 64,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "DRAM"
+   }
+  },
+  "args": [
+   [
+    1,
+    64,
+    8,
+    128
+   ]
+  ],
+  "kwargs": {
+   "memory_config": {
+    "MemoryConfig": {
+     "layout": "INTERLEAVED",
+     "buffer": "DRAM"
+    }
+   },
+   "sub_core_grids": {
+    "CoreRangeSet": [
+     [
+      [
+       1,
+       0
+      ],
+      [
+       3,
+       6
+      ]
+     ]
+    ]
+   }
+  },
+  "refusal_r19": "TypeError: _g6_reshape_strict() got an unexpected keyword argument 'sub_core_grids'",
+  "test": "test_reshape_codegen_sub_core_grids[tile_rows]",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    1,
+    128,
+    1024
+   ],
+   "padded": [
+    1,
+    128,
+    1024
+   ],
+   "dtype": "BFLOAT16",
+   "layout": "TILE",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 128,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "DRAM"
+   }
+  },
+  "args": [
+   {
+    "Shape": [
+     1,
+     64,
+     1024
+    ]
+   }
+  ],
+  "kwargs": {},
+  "refusal_r19": "ValueError: g6_reshape: shape [1, 64, 1024] holds 65536 elements, input holds 131072",
+  "test": "test_reshape_codegen_view_on_larger_buffer[b1-entry=auto]",
+  "native_raises": false,
+  "calls": 2
+ },
+ {
+  "input": {
+   "shape": [
+    1,
+    64,
+    1024
+   ],
+   "padded": [
+    1,
+    64,
+    1024
+   ],
+   "dtype": "BFLOAT16",
+   "layout": "TILE",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 128,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "DRAM"
+   }
+  },
+  "args": [
+   [
+    1,
+    64,
+    8,
+    128
+   ]
+  ],
+  "kwargs": {
+   "memory_config": {
+    "MemoryConfig": {
+     "layout": "INTERLEAVED",
+     "buffer": "DRAM"
+    }
+   }
+  },
+  "refusal_r19": "RuntimeError: g6_reshape: input holds 128 pages, geometry expects 64",
+  "test": "test_reshape_codegen_view_on_larger_buffer[b1-entry=auto]",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    2,
+    128,
+    1024
+   ],
+   "padded": [
+    2,
+    128,
+    1024
+   ],
+   "dtype": "BFLOAT16",
+   "layout": "TILE",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 256,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "DRAM"
+   }
+  },
+  "args": [
+   {
+    "Shape": [
+     2,
+     64,
+     1024
+    ]
+   }
+  ],
+  "kwargs": {},
+  "refusal_r19": "ValueError: g6_reshape: shape [2, 64, 1024] holds 131072 elements, input holds 262144",
+  "test": "test_reshape_codegen_view_on_larger_buffer[b2-entry=auto]",
+  "native_raises": false,
+  "calls": 2
+ },
+ {
+  "input": {
+   "shape": [
+    2,
+    64,
+    1024
+   ],
+   "padded": [
+    2,
+    64,
+    1024
+   ],
+   "dtype": "BFLOAT16",
+   "layout": "TILE",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 256,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "DRAM"
+   }
+  },
+  "args": [
+   [
+    2,
+    64,
+    8,
+    128
+   ]
+  ],
+  "kwargs": {
+   "memory_config": {
+    "MemoryConfig": {
+     "layout": "INTERLEAVED",
+     "buffer": "DRAM"
+    }
+   }
+  },
+  "refusal_r19": "RuntimeError: g6_reshape: input holds 256 pages, geometry expects 128",
+  "test": "test_reshape_codegen_view_on_larger_buffer[b2-entry=auto]",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    1,
+    1,
+    4096,
+    64
+   ],
+   "padded": [
+    1,
+    1,
+    4096,
+    64
+   ],
+   "dtype": "FLOAT32",
+   "layout": "TILE",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 256,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "DRAM"
+   }
+  },
+  "args": [
+   {
+    "Shape": [
+     1,
+     1,
+     2048,
+     64
+    ]
+   }
+  ],
+  "kwargs": {},
+  "refusal_r19": "ValueError: g6_reshape: shape [1, 1, 2048, 64] holds 131072 elements, input holds 262144",
+  "test": "test_reshape_codegen_view_on_larger_buffer[lcm_fp32-entry=auto]",
+  "native_raises": false,
+  "calls": 2
+ },
+ {
+  "input": {
+   "shape": [
+    1,
+    1,
+    2048,
+    64
+   ],
+   "padded": [
+    1,
+    1,
+    2048,
+    64
+   ],
+   "dtype": "FLOAT32",
+   "layout": "TILE",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 256,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "DRAM"
+   }
+  },
+  "args": [
+   [
+    1,
+    1,
+    4096,
+    32
+   ]
+  ],
+  "kwargs": {
+   "memory_config": {
+    "MemoryConfig": {
+     "layout": "INTERLEAVED",
+     "buffer": "DRAM"
+    }
+   }
+  },
+  "refusal_r19": "RuntimeError: g6_reshape: input holds 256 pages, geometry expects 128",
+  "test": "test_reshape_codegen_view_on_larger_buffer[lcm_fp32-entry=auto]",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    96,
+    32
+   ],
+   "padded": [
+    96,
+    32
+   ],
+   "dtype": "FLOAT32",
+   "layout": "TILE",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 3,
+   "mc": {
+    "layout": "WIDTH_SHARDED",
+    "buffer": "DRAM",
+    "shard": {
+     "grid": [
+      [
+       [
+        0,
+        0
+       ],
+       [
+        2,
+        0
+       ]
+      ]
+     ],
+     "shape": [
+      96,
+      32
+     ],
+     "orientation": "ROW_MAJOR"
+    }
+   }
+  },
+  "args": [
+   [
+    90,
+    16
+   ]
+  ],
+  "kwargs": {
+   "padded_shape": [
+    96,
+    32
+   ]
+  },
+  "refusal_r19": "UnsupportedAxisValue: g6_reshape: input must be DRAM / L1 interleaved or L1 height / width / block sharded, got MemoryConfig(memory_layout=TensorMemoryLayout::W",
+  "test": "test_matmul_padding[dram_sharded-1_face_padded-input_a_value=4.0-input_b_value=2.0]",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    96,
+    32
+   ],
+   "padded": [
+    96,
+    32
+   ],
+   "dtype": "FLOAT32",
+   "layout": "TILE",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 3,
+   "mc": {
+    "layout": "WIDTH_SHARDED",
+    "buffer": "DRAM",
+    "shard": {
+     "grid": [
+      [
+       [
+        0,
+        0
+       ],
+       [
+        2,
+        0
+       ]
+      ]
+     ],
+     "shape": [
+      96,
+      32
+     ],
+     "orientation": "ROW_MAJOR"
+    }
+   }
+  },
+  "args": [
+   [
+    65,
+    16
+   ]
+  ],
+  "kwargs": {
+   "padded_shape": [
+    96,
+    32
+   ]
+  },
+  "refusal_r19": "UnsupportedAxisValue: g6_reshape: input must be DRAM / L1 interleaved or L1 height / width / block sharded, got MemoryConfig(memory_layout=TensorMemoryLayout::W",
+  "test": "test_matmul_padding[dram_sharded-2_faces_padded-input_a_value=4.0-input_b_value=2.0]",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    96,
+    32
+   ],
+   "padded": [
+    96,
+    32
+   ],
+   "dtype": "FLOAT32",
+   "layout": "TILE",
+   "storage": "DEVICE",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": 3,
+   "mc": {
+    "layout": "WIDTH_SHARDED",
+    "buffer": "DRAM",
+    "shard": {
+     "grid": [
+      [
+       [
+        0,
+        0
+       ],
+       [
+        2,
+        0
+       ]
+      ]
+     ],
+     "shape": [
+      96,
+      32
+     ],
+     "orientation": "ROW_MAJOR"
+    }
+   }
+  },
+  "args": [
+   [
+    96,
+    32
+   ]
+  ],
+  "kwargs": {
+   "padded_shape": [
+    96,
+    32
+   ]
+  },
+  "refusal_r19": "UnsupportedAxisValue: g6_reshape: input must be DRAM / L1 interleaved or L1 height / width / block sharded, got MemoryConfig(memory_layout=TensorMemoryLayout::W",
+  "test": "test_matmul_padding[dram_sharded-no_padding-input_a_value=4.0-input_b_value=2.0]",
+  "native_raises": false,
+  "calls": 1
+ },
+ {
+  "input": {
+   "shape": [
+    1,
+    2,
+    32,
+    2
+   ],
+   "padded": [
+    1,
+    2,
+    32,
+    2
+   ],
+   "dtype": "BFLOAT16",
+   "layout": "ROW_MAJOR",
+   "storage": "HOST",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": null,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "DRAM"
+   }
+  },
+  "args": [
+   [
+    1,
+    2,
+    8,
+    8
+   ]
+  ],
+  "kwargs": {},
+  "refusal_r19": "TypeError: ",
+  "test": "test_grid_sample_bilinear_weight_format[channels=32-align_corners=False-sharded_grid=False-grid_kind=bfloat16-input_dtyp",
+  "native_raises": false,
+  "calls": 16
+ },
+ {
+  "input": {
+   "shape": [
+    1,
+    2,
+    32,
+    2
+   ],
+   "padded": [
+    1,
+    2,
+    32,
+    2
+   ],
+   "dtype": "FLOAT32",
+   "layout": "ROW_MAJOR",
+   "storage": "HOST",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": null,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "DRAM"
+   }
+  },
+  "args": [
+   [
+    1,
+    2,
+    8,
+    8
+   ]
+  ],
+  "kwargs": {},
+  "refusal_r19": "TypeError: ",
+  "test": "test_grid_sample_bilinear_weight_format[channels=32-align_corners=False-sharded_grid=False-grid_kind=float32-input_dtype",
+  "native_raises": false,
+  "calls": 16
+ },
+ {
+  "input": {
+   "shape": [
+    1,
+    2,
+    32,
+    6
+   ],
+   "padded": [
+    1,
+    2,
+    32,
+    6
+   ],
+   "dtype": "BFLOAT16",
+   "layout": "ROW_MAJOR",
+   "storage": "HOST",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": null,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "DRAM"
+   }
+  },
+  "args": [
+   [
+    1,
+    2,
+    8,
+    24
+   ]
+  ],
+  "kwargs": {},
+  "refusal_r19": "TypeError: ",
+  "test": "test_grid_sample_bilinear_weight_format[channels=32-align_corners=False-sharded_grid=False-grid_kind=precomputed-input_d",
+  "native_raises": false,
+  "calls": 16
+ },
+ {
+  "input": {
+   "shape": [
+    2,
+    2,
+    96,
+    2
+   ],
+   "padded": [
+    2,
+    2,
+    96,
+    2
+   ],
+   "dtype": "BFLOAT16",
+   "layout": "ROW_MAJOR",
+   "storage": "HOST",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": null,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "DRAM"
+   }
+  },
+  "args": [
+   [
+    2,
+    2,
+    48,
+    4
+   ]
+  ],
+  "kwargs": {},
+  "refusal_r19": "TypeError: ",
+  "test": "test_grid_sample_nearest_batched_work_partition[grid_batching_factor=2-placement=custom_output-batch_size=2-batch_output",
+  "native_raises": false,
+  "calls": 8
+ },
+ {
+  "input": {
+   "shape": [
+    1,
+    2,
+    96,
+    2
+   ],
+   "padded": [
+    1,
+    2,
+    96,
+    2
+   ],
+   "dtype": "BFLOAT16",
+   "layout": "ROW_MAJOR",
+   "storage": "HOST",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": null,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "DRAM"
+   }
+  },
+  "args": [
+   [
+    1,
+    2,
+    48,
+    4
+   ]
+  ],
+  "kwargs": {},
+  "refusal_r19": "TypeError: ",
+  "test": "test_grid_sample_nearest_batched_work_partition[grid_batching_factor=2-placement=interleaved-batch_size=1-batch_output_c",
+  "native_raises": false,
+  "calls": 4
+ },
+ {
+  "input": {
+   "shape": [
+    3,
+    2,
+    96,
+    2
+   ],
+   "padded": [
+    3,
+    2,
+    96,
+    2
+   ],
+   "dtype": "BFLOAT16",
+   "layout": "ROW_MAJOR",
+   "storage": "HOST",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": null,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "DRAM"
+   }
+  },
+  "args": [
+   [
+    3,
+    2,
+    48,
+    4
+   ]
+  ],
+  "kwargs": {},
+  "refusal_r19": "TypeError: ",
+  "test": "test_grid_sample_nearest_batched_work_partition[grid_batching_factor=2-placement=interleaved-batch_size=3-batch_output_c",
+  "native_raises": false,
+  "calls": 4
+ },
+ {
+  "input": {
+   "shape": [
+    2,
+    2,
+    96,
+    2
+   ],
+   "padded": [
+    2,
+    2,
+    96,
+    2
+   ],
+   "dtype": "BFLOAT16",
+   "layout": "ROW_MAJOR",
+   "storage": "HOST",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": null,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "DRAM"
+   }
+  },
+  "args": [
+   [
+    2,
+    2,
+    32,
+    6
+   ]
+  ],
+  "kwargs": {},
+  "refusal_r19": "TypeError: ",
+  "test": "test_grid_sample_nearest_batched_work_partition[grid_batching_factor=3-placement=custom_output-batch_size=2-batch_output",
+  "native_raises": false,
+  "calls": 8
+ },
+ {
+  "input": {
+   "shape": [
+    1,
+    2,
+    96,
+    2
+   ],
+   "padded": [
+    1,
+    2,
+    96,
+    2
+   ],
+   "dtype": "BFLOAT16",
+   "layout": "ROW_MAJOR",
+   "storage": "HOST",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": null,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "DRAM"
+   }
+  },
+  "args": [
+   [
+    1,
+    2,
+    32,
+    6
+   ]
+  ],
+  "kwargs": {},
+  "refusal_r19": "TypeError: ",
+  "test": "test_grid_sample_nearest_batched_work_partition[grid_batching_factor=3-placement=interleaved-batch_size=1-batch_output_c",
+  "native_raises": false,
+  "calls": 4
+ },
+ {
+  "input": {
+   "shape": [
+    3,
+    2,
+    96,
+    2
+   ],
+   "padded": [
+    3,
+    2,
+    96,
+    2
+   ],
+   "dtype": "BFLOAT16",
+   "layout": "ROW_MAJOR",
+   "storage": "HOST",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": null,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "DRAM"
+   }
+  },
+  "args": [
+   [
+    3,
+    2,
+    32,
+    6
+   ]
+  ],
+  "kwargs": {},
+  "refusal_r19": "TypeError: ",
+  "test": "test_grid_sample_nearest_batched_work_partition[grid_batching_factor=3-placement=interleaved-batch_size=3-batch_output_c",
+  "native_raises": false,
+  "calls": 4
+ },
+ {
+  "input": {
+   "shape": [
+    2,
+    2,
+    96,
+    2
+   ],
+   "padded": [
+    2,
+    2,
+    96,
+    2
+   ],
+   "dtype": "BFLOAT16",
+   "layout": "ROW_MAJOR",
+   "storage": "HOST",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": null,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "DRAM"
+   }
+  },
+  "args": [
+   [
+    2,
+    2,
+    24,
+    8
+   ]
+  ],
+  "kwargs": {},
+  "refusal_r19": "TypeError: ",
+  "test": "test_grid_sample_nearest_batched_work_partition[grid_batching_factor=4-placement=custom_output-batch_size=2-batch_output",
+  "native_raises": false,
+  "calls": 8
+ },
+ {
+  "input": {
+   "shape": [
+    1,
+    2,
+    96,
+    2
+   ],
+   "padded": [
+    1,
+    2,
+    96,
+    2
+   ],
+   "dtype": "BFLOAT16",
+   "layout": "ROW_MAJOR",
+   "storage": "HOST",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": null,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "DRAM"
+   }
+  },
+  "args": [
+   [
+    1,
+    2,
+    24,
+    8
+   ]
+  ],
+  "kwargs": {},
+  "refusal_r19": "TypeError: ",
+  "test": "test_grid_sample_nearest_batched_work_partition[grid_batching_factor=4-placement=interleaved-batch_size=1-batch_output_c",
+  "native_raises": false,
+  "calls": 8
+ },
+ {
+  "input": {
+   "shape": [
+    3,
+    2,
+    96,
+    2
+   ],
+   "padded": [
+    3,
+    2,
+    96,
+    2
+   ],
+   "dtype": "BFLOAT16",
+   "layout": "ROW_MAJOR",
+   "storage": "HOST",
+   "tile": [
+    32,
+    32
+   ],
+   "buffer_pages": null,
+   "mc": {
+    "layout": "INTERLEAVED",
+    "buffer": "DRAM"
+   }
+  },
+  "args": [
+   [
+    3,
+    2,
+    24,
+    8
+   ]
+  ],
+  "kwargs": {},
+  "refusal_r19": "TypeError: ",
+  "test": "test_grid_sample_nearest_batched_work_partition[grid_batching_factor=4-placement=interleaved-batch_size=3-batch_output_c",
+  "native_raises": false,
+  "calls": 4
+ }
+]

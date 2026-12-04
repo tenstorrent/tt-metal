@@ -1,0 +1,21 @@
+KNOB MOVERS_PER_OWNER=2
+CHIP_RUN: target=0 run=r5_all_m2 rc=0 elapsed=17s reset=no dir=/localdev/pmilojevic/campaign/bh-qb-15/slots/chip3/generated/chip_runs/r5_all_m2
+F313     new    median=   465.5 min=   456.0 n=20
+Q2058    new    median=   803.5 min=   771.0 n=20
+Q2064    new    median=   890.5 min=   860.0 n=20
+Q2068    new    median=   726.5 min=   703.0 n=20
+Q2074    new    median=   854.5 min=   815.0 n=20
+Q2082    new    median=   739.0 min=   705.0 n=20
+Q2092    new    median=  1949.5 min=  1924.0 n=20
+Q2094    new    median=  1238.5 min=  1173.0 n=20
+Q2097    new    median=  1018.0 min=   974.0 n=20
+Q2099    new    median=  2108.5 min=  2082.0 n=20
+Q2121    new    median=   713.5 min=   697.0 n=20
+Q2127    new    median=   765.5 min=   744.0 n=20
+Q2131    new    median=   657.0 min=   630.0 n=20
+Q2137    new    median=   767.5 min=   739.0 n=20
+Q2154    new    median=   530.5 min=   524.0 n=20
+Q2161    new    median=   685.0 min=   670.0 n=20
+Q2164    new    median=   609.5 min=   590.0 n=20
+Q2168    new    median=   746.5 min=   711.0 n=20
+Q2173    new    median=   733.5 min=   701.0 n=20

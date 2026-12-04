@@ -1,0 +1,160 @@
+base c29s defs= op=10149 stock=3540 op/stock=2.8669 | op BR=10139 NC=9658 T0=7586 T2=7899 ok=1
+scan c29s defs=NSF_SCAN op=5041 stock=3521 op/stock=1.4317 | op BR=5033 NC=3919 T0=3475 T2=3766 ok=1
+scan_mf c29s defs=NSF_SCAN,NSF_WRITER_MF op=4977 stock=3529 op/stock=1.4103 | op BR=4977 NC=3926 T0=3475 T2=3786 ok=1
+scan_ord_mf c29s defs=NSF_SCAN,NSF_ORDER,NSF_WRITER_MF op=5059 stock=3539 op/stock=1.4295 | op BR=5058 NC=3735 T0=3269 T2=3569 ok=1
+scan_ord_ad c29s defs=NSF_SCAN,NSF_ORDER,NSF_WRITER_AD op=4881 stock=3526 op/stock=1.3843 | op BR=4866 NC=3726 T0=3269 T2=3562 ok=1
+scan_ord c29s defs=NSF_SCAN,NSF_ORDER op=5093 stock=3519 op/stock=1.4473 | op BR=5091 NC=3708 T0=3241 T2=3537 ok=1
+zones_soa c29s defs=NSF_SCAN,NSF_ORDER,NSF_WRITER_AD op=4969 BR=4960 NC=3919 T0=3339 T2=3629 ok=1
+scan_dc c29s defs=NSF_SCAN,NSF_DCACHE op=5056 stock=3539 op/stock=1.4287 | op BR=5049 NC=3936 T0=3483 T2=3785 ok=1
+scan_dc_mf c29s defs=NSF_SCAN,NSF_DCACHE,NSF_WRITER_MF op=4971 stock=3529 op/stock=1.4086 | op BR=4969 NC=3903 T0=3464 T2=3765 ok=1
+scan_dc_ord_mf c29s defs=NSF_SCAN,NSF_DCACHE,NSF_ORDER,NSF_WRITER_MF op=5083 stock=3533 op/stock=1.4387 | op BR=5083 NC=3764 T0=1921 T2=2236 ok=1
+scan_dc_ord_ad c29s defs=NSF_SCAN,NSF_DCACHE,NSF_ORDER,NSF_WRITER_AD op=4641 stock=3541 op/stock=1.3106 | op BR=4641 NC=3535 T0=1838 T2=2121 ok=1
+z_abl_exp c29s defs=NSF_SCAN,NSF_ABL_EXP_ONLY op=5793 BR=5793 NC=2319 T0=2210 T2=2519 ok=0
+z_abl_full c29s defs=NSF_SCAN op=5230 BR=5228 NC=4194 T0=3689 T2=3988 ok=1
+z_abl_full_dc c29s defs=NSF_SCAN,NSF_DCACHE op=5207 BR=5205 NC=4187 T0=3673 T2=3961 ok=1
+z_v2_exp c29s defs=NSF_SCAN,NSF_ABL_EXP_ONLY op=8064 BR=8063 NC=2422 T0=2310 T2=2619 ok=0
+z_v2_full c29s defs=NSF_SCAN op=4599 BR=4595 NC=3405 T0=3091 T2=3424 ok=1
+z_micro c29s defs=NSF_SCAN,NSF_MICRO op=22954 BR=22954 NC=21760 T0=21440 T2=21736 ok=1
+z_v3_full c29s defs=NSF_SCAN op=4698 BR=4691 NC=3517 T0=3197 T2=3521 ok=1
+ord_only c29s defs=NSF_ORDER op=9934 stock=3539 op/stock=2.8070 | op BR=9930 NC=9281 T0=7250 T2=7553 ok=1
+mf_only c29s defs=NSF_WRITER_MF op=10358 stock=3536 op/stock=2.9293 | op BR=10357 NC=9413 T0=7412 T2=7724 ok=1
+ord_mf_only c29s defs=NSF_ORDER,NSF_WRITER_MF op=10213 stock=3540 op/stock=2.8850 | op BR=10207 NC=9267 T0=7249 T2=7571 ok=1
+scan_v2 c29s defs=NSF_SCAN op=4235 stock=3527 op/stock=1.2007 | op BR=4233 NC=3017 T0=2733 T2=3036 ok=1
+v4_ord_ap c29s defs=NSF_ORDER,NSF_WRITER_AP op=10138 stock=3517 op/stock=2.8826 | op BR=10130 NC=9653 T0=7601 T2=7912 ok=1
+z_v4_ord_ap c29s defs=NSF_ORDER,NSF_WRITER_AP op=10599 BR=10593 NC=10118 T0=7991 T2=8301 ok=1
+v4_ord_ap c29s defs=NSF_ORDER,NSF_WRITER_AP op=4060 stock=3535 op/stock=1.1485 | op BR=4060 NC=2974 T0=1676 T2=2002 ok=1
+z_v4_ord_ap c29s defs=NSF_ORDER,NSF_WRITER_AP op=4497 BR=4496 NC=3310 T0=1941 T2=2227 ok=1
+v4 c29s defs= op=4133 stock=3533 op/stock=1.1698 | op BR=4132 NC=3244 T0=2919 T2=3214 ok=1
+v4_mf c29s defs=NSF_WRITER_MF op=4251 stock=3540 op/stock=1.2008 | op BR=4246 NC=3207 T0=2921 T2=3234 ok=1
+v4_ap c29s defs=NSF_WRITER_AP op=4037 stock=3531 op/stock=1.1433 | op BR=4036 NC=3216 T0=2910 T2=3221 ok=1
+v4_ord c29s defs=NSF_ORDER op=4104 stock=3533 op/stock=1.1616 | op BR=4103 NC=2922 T0=1679 T2=1993 ok=1
+v4_ord_mf c29s defs=NSF_ORDER,NSF_WRITER_MF op=4298 stock=3527 op/stock=1.2186 | op BR=4292 NC=2925 T0=1681 T2=1973 ok=1
+za_exp c29s defs=NSF_ABL_EXP_ONLY op=3380 BR=3380 NC=2450 T0=2322 T2=2616 ok=0
+za_nonan c29s defs=NSF_ABL_NO_NAN op=3730 BR=3721 NC=2875 T0=2672 T2=2981 ok=0
+za_full c29s defs= op=4570 BR=4558 NC=3682 T0=3334 T2=3633 ok=1
+v5_ap c29s defs=NSF_WRITER_AP op=3837 stock=3538 op/stock=1.0845 | op BR=3833 NC=2926 T0=2723 T2=3016 ok=1
+zv5_ap c29s defs=NSF_WRITER_AP op=4269 BR=4262 NC=3354 T0=3100 T2=3406 ok=1
+v5_ord_ap c29s defs=NSF_ORDER,NSF_WRITER_AP op=3886 stock=3536 op/stock=1.0990 | op BR=3886 NC=2727 T0=1623 T2=1933 ok=1
+v5_ord_ap_c29 c29 defs=NSF_ORDER,NSF_WRITER_AP op=3073 stock=3530 op/stock=0.8705 | op BR=3067 NC=1681 T0=1483 T2=1792 ok=2
+v5_c29 c29 defs= op=2897 stock=3535 op/stock=0.8195 | op BR=2887 NC=1879 T0=1807 T2=2121 ok=2
+v5_ap_c29 c29 defs=NSF_WRITER_AP op=3028 stock=3527 op/stock=0.8585 | op BR=3024 NC=1859 T0=1798 T2=2104 ok=2
+v5_ord_c29 c29 defs=NSF_ORDER op=2884 stock=3538 op/stock=0.8151 | op BR=2875 NC=1688 T0=1473 T2=1793 ok=2
+base_c29 c29 defs= op=2884 stock=3534 op/stock=0.8161 | op BR=2883 NC=1867 T0=1810 T2=2122 ok=2
+v5_ad_c29s c29s defs=NSF_WRITER_AD op=3980 stock=3533 op/stock=1.1265 | op BR=3980 NC=2986 T0=2716 T2=3031 ok=1
+v5_ap8_c29s c29s defs=NSF_WRITER_AP,NSF_AP_CHUNK8 op=3845 stock=3527 op/stock=1.0902 | op BR=3844 NC=2960 T0=2719 T2=3015 ok=1
+v5_ad_c29 c29 defs=NSF_WRITER_AD op=2979 stock=3531 op/stock=0.8437 | op BR=2979 NC=1873 T0=1804 T2=2120 ok=2
+v5_ap8_c29 c29 defs=NSF_WRITER_AP,NSF_AP_CHUNK8 op=3024 stock=3526 op/stock=0.8576 | op BR=3014 NC=1856 T0=1793 T2=2086 ok=2
+z29_def c29 defs= op=3317 BR=3313 NC=2308 T0=2199 T2=2495 ok=1
+z29_ad c29 defs=NSF_WRITER_AD op=3294 BR=3283 NC=2307 T0=2184 T2=2471 ok=1
+r_ad_c29 c29 defs=NSF_WRITER_AD op=2985 stock=3539 op/stock=0.8435 | op BR=2985 NC=1852 T0=1813 T2=2102 ok=2
+r_def_c29 c29 defs= op=2895 stock=3538 op/stock=0.8183 | op BR=2895 NC=1877 T0=1807 T2=2107 ok=2
+r_ad_c29 c29 defs=NSF_WRITER_AD op=2992 stock=3538 op/stock=0.8457 | op BR=2990 NC=1876 T0=1802 T2=2124 ok=2
+r_def_c29 c29 defs= op=2908 stock=3533 op/stock=0.8231 | op BR=2906 NC=1880 T0=1822 T2=2113 ok=2
+v5_ad3_c29 c29 defs=NSF_WRITER_AD op=2947 stock=3537 op/stock=0.8332 | op BR=2946 NC=1864 T0=1797 T2=2094 ok=2
+v5_ap3_c29 c29 defs=NSF_WRITER_AP op=3078 stock=3535 op/stock=0.8707 | op BR=3065 NC=1860 T0=1802 T2=2097 ok=2
+v5_ad3_c29s c29s defs=NSF_WRITER_AD op=3960 stock=3530 op/stock=1.1218 | op BR=3948 NC=2950 T0=2717 T2=3016 ok=1
+v5_ap3_c29s c29s defs=NSF_WRITER_AP op=3854 stock=3541 op/stock=1.0884 | op BR=3841 NC=2939 T0=2724 T2=3075 ok=1
+v5_ap32_c29 c29 defs=NSF_WRITER_AP,NSF_AP_CHUNK32 op=2928 stock=3534 op/stock=0.8285 | op BR=2922 NC=1884 T0=1803 T2=2097 ok=2
+v6_split c29s defs=NSF_SPLIT op=4243 stock=3535 op/stock=1.2003 | op BR=4239 NC=3036 T0=2607 T2=2901 ok=1
+v6_split_ad c29s defs=NSF_SPLIT,NSF_WRITER_AD op=3841 stock=3527 op/stock=1.0890 | op BR=3838 NC=3019 T0=2587 T2=2881 ok=1
+v6_split_ord_ad c29s defs=NSF_SPLIT,NSF_ORDER,NSF_WRITER_AD op=3767 stock=3534 op/stock=1.0659 | op BR=3757 NC=2750 T0=1667 T2=1956 ok=1
+zv6 c29s defs=NSF_SPLIT,NSF_ORDER,NSF_WRITER_AD op=4179 BR=4175 NC=3047 T0=1900 T2=2184 ok=1
+v7_steal c29s defs=NSF_STEAL op=4022 stock=3532 op/stock=1.1387 | op BR=4022 NC=2870 T0=2459 T2=2751 ok=1
+v7_steal_ord c29s defs=NSF_STEAL,NSF_ORDER op=4021 stock=3540 op/stock=1.1359 | op BR=4009 NC=2728 T0=1722 T2=2019 ok=1
+zv7 c29s defs=NSF_STEAL,NSF_ORDER op=4485 BR=4466 NC=3048 T0=1941 T2=2236 ok=1
+v7_steal_ord_dc c29s defs=NSF_STEAL,NSF_ORDER,NSF_DCACHE op=4020 stock=3529 op/stock=1.1391 | op BR=4011 NC=2685 T0=1724 T2=2021 ok=1
+v5_ord_ap_dc c29s defs=NSF_ORDER,NSF_WRITER_AP,NSF_DCACHE op=3973 stock=3539 op/stock=1.1226 | op BR=3964 NC=2821 T0=1646 T2=1945 ok=1
+v8_df_c29s c29s defs=NSF_WRITER_DF op=4647 stock=3522 op/stock=1.3194 | op BR=4646 NC=2931 T0=2697 T2=2991 ok=1
+v8_df_ord_c29s c29s defs=NSF_WRITER_DF,NSF_ORDER op=3899 stock=3525 op/stock=1.1061 | op BR=3894 NC=2742 T0=1622 T2=1901 ok=1
+v8_dfnp_ord_c29s c29s defs=NSF_WRITER_DF,NSF_DF_NOPEEK,NSF_ORDER op=3874 stock=3534 op/stock=1.0962 | op BR=3864 NC=2696 T0=1602 T2=1900 ok=1
+v8_df_c29 c29 defs=NSF_WRITER_DF op=3213 stock=3541 op/stock=0.9074 | op BR=3207 NC=1849 T0=1787 T2=2082 ok=2
+v8_df_ord_c29 c29 defs=NSF_WRITER_DF,NSF_ORDER op=3187 stock=3530 op/stock=0.9028 | op BR=3184 NC=1694 T0=1481 T2=1776 ok=2
+v8_dfnp_ord_c29 c29 defs=NSF_WRITER_DF,NSF_DF_NOPEEK,NSF_ORDER op=3095 stock=3532 op/stock=0.8763 | op BR=3095 NC=1684 T0=1480 T2=1775 ok=2
+z29_df c29 defs=NSF_WRITER_DF,NSF_DF_NOPEEK,NSF_ORDER op=3352 BR=3352 NC=1936 T0=1620 T2=1908 ok=1
+v6_split_ord_mf_c29s c29s defs=NSF_SPLIT,NSF_ORDER,NSF_WRITER_MF op=4006 stock=3538 op/stock=1.1323 | op BR=3998 NC=2796 T0=1696 T2=1988 ok=1
+v6_split_ord_ad_c29s c29s defs=NSF_SPLIT,NSF_ORDER,NSF_WRITER_AD op=3750 stock=3533 op/stock=1.0614 | op BR=3748 NC=2741 T0=1656 T2=1941 ok=1
+v5_ord_def_c29s c29s defs=NSF_ORDER op=3932 stock=3535 op/stock=1.1123 | op BR=3929 NC=2709 T0=1616 T2=1934 ok=1
+v6_split_ord_mf_c29 c29 defs=NSF_SPLIT,NSF_ORDER,NSF_WRITER_MF op=3033 stock=3536 op/stock=0.8577 | op BR=3029 NC=1719 T0=1496 T2=1811 ok=2
+v6_split_ord_ad_c29 c29 defs=NSF_SPLIT,NSF_ORDER,NSF_WRITER_AD op=2976 stock=3534 op/stock=0.8421 | op BR=2976 NC=1776 T0=1516 T2=1795 ok=2
+v5_ord_def_c29 c29 defs=NSF_ORDER op=2859 stock=3529 op/stock=0.8101 | op BR=2856 NC=1710 T0=1484 T2=1805 ok=2
+v9_stealwf_ord_c29s c29s defs=NSF_STEAL,NSF_STEAL_WF,NSF_ORDER op=4173 stock=3524 op/stock=1.1842 | op BR=4165 NC=2827 T0=1711 T2=2024 ok=1
+v9_stealwf_ord_c29 c29 defs=NSF_STEAL,NSF_STEAL_WF,NSF_ORDER op=2970 stock=3537 op/stock=0.8397 | op BR=2970 NC=1842 T0=1560 T2=1851 ok=2
+zv5o c29s defs=NSF_ORDER op=4383 BR=4376 NC=3043 T0=1862 T2=2159 ok=1
+za6_full c29s defs=NSF_SCAN6 op=4679 BR=4673 NC=3795 T0=3384 T2=3688 ok=1
+v10_ord_fr c29s defs=NSF_ORDER,NSF_FASTREWRITE op=3886 stock=3525 op/stock=1.1024 | op BR=3879 NC=2715 T0=1614 T2=1917 ok=1
+v10_split_ord_ad_fr c29s defs=NSF_SPLIT,NSF_ORDER,NSF_WRITER_AD,NSF_FASTREWRITE op=3681 stock=3538 op/stock=1.0404 | op BR=3676 NC=2718 T0=1650 T2=1933 ok=1
+v11_ord_adp_fr_c29s c29s defs=NSF_ORDER,NSF_WRITER_AD,NSF_AD_PREV,NSF_FASTREWRITE op=3764 stock=3536 op/stock=1.0645 | op BR=3759 NC=2753 T0=1619 T2=1943 ok=1
+v11_split_ord_adp_fr_c29s c29s defs=NSF_SPLIT,NSF_ORDER,NSF_WRITER_AD,NSF_AD_PREV,NSF_FASTREWRITE op=3918 stock=3538 op/stock=1.1074 | op BR=3917 NC=2728 T0=1659 T2=1941 ok=1
+v11_ord_adp_fr_c29 c29 defs=NSF_ORDER,NSF_WRITER_AD,NSF_AD_PREV,NSF_FASTREWRITE op=2944 stock=3530 op/stock=0.8340 | op BR=2934 NC=1686 T0=1476 T2=1789 ok=2
+v11_split_ord_adp_fr_c29 c29 defs=NSF_SPLIT,NSF_ORDER,NSF_WRITER_AD,NSF_AD_PREV,NSF_FASTREWRITE op=3063 stock=3533 op/stock=0.8670 | op BR=3056 NC=1719 T0=1517 T2=1804 ok=2
+v10_ord_fr_c29 c29 defs=NSF_ORDER,NSF_FASTREWRITE op=2867 stock=3537 op/stock=0.8106 | op BR=2867 NC=1690 T0=1479 T2=1792 ok=2
+v11b_ord_adp_fr_c29 c29 defs=NSF_ORDER,NSF_WRITER_AD,NSF_AD_PREV,NSF_FASTREWRITE op=2944 stock=3531 op/stock=0.8338 | op BR=2937 NC=1686 T0=1490 T2=1795 ok=2
+v5_ord_def_c29b c29 defs=NSF_ORDER op=2874 stock=3532 op/stock=0.8137 | op BR=2865 NC=1696 T0=1477 T2=1809 ok=2
+zdf c29s defs=NSF_WRITER_DF,NSF_DF_NOPEEK,NSF_ORDER,NSF_FASTREWRITE op=4243 BR=4233 NC=2943 T0=1827 T2=2111 ok=1
+v12_df2_ord_fr_c29s c29s defs=NSF_WRITER_DF,NSF_ORDER,NSF_FASTREWRITE op=3663 stock=3535 op/stock=1.0362 | op BR=3663 NC=2688 T0=1604 T2=1902 ok=1
+v12_df2_ord_fr_c29 c29 defs=NSF_WRITER_DF,NSF_ORDER,NSF_FASTREWRITE op=3037 stock=3539 op/stock=0.8582 | op BR=3036 NC=1739 T0=1473 T2=1781 ok=2
+pad_c29 c29 defs=NSF_ORDER,NSF_FASTREWRITE,NSF_PAD_TEST op=2948 stock=3524 op/stock=0.8365 | op BR=2947 NC=1685 T0=1483 T2=1785 ok=2
+v13_split_df2_ord_fr_c29s c29s defs=NSF_SPLIT,NSF_WRITER_DF,NSF_ORDER,NSF_FASTREWRITE op=4177 stock=3539 op/stock=1.1803 | op BR=4176 NC=2726 T0=1657 T2=1943 ok=0
+v13_split_df2_ord_fr_c29 c29 defs=NSF_SPLIT,NSF_WRITER_DF,NSF_ORDER,NSF_FASTREWRITE op=3083 stock=3538 op/stock=0.8714 | op BR=3083 NC=1751 T0=1502 T2=1786 ok=2
+v13b_split_df2_ord_fr c29s defs=NSF_SPLIT,NSF_WRITER_DF,NSF_ORDER,NSF_FASTREWRITE op=4189 stock=3531 op/stock=1.1863 | op BR=4187 NC=2727 T0=1652 T2=1938 ok=1
+v14_df2lazy_c29 c29 defs=NSF_WRITER_DF,NSF_DF_LAZY,NSF_ORDER,NSF_FASTREWRITE op=2987 stock=3530 op/stock=0.8462 | op BR=2987 NC=1690 T0=1484 T2=1776 ok=2
+v14_df2lazy_c29s c29s defs=NSF_WRITER_DF,NSF_DF_LAZY,NSF_ORDER,NSF_FASTREWRITE op=3670 stock=3522 op/stock=1.0420 | op BR=3653 NC=2722 T0=1614 T2=1911 ok=1
+v15_df2lazy_ni_c29 c29 defs=NSF_WRITER_DF,NSF_DF_LAZY,NSF_ORDER,NSF_FASTREWRITE op=2890 stock=3535 op/stock=0.8175 | op BR=2884 NC=1707 T0=1482 T2=1784 ok=2
+v15_df2lazy_ni_c29s c29s defs=NSF_WRITER_DF,NSF_DF_LAZY,NSF_ORDER,NSF_FASTREWRITE op=3540 stock=3521 op/stock=1.0054 | op BR=3533 NC=2704 T0=1634 T2=1928 ok=1
+v16_df2lazy_ni_sni_c29s c29s defs=NSF_WRITER_DF,NSF_DF_LAZY,NSF_ORDER,NSF_FASTREWRITE,NSF_SCAN_NOINLINE op=4148 stock=3522 op/stock=1.1777 | op BR=4143 NC=2900 T0=1655 T2=1979 ok=1
+v16_df2eager_ni_c29s c29s defs=NSF_WRITER_DF,NSF_ORDER,NSF_FASTREWRITE op=3564 stock=3531 op/stock=1.0093 | op BR=3564 NC=2749 T0=1624 T2=1913 ok=1
+v16_df2lazy_ni_sni_c29 c29 defs=NSF_WRITER_DF,NSF_DF_LAZY,NSF_ORDER,NSF_FASTREWRITE,NSF_SCAN_NOINLINE op=2907 stock=3529 op/stock=0.8237 | op BR=2888 NC=1702 T0=1499 T2=1821 ok=2
+v16_df2eager_ni_c29 c29 defs=NSF_WRITER_DF,NSF_ORDER,NSF_FASTREWRITE op=2996 stock=3537 op/stock=0.8470 | op BR=2984 NC=1696 T0=1476 T2=1782 ok=2
+v17_cand_c29s c29s defs=NSF_WRITER_DF,NSF_DF_LAZY,NSF_ORDER,NSF_FASTREWRITE op=4095 stock=3538 op/stock=1.1574 | op BR=4080 NC=2851 T0=1623 T2=1921 ok=1
+v17_cand_c29 c29 defs=NSF_WRITER_DF,NSF_DF_LAZY,NSF_ORDER,NSF_FASTREWRITE op=2907 stock=3539 op/stock=0.8214 | op BR=2894 NC=1699 T0=1482 T2=1779 ok=2
+v17b_cand_c29s c29s defs=NSF_WRITER_DF,NSF_DF_LAZY,NSF_ORDER,NSF_FASTREWRITE op=4107 stock=3532 op/stock=1.1628 | op BR=4107 NC=2881 T0=1653 T2=1961 ok=1
+v17b_cand_c29 c29 defs=NSF_WRITER_DF,NSF_DF_LAZY,NSF_ORDER,NSF_FASTREWRITE op=2881 stock=3519 op/stock=0.8187 | op BR=2876 NC=1685 T0=1476 T2=1784 ok=2
+v15r_cand_c29s c29s defs=NSF_WRITER_DF,NSF_DF_LAZY,NSF_ORDER,NSF_FASTREWRITE op=3543 stock=3544 op/stock=0.9997 | op BR=3530 NC=2726 T0=1630 T2=1939 ok=1
+v15r_cand_c29s c29s defs=NSF_WRITER_DF,NSF_DF_LAZY,NSF_ORDER,NSF_FASTREWRITE op=3561 stock=3534 op/stock=1.0076 | op BR=3544 NC=2728 T0=1621 T2=1916 ok=1
+v18_a16 c29s defs=NSF_WRITER_DF,NSF_DF_LAZY,NSF_ORDER,NSF_FASTREWRITE,NSF_ALIGN16 op=3619 stock=3539 op/stock=1.0226 | op BR=3615 NC=2806 T0=1633 T2=1948 ok=1
+v18_a32 c29s NO_OP_ROWS ok=0
+cand_c29s c29s defs= op=3541 stock=3530 op/stock=1.0031 | op BR=3539 NC=2728 T0=1618 T2=1927 ok=0
+cand_c29 c29 defs= op=2904 stock=3539 op/stock=0.8206 | op BR=2898 NC=1696 T0=1485 T2=1798 ok=1
+cand_c29s c29s defs= op=3561 stock=3529 op/stock=1.0091 | op BR=3557 NC=2743 T0=1611 T2=1910 ok=1
+cand_c29 c29 defs= op=2886 stock=3547 op/stock=0.8136 | op BR=2886 NC=1723 T0=1480 T2=1793 ok=2
+cand2_c29s c29s defs= op=3558 stock=3551 op/stock=1.0020 | op BR=3558 NC=2733 T0=1613 T2=1933 ok=1
+cand2_c29 c29 defs= op=2892 stock=3533 op/stock=0.8186 | op BR=2890 NC=1742 T0=1486 T2=1786 ok=2
+sweep_base c29 defs= op=2889 stock=3530 op/stock=0.8184 | op BR=2889 NC=1860 T0=1823 T2=2131 ok=2
+sweep_cand c29 defs= op=2916 stock=3538 op/stock=0.8242 | op BR=2910 NC=1707 T0=1485 T2=1787 ok=2
+sweep_cand c43 defs= op=9143 stock=15235 op/stock=0.6001 | op BR=9140 NC=5968 T0=5851 T2=7824 ok=2
+sweep_base c43 defs= op=7921 stock=15248 op/stock=0.5195 | op BR=7915 NC=5186 T0=4992 T2=6704 ok=2
+sweep_base c29s defs= op=10130 stock=3544 op/stock=2.8584 | op BR=10130 NC=9644 T0=7583 T2=7905 ok=1
+sweep_cand c29s defs= op=3560 stock=3536 op/stock=1.0068 | op BR=3560 NC=2740 T0=1610 T2=1927 ok=1
+sweep_cand c20 defs= op=983 stock=1164 op/stock=0.8445 | op BR=983 NC=639 T0=607 T2=864 ok=2
+sweep_base c20 defs= op=912 stock=1167 op/stock=0.7815 | op BR=900 NC=611 T0=651 T2=887 ok=2
+sweep_base c37 defs= op=4574 stock=6883 op/stock=0.6645 | op BR=4573 NC=2590 T0=1041 T2=1569 ok=2
+sweep_cand c37 defs= op=4744 stock=6873 op/stock=0.6902 | op BR=4740 NC=2521 T0=1039 T2=1559 ok=2
+sweep_cand c48 defs= op=3059 stock=6682 op/stock=0.4578 | op BR=3058 NC=1658 T0=805 T2=1270 ok=2
+sweep_base c48 defs= op=2941 stock=6679 op/stock=0.4403 | op BR=2935 NC=1673 T0=802 T2=1257 ok=2
+sweep_base L12 defs= op=4593 stock=6878 op/stock=0.6678 | op BR=4588 NC=2591 T0=1041 T2=1562 ok=2
+sweep_cand L12 defs= op=4731 stock=6876 op/stock=0.6880 | op BR=4731 NC=2515 T0=1038 T2=1567 ok=2
+sweep_cand L13 defs= op=3050 stock=6679 op/stock=0.4567 | op BR=3044 NC=1652 T0=802 T2=1255 ok=2
+sweep_base L13 defs= op=2946 stock=6679 op/stock=0.4411 | op BR=2946 NC=1672 T0=802 T2=1273 ok=2
+sweep_base c276 defs= op=40134 stock=40907 op/stock=0.9811 | op BR=40092 NC=35260 T0=35526 T2=39613 ok=2
+sweep_cand c276 defs= op=40095 stock=41093 op/stock=0.9757 | op BR=40044 NC=35239 T0=35504 T2=39421 ok=2
+sweep_cand c2017 defs= op=5302 stock=5612 op/stock=0.9448 | op BR=5299 NC=4005 T0=4162 T2=4487 ok=2
+sweep_base c2017 defs= op=5247 stock=5602 op/stock=0.9366 | op BR=5245 NC=3921 T0=4047 T2=4393 ok=2
+sweep3_cand c29s defs= op=3558 stock=3530 op/stock=1.0079 | op BR=3558 NC=2711 T0=1627 T2=1944 ok=1
+sweep3_cand c43 defs= op=8019 stock=15248 op/stock=0.5259 | op BR=8019 NC=5250 T0=4702 T2=6763 ok=2
+sweep3_cand c20 defs= op=907 stock=1161 op/stock=0.7812 | op BR=906 NC=633 T0=608 T2=873 ok=2
+sweep3_cand c37 defs= op=4596 stock=6876 op/stock=0.6684 | op BR=4575 NC=2513 T0=1043 T2=1565 ok=2
+sweep4_base c29 defs= op=2890 stock=3531 op/stock=0.8185 | op BR=2888 NC=1856 T0=1811 T2=2121 ok=2
+sweep4_cand c29 defs= op=2839 stock=3530 op/stock=0.8042 | op BR=2836 NC=1698 T0=1490 T2=1801 ok=2
+sweep4_cand c48 defs= op=2953 stock=6686 op/stock=0.4417 | op BR=2950 NC=1649 T0=810 T2=1267 ok=2
+sweep4_base c48 defs= op=2952 stock=6680 op/stock=0.4419 | op BR=2950 NC=1667 T0=813 T2=1261 ok=2
+sweep4_base L12 defs= op=4583 stock=6886 op/stock=0.6656 | op BR=4574 NC=2581 T0=1041 T2=1569 ok=2
+sweep4_cand L12 defs= op=4569 stock=6888 op/stock=0.6633 | op BR=4563 NC=2524 T0=1041 T2=1572 ok=2
+sweep4_cand L13 defs= op=2945 stock=6679 op/stock=0.4409 | op BR=2939 NC=1650 T0=809 T2=1267 ok=2
+sweep4_base L13 defs= op=2943 stock=6673 op/stock=0.4410 | op BR=2938 NC=1673 T0=807 T2=1269 ok=2
+sweep4_base c276 defs= op=40298 stock=40167 op/stock=1.0033 | op BR=40256 NC=35781 T0=36097 T2=39691 ok=2
+sweep4_cand c276 defs= op=40213 stock=40985 op/stock=0.9812 | op BR=40181 NC=34939 T0=35554 T2=39402 ok=2
+sweep4_cand c2017 defs= op=5199 stock=5639 op/stock=0.9220 | op BR=5192 NC=3896 T0=4064 T2=4386 ok=2
+sweep4_base c2017 defs= op=5180 stock=5626 op/stock=0.9207 | op BR=5179 NC=3861 T0=4026 T2=4350 ok=2
+zcand c29s defs= op=4027 BR=4014 NC=3098 T0=1888 T2=2186 ok=1
+menu_v5_alone c29s defs= op=3936 stock=3534 op/stock=1.1138 | op BR=3936 NC=2956 T0=2719 T2=3008 ok=1
+menu_v5_fr c29s defs=NSF_FASTREWRITE op=3938 stock=3524 op/stock=1.1175 | op BR=3938 NC=2956 T0=2722 T2=3030 ok=1

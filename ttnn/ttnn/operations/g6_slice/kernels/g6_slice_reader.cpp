@@ -53,7 +53,7 @@ void kernel_main() {
     // from cb_x_shard (a CB on x's shard), only tiles of other shards go through the sharded accessor.
     constexpr bool SHARDED = get_compile_time_arg_val(18) != 0;
     constexpr uint32_t walk_wt = get_compile_time_arg_val(19);
-    // device_begin_copy: starts[begin_slot] is read on device; min(idx / 32, begin_clamp_q) quanta of
+    // device_begin_copy: starts[begin_slot] is read on device; min(idx / begin_quantum, begin_clamp_q) quanta of
     // begin_unit_pages input pages (or begin_unit_bytes of each stick) are added to the walk.
     constexpr bool DEVICE_BEGIN = get_compile_time_arg_val(20) != 0;
     constexpr uint32_t begin_slot = get_compile_time_arg_val(21);
@@ -76,7 +76,9 @@ void kernel_main() {
     constexpr bool AFFINE = get_compile_time_arg_val(32) != 0;
     constexpr uint32_t page_stride = get_compile_time_arg_val(33);
     constexpr bool COALESCE = get_compile_time_arg_val(34) != 0;
-    constexpr auto x_args = TensorAccessorArgs<35>();
+    // Begin quantum of device_begin_copy: 32 on the last two dims (tile), 1 on a lead dim (exact begin).
+    constexpr uint32_t begin_quantum = get_compile_time_arg_val(35);
+    constexpr auto x_args = TensorAccessorArgs<36>();
     [[maybe_unused]] constexpr auto starts_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
     static_assert(!(SHARDED && STICKS), "shard_gather is a tile walk");
     static_assert(!(LEFT_HALF_LAST_COL && W_SHIFT), "col_realign picks its own face halves");
@@ -157,7 +159,7 @@ void kernel_main() {
         const uint32_t land = scratch + g6_slice::stick_read_land(0, scratch);
         noc_async_read(starts.get_noc_addr(0), land, starts_bytes);
         noc_async_read_barrier();
-        uint32_t quanta = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(land)[begin_slot] / g6_slice::TILE_DIM;
+        uint32_t quanta = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(land)[begin_slot] / begin_quantum;
         quanta = quanta < begin_clamp_q ? quanta : begin_clamp_q;  // reads stay inside x for any value
         walk.in_page += quanta * begin_unit_pages;
         stick_byte_offset += quanta * begin_unit_bytes;

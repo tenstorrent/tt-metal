@@ -1,0 +1,576 @@
+--- kernels/g6_embedding_reader.cpp	2026-11-28 21:07:20.052691702 +0100
++++ perf_experiments/dual_noc_gather/kernels/dng_reader.cpp	2026-11-28 21:25:32.324111180 +0100
+@@ -1,40 +1,35 @@
+ // SPDX-FileCopyrightText: © 2026 Tenstorrent Inc.
+ // SPDX-License-Identifier: Apache-2.0
+
+-// g6_embedding reader (NCRISC / NoC0).
++// dual_noc_gather experiment reader (NCRISC). Derived from the op's g6_embedding_reader.cpp
++// (read_trid_depth == 0 path only: the op ships READ_TRID_DEPTH = 0).
+ //
+-// Per core: a contiguous range of units u in [unit_begin, unit_begin + num_units);
+-// unit u = (tile_row = u / width_chunks, chunk = u % width_chunks), 32 token slots x
+-// block_width_tiles tile-columns. Units are processed in blocks of block_tile_rows.
++// CT arg gather_mode:
++//   0 : baseline - every row read on noc_index (NoC0), one drain barrier per block.
++//   1 : NCRISC alternates row reads between NoC0 and NoC1 (row t -> NoC t & 1); barrier on both.
++//       NoC1 is used only for reads by this RISC (the writer on BRISC/NoC1 issues only writes),
++//       so the dedicated-mode NoC1 read counter is this RISC's alone; it is seeded here with
++//       noc_local_state_init(1) because the firmware seeds only NOC_INDEX.
++//   2 : split with BRISC - this RISC gathers token rows [0, 16) of every unit on NoC0, the writer
++//       kernel gathers rows [16, 32) on NoC1 into the same reserved CB region. Handshake through
++//       four semaphores (same-core L1 words): GO = k+1 / WPTR / SLOTS published after this RISC
++//       reserved block k, LANDED = k+1 published by the writer once its half of block k landed.
+ //
+-// Block operations (op_design.md -> Block schedule):
+-//   fetch_index_block  : one <=128 B index read per tile-row of the block into the
+-//                        reader-private slot ring (no barrier of its own). A TILE index
+-//                        (regime R2) is read as two 64 B face rows into the same slot.
+-//   gather_rows_block  : every valid slot's index value (read in L1, on device) becomes
+-//                        a table page id; one row-chunk read per valid slot.
+-//   fill_padding_block : rows past `valid` in a partial tile-row are zero-filled with
+-//                        local NoC reads from MEM_ZEROS (no DRAM traffic).
+-// Block retirement (CT arg read_trid_depth = T):
+-//   T == 0 : one drain-everything noc_async_read_barrier() per block; the index read of
+-//            block k+1 is issued before it, so its latency hides under block k's rows.
+-//   T >= 1 : trid sliding window (examples/trid_double_issue). Block k's row reads carry
+-//            transaction id (k % T) + 1; once T blocks are outstanding the OLDEST is retired
+-//            with a per-id barrier and pushed, so newer blocks stay on the wire. The CB write
+-//            pointer lags the in-flight blocks, so block k lands `in_flight` block-slots past
+-//            get_write_ptr(), wrapped at the end of cb_gathered_rows (sized row_cb_depth
+-//            blocks). Index reads carry their own id (T + 1); block k+1's index read is issued
+-//            BEFORE block k's rows so it has landed by the time block k+1 is gathered.
+-//
+-// Helper note: read_sticks_for_tilize cannot express a gather (its page ids are
+-// consecutive; here each page id is a device-read index value), so the reads are raw
+-// NoC reads through TensorAccessor (see op_design.md -> Helpers considered and rejected).
++// Raw NoC reads, no kernel_lib helper: read_sticks_for_tilize cannot express a gather.
+
+ #include <cstdint>
+
+ #include "api/dataflow/dataflow_api.h"
+ #include "g6_embedding_zones.hpp"
+-#include "ttnn/cpp/ttnn/kernel_lib/local_copy_helpers_dataflow.hpp"
++
++// Dedicated-NoC mode keeps per-RISC software read/write counters seeded from the NIU only for
++// NOC_INDEX; a RISC that also reads on the other NoC (or shares a NoC with the other RISC's reads)
++// reseeds them. Dynamic-NoC mode (gather_mode 3) keeps its own per-RISC counters: nothing to do.
++FORCE_INLINE void seed_counters(uint8_t noc) {
++    if constexpr (noc_mode == DM_DEDICATED_NOC) {
++        noc_local_state_init(noc);
++    }
++}
+
+ void kernel_main() {
+     constexpr uint32_t cb_index_slots = get_compile_time_arg_val(0);
+@@ -47,9 +42,9 @@
+     constexpr uint32_t tokens_per_image = get_compile_time_arg_val(7);
+     constexpr uint32_t index_page_bytes = get_compile_time_arg_val(8);
+     constexpr uint32_t weight_page_bytes = get_compile_time_arg_val(9);
+-    constexpr bool index_is_tile = get_compile_time_arg_val(10) != 0;  // regime R2: TILE index tensor
+-    constexpr uint32_t read_trid_depth = get_compile_time_arg_val(11);  // 0 = full barrier per block
+-    constexpr uint32_t row_cb_depth = get_compile_time_arg_val(12);     // blocks in cb_gathered_rows
++    constexpr bool index_is_tile = get_compile_time_arg_val(10) != 0;
++    constexpr uint32_t gather_mode = get_compile_time_arg_val(11);
++    constexpr uint32_t split_row = get_compile_time_arg_val(12);  // mode 2: first row the writer gathers
+     constexpr auto index_args = TensorAccessorArgs<13>();
+     constexpr auto weight_args = TensorAccessorArgs<index_args.next_compile_time_args_offset()>();
+
+@@ -59,21 +54,65 @@
+     const uint32_t num_units = get_arg_val<uint32_t>(3);
+
+     constexpr uint32_t tile_height = 32;
+-    constexpr uint32_t elem_bytes = 2;                                     // bf16
+-    constexpr uint32_t chunk_bytes = block_width_tiles * 32 * elem_bytes;  // one row chunk
+-    constexpr uint32_t slot_bytes = tile_height * sizeof(uint32_t);        // 32 indices
++    constexpr uint32_t elem_bytes = 2;
++    constexpr uint32_t chunk_bytes = block_width_tiles * 32 * elem_bytes;
++    constexpr uint32_t slot_bytes = tile_height * sizeof(uint32_t);
+     constexpr uint32_t dram_read_align = 64;
+     constexpr uint32_t zeros_bytes = MEM_ZEROS_SIZE;
++    constexpr bool alt_noc = gather_mode == 1 || gather_mode == 3;  // rows alternate NoC0 / NoC1
++    constexpr bool split = gather_mode == 2 || gather_mode == 3;    // BRISC gathers rows [split_row, 32)
++    constexpr bool tagged = gather_mode == 3;  // both RISCs on both NoCs: barrier by trid, not counters
++    constexpr uint32_t my_trid = 1;
++    constexpr uint32_t my_rows_end = split ? split_row : tile_height;
++    const uint8_t noc_a = noc_index;
++    const uint8_t noc_b = 1 - noc_index;
++
++    if constexpr (alt_noc) {
++        seed_counters(noc_b);
++    }
++    if constexpr (tagged) {
++        noc_async_read_set_trid(my_trid, noc_a);
++        noc_async_read_set_trid(my_trid, noc_b);
++    }
++    uint32_t inflight[2] = {0, 0};  // tagged reads issued per NoC since the last barrier (mode 3 guard)
++    auto guard = [&](uint8_t noc) {
++        if constexpr (tagged) {
++            if (++inflight[noc] > NOC_MAX_TRANSACTION_ID_COUNT - 1) {
++                uint32_t avail;
++                while ((avail = noc_available_transactions(noc, my_trid)) < 2) {
++                }
++                inflight[noc] = NOC_MAX_TRANSACTION_ID_COUNT - avail + 1;
++            }
++        }
++    };
++    auto read_barrier = [&]() {
++        if constexpr (tagged) {
++            noc_async_read_barrier_with_trid(my_trid, noc_a);
++            noc_async_read_barrier_with_trid(my_trid, noc_b);
++            inflight[0] = inflight[1] = 0;
++        } else {
++            noc_async_read_barrier();
++            if constexpr (alt_noc) {
++                noc_async_read_barrier(noc_b);
++            }
++        }
++    };
+
+     const uint32_t unit_bytes = get_tile_size(cb_gathered_rows) * block_width_tiles;
+     const auto index_acc = TensorAccessor(index_args, index_addr, index_page_bytes);
+     const auto weight_acc = TensorAccessor(weight_args, weight_addr, weight_page_bytes);
+     const uint64_t zeros_noc_addr = get_noc_addr(MEM_ZEROS_BASE);
++    const uint64_t zeros_noc_addr_alt = get_noc_addr(MEM_ZEROS_BASE, 1 - noc_index);
+
+     const uint32_t unit_end = unit_begin + num_units;
+     const uint32_t num_blocks = (num_units + block_tile_rows - 1) / block_tile_rows;
+     const uint32_t slot_ring_base = get_write_ptr(cb_index_slots);
+
++    volatile tt_l1_ptr uint32_t* sem_go = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(0));
++    volatile tt_l1_ptr uint32_t* sem_landed = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(1));
++    volatile tt_l1_ptr uint32_t* sem_wptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(2));
++    volatile tt_l1_ptr uint32_t* sem_slots = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(3));
++
+     auto slot_set_base = [&](uint32_t block_idx) {
+         return slot_ring_base + (block_idx % index_slot_depth) * block_tile_rows * slot_bytes;
+     };
+@@ -88,8 +127,6 @@
+         return left < tile_height ? left : tile_height;
+     };
+
+-    // fetch_index_block: one read per distinct tile-row of the block. Consecutive chunk units
+-    // of the same tile-row reuse the first unit's slot (no re-read).
+     auto fetch_index_block = [&](uint32_t block_idx) {
+         if (block_idx >= num_blocks) {
+             return;
+@@ -107,36 +144,30 @@
+             const uint32_t r = tile_row % tensor_rows_per_image;
+             const uint32_t dst = base + k * slot_bytes;
+             if constexpr (index_is_tile) {
+-                // R2: the 32 indices of unit (b, r) are row b%32 of index tile
+-                // (b/32)*ceil(S/32) + r, i.e. one face row of the left face (cols 0-15) and one of
+-                // the right face (cols 16-31). Two 64 B reads land them contiguously in the slot.
+-                // The tile's padding is read only when it shares a face row with valid tokens and
+-                // is never turned into a page id (only slots t < valid are, below).
+                 constexpr uint32_t face_dim = 16;
+-                constexpr uint32_t face_row_bytes = face_dim * sizeof(uint32_t);  // 64
+-                constexpr uint32_t face_bytes = face_dim * face_row_bytes;        // 1024
++                constexpr uint32_t face_row_bytes = face_dim * sizeof(uint32_t);
++                constexpr uint32_t face_bytes = face_dim * face_row_bytes;
+                 const uint32_t tile_id = (b / tile_height) * tensor_rows_per_image + r;
+                 const uint32_t row = b % tile_height;
+                 const uint32_t offset = (row >= face_dim ? 2 * face_bytes : 0) + (row % face_dim) * face_row_bytes;
++                guard(noc_a);
+                 noc_async_read(index_acc.get_noc_addr(tile_id, offset), dst, face_row_bytes);
+                 if (valid_tokens(tile_row) > face_dim) {
++                    guard(noc_a);
+                     noc_async_read(
+                         index_acc.get_noc_addr(tile_id, offset + face_bytes), dst + face_row_bytes, face_row_bytes);
+                 }
+             } else {
+                 const uint32_t bytes =
+                     (valid_tokens(tile_row) * sizeof(uint32_t) + dram_read_align - 1) & ~(dram_read_align - 1);
++                guard(noc_a);
+                 noc_async_read(index_acc.get_noc_addr(b, r * slot_bytes), dst, bytes);
+             }
+         }
+     };
+
+-    // gather_rows_block + fill_padding_block for block `block_idx`, landing at `rows_base`.
+-    // `on_read(packets)` runs before every read (per-trid pending-counter guard on the trid path).
+-    auto gather_rows_block = [&](uint32_t block_idx, uint32_t rows_base, auto on_read) {
++    auto gather_rows_block = [&](uint32_t block_idx, uint32_t rows_base) {
+         G6_ZONE("gather_rows_block");
+-        constexpr uint32_t row_packets = (chunk_bytes + NOC_MAX_BURST_SIZE - 1) / NOC_MAX_BURST_SIZE;
+-        constexpr uint32_t zero_packets = (chunk_bytes + zeros_bytes - 1) / zeros_bytes;
+         const uint32_t u0 = unit_begin + block_idx * block_tile_rows;
+         const uint32_t n = units_in_block(block_idx);
+         const uint32_t slots = slot_set_base(block_idx);
+@@ -151,18 +182,22 @@
+             volatile tt_l1_ptr uint32_t* slot =
+                 reinterpret_cast<volatile tt_l1_ptr uint32_t*>(slots + slot_k * slot_bytes);
+             const uint32_t valid = valid_tokens(tile_row);
++            const uint32_t real_end = valid < my_rows_end ? valid : my_rows_end;
+             const uint32_t col_offset = chunk * chunk_bytes;
+             uint32_t dst = rows_base + k * unit_bytes;
+-            // gather_rows_block: the index value read in L1 is the table page id.
+-            for (uint32_t t = 0; t < valid; ++t) {
+-                on_read(row_packets);
+-                noc_async_read(weight_acc.get_noc_addr(slot[t], col_offset), dst, chunk_bytes);
++            for (uint32_t t = 0; t < real_end; ++t) {
++                if constexpr (alt_noc) {
++                    const uint8_t noc = (t & 1) ? noc_b : noc_a;
++                    guard(noc);
++                    noc_async_read(weight_acc.get_noc_addr(slot[t], col_offset, noc), dst, chunk_bytes, noc);
++                } else {
++                    noc_async_read(weight_acc.get_noc_addr(slot[t], col_offset), dst, chunk_bytes);
++                }
+                 dst += chunk_bytes;
+             }
+-            // fill_padding_block: rows past `valid` of a partial tile-row (core-local zeros).
+-            for (uint32_t t = valid; t < tile_height; ++t) {
+-                on_read(zero_packets);
++            for (uint32_t t = real_end; t < my_rows_end; ++t) {
+                 for (uint32_t off = 0; off < chunk_bytes; off += zeros_bytes) {
++                    guard(noc_a);
+                     const uint32_t left = chunk_bytes - off;
+                     noc_async_read(zeros_noc_addr, dst + off, left < zeros_bytes ? left : zeros_bytes);
+                 }
+@@ -171,91 +206,46 @@
+         }
+     };
+
+-    if constexpr (read_trid_depth == 0) {
+-        auto no_guard = [](uint32_t) {};
+-        {
+-            G6_ZONE("fetch_index_block0_wait");
+-            fetch_index_block(0);
+-            noc_async_read_barrier();
+-        }
+-        for (uint32_t block_idx = 0; block_idx < num_blocks; ++block_idx) {
+-            const uint32_t pages = units_in_block(block_idx) * block_width_tiles;
+-            {
+-                G6_ZONE("gather_reserve_back");
+-                cb_reserve_back(cb_gathered_rows, pages);
+-            }
+-            gather_rows_block(block_idx, get_write_ptr(cb_gathered_rows), no_guard);
+-            // Lift the next block's index read into this block's barrier shadow.
+-            fetch_index_block(block_idx + 1);
+-            {
+-                G6_ZONE("gather_barrier");
+-                noc_async_read_barrier();
+-            }
+-            cb_push_back(cb_gathered_rows, pages);
+-        }
+-    } else {
+-        constexpr uint32_t T = read_trid_depth;
+-        constexpr uint32_t index_trid = T + 1;
+-        static_assert(index_trid <= NOC_MAX_TRANSACTION_ID, "read_trid_depth exceeds the NoC transaction id range");
+-        static_assert(T <= row_cb_depth, "read_trid_depth blocks must fit cb_gathered_rows");
+-        const Noc noc;
+-        const uint32_t block_pages = block_tile_rows * block_width_tiles;
+-        const uint32_t block_bytes = block_tile_rows * unit_bytes;
+-        const uint32_t cb_base = get_write_ptr(cb_gathered_rows);  // before any push: region start
+-        const uint32_t cb_bytes = row_cb_depth * block_bytes;
+-        const uint32_t cb_end = cb_base + cb_bytes;
+-
+-        // Per-id pending-read counter is NOC_MAX_TRANSACTION_ID_COUNT wide: when a block's
+-        // packets could exceed it, wait for the oldest of them before issuing more.
+-        uint32_t tagged = 0;
+-        uint32_t cur_trid = 0;
+-        auto guard = [&](uint32_t packets) {
+-            if (tagged + packets > NOC_MAX_TRANSACTION_ID_COUNT) {
+-                uint32_t avail;
+-                while ((avail = noc_available_transactions(noc_index, cur_trid)) < packets) {
+-                }
+-                tagged = NOC_MAX_TRANSACTION_ID_COUNT - avail;
+-            }
+-            tagged += packets;
+-        };
+-
+-        dataflow_kernel_lib::set_read_trid(noc, index_trid);
++    {
++        G6_ZONE("fetch_index_block0_wait");
+         fetch_index_block(0);
+-        for (uint32_t k = 0; k < num_blocks; ++k) {
+-            const uint32_t trid = (k % T) + 1;
+-            if (k >= T) {
+-                G6_ZONE("gather_barrier");
+-                dataflow_kernel_lib::async_read_barrier_with_trid(noc, trid);
+-                cb_push_back(cb_gathered_rows, units_in_block(k - T) * block_width_tiles);
+-            }
+-            const uint32_t in_flight = (k < T) ? k : (T - 1);  // blocks the CB write pointer lags by
+-            {
+-                G6_ZONE("gather_reserve_back");
+-                // Only the last block can be short, and it is issued last: in-flight blocks are full.
+-                cb_reserve_back(cb_gathered_rows, in_flight * block_pages + units_in_block(k) * block_width_tiles);
+-            }
+-            uint32_t landing = get_write_ptr(cb_gathered_rows) + in_flight * block_bytes;
+-            landing = landing >= cb_end ? landing - cb_bytes : landing;
+-            {
+-                G6_ZONE("fetch_index_wait");
+-                dataflow_kernel_lib::async_read_barrier_with_trid(noc, index_trid);  // block k's slots
+-            }
+-            // Block k+1's index read goes out ahead of block k's rows (its slot set differs).
+-            fetch_index_block(k + 1);
+-            dataflow_kernel_lib::set_read_trid(noc, trid);
+-            cur_trid = trid;
+-            tagged = 0;
+-            gather_rows_block(k, landing, guard);
+-            dataflow_kernel_lib::set_read_trid(noc, index_trid);
++        read_barrier();
++    }
++    for (uint32_t block_idx = 0; block_idx < num_blocks; ++block_idx) {
++        const uint32_t pages = units_in_block(block_idx) * block_width_tiles;
++        {
++            G6_ZONE("gather_reserve_back");
++            cb_reserve_back(cb_gathered_rows, pages);
+         }
+-        const uint32_t to_drain = num_blocks < T ? num_blocks : T;
+-        for (uint32_t d = 0; d < to_drain; ++d) {
+-            const uint32_t j = num_blocks - to_drain + d;
++        const uint32_t wptr = get_write_ptr(cb_gathered_rows);
++        if constexpr (split) {
++            // Block k's slots landed under the previous barrier; publish region + slots, then GO.
++            *sem_wptr = wptr;
++            *sem_slots = slot_set_base(block_idx);
++            *sem_go = block_idx + 1;
++        }
++        gather_rows_block(block_idx, wptr);
++        // Mode 2/3: block k+1's slot set is the one the writer used for block k-1, which it has
++        // finished with (LANDED >= k), since block k-1 was pushed only after that.
++        fetch_index_block(block_idx + 1);
++        {
+             G6_ZONE("gather_barrier");
+-            dataflow_kernel_lib::async_read_barrier_with_trid(noc, (j % T) + 1);
+-            cb_push_back(cb_gathered_rows, units_in_block(j) * block_width_tiles);
++            read_barrier();
+         }
+-        dataflow_kernel_lib::set_read_trid(noc, 0);  // restore untagged, as the firmware expects
+-        noc_async_read_barrier();
++        if constexpr (split) {
++            G6_ZONE("wait_writer_half");
++            do {
++                invalidate_l1_cache();
++            } while (*sem_landed < block_idx + 1);
++        }
++        cb_push_back(cb_gathered_rows, pages);
++    }
++    if constexpr (tagged) {
++        // Every read of both RISCs has landed (the last push waited for LANDED). Untag, and reseed the
++        // dedicated-mode counters the other RISC's reads moved (watcher end-of-kernel asserts).
++        noc_async_read_set_trid(0, noc_a);
++        noc_async_read_set_trid(0, noc_b);
++        seed_counters(noc_a);
++        seed_counters(noc_b);
+     }
+ }
+--- kernels/g6_embedding_writer.cpp	2026-11-28 21:07:20.052691702 +0100
++++ perf_experiments/dual_noc_gather/kernels/dng_writer.cpp	2026-11-28 21:25:32.368110858 +0100
+@@ -1,42 +1,59 @@
+ // SPDX-FileCopyrightText: © 2026 Tenstorrent Inc.
+ // SPDX-License-Identifier: Apache-2.0
+
+-// g6_embedding writer (BRISC / NoC1): store_tiles_block.
++// dual_noc_gather experiment writer (BRISC / NoC1). Derived from the op's g6_embedding_writer.cpp.
+ //
+-// Per unit: wait for its block_width_tiles tiles, write them to their output tile ids
+-// (tile_row * tensor_width_tiles + chunk * block_width_tiles + j), flush (the CB slot can
+-// be recycled once the data left L1), pop. One write barrier at kernel end.
+-// No kernel_lib helper writes whole tiles to an interleaved tensor (write_sticks_after_untilize
+-// writes RM sticks), so the writes are raw NoC writes through TensorAccessor.
++// gather_mode 0/1: the op's writer unchanged (store_tiles_block per unit).
++// gather_mode 2  : this RISC also gathers token rows [split_row, 32) of every unit on NoC1 into the
++//   region the reader reserved (published through semaphores, see dng_reader.cpp). Per block k:
++//   wait GO >= k+1, issue its half-rows, write out block k-1's tiles while the reads fly, read
++//   barrier, LANDED = k+1. Deadlock-free: GO(k) needs compute to have popped block k-2, which needs
++//   block k-2's tiles drained, done in iteration k-1.
+
+ #include <cstdint>
+
+ #include "api/dataflow/dataflow_api.h"
+ #include "g6_embedding_zones.hpp"
+
++// Dedicated-NoC mode keeps per-RISC software read/write counters seeded from the NIU only for
++// NOC_INDEX; a RISC that also reads on the other NoC (or shares a NoC with the other RISC's reads)
++// reseeds them. Dynamic-NoC mode (gather_mode 3) keeps its own per-RISC counters: nothing to do.
++FORCE_INLINE void seed_counters(uint8_t noc) {
++    if constexpr (noc_mode == DM_DEDICATED_NOC) {
++        noc_local_state_init(noc);
++    }
++}
++
+ void kernel_main() {
+     constexpr uint32_t cb_output_tiles = get_compile_time_arg_val(0);
+     constexpr uint32_t block_width_tiles = get_compile_time_arg_val(1);
+     constexpr uint32_t width_chunks = get_compile_time_arg_val(2);
+     constexpr uint32_t tensor_width_tiles = get_compile_time_arg_val(3);
+     constexpr uint32_t out_page_bytes = get_compile_time_arg_val(4);
+-    constexpr auto out_args = TensorAccessorArgs<5>();
++    constexpr uint32_t gather_mode = get_compile_time_arg_val(5);
++    constexpr uint32_t split_row = get_compile_time_arg_val(6);
++    constexpr uint32_t block_tile_rows = get_compile_time_arg_val(7);
++    constexpr uint32_t tensor_rows_per_image = get_compile_time_arg_val(8);
++    constexpr uint32_t tokens_per_image = get_compile_time_arg_val(9);
++    constexpr uint32_t weight_page_bytes = get_compile_time_arg_val(10);
++    constexpr uint32_t unit_bytes = get_compile_time_arg_val(11);
++    constexpr auto out_args = TensorAccessorArgs<12>();
++    constexpr auto weight_args = TensorAccessorArgs<out_args.next_compile_time_args_offset()>();
+
+     const uint32_t out_addr = get_arg_val<uint32_t>(0);
+     const uint32_t unit_begin = get_arg_val<uint32_t>(1);
+     const uint32_t num_units = get_arg_val<uint32_t>(2);
+-    // bank_stagger: first tile-column of each unit's walk (wraps); 0 = in-order walk.
+     const uint32_t stagger = get_arg_val<uint32_t>(3);
++    const uint32_t weight_addr = get_arg_val<uint32_t>(4);
+
+     const auto out_acc = TensorAccessor(out_args, out_addr, out_page_bytes);
+     const uint32_t tile_bytes = get_tile_size(cb_output_tiles);
+
+-    for (uint32_t j = 0; j < num_units; ++j) {
++    auto store_unit = [&](uint32_t j) {
+         const uint32_t u = unit_begin + j;
+         const uint32_t tile_row = u / width_chunks;
+         const uint32_t chunk = u % width_chunks;
+         const uint32_t base_tile = tile_row * tensor_width_tiles + chunk * block_width_tiles;
+-
+         {
+             G6_ZONE("store_wait_front");
+             cb_wait_front(cb_output_tiles, block_width_tiles);
+@@ -54,9 +71,145 @@
+             noc_async_writes_flushed();
+         }
+         cb_pop_front(cb_output_tiles, block_width_tiles);
++    };
++
++    constexpr bool split = gather_mode == 2 || gather_mode == 3;
++    constexpr bool tagged = gather_mode == 3;  // both RISCs on both NoCs: barrier by trid
++    constexpr uint32_t my_trid = 2;
++    const uint8_t noc_a = noc_index;
++    const uint8_t noc_b = 1 - noc_index;
++
++    if constexpr (!split) {
++        for (uint32_t j = 0; j < num_units; ++j) {
++            store_unit(j);
++        }
++    } else {
++        constexpr uint32_t tile_height = 32;
++        constexpr uint32_t chunk_bytes = block_width_tiles * 64;
++        constexpr uint32_t slot_bytes = tile_height * sizeof(uint32_t);
++        constexpr uint32_t zeros_bytes = MEM_ZEROS_SIZE;
++        const auto weight_acc = TensorAccessor(weight_args, weight_addr, weight_page_bytes);
++        const uint64_t zeros_noc_addr = get_noc_addr(MEM_ZEROS_BASE);
++        uint32_t inflight[2] = {0, 0};
++        if constexpr (tagged) {
++            seed_counters(noc_b);
++            noc_async_read_set_trid(my_trid, noc_a);
++            noc_async_read_set_trid(my_trid, noc_b);
++        }
++        auto guard = [&](uint8_t noc) {
++            if constexpr (tagged) {
++                if (++inflight[noc] > NOC_MAX_TRANSACTION_ID_COUNT - 1) {
++                    uint32_t avail;
++                    while ((avail = noc_available_transactions(noc, my_trid)) < 2) {
++                    }
++                    inflight[noc] = NOC_MAX_TRANSACTION_ID_COUNT - avail + 1;
++                }
++            }
++        };
++        volatile tt_l1_ptr uint32_t* sem_go = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(0));
++        volatile tt_l1_ptr uint32_t* sem_landed = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(1));
++        volatile tt_l1_ptr uint32_t* sem_wptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(2));
++        volatile tt_l1_ptr uint32_t* sem_slots = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(3));
++
++        const uint32_t unit_end = unit_begin + num_units;
++        const uint32_t num_blocks = (num_units + block_tile_rows - 1) / block_tile_rows;
++        auto units_in_block = [&](uint32_t block_idx) {
++            const uint32_t u0 = unit_begin + block_idx * block_tile_rows;
++            const uint32_t left = unit_end - u0;
++            return left < block_tile_rows ? left : block_tile_rows;
++        };
++        auto valid_tokens = [&](uint32_t tile_row) {
++            const uint32_t r = tile_row % tensor_rows_per_image;
++            const uint32_t left = tokens_per_image - r * tile_height;
++            return left < tile_height ? left : tile_height;
++        };
++
++        for (uint32_t block_idx = 0; block_idx < num_blocks; ++block_idx) {
++            {
++                G6_ZONE("wait_go");
++                do {
++                    invalidate_l1_cache();
++                } while (*sem_go < block_idx + 1);
++            }
++            const uint32_t rows_base = *sem_wptr;
++            const uint32_t slots = *sem_slots;
++            {
++                G6_ZONE("gather_half_block");
++                const uint32_t u0 = unit_begin + block_idx * block_tile_rows;
++                const uint32_t n = units_in_block(block_idx);
++                uint32_t slot_k = 0;
++                for (uint32_t k = 0; k < n; ++k) {
++                    const uint32_t u = u0 + k;
++                    const uint32_t tile_row = u / width_chunks;
++                    const uint32_t chunk = u % width_chunks;
++                    if (!(k > 0 && (u - 1) / width_chunks == tile_row)) {
++                        slot_k = k;
++                    }
++                    volatile tt_l1_ptr uint32_t* slot =
++                        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(slots + slot_k * slot_bytes);
++                    const uint32_t valid = valid_tokens(tile_row);
++                    const uint32_t real_end = valid > split_row ? valid : split_row;
++                    const uint32_t col_offset = chunk * chunk_bytes;
++                    uint32_t dst = rows_base + k * unit_bytes + split_row * chunk_bytes;
++                    for (uint32_t t = split_row; t < real_end; ++t) {
++                        if constexpr (tagged) {
++                            const uint8_t noc = (t & 1) ? noc_b : noc_a;
++                            guard(noc);
++                            noc_async_read(weight_acc.get_noc_addr(slot[t], col_offset, noc), dst, chunk_bytes, noc);
++                        } else {
++                            noc_async_read(weight_acc.get_noc_addr(slot[t], col_offset), dst, chunk_bytes);
++                        }
++                        dst += chunk_bytes;
++                    }
++                    for (uint32_t t = real_end; t < tile_height; ++t) {
++                        for (uint32_t off = 0; off < chunk_bytes; off += zeros_bytes) {
++                            guard(noc_a);
++                            const uint32_t left = chunk_bytes - off;
++                            noc_async_read(zeros_noc_addr, dst + off, left < zeros_bytes ? left : zeros_bytes);
++                        }
++                        dst += chunk_bytes;
++                    }
++                }
++            }
++            // Drain the previous block's tiles while this block's reads are in flight.
++            if (block_idx > 0) {
++                const uint32_t j0 = (block_idx - 1) * block_tile_rows;
++                const uint32_t n_prev = units_in_block(block_idx - 1);
++                for (uint32_t j = j0; j < j0 + n_prev; ++j) {
++                    store_unit(j);
++                }
++            }
++            {
++                G6_ZONE("gather_half_barrier");
++                if constexpr (tagged) {
++                    noc_async_read_barrier_with_trid(my_trid, noc_a);
++                    noc_async_read_barrier_with_trid(my_trid, noc_b);
++                    inflight[0] = inflight[1] = 0;
++                } else {
++                    noc_async_read_barrier();
++                }
++            }
++            *sem_landed = block_idx + 1;
++        }
++        if (num_blocks > 0) {
++            const uint32_t j0 = (num_blocks - 1) * block_tile_rows;
++            for (uint32_t j = j0; j < num_units; ++j) {
++                store_unit(j);
++            }
++        }
+     }
+     {
+         G6_ZONE("store_final_barrier");
+         noc_async_write_barrier();
+     }
++    if constexpr (tagged) {
++        noc_async_read_set_trid(0, noc_a);
++        noc_async_read_set_trid(0, noc_b);
++    }
++    if constexpr (gather_mode == 1 || gather_mode == 3) {
++        // Another RISC read on this RISC's NoC (all landed: compute consumed every row before the last
++        // tile was written). Reseed the dedicated-mode counters so the watcher end-of-kernel asserts hold.
++        seed_counters(noc_a);
++        seed_counters(noc_b);
++    }
+ }

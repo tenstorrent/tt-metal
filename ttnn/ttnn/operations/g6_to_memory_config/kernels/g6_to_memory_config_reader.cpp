@@ -19,10 +19,10 @@
 namespace {
 
 template <typename Src, typename Dst>
-FORCE_INLINE void pull_shard(const Src& src, const Dst& dst, uint32_t dst_base) {
+FORCE_INLINE void pull_shard(const Src& src, const Dst& dst, uint32_t src_base, uint32_t dst_base) {
     {
         G6_ZONE("G6_PULL_ISSUE");
-        g6::owner_walk<true>(dst, src, dst_base);
+        g6::owner_walk<true>(dst, src, dst_base, src_base);
     }
     {
         G6_ZONE("G6_PULL_DRAIN");
@@ -35,7 +35,7 @@ FORCE_INLINE void pull_bank(const Src& src, const Dst& dst) {
     uint32_t bank;
     {
         G6_ZONE("G6_OWN_SCAN");
-        bank = g6::find_own_bank();
+        bank = g6::find_own_bank(get_arg_val<uint32_t>(0));
     }
     if (bank == g6::NO_BANK) {
         return;
@@ -65,7 +65,7 @@ FORCE_INLINE void pull_bank(const Src& src, const Dst& dst) {
                 noc_async_read_set_trid(trid);
             }
 #ifndef G6_ABLATE_READ
-            noc_async_read(src.get_noc_addr(page), g6::local_slot(dst.get_noc_addr(page)), g6::page_size);
+            g6::move_page<true>(src.get_noc_addr(page), g6::local_slot(dst.get_noc_addr(page)));
 #else
             g6::sink(src.get_noc_addr(page), g6::local_slot(dst.get_noc_addr(page)));
 #endif
@@ -202,8 +202,44 @@ private:
     uint32_t slot_ = 0;
 };
 
+// Claims the next unit of the shared counter: a NoC atomic increment-and-get on the counter core's semaphore. The
+// counter's old value comes back to this core's atomic return word (MEM_NOC_ATOMIC_RET_VAL_ADDR, the return address
+// noc_init programs for this RISC's atomic command buffer); the non-posted atomic's ack is its arrival.
+FORCE_INLINE uint32_t claim_unit(uint64_t counter) {
+    noc_semaphore_inc(counter, 1);
+    noc_async_atomic_barrier();
+    invalidate_l1_cache();
+    return *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(MEM_NOC_ATOMIC_RET_VAL_ADDR);
+}
+
+// Dynamic bounce: a block slot first, then a claim, so this core never holds more claimed units than its ring has
+// slots; the unit's pages fill that one block, and its id goes to the writer. A claim past the last unit ends the
+// walk and tells the writer so.
+template <typename Src>
+FORCE_INLINE void bounce_read_dynamic(const Src& src) {
+    const uint64_t counter = get_noc_addr(g6::counter_noc_x, g6::counter_noc_y, get_semaphore(g6::claim_semaphore));
+    for (;;) {
+        cb_reserve_back(g6::cb_bounce_ids, 1);
+        cb_reserve_back(g6::cb_bounce_pages, g6::bounce_block_pages);
+        const uint32_t unit = claim_unit(counter);
+        *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(g6::cb_bounce_ids)) = unit;
+        if (unit >= g6::bounce_units) {
+            cb_push_back(g6::cb_bounce_ids, 1);
+            return;
+        }
+        const uint32_t begin = g6::unit_begin(unit);
+        const uint32_t end = g6::unit_end(unit);
+        BounceFill(end - begin).pages(src, begin, end);
+        cb_push_back(g6::cb_bounce_ids, 1);
+    }
+}
+
 template <typename Src, typename Dst>
 FORCE_INLINE void bounce_read(const Src& src, const Dst& dst, uint32_t first, uint32_t core_pages, uint32_t rotation) {
+    if constexpr (g6::bounce_units != 0) {
+        bounce_read_dynamic(src);
+        return;
+    }
     BounceFill fill(core_pages);
     if constexpr (g6::bounce_order == g6::BOUNCE_STORAGE_ORDER) {
         g6::for_each_storage_page(
@@ -223,7 +259,7 @@ void kernel_main() {
     [[maybe_unused]] const auto dst = TensorAccessor(g6::dst_args, dst_base, g6::page_size);
 
     if constexpr (g6::walk == g6::WALK_SHARD) {
-        pull_shard(src, dst, dst_base);
+        pull_shard(src, dst, src_base, dst_base);
     } else if constexpr (g6::walk == g6::WALK_BANK) {
         pull_bank(src, dst);
     } else {

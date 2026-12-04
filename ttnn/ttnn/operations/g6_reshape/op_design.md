@@ -303,3 +303,55 @@ Helpers considered and rejected:
 | Trace replay (BB-16) | a cached descriptor reused under capture | no allocation besides the output tensor; descriptor cache built before capture by the eager call; no kernel build on replay |
 | Two movers, one core | both movers issue reads and writes; each must stay on its own NoC | mover NoC = its config's NoC (`noc_index`); every `get_noc_addr` / barrier passes that NoC |
 | Device-side misalignment hides in release builds | wrong alignment corrupts silently without watcher | implementer runs the acceptance test once with `--dev` (NoC sanitizer) |
+
+## Refinement 6 addendum: placements, rm_page_runs, bfloat8_b
+
+- **Call forms.** `g6_reshape(x, shape, padded_shape=None)`.
+  - A natural `padded_shape` is the two-argument call.
+  - A relabel of the input's padded shape is a metadata view, as in native.
+- **View rule.** Unchanged, and probed identical to native on L1 interleaved, sharded and bfloat8_b inputs: views
+  launch nothing on any placement.
+- **Placements for copies.**
+  - DRAM / L1 interleaved: both movers address L1 through TensorAccessor.
+  - The RM mover's bank groups and alignment follow the buffer type (`NUM_L1_BANKS`, 16 B on L1).
+  - Sharded copies are refused until native's output shard rule is reproduced (Refinement 6b). The movers are already
+    bit-exact on sharded tensors.
+- **`rm_page_runs`** (new ROW_MAJOR regime, both row sizes multiples of the alignment).
+  - Atom = one output page.
+  - Block operation: the block's stream range is read into staging with one read per input row, then each page is
+    written from staging. No image, permute or plan.
+  - Work split knob: `RM_PAGE_RUNS_MIN_CORE_BYTES`.
+- **bfloat8_b `tile_face_row`.**
+  - The tile mover moves 16-byte mantissa face-rows and carries each face-row's shared exponent byte through a second
+    staging run and a per-tile exponent image.
+  - It writes 16-byte face exponent rows.
+  - Atom = one face band (16 rows), so exponent rows are never shared between movers.
+  - Partial-face-row bfloat8_b moves re-quantize in native and are refused (Refinement 6c).
+
+## Refinement 7 addendum: every ttnn.reshape call, no native fallback
+
+- **Entry**: ttnn.reshape's signature `(input_tensor, shape, padded_shape=None, *, memory_config, pad_value,
+  reshape_tile_mode, sub_core_grids)`. Host tensors are reshaped on host (torch round trip, no device program).
+  Device calls resolve to a `_Request`:
+  - `reshape`: torch.reshape of the logical values. It returns `ttnn.view` where native views. Otherwise it is one
+    tile / ROW_MAJOR mover program into `memory_config`, else the input's or native's derived placement.
+  - `relabel`: the three-argument form with a different logical volume.
+  - `shrink`: a `ttnn.Shape` target with fewer elements, no tile padding, last dim kept.
+  - Native serves relabel and shrink as views that no Python view API can express (volume change). They are one
+    program copying output page p from input page p: `_page_copy_plan`, the `rm_page_runs` regime over a page
+    geometry (one "row" per page, page bytes multiples of the alignment). It is tile-shape and format agnostic and
+    keeps the input's placement, tile and topology.
+  - Zero-volume results launch nothing. Calls native rejects raise RuntimeError with native's wording.
+- **Placements**: a copy's output may differ from the input. The tile movers write through the output's
+  TensorAccessor (tile pages, any interleaved / sharded placement). ROW_MAJOR copies between different or sharded
+  placements take `rm_page_runs` over shard-row pages (`_rm_page_width`). They need both page sizes to be multiples of
+  max(in, out) alignment; otherwise `rm_row_gather` runs only between identical interleaved placements and anything
+  else is refused (NotImplementedError; no ttnn test reaches it). A non-32x32 TILE input is views and relabels only.
+- **Cores**: `_worker_cores(device, sub_core_grids)` gives the ordered core list every split takes cores from.
+- **pad_value** (tile image path, `kPadFill`): partial face-rows are completed in the image after the permute; whole
+  padding face-row ranges are written from a pad face by ≤ 4 extra store-list entries per tile. The owner of each
+  range:
+  - the half past the last valid column: the half-0 mover;
+  - the rows past an image's last row: the atom holding that row.
+- **L1**: plans are fitted to min(`L1_OP_BUDGET`, free L1 - `L1_FREE_MARGIN`), queried on a cache miss or for plans
+  above `L1_CHECK_BYTES`.

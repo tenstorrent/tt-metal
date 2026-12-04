@@ -1,0 +1,16 @@
+== case=c20 result=PASS checks=6/8 failed=['abl_split_nodec:', 'abl_split_empty:'] rows=48 expected=48
+   stock                  1170 ns  [min 1153 max 1264] BR=1045 NC=374 TR0=527 TR1=464 TR2=810 | UntilizeWithUnpaddingDeviceOperation |
+   base                   1219 ns  [min 1154 max 1276] BR=1219 NC=616 TR0=636 TR1=504 TR2=990 | GenericOpDeviceOperation | regime=sharded_in_place cores=8 block=1x1 dm_decode=False live_datums_max=None cb_bytes={1: 2048, 3: 160}
+   split_lutl1             941 ns  [min 936 max 979] BR=941 NC=932 TR=- TR=- TR=- | GenericOpDeviceOperation | regime=sharded_in_place cores=8 block=1x1 dm_decode=True live_datums_max=32 cb_bytes={1: 64}
+   split_clz              1029 ns  [min 1027 max 1072] BR=1018 NC=1027 TR=- TR=- TR=- | GenericOpDeviceOperation | regime=sharded_in_place cores=8 block=1x1 dm_decode=True live_datums_max=32 cb_bytes={1: 64}
+   brisc_clz              1267 ns  [min 1260 max 1276] BR=1267 NC=- TR=- TR=- TR=- | GenericOpDeviceOperation | regime=sharded_in_place cores=8 block=1x1 dm_decode=True live_datums_max=32 cb_bytes={1: 64}
+   brisc_lutl1            1089 ns  [min 1080 max 1115] BR=1089 NC=- TR=- TR=- TR=- | GenericOpDeviceOperation | regime=sharded_in_place cores=8 block=1x1 dm_decode=True live_datums_max=32 cb_bytes={1: 64}
+   abl_split_nodec         739 ns  [min 718 max 745] BR=721 NC=724 TR=- TR=- TR=- | GenericOpDeviceOperation | regime=sharded_in_place cores=8 block=1x1 dm_decode=True live_datums_max=32 cb_bytes={1: 64}
+   abl_split_empty         443 ns  [min 433 max 447] BR=443 NC=427 TR=- TR=- TR=- | GenericOpDeviceOperation | regime=sharded_in_place cores=8 block=1x1 dm_decode=True live_datums_max=32 cb_bytes={1: 64}
+   ratio base               op/stock=1.0419 vs_base=1.0000
+   ratio split_lutl1        op/stock=0.8043 vs_base=0.7719
+   ratio split_clz          op/stock=0.8795 vs_base=0.8441
+   ratio brisc_clz          op/stock=1.0829 vs_base=1.0394
+   ratio brisc_lutl1        op/stock=0.9308 vs_base=0.8934
+   ratio abl_split_nodec    op/stock=0.6316 vs_base=0.6062
+   ratio abl_split_empty    op/stock=0.3786 vs_base=0.3634

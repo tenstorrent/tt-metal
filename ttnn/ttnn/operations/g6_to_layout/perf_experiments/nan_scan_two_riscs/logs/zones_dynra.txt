@@ -1,0 +1,38 @@
+# /localdev/pmilojevic/campaign/bh-lb-18/slots/chip2/generated/profiler/reports/2026_11_28_21_56_20/profile_log_device.csv
+# ARCH blackhole  CHIP_FREQ 1350 MHz (1 cycle = 0.7407 ns)  programs: 1 of 18
+== program 10: run_id=11264 (op 11, device 0)
+   cores used: 110   lanes: 550 (BRISC 110, NCRISC 110, TRISC_0 110, TRISC_1 110, TRISC_2 110)
+   kernel span, first start to last end over all cores: 7,593 cyc (5,624 ns)
+   firmware span (DEVICE FW DURATION): 63,065 cyc (46,715 ns); first FW start to first kernel start: 55,330 cyc (40,985 ns)
+   per-core kernel span: min 4,182  median 5,393  max 7,160 cyc (3,098 / 3,995 / 5,304 ns)   balance max/median = 1.33
+   cores above 1.2 x median: 9   cores below 0.8 x median: 2   (of 110)
+   kernel start spread (launch stagger): 855 cyc (633 ns) over all lanes = 11.3% of the kernel span, 608 cyc (450 ns) over cores (first start per core); end spread over cores 3,354 cyc (2,484 ns)
+   timer bases: 1
+   marker rows per lane: max 28 of 254; lanes at the cap: 0
+   RISC     lanes   kernel min       median          max cyc    median ns max/median  span over cores cyc
+   BRISC      110        4,162        5,392        7,158            3,994       1.33            7,583
+   NCRISC     110        2,400        3,705        5,647            2,744       1.52            5,949
+   TRISC_0    110        1,064        1,214        4,222              900       3.48            4,622
+   TRISC_1    110        1,046        1,186        4,213              879       3.55            4,620
+   TRISC_2    110        1,426        1,563        4,627            1,158       2.96            5,032
+   RISC     zone                     kind    lanes    exec exec/lane   mean cyc   mean ns   max cyc lane total min     median        max
+   BRISC    brisc_claims             zone      110     146       1-2    1,549.7   1,147.9     3,228          1,059      1,956      3,228
+   BRISC    final_write_barrier      zone      110     110         1      168.4     124.8       200             96        184        200
+   BRISC    g6_staged_writer         zone      110     110         1    5,377.0   3,982.9     7,096          4,082      5,322      7,096
+   BRISC    store_block              zone      110     146       1-2    1,378.1   1,020.8     2,493          1,106      1,675      3,683
+   BRISC    wait_marks               zone      110     146       1-2      251.3     186.2     1,301             39        165      1,590
+   BRISC    wait_row_block           zone      110     146       1-2       36.6      27.1        48             35         37         82
+   BRISC    wait_token               zone      110     146       1-2      615.5     455.9       951            519        822        951
+   NCRISC   g6_tile_reader           zone      110     110         1    3,789.8   2,807.3     5,598          2,340      3,638      5,598
+   NCRISC   load_block               zone      110     146       1-2      227.3     168.3       304            237        286        383
+   NCRISC   mark_block_nans          zone      110     146       1-2    1,963.1   1,454.2     3,670          1,307      2,510      3,985
+   NCRISC   reserve_tile_window      zone      110     146       1-2       57.5      42.6        78             49         63        127
+   TRISC_0  g6_untilize_compute      zone      110     110         1    1,383.4   1,024.8     3,912            764        907      3,912
+   TRISC_0  untilize_block           zone      110     146       1-2      938.3     695.0     3,019            647        790      3,729
+   TRISC_0  untilize_init            zone      110     110         1      189.6     140.4       214            165        190        214
+   TRISC_1  g6_untilize_compute      zone      110     110         1    1,469.8   1,088.7     4,002            849        985      4,002
+   TRISC_1  untilize_block           zone      110     146       1-2    1,021.0     756.3     3,062            747        882      3,861
+   TRISC_1  untilize_init            zone      110     110         1       99.3      73.5       110             91         99        110
+   TRISC_2  g6_untilize_compute      zone      110     110         1    1,789.3   1,325.4     4,359          1,157      1,298      4,359
+   TRISC_2  untilize_block           zone      110     146       1-2    1,048.5     776.7     3,054            786        922      3,910
+   TRISC_2  untilize_init            zone      110     110         1      159.7     118.3       173            148        159        173

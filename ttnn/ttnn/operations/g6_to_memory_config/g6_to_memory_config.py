@@ -2,11 +2,20 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""g6_to_memory_config: the input's tile pages, bit-identical, in the placement memory_config names.
+"""g6_to_memory_config: the input's pages, bit-identical, in the placement memory_config names.
 
 One device program per call. Every page is read once from its place under the input's placement
 and written once to its place under the target placement, through the L1 of the core that moves it
 (op_design.md). No host-side tensor transformation of any kind.
+
+Two program families (one is selected per call, Refinement 7):
+  tile-grid regimes  (pull_shard / pull_bank / push_shard / push_bank / bounce) for TILE tensors of rank 2-4 in
+                     the bf16 / block-float / 32-bit integer dtypes between interleaved and row-major-oriented
+                     legacy 2D sharded placements: the production cases, tuned per regime;
+  general            every other call ttnn.to_memory_config takes: ROW_MAJOR, any rank, every dtype,
+                     column-major and ND shards, a preallocated output_tensor, and a dtype conversion (TILE,
+                     float formats; a compute kernel converts the pages on the way).
+Where ttnn returns its input (the target placement equals the input's, no output_tensor) this op returns it too.
 """
 
 from __future__ import annotations
@@ -42,7 +51,7 @@ def tag_rank(inputs, axes):
 
 
 def tag_alignment(inputs, axes):
-    shape = inputs[0]["shape"]
+    shape = [1] * (2 - len(inputs[0]["shape"])) + list(inputs[0]["shape"])
     if shape[-2] % 32 == 0 and shape[-1] % 32 == 0:
         return "tile_aligned"
     return "h_non_aligned"
@@ -80,14 +89,33 @@ INPUT_TAGGERS = {
 # 2. SUPPORTED
 # ---------------------------------------------------------------------------
 
-_SCHEMES = ["interleaved", "height_sharded", "width_sharded", "block_sharded"]
+_SCHEMES = ["interleaved", "height_sharded", "width_sharded", "block_sharded", "nd_sharded"]
+
+# The tile-grid regimes' domain (the production cases); every other supported call takes the general path.
+_FAST_DTYPES = [ttnn.bfloat16, ttnn.bfloat8_b, ttnn.bfloat4_b, ttnn.uint32, ttnn.int32]
+_FAST_RANKS = [2, 3, 4]
+_FAST_SCHEMES = ["interleaved", "height_sharded", "width_sharded", "block_sharded"]
+
+# Float formats a TILE dtype conversion packs between (the compute kernel's unpack -> pack).
+_CONVERTIBLE = [ttnn.bfloat16, ttnn.float32, ttnn.bfloat8_b, ttnn.bfloat4_b]
+
+_ALL_DTYPES = [
+    ttnn.bfloat16,
+    ttnn.bfloat8_b,
+    ttnn.bfloat4_b,
+    ttnn.uint32,
+    ttnn.int32,
+    ttnn.float32,
+    ttnn.uint16,
+    ttnn.uint8,
+] + ([ttnn.fp8_e4m3] if hasattr(ttnn, "fp8_e4m3") else [])
 
 SUPPORTED = {
-    # Pages move whole, so a block format is just a smaller page: page_size comes from
-    # buffer_aligned_page_size() and the bounce CB takes the input dtype.
-    "dtype": [ttnn.bfloat16, ttnn.bfloat8_b, ttnn.bfloat4_b],
-    "layout": [ttnn.TILE_LAYOUT],
-    "rank": [2, 3, 4],
+    # Pages move whole, so every dtype is a page size: the tile-grid regimes take the bf16 / block-float /
+    # 32-bit integer tiles (Refinements 1-6), the general path every dtype in either layout (Refinement 7).
+    "dtype": _ALL_DTYPES,
+    "layout": [ttnn.TILE_LAYOUT, ttnn.ROW_MAJOR_LAYOUT],
+    "rank": [1, 2, 3, 4, 5, 6, 7, 8],
     "alignment": ["tile_aligned", "h_non_aligned"],
     "in_scheme": list(_SCHEMES),
     "out_scheme": list(_SCHEMES),
@@ -113,6 +141,7 @@ _SCHEME_NAME = {
     ttnn.TensorMemoryLayout.HEIGHT_SHARDED: "height_sharded",
     ttnn.TensorMemoryLayout.WIDTH_SHARDED: "width_sharded",
     ttnn.TensorMemoryLayout.BLOCK_SHARDED: "block_sharded",
+    ttnn.TensorMemoryLayout.ND_SHARDED: "nd_sharded",
 }
 _ORIENTATION_NAME = {ttnn.ShardOrientation.ROW_MAJOR: "row_major", ttnn.ShardOrientation.COL_MAJOR: "col_major"}
 
@@ -123,7 +152,7 @@ def _memory_entry(memory_config):
         "scheme": _SCHEME_NAME.get(memory_config.memory_layout, str(memory_config.memory_layout)),
     }
     spec = memory_config.shard_spec if memory_config.is_sharded() else None
-    if spec is not None:
+    if spec is not None and memory_config.memory_layout != ttnn.TensorMemoryLayout.ND_SHARDED:
         entry["grid"] = [[r.start.x, r.start.y, r.end.x, r.end.y] for r in spec.grid.ranges()]
         entry["shard_shape"] = list(spec.shape)
         entry["orientation"] = _ORIENTATION_NAME.get(spec.orientation, str(spec.orientation))
@@ -202,6 +231,7 @@ def _cache_key(input_tensor, memory_config):
         descriptor_module.MOVERS_PER_OWNER,
         descriptor_module.NOC_PLAN_MAX_RUNS,
         descriptor_module.NOC_PLAN_MAX_TOTAL_RUNS,
+        descriptor_module.NOC_PLAN_FANOUT_RUN_PAGES,
         descriptor_module.PUSH_SPLIT_MANY_ROWS,
         descriptor_module.PUSH_SPLIT_ONE_ROW,
         descriptor_module.PUSH_SPLIT_MIN_ROWS,
@@ -214,9 +244,24 @@ def _cache_key(input_tensor, memory_config):
         descriptor_module.BOUNCE_STAGE_PAGES,
         descriptor_module.BOUNCE_STAGE_BELOW_PAGE_BYTES,
         descriptor_module.BOUNCE_NOC_SWAP,
+        descriptor_module.BOUNCE_CLAIM_PAGES,
+        descriptor_module.BOUNCE_CLAIM_DEPTH,
+        descriptor_module.BANK_HINT,
+        descriptor_module.PUSH_BANK_NOC_PLAN,
+        descriptor_module.PUSH_BANK_PLAN_MIN_ROWS,
+        descriptor_module.RUN_ADDRESS_MAX_RUNS,
+        descriptor_module.PULL_L1_BANK_MOVERS,
+        descriptor_module.PULL_L1_BANK_ADDRESSES,
+        descriptor_module.SHARDED_TO_BANK_PULL,
+        descriptor_module.FANOUT_PUSH_RATIO,
         tuple(descriptor_module.ABLATE_DEFINES),
         descriptor_module.STAGE_ZONES,
         descriptor_module.L1_OP_BUDGET_BYTES,
+        descriptor_module.VALID_FACE_ROWS,
+        descriptor_module.VALID_SEGMENT_ALIGN,
+        descriptor_module.VALID_SEGMENT_SPAN,
+        descriptor_module.VALID_SEGMENT_STATE,
+        int(input_tensor.shape[-2]),
     )
 
 
@@ -232,8 +277,8 @@ def _plan_for(key, input_tensor, memory_config):
     return plan
 
 
-def validate(input_tensor, memory_config):
-    """Gate a call: support contract first, then structure. Returns (cache key, plan) of the call."""
+def _check_contract(input_tensor, memory_config, out_dtype):
+    """Support contract of a call: device input, SUPPORTED per axis, EXCLUSIONS per cell. Returns the axes."""
     # (1) The axes are read from the device placement; a host tensor has none.
     if not isinstance(input_tensor, ttnn.Tensor) or not ttnn.is_tensor_storage_on_device(input_tensor):
         raise ValueError("g6_to_memory_config: input_tensor must be a device tensor")
@@ -250,11 +295,48 @@ def validate(input_tensor, memory_config):
     for axis, allowed in SUPPORTED.items():
         if axes[axis] not in allowed:
             raise UnsupportedAxisValue(f"g6_to_memory_config: {axis}={axes[axis]!r} not in SUPPORTED {allowed}")
+    if out_dtype != input_tensor.dtype:
+        if out_dtype not in _CONVERTIBLE or input_tensor.dtype not in _CONVERTIBLE:
+            raise UnsupportedAxisValue(
+                f"g6_to_memory_config: dtype conversion {input_tensor.dtype} -> {out_dtype} is not between "
+                f"float formats {_CONVERTIBLE}"
+            )
+        if input_tensor.layout != ttnn.TILE_LAYOUT:
+            raise UnsupportedAxisValue("g6_to_memory_config: a dtype conversion needs TILE layout")
 
     # (4) EXCLUSIONS, per cell.
     for cell in EXCLUSIONS:
         if all(axes.get(k) == v for k, v in cell.items()):
             raise ExcludedCell(f"g6_to_memory_config: excluded cell (refinement candidate): {cell}")
+    return axes
+
+
+def _check_fast_domain(input_tensor, memory_config, axes):
+    """The tile-grid regimes' domain; a call outside it takes the general path."""
+    if (
+        axes["dtype"] not in _FAST_DTYPES
+        or axes["layout"] != ttnn.TILE_LAYOUT
+        or axes["rank"] not in _FAST_RANKS
+        or axes["in_scheme"] not in _FAST_SCHEMES
+        or axes["out_scheme"] not in _FAST_SCHEMES
+        or tuple(input_tensor.tile.tile_shape) != (32, 32)
+    ):
+        raise ValueError(f"g6_to_memory_config: outside the tile-grid regimes ({axes}): general path")
+
+
+def validate(input_tensor, memory_config):
+    """Gate a call to the tile-grid regimes: support contract, their domain, then structure.
+
+    Returns (cache key, plan) of the call. A call inside SUPPORTED that this raises ValueError for takes the
+    general path (g6_to_memory_config), whose plan needs the allocated output.
+    """
+    axes = _check_contract(input_tensor, memory_config, input_tensor.dtype)
+    return _validate_tile_grid(input_tensor, memory_config, axes)
+
+
+def _validate_tile_grid(input_tensor, memory_config, axes):
+    """The tile-grid regimes' domain and structure of a call whose contract passed; returns (cache key, plan)."""
+    _check_fast_domain(input_tensor, memory_config, axes)
 
     # (5) Structure.
     rows_tiles, cols_tiles, tile_h, tile_w = descriptor_module.tile_grid(input_tensor)
@@ -311,18 +393,12 @@ def _check_dram_alignment(input_tensor, output_tensor):
             )
 
 
-def g6_to_memory_config(input_tensor: ttnn.Tensor, memory_config: ttnn.MemoryConfig) -> ttnn.Tensor:
-    """Return input_tensor's values, shape, dtype and TILE layout, placed as memory_config names."""
-    key, plan = validate(input_tensor, memory_config)
-
-    # Stock to_memory_config returns the input tensor itself, no program, when the target placement
-    # equals the input's (to_memory_config_op.cpp: memory_config == input's, no output tensor). Refinement 6.
-    if input_tensor.memory_config() == memory_config:
-        return input_tensor
-
-    output_tensor = ttnn.allocate_tensor_on_device(
-        input_tensor.shape, input_tensor.dtype, ttnn.TILE_LAYOUT, input_tensor.device(), memory_config
-    )
+def _run_tile_grid(input_tensor, memory_config, key, plan, output_tensor=None):
+    """One of the tile-grid regimes: input_tensor's pages placed as memory_config names (output_tensor if given)."""
+    if output_tensor is None:
+        output_tensor = ttnn.allocate_tensor_on_device(
+            input_tensor.shape, input_tensor.dtype, ttnn.TILE_LAYOUT, input_tensor.device(), memory_config
+        )
     _check_dram_alignment(input_tensor, output_tensor)
 
     descriptor = _descriptor_cache.get(key)
@@ -336,6 +412,106 @@ def g6_to_memory_config(input_tensor: ttnn.Tensor, memory_config: ttnn.MemoryCon
     return ttnn.generic_op([input_tensor, output_tensor], descriptor)
 
 
+def _tensor_key(tensor):
+    return (
+        tuple(tensor.shape),
+        tuple(tensor.padded_shape),
+        tensor.dtype,
+        tensor.layout,
+        tuple(tensor.tile.tile_shape),
+        str(tensor.memory_config()),
+        tensor.buffer_aligned_page_size(),
+    )
+
+
+def _general_key(input_tensor, output_tensor):
+    """Everything that changes the general program: device, both tensors' specs and placements, knobs."""
+    return (
+        "general",
+        input_tensor.device().id(),
+        _tensor_key(input_tensor),
+        _tensor_key(output_tensor),
+        descriptor_module.GENERAL_BLOCK_PAGES,
+        descriptor_module.GENERAL_CB_BLOCKS,
+        descriptor_module.GENERAL_CB_BUDGET_BYTES,
+        descriptor_module.GENERAL_CONVERT_FP32_DEST,
+    )
+
+
+def _run_general(input_tensor, memory_config, out_dtype, output_tensor=None):
+    """The general path: input_tensor's values placed as memory_config names, in out_dtype."""
+    if output_tensor is None:
+        output_tensor = ttnn.allocate_tensor_on_device(
+            input_tensor.shape, out_dtype, input_tensor.layout, input_tensor.device(), memory_config
+        )
+    # Every transfer stages through this core's CB slots (aligned for both memories), so no tensor-to-tensor
+    # address congruence is needed here; a misaligned ROW_MAJOR segment is realigned in L1 by the reader.
+    key = _general_key(input_tensor, output_tensor)
+    descriptor = _descriptor_cache.get(key)
+    if descriptor is None:
+        plan = _plan_cache.get(key)
+        if plan is None:
+            plan = descriptor_module.build_general_plan(input_tensor, output_tensor)
+            _plan_cache[key] = plan
+        descriptor = descriptor_module.create_general_program_descriptor(
+            plan, input_tensor, output_tensor, _program_hash(key)
+        )
+        _descriptor_cache[key] = descriptor
+    else:
+        descriptor_module.patch_addresses(descriptor, input_tensor.buffer_address(), output_tensor.buffer_address())
+
+    return ttnn.generic_op([input_tensor, output_tensor], descriptor)
+
+
+def g6_to_memory_config(
+    input_tensor: ttnn.Tensor,
+    memory_config: ttnn.MemoryConfig = None,
+    dtype: ttnn.DataType = None,
+    output_tensor: ttnn.Tensor = None,
+) -> ttnn.Tensor:
+    """ttnn.to_memory_config's call: input_tensor's values placed as memory_config names.
+
+    dtype: the output dtype (TILE float formats convert); output_tensor: a preallocated output, written and
+    returned, whose memory configuration must be memory_config. Without output_tensor, a memory_config equal to
+    the input's returns input_tensor itself (no program), as ttnn does.
+    """
+    if not isinstance(input_tensor, ttnn.Tensor) or not ttnn.is_tensor_storage_on_device(input_tensor):
+        raise ValueError("g6_to_memory_config: input_tensor must be a device tensor")
+    if memory_config is None:
+        memory_config = output_tensor.memory_config() if output_tensor is not None else input_tensor.memory_config()
+    if not isinstance(memory_config, ttnn.MemoryConfig):
+        raise ValueError("g6_to_memory_config: memory_config must be a ttnn.MemoryConfig")
+
+    if output_tensor is not None:
+        # ttnn refuses these at its validation (a RuntimeError, not a refusal of this op).
+        if output_tensor.memory_config() != memory_config:
+            raise RuntimeError(
+                f"g6_to_memory_config: output_tensor memory config {output_tensor.memory_config()} differs from "
+                f"memory_config {memory_config}"
+            )
+        if dtype is not None and dtype != output_tensor.dtype:
+            raise RuntimeError(f"g6_to_memory_config: dtype {dtype} differs from output_tensor's {output_tensor.dtype}")
+        if output_tensor.layout != input_tensor.layout or list(output_tensor.shape) != list(input_tensor.shape):
+            raise RuntimeError("g6_to_memory_config: output_tensor's shape or layout differs from the input's")
+        out_dtype = output_tensor.dtype
+    else:
+        # Stock to_memory_config returns the input tensor itself, no program, when the target placement
+        # equals the input's, whatever dtype is passed (Refinement 6; measured again in Refinement 7).
+        if input_tensor.memory_config() == memory_config:
+            return input_tensor
+        out_dtype = dtype if dtype is not None else input_tensor.dtype
+
+    axes = _check_contract(input_tensor, memory_config, out_dtype)
+    if out_dtype == input_tensor.dtype:
+        try:
+            key, plan = _validate_tile_grid(input_tensor, memory_config, axes)
+        except ValueError:
+            pass  # a call the tile-grid regimes do not take: the general path
+        else:
+            return _run_tile_grid(input_tensor, memory_config, key, plan, output_tensor)
+    return _run_general(input_tensor, memory_config, out_dtype, output_tensor)
+
+
 def plan_of(input_tensor: ttnn.Tensor, memory_config: ttnn.MemoryConfig) -> dict:
     """The plan the call g6_to_memory_config(input_tensor, memory_config) selects (BB-08).
 
@@ -345,3 +521,5 @@ def plan_of(input_tensor: ttnn.Tensor, memory_config: ttnn.MemoryConfig) -> dict
     """
     _, plan = validate(input_tensor, memory_config)
     return {k: v for k, v in plan.items() if k != "core_args"}
+
+

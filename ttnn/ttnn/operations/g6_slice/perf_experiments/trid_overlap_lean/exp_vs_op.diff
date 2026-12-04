@@ -1,0 +1,123 @@
+--- g6_slice.py	2026-11-29 02:13:17.947134044 +0100
++++ perf_experiments/trid_overlap_lean/exp/g6_slice.py	2026-11-29 15:16:21.696792551 +0100
+@@ -134,7 +134,10 @@
+ # runs ONE fused kernel per core (read -> barrier -> write -> barrier): no reader/writer CB handshake, no second
+ # kernel. <= LEAN_ONE_NOC_MAX_CORES cores keep both streams on NoC0; more cores write on NoC1 (dynamic NoC mode).
+ # L1-interleaved output: each page runs on the core that owns its output page and is read straight into it.
+-LEAN_MAX_PAGES = 8
++LEAN_MAX_PAGES = int(os.environ.get("TOL_LEAN_MAX_PAGES", "8"))
++# trid_overlap_lean: pages per read transaction id in the lean kernel (0 = one read barrier, the baseline).
++# The host raises it to ceil(core_pages_max / NOC_MAX_TRANSACTION_ID) so every group gets its own id.
++LEAN_TRID_GROUP = int(os.environ.get("TOL_TRID_GROUP", "0"))
+ LEAN_ONE_NOC_MAX_CORES = 2
+ # One NoC only while a core moves at most this many bytes: 2 cores x one 32-KB int32 stick (1429, 900) measured
+ # 1939 ns on one NoC vs 1663 split (and 1716 on the two-kernel path); 1-page cores win on one NoC (1454: 645 vs 755).
+@@ -683,9 +686,13 @@
+         core_bytes = core_pages_max * (stick_bytes if sticks else page_bytes)
+         one_noc = num_cores <= LEAN_ONE_NOC_MAX_CORES and core_bytes <= LEAN_ONE_NOC_MAX_BYTES
+         lean = "one_noc" if (one_noc or l1_own) else "split_noc"
++    lean_trid_group = 0
++    if lean and not l1_own and LEAN_TRID_GROUP > 0 and core_pages_max > 1:
++        lean_trid_group = max(LEAN_TRID_GROUP, math.ceil(core_pages_max / NOC_MAX_TRANSACTION_ID))
+
+     return {
+         "lean": lean,
++        "lean_trid_group": lean_trid_group,
+         "l1_own": l1_own,
+         "regime": regime,
+         "sticks": sticks,
+@@ -795,6 +802,7 @@
+         L1_PIPELINE_BLOCKS,
+         L1_PIPELINE_MIN_BLOCK,
+         LEAN_MAX_PAGES,
++        LEAN_TRID_GROUP,
+         LEAN_ONE_NOC_MAX_CORES,
+         LEAN_ONE_NOC_MAX_BYTES,
+         LEAN_L1_OWNER,
+--- g6_slice_program_descriptor.py	2026-11-29 02:34:46.714250214 +0100
++++ perf_experiments/trid_overlap_lean/exp/g6_slice_program_descriptor.py	2026-11-29 15:16:21.696792551 +0100
+@@ -447,6 +447,7 @@
+         plan["stick_bytes"],
+         int(l1_own),
+         1 if split_noc else 0xFF,  # WRITE_NOC: writes on NoC1 in dynamic NoC mode, else the kernel's NoC
++        plan["lean_trid_group"],  # TRID_GROUP: pages per read transaction id (0 = one read barrier)
+     ]
+     ct.extend(ttnn.TensorAccessorArgs(input_tensor).get_compile_time_args())
+     ct.extend(ttnn.TensorAccessorArgs(output_tensor).get_compile_time_args())
+--- kernels/g6_slice_lean.cpp	2026-11-29 15:14:46.373525004 +0100
++++ perf_experiments/trid_overlap_lean/exp/kernels/g6_slice_lean.cpp	2026-11-29 15:16:42.664643129 +0100
+@@ -19,7 +19,14 @@
+ // mode and the writes (and their barrier) go on that NoC: reads on NoC0, writes on NoC1, as the two-kernel split
+ // (one NoC for both regressed many-core programs: 916 8667 -> 12601 ns, 1474 2979 -> 4727).
+
++// trid_overlap_lean (perf round 2): TRID_GROUP = G > 0 tags the reads of pages [gG, (g+1)G) with NoC read
++// transaction id g + 1 (<= NOC_MAX_TRANSACTION_ID groups; the host sizes G), all issued up front; then group by
++// group: wait only that id (dataflow_kernel_lib::async_read_barrier_with_trid), issue its writes on the write NoC,
++// so a core's writes start as soon as its first pages land instead of after its last. One write barrier at the end.
++// Raw NoC as above: no kernel_lib helper gathers N pages and scatters them group by group on one RISC.
++
+ #include "api/dataflow/dataflow_api.h"
++#include "ttnn/cpp/ttnn/kernel_lib/local_copy_helpers_dataflow.hpp"
+ #include "g6_slice_runs.hpp"
+
+ void kernel_main() {
+@@ -38,7 +45,8 @@
+     constexpr bool L1_OWN = get_compile_time_arg_val(12) != 0;
+     constexpr uint32_t WRITE_NOC_ARG = get_compile_time_arg_val(13);
+     constexpr uint8_t wnoc = WRITE_NOC_ARG == 0xFF ? noc_index : uint8_t(WRITE_NOC_ARG);
+-    constexpr auto x_args = TensorAccessorArgs<14>();
++    constexpr uint32_t TRID_GROUP = get_compile_time_arg_val(14);  // pages per read trid, 0 = one read barrier
++    constexpr auto x_args = TensorAccessorArgs<15>();
+     constexpr auto out_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
+     constexpr uint32_t xfer_bytes = STICKS ? stick_bytes : page_bytes;
+
+@@ -73,6 +81,49 @@
+     const uint32_t read_land = STICKS ? g6_slice::stick_read_land(stick_byte_offset, base) : 0;
+     const uint32_t write_land = STICKS ? g6_slice::stick_write_land(stick_byte_offset, base) : 0;
+
++    if constexpr (TRID_GROUP > 0 && !STICKS) {
++        const Noc noc;
++        constexpr uint32_t G = TRID_GROUP != 0 ? TRID_GROUP : 1;  // the discarded branch still compiles (no /0)
++        const uint32_t num_groups = (core_pages + G - 1) / G;
++        {
++            G6_ZONE("G6_LEAN_READ_ISSUE");
++            g6_slice::OutPageWalk<in_ht, in_wt, in_lead1, out_ht, out_wt, out_lead1> walk;
++            walk.in_page = get_arg_val<uint32_t>(2);
++            walk.o1 = get_arg_val<uint32_t>(3);
++            walk.th = get_arg_val<uint32_t>(4);
++            walk.tw = get_arg_val<uint32_t>(5);
++            uint32_t slot = base;
++            uint32_t p = 0;
++            for (uint32_t g = 0; g < num_groups; ++g) {
++                dataflow_kernel_lib::set_read_trid(noc, g + 1);  // tags the reads below
++                const uint32_t end = p + G < core_pages ? p + G : core_pages;
++                for (; p < end; ++p) {
++                    noc_async_read<xfer_bytes>(x.get_noc_addr(walk.in_page, 0), slot, xfer_bytes);
++                    slot += page_bytes;
++                    walk.advance();
++                }
++            }
++            dataflow_kernel_lib::set_read_trid(noc, 0);  // restore untagged, as the firmware expects
++        }
++        uint32_t slot = base;
++        uint32_t p = 0;
++        for (uint32_t g = 0; g < num_groups; ++g) {
++            {
++                G6_ZONE("G6_LEAN_READ_BARRIER");
++                dataflow_kernel_lib::async_read_barrier_with_trid(noc, g + 1);
++            }
++            G6_ZONE("G6_LEAN_WRITE_ISSUE");
++            const uint32_t end = p + G < core_pages ? p + G : core_pages;
++            for (; p < end; ++p) {
++                noc_async_write<xfer_bytes>(slot, out.get_noc_addr(out_start + p, 0, wnoc), xfer_bytes, wnoc);
++                slot += page_bytes;
++            }
++        }
++        noc_async_read_barrier();  // every id already retired: keeps the firmware's read counter in step
++        G6_ZONE("G6_LEAN_WRITE_BARRIER");
++        noc_async_write_barrier(wnoc);
++        return;
++    }
+     {
+         G6_ZONE("G6_LEAN_READ_ISSUE");
+         if (core_pages == 1) {

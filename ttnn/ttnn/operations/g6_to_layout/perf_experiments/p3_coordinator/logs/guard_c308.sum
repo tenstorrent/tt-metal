@@ -1,0 +1,6 @@
+== case=c308 result=PASS checks=3/3 failed=[] rows=36 expected=36
+   stock              10334129 ns  [min 10332683 max 10335676] BR=10334125 NC=10299540 TR0=10299594 TR1=10281822 TR2=10325517 | UntilizeWithUnpaddingDeviceOperation |
+   before              1123460 ns  [min 1110482 max 1133189] BR=1123459 NC=1120576 TR=- TR=- TR=- | GenericOpDeviceOperation | regime=same_bank_slot_writes cores=110 block=10x1 dm_decode=False live_datums_max=None cb_bytes={2: 30720, 6: 61440}
+   after               1112395 ns  [min 1098876 max 1128636] BR=1112395 NC=1109504 TR=- TR=- TR=- | GenericOpDeviceOperation | regime=same_bank_slot_writes cores=110 block=10x1 dm_decode=False live_datums_max=None cb_bytes={2: 30720, 6: 61440}
+   ratio before             op/stock=0.1087 vs_before=1.0000
+   ratio after              op/stock=0.1076 vs_before=0.9902

@@ -1,0 +1,38 @@
+{
+"p1953": {
+"median": 2042.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p1160": {
+"median": 871.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p1435": {
+"median": 2359.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p1153": {
+"median": 1079.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p191": {
+"median": 970.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p12": {
+"median": 3780.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+}
+}

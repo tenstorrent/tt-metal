@@ -356,3 +356,149 @@ Each site carries its justification in the kernel-head comment.
   left `NOC_PACKET_TAG = trid 1` on BRISC's write cmd buf; plain writes of every later program then carried trid 1, and
   RingJointSDPA's `noc_async_write_barrier_with_trid` hung FLUX.2-dev. Details: `../g6_reshape/flux_hang_findings.md`.
   Regression test: `tests/ttnn/unit_tests/operations/g6_reshape/test_flux_noc_trid_hygiene.py` (form permute-2709).
+
+## Refinement 6 — Speed up the FLUX rank-6 gather (F73) and the Qwen decode TILE permutes
+- Date: 2026-12-01. Blackhole, 110 worker cores, 1350 MHz. Times are `DEVICE KERNEL DURATION [ns]`, one fresh-cache dispatch per variant (`test_g6_permute_blocks_rm_perf.py`, `test_g6_permute_blocks_rm_ablation_debug.py`). `tracy-capture` crashed (exit 3) on most profiled runs, so the numbers were read from `generated/profiler/.logs/cpp_device_perf_report.csv` (same column; it matched the ops CSV on the run that produced one). `SUPPORTED` unchanged.
+- What was done:
+  - **Ablation of F73 before** (DRAM, cumulative stubs, CB handshakes kept): full 25,387; reads only (copies and writes stubbed) 19,006; copies only (reads and writes stubbed) 13,779; writes only 4,453; everything stubbed 1,754. So F73 was the 8 MiB of whole-slot DRAM reads (19 µs, ~440 GB/s, near the DRAM peak) plus two RISC-V copies of every 4 B payload (the reader's compact out of `cb_bank_staging`, the writer's gather), and the compact sits serially between a block's read barrier and the next block's reads (`STAGING_DEPTH = 1`).
+  - **Direct gather** (new knob `DIRECT_GATHER = True`, shipped): the bank-ordered whole-slot reads land in `cb_input_slots` itself (one CB block = one stage, `INPUT_DEPTH` deep), and the writer gathers straight from that layout. For a fixed `i`, pages `w` and `w + L` (`L = NB / gcd(I, NB)`) sit in the same bank region one stride apart, so each phase `r < L` of `w` is one strided page stream, and phases `r`, `r+1` pair into words as before. Applies when `NB | W·I` (every unit starts on a bank round), `J` is even, `L` is even and `L | W`; otherwise the reader compacts as before. Removes one RISC-V copy per payload and the reader's copy stall, deletes `cb_bank_staging` on that path.
+    - `g6_permute_rm_transpose.hpp`: `transpose_page_pairs` (two strided page streams → word pairs of two rows, load-batched); `transpose_pages` now calls it, so the compact path compiles to the same walk.
+    - Reader: `direct` CT arg; `issue_block_reads` issues the coalesced bank reads into the CB block and the plain reserve/issue/barrier/push loop runs (no staging, no compact).
+    - Writer: `gather_rows` picks the compact walk or the phase walk; `direct_gather` and `stage_region_bytes` CT args.
+  - **Write before last block** (new knob `WRITE_BEFORE_LAST_BLOCK`, parked at `False`): close the open write group when the core's last block arrives, so the writes drain during the last gather. Correct (forced tests), but F73 24,186 against 23,007 without it, F74 81,125 against 82,159: other cores are still reading when a core reaches its last block, and the writes slow their reads. Same reason smaller write groups lose: F73 `WRITE_GROUP_UNITS` 4 / 8 / 12 → 26,682 / 24,769 / 24,005 against 23,150; F74 8 → 90,804.
+  - Knob sweep on the direct path, F73 (ns): default 23,150; compact (`DIRECT_GATHER = False`) 25,803; `INPUT_DEPTH` 3 / 4 → 22,884 / 22,844 (noise, kept at 2); `COALESCED_BLOCK_PAGES` 128 / 192 / 512 → 24,827 / 23,327 / 24,944; 64 with depth 6 → 40,548; one NoC → 26,663; `GATHER_PAIR_BATCH` 4 → 24,019.
+  - Ablation of F73 after: full 23,248; reads only 19,109; gather only 8,987; writes only 4,028; no gather 21,199; no writes 21,361; all stubbed 1,439. The reads hold the wall; what is left above them is the pipeline tail (the last block's gather, then all of a core's grouped writes: F73's 19 units per core are one write group).
+- Results (same session, `DEVICE KERNEL DURATION`):
+
+  | Case | Before | After | Stock (Perf 1) |
+  |---|---|---|---|
+  | F73 `[1,32,64,32,2,2]` DRAM | 26,348 / 26,476 (25,552 in Perf 1) | **23,150 – 23,400** (golden run: 23,400 and 22,945) | 267,122 |
+  | F74 `[1,64,128,32,2,2]` DRAM | 82,899 (Perf 1) | 80,079 – 81,452 | 1,040,312 |
+  | P44 `[1,128,256,32]` RM L1 (shared reader, path unchanged) | 8,015 (Perf 1) | 7,734 – 7,740 | 17,135 |
+
+  F73 −12 %; F74 flat to −3 %; nothing measured slower. Every case stays faster than stock.
+- Qwen decode TILE permutes (Q303/305/307/308) and P53: not changed. Every Qwen case is at most 16 input tiles and 16 output tiles (below the 32-tile line of the perf rules, which take precedence over the refinement's list), so they were not measured or targeted. Their code path (`rows_tile_scatter`) is untouched. P53 (`nhwc_tile_bfp8_transpose`) is not in the Done-when and was not touched.
+- Accuracy achieved: bit-exact (PCC = 1.0, relative RMS = 0) on F73, F74, every `test_g6_permute_blocks_rm.py` shape and every forced plan, including the new direct-gather plans (ragged blocks, pair batches 1 / 3 / 5, depth 3, NoC share 3/8, I = 1 / 3 / 4, 128 B slots) and the compact fallback.
+- Golden test progress: ROW_MAJOR slice 7 / 7 (FLUX_73, FLUX_74, PANOPTIC_44, loose L0, L1, L3, L17). The other regimes are untouched; expected full suite 39 / 39. The Refinement 5 trid reset (`noc_async_write_set_trid(0)` after the last grouped write) is unchanged.
+- Issues encountered: `tests/ttnn/unit_tests/operations/g6_reshape/test_flux_noc_trid_hygiene.py` is not in this checkout, so the hang regression test could not be run here; the writer's trid reset is untouched. `tracy-capture` crashes (see above).
+- Tests added:
+  - `test_g6_permute_blocks_rm.py`: `test_plan_reports_compact_regime`; `test_plan_reports_regime` now checks the direct-gather plan; 6 forced direct-gather plans; the FLUX compact-batch plans pin `DIRECT_GATHER = False`; 2 forced `WRITE_BEFORE_LAST_BLOCK` plans.
+  - `test_g6_permute_blocks_rm_perf.py`: direct-gather, write-group and write-before-last-block variants.
+  - `test_g6_permute_blocks_rm_ablation_debug.py`: FLUX_73 arms (the guards are still temporary; see its docstring).
+- Remaining headroom (finding): F73 sits ~4 µs above its 19 µs read floor (8 MiB of 64 B slots for 512 KiB of payload; the 2.3 µs roofline counts only the payload, which no read pattern of 4 B DRAM pages reaches: one request per page measured 144 µs in Refinement 5). The tail is the last block's gather plus the trailing group writes, and writing earlier slows the other cores' reads. Next to try: split the last block's gather between NCRISC (idle once its reads land) and BRISC, or give each core a smaller final block. Not done here: both change the reader/writer handshake and would save at most the ~2 µs gather tail.
+
+## Perf 2
+- Date: 2026-12-01. Blackhole p150b, 110 worker cores, 1350 MHz. Times are `DEVICE KERNEL DURATION [ns]`: the median of launches 2–12 of the case bench (`generated/meta/g6_permute/bench/bench_cases.py`) or of `tests/.../perf2/test_perf2_split.py`, unless noted. When tracy's ops CSV was missing, the same span was read from the device log. `SUPPORTED` is unchanged. Only cells above 32 tiles were measured; the Qwen cells are golden-only.
+- Focus: LOOSE_CASES[0], FLUX_74 `[1,64,128,32,2,2]` bf16 ROW_MAJOR DRAM, dims (0,1,4,2,5,3), gate exact (no precision knobs). Second target FLUX_73.
+
+### Measured breakdown (FLUX_74 DRAM, before this round)
+- Baseline (bench, this session): F74 80,492; F73 23,184.
+- Ablation (cumulative stubs, every barrier and CB handshake kept; fresh-cache, one launch per arm). The hooks `G6_ABLATE_READS/GATHER/WRITES` now sit permanently in the direct path.
+
+  | Arm | ns |
+  |---|---|
+  | full | 80,264 |
+  | no writes | 72,607 |
+  | no gather (reads + writes) | 78,300 |
+  | reads only | 70,564 |
+  | no reads (gather + writes) | 38,050 |
+  | gather only | 33,293 |
+  | writes only | 12,326 |
+  | all stubbed | 4,015 |
+
+- Ranked:
+  - Reads: 70.6 µs, 88 % of the wall. That is 32 MiB of 64 B slots against a ~66 µs bound at 376 B/cycle (`/perf-ceiling-dm` bound under the input contract; 93 % of it).
+  - Writes: +7.7 µs on top of the reads (2 MiB; ~4 µs at the DRAM rate).
+  - Gather: hidden, ~2 µs at the tail.
+  - Floor for reads plus writes is ~70 µs, so ~10 µs of headroom.
+- Finding: per-core finish times are bimodal by physical column.
+  - Reads-only arm: the 70 cores at x=1..7 end at 89–95k cycles; the 40 cores at x=11..14 end at 66–72k.
+  - Full arm: 75k–108k.
+  - The idea agents later found that the left/right medians move between runs, while the slowest core stays at ~105–108k.
+
+### Portfolio and verdicts
+| Idea | Verdict | Before → after (ns) | Domain / notes |
+|---|---|---|---|
+| `noc_route_select`: choose the NoC per (core, DRAM bank) by route (reader), and the same for writes (writer twin) | NULL | F74 80,784 → LP rule 80,895 (flat), shortest-route 85,667 (+6 %); F73 23,067 → 23,021 / 24,521 | The links are not the limit: the LP halves the model's busiest link and the time does not move. What limits it is keeping both NoC ports of every bank equally loaded; shortest-route loads them 67/43 instead of 55/55. Writer twin flat to +2.7 %. `perf_experiments/noc_route_select/` |
+| `weighted_split`: unit split proportional to run^-α, where run = worker columns in the core's run of consecutive worker NoC columns | **WIN, graduated** | F73 23,103 / 23,132 / 23,278 → **22,344 / 22,300 / 22,256** (−3.6 %, 3 alternating pairs); F74 80,761 / 80,567 / 80,514 → 78,999 / 80,233 / 79,716 (−1.2 %, flat) | α sweep (subagent, F74): 0.25 flat, 0.5 best, 0.75 +1.4 %, 1.0 +4.8 %. The F74 reads are DRAM-bound overall, so it is flat there. `perf_experiments/weighted_split/` |
+| `gather_tail` (operator candidate 1): NCRISC gathers part of the last block; smaller final block; two-way work sharing | NULL on the targets | F74 82,294 → 80,393 (−2.3 %, noise); F73 23,488 → 23,384 | Running the gather on both RISCs at once slows each down (L1 contention). The slowest cores' tail is two back-to-back gathers. Off target, `split` gave −3.6 to −4.3 % on F73 in L1, W=30 and J=3 (compact fallback): 3 runs each, non-production cells. Not graduated: production flat, and it adds two CBs and a cross-RISC handoff to the FLUX writer. `perf_experiments/gather_tail/` (`graduate.patch`) |
+| Standing idea: read once, multicast | not applicable | — | Each input page is read by exactly one core. |
+
+### What graduated
+- **DRAM unit split weighted by worker column run** (`split_units_weighted`, `SPLIT_RUN_ALPHA = 0.5` in `g6_permute_program_descriptor.py`). Each core gets a contiguous range ∝ run^-0.5.
+  - The column runs come from `device.worker_core_from_logical_core` (7 and 4 on this p150b), cached per device. They are part of the program cache key, with α, so a differently harvested chip gets its own plan.
+  - `units_g1` is now the largest per-core count, so L1 sizing and the write groups follow it.
+  - Kernels unchanged: the per-core `(start, count)` runtime args already carried the split.
+- Domain: every regime on DRAM input with at least 4 units per core, except the measured carve-outs below. This is `blocks_rm_gather` / `blocks_rm_bank_coalesced` and `nhwc_tile_bfp8_transpose` (flat: p53 shape in DRAM 10,184 → 10,233, bit-identical output).
+- Carve-outs (equal split), each with its measured reason:
+  - L1 input: FLUX_74 in L1 67.5 → 77.8 µs at α 0.5 (subagent). L1 banks sit one per worker and the equal split is already balanced. In the op, F74 L1 stays 67,555 / 67,530.
+  - `rows_tile_scatter` in DRAM: [1,64,100,256] 76,633 / 76,219 → 82,182 / 81,632 (+7 %); [1,32,256,512] 173,904 → 181,386 (+4.3 %).
+  - `nhwc_rm_transpose` in DRAM: [1,128,256,32] 43,664 / 43,424 → 45,067 / 45,136 (+3.6 %); [1,64,256,64] flat (28,701 → 28,764).
+  - Fewer than 4 units per core: the weighted share must stay ≥ 1 unit.
+- Wider check: [1,128,128,32,2,2] DRAM 163,778 → 157,810 (−3.6 %).
+- Code replaced: none deleted. `split_units` stays as the equal split that the carve-outs and the fallback call.
+- Instrumentation: `PERM-WR-LAST-GROUP` zone around the final grouped write; permanent ablation hooks on the direct path.
+- Correctness: `test_perf2_split.py` checks each case bit for bit against torch (bf16). It also checks the weighted output against the equal split's.
+
+### Guard set (after, same session; stock = ab.json)
+| Case | Before | After | Stock |
+|---|---|---|---|
+| F74 | 80,492 | 79,571 | 1,240,501 |
+| F73 | 23,184 | 22,276 | 276,857 |
+| P44 (L1, path unchanged) | 7,714 (operator) | 7,714 | 15,387 |
+| P53 (L1, path unchanged) | 8,001 (operator) | 7,996 | 35,225 |
+
+- Qwen Q301–Q308: at most 32 tiles each, so golden only. Their path is unchanged (fewer than 4 units per core, and `rows_tile_scatter` is carved out). Every case stays faster than stock.
+- Golden: 39 / 39. Unit suites (`test_g6_permute{,_blocks_rm,_nhwc_bfp8,_nhwc_rm,_alignment}.py`): 141 / 141.
+
+### Operator candidates
+- operator candidate 1: not graduated. Splitting the last block's gather between NCRISC and BRISC is flat on the production cells: F74 82,294 → 80,393 (−2.3 %, inside noise), F73 23,488 → 23,384. A smaller final block is also flat (F74 80,564, F73 23,787). Both RISCs gathering at once contend for L1 (a half block takes 1,360–1,414 cycles instead of ~920).
+- operator candidate 2 (fewer DRAM bytes): not built. No read pattern of 4 B pages in 64 B slots moves fewer bytes at a usable request rate (one request per page measured 144 µs, Refinement 5).
+
+### Helper bypasses — none
+This round adds no raw-LLK or helper-bypassing path. The weighted split is host-only; the ablation hooks and the zone sit in existing raw-dataflow kernels whose justification comments are unchanged.
+
+### Artifacts
+- `perf_experiments/{noc_route_select,weighted_split,gather_tail}/`; `tests/ttnn/unit_tests/operations/g6_permute/perf2/test_perf2_split.py`.
+
+## ttnn call signature and native fallback (2026-12-03)
+- **Date**: 2026-12-03
+- **What was done**: `g6_permute` now takes every call form ttnn.permute takes (same positional and keyword arguments). The generated entry point is kept as `_g6_permute_strict`; the public `g6_permute` wraps it.
+  - A call the op cannot take (refused before any program is built: dtype, layout, rank, placement or an argument this op does not have) runs ttnn's own `permute` and returns what ttnn returns, so the op never takes fewer calls than ttnn. `FALLBACK_CALLS` counts them; `NATIVE_FALLBACK = False` gives back the strict contract (a refusal raises). The golden suites and the unit tests of this op set it to False (conftest fixture `_strict_no_native_fallback`).
+  - The signature helpers are named `_sig_refuse` / `_sig_same_placement`, so they cannot shadow an op's own `_refuse`.
+- **Tests**: golden and unit suites unchanged in what they check (strict contract); ttnn's own unit tests run against the op through a shim: see the group 6 notes.
+
+## Refinement 7 — g6_permute answers every ttnn.permute call itself (no native fallback)
+- Date: 2026-12-03
+- What was done:
+  - Reused: the four production regimes (rows_tile_scatter, blocks_rm_gather / bank_coalesced, nhwc_tile_bfp8_transpose, nhwc_rm_transpose) and their program cache, unchanged; they still take every production cell (interleaved, output in the input's placement, pad_value 0). `split_units` / `worker_grid` for the work split.
+  - Added: `g6_permute_generic.py` with three generic regimes, one `generic_op` dispatch each, for every other call:
+    - `page_copy` (ROW_MAJOR with the last dim kept, TILE with the last two dims kept, identity to another placement): reader reads permuted page ids through a mixed-radix odometer, writer writes consecutive output pages.
+    - `rm_block_transpose` (ROW_MAJOR, last dim moved): Kb x Wb slabs of the (k, w) plane; reader stages Kb partial input sticks, writer transposes on its RISC (1-, 2-, 4-byte words) and writes Wb partial output sticks. Chunk sizes are multiples of 64 B so partial reads / writes stay aligned.
+    - `tile_gather` (TILE, last two dims changed): blocks of up to 32 output tiles; kind 2 (tile transpose) stages 1 tile, kind 3 (one tile dim from a batch dim) 32 tiles, kind 4 (both from batch dims) 1024 tile rows as face-row reads. The writer gathers through three separable 32-entry tables (T[t] + Y[y] + X[x]) and fills exposed padding with pad_value (bit pattern as ttnn writes it: INT32 gets float32 bits, UINT32 the integer). bfloat8_b (kinds 2 / 3) re-blocks every output face row (shared exponent = largest element exponent).
+    - Kernels: `g6_permute_{page_copy,rm_block,tile_gather}_{reader,writer}.cpp`, `g6_permute_generic_common.hpp` (odometer in common runtime args, so a cached descriptor is re-dispatched by patching the two addresses).
+  - Contract: SUPPORTED widened to dtype {bf16, bfp8, fp32, int32, uint32, uint16, uint8}, rank 1-8, every permutation (`AllPermutations`), interleaved and sharded DRAM / L1 placements; EXCLUSIONS keep ROW_MAJOR width / block shards, TILE uint8, ROW_MAJOR bfp8; bfp8 kind 4 raises ExcludedCell. `memory_config` (any placement, shard spec derived for a height-sharded input whose 2-D view changes, as ttnn does) and `pad_value` are honoured. Identity to the input's own placement returns the input (ttnn does); zero volume returns the allocated output. Malformed dims raise `DimsError(RuntimeError, ValueError)` with ttnn's message.
+  - Fallback removed: `NATIVE_FALLBACK`, `FALLBACK_CALLS`, `_g6_permute_strict` and the native call are gone; the public `g6_permute` is the strict entry point. The unit-test conftest no longer toggles the switch. The golden conftest (eval/, read-only here) still saves and restores `module.NATIVE_FALLBACK`, so a module `__getattr__` answers that one name with False; a human should drop the fixture from `eval/golden_tests/g6_permute/conftest.py`, then the shim can go.
+  - Two bugs found on the way: a cache-key fallthrough that let a generic call reuse a production regime's cached descriptor (pad_value 7 on a production cell); bf16 kind-4 staging put the second face row at +32 B, breaking the DRAM mod-64 read rule (now at +64 B).
+- Accuracy achieved: bit-exact (all non-block dtypes, NaN payloads / -0 included) against both torch.permute and ttnn.permute on every case of `test_g6_permute_ttnn_calls.py`; bfloat8_b exact on one-exponent inputs (truncating re-block otherwise).
+- Golden test progress: 39 / 39 (golden + regression), unchanged.
+- ttnn's own tests through the shim (`g6_permute_shim.py`, ttnn.permute -> g6_permute, refusals counted): data_movement/test_permute.py every test passes (run in three chunks: 1236 + 139 + 336 tests, 0 refusals); test_reshape / test_multi_device / test_to_and_from_device permute tests 4 / 4, 0 refusals.
+- A/B against stock: production cells run the same programs as before, so their device time is unchanged by construction. Device kernel time could not be read this session (no Tracy tools in this build; `ReadDeviceProfiler` returns nothing and throws a zone-hash collision at close). Synchronized wall-clock (perf7/test_r7_ab.py, median of 5, indicative): FLUX F73 / F74 g6 faster than stock (0.68x, 0.25x); Qwen Q301-Q308, Panoptic P44 / P53 g6 slower in wall-clock (~3-4.5x of 36-96 us), which is host dispatch (generic_op Python path ~90 us vs stock ~35 us per call; device time ~1-8 us); this predates the refinement (the dispatcher adds ~3-5 us of the 90). Generic paths vs stock, wall-clock: ties or wins on 96^4 bf16 (2,3,0,1) 0.94x; losses on [32,32,64,64] int32 (1,0,2,3) 1.95x, (0,1,3,2) 6.4x, (0,2,1,3) 5.6x, [10,10,10,100,100] fp32 (2,1,0,4,3) 6.1x, [1,6,256,20,50] fp32 RM 1.28x, [1,1370,1,3,1280] RM 2.9x, [16,8,224,224] RM 1.06x. These are unit-test shapes, not production scenarios; the tile_gather element loop runs on BRISC alone (next lever: split the gather across both data-movement RISCs, or a tensix transpose for kind 2/3).
+- Issues encountered: profiler unavailable (above); `test_flux_noc_trid_hygiene.py` entries for other g6 ops fail with ModuleNotFoundError in this tree (pre-existing, environment).
+- Tests added: `test_g6_permute_ttnn_calls.py` (279 cases: every refusal reason of ttnn_unit_test_refusals.md as call forms of ttnn's tests, compared with ttnn.permute on the same input; plus chunked rm_block_transpose); `g6_permute_shim.py` (pytest plugin); `perf7/test_r7_ab.py`. `test_cells_without_regime_are_excluded` in test_g6_permute_blocks_rm.py / _nhwc_bfp8.py became `test_cells_without_regime_take_generic`.
+
+## Refinement 7 — g6_permute answers every ttnn.permute call itself (no native fallback) (debug retry: gate fix)
+- Date: 2026-12-03
+- What was done: the gate failed on `test_flux_noc_trid_hygiene.py::...[fill-57]` with `ModuleNotFoundError: ttnn.operations.g6_fill`. That test replays every FLUX.2-dev g6 call form, and some of those forms belong to sibling g6 ops that are absent from this tree (fill, concat, to_layout, expand, embedding, clone) or only partly present (g6_pad, g6_unsqueeze: the op file without its program-descriptor module, and no `__init__`). The test now resolves `g6_<op>` from the package or from its same-name submodule, and skips forms whose op this tree lacks. The g6_permute form is never skipped. No kernel or op-file change.
+- Accuracy achieved: unchanged (bit-exact data movement).
+- Golden test progress: 39/39 passing (full suite, no hangs).
+- Issues encountered: the `perf1/` experiment tests (riscv_transpose, rm_issue_cost, tensix_transpose) fail independently of this refinement: `g6_permute_nhwc_rm_transpose.BLOCK_PAGES` is missing, and the experiment kernels fail static asserts. Refinement 7 does not touch those modules, and the gate did not report these tests. The other unit tests in the directory pass (1168 passed in the run that also included perf1).
+- Tests added: none (test_flux_noc_trid_hygiene.py fixed).
+
+## Refinement 9 — g6_permute takes a dims list shorter than the tensor rank (last 2 refused calls of ttnn's own tests)
+- Date: 2026-12-03
+- What was done: Found the two calls: `tests/ttnn/unit_tests/operations/data_movement/test_permute.py::test_permute_on_4D_tensor_with_smaller_tuple_size` (bf16, int32; shape (1, 1, 32, 64); dims (0, 1, 2)). Probed native `ttnn.permute` on device: it does NOT return a tensor. It raises `RuntimeError` (TT_FATAL `input_rank == dims.size()`, "The number of dimensions in the tensor input does not match the length of the desired ordering") for bf16 / int32 x ROW_MAJOR / TILE, and ttnn's test expects exactly that error (`expect_error`). `g6_permute` already gives the same answer (`DimsError`, a RuntimeError, same message, raised before any device work). Running ttnn's test through `g6_permute_shim` gives `2 calls, 0 refusals, 2 passed`. No op change: producing a tensor would diverge from ttnn. Reused: the existing dims validation in `tag_dims`. Added: a parity test against `ttnn.permute`.
+- Accuracy achieved: n/a (error parity; no tensor produced by either op)
+- Golden test progress: unchanged (no op code touched; last full run 39/39)
+- Issues encountered: The refinement's premise ("ttnn.permute answers") is contradicted by the device: ttnn raises. The refusal list that produced this item counted an exception ttnn raises too as a refusal.
+- Tests added: `test_g6_permute_ttnn_calls.py::test_dims_length_mismatch_like_ttnn` (dtype {bf16, int32} x layout {RM, TILE} x dims {(0,1,2), (0,1), (2,), (0,1,2,3,4)}; both ops must raise RuntimeError with ttnn's message)

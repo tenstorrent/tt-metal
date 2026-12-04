@@ -1,0 +1,82 @@
+--- ../../g6_typecast_program_descriptor.py	2026-12-01 23:05:43.959358441 +0100
++++ graduate/g6_typecast_program_descriptor.py	2026-12-02 00:10:34.838084718 +0100
+@@ -69,6 +69,10 @@
+ CB_OUTPUT_TILES = 1
+ CB_INPUT_STAGING = 2  # R2 only: reader-private bank-run landing zone (aligned-page stride)
+ CB_OUTPUT_STAGING = 3  # R2 only: writer-private bank-run launch zone (aligned-page stride)
++# R2 only (Perf 2): 64 B mailbox of the parallel movers (block args from the DM kernels to the TRISC helpers;
++# kernels/g6_typecast_rm_rows.hpp, Parallel movers). Its GO / DONE counters are CB ids 8..13, which no CB uses.
++CB_RM_MAILBOX = 4
++RM_MAILBOX_BYTES = 64
+
+ TILE_HW = 32
+ PSEUDO_TILE_VALUES = TILE_HW * TILE_HW
+@@ -437,6 +441,7 @@
+     # RM-only CT slots (6..11) are inert zeros on the TILE path.
+     reader_ct = [CB_INPUT_TILES, block_tiles, in_page_bytes, mask_pad_columns, tensor_tile_cols, w_tail]
+     reader_ct += [0, CB_INPUT_STAGING, 0, 0, 0, STAGING_ALIGN, 1, tensor_tile_rows, h_tail, in_hdr, in_face, 0]
++    reader_ct += [CB_RM_MAILBOX]  # RM-only mailbox: inert here
+     reader_ct.extend(ttnn.TensorAccessorArgs(input_tensor).get_compile_time_args())
+     reader = ttnn.KernelDescriptor(
+         kernel_source=str(KERNEL_DIR / "g6_typecast_reader.cpp"),
+@@ -450,6 +455,7 @@
+
+     writer_ct = [CB_OUTPUT_TILES, block_tiles, out_page_bytes, 0, CB_OUTPUT_STAGING, 0, 0, 0, STAGING_ALIGN, 1]
+     writer_ct += [tensor_tile_cols, w_tail, tensor_tile_rows, h_tail, out_hdr, out_face, 0]
++    writer_ct += [CB_RM_MAILBOX]  # RM-only mailbox: inert here
+     writer_ct.extend(ttnn.TensorAccessorArgs(output_tensor).get_compile_time_args())
+     writer = ttnn.KernelDescriptor(
+         kernel_source=str(KERNEL_DIR / "g6_typecast_writer.cpp"),
+@@ -548,7 +554,7 @@
+     out_l1_bytes_per_bank = 0
+     if output_tensor.memory_config().buffer_type == ttnn.BufferType.L1:
+         out_l1_bytes_per_bank = _div_up(num_rows, _num_l1_banks(device)) * out_aligned
+-    staging_fixed = 2 * STAGING_ALIGN  # one re-alignment unit per staging CB
++    staging_fixed = 2 * STAGING_ALIGN + RM_MAILBOX_BYTES  # one re-alignment unit per staging CB + movers' mailbox
+     rows_per_block, block_tiles, effective_depth = plan_rm_blocks(
+         rows_g1,
+         values_per_row,
+@@ -576,6 +582,7 @@
+         # Staging zones: whole block of aligned pages + one alignment unit (re-aligned in-kernel).
+         _cb(CB_INPUT_STAGING, in_dtype, in_aligned, staging_rows + _div_up(STAGING_ALIGN, in_aligned)),
+         _cb(CB_OUTPUT_STAGING, out_dtype, out_aligned, staging_rows + _div_up(STAGING_ALIGN, out_aligned)),
++        _cb(CB_RM_MAILBOX, ttnn.uint32, RM_MAILBOX_BYTES, 1),
+     ]
+
+     def _core_tiles(core_rows):
+@@ -603,7 +610,7 @@
+     reader_ct = [CB_INPUT_TILES, block_tiles, in_aligned, 0, 1, 0]  # TILE-only mask / tile cols / w_tail: inert
+     reader_ct += [1, CB_INPUT_STAGING, rows_per_block, in_row_bytes, values_per_row, STAGING_ALIGN, staging_depth]
+     reader_ct += [1, 0, 1, 0]  # TILE-only tile rows / h_tail / tile header / face bytes: inert here
+-    reader_ct += [_row_granule(RM_READ_GRANULE, in_row_bytes, in_aligned)]
++    reader_ct += [_row_granule(RM_READ_GRANULE, in_row_bytes, in_aligned), CB_RM_MAILBOX]
+     reader_ct.extend(ttnn.TensorAccessorArgs(input_tensor).get_compile_time_args())
+     reader = ttnn.KernelDescriptor(
+         kernel_source=str(KERNEL_DIR / "g6_typecast_reader.cpp"),
+@@ -617,7 +624,7 @@
+     writer_ct = [CB_OUTPUT_TILES, block_tiles, out_aligned, 1, CB_OUTPUT_STAGING, rows_per_block, out_row_bytes]
+     writer_ct += [values_per_row, STAGING_ALIGN, staging_depth]
+     writer_ct += [1, 0, 1, 0, 0, 0]  # TILE-only tile grid / tails / tile geometry: inert here
+-    writer_ct += [_row_granule(RM_WRITE_GRANULE, out_row_bytes, out_aligned)]
++    writer_ct += [_row_granule(RM_WRITE_GRANULE, out_row_bytes, out_aligned), CB_RM_MAILBOX]
+     writer_ct.extend(ttnn.TensorAccessorArgs(output_tensor).get_compile_time_args())
+     writer = ttnn.KernelDescriptor(
+         kernel_source=str(KERNEL_DIR / "g6_typecast_writer.cpp"),
+@@ -633,7 +640,16 @@
+         core_ranges=all_cores,
+         compile_time_args=[CB_INPUT_TILES, CB_OUTPUT_TILES, block_tiles, 4],  # 4 faces: whole tiles
+         runtime_args=compute_rt,
+-        defines=_defines(),
++        # Perf 2: the TRISCs help the row movers (kernels/g6_typecast_rm_rows.hpp, Parallel movers).
++        defines=_defines()
++        + [
++            ("G6_RM_MOVERS", "1"),
++            ("G6_RM_MAILBOX", str(CB_RM_MAILBOX)),
++            ("G6_RM_IN_ROW", str(in_row_bytes)),
++            ("G6_RM_IN_SLOT", str(in_aligned)),
++            ("G6_RM_OUT_ROW", str(out_row_bytes)),
++            ("G6_RM_OUT_SLOT", str(out_aligned)),
++        ],
+         config=_compute_config(in_dtype, out_dtype),
+     )
+     program_descriptor = ttnn.ProgramDescriptor(

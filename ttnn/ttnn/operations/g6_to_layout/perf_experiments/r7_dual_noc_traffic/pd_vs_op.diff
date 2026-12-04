@@ -1,0 +1,37 @@
+--- g6_to_layout_program_descriptor.py	2026-12-01 21:37:44.804413017 +0100
++++ perf_experiments/r7_dual_noc_traffic/r7d_program_descriptor.py	2026-12-01 23:16:47.062686825 +0100
+@@ -55,6 +55,9 @@
+ import ttnn
+
+ KERNEL_DIR = Path(__file__).parent / "kernels"
++# r7_dual_noc_traffic knobs: extra kernel defines and the NoC mode of the R7 data-movement kernels.
++R7_DEFINES = []
++R7_DYNAMIC_NOC = False
+
+ # Block and buffer-depth knobs (single source of truth).
+ ROW_DEPTH = 2  # blocks resident in cb_row_block / cb_left_faces / cb_tile_block
+@@ -256,6 +259,7 @@
+     d = [("G6_STAGE_ZONES", "1")] if os.environ.get(STAGE_ZONES_ENV) == "1" else []
+     if R1_WRITE_STAGGER:
+         d.append(("G6_WRITE_STAGGER", str(R1_WRITE_STAGGER)))
++    d += list(R7_DEFINES)
+     return d
+
+
+@@ -1031,6 +1035,16 @@
+
+         # (core ranges, runtime args, reader config, writer config) per NoC assignment.
+         noc_groups = [(all_cores, core_rt_args, ttnn.ReaderConfigDescriptor(), ttnn.WriterConfigDescriptor())]
++        if plan.regime == SAME_BANK_SLOT_WRITES:
++            mode = ttnn.NOC_MODE.DM_DYNAMIC_NOC if R7_DYNAMIC_NOC else ttnn.NOC_MODE.DM_DEDICATED_NOC
++            noc_groups = [
++                (
++                    all_cores,
++                    core_rt_args,
++                    ttnn.DataMovementConfigDescriptor(ttnn.DataMovementProcessor.RISCV_1, ttnn.NOC.NOC_0, mode),
++                    ttnn.DataMovementConfigDescriptor(ttnn.DataMovementProcessor.RISCV_0, ttnn.NOC.NOC_1, mode),
++                )
++            ]
+         split = noc_split(plan, to_tile_checkerboard, input_in_l1)
+         if split is not None:
+             noc_groups = []

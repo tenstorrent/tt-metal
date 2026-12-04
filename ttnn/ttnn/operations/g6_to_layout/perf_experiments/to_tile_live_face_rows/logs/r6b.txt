@@ -1,0 +1,20 @@
+== Q1991 PASS checks_passed=2/2 op_rows=24 expected=24
+   m2                 1359 ns | BRISC=1359 NCRISC=990 TRISC0=nan TRISC2=nan | n=11 GenericOpDeviceOperation
+   m1                 1490 ns | BRISC=1478 NCRISC=976 TRISC0=1072 TRISC2=1164 | n=11 GenericOpDeviceOperation
+   m1/m2=1.0964
+AB_POISON m2 poison_addr=5850752 out_addr=5850752 same=True
+BENCH_OK case=Q1991 side=new the suite's check passed on the result of launch 1
+AB_PLAN m2 regime=row_major_to_tile cores=110 block=1x3
+AB_POISON m1 poison_addr=5850752 out_addr=5850752 same=True
+BENCH_OK case=Q1991 side=new the suite's check passed on the result of launch 1
+AB_PLAN m1 regime=row_major_to_tile cores=110 block=1x3
+== Q2024 PASS checks_passed=2/2 op_rows=24 expected=24
+   m2                 1070 ns | BRISC=1070 NCRISC=661 TRISC0=nan TRISC2=nan | n=11 GenericOpDeviceOperation
+   m1                 1130 ns | BRISC=1124 NCRISC=661 TRISC0=756 TRISC2=804 | n=11 GenericOpDeviceOperation
+   m1/m2=1.0561
+AB_POISON m2 poison_addr=5849728 out_addr=5849728 same=True
+BENCH_OK case=Q2024 side=new the suite's check passed on the result of launch 1
+AB_PLAN m2 regime=row_major_to_tile cores=110 block=1x2
+AB_POISON m1 poison_addr=5849728 out_addr=5849728 same=True
+BENCH_OK case=Q2024 side=new the suite's check passed on the result of launch 1
+AB_PLAN m1 regime=row_major_to_tile cores=110 block=1x2

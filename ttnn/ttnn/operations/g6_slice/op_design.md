@@ -326,3 +326,28 @@ The gap that would let a helper own `fetch_block`/`store_block`: a "page-run gat
 | `copy_tile_column` element type | bf16 needs 16-bit moves; a 32-bit `T` swaps column pairs | `T` derived from `page_bytes` (2048 → `uint16_t`, 4096 → `uint32_t`) |
 | Validation order | a malformed device-form call must raise `ValueError`, not the Phase 0 refusal | structural checks precede tagging and the SUPPORTED gate |
 | Negative / out-of-range begins | PyTorch semantics: `-33` on N=64 → 31, end `10**6` → N | normalize on host before tagging, regime selection and planning |
+
+
+## Refinement 7: the whole ttnn.slice call surface (gather program)
+
+The streaming programs above take the production calls (rank 2..4, unit step, the input's placement or another
+interleaved one, dtypes of `FAST_DTYPES` incl. uint16 / RM uint8). Every other call form of ttnn.slice runs ONE gather
+program (`kernels/g6_slice_gather.cpp`, `g6_slice_gather.py`): any rank <= 8 (left-padded), any positive step, 1/2/4-byte
+elements, ROW_MAJOR or 32x32 TILE pages, any placement the TensorAccessor addresses (interleaved, height / width / block /
+ND sharded, DRAM or L1) for input and output. The block axis is still the output page: each data-movement RISC of each
+core takes a contiguous range of output pages (both RISCs run the kernel, so a core moves two streams).
+
+- ROW_MAJOR: chunk mode (general: an output row segment from one or more input pages, byte windows, 16-KB chunks),
+  batch mode (32 whole rows per read barrier; a read-aligned unit-step row lands in its out slot) and runs mode (both
+  tensors sharded, whole unit-step rows: a run of rows contiguous in both shards moves as one transfer).
+- TILE: per output tile, output rows grouped into bands that share an input tile row; each band reads its distinct input
+  tiles (up to 8 per barrier) and the RISC places every element at its face position; partial tiles are zero-padded.
+- Output placement: an explicit memory_config is used verbatim; output_tensor is written in place; a sharded input with no
+  memory_config gives the shard spec rescaled to the output (shard count per dim kept; CONTIGUOUS_1D totals the grid
+  cannot split use fewer cores or a grown shard) - except width-sharded L1 TILE inputs, which keep x's spec (the lead's
+  contract, golden suite; stock rescales).
+- Index tensors: the device-begin program takes the uint32 slice_dim / num_devices form on the streaming path (begin
+  quantum 1 on a lead dim, 32 on the last two); every other index-tensor form is read back to the host and runs as lists.
+- Rejections copy ttnn.slice's (steps <= 0, num_devices <= 0, slice_dim with lists, device index tensors without
+  slice_dim + num_devices, rank-1 sub-aligned ND row-major shards, explicit CONTIGUOUS_1D configs the grid cannot split,
+  a mismatched output_tensor, a block format with a step).

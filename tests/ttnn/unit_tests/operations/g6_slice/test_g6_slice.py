@@ -164,9 +164,10 @@ def test_single_block_cores_allocate_one_slot(device):
 
 
 def test_host_tensor_is_refused(expect_error):
+    # Refinement 7: the same error class as ttnn.slice (RuntimeError) for a host input.
     torch_x = torch.randn((1, 1, 64, 64), dtype=torch.bfloat16)
     x = ttnn.from_torch(torch_x, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)
-    with expect_error(ValueError, "on device"):
+    with expect_error(RuntimeError, "on device"):
         g6_slice(x, [0, 0, 0, 0], [1, 1, 32, 64])
 
 
@@ -203,10 +204,18 @@ def test_nan_and_inf_are_copied(device):
     _assert_bit_exact(out, x, _reference(torch_x, starts, ends, steps))
 
 
-def test_step_two_is_refused(device, expect_error):
+def test_step_two_is_answered(device):
+    # Refinement 7: strided slices run the gather program (they were refused before).
+    torch_x, x = _make_input((1, 1, 64, 64), device)
+    expected = _reference(torch_x, [0, 0, 0, 0], [1, 1, 64, 64], [1, 1, 2, 1])
+    _assert_bit_exact(_call(g6_slice, x, [0, 0, 0, 0], [1, 1, 64, 64], [1, 1, 2, 1]), x, expected)
+
+
+def test_empty_selection_is_answered(device):
+    # Refinement 7: an empty selection returns an empty tensor (as ttnn.slice), no program.
     _, x = _make_input((1, 1, 64, 64), device)
-    with expect_error(NotImplementedError, ""):
-        g6_slice(x, [0, 0, 0, 0], [1, 1, 64, 64], [1, 1, 2, 1])
+    out = g6_slice(x, [0, 0, 10, 0], [1, 1, 10, 64])
+    assert list(out.shape) == [1, 1, 0, 64]
 
 
 def _begins_tensor(values, device, dtype=ttnn.uint32):
@@ -225,7 +234,6 @@ LIST_FORM_ERRORS = {
     "steps_length": (([0, 0, 0, 0], [1, 1, 64, 64], [1, 1, 1]), {}),
     "step_zero": (([0, 0, 0, 0], [1, 1, 64, 64], [1, 1, 0, 1]), {}),
     "step_negative": (([0, 0, 0, 0], [1, 1, 64, 64], [1, 1, -1, 1]), {}),
-    "empty_dim": (([0, 0, 10, 0], [1, 1, 10, 64]), {}),
     "slice_dim_with_list_begins": (([0, 0, 0, 0], [1, 1, 64, 64]), {"slice_dim": 2}),
     "slice_dim_and_num_devices_with_list_begins": (([0, 0, 0, 0], [1, 1, 64, 64]), {"slice_dim": 2, "num_devices": 2}),
 }
@@ -235,21 +243,36 @@ LIST_FORM_ERRORS = {
 def test_list_form_validation(device, expect_error, case):
     args, kwargs = LIST_FORM_ERRORS[case]
     _, x = _make_input((1, 1, 64, 64), device)
-    with expect_error((ValueError, RuntimeError), "") as excinfo:
+    with expect_error((ValueError, RuntimeError, TypeError), "") as excinfo:
         g6_slice(x, *args, **kwargs)
     assert not isinstance(excinfo.value, NotImplementedError), "a malformed call must not read as a support refusal"
 
 
 TENSOR_FORM_ERRORS = {
-    "steps_with_tensor_begins": {"steps": [1, 1, 1], "slice_dim": 1, "num_devices": 7},
     "slice_dim_too_large": {"slice_dim": 3, "num_devices": 7},
     "slice_dim_too_small": {"slice_dim": -4, "num_devices": 7},
     "num_devices_missing": {"slice_dim": 1},
     "slice_dim_missing": {"num_devices": 7},
     "num_devices_does_not_divide": {"slice_dim": 1, "num_devices": 5},
+}
+# Refinement 7: ttnn.slice answers these tensor forms (steps with index tensors, int32 index tensors, index tensors
+# of another length): g6_slice reads the index tensors back to the host and answers them too.
+TENSOR_FORMS_ANSWERED = {
+    "steps_with_tensor_begins": {"steps": [1, 1, 1], "slice_dim": 1, "num_devices": 7},
     "begins_not_uint32": {"slice_dim": 1, "num_devices": 7, "begins_dtype": ttnn.int32},
     "begins_wrong_shape": {"slice_dim": 1, "num_devices": 7, "begins_values": [0, 0, 0, 0]},
 }
+
+
+@pytest.mark.parametrize("case", list(TENSOR_FORMS_ANSWERED), ids=list(TENSOR_FORMS_ANSWERED))
+def test_tensor_form_answered(device, case):
+    spec = dict(TENSOR_FORMS_ANSWERED[case])
+    begins = _begins_tensor(spec.pop("begins_values", [0, 0, 0]), device, spec.pop("begins_dtype", ttnn.uint32))
+    steps = spec.pop("steps", None)
+    torch_x, x = _make_input((1, 224, 5120), device)
+    out = g6_slice(x, begins, begins, steps, **spec) if steps is not None else g6_slice(x, begins, begins, **spec)
+    assert list(out.shape) == [1, 32, 5120]
+    assert torch.equal(ttnn.to_torch(out), torch_x[:, :32, :])
 
 
 @pytest.mark.parametrize("case", list(TENSOR_FORM_ERRORS), ids=list(TENSOR_FORM_ERRORS))

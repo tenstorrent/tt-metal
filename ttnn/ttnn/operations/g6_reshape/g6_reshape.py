@@ -11,7 +11,17 @@ atoms, gathers their input face-rows into L1 staging with coalesced reads, permu
 image in output byte order with RISC-V copies, and writes contiguous output runs. TILE inputs take
 tile_face_row / tile_element_run (g6_reshape_mover.cpp); ROW_MAJOR inputs take rm_row_gather
 (g6_reshape_rm_mover.cpp: atom = one DRAM-alignment chunk of an output page slot, folded bank-affine so a
-block stores as one write per bank). Design: op_design.md; L1 accounting: l1_ledger.md.
+block stores as one write per bank); ROW_MAJOR calls whose two row sizes are multiples of the buffer alignment take
+rm_page_runs (whole output pages moved by NoC alone). Refinement 6: inputs may be DRAM / L1 interleaved or L1
+height / width / block sharded (Refinement 6b: TILE sharded copies take native's output shard placement), bfloat8_b (views, whole-face-row copies and re-quantizing
+element-run copies, Refinement 6c), and the
+three-argument form reshape(x, shape, padded_shape). Refinement 7: g6_reshape answers every ttnn.reshape call itself
+(no native fallback): host tensors, zero-volume and rank-N shapes, uint16, memory_config (sharded outputs included),
+pad_value, sub_core_grids, and native's volume-changing views (relabel / ttnn.Shape shrink) as one copy program.
+Refinement 9: those relabel / shrink calls (a view on a buffer larger than the spec needs, a rank-1 view of a padded
+tile tensor) return native's view of the same buffer with no program (ttnn._ttnn.tensor.experimental_tensor_view);
+the copy program remains the fallback on a ttnn build without that binding.
+Design: op_design.md; L1 accounting: l1_ledger.md.
 """
 
 from __future__ import annotations
@@ -46,11 +56,22 @@ INPUT_TAGGERS = {
 }
 
 SUPPORTED = {
-    "dtype": [ttnn.bfloat16, ttnn.float32, ttnn.int32, ttnn.uint32],
+    "dtype": [ttnn.bfloat16, ttnn.float32, ttnn.int32, ttnn.uint32, ttnn.uint16, ttnn.bfloat8_b],
     "layout": [ttnn.TILE_LAYOUT, ttnn.ROW_MAJOR_LAYOUT],
 }
 
-EXCLUSIONS = []
+EXCLUSIONS = [
+    # bfloat8_b is a tile (block-float) format: a ROW_MAJOR bfloat8_b tensor cannot be built.
+    {"dtype": ttnn.bfloat8_b, "layout": ttnn.ROW_MAJOR_LAYOUT},
+]
+
+# Sharded memory layouts (Refinement 6: L1 inputs; Refinement 7: DRAM sharded inputs and sharded memory_config outputs
+# too). A copy's output takes memory_config, else the input's placement or native's derived shard placement.
+_SHARDED_LAYOUTS = (
+    ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+    ttnn.TensorMemoryLayout.WIDTH_SHARDED,
+    ttnn.TensorMemoryLayout.BLOCK_SHARDED,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -80,9 +101,43 @@ RM_SHARED_READ = True
 # take alternate bank groups of the core's whole staged range instead of its two stream halves, so each mover
 # issues ~NB / movers writes instead of ~NB, with the same atom count.
 RM_BANK_SPLIT = True
+# rm_page_runs (Refinement 6): when both row sizes are multiples of the buffer alignment, every output page is aligned
+# byte runs of the input stream, moved by NoC alone (no atoms, no image, no CPU copy). False: rm_row_gather for every
+# ROW_MAJOR call. Measured on row split / merge forms (L1 and DRAM): rm_row_gather lost to native 1.4-3.9x there.
+RM_PAGE_RUNS = True
+# rm_page_runs work split: a core takes at least this many bytes of output pages before another core is taken (0: one
+# page per core while pages last). On tiny tensors launch and latency dominate, so fewer, fuller cores win:
+# swept 0 / 256 / 512 / 1024 / 2048 on six L1 + DRAM split / merge forms, 256 best or tied on every one.
+RM_PAGE_RUNS_MIN_CORE_BYTES = 256
+
+# Refinement 6b: read runs the tile image path's gather keeps open at once (g6_reshape_mover.cpp kReadLanes), per input
+# placement. Output face-rows alternating between input pages (a W halving / doubling) then coalesce into one read per
+# contiguous face-row range instead of one per face-row. That pays where read REQUESTS bind: a sharded input's few
+# source cores serve every mover's reads (measured, 5 sharded copies: 2 lanes 0.74-0.90x of 1 lane, 4 lanes worse
+# than 2). On interleaved inputs the requests spread over every bank and the lane bookkeeping in the walk costs more
+# than it saves (2 lanes measured +6-11% on four L1 interleaved copies), so they keep 1: the single open run issued
+# during the walk (pre-6b program). bfloat8_b: always 1.
+TILE_READ_LANES = {"interleaved": 1, "sharded": 2}
+# With read lanes: a run reads through a gap of up to this many bytes of its input page rather than open a new run
+# (None: one face-row, so stride-2 face-rows coalesce at 2x bytes). Each copy then stages at most this much extra.
+TILE_READ_GAP_BYTES = None
+RUN_ENTRY_BYTES = 4  # read-lane run table entry: the run's staging address
+# Refinement 6c: when a tile copy's (atom, face-column half) work units fit the grid's movers, give each mover exactly
+# one unit (a two-half atom becomes two units on two movers, a one-half atom one unit) instead of splitting atom
+# ranges per core. Pays where atoms are coarse: bfloat8_b atoms are a whole face band (16 rows, so each 16-byte face
+# exponent row has one owner), and 128 such atoms on 110 cores left 18 cores with two atoms setting the kernel's max
+# (bf8 (1,1,2048,24)->(1,1,1024,48)). Per placement class: "bfp8" / "other".
+TILE_UNIT_SPLIT = {"bfp8": True, "other": False}
 
 # BB-05: L1 the model leaves to the op on every core.
 L1_OP_BUDGET = 1347776
+# Refinement 7: the budget a plan is fitted to is min(L1_OP_BUDGET, the L1 free on the device) (a caller may hold most
+# of L1, e.g. ttnn's L1-pressure tests); set by g6_reshape around planning, None outside it.
+_active_l1_budget = None
+# L1 left free beside a plan's CBs when the budget is capped by the device's free L1.
+L1_FREE_MARGIN = 16 * 1024
+# Plans up to this many bytes of L1 per core skip the free-L1 query on a cache hit (it costs ~2.5 us of host time).
+L1_CHECK_BYTES = 64 * 1024
 
 TILE = 32
 FACE = 16
@@ -92,6 +147,11 @@ TILE_ENTRY_BYTES = 16
 # Perf 1: the image path's store list, built in the read shadow: <= 4 merged write runs per output tile (one tile
 # per atom at most), 16 B each. The direct path's write list (12 B per output face-row) fits in the same room.
 STORE_ENTRY_BYTES_PER_ATOM = 64
+# bfloat8_b tiles (Refinement 6): a 64-byte exponent section (one byte per face-row, face by face) ahead of the four
+# mantissa faces (one byte per element); each face exponent row a mover fills is one more 16-byte store entry.
+BFP8_EXP_BYTES = 64
+BFP8_STORE_EXTRA_BYTES = 32  # <= two exponent-row writes per tile (one per face of the atom's band and halves)
+PAD_STORE_EXTRA_BYTES = 64  # pad_value (Refinement 7): <= four padding writes per tile, 16 B each
 CB_ALIGN = 64
 
 # Mover m's NoC (noc_placement knob): reader/writer-native (RISCV_1 on NoC0, RISCV_0 on NoC1). Refinement 2
@@ -119,8 +179,13 @@ def _knobs():
         RM_FOLD,
         RM_SHARED_READ,
         RM_BANK_SPLIT,
+        RM_PAGE_RUNS,
+        RM_PAGE_RUNS_MIN_CORE_BYTES,
         MOVER_NOCS,
         L1_OP_BUDGET,
+        tuple(sorted(TILE_READ_LANES.items())),
+        TILE_READ_GAP_BYTES,
+        tuple(sorted(TILE_UNIT_SPLIT.items())),
     )
 
 
@@ -129,31 +194,57 @@ def _knobs():
 # ---------------------------------------------------------------------------
 
 
-def _resolve_shape(numel, shape):
+def _int_entries(shape, what):
+    """A list / tuple / ttnn.Shape of ints (the models pass ttnn.Shape objects too)."""
     try:
-        entries = [int(s) for s in shape]
+        return [int(s) for s in shape]
     except TypeError as exc:
-        raise ValueError(f"g6_reshape: shape must be a list or tuple of ints, got {shape!r}") from exc
-    if not 1 <= len(entries) <= 4:
-        raise ValueError(f"g6_reshape: output rank must be 1..4, got {len(entries)}")
-    if any(s == 0 or s < -1 for s in entries):
-        raise ValueError(f"g6_reshape: shape entries must be positive or a single -1, got {entries}")
+        raise TypeError(f"g6_reshape: {what} must be a list, tuple or ttnn.Shape of ints, got {shape!r}") from exc
+
+
+# Refinement 7: a call ttnn.reshape itself rejects is rejected here as ttnn does, with a RuntimeError (TT_FATAL in
+# native), never with a support refusal; the messages carry native's wording where ttnn's tests match on it.
+_VOLUME_MISMATCH = "Attempting to reshape between two shapes with different volumes"
+_VOLUME_OVERFLOW = "Invalid arguments to reshape: the volume of the new shape overflows"
+
+
+def _resolve_shape(numel, shape):
+    """torch's resolution of `shape` (one -1 inferred) against `numel` elements. Zero entries are legal (native and
+    torch take zero-volume tensors). A product that differs from numel is returned as is: the caller decides."""
+    entries = _int_entries(shape, "shape")
+    if any(s < -1 for s in entries):
+        raise RuntimeError(f"g6_reshape: invalid shape entry in {entries} (entries are >= 0 or a single -1)")
     inferred = [i for i, s in enumerate(entries) if s == -1]
     if len(inferred) > 1:
-        raise ValueError(f"g6_reshape: at most one -1 entry, got {entries}")
+        raise RuntimeError(f"g6_reshape: at most one -1 entry, got {entries}")
+    known = math.prod(s for s in entries if s != -1)
+    if known >= 2**63:
+        raise RuntimeError(f"g6_reshape: {_VOLUME_OVERFLOW}: {entries}")
     if inferred:
-        known = math.prod(s for s in entries if s != -1)
-        if numel % known != 0:
-            raise ValueError(f"g6_reshape: cannot infer -1 in {entries} for {numel} elements")
+        if known == 0 or numel % known != 0:
+            raise RuntimeError(f"g6_reshape: cannot infer -1 in {entries} for {numel} elements")
         entries[inferred[0]] = numel // known
-    if math.prod(entries) != numel:
-        raise ValueError(f"g6_reshape: shape {entries} holds {math.prod(entries)} elements, input holds {numel}")
     return tuple(entries)
 
 
-def validate(input_tensor, shape):
-    """Support refusal (SUPPORTED, then EXCLUSIONS), placement guard, then shape checks. Returns the
-    resolved output shape."""
+def _natural_padded(shape, layout):
+    """The padded shape a tensor of logical `shape` gets in `layout` (TILE: last two dims up to the tile; a rank-1 or
+    rank-0 TILE tensor is one row of a [32, W] tile row)."""
+    if layout != ttnn.TILE_LAYOUT:
+        return tuple(shape)
+    padded = list(shape)
+    while len(padded) < 2:
+        padded.insert(0, 1)
+    for k in (1, 2):
+        padded[-k] = -(-padded[-k] // TILE) * TILE
+    return tuple(padded)
+
+
+def _is_sharded(memory_config):
+    return memory_config.memory_layout in _SHARDED_LAYOUTS
+
+
+def _check_axes(input_tensor):
     axes = {"dtype": input_tensor.dtype, "layout": input_tensor.layout}
     for axis, allowed in SUPPORTED.items():
         if axes[axis] not in allowed:
@@ -162,17 +253,160 @@ def validate(input_tensor, shape):
         if all(axes.get(k) == v for k, v in exc.items()):
             raise ExcludedCell(f"g6_reshape: unsupported combination (refinement candidate): {exc}")
 
-    memory_config = input_tensor.memory_config()
-    if (
-        memory_config.buffer_type != ttnn.BufferType.DRAM
-        or memory_config.memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED
-    ):
-        raise UnsupportedAxisValue(f"g6_reshape: input must be DRAM interleaved, got {memory_config}")
 
+@dataclass(frozen=True)
+class _Request:
+    """What a call asks for. kind:
+    - "reshape": torch.reshape of the logical values (out volume == in volume);
+    - "relabel": the three-argument form whose logical volume differs (native: a view that relabels the input's
+      buffer under padded_shape); output element at padded position p = the input's element at padded position p;
+    - "shrink": a ttnn.Shape target with fewer elements, last dim kept and no tile padding (native: a view of the
+      first pages of the input's buffer).
+    relabel / shrink are returned as a view of the input's buffer with spec (out_shape, dst_geom = its padded shape)
+    (Refinement 9, _tensor_view). Without that binding they move the buffer's leading pages verbatim, planned as a
+    reshape of the input's padded geometry (src_geom) into the output's (dst_geom)."""
+
+    out_shape: tuple
+    kind: str
+    src_geom: tuple
+    dst_geom: tuple
+
+
+def _resolve_request(input_tensor, shape, padded_shape):
     in_shape = tuple(int(d) for d in input_tensor.shape)
-    if not 1 <= len(in_shape) <= 4:
-        raise ValueError(f"g6_reshape: input rank must be 1..4, got {len(in_shape)}")
-    return _resolve_shape(math.prod(in_shape), shape)
+    in_padded = tuple(int(d) for d in input_tensor.padded_shape)
+    numel = math.prod(in_shape)
+    layout = input_tensor.layout
+    out_shape = _resolve_shape(numel, shape)
+    out_numel = math.prod(out_shape)
+    if out_numel == numel:
+        # Native ignores a padded_shape that does not relabel (the volume matches): the two-argument call.
+        return _Request(out_shape, "reshape", in_shape, out_shape)
+    if padded_shape is not None:
+        padded = tuple(_int_entries(padded_shape, "padded_shape"))
+        # A rank-1 TILE tensor's padded shape is rank 2 ([40] pads to [32, 64]): the padded shape may carry more
+        # leading dims than the shape (a view expresses it; Refinement 9). Compare right-aligned, missing dims = 1.
+        extra = len(padded) - len(out_shape)
+        if (
+            extra < 0
+            or (extra > 0 and _tensor_view is None)
+            or any(l > p for l, p in zip((1,) * extra + tuple(out_shape), padded))
+        ):
+            raise RuntimeError(f"g6_reshape: shape {list(out_shape)} is not within padded_shape {list(padded)}")
+        if math.prod(padded) > math.prod(in_padded):
+            raise RuntimeError(
+                f"g6_reshape: padded_shape {list(padded)} needs more than the input's buffer ({list(in_padded)})"
+            )
+        if _tensor_view is None and (padded[-1] != in_padded[-1] or padded != _natural_padded(out_shape, layout)):
+            raise NotImplementedError(
+                f"g6_reshape: padded_shape {list(padded)} for shape {list(out_shape)} (input padded {list(in_padded)}) "
+                "is a relabel no allocatable output expresses"
+            )
+        return _Request(out_shape, "relabel", in_padded, padded)
+    if (
+        isinstance(shape, ttnn.Shape)
+        and len(out_shape) >= 1
+        and out_shape[-1] == in_shape[-1]
+        and _natural_padded(out_shape, layout) == out_shape
+        and out_shape[-1] == in_padded[-1]
+        and out_numel < math.prod(in_padded)
+    ):
+        return _Request(out_shape, "shrink", in_padded, out_shape)
+    raise RuntimeError(f"g6_reshape: {_VOLUME_MISMATCH}: {list(in_shape)} -> {list(out_shape)}")
+
+
+def validate(input_tensor, shape, padded_shape=None):
+    """Support refusal (SUPPORTED, then EXCLUSIONS), then the shape checks. Returns the resolved output (logical)
+    shape."""
+    _check_axes(input_tensor)
+    return _resolve_request(input_tensor, shape, padded_shape).out_shape
+
+
+def native_sharded_output_config(input_mc, out_padded_shape):
+    """Refinement 6b: the MemoryConfig native ttnn.reshape gives the output of a COPY of a TILE input sharded as
+    `input_mc` (L1 height / width / block, ROW_MAJOR orientation), whose output padded shape is `out_padded_shape`;
+    None where the rule is not derived (that call stays refused). Observed on 400+ native samples
+    (test_g6_reshape_sharded_copy.py), with R = flat padded rows, W = padded width, Rt / Wt their tile counts:
+    - HEIGHT on the input's grid (N cores): [ru32(ceil(R/N)), W]; when that one shard holds every row the output is
+      WIDTH_SHARDED [R, W] on the same grid (native labels a single-shard height split as width).
+    - WIDTH on the input's grid: [R, ru32(ceil(W/N))].
+    - BLOCK on a (gx, gy) rectangle: nx = the largest divisor of Wt <= gx, ny = the largest divisor of Rt <= gy;
+      shard [Rt/ny tiles, Wt/nx tiles] on the grid trimmed to nx x ny from its start.
+    - A rank-3 output is native's own rank-3 work tensor and keeps its ND shard spec (created_with_nd_shard_spec);
+      every other rank is a view of it, which keeps the 2D shard spec only. For rank 3 this returns the ND config
+      (NdShardSpec of the 2D shard), which TTNN resolves to native's legacy-plus-ND form when the output is allocated
+      with it; Python has no constructor for the resolved form itself."""
+    spec = input_mc.shard_spec
+    if spec is None or spec.orientation != ttnn.ShardOrientation.ROW_MAJOR:
+        return None
+    padded = [int(d) for d in out_padded_shape]
+    if len(padded) < 2:
+        return None  # rank-1 outputs: not sampled against native
+    rows, width = math.prod(padded[:-1]), padded[-1]
+    grid = spec.grid
+    num_cores = grid.num_cores()
+    layout = input_mc.memory_layout
+    if layout == ttnn.TensorMemoryLayout.HEIGHT_SHARDED:
+        shard = [_round_up(-(-rows // num_cores), TILE), width]
+        if shard[0] >= rows:
+            layout, shard = ttnn.TensorMemoryLayout.WIDTH_SHARDED, [rows, width]
+    elif layout == ttnn.TensorMemoryLayout.WIDTH_SHARDED:
+        shard = [rows, _round_up(-(-width // num_cores), TILE)]
+    elif layout == ttnn.TensorMemoryLayout.BLOCK_SHARDED:
+        ranges = list(grid.ranges())
+        if len(ranges) != 1:
+            return None
+        start, end = ranges[0].start, ranges[0].end
+        gx, gy = end.x - start.x + 1, end.y - start.y + 1
+        rows_t, width_t = rows // TILE, width // TILE
+        nx = max(d for d in range(1, min(width_t, gx) + 1) if width_t % d == 0)
+        ny = max(d for d in range(1, min(rows_t, gy) + 1) if rows_t % d == 0)
+        shard = [rows_t // ny * TILE, width_t // nx * TILE]
+        grid = ttnn.CoreRangeSet([ttnn.CoreRange(start, ttnn.CoreCoord(start.x + nx - 1, start.y + ny - 1))])
+    else:
+        return None
+    if len(padded) == 3:
+        # Native's ND spec distributes a block split over the 2D grid (GRID_2D), height / width splits round-robin.
+        strategy = (
+            ttnn.ShardDistributionStrategy.GRID_2D
+            if input_mc.memory_layout == ttnn.TensorMemoryLayout.BLOCK_SHARDED
+            else ttnn.ShardDistributionStrategy.ROUND_ROBIN_1D
+        )
+        nd_spec = ttnn.NdShardSpec(ttnn.Shape(shard), grid, ttnn.ShardOrientation.ROW_MAJOR, strategy)
+        return ttnn.MemoryConfig(input_mc.buffer_type, nd_spec)
+    return ttnn.MemoryConfig(layout, input_mc.buffer_type, ttnn.ShardSpec(grid, shard, ttnn.ShardOrientation.ROW_MAJOR))
+
+
+def _native_rm_sharded_output_config(input_mc, out_shape):
+    """Refinement 7: native's output MemoryConfig for a copy of a HEIGHT-sharded ROW_MAJOR input (ROW_MAJOR
+    orientation): rows split over the input's grid, [ceil(R / N), W] (observed: [1, 1, 256, 32] on 8 cores ->
+    [1, 1, 32, 256] in [4, 256] shards). Other ROW_MAJOR shardings: not derived (None)."""
+    spec = input_mc.shard_spec
+    if (
+        spec is None
+        or spec.orientation != ttnn.ShardOrientation.ROW_MAJOR
+        or input_mc.memory_layout != ttnn.TensorMemoryLayout.HEIGHT_SHARDED
+        or len(out_shape) < 2
+    ):
+        return None
+    rows, width = math.prod(out_shape[:-1]), out_shape[-1]
+    shard = [-(-rows // spec.grid.num_cores()), width]
+    return ttnn.MemoryConfig(
+        input_mc.memory_layout, input_mc.buffer_type, ttnn.ShardSpec(spec.grid, shard, ttnn.ShardOrientation.ROW_MAJOR)
+    )
+
+
+def _output_memory_config(input_tensor, out_shape, memory_config=None):
+    """The output's MemoryConfig on a copy: the caller's memory_config when given; else the input's own when
+    interleaved, native's derived placement when sharded (None: not derived, the copy is refused)."""
+    if memory_config is not None:
+        return memory_config
+    input_mc = input_tensor.memory_config()
+    if not _is_sharded(input_mc):
+        return input_mc
+    if input_tensor.layout != ttnn.TILE_LAYOUT:
+        return _native_rm_sharded_output_config(input_mc, out_shape)
+    return native_sharded_output_config(input_mc, _natural_padded(out_shape, ttnn.TILE_LAYOUT))
 
 
 # ---------------------------------------------------------------------------
@@ -180,7 +414,7 @@ def validate(input_tensor, shape):
 # ---------------------------------------------------------------------------
 
 
-def stock_reshape_is_view(in_shape, out_shape, layout) -> bool:
+def stock_reshape_is_view(in_shape, out_shape, layout, tile_h=TILE) -> bool:
     """True when native ttnn.reshape returns a view of the input's buffer for this call (no device program).
 
     Native rule (reshape_dispatch, output config = the input's own, as g6_reshape always keeps it; for a DRAM
@@ -195,7 +429,14 @@ def stock_reshape_is_view(in_shape, out_shape, layout) -> bool:
         return True
     in_h = in_shape[-2] if len(in_shape) >= 2 else 1
     out_h = out_shape[-2] if len(out_shape) >= 2 else 1
-    return in_h == out_h or (in_h % TILE == 0 and out_h % TILE == 0)
+    return in_h == out_h or (in_h % tile_h == 0 and out_h % tile_h == 0)
+
+
+# Refinement 9: the tensor-level metadata view (tt::tt_metal::view, bound as ttnn._ttnn.tensor.experimental_tensor_view):
+# same buffer and tensor topology under a new (logical, padded) spec, with no device program and no same-volume
+# requirement. It is how native serves its relabel / shrink calls (a view on a buffer larger than the spec needs).
+# None on a ttnn build without the binding: relabel / shrink then fall back to one program copying the leading pages.
+_tensor_view = getattr(ttnn._ttnn.tensor, "experimental_tensor_view", None)
 
 
 def _stock_view(input_tensor, out_shape):
@@ -207,6 +448,41 @@ def _stock_view(input_tensor, out_shape):
     ):
         return input_tensor
     return ttnn.view(input_tensor, ttnn.Shape(list(out_shape)))
+
+
+def _empty_output(input_tensor, out_shape, memory_config):
+    """A zero-volume result (native: a view of the empty buffer). ttnn.view keeps the buffer where its last-dim rule
+    allows; otherwise an empty tensor of the same placement: no device program either way."""
+    if out_shape and tuple(input_tensor.shape) and out_shape[-1] == int(input_tensor.shape[-1]):
+        try:
+            return _stock_view(input_tensor, out_shape)
+        except RuntimeError:
+            pass
+    out = ttnn.allocate_tensor_on_device(
+        ttnn.TensorSpec(
+            ttnn.Shape(list(out_shape)),
+            input_tensor.dtype,
+            input_tensor.layout,
+            memory_config if memory_config is not None else input_tensor.memory_config(),
+            tile=input_tensor.tile,
+        ),
+        input_tensor.device(),
+    )
+    out.update_tensor_topology(input_tensor.tensor_topology())
+    return out
+
+
+def _host_reshape(input_tensor, shape, padded_shape):
+    """A host tensor (native: a metadata reshape on host, no device program): torch.reshape of its logical values,
+    rebuilt in the input's dtype and layout."""
+    import torch  # noqa: F401  (ttnn.to_torch returns torch tensors)
+
+    in_shape = tuple(int(d) for d in input_tensor.shape)
+    out_shape = _resolve_shape(math.prod(in_shape), shape)
+    if math.prod(out_shape) != math.prod(in_shape):
+        raise RuntimeError(f"g6_reshape: {_VOLUME_MISMATCH}: {list(in_shape)} -> {list(out_shape)}")
+    values = ttnn.to_torch(input_tensor).reshape(out_shape)
+    return ttnn.from_torch(values, dtype=input_tensor.dtype, layout=input_tensor.layout, tile=input_tensor.tile)
 
 
 # ---------------------------------------------------------------------------
@@ -234,14 +510,35 @@ class _Geometry:
         return self.B * self.Ht * self.Wt
 
 
+def _worker_cores(device, sub_core_grids=None):
+    """The cores a program may use, row-major: the whole compute grid, or the caller's sub_core_grids (Refinement 7,
+    ttnn.reshape's sub_core_grids keyword). Work is split over a prefix of this list."""
+    if sub_core_grids is None:
+        grid = device.compute_with_storage_grid_size()
+        return tuple((x, y) for y in range(grid.y) for x in range(grid.x))
+    cores = set()
+    for r in sub_core_grids.ranges():
+        for y in range(r.start.y, r.end.y + 1):
+            for x in range(r.start.x, r.end.x + 1):
+                cores.add((x, y))
+    if not cores:
+        raise RuntimeError("g6_reshape: sub_core_grids holds no core")
+    return tuple(sorted(cores, key=lambda c: (c[1], c[0])))
+
+
 class _CoreRangesMixin:
     def core_ranges(self):
-        full_rows, rem = divmod(self.num_cores, self.grid_x)
+        """The used cores (a prefix of self.cores) as one CoreRange per row run of consecutive x."""
         ranges = []
-        if full_rows:
-            ranges.append(ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(self.grid_x - 1, full_rows - 1)))
-        if rem:
-            ranges.append(ttnn.CoreRange(ttnn.CoreCoord(0, full_rows), ttnn.CoreCoord(rem - 1, full_rows)))
+        run = None
+        for x, y in self.cores[: self.num_cores]:
+            if run is not None and run[1] == y and run[2] + 1 == x:
+                run[2] = x
+                continue
+            if run is not None:
+                ranges.append(ttnn.CoreRange(ttnn.CoreCoord(run[0], run[1]), ttnn.CoreCoord(run[2], run[1])))
+            run = [x, y, x]
+        ranges.append(ttnn.CoreRange(ttnn.CoreCoord(run[0], run[1]), ttnn.CoreCoord(run[2], run[1])))
         return ttnn.CoreRangeSet(ranges)
 
     @property
@@ -268,9 +565,15 @@ class _Plan(_CoreRangesMixin):
     image_slot_bytes: int
     plan_bytes: int
     max_copies: int
-    grid_x: int
+    cores: tuple  # the worker cores, row-major (_worker_cores); the plan uses the first num_cores
     num_cores: int
     roles: tuple  # per mover: tuple of ((x, y), atom_begin, atom_count, half_lo, half_hi)
+    bfp8: bool = False  # bfloat8_b tiles (Refinement 6)
+    read_lanes: int = 1  # Refinement 6b: open read runs of the gather (TILE_READ_LANES)
+    exp_stage_off: int = 0  # bfloat8_b: offset of the exponent-row staging region in a staging slot
+    exp_image_off: int = 0  # bfloat8_b: offset of the tiles' exponent sections in an image slot
+    pad_bits: int = None  # Refinement 7, pad_value: the padding element's bits (None: padding left unspecified)
+    pad_face_off: int = 0  # pad fill: offset of the pad face in the plan CB
 
     @property
     def l1_bytes_per_core(self):
@@ -290,17 +593,45 @@ def _max_copies(trs, s_bound):
     return 2 * trs * s_bound
 
 
-def _slot_bytes(atoms, atom_rows, s_bound, face_row_bytes, dram_align):
+def _read_lanes(bfp8, sharded):
+    return 1 if bfp8 else TILE_READ_LANES["sharded" if sharded else "interleaved"]
+
+
+def _read_gap_bytes(face_row_bytes, read_lanes):
+    if read_lanes == 1:
+        return 0
+    return face_row_bytes if TILE_READ_GAP_BYTES is None else TILE_READ_GAP_BYTES
+
+
+def _slot_bytes(atoms, atom_rows, s_bound, face_row_bytes, dram_align, bfp8=False, read_lanes=1, pad_fill=False):
     """Unrounded (staging slot, image slot, plan) bytes of one mover for a block of `atoms` atoms. Staging
     holds each source face-row plus up to `dram_align` of phase pad for the run it opens. An atom never
-    straddles an output tile, so the tile table needs at most one entry per atom."""
+    straddles an output tile, so the tile table needs at most one entry per atom.
+
+    bfloat8_b (one atom = one face band of an output tile): staging also holds each copy's 16-byte source exponent row (+ phase pad)
+    after the mantissa region (_bfp8_regions), the image one 64-byte exponent section per tile after the mantissas,
+    the plan one exponent copy entry per copy, and the store list one more write per tile."""
     trs = atoms * atom_rows
     max_copies = _max_copies(trs, s_bound)
+    stage, image = _bfp8_regions(max_copies, trs, face_row_bytes, dram_align)
+    plan = max_copies * COPY_ENTRY_BYTES + atoms * (TILE_ENTRY_BYTES + STORE_ENTRY_BYTES_PER_ATOM)
+    if pad_fill:
+        plan += atoms * PAD_STORE_EXTRA_BYTES  # <= 4 padding writes per tile (store list)
+    if read_lanes > 1:
+        plan += max_copies * RUN_ENTRY_BYTES  # the run table: <= one run per copy
+        stage += max_copies * _read_gap_bytes(face_row_bytes, read_lanes)  # bytes read through gaps
+    if not bfp8:
+        return stage, image, plan
     return (
-        max_copies * (face_row_bytes + dram_align),
-        2 * trs * face_row_bytes,
-        max_copies * COPY_ENTRY_BYTES + atoms * (TILE_ENTRY_BYTES + STORE_ENTRY_BYTES_PER_ATOM),
+        stage + max_copies * (FACE + dram_align),
+        image + atoms * BFP8_EXP_BYTES,
+        plan + max_copies * COPY_ENTRY_BYTES + atoms * BFP8_STORE_EXTRA_BYTES,
     )
+
+
+def _bfp8_regions(max_copies, trs, face_row_bytes, dram_align):
+    """(mantissa staging, mantissa image) bytes of a block: the offsets of the bfloat8_b exponent regions."""
+    return max_copies * (face_row_bytes + dram_align), 2 * trs * face_row_bytes
 
 
 def _core_bytes(stage_slot, image_slot, plan):
@@ -308,8 +639,8 @@ def _core_bytes(stage_slot, image_slot, plan):
     return MOVERS_PER_CORE * (STAGE_DEPTH * stage_slot + IMAGE_DEPTH * image_slot + plan)
 
 
-def _split_atoms(atoms_total, grid, two_halves=None, atoms_share_tiles=False):
-    """Atoms [0, atoms_total) over min(max_cores, atoms_total) cores taken row-major from the grid, each
+def _split_atoms(atoms_total, cores, two_halves=None, atoms_share_tiles=False, min_core_atoms=1):
+    """Atoms [0, atoms_total) over min(max_cores, atoms_total) cores taken in order from `cores`, each
     core's range split over its movers. Returns (num_cores, roles per mover, max atoms of any mover).
 
     Tile regimes pass two_halves(atom) -> bool; each role is then (xy, begin, count, half_lo, half_hi). Sub-atom
@@ -317,14 +648,14 @@ def _split_atoms(atoms_total, grid, two_halves=None, atoms_share_tiles=False):
     half m. Carve-outs, each measured: atoms with one half (W_out % 32 in 1..16, only the last tile column, i.e.
     the core's last atom) would idle mover 1 (f120 +14%); with one atom per output tile (dst H <= atom_rows) and
     several atoms per core, both movers would walk every tile of the core (q364 +13%)."""
-    max_cores = grid.x * grid.y if MAX_CORES is None else min(MAX_CORES, grid.x * grid.y)
-    num_cores = min(max_cores, atoms_total)
+    max_cores = len(cores) if MAX_CORES is None else min(MAX_CORES, len(cores))
+    num_cores = max(1, min(max_cores, -(-atoms_total // min_core_atoms)))
     roles = [[] for _ in range(MOVERS_PER_CORE)]
     max_mover_atoms = 0
     for i in range(num_cores):
         begin = i * atoms_total // num_cores
         count = (i + 1) * atoms_total // num_cores - begin
-        xy = (i % grid.x, i // grid.x)
+        xy = cores[i]
         if (
             two_halves is not None
             and MOVERS_PER_CORE == 2
@@ -344,29 +675,60 @@ def _split_atoms(atoms_total, grid, two_halves=None, atoms_share_tiles=False):
     return num_cores, tuple(tuple(r) for r in roles), max_mover_atoms
 
 
+def _split_units(atoms_total, cores, two_halves):
+    """TILE_UNIT_SPLIT: one (atom, face-column half) unit per mover, units in atom order over cores taken row-major.
+    Returns (num_cores, roles, 1), or None (the atom split applies). A mover left without a unit
+    (odd unit count) gets an empty range."""
+    units = []
+    for a in range(atoms_total):
+        units += [(a, 0, 1), (a, 1, 2)] if two_halves(a) else [(a, 0, 2)]
+    max_cores = len(cores) if MAX_CORES is None else min(MAX_CORES, len(cores))
+    # Only where the atom split would stack atoms on a core (measured: (1,185)->(1,1,185,1), 12 atoms, 5.7 us on 12
+    # cores vs 6.2 us on 6 under the unit split), and only while every mover can take one unit.
+    if atoms_total <= max_cores or len(units) > max_cores * MOVERS_PER_CORE:
+        return None
+    num_cores = -(-len(units) // MOVERS_PER_CORE)
+    roles = [[] for _ in range(MOVERS_PER_CORE)]
+    for i in range(num_cores):
+        xy = cores[i]
+        for m in range(MOVERS_PER_CORE):
+            u = i * MOVERS_PER_CORE + m
+            a, lo, hi = units[u] if u < len(units) else (0, 0, 2)
+            roles[m].append((xy, a, int(u < len(units)), lo, hi))
+    return num_cores, tuple(tuple(r) for r in roles), 1
+
+
+def _l1_budget():
+    return L1_OP_BUDGET if _active_l1_budget is None else min(L1_OP_BUDGET, _active_l1_budget)
+
+
 def _fit_block_atoms(max_mover_atoms, slot_bytes_fn):
     """The coarsest block (≤ the largest mover's share, ≤ MAX_BLOCK_ATOMS) whose CB_ALIGN-rounded
     footprint fits L1_OP_BUDGET. slot_bytes_fn(atoms) -> unrounded (stage slot, image slot, plan) bytes,
     linear in atoms. Returns (block_atoms, rounded slot bytes)."""
     bytes_per_atom = _core_bytes(*slot_bytes_fn(1))
-    l1_cap_atoms = L1_OP_BUDGET // bytes_per_atom
+    budget = _l1_budget()
+    l1_cap_atoms = budget // bytes_per_atom
     if l1_cap_atoms < 1:
-        raise ValueError(f"g6_reshape: one atom needs more than {L1_OP_BUDGET} B of L1 per core")
+        raise RuntimeError(f"g6_reshape: one atom needs more than {budget} B of L1 per core")
     block_atoms = max(1, min(max_mover_atoms, l1_cap_atoms))
     if MAX_BLOCK_ATOMS is not None:
         block_atoms = max(1, min(block_atoms, MAX_BLOCK_ATOMS))
     while True:
         slots = tuple(_round_up(b, CB_ALIGN) for b in slot_bytes_fn(block_atoms))
         total = _core_bytes(*slots)
-        if total <= L1_OP_BUDGET or block_atoms == 1:
+        if total <= budget or block_atoms == 1:
             break
         block_atoms -= 1
-    if total > L1_OP_BUDGET:
-        raise ValueError(f"g6_reshape: {total} B of L1 per core exceeds the {L1_OP_BUDGET} B budget")
+    if total > budget:
+        raise RuntimeError(f"g6_reshape: {total} B of L1 per core exceeds the {budget} B budget")
     return block_atoms, slots
 
 
-def _make_plan(in_shape, out_shape, elem, grid, dram_align):
+def _make_plan(in_shape, out_shape, elem, cores, dram_align, bfp8=False, sharded=False, pad_bits=None):
+    """bfp8: bfloat8_b tiles (elem = 1 mantissa byte). Face-row moves carry each row's exponent byte; element-run moves
+    (Refinement 6c) re-quantize every output face-row under a new shared exponent, as native's bfloat16 round trip does.
+    """
     src, dst = _Geometry.of(in_shape), _Geometry.of(out_shape)
     face_row_bytes = FACE * elem
     aligned = src.W % FACE == 0 and dst.W % FACE == 0
@@ -379,23 +741,32 @@ def _make_plan(in_shape, out_shape, elem, grid, dram_align):
     else:
         s_bound = -(-(FACE - 1) // src.W) + 1
 
-    # The ownership atom: rows sharing one DRAM-alignment word of a face never split across movers.
-    atom_rows = max(1, dram_align // face_row_bytes)
+    # The ownership atom: rows sharing one DRAM-alignment word of a face never split across movers. bfloat8_b: one
+    # face band (16 rows), so each 16-byte face exponent row belongs to one (atom, face-column half). Measured: whole
+    # tile atoms (no half split) put (1,1,64,128)->(1,1,128,64) on 8 movers, 1.96x native.
+    atom_rows = FACE if bfp8 else max(1, dram_align // face_row_bytes)
     atoms_per_col = dst.B * -(-dst.H // atom_rows)
     atoms_total = dst.Wt * atoms_per_col
 
-    num_cores, roles, max_mover_atoms = _split_atoms(
-        atoms_total,
-        grid,
-        two_halves=lambda a: dst.W - TILE * (a // atoms_per_col) > FACE,
-        atoms_share_tiles=dst.H > atom_rows,
-    )
+    read_lanes = _read_lanes(bfp8, sharded)
+    two_halves = lambda a: dst.W - TILE * (a // atoms_per_col) > FACE
+    split = _split_units(atoms_total, cores, two_halves) if TILE_UNIT_SPLIT["bfp8" if bfp8 else "other"] else None
+    if split is None:
+        split = _split_atoms(atoms_total, cores, two_halves=two_halves, atoms_share_tiles=dst.H > atom_rows)
+    num_cores, roles, max_mover_atoms = split
 
     # Unrounded footprint is linear in atoms, so one atom gives the BB-05 cap on block_atoms.
+    pad_fill = pad_bits is not None
     block_atoms, (stage_slot, image_slot, plan_bytes) = _fit_block_atoms(
-        max_mover_atoms, lambda n: _slot_bytes(n, atom_rows, s_bound, face_row_bytes, dram_align)
+        max_mover_atoms,
+        lambda n: _slot_bytes(n, atom_rows, s_bound, face_row_bytes, dram_align, bfp8, read_lanes, pad_fill),
     )
+    # Pad fill: one face of the pad value after the plan proper (CB_ALIGN-rounded, so NoC-aligned).
+    pad_face_off = plan_bytes
+    if pad_fill:
+        plan_bytes += FACE * face_row_bytes
     max_copies = _max_copies(block_atoms * atom_rows, s_bound)
+    exp_stage_off, exp_image_off = _bfp8_regions(max_copies, block_atoms * atom_rows, face_row_bytes, dram_align)
 
     return _Plan(
         elem=elem,
@@ -411,9 +782,15 @@ def _make_plan(in_shape, out_shape, elem, grid, dram_align):
         image_slot_bytes=image_slot,
         plan_bytes=plan_bytes,
         max_copies=max_copies,
-        grid_x=grid.x,
+        cores=cores,
         num_cores=num_cores,
         roles=roles,
+        bfp8=bfp8,
+        read_lanes=read_lanes,
+        exp_stage_off=exp_stage_off if bfp8 else 0,
+        exp_image_off=exp_image_off if bfp8 else 0,
+        pad_bits=pad_bits,
+        pad_face_off=pad_face_off if pad_fill else 0,
     )
 
 
@@ -437,14 +814,24 @@ class _RmPlan(_CoreRangesMixin):
     image_slot_bytes: int
     plan_bytes: int
     max_copies: int
-    grid_x: int
+    cores: tuple
     num_cores: int
     roles: tuple
     shared_read: bool  # one covering read per core, shared by its movers (RM_SHARED_READ)
     bank_split: bool  # movers split the core's bank groups (RM_BANK_SPLIT)
+    l1_banks: bool  # the tensors are L1 interleaved (NUM_L1_BANKS banks, L1 alignment), else DRAM
+    page_runs: bool  # rm_page_runs: atom = one whole output page, moved by NoC alone (RM_PAGE_RUNS)
 
-    regime = "rm_row_gather"
     atom_rows = 1
+
+    @property
+    def regime(self):
+        return "rm_page_runs" if self.page_runs else "rm_row_gather"
+
+    @property
+    def out_page_slot_bytes(self):
+        """The output page slot the plan assumes (checked against the allocated output)."""
+        return self.w_out * self.elem if self.page_runs else self.atoms_per_page * self.dram_align
 
     @property
     def out_pages(self):
@@ -486,12 +873,14 @@ def _rm_slot_bytes(atoms, s_bound, dram_align, read_gap, linear_fold):
     )
 
 
-def _make_rm_plan(in_shape, out_shape, elem, grid, dram_align):
+def _make_rm_plan(in_shape, out_shape, elem, cores, dram_align, l1_banks=False):
+    """dram_align: the buffer's page-slot alignment (DRAM, or L1 for an L1 interleaved tensor: l1_banks). in_shape /
+    out_shape: the page geometry (last dim = the page width: the row, or a width / block shard's row segment)."""
     numel = math.prod(in_shape)
     w_in, w_out = in_shape[-1], out_shape[-1]
     atom_elems = dram_align // elem
     atoms_per_page = -(-(w_out * elem) // dram_align)
-    rows_out = numel // w_out
+    rows_out = math.prod(out_shape) // w_out
     atoms_total = rows_out * atoms_per_page
     # Input pieces of one atom: atom_elems consecutive stream elements cross at most this many input rows.
     s_bound = min(atom_elems, -(-(atom_elems - 1) // w_in) + 1)
@@ -501,13 +890,21 @@ def _make_rm_plan(in_shape, out_shape, elem, grid, dram_align):
     if not 0 <= read_gap <= dram_align:
         raise ValueError(f"g6_reshape: RM_READ_GAP_BYTES must be in [0, {dram_align}], got {read_gap}")
 
-    num_cores, roles, max_mover_atoms = _split_atoms(atoms_total, grid)
-    block_atoms, (stage_slot, image_slot, plan_bytes) = _fit_block_atoms(
-        max_mover_atoms, lambda n: _rm_slot_bytes(n, s_bound, dram_align, read_gap, RM_FOLD == "linear")
+    page_runs = RM_PAGE_RUNS and (w_in * elem) % dram_align == 0 and (w_out * elem) % dram_align == 0
+    if page_runs:
+        # atom = one output page; staging holds a block's stream range (+ A of slack to start it aligned).
+        atoms_per_page, atoms_total, s_bound = 1, rows_out, 1
+        slot_fn = lambda n: (n * w_out * elem + dram_align, 0, 0)
+    else:
+        slot_fn = lambda n: _rm_slot_bytes(n, s_bound, dram_align, read_gap, RM_FOLD == "linear")
+    num_cores, roles, max_mover_atoms = _split_atoms(
+        atoms_total, cores, min_core_atoms=max(1, -(-RM_PAGE_RUNS_MIN_CORE_BYTES // (w_out * elem))) if page_runs else 1
     )
+    block_atoms, (stage_slot, image_slot, plan_bytes) = _fit_block_atoms(max_mover_atoms, slot_fn)
     # The shared read stages the core's whole range (every mover's single block) in one CB.
     shared_read = (
-        RM_SHARED_READ
+        not page_runs
+        and RM_SHARED_READ
         and RM_FOLD == "linear"
         and MOVERS_PER_CORE > 1
         and STAGE_DEPTH == 1
@@ -529,40 +926,123 @@ def _make_rm_plan(in_shape, out_shape, elem, grid, dram_align):
         image_slot_bytes=image_slot,
         plan_bytes=plan_bytes,
         max_copies=block_atoms * s_bound,
-        grid_x=grid.x,
+        cores=cores,
         num_cores=num_cores,
         roles=roles,
         shared_read=shared_read,
-        bank_split=shared_read and RM_BANK_SPLIT and atoms_per_page == 1,
+        # L1 interleaved: the L1 bank count's parity is a device define, so the bank split (NB a multiple of the
+        # mover count) stays DRAM-only.
+        bank_split=shared_read and RM_BANK_SPLIT and atoms_per_page == 1 and not l1_banks,
+        l1_banks=l1_banks,
+        page_runs=page_runs,
     )
 
 
-def _plan_for(input_tensor, out_shape):
-    device = input_tensor.device()
-    in_shape = tuple(int(d) for d in input_tensor.shape)
+def _alignment(memory_config):
+    """The page-slot alignment of a buffer placed by `memory_config`: DRAM or L1."""
+    if memory_config.buffer_type == ttnn.BufferType.L1:
+        return ttnn.get_l1_alignment()
+    return ttnn.get_dram_alignment()
+
+
+def _rm_page_width(memory_config, width):
+    """A ROW_MAJOR tensor's page width: the row, or under a width / block shard the shard's row segment (a page of
+    a sharded ROW_MAJOR buffer is one shard row)."""
+    spec = memory_config.shard_spec if _is_sharded(memory_config) else None
+    if spec is not None and memory_config.memory_layout != ttnn.TensorMemoryLayout.HEIGHT_SHARDED:
+        return int(spec.shape[1])
+    return width
+
+
+def _interleaved(memory_config):
+    return memory_config.memory_layout == ttnn.TensorMemoryLayout.INTERLEAVED
+
+
+def _tile_hw(tensor):
+    th, tw = tensor.tile.tile_shape
+    return int(th), int(tw)
+
+
+def _num_pages(padded_shape, layout, tile_hw, memory_config):
+    """Pages of a buffer of `padded_shape`: tiles (TILE), or rows / shard row segments (ROW_MAJOR)."""
+    if layout == ttnn.TILE_LAYOUT:
+        dims = list(padded_shape)
+        while len(dims) < 2:
+            dims.insert(0, 1)
+        return math.prod(dims[:-2]) * (dims[-2] // tile_hw[0]) * (dims[-1] // tile_hw[1])
+    width = padded_shape[-1] if padded_shape else 1
+    return math.prod(padded_shape) // _rm_page_width(memory_config, width)
+
+
+def _page_copy_plan(input_tensor, req, out_mc, cores):
+    """relabel / shrink (native: views): output page p = input page p, for every output page. Planned as rm_page_runs
+    over a page geometry (one "row" per page), which moves whole pages by NoC alone and is blind to the tile shape and
+    the element format (bfloat8_b included)."""
+    in_mc = input_tensor.memory_config()
+    page_bytes = input_tensor.buffer_page_size()
+    elem = 4 if page_bytes % 4 == 0 else 2
+    out_pages = _num_pages(req.dst_geom, input_tensor.layout, _tile_hw(input_tensor), out_mc)
+    in_pages = input_tensor.buffer_num_pages()
+    align = max(_alignment(in_mc), _alignment(out_mc))
+    if page_bytes % align != 0 or page_bytes % elem != 0:
+        if not (_interleaved(in_mc) and in_mc == out_mc) or input_tensor.layout != ttnn.ROW_MAJOR_LAYOUT:
+            raise NotImplementedError("g6_reshape: a relabel / shrink of pages that are not alignment multiples")
+        align = _alignment(in_mc)
+    plan = _make_rm_plan(
+        (in_pages, page_bytes // elem),
+        (out_pages, page_bytes // elem),
+        elem,
+        cores,
+        align,
+        out_mc.buffer_type == ttnn.BufferType.L1,
+    )
+    return plan
+
+
+def _plan_for(input_tensor, req, out_mc, cores, pad_bits=None):
+    """The plan for request `req` (geometry req.src_geom -> req.dst_geom) into an output placed by out_mc."""
+    in_mc = input_tensor.memory_config()
+    in_geom, out_geom = req.src_geom, req.dst_geom
+    if req.kind != "reshape":
+        return _page_copy_plan(input_tensor, req, out_mc, cores)
+    if input_tensor.layout == ttnn.TILE_LAYOUT and _tile_hw(input_tensor) != (TILE, TILE):
+        raise NotImplementedError(f"g6_reshape: a TILE copy of {_tile_hw(input_tensor)} tiles (movers assume 32x32)")
     if input_tensor.layout == ttnn.ROW_MAJOR_LAYOUT:
-        if tuple(int(d) for d in input_tensor.padded_shape) != in_shape:
-            raise RuntimeError(f"g6_reshape: ROW_MAJOR input with padding {input_tensor.padded_shape} is not supported")
-        plan = _make_rm_plan(
-            in_shape,
-            out_shape,
-            input_tensor.element_size(),
-            device.compute_with_storage_grid_size(),
-            ttnn.get_dram_alignment(),
-        )
-        if input_tensor.buffer_num_pages() != plan.rows_in:
+        elem = input_tensor.element_size()
+        pw_in, pw_out = _rm_page_width(in_mc, in_geom[-1]), _rm_page_width(out_mc, out_geom[-1])
+        if in_geom[-1] % pw_in or out_geom[-1] % pw_out:
+            raise NotImplementedError("g6_reshape: a ROW_MAJOR shard width that does not divide the row")
+        align = max(_alignment(in_mc), _alignment(out_mc))
+        page_geom_in = (math.prod(in_geom) // pw_in, pw_in)
+        page_geom_out = (math.prod(out_geom) // pw_out, pw_out)
+        same_interleaved = _interleaved(in_mc) and _interleaved(out_mc) and in_mc.buffer_type == out_mc.buffer_type
+        aligned = (pw_in * elem) % align == 0 and (pw_out * elem) % align == 0
+        if not RM_PAGE_RUNS or not aligned:
+            if not same_interleaved:
+                # rm_row_gather stores one write per (block, bank) of an interleaved buffer of one alignment.
+                raise NotImplementedError(
+                    "g6_reshape: a ROW_MAJOR copy between different or sharded placements whose page sizes are not "
+                    "multiples of the alignment"
+                )
+            align = _alignment(in_mc)
+        plan = _make_rm_plan(page_geom_in, page_geom_out, elem, cores, align, out_mc.buffer_type == ttnn.BufferType.L1)
+        if input_tensor.buffer_num_pages() < plan.rows_in:
             raise RuntimeError(
                 f"g6_reshape: input holds {input_tensor.buffer_num_pages()} pages, geometry expects {plan.rows_in}"
             )
         return plan
+    bfp8 = input_tensor.dtype == ttnn.bfloat8_b
     plan = _make_plan(
-        in_shape,
-        out_shape,
-        input_tensor.element_size(),
-        device.compute_with_storage_grid_size(),
-        ttnn.get_dram_alignment(),
+        in_geom,
+        out_geom,
+        1 if bfp8 else input_tensor.element_size(),
+        cores,
+        max(ttnn.get_dram_alignment(), _alignment(out_mc)),
+        bfp8,
+        _is_sharded(in_mc),
+        pad_bits,
     )
-    if input_tensor.buffer_num_pages() != plan.src.num_pages:
+    if input_tensor.buffer_num_pages() < plan.src.num_pages:
         raise RuntimeError(
             f"g6_reshape: input holds {input_tensor.buffer_num_pages()} pages, geometry expects {plan.src.num_pages}"
         )
@@ -601,6 +1081,14 @@ def _tile_compile_args(plan, cb_stage, cb_image, cb_plan, mover):  # mover: unus
         cb_plan,
         int(_store_direct(plan)),
         int(any(role[4] - role[3] == 1 for roles in plan.roles for role in roles)),  # kHalfSplit
+        int(plan.bfp8),
+        plan.exp_stage_off,
+        plan.exp_image_off,
+        plan.read_lanes,
+        _read_gap_bytes(FACE * plan.elem, plan.read_lanes),
+        int(plan.pad_bits is not None),
+        plan.pad_bits or 0,
+        plan.pad_face_off,
     ]
 
 
@@ -610,7 +1098,7 @@ def _store_direct(plan):
     (2-16 face-rows per write) are needed; tile_element_run pieces are element-granular (inexpressible
     without the image), and per-face-row writes on H_out > 1 measured slower (host_move_list zero-copy
     variant: q349 3341 vs 2937 ns with merged writes)."""
-    return plan.regime == "tile_face_row" and plan.dst.H == 1
+    return plan.regime == "tile_face_row" and plan.dst.H == 1 and not plan.bfp8 and plan.pad_bits is None
 
 
 def _rm_compile_args(plan, cb_stage, cb_image, cb_plan, mover):
@@ -639,6 +1127,8 @@ def _rm_compile_args(plan, cb_stage, cb_image, cb_plan, mover):
         int(plan.bank_split),
         mover,
         MOVERS_PER_CORE,
+        int(plan.l1_banks),
+        int(plan.page_runs),
     ]
 
 
@@ -647,7 +1137,7 @@ def _build_descriptor(plan, input_tensor, output_tensor):
     in_accessor = ttnn.TensorAccessorArgs(input_tensor).get_compile_time_args()
     out_accessor = ttnn.TensorAccessorArgs(output_tensor).get_compile_time_args()
     common_args = [input_tensor.buffer_address(), output_tensor.buffer_address()]
-    row_major = plan.regime == "rm_row_gather"
+    row_major = isinstance(plan, _RmPlan)
     kernel_source = RM_KERNEL if row_major else KERNEL
     compile_args_fn = _rm_compile_args if row_major else _tile_compile_args
 
@@ -678,9 +1168,11 @@ def _build_descriptor(plan, input_tensor, output_tensor):
                 config=config,
             )
         )
+        # The movers address the CBs as raw bytes; a block-float tile format would only constrain the page size.
+        data_fmt = ttnn.uint32 if input_tensor.dtype == ttnn.bfloat8_b else input_tensor.dtype
         for cb_id, size, fmt in (
-            (cb_stage, stage_bytes, input_tensor.dtype),
-            (cb_image, plan.image_bytes, input_tensor.dtype),
+            (cb_stage, stage_bytes, data_fmt),
+            (cb_image, plan.image_bytes, data_fmt),
             (cb_plan, plan.plan_bytes, ttnn.uint32),
         ):
             if size == 0:  # no plan (rm linear fold) / pooled staging (shared read): the kernel never touches it
@@ -699,61 +1191,163 @@ def _build_descriptor(plan, input_tensor, output_tensor):
 _DESCRIPTOR_CACHE = {}
 
 
-def _cache_key(input_tensor, out_shape):
+def _cache_key(input_tensor, req, out_mc, cores, pad_bits):
     device = input_tensor.device()
-    grid = device.compute_with_storage_grid_size()
     return (
         tuple(int(d) for d in input_tensor.shape),
         tuple(int(d) for d in input_tensor.padded_shape),
-        out_shape,
+        req,
         input_tensor.dtype,
         input_tensor.layout,
         str(input_tensor.memory_config()),
+        str(out_mc),
         device.id(),
-        (grid.x, grid.y),
+        cores,
+        pad_bits,
         _knobs(),
     )
 
 
+def _free_l1_budget(device):
+    """None when L1 holds the whole L1_OP_BUDGET free; else the free L1 per bank less L1_FREE_MARGIN (the CBs of a
+    plan must fit under the L1 buffers the caller holds)."""
+    free = ttnn.get_memory_view(device, ttnn.BufferType.L1).largest_contiguous_bytes_free_per_bank
+    if free >= L1_OP_BUDGET + L1_FREE_MARGIN:
+        return None
+    return max(0, free - L1_FREE_MARGIN)
+
+
+def _pad_bits(pad_value, dtype):
+    """pad_value as the bits of one element of `dtype`, replicated to 32 bits for a 2-byte element."""
+    import struct
+
+    if dtype == ttnn.float32:
+        return struct.unpack("<I", struct.pack("<f", float(pad_value)))[0]
+    if dtype == ttnn.bfloat16:
+        import torch
+
+        bits = int(torch.tensor([float(pad_value)], dtype=torch.bfloat16).view(torch.int16)[0]) & 0xFFFF
+        return bits | (bits << 16)
+    if dtype == ttnn.uint16:
+        bits = int(pad_value) & 0xFFFF
+        return bits | (bits << 16)
+    return int(pad_value) & 0xFFFFFFFF
+
+
 # ---------------------------------------------------------------------------
-# Public entry points
+# Public entry point
 # ---------------------------------------------------------------------------
 
 
-def g6_reshape(input_tensor: ttnn.Tensor, shape) -> ttnn.Tensor:
-    """torch.reshape(input_tensor, shape) on the logical values, in the input's dtype, layout and
-    memory configuration: a metadata-only view (no program) exactly where native ttnn.reshape returns one,
-    otherwise one device program."""
-    out_shape = validate(input_tensor, shape)
+def g6_reshape(
+    input_tensor: ttnn.Tensor,
+    shape,
+    padded_shape=None,
+    *,
+    memory_config=None,
+    pad_value=None,
+    reshape_tile_mode=None,
+    sub_core_grids=None,
+) -> ttnn.Tensor:
+    """The ttnn.reshape signature: (input_tensor, shape, padded_shape=None, *, memory_config, pad_value, reshape_tile_mode,
+    sub_core_grids), answered by g6_reshape itself (Refinement 7: no native fallback).
+
+    torch.reshape on the logical values, in the input's dtype and layout:
+    - a host tensor: reshaped on host (no device program, as native);
+    - a metadata-only view (no program) exactly where native returns one and an allocatable view expresses it
+      (stock_reshape_is_view; zero-volume results likewise launch nothing);
+    - otherwise one device program (one generic_op dispatch) into memory_config (default: the input's placement,
+      native's derived shard placement for a sharded input). The three-argument relabel and the ttnn.Shape volume
+      shrink, which native serves as views whose logical volume differs from the buffer's, return that same view
+      (Refinement 9; one program copying the leading pages on a ttnn build without experimental_tensor_view).
+    pad_value: the output's tile padding holds it (native fills it only when asked). reshape_tile_mode selects
+    among native's own programs and has no meaning here. sub_core_grids: the program runs on those cores only."""
+    del reshape_tile_mode  # native's program-selection hint
+    if input_tensor.storage_type() != ttnn.StorageType.DEVICE:
+        return _host_reshape(input_tensor, shape, padded_shape)
+    _check_axes(input_tensor)
+    req = _resolve_request(input_tensor, shape, padded_shape)
+    out_shape = req.out_shape
     in_shape = tuple(int(d) for d in input_tensor.shape)
-    if stock_reshape_is_view(in_shape, out_shape, input_tensor.layout):
+    input_mc = input_tensor.memory_config()
+    same_placement = memory_config is None or memory_config == input_mc
+    if math.prod(out_shape) == 0:
+        return _empty_output(input_tensor, out_shape, None if same_placement else memory_config)
+    tile_h = _tile_hw(input_tensor)[0] if input_tensor.layout == ttnn.TILE_LAYOUT else TILE
+    if (
+        req.kind == "reshape"
+        and same_placement
+        and stock_reshape_is_view(in_shape, out_shape, input_tensor.layout, tile_h)
+    ):
         # Refinement 5: native serves this call as a view of the same buffer; a copy can only lose to it.
+        # Refinement 6: the same rule holds on L1 interleaved, sharded and bfloat8_b inputs (probed against native).
         return _stock_view(input_tensor, out_shape)
+    if req.kind != "reshape" and _tensor_view is not None:
+        # Refinement 9: relabel / shrink are native views on the input's (larger) buffer; return the same view.
+        # Native's views ignore memory_config, pad_value and sub_core_grids, so this does too.
+        return _tensor_view(input_tensor, ttnn.Shape(list(out_shape)), ttnn.Shape(list(req.dst_geom)))
+    # relabel / shrink keep the input's placement exactly (native's views ignore memory_config).
+    if req.kind == "reshape":
+        out_mc = _output_memory_config(input_tensor, out_shape, memory_config)
+    else:
+        out_mc = input_mc
+    if out_mc is None:
+        raise NotImplementedError(
+            "g6_reshape: unsupported (refinement candidate): a sharded input whose reshape is not a view and whose "
+            "native output shard placement is not derived (COL_MAJOR orientation, multi-range block grid, rank-1 "
+            "output, width / block sharded ROW_MAJOR)"
+        )
+    pad_bits = None
+    if (
+        pad_value is not None
+        and req.kind == "reshape"
+        and input_tensor.layout == ttnn.TILE_LAYOUT
+        and _natural_padded(out_shape, ttnn.TILE_LAYOUT)[-2:] != tuple(([1] + list(out_shape))[-2:])
+    ):
+        if input_tensor.dtype == ttnn.bfloat8_b:
+            raise NotImplementedError("g6_reshape: pad_value on a bfloat8_b output with tile padding")
+        pad_bits = _pad_bits(pad_value, input_tensor.dtype)
     device = input_tensor.device()
-    output_tensor = ttnn.allocate_tensor_on_device(
-        ttnn.Shape(out_shape),
-        input_tensor.dtype,
-        input_tensor.layout,
-        device,
-        input_tensor.memory_config(),
-    )
-    key = _cache_key(input_tensor, out_shape)
-    descriptor = _DESCRIPTOR_CACHE.get(key)
+    cores = _worker_cores(device, sub_core_grids)
+    key = _cache_key(input_tensor, req, out_mc, cores, pad_bits)
+    entry = _DESCRIPTOR_CACHE.get(key)
+    budget = None
+    if entry is None or entry[1] > L1_CHECK_BYTES:
+        # A plan this large may not fit beside the L1 the caller holds: fit it to the free L1 instead.
+        budget = _free_l1_budget(device)
+        if budget is not None and (entry is None or entry[1] > budget):
+            key = key + (budget,)
+            entry = _DESCRIPTOR_CACHE.get(key)
+    descriptor = None if entry is None else entry[0]
+    plan = None
     if descriptor is None:
-        plan = _plan_for(input_tensor, out_shape)
+        global _active_l1_budget
+        _active_l1_budget = budget
+        try:
+            plan = _plan_for(input_tensor, req, out_mc, cores, pad_bits)  # refuses before anything is allocated
+        finally:
+            _active_l1_budget = None
+    output_tensor = ttnn.allocate_tensor_on_device(
+        ttnn.TensorSpec(
+            ttnn.Shape(list(out_shape)), input_tensor.dtype, input_tensor.layout, out_mc, tile=input_tensor.tile
+        ),
+        device,
+    )
+    if req.kind != "reshape":
+        # Native returns a view here, which keeps the input's tensor topology.
+        output_tensor.update_tensor_topology(input_tensor.tensor_topology())
+    if descriptor is None:
         if output_tensor.buffer_num_pages() != plan.out_pages:
             raise RuntimeError(
                 f"g6_reshape: output holds {output_tensor.buffer_num_pages()} pages, geometry expects {plan.out_pages}"
             )
-        if plan.regime == "rm_row_gather" and output_tensor.buffer_aligned_page_size() != (
-            plan.atoms_per_page * plan.dram_align
-        ):
+        if isinstance(plan, _RmPlan) and output_tensor.buffer_aligned_page_size() != plan.out_page_slot_bytes:
             raise RuntimeError(
                 f"g6_reshape: output page slot is {output_tensor.buffer_aligned_page_size()} B, "
-                f"rm_row_gather assumes {plan.atoms_per_page * plan.dram_align} B"
+                f"{plan.regime} assumes {plan.out_page_slot_bytes} B"
             )
         descriptor = _build_descriptor(plan, input_tensor, output_tensor)
-        _DESCRIPTOR_CACHE[key] = descriptor
+        _DESCRIPTOR_CACHE[key] = (descriptor, plan.l1_bytes_per_core)
     else:
         addresses = [input_tensor.buffer_address(), output_tensor.buffer_address()]
         for kernel in descriptor.kernels:
@@ -761,10 +1355,15 @@ def g6_reshape(input_tensor: ttnn.Tensor, shape) -> ttnn.Tensor:
     return ttnn.generic_op([input_tensor, output_tensor], descriptor)
 
 
-def describe_plan(input_tensor: ttnn.Tensor, shape) -> dict:
+def describe_plan(
+    input_tensor: ttnn.Tensor, shape, padded_shape=None, *, memory_config=None, sub_core_grids=None
+) -> dict:
     """The plan g6_reshape selects for this call (BB-08, BB-21). Validates; never dispatches."""
-    out_shape = validate(input_tensor, shape)
-    plan = _plan_for(input_tensor, out_shape)
+    _check_axes(input_tensor)
+    req = _resolve_request(input_tensor, shape, padded_shape)
+    out_shape = req.out_shape
+    out_mc = _output_memory_config(input_tensor, out_shape, memory_config)
+    plan = _plan_for(input_tensor, req, out_mc, _worker_cores(input_tensor.device(), sub_core_grids))
     roles = []
     for mover in range(MOVERS_PER_CORE):
         _, processor = MOVERS[mover]
@@ -785,8 +1384,14 @@ def describe_plan(input_tensor: ttnn.Tensor, shape) -> dict:
             )
     return {
         # True: g6_reshape returns a view for this call and never dispatches the plan below (Refinement 5).
-        "stock_view": stock_reshape_is_view(tuple(int(d) for d in input_tensor.shape), out_shape, input_tensor.layout),
+        "stock_view": (req.kind != "reshape" and _tensor_view is not None)
+        or (
+            req.kind == "reshape"
+            and stock_reshape_is_view(tuple(int(d) for d in input_tensor.shape), out_shape, input_tensor.layout)
+        ),
+        "kind": req.kind,
         "regime": plan.regime,
+        "read_lanes": getattr(plan, "read_lanes", 1),
         "output_shape": out_shape,
         "num_cores": plan.num_cores,
         "core_ranges": plan.core_ranges(),

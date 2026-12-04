@@ -1,0 +1,560 @@
+Common subdirectories: ttnn/ttnn/operations/g6_slice/__pycache__ and ttnn/ttnn/operations/g6_slice/perf_experiments/shift_runs/exp/__pycache__
+Only in ttnn/ttnn/operations/g6_slice: agent_logs
+Only in ttnn/ttnn/operations/g6_slice: changelog.md
+diff -u ttnn/ttnn/operations/g6_slice/g6_slice.py ttnn/ttnn/operations/g6_slice/perf_experiments/shift_runs/exp/g6_slice.py
+--- ttnn/ttnn/operations/g6_slice/g6_slice.py	2026-11-28 21:46:36.372135303 +0100
++++ ttnn/ttnn/operations/g6_slice/perf_experiments/shift_runs/exp/g6_slice.py	2026-11-28 23:49:23.133024967 +0100
+@@ -73,8 +73,54 @@
+ ZONES = False
+
+
++# --- shift_runs perf experiment (perf_experiments/shift_runs/README.md) ---------------------------------
++# SHIFT_RUNS_MODE: where the row-run lists come from. "device" = built on device in G6_SETUP (the op's
++# current path); "ct" = constexpr from G6_OFF / G6_COFF defines (one program per offset); "rt" = built on
++# the host, passed as common runtime args (one program for every offset). Env G6_SHIFT_MODE overrides.
++SHIFT_RUNS_MODE = "device"
++# MERGE_GAP: span coalescing (bytes, 0 = off): two runs of one tile with the same shift merge into one NoC
++# transaction when the bytes between them land on no logical row (padding). Env G6_MERGE_GAP overrides.
++MERGE_GAP = 0
++# Experiment-only env overrides of existing knobs (bench convenience).
++if os.environ.get("G6_BLOCK_CAP"):
++    BLOCK_PAGES_CAP = int(os.environ["G6_BLOCK_CAP"])
++if os.environ.get("G6_MAX_CORES"):
++    MAX_CORES = int(os.environ["G6_MAX_CORES"])
++if os.environ.get("G6_SWAP_NOCS"):
++    SWAP_NOCS = os.environ["G6_SWAP_NOCS"] == "1"
++if os.environ.get("G6_ROW_WISE"):
++    SPLIT_ROW_WISE = os.environ["G6_ROW_WISE"] == "1"
++READER_RUNS_SLOT = 9  # first reader common-arg word of the RT lists (after READER_STARTS_ADDR_SLOT)
++WRITER_RUNS_SLOT = 3
++
++
++# ALIGN_R / ALIGN_W: widen reader / writer runs to this destination alignment over junk bytes (0 = off).
++ALIGN_R = 0
++ALIGN_W = 0
++
++
++def _shift_mode():
++    """(mode, reader merge gap, writer merge gap, reader align, writer align)."""
++    gap = int(os.environ.get("G6_MERGE_GAP", MERGE_GAP))
++    return (
++        os.environ.get("G6_SHIFT_MODE", SHIFT_RUNS_MODE),
++        gap,
++        int(os.environ.get("G6_MERGE_GAP_W", gap)),
++        int(os.environ.get("G6_ALIGN_R", ALIGN_R)),
++        int(os.environ.get("G6_ALIGN_W", ALIGN_W)),
++    )
++
++
+ def _kernel_defines():
+     defines = []
++    mode, gap, gap_w, align_r, align_w = _shift_mode()
++    if os.environ.get("G6_BASE_ADDR", "0") == "1":
++        defines.append(("G6_BASE_ADDR", "1"))
++    if mode == "ct":
++        defines += [("G6_RUNS_CT", "1"), ("G6_MERGE_GAP", str(gap)), ("G6_MERGE_GAP_W", str(gap_w))]
++        defines += [("G6_ALIGN_R", str(align_r)), ("G6_ALIGN_W", str(align_w))]
++    elif mode == "rt":
++        defines += [("G6_RUNS_RT", str(READER_RUNS_SLOT)), ("G6_RUNS_RT_W", str(WRITER_RUNS_SLOT))]
+     if ZONES or os.environ.get("G6_SLICE_ZONES") == "1":
+         defines.append(("G6_ZONES", "1"))
+     for item in filter(None, os.environ.get("G6_SLICE_DEFINES", "").split(",")):
+@@ -562,7 +608,9 @@
+         # Whole pages only (no face-row runs, no narrow last column, no row re-composition).
+         "coalesce": int(segments is not None and AFFINE_COALESCE and regime == "page_copy" and m4[3] % TILE == 0),
+         "swap_nocs": SWAP_NOCS,
+-        "defines": _kernel_defines(),
++        "defines": _kernel_defines()
++        + ([("G6_OFF", str(row_offset_in_tile)), ("G6_COFF", str(col_offset_in_tile))] if _shift_mode()[0] == "ct" else []),
++        "shift_mode": _shift_mode(),
+         "num_blocks_max": num_blocks_max,
+         "l1_bytes_per_core": l1_bytes_per_core,
+         "core_roles": {(core.x, core.y): "reader+writer" for core, _, _, _ in assignment},
+diff -u ttnn/ttnn/operations/g6_slice/g6_slice_program_descriptor.py ttnn/ttnn/operations/g6_slice/perf_experiments/shift_runs/exp/g6_slice_program_descriptor.py
+--- ttnn/ttnn/operations/g6_slice/g6_slice_program_descriptor.py	2026-11-28 21:46:36.372135303 +0100
++++ ttnn/ttnn/operations/g6_slice/perf_experiments/shift_runs/exp/g6_slice_program_descriptor.py	2026-11-28 23:39:46.000835926 +0100
+@@ -29,6 +29,110 @@
+ WRITER_KERNEL_INDEX = 1
+
+
++# --- shift_runs RT mode: host port of g6_slice_runs.hpp (TileGeometry fetch/store runs + coalesce_spans) ---
++MAX_RUNS = 8
++RUN_LIST_WORDS = 1 + 2 * MAX_RUNS
++TILE_DIM = 32
++
++
++def _append(runs, src_tile, src, dst, nbytes):
++    if runs:
++        t, s0, d0, b0 = runs[-1]
++        if t == src_tile and s0 + b0 == src and d0 + b0 == dst:
++            runs[-1] = (t, s0, d0, b0 + nbytes)
++            return
++    runs.append((src_tile, src, dst, nbytes))
++
++
++def _offset(row, col_half, frb):
++    return ((row // FACE_DIM) * 2 + col_half) * FACE_DIM * frb + (row % FACE_DIM) * frb
++
++
++def _row_band(runs, src_tile, r0, r1, halves, frb):
++    for half in range(2):
++        a, b = max(r0, half * FACE_DIM), min(r1, (half + 1) * FACE_DIM)
++        if a >= b:
++            continue
++        for ch in range(2):
++            if halves & (1 << ch):
++                at = _offset(a, ch, frb)
++                _append(runs, src_tile, at, at, (b - a) * frb)
++
++
++def fetch_runs(off, rv, halves, frb):
++    runs = []
++    upper = min(TILE_DIM - off, rv)
++    _row_band(runs, 0, off, off + upper, halves, frb)
++    _row_band(runs, 1, 0, rv - upper, halves, frb)
++    return runs
++
++
++def store_runs(off, rv, halves, frb):
++    runs, i = [], 0
++    while i < rv:
++        s = (i + off) % TILE_DIM
++        rows = min(rv - i, FACE_DIM - i % FACE_DIM, FACE_DIM - s % FACE_DIM)
++        for ch in range(2):
++            if halves & (1 << ch):
++                _append(runs, 0, _offset(s, ch, frb), _offset(i, ch, frb), rows * frb)
++        i += rows
++    return runs
++
++
++def coalesce_spans(runs, max_gap):
++    runs = list(runs)
++    if max_gap == 0:
++        return runs
++    merged = True
++    while merged:
++        merged = False
++        for i in range(len(runs) - 1):
++            for j in range(len(runs)):
++                if i == j:
++                    continue
++                ta, sa, da, ba = runs[i]
++                tb, sb, db, bb = runs[j]
++                if ta != tb or sb < sa + ba or db - sb != da - sa or db < da:
++                    continue
++                lo, hi = da + ba, db
++                if hi - lo > max_gap or any(
++                    k not in (i, j) and runs[k][2] < hi and lo < runs[k][2] + runs[k][3] for k in range(len(runs))
++                ):
++                    continue
++                runs[i] = (ta, sa, da, db + bb - da)
++                del runs[j]
++                merged = True
++                break
++            if merged:
++                break
++    return runs
++
++
++def align_spans(runs, align, page_bytes):
++    if align == 0:
++        return list(runs)
++    orig, out = list(runs), []
++    for i, (t, s, d, b) in enumerate(orig):
++        lo, hi = d // align * align, (d + b + align - 1) // align * align
++        others = [r for k, r in enumerate(orig) if k != i]
++        free = lambda a, z: not any(r[2] < z and a < r[2] + r[3] for r in others)
++        gl, gh = d - lo, hi - (d + b)
++        if gl and s >= gl and free(lo, d):
++            s, d, b = s - gl, d - gl, b + gl
++        if gh and s + b + gh <= page_bytes and hi <= page_bytes and free(hi - gh, hi):
++            b += gh
++        out.append((t, s, d, b))
++    return out
++
++
++def pack_runs(runs):
++    assert len(runs) <= MAX_RUNS
++    words = [len(runs)]
++    for t, s, d, b in runs:
++        words += [s | (d << 16), b | (t << 16)]
++    return words + [0] * (RUN_LIST_WORDS - len(words))
++
++
+ def _cb(index, num_pages, page_bytes, dtype, core_ranges):
+     return ttnn.CBDescriptor(
+         total_size=num_pages * page_bytes,
+@@ -194,6 +298,37 @@
+         plan["stick_byte_offset"],
+     ]
+
++    mode, gap, gap_w, align_r, align_w = plan["shift_mode"]
++    if mode == "rt":
++        frb = page_bytes // (4 * FACE_DIM) if page_bytes % 1024 == 0 else 0
++        off, c = plan["row_offset_in_tile"], plan["col_offset_in_tile"]
++        rv_last = rows_last_tile_row
++        if frb and not sticks and not block_rows:
++            left = 2 if w_shift and c >= FACE_DIM else 3
++            right = 1 if c <= FACE_DIM else 3
++            off_n = off if row_runs else 0
++            rv_n = rv_last if row_runs else TILE_DIM
++            r_lists = [
++                fetch_runs(off, TILE_DIM, left, frb),
++                fetch_runs(off, rv_last, left, frb),
++                fetch_runs(off, TILE_DIM, right, frb),
++                fetch_runs(off, rv_last, right, frb),
++                fetch_runs(off_n, TILE_DIM, 1, frb),
++                fetch_runs(off_n, rv_n, 1, frb),
++            ]
++            w_lists = [
++                store_runs(off, TILE_DIM, 3, frb),
++                store_runs(off, rv_last, 3, frb),
++                store_runs(off_n, TILE_DIM, 1, frb),
++                store_runs(off_n, rv_n, 1, frb),
++            ]
++        else:
++            r_lists, w_lists = [[]] * 6, [[]] * 4
++        for lst in r_lists:
++            reader_common_rt.extend(pack_runs(align_spans(coalesce_spans(lst, gap), align_r, page_bytes)))
++        for lst in w_lists:
++            writer_common_rt.extend(pack_runs(align_spans(coalesce_spans(lst, gap_w), align_w, page_bytes)))
++
+     reader_rt = ttnn.RuntimeArgs()
+     writer_rt = ttnn.RuntimeArgs()
+     # The walk's tile-column extent: the output width, or one shard's width (shard_gather, where shard k
+Common subdirectories: ttnn/ttnn/operations/g6_slice/kernels and ttnn/ttnn/operations/g6_slice/perf_experiments/shift_runs/exp/kernels
+Only in ttnn/ttnn/operations/g6_slice: l1_ledger.md
+Only in ttnn/ttnn/operations/g6_slice: op_design.md
+Only in ttnn/ttnn/operations/g6_slice: op_requirements.md
+Only in ttnn/ttnn/operations/g6_slice: perf_experiments
+Only in ttnn/ttnn/operations/g6_slice: perf_logs
+Only in ttnn/ttnn/operations/g6_slice: pipeline_logs
+Only in ttnn/ttnn/operations/g6_slice: verification_report.md
+Only in ttnn/ttnn/operations/g6_slice: verifier_report.json
+diff -ru ttnn/ttnn/operations/g6_slice/kernels/g6_slice_reader.cpp ttnn/ttnn/operations/g6_slice/perf_experiments/shift_runs/exp/kernels/g6_slice_reader.cpp
+--- ttnn/ttnn/operations/g6_slice/kernels/g6_slice_reader.cpp	2026-11-28 21:52:48.577806249 +0100
++++ ttnn/ttnn/operations/g6_slice/perf_experiments/shift_runs/exp/kernels/g6_slice_reader.cpp	2026-11-28 23:49:23.133024967 +0100
+@@ -100,7 +100,7 @@
+     // Only row-run programs build tile runs (16/32-bit tiles); a valid instantiation keeps the compiled-out
+     // tile code well formed for stick, whole-page and block-format programs.
+     constexpr bool TILE_RUNS = ROW_RUNS || LEFT_HALF_LAST_COL;
+-    using Geometry = g6_slice::TileGeometry<TILE_RUNS ? page_bytes : g6_slice::TILE_DIM * g6_slice::TILE_DIM * 2>;
++    using Geometry [[maybe_unused]] = g6_slice::TileGeometry<TILE_RUNS ? page_bytes : g6_slice::TILE_DIM * g6_slice::TILE_DIM * 2>;
+     using BlockRows = g6_slice::BlockTileRows<BLOCK_ROWS ? page_bytes : g6_slice::BLOCK_EXP_BYTES + 1024>;
+     using Walk = g6_slice::OutPageWalk<
+         tensor_in_ht_tiles,
+@@ -183,24 +183,79 @@
+     auto out_col = [&](const Walk& w) { return col_base + w.tw; };
+
+     // Issues one run list for the output page whose upper input tile is `first_tile`.
+-    auto issue_runs = [&](const g6_slice::RunList& runs, uint32_t first_tile, uint32_t page_l1) {
++    auto issue_runs = [&](const auto& runs, uint32_t first_tile, uint32_t page_l1) {
++#if defined(G6_BASE_ADDR)
++        // shift_runs: one address translation per source tile (a tile is contiguous in its bank / shard);
++        // runs add their byte offset to it.
++        const uint64_t upper = src_addr(first_tile, 0);
++        uint64_t lower = 0;
++        bool have_lower = false;
++#pragma GCC unroll 8
+         for (uint32_t r = 0; r < runs.count; ++r) {
+-            const g6_slice::ByteRun& run = runs.runs[r];
++            const g6_slice::ByteRun run = runs.runs[r];
++            if (run.src_tile != 0 && !have_lower) {
++                lower = src_addr(first_tile + tensor_in_wt_tiles, 0);
++                have_lower = true;
++            }
++            noc_async_read<page_bytes>((run.src_tile ? lower : upper) + run.src_offset, page_l1 + run.dst_offset, run.bytes);
++        }
++#else
++        for (uint32_t r = 0; r < runs.count; ++r) {
++            const g6_slice::ByteRun run = runs.runs[r];
+             const uint32_t tile = first_tile + run.src_tile * tensor_in_wt_tiles;
+             noc_async_read<page_bytes>(src_addr(tile, run.src_offset), page_l1 + run.dst_offset, run.bytes);
+         }
++#endif
+     };
+
+     // Row classes: every tile row but an image's last has 32 output rows. Column classes (narrow):
+     // the last tile column when LEFT_HALF_LAST_COL.
+-    [[maybe_unused]] g6_slice::RunList fetch_full, fetch_last, fetch_full_narrow, fetch_last_narrow;
+-    [[maybe_unused]] g6_slice::RunList right_full, right_last;
+-    [[maybe_unused]] bool last_col_needs_right = false;
+     [[maybe_unused]] uint32_t stick_land = 0, stick_shift = 0;
+     if constexpr (STICKS) {
+         stick_land = g6_slice::stick_read_land(stick_byte_offset, get_write_ptr(cb_slice_pages));
+         stick_shift = stick_land - g6_slice::stick_write_land(stick_byte_offset, get_write_ptr(cb_slice_pages));
+     }
++    // shift_runs (perf experiment): the run lists depend only on (off, rv, column halves, c), all known when
++    // the program is built.
++    //  G6_RUNS_CT: static constexpr lists from the G6_OFF / G6_COFF defines (one program per offset), spans
++    //              coalesced with bound G6_MERGE_GAP; no setup, no copies.
++    //  G6_RUNS_RT: host-packed lists read in place from common runtime args G6_RUNS_RT.. (one program for
++    //              every offset; the host coalesces).
++    //  neither:    the device build (the op's current path).
++#if defined(G6_RUNS_CT)
++    constexpr uint32_t c_ct = G6_COFF;
++    constexpr uint32_t off_ct = G6_OFF;
++    constexpr uint32_t gap_ct = G6_MERGE_GAP;
++    constexpr uint32_t align_ct = G6_ALIGN_R;
++    constexpr uint32_t left_halves_ct =
++        W_SHIFT && c_ct >= g6_slice::FACE_DIM ? g6_slice::COL_HALF_RIGHT : g6_slice::COL_HALF_BOTH;
++    constexpr uint32_t right_halves_ct = c_ct <= g6_slice::FACE_DIM ? g6_slice::COL_HALF_LEFT : g6_slice::COL_HALF_BOTH;
++    constexpr uint32_t off_n_ct = ROW_RUNS ? off_ct : 0;
++    constexpr uint32_t rv_n_ct = ROW_RUNS ? rows_last_tile_row : g6_slice::TILE_DIM;
++    static constexpr g6_slice::RunList fetch_full =
++        g6_slice::align_spans(g6_slice::coalesce_spans(Geometry::fetch_runs(off_ct, g6_slice::TILE_DIM, left_halves_ct), gap_ct), align_ct, page_bytes);
++    static constexpr g6_slice::RunList fetch_last =
++        g6_slice::align_spans(g6_slice::coalesce_spans(Geometry::fetch_runs(off_ct, rows_last_tile_row, left_halves_ct), gap_ct), align_ct, page_bytes);
++    static constexpr g6_slice::RunList right_full =
++        g6_slice::align_spans(g6_slice::coalesce_spans(Geometry::fetch_runs(off_ct, g6_slice::TILE_DIM, right_halves_ct), gap_ct), align_ct, page_bytes);
++    static constexpr g6_slice::RunList right_last =
++        g6_slice::align_spans(g6_slice::coalesce_spans(Geometry::fetch_runs(off_ct, rows_last_tile_row, right_halves_ct), gap_ct), align_ct, page_bytes);
++    static constexpr g6_slice::RunList fetch_full_narrow =
++        g6_slice::align_spans(g6_slice::coalesce_spans(Geometry::fetch_runs(off_n_ct, g6_slice::TILE_DIM, g6_slice::COL_HALF_LEFT), gap_ct), align_ct, page_bytes);
++    static constexpr g6_slice::RunList fetch_last_narrow =
++        g6_slice::align_spans(g6_slice::coalesce_spans(Geometry::fetch_runs(off_n_ct, rv_n_ct, g6_slice::COL_HALF_LEFT), gap_ct), align_ct, page_bytes);
++    [[maybe_unused]] constexpr bool last_col_needs_right = cols_last_tile_col + c_ct > g6_slice::TILE_DIM;
++#elif defined(G6_RUNS_RT)
++    constexpr uint32_t W = g6_slice::RUN_LIST_WORDS;
++    auto list_at = [](uint32_t k) { return g6_slice::PackedRuns(get_common_arg_addr(G6_RUNS_RT + k * W)); };
++    [[maybe_unused]] const g6_slice::PackedRuns fetch_full = list_at(0), fetch_last = list_at(1);
++    [[maybe_unused]] const g6_slice::PackedRuns right_full = list_at(2), right_last = list_at(3);
++    [[maybe_unused]] const g6_slice::PackedRuns fetch_full_narrow = list_at(4), fetch_last_narrow = list_at(5);
++    [[maybe_unused]] const bool last_col_needs_right = cols_last_tile_col + col_offset_in_tile > g6_slice::TILE_DIM;
++#else
++    [[maybe_unused]] g6_slice::RunList fetch_full, fetch_last, fetch_full_narrow, fetch_last_narrow;
++    [[maybe_unused]] g6_slice::RunList right_full, right_last;
++    [[maybe_unused]] bool last_col_needs_right = false;
+     {
+         G6_ZONE("G6_SETUP");
+         if constexpr (ROW_RUNS) {
+@@ -227,6 +282,7 @@
+                 Geometry::fetch_runs(off, ROW_RUNS ? rows_last_tile_row : g6_slice::TILE_DIM, g6_slice::COL_HALF_LEFT);
+         }
+     }
++#endif
+
+     // fetch_page: every read of one output page (at walk position `w`) into its staging slot(s).
+     auto fetch_page = [&](const Walk& w, uint32_t page_l1, [[maybe_unused]] uint32_t right_page_l1) {
+diff -ru ttnn/ttnn/operations/g6_slice/kernels/g6_slice_runs.hpp ttnn/ttnn/operations/g6_slice/perf_experiments/shift_runs/exp/kernels/g6_slice_runs.hpp
+--- ttnn/ttnn/operations/g6_slice/kernels/g6_slice_runs.hpp	2026-11-28 21:46:36.372135303 +0100
++++ ttnn/ttnn/operations/g6_slice/perf_experiments/shift_runs/exp/kernels/g6_slice_runs.hpp	2026-11-28 23:39:46.000835926 +0100
+@@ -48,10 +48,10 @@
+ };
+
+ struct RunList {
+-    ByteRun runs[MAX_RUNS];
++    ByteRun runs[MAX_RUNS]{};
+     uint32_t count = 0;
+
+-    void append(uint32_t src_tile, uint32_t src_offset, uint32_t dst_offset, uint32_t bytes) {
++    constexpr void append(uint32_t src_tile, uint32_t src_offset, uint32_t dst_offset, uint32_t bytes) {
+         if (count > 0) {
+             ByteRun& last = runs[count - 1];
+             if (last.src_tile == src_tile && last.src_offset + last.bytes == src_offset &&
+@@ -64,6 +64,107 @@
+     }
+ };
+
++// shift_runs (perf experiment): merge runs i and i+1 into one span when they read the same tile with the
++// same src->dst shift and the bytes between them (the gap) land on no other run's destination. The gap's
++// bytes are junk: in the staging page they sit where no logical row lands (the writer never reads them as
++// data), in the output page they fall on padding rows (no run writes logical bytes there). Fewer, larger
++// NoC transactions per page; `max_gap` bounds the extra bytes moved per merge.
++constexpr bool dst_overlaps(const RunList& list, uint32_t skip_a, uint32_t skip_b, uint32_t lo, uint32_t hi) {
++    for (uint32_t k = 0; k < list.count; ++k) {
++        if (k == skip_a || k == skip_b) {
++            continue;
++        }
++        const uint32_t a = list.runs[k].dst_offset;
++        const uint32_t b = a + list.runs[k].bytes;
++        if (a < hi && lo < b) {
++            return true;
++        }
++    }
++    return false;
++}
++
++constexpr RunList coalesce_spans(RunList list, uint32_t max_gap) {
++    if (max_gap == 0) {
++        return list;
++    }
++    bool merged = true;
++    while (merged) {
++        merged = false;
++        for (uint32_t i = 0; i + 1 < list.count && !merged; ++i) {
++            for (uint32_t j = 0; j < list.count && !merged; ++j) {
++                if (i == j) {
++                    continue;
++                }
++                ByteRun& a = list.runs[i];
++                const ByteRun& b = list.runs[j];
++                if (a.src_tile != b.src_tile || b.src_offset < a.src_offset + a.bytes ||
++                    b.dst_offset - b.src_offset != a.dst_offset - a.src_offset || b.dst_offset < a.dst_offset) {
++                    continue;
++                }
++                const uint32_t gap_lo = a.dst_offset + a.bytes;
++                const uint32_t gap_hi = b.dst_offset;
++                if (gap_hi - gap_lo > max_gap || dst_overlaps(list, i, j, gap_lo, gap_hi)) {
++                    continue;
++                }
++                a.bytes = b.dst_offset + b.bytes - a.dst_offset;
++                for (uint32_t k = j; k + 1 < list.count; ++k) {
++                    list.runs[k] = list.runs[k + 1];
++                }
++                --list.count;
++                merged = true;
++            }
++        }
++    }
++    return list;
++}
++
++// shift_runs: widen every run outward to `align`-byte boundaries of its destination when the added bytes
++// fall on no other run's destination (they are junk / padding, as for coalesce_spans) and the source stays
++// inside its page. Whole DRAM atoms per transaction instead of partial ones. align == 0: unchanged.
++constexpr RunList align_spans(RunList list, uint32_t align, uint32_t page_bytes) {
++    if (align == 0) {
++        return list;
++    }
++    const RunList orig = list;
++    for (uint32_t i = 0; i < list.count; ++i) {
++        ByteRun& r = list.runs[i];
++        const uint32_t lo = r.dst_offset / align * align;
++        const uint32_t hi = (r.dst_offset + r.bytes + align - 1) / align * align;
++        const uint32_t grow_lo = r.dst_offset - lo;
++        const uint32_t grow_hi = hi - (r.dst_offset + r.bytes);
++        if (grow_lo && r.src_offset >= grow_lo && !dst_overlaps(orig, i, i, lo, r.dst_offset)) {
++            r.src_offset -= grow_lo;
++            r.dst_offset -= grow_lo;
++            r.bytes += grow_lo;
++        }
++        if (grow_hi && r.src_offset + r.bytes + grow_hi <= page_bytes && hi <= page_bytes &&
++            !dst_overlaps(orig, i, i, hi - grow_hi, hi)) {
++            r.bytes += grow_hi;
++        }
++    }
++    return list;
++}
++
++// shift_runs RT mode: a list packed by the host into RUN_LIST_WORDS common-arg words:
++// count, then per run (src_offset | dst_offset << 16), (bytes | src_tile << 16).
++constexpr uint32_t RUN_LIST_WORDS = 1 + 2 * MAX_RUNS;
++// Read in place (no copy): `count` once, then two words per run when it is issued.
++struct PackedRuns {
++    struct View {
++        const tt_l1_ptr uint32_t* w;
++        ByteRun operator[](uint32_t r) const {
++            const uint32_t a = w[2 * r];
++            const uint32_t b = w[2 * r + 1];
++            return ByteRun{a & 0xFFFFu, a >> 16, b & 0xFFFFu, b >> 16};
++        }
++    };
++    uint32_t count;
++    View runs;
++    explicit PackedRuns(uint32_t addr) :
++        count(reinterpret_cast<const tt_l1_ptr uint32_t*>(addr)[0]),
++        runs{reinterpret_cast<const tt_l1_ptr uint32_t*>(addr) + 1} {}
++};
++
+ template <uint32_t page_bytes>
+ struct TileGeometry {
+     static_assert(page_bytes % (TILE_DIM * TILE_DIM) == 0, "row runs need 16- or 32-bit elements");
+@@ -75,7 +176,7 @@
+     }
+
+     // Rows [r0, r1) of a tile, at their natural positions in source and destination.
+-    static void add_row_band(RunList& list, uint32_t src_tile, uint32_t r0, uint32_t r1, uint32_t col_halves) {
++    static constexpr void add_row_band(RunList& list, uint32_t src_tile, uint32_t r0, uint32_t r1, uint32_t col_halves) {
+         for (uint32_t half = 0; half < 2; ++half) {
+             const uint32_t a = r0 > half * FACE_DIM ? r0 : half * FACE_DIM;
+             const uint32_t b = r1 < (half + 1) * FACE_DIM ? r1 : (half + 1) * FACE_DIM;
+@@ -92,7 +193,7 @@
+     }
+
+     // Reader: the bands of input rows that output rows [0, rv) draw from, at natural positions.
+-    static RunList fetch_runs(uint32_t off, uint32_t rv, uint32_t col_halves) {
++    static constexpr RunList fetch_runs(uint32_t off, uint32_t rv, uint32_t col_halves) {
+         RunList list;
+         const uint32_t upper_rows = (TILE_DIM - off) < rv ? (TILE_DIM - off) : rv;
+         add_row_band(list, 0, off, off + upper_rows, col_halves);
+@@ -102,7 +203,7 @@
+
+     // Writer: output rows [0, rv) from staging rows (i + off) mod 32, split where either side
+     // crosses a face boundary (16 rows) or the staging rows wrap.
+-    static RunList store_runs(uint32_t off, uint32_t rv, uint32_t col_halves) {
++    static constexpr RunList store_runs(uint32_t off, uint32_t rv, uint32_t col_halves) {
+         RunList list;
+         uint32_t i = 0;
+         while (i < rv) {
+diff -ru ttnn/ttnn/operations/g6_slice/kernels/g6_slice_writer.cpp ttnn/ttnn/operations/g6_slice/perf_experiments/shift_runs/exp/kernels/g6_slice_writer.cpp
+--- ttnn/ttnn/operations/g6_slice/kernels/g6_slice_writer.cpp	2026-11-28 21:52:48.581806223 +0100
++++ ttnn/ttnn/operations/g6_slice/perf_experiments/shift_runs/exp/kernels/g6_slice_writer.cpp	2026-11-28 23:49:23.133024967 +0100
+@@ -52,7 +52,7 @@
+     // Only row-run programs build tile runs (16/32-bit tiles); a valid instantiation keeps the compiled-out
+     // tile code well formed for stick, whole-page and block-format programs.
+     constexpr bool TILE_RUNS = ROW_RUNS || LEFT_HALF_LAST_COL;
+-    using Geometry = g6_slice::TileGeometry<TILE_RUNS ? page_bytes : g6_slice::TILE_DIM * g6_slice::TILE_DIM * 2>;
++    using Geometry [[maybe_unused]] = g6_slice::TileGeometry<TILE_RUNS ? page_bytes : g6_slice::TILE_DIM * g6_slice::TILE_DIM * 2>;
+
+     const uint32_t out_addr = get_common_arg_val<uint32_t>(0);
+     const uint32_t row_offset_in_tile = get_common_arg_val<uint32_t>(1);
+@@ -99,6 +99,27 @@
+     [[maybe_unused]] const uint32_t stick_land =
+         STICKS ? g6_slice::stick_write_land(stick_byte_offset, get_read_ptr(cb_slice_pages)) : 0;
+
++#if defined(G6_RUNS_CT)
++    // shift_runs: static constexpr run lists (see the reader).
++    constexpr uint32_t off_ct = G6_OFF;
++    constexpr uint32_t gap_ct = G6_MERGE_GAP_W;
++    constexpr uint32_t align_ct = G6_ALIGN_W;
++    constexpr uint32_t off_n_ct = ROW_RUNS ? off_ct : 0;
++    constexpr uint32_t rv_n_ct = ROW_RUNS ? rows_last_tile_row : g6_slice::TILE_DIM;
++    static constexpr g6_slice::RunList store_full =
++        g6_slice::align_spans(g6_slice::coalesce_spans(Geometry::store_runs(off_ct, g6_slice::TILE_DIM, g6_slice::COL_HALF_BOTH), gap_ct), align_ct, page_bytes);
++    static constexpr g6_slice::RunList store_last =
++        g6_slice::align_spans(g6_slice::coalesce_spans(Geometry::store_runs(off_ct, rows_last_tile_row, g6_slice::COL_HALF_BOTH), gap_ct), align_ct, page_bytes);
++    static constexpr g6_slice::RunList store_full_narrow =
++        g6_slice::align_spans(g6_slice::coalesce_spans(Geometry::store_runs(off_n_ct, g6_slice::TILE_DIM, g6_slice::COL_HALF_LEFT), gap_ct), align_ct, page_bytes);
++    static constexpr g6_slice::RunList store_last_narrow =
++        g6_slice::align_spans(g6_slice::coalesce_spans(Geometry::store_runs(off_n_ct, rv_n_ct, g6_slice::COL_HALF_LEFT), gap_ct), align_ct, page_bytes);
++#elif defined(G6_RUNS_RT)
++    constexpr uint32_t W = g6_slice::RUN_LIST_WORDS;
++    auto list_at = [](uint32_t k) { return g6_slice::PackedRuns(get_common_arg_addr(G6_RUNS_RT_W + k * W)); };
++    [[maybe_unused]] const g6_slice::PackedRuns store_full = list_at(0), store_last = list_at(1);
++    [[maybe_unused]] const g6_slice::PackedRuns store_full_narrow = list_at(2), store_last_narrow = list_at(3);
++#else
+     [[maybe_unused]] g6_slice::RunList store_full, store_last, store_full_narrow, store_last_narrow;
+     {
+         G6_ZONE("G6_SETUP");
+@@ -114,6 +135,7 @@
+                 Geometry::store_runs(off, ROW_RUNS ? rows_last_tile_row : g6_slice::TILE_DIM, g6_slice::COL_HALF_LEFT);
+         }
+     }
++#endif
+
+     [[maybe_unused]] const uint32_t out_shard_l1 = SHARDED ? get_write_ptr(cb_out_shard) : 0;
+     // NoC address of byte `offset` of output page `page` (shard_gather: page = index in this core's shard).
+@@ -124,11 +146,20 @@
+             return out.get_noc_addr(page, offset);
+         }
+     };
+-    auto issue_runs = [&](const g6_slice::RunList& runs, uint32_t page_l1, uint32_t page) {
++    auto issue_runs = [&](const auto& runs, uint32_t page_l1, uint32_t page) {
++#if defined(G6_BASE_ADDR)
++        const uint64_t base = dst_addr(page, 0);  // shift_runs: one address translation per page
++#pragma GCC unroll 8
+         for (uint32_t r = 0; r < runs.count; ++r) {
+-            const g6_slice::ByteRun& run = runs.runs[r];
++            const g6_slice::ByteRun run = runs.runs[r];
++            noc_async_write<page_bytes>(page_l1 + run.src_offset, base + run.dst_offset, run.bytes);
++        }
++#else
++        for (uint32_t r = 0; r < runs.count; ++r) {
++            const g6_slice::ByteRun run = runs.runs[r];
+             noc_async_write<page_bytes>(page_l1 + run.src_offset, dst_addr(page, run.dst_offset), run.bytes);
+         }
++#endif
+     };
+
+     // store_page: every write of one output page from its staging slot.

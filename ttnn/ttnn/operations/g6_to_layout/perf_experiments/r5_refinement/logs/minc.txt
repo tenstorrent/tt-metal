@@ -1,0 +1,18 @@
+== c2040
+block0: median=3701 all=[3757, 3701, 3667] cores=110
+block1: median=3656 all=[3676, 3609, 3656] cores=80
+block2: median=4674 all=[4571, 4841, 4674] cores=40
+block3: median=5234 all=[5234, 5294, 5219] cores=20
+block4: median=4368 all=[4341, 4368, 4457] cores=53
+== c2017
+block0: median=4279 all=[4279, 4224, 4427] cores=110
+block1: median=4319 all=[4319, 4474, 4270] cores=100
+block2: median=5410 all=[5337, 5410, 5573] cores=50
+block3: median=5801 all=[5724, 5801, 5819] cores=25
+block4: median=5035 all=[5099, 5004, 5035] cores=66
+== c2006
+block0: median=2522 all=[2576, 2522, 2481] cores=110
+block1: median=2744 all=[2744, 2720, 2775] cores=40
+block2: median=3507 all=[3473, 3507, 3585] cores=20
+block3: median=4376 all=[4397, 4350, 4376] cores=10
+block4: median=3299 all=[3563, 3299, 3242] cores=26

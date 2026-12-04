@@ -151,3 +151,18 @@ Bullet 3 FAIL: golden responsible cells 0/1329 below majority threshold.
 ```
 
 **Done when**: the gate passes — zero hangs in SUPPORTED, acceptance + refinement tests pass, golden majority with no regression.
+
+### [x] Refinement 7 — g6_slice answers every ttnn.slice call itself (no native fallback)
+
+**Type**: feature
+
+**Goal**: `g6_slice` must take every call that ttnn's own unit tests make to `ttnn.slice` and return what `ttnn.slice` returns (values, shape, padded shape, dtype, layout, memory config, tensor topology), with its own program(s), and never by running `ttnn.slice` or another native ttnn op. The first measurement (run r19, native fallback switched off) found 936 of 5604 calls refused, in 54 different reasons; they are listed with their counts in `ttnn_unit_test_refusals.md` in this op's folder. Today the public `g6_slice` entry point only looks complete because it falls back to `ttnn.slice` when its strict entry point (`_g6_slice_strict`) refuses.
+
+**Task**: read `ttnn_unit_test_refusals.md` and ttnn's tests for the op (`tests/ttnn/unit_tests/operations/**/test_*slice*.py` and every other test that calls `ttnn.slice`), then widen the op until none of those calls is refused: every dtype, layout, rank, shape, memory placement (interleaved, sharded, DRAM, L1), argument and keyword form that ttnn's tests use. Widen SUPPORTED in the contract and the golden suite (cases that are expected refusals today become supported cases with bit-exact or tolerance checks as ttnn's tests do). Where ttnn returns a view or the input itself (no device program), return the same. Keep every case that is faster than stock faster than stock; a new path must be as fast as stock or faster on the production scenarios of the models, and the flagged perf case must not regress. Then remove the native fallback: the public `g6_slice` is the strict entry point (delete `NATIVE_FALLBACK`, `FALLBACK_CALLS` and the `ttnn.slice` call).
+
+**Done when**:
+- A new unit test `test_g6_slice_ttnn_calls.py` replays every call form of `ttnn_unit_test_refusals.md` (shape, dtype, layout, memory config, arguments) and compares with `ttnn.slice` run on the same input; it fails before the change and passes after.
+- The golden suite and the unit tests of `g6_slice` pass on healthy chips (reset the chips first).
+- The module has no fallback: `grep -n "ttnn\.slice(" ttnn/ttnn/operations/g6_slice/*.py` finds no call of the native op, and `NATIVE_FALLBACK` is gone.
+- ttnn's own unit tests that call `ttnn.slice` pass with the shim that switches `ttnn.slice` to `g6_slice` and every call is answered by `g6_slice` (the shim counts refusals; zero allowed).
+- The A/B against stock on the production scenarios shows no case that was faster before and is slower now; list the cases that tie or lose in the changelog.

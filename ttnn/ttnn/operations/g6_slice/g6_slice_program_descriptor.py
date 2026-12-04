@@ -197,6 +197,11 @@ def _noc_groups(plan):
     """noc_mix: assignment index k -> NoC group (True = swapped: reads NoC1, writes NoC0). One core in `period`,
     chosen by position (x + skew * y) so the pattern is the same on 11- and 12-wide grids (Perf 3)."""
     period, phase, skew = plan["noc_mix_period"], plan["noc_mix_phase"], plan["noc_mix_row_skew"]
+    pattern = plan.get("noc_mix_pattern", "diag")
+    if pattern == "rows":  # whole rows swap: a few contiguous core ranges, so one launch is cheap (host-clock probe)
+        return [period != 0 and core.y % period == phase for core, _, _, _ in plan["assignment"]]
+    if pattern == "cols":
+        return [period != 0 and core.x % period == phase for core, _, _, _ in plan["assignment"]]
     return [period != 0 and (core.x + skew * core.y) % period == phase for core, _, _, _ in plan["assignment"]]
 
 
@@ -290,7 +295,7 @@ def create_program_descriptor(input_tensor, output_tensor, plan, starts=None):
 
     device_begin = plan["device_begin"]
     if device_begin is None:
-        device_begin = {"slot": 0, "clamp_q": 0, "unit_pages": 0, "unit_bytes": 0}
+        device_begin = {"slot": 0, "clamp_q": 0, "unit_pages": 0, "unit_bytes": 0, "quantum": 1}
         starts_args, starts_page_bytes, starts_bytes, starts_addr = ttnn.TensorAccessorArgs(), 0, 0, 0
     else:
         starts_args = ttnn.TensorAccessorArgs(starts)
@@ -334,6 +339,7 @@ def create_program_descriptor(input_tensor, output_tensor, plan, starts=None):
         int(affine),
         plan["page_stride"],
         plan["coalesce"],
+        device_begin["quantum"],
     ]
     reader_ct_args.extend(ttnn.TensorAccessorArgs(input_tensor).get_compile_time_args())
     reader_ct_args.extend(starts_args.get_compile_time_args())

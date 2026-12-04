@@ -1,0 +1,30 @@
+== c20 PASS checks_passed=4/4 op_rows=48 expected=48
+   stock              1169 ns | BRISC=1047 NCRISC=377 TRISC0=504 TRISC2=821 | n=11 UntilizeWithUnpaddingDeviceOperation
+   op                 1182 ns | BRISC=1179 NCRISC=619 TRISC0=640 TRISC2=1020 | n=11 GenericOpDeviceOperation
+   r                  1059 ns | BRISC=1053 NCRISC=610 TRISC0=639 TRISC2=1027 | n=11 GenericOpDeviceOperation
+   grad               1045 ns | BRISC=1045 NCRISC=613 TRISC0=630 TRISC2=1026 | n=11 GenericOpDeviceOperation
+   stock/op=0.9890
+   op/stock=1.0111
+   r/op=0.8959 r/stock=0.9059
+   grad/op=0.8841 grad/stock=0.8939
+== c288 PASS checks_passed=3/3 op_rows=36 expected=36
+   stock              4104 ns | BRISC=4047 NCRISC=3384 TRISC0=3470 TRISC2=3806 | n=11 UntilizeWithUnpaddingDeviceOperation
+   grad               1195 ns | BRISC=1193 NCRISC=824 TRISC0=872 TRISC2=1023 | n=11 GenericOpDeviceOperation
+   op                 1330 ns | BRISC=1326 NCRISC=825 TRISC0=873 TRISC2=1099 | n=11 GenericOpDeviceOperation
+   stock/grad=3.4343
+   grad/stock=0.2912
+   op/grad=1.1130 op/stock=0.3241
+== c2026 PASS checks_passed=3/3 op_rows=36 expected=36
+   stock              5338 ns | BRISC=5299 NCRISC=4717 TRISC0=4748 TRISC2=5016 | n=11 UntilizeWithUnpaddingDeviceOperation
+   grad               3450 ns | BRISC=3421 NCRISC=2926 TRISC0=3127 TRISC2=3281 | n=11 GenericOpDeviceOperation
+   op                 3813 ns | BRISC=3782 NCRISC=2929 TRISC0=3124 TRISC2=3557 | n=11 GenericOpDeviceOperation
+   stock/grad=1.5472
+   grad/stock=0.6463
+   op/grad=1.1052 op/stock=0.7143
+== c276 PASS checks_passed=3/3 op_rows=36 expected=36
+   stock             40587 ns | BRISC=40585 NCRISC=37036 TRISC0=37295 TRISC2=38430 | n=11 UntilizeCodegenDeviceOperation
+   grad              40162 ns | BRISC=40118 NCRISC=35204 TRISC0=35953 TRISC2=39555 | n=11 GenericOpDeviceOperation
+   op                39959 ns | BRISC=39891 NCRISC=35193 TRISC0=36277 TRISC2=39140 | n=11 GenericOpDeviceOperation
+   stock/grad=1.0106
+   grad/stock=0.9895
+   op/grad=0.9949 op/stock=0.9845

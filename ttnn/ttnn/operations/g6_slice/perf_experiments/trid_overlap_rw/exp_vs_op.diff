@@ -1,0 +1,146 @@
+--- ttnn/ttnn/operations/g6_slice/kernels/g6_slice_reader.cpp	2026-11-29 15:14:46.377524970 +0100
++++ ttnn/ttnn/operations/g6_slice/perf_experiments/trid_overlap_rw/exp/kernels/g6_slice_reader.cpp	2026-11-29 15:17:02.520501631 +0100
+@@ -350,7 +350,62 @@
+         const uint32_t left = core_pages - block_idx * block_pages;
+         return left < block_pages ? left : block_pages;
+     };
+-    if constexpr (read_trids == 0) {
++    // trid_overlap_rw (perf experiment): G6_GROUP = g pages per read transaction id (0 = auto: the fewest
++    // pages that keep a block's groups within the 15 ids). The block is reserved and issued whole, every group
++    // under its own id; groups retire in order (per-id barrier) and are pushed as soon as they land, so the
++    // writer stores group k while groups k+1.. are still on the wire. More groups than ids: group k reuses
++    // the id of group k - 15 after retiring it.
++#ifdef G6_GROUP
++    constexpr uint32_t group_cfg = G6_GROUP;
++#else
++    constexpr uint32_t group_cfg = 0xFFFFFFFFu;
++#endif
++    constexpr bool GROUPED =
++        group_cfg != 0xFFFFFFFFu && read_trids == 0 && !(W_SHIFT || BLOCK_ROWS || STAGGER || COALESCE);
++    constexpr uint32_t T_IDS = NOC_MAX_TRANSACTION_ID;
++    constexpr uint32_t group_pages_raw =
++        group_cfg == 0 ? (block_pages + T_IDS - 1) / T_IDS : (group_cfg < block_pages ? group_cfg : block_pages);
++    constexpr uint32_t group_pages = group_pages_raw == 0 ? 1 : group_pages_raw;
++    static_assert(!GROUPED || group_pages * g6_slice::MAX_RUNS <= NOC_MAX_TRANSACTION_ID_COUNT);
++    if constexpr (GROUPED) {
++        const Noc noc;
++        for (uint32_t block_idx = 0; block_idx < num_blocks; ++block_idx) {
++            const uint32_t n = pages_of(block_idx);
++            const uint32_t groups = (n + group_pages - 1) / group_pages;
++            {
++                G6_ZONE("G6_CB_RESERVE");
++                cb_reserve_back(cb_slice_pages, block_pages);
++            }
++            const uint32_t block_l1 = get_write_ptr(cb_slice_pages);
++            uint32_t pushed = 0;
++            auto retire = [&](uint32_t g) {
++                {
++                    G6_ZONE("G6_READ_BARRIER");
++                    dataflow_kernel_lib::async_read_barrier_with_trid(noc, (g % T_IDS) + 1);
++                }
++                const uint32_t p0 = g * group_pages;
++                const uint32_t left = n - p0;
++                finish_block(block_l1 + p0 * page_bytes, 0, left < group_pages ? left : group_pages);
++                const uint32_t cnt = g + 1 == groups ? block_pages - pushed : group_pages;
++                cb_push_back(cb_slice_pages, cnt);
++                pushed += cnt;
++            };
++            for (uint32_t g = 0; g < groups; ++g) {
++                if (g >= T_IDS) {
++                    retire(g - T_IDS);
++                }
++                dataflow_kernel_lib::set_read_trid(noc, (g % T_IDS) + 1);
++                G6_ZONE("G6_FETCH_ISSUE");
++                const uint32_t p0 = g * group_pages;
++                const uint32_t p1 = p0 + group_pages < n ? p0 + group_pages : n;
++                fetch_pages(walk, p0, p1, block_l1, 0);
++            }
++            for (uint32_t g = groups > T_IDS ? groups - T_IDS : 0; g < groups; ++g) {
++                retire(g);
++            }
++        }
++        dataflow_kernel_lib::set_read_trid(noc, 0);
++    } else if constexpr (read_trids == 0) {
+         for (uint32_t block_idx = 0; block_idx < num_blocks; ++block_idx) {
+             const uint32_t pages_this_block = pages_of(block_idx);
+             {
+--- ttnn/ttnn/operations/g6_slice/kernels/g6_slice_writer.cpp	2026-11-29 15:14:46.377524970 +0100
++++ ttnn/ttnn/operations/g6_slice/perf_experiments/trid_overlap_rw/exp/kernels/g6_slice_writer.cpp	2026-11-29 15:17:02.520501631 +0100
+@@ -170,6 +170,51 @@
+
+     const uint32_t num_blocks = (core_pages + block_pages - 1) / block_pages;
+     uint32_t pages_left = core_pages;
++    // trid_overlap_rw (perf experiment): the reader's twin. Store each group as soon as it is pushed
++    // (cumulative cb_wait_front within the block; no slot is reused inside the block, so one flush + one
++    // pop per block as before). Must compute group_pages exactly like the reader.
++#ifdef G6_GROUP
++    constexpr uint32_t group_cfg = G6_GROUP;
++#else
++    constexpr uint32_t group_cfg = 0xFFFFFFFFu;
++#endif
++    constexpr uint32_t T_IDS = NOC_MAX_TRANSACTION_ID;
++    constexpr uint32_t group_pages_raw =
++        group_cfg == 0 ? (block_pages + T_IDS - 1) / T_IDS : (group_cfg < block_pages ? group_cfg : block_pages);
++    constexpr uint32_t group_pages = group_pages_raw == 0 ? 1 : group_pages_raw;
++    // The reader groups unless it runs the trid ring or a mode with a per-block post-pass; the writer has no
++    // read_trids / W_SHIFT / BLOCK_ROWS args, so the host passes G6_WRITER_GROUPED_OFF for those programs.
++#ifdef G6_WRITER_GROUPED_OFF
++    constexpr bool GROUPED = false;
++#else
++    constexpr bool GROUPED = group_cfg != 0xFFFFFFFFu && !(STAGGER || COALESCE);
++#endif
++    if constexpr (GROUPED) {
++        for (uint32_t block_idx = 0; block_idx < num_blocks; ++block_idx) {
++            const uint32_t n = pages_left < block_pages ? pages_left : block_pages;
++            pages_left -= n;
++            uint32_t block_l1 = 0;
++            for (uint32_t p0 = 0; p0 < n; p0 += group_pages) {
++                const uint32_t p1 = p0 + group_pages < n ? p0 + group_pages : n;
++                {
++                    G6_ZONE("G6_CB_WAIT");
++                    cb_wait_front(cb_slice_pages, p1);
++                }
++                block_l1 = get_read_ptr(cb_slice_pages);
++                G6_ZONE("G6_WRITE_ISSUE");
++                store_pages(pos, p0, p1, block_l1);
++            }
++            {
++                G6_ZONE("G6_WRITE_FLUSH");
++                noc_async_writes_flushed();
++            }
++            cb_wait_front(cb_slice_pages, block_pages);  // ragged block: the reader's last push fills it
++            cb_pop_front(cb_slice_pages, block_pages);
++        }
++        G6_ZONE("G6_WRITE_BARRIER");
++        noc_async_write_barrier();
++        return;
++    }
+     for (uint32_t block_idx = 0; block_idx < num_blocks; ++block_idx) {
+         const uint32_t pages_this_block = pages_left < block_pages ? pages_left : block_pages;
+         pages_left -= pages_this_block;
+--- ttnn/ttnn/operations/g6_slice/g6_slice.py	2026-11-29 02:13:17.947134044 +0100
++++ ttnn/ttnn/operations/g6_slice/perf_experiments/trid_overlap_rw/exp/g6_slice.py	2026-11-29 15:17:10.736443082 +0100
+@@ -134,7 +134,7 @@
+ # runs ONE fused kernel per core (read -> barrier -> write -> barrier): no reader/writer CB handshake, no second
+ # kernel. <= LEAN_ONE_NOC_MAX_CORES cores keep both streams on NoC0; more cores write on NoC1 (dynamic NoC mode).
+ # L1-interleaved output: each page runs on the core that owns its output page and is read straight into it.
+-LEAN_MAX_PAGES = 8
++LEAN_MAX_PAGES = int(os.environ.get("G6X_LEAN_MAX", "8"))  # trid_overlap_rw: 0 routes G2 to two-kernel
+ LEAN_ONE_NOC_MAX_CORES = 2
+ # One NoC only while a core moves at most this many bytes: 2 cores x one 32-KB int32 stick (1429, 900) measured
+ # 1939 ns on one NoC vs 1663 split (and 1716 on the two-kernel path); 1-page cores win on one NoC (1454: 645 vs 755).
+@@ -704,7 +704,13 @@
+         "coalesce": int(segments is not None and AFFINE_COALESCE and regime == "page_copy" and m4[3] % TILE == 0),
+         "swap_nocs": SWAP_NOCS,
+         "whole_page_last_col": last_col_whole,
+-        "defines": _kernel_defines(),
++        "defines": _kernel_defines()
++        + (
++            [("G6_GROUP", os.environ["G6X_GROUP"])]
++            + ([("G6_WRITER_GROUPED_OFF", "1")] if (two_tile or read_trids) else [])
++            if os.environ.get("G6X_GROUP", "") != ""
++            else []
++        ),
+         "num_blocks_max": num_blocks_max,
+         "l1_bytes_per_core": l1_bytes_per_core,
+         "core_roles": {(core.x, core.y): "lean" if lean else "reader+writer" for core, _, _, _ in assignment},

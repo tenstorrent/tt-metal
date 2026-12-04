@@ -13,6 +13,30 @@ No compute kernel exists, so no CB passes through DEST: every page format is a d
 | `cb_x_shard` (`shard_gather`) | x's whole shard (`cb_descriptor_from_sharded_tensor`, zero copy) | x's shard, resident for the program | `{out_page: the source tiles of this core's output shard that live in its own x shard}` | `x.dtype` tile | none (x's own buffer) | reader (in-place local source of `fetch_block`) | whole program | Not an allocation: it **is** x's shard. Exists so the local shard is consumed in place instead of through the accessor. |
 | `cb_out_shard` (`shard_gather`) | out's whole shard (zero copy) | out's shard | `{out_page: one block = the whole output shard}` | `x.dtype` tile | writer (local in-place stores) | none (out's own buffer) | whole program | Not an allocation: it **is** out's shard. `cb_slice_pages` (one block, depth 1) stages the shard because `row_runs` rotates rows on store (overlapping in-place rotation is not possible); `page_copy` could land straight in it — a perf lever, not taken here (8-tile shards). |
 
+## Gather program (Refinement 7: every non-production ttnn.slice call form)
+
+One kernel per data-movement RISC (BRISC, NCRISC), each with its own two scratch CBs. No reader/writer handshake: both
+CBs are the kernel's private L1 (index 0/1 for BRISC, 2/3 for NCRISC). Knobs: `g6_slice_gather.py` (`GATHER_*`).
+
+| CB | Capacity | Live set | Axis accounting | Page format | Producer | Consumer | Lifetime | Shares with / why not |
+|----|----------|----------|-----------------|-------------|----------|----------|----------|-----------------------|
+| `cb_gather_in` (TILE) | `GATHER_TILE_IN_SLOTS` (8) × tile + 64 B | the input tiles one output-row band needs (≤ 8 per read barrier) | `{out_page: one output tile; h: one band of output rows sharing an input tile row; w: the distinct input tile columns of the output tile column}` | `x.dtype` tile; RISC element copies | the kernel (NoC reads) | the same kernel (RISC copy) | per band | Cannot be the destination: one output tile draws from up to 32 × 32 input tiles (strides), so the sources are staged and the RISC places each element. |
+| `cb_gather_out` (TILE) | `GATHER_OUT_SLOTS` (4) × tile + 64 B | ≤ 4 output tiles whose writes are in flight | `{out_page: ring of 4}` | `x.dtype` tile | RISC copy | NoC write | per page, ring | Separate from `cb_gather_in` (both live while a band's tiles are copied). |
+| `cb_gather_in` (ROW_MAJOR, chunk mode) | one read window ≤ `GATHER_RM_WINDOW_BYTES` (16 KB) + 64 B | one input byte window | `{out_page: one output row segment (chunked at 16 KB)}` | bytes | NoC read | RISC copy | per window | As TILE. |
+| `cb_gather_out` (ROW_MAJOR, chunk mode) | `GATHER_OUT_SLOTS` × ≤ `GATHER_RM_CHUNK_BYTES` (16 KB) | ≤ 4 chunks in flight | `{out_page: ring}` | bytes | RISC copy | NoC write | ring | As TILE. |
+| `cb_gather_in` / `_out` (ROW_MAJOR, batch mode) | B × align(span + 64) / B × align(row), B = min(`GATHER_RM_BATCH_PAGES` (32), `GATHER_RM_BATCH_BYTES` (64 KB) / (in + out slot)) | B rows read under one barrier, then B writes | `{out_page: B whole output rows}` | bytes | NoC read (into the out slot directly when the row needs no realign) | RISC copy / NoC write | per batch | A row whose begin is read-aligned and unit-step lands in its out slot (pattern 1, no copy); otherwise in-slot → copy → out-slot. |
+| `cb_gather_in` (ROW_MAJOR, runs mode) | 2 × `GATHER_RM_RUN_BYTES` (16 KB) | one run being written, one being read | `{out_page: a run of contiguous rows inside one shard}` | bytes | NoC read | NoC write (same slot, no copy) | per run | It is the staging and the source of the write (pattern 1); `cb_gather_out` shrinks to one 64-B slot (unused). |
+
+Gather footprint per core: ≤ 2 × (64 KB + 64 KB) worst case (RM batch, both RISCs); TILE 2 × (8 × 4 KB + 4 × 4 KB) = 96 KB
+for fp32. Small on purpose: these programs also run on cores whose L1 holds sharded tensors (the CB region must not reach
+their buffers).
+
+| Tensor (gather) | DRAM / NoC crossings | Why |
+|-----------------|----------------------|-----|
+| `x`, ROW_MAJOR | each selected row's byte window `[begin, begin + (m - 1)·step + 1)` once (runs mode: whole contiguous rows) | strided elements inside a window are read with the gaps; one window per output row (segment) |
+| `x`, TILE | each input tile an output tile draws from, once per output tile | a strided output tile reads up to `step_h × step_w` input tiles; tiles shared by two output tiles are re-read (no cross-tile reuse) |
+| `out` | each output page (or 16-KB chunk) once | written whole from its slot |
+
 Device form (`device_begin_copy`): the `starts` page lands in `cb_slice_pages` slot 0 before the first reserve (disjoint lifetime, no CB added). It lands at up to 63 B past the slot base, so a ROW_MAJOR device-form program floors its stick slot at 128 B.
 
 Capacity equals live set in both rows (audit 1), including single-block cores (depth clamped to 1). No 16/32-bit DEST width question applies (audit 2: dataflow-only payloads). The only CB pair has overlapping lifetimes (audit 3).

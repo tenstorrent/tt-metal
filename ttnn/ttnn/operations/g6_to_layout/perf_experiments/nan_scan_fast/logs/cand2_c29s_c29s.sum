@@ -1,0 +1,7 @@
+# clock 1350 MHz (derived from FW cycle columns); kernel = DEVICE KERNEL DURATION [ns]; skip_first=1; medians in ns unless named
+  launches        dev      cores     sum_ns     median        min        max median_cyc         fw first2last      BRISC     NCRISC     TRISC0     TRISC1     TRISC2  op / program hash or block
+        23          0          1      59491     2564.0       2455       2730       3461       3082        137       2436       1223       2097       2022       2050  SoftmaxDeviceOperation / 15990091261229152735
+        11          0         64      38970     3551.0       3503       3573       4794       4490        478       3541       1343       1617        596       2141  UntilizeCodegenDeviceOperation / 4255283375935356187
+        23          0          1      67619     2899.0       2829       3070       3914       3405        129       2779       1230       2350       2259       2299  SoftmaxDeviceOperation / 9144214591950173354
+        11          0        110      39632     3558.0       3510       4011       4803      44668        548       3558       2733       1613       1615       1933  GenericOpDeviceOperation / 15261822422236783089
+# total device kernel time of the selection: 205712 ns = 277711 cycles

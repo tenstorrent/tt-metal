@@ -1,0 +1,1 @@
+band0_3 D_mid ok=1 BENCH_MEDIAN rows=12 ops=['GenericOpDeviceOperation'] launch1_ns=21651 median_after_first_ns=23287

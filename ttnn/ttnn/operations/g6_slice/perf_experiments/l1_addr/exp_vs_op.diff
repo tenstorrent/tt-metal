@@ -1,0 +1,213 @@
+diff -u kernels/g6_slice_reader.cpp perf_experiments/l1_addr/exp/kernels/g6_slice_reader.cpp
+--- kernels/g6_slice_reader.cpp	2026-11-28 21:52:48.577806249 +0100
++++ perf_experiments/l1_addr/exp/kernels/g6_slice_reader.cpp	2026-11-28 23:02:52.739226324 +0100
+@@ -150,6 +150,14 @@
+     }
+
+     const auto x = TensorAccessor(x_args, x_addr, x_page_bytes);
++    // l1_addr: whole-page interleaved programs track (bank, offset) incrementally (g6_slice::BankCursor).
++    constexpr bool L1A_WHOLE_PAGE =
++        !(STICKS || BLOCK_ROWS || ROW_RUNS || LEFT_HALF_LAST_COL || SHARDED || COALESCE || STAGGER) &&
++        !x_args.is_sharded;
++    [[maybe_unused]] g6_slice::BankCursor<x_args.is_dram> xcur;
++    if constexpr (L1A_WHOLE_PAGE) {
++        xcur.init(x_addr, x_page_bytes);
++    }
+     [[maybe_unused]] const uint32_t x_shard_l1 = SHARDED ? get_read_ptr(cb_x_shard) : 0;
+
+     if constexpr (DEVICE_BEGIN) {
+@@ -277,6 +285,43 @@
+                 noc_async_read(x.get_noc_addr(run_page), run_l1, run_pages * page_bytes);
+             }
+         } else {
++#if defined(L1A_PRECOMP)
++            // l1_addr ablation: every address of the block first (G6_ADDR), then the bare issues.
++            if constexpr (!(STICKS || BLOCK_ROWS || ROW_RUNS || LEFT_HALF_LAST_COL || SHARDED)) {
++                uint64_t addrs[block_pages];
++                {
++                    G6_ZONE("G6_ADDR");
++                    for (uint32_t p = p0; p < p1; ++p) {
++                        addrs[p - p0] = x.get_noc_addr(w.in_page);
++                        w.advance();
++                    }
++                }
++                {
++                    G6_ZONE("G6_ISSUE_ONLY");
++                    for (uint32_t p = p0; p < p1; ++p) {
++                        noc_async_read<page_bytes>(addrs[p - p0], block_l1 + p * page_bytes, page_bytes);
++                    }
++                }
++                return;
++            }
++#endif
++#if defined(L1A_INCR) || defined(L1A_RAW)
++            if constexpr (L1A_WHOLE_PAGE) {
++#if defined(L1A_RAW)
++                g6_slice::raw_read_set_len(page_bytes);
++#endif
++                for (uint32_t p = p0; p < p1; ++p) {
++                    xcur.seek(w.in_page);
++#if defined(L1A_RAW)
++                    g6_slice::raw_read(xcur.xy(), xcur.local(), block_l1 + p * page_bytes);
++#else
++                    noc_async_read<page_bytes>(xcur.noc_addr(), block_l1 + p * page_bytes, page_bytes);
++#endif
++                    w.advance();
++                }
++                return;
++            }
++#endif
+             for (uint32_t p = p0; p < p1; ++p) {
+                 fetch_page(w, block_l1 + p * page_bytes, right_l1 + p * page_bytes);
+                 w.advance();
+diff -u kernels/g6_slice_runs.hpp perf_experiments/l1_addr/exp/kernels/g6_slice_runs.hpp
+--- kernels/g6_slice_runs.hpp	2026-11-28 21:46:36.372135303 +0100
++++ perf_experiments/l1_addr/exp/kernels/g6_slice_runs.hpp	2026-11-28 23:02:35.111341853 +0100
+@@ -280,4 +280,88 @@
+     W next;
+ };
+
++// ---- l1_addr experiment ------------------------------------------------------------------------------------
++// BankCursor: page id -> (bank, in-bank byte offset) of an INTERLEAVED buffer, tracked incrementally along a
++// monotonic page walk instead of InterleavedAddrGen's per-page divide (NUM_L1_BANKS = 110 is not a power of two:
++// udivsi3_const_divisor = mulhu + shifts, then multiply-back, multiply by the page size, two table loads).
++// A forward step of d < NUM_BANKS pages is bank += d with one wrap; anything else re-seeds with the divide.
++// Bypasses TensorAccessor::get_noc_addr (ergonomics, not capability: same tables, same address).
++template <bool DRAM>
++struct BankCursor {
++    static constexpr uint32_t NB = DRAM ? NUM_DRAM_BANKS : NUM_L1_BANKS;
++    uint32_t base;     // buffer base address
++    uint32_t aligned;  // aligned page size (bank stride)
++    uint32_t page;     // current page id
++    uint32_t bank;     // page % NB
++    uint32_t row;      // base + (page / NB) * aligned
++
++    void init(uint32_t base_addr, uint32_t page_size) {
++        base = base_addr;
++        aligned = align_power_of_2(page_size, interleaved_addr_gen::get_allocator_alignment<DRAM>());
++        seed(0);
++    }
++    void seed(uint32_t p) {
++        const uint32_t q = interleaved_addr_gen::get_bank_offset_index<DRAM>(p);
++        page = p;
++        bank = p - q * NB;
++        row = base + q * aligned;
++    }
++    FORCE_INLINE void seek(uint32_t p) {
++        const uint32_t d = p - page;
++        if (d < NB) {
++            page = p;
++            bank += d;
++            if (bank >= NB) {
++                bank -= NB;
++                row += aligned;
++            }
++        } else {
++            seed(p);
++        }
++    }
++    // Local (in-bank) address and packed NoC xy of the current page.
++    FORCE_INLINE uint32_t local(uint32_t offset = 0) const {
++        return row + offset + interleaved_addr_gen::get_bank_offset<DRAM>(bank);
++    }
++    FORCE_INLINE uint32_t xy(uint8_t noc = noc_index) const {
++        return DRAM ? dram_bank_to_noc_xy[noc][bank] : l1_bank_to_noc_xy[noc][bank];
++    }
++    FORCE_INLINE uint64_t noc_addr(uint32_t offset = 0, uint8_t noc = noc_index) const {
++        return noc_address_backend::packed_worker_address(xy(noc), local(offset));
++    }
++};
++
++// Raw one-packet issue (RAW): NOC_AT_LEN_BE (and for writes NOC_CTRL) programmed once per batch by
++// *_set_len, then 4 register writes per transfer. Dedicated-NoC mode only (the op's mode).
++FORCE_INLINE void raw_read_set_len(uint32_t len) {
++    while (!noc_cmd_buf_ready(noc_index, read_cmd_buf));
++    NOC_CMD_BUF_WRITE_REG(noc_index, read_cmd_buf, NOC_AT_LEN_BE, len);
++}
++FORCE_INLINE void raw_read(uint32_t xy, uint32_t src_local, uint32_t dst_l1) {
++    while (!noc_cmd_buf_ready(noc_index, read_cmd_buf));
++    NOC_CMD_BUF_WRITE_REG(noc_index, read_cmd_buf, NOC_RET_ADDR_LO, dst_l1);
++    NOC_CMD_BUF_WRITE_REG(noc_index, read_cmd_buf, NOC_TARG_ADDR_LO, src_local);
++    NOC_CMD_BUF_WRITE_REG(noc_index, read_cmd_buf, NOC_TARG_ADDR_COORDINATE, xy & NOC_COORDINATE_MASK);
++    NOC_CMD_BUF_WRITE_REG(noc_index, read_cmd_buf, NOC_CMD_CTRL, NOC_CTRL_SEND_REQ);
++    noc_reads_num_issued[noc_index] += 1;
++}
++FORCE_INLINE void raw_write_set_len(uint32_t len) {
++    while (!noc_cmd_buf_ready(noc_index, write_cmd_buf));
++    NOC_CMD_BUF_WRITE_REG(
++        noc_index,
++        write_cmd_buf,
++        NOC_CTRL,
++        NOC_CMD_CPY | NOC_CMD_WR | NOC_CMD_VC_STATIC | NOC_CMD_STATIC_VC(NOC_UNICAST_WRITE_VC) | NOC_CMD_RESP_MARKED);
++    NOC_CMD_BUF_WRITE_REG(noc_index, write_cmd_buf, NOC_AT_LEN_BE, len);
++}
++FORCE_INLINE void raw_write(uint32_t src_l1, uint32_t xy, uint32_t dst_local) {
++    while (!noc_cmd_buf_ready(noc_index, write_cmd_buf));
++    NOC_CMD_BUF_WRITE_REG(noc_index, write_cmd_buf, NOC_TARG_ADDR_LO, src_l1);
++    NOC_CMD_BUF_WRITE_REG(noc_index, write_cmd_buf, NOC_RET_ADDR_LO, dst_local);
++    NOC_CMD_BUF_WRITE_REG(noc_index, write_cmd_buf, NOC_RET_ADDR_COORDINATE, xy & NOC_COORDINATE_MASK);
++    NOC_CMD_BUF_WRITE_REG(noc_index, write_cmd_buf, NOC_CMD_CTRL, NOC_CTRL_SEND_REQ);
++    noc_nonposted_writes_num_issued[noc_index] += 1;
++    noc_nonposted_writes_acked[noc_index] += 1;
++}
++
+ }  // namespace g6_slice
+diff -u kernels/g6_slice_writer.cpp perf_experiments/l1_addr/exp/kernels/g6_slice_writer.cpp
+--- kernels/g6_slice_writer.cpp	2026-11-28 21:52:48.581806223 +0100
++++ perf_experiments/l1_addr/exp/kernels/g6_slice_writer.cpp	2026-11-28 23:02:52.739226324 +0100
+@@ -95,6 +95,12 @@
+     }
+
+     const auto out = TensorAccessor(out_args, out_addr, out_page_bytes);
++    constexpr bool L1A_WHOLE_PAGE =
++        !(ROW_RUNS || LEFT_HALF_LAST_COL || SHARDED || STICKS || COALESCE || STAGGER) && !out_args.is_sharded;
++    [[maybe_unused]] g6_slice::BankCursor<out_args.is_dram> ocur;
++    if constexpr (L1A_WHOLE_PAGE) {
++        ocur.init(out_addr, out_page_bytes);
++    }
+     // stick_copy: where the reader left each stick's selection inside its slot (write-aligned).
+     [[maybe_unused]] const uint32_t stick_land =
+         STICKS ? g6_slice::stick_write_land(stick_byte_offset, get_read_ptr(cb_slice_pages)) : 0;
+@@ -171,6 +177,42 @@
+                 noc_async_write(run_l1, out.get_noc_addr(run_page), run_pages * page_bytes);
+             }
+         } else {
++#if defined(L1A_PRECOMP)
++            if constexpr (!(ROW_RUNS || LEFT_HALF_LAST_COL || SHARDED || STICKS)) {
++                uint64_t addrs[block_pages];
++                {
++                    G6_ZONE("G6_ADDR");
++                    for (uint32_t p = p0; p < p1; ++p) {
++                        addrs[p - p0] = out.get_noc_addr(q.out_page);
++                        q.advance();
++                    }
++                }
++                {
++                    G6_ZONE("G6_ISSUE_ONLY");
++                    for (uint32_t p = p0; p < p1; ++p) {
++                        noc_async_write<page_bytes>(block_l1 + p * page_bytes, addrs[p - p0], page_bytes);
++                    }
++                }
++                return;
++            }
++#endif
++#if defined(L1A_INCR) || defined(L1A_RAW)
++            if constexpr (L1A_WHOLE_PAGE) {
++#if defined(L1A_RAW)
++                g6_slice::raw_write_set_len(page_bytes);
++#endif
++                for (uint32_t p = p0; p < p1; ++p) {
++                    ocur.seek(q.out_page);
++#if defined(L1A_RAW)
++                    g6_slice::raw_write(block_l1 + p * page_bytes, ocur.xy(), ocur.local());
++#else
++                    noc_async_write<page_bytes>(block_l1 + p * page_bytes, ocur.noc_addr(), page_bytes);
++#endif
++                    q.advance();
++                }
++                return;
++            }
++#endif
+             for (uint32_t p = p0; p < p1; ++p) {
+                 store_page(q, block_l1 + p * page_bytes);
+                 q.advance();

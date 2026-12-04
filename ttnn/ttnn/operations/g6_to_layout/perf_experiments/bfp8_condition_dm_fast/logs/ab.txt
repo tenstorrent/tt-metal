@@ -1,0 +1,25 @@
+base q3 defs=- op=5353 stock=2292 op/stock=2.336 | op BR=5353 NC=4966 T0=5019 T2=5063 ok=2 plugin_lines=1
+copy q3 defs=- op=5383 stock=2296 op/stock=2.345 | op BR=5379 NC=4999 T0=5056 T2=5096 ok=2 plugin_lines=1
+flat q3 defs=BFP8DM_FLAT op=4179 stock=2297 op/stock=1.819 | op BR=4172 NC=3793 T0=3858 T2=3889 ok=2 plugin_lines=1
+flat_dc q3 defs=BFP8DM_FLAT,BFP8DM_DCACHE op=4107 stock=2292 op/stock=1.792 | op BR=4101 NC=3720 T0=3781 T2=3814 ok=2 plugin_lines=1
+split q3 defs=BFP8DM_SPLIT op=3787 stock=2299 op/stock=1.647 | op BR=3775 NC=3347 T0=3421 T2=3461 ok=2 plugin_lines=1
+split_flat_dc q3 defs=BFP8DM_FLAT,BFP8DM_DCACHE,BFP8DM_SPLIT op=3208 stock=2295 op/stock=1.398 | op BR=3201 NC=2775 T0=2850 T2=2878 ok=2 plugin_lines=1
+helpers2 q3 defs=BFP8DM_FLAT,BFP8DM_DCACHE op=2089 stock=2296 op/stock=0.910 | op BR=2089 NC=1841 T0=1762 T2=1796 ok=2 plugin_lines=1
+helpers4 q3 defs=BFP8DM_FLAT,BFP8DM_DCACHE op=2221 stock=2296 op/stock=0.967 | op BR=2221 NC=2022 T0=1876 T2=1893 ok=2 plugin_lines=1
+helpers8 q3 defs=BFP8DM_FLAT,BFP8DM_DCACHE op=2496 stock=2290 op/stock=1.090 | op BR=2486 NC=2199 T0=2164 T2=2204 ok=2 plugin_lines=1
+zones_helpers2 q3 defs=BFP8DM_FLAT,BFP8DM_DCACHE op=2416 stock=NA | op BR=2409 NC=2107 T0=2052 T2=2092 ok=1 plugin_lines=1
+flags2 q3 defs=BFP8DM_FLAT,BFP8DM_DCACHE,BFP8DM_PART_FLAGS op=2021 stock=2296 op/stock=0.880 | op BR=2015 NC=1619 T0=1674 T2=1710 ok=2 plugin_lines=1
+flags4 q3 defs=BFP8DM_FLAT,BFP8DM_DCACHE,BFP8DM_PART_FLAGS op=2126 stock=2295 op/stock=0.926 | op BR=2125 NC=1787 T0=1771 T2=1819 ok=2 plugin_lines=1
+helpers2_reord q3 defs=BFP8DM_FLAT,BFP8DM_DCACHE op=2109 stock=2295 op/stock=0.919 | op BR=2109 NC=1873 T0=1801 T2=1843 ok=2 plugin_lines=1
+zones_flags2 q3 defs=BFP8DM_FLAT,BFP8DM_DCACHE,BFP8DM_PART_FLAGS op=2364 stock=NA | op BR=2363 NC=1906 T0=1965 T2=2002 ok=1 plugin_lines=1
+place_copy q3 defs=- op=5101 stock=2289 op/stock=2.228 | op BR=5100 NC=4700 T0=4753 T2=4794 ok=2 plugin_lines=1
+place_flags2 q3 defs=BFP8DM_FLAT,BFP8DM_DCACHE,BFP8DM_PART_FLAGS op=1779 stock=2294 op/stock=0.776 | op BR=1775 NC=1595 T0=1460 T2=1502 ok=2 plugin_lines=1
+place_split q3 defs=BFP8DM_FLAT,BFP8DM_DCACHE,BFP8DM_SPLIT op=2890 stock=2295 op/stock=1.259 | op BR=2887 NC=2486 T0=2531 T2=2570 ok=2 plugin_lines=1
+base c16 defs=- op=1373 stock=10351 op/stock=0.133 | op BR=1368 NC=959 T0=1019 T2=1061 ok=2 plugin_lines=1
+place_flags2 c16 defs=BFP8DM_FLAT,BFP8DM_DCACHE,BFP8DM_PART_FLAGS op=1044 stock=10350 op/stock=0.101 | op BR=1044 NC=648 T0=699 T2=741 ok=2 plugin_lines=1
+auto q3 defs=BFP8DM_FLAT,BFP8DM_DCACHE,BFP8DM_PART_FLAGS op=1782 stock=2288 op/stock=0.779 | op BR=1775 NC=1597 T0=1461 T2=1504 ok=2 plugin_lines=1
+auto c16 defs=BFP8DM_FLAT,BFP8DM_DCACHE,BFP8DM_PART_FLAGS op=1060 stock=10351 op/stock=0.102 | op BR=1052 NC=664 T0=714 T2=756 ok=2 plugin_lines=1
+auto c1989 defs=BFP8DM_FLAT,BFP8DM_DCACHE,BFP8DM_PART_FLAGS op=6283 stock=27396 op/stock=0.229 | op BR=6277 NC=1294 T0=1466 T2=1681 ok=2 plugin_lines=1
+base c1989 defs=- op=6253 stock=27359 op/stock=0.229 | op BR=6252 NC=1299 T0=1462 T2=1679 ok=2 plugin_lines=1
+place_copy c16 defs=- op=1064 stock=10348 op/stock=0.103 | op BR=1061 NC=673 T0=719 T2=756 ok=2 plugin_lines=1
+auto_noflags q3 defs=BFP8DM_FLAT,BFP8DM_DCACHE op=1926 stock=2296 op/stock=0.839 | op BR=1919 NC=1896 T0=1588 T2=1613 ok=2 plugin_lines=1

@@ -1,0 +1,4 @@
+c29s op=10131 stock=3532 op/stock=2.8683 stock/op=0.3486 | op BR=10124 NC=9647 T0=7590 T2=7923 | stock BR=3531 NC=1323 T0=1609 T2=2126 ok=1
+q3 op=5350 stock=2293 op/stock=2.3332 stock/op=0.4286 | op BR=5342 NC=4967 T0=5013 T2=5056 | stock BR=2270 NC=1098 T0=1185 T2=1406 ok=2
+c29 op=2890 stock=3521 op/stock=0.8208 stock/op=1.2183 | op BR=2883 NC=1866 T0=1809 T2=2142 | stock BR=3519 NC=1315 T0=1590 T2=2127 ok=2
+c16 op=1354 stock=10350 op/stock=0.1308 stock/op=7.6440 | op BR=1345 NC=949 T0=1002 T2=1041 | stock BR=10293 NC=9176 T0=9236 T2=9430 ok=2

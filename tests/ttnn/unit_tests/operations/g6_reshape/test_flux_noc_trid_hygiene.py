@@ -18,7 +18,20 @@ import ttnn
 
 from .noc_trid_probe import dirty_trid_counters
 
-FORMS = json.loads((Path(__file__).parent / "flux_g6_call_forms.json").read_text())
+
+def g6_available(op):
+    """True iff ttnn.operations.g6_<op> exists in this tree and exports g6_<op>. The FLUX form list spans every g6 op
+    of the model; this tree carries only some of them (a sibling op's directory may hold only its logs, i.e. an empty
+    namespace package). A form whose op is absent cannot be exercised here -- it is that op's own suite's job."""
+    try:
+        return hasattr(importlib.import_module("ttnn.operations.g6_" + op), "g6_" + op)
+    except ImportError:
+        return False
+
+
+FORMS = [
+    e for e in json.loads((Path(__file__).parent / "flux_g6_call_forms.json").read_text()) if g6_available(e["op"])
+]
 
 _DTYPES = {
     "DataType.BFLOAT16": (ttnn.bfloat16, torch.bfloat16),

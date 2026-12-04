@@ -1,0 +1,36 @@
+RC_CHECK F322 op exact=True mismatches=0
+RC_CHECK_LAST F322 op exact=True
+RC_CHECK F322 rw:h:int exact=True mismatches=0
+RC_CHECK_LAST F322 rw:h:int exact=True
+RC_CHECK F317 op exact=True mismatches=0
+RC_CHECK_LAST F317 op exact=True
+RC_CHECK F317 rw:h:int exact=True mismatches=0
+RC_CHECK_LAST F317 rw:h:int exact=True
+F322     op                 1198956  cores=110  B=1198952 N=1195041 T0=1195139 T1=1195746 T2=1198056
+F322     rw:h:int           1232719  cores=110  B=1232719 N=1228637 T0=- T1=- T2=-
+F317     op                  313335  cores=110  B=313328 N=304716 T0=304787 T1=305439 T2=312424
+F317     rw:h:int            317833  cores=110  B=317833 N=313895 T0=- T1=- T2=-
+RC_CHECK F322 rw:h:int exact=True mismatches=0
+RC_CHECK_LAST F322 rw:h:int exact=True
+RC_CHECK F317 rw:h:int exact=True mismatches=0
+RC_CHECK_LAST F317 rw:h:int exact=True
+F322     rw:h:int           1281270  cores=110  B=1281269 N=1276730 T0=- T1=- T2=-
+F317     rw:h:int            312259  cores=110  B=312251 N=307801 T0=- T1=- T2=-
+RC_CHECK F322 op exact=True mismatches=0
+RC_CHECK_LAST F322 op exact=True
+RC_CHECK F322 rw:h:int exact=True mismatches=0
+RC_CHECK_LAST F322 rw:h:int exact=True
+RC_CHECK F317 op exact=True mismatches=0
+RC_CHECK_LAST F317 op exact=True
+RC_CHECK F317 rw:h:int exact=True mismatches=0
+RC_CHECK_LAST F317 rw:h:int exact=True
+F322     op                 1205293  cores=None  B=1205291 N=1201368 T0=1201473 T1=1202074 T2=1204394
+F322     rw:h:int           1233686  cores=None  B=1233686 N=1229590 T0=- T1=- T2=-
+F317     op                  313648  cores=None  B=313647 N=304462 T0=304579 T1=305176 T2=312784
+F317     rw:h:int            318521  cores=None  B=318521 N=314585 T0=- T1=- T2=-
+RC_CHECK F322 rw:h:int exact=True mismatches=0
+RC_CHECK_LAST F322 rw:h:int exact=True
+RC_CHECK F317 rw:h:int exact=True mismatches=0
+RC_CHECK_LAST F317 rw:h:int exact=True
+F322     rw:h:int           1277908  cores=110  B=1277908 N=1273342 T0=- T1=- T2=-
+F317     rw:h:int            312233  cores=110  B=312227 N=307893 T0=- T1=- T2=-

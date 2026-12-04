@@ -1,0 +1,80 @@
+v0 q2075 new knobs= OK=0
+v0 q2075 new knobs= OK=1 launches=11 median=45644.0 min=44743 max=46110
+a q2075 new knobs=MOVERS_PER_OWNER=2 OK=1 launches=11 median=41582.0 min=40856 max=42044
+e q2075 new knobs=MOVERS_PER_OWNER=2,PULL_WINDOW_CHUNK=1,PULL_WINDOW_TRIDS=2 OK=1 launches=11 median=38773.0 min=38516 max=38992
+e q2075 new knobs=MOVERS_PER_OWNER=2,PULL_WINDOW_CHUNK=1,PULL_WINDOW_TRIDS=4 OK=1 launches=11 median=38562.0 min=38401 max=38871
+e q2075 new knobs=MOVERS_PER_OWNER=2,PULL_WINDOW_CHUNK=1,PULL_WINDOW_TRIDS=8 OK=1 launches=11 median=38873.0 min=38657 max=39141
+d q2075 new knobs=MOVERS_PER_OWNER=2,PULL_WINDOW_CHUNK=1,PULL_WINDOW_TRIDS=4,PULL_SPLIT=share,SPLIT_SHARE_FN=const,SPLIT_SHARE_A=154 OK=1 launches=11 median=37228.0 min=37089 max=37620
+d q2075 new knobs=MOVERS_PER_OWNER=2,PULL_WINDOW_CHUNK=1,PULL_WINDOW_TRIDS=4,PULL_SPLIT=share,SPLIT_SHARE_FN=const,SPLIT_SHARE_A=172 OK=1 launches=11 median=38175.0 min=37989 max=38327
+d q2075 new knobs=MOVERS_PER_OWNER=2,PULL_WINDOW_CHUNK=1,PULL_WINDOW_TRIDS=4,PULL_SPLIT=share,SPLIT_SHARE_FN=rows,SPLIT_SHARE_A=140,SPLIT_SHARE_B=166 OK=1 launches=11 median=37283.0 min=37081 max=37797
+d q2075 new knobs=MOVERS_PER_OWNER=2,PULL_WINDOW_CHUNK=1,PULL_WINDOW_TRIDS=4,PULL_SPLIT=share,SPLIT_SHARE_FN=const,SPLIT_SHARE_A=145 OK=1 launches=11 median=36848.0 min=36774 max=37342
+d q2075 new knobs=MOVERS_PER_OWNER=2,PULL_WINDOW_CHUNK=1,PULL_WINDOW_TRIDS=4,PULL_SPLIT=share,SPLIT_SHARE_FN=const,SPLIT_SHARE_A=128 OK=1 launches=11 median=36815.0 min=36488 max=37136
+e1 q2075 new knobs=MOVERS_PER_OWNER=1,PULL_WINDOW_CHUNK=1,PULL_WINDOW_TRIDS=4 OK=1 launches=11 median=43175.0 min=42948 max=43386
+e1 q2075 new knobs=MOVERS_PER_OWNER=1,PULL_WINDOW_CHUNK=1,PULL_WINDOW_TRIDS=8 OK=1 launches=11 median=43156.0 min=43056 max=43361
+d q2075 new knobs=MOVERS_PER_OWNER=2,PULL_SPLIT=share,SPLIT_SHARE_FN=const,SPLIT_SHARE_A=128 OK=1 launches=11 median=37341.0 min=37042 max=37955
+c q2075 new knobs=MOVERS_PER_OWNER=2,PULL_SPLIT=share,SPLIT_SHARE_FN=const,SPLIT_SHARE_A=128,PULL_WINDOW_CHUNK=1,PULL_WINDOW_TRIDS=4,BANK_LOOKUP=table OK=1 launches=11 median=36706.0 min=36476 max=36996
+c q2075 new knobs=MOVERS_PER_OWNER=2,PULL_SPLIT=share,SPLIT_SHARE_FN=const,SPLIT_SHARE_A=128,PULL_WINDOW_CHUNK=1,PULL_WINDOW_TRIDS=4,BANK_LOOKUP=hint OK=1 launches=11 median=36609.0 min=36407 max=36925
+abl q2075 new knobs=BANK_LOOKUP=accessor,ABLATE_DEFINES=G6_ABLATE_WALK OK=0 launches=11 median=1108.0 min=1099 max=1114
+abl q2075 new knobs=BANK_LOOKUP=table,ABLATE_DEFINES=G6_ABLATE_WALK OK=0 launches=11 median=752.0 min=744 max=760
+abl q2075 new knobs=BANK_LOOKUP=hint,ABLATE_DEFINES=G6_ABLATE_WALK OK=0 launches=11 median=514.0 min=504 max=527
+base q2078 new knobs= OK=1 launches=11 median=53710.0 min=53419 max=54350
+a q2078 new knobs=MOVERS_PER_OWNER=2 OK=1 launches=11 median=48833.0 min=48298 max=49253
+rec_w0 q2078 new knobs=MOVERS_PER_OWNER=2,PULL_SPLIT=share,BANK_LOOKUP=hint OK=1 launches=11 median=44376.0 min=43956 max=44787
+rec_w4 q2078 new knobs=MOVERS_PER_OWNER=2,PULL_SPLIT=share,BANK_LOOKUP=hint,PULL_WINDOW_CHUNK=1,PULL_WINDOW_TRIDS=4 OK=1 launches=11 median=42724.0 min=42564 max=43124
+b_table q2075 new knobs=BANK_LOOKUP=table OK=1 launches=11 median=45660.0 min=45452 max=45924
+b_hint q2075 new knobs=BANK_LOOKUP=hint OK=1 launches=11 median=45573.0 min=45246 max=46057
+c_alt_hint q2075 new knobs=MOVERS_PER_OWNER=2,BANK_LOOKUP=hint OK=1 launches=11 median=41830.0 min=41299 max=42176
+b_table q2078 new knobs=BANK_LOOKUP=table OK=1 launches=11 median=53836.0 min=53448 max=54144
+b_hint q2078 new knobs=BANK_LOOKUP=hint OK=1 launches=11 median=53929.0 min=53210 max=54356
+c_alt_hint q2078 new knobs=MOVERS_PER_OWNER=2,BANK_LOOKUP=hint OK=1 launches=11 median=49340.0 min=49017 max=50116
+sw_stock q2089 stock knobs= OK=1 launches=11 median=1578.0 min=1537 max=1604
+sw_base q2089 new knobs= OK=1 launches=11 median=1397.0 min=1380 max=1416
+sw_rec q2089 new knobs=MOVERS_PER_OWNER=2,PULL_SPLIT=share,BANK_LOOKUP=hint,PULL_WINDOW_CHUNK=1,PULL_WINDOW_TRIDS=4 OK=1 launches=11 median=1177.0 min=1148 max=1257
+sw_rec q2107 new knobs=MOVERS_PER_OWNER=2,PULL_SPLIT=share,BANK_LOOKUP=hint,PULL_WINDOW_CHUNK=1,PULL_WINDOW_TRIDS=4 OK=1 launches=11 median=1361.0 min=1320 max=1402
+sw_base q2107 new knobs= OK=1 launches=11 median=1497.0 min=1490 max=1506
+sw_stock q2107 stock knobs= OK=1 launches=11 median=2097.0 min=2070 max=2136
+sw_stock q2148 stock knobs= OK=1 launches=11 median=2036.0 min=2010 max=2059
+sw_base q2148 new knobs= OK=1 launches=11 median=1676.0 min=1670 max=1716
+sw_rec q2148 new knobs=MOVERS_PER_OWNER=2,PULL_SPLIT=share,BANK_LOOKUP=hint,PULL_WINDOW_CHUNK=1,PULL_WINDOW_TRIDS=4 OK=1 launches=11 median=1563.0 min=1549 max=1763
+sw_rec q2176 new knobs=MOVERS_PER_OWNER=2,PULL_SPLIT=share,BANK_LOOKUP=hint,PULL_WINDOW_CHUNK=1,PULL_WINDOW_TRIDS=4 OK=1 launches=11 median=1556.0 min=1524 max=1588
+sw_base q2176 new knobs= OK=1 launches=11 median=1680.0 min=1664 max=1724
+sw_stock q2176 stock knobs= OK=1 launches=11 median=2037.0 min=2010 max=2099
+sw_stock q2087 stock knobs= OK=1 launches=11 median=2510.0 min=2454 max=2537
+sw_base q2087 new knobs= OK=1 launches=11 median=1986.0 min=1957 max=2038
+sw_rec q2087 new knobs=MOVERS_PER_OWNER=2,PULL_SPLIT=share,BANK_LOOKUP=hint,PULL_WINDOW_CHUNK=1,PULL_WINDOW_TRIDS=4 OK=1 launches=11 median=1859.0 min=1849 max=1958
+sw_stock q2085 stock knobs= OK=1 launches=11 median=3241.0 min=3172 max=3316
+sw_base q2085 new knobs= OK=1 launches=11 median=2541.0 min=2513 max=2671
+sw_rec q2085 new knobs=MOVERS_PER_OWNER=2,PULL_SPLIT=share,BANK_LOOKUP=hint,PULL_WINDOW_CHUNK=1,PULL_WINDOW_TRIDS=4 OK=1 launches=11 median=2340.0 min=2292 max=2554
+sw_stock q2083 stock knobs= OK=1 launches=11 median=6657.0 min=6527 max=6701
+sw_base q2083 new knobs= OK=1 launches=11 median=5980.0 min=5900 max=6110
+sw_rec q2083 new knobs=MOVERS_PER_OWNER=2,PULL_SPLIT=share,BANK_LOOKUP=hint,PULL_WINDOW_CHUNK=1,PULL_WINDOW_TRIDS=4 OK=1 launches=11 median=5241.0 min=5167 max=5359
+sw_rec q2077 new knobs=MOVERS_PER_OWNER=2,PULL_SPLIT=share,BANK_LOOKUP=hint,PULL_WINDOW_CHUNK=1,PULL_WINDOW_TRIDS=4 OK=1 launches=11 median=13556.0 min=13494 max=13724
+sw_base q2077 new knobs= OK=1 launches=11 median=15742.0 min=15636 max=16141
+sw_stock q2077 stock knobs= OK=1 launches=11 median=16564.0 min=16353 max=16916
+sw_stock q2138 stock knobs= OK=1 launches=11 median=23024.0 min=22750 max=23307
+sw_base q2138 new knobs= OK=1 launches=11 median=22374.0 min=22034 max=22809
+sw_rec q2138 new knobs=MOVERS_PER_OWNER=2,PULL_SPLIT=share,BANK_LOOKUP=hint,PULL_WINDOW_CHUNK=1,PULL_WINDOW_TRIDS=4 OK=1 launches=11 median=18743.0 min=18523 max=18874
+sw_rec p9 new knobs=MOVERS_PER_OWNER=2,PULL_SPLIT=share,BANK_LOOKUP=hint,PULL_WINDOW_CHUNK=1,PULL_WINDOW_TRIDS=4 OK=1 launches=11 median=9739.0 min=9623 max=10043
+sw_base p9 new knobs= OK=1 launches=11 median=11953.0 min=11733 max=12033
+sw_stock p9 stock knobs= OK=1 launches=11 median=17026.0 min=16963 max=17312
+sw_stock p34 stock knobs= OK=1 launches=11 median=33053.0 min=32759 max=33456
+sw_base p34 new knobs= OK=1 launches=11 median=24081.0 min=23757 max=24531
+sw_rec p34 new knobs=MOVERS_PER_OWNER=2,PULL_SPLIT=share,BANK_LOOKUP=hint,PULL_WINDOW_CHUNK=1,PULL_WINDOW_TRIDS=4 OK=1 launches=11 median=19186.0 min=19083 max=19430
+sw_stock q2075 stock knobs= OK=1 launches=11 median=44959.0 min=44500 max=46438
+sw_stock q2078 stock knobs= OK=1 launches=11 median=53648.0 min=53254 max=54270
+b_table q2089 new knobs=BANK_LOOKUP=table OK=1 launches=11 median=1155.0 min=1150 max=1178
+b_hint q2089 new knobs=BANK_LOOKUP=hint OK=1
+b_table q2085 new knobs=BANK_LOOKUP=table OK=1 launches=11 median=2566.0 min=2473 max=2662
+b_hint q2085 new knobs=BANK_LOOKUP=hint OK=1 launches=11 median=2529.0 min=2478 max=2732
+trust q2089 new knobs=BANK_LOOKUP=hint_trusted OK=1 launches=11 median=1090.0 min=1063 max=1128
+trust q2075 new knobs=BANK_LOOKUP=hint_trusted OK=1 launches=11 median=45330 min=45800 max=61588
+b_hint_r2 q2089 new knobs=BANK_LOOKUP=hint OK=1 launches=11 median=1128.0 min=1090 max=1143
+sw_rec_r2 q2089 new knobs=MOVERS_PER_OWNER=2,PULL_SPLIT=share,BANK_LOOKUP=hint,PULL_WINDOW_CHUNK=1,PULL_WINDOW_TRIDS=4 OK=1 launches=11 median=1170.0 min=1144 max=1210
+sw_rec_r3 q2089 new knobs=MOVERS_PER_OWNER=2,PULL_SPLIT=share,BANK_LOOKUP=hint,PULL_WINDOW_CHUNK=1,PULL_WINDOW_TRIDS=4 OK=1
+b_hint_r3 q2089 new knobs=BANK_LOOKUP=hint OK=1 launches=11 median=1118.0 min=1092 max=1168
+b_hint q2107 new knobs=BANK_LOOKUP=hint OK=1
+# recovered from the copied profile_log_device.csv (percore.py median kernel duration; tracy post-processing failed or wrote a device-only report)
+b_hint q2089 new knobs=BANK_LOOKUP=hint OK=1 median=1122 (device log)
+sw_rec_r3 q2089 new knobs=REC OK=1 median=1179 (device log)
+b_hint q2107 new knobs=BANK_LOOKUP=hint OK=1 median=1339 (device log)
+trust q2075 new knobs=BANK_LOOKUP=hint_trusted OK=1 median=45621 (device-only ops report)

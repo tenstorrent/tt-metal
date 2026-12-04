@@ -1,0 +1,39 @@
+# /localdev/pmilojevic/campaign/bh-lb-18/slots/chip2/generated/profiler/reports/2026_11_28_20_52_54/profile_log_device.csv
+# ARCH blackhole  CHIP_FREQ 1350 MHz (1 cycle = 0.7407 ns)  programs: 1 of 36
+== program 34: run_id=35840 (op 35, device 0)
+   cores used: 110   lanes: 550 (BRISC 110, NCRISC 110, TRISC_0 110, TRISC_1 110, TRISC_2 110)
+   kernel span, first start to last end over all cores: 14,263 cyc (10,565 ns)
+   firmware span (DEVICE FW DURATION): 69,782 cyc (51,690 ns); first FW start to first kernel start: 55,376 cyc (41,019 ns)
+   per-core kernel span: min 6,613  median 10,390  max 14,165 cyc (4,899 / 7,696 / 10,493 ns)   balance max/median = 1.36
+   cores above 1.2 x median: 14   cores below 0.8 x median: 7   (of 110)
+   kernel start spread (launch stagger): 722 cyc (535 ns) over all lanes = 5.1% of the kernel span, 607 cyc (450 ns) over cores (first start per core); end spread over cores 7,592 cyc (5,624 ns)
+   timer bases: 1
+   marker rows per lane: max 19 of 254; lanes at the cap: 0
+   RISC     lanes   kernel min       median          max cyc    median ns max/median  span over cores cyc
+   BRISC      110        6,613       10,388       14,139            7,695       1.36           14,259
+   NCRISC     110        5,928        9,370       13,507            6,940       1.44           13,593
+   TRISC_0    110        1,085        1,205       10,403              893       8.63           10,827
+   TRISC_1    110        1,076        1,204       10,424              891       8.66           10,820
+   TRISC_2    110        1,458        1,576       10,814            1,168       6.86           11,222
+   RISC     zone                     kind    lanes    exec exec/lane   mean cyc   mean ns   max cyc lane total min     median        max
+   BRISC    final_write_barrier      zone      110     110         1      154.5     114.4       177             39        176        177
+   BRISC    g6_staged_writer         zone      110     110         1   10,387.7   7,694.6    14,065          6,548     10,314     14,065
+   BRISC    row_block_writes_flushed sum       110     110         1       28.8      21.3        51             21         21         51
+   BRISC    store_block              zone      110     146       1-2    6,466.1   4,789.7    12,126          4,877      8,592     12,274
+   BRISC    wait_row_block           zone      110     146       1-2    1,000.0     740.8     1,336          1,036      1,230      1,905
+   NCRISC   g6_tile_reader           zone      110     110         1    9,407.8   6,968.7    13,446          5,863      9,313     13,446
+   NCRISC   load_block               zone      110     146       1-2      578.9     428.8       736            552        662      1,158
+   NCRISC   mark_block_nans          zone      110     146       1-2    6,224.5   4,610.8    11,293          4,904      8,238     11,874
+   NCRISC   reserve_tile_window      zone      110     146       1-2       57.9      42.9        76             53         60        124
+   NCRISC   tile_window_read_barrier sum       110     110         1      476.1     352.6       797            298        401        797
+   TRISC_0  CB-COMPUTE-WAIT-FRONT    sum       110     110         1    2,115.1   1,566.7     9,569            468        584      9,569
+   TRISC_0  g6_untilize_compute      zone      110     110         1    2,503.3   1,854.3    10,109            777        896     10,109
+   TRISC_0  untilize_block           zone      110     146       1-2    1,781.0   1,319.2     9,224            663        778      9,923
+   TRISC_0  untilize_init            zone      110     110         1      189.1     140.1       213            167        190        213
+   TRISC_1  g6_untilize_compute      zone      110     110         1    2,601.5   1,927.0    10,214            864        996     10,214
+   TRISC_1  untilize_block           zone      110     146       1-2    1,873.7   1,387.9     9,243            759        896     10,064
+   TRISC_1  untilize_init            zone      110     110         1       98.8      73.2       125             91         98        125
+   TRISC_2  CB-COMPUTE-RESERVE-BACK  sum       110     110         1       33.0      24.5        62             18         26         62
+   TRISC_2  g6_untilize_compute      zone      110     110         1    2,924.7   2,166.4    10,549          1,190      1,318     10,549
+   TRISC_2  untilize_block           zone      110     146       1-2    1,911.0   1,415.5     9,224            824        950     10,113
+   TRISC_2  untilize_init            zone      110     110         1      160.1     118.6       176            151        159        176

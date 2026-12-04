@@ -1,0 +1,1 @@
+none L_W16 ok=1 BENCH_MEDIAN rows=12 ops=['GenericOpDeviceOperation'] launch1_ns=19926 median_after_first_ns=19994

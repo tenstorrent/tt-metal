@@ -565,3 +565,95 @@ The two-kernel noc_mix group is host-only (kernel NoC config) and uses no new ra
 - Golden test progress: g6_slice 1348/1348 passed + 1 xfail (strided, not in SUPPORTED); g6_to_memory_config 205/205 — full suites, no hang
 - Issues encountered: device-time model runs (Qwen, FLUX, PDL) still not run in this session (see Refinement 6 Outcome).
 - Tests added: none (unit dirs g6_slice + g6_to_memory_config: 456/456)
+
+## Launch cost in a replayed trace (2026-12-03)
+- Finding: the Qwen3.8-27B demo replays its prefill and decode as traces; with the 22 g6 ops in place its decode ran 4.4 % slower on the host
+  clock (364 against 380 tokens/s) although the device kernel time of the replaced calls fell. tt-metal writes the launch data once per core
+  range of a program, about 0.8 us per range, at every launch, and a short program waits for it (DEVICE KERNEL DURATION does not see it).
+- Cause here: the noc_mix (Perf 2 / 3) puts every third core in a second kernel group: 74 + 36 cores, 76 single-core ranges. A [16,12,128,128] float32
+  slice costs 66 us per call in a trace against 5.7 us for ttnn.slice (host-clock probe, 16 calls per trace, replayed); 492 of 1,139 production forms
+  were slower than ttnn's by more than 10 %, 25.5 ms of excess for one call of each.
+- Change: `NOC_MIX_MIN_BYTES` = 16 MiB (about 100 us of kernel time on the full grid; the knob is in the cache key): a program whose output is smaller
+  runs one kernel group on the default NoCs. 99 % of the production cases are smaller. `NOC_MIX_PATTERN` ("diag", the Perf 3 diagonal; "rows" or
+  "cols") selects the swapped cores of the programs that keep the mix; "rows" (7 ranges) measured 78 cases behind stock, so "diag" stays.
+- Replayed trace, 90 forms (30 of the slower and the rest): ttnn 465 us, before 3,996 us, now 449 us (the mix off). Qwen demo decode: 364 tokens/s before,
+  381.7 now (stock 380.1).
+- Device time (A/B against stock, 1,310 production scenarios, same session): 1,271 faster, 39 slower (before: 1,306 and 4). The worst is 0.949x (Q1968
+  3.31 -> 3.49 us), the median of the 39 is 0.976x, together they cost 8.8 us. They are the cases the mix made faster than stock by a few percent
+  (one core in three on the other NoCs adds capacity to the DRAM write stream); the cost of the launch is 60 us per call in a trace. 4 MiB and
+  64 MiB as the threshold: 38 and 37 slower. Accepted by the owner: every case faster than stock is given up for 39 short cases (2.9 %).
+- New test: test_g6_slice_launch_cost.py (three Qwen slices within 1.5x + 8 us of ttnn's).
+
+## ttnn call signature and native fallback (2026-12-03)
+- **Date**: 2026-12-03
+- **What was done**: `g6_slice` now takes every call form ttnn.slice takes (same positional and keyword arguments). The generated entry point is kept as `_g6_slice_strict`; the public `g6_slice` wraps it.
+  - A call the op cannot take (refused before any program is built: dtype, layout, rank, placement or an argument this op does not have) runs ttnn's own `slice` and returns what ttnn returns, so the op never takes fewer calls than ttnn. `FALLBACK_CALLS` counts them; `NATIVE_FALLBACK = False` gives back the strict contract (a refusal raises). The golden suites and the unit tests of this op set it to False (conftest fixture `_strict_no_native_fallback`).
+  - The signature helpers are named `_sig_refuse` / `_sig_same_placement`, so they cannot shadow an op's own `_refuse`.
+  - Slices whose start/end/step are tensors run ttnn's own slice (`_prefer_native`).
+- **Tests**: golden and unit suites unchanged in what they check (strict contract); ttnn's own unit tests run against the op through a shim: see the group 6 notes.
+
+
+## Refinement 7 — g6_slice answers every ttnn.slice call itself (no native fallback)
+- Date: 2026-12-03
+- What was done:
+  - New gather program (`kernels/g6_slice_gather.cpp`, host `g6_slice_gather.py`), one kernel per data-movement RISC: any
+    rank <= 8, any positive step, 1/2/4-byte dtypes (uint8 / uint16 included), ROW_MAJOR or TILE, any interleaved or
+    sharded (height / width / block / ND, L1 or DRAM) input and output through TensorAccessor; memory_config,
+    output_tensor, sub_core_grids and pad_value calls; empty selections return an empty tensor (no program). ROW_MAJOR
+    has chunk / batch / runs modes, TILE gathers per output-row band (see op_design.md, l1_ledger.md).
+  - The streaming programs keep the production calls and now also take uint16 (TILE / RM), uint8 (RM) and
+    interleaved -> other-interleaved placements (`_plan(out_memory=...)`; the L1-owner lean path only when both are
+    L1-interleaved). Production-form calls route on the input alone (host +7-9 us over the bare streaming path; the
+    first routing cost +24 us).
+  - Output placement as ttnn.slice: memory_config verbatim, output_tensor in place, inherited sharded specs rescaled
+    (ND: shard count per dim kept, CONTIGUOUS_1D fixed by fewer cores or a grown shard; legacy 2D likewise).
+    Exception: width-sharded L1 TILE inputs keep x's shard spec — the golden suite (lead's contract) requires it, stock
+    rescales. One replayed form (test_slice_sharded_auto_shard_spec_recomputation, width case) differs from stock in its
+    memory config only (values and shape equal).
+  - Index tensors: the device-begin program takes the uint32 slice_dim / num_devices form (begin quantum now 1 on a lead
+    dim — ttnn.slice's exact begin, test_slice_tensor_args_upper_dim_offset was wrong before — and 32 on the last two,
+    the golden contract); every other index-tensor form (int32, other length, with steps, sub_core_grids, host tensors)
+    is read back to the host and runs as lists.
+  - Errors as ttnn.slice: RuntimeError for steps <= 0, num_devices <= 0, device index tensors without slice_dim +
+    num_devices, rank-1 sub-aligned ND row-major shards, explicit CONTIGUOUS_1D configs the grid cannot split, a
+    mismatched output_tensor, a block format with a step; TypeError for slice_dim / num_devices with lists.
+  - Native fallback removed: `NATIVE_FALLBACK`, `FALLBACK_CALLS`, `_prefer_native` and the `ttnn.slice` call are gone;
+    the public `g6_slice` is the op. `eval/golden_tests/g6_slice/conftest.py` (read-only here) still reads and restores
+    the retired `NATIVE_FALLBACK` switch around every golden test, so the module answers a read of that one name with
+    False (module `__getattr__`); nothing in the op reads it. The conftest fixture should be dropped from the golden
+    suite (proposed change, not made: the golden suite is read-only for the implementer). The unit-test conftest
+    fixture was removed.
+  - SUPPORTED: dtype + uint16, uint8; memory_config + every sharded kind (l1/dram × height/width/block/nd); rank 1..8;
+    step_mode + strided. EXCLUSIONS: block formats with w_non_aligned or a step (ttnn.slice refuses steps too), and
+    block formats at ranks 1/5-8 or on sharded kinds other than l1_width_sharded (the gather program moves 1/2/4-byte
+    elements; no ttnn test slices a block format there).
+- Accuracy achieved: bit-exact against ttnn.slice on every replayed form (466 forms: values, shape, padded shape, dtype,
+  layout, memory config); golden gates unchanged (exact / block_step).
+- Golden test progress: targeted slices 57/57 and 48/48 (all loose cases incl. step2 — now supported and passing —
+  device-begin, width-sharded, trace / repeat; Qwen / FLUX production samples; numerics). Full run left to the harness.
+- ttnn's own tests through the shim (`g6_slice_shim.py`, ttnn.slice -> g6_slice; test_slice.py, test_getitem.py,
+  test_fold_op.py, test_zero_divisor_guards.py, fused parallel/sequential): 10,624 calls, 0 refusals, 36 calls both ops
+  reject; 1015 passed, 298 skipped (final code). Compare mode (every answered call re-run on stock and compared) found
+  0 mismatches over test_slice.py mid-session; after the last changes the replay test does that comparison for every
+  recorded form. Run r19 had 936 refusals in 54 reasons.
+- Perf (device kernel time, BH, same profiler session, harness generated/ab_g6_slice and perf_experiments/gather_ab):
+  - Production (20 scenarios sampled; their programs are unchanged — the only kernel edit on that path is a
+    compile-time begin quantum in the device-begin branch): 703 2,502,697 ns vs stock 2,981,841 (0.839; before this
+    refinement 2,486-2,493k, noise), 704 0.832, 795 0.836, 189 0.280, 224 0.281, 1153 0.349, 587 0.005, 231 0.066,
+    179 0.798, 1355 0.878, 1106 0.936, 1125 0.903, 925 0.994, 958 0.997, 585 0.756, 853 0.782, 1730 0.813, 730 0.751.
+    Tie / lose vs stock: 753 (8,758 vs 8,572 ns, 1.022) and 1968 (3,453 vs 3,354 ns, 1.030) — both among the 39 cases
+    the launch-cost change (NOC_MIX_MIN_BYTES, 2026-12-03) already left slower than stock; no case that was faster
+    before is slower now in the sample. Full 1,310-case A/B not rerun (programs unchanged).
+  - New paths (ttnn test forms): strided RM 0.19x stock (18.3 vs 95.8 us), strided TILE 0.59x (68 vs 115 us),
+    42753 regression TILE 0.32x; uint16 / interleaved placement forms now on the streaming programs 0.93-0.97x;
+    rank-5 ROW_MAJOR (test_slice_index) 1.47 vs 0.98 us (1.5x); height-sharded ROW_MAJOR (the 504-call family):
+    598 us -> 250 (batch) -> 95 (no-copy landing + incremental index) -> 16-18 us (runs mode), stock 2.4-4 us.
+- Issues encountered: MemoryConfig.to_json cannot serialize an ND shard shape (the shim spells ND specs out); stock
+  ttnn.slice returns a [0, 0] tensor for test_slice_subcores' calls (graded against torch in the replay test).
+- Remaining headroom (finding): height-sharded ROW_MAJOR gather is 4-7x stock. Next lever: assign each output shard's
+  rows to the core that owns that output shard (local writes) and overlap run reads with writes under transaction ids;
+  not taken: these are unit-test forms, no production scenario uses them.
+- Tests added: `test_g6_slice_ttnn_calls.py` + `ttnn_call_forms.json` (466 call forms of ttnn's tests replayed against
+  ttnn.slice; every one was refused before this refinement), `g6_slice_shim.py` (pytest plugin: ttnn.slice -> g6_slice,
+  refusal / mismatch counter, form recorder), test_g6_slice.py updated (step 2, empty selection and the answered
+  index-tensor forms assert the answer instead of a refusal).

@@ -1,0 +1,14 @@
+== c2031
+block0: median=96114 all=[96114, 95788, 96529] cores=110
+block1: median=95956 all=[95959, 95698, 95956] cores=110
+block2: median=94373 all=[94412, 94373, 93893] cores=110
+== c2009
+block0: median=7463 all=[7369, 7463, 8069] cores=110
+block1: median=6795 all=[6795, 6828, 6644] cores=110
+block2: median=7140 all=[7383, 7140, 6939] cores=110
+== c1998
+block0: median=7386 all=[7386, 7200, 7522] cores=110
+block1: median=6672 all=[6672, 6531, 6739] cores=110
+block2: median=7292 all=[7292, 6837, 7387] cores=110
+== c2036
+== c276

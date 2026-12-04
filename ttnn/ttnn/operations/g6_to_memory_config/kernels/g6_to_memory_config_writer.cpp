@@ -18,10 +18,10 @@
 namespace {
 
 template <typename Src, typename Dst>
-FORCE_INLINE void push_shard(const Src& src, const Dst& dst, uint32_t src_base) {
+FORCE_INLINE void push_shard(const Src& src, const Dst& dst, uint32_t src_base, uint32_t dst_base) {
     {
         G6_ZONE("G6_PUSH_ISSUE");
-        g6::owner_walk<false>(src, dst, src_base);
+        g6::owner_walk<false>(src, dst, src_base, dst_base);
     }
     {
         G6_ZONE("G6_PUSH_DRAIN");
@@ -34,7 +34,7 @@ FORCE_INLINE void push_bank(const Src& src, const Dst& dst) {
     uint32_t bank;
     {
         G6_ZONE("G6_OWN_SCAN");
-        bank = g6::find_own_bank();
+        bank = g6::find_own_bank(get_arg_val<uint32_t>(0));
     }
     if (bank == g6::NO_BANK) {
         return;
@@ -45,7 +45,7 @@ FORCE_INLINE void push_bank(const Src& src, const Dst& dst) {
 #ifndef G6_ABLATE_WALK
         for (uint32_t page = bank + g6::mover_index * NUM_L1_BANKS; page < g6::num_pages; page += stride) {
 #ifndef G6_ABLATE_WRITE
-            noc_async_write(g6::local_slot(src.get_noc_addr(page)), dst.get_noc_addr(page), g6::page_size);
+            g6::move_page<false>(dst.get_noc_addr(page), g6::local_slot(src.get_noc_addr(page)));
 #else
             g6::sink(dst.get_noc_addr(page), g6::local_slot(src.get_noc_addr(page)));
 #endif
@@ -146,23 +146,49 @@ private:
     uint32_t run_pages_ = 0;
 };
 
+// The page-order drain of [begin, end): one write per run contiguous in the target, within the drain's blocks.
+template <typename Dst>
+FORCE_INLINE void drain_pages(const Dst& dst, BounceDrain& drain, uint32_t begin, uint32_t end) {
+    for (uint32_t page = begin; page < end;) {
+        const uint32_t block_end = page + drain.room();
+        const uint32_t run = target_run_pages(dst, page, block_end < end ? block_end : end);
+        // The bounce target is DRAM. Each Blackhole DRAM bank has one endpoint per NoC in the firmware bank table;
+        // the writer writes through the one the OTHER NoC's table names (the readers' endpoint). The coordinates are
+        // translated, so this NoC reaches it, and it is the same bank memory. Perf 2 (bounce_write_path): Qwen 2183
+        // 220.0 -> 211.2 us, 2179 123.0 -> 119.0 us; the bank's third endpoint is not a valid write path.
+        drain.pages(dst.get_noc_addr(page, 0, 1 - noc_index), run);
+        page += run;
+    }
+}
+
 template <typename Dst>
 FORCE_INLINE void bounce_write(const Dst& dst, uint32_t first, uint32_t core_pages, uint32_t rotation) {
-    BounceDrain drain(core_pages);
-    if constexpr (g6::bounce_order == g6::BOUNCE_STORAGE_ORDER) {
-        g6::for_each_storage_page(dst, first, core_pages, [&](const auto& page) {
-            drain.room();
-            drain.pages(page.noc_addr(), 1);
-        });
-    } else {
-        g6::for_each_page_segment(first, core_pages, rotation, [&](uint32_t begin, uint32_t end) {
-            for (uint32_t page = begin; page < end;) {
-                const uint32_t block_end = page + drain.room();
-                const uint32_t run = target_run_pages(dst, page, block_end < end ? block_end : end);
-                drain.pages(dst.get_noc_addr(page), run);
-                page += run;
+    if constexpr (g6::bounce_units != 0) {
+        // Dynamic: drain the units the reader claimed, in its order, until it reports the counter exhausted.
+        for (;;) {
+            cb_wait_front(g6::cb_bounce_ids, 1);
+            const uint32_t unit = *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(g6::cb_bounce_ids));
+            cb_pop_front(g6::cb_bounce_ids, 1);
+            if (unit >= g6::bounce_units) {
+                break;
             }
-        });
+            const uint32_t begin = g6::unit_begin(unit);
+            const uint32_t end = g6::unit_end(unit);
+            BounceDrain drain(end - begin);
+            drain_pages(dst, drain, begin, end);
+        }
+    } else {
+        BounceDrain drain(core_pages);
+        if constexpr (g6::bounce_order == g6::BOUNCE_STORAGE_ORDER) {
+            g6::for_each_storage_page(dst, first, core_pages, [&](const auto& page) {
+                drain.room();
+                drain.pages(page.noc_addr(), 1);
+            });
+        } else {
+            g6::for_each_page_segment(first, core_pages, rotation, [&](uint32_t begin, uint32_t end) {
+                drain_pages(dst, drain, begin, end);
+            });
+        }
     }
     {
         G6_ZONE("G6_BOUNCE_WR_DRAIN");
@@ -179,7 +205,7 @@ void kernel_main() {
     [[maybe_unused]] const auto dst = TensorAccessor(g6::dst_args, dst_base, g6::page_size);
 
     if constexpr (g6::walk == g6::WALK_SHARD) {
-        push_shard(src, dst, src_base);
+        push_shard(src, dst, src_base, dst_base);
     } else if constexpr (g6::walk == g6::WALK_BANK) {
         push_bank(src, dst);
     } else {

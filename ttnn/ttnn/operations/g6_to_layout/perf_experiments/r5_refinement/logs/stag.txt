@@ -1,0 +1,8 @@
+== c2031
+block0: median=94770 all=[95362, 94770, 94348] cores=110
+block1: median=94755 all=[95687, 94755, 94466] cores=110
+block2: median=94558 all=[94676, 94499, 94558] cores=110
+== c2036
+block0: median=25167 all=[25219, 25167, 24764] cores=110
+block1: median=25330 all=[25330, 25583, 24850] cores=110
+block2: median=25276 all=[25276, 25567, 25088] cores=110

@@ -1,0 +1,301 @@
+--- a/./g6_concat_program_descriptor.py
++++ b/./g6_concat_program_descriptor.py
+@@ -29,8 +29,9 @@
+ BLOCK_BYTES_CAP = 128 * 1024
+ # Blocks held by cb_output_pages: the reader fills block i+1 while the writer stores block i.
+ OUTPUT_PAGES_DEPTH = 2
+-# A tile row with v valid rows, v <= TRIM_ROWS_MAX, moves only rows [0, v). bfloat8_b keeps its
+-# exponents in a page header, so its pages always move whole.
++# A tile row with v valid rows, v <= TRIM_ROWS_MAX, moves only rows [0, v), as one span transfer from
++# face 0 row 0 to face 1 row v - 1 (kernels/g6_concat_tile_rows.hpp, trimmed_span_bytes; at most 16).
++# bfloat8_b keeps its exponents in a page header, so its pages always move whole.
+ TRIM_ROWS_MAX = {ttnn.bfloat16: 16, ttnn.float32: 16, ttnn.bfloat8_b: 0}
+ # Cores used: None = the whole compute grid; an int caps the row-major core count.
+ MAX_CORES = None
+@@ -407,6 +408,27 @@
+     return mask_words + dram_ct + l1_ct
+ 
+ 
++def trimmed_span_bytes(plan, valid_rows):
++    """Mirror of g6_concat_tile_rows.hpp trimmed_span_bytes."""
++    face_bytes = FACE_DIM * plan.face_row_bytes
++    return 2 * face_bytes if valid_rows >= FACE_DIM else face_bytes + valid_rows * plan.face_row_bytes
++
++
++def first_transfer_args(plan, work, stagger):
++    """[input, input page, bytes, CB slot offset] of a core's first transfer in sweep order: page
++    `rotation` of block 0, piece 0 (g6_concat_page_sweep.hpp), or its trimmed span. The page reader
++    issues it before the rest of its setup."""
++    block0_pages = min(plan.block_pages, work.num_pages)
++    j0 = stagger % block0_pages if plan.bank_stagger else 0
++    out_page = work.start_page + j0
++    slice_idx, input_idx, page_in_slice = _page_copy_start_cursor(plan, out_page)
++    tile_row = (out_page // plan.out_wt) % plan.out_ht
++    valid_rows = plan.last_row_valid_rows if tile_row == plan.out_ht - 1 else TILE_DIM
++    trimmed = plan.trim_rows_max > 0 and valid_rows < TILE_DIM and valid_rows <= plan.trim_rows_max
++    size = trimmed_span_bytes(plan, valid_rows) if trimmed else plan.transfer_bytes
++    return [input_idx, slice_idx * plan.pages_per_slice[input_idx] + page_in_slice, size, j0 * plan.page_bytes]
++
++
+ def build_program(plan, tensors, output, program_hash):
+     assert output.buffer_num_pages() == plan.num_out_pages
+     assert output.buffer_aligned_page_size() == plan.page_bytes
+@@ -418,7 +440,14 @@
+         stagger = core_idx % plan.num_dram_banks if plan.bank_stagger else 0
+         if plan.regime in PAGE_COPY_REGIMES:
+             slice_idx, input_idx, page_in_slice = _page_copy_start_cursor(plan, work.start_page)
+-            reader_rt[x][y] = [work.start_page, work.num_pages, slice_idx, input_idx, page_in_slice, stagger]
++            reader_rt[x][y] = [
++                work.start_page,
++                work.num_pages,
++                slice_idx,
++                input_idx,
++                page_in_slice,
++                stagger,
++            ] + first_transfer_args(plan, work, stagger)
+         else:
+             reader_rt[x][y] = [work.start_page, work.num_pages]
+         writer_rt[x][y] = [work.start_page, work.num_pages, stagger]
+--- a/./kernels/g6_concat_page_reader.cpp
++++ b/./kernels/g6_concat_page_reader.cpp
+@@ -8,6 +8,14 @@
+ //
+ // No kernel_lib helper covers this step: the helpers that copy tiles are compute-side and round-trip
+ // values through DEST, which this op must not do (op_design.md, "Helpers considered and rejected").
++// The transfers are raw noc_async_read_one_packet calls (one bank lookup per page, no multi-packet
++// loop) for the same reason.
++//
++// Short critical path: on a core with one page (or one small block) every cycle between kernel start
++// and the read reaching the NoC is in the kernel duration. The core's first transfer is therefore
++// described by the host (runtime args 6..9) and issued first thing in kernel_main, before the rest of
++// the setup; the block-0 sweep skips it. A trimmed page moves as one span transfer
++// (trimmed_span_bytes).
+ 
+ #include <cstdint>
+ 
+@@ -39,7 +47,18 @@
+     return get_common_arg_val<uint32_t>(CRTA_FIRST_INPUT + input_idx * CRTA_WORDS_PER_INPUT + 1);
+ }
+ 
+-// Reads run_pages consecutive pages of one input into consecutive slots, in sweep_run order.
++// One read of size bytes <= max_bytes; a single packet whenever max_bytes fits one (compile time).
++template <uint32_t max_bytes>
++FORCE_INLINE void read_transfer(uint64_t src, uint32_t dst, uint32_t size) {
++    if constexpr (max_bytes <= NOC_MAX_BURST_SIZE) {
++        noc_async_read_one_packet(src, dst, size);
++    } else {
++        noc_async_read<max_bytes>(src, dst, size);
++    }
++}
++
++// Reads run_pages consecutive pages of one input into consecutive slots, in sweep_run order. The
++// first transfer is skipped while skip_first is set (it was issued ahead, see kernel_main).
+ template <
+     uint32_t page_bytes,
+     uint32_t transfer_bytes,
+@@ -53,26 +72,30 @@
+     uint32_t run_pages,
+     uint32_t stagger,
+     uint32_t slot_addr,
+-    g6_concat::OutputRowCursor& rows) {
++    g6_concat::OutputRowCursor& rows,
++    bool& skip_first) {
+     g6_concat::sweep_run<page_bytes, transfer_bytes, trim_rows_max, bank_stagger>(
+         run_pages,
+         stagger,
+         rows,
+         [&](uint32_t j, uint32_t offset_bytes, uint32_t size_bytes) {
+-            const uint32_t dst = slot_addr + j * page_bytes;
+-            if (size_bytes == page_bytes) {
+-                noc_async_read_page(input_page + j, input, dst);
+-            } else {
+-                noc_async_read(input.get_noc_addr(input_page + j, offset_bytes), dst + offset_bytes, size_bytes);
++            if (skip_first) {
++                skip_first = false;
++                return;
+             }
++            read_transfer<transfer_bytes>(
++                input.get_noc_addr(input_page + j, offset_bytes), slot_addr + j * page_bytes + offset_bytes, size_bytes);
+         },
+         [&](uint32_t j, uint32_t valid_rows) {
+-            // Source and destination offsets are identical, so the read stays alignment-legal.
+-            const uint32_t dst = slot_addr + j * page_bytes;
+-            g6_concat::for_each_valid_row_piece<face_row_bytes>(
+-                valid_rows, [&](uint32_t offset_bytes, uint32_t size_bytes) {
+-                    noc_async_read(input.get_noc_addr(input_page + j, offset_bytes), dst + offset_bytes, size_bytes);
+-                });
++            if (skip_first) {
++                skip_first = false;
++                return;
++            }
++            // Offset 0 on both sides, so the read stays alignment-legal.
++            noc_async_read_one_packet(
++                input.get_noc_addr(input_page + j),
++                slot_addr + j * page_bytes,
++                g6_concat::trimmed_span_bytes<face_row_bytes>(valid_rows));
+         });
+ }
+ 
+@@ -95,6 +118,24 @@
+     using L1InputArgs = TensorAccessorArgs<DramInputArgs::next_compile_time_args_offset()>;
+     using Inputs = g6_concat::InputPlacement<input_l1_mask_lo, input_l1_mask_hi, DramInputArgs, L1InputArgs>;
+     static_assert(read_trids != 1 && read_trids <= depth, "a trid ring needs 2..depth blocks");
++    static_assert(trim_rows_max <= g6_concat::FACE_ROWS, "a trimmed span covers the top face pair only");
++    // The ahead-of-setup read carries no transaction id, so the trid ring issues everything in order.
++    constexpr bool issue_first_ahead = read_trids == 0;
++
++    if constexpr (issue_first_ahead) {
++        // [6] input, [7] its page, [8] bytes and [9] CB slot offset of this core's first transfer in
++        // sweep order (page `rotation` of block 0, piece 0). Block 0 always fits the empty CB.
++        const uint32_t input0 = get_arg_val<uint32_t>(6);
++        const uint32_t page0 = get_arg_val<uint32_t>(7);
++        const uint32_t size0 = get_arg_val<uint32_t>(8);
++        const uint32_t dst0 = get_write_ptr(cb_output_pages) + get_arg_val<uint32_t>(9);
++        Inputs::with_accessor(input0, input_base_address(input0), page_bytes, [&](const auto& input) {
++            read_transfer<transfer_bytes>(input.get_noc_addr(page0), dst0, size0);
++        });
++        // Keep the remaining argument loads behind the issue.
++        asm volatile("" ::: "memory");
++    }
++    bool skip_first = issue_first_ahead;
+ 
+     const uint32_t start_page = get_arg_val<uint32_t>(0);
+     const uint32_t core_pages = get_arg_val<uint32_t>(1);
+@@ -123,7 +164,7 @@
+             const uint32_t run_pages = block_extent - page < left_in_input ? block_extent - page : left_in_input;
+             Inputs::with_accessor(input_idx, base_address, page_bytes, [&](const auto& input) {
+                 fetch_run<page_bytes, transfer_bytes, face_row_bytes, trim_rows_max, bank_stagger>(
+-                    input, input_page, run_pages, stagger, slot_addr, rows);
++                    input, input_page, run_pages, stagger, slot_addr, rows, skip_first);
+             });
+             slot_addr += run_pages * page_bytes;
+             page += run_pages;
+--- a/./kernels/g6_concat_tile_rows.hpp
++++ b/./kernels/g6_concat_tile_rows.hpp
+@@ -43,6 +43,18 @@
+     }
+ }
+ 
++// Bytes of the single transfer that moves a trimmed page (valid_rows <= FACE_ROWS): the span from
++// face 0 row 0 to the end of face 1 row valid_rows - 1, i.e. rows [0, v) of both top faces plus face
++// 0's padding rows between them. The extra bytes are padding rows of the source tile landing on
++// padding rows of the destination tile, which no logical element reads, so the copy stays exact. One
++// transfer instead of two pieces (for v < 16) halves the NoC transactions of a trimmed page on each
++// side; for v == 16 it is the same single 2-face transfer as before.
++template <uint32_t face_row_bytes>
++FORCE_INLINE uint32_t trimmed_span_bytes(uint32_t valid_rows) {
++    constexpr uint32_t face_bytes = FACE_ROWS * face_row_bytes;
++    return valid_rows >= FACE_ROWS ? FACE_COLS_PER_TILE * face_bytes : face_bytes + valid_rows * face_row_bytes;
++}
++
+ // Walks output pages in row-major order and reports v(p), the valid rows of the current page.
+ // Only the last tile row of each image can be partial.
+ struct OutputRowCursor {
+--- a/./kernels/g6_concat_writer.cpp
++++ b/./kernels/g6_concat_writer.cpp
+@@ -4,6 +4,14 @@
+ 
+ // Shared writer of every regime (BRISC, NOC1): stores this core's contiguous output page range (tiles,
+ // or sticks for ROW_MAJOR) from cb_output_pages, a block of block_pages at a time.
++//
++// Short critical path: while a block is still in flight, the writer looks up the block's first
++// transfer and programs the write command buffer for it (coordinate, size, command:
++// noc_async_write_one_packet_set_state), so once cb_wait_front returns only the addresses and the
++// send are written (noc_async_write_one_packet_with_state); the sweep then skips that transfer. A
++// later transfer to the same page with the same size as the one before it (the command buffer still
++// holds that page's coordinate and size) reuses the state too. A trimmed page moves as one span
++// transfer (trimmed_span_bytes). Raw NoC calls: no kernel_lib helper stores pages without DEST.
+ 
+ #include <cstdint>
+ 
+@@ -32,6 +40,9 @@
+     constexpr uint32_t transfer_bytes = get_compile_time_arg_val(4);
+     constexpr bool bank_stagger = get_compile_time_arg_val(5) != 0;
+     constexpr auto output_args = TensorAccessorArgs<6>();
++    static_assert(trim_rows_max <= g6_concat::FACE_ROWS, "a trimmed span covers the top face pair only");
++    // Command buffer state is one packet; a stick above NOC_MAX_BURST_SIZE takes plain writes.
++    constexpr bool one_packet = transfer_bytes <= NOC_MAX_BURST_SIZE;
+ 
+     const uint32_t start_page = get_arg_val<uint32_t>(0);
+     const uint32_t core_pages = get_arg_val<uint32_t>(1);
+@@ -51,6 +62,28 @@
+         const bool last_block = block_idx + 1 == num_blocks_this_core;
+         const uint32_t block_extent = last_block ? core_pages - block_idx * block_pages : block_pages;
+ 
++        // The command buffer holds page state_page (in-block index) at state_size bytes, from
++        // state_lo on; state_page == block_extent: nothing usable.
++        uint32_t state_page = block_extent;
++        uint32_t state_size = 0;
++        uint32_t state_lo = 0;
++        if constexpr (one_packet) {
++            // The block's first transfer in sweep order: page `rotation`, piece 0 (whole) or its span.
++            const uint32_t j0 = bank_stagger ? stagger % block_extent : 0;
++            g6_concat::OutputRowCursor at = rows;
++            for (uint32_t j = 0; j < j0; ++j) {
++                at.advance();
++            }
++            const uint32_t v = at.valid_rows();
++            const uint32_t size0 = g6_concat::is_trimmed<trim_rows_max>(v)
++                                       ? g6_concat::trimmed_span_bytes<face_row_bytes>(v)
++                                       : transfer_bytes;
++            const uint64_t dst0 = output.get_noc_addr(output_page + j0);
++            noc_async_write_one_packet_set_state(dst0, size0);
++            state_page = j0;
++            state_size = size0;
++            state_lo = (uint32_t)dst0;
++        }
+         {
+             G6C_ZONE("G6C-W-WAIT");
+             cb_wait_front(cb_output_pages, block_pages);
+@@ -59,24 +92,38 @@
+             G6C_ZONE("G6C-W-ISSUE");
+             // store_block, in sweep_run order.
+             const uint32_t slot_addr = get_read_ptr(cb_output_pages);
++            bool skip_first = false;
++            if constexpr (one_packet) {
++                // The programmed first transfer goes out the moment the block lands.
++                noc_async_write_one_packet_with_state(slot_addr + state_page * page_bytes, state_lo);
++                skip_first = true;
++            }
++            auto store = [&](uint32_t j, uint32_t offset_bytes, uint32_t size_bytes) {
++                const uint32_t src = slot_addr + j * page_bytes + offset_bytes;
++                if constexpr (one_packet) {
++                    if (skip_first) {
++                        skip_first = false;
++                    } else if (j == state_page && size_bytes == state_size) {
++                        noc_async_write_one_packet_with_state(src, state_lo + offset_bytes);
++                    } else {
++                        const uint64_t dst = output.get_noc_addr(output_page + j);
++                        noc_async_write_one_packet(src, dst + offset_bytes, size_bytes);
++                        // A plain write leaves the command buffer programmed for this page and size.
++                        state_page = j;
++                        state_size = size_bytes;
++                        state_lo = (uint32_t)dst;
++                    }
++                } else {
++                    noc_async_write<transfer_bytes>(src, output.get_noc_addr(output_page + j, offset_bytes), size_bytes);
++                }
++            };
+             g6_concat::sweep_run<page_bytes, transfer_bytes, trim_rows_max, bank_stagger>(
+                 block_extent,
+                 stagger,
+                 rows,
+-                [&](uint32_t j, uint32_t offset_bytes, uint32_t size_bytes) {
+-                    const uint32_t src = slot_addr + j * page_bytes;
+-                    if (size_bytes == page_bytes) {
+-                        noc_async_write_page(output_page + j, output, src);
+-                    } else {
+-                        noc_async_write_page(output_page + j, output, src + offset_bytes, size_bytes, offset_bytes);
+-                    }
+-                },
++                [&](uint32_t j, uint32_t offset_bytes, uint32_t size_bytes) { store(j, offset_bytes, size_bytes); },
+                 [&](uint32_t j, uint32_t valid_rows) {
+-                    const uint32_t src = slot_addr + j * page_bytes;
+-                    g6_concat::for_each_valid_row_piece<face_row_bytes>(
+-                        valid_rows, [&](uint32_t offset_bytes, uint32_t size_bytes) {
+-                            noc_async_write_page(output_page + j, output, src + offset_bytes, size_bytes, offset_bytes);
+-                        });
++                    store(j, 0, g6_concat::trimmed_span_bytes<face_row_bytes>(valid_rows));
+                 });
+             output_page += block_extent;
+             noc_async_writes_flushed();

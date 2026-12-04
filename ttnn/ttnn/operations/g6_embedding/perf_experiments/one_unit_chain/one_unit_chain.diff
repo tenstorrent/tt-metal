@@ -1,0 +1,245 @@
+--- g6_embedding.py	2026-11-28 17:29:51.383051187 +0100
++++ perf_experiments/one_unit_chain/ouc_variant/g6_embedding.py	2026-11-28 21:40:14.142473971 +0100
+@@ -39,6 +39,13 @@
+     0  # reader blocks kept in flight under transaction ids (0 = one full barrier per block); clamped to ROW_CB_DEPTH
+ )
+
++# one_unit_chain: when the grid has more cores than units, each unit's 32 tokens are split over
++# token_split (power of two <= TOKEN_SPLIT_MAX) cores; each core gathers 32/token_split rows, tilizes
++# the block and writes only its face-row band of every tile (2 writes per tile, 1 when 16 rows).
++TOKEN_SPLIT_MAX = 8  # at most 8 cores per unit (>= 4 tokens each)
++SPLIT_CORES_CAP = 40  # token split only while the split grid stays within this many cores (measured knee)
++MIN_SPLIT_TOKENS = 4  # every split core owns at least this many valid tokens of a full tile-row
++
+ TILE_BYTES = 2048  # one 32x32 16-bit tile
+ TILE_COL_ROW_BYTES = TILE * 2  # one tile-column of one bf16 row (64 B)
+ INDEX_SLOT_BYTES = TILE * 4  # 32 uint32 indices (one tile-row of tokens)
+@@ -179,7 +186,17 @@
+
+ @functools.lru_cache(maxsize=256)
+ def _plan(
+-    index_shape, D, grid_x, grid_y, block_tile_rows_cap, row_cb_depth, row_wise, write_bank_stagger, read_trid_depth
++    index_shape,
++    D,
++    grid_x,
++    grid_y,
++    block_tile_rows_cap,
++    row_cb_depth,
++    row_wise,
++    write_bank_stagger,
++    read_trid_depth,
++    token_split_max=1,
++    split_cores_cap=0,
+ ):
+     if len(index_shape) == 1:
+         B, S = 1, index_shape[0]
+@@ -211,6 +228,15 @@
+     block_width_tiles = max(w for w in candidates if critical(w) <= best * (1.0 + LOAD_BALANCE_SLACK))
+     width_chunks = tensor_width_tiles // block_width_tiles
+     num_units = tensor_tile_rows * width_chunks
++    token_split = 1
++    valid_max = min(S, TILE)  # valid tokens of the fullest tile-row
++    while (
++        token_split * 2 <= token_split_max
++        and num_units * token_split * 2 <= min(num_cores_avail, split_cores_cap)
++        and token_split * 2 * MIN_SPLIT_TOKENS <= valid_max
++    ):
++        token_split *= 2
++    num_units *= token_split
+
+     num_cores, all_cores, core_group_1, core_group_2, units_g1, units_g2 = ttnn.split_work_to_cores(
+         ttnn.CoreCoord(grid_x, grid_y), num_units, row_wise=row_wise
+@@ -238,6 +264,7 @@
+         "width_chunks": width_chunks,
+         "block_tile_rows": block_tile_rows,
+         "num_units": num_units,
++        "token_split": token_split,
+         "num_cores": num_cores,
+         "units_per_core": (units_g1, units_g2),
+         "core_roles": (core_group_1, core_group_2),
+@@ -267,6 +294,8 @@
+             SPLIT_ROW_WISE,
+             WRITE_BANK_STAGGER,
+             READ_TRID_DEPTH,
++            TOKEN_SPLIT_MAX,
++            SPLIT_CORES_CAP,
+         )
+     )
+
+@@ -294,12 +323,15 @@
+         OUT_CB_DEPTH,
+         INDEX_SLOT_DEPTH,
+         MIN_ROW_READ_BYTES,
++        MIN_SPLIT_TOKENS,
+         LOAD_BALANCE_SLACK,
+         L1_OP_BUDGET,
+         BLOCK_TILE_ROWS_CAP,
+         SPLIT_ROW_WISE,
+         WRITE_BANK_STAGGER,
+         READ_TRID_DEPTH,
++        TOKEN_SPLIT_MAX,
++        SPLIT_CORES_CAP,
+     )
+
+
+--- g6_embedding_program_descriptor.py	2026-11-28 21:07:20.056691674 +0100
++++ perf_experiments/one_unit_chain/ouc_variant/g6_embedding_program_descriptor.py	2026-11-28 22:03:00.133939481 +0100
+@@ -93,6 +93,7 @@
+         1 if input_tensor.layout == ttnn.TILE_LAYOUT else 0,  # index_is_tile (regime R2)
+         plan["read_trid_depth"],
+         plan["row_cb_depth"],
++        plan["token_split"],
+     ]
+     reader_ct.extend(ttnn.TensorAccessorArgs(input_tensor).get_compile_time_args())
+     reader_ct.extend(ttnn.TensorAccessorArgs(weight).get_compile_time_args())
+@@ -103,6 +104,7 @@
+         width_chunks,
+         plan["tensor_width_tiles"],
+         out_page_bytes,
++        plan["token_split"],
+     ]
+     writer_ct.extend(ttnn.TensorAccessorArgs(output_tensor).get_compile_time_args())
+
+--- kernels/g6_embedding_reader.cpp	2026-11-28 21:07:20.052691702 +0100
++++ perf_experiments/one_unit_chain/ouc_variant/kernels/g6_embedding_reader.cpp	2026-11-28 21:40:30.878364527 +0100
+@@ -50,7 +50,8 @@
+     constexpr bool index_is_tile = get_compile_time_arg_val(10) != 0;  // regime R2: TILE index tensor
+     constexpr uint32_t read_trid_depth = get_compile_time_arg_val(11);  // 0 = full barrier per block
+     constexpr uint32_t row_cb_depth = get_compile_time_arg_val(12);     // blocks in cb_gathered_rows
+-    constexpr auto index_args = TensorAccessorArgs<13>();
++    constexpr uint32_t token_split = get_compile_time_arg_val(13);      // cores sharing one unit's 32 tokens
++    constexpr auto index_args = TensorAccessorArgs<14>();
+     constexpr auto weight_args = TensorAccessorArgs<index_args.next_compile_time_args_offset()>();
+
+     const uint32_t index_addr = get_arg_val<uint32_t>(0);
+@@ -64,6 +65,8 @@
+     constexpr uint32_t slot_bytes = tile_height * sizeof(uint32_t);        // 32 indices
+     constexpr uint32_t dram_read_align = 64;
+     constexpr uint32_t zeros_bytes = MEM_ZEROS_SIZE;
++    constexpr uint32_t sub_rows = tile_height / token_split;  // tokens of a unit this sub-unit owns
++    static_assert(sub_rows * token_split == tile_height, "token_split must divide 32");
+
+     const uint32_t unit_bytes = get_tile_size(cb_gathered_rows) * block_width_tiles;
+     const auto index_acc = TensorAccessor(index_args, index_addr, index_page_bytes);
+@@ -99,10 +102,21 @@
+         const uint32_t base = slot_set_base(block_idx);
+         for (uint32_t k = 0; k < n; ++k) {
+             const uint32_t u = u0 + k;
+-            const uint32_t tile_row = u / width_chunks;
+-            if (k > 0 && (u - 1) / width_chunks == tile_row) {
++            const uint32_t tile_row = (u / token_split) / width_chunks;
++            if (k > 0 && ((u - 1) / token_split) / width_chunks == tile_row) {
+                 continue;
+             }
++            if constexpr (token_split > 1) {
++                // A sub-unit holding padding rows only needs no index, nor do the later sub-units of the
++                // same (tile_row, chunk) unit. Skip the slot read when no unit of a LATER chunk of this
++                // tile-row in the block reuses this slot (those start at token 0 and need it).
++                const uint32_t run_last_u = (tile_row + 1) * width_chunks * token_split - 1;
++                const uint32_t block_last_u = u0 + n - 1;
++                const uint32_t last_u = run_last_u < block_last_u ? run_last_u : block_last_u;
++                if ((u % token_split) * sub_rows >= valid_tokens(tile_row) && last_u / token_split == u / token_split) {
++                    continue;
++                }
++            }
+             const uint32_t b = tile_row / tensor_rows_per_image;
+             const uint32_t r = tile_row % tensor_rows_per_image;
+             const uint32_t dst = base + k * slot_bytes;
+@@ -143,24 +157,28 @@
+         uint32_t slot_k = 0;
+         for (uint32_t k = 0; k < n; ++k) {
+             const uint32_t u = u0 + k;
+-            const uint32_t tile_row = u / width_chunks;
+-            const uint32_t chunk = u % width_chunks;
+-            if (!(k > 0 && (u - 1) / width_chunks == tile_row)) {
++            const uint32_t wu = u / token_split;  // the (tile_row, chunk) unit
++            const uint32_t t0 = (u % token_split) * sub_rows;
++            const uint32_t t1 = t0 + sub_rows;
++            const uint32_t tile_row = wu / width_chunks;
++            const uint32_t chunk = wu % width_chunks;
++            if (!(k > 0 && ((u - 1) / token_split) / width_chunks == tile_row)) {
+                 slot_k = k;
+             }
+             volatile tt_l1_ptr uint32_t* slot =
+                 reinterpret_cast<volatile tt_l1_ptr uint32_t*>(slots + slot_k * slot_bytes);
+             const uint32_t valid = valid_tokens(tile_row);
+             const uint32_t col_offset = chunk * chunk_bytes;
+-            uint32_t dst = rows_base + k * unit_bytes;
++            uint32_t dst = rows_base + k * unit_bytes + t0 * chunk_bytes;
++            const uint32_t t_valid = valid < t1 ? valid : t1;
+             // gather_rows_block: the index value read in L1 is the table page id.
+-            for (uint32_t t = 0; t < valid; ++t) {
++            for (uint32_t t = t0; t < t_valid; ++t) {
+                 on_read(row_packets);
+                 noc_async_read(weight_acc.get_noc_addr(slot[t], col_offset), dst, chunk_bytes);
+                 dst += chunk_bytes;
+             }
+             // fill_padding_block: rows past `valid` of a partial tile-row (core-local zeros).
+-            for (uint32_t t = valid; t < tile_height; ++t) {
++            for (uint32_t t = (t_valid > t0 ? t_valid : t0); t < t1; ++t) {
+                 on_read(zero_packets);
+                 for (uint32_t off = 0; off < chunk_bytes; off += zeros_bytes) {
+                     const uint32_t left = chunk_bytes - off;
+--- kernels/g6_embedding_writer.cpp	2026-11-28 21:07:20.052691702 +0100
++++ perf_experiments/one_unit_chain/ouc_variant/kernels/g6_embedding_writer.cpp	2026-11-28 22:03:00.133939481 +0100
+@@ -20,7 +20,8 @@
+     constexpr uint32_t width_chunks = get_compile_time_arg_val(2);
+     constexpr uint32_t tensor_width_tiles = get_compile_time_arg_val(3);
+     constexpr uint32_t out_page_bytes = get_compile_time_arg_val(4);
+-    constexpr auto out_args = TensorAccessorArgs<5>();
++    constexpr uint32_t token_split = get_compile_time_arg_val(5);  // cores sharing one unit's 32 tokens
++    constexpr auto out_args = TensorAccessorArgs<6>();
+
+     const uint32_t out_addr = get_arg_val<uint32_t>(0);
+     const uint32_t unit_begin = get_arg_val<uint32_t>(1);
+@@ -33,8 +34,9 @@
+
+     for (uint32_t j = 0; j < num_units; ++j) {
+         const uint32_t u = unit_begin + j;
+-        const uint32_t tile_row = u / width_chunks;
+-        const uint32_t chunk = u % width_chunks;
++        const uint32_t wu = u / token_split;
++        const uint32_t tile_row = wu / width_chunks;
++        const uint32_t chunk = wu % width_chunks;
+         const uint32_t base_tile = tile_row * tensor_width_tiles + chunk * block_width_tiles;
+
+         {
+@@ -44,11 +46,33 @@
+         {
+             G6_ZONE("store_tiles_block");
+             const uint32_t l1_base = get_read_ptr(cb_output_tiles);
+-            uint32_t k = stagger;
+-            for (uint32_t i = 0; i < block_width_tiles; ++i) {
+-                noc_async_write(l1_base + k * tile_bytes, out_acc.get_noc_addr(base_tile + k), tile_bytes);
+-                if (++k == block_width_tiles) {
+-                    k = 0;
++            if constexpr (token_split == 1) {
++                uint32_t k = stagger;
++                for (uint32_t i = 0; i < block_width_tiles; ++i) {
++                    noc_async_write(l1_base + k * tile_bytes, out_acc.get_noc_addr(base_tile + k), tile_bytes);
++                    if (++k == block_width_tiles) {
++                        k = 0;
++                    }
++                }
++            } else {
++                // This core owns tile rows [t0, t0 + sub_rows) of every tile of the unit: in the face
++                // layout that is one face-row band of the left face and the same band of the right face
++                // (contiguous when sub_rows == 16). sub_rows <= 16 and a power of two: no face crossing.
++                constexpr uint32_t sub_rows = 32 / token_split;
++                constexpr uint32_t face_row_bytes = 16 * 2;  // 16 bf16
++                constexpr uint32_t face_bytes = 16 * face_row_bytes;
++                constexpr uint32_t band_bytes = sub_rows * face_row_bytes;
++                const uint32_t t0 = (u % token_split) * sub_rows;
++                const uint32_t off = (t0 >= 16 ? 2 * face_bytes : 0) + (t0 % 16) * face_row_bytes;
++                for (uint32_t k = 0; k < block_width_tiles; ++k) {
++                    const uint32_t src = l1_base + k * tile_bytes + off;
++                    if constexpr (sub_rows == 16) {
++                        noc_async_write(src, out_acc.get_noc_addr(base_tile + k, off), 2 * face_bytes);
++                    } else {
++                        noc_async_write(src, out_acc.get_noc_addr(base_tile + k, off), band_bytes);
++                        noc_async_write(
++                            src + face_bytes, out_acc.get_noc_addr(base_tile + k, off + face_bytes), band_bytes);
++                    }
+                 }
+             }
+             noc_async_writes_flushed();

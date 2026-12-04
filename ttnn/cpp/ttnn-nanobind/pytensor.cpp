@@ -45,6 +45,7 @@
 #include "ttnn/tensor/storage.hpp"
 #include "ttnn/tensor/tensor.hpp"
 #include "ttnn/tensor/tensor_impl.hpp"
+#include "ttnn/tensor/tensor_ops.hpp"
 #include "ttnn/tensor/py_to_tt_tensor.hpp"
 
 #include "ttnn/tensor/tensor_utils.hpp"
@@ -533,6 +534,21 @@ void pytensor_module(nb::module_& mod) {
         "Create a non-owning SRAM tensor view. Metal validates coverage, alignment, SRAM bounds and padded "
         "tensor footprints within the supplied spans; the caller guarantees those spans are backed and retains "
         "storage.");
+    mod.def(
+        "experimental_tensor_view",
+        [](const Tensor& input_tensor, const ttnn::Shape& logical_shape, const ttnn::Shape& padded_shape) {
+            // The tensor-level metadata view (tt::tt_metal::view): same buffer, same tensor topology, a new
+            // (logical, padded) spec. No device program. Unlike ttnn.view it does not require the logical
+            // volume to stay the same, so it also expresses a view on a buffer larger than the spec needs.
+            TT_FATAL(
+                input_tensor.storage_type() == StorageType::DEVICE, "experimental_tensor_view expects a device tensor");
+            return tt::tt_metal::view(input_tensor, logical_shape, padded_shape);
+        },
+        nb::arg("input_tensor"),
+        nb::arg("logical_shape"),
+        nb::arg("padded_shape"),
+        "Metadata-only view of a device tensor's buffer under a new (logical, padded) shape; the caller guarantees "
+        "the padded shape's pages fit the buffer.");
     mod.def(
         "decorate_external_operation",
         [](const nb::callable& function, const std::optional<std::string>& function_name) -> nb::object {

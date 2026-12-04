@@ -1,0 +1,159 @@
+--- kernels/g6_typecast_reader.cpp	2026-12-01 23:05:43.959358441 +0100
++++ perf_experiments/tile_bank_affine/kernels/g6_typecast_reader.cpp	2026-12-01 23:39:11.925769575 +0100
+@@ -47,7 +47,11 @@
+     // RM only: bytes read per row (0 = one read per bank run of whole aligned slots; > 0 = one stateful
+     // single-packet read of the row's leading granule per row, so DRAM moves only the granule).
+     constexpr uint32_t rd_granule = get_compile_time_arg_val(17);
+-    constexpr auto input_args = TensorAccessorArgs<18>();
++    // tile_bank_affine: page stride between this core's tiles (1 = contiguous range; num_banks = one DRAM bank),
++    // and burst (stride == num_banks, no face skip): a block's tiles are adjacent in the bank -> ONE NoC read.
++    constexpr uint32_t tile_stride = get_compile_time_arg_val(18);
++    constexpr uint32_t burst = get_compile_time_arg_val(19);
++    constexpr auto input_args = TensorAccessorArgs<20>();
+
+     const uint32_t input_addr = get_common_arg_val<uint32_t>(0);
+     const uint32_t start_tile = get_arg_val<uint32_t>(0);
+@@ -130,31 +134,49 @@
+         constexpr uint32_t col0 = w_tail % 16;
+         constexpr uint32_t face_a = (w_tail != 0 && w_tail < 16) ? 0 : 1;
+
+-        const uint32_t end_tile = start_tile + core_tiles;
+-        g6_faces::TilePos tp = g6_faces::tile_pos<Wt, Ht>(start_tile);
+-        for (uint32_t block_start = start_tile; block_start < end_tile; block_start += block_tiles) {
+-            const uint32_t extent = (end_tile - block_start < block_tiles) ? (end_tile - block_start) : block_tiles;
++        for (uint32_t i0 = 0; i0 < core_tiles; i0 += block_tiles) {
++            const uint32_t extent = (core_tiles - i0 < block_tiles) ? (core_tiles - i0) : block_tiles;
+             {
+                 G6_ZONE("READ_WAIT_SPACE");
+                 cb_reserve_back(cb_input_tiles, extent);
+             }
+             G6_ZONE("READ_BLOCK");
+             const uint32_t base = get_write_ptr(cb_input_tiles);
+-            [[maybe_unused]] const g6_faces::TilePos tp_block = tp;
+-            uint32_t l1 = base;
+-            for (uint32_t t = 0; t < extent; ++t) {
+-                const uint32_t page = block_start + t;
+-                g6_faces::for_live_segments<in_page_bytes, tile_hdr_bytes, face_bytes, skip_r, skip_b, Wt, Ht>(
+-                    tp, [&](uint32_t off, uint32_t bytes) {
+-                        noc_async_read_one_packet(input_accessor.get_noc_addr(page, off), l1 + off, bytes);
+-                    });
+-                g6_faces::advance<Wt, Ht>(tp);
+-                l1 += in_page_bytes;
++            // two bank segments (bank-major split): index i < seg0 -> start_tile + i*stride, else seg1_first + (i-seg0)*stride
++            const uint32_t seg0 = get_arg_val<uint32_t>(2);
++            const uint32_t seg1_first = get_arg_val<uint32_t>(3);
++            auto page_of = [&](uint32_t i) {
++                return i < seg0 ? start_tile + i * tile_stride : seg1_first + (i - seg0) * tile_stride;
++            };
++            const uint32_t page0 = page_of(i0);
++            // burst: the block's tiles are adjacent in one bank; take it whole unless a tile has dead faces
++            bool whole = burst != 0 && (i0 + extent <= seg0 || i0 >= seg0);
++            if constexpr (burst != 0 && (skip_r || skip_b)) {
++                for (uint32_t t = 0; t < extent; ++t) {
++                    const g6_faces::TilePos tq = g6_faces::tile_pos<Wt, Ht>(page_of(i0 + t));
++                    if ((skip_r && (Wt == 1 || tq.col == Wt - 1)) || (skip_b && (Ht == 1 || tq.row == Ht - 1))) {
++                        whole = false;
++                    }
++                }
++            }
++            if (whole) {
++                noc_async_read(input_accessor.get_noc_addr(page0), base, extent * in_page_bytes);
++            } else {
++                uint32_t l1 = base;
++                for (uint32_t t = 0; t < extent; ++t) {
++                    const uint32_t page = page_of(i0 + t);
++                    const g6_faces::TilePos tp = g6_faces::tile_pos<Wt, Ht>(page);
++                    g6_faces::for_live_segments<in_page_bytes, tile_hdr_bytes, face_bytes, skip_r, skip_b, Wt, Ht>(
++                        tp, [&](uint32_t off, uint32_t bytes) {
++                            noc_async_read_one_packet(input_accessor.get_noc_addr(page, off), l1 + off, bytes);
++                        });
++                    l1 += in_page_bytes;
++                }
+             }
+             noc_async_read_barrier();
+             if constexpr (mask_pad_columns && col0 != 0) {
+-                g6_faces::TilePos tpm = tp_block;
+                 for (uint32_t t = 0; t < extent; ++t) {
++                    const g6_faces::TilePos tpm = g6_faces::tile_pos<Wt, Ht>(page_of(i0 + t));
+                     if (tpm.col == Wt - 1) {
+                         const uint32_t tile = base + t * in_page_bytes;
+                         for (uint32_t f : {face_a, face_a + 2}) {
+@@ -167,7 +189,6 @@
+                             }
+                         }
+                     }
+-                    g6_faces::advance<Wt, Ht>(tpm);
+                 }
+             }
+             cb_push_back(cb_input_tiles, extent);
+--- kernels/g6_typecast_writer.cpp	2026-12-01 23:05:43.959358441 +0100
++++ perf_experiments/tile_bank_affine/kernels/g6_typecast_writer.cpp	2026-12-01 23:40:22.113306893 +0100
+@@ -43,7 +43,9 @@
+     // RM only: bytes written per row (0 = one write per bank run of whole aligned slots; > 0 = one stateful
+     // single-packet write of the row's leading granule per row; the rest of the slot is padding, untouched).
+     constexpr uint32_t wr_granule = get_compile_time_arg_val(16);
+-    constexpr auto output_args = TensorAccessorArgs<17>();
++    constexpr uint32_t tile_stride = get_compile_time_arg_val(17);  // tile_bank_affine (see reader)
++    constexpr uint32_t burst = get_compile_time_arg_val(18);
++    constexpr auto output_args = TensorAccessorArgs<19>();
+
+     const uint32_t output_addr = get_common_arg_val<uint32_t>(0);
+     const uint32_t start_tile = get_arg_val<uint32_t>(0);
+@@ -104,24 +106,44 @@
+         constexpr uint32_t Ht = tensor_tile_rows;
+         constexpr bool skip_r = w_tail >= 1 && w_tail <= 16;
+         constexpr bool skip_b = h_tail >= 1 && h_tail <= 16;
+-        const uint32_t end_tile = start_tile + core_tiles;
+-        g6_faces::TilePos tp = g6_faces::tile_pos<Wt, Ht>(start_tile);
+-        for (uint32_t block_start = start_tile; block_start < end_tile; block_start += block_tiles) {
+-            const uint32_t extent = (end_tile - block_start < block_tiles) ? (end_tile - block_start) : block_tiles;
++        for (uint32_t i0 = 0; i0 < core_tiles; i0 += block_tiles) {
++            const uint32_t extent = (core_tiles - i0 < block_tiles) ? (core_tiles - i0) : block_tiles;
+             {
+                 G6_ZONE("WRITE_WAIT_DATA");
+                 cb_wait_front(cb_output_tiles, extent);
+             }
+             G6_ZONE("WRITE_BLOCK");
+-            uint32_t l1 = get_read_ptr(cb_output_tiles);
+-            for (uint32_t t = 0; t < extent; ++t) {
+-                const uint32_t page = block_start + t;
+-                g6_faces::for_live_segments<out_page_bytes, tile_hdr_bytes, face_bytes, skip_r, skip_b, Wt, Ht>(
+-                    tp, [&](uint32_t off, uint32_t bytes) {
+-                        noc_async_write_one_packet(l1 + off, output_accessor.get_noc_addr(page, off), bytes);
+-                    });
+-                g6_faces::advance<Wt, Ht>(tp);
+-                l1 += out_page_bytes;
++            const uint32_t base = get_read_ptr(cb_output_tiles);
++            // two bank segments (bank-major split): index i < seg0 -> start_tile + i*stride, else seg1_first + (i-seg0)*stride
++            const uint32_t seg0 = get_arg_val<uint32_t>(2);
++            const uint32_t seg1_first = get_arg_val<uint32_t>(3);
++            auto page_of = [&](uint32_t i) {
++                return i < seg0 ? start_tile + i * tile_stride : seg1_first + (i - seg0) * tile_stride;
++            };
++            const uint32_t page0 = page_of(i0);
++            // burst: the block's tiles are adjacent in one bank; take it whole unless a tile has dead faces
++            bool whole = burst != 0 && (i0 + extent <= seg0 || i0 >= seg0);
++            if constexpr (burst != 0 && (skip_r || skip_b)) {
++                for (uint32_t t = 0; t < extent; ++t) {
++                    const g6_faces::TilePos tq = g6_faces::tile_pos<Wt, Ht>(page_of(i0 + t));
++                    if ((skip_r && (Wt == 1 || tq.col == Wt - 1)) || (skip_b && (Ht == 1 || tq.row == Ht - 1))) {
++                        whole = false;
++                    }
++                }
++            }
++            if (whole) {
++                noc_async_write(base, output_accessor.get_noc_addr(page0), extent * out_page_bytes);
++            } else {
++                uint32_t l1 = base;
++                for (uint32_t t = 0; t < extent; ++t) {
++                    const uint32_t page = page_of(i0 + t);
++                    const g6_faces::TilePos tp = g6_faces::tile_pos<Wt, Ht>(page);
++                    g6_faces::for_live_segments<out_page_bytes, tile_hdr_bytes, face_bytes, skip_r, skip_b, Wt, Ht>(
++                        tp, [&](uint32_t off, uint32_t bytes) {
++                            noc_async_write_one_packet(l1 + off, output_accessor.get_noc_addr(page, off), bytes);
++                        });
++                    l1 += out_page_bytes;
++                }
+             }
+             noc_async_writes_flushed();
+             cb_pop_front(cb_output_tiles, extent);

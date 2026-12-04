@@ -1,0 +1,19 @@
+== Q1991 PASS checks_passed=2/2 op_rows=7 expected=24
+   row count mismatch: not reporting
+AB_POISON m2 poison_addr=5850752 out_addr=5850752 same=True
+BENCH_OK case=Q1991 side=new the suite's check passed on the result of launch 1
+AB_PLAN m2 regime=row_major_to_tile cores=110 block=1x3
+AB_POISON m1 poison_addr=5850752 out_addr=5850752 same=True
+BENCH_OK case=Q1991 side=new the suite's check passed on the result of launch 1
+AB_PLAN m1 regime=row_major_to_tile cores=110 block=1x3
+Q2024 NO_CSV SAFE_PYTEST_RESULT: FAIL (log ttnn/ttnn/operations/g6_to_layout/perf_experiments/to_tile_live_face_rows/logs/r6_Q2024.log)
+== Q1989 PASS checks_passed=2/2 op_rows=24 expected=24
+   m2                 1801 ns | BRISC=1799 NCRISC=990 TRISC0=nan TRISC2=nan | n=11 GenericOpDeviceOperation
+   m1                 1901 ns | BRISC=1898 NCRISC=1013 TRISC0=1178 TRISC2=1392 | n=11 GenericOpDeviceOperation
+   m1/m2=1.0555
+AB_POISON m2 poison_addr=5854848 out_addr=5854848 same=True
+BENCH_OK case=Q1989 side=new the suite's check passed on the result of launch 1
+AB_PLAN m2 regime=row_major_to_tile cores=110 block=1x7
+AB_POISON m1 poison_addr=5854848 out_addr=5854848 same=True
+BENCH_OK case=Q1989 side=new the suite's check passed on the result of launch 1
+AB_PLAN m1 regime=row_major_to_tile cores=110 block=1x7

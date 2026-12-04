@@ -1,0 +1,1 @@
+none D_tiny ok=1 BENCH_MEDIAN rows=12 ops=['GenericOpDeviceOperation'] launch1_ns=2200 median_after_first_ns=2219

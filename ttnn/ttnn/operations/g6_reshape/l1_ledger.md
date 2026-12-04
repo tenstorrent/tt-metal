@@ -114,3 +114,70 @@ the same input bytes cross DRAM once, plus `< 2A` rounding per input row per cor
 (flagged shape: 110 reads of 192–256 B instead of 220 of 128 B, split 55/55 over the two NoCs). Under the bank
 split each mover writes ≤ NB/2 groups, so a core still issues ≤ NB writes per (core, bank). Output crossings
 unchanged (1).
+
+## Refinement 6: L1 / sharded placements, rm_page_runs, bfloat8_b tiles
+
+No new CB slot; the existing per-mover slots (0..5) change size only.
+
+- **Placement.** Views (no program) allocate nothing. L1 interleaved copies allocate the output in L1 (the input's
+  placement), on the same cores as the CBs. The CBs are a few KB per core on every measured form, the same budget as
+  before (BB-05 cap unchanged). The tile mover keeps `A = 64` (DRAM alignment, stricter than L1's 16) for its
+  atoms and phase pads. The RM movers take `A` from the buffer type: 16 on L1, so L1 atoms are 16-byte chunks and the
+  bank groups are `NUM_L1_BANKS`. Group write addresses are computed at the write instead of in an NB-entry stack
+  array, so `group_dst` keeps 1 slot. Sharded inputs reach the movers only on views; sharded copies are refused
+  (6b), so no shard-backed CB exists.
+- **rm_page_runs** (both row sizes multiples of `A`). One buffer per mover: `cb_src_stage_m{0,1}`,
+  `stage_depth · align_up(block_pages · W_out·e + A, 64)` B. Live set: the block's stream range (whole output pages),
+  `+A` slack to start it aligned. Producer: mover m's NoC reads. Consumer: mover m's NoC writes, straight from
+  staging. Lifetime: issue → `writes_flushed` before the slot is reused. `cb_dst_image` and `cb_move_plan` are **not
+  allocated** (size 0): no CPU copy happens, because every output page is a contiguous, aligned run of the staged
+  stream. Shares with: nothing else exists. `block_pages` fits the same BB-05 cap through `_fit_block_atoms`.
+  Data movement: each input byte crosses once (one read per input row of the block), each output page once (one
+  write per page). Cross-core traffic: 0.
+- **bfloat8_b tiles** (`tile_face_row` only, `e = 1`, `F = 16`, `atom_rows = 16` = one face band of a tile, tile
+  1088 B = 64 B of exponents + 1024 B of mantissas). Same three buffers per mover, each extended by one region after
+  the existing one:
+  - staging: `+ 2T·(16 + A)` B for the sources' 16-byte face exponent rows (a second read-run stager; offset
+    `kExpStageOff`);
+  - image: `+ 64·block_atoms` B, one exponent section per output tile entry (offset `kExpImageOff`);
+  - plan: `+ 8·2T` B of exponent-copy entries `{src, dst}` and `+ 32` B of store list per tile (≤ two 16-byte
+    exponent-row writes).
+  - Shares with / why not: the exponent regions are live exactly when their mantissa twins are (same gather → permute
+    → store window), so they extend those buffers instead of aliasing them.
+  - Data movement: input mantissas cross once, input exponent rows once per (block, source face column) run. Output
+    mantissas cross once, output exponent rows once per (atom, face).
+  - Host helpers: `_slot_bytes(..., bfp8=True)` and `_bfp8_regions` (single source for the kernel offsets).
+
+## Refinement 6b — read lanes on sharded tile copies
+
+Tile image path only, and only when the input is L1 sharded (`TILE_READ_LANES["sharded"] = 2`; interleaved and
+bfloat8_b keep 1, so their CBs are unchanged). No CB added; two existing buffers grow per mover:
+
+- `cb_src_stage_m{0,1}`: `+ 2T·S·G` B (`G = TILE_READ_GAP_BYTES`, default one face-row `F`). A lane's run may read
+  through a gap of up to `G` bytes of its page, so each copy stages at most `F + G + A` (was `F + A`). Live set and
+  lifetime unchanged (gather → end of permute); a lane's run is staged and issued when the lane is evicted.
+- `cb_move_plan_m{0,1}`: `+ 4·2T·S` B, the block's run table (one 4-byte staging address per run, `≤` one run per
+  copy), after the store list. Written as runs are issued during the walk, read by the copy-entry patch pass after
+  it; same lifetime as the plan (gather → store). Shares with / why not: lives inside the plan page it extends — the
+  copy entries it resolves are in the same page, so it cannot move to staging (written while reads land) or the
+  image (written by the permute that consumes the patched entries).
+- Data movement: output shard placement does not change DRAM/L1 crossings — each input byte is still read once per
+  output face-row that needs it, plus at most `G` read-through bytes per copy (≤ 2x on stride-2 sources); each
+  output byte is written once. Read REQUESTS drop: `(1,1,768,64)->(1,1,1536,32)` HS on 3 cores goes from one 32 B
+  read per output face-row to one read per (page, face-row range) per block.
+
+## Refinement 7 — pad_value fill, page copies, free-L1 budget
+
+- `cb_move_plan_m{0,1}` (tile image path, only with `pad_value` on an output with tile padding):
+  - `+ 64·block_atoms` B of store list (≤ 4 padding writes per tile, `PAD_STORE_EXTRA_BYTES`). The kernel's store
+    region is `kSlEntries = 4 + 2·bf8 + 4·pad` entries per tile; the bf8 exponent copies and the read-lane run table
+    move behind it, so the layout without pad fill is unchanged.
+  - `+ 16·F` B: one face of the pad value at `kPadFaceOff` (= the CB_ALIGN-rounded plan bytes). It is written once at
+    kernel start (one CPU face-row, doubled by 4 local NoC writes), read by the padding writes, and lives the whole
+    kernel.
+  - Shares with / why not: no other buffer is live for the whole kernel; the image is rewritten every block.
+  - Data movement: output padding bytes are written once (native's FillPad pass is a second program).
+- **Page copies** (relabel / shrink): the `rm_page_runs` buffers (`cb_src_stage_m{0,1}` only), with page = one input
+  page. Each input page of the output's extent crosses once, each output page once.
+- **Budget**: `_fit_block_atoms` fits to `_l1_budget()` = min(`L1_OP_BUDGET`, free L1 per bank - `L1_FREE_MARGIN`
+  = 16 KiB) when the device holds less than the budget free.

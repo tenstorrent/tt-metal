@@ -1,0 +1,132 @@
+SAFE_PYTEST: Waiting for device lock...
+SAFE_PYTEST: Device lock acquired
+SAFE_PYTEST: dispatch_timeout=5s
+PRECOMPILE: off (narrow) — kernels compile on demand
+SAFE_PYTEST: python -m tracy -r -p -m pytest -x generated/meta/g6_concat/bench/bench_cases.py::test_bench
+========================================
+2026-11-28 13:38:51.488 | INFO     | __main__:main:381 - Using port 8086
+2026-11-28 13:38:51.488 | INFO     | tracy:run_report_setup:91 - Verifying tracy profiling tools
+2026-11-28 13:38:51.502 | INFO     | __main__:run_workload:420 - Test process started
+2026-11-28 13:38:53.354 | DEBUG    | ttnn:<module>:45 - Initial ttnn.CONFIG:
+Config{cache_path=/home/pmilojevic/.cache/ttnn,model_cache_path=/home/pmilojevic/.cache/ttnn/models,tmp_dir=/tmp/ttnn,enable_model_cache=false,enable_fast_runtime_mode=true,validate_program_args=false,throw_exception_on_fallback=false,enable_logging=false,enable_graph_report=false,enable_graph_python_stack_traces=false,enable_detailed_buffer_report=false,enable_detailed_tensor_report=false,enable_comparison_mode=false,comparison_mode_should_raise_exception=false,comparison_mode_pcc=0.9999,root_report_path=generated/ttnn/reports,report_name=std::nullopt,strict_ccl_topology=false,verify_replicated_shards_on_dump=true,std::nullopt}
+============================= test session starts ==============================
+platform linux -- Python 3.10.19, pytest-9.0.3, pluggy-1.7.0 -- /localdev/pmilojevic/campaign/bh-lb-18/slots/chip7/python_env/bin/python
+cachedir: .pytest_cache
+benchmark: 5.2.3 (defaults: timer=time.perf_counter disable_gc=False min_rounds=5 min_time=0.000005 max_time=1.0 calibration_precision=10 warmup=False warmup_iterations=100000)
+rootdir: /localdev/pmilojevic/campaign/bh-lb-18/slots/chip7
+configfile: pytest.ini
+plugins: anyio-4.16.0, github-actions-annotate-failures-0.3.0, repeat-0.9.4, timeout-2.4.0, split-0.11.0, benchmark-5.2.3, cov-7.0.0, dash-2.15.0
+timeout: 300.0s
+timeout method: signal
+timeout func_only: False
+collecting ... collected 1 item
+
+generated/meta/g6_concat/bench/bench_cases.py::test_bench[qw159] 2026-11-28 13:38:56.631 | info     |          Device | Opening user mode device driver (tt_cluster.cpp:252)
+2026-11-28 13:38:56.631 | info     |             UMD | Cluster constructor started. (cluster.cpp:434)
+2026-11-28 13:38:56.634 | info     |             UMD | Creating TopologyDiscovery for architecture: blackhole (topology_discovery.cpp:137)
+2026-11-28 13:38:56.634 | info     |             UMD | Starting topology discovery. (topology_discovery.cpp:156)
+2026-11-28 13:38:56.640 | info     |             UMD | Established firmware bundle version: 19.17.1 (topology_discovery.cpp:700)
+2026-11-28 13:38:56.640 | info     |             UMD | Completed topology discovery. (topology_discovery.cpp:161)
+2026-11-28 13:38:56.677 | info     |             UMD | Opening local chip ids/PCIe ids: {0}/[4] and remote chip ids {} (cluster.cpp:174)
+2026-11-28 13:38:56.677 | info     |             UMD | IOMMU: enabled (cluster.cpp:148)
+2026-11-28 13:38:56.677 | info     |             UMD | KMD version: 2.9.0 (cluster.cpp:151)
+2026-11-28 13:38:56.677 | info     |             UMD | Cluster constructor completed. (cluster.cpp:893)
+2026-11-28 13:38:56.678 | info     |             UMD | Starting devices in cluster (cluster.cpp:1482)
+2026-11-28 13:38:56.760 | info     |             UMD | Starting devices in cluster completed. (cluster.cpp:1491)
+2026-11-28 13:38:57.375 | info     |     Distributed | Using auto discovery to generate mesh graph. (metal_env.cpp:571)
+2026-11-28 13:38:57.375 | info     |     Distributed | Constructing control plane using auto-discovery (no mesh graph descriptor). (metal_env.cpp:624)
+2026-11-28 13:38:57.380 | warning  |          Device | Overrode compute_with_storage_end [x, y]=[10, 9] (core_descriptor.cpp:233)
+2026-11-28 13:38:57.380 | warning  |          Device | Overrode compute_with_storage_end [x, y]=[10, 9] (core_descriptor.cpp:233)
+2026-11-28 13:38:57.458 | info     |           Metal | Profiler started on device 0 (profiler_initializer.cpp:49)
+
+BENCH_DEVICE arch=Arch.BLACKHOLE worker_grid=11x10
+BENCH_CASE case=qw159 loose_index=20 inputs={'shapes': [[1, 2, 2560], [1, 1, 2560]], 'dim': 1, 'dtype': DataType.BFLOAT16, 'layout': Layout.ROW_MAJOR, 'input_buffers': ['dram', 'l1'], 'memory_config': None} axes: alignment=h_non_aligned concat_dim=h dtype=DataType.BFLOAT16 input_buffer=mixed layout=Layout.ROW_MAJOR output_buffer=dram
+BENCH_IMPL case=qw159 impl=new op_dir=ttnn/ttnn/operations/g6_concat/perf_experiments/pipelined_retire/pipe knobs=default
+Building ncrisc, compile step:
+/localdev/pmilojevic/campaign/bh-lb-18/slots/chip7/runtime/sfpi/compiler/bin/riscv-tt-elf-g++ -O2 -std=c++17 -ftt-nttp -ftt-constinit -ftt-consteval -ftt-no-dyninit -flto=1 -flto-partition=one -ffast-math -fno-finite-math-only -fsigned-zeros -fno-associative-math -fno-exceptions -fno-rtti -fno-use-cxa-atexit -g -MMD -Wall -Werror -Wno-error=deprecated-declarations -Wno-error=multistatement-macros -Wno-error=parentheses -Wno-error=unused-but-set-variable -Wno-unused-variable -Wno-unused-function --param=min-pagesize=0 -mcpu=tt-bh -fno-tree-loop-distribute-patterns -Winvalid-pch -Wno-error=invalid-pch -I. -I.. -I/localdev/pmilojevic/campaign/bh-lb-18/slots/chip7/ -I/localdev/pmilojevic/campaign/bh-lb-18/slots/chip7/ttnn -I/localdev/pmilojevic/campaign/bh-lb-18/slots/chip7/ttnn/cpp -I/localdev/pmilojevic/campaign/bh-lb-18/slots/chip7/tt_metal/hw/inc -I/localdev/pmilojevic/campaign/bh-lb-18/slots/chip7/tt_metal/tt-llk/common -I/localdev/pmilojevic/campaign/bh-lb-18/slots/chip7/tt_metal/tt-llk/tools/include -I/localdev/pmilojevic/campaign/bh-lb-18/slots/chip7/tt_metal/hostdevcommon/api -I/localdev/pmilojevic/campaign/bh-lb-18/slots/chip7/tt_metal/api/ -I/localdev/pmilojevic/campaign/bh-lb-18/slots/chip7/tt_metal/hw/ckernels/blackhole/metal/common -I/localdev/pmilojevic/campaign/bh-lb-18/slots/chip7/tt_metal/hw/ckernels/blackhole/metal/llk_io -I/localdev/pmilojevic/campaign/bh-lb-18/slots/chip7/tt_metal/hw/inc/internal/tt-1xx -I/localdev/pmilojevic/campaign/bh-lb-18/slots/chip7/tt_metal/hw/inc/internal/tt-1xx/blackhole -I/localdev/pmilojevic/campaign/bh-lb-18/slots/chip7/tt_metal/hw/inc/internal/tt-1xx/blackhole/blackhole_defines -I/localdev/pmilojevic/campaign/bh-lb-18/slots/chip7/tt_metal/hw/inc/internal/tt-1xx/blackhole/noc -I/localdev/pmilojevic/campaign/bh-lb-18/slots/chip7/tt_metal/tt-llk/tt_llk_blackhole/common/inc -I/localdev/pmilojevic/campaign/bh-lb-18/slots/chip7/tt_metal/tt-llk/tt_llk_blackhole/llk_lib -I/localdev/pmilojevic/campaign/bh-lb-18/slots/chip7/tt_metal/tt-llk/tt_llk_blackhole/llk_lib/hal -I/localdev/pmilojevic/campaign/bh-lb-18/slots/chip7/tt_metal/hw/firmware/src/tt-1xx -I/localdev/pmilojevic/campaign/bh-lb-18/slots/chip7/ttnn/ttnn/operations/g6_concat/perf_experiments/pipelined_retire/pipe/g6_concat/kernels -include /localdev/pmilojevic/campaign/bh-lb-18/slots/chip7/generated/chip_scope/cache/tt-metal-cache/pch/303e2f2fa2d6ebd6/pch.h -DIS_NOT_POW2_NUM_L1_BANKS=1 -DLOG_BASE_2_OF_NUM_DRAM_BANKS=3 -DNUM_DRAM_BANKS=8 -DNUM_L1_BANKS=110 -DPCIE_NOC_X=19 -DPCIE_NOC_Y=24 -DTENSIX_FIRMWARE -DLOCAL_MEM_EN=0 -DPROFILE_KERNEL=1 -DPROFILER_FULL_HOST_BUFFER_SIZE_PER_RISC=48000 -DL1_ECC_HALT -DPROCESSOR_INDEX=1 -DCOMPILE_FOR_NCRISC -DPROGRAMMABLE_CORE_TYPE=0 -DARCH_BLACKHOLE -DDISPATCH_MESSAGE_ADDR=4290184248 -DKERNEL_BUILD -DNOC_INDEX=0 -DNOC_MODE=0 -DFULL_KERNEL_NAME="g6_concat_page_reader/17946356891460191845/" -DKERNEL_COMPILE_TIME_ARGS=0,5120,0,0,5120,0,0,2,2,0,2,5120,0,5120 -c -o /localdev/pmilojevic/campaign/bh-lb-18/slots/chip7/generated/chip_scope/cache/tt-metal-cache9957800640679114378/kernels/g6_concat_page_reader/17946356891460191845/ncrisc/ncrisck.2606112562136595702_768890.o /localdev/pmilojevic/campaign/bh-lb-18/slots/chip7/tt_metal/hw/firmware/src/tt-1xx/ncrisck.cc -MF /localdev/pmilojevic/campaign/bh-lb-18/slots/chip7/generated/chip_scope/cache/tt-metal-cache9957800640679114378/kernels/g6_concat_page_reader/17946356891460191845/ncrisc/ncrisck.2606112562136595702_768890.d
+In file included from /localdev/pmilojevic/campaign/bh-lb-18/slots/chip7/tt_metal/hw/inc/internal/dataflow/dataflow_api_raw.h:8,
+                 from /localdev/pmilojevic/campaign/bh-lb-18/slots/chip7/tt_metal/hw/inc/api/dataflow/dataflow_api.h:16,
+                 from /localdev/pmilojevic/campaign/bh-lb-18/slots/chip7/tt_metal/hw/inc/internal/firmware_common.h:23,
+                 from /localdev/pmilojevic/campaign/bh-lb-18/slots/chip7/tt_metal/hw/firmware/src/tt-1xx/ncrisck.cc:17:
+/localdev/pmilojevic/campaign/bh-lb-18/slots/chip7/tt_metal/hw/inc/api/debug/kernel_profiler.hpp: In function 'void kernel_profiler::quick_push()':
+/localdev/pmilojevic/campaign/bh-lb-18/slots/chip7/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:32:22: note: '#pragma message: PROFILER-NOC-QUICK-PUSH,/localdev/pmilojevic/campaign/bh-lb-18/slots/chip7/tt_metal/hw/inc/api/debug/kernel_profiler.hpp,650,KERNEL_PROFILER'
+   32 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/localdev/pmilojevic/campaign/bh-lb-18/slots/chip7/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:42:5: note: in expansion of macro 'DO_PRAGMA'
+   42 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name))); \
+      |     ^~~~~~~~~
+/localdev/pmilojevic/campaign/bh-lb-18/slots/chip7/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:650:5: note: in expansion of macro 'SrcLocNameToHash'
+  650 |     SrcLocNameToHash("PROFILER-NOC-QUICK-PUSH");
+      |     ^~~~~~~~~~~~~~~~
+/localdev/pmilojevic/campaign/bh-lb-18/slots/chip7/tt_metal/hw/firmware/src/tt-1xx/ncrisck.cc: In function 'uint32_t _start()':
+/localdev/pmilojevic/campaign/bh-lb-18/slots/chip7/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:32:22: note: '#pragma message: NCRISC-KERNEL,/localdev/pmilojevic/campaign/bh-lb-18/slots/chip7/tt_metal/hw/firmware/src/tt-1xx/ncrisck.cc,70,KERNEL_PROFILER'
+   32 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/localdev/pmilojevic/campaign/bh-lb-18/slots/chip7/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1072:5: note: in expansion of macro 'DO_PRAGMA'
+ 1072 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |     ^~~~~~~~~
+/localdev/pmilojevic/campaign/bh-lb-18/slots/chip7/tt_metal/hw/firmware/src/tt-1xx/ncrisck.cc:70:5: note: in expansion of macro 'DeviceZoneScopedMainChildN'
+   70 |     DeviceZoneScopedMainChildN("NCRISC-KERNEL");
+      |     ^~~~~~~~~~~~~~~~~~~~~~~~~~
+BENCH_LAUNCHES case=qw159 call=1 launches=12 keep=first programs_per_launch=1 first_op=1 last_op=12 last_trace_id=12288
+BENCH_OK case=qw159 the suite's check passed on the result of launch 1
+PASSED2026-11-28 13:38:58.652 | info     |           Metal | Device kernel duration perf summary (device=0): count=12, min=1016ns, avg=1038.0ns, max=1049ns (profiler_analysis.cpp:729)
+2026-11-28 13:38:58.652 | info     |           Metal | Device kernel duration perf histogram (device=0): (buckets=10, bucket_size=100ns, range=[1000..2000), underflow(<1000ns)=0, overflow(>=2000ns)=0) (profiler_analysis.cpp:772)
+2026-11-28 13:38:58.652 | info     |           Metal |   [        1000 ..         1100) |########################################|       12 (profiler_analysis.cpp:777)
+2026-11-28 13:38:58.652 | info     |           Metal |   [        1100 ..         1200) |                                        |        0 (profiler_analysis.cpp:777)
+2026-11-28 13:38:58.652 | info     |           Metal |   [        1200 ..         1300) |                                        |        0 (profiler_analysis.cpp:777)
+2026-11-28 13:38:58.652 | info     |           Metal |   [        1300 ..         1400) |                                        |        0 (profiler_analysis.cpp:777)
+2026-11-28 13:38:58.652 | info     |           Metal |   [        1400 ..         1500) |                                        |        0 (profiler_analysis.cpp:777)
+2026-11-28 13:38:58.652 | info     |           Metal |   [        1500 ..         1600) |                                        |        0 (profiler_analysis.cpp:777)
+2026-11-28 13:38:58.652 | info     |           Metal |   [        1600 ..         1700) |                                        |        0 (profiler_analysis.cpp:777)
+2026-11-28 13:38:58.652 | info     |           Metal |   [        1700 ..         1800) |                                        |        0 (profiler_analysis.cpp:777)
+2026-11-28 13:38:58.652 | info     |           Metal |   [        1800 ..         1900) |                                        |        0 (profiler_analysis.cpp:777)
+2026-11-28 13:38:58.652 | info     |           Metal |   [        1900 ..         2000) |                                        |        0 (profiler_analysis.cpp:777)
+
+
+- generated xml file: /localdev/pmilojevic/campaign/bh-lb-18/slots/chip7/generated/test_reports/most_recent_tests.xml -
+============================= slowest 25 durations =============================
+1.53s setup    generated/meta/g6_concat/bench/bench_cases.py::test_bench[qw159]
+0.46s call     generated/meta/g6_concat/bench/bench_cases.py::test_bench[qw159]
+0.03s teardown generated/meta/g6_concat/bench/bench_cases.py::test_bench[qw159]
+============================== 1 passed in 2.22s ===============================
+2026-11-28 13:38:59.835 | info     |    BuildKernels | JIT cache stats: 20/21 hits (95.2%) [20 cached, 0 build-once dedup, 0 merged artifacts, 0 merged genfiles] (build_cache_telemetry.cpp:362)
+2026-11-28 13:38:59.835 | info     |    BuildKernels | JIT telemetry: 40 registered TelemetryTokens (build_cache_telemetry.cpp:510)
+2026-11-28 13:38:59.844 | info     |          Device | Closing user mode device drivers (tt_cluster.cpp:605)
+2026-11-28 13:38:59.844 | info     |             UMD | Closing devices in cluster (cluster.cpp:1496)
+2026-11-28 13:38:59.861 | info     |             UMD | Closing devices in cluster completed. (cluster.cpp:1506)
+2026-11-28 13:38:59.861 | info     |             UMD | Cluster destructor started. (cluster.cpp:1227)
+2026-11-28 13:38:59.861 | info     |             UMD | Cluster destructor completed. (cluster.cpp:1240)
+2026-11-28 13:39:00.831 | INFO     | __main__:main:494 - Copying /localdev/pmilojevic/campaign/bh-lb-18/slots/chip7/generated/profiler/.logs/tracy_profile_log_host.tracy to /localdev/pmilojevic/campaign/bh-lb-18/slots/chip7/build/profiler/build_wasm/traces/bench_cases_2026_11_28_13_39_00.tracy
+2026-11-28 13:39:00.832 | INFO     | __main__:main:497 - Copied /localdev/pmilojevic/campaign/bh-lb-18/slots/chip7/generated/profiler/.logs/tracy_profile_log_host.tracy to /localdev/pmilojevic/campaign/bh-lb-18/slots/chip7/build/profiler/build_wasm/traces/bench_cases_2026_11_28_13_39_00.tracy
+2026-11-28 13:39:00.833 | INFO     | __main__:main:506 - embed.tracy -> traces/bench_cases_2026_11_28_13_39_00.tracy
+2026-11-28 13:39:00.833 | INFO     | tracy.serve_wasm:launch_server_subprocess:308 - Tracy WASM web UI disabled (--no-web-server / TRACY_NO_WEB_SERVER); not starting a server.
+2026-11-28 13:39:00.977 | INFO     | tracy:generate_report:162 - Host side ops time report generated at /localdev/pmilojevic/campaign/bh-lb-18/slots/chip7/generated/profiler/.logs/tracy_ops_times.csv
+2026-11-28 13:39:00.988 | INFO     | tracy:generate_report:173 - Host side ops data report generated at /localdev/pmilojevic/campaign/bh-lb-18/slots/chip7/generated/profiler/.logs/tracy_ops_data.csv
+2026-11-28 13:39:00.988 | INFO     | tracy.process_ops_logs:import_tracy_op_logs:430 - Importing ops logs
+/localdev/pmilojevic/campaign/bh-lb-18/slots/chip7/tools/tracy/process_ops_logs.py:535: DtypeWarning: Columns (3,4,8) have mixed types. Specify dtype option on import or set low_memory=False.
+  df = pd.read_csv(tracyOpTimesLog)
+2026-11-28 13:39:01.275 | INFO     | tracy.perf_counter_analysis:get_device_op_data:420 - Getting device ops
+2026-11-28 13:39:01.275 | INFO     | tracy.process_ops_logs:append_device_data:995 - Appending device data
+Traceback (most recent call last):
+  File "/home/pmilojevic/.local/share/uv/python/cpython-3.10-linux-x86_64-gnu/lib/python3.10/runpy.py", line 196, in _run_module_as_main
+    return _run_code(code, main_globals, None,
+  File "/home/pmilojevic/.local/share/uv/python/cpython-3.10-linux-x86_64-gnu/lib/python3.10/runpy.py", line 86, in _run_code
+    exec(code, run_globals)
+  File "/localdev/pmilojevic/campaign/bh-lb-18/slots/chip7/tools/tracy/__main__.py", line 538, in <module>
+    main()
+  File "/localdev/pmilojevic/campaign/bh-lb-18/slots/chip7/tools/tracy/__main__.py", line 514, in main
+    generate_report(
+  File "/localdev/pmilojevic/campaign/bh-lb-18/slots/chip7/tools/tracy/__init__.py", line 175, in generate_report
+    process_ops(
+  File "/localdev/pmilojevic/campaign/bh-lb-18/slots/chip7/tools/tracy/process_ops_logs.py", line 1859, in process_ops
+    deviceOps, traceOps = append_device_data(
+  File "/localdev/pmilojevic/campaign/bh-lb-18/slots/chip7/tools/tracy/process_ops_logs.py", line 1006, in append_device_data
+    host_ops_by_device = _enrich_ops_from_perf_csv(host_ops_by_device, device_perf_by_device, traceReplays)
+  File "/localdev/pmilojevic/campaign/bh-lb-18/slots/chip7/tools/tracy/process_ops_logs.py", line 723, in _enrich_ops_from_perf_csv
+    assert candidates, (
+AssertionError: Device data missing: Op 13312 not present in cpp_device_perf_report.csv for device 0 (trace_id=None)
+========================================
+SAFE_PYTEST_RESULT: FAIL (pytest exit code: 1; wrapper exit: 1)
+========================================
+SAFE_PYTEST_TOTAL_RUNTIME: 0m12s (12s total, device-lock-acquired -> exit)
