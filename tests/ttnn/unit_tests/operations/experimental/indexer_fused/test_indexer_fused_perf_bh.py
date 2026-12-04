@@ -24,7 +24,7 @@ import ttnn
 from models.common.ci_failure import assert_perf_gate
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import model_fabric_payload
 from tests.ttnn.unit_tests.operations.experimental.indexer_fused.indexer_fused_test_utils import IndexerCase
-from tests.ttnn.profiling.realtime_profiler_utils import profile_realtime_program, require_realtime_profiler
+from tt_py_test_utils_common.realtime_profiler_utils import profile_realtime_program, require_realtime_profiler
 from tt_py_test_utils_common.utility_functions import run_for_blackhole, skip_with_llk_assert, skip_with_watcher
 
 REPLAYS = 10
