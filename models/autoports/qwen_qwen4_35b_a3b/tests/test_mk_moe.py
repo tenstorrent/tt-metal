@@ -150,7 +150,7 @@ def compare(dev: dict, ref: dict) -> dict:
 # ---------------------------------------------------------------------------------------------------------------------
 # device
 # ---------------------------------------------------------------------------------------------------------------------
-def build(mesh, mw, B, *, ids_stored=None, wdtype="bf8", probe=True, n_router=None):
+def build(mesh, mw, B, *, ids_stored=None, wdtype="bf8", probe=True, n_router=None, tiny=False):
     import ttnn
     from models.autoports.qwen_qwen4_35b_a3b.tests.test_mk_matvec import x_tensor
     from models.autoports.qwen_qwen4_35b_a3b.tt.mk.builder import MkBuilder
@@ -158,7 +158,7 @@ def build(mesh, mw, B, *, ids_stored=None, wdtype="bf8", probe=True, n_router=No
     from models.autoports.qwen_qwen4_35b_a3b.tt.mk.matvec import XFeed
     from models.autoports.qwen_qwen4_35b_a3b.tt.mk.moe_stage import ROUTER_CORES, add_moe
 
-    b = MkBuilder(mesh, batch=B, probe=probe)
+    b = MkBuilder(mesh, batch=B, probe=probe, tiny=tiny)
     xt = x_tensor(mesh, torch.zeros(B, H), b.tr)
     xf = b.add(XFeed("x", PRODUCER, H, x_dram=xt))
     v = 2048 if B > 16 else 64 * B
@@ -235,7 +235,7 @@ def gold(layer):
     return d.get("decode", d)
 
 
-def run(mesh, layer, batches, *, wdtype, mhz, iters, n_router=None):
+def run(mesh, layer, batches, *, wdtype, mhz, iters, n_router=None, tiny=False):
     import ttnn
     from models.autoports.qwen_qwen4_35b_a3b.reference.weights import Checkpoint
     from models.autoports.qwen_qwen4_35b_a3b.tt.mk.moe_stage import MoeWeights
@@ -262,7 +262,9 @@ def run(mesh, layer, batches, *, wdtype, mhz, iters, n_router=None):
                 refs = [(f"step{s}", sl(gref, s), sl(ref8, s), gx[s : s + 1]) for s in range(8)]
             else:
                 refs = [("8users", gref, ref8, gx)]
-        b, prog, m, sink, res, set_x = build(mesh, mw, B, ids_stored=ids_stored, wdtype=wdtype, n_router=n_router)
+        b, prog, m, sink, res, set_x = build(
+            mesh, mw, B, ids_stored=ids_stored, wdtype=wdtype, n_router=n_router, tiny=tiny
+        )
         per = []
         for tag, gr, rf, x in refs:
             set_x(x)
@@ -323,6 +325,7 @@ def main():
     ap.add_argument(
         "--n-router", type=int, default=None, help="router cores (2 workers each; default 8 / 16 for B > 8)"
     )
+    ap.add_argument("--tiny", action="store_true", help="tiny [TR, 32] activation tiles")
     a = ap.parse_args()
     from models.autoports.qwen_qwen4_35b_a3b.tt.mk.mesh import close_mesh, open_mesh
 
@@ -330,7 +333,9 @@ def main():
     out = []
     try:
         for layer in a.layers:
-            out += run(mesh, layer, a.batches, wdtype=a.wdtype, mhz=a.mhz, iters=a.iters, n_router=a.n_router)
+            out += run(
+                mesh, layer, a.batches, wdtype=a.wdtype, mhz=a.mhz, iters=a.iters, n_router=a.n_router, tiny=a.tiny
+            )
             gc.collect()
     finally:
         close_mesh(mesh)

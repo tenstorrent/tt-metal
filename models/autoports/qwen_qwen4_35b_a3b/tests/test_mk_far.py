@@ -22,7 +22,7 @@ import sys
 import torch
 
 import ttnn
-from models.autoports.qwen_qwen4_35b_a3b.tt.mk.builder import TILE, MkBuilder
+from models.autoports.qwen_qwen4_35b_a3b.tt.mk.builder import TILE, MkBuilder, tiny_rows_for
 from models.autoports.qwen_qwen4_35b_a3b.tt.mk.far_stage import ArOut, FabricAllReduceStage, FarMatvec, FarSink
 from models.autoports.qwen_qwen4_35b_a3b.tt.mk.matvec import Matvec, OutL1, XFeed
 from models.autoports.qwen_qwen4_35b_a3b.tt.mk.mesh import close_mesh, open_mesh
@@ -50,14 +50,14 @@ def set_x(mesh, xt, x, tr):
     ttnn.copy_host_to_device_tensor(h, xt)
 
 
-def build(mesh, B, ws, xt, *, sched, probe):
+def build(mesh, B, ws, xt, *, sched, probe, tiny=False):
     """(reference program: matvec -> DRAM, all-reduce program, ar, mv, sink, result buffer)"""
-    ref = MkBuilder(mesh, batch=B)
+    ref = MkBuilder(mesh, batch=B, tiny=tiny)
     xf = ref.add(XFeed("x", PRODUCER, K, x_dram=xt))
     mv_ref = ref.add(Matvec("mv", ws, xf, out_dtype="bf16"))
     prog_ref = ref.build()
 
-    b = MkBuilder(mesh, batch=B, probe=probe)
+    b = MkBuilder(mesh, batch=B, probe=probe, tiny=tiny)
     xf = b.add(XFeed("x", PRODUCER, K, x_dram=xt))
     v = 2048 if B > 16 else 64 * B
     res = b.l1_sharded([SINK], [1, 64 * v // 4], "u32")
@@ -118,10 +118,10 @@ def timing(prog, ar, mv, sink, b_readers, mhz):
 def run_b(mesh, B, args):
     torch.manual_seed(B)
     ws = [torch.randn(K, N) / K**0.5 for _ in range(4)]
-    tr = 16 if B <= 16 else 32
+    tr = tiny_rows_for(B) if args.tiny else (16 if B <= 16 else 32)
     x = torch.randn(B, K).bfloat16().float()
     xt = x_tensor(mesh, x, tr)
-    prog_ref, mv_ref, prog, ar, mv, sink, res = build(mesh, B, ws, xt, sched=args.sched, probe=True)
+    prog_ref, mv_ref, prog, ar, mv, sink, res = build(mesh, B, ws, xt, sched=args.sched, probe=True, tiny=args.tiny)
     print(f"B={B}: schedule {['mcast', 'rs'][ar.sched]} lanes {ar.lanes} QP={ar.geom.qp} PT={ar.geom.pt} "
           f"V={ar.geom.v} nbuf={ar.nbuf}", flush=True)  # fmt: skip
     ok = True
@@ -244,6 +244,7 @@ def main():
     ap.add_argument("--mhz", type=float, default=1350.0)
     ap.add_argument("--json", default="")
     ap.add_argument("--ar-first", action="store_true")
+    ap.add_argument("--tiny", action="store_true", help="tiny [TR, 32] activation tiles (TR = B rounded up to 2^k)")
     ap.add_argument("--chain", type=int, default=0, help="R > 2: chain timing (period with / without all-reduce)")
     args = ap.parse_args()
     args.gen0 = 0
