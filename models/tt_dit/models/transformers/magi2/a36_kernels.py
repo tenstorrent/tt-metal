@@ -305,6 +305,142 @@ def qk_norm_rope(q: ttnn.Tensor, k: ttnn.Tensor, wq: ttnn.Tensor, wk: ttnn.Tenso
     return oq, ok
 
 
+# a68 (stage 4 session 19, small ops around the preview attention), bit-identical data movement:
+# qkh: qk_norm_rope reading q / k from the qkv matmul's output and writing q / k / v per CFG segment in the layout
+#   ring SDPA reads (no nlp_create_qkv_heads, no per-segment slices); the compute kernel is qk_norm_rope's.
+# gseg: gate_mul_g reading the SDPA's per-segment outputs (no concat, no nlp_concat_heads).
+# MAGI2_A68=0 turns both off, MAGI2_A68_QKH / MAGI2_A68_GSEG each.
+_A68 = os.environ.get("MAGI2_A68", "1") == "1"
+for _k in ("qkh", "gseg"):
+    A36[_k] = os.environ.get(f"MAGI2_A68_{_k.upper()}", "1" if _A68 else "0") == "1"
+QK_V = 8
+
+
+def qkv_heads_norm_rope(qkv: ttnn.Tensor, heads: int, r0: int, wq: ttnn.Tensor, wk: ttnn.Tensor, cos: ttnn.Tensor,
+                        sin_s: ttnn.Tensor, *, eps: float, half: int) -> list[ttnn.Tensor]:  # fmt: skip
+    """a68 "qkh": nlp_create_qkv_heads(qkv, heads, heads) -> q, k, v [1, H, R, 128]; q / k = qk_norm_rope(q, k, ...);
+    then each sliced to the row segments [0, r0) and [r0, R) (r0 = R: one segment) as one op. qkv [1, 1, R, 3 H 128]
+    bf16 -> [q_0, k_0, v_0] (+ [q_1, k_1, v_1]) bf16 [1, H, R_s, 128]; the same values (qk_norm_rope's compute kernel)."""
+    for t in (wq, wk, cos, sin_s):
+        assert _ok(t, ttnn.float32), (t.dtype, t.layout)
+    assert _ok(qkv, ttnn.bfloat16), (qkv.dtype, qkv.layout)
+    D = 4 * TILE
+    R = qkv.padded_shape[-2]
+    assert list(qkv.padded_shape) == [1, 1, R, 3 * heads * D] and qkv.shape[-1] == 3 * heads * D, qkv.shape
+    assert qkv.shape[-2] == R and R % TILE == 0 and r0 % TILE == 0 and 0 < r0 <= R, (qkv.shape, r0)
+    assert half > 0 and half % 16 == 0 and 2 * half <= D, half
+    assert list(cos.padded_shape)[-2:] == [R, D] and list(sin_s.padded_shape) == list(cos.padded_shape)
+    assert list(wq.padded_shape)[-2:] == [TILE, D] and list(wk.padded_shape)[-2:] == [TILE, D]
+    rt, r0t = R // TILE, r0 // TILE
+    ut = heads * rt
+    device = qkv.device()
+    mc = qkv.memory_config()
+    segs = [(0, r0)] + ([(r0, R)] if r0 < R else [])
+    outs = [[ttnn.allocate_tensor_on_device(ttnn.Shape([1, heads, b - a, D]), ttnn.bfloat16, ttnn.TILE_LAYOUT, device,
+                                            mc) for _ in range(3)] for a, b in segs]  # fmt: skip
+    q0, k0, v0 = outs[0]
+    q1, k1, v1 = outs[-1]  # one segment: the same tensors (never addressed: r < R0T always)
+    io = [qkv, wq, wk, cos, sin_s] + [t for o in outs for t in o]
+    rmaj = bool(A36["qkrm"])
+    key = ("qkh", id(device), rt, r0t, heads, half, f32_bits(eps), rmaj) + tuple(
+        t.memory_config().buffer_type for t in io[:6])
+    hit = _PROGRAMS.get(key)
+    if hit is None:
+        grid = device.compute_with_storage_grid_size()
+        total = 2 * ut
+        _, cores = _plan(total, grid)
+        wd = _work_defines(total, grid) + [("V_TOTAL", str(ut))] + (
+            [("QK_RMAJ", "1"), ("QK_RTM", str(rt))] if rmaj else [])
+        f = lambda i, n: _cb(cores, i, n, ttnn.float32, F32_TILE)  # noqa: E731
+        cbs = [_cb(cores, QK_X, 8, ttnn.bfloat16, BF16_TILE), f(QK_CS, 16), f(QK_W, 8), f(QK_RS, 1), f(QK_N, 4),
+               f(QK_NR, 4), f(QK_ROT, 4), f(QK_Z, 1), _cb(cores, QK_V, 4, ttnn.bfloat16, BF16_TILE),
+               _cb(cores, QK_OUT, 2, ttnn.bfloat16, BF16_TILE)]  # fmt: skip
+        reader_ct = [QK_X, QK_CS, QK_W, QK_NR, QK_ROT, QK_Z, ut, rt, half // 16, QK_V, r0t]
+        for t in (qkv, wq, wk, cos, sin_s, v0, v1):
+            reader_ct += ttnn.TensorAccessorArgs(t).get_compile_time_args()
+        writer_ct = [QK_OUT, ut, rt, r0t]
+        for t in (q0, k0, q1, k1):
+            writer_ct += ttnn.TensorAccessorArgs(t).get_compile_time_args()
+        compute_ct = [QK_X, QK_CS, QK_W, QK_RS, QK_N, QK_NR, QK_ROT, QK_OUT, ut, f32_bits(1.0 / D), f32_bits(eps)]
+        cfg = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True)
+        modes = [ttnn.UnpackToDestMode.Default] * 64
+        for idx in (QK_CS, QK_W, QK_RS, QK_N, QK_ROT):
+            modes[idx] = ttnn.UnpackToDestMode.UnpackToDestFp32
+        cfg.unpack_to_dest_mode = modes
+        kernels = [
+            ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "reader_a68_qkh.cpp"), core_ranges=cores,
+                                  compile_time_args=reader_ct, runtime_args=ttnn.RuntimeArgs(),
+                                  common_runtime_args=[0] * 7, config=ttnn.ReaderConfigDescriptor(), defines=wd),
+            ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "writer_a68_qkh.cpp"), core_ranges=cores,
+                                  compile_time_args=writer_ct, runtime_args=ttnn.RuntimeArgs(),
+                                  common_runtime_args=[0] * 4, config=ttnn.WriterConfigDescriptor(), defines=wd),
+            ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "compute_a36_qknr.cpp"), core_ranges=cores,
+                                  compile_time_args=compute_ct, runtime_args=ttnn.RuntimeArgs(), config=cfg,
+                                  defines=wd),
+        ]  # fmt: skip
+        phash = zlib.crc32(repr(key[:1] + key[2:]).encode()) | (0x6D686368 << 32)
+        hit = _PROGRAMS[key] = (kernels, cbs, phash)
+    kernels, cbs, phash = hit
+    _launch(io, kernels, cbs, phash, [qkv, wq, wk, cos, sin_s, v0, v1], [q0, k0, q1, k1])
+    return [t for o in outs for t in o]
+
+
+def gate_mul_gseg(outs: list[ttnn.Tensor], g: ttnn.Tensor, head_tiles: int) -> ttnn.Tensor:
+    """a68 "gseg": gate_mul_g(nlp_concat_heads(concat(outs, dim=2)), g, head_tiles) as one op: outs = the SDPA's
+    per-segment outputs [1, H, R_s, 128] bf16 (one or two), g [1, 1, R, 32] bf16 -> bf16 [1, 1, R, H * 128]."""
+    assert 1 <= len(outs) <= 2 and _ok(g, ttnn.bfloat16), (len(outs), g.dtype)
+    for t in outs:
+        assert _ok(t, ttnn.bfloat16) and t.shape[-1] == t.padded_shape[-1] == head_tiles * TILE, t.padded_shape
+        assert t.shape[-2] == t.padded_shape[-2] and t.shape[-2] % TILE == 0, t.shape
+    H = outs[0].shape[1]
+    assert all(t.shape[1] == H for t in outs) and H <= TILE
+    R = sum(t.shape[-2] for t in outs)
+    r0 = outs[0].shape[-2]
+    assert g.padded_shape[-1] == TILE and _rows(g) == R, (g.padded_shape, R)
+    ct = H * head_tiles
+    device = g.device()
+    res = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, R, ct * TILE]), ttnn.bfloat16, ttnn.TILE_LAYOUT, device,
+                                         outs[0].memory_config())  # fmt: skip
+    a0, a1 = outs[0], outs[-1]
+    io = list(outs) + [g, res]
+    rt = R // TILE
+    key = ("gseg", id(device), rt, r0 // TILE, ct, head_tiles) + tuple(t.memory_config().buffer_type for t in io)
+    hit = _PROGRAMS.get(key)
+    if hit is None:
+        grid = device.compute_with_storage_grid_size()
+        total = rt * ct
+        _, cores = _plan(total, grid)
+        wd = _work_defines(total, grid)
+        cbs = [_cb(cores, EW_A, 2, ttnn.bfloat16, BF16_TILE), _cb(cores, EW_B, 2, ttnn.float32, F32_TILE),
+               _cb(cores, EW_G, 1, ttnn.bfloat16, BF16_TILE), _cb(cores, EW_OUT, 2, ttnn.bfloat16, BF16_TILE)]  # fmt: skip
+        reader_ct = [EW_A, EW_B, EW_G, ct, head_tiles, rt, r0 // TILE]
+        for t in (a0, a1, g):
+            reader_ct += ttnn.TensorAccessorArgs(t).get_compile_time_args()
+        writer_ct = [EW_OUT, 1, ct] + ttnn.TensorAccessorArgs(res).get_compile_time_args()
+        cfg = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True)
+        modes = [ttnn.UnpackToDestMode.Default] * 64
+        modes[EW_B] = ttnn.UnpackToDestMode.UnpackToDestFp32
+        cfg.unpack_to_dest_mode = modes
+        bits = lambda v: f"{f32_bits(v)}u"  # noqa: E731
+        cd = wd + [("EW_OP", str(OP_GATE)), ("B7", bits(7.0)), ("BM7", bits(-7.0)), ("B1702", bits(1.702)),
+                   ("B1", bits(1.0))]  # fmt: skip
+        kernels = [
+            ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "reader_a68_gexps.cpp"), core_ranges=cores,
+                                  compile_time_args=reader_ct, runtime_args=ttnn.RuntimeArgs(),
+                                  common_runtime_args=[0, 0, 0], config=ttnn.ReaderConfigDescriptor(), defines=wd),
+            ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "writer_mhc_mix.cpp"), core_ranges=cores,
+                                  compile_time_args=writer_ct, runtime_args=ttnn.RuntimeArgs(),
+                                  common_runtime_args=[0], config=ttnn.WriterConfigDescriptor(), defines=wd),
+            ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "compute_a36_pair.cpp"), core_ranges=cores,
+                                  compile_time_args=[EW_A, EW_B, EW_OUT], runtime_args=ttnn.RuntimeArgs(),
+                                  config=cfg, defines=cd),
+        ]  # fmt: skip
+        phash = zlib.crc32(repr(key[:1] + key[2:]).encode()) | (0x6D686369 << 32)
+        hit = _PROGRAMS[key] = (kernels, cbs, phash)
+    kernels, cbs, phash = hit
+    return _launch([a0, a1, g, res] if len(outs) == 2 else [a0, g, res], kernels, cbs, phash, [a0, a1, g], [res])
+
+
 RT_S, RT_M, RT_RAW, RT_D, RT_OUT = 0, 1, 2, 3, 16
 
 

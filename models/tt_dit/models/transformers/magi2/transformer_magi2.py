@@ -621,6 +621,10 @@ class PreviewAttention(Module):
         else:
             g = self.linear_g(x, m)
             qkv = self.linear_qkv(x, m, weight=self._qkv_weight(self.linear_qkv.uses_kcat(m)) if fused_qk else None)
+            segs = self._qkh(qkv, rope, logical_n) if not fused_qk and m is None else None
+            if segs is not None:  # a68: head split + q / k norm + RoPE + segment slices as one op
+                ttnn.deallocate(qkv)
+                return self._attend_gate_segs(segs, g, logical_n, m)
             q_h, k_h, v = ttnn.experimental.nlp_create_qkv_heads(qkv, num_heads=hl, num_kv_heads=hl,
                                                                  transpose_k_heads=False)  # fmt: skip
         perm = self.head_perm
@@ -650,6 +654,80 @@ class PreviewAttention(Module):
                 return to_bf16(self.layout.linear_all_reduce(self.linear_proj, got, m))
         out = self._gate_ref(out, g, expand)
         return to_bf16(self.layout.linear_all_reduce(self.linear_proj, out, m))
+
+    def _segments(self, r: int, logical_n) -> list[tuple[int, int, int]]:
+        return list(logical_n) if isinstance(logical_n, (list, tuple)) else [(0, r, logical_n)]
+
+    def _qkh(self, qkv: ttnn.Tensor, rope, logical_n) -> list[tuple] | None:
+        """a68 "qkh": per row segment (q, k, v) [1, hl, R_s, 128] bf16 from the qkv matmul output in one op
+        (a36k.qkv_heads_norm_rope: the a36 q / k norm + RoPE kernel, bit-identical, self-checked on the first call per
+        shape against nlp_create_qkv_heads + the exact norm / RoPE + slices); None when it does not apply."""
+        from . import eltwise_kernel as ek
+        from . import layers_magi2 as lm
+
+        hl = self.local_heads
+        r = qkv.shape[2]
+        segs = self._segments(r, logical_n)
+        half = getattr(rope, "half", 0)
+        if not (a36k.A36["qkh"] and a36k.A36["qk"] and ek.ROPE["on"] and ek.ROPE_ROT["on"] and lm.ELTWISE["on"]
+                and lm.SUMSQ["on"] and getattr(rope, "sin_s", None) is not None and half % 16 == 0 and half > 0
+                and self.q_norm.eps == self.k_norm.eps and 1 <= len(segs) <= 2 and segs[0][0] == 0
+                and segs[-1][1] == r and (len(segs) == 1 or segs[0][1] == segs[1][0]) and segs[0][1] % 32 == 0
+                and qkv.padded_shape[-2] == r and r % 32 == 0 and qkv.shape[-1] == 3 * hl * HEAD_DIM
+                and a36k._ok(qkv, ttnn.bfloat16) and rope.cos.padded_shape[-2] == r
+                and all(a36k._ok(t, ttnn.float32) for t in (rope.cos, rope.sin_s))):  # fmt: skip
+            return None
+        wq, wk = self.q_norm._weight_bcast(), self.k_norm._weight_bcast()
+        r0 = segs[0][1]
+
+        def fast():
+            return tuple(a36k.qkv_heads_norm_rope(qkv, hl, r0, wq, wk, rope.cos, rope.sin_s, eps=self.q_norm.eps,
+                                                  half=half))  # fmt: skip
+
+        def ref():
+            q_h, k_h, v = ttnn.experimental.nlp_create_qkv_heads(qkv, num_heads=hl, num_kv_heads=hl,
+                                                                 transpose_k_heads=False)  # fmt: skip
+            q = rope.apply(self.q_norm.exact(q_h, None), dtype=ttnn.bfloat16)
+            k = rope.apply(self.k_norm.exact(k_h, None), dtype=ttnn.bfloat16)
+            out = []
+            for a, b, _ in segs:
+                out += [t if (a, b) == (0, r) else ttnn.slice(t, [0, 0, a, 0], [1, hl, b, HEAD_DIM]) for t in (q, k, v)]
+            return tuple(out)
+
+        got = a36k.checked("qkh", (tuple(qkv.padded_shape), r0), fast, ref)
+        if got is None:
+            return None
+        return [tuple(got[3 * i : 3 * i + 3]) for i in range(len(segs))]
+
+    def _attend_gate_segs(self, segs, g: ttnn.Tensor, logical_n, m) -> ttnn.Tensor:
+        """a68: ring attention per segment on qkh's per-segment q / k / v, then the gate (gseg: read from the
+        per-segment outputs, no concat / nlp_concat_heads) and the output projection."""
+        r = sum(q.shape[2] for q, _, _ in segs)
+        outs = []
+        ccl = getattr(self, "ring_ccl", None) or self.layout.ccl_manager
+        for (q, k, v), (a, b, n_tokens) in zip(segs, self._segments(r, logical_n)):
+            program_config, offset = self._sdpa_config(b - a, self.local_heads)
+            outs.append(ring_attention_with_sink(
+                q, k, v, self.sink, ccl_manager=ccl,
+                sp_axis=self.layout.sp_axis, logical_n=n_tokens, scale=self.scale, program_config=program_config,
+                compute_kernel_config=self.sdpa_compute, ccl_core_grid_offset=offset,
+            ))  # fmt: skip
+            for t in (q, k, v):
+                ttnn.deallocate(t)
+        expand = self.gate_expand
+
+        def ref():
+            out = outs[0] if len(outs) == 1 else ttnn.concat(outs, dim=2)
+            return self._gate_ref(ttnn.experimental.nlp_concat_heads(out), g, expand)
+
+        got = None
+        if a36k.A36["gseg"] and g.padded_shape[-1] == 32 and g.padded_shape[-2] == r:
+            got = a36k.checked("gseg", (r, outs[0].shape[2]), lambda: a36k.gate_mul_gseg(outs, g, HEAD_DIM // 32), ref)
+        if got is None:
+            got = ref()
+        for t in outs:
+            ttnn.deallocate(t)
+        return to_bf16(self.layout.linear_all_reduce(self.linear_proj, got, m))
 
     def _gate_ref(self, out: ttnn.Tensor, g: ttnn.Tensor, expand: ttnn.Tensor) -> ttnn.Tensor:
         """bf16(out * sigmoid(g @ expand)) (the expand matmul, then gate_mul or the ttnn multiply)."""
