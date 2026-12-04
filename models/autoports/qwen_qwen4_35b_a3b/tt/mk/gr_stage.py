@@ -181,33 +181,6 @@ def _up_perm(NG: int, T: int) -> torch.Tensor:
     return torch.tensor(idx)
 
 
-class _SplitOutMatvec(Matvec):
-    """a Matvec whose OutL1 destinations each take their own tile range and address offset (kernels/stages/matvec.hpp
-    takes per-destination (addr, n0, n1)): dest d gets tiles [n0, n1) at its addr + off"""
-
-    def __init__(self, *a, dests=None, **kw):
-        super().__init__(*a, **kw)
-        self.dests = dests  # [(off, n0, n1)] per destination
-
-    def calls(self, b):
-        cl = super().calls(b)
-        nd = len(self.out.cores)
-        for c in cl:
-            if c.risc == "nc":
-                inner = c.rt
-
-                def rt(chip, core, inner=inner):
-                    v = list(inner(chip, core))
-                    base = len(v) - 5 * nd
-                    for d, (off, n0, n1) in enumerate(self.dests):
-                        v[base + 5 * d + 2] += off
-                        v[base + 5 * d + 3], v[base + 5 * d + 4] = n0, n1
-                    return v
-
-                c.rt = rt
-        return cl
-
-
 class _GrFeed(Stage):
     """an x epoch whose data the glue cores multicast themselves (gr.hpp mcast_land / epoch_set): the epoch and landing
     bookkeeping of matvec.XFeed without a producer core"""
@@ -398,21 +371,21 @@ def add_gr_read(b, name: str, stream: GrStream, w: GrWeights, *, wdtype: str = "
     if rd.inject:
         wd = torch.cat([wd, w.inject.float().T], 1)  # [8192, 260]
     od = OutL1(list(cores), rd.dland, f"gr_d_{name}")
-    tb = 32 * tr * 4
     nd = wd.shape[1] // 32 + (wd.shape[1] % 32 > 0)  # 9 (8 h chunks + inj) or 8
-    # core s < 8: tiles s .. nd-1 (its h chunk s .. the inj tile, contiguous); the others: tile 8 (inj) or tile 0 (no
-    # inj: unused); tile n always lands at dland + n tb
-    dests = [(s * tb, s, nd) for s in range(8)] + [((nd - 1) * tb, nd - 1, nd)] * (NG - 8)
-    rd.mv_down = b.add(_SplitOutMatvec(f"{name}_down", wd, rd.feeds["n"]["feed"], wdtype=wdtype, out_dtype="fp32",
-                                       out=od, fidelity=fidelity, dests=dests))  # fmt: skip
+    # compact OutL1 destinations (n0, n1, absolute): core s < 8: tiles s .. nd-1 (its h chunk s .. the inj tile,
+    # contiguous); the others: the last tile (inj; unused without inj); tile n always lands at dland + n tb
+    od.dests = [(s, nd, True) for s in range(8)] + [(nd - 1, nd, True)] * (NG - 8)
+    rd.mv_down = b.add(Matvec(f"{name}_down", wd, rd.feeds["n"]["feed"], wdtype=wdtype, out_dtype="fp32", out=od,
+                              fidelity=fidelity))  # fmt: skip
     rd.sem_d, rd.tgt_d = b.sem(od.sem_key, cores), od.targets[cores[0]]
     rd.feeds["h"] = feed("h", 256, 8)
     b.add(_Glue(rd, "mid"))
     ou = OutL1(list(cores), rd.uland, f"gr_u_{name}")
     wu = w.up.float().T[:, _up_perm(NG, lay.T)]  # [256, 8192] core-major: core s takes tiles s NT .. s NT + NT - 1
     NT = lay.NT
-    rd.mv_up = b.add(_SplitOutMatvec(f"{name}_up", wu, rd.feeds["h"]["feed"], wdtype=wdtype, out_dtype="fp32",
-                                     out=ou, fidelity=fidelity, dests=[(0, s * NT, s * NT + NT) for s in range(NG)]))  # fmt: skip
+    ou.dests = [(s * NT, s * NT + NT, False) for s in range(NG)]  # core s: its NT tiles at uland
+    rd.mv_up = b.add(Matvec(f"{name}_up", wu, rd.feeds["h"]["feed"], wdtype=wdtype, out_dtype="fp32", out=ou,
+                            fidelity=fidelity))  # fmt: skip
     rd.sem_u, rd.tgt_u = b.sem(ou.sem_key, cores), ou.targets[cores[0]]
     rd.feeds["x"] = feed("x", H, NG)
     b.add(_Glue(rd, "x"))
