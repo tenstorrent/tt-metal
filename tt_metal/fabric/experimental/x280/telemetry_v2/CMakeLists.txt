@@ -121,6 +121,27 @@ target_link_libraries(
         ftxui::component
 )
 
+add_executable(x280_telemetry_tui_socket host/telemetry_tui_socket.cpp)
+
+target_include_directories(
+    x280_telemetry_tui_socket
+    PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}
+        ${CMAKE_CURRENT_SOURCE_DIR}/..
+        ${CMAKE_CURRENT_SOURCE_DIR}/../src/device
+        "$<TARGET_PROPERTY:Metalium::Metal,INCLUDE_DIRECTORIES>"
+)
+
+target_link_libraries(
+    x280_telemetry_tui_socket
+    PRIVATE
+        x280_device
+        TT::Metalium
+        ftxui::screen
+        ftxui::dom
+        ftxui::component
+)
+
 # Where the loader finds the firmware image by default.
 target_compile_definitions(x280_telemetry_v2_loader PRIVATE X280_IMAGE_DIR="${X280_IMAGE_DIR}")
 

@@ -50,6 +50,7 @@ const uint32_t kPageSizeBytes = 64;
 
 static volatile Heartbeat* g_heartbeat = (volatile Heartbeat*)X280_STANDALONE_HEARTBEAT_ADDR;
 const uint64_t g_ticks_per_ms = X280_MTIME_HZ / 1000;
+const uint64_t g_ticks_per_1s = g_ticks_per_ms * 1000;
 const uint64_t g_ticks_per_2s = g_ticks_per_ms * 2000;
 const uint64_t g_ticks_per_5s = g_ticks_per_ms * 5000;
 uint64_t g_next_heartbeat = 1867;
@@ -523,7 +524,7 @@ int main(uint64_t hartid) {
         clear_memory(&coords, sizeof(x280_noc_coord_t));
 
         bool connection_flag = true;
-        uint64_t next_work = x280_mtime() + g_ticks_per_5s;
+        uint64_t next_work = x280_mtime() + g_ticks_per_1s;
 
         uint32_t last_bytes_acked = 0;
         uint64_t last_ack_time = x280_mtime();
@@ -568,7 +569,7 @@ int main(uint64_t hartid) {
             }
 
             if (!connection_flag && x280_mtime() >= next_work) {
-                next_work += g_ticks_per_5s;
+                next_work += g_ticks_per_1s;
 
                 MetricsUpdated updated;
                 uint32_t bytes = build_updated_metrics_message(&updated);

@@ -130,12 +130,14 @@ bool process_metrics_initial_message(
     std::memset(&initial, 0, sizeof(MetricsInitial));
     std::memcpy(&initial, pages.data(), kPageSize * header.message_pages);
 
+    std::cout << "table version: " << initial.table_version << "\n";
 
     for(int i = 0; i < initial.num_metrics; ++i) {
         std::cout << "metric source: "      << initial.metrics[i].subsystem                     << "\n";
         std::cout << "metric tag:    "      << initial.metrics[i].metric_tag                    << "\n";
         std::cout << "metric value:  "      << initial.metrics[i].metric_value                  << "\n";
         std::cout << "metric tag name: "    << g_arc_tag_names[initial.metrics[i].metric_tag]   << "\n";
+        std::cout << "---\n";
     }
 
     return true;
@@ -164,11 +166,14 @@ bool process_metrics_updated_message(
     std::memset(&updated, 0, sizeof(MetricsUpdated));
     std::memcpy(&updated, pages.data(), kPageSize * header.message_pages);
 
+    std::cout << "table version: " << updated.table_version << "\n";
+
     for(int i = 0; i < updated.num_metrics; ++i) {
         std::cout << "metric source: "      << updated.metrics[i].subsystem                     << "\n";
         std::cout << "metric tag:    "      << updated.metrics[i].metric_tag                    << "\n";
         std::cout << "metric value:  "      << updated.metrics[i].metric_value                  << "\n";
         std::cout << "metric tag name: "    << g_arc_tag_names[updated.metrics[i].metric_tag]   << "\n";
+        std::cout << "---\n";
     }
 
     return true;
@@ -250,19 +255,19 @@ int main() {
         if (header.message_type == 0) {
             std::cout << "Error: You already sent hello, knock it off\n";
         } else if (header.message_type == 1) {
-            std::cout << "Received static string message, can occur more than once but string should not change.\n";
+            std::cout << "*** Received static string message, can occur more than once but string should not change.\n";
             result = process_static_str_message(
                 header,
                 socket
             );
         } else if (header.message_type == 2) {
-            std::cout << "Received an initial metrics snapshot message.\n";
+            std::cout << "*** Received an initial metrics snapshot message.\n";
             result = process_metrics_initial_message(
                 header,
                 socket
             );
         } else if (header.message_type == 3) {
-            std::cout << "Received metrics update.\n";
+            std::cout << "*** Received metrics update.\n";
             result = process_metrics_updated_message(
                 header,
                 socket
