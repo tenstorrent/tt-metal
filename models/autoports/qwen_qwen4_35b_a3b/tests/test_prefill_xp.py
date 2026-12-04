@@ -236,6 +236,16 @@ def main():
             def f_xrm():
                 xp.run(xa_t, plan, y=slr, dst=tab3, rm=True, xrm=True)
 
+            def probe(defs):
+                def f():
+                    os.environ["PFXP_PROBE"] = defs
+                    try:
+                        xp.run(xa_t, plan, y=slr, dst=tab3, rm=True, xrm=True)
+                    finally:
+                        os.environ.pop("PFXP_PROBE", None)
+
+                return f
+
             def f_gather():  # what xrm replaces: the ttnn.embedding gather of the sorted x rows
                 ttnn.deallocate(ttnn.embedding(idx_t, xa_t, layout=ttnn.TILE_LAYOUT,
                                                memory_config=ttnn.DRAM_MEMORY_CONFIG))  # fmt: skip
@@ -244,7 +254,9 @@ def main():
 
             tm = {}
             for nm, fn in (("sorted", f_sorted), ("scatter", f_scatter), ("combine", f_comb), ("rm", f_rm),
-                           ("combine_rm", f_combr), ("rm_xrm", f_xrm), ("x_gather", f_gather)):  # fmt: skip
+                           ("combine_rm", f_combr), ("rm_xrm", f_xrm), ("x_gather", f_gather),
+                           ("xrm_no_w", probe("PFXP_PROBE_NOW")), ("xrm_no_y", probe("PFXP_PROBE_NOY")),
+                           ("xrm_no_w_y", probe("PFXP_PROBE_NOW,PFXP_PROBE_NOY"))):  # fmt: skip
                 fn.mesh = mesh
                 tm[nm] = timed(fn, a.reps) * 1e3
             rt = npad // 32
@@ -256,7 +268,7 @@ def main():
             byt = npad * H * 2 + items * 768 * 1088 + npad * H * 4
             res[f"t{S}"] = dict(tm, fpu_ms=fpu, dram_ms=byt / 512e9 * 1e3, rows=npad, items=items, max_items=nmax)
             print(f"S {S}: rows {npad}, items {items} (max/core {nmax}); ms/layer: sorted {tm['sorted']:.3f}, scatter "
-                  f"{tm['scatter']:.3f}, combine {tm['combine']:.3f}, rm {tm['rm']:.3f}, combine_rm {tm['combine_rm']:.3f}, rm_xrm {tm['rm_xrm']:.3f}, x_gather {tm['x_gather']:.3f}; FPU floor ({a.fid}) {fpu:.3f}, kernel DRAM bytes "
+                  f"{tm['scatter']:.3f}, combine {tm['combine']:.3f}, rm {tm['rm']:.3f}, combine_rm {tm['combine_rm']:.3f}, rm_xrm {tm['rm_xrm']:.3f}, x_gather {tm['x_gather']:.3f}, probes no_w {tm['xrm_no_w']:.3f} no_y {tm['xrm_no_y']:.3f} no_w_y {tm['xrm_no_w_y']:.3f}; FPU floor ({a.fid}) {fpu:.3f}, kernel DRAM bytes "
                   f"{byt / 1e9:.2f} GB = {byt / 512e9 * 1e3:.3f} ms")  # fmt: skip
             for t in (xg, y, dst_t, wt_t, ysh_t, slabs, out, tab_t, slr, xa_t, tab3, idx_t):
                 ttnn.deallocate(t)

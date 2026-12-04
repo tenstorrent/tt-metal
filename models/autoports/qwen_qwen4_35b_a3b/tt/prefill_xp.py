@@ -161,6 +161,7 @@ class PfExperts:
             [("PFXP_MB", str(MB)), ("PFXP_WTB", str(self.wtb))]
             + ([("PFXP_SCATTER", "1")] if dst is not None else [])
             + ([("PFXP_RMOUT", "1")] if rm else [])
+            + [(d, "1") for d in os.environ.get("PFXP_PROBE", "").split(",") if d]  # timing probes (tests only)
             + ([("PFXP_XRM", "1")] if xrm else [])
             + ([("PFXP_ITEMS_DRAM", "1"), ("PFXP_IW", str(self.IW))] if self.items_dram else [])
         )

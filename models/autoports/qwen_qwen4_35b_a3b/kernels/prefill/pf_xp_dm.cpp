@@ -81,10 +81,12 @@ void kernel_main() {
         for (uint32_t b = 0; b < 8; b++) {
             const uint32_t j = b % 4, h = b / 4;
             const uint64_t src = get_noc_addr_from_bank_id<true>(b, eb);
+#if !defined(PFXP_PROBE_NOW)  // timing probe: skip the weight reads
             for (uint32_t t = 0; t < 32; t++) {
                 noc_async_read(src + t * W_TB, w + ((32 * h + t) * 8 + j) * W_TB, W_TB);
                 noc_async_read(src + (32 + t) * W_TB, w + ((32 * h + t) * 8 + 4 + j) * W_TB, W_TB);
             }
+#endif
         }
         noc_async_read_barrier();
         cb_push_back(CB_W, KT * 8);
@@ -100,7 +102,9 @@ void kernel_main() {
             const uint64_t src = get_noc_addr_from_bank_id<true>(b, eb + 64 * W_TB);
             for (uint32_t nh = 0; nh < 2; nh++) {
                 for (uint32_t k = 0; k < 4; k++) {
+#if !defined(PFXP_PROBE_NOW)
                     noc_async_read(src + (nh * 16 + k * 4) * W_TB, dw + (k * NT + 8 * b + 4 * nh) * W_TB, 4 * W_TB);
+#endif
                 }
             }
         }
@@ -152,6 +156,9 @@ void kernel_main() {
                 const uint32_t cb0 = (8 * (g / 2) + 4 * (g % 2)) * 64;
                 for (uint32_t i = 0; i < 32; i++) {
                     const uint32_t d = dv[i];
+#if defined(PFXP_PROBE_NOY)  // timing probe: skip the output row writes
+                    continue;
+#endif
                     noc_async_write(
                         s + i * 256,
                         get_noc_addr_from_bank_id<true>(d % NUM_DRAM_BANKS, y_addr + (d / NUM_DRAM_BANKS) * 4096 + cb0),
