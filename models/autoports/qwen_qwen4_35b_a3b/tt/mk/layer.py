@@ -216,7 +216,7 @@ def _add_ple(b: MkBuilder, stream: GrStream, ple: dict):
     wk = free_cores(b, [PRODUCER] + lanes)
     assert wk[: len(stream.cores)] == [tuple(c) for c in stream.cores], "the stream cores lead the PLE workers"
     return add_ple(b, ple["table"], ple["state"], PRODUCER, wk[nw : nw + nc], wk[:nw], stream, ple["w"],
-                   wdtype=ple.get("wdtype", "bf8"))  # fmt: skip
+                   wdtype=ple.get("wdtype", "bf8"), ring_tiles=ple.get("ring_tiles"))  # fmt: skip
 
 
 def build_ple_program(mesh, B: int, stream: GrStream, ple: dict, *, probe=True, tiny: bool = False,

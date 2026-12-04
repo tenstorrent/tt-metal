@@ -154,7 +154,12 @@ class DecodeStack:
             elif ple:
                 if self.ple_table is None:
                     self.ple_table = PleTable(mesh)
-                pd = dict(table=self.ple_table, state=state.decode, w=lw.weights.ple)
+                pd = dict(
+                    table=self.ple_table,
+                    state=state.decode,
+                    w=lw.weights.ple,
+                    ring_tiles=int(os.environ.get("QMK_PLE_RING", 0)) or None,
+                )  # deeper PLE weight ring (experiment)
                 h = build_ple_program(mesh, B, self.stream, pd, probe=probe, tiny=tiny, l1_pool=self.pools["ple"],
                                       l1_extra=l1_extra)  # fmt: skip
             elif L in QSA_LAYERS:
