@@ -135,9 +135,16 @@ def rebuild_call_stats_on() -> bool:
     return os.environ.get("PONE_STORE_REBUILD_CALL_STATS", "0") == "1"
 
 
+def _rb_on(st) -> bool:
+    """the flag as read at this rebuild's start (_rb_begin: one environment read a rebuild, not one a call); outside a rebuild (a
+    capture) read now"""
+    on = st.__dict__.get("_rb_cs")
+    return rebuild_call_stats_on() if on is None else on
+
+
 def _rb_call(st, kind, fn, *a, **k):
     """``fn(*a, **k)``, its host time added to the store's stats (rb_n_<kind>, rb_ms_<kind>) under PONE_STORE_REBUILD_CALL_STATS=1"""
-    if not rebuild_call_stats_on():
+    if not _rb_on(st):
         return fn(*a, **k)
     import time
 
@@ -150,13 +157,15 @@ def _rb_call(st, kind, fn, *a, **k):
 
 
 def _rb_count(st, key, n=1):
-    if rebuild_call_stats_on():
+    if _rb_on(st):
         st.stats[key] = st.stats.get(key, 0) + int(n)
 
 
 def _rb_begin(st):
-    """a traced rebuild starts: the store's capture total so far into the request's stats (finish() zeroes it after each request)"""
-    if rebuild_call_stats_on():
+    """a traced rebuild starts: the flag read once for its calls; the store's capture total so far into the request's stats (finish()
+    zeroes it after each request)"""
+    st._rb_cs = rebuild_call_stats_on()
+    if st._rb_cs:
         st.stats["rb_captures_total"] = int(getattr(st, "rb_captures_total", 0))
 
 
@@ -634,6 +643,7 @@ class KVCache:
         if rebuild_trace_on() and self._tr is not None:  # (lever 1: replays of the captured piece)
             return self._rebuild_all_traced(h, start)
         ttnn, st = self.ttnn, self.store
+        _rb_begin(st)
         _rb_count(st, "rb_rebuild_all_untraced_kv")
         assert self._bcast is not None, "KVCache.rebuild_all: set_broadcast(all_gather over the mesh rows) first"
         b = st._bound()
@@ -1162,6 +1172,7 @@ class BlockKeyCache:
         if rebuild_trace_on() and self._trs:  # (lever 1: replays of the captured group pieces)
             return self._rebuild_all_traced(h, start)
         st = self.store
+        _rb_begin(st)
         _rb_count(st, "rb_rebuild_all_untraced_keys")
         assert self._g_sp is not None, "BlockKeyCache.rebuild_all: set_gathers(over the columns, over the rows) first"
         b = st._bound()
