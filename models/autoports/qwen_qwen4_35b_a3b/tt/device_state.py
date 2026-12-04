@@ -88,7 +88,11 @@ class DeviceState:
             if L not in QSA_LAYERS:
                 continue
             w = self._qsa_weights(qsa_weights, cache_dir, L)
-            t = self.qsa_stage.alloc(w, bt=[self.bt] * self.ndev, pos=[self.pos] * self.ndev, debug_sel=False)
+            ts = bool(os.environ.get("QMK_QSA_TS")) and L == max(
+                x for x in self.layers if x in QSA_LAYERS
+            )  # last QSA layer
+            t = self.qsa_stage.alloc(w, bt=[self.bt] * self.ndev, pos=[self.pos] * self.ndev, debug_sel=False,
+                                     debug_ts=ts)  # fmt: skip
             if shared is None:
                 shared = (t["bt"], t["pos"])
             else:

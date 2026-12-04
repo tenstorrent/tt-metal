@@ -145,6 +145,12 @@ def gaps(args, mesh, st, ds, B):
     span = ((rows[-1][2] - base) % W) / f
     print(f"gaps: {len(rows)} programs, device span {span:.0f} us, sum of gaps {tot_gap:.0f} us "
           f"({tot_gap / max(1, len(rows) - 1):.1f} us per program boundary)", flush=True)  # fmt: skip
+    for L, t in st.qsa.items():  # QMK_QSA_TS: QsaMk phase timestamps of the last QSA layer (qsa_stage.phase_report)
+        if "ts" in t:
+            from models.autoports.qwen_qwen4_35b_a3b.tt.mk import qsa_stage as QS
+
+            print(f"  qsa layer {L} phases (B {B}):", flush=True)
+            QS.phase_report(st.qsa_stage.read(t, "ts")[0], B)
     for (kind, L), prog in zip(
         ds.keys, ds.programs
     ):  # per-stage ends inside the traced step (test_mk_head.stage_times)
