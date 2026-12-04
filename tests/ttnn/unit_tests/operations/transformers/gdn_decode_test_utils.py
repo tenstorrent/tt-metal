@@ -37,6 +37,7 @@ OP = ttnn.transformer.fused_recurrent_gated_delta_rule
 K = V = 128  # head dimensions of every served configuration
 BATCHES = (1, 2, 4, 8)
 TOKENS = (1, 4, 8, 12)  # decode, and speculative verify with 3, 7 and 11 draft tokens
+MAX_TOKENS = 32  # the most tokens one call takes
 P150_CORES = 110  # the compute grid the case matrix is sized for; larger grids re-check at run time
 
 # The sanity job that runs the unit_tests directory has simulator SKUs (roughly 100x slower than silicon, and their

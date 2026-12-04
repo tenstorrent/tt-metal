@@ -112,7 +112,7 @@ Quasar** column is the key per-request signal: *capable* = Quasar LLK could do i
 | Config | LLK on Quasar | Class |
 |---|---|---|
 | Tensor-scalar, int32 (`add(t_int32, 5)`) | **capable** in isolation (int32 add/mul compile, matrix `✓`) but the DFB *compute* path returns wrong results for int32 — see §7 | **bug** — the `is_scalar` branch deliberately excludes every int32 op, not a plain LLK/gate gap |
-| where / select (ternary) | **capable** — `where` bridge is `✓` in the matrix | **B** — gate rejects ternary |
+| where with two tensors and one scalar (WHERE_TST, WHERE_TTS), outside its admitted slice | **capable** — `where` bridge is `✓` in the matrix | **B** — the native gate admits `ttnn.experimental.quasar.where(c, s, t)` and `where(c, t, s)` only for a bf16 condition, tensor value and output of one shape, each interleaved in L1 or DRAM, with no activation; it refuses fp32, block floats, mixed dtypes, broadcasts, shards and row-major. The forms of three tensors and of one tensor and two scalars run the mainline `ttnn.where` |
 | Row-major (non-TILE) in/out | needs op dataflow work | op (gate + RM kernels), not a pure LLK gap |
 | Non-32×32 tile | op work | op |
 | Mixed sharded/interleaved across a/b/out | op work | op (gate + factory) |
@@ -184,7 +184,8 @@ other would leave a gate-admitted op silently unvalidated. Still uncovered:
 - `maximum` / `minimum` on the **no-broadcast** path (broadcast is covered) — note tensor-*scalar*
   max/min are a different matter: they never reach this factory at all (§7).
 - `add_int` / `mul_int` (int32) — blocked by the int32 DFB-compute bug, not by coverage (§2).
-- `where` is capable but gate-blocked → §1, class B.
+- `where` with two tensors and one scalar runs native for bf16 operands of one shape, interleaved; the rest is
+  gate-blocked → §1, class B.
 - Derived (FPU + supported activation): `squared_difference`, `hypot`, `logical_and`/`or`/`xor` — their
   activation pieces are `✓` (matrix Table 1).
 
@@ -298,9 +299,9 @@ tensor and a scalar never subtile-broadcasts (`SubtileBroadcastType::NONE` alway
     `invoke_binary_ng(BinaryOpType::MAXIMUM/MINIMUM)`, not to relax a gate — `is_binary_sfpu_op` already
     returns true for `MAXIMUM`/`MINIMUM` regardless of dtype, so bf16/fp32 tensor-scalar `maximum`/`minimum`
     would be admitted by the existing gate logic unchanged once rerouted; no new LLK work is implied.
-  - **row-major-scalar, where-with-scalar, quantization-scalar** — same disposition as their tensor-tensor
-    counterparts (§1): the `is_scalar` branch's own row-major / `is_where_op` / `is_quant_op` checks make
-    them throw.
+  - **row-major-scalar, quantization-scalar** — same disposition as their tensor-tensor counterparts (§1): the
+    `is_scalar` branch's own row-major / `is_quant_op` checks make them throw. where with a scalar is not a
+    tensor-scalar op here: its tensor value is b, and the scalar is a third operand (§1).
 
 ## 8. Scalar as the left operand (`add(5.0, t)`) — not ported  [PORT]
 
