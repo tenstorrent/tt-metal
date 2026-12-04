@@ -274,9 +274,11 @@ def heavyweight_golden_applies(
 ):
     """Whether the heavyweight golden models this parametrization.
 
-    A single 32x32 tile each way, no transpose, no MX, no 2x register format:
-    the cases it has been validated against silicon on. Anything else stays on
-    the existing golden, which serves the whole sweep.
+    A single 32x32 tile each way, no transpose, no MX, no 2x register format,
+    which is the slice compared against hardware. The golden's own
+    ``_MODELLED_ON`` table is a weaker claim, that the pipeline is modelled and
+    host tests check it, so it does not narrow to this. Anything outside stays
+    on the existing golden, which serves the whole sweep.
     """
     return (
         rt_dim == ct_dim == kt_dim == 1

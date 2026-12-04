@@ -270,12 +270,12 @@ Then three rows in [`operations/arch.py`](operations/arch.py), no new function:
 
 ```python
 Op.MyOp: MyOpGolden,                   # _PIPELINES
-Op.MyOp: (ChipArchitecture.QUASAR,),   # _VALIDATED_ON
+Op.MyOp: (ChipArchitecture.QUASAR,),   # _MODELLED_ON
 Op.MyOp: (),                           # OPERATION_ARGUMENTS
 ```
 
 The pipeline would run on any architecture, so `get_golden` refuses until
-`_VALIDATED_ON` names one. List only the architectures you actually checked,
+`_MODELLED_ON` names one. List only the architectures you actually checked,
 the way `Op.EltwiseBinaryReuseDest` names Quasar.
 
 No subclass: the architecture is an argument, so there is nothing for one to

@@ -591,10 +591,10 @@ operation, which is the shape this replaced.
 | Registry | Holds | Adding a row means |
 |---|---|---|
 | `_PIPELINES` | the class each `Op` runs | a new operation |
-| `_VALIDATED_ON` | the architectures an `Op` has been checked on | claiming one |
+| `_MODELLED_ON` | the architectures an `Op` has been checked on | claiming one |
 | `_ARCH_PIPELINES` | a different class for one `(op, arch)` | an architecture's own chain |
 
-`_VALIDATED_ON` is an allowlist. An `Op` missing from it, or an architecture
+`_MODELLED_ON` is an allowlist. An `Op` missing from it, or an architecture
 missing from its row, is refused, so a new operation starts refused everywhere
 rather than inheriting a claim nobody earned. Every pipeline will run on any
 architecture and hand back numbers, which is exactly why the claim has to be
@@ -636,7 +636,7 @@ There are four ways to express a difference, in the order to reach for them.
    architecture, so `SrcSDataCopyGolden` rather than `QuasarDataCopyGolden`: a
    second architecture may want the same chain, and a name taken from the first
    then reads as a lie.
-4. **The operation has not been checked there.** Add a row to `_VALIDATED_ON`,
+4. **The operation has not been checked there.** Add a row to `_MODELLED_ON`,
    the way `Op.EltwiseBinaryReuseDest` names Quasar and nothing else. Every
    pipeline will run anywhere and return numbers, so an unchecked pair has to
    be refused rather than documented.
@@ -654,7 +654,7 @@ hides the difference from anyone reading the registries.
    with `chain.dry_run([...pre-loaded slots...])`.
 2. If the maths is not one of the existing `apply` implementations, pass your own
    `fn` to `src_to_dest`, and make `reads` match what it touches.
-3. Add one `Op` member and one `_PIPELINES` row in `arch.py`, plus a `_VALIDATED_ON` row naming the architectures you actually checked. If the op multiplies, ask the blocks' `fpu_*` methods for the phases and the operand windows rather than carrying them.
+3. Add one `Op` member and one `_PIPELINES` row in `arch.py`, plus a `_MODELLED_ON` row naming the architectures you actually checked. If the op multiplies, ask the blocks' `fpu_*` methods for the phases and the operand windows rather than carrying them.
 4. Validate against silicon at **full Dest width first** — run with a `Float16`
    output so the packed result *is* Dest, and compare in ULPs. Only then move to
    an MX output, where a lattice step is hundreds of ULPs wide and will hide a
