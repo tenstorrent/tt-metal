@@ -22,7 +22,8 @@ from .builder import DTYPES, NBANKS, TILE, Call, MkBuilder, Stage, tile_bytes
 
 FID = {"lofi": ttnn.MathFidelity.LoFi, "hifi2": ttnn.MathFidelity.HiFi2, "hifi3": ttnn.MathFidelity.HiFi3,
        "hifi4": ttnn.MathFidelity.HiFi4}  # fmt: skip
-DEFAULT_FID = {"bf4": "lofi", "bf8": "hifi2", "bf16": "hifi2"}
+# HiFi4 for bf8 / bf16 (HiFi2 on bf16 weights biases the gain low by 0.2-0.4%, GDN agent; same speed: DRAM-bound)
+DEFAULT_FID = {"bf4": "lofi", "bf8": "hifi4", "bf16": "hifi4"}
 
 
 def quantize(w: torch.Tensor, dtype: str) -> torch.Tensor:

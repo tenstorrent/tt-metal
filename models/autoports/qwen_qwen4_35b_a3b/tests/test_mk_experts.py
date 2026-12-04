@@ -49,14 +49,14 @@ def routes(B, *, skew=1.0, seed=0, E=256):
     return ids, w
 
 
-def build(mesh, B, *, skew=1.0, seed=0, rpb=3, probe=False, **kw):
+def build(mesh, B, *, skew=1.0, seed=0, rpb=3, probe=False, tiny=False, **kw):
     torch.manual_seed(seed)
     ids, wts = routes(B, skew=skew, seed=seed)
     used = sorted(set(ids.reshape(-1).tolist()))
     E = len(used)
     gu = torch.randn(E, H, 256) / H**0.5
     dn = torch.randn(E, 128, H) / 128**0.5
-    b = MkBuilder(mesh, batch=B, rpb=rpb, probe=probe)
+    b = MkBuilder(mesh, batch=B, rpb=rpb, probe=probe, tiny=tiny)
     x = torch.randn(B, H).bfloat16().float()
     xf = b.add(XFeed("x", PRODUCER, H, x_dram=x_tensor(mesh, x, b.tr)))
     tf = b.add(TopkFeed("topk", TOPK_PRODUCER, src=TopkFeed.tensor(mesh, ids, wts)))
@@ -64,16 +64,17 @@ def build(mesh, B, *, skew=1.0, seed=0, rpb=3, probe=False, **kw):
     return b, x, ids, wts, xp, len(used)
 
 
-@pytest.mark.parametrize("B", [1, 32])
-def test_experts(mesh, B):
-    b, x, ids, wts, xp, n = build(mesh, B, skew=2.0 if B > 1 else 1.0)
+@pytest.mark.parametrize("ks,block", [(2, 4), (8, 2), (2, 1)])
+@pytest.mark.parametrize("B,tiny", [(1, True), (1, False), (32, False)])
+def test_experts(mesh, B, tiny, ks, block):
+    b, x, ids, wts, xp, n = build(mesh, B, skew=2.0 if B > 1 else 1.0, tiny=tiny, ks=ks, block=block)
     b.build().run()
     for chip in (0, 3):
         check(f"experts B{B} union {n} chip{chip}", xp.result(chip, B), xp.reference(x, ids, wts, chip))
 
 
-def speed(mesh, B, skew, rpb=3):
-    b, x, ids, wts, xp, n = build(mesh, B, skew=skew, rpb=rpb, probe=True)
+def speed(mesh, B, skew, rpb=3, **kw):
+    b, x, ids, wts, xp, n = build(mesh, B, skew=skew, rpb=rpb, probe=True, tiny=True, **kw)
     prog = b.build()
     us = sorted(host_time(prog, mesh) for _ in range(5))[2]
     tus = min(trace_time(prog, mesh) for _ in range(3))
@@ -92,7 +93,7 @@ def speed(mesh, B, skew, rpb=3):
             f" stream end {(max(st) - t0) / AICLK_MHZ:.1f}, min {(min(st) - t0) / AICLK_MHZ:.1f})"
         )
     print(
-        f"XSPEED B={B} rpb={rpb} union={n}: {byt / 1e6:.2f} MB/chip, floor {byt / 512e3:.1f} us; host {us:.1f} us/program, trace {tus:.1f} us/replay;"
+        f"XSPEED B={B} rpb={rpb} {kw} union={n}: {byt / 1e6:.2f} MB/chip, floor {byt / 512e3:.1f} us; host {us:.1f} us/program, trace {tus:.1f} us/replay;"
         f" {' | '.join(lines)}",
         flush=True,
     )
@@ -102,13 +103,16 @@ if __name__ == "__main__":
     m = open_mesh(trace_region_size=1 << 20)
     try:
         if sys.argv[1:2] == ["speed"]:
+            variants = [tuple(int(v) for v in x.split(":")) for x in os.environ.get("QMK_XV", "2:4,8:4,8:1").split(",")]
             for B, skew in ((1, 1.0), (32, 2.0), (32, 1.0)):
-                for rpb in (2, 3, 4):
-                    speed(m, B, skew, rpb=rpb)
-                    gc.collect()
+                for rpb in [int(v) for v in os.environ.get("QMK_RPBS", "3,4").split(",")]:
+                    for ks, block in variants:
+                        speed(m, B, skew, rpb=rpb, ks=ks, block=block)
+                        gc.collect()
         else:
             B = int(sys.argv[1])
-            b, x, ids, wts, xp, n = build(m, B, skew=2.0 if B > 1 else 1.0)
+            ks, block = (int(v) for v in os.environ.get("QMK_XV", "2:4").split(":"))
+            b, x, ids, wts, xp, n = build(m, B, skew=2.0 if B > 1 else 1.0, tiny=True, ks=ks, block=block)
             b.build().run()
             check(f"experts B{B} union {n}", xp.result(0, B), xp.reference(x, ids, wts, 0))
     finally:

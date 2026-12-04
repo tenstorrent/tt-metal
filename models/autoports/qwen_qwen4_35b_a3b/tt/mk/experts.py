@@ -63,13 +63,18 @@ class Experts(Stage):
     headers = ("stages/matvec.hpp", "stages/experts.hpp")
 
     def __init__(self, name, gu, dn, xfeed, topk: TopkFeed, *, ids_stored=None, wdtype="bf8", out_dtype="fp32",
-                 out=None, lag1: int = 1, lag2: int = 2, fidelity=None):  # fmt: skip
+                 out=None, lag1: int = 1, lag2: int = 2, fidelity=None, ks: int = 2, block: int = 4):  # fmt: skip
         self.name, self.xfeed, self.topk = name, xfeed, topk
         self.gu, self.dn = gu, dn
         self.ids_stored = list(ids_stored) if ids_stored is not None else None
         self.wdtype, self.out_dtype = wdtype, out_dtype
         self.out = out if out is not None else OutDram()
         self.l1, self.l2 = lag1, lag2
+        if ks not in (2, 8):
+            raise ValueError("experts: ks (GU K split over banks) must be 2 (column pairs) or 8")
+        self.ks, self.M = ks, block
+        self.np = 8 if ks == 8 else 2  # fp32 GU partials per expert per reader
+        self.ns = 8 if ks == 8 else 2  # partial sources per owner
         self.fid = fidelity or DEFAULT_FID[wdtype]
 
     def setup(self, b: MkBuilder):
@@ -88,13 +93,14 @@ class Experts(Stage):
         self.cb_tab = b.cb("xp_tab", c, "u32", 1, page_bytes=1024)
         self.cb_meta = b.cb("xp_meta", c, "u32", 2, page_bytes=64)
         self.cb_wl = b.cb("xp_wl", c, "u32", 1, page_bytes=4 * 528)
-        self.cb_hp = b.cb("xp_hp", c, "fp32", 8 * self.dh, tile_rows=tr)
-        self.cb_in = b.cb("xp_in", c, "fp32", 16, tile_rows=tr, fp32_dest=True)
-        self.cb_wt = b.cb("xp_wt", c, "fp32", 2, tile_rows=tr, fp32_dest=True)
-        self.cb_ao = b.cb("xp_ao", c, "bf16", self.da, tile_rows=tr)
-        self.cb_act = b.cb("xp_act", c, "bf16", 8, tile_rows=tr)
-        self.cb_y = b.cb("xp_y", c, "fp32", 8, tile_rows=tr, fp32_dest=True)
-        self.cb_yg = b.cb("xp_yg", c, "fp32", max(1, 8 * (rd.rpb - 1)), tile_rows=tr, fp32_dest=True)
+        ptr, M = b.ptr, self.M
+        self.cb_hp = b.cb("xp_hp", c, "fp32", self.dh * M * self.np, tile_rows=ptr)
+        self.cb_in = b.cb("xp_in", c, "fp32", 4 * self.ns, tile_rows=ptr, fp32_dest=True)
+        self.cb_wt = b.cb("xp_wt", c, "fp32", 2, tile_rows=ptr, fp32_dest=True)
+        self.cb_ao = b.cb("xp_ao", c, "bf16", self.da * M, tile_rows=tr)
+        self.cb_act = b.cb("xp_act", c, "bf16", 4 * M, tile_rows=tr)
+        self.cb_y = b.cb("xp_y", c, "fp32", 8, tile_rows=ptr, fp32_dest=True)
+        self.cb_yg = b.cb("xp_yg", c, "fp32", max(1, 8 * (rd.rpb - 1)), tile_rows=ptr, fp32_dest=True)
         self.cb_out = b.cb(("xp_out", self.out_dtype), c, self.out_dtype, 8, tile_rows=tr)
         self.s_topk = b.sem("topk_epoch", b.rect_cores)
         self.s_hpr, self.s_hpd = b.sem("xp_hpr", c), b.sem("xp_hpd", c)
@@ -113,15 +119,23 @@ class Experts(Stage):
                 mesh_mapper=ttnn.ReplicateTensorToMesh(b.mesh))  # fmt: skip
 
     def _bank_layout(self, gu, dn):
-        """[E, 2048, 256], [E, 128, 2048] -> [E * 96 * 32, 8 * 32] (bank b = columns 32 b .. 32 b + 31)"""
+        """[E, 2048, 256], [E, 128, 2048] -> [E * 96 * 32, 8 * 32] (bank b = columns 32 b .. 32 b + 31); per expert and
+        bank: 64 GU tiles (ks 8: K tiles 8b..8b+7, gate columns 0-3 then up 0-3, k-row major, 4 tiles per k-row; ks 2:
+        column pair j = b % 4 over K tiles 32 h .. 32 h + 31 (h = b // 4), gate j then up j, 1 tile per k-row), then 32
+        D tiles (output columns 8b..8b+7: columns 0-3 then 4-7, 4 k-rows x 4)"""
         E = gu.shape[0]
         G = gu.reshape(E, 64, TILE, 8, TILE).permute(0, 1, 3, 2, 4)  # [E, kt 64, nt 8, 32, 32]
         D = dn.reshape(E, 4, TILE, 64, TILE).permute(0, 1, 3, 2, 4)  # [E, kt 4, nt 64, 32, 32]
         banks = []
         for b in range(NBANKS):
-            g = G[:, 8 * b : 8 * b + 8]  # [E, 8 k, 8 n]
-            gate = g[:, :, 0:4].reshape(E, 32, TILE, TILE)  # k-row major, 4 tiles per row
-            up = g[:, :, 4:8].reshape(E, 32, TILE, TILE)
+            if self.ks == 8:
+                g = G[:, 8 * b : 8 * b + 8]  # [E, 8 k, 8 n]
+                gate = g[:, :, 0:4].reshape(E, 32, TILE, TILE)
+                up = g[:, :, 4:8].reshape(E, 32, TILE, TILE)
+            else:
+                j, h = b % 4, b // 4
+                gate = G[:, 32 * h : 32 * h + 32, j]  # [E, 32 k, 32, 32]
+                up = G[:, 32 * h : 32 * h + 32, 4 + j]
             d = D[:, :, 8 * b : 8 * b + 8]  # [E, 4 k, 8 n]
             d = d.reshape(E, 4, 2, 4, TILE, TILE).permute(0, 2, 1, 3, 4, 5).reshape(E, 32, TILE, TILE)
             t = torch.cat([gate, up, d], dim=1)  # [E, 96, 32, 32]
@@ -184,7 +198,7 @@ class Experts(Stage):
         rank = {c: r for r, c in enumerate(rd.cores)}
         member = {(rd.banks[r], rd.idx[r]): rd.cores[r] for r in range(rd.n)}
         topk_land = b.state["topk"]["land"].buffer_address()
-        ptb, atb, otb = tile_bytes("fp32", tr), tile_bytes("bf16", tr), tile_bytes(self.out_dtype, tr)
+        ptb, atb, otb = tile_bytes("fp32", b.ptr), tile_bytes("bf16", tr), tile_bytes(self.out_dtype, tr)
         out = self.out
         ct = list(ttnn.TensorAccessorArgs(self.table).get_compile_time_args())
         if isinstance(out, OutDram):
@@ -208,7 +222,8 @@ class Experts(Stage):
                 mem += list(b.noc_xy(member[(bb, g)]))
             return [g, bank, topk_land, self.table.buffer_address(), *mem, *b.noc_xy(member[(bank, 0)]), *dargs]
 
-        io = dict(BATCH=b.batch, TOPK=TOPK, RPB=rd.rpb, L1=self.l1, L2=self.l2, DH=self.dh, DA=self.da, TR=tr,
+        io = dict(BATCH=b.batch, TOPK=TOPK, RPB=rd.rpb, L1=self.l1, L2=self.l2, DH=self.dh, DA=self.da, PTR=b.ptr,
+                  M=self.M, KS=self.ks, NP=self.np, NS=self.ns,
                   PTB=ptb, ATB=atb, OUT_TB=otb, CB_TAB=self.cb_tab, CB_META=self.cb_meta, CB_WL=self.cb_wl,
                   CB_HP=self.cb_hp, CB_IN=self.cb_in, CB_WT=self.cb_wt, CB_AO=self.cb_ao, CB_ACT=self.cb_act,
                   CB_Y=self.cb_y, CB_YG=self.cb_yg, CB_OUT=self.cb_out, S_TOPK=self.s_topk,
@@ -216,11 +231,12 @@ class Experts(Stage):
                   S_ACD=self.s_acd, S_YG=self.s_yg, OUT_MODE=mode, NDEST=ndest, DEST_SEM=dsem,
                   X_WAIT=int(self.x_wait), X_SEM=b.sem("x_epoch", b.rect_cores), X_EPOCH=self.xfeed.epoch,
                   CB_X=self.cb_x, XCAP=xcap)  # fmt: skip
-        st = dict(CB_W=self.cb_w, TB=self.tb, CAP=cap, MAXTX=b.max_tx, CB_WL=self.cb_wl, L2=self.l2)
+        st = dict(CB_W=self.cb_w, TB=self.tb, CAP=cap, MAXTX=b.max_tx, CB_WL=self.cb_wl, L2=self.l2, M=self.M)
         cp = dict(CB_X=self.cb_x, XCAP=xcap, X_POP=int(self.x_pop), CB_W=self.cb_w, CAP=cap,
                   FID=int(FID[self.fid].value), CB_META=self.cb_meta, CB_HP=self.cb_hp, CB_IN=self.cb_in,
                   CB_WT=self.cb_wt, CB_AO=self.cb_ao, CB_ACT=self.cb_act, CB_Y=self.cb_y, CB_YG=self.cb_yg,
-                  CB_OUT=self.cb_out, L1=self.l1, L2=self.l2, RPB=rd.rpb, HW_A=self.cb_x, HW_B=self.cb_w,
+                  CB_OUT=self.cb_out, L1=self.l1, L2=self.l2, RPB=rd.rpb, M=self.M, KS=self.ks, NP=self.np,
+                  NS=self.ns, HW_A=self.cb_x, HW_B=self.cb_w,
                   HW_OUT=self.cb_hp)  # fmt: skip
         return [
             Call(
