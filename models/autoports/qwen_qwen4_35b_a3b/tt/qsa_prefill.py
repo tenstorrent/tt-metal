@@ -68,7 +68,7 @@ def rup(a, b):
 # ------------------------------------------------------------------------------------------------------- module
 class QsaPrefill:
     def __init__(self, mesh, state, layers=QSA_LAYERS, host_w: dict | None = None, cache_dir: str = DEFAULT_CACHE,
-                 q_chunk: int = 2048, debug: bool = False, score_kernel: bool = True,
+                 q_chunk: int | None = None, debug: bool = False, score_kernel: bool = True,
                  mask_tiles: bool = True, prologue_kernel: bool = True, wdtype: str = "bf16"):  # fmt: skip
         """host_w: {L: host_weights dict} (default: from the checkpoint via the cache files)"""
         self.mesh, self.state = mesh, state
@@ -474,14 +474,18 @@ class QsaPrefill:
         # ---- attention per query chunk
         gate = ttnn.sigmoid(self._heads(xw, C_G, 4, 256, Sp))
         outs = []
-        Cq = min(self.q_chunk, Sp)
+        # query chunk: as many rows as keep the additive mask <= 512 MB (SDPA parallelises over heads x q-chunks of
+        # 128 rows: 2048-row chunks used only 64 of the 110 cores)
+        Cq = self.q_chunk or max(2048, (1 << 28) // Tp // 128 * 128)
+        Cq = min(Cq, Sp)
         for c0 in range(0, Sp, Cq):
             n = min(Cq, Sp - c0)
             p_last = pos0 + c0 + n - 1
             sparse = (p_last + 1) // 4 > R.TOPK_G
             scores = None
             if sparse and self.score_kernel:
-                scores = self._zeros((1, 1, n, Gp), FP32, ttnn.ROW_MAJOR_LAYOUT)
+                # every column the selection reads is written by the kernel (no zero fill: 64 MB / chunk at 32K)
+                scores = ttnn.empty([1, 1, n, Gp], FP32, ttnn.ROW_MAJOR_LAYOUT, self.mesh, ttnn.DRAM_MEMORY_CONFIG)
                 self._score(iq, st["kc"], P["btd"], P["nbt"], scores, c0, n, pos0, S, G, Gp, Sp)
             elif sparse:
                 iqc = ttnn.slice(iq, (0, 0, c0, 0), (1, 4, c0 + n, 128))
