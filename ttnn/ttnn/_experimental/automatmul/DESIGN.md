@@ -5800,6 +5800,18 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   shared VC did no harm (g31_qkv_full, l8_gateup, l8_o, q27_o, q27_inproj; §2.24). The profiler cannot see it (zones
   invert it). Hypothesis: with the pair coupled, bank 4's farthest readers finish 4-6 us early and their output writes
   leave before the last blocks, shortening the final write burst. Pricing it needs the output tail per member.
+- **ISR-6 (open, round 3): a door row's reader chain under c3 (request-path round robin).** On Galaxy
+  bh-glx-120-d09u02 chip 0 (130 W, fw 19.17.1.0) the planner picks c3 for q27_gateup / g31_gateup (priced within 0.2
+  us of c2) and c3 measures 63.3 / 70.0 us against c2 54.6 / 66.2. L1 stamps (`fp_model/isr/out/c3_d09u02_*`,
+  `c3bank.py`): every bank ends at ~54 us except bank 2 (door NoC0 (0, 9)), whose 7 door-row readers finish strictly
+  in route order (the reader nearest the door along the eastward-wrapping row 42.5 us, then 44.8, 53.5, 57.2, 60.3,
+  62.1, 62.0) while its 5 column readers end at 52-54; bank 6's row shows the same order (31 -> 45 us) but ends before
+  its column readers. In c2 the same rows hold 5 readers and end within 1 us. Not the output writes (writes on NoC1:
+  63.1 / 70.2), not a VC coupling (bank 2's request VC forced to 0..3: 62.9-67.3 us). Reading: each router on the
+  request path serves its local injection and the through traffic in turn, so upstream row readers get 1/2, 1/4, ... of
+  the row input; once the column input empties the starved few cannot keep the door busy. port_phases shares a door
+  input equally among its readers and caps a reader only by its issue loop (~54 B/cycle at 1728 B pieces): price
+  per-router shares along each input's request tree and a reader cap bound by bytes in flight / round trip.
 - **ISR-4: the swap variant with small strided pieces.** kv512_bf4 k2 swap (weights on NoC1) measures 10.89 vs 9.05
   unswapped and the model priced it 8.14 with REQ_A_RD on NoC1; NoC1 reads keep REQ_A_CYC 5 (no NoC1 measurement).
 
