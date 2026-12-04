@@ -18,6 +18,8 @@ from dataclasses import dataclass
 
 import torch
 
+import ttnn
+
 from . import gdn_ref as R
 from .builder import TILE, MkBuilder
 from .far_stage import DEFAULT_LANES, ArOut, FabricAllReduceStage, FarMatvec
@@ -90,10 +92,19 @@ class GdnLayerState:
         return GdnLayerState(gdn, rec_t, s_t)
 
 
-def use_l1_pool(b: MkBuilder, pool: dict | None):
+def use_l1_pool(b: MkBuilder, pool: dict | None, extra=None):
     """layer programs run back to back, so their L1 scratch tensors (lockstep allocations: each would take its bytes on
     every core) can be shared: the n-th b.l1_sharded of this builder reuses pool[(n, signature)] when a program of the
-    same shape allocated it before. Call right after MkBuilder(); pool: one dict per layer kind (None: no sharing)."""
+    same shape allocated it before. Call right after MkBuilder(); pool: one dict per layer kind (None: no sharing).
+    extra: callable -> L1 tensors of OTHER live programs; they join b.extra_tensors before the build, so the static CB
+    region (weight rings) is fitted below them too (see build_programs)."""
+    if extra is not None:
+
+        def add_extra(bb):
+            have = {id(t) for t in bb.extra_tensors}
+            bb.extra_tensors += [t for t in extra() if id(t) not in have]
+
+        b.state.setdefault("pre_build", []).append(add_extra)
     if pool is None:
         return
     orig = b.l1_sharded
@@ -110,6 +121,38 @@ def use_l1_pool(b: MkBuilder, pool: dict | None):
         return t
 
     b.l1_sharded = l1_sharded
+
+
+def l1_tensors(h: LayerHandle) -> list:
+    """the L1 tensors a built program uses"""
+    out = []
+    for t in h.prog.io:
+        try:
+            if t.memory_config().buffer_type == ttnn.BufferType.L1:
+                out.append(t)
+        except Exception:  # noqa: BLE001  (not a device tensor)
+            pass
+    return out
+
+
+def build_programs(fns: list) -> list:
+    """Build programs that will all stay alive (a decode stack, or layer 1's PLE + layer programs). The builder fits
+    each program's static CBs below ITS OWN lowest L1 tensor, but L1 tensors allocated later (by later programs) sit
+    lower (lockstep allocator, top down) and would clash. So: pass 1 builds every program once and drops it (this
+    fills the L1 pools: fns must use l1_pool), pass 2 builds them again; each sees the L1 tensors of the programs
+    built before it (l1_extra), and allocates nothing new (pooled). fns: callables f(l1_extra) -> LayerHandle."""
+    import gc
+
+    for f in fns:
+        f(lambda: [])
+    gc.collect()
+    seen, out = [], []
+    for f in fns:
+        h = f(lambda: list(seen))
+        seen += l1_tensors(h)
+        out.append(h)
+    # (a clash left anyway is caught by tt-metal at the first launch: static CBs vs L1 buffers)
+    return out
 
 
 def dense_marks(b: MkBuilder) -> dict:
@@ -160,13 +203,13 @@ def _add_ple(b: MkBuilder, stream: GrStream, ple: dict):
 
 
 def build_ple_program(mesh, B: int, stream: GrStream, ple: dict, *, probe=True, tiny: bool = False,
-                      l1_pool: dict | None = None) -> LayerHandle:  # fmt: skip
+                      l1_pool: dict | None = None, l1_extra=None) -> LayerHandle:  # fmt: skip
     """layer 1's PLE (r += PLE out) as its own program, run right before the layer-1 GDN program: in one program
     with the layer the reader cores' kernel text (every matvec instance of the layer + the 3 PLE matvecs) exceeds
     the kernel config buffer (+7.5 KB). ple: as build_gdn_layer. h.ple = the add_ple handle."""
     h = LayerHandle()
     b = MkBuilder(mesh, batch=B, probe=probe, tiny=tiny)
-    use_l1_pool(b, l1_pool)
+    use_l1_pool(b, l1_pool, l1_extra)
     h.ple = _add_ple(b, stream, ple)
     h.b = b
     h.mark_slot = dense_marks(b)
@@ -177,7 +220,7 @@ def build_ple_program(mesh, B: int, stream: GrStream, ple: dict, *, probe=True, 
 def build_gdn_layer(mesh, lw: GdnLayerWeights, B: int, stream: GrStream, st: GdnLayerState, *, wdtype="bf8",
                     xp_wdtype="bf8", moe_ids=None, probe=True, gdn_cores: int | None = None,
                     n_router: int = 8, tiny: bool = False, l1_pool: dict | None = None,
-                    ple: dict | None = None) -> LayerHandle:  # fmt: skip
+                    ple: dict | None = None, l1_extra=None) -> LayerHandle:  # fmt: skip
     """one program: the whole GDN decode layer (module docstring). stream: the persistent GrStream (its cores must be
     the first glue cores of gr_cores()). moe_ids: stored routed experts (default all 256). ple (layer 1): dict(table=
     PleTable, state=DecodeState, w=PleWeights[, nw=32, ncores=4]): the PLE stage first (r += PLE out), the attention
@@ -185,7 +228,7 @@ def build_gdn_layer(mesh, lw: GdnLayerWeights, B: int, stream: GrStream, st: Gdn
     fit the kernel config buffer today (reader text); use build_ple_program + build_gdn_layer(ple=None)."""
     h = LayerHandle()
     b = MkBuilder(mesh, batch=B, probe=probe, tiny=tiny)
-    use_l1_pool(b, l1_pool)
+    use_l1_pool(b, l1_pool, l1_extra)
     tr = b.tr
     lanes = [tuple(l) for l in DEFAULT_LANES]
     wait = None
@@ -274,7 +317,7 @@ class QsaLayerWeights:
 def build_qsa_layer(mesh, lw: QsaLayerWeights, B: int, stream: GrStream, qsa_t: dict, *, num_blocks: int,
                     max_blocks: int, max_pos: int, wdtype="bf8", xp_wdtype="bf8", moe_ids=None, probe=True,
                     qsa_cores: int | None = None, n_router: int = 8, tiny: bool = False,
-                    l1_pool: dict | None = None) -> LayerHandle:  # fmt: skip
+                    l1_pool: dict | None = None, l1_extra=None) -> LayerHandle:  # fmt: skip
     """one program: the whole QSA decode layer: attn GR read -> qkv/indexer projection (fp32 out to the QSA stage's
     core 0 L1) -> QsaMk (x / out in L1) -> o feed -> out_proj -> all-reduce -> GR write -> mlp GR read -> MoE -> GR
     write. qsa_t: QsaStage.alloc tensors (paged caches, block table, positions, rope, constants) of this layer."""
@@ -283,7 +326,7 @@ def build_qsa_layer(mesh, lw: QsaLayerWeights, B: int, stream: GrStream, qsa_t: 
 
     h = LayerHandle()
     b = MkBuilder(mesh, batch=B, probe=probe, tiny=tiny)
-    use_l1_pool(b, l1_pool)
+    use_l1_pool(b, l1_pool, l1_extra)
     tr = b.tr
     lanes = [tuple(l) for l in DEFAULT_LANES]
     rd_a = add_gr_read(b, "attn", stream, lw.gr_attn, fidelity=PROJ_FID)

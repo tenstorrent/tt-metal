@@ -210,6 +210,16 @@ def run(args):
                                 w = ttnn.to_torch(ttnn.get_device_tensors(buf)[0]).reshape(len(stream.cores), -1)[0]
                                 y = ar.unpack(w, B)
                                 print(f"   {fmt(nm, metrics(y, rep(gold[gk])))}", flush=True)
+                        if not qsa and os.environ.get("QMK_LAYER_DBG"):  # GDN in / out buffers (chip 0)
+                            ib = ttnn.to_torch(ttnn.get_device_tensors(h.in_buf)[0]).float().reshape(-1, 97 * 32)[:B]
+                            iref = rep(gold["attn_gr.x"]) @ lw.w_in[0]
+                            print(f"   {fmt('in_proj (in_buf)', metrics(ib[:, :3088], iref))}", flush=True)
+                            ob = ttnn.to_torch(ttnn.get_device_tensors(h.out_buf)[0]).float().reshape(-1, 1024)[:B]
+                            co = rep(gold["gdn.core_out"])[:, :1024].reshape(B, 8, 128)
+                            zz = rep(gold["gdn.z"])[:, :1024].reshape(B, 8, 128)
+                            oref = co * torch.rsqrt(co.pow(2).mean(-1, keepdim=True) + 1e-6) * lw.params[0]["norm_w"]
+                            oref = (oref * torch.sigmoid(zz)).reshape(B, 1024)
+                            print(f"   {fmt('gdn o (out_buf)', metrics(ob, oref))}", flush=True)
                         if qsa and os.environ.get("QMK_LAYER_DBG"):
                             for nm, buf in (("qsa x", h.xbuf), ("qsa out", h.obuf)):
                                 v = ttnn.to_torch(ttnn.get_device_tensors(buf)[0]).float()
