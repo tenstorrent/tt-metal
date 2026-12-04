@@ -1227,6 +1227,58 @@ class PoneApc(APM.PagedApc):
         self.stats["commit_s"] += time.perf_counter() - t0
         return published
 
+    # ---- park / unpark (wire's rr scheduling: a P slot holder that cannot park through the switch halos parks through a record) --------
+    def park_record(self, user, end, carry_rows):
+        """a halo record at ``end`` (a chunk end the request's commit already published) from P's carry there (``carry_rows(layers)`` ->
+        {layer: [1, 1, 128, 512]}), so the request resumes exactly from it (rel7's PagedApc.snapshot, DSV41_SNAPSHOT_ON_EVICT). An existing
+        record is kept. Part B when the zone rule allows. -> None (resumable at ``end``) or why not"""
+        b, end = int(user), int(end)
+        rid = self.rid.get(b)
+        if rid is None or b in self.auto:
+            return "no named request on the user"
+        if b in self.noc:
+            return "a nocommit request"
+        if end <= 0 or end % GRID:
+            return f"{end} is not a 512-block end"
+        total = self.plen.get(b) or end
+        if end >= total:
+            return "the request's end (nothing to resume)"
+        if self.idx.record_at(rid, end) is None:
+            return f"no published block of the request ends at {end}"
+        ent = self.ktok.get(b)
+        if ent is None:
+            return "no commit yet (the key tokens)"
+        hb = None if (self.halo_b_on() and halo_b_ok(end, total, self.zf.get(b), self.bcarry.get(b))) else False
+        cp = self.idx.begin_chunk(rid, end - GRID, end, ent[1], total, salt=self._salt(b), halo=True, halo_b=hb)
+        if cp is not None:
+            try:
+                for part, slot in (("A", cp.halo_a), ("B", cp.halo_b)):
+                    if part in self.hs.store and slot >= 0:
+                        self.hs.run(part, "save", 1, {b // int(self.model.U): slot}, carry_rows(self.hs.layers[part]))
+                self.stats["halo_records"] += 1
+                self.stats["park_saves"] = self.stats.get("park_saves", 0) + 1  # (the forced save: no record at c before the park)
+            except Exception:
+                self.idx.abort_chunk(cp)
+                raise
+            self.idx.finish_chunk(cp)
+        rec = self.idx.record_at(rid, end)
+        if rec is None or rec[0] < 0:
+            return "no halo A slot (every record pinned)"
+        self.last_halo[b] = end
+        self.stats["snapshots"] = self.stats.get("snapshots", 0) + 1
+        return None
+
+    def park_plan(self, user, end):
+        """the restore plan of a parked request at ``end`` (its own record): hit_tokens / halo_a / halo_b (B only past the zone start)"""
+        b = int(user)
+        rec = self.idx.record_at(self.rid.get(b), int(end)) if self.rid.get(b) is not None else None
+        if rec is None or rec[0] < 0:
+            return None
+        from types import SimpleNamespace
+
+        p0 = AP.zone_start(int(self.plen.get(b) or end), self.zone, GRID)
+        return SimpleNamespace(hit_tokens=int(end), halo_a=int(rec[0]), halo_b=int(rec[1]) if int(end) > p0 else -1)
+
     # ---- release ------------------------------------------------------------------------------------------------------------
     def drop_user(self, user):
         super().drop_user(user)
@@ -1250,7 +1302,8 @@ class PoneApc(APM.PagedApc):
         return 0.0
 
     def snapshot(self, user, end):
-        """rel7's prefill slot eviction (``on_evict``): rel7's prefill does not run under pone; P's records come from ``commit``"""
+        """rel7's prefill slot eviction (``on_evict``): rel7's prefill does not run under pone (P's records come from ``commit``; a P slot
+        holder's park point from ``park_record`` through ``ApcBackend.park``)"""
         return False
 
     def prepare_hits(self, items, rids, tots, rep=False, vis=None):
@@ -1318,6 +1371,11 @@ class ApcBackend:
         # read-out through inner.halo_rows excluded), tap = the tap decision
         self.diag = diag_on()
         self.split = {}
+        self.parked = {}  # user -> the position its request parked at through a record (park / unpark)
+        if hasattr(inner, "set_apc"):
+            inner.set_apc(
+                self
+            )  # (wire's rr scheduling parks / unparks through park() / unpark() when its switch halos cannot)
 
     # PBackend
     def begin(self, user, rid, start, total, nocommit):
@@ -1474,6 +1532,68 @@ class ApcBackend:
             self._log_split(int(u), "final")
         return out
 
+    def park(self, user):
+        """user's request gives up its P slot at its position c (a chunk end, right after that chunk: P's carry at c is still in P's window):
+        a halo record at c (``PoneApc.park_record``: rel7's snapshot-on-evict for P). Call BEFORE the inner frees P's slot. -> None (parked: ``unpark`` resumes it exactly at c)
+        or why not"""
+        u = int(user)
+        c = self.pos.get(u)
+        if c is None:
+            return "no request on the user"
+        hr = getattr(self.inner, "halo_rows", None)
+        if hr is None:
+            return "the backend has no halo_rows (P's carry)"
+        held = []
+
+        def rows(layers):
+            r = hr(u, c, layers)
+            held.append(r)
+            return r
+
+        try:
+            why = self.apc.park_record(u, c, rows)
+        finally:
+            fr = getattr(self.inner, "free_rows", None)
+            for r in held:
+                if fr is not None:
+                    fr(u, r)
+        if why is None:
+            self.parked[u] = c
+        return why
+
+    def unpark(self, user):
+        """the parked request of user back at c: AFTER the inner's store bind at c (its views rebuilt) and with P's slot fresh: the record's
+        carry -> the rings (``inner.put_carry``) / per-user halos + the hooks (``carry_restored(rows=)``: the store's exact ring load);
+        the user's k_cache / pages / host history are its own and untouched. -> c"""
+        u = int(user)
+        c = self.parked.pop(u)
+        plan = self.apc.park_plan(u, c)
+        if plan is None:
+            raise RuntimeError(
+                f"pone APC: the record of user {u}'s parked request at {c} is gone (every halo slot pinned / reset)"
+            )
+        put = getattr(self.inner, "put_carry", None)
+        dst = self.inner.halo_dst(u) if (put is None and hasattr(self.inner, "halo_dst")) else None
+        done = getattr(self.inner, "carry_restored", None)
+        self.apc.restore_carry(
+            u,
+            plan,
+            put_carry=(lambda L, rows, end: put(u, L, rows, end)) if put is not None else None,
+            halo_dst=dst,
+            on_part=(
+                (
+                    lambda part, hh, layers, rows: (
+                        done(u, part, hh, layers) if rows is None else done(u, part, hh, layers, rows=rows)
+                    )
+                )
+                if done is not None
+                else None
+            ),
+        )
+        self.pos[u] = c
+        self.apc.stats["unparks"] = self.apc.stats.get("unparks", 0) + 1
+        return c
+
     def _log_split(self, u, end):
         sp = self.split.pop(int(u), None)
         if sp is None:
@@ -1507,6 +1627,7 @@ class ApcBackend:
     def drop(self, user):
         u = int(user)
         self._log_split(u, "drop")
+        self.parked.pop(u, None)
         self.lag.pop(u, None)
         self.pending_restore.pop(u, None)
         self.pos.pop(u, None)

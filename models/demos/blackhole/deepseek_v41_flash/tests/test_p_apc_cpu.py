@@ -1533,6 +1533,86 @@ def test_split_line_per_request(fk, monkeypatch):
     _all_refs_zero(pa)
 
 
+# ==================================================================================================== snapshot-on-park (wire's rr scheduling)
+def _park_run(be, m, p, user, rid, toks, park_at=None, lose=None):
+    """one request through the backend; ``park_at``: after the chunk ending there, park (the record), let ``lose(user)`` wipe P's slot, then
+    unpark and go on. -> the rings' carry rows written at the unpark (or None)"""
+    total = len(toks)
+    assert be.begin(user, rid, 0, total, False) == 0
+    got = None
+    for lo, hi, size in _plan_chunks(0, total):
+        be.chunk(user, toks, lo, hi, size, hi == total, None, False)
+        if park_at is not None and hi == park_at:
+            assert be.park(user) is None
+            if lose is not None:
+                lose(user)
+            n0 = len([c for c in p.calls if c[0] == "put_carry"])
+            assert be.unpark(user) == park_at
+            got = [c for c in p.calls[n0:] if c[0] in ("put_carry", "carry_restored")]
+    be.first([user], False)
+    return got
+
+
+def test_park_unpark_exact(fk, monkeypatch):
+    """park at a chunk end through a forced halo record, P's slot lost, unpark: the rings get P's exact carry at the park point (the part A
+    layers, the hook gets the same rows), the request goes on from there and publishes what an unparked run publishes"""
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_apc as PA
+
+    monkeypatch.setenv(
+        "DSV41_APC_PAGED_HALO_BUDGET", "1"
+    )  # (records at the tip only: the park point's record is the park's own)
+    m = FakeModel(fk)
+    pa = PA.PoneApc(m, log=m.log)
+    pa.install()
+    p = FakeTailP(fk, m, pa.parts)
+    be = PA.ApcBackend(p, pa)
+    pa.build(xrow_lat=FakeLat(m))
+    t = _toks(130, 9000)
+    lost = []
+    orig_park = be.park
+
+    def park(u):
+        assert pa.idx.record_at("pk", 5120)[0] < 0  # (no record at the park point before the park)
+        return orig_park(u)
+
+    be.park = park
+    got = _park_run(be, m, p, 0, "pk", t, park_at=5120, lose=lambda u: (lost.append(u), p.carry.pop(u)))
+    assert lost == [0] and pa.stats["snapshots"] == 1 and pa.stats["unparks"] == 1 and pa.stats["park_saves"] == 1
+    puts = [c for c in got if c[0] == "put_carry"]
+    assert sorted(c[2] for c in puts) == sorted(pa.parts["A"]) and all(c[3] == 5120 for c in puts)
+    for L in pa.parts["A"]:
+        end, rows = p.rings[(0, L)]
+        assert end == 5120 and torch.equal(rows, carry_val(L, 5120, t)), L
+        assert torch.equal(p.restored_rows["A"][L], carry_val(L, 5120, t))
+    rec_parked = {s: pa.idx.record_at("pk", s) for s in (5120, 8704)}
+    assert all(r is not None and r[0] >= 0 for r in rec_parked.values()), rec_parked
+    _abort(be, m, 0)
+    # the same prompt without a park: the same published blocks (a turn 2 hits the tip either way)
+    t2 = np.concatenate([t, _toks(131, 700)])
+    hit, _ = pa.hook.plan_hit("t2", t2, len(t2))
+    assert hit == 8704, hit
+    pa.hook.cancel("t2")
+    _all_refs_zero(pa)
+
+
+def test_park_refused_and_abort_while_parked(fk, monkeypatch):
+    """park is refused off a 512 end / for a nocommit request / with no request; an abort while parked releases everything"""
+    m, pa, p, be = _mk(fk)
+    assert be.park(0) == "no request on the user"
+    t = _toks(132, 9000)
+    assert be.begin(1, "nc", 0, len(t), True) == 0
+    lo, hi, size = _plan_chunks(0, len(t))[0]
+    be.chunk(1, t, lo, hi, size, False, None, False)
+    assert be.park(1) == "a nocommit request"
+    _abort(be, m, 1)
+    assert be.begin(0, "pk2", 0, len(t), False) == 0
+    be.chunk(0, t, lo, hi, size, False, None, False)
+    assert be.park(0) is None and 0 in be.parked
+    _abort(be, m, 0)  # (aborted while parked)
+    assert 0 not in be.parked
+    _all_refs_zero(pa)
+
+
 def test_head_rebuild_warms_every_lane_and_frees_its_temporaries(monkeypatch):
     """warm-up (no users) slices EVERY lane (the slice program's hash holds its start [u, ...]: a lane first sliced after rel7's capture built its program
     then, the tracker's 2 buffers in g1_ar / g1_c); a real call slices only its lane; nothing but the persistent ids tensor outlives a call
