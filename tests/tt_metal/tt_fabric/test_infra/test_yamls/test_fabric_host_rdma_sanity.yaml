@@ -7,7 +7,8 @@
 #
 # With `source: host_rdma` a stimulus kernel generates each sender's payloads and the host has the host_rdma service
 # send them: one request is `size` bytes (a multiple of 16, not limited to one packet) and `num_packets` counts
-# requests. A flow must fit its receiver's ring without reusing a slot.
+# requests. A flow may be longer than its receiver's ring: the host issues a request only when the receiver has
+# checked the one that was in its slot.
 
 Tests:
   # Device traffic with the host_rdma channel built into the routers.
@@ -50,6 +51,26 @@ Tests:
     patterns:
       - type: neighbor_exchange
 
+  # Host RDMA flows between neighbours that go around the stimulus and receiver rings many times.
+  - name: "HostRdmaNeighbourExchangeLong"
+    skip: [wormhole_b0]
+    fabric_setup:
+      topology: Mesh
+      host_rdma: true
+
+    parametrization_params:
+      num_links: [1]
+      size: [4096]
+
+    defaults:
+      source: host_rdma
+      ftype: unicast
+      ntype: fused_atomic_inc
+      num_packets: 4000
+
+    patterns:
+      - type: neighbor_exchange
+
   # Host RDMA requests between every pair of devices.
   - name: "HostRdmaAllToAll"
     skip: [wormhole_b0]
@@ -65,7 +86,7 @@ Tests:
       source: host_rdma
       ftype: unicast
       ntype: fused_atomic_inc
-      num_packets: 8
+      num_packets: 64
 
     patterns:
       - type: all_to_all
@@ -88,12 +109,12 @@ Tests:
         source: host_rdma
         patterns:
           - ntype: fused_atomic_inc
-            num_packets: 8
+            num_packets: 4000
             destination:
               device: 1
       - device: 0
         patterns:
           - ntype: unicast_write
-            num_packets: 1000
+            num_packets: 40000
             destination:
               device: 1

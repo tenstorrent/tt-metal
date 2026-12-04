@@ -347,6 +347,7 @@ void TestContext::reset_devices() {
     device_local_sync_cores_.clear();
     flow_descriptors_.clear();
     host_rdma_driver_.reset();
+    pending_host_rdma_flows_.clear();
     this->allocator_->reset();
 
     code_profiler_.reset();
@@ -998,48 +999,65 @@ void TestContext::add_host_rdma_traffic_config(
 
     const auto request_bytes = static_cast<uint32_t>(parameters.payload_size_bytes);
     const auto num_requests = static_cast<uint32_t>(parameters.num_packets);
-    // The receiver checks a slot some time after its request completes, and the host cannot see when. Until it can, a
-    // flow must fit the receiver's ring without reusing a slot.
-    const uint32_t receiver_slots = receiver_config.payload_buffer_size / request_bytes;
     TT_FATAL(
-        num_requests <= receiver_slots,
-        "A host_rdma flow of {} requests of {} B from {} to {} does not fit the receiver's {} B ring, which holds {}. "
-        "Lower num_packets or the size.",
-        num_requests,
+        request_bytes > 0 && request_bytes <= receiver_config.payload_buffer_size,
+        "A host_rdma request of {} B from {} to {} does not fit the receiver's {} B ring",
         request_bytes,
         src_node_id,
         dst_node_id,
-        receiver_config.payload_buffer_size,
-        receiver_slots);
+        receiver_config.payload_buffer_size);
 
     // The service returns no credits to anyone.
     receiver_config.parameters.enable_flow_control = false;
     receiver_config.receiver_credit_info = std::nullopt;
 
+    // The host paces the flow on the receiver's count of checked packets for this config.
+    receiver_config.host_rdma = true;
+
     const auto& src_coord = fixture_->get_device_coord(src_node_id);
     const auto& dst_coord = fixture_->get_device_coord(dst_node_id);
-    test_devices_.at(dst_coord).add_receiver_traffic_config(dst_logical_core, receiver_config);
-    const auto layout = test_devices_.at(src_coord).add_stimulus_flow(
+    const uint32_t receiver_config_idx =
+        test_devices_.at(dst_coord).add_receiver_traffic_config(dst_logical_core, receiver_config);
+    const uint32_t stimulus_flow_idx = test_devices_.at(src_coord).add_stimulus_flow(
         src_logical_core,
         {.num_requests = num_requests, .seed = parameters.seed, .request_bytes = request_bytes});
 
+    // The stimulus side of the flow is filled in by start_host_traffic_services, once the core has all its flows.
     const auto& control_plane = tt::tt_metal::MetalContext::instance().get_control_plane();
-    host_rdma_driver_.add_flow(tt::tt_fabric::fabric_tests::HostRdmaFlow{
-        .src_chip = control_plane.get_physical_chip_id_from_fabric_node_id(src_node_id),
-        .src_coord = src_coord,
-        .stimulus_core = fixture_->get_virtual_core_from_logical_core(src_logical_core),
-        .stimulus_ring_base = layout.ring_base,
-        .stimulus_ring_bytes = layout.ring_bytes,
-        .wrptr_addr = layout.wrptr_addr,
-        .rdptr_addr = layout.rdptr_addr,
-        .dst_node = dst_node_id,
-        .dst_chip = control_plane.get_physical_chip_id_from_fabric_node_id(dst_node_id),
-        .receiver_core = fixture_->get_virtual_core_from_logical_core(dst_logical_core),
-        .receiver_ring_base = static_cast<uint32_t>(receiver_config.target_address),
-        .receiver_ring_bytes = receiver_config.payload_buffer_size,
-        .counter_addr = static_cast<uint32_t>(receiver_config.atomic_inc_address.value()),
-        .counter_increment = parameters.atomic_inc_val.value_or(
-            tt::tt_fabric::fabric_tests::NocUnicastAtomicIncFields::default_atomic_inc_val),
-        .request_bytes = request_bytes,
-        .num_requests = num_requests});
+    pending_host_rdma_flows_.push_back(PendingHostRdmaFlow{
+        .flow =
+            tt::tt_fabric::fabric_tests::HostRdmaFlow{
+                .src_chip = control_plane.get_physical_chip_id_from_fabric_node_id(src_node_id),
+                .src_coord = src_coord,
+                .stimulus_core = fixture_->get_virtual_core_from_logical_core(src_logical_core),
+                .dst_node = dst_node_id,
+                .dst_chip = control_plane.get_physical_chip_id_from_fabric_node_id(dst_node_id),
+                .receiver_core = fixture_->get_virtual_core_from_logical_core(dst_logical_core),
+                .receiver_ring_base = static_cast<uint32_t>(receiver_config.target_address),
+                .receiver_ring_bytes = receiver_config.payload_buffer_size,
+                .counter_addr = static_cast<uint32_t>(receiver_config.atomic_inc_address.value()),
+                .counter_increment = parameters.atomic_inc_val.value_or(
+                    tt::tt_fabric::fabric_tests::NocUnicastAtomicIncFields::default_atomic_inc_val),
+                .validated_addr = static_cast<uint32_t>(
+                    receiver_memory_map_.get_result_buffer_address() +
+                    (tt::tt_fabric::fabric_tests::PER_CONFIG_RESULT_BASE_WORD_INDEX * sizeof(uint32_t)) +
+                    (receiver_config_idx * sizeof(tt::tt_fabric::fabric_tests::PerConfigResult))),
+                .request_bytes = request_bytes,
+                .num_requests = num_requests},
+        .src_logical_core = src_logical_core,
+        .stimulus_flow_idx = stimulus_flow_idx});
+}
+
+void TestContext::start_host_traffic_services() {
+    for (PendingHostRdmaFlow& pending : pending_host_rdma_flows_) {
+        const auto layout = test_devices_.at(pending.flow.src_coord)
+                                .get_stimulus_flow_layout(pending.src_logical_core, pending.stimulus_flow_idx);
+        pending.flow.stimulus_ring_base = layout.ring_base;
+        pending.flow.stimulus_ring_bytes = layout.ring_bytes;
+        pending.flow.wrptr_addr = layout.wrptr_addr;
+        pending.flow.rdptr_addr = layout.rdptr_addr;
+        host_rdma_driver_.add_flow(pending.flow);
+    }
+    pending_host_rdma_flows_.clear();
+    host_rdma_driver_.start_services(fixture_->get_mesh_device());
 }

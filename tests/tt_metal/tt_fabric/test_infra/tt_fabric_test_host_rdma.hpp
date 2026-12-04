@@ -36,6 +36,10 @@ std::optional<std::string> host_rdma_unsupported_reason(
 //
 // The stimulus kernel fills its ring and publishes how many requests are ready at `wrptr_addr`; the host publishes
 // how many have completed at `rdptr_addr`, which frees their slots for the kernel to refill.
+//
+// The receiver checks a request's payload some time after the request has completed, and publishes how many it has
+// checked at `validated_addr`. The host issues a request only when the receiver's ring has a checked slot for it, so
+// a flow can be longer than the ring.
 struct HostRdmaFlow {
     // Source: the stimulus core. Cores are virtual coordinates, addresses are L1 addresses on that core.
     ChipId src_chip = 0;
@@ -54,6 +58,7 @@ struct HostRdmaFlow {
     uint32_t receiver_ring_bytes = 0;
     uint32_t counter_addr = 0;
     uint32_t counter_increment = 1;
+    uint32_t validated_addr = 0;
 
     // Schedule.
     uint32_t request_bytes = 0;
@@ -62,6 +67,7 @@ struct HostRdmaFlow {
     // Progress.
     uint32_t issued = 0;
     uint32_t completed = 0;
+    uint32_t validated = 0;
     uint32_t stimulus_offset = 0;
     uint32_t receiver_offset = 0;
 };

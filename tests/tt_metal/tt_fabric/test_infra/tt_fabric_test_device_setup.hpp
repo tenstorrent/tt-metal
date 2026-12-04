@@ -284,15 +284,20 @@ public:
 // send. It has no fabric connection of its own.
 struct TestStimulus : TestWorker {
 public:
-    // Payload bytes a flow's ring is sized toward; a ring holds at least one request.
+    // Payload bytes a flow's ring is sized toward. The core's flows share its payload region equally, so a ring is
+    // smaller on a core with many flows; it always holds at least one request.
     static constexpr uint32_t RING_TARGET_BYTES = 0x10000;
 
     TestStimulus(
         tt::tt_metal::CoreCoord logical_core, TestDevice* test_device_ptr, std::optional<std::string_view> kernel_src);
-    StimulusFlowLayout add_flow(const TestStimulusFlowConfig& config);
+    // Returns the flow's index on this core.
+    uint32_t add_flow(const TestStimulusFlowConfig& config);
+    // Where flow `flow_idx` lives in the core's L1. It depends on how many flows the core has: call it once every
+    // flow of the test has been added.
+    StimulusFlowLayout flow_layout(uint32_t flow_idx) const;
     bool validate_results(std::vector<uint32_t>& data) const override;
 
-    std::vector<std::pair<TestStimulusFlowConfig, StimulusFlowLayout>> flows_;
+    std::vector<TestStimulusFlowConfig> flows_;
 };
 
 struct TestSync : TestWorker {
@@ -339,9 +344,12 @@ public:
     const FabricNodeId& get_node_id() const;
     void add_sender_traffic_config(tt::tt_metal::CoreCoord logical_core, TestTrafficSenderConfig config);
     void add_sender_sync_config(tt::tt_metal::CoreCoord logical_core, TestTrafficSyncConfig sync_config);
-    void add_receiver_traffic_config(tt::tt_metal::CoreCoord logical_core, const TestTrafficReceiverConfig& config);
+    // Returns the config's index on its receiver core.
+    uint32_t add_receiver_traffic_config(tt::tt_metal::CoreCoord logical_core, const TestTrafficReceiverConfig& config);
     // Adds a host RDMA flow's source side to the stimulus kernel on `logical_core`, a sender core no device sender uses.
-    StimulusFlowLayout add_stimulus_flow(tt::tt_metal::CoreCoord logical_core, const TestStimulusFlowConfig& config);
+    // Returns the flow's index on its stimulus core. Its layout is known once every flow of the test has been added.
+    uint32_t add_stimulus_flow(tt::tt_metal::CoreCoord logical_core, const TestStimulusFlowConfig& config);
+    StimulusFlowLayout get_stimulus_flow_layout(tt::tt_metal::CoreCoord logical_core, uint32_t flow_idx) const;
     void add_mux_worker_config(
         tt::tt_metal::CoreCoord logical_core,
         FabricMuxConfig* config,

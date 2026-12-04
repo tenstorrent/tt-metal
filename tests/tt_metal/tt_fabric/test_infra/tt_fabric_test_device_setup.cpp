@@ -730,8 +730,7 @@ TestStimulus::TestStimulus(
     tt::tt_metal::CoreCoord logical_core, TestDevice* test_device_ptr, std::optional<std::string_view> kernel_src) :
     TestWorker(logical_core, test_device_ptr, kernel_src) {}
 
-StimulusFlowLayout TestStimulus::add_flow(const TestStimulusFlowConfig& config) {
-    const SenderMemoryMap& memory_map = *this->test_device_ptr_->sender_memory_map_;
+uint32_t TestStimulus::add_flow(const TestStimulusFlowConfig& config) {
     TT_FATAL(
         this->flows_.size() < STIMULUS_MAX_FLOWS,
         "Stimulus core {} on {} holds at most {} host_rdma flows",
@@ -743,8 +742,16 @@ StimulusFlowLayout TestStimulus::add_flow(const TestStimulusFlowConfig& config) 
         "A host_rdma request is a positive number of words, got {} bytes",
         config.request_bytes);
 
+    this->flows_.push_back(config);
+    return static_cast<uint32_t>(this->flows_.size() - 1);
+}
+
+StimulusFlowLayout TestStimulus::flow_layout(uint32_t flow_idx) const {
+    const SenderMemoryMap& memory_map = *this->test_device_ptr_->sender_memory_map_;
+    TT_FATAL(flow_idx < this->flows_.size(), "Stimulus core {} has no flow {}", this->logical_core_.str(), flow_idx);
+    const TestStimulusFlowConfig& config = this->flows_[flow_idx];
+
     // A stimulus core has no credits to receive: its pointer words take the sender map's credit region.
-    const uint32_t flow_idx = static_cast<uint32_t>(this->flows_.size());
     const uint32_t pointers_addr = memory_map.get_credit_addresses_base() + (flow_idx * 2 * STIMULUS_POINTER_STRIDE_BYTES);
     TT_FATAL(
         pointers_addr + (2 * STIMULUS_POINTER_STRIDE_BYTES) <=
@@ -753,31 +760,29 @@ StimulusFlowLayout TestStimulus::add_flow(const TestStimulusFlowConfig& config) 
         this->logical_core_.str(),
         flow_idx);
 
+    // The core's flows share its payload region equally.
     const uint32_t l1_alignment = this->test_device_ptr_->device_info_provider_->get_l1_alignment();
-    const uint32_t ring_base = this->flows_.empty()
-                                   ? tt::align(memory_map.payload_buffers.start, l1_alignment)
-                                   : tt::align(
-                                         this->flows_.back().second.ring_base + this->flows_.back().second.ring_bytes,
-                                         l1_alignment);
-    const uint32_t slots = std::max<uint32_t>(1, RING_TARGET_BYTES / config.request_bytes);
-    const uint32_t ring_bytes = slots * config.request_bytes;
+    const uint32_t region_base = tt::align(memory_map.payload_buffers.start, l1_alignment);
+    const uint32_t num_flows = static_cast<uint32_t>(this->flows_.size());
+    const uint32_t share_bytes =
+        ((memory_map.payload_buffers.end() - region_base) / num_flows) / l1_alignment * l1_alignment;
     TT_FATAL(
-        ring_base + ring_bytes <= memory_map.payload_buffers.end(),
-        "Stimulus core {} on {} has no room for a {} B ring for flow {} ({} B requests). Spread the host_rdma "
-        "senders over more cores.",
+        config.request_bytes <= share_bytes,
+        "Stimulus core {} on {} has {} B of ring for each of its {} flows, less than one {} B request of flow {}. "
+        "Spread the host_rdma senders over more cores.",
         this->logical_core_.str(),
         this->test_device_ptr_->get_node_id(),
-        ring_bytes,
-        flow_idx,
-        config.request_bytes);
+        share_bytes,
+        num_flows,
+        config.request_bytes,
+        flow_idx);
+    const uint32_t slots = std::max<uint32_t>(1, std::min(RING_TARGET_BYTES, share_bytes) / config.request_bytes);
 
-    const StimulusFlowLayout layout{
-        .ring_base = ring_base,
-        .ring_bytes = ring_bytes,
+    return StimulusFlowLayout{
+        .ring_base = region_base + (flow_idx * share_bytes),
+        .ring_bytes = slots * config.request_bytes,
         .wrptr_addr = pointers_addr,
         .rdptr_addr = pointers_addr + STIMULUS_POINTER_STRIDE_BYTES};
-    this->flows_.emplace_back(config, layout);
-    return layout;
 }
 
 bool TestStimulus::validate_results(std::vector<uint32_t>& data) const {
@@ -787,7 +792,7 @@ bool TestStimulus::validate_results(std::vector<uint32_t>& data) const {
         return false;
     }
     uint32_t num_expected_requests = 0;
-    for (const auto& [config, _] : this->flows_) {
+    for (const auto& config : this->flows_) {
         num_expected_requests += config.num_requests;
     }
     if (data[TT_FABRIC_WORD_CNT_INDEX] != num_expected_requests) {
@@ -1055,22 +1060,27 @@ void TestDevice::add_sender_sync_config(tt::tt_metal::CoreCoord logical_core, Te
     this->sync_workers_.at(logical_core).add_config(std::move(sync_config));
 }
 
-void TestDevice::add_receiver_traffic_config(
+uint32_t TestDevice::add_receiver_traffic_config(
     tt::tt_metal::CoreCoord logical_core, const TestTrafficReceiverConfig& config) {
     if (!this->receivers_.contains(logical_core)) {
         this->add_worker(TestWorkerType::RECEIVER, logical_core);
     }
 
-    this->receivers_.at(logical_core).add_config(config);
+    auto& receiver = this->receivers_.at(logical_core);
+    receiver.add_config(config);
+    return static_cast<uint32_t>(receiver.configs_.size() - 1);
 }
 
-StimulusFlowLayout TestDevice::add_stimulus_flow(
-    tt::tt_metal::CoreCoord logical_core, const TestStimulusFlowConfig& config) {
+uint32_t TestDevice::add_stimulus_flow(tt::tt_metal::CoreCoord logical_core, const TestStimulusFlowConfig& config) {
     if (!this->stimuli_.contains(logical_core)) {
         this->add_worker(TestWorkerType::STIMULUS, logical_core);
     }
 
     return this->stimuli_.at(logical_core).add_flow(config);
+}
+
+StimulusFlowLayout TestDevice::get_stimulus_flow_layout(tt::tt_metal::CoreCoord logical_core, uint32_t flow_idx) const {
+    return this->stimuli_.at(logical_core).flow_layout(flow_idx);
 }
 
 void TestDevice::add_mux_worker_config(
@@ -1789,8 +1799,20 @@ void TestDevice::create_receiver_kernels() {
 
         std::vector<std::pair<size_t, size_t>> addresses_and_size_to_clear;
 
-        // Only clear result buffer from host if progress monitoring is enabled
-        if (progress_monitoring_enabled_) {
+        // The host paces a host RDMA flow on the receiver's per-config count of checked packets, so such a receiver
+        // publishes the counts after every packet instead of every so often.
+        const bool has_host_rdma_config = std::any_of(
+            receiver.configs_.begin(), receiver.configs_.end(), [](const auto& config_and_key) {
+                return config_and_key.first.host_rdma;
+            });
+        std::map<std::string, std::string> extra_defines;
+        if (has_host_rdma_config) {
+            extra_defines["FABRIC_TEST_RECEIVER_PROGRESS_INTERVAL"] = "1";
+        }
+
+        // The host clears the result buffer when it reads it while the kernel runs: for progress monitoring, and for
+        // the counts of host RDMA configs, which must not show the previous test's before the kernel starts.
+        if (progress_monitoring_enabled_ || has_host_rdma_config) {
             receiver_memory_map_->common.validate_per_config_capacity(static_cast<uint8_t>(receiver.configs_.size()));
             addresses_and_size_to_clear.push_back(
                 {receiver_memory_map_->get_result_buffer_address(), receiver_memory_map_->get_result_buffer_size()});
@@ -1845,7 +1867,9 @@ void TestDevice::create_receiver_kernels() {
             local_args,
             receiver_memory_map_->get_local_args_address(),
             receiver_memory_map_->get_local_args_size(),
-            addresses_and_size_to_clear);
+            addresses_and_size_to_clear,
+            tt::tt_metal::NOC::RISCV_0_default,
+            extra_defines);
 
         log_debug(tt::LogTest, "Created receiver kernel on core {}", core);
     }
@@ -1881,7 +1905,9 @@ void TestDevice::create_stimulus_kernels() {
         // The host reads wrptr and the kernel reads rdptr as soon as they run: both start from zero.
         std::vector<std::pair<size_t, size_t>> addresses_and_size_to_clear = {
             {sender_memory_map_->get_result_buffer_address(), sender_memory_map_->get_result_buffer_size()}};
-        for (const auto& [config, layout] : stimulus.flows_) {
+        for (uint32_t flow_idx = 0; flow_idx < stimulus.flows_.size(); flow_idx++) {
+            const TestStimulusFlowConfig& config = stimulus.flows_[flow_idx];
+            const StimulusFlowLayout layout = stimulus.flow_layout(flow_idx);
             local_args.insert(
                 local_args.end(),
                 {config.num_requests,

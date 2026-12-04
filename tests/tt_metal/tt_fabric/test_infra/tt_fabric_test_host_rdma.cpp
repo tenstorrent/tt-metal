@@ -25,7 +25,7 @@ namespace tt::tt_fabric::fabric_tests {
 
 namespace {
 
-// How long the host waits without any request completing before it gives up on the test.
+// How long the host waits without any request completing or being checked before it gives up on the test.
 constexpr std::chrono::seconds kNoProgressTimeout{30};
 
 uint32_t read_word(const tt::Cluster& cluster, ChipId chip, const tt_metal::CoreCoord& core, uint32_t addr) {
@@ -138,15 +138,22 @@ void HostRdmaDriver::drive() {
     while (requests_left()) {
         bool progressed = false;
 
-        // Issue what the stimulus kernels have ready, one batch per source chip.
+        // Issue what the stimulus kernels have ready and the receivers have room for, one batch per source chip. A
+        // slot of a receiver's ring has room once the receiver has checked the request that was in it.
         for (auto& [chip, entry] : services_) {
             std::vector<host_rdma::WriteRequest> batch;
             for (HostRdmaFlow& flow : flows_) {
                 if (flow.src_chip != chip || flow.issued == flow.num_requests) {
                     continue;
                 }
+                const uint32_t validated = read_word(cluster, flow.dst_chip, flow.receiver_core, flow.validated_addr);
+                if (validated != flow.validated) {
+                    flow.validated = validated;
+                    progressed = true;
+                }
+                const uint32_t receiver_slots = flow.receiver_ring_bytes / flow.request_bytes;
                 const uint32_t ready = read_word(cluster, flow.src_chip, flow.stimulus_core, flow.wrptr_addr);
-                while (flow.issued < ready) {
+                while (flow.issued < ready && flow.issued - flow.validated < receiver_slots) {
                     batch.push_back(host_rdma::WriteRequest{
                         .src = {flow.stimulus_core, flow.stimulus_ring_base + flow.stimulus_offset},
                         .dst = flow.dst_node,
@@ -191,11 +198,12 @@ void HostRdmaDriver::drive() {
                 // Lets the stimulus kernels exit.
                 write_word(cluster, flow.src_chip, flow.stimulus_core, flow.rdptr_addr, STIMULUS_ABORT);
                 state += fmt::format(
-                    "\n  chip {} -> {}: {} issued, {} completed of {}",
+                    "\n  chip {} -> {}: {} issued, {} completed, {} checked by the receiver, of {}",
                     flow.src_chip,
                     flow.dst_node,
                     flow.issued,
                     flow.completed,
+                    flow.validated,
                     flow.num_requests);
             }
             for (const auto& [chip, entry] : services_) {
@@ -203,7 +211,7 @@ void HostRdmaDriver::drive() {
             }
             stop_services();
             TT_THROW(
-                "host_rdma: no request completed for {} s:{}",
+                "host_rdma: no request completed or was checked for {} s:{}",
                 std::chrono::duration_cast<std::chrono::seconds>(kNoProgressTimeout).count(),
                 state);
         }

@@ -381,6 +381,10 @@ struct TestTrafficReceiverConfig {
 
     FlowUid flow_uid = 0;  // Host-only: index into TestContext::flow_descriptors_
 
+    // Host-only: the packets come from the host_rdma service, and the host paces them on this config's count of
+    // checked packets.
+    bool host_rdma = false;
+
     // sfpu_verify: this config's payloads are checked on the core's compute engine.
     std::vector<uint32_t> get_args(bool sfpu_verify = false) const;
 };

@@ -148,7 +148,7 @@ public:
     // - start_host_traffic_services: call before launch_programs, with the programs compiled.
     // - drive_host_traffic: call between launch_programs and wait_for_programs. The host issues the requests while
     //   the kernels run, and returns once every request has completed.
-    void start_host_traffic_services() { host_rdma_driver_.start_services(fixture_->get_mesh_device()); }
+    void start_host_traffic_services();
     void drive_host_traffic() { host_rdma_driver_.drive(); }
 
     void wait_for_programs() { fixture_->wait_for_programs(); }
@@ -319,6 +319,13 @@ private:
     std::unique_ptr<CodeProfiler> code_profiler_;
     std::unique_ptr<TelemetryManager> telemetry_manager_;
     tt::tt_fabric::fabric_tests::HostRdmaDriver host_rdma_driver_;
+    // A host RDMA flow whose stimulus core may still get more flows, which decides where the flow's ring lies.
+    struct PendingHostRdmaFlow {
+        tt::tt_fabric::fabric_tests::HostRdmaFlow flow;
+        CoreCoord src_logical_core;
+        uint32_t stimulus_flow_idx = 0;
+    };
+    std::vector<PendingHostRdmaFlow> pending_host_rdma_flows_;
 
     // Getter for lazy initialization of eth_readback_
     EthCoreBufferReadback& get_eth_readback() {
