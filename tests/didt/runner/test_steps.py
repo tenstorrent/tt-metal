@@ -874,8 +874,15 @@ def _run_mla(tmp_path, outcome):
     run_dir = tmp_path / "r"
     run_dir.mkdir()
     shell = FakeShell(run_dir, outcomes={"nd/mla-soak": outcome})
-    rc = run(load(Path(__file__).parents[1] / "runner_configs" / "weekly.json"), run_dir, CHIPS, {"nd:mla-soak"}, set(),
-             False, shell=shell)
+    rc = run(
+        load(Path(__file__).parents[1] / "runner_configs" / "weekly.json"),
+        run_dir,
+        CHIPS,
+        {"nd:mla-soak"},
+        set(),
+        False,
+        shell=shell,
+    )
     (s,) = [s for s in json.loads((run_dir / "status.json").read_text())["steps"] if s["key"] == "nd:mla-soak"]
     return rc, s, shell
 

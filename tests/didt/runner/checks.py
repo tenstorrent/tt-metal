@@ -79,7 +79,9 @@ def determinism_device_ids(lines: list[str]) -> dict[int, list[str]]:
     `<what> differ on chips [..] (device ids [..])` parts."""
     found: dict[int, list[str]] = {}
     for line in lines:
-        for what, ids in re.findall(r"(?:^|; |: )([a-z ]+?) differ on chips \[[^\]]*\] \(device ids \[([\d, ]*)\]\)", line):
+        for what, ids in re.findall(
+            r"(?:^|; |: )([a-z ]+?) differ on chips \[[^\]]*\] \(device ids \[([\d, ]*)\]\)", line
+        ):
             for d in map(int, re.findall(r"\d+", ids)):
                 if what not in found.setdefault(d, []):
                     found[d].append(what)
