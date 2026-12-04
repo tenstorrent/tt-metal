@@ -5,7 +5,8 @@
 # on-device scoring + attention.
 #   LENGTHS="5 10" ./run_matrix.sh        # a subset of the lengths
 #   INPUTS=/data/h3_qkv ./run_matrix.sh   # captured tensors instead of synthetic ones (one pass, no length loop)
-#   GAIN=0.72 ./run_matrix.sh             # structured inputs (--structured --gain) instead of randn ones
+#   GAIN=0.72 ./run_matrix.sh             # structured inputs (--structured --gain) instead of randn ones; fa, Sol,
+#                                         # SubBlock and DBA then all run at 4,736 / 9,216 / 13,696 rows per device
 #   OUT=results.jsonl ./run_matrix.sh     # results file (appended to)
 set -euo pipefail
 B=$(cd "$(dirname "$0")" && pwd)
@@ -42,7 +43,8 @@ for len in $LENGTHS; do
         run --attention-backend cube_sparse_attn --attention-backend-config "{\"topk_ratio\": $ratio}"
     done
     run --attention-backend cube_sparse_attn --attention-backend-config '{"topk_ratio": 0.5}' --lofi --kv-dtype bf8
-    # block scoring pre-pass on the packed order: SubBlock (top-k), Dual-Band Attention (top-p), dense at dba's rows
+    # block scoring pre-pass on the packed order: SubBlock (top-k) and Dual-Band Attention (top-p), both on whole
+    # blocks per device (9,216 / 13,696 rows at 10 / 15 s), and dense at those rows
     run --attention-backend fa --attention-backend-config '{"row_multiple": 128}'
     for keep in 0.1 0.2; do
         run --attention-backend subblock --attention-backend-config "{\"keep_ratio\": $keep}"

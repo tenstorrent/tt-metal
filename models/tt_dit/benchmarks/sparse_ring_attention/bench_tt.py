@@ -17,7 +17,8 @@ Backends (SGLang names):
 
 Inputs: --inputs FILE|DIR ... (safetensors with q / k / v [B, T, H, D] bf16, see README.md), --synthetic
 --seconds 5|10|15 (seeded randn at the MiniMax-H3 768p t2va shapes) or --structured --seconds 5|10|15 --gain G (the
-same shapes with runs of tokens that share a direction); --save-inputs writes either in the same format.
+same shapes with runs of 128 tokens that share a direction; the rows per device of the packed order are then a multiple
+of 128, so that every shard starts on a run); --save-inputs writes either in the same format.
 Each (input, backend) appends one JSONL record (README.md, "Result schema") to --output. The sparse backends' time
 is scoring + attention, both on device, in one trace; each part is in `extra`.
 
@@ -101,6 +102,7 @@ from tests.nightly.blackhole.sdpa.test_sparse_ring_sdpa_perf import DENSE_CHUNKS
 BACKENDS = ("fa", "sol_attn", "video_sparse_attn", "cube_sparse_attn", "dba", "subblock")
 TOPK_BACKENDS = ("video_sparse_attn", "cube_sparse_attn")  # VSAPrepass routing on VSA's tile layout
 CELL_BACKENDS = ("dba", "subblock")  # BlockCellPrepass (its scoring modes) on the packed order
+PACKED_BACKENDS = ("fa", "sol_attn", "dba", "subblock")  # shard s = tokens [s * rows, (s + 1) * rows) of the input
 WORKING_ROWS = {5: 4736, 10: 9184, 15: 13664}  # rows per device on SP=8: 37,888 / 73,472 / 109,312 padded tokens
 TEXT_TOKENS = 39  # prompt tokens of the H3 perf tests (CALIBRATED_FOX_PROMPT_NUM_TOKENS)
 DEFAULTS = {
@@ -127,16 +129,19 @@ DEFAULTS = {
         "rung": "ladder",
     },
     # select: the selection rule, with its parameter from SELECT_DEFAULTS. row_multiple: the rows per device are
-    # padded up to a multiple of it (dba: 128, so that every shard is whole 128-token blocks, the paper's blocks).
+    # padded up to a multiple of it, here the scored block (dba 128, subblock 64): every shard is then whole blocks,
+    # so the per-shard blocks are the blocks of the whole sequence (the paper's contiguous 128-token blocks, SGLang's
+    # ceil(T / 64) blocks). On other rows every second shard's blocks sit half a block off that grid.
     "dba": {"select": TOP_P, "row_multiple": 128, "k_chunk": 256},
-    "subblock": {"select": TOP_K, "k_chunk": 256},
+    "subblock": {"select": TOP_K, "row_multiple": 64, "k_chunk": 256},
 }
 SELECT_DEFAULTS = {TOP_P: {"tau": 0.9}, TOP_K: {"keep_ratio": 0.1}}
 PIPELINE_KEYS = ("dense_steps", "dense_layers", "dense_backend")  # applied by the pipeline, not per call
 # The only config keys fa takes. rung: "ladder" / "min" runs it at the VSA / cube padded geometry. row_multiple: the
-# rows per device padded up to a multiple of it, as dba runs.
+# rows per device padded up to a multiple of it, as dba and subblock run.
 FA_KEYS = ("rung", "row_multiple")
-# The structured generator: runs of this many tokens share one of this many directions.
+# The structured generator: runs of this many tokens share one of this many directions. A run starts at every
+# multiple of STRUCTURED_RUN tokens of the packed order.
 STRUCTURED_RUN = 128
 STRUCTURED_TOPICS = 8
 
@@ -218,8 +223,17 @@ def structured_inputs(seconds, seed, gain):
         "source": f"structured seed {seed} gain {gain}",
         "generator": "structured",
         "gain": str(gain),
+        "run_tokens": str(STRUCTURED_RUN),
     }
     return qkv, meta
+
+
+def run_tokens(meta):
+    """The run length of a structured input (its `run_tokens` metadata; STRUCTURED_RUN for a file written before the
+    key existed), 1 for any other input."""
+    if meta.get("generator") != "structured":
+        return 1
+    return int(meta.get("run_tokens", STRUCTURED_RUN))
 
 
 def load_inputs(path):
@@ -288,13 +302,47 @@ def padded_rows(rows, cfg):
     return -(-rows // multiple) * multiple
 
 
-def rows_for(T):
-    """Rows per device: the smallest working point that holds T tokens, else T / SP rounded up to a block."""
-    S = MESH_CONFIG.sp_size
-    for rows in sorted(WORKING_ROWS.values()):
-        if rows * S >= T:
-            return rows
-    return -(-T // (S * BLOCK)) * BLOCK
+def rows_for(T, multiple=1, sp_size=None):
+    """Rows per device of the packed order: the smallest working point that holds T tokens, else T / SP rounded up to
+    a block; then padded up to a multiple of `multiple`.
+
+    `multiple` is the run length of a structured input (`run_tokens`): every shard then starts on a run, so the runs
+    are whole blocks of every packed-order backend (64 tokens for sol_attn and subblock, 128 for dba) at every length.
+    At the 10 s and 15 s working points (9,184 and 13,664 rows, both 96 mod 128) they would not be: the shards would
+    start 0, 96, 64, 32, ... tokens into a run, every second 64-token block of an odd shard would span two runs, and
+    the accuracy and kept-fraction fields would compare where the shards cut the runs instead of the methods."""
+    S = MESH_CONFIG.sp_size if sp_size is None else sp_size
+    rows = next((r for r in sorted(WORKING_ROWS.values()) if r * S >= T), -(-T // (S * BLOCK)) * BLOCK)
+    return -(-rows // multiple) * multiple
+
+
+def backend_config(backend, user_cfg):
+    """The config a backend runs with: its defaults, then the user's keys (fa takes only FA_KEYS), then for dba and
+    subblock the default parameter of the selection rule."""
+    fa_cfg = {key: val for key, val in user_cfg.items() if key in FA_KEYS}
+    cfg = {**DEFAULTS[backend], **(user_cfg if backend != "fa" else fa_cfg)}
+    if backend in CELL_BACKENDS:
+        cfg = {**SELECT_DEFAULTS.get(cfg["select"], {}), **cfg}
+    return cfg
+
+
+def shard_tokens(logical_n, rows, sp_size):
+    """Real tokens of every shard of the packed order: its first rows."""
+    return tuple(min(max(logical_n - s * rows, 0), rows) for s in range(sp_size))
+
+
+def backend_rows(backend, cfg, rows):
+    """Rows per device a packed-order backend runs at, from the input's `rows` (rows_for) and the backend's config:
+    padded up to its row_multiple. dba and subblock need whole scored blocks per device."""
+    assert backend in PACKED_BACKENDS, backend
+    rows = padded_rows(rows, cfg)
+    if backend in CELL_BACKENDS:
+        block = SCORING[backend][1]
+        assert rows % block == 0, (
+            f"{backend} needs whole {block}-token blocks per device, got {rows} rows: set row_multiple to a multiple "
+            f"of {block}"
+        )
+    return rows
 
 
 def video_grid(meta):
@@ -472,9 +520,8 @@ class Bench:
         if backend == "fa" and cfg.get("rung"):
             return self._fa_at_rung(cfg, q, k, v, logical_n, meta)
         rt, S = self.rt, self.S
-        rows = q.shape[2] // S
-        if backend == "fa" and padded_rows(rows, cfg) != rows:
-            rows = padded_rows(rows, cfg)
+        rows = backend_rows(backend, cfg, q.shape[2] // S)
+        if rows != q.shape[2] // S:
             q, k, v = (repad(x, logical_n, rows) for x in (q, k, v))
         sparse = backend != "fa"
         k_chunk = int(cfg.get("k_chunk", 256))
@@ -798,9 +845,7 @@ class Bench:
         assert not unused, f"{unused} do not apply to select={rule}"
         block = SCORING[backend][1]
         k_chunk = int(cfg.get("k_chunk", 256))
-        rows = padded_rows(q.shape[2] // S, cfg)
-        if backend == "dba":
-            assert rows % block == 0, f"dba needs whole 128-token blocks per device: {rows} rows (row_multiple)"
+        rows = backend_rows(backend, cfg, q.shape[2] // S)
         if rows != q.shape[2] // S:
             q, k, v = (repad(x, logical_n, rows) for x in (q, k, v))
         # logical_n = the padded length, as the model passes it to the kept-only op; block_counts mask the pad rows.
@@ -811,7 +856,7 @@ class Bench:
         if case.dtype != ttnn.bfloat16:  # the cell reduce reads bf16 only: the op gets its own K / V copies
             tk_op, tv_op = (case._upload(x, case.seq_dims, dtype=case.dtype) for x in (k, v))
         device_inputs = [tq, tk, tv] + ([tk_op, tv_op] if tk_op is not tk else [])
-        tokens = tuple(min(max(logical_n - s * rows, 0), rows) for s in range(S))
+        tokens = shard_tokens(logical_n, rows, S)
         key = next(iter(SELECT_DEFAULTS[rule]))
         parameter = float(cfg[key])
         topk = top_k_blocks(parameter, real_blocks(tokens, block)) if rule == TOP_K else None
@@ -959,7 +1004,7 @@ def main():
             B, T, Hq, Dq = qkv["q"].shape
             if (Hq, Dq) != (H, D):
                 raise ValueError(f"{name}: [B, T, H, D] = {tuple(qkv['q'].shape)}; expected H={H}, D={D}")
-            rows = rows_for(T)
+            rows = rows_for(T, run_tokens(meta))
             q, k, v = to_device_layout(qkv, args.batch_index, rows)
             del qkv
             scale = D**-0.5
@@ -969,10 +1014,7 @@ def main():
             logger.info(f"{name}: T={T}, {rows} rows per device, exact reference {time.perf_counter() - t0:.0f} s")
             seconds = args.seconds if args.seconds is not None else meta.get("seconds")
             for backend in backends:
-                fa_cfg = {key: val for key, val in user_cfg.items() if key in FA_KEYS}
-                cfg = {**DEFAULTS[backend], **(user_cfg if backend != "fa" else fa_cfg)}
-                if backend in CELL_BACKENDS:
-                    cfg = {**SELECT_DEFAULTS.get(cfg["select"], {}), **cfg}
+                cfg = backend_config(backend, user_cfg)
                 times, fields, extra = bench.run(backend, cfg, q, k, v, T, meta, exact)
                 med, p10, p90 = quantiles(times)
                 ignored = [key for key in cfg if key in PIPELINE_KEYS]
