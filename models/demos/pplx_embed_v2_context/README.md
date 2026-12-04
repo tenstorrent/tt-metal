@@ -84,20 +84,20 @@ perf.py's for the same shape:
 
 | ISL | Batch | ms | tok/s | Target tok/s | Fraction of target | min cosine | mean cosine |
 |---|---|---|---|---|---|---|---|
-| 512 | 8 | 12.13 | 322,485 | 389,000 | 0.829 | 0.99749 | 0.99806 |
-| 512 | 16 | 22.18 | 352,913 | 380,000 | 0.929 | 0.99636 | 0.99786 |
-| 512 | 32 | 41.30 | 379,070 | 378,000 | 1.003 | 0.99583 | 0.99760 |
-| 1024 | 8 | 22.97 | 348,930 | 375,000 | 0.930 | 0.99539 | 0.99701 |
-| 1024 | 16 | 42.94 | 373,276 | 365,000 | 1.023 | 0.99554 | 0.99745 |
-| 1024 | 32 | 85.75 | 373,859 | 364,000 | 1.027 | 0.99554 | 0.99746 |
-| 2048 | 8 | 46.83 | 345,931 | 349,000 | 0.991 | 0.99624 | 0.99741 |
-| 2048 | 16 | 93.46 | 346,642 | 339,000 | 1.023 | 0.99606 | 0.99728 |
-| 2048 | 32 | 187.06 | 346,380 | 337,000 | 1.028 | 0.99581 | 0.99735 |
+| 512 | 8 | 11.28 | 346,704 | 389,000 | 0.891 | 0.99668 | 0.99789 |
+| 512 | 16 | 21.35 | 366,511 | 380,000 | 0.965 | 0.99640 | 0.99778 |
+| 512 | 32 | 39.78 | 393,518 | 378,000 | 1.041 | 0.99562 | 0.99760 |
+| 1024 | 8 | 22.24 | 360,350 | 375,000 | 0.961 | 0.99580 | 0.99712 |
+| 1024 | 16 | 41.71 | 384,287 | 365,000 | 1.053 | 0.99614 | 0.99744 |
+| 1024 | 32 | 83.01 | 386,220 | 364,000 | 1.061 | 0.99590 | 0.99741 |
+| 2048 | 8 | 45.65 | 354,900 | 349,000 | 1.017 | 0.99629 | 0.99746 |
+| 2048 | 16 | 90.88 | 356,491 | 339,000 | 1.052 | 0.99524 | 0.99720 |
+| 2048 | 32 | 181.81 | 356,390 | 337,000 | 1.058 | 0.99524 | 0.99731 |
 
 tok/s counts valid (unpadded) tokens; the documents are about 4 % shorter than the nominal ISL. Cosine is vs HF fp32
 CPU, the worse of the projected float vectors and the int8 output, per chunk (min) and over all chunks (mean). On top
-of the shapes above, a ragged batch of 8 documents (60-2000 tokens) gives min 0.99692, 32 documents of about 16 tokens
-in 3-8 chunks give min 0.99987, 8 single-chunk documents of 1-64 tokens give min 0.99745, and 32 documents of 3-6
+of the shapes above, a ragged batch of 8 documents (60-2000 tokens) gives min 0.99687, 32 documents of about 16 tokens
+in 3-8 chunks give min 0.99987, 8 single-chunk documents of 1-64 tokens give min 0.99787, and 32 documents of 3-6
 chunks of 1-5 tokens give min 0.99834 (0.953 with the fast path alone). The 1024x32, 2048x16 and 2048x32 batches
 (more than 16,384 packed rows) run as sub-batches of 16,384 rows inside one trace, so they reach the throughput of
 1024x16 and 2048x8.
