@@ -40,6 +40,7 @@ std::optional<tt::tt_metal::ShardSpec> generate_repeat_shard_spec(
     const Tensor& input_tensor,
     const ttnn::Shape& padded_out_shape,
     tt::tt_metal::TensorMemoryLayout memory_layout,
+    tt::tt_metal::BufferType buffer_type,
     std::optional<tt::tt_metal::ShardOrientation> orientation_hint = std::nullopt);
 
 inline std::optional<std::pair<int32_t, uint32_t>> single_repeated_dim(const ttsl::SmallVector<uint32_t>& repeat_dims) {

@@ -1197,3 +1197,20 @@ def test_permute_int8_min_value(device, layout, shape, dims):
     got = ttnn.to_torch(ttnn.from_device(ttnn.permute(t, dims)).to(ttnn.ROW_MAJOR_LAYOUT))
 
     assert torch.equal(got, x.permute(*dims))
+
+
+# The bh_8bit staging path defaulted the intermediate transpose's DRAM output onto compute cores,
+# landing a height shard on a core with no DRAM bank.
+@run_for_blackhole("bh_8bit RM sharded transpose staging is Blackhole-only")
+def test_permute_rm_dram_height_sharded_uint8(device):
+    shape, dims, num_cores = (2, 64, 32), (2, 1, 0), 4
+    shard_grid = ttnn.num_cores_to_corerangeset(num_cores, device.compute_with_storage_grid_size(), True)
+    rows = shape[0] * shape[1]
+    spec = ttnn.ShardSpec(shard_grid, (-(-rows // num_cores), shape[-1]), ttnn.ShardOrientation.ROW_MAJOR)
+    in_config = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.DRAM, spec)
+    x = torch.randint(0, 256, shape, dtype=torch.uint8)
+    t = ttnn.from_torch(x, dtype=ttnn.uint8, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=in_config)
+
+    out = ttnn.permute(t, dims, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+
+    assert_equal(x.permute(*dims), ttnn.to_torch(out))
