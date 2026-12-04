@@ -1314,4 +1314,27 @@ __attribute__((noinline)) void are_unpackers_AB_configured_correctly(
     }
 }
 
+// Legacy face_r_dim/num_faces overload, kept for the experimental/2_0 callers.
+template <UnpackerProgramType program_type = UnpackerProgramType::ProgramByTile>
+inline void are_unpackers_AB_configured_correctly(
+    const std::uint32_t unpA_src_format,
+    const std::uint32_t unpA_dst_format,
+    const std::uint32_t unpB_src_format,
+    const std::uint32_t unpB_dst_format,
+    const std::uint32_t unpA_face_r_dim,
+    const std::uint32_t unpB_face_r_dim,
+    const std::uint32_t unpA_num_faces,
+    const std::uint32_t unpB_num_faces,
+    const std::uint32_t nop_count = 10)
+{
+    are_unpackers_AB_configured_correctly<program_type>(
+        unpA_src_format,
+        unpA_dst_format,
+        unpB_src_format,
+        unpB_dst_format,
+        tensor_shape_from_num_faces(unpA_face_r_dim, unpA_num_faces),
+        tensor_shape_from_num_faces(unpB_face_r_dim, unpB_num_faces),
+        nop_count);
+}
+
 } // namespace ckernel::unpacker
