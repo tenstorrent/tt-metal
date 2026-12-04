@@ -546,6 +546,26 @@ jobs:
           printf '\n' >> perf_gate_report.md
           cat stage2.md >> perf_gate_report.md
 
+      - name: Name the LLK test files this change edits
+        if: ${{ !cancelled() && steps.compare.outputs.gate_exit_code == '1' && hashFiles('perf_gate_report.md') != '' }}
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # In the queue, base..head holds only this entry; elsewhere the baseline commit is the branch point.
+          BASE: ${{ github.event.merge_group.base_sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          BASE=${BASE:-$(python3 -c "import json; print(json.load(open('baseline_metadata.json')).get('commit_sha', ''))")}
+          [ -n "$BASE" ] || exit 0
+          FILES=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/compare/${BASE}...${HEAD_SHA}" --jq '.files[].filename' \
+            | grep -E '^tt_metal/tt-llk/tests/(sources|helpers)/') || exit 0
+          N=$(grep -c . <<< "$FILES")
+          {
+            printf '\n> **This change edits %d LLK test file(s).** A slower row can come from the test code, not from the LLK. Check the sources of the flagged tests first:\n' "$N"
+            head -20 <<< "$FILES" | sed 's/^/> - `/; s/$/`/'
+            if [ "$N" -gt 20 ]; then echo "> - … and $((N - 20)) more"; fi
+          } >> perf_gate_report.md
+
       - name: Comment on PR
         if: >-
           ${{ !cancelled() && github.event_name == 'pull_request'
