@@ -176,6 +176,7 @@ class L1Arena:
 
     def __init__(self, mesh):
         self.mesh, self.size, self.t, self._ph = mesh, 0, None, None
+        self.progs: dict = {}  # id(builder) -> [(offset, bytes, ncores, shard, dtype)] (QMK_ARENA_MAP)
 
     def _grid(self):
         g = self.mesh.compute_with_storage_grid_size()
@@ -314,7 +315,9 @@ def use_l1_pool(b: MkBuilder, pool: dict | None, extra=None):
         for v in shard_shape:
             nbytes *= int(v)
         if arena is not None and nbytes > 4096:
-            t, cursor[0] = arena.view(cursor[0], cores, shard_shape, dtype, tile_rows, layout)
+            t, end = arena.view(cursor[0], cores, shard_shape, dtype, tile_rows, layout)
+            arena.progs.setdefault(id(b), []).append((cursor[0], end - cursor[0], len(cores), list(shard_shape), dtype))
+            cursor[0] = end
             n[0] += 1
             b.extra_tensors.append(t)
             return t

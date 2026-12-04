@@ -116,6 +116,19 @@ class DecodeStack:
         hs = build_programs(fns, between=self.arena.allocate if self.arena is not None else None)
         if self.arena is not None and verbose:
             print(f"[arena] {self.arena.size} B per core at {self.arena.address()}", flush=True)
+            if os.environ.get("QMK_ARENA_MAP"):  # the largest programs' slices
+                big = sorted(self.arena.progs.values(), key=lambda v: -(v[-1][0] + v[-1][1]))
+                seen = set()
+                for v in big:
+                    k = tuple((x[1], x[4]) for x in v)
+                    if k in seen or len(seen) >= 4:
+                        continue
+                    seen.add(k)
+                    print(
+                        f"[arena] program {v[-1][0] + v[-1][1]} B: "
+                        + ", ".join(f"{n}B {sh} {dt} x{nc}" for _, n, nc, sh, dt in v),
+                        flush=True,
+                    )
         self.keys = keys  # (kind, L) per program, in run order
         if os.environ.get("QMK_CB_MAP"):  # per program: the core with the highest static CB end and its largest CBs
             seen = set()
