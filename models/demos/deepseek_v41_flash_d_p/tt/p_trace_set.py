@@ -55,12 +55,16 @@ def trace_b_on() -> bool:
     return os.environ.get("PONE_P_TRACE_B", "0") == "1"
 
 
-def start_class_on() -> bool:
+def start_class_on(chunk: int | None = None) -> bool:
     """PONE_P_TRACE_START_CLASS=1 (TEST ONLY until its device check: audit_trace.md §15.6; with PONE_P_TRACE_B): chunks at an OFF-grid start
     on the 512 grid get keys too, one per (start mod chunk, start mod 192): the server-order row (srv_row) and the stripe owners follow
     the first, the ring slots and wrap the second, so a replay at another start of the same class moves every position by a multiple of
-    both"""
-    return os.environ.get("PONE_P_TRACE_START_CLASS", "0") == "1"
+    both. PONE_P_TRACE_START_CLASS_SIZES (comma list, default empty = every size): only chunks of these sizes (c8: "1024", the lane's
+    APC hits; the 5120 path keeps its off-grid chunks eager)."""
+    if os.environ.get("PONE_P_TRACE_START_CLASS", "0") != "1":
+        return False
+    sizes = [int(v) for v in os.environ.get("PONE_P_TRACE_START_CLASS_SIZES", "").split(",") if v.strip()]
+    return not sizes or chunk is None or int(chunk) in sizes
 
 
 def key_of(start: int, end: int, chunk: int, n_chips: int, bsel: bool, last: bool | None = False) -> TraceKey | None:
@@ -69,7 +73,7 @@ def key_of(start: int, end: int, chunk: int, n_chips: int, bsel: bool, last: boo
     (trace B; kinds zone / zone_p, "_cold" at 0: no carry)"""
     start, end, chunk = int(start), int(end), int(chunk)
     cls = start % chunk
-    if cls and not (trace_b_on() and start_class_on() and start % 512 == 0):
+    if cls and not (trace_b_on() and start_class_on(chunk) and start % 512 == 0):
         return None
     ring = start % RING if (cls or ring_bucketed(chunk, n_chips)) else -1
     tag = f"@{cls}" if cls else ""

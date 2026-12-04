@@ -577,3 +577,21 @@ def test_pin_and_snapshot_guards(monkeypatch):
     assert key is None and why.startswith("partial chunk whose snapshot starts before it")
     key, why = PT.chunk_key(5120, 32, 10240, 15360, False, False, pin_write=True, **ok)  # (full chunks too)
     assert key is None
+
+
+def test_start_class_sizes_scope(monkeypatch):
+    """c8 (coordinator 12-04): PONE_P_TRACE_START_CLASS_SIZES=1024 keys off-grid starts at 1024 only (the lane's APC hits); a 5120 chunk at an
+    off-grid start stays eager; empty = every size (the default, as before)"""
+    from models.demos.deepseek_v41_flash_d_p.tt import p_trace_set as PT
+
+    monkeypatch.setenv("PONE_P_TRACE_B", "1")
+    monkeypatch.setenv("PONE_P_TRACE_START_CLASS", "1")
+    monkeypatch.delenv("PONE_P_TRACE_START_CLASS_SIZES", raising=False)
+    assert PT.key_of(1536, 2236, 1024, 32, False, last=None).kind == "zone_p@512"
+    assert PT.key_of(12800, 15000, 5120, 32, False, last=None).kind == "zone_p@2560"
+    monkeypatch.setenv("PONE_P_TRACE_START_CLASS_SIZES", "1024")
+    assert PT.key_of(1536, 2236, 1024, 32, False, last=None).kind == "zone_p@512"
+    assert PT.key_of(12800, 15000, 5120, 32, False, last=None) is None
+    assert PT.key_of(10240, 15360, 5120, 32, False, last=False).kind == "cont"  # (on-grid keys unchanged)
+    monkeypatch.setenv("PONE_P_TRACE_START_CLASS", "0")
+    assert PT.key_of(1536, 2236, 1024, 32, False, last=None) is None
