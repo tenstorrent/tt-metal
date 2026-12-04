@@ -16,6 +16,7 @@
 
 #include <tt-metalium/discovery/hal.hpp>
 #include <tt-metalium/mesh/allocator.hpp>
+#include <tt-metalium/utils/math.hpp>
 #include <tt-metalium/experimental/distributed_tensor/distributed_tensor_apis.hpp>
 #include <tt-metalium/experimental/tensor_layout_apis_with_custom_alignment.hpp>
 
@@ -43,6 +44,8 @@ Tensor create_ghost_tensor(const Tensor& input_tensor) {
 // input merges its space with any free space next to it. That merged block starts at or below the input, so it is
 // chosen only if no free block above the input can hold the output, and its top is the input's top only if nothing is
 // free directly above the input. A free block below the input merges with it and does not change the answer.
+// Each buffer takes up its size per bank rounded up to the allocator's alignment, which for L1 is the DRAM alignment,
+// so the rounding is not mistaken for free space. When in doubt this returns false, so the caller rejects the move.
 static bool output_reuses_input_address(
     const Tensor& input_tensor, const tt::tt_metal::TensorSpec& output_tensor_spec) {
     if (output_tensor_spec != input_tensor.tensor_spec()) {
@@ -51,7 +54,11 @@ static bool output_reuses_input_address(
     const auto& allocator = *input_tensor.device()->allocator();
     const tt::tt_metal::Buffer& input_buffer = *input_tensor.buffer();
     const auto buffer_type = input_buffer.buffer_type();
-    const DeviceAddr size_per_bank = input_buffer.aligned_size_per_bank();
+    const DeviceAddr allocator_alignment = allocator.get_alignment(tt::tt_metal::BufferType::DRAM);
+    const auto reserved_size = [&](const tt::tt_metal::Buffer& buffer) {
+        return tt::align(buffer.aligned_size_per_bank(), allocator_alignment);
+    };
+    const DeviceAddr size_per_bank = reserved_size(input_buffer);
     const DeviceAddr input_end = input_buffer.address() + size_per_bank;
     const DeviceAddr bank_end =
         allocator.get_base_allocator_addr(HalMemType::L1) + allocator.get_bank_size(buffer_type);
@@ -60,7 +67,7 @@ static bool output_reuses_input_address(
     std::vector<std::pair<DeviceAddr, DeviceAddr>> above;
     for (const tt::tt_metal::Buffer* buffer : allocator.get_allocated_buffers()) {
         if (buffer->buffer_type() == buffer_type && buffer->address() >= input_end) {
-            above.emplace_back(buffer->address(), buffer->address() + buffer->aligned_size_per_bank());
+            above.emplace_back(buffer->address(), buffer->address() + reserved_size(*buffer));
         }
     }
     std::sort(above.begin(), above.end());
@@ -74,6 +81,13 @@ static bool output_reuses_input_address(
         cursor = std::max(cursor, end);
     }
     return !(bank_end > cursor && (cursor == input_end || bank_end - cursor >= size_per_bank));
+}
+
+// Whether input_tensor.deallocate(false) will free the input. It does not when another Tensor shares the input or its
+// device memory (see Tensor::deallocate_impl); move then returns the input unchanged.
+static bool input_will_be_freed(const Tensor& input_tensor) {
+    return input_tensor.tensor_attributes.use_count() == 1 &&
+           input_tensor.device_storage().is_sole_owner_of_device_memory();
 }
 
 inline Tensor move_impl(const Tensor& input_tensor, const std::optional<MemoryConfig>& mem_config) {
@@ -91,10 +105,12 @@ inline Tensor move_impl(const Tensor& input_tensor, const std::optional<MemoryCo
     }
 
     // The MULTI_CORE staging buffer would overwrite an input at the bottom of L1 before reading it. Reject such an
-    // input while it is still allocated, so it survives, unless the move will not copy anything.
+    // input while it is still allocated, so it survives, unless the move will not copy anything: the input is shared
+    // and will not be freed, or the output would take the input's own address.
     const auto staging_range = ttnn::prim::qsr::MoveProgramFactory::staging_range_over_input(input_tensor);
     TT_FATAL(
-        !staging_range.has_value() || output_reuses_input_address(input_tensor, output_tensor_spec),
+        !staging_range.has_value() || !input_will_be_freed(input_tensor) ||
+            output_reuses_input_address(input_tensor, output_tensor_spec),
         "ttnn.move: the L1 input at address {} is too low in L1 to move safely: the move's staging buffer would "
         "occupy [{}, {}) and overwrite it before it is read. The input was left in place.",
         input_tensor.mesh_buffer().address(),

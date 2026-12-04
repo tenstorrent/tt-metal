@@ -90,30 +90,33 @@ def test_quasar_move_interleaved_program_cache(device, layout):
     assert device.num_program_cache_entries() == 1
 
 
-def _l1_input_at_bottom_of_l1(device, free_below=False):
+def _l1_input_at_bottom_of_l1(device, free_below=False, input_shape=None):
     """Fills L1 and puts a random row-major input at its bottom. Returns (fillers, torch input, ttnn input).
 
-    With free_below, the lowest filler slot is left free under the input."""
-    page_width = 2048  # bf16 row-major: 4 KB pages, so the staging buffer is 2 x 4 KB
+    The default input has about one 4 KB page per L1 bank, so the staging buffer is 2 x 4 KB. With free_below, the
+    lowest filler slot is left free under the input."""
     grid = device.compute_with_storage_grid_size()
-    rows = grid.x * grid.y  # about one page per L1 bank
+    big_shape = (1, 1, grid.x * grid.y, 2048)  # bf16 row-major: 4 KB pages, about one per L1 bank
+    input_shape = input_shape or big_shape
 
     def l1_tensor(data):
         return ttnn.from_torch(data, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=L1)
 
-    # L1 buffers are allocated top-down: fill L1, then free the lowest filler (or two) and put the input there.
+    # L1 buffers are allocated top-down: fill L1 with big fillers, then fill what is left with input-sized ones, then
+    # free the lowest filler (or two) and put the input there.
     fillers = []
-    while True:
-        try:
-            fillers.append(l1_tensor(torch.zeros((1, 1, rows, page_width), dtype=torch.bfloat16)))
-        except RuntimeError:
-            break
+    for shape in (big_shape, input_shape):
+        while True:
+            try:
+                fillers.append(l1_tensor(torch.zeros(shape, dtype=torch.bfloat16)))
+            except RuntimeError:
+                break
     assert fillers, "could not allocate any L1"
     ttnn.deallocate(fillers.pop())
     if free_below:
         ttnn.deallocate(fillers.pop())
     torch.manual_seed(0)
-    torch_input = torch.randn((1, 1, rows, page_width), dtype=torch.bfloat16)
+    torch_input = torch.randn(input_shape, dtype=torch.bfloat16)
     tt_input = l1_tensor(torch_input)
     return fillers, torch_input, tt_input
 
@@ -131,11 +134,16 @@ def test_quasar_move_l1_input_at_bottom_of_l1_is_rejected(device, expect_error):
     assert torch.equal(ttnn.to_torch(tt_input), torch_input)
 
 
+@pytest.mark.parametrize(
+    "input_shape",
+    [None, (1, 1, 1, 8)],
+    ids=["4KB_pages", "16B_rows"],  # 16 B rows: the allocator reserves 64 B per bank, the extra 48 B is not free space
+)
 @pytest.mark.parametrize("free_below", [False, True], ids=["full", "free_below"])
-def test_quasar_move_l1_input_at_bottom_of_full_l1_is_noop(device, free_below):
+def test_quasar_move_l1_input_at_bottom_of_full_l1_is_noop(device, free_below, input_shape):
     # With L1 above the input full, the output can only take the input's own address (free space below the input
     # merges with it once freed), so the move copies nothing and must not be rejected by the staging check.
-    fillers, torch_input, tt_input = _l1_input_at_bottom_of_l1(device, free_below)
+    fillers, torch_input, tt_input = _l1_input_at_bottom_of_l1(device, free_below, input_shape)
     input_address = tt_input.buffer_address()
 
     tt_output = ttnn.experimental.quasar.move(tt_input)
@@ -143,3 +151,19 @@ def test_quasar_move_l1_input_at_bottom_of_full_l1_is_noop(device, free_below):
     assert torch.equal(ttnn.to_torch(tt_output), torch_input)
     for t in fillers:
         ttnn.deallocate(t)
+
+
+def test_quasar_move_shared_l1_input_at_bottom_of_l1_is_noop(device):
+    # A second handle to the input keeps it from being freed, so the move returns it unchanged without building a
+    # program, and must not be rejected by the staging check even though L1 above it is free.
+    fillers, torch_input, tt_input = _l1_input_at_bottom_of_l1(device)
+    for t in fillers:
+        ttnn.deallocate(t)
+    input_address = tt_input.buffer_address()
+    alias = ttnn.view(tt_input, tt_input.shape)  # same shape: shares the input
+
+    tt_output = ttnn.experimental.quasar.move(tt_input, memory_config=DRAM)
+    assert tt_output.buffer_address() == input_address
+    assert tt_input.is_allocated()
+    assert torch.equal(ttnn.to_torch(tt_output), torch_input)
+    del alias
