@@ -263,15 +263,43 @@ if os.environ.get("MAGI2_RF_MMBIG", os.environ.get("MAGI2_REFINER_FAST", "1")) =
     set_mm_big(True)
 
 
-def _linear(rw: RowWeights, x: ttnn.Tensor, w: ttnn.Tensor, masks, *, minimal: bool) -> ttnn.Tensor:
+def _linear(rw: RowWeights, x: ttnn.Tensor, w: ttnn.Tensor, masks, *, minimal: bool, text_rows=None) -> ttnn.Tensor:
     """x @ w, bf16 out. Several modalities: one matmul over the K-concatenated masked input [m_0 x | m_1 x | m_2 x]
     and the stacked weights (MagiLinear's KCAT: each row's sum holds only its modality's products, the others exact
-    zeros; rounded once), no fp32 [R, M * N] intermediate (the per-modality select needed ~10 GB at 16k rows)."""
+    zeros; rounded once), no fp32 [R, M * N] intermediate (the per-modality select needed ~10 GB at 16k rows).
+    `text_rows` (a51 mmsplit): local row ranges holding every non-video row of every device: x @ W_video on all rows,
+    the K-concatenated product on those ranges only."""
     if rw.m == 1:
         return matmul_rf(x, w, compute=rw.compute, dtype=ttnn.bfloat16, minimal=minimal)
     from .eltwise_kernel import mask_kcat
 
-    xc = mask_kcat(x, list(masks)[: rw.m])
+    mk = list(masks)[: rw.m]
+    if text_rows:
+        w0s = rw.__dict__.setdefault("_w0", {})
+        if id(w) not in w0s:
+            k = x.shape[-1]
+            w0s[id(w)] = ttnn.slice(w, [0, 0, 0, 0], [1, 1, k, w.shape[-1]])  # the video modality's block
+        y = matmul_rf(x, w0s[id(w)], compute=rw.compute, dtype=ttnn.bfloat16, minimal=minimal)
+        r, n = x.shape[2], w.shape[-1]
+        pieces, prev = [], 0
+        for a, b in text_rows:
+            xs = ttnn.slice(x, [0, 0, a, 0], [1, 1, b, x.shape[-1]])
+            ms = [ttnn.slice(m, [0, 0, a, 0], [1, 1, b, m.shape[-1]]) for m in mk]
+            xc = mask_kcat(xs, ms)
+            ys = matmul_rf(xc, w, compute=rw.compute, dtype=ttnn.bfloat16, minimal=minimal)
+            for t in [xs, xc] + ms:
+                ttnn.deallocate(t)
+            if a > prev:
+                pieces.append(ttnn.slice(y, [0, 0, prev, 0], [1, 1, a, n]))
+            pieces.append(ys)
+            prev = b
+        if prev < r:
+            pieces.append(ttnn.slice(y, [0, 0, prev, 0], [1, 1, r, n]))
+        out = ttnn.concat(pieces, dim=2)
+        for t in pieces + [y]:
+            ttnn.deallocate(t)
+        return out
+    xc = mask_kcat(x, mk)
     y = matmul_rf(xc, w, compute=rw.compute, dtype=ttnn.bfloat16, minimal=minimal)
     ttnn.deallocate(xc)
     return y
@@ -290,10 +318,17 @@ def layer_forward_rows(layer, x: ttnn.Tensor, seq, rseq: RowSeq, rf: dict) -> tt
         rw = layer._rows_w = RowWeights(layer, qkv_rank_major=qkva2a)
     mm = bool(rf.get("mm"))
     masks = rseq.masks
+    # a51 mmsplit: the local rows of the text blocks (the same on every device), multi-modality layers only
+    tl = getattr(seq.rows, "tail_local", None)
+    trows = None
+    if rf.get("mmsplit") and rw.m > 1 and tl:
+        bsz = seq.rows.block
+        assert x.shape[2] == seq.rows.bps // lay.tp * bsz, (x.shape, seq.rows.bps, bsz)
+        trows = [(b * bsz, (b + 1) * bsz) for b in tl]
     # attention
     xn = rm.norm_bf16(att.pre_norm, x, masks)
-    g = _linear(rw, xn, rw.g, masks, minimal=False)
-    qkv = _linear(rw, xn, rw.qkv, masks, minimal=mm)
+    g = _linear(rw, xn, rw.g, masks, minimal=False, text_rows=trows)
+    qkv = _linear(rw, xn, rw.qkv, masks, minimal=mm, text_rows=trows)
     ttnn.deallocate(xn)
     if qkva2a:  # a51: one all-to-all of [R, 6144] (rank-major columns), then this device's heads
         qkv_h = all_to_all(lay, qkv, in_dim=2, out_dim=3)
@@ -318,7 +353,7 @@ def layer_forward_rows(layer, x: ttnn.Tensor, seq, rseq: RowSeq, rf: dict) -> tt
     gated = att.gate_out(out, gate)
     ttnn.deallocate(out)
     ttnn.deallocate(gate)
-    a = _linear(rw, gated, rw.proj, masks, minimal=mm)
+    a = _linear(rw, gated, rw.proj, masks, minimal=mm, text_rows=trows)
     ttnn.deallocate(gated)
     if x.dtype == ttnn.bfloat16:  # layer 0: bf16 + bf16 stays bf16 in torch
         h = to_f32(to_bf16(ttnn.add(to_f32(x), to_f32(a))))
@@ -327,11 +362,11 @@ def layer_forward_rows(layer, x: ttnn.Tensor, seq, rseq: RowSeq, rf: dict) -> tt
     ttnn.deallocate(a)
     # MLP
     xn = rm.norm_bf16(mlp.pre_norm, h, masks)
-    u = _linear(rw, xn, rw.up_gate, masks, minimal=mm)
+    u = _linear(rw, xn, rw.up_gate, masks, minimal=mm, text_rows=trows)
     ttnn.deallocate(xn)
     s = swiglu7_halves(u)
     ttnn.deallocate(u)
-    d = _linear(rw, s, rw.down, masks, minimal=mm)
+    d = _linear(rw, s, rw.down, masks, minimal=mm, text_rows=trows)
     ttnn.deallocate(s)
     out = rm.residual_add(h, d)
     ttnn.deallocate(d)

@@ -113,6 +113,11 @@ RF["spread"] = os.environ.get("MAGI2_RF_SPREAD", _d) == "1"
 RF["share"] = os.environ.get("MAGI2_RF_SHARE", "0") == "1"
 # a51 "qkva2a": row-split layout, one all-to-all of the qkv projection (rank-major weight columns) instead of three
 RF["qkva2a"] = os.environ.get("MAGI2_RF_QKVA2A", "0") == "1"
+# a51 "mmsplit": row-split multi-modality layers (0, 1, 28, 29): the linears as x @ W_video on all rows plus the
+# K-concatenated product on the text rows only (the spread puts them at the same local rows on every device), instead
+# of the K-concatenated product (3x the FLOPs) on all rows; video rows bit-identical (the other modalities' products
+# are exact zeros), pad rows differ (ignored by the attention's block counts)
+RF["mmsplit"] = os.environ.get("MAGI2_RF_MMSPLIT", "0") == "1"
 
 
 def _set_chains() -> None:
@@ -408,7 +413,8 @@ class RefinerSequence:
         bs = RF["bs"]  # a51: 64 or 128 tokens per sparse block
         natural = RefinerWindowLayout(g, layout.sp, block=bs).bps
         self.rows = RefinerWindowLayout(g, layout.sp, blocks_per_shard=8 * math.ceil(natural / 8), block=bs,
-                                        spread_tail=RF["spread"])  # fmt: skip
+                                        spread_tail=RF["spread"],
+                                        spread_parts=layout.tp if RF.get("mmsplit") else 1)  # fmt: skip
         self.n_video, self.n = g.n_video, g.n_tokens
         self.video_order = g.video_order()  # refiner token i (< n_video) -> raster (t, h, w) video index
         tor = self.rows.token_of_row
