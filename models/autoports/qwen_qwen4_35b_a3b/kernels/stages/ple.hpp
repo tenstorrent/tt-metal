@@ -97,15 +97,13 @@ FORCE_INLINE void ple_unpack() {
     const uint32_t abuf = get_arg_val<uint32_t>(C::RT + 0), xe = get_arg_val<uint32_t>(C::RT + 1);
     qmk::sem_wait_ge(C::RES_SEM, C::RES_TARGET);
     invalidate_l1_cache();
+    // copies through the NoC (the DM RISCs' L1 loads cost ~25 cycles each: a word loop took 137 us at B = 16)
+    const uint32_t mx = get_arg_val<uint32_t>(C::RT + 2), my = get_arg_val<uint32_t>(C::RT + 3);
     if constexpr (C::BROWS >= 32 || C::BROWS == C::TR) {  // identical layouts
-        const uint32_t* s = reinterpret_cast<const uint32_t*>(abuf);
-        uint32_t* d = reinterpret_cast<uint32_t*>(xe);
-        for (uint32_t i = 0; i < 64 * C::TR * 16; ++i) {
-            d[i] = s[i];
-        }
+        noc_async_read(get_noc_addr(mx, my, abuf), xe, 64 * C::TR * 64);
+        noc_async_read_barrier();
     } else {
         // (tile n, face f): BROWS rows of 32 B, contiguous on both sides
-        const uint32_t mx = get_arg_val<uint32_t>(C::RT + 2), my = get_arg_val<uint32_t>(C::RT + 3);
         for (uint32_t n = 0; n < 64; ++n) {
             for (uint32_t f = 0; f < 2; ++f) {
                 noc_async_read(
