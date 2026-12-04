@@ -256,12 +256,21 @@ for b in benches:
 PY
 }
 
-# pcie_links <label>: one PCIE_LINK line per Tenstorrent chip with its current PCIe link width and speed, read from
-# sysfs (no device open), echoed to the log and saved as $LOGDIR/pcie_links_<label>.txt.
+# aer_total <aer_dev_* file>: its TOTAL_ERR_* count (0 when the file is missing or has no total).
+aer_total() {
+	awk '/^TOTAL_ERR/ { print $2; found = 1 } END { if (!found) print 0 }' "$1" 2>/dev/null
+}
+
+# pcie_links <label>: one PCIE_LINK line per Tenstorrent chip with its current PCIe link width and speed, and one
+# PCIE_AER line with the AER totals (correctable / nonfatal / fatal) of the chip and of its root port, all read from
+# sysfs (no device open, no root), echoed to the log and saved as $LOGDIR/pcie_links_<label>.txt and
+# pcie_aer_<label>.txt. A PCIE_KLOG line counts the AER lines in dmesg when it is readable.
 pcie_links() {
 	emit "PCIe link state ($1)"
 	pcie_links_file="$LOGDIR/pcie_links_$1.txt"
+	pcie_aer_file="$LOGDIR/pcie_aer_$1.txt"
 	: > "$pcie_links_file"
+	: > "$pcie_aer_file"
 	for pdev in /sys/bus/pci/devices/*
 	do
 		[ "$(cat "$pdev/vendor" 2>/dev/null)" = "0x1e52" ] || continue
@@ -272,7 +281,42 @@ pcie_links() {
 		pline="PCIE_LINK bdf=$(basename "$pdev") width=x$pw speed=${ps}GT/s max=x$pmw/${pms}GT/s"
 		emit "$pline"
 		printf '%s\n' "$pline" >> "$pcie_links_file"
+		prp="$(basename "$(readlink -f "$pdev/..")")"
+		aline="PCIE_AER $(basename "$pdev") cor=$(aer_total "$pdev/aer_dev_correctable") nonfatal=$(aer_total "$pdev/aer_dev_nonfatal") fatal=$(aer_total "$pdev/aer_dev_fatal") rp=$prp rp_cor=$(aer_total "$pdev/../aer_dev_correctable") rp_nonfatal=$(aer_total "$pdev/../aer_dev_nonfatal") rp_fatal=$(aer_total "$pdev/../aer_dev_fatal")"
+		emit "$aline"
+		printf '%s\n' "$aline" >> "$pcie_aer_file"
 	done
+	if klog="$(dmesg 2>/dev/null)"
+	then
+		# grep -c exits 1 on a zero count; keep set -e out of it
+		kline="PCIE_KLOG klog aer_lines=$(printf '%s\n' "$klog" | grep -c -E 'AER:|PCIe Bus Error' || true)"
+	else
+		kline="PCIE_KLOG klog aer_lines=unreadable"
+		emit "kernel log not readable (dmesg_restrict without sudo): AER from sysfs only"
+	fi
+	emit "$kline"
+	printf '%s\n' "$kline" >> "$pcie_aer_file"
+}
+
+# pcie_aer_warn: AER totals that grew since the baseline, on the chip, its root port or in the kernel log. Warning
+# only: it is printed and counted but never changes a verdict (the pass/fail rule is still to be agreed, SYS-5767).
+pcie_aer_warn() {
+	[ -f "$LOGDIR/pcie_aer_baseline.txt" ] || return 0
+	grown="$(awk '
+		NR == FNR { for (i = 3; i <= NF; i++) { split($i, kv, "="); base[$2, kv[1]] = kv[2] }; next }
+		{ for (i = 3; i <= NF; i++) { split($i, kv, "=");
+		    if (kv[1] != "rp" && kv[2] ~ /^[0-9]+$/ && (($2, kv[1]) in base) && base[$2, kv[1]] ~ /^[0-9]+$/ && kv[2] + 0 > base[$2, kv[1]] + 0)
+		      printf "%s %s %s -> %s\n", $2, kv[1], base[$2, kv[1]], kv[2] } }
+	' "$LOGDIR/pcie_aer_baseline.txt" "$pcie_aer_file")"
+	if [ -n "$grown" ]
+	then
+		emit "PCIe AER counters grew since the baseline (WARN only, not a verdict):"
+		printf '%s\n' "$grown" | while IFS= read -r gline; do emit "  $gline"; done
+		emit "PCIe AER check: WARN"
+		pcie_aer_warnings=$((pcie_aer_warnings + 1))
+	else
+		emit "PCIe AER check: no change"
+	fi
 }
 
 # pcie_links_check <label>: take the link table now and compare it with the baseline taken after the first reset.
@@ -291,6 +335,7 @@ pcie_links_check() {
 		  if (($2 in base_w) && (w[2] + 0 < base_w[$2] + 0 || s[2] + 0 < base_s[$2] + 0))
 		    printf "%s now x%s/%sGT/s (was x%s/%sGT/s)\n", $2, w[2], s[2], base_w[$2], base_s[$2] }
 	' "$LOGDIR/pcie_links_baseline.txt" "$pcie_links_file")"
+	pcie_aer_warn
 	if [ -n "$degraded" ]
 	then
 		emit "PCIe links degraded since the baseline:"
@@ -405,6 +450,7 @@ retention_pass=0
 pcie_read_pass=0
 pcie_write_pass=0
 pcie_link_pass=0
+pcie_aer_warnings=0
 
 for iteration in $(seq 1 "$ITERATIONS")
 do
@@ -498,6 +544,7 @@ emit "$(printf '%-20s %s' 'DRAM retention:'  "$retention_pass/$iterations_run it
 emit "$(printf '%-20s %s' 'PCIe read test:'  "$pcie_read_pass/$iterations_run iterations passed")"
 emit "$(printf '%-20s %s' 'PCIe write test:' "$pcie_write_pass/$iterations_run iterations passed")"
 emit "$(printf '%-20s %s' 'PCIe link check:' "$pcie_link_pass/$iterations_run iterations passed, after DIDT $([ "$didt_link_ok" -eq 1 ] && echo passed || echo failed)")"
+emit "$(printf '%-20s %s' 'PCIe AER (WARN):' "$([ "$pcie_aer_warnings" -eq 0 ] && echo 'no counter grew' || echo "counters grew in $pcie_aer_warnings check(s), see PCIE_AER lines")")"
 emit "$(printf '%-20s %s' 'DIDT tests:'      "$([ "$didt_ok" -eq 1 ] && echo passed || echo failed)")"
 # One line per NOC integrity step from the DIDT runner's status.json: its result, failing chips and fallbacks.
 noc_status="$($PYTHON - "$LOGDIR/didt" << 'PY'
