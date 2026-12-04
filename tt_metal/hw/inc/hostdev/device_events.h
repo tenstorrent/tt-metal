@@ -56,14 +56,26 @@ constexpr uint32_t arc_pmm_mailbox_addr = 0x80400800;  // word for (x, y) at + 4
 constexpr uint32_t arc_pmm_grid_x = 17;
 constexpr uint32_t arc_pmm_grid_y = 12;
 constexpr uint32_t arc_pmm_mailbox_mask = 0xFFFF;
-// A message holds the x in [31:26], the y in [25:20], the flags and the record address shifted right by 9.
+// A message holds the x in [31:26], the y in [25:20], the flags in [15:12] and the record address shifted right by 9
+// in its data bits [7:0]. The PMM counts bits [11:8] as BUSY, so the address must not reach them.
 constexpr uint32_t arc_pmm_message_x_shift = 26;
 constexpr uint32_t arc_pmm_message_y_shift = 20;
+constexpr uint32_t arc_pmm_message_coord_mask = 0x3F;
 constexpr uint32_t arc_pmm_flag0 = 1u << 12;
+constexpr uint32_t arc_pmm_message_data_mask = 0xFF;
 
-// The message announcing a tile event record at record_addr (flags = arc_pmm_flag0), or, with flags = 0 and
-// record_addr = 0, the one clearing (x, y)'s mailbox word.
-constexpr uint32_t arc_pmm_message(uint32_t x, uint32_t y, uint32_t flags, uint32_t record_addr) {
-    return x << arc_pmm_message_x_shift | y << arc_pmm_message_y_shift | flags |
-           record_addr / tile_event_record_alignment;
+// Whether a record at record_addr can be announced: aligned, and below 128 KB so its address fits the data bits.
+constexpr bool arc_pmm_record_addr_fits(uint32_t record_addr) {
+    return record_addr % tile_event_record_alignment == 0 &&
+           record_addr / tile_event_record_alignment <= arc_pmm_message_data_mask;
+}
+
+// The message clearing (x, y)'s mailbox word. x and y must fit in 6 bits.
+constexpr uint32_t arc_pmm_clear_message(uint32_t x, uint32_t y) {
+    return x << arc_pmm_message_x_shift | y << arc_pmm_message_y_shift;
+}
+
+// The message announcing a tile event record at record_addr, which must pass arc_pmm_record_addr_fits.
+constexpr uint32_t arc_pmm_record_message(uint32_t x, uint32_t y, uint32_t record_addr) {
+    return arc_pmm_clear_message(x, y) | arc_pmm_flag0 | record_addr / tile_event_record_alignment;
 }
