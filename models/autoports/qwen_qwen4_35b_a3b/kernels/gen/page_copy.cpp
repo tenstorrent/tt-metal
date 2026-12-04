@@ -1,7 +1,8 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 // SPDX-License-Identifier: Apache-2.0
 // Generator state moves (tt/generator.py PageCopier): list-driven copy between ANY interleaved DRAM tensors in one
-// launch. Runtime args: tbl_addr, e0, e1, scratch offset in CB 0 (one half per RISC), base[0..7] (page bases).
+// launch. Runtime args: tbl_addr, tbl_page0 (the table's first 1 KiB page in the arena tensor), e0, e1, scratch
+// offset in CB 0 (one half per RISC), base[0..7] (page bases).
 // Table: DRAM u32, page 1 KiB = 32 entries of 8 words: (src_addr, src_page_bytes, src_page | kind << 28, src_off,
 // dst_addr, dst_page_bytes, dst_page | kind << 28, dst_off | unit << 16); page = (page & 0x0FFFFFFF) + base[kind]
 // (a table is built once, the call's slot / block go in the bases). Page p of a tensor lives in bank
@@ -22,12 +23,13 @@ FORCE_INLINE uint64_t pg(uint32_t addr, uint32_t page, uint32_t p, uint32_t off)
 
 void kernel_main() {
     const uint32_t tbl_addr = get_arg_val<uint32_t>(0);
-    const uint32_t e0 = get_arg_val<uint32_t>(1);
-    const uint32_t e1 = get_arg_val<uint32_t>(2);
-    const uint32_t scr = get_write_ptr(0) + get_arg_val<uint32_t>(3);
+    const uint32_t tbl_page0 = get_arg_val<uint32_t>(1);
+    const uint32_t e0 = get_arg_val<uint32_t>(2);
+    const uint32_t e1 = get_arg_val<uint32_t>(3);
+    const uint32_t scr = get_write_ptr(0) + get_arg_val<uint32_t>(4);
     uint32_t base[8];
     for (uint32_t k = 0; k < 8; k++) {
-        base[k] = get_arg_val<uint32_t>(4 + k);
+        base[k] = get_arg_val<uint32_t>(5 + k);
     }
     if (e0 >= e1) {
         return;
@@ -43,7 +45,7 @@ void kernel_main() {
             const uint32_t q = e + j;
             if (q / EPP != tpage) {
                 tpage = q / EPP;
-                noc_async_read(pg(tbl_addr, 1024, tpage, 0), scr, 1024);
+                noc_async_read(pg(tbl_addr, 1024, tbl_page0 + tpage, 0), scr, 1024);
                 noc_async_read_barrier();
             }
             for (uint32_t w = 0; w < 8; w++) {

@@ -39,6 +39,7 @@ from models.autoports.qwen_qwen4_35b_a3b.tt.mk import ksrc
 
 MF = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 COPY_KERNEL = os.path.join(MF, "kernels", "prefill", "qsa_pf_copy.cpp")
+ARENA_PAGES = 2048  # 2 MiB per chip: ~25 pages per table (one per group / direction / remap set)
 MULTI_KERNEL = os.path.join(MF, "kernels", "gen", "page_copy.cpp")
 COPY_SCR = 1024 + 8 * 4096  # per RISC (qsa_pf_copy.cpp: table page + NBUF x UNIT_MAX)
 QSA_LAYERS = tuple(range(3, 40, 4))
@@ -77,6 +78,34 @@ class PageCopier:
         self.src_code = ksrc.inline_source(COPY_KERNEL)
         self.multi_code = None
         self.tables = {}
+        # cached multi-copy tables live in ONE DRAM arena allocated here (before the decode trace is captured): a
+        # table added later is a host -> device write into it, not a new buffer alive across trace replays
+        self.arena_host = torch.zeros(ARENA_PAGES, 256, dtype=torch.int32)
+        self.arena = ttnn.from_torch(self.arena_host, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT,
+                                     device=mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                                     mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))  # fmt: skip
+        self.arena_next = 0
+
+    def arena_table(self, key, ent: torch.Tensor):
+        """cached 8-word table in the arena -> (arena, n, first page)"""
+        if key in self.tables:
+            return self.tables[key]
+        n, w = ent.shape
+        assert w == 8, w
+        npg = max(1, (n + 31) // 32)
+        if self.arena_next + npg > ARENA_PAGES:
+            raise RuntimeError(f"copy-table arena full ({ARENA_PAGES} pages): raise ARENA_PAGES")
+        t = torch.zeros(npg * 32, 8, dtype=torch.int64)
+        t[:n] = ent
+        t = torch.where(t >= (1 << 31), t - (1 << 32), t).to(torch.int32)
+        p0 = self.arena_next
+        self.arena_host[p0 : p0 + npg] = t.reshape(npg, 256)
+        h = ttnn.from_torch(self.arena_host, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT,
+                            mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh))  # fmt: skip
+        ttnn.copy_host_to_device_tensor(h, self.arena)
+        self.arena_next += npg
+        self.tables[key] = (self.arena, n, p0)
+        return self.tables[key]
 
     def table(self, key, ent: torch.Tensor):
         """key None: not cached (the caller deallocates)"""
@@ -102,7 +131,7 @@ class PageCopier:
     def multi(self, tbl, base: list, keep=()):
         """kernels/gen/page_copy.cpp: one launch over a table of 8-word entries (any tensors; pages relative to the
         call's bases, gen_core.xfer_table). keep: tensors the table addresses (kept alive / listed as io)"""
-        tdev, n = tbl
+        tdev, n, p0 = tbl
         if n == 0:
             return
         nr = 2 * len(self.cores)
@@ -113,7 +142,7 @@ class PageCopier:
             for i, c in enumerate(self.cores):
                 r = 2 * i + risc
                 e0, e1 = min(n, r * per), min(n, (r + 1) * per)
-                rt[c.x][c.y] = [tdev.buffer_address(), e0, e1, risc * COPY_SCR] + [int(b) for b in base]
+                rt[c.x][c.y] = [tdev.buffer_address(), p0, e0, e1, risc * COPY_SCR] + [int(b) for b in base]
             rts.append(rt)
         if self.multi_code is None:
             self.multi_code = ksrc.inline_source(MULTI_KERNEL)
@@ -258,7 +287,7 @@ class Qwen4Generator:
                                                  layout=ttnn.ROW_MAJOR_LAYOUT, device=self.mesh,
                                                  memory_config=ttnn.DRAM_MEMORY_CONFIG,
                                                  mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh)))  # fmt: skip
-        self.out_tbl = self.copier.table("out", torch.tensor([[r, 0, r, 0] for r in range(32)]))
+        self.out_tbl = self.copier.table(None, torch.tensor([[r, 0, r, 0] for r in range(32)]))
         logger.info(f"Qwen4 generator: DeviceState {t1 - t0:.1f}s ({nvb} vLLM blocks = {GC.DEV_PER_VB * nvb} device "
                     f"blocks), decode stack {t2 - t1:.1f}s, prefill {t3 - t2:.1f}s")  # fmt: skip
         return self
@@ -266,6 +295,8 @@ class Qwen4Generator:
     def capture(self):
         """run every decode program once (all rows inactive) and capture the step as one trace"""
         t0 = time.time()
+        if os.environ.get("QWEN4_WARM_PREFILL", "1") == "1":
+            self._warm_prefill()
         self._reset_slot_rows_after_warmup()  # every row idle (POS -1): the warmup step changes no slot's state
         self.ds.run()
         ttnn.synchronize_device(self.mesh)
@@ -273,6 +304,24 @@ class Qwen4Generator:
         ttnn.synchronize_device(self.mesh)
         self._reset_slot_rows_after_warmup()
         logger.info(f"Qwen4 decode trace captured (B={self.B}) in {time.time() - t0:.1f}s")
+
+    def _warm_prefill(self):
+        """one prefill chunk before the decode trace is captured, so whatever the prefill keeps across calls (lazily
+        built weights / scratch, its programs' global semaphores) is allocated BEFORE the trace (the trace allocation
+        tracker reports any buffer allocated after a capture that is alive at a replay). Slot 0, block-table row 0 (all
+        null-block pages); no GDN state written back, no admission."""
+        t0 = time.time()
+        park = os.environ.get("QWEN4_PARK_L1", "1") == "1"
+        if park:
+            self.ds.park_l1()
+        try:
+            ids = torch.zeros(self.prefill_chunk, dtype=torch.int64)
+            self.pf.run(ids, carry=self.PF.Carry(), slot=0, chunk=self.prefill_chunk, logits=True)
+            ttnn.synchronize_device(self.mesh)
+        finally:
+            if park:
+                self.ds.restore_l1()
+        logger.info(f"Qwen4 prefill warmup ({self.prefill_chunk} tokens) {time.time() - t0:.1f}s")
 
     def _reset_slot_rows_after_warmup(self):
         from models.autoports.qwen_qwen4_35b_a3b.tt.mk import head_stage as HS
@@ -316,7 +365,7 @@ class Qwen4Generator:
                 rec_t, s_t = self.state.gdn[L]
                 lay.append((s_t.buffer_address(), rec_t.buffer_address(),
                             self.state.qsa[self.gdn_qsa[L]]["kv"].buffer_address()))  # fmt: skip
-            self.copier.table(key, GC.xfer_table(lay, to_block))
+            self.copier.arena_table(key, GC.xfer_table(lay, to_block))
         self.copier.multi(self.copier.tables[key], GC.bases(slot_a=slot, block=block))
         self.timing["state_copy_s"] += time.time() - t0
 
@@ -530,7 +579,7 @@ class Qwen4Generator:
                         if key not in self.copier.tables:
                             lay = [(self.state.gdn[L][1].buffer_address(), self.state.gdn[L][0].buffer_address(), 0)
                                    for L in lset]  # fmt: skip
-                            self.copier.table(key, GC.xfer_table(lay, None))
+                            self.copier.arena_table(key, GC.xfer_table(lay, None))
                         self.copier.multi(self.copier.tables[key], GC.bases(slot_a=src, slot_b=dst))
         # QSA tails [32, 512] per layer (host RMW)
         for L in QL:
