@@ -85,8 +85,14 @@ def _heads(r2_all: ttnn.Tensor, top_k: int) -> tuple[int, int]:
     return (r2_all.shape[1] if pack1 else r2_all.shape[1] // 2), int(pack1)
 
 
+# a67: the scan / combine readers' per-pair loops on 32-bit words through non-volatile pointers (the same entries,
+# lists and rows in the same order: bit-identical). MAGI2_R2_FAST=0: the a58 loops. "cdiag": the combine compute's
+# diagnostics (tests only, wrong results): 2 = no tilize / matmul.
+FAST = {"on": os.environ.get("MAGI2_R2_FAST", "0") == "1", "cdiag": 0}
+
+
 def _defines(hl, n, t, p, lmax, ntmax, grid, top_k, sp, pack1=0):
-    return [("R2_PACK1", str(pack1)), ("IX_HL", str(hl)), ("IX_N", str(n)), ("IX_T", str(t)), ("IX_P", str(p)), ("IX_LMAX", str(lmax)),
+    return [("R2_FAST", "1" if FAST["on"] else "0"), ("R2_PACK1", str(pack1)), ("IX_HL", str(hl)), ("IX_N", str(n)), ("IX_T", str(t)), ("IX_P", str(p)), ("IX_LMAX", str(lmax)),
             ("IX_NTMAX", str(ntmax)), ("IX_GRID_Y", str(grid.y)), ("R2_K", str(top_k)), ("R2_SP", str(sp)),
             ("EX_FENCE", "1")]  # fmt: skip
 
@@ -107,7 +113,7 @@ def ring2_index(r2_all: ttnn.Tensor, dev_info: ttnn.Tensor, top_k: int, sp: int,
     defines = _defines(hl, n, t, p, lmax, ntmax, grid, top_k, sp, pack1) + [
         ("R2_UNIT_CORES", str(ncores - 1)), ("R2_BALANCE", "1" if balance else "0")]  # fmt: skip
     acc = lambda x: ttnn.TensorAccessorArgs(x).get_compile_time_args()  # noqa: E731
-    key = ("r2idx", id(device), hl, n, t, p, lmax, grid.x, grid.y, top_k, sp, balance, pack1,
+    key = ("r2idx", id(device), hl, n, t, p, lmax, grid.x, grid.y, top_k, sp, balance, pack1, FAST["on"],
            repr([str(x.memory_config()) for x in (r2_all, dev_info)]))  # fmt: skip
     hit = _PROGRAMS.get(key)
     if hit is None:
@@ -160,13 +166,13 @@ def ring2_combine(y: ttnn.Tensor, r2_all: ttnn.Tensor, tables, info: ttnn.Tensor
                                          ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
     io = [y, r2_all, cnt, ltab, info, out]
     lay = layout(hl)
-    key = ("r2comb", id(device), y.shape[0], d, hl, n, p, slots, top_k, sp, pack1, repr([str(x.memory_config()) for x in io]))
+    key = ("r2comb", id(device), y.shape[0], d, hl, n, p, slots, top_k, sp, pack1, FAST["on"], FAST["cdiag"], repr([str(x.memory_config()) for x in io]))
     hit = _PROGRAMS.get(key)
     if hit is None:
         total, dt = t_rows // TILE, d // TILE
         _, cores = _plan(total, grid)
         defines = _work_defines(total, grid) + _defines(hl, n, t, p, lmax, ntmax, grid, top_k, sp, pack1) + [
-            ("EX_SLOTS", str(slots)), ("EX_DZERO", "1"), ("CDIAG", "0"), ("CZERO_REFRESH", "1")]  # fmt: skip
+            ("EX_SLOTS", str(slots)), ("EX_DZERO", "1"), ("CDIAG", str(FAST["cdiag"])), ("CZERO_REFRESH", "1")]  # fmt: skip
 
         def cb(index, pages, dtype, page):
             return ttnn.CBDescriptor(total_size=pages * page, core_ranges=cores, format_descriptors=[
@@ -206,6 +212,42 @@ def ring2_combine(y: ttnn.Tensor, r2_all: ttnn.Tensor, tables, info: ttnn.Tensor
                                       ltab.buffer_address(), info.buffer_address()]  # fmt: skip
     kernels[1].common_runtime_args = [out.buffer_address()]
     program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
+    program.custom_program_hash = phash
+    return ttnn.generic_op(io, program)
+
+
+def rm4_tiles(x: ttnn.Tensor) -> ttnn.Tensor:
+    """a67: x [1, hl, R, 256] bf16 TILE -> [1, hl, 8 R, 32] bf16 TILE whose 2 KB pages hold x's rows row-major, 4 per
+    page (page t * 8 + p = rows 4 p .. 4 p + 3 of tile-row t): a tile all-gather of it along dim 2 moves whole pages in
+    device order, so the gathered pages are the gathered rows row-major, 4 per page (mhc_kernels/reader_a67_rm4.cpp).
+    Data movement only."""
+    from .mhc_mix import _plan, _work_defines
+
+    _, hl, r, d = x.shape
+    assert d == 256 and r % TILE == 0 and x.layout == ttnn.TILE_LAYOUT and x.dtype == ttnn.bfloat16, (x.shape, x.layout)
+    device = x.device()
+    out = ttnn.allocate_tensor_on_device(ttnn.Shape([1, hl, 8 * r, TILE]), ttnn.bfloat16, ttnn.TILE_LAYOUT, device,
+                                         ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
+    io = [x, out]
+    total, dt = hl * r // TILE, d // TILE
+    key = ("rm4", id(device), total, dt, repr([str(t.memory_config()) for t in io]))
+    hit = _PROGRAMS.get(key)
+    if hit is None:
+        grid = device.compute_with_storage_grid_size()
+        _, cores = _plan(total, grid)
+        acc = lambda t: ttnn.TensorAccessorArgs(t).get_compile_time_args()  # noqa: E731
+        kern = [ttnn.KernelDescriptor(
+            kernel_source=os.path.join(KERNEL_DIR, "reader_a67_rm4.cpp"), core_ranges=cores,
+            compile_time_args=[0, dt] + acc(x) + acc(out), runtime_args=ttnn.RuntimeArgs(),
+            common_runtime_args=[0] * 2, config=cfg(),
+            defines=_work_defines(total, grid) + [("EX_FENCE", "1"), ("A67_RISC", str(i))])
+            for i, cfg in enumerate((ttnn.ReaderConfigDescriptor, ttnn.WriterConfigDescriptor))]  # fmt: skip
+        cbs = [_cb(cores, 0, 6 * dt * BF16_TILE)]
+        hit = _PROGRAMS[key] = (kern, cbs, zlib.crc32(repr(key[:1] + key[2:]).encode()) | (0x6D686335 << 32))
+    kern, cbs, phash = hit
+    for k in kern:
+        k.common_runtime_args = [x.buffer_address(), out.buffer_address()]
+    program = ttnn.ProgramDescriptor(kernels=kern, semaphores=[], cbs=cbs)
     program.custom_program_hash = phash
     return ttnn.generic_op(io, program)
 

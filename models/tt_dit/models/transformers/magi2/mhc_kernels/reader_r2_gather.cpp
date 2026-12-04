@@ -61,8 +61,14 @@ void kernel_main() {
     const uint32_t scr_l1 = cnt_l1 + NROWS * ROW;  // 2 * HL ltab rows (the cut tiles) + dev row
     const uint32_t lists_l1 = cbl.get_write_ptr();
     const uint32_t run_l1 = cbr.get_write_ptr();
+#if R2_FAST  // a67: plain pointers (the reads land before the barrier + cache invalidate; stores fenced before the
+             // NoC writes): the same values, the loops no longer forced through L1 one access at a time
+    const uint32_t* cntv = reinterpret_cast<const uint32_t*>(cnt_l1);
+    uint32_t* run = reinterpret_cast<uint32_t*>(run_l1);
+#else
     volatile tt_l1_ptr uint32_t* cntv = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cnt_l1);
     volatile tt_l1_ptr uint32_t* run = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(run_l1);
+#endif
 
     for (uint32_t r = 0; r < NROWS; ++r) {
         noc.async_read(cnt_acc, CoreLocalMem<uint32_t>(cnt_l1 + r * ROW), ROW, {.page_id = r}, {});
@@ -71,6 +77,7 @@ void kernel_main() {
     noc.async_read(dev_acc, CoreLocalMem<uint32_t>(dev_l1), 128, {.page_id = 0}, {});
     noc.async_read_barrier();
     invalidate_l1_cache();
+    R2_SYNC();
     const uint32_t own = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(dev_l1)[0];
     const uint32_t prev = (own + R2_SP - 1) % R2_SP;
 
@@ -194,10 +201,15 @@ void kernel_main() {
         }
         noc.async_read_barrier();
         invalidate_l1_cache();
+        R2_SYNC();
         uint32_t pos = 0;
         for (uint32_t c = 0; c < IX_P; ++c) {
             const uint32_t k = cntv[(hh * IX_P + c) * r2::ROW_WORDS + j];
+#if R2_FAST
+            const uint16_t* src = reinterpret_cast<const uint16_t*>(lists_l1 + c * IX_LMAX * 2);
+#else
             volatile tt_l1_ptr uint16_t* src = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(lists_l1 + c * IX_LMAX * 2);
+#endif
             const uint32_t base = hh * IX_N + r2::chunk_t0(c) * 32;
             for (uint32_t i = 0; i < k; ++i) {
                 run[pos + i] = base + src[i];

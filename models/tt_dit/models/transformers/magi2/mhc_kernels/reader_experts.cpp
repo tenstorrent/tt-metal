@@ -43,7 +43,12 @@ void kernel_main() {
     constexpr uint32_t DN_TILES = EX_NB * EX_DT;
     constexpr uint32_t HT = EX_NB * EX_J;  // hidden tiles
 
-    const auto x_acc = TensorAccessor(x_args, x_addr, ROW_BYTES);
+#ifndef EX_XPACK
+#define EX_XPACK 1
+#endif
+    // a67 EX_XPACK: EX_XPACK x rows per row-major page (the row-major all-gather's 2 KB pages): row id at page
+    // id / EX_XPACK, byte offset (id % EX_XPACK) * ROW_BYTES
+    const auto x_acc = TensorAccessor(x_args, x_addr, ROW_BYTES * EX_XPACK);
     const auto idx_acc = TensorAccessor(idx_args, idx_addr, EX_IDX_BYTES);
     const auto cnt_acc = TensorAccessor(cnt_args, counts_addr, EX_G * 4);
     const auto gu_acc = TensorAccessor(gu_args, gu_addr, TILE_BYTES);
@@ -224,7 +229,12 @@ void kernel_main() {
                 if (id >= EX_XN) {  // out-of-range row id: skip it, as the fused op does (its output row is unused)
                     continue;
                 }
+#if EX_XPACK > 1
+                noc.async_read(x_acc, CoreLocalMem<uint32_t>(l1 + r * ROW_BYTES), ROW_BYTES,
+                               {.page_id = id / EX_XPACK, .offset_bytes = (id % EX_XPACK) * ROW_BYTES}, {});
+#else
                 noc.async_read(x_acc, CoreLocalMem<uint32_t>(l1 + r * ROW_BYTES), ROW_BYTES, {.page_id = id}, {});
+#endif
             }
             noc.async_read_barrier();
             cbx.push_back(EX_DT);

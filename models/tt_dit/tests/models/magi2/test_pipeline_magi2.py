@@ -1077,13 +1077,28 @@ def test_moe_r2_step_time(mesh_device):
         return time.time() - t0, out
 
     res, outs = {"tokens": [s.n for s in seqs]}, {}
-    for name in os.environ.get("MAGI2_R2_AB", "off,r2,r2nb,off,r2,r2nb").split(","):
+    ab = os.environ.get("MAGI2_R2_AB", "off,r2,r2nb,off,r2,r2nb")
+    ab_file = os.path.join(os.path.dirname(__file__), "a67_ab.txt")  # a67: a queued job's list, set at sync time
+    if os.path.exists(ab_file):
+        ab = open(ab_file).read().strip()
+    res["ab"] = ab
+    for name in ab.split(","):
         if (name != "off") != tmod.R2["on"]:  # switch: drop every layer's routed-expert weights, make the new ones
             for m in model.moes():
                 m._drop_fused()
             tmod.R2["on"] = name != "off"
             model.prepare_expert_weights()
-        tmod.R2["on"], tmod.R2["balance"] = name != "off", name == "r2"
+        # a67: "r2[x<k>][f]" = ring2 with the balance, x untilized before the all-gather with k rows per page
+        # (R2X xrm k; none: 0) and the fast scan / combine loops (f: ring2.FAST on; none: off). "r2" = a58's path.
+        from models.tt_dit.models.transformers.magi2 import ring2 as r2mod
+
+        a67 = name.startswith("r2") and name != "r2nb"
+        tmod.R2["on"], tmod.R2["balance"] = name != "off", a67
+        if a67:
+            rest = name[2:]
+            r2mod.FAST["on"] = rest.endswith("f")
+            rest = rest.rstrip("f")
+            tmod.R2X["xrm"] = int(rest[1:]) if rest.startswith("x") else 0
         calls = tmod.R2["calls"]
         _, out = step()  # warm-up (compile, weights on a switch)
         res.setdefault(name, []).extend(step()[0] for _ in range(n_steps))
@@ -1127,6 +1142,9 @@ def test_moe_r2_step_time(mesh_device):
         res["pcc_lp_r2_vs_off"] = [round(_pcc(a, b), 7) for o1, o2 in zip(outs["lp_r2"], outs["off"])
                                    for a, b in zip(o1, o2)]  # fmt: skip
     for name in outs:
+        if name.startswith("r2") and name not in ("r2", "r2nb") and "r2" in outs:  # a67: bit-identical to r2 expected
+            res[f"maxdiff_{name}_vs_r2"] = [float((a - b).abs().max()) for o1, o2 in zip(outs[name], outs["r2"])
+                                            for a, b in zip(o1, o2)]  # fmt: skip
         if name != "off" and "off" in outs and not name.startswith("lp"):
             res[f"pcc_{name}_vs_off"] = [round(_pcc(a, b), 7) for o1, o2 in zip(outs[name], outs["off"])
                                          for a, b in zip(o1, o2)]  # fmt: skip

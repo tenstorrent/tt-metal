@@ -98,6 +98,42 @@ void kernel_main() {
         volatile tt_l1_ptr uint16_t* ws = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(b + TB);
 #endif
         const uint32_t tok0 = k * 32;  // offset in the chunk
+#if R2_FAST && R2_PACK1 && (R2_K % 2 == 0)
+        // a67: the same entries in the same order, read as 32-bit words (two bf16 columns each) through non-volatile
+        // pointers (the tile landed by the barrier above, the RISC cache invalidated), list stores non-volatile (the
+        // store fence before the NoC writes below orders them)
+        R2_SYNC();
+        const uint32_t* tw = reinterpret_cast<const uint32_t*>(b);
+        uint16_t* listp = reinterpret_cast<uint16_t*>(list_l1);
+        for (uint32_t i = 0; i < 32; ++i) {
+            const uint32_t* row = tw + (i >> 4) * 256 + (i & 15) * 8;
+            uint32_t idw[R2_K / 2], ww[R2_K / 2];
+            for (uint32_t p = 0; p < R2_K / 2; ++p) {
+                idw[p] = row[p];
+                ww[p] = row[R2_K / 2 + p];
+            }
+            for (uint32_t q = 0; q < R2_K; ++q) {
+                const uint32_t w16 = (q & 1) ? (ww[q >> 1] >> 16) : (ww[q >> 1] & 0xFFFFu);
+                if (!r2::routed(w16)) {
+                    continue;
+                }
+                const uint32_t id = r2::bf16_int((q & 1) ? (idw[q >> 1] >> 16) : (idw[q >> 1] & 0xFFFFu));
+                const uint32_t grp = id >> 5;
+                cnt[r2::GRP0 + grp]++;
+                uint32_t j;
+                if (grp == own) {
+                    j = id & 31;
+                } else if (grp == prev) {
+                    j = 32 + (id & 31);
+                } else {
+                    continue;
+                }
+                listp[j * IX_LMAX + cnt[j]] = tok0 + i;
+                cnt[j]++;
+            }
+        }
+        continue;
+#endif
         for (uint32_t i = 0; i < 32; ++i) {
             const uint32_t base = (i >> 4) * 512 + (i & 15) * 16;
             for (uint32_t q = 0; q < R2_K; ++q) {

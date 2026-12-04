@@ -27,6 +27,10 @@
 #define R2_K 6
 #endif
 
+// a67: the Blackhole cache invalidate (invalidate_l1_cache: asm("fence"), no memory clobber) as a compiler barrier
+// too, so plain (non-volatile) loads of NoC-written L1 cannot move above it
+#define R2_SYNC() asm volatile("fence" ::: "memory")
+
 namespace r2 {
 
 constexpr uint32_t ROW_WORDS = 128;  // cnt / ltab page (512 B)

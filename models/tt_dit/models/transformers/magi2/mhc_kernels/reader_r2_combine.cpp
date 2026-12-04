@@ -96,6 +96,9 @@ void kernel_main() {
 
     uint32_t pre[r2::SLOTS];
     uint32_t rank[r2::SLOTS];
+#if R2_FAST
+    uint32_t yoff[r2::SLOTS];  // a67: base[g] - skip[g] of the current head's slots (mod 2^32, as the sum below)
+#endif
     uint32_t cur = 0xFFFFFFFFu;
     if (count > 0) {
         issue(start, 0);
@@ -106,6 +109,9 @@ void kernel_main() {
     for (uint32_t k = 0; k < count; ++k) {
         const uint32_t tt = start + k, b = k & 1;
         invalidate_l1_cache();
+#if R2_FAST
+        R2_SYNC();
+#endif
         const uint32_t h = tt / IX_T, t = tt % IX_T, c = r2::chunk_of(t);
         if (h * IX_P + c != cur) {
             for (uint32_t j = 0; j < r2::SLOTS; ++j) {
@@ -114,6 +120,9 @@ void kernel_main() {
                     s += cntv[cc * r2::ROW_WORDS + j];
                 }
                 pre[j] = s;
+#if R2_FAST
+                yoff[j] = info[r2::I_BASE + h * r2::SLOTS + j] - info[r2::I_SKIP + h * r2::SLOTS + j];
+#endif
             }
             cur = h * IX_P + c;
         }
@@ -129,6 +138,49 @@ void kernel_main() {
             rank[j] = pre[j] + ltrow[j];
         }
         uint32_t npairs = 0;
+#if R2_FAST && R2_PACK1 && (R2_K % 2 == 0)
+        // a67: the same pairs in the same order: 32-bit word loads (two bf16 columns each); per slot the y row
+        // offset base - skip kept on the stack (one L1 info read per pair instead of three)
+        {
+            const uint32_t* tw = reinterpret_cast<const uint32_t*>(bb);
+            for (uint32_t i = 0; i < 32; ++i) {
+                const uint32_t* row = tw + (i >> 4) * 256 + (i & 15) * 8;
+                uint32_t idw[R2_K / 2], ww[R2_K / 2];
+                for (uint32_t p = 0; p < R2_K / 2; ++p) {
+                    idw[p] = row[p];
+                    ww[p] = row[R2_K / 2 + p];
+                }
+                uint32_t n = 0;
+                for (uint32_t q = 0; q < R2_K; ++q) {
+                    const uint32_t w16 = (q & 1) ? (ww[q >> 1] >> 16) : (ww[q >> 1] & 0xFFFFu);
+                    if (!r2::routed(w16)) {
+                        continue;
+                    }
+                    const uint32_t id = r2::bf16_int((q & 1) ? (idw[q >> 1] >> 16) : (idw[q >> 1] & 0xFFFFu));
+                    const uint32_t grp = id >> 5;
+                    uint32_t j;
+                    if (grp == own) {
+                        j = id & 31;
+                    } else if (grp == prev) {
+                        j = 32 + (id & 31);
+                    } else {
+                        continue;
+                    }
+                    const uint32_t g = h * r2::SLOTS + j;
+                    const uint32_t r = yoff[j] + rank[j];
+                    rank[j] = rank[j] + 1;
+                    if (info[r2::I_COUNTS + g] > 0 && n < MAX_SLOTS && r < TABLE_ROWS) {
+                        rowsv[npairs] = r;
+                        tokv[npairs] = i;
+                        wbv[npairs] = w16 << 16;
+                        ++npairs;
+                        ++n;
+                    }
+                }
+            }
+        }
+        if (false)
+#endif
         for (uint32_t i = 0; i < 32; ++i) {
             const uint32_t base = (i >> 4) * 512 + (i & 15) * 16;
             uint32_t n = 0;
