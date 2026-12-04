@@ -306,6 +306,15 @@ class TurboVAEDResnetBlock3D(Module):
 
     def _norm(self, norm: RMSNorm, x: ttnn.Tensor, *, relu: bool = False) -> ttnn.Tensor:
         x = ttnn.to_layout(x, ttnn.TILE_LAYOUT)
+        if relu and os.environ.get("MAGI2_VAE_RELU_FUSE", "0") == "1":
+            # the ReLU inside the norm kernel (as the SiLU of the other norms): one tensor pass less; relu commutes
+            # with the bf16 rounding of the output, so the values are the same
+            norm.fused_activation = ttnn.UnaryOpType.RELU
+            try:
+                x = norm(x, compute_kernel_config=self.norm_compute_kernel_config)
+            finally:
+                norm.fused_activation = None
+            return ttnn.to_layout(x, ttnn.ROW_MAJOR_LAYOUT)
         x = norm(x, compute_kernel_config=self.norm_compute_kernel_config)
         if relu:
             x = ttnn.relu(x)
