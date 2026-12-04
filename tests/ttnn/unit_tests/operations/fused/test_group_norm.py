@@ -864,6 +864,91 @@ def test_group_norm_block_sharded_row_major_non_aligned_channels_with_mask(devic
 
 
 @pytest.mark.parametrize("device_params", DEVICE_PARAMS_L1_SMALL_SIZE, indirect=True)
+@pytest.mark.parametrize("use_welford", statistics_backend_values, ids=statistics_backend_ids)
+def test_group_norm_height_sharded_tile_non_aligned_channels(device, use_welford):
+    # TILE input with C=40 stores 64 channels per row (24 are tile padding). Groups must follow the logical C.
+    N, C, HW, num_groups = 1, 40, 1024, 5
+    grid_size = ttnn.CoreGrid(y=1, x=8)
+
+    torch.manual_seed(0)
+    group_size = C // num_groups
+    group_id = torch.arange(C) // group_size
+    torch_input = torch.randn((N, 1, HW, C)) * (group_id + 1) + 2 * group_id  # each group has its own scale and offset
+    torch_weight = torch.rand(C) + 0.5
+    torch_bias = torch.randn(C)
+    expected = torch.nn.functional.group_norm(
+        torch_input.permute(0, 3, 1, 2), num_groups, weight=torch_weight, bias=torch_bias, eps=1e-5
+    ).permute(0, 2, 3, 1)
+
+    shard_shape = (N * HW // grid_size.x, 64)  # 64 = C padded to a whole tile
+    sharded_mem_config = ttnn.create_sharded_memory_config(
+        shard_shape, grid_size, ttnn.ShardStrategy.HEIGHT, use_height_and_width_as_shard_shape=True
+    )
+    input_tensor = ttnn.from_torch(
+        torch_input,
+        dtype=ttnn.DataType.BFLOAT16,
+        layout=ttnn.TILE_LAYOUT,
+        device=device,
+        memory_config=sharded_mem_config,
+    )
+    gamma = ttnn.from_torch(
+        ttnn.create_group_norm_weight_bias_rm(torch_weight, C, 1),
+        dtype=ttnn.DataType.BFLOAT16,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=device,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+    beta = ttnn.from_torch(
+        ttnn.create_group_norm_weight_bias_rm(torch_bias, C, 1),
+        dtype=ttnn.DataType.BFLOAT16,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=device,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+
+    output_tensor = ttnn.group_norm(
+        input_tensor,
+        num_groups=num_groups,
+        epsilon=1e-5,
+        weight=gamma,
+        bias=beta,
+        memory_config=sharded_mem_config,
+        core_grid=grid_size,
+        inplace=False,
+        use_welford=use_welford,
+    )
+    output_tensor = ttnn.to_torch(output_tensor).float()
+    assert output_tensor.shape == expected.shape
+    assert (output_tensor - expected).abs().max().item() < 0.15
+
+
+@pytest.mark.parametrize("device_params", DEVICE_PARAMS_L1_SMALL_SIZE, indirect=True)
+def test_group_norm_block_sharded_tile_non_aligned_channels_rejected(device, expect_error):
+    # With C=48 split over 2 channel cores the tile padding sits in the last core's shard, so the cores would hold
+    # different numbers of real channels. That is rejected.
+    N, C, HW, num_groups = 1, 48, 1024, 6
+    grid_size = ttnn.CoreGrid(y=4, x=2)
+    sharded_mem_config = ttnn.create_sharded_memory_config(
+        (N * HW // grid_size.y, 32), grid_size, ttnn.ShardStrategy.BLOCK, use_height_and_width_as_shard_shape=True
+    )
+    input_tensor = ttnn.from_torch(
+        torch.randn((N, 1, HW, C)),
+        dtype=ttnn.DataType.BFLOAT16,
+        layout=ttnn.TILE_LAYOUT,
+        device=device,
+        memory_config=sharded_mem_config,
+    )
+    with expect_error(RuntimeError, "need all channels on one core"):
+        ttnn.group_norm(
+            input_tensor,
+            num_groups=num_groups,
+            memory_config=sharded_mem_config,
+            core_grid=grid_size,
+            inplace=False,
+        )
+
+
+@pytest.mark.parametrize("device_params", DEVICE_PARAMS_L1_SMALL_SIZE, indirect=True)
 @pytest.mark.parametrize("N, C, H, W, num_groups", BLOCK_SHARDED_V2_8X8_SANITY_SHAPES)
 @pytest.mark.parametrize("use_welford", statistics_backend_values, ids=statistics_backend_ids)
 @pytest.mark.parametrize("specify_grid", [True])
