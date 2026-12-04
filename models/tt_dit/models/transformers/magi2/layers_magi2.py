@@ -117,6 +117,13 @@ CCL_HYPER = {"on": os.environ.get("MAGI2_CCL_HYPER", "1") == "1"}
 # MAGI2_CCL_OPS=rs,ag (or 0), MAGI2_CCL_RS_WORKERS; toggled by the pass test's A/B (a38rs, a38ag, a38ccl, a38rsw).
 # Default "rs": 252603 same-job alternated A/B 0.4470 -> 0.4428 s per CFG step, bit-identical, moe tests pass;
 # "ag" (ttnn.all_gather) was slower (0.4427 -> 0.4462: host cost per call).
+# a61: on the row-split residual (MeshLayout.rs_only + rs_rows, a50), a row-parallel linear's TP sum + row scatter as
+# an all-to-all of its input over TP (each device's rows split, K gathered: 1 / tp of the reduce-scatter's bytes for
+# the attention projection, 2 / 3 for the MoE output) and one full-K matmul against the weight's TP shards stacked in
+# TP order (fp32 accumulation over the whole K instead of 4 bf16-rounded partial sums). The fused CCL matmuls of
+# tt-metal gather / scatter along the last dim only, so they do not apply to row collectives. MAGI2_TP_A2A=1.
+# "mm": blockings (MM_BIG_CFG format) per (K tiles, N tiles) of the full-K matmul (test_a61_tpccl.py).
+TP_A2A = {"on": os.environ.get("MAGI2_TP_A2A", "0") == "1", "mm": {}}
 _CCL_ENV = os.environ.get("MAGI2_CCL_OPS", "rs")
 CCL_OPS = {"rs": "rs" in _CCL_ENV.split(","), "ag": "ag" in _CCL_ENV.split(","),
            "rs_workers": int(os.environ.get("MAGI2_CCL_RS_WORKERS", "0"))}  # fmt: skip
@@ -456,9 +463,54 @@ class MeshLayout:
                 logger.warning(f"ttnn.all_gather of the row-split rows failed, using the async op: {e}")
         return all_gather(self.ccl_manager, s, dim=2, mesh_axis=self.tp_axis, use_hyperparams=CCL_HYPER["on"])
 
+    def tp_all_to_all(self, x: ttnn.Tensor, split_dim: int, cat_dim: int) -> ttnn.Tensor:
+        """a61: all-to-all over TP: x split into tp pieces along split_dim (piece j to device j), the received
+        pieces concatenated along cat_dim in device order (data movement). The op's in_dim is the concatenated dim,
+        out_dim the split one (job 255285: [R, 768] with in_dim 2, out_dim 3 -> [4 R, 192])."""
+        ccl = self.ccl_manager
+        return ttnn.experimental.all_to_all_async_generic(
+            x, in_dim=cat_dim, out_dim=split_dim, num_links=ccl.num_links, memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            topology=ccl.topology, cluster_axis=self.tp_axis)  # fmt: skip
+
+    def full_k_weight(self, w: ttnn.Tensor) -> ttnn.Tensor:
+        """a61: a row-parallel weight's TP shards [K_local, N] stacked in TP order, [tp * K_local, N] on every
+        device (all-gather, once per weight tensor)."""
+        cache = self.__dict__.setdefault("_a61_wfull", {})
+        hit = cache.get(id(w))
+        if hit is None or hit[0] is not w:
+            k, n = w.shape[-2], w.shape[-1]
+            g = ttnn.all_gather(ttnn.reshape(w, [1, 1, k, n]), 2, cluster_axis=self.tp_axis,
+                                memory_config=ttnn.DRAM_MEMORY_CONFIG, num_links=self.ccl_manager.num_links,
+                                topology=self.ccl_manager.topology)  # fmt: skip
+            hit = cache[id(w)] = (w, ttnn.reshape(g, [*list(w.shape)[:-2], self.tp * k, n]))
+        return hit[1]
+
+    def a2a_ok(self, x: ttnn.Tensor) -> bool:
+        return (TP_A2A["on"] and self.rs_only and self.rs_rows and self.tp > 1 and len(x.shape) == 4
+                and x.shape[-2] == x.padded_shape[-2] and x.padded_shape[-2] % (self.tp * TILE) == 0)  # fmt: skip
+
+    def matmul_sum(self, x: ttnn.Tensor, w: ttnn.Tensor, compute) -> ttnn.Tensor:
+        """all_reduce(x @ w) (bf16 out); on the row-split residual with TP_A2A: the all-to-all + full-K matmul."""
+        if self.a2a_ok(x):
+            try:
+                xa = self.tp_all_to_all(x, 2, 3)  # [1, 1, R / tp, tp * K_local]
+                wf = self.full_k_weight(w)
+                cfg = TP_A2A["mm"].get((wf.padded_shape[-2] // TILE, wf.padded_shape[-1] // TILE))
+                y = run_mm_cfg(xa, wf, cfg, compute, ttnn.bfloat16) if cfg else \
+                    matmul(xa, wf, compute=compute, dtype=ttnn.bfloat16)  # fmt: skip
+                ttnn.deallocate(xa)
+                return y
+            except Exception as e:  # noqa: BLE001 - any rejection: matmul, then the reduce-scatter
+                TP_A2A["on"] = False
+                logger.warning(f"a61 all-to-all + full-K matmul failed, using the reduce-scatter: {type(e).__name__}: {e}")
+        return self.all_reduce(matmul(x, w, compute=compute, dtype=ttnn.bfloat16))
+
     def linear_all_reduce(self, lin: MagiLinear, x: ttnn.Tensor, masks=None) -> ttnn.Tensor:
         """all_reduce(lin(x, masks)) (a row-parallel linear summed over TP, bf16); with MMRS the matmul and the
-        reduce-scatter as one fused op (tt_dit's minimal_matmul_strided_reduce_scatter_async), then the all-gather."""
+        reduce-scatter as one fused op (tt_dit's minimal_matmul_strided_reduce_scatter_async), then the all-gather.
+        a61 TP_A2A (row-split residual, one modality): `matmul_sum`'s all-to-all + full-K matmul."""
+        if lin.num_modality == 1 and lin.bias is None and self.a2a_ok(x):
+            return self.matmul_sum(x, lin.weight.data, lin.compute)
         if MMRS["on"] and self.tp > 1 and lin.bias is None and lin.weight.data.dtype == ttnn.bfloat16:
             try:
                 xin, w = lin.operands(x, masks)
@@ -473,8 +525,8 @@ class MeshLayout:
         from ....utils.matmul import get_fused_mmrs_config
 
         ccl = self.ccl_manager
-        if self.rs_only and self.rs_rows:  # a50: the matmul, then the reduce-scatter along the rows
-            return self.all_reduce(matmul(x, w, dtype=ttnn.bfloat16, compute=compute))
+        if self.rs_only and self.rs_rows:  # a50: the matmul, then the reduce-scatter along the rows (a61: matmul_sum)
+            return self.matmul_sum(x, w, compute)
         m, k, n = x.padded_shape[-2], x.padded_shape[-1], w.padded_shape[-1]
         grid = self.mesh_device.compute_with_storage_grid_size()
         params = get_fused_mmrs_config(m, k, n, grid, ccl.num_links)

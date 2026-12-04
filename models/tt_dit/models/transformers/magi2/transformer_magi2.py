@@ -1932,8 +1932,8 @@ class MultiHeadMoELayer(Module):
                     except Exception as e:  # noqa: BLE001 - matmul, then the all-reduce
                         lm.MMRS["on"] = False
                         logger.warning(f"fused matmul + reduce-scatter failed: {type(e).__name__}: {e}")
-                if out is None:
-                    out = self.layout.all_reduce(matmul(xc, w, compute=cfg, dtype=ttnn.bfloat16))
+                if out is None:  # a61: matmul_sum = this, or the all-to-all + full-K matmul (TP_A2A)
+                    out = self.layout.matmul_sum(xc, w, cfg)
                 ttnn.deallocate(xc)
                 out = to_bf16(out)
                 if sec:

@@ -79,10 +79,7 @@ def test_tpccl(mesh_device):
         ttnn.synchronize_device(mesh_device)
         return round((time.time() - t0) / reps * 1000, 4), y
 
-    def a2a(x, in_dim, out_dim):
-        return ttnn.experimental.all_to_all_async_generic(
-            x, in_dim=in_dim, out_dim=out_dim, num_links=ccl.num_links, memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            topology=ccl.topology, cluster_axis=lay.tp_axis)  # fmt: skip
+    a2a = lay.tp_all_to_all  # (x, split_dim, cat_dim)
 
     gen = torch.Generator().manual_seed(0)
     mm_cfgs = [None, ("mm", 12, 10, 8, 8, 8, 2, 2), ("mm", 12, 10, 8, 8, 4, 1, 4), ("mm", 12, 10, 16, 8, 4, 1, 4),
@@ -107,8 +104,8 @@ def test_tpccl(mesh_device):
         xt = torch.randn(tp, 1, R, kl, generator=gen)
         wt = torch.randn(tp, 1, kl, D, generator=gen) / (tp * kl) ** 0.5
         x, w = _tp_tensor(mesh_device, xt), _tp_tensor(mesh_device, wt)
-        w_full = ttnn.from_torch(wt.reshape(1, 1, tp * kl, D), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
-                                 device=mesh_device)  # fmt: skip
+        w_full = lay.full_k_weight(w)
+        res["w_full_ok"] = bool(torch.equal(_per_tp(w_full)[1].reshape(-1, D), wt.reshape(tp * kl, D).bfloat16().float()))
         ref = (xt.double() @ wt.double()).sum(0)[0]  # [R, D]
         res["mm_only"], y = timed(lambda: mm(x, w, None))
         res["rs_only"], yr = timed(lambda: lm.reduce_scatter(ccl, y, dim=2, mesh_axis=lay.tp_axis))
@@ -134,10 +131,45 @@ def test_tpccl(mesh_device):
             res["new_pcc_vs_fp64"] = [round(_pcc(g, ref[i * R // tp:(i + 1) * R // tp].float()), 7) for i, g in enumerate(new)]
             res["new_pcc_vs_cur"] = [round(_pcc(a, b), 7) for a, b in zip(new, got)]
             _drop(y_new)
+            # layout path (matmul_sum with TP_A2A)
+            lm.TP_A2A["on"], lay.rs_only, lay.rs_rows = True, True, True
+            res["matmul_sum"], y_new = timed(lambda: lay.matmul_sum(x, w, compute))
+            res["matmul_sum_pcc_vs_cur"] = [round(_pcc(a, b), 7) for a, b in zip(_per_tp(y_new), got)]
+            _drop(y_new)
         except Exception as e:  # noqa: BLE001
             res["a2a_error"] = f"{type(e).__name__}: {str(e)[:300]}"
+        lay.rs_only, lay.rs_rows = False, False
+        # MMRS (reduce-scatter along the columns, fused) + all-to-all columns -> rows
+        try:
+            from models.tt_dit.utils.matmul import get_fused_mmrs_config
+
+            w2 = ttnn.reshape(w, [kl, D])
+            params = get_fused_mmrs_config(R, kl, D, grid, ccl.num_links)
+            res["mmrs_params"] = str(params)
+
+            def mmrs():
+                l1 = params.get("mm_window_blocks") is not None
+                return ttnn.experimental.minimal_matmul_strided_reduce_scatter_async(
+                    input_tensor=x, weight_tensor=w2, dim=3,
+                    multi_device_global_semaphore=ccl.get_rs_ping_pong_semaphore(lay.tp_axis), **params,
+                    memory_config_mm=ttnn.MemoryConfig(ttnn.TensorMemoryLayout.INTERLEAVED,
+                                                       ttnn.BufferType.L1 if l1 else ttnn.BufferType.DRAM),
+                    rs_intermediate_mem_config=ttnn.DRAM_MEMORY_CONFIG, rs_output_mem_config=ttnn.DRAM_MEMORY_CONFIG,
+                    topology=ccl.topology, cluster_axis=lay.tp_axis, compute_kernel_config=compute,
+                    barrier_semaphore=ccl.get_barrier_semaphore(lay.tp_axis), using_persistent_buffers=False,
+                    dtype=ttnn.bfloat16, mm_progress_counters=ccl.get_mm_progress_counters_buffer(),
+                    mm_credit_counters=ccl.get_mm_credit_counters_buffer() if l1 else None)[1]  # fmt: skip
+
+            res["mmrs_only"], ym = timed(mmrs)
+            _drop(ym)
+            res["mmrs_a2a"], ym = timed(chain(mmrs, lambda a: a2a(a, 2, 3)))
+            res["mmrs_a2a_shape"] = list(ym.shape)
+            res["mmrs_a2a_pcc_vs_cur"] = [round(_pcc(a, b), 7) for a, b in zip(_per_tp(ym), got)]
+            _drop(ym)
+        except Exception as e:  # noqa: BLE001
+            res["mmrs_error"] = f"{type(e).__name__}: {str(e)[:300]}"
         _drop(y_cur)
-        for t in (x, w, w_full):
+        for t in (x, w):
             ttnn.deallocate(t)
         out[name] = res
         logger.info(f"A61 {name} {json.dumps(res, default=str)}")
@@ -171,8 +203,10 @@ def test_tpccl(mesh_device):
                                                           num_links=ccl.num_links, force_transpose=ft)  # fmt: skip
                     res[f"agmm_cfg_{mode}"] = str(mcfg)
 
-                    def agmm(ft=ft, mcfg=mcfg, nw=nw):
-                        buf = ccl.get_ag_ping_pong_buffer(xc.shape, -1, lay.tp_axis, dtype=xc.get_dtype())
+                    last = {}
+
+                    def agmm(ft=ft, mcfg=mcfg, nw=nw, last=last):
+                        buf = last["buf"] = ccl.get_ag_ping_pong_buffer(xc.shape, -1, lay.tp_axis, dtype=xc.get_dtype())
                         return ttnn.experimental.all_gather_minimal_matmul_async(
                             input_tensor=xc, weight_tensor=w, bias_tensor=None, config=mcfg, compute_kernel_config=compute,
                             persistent_output_buffer=buf, multi_device_global_semaphore=ccl.get_ag_ping_pong_semaphore(lay.tp_axis),
@@ -183,6 +217,8 @@ def test_tpccl(mesh_device):
                     res[f"agmm_{mode}"], ya = timed(agmm)
                     new = _per_tp(ya)
                     res[f"agmm_{mode}_pcc_vs_cur"] = [round(_pcc(a, b), 7) for a, b in zip(new, got)]
+                    res[f"agmm_{mode}_gathered_is_x_full"] = [
+                        bool(torch.equal(g.reshape(R, D), xt.reshape(R, D).bfloat16().float())) for g in _per_tp(last["buf"])]
                     _drop(ya)
                 except Exception as e:  # noqa: BLE001
                     res[f"agmm_{mode}_error"] = f"{type(e).__name__}: {str(e)[:300]}"
