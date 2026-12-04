@@ -111,9 +111,22 @@ def test_device_latents_steps(mesh_device):
              "x_video_maxabs": float((dv - latent).abs().max()), "x_dev_spread": max(float((d - x).abs().max()) for d in xs),
              "m_cols48_absmax": float(m[:nv, 48:].abs().max()), "m_other_rows_absmax": float(m[nv + na :].abs().max()),
              "host_perturbed_video_pcc": _pcc(latent2, latent), "host_perturbed_audio_pcc": _pcc(audio2, audio)}  # fmt: skip
+        r["x_audio_maxabs"] = float((da - audio).abs().max())
+        r["latent_absmax"] = float(max(latent.abs().max(), audio.abs().max()))
         logger.info(f"A57 STEPS {json.dumps(r)}")
         out.append(r)
-    assert out[-1]["x_video_pcc"] >= 0.9999 and out[-1]["x_audio_pcc"] >= 0.9999, out[-1]
+        if os.environ.get("A57_RESYNC", "1") == "1":
+            # one-step errors: the device state continues from the host's latents (its history then holds the host's
+            # samples and, the forward being bit-identical on identical input, the host's model outputs)
+            host = torch.zeros(st.p0, st.c)
+            host[:nv, : c.z_dim] = latent[0].permute(1, 2, 3, 0).reshape(-1, c.z_dim)
+            host[nv : nv + na, : audio.shape[-1]] = audio[0]
+            st.x = model.layout.replicated(host.view(1, 1, st.p0, st.c))
+    if os.environ.get("A57_RESYNC", "1") == "1":
+        # lossless: every step's device update within fp32 rounding of the host scheduler's (1e-5 of the magnitude)
+        bad = [r for r in out if max(r["x_video_maxabs"], r["x_audio_maxabs"]) > 1e-5 * max(1.0, r["latent_absmax"])
+               or r["m_video_maxabs"] > 0 or r["m_audio_maxabs"] > 0]  # fmt: skip
+        assert not bad, bad
 
 
 @MESH
@@ -223,5 +236,6 @@ def test_device_latents(mesh_device):
     os.makedirs(out_dir, exist_ok=True)
     with open(os.path.join(out_dir, "a57_devlat.json"), "w") as f:
         json.dump(out, f, indent=1)
-    s = out["small"]
-    assert s["pcc_dev_host_video"] >= 0.9999 and s["pcc_dev_host_audio"] >= 0.9999, s
+    # No assertion on the free-running final latents: the loop is chaotic at this size (a host run from latents
+    # perturbed by 1e-7 relative ends at PCC 0.89 after 4 steps, job 255145); test_device_latents_steps checks every
+    # step's update against the host's.
