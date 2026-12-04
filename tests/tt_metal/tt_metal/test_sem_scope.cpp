@@ -945,7 +945,7 @@ TEST_F(SemScopeFixture, TestDmLocalCachedMultiConsumerDown) {
     const uint32_t observed = run_concurrent(SemScope::DM_LOCAL_CACHED, "MODE_MULTI_CONSUMER");
     log_info(LogTest, "DM_LOCAL_CACHED multi-consumer down value(): {} (expected 0)", observed);
     EXPECT_EQ(observed, 0u) << "DM_LOCAL_CACHED down() double-spent a credit under multi-consumer contention "
-                               "(the LR/SC CAS retry loop is broken, two consumers passed the >= check on one credit).";
+                               "(the down() lock is broken, two consumers passed the >= check on one credit).";
 }
 
 // The same multi-consumer shape on EXTERNAL. Exact 0 means no credit was double-spent or lost.
