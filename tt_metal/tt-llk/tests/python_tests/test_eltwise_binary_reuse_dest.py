@@ -322,6 +322,10 @@ def get_dest_reuse_output_dimensions(
     return _unique_dimensions(valid)
 
 
+# (input, output) dimensions of the Quasar reuse-dest perf sweep (32x32 tiles).
+QUASAR_REUSE_DEST_POINT = ([512, 32], [128, 32])
+
+
 def get_dest_reuse_perf_input_dimensions(dest_acc, dest_sync, formats, tile_dimensions):
     """Perf inputs at 2:1, plus one 4:1 tall point on 32x32."""
     perf_outputs = generate_perf_input_dimensions(
@@ -360,8 +364,18 @@ def get_dest_reuse_perf_output_dimensions(
     valid_outputs = [
         output for output in perf_outputs if tuple(output) in functional_outputs
     ]
+    # Quasar's only shape is 16 input tiles accumulated into 4 output tiles. Keep that 4:1
+    # point on 32x32 so the two architectures launch it.
+    quasar_point = list(QUASAR_REUSE_DEST_POINT[1])
+    shared_point = (
+        [quasar_point]
+        if list(tile_dimensions) == [32, 32]
+        and list(input_dimensions) == list(QUASAR_REUSE_DEST_POINT[0])
+        and tuple(quasar_point) in functional_outputs
+        else []
+    )
     if len(valid_outputs) <= 1:
-        return valid_outputs
+        return _unique_dimensions(valid_outputs + shared_point)
 
     tile_rows, tile_cols = tile_dimensions
     input_rt = input_dimensions[0] // tile_rows
@@ -372,7 +386,8 @@ def get_dest_reuse_perf_output_dimensions(
         for output in valid_outputs
         if ((output[0] // tile_rows) >= (output[1] // tile_cols)) == prefer_tall
     ]
-    return preferred[:1] if preferred else valid_outputs[:1]
+    chosen = preferred[:1] if preferred else valid_outputs[:1]
+    return _unique_dimensions(chosen + shared_point)
 
 
 def _run_eltwise_binary_dest_reuse_test(
