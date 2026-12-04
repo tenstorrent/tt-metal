@@ -247,6 +247,8 @@ def run_rand(ttnn, mesh, args):
     chunks = args.rand
     S = sum(chunks)
     hw = random_host_weights(0)
+    if args.tie:  # compressed keys with zero RoPE dims (k_layernorm weight 1 + w = 0 there) and x periodic in 37 groups
+        hw["ik_norm"][: R.ROT] = -1.0
     w = R.Weights(hw["q_norm"], hw["k_norm"], hw["iq_norm"], hw["ik_norm"])
     st = DeviceState(mesh, B=1, max_ctx=S, layers=[3], qsa_weights={3: w})
     qp = QsaPrefill(
@@ -260,6 +262,8 @@ def run_rand(ttnn, mesh, args):
     )
     g = torch.Generator().manual_seed(1)
     x = torch.randn(S, 2048, generator=g)
+    if args.tie:
+        x = x[torch.arange(S) % (37 * 4)].clone()
     p0 = 0
     ok = True
     raw = [[] for _ in range(4)]
@@ -299,7 +303,7 @@ def run_rand(ttnn, mesh, args):
                 tol = 2 * (sdev - sc).abs().max().item()
                 if max(abs(sc[gg].item() - thr) for gg in sel ^ osel) > tol:
                     bad += 1
-    print(f"rand {chunks}: sampled rows attention pcc (worst chip/chunk) {worst_p:.6f}; selection rows {n_sel}: "
+    print(f"rand {chunks}{' (tie case)' if args.tie else ''}: sampled rows attention pcc (worst chip/chunk) {worst_p:.6f}; selection rows {n_sel}: "
           f"exact vs own scores {n_self}, == oracle {n_eq}, unexplained flips {bad}")  # fmt: skip
     ok &= worst_p > 0.999 and n_self == n_sel and bad == 0
     ok &= check_caches(ttnn, qp, st.qsa[3], 0, raw, S, w, "rand")
