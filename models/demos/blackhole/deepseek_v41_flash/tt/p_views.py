@@ -167,6 +167,44 @@ def gather_raw(pool, ids, out, n, c0=0, base_row=0, n_cores=64, g=8, n_max=None,
     return ttnn.generic_op([ids, pool, out], prog)
 
 
+def view_prefix_mode():
+    """PONE_STORE_VIEW_PREFIX (wire 12-03; default off): a bind at h rebuilds only [m, h) of a read view, m = the longest prefix of
+    positions the view already holds for this binding. "1": the bind's keys AND its src (the request whose pool rows the binding's
+    [0, h) bytes are) match the view's content: bit-exact. Keys-only matching is not offered (coordinator 12-03 23:5xZ: the same tokens
+    computed apart, on another chunk grid or from other resume boundaries, can differ at rounding level: no new accuracy class).
+    "0": full rebuilds, nothing tracked."""
+    import os
+
+    v = os.environ.get("PONE_STORE_VIEW_PREFIX", "0")
+    assert v in ("0", "1"), f"PONE_STORE_VIEW_PREFIX={v}: 0 | 1 (keys + src match)"
+    return "src" if v == "1" else None
+
+
+class ViewContent:
+    """What a read view holds (PONE_STORE_VIEW_PREFIX): its rows of positions [0, end) equal the pool rows of request ``rid``, whose key
+    tokens are ``keys`` (int64 [>= end]: the whole request; image spans as APC key tokens). Advanced by the store's chunk().
+    """
+
+    __slots__ = ("keys", "end", "rid")
+
+    def __init__(self, keys, end, rid):
+        self.keys, self.end, self.rid = keys, int(end), rid
+
+    def prefix(self, keys, h, src, mode):
+        """-> the longest m <= h such that [0, m) of this content is the binding's (``keys``, ``src``), before the unit floor"""
+        if mode is None or keys is None or self.keys is None:
+            return 0
+        if src is None or self.rid is None or src != self.rid:
+            return 0
+        n = min(int(h), self.end, int(self.keys.shape[0]), int(keys.shape[0]))
+        if n <= 0:
+            return 0
+        if self.keys is keys:
+            return n
+        d = torch.nonzero(self.keys[:n] != keys[:n])
+        return int(d[0, 0]) if d.numel() else n
+
+
 class KVView:
     """Natural-order raw fp8 views of a PagedPStore's KV sources (see the module docstring). ``max_rows``: {ratio: rows} of the
     persistent outputs (default: the pool's max context / r); ``step``: views are built in multiples of it (programs: one per
@@ -405,6 +443,7 @@ class KVCache:
         assert store._lut is not None, "KVCache needs the store's fp8 LUT (an fp8_e4m3 pool)"
         self.ttnn, self.store = ttnn, store
         self._bcast = None  # (set_broadcast: the rebuild's gather over the mesh rows)
+        self.content = None  # (PONE_STORE_VIEW_PREFIX: ViewContent, kept by the store)
         max_ctx = int(store.pool.max_pages) * PAGE_TOKENS
         self.buf, self.E, self._ids = {}, {}, {}
         for L, r in SRC_RATIO.items():
@@ -454,13 +493,18 @@ class KVCache:
 
     PIECE = 32768  # (rows a rebuild piece moves: one gather + one SP broadcast + one raw copy, fixed shapes)
 
+    @staticmethod
+    def prefix_unit():
+        """PONE_STORE_VIEW_PREFIX: a kept prefix ends on this position grid (whole entries of every ratio; wire's 512)"""
+        return 512
+
     def set_broadcast(self, all_gather_sp):
         """``all_gather_sp(t)``: the process's gather over the mesh rows (SP, dim 2; the shared CCL, never a second CCLManager)."""
         self._bcast = all_gather_sp
 
-    def rebuild(self, layer, h):
+    def rebuild(self, layer, h, start=0):
         """A resume / user switch at h (the bound user's request starts at write_from = h): source ``layer``'s view of entries
-        [0, h / r) rebuilt from the pool (rel7's bytes: the same as the appends wrote) and replicated to every mesh row, in pieces
+        [start / r, h / r) (``start``: PONE_STORE_VIEW_PREFIX's kept prefix, default 0) rebuilt from the pool (rel7's bytes: the same as the appends wrote) and replicated to every mesh row, in pieces
         of PIECE rows: (1) the user's pool rows gathered on its mesh row (gather_raw: ids = the store's page translation, SKIP
         elsewhere) into a uint8 staging, (2) the staging gathered over the mesh rows (every chip: the rows' blocks in order), (3)
         the user's row's block raw-copied into the view at the piece's start. Every op has one shape (PIECE, the mesh): one
@@ -475,8 +519,9 @@ class KVCache:
         r = SRC_RATIO[layer]
         E = int(h) // r
         assert E <= self.E[layer], (layer, h, self.E[layer])
+        assert int(start) % r == 0, (layer, start)
         P, R = self.PIECE, int(st.rows)
-        for c0 in range(0, E, P):
+        for c0 in range(int(start) // r, E, P):
             n = min(P, E - c0)
             per = torch.full((P,), SKIP, dtype=torch.long)
             per[:n] = view_rows(st._pages, layer, c0 + n, c0 + n)[c0 : c0 + n]
@@ -498,8 +543,9 @@ class KVCache:
         row_copy_raw(self.buf[layer], g, cids, P, c0=int(src0), base_offset=int(c0))
         st._free([stage, g, ids, cids], keep=(self.buf[layer], st.pool.pool))
 
-    def rebuild_all(self, h):
-        """PONE_STORE_REBUILD_BATCH=1: every source's view of entries [0, h / r) rebuilt at once: the sources' entry runs packed into
+    def rebuild_all(self, h, start=0):
+        """PONE_STORE_REBUILD_BATCH=1: every source's view of entries [start / r, h / r) (``start``: PONE_STORE_VIEW_PREFIX's kept prefix)
+        rebuilt at once: the sources' entry runs packed into
         staging pieces (sizes from ``rebuild_pieces()``, the smallest that holds what is left, else the largest), each piece ONE gather
         (gather_raw, n = the rows used) + ONE gather over the mesh rows + ONE copy_runs into every source's view (instead of 2 id
         uploads + 3 dispatches a source a PIECE of 32768 rows). The same view bytes as rebuild a source (G0). -> pieces.
@@ -514,10 +560,11 @@ class KVCache:
         dsts = [self.buf[L] for L in layers]
         todo = []  # (k, entry start, entries, pool rows)
         for k, L in enumerate(layers):
-            E = int(h) // SRC_RATIO[L]
-            assert E <= self.E[L], (L, h, self.E[L])
-            if E > 0:
-                todo.append([k, 0, E, view_rows(st._pages, L, E, E)])
+            r = SRC_RATIO[L]
+            E, s = int(h) // r, int(start) // r
+            assert E <= self.E[L] and s * r == int(start), (L, h, start, self.E[L])
+            if E > s:
+                todo.append([k, s, E, view_rows(st._pages, L, E, E)])
         sizes = rebuild_pieces(self.PIECE)
         pieces = 0
         while todo:
@@ -649,6 +696,7 @@ class BlockKeyCache:
         ttnn = store.ttnn
         self.ttnn, self.store, self.S, self.sp = ttnn, store, int(chunk_grid), int(store.rows)
         self._g_tp = self._g_sp = None  # (set_gathers: the rebuild's gathers over the mesh columns / rows)
+        self.content = None  # (PONE_STORE_VIEW_PREFIX: ViewContent, kept by the store)
         self.W = self.S // self.sp
         self.buf, self.crows, self._ids, self._cur = {}, {}, {}, {}
         rs = sorted({int(ix.ratio) for ix in store.owners.values()})
@@ -718,6 +766,20 @@ class BlockKeyCache:
         """The process's gathers over the mesh columns (TP) and rows (SP), dim 2 (the shared CCL, never a second CCLManager)."""
         self._g_tp, self._g_sp = all_gather_tp, all_gather_sp
 
+    def _start_unit(self, r):
+        """entries a rebuild may start at (a multiple of): whole chunk periods (S_g / r), whole tile rows of every column's slots and
+        of every SP row's local rows, whole 4-tile-row page groups (rebuild_all's staging)"""
+        import math
+
+        cols, rows = int(self.store.cols), int(self.store.rows)
+        return math.lcm(32 * cols, 32 * rows, self.S // int(r), 128 * cols)
+
+    def prefix_unit(self):
+        """PONE_STORE_VIEW_PREFIX: a kept prefix ends on this position grid (every owner ratio's start unit, in positions)"""
+        import math
+
+        return math.lcm(*[int(r) * self._start_unit(r) for r in {int(ix.ratio) for ix in self.store.owners.values()}])
+
     def _piece_rows(self, r):
         """entries a rebuild piece moves: a multiple of 32 x cols (whole tile rows of every column's slots) and of S_g / r (whole
         chunk periods: every SP row then gets P / sp entries at consecutive local rows)."""
@@ -739,8 +801,9 @@ class BlockKeyCache:
             out[qq] = src[m][torch.argsort(row[m])]
         return out
 
-    def rebuild(self, layer, h):
-        """A resume / user switch at h: owner ``layer``'s block cache for entries [0, h / r) rebuilt from rel7's column-sharded key
+    def rebuild(self, layer, h, start=0):
+        """A resume / user switch at h: owner ``layer``'s block cache for entries [start / r, h / r) (``start``: PONE_STORE_VIEW_PREFIX's
+        kept prefix, default 0) rebuilt from rel7's column-sharded key
         slab of the bound user (entry e on column e % cols at slot e // cols; rel7's values bfp8(fp4(k)), as the appends wrote them),
         in pieces of whole chunk periods: (1) each column's slots of the piece gathered as raw tile pages on the user's mesh row,
         (2) gathered over the columns, (3) over the mesh rows (every chip: the user's row's block), (4) every SP row picks its entries
@@ -754,10 +817,13 @@ class BlockKeyCache:
         ix = st.owners[layer]
         assert ix.cs, "BlockKeyCache.rebuild: column-sharded key slabs only (rel7's production layout)"
         r, u = int(ix.ratio), b.user % st.U
-        E = int(h) // r
+        E, s = int(h) // r, int(start) // r
+        assert s * r == int(start) and s % self._start_unit(r) == 0, (layer, start, self._start_unit(r))
+        if E <= s:
+            return self.buf[layer]
         P = self._piece_rows(r)
         sel = st._upload(self._piece_ids(r, P, b.row), dims=(0, None))
-        for c0 in range(0, E, P):
+        for c0 in range(s, E, P):
             self._key_piece(layer, ix, u, c0, P, sel, b.row)
         st._free([sel], keep=(self.buf[layer],))
         return self.buf[layer]
@@ -841,8 +907,9 @@ class BlockKeyCache:
                 out[qq, k * (P // self.sp) : (k + 1) * (P // self.sp)] = src[m][torch.argsort(row[m])]
         return out
 
-    def rebuild_all(self, h):
-        """PONE_STORE_REBUILD_BATCH=1: every owner's block cache for entries [0, h / r) rebuilt, the owners of a ratio TOGETHER (one page-id
+    def rebuild_all(self, h, start=0):
+        """PONE_STORE_REBUILD_BATCH=1: every owner's block cache for entries [start / r, h / r) (``start``: PONE_STORE_VIEW_PREFIX's kept
+        prefix) rebuilt, the owners of a ratio TOGETHER (one page-id
         upload, one gather a source into one staging, the two mesh gathers, one typecast / layout / embedding, one copy_multi into every
         owner's cache) in pieces sized to what is left (_key_sizes), instead of all of that a owner a 25600-entry piece. The same cache
         rows < h / r as rebuild an owner (G0). -> pieces."""
@@ -852,13 +919,14 @@ class BlockKeyCache:
         u = b.user % st.U
         pieces = 0
         for r, Ls_all in self._by_ratio():
-            E = int(h) // r
-            if E <= 0:
+            E, s = int(h) // r, int(start) // r
+            assert s * r == int(start) and s % self._start_unit(r) == 0, (r, start, self._start_unit(r))
+            if E <= s:
                 continue
             sizes = self._key_sizes(r)
-            k = max(1, self._key_cap() // next((p for p in sizes if p >= E), sizes[-1]))
+            k = max(1, self._key_cap() // next((p for p in sizes if p >= E - s), sizes[-1]))
             for i in range(0, len(Ls_all), k):
-                c0 = 0
+                c0 = s
                 while c0 < E:
                     P = next((p for p in sizes if p >= E - c0), sizes[-1])
                     self._key_piece_multi(Ls_all[i : i + k], r, u, c0, P, b.row)

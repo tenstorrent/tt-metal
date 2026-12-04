@@ -514,6 +514,8 @@ class PagedPStore(Store):
         # chunk grid in key_blocks, key_block = the bound request's size's)
         self.key_block, self.key_blocks = None, {}
         self.ring_loader = None  # (ST-3: attach_ring_loader)
+        # (PONE_STORE_VIEW_PREFIX: the binding's keys / src, its views' contents, the chunk whose writes are not yet committed)
+        self._vkeys, self._vsrc, self._vcont, self._vpend = None, None, [], None
         self.switch_halos = None  # (exact user switches: attach_switch_halos)
         self.carry_layers, self.carry_all, self._zrow = None, None, None  # (PONE_STORE_CARRY_BATCH: attach_carry_batch)
         self.load_nl = None  # (PONE_STORE_LOAD_BATCH: attach_load_batch)
@@ -622,11 +624,14 @@ class PagedPStore(Store):
             self.ttnn.deallocate(t)
 
     # ---- protocol
-    def bind(self, user, row=None, write_from=0, total=0, in_zone=False, tag=None, size=None):
+    def bind(self, user, row=None, write_from=0, total=0, in_zone=False, tag=None, size=None, keys=None, src=None):
         """Admit / grow the user's pages to ``total`` + ``reserve`` tokens and upload the page table (once a request,
         before P writes; rel7's decode reads the same table). ``size``: the request's P chunk grid (5120, 1024: P_SIZES lanes); with
         BlockKeyCaches of several grids attached it picks the request's (its appends, its rebuild at h, key_block_view): a request runs
-        one size (M1); required then."""
+        one size (M1); required then. ``keys`` / ``src`` (PONE_STORE_VIEW_PREFIX, wire 12-03): the request's key tokens (int64 [total]:
+        prefix and new suffix, image spans as APC key tokens) and the request whose pool rows its [0, write_from) bytes are (an APC
+        hit: the entry's creator; an unpark / a cold request: its own rid); a resume then rebuilds each view past the prefix it keeps.
+        """
         t0 = time.perf_counter()
         user = int(user)
         row = user // self.U if row is None else int(row)
@@ -636,6 +641,7 @@ class PagedPStore(Store):
         b = super().bind(user, row, write_from, total, in_zone, tag)
         try:
             self._select_key_block(size)
+            self._bind_views(keys, src, tag, int(write_from))
         except BaseException:
             Store.finish(self)
             raise
@@ -666,27 +672,88 @@ class PagedPStore(Store):
         self.stats["host_ms_bind_rebuild"] = 1e3 * (t3 - t2)
         return b
 
+    def _bind_views(self, keys, src, tag, write_from):
+        """PONE_STORE_VIEW_PREFIX bookkeeping at bind: the binding's keys / src; a fresh request (write_from 0) owns the views' content
+        from 0. Off: nothing is tracked (every content None, so a later switch-on never trusts an untracked view)."""
+        from models.demos.blackhole.deepseek_v41_flash.tt.p_views import ViewContent, view_prefix_mode
+
+        self._vpend, self._vcont = None, []
+        self._vkeys = None if keys is None else torch.as_tensor(keys, dtype=torch.int64).reshape(-1)
+        self._vsrc = src
+        mode = view_prefix_mode()
+        if self._vkeys is not None:
+            assert int(self._vkeys.shape[0]) >= write_from, (int(self._vkeys.shape[0]), write_from)
+        for v in self._prefix_views():
+            if mode is None:
+                v.content = None
+            elif write_from == 0:
+                v.content = None if self._vkeys is None else ViewContent(self._vkeys, 0, tag)
+                if v.content is not None:
+                    self._vcont.append(v.content)
+
+    def _prefix_views(self):
+        """the views a request's chunks write (the bound size's block cache only)"""
+        return [v for v in (self.kv_cache, self.key_block) if v is not None]
+
+    def _commit_views(self):
+        """the previous chunk of this binding ran (its writes were enqueued, traced or not): its contents now hold up to its end"""
+        p, self._vpend = self._vpend, None
+        if p is None:
+            return
+        lo, hi = p
+        for c in self._vcont:
+            if lo <= c.end:
+                c.end = max(c.end, min(int(hi), int(c.keys.shape[0])))
+
+    def abort(self):
+        """finish() for a request whose last chunk failed: that chunk is not committed to the views' contents"""
+        self._vpend = None
+        return self.finish()
+
     def rebuild_views(self, h):
         """D1 (a) at bind (an APC resume at h / a user switch): every attached view rebuilt for entries [0, h / r) from rel7's state
         (KVCache from the pool, BlockKeyCache from the key slabs; KeyCache, the natural-order test view, by its load); each in fixed-
         shape pieces, eager (outside P's chunk traces), its programs warmed before rel7's capture (warm_rebuild)."""
-        from models.demos.blackhole.deepseek_v41_flash.tt.p_views import rebuild_batch_on
+        from models.demos.blackhole.deepseek_v41_flash.tt.p_views import ViewContent, rebuild_batch_on, view_prefix_mode
 
+        mode = view_prefix_mode()
+        # (PONE_STORE_VIEW_PREFIX: each view's kept prefix (positions); its content is void until its rebuild is done)
+        m = {}
+        for v in self._prefix_views():
+            c = getattr(v, "content", None)
+            v.content = None
+            k = 0 if c is None else c.prefix(self._vkeys, h, self._vsrc, mode)
+            m[id(v)] = k // v.prefix_unit() * v.prefix_unit() if k else 0
         t0 = time.perf_counter()
         if self.kv_cache is not None:
-            if rebuild_batch_on():  # (PONE_STORE_REBUILD_BATCH: every source packed into shared pieces)
-                self.stats["rebuild_kv_pieces"] = self.kv_cache.rebuild_all(h)
+            s = m.get(id(self.kv_cache), 0)
+            kw = {"start": s} if s else {}  # (a full rebuild calls the views as before)
+            self.stats["rebuild_kv_from"] = s
+            if s >= h:
+                pass
+            elif rebuild_batch_on():  # (PONE_STORE_REBUILD_BATCH: every source packed into shared pieces)
+                self.stats["rebuild_kv_pieces"] = self.kv_cache.rebuild_all(h, **kw)
             else:
                 for L in sorted(self.kv_cache.buf):
-                    self.kv_cache.rebuild(L, h)
+                    self.kv_cache.rebuild(L, h, **kw)
         t1 = time.perf_counter()
         if self.key_block is not None:
-            if rebuild_batch_on():  # (the owners of a ratio together, pieces sized to what is left)
-                self.stats["rebuild_key_pieces"] = self.key_block.rebuild_all(h)
+            s = m.get(id(self.key_block), 0)
+            kw = {"start": s} if s else {}
+            self.stats["rebuild_keys_from"] = s
+            if s >= h:
+                pass
+            elif rebuild_batch_on():  # (the owners of a ratio together, pieces sized to what is left)
+                self.stats["rebuild_key_pieces"] = self.key_block.rebuild_all(h, **kw)
             else:
                 for L in sorted(self.key_block.buf):
-                    self.key_block.rebuild(L, h)
+                    self.key_block.rebuild(L, h, **kw)
         t2 = time.perf_counter()
+        self.stats["rebuild_h"] = int(h)
+        if mode is not None and self._vkeys is not None:  # (rebuilt: the views hold this binding's pool rows of [0, h))
+            for v in self._prefix_views():
+                v.content = ViewContent(self._vkeys, h, self._bound().tag)
+                self._vcont.append(v.content)
         if self.key_cache is not None:
             for L in sorted(self.key_cache.buf):
                 self.key_cache.load(L)
@@ -714,6 +781,9 @@ class PagedPStore(Store):
     def _chunk_body(self, lo, hi, chunk_size):
         """Host, before the chunk runs: its id tables (one h2d each; the writes find them current)."""
         Store.chunk(self, lo, hi, chunk_size)
+        self._commit_views()  # (PONE_STORE_VIEW_PREFIX: the previous chunk ran; this one is committed at the next chunk / finish)
+        if self._vcont:
+            self._vpend = (int(lo), int(hi))
         S = int(chunk_size)
         assert S in self.sizes, f"chunk size {S} has no id tables (store built for {self.sizes})"
         kb_s = int(self.key_block.S) if len(self.key_blocks) > 1 else S
@@ -1305,6 +1375,8 @@ class PagedPStore(Store):
             self.stats["host_ms_carry"] += 1e3 * (time.perf_counter() - t)
 
     def finish(self):
+        self._commit_views()
+        self._vkeys, self._vsrc, self._vcont = None, None, []
         out = super().finish()
         self._pages = None
         for k in [k for k in out if k.startswith("host_ms_")]:

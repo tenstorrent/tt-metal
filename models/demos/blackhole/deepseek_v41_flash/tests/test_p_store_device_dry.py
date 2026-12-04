@@ -959,3 +959,33 @@ def test_production_bind_at_h_without_gathers_refused(dk, monkeypatch):
     for v in views:
         v.free()
     st.free()
+
+
+# ==================================================================================================== the rebuild timing test (coordinator 12-04)
+def test_p_store_rebuild_time_dry(dk, monkeypatch, tmp_path):
+    """test_p_store_rebuild_time (P not loaded) runs through on the fake device: every h, both kinds' rebuild_all (reps), the bind at h,
+    both op-timer passes (host; a sync around every op), its JSON; the wrapped ops are unwrapped afterwards"""
+    for k in list(os.environ):
+        if k.startswith(_ENV_PREFIXES):
+            monkeypatch.delenv(k)
+    env = dict(
+        PSTORE_MODE="device", PSTORE_OUT=str(tmp_path), PSTORE_RB_HS="2048,4096", PSTORE_CHUNK="1024", PSTORE_REPS="3"
+    )
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    mod = _load(monkeypatch, "rbtime")
+    ccl = sys.modules[_PTT + ".ccl"]
+    monkeypatch.setattr(ccl, "configure", lambda: None, raising=False)
+    monkeypatch.setattr(ccl, "setup", lambda md: None, raising=False)
+    mod.test_p_store_rebuild_time(dk.md, {}, monkeypatch)
+    assert dk.typecast.__name__ != "call" and dk.reshape.__name__ != "call"  # (the op timers' wrappers are gone)
+    with open(os.path.join(str(tmp_path), f"pstore_rbtime_{mod.R_}x{mod.C_}_1024.json")) as f:
+        res = json.load(f)
+    assert sorted(res["by_h"]) == ["2048", "4096"], res["by_h"].keys()
+    for h, r in res["by_h"].items():
+        assert r["bind_ms"]["synced"] >= r["bind_ms"]["host"] and r["bind_stats"]["rebuild_h"] == int(h), r
+        for kind in ("kv", "keys"):
+            x = r[kind]
+            assert x["pieces"] >= 1 and x["synced"] >= x["host"] >= 0 and len(x["reps"]) == 3, x
+            assert "gather_raw" in x["ops_host_ms"] and sorted(x["ops_host_ms"]) == sorted(x["ops_sync_each_ms"]), x
+        assert "ag_sp_kv" in r["kv"]["ops_host_ms"] and "copy_multi" in r["keys"]["ops_host_ms"], r

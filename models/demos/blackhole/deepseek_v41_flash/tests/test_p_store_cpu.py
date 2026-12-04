@@ -3040,3 +3040,227 @@ def test_view_appends_trace_safe(fk, monkeypatch, arm):
         kb.append(2, tiles, 2 * S // 2, S // 2)
     st.finish()
     store_api.install(None)
+
+
+# ==================================================================================================== PONE_STORE_VIEW_PREFIX (wire 12-03)
+def _tok_rows(keys, L, lo, hi, S, r, w, salt=0):
+    """a chunk's rows as a function of its TOKENS (equal tokens, the same computation -> equal rows; ``salt``: another computation of
+    the same tokens, e.g. another chunk grid: other bytes). Entry e from the tokens [e r, e r + r); rows past the groups zero.
+    """
+    x = torch.zeros(S // r, w)
+    nv = hi // r - lo // r
+    e = torch.arange(lo // r, lo // r + nv)
+    t = sum(keys[e * r + j] * (j + 1) for j in range(r))
+    x[:nv] = ((t[:, None] * 31 + L * 7 + salt * 13 + torch.arange(w)[None, :]) % 61 - 30).float() / 4
+    return x
+
+
+def _vp_store(fk, monkeypatch, batch, grids=(1024,)):
+    """a store with both Phase B read views (KVCache, a BlockKeyCache a grid), gathers set, every rebuild program warmed"""
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_store as PS
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_views as PV
+
+    monkeypatch.setenv("DS41_STORE", "paged")
+    monkeypatch.setenv("PONE_STORE_KEYS", "bf16")
+    monkeypatch.setenv("PONE_STORE_IDS_DATA", "1")
+    monkeypatch.setenv("PONE_STORE_REBUILD_BATCH", batch)
+    all_gather = _fake_views(fk, monkeypatch)
+    monkeypatch.setattr(PS, "copy_runs", _fake_copy_runs(fk))
+    monkeypatch.setattr(PS, "copy_multi", _fake_copy_multi(fk))
+    monkeypatch.setattr(PV.KVCache, "PIECE", 512)
+    d = _dmodel(fk, 2, True, max_ctx=16384, head_pos=1024)
+    st = PS.PagedPStore(d, chunk_sizes=tuple(sorted(set(grids) | {1024})))
+    kvc = PV.KVCache(st)
+    kvc.set_broadcast(_fake_bcast_sp(fk))
+    kvc.warm()
+    kvc.warm_rebuild()
+    kvc.warm_rebuild_all()
+    st.attach_kv_cache(kvc)
+    kbs = {}
+    for S_g in grids:
+        kb = PV.BlockKeyCache(st, S_g, 16384, sizes=(S_g,))
+        kb.set_gathers(lambda t: all_gather(t, 2, 1), _fake_bcast_sp(fk))
+        kb.warm()
+        kb.warm_rebuild()
+        kb.warm_rebuild_all()
+        st.attach_key_block(kb)
+        kbs[S_g] = kb
+    return st, kvc, kbs
+
+
+def _vp_request(fk, st, user, keys, h, end, S, tag, src, salt=0, size=None, finish=True):
+    """one request (or its part): bind at h with keys / src, chunks [h, end) with rows from its tokens, finish"""
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_store as PS
+    from models.demos.deepseek_v41_flash_d_p.tt import store_api
+
+    store_api.install(st)
+    st.bind(user, None, h, int(keys.shape[0]), tag=tag, size=size, keys=keys, src=src)
+    for lo in range(h, end, S):
+        hi = min(lo + S, end)
+        st.chunk(lo, hi, S)
+        for L in (2, 8, 14, 20):
+            r = PS.SRC_RATIO[L]
+            for kind, w in (("latents", 8), ("keys", 128)):
+                t = _rep(
+                    fk, _tok_rows(keys, L, lo, hi, S, r, w, salt), [1, 1, S // r, 512 if kind == "latents" else 128]
+                )
+                store_api.publish((kind, L), t, lo, hi)
+                fk.deallocate(t)
+    out = st.finish() if finish else None
+    store_api.install(None)
+    return out
+
+
+def _vp_views(st, kvc, kb, h):
+    """the views' rows of positions < h: KV entries, and the block cache's rows of each SP row's entries"""
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_store as PS
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_views as PV
+
+    out = {}
+    for L in (2, 8, 14, 20):
+        r = PS.SRC_RATIO[L]
+        for k in kvc.view(L).d:
+            out[("kv", L, k)] = kvc.view(L).d[k].reshape(-1, 8)[: h // r].clone()
+        q, row = PV.block_rows(torch.arange(h // r), kb.S, ROWS, r)
+        for k in kb.view(L).d:
+            out[("kb", L, k)] = kb.view(L).d[k].reshape(-1, 128)[row[q == k[0]]].clone()
+    return out
+
+
+def _vp_full_rebuild(fk, monkeypatch, st, kvc, kb, user, keys, h, S, size=None):
+    """the reference: the same binding with the prefix flag off (a full rebuild of [0, h)) -> the views' rows < h"""
+    monkeypatch.setenv("PONE_STORE_VIEW_PREFIX", "0")
+    for v in (kvc, kb):
+        for L in v.buf:
+            for k in v.view(L).d:
+                v.view(L).d[k].fill_(SENT)
+    st.bind(user, None, h, int(keys.shape[0]), size=size)
+    st.finish()
+    return _vp_views(st, kvc, kb, h)
+
+
+def _vp_differ(a, b):
+    return sorted(k for k in a if not torch.equal(a[k], b[k]))
+
+
+def _keys(n, seed, prefix=None, p=0):
+    k = torch.randint(5, 30000, (n,), generator=torch.Generator().manual_seed(seed), dtype=torch.int64)
+    if prefix is not None:
+        k[:p] = prefix[:p]
+    return k
+
+
+@pytest.mark.parametrize("batch", ["0", "1"])
+def test_view_prefix_unpark_rebuilds_nothing(fk, monkeypatch, batch):
+    """PONE_STORE_VIEW_PREFIX=1: a request parked at c (finish mid-prompt) and resumed at c with its own rid as src and the same keys
+    rebuilds nothing (no gather, stats from == c), and its views then equal a cold run's"""
+    monkeypatch.setenv("PONE_STORE_VIEW_PREFIX", "1")
+    S, n, c = 1024, 6 * 1024 + 512, 4 * 1024
+    st, kvc, kbs = _vp_store(fk, monkeypatch, batch)
+    kb = kbs[1024]
+    K = _keys(n, 1)
+    _vp_request(fk, st, 5, K, 0, c, S, "x", "x")
+    assert kvc.content.end == kb.content.end == c and kvc.content.rid == "x"
+    fk.calls.clear()
+    stats = _vp_request(fk, st, 5, K, c, n, S, "x", "x")
+    assert not [x for x in fk.calls if x[0].startswith("gather_raw")], [
+        x for x in fk.calls if x[0].startswith("gather")
+    ]
+    assert stats["rebuild_kv_from"] == stats["rebuild_keys_from"] == c == stats["rebuild_h"], stats
+    got = _vp_views(st, kvc, kb, n)
+    st2, kvc2, kbs2 = _vp_store(fk, monkeypatch, batch)
+    _vp_request(fk, st2, 5, K, 0, n, S, "y", "y")
+    assert not _vp_differ(got, _vp_views(st2, kvc2, kbs2[1024], n))
+
+
+@pytest.mark.parametrize("batch", ["0", "1"])
+@pytest.mark.parametrize("h", [4 * 1024, 5 * 1024 + 512])
+def test_view_prefix_hit_from_the_views_request(fk, monkeypatch, batch, h):
+    """an APC-hit resume at h whose prefix bytes are the views' request's (src == its rid), new suffix tokens: only [m, h) rebuilt (m = h
+    floored to each view's unit: 512 for KV, 2048 for the 1024-grid block cache); the views == a full rebuild's"""
+    monkeypatch.setenv("PONE_STORE_VIEW_PREFIX", "1")
+    S, n = 1024, 7 * 1024
+    st, kvc, kbs = _vp_store(fk, monkeypatch, batch)
+    kb = kbs[1024]
+    Kx = _keys(n, 1)
+    _vp_request(fk, st, 5, Kx, 0, n, S, "x", "x")
+    Kb = _keys(n + 1024, 2, Kx, h)
+    stats = _vp_request(fk, st, 5, Kb, h, h, S, "b", "x")
+    assert stats["rebuild_kv_from"] == h // 512 * 512 and stats["rebuild_keys_from"] == h // 2048 * 2048, stats
+    assert kvc.content.rid == kb.content.rid == "b" and kvc.content.end == h
+    got = _vp_views(st, kvc, kb, h)
+    assert not _vp_differ(got, _vp_full_rebuild(fk, monkeypatch, st, kvc, kb, 5, Kb, h, S))
+
+
+@pytest.mark.parametrize("salt", [0, 1])
+def test_view_prefix_other_lineage(fk, monkeypatch, salt):
+    """the views hold request x (user 5); a resume of user 6 at h whose bytes came from request y (the same tokens as x up to p, computed
+    apart; salt 1: other bytes for the same tokens, as another chunk grid / other resume boundaries give): src != x -> m = 0, a full
+    rebuild, == the reference whatever y's bytes (a keys-only match would keep x's rows of [0, p) and differ under salt 1: not offered)
+    """
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_views as PV
+
+    S, n, p, h = 1024, 7 * 1024, 3 * 1024 + 256, 5 * 1024
+    st, kvc, kbs = _vp_store(fk, monkeypatch, "1")
+    kb = kbs[1024]
+    Ky = _keys(n, 3)
+    Kx = _keys(n, 1, Ky, p)
+    monkeypatch.setenv("PONE_STORE_VIEW_PREFIX", "1")
+    _vp_request(fk, st, 6, Ky, 0, n, S, "y", "y", salt=salt)  # (user 6's pool rows: y's)
+    _vp_request(fk, st, 5, Kx, 0, n, S, "x", "x")  # (the views now hold x)
+    Kb = _keys(n, 4, Ky, h)
+    stats = _vp_request(fk, st, 6, Kb, h, h, S, "b", "y")
+    assert stats["rebuild_kv_from"] == 0 and stats["rebuild_keys_from"] == 0, stats
+    got = _vp_views(st, kvc, kb, h)
+    assert not _vp_differ(got, _vp_full_rebuild(fk, monkeypatch, st, kvc, kb, 6, Kb, h, S)), salt
+    monkeypatch.setenv("PONE_STORE_VIEW_PREFIX", "keys")
+    with pytest.raises(AssertionError, match="0 [|] 1"):
+        PV.view_prefix_mode()
+
+
+def test_view_prefix_descriptor_follows_chunks_not_writes(fk, monkeypatch):
+    """the content advances in the store's chunk() (it runs before a trace replay too; the writes do not), committed at the next chunk()
+    or finish(); abort() drops the last chunk (it may not have run); a fresh bind resets it; with the flag off nothing is tracked; a
+    failed rebuild at bind leaves no content; the per-size caches keep their own"""
+    from models.demos.deepseek_v41_flash_d_p.tt import store_api
+
+    monkeypatch.setenv("PONE_STORE_VIEW_PREFIX", "1")
+    S = 1024
+    st, kvc, kbs = _vp_store(fk, monkeypatch, "1", grids=(1024, 5120))
+    kb1, kb5 = kbs[1024], kbs[5120]
+    K = _keys(6 * S, 1)
+    store_api.install(st)
+    st.bind(5, None, 0, 6 * S, tag="x", size=1024, keys=K, src="x")
+    assert kvc.content.end == 0 and kb1.content.rid == "x" and kb5.content is None
+    st.chunk(0, S, S)
+    assert kvc.content.end == 0  # (pending until the next chunk / finish)
+    st.chunk(S, 2 * S, S)
+    assert kvc.content.end == S
+    st.finish()
+    assert kvc.content.end == kb1.content.end == 2 * S and kb5.content is None
+    st.bind(5, None, 2 * S, 6 * S, tag="x", size=1024, keys=K, src="x")
+    st.chunk(2 * S, 3 * S, S)
+    st.chunk(3 * S, 4 * S, S)
+    st.abort()
+    assert kvc.content.end == kb1.content.end == 3 * S
+    st.bind(5, None, 0, 6 * S, tag="z", size=1024, keys=K, src="z")  # (fresh: the views are z's from 0)
+    assert kvc.content.end == 0 and kvc.content.rid == "z"
+    st.finish()
+    monkeypatch.setenv("PONE_STORE_VIEW_PREFIX", "0")
+    st.bind(5, None, 0, 6 * S, tag="q", size=1024, keys=K, src="q")
+    st.chunk(0, S, S)
+    st.finish()
+    assert kvc.content is None and kb1.content is None
+    monkeypatch.setenv("PONE_STORE_VIEW_PREFIX", "1")
+    st.bind(5, None, 0, 6 * S, tag="w", size=1024, keys=K, src="w")  # (the views hold w's [0, 2S))
+    st.chunk(0, S, S)
+    st.chunk(S, 2 * S, S)
+    st.finish()
+    assert kvc.content.end == kb1.content.end == 2 * S
+    monkeypatch.setattr(kb1, "rebuild_all", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom")))
+    with pytest.raises(
+        RuntimeError, match="boom"
+    ):  # (w resumed at 4S: KV rebuilt [2S, 4S), then the keys' rebuild fails)
+        st.bind(5, None, 4 * S, 6 * S, tag="w", size=1024, keys=K, src="w")
+    assert st.binding is None and kvc.content is None and kb1.content is None
+    store_api.install(None)

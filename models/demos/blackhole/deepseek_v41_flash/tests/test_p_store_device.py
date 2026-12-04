@@ -180,7 +180,7 @@ def _dev(t, r, c):
 class _D:
     """rel7's side, standalone: the paged pool + the key owners' decode key slabs (production layout)"""
 
-    def __init__(self, md, maxseq=None, layers=None, head_pos=None, pages=None):
+    def __init__(self, md, maxseq=None, layers=None, head_pos=None, pages=None, alloc_only=False):
         maxseq, layers = maxseq or MAXSEQ, list(layers or LAYERS)
         head_pos = head_pos or HEAD_POS
         from models.demos.blackhole.deepseek_v41_flash.tt.paged_ops import PagedKVPool
@@ -207,6 +207,20 @@ class _D:
             n_alloc = -(-n_alloc // (32 * C_)) * (32 * C_)
             nl = n_alloc // C_
             n_head = min(n_alloc, -(-(head_pos // ratio + 32) // 32) * 32)
+            if (
+                alloc_only
+            ):  # (timing only: the slabs' bytes are junk; per chip [B / R, 1, nl, 128] / [B / R, 1, n_head, 128])
+                bpr = B // R_
+                kc = ttnn.allocate_tensor_on_device(
+                    ttnn.Shape([bpr, 1, nl, 128]), ttnn.bfloat8_b, ttnn.TILE_LAYOUT, md, ttnn.DRAM_MEMORY_CONFIG
+                )
+                kh = ttnn.allocate_tensor_on_device(
+                    ttnn.Shape([bpr, 1, n_head, 128]), ttnn.bfloat8_b, ttnn.TILE_LAYOUT, md, ttnn.DRAM_MEMORY_CONFIG
+                )
+                self.index_owner[L] = type(
+                    "Owner", (), dict(ratio=ratio, cs=True, n_head=n_head, k_cache=kc, k_head=kh)
+                )()
+                continue
             kc = ttnn.from_torch(
                 torch.zeros(B, C_, nl, 128),
                 device=md,
@@ -1703,4 +1717,140 @@ def test_p_store_time(mesh_device, device_params, monkeypatch):
     json.dump(res, open(os.path.join(OUT, f"pstore_time_u{TUSER}.json"), "w"), indent=1, default=str)
     res_s = json.dumps({k: v["median"] for k, v in meds.items()})
     logger.info(f"PSTORE_TIME_RESULT {res_s} chunks {res['passes']['store#0']['chunks']}")
+    store.free()
+
+
+# ==================================================================================================== the rebuild at large h (coordinator 12-04)
+RB_HS = [int(x) for x in os.environ.get("PSTORE_RB_HS", "65536,262144,524288").split(",")]
+
+
+def _op_timers(monkeypatch, store, views, sync):
+    """wrap every op a rebuild issues: per name [calls, host enqueue ms, ms from enqueue end to device idle (sync_each)]"""
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_store as PS
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_views as PV
+
+    acc, mode = {}, {"sync_each": False}
+
+    def wrap(name, fn):
+        def call(*a, **k):
+            if mode["sync_each"]:
+                sync()
+            t0 = time.perf_counter()
+            out = fn(*a, **k)
+            t1 = time.perf_counter()
+            if mode["sync_each"]:
+                sync()
+            t2 = time.perf_counter()
+            e = acc.setdefault(name, [0, 0.0, 0.0])
+            e[0] += 1
+            e[1] += 1e3 * (t1 - t0)
+            e[2] += 1e3 * (t2 - t1) if mode["sync_each"] else 0.0
+            return out
+
+        return call
+
+    monkeypatch.setattr(PV, "gather_raw", wrap("gather_raw", PV.gather_raw))
+    monkeypatch.setattr(PS, "copy_runs", wrap("copy_runs", PS.copy_runs))
+    monkeypatch.setattr(PS, "copy_multi", wrap("copy_multi", PS.copy_multi))
+    monkeypatch.setattr(store, "_upload", wrap("h2d_upload", store._upload))
+    monkeypatch.setattr(store, "_free", wrap("free", store._free))
+    for nm in ("allocate_tensor_on_device", "typecast", "to_layout", "reshape", "embedding"):
+        monkeypatch.setattr(ttnn, nm, wrap(nm, getattr(ttnn, nm)))
+    kv, kb = views
+    monkeypatch.setattr(kv, "_bcast", wrap("ag_sp_kv", kv._bcast))
+    monkeypatch.setattr(kb, "_g_tp", wrap("ag_tp_keys", kb._g_tp))
+    monkeypatch.setattr(kb, "_g_sp", wrap("ag_sp_keys", kb._g_sp))
+    return acc, mode
+
+
+@pytest.mark.parametrize(
+    "mesh_device, device_params",
+    [pytest.param((R_, C_), _params(), id=f"rbtime-{R_}x{C_}")],
+    indirect=["mesh_device", "device_params"],
+)
+@pytest.mark.timeout(7200)
+def test_p_store_rebuild_time(mesh_device, device_params, monkeypatch):
+    """coordinator 12-04 (wire pb8: ~0.68 ms per 1k tokens of h): the rebuild at bind (an APC resume at h, PONE_STORE_REBUILD_BATCH=1) at
+    large h, P NOT loaded: rel7's pool + key slabs at max_seq max(h) + CHUNK (junk bytes: timing only), the views (KVCache, BlockKeyCache
+    of grid CHUNK) with P's CCL gathers. Per h: the bind at h (host / synced), each kind's rebuild_all host enqueue vs synced (reps), the
+    host time per op inside one pass, and one pass with a sync around every op (each op's device time after its enqueue).
+    """
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_store as PS
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_views as PV
+    from models.demos.deepseek_v41_flash_d_p.tt import ccl as pccl
+    from models.demos.deepseek_v41_flash_d_p.tt.common import SP_AXIS, TP_AXIS
+
+    monkeypatch.setenv("PONE_STORE_REBUILD_BATCH", "1")
+    pccl.configure()
+    pccl.setup(mesh_device)
+    maxseq = max(RB_HS) + CHUNK
+    t0 = time.time()
+    d = _D(mesh_device, maxseq=maxseq, layers=[2, 8, 14, 20], alloc_only=True)
+    store = PS.PagedPStore(d, chunk_sizes=(CHUNK,))
+    store.warm()
+    kv = PV.KVCache(store)
+    kv.set_broadcast(lambda t: pccl.all_gather(t, 2, SP_AXIS))
+    kv.warm()
+    kv.warm_rebuild_all()
+    kb = PV.BlockKeyCache(store, CHUNK, maxseq)
+    kb.set_gathers(lambda t: pccl.all_gather(t, 2, TP_AXIS), lambda t: pccl.all_gather(t, 2, SP_AXIS))
+    kb.warm()
+    kb.warm_rebuild_all()
+    store.attach_kv_cache(kv)
+    store.attach_key_block(kb)
+
+    def sync():
+        ttnn.synchronize_device(mesh_device)
+
+    sync()
+    res = dict(chunk=CHUNK, maxseq=maxseq, hs=RB_HS, user=USER, setup_s=round(time.time() - t0, 1), by_h={})
+    reps = max(3, int(os.environ.get("PSTORE_REPS", "3")))
+    for h in RB_HS:
+        r = res["by_h"][str(h)] = {}
+        store.bind(USER, None, 0, h + CHUNK)  # (the user's pages to h + CHUNK, scattered among the row's others)
+        store.finish()
+        sync()
+        tb = time.perf_counter()
+        store.bind(USER, None, h, h + CHUNK)  # (the server's path: rebuild_views at bind)
+        tbh = time.perf_counter()
+        sync()
+        r["bind_ms"] = dict(host=round(1e3 * (tbh - tb), 2), synced=round(1e3 * (time.perf_counter() - tb), 2))
+        for kind, fn in (("kv", lambda: kv.rebuild_all(h)), ("keys", lambda: kb.rebuild_all(h))):
+            xs = []
+            for _ in range(reps):
+                sync()
+                t = time.perf_counter()
+                pieces = fn()
+                th = time.perf_counter()
+                sync()
+                xs.append((1e3 * (th - t), 1e3 * (time.perf_counter() - t)))
+            hs_, ss_ = sorted(x[0] for x in xs), sorted(x[1] for x in xs)
+            r[kind] = dict(
+                pieces=pieces,
+                host=round(hs_[len(hs_) // 2], 2),
+                synced=round(ss_[len(ss_) // 2], 2),
+                host_ms_per_1k=round(hs_[len(hs_) // 2] / (h / 1024), 4),
+                synced_ms_per_1k=round(ss_[len(ss_) // 2] / (h / 1024), 4),
+                reps=[(round(a, 2), round(b, 2)) for a, b in xs],
+            )
+            with monkeypatch.context() as mp:
+                acc, mode = _op_timers(mp, store, (kv, kb), sync)
+                sync()
+                fn()  # (one pass: host time per op)
+                sync()
+                r[kind]["ops_host_ms"] = {k: [v[0], round(v[1], 2)] for k, v in sorted(acc.items())}
+                acc.clear()
+                mode["sync_each"] = True
+                fn()  # (one pass, a sync around every op: [calls, enqueue ms, device ms after the enqueue])
+                sync()
+                r[kind]["ops_sync_each_ms"] = {
+                    k: [v[0], round(v[1], 2), round(v[2], 2)] for k, v in sorted(acc.items())
+                }
+        sf = store.finish()
+        r["bind_stats"] = {k: v for k, v in sf.items() if "rebuild" in k}
+        logger.info(f"PSTORE_RB h={h}: {json.dumps(r, default=str)}")
+    json.dump(res, open(os.path.join(OUT, f"pstore_rbtime_{R_}x{C_}_{CHUNK}.json"), "w"), indent=1, default=str)
+    logger.info(f"PSTORE_RESULT rbtime: {json.dumps(res, default=str)}")
+    kv.free()
+    kb.free()
     store.free()
