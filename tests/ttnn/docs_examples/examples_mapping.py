@@ -402,6 +402,7 @@ FUNCTION_TO_EXAMPLES_MAPPING_DICT = {
     "ttnn.untilize": data_movement.test_untilize,
     "ttnn.untilize_with_unpadding": data_movement.test_untilize_with_unpadding,
     "ttnn.stack": data_movement.test_stack,
+    "ttnn.split": data_movement.test_split,
     "ttnn.indexed_fill": data_movement.test_indexed_fill,
     "ttnn.gather": data_movement.test_gather,
     "ttnn.reshard": data_movement.test_reshard,
