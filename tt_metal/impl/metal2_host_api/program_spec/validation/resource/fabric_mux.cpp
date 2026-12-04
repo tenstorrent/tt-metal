@@ -57,7 +57,7 @@ void ValidateFabricMuxTerminationMaster(
 }  // namespace
 
 void ValidateFabricMuxSpec(const experimental::FabricMuxSpec& mux) {
-    TT_FATAL(mux.num_buffers_per_channel > 0, "FabricMuxSpec '{}' has 0 buffers per channel", mux.unique_id);
+    TT_FATAL(mux.num_buffers_per_client > 0, "FabricMuxSpec '{}' has 0 buffers per client", mux.unique_id);
 }
 
 void ValidateFabricMuxBindings(const KernelSpec& kernel, tt::ARCH arch) {

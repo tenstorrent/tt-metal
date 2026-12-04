@@ -336,15 +336,15 @@ void write_kernel_bindings_generated_header(const string& out_dir, const JitBuil
     struct FabricMuxEntry {
         string name;
         uint32_t rta_word;
-        uint32_t num_buffers_per_channel;
+        uint32_t num_buffers_per_client;
     };
     vector<FabricMuxEntry> fabric_mux_v1_entries;
     vector<FabricMuxEntry> fabric_mux_v2_entries;
     settings.process_fabric_mux_binding_handles(
         [&fabric_mux_v1_entries, &fabric_mux_v2_entries](
-            const string& name, uint32_t version, uint32_t rta_word, uint32_t num_buffers_per_channel) {
+            const string& name, uint32_t version, uint32_t rta_word, uint32_t num_buffers_per_client) {
             (version == 1 ? fabric_mux_v1_entries : fabric_mux_v2_entries)
-                .push_back({name, rta_word, num_buffers_per_channel});
+                .push_back({name, rta_word, num_buffers_per_client});
         });
 
     // PrefetcherPipe bindings: sorted by name for a deterministic header (Kernel::compute_hash
@@ -589,7 +589,7 @@ void write_kernel_bindings_generated_header(const string& out_dir, const JitBuil
             content << "namespace " << version << " {\n";
             for (const auto& entry : entries) {
                 content << "constexpr " << token_type << " " << entry.name << "{" << entry.rta_word << "u, "
-                        << entry.num_buffers_per_channel << "u};\n";
+                        << entry.num_buffers_per_client << "u};\n";
             }
             emit_programmatic_binding_token_getter(content, entries, token_type);
             content << "}  // namespace " << version << "\n";

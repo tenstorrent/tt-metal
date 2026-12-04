@@ -10,14 +10,14 @@
 // The user never constructs these types. The generated token is in fabric_mux::v1 or fabric_mux::v2, after the version
 // of the bound FabricMuxSpec, and takes the place of the mux client's runtime args:
 //   constexpr auto token = fabric_mux::v1::to_receiver;
-//   auto mux = tt::tt_fabric::build_connection_to_program_local_fabric_mux<token.num_buffers_per_channel()>(token);
+//   auto mux = tt::tt_fabric::build_connection_to_program_local_fabric_mux<token.num_buffers_per_client()>(token);
 //   tt::tt_fabric::fabric_client_connect(mux);
 //   ...
 //   tt::tt_fabric::fabric_client_disconnect(mux);
 //   tt::tt_fabric::fabric_endpoint_terminate(token);
 //
 //   constexpr auto token = fabric_mux::v2::to_receiver;
-//   auto mux = tt::tt_fabric::FabricMuxV2Sender<false, token.num_buffers_per_channel()>::build_from_binding(token);
+//   auto mux = tt::tt_fabric::FabricMuxV2Sender<false, token.num_buffers_per_client()>::build_from_binding(token);
 //   mux.open();
 //   ...
 //   mux.close();
@@ -27,33 +27,33 @@
 // The binding of a client kernel to a V1 fabric mux.
 class FabricMuxV1BindingToken {
 public:
-    explicit constexpr FabricMuxV1BindingToken(uint32_t rta_word, uint8_t num_buffers_per_channel) noexcept :
-        rta_word_(rta_word), num_buffers_per_channel_(num_buffers_per_channel) {}
+    explicit constexpr FabricMuxV1BindingToken(uint32_t rta_word, uint8_t num_buffers_per_client) noexcept :
+        rta_word_(rta_word), num_buffers_per_client_(num_buffers_per_client) {}
 
     // The index of the binding's first word in the kernel's runtime args.
     constexpr uint32_t rta_word() const noexcept { return rta_word_; }
 
-    // The FabricMuxSpec's num_buffers_per_channel.
-    constexpr uint8_t num_buffers_per_channel() const noexcept { return num_buffers_per_channel_; }
+    // The FabricMuxSpec's num_buffers_per_client.
+    constexpr uint8_t num_buffers_per_client() const noexcept { return num_buffers_per_client_; }
 
 private:
     uint32_t rta_word_;
-    uint8_t num_buffers_per_channel_;
+    uint8_t num_buffers_per_client_;
 };
 
 // The binding of a client kernel to a V2 fabric mux.
 class FabricMuxV2BindingToken {
 public:
-    explicit constexpr FabricMuxV2BindingToken(uint32_t rta_word, uint8_t num_buffers_per_channel) noexcept :
-        rta_word_(rta_word), num_buffers_per_channel_(num_buffers_per_channel) {}
+    explicit constexpr FabricMuxV2BindingToken(uint32_t rta_word, uint8_t num_buffers_per_client) noexcept :
+        rta_word_(rta_word), num_buffers_per_client_(num_buffers_per_client) {}
 
     // The index of the binding's first word in the kernel's runtime args.
     constexpr uint32_t rta_word() const noexcept { return rta_word_; }
 
-    // The FabricMuxSpec's num_buffers_per_channel.
-    constexpr uint8_t num_buffers_per_channel() const noexcept { return num_buffers_per_channel_; }
+    // The FabricMuxSpec's num_buffers_per_client.
+    constexpr uint8_t num_buffers_per_client() const noexcept { return num_buffers_per_client_; }
 
 private:
     uint32_t rta_word_;
-    uint8_t num_buffers_per_channel_;
+    uint8_t num_buffers_per_client_;
 };

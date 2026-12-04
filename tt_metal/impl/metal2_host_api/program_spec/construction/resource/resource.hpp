@@ -346,7 +346,7 @@ struct FabricMuxKernel {
 // One FabricMuxSpec resolved for the Program.
 struct ResolvedFabricMux {
     uint32_t version = 1;  // 1 or 2
-    uint32_t num_buffers_per_channel = 0;  // the FabricMuxSpec's num_buffers_per_channel
+    uint32_t num_buffers_per_client = 0;  // the FabricMuxSpec's num_buffers_per_client
     // The size of the mux's map, which the runtime reserves in program-local L1 on the mux node.
     uint32_t map_size_bytes = 0;
     // The kernels of the mux, in the order that the runtime adds them.

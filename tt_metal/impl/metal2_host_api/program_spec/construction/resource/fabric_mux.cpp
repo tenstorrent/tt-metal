@@ -135,7 +135,7 @@ ResolvedFabricMux ResolveV1Mux(
         mesh_device,
         num_clients,
         /*num_header_only_channels=*/0,
-        mux.num_buffers_per_channel,
+        mux.num_buffers_per_client,
         /*num_buffers_header_only_channel=*/0,
         tt::tt_fabric::get_tt_fabric_channel_buffer_size_bytes(mesh_device),
         /*base_l1_address=*/0);
@@ -144,7 +144,7 @@ ResolvedFabricMux ResolveV1Mux(
         RegisterMuxRouterConnection(fabric_devices, mux, link_usage, program_impl);
     const uint32_t l1_base_semaphore_id = CreateNodeSemaphore(program_impl, mux.node);
 
-    ResolvedFabricMux resolved{.version = 1, .num_buffers_per_channel = mux.num_buffers_per_channel};
+    ResolvedFabricMux resolved{.version = 1, .num_buffers_per_client = mux.num_buffers_per_client};
     resolved.map_size_bytes = mux_config.place_in_caller_reserved_l1(l1_base_semaphore_id);
 
     FabricMuxKernel kernel{
@@ -221,7 +221,7 @@ ResolvedFabricMux ResolveV2Mux(
     tt::tt_fabric::FabricMuxV2Config mux_config(
         mesh_device,
         num_clients,
-        mux.num_buffers_per_channel,
+        mux.num_buffers_per_client,
         tt::tt_fabric::get_tt_fabric_channel_buffer_size_bytes(mesh_device),
         /*base_l1_address=*/0);
 
@@ -231,7 +231,7 @@ ResolvedFabricMux ResolveV2Mux(
     const uint32_t forwarder_ready_semaphore_id = CreateNodeSemaphore(program_impl, mux.node);
     const uint32_t manager_init_done_semaphore_id = CreateNodeSemaphore(program_impl, mux.node);
 
-    ResolvedFabricMux resolved{.version = 2, .num_buffers_per_channel = mux.num_buffers_per_channel};
+    ResolvedFabricMux resolved{.version = 2, .num_buffers_per_client = mux.num_buffers_per_client};
     resolved.map_size_bytes = mux_config.place_in_caller_reserved_l1(l1_base_semaphore_id);
     const tt::tt_fabric::detail::FabricMuxV2Kernels kernels = tt::tt_fabric::detail::describe_fabric_mux_v2_kernels(
         mux_config, forwarder_ready_semaphore_id, manager_init_done_semaphore_id, config.forwarder_noc);
@@ -314,7 +314,7 @@ FabricMuxBindingsForKernel ResolveFabricMuxBindingsForKernel(
             .version = resolved.version,
             .rta_word = rta_word,
             .num_words = resolved.client_words_per_node,
-            .num_buffers_per_channel = resolved.num_buffers_per_channel,
+            .num_buffers_per_client = resolved.num_buffers_per_client,
             .words_by_node = resolved.client_words.at(kernel.unique_id),
         });
         rta_word += resolved.client_words_per_node;

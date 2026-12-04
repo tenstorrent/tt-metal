@@ -316,11 +316,11 @@ public:
     //  - accessor_name: kernel-side identifier, used as the symbol name in the `fabric_mux::v<version>::` namespace
     //  - version: the version of the bound FabricMuxSpec, 1 or 2
     //  - rta_word: word index, within each node's RTA buffer, of the binding's first word
-    //  - num_buffers_per_channel: the bound FabricMuxSpec's num_buffers_per_channel
+    //  - num_buffers_per_client: the bound FabricMuxSpec's num_buffers_per_client
     virtual void process_fabric_mux_binding_handles(
         // NOLINTBEGIN(performance-unnecessary-value-param)
         std::function<void(
-            const std::string& accessor_name, uint32_t version, uint32_t rta_word, uint32_t num_buffers_per_channel)>)
+            const std::string& accessor_name, uint32_t version, uint32_t rta_word, uint32_t num_buffers_per_client)>)
         // NOLINTEND(performance-unnecessary-value-param)
         const {}
 

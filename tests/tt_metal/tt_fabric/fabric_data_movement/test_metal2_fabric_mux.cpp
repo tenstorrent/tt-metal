@@ -67,7 +67,7 @@ constexpr const char* kV1ClientSource = R"(
 
 void kernel_main() {
     constexpr auto token = fabric_mux::v1::to_receiver;
-    auto mux = tt::tt_fabric::build_connection_to_program_local_fabric_mux<token.num_buffers_per_channel()>(token);
+    auto mux = tt::tt_fabric::build_connection_to_program_local_fabric_mux<token.num_buffers_per_client()>(token);
     tt::tt_fabric::fabric_client_connect(mux);
     auto* hdr = reinterpret_cast<volatile tt_l1_ptr PACKET_HEADER_TYPE*>(PacketHeaderPool::allocate_header());
     const GlobalSemaphore::ToChip chip{.num_hops = 1};
@@ -93,7 +93,7 @@ constexpr const char* kV2ClientSource = R"(
 
 void kernel_main() {
     constexpr auto token = fabric_mux::v2::to_receiver;
-    auto mux = tt::tt_fabric::FabricMuxV2Sender<false, token.num_buffers_per_channel()>::build_from_binding(token);
+    auto mux = tt::tt_fabric::FabricMuxV2Sender<false, token.num_buffers_per_client()>::build_from_binding(token);
     mux.open();
     auto* hdr = reinterpret_cast<volatile tt_l1_ptr PACKET_HEADER_TYPE*>(PacketHeaderPool::allocate_header());
     const GlobalSemaphore::ToChip chip{.num_hops = 1};
@@ -273,7 +273,7 @@ TEST_F(Fabric1DFixture, Metal2V1MuxCarriesEveryClientToNeighbour) {
         .node = kMuxNode,
         .target = pair->direction,
         .link = 0,
-        .num_buffers_per_channel = kBuffersPerChannel,
+        .num_buffers_per_client = kBuffersPerChannel,
         .version_specific_config = FabricMuxSpecV1Config{
             .termination_master = {
                 .kernel = tt::tt_metal::KernelSpecName{"client"}, .node = kClientNodes.start_coord}}};
@@ -296,7 +296,7 @@ TEST_F(Fabric1DFixture, Metal2V1MuxWithTerminationMasterOnLastClientCarriesEvery
         .node = kMuxNode,
         .target = pair->direction,
         .link = 0,
-        .num_buffers_per_channel = kBuffersPerChannel,
+        .num_buffers_per_client = kBuffersPerChannel,
         .version_specific_config = FabricMuxSpecV1Config{
             .termination_master = {.kernel = tt::tt_metal::KernelSpecName{"client"}, .node = kClientNodes.end_coord}}};
     MeshWorkload clients(*pair->src_device, MakeClientsSpecForTest(kV1ClientSource, mux));
@@ -318,7 +318,7 @@ TEST_F(Fabric1DFixture, Metal2V2MuxCarriesEveryClientToNeighbour) {
         .node = kMuxNode,
         .target = pair->direction,
         .link = 0,
-        .num_buffers_per_channel = kBuffersPerChannel,
+        .num_buffers_per_client = kBuffersPerChannel,
         .version_specific_config = FabricMuxSpecV2Config{}};
     MeshWorkload clients(*pair->src_device, MakeClientsSpecForTest(kV2ClientSource, mux));
     clients.get_programs().begin()->second.set_program_run_args(MakeClientsRunArgsForTest(*pair, sem));

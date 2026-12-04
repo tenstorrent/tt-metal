@@ -849,8 +849,7 @@ void ProgramImpl::reserve_runtime_arg_buffers() {
             static_cast<size_t>(layout.vararg_section_offset) + schema->num_common_runtime_varargs;
 
         // Per-node RTAs: [ named | per-node tensor bindings | fabric connections | fabric muxes | varargs ], with the
-        // vararg count
-        // from the schema.
+        // vararg count from the schema.
         const size_t rta_vararg_offset = kernel->get_rta_layout().vararg_section_offset;
 
         // Reserve unique RTAs first so set_common_runtime_args can validate against

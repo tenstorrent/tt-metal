@@ -277,7 +277,7 @@ inline experimental::FabricMuxSpec MakeFabricMuxForTest(
         .node = NodeCoord{0, 0},
         .target = target,
         .link = 0,
-        .num_buffers_per_channel = 1,
+        .num_buffers_per_client = 1,
         .version_specific_config = std::move(config)};
 }
 

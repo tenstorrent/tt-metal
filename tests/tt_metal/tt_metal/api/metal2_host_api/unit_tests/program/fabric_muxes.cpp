@@ -267,9 +267,9 @@ TEST_F(ProgramSpecFabric1DTest, CPU_MuxChannelsFollowKernelOrderThenNodeOrder) {
 }
 
 TEST_F(ProgramSpecFabric1DTest, CPU_V1ClientArgsCarryBuffersPerChannelAndClientCount) {
-    // A V1 client's mux args carry the spec's buffers per channel and the number of clients of the mux.
+    // A V1 client's mux args carry the spec's buffers per client and the number of clients of the mux.
     experimental::FabricMuxSpec mux = MakeFabricMuxForTest(fixture_neighbour_direction());
-    mux.num_buffers_per_channel = 2;
+    mux.num_buffers_per_client = 2;
     distributed::MeshWorkload workload(fixture_device(), MakeSpecWithFabricMuxForTest(mux));
     workload.get_programs().begin()->second.set_program_run_args(ProgramRunArgs{});
     const std::vector<uint32_t> args = ClientRuntimeArgsForTest(workload, NodeCoord{1, 0});
@@ -279,10 +279,10 @@ TEST_F(ProgramSpecFabric1DTest, CPU_V1ClientArgsCarryBuffersPerChannelAndClientC
 }
 
 TEST_F(ProgramSpecFabric1DTest, CPU_V2ClientArgsCarryBuffersPerChannel) {
-    // A V2 client's mux args carry the spec's buffers per channel.
+    // A V2 client's mux args carry the spec's buffers per client.
     experimental::FabricMuxSpec mux =
         MakeFabricMuxForTest(fixture_neighbour_direction(), experimental::FabricMuxSpecV2Config{});
-    mux.num_buffers_per_channel = 2;
+    mux.num_buffers_per_client = 2;
     distributed::MeshWorkload workload(fixture_device(), MakeSpecWithFabricMuxForTest(mux));
     workload.get_programs().begin()->second.set_program_run_args(ProgramRunArgs{});
     EXPECT_EQ(ClientRuntimeArgsForTest(workload, NodeCoord{1, 0}).at(kFabricMuxNumBuffersPerChannelWordForTest), 2u);

@@ -256,7 +256,7 @@ struct FabricMuxBindingHandle {
     uint32_t version = 1;       // the version of the bound mux: 1 or 2
     uint32_t rta_word = 0;      // word index of the binding's first RTA word, on every node
     uint32_t num_words = 0;     // the number of the binding's RTA words, on every node
-    uint32_t num_buffers_per_channel = 0;  // the bound mux's num_buffers_per_channel
+    uint32_t num_buffers_per_client = 0;  // the bound mux's num_buffers_per_client
     // The words of each node of the kernel.
     std::unordered_map<CoreCoord, std::vector<uint32_t>> words_by_node;
 };
@@ -464,7 +464,7 @@ public:
     // of kernel_bindings_generated.h).
     void process_fabric_mux_binding_handles(
         std::function<void(
-            const std::string& accessor_name, uint32_t version, uint32_t rta_word, uint32_t num_buffers_per_channel)>)
+            const std::string& accessor_name, uint32_t version, uint32_t rta_word, uint32_t num_buffers_per_client)>)
         const override;
     const std::vector<FabricMuxBindingHandle>& fabric_mux_binding_handles() const {
         return fabric_mux_binding_handles_;
