@@ -78,10 +78,19 @@ FFTDeviceOperation::program_factory_t FFTDeviceOperation::select_program_factory
         // Phase 2e: N=4096 defaults to the radix-4 factory (1.53× faster than
         // the radix-2 path at N=4096, measured cryo-EM 2026-12-04).  Set
         // TT_FFT_USE_R2=1 to force the old radix-2 path for A/B comparisons.
-        // Other sizes (2048, 8192) always use the radix-2 factory — r4 is
-        // 4-tile batched and only targets NUM_TILES=4 (i.e. N=4096) today.
+        // Phase 2f-A canary: N=2048 opt-in to the r4+r2-cleanup path via
+        // TT_FFT_R4_N2048=1 for correctness validation.  Not yet default
+        // because the r4 path at NUM_TILES=2 runs SFPU at 50% utilization
+        // (half the tile is garbage); perf parity with r2 is not expected
+        // and is not the goal of this canary — the goal is to prove the
+        // HAS_R2_CLEANUP code path before applying it to the rfft kernel.
+        // N=8192 still unsupported (NUM_TILES=8 needs reader restructure).
         if (N == 4096u) {
             if (const char* env = std::getenv("TT_FFT_USE_R2"); !(env && env[0] == '1')) {
+                return SinglePassLargeR4Factory{};
+            }
+        } else if (N == 2048u) {
+            if (const char* env = std::getenv("TT_FFT_R4_N2048"); env && env[0] == '1') {
                 return SinglePassLargeR4Factory{};
             }
         }

@@ -77,9 +77,12 @@ constexpr bool HAS_R2_CLEANUP = (LOG2_N % 2u) != 0u;
 //                          = LOG2_N / 2 = 6 for N=4096
 // (compared to r2's 44 calls = 10 × 4 in-tile + 2 × 2 cross-tile).
 // => 7x reduction in compute-call orchestration overhead.
-static_assert(NUM_TILES == 4u, "spl_r4_compute first commit requires NUM_TILES=4 (N=4096)");
+// Phase 2f-A: NUM_TILES=2 (N=2048) and NUM_TILES=4 (N=4096) both supported.
+// NUM_TILES=8 (N=8192) still requires reader cross-tile r4 loop restructure.
+static_assert(
+    NUM_TILES == 2u || NUM_TILES == 4u,
+    "spl_r4_compute: supports NUM_TILES ∈ {2, 4} (N ∈ {2048, 4096}).");
 constexpr uint32_t BUTTERFLIES_PER_ROW = IN_TILE_R4_STAGES + CROSS_TILE_R4_STAGES;
-// R2 cleanup (LOG2_N odd): N/2 radix-2 butterflies.  Deferred to follow-up.
 
 enum : uint32_t { OP_ADD = 0, OP_SUB = 1, OP_MUL = 2 };
 

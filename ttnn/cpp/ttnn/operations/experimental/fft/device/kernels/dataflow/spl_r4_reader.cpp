@@ -57,8 +57,16 @@ constexpr uint32_t IN_TILE_R4_STAGES =
 constexpr uint32_t CROSS_TILE_R4_STAGES = (LOG2_N / 2u) - IN_TILE_R4_STAGES;
 constexpr uint32_t LOG2_NUM_TILES = LOG2_N - 10u;
 
-static_assert(N == 4096u, "spl_r4_reader first commit: N=4096 only");
-static_assert(NUM_TILES == 4u, "spl_r4_reader first commit: NUM_TILES=4 only");
+// Phase 2f-A: NUM_TILES ∈ {2, 4} supported (N ∈ {2048, 4096}).
+// NUM_TILES=8 (N=8192) still requires cross-tile r4 loop restructure.
+static_assert(
+    NUM_TILES == 2u || NUM_TILES == 4u,
+    "spl_r4_reader Phase 2f-A: supports NUM_TILES ∈ {2, 4} (N ∈ {2048, 4096}).");
+
+// HAS_R2_CLEANUP: true when log2(N) is odd (N=2048).  Triggers one r2
+// butterfly stage after the r4 stages, at stride N/2 across tile pairs.
+// Compute kernel mirrors this via its own HAS_R2_CLEANUP constexpr branch.
+constexpr bool HAS_R2_CLEANUP = (LOG2_N % 2u) != 0u;
 
 FORCE_INLINE uint32_t reverse10(uint32_t x) {
     uint32_t r = 0;
@@ -98,6 +106,10 @@ void kernel_main() {
     const auto wq_i_gen = TensorAccessor(tensor::w_quarter_i);
     const auto wn_r_gen = TensorAccessor(tensor::w_q_nj_r);
     const auto wn_i_gen = TensorAccessor(tensor::w_q_nj_i);
+    // r2 cleanup twiddle (only consumed when HAS_R2_CLEANUP).  For
+    // N=4096 the factory binds a dummy 1-tile zero tensor here.
+    const auto r2_tw_r_gen = TensorAccessor(tensor::r2_tw_r);
+    const auto r2_tw_i_gen = TensorAccessor(tensor::r2_tw_i);
 
     Noc noc;
     DataflowBuffer cb_state_r(dfb::state_r);
@@ -367,6 +379,55 @@ void kernel_main() {
             noc.async_write_barrier();
             cb_y_r.pop_front(4);
             cb_y_i.pop_front(4);
+        }
+
+        // ── 5. r2 cleanup butterflies (odd LOG2_N only; N=2048) ─────────
+        // Per pair (c, c + NUM_TILES/2): load one r2 twiddle tile into
+        // W_HALF, full-tile scatter both tiles into X0/X1, wait for 2
+        // Y_OUT slots, full-tile gather back to STATE.  Compute kernel's
+        // HAS_R2_CLEANUP branch consumes X0/X1/W_HALF and emits 2 Y_OUT.
+        if constexpr (HAS_R2_CLEANUP) {
+            const uint32_t num_pairs = NUM_TILES / 2u;
+            for (uint32_t c = 0; c < num_pairs; ++c) {
+                // Load r2 cleanup twiddle tile (page_id=c gives twiddles
+                // for pair c when the factory lays out N/2 twiddles as
+                // `num_pairs` contiguous tiles of 1024 each).
+                cb_wh_r.reserve_back(1); cb_wh_i.reserve_back(1);
+                noc.async_read(r2_tw_r_gen, cb_wh_r, kTileBytes, {.page_id = c}, {});
+                noc.async_read(r2_tw_i_gen, cb_wh_i, kTileBytes, {.page_id = c}, {});
+                noc.async_read_barrier();
+                cb_wh_r.push_back(1); cb_wh_i.push_back(1);
+
+                // Scatter: even tile c → X0, odd tile c + num_pairs → X1.
+                cb_x0_r.reserve_back(1); cb_x0_i.reserve_back(1);
+                cb_x1_r.reserve_back(1); cb_x1_i.reserve_back(1);
+                const uint32_t x0r_l1 = cb_x0_r.get_write_ptr();
+                const uint32_t x0i_l1 = cb_x0_i.get_write_ptr();
+                const uint32_t x1r_l1 = cb_x1_r.get_write_ptr();
+                const uint32_t x1i_l1 = cb_x1_i.get_write_ptr();
+                const uint32_t t_even = c;
+                const uint32_t t_odd  = c + num_pairs;
+                async_local_memcpy(noc, state_r_l1 + t_even * kTileBytes, x0r_l1, kTileBytes, my_noc_x, my_noc_y);
+                async_local_memcpy(noc, state_i_l1 + t_even * kTileBytes, x0i_l1, kTileBytes, my_noc_x, my_noc_y);
+                async_local_memcpy(noc, state_r_l1 + t_odd  * kTileBytes, x1r_l1, kTileBytes, my_noc_x, my_noc_y);
+                async_local_memcpy(noc, state_i_l1 + t_odd  * kTileBytes, x1i_l1, kTileBytes, my_noc_x, my_noc_y);
+                noc.async_write_barrier();
+                cb_x0_r.push_back(1); cb_x0_i.push_back(1);
+                cb_x1_r.push_back(1); cb_x1_i.push_back(1);
+
+                // Wait for 2 Y_OUT slots and gather back.
+                cb_y_r.wait_front(2);
+                cb_y_i.wait_front(2);
+                const uint32_t y_r_l1 = cb_y_r.get_read_ptr();
+                const uint32_t y_i_l1 = cb_y_i.get_read_ptr();
+                async_local_memcpy(noc, y_r_l1 + 0u * kTileBytes, state_r_l1 + t_even * kTileBytes, kTileBytes, my_noc_x, my_noc_y);
+                async_local_memcpy(noc, y_i_l1 + 0u * kTileBytes, state_i_l1 + t_even * kTileBytes, kTileBytes, my_noc_x, my_noc_y);
+                async_local_memcpy(noc, y_r_l1 + 1u * kTileBytes, state_r_l1 + t_odd  * kTileBytes, kTileBytes, my_noc_x, my_noc_y);
+                async_local_memcpy(noc, y_i_l1 + 1u * kTileBytes, state_i_l1 + t_odd  * kTileBytes, kTileBytes, my_noc_x, my_noc_y);
+                noc.async_write_barrier();
+                cb_y_r.pop_front(2);
+                cb_y_i.pop_front(2);
+            }
         }
 
         cb_state_r.push_back(1);

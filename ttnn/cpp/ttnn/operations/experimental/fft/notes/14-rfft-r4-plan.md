@@ -1,6 +1,74 @@
 # Phase 2f — r4 for the rfft row pass (plan)
 
-Status: **PLAN** — not yet implemented.
+Status: **Phase 2f-A IMPLEMENTED (scaffolded)** — compute + reader +
+factory + dispatch gate all wired; awaiting WH build + correctness
+validation.  Phases 2f-B through 2f-F still PLAN (blocked on CB budget
+decision — see appendix).
+
+## Phase 2f-A landed (2026-12-05 ~01:40 IST)
+
+Scope: extend the r4 kernels to handle **odd LOG2_N** (needed for the
+rfft inner N=2048).  Narrow canary: N=2048 complex FFT behind
+`TT_FFT_R4_N2048=1` so we can prove the HAS_R2_CLEANUP branch before
+applying it to the rfft kernel.
+
+Files touched:
+
+- `kernels/compute/spl_r4_compute.cpp` — removed N=4096 / NUM_TILES=4
+  static_asserts, added `if constexpr (HAS_R2_CLEANUP)` r2 butterfly
+  branch at end of per-row loop (reuses X0/X1 as even/odd, W_HALF as
+  r2 twiddle, Y_OUT slots 0,1 — zero new CBs).
+- `kernels/dataflow/spl_r4_reader.cpp` — removed N/NUM_TILES asserts,
+  added r2 cleanup scatter/gather after the r4 loops (loads r2 twiddle
+  from `tensor::r2_tw_r/i` into W_HALF CB, full-tile scatter of the
+  cross-tile pair into X0/X1, gathers 2 Y_OUT slots).
+- `device/spl_r4_program_spec.hpp` — `R2_TW_R_T` / `R2_TW_I_T` tensor
+  params already declared; no change needed.
+- `device/single_pass_large_r4_factory.cpp` — relaxed `N == 4096u` to
+  `N ∈ {2048, 4096}`; generates r2 cleanup twiddle for N=2048 (uses
+  `radix4_twiddles(N).r2_cleanup_r/i`, already computed) + binds dummy
+  zero tile for N=4096 so ProgramSpec shape is stable.
+- `device/fft_device_operation.cpp` — dispatch gate: N=2048 routes to
+  SinglePassLargeR4Factory iff `TT_FFT_R4_N2048=1`.
+
+Regression safety for N=4096:
+- Compute: `if constexpr (HAS_R2_CLEANUP)` evaluates false at
+  compile-time → cleanup loop body is dead code.  r4 butterfly logic
+  unchanged.
+- Reader: same HAS_R2_CLEANUP guard → cleanup block dead code.  Main
+  r4 loops unchanged.
+- Factory: binds dummy tensor for r2 cleanup slot → never read.
+- Dispatch: N=4096 still goes to r4 by default; N=2048 still goes to
+  r2 unless env var set.
+
+### Validation plan for Phase 2f-A
+
+On WH (not Mac):
+```bash
+./build_metal.sh --build-type Release --enable-ccache  # or incremental
+# Regression gate: existing N=4096 cryo-EM perf must still show ~86 ms
+pytest tests/ttnn/.../test_rfft2d_prototype.py::test_rfft2d_cryoem -v
+# Canary for new path:
+TT_FFT_R4_N2048=1 pytest tests/ttnn/.../test_fft.py -k "2048" -v
+```
+
+Expected:
+- N=4096: no change in behaviour, no perf regression.
+- N=2048 canary: correctness PASSES (rel_err < 2e-5 fp32).  Perf:
+  roughly on par with r2 at best — NUM_TILES=2 runs SFPU at 50% util.
+  Perf parity is NOT the goal; proving the r2-cleanup code path IS.
+
+Once 2f-A validates, the r2-cleanup pattern is ready to be applied to
+`spl_rfft_compute.cpp`'s PASS A (where 1024-pt rows with NUM_TILES=2
+inside the rfft kernel will benefit similarly from the r4 + cleanup
+combo).
+
+---
+
+## Phase 2f-B+ status: PLAN (blocked)
+
+Phases 2f-B through 2f-F below remain planning only — blocked on the
+CB budget decision documented in the appendix at the end of this file.
 
 ## Context
 

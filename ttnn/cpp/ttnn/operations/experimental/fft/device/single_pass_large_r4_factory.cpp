@@ -63,10 +63,13 @@ ttnn::device_operation::ProgramArtifacts SinglePassLargeR4Factory::create_progra
         B *= static_cast<uint32_t>(shape[d]);
     }
 
-    // Phase 2e v1 scope: N=4096 only (matches spl_r4_reader/compute static_asserts).
+    // Phase 2f-A scope: N ∈ {2048, 4096}.  N=2048 adds the r2 cleanup
+    // butterfly path (odd log2(N)); N=4096 stays on the pure-r4 path.
+    // N=8192 (NUM_TILES=8) still requires reader cross-tile r4 loop
+    // restructure — deferred.
     TT_FATAL(
-        is_pow2_r4(N) && N == 4096u,
-        "SinglePassLargeR4Factory: N={} must be 4096 in Phase 2e v1.",
+        is_pow2_r4(N) && (N == 2048u || N == 4096u),
+        "SinglePassLargeR4Factory: N={} must be 2048 or 4096 in Phase 2f-A.",
         N);
     TT_FATAL(is_pow2_r4(B) && B >= 1u, "SinglePassLargeR4Factory: B={} must be pow-2.", B);
     TT_FATAL(
@@ -77,8 +80,9 @@ ttnn::device_operation::ProgramArtifacts SinglePassLargeR4Factory::create_progra
         in_r.buffer() && in_i.buffer() && out_r.buffer() && out_i.buffer(),
         "SinglePassLargeR4Factory: all tensors must be on device.");
 
-    const uint32_t num_tiles = N / spec::kTileElems;  // 4 for N=4096
+    const uint32_t num_tiles = N / spec::kTileElems;  // 2 for N=2048, 4 for N=4096
     const uint32_t log2_N = log2u_r4(N);
+    const bool has_r2_cleanup = (log2_N & 1u) == 1u;  // true for N=2048
 
     // ── Build r4 twiddle tensors (op-owned, one per r+i per component) ──
     // Pure math from fft_stockham::radix4_twiddles produces the 6 vectors
@@ -103,19 +107,53 @@ ttnn::device_operation::ProgramArtifacts SinglePassLargeR4Factory::create_progra
     };
 
     std::vector<tt::tt_metal::MeshTensor> op_owned_tensors;
-    op_owned_tensors.reserve(6);
+    op_owned_tensors.reserve(has_r2_cleanup ? 8u : 6u);
     op_owned_tensors.push_back(to_owned(std::move(r4_data.w_half_r)));
     op_owned_tensors.push_back(to_owned(std::move(r4_data.w_half_i)));
     op_owned_tensors.push_back(to_owned(std::move(r4_data.w_quarter_r)));
     op_owned_tensors.push_back(to_owned(std::move(r4_data.w_quarter_i)));
     op_owned_tensors.push_back(to_owned(std::move(r4_data.w_q_nj_r)));
     op_owned_tensors.push_back(to_owned(std::move(r4_data.w_q_nj_i)));
+
+    // r2 cleanup twiddle (only when log2(N) is odd).  For N=4096 we bind
+    // a slice of w_half as the r2-cleanup accessor — the reader never
+    // touches it (HAS_R2_CLEANUP=false compiles that block out), but the
+    // tensor_parameter slot is always present so the ProgramSpec shape is
+    // stable across N.
+    const uint32_t r2_tile_count =
+        has_r2_cleanup ? ((N / 2u + spec::kTileElems - 1u) / spec::kTileElems) : 1u;
+    const ttnn::Shape r2_shape{ttnn::SmallVector<uint32_t>{r2_tile_count, spec::kTileElems}};
+    const TensorSpec r2_tw_spec(
+        r2_shape, TensorLayout(DataType::FLOAT32, PageConfig(Layout::ROW_MAJOR), MemoryConfig{}));
+    if (has_r2_cleanup) {
+        // Pad the N/2 twiddles up to a whole number of tiles.
+        r4_data.r2_cleanup_r.resize(static_cast<size_t>(r2_tile_count) * spec::kTileElems, 0.0f);
+        r4_data.r2_cleanup_i.resize(static_cast<size_t>(r2_tile_count) * spec::kTileElems, 0.0f);
+        auto r2_r_tensor =
+            ttnn::Tensor::from_vector(std::move(r4_data.r2_cleanup_r), r2_tw_spec, md.get());
+        auto r2_i_tensor =
+            ttnn::Tensor::from_vector(std::move(r4_data.r2_cleanup_i), r2_tw_spec, md.get());
+        op_owned_tensors.push_back(r2_r_tensor.device_storage().release_mesh_tensor());
+        op_owned_tensors.push_back(r2_i_tensor.device_storage().release_mesh_tensor());
+    } else {
+        // N=4096: bind a zero 1-tile tensor as the (unused) r2 cleanup slot.
+        // Uses the 1-tile r2_tw_spec rather than the multi-stage tw_spec.
+        auto dummy_r = ttnn::Tensor::from_vector(
+            std::vector<float>(spec::kTileElems, 0.0f), r2_tw_spec, md.get());
+        auto dummy_i = ttnn::Tensor::from_vector(
+            std::vector<float>(spec::kTileElems, 0.0f), r2_tw_spec, md.get());
+        op_owned_tensors.push_back(dummy_r.device_storage().release_mesh_tensor());
+        op_owned_tensors.push_back(dummy_i.device_storage().release_mesh_tensor());
+    }
+
     const tt::tt_metal::MeshTensor& wh_r_mt = op_owned_tensors[0];
     const tt::tt_metal::MeshTensor& wh_i_mt = op_owned_tensors[1];
     const tt::tt_metal::MeshTensor& wq_r_mt = op_owned_tensors[2];
     const tt::tt_metal::MeshTensor& wq_i_mt = op_owned_tensors[3];
     const tt::tt_metal::MeshTensor& wn_r_mt = op_owned_tensors[4];
     const tt::tt_metal::MeshTensor& wn_i_mt = op_owned_tensors[5];
+    const tt::tt_metal::MeshTensor& r2_r_mt = op_owned_tensors[6];
+    const tt::tt_metal::MeshTensor& r2_i_mt = op_owned_tensors[7];
 
     // ── Grid / work distribution (matches r2 factory) ──────────────────
     const auto grid = md->compute_with_storage_grid_size();
@@ -144,7 +182,9 @@ ttnn::device_operation::ProgramArtifacts SinglePassLargeR4Factory::create_progra
              {.tensor_parameter_name = spec::W_QUARTER_R_T, .accessor_name = "w_quarter_r"},
              {.tensor_parameter_name = spec::W_QUARTER_I_T, .accessor_name = "w_quarter_i"},
              {.tensor_parameter_name = spec::W_Q_NJ_R_T,    .accessor_name = "w_q_nj_r"},
-             {.tensor_parameter_name = spec::W_Q_NJ_I_T,    .accessor_name = "w_q_nj_i"}},
+             {.tensor_parameter_name = spec::W_Q_NJ_I_T,    .accessor_name = "w_q_nj_i"},
+             {.tensor_parameter_name = spec::R2_TW_R_T,     .accessor_name = "r2_tw_r"},
+             {.tensor_parameter_name = spec::R2_TW_I_T,     .accessor_name = "r2_tw_i"}},
         .compile_time_args = {{"N", N}, {"num_tiles_per_row", num_tiles}, {"log2_N", log2_N}},
         .runtime_arg_schema =
             {.runtime_arg_names = {"base_row_idx", "batch_per_core", "noc_x", "noc_y"}},
@@ -201,7 +241,9 @@ ttnn::device_operation::ProgramArtifacts SinglePassLargeR4Factory::create_progra
              {.unique_id = spec::W_QUARTER_R_T, .spec = tw_spec},
              {.unique_id = spec::W_QUARTER_I_T, .spec = tw_spec},
              {.unique_id = spec::W_Q_NJ_R_T,    .spec = tw_spec},
-             {.unique_id = spec::W_Q_NJ_I_T,    .spec = tw_spec}},
+             {.unique_id = spec::W_Q_NJ_I_T,    .spec = tw_spec},
+             {.unique_id = spec::R2_TW_R_T,     .spec = r2_tw_spec},
+             {.unique_id = spec::R2_TW_I_T,     .spec = r2_tw_spec}},
         .work_units = {
             {.name = "main",
              .kernels = {spec::READER, spec::WRITER, spec::COMPUTE},
@@ -220,7 +262,9 @@ ttnn::device_operation::ProgramArtifacts SinglePassLargeR4Factory::create_progra
         {spec::W_QUARTER_R_T, wq_r_mt},
         {spec::W_QUARTER_I_T, wq_i_mt},
         {spec::W_Q_NJ_R_T,    wn_r_mt},
-        {spec::W_Q_NJ_I_T,    wn_i_mt}};
+        {spec::W_Q_NJ_I_T,    wn_i_mt},
+        {spec::R2_TW_R_T,     r2_r_mt},
+        {spec::R2_TW_I_T,     r2_i_mt}};
 
     (void)operation_attributes;  // precision + inverse come in a later phase
     return {
