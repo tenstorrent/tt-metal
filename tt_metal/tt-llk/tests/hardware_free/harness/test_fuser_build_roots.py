@@ -52,7 +52,8 @@ def lay_out(tmp_path, name, *, linked):
 
 def build_one(monkeypatch, checkout, build, *, resolved_includes=False):
     """Compile one fused kernel part under these roots; returns the cache key and the preprocessed text.
-    With ``resolved_includes`` the headers are reached through the resolved checkout path, as a tool that resolves symlinks would."""
+    With ``resolved_includes`` the headers are reached through the resolved checkout path, as a tool that resolves symlinks would.
+    """
     for state in CLASS_STATE:
         monkeypatch.setattr(TestConfig, state, getattr(TestConfig, state, None))
     monkeypatch.setattr(TestConfig, "ARTEFACTS_DIR", build)
