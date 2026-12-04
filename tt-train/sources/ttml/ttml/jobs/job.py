@@ -207,7 +207,11 @@ class TrainingJob:
         )
         tp_strategy = TPStrategy.TENSOR if config.device.enable_tp else None
         max_len = config.model.max_sequence_length
-        check_hf(model_dir, max_sequence_length=max_len, tp_strategy=tp_strategy, lora=hf_lora)
+        # The mesh the config describes, still closed: its "tp" axis is the split check_hf checks the model against.
+        device_config = config.device.to_device_config()
+        mesh = build_mesh(device_config)
+        tp_size = mesh.axis_size("tp") if tp_strategy is not None else None
+        check_hf(model_dir, max_sequence_length=max_len, tp_strategy=tp_strategy, tp_size=tp_size, lora=hf_lora)
         self.tokenizer = _tokenizer(model_dir)
         provider = self._dataset or build_provider(config.data.provider, config.data.options, self.tokenizer, max_len)
         train_examples, val_examples = provider.train_examples(), provider.validation_examples()
@@ -224,8 +228,6 @@ class TrainingJob:
             )
 
         # The device, then the run.
-        device_config = config.device.to_device_config()
-        mesh = build_mesh(device_config)
         ttml.open_device_mesh(mesh, tuple(device_config.device_ids) if device_config.device_ids else None)
         self._mesh_open = True
         ttml.manual_seed(run.seed)
