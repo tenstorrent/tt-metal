@@ -123,6 +123,54 @@ def rebuild_keys_localsel_on() -> bool:
     return os.environ.get("PONE_STORE_REBUILD_KEYS_LOCALSEL", "0") == "1"
 
 
+def rebuild_call_stats_on() -> bool:
+    """PONE_STORE_REBUILD_CALL_STATS=1 (coordinator 12-04 ~07:40Z, c5's slow resume binds under decode; default off): the traced rebuild
+    times its own calls inline (no global wrapper: safe beside the server's other threads) into the request's store stats, finish()
+    returns them: rb_n_<kind> / rb_ms_<kind> for host (host tensors), h2d (copy_host_to_device_tensor), exec (execute_trace), eager
+    (a piece run eagerly), plan (the vectorized tables), capture; rb_pieces_replayed / rb_pieces_eager; rb_captures_in_bind (a
+    capture while a request is bound) and rb_captures_total (the store's captures so far: a change between binds = a re-capture).
+    """
+    import os
+
+    return os.environ.get("PONE_STORE_REBUILD_CALL_STATS", "0") == "1"
+
+
+def _rb_call(st, kind, fn, *a, **k):
+    """``fn(*a, **k)``, its host time added to the store's stats (rb_n_<kind>, rb_ms_<kind>) under PONE_STORE_REBUILD_CALL_STATS=1"""
+    if not rebuild_call_stats_on():
+        return fn(*a, **k)
+    import time
+
+    t0 = time.perf_counter()
+    out = fn(*a, **k)
+    ms = 1e3 * (time.perf_counter() - t0)
+    st.stats[f"rb_n_{kind}"] = st.stats.get(f"rb_n_{kind}", 0) + 1
+    st.stats[f"rb_ms_{kind}"] = round(st.stats.get(f"rb_ms_{kind}", 0.0) + ms, 3)
+    return out
+
+
+def _rb_count(st, key, n=1):
+    if rebuild_call_stats_on():
+        st.stats[key] = st.stats.get(key, 0) + int(n)
+
+
+def _rb_begin(st):
+    """a traced rebuild starts: the store's capture total so far into the request's stats (finish() zeroes it after each request)"""
+    if rebuild_call_stats_on():
+        st.stats["rb_captures_total"] = int(getattr(st, "rb_captures_total", 0))
+
+
+def _rb_captured(st, n):
+    """a capture of n rebuild pieces: the store's running total (never reset), and the request's count when one is bound"""
+    if not n:
+        return
+    st.rb_captures_total = int(getattr(st, "rb_captures_total", 0)) + int(n)
+    if rebuild_call_stats_on():
+        st.stats["rb_captures_total"] = st.rb_captures_total
+        if st.binding is not None:
+            st.stats["rb_captures_in_bind"] = st.stats.get("rb_captures_in_bind", 0) + int(n)
+
+
 def rebuild_pieces(largest: int) -> list:
     """PONE_STORE_REBUILD_PIECES (rows, ascending; default "8192,<largest>"): the staging sizes rebuild_all chooses from (one program
     set each, warmed)."""
@@ -586,6 +634,7 @@ class KVCache:
         if rebuild_trace_on() and self._tr is not None:  # (lever 1: replays of the captured piece)
             return self._rebuild_all_traced(h, start)
         ttnn, st = self.ttnn, self.store
+        _rb_count(st, "rb_rebuild_all_untraced_kv")
         assert self._bcast is not None, "KVCache.rebuild_all: set_broadcast(all_gather over the mesh rows) first"
         b = st._bound()
         R = int(st.rows)
@@ -680,10 +729,15 @@ class KVCache:
         ttnn, st, tr = self.ttnn, self.store, self._tr
         if tr is None or "tid" in tr or not rebuild_capture_on():
             return 0
-        tid = ttnn.begin_trace_capture(st.md, cq_id=0)
-        self._tr_body()
-        ttnn.end_trace_capture(st.md, tid, cq_id=0)
-        tr["tid"] = tid
+
+        def cap():
+            tid = ttnn.begin_trace_capture(st.md, cq_id=0)
+            self._tr_body()
+            ttnn.end_trace_capture(st.md, tid, cq_id=0)
+            return tid
+
+        tr["tid"] = _rb_call(st, "capture", cap)
+        _rb_captured(st, 1)
         return 1
 
     def _tr_body(self):
@@ -707,17 +761,22 @@ class KVCache:
 
         ttnn, st, tr = self.ttnn, self.store, self._tr
         b = st._bound()
+        _rb_begin(st)
         P = tr["P"]
-        ids_all, runs_all = self._plan_pieces(h, start, P, b.row)
+        ids_all, runs_all = _rb_call(st, "plan", self._plan_pieces, h, start, P, b.row)
         pieces = 0
         for per, runs in zip(ids_all, runs_all):
-            ttnn.copy_host_to_device_tensor(st._host_rep(per.reshape(1, -1)), tr["ids"])
-            ttnn.copy_host_to_device_tensor(st._host_rep(runs_table(runs, RUNS_MAX)), tr["runs"])
+            ids_h = _rb_call(st, "host", st._host_rep, per.reshape(1, -1))
+            _rb_call(st, "h2d", ttnn.copy_host_to_device_tensor, ids_h, tr["ids"])
+            runs_h = _rb_call(st, "host", st._host_rep, runs_table(runs, RUNS_MAX))
+            _rb_call(st, "h2d", ttnn.copy_host_to_device_tensor, runs_h, tr["runs"])
             if "tid" in tr:
-                ttnn.execute_trace(st.md, tr["tid"], cq_id=0, blocking=False)
+                _rb_call(st, "exec", ttnn.execute_trace, st.md, tr["tid"], cq_id=0, blocking=False)
+                _rb_count(st, "rb_pieces_replayed")
             else:  # (PONE_STORE_REBUILD_CAPTURE=0, or not captured yet (a warm-up bind before capture_rebuild_trace): the same ops eagerly)
-                self._tr_body()
+                _rb_call(st, "eager", self._tr_body)
                 st.stats["rebuild_eager_pieces"] = st.stats.get("rebuild_eager_pieces", 0) + 1
+                _rb_count(st, "rb_pieces_eager")
             pieces += 1
             yield pieces
 
@@ -1103,6 +1162,7 @@ class BlockKeyCache:
         if rebuild_trace_on() and self._trs:  # (lever 1: replays of the captured group pieces)
             return self._rebuild_all_traced(h, start)
         st = self.store
+        _rb_count(st, "rb_rebuild_all_untraced_keys")
         assert self._g_sp is not None, "BlockKeyCache.rebuild_all: set_gathers(over the columns, over the rows) first"
         b = st._bound()
         u = b.user % st.U
@@ -1300,11 +1360,16 @@ class BlockKeyCache:
         for tr in self._trs.values():
             if "tid" in tr:
                 continue
-            tid = ttnn.begin_trace_capture(st.md, cq_id=0)
-            tr["keep"] = self._tr_body(tr)
-            ttnn.end_trace_capture(st.md, tid, cq_id=0)
-            tr["tid"] = tid
+
+            def cap(tr=tr):
+                tid = ttnn.begin_trace_capture(st.md, cq_id=0)
+                tr["keep"] = self._tr_body(tr)
+                ttnn.end_trace_capture(st.md, tid, cq_id=0)
+                return tid
+
+            tr["tid"] = _rb_call(st, "capture", cap)
             n += 1
+        _rb_captured(st, n)
         return n
 
     def _tr_body(self, tr):
@@ -1366,6 +1431,7 @@ class BlockKeyCache:
         """the traced rebuild a piece at a time (lever 4): each next() enqueues one group piece (its sel first when the group starts)"""
         ttnn, st = self.ttnn, self.store
         b = st._bound()
+        _rb_begin(st)
         u, mrow = b.user % st.U, b.row
         pieces = 0
         for Ls, tr in self._trs.items():
@@ -1377,21 +1443,27 @@ class BlockKeyCache:
             if tr.get(
                 "loc"
             ):  # (lever 3: the sel is constant; the source base of block (the bind's row, the chip's row) a bind)
-                ttnn.copy_host_to_device_tensor(st._host(self._sbase_host(K, P, mrow), dims=(0, None)), tr["sbase"])
+                sb_h = _rb_call(st, "host", st._host, self._sbase_host(K, P, mrow), dims=(0, None))
+                _rb_call(st, "h2d", ttnn.copy_host_to_device_tensor, sb_h, tr["sbase"])
             else:
                 sk = (r, P, K, int(mrow))
                 if sk not in self._sel_host:
                     self._sel_host[sk] = self._sel_multi(r, P, K, mrow)
-                ttnn.copy_host_to_device_tensor(st._host(self._sel_host[sk], dims=(0, None)), tr["sel"])
-            pids_all, cid_all = self._plan_key_pieces(Ls, u, s, E, P)
+                sel_h = _rb_call(st, "host", st._host, self._sel_host[sk], dims=(0, None))
+                _rb_call(st, "h2d", ttnn.copy_host_to_device_tensor, sel_h, tr["sel"])
+            pids_all, cid_all = _rb_call(st, "plan", self._plan_key_pieces, Ls, u, s, E, P)
             for pids, cid in zip(pids_all, cid_all):
-                ttnn.copy_host_to_device_tensor(st._host_rep(pids.reshape(1, -1)), tr["pids"])
-                ttnn.copy_host_to_device_tensor(st._host_rep(cid.reshape(1, -1)), tr["cid"])
+                pids_h = _rb_call(st, "host", st._host_rep, pids.reshape(1, -1))
+                _rb_call(st, "h2d", ttnn.copy_host_to_device_tensor, pids_h, tr["pids"])
+                cid_h = _rb_call(st, "host", st._host_rep, cid.reshape(1, -1))
+                _rb_call(st, "h2d", ttnn.copy_host_to_device_tensor, cid_h, tr["cid"])
                 if "tid" in tr:
-                    ttnn.execute_trace(st.md, tr["tid"], cq_id=0, blocking=False)
+                    _rb_call(st, "exec", ttnn.execute_trace, st.md, tr["tid"], cq_id=0, blocking=False)
+                    _rb_count(st, "rb_pieces_replayed")
                 else:  # (PONE_STORE_REBUILD_CAPTURE=0, or not captured yet (a warm-up bind before capture_rebuild_trace): eagerly, freed)
-                    st._free(self._tr_body(tr), keep=())
+                    _rb_call(st, "eager", lambda: st._free(self._tr_body(tr), keep=()))
                     st.stats["rebuild_eager_pieces"] = st.stats.get("rebuild_eager_pieces", 0) + 1
+                    _rb_count(st, "rb_pieces_eager")
                 pieces += 1
                 yield pieces
 

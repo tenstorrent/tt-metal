@@ -2461,14 +2461,18 @@ def test_block_key_rebuild_trace_equal_eager(fk, monkeypatch, h, start, capture,
             assert torch.equal(a[rows], bb[rows]), (L, k)
 
 
+@pytest.mark.parametrize("stats", ["0", "1"])
 @pytest.mark.parametrize("loc", ["0", "1"])
 @pytest.mark.parametrize("h", [3072, 6144 + 512])
-def test_rebuild_trace_late_capture(fk, monkeypatch, h, loc):
+def test_rebuild_trace_late_capture(fk, monkeypatch, h, loc, stats):
     """served boot (coordinator 12-04, g4e trackgate F-S10: no program may be built after a capture): warm_rebuild_trace(capture=False)
     allocates every persistent buffer and builds every program (eager warm) but captures nothing; a bind before the capture (a warm-up
     request) rebuilds EAGERLY on the same tables (exact, nothing left allocated); store.capture_rebuild_traces() (after rel7's last
     capture) then captures every piece: the KV capture allocates nothing, the key captures only their kept op outputs; idempotent;
-    later binds replay (exact). loc=1: the same with lever 3."""
+    later binds replay (exact). loc=1: the same with lever 3. stats=1 (PONE_STORE_REBUILD_CALL_STATS, coordinator 12-04 ~07:40Z): each
+    bind's stats count every timed call (a piece = its two host tables + two h2d + one replay or one eager run; a key group's sel /
+    sbase once), the replayed / eager pieces, and the captures (here inside a bound cold request: rb_captures_in_bind); off: no rb_ key.
+    """
     from models.demos.blackhole.deepseek_v41_flash.tt import p_store as PS
     from models.demos.blackhole.deepseek_v41_flash.tt import p_views as PV
     from models.demos.deepseek_v41_flash_d_p.tt import store_api
@@ -2480,10 +2484,32 @@ def test_rebuild_trace_late_capture(fk, monkeypatch, h, loc):
     monkeypatch.setenv("PONE_STORE_REBUILD_KEY_PIECES", "1024,2048")
     monkeypatch.setenv("PONE_STORE_REBUILD_CAPTURE", "1")
     monkeypatch.setenv("PONE_STORE_REBUILD_KEYS_LOCALSEL", loc)
+    monkeypatch.setenv("PONE_STORE_REBUILD_CALL_STATS", stats)
     all_gather = _fake_views(fk, monkeypatch)
     monkeypatch.setattr(PS, "copy_runs", _fake_copy_runs(fk))
     monkeypatch.setattr(PS, "copy_multi", _fake_copy_multi(fk))
     tst, rec = _trace_emu(fk, monkeypatch)
+
+    def check_stats(sf, npc, groups, mode, captures_in_bind=0):
+        rb = {k: v for k, v in sf.items() if k.startswith("rb_")}
+        if stats == "0":
+            assert not rb, rb
+            return
+        assert (
+            rb["rb_n_h2d"] == 2 * npc + groups and rb["rb_n_host"] == rb["rb_n_h2d"]
+        ), rb  # (2 tables a piece + a sel / sbase a group)
+        assert rb["rb_n_plan"] == 1 + groups, rb  # (KV's plan + one a key group)
+        # (finish() zeroes a key an earlier request set: absent and 0 are the same)
+        if mode == "eager":
+            assert rb["rb_pieces_eager"] == rb["rb_n_eager"] == npc and not rb.get("rb_n_exec", 0), rb
+        else:
+            assert rb["rb_pieces_replayed"] == rb["rb_n_exec"] == npc and not rb.get("rb_n_eager", 0), rb
+            assert (
+                rb["rb_captures_total"] == st.rb_captures_total > 0
+            ), rb  # (the store's captures so far, reported at each bind)
+        assert rb.get("rb_captures_in_bind", 0) == captures_in_bind, rb
+        assert all(rb[k] >= 0 for k in rb if k.startswith("rb_ms_")), rb
+
     monkeypatch.setattr(PV, "gather_raw", rec(PV.gather_raw))
     monkeypatch.setattr(PS, "copy_runs", rec(PS.copy_runs))
     monkeypatch.setattr(PS, "copy_multi", rec(PS.copy_multi))
@@ -2545,14 +2571,24 @@ def test_rebuild_trace_late_capture(fk, monkeypatch, h, loc):
         sf = st.finish()
         assert set(fk.live) == live
         npc = sf["rebuild_kv_pieces"] + sf["rebuild_key_pieces"]
+        groups = len(kb._trs)
         if on == "1":
             assert sf.get("rebuild_eager_pieces", 0) == npc and not tst["replays"], (sf, tst["replays"])
+            check_stats(sf, npc, groups, "eager")
+        elif stats == "1":  # (TRACE off: the untraced rebuild_all of both views, no timed piece)
+            assert sf["rb_rebuild_all_untraced_kv"] == sf["rb_rebuild_all_untraced_keys"] == 1, sf
         got[on] = snap(kvc, kb)
         if on == "0":
             continue
-        # (rel7's warm-up and captures happen here; then the late capture)
+        # (rel7's warm-up and captures happen here; then the late capture; stats=1: inside a bound cold request, counted as in-bind)
         live0 = set(fk.live)
+        if stats == "1":
+            st.bind(b + 1, None, 0, 4 * S)
         n = st.capture_rebuild_traces()
+        if stats == "1":
+            sfc = st.finish()
+            assert sfc["rb_captures_in_bind"] == n and sfc["rb_captures_total"] == st.rb_captures_total == n, sfc
+            assert sfc["rb_n_capture"] == n, sfc
         assert n == 1 + len(kb._trs) and "tid" in kvc._tr and all("tid" in tr for tr in kb._trs.values())
         keep = {t.buf.uid for tr in kb._trs.values() for t in tr["keep"]}
         assert (
@@ -2566,6 +2602,7 @@ def test_rebuild_trace_late_capture(fk, monkeypatch, h, loc):
         sf = st.finish()
         assert set(fk.live) == live
         assert not sf.get("rebuild_eager_pieces", 0) and len(tst["replays"]) - r0 == npc, (sf, len(tst["replays"]) - r0)
+        check_stats(sf, npc, groups, "replay")
         got["1r"] = snap(kvc, kb)
         kb.free()
         kvc.free()
