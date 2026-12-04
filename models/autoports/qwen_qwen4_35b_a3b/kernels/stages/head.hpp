@@ -33,20 +33,84 @@ FORCE_INLINE uint32_t key_of(uint32_t bits) { return (bits & 0x80000000u) ? ~bit
 FORCE_INLINE uint32_t bits_of(uint32_t key) { return (key & 0x80000000u) ? (key ^ 0x80000000u) : ~key; }
 FORCE_INLINE bool better(uint32_t k, uint32_t i, uint32_t k2, uint32_t i2) { return k > k2 || (k == k2 && i < i2); }
 
-// top-KC selection: candidates above the current threshold are appended to a 2 KC buffer; a full buffer is sorted
-// (key desc, id asc) and cut to KC, raising the threshold to the KC-th. finish(): sorted, n = min(n, KC). Inputs that
-// arrive sorted can stop at the first push() that returns false.
+// top-KC selection: candidates above the current threshold are appended to a 4 KC buffer; a full buffer is cut to
+// its KC best by quickselect (order (key desc, id asc); ids are unique, so the order is strict) and the threshold
+// rises to the worst of them. finish(): cut + sort, n = min(n, KC). Inputs that arrive sorted can stop at the first
+// push() that returns false.
 struct TopK {
-    uint32_t key[2 * KC];
-    uint32_t id[2 * KC];
+    static constexpr uint32_t CAP = 4 * KC;
+    uint32_t key[CAP];
+    uint32_t id[CAP];
     uint32_t n, tk, ti;  // threshold (key, id); tk = 0 and ti = ~0: none yet
     FORCE_INLINE void init() {
         n = 0;
         tk = 0;
         ti = 0xFFFFFFFFu;
     }
-    FORCE_INLINE void sort() {
-        for (uint32_t a = 1; a < n; ++a) {
+    FORCE_INLINE void swap(uint32_t a, uint32_t b) {
+        const uint32_t k = key[a], i = id[a];
+        key[a] = key[b];
+        id[a] = id[b];
+        key[b] = k;
+        id[b] = i;
+    }
+    void cut() {  // the KC best into [0, KC), n = KC, threshold = the worst of them
+        uint32_t lo = 0, hi = n - 1;
+        constexpr uint32_t k = KC - 1;
+        while (lo < hi) {
+            const uint32_t m = (lo + hi) >> 1;
+            const uint32_t pk = key[m], pi = id[m];
+            uint32_t i = lo, j = hi;
+            while (i <= j) {
+                while (better(key[i], id[i], pk, pi)) {
+                    ++i;
+                }
+                while (better(pk, pi, key[j], id[j])) {
+                    --j;
+                }
+                if (i <= j) {
+                    swap(i, j);
+                    ++i;
+                    if (j == 0) {
+                        break;
+                    }
+                    --j;
+                }
+            }
+            if (k <= j && j < hi) {
+                hi = j;
+            } else if (k >= i) {
+                lo = i;
+            } else {
+                break;
+            }
+        }
+        n = KC;
+        uint32_t w = 0;
+        for (uint32_t a = 1; a < KC; ++a) {
+            if (better(key[w], id[w], key[a], id[a])) {
+                w = a;
+            }
+        }
+        tk = key[w];
+        ti = id[w];
+    }
+    FORCE_INLINE bool push(uint32_t k, uint32_t i) {
+        if (!better(k, i, tk, ti)) {
+            return false;
+        }
+        key[n] = k;
+        id[n] = i;
+        if (++n == CAP) {
+            cut();
+        }
+        return true;
+    }
+    void finish() {
+        if (n > KC) {
+            cut();
+        }
+        for (uint32_t a = 1; a < n; ++a) {  // insertion sort of <= KC
             const uint32_t k = key[a], i = id[a];
             uint32_t j = a;
             while (j > 0 && better(k, i, key[j - 1], id[j - 1])) {
@@ -56,26 +120,6 @@ struct TopK {
             }
             key[j] = k;
             id[j] = i;
-        }
-    }
-    FORCE_INLINE bool push(uint32_t k, uint32_t i) {
-        if (!better(k, i, tk, ti)) {
-            return false;
-        }
-        key[n] = k;
-        id[n] = i;
-        if (++n == 2 * KC) {
-            sort();
-            n = KC;
-            tk = key[KC - 1];
-            ti = id[KC - 1];
-        }
-        return true;
-    }
-    FORCE_INLINE void finish() {
-        sort();
-        if (n > KC) {
-            n = KC;
         }
     }
     FORCE_INLINE void store(uint32_t addr) const {  // KC keys then KC ids (n == KC)
@@ -375,10 +419,12 @@ FORCE_INLINE void hd_sample() {
         noc_async_read_page(tok, emb, erow);
         noc_async_read_barrier();
         invalidate_l1_cache();
-        const volatile uint16_t* er = reinterpret_cast<const volatile uint16_t*>(erow);
-        volatile uint32_t* sg = reinterpret_cast<volatile uint32_t*>(stage);
-        for (uint32_t i = 0; i < 2048; ++i) {
-            sg[i] = static_cast<uint32_t>(er[i]) << 16;  // column i = (s T + t) 32 + 16 f + e: staging order
+        const uint32_t* er = reinterpret_cast<const uint32_t*>(erow);
+        uint32_t* sg = reinterpret_cast<uint32_t*>(stage);
+        for (uint32_t i = 0; i < 1024; ++i) {  // bf16 pairs -> fp32 (column order = staging order)
+            const uint32_t w = er[i];
+            sg[2 * i] = w << 16;
+            sg[2 * i + 1] = w & 0xFFFF0000u;
         }
         // r (gr_stage.py Layout, flat): core s, chunk j = b T + t, half h: RB rows x 16 fp32 at ((j 2 + h) RB + u) 64
         // B. RB = 1: the T column tiles of a branch are one contiguous 128 T-byte run (natural column order)

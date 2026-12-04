@@ -144,10 +144,36 @@ def run_seeds(prog, stream, state, B, r0, base_rows, seeds, mesh):
     return [int(v) for v in state.get(0)[:B, HS.S_LAST]], state
 
 
-def stat_rows(B, gold):
+def stat_rows(B, gold, temp=1.0, top_k=20, top_p=0.95):
     ids = gold["token_ids"]
-    return HS.DecodeState.rows([ids[200]] * B, [200] * B, [(ids[198], ids[199])] * B, [0] * B, [1.0] * B, [20] * B,
-                               [0.95] * B)  # fmt: skip
+    return HS.DecodeState.rows([ids[200]] * B, [200] * B, [(ids[198], ids[199])] * B, [0] * B, [temp] * B,
+                               [top_k] * B, [top_p] * B)  # fmt: skip
+
+
+def stat_check(prog, hd, stream, state, B, gold, l39, n_launch, temp, top_k, top_p):
+    """n_launch x B draws with distinct seeds on one fixed input vs the rule in float64 on the device's logits"""
+    base = stat_rows(B, gold, temp, top_k, top_p)
+    ref = HS.sample_probs(logits_fixed(prog, hd, stream, state, B, l39, base), temp, top_k, top_p)
+    cnt = torch.zeros(HS.VOCAB, dtype=torch.float64)
+    for n in range(n_launch):
+        sd = [(n * B + u) * 2654435761 + 12345 + (1 << 33) for u in range(B)]
+        tk, _ = run_seeds(prog, stream, state, B, l39[0:1], base, sd, None)
+        for v in tk:
+            cnt[v] += 1
+    N = cnt.sum()
+    support = ref > 0
+    outside = float(cnt[~support].sum())
+    e = ref[support] * N
+    chi = float(((cnt[support] - e) ** 2 / e).sum())
+    kdf = int(support.sum()) - 1
+    pval = chi2_sf(chi, kdf) if kdf > 0 else 1.0
+    tv = float((cnt / N - ref).abs().sum() / 2)
+    print(f"B={B} T={temp} top_k {top_k} top_p {top_p}: {int(N)} samples over {int(support.sum())} tokens; outside "
+          f"support {outside:.0f}; chi2 {chi:.1f} (df {kdf}) p {pval:.3f}; TV {tv:.4f}", flush=True)  # fmt: skip
+    top = torch.topk(ref, int(support.sum()))
+    print("   ref / emp:", " ".join(f"{int(i)}:{float(v):.3f}/{float(cnt[i] / N):.3f}"
+                                   for v, i in zip(top.values, top.indices)), flush=True)  # fmt: skip
+    return outside == 0 and pval > 1e-3
 
 
 def chi2_sf(x, k):
@@ -203,27 +229,8 @@ def main():
             ok &= toks == toks2
             seed_tok[B] = toks
             if args.stat and B == max(args.B):
-                ref = HS.sample_probs(logits_fixed(prog, hd, stream, state, B, l39, base), 1.0, 20, 0.95)
-                cnt = torch.zeros(HS.VOCAB, dtype=torch.float64)
-                for n in range(args.stat):
-                    sd = [(n * B + u) * 2654435761 + 12345 for u in range(B)]
-                    tk, _ = run_seeds(prog, stream, state, B, l39[0:1], base, sd, mesh)
-                    for v in tk:
-                        cnt[v] += 1
-                N = cnt.sum()
-                support = ref > 0
-                outside = float(cnt[~support].sum())
-                e = ref[support] * N
-                chi = float(((cnt[support] - e) ** 2 / e).sum())
-                kdf = int(support.sum()) - 1
-                pval = chi2_sf(chi, kdf)
-                tv = float((cnt / N - ref).abs().sum() / 2)
-                print(f"B={B} T=1 top_k 20 top_p 0.95: {int(N)} samples over {int(support.sum())} tokens; outside "
-                      f"support {outside:.0f}; chi2 {chi:.1f} (df {kdf}) p {pval:.3f}; TV {tv:.4f}", flush=True)  # fmt: skip
-                top = torch.topk(ref, int(support.sum()))
-                print("   ref / emp:", " ".join(f"{int(i)}:{float(v):.3f}/{float(cnt[i] / N):.3f}"
-                                               for v, i in zip(top.values, top.indices)))  # fmt: skip
-                ok &= outside == 0 and pval > 1e-3
+                for cfg in ((1.0, 20, 0.95), (2.0, 20, 1.0)):
+                    ok &= stat_check(prog, hd, stream, state, B, gold, l39, args.stat, *cfg)
             del prog, hd
     finally:
         close_mesh(mesh)
