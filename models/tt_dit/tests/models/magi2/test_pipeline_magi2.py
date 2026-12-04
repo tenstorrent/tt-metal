@@ -1622,7 +1622,7 @@ def _refiner_state():
     from models.tt_dit.models.transformers.magi2 import refiner_rows as rr
     from models.tt_dit.models.transformers.magi2 import transformer_magi2_refiner as rm
 
-    saved = [(d, dict(d)) for d in (rm.RF, rr.IO, lm.MM_BIG_CFG, lm.MMRS, om.GATHER_BUFFERS, om.SIDE_CFG)]
+    saved = [(d, dict(d)) for d in (rm.RF, rr.IO, lm.MM_BIG_CFG, lm.MMRS, om.GATHER_BUFFERS, om.SIDE_CFG, lm.LIN_FID)]
     env = {k: os.environ.get(k) for k in ("MAGI2_RF_TIMING", "TT_SPARSE_RING_KV_CHAINS", "TT_SPARSE_RING_GQA_SHARE",
                                          "TT_SPARSE_RING_SIDE_REMOTE", "TT_SPARSE_RING_BALANCE_L1")}
 
@@ -1643,8 +1643,13 @@ def _refiner_switch(cfg: str, model=None) -> None:
     """a45 refiner A/B configurations: '+'-joined tokens. base (all off), rf (MAGI2_RF fast layer), hpc<N> (q heads
     per sparse_ring_sdpa call), mmrs (fused matmul + reduce-scatter), mm (minimal_matmul), addss (fused residual
     add + sumsq), rows (row-split layout); lp2 / lp0 (low precision, bf8 weights, HiFi2 / LoFi linears and
-    attention; irreversible: put them last)."""
+    attention; irreversible: put them last); hifi4 (a74: the lossless linears at HiFi4 instead of the HiFi2 default;
+    unknown tokens such as r1 / r2 are ignored: repeats of a configuration for an alternated A/B)."""
     toks0 = set(cfg.split("+"))
+    if model is not None and not (toks0 & {"lp2", "lp0"}) and getattr(model, "low_precision", None) is None:
+        from models.tt_dit.models.transformers.magi2 import layers_magi2 as lm0
+
+        lm0.set_linear_fidelity(model, "hifi4" in toks0 or os.environ.get("MAGI2_HIFI4", "0") == "1")
     if model is not None and (toks0 & {"lp2", "lp0"}):
         f = ttnn.MathFidelity.LoFi if "lp0" in toks0 else ttnn.MathFidelity.HiFi2
         # a64: lpax (approximate exp in the window attention), lpbf4 (MLP weights bf4), lpbf4all (all linears bf4;
