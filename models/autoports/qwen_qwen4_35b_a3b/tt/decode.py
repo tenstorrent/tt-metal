@@ -49,11 +49,11 @@ def glue_cores(mesh, B: int, tiny: bool = False):
 
 class DecodeStack:
     def __init__(self, mesh, B: int, state, *, cache_dir: str, layers=range(40), tiny: bool = False, probe=False,
-                 moe_ids=None, verbose=True, head: bool = False, gdn_pos: bool = False):  # fmt: skip
+                 moe_ids=None, verbose=True, head: bool = False, gdn_pos: bool | None = None):  # fmt: skip
         self.mesh, self.B, self.state, self.tiny = mesh, B, state, tiny
         # gdn_pos: GDN layers read the shared position tensor (idle slots, pos -1, keep their state); needs QSA layers'
-        # DeviceState pos (state.shared_pos) and the PosSync program
-        self.gdn_pos = gdn_pos
+        # DeviceState pos (state.shared_pos) and the PosSync program; default: on when the state has it
+        self.gdn_pos = (getattr(state, "shared_pos", None) is not None) if gdn_pos is None else gdn_pos
         self.stream = GrStream(mesh, B, glue_cores(mesh, B, tiny))
         self.pools = {"gdn": {}, "qsa": {}}
         self.layers, self.handles, self.weights = list(layers), {}, {}
