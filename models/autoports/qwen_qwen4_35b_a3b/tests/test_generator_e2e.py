@@ -20,6 +20,7 @@ from dataclasses import dataclass
 
 import torch
 
+import ttnn
 from models.autoports.qwen_qwen4_35b_a3b.tt import gen_core as GC
 from models.autoports.qwen_qwen4_35b_a3b.tt.generator import QSA_LAYERS, Qwen4Generator
 from models.autoports.qwen_qwen4_35b_a3b.tt.mk.mesh import close_mesh, open_mesh
@@ -153,7 +154,7 @@ def main():
     ap.add_argument("--prompt-len", type=int, default=2600)
     ap.add_argument("--steps", type=int, default=16)
     ap.add_argument("--nvb", type=int, default=64)
-    ap.add_argument("--cases", default="solo,batched,reuse,seeds")
+    ap.add_argument("--cases", default="recapture,solo,batched,reuse,seeds")
     a = ap.parse_args()
     cases = a.cases.split(",")
     gold = f"{GROOT}/decode_P3000_T8"
@@ -195,6 +196,33 @@ def main():
         print(f"[gen_e2e] prefill {P} tokens: {ttft:.2f} s; first token {first} (golden {gold_next})")
         if gold_next is not None and first != gold_next:
             print("[gen_e2e] NOTE: prefill top-1 differs from the golden next token")
+        if "recapture" in cases:
+            # the generator re-captures the decode trace after every prefill (interim): a capture must execute
+            # nothing -- every slot's GDN state, QSA kv / kc / tail and decode rows bitwise unchanged
+            st = gen.state
+
+            def snap():
+                ttnn.synchronize_device(mesh)
+                g = {L: [st.read_gdn(L, c) for c in range(st.ndev)] for L in list(st.gdn)[::6]}
+                q = {L: [st.read_qsa(L, k) for k in ("kv", "kc", "tail")] for L in list(st.qsa)[::3]}
+                return g, q, st.decode.get(0).clone()
+
+            def same(x, y):
+                if isinstance(x, torch.Tensor):
+                    return torch.equal(x, y)
+                if isinstance(x, dict):
+                    return x.keys() == y.keys() and all(same(x[k], y[k]) for k in x)
+                return len(x) == len(y) and all(same(u, v) for u, v in zip(x, y))
+
+            s0 = snap()
+            t0 = time.time()
+            gen.ds.capture()
+            ttnn.synchronize_device(mesh)
+            tc = time.time() - t0
+            ok = same(s0, snap())
+            print(f"[gen_e2e] recapture: {1e3 * tc:.1f} ms, state unchanged: {'PASS' if ok else 'FAIL'}")
+            if not ok:
+                fails.append("recapture changed device state")
         if "solo" in cases or "batched" in cases:
             out, step_s = decode_run(gen, B, {0: (r0, first, P)}, a.steps)
             res["solo"] = [first] + out[0]
