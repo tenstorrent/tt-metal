@@ -84,7 +84,11 @@ FORCE_INLINE DmArgs read_args(uint32_t a0) {
     a.cst_addr = get_arg_val<uint32_t>(a0 + 10);
     a.out_addr = get_arg_val<uint32_t>(a0 + 11);
     a.bt_row_bytes = get_arg_val<uint32_t>(a0 + 12);
+#if defined(QSA_ONE_STEP)
+    a.loops = 1;  // builder programs run one step: the timing-loop code compiles out (kernel text)
+#else
     a.loops = get_arg_val<uint32_t>(a0 + 13);
+#endif
     a.sel_addr = get_arg_val<uint32_t>(a0 + 14);
     a.xsrc = get_arg_val<uint32_t>(a0 + 15);
     a.x_tr = get_arg_val<uint32_t>(a0 + 16);

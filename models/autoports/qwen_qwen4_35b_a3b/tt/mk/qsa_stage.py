@@ -409,6 +409,7 @@ def _make_qsa_mk():
             lines += [f"#define QSA_CB_{k} {v}" for k, v in self.cb.items()]
             lines += [f"#define QSA_SEM_{k} {v}" for k, v in self.sem.items()]
             lines.append(f"#define QSA_KC_PAGES {KC_PAGES}")
+            lines.append("#define QSA_ONE_STEP 1")
             text = "\n".join(lines) + "\n"
             import hashlib
 
