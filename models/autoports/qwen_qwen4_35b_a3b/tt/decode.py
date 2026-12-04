@@ -20,6 +20,8 @@ from __future__ import annotations
 
 import time
 
+import torch
+
 import ttnn
 from models.autoports.qwen_qwen4_35b_a3b.tt.device_state import QSA_LAYERS
 from models.autoports.qwen_qwen4_35b_a3b.tt.mk.builder import MkBuilder
@@ -140,6 +142,105 @@ class DecodeStack:
         x = embed[torch.as_tensor(list(tokens), dtype=torch.long)].float()
         self.stream.set(x.repeat(1, 4))
 
+    def reset_ple(self):
+        """re-apply the state's PLE rings (after DeviceState.load_prefilled again): ring rows + step counter"""
+        h = getattr(self, "ple_handle", None)
+        if h is not None:
+            st = self.state
+            set_ring(h.ple, st.ple_rings, pos=[int(p) for p in st.pos[0, : len(st.ple_rings)]])
+
+    # ---------------------------------------------------------------------------------------------- L1 park / restore
+    def l1_tensors(self) -> list:
+        """every L1 tensor the stack's programs use (programs' io, deduplicated; the pools are shared between programs)"""
+        out, seen = [], set()
+        for p in self.programs:
+            for t in p.io:
+                try:
+                    if t.memory_config().buffer_type != ttnn.BufferType.L1 or id(t) in seen:
+                        continue
+                except Exception:  # noqa: BLE001  (not a device tensor)
+                    continue
+                seen.add(id(t))
+                out.append(t)
+        return out
+
+    def park_l1(self, save: bool = True):
+        """free every L1 tensor of the stack (prefill needs the L1). save: keep the contents that persist across steps
+        on the host (the stream r / mm and every small tensor <= 4 KB per shard: counters such as the PLE ring step;
+        the large ones are per-step scratch). restore_l1() re-allocates them at the same addresses (the captured trace
+        and the programs' runtime args stay valid)."""
+        import time as _t
+
+        assert getattr(self, "_parked", None) is None, "already parked"
+        t0 = _t.time()
+        ts = self.l1_tensors()
+        keep_ids = {id(self.stream.r)} | (
+            {id(self.stream.mm)} if getattr(self.stream, "mm", None) is not None else set()
+        )
+        recs = []
+        for t in ts:
+            mc = t.memory_config()
+            shard = mc.shard_spec.shape if mc.shard_spec is not None else None
+            try:
+                sb = int(shard[0]) * int(shard[1]) * int(t.element_size()) if shard is not None else 1 << 30
+            except Exception:  # noqa: BLE001  (block-float: no element size; never small state)
+                sb = 1 << 30
+            host = ttnn.from_device(t) if save and (id(t) in keep_ids or sb <= 4096) else None
+            recs.append(dict(old=t, addr=int(t.buffer_address()), spec=(t.shape, t.dtype, t.layout, mc, t.tile),
+                             host=host))  # fmt: skip
+        ttnn.synchronize_device(self.mesh)
+        for r in recs:
+            ttnn.deallocate(r["old"], force=True)
+        self._parked = recs
+        self.park_s = _t.time() - t0
+        return self.park_s
+
+    def restore_l1(self):
+        """re-allocate the parked tensors at their old addresses (highest first, fillers where the allocator would
+        place one higher; asserts every address), copy the saved contents back and point every reference of the stack
+        (programs' io, stages, handles, the stream) at the new tensors"""
+        import time as _t
+
+        recs = self._parked
+        assert recs is not None, "not parked"
+        t0 = _t.time()
+        fillers, new = [], {}
+        core0 = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 0))])
+
+        def filler(nbytes):
+            spec = ttnn.ShardSpec(core0, [1, nbytes // 4], ttnn.ShardOrientation.ROW_MAJOR)
+            mc = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, spec)
+            return ttnn.allocate_tensor_on_device(ttnn.Shape([1, nbytes // 4]), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT,
+                                                  self.mesh, mc)  # fmt: skip
+
+        for r in sorted(recs, key=lambda r: -r["addr"]):
+            shape, dt, lay, mc, tile = r["spec"]
+            if r["host"] is None:  # scratch: zeros with the same tile / dtype
+                tdt = torch.int32 if dt in (ttnn.uint32, ttnn.int32) else torch.float32
+                kw = dict(tile=tile) if lay == ttnn.TILE_LAYOUT and tile is not None else {}
+                r["host"] = ttnn.from_torch(torch.zeros(list(shape), dtype=tdt), dtype=dt, layout=lay,
+                                            mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh), **kw)  # fmt: skip
+            for _ in range(64):
+                t = ttnn.to_device(r["host"], self.mesh, memory_config=mc)
+                a = int(t.buffer_address())
+                if a == r["addr"]:
+                    break
+                ttnn.deallocate(t, force=True)
+                if a < r["addr"]:
+                    raise RuntimeError(f"restore_l1: L1 at {r['addr']:#x} is taken (got {a:#x}): free every L1 buffer "
+                                       "allocated after park_l1() first")  # fmt: skip
+                fillers.append(filler(a - r["addr"]))
+            else:
+                raise RuntimeError(f"restore_l1: could not place a tensor at {r['addr']:#x}")
+            new[id(r["old"])] = t
+        for f in fillers:
+            ttnn.deallocate(f, force=True)
+        _swap_refs(self, new)
+        self._parked = None
+        ttnn.synchronize_device(self.mesh)
+        self.restore_s = _t.time() - t0
+        return self.restore_s
+
     def run(self):
         """every layer program once (host dispatch, no sync)"""
         for p in self.programs:
@@ -162,3 +263,37 @@ class DecodeStack:
         if self.tid is not None:
             ttnn.release_trace(self.mesh, self.tid)
             self.tid = None
+
+
+def _swap_refs(root, new: dict):
+    """replace every reference to an old tensor (by id) with its new one, in the objects reachable from root: lists,
+    dicts and the attributes of this package's objects (programs, builders, stages, handles, the stream)"""
+    seen = set()
+    stack = [root]
+    while stack:
+        o = stack.pop()
+        if id(o) in seen:
+            continue
+        seen.add(id(o))
+        if isinstance(o, list):
+            for i, v in enumerate(o):
+                if id(v) in new:
+                    o[i] = new[id(v)]
+                else:
+                    stack.append(v)
+        elif isinstance(o, dict):
+            for k, v in list(o.items()):
+                if id(v) in new:
+                    o[k] = new[id(v)]
+                else:
+                    stack.append(v)
+        elif isinstance(o, tuple):
+            stack.extend(o)
+        elif hasattr(o, "__dict__") and type(o).__module__.startswith(
+            ("models.autoports.qwen_qwen4_35b_a3b", "__main__")
+        ):
+            for k, v in list(vars(o).items()):
+                if id(v) in new:
+                    setattr(o, k, new[id(v)])
+                else:
+                    stack.append(v)

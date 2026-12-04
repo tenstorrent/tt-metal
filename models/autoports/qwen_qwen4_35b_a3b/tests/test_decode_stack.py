@@ -43,6 +43,53 @@ def parse_layers(s):
     return out
 
 
+class _Done(Exception):
+    pass
+
+
+def park_test(args, mesh, st, ds, gdir, B):
+    """free-running decode (head on: the head writes the next input r and the decode rows) S steps, uninterrupted vs
+    parked (park_l1, an L1-filling dummy that overwrites the stack's L1, restore_l1) after S // 2 steps: the logits and
+    decode rows must be bitwise identical"""
+    g0 = torch.load(f"{gdir}/layer_00.pt")["stream_in"][0:1].expand(B, -1)
+
+    def reset():
+        st.load_prefilled(gdir, range(B))
+        ds.reset_ple()
+        ds.stream.set(g0)
+        ttnn.synchronize_device(mesh)
+
+    reset()
+    ds.run()  # compile
+    ttnn.synchronize_device(mesh)
+    ds.capture()
+    outs = []
+    times = {}
+    for parked in (False, True):
+        reset()
+        rec = []
+        for t in range(args.steps):
+            if parked and t == args.steps // 2:
+                times["park_s"] = ds.park_l1()
+                n = 600 * 1024 // 4 * 110  # ~600 KB of every L1 bank: random bytes over the stack's L1
+                junk = ttnn.from_torch(torch.randn(n // 1024, 1024), dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT,
+                                       device=mesh, memory_config=ttnn.L1_MEMORY_CONFIG,
+                                       mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))  # fmt: skip
+                ttnn.synchronize_device(mesh)
+                ttnn.deallocate(junk)
+                times["restore_s"] = ds.restore_l1()
+            ds.replay(blocking=True)
+            lg = torch.cat([HS.read_logits(ds.head.hd, B, c) for c in range(HS.NCHIP)], 1)
+            rec.append((lg, st.decode.get(0)[:B].clone()))
+        outs.append(rec)
+    ds.release()
+    same = all(torch.equal(a[0], b[0]) and torch.equal(a[1], b[1]) for a, b in zip(*outs))
+    print(f"park test: {args.steps} steps, park after {args.steps // 2}: park {times['park_s'] * 1e3:.0f} ms, restore "
+          f"{times['restore_s'] * 1e3:.0f} ms, {len(ds.l1_tensors())} L1 tensors; parked run "
+          f"{'BITWISE IDENTICAL' if same else 'DIFFERS'} to the uninterrupted run", flush=True)  # fmt: skip
+    return same, times
+
+
 def run(args):
     layers = parse_layers(args.layers)
     gdir = f"{GROOT}/decode_{args.gold}_T8"
@@ -63,6 +110,11 @@ def run(args):
         res["state_s"] = time.time() - t0
         ds = DecodeStack(mesh, B, st, cache_dir=cache_dir, layers=layers, tiny=args.tiny, probe=False, head=args.head)
         res["weights_s"], res["build_s"] = ds.load_s, ds.build_s
+        if args.park:
+            same, tm = park_test(args, mesh, st, ds, gdir, B)
+            res.update(park_same=same, **tm)
+            ok = same
+            raise _Done
         worst = [0.0, 1.0, 0.0]
         traced = False
         for t in range(args.steps):
@@ -124,6 +176,8 @@ def run(args):
         print(f"{len(layers)} layers B={B}: host dispatch {host_us:.0f} us/step, traced {trace_us:.0f} us/step "
               f"({trace_us / len(layers):.1f} us/layer); state {res['state_s']:.1f} s, weights {ds.load_s:.1f} s, "
               f"build {ds.build_s:.1f} s", flush=True)  # fmt: skip
+    except _Done:
+        pass
     finally:
         close_mesh(mesh)
     res["ok"] = bool(ok)
@@ -143,6 +197,9 @@ def main():
     p.add_argument("--max-ctx", type=int, default=4096)
     p.add_argument("--tiny", action="store_true")
     p.add_argument("--head", action="store_true", help="the head program last; checks logits vs final.pt (+ top-1)")
+    p.add_argument(
+        "--park", action="store_true", help="park_l1 / restore_l1 test (needs --head): bitwise vs uninterrupted"
+    )
     p.add_argument("--trace", action="store_true", help="steps >= 1 run as the replayed trace")
     p.add_argument("--trace-mb", type=int, default=256)
     p.add_argument("--time-iters", type=int, default=20)
