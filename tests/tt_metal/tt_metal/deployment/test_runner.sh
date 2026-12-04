@@ -525,11 +525,24 @@ do
 	emit "$line"
 done
 emit "$RULE_LIGHT"
+overall_ok=1
 if [ "$iteration_failures" -gt 0 ] || [ "$didt_ok" -eq 0 ] || [ "$didt_link_ok" -eq 0 ]
 then
+	overall_ok=0
 	emit_bold "$(printf '%-20s %s' 'Overall:' "$((iterations_run - iteration_failures))/$iterations_run iterations passed, DIDT (with NOC integrity) $([ "$didt_ok" -eq 1 ] && echo passed || echo failed), PCIe links after DIDT $([ "$didt_link_ok" -eq 1 ] && echo passed || echo failed)")"
-	emit "$RULE_HEAVY"
-	exit 1
+else
+	emit_bold "$(printf '%-20s %s' 'Overall:' "All $iterations_run iterations passed, DIDT (with NOC integrity) passed")"
 fi
-emit_bold "$(printf '%-20s %s' 'Overall:' "All $iterations_run iterations passed, DIDT (with NOC integrity) passed")"
 emit "$RULE_HEAVY"
+
+# One row per chip over every step (summarize.py next to this script), printed and saved as $LOGDIR/summary.json.
+# The table is a readout of the log and result files above; it never changes the verdict.
+emit_section 'Per-chip summary'
+if [ -n "$PYTHON" ] && [ -f "$(dirname "$0")/summarize.py" ]
+then
+	$PYTHON "$(dirname "$0")/summarize.py" "$LOGDIR" 2>&1 | while IFS= read -r sline; do emit "$sline"; done
+else
+	emit "summarize.py not found next to $0; no per-chip summary"
+fi
+
+[ "$overall_ok" -eq 1 ] || exit 1
