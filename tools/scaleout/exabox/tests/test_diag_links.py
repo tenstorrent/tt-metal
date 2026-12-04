@@ -191,10 +191,17 @@ class TestCableCheck(unittest.TestCase):
         self.assertEqual((c.status, c.data["layout"]), (PASS, "bare"))
 
     def test_a_family_floor_keeps_a_layout_with_more_cables_and_prefers_the_floor_on_a_tie(self):
-        more = {"name": "more", "cables": {"9": P13, "13": P13, "10": P12 + [[1, 4]], "14": P12}, "ring": [9, 13]}
-        family = [{**LAYOUTS[0], "family": {"5": P13}}, more]
-        c = self.check(self.ALL + [(5, 1, 3), (5, 2, 4)], family)
-        self.assertEqual((c.status, c.data["layout"]), (PASS, "a"))
+        fam = [(5, 1, 3), (5, 2, 4)]
+        fewer = {"name": "fewer", "cables": {"9": P13}}
+        floor = {"name": "floor", "cables": {"9": P13, "13": P13}, "family": {"5": P13}}
+        more = {"name": "more", "cables": {"9": P13, "13": P13, "10": P12}}
+        c = self.check([k for k in self.ALL if k[0] == 9] + fam, [fewer, floor, more])
+        self.assertEqual(c.data["layout"], "floor")  # "fewer" matches exactly but has fewer cables than the floor
+        c = self.check([k for k in self.ALL if k[0] != 14] + fam, [fewer, floor, more])
+        self.assertEqual(c.data["layout"], "more")  # more cables than the floor still fits
+        twin = {"name": "twin", "cables": {"10": P12, "14": P12}}  # as many lanes as the floor
+        c = self.check(fam, [twin, floor])
+        self.assertEqual(c.data["layout"], "floor")  # a tie goes to the floor, not to the first layout
 
     def test_a_chip_off_the_bus_does_not_make_its_cable_absent(self):
         d = cable_disc([k for k in self.ALL if k[1:] != (3, 4)])
