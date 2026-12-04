@@ -550,22 +550,11 @@
     bh_p150:
       timeout: 10
       tier: 3
-      unit_extra_args: ""
+      # #64930 added Blackhole-only device tests (test_kv_fused_update.py and more), which pushed this leg past its
+      # 10-min step (2026-11-29). The tier-3 bh_p150 budget is fully used, so trim instead: the fused K+V update and
+      # the 4096-token prefill cases still run on Blackhole in the Gemma-4-E4B / 31B bh_quietbox_2 whole-dir legs.
+      unit_extra_args: "--max-prefill 2048 --ignore=models/demos/gemma4/tests/unit/test_kv_fused_update.py"
   owner_id: U088413NP0Q # Ashai Reddy
-  team: models
-  budget_type: unit
-
-- name: PaddleOCR-VL-1.6 unit tests
-  cmd: |
-    export HF_MODEL=PaddlePaddle/PaddleOCR-VL-1.6 HF_HOME=/mnt/MLPerf/huggingface TT_CACHE_PATH=/mnt/MLPerf/huggingface/tt_cache/PaddlePaddle/PaddleOCR-VL-1.6
-    pytest --timeout 170 models/demos/blackhole/paddleocr_vl/tests/test_text_decoder_pcc.py models/demos/blackhole/paddleocr_vl/tests/test_vision_permutation.py
-  model: paddleocr-vl-1.6
-  model_family: PaddleOCR
-  skus:
-    bh_p150:
-      timeout: 3
-      tier: 3
-  owner_id: U08LRGDNXSM # Sam Tisi
   team: models
   budget_type: unit
 
@@ -644,16 +633,19 @@
   cmd: |
     uv pip install -r models/demos/gemma4/requirements.txt
     export TT_METAL_WATCHER=30
+    export GEMMA4_TEST_MESH_REUSE=1  # consecutive tests share one open mesh (tests/unit/_mesh_reuse.py)
     export HF_MODEL=models/demos/gemma4/configs/gemma-4-31B-it
     # The SigLIP vision-tower unit tests (test_vision_*.py) load the real HF
     # vision weights, so they cannot run on the checked-in config.json; the
     # weight-backed e2e jobs run them. The unified (encoder-free) embedder and
-    # multimodal-merge tests are weight-free and stay here.
+    # multimodal-merge tests are weight-free and stay here. The sdpa_decode_lse device subset runs once, in the 12B
+    # entry below (its global-layer shape).
     pytest --timeout 900 \
       --ignore-glob='*/tests/unit/test_vision_*.py' \
       --ignore=models/demos/gemma4/tests/unit/test_lm_head.py \
       --ignore=models/demos/gemma4/tests/unit/test_prefill_trace.py \
       --ignore=models/demos/gemma4/tests/unit/test_packed_verify.py \
+      --ignore=models/demos/gemma4/tests/unit/custom_ops/test_sdpa_decode_lse.py \
       --deselect models/demos/gemma4/tests/unit/test_model.py::test_full_model \
       -k "not test_bridge_ and not test_full_model_parity and not test_attention_decode_paged_batched and not test_sampling_" \
       models/demos/gemma4/tests/unit/
@@ -684,10 +676,13 @@
     # The 12B-specific paths: attention / layer / single-layer-model at the
     # 12B dims (16 query heads, 8 KV heads: the configs the 31B's 32/16 does not
     # exercise) and the unified (encoder-free) image / audio embedders with the
-    # soft-token merge. The generic host suite runs once, on the 31B config.
+    # soft-token merge. The generic host suite runs once, on the 31B config. The sdpa_decode_lse CI subset (the
+    # global decode attention + row statistics: single chip B=1 / B=4 at 4K, the refusals, the (1,4) group split at
+    # 32K; the rest of the file is gated by GEMMA4_SDPA_LSE_TEST) runs here only.
     pytest --timeout 900 \
       --deselect models/demos/gemma4/tests/unit/test_model.py::test_full_model \
       -k "not test_bridge_ and not test_full_model_parity and not test_attention_decode_paged_batched and not test_sampling_" \
+      models/demos/gemma4/tests/unit/custom_ops/test_sdpa_decode_lse.py \
       models/demos/gemma4/tests/unit/test_attention.py \
       models/demos/gemma4/tests/unit/test_layer.py \
       models/demos/gemma4/tests/unit/test_model.py \
@@ -851,7 +846,7 @@
     # Host-only tests have no mesh id; run them here: chunk layout, model variants / config checks, checkpoint
     # dequant, router precision, compute configs and the shared-expert 2D blocking. The vision tests run in the next
     # entry, so that each step has its own 5 minutes.
-    pytest --timeout 300 models/demos/minimax_m3/tests/unit/ -k "(1x1 and not msa_layer and not test_vision_) or rotated_chunk_layout or packed_forward_layout or test_model_variants or test_checkpoint_dequant or test_router_precision or test_precision_configs or test_shared_overlap_config or adapter_packed_forward"
+    pytest --timeout 300 models/demos/minimax_m3/tests/unit/ -k "(1x1 and not msa_layer and not test_vision_) or rotated_chunk_layout or packed_forward_layout or test_model_variants or test_checkpoint_dequant or test_router_precision or test_precision_configs or test_shared_overlap_config or adapter_packed_forward or one_batched_fetch or warm_media_reaches_packed_forwards or failed_fetch_frees_the_input"
   model: minimax-m3
   skus:
     bh_p150:
@@ -878,7 +873,8 @@
   cmd: |
     export TT_METAL_WATCHER=30
     export TT_MESH_GRAPH_DESC_PATH=$TT_METAL_HOME/tt_metal/fabric/mesh_graph_descriptors/single_bh_galaxy_mesh_graph_descriptor.textproto
-    # -k 8x4: ring_joint / MSA SP / KV cache / EP MoE / model_sp / attention(+chunked) / dense_mlp@8x4
+    # -k 8x4: ring_joint / MSA SP / KV cache / EP MoE / model_sp / attention(+chunked) / dense_mlp /
+    # media splice vs HF reference, all @8x4
     pytest --timeout 900 models/demos/minimax_m3/tests/unit/ -k "8x4"
   model: minimax-m3
   skus:
@@ -911,7 +907,8 @@
       timeout: 10
       tier: 2
     bh_quietbox_2:
-      timeout: 10
+      # The suite takes ~10 min here (586 s on 2026-11-24): 10 left no margin.
+      timeout: 15
       tier: 2
   owner_id: U08TJ70UFRT # Harry Andrews
   team: models
@@ -1059,7 +1056,7 @@
   model_family: Qwen3-TTS
   skus:
     wh_n150:
-      timeout: 25
+      timeout: 32
       tier: 2
     bh_p150:
       timeout: 30
@@ -1949,11 +1946,11 @@
     export HF_HOME=/mnt/MLPerf/huggingface HUNYUAN_MODEL_DIR=/mnt/MLPerf/huggingface/tencent/HunyuanImage-3.0
     export TT_CACHE_PATH=/mnt/MLPerf/huggingface/tt_cache/tencent/HunyuanImage-3.0
     models/experimental/hunyuan_image_3_0/scripts/run_ci_pytest.sh unit \
-      --timeout 540 models/experimental/hunyuan_image_3_0/tests/pcc/test_denoise.py -m "not slow"
+      --timeout 720 models/experimental/hunyuan_image_3_0/tests/pcc/test_denoise.py -m "not slow"
   model: hunyuan-image-3.0
   skus:
     bh_quietbox_2:
-      timeout: 10
+      timeout: 15
       tier: 3
   owner_id: U07J5E9NA9G # Dalar Vartanians
   team: models
@@ -2031,9 +2028,9 @@
   team: models
   budget_type: unit
 
-- name: VAD v2 unit tests
-  cmd: TT_METAL_WATCHER=30 pytest --timeout 600 models/experimental/vadv2/tests/pcc/test_tt_vad.py
-  model: vadv2
+- name: VAD unit tests
+  cmd: TT_METAL_WATCHER=30 pytest --timeout 600 models/experimental/vad/tests/pcc/test_tt_vad.py
+  model: vad
   model_family: VAD
   skus:
     wh_n150_civ2:

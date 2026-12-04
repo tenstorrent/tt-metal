@@ -285,9 +285,9 @@ TRACED_PERF_MARGIN = 0.03
 UNTRACED_PERF_MARGIN = 0.05
 
 GLM_TRACED_BASELINE_CHUNK_TIMES_S = {
-    # GLM's MoE on the MoE block (ttnn.experimental.moe_block): CI run 44645427912 / job 135990820740
-    # (bh_sc1_high_power).
-    (78, 11, 10): [0.271, 0.263, 0.265, 0.261, 0.264, 0.264, 0.261, 0.260, 0.266, 0.267, 0.271],
+    # CI run 47040020059 / job 144029303051 (bh_sc1_high_power), ~11-13% faster per chunk than the
+    # previous baseline (CI run 44645427912, GLM's MoE moved onto ttnn.experimental.moe_block).
+    (78, 11, 10): [0.232, 0.229, 0.235, 0.233, 0.236, 0.235, 0.234, 0.235, 0.239, 0.239, 0.243],
 }
 # There is NO GLM_UNTRACED_BASELINE_CHUNK_TIMES_S, on purpose (way too many CI oscilations).
 
@@ -329,30 +329,30 @@ MISTRAL4_TRACED_BASELINE_CHUNK_TIMES_S: dict[tuple[int, int, int], list[float]] 
     ],
 }
 MISTRAL4_UNTRACED_BASELINE_CHUNK_TIMES_S: dict[tuple[int, int, int], list[float]] = {
-    # Cut on bh_sc1_high_power (run 41067008100 / job 124125611317), with the routed expert overlapped
-    # with combine_fabric2d. Host-dispatch bound and flat with depth, so this row catches an
+    # Cut on bh_sc1_high_power (run 45661695707 / job 139385717492, one sample), with the routed expert
+    # overlapped with combine_fabric2d. Host-dispatch bound and flat with depth, so this row catches an
     # eager-dispatch regression and cannot see MLA.
     (36, 20, 10): [
-        0.266,
-        0.266,
-        0.263,
-        0.263,
-        0.264,
-        0.264,
-        0.260,
-        0.264,
-        0.259,
-        0.261,
-        0.264,
-        0.266,
-        0.263,
-        0.264,
-        0.261,
-        0.262,
-        0.263,
-        0.260,
-        0.260,
-        0.261,
+        0.229,
+        0.228,
+        0.229,
+        0.229,
+        0.236,
+        0.236,
+        0.230,
+        0.228,
+        0.233,
+        0.232,
+        0.234,
+        0.234,
+        0.233,
+        0.235,
+        0.230,
+        0.229,
+        0.229,
+        0.228,
+        0.229,
+        0.228,
     ],
 }
 

@@ -207,7 +207,7 @@ void D2HSocket::init_config_buffer(const std::shared_ptr<MeshDevice>& mesh_devic
         .sub_device_id = std::nullopt,
     };
 
-    MeshBufferConfig config_mesh_buffer_specs = ReplicatedBufferConfig{
+    ReplicatedBufferConfig config_mesh_buffer_specs{
         .size = config_buffer_size,
     };
 
@@ -359,7 +359,6 @@ void D2HSocket::init_common(const std::shared_ptr<MeshDevice>& mesh_device) {
     sender_device_range_set.merge(MeshCoordinateRange(sender_core_.device_coord));
 
     const uint32_t pcie_alignment = pcie_alignment_;
-    TT_FATAL(fifo_size_ % pcie_alignment == 0, "FIFO size must be PCIe-aligned.");
 
     // The hugepage fallback segfaults on mock (sysmem is stubbed); force the pinned path.
     const auto& cluster = mesh_device->impl().metal_env().get_cluster();
@@ -447,6 +446,7 @@ D2HSocket::D2HSocket(
     process_scope_(scope),
     mesh_device_(mesh_device.get()),
     rank_owns_endpoint_(rank_owns_host_socket_endpoint(mesh_device.get(), sender_core)) {
+    TT_FATAL(fifo_size_ % pcie_alignment_ == 0, "FIFO size must be PCIe-aligned.");
     TT_FATAL(external_config.address != 0, "External config buffer address must be non-zero.");
     const uint32_t l1_alignment = mesh_device->impl().metal_env().get_hal().get_alignment(HalMemType::L1);
     TT_FATAL(
@@ -456,8 +456,32 @@ D2HSocket::D2HSocket(
         l1_alignment);
     config_buffer_address_ = external_config.address;
     sender_core_type_ = external_config.sender_core_type;
+    // Not collective, unlike the standard constructor: the profilers construct these sockets per local device.
+    if (!rank_owns_endpoint_) {
+        return;
+    }
     init_common(mesh_device);
 }
+
+D2HSocket::D2HSocket(
+    MeshDevice& mesh_device,
+    const MeshCoreCoord& sender_core,
+    uint32_t fifo_size,
+    const MeshBuffer& l1_buffer,
+    uint32_t l1_offset,
+    ProcessScope scope) :
+    D2HSocket(
+        mesh_device.shared_from_this(),
+        sender_core,
+        fifo_size,
+        ExternalConfigBuffer{
+            .address = static_cast<uint32_t>(host_socket_l1_region_address(
+                mesh_device,
+                sender_core,
+                l1_buffer,
+                l1_offset,
+                required_config_buffer_size(mesh_device.impl().metal_env().get_hal().get_alignment(HalMemType::L1))))},
+        scope) {}
 
 D2HSocket::D2HSocket(
     MeshDevice& mesh_device, const MeshCoreCoord& sender_l2cpu, uint32_t fifo_size, uint32_t config_buffer_address) :

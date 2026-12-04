@@ -35,7 +35,6 @@ _OPS_WITHOUT_DEST_ACC = {
     MathOperation.Gelu,
     MathOperation.GeluTanh,
     MathOperation.Hardsigmoid,
-    MathOperation.Log,
     MathOperation.Neg,
     MathOperation.Sin,
     MathOperation.Square,
@@ -203,7 +202,9 @@ def _get_approx_modes(mathop):
     fused_sort=lambda mathop: _get_fused_sort_modes(mathop),
     dest_sync=[DestSync.Half],
     input_dimensions=[
-        [128, 64],  # tile_cnt: 8
+        # tile_cnt: 8 (WH/BH) and 4 (a 32-bit Dest holds 4 tiles per section, as on Quasar)
+        [128, 64],
+        [64, 64],
     ],  # Specifying different input sizes to cover different tile counts
 )
 def test_perf_eltwise_unary_sfpu(
@@ -260,7 +261,7 @@ def test_perf_eltwise_unary_sfpu(
 
 # Extra slices for formats the main sweep does not cover. They must use
 # ALL_PERF_RUN_TYPES so this module's single CSV has one column schema.
-_EXTRA_SLICE_DIMS = [[128, 64]]  # tile_cnt: 8
+_EXTRA_SLICE_DIMS = [[128, 64], [64, 64]]  # tile_cnt: 8 and 4, as the main sweep
 
 # AddInt32/SubInt32 are perf-only until the int32-unary functional sweep is
 # unblocked (tt-llk #495); integer add/sub is covered via the binary path.
@@ -268,6 +269,8 @@ _INT32_UNARY_OPS = [
     MathOperation.AddInt32,
     MathOperation.SubInt32,
     MathOperation.AbsInt32,
+    MathOperation.UnaryMaxInt32,
+    MathOperation.UnaryMinInt32,
     MathOperation.ReluMin,
     MathOperation.BitwiseNot,
     MathOperation.LogicalNot,
