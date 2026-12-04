@@ -325,27 +325,16 @@ FORCE_INLINE void xp_io() {
         }
         qmk::mark(26);  // the other groups' partials arrived
     }
-    if (grp >= groups) {
-    } else if (grp > 0) {
+    // every group writes its own summed tiles (c % groups == grp) straight to the output (no hop through group 0)
+    if (grp < groups) {
         cb_wait_front(C::CB_OUT, 8);
-        const uint32_t ob = get_local_cb_interface(C::CB_OUT).fifo_limit - get_local_cb_interface(C::CB_OUT).fifo_size;
-        const uint32_t src = get_read_ptr(C::CB_OUT);
-        for (uint32_t c = grp; c < 8; c += groups) {
-            noc_async_write(src + c * C::OUT_TB, get_noc_addr(gx(0), gy(0), ob + c * C::OUT_TB), C::OUT_TB);
-        }
-        noc_async_write_barrier();
-        qmk::sem_inc(gx(0), gy(0), C::S_YO);
-        cb_pop_front(C::CB_OUT, 8);
-    } else {
-        cb_wait_front(C::CB_OUT, 8);
-        qmk::sem_wait_ge(C::S_YO, groups - 1);  // + the other groups' summed tiles
-        qmk::mark(27);                          // output tiles packed
+        qmk::mark(27);  // output tiles packed
         const uint32_t src = get_read_ptr(C::CB_OUT);
         if constexpr (C::OUT_MODE == 0) {
             constexpr auto targs = TensorAccessorArgs<C::CT>();
             constexpr auto oargs = TensorAccessorArgs<targs.next_compile_time_args_offset()>();
             const auto out = TensorAccessor(oargs, get_arg_val<uint32_t>(D0), C::OUT_TB);
-            for (uint32_t c = 0; c < 8; ++c) {
+            for (uint32_t c = grp; c < 8; c += groups) {
                 noc_async_write_page(8 * bank + c, out, src + c * C::OUT_TB);
             }
         } else {
@@ -353,7 +342,7 @@ FORCE_INLINE void xp_io() {
                 const uint32_t x = get_arg_val<uint32_t>(D0 + 5 * d), y = get_arg_val<uint32_t>(D0 + 5 * d + 1);
                 const uint32_t a = get_arg_val<uint32_t>(D0 + 5 * d + 2);
                 const uint32_t n0 = get_arg_val<uint32_t>(D0 + 5 * d + 3), n1 = get_arg_val<uint32_t>(D0 + 5 * d + 4);
-                for (uint32_t c = 0; c < 8; ++c) {
+                for (uint32_t c = grp; c < 8; c += groups) {
                     const uint32_t col = 8 * bank + c;
                     if (col >= n0 && col < n1) {
                         noc_async_write(src + c * C::OUT_TB, get_noc_addr(x, y, a + (col - n0) * C::OUT_TB), C::OUT_TB);
