@@ -271,7 +271,6 @@ set(TTNN_OP_EXPERIMENTAL_QUASAR_SRCS
     reduction/generic/device/reduce_op.cpp
     reduction/generic/device/reduce_op_device_operation.cpp
     reduction/generic/device/reduce_op_multi_core_h_program_factory.cpp
-    reduction/generic/device/reduce_op_multi_core_w_program_factory.cpp
     reduction/generic/device/reduce_op_single_core_hw_program_factory.cpp
     reduction/generic/device/welford_reduce_device_operation.cpp
     reduction/generic/device/welford_reduce_program_factory.cpp
