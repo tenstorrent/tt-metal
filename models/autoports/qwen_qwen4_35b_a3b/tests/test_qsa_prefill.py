@@ -66,6 +66,18 @@ def dev_selection(ttnn, qp, S):
     return rows[:S]
 
 
+# Bound on the device's k 1 / rms vs float64, derived (not fitted). Device arithmetic (qsa_pf_pro_compute.cpp): the
+# squares (1 rounding each), an elementwise accumulation over the row's 8 tiles (0 + first tile is exact: 7 rounded
+# adds), sfpu_reduce REDUCE_ROW over 32 columns (a 4-register tree add then 3 butterfly folds: 5 rounded adds per
+# element path), * 1/256 (exact), + eps (1 rounding), the SFPU rsqrt. Every operand is positive, so the mean square's
+# relative error is <= (1 + 7 + 5 + 1) eps_op = 14 eps_op; 1/sqrt halves it: 7 eps_op. eps_op = 2^-23 (one fp32 ulp:
+# covers both round-to-nearest and truncating SFPU arithmetic). The rsqrt itself (_calculate_sqrt_body_ RECIPROCAL,
+# constants 0x5f1110a0 / 2.2825186 / 2.2533049 + one Newton step), emulated exhaustively over x in [1, 4): max relative
+# error 0.62 * 2^-23 with round-to-nearest, 1.0006 * 2^-23 with truncation. Total 7 + 1.0006 = 8.0006 fp32 ulp
+# (first order; the second-order terms are ~1e-13).
+RK_BOUND = (7 + 1.0006) * 2.0**-23
+
+
 def xw_rk(ttnn, qp, n):
     """per chip: the device's raw projections [n, 3200] fp32, plus (prologue kernel, debug) the k unit's 1 / rms per row
     as column 3200"""
@@ -80,7 +92,7 @@ def check_caches(ttnn, qp, st, slot, raw_xw, pos_end, w, label):
     When the device's k 1 / rms is known (raw_xw column 3200), the oracle k rows take it in place of torch's RMSNorm
     reduction (the fp32 sum of squares is order-dependent: the device's order differs from torch's CPU order), so the
     reference reproduces the device's arithmetic and the 1-ulp check stays exact; that 1 / rms is checked separately
-    against a float64 reference (<= 8 fp32 ulp: summation order + the SFPU rsqrt)."""
+    against a float64 reference (RK_BOUND: derived from the device's summation depth and the SFPU rsqrt)."""
     from models.autoports.qwen_qwen4_35b_a3b.tt.qsa_prefill import C_END, C_IK, C_IQ, C_K, C_V
 
     bt = qp.state.bt[slot].long()
@@ -96,12 +108,17 @@ def check_caches(ttnn, qp, st, slot, raw_xw, pos_end, w, label):
             kx = xr[:pos_end, C_K:C_V]
             r64 = torch.rsqrt(kx.double().pow(2).mean(-1) + R.EPS)
             rrel = (rk.double() / r64 - 1).abs().max().item()
-            r_ok = rrel <= 8 * 2.0**-23
+            r_ok = rrel <= RK_BOUND
             ok &= r_ok
             cs, sn = R.rope_cos_sin(torch.arange(pos_end))
+            # information only (not a check): the end-to-end k rows vs torch's own fp32 RMSNorm order, in bf16 ulps
+            t_ = torch.arange(pos_end)
+            kv_dev = kvd[c].float().reshape(-1, 4, 512)[bt[t_ // 128] * 32 + (t_ % 128) // 4, t_ % 4][:, :256]
+            e2e = ((kv_dev - uc.kv[:pos_end, :256]).abs() / ulp_bf16(uc.kv[:pos_end, :256])).max().item()
+            print(f"  [{label}] chip {c}: (info) k rows vs torch-order RMSNorm: max {e2e:.3g} bf16 ulp")
             k_dev_order = R.rope((kx * rk[:, None]) * (1.0 + w.k_norm.float()), cs, sn)
             uc.kv[:pos_end, :256] = R.rnd(k_dev_order, torch.bfloat16)
-            print(f"  [{label}] chip {c}: device k 1 / rms vs float64 max rel {rrel:.3g} (<= 8 fp32 ulp {r_ok}); "
+            print(f"  [{label}] chip {c}: device k 1 / rms vs float64 max rel {rrel:.3g} (<= {RK_BOUND / 2.0**-23:.4f} fp32 ulp, derived: {r_ok}); "
                   f"oracle k rows use it")  # fmt: skip
         t = torch.arange(pos_end)
         page = bt[t // 128] * 32 + (t % 128) // 4
