@@ -50,6 +50,8 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
+#include <condition_variable>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
@@ -548,7 +550,8 @@ struct Job {
     pid_t daemon = -1;     // the launcher's daemon that started this rank
     std::string pmix_rank;  // PMIX_RANK, unset for the tool connection and given back to the program
     std::mutex mu;
-    std::vector<char> ended;     // the ranks whose program has ended
+    std::condition_variable heard_more;  // a rank's checks or have-all came in
+    std::vector<char> ended;             // the ranks whose program has ended
     std::vector<Report> checks;  // every rank's host checks (the cross-check before any program starts)
     std::vector<char> heard;     // the ranks whose checks are in
     std::vector<char> have_all;  // the ranks that have every rank's checks
@@ -596,6 +599,7 @@ void on_peer(const std::string& what) {
                 space == std::string::npos ? "" : rest.substr(space + 1)};
             g_job.heard[rank] = 1;
         }
+        g_job.heard_more.notify_all();
         return;
     }
     if (std::sscanf(what.c_str(), "have-all %d", &rank) == 1) {
@@ -603,6 +607,7 @@ void on_peer(const std::string& what) {
         if (rank >= 0 && rank < static_cast<int>(g_job.have_all.size())) {
             g_job.have_all[rank] = 1;
         }
+        g_job.heard_more.notify_all();
         return;
     }
     if (std::sscanf(what.c_str(), "%15s %d %d %d %n", kind, &rank, &code, &sig, &used) < 3 || rank < 0) {
@@ -932,6 +937,12 @@ constexpr RankCheck kRankChecks[] = {
     {on_roce, roce_problem},
 };
 
+// Whether any check applies to this job: the same for every rank, since each decides from the launch line's
+// environment (a TCP job has none, so it skips the cross-check and starts as fast as without it).
+bool any_check_applies() {
+    return std::any_of(std::begin(kRankChecks), std::end(kRankChecks), [](const RankCheck& c) { return c.applies(); });
+}
+
 Report run_checks() {
     for (const RankCheck& check : kRankChecks) {
         if (Report r = check.applies() ? check.problem() : Report{}; r.code != ReportCode::NONE) {
@@ -942,34 +953,51 @@ Report run_checks() {
     return {ReportCode::NONE, host_name(), ""};
 }
 
-// The cross-check: send this rank's checks to every rank and wait for all of theirs. Re-sent every 200 ms, then
-// "have-all" until every rank has them all, so a rank that connects late still gets everything. False on a timeout.
+// The cross-check: send this rank's checks to every rank and wait for all of theirs, waking as each comes in. Re-sent
+// every 200 ms, so a rank that connects late still gets them; "have-all" goes out as soon as this rank has every
+// rank's, and the wait ends once every rank has said it. False on a timeout.
 bool exchange(const Report& mine) {
+    using Clock = std::chrono::steady_clock;
     const size_t n = g_job.checks.size();
     const std::string me = std::to_string(g_job.me);
     const std::string check = "check " + me + " " + std::to_string(static_cast<int>(mine.code)) + " " + mine.host +
                               (mine.detail.empty() ? "" : " " + mine.detail);
-    for (double waited = 0.0; waited < kCheckTimeoutS; waited += 0.2) {
-        bool all = false;
-        bool done = false;
-        {
-            std::lock_guard<std::mutex> lock(g_job.mu);
-            g_job.checks[g_job.me] = mine;
-            g_job.heard[g_job.me] = 1;
-            all = static_cast<size_t>(std::count(g_job.heard.begin(), g_job.heard.end(), 1)) == n;
-            g_job.have_all[g_job.me] = all ? 1 : 0;
-            done = static_cast<size_t>(std::count(g_job.have_all.begin(), g_job.have_all.end(), 1)) == n;
-        }
-        tell(check);
-        if (all) {
+    {
+        std::lock_guard<std::mutex> lock(g_job.mu);
+        g_job.checks[g_job.me] = mine;
+        g_job.heard[g_job.me] = 1;
+    }
+    const auto deadline = Clock::now() + std::chrono::duration<double>(kCheckTimeoutS);
+    auto resend = Clock::now();
+    bool said_have_all = false;
+    std::unique_lock<std::mutex> lock(g_job.mu);
+    for (;;) {
+        const bool all = static_cast<size_t>(std::count(g_job.heard.begin(), g_job.heard.end(), 1)) == n;
+        g_job.have_all[g_job.me] = all ? 1 : 0;
+        const bool done = all && static_cast<size_t>(std::count(g_job.have_all.begin(), g_job.have_all.end(), 1)) == n;
+        const bool say_have_all = all && !said_have_all;
+        const bool resend_now = Clock::now() >= resend;
+        lock.unlock();  // tell() must not hold the lock: this rank's own event comes back through on_peer
+        if (say_have_all) {
             tell("have-all " + me);  // sent before leaving: a rank waiting on this one's have-all gets it
+            said_have_all = true;
         }
         if (done) {
             return true;
         }
-        ::usleep(200000);
+        if (Clock::now() >= deadline) {
+            return false;
+        }
+        if (resend_now) {
+            tell(check);
+            if (said_have_all) {
+                tell("have-all " + me);
+            }
+            resend = Clock::now() + std::chrono::milliseconds(200);
+        }
+        lock.lock();
+        g_job.heard_more.wait_for(lock, std::chrono::milliseconds(20));
     }
-    return false;
 }
 
 // Whether this rank may start its program: 0 when every rank's host checks passed, else 1 once this rank has said why
@@ -1094,16 +1122,20 @@ int main(int argc, char** argv) {
         g_job.have_all.assign(size, 0);
     }
     // This host's checks, cross-checked with every rank's before any program starts: the PMIx connection comes first,
-    // and the program gets PMIX_NAMESPACE / PMIX_RANK back (the tool connection unset them).
-    const Report mine = run_checks();
-    connect_tool(daemon);
-    if (const int code = cross_check(mine); code != 0) {
-        disconnect();
-        return code;
-    }
-    if (g_job.tool) {
-        ::setenv("PMIX_NAMESPACE", g_job.nspace.c_str(), 1);
-        ::setenv("PMIX_RANK", g_job.pmix_rank.c_str(), 1);
+    // and the program gets PMIX_NAMESPACE / PMIX_RANK back (the tool connection unset them). With no check for this
+    // job, the connection comes after the fork, while the program starts.
+    const bool checking = any_check_applies();
+    if (checking) {
+        const Report mine = run_checks();
+        connect_tool(daemon);
+        if (const int code = cross_check(mine); code != 0) {
+            disconnect();
+            return code;
+        }
+        if (g_job.tool) {
+            ::setenv("PMIX_NAMESPACE", g_job.nspace.c_str(), 1);
+            ::setenv("PMIX_RANK", g_job.pmix_rank.c_str(), 1);
+        }
     }
     const pid_t child = ::fork();
     if (child < 0) {
@@ -1158,6 +1190,9 @@ int main(int argc, char** argv) {
         ::fcntl(events_pipe[1], F_SETFL, O_NONBLOCK);  // a program that never reads them never blocks this wrapper
     }
     g_job.events_fd = events_pipe[1];
+    if (!checking) {
+        connect_tool(daemon);
+    }
 
     // Wait for the program, reading what it writes on TT_RUN_RANK_FD as it writes it. A crash still writing its core
     // dump is ended after 10 s, at once when the job is stopping. A program still running the stop grace after a stop
