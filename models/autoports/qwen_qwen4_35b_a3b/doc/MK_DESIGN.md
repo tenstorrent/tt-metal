@@ -761,8 +761,10 @@ earlier in the same program); NCRISC waits, then releases the TRISC through a 1-
     (--per-layer --forced: every layer >= 0.9998 on golden input).
   - Tie-aware gate (--tie-e2e + tests/tie_ref.py in ref_env): the fp32 reference follows the device's routing only at
     near-ties (gap < 2 x 0.0095, judged on the device's own input to the layer); against it logits pcc 0.99946-0.99973
-    at every step, top-1 8 / 8, KL mean 0.0006; 17 accepted flips, 2 above the bound on the reference's trajectory
-    (L31 / L33 at t7: 0.0200 / 0.0222) being re-judged on the device's input.
+    at every step, top-1 8 / 8, KL mean 0.0006: PASS, 19 accepted flips, 0 rejected. Judged on the reference's
+    trajectory two flips were above the bound (L31 / L33 at t7: 0.0200 / 0.0222); on the device's own input their
+    fp32 router gap is 0.0026 / 0: upstream drift, not router error.
+  - With the 200 KB window: 6.07 ms/step (ctx ~200), 6.38 ms (ctx 4096, util 0.31), 7.09 ms (ctx 32000, util 0.28).
   - Time per step, traced: 7.44 ms with the 96 KB kernel config window (~41 us between programs: a program's
     config ~70+ KB filled the window, so the next one's was written after it finished); 6.06 ms with 200 KB (gap
     0.2 us; sweep 160 / 176 / 184 / 192 KB still left 32-37 us at GDN <-> QSA boundaries). DRAM floor 1.963 ms
