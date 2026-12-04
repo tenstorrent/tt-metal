@@ -366,24 +366,33 @@ MeshPlacement build_placement(
         return total;
     };
     // Assign port and worker roles together. The first chip's assignment also seeds the mesh-wide role labels.
-    auto assign_chip = [&](const ChipPlacement& chip, const auto& hops, auto apply) {
-        std::vector<std::pair<uint32_t, RoleRef>> roles;
-        std::vector<std::vector<int64_t>> costs;
-        for (uint32_t role = 0; role < 2; ++role) {
-            for (const auto& r : chip_roles(chip, role)) {
-                roles.emplace_back(role, r);
-                auto& row = costs.emplace_back(hops[r.d * L + r.l]);
-                for (auto& cost : row) {
-                    cost *= role_weight(role);
+    // `barrier`: a core index that must take one of the chip's worker roles (planner 0, the same core on every chip).
+    // Returns the cost, which with a barrier carries a penalty that depends only on the chip's worker count.
+    auto assign_chip =
+        [&](const ChipPlacement& chip, const auto& hops, auto apply, std::optional<size_t> barrier = std::nullopt) {
+            std::vector<std::pair<uint32_t, RoleRef>> roles;
+            std::vector<std::vector<int64_t>> costs;
+            for (uint32_t role = 0; role < 2; ++role) {
+                for (const auto& r : chip_roles(chip, role)) {
+                    roles.emplace_back(role, r);
+                    auto& row = costs.emplace_back(hops[r.d * L + r.l]);
+                    for (size_t j = 0; j < row.size(); ++j) {
+                        row[j] *= role_weight(role);
+                        // every worker role but one off the barrier costs kForbidden, a TX role on it too
+                        if (barrier && (role == 0) == (j == *barrier)) {
+                            row[j] += kForbidden;
+                        }
+                    }
                 }
             }
-        }
-        TT_FATAL(roles.size() <= cores.size(), "sparse_kv_dispatch: too few grid cores for the port cores");
-        const auto columns = min_cost_assignment(costs, nullptr);
-        for (size_t i = 0; i < roles.size(); ++i) {
-            apply(roles[i].first, roles[i].second, columns[i]);
-        }
-    };
+            TT_FATAL(roles.size() <= cores.size(), "sparse_kv_dispatch: too few grid cores for the port cores");
+            int64_t total = 0;
+            const auto columns = min_cost_assignment(costs, &total);
+            for (size_t i = 0; i < roles.size(); ++i) {
+                apply(roles[i].first, roles[i].second, columns[i]);
+            }
+            return total;
+        };
     // A chip's ports come from the fabric routes, which cover the whole mesh; its NoC hops to them need the chip
     // itself, which only its owning host can query. So each rank computes the hop tables of its own chips and the ranks
     // exchange them (as the MoE block places its ports): every rank places every chip from the same numbers and builds
@@ -518,14 +527,54 @@ MeshPlacement build_placement(
         return true;
     };
     placement.shared = request_shared && place_union();
+    // Per chip (no shared program): each chip's own min-cost roles. Planner 0 (the barrier) must be one core that is a
+    // worker on every chip; the chips' own optima need not share one (their hops differ with harvesting and with the
+    // ports they have, e.g. a torus's line-axis edge rows). If they share none, every chip is placed again with a
+    // worker on one barrier core: of the cores some chip already uses as a worker, the one with the lowest weighted NoC
+    // hop cost over the mesh.
+    auto place_chips = [&](std::optional<size_t> barrier) {
+        int64_t total = 0;
+        for (size_t i = 0; i < chips.size(); ++i) {
+            total += assign_chip(
+                chips[i],
+                hops[i],
+                [&](uint32_t role, const RoleRef& r, size_t column) { set_role(chips[i], role, r, cores[column]); },
+                barrier);
+        }
+        return total;
+    };
+    auto chip_workers = [&](const ChipPlacement& chip) {
+        std::set<size_t> on;
+        for (const auto& r : chip_roles(chip, 1)) {
+            on.insert(std::ranges::find(cores, chip.w[r.d][r.l][r.k]) - cores.begin());
+        }
+        return on;
+    };
+    std::optional<size_t> chosen_barrier;
+    if (!placement.shared) {
+        place_chips(std::nullopt);
+        std::set<size_t> common = chip_workers(chips.front()), candidates;
+        for (const auto& chip : chips) {
+            const auto on = chip_workers(chip);
+            std::erase_if(common, [&](size_t j) { return !on.contains(j); });
+            candidates.insert(on.begin(), on.end());
+        }
+        if (common.empty()) {
+            std::optional<std::pair<int64_t, size_t>> best;
+            for (const size_t j : candidates) {
+                const int64_t cost = place_chips(j);
+                if (!best || cost < best->first) {
+                    best = {cost, j};
+                }
+            }
+            TT_FATAL(best.has_value(), "sparse_kv_dispatch: no worker cores to place planner 0 on");
+            place_chips(best->second);
+            chosen_barrier = best->second;
+        }
+    }
     std::set<CoreCoord> common_workers;
     for (size_t i = 0; i < chips.size(); ++i) {
         auto& chip = chips[i];
-        if (!placement.shared) {
-            assign_chip(chip, hops[i], [&](uint32_t role, const RoleRef& r, size_t column) {
-                set_role(chip, role, r, cores[column]);
-            });
-        }
         for (const auto& r : chip_roles(chip, 0)) {
             chip.port_cores.push_back(chip.tx[r.d][r.l]);
         }
@@ -546,7 +595,8 @@ MeshPlacement build_placement(
         placement.max_planners = std::max(placement.max_planners, planners);
     }
     TT_FATAL(!common_workers.empty(), "sparse_kv_dispatch: no worker core common to every chip for planner 0");
-    placement.barrier = *common_workers.begin();
+    placement.barrier = chosen_barrier ? cores[*chosen_barrier] : *common_workers.begin();
+    TT_FATAL(common_workers.contains(placement.barrier), "sparse_kv_dispatch: planner 0 is not a worker on every chip");
     return placement;
 }
 

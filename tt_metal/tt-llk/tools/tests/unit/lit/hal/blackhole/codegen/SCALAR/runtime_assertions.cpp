@@ -131,3 +131,56 @@ extern "C" __attribute__((noinline, used)) void compare_runtime_destination_inva
 
 // CHECK-LABEL: <compare_runtime_destination_invalid>:
 // CHECK: ebreak
+
+extern "C" __attribute__((noinline, used)) void store_stream_runtime_address_valid()
+{
+    scalar::store_stream(hal::gpr<4>(), std::uint32_t {0xFFB40000u});
+    scalar::store_stream(hal::gpr<4>(), std::uint32_t {0xFFB7FFFCu});
+}
+
+// CHECK-LABEL: <store_stream_runtime_address_valid>:
+// CHECK-NOT: ebreak
+// CHECK: ret
+// CHECK-NOT: ebreak
+
+extern "C" __attribute__((noinline, used)) void store_stream_runtime_address_below_invalid()
+{
+    scalar::store_stream(hal::gpr<4>(), std::uint32_t {0xFFB3FFFCu});
+}
+
+// CHECK-LABEL: <store_stream_runtime_address_below_invalid>:
+// CHECK: ebreak
+
+extern "C" __attribute__((noinline, used)) void store_stream_runtime_address_above_invalid()
+{
+    scalar::store_stream(hal::gpr<4>(), std::uint32_t {0xFFB80000u});
+}
+
+// CHECK-LABEL: <store_stream_runtime_address_above_invalid>:
+// CHECK: ebreak
+
+extern "C" __attribute__((noinline, used)) void store_stream_runtime_address_unaligned_invalid()
+{
+    scalar::store_stream(hal::gpr<4>(), std::uint32_t {0xFFB40002u});
+}
+
+// CHECK-LABEL: <store_stream_runtime_address_unaligned_invalid>:
+// CHECK: ebreak
+
+extern "C" __attribute__((noinline, used)) void store_stream_runtime_gpr_valid()
+{
+    scalar::store_stream<0xFFB40000u>(hal::gpr(std::uint32_t {63}));
+}
+
+// CHECK-LABEL: <store_stream_runtime_gpr_valid>:
+// CHECK-NOT: ebreak
+// CHECK: ret
+// CHECK-NOT: ebreak
+
+extern "C" __attribute__((noinline, used)) void store_stream_runtime_gpr_invalid()
+{
+    scalar::store_stream<0xFFB40000u>(hal::gpr(std::uint32_t {64}));
+}
+
+// CHECK-LABEL: <store_stream_runtime_gpr_invalid>:
+// CHECK: ebreak

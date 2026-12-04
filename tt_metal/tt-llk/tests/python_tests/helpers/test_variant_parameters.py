@@ -828,6 +828,16 @@ class CUSTOM_MM_UNINIT(TemplateParameter):
 
 
 @dataclass
+class CUSTOM_MM_CLEAR_SRC(TemplateParameter):
+    """``CUSTOM_MM_CLEAR_SRC``: the clear_src the custom_mm / compressed_custom_mm unpack and math inits run with."""
+
+    clear_src: bool = True
+
+    def convert_to_cpp(self) -> str:
+        return f"constexpr bool CUSTOM_MM_CLEAR_SRC = {str(self.clear_src).lower()};"
+
+
+@dataclass
 class CUSTOM_MM_LAYOUT(TemplateParameter):
     """``CUSTOM_MM_LAYOUT``: the ckernel::CustomMmDestLayout a custom_mm test kernel runs, as its underlying value."""
 
@@ -2115,6 +2125,8 @@ class SRCA_REUSE_COUNT(RuntimeParameter):
 
 @dataclass
 class PARTIAL_FACE(RuntimeParameter):
+    # Only PARTIAL_FACE_PACK is read by C++ sources. PARTIAL_FACE_A/B/MATH are perf-schema-only: they
+    # feed the partial_a/partial_b/partial_face_math perf columns (see helpers/perf/test_schemas.py).
     partial_a: bool = False
     partial_face_pack: bool = False
     partial_b: bool = False

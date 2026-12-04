@@ -119,6 +119,7 @@ void kernel_main() {
     constexpr uint32_t dfb_ex_partial_id = tt::CBIndex::c_8;
     constexpr uint32_t dfb_ex_id = tt::CBIndex::c_9;
     constexpr uint32_t dfb_ex_external_id = tt::CBIndex::c_10;
+    constexpr uint32_t dfb_ex_global_id = tt::CBIndex::c_15;
     constexpr uint32_t dfb_in0_id = tt::CBIndex::c_0;
     constexpr uint32_t dfb_repack_id = tt::CBIndex::c_11;
     constexpr uint32_t dfb_repack_out_id = tt::CBIndex::c_12;
@@ -127,6 +128,7 @@ void kernel_main() {
     DataflowBuffer dfb_ex_partial(dfb_ex_partial_id);
     DataflowBuffer dfb_ex(dfb_ex_id);
     DataflowBuffer dfb_ex_external(dfb_ex_external_id);
+    DataflowBuffer dfb_ex_global(dfb_ex_global_id);
     const DataflowBuffer dfb_in0(dfb_in0_id);
     DataflowBuffer dfb_repack(dfb_repack_id);
     DataflowBuffer dfb_repack_out(dfb_repack_out_id);
@@ -224,11 +226,23 @@ void kernel_main() {
                 dfb_ex.wait_front(1);
                 dfb_ex_partial.pop_front(1);
 
+                // Compute wrote the combined statistic into dfb_ex. The reader fills dfb_ex_global on every
+                // core (here and in the receivers' reader), so compute only ever reads dfb_ex_global.
+                // dfb_ex_global sits at the same address on every core and is pushed the same number of times,
+                // so this core's write pointer is also each receiver's.
                 const uint32_t l1_read_addr_ex = dfb_ex.get_read_ptr();
+                dfb_ex_global.reserve_back(1);
+                const UnicastEndpoint ex_self_ep;
+                noc.async_read(
+                    ex_self_ep,
+                    CoreLocalMem<uint32_t>(dfb_ex_global.get_write_ptr()),
+                    single_tile_size_bytes,
+                    {.noc_x = my_x[noc.get_noc_id()], .noc_y = my_y[noc.get_noc_id()], .addr = l1_read_addr_ex},
+                    {});
                 if (has_mid_receivers) {
                     noc.async_write_multicast(
                         CoreLocalMem<uint32_t>(l1_read_addr_ex),
-                        read_ptr_view(dfb_ex),
+                        dfb_ex_global,
                         num_bytes_read,
                         num_mcast_cores_mid_group,
                         {},
@@ -252,7 +266,7 @@ void kernel_main() {
                 if (has_first_receivers) {
                     noc.async_write_multicast(
                         CoreLocalMem<uint32_t>(l1_read_addr_ex),
-                        read_ptr_view(dfb_ex),
+                        dfb_ex_global,
                         num_bytes_read,
                         num_mcast_cores_first_group,
                         {},
@@ -275,7 +289,7 @@ void kernel_main() {
                 if (has_mcast_last_group) {
                     noc.async_write_multicast(
                         CoreLocalMem<uint32_t>(l1_read_addr_ex),
-                        read_ptr_view(dfb_ex),
+                        dfb_ex_global,
                         num_bytes_read,
                         num_mcast_cores_last_group,
                         {},
@@ -295,6 +309,8 @@ void kernel_main() {
                         false);
                 }
                 noc.async_write_barrier();
+                noc.async_read_barrier();
+                dfb_ex_global.push_back(1);
                 dfb_ex.pop_front(1);
             }
         }
