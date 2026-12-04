@@ -2289,11 +2289,13 @@ def _trace_b_backend(ft):
     return Key, TS
 
 
-def test_traced_final_chunk_finish_trace_and_last_out_ownership(env):
+@pytest.mark.parametrize("by_key", [False, True])
+def test_traced_final_chunk_finish_trace_and_last_out_ownership(env, by_key):
     """trace B: after a REPLAYED final chunk (rt.last_out_traced, last_out = that key's kept output) the wire never frees last_out; the
     tail's finish is its own trace per final key, captured in the capture pass right after the key, replayed afterwards (finish_host with
     own=False); after the freeze a final key without a finish trace takes PTail.finish (which never frees last_out); an eager final chunk
-    is freed as before"""
+    is freed as before. by_key (perf-trace keepbuf, c9z trackgate): the kept output is the size's persistent buffer (the trace's rec.out
+    is None) and the runtime names the replayed key in rt.last_out_key; the wire drops it with last_out"""
     ft, m, p, st, tl, be = mk()
     Key, TS = _trace_b_backend(ft)
     rt = p.runtime
@@ -2326,11 +2328,13 @@ def test_traced_final_chunk_finish_trace_and_last_out_ownership(env):
             key = Key(CH, "zone_p+out")
             if key not in ts.traces:
                 ts.traces[key] = type("R", (), {})()
-                ts.traces[key].out = rt.last_out
+                ts.traces[key].out = None if by_key else rt.last_out
                 kept["out"] = rt.last_out
             else:
                 ft.deallocate(rt.last_out)  # (the fake made a new one: the trace's kept output stands for it)
-            rt.last_out, rt.last_out_traced = ts.traces[key].out, True
+            rt.last_out, rt.last_out_traced = kept["out"], True
+            if by_key:
+                rt.last_out_key = key
 
     rt.prefill_chunk = prefill
     pp = pp_of(be)
@@ -2339,7 +2343,7 @@ def test_traced_final_chunk_finish_trace_and_last_out_ownership(env):
     assert out[2][0] == 2000 + 6000 % 997
     assert ("capture", "zone_p+out+fin") in ts.log and ("run", "zone_p+out+fin") in ts.log
     assert kept["out"].is_allocated(), "a trace-owned last_out was freed"
-    assert rt.last_out is None and not rt.last_out_traced
+    assert rt.last_out is None and not rt.last_out_traced and getattr(rt, "last_out_key", None) is None
     rt.ptrace_capture, ts.frozen = False, True
     ts.log.clear()
     calls.clear()

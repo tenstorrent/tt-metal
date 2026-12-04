@@ -1406,8 +1406,11 @@ class PoneBackend:
         ts = getattr(rt, "ptraces", None)
         if not (getattr(tail, "trace", False) and getattr(rt, "last_out_traced", False) and ts is not None):
             return tail.finish(rt.last_out, r.last_lo)
-        key = next((k for k, rec in ts.traces.items() if rec.out is rt.last_out), None)
-        if key is None:
+        # (perf-trace keepbuf: the replayed final's key; its kept output is the size's persistent buffer, rec.out is None)
+        key = getattr(rt, "last_out_key", None)
+        if key is None:  # (a runtime without it: the key whose kept output last_out is)
+            key = next((k for k, rec in ts.traces.items() if rec.out is not None and rec.out is rt.last_out), None)
+        if key is None or key not in ts.traces:
             return tail.finish(rt.last_out, r.last_lo)
         fkey = dataclasses.replace(key, kind=f"{key.kind}+fin")
         tail.finish_check(r.last_lo)
@@ -1433,6 +1436,8 @@ class PoneBackend:
                 self.p.model.free(lo)
             rt.last_out = None
         rt.last_out_traced = False
+        if hasattr(rt, "last_out_key"):
+            rt.last_out_key = None
 
     def _release(self, u, r):
         self._drop_halos(u)

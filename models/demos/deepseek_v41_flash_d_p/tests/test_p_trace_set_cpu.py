@@ -637,3 +637,204 @@ def test_win_sig_marks_a_pin_sourced_carry():
     assert AD._win_sig(st_p, 0) == ((20,), ())  # (start 0: no carry)
     kept_ = types.SimpleNamespace(window={0: cache(kept=True, pin_at=15360)})
     assert AD._win_sig(kept_, 15360) == ((), (0,))  # (a kept tail is the carry, not the pin)
+
+
+class _Dev:
+    """a fake device allocator for the kept-output tests: tensors with addresses; buffer nodes while a graph capture is open"""
+
+    def __init__(self):
+        self.next, self.live, self.graph, self.log = 0x1000, {}, None, []
+
+    def new(self, shape, dtype="bf16", layout="TILE"):
+        t = _DT(self, self.next, tuple(shape), dtype, layout)
+        self.next += 0x100
+        self.live[t.a] = t
+        if self.graph is not None:
+            self.graph.append(_node("buffer_allocate", t.a, 64))
+        return t
+
+    def free(self, t):
+        if self.live.pop(t.a, None) is not None and self.graph is not None:
+            self.graph.append(_node("buffer_deallocate", t.a))
+
+
+class _DT:
+    def __init__(self, dev, a, shape, dtype, layout):
+        self.dev, self.a, self.shape, self.dtype, self.layout, self.v = dev, a, shape, dtype, layout, None
+
+    def memory_config(self):
+        return "DRAM"
+
+    def buffer_address(self):
+        return self.a
+
+    def is_allocated(self):
+        return self.a in self.dev.live
+
+
+class _H:
+    def __init__(self, streams, pre, stats=None):
+        self.streams, self.pre, self.stats = streams, pre, stats
+
+
+def _kept_rig(monkeypatch, rows=4):
+    """a DS41PrefillRuntime with a fake ttnn / model / device: P traces on, nothing captured (the boot warm)"""
+    from models.demos.deepseek_v41_flash_d_p.tt import p_trace_set as PTP
+    from models.demos.deepseek_v41_flash_d_p.tt.runners import adapter as AD
+
+    monkeypatch.delenv("PONE_P_TRACE_RING_CARRY", raising=False)
+    dev = _Dev()
+    m = types.ModuleType("ttnn")
+
+    def begin_graph(mode):
+        dev.graph = []
+
+    def end_graph():
+        g, dev.graph = dev.graph, None
+        return g
+
+    m.graph = types.SimpleNamespace(
+        RunMode=types.SimpleNamespace(NORMAL="normal"), begin_graph_capture=begin_graph, end_graph_capture=end_graph
+    )
+    m.begin_trace_capture = lambda mesh, cq_id: (dev.log.append("begin"), 7)[1]
+    m.end_trace_capture = lambda mesh, tid, cq_id: dev.log.append("end")
+    m.execute_trace = lambda mesh, tid, cq_id, blocking: dev.log.append(("exec", tid))
+    m.release_trace = lambda mesh, tid: None
+    m.Shape = tuple
+    m.uint32, m.ROW_MAJOR_LAYOUT = "u32", "RM"
+    m.ShardTensor2dMesh = lambda *a, **k: None
+    m.from_torch = lambda *a, **k: "host"
+    m.copy_host_to_device_tensor = lambda h, t: None
+    m.allocate_tensor_on_device = lambda shape, dtype, layout, d, mc: dev.new(shape, dtype, layout)
+
+    def copy(src, dst):
+        assert src.is_allocated() and dst.is_allocated() and src.shape == dst.shape and src.dtype == dst.dtype
+        dst.v = src.v
+        dev.log.append(("copy", src.a, dst.a))
+
+    m.copy = copy
+
+    class Model:
+        vocab, sp, chunk = 100, 2, 8
+
+        def embed(self, _, start, dev_ids=None):
+            return _H(dev.new((1, 1, rows, 16)), dev.new((1, 1, rows, 24), "f32"))
+
+        def layer(self, i, h, start, st, end=None):
+            o = _H(dev.new((1, 1, rows, 16)), dev.new((1, 1, rows, 24), "f32"))
+            o.streams.v = (h.streams.v or 0) + 1
+            return o
+
+        def free(self, h):
+            dev.free(h.streams)
+            dev.free(h.pre)
+
+        def end_chunk(self, st):
+            pass
+
+    rt = object.__new__(AD.DS41PrefillRuntime)
+    rt._ttnn, rt.model, rt.mesh_device = m, Model(), types.SimpleNamespace(shape=(2, 4))
+    rt.config, rt.layer_ids = types.SimpleNamespace(chunk_size=8), [0, 1]
+    rt.ptraces = PTP.PTraceSet("mesh", ttnn=m, cs=None, log=lambda *_: None)
+    rt.ptraces.graph_check = True
+    rt.ptrace_capture, rt._ptrace_books, rt.ptrace_why = False, {}, {}
+    rt._kept, rt._kept_bad = {}, set()
+    rt.last_out, rt.last_out_traced, rt.last_out_key = None, False, None
+    rt._ptrace_ids = dev.new((2, 4), "u32", "RM")
+    return rt, dev, PTP
+
+
+def _final_h(rt, dev, v=5):
+    h = _H(dev.new((1, 1, 4, 16)), dev.new((1, 1, 4, 24), "f32"))
+    h.streams.v = v
+    return h
+
+
+def test_kept_output_buffer_allocated_in_the_warm_only(monkeypatch, expect_error):
+    """c9z trackgate [M .46 g4k2]: the kept output's persistent DevH per size is allocated by the size's first eager final in the boot
+    warm (P traces on, nothing captured): its copy program built there, last_out = the buffer (never freed by the caller); a later eager
+    final hands over its own output as before; no allocation after a capture or inside one (eager finals then keep their own output)
+    """
+    rt, dev, PTP = _kept_rig(monkeypatch)
+    h = _final_h(rt, dev, 5)
+    rt._keep_eager(h)
+    kb = rt._kept[8]
+    assert rt.last_out is kb and rt.last_out_traced and rt.last_out_key is None
+    assert not h.streams.is_allocated() and not h.pre.is_allocated() and kb.streams.v == 5
+    assert [x[0] for x in dev.log if isinstance(x, tuple)] == ["copy", "copy"]
+    h2 = _final_h(rt, dev, 6)
+    rt._keep_eager(h2)  # (the buffer exists: the eager final's own output, the caller's to free)
+    assert rt.last_out is h2 and not rt.last_out_traced and rt._kept[8] is kb and kb.streams.v == 5 and not rt._kept_bad
+    rt.config.chunk_size = 16  # (another size's first final AFTER a capture: no persistent allocation)
+    rt.ptraces.traces[PTP.TraceKey(8, "cold", False, -1)] = object()
+    n_live = len(dev.live)
+    h3 = _final_h(rt, dev, 7)
+    rt._keep_eager(h3)
+    assert rt.last_out is h3 and not rt.last_out_traced and 16 not in rt._kept and len(dev.live) == n_live + 2
+    rt.ptraces.traces.clear()
+    PTP.CAPTURING[0] = True
+    try:
+        with expect_error(RuntimeError, "boot warm"):
+            rt._kept_into(_final_h(rt, dev))
+    finally:
+        PTP.CAPTURING[0] = False
+    rt.ptraces = None  # (P traces off: the default path, unchanged)
+    h4 = _final_h(rt, dev, 8)
+    rt._keep_eager(h4)
+    assert rt.last_out is h4 and not rt.last_out_traced and 16 not in rt._kept
+
+
+def test_kept_output_spec_mismatch_keeps_the_size_eager(monkeypatch):
+    """a second warm final of the size whose output has other specs: the size is marked and its final keys run eager (a trace cannot
+    copy into a buffer of another shape)"""
+    rt, dev, PTP = _kept_rig(monkeypatch)
+    rt._keep_eager(_final_h(rt, dev))
+    odd = _H(dev.new((1, 1, 2, 16)), dev.new((1, 1, 2, 24), "f32"))
+    rt._keep_eager(odd)
+    assert rt.last_out is odd and not rt.last_out_traced and rt._kept_bad == {8}
+    rt.ptrace_capture = True
+    key = PTP.TraceKey(8, "zone_p+out", False, -1)
+    st = types.SimpleNamespace(window={}, compress={})
+    assert rt._ptrace_chunk(key, st, 16, 20, torch_ids()) is False
+    assert rt.ptrace_why == {"kept output specs differ across finals": 1} and not rt.ptraces.traces
+
+
+def torch_ids():
+    import torch
+
+    return torch.zeros(8, dtype=torch.int64)
+
+
+def test_no_capture_leaves_a_live_allocation(monkeypatch):
+    """c9z trackgate [M .46 g4k2]: a final '+out' key's capture copies the last layer's output into the size's persistent kept DevH and
+    frees it inside the trace: every buffer allocated in the capture is freed in it (the graph check finds none kept, and the device
+    allocator holds the same buffers before and after); after the replay last_out is the kept DevH with last_out_key = the key (the wire's
+    +fin lookup). A size with no kept buffer (no warm final): its final key runs eager, nothing captured"""
+    rt, dev, PTP = _kept_rig(monkeypatch)
+    st = types.SimpleNamespace(window={}, compress={})
+    key = PTP.TraceKey(8, "zone_p+out+pin", False, -1)
+    rt.ptrace_capture = True
+    assert rt._ptrace_chunk(key, st, 16, 20, torch_ids()) is False  # (no warm final yet: refused before any write)
+    assert rt.ptrace_why == {"kept output not preallocated": 1} and not rt.ptraces.traces
+    rt._keep_eager(_final_h(rt, dev))  # (the boot warm's eager final)
+    kb = rt._kept[8]
+    live0 = set(dev.live)
+    for k in (key, PTP.TraceKey(8, "cont", False, -1)):  # (a final key and a plain one)
+        dev.log.clear()
+        assert rt._ptrace_chunk(k, st, 16, 20, torch_ids()) is True
+        rec = rt.ptraces.traces[k]
+        assert (
+            rec.out is None and rec.kept == []
+        ), rec.kept  # (graph check: nothing allocated in the capture outlives it)
+        assert set(dev.live) == live0, sorted(set(dev.live) ^ live0)
+        assert dev.log[0] == "begin" and ("exec", 7) in dev.log
+        copies = [x for x in dev.log[: dev.log.index("end")] if isinstance(x, tuple) and x[0] == "copy"]
+        assert [c[2] for c in copies] == (
+            [kb.streams.a, kb.pre.a] if k is key else []
+        )  # (inside the capture, into the buffer)
+    assert kb.streams.v == 2  # (embed -> 2 layers: the capture's copy wrote the persistent buffer)
+    rt.last_out = None
+    assert rt._ptrace_chunk(key, st, 21 * 8, 21 * 8 + 4, torch_ids()) is True  # (a replay)
+    assert rt.last_out is kb and rt.last_out_traced and rt.last_out_key == key
+    assert rt._ptrace_chunk(PTP.TraceKey(8, "cont", False, -1), st, 32, 40, torch_ids()) is True
+    assert rt.last_out_key == key  # (a non-final chunk leaves the final's key alone)

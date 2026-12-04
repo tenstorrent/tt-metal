@@ -514,12 +514,69 @@ class DS41PrefillRuntime:
             False  # (trace B §15.5: last_out is a final-chunk trace's kept output: read it, never free it)
         )
         self._ptrace_ids = None  # the persistent embedding ids input [SP, chunk / SP] uint32 (pinned)
+        # (c9z trackgate, coordinator 12-04: a traced final chunk's kept output (keep_last_out) in ONE persistent DevH per chunk size,
+        #  allocated by the size's first eager final in the boot warm (before rel7's first capture: F-S10) and written by a copy inside
+        #  the trace; a capture allocates nothing that outlives it. Eager finals after the warm hand over their own output as before)
+        self._kept = {}  # chunk size -> DevH
+        self._kept_bad = set()  # sizes whose warm finals had other specs (their final keys stay eager)
+        self.last_out_key = None  # the replayed final's key (the wire's +fin lookup), None after an eager final
         self._ptrace_books = {}  # key -> _HostBook: the host bookkeeping a chunk of that key does (recorded at capture)
         self.ptrace_why = {}  # reason -> count of chunks that ran eager (host bookkeeping)
         # pone M1 (audit_trace.md §10, PONE_P_SIZES): sibling chunk sizes, each a lane of the per-size members (add_size); empty:
         # one size, the path before
         self._lanes = {}  # chunk -> {member: value}
         self._lane = None  # the chunk size whose members are swapped in (as_size), None: the main size
+
+    @staticmethod
+    def _kept_spec(h):
+        return tuple((tuple(t.shape), str(t.dtype), str(t.layout), str(t.memory_config())) for t in (h.streams, h.pre))
+
+    def _kept_early(self) -> bool:
+        """the window where this size's kept buffer may be allocated: P traces on, no P capture yet, not frozen, not inside a capture
+        (the boot warm: before rel7's first capture, F-S10)"""
+        from ..p_trace_set import capturing
+
+        ts = self.ptraces
+        return ts is not None and not ts.traces and not getattr(ts, "frozen", False) and not capturing()
+
+    def _kept_into(self, h):
+        """the final layer's output DevH ``h`` -> this size's persistent kept DevH (streams and pre copied in place, ``h`` freed). The
+        buffer is allocated at the first call, which must be in the boot warm (_kept_early): never inside a capture, never after one
+        """
+        ttnn, c = self._ttnn, int(self.config.chunk_size)
+        kb = self._kept.get(c)
+        if kb is None:
+            if not self._kept_early():
+                raise RuntimeError(
+                    f"P kept output of size {c}: its buffer must be allocated by an eager final in the boot warm"
+                )
+
+            def mk(t):
+                shape = ttnn.Shape(list(t.shape))
+                return ttnn.allocate_tensor_on_device(shape, t.dtype, t.layout, self.mesh_device, t.memory_config())
+
+            kb = self._kept[c] = type(h)(mk(h.streams), mk(h.pre))
+        if self._kept_spec(h) != self._kept_spec(kb):
+            raise RuntimeError(f"P kept output of size {c}: {self._kept_spec(h)} vs the buffer's {self._kept_spec(kb)}")
+        ttnn.copy(h.streams, kb.streams)
+        ttnn.copy(h.pre, kb.pre)
+        self.model.free(h)
+        return kb
+
+    def _keep_eager(self, h) -> None:
+        """an eager final chunk's last layer output ``h`` -> ``last_out``. P traces on, in the boot warm (_kept_early), the size's first
+        final: its persistent kept DevH allocated and its copy program built here, before any capture (a traced final copies into it:
+        c9z trackgate, no kept output allocated inside a capture); ``last_out`` is that DevH (last_out_traced: the caller never frees
+        it). A later warm final of the size with other specs marks the size (its final keys stay eager). Otherwise ``h`` itself, the
+        caller's to free (as before)"""
+        c = int(self.config.chunk_size)
+        self.last_out_key = None
+        if self._kept_early() and c not in self._kept:
+            self.last_out, self.last_out_traced = self._kept_into(h), True
+            return
+        if self._kept_early() and self._kept_spec(h) != self._kept_spec(self._kept[c]):
+            self._kept_bad.add(c)
+        self.last_out, self.last_out_traced = h, False
 
     # ------------------------------------------------------------------ pone M1: multi-size lanes
     _LANE_MEMBERS = ("model", "geo", "config", "gap_feed", "_states", "_ptrace_ids")
@@ -668,6 +725,16 @@ class DS41PrefillRuntime:
         if book is not None and book.slot_state is not st:  # (a capture bakes its slot's slab / window buffers: §11)
             self.ptrace_why["trace of another slot"] = self.ptrace_why.get("trace of another slot", 0) + 1
             return False
+        # (trace B, §15.5: a final-chunk key with keep_last_out keeps the last layer's output; '+out' anywhere after the base kind: '+pin'
+        #  (PONE_P_TRACE_PIN) follows it, 'zone_p+out+pin' [M .46 c9 10:30Z: endswith missed it]. c9z trackgate [M .46 g4k2]: the kept
+        #  output was allocated inside the capture and outlived it; now the capture copies it into the size's persistent DevH (_kept_into,
+        #  allocated by the boot warm's eager final) and frees it in the trace; after every replay ``last_out`` is that DevH: the caller
+        #  reads it (tail.finish) and never frees it. A size without that buffer: its final keys run eager)
+        keep, c_ = _keeps_out(key.kind), int(self.config.chunk_size)
+        if keep and (c_ not in self._kept or c_ in self._kept_bad):
+            why = "kept output not preallocated" if c_ not in self._kept else "kept output specs differ across finals"
+            self.ptrace_why[why] = self.ptrace_why.get(why, 0) + 1
+            return False
         if (
             _ring_carry_traced()
         ):  # (trace B step 3: a ring-carry chunk's carry ids, written before its capture / replay)
@@ -688,11 +755,6 @@ class DS41PrefillRuntime:
         if hasattr(model, "wait_engram"):  # (ENGRAM_ASYNC: the rows' h2d copy runs on a worker thread; it must land
             model.wait_engram()  # before the capture / replay: no write may happen during a capture)
         buf, layers = self._ptrace_ids, list(self.layer_ids)
-        # (trace B, §15.5: a final-chunk key with keep_last_out keeps the last layer's output as the trace's kept output; after every
-        #  replay ``last_out`` is that same DevH, trace-owned: the caller reads it (tail.finish) and must not free it)
-        # ('+out' anywhere after the base kind: '+pin' (PONE_P_TRACE_PIN) follows it, 'zone_p+out+pin' [M .46 c9 10:30Z: endswith missed it,
-        #  the tapped final's last output was not kept])
-        keep = _keeps_out(key.kind)
 
         def device_half():
             h = model.embed(None, start, dev_ids=buf)
@@ -700,14 +762,18 @@ class DS41PrefillRuntime:
                 h2 = model.layer(i, h, start, st, end=run_end)
                 model.free(h)
                 h = h2
-            if not keep:
+            if keep:
+                # (the kept output copied into the size's persistent DevH, h freed: nothing of the capture outlives it)
+                self._kept_into(h)
+            else:
                 model.free(h)
-            model.end_chunk(st)  # (TRACE_SAFE: nothing of the chunk outlives it but the kept output, inside the trace)
-            return h if keep else None
+            model.end_chunk(st)  # (TRACE_SAFE: nothing of the chunk outlives it)
+            return None
 
         def kept_out(ok):
             if ok and keep:
-                self.last_out, self.last_out_traced = ts.traces[key].out, True
+                # (the persistent kept DevH: the caller reads it (tail.finish), never frees it; last_out_key: its +fin)
+                self.last_out, self.last_out_traced, self.last_out_key = self._kept[c_], True, key
             return ok
 
         if key not in ts.traces:  # (the capture runs the chunk's Python: its host bookkeeping is done AND recorded)
@@ -873,8 +939,8 @@ class DS41PrefillRuntime:
                 sink.layers_completed(g, g + 1, slot, start, end)
         if getattr(
             self, "keep_last_out", False
-        ):  # (P1D T1: the caller takes the last layer's output, DevH, and frees it)
-            self.last_out, self.last_out_traced = h, False
+        ):  # (P1D T1: the caller takes the last layer's output, DevH, and frees it; last_out_traced: it never frees it)
+            self._keep_eager(h)
         else:
             model.free(h)
         if V is not None:
