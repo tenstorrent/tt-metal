@@ -63,8 +63,12 @@ A42_SET = ("presk", "prev3", "postrb")
 A42_OFF = ("postv3", "postdeep", "postv3ss", "postrm", "postrot", "qkrm")
 # A42_SET (+ router gres) default on since 253568: CFG step 0.4174 -> 0.4004 s, bit-identical; MAGI2_A42=0 turns it off
 _A42 = os.environ.get("MAGI2_A42", "1") == "1"
+# Session 18 defaults at full size (254710, 160 W, with MAGI2_ROWSPLIT): qkrm on (bit-identical, -8..-15 ms per step);
+# router4 off so router2 + MAGI2_ROUTER_GC4 runs (bit-identical, -10..-15 ms)
+S18_ON, S18_OFF = ("qkrm",), ("router4",)
 A36 = {k: os.environ.get(f"MAGI2_A36_{k.upper()}",
-                         "1" if (_ALL and k in ALL_SET + NEW_SET) or (_A42 and k in A42_SET) else "0") == "1"
+                         "1" if k in S18_ON or (k not in S18_OFF and ((_ALL and k in ALL_SET + NEW_SET) or (_A42 and k in A42_SET)))
+                         else "0") == "1"
        for k in ALL_SET + NEW_SET + ("postv2", "postpair", "dm", "pmss") + A42_SET + A42_OFF}  # fmt: skip
 CHECKED: dict = {}  # (name, shape key) -> bitwise equal to the ttnn chain on the first call
 # MAGI2_A36_SELFCHECK=0: no first-call comparison against the ttnn chains (each costs the chain's ops, their first

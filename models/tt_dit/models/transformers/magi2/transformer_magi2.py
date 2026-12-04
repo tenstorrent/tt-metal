@@ -297,7 +297,7 @@ COLSPLIT_DEFAULTS = dict(COLSPLIT)
 # along the rows for the column-parallel linears and the row-parallel output reduce-scattered along the rows
 # (MeshLayout.rs_rows). Needs each SP shard's rows in whole tiles per TP device (layers_magi2.ROW_PAD, on with
 # MAGI2_ROWSPLIT=1). Takes precedence over COLSPLIT where it applies.
-ROWSPLIT = {"on": os.environ.get("MAGI2_ROWSPLIT", "0") == "1",
+ROWSPLIT = {"on": os.environ.get("MAGI2_ROWSPLIT", "1") == "1",
             # only from this many rows per device (the 1 s test size keeps the replicated residual, as COLSPLIT)
             "min_rows": int(os.environ.get("MAGI2_ROWSPLIT_ROWS", "4096"))}
 ROPE_DIMS = 96
