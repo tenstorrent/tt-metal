@@ -19,7 +19,6 @@ from PIL import Image
 import ttnn
 
 from ....models.transformers.minimax_h3 import convert_comfy_minimax_h3 as comfy_h3
-from ....models.vae.minimax_h3.latent_upscaler_minimax_h3 import chip_shapes
 from ....pipelines.events import null_callback
 from ....pipelines.minimax_h3 import pipeline_minimax_h3
 from ....pipelines.minimax_h3.packing import (
@@ -44,6 +43,7 @@ from ....pipelines.minimax_h3.pipeline_minimax_h3 import (
 from ....pipelines.minimax_h3.pipeline_minimax_h3_turbo import MiniMaxH3TurboPipeline
 from ....pipelines.minimax_h3.policy import (
     EROS_MAX_V1_TURBO,
+    MINIMAX_H3_DURATIONS_S,
     REFINE_STEPS_ENV,
     SolSchedule,
     get_num_frames,
@@ -195,7 +195,8 @@ def test_requests_the_stage_does_not_apply_to_run_as_before(monkeypatch, steps, 
     scheduler, audio_scheduler = _scheduler(12.0), _scheduler(3.0)
     _layout_, noise, audio, result = _run_lowres(_stage_pipeline(calls), scheduler, audio_scheduler, **kwargs)
 
-    assert result[0] is noise and result[1] is audio and result[2:] == (scheduler, audio_scheduler)
+    # the rows and schedules as they came, and the word that the stage it asked for did not run
+    assert result[0] is noise and result[1] is audio and result[2:] == (scheduler, audio_scheduler, True)
     assert not calls
 
 
@@ -206,7 +207,8 @@ def test_lowres_stage_hands_off_video_and_carries_audio(monkeypatch, steps):
     scheduler, audio_scheduler = _scheduler(12.0), _scheduler(3.0)
     layout, noise, audio, result = _run_lowres(_stage_pipeline(calls), scheduler, audio_scheduler)
     assert float(scheduler.sigmas[steps]) > 0.0, "the parent schedule keeps its own sigmas"
-    video_rows, audio_rows, rest, audio_rest = result
+    video_rows, audio_rows, rest, audio_rest, no_lowres = result
+    assert not no_lowres
 
     lowres_layout, prompt, lowres_video, first, audio_first, _pdd, kwargs = calls[0]
     assert len(calls) == 1 and kwargs["first_stage"] is True and prompt == "prompt"
@@ -246,7 +248,7 @@ def test_ahead_of_a_refine_pass_the_stage_may_run_every_forward_and_upscales_as_
     pipeline = _stage_pipeline(calls)
     pipeline._warming = False
     _layout_, _noise, audio, result = _run_lowres(pipeline, _scheduler(12.0), _scheduler(3.0))
-    video_rows, _audio, rest, audio_rest = result
+    video_rows, _audio, rest, audio_rest, _no_lowres = result
 
     forwards = int(steps)
     assert modes == [mode] and len(calls) == 1 and calls[0][3].num_inference_steps == forwards
@@ -308,7 +310,8 @@ def test_a_frame_job_runs_the_stage_on_its_lowres_condition_rows(monkeypatch, an
 def _frame_request(monkeypatch, env, last_frame=False, seed=5, weights=None, size=(1344, 768), seconds=10, log=None):
     """A 10 s 4-forward 1344x768 request with a start frame (and a last one) through `__call__` on a stand-in model:
     the sizes each encode was given, the layout, rows and keyword arguments of each `_denoise` stage, and the
-    number of noise draws. `log` takes the pipeline's log lines."""
+    number of noise draws. `log` takes the pipeline's log lines. A request for the learned upscale runs in a process
+    that loaded the upscaler, on the 4x8 mesh."""
     monkeypatch.setattr(ttnn, "using_distributed_env", lambda: False)
     for name in (LOWRES_STEPS_ENV, LOWRES_SCALE_ENV):
         monkeypatch.delenv(name, raising=False)
@@ -325,8 +328,10 @@ def _frame_request(monkeypatch, env, last_frame=False, seed=5, weights=None, siz
     pipeline.encode_prompt = lambda prompt, keyframes: (None, torch.ones(7, dtype=torch.long))
     monkeypatch.setenv(PROMPT_REUSE_ENV, "0")  # the encode is a stand-in: nothing to keep
     pipeline._lowres_weights = lambda: weights
-    if log is not None:  # a learned-upscale request: a loaded upscaler the fallback never calls, on the 4x8 mesh
-        pipeline._log, pipeline._latent_upscaler, pipeline.mesh_device.shape = log.append, True, (4, 8)
+    if log is not None:
+        pipeline._log = log.append
+    if env.get(LOWRES_UPSCALE_ENV) == "learned":  # these tests' requests fall back to one pass: it is never called
+        pipeline._latent_upscaler, pipeline.mesh_device.shape = True, (4, 8)
     encoded, stages, draws = [], [], []
 
     def encode(vae, keyframes):
@@ -441,23 +446,14 @@ NO_SPLIT = "the target's 42 latent rows do not split over the mesh's 4 rows"
     ("height", "width", "reason"),
     [(48, 84, None), (48, 48, None), (84, 48, None), (42, 96, NO_SPLIT), (48, 64, NOT_ON_GRID), (64, 48, NOT_ON_GRID)],
 )
-def test_the_recipe_runs_at_every_length_of_a_web_size_or_says_in_one_line_why_not(monkeypatch, height, width, reason):
+def test_the_recipe_runs_at_every_length_of_a_web_size_or_says_why_not(monkeypatch, height, width, reason):
     for name, value in (RECIPE | {LOWRES_STEPS_ENV: "8"}).items():
         monkeypatch.setenv(name, value)
-    lines = []
     pipeline = _stage_pipeline([])
-    pipeline._warming, pipeline.mesh_device, pipeline._log = False, SimpleNamespace(shape=(4, 8)), lines.append
-    for frames in (video_latent_num_frames(get_num_frames(seconds)) for seconds in range(4, 16)):
-        del lines[:]
-        stage = pipeline._lowres_stage(8, frames, height, width)
-        if reason is None:
-            assert stage == (8, height * 2 // 3, width * 2 // 3) and not lines
-            low, high, _whole = chip_shapes(frames, *stage[1:], (height, width), (4, 8))
-            assert low[0] == high[0] == -(-frames // 8)  # a length that does not fill the 8 columns is padded up
-        else:
-            shape = f"{frames} latent frames at {width}x{height}"
-            assert stage is None
-            assert lines == [f"low-res first stage does not run for {shape}: {reason}; one pass at full size"]
+    pipeline._warming, pipeline.mesh_device = False, SimpleNamespace(shape=(4, 8))
+    for seconds in MINIMAX_H3_DURATIONS_S:
+        frames = video_latent_num_frames(get_num_frames(seconds))
+        assert pipeline._lowres_stage(8, frames, height, width) == (reason or (8, height * 2 // 3, width * 2 // 3))
 
 
 @pytest.mark.parametrize(("size", "reason"), [((1536, 672), NO_SPLIT), ((1024, 768), NOT_ON_GRID)])
@@ -471,6 +467,18 @@ def test_a_recipe_request_at_a_shape_the_recipe_cannot_run_renders_one_pass(monk
     assert kwargs["forwards"] == 4 and not kwargs["after_lowres"] and not kwargs["keep_prompt"]
     (line,) = (line for line in lines if "low-res" in line or "upscale" in line or "refine" in line)
     assert f"37 latent frames at {size[0] // 16}x{size[1] // 16}: {reason}" in line
+
+
+@pytest.mark.parametrize(("weights", "forwards"), [(None, [4, 3]), (EROS_MAX_V1_TURBO, [4])])
+def test_a_request_for_the_refine_pass_alone_gets_it_unless_a_default_stage_did_not_run(monkeypatch, weights, forwards):
+    """With no first stage asked, the request's forwards and then the refine pass. Where `LOWRES_DEFAULTS` gives the
+    request a stage, which a frame job does not run, the log line's one pass is what renders."""
+    monkeypatch.setattr(ttnn, "deallocate", lambda tensor: None)  # the prompt is a stand-in
+    lines = []
+    _encoded, stages, _draws = _frame_request(monkeypatch, {REFINE_STEPS_ENV: "3"}, weights=weights, log=lines)
+
+    assert [kwargs["forwards"] for _layout, _video, kwargs in stages] == forwards
+    assert sum("one pass at full size" in line for line in lines) == (weights is not None)
 
 
 def test_lowres_stage_pdd_heads(monkeypatch):

@@ -47,6 +47,7 @@ IN_BLOCKING, OUT_BLOCKING = (32, 128, 1, 8, 4), (640, 32, 1, 8, 8)  # conv_in, c
 OCTAVES = 16  # of the scale embedding
 BLOCKS = 12  # residual blocks a size
 LATENT_CHANNELS, PADDED_CHANNELS = 24, 32  # conv3d takes channels in 32s: the latent travels with 8 zero channels
+FRAME_AXIS = 2  # of a latent (1, C, T, h, w)
 # Every residual block's prefix: (the file's, ours).
 BLOCK_KEYS = [(f"resizer.{s}_blocks.{i}.", f"{s}_blocks.{i}.") for s in ("in", "out") for i in range(BLOCKS)]
 
@@ -80,11 +81,11 @@ def chip_shapes(frames: int, height: int, width: int, size, mesh_shape):
 def pad_frames(latent: torch.Tensor, cols: int):
     """The latent ``(1, C, T, h, w)`` with its last frame repeated up to a multiple of `cols` frames, and which frames
     are the clip's own (None when none was added)."""
-    frames = latent.shape[2]
+    frames = latent.shape[FRAME_AXIS]
     pad = -frames % cols
     if not pad:
         return latent, None
-    padded = torch.cat([latent, latent[:, :, -1:].expand(-1, -1, pad, -1, -1)], dim=2)
+    padded = torch.cat([latent, latent[:, :, -1:].expand(-1, -1, pad, -1, -1)], dim=FRAME_AXIS)
     return padded, torch.arange(frames + pad) < frames
 
 

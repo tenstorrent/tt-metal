@@ -721,7 +721,7 @@ LOWRES_SCALE_ENV = "MINIMAX_H3_LOWRES_SCALE"
 #: `MINIMAX_H3_LOWRES_UPSCALE`: how the low-res stage's latent is upscaled, `bicubic` or `trilinear`. Unset, a stage
 #: that ran every forward of the schedule (a refine pass follows it) hands off bicubic, any other trilinear.
 #: `learned` is the two-pass workflow's latent upscaler on the mesh, in a process that loaded its weights, for a
-#: latent whose frames split over the mesh's columns and whose full-size rows split over its rows.
+#: latent whose full-size rows split over the mesh's rows.
 LOWRES_UPSCALE_ENV = "MINIMAX_H3_LOWRES_UPSCALE"
 #: `MINIMAX_H3_LOWRES_UPSCALER`: the learned latent upscaler's weights file (the 2D conv file). Read once, at load.
 LOWRES_UPSCALER_ENV = "MINIMAX_H3_LOWRES_UPSCALER"
@@ -2784,9 +2784,9 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                 # are text cells). Its forwards see the canvas frames shrunk to their own size and encoded
                 # there, under the low frequencies of the same conditioning noise: no further draw.
                 lowres = LOWRES_STEPS_ENV in os.environ and self._lowres_stage(
-                    scheduler.num_inference_steps, num_latent_frames, latent_height, latent_width, quiet=True
+                    scheduler.num_inference_steps, num_latent_frames, latent_height, latent_width
                 )
-                if lowres:
+                if isinstance(lowres, tuple):
                     size = lowres[1:]
                     small = [prepare_keyframe_image(k, size[0] * ratio, size[1] * ratio, True) for k in keyframes]
                     lowres_condition_rows = scheduler.scale_noise(
@@ -3104,7 +3104,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             refine = self._refine_schedulers()
             if refine is not None and self._warming:
                 refine = None  # warm-up runs no refine pass: its forwards are a job's dense ones
-            video_rows, audio_rows, scheduler, audio_scheduler = self._denoise_lowres(
+            video_rows, audio_rows, scheduler, audio_scheduler, no_lowres = self._denoise_lowres(
                 transformer,
                 layout,
                 prompt_embeds,
@@ -3121,7 +3121,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                 keyframe_anchors,
                 lowres_condition_rows,
             )
-            if scheduler is whole_schedule and int(os.environ.get(LOWRES_STEPS_ENV, 0)) > 0:
+            if no_lowres:
                 refine = None  # the first pass the request asked for did not run (its log line says why): one pass
             video_rows, audio_rows = self._denoise(
                 transformer,
@@ -4142,23 +4142,23 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         return upscaled.to(latents.dtype)
 
     def _lowres_stage(
-        self, total: int, num_latent_frames: int, latent_height: int, latent_width: int, quiet: bool = False
-    ) -> tuple[int, int, int] | None:
+        self, total: int, num_latent_frames: int, latent_height: int, latent_width: int
+    ) -> tuple[int, int, int] | str | None:
         """The low-res first stage this request's size and schedule of `total` forwards ask for, as (forwards,
         latent height, latent width), or None: `MINIMAX_H3_LOWRES_STEPS` forwards at `MINIMAX_H3_LOWRES_SCALE`
         (default 1/2) of the height and width. With `MINIMAX_H3_LOWRES_STEPS` unset, `LOWRES_DEFAULTS` gives both
-        for this request, or none; 0 turns the stage off. None too, with one log line that names the shape and the
-        reason, for a latent the scale does not put on the patch grid, for one the learned upscaler cannot share out
-        over the mesh, and with no full-resolution forward left: the stage runs all `total` only when a refine pass
-        (`MINIMAX_H3_REFINE_STEPS`) follows, the card's two-pass recipe, which warm-up, running no refine, never does.
+        for this request, or none; 0 turns the stage off. A stage that is asked for and cannot run is the reason
+        instead, as `_no_lowres` takes it: a latent the scale does not put on the patch grid, one the learned upscaler
+        cannot share out over the mesh, or no full-resolution forward left: the stage runs all `total` only when a
+        refine pass (`MINIMAX_H3_REFINE_STEPS`) follows, the card's two-pass recipe, which warm-up, running no refine,
+        never does.
         """
-        log = (lambda message: None) if quiet else self._log
         steps = os.environ.get(LOWRES_STEPS_ENV)
         if steps is None:
             request = (self._lowres_weights(), num_latent_frames, latent_height, latent_width, total)
             steps, scale = LOWRES_DEFAULTS.get(request, (0, None))
             if LOWRES_SCALE_ENV in os.environ:
-                log(f"{LOWRES_SCALE_ENV} is ignored: it applies only with {LOWRES_STEPS_ENV}")
+                self._log(f"{LOWRES_SCALE_ENV} is ignored: it applies only with {LOWRES_STEPS_ENV}")
         else:
             steps, scale = int(steps), os.environ.get(LOWRES_SCALE_ENV, "1/2")
         if steps <= 0:
@@ -4178,10 +4178,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                 chip_shapes(num_latent_frames, *low, (latent_height, latent_width), mesh)
             except ValueError as error:
                 reason = str(error)
-        if reason:
-            log(self._no_lowres(num_latent_frames, latent_height, latent_width, reason))
-            return None
-        return steps, int(lowres_height), int(lowres_width)
+        return reason or (steps, int(lowres_height), int(lowres_width))
 
     @staticmethod
     def _no_lowres(num_latent_frames: int, latent_height: int, latent_width: int, reason: str) -> str:
@@ -4206,9 +4203,10 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         sampler_noise: torch.Generator | None = None,
         keyframe_anchors: Sequence[str] = (),
         lowres_condition_rows: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor, MiniMaxH3Scheduler, MiniMaxH3Scheduler]:
+    ) -> tuple[torch.Tensor, torch.Tensor, MiniMaxH3Scheduler, MiniMaxH3Scheduler, bool]:
         """The first forwards at the low resolution `_lowres_stage` gives for this request, then the hand-off to
-        full resolution. Returns the rows and the schedules for the steps that are left.
+        full resolution. Returns the rows, the schedules for the steps that are left, and whether the request asked
+        for a stage that did not run.
 
         The video's last low-res step lands on its clean estimate, which is upscaled and re-noised to the sigma of
         the next step; the audio rows keep stepping through their own schedule, whatever the video's resolution.
@@ -4220,13 +4218,15 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         total = scheduler.num_inference_steps
         stage = self._lowres_stage(total, num_latent_frames, latent_height, latent_width)
         if stage is None:
-            return video_rows, audio_rows, scheduler, audio_scheduler
-        steps, *lowres_size = stage
+            return video_rows, audio_rows, scheduler, audio_scheduler, False
         num_cond = layout.num_condition_video_rows
-        if layout.num_condition_audio_rows or (num_cond and lowres_condition_rows is None):
-            reason = "its reference rows have no low-res form"
-            self._log(self._no_lowres(num_latent_frames, latent_height, latent_width, reason))
-            return video_rows, audio_rows, scheduler, audio_scheduler
+        no_form = layout.num_condition_audio_rows or (num_cond and lowres_condition_rows is None)
+        if isinstance(stage, tuple) and no_form:
+            stage = "its reference rows have no low-res form"
+        if isinstance(stage, str):
+            self._log(self._no_lowres(num_latent_frames, latent_height, latent_width, stage))
+            return video_rows, audio_rows, scheduler, audio_scheduler, True
+        steps, *lowres_size = stage
         patch_size = self.patch_size
         self._log(f"low-res first stage: {steps} of {total} forwards at latent {lowres_size[0]}x{lowres_size[1]}")
         video_shape = (
@@ -4283,7 +4283,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             upscaler=self._learned_upscale,
         )
         video_rows = torch.cat([video_rows[:num_cond], handoff])
-        return video_rows, audio_rows, scheduler.window(steps, total), audio_scheduler.window(steps, total)
+        return video_rows, audio_rows, scheduler.window(steps, total), audio_scheduler.window(steps, total), False
 
     def _step_cache_serves(self) -> bool:
         """Whether the cache serves this pipeline's denoise: bucketed, untraced, on one host. The cache decides each
