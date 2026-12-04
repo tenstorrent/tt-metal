@@ -1,4 +1,4 @@
-STATUS: item=decode stack: B=1 40 layers + head PASS (tie-aware gate: pcc >= 0.99946, top-1 8/8, KL mean 0.00058, 19 flips accepted, 0 rejected); kernel config window 200 KB removes the ~40 us program gaps; B=8/32 L1 fit in progress; served run on the real backend being debugged | started=2026-12-04T21:45Z | next=B=8/32 stack, GDN/QSA layer programs vs floor, served smoke, gpqa10 | decode DRAM util @ b1 ctx32768: 0.28 (7.09 ms/step vs floor 1.97 ms)
+STATUS: item=B=8/32 L1 fit of the 40-layer stack (critical path for serving) + served B1 bring-up (trace-allocation fix: prefill buckets, freed prefill tensors) + GDN/QSA layer speed + generator-path accuracy | started=2026-12-04T22:21Z | next=served smoke B1 -> largest B, gpqa10, accuracy a1 | decode DRAM util @ b1 ctx32768: 0.28 (7.09 ms/step, all-tie worst case; random-key re-time pending); 4K 6.18 ms util 0.32
 
 # Qwen4-35B-A3B on QB2 (1x4 Blackhole, TP=4)
 
