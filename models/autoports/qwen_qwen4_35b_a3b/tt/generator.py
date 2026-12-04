@@ -180,7 +180,11 @@ class Qwen4Generator:
         from models.autoports.qwen_qwen4_35b_a3b.tt import weight_cache as WC
 
         WC.share_uploads(True)  # one copy of every weight across the stack's two build passes (and future buckets)
-        self.ds = DecodeStack(self.mesh, self.B, st, cache_dir=self.cache_dir, layers=range(40), tiny=True,
+        # QWEN4_DECODE_LAYERS=gdn: debug stack without the QSA layers (plumbing tests while QSA is blocked; output is
+        # not coherent). No PosSync then: the host writes the position tensor per step.
+        self.reduced = os.environ.get("QWEN4_DECODE_LAYERS", "all") == "gdn"
+        dl = [L for L in range(40) if L not in QSA_LAYERS] if self.reduced else range(40)
+        self.ds = DecodeStack(self.mesh, self.B, st, cache_dir=self.cache_dir, layers=dl, tiny=True,
                               probe=False, head=True, gdn_pos=True, verbose=self.verbose)  # fmt: skip
         self.ple = self.ds.ple_handle.ple
         t2 = time.time()
@@ -513,6 +517,8 @@ class Qwen4Generator:
                 st.decode.set(rows)
         if sampling is None:  # host sampling: greedy on device (logits are read back), the row is reloaded next step
             pass
+        if self.reduced:
+            st.set_positions(self.pos)
         # positions: the stack's first program (PosSync) copies the rows' S_POS (advanced by the head, -1 = idle)
         # into the QSA / GDN position tensor: no host write per step
         self.ds.replay(blocking=False)
