@@ -286,9 +286,9 @@ def test_io_k_not_multiple_of_32(device):
 @pytest.mark.parametrize("activation", [None, "silu", "gelu"])
 @pytest.mark.parametrize("M", [32, 256])
 def test_io_bias(device, bshape, activation, M):
-    """act(a W + b), as ttnn.linear. NAT: a row bias ([N], [1, N], [1, 1, 1, N], bf16) is fused by BANDS / GATHER / 2D
-    (added to the fp32 result in the kernels, before the activation); a full [M, N] bias, or a plan of another mode (1D /
-    ROWS), adds it after the call (ttnn::add, the activation as its post-op)."""
+    """act(a W + b), as ttnn.linear. NAT: a row bias ([N], [1, N], [1, 1, 1, N], bf16) is fused by BANDS / GATHER / 2D /
+    1D (added to the fp32 result in the kernels, before the activation); a full [M, N] bias, or a ROWS plan, adds it
+    after the call (ttnn::add, the activation as its post-op)."""
     w_t, w = weight(device, K0, N0)
     a, a_q = act(device, (1, 1, M, K0))
     torch.manual_seed(5)
@@ -298,7 +298,7 @@ def test_io_bias(device, bshape, activation, M):
     y = amm.linear(a, w, bias=b, activation=activation)
     f = {None: lambda x: x, "silu": torch.nn.functional.silu, "gelu": torch.nn.functional.gelu}[activation]
     ref = f(a_q @ w_t + ttnn.to_torch(b).float().reshape(shp))
-    fused = bshape != "1x1xMxN" and w.last_info["mode"] in ("BANDS", "L1S_GATHER", "2D")
+    fused = bshape != "1x1xMxN" and w.last_info["mode"] in ("BANDS", "L1S_GATHER", "2D", "1D")
     assert any(s.startswith("bias:") for s in w.last_info["io"]) == (not fused), (w.last_info["mode"], w.last_info["io"])
     if bshape != "1x1xMxN" and M == 32:
         assert fused, w.last_info  # decode: BANDS, the fused bias
@@ -307,11 +307,11 @@ def test_io_bias(device, bshape, activation, M):
 
 @pytest.mark.parametrize("plan, M", [("P1c1k1", 1), ("P1c1k1", 32), ("P1c1k1", 96), ("P2c1k1", 96), ("P1c1k2", 32),
                                      ("P1c1k2", 96), ("gather", 32), ("gather", 96), ("2D", 64), ("2D", 512),
-                                     ("2D", 1000)])
+                                     ("2D", 1000), ("1D", 32), ("1D", 128)])
 def test_io_bias_fused_paths(device, plan, M):
     """NAT: the fused bias on the BANDS output paths: Dst (P1, no spill), several bands, the K split (band 0's
-    copy-out), the GATHER program (L1 width-sharded input), and 2D (the in1 sender multicasts the bias, the last K block
-    adds it per subblock), with silu after it."""
+    copy-out), the GATHER program (L1 width-sharded input), 2D (the in1 sender multicasts the bias, the last K block
+    adds it per subblock) and 1D (each slice core reads its own bias tiles), with silu after it."""
     w_t, w = weight(device, K0, N0)
     mc = in_mc("l1_ws", M, K0) if plan == "gather" else None
     a, a_q = act(device, (1, 1, M, K0), mc=mc)

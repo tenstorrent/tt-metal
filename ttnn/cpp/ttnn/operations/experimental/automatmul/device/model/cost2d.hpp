@@ -92,6 +92,8 @@ std::pair<double, double> lower_bound(
     uint32_t Mt, uint32_t Kt, uint32_t Nt, const std::string& fid, const Cfg& cfg, Io io, uint32_t w_tb,
     const std::string& dtype, bool clocked = true);
 double period(double span, uint32_t cores);
+// NAT: one subblock's fused-bias pass in mm2d_compute (2D and 1D), cycles [A: BANDS copy-out constants]
+double bias_sub_cycles(double tiles);
 
 struct Choice {
     double t = 0;

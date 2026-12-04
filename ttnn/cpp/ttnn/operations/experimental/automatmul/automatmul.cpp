@@ -218,7 +218,8 @@ Tensor automatmul_1d(
     std::optional<uint32_t> cb_room,
     const std::string& kernel_dir,
     const std::optional<Tensor>& output,
-    bool arg_tables) {
+    bool arg_tables,
+    const std::optional<Tensor>& bias) {
     namespace prim = ttnn::experimental::prim::automatmul;
     prim::NativeLaunch L;
     L.config = config;
@@ -226,6 +227,7 @@ Tensor automatmul_1d(
     L.weight_hash = layout->content_hash();
     L.epi.odt = odt;
     L.epi.idt = dt_of(a.dtype());
+    L.epi.bias = bias.has_value();
     L.epi.act = prim::hw::act_variant(prim::hw::act_key(activation), odt);
     L.cb_room = cb_room;
     L.kernel_dir = kernel_dir;
@@ -233,7 +235,7 @@ Tensor automatmul_1d(
     Tensor out = output.has_value()
                      ? *output
                      : ttnn::create_device_tensor(bands_output_spec(a, *layout, L.epi, 32, out_buffer), a.device());
-    return ttnn::prim::automatmul_native_launch(a, w, out, L);
+    return ttnn::prim::automatmul_native_launch(a, w, out, L, std::nullopt, std::nullopt, bias);
 }
 
 Tensor automatmul_rows(

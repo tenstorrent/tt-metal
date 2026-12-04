@@ -216,13 +216,17 @@ std::vector<prim::Automatmul2DChunk> chunks_of(const cost::PlanC& p) {
 }
 
 // NAT: the plans that add a bias in their kernels: BANDS, GATHER, and 2D when the weight's columns are in order (the
-// in-place interleaved weight's column permutation is not applied to the bias); 1D / ROWS / the conversion route add it
-// after
-bool bias_fusable(const Entry& e, const prim::WeightLayout& w) {
+// in-place interleaved weight's column permutation is not applied to the bias), and 1D likewise (NAT); ROWS / the
+// conversion route add it after
+bool bias_fusable(const Entry& e, const prim::WeightLayout& w, const std::optional<std::string>& activation) {
+    if (prim::hw::is_pair(prim::hw::act_key(activation))) {
+        return false;  // SwiGLU: no fused bias (matmul_io adds it after)
+    }
     if (e.l1s) {
         return e.l1s_choice.gather || (e.l1s_choice.native2d && !w.out_perm);
     }
-    return e.call.plan.mode == "BANDS" || (e.call.plan.mode == "2D" && !w.out_perm);
+    const auto& m = e.call.plan.mode;
+    return m == "BANDS" || ((m == "2D" || (m == "1D" && e.call.plan.cfg1d)) && !w.out_perm);
 }
 
 Tensor launch(
@@ -231,9 +235,9 @@ Tensor launch(
     const std::optional<Tensor>& output, const std::string& kernel_dir, bool arg_tables, uint32_t th,
     const std::optional<std::string>& force, const std::optional<Tensor>& bias_in) {
     const auto bt = omc.buffer_type();
-    // NAT: BANDS / GATHER / 2D (columns in order) fuse a bias (before the activation); any other mode runs without both
+    // NAT: BANDS / GATHER / 2D / 1D (columns in order) fuse a bias (before the activation); any other mode runs without both
     // and the caller adds them after (matmul_io)
-    const bool fuse = bias_in.has_value() && bias_fusable(e, *layout);
+    const bool fuse = bias_in.has_value() && bias_fusable(e, *layout, activation_in);
     const std::optional<Tensor> bias = fuse ? bias_in : std::nullopt;
     const std::optional<std::string> activation = (bias_in.has_value() && !fuse) ? std::nullopt : activation_in;
     if (e.l1s) {
@@ -354,7 +358,7 @@ Tensor launch(
                 k.phys_x = *c.geo->phys_x;
             }
         }
-        return automatmul_1d(a, w, layout, k, activation, odt, bt, e.cb_room, kernel_dir, output, arg_tables);
+        return automatmul_1d(a, w, layout, k, activation, odt, bt, e.cb_room, kernel_dir, output, arg_tables, bias);
     }
     if (p.mode == "ROWS") {
         return automatmul_rows(a, w, layout, prim::AutomatmulRowsProgramConfig{}, activation, odt, bt, e.cb_room,
@@ -478,7 +482,7 @@ Tensor matmul(
         if (bias.has_value()) {
             std::lock_guard<std::mutex> lock(cache.mu);
             if (cache.last) {
-                cache.last->bias_fused = bias_fusable(en, *layout);
+                cache.last->bias_fused = bias_fusable(en, *layout, activation);
             }
         }
         return y;

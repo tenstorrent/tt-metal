@@ -246,6 +246,11 @@ Mode1DProgram build_1d_program(
     const bool pair = hw::is_pair(epi.act);
     const uint32_t q = pair ? 2 : 1;
     TT_FATAL(q == 1 || (pcn % 2 == 0 && sw % 2 == 0 && Nt % 2 == 0), "automatmul 1D: SwiGLU needs even blocks");
+    // NAT: a fused bias, as 2D's (mm2d_program): tt-metal's FUSE_BIAS read in the in1 kernel (SKIP_MCAST: each slice
+    // core reads its own pcn bias tiles after the K loop, the last slice's beyond N skipped), mm2d_compute's bias pass
+    const bool bias = epi.bias;
+    constexpr uint32_t CB_BIAS = 3, CB_BTMP = 8;
+    TT_FATAL(!bias || (!pair && !w.out_perm), "automatmul 1D: a fused bias needs columns in order and no SwiGLU");
     const uint32_t NFo = NF / q, swo = sw / q, pcno = pcn / q;
     const uint32_t n = cdiv(Nt, pcn);
     const uint32_t nb = Kt / ibw;
@@ -294,6 +299,10 @@ Mode1DProgram build_1d_program(
     in1_ct.insert(in1_ct.end(), w_accessor_ct.begin(), w_accessor_ct.end());
     in1_ct.insert(in1_ct.end(), {0, 0});
     in1_ct.insert(in1_ct.end(), io.out_accessor_ct.begin(), io.out_accessor_ct.end());
+    if (bias) {  // FUSE_BIAS: the bias tile stride along N (compile-time arg 29), then its accessor after the output's
+        in1_ct[29] = 1;
+        in1_ct.insert(in1_ct.end(), io.bias_accessor_ct.begin(), io.bias_accessor_ct.end());
+    }
     const std::vector<uint32_t> comp_ct{ibw, Mt / sh, Mt * ibw, sh * ibw, pcn / sw, pcn * ibw, pcn, nb, 1,
                                         1,   sh,      sw,       sh * sw,  1,        Mt * pcn,  0,   0,  0};
 
@@ -323,6 +332,9 @@ Mode1DProgram build_1d_program(
         segs.push_back(std::move(seg));
     }
     hw::Defines in1_def{{"SKIP_MCAST", "1"}};
+    if (bias) {
+        in1_def.emplace_back("FUSE_BIAS", "1");
+    }
     if (!il) {
         in1_def.insert(in1_def.end(), {{"IN1_STRIPS", "1"}, {"IN1_MAXSEG", std::to_string(maxseg)},
                                        {"IN1_NSLOT", std::to_string(nslot1)}});
@@ -371,7 +383,8 @@ Mode1DProgram build_1d_program(
                                                skip_sub_addr, skip_w}
                        : std::vector<uint32_t>{pcn, Mt / sh, sh, 0, pcn / sw, pcn / sw, swo, 0, 0};
         args.insert(args.end(), wpad.begin(), wpad.end());
-        args.insert(args.end(), {0, 0, 1});
+        // bias addr, bias start tile (NAT: FUSE_BIAS), N blocks inside the tensor
+        args.insert(args.end(), {bias ? io.bias_addr : 0u, bias ? pcn * i : 0u, 1});
         const uint32_t seg_base = args.size();
         if (!il) {
             args.insert(args.end(), segs[i].begin(), segs[i].end());
@@ -379,6 +392,9 @@ Mode1DProgram build_1d_program(
         }
         rt_1[c] = args;
         out.io_slots.push_back({1, c, 7, 2, 0});
+        if (bias) {
+            out.io_slots.push_back({1, c, 18, 3, 0});  // the bias address (io 3)
+        }
         out.io_slots.push_back({1, c, 0, 1, 0});
         for (uint32_t s = 0; !il && s < segs[i][0]; ++s) {
             const uint32_t idx = seg_base + 1 + 4 * s + 1;
@@ -474,6 +490,9 @@ Mode1DProgram build_1d_program(
             k.defines.emplace_back("PACKER_L1_ACC", "1");
         }
         k.defines.emplace_back("AMM_FAST_MM", "1");
+        if (bias) {
+            k.defines.emplace_back("AMM_BIAS", std::to_string(CB_BTMP));  // the bias pass's fp32 scratch CB
+        }
         const auto ad = hw::act_defines(epi.act, 0);
         k.defines.insert(k.defines.end(), ad.begin(), ad.end());
         k.named_compile_time_args = {{"cb_in0", 0},       {"cb_in1", 1}, {"cb_bias", 3},         {"cb_out", 4},
@@ -487,6 +506,10 @@ Mode1DProgram build_1d_program(
     pd.cbs.push_back(cb(pcn * ibw * nslot1 * w.tb, box, 1, weight_format(w.wdtype), w.tb));
     pd.cbs.push_back(cb(Mt * pcno * otb, box, 4, out_fmt, otb));
     pd.cbs.push_back(cb(Mt * pcn * 4096, box, 5, tt::DataFormat::Float32, 4096));
+    if (bias) {
+        pd.cbs.push_back(cb(pcn * 2048, box, CB_BIAS, tt::DataFormat::Float16_b, 2048));
+        pd.cbs.push_back(cb(sh * sw * 4096, box, CB_BTMP, tt::DataFormat::Float32, 4096));
+    }
     for (uint32_t i = 0; i < 4; ++i) {
         SemaphoreDescriptor s;
         s.id = i;

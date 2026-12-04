@@ -805,6 +805,12 @@ std::vector<Cfg> candidates(int64_t Mt, int64_t Kt, int64_t Nt, const std::strin
                         continue;  // "amm" with 2 slots is the "tt" sender's schedule
                     }
                     for (const auto& [sh, sw, pad] : subs) {
+                        // NAT: a fused bias's CBs (the bias row, the bias pass's fp32 scratch subblock)
+                        if (kw.bias && Mt * ibw * int64_t(sl->first) * kw.atb + pcn * ibw * int64_t(sl->second) * w_tb +
+                                               Mt * pcn * (int64_t(kw.ocb) + 4096) + pcn * 2048 + sh * sw * 4096 >
+                                           budget) {
+                            continue;
+                        }
                         for (const bool corner : kw.corners) {
                             const std::vector<Place> places =
                                 kw.w_interleaved ? std::vector<Place>{Place::Blind} : kw.places;
@@ -840,6 +846,7 @@ std::vector<Cfg> candidates(int64_t Mt, int64_t Kt, int64_t Nt, const std::strin
                                 if (kw.atb != 2048) {
                                     c.atb = kw.atb;
                                 }
+                                c.bias = kw.bias;
                                 out.push_back(std::move(c));
                             }
                         }
@@ -1035,7 +1042,8 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
     const double osc = cfg.osc();
     auto [w, door_cyc] = out_writer(Mt, Nt, double(sh * sw) * osc, osc, dout, n, &cfg, &segs, w_tb, f);
     w /= fk;
-    const double p_act = double(sh * sw) * act_cyc / fk;
+    const double p_act = double(sh * sw) * act_cyc / fk +
+                         (cfg.bias ? cost2d::bias_sub_cycles(double(sh * sw)) / fk : 0.0);  // NAT: + the bias pass
     double wr = std::max(r1, last_start);
     double avail = last_start;
     std::optional<double> first;
@@ -1105,7 +1113,9 @@ double lower_bound(int64_t Mt, int64_t Kt, int64_t Nt, const std::string& fid, c
     const double fk = f * 1e3;
     const double cyc = c2::pair_cycles(dtype, sh, sw, fid, w_tb, ibw);
     const double blk = (double(Mt * pcn * ibw) * cyc + c2::c_blk(sh * sw, 0, false) + C::C_NOCW) / fk;
-    const double comp = double(nb) * blk + (nb >= 2 ? c2::reload_cycles(Mt * pcn) / fk : 0.0);
+    const double comp = double(nb) * blk + (nb >= 2 ? c2::reload_cycles(Mt * pcn) / fk : 0.0) +
+                        (cfg.bias ? double((Mt / sh) * (pcn / sw)) * cost2d::bias_sub_cycles(double(sh * sw)) / fk
+                                  : 0.0);  // NAT: the bias pass per subblock
     const int64_t atb = cfg.atbv();
     const int64_t B0 = Mt * ibw * atb;
     double r0, L0;
@@ -1284,6 +1294,7 @@ std::optional<Choice> plan(const WeightLayout& w, const cost::CostEpi& epi, std:
         kw.ocb = uint32_t(2048 * osc);
     }
     kw.atb = hw::dt_tile_bytes(epi.idt, 32);  // the activation's bytes per page (NAT)
+    kw.bias = epi.bias && !w.out_perm && !hw::is_pair(epi.act);  // NAT: 1D fuses a bias (columns in order)
     const uint32_t budget = cb_room ? std::min(L1_CB_BUDGET, *cb_room) : L1_CB_BUDGET;  // cb_budget2d
     return choose(Mt, w.Kt, w.Nt, cost::dtype_name(w), cost::fid_name(w.fidelity), Io{!in_l1, !out_l1},
                   {w.gx, w.gy}, budget, w.tb, bound, hw::act_cycles(epi.act, 0), kw);

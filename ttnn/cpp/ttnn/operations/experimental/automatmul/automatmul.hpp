@@ -145,7 +145,8 @@ Tensor automatmul_1d(
     std::optional<uint32_t> cb_room,
     const std::string& kernel_dir,
     const std::optional<Tensor>& output = std::nullopt,
-    bool arg_tables = true);
+    bool arg_tables = true,
+    const std::optional<Tensor>& bias = std::nullopt);  // NAT: a fused bias (io 3)
 
 // The fused decode MLP (gate / up with SwiGLU, then down; _mlp._run_fused) built by the C++ factory: one program, the
 // hidden activation in L1 for the call only.

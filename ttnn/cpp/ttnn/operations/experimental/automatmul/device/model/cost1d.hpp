@@ -75,6 +75,7 @@ struct Cfg {
     double osc() const { return oscale.value_or(1.0); }
     std::optional<uint32_t> atb;  // activation bytes per tile (NAT: bf8 / bf4 / fp32 in0), present only when not 2048
     uint32_t atbv() const { return atb.value_or(2048); }
+    bool bias = false;  // NAT: a fused bias (the bias / scratch CBs, the last block's bias pass)
 };
 
 struct Terms {
@@ -99,6 +100,7 @@ struct CandKw {
     double oscale = 1.0;
     uint32_t ocb = 2048;
     uint32_t atb = 2048;  // activation bytes per tile (hw::dt_tile_bytes(idt, 32))
+    bool bias = false;    // NAT: a fused bias (C++ only)
     Geo geo;
     std::optional<Segs> segs;
 };

@@ -129,7 +129,7 @@ L1sChoice l1s_choice(
         if (!force.has_value() && ov.empty() && M > 32) {
             // NAT: the native 2D plan against GATHER; the conversion route only where no 2D plan fits
             if (auto pn = native2d()) {
-                if (epi.bias && w.out_perm) {  // NAT: the 2D plan adds a bias after the call (columns permuted)
+                if (epi.bias && (w.out_perm || hw::is_pair(epi.act))) {  // NAT: the 2D plan adds it after (columns permuted)
                     pn->t_us += bias_add_us(M, hw::is_pair(epi.act) ? w.n_half : w.N, epi.odt);
                 }
                 if (!p || pn->t_us < p->t_us) {

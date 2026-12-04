@@ -4862,9 +4862,12 @@ NAT_HANDOVER §2; table cell by cell in SUPPORT_MATRIX.md "tt-metal (main 21a362
   into Dst, then the epilogue and the pack, and the matmul configuration is restored for the next subblock. Priced per
   subblock (`bias_sub_cycles`: the BANDS copy-out constants per tile and per pass [A]) and in the CB budget. Not with
   an in-place interleaved weight (its output-column permutation would need the bias permuted), not with several
-  output blocks per core. 1D / ROWS have no fused bias yet: the planner adds `bias_add_us` (the add priced as a
-  conversion of the output's bytes [A]) to their price, they run without the bias and the activation, and matmul_io
-  adds both after (ttnn::add, the activation as its post-op). Not fused either: a full [M, N] bias, a non-bf16 bias, a
+  output blocks per core, not with SwiGLU. **1D** fuses it the same way (the same in1 kernel with SKIP_MCAST: each
+  slice core reads its own pcn bias tiles after the K loop, the last slice's beyond N skipped by tt-metal's
+  last_block_w guard; the same compute pass, CBs 3 / 8, cost1d's CB budget and per-subblock pass). ROWS has no fused
+  bias: the planner adds `bias_add_us` (the add priced as a conversion of the output's bytes [A]) to its price (and
+  to 2D / 1D on an in-place interleaved weight), it runs without the bias and the activation, and matmul_io adds both
+  after (ttnn::add, the activation as its post-op). Not fused either: a full [M, N] bias, a non-bf16 bias, a
   sharded bias or output (§4 NAT-1).
 - **IO-6 closed: a test bug, not the op.** test_automatmul_ccl / _glxmesh / _act / _epi / _act_fast cache prepared
   weights in module dicts keyed by `id(device)`. The device / mesh_device fixtures are function-scoped, so within one
@@ -5027,11 +5030,10 @@ Each row gives the measured reason. "Off" means the code is still in the tree be
   inside `matmul_reduce_scatter` at op=down-S=1024-priced; one process per case is 49 / 49. Not compared yet with the
   base tree in one process (no such run exists; the release ran ccl per case). Probe: the same single-process run on
   origin/tcheda/automatmul (GCL).
-- **NAT-1: fused bias outside BANDS / GATHER / 2D.** tt-metal fuses it in 2D / 1D / reuse / DS; automatmul fuses a row
-  bias in BANDS / GATHER / 2D (§2.24); 1D and ROWS add it after the call, and so does 2D on an in-place interleaved
-  weight (permuted columns). 1D shares mm2d_in1_sender_writer / mm2d_compute with 2D (its program builder needs the
-  same FUSE_BIAS args and CBs); ROWS shares astream_out / compute.cpp with BANDS (its builder needs the bias CB, args
-  and io slot). Also not fused: a full [M, N] bias, a non-bf16 or sharded bias, a sharded output with a bias. The bias
+- **NAT-1: fused bias outside BANDS / GATHER / 2D / 1D.** tt-metal fuses it in 2D / 1D / reuse / DS; automatmul fuses
+  a row bias in BANDS / GATHER / 2D / 1D (§2.24); ROWS adds it after the call, and so do 2D / 1D on an in-place
+  interleaved weight (permuted columns: the bias would need the same permutation, a bias prepared with the weight).
+  ROWS shares astream_out / compute.cpp with BANDS (its builder needs the bias CB, args and io slot). Also not fused: a full [M, N] bias, a non-bf16 or sharded bias, a sharded output with a bias. The bias
   passes' cycle constants are BANDS-measured [A] (NAT-8).
 - **NAT-2: transpose_a / transpose_b.** tt-metal reads the transposed operand natively in 1D / 2D / reuse (tile index
   swap + a tile transpose in compute). automatmul transposes a with ttnn.transpose per call and needs
