@@ -111,12 +111,9 @@ ttnn::device_operation::ProgramArtifacts SparseMatmulMultiCoreReuseMcast1DProgra
     // (0 = off), so no preprocessor defines and no compile-time arg layout changes are needed in the
     // shared reader kernels. Both readers are shared with the dense matmul factories, which pass
     // {"num_active", 0} for the same reason they already bind an unused sparsity slot.
-    const bool use_indices = operation_attributes.use_indices && !tensor_args.optional_input_tensors.empty() &&
-                             tensor_args.optional_input_tensors.at(0).has_value();
-    uint32_t num_active = 0;
-    if (use_indices) {
-        num_active = tensor_args.optional_input_tensors.at(0)->logical_volume();
-    }
+    const Tensor* indices = sparse_matmul_indices(operation_attributes, tensor_args);
+    const bool use_indices = indices != nullptr;
+    const uint32_t num_active = use_indices ? indices->logical_volume() : 0;
     // In indexed mode the readers never broadcast per-slot validity (every iterated batch is valid),
     // so get_batch_from_reader is forced false regardless of nnz.
     const bool get_batch_from_reader = use_indices ? false : !nnz.has_value();
@@ -162,7 +159,7 @@ ttnn::device_operation::ProgramArtifacts SparseMatmulMultiCoreReuseMcast1DProgra
     // mask there, so reusing the slot avoids adding an operand to a kernel shared with the dense
     // matmul factories. The in0 sender ignores its own slot entirely in this mode, so it keeps
     // pointing at the real sparsity tensor.
-    const Tensor& in1_sparsity_tensor = use_indices ? tensor_args.optional_input_tensors.at(0).value() : sparsity;
+    const Tensor& in1_sparsity_tensor = use_indices ? *indices : sparsity;
     const MeshTensor& in1_sparsity_mesh_tensor = in1_sparsity_tensor.mesh_tensor();
     // Per-group fused bias (indexed mode only, validated by the device op): optional_input_tensors[1] is a
     // TILE tensor whose tile row e holds group e's [1, N] bias. The shared in1 reader fetches tile row

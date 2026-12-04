@@ -42,7 +42,7 @@ extern "C" __attribute__((noinline, used)) void run_runtime_count(const std::uin
 extern "C" __attribute__((noinline, used)) void reference_run_runtime_count(const std::uint32_t count)
 {
     LLK_ASSERT(count >= 1 && count <= 27, "Replay range requires count >= 1 and start + count <= 32");
-    TT_REPLAY(5 /*start*/, count, 0, 0);
+    TT_REPLAY(5 /*start*/, count, 0 /*execute_while_loading*/, 0 /*load_mode*/);
 }
 
 extern "C" __attribute__((noinline, used)) std::uint32_t get_operation_runtime(const std::uint32_t start, const std::uint32_t count)
@@ -77,7 +77,7 @@ extern "C" __attribute__((noinline, used)) void record_selected_count(const bool
 
 extern "C" __attribute__((noinline, used)) void reference_record_selected_count(const bool partial_face)
 {
-    TT_REPLAY(0 /*start*/, partial_face ? 3 : 2 /*length*/, 0, 1);
+    TT_REPLAY(0 /*start*/, partial_face ? 3 : 2 /*length*/, 0 /*execute_while_loading*/, 1 /*load_mode*/);
     TTI_SETDMAREG(0 /*Payload_SigSelSize*/, 1 /*Payload_SigSel*/, 0 /*SetSignalsMode*/, 2 /*RegIndex16b*/);
     if (partial_face)
     {

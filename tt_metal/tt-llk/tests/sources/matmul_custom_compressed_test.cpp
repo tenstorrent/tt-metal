@@ -161,7 +161,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         _llk_math_pack_sync_init_<dest_sync, is_fp32_dest_acc_en>();
         _llk_math_hw_configure_<is_fp32_dest_acc_en>(formats.math, formats.math);
 
-        _llk_math_compressed_custom_mm_init_<false /* transpose */, dest_layout>();
+        _llk_math_compressed_custom_mm_init_<false /* transpose */, dest_layout, true /* clear_src */>();
 
         LLK_ASSERT(
             (custom_mm_fits_dest<dest_sync, dest_layout>(0 /* dst_index */, CT_DIM)), "compressed_custom_mm: CT_DIM output tiles overrun the DEST sync region");

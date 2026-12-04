@@ -23,6 +23,7 @@ set(UNIT_TESTS_API_SOURCES
     core_coord/test_CoreRangeSet_contains.cpp
     core_coord/test_CoreRangeSet_intersects.cpp
     core_coord/test_CoreRangeSet_merge.cpp
+    core_coord/test_grid_to_cores.cpp
     dataflow_buffer/test_alias_dataflow_buffer.cpp
     dataflow_buffer/test_dataflow_buffer_apis.cpp
     dataflow_buffer/test_dataflow_buffer_base.cpp

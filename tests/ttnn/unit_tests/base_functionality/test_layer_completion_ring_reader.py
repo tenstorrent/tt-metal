@@ -11,10 +11,12 @@ detection and the teardown invariant.
 import threading
 import time
 from collections import deque
+from types import SimpleNamespace
 
 import pytest
 
 from models.demos.common.prefill.runners.layer_completion_ring_reader import (
+    CHUNK_FAILED,
     Completion,
     LayerCompletionDrain,
     LayerCompletionRingReader,
@@ -30,13 +32,13 @@ class FakeRing:
     def __init__(self, messages=()):
         self._q = deque(messages)
 
-    def try_pop(self):
+    def try_pop_with_flags(self):
         return self._q.popleft() if self._q else None
 
 
-def msg(layer_start, layer_end, *, slot_id=0, pos_start=0, pos_end=128, host_timestamp_ns=0):
-    """A wire-order tuple, as LayerCompletionQueue.try_pop() returns."""
-    return (slot_id, pos_start, pos_end, layer_start, layer_end, host_timestamp_ns)
+def msg(layer_start, layer_end, *, slot_id=0, pos_start=0, pos_end=128, host_timestamp_ns=0, flags=0):
+    """A wire-order tuple, as LayerCompletionQueue.try_pop_with_flags() returns."""
+    return (slot_id, pos_start, pos_end, layer_start, layer_end, host_timestamp_ns, flags)
 
 
 def per_layer(layers=range(NUM_LAYERS), **kw):
@@ -197,7 +199,7 @@ class BoundedRing:
                 raise TimeoutError("ring stayed full: nothing drained it")
             time.sleep(0.001)
 
-    def try_pop(self):
+    def try_pop_with_flags(self):
         with self._lock:
             return self._q.popleft() if self._q else None
 
@@ -222,6 +224,25 @@ def test_drain_surfaces_a_producer_bug_on_the_callers_thread():
         drain.stop()
 
 
+def test_wait_for_raises_the_drain_threads_error_when_the_thread_ends_mid_check():
+    drain = LayerCompletionDrain(FakeRing(), num_layers=NUM_LAYERS)
+
+    def thread_ends():
+        drain._error = ValueError("overlaps")
+        return False
+
+    drain._thread = SimpleNamespace(is_alive=thread_ends)
+    with pytest.raises(ValueError, match="overlaps"):  # allow-pytest.raises: host-only, no device error
+        drain.wait_for(NUM_LAYERS, timeout_s=5)
+
+
+def test_wait_for_raises_when_the_drain_thread_ends_without_an_error():
+    drain = LayerCompletionDrain(FakeRing(), num_layers=NUM_LAYERS)
+    drain._thread = SimpleNamespace(is_alive=lambda: False)
+    with pytest.raises(RuntimeError, match="drain thread stopped"):  # allow-pytest.raises: host-only, no device error
+        drain.wait_for(NUM_LAYERS, timeout_s=5)
+
+
 def test_no_channel_means_no_drain():
     assert start_layer_completion_drain(None, num_layers=NUM_LAYERS, chunk_layers=NUM_LAYERS) is None
     assert wait_for_layer_completions(None, NUM_LAYERS) == 0
@@ -230,3 +251,42 @@ def test_no_channel_means_no_drain():
 def test_scheduler_segment_name():
     """Frozen: tt-d-gen's ack_shm_name configs attach to this name."""
     assert scheduler_shm_name("svc") == "/tt_prefill_layer_completions_svc"
+
+
+def test_a_failed_chunk_is_recorded_and_its_layers_still_complete_it():
+    completed = []
+    ring = FakeRing([msg(0, 0, flags=CHUNK_FAILED)] + per_layer() + per_layer())
+    d = LayerCompletionRingReader(
+        ring, num_layers=NUM_LAYERS, on_chunk_complete=lambda key, cov: completed.append((key, cov.failed))
+    )
+    while d.step():
+        pass
+    assert completed == [((0, 0, 128), True), ((0, 0, 128), False)]  # the key's next use starts clean
+    assert d.total_layers == 2 * NUM_LAYERS
+    assert (d.completed_chunks, d.failed_chunks) == (2, 1)
+
+
+def test_a_failed_chunk_record_may_follow_some_of_its_layers():
+    completed = []
+    ring = FakeRing(per_layer(range(2)) + [msg(0, 0, flags=CHUNK_FAILED)] + per_layer(range(2, NUM_LAYERS)))
+    d = LayerCompletionRingReader(
+        ring, num_layers=NUM_LAYERS, on_chunk_complete=lambda key, cov: completed.append((key, cov.failed))
+    )
+    while d.step():
+        pass
+    assert completed == [((0, 0, 128), True)]
+    assert d.failed_chunks == 1
+
+
+def test_a_failed_chunk_is_counted_once_while_still_open():
+    ring = FakeRing([msg(0, 0, flags=CHUNK_FAILED)] * 2 + per_layer(range(2)))
+    d = LayerCompletionRingReader(ring, num_layers=NUM_LAYERS)
+    while d.step():
+        pass
+    assert (d.failed_chunks, d.completed_chunks) == (1, 0)
+
+
+def test_unknown_flags_raise():
+    d = LayerCompletionRingReader(FakeRing([msg(0, 1, flags=CHUNK_FAILED + 1)]), num_layers=NUM_LAYERS)
+    with pytest.raises(ValueError, match="unknown flags 2"):  # allow-pytest.raises: host-only, no device error
+        d.step()

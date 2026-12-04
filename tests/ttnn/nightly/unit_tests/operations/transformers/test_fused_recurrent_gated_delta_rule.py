@@ -26,6 +26,7 @@ from tt_py_test_utils_common.utility_functions import is_blackhole
 from tests.ttnn.unit_tests.operations.transformers.gdn_decode_test_utils import (
     BATCHES,
     K,
+    MAX_TOKENS,
     OP,
     P150_CORES,
     PCC_MIN,
@@ -225,11 +226,18 @@ def test_ring_mode_matches_golden(device, shape, B, T, dtype, norm):
 
 
 @pytest.mark.parametrize("B", [1, 8])
-@pytest.mark.parametrize("K_draft", [3, 7, 11])
+@pytest.mark.parametrize("K_draft", [3, 7, 11, MAX_TOKENS - 1])
 def test_multi_token_equals_chained_single_token(device, K_draft, B):
     """One call with T = K + 1 tokens and per-token states is bit-identical to K + 1 chained single-token calls, each
-    fed the previous call's state: the speculative decoder's verify path equals its decode path."""
+    fed the previous call's state: the speculative decoder's verify path equals its decode path. The last K gives the
+    most tokens one call takes."""
     assert_multi_token_equals_chained(device, B=B, K_draft=K_draft)
+
+
+@pytest.mark.parametrize("with_state", [True, False], ids=["s0", "zero"])
+def test_most_tokens_in_one_call_match_golden(device, with_state):
+    """MAX_TOKENS tokens in one call: o and the state after every token against the golden."""
+    assert_decode_matches_golden(device, "qwen27b_tp4", 1, MAX_TOKENS, with_state)
 
 
 @pytest.mark.parametrize("shape, B, T", [("qwen27b_tp4", 8, 4), ("qwen9b_tp1", 2, 1)])
