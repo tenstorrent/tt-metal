@@ -1625,7 +1625,7 @@ def _refiner_state():
     saved = [(d, dict(d)) for d in (rm.RF, rr.IO, lm.MM_BIG_CFG, lm.MMRS, om.GATHER_BUFFERS, om.SIDE_CFG)]
     env = {k: os.environ.get(k) for k in ("MAGI2_RF_TIMING", "TT_SPARSE_RING_KV_CHAINS", "TT_SPARSE_RING_GQA_SHARE",
                                          "TT_SPARSE_RING_SIDE_REMOTE", "TT_SPARSE_RING_BALANCE_L1",
-                                         "TT_SPARSE_RING_DIAG")}
+                                         "TT_SPARSE_RING_DIAG", "TT_SPARSE_RING_KV_ONEBAR")}
 
     def restore():
         for d, v in saved:
@@ -1687,6 +1687,7 @@ def _refiner_switch(cfg: str, model=None) -> None:
     # a73: band<N> (windows in bands of N rows, column-major; sequences rebuilt by test_refiner_ab)
     rm.RF["band"] = next((int(t[4:]) for t in toks if t.startswith("band") and t[4:].isdigit()), 0)
     os.environ["TT_SPARSE_RING_DIAG"] = "1" if "diagnokv" in toks else "0"  # a73 diagnosis (wrong output)
+    rm.RF["kv1"] = "kv1" in toks  # a73: K and V reads of a piece under one barrier
     from models.tt_dit.models.transformers.magi2 import ops_magi2 as om
 
     om.GATHER_BUFFERS["own"] = "sharedbuf" not in toks
@@ -1940,6 +1941,7 @@ def test_refiner_attn_bench(mesh_device):
         os.environ["TT_SPARSE_RING_SIDE_REMOTE"] = var.get("srem", "0")  # a66: cross-device balancing with side
         os.environ["TT_SPARSE_RING_BALANCE_L1"] = var.get("bal", "0")  # a66: balancing on at full size
         os.environ["TT_SPARSE_RING_DIAG"] = var.get("diag", "0")  # a73: 1 = no K/V DRAM reads (timing only)
+        os.environ["TT_SPARSE_RING_KV_ONEBAR"] = var.get("kv1", "0")  # a73: K and V reads under one barrier
         try:
             routing = rows.upload(mesh_device, h, lay.sp_axis)
             pc, comp, off = sdpa_setup(mesh_device, q_chunk=bs, k_chunk=kc, reserve="column", worker=(gx, gy))

@@ -1567,6 +1567,8 @@ tt::tt_metal::ProgramDescriptor build_sparse_ring_sdpa_program_descriptor(
         {"diag_nokv", (sparse_ring_diag() & 1u) != 0 ? 1u : 0u},
         // a73: diagnosis bits for compute (2: no rescale test, 4: no row max, 8: no row sums; timing only).
         {"diag", sparse_ring_diag()},
+        // a73: a piece's K and V reads under one barrier (sparse_ring_kv_onebar).
+        {"kv_onebar", sparse_ring_kv_onebar() ? 1u : 0u},
         // The one-page plan's record base word (0 = a page per block); see plan_rec_base above.
         {"plan_rec_base", plan_rec_base},
         {"mask_nb", mask_nb},

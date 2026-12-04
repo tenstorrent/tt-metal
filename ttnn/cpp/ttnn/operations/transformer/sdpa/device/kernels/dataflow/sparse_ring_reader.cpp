@@ -113,6 +113,22 @@ SPARSE_RING_HOT uint32_t row_cost(
 
 }  // namespace sparse_ring_bits
 
+// a73: fetch_block's reads without its barrier (the caller waits once for several blocks).
+template <typename G>
+__attribute__((noinline)) void issue_kv_block(
+    const G& gen,
+    const Slice& s,
+    const uint32_t end_seq_tile,
+    const uint32_t cb,
+    const uint32_t addr,
+    const uint32_t tile_bytes,
+    const bool transpose) {
+    const uint32_t rows = s.get_d2_size();
+    const uint32_t cols = s.get_d3_size();
+    gen.issue_reads(
+        s, end_seq_tile, cb, addr, transpose ? tile_bytes : cols * tile_bytes, transpose ? tile_bytes * rows : tile_bytes, 0);
+}
+
 // Reader of the block-sparse ring SDPA: every core holds its Q blocks ("resident" chunks of
 // block_size rows) in L1 for the whole op and streams each K/V piece of a ring iteration's shard once, for all of
 // them. Per ring iteration it publishes one plan (each chunk's kept blocks of the shard and its head group's piece
@@ -359,6 +375,8 @@ void kernel_main() {
     static_assert(kGqaShare == 1 || !use_zigzag_balancing, "GQA sharing without zigzag");
     // a73 diagnosis (TT_SPARSE_RING_DIAG=1): K/V pages pushed without their DRAM reads.
     constexpr bool kDiagNoKv = get_named_compile_time_arg_val("diag_nokv") == 1;
+    // a73 (TT_SPARSE_RING_KV_ONEBAR=1): a piece's K and V reads issued together under one barrier.
+    constexpr bool kKvOneBarrier = get_named_compile_time_arg_val("kv_onebar") == 1;
 
     // Throttle Q DRAM reads so many readers don't saturate the NoC outstanding-read budget.
     constexpr uint32_t q_barrier_threshold = get_barrier_read_threshold<q_tile_bytes, num_q_readers>();
@@ -770,6 +788,29 @@ void kernel_main() {
                 const bool k_rx = k_chain_moves && k_chain.should_receive(nq);
                 const bool v_rx = v_chain_moves && v_chain.should_receive(nv);
                 CircularBuffer cb_k(cb_k_in);
+                if constexpr (kKvOneBarrier && !kDiagNoKv) {
+                    // a73: K and V of the piece in flight together, one barrier (no chains: own DRAM reads only)
+                    if (!k_rx && !v_rx && !k_armed) {
+                        CircularBuffer cb_v1(cb_v_in);
+                        cb_k.reserve_back(k_chunk_tiles);
+                        cb_v1.reserve_back(v_chunk_tiles);
+                        const uint32_t ka = cb_k.get_write_ptr();
+                        const uint32_t va = cb_v1.get_write_ptr();
+                        const Slice vs(nb, nv, row0, row0 + Sk_chunk_t, v_col_offset_t, v_col_offset_t + vDHt);
+                        if (source_is_local) {
+                            issue_kv_block(local_k_generator, k_slice, end_seq_tile, cb_k_in, ka, k_tile_bytes, true);
+                            issue_kv_block(local_v_generator, vs, end_seq_tile, cb_v_in, va, v_tile_bytes, false);
+                        } else {
+                            issue_kv_block(gathered_k_generator, k_slice, end_seq_tile, cb_k_in, ka, k_tile_bytes, true);
+                            issue_kv_block(gathered_v_generator, vs, end_seq_tile, cb_v_in, va, v_tile_bytes, false);
+                        }
+                        noc.async_read_barrier();
+                        noc.write_zeros_l1_barrier();
+                        cb_k.push_back(k_chunk_tiles);
+                        cb_v1.push_back(v_chunk_tiles);
+                        return;
+                    }
+                }
                 uint32_t k_addr;
                 if (k_armed) {
                     // Only chain-received pieces arm a page, and a chain member receives every piece of its stream

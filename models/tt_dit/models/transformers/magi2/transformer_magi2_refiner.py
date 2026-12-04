@@ -152,6 +152,9 @@ RF["sbal"] = os.environ.get("MAGI2_RF_SBAL", "0") == "1"
 # each core's consecutive Q blocks form compact patches, so sparse_ring_sdpa streams fewer K/V pieces per pass
 # (MAGI2_RF_BAND=N; 0 = raster). Fixed when a RefinerSequence is made.
 RF["band"] = int(os.environ.get("MAGI2_RF_BAND", "0"))
+# a73 "kv1": sparse_ring_sdpa's reader issues a K/V piece's K and V reads under one barrier (TT_SPARSE_RING_KV_ONEBAR;
+# same data). MAGI2_RF_KV1=1.
+RF["kv1"] = os.environ.get("MAGI2_RF_KV1", "0") == "1"
 
 
 def _set_chains() -> None:
@@ -159,6 +162,7 @@ def _set_chains() -> None:
     os.environ["TT_SPARSE_RING_SIDE_REMOTE"] = "1" if RF.get("srem") else "0"
     os.environ["TT_SPARSE_RING_BALANCE_L1"] = "1" if RF.get("bal") else "0"
     os.environ["TT_SPARSE_RING_GQA_SHARE"] = "1" if RF.get("share") and RF.get("gqa") else "0"
+    os.environ["TT_SPARSE_RING_KV_ONEBAR"] = "1" if RF.get("kv1") else "0"
 
 
 # a45 "rows": the row-split layout (refiner_rows.py: rows over TP too, full weights, all-to-all around attention)

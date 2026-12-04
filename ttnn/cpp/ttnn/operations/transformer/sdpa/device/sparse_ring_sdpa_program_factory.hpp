@@ -57,6 +57,13 @@ inline uint32_t sparse_ring_diag() {
     return e != nullptr ? static_cast<uint32_t>(std::atoi(e)) : 0u;
 }
 
+// a73: the reader issues a K/V piece's K and V reads together under one barrier (TT_SPARSE_RING_KV_ONEBAR=1, default
+// off; keyed in the program hash). Same data, more reads in flight per core.
+inline bool sparse_ring_kv_onebar() {
+    const char* e = std::getenv("TT_SPARSE_RING_KV_ONEBAR");
+    return e != nullptr && e[0] == '1';
+}
+
 namespace detail {
 
 struct SparseRingSDPADescriptorAdapterOperation {
