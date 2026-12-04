@@ -127,16 +127,19 @@ CCL_HYPER = {"on": os.environ.get("MAGI2_CCL_HYPER", "1") == "1"}
 # along the columns (minimal_matmul_strided_reduce_scatter_async) and an all-to-all columns -> rows of its output.
 # "max_k": only up to this many K tiles per device (MAGI2_TP_A2A_MAX_K=24: the attention projection only).
 # 255299 (TDP off, isolated, 14,592 rows): attention proj + reduce-scatter 1.65 -> 1.03 ms; MoE output 2.71 -> 2.51.
-TP_A2A = {"on": os.environ.get("MAGI2_TP_A2A", "0") == "1",
+# Default on, attention projection only (max_k 24): 255356 (160 W, tip de576adb, full-size CFG step, alternated x4)
+# 2.009 -> 1.966 s with TP_AGMM; with the MoE output too (no max_k) 2.007 -> 1.965 (no extra gain, +50 MB weights per
+# MoE layer); outputs vs off PCC 0.9995 (40 layers); full-size pipeline CLIP 34.79, frames clean.
+TP_A2A = {"on": os.environ.get("MAGI2_TP_A2A", "1") == "1",
           "mm": {(96, 96): ("mm", 12, 10, 16, 8, 4, 1, 4)},  # 255299: 0.68 (auto) -> 0.63 ms at 3,648 rows
           "mmrs_min_k": int(os.environ.get("MAGI2_TP_A2A_MMRS_K", "1000000")),
-          "max_k": int(os.environ.get("MAGI2_TP_A2A_MAX_K", "1000000"))}
+          "max_k": int(os.environ.get("MAGI2_TP_A2A_MAX_K", "24"))}
 # a61: on the row-split residual, the rows all-gather of a sublayer's normalised input + its first column-parallel
 # linear (attention qkv, MoE split) as an all-to-all rows -> columns ([R / tp, C] -> [R, C / tp], 1 / tp of the
 # all-gather's bytes) and tt-metal's all_gather_minimal_matmul_async (the K all-gather under the matmul); its gathered
 # input buffer is the rows all-gather's result, used by the sublayer's other linears. Same products and K order.
 # MAGI2_TP_AGMM=1. "ft": the op's force_transpose.
-TP_AGMM = {"on": os.environ.get("MAGI2_TP_AGMM", "0") == "1", "ft": os.environ.get("MAGI2_TP_AGMM_FT", "1") == "1"}
+TP_AGMM = {"on": os.environ.get("MAGI2_TP_AGMM", "1") == "1", "ft": os.environ.get("MAGI2_TP_AGMM_FT", "1") == "1"}
 _CCL_ENV = os.environ.get("MAGI2_CCL_OPS", "rs")
 CCL_OPS = {"rs": "rs" in _CCL_ENV.split(","), "ag": "ag" in _CCL_ENV.split(","),
            "rs_workers": int(os.environ.get("MAGI2_CCL_RS_WORKERS", "0"))}  # fmt: skip
