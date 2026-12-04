@@ -13,10 +13,11 @@ exec 9>$LOCK
 echo "[devjob] waiting for board lock ($NAME)" >&2
 flock 9
 # pre-commit stashes unstaged edits of the whole shared tree while its hooks run: wait until no commit is in progress
-# (index.lock / pre-commit process), at most 300 s, so the job does not import or JIT-compile a half-stashed tree.
+# (git holds .git/index.lock while the hooks run), at most 60 s, so the job does not import or JIT-compile a
+# half-stashed tree. (Not pgrep: other agents' shell command lines mention pre-commit and matched falsely.)
 REPO=/home/ubuntu/bringup/tt-metal
-for i in $(seq 1 150); do
-  if [ -e $REPO/.git/index.lock ] || pgrep -f "pre-commit|pre_commit" >/dev/null; then sleep 2; else break; fi
+for i in $(seq 1 60); do
+  if [ -e $REPO/.git/index.lock ]; then sleep 1; else break; fi
 done
 START=$(date -u +%FT%TZ); COMMIT=$(git -C /home/ubuntu/bringup/tt-metal rev-parse --short HEAD)
 echo "[devjob] start $NAME $START log=$LOG" >&2
