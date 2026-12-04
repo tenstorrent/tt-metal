@@ -208,10 +208,10 @@
   arch: wormhole_b0
   owner_id: U08RRAU5E15 # Ridvan Song
 
-# Device-free manifest tests, and the manifest fixtures and rank check on mock clusters.
-- id: fabric-cpu-manifest
-  name: fabric cpu manifest tests
-  cmd: ./tests/scripts/run_fabric_manifest_tests.sh
+# The fabric visualizer's device-free unit tests, its fixtures on mock clusters, and the after-run checks.
+- id: fabric-cpu-visualizer
+  name: fabric cpu visualizer tests
+  cmd: ./tests/scripts/run_fabric_visualizer_tests.sh
   skus:
     cpu_medium:
       timeout: 15

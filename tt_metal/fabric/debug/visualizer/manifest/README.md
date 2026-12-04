@@ -204,7 +204,7 @@ fabric init.
 - **No two routers on a chip share a key**, so every router has its own path.
 - **The manifest keeps its own rules.** `validate_manifest` checks that references resolve, per-ERISC and
 per-VC lists line up and derived values follow their definitions, on every fixture's manifest and on every manifest the reader reads.
-- **Serde round trips.** Each manifest fixture reads the manifest back and writes it again, in both fields layouts, and
+- **Serde round trips.** Each device fixture reads the manifest back and writes it again, in both fields layouts, and
 the two must match. The reader is strict, so a key either side has that the other doesn't fails even when its value is
 a default.
 - **The file is all or nothing.** It's written to a temporary name and renamed into place, and a failure fails fabric
@@ -235,29 +235,31 @@ fails, naming what to update:
 
 ## Testing
 
-- `tests/scripts/run_fabric_manifest_tests.sh` runs everything that needs no fabric hardware: the device-free unit
-tests (`fabric_manifest_unit_tests`), the manifest fixtures on several mock clusters (1D and 2D, Wormhole and Blackhole, one mesh split across two
-ranks, torus galaxies, the tensix mux, VC2, channel trimming's capture and profile, and four Blackhole galaxies as
-express meshes on four ranks), and the rank check on each run's manifests.
-- The tests are laid out under `tests/tt_metal/tt_fabric/fabric_manifest/`: `unit/` holds the device-free tests, built
-as `fabric_manifest_unit_tests`; `device/` holds the manifest fixtures, in `fabric_unit_tests`; and `support/` holds
-what both use: the hand-built facts, and the device-free checks, which the unit tests run on those facts and every
-fixture runs on what it wrote.
-- Each manifest fixture runs every check as its own test, named by the check, e.g. `Manifest2DFixture.Checks/RouterLink`.
-A new device-free check goes in `device_free_manifest_checks` (`support/manifest_checks.cpp`), and a new live check in
-`k_live_checks` (`device/test_manifest_fixtures.cpp`); every fixture then runs it.
-- The tests check the manifest, not fabric. A live check compares what the manifest says with its source: ControlPlane,
-the HAL, the builder or the run options. A rule the manifest sets for itself, such as a reference resolving, goes in
-`validate_manifest` (`fabric_manifest_validate.hpp`), which the `Valid` check runs on every fixture's manifest and
-`ManifestValidators.*` runs on the hand-built facts. A rule about how fabric behaves, such as two routers on a link
-naming each other, is fabric's to test.
-- The manifest fixtures (`Manifest*Fixture`) are named outside hardware CI's fabric filters, so CI runs them only on
-mock clusters. On hardware they run by name, for example `fabric_unit_tests --gtest_filter='Manifest2DFixture.*'`.
-- `tests/tt_metal/tt_fabric/fabric_manifest/check_manifest_ranks.py` checks that one run's per-rank manifests fit
-together: every chip is local in exactly one rank, and a router whose peer is on another rank's chip names a router
-that rank wrote, which names it back:
+How the visualizer's tests are laid out and run, for every component, is in the tests'
+[README](../../../../../tests/tt_metal/tt_fabric/fabric_visualizer/README.md). This section covers what's specific to
+the manifest.
+
+- **Where the tests are.** Under `tests/tt_metal/tt_fabric/fabric_visualizer/manifest/`:
+  - `unit/`: unit tests, built as `fabric_manifest_unit_tests`.
+  - `support/`: what the unit and device tests share. That's the hand-built facts (`manifest_test_facts.hpp`) and the
+    device-free checks (`manifest_checks.hpp`), which the unit tests run on the hand-built facts and every device
+    fixture runs on the manifest it wrote.
+  - `device/`: the live checks, which compare a fixture's manifest with the running fabric
+    (`manifest_live_checks.cpp`).
+- **What a check compares against.** The tests check the manifest, not fabric.
+  - A live check compares what the manifest says with where it came from: ControlPlane, the HAL, the builder or the
+    run options.
+  - A rule the manifest sets for itself, such as every reference resolving, goes in `validate_manifest`
+    (`fabric_manifest_validate.hpp`). The `Manifest_Valid` check runs it on every fixture's manifest, and
+    `ManifestValidators.*` runs it on the hand-built facts.
+  - A rule about how fabric behaves, such as the two routers on a link naming each other, is for fabric's own tests.
+- **Adding a check.** A device-free check goes in `device_free_manifest_checks` (`support/manifest_checks.cpp`), and a
+  live check in `k_live_checks` (`device/manifest_live_checks.cpp`). Every fixture then runs it.
+- **The rank check.** `check_manifest_ranks.py` checks that one run's per-rank manifests fit together: every chip is
+  local in exactly one rank, and a router whose peer is on another rank's chip names a router that rank wrote, which
+  names it back. The run script runs it on every fixture run; to run it on a run's logs folder:
   ```bash
-  python3 tests/tt_metal/tt_fabric/fabric_manifest/check_manifest_ranks.py generated/fabric
+  python3 tests/tt_metal/tt_fabric/fabric_visualizer/manifest/check_manifest_ranks.py generated/fabric
   ```
 
 ## Limits and future work

@@ -133,7 +133,7 @@ A few facts the writer, reader and validators all need are tables in the model h
 
 `validate_manifest` (`fabric_manifest_validate.hpp`) checks the rules a manifest sets for itself, the ones a reader of
 the facts relies on, and returns every one the facts break, each at the JSON pointer of the part that breaks it. The
-reader runs it on what it reads, and every manifest fixture runs it on what it wrote.
+reader runs it on what it reads, and every device fixture runs it on what it wrote.
 
 - **References resolve.** A peer on a chip the manifest has ids for is one of that chip's routers. A router producer
 and a downstream edge's landing router are siblings: other routers on the same chip and routing plane, which the chip
