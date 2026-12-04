@@ -99,6 +99,7 @@ def sft_collate_fn(
     examples: list,
     max_seq_len: int,
     pad_token_id: int,
+    *,
     mapper: Optional[Any] = None,
     batch_size: Optional[int] = None,
     pad_to: Optional[int] = None,
@@ -129,7 +130,8 @@ def sft_collate_fn(
     rows up to that size, so the batch still splits evenly over the data-parallel devices and
     its loss is the mean over its real tokens alone. ``pad_to`` pads every batch to that
     sequence length instead of its longest example's: device attention needs a whole number of
-    32-token tiles, and one shape for every batch compiles its programs once.
+    32-token tiles, and one shape for every batch compiles its programs once. It may not exceed
+    ``max_seq_len``. The three are keyword-only.
 
     Returns a :class:`Batch` with ttml tensors in the standard shapes:
 
@@ -145,6 +147,8 @@ def sft_collate_fn(
         max_seq_len,
     )
     if pad_to is not None:
+        if pad_to > max_seq_len:
+            raise ValueError(f"sft_collate_fn: pad_to={pad_to} is longer than max_seq_len={max_seq_len}")
         if pad_to < seq_len:
             raise ValueError(f"sft_collate_fn: pad_to={pad_to} is shorter than the batch's {seq_len} tokens")
         seq_len = pad_to

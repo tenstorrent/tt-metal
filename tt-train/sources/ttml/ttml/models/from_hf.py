@@ -26,7 +26,7 @@ import os
 from dataclasses import dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Mapping, Sequence
+from typing import Any, Mapping
 
 from .hf import HfCheckpoint, HfTensors
 
@@ -51,6 +51,10 @@ class HfLora:
             raise ValueError("HfLora needs at least one target projection")
         if self.rank < 1:
             raise ValueError(f"LoRA rank must be positive, got {self.rank}")
+        if not self.alpha > 0:
+            raise ValueError(f"LoRA alpha must be positive, got {self.alpha}")
+        if not 0 <= self.dropout < 1:
+            raise ValueError(f"LoRA dropout must be in [0, 1), got {self.dropout}")
 
 
 @dataclass(frozen=True)
@@ -105,15 +109,18 @@ def check_hf(
     *,
     max_sequence_length: int,
     tp_strategy: Any = None,
+    tp_size: int | None = None,
     lora: HfLora | None = None,
     **overrides: Any,
 ) -> HfModelSpec:
     """Check, with no device, that the HF checkpoint at *hf_dir* builds a ttml model and loads into it.
 
+    *tp_size* is the size of the mesh's ``"tp"`` axis a tensor-parallel *tp_strategy* will run on: with it, how the
+    model splits over that axis is checked here too, rather than when the model is built on the open mesh.
     *overrides* go to the model's config (``LlamaConfig`` fields, say ``runner_type``). Raises ``FileNotFoundError``
     for a missing directory or file, ``NotImplementedError`` for DeepSeek, ``ValueError`` for an unsupported model
-    type, config or LoRA target, and ``RuntimeError`` for a tensor that is missing or not the shape the config
-    implies.
+    type, config, tensor-parallel split or LoRA target, and ``RuntimeError`` for a tensor that is missing, not the
+    shape the config implies, or not stored as a float (a quantized checkpoint).
     """
     from .peft import lora_targets
 
@@ -132,6 +139,8 @@ def check_hf(
 
         # The TP strategy is set when the model is built: the config checks it against the open mesh.
         config = LlamaConfig.from_hf(hf_config, max_position_embeddings=max_sequence_length, **overrides)
+        if tensor_parallel and tp_size is not None:
+            config.check_tensor_parallel(tp_size)
         layout = hf_layout(config)
     else:
         from .qwen3 import hf_layout
@@ -179,7 +188,9 @@ def from_hf(
     **overrides: Any,
 ) -> HfModel:
     """Build the ttml model the HF checkpoint at *hf_dir* describes, load its weights, and wrap it with LoRA
-    adapters on *lora*'s targets (all base weights frozen). Runs ``check_hf`` first; needs an open device."""
+    adapters on *lora*'s targets (all base weights frozen). Runs ``check_hf`` first; needs an open device. Every
+    parameter of the base model must come from the checkpoint: a load that would leave one at its initial value
+    raises ``RuntimeError``."""
     from ttml.modules import LoraModel
 
     spec = check_hf(hf_dir, max_sequence_length=max_sequence_length, tp_strategy=tp_strategy, lora=lora, **overrides)
@@ -195,15 +206,12 @@ def from_hf(
 
         base = Qwen3(spec.config)
         loaded = load_from_safetensors(base, hf_dir, spec.config)
+    if loaded.left_at_init:
+        names = "".join(f"\n  {name}" for name in loaded.left_at_init[:8])
+        raise RuntimeError(
+            f"{Path(hf_dir)} has no tensor for {len(loaded.left_at_init)} parameters of the model, which would "
+            f"train from their initial values:{names}"
+        )
     spec = replace(spec, layout=hf_layout(spec.config, base.parameters()))
     model = LoraModel(base, spec.lora_config) if spec.lora_config is not None else base
     return HfModel(model, base, spec, loaded)
-
-
-def hf_projections(spec: HfModelSpec) -> Sequence[str]:
-    """The HF projection names a model of *spec* has (what ``HfLora.targets`` may name)."""
-    from .peft import _leaf
-
-    return sorted(
-        {_leaf(t.name) for held in spec.layout.values() if len(held.tensors[0].shape) == 2 for t in held.tensors}
-    )
