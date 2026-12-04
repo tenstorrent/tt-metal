@@ -1,5 +1,41 @@
 # Task 1292 notes (one file; newest state first)
 
+## State at 20:40 PST 12-03 (run 4687, hand-off 'waiting')
+
+- The chain runs detached: `ttp detach chain1292 --idle-ok "waits on the blx04 broker"`, pid 3574715, log
+  `tt-project/state/runs/4687/chain1292.log`, rc file `tt-project/state/runs/4687/chain1292.rc`. The wait is
+  `tt-project/harness/bin/ttp detach --check /home/smarton/fasth3/tt-metal/tt-project/state/runs/4687/chain1292.rc`.
+- Task 1290's `S2:` note came at 20:33:01 PST (its job 570 ended at 20:32 PST, exit 0) and the gate opened. Job A was
+  submitted at 20:33:23 PST as blx04 job 574 (the `LINE:` note went out with it). At 20:37 PST it was first in line
+  behind another project's job 573 (quad, preemptable, 25 min limit). 1 of 2 jobs submitted, none started yet.
+- Job B: the chain checks the gate again before it submits. Nothing of ours pulls, cancels or preempts a job.
+
+## Step 4 pre-read (done while job A waited; about 10 of the 20 minutes used)
+
+Trees: ltx-rt `/home/smarton/fasth3/data/t1275/tree-51a4e808fa4c`, main `/home/smarton/fasth3/data/t1257/tree-main-ef845e9eb28a`;
+files under `models/tt_dit/models/transformers/minimax_h3/` and `models/tt_dit/pipelines/minimax_h3/`.
+
+- `length_classes.py:22` in both trees: `LENGTH_CLASSES = (LengthClass("short", 6144), LengthClass("long", None))`,
+  chosen by rows per device. 1344x768: 124 frames = 4914 rows, 141 = 5544, 158 = 6174. So the bound 6144 lies between
+  141 and 158 frames: the only row-keyed switch found so far that could make a step there.
+- Where the class is used: (1) `agmm_config.py` `agmm_kwargs` (ltx-rt :292, main :252) picks a matmul pin by class, only
+  when the mode has pins (balanced); with no pins the block size comes from `AGMM_BLOCK_SIZES` by (K, N, rows per core).
+  (2) `attention_minimax_h3.py` (ltx-rt :286-301 and :953-956, main :259-273 and :812-815): the ring attention's chunk
+  sizes by class, only when dynamic length is on; with it off `_sdpa_program_config` (ltx-rt :476) uses the measured
+  chunk sizes of the served lengths or the generic (256, 512), the same for 4914, 5544 and 6174 rows.
+- Is the class used on the clips at hand? Dynamic length: the (4, 8) preset says True in both trees
+  (`pipeline_minimax_h3.py` ltx-rt :549, main :467), but it yields when the caller passes `bucket_denoise`, `trace_denoise`
+  or `bucket_ladder` (ltx-rt :336-337, main :269-270). Main's driver (drive_main1288.py:139) and the 'set like main' arm
+  (drive_t1292.py:343) pass `bucket_denoise=False`, and jobs 561 and 477 set `MINIMAX_H3_DYNAMIC_LENGTH=0`: dynamic
+  length is off on every clip (the records of jobs 562, 561 and 477 say `dynamic_length: False`; main's record has no
+  such field). So the attention's class chunks apply to none of them. The matmul class pins applied only to job 562
+  (balanced mode); main takes no pins and ltx-rt's default mode (accurate) takes none either.
+- So far: on ltx-rt's default path (job B's clips) nothing read keys on the 6144 bound. If (B) is a step between 141 and
+  158 frames, name `length_classes.py:22` as the candidate with exactly this limit, and say what is not read yet: the
+  VAE decode's chunking by frame count, the Sol attention path (`H3_SOL_ATTN=1` on jobs 561 and 477), the persistent
+  all-gather buffer rows (`ag_row_capacity`) and the AdaLN table rows.
+- These are blocking and chunk choices (they change the order of sums), not an obvious cause of a 30-level fall.
+
 ## State at 20:35 PST 12-03 (run 4687)
 
 - 0 of 2 blx04 jobs submitted, 0 box-minutes used. Everything on the CPU side is ready and dry-tested.
