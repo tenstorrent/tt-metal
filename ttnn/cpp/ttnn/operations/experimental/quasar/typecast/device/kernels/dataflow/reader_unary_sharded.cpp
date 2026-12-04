@@ -1,16 +1,17 @@
-// SPDX-FileCopyrightText: © 2023 Tenstorrent USA, Inc.
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
 
 #include <stdint.h>
 #include "api/dataflow/dataflow_api.h"
-#include "api/dataflow/circular_buffer.h"
 #include "api/dataflow/dataflow_buffer.h"
 
-void kernel_main() {
-    uint32_t num_tiles_per_core = get_arg_val<uint32_t>(0);
-    constexpr uint32_t cb_id_in0 = get_compile_time_arg_val(0);
+#include "api/debug/dprint.h"
+#include "experimental/kernel_args.h"
 
-    DataflowBuffer cb(cb_id_in0);
-    cb.push_back(num_tiles_per_core);
+void kernel_main() {
+    const auto num_tiles_per_core = get_arg(args::num_tiles_per_core);
+
+    DataflowBuffer dfb(dfb::in);
+    dfb.push_back(num_tiles_per_core);
 }
