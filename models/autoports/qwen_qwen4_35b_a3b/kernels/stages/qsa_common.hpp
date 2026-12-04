@@ -73,7 +73,12 @@ constexpr uint32_t SEM_X = QSA_SEM_X;        // owner: the input rows are ready 
 constexpr uint32_t H1F = 0, H1C = 1024, H2F = 1056, H2C = 2080, H3F = 2112, H3C = 4160, HREP = 4224;  // + 4 NC
 constexpr uint32_t OWN_WORDS = HREP + 4 * 64;
 constexpr uint32_t NRED = 8;  // histogram reducer cores (Plan::red)
-constexpr bool QSA_RED_ON = false;
+// reducer mode (define QSA_RED_MODE, env QSA_RED at build): 0 off, 1 two dependent pulls (coarse, then the threshold's
+// fine block), 2 one pull per reducer (round-1 fine + coarse words, 4.2 KB) summed on the owner
+#ifndef QSA_RED_MODE
+#define QSA_RED_MODE 0
+#endif
+constexpr bool QSA_RED_ON = QSA_RED_MODE != 0;
 // contributor mailbox: per (user, round 0..3) 16 B {a, b, c, tag}
 constexpr uint32_t MB_BYTES = BMAX * 4 * 16;
 constexpr float NEG_BIG = -1.0e30f;

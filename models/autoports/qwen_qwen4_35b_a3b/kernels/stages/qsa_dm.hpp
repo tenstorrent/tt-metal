@@ -55,7 +55,7 @@ constexpr uint32_t KV_CAND = MAXK * 4;
 constexpr uint32_t KV_SELI = KV_CAND + MAXK * 2;
 constexpr uint32_t KV_OWN = KV_SELI + MAXK * 2;
 constexpr uint32_t KV_RED = KV_OWN + OWN_WORDS * 4;  // owner: the reducers' pulled bins (NRED x 64 words)
-static_assert(KV_RED + NRED * 256 <= 16 * CHMAX * 2048, "KV scratch");
+static_assert(KV_RED + NRED * 4 * (H1C + 32) <= 16 * CHMAX * 2048, "KV scratch");
 
 struct DmArgs {
     uint32_t me, NC, B;
@@ -442,6 +442,39 @@ QSA_HOT void red_pull(const Ctx& x, uint32_t off, uint32_t n) {
     }
 }
 
+#if QSA_RED_MODE == 2
+// owner, one-pull reducer mode: each reducer's round-1 words [H1F, H1C + 32) in one read; the coarse sums, then the
+// fine sums of the threshold's coarse block only (radix_pick reads no other fine bin)
+QSA_HOT void red_pull_all(const Ctx& x, uint32_t krem) {
+    constexpr uint32_t W = H1C + 32;
+    volatile tt_l1_ptr uint32_t* own = w32(x.kvb + KV_OWN);
+    const uint32_t* rb = reinterpret_cast<const uint32_t*>(x.kvb + KV_RED);
+    for (uint32_t k = 0; k < NRED; ++k) {
+        rd(x.core(1 + k, x.kvb + KV_OWN + 4 * H1F), x.kvb + KV_RED + 4 * W * k, 4 * W);
+    }
+    noc_async_read_barrier();
+    invalidate_l1_cache();
+    uint32_t cum = 0, cb = 31;
+    for (uint32_t i = 0; i < 32; ++i) {
+        uint32_t v = 0;
+        for (uint32_t k = 0; k < NRED; ++k) {
+            v += rb[W * k + H1C + i];
+        }
+        own[H1C + i] = v;
+    }
+    for (; cb > 0 && cum + own[H1C + cb] < krem; --cb) {
+        cum += own[H1C + cb];
+    }
+    for (uint32_t i = 32 * cb; i < 32 * cb + 32; ++i) {
+        uint32_t v = 0;
+        for (uint32_t k = 0; k < NRED; ++k) {
+            v += rb[W * k + H1F + i];
+        }
+        own[H1F + i] = v;
+    }
+}
+#endif
+
 __attribute__((noinline)) void br_coordinate(Ctx& x, uint32_t u) {
     const Plan& p = *x.pl;
     uint32_t first, nc;
@@ -472,13 +505,16 @@ __attribute__((noinline)) void br_coordinate(Ctx& x, uint32_t u) {
         ts_mark(8 + r);
         const uint32_t hf = r == 0 ? H1F : (r == 1 ? H2F : H3F), hcw = r == 0 ? H1C : (r == 1 ? H2C : H3C);
         if (p.red() && r == 0) {  // round 1: the coarse bins, then the fine bins of the threshold's coarse bin
-            const uint32_t ncw = r == 2 ? 64 : 32;
-            red_pull(x, hcw, ncw);
-            uint32_t cum = 0, cb = ncw - 1;
+#if QSA_RED_MODE == 2
+            red_pull_all(x, krem);
+#else
+            red_pull(x, hcw, 32);
+            uint32_t cum = 0, cb = 31;
             for (; cb > 0 && cum + own[hcw + cb] < krem; --cb) {
                 cum += own[hcw + cb];
             }
             red_pull(x, hf + 32 * cb, 32);
+#endif
         }
         const uint32_t b = radix_pick(own + hf, own + hcw, r == 2 ? 64 : 32, krem);
         const uint32_t fin = (r == 2 || own[hf + b] == krem) ? 1 : 0;

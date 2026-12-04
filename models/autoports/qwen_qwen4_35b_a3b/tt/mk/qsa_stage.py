@@ -71,6 +71,8 @@ FP32, BF16, U32 = ttnn.float32, ttnn.bfloat16, ttnn.uint32
 KC_PAGES = 32
 SCR_BYTES = 32768
 N_SEM = 7
+# top-k round-1 histogram reducers (qsa_common.hpp QSA_RED_MODE): 0 off, 1 two dependent pulls, 2 one pull per reducer
+RED_MODE = int(os.environ.get("QSA_RED", "0"))
 SEM_NAMES = ("BAR", "REL", "NC", "BR", "OWN", "PART", "X")
 
 # CB groups: the members of one group share an L1 region (lifetimes: prologue | score | attention / combine)
@@ -246,6 +248,7 @@ class QsaStage:
                 ttnn.CBFormatDescriptor(buffer_index=CB[name], data_format=dt, page_size=page)
                 for name, dt, page, _ in g]))  # fmt: skip
         defines = [(f"QSA_CB_{k}", str(v)) for k, v in CB.items()] + [("QSA_KC_PAGES", str(KC_PAGES))]
+        defines.append(("QSA_RED_MODE", str(RED_MODE)))
         if "ts" in t:
             defines.append(("QSA_DEBUG_TS", "1"))
             if os.environ.get("QSA_TRISC_TS") == "1":
@@ -411,6 +414,7 @@ def _make_qsa_mk():
             lines += [f"#define QSA_CB_{k} {v}" for k, v in self.cb.items()]
             lines += [f"#define QSA_SEM_{k} {v}" for k, v in self.sem.items()]
             lines.append(f"#define QSA_KC_PAGES {KC_PAGES}")
+            lines.append(f"#define QSA_RED_MODE {RED_MODE}")
             lines.append("#define QSA_ONE_STEP 1")
             text = "\n".join(lines) + "\n"
             import hashlib
