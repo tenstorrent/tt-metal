@@ -81,8 +81,8 @@ def test_norm_second_call_new_weight_bias_residual(device, isolate_program_cache
 
 
 def test_group_norm_height_sharded_second_call(device, isolate_program_cache):
-    """Height-sharded group_norm (Welford, in place): the input shard lives in L1, so the second call's
-    shard is at another L1 address, and its mask, gamma and beta are new DRAM buffers."""
+    """Height-sharded group_norm (in place): the input shard lives in L1, so the second call's
+    shard is at another L1 address, and its gamma and beta are new DRAM buffers."""
     N, C, H, W, num_groups = 1, 320, 32, 32, 16
     grid_size = ttnn.CoreGrid(y=1, x=8)
 
@@ -112,12 +112,9 @@ def test_group_norm_height_sharded_second_call(device, isolate_program_cache):
         )
         tt_input = ttnn.to_memory_config(tt_input, sharded_mem_config)
 
-        tt_mask = ttnn.to_device(
-            ttnn.create_group_norm_input_mask(C, num_groups, grid_size.y, ttnn.DataType.BFLOAT8_B), device
-        )
         tt_gamma, tt_beta = (
             ttnn.from_torch(
-                ttnn.create_group_norm_weight_bias_rm(torch_tensor, C, grid_size.y),
+                torch_tensor.reshape(1, 1, 1, C),
                 dtype=ttnn.bfloat16,
                 layout=ttnn.ROW_MAJOR_LAYOUT,
                 device=device,
@@ -125,19 +122,18 @@ def test_group_norm_height_sharded_second_call(device, isolate_program_cache):
             )
             for torch_tensor in (torch_weight, torch_bias)
         )
-        return (tt_input, tt_mask, tt_gamma, tt_beta), golden
+        return (tt_input, tt_gamma, tt_beta), golden
 
     def run(inputs):
-        tt_input, tt_mask, tt_gamma, tt_beta = inputs
+        tt_input, tt_gamma, tt_beta = inputs
         tt_output = ttnn.group_norm(
             tt_input,
             num_groups=num_groups,
-            input_mask=tt_mask,
+            epsilon=EPS,
             weight=tt_gamma,
             bias=tt_beta,
             memory_config=sharded_mem_config,
-            core_grid=grid_size,
-            use_welford=True,
+            inplace=True,
         )
         return tt_output
 
