@@ -1,0 +1,20 @@
+{
+ "who": "an AI (the worker of task 1277), on sheets/sheet-<arm>.png, sheets/strip-<arm>.png and sheets/detail-crops.png; no person looked; written before any flicker figure was printed or read",
+ "when": "2026-12-03 17:35 PST",
+ "arms": {
+  "h3": {
+   "leaves": "none",
+   "note": "plants second difference x8 is close to black at all 12 frames looked at (1, 8, 24, 120 and 30 to 240 in steps of 30); a few faint dots at frame 1 only. First difference x8 shows only faint sparse dots. Wall and null black."
+  },
+  "v1n": {
+   "leaves": "speckle",
+   "against_base": "more",
+   "note": "faint, sparse speckle over the leaves in the second difference x8, clearest at frames 30, 60 and 120 (a small cluster low on the left), close to none at 90 and 150, faint at 180 to 240. Faint, but more than base H3 full at the same frames. Wall close to black, null black."
+  },
+  "v1nm025": {
+   "leaves": "speckle",
+   "against_base": "more",
+   "note": "visible speckle in the second difference x8: clusters at frames 1 and 8, a bright patch in the middle of the box at frames 30, 60, 90 and 120 (the same place each time, so it may be one leaf that trembles rather than noise), and speckle spread over the leaves at 60, 120 and 150 to 240. More than base H3 full and more than ErosMax full. Wall close to black, null black."
+  }
+ }
+}
