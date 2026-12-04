@@ -42,27 +42,29 @@ inline bool requires_disabled_src_zero_flag(const std::uint32_t srca_dst_format,
     return (srca_dst_format == static_cast<std::uint32_t>(DataFormat::UInt16)) || (srcb_dst_format == static_cast<std::uint32_t>(DataFormat::UInt16));
 }
 
-enum Srcs
+// Source register selector, written into instruction fields (e.g. UNPACR Unpack_block_selection).
+// Plain integer constants rather than an enum class so they can be used directly as encoding values.
+struct p_srcs
 {
-    SrcA = 0,
-    SrcB = 1,
-    SrcC = 2
+    constexpr static std::uint32_t SrcA = 0;
+    constexpr static std::uint32_t SrcB = 1;
+    constexpr static std::uint32_t SrcC = 2;
 };
 
-enum Unpackers
+enum class Unpackers
 {
     Unp0   = 0,
     Unp1   = 1,
     UnpAll = 2
 };
 
-enum DstStart
+enum class DstStart
 {
     StartZero = 0,
     StartHalf = 1
 };
 
-enum DstClear
+enum class DstClear
 {
     ClearRow    = 0,
     Clear16Rows = 1,
@@ -70,7 +72,7 @@ enum DstClear
     ClearFull   = 3
 };
 
-enum ThreadId
+enum class ThreadId
 {
     BriscThreadId  = 0,
     UnpackThreadId = 1,
@@ -84,27 +86,27 @@ enum class DataLayout
     ROW_MAJOR = 1
 };
 
-enum DstTileShape
+enum class DstTileShape
 {
     Tile32x32 = 0,
     Tile32x16 = 1,
     Tile16x16 = 2
 };
 
-enum UnpackDestination
+enum class UnpackDestination
 {
     SrcRegs = 0,
     DestReg = 1
 };
 
-enum register_space_e
+enum class register_space_e
 {
     TDMA_REGS     = 0x0,
     LOCAL_REGS    = 0x1,
     ADDR_COUNTERS = 0x2
 };
 
-enum SortDir : bool
+enum class SortDir : bool
 {
     ArgMax = false,
     ArgMin = true,
@@ -155,12 +157,12 @@ constexpr auto to_underlying(T t) noexcept
     return static_cast<std::underlying_type_t<T>>(t);
 }
 
-inline constexpr static std::uint32_t masked_data_format(std::uint32_t data_format)
+inline constexpr std::uint32_t masked_data_format(std::uint32_t data_format)
 {
     return data_format & DATA_FORMAT_CONFIG_MASK;
 }
 
-constexpr static std::uint32_t GET_L1_HEADERLESS_TILE_SIZE(std::uint32_t format)
+constexpr std::uint32_t GET_L1_HEADERLESS_TILE_SIZE(std::uint32_t format)
 {
     switch (masked_data_format(format))
     {
@@ -187,7 +189,7 @@ constexpr static std::uint32_t GET_L1_HEADERLESS_TILE_SIZE(std::uint32_t format)
     }
 }
 
-constexpr static bool IS_BFP_FORMAT(std::uint32_t format)
+constexpr bool IS_BFP_FORMAT(std::uint32_t format)
 {
     switch (masked_data_format(format))
     {
@@ -203,7 +205,7 @@ constexpr static bool IS_BFP_FORMAT(std::uint32_t format)
     }
 }
 
-constexpr static bool IS_BFP_A_FORMAT(std::uint32_t format)
+constexpr bool IS_BFP_A_FORMAT(std::uint32_t format)
 {
     switch (masked_data_format(format))
     {
@@ -216,7 +218,7 @@ constexpr static bool IS_BFP_A_FORMAT(std::uint32_t format)
     }
 }
 
-constexpr static bool IS_A_FORMAT(std::uint32_t format)
+constexpr bool IS_A_FORMAT(std::uint32_t format)
 {
     switch (masked_data_format(format))
     {
@@ -231,7 +233,7 @@ constexpr static bool IS_A_FORMAT(std::uint32_t format)
     }
 }
 
-constexpr static std::uint32_t SCALE_DATUM_SIZE(std::uint32_t format, std::uint32_t datum_count)
+constexpr std::uint32_t SCALE_DATUM_SIZE(std::uint32_t format, std::uint32_t datum_count)
 {
     switch (static_cast<DataFormat>(masked_data_format(format)))
     {
@@ -253,13 +255,13 @@ constexpr static std::uint32_t SCALE_DATUM_SIZE(std::uint32_t format, std::uint3
 // Distinct from SCALE_DATUM_SIZE above: that switches on the full masked format and has no Tf32 case
 // (returns 1 for Tf32), whereas this keys on (fmt & 0x3) and returns 4 for Tf32 -- the behavior
 // register strides need. The two agree on every other format, so they are NOT interchangeable.
-constexpr static std::uint32_t datum_size_in_bytes(const std::uint32_t format)
+constexpr std::uint32_t datum_size_in_bytes(const std::uint32_t format)
 {
     return (format & 0x3) == to_underlying(DataFormat::Float32) ? 4 : (format & 0x3) == to_underlying(DataFormat::Float16) ? 2 : 1;
 }
 
 // True if the format is Int8 or Int32 -- the formats that enable INT8 math (ALU_ACC_CTRL_INT8_math_enabled).
-constexpr static bool is_int8_or_int32_format(const std::uint32_t format)
+constexpr bool is_int8_or_int32_format(const std::uint32_t format)
 {
     return (masked_data_format(format) == to_underlying(DataFormat::Int8)) || (format == to_underlying(DataFormat::Int32));
 }

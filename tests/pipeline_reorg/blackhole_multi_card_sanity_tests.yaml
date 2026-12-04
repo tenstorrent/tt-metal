@@ -18,6 +18,8 @@
     pytest tests/ttnn/unit_tests/operations/ccl/blackhole_CI/box/all_post_commit
     # Disabled due to issue https://github.com/tenstorrent/tt-metal/issues/41040
     # pytest tests/ttnn/unit_tests/operations/transformers/test_prefetcher_BH.py
+    # GDN decode on a 1x2 mesh: every device runs its own batch rows.
+    pytest tests/ttnn/unit_tests/operations/transformers/test_fused_recurrent_gdn_mesh.py
   skus:
     bh_quietbox_2:
       timeout: 15

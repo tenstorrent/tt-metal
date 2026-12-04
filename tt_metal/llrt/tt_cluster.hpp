@@ -5,9 +5,9 @@
 #pragma once
 
 #include "hostdevcommon/fabric_common.h"
-#include <tt-metalium/cluster.hpp>
+#include <tt-metalium/discovery/cluster.hpp>
 #include <tt-metalium/experimental/fabric/fabric_types.hpp>
-#include <tt-metalium/core_coord.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
 #include "llrt/metal_soc_descriptor.hpp"
 #include "llrt/rtoptions.hpp"
 #include "llrt/tt_target_device.hpp"
@@ -26,7 +26,7 @@
 
 #include <tt-umd-workload/cluster.hpp>
 #include <tt-umd/cluster_descriptor.hpp>
-#include <tt-umd/chip_helpers/sysmem_buffer.hpp>
+#include <tt-umd/system_memory/sysmem_buffer.hpp>
 #include <tt-umd/types/core_coordinates.hpp>
 #include <tt-umd/types/io_window_config.hpp>
 #include <tt-umd/soc_descriptor.hpp>
@@ -117,6 +117,9 @@ public:
     ARCH arch() const { return this->arch_; }
 
     const metal_SocDescriptor& get_soc_desc(ChipId chip) const;
+    // Narrows the DRAM cores Metal takes on `chip` (metal_SocDescriptor::restrict_metal_dram_cores). Call before
+    // anything reads get_metal_dram_cores.
+    void restrict_metal_dram_cores(ChipId chip, const std::vector<tt::tt_metal::CoreCoord>& translated_cores);
     tt::tt_metal::CoreCoord get_virtual_coordinate_from_logical_coordinates(
         ChipId chip_id, tt::tt_metal::CoreCoord logical_coord, const CoreType& core_type) const;
     tt::tt_metal::CoreCoord get_virtual_coordinate_from_physical_coordinates(
@@ -150,18 +153,22 @@ public:
         ChipId device_id,
         int dram_view,
         uint64_t addr,
-        std::optional<tt::umd::IoOrdering> ordering = std::nullopt) const;
+        std::optional<tt::umd::IoOrdering> ordering = std::nullopt,
+        tt::umd::SysmemBuffer* pinned_src = nullptr) const;
     void read_dram_vec(void* mem_ptr, uint32_t sz_in_bytes, ChipId device_id, int dram_view, uint64_t addr) const;
 
     // Without an explicit ordering, writes to DRAM cores are Relaxed and all others Strict. Large writes can go through
     // PCIe DMA instead of MMIO, see Hal::get_dma_write_min_bytes. Relaxed writes are not ordered against any other
     // write until a barrier.
+    // If `pinned_src` is a mapping of this chip that holds all of [mem_ptr, mem_ptr + sz_in_bytes), a DMA write reads
+    // straight from it instead of being copied through the driver's bounce buffer.
     void write_core(
         const void* mem_ptr,
         uint32_t sz_in_bytes,
         tt_cxy_pair core,
         uint64_t addr,
-        std::optional<tt::umd::IoOrdering> ordering = std::nullopt) const;
+        std::optional<tt::umd::IoOrdering> ordering = std::nullopt,
+        tt::umd::SysmemBuffer* pinned_src = nullptr) const;
 
     // Access physical noc coordinates. Does write without effects of write combining. On a remote chip a payload
     // that lies in L1 or a DRAM bank goes out as a block; anything else keeps register-width writes.
@@ -359,6 +366,9 @@ public:
 
     // Returns whether IOMMU is enabled on the system (cached at init time)
     bool is_iommu_enabled() const;
+    // Returns whether D2H sockets must use the hugepage fallback: the host can't pin device-visible memory (no 64-bit
+    // PCIe addressing and no IOMMU).
+    bool needs_d2h_hugepage_fallback() const;
     // Returns whether device-read-only page pinning is available.
     bool is_read_only_page_pinning_supported() const;
 

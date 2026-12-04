@@ -11,7 +11,7 @@
 #include <tt_stl/overloaded.hpp>
 #include <ttnn/tensor/layout/layout.hpp>
 #include <ttnn/distributed/types.hpp>
-#include "tt-metalium/mesh_coord.hpp"
+#include "tt-metalium/vocabulary/mesh_coord.hpp"
 
 #include "ttnn/tensor/storage.hpp"
 
@@ -172,7 +172,15 @@ DeviceStorage::DeviceStorage(
     }
 }
 
-Buffer* DeviceStorage::get_buffer() const { return get_mesh_buffer().get_reference_buffer(); }
+Buffer* DeviceStorage::get_buffer() const {
+    const auto& mesh_buffer = get_mesh_buffer();
+    // A storage on one device (a get_device_tensors() shard) gives that device's buffer. A per-core buffer can sit
+    // at a different address on each device, so the reference buffer's address need not be this device's.
+    if (coords_.size() == 1 && mesh_buffer.device()->is_local(coords_.front())) {
+        return mesh_buffer.get_device_buffer(coords_.front());
+    }
+    return mesh_buffer.get_reference_buffer();
+}
 
 const tt::tt_metal::distributed::MeshBuffer& DeviceStorage::get_mesh_buffer() const {
     return std::visit(
