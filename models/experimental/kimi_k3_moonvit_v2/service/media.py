@@ -17,8 +17,9 @@ ttnn is imported only where the chips are used, in `device_params` and `load`: `
 `stored_nbytes` must also run in a process without ttnn. With the option `stub_embeddings`, `load` and `encode` write
 seeded stand-in embeddings and use no chip, so the service and the prefill side can be tested without a ring.
 
-The constructor loads Kimi's own tokenizer (`tokenizer_source`; it needs `transformers` and `tiktoken`), which
-`expansion` uses to tokenize each image's prompt. Each source is loaded once per process.
+The constructor loads Kimi's own tokenizer (it needs `transformers` and `tiktoken`) from a local checkpoint folder,
+its `weights_path` argument or else $KIMI_K3_HF_MODEL (`tokenizer_source`), and never downloads it. `expansion` uses
+it to tokenize each image's prompt. Each folder is loaded once per process.
 
 The service must not call `load`, `encode` or `close` from several threads at once: they share the device inputs and
 the one captured trace.
@@ -48,24 +49,28 @@ if TYPE_CHECKING:
 
 # The ring is along mesh axis 1.
 SP_AXIS = 1
-# The Hugging Face repo id: the tokenizer's source when no local checkpoint folder is given.
-MODEL_NAME = "moonshotai/Kimi-K3"
+TOKENIZER_FILES = ("tokenizer_config.json", "tokenization_kimi.py", "tiktoken.model")
 
 
-# TODO(#66023): settle how production finds the tokenizer instead of the env var with a download fallback.
-def tokenizer_source() -> str:
-    """Where `AutoTokenizer.from_pretrained` loads Kimi's tokenizer from: the local checkpoint folder that
-    $KIMI_K3_HF_MODEL names, which saves a download when the tokenizer ships with the weights, else MODEL_NAME (the
-    files are then downloaded into the Hugging Face cache)."""
-    return os.environ.get(CHECKPOINT_ENV) or MODEL_NAME
+def tokenizer_source(weights_path: str | None = None) -> str:
+    """The local checkpoint folder Kimi's tokenizer is loaded from: `weights_path` if given, else the folder
+    $KIMI_K3_HF_MODEL names. Nothing is downloaded: it raises when neither names a folder, or when the folder
+    lacks one of TOKENIZER_FILES."""
+    source = weights_path or os.environ.get(CHECKPOINT_ENV)
+    if not source:
+        raise ValueError(f"no checkpoint folder for Kimi's tokenizer: pass weights_path or set ${CHECKPOINT_ENV}")
+    missing = [name for name in TOKENIZER_FILES if not os.path.isfile(os.path.join(source, name))]
+    if missing:
+        raise FileNotFoundError(f"{source} has no {', '.join(missing)}: Kimi's tokenizer needs {TOKENIZER_FILES}")
+    return source
 
 
 @functools.cache
 def load_tokenizer(source: str):
-    """Kimi-K3's tokenizer from `source`, loaded once per process."""
+    """Kimi-K3's tokenizer from the local folder `source`, loaded once per process."""
     from transformers import AutoTokenizer
 
-    return AutoTokenizer.from_pretrained(source, trust_remote_code=True)
+    return AutoTokenizer.from_pretrained(source, trust_remote_code=True, local_files_only=True)
 
 
 @dataclass(frozen=True)
@@ -141,7 +146,7 @@ class KimiK3Media:
             "trace_region_size": TRACE_REGION_SIZE,
         }
 
-    def __init__(self, hf_config: dict):
+    def __init__(self, hf_config: dict, weights_path: str | None = None):
         # Raises for a vision_config that is not MoonViT-V2.
         self.config = MoonViTConfig.from_hf_config(hf_config)
         self.hidden = self.config.text_hidden_size
@@ -149,7 +154,7 @@ class KimiK3Media:
         # image arrives as this one token. expansion replaces it with the image's whole prompt.
         self.placeholder_token_ids = {"image": hf_config["media_placeholder_token_id"]}
         # Loaded here, not in load: the service also calls expansion in processes that never load the encoder.
-        source = tokenizer_source()
+        source = tokenizer_source(weights_path)
         self.tokenizer = load_tokenizer(source)
         pad = self.tokenizer.convert_tokens_to_ids("<|media_pad|>")
         if pad != self.placeholder_token_ids["image"]:

@@ -8,6 +8,7 @@ copied into `reference/`. The device side, load and encode, is `test_media_encod
 from __future__ import annotations
 
 import json
+import os
 import pickle
 import subprocess
 import sys
@@ -21,11 +22,19 @@ from PIL import Image
 from models.experimental.kimi_k3_moonvit_v2.reference.checkpoint import CHECKPOINT_ENV
 from models.experimental.kimi_k3_moonvit_v2.reference.kimi_k3_vision_processing import KimiK3VisionProcessor
 from models.experimental.kimi_k3_moonvit_v2.service import format as media_format
-from models.experimental.kimi_k3_moonvit_v2.service.media import KimiK3Media, _stub_rows, tokenizer_source
+from models.experimental.kimi_k3_moonvit_v2.service.media import (
+    TOKENIZER_FILES,
+    KimiK3Media,
+    _stub_rows,
+    tokenizer_source,
+)
 from models.experimental.kimi_k3_moonvit_v2.tests.common import MEDIA_CONFIG, MEDIA_PAD, random_array
 from models.experimental.kimi_k3_moonvit_v2.tt.image_prep import pixels_to_patches
 from models.experimental.kimi_k3_moonvit_v2.tt.vision_model import check_output_rows
 
+pytestmark = pytest.mark.skipif(
+    not os.environ.get(CHECKPOINT_ENV), reason=f"set ${CHECKPOINT_ENV} to a Kimi-K3 checkpoint folder"
+)
 REFERENCE_DIR = Path(__file__).parents[1] / "reference"
 TEXT_HIDDEN = 7168
 
@@ -81,12 +90,30 @@ def test_expansion_matches_hf_prompt():
     assert ours == hf_ids
 
 
-def test_tokenizer_source(monkeypatch):
-    """The local checkpoint folder when $KIMI_K3_HF_MODEL names one, else the Hugging Face repo."""
-    monkeypatch.delenv(CHECKPOINT_ENV, raising=False)
-    assert tokenizer_source() == "moonshotai/Kimi-K3"
-    monkeypatch.setenv(CHECKPOINT_ENV, "/weights/Kimi-K3")
-    assert tokenizer_source() == "/weights/Kimi-K3"
+def test_tokenizer_source(monkeypatch, tmp_path, expect_error):
+    """The folder given, else the one $KIMI_K3_HF_MODEL names; an error, not a download, when a file is missing."""
+    for name in TOKENIZER_FILES:
+        (tmp_path / name).touch()
+    other = tmp_path / "other"
+    other.mkdir()
+    (other / "tiktoken.model").touch()
+    monkeypatch.setenv(CHECKPOINT_ENV, str(other))
+    assert tokenizer_source(str(tmp_path)) == str(tmp_path)
+    with expect_error(FileNotFoundError, f"{other} has no tokenizer_config.json, tokenization_kimi.py"):
+        tokenizer_source()
+    monkeypatch.setenv(CHECKPOINT_ENV, str(tmp_path))
+    assert tokenizer_source() == str(tmp_path)
+    monkeypatch.delenv(CHECKPOINT_ENV)
+    with expect_error(ValueError, "no checkpoint folder for Kimi's tokenizer: pass weights_path or set"):
+        tokenizer_source()
+
+
+def test_constructor_takes_the_checkpoint_folder(monkeypatch):
+    """`weights_path` alone is enough: the tokenizer loads with $KIMI_K3_HF_MODEL unset."""
+    folder = os.environ[CHECKPOINT_ENV]
+    monkeypatch.delenv(CHECKPOINT_ENV)
+    media = KimiK3Media(MEDIA_CONFIG, weights_path=folder)
+    assert media.tokenizer.convert_tokens_to_ids("<|media_pad|>") == MEDIA_PAD
 
 
 def test_constructor_loads_the_tokenizer(expect_error):
