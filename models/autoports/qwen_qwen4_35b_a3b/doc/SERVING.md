@@ -364,6 +364,27 @@ After each replay the rows are copied into a ring of 4 output buffers, so step N
 submitted. Host-sampled steps read the head's logits (read_logits, all chips). Buckets: one (= max_num_seqs) until
 decode stacks of several B share weights (`weight_cache.share_uploads`, done; GR W_up still has NG 16/32 variants).
 
+**Fixed shapes, warm-up, interim recapture.** The trace-allocation tracker fails a replay if any device buffer allocated
+after the capture is still alive, and a program compiled for the first time keeps its binary / config buffer (16-22 KB
+DRAM) for the life of the program cache. So nothing may compile after the capture. Before the capture the generator
+runs these (`capture` -> `_warm_prefill`, 6-23 s):
+- one prompt per prefill row bucket (`gen_core.PREFILL_BUCKETS` = 128 / 512 / 1K / 2K / 4K / 8K) plus a continuation;
+- `QsaPrefill.warm` over every (row bucket, context bucket <= max_seq_len) pair (0.3 s at 8K);
+- one state hand-off (write / import the GDN state, the slot <-> block copy);
+- the decode output-ring copy.
+
+Pad cost (TTFT): a chunk runs at the smallest bucket >= its length, and the pad rows are masked out of every state /
+KV write. In the worst case (129 tokens -> 512) the chunk does 4x the rows; at >= 1K tokens it is under 2x.
+
+INTERIM (REPORT choices), until the QSA prefill is fixed-shape everywhere:
+- After every prefill the generator re-captures the decode trace: 64 ms on device, included in TTFT.
+- tests/test_generator_e2e.py `--cases recapture` checks bitwise that a capture changes no slot state: PASS (gen_e2e11).
+- After every prefill: L1 allocated must equal the post-warm-up level exactly. DRAM / L1_SMALL may grow only in a
+  call that added program-cache entries; the new entries, bytes per entry and the total since warm-up are logged.
+
+Served B=1 (serve_q4r_b1, snapshot 0337450aaec): probe and served_check ALL PASS. 152 tok/s per user; TTFT 1.70 s
+for a 35-token prompt (L1 park / restore ~0.2 s and recapture included). Startup 67 s with a warm cache.
+
 **Seeds.** Request seeds as unsigned 64 bit (the head's rng takes 64 bits; no reduction). Unseeded requests get a
 host `secrets.randbits(64)` seed when admitted (final prefill), kept across reloads and row moves.
 
