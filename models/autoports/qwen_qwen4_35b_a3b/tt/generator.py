@@ -309,6 +309,8 @@ class Qwen4Generator:
         t0 = time.time()
         key = ("x", tuple(layers), to_block)
         if key not in self.copier.tables:
+            q = [self.gdn_qsa[L] for L in layers]
+            assert len(set(q)) == len(q), f"GDN layers {layers} share a kv tensor: one block region holds one layer"
             lay = []
             for L in layers:
                 rec_t, s_t = self.state.gdn[L]
@@ -351,7 +353,14 @@ class Qwen4Generator:
         finally:
             if park:
                 t0 = time.time()
-                self.ds.restore_l1()
+                try:
+                    self.ds.restore_l1()
+                except RuntimeError:
+                    try:  # what holds the L1 (e.g. a cached CCL program's global semaphores in L1, not L1_SMALL)
+                        print("[generator] L1 after prefill:", ttnn.get_memory_view(self.mesh, ttnn.BufferType.L1))
+                    except Exception as ex:  # noqa: BLE001
+                        print("[generator] get_memory_view failed:", ex)
+                    raise
                 self.timing["restore_s"] = self.timing.get("restore_s", 0.0) + time.time() - t0
         for a in admits:  # the PLE ring rows live in the decode stack's L1: after the restore
             self._admit(*a)
@@ -498,21 +507,31 @@ class Qwen4Generator:
         if not cycles:
             return
         n = len(remap)
-        for cyc in cycles:
-            # temp <- first; first <- second; ...; last <- temp
-            seq = [("tmp", cyc[0])] + [(cyc[k], cyc[k + 1]) for k in range(len(cyc) - 1)] + [(cyc[-1], "tmp")]
-            for dst, src in seq:
-                if dst == "tmp":
-                    self._gdn_xfer(list(self.gdn_qsa), src, 0, to_block=True)
-                elif src == "tmp":
-                    self._gdn_xfer(list(self.gdn_qsa), dst, 0, to_block=False)
-                else:
-                    key = ("xs", tuple(self.gdn_qsa))
-                    if key not in self.copier.tables:
-                        lay = [(self.state.gdn[L][1].buffer_address(), self.state.gdn[L][0].buffer_address(), 0)
-                               for L in self.gdn_qsa]  # fmt: skip
-                        self.copier.table(key, GC.xfer_table(lay, None))
-                    self.copier.multi(self.copier.tables[key], GC.bases(slot_a=src, slot_b=dst))
+        # block 0's region holds ONE GDN layer per kv tensor: the cycle runs once per set of layers on distinct tensors
+        sets = []
+        for L in self.gdn_qsa:
+            for st_ in sets:
+                if all(self.gdn_qsa[M] != self.gdn_qsa[L] for M in st_):
+                    st_.append(L)
+                    break
+            else:
+                sets.append([L])
+        for lset in sets:
+            for cyc in cycles:
+                # temp <- first; first <- second; ...; last <- temp
+                seq = [("tmp", cyc[0])] + [(cyc[k], cyc[k + 1]) for k in range(len(cyc) - 1)] + [(cyc[-1], "tmp")]
+                for dst, src in seq:
+                    if dst == "tmp":
+                        self._gdn_xfer(lset, src, 0, to_block=True)
+                    elif src == "tmp":
+                        self._gdn_xfer(lset, dst, 0, to_block=False)
+                    else:
+                        key = ("xs", tuple(lset))
+                        if key not in self.copier.tables:
+                            lay = [(self.state.gdn[L][1].buffer_address(), self.state.gdn[L][0].buffer_address(), 0)
+                                   for L in lset]  # fmt: skip
+                            self.copier.table(key, GC.xfer_table(lay, None))
+                        self.copier.multi(self.copier.tables[key], GC.bases(slot_a=src, slot_b=dst))
         # QSA tails [32, 512] per layer (host RMW)
         for L in QL:
             tails = self.state.read_qsa(L, "tail")

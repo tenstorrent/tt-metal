@@ -51,17 +51,21 @@ def main():
             ref[L] = [st.read_gdn(L, c) for c in range(nd)]
         ttnn.synchronize_device(mesh)
 
-        # ---- 1. slot 2 -> block 5 -> slot 6 (all 30 layers); timing
+        # ---- 1. slot 2 -> blocks 5 / 6 / 7 (one per group: a group's layers sit on distinct kv tensors, as vLLM's
+        # tensor_idx sharing gives them) -> slot 6 (all 30 layers); timing
+        groups = [(gl[10 * k : 10 * k + 10], 5 + k) for k in range(3)]
         for _ in range(2):  # first pass compiles the copy program
             ttnn.synchronize_device(mesh)
             t0 = time.perf_counter()
-            g._gdn_xfer(gl, 2, 5, to_block=True)
+            for lay, blk in groups:
+                g._gdn_xfer(lay, 2, blk, to_block=True)
             ttnn.synchronize_device(mesh)
             t1 = time.perf_counter()
-            g._gdn_xfer(gl, 6, 5, to_block=False)
+            for lay, blk in groups:
+                g._gdn_xfer(lay, 6, blk, to_block=False)
             ttnn.synchronize_device(mesh)
             t2 = time.perf_counter()
-        print(f"[gen_dev] GDN state of one user, 30 layers: slot->block {1e6 * (t1 - t0):.0f} us, "
+        print(f"[gen_dev] GDN state of one user, 30 layers (3 groups): slot->block {1e6 * (t1 - t0):.0f} us, "
               f"block->slot {1e6 * (t2 - t1):.0f} us")  # fmt: skip
         for L in gl:
             for c in range(nd):
