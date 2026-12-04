@@ -1325,11 +1325,13 @@ def test_phase_b_composition_and_resume_ok_from_the_store(env, monkeypatch, expe
         "view", "store", "1", "1", "1")  # fmt: skip
     assert (e["PONE_STORE_CARRY_BATCH"], e["PONE_STORE_LOAD_BATCH"], e["PONE_STORE_REBUILD_BATCH"]) == ("1", "1", "1")  # (store 17:00Z)
     assert e["PONE_WIRE_RESUME_EAGER_CHUNKS"] == "0"  # (pb6 / pb7: traced == eager from h + 1)
+    assert e["PONE_APC_RING_PUT"] == "0"  # (apc 57dd95318ef, rp_a [M .45]: no resume-time ring write)
     assert PW.check_env(e)
     e2 = {"DSV41_PONE": "1"}
     PW.compose_env(e2, log=lambda s: None)
     assert "DS41_HISTORY_SRC" not in e2 and "PONE_STORE_RESUME" not in e2  # (Phase A: none of it)
     assert "PONE_STORE_REBUILD_BATCH" not in e2  # (a view rebuild: Phase B only)
+    assert "PONE_APC_RING_PUT" not in e2  # (Phase A: no hits)
     e3 = {"DSV41_PONE": "1", "DSV41_ROPE_SHARD": "0", "PONE_WIRE_RESUME": "1", "PONE_STORE_IDS_DATA": "0"}
     PW.compose_env(e3, log=lambda s: None)
     with expect_error(ValueError, "PONE_STORE_IDS_DATA"):

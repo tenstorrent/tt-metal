@@ -201,6 +201,12 @@ def composed_flags(environ=None):
             ("DSV41_APC_PAGED_XROW_MIN", "2048", "Phase B: the catalog's cross-row minimum hit"),
             ("DSV41_APC_PAGED_XROW_MAX", "1048576", "Phase B: the catalog's cross-row maximum hit (1M per user)"),
             (
+                "PONE_APC_RING_PUT",
+                "0",
+                "Phase B: a hit loads P's carry from the restored rows and skips the resume-time ring write (apc 57dd95318ef; the final "
+                "carries write the rings before decode reads them); rp_a [M .45]: resume / traced bit-exact, ~50-70 ms host a hit saved",
+            ),
+            (
                 "PONE_WIRE_RESUME_EAGER_CHUNKS",
                 "0",
                 "Phase B: a resumed / unparked request's chunks replay from h + 1 (TraceKey.win keys the chunk at h apart; pb6 / pb7 [M .46]: "
