@@ -245,10 +245,22 @@ void kernel_main() {
                 }
             }
         }
+        // EX_LATE: experts with at most EX_LATE row tiles in all run whole in the last hop (all shards here by then)
+        // instead of a small piece per hop: one weight read instead of up to S, no per-hop partial row tiles
+#ifndef EX_LATE
+#define EX_LATE 0
+#endif
+        const auto late = [&](uint32_t g) { return EX_LATE > 0 && cnts[g] <= EX_LATE * 32; };
         for (uint32_t k = 0; k < S; ++k) {
             const uint32_t s = hop_s[k];
             for (uint32_t g = 0; g < EX_G; ++g) {
-                hc[g] = cnts[g] == 0 ? 0 : soff[g * 16 + s + 1] - soff[g * 16 + s];
+                if (cnts[g] == 0) {
+                    hc[g] = 0;
+                } else if (late(g)) {
+                    hc[g] = k == S - 1 ? cnts[g] : 0;
+                } else {
+                    hc[g] = soff[g * 16 + s + 1] - soff[g * 16 + s];
+                }
             }
             cbplan.reserve_back(1);
             volatile tt_l1_ptr uint32_t* hp = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cbplan.get_write_ptr());
@@ -264,7 +276,9 @@ void kernel_main() {
             ASSERT(hunits <= EX_PLAN_CAP);
             for (uint32_t u = 0; u < hunits; ++u) {
                 volatile tt_l1_ptr uint32_t* unit = hp + 1 + u * experts_plan::kUnitWords;
-                unit[1] = unit[1] + soff[unit[0] * 16 + s];
+                if (!late(unit[0])) {
+                    unit[1] = unit[1] + soff[unit[0] * 16 + s];
+                }
             }
             hp[0] = hunits;
             EX_STORE_FENCE();
@@ -274,7 +288,6 @@ void kernel_main() {
                     invalidate_l1_cache();
                 } while (*ready < k);
             }
-            const bool local = s == r;
             for (uint32_t u = 0; u < hunits; ++u) {
                 volatile tt_l1_ptr uint32_t* unit = hp + 1 + u * experts_plan::kUnitWords;
                 const uint32_t g = unit[0], row0 = unit[1], mt = unit[2], rows = unit[3];
@@ -304,7 +317,8 @@ void kernel_main() {
                         if (id >= EX_XN) {
                             continue;
                         }
-                        if (local) {
+                        const uint32_t tl = id - hh * EX_N;  // the row's token: this device's shard -> x_local
+                        if (tl - r * EX_R < EX_R) {
                             noc.async_read(x_acc, CoreLocalMem<uint32_t>(l1 + rr * ROW_BYTES), ROW_BYTES,
                                            {.page_id = id - lbase}, {});
                         } else {

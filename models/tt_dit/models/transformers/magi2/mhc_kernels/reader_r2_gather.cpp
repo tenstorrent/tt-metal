@@ -231,13 +231,20 @@ void kernel_main() {
         {
             constexpr uint32_t RS = IX_N / R2_SP;
             volatile tt_l1_ptr uint32_t* so = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(soff_l1);
-            uint32_t i = 0;
-            for (uint32_t s = 0; s <= R2_SP; ++s) {
+            uint32_t lo0 = 0;
+            for (uint32_t s = 0; s <= R2_SP; ++s) {  // binary search: first entry >= the boundary
                 const uint32_t lim = hh * IX_N + s * RS;
-                while (i < pos && run[i] < lim) {
-                    ++i;
+                uint32_t lo = lo0, hi = pos;
+                while (lo < hi) {
+                    const uint32_t mid = (lo + hi) >> 1;
+                    if (run[mid] < lim) {
+                        lo = mid + 1;
+                    } else {
+                        hi = mid;
+                    }
                 }
-                so[s] = i;
+                so[s] = lo;
+                lo0 = lo;
             }
             for (uint32_t s = R2_SP + 1; s < 16; ++s) {
                 so[s] = 0;

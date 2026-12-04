@@ -41,7 +41,9 @@ RING = {"on": os.environ.get("MAGI2_R2_RING", "0") == "1", "calls": 0,
         "wauto": int(os.environ.get("MAGI2_R2_RING_WAUTO", "-1")),
         # fast: k > 0 = the per-hop deals without a budget search (one pass at the lower bound + k - 1 row tiles,
         # experts_plan::make_plan_fast); 0: the searched deal
-        "fast": int(os.environ.get("MAGI2_R2_RING_FAST", "0"))}
+        "fast": int(os.environ.get("MAGI2_R2_RING_FAST", "0")),
+        # late: experts with at most this many row tiles in all run whole in the last hop (0: every expert per hop)
+        "late": int(os.environ.get("MAGI2_R2_RING_LATE", "0"))}
 CB_RSCR = 11
 READY_SEM = 0
 SEND = {"k": int(os.environ.get("MAGI2_RING_SEND_K", "4"))}  # sender: pages per bank (2 banks)
@@ -146,7 +148,7 @@ def routed_experts_ring(layout, x_heads: ttnn.Tensor, xri: ttnn.Tensor, info: tt
     c = expert_kernel.cfg()
     if RING["wauto"] >= 0:
         c = {**c, "wauto": RING["wauto"]}
-    key = ("r2ring", id(mesh), SEND["k"], RING["fast"], groups, n, d, y_rows, pr, hl, info.shape[-1],
+    key = ("r2ring", id(mesh), SEND["k"], RING["fast"], RING["late"], groups, n, d, y_rows, pr, hl, info.shape[-1],
            tuple(sorted((k, v) for k, v in c.items())), expert_kernel._layouts(io))  # fmt: skip
     hit = _PROGS.get(key)
     if hit is None:
@@ -202,7 +204,7 @@ def _build(layout, io, groups, n, d, hl, r_rows, pr, gate, c):
         ("EX_YBASE", "1"), ("EX_YBASE_OFF", str(ring2.layout(hl)["base"])), ("EX_YBASE_BYTES", str(info_bytes)),
         ("EX_YBASE_CB", str(CB_YBASE)),
         # ring
-        ("EX_FASTPLAN", str(RING["fast"])), ("EX_RING", str(s_ring)), ("EX_PR", str(pr)), ("EX_R", str(r_rows)), ("EX_SLOTSH", str(SLOTS)),
+        ("EX_FASTPLAN", str(RING["fast"])), ("EX_LATE", str(RING["late"])), ("EX_RING", str(s_ring)), ("EX_PR", str(pr)), ("EX_R", str(r_rows)), ("EX_SLOTSH", str(SLOTS)),
         ("EX_READY_SEM", str(READY_SEM)), ("EX_RSCR", str(CB_RSCR)), ("EX_PLAN_BYTES", str(plan_bytes)),
     ]  # fmt: skip
 
