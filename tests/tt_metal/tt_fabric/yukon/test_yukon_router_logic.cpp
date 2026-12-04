@@ -16,6 +16,7 @@
 #include "fabric/hw/inc/yukon/request_expander.hpp"
 #include "fabric/hw/inc/yukon/inflight_tracker.hpp"
 #include "fabric/hw/inc/yukon/router_core.hpp"
+#include "fabric/hw/inc/yukon/soft_dma_interface.hpp"
 #include <algorithm>
 #include <deque>
 #include <vector>
@@ -1006,6 +1007,153 @@ TEST(RouterCore, StagingFullStopsIntake) {
     EXPECT_TRUE(f.steps(3));
     EXPECT_EQ(f.inbound.released[0], 3u);
     EXPECT_EQ(f.tags_on(2), std::vector<uint32_t>({0x100, 0x200, 0x300}));
+}
+
+// ---- Soft-DMA mock interface (host side: plain memory stands in for DE L1) ----
+
+yukon::FWWriteDMADescriptor make_desc(uint8_t cmd, uint64_t src, uint64_t dst) {
+    yukon::FWWriteDMADescriptor d{};
+    d.cmd_idx = cmd;
+    d.transfer_size = 64;
+    d.src_addr = src;
+    d.dest_addr = dst;
+    return d;
+}
+
+uint8_t cluster_by_x(uint8_t x, uint8_t /*y*/) { return x < 8 ? 0 : (x < 16 ? 1 : 2); }
+
+TEST(SoftDmaRing, FullAndEmpty) {
+    yukon::SoftDmaShared shared{};
+    yukon::SoftDmaBackend backend(&shared);
+    yukon::FWWriteDMADescriptor out{};
+    EXPECT_FALSE(yukon::soft_dma_pop(shared.q[3], out));
+    for (uint32_t i = 0; i < yukon::kDmaQueueDepth; i++) {
+        EXPECT_TRUE(backend.try_submit(3, make_desc(i, 0x1000 + i, 0x2000 + i))) << i;
+    }
+    EXPECT_FALSE(backend.try_submit(3, make_desc(99, 0, 0)));
+    // Other queues are independent.
+    EXPECT_TRUE(backend.try_submit(4, make_desc(1, 0, 0)));
+    // Descriptors come out in order and intact (including unaligned u64 fields).
+    for (uint32_t i = 0; i < yukon::kDmaQueueDepth; i++) {
+        ASSERT_TRUE(yukon::soft_dma_pop(shared.q[3], out));
+        EXPECT_EQ(out.cmd_idx, i);
+        EXPECT_EQ(out.src_addr, 0x1000u + i);
+        EXPECT_EQ(out.dest_addr, 0x2000u + i);
+        EXPECT_EQ(out.transfer_size, 64u);
+        // Slot is consumed but not reusable until the completion is read back by the router.
+        EXPECT_FALSE(backend.try_submit(3, make_desc(0, 0, 0)));
+        yukon::soft_dma_post_completion(shared.q[3], false);
+    }
+    EXPECT_FALSE(yukon::soft_dma_pop(shared.q[3], out));
+    bool err = true;
+    EXPECT_TRUE(backend.poll_completion(3, err));
+    EXPECT_FALSE(err);
+    EXPECT_TRUE(backend.try_submit(3, make_desc(5, 0, 0)));  // one slot freed
+    EXPECT_FALSE(backend.try_submit(3, make_desc(6, 0, 0)));
+}
+
+TEST(SoftDmaRing, CompletionInOrder) {
+    yukon::SoftDmaShared shared{};
+    yukon::SoftDmaBackend backend(&shared);
+    bool err = false;
+    EXPECT_FALSE(backend.poll_completion(1, err));
+    for (uint32_t i = 0; i < 5; i++) {
+        ASSERT_TRUE(backend.try_submit(1, make_desc(i, 0, 0)));
+    }
+    yukon::FWWriteDMADescriptor d{};
+    const bool errors[5] = {false, true, false, false, true};
+    for (uint32_t i = 0; i < 5; i++) {
+        ASSERT_TRUE(yukon::soft_dma_pop(shared.q[1], d));
+        yukon::soft_dma_post_completion(shared.q[1], errors[i]);
+    }
+    for (uint32_t i = 0; i < 5; i++) {
+        err = !errors[i];
+        ASSERT_TRUE(backend.poll_completion(1, err));
+        EXPECT_EQ(err, errors[i]) << i;
+    }
+    EXPECT_FALSE(backend.poll_completion(1, err));
+    // Wrap-around: keep cycling past the ring depth.
+    for (uint32_t i = 0; i < 3 * yukon::kDmaQueueDepth; i++) {
+        ASSERT_TRUE(backend.try_submit(1, make_desc(i, i, i)));
+        ASSERT_TRUE(yukon::soft_dma_pop(shared.q[1], d));
+        EXPECT_EQ(d.cmd_idx, i & 0xFF);
+        yukon::soft_dma_post_completion(shared.q[1], i % 3 == 0);
+        ASSERT_TRUE(backend.poll_completion(1, err));
+        EXPECT_EQ(err, i % 3 == 0);
+    }
+}
+
+TEST(SoftDmaRing, InjectError) {
+    yukon::SoftDmaShared shared{};
+    shared.inject_error_on_seq = 3;
+    EXPECT_FALSE(yukon::soft_dma_should_inject_error(shared, 1));
+    EXPECT_FALSE(yukon::soft_dma_should_inject_error(shared, 2));
+    EXPECT_TRUE(yukon::soft_dma_should_inject_error(shared, 3));
+    EXPECT_FALSE(yukon::soft_dma_should_inject_error(shared, 4));
+    shared.inject_error_on_seq = 0;
+    EXPECT_FALSE(yukon::soft_dma_should_inject_error(shared, 3));
+}
+
+TEST(SoftDmaDecode, RoundTrip) {
+    yukon::AddressTable t{};
+    t.valid_module_mask = 0b10110;  // modules 1, 2, 4
+    t.atomics_offset = 1ull << 50;  // atomic region must not overlap any normal window
+    for (uint32_t m = 0; m < yukon::kMaxModules; m++) {
+        for (uint32_t c = 0; c < yukon::kMaxClustersPerModule; c++) {
+            t.base[m][c] = (1ull << 44) + (uint64_t(m) * yukon::kMaxClustersPerModule + c) * yukon::kMockCoreWindowSpan;
+        }
+    }
+    const uint8_t modules[] = {1, 2, 4};
+    const uint8_t xs[] = {0, 1, 9, 17, 255};
+    const uint8_t ys[] = {0, 3, 200, 255};
+    const uint32_t l1s[] = {0, 4, 0x1000, 0x3FFFFC};
+    for (uint8_t m : modules) {
+        for (uint8_t x : xs) {
+            for (uint8_t y : ys) {
+                for (uint32_t l1 : l1s) {
+                    for (bool atomic : {false, true}) {
+                        uint64_t bar = 0;
+                        ASSERT_TRUE(yukon::translate(t, cluster_by_x, m, x, y, l1, atomic, bar));
+                        uint8_t dm = 0xEE, dx = 0xEE, dy = 0xEE;
+                        uint32_t dl1 = 0xEEEEEEEE;
+                        bool datomic = !atomic;
+                        ASSERT_TRUE(yukon::mock_decode_bar(t, bar, dm, dx, dy, dl1, datomic));
+                        EXPECT_EQ(dm, m);
+                        EXPECT_EQ(dx, x);
+                        EXPECT_EQ(dy, y);
+                        EXPECT_EQ(dl1, l1);
+                        EXPECT_EQ(datomic, atomic);
+                    }
+                }
+            }
+        }
+    }
+}
+
+TEST(SoftDmaDecode, Misses) {
+    yukon::AddressTable t{};
+    t.valid_module_mask = 0b10;
+    t.atomics_offset = 1ull << 40;
+    for (auto& row : t.base) {
+        for (auto& b : row) {
+            b = 1ull << 44;
+        }
+    }
+    uint8_t m, x, y;
+    uint32_t l1;
+    bool a;
+    EXPECT_FALSE(yukon::mock_decode_bar(t, 0x1000, m, x, y, l1, a));                                   // below
+    EXPECT_FALSE(yukon::mock_decode_bar(t, (1ull << 44) + yukon::kMockCoreWindowSpan, m, x, y, l1, a));  // past end
+    // Window of an invalid module (all bases equal here, so use a table where only module 3 is valid).
+    t.valid_module_mask = 0b1000;
+    t.base[3][0] = 1ull << 45;
+    t.base[3][1] = 1ull << 46;
+    t.base[3][2] = 1ull << 47;
+    EXPECT_FALSE(yukon::mock_decode_bar(t, 1ull << 44, m, x, y, l1, a));
+    ASSERT_TRUE(yukon::mock_decode_bar(t, (1ull << 46) + 0x10, m, x, y, l1, a));
+    EXPECT_EQ(m, 3);
+    EXPECT_EQ(l1, 0x10u);
+    EXPECT_FALSE(a);
 }
 
 }  // namespace
