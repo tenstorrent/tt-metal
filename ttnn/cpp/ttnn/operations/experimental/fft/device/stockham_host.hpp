@@ -364,6 +364,205 @@ inline std::shared_ptr<ZeroImagPlan> get_cached_zero_imag_n(
     return plan;
 }
 
+// ── Radix-4 twiddle table (Phase 2e) ────────────────────────────────────
+//
+// For the radix-4 Stockham path, the fused-r4 butterfly per-stage needs
+// THREE twiddle vectors instead of one:
+//
+//   For r4 stage q (q = 0..log4(N)-1), stride S = 4^q, k ∈ [0, S):
+//     w_half[k]    = exp(-pi i k / S)            — twiddle of 2nd r2 substage
+//     w_quarter[k] = exp(-pi i k / (2S))         — twiddle of 1st r2 substage
+//     w_q_nj[k]    = w_quarter[k] * (-j)         — folded (k+S) twiddle
+//
+// Verified bit-identical to numpy.fft.fft in
+//   tests/ttnn/unit_tests/operations/experimental/fft/test_radix4_reference.py
+//
+// Storage layout per component (w_half, w_quarter, w_q_nj kept as separate
+// tensors to match the existing tw_r / tw_i pattern):
+//
+//   shape = (num_r4_stages * tiles_per_stage, kTileElems)
+//   where tiles_per_stage = ceil((N/4) / kTileElems)
+//
+//   For N in (1024, 8192]:
+//     N=2048 → num_r4=5 (log2=11 odd → r2 cleanup needed), tiles_per_stage=1
+//     N=4096 → num_r4=6 (log2=12 even), tiles_per_stage=1 (N/4 = 1024)
+//     N=8192 → num_r4=6 (log2=13 odd → r2 cleanup needed), tiles_per_stage=2
+//
+// Per butterfly storage (across all r4 stages, for one length N): the sum
+// of 4^q for q=0..num_r4-1 = (4^num_r4 - 1)/3 unique twiddles per component.
+// At N=4096 that's 1365 unique values per component, stored per-stage as
+// S values packed into (tiles_per_stage) tiles.
+//
+// The r2-cleanup stage (when log2(N) is odd) reuses the EXISTING
+// single_pass_large_twiddles layout for its one stage, indexed by
+// stage = num_r4_stages * 2 (the equivalent r2 stage index).  Rather than
+// duplicate, the factory can construct an r2 cleanup twiddle vector of
+// length N/2 and pass it alongside the r4 twiddles.
+
+struct Radix4TwiddlesPlan {
+    ttnn::Tensor w_half_r;
+    ttnn::Tensor w_half_i;
+    ttnn::Tensor w_quarter_r;
+    ttnn::Tensor w_quarter_i;
+    ttnn::Tensor w_q_nj_r;
+    ttnn::Tensor w_q_nj_i;
+    // Present only when log2(N) is odd (N ∈ {2048, 8192, ..}):
+    ttnn::Tensor r2_cleanup_tw_r;
+    ttnn::Tensor r2_cleanup_tw_i;
+    bool has_r2_cleanup = false;
+    std::weak_ptr<MeshDevice> device_weak;
+};
+
+// Pure math: generate the 3 twiddle vectors for all r4 stages of length N.
+// Returns tuple of 6 flat vectors (one per real/imag component), each sized
+// (num_r4_stages * tiles_per_stage * kTileElems).  Stage q occupies tiles
+// [q*tiles_per_stage, (q+1)*tiles_per_stage), with the first S=4^q entries
+// in each stage's slab being valid and the rest zero-padded.
+struct Radix4TwiddleData {
+    std::vector<float> w_half_r, w_half_i;
+    std::vector<float> w_quarter_r, w_quarter_i;
+    std::vector<float> w_q_nj_r, w_q_nj_i;
+    std::vector<float> r2_cleanup_r;   // empty when log2(N) even
+    std::vector<float> r2_cleanup_i;
+    uint32_t num_r4_stages = 0;
+    uint32_t tiles_per_stage = 0;
+    bool has_r2_cleanup = false;
+};
+
+inline Radix4TwiddleData radix4_twiddles(uint32_t N) {
+    TT_FATAL(
+        is_pow2(N) && N >= 4u && N <= (1u << 14),
+        "radix4_twiddles: N={} must be a pow-2 in [4, 16384].",
+        N);
+    const uint32_t log2_N = log2u(N);
+    const uint32_t num_r4 = log2_N / 2u;
+    const bool has_r2 = (log2_N & 1u) == 1u;
+    // tiles_per_stage: enough to hold S_max = 4^(num_r4-1) = N/4 if num_r4>=1.
+    // We size for the LARGEST stage so smaller stages waste tile space but
+    // layout stays uniform.  For N <= 4096 this is 1 tile; for N=8192 it is 2.
+    const uint32_t S_max = (num_r4 > 0) ? (1u << (2u * (num_r4 - 1u))) : 0u;
+    const uint32_t tiles_per_stage =
+        (S_max == 0) ? 1u : ((S_max + kTileElems - 1u) / kTileElems);
+    const size_t stage_elems = static_cast<size_t>(tiles_per_stage) * kTileElems;
+    const size_t total = static_cast<size_t>(num_r4) * stage_elems;
+
+    Radix4TwiddleData out;
+    out.num_r4_stages = num_r4;
+    out.tiles_per_stage = tiles_per_stage;
+    out.has_r2_cleanup = has_r2;
+    out.w_half_r.assign(total, 0.0f);
+    out.w_half_i.assign(total, 0.0f);
+    out.w_quarter_r.assign(total, 0.0f);
+    out.w_quarter_i.assign(total, 0.0f);
+    out.w_q_nj_r.assign(total, 0.0f);
+    out.w_q_nj_i.assign(total, 0.0f);
+
+    for (uint32_t q = 0; q < num_r4; ++q) {
+        const uint32_t S = 1u << (2u * q);
+        float* wh_r = out.w_half_r.data()    + static_cast<size_t>(q) * stage_elems;
+        float* wh_i = out.w_half_i.data()    + static_cast<size_t>(q) * stage_elems;
+        float* wq_r = out.w_quarter_r.data() + static_cast<size_t>(q) * stage_elems;
+        float* wq_i = out.w_quarter_i.data() + static_cast<size_t>(q) * stage_elems;
+        float* wn_r = out.w_q_nj_r.data()    + static_cast<size_t>(q) * stage_elems;
+        float* wn_i = out.w_q_nj_i.data()    + static_cast<size_t>(q) * stage_elems;
+        for (uint32_t k = 0; k < S; ++k) {
+            // w_half = exp(-pi i k / S); S=1 => w_half = 1+0i
+            double wh_ang = (S == 1u) ? 0.0 : (-M_PI * static_cast<double>(k) / static_cast<double>(S));
+            wh_r[k] = static_cast<float>(std::cos(wh_ang));
+            wh_i[k] = static_cast<float>(std::sin(wh_ang));
+            // w_quarter = exp(-pi i k / (2S))
+            double wq_ang = -M_PI * static_cast<double>(k) / (2.0 * static_cast<double>(S));
+            double wq_c = std::cos(wq_ang);
+            double wq_s = std::sin(wq_ang);
+            wq_r[k] = static_cast<float>(wq_c);
+            wq_i[k] = static_cast<float>(wq_s);
+            // w_q_nj = w_quarter * (-j): (a+bi)*-j = b - ai
+            wn_r[k] = static_cast<float>(wq_s);
+            wn_i[k] = static_cast<float>(-wq_c);
+        }
+    }
+
+    if (has_r2) {
+        // r2 cleanup stage at stride = N/2 (= 2^(log2_N - 1)).
+        // Twiddle: exp(-2 pi i k / N) for k in [0, N/2).
+        const uint32_t stride_r2 = N / 2u;
+        out.r2_cleanup_r.assign(stride_r2, 0.0f);
+        out.r2_cleanup_i.assign(stride_r2, 0.0f);
+        for (uint32_t k = 0; k < stride_r2; ++k) {
+            double ang = -2.0 * M_PI * static_cast<double>(k) / static_cast<double>(N);
+            out.r2_cleanup_r[k] = static_cast<float>(std::cos(ang));
+            out.r2_cleanup_i[k] = static_cast<float>(std::sin(ang));
+        }
+    }
+
+    return out;
+}
+
+inline std::shared_ptr<Radix4TwiddlesPlan> make_radix4_plan(
+    std::shared_ptr<MeshDevice> md, uint32_t N) {
+    using namespace tt::tt_metal;
+    auto plan = std::make_shared<Radix4TwiddlesPlan>();
+    plan->device_weak = md;
+
+    auto data = radix4_twiddles(N);
+    plan->has_r2_cleanup = data.has_r2_cleanup;
+
+    const ttnn::Shape shape{
+        ttnn::SmallVector<uint32_t>{data.num_r4_stages * data.tiles_per_stage, kTileElems}};
+    const TensorSpec spec(
+        shape, TensorLayout(DataType::FLOAT32, PageConfig(Layout::ROW_MAJOR), MemoryConfig{}));
+
+    plan->w_half_r    = ttnn::Tensor::from_vector(std::move(data.w_half_r),    spec, md.get());
+    plan->w_half_i    = ttnn::Tensor::from_vector(std::move(data.w_half_i),    spec, md.get());
+    plan->w_quarter_r = ttnn::Tensor::from_vector(std::move(data.w_quarter_r), spec, md.get());
+    plan->w_quarter_i = ttnn::Tensor::from_vector(std::move(data.w_quarter_i), spec, md.get());
+    plan->w_q_nj_r    = ttnn::Tensor::from_vector(std::move(data.w_q_nj_r),    spec, md.get());
+    plan->w_q_nj_i    = ttnn::Tensor::from_vector(std::move(data.w_q_nj_i),    spec, md.get());
+
+    if (data.has_r2_cleanup) {
+        // r2 cleanup twiddle: N/2 values, padded to next multiple of kTileElems.
+        const uint32_t stride_r2 = N / 2u;
+        const uint32_t r2_tiles = (stride_r2 + kTileElems - 1u) / kTileElems;
+        const ttnn::Shape r2_shape{ttnn::SmallVector<uint32_t>{r2_tiles, kTileElems}};
+        const TensorSpec r2_spec(
+            r2_shape, TensorLayout(DataType::FLOAT32, PageConfig(Layout::ROW_MAJOR), MemoryConfig{}));
+        // Pad up to the tile boundary.
+        data.r2_cleanup_r.resize(static_cast<size_t>(r2_tiles) * kTileElems, 0.0f);
+        data.r2_cleanup_i.resize(static_cast<size_t>(r2_tiles) * kTileElems, 0.0f);
+        plan->r2_cleanup_tw_r = ttnn::Tensor::from_vector(std::move(data.r2_cleanup_r), r2_spec, md.get());
+        plan->r2_cleanup_tw_i = ttnn::Tensor::from_vector(std::move(data.r2_cleanup_i), r2_spec, md.get());
+    }
+
+    return plan;
+}
+
+namespace detail {
+inline std::unordered_map<uint64_t, std::shared_ptr<Radix4TwiddlesPlan>>&
+radix4_plan_cache() {
+    return ttnn::experimental::prim::fft_cache::leak_static_map<
+        std::unordered_map<uint64_t, std::shared_ptr<Radix4TwiddlesPlan>>>();
+}
+inline uint64_t radix4_plan_key(MeshDevice* md, uint32_t N) {
+    return reinterpret_cast<uint64_t>(md) ^ (static_cast<uint64_t>(N) * 0xD6E8FEB86659FD93ull);
+}
+}  // namespace detail
+
+inline std::shared_ptr<Radix4TwiddlesPlan> get_cached_radix4_plan(
+    std::shared_ptr<MeshDevice> md, uint32_t N) {
+    const uint64_t key = detail::radix4_plan_key(md.get(), N);
+    auto& cache = detail::radix4_plan_cache();
+    auto it = cache.find(key);
+    if (it != cache.end()) {
+        if (it->second->device_weak.lock()) {
+            return it->second;
+        }
+        cache.erase(it);
+    }
+    auto plan = make_radix4_plan(md, N);
+    cache.emplace(key, plan);
+    return plan;
+}
+
 // ── rfft outer unscramble twiddles ──────────────────────────────────────
 // For the half-length rfft trick: after running the inner length-(N/2)
 // complex FFT, the unscramble step needs outer twiddles
@@ -452,6 +651,7 @@ inline void clear_batch_plan_cache() {
     detail::zero_imag_cache().clear();  // also covers zero_imag_n (shared cache)
     detail::single_pass_large_plan_cache().clear();
     detail::outer_rfft_twiddles_cache().clear();
+    detail::radix4_plan_cache().clear();
 }
 
 }  // namespace fft_stockham
