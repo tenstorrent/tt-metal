@@ -147,9 +147,10 @@ def select_groups(scores, cg):
     return scores[:cg].sort(descending=True, stable=True).indices[:k]
 
 
-def decode_step(x, caches, w: Weights, store_dtype=torch.bfloat16):
+def decode_step(x, caches, w: Weights, store_dtype=torch.bfloat16, sel_override=None):
     """One decode step for B users. x [B, 3200]; caches: list of UserCache (advanced in place: position n = the
-    current token). Returns out [B, 1024] fp32 and per-user extras: selected group ids, attended token ids (sorted),
+    current token). sel_override: optional per-user selected group ids (None entries: own top-k), e.g. a device's
+    selection that differs only at near-ties of the threshold. Returns out [B, 1024] fp32 and per-user extras: selected group ids, attended token ids (sorted),
     scores [cg], q (normed+roped, [4, 256]), q_idx [4, 128]."""
     B = x.shape[0]
     x = x.float()
@@ -177,6 +178,8 @@ def decode_step(x, caches, w: Weights, store_dtype=torch.bfloat16):
         assert uc.kc.shape[0] == cg
         scores = (qi @ uc.kc.T).relu().sum(0) / math.sqrt(IXD) if cg > 0 else torch.zeros(0)
         sel = select_groups(scores, cg)
+        if sel_override is not None and sel_override[b] is not None:
+            sel = torch.as_tensor(sel_override[b], dtype=torch.long)
         toks = (sel[:, None] * GROUP + torch.arange(GROUP)).flatten()
         toks = torch.cat([toks, torch.arange(cg * GROUP, uc.n)]).sort().values
         kk, vv = uc.kv[toks, :HD], uc.kv[toks, HD:]

@@ -251,11 +251,9 @@ def run_case(ttnn, mesh, st_cls, args, B, ctx, tie=False):
         if args.layer_cfg:  # the device's own qkv projection is the QSA input
             x = xs
         o_dev = read_out()[:B]
+        pre = [R.UserCache(c.kv, c.kc, c.tail.clone(), c.n) for c in caches]  # (a re-run with the device selection)
         o_ref, extras = R.decode_step(x, caches, w)
         err, pcc, gain, mx = metrics(o_dev, o_ref)
-        worst["err"] = max(worst["err"], err)
-        worst["pcc"] = min(worst["pcc"], pcc)
-        worst["gain"] = max(worst["gain"], abs(gain - 1))
         if pcc < 0.999:
             per = []
             for u in range(B):
@@ -279,10 +277,21 @@ def run_case(ttnn, mesh, st_cls, args, B, ctx, tie=False):
                 if m and not good:
                     print(f"   user {u}: {m} selection mismatches, worst |s - thr| {gap:.3g}")
             sel_note = f" sel mismatches {nmis} (max |s-thr| {wgap:.2g}){'' if nmis_ok else ' FAIL'}"
+            if nmis and nmis_ok:  # every mismatch a near-tie: check the output against the device's own selection
+                from models.autoports.qwen_qwen4_35b_a3b.tt.mk.qsa_stage import unpage_selection
+
+                ov = [unpage_selection(seld[u], bt[u]) if (extras[u]["pos"] + 1) // 4 > R.TOPK_G else None
+                      for u in range(B)]  # fmt: skip
+                o_ref, _ = R.decode_step(x, pre, w, sel_override=ov)
+                err, pcc, gain, mx = metrics(o_dev, o_ref)
+                sel_note += f"; out vs the device selection: max|err| {err:.3g} pcc {pcc:.6f} gain {gain:.5f}"
             ok &= nmis_ok
             if tie and nmis:
                 ok = False
                 sel_note += " (tie case must match exactly)"
+        worst["err"] = max(worst["err"], err)
+        worst["pcc"] = min(worst["pcc"], pcc)
+        worst["gain"] = max(worst["gain"], abs(gain - 1))
         print(f"B={B} ctx={ctx}{' tie' if tie else ''} step {s} pos {caches[0].n - 1}: out max|err| {err:.3g} "
               f"(max|ref| {mx:.3g}) pcc {pcc:.6f} gain {gain:.5f}{sel_note}")  # fmt: skip
     # caches: the rows written by the decode steps
