@@ -13,8 +13,11 @@ set(TTNN_OP_NORMALIZATION_SRCS
     groupnorm/device/groupnorm_sharded_program_factory.cpp
     groupnorm/device/groupnorm_no_mcast_program_factory.cpp
     groupnorm/device/groupnorm_mcast_program_factory.cpp
+    groupnorm/device/groupnorm_v2_device_operation.cpp
     groupnorm/device/groupnorm_planner.cpp
+    groupnorm/device/groupnorm_program_factory.cpp
     groupnorm/groupnorm.cpp
+    groupnorm/groupnorm_native.cpp
     groupnorm/groupnorm_input_mask.cpp
     groupnorm/groupnorm_grid_utils.cpp
     layernorm/device/layernorm_device_operation.cpp
@@ -45,6 +48,7 @@ set(TTNN_OP_NORMALIZATION_SRCS
 )
 
 set(TTNN_OP_NORMALIZATION_API_HEADERS
+    groupnorm/groupnorm.hpp
     layernorm/layernorm.hpp
     layernorm/device/layernorm_types.hpp
     layernorm_distributed/device/layernorm_distributed_types.hpp
