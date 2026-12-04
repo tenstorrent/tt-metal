@@ -56,7 +56,10 @@ constexpr uint32_t kMaxInTileR4Stages = 5u;    // log4(1024) = 5
 constexpr uint32_t IN_TILE_R4_STAGES =
     ((LOG2_N / 2u) < kMaxInTileR4Stages) ? (LOG2_N / 2u) : kMaxInTileR4Stages;
 constexpr uint32_t CROSS_TILE_R4_STAGES = (LOG2_N / 2u) - IN_TILE_R4_STAGES;
-constexpr bool HAS_R2_CLEANUP = (LOG2_N & 1u) == 1u;
+// (LOG2_N & 1u) == 1u form triggers -Werror=tautological-compare when
+// LOG2_N is a compile-time even constant (e.g. 12 for N=4096).  The modulo
+// form carries the same semantics without the warning.
+constexpr bool HAS_R2_CLEANUP = (LOG2_N % 2u) != 0u;
 
 // COUNTING MODEL (4-tile batched r4):
 // Each compute call processes 1024 r4 element-butterflies via SFPU
