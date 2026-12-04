@@ -1121,6 +1121,22 @@ class BlockIndex:
             blk.state = "gone"
 
     @_locked
+    def drop_halo(self, cp, a=True, b=True):
+        """(pone) the caller could not write the halo record(s) a chunk plan reserved (P's carry is not kept there): give the slots back
+        BEFORE ``finish_chunk``; the block then publishes with its keys only. ``a`` drops B too (B needs A)."""
+        if cp._done:
+            return
+        row, blk = self._rows[cp.row], cp._blk
+        for want, attr, free in ((a, "halo_a", row.free_a), (a or b, "halo_b", row.free_b)):
+            slot = getattr(cp, attr)
+            if not want or slot < 0:
+                continue
+            free.append(slot)
+            setattr(cp, attr, -1)
+            if not cp.dup and getattr(blk, attr) == slot:
+                setattr(blk, attr, -1)
+
+    @_locked
     def abort_chunk(self, cp):
         req = self._reqs.get(cp.req_id)
         if req is not None and cp in req.cps:

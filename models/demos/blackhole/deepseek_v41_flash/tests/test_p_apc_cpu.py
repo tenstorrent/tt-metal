@@ -366,6 +366,9 @@ class FakeP:
         L_all = [L for p in parts.values() for L in p]
         self.halos = {L: fk.zeros([U, 1, 128, 512], "bf16", "rm") for L in L_all}
         self.begun = {}
+        # (the served path's window carry, g4e2_b16_44 crash: after a chunk ending at hi P's ring holds the rows of [hi - 192, hi) only, and a
+        # tap pin is filled only by an EAGER chunk = the request's final one; every other carry read raises like attention._ring_carry)
+        self.pin, self.reads = {}, []
 
     def resume_ok(self):
         return self.resume
@@ -400,6 +403,8 @@ class FakeP:
                 v = torch.tensor((cs[(e.numpy() + 1) * r - 1] % 9973).astype(np.float32)) + L * 0.25
                 self.m.lat_pool[row][PageLayout().phys_rows(pages, k, e)] = v[:, None].expand(-1, W8)
         self.carry[user] = (hi, toks)
+        at = self.armed.get(user)
+        self.pin[user] = at if (at is not None and final and lo < at <= hi) else None
         return ("ev", user, lo, hi)
 
     def wait(self, ev):
@@ -416,7 +421,12 @@ class FakeP:
 
     def halo_rows(self, user, at, layers):
         pos, toks = self.carry[user]
-        assert at == pos or at == self.armed.get(user), f"carry at {at}: P is at {pos}, tap {self.armed.get(user)}"
+        self.reads.append((user, int(at), pos))
+        if not (pos - 64 <= at <= pos or self.pin.get(user) == at):
+            raise ValueError(
+                f"WINDOW_KV_KEEP=snapshot128: the window carry [{at - 128}, {at}) is not kept (ring of [{pos - 192}, {pos}), pin "
+                f"{self.pin.get(user)})"
+            )
         out = {}
         for L in layers:
             v = carry_val(L, at, toks)
@@ -1630,6 +1640,33 @@ def _records(pa, row=0):
     return sorted(b.idx * 512 for b in pa.idx._rows[row].a_lru.values() if b.halo_a >= 0)
 
 
+def test_halo_features_read_only_kept_carries(fk, monkeypatch):
+    """g4e2_b16_44 [M .44] crash: DENSE_HEAD + BRANCH_RECORD + TOUCH_PATH on, A published (records 5120 + tip 8704), B shares A's first 1600
+    tokens: its lookup finds resident blocks to 1536 and no record (planned 0, branch point 1536), B runs cold and 1536 lies inside its
+    traced chunk [0, 5120). Under FakeP's ring model (every test) the branch tap there would raise; it is skipped (branch_skipped 1) and
+    every carry read is a chunk end or the final chunk's tip tap. (The mutation: the old tap rule raises the crash's ValueError.)
+    """
+    monkeypatch.setenv("DSV41_APC_PAGED_HALO_BUDGET", "1")
+    monkeypatch.setenv("PONE_APC_DENSE_HEAD", "65536")
+    monkeypatch.setenv("PONE_APC_BRANCH_RECORD", "1")
+    monkeypatch.setenv("PONE_APC_TOUCH_PATH", "1")
+    m, pa, p, be = _mk(fk)
+    ta = _toks(200, 9000)
+    _request(be, m, 0, "a", ta, 0)
+    _abort(be, m, 0)
+    tb = np.concatenate(
+        [ta[:1600], _toks(201, 11400)]
+    )  # (13000: chunks [0,5120) [5120,10240) [10240,13000); tip 12800)
+    hb, _ = pa.hook.plan_hit("b", tb, len(tb))
+    assert hb == 0 and pa.branch_hint.get("b") == 1536, (hb, pa.branch_hint)
+    _request(be, m, 0, "b", tb, 0)
+    assert pa.stats["branch_skipped"] == 1 and pa.stats["taps"] == 2, pa.stats  # (the two tips: a's 8704, b's 12800)
+    assert {at for u, at, pos in p.reads if at != pos} == {8704, 12800}, p.reads
+    assert {5120, 10240, 12800} <= set(_records(pa)), _records(pa)
+    _abort(be, m, 0)
+    _all_refs_zero(pa)
+
+
 @pytest.mark.parametrize("dense", [0, 10240])
 def test_dense_head_records(fk, monkeypatch, dense):
     """PONE_APC_DENSE_HEAD=N: a record at every chunk end inside the first N tokens, whatever the per-prompt spacing (here budget 1: the tip
@@ -1652,15 +1689,16 @@ def test_dense_head_records(fk, monkeypatch, dense):
 @pytest.mark.parametrize("on", [True, False])
 def test_branch_record(fk, monkeypatch, on):
     """PONE_APC_BRANCH_RECORD=1: B shares 8000 tokens with A's chain (records at A's tip only), its lookup finds resident blocks to 7680 and no
-    record (a full miss); B's commit taps 7680 inside its chunk [5120, 10240) and leaves a record there; C (the same 8000-token prefix) then hits
-    7680. Off (the mutation): C misses too"""
+    record (a full miss); 7680 lies inside B's FINAL chunk [5120, 10240) (B = 10240 tokens: its tip is the chunk end, no tip tap), so B's
+    commit taps it there (eager: the ring model fills the pin) and leaves a record; C (the same 8000-token prefix) then hits 7680. Off (the
+    mutation): C misses too"""
     monkeypatch.setenv("DSV41_APC_PAGED_HALO_BUDGET", "1")
     monkeypatch.setenv("PONE_APC_BRANCH_RECORD", "1" if on else "0")
     m, pa, p, be = _mk(fk)
     ta = _toks(151, 12000)
     _request(be, m, 0, "a", ta, 0)
     _abort(be, m, 0)
-    tb = np.concatenate([ta[:8000], _toks(152, 6000)])
+    tb = np.concatenate([ta[:8000], _toks(152, 2240)])
     hb, _ = pa.hook.plan_hit("b", tb, len(tb))
     assert hb == 0
     _request(be, m, 0, "b", tb, 0)
@@ -2345,3 +2383,67 @@ def test_contig_rows_batch_mismatch_and_build(fk, monkeypatch, expect_error):
     fk.calls.clear()
     with expect_error(ValueError, "fewer layers"):
         _mk_contig(fk, monkeypatch, nl=3)
+
+
+class HaloRowsRefused(ValueError):
+    """stands for pone_wire.HaloRowsRefused (wire 12-04: halo_rows refuses a position no window holds; the APC matches it by class name)"""
+
+
+class FakeRefuseP(FakeP):
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k)
+        self.refuse = set()
+
+    def halo_rows(self, user, at, layers):
+        if int(at) in self.refuse:
+            raise HaloRowsRefused(f"no window holds [{int(at) - 128}, {int(at)})")
+        return super().halo_rows(user, at, layers)
+
+
+@pytest.mark.parametrize("part_b", [False, True])
+def test_refused_halo_rows_publish_the_block_without_a_record(fk, monkeypatch, part_b):
+    """the inner refuses the carry at a planned record (wire's HaloRowsRefused): the commit skips that record (stat halo_refused), gives its
+    slots back (part A refused drops B too) and still publishes the block with its keys; the index stays consistent and nothing hits the
+    missing record. Any other error still propagates (FakeP's ring model raises a plain ValueError: the halo-feature test)
+    """
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_apc as PA
+
+    if part_b:
+        for k, v in (
+            ("PONE_APC_PART_B", "4-5"),
+            ("PONE_APC_ZONE", "2560"),
+            ("DSV41_APC_PAGED_HALO_B", "8"),
+            ("PONE_APC_B_RULE", "tip"),
+        ):
+            monkeypatch.setenv(k, v)
+    m = FakeModel(fk)
+    pa = PA.PoneApc(m, log=m.log)
+    pa.install()
+    p = FakeRefuseP(fk, m, pa.parts)
+    be = PA.ApcBackend(p, pa)
+    pa.build(halo_dst=p.halos, xrow_lat=FakeLat(m))
+    free0 = [(len(r.free_a), len(r.free_b)) for r in pa.idx._rows]
+    ta = _toks(210, 9000)  # (records at the chunk end 5120 and the tip 8704 (tap))
+    p.refuse = {8704}
+    _request(be, m, 0, "a", ta, 0)
+    assert pa.stats["halo_refused"] == 1 and any("skipped (part A)" in x for x in m.log_lines), pa.stats
+    rec_tip, rec_5120 = pa.idx.record_at("a", 8704), pa.idx.record_at("a", 5120)
+    assert rec_tip is not None and rec_tip[0] < 0 and rec_tip[1] < 0, rec_tip  # (published, no record)
+    assert rec_5120 is not None and rec_5120[0] >= 0, rec_5120
+    _abort(be, m, 0)
+    _all_refs_zero(pa)
+    used = [(f0[0] - len(r.free_a), f0[1] - len(r.free_b)) for f0, r in zip(free0, pa.idx._rows)]
+    assert (
+        used[0][0] == 1 and used[0][1] == 0
+    ), used  # (one A record (5120) holds a slot; the refused tip's slots are back)
+    t2 = np.concatenate([ta, _toks(211, 600)])
+    h2, _ = pa.hook.plan_hit("a2", t2, len(t2))
+    assert h2 == 5120, h2  # (the deepest record left)
+    pa.hook.cancel("a2")
+    # (the same prompt shape unrefused: its tip takes an A slot and, with part B, a B slot: the refused tip had reserved both)
+    p.refuse = set()
+    _request(be, m, 0, "c", _toks(212, 9000), 0)
+    _abort(be, m, 0)
+    used = [(f0[0] - len(r.free_a), f0[1] - len(r.free_b)) for f0, r in zip(free0, pa.idx._rows)]
+    assert used[0] == (3, 1 if part_b else 0), used
+    _all_refs_zero(pa)

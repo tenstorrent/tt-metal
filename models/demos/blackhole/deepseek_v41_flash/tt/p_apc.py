@@ -583,7 +583,9 @@ def dense_head():
 
 def branch_record_on():
     """PONE_APC_BRANCH_RECORD=1 (default off): a request whose lookup found resident blocks past its deepest record (depth > the planned hit)
-    leaves a record at that depth (the branch point) as it passes it: a tap there if it is inside a chunk"""
+    leaves a record at that depth (the branch point) as it passes it: at a chunk end, or by a tap inside the request's FINAL chunk (the only
+    eager one on the served path: a traced chunk fills no tap pin); a branch point inside any other chunk is skipped (stat branch_skipped)
+    """
     return os.environ.get("PONE_APC_BRANCH_RECORD", "0") == "1"
 
 
@@ -598,6 +600,12 @@ def _takes_kw(fn, names):
     if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in ps.values()):
         return True
     return all(n in ps for n in names)
+
+
+def halo_refused(ex):
+    """the inner's refusal to hand out a carry it does not keep (wire's pone_wire.HaloRowsRefused, a ValueError): matched by class name
+    along the MRO (no import of the inner here)"""
+    return any(c.__name__ == "HaloRowsRefused" for c in type(ex).__mro__)
 
 
 def contig_rows_on():
@@ -1297,16 +1305,21 @@ class PoneApc(APM.PagedApc):
         b = int(user)
         if not self.committing(b):
             return None
+        tip_tap = None
         if final:
             tip = tip_of(self.plen.get(b, hi))
             if lo < tip < hi and tip - WINDOW >= lo:
-                return tip
-        bt = self.branch.get(
-            b
-        )  # (PONE_APC_BRANCH_RECORD: the branch point when it lies strictly inside this chunk; the tip has priority)
-        if bt is not None and lo < bt < hi and bt - WINDOW >= lo:
-            return bt
-        return None
+                tip_tap = tip
+        # PONE_APC_BRANCH_RECORD: the branch point when it lies strictly inside this chunk. A tap fills P's pin only in an EAGER chunk: the
+        # served path replays the non-final chunks from traces, whose pin keeps its own position, and P's ring then holds only the last 192
+        # rows of the chunk (g4e2_b16_44 [M]: a branch tap at 1536 inside the traced [0, 5120) raised in attention._ring_carry and killed the
+        # engine). So only in the request's final chunk, and the tip has priority; anywhere else: skipped (stat branch_skipped).
+        bt = self.branch.get(b)
+        if bt is not None and lo < bt < hi:
+            if final and tip_tap is None and bt - WINDOW >= lo:
+                return bt
+            self.stats["branch_skipped"] = self.stats.get("branch_skipped", 0) + 1
+        return tip_tap
 
     def halo_want(self, user, s, hi, tip, tapped):
         b = int(user)
@@ -1381,12 +1394,27 @@ class PoneApc(APM.PagedApc):
             assert (
                 src is not None
             ), f"pone APC: a halo record at {s} without P's carry there (chunk [{lo}, {hi}), tap {tapped_at})"
-            for part, slot in (("A", cp.halo_a), ("B", cp.halo_b)):
-                if part in self.hs.store and slot >= 0:
+            wrote = False
+            for part in ("A", "B"):
+                slot = cp.halo_a if part == "A" else cp.halo_b
+                if part not in self.hs.store or slot < 0:
+                    continue
+                try:
                     rows = src(self.hs.layers[part])
-                    self.hs.run(part, "save", 1, {b // int(self.model.U): slot}, rows)
-            self.stats["halo_records"] += 1
-            self.last_halo[b] = s
+                except Exception as ex:  # noqa: BLE001 - only the inner's refusal is caught (re-raised otherwise)
+                    if not halo_refused(ex):
+                        raise
+                    # (wire's HaloRowsRefused: no window holds [s - 128, s); the block publishes with its keys only, never a record of
+                    # rows that do not exist; part A refused drops B too)
+                    self.idx.drop_halo(cp, a=(part == "A"), b=True)
+                    self.stats["halo_refused"] = self.stats.get("halo_refused", 0) + 1
+                    self.log(f"pone APC: halo record of user {b} at {s} skipped (part {part}): {ex}")
+                    break
+                self.hs.run(part, "save", 1, {b // int(self.model.U): slot}, rows)
+                wrote = True
+            if wrote:
+                self.stats["halo_records"] += 1
+                self.last_halo[b] = s
         published = []
         for s, cp in live:
             if self.idx.finish_chunk(cp):
