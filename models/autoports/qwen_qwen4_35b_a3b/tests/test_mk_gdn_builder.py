@@ -28,7 +28,9 @@ from models.autoports.qwen_qwen4_35b_a3b.tt.mk.gdn_stage import GdnMk, GdnStage,
 from models.autoports.qwen_qwen4_35b_a3b.tt.mk.matvec import Matvec, OutL1, XFeed
 
 
-def build(mesh, B, params, layer_seed=0, probe=False, tiny=False, inmode="bf16", gdn_cores=None, rect=False):
+def build(
+    mesh, B, params, layer_seed=0, probe=False, tiny=False, inmode="bf16", gdn_cores=None, rect=False, inactive=()
+):
     torch.manual_seed(layer_seed)
     b = MkBuilder(mesh, batch=B, probe=probe, tiny=tiny)
     tr = b.tr
@@ -58,9 +60,21 @@ def build(mesh, B, params, layer_seed=0, probe=False, tiny=False, inmode="bf16",
     if rect:  # + the reader rectangles' non-reader cores (idle while GDN runs: x feeds land there before / after)
         busy = set(b.readers.cores) | {c for cs in b.roles.values() for c in cs} | {PRODUCER}
         workers += [c for c in b.rect_cores if tuple(c) not in busy]
+    pos_t = None
+    if inactive:  # rows at position -1 keep their state / conv record
+        pos = torch.zeros(1, 32, dtype=torch.int32)
+        pos[0, list(inactive)] = -1
+        pos_t = ttnn.from_torch(
+            pos,
+            dtype=ttnn.int32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=mesh,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
+        )
     st = b.add(GdnMk(gdn, workers, rec_t=rec_t, s_t=s_t, in_buf=in_buf, in_core=PRODUCER, in_key="gdn_in",
                      in_target=o_in.targets[PRODUCER], out_buf=out_buf, out_core=PRODUCER, out_key="gdn_out",
-                     in_perm=perm is not None))  # fmt: skip
+                     in_perm=perm is not None, pos_t=pos_t))  # fmt: skip
     xf2 = b.add(XFeed("o", PRODUCER, 1024, buf=out_buf, in_key="gdn_out", in_target=st.out_target))
     mv_out = b.add(Matvec("out_proj", w_out, xf2))
     prog = b.build()
@@ -96,7 +110,8 @@ def run(args):
         params = [R.chip_slice(layer, c) for c in range(4)]
         for B in args.B:
             prog, T = build(mesh, B, params, probe=args.time, tiny=args.tiny, inmode=args.inmode,
-                            gdn_cores=args.gdn_cores, rect=args.rect)  # fmt: skip
+                            gdn_cores=args.gdn_cores, rect=args.rect, inactive=args.inactive)  # fmt: skip
+            act = [r for r in range(B) if r not in args.inactive]
             inv = torch.argsort(T["perm"]) if T["perm"] is not None else None
             st = T["st"]
             print(f"B={B}: GDN on {st.n} cores, split {st.sp}, tile rows {prog.b.tr}", flush=True)
@@ -109,8 +124,13 @@ def run(args):
                     raw = shard(T["in_buf"], c, B, R.WIDTH)
                     xin = raw[:, inv] if inv is not None else raw
                     o_dev = shard(T["out_buf"], c, B, 1024)
+                    c0, s0 = conv_r[c].clone(), S_r[c].clone()
                     o_ref, conv_r[c], S_r[c], _ = R.gdn_decode_ref(xin, conv_r[c], S_r[c], **params[c])
-                    err, pcc, gain, _ = metrics(o_dev, o_ref)
+                    for r in args.inactive:  # inactive rows: state and conv record unchanged
+                        if r < B:
+                            conv_r[c][r], S_r[c][r] = c0[r], s0[r]
+                    assert torch.isfinite(o_dev).all(), "GDN output not finite"
+                    err, pcc, gain, _ = metrics(o_dev[act], o_ref[act])
                     y = T["mv_out"].result(c, B)
                     _, opcc, _, _ = metrics(y, T["mv_out"].reference(o_dev, c))
                     _, ipcc, _, _ = metrics(raw, T["mv_in"].reference(T["x"], c)[:, : R.WIDTH])
@@ -159,6 +179,7 @@ def main():
     p.add_argument("--layer", type=int, default=0)
     p.add_argument("--time", action="store_true")
     p.add_argument("--tiny", action="store_true", help="tiny tiles (B 1: [1, 32] bf16 in_proj rows)")
+    p.add_argument("--inactive", type=int, nargs="*", default=[], help="rows at position -1 (state must not change)")
     p.add_argument("--gdn-cores", type=int, default=None, help="cap the cores outside the reader rectangles")
     p.add_argument("--rect", action="store_true", help="+ the reader rectangles' non-reader cores")
     p.add_argument("--inmode", default="bf16", choices=["bf16", "fp32", "perm"], help="in_proj output format")

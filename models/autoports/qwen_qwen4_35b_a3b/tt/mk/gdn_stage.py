@@ -288,13 +288,18 @@ class GdnMk(Stage):
     headers = ("stages/gdn.hpp", "stages/gdn_mk.hpp")
 
     def __init__(self, gdn: GdnStage, cores, *, rec_t, s_t, in_buf, in_core, in_key, in_target: int, out_buf, out_core,
-                 out_key, split: int | None = None, role: str = "gdn", in_perm: bool = False):  # fmt: skip
+                 out_key, split: int | None = None, role: str = "gdn", in_perm: bool = False,
+                 pos_t=None):  # fmt: skip
         self.gdn, self.rec_t, self.s_t = gdn, rec_t, s_t
         self.cores_avail = [tuple(int(v) for v in c) for c in cores]
         self.in_buf, self.in_core, self.in_key, self.in_target = in_buf, tuple(in_core), in_key, int(in_target)
         self.out_buf, self.out_core, self.out_key = out_buf, tuple(out_core), out_key
         self.split_req, self.role_name = split, role
         self.in_perm = in_perm
+        # pos_t: int32 [1, 32] row-major positions (QSA's DeviceState 'pos'): rows at -1 keep their state / conv record
+        self.pos_t = pos_t
+        if pos_t is not None and (pos_t.dtype not in (ttnn.int32, ttnn.uint32) or int(pos_t.shape[-1]) != 32):
+            raise ValueError(f"GdnMk: pos_t must be int32 [1, 32] row-major, got {pos_t.dtype} {list(pos_t.shape)}")
         # the input format follows in_buf (bf16 or fp32 tiles); in_perm needs fp32
         self.in_fp32 = in_buf.dtype == ttnn.float32
         if in_perm and not self.in_fp32:
@@ -335,6 +340,7 @@ class GdnMk(Stage):
             SCR=b.cb(k("SCR"), cores, f, 1),
             RECW=b.cb(k("RECW"), cores, f, 4, page_bytes=2304),
         )
+        self.cb["POS"] = b.cb(k("POS"), cores, "u32", 1, page_bytes=128) if self.pos_t is not None else 0
         if sp > 1:
             self.cb["PSUM"] = b.cb(k("PSUM"), cores, f, 1)
             self.cb["PIN"] = b.cb(k("PIN"), cores, f, 2 * (sp - 1), fp32_dest=True)
@@ -355,7 +361,9 @@ class GdnMk(Stage):
                       IN_DRAM=0, OUT_DRAM=0,
                       IN_MODE=1, OUT_MODE=1, IN_TR=b.tr, OUT_TR=b.tr, SPLIT=self.sp, SCALE_BITS=f32_bits(g.scale),
                       EPS_BITS=f32_bits(g.eps), INV_V_BITS=f32_bits(1.0 / D), WAIT_SEM=self.wait_sem,
-                      SIGNAL_SEM=self.sig_sem, CB_TS=0)  # fmt: skip
+                      SIGNAL_SEM=self.sig_sem, CB_TS=0, POS=int(self.pos_t is not None), CB_POS=cb["POS"],
+                      POS_DRAM=int(self.pos_t is not None
+                                   and self.pos_t.memory_config().buffer_type == ttnn.BufferType.DRAM))  # fmt: skip
         ix, iy = b.noc_xy(self.in_core)
         ox, oy = b.noc_xy(self.out_core)
         addrs = [self.in_buf.buffer_address(), self.rec_t.buffer_address(), g.hc.buffer_address(),
@@ -365,7 +373,8 @@ class GdnMk(Stage):
         def rt(chip, core):
             _, h, blk, b0, bstep, nb, peers = by[tuple(core)]
             pn = [v for p in peers for v in b.noc_xy(p)]
-            return [h, blk, b0, bstep, nb] + addrs + [ix, iy, ox, oy, self.in_target, 1] + pn + [ox, oy]
+            pos = [self.pos_t.buffer_address()] if self.pos_t is not None else []
+            return [h, blk, b0, bstep, nb] + addrs + [ix, iy, ox, oy, self.in_target, 1] + pn + [ox, oy] + pos
 
         r = self.role_name
         return [
@@ -375,4 +384,6 @@ class GdnMk(Stage):
         ]
 
     def tensors(self):
-        return [self.rec_t, self.s_t, self.gdn.hc, self.in_buf, self.out_buf]
+        return [self.rec_t, self.s_t, self.gdn.hc, self.in_buf, self.out_buf] + (
+            [self.pos_t] if self.pos_t is not None else []
+        )
