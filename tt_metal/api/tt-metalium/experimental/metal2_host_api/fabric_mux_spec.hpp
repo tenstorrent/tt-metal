@@ -101,12 +101,10 @@ struct FabricMuxSpec {
 
     // The link of the mux server's fabric connection. A link is the index of a routing plane:
     // an independent instance of the fabric network.
-    // Required: it has no default.
     uint32_t link;
 
     // The number of packets that the mux server can hold for each mux client. Must be at least 1.
     // A mux client waits when the mux server holds this many of its packets.
-    // Required: it has no default.
     uint8_t num_buffers_per_client;
 
     // ---- Version-specific configs ----
@@ -114,7 +112,7 @@ struct FabricMuxSpec {
     // A V1 fabric mux.
     //   - It has at most 64 mux clients.
     //   - A mux client uses the mux through a WorkerToFabricMuxSender
-    //     (N is the packet slot count of the binding token):
+    //     (N is token.num_buffers_per_client()):
     //       auto mux =
     //           tt::tt_fabric::build_connection_to_program_local_fabric_mux<N>(fabric_mux::v1::<accessor_name>);
     //       tt::tt_fabric::fabric_client_connect(mux);
@@ -145,7 +143,7 @@ struct FabricMuxSpec {
     // A V2 fabric mux.
     //   - It has at most 64 mux clients.
     //   - A mux client uses the mux through a FabricMuxV2Sender
-    //     (N is the packet slot count of the binding token):
+    //     (N is token.num_buffers_per_client()):
     //       auto mux =
     //           tt::tt_fabric::FabricMuxV2Sender<false, N>::build_from_binding(fabric_mux::v2::<accessor_name>);
     //       mux.open();

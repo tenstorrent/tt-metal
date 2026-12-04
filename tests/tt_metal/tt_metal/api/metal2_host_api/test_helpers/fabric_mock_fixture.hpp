@@ -268,7 +268,7 @@ inline experimental::FabricMuxSpecV1Config MakeFabricMuxV1ConfigForTest() {
         .termination_master = {.kernel = KernelSpecName{"client"}, .node = NodeCoord{1, 0}}};
 }
 
-// A fabric mux spec "mux" on node {0, 0} toward `target` over link 0, with one buffer per channel and the
+// A fabric mux spec "mux" on node {0, 0} toward `target` over link 0, with one buffer per client and the
 // version-specific config `config`.
 inline experimental::FabricMuxSpec MakeFabricMuxForTest(
     experimental::FabricTarget target, FabricMuxVersionSpecificConfigForTest config = MakeFabricMuxV1ConfigForTest()) {

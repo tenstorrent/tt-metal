@@ -52,11 +52,11 @@ constexpr uint32_t kReportNotWritten = 0xFFFFFFFF;
 const CoreCoord kMuxNode{0, 0};
 const CoreRange kClientNodes{CoreCoord{1, 0}, CoreCoord{3, 0}};
 constexpr uint32_t kNumClients = 3;
-constexpr uint8_t kBuffersPerChannel = 2;
+constexpr uint8_t kBuffersPerClient = 2;
 const CoreCoord kReceiverNode{0, 0};
 
 // Connects to the V1 mux of the binding token fabric_mux::v1::to_receiver, up()s the receiver's GlobalSemaphore
-// `increments` times through it, and then ends its use of the mux.
+// `increments` times through it, and then ends its mux client.
 constexpr const char* kV1ClientSource = R"(
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
@@ -273,7 +273,7 @@ TEST_F(Fabric1DFixture, Metal2V1MuxCarriesEveryClientToNeighbour) {
         .node = kMuxNode,
         .target = pair->direction,
         .link = 0,
-        .num_buffers_per_client = kBuffersPerChannel,
+        .num_buffers_per_client = kBuffersPerClient,
         .version_specific_config = FabricMuxSpecV1Config{
             .termination_master = {
                 .kernel = tt::tt_metal::KernelSpecName{"client"}, .node = kClientNodes.start_coord}}};
@@ -296,7 +296,7 @@ TEST_F(Fabric1DFixture, Metal2V1MuxWithTerminationMasterOnLastClientCarriesEvery
         .node = kMuxNode,
         .target = pair->direction,
         .link = 0,
-        .num_buffers_per_client = kBuffersPerChannel,
+        .num_buffers_per_client = kBuffersPerClient,
         .version_specific_config = FabricMuxSpecV1Config{
             .termination_master = {.kernel = tt::tt_metal::KernelSpecName{"client"}, .node = kClientNodes.end_coord}}};
     MeshWorkload clients(*pair->src_device, MakeClientsSpecForTest(kV1ClientSource, mux));
@@ -318,7 +318,7 @@ TEST_F(Fabric1DFixture, Metal2V2MuxCarriesEveryClientToNeighbour) {
         .node = kMuxNode,
         .target = pair->direction,
         .link = 0,
-        .num_buffers_per_client = kBuffersPerChannel,
+        .num_buffers_per_client = kBuffersPerClient,
         .version_specific_config = FabricMuxSpecV2Config{}};
     MeshWorkload clients(*pair->src_device, MakeClientsSpecForTest(kV2ClientSource, mux));
     clients.get_programs().begin()->second.set_program_run_args(MakeClientsRunArgsForTest(*pair, sem));

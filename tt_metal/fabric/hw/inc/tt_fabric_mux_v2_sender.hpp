@@ -61,8 +61,7 @@ public:
 
     FabricMuxV2Sender() = default;
 
-    // Builds the sender of a Metal 2.0 fabric mux binding to a V2 mux (KernelAdvancedOptions::FabricMuxBinding), from
-    // the client args that start at the first word of the token.
+    // Builds the sender of a Metal 2.0 fabric mux binding to a V2 mux (KernelAdvancedOptions::FabricMuxBinding).
     static FabricMuxV2Sender build_from_binding(FabricMuxV2BindingToken token) {
         std::size_t arg_idx = token.rta_word();
         return build_from_args(arg_idx);
