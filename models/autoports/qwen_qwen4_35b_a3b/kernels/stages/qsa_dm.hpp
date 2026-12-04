@@ -127,7 +127,7 @@ FORCE_INLINE volatile tt_l1_ptr uint32_t* w32(uint32_t addr) {
 struct Ctx {
     DmArgs a;
     Plan* pl;
-    uint32_t scr, zero, kvb, kc_wr = 0, nbar = 0, nsig = 0, R_own = 0;
+    uint32_t scr, zero, kvb, kc_wr = 0, nbar = 0, nsig = 0, R_own = 0, npre = 0;
     Acc x, kv, kc, tail, bt, posa, rope, cst, out;
 
     void init(const DmArgs& args) {
@@ -185,7 +185,7 @@ struct Ctx {
 
 // debug timestamps (risc 0 = BRISC, 1 = NCRISC); compiled in only with QSA_DEBUG_TS (kernel text budget)
 #if defined(QSA_DEBUG_TS)
-FORCE_INLINE void ts_mark(const Ctx& x, uint32_t risc, uint32_t i) {
+__attribute__((noinline)) void ts_mark(const Ctx& x, uint32_t risc, uint32_t i) {
     if (x.a.ts_addr != 0) {
         w32(x.scr + SCR_TS)[32 * risc + i] = static_cast<uint32_t>(get_timestamp());
     }
@@ -267,34 +267,72 @@ FORCE_INLINE void global_barrier(const Ctx& x, uint32_t k) {
     }
 }
 
-// score phase: this core's compressed-key tile rows, one segment per user
-FORCE_INLINE void br_score(Ctx& x) {
+// score phase, before barrier 1: the page-table entries of this core's compressed-key tile rows, and the first tile
+// rows themselves (as many as CB_KC holds; not the row a completing group is being written into: it stops there)
+FORCE_INLINE void br_prefetch(Ctx& x) {
     const Plan& p = *x.pl;
     const uint32_t lo = p.tr_lo(x.a.me), hi = p.tr_lo(x.a.me + 1);
-    uint32_t t = lo, trl = 0;  // trl: core-local tile-row index; x.kc_wr: CB_KC write offset (pages)
+    volatile tt_l1_ptr uint32_t* bts = w32(x.scr + SCR_BTS);
+    uint32_t t = lo, trl = 0;
     while (t < hi) {
         const uint32_t u = p.user_of_tr(t);
         const UserPlan& up = p.u[u];
         const uint32_t t0 = t - up.tr0;
         const uint32_t t1 = (hi < up.tr0 + up.ntr ? hi : up.tr0 + up.ntr) - up.tr0;
-        const uint32_t n = t1 - t0;
+        const uint32_t b0 = (t0 * 4) & ~63u, b1 = (t1 * 4 + 63) & ~63u;
+        noc_async_read(x.bt.get_noc_addr(u, b0), x.scr + SCR_BTT, b1 - b0);
+        noc_async_read_barrier();
+        invalidate_l1_cache();
+        volatile tt_l1_ptr uint32_t* btt = w32(x.scr + SCR_BTT + (t0 * 4 - b0));
+        for (uint32_t i = 0; i < t1 - t0; ++i) {
+            bts[trl + i] = btt[i];
+        }
+        trl += t1 - t0;
+        t += t1 - t0;
+    }
+    // prefetch tile rows [0, npre) (core-local order)
+    uint32_t n = 0;
+    for (t = lo; t < hi && n < KC_PAGES / 4; ++t, ++n) {
+        const uint32_t u = p.user_of_tr(t);
+        const UserPlan& up = p.u[u];
+        if ((up.n - 1) % 4 == 3 && t == up.tr0 + up.ntr - 1) {
+            break;
+        }
+    }
+    x.npre = n;
+    if (n > 0) {
+        cb_reserve_back(CB_KC, 4 * n);
+        const uint32_t w = get_write_ptr(CB_KC);
+        for (uint32_t j = 0; j < n; ++j) {
+            const uint32_t R = bts[j];
+            for (uint32_t d = 0; d < 4; ++d) {
+                noc_async_read(x.kc.get_noc_addr(R * 4 + d), w + (4 * j + d) * T16, T16);
+            }
+        }
+        noc_async_read_barrier();
+        cb_push_back(CB_KC, 4 * n);
+        x.kc_wr = (x.kc_wr + 4 * n) % KC_PAGES;
+    }
+}
+
+// score phase: this core's compressed-key tile rows, one segment (OP_SCORE) per user
+FORCE_INLINE void br_score(Ctx& x) {
+    const Plan& p = *x.pl;
+    const uint32_t lo = p.tr_lo(x.a.me), hi = p.tr_lo(x.a.me + 1);
+    volatile tt_l1_ptr uint32_t* bts = w32(x.scr + SCR_BTS);
+    uint32_t t = lo, trl = 0;  // trl: core-local tile-row index; x.kc_wr: CB_KC write offset (pages)
+    while (t < hi) {
+        const uint32_t u = p.user_of_tr(t);
+        const UserPlan& up = p.u[u];
+        const uint32_t n = (hi < up.tr0 + up.ntr ? hi : up.tr0 + up.ntr) - t;
         push_cmd(OP_SCORE, n);
         // the user's indexer q from its owner
         cb_reserve_back(CB_QIS, 4);
         noc_async_read(x.core(u, cb_base(CB_QI)), get_write_ptr(CB_QIS), 4 * T32);
-        // page-table entries bt[u][t0, t1) (one block = one tile row)
-        const uint32_t b0 = (t0 * 4) & ~63u, b1 = (t1 * 4 + 63) & ~63u;
-        noc_async_read(x.bt.get_noc_addr(u, b0), x.scr + SCR_BTT, b1 - b0);
         noc_async_read_barrier();
         cb_push_back(CB_QIS, 4);
-        invalidate_l1_cache();
-        volatile tt_l1_ptr uint32_t* btt = w32(x.scr + SCR_BTT + (t0 * 4 - b0));
-        volatile tt_l1_ptr uint32_t* bts = w32(x.scr + SCR_BTS);
-        for (uint32_t i = 0; i < n; ++i) {
-            bts[trl + i] = btt[i];
-        }
-        // compressed-key tiles, up to 4 tile rows per read barrier, never straddling the ring end
-        uint32_t i = 0;
+        // the remaining compressed-key tiles, up to 4 tile rows per read barrier, never straddling the ring end
+        uint32_t i = trl < x.npre ? (x.npre - trl < n ? x.npre - trl : n) : 0;
         while (i < n) {
             uint32_t nb = n - i;
             if (nb > 4) {
@@ -479,6 +517,9 @@ FORCE_INLINE void qsa_brisc(const DmArgs& args) {
             if (!p.any_sparse) {
                 push_cmd(OP_PREST, 0);
             }
+        }
+        if (p.any_sparse) {
+            br_prefetch(x);
         }
         ts_mark(x, 0, 1);
         sem_wait_ge(SEM_NC, ++nnc);
@@ -781,78 +822,50 @@ FORCE_INLINE void nc_score(Ctx& x) {
         trl += s.n;
         t += s.n;
     }
-    // round 1 result -> definite selections / candidates; round-2 histogram (bits 20..11)
-    for (uint32_t i = 0; i < nseg; ++i) {
-        Seg& s = seg[i];
-        uint32_t b, krem;
-        wait_msg(x, s.u, 0, b, krem);
-        uint32_t nt = 0;
-        for (uint32_t j = 0; j < s.nkeys; ++j) {
-            const uint32_t k = keys[s.koff + j];
-            const uint32_t d = k >> 21;
-            if (d > b) {
-                seli[s.koff + s.nsel++] = j;
-            } else if (d == b) {
-                cand[s.koff + s.ncand++] = j;
-                const uint32_t d2 = (k >> 11) & 1023;
-                if (h[d2]++ == 0) {
-                    tl[nt++] = d2;
+    // rounds r = 1, 2: the digit of round r - 1 -> definite selections / candidates, round-(r + 1) histogram;
+    // r = 3: keys above the threshold selected, ties kept; report (selected, ties) to the owner
+    for (uint32_t r = 1; r <= 3; ++r) {
+        const uint32_t sh0 = r == 1 ? 21 : (r == 2 ? 11 : 0), m0 = r == 3 ? 2047 : 1023;
+        const uint32_t sh1 = r == 1 ? 11 : 0, m1 = r == 1 ? 1023 : 2047;
+        for (uint32_t i = 0; i < nseg; ++i) {
+            Seg& s = seg[i];
+            uint32_t b, krem;
+            wait_msg(x, s.u, r - 1, b, krem);
+            uint32_t nt = 0, nc = 0;
+            const uint32_t n = r == 1 ? s.nkeys : s.ncand;
+            for (uint32_t j = 0; j < n; ++j) {
+                const uint32_t idx = r == 1 ? j : cand[s.koff + j];
+                const uint32_t k = keys[s.koff + idx];
+                const uint32_t d = (k >> sh0) & m0;
+                if (d > b) {
+                    seli[s.koff + s.nsel++] = idx;
+                } else if (d == b) {
+                    cand[s.koff + nc++] = idx;
+                    if (r < 3) {
+                        const uint32_t d2 = (k >> sh1) & m1;
+                        if (h[d2]++ == 0) {
+                            tl[nt++] = d2;
+                        }
+                        hc[d2 >> 5]++;
+                    }
                 }
-                hc[d2 >> 5]++;
+            }
+            s.ncand = nc;
+            if (r < 3) {
+                send_hist(x, s.u, r == 1 ? H2F : H3F, r == 1 ? H2C : H3C, nt);
+            } else {
+                uint32_t first, ncon;
+                p.contributors(s.u, first, ncon);
+                volatile tt_l1_ptr uint32_t* rep = w32(x.scr + SCR_MISC);
+                rep[0] = s.nsel;
+                rep[1] = s.ncand;
+                rep[2] = 0;
+                rep[3] = 0;
+                noc_async_write(x.scr + SCR_MISC, x.core(s.u, x.kvb + KV_OWN + 4 * (HREP + 4 * (x.a.me - first))), 16);
+                noc_async_write_barrier();
+                noc_semaphore_inc(x.core(s.u, get_semaphore(SEM_OWN)), 1);
             }
         }
-        send_hist(x, s.u, H2F, H2C, nt);
-    }
-    // round 2 -> round-3 histogram (bits 10..0)
-    for (uint32_t i = 0; i < nseg; ++i) {
-        Seg& s = seg[i];
-        uint32_t b, krem;
-        wait_msg(x, s.u, 1, b, krem);
-        uint32_t nt = 0, nc = 0;
-        for (uint32_t j = 0; j < s.ncand; ++j) {
-            const uint32_t idx = cand[s.koff + j];
-            const uint32_t k = keys[s.koff + idx];
-            const uint32_t d = (k >> 11) & 1023;
-            if (d > b) {
-                seli[s.koff + s.nsel++] = idx;
-            } else if (d == b) {
-                cand[s.koff + nc++] = idx;
-                const uint32_t d3 = k & 2047;
-                if (h[d3]++ == 0) {
-                    tl[nt++] = d3;
-                }
-                hc[d3 >> 5]++;
-            }
-        }
-        s.ncand = nc;
-        send_hist(x, s.u, H3F, H3C, nt);
-    }
-    // round 3 -> keys above the threshold selected, ties kept; report (selected, ties) to the owner
-    for (uint32_t i = 0; i < nseg; ++i) {
-        Seg& s = seg[i];
-        uint32_t b, krem;
-        wait_msg(x, s.u, 2, b, krem);
-        uint32_t nc = 0;
-        for (uint32_t j = 0; j < s.ncand; ++j) {
-            const uint32_t idx = cand[s.koff + j];
-            const uint32_t d = keys[s.koff + idx] & 2047;
-            if (d > b) {
-                seli[s.koff + s.nsel++] = idx;
-            } else if (d == b) {
-                cand[s.koff + nc++] = idx;
-            }
-        }
-        s.ncand = nc;
-        uint32_t first, ncon;
-        p.contributors(s.u, first, ncon);
-        volatile tt_l1_ptr uint32_t* rep = w32(x.scr + SCR_MISC);
-        rep[0] = s.nsel;
-        rep[1] = s.ncand;
-        rep[2] = 0;
-        rep[3] = 0;
-        noc_async_write(x.scr + SCR_MISC, x.core(s.u, x.kvb + KV_OWN + 4 * (HREP + 4 * (x.a.me - first))), 16);
-        noc_async_write_barrier();
-        noc_semaphore_inc(x.core(s.u, get_semaphore(SEM_OWN)), 1);
     }
     // tie quotas -> the final page ids into the owner's selection
     for (uint32_t i = 0; i < nseg; ++i) {
