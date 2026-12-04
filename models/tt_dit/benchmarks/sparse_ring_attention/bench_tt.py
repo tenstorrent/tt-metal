@@ -11,9 +11,13 @@ Backends (SGLang names):
   video_sparse_attn  VSAPrepass on device (block top-k mask + coarse branch) + sparse_ring_sdpa kept-only, on the
                      sequence in VSA's balanced 4x4x4 tile layout.
   cube_sparse_attn   the same block top-k routing without the coarse branch (top-k ratio of the video cubes).
+  dba                BlockCellPrepass on device in its Dual-Band Attention mode (arXiv 2612.01823: folded 16-token
+                     cells, 128-token blocks, top-p) + sparse_ring_sdpa kept-only, on the packed order.
+  subblock           the same pre-pass in SGLang's SubBlock mode (16-token means, 64-token blocks, top-k).
 
-Inputs: --inputs FILE|DIR ... (safetensors with q / k / v [B, T, H, D] bf16, see README.md) or --synthetic
---seconds 5|10|15 (seeded randn at the MiniMax-H3 768p t2va shapes; --save-inputs writes them in the same format).
+Inputs: --inputs FILE|DIR ... (safetensors with q / k / v [B, T, H, D] bf16, see README.md), --synthetic
+--seconds 5|10|15 (seeded randn at the MiniMax-H3 768p t2va shapes) or --structured --seconds 5|10|15 --gain G (the
+same shapes with runs of tokens that share a direction); --save-inputs writes either in the same format.
 Each (input, backend) appends one JSONL record (README.md, "Result schema") to --output. The sparse backends' time
 is scoring + attention, both on device, in one trace; each part is in `extra`.
 
@@ -43,6 +47,14 @@ ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), *[".."] * 4))
 sys.path.insert(0, ROOT)
 
 import ttnn  # noqa: E402
+from models.tt_dit.layers.block_cell_prepass import (  # noqa: E402
+    SCORING,
+    BlockCellPrepass,
+    PrepassRequest,
+    real_blocks,
+    top_k_blocks,
+)
+from models.tt_dit.layers.block_select import TOP_K, TOP_P  # noqa: E402
 from models.tt_dit.models.transformers.minimax_h3.sol_prepass import SolGeometry, SolPrepass  # noqa: E402
 from models.tt_dit.models.transformers.minimax_h3.vsa_prepass import VSAPrepass, vsa_routing_request  # noqa: E402
 from models.tt_dit.parallel.manager import CCLManager  # noqa: E402
@@ -86,8 +98,9 @@ from tests.nightly.blackhole.sdpa.test_sparse_ring_sdpa import (  # noqa: E402
 )
 from tests.nightly.blackhole.sdpa.test_sparse_ring_sdpa_perf import DENSE_CHUNKS, TRACE_REGION_SIZE  # noqa: E402
 
-BACKENDS = ("fa", "sol_attn", "video_sparse_attn", "cube_sparse_attn")
+BACKENDS = ("fa", "sol_attn", "video_sparse_attn", "cube_sparse_attn", "dba", "subblock")
 TOPK_BACKENDS = ("video_sparse_attn", "cube_sparse_attn")  # VSAPrepass routing on VSA's tile layout
+CELL_BACKENDS = ("dba", "subblock")  # BlockCellPrepass (its scoring modes) on the packed order
 WORKING_ROWS = {5: 4736, 10: 9184, 15: 13664}  # rows per device on SP=8: 37,888 / 73,472 / 109,312 padded tokens
 TEXT_TOKENS = 39  # prompt tokens of the H3 perf tests (CALIBRATED_FOX_PROMPT_NUM_TOKENS)
 DEFAULTS = {
@@ -113,9 +126,19 @@ DEFAULTS = {
         "shuffle": True,
         "rung": "ladder",
     },
+    # select: the selection rule, with its parameter from SELECT_DEFAULTS. row_multiple: the rows per device are
+    # padded up to a multiple of it (dba: 128, so that every shard is whole 128-token blocks, the paper's blocks).
+    "dba": {"select": TOP_P, "row_multiple": 128, "k_chunk": 256},
+    "subblock": {"select": TOP_K, "k_chunk": 256},
 }
+SELECT_DEFAULTS = {TOP_P: {"tau": 0.9}, TOP_K: {"keep_ratio": 0.1}}
 PIPELINE_KEYS = ("dense_steps", "dense_layers", "dense_backend")  # applied by the pipeline, not per call
-FA_KEYS = ("rung",)  # the only config keys fa takes: "ladder" / "min" runs it at the VSA / cube padded geometry
+# The only config keys fa takes. rung: "ladder" / "min" runs it at the VSA / cube padded geometry. row_multiple: the
+# rows per device padded up to a multiple of it, as dba runs.
+FA_KEYS = ("rung", "row_multiple")
+# The structured generator: runs of this many tokens share one of this many directions.
+STRUCTURED_RUN = 128
+STRUCTURED_TOPICS = 8
 
 
 # ----------------------------------------------------------------------------- inputs
@@ -164,6 +187,37 @@ def synthetic_inputs(seconds, seed):
         "text_len": str(segments["text"]),
         "dense_tokens": str(T - segments["video"]),
         "source": f"synthetic seed {seed}",
+        "generator": "randn",
+    }
+    return qkv, meta
+
+
+def structured_inputs(seconds, seed, gain):
+    """synthetic_inputs' shapes and metadata with structure in Q and K: runs of STRUCTURED_RUN consecutive tokens share
+    one of STRUCTURED_TOPICS seeded directions (the direction, plus 0.7 of per-token and 0.3 of per-head noise, all
+    times `gain`), so a query attends the tokens of its direction and the kept fraction of a content-based selection
+    follows `gain`. V is randn."""
+    segments, grid = h3_t2va_shape(seconds)
+    T = sum(segments.values())
+    H = HEADS_PER_DEVICE * MESH_CONFIG.tp_size
+    g = torch.Generator().manual_seed(seed)
+    topics = torch.randn(STRUCTURED_TOPICS, D, generator=g)
+    run = torch.randint(0, STRUCTURED_TOPICS, (T // STRUCTURED_RUN + 1,), generator=g)
+    shared = topics[run.repeat_interleave(STRUCTURED_RUN)[:T]]
+    qkv = {}
+    for n in "qk":
+        x = shared + 0.7 * torch.randn(T, D, generator=g)
+        qkv[n] = (gain * (x[:, None, :] + 0.3 * torch.randn(T, H, D, generator=g))).unsqueeze(0).bfloat16()
+    qkv["v"] = torch.randn(1, T, H, D, generator=g).bfloat16()
+    meta = {
+        "seconds": str(seconds),
+        "segments": json.dumps(segments),
+        "video_grid": json.dumps(list(grid)),
+        "text_len": str(segments["text"]),
+        "dense_tokens": str(T - segments["video"]),
+        "source": f"structured seed {seed} gain {gain}",
+        "generator": "structured",
+        "gain": str(gain),
     }
     return qkv, meta
 
@@ -220,6 +274,18 @@ def to_device_layout(qkv, batch_index, rows):
         x = torch.nn.functional.pad(x, (0, 0, 0, S * rows - x.shape[1]))
         out.append(x.unsqueeze(0).contiguous())
     return out
+
+
+def repad(x, logical_n, rows):
+    """to_device_layout's [1, H, N, D] with its zero padding cut or extended to S * rows tokens."""
+    total = MESH_CONFIG.sp_size * rows
+    return torch.nn.functional.pad(x[:, :, :logical_n], (0, 0, 0, total - logical_n)).contiguous()
+
+
+def padded_rows(rows, cfg):
+    """`rows` padded up to the config's row_multiple, if it has one."""
+    multiple = int(cfg.get("row_multiple") or 1)
+    return -(-rows // multiple) * multiple
 
 
 def rows_for(T):
@@ -374,6 +440,7 @@ class Bench:
         self.shards = [int(s) for s in args.ref_shards.split(",")]
         self.kv_dtype = ttnn.bfloat8_b if args.kv_dtype == "bf8" else ttnn.bfloat16
         self._topk_prepasses = {}
+        self._cell_prepasses = {}
 
     def composer(self, sp_dim, tp_dim):
         dims = [None, None]
@@ -400,10 +467,15 @@ class Bench:
         """One backend on one input: eager call for accuracy, then traced timing. Returns (times, fields, extra)."""
         if backend in TOPK_BACKENDS:
             return self._topk(backend, cfg, q, k, v, logical_n, meta, exact)
+        if backend in CELL_BACKENDS:
+            return self._cell(backend, cfg, q, k, v, logical_n, exact)
         if backend == "fa" and cfg.get("rung"):
             return self._fa_at_rung(cfg, q, k, v, logical_n, meta)
         rt, S = self.rt, self.S
         rows = q.shape[2] // S
+        if backend == "fa" and padded_rows(rows, cfg) != rows:
+            rows = padded_rows(rows, cfg)
+            q, k, v = (repad(x, logical_n, rows) for x in (q, k, v))
         sparse = backend != "fa"
         k_chunk = int(cfg.get("k_chunk", 256))
         geo = Geometry(rows, logical_n, k_chunk, dense_chunks=DENSE_CHUNKS.get(rows, (256, 512)))
@@ -697,6 +769,111 @@ class Bench:
         extra["max_abs_diff_traced_vs_eager"] = float((traced_heads - eager_heads).abs().max())
         return times, fields, extra
 
+    def _cell_prepass(self, backend, rows, rule, k_max):
+        """One BlockCellPrepass per (mode, rows, rule, sort width), kept for the run: its buffers have no release
+        call."""
+        key = (backend, rows, rule, k_max)
+        if key not in self._cell_prepasses:
+            self._cell_prepasses[key] = BlockCellPrepass(
+                mesh_device=self.mesh,
+                ccl_manager=self.ccl,
+                sp_axis=self.rt.sp_axis,
+                num_heads=HEADS_PER_DEVICE,
+                head_dim=D,
+                rows=rows,
+                mode=backend,
+                select=rule,
+                k_max=k_max,
+            )
+        return self._cell_prepasses[key]
+
+    def _cell(self, backend, cfg, q, k, v, logical_n, exact):
+        """dba / subblock: the sequence in the packed order (shard s = tokens [s * rows, (s + 1) * rows)),
+        BlockCellPrepass on device (cell reduce, reduced-K all-gather, block weights, top-p or top-k), the sparse op
+        kept-only with block_counts. No block is always kept and no query row is dense: every block is scored."""
+        rt, S = self.rt, self.S
+        rule = cfg["select"]
+        assert rule in SELECT_DEFAULTS, f"select must be one of {sorted(SELECT_DEFAULTS)}"
+        unused = [key for r, keys in SELECT_DEFAULTS.items() if r != rule for key in keys if key in cfg]
+        assert not unused, f"{unused} do not apply to select={rule}"
+        block = SCORING[backend][1]
+        k_chunk = int(cfg.get("k_chunk", 256))
+        rows = padded_rows(q.shape[2] // S, cfg)
+        if backend == "dba":
+            assert rows % block == 0, f"dba needs whole 128-token blocks per device: {rows} rows (row_multiple)"
+        if rows != q.shape[2] // S:
+            q, k, v = (repad(x, logical_n, rows) for x in (q, k, v))
+        # logical_n = the padded length, as the model passes it to the kept-only op; block_counts mask the pad rows.
+        geo = Geometry(rows, S * rows, k_chunk)
+        case = Case(rt, geo, dtype=self.kv_dtype, lofi=self.args.lofi)
+        tq, tk, tv = (case._upload(x, case.seq_dims, dtype=ttnn.bfloat16) for x in (q, k, v))
+        tk_op, tv_op = tk, tv
+        if case.dtype != ttnn.bfloat16:  # the cell reduce reads bf16 only: the op gets its own K / V copies
+            tk_op, tv_op = (case._upload(x, case.seq_dims, dtype=case.dtype) for x in (k, v))
+        device_inputs = [tq, tk, tv] + ([tk_op, tv_op] if tk_op is not tk else [])
+        tokens = tuple(min(max(logical_n - s * rows, 0), rows) for s in range(S))
+        key = next(iter(SELECT_DEFAULTS[rule]))
+        parameter = float(cfg[key])
+        topk = top_k_blocks(parameter, real_blocks(tokens, block)) if rule == TOP_K else None
+        pre = self._cell_prepass(backend, rows, rule, topk)
+        pre.update(PrepassRequest(tokens, **{key: parameter}))
+        counts = (torch.tensor(tokens)[:, None] - BLOCK * torch.arange(geo.nb_pad())).clamp(0, BLOCK).reshape(-1)
+        fields = {}
+        extra = {
+            "rows_per_device": rows,
+            "k_chunk": k_chunk,
+            "scored_block_tokens": block,
+            "select": rule,
+            "topk": topk,
+            "scoring_inputs": "bf16" if case.dtype == ttnn.bfloat16 else "bf16 (the cell reduce reads bf16 only)",
+        }
+
+        def score(hold):
+            r = pre(tq, tk)
+            hold.append(r["block_mask"])
+            return r
+
+        def full(hold):
+            r = score(hold)
+            return self._sparse_call(case, tq, tk_op, tv_op, r["block_mask"], None, None, r["block_counts"])
+
+        try:
+            hold = []
+            r = score(hold)
+            eager = self._sparse_call(case, tq, tk_op, tv_op, r["block_mask"], None, None, r["block_counts"])
+            ttnn.synchronize_device(self.mesh)
+            mask = ttnn.to_torch(r["block_mask"], mesh_composer=self.composer(0, 1)).to(torch.int64)
+            eager_heads = self.output_heads(eager)
+            ttnn.deallocate(eager)
+            fields["kept_fraction"] = _density(mask, geo, S, counts)
+            rq, rk, rv = self._ref_inputs(case, q, k, v)
+            zeros = torch.zeros(1, rq.shape[1], S * geo.nb_pad(), D)  # no pooled entries in kept-only mode
+            ref = sparse_reference(
+                rq, rk, rv, mask, zeros, zeros, geo, S, case.scale, pooled=False, counts=counts,
+                heads=self.heads, shards=self.shards,
+            )  # fmt: skip
+            del rq, rk, rv, mask
+            fields.update(self.accuracy(eager_heads, exact, logical_n, ref[:, self.heads, :logical_n]))
+            del ref
+
+            times, traced_heads = traced(self.mesh, full, self.args.reps, self.args.warmup, self.output_heads)
+            score_times, _ = traced(self.mesh, lambda h: score(h)["block_mask"], self.args.reps, self.args.warmup)
+            attn_times, _ = traced(
+                self.mesh,
+                lambda h: self._sparse_call(case, tq, tk_op, tv_op, r["block_mask"], None, None, r["block_counts"]),
+                self.args.reps,
+                self.args.warmup,
+            )
+            _free(None, hold)
+        finally:
+            for t in device_inputs + [case.buf_k, case.buf_v]:
+                ttnn.deallocate(t)
+        extra["scoring"] = "device (BlockCellPrepass: cell reduce, reduced K all-gather, block weights, selection)"
+        extra["scoring_ms_median"] = quantiles(score_times)[0]
+        extra["attention_only_ms_median"] = quantiles(attn_times)[0]
+        extra["max_abs_diff_traced_vs_eager"] = float((traced_heads - eager_heads).abs().max())
+        return times, fields, extra
+
 
 def _hold_all(out, hold):
     hold += [t for t in out.values() if t is not None]
@@ -732,9 +909,11 @@ def main():
     src = p.add_mutually_exclusive_group(required=True)
     src.add_argument("--inputs", nargs="+", help="safetensors files or directories of them")
     src.add_argument("--synthetic", action="store_true")
+    src.add_argument("--structured", action="store_true", help="seeded inputs with shared directions (--gain)")
     p.add_argument("--seconds", type=int, choices=sorted(WORKING_ROWS), help="synthetic length; recorded for inputs")
     p.add_argument("--seed", type=int, default=0)
-    p.add_argument("--save-inputs", help="write the synthetic inputs to this safetensors path")
+    p.add_argument("--gain", type=float, default=0.72, help="--structured: the scale of Q and K")
+    p.add_argument("--save-inputs", help="write the synthetic or structured inputs to this safetensors path")
     p.add_argument("--attention-backend", default="sol_attn", help=f"comma list of {', '.join(BACKENDS)}")
     p.add_argument("--attention-backend-config", default="", help="JSON or k=v,k=v (applies to the sparse backends)")
     p.add_argument("--lofi", action="store_true", help="LoFi matmuls in the sparse op")
@@ -747,8 +926,8 @@ def main():
     p.add_argument("--ref-shards", default=None, help="SP shards of the accuracy slice (default first and last)")
     p.add_argument("--output", default="results_tt.jsonl")
     args = p.parse_args()
-    if args.synthetic and args.seconds is None:
-        p.error("--synthetic needs --seconds")
+    if (args.synthetic or args.structured) and args.seconds is None:
+        p.error("--synthetic and --structured need --seconds")
     backends = [b.strip() for b in args.attention_backend.split(",") if b.strip()]
     for b in backends:
         if b not in BACKENDS:
@@ -758,12 +937,17 @@ def main():
     args.ref_heads = args.ref_heads or f"0,{H - 1}"
     args.ref_shards = args.ref_shards or f"0,{MESH_CONFIG.sp_size - 1}"
 
-    if args.synthetic:
-        qkv, meta = synthetic_inputs(args.seconds, args.seed)
+    if args.synthetic or args.structured:
+        if args.synthetic:
+            qkv, meta = synthetic_inputs(args.seconds, args.seed)
+            name = f"synthetic_{args.seconds}s_seed{args.seed}"
+        else:
+            qkv, meta = structured_inputs(args.seconds, args.seed, args.gain)
+            name = f"structured_{args.seconds}s_seed{args.seed}_gain{args.gain}"
         if args.save_inputs:
             save_inputs(args.save_inputs, qkv, meta)
-            logger.info(f"synthetic inputs written to {args.save_inputs}")
-        sources = [(f"synthetic_{args.seconds}s_seed{args.seed}", lambda: (qkv, meta))]
+            logger.info(f"inputs written to {args.save_inputs}")
+        sources = [(name, lambda: (qkv, meta))]
     else:
         sources = [(os.path.basename(f), (lambda f=f: load_inputs(f))) for f in expand_inputs(args.inputs)]
 
@@ -787,6 +971,8 @@ def main():
             for backend in backends:
                 fa_cfg = {key: val for key, val in user_cfg.items() if key in FA_KEYS}
                 cfg = {**DEFAULTS[backend], **(user_cfg if backend != "fa" else fa_cfg)}
+                if backend in CELL_BACKENDS:
+                    cfg = {**SELECT_DEFAULTS.get(cfg["select"], {}), **cfg}
                 times, fields, extra = bench.run(backend, cfg, q, k, v, T, meta, exact)
                 med, p10, p90 = quantiles(times)
                 ignored = [key for key in cfg if key in PIPELINE_KEYS]
@@ -817,6 +1003,8 @@ def main():
                     "commit": commit(),
                     "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
                     "input": name,
+                    "generator": meta.get("generator"),
+                    "gain": float(meta["gain"]) if "gain" in meta else None,
                     "layer": meta.get("layer"),
                     "step": meta.get("step"),
                     "reps": args.reps,

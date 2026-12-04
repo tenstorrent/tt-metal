@@ -7,7 +7,8 @@
   python merge_results.py results_tt.jsonl results_gpu.jsonl [--latest]
 
 Rows are grouped by input (or sequence length); speedup is against the `fa` row of the same platform, device, input
-and rows per device (`extra.rows_per_device`, e.g. fa run at the VSA rung), else the `fa` row at the default length.
+and rows per device (`extra.rows_per_device`, e.g. fa run at the VSA rung or at dba's rows), else the `fa` row at the
+default length.
 --latest keeps only the newest record per (platform, device, backend, config, dtype, input).
 """
 
@@ -91,7 +92,7 @@ def main():
         recs = list(newest.values())
     fa = [r for r in recs if r["backend"] == "fa"]
     dense = {(r["platform"], r["device"], group_key(r), _rows(r)): r["ms_median"] for r in fa}
-    plain = [r for r in fa if "rung" not in (r["config"] or {})]
+    plain = [r for r in fa if not {"rung", "row_multiple"} & set(r["config"] or {})]
     default = {(r["platform"], r["device"], group_key(r)): r["ms_median"] for r in plain}
     groups = {}
     for r in recs:

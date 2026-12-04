@@ -21,7 +21,9 @@ sequence of MiniMax-H3 with a 39-token prompt:
 
 56 heads (14 per device, TP=4), head dim 128. The sequence is sharded over the 8 devices of the ring axis, heads over
 the 4 devices of the other axis. `fa` and `sol_attn` run on the packed order padded to the working point; the padding
-is masked (`logical_n`), so it is not attended. `video_sparse_attn` and `cube_sparse_attn` run on VSA's tile layout
+is masked (`logical_n`), so it is not attended. `subblock` and `dba` run on the same packed order, with the padding
+masked by per-block token counts; `dba` pads the rows per device up to a multiple of 128 (4,736 / 9,216 / 13,696),
+so that every device holds whole 128-token blocks. `video_sparse_attn` and `cube_sparse_attn` run on VSA's tile layout
 (`vsa_geometry.py`): every 4 x 4 x 4 video cube and every 64-token prefix chunk is one 64-row block (ragged cubes
 padded), at the bucket-ladder rung the pipeline would pick. The pipeline reorders the sequence into this layout once,
 on the host, at model input, so the reorder is not part of the timed call. The tokens and the accuracy reference are
@@ -63,6 +65,8 @@ record, and shows each record's padded tokens and rows per device.
 | `sol_attn` | Sol pre-pass (`sol_prepass.py`: block means, pooled K / V all-gathers, diag-threshold routing to a 64x64 block mask), then `sparse_ring_sdpa` pooled route: kept blocks exact, every other block one pooled entry (mean K, mean V, weighted by its token count) | pre-pass + op |
 | `video_sparse_attn` | `VSAPrepass` (`vsa_prepass.py` / `block_topk_routing.py`: tile means, one K / V means all-gather, per-head top-k of the video tiles for each video Q tile, coarse branch), then `sparse_ring_sdpa` kept-only (the fine branch) with per-block token counts | pre-pass + op |
 | `cube_sparse_attn` | the same routing without the coarse branch, keeping a `topk_ratio` share of the video cubes | pre-pass + op |
+| `subblock` | `BlockCellPrepass` (`block_cell_prepass.py`) in SGLang's SubBlock mode: means of 16 tokens of Q and K, one all-gather of the K means, per 64-token block pair the sum of `exp(score / sqrt(d))` over its 4 x 4 cell pairs (the order of the log-sum-exp), per-head top-k of all blocks for every query block; then `sparse_ring_sdpa` kept-only with per-block token counts | pre-pass + op |
+| `dba` | the same pre-pass in its Dual-Band Attention mode (arXiv 2612.01823): Q and K folded per 16-token patch, one all-gather of the folded K, patch scores over `2 * 16 * sqrt(d)`, softmax over all key patches, sums per 128-token block pair, per-head top-p; the mask is written on 64-token blocks (2 x 2 per kept block); then `sparse_ring_sdpa` kept-only | pre-pass + op |
 
 `--attention-backend-config` uses SGLang's syntax (JSON or `k=v,k=v`) and applies to the sparse backends:
 
@@ -81,9 +85,17 @@ record, and shows each record's padded tokens and rows per device.
   rows and every shard's work are spread evenly over the ring. false: the tiles fill shard 0, then shard 1, ...
   (the layout before the balancing), for comparison.
 - `rung` (`"ladder"`): the pipeline's 4x8 bucket ladder rung; `"min"`: the fewest whole blocks that hold the tiles.
-- `fa` takes only `rung` from the config (none by default): `"ladder"` / `"min"` runs the dense op on the same tile
-  layout and rung as VSA / cube, with `logical_n` = the rung as they get it, so it does the same padded work. It
-  then attends the pad rows too, so its accuracy fields are null (a timing baseline only).
+- `subblock`: `select` (`top_k`), `keep_ratio` (0.1), `k_chunk` (256), `row_multiple` (none).
+- `dba`: `select` (`top_p`), `tau` (0.9), `k_chunk` (256), `row_multiple` (128).
+- `select` picks the selection rule, for either backend: `top_p` reads `tau` (0.9): per query block, the heaviest key
+  blocks until their weights reach `tau` of the row's total. `top_k` reads `keep_ratio` (0.1): the blocks that reach
+  the k-th largest weight, `k = ceil(keep_ratio * blocks holding a real token)` (64-token blocks for `subblock`,
+  128-token blocks for `dba`). Blocks tied with the threshold are all kept.
+- `row_multiple`: the rows per device are padded up to a multiple of it. `dba` needs 128.
+- `fa` takes only `rung` and `row_multiple` from the config (none by default). `rung`: `"ladder"` / `"min"` runs the
+  dense op on the same tile layout and rung as VSA / cube, with `logical_n` = the rung as they get it, so it does the
+  same padded work. It then attends the pad rows too, so its accuracy fields are null (a timing baseline only).
+  `row_multiple` (e.g. 128) runs it at `dba`'s rows per device, the padding masked as usual.
 - `dense_steps`, `dense_layers`, `dense_backend` are pipeline settings: they choose which calls go to the dense
   backend. They are recorded and listed in `extra.pipeline_keys_not_applied`. To estimate a full generation, weight
   the per-call times by the share of sparse calls.
@@ -96,7 +108,8 @@ Q / K / V and the op gets bf8 copies of K / V uploaded beside them; no cast is t
 Dense rows and columns: VSA and cube make every prefix (text, condition, audio) Q tile a dense row and keep every
 prefix K tile, all through the block mask. Sol's `"sink_tokens": "prefix", "dense_prefix_queries": true` does the
 same through its mask. Sol's normal cases have no dense rows and run on the packed order (no shuffle); Sol does not
-run on the tile layout (its pre-pass has no per-block token counts for ragged tiles).
+run on the tile layout (its pre-pass has no per-block token counts for ragged tiles). `subblock` and `dba` have no
+dense rows and no always-kept blocks: the prefix is scored like every other block.
 
 Differences from the GPU `sol_attn` kernel that may affect accuracy or kept fraction: 64-token blocks within each
 SP shard, so the last block of a shard can be partial (partial blocks are always pooled, never exact); block 0 of
@@ -119,6 +132,19 @@ block; prefix Q blocks keep everything. Dropped blocks are dropped (kept-only so
   each ratio of the list and weight by steps); the k-th-score rounding and tie handling follow this routing (keeps
   `ceil(ratio * n)`, ties kept); condition keyframes count as prefix (dense) here.
 
+### SubBlock and Dual-Band Attention
+
+Both score every block pair of the sequence from 16-token cells and drop the blocks they do not keep (kept-only
+softmax, no pooled entry). Blocks are consecutive tokens of the packed order inside each SP shard: 64 tokens for
+`subblock`, 128 for `dba`, the last real block possibly ragged. The scoring reads bf16 Q and K; with `--kv-dtype bf8`
+the op gets bf8 copies of K / V uploaded beside them.
+
+- `subblock` differs from SGLang's SubBlock router in the selection: `k` is `ceil(keep_ratio * blocks)` (SGLang rounds
+  `k` up to a multiple of 8) and blocks tied with the k-th score are all kept (SGLang keeps exactly `k`, the lower
+  column first). The means and scores are bf16 / fp32 on device, with about 11 significant bits in the cell sums.
+- `dba` follows the paper: patch size 16, block size 128, one global `tau`, no always-kept blocks, a new mask for
+  every call. The paper's five dense warm-up steps are a pipeline setting and not part of a call.
+
 ## Input format
 
 One safetensors file per attention call (`--inputs` takes files and/or directories of `*.safetensors`):
@@ -137,6 +163,13 @@ list, the video token grid (t, h, w), e.g. `[37, 24, 42]`), `dense_tokens`. `vid
 109,101, with their `segments`, `video_grid` and `text_len` = 39), derived from the pipeline's packing helpers.
 `--save-inputs file.safetensors` writes them in this format, so another platform can run on exactly the same
 tensors. Random data routes differently from real activations, so use captured tensors for accuracy numbers.
+
+`--structured --seconds N --seed S --gain G` generates the same shapes and metadata with structure in Q and K: runs
+of 128 consecutive tokens share one of 8 seeded directions (the direction plus 0.7 of per-token and 0.3 of per-head
+noise, all times `G`; V is `randn`). A query then attends mostly the tokens of its direction, so a content-based
+selection keeps about the blocks of that direction instead of nearly all of them (unit `randn` scores are flat: top-p
+at 0.9 keeps about 90 %). A larger `G` sharpens the attention. Every backend takes these inputs; the runs follow the
+packed order, so they do not line up with VSA's 4 x 4 x 4 cubes.
 
 ### Capturing inputs from SGLang
 
@@ -173,9 +206,11 @@ filtered by 56 heads x 128 and at least 4,096 tokens.
 | `commit` | source commit (`+dirty` if modified) |
 | `timestamp` | UTC ISO 8601 |
 
-Optional fields: `input`, `layer`, `step`, `reps`, `extra` (platform-specific details; here for the sparse backends
-`scoring_ms_median` and `attention_only_ms_median`, each part timed alone, and for VSA / cube the layout: `rung`,
-`shuffle`, `video_grid`, `topk`, ...). A GPU record from FA /
+Optional fields: `input`, `generator` (`randn`, `structured`, or the input file's `generator` metadata), `gain` (of
+the structured generator, else null), `layer`, `step`, `reps`, `extra` (platform-specific details; here for the
+sparse backends `scoring_ms_median` and `attention_only_ms_median`, each part timed alone, for VSA / cube the layout:
+`rung`, `shuffle`, `video_grid`, `topk`, ..., and for `subblock` / `dba` `select`, `scored_block_tokens`, `topk`). A
+GPU record from FA /
 `sol_attn` on the same safetensors files, timed with CUDA events over warm calls, fits this schema directly. If
 the GPU reference is the FA bf16 output instead of exact attention, say so in `extra`; FA's own error vs exact is
 at the 1e-3 relative-L2 level.
@@ -217,6 +252,11 @@ python $B/bench_tt.py --inputs /data/h3_qkv --attention-backend sol_attn --lofi 
 # VSA without the shard balancing, for comparison
 python $B/bench_tt.py --inputs /data/h3_qkv --attention-backend video_sparse_attn \
     --attention-backend-config '{"VSA_sparsity": 0.9, "shuffle": false}' --output results_tt.jsonl
+# SubBlock and Dual-Band Attention on structured inputs, with dense at dba's rows per device
+python $B/bench_tt.py --structured --gain 0.72 --seconds 5 --attention-backend fa,subblock,dba \
+    --attention-backend-config '{"row_multiple": 128}' --output results_tt.jsonl
+python $B/bench_tt.py --structured --gain 0.72 --seconds 5 --attention-backend dba \
+    --attention-backend-config '{"select": "top_k", "keep_ratio": 0.1}' --output results_tt.jsonl
 
 python $B/merge_results.py results_tt.jsonl results_gpu.jsonl --latest
 ```
@@ -236,7 +276,7 @@ power limits differ between systems.
 
 ### Full matrix
 
-`run_matrix.sh` runs every case worth comparing, at 5, 10 and 15 s (16 runs per length, appended to
+`run_matrix.sh` runs every case worth comparing, at 5, 10 and 15 s (21 runs per length, appended to
 `results_tt.jsonl`, then one table):
 
 | Backend | Settings | dtypes |
@@ -245,13 +285,18 @@ power limits differ between systems.
 | `sol_attn` | `tau` 1.0, 1.5, 2.0 (higher keeps fewer blocks) | bf16, and LoFi with bf8 K/V |
 | `video_sparse_attn` | `VSA_sparsity` 0.9 (base H3) and 0.8 (distilled), exempt prefix, balanced layout | bf16; 0.9 also LoFi with bf8 K/V |
 | `cube_sparse_attn` | `topk_ratio` 0.5, 0.6, 0.7, 0.8 (the ratios of SGLang's example schedule [1.0, 1.0, 0.8, 0.7, 0.6, 0.5, 0.5]; 1.0 steps are dense, i.e. `fa`), balanced layout | bf16; 0.5 also LoFi with bf8 K/V |
+| `fa` | dense baseline at `dba`'s rows per device (`{"row_multiple": 128}`) | bf16 |
+| `subblock` | `keep_ratio` 0.1, 0.2, top-k | bf16 |
+| `dba` | `tau` 0.9 (the paper's video value), 0.8, top-p | bf16 |
 
 ```bash
 ./$B/run_matrix.sh                       # all lengths, synthetic inputs (over an hour; 15 s dominates)
 LENGTHS=5 ./$B/run_matrix.sh             # one length
+GAIN=0.72 ./$B/run_matrix.sh             # structured inputs instead of randn ones
 INPUTS=/data/h3_qkv ./$B/run_matrix.sh   # captured tensors
 ```
 
 On synthetic inputs Sol's kept fraction at a given `tau` does not reflect real activations, so the `tau` sweep there
 gives time against kept fraction; accuracy needs captured inputs. VSA and cube keep a fixed share of the video
-blocks, so their time does not depend on the data.
+blocks, so their time does not depend on the data; `subblock` with top-k likewise. `dba`'s top-p keeps about 90 % of
+the blocks on the `randn` inputs, whose weights are flat: use structured or captured inputs for it.
