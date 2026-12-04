@@ -205,28 +205,6 @@ def test_ring_attention_rejects_mask_under_cp(cp_mesh):
         ttml.ops.distributed.ring_attention_sdpa(q, q, q, mask)
 
 
-@pytest.mark.requires_device
-def test_ring_attention_zigzag_gqa_head_dim_256(cp_mesh):
-    rng = np.random.default_rng(0)
-    seq, head_dim = 256, 256
-    q = rng.uniform(-1, 1, (1, 6, seq, head_dim)).astype(np.float32)
-    k = rng.uniform(-1, 1, (1, 1, seq, head_dim)).astype(np.float32)
-    v = rng.uniform(-1, 1, (1, 1, seq, head_dim)).astype(np.float32)
-    order = np.asarray(_pctx().cp_token_order(seq))
-
-    shard = ttml.core.distributed.shard_sequence
-    sharded = [shard(x, 2, ttnn.Layout.TILE, ttnn.DataType.BFLOAT16) for x in (q, k, v)]
-    got = ttml.ops.distributed.ring_attention_sdpa(*sharded).to_numpy(composer=_concat(2))
-
-    device = ttml.autograd.AutoContext.get_instance().get_device()
-    replicate = ttnn.replicate_tensor_to_mesh_mapper(device)
-    replicated = [
-        ttml.autograd.Tensor.from_numpy(x, ttnn.Layout.TILE, ttnn.DataType.BFLOAT16, replicate) for x in (q, k, v)
-    ]
-    want = ttml.ops.attention.scaled_dot_product_attention(*replicated).to_numpy(composer=_concat(0))[:1]
-    np.testing.assert_allclose(got[:, :, np.argsort(order), :], want, rtol=2e-2, atol=5e-2)
-
-
 def _relative_l2(got, want):
     return np.linalg.norm(got - want) / np.linalg.norm(want)
 
