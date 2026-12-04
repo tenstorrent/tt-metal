@@ -1109,13 +1109,7 @@ class PTail:
         r = self.req
         assert r is not None, "PTail.finish: no request bound"
         if self.trace:  # (part 4: the device half, capturable as its own trace, then the host half)
-            if r.get("prep") != int(last_start):
-                raise RuntimeError(
-                    f"PTail trace mode: finish at {last_start}, but the last prepared chunk is {r.get('prep')}"
-                )
-            missing = [L for L in self.cs_layers if L not in r["cs"]]
-            if missing:
-                raise RuntimeError(f"PTail.finish: no projection row of layers {missing} at position {r['n'] - 1}")
+            self.finish_check(last_start)
             tok_t, logits = self.finish_device(last_out)
             return self.finish_host(tok_t, logits)
         tt, m = self.tt, self.m
@@ -1203,6 +1197,19 @@ class PTail:
         return pend if self.defer_read else (tok, row)
 
 
+def _ptail_finish_check(self, last_start: int) -> None:
+    """trace mode: finish_device's preconditions on the host (the caller that REPLAYS the finish trace checks them too: a replay runs no
+    Python): the request's final chunk was the last one prepared (PTail's row words are its), and its projection rows were taken.
+    """
+    r = self.req
+    assert r is not None, "PTail.finish: no request bound"
+    if r.get("prep") != int(last_start):
+        raise RuntimeError(f"PTail trace mode: finish at {last_start}, but the last prepared chunk is {r.get('prep')}")
+    missing = [L for L in self.cs_layers if L not in r["cs"]]
+    if missing:
+        raise RuntimeError(f"PTail.finish: no projection row of layers {missing} at position {r['n'] - 1}")
+
+
 def _ptail_finish_device(self, last_out):
     """trace mode (part 4): finish's DEVICE half, position- and request-independent (its inputs are device data: PTail's row words of the
     final chunk, the stash ids and the prev_cs mask written at bind), so one trace per final-chunk key serves every request: the taps into
@@ -1279,6 +1286,7 @@ def _ptail_finish_host(self, tok_t, logits, own: bool = True):
     return res
 
 
+PTail.finish_check = _ptail_finish_check
 PTail.finish_device = _ptail_finish_device
 PTail.finish_host = _ptail_finish_host
 
