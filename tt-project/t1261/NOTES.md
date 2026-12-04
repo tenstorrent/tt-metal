@@ -45,3 +45,28 @@ State, run 4633 (14:35 PST 2026-12-03):
   /home/smarton/fasth3/private/lightx2v-10eros/refine/rows-refine.txt (grep '^==' and the rule lines only), look at
   the fur crops, write TABLE-REFINE.txt, delete the base folder and the leaf by literal path (verdict not clean),
   hand off with the R:, L:, F:, J:, P:, X: lines.
+
+FINAL STATE, run 4659 (16:55 PST 2026-12-03): the task is answered; nothing is left to run.
+- Jobs: blx04 job 526 (leaf build, ended clean 15:33 PST, nothing rendered) and job 535 (arm b then arm a in one
+  model load, ended clean 16:35 PST, 2 clips kept). Jobs 493 and 513 never ran (no try). 2 jobs of the 3 allowed.
+  after1261.sh ran the export and measure1261.py (rc 0).
+- Same noise: arm a (one pass, dddd) and arm b (4 small + 2 full, LLLLrr, LCM, learned upscale, scale 2/3) start
+  from noise 3cf73970d8b8d41b (video) / 2661cf4b2d127018 (audio), job 450's. Arm a equals job 450's clip (latent
+  a43eb2758682f283, export PSNR 99 dB). Arm b's log has the three two-pass lines; no warning, no refusal.
+- Verdict by RULE.txt (an AI read stills; nobody watched in motion): arm a NOT CLEAN (blur, darkens); arm b NOT
+  CLEAN (blur): spines and fur a little sharper in the first second and brightness held, but no single hairs on
+  belly and cheeks where the clean end has them. No shimmer, flicker or seam seen on arm b's stills.
+  Fur window hair-scale (share of the start picture's) at f0/f8/f24/f120: clean end 1.03/1.87/2.46/3.32,
+  arm a 0.84/0.89/0.97/1.45, arm b 0.88/0.99/1.16/1.37. Mean luma f0 to f120: clean end -2.2, a -11.3, b -2.3.
+  Region A detail: clean end 412.1, a 185.3, b 163.6.
+- Stop condition reached (fur fails the rule): no further arm, no sweep, no code change, no note to sulphur.
+  Arm c (8 small + 3 full, the card's counts) was left out by the 14:12 PST update and is not run.
+- Table: /home/smarton/fasth3/private/lightx2v-10eros/refine/TABLE-REFINE.txt (with rows-refine.txt,
+  numbers-refine.json, clips/, crops/, pairs/). No row added to ../TABLE.txt. Ledger: blx04 change #7243.
+- Cleanup (verdict not clean), by literal path after ls and du: /home/smarton/fasth3/data/t1261/h3-layout/v1nm025
+  (62 G) and /home/smarton/fasth3/data/t1261/dit_cache-v1nm025 (the 63 G adapter leaf and five links) are deleted;
+  the linked shared leaves were checked and are still there. /home went from 1933 G to 2057 G free.
+  Kept: /home/smarton/fasth3/data/t1261/out (records and the two lossless frame dumps, 741 M; change #7213, ends
+  12-10). The plan line above that named the .yuv dumps for deletion is dropped: the cleanup update names the
+  base folder and the leaf only.
+- No time figure is quoted anywhere (the optimization pause); the records' time fields are not to be quoted.
