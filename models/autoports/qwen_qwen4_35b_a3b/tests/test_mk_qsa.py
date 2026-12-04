@@ -263,6 +263,7 @@ def time_case(ttnn, mesh, st_cls, B, ctx, loops):
     fl = floor_us(B, ctx)
     print(f"TIME B={B} ctx={ctx}: {us:.1f} us/step (single launch {res[1] * 1e6:.0f} us) floor {fl:.1f} us "
           f"-> {fl / us:.2f} of floor")  # fmt: skip
+    print(f"   multicast rectangles {[hex(v) for v in st.last_mc]}")
     phase_report(st.read(t, "ts")[0], B, us)
     for v in t.values():
         ttnn.deallocate(v)

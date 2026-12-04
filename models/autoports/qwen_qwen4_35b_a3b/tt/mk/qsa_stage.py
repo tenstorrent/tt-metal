@@ -256,6 +256,7 @@ class QsaStage:
                 addr("rope"), addr("cst"), addr("out"), self.max_blocks * 4, loops,
                 addr("sel") if "sel" in t else 0, 0, 32, 0, 0, 0, 32, 0,
                 addr("ts") if "ts" in t else 0] + (mc_rects(xys) if self.mcast else [0, 0])  # fmt: skip
+        self.last_mc = mc_rects(xys) if self.mcast else [0, 0]
         rt = ttnn.RuntimeArgs()
         for i, c in enumerate(self.cores):
             rt[c.x][c.y] = [i] + base + xy
