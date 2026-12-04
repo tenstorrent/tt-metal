@@ -28,6 +28,7 @@ What the builder owns:
 
 from __future__ import annotations
 
+import math
 import os
 import re
 from collections import defaultdict
@@ -270,9 +271,14 @@ class MkBuilder:
         tile_rows: int = TILE,
         fp32_dest: bool = False,
         page_bytes: int | None = None,
+        alias=None,
     ) -> int:
         """a program-local CB (same key -> same index, size = the largest request); page = one [tile_rows, 32] tile
-        of dtype, or page_bytes (raw words)"""
+        of dtype, or page_bytes (raw words).
+        alias: CBs with the same alias key (and the same cores) share ONE L1 region (one CB descriptor, several
+        indices): the caller guarantees their lifetimes do not overlap on any RISC of a core (each user leaves the
+        region before the next one writes it). Region = the largest member, rounded up so every member's page divides
+        it: a member's capacity is region / page >= its request (use counts, not fifo_size, for wrap logic)."""
         cores = set((int(x), int(y)) for x, y in cores)
         if key in self.cb_reqs:
             r = self.cb_reqs[key]
@@ -280,13 +286,51 @@ class MkBuilder:
                 raise ValueError(f"CB {key}: format mismatch")
             if not cores <= r["cores"]:
                 raise ValueError(f"CB {key}: cores grow after the index was assigned")
+            if r.get("alias") != alias:
+                raise ValueError(f"CB {key}: alias mismatch")
             r["pages"] = max(r["pages"], pages)
             r["fp32_dest"] |= fp32_dest
             return r["idx"]
         idx = self._free_index(self.cb_reqs, cores, MAX_CB, "CB")
         self.cb_reqs[key] = dict(idx=idx, cores=cores, dtype=dtype, rows=tile_rows, pages=pages, tensor=None,
-                                 fp32_dest=fp32_dest, page_bytes=page_bytes)  # fmt: skip
+                                 fp32_dest=fp32_dest, page_bytes=page_bytes, alias=alias)  # fmt: skip
         return idx
+
+    def _alias_groups(self):
+        """{alias key: [cb_reqs keys]} of the aliased static CBs (members must have identical core sets)"""
+        groups = defaultdict(list)
+        for k, r in self.cb_reqs.items():
+            if r["tensor"] is None and r.get("alias") is not None:
+                groups[r["alias"]].append(k)
+        for a, ks in groups.items():
+            cs = {frozenset(self.cb_reqs[k]["cores"]) for k in ks}
+            if len(cs) != 1:
+                raise ValueError(f"CB alias {a}: members on different core sets {ks}")
+        return groups
+
+    def _cb_page(self, r) -> int:
+        return r.get("page_bytes") or tile_bytes(r["dtype"], r["rows"])
+
+    def _alias_size(self, ks) -> int:
+        """region bytes of an alias group: >= every member, a multiple of every member's page"""
+        rs = [self.cb_reqs[k] for k in ks]
+        step = math.lcm(*[self._cb_page(r) for r in rs])
+        need = max(self._cb_page(r) * r["pages"] for r in rs)
+        return -(-need // step) * step
+
+    def cb_bytes(self, core) -> int:
+        """static CB bytes on a core (aliased groups counted once)"""
+        n, seen = 0, set()
+        for k, r in self.cb_reqs.items():
+            if r["tensor"] is not None or tuple(core) not in r["cores"]:
+                continue
+            a = r.get("alias")
+            if a is None:
+                n += self._cb_page(r) * r["pages"]
+            elif a not in seen:
+                seen.add(a)
+                n += self._alias_size(self._alias_groups()[a])
+        return n
 
     def cb_tensor(self, key, cores, dtype: str, tile_rows: int = TILE, fp32_dest: bool = False) -> int:
         """a CB backed by a sharded L1 tensor (bound at build: b.bind_cb(key, tensor)); its address is the tensor's,
@@ -413,14 +457,10 @@ class MkBuilder:
         if not addrs:
             return
         top = min(addrs) - 1024  # margin
-        used = defaultdict(int)
-        for k, r in self.cb_reqs.items():
-            if r["tensor"] is None and k not in rings:
-                page = r.get("page_bytes") or tile_bytes(r["dtype"], r["rows"])
-                for c in r["cores"]:
-                    used[c] += page * r["pages"]
         ring_cores = set().union(*(r["cores"] for r in rings.values()))
-        avail = top - self._l1_base() - max(used[c] for c in ring_cores)
+        ring_bytes = {c: sum(tile_bytes(r["dtype"]) * r["pages"] for r in rings.values() if c in r["cores"])
+                      for c in ring_cores}  # fmt: skip
+        avail = top - self._l1_base() - max(self.cb_bytes(c) - ring_bytes[c] for c in ring_cores)
         want = sum(tile_bytes(r["dtype"]) * r["pages"] for r in rings.values())
         if want <= avail:
             return
@@ -433,7 +473,21 @@ class MkBuilder:
 
     def _cb_descriptors(self):
         out = []
+        groups = self._alias_groups()
+        for a, ks in groups.items():  # one descriptor per alias group: every member's index on one region
+            fmts = []
+            for k in ks:
+                r = self.cb_reqs[k]
+                fmt = ttnn.CBFormatDescriptor(buffer_index=r["idx"], data_format=DTYPES[r["dtype"]],
+                                              page_size=self._cb_page(r))  # fmt: skip
+                if r["rows"] != TILE and not r.get("page_bytes"):
+                    fmt.tile = ttnn.TileDescriptor(ttnn.Tile([r["rows"], TILE]))
+                fmts.append(fmt)
+            out.append(ttnn.CBDescriptor(total_size=self._alias_size(ks), core_ranges=crs(self.cb_reqs[ks[0]]["cores"]),
+                                         format_descriptors=fmts))  # fmt: skip
         for key, r in self.cb_reqs.items():
+            if r["tensor"] is None and r.get("alias") is not None:
+                continue
             dt = DTYPES[r["dtype"]]
             if r["tensor"] is not None:
                 if isinstance(r["tensor"], str):
