@@ -177,7 +177,8 @@ def test_perf_reduce_scalar_quasar(
     **BLOCK_LENGTH_REPRESENTATIVE,
     math_fidelity=[MathFidelity.HiFi4],
     tile_dimensions=CORE_TILE_DIMENSIONS,
-    is_reduce_to_one=[False],
+    # Production reduce_helpers_compute.inl REDUCE_ROW folds Wt tiles into DEST tile 0 in one section.
+    is_reduce_to_one=lambda tile_cnt: [False, True] if tile_cnt > 1 else [False],
     tile_cnt=BLOCK_LENGTH_TILE_COUNTS,
     **PERF_MEASUREMENT,
 )
