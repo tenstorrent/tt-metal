@@ -403,7 +403,7 @@ Known gaps, each raising an explicit error rather than guessing:
 | No L1 codec for `Tf32` (all) or `Bfp8` (WH/BH) | `supports()` is False; the error says it is a model gap, not a hardware limit |
 | No SFPU unit | Nothing models the SFPU yet |
 | Stochastic rounding | Device-seeded; the golden returns round-to-nearest and warns. Compare with PCC |
-| Multi-tile sub-1024-datum layout | Refused unless `dense_layout=True` — the golden cannot tell which stimuli writer was used |
+| Multi-tile sub-1024-datum layout | Refused for tensors unless `dense_layout=True`, since the golden cannot tell which stimuli writer was used. An L1 image states its own layout, so it is accepted |
 
 Those warnings are a `RuntimeWarning` subclass on purpose: `pytest.ini` sets
 `ignore::UserWarning` suite-wide, so a plain `UserWarning` would reach nobody.

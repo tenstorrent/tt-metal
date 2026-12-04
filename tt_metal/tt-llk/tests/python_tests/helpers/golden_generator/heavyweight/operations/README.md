@@ -682,3 +682,5 @@ hides the difference from anyone reading the registries.
   strides the source by `MAX_TILE_ELEMENTS` whatever the tile size, so the two
   only coincide at 1024 datums per tile, or on a single tile. `check_source_layout`
   raises for the rest rather than quietly computing on data the device never saw.
+  An L1 image carries its own layout, so stimuli packed through `pack_stimuli`
+  are accepted at any tile size.
