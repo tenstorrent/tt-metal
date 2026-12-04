@@ -150,8 +150,19 @@ chunked calls (layers 0-3 incl. the device QSA stage).
   (qsa_stage.py; qsa_ref.prefill_user contract) through state.bt and reads tokens < pos0 from the same caches, so
   chunked prefill and prefix reuse are the same call (the previous chunk's open group completes inside the call).
 - Weights: per-chip [2048, 3200] (q | gate | k | v of KV head c // 2 | indexer q | indexer k) + o [1024, 2048], bf16 or
-  bf8 (`wdtype`), own cache (qsa_prefill_weights.py). One-copy target: the decode Matvec weights through
-  tt/prefill_gather.py (pipeline agent) into a one-layer scratch tensor, with the column order mapped to the one above.
+  bf8 (`wdtype`), own cache (qsa_prefill_weights.py), or (dense_src = {L: {"qsa_in", "qsa_out"}}: the decode Matvecs)
+  gathered per call from the decode copies through tt/prefill_gather.py into a one-layer scratch ([2048, 3200] +
+  [1024, 2048] in the decode dtype). The decode column order (per head q_h | gate_h, then k, v, iq | ik) maps to the
+  one above by whole tiles in the gather table. DRAM per chip: own bf16 copies of the 10 QSA layers ~173 MB (bf8
+  ~92 MB) vs the scratch ~9.2 MB + tables.
+- Shapes (no program compiles after warm-up): every shape of a call is a function of (Sp, Tc). Sp is the row bucket
+  of x, Tc = ctx_bucket(pos0 + S, Sp) is the context bucket: powers of two 128 .. 8192, then multiples of 8192, and
+  >= Sp. K / V rows >= T are zero and always masked. The mask has Tc columns, the score row stride is Tc / 4, and
+  the selection / score CB sizes follow from Tc. The indexer raw rows are fixed at Sp + 128. The kc tile rows are
+  built by row copies into a fixed [Sp / 4 + 64, 128] buffer, with no ng / e0 shaped slice / concat / pad. Scores are
+  computed whenever the bucket can hold sparse rows (the kernel skips the tile-rows that have <= 512 groups).
+  Copies launch even on empty tables. `QsaPrefill.warm(L, slot, buckets, max_ctx)` makes one zero-activation call
+  per (Sp, Tc) pair: 40 calls for the buckets 128 .. 8192 at 32K, 112 at 128K. `release()` frees the chunk plan.
 - Program per call:
   1. x @ W (ttnn.linear, fp32 out).
   2. qsa_pf_pro (one program, tile-row per core): per-head RMSNorm(1 + w) + partial RoPE in fp32 SFPU; q -> bf16
