@@ -1051,6 +1051,12 @@ void FDMeshCommandQueue::submit_memcpy_request(
     std::unordered_map<IDevice*, uint32_t>& num_txns_per_device,
     bool blocking,
     std::vector<MemoryPin> memory_pins) {
+    // A mock or emulated device runs no completion reader (read_completion_queue returns at once): nothing would take
+    // the descriptor off the queue, and once its 8192 slots are full the next read waits for ever.
+    if (this->get_target_device_type() == tt::TargetDevice::Mock ||
+        this->get_target_device_type() == tt::TargetDevice::Emule) {
+        return;
+    }
     completion_queue_reads_.push(std::make_shared<MeshCompletionReaderVariant>(
         std::in_place_type<MeshBufferReadDescriptor>,
         std::move(num_txns_per_device),
@@ -1068,6 +1074,11 @@ void FDMeshCommandQueue::submit_core_data_memcpy_request(
     const MeshCoordinate& device_coord,
     bool blocking,
     ttsl::Span<const SubDeviceId> sub_device_ids) {
+    // As in submit_memcpy_request: nothing drains the queue on a mock or emulated device.
+    if (this->get_target_device_type() == tt::TargetDevice::Mock ||
+        this->get_target_device_type() == tt::TargetDevice::Emule) {
+        return;
+    }
     completion_queue_reads_.push(std::make_shared<MeshCompletionReaderVariant>(
         std::in_place_type<MeshCoreDataReadDescriptor>, read_descriptor, device_coord));
     this->increment_num_entries_in_completion_queue();
