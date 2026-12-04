@@ -191,6 +191,18 @@ Each bank (= channel = one GDDR6 controller) has 3 DRAM tiles, and each tile has
       unicast, class 0b00 / 0b01, and cannot hold a broadcast VC). Hook `K6=0` turns both off (A/B of a refused plan
       only). C++ `device/amm_guard.hpp` (header-only), Python `_pyref/_guards.py`; gtest
       `cpp-op/tests/test_automatmul_guard.cpp` replays 3000 random sets against the Python rule.
+    - **L1S gather (forced decode K split).** The gather builder picks its own senders (up to 2 / 4 per band among
+      the members, start-corner first). With `plan="gather:ks=2"` the second sender of each K part sits at its
+      column's far corner and its tree wraps through the other K part's column: K6, on either NoC (the unfiltered
+      price picked the activation on NoC0; with the filter every K-split BANDS variant is dropped, so the gather builds
+      its default variant, NoC1). The hazard predates the guard (`K6=0` builds the NoC0 program, which breaks K6 too). The QB2 suite caught it at launch
+      (`test_automatmul_epi::test_swiglu_sharded[gather_ks-*]`, 2 failures on febf18b2f2d). Fix (C++ `bands_program`
+      gather path, `_pyref._l1s.program_gather`): when the bands' senders would break K6, every group keeps its
+      start-corner sender only (S = 1); an explicit `S=` (s_force) is left as asked and refused at launch. Offline:
+      1200 forced gather structures (P 1-3, cs 1-2, ks 1-2 on the L1S signatures, M 1-32) build no violating
+      program; no auto pick changes (the auto gather plans never had a violating sender set).
+    - **Fabric multicast (GCL `CCL_MC`).** `to_chip_multicast` routes one packet to several dies; each router's local
+      delivery is the header's NocUnicast* write: no NoC broadcast on any die, nothing for K6 to check.
     - **Effect (offline, every sweep shape, Qwen 27B QB2 and Galaxy per-chip shapes, M 1-4096, DRAM / L1 I/O, L1S,
       ROWS-forced, epilogue and MLP signatures; QB2 anchors 7 and 6 and the 12 x 10 Galaxy grid):** 0 picks change and
       no current pick breaks K5 / K6 / K7 (`qwen38-mm-bw/fp_model/GRD_HANDOVER.md`). The filter drops only BANDS

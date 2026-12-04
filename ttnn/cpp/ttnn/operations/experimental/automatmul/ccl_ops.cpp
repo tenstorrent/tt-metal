@@ -342,7 +342,7 @@ struct Launch {
 };
 
 Launch convert(MeshDevice* mesh, ccl::CclLaunch ln, const std::vector<uint32_t>& addrs, const std::string& kernel_dir) {
-    {  // GRD: K5 / K6 / K7 on every die's program before launch (DESIGN.md §1.2 K6)
+    if (prim::guard::enabled()) {  // GRD: K5 / K6 / K7 on every die's program before launch (DESIGN.md §1.2 K6)
         prim::WeightLayout geo;
         probe_geometry(mesh, geo);
         const auto g = cost::geometry(geo);
