@@ -11,7 +11,12 @@ BlockKeyCache every chip), P's window rings (chip 0). All compared bitwise with 
     win     the key with the window carry pattern (runners/adapter._win_sig): B's chunks replay only a trace of their own pattern;
     nowin   PONE_P_TRACE_WIN_KEY=0 (TEST ONLY, the key before): B's chunks replay A's traces whatever their carry pattern.
 Also reported: each pass's key of every chunk of B (the pattern at h vs a normal continued chunk). 'PONE_RTRACE {json}'.
-Env: RS_H (chunks before h, 2), RS_AFTER (chunks after h, 3), RS_ARMS (win,nowin), P7_P_LAYERS (21 under DECODER_SKIP=decode)."""
+Env: RS_H (chunks before h, 2), RS_AFTER (chunks after h, 3), RS_ARMS (win,nowin), P7_P_LAYERS (21 under DECODER_SKIP=decode).
+
+perf-trace §14 (resume alignment, PONE_RESUME_ALIGN): RS_HOFF (tokens past RS_H chunks: an off-grid h, e.g. 1536 -> h 11776) and RS_MODES
+(default "plain": B's chunks every chunk from h, as before). Modes: ``unaligned`` / ``aligned``: B's chunks are pone_driver.plan_chunks(h, n)
+with PONE_RESUME_ALIGN 0 / 1 (aligned: [h, ceil(h / chunk) * chunk), then on the grid). Each mode has its own E1 / E2 and its own fresh trace
+set per arm; the gates are per mode (traced == eager of the same mode, bitwise); 'b_replays_want' = B's chunks on the grid, full, not last."""
 
 from __future__ import annotations
 
@@ -30,6 +35,8 @@ S = spec()
 MESH = (4, 8)
 NH = int(os.environ.get("RS_H", "2"))
 NA = int(os.environ.get("RS_AFTER", "3"))
+HOFF = int(os.environ.get("RS_HOFF", "0"))
+MODES = [m for m in os.environ.get("RS_MODES", "plain").split(",") if m]
 REGION = int(os.environ.get("TR_REGION", str(400 * 1024 * 1024)))
 OUT = os.environ.get("PT_OUT", "/tmp")
 
@@ -73,7 +80,7 @@ def test_pone_resume_trace(mesh_device, device_params, monkeypatch):
     if os.environ.get(settings.env_name("ENGRAM_TABLE")) is None:
         monkeypatch.setenv(settings.env_name("ENGRAM_TABLE"), str(settings.table["ENGRAM_TABLE"].default))
     chunk = int(S.get("target.chunk"))
-    h, n = NH * chunk, (NH + NA) * chunk
+    h, n = NH * chunk + HOFF, (NH + NA) * chunk
     max_seq = -(-max(n + chunk, 131072) // (4 * chunk)) * 4 * chunk
     if os.environ.get("PT_ART"):
         from models.demos.deepseek_v41_flash_d_p.tt.runners import adapter as AD
@@ -116,7 +123,30 @@ def test_pone_resume_trace(mesh_device, device_params, monkeypatch):
     store.attach_ring_loader(ld)
     user, mrow = SD.USER, SD.USER // SD.U
     nwin = min(P.n_layers, 20) if os.environ.get("DS41_DECODER_SKIP") == "decode" else P.n_layers
-    hdr = dict(chunk=chunk, h=h, n=n, build_s=round(time.time() - t0, 1), user=user, layers=P.n_layers, carried=nwin)
+    from models.demos.blackhole.deepseek_v41_flash.tt import pone_driver as PD
+
+    def b_plan(mode):
+        """B's chunks [(lo, hi)]: every chunk from h (plain), or pone_driver.plan_chunks with PONE_RESUME_ALIGN 0 / 1"""
+        if mode == "plain":
+            return [(lo, min(lo + chunk, n)) for lo in range(h, n, chunk)]
+        assert mode in ("unaligned", "aligned"), mode
+        monkeypatch.setenv("PONE_RESUME_ALIGN", "1" if mode == "aligned" else "0")
+        try:
+            return [(c.lo, c.hi) for c in PD.plan_chunks(h, n, (chunk,), total=n)]
+        finally:
+            monkeypatch.delenv("PONE_RESUME_ALIGN")
+
+    plans = {m: b_plan(m) for m in MODES}
+    hdr = dict(
+        chunk=chunk,
+        h=h,
+        n=n,
+        build_s=round(time.time() - t0, 1),
+        user=user,
+        layers=P.n_layers,
+        carried=nwin,
+        plans=plans,
+    )
     print(f"PONE_RTRACE build {json.dumps(hdr)}", flush=True)
     g = torch.Generator().manual_seed(31)
     ids = torch.randint(100, 120000, (n + 1,), generator=g, dtype=torch.int64).numpy()
@@ -134,16 +164,15 @@ def test_pone_resume_trace(mesh_device, device_params, monkeypatch):
 
     monkeypatch.setattr(rt, "_ptrace_key", _rec_key)
 
-    def resume_b(rid):
-        """request B: bound at h (views rebuilt), the slot history seeded, the window carry loaded from the rings, chunks [h, n)"""
+    def resume_b(rid, plan):
+        """request B: bound at h (views rebuilt), the slot history seeded, the window carry loaded from the rings, chunks ``plan`` of [h, n)"""
         prev = store_api.install(store)
         try:
             store.bind(user, None, h, n, False)
             P.seed_history(0, torch.as_tensor(ids[:n]), h)
             P.carry_restored(store, 0, None, h, list(range(nwin)))
             req_ids = ids if P.ids_ctx is not None else None
-            for lo in range(h, n, chunk):
-                hi = min(lo + chunk, n)
+            for lo, hi in plan:
                 store.chunk(lo, hi, chunk)
                 inp = C.payload_tensor(md, R.server_payload(ids[lo : lo + chunk], lo, hi, chunk=chunk, sp=P.sp))
                 rt.prefill_chunk(
@@ -204,22 +233,23 @@ def test_pone_resume_trace(mesh_device, device_params, monkeypatch):
                 out[f"ring{i}"] = ttnn.to_torch(ttnn.get_device_tensors(r.t)[0]).clone()
         return out
 
-    def run(name, rid):
+    def run(name, rid, mode=MODES[0]):
         keys_b.clear()
         tw = time.time()
         tm_a = P.prefill_store(rid, ids[: h + 1], h, store, user=user)  # (A: [0, h), its carries at h -> the rings)
         tb = time.time()
-        tm_b = resume_b(rid + 1)
-        wall_b = round((time.time() - tb) * 1e3 / NA, 2)
+        tm_b = resume_b(rid + 1, plans[mode])
+        wall_req = (time.time() - tb) * 1e3
+        wall_b = round(wall_req / len(plans[mode]), 2)
         sn = snap()
         store.pool.release(int(user))
         store.pool.sync_page_table()
         print(
-            f"PONE_RTRACE pass {name} B {wall_b} ms a chunk (A+B {round((time.time() - tw) * 1e3, 1)} ms; "
-            f"B store {tm_b}; B keys {keys_b})",
+            f"PONE_RTRACE pass {name} [{mode}] B {wall_b} ms a chunk, {round(wall_req, 1)} ms the request, {len(plans[mode])} chunks "
+            f"(A+B {round((time.time() - tw) * 1e3, 1)} ms; B store {tm_b}; B keys {keys_b})",
             flush=True,
         )
-        return sn, wall_b, list(keys_b)
+        return sn, wall_b, list(keys_b), round(wall_req, 1)
 
     def diff(a, b):
         bad = sorted(k for k in a if k not in b or a[k].shape != b[k].shape or not torch.equal(bits(a[k]), bits(b[k])))
@@ -230,35 +260,61 @@ def test_pone_resume_trace(mesh_device, device_params, monkeypatch):
             }
         return out
 
-    rec = dict(hdr, arms={})
+    rec = dict(hdr, arms={}, modes={})
     arms = [a for a in os.environ.get("RS_ARMS", "win,nowin").split(",") if a]
     try:
-        e1, _, _ = run("E1", 8500)
-        e2, rec["eager_b_ms"], _ = run("E2", 8502)
-        rec["eager_deterministic"] = diff(e1, e2)
+        e2s = {}
+        for j, mode in enumerate(MODES):  # (every eager pass before the traces are enabled)
+            e1, _, _, _ = run(f"E1-{mode}", 8500 + 20 * j, mode)
+            e2s[mode], eb, _, er = run(f"E2-{mode}", 8502 + 20 * j, mode)
+            plan = plans[mode]
+            rec["modes"][mode] = dict(
+                plan=plan,
+                b_replays_want=sum(lo % chunk == 0 and hi - lo == chunk and hi < n for lo, hi in plan),
+                eager_b_ms=eb,
+                eager_b_req_ms=er,
+                eager_deterministic=diff(e1, e2s[mode]),
+            )
+            del e1
+        if MODES == ["plain"]:
+            rec["eager_b_ms"], rec["eager_deterministic"] = (
+                rec["modes"]["plain"]["eager_b_ms"],
+                rec["modes"]["plain"]["eager_deterministic"],
+            )
         rt.enable_ptraces()
-        for k, arm in enumerate(arms):
-            assert arm in ("win", "nowin"), arm
-            monkeypatch.setenv("PONE_P_TRACE_WIN_KEY", "0" if arm == "nowin" else "1")
-            if k:
-                rt.ptraces.release_all()
-                cs_ = chunk_scalars.instance(md)
-                cs_.frozen = False
-                rt.ptraces = PTraceSet(md, cs=cs_)
-                rt._ptrace_books, rt.ptrace_why = {}, {}
-            a = {}
-            rt.ptrace_capture = True
-            t1, a["t1_b_ms"], a["t1_b_keys"] = run(f"T1-{arm}", 8510 + 4 * k)
-            rt.ptrace_capture = False
-            rt.ptraces.freeze()
-            a["t1_vs_eager"] = diff(t1, e2)
-            t2, a["t2_b_ms"], a["t2_b_keys"] = run(f"T2-{arm}", 8512 + 4 * k)
-            a["t2_vs_eager"] = diff(t2, e2)
-            a["keys"] = [str(x) for x in rt.ptraces.traces]
-            a["stats"] = dict(rt.ptraces.stats)
-            a["why_eager"] = dict(rt.ptrace_why)
-            rec["arms"][arm] = a
-            print(f"PONE_RTRACE arm {arm} {json.dumps(a)}", flush=True)
+        k = 0
+        for j, mode in enumerate(MODES):
+            e2 = e2s[mode]
+            for arm in arms:
+                assert arm in ("win", "nowin"), arm
+                monkeypatch.setenv("PONE_P_TRACE_WIN_KEY", "0" if arm == "nowin" else "1")
+                if k:
+                    rt.ptraces.release_all()
+                    cs_ = chunk_scalars.instance(md)
+                    cs_.frozen = False
+                    rt.ptraces = PTraceSet(md, cs=cs_)
+                    rt._ptrace_books, rt.ptrace_why = {}, {}
+                a = {}
+                rt.ptrace_capture = True
+                t1, a["t1_b_ms"], a["t1_b_keys"], a["t1_b_req_ms"] = run(
+                    f"T1-{arm}-{mode}", 8510 + 20 * j + 4 * k, mode
+                )
+                rt.ptrace_capture = False
+                rt.ptraces.freeze()
+                a["t1_vs_eager"] = diff(t1, e2)
+                del t1
+                t2, a["t2_b_ms"], a["t2_b_keys"], a["t2_b_req_ms"] = run(
+                    f"T2-{arm}-{mode}", 8512 + 20 * j + 4 * k, mode
+                )
+                a["t2_vs_eager"] = diff(t2, e2)
+                del t2
+                a["t2_b_keyed"] = sum(kk is not None for _, kk in a["t2_b_keys"])
+                a["keys"] = [str(x) for x in rt.ptraces.traces]
+                a["stats"] = dict(rt.ptraces.stats)
+                a["why_eager"] = dict(rt.ptrace_why)
+                rec["arms"][arm if MODES == ["plain"] else f"{arm}-{mode}"] = a
+                print(f"PONE_RTRACE arm {arm} [{mode}] {json.dumps(a)}", flush=True)
+                k += 1
     except Exception as e:  # noqa: BLE001 - a blocker is a finding
         import traceback
 
