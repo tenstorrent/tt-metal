@@ -413,11 +413,24 @@ struct Radix4TwiddlesPlan {
     std::weak_ptr<MeshDevice> device_weak;
 };
 
-// Pure math: generate the 3 twiddle vectors for all r4 stages of length N.
-// Returns tuple of 6 flat vectors (one per real/imag component), each sized
-// (num_r4_stages * tiles_per_stage * kTileElems).  Stage q occupies tiles
-// [q*tiles_per_stage, (q+1)*tiles_per_stage), with the first S=4^q entries
-// in each stage's slab being valid and the rest zero-padded.
+// Pure math: generate the 3 twiddle vectors for all r4 stages of length N,
+// in the TILE-REPLICATED layout used by the 4-tile batched r4 reader.
+//
+// Layout: one 1024-element tile per component per r4 stage.  The tile is
+// filled with w[i % S] for i in [0, 1024), which is exactly what the reader
+// needs when it packs 4 tiles × 256 butterflies into each X0..X3 CB.
+//
+// Per butterfly at position bfly_idx in the packed X CB (bfly_idx in [0, 1024)):
+//   - bfly_idx_in_tile = bfly_idx % 256  (which of the 256 bflys in this tile)
+//   - k = bfly_idx_in_tile % S           (position within the stride-S group)
+//   - Since S ∈ {1, 4, 16, 64, 256} divides 256, k = bfly_idx % S also holds.
+//
+// So twiddle_tile[i] = w[i % S] is the universal formula for in-tile stages.
+// For the cross-tile stage at S = kTileElems (1024), i % S = i, so the tile
+// is just the raw w[0..1023] vector.
+//
+// Total DRAM per component: num_r4_stages * kTileBytesFp32 (= 20 KB at N=4096,
+// 24 KB at N=8192).
 struct Radix4TwiddleData {
     std::vector<float> w_half_r, w_half_i;
     std::vector<float> w_quarter_r, w_quarter_i;
@@ -425,7 +438,7 @@ struct Radix4TwiddleData {
     std::vector<float> r2_cleanup_r;   // empty when log2(N) even
     std::vector<float> r2_cleanup_i;
     uint32_t num_r4_stages = 0;
-    uint32_t tiles_per_stage = 0;
+    uint32_t tiles_per_stage = 1;      // 1 tile per stage in tile-replicated layout
     bool has_r2_cleanup = false;
 };
 
@@ -437,13 +450,11 @@ inline Radix4TwiddleData radix4_twiddles(uint32_t N) {
     const uint32_t log2_N = log2u(N);
     const uint32_t num_r4 = log2_N / 2u;
     const bool has_r2 = (log2_N & 1u) == 1u;
-    // tiles_per_stage: enough to hold S_max = 4^(num_r4-1) = N/4 if num_r4>=1.
-    // We size for the LARGEST stage so smaller stages waste tile space but
-    // layout stays uniform.  For N <= 4096 this is 1 tile; for N=8192 it is 2.
-    const uint32_t S_max = (num_r4 > 0) ? (1u << (2u * (num_r4 - 1u))) : 0u;
-    const uint32_t tiles_per_stage =
-        (S_max == 0) ? 1u : ((S_max + kTileElems - 1u) / kTileElems);
-    const size_t stage_elems = static_cast<size_t>(tiles_per_stage) * kTileElems;
+    // Tile-replicated layout: exactly 1 tile per stage per component.  The
+    // largest in-tile stage has S = kTileElems/4 = 256, and the cross-tile
+    // stage has S = kTileElems = 1024 — both fit in a single 1024-slot tile.
+    const uint32_t tiles_per_stage = 1u;
+    const size_t stage_elems = kTileElems;
     const size_t total = static_cast<size_t>(num_r4) * stage_elems;
 
     Radix4TwiddleData out;
@@ -465,26 +476,27 @@ inline Radix4TwiddleData radix4_twiddles(uint32_t N) {
         float* wq_i = out.w_quarter_i.data() + static_cast<size_t>(q) * stage_elems;
         float* wn_r = out.w_q_nj_r.data()    + static_cast<size_t>(q) * stage_elems;
         float* wn_i = out.w_q_nj_i.data()    + static_cast<size_t>(q) * stage_elems;
-        for (uint32_t k = 0; k < S; ++k) {
-            // w_half = exp(-pi i k / S); S=1 => w_half = 1+0i
+        // Fill all 1024 tile slots with w[i % S] — the replicated pattern
+        // the 4-tile-batched reader consumes.
+        for (uint32_t i = 0; i < kTileElems; ++i) {
+            const uint32_t k = i & (S - 1u);  // = i % S since S is pow-2
             double wh_ang = (S == 1u) ? 0.0 : (-M_PI * static_cast<double>(k) / static_cast<double>(S));
-            wh_r[k] = static_cast<float>(std::cos(wh_ang));
-            wh_i[k] = static_cast<float>(std::sin(wh_ang));
-            // w_quarter = exp(-pi i k / (2S))
+            wh_r[i] = static_cast<float>(std::cos(wh_ang));
+            wh_i[i] = static_cast<float>(std::sin(wh_ang));
             double wq_ang = -M_PI * static_cast<double>(k) / (2.0 * static_cast<double>(S));
             double wq_c = std::cos(wq_ang);
             double wq_s = std::sin(wq_ang);
-            wq_r[k] = static_cast<float>(wq_c);
-            wq_i[k] = static_cast<float>(wq_s);
-            // w_q_nj = w_quarter * (-j): (a+bi)*-j = b - ai
-            wn_r[k] = static_cast<float>(wq_s);
-            wn_i[k] = static_cast<float>(-wq_c);
+            wq_r[i] = static_cast<float>(wq_c);
+            wq_i[i] = static_cast<float>(wq_s);
+            wn_r[i] = static_cast<float>(wq_s);
+            wn_i[i] = static_cast<float>(-wq_c);
         }
     }
 
     if (has_r2) {
         // r2 cleanup stage at stride = N/2 (= 2^(log2_N - 1)).
         // Twiddle: exp(-2 pi i k / N) for k in [0, N/2).
+        // Stored tile-padded to the next multiple of kTileElems (by make_ plan).
         const uint32_t stride_r2 = N / 2u;
         out.r2_cleanup_r.assign(stride_r2, 0.0f);
         out.r2_cleanup_i.assign(stride_r2, 0.0f);

@@ -58,30 +58,24 @@ constexpr uint32_t IN_TILE_R4_STAGES =
 constexpr uint32_t CROSS_TILE_R4_STAGES = (LOG2_N / 2u) - IN_TILE_R4_STAGES;
 constexpr bool HAS_R2_CLEANUP = (LOG2_N & 1u) == 1u;
 
-// COUNTING MODEL (mirrors spl_compute.cpp's pattern):
-// Each "butterfly iteration" in this compute loop processes exactly ONE
-// tile's worth of elements via SFPU vectorization — so a single call does
-// 256 r4 element-butterflies in parallel (the 1024-elem tile holds 4
-// stride-S lanes of 256 butterflies each, packed as X0..X3 CBs).
+// COUNTING MODEL (4-tile batched r4):
+// Each compute call processes 1024 r4 element-butterflies via SFPU
+// vectorization over a full 1024-elem tile.  The reader packs:
+//   - In-tile stage: 4 tiles' worth of butterflies (4 × 256 = 1024
+//     element-bflys) into X0..X3 CBs.  100% SFPU utilization.
+//   - Cross-tile stage: 1 radix-4 butterfly across 4 tiles produces
+//     1024 element-bflys directly.  100% SFPU utilization.
 //
-// In-tile r4 stages: NUM_TILES tiles × IN_TILE_R4_STAGES stages
-//                    each stage processes 1 tile per call (same as r2).
-//   X0..X3 each hold 256 ELEMENTS in a 1024-slot tile.  The SFPU
-//   element-wise ops execute over the full 1024 slots; the upper 768
-//   are computed-and-discarded (reader doesn't gather them).  A
-//   follow-up can batch 4 tiles into one call for 100% SFPU utilization;
-//   first commit prioritizes simplicity of the reader scatter pattern.
-//   This means the EFFECTIVE per-stage SFPU utilization for in-tile r4
-//   is ~25%, vs r2's 50% (EVEN/ODD each hold 512 elements).  The win
-//   comes from halved stage count, not from per-stage SFPU efficiency.
+// Both stage types produce exactly 1 compute call per stage (assuming
+// NUM_TILES == 4; larger N where NUM_TILES > 4 would need multiple
+// 4-tile batches per in-tile stage — out of scope for this commit).
 //
-// Cross-tile r4 stages: at S=1024 (full tile), one r4 butterfly spans
-// 4 tiles.  For NUM_TILES=4 there's 1 such butterfly per stage.
-//   Count: CROSS_TILE_R4_STAGES * (NUM_TILES / 4).
-//   Here X0..X3 are each a full tile's worth of data (100% SFPU use).
-constexpr uint32_t BUTTERFLIES_PER_ROW =
-    IN_TILE_R4_STAGES * NUM_TILES
-    + CROSS_TILE_R4_STAGES * (NUM_TILES / 4u);
+// Total calls per batch row: IN_TILE_R4_STAGES + CROSS_TILE_R4_STAGES
+//                          = LOG2_N / 2 = 6 for N=4096
+// (compared to r2's 44 calls = 10 × 4 in-tile + 2 × 2 cross-tile).
+// => 7x reduction in compute-call orchestration overhead.
+static_assert(NUM_TILES == 4u, "spl_r4_compute first commit requires NUM_TILES=4 (N=4096)");
+constexpr uint32_t BUTTERFLIES_PER_ROW = IN_TILE_R4_STAGES + CROSS_TILE_R4_STAGES;
 // R2 cleanup (LOG2_N odd): N/2 radix-2 butterflies.  Deferred to follow-up.
 
 enum : uint32_t { OP_ADD = 0, OP_SUB = 1, OP_MUL = 2 };

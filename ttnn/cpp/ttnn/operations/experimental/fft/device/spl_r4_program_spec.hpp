@@ -109,6 +109,106 @@ inline const DFBSpecName SYNC{"spl_r4_sync"};
 // (DFBSpecName <-> dfb:: identifier is wired by the ProgramSpec factory;
 // the kernel uses the short names via `dfb::` namespacing.)
 
+inline Group<DFBBinding> reader_bindings() {
+    return Group<DFBBinding>{
+        {.dfb_spec_name = STATE_R, .accessor_name = "state_r", .endpoint_type = DFBEndpointType::PRODUCER},
+        {.dfb_spec_name = STATE_I, .accessor_name = "state_i", .endpoint_type = DFBEndpointType::PRODUCER},
+        {.dfb_spec_name = X0_R, .accessor_name = "x0_r", .endpoint_type = DFBEndpointType::PRODUCER},
+        {.dfb_spec_name = X0_I, .accessor_name = "x0_i", .endpoint_type = DFBEndpointType::PRODUCER},
+        {.dfb_spec_name = X1_R, .accessor_name = "x1_r", .endpoint_type = DFBEndpointType::PRODUCER},
+        {.dfb_spec_name = X1_I, .accessor_name = "x1_i", .endpoint_type = DFBEndpointType::PRODUCER},
+        {.dfb_spec_name = X2_R, .accessor_name = "x2_r", .endpoint_type = DFBEndpointType::PRODUCER},
+        {.dfb_spec_name = X2_I, .accessor_name = "x2_i", .endpoint_type = DFBEndpointType::PRODUCER},
+        {.dfb_spec_name = X3_R, .accessor_name = "x3_r", .endpoint_type = DFBEndpointType::PRODUCER},
+        {.dfb_spec_name = X3_I, .accessor_name = "x3_i", .endpoint_type = DFBEndpointType::PRODUCER},
+        {.dfb_spec_name = W_HALF_R, .accessor_name = "w_half_r", .endpoint_type = DFBEndpointType::PRODUCER},
+        {.dfb_spec_name = W_HALF_I, .accessor_name = "w_half_i", .endpoint_type = DFBEndpointType::PRODUCER},
+        {.dfb_spec_name = W_QUARTER_R, .accessor_name = "w_quarter_r", .endpoint_type = DFBEndpointType::PRODUCER},
+        {.dfb_spec_name = W_QUARTER_I, .accessor_name = "w_quarter_i", .endpoint_type = DFBEndpointType::PRODUCER},
+        {.dfb_spec_name = W_Q_NJ_R, .accessor_name = "w_q_nj_r", .endpoint_type = DFBEndpointType::PRODUCER},
+        {.dfb_spec_name = W_Q_NJ_I, .accessor_name = "w_q_nj_i", .endpoint_type = DFBEndpointType::PRODUCER},
+        {.dfb_spec_name = Y_OUT_R, .accessor_name = "y_out_r", .endpoint_type = DFBEndpointType::CONSUMER},
+        {.dfb_spec_name = Y_OUT_I, .accessor_name = "y_out_i", .endpoint_type = DFBEndpointType::CONSUMER},
+        {.dfb_spec_name = SYNC, .accessor_name = "sync", .endpoint_type = DFBEndpointType::PRODUCER},
+    };
+}
+
+inline Group<DFBBinding> writer_bindings() {
+    return Group<DFBBinding>{
+        {.dfb_spec_name = STATE_R, .accessor_name = "state_r", .endpoint_type = DFBEndpointType::CONSUMER},
+        {.dfb_spec_name = STATE_I, .accessor_name = "state_i", .endpoint_type = DFBEndpointType::CONSUMER},
+        {.dfb_spec_name = SYNC, .accessor_name = "sync", .endpoint_type = DFBEndpointType::CONSUMER},
+    };
+}
+
+inline Group<DFBBinding> compute_bindings() {
+    // Compute consumes X0..X3 and 3 twiddles, produces Y_OUT, and uses
+    // A1..D1 + TW + TMP as internal scratch (both producer and consumer).
+    return Group<DFBBinding>{
+        {.dfb_spec_name = X0_R, .accessor_name = "x0_r", .endpoint_type = DFBEndpointType::CONSUMER},
+        {.dfb_spec_name = X0_I, .accessor_name = "x0_i", .endpoint_type = DFBEndpointType::CONSUMER},
+        {.dfb_spec_name = X1_R, .accessor_name = "x1_r", .endpoint_type = DFBEndpointType::CONSUMER},
+        {.dfb_spec_name = X1_I, .accessor_name = "x1_i", .endpoint_type = DFBEndpointType::CONSUMER},
+        {.dfb_spec_name = X2_R, .accessor_name = "x2_r", .endpoint_type = DFBEndpointType::CONSUMER},
+        {.dfb_spec_name = X2_I, .accessor_name = "x2_i", .endpoint_type = DFBEndpointType::CONSUMER},
+        {.dfb_spec_name = X3_R, .accessor_name = "x3_r", .endpoint_type = DFBEndpointType::CONSUMER},
+        {.dfb_spec_name = X3_I, .accessor_name = "x3_i", .endpoint_type = DFBEndpointType::CONSUMER},
+        {.dfb_spec_name = W_HALF_R, .accessor_name = "w_half_r", .endpoint_type = DFBEndpointType::CONSUMER},
+        {.dfb_spec_name = W_HALF_I, .accessor_name = "w_half_i", .endpoint_type = DFBEndpointType::CONSUMER},
+        {.dfb_spec_name = W_QUARTER_R, .accessor_name = "w_quarter_r", .endpoint_type = DFBEndpointType::CONSUMER},
+        {.dfb_spec_name = W_QUARTER_I, .accessor_name = "w_quarter_i", .endpoint_type = DFBEndpointType::CONSUMER},
+        {.dfb_spec_name = W_Q_NJ_R, .accessor_name = "w_q_nj_r", .endpoint_type = DFBEndpointType::CONSUMER},
+        {.dfb_spec_name = W_Q_NJ_I, .accessor_name = "w_q_nj_i", .endpoint_type = DFBEndpointType::CONSUMER},
+        {.dfb_spec_name = Y_OUT_R, .accessor_name = "y_out_r", .endpoint_type = DFBEndpointType::PRODUCER},
+        {.dfb_spec_name = Y_OUT_I, .accessor_name = "y_out_i", .endpoint_type = DFBEndpointType::PRODUCER},
+        {.dfb_spec_name = A1_R, .accessor_name = "a1_r", .endpoint_type = DFBEndpointType::PRODUCER},
+        {.dfb_spec_name = A1_R, .accessor_name = "a1_r", .endpoint_type = DFBEndpointType::CONSUMER},
+        {.dfb_spec_name = A1_I, .accessor_name = "a1_i", .endpoint_type = DFBEndpointType::PRODUCER},
+        {.dfb_spec_name = A1_I, .accessor_name = "a1_i", .endpoint_type = DFBEndpointType::CONSUMER},
+        {.dfb_spec_name = B1_R, .accessor_name = "b1_r", .endpoint_type = DFBEndpointType::PRODUCER},
+        {.dfb_spec_name = B1_R, .accessor_name = "b1_r", .endpoint_type = DFBEndpointType::CONSUMER},
+        {.dfb_spec_name = B1_I, .accessor_name = "b1_i", .endpoint_type = DFBEndpointType::PRODUCER},
+        {.dfb_spec_name = B1_I, .accessor_name = "b1_i", .endpoint_type = DFBEndpointType::CONSUMER},
+        {.dfb_spec_name = C1_R, .accessor_name = "c1_r", .endpoint_type = DFBEndpointType::PRODUCER},
+        {.dfb_spec_name = C1_R, .accessor_name = "c1_r", .endpoint_type = DFBEndpointType::CONSUMER},
+        {.dfb_spec_name = C1_I, .accessor_name = "c1_i", .endpoint_type = DFBEndpointType::PRODUCER},
+        {.dfb_spec_name = C1_I, .accessor_name = "c1_i", .endpoint_type = DFBEndpointType::CONSUMER},
+        {.dfb_spec_name = D1_R, .accessor_name = "d1_r", .endpoint_type = DFBEndpointType::PRODUCER},
+        {.dfb_spec_name = D1_R, .accessor_name = "d1_r", .endpoint_type = DFBEndpointType::CONSUMER},
+        {.dfb_spec_name = D1_I, .accessor_name = "d1_i", .endpoint_type = DFBEndpointType::PRODUCER},
+        {.dfb_spec_name = D1_I, .accessor_name = "d1_i", .endpoint_type = DFBEndpointType::CONSUMER},
+        {.dfb_spec_name = TW_R, .accessor_name = "tw_r", .endpoint_type = DFBEndpointType::PRODUCER},
+        {.dfb_spec_name = TW_R, .accessor_name = "tw_r", .endpoint_type = DFBEndpointType::CONSUMER},
+        {.dfb_spec_name = TW_I, .accessor_name = "tw_i", .endpoint_type = DFBEndpointType::PRODUCER},
+        {.dfb_spec_name = TW_I, .accessor_name = "tw_i", .endpoint_type = DFBEndpointType::CONSUMER},
+        {.dfb_spec_name = TMP_R, .accessor_name = "tmp_r", .endpoint_type = DFBEndpointType::PRODUCER},
+        {.dfb_spec_name = TMP_R, .accessor_name = "tmp_r", .endpoint_type = DFBEndpointType::CONSUMER},
+        {.dfb_spec_name = TMP_I, .accessor_name = "tmp_i", .endpoint_type = DFBEndpointType::PRODUCER},
+        {.dfb_spec_name = TMP_I, .accessor_name = "tmp_i", .endpoint_type = DFBEndpointType::CONSUMER},
+    };
+}
+
+inline KernelSpec make_compute(uint32_t log2_N, uint32_t num_tiles) {
+    ComputeGen1Config gen1{.fpu_math_fidelity = MathFidelity::HiFi4, .enable_32_bit_dest = true};
+    for (const auto& name : {X0_R, X0_I, X1_R, X1_I, X2_R, X2_I, X3_R, X3_I,
+                             W_HALF_R, W_HALF_I, W_QUARTER_R, W_QUARTER_I,
+                             W_Q_NJ_R, W_Q_NJ_I,
+                             A1_R, A1_I, B1_R, B1_I, C1_R, C1_I, D1_R, D1_I,
+                             TW_R, TW_I, TMP_R, TMP_I}) {
+        gen1.unpack_modes.emplace(name, UnpackMode::UnpackToDest);
+    }
+    ComputeHardwareConfig compute_hw = std::move(gen1);
+    return KernelSpec{
+        .unique_id = COMPUTE,
+        .source =
+            "ttnn/cpp/ttnn/operations/experimental/fft/device/kernels/compute/spl_r4_compute.cpp",
+        .compiler_options = {.opt_level = KernelBuildOptLevel::O3},
+        .dfb_bindings = compute_bindings(),
+        .compile_time_args = {{"log2_N", log2_N}, {"num_tiles_per_row", num_tiles}},
+        .runtime_arg_schema = {.runtime_arg_names = {"batch_per_core"}},
+        .hw_config = std::move(compute_hw)};
+}
+
 inline Group<DataflowBufferSpec> make_dataflow_buffers(uint32_t num_tiles) {
     const auto fp32 = [](const DFBSpecName& name, uint32_t entries, uint32_t bytes = kTileBytesFp32) {
         return DataflowBufferSpec{
