@@ -128,6 +128,24 @@ AG = {
     "mlp": (5120, 544, "bf4", "LoFi", "swiglu", 0.98),
 }
 _W = {}
+_SEEN = set()
+
+# IO-6 (NAT, 2026-12-04): the weight caches below are keyed by id(device). The device / mesh_device fixtures are
+# function-scoped, so in one pytest process a later test's device can be allocated at a closed device's address: the
+# same id() then returned the closed device's prepared weight (freed buffers: a segfault in matmul_reduce_scatter after
+# 25 ccl cases). The cache now lives exactly as long as the test's device: cleared before the device closes.
+@pytest.fixture(autouse=True)
+def _weights_live_with_the_device(mesh_device):
+    import os
+
+    log = os.environ.get("AMM_IO6_LOG")
+    if log:
+        with open(log, "a") as f:
+            f.write(f"{__name__} {id(mesh_device)} {'REUSED' if id(mesh_device) in _SEEN else 'new'}\n")
+    _SEEN.add(id(mesh_device))
+    yield
+    _W.clear()
+
 
 
 def ag_weight(mesh, axis, op, line=False):
