@@ -178,6 +178,60 @@ def gate_mul(out: ttnn.Tensor, gate: ttnn.Tensor) -> ttnn.Tensor:
     return _pair_op(OP_GATE, out, gate, ct, ct, 0, ct, 0, list(out.shape))
 
 
+# a52: gate_mul with the gate expanded in the reader from linear_g's [R, 32] bf16 output (column h = local head h,
+# broadcast over the head's columns) instead of the expand matmul's fp32 [R, C] (the same fp32 values: exact).
+# MAGI2_A52_GEXP=0: the expand matmul + gate_mul.
+A36["gexp"] = os.environ.get("MAGI2_A52_GEXP", "1") != "0"
+EW_G = 2
+
+
+def gate_mul_g(out: ttnn.Tensor, g: ttnn.Tensor, head_tiles: int) -> ttnn.Tensor:
+    """gate_mul(out, float(g) @ expand): out [1, 1, R, C] bf16, g [1, 1, R, 32] bf16 (column h: local head h's gate,
+    h < C / (32 * head_tiles)), each head head_tiles column tiles of out -> bf16 [1, 1, R, C]."""
+    assert _ok(out, ttnn.bfloat16) and _ok(g, ttnn.bfloat16), (out.dtype, g.dtype)
+    ct = out.padded_shape[-1] // TILE
+    assert out.shape[-1] == out.padded_shape[-1] and g.padded_shape[-1] == TILE and ct % head_tiles == 0
+    assert ct // head_tiles <= TILE and _rows(g) == _rows(out), (out.padded_shape, g.padded_shape)
+    device = out.device()
+    rt = _rows(out) // TILE
+    res = ttnn.allocate_tensor_on_device(out.shape, ttnn.bfloat16, ttnn.TILE_LAYOUT, device, out.memory_config())
+    io = [out, g, res]
+    key = ("gexp", id(device), rt, ct, head_tiles) + tuple(t.memory_config().buffer_type for t in io)
+    hit = _PROGRAMS.get(key)
+    if hit is None:
+        grid = device.compute_with_storage_grid_size()
+        total = rt * ct
+        _, cores = _plan(total, grid)
+        wd = _work_defines(total, grid)
+        cbs = [_cb(cores, EW_A, 2, ttnn.bfloat16, BF16_TILE), _cb(cores, EW_B, 2, ttnn.float32, F32_TILE),
+               _cb(cores, EW_G, 1, ttnn.bfloat16, BF16_TILE), _cb(cores, EW_OUT, 2, ttnn.bfloat16, BF16_TILE)]  # fmt: skip
+        reader_ct = [EW_A, EW_B, EW_G, ct, head_tiles]
+        reader_ct += ttnn.TensorAccessorArgs(out).get_compile_time_args() + ttnn.TensorAccessorArgs(g).get_compile_time_args()
+        writer_ct = [EW_OUT, 1, ct] + ttnn.TensorAccessorArgs(res).get_compile_time_args()
+        cfg = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True)
+        modes = [ttnn.UnpackToDestMode.Default] * 64
+        modes[EW_B] = ttnn.UnpackToDestMode.UnpackToDestFp32
+        cfg.unpack_to_dest_mode = modes
+        bits = lambda v: f"{f32_bits(v)}u"  # noqa: E731
+        cd = wd + [("EW_OP", str(OP_GATE)), ("B7", bits(7.0)), ("BM7", bits(-7.0)), ("B1702", bits(1.702)),
+                   ("B1", bits(1.0))]  # fmt: skip
+        kernels = [
+            ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "reader_a52_gexp.cpp"), core_ranges=cores,
+                                  compile_time_args=reader_ct, runtime_args=ttnn.RuntimeArgs(),
+                                  common_runtime_args=[0, 0], config=ttnn.ReaderConfigDescriptor(), defines=wd),
+            ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "writer_mhc_mix.cpp"), core_ranges=cores,
+                                  compile_time_args=writer_ct, runtime_args=ttnn.RuntimeArgs(),
+                                  common_runtime_args=[0], config=ttnn.WriterConfigDescriptor(), defines=wd),
+            ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "compute_a36_pair.cpp"), core_ranges=cores,
+                                  compile_time_args=[EW_A, EW_B, EW_OUT], runtime_args=ttnn.RuntimeArgs(),
+                                  config=cfg, defines=cd),
+        ]  # fmt: skip
+        phash = zlib.crc32(repr(key[:1] + key[2:]).encode()) | (0x6D686352 << 32)
+        hit = _PROGRAMS[key] = (kernels, cbs, phash)
+    kernels, cbs, phash = hit
+    return _launch(io, kernels, cbs, phash, [out, g], [res])
+
+
 QK_X, QK_CS, QK_W, QK_RS, QK_N, QK_NR, QK_ROT, QK_Z, QK_OUT = 0, 1, 2, 3, 4, 5, 6, 7, 16
 
 

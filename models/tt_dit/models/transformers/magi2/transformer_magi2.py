@@ -260,13 +260,22 @@ MOE_HEADS = {"on": os.environ.get("MAGI2_MOE_HEADS", "1") != "0"}
 # once instead of three bf16 matmul outputs and two bf16 adds. Lossless path only (bf16 weights); MAGI2_MOE_KCAT=0
 # for the separate linears.
 MOE_KCAT = {"on": os.environ.get("MAGI2_MOE_KCAT", "1") != "0"}
+# a52: MOE_KCAT's matmul with the video block of the modality fc2 only (K 768 + 320 + 320 instead of 768 + 320 + 3 *
+# 320: the other two blocks multiply exact zeros on video rows) on every row, then the MODSPLIT tail row-tiles (the
+# audio / text rows) again with the full K-concatenated weight, written over those rows (eltwise_kernel.patch_rows).
+# Video rows: the same products, another K blocking (summation order). For >= min_rows rows per device; MAGI2_MOE_KSPLIT=0.
+# Opt-in (MAGI2_MOE_KSPLIT=1): no gain measured (254810 -8 ms, 254837 +9 ms, noise ~15 ms; the tail's moe_kcat +
+# matmul eat the K saving).
+MOE_KSPLIT = {"on": os.environ.get("MAGI2_MOE_KSPLIT", "0") == "1", "min_rows": 4096}
 # Attention gate projection (linear_g, 32 local columns: a 1-tile-wide matmul, ~37 us at 928 rows) inside the qkv matmul
 # as one extra 128-column q "head" [q | g, 0 | k | v]: one matmul, nlp_create_qkv_heads splits it (hl + 1 q heads),
 # then q and the gate head are sliced apart. The same bf16 weights and outputs (fp32 accumulation, rounded once to
 # bf16); only the K blocking of the gate columns changes. Lossless path (bf16 weights, one modality or
 # K-concatenated); a26 / a33 (ported by a38), MAGI2_GQKV=1, toggled by the pass test's A/B ("gqkv"). Off: on the a36
 # tip it is slower (252603: 0.4415 -> 0.4442 s per CFG step; the two slices cost more than linear_g's matmul).
-GQKV = {"on": os.environ.get("MAGI2_GQKV", "0") == "1"}
+# a52 "mono": one-modality attentions only (the MoE layers'; the dense layers' multi-modality qkv keeps MODSPLIT, which
+# GQKV's K-concatenated weight would bypass). MAGI2_GQKV_MONO=1.
+GQKV = {"on": os.environ.get("MAGI2_GQKV", "0") == "1", "mono": os.environ.get("MAGI2_GQKV_MONO", "0") == "1"}
 # Column-split mHC residual (PreviewBlock): each TP device keeps only its 768 columns of each of the 4 streams
 # (PreviewLayer._forward_colsplit). Stream mixes on the local columns; row statistics (mHC sum of squares and
 # projection, pre-norm sum of squares) as local partials summed over TP in fp32 (MeshLayout.tp_sum); the normalised
@@ -415,7 +424,8 @@ class PreviewAttention(Module):
     def _gqkv_ok(self, m) -> bool:
         """GQKV applies: bf16 weights, the gate fits one head, one modality or the K-concatenated layout."""
         wq, wg = self.linear_qkv.weight.data, self.linear_g.weight.data
-        return (GQKV["on"] and wq.dtype == ttnn.bfloat16 and wg.dtype == ttnn.bfloat16
+        return (GQKV["on"] and (self.num_modality == 1 or not GQKV["mono"])
+                and wq.dtype == ttnn.bfloat16 and wg.dtype == ttnn.bfloat16
                 and self.linear_g.local_out <= HEAD_DIM and self.linear_g.bias is None
                 and (self.num_modality == 1 or (self.linear_qkv.uses_kcat(m))))  # fmt: skip
 
@@ -580,14 +590,25 @@ class PreviewAttention(Module):
         ttnn.deallocate(q_h)
         ttnn.deallocate(k_h)
         out = ttnn.experimental.nlp_concat_heads(self._attend(q, k, v, logical_n))
+        if (heads is None and a36k.A36["gexp"] and a36k.A36["gate"] and a36k._ok(out, ttnn.bfloat16)
+                and a36k._ok(g, ttnn.bfloat16) and g.padded_shape[-1] == 32 and g.padded_shape[-2] == out.padded_shape[-2]
+                and out.padded_shape[-1] == expand.padded_shape[-1] and g.padded_shape[-1] >= expand.shape[-2]):  # fmt: skip
+            got = a36k.checked("gexp", tuple(out.padded_shape), lambda: a36k.gate_mul_g(out, g, HEAD_DIM // 32),
+                               lambda: self._gate_ref(out, g, expand))  # fmt: skip
+            if got is not None:
+                return to_bf16(self.layout.linear_all_reduce(self.linear_proj, got, m))
+        out = self._gate_ref(out, g, expand)
+        return to_bf16(self.layout.linear_all_reduce(self.linear_proj, out, m))
+
+    def _gate_ref(self, out: ttnn.Tensor, g: ttnn.Tensor, expand: ttnn.Tensor) -> ttnn.Tensor:
+        """bf16(out * sigmoid(g @ expand)) (the expand matmul, then gate_mul or the ttnn multiply)."""
         gate = ttnn.matmul(g, expand, dtype=ttnn.float32, compute_kernel_config=self.compute)
         sigmoid = ttnn.UnaryWithParam(ttnn.UnaryOpType.SIGMOID)
         ref = lambda: ttnn.multiply(to_f32(out), gate, input_tensor_b_activations=[sigmoid], dtype=ttnn.bfloat16)  # noqa: E731
         got = None
         if a36k.A36["gate"] and a36k._ok(out, ttnn.bfloat16) and a36k._ok(gate, ttnn.float32):
             got = a36k.checked("gate", tuple(out.padded_shape), lambda: a36k.gate_mul(out, gate), ref)
-        out = got if got is not None else ref()
-        return to_bf16(self.layout.linear_all_reduce(self.linear_proj, out, m))
+        return got if got is not None else ref()
 
     def _qk_a36(self, q_h, k_h, rope, ref):
         """a36: q / k norm + RoPE of a one-modality attention as one op (a36_kernels.qk_norm_rope), checked bitwise
@@ -1831,6 +1852,46 @@ class MultiHeadMoELayer(Module):
                 mod._kcat = None
         return hit[1]
 
+    def _sum_weight_video(self) -> ttnn.Tensor:
+        """[merge; shared fc2; modality fc2's video block] stacked along K: [768 + 320 + 320, 3072] per device (a52
+        MOE_KSPLIT), made on device once (exact copies)."""
+        mod = self.modality_specific_shared_expert_fc2
+        ws = (self.merge_linear.weight.data, self.shared_expert_fc2.weight.data, mod.weight.data)
+        hit = getattr(self, "_sum_wv", None)
+        if hit is None or any(a is not b for a, b in zip(hit[0], ws)):
+            if hit is not None:
+                ttnn.deallocate(hit[1])
+            n = ws[2].shape[-1] // mod.num_modality
+            v = ttnn.slice(ws[2], [0, 0], [ws[2].shape[0], n])
+            hit = self._sum_wv = (ws, ttnn.concat([ws[0], ws[1], v], dim=0))
+            ttnn.deallocate(v)
+        return hit[1]
+
+    def _ones_mask(self) -> ttnn.Tensor:
+        """fp32 [1, 1, 32, 1] ones (moe_kcat's single mask on every row: c unmasked)."""
+        if getattr(self, "_ones", None) is None:
+            self._ones = self.layout.replicated(torch.ones(1, 1, 32, 1), dtype=ttnn.float32)
+        return self._ones
+
+    def _ksplit(self, moe_out, x1, x2, masks, tail) -> ttnn.Tensor:
+        """a52 MOE_KSPLIT: [MoE heads | x1 | x2] @ [merge; shared fc2; modality fc2 video] on every row, the tail
+        row-tiles' full K-concat product written over them; then the TP all-reduce (bf16)."""
+        from . import layers_magi2 as lm
+        from .eltwise_kernel import moe_kcat, patch_rows
+
+        cfg = self.merge_linear.compute
+        xv = moe_kcat(moe_out, x1, x2, [self._ones_mask()])
+        y = matmul(xv, self._sum_weight_video(), compute=cfg, dtype=ttnn.bfloat16)
+        ttnn.deallocate(xv)
+        n0, d1 = tail[0][1] - tail[0][0], (tail[1][0] if len(tail) > 1 else 0)
+        n_out = sum(b - a for a, b in tail)
+        xt = moe_kcat(moe_out, x1, x2, list(masks)[:3], rows=(n0, tail[0][0], d1, n_out))
+        yt = matmul(xt, self._sum_weight(), compute=cfg, dtype=ttnn.bfloat16)
+        ttnn.deallocate(xt)
+        patch_rows(y, yt, n0, tail[0][0], d1)
+        ttnn.deallocate(yt)
+        return to_bf16(self.layout.all_reduce(y))
+
     def forward(self, x: ttnn.Tensor, masks: list[ttnn.Tensor], *, normed: bool = False) -> ttnn.Tensor:
         """`normed`: x is already pre_norm's bf16 output (column-split residual)."""
         sec = self.moe_mlp.sections
@@ -1852,6 +1913,17 @@ class MultiHeadMoELayer(Module):
 
                 x1 = self._swiglu(self.shared_expert_fc1(norm))
                 x2 = self._swiglu(self.modality_specific_shared_expert_fc1(norm, masks))
+                tail = lm.tail_of(masks)
+                if (MOE_KSPLIT["on"] and tail and 1 <= len(tail) <= 2 and not lm.MMRS["on"]
+                        and x2.padded_shape[-2] >= MOE_KSPLIT["min_rows"]):  # fmt: skip
+                    try:
+                        out = self._ksplit(moe_out, x1, x2, masks, tail)
+                        if sec:
+                            sec.mark("shared_experts")
+                        return out
+                    except Exception as e:  # noqa: BLE001 - any rejection: the K-concat on every row from then on
+                        MOE_KSPLIT["on"] = False
+                        logger.warning(f"MoE output K split failed, K-concat on all rows: {type(e).__name__}: {e}")
                 xc = moe_kcat(moe_out, x1, x2, list(masks)[:3])
                 w, cfg, out = self._sum_weight(), self.merge_linear.compute, None
                 if lm.MMRS["on"] and self.layout.tp > 1:
@@ -2758,6 +2830,9 @@ class PreviewSequencePair:
         t0, t1 = getattr(first.masks, "tail", None), getattr(second.masks, "tail", None)
         if t0 and t1:  # a46 (MODSPLIT): each sequence's tail row-tiles, the second's after the first's rows
             self.masks.tail = [t0[0], (r0 // 32 + t1[0][0], r0 // 32 + t1[0][1])]
+        t0, t1 = getattr(first.masks, "tail_real", None), getattr(second.masks, "tail_real", None)
+        if t0 and t1:  # a52 (A52 tailreal): the audio / text row-tiles only
+            self.masks.tail_real = [t0[0], (r0 // 32 + t1[0][0], r0 // 32 + t1[0][1])]
         if getattr(first.masks, "onehot", None) is not None and getattr(second.masks, "onehot", None) is not None:
             self.masks.onehot = cat(first.masks.onehot, second.masks.onehot)
         if getattr(first.masks, "bf16", None) is not None and getattr(second.masks, "bf16", None) is not None:

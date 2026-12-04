@@ -26,6 +26,13 @@ FORCE_INLINE uint32_t tile_word(uint32_t t, uint32_t c) {
 constexpr uint32_t FP = 4096, BP = 2048;
 // scratch: masks (fp32) at 0 .. 2, then x (bf16) and a zero bf16 tile
 constexpr uint32_t OFF_X = 3 * FP, OFF_ZERO = 3 * FP + BP, RAW_TILES = 5;  // in fp32 pages (rounded up)
+// a52 (A52_REMAP): output row-tile r comes from source row-tile D0 + r (r < N0) or D1 + r - N0 (x and masks), i.e.
+// the K-concat of two row-tile ranges of x without slicing them out first
+#ifdef A52_REMAP
+FORCE_INLINE uint32_t src_row(uint32_t r) { return r < A52_N0 ? A52_D0 + r : A52_D1 + (r - A52_N0); }
+#else
+FORCE_INLINE uint32_t src_row(uint32_t r) { return r; }
+#endif
 }  // namespace
 
 void kernel_main() {
@@ -75,8 +82,9 @@ void kernel_main() {
 #endif
     for (uint32_t p = start_pos; p < start_pos + num_pos; ++p) {
         const uint32_t r = p / Ct;
+        const uint32_t xp = src_row(r) * Ct + (p - r * Ct);  // x's page (p without A52_REMAP)
         if (r != cur_r) {
-            const uint32_t rm = r % RTM;
+            const uint32_t rm = src_row(r) % RTM;
             noc.async_read(s_m0, cbraw, FP, {.page_id = rm}, {.offset_bytes = 0});
             if constexpr (M > 1) {
                 noc.async_read(s_m1, cbraw, FP, {.page_id = rm}, {.offset_bytes = FP});
@@ -114,7 +122,7 @@ void kernel_main() {
         if (ucode != 0xFF) {
             for (uint32_t k = 0; k < M; ++k) {
                 if (k == ucode) {
-                    noc.async_read(s_x, cbo, BP, {.page_id = p}, {.offset_bytes = k * BP});
+                    noc.async_read(s_x, cbo, BP, {.page_id = xp}, {.offset_bytes = k * BP});
                 } else {
                     noc_async_read(zero_noc, out_base + k * BP, BP);
                 }
@@ -122,7 +130,7 @@ void kernel_main() {
             noc.async_read_barrier();
             noc_async_read_barrier();
         } else {
-            noc.async_read(s_x, cbraw, BP, {.page_id = p}, {.offset_bytes = OFF_X});
+            noc.async_read(s_x, cbraw, BP, {.page_id = xp}, {.offset_bytes = OFF_X});
             noc.async_read_barrier();
 #if A46_RUNS
             for (uint32_t k = 0; k < M; ++k) {

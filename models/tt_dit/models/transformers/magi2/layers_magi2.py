@@ -93,6 +93,13 @@ MMRS = {"on": os.environ.get("MAGI2_MMRS", "0") == "1"}
 # row-tiles that hold audio / text rows (MagiLinear._modsplit), for >= min_rows rows. MAGI2_MODSPLIT=1 (opt-in until
 # measured).
 MODSPLIT = {"on": os.environ.get("MAGI2_MODSPLIT", "1") != "0", "min_rows": 4096}
+# a52 (stage 4, full-size linears). "remap": the MODSPLIT tail's K-concat input built straight from x's tail row-tiles
+# (mask_kcat with a row remap) instead of 2 slices + a concat + mask_kcat (data movement only, bit-identical).
+# "tune": exact-shape blockings (MM_TUNE, filled from the a52 sweep) before MM_BIG. MAGI2_A52_REMAP=0 /
+# MAGI2_A52_TUNE=0: off.
+A52 = {"remap": os.environ.get("MAGI2_A52_REMAP", "1") != "0", "tune": os.environ.get("MAGI2_A52_TUNE", "1") != "0",
+       # tail = the row-tiles holding audio / text rows only, not the padding after them (tail_of); opt-in
+       "tailreal": os.environ.get("MAGI2_A52_TAILREAL", "0") == "1"}
 # a46: the low-precision configuration's fused pre-norms only below this many rows per device; above it the exact
 # norms (norm_apply), which lets the column-split residual run in LP too (job 254290, full size: LP CFG step 2.317 ->
 # 2.141 s, PCC 0.9995 vs the fused norms). MAGI2_LP_NORM_ROWS=0: fused at every size (as before).
@@ -223,7 +230,28 @@ MM_BIG_CFG: dict[tuple, tuple] = {  # job 254109 (b04u08, 160 W): ms current -> 
     (288, 20, *_BF): ("mm", 12, 10, 8, 8, 8, 2, 2),  # modality fc1 K-concat 2.60 -> 1.23
     (64, 96, *_BF): ("mm", 12, 10, 8, 8, 8, 2, 2),  # MoE output K-concat 1.76 -> 1.63
     (384, 2, *(("DataType.FLOAT32",) * 3)): ("mm", 12, 10, 8, 8, 2, 2, 2),  # post-adapter fp32 2.99 -> 2.30
+    (44, 96, *_BF): ("mm", 12, 10, 8, 4, 8, 2, 2),  # a52 MoE output, video K (MOE_KSPLIT): not swept
+    (96, 76, *_BF): ("mm", 12, 10, 8, 8, 8, 2, 2),  # a52 qkv + gate head (GQKV): not swept
 }
+# a52 sweeps 254810 (14,496 rows) / 254814 (row split, 14,592 rows), TDP off, ms current -> chosen (same winner in
+# both); used with A52["tune"] (MAGI2_A52_TUNE=0: the a46 entries above)
+MM_BIG_A52: dict[tuple, tuple] = {
+    (96, 72, *_BF): ("mm", 12, 10, 8, 8, 4, 1, 4),  # MoE-layer qkv 1.76 -> 1.68 / 1.84 -> 1.82
+    (24, 96, *_BF): ("mm", 12, 10, 8, 8, 4, 1, 4),  # attention proj 0.86 -> 0.74 / 0.90 -> 0.77 (was ttnn's wide config)
+    (96, 128, *_BF): ("mm", 12, 10, 16, 8, 4, 1, 4),  # dense up_gate video 2.96 -> 2.86 / 3.25 -> 3.10
+    (64, 96, *_BF): ("mm", 12, 10, 8, 8, 4, 1, 4),  # MoE output K-concat 1.64 -> 1.51 / 1.75 -> 1.56
+    (44, 96, *_BF): ("mm", 12, 10, 8, 4, 4, 1, 4),  # MoE output video K (MOE_KSPLIT) 1.26 -> 1.16 / 1.28 -> 1.21
+}
+# MODSPLIT tails (1,024 .. min_rows rows: 1,280 rows, 2,048 with the row split), with A52["tune"]
+MM_TAIL_A52: dict[tuple, tuple] = {
+    (288, 1, *_BF): ("mm", 12, 10, 8, 8, 1, 1, 1),  # dense linear_g tail 0.48 -> 0.19 / 0.23 -> 0.23
+    (288, 128, *_BF): ("mm", 12, 10, 8, 8, 4, 1, 4),  # dense up_gate tail 0.79 -> 0.76 / 1.44 -> 1.30
+    (288, 20, *_BF): ("mm", 12, 10, 8, 4, 8, 2, 2),  # modality fc1 tail 0.18 -> 0.18 / 0.29 -> 0.25
+}
+# a52: exact-shape blockings (M tiles, K tiles, N tiles, in dtype, weight dtype, out dtype) -> MM_BIG_CFG format,
+# looked up first with A52["tune"] at any row count (the MODSPLIT tails' 1,280 rows too). Filled by
+# test_a52_full.py's sweep (in-job) or the table below.
+MM_TUNE: dict[tuple, tuple] = {}
 # the low-precision configuration's bf8 weights (MM_BF8): the same blockings (not swept separately)
 MM_BIG_CFG.update({(k, n, a, "DataType.BFLOAT8_B", o): c for (k, n, a, w, o), c in list(MM_BIG_CFG.items())
                    if w == "DataType.BFLOAT16"})  # fmt: skip
@@ -231,12 +259,33 @@ MM_BIG_CFG.update({(k, n, a, "DataType.BFLOAT8_B", o): c for (k, n, a, w, o), c 
 
 def _big_matmul(x: ttnn.Tensor, w: ttnn.Tensor, compute, dtype):
     xs, ws = list(x.padded_shape), list(w.padded_shape)
-    if any(d != 1 for d in xs[:-2]) or xs[-2] < MM_BIG["min_rows"]:
+    if any(d != 1 for d in xs[:-2]):
         return None
     k, n, m = xs[-1] // TILE, ws[-1] // TILE, xs[-2] // TILE
-    cfg = MM_BIG_CFG.get((k, n, str(x.dtype), str(w.dtype), str(dtype)))
+    dts = (str(x.dtype), str(w.dtype), str(dtype))
+    tune = A52["tune"]
+    cfg = MM_TUNE.get((m, k, n, *dts)) if tune and MM_TUNE else None
+    if cfg is None:
+        if xs[-2] < MM_BIG["min_rows"]:
+            if not tune or xs[-2] < 512:
+                return None
+            cfg = MM_TAIL_A52.get((k, n, *dts[:1], "DataType.BFLOAT16", *dts[2:])) if dts[1] in (
+                "DataType.BFLOAT16", "DataType.BFLOAT8_B") else None
+        else:
+            key = (k, n, *dts)
+            key16 = (k, n, dts[0], "DataType.BFLOAT16", dts[2])
+            cfg = (MM_BIG_A52.get(key16) if tune and dts[1] in ("DataType.BFLOAT16", "DataType.BFLOAT8_B") else None) \
+                or MM_BIG_CFG.get(key)  # fmt: skip
     if cfg is None:
         return None
+    return run_mm_cfg(x, w, cfg, compute, dtype)
+
+
+def run_mm_cfg(x: ttnn.Tensor, w: ttnn.Tensor, cfg: tuple, compute, dtype) -> ttnn.Tensor:
+    """x @ w with a blocking in MM_BIG_CFG's format ("mm", ... minimal_matmul / "mc2d", ... 2D multicast)."""
+    m, n = x.padded_shape[-2] // TILE, w.padded_shape[-1] // TILE
+    if cfg[0] == "auto":
+        return ttnn.matmul(x, w, dtype=dtype, compute_kernel_config=compute)
     if cfg[0] == "mm":
         _, gx, gy, mb, kb, nb, sh, sw = cfg
         mc = ttnn.MinimalMatmulConfig(M_block_size=mb, K_block_size=kb, N_block_size=nb, subblock_h=sh, subblock_w=sw,
@@ -464,6 +513,14 @@ class ModalityMasks(list):
     onehot: ttnn.Tensor | None = None
     bf16: list[ttnn.Tensor] | None = None  # the same masks in bf16 (MagiLinear's K-concatenated inputs)
     tail: list[tuple[int, int]] | None = None  # a46: row-tile ranges with modality != 0 rows on some device
+    tail_real: list[tuple[int, int]] | None = None  # a52: ... with audio / text rows (padding rows excluded)
+
+
+def tail_of(masks) -> list[tuple[int, int]] | None:
+    """The MODSPLIT tail row-tile ranges: audio / text rows only with A52["tailreal"] (the padding rows then take the
+    video weight's product instead of zeros; they are never read back), else every row-tile with modality != 0."""
+    t = getattr(masks, "tail_real", None) if A52["tailreal"] else None
+    return t if t else getattr(masks, "tail", None)
 
 
 def modality_masks(modality_of_row: torch.Tensor, layout: MeshLayout, num_modality: int = 3,
@@ -480,6 +537,10 @@ def modality_masks(modality_of_row: torch.Tensor, layout: MeshLayout, num_modali
         other = (modality_of_row.view(sp, local) != 0).any(dim=0).nonzero()
         if len(other):
             masks.tail = [(int(other.min()) // TILE, local // TILE)]
+        # a52: the row-tiles with audio / text rows only (not the padding rows after them)
+        real = (modality_of_row.view(sp, local) > 0).any(dim=0).nonzero()
+        if len(real):
+            masks.tail_real = [(int(real.min()) // TILE, int(real.max()) // TILE + 1)]
     if not extras:
         return masks
     masks.bf16 = [layout.rows(h, dtype=ttnn.bfloat16) for h in host]
@@ -836,9 +897,24 @@ class MagiLinear(Module):
         matmul and written over y's rows in place. Video rows: the same products, another K blocking."""
         from .eltwise_kernel import mask_kcat, patch_rows
 
-        tail = masks.tail
+        tail = tail_of(masks)
         assert 1 <= len(tail) <= 2
         y = matmul(x, self._w0(), compute=self.compute, dtype=dtype)
+        n0 = tail[0][1] - tail[0][0]
+        d1 = tail[1][0] if len(tail) > 1 else 0
+        xc = None
+        if A52["remap"]:
+            try:
+                xc = mask_kcat(x, list(masks)[: self.num_modality], rows=(n0, tail[0][0], d1, sum(b - a for a, b in tail)))
+            except Exception as e:  # noqa: BLE001 - any rejection: the slices + concat from then on
+                A52["remap"] = False
+                logger.warning(f"a52 row-remapped mask_kcat failed, using slices: {type(e).__name__}: {e}")
+        if xc is not None:
+            yt = matmul(xc, self._kcat_weight(), compute=self.compute, dtype=dtype)
+            ttnn.deallocate(xc)
+            patch_rows(y, yt, n0, tail[0][0], d1)
+            ttnn.deallocate(yt)
+            return y
         cache = masks.__dict__.setdefault("_tail_masks", {})
         key = (tuple(tail), self.num_modality)
         if key not in cache:
@@ -852,8 +928,6 @@ class MagiLinear(Module):
         yt = matmul(xc, self._kcat_weight(), compute=self.compute, dtype=dtype)
         for t in (*xs, xt, xc) if len(xs) > 1 else (xt, xc):
             ttnn.deallocate(t)
-        n0 = tail[0][1] - tail[0][0]
-        d1 = tail[1][0] if len(tail) > 1 else 0
         patch_rows(y, yt, n0, tail[0][0], d1)
         ttnn.deallocate(yt)
         return y
@@ -865,7 +939,7 @@ class MagiLinear(Module):
         uses_kcat: y = [m_0 x | m_1 x | m_2 x] @ [W_0; W_1; W_2] with the bf16 row masks m: each row's sum holds
         only its modality's products (the rest are exact zeros), rounded once to `dtype` as before."""
         if self.uses_kcat(masks):
-            if (MODSPLIT["on"] and weight is None and getattr(masks, "tail", None)
+            if (MODSPLIT["on"] and weight is None and tail_of(masks)
                     and x.padded_shape[-2] >= MODSPLIT["min_rows"] and _eltwise_ok(x)):  # fmt: skip
                 try:
                     return self._modsplit(x, masks, dtype)
