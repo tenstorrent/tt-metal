@@ -525,9 +525,9 @@ constexpr uint32_t kSdpaFixedMaxBits = 0;
 // LREG13 = (B - C) - A * c, so the pack-thread exp computes exp(scale * x - c).
 ALWI void sdpa_fixed_max_exp_bias() {
     if constexpr (kSdpaFixedMax) {
-        constexpr float c = __builtin_bit_cast(float, kSdpaFixedMaxBits);
-        constexpr float bias = 32500.818359375f - 256.0f * 1.4426950408889634f * c;
-        constexpr uint32_t bits = __builtin_bit_cast(uint32_t, bias);
+        [[maybe_unused]] constexpr float c = __builtin_bit_cast(float, kSdpaFixedMaxBits);
+        [[maybe_unused]] constexpr float bias = 32500.818359375f - 256.0f * 1.4426950408889634f * c;
+        [[maybe_unused]] constexpr uint32_t bits = __builtin_bit_cast(uint32_t, bias);
         PACK((TTI_SFPLOADI(0, 0xA, bits & 0xFFFF)));
         PACK((TTI_SFPLOADI(0, 0x8, bits >> 16)));
         PACK((TTI_SFPCONFIG(0, 13, 0)));
