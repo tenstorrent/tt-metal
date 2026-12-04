@@ -42,7 +42,7 @@ def bank_tensor(mesh, gus, dns, wdtype="bf8"):
 
 
 class PfExperts:
-    def __init__(self, mesh, wt, *, slot=None, mb: int = 8, fid: str = "hifi4", wdtype: str = "bf8"):
+    def __init__(self, mesh, wt, *, slot=None, mb: int = 12, fid: str = "hifi4", wdtype: str = "bf8"):
         self.mesh, self.wt, self.mb, self.fid = mesh, wt, mb, fid
         self.wfmt, self.wtb = WDT[wdtype]
         self.slot = slot or (lambda e: e)
@@ -93,17 +93,17 @@ class PfExperts:
             return ttnn.CBDescriptor(total_size=n * page, core_ranges=self.crs, format_descriptors=[
                 ttnn.CBFormatDescriptor(buffer_index=idx, data_format=fmt, page_size=page)])  # fmt: skip
 
-        cbs = [cb(0, ttnn.bfloat16, 2048, 2 * MB * 8), cb(1, self.wfmt, self.wtb, 128), cb(2, ttnn.float32, 4096, MB * 8),
-               cb(3, ttnn.bfloat16, 2048, MB * 4), cb(4, self.wfmt, self.wtb, 32), cb(5, ttnn.float32, 4096, 8)]  # fmt: skip
+        if self.wtb != 1088:
+            raise ValueError("pf_xp: the L1-resident expert block (GU 512 + D 256 tiles) fits L1 only in bf8")
+        cbs = [cb(0, ttnn.bfloat16, 2048, 64), cb(1, self.wfmt, self.wtb, 512), cb(3, ttnn.bfloat16, 2048, MB * 4),
+               cb(4, self.wfmt, self.wtb, 256), cb(5, ttnn.float32, 4096, 16)]  # fmt: skip
         defs = [("PFXP_MB", str(MB)), ("PFXP_WTB", str(self.wtb))]
         kd = lambda src, cfg, extra=(): ttnn.KernelDescriptor(  # noqa: E731
             kernel_source=os.path.join(KDIR, src), source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
             core_ranges=self.crs, compile_time_args=[], runtime_args=rt, defines=defs + list(extra), config=cfg)  # fmt: skip
-        dm = lambda p, noc: ttnn.DataMovementConfigDescriptor(processor=p, noc=noc)  # noqa: E731
-        cc = ttnn.ComputeConfigDescriptor(math_fidelity=FIDS[self.fid], math_approx_mode=False, fp32_dest_acc_en=True)
-        modes = [ttnn.UnpackToDestMode.Default] * 64
-        modes[2] = ttnn.UnpackToDestMode.UnpackToDestFp32
-        cc.unpack_to_dest_mode = ttnn._ttnn.program_descriptor.VectorUnpackToDestMode(modes)
+        dm = lambda p, noc: ttnn.DataMovementConfigDescriptor(processor=p, noc=noc)
+        cc = ttnn.ComputeConfigDescriptor(math_fidelity=FIDS[self.fid], math_approx_mode=False, fp32_dest_acc_en=True,
+                                          dst_full_sync_en=True)  # fmt: skip
         prog = ttnn.ProgramDescriptor(
             kernels=[
                 kd("pf_xp_dm.cpp", dm(ttnn.DataMovementProcessor.RISCV_0, ttnn.NOC.RISCV_0_default), [("PFXP_READER", "1")]),

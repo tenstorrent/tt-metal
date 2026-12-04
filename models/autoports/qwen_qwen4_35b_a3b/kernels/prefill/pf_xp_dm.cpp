@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 // SPDX-License-Identifier: Apache-2.0
-// Prefill routed experts (pf_xp.hpp): data movement. -DPFXP_READER: X + GU + D weight reads; otherwise the Y writer.
+// Prefill routed experts (pf_xp.hpp): data movement. -DPFXP_READER: GU / D weight + X reads; otherwise the Y writer.
 #include <cstdint>
 
 #include "api/dataflow/dataflow_api.h"
@@ -12,6 +12,19 @@ namespace {
 FORCE_INLINE uint64_t page(uint32_t addr, uint32_t pg_bytes, uint32_t p) {
     return get_noc_addr_from_bank_id<true>(p % NUM_DRAM_BANKS, addr + (p / NUM_DRAM_BANKS) * pg_bytes);
 }
+#if defined(PFXP_READER)
+FORCE_INLINE void x_row(uint32_t x_addr, uint32_t rt) {
+    for (uint32_t c = 0; c < KT / XC; c++) {
+        cb_reserve_back(CB_X, XC);
+        uint32_t d = get_write_ptr(CB_X);
+        for (uint32_t k = 0; k < XC; k++) {
+            noc_async_read(page(x_addr, X_TB, rt * KT + c * XC + k), d + k * X_TB, X_TB);
+        }
+        noc_async_read_barrier();
+        cb_push_back(CB_X, XC);
+    }
+}
+#endif
 }  // namespace
 
 void kernel_main() {
@@ -25,46 +38,46 @@ void kernel_main() {
         const uint32_t mb = get_arg_val<uint32_t>(ARG_ITEMS + 3 * it + 2);
 #if defined(PFXP_READER)
         const uint32_t eb = w_base + slot * 96 * W_TB;  // this expert's block in every bank
-        for (uint32_t kb = 0; kb < KB; kb++) {
-            cb_reserve_back(CB_X, MB * KBT);
-            uint32_t d = get_write_ptr(CB_X);
-            for (uint32_t r = 0; r < mb; r++) {
-                for (uint32_t k = 0; k < KBT; k++) {
-                    noc_async_read(page(x_addr, X_TB, (rt0 + r) * KT + kb * KBT + k), d, X_TB);
-                    d += X_TB;
+        // GU: bank b = j + 4h: gate col j (tiles 0..31) / up col j (32..63) over K tiles 32h.. -> L1 [k][n]
+        cb_reserve_back(CB_W, KT * 8);
+        const uint32_t w = get_write_ptr(CB_W);
+        for (uint32_t b = 0; b < 8; b++) {
+            const uint32_t j = b % 4, h = b / 4;
+            const uint64_t src = get_noc_addr_from_bank_id<true>(b, eb);
+            for (uint32_t t = 0; t < 32; t++) {
+                noc_async_read(src + t * W_TB, w + ((32 * h + t) * 8 + j) * W_TB, W_TB);
+                noc_async_read(src + (32 + t) * W_TB, w + ((32 * h + t) * 8 + 4 + j) * W_TB, W_TB);
+            }
+        }
+        noc_async_read_barrier();
+        cb_push_back(CB_W, KT * 8);
+        x_row(x_addr, rt0);
+        // D: bank b tiles 64 + (nh, k, n4) -> L1 [k][n 64], n = 8b + 4nh + n4 (4 contiguous tiles per (nh, k))
+        cb_reserve_back(CB_DW, 4 * NT);
+        const uint32_t dw = get_write_ptr(CB_DW);
+        for (uint32_t b = 0; b < 8; b++) {
+            const uint64_t src = get_noc_addr_from_bank_id<true>(b, eb + 64 * W_TB);
+            for (uint32_t nh = 0; nh < 2; nh++) {
+                for (uint32_t k = 0; k < 4; k++) {
+                    noc_async_read(src + (nh * 16 + k * 4) * W_TB, dw + (k * NT + 8 * b + 4 * nh) * W_TB, 4 * W_TB);
                 }
             }
-            cb_reserve_back(CB_W, 64);
-            uint32_t w = get_write_ptr(CB_W);
-            const uint32_t h = kb / 4, kl = (kb % 4) * KBT;
-            for (uint32_t n = 0; n < 8; n++) {  // gate 0-3, up 0-3: 8 contiguous K tiles each
-                const uint32_t bank = (n % 4) + 4 * h;
-                const uint32_t t0 = (n < 4 ? 0 : 32) + kl;
-                noc_async_read(get_noc_addr_from_bank_id<true>(bank, eb + t0 * W_TB), w + n * KBT * W_TB, KBT * W_TB);
-            }
-            noc_async_read_barrier();
-            cb_push_back(CB_X, MB * KBT);
-            cb_push_back(CB_W, 64);
         }
-        for (uint32_t g = 0; g < 16; g++) {
-            const uint32_t bank = g / 2, nh = g % 2;
-            cb_reserve_back(CB_DW, 16);
-            noc_async_read(
-                get_noc_addr_from_bank_id<true>(bank, eb + (64 + nh * 16) * W_TB), get_write_ptr(CB_DW), 16 * W_TB);
-            noc_async_read_barrier();
-            cb_push_back(CB_DW, 16);
+        noc_async_read_barrier();
+        cb_push_back(CB_DW, 4 * NT);
+        for (uint32_t r = 1; r < mb; r++) {
+            x_row(x_addr, rt0 + r);
         }
 #else
-        for (uint32_t g = 0; g < 16; g++) {
-            const uint32_t c0 = (g / 2) * 8 + (g % 2) * 4;
-            for (uint32_t r = 0; r < mb; r++) {
-                cb_wait_front(CB_OUT, 4);
-                uint32_t s = get_read_ptr(CB_OUT);
-                for (uint32_t n = 0; n < 4; n++) {
-                    noc_async_write(s + n * Y_TB, page(y_addr, Y_TB, (rt0 + r) * NT + c0 + n), Y_TB);
+        for (uint32_t r = 0; r < mb; r++) {
+            for (uint32_t b = 0; b < 8; b++) {
+                cb_wait_front(CB_OUT, 8);
+                const uint32_t s = get_read_ptr(CB_OUT);
+                for (uint32_t n = 0; n < 8; n++) {
+                    noc_async_write(s + n * Y_TB, page(y_addr, Y_TB, (rt0 + r) * NT + 8 * b + n), Y_TB);
                 }
                 noc_async_writes_flushed();
-                cb_pop_front(CB_OUT, 4);
+                cb_pop_front(CB_OUT, 8);
             }
         }
 #endif

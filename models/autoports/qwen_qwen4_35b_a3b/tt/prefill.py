@@ -66,7 +66,7 @@ class Opts:
         self.moe_chunk = 8192  # tokens per MoE sub-pass (bounds the gathered rows)
         self.router_fp32_x = False  # router matmul on fp32 x (else bf16 x)
         self.xp = "kernel"  # routed experts: "kernel" (kernels/prefill/pf_xp on the decode bank layout) | "loop" (v0)
-        self.xp_mb = 8  # row tiles per expert work item (kernel)
+        self.xp_mb = 12  # row tiles per expert work item (kernel; weights read once per item)
         self.topology = ttnn.Topology.Linear
         for k, v in kw.items():
             assert hasattr(self, k), k
