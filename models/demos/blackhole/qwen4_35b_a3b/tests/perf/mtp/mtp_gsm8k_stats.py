@@ -10,6 +10,7 @@ docs vs GSM8K.  CIs: bootstrap over users (96 per variant).
 """
 
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -47,11 +48,16 @@ def pruned_pr_e(ds, m, K=16384, depth=2):
 STOPS = ("Question:", "<|im_end|>", "<|endoftext|>")  # lm-eval gsm8k ``until`` + the chat / base EOS strings
 
 
-def stop_index(tokens, plen, tk):
-    """token index (in ``tokens``) where the generated text first contains a stop string, else len(tokens)."""
+def stop_index(tokens, plen, tk, solution=False):
+    """token index (in ``tokens``) where the generated text first contains a stop string, else len(tokens); ``solution``: also the newline that
+    ends the first solution (after 'answer is' / '####': the model continues with new questions in formats other than ``Question:``).
+    """
     ids = tokens[plen:].tolist()
     text = tk.decode(ids, skip_special_tokens=False)
-    cut = min((text.find(s_) for s_ in STOPS if s_ in text), default=None)
+    cuts = [text.find(s_) for s_ in STOPS if s_ in text]
+    if solution and (m := re.search(r"(?:answer is|####)[^\n]*\n", text)):
+        cuts.append(m.end() - 1)
+    cut = min(cuts, default=None)
     if cut is None:
         return len(tokens)
     lo, hi = 0, len(ids)
@@ -74,17 +80,22 @@ def main():
     U, P, _ = rk.shape
     i = (ds_.FIRST + torch.arange(P)).view(1, -1)
     m_ans = (i >= (plen.view(-1, 1) - 1)).float()
+    regions = {"all": torch.ones_like(m_ans), "question": 1 - m_ans, "answer": m_ans}
     if variant.startswith(
         "loop"
-    ):  # the model's own generation: origins whose fed token precedes the stop sequence (end of the answer)
+    ):  # the model's own generation: origins whose fed token precedes the stop (lm-eval ``Question:`` / EOS)
         from tokenizers import Tokenizer
 
         tk = Tokenizer.from_file(str(next(Path.home().glob(TOKENIZER_GLOB))))
         toks = torch.cat([d["tokens"] for d in ds])
-        stop = torch.tensor([stop_index(toks[u], int(plen[u]), tk) for u in range(U)])
-        m_ans = m_ans * (i + 1 < stop.view(-1, 1)).float()
-        print(f"generated answer length before the stop sequence: median {(stop - plen).float().median():.0f} tokens")
-    regions = {"all": torch.ones_like(m_ans), "question": 1 - m_ans, "answer": m_ans}
+        for name, sol in (("answer", False), ("solution", True)):  # solution = only up to the end of the first solution
+            stop = torch.tensor([stop_index(toks[u], int(plen[u]), tk, sol) for u in range(U)])
+            regions[name] = m_ans * (i + 1 < stop.view(-1, 1)).float()
+            print(f"generated length before the {name} stop: median {(stop - plen).float().median():.0f} tokens")
+    head = (
+        sys.argv[2] if len(sys.argv) > 2 else "answer"
+    )  # headline region of the json (the one mtp_deep_model.py reads)
+    m_ans = regions[head]
     res = dict(
         users=U,
         positions=int(m_ans.sum()),
@@ -101,10 +112,12 @@ def main():
         )
         for r, m in regions.items()
     }
-    res["chain"], res["trees"] = res["regions"]["answer"]["chain"], res["regions"]["answer"]["trees"]
+    res["chain"], res["trees"] = res["regions"][head]["chain"], res["regions"][head]["trees"]
     if "pr16384_p1_stream" in ds[0]:
         res["pruned16k_answer"] = {d: pruned_pr_e(ds, m_ans, depth=d) for d in (1, 2, 3)}
-    (PROG / f"mtp_deep_{variant}.json").write_text(json.dumps(res, indent=1, default=float))
+    (PROG / f"mtp_deep_{variant}{'sol' if head == 'solution' else ''}.json").write_text(
+        json.dumps(res, indent=1, default=float)
+    )
     docs = json.loads((PROG / "mtp_deep.json").read_text())
     print(
         f"{variant}: {U} users, S={res['S']}, plen median {res['prompt_len_median']:.0f}, answer-region origins {res['positions']}"
