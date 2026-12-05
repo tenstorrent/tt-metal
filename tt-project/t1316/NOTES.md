@@ -61,3 +61,17 @@ Data folder: /home/smarton/fasth3/data/t1316 (ledger #7345): tree-1f60777b73a1, 
 3. Update LIST.txt (time on line 1, measured seconds of jobs 720 and 722, verdicts, what to land first), write a
    `ttp note` starting `LIST:`, `ttp obligation receipt o497 "<files>"`, then result.json (cells: ranked-list, served,
    served-repeat, top-cut-1, top-cut-2, top-cut-3, best-stack, console-row; no_push).
+
+## 03:57 PST 12-05: state at the first hand-off (waiting on the measure)
+- Brightness against the chat's served `sem` clips: serving lifts ErosMax and old-Eros start-picture clips with ToneHold
+  (serving's main aca13af825f1, `ltx_server/h3.py` 1115-1161: frame 0's offset from the picture plus the drift over the
+  next 16 frames, held for the clip, at most 12 levels). This driver's clips are the tree's own output, without it and
+  without the export sharpen, so they read -6 to -7.5 levels where `sem` reads -1.0 / -2.7. Cut and base share it.
+- Serving sets `H3_SOL_ATTN=0` for the Eros files and the ErosMax modes (OFF_ENV, h3.py 154-156): the Sol cuts need the
+  Sol load there plus `H3_SOL_DENSE_STEPS_JOB` per request. Not measured on old Eros (job 722 ran v1t only).
+- LIST.txt section 0 now holds both jobs' seconds and the verdicts of the srv arms (all MISS by the rule's letter: head
+  row on seed 44 for the two-pass arms, fur window rows; one pass 3 forwards loses detail).
+- Detached: `post1316b` (post2.sh) started the sol post step at 03:55:44 PST: exports, rows, pairs, perframe, bgstab of
+  12 pairs, then crops, the table and the page; marker `/home/smarton/fasth3/private/stream-cuts/log/table1.done`;
+  then it waits for the two VBench lists and writes the table again (`post1316b.rc`).
+- Next: the "Next step" section above.
