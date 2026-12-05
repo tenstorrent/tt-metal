@@ -14,7 +14,7 @@
 #include "device/device_event_listener.hpp"
 
 // Blackhole silicon: BRISC halts on an L1 DBE and writes l1_ecc_halt_slot_t::record. Waits detect halts through
-// L1EccHaltWatch.
+// DeviceErrorWatch.
 namespace tt::tt_metal::internal {
 
 // A Tensix BRISC still inside an interrupt handler from an earlier process, and the IRQ it is in (BRISC_INT_NO).

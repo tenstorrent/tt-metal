@@ -485,6 +485,11 @@ protected:
 // and translated coordinates differ, so ARC must convert them to read the record: sends from the first such core too.
 TEST_F(ArcPmmCoreTypeTest, TensixPhysicalCoordsLand) {
     expect_physical_coords_land(tensix_sender());
+    // The halt handler sends on its kernel's NOC, so a message over NOC1 must reach ARC too.
+    Sender noc1 = tensix_sender();
+    noc1.name += " on NOC1";
+    noc1.config = DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::NOC_1};
+    expect_physical_coords_land(noc1);
     const CoreCoord grid = mesh_device_->compute_with_storage_grid_size();
     for (uint32_t x = 1; x < grid.x; x++) {
         const Sender s = tensix_sender(CoreCoord{x, 0});
