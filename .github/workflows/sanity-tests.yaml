@@ -520,7 +520,7 @@ jobs:
       docker-image: ${{ needs.build-artifact.outputs.ci-test-docker-image }}
       wheel-artifact-name: ${{ needs.build-artifact.outputs.wheel-artifact-name }}
       enable-watcher: ${{ inputs.enable-watcher || false }}
-      timeout-minutes-override: ${{ inputs.enable-watcher && 240 || 0 }}
+      timeout-minutes-override: 180  # [DO NOT MERGE] two passes (A/B)
       enable-lightweight-kernel-asserts: ${{ inputs.enable-lightweight-kernel-asserts || false }}
       enable-llk-asserts: ${{ inputs.enable-llk-asserts || false }}
       ref: ${{ needs.resolve-ref.outputs.sha }}
