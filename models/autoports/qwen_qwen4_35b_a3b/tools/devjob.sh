@@ -18,7 +18,11 @@ PD=/home/ubuntu/bringup/devjob.prio.d; mkdir -p $PD
 # aging: flock is not FIFO, so a non-priority job waiting longer than AGE_S (default 3600) becomes a priority job
 W0=$(date +%s); AGED=0
 while true; do
-  flock 9
+  # timed wait, so a waiter that keeps losing the (non-FIFO) lock still re-checks its age
+  if ! flock -w 60 9; then
+    if [ "${PRIO:-0}" != 1 ] && [ $AGED = 0 ] && [ $(( $(date +%s) - W0 )) -gt ${AGE_S:-3600} ]; then AGED=1; echo $$ > $PD/$$; echo "[devjob] aged into priority ($NAME)" >&2; fi
+    continue
+  fi
   [ "${PRIO:-0}" = 1 ] && break
   if [ $AGED = 0 ] && [ $(( $(date +%s) - W0 )) -gt ${AGE_S:-3600} ]; then AGED=1; echo $$ > $PD/$$; echo "[devjob] aged into priority ($NAME)" >&2; fi
   [ $AGED = 1 ] && break
