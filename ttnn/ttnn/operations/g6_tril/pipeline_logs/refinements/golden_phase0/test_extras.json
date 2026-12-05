@@ -1,0 +1,35 @@
+{
+  "eval/golden_tests/g6_tril/test_golden.py::test_op_loose[loose0-plain-1x1x512x512-d0-alignment=tile_aligned-dtype=BFLOAT16-layout=TILE]": {
+    "math_fidelity": null,
+    "gate": "exact"
+  },
+  "eval/golden_tests/g6_tril/test_golden.py::test_op_loose[loose1-special_values-1x1x32x32-d0-alignment=tile_aligned-dtype=BFLOAT16-layout=TILE]": {
+    "gate": "exact",
+    "special_values": true
+  },
+  "eval/golden_tests/g6_tril/test_golden.py::test_op_loose[loose2-special_values-1x1x512x512-d0-alignment=tile_aligned-dtype=BFLOAT16-layout=TILE]": {
+    "gate": "exact",
+    "special_values": true
+  },
+  "eval/golden_tests/g6_tril/test_golden.py::test_op_loose[loose3-diagonals-1x1x512x512-d0-alignment=tile_aligned-dtype=BFLOAT16-layout=TILE]": {
+    "gate": "exact",
+    "diagonals": "[0, -1, 5, 0]"
+  },
+  "eval/golden_tests/g6_tril/test_golden.py::test_op_loose[loose4-diagonals-1x1x512x512-d0-alignment=tile_aligned-dtype=BFLOAT16-layout=TILE]": {
+    "gate": "exact",
+    "diagonals": "[5, 33, 47, 31, 32, -33, 511, 4096, 1099511627776, -512, -100000, -1099511627776]"
+  },
+  "eval/golden_tests/g6_tril/test_golden.py::test_op_loose[loose5-diagonals-shape-1x1x64x96-d5-alignment=tile_aligned-dtype=BFLOAT16-layout=TILE]": {
+    "gate": "exact",
+    "shape": "(1, 1, 64, 96)",
+    "diagonals": "[5, -40]"
+  },
+  "eval/golden_tests/g6_tril/test_golden.py::test_op_loose[loose6-refuse-1x1x512x512-d0-alignment=tile_aligned-dtype=BFLOAT16-layout=TILE]": {
+    "gate": "exact",
+    "refuse": "['diagonal_bool', 'diagonal_float', 'rank3', 'batch2', 'l1']"
+  },
+  "eval/golden_tests/g6_tril/test_golden.py::test_op_loose[loose7-count_ops-1x1x512x512-d0-alignment=tile_aligned-dtype=BFLOAT16-layout=TILE]": {
+    "gate": "exact",
+    "count_ops": true
+  }
+}
