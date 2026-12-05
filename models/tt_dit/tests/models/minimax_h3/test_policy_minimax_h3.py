@@ -715,20 +715,21 @@ def test_vae_tile_overlap_is_32_only_for_a_listed_first_last_job_unless_the_swit
     monkeypatch, tmp_path, expect_error
 ):
     """The video decode overlaps its tiles by 32 px only for a listed one-pass first+last-frame job of listed weights
-    (ErosMax v1t at 10 s 1344x768 in 4 forwards); `H3_VAE_TILE_OVERLAP` overrides both ways. Every job of a pipeline
-    sets the VAE's overlap, so a listed job's 32 px never reaches the next job, an adapter pipeline or the reference
-    weights. Warm-up decodes each listed job once at 32 px, at its own length, and leaves the VAE at its own overlap,
-    also when that decode fails."""
+    (ErosMax v1t in 4 forwards at 10 s 1344x768, 10 s 768x1344 and 5 s 1344x768); `H3_VAE_TILE_OVERLAP` overrides both
+    ways. Every job of a pipeline sets the VAE's overlap, so a listed job's 32 px never reaches the next job, an
+    adapter pipeline or the reference weights. Warm-up decodes each listed job once at 32 px, at its own length, and
+    leaves the VAE at its own overlap, also when that decode fails."""
     frames = {seconds: p.video_latent_num_frames(policy.get_num_frames(seconds)) for seconds in (5, 10, 15)}
     both, eros = ("first", "last"), policy.EROS_MAX_V1_TURBO
-    assert policy.vae_tile_overlap({}, eros, both, frames[10], 1344, 768, 4) == 32
+    for seconds, width, height in ((10, 1344, 768), (10, 768, 1344), (5, 1344, 768)):
+        assert policy.vae_tile_overlap({}, eros, both, frames[seconds], width, height, 4) == 32
     assert policy.vae_tile_overlap({}, eros, ("first", "first_hold", "last"), frames[10], 1344, 768, 4) == 32
     for weights, anchors, seconds, width, height, forwards in (
         (eros, (), 10, 1344, 768, 4),
         (eros, ("first",), 10, 1344, 768, 4),
-        (eros, both, 5, 1344, 768, 4),
-        (eros, both, 15, 1344, 768, 4),
-        (eros, both, 10, 768, 1344, 4),
+        (eros, both, 15, 1344, 768, 4),  # failed the head row on one seed
+        (eros, both, 10, 768, 768, 4),  # decodes the same at both
+        (eros, both, 5, 768, 1344, 4),
         (eros, both, 10, 1344, 768, 8),
         (eros, both, 10, 1344, 768, None),  # a low-res stage or a refine pass ran
         (policy.EROS_MAX_V1_TURBO_MYSTIC, both, 10, 1344, 768, 4),
@@ -738,7 +739,8 @@ def test_vae_tile_overlap_is_32_only_for_a_listed_first_last_job_unless_the_swit
         assert policy.vae_tile_overlap({}, *job) is None, job
         assert policy.vae_tile_overlap({policy.VAE_TILE_OVERLAP_ENV: "32"}, *job) == 32
     assert policy.vae_tile_overlap({policy.VAE_TILE_OVERLAP_ENV: "64"}, eros, both, frames[10], 1344, 768, 4) == 64
-    assert policy.vae_tile_overlap_32_jobs({}, eros) == [(frames[10], 768, 1344)]
+    jobs = [(frames[5], 768, 1344), (frames[10], 768, 1344), (frames[10], 1344, 768)]
+    assert policy.vae_tile_overlap_32_jobs({}, eros) == jobs
     assert policy.vae_tile_overlap_32_jobs({}, None) == []
     assert policy.vae_tile_overlap_32_jobs({policy.VAE_TILE_OVERLAP_ENV: "64"}, eros) == []
 

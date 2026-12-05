@@ -337,8 +337,11 @@ VAE_TILE_OVERLAP_ENV = "H3_VAE_TILE_OVERLAP"
 #: The first+last-frame jobs whose video decode overlaps its tiles by 32 px when the env is unset: per transformer
 #: file (header digest), each `(seconds, width, height, forwards)`, a one-pass job of that many forwards, judged
 #: against 64 from the same noise on two seeds (head position, fur detail, brightness, still-pixel flicker, background
-#: stability). Every other job decodes at the VAE's.
-VAE_TILE_OVERLAP_32: Mapping[str, tuple[tuple[int, int, int, int], ...]] = {EROS_MAX_V1_TURBO: ((10, 1344, 768, 4),)}
+#: stability). Every other job decodes at the VAE's: ErosMax 10 s 768x768 decodes the same at both, and its 15 s
+#: 1344x768 clip failed the head row on one seed.
+VAE_TILE_OVERLAP_32: Mapping[str, tuple[tuple[int, int, int, int], ...]] = {
+    EROS_MAX_V1_TURBO: ((10, 1344, 768, 4), (10, 768, 1344, 4), (5, 1344, 768, 4)),
+}
 
 
 def vae_tile_overlap(
