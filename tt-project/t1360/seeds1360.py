@@ -23,6 +23,7 @@ JOIN = STEP + FADE
 D = "/home/smarton/fasth3/data"
 # (source task, folder, the ltx-rt commit its clips were rendered on)
 SOURCES = [
+    ("1360", D + "/t1360/out/v1t", "f08d45a1ebf1"),   # this task's one blx04 job
     ("1324", "/home/smarton/fasth3/private/head-dip-rate/clips", "f08d45a1ebf1"),
     ("1324", D + "/t1324/out/v1t", "f08d45a1ebf1"),
     ("1317", D + "/t1317/out/v1t", "f08d45a1ebf1"),

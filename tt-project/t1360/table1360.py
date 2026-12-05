@@ -7,7 +7,7 @@ import collections
 import json
 import sys
 
-SRC = ["1317", "1324", "1315", "1328", "1334", "1352", "1280", "1236", "1320", "1321", "1205", "1360"]
+SRC = ["1360", "1317", "1324", "1315", "1328", "1334", "1352", "1280", "1236", "1320", "1321", "1205"]  # this task's own job first: its 8+3 reference is of the same job
 SUF = {"": 0, "-w": 1, "-c1": 2, "-c2": 9}
 WINS = ("text", "leaves")
 
