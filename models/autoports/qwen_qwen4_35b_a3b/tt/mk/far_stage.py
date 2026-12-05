@@ -82,6 +82,9 @@ class ArOut:
     nodata: bool = False
     rects: list = field(default_factory=list)
     rect_addr: object = 0
+    # additive: slice_t > 0 = core k of `cores` gets only result tiles [k slice_t, (k + 1) slice_t) (at their usual
+    # offsets; e.g. the GR glue cores, which read only their own T tiles): 1/len(cores) of the NoC writes (bf16 only)
+    slice_t: int = 0
 
 
 class _CoreProducer:
@@ -253,7 +256,7 @@ class FabricAllReduceStage(Stage):
                       ADDR_SEM=self.addr_sem if self.producers is None else self.addr_sem_p,
                       PUB=int(self.first or self.producers is not None), PB=gm.pb,
                       RESB=gm.resb if gm.f32 else gm.qp * TB, F32=int(gm.f32),
-                      HW_A=self.cb_own, HW_B=self.cb_l[0], HW_OUT=self.cb_red)  # fmt: skip
+                      HW_A=self.cb_own, HW_B=self.cb_l[0], HW_OUT=self.cb_red, SLICE_T=self.out.slice_t)  # fmt: skip
         if self.sched == 1 and self.topology(b) != "torus":
             raise ValueError("the rs schedule needs the torus fabric")
 
@@ -274,6 +277,8 @@ class FabricAllReduceStage(Stage):
             rects += [a[0], a[1], c[0], c[1], (x1 - x0 + 1) * (y1 - y0 + 1)]
         o = self.out
         addr = o.addr.buffer_address() if hasattr(o.addr, "buffer_address") else int(o.addr)
+        if o.slice_t and (o.mcast or o.nodata or gm.f32 or o.slice_t * len(o.cores) != self.ntiles):
+            raise ValueError(f"{self.name}: slice_t needs bf16 unicast data, slice_t x cores = {self.ntiles}")
         if o.mcast:
             xs = [x for x, _ in o.cores]
             ys = [y for _, y in o.cores]

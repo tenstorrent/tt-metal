@@ -261,6 +261,8 @@ FORCE_INLINE void far_send_impl() {
 // order), n_cons, n_cons x (x0, y0, x1, y1, n, dst) (n == 0: unicast to (x0, y0); n > 0: multicast to the rectangle;
 // n bit 16: data only (no semaphore inc), bit 17: semaphore only (no data)). PB: CB page bytes (TB; fp32 mode 4096),
 // RESB: result bytes per lane and segment (QP PB, or less when the last page is padding)
+// SLICE_T > 0 (ArOut.slice_t): unicast consumer k (its index in the entries) gets only the result tiles
+// [k SLICE_T, (k + 1) SLICE_T), still at dst + n V (bf16 only; every consumer still gets the semaphore)
 template <class C>
 FORCE_INLINE void far_recv_impl() {
     constexpr uint32_t NPKT = (C::QP + C::PKT_T - 1) / C::PKT_T;
@@ -343,6 +345,20 @@ FORCE_INLINE void far_recv_impl() {
         for (uint32_t s = 0; s < C::G; s++) {
             const uint32_t src = (C::SCHED == 0 || s == p) ? red : res + s * C::QP * C::PB;
             const uint32_t d = dst + (s * C::S + h * C::QT) * C::V;
+            if constexpr (C::SLICE_T > 0) {
+                if (n == 0) {  // this lane's segment tiles [t0, t0 + QT) within consumer k's [k T, k T + T)
+                    const uint32_t t0 = s * C::S + h * C::QT, k0 = k * C::SLICE_T, k1 = k0 + C::SLICE_T;
+                    const uint32_t lo = t0 > k0 ? t0 : k0;
+                    const uint32_t hi = t0 + C::QT < k1 ? t0 + C::QT : k1;
+                    if (lo < hi) {
+                        noc_async_write(
+                            src + (lo - t0) * C::V,
+                            get_noc_addr(get_arg_val<uint32_t>(a), get_arg_val<uint32_t>(a + 1), dst + lo * C::V),
+                            (hi - lo) * C::V);
+                    }
+                    continue;
+                }
+            }
             if (n == 0) {
                 noc_async_write(src, get_noc_addr(get_arg_val<uint32_t>(a), get_arg_val<uint32_t>(a + 1), d), C::RESB);
             } else {

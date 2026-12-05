@@ -335,7 +335,12 @@ def run(args):
                                   ("moe y", h.moe.ar, h.ybuf_m, "moe.y"))  # fmt: skip
                             # one shared buffer (layer.py): it holds the MoE result after the program
                             for nm, ar, buf, gk in ys[1:] if h.ybuf_m is h.ybuf_a else ys:
-                                w = ttnn.to_torch(ttnn.get_device_tensors(buf)[0]).reshape(len(stream.cores), -1)[0]
+                                w = ttnn.to_torch(ttnn.get_device_tensors(buf)[0]).reshape(len(stream.cores), -1)
+                                if ar.out.slice_t:  # core k holds only its tiles (far_stage.py ArOut.slice_t)
+                                    n = w.shape[1] // len(stream.cores)
+                                    w = torch.cat([w[k, k * n : (k + 1) * n] for k in range(len(stream.cores))])
+                                else:
+                                    w = w[0]
                                 y = ar.unpack(w, B)
                                 print(f"   {fmt(nm, metrics(y, rep(gold[gk])))} rows {_rowdiff(y)}", flush=True)
                         if not qsa and os.environ.get("QMK_LAYER_DBG"):  # GDN in / out buffers (chip 0)
