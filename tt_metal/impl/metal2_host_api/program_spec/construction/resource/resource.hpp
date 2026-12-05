@@ -65,6 +65,10 @@ struct ResolvedTensorParameter {
     // Compile-time LLK metadata derived from the TensorParameter's spec, baked onto the binding token.
     // Always present: a tensor has a dtype and a tile.
     LLKMetadata llk_metadata;
+
+    // Bytes the allocator reserves for the tensor in each L1 bank, baked onto the binding token.
+    // std::nullopt when it is not known at compile time.
+    std::optional<uint32_t> region_size_bytes;
 };
 
 // Register tensor parameters with the Program

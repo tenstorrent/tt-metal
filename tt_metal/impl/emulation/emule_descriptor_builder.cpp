@@ -424,10 +424,12 @@ EmuleProgramDescriptor build_emule_descriptor(Program& program, IDevice* device)
                                                  bool is_per_node,
                                                  uint32_t addr_offset,
                                                  uint32_t /*num_rt*/,
-                                                 const LLKMetadata& llk) {
+                                                 const LLKMetadata& llk,
+                                                 std::optional<uint32_t> region_size_bytes) {
                 // num_rt needs no handling: crta_vararg_offset (below) already counts those words.
-                kd.bindings.tensor.push_back(
-                    TensorBinding{name, cta_off, addr_offset, serialize_llk_metadata(llk, arch), is_per_node});
+                // The emulator embeds the llk string as the token's whole constructor argument list.
+                kd.bindings.tensor.push_back(TensorBinding{
+                    name, cta_off, addr_offset, tensor_binding_token_args(llk, region_size_bytes, arch), is_per_node});
             });
             k.process_prefetcher_pipe_binding_handles([&kd](const std::string& name, uint8_t prefetcher_pipe_id) {
                 kd.bindings.prefetcher_pipe.push_back(PrefetcherPipeBinding{name, prefetcher_pipe_id});

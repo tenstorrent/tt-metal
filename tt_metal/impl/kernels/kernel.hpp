@@ -167,11 +167,17 @@ struct TensorBindingHandle {
     // (We'll need to extend this to something more flexible if additional possibilities are added.)
     bool runtime_field_is_page_size = false;
     LLKMetadata llk_metadata;
+    // Bytes the allocator reserves for the bound tensor in each L1 bank, baked onto the binding token.
+    // std::nullopt when it is not known at compile time.
+    std::optional<uint32_t> region_size_bytes;
     // A per-node allocated tensor has its own base address on every node, so the address lives in each node's
     // RTA buffer at addr_rta_offset, and the binding takes no CRTA words (addr_crta_offset and
     // num_runtime_field_crta_words are unused).
     bool is_per_node = false;
     uint32_t addr_rta_offset = 0;  // byte offset of this binding's base-address slot within each node's RTA buffer
+    // Byte offset of the node's bank index for the bound tensor within each node's RTA buffer.
+    // Set only for an L1 binding of a kernel compiled in LLK debug mode.
+    std::optional<uint32_t> bank_index_rta_offset;
 };
 
 // Metal 2.0: per-kernel resolved scratchpad binding.
@@ -403,7 +409,8 @@ public:
                                             bool is_per_node,
                                             uint32_t addr_offset,
                                             uint32_t num_runtime_field_crta_words,
-                                            const LLKMetadata&)>&) const override;
+                                            const LLKMetadata&,
+                                            std::optional<uint32_t> region_size_bytes)>&) const override;
     const std::vector<TensorBindingHandle>& tensor_binding_handles() const { return tensor_binding_handles_; }
     void process_scratchpad_binding_handles(const std::function<void(
                                                 const std::string& accessor_name,

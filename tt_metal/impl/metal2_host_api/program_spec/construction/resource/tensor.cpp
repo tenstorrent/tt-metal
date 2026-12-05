@@ -34,6 +34,26 @@ LLKMetadata LLKMetadataFromTensorSpec(const TensorSpec& spec) {
     return LLKMetadata{.format = datatype_to_dataformat_converter(spec.data_type()), .tile = spec.tile()};
 }
 
+// Returns the bytes the allocator reserves in each bank for a tensor allocated with the parameter's spec, which is
+// Buffer::aligned_size_per_bank() of that tensor's buffer.
+// Returns std::nullopt for a DRAM tensor, and for a tensor whose shape may vary between enqueues.
+std::optional<uint32_t> RegionSizeBytesFromTensorParameter(
+    const TensorParameter& tensor_parameter, const distributed::MeshDevice& mesh_device) {
+    const TensorSpec& spec = tensor_parameter.spec;
+    const BufferType buffer_type = spec.memory_config().buffer_type();
+    if (buffer_type == BufferType::DRAM || tensor_parameter.relaxations.dynamic_tensor_shape) {
+        return std::nullopt;
+    }
+    const size_t region_size_bytes = spec.compute_consumed_memory_bytes_per_bank(
+        mesh_device.allocator()->get_alignment(buffer_type), mesh_device.allocator()->get_num_banks(buffer_type));
+    TT_FATAL(
+        region_size_bytes < std::numeric_limits<uint32_t>::max(),
+        "TensorParameter '{}' takes {} bytes in each bank, which does not fit in a uint32_t",
+        tensor_parameter.unique_id,
+        region_size_bytes);
+    return static_cast<uint32_t>(region_size_bytes);
+}
+
 }  // namespace
 
 namespace {
@@ -122,7 +142,10 @@ ResolvedTensorParameter ResolveTensorParameterStaticCTAs(
         aligned_page_size,
         std::numeric_limits<uint32_t>::max());
 
-    ResolvedTensorParameter result{.is_per_node = is_per_node, .llk_metadata = LLKMetadataFromTensorSpec(spec)};
+    ResolvedTensorParameter result{
+        .is_per_node = is_per_node,
+        .llk_metadata = LLKMetadataFromTensorSpec(spec),
+        .region_size_bytes = RegionSizeBytesFromTensorParameter(tensor_parameter, mesh_device)};
     std::vector<uint32_t>& cta_payload = result.cta_payload;
 
     // Common header (always emitted, sharded or not):
@@ -251,6 +274,7 @@ TensorBindingsForKernel ResolveTensorBindingsForKernel(
         handle.tensor_parameter_name = binding.tensor_parameter_name.get();
         handle.cta_offset = cta_word_offset;
         handle.llk_metadata = resolved.llk_metadata;
+        handle.region_size_bytes = resolved.region_size_bytes;
         handle.is_per_node = resolved.is_per_node;
         if (resolved.is_per_node) {
             handle.addr_rta_offset = static_cast<uint32_t>(rta_word_index * sizeof(uint32_t));

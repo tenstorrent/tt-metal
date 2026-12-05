@@ -295,7 +295,7 @@ TEST_F(ProgramSpecTestGen1, CPU_TensorWithoutMetadataFailsToGetDataFormat) {
     spec.kernels[0].source = KernelSpec::SourceCode{R"(
 #include "api/tensor/tensor_binding_token.h"
 void kernel_main() {
-    constexpr decltype(tensor::a) token{binding_details::LLKMetadata{}};
+    constexpr decltype(tensor::a) token{binding_details::LLKMetadata{}, ::tensor_accessor::kNoRegionSize};
     constexpr auto format = get_dataformat(token);
     (void)format;
 }

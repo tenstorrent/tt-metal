@@ -79,6 +79,12 @@ constexpr std::uint32_t tile_stride_words(DataFormat format, TensorShape shape) 
     return round_up_l1_words(mantissa_bytes + exp_bytes);
 }
 
+// (internal) tile_stride_words of a descriptor's format and geometry. Found by argument-dependent lookup, so headers
+// that cannot include this one (e.g. LocalTensorAccessor) can size an operand's tile.
+constexpr std::uint32_t tile_stride_words(LLKMemDescriptor descriptor) {
+    return tile_stride_words(descriptor.format, descriptor.shape);
+}
+
 // NOTE (matmul partial_face): the id-free matmul computes partial_face inline at its two call sites, NOT via
 // a shared helper, because UNPACK and MATH use DIFFERENT thresholds:
 //   * MATH  (llk_math_matmul.h):       partial_face = (shape.total_row_dim() < FACE_R_DIM).

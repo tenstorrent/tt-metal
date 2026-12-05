@@ -101,7 +101,7 @@ struct noc_traits_t<Scratchpad<T>> {
     }
 };
 
-// LocalTensorAccessor: the region's extent is not known here, so `offset_bytes` is not bounds-checked.
+// LocalTensorAccessor: when the region's size is known, `offset_bytes` is bounds-checked with an assertion.
 template <typename T>
 struct noc_traits_t<LocalTensorAccessor<T>> {
     struct src_args_type {
@@ -114,11 +114,13 @@ struct noc_traits_t<LocalTensorAccessor<T>> {
 
     template <Noc::AddressType address_type>
     static auto src_addr(const LocalTensorAccessor<T>& src, const Noc& noc, const src_args_type& args) {
+        ASSERT(!src.has_size() || args.offset_bytes < src.size_in_bytes());
         return local_mem::detail::endpoint_addr<address_type>(
             noc, local_mem::detail::AddressAccess::address(src.local_mem()) + args.offset_bytes);
     }
     template <Noc::AddressType address_type>
     static auto dst_addr(const LocalTensorAccessor<T>& dst, const Noc& noc, const dst_args_type& args) {
+        ASSERT(!dst.has_size() || args.offset_bytes < dst.size_in_bytes());
         return local_mem::detail::endpoint_addr<address_type>(
             noc, local_mem::detail::AddressAccess::address(dst.local_mem()) + args.offset_bytes);
     }

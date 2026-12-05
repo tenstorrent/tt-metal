@@ -53,6 +53,24 @@ TEST_F(ProgramSpecTestGen1, CPU_DifferentTensorSpecProducesDifferentKernelHash) 
     EXPECT_NE(hash_dram, hash_l1);
 }
 
+TEST_F(ProgramSpecTestGen1, CPU_L1InterleavedPageCountAffectsKernelHash) {
+    // L1 interleaved tensors of 1 and 1024 row-major pages: each node's region has a different size.
+    auto make_spec = [](uint32_t num_rows) {
+        TensorParameter tensor = MakeMinimalTensorParameter("input_tensor", tt::tt_metal::BufferType::L1);
+        tensor.spec = TensorSpec(Shape{num_rows, 32}, tensor.spec.tensor_layout());
+        ProgramSpec spec = MakeMinimalGen1ValidProgramSpec();
+        spec.tensor_parameters = {tensor};
+        BindTensorParameterToKernel(spec.kernels[0], "input_tensor", "input_ta");
+        return spec;
+    };
+    Program prog_one_page(*mesh_device_, make_spec(1));
+    Program prog_many_pages(*mesh_device_, make_spec(1024));
+
+    auto hash_one_page = prog_one_page.impl().get_kernel_by_spec_name("dm_kernel")->compute_hash();
+    auto hash_many_pages = prog_many_pages.impl().get_kernel_by_spec_name("dm_kernel")->compute_hash();
+    EXPECT_NE(hash_one_page, hash_many_pages);
+}
+
 TEST_F(ProgramSpecTestGen1, CPU_IdenticalTensorSpecProducesIdenticalKernelHash) {
     // Determinism canary: two specs constructed identically must hash identically. If this ever
     // fails, something nondeterministic crept into the hash (iteration order over a hash map,

@@ -104,6 +104,15 @@ inline void emit_semaphore_binding_tokens(std::ostream& os, const std::vector<Se
     os << "}  // namespace sem\n";
 }
 
+// A tensor binding token's constructor arguments: the LLK metadata initializer, then the region size in bytes.
+// The JIT's kernel bindings header and the emulator's both embed this string verbatim.
+inline std::string tensor_binding_token_args(
+    const LLKMetadata& llk_metadata, std::optional<uint32_t> region_size_bytes, tt::ARCH arch) {
+    const std::string region_size = region_size_bytes.has_value() ? std::to_string(*region_size_bytes) + "u"
+                                                                  : std::string("::tensor_accessor::kNoRegionSize");
+    return serialize_llk_metadata(llk_metadata, arch) + ", " + region_size;
+}
+
 // Metal 2.0: precomputed layout of a kernel's common runtime args (CRTA) buffer.
 //
 // The CRTA buffer is laid out as four back-to-back sections:
@@ -275,6 +284,8 @@ public:
     //    dynamic_tensor_shape=true). The binding occupies (1 + num_runtime_field_crta_words)
     //    CRTA words in total.
     //  - llk_metadata: the operand's host format and tile, baked onto the binding token.
+    //  - region_size_bytes: bytes reserved for the tensor in each L1 bank, baked onto the binding token
+    //    (std::nullopt when not known at compile time).
     // (The tensor_parameter_name is also part of TensorBindingHandle, but we don't need it for codegen.)
     virtual void process_tensor_binding_handles(const std::function<void(
                                                     const std::string& accessor_name,
@@ -282,7 +293,8 @@ public:
                                                     bool is_per_node,
                                                     uint32_t addr_offset,
                                                     uint32_t num_runtime_field_crta_words,
-                                                    const LLKMetadata&)>&) const {}
+                                                    const LLKMetadata&,
+                                                    std::optional<uint32_t> region_size_bytes)>&) const {}
 
     // Scratchpad binding callback emits the codegen-relevant fields:
     //  - accessor_name: kernel-side identifier, used as the symbol name in the `scratch::` namespace
