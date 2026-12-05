@@ -1,0 +1,2 @@
+{"event":"test_run","result":"pass","detail":"acceptance 14/14 (plain + --dev), golden 12 pass + 3 fp32 xfail; fp32 probe bit-exact both regimes","ts":"2026-12-05T02:37:23+01:00"}
+{"event":"perf_baseline","c1_ns":5545,"c2_ns":10624,"c3shape_bf16_ns":104007,"finding":"c3 (regime B) writer-bound: BRISC 104us vs NCRISC 9.5us; selection ~34 cycles/lookup; dropping volatile had no effect (reverted). R=8 -> 128 units on 110 cores leaves 18 cores with 2 units; lamp: split selection across reader+writer / smaller R","ts":"2026-12-05T02:37:23+01:00"}

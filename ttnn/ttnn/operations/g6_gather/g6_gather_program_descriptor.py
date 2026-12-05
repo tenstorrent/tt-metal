@@ -1,0 +1,222 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+"""g6_gather program descriptor: the plan (Blocking Model knobs), CBs, kernels, args.
+
+Every block knob is defined once in G6GatherPlan (computed once per cache key) and every CB
+size, trip count and kernel arg is derived from it. Index VALUES never reach the host: the
+runtime args carry only buffer addresses and the per-core unit range.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from functools import lru_cache
+from pathlib import Path
+
+import ttnn
+
+KERNEL_DIR = Path(__file__).parent / "kernels"
+
+# Tile / face geometry constants (not knobs).
+TILE_DIM = 32
+TILE_ELEMS = TILE_DIM * TILE_DIM
+FACE_DIM = 16
+FACE_ELEMS = FACE_DIM * FACE_DIM
+INDEX_ELEM_BYTES = 4  # uint32
+
+# BB-05: L1 the op may use per core.
+L1_BUDGET = 1347776
+
+REGIME_WINDOW_LOOKUP = "window_lookup"
+REGIME_ROW_GROUP_STREAM = "row_group_stream"
+_REGIME_CT = {REGIME_WINDOW_LOOKUP: 0, REGIME_ROW_GROUP_STREAM: 1}
+
+# Host knobs (Phase 0 values from op_design.md "Buffer-depth knobs" / "Mechanism caps").
+INDEX_DEPTH = 2
+WINDOW_DEPTH = 2
+X_ROWS_DEPTH = 2
+MAX_LOOKUPS_PER_BLOCK = 2048
+ROW_GROUP_CHOICES = (32, 16, 8, 4, 2, 1)
+
+# CB slots (semantic names; one regime's pair exists per program).
+CB_INDEX = 0  # A: cb_index_seg, B: cb_index_rows
+CB_X = 1  # A: cb_x_windows, B: cb_x_rows
+
+
+@dataclass(frozen=True)
+class G6GatherPlan:
+    regime: str
+    elem_bytes: int
+    window_bytes: int
+    segment_elems: int  # A: S
+    segments_per_block: int  # A
+    rows_per_group: int  # B: R
+    index_depth: int
+    window_depth: int
+    x_rows_depth: int
+    num_tile_rows: int
+    tensor_w_tiles: int
+    tensor_k_tiles: int
+    W: int
+    K: int
+    total_units: int
+    num_cores: int
+    footprint_bytes: int
+    grid: tuple
+
+
+def select_regime(W, K, e, window_bytes):
+    return REGIME_WINDOW_LOOKUP if K * window_bytes <= W * e else REGIME_ROW_GROUP_STREAM
+
+
+def _footprint_b(R, W, K, e):
+    return R * K * INDEX_ELEM_BYTES * INDEX_DEPTH + R * W * e * X_ROWS_DEPTH
+
+
+@lru_cache(maxsize=None)
+def _split(grid, total_units):
+    """split_work_to_cores(row_wise=True) -> (num_cores, all_cores, [(x, y, unit_start, num_units)], max per core)."""
+    grid_size = ttnn.CoreCoord(grid[0], grid[1])
+    (num_cores, all_cores, g1, g2, n1, n2) = ttnn.split_work_to_cores(grid_size, total_units, row_wise=True)
+    assignment = []
+    start = 0
+    for group, per_core in ((g1, n1), (g2, n2)):
+        if per_core == 0:
+            continue
+        for core in ttnn.corerange_to_cores(group, None, True):
+            assignment.append((core.x, core.y, start, per_core))
+            start += per_core
+    assert start == total_units
+    return num_cores, all_cores, tuple(assignment), max(n1, n2)
+
+
+@lru_cache(maxsize=None)
+def compute_plan(x_shape, idx_shape, e, grid, window_bytes) -> G6GatherPlan:
+    N, C, H, W = x_shape
+    K = idx_shape[-1]
+    assert window_bytes % 64 == 0, f"g6_gather: DRAM read window {window_bytes} must be a multiple of 64"
+    Ht = -(-H // TILE_DIM)
+    Wt = -(-W // TILE_DIM)
+    Kt = -(-K // TILE_DIM)
+    num_tile_rows = N * C * Ht
+    if num_tile_rows * Wt >= 2**32 or num_tile_rows * Kt >= 2**32:
+        raise ValueError("g6_gather: page id range exceeds uint32")
+    max_cores = grid[0] * grid[1]
+    regime = select_regime(W, K, e, window_bytes)
+
+    if regime == REGIME_WINDOW_LOOKUP:
+        S = max(FACE_DIM, window_bytes // e)
+        assert FACE_ELEMS % S == 0, "g6_gather: a segment must lie within one face"
+        total_units = num_tile_rows * Kt * (TILE_ELEMS // S)
+        num_cores, _, _, max_per_core = _split(grid, total_units)
+        spb = max(1, min(max_per_core, MAX_LOOKUPS_PER_BLOCK // S))
+        footprint = spb * S * (INDEX_ELEM_BYTES * INDEX_DEPTH + window_bytes * WINDOW_DEPTH)
+        R = 0
+    else:
+        S = 0
+        spb = 0
+        R_min = max(1, window_bytes // (FACE_DIM * e))
+        candidates = [R for R in ROW_GROUP_CHOICES if R >= R_min and _footprint_b(R, W, K, e) <= L1_BUDGET]
+        if not candidates:
+            raise ValueError(
+                f"g6_gather: row group of {R_min} rows ({_footprint_b(R_min, W, K, e)} B) exceeds the L1 bound {L1_BUDGET} B"
+            )
+        R = next((r for r in candidates if num_tile_rows * (TILE_DIM // r) >= max_cores), candidates[-1])
+        total_units = num_tile_rows * (TILE_DIM // R)
+        num_cores, _, _, _ = _split(grid, total_units)
+        footprint = _footprint_b(R, W, K, e)
+
+    if footprint > L1_BUDGET:
+        raise ValueError(f"g6_gather: L1 footprint {footprint} B exceeds the bound {L1_BUDGET} B")
+
+    return G6GatherPlan(
+        regime=regime,
+        elem_bytes=e,
+        window_bytes=window_bytes,
+        segment_elems=S,
+        segments_per_block=spb,
+        rows_per_group=R,
+        index_depth=INDEX_DEPTH,
+        window_depth=WINDOW_DEPTH,
+        x_rows_depth=X_ROWS_DEPTH,
+        num_tile_rows=num_tile_rows,
+        tensor_w_tiles=Wt,
+        tensor_k_tiles=Kt,
+        W=W,
+        K=K,
+        total_units=total_units,
+        num_cores=num_cores,
+        footprint_bytes=footprint,
+        grid=grid,
+    )
+
+
+def _cb(index, page_size, num_pages, dtype, cores):
+    return ttnn.CBDescriptor(
+        total_size=page_size * num_pages,
+        core_ranges=cores,
+        format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=index, data_format=dtype, page_size=page_size)],
+    )
+
+
+def create_program_descriptor(plan: G6GatherPlan, x, index, out) -> ttnn.ProgramDescriptor:
+    _, all_cores, assignment, _ = _split(plan.grid, plan.total_units)
+    e = plan.elem_bytes
+
+    if plan.regime == REGIME_WINDOW_LOOKUP:
+        S = plan.segment_elems
+        cbs = [
+            _cb(CB_INDEX, S * INDEX_ELEM_BYTES, plan.segments_per_block * plan.index_depth, ttnn.uint32, all_cores),
+            _cb(CB_X, S * plan.window_bytes, plan.segments_per_block * plan.window_depth, x.dtype, all_cores),
+        ]
+    else:
+        R = plan.rows_per_group
+        cbs = [
+            _cb(CB_INDEX, R * plan.K * INDEX_ELEM_BYTES, plan.index_depth, ttnn.uint32, all_cores),
+            _cb(CB_X, R * plan.W * e, plan.x_rows_depth, x.dtype, all_cores),
+        ]
+
+    common_ct = [
+        _REGIME_CT[plan.regime],
+        CB_INDEX,
+        CB_X,
+        e,
+        plan.window_bytes,
+        plan.segment_elems,
+        plan.segments_per_block,
+        plan.rows_per_group,
+        plan.tensor_w_tiles,
+        plan.tensor_k_tiles,
+        plan.W,
+    ]
+    reader_ct = list(common_ct)
+    reader_ct.extend(ttnn.TensorAccessorArgs(x).get_compile_time_args())
+    reader_ct.extend(ttnn.TensorAccessorArgs(index).get_compile_time_args())
+    writer_ct = list(common_ct)
+    writer_ct.extend(ttnn.TensorAccessorArgs(out).get_compile_time_args())
+
+    x_addr = x.buffer_address()
+    idx_addr = index.buffer_address()
+    out_addr = out.buffer_address()
+    reader_rt = ttnn.RuntimeArgs()
+    writer_rt = ttnn.RuntimeArgs()
+    for cx, cy, start, count in assignment:
+        reader_rt[cx][cy] = [x_addr, idx_addr, start, count]
+        writer_rt[cx][cy] = [out_addr, start, count]
+
+    reader = ttnn.KernelDescriptor(
+        kernel_source=str(KERNEL_DIR / "g6_gather_reader.cpp"),
+        core_ranges=all_cores,
+        compile_time_args=reader_ct,
+        runtime_args=reader_rt,
+        config=ttnn.ReaderConfigDescriptor(),
+    )
+    writer = ttnn.KernelDescriptor(
+        kernel_source=str(KERNEL_DIR / "g6_gather_writer.cpp"),
+        core_ranges=all_cores,
+        compile_time_args=writer_ct,
+        runtime_args=writer_rt,
+        config=ttnn.WriterConfigDescriptor(),
+    )
+    return ttnn.ProgramDescriptor(kernels=[reader, writer], semaphores=[], cbs=cbs)

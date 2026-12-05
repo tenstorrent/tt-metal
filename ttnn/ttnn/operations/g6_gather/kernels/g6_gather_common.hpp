@@ -1,0 +1,72 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Shared compile-time geometry and element addressing for the g6_gather reader and writer.
+// No helper in kernel_lib selects elements by an index tensor (op_design.md "Gap"); these are the
+// custom block operations' address math (math.md F3), all in uint32 — never float.
+#pragma once
+
+#include <cstdint>
+#include <type_traits>
+
+namespace g6 {
+
+constexpr uint32_t REGIME_WINDOW_LOOKUP = 0;
+constexpr uint32_t REGIME_ROW_GROUP_STREAM = 1;
+
+constexpr uint32_t TILE_DIM = 32;
+constexpr uint32_t TILE_ELEMS = 1024;
+constexpr uint32_t FACE_DIM = 16;
+constexpr uint32_t FACE_ELEMS = 256;
+constexpr uint32_t INDEX_BYTES = 4;
+
+// Common CT args (same order in reader and writer).
+constexpr uint32_t regime = get_compile_time_arg_val(0);
+constexpr uint32_t cb_index = get_compile_time_arg_val(1);  // A: cb_index_seg, B: cb_index_rows
+constexpr uint32_t cb_x = get_compile_time_arg_val(2);      // A: cb_x_windows, B: cb_x_rows
+constexpr uint32_t elem_bytes = get_compile_time_arg_val(3);
+constexpr uint32_t window_bytes = get_compile_time_arg_val(4);
+constexpr uint32_t segment_elems = get_compile_time_arg_val(5);       // A: S
+constexpr uint32_t segments_per_block = get_compile_time_arg_val(6);  // A
+constexpr uint32_t rows_per_group = get_compile_time_arg_val(7);      // B: R
+constexpr uint32_t tensor_w_tiles = get_compile_time_arg_val(8);
+constexpr uint32_t tensor_k_tiles = get_compile_time_arg_val(9);
+constexpr uint32_t width = get_compile_time_arg_val(10);  // W (extent of x along dim)
+constexpr uint32_t num_common_ct_args = 11;
+
+static_assert(elem_bytes == 2 || elem_bytes == 4, "g6_gather: element size must be 2 or 4 bytes");
+using elem_t = std::conditional_t<elem_bytes == 2, uint16_t, uint32_t>;
+
+// ---- Regime A geometry ----
+constexpr uint32_t seg_div = segment_elems == 0 ? 1 : segment_elems;
+constexpr uint32_t segs_per_tile = TILE_ELEMS / seg_div;
+constexpr uint32_t idx_seg_bytes = segment_elems * INDEX_BYTES;
+constexpr uint32_t out_seg_bytes = segment_elems * elem_bytes;
+
+// Byte offset within x's tile page (and the page's tile column) of element i of the row that
+// output storage position p (in its out tile) lies in. f = face of p, r = row in face of p.
+FORCE_INLINE uint32_t clamp_index(uint32_t i) { return i < width ? i : width - 1; }
+
+FORCE_INLINE uint32_t x_elem_byte_off(uint32_t p, uint32_t i) {
+    const uint32_t f = p / FACE_ELEMS;
+    const uint32_t r = (p % FACE_ELEMS) / FACE_DIM;
+    const uint32_t ic = i % TILE_DIM;
+    return (((f / 2) * 2 + ic / FACE_DIM) * FACE_ELEMS + r * FACE_DIM + ic % FACE_DIM) * elem_bytes;
+}
+
+// ---- Regime B geometry ----
+constexpr uint32_t R = rows_per_group == 0 ? 1 : rows_per_group;
+constexpr uint32_t units_per_tile_row = TILE_DIM / R;
+constexpr uint32_t rows_per_half = R < FACE_DIM ? R : FACE_DIM;  // Rh
+constexpr uint32_t num_halves = R == TILE_DIM ? 2 : 1;
+constexpr uint32_t x_piece_bytes = rows_per_half * FACE_DIM * elem_bytes;
+constexpr uint32_t idx_piece_bytes = rows_per_half * FACE_DIM * INDEX_BYTES;
+constexpr uint32_t out_piece_bytes = rows_per_half * FACE_DIM * elem_bytes;
+static_assert(TILE_DIM % R == 0, "g6_gather: rows_per_group must divide 32");
+
+// Tile element offset of the first row of a row-group piece (face half fh, face column fc).
+FORCE_INLINE uint32_t piece_elem_off(uint32_t fh, uint32_t fc, uint32_t rr0) {
+    return (fh * 2 + fc) * FACE_ELEMS + rr0 * FACE_DIM;
+}
+
+}  // namespace g6

@@ -1,0 +1,125 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// g6_gather reader (NCRISC). Raw dataflow by design: no kernel_lib helper reads an index tensor
+// and addresses another tensor from its values (op_design.md "Helpers considered and rejected").
+//   Regime A (window_lookup):  load_index_block + issue_windows_block
+//   Regime B (row_group_stream): load_row_group
+// Index values are read here, on device, every call; only buffer addresses come from args.
+
+#include <cstdint>
+#include "api/dataflow/dataflow_api.h"
+#include "g6_gather_common.hpp"
+
+using namespace g6;
+
+void kernel_main() {
+    const uint32_t x_addr = get_arg_val<uint32_t>(0);
+    const uint32_t idx_addr = get_arg_val<uint32_t>(1);
+    const uint32_t unit_start = get_arg_val<uint32_t>(2);
+    const uint32_t num_units = get_arg_val<uint32_t>(3);
+
+    constexpr auto x_args = TensorAccessorArgs<num_common_ct_args>();
+    constexpr auto idx_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
+    const auto x_acc = TensorAccessor(x_args, x_addr, TILE_ELEMS * elem_bytes);
+    const auto idx_acc = TensorAccessor(idx_args, idx_addr, TILE_ELEMS * INDEX_BYTES);
+
+    if constexpr (regime == REGIME_WINDOW_LOOKUP) {
+        static_assert(window_bytes % NOC_DRAM_READ_ALIGNMENT_BYTES == 0, "window must be a DRAM read window");
+        static_assert(
+            regime != REGIME_WINDOW_LOOKUP || FACE_ELEMS % seg_div == 0, "a segment must lie within one face");
+        for (uint32_t done = 0; done < num_units;) {
+            const uint32_t nseg = (num_units - done) < segments_per_block ? (num_units - done) : segments_per_block;
+            const uint32_t g0 = unit_start + done;
+            const uint32_t g_end = g0 + nseg;
+            cb_reserve_back(cb_index, nseg);
+            cb_reserve_back(cb_x, nseg);
+            const uint32_t idx_l1 = get_write_ptr(cb_index);
+            const uint32_t win_l1 = get_write_ptr(cb_x);
+
+            // load_index_block: one read per out tile the block touches (contiguous segment run).
+            uint32_t l1 = idx_l1;
+            for (uint32_t g = g0; g < g_end;) {
+                const uint32_t tile = g / segs_per_tile;
+                const uint32_t seg = g % segs_per_tile;
+                const uint32_t run = (segs_per_tile - seg) < (g_end - g) ? (segs_per_tile - seg) : (g_end - g);
+                noc_async_read(idx_acc.get_noc_addr(tile, seg * idx_seg_bytes), l1, run * idx_seg_bytes);
+                l1 += run * idx_seg_bytes;
+                g += run;
+            }
+            noc_async_read_barrier();
+
+            // issue_windows_block: one window per lookup, read from the idx block in place.
+            volatile tt_l1_ptr uint32_t* idx = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(idx_l1);
+            uint32_t win_dst = win_l1;
+            uint32_t j = 0;
+            for (uint32_t g = g0; g < g_end; ++g) {
+                const uint32_t tile = g / segs_per_tile;
+                const uint32_t p0 = (g % segs_per_tile) * segment_elems;
+                const uint32_t x_page_base = (tile / tensor_k_tiles) * tensor_w_tiles;
+                for (uint32_t jj = 0; jj < segment_elems; ++jj, ++j) {
+                    const uint32_t i = clamp_index(idx[j]);
+                    const uint32_t byte_off = x_elem_byte_off(p0 + jj, i);
+                    noc_async_read(
+                        x_acc.get_noc_addr(x_page_base + i / TILE_DIM, byte_off & ~(window_bytes - 1)),
+                        win_dst,
+                        window_bytes);
+                    win_dst += window_bytes;
+                }
+            }
+            noc_async_read_barrier();
+            cb_push_back(cb_index, nseg);
+            cb_push_back(cb_x, nseg);
+            done += nseg;
+        }
+    } else {
+        for (uint32_t u = 0; u < num_units; ++u) {
+            const uint32_t unit = unit_start + u;
+            const uint32_t row_tile = unit / units_per_tile_row;
+            const uint32_t r0 = (unit % units_per_tile_row) * R;
+            [[maybe_unused]] const uint32_t fh = r0 / FACE_DIM;
+            [[maybe_unused]] const uint32_t rr0 = r0 % FACE_DIM;
+            cb_reserve_back(cb_x, 1);
+            cb_reserve_back(cb_index, 1);
+            uint32_t x_l1 = get_write_ptr(cb_x);
+            uint32_t idx_l1 = get_write_ptr(cb_index);
+
+            // load_row_group: x (R x W) and idx (R x K) issued back to back, one barrier.
+            if constexpr (R == TILE_DIM) {
+                for (uint32_t wt = 0; wt < tensor_w_tiles; ++wt) {
+                    noc_async_read(x_acc.get_noc_addr(row_tile * tensor_w_tiles + wt), x_l1, TILE_ELEMS * elem_bytes);
+                    x_l1 += TILE_ELEMS * elem_bytes;
+                }
+                for (uint32_t kt = 0; kt < tensor_k_tiles; ++kt) {
+                    noc_async_read(
+                        idx_acc.get_noc_addr(row_tile * tensor_k_tiles + kt), idx_l1, TILE_ELEMS * INDEX_BYTES);
+                    idx_l1 += TILE_ELEMS * INDEX_BYTES;
+                }
+            } else {
+                for (uint32_t wt = 0; wt < tensor_w_tiles; ++wt) {
+                    for (uint32_t fc = 0; fc < 2; ++fc) {
+                        noc_async_read(
+                            x_acc.get_noc_addr(
+                                row_tile * tensor_w_tiles + wt, piece_elem_off(fh, fc, rr0) * elem_bytes),
+                            x_l1,
+                            x_piece_bytes);
+                        x_l1 += x_piece_bytes;
+                    }
+                }
+                for (uint32_t kt = 0; kt < tensor_k_tiles; ++kt) {
+                    for (uint32_t fc = 0; fc < 2; ++fc) {
+                        noc_async_read(
+                            idx_acc.get_noc_addr(
+                                row_tile * tensor_k_tiles + kt, piece_elem_off(fh, fc, rr0) * INDEX_BYTES),
+                            idx_l1,
+                            idx_piece_bytes);
+                        idx_l1 += idx_piece_bytes;
+                    }
+                }
+            }
+            noc_async_read_barrier();
+            cb_push_back(cb_x, 1);
+            cb_push_back(cb_index, 1);
+        }
+    }
+}
