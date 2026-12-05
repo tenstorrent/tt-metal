@@ -94,6 +94,7 @@ def main():
         choices=["cache", "decode"],
         help="expert weights: prefill cache relaid on device, or a decode-built bank tensor (+ shared row)",
     )
+    ap.add_argument("--bucket", type=int, default=0, help="pad every chunk to this many rows (Prefill buckets)")
     ap.add_argument("--ple", default="host", choices=["host", "dev"], help="n-gram lookup: host memmap or device table")
     a = ap.parse_args()
     idx = json.load(open(os.path.join(GOLD, "index.json")))
@@ -142,6 +143,7 @@ def main():
                 dense_src, xp_banks, keep = decode_sources(mesh, L)
             pf = PF.Prefill(
                 mesh,
+                buckets=(a.bucket,) if a.bucket else None,
                 dense_src=dense_src,
                 xp_banks=xp_banks,
                 layers=[L],
