@@ -1,14 +1,16 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Ergo prefill resumed mid-chunk on a 4x8 galaxy, graded against a full recompute of the same prompt.
+"""Ergo prefill on the shipped window-only cache, resumed mid-chunk, graded against a full-depth recompute.
 
 Multi-turn prefix reuse keeps whole 64-token KV blocks, so a follow-up turn's first chunk starts inside a chunk.
-Slot 0 prefills the prompt ``[0, N)`` in one request; slot 1 prefills ``[0, P)`` and then resumes at ``P``. Both go
-through the runtime's ``prefill_chunk``, the tokens of each chunk rotated by its start as the H2D connector sends
-them. Every layer's output and K/V over all ``N`` positions are graded against slot 0, and slot 1's teacher-forced
-top-1 / top-5 on the continuation must be at least slot 0's. The prompt is a prefix of the TTFT document; the two
-slots run interleaved so only the not-yet-compared rows of each layer stay on host.
+A full-depth cache's slot 0 prefills the prompt ``[0, N)`` in one request; slot 1 of the adapter's window-only cache
+(local layers in two-chunk circular slabs) prefills ``[0, P)`` and then resumes at ``P``. Both go through the
+runtime's ``prefill_chunk``, the tokens of each chunk rotated by its start as the H2D connector sends them. Every
+layer's output, the global layers' K/V over all ``N`` positions and the local layers' exported rings (the newest
+``window`` positions, decode's format) are graded against slot 0; each ring must also equal its slab rows exactly.
+Slot 1's teacher-forced top-1 / top-5 on the continuation must be at least slot 0's. The prompt is a prefix of the
+TTFT document; the two slots run interleaved so only the not-yet-compared rows of each layer stay on host.
 """
 
 import json
@@ -18,6 +20,7 @@ import torch
 from loguru import logger
 
 import ttnn
+from models.demos.common.prefill.adapter import PrefillRunParams, get_adapter
 from models.demos.common.prefill.chunk_layout import rotate_chunk_tokens, rotated_chunk_positions
 from models.demos.deepseek_v3_d_p.tt.mla.utils import blockcyclic_positions
 from models.demos.ergo_d_p.tests.common import (
@@ -30,6 +33,7 @@ from models.demos.ergo_d_p.tests.common import (
     TTFT_DOC,
 )
 from models.demos.ergo_d_p.tt.config import ErgoConfig
+from models.demos.ergo_d_p.tt.kv_migration import ring_slab_rows
 from models.demos.ergo_d_p.tt.tt_prefill_runtime import ErgoPrefillRuntime
 from models.demos.gpt_oss_d_p.tt.tt_prefill_runtime import TtPrefillRuntimeConfig
 
@@ -89,12 +93,30 @@ def test_resume_mid_chunk(mesh_device, device_params, resume_at):
             max_seq_len=max_seq_len,
             mesh_shape=MESH_SHAPE,
             default_chunk_size=CHUNK_SIZE,
-            num_users=2,
+            num_users=1,
             topology=TOPOLOGY,
             weight_cache_path=CACHE_ROOT,
         ),
     )
     num_layers = len(runtime.model.layers)
+    adapter = get_adapter("ergo_d_p")
+    params = PrefillRunParams(
+        mesh_shape=MESH_SHAPE,
+        num_layers=num_layers,
+        first_layer_idx=0,
+        is_first_rank=True,
+        is_last_rank=True,
+        max_seq_len=max_seq_len,
+        chunk_size=CHUNK_SIZE,
+        num_users=2,
+        capacity_factor=8,
+        num_links=2,
+        gate_mode_name=adapter.default_gate_mode,
+        kv_only_last_layer=True,
+        weight_cache_path=CACHE_ROOT,
+    )
+    window_kv = adapter.allocate_kv_cache(mesh_device=mesh_device, hf_config=config, params=params)
+    caches = {FULL: runtime.kv_cache, RESUMED: window_kv}
 
     captured = []
 
@@ -120,7 +142,7 @@ def test_resume_mid_chunk(mesh_device, device_params, resume_at):
         window = padded[start : start + CHUNK_SIZE]
         inp = runtime.make_chunk_input(rotate_chunk_tokens(window, start, rows))
         logits = runtime.prefill_chunk(
-            inp, slot_id=slot, actual_start=start, actual_end=end, skip_lm_head=end <= resume_at
+            inp, caches[slot], slot_id=slot, actual_start=start, actual_end=end, skip_lm_head=end <= resume_at
         )
         positions = torch.tensor(rotated_chunk_positions(start, rows, CHUNK_SIZE // rows)).flatten()
         real = positions < end
@@ -163,21 +185,52 @@ def test_resume_mid_chunk(mesh_device, device_params, resume_at):
     assert all(pending[s][layer][0].numel() == 0 for s in plans for layer in range(num_layers))
 
     kv_stats = {name: torch.zeros(num_layers, 7, dtype=torch.float64) for name in ("k", "v")}
-    keep = blockcyclic_positions(rows, CHUNK_SIZE, max_seq_len) < n
-    for name, cache in (("k", runtime.kv_cache.k), ("v", runtime.kv_cache.v)):
-        shards = ttnn.get_device_tensors(cache)
+    full_positions = blockcyclic_positions(rows, CHUNK_SIZE, max_seq_len)
+    keep = full_positions < n
+    bounded = window_kv[0]
+    rings = window_kv.window
+    ring_rows = ring_slab_rows(n, rows, CHUNK_SIZE, bounded.sliding_capacity, rings.window)
+    ring_positions = n - 1 - torch.remainder(n - 1 - torch.arange(rings.window), rings.window)
+    ring_full_rows = torch.argsort(full_positions)[ring_positions]
+    ring_local = rings.window // rows
+    ring_mismatch = []
+
+    def head_shards(tensor, c):
+        shards = ttnn.get_device_tensors(tensor)
+        return [ttnn.to_torch(shards[r * cols + c])[:, 0].float() for r in range(rows)]
+
+    for name in ("k", "v"):
         for c in range(cols):
-            head = torch.cat([ttnn.to_torch(shards[r * cols + c])[:, 0] for r in range(rows)], dim=1)[:, keep]
+            full_head = torch.cat(head_shards(getattr(runtime.kv_cache, name), c), dim=1)
+            global_heads = head_shards(getattr(bounded, name), c)
+            ring_head = torch.cat([shard[RESUMED] for shard in head_shards(getattr(rings, name), c)])
+            slab_heads = head_shards(getattr(bounded, f"{name}_sliding"), c)
             for layer in range(num_layers):
-                batch = [runtime.kv_cache.layer_view(slot, layer)[2] for slot in (FULL, RESUMED)]
-                _accumulate(kv_stats[name][layer], head[batch[0]], head[batch[1]])
-            del head
+                full = full_head[runtime.kv_cache.layer_view(FULL, layer)[2]]
+                sliding, ordinal, n_type = bounded.layer_map[layer]
+                batch = RESUMED * n_type + ordinal
+                if not sliding:
+                    resumed = torch.cat([shard[batch] for shard in global_heads])
+                    _accumulate(kv_stats[name][layer], full[keep], resumed[keep])
+                    continue
+                ring = ring_head.reshape(rows, n_type, ring_local, -1)[:, ordinal].reshape(rings.window, -1)
+                expected = torch.stack(
+                    [
+                        slab_heads[r][batch][ring_rows[r, i]]
+                        for i, r in enumerate((ring_rows >= 0).int().argmax(0).tolist())
+                    ]
+                )
+                if not torch.equal(ring, expected):
+                    ring_mismatch.append((name, c, layer))
+                _accumulate(kv_stats[name][layer], full[ring_full_rows], ring)
+            del full_head, global_heads, ring_head, slab_heads
+    assert not ring_mismatch, f"rings differ from their slab rows (K/V, head, layer): {ring_mismatch}"
 
     failed = []
     for layer in range(num_layers):
         scores = [_pcc(hidden_stats[layer]), _pcc(kv_stats["k"][layer]), _pcc(kv_stats["v"][layer])]
         logger.info(
-            f"[ergo-pf] resume@{resume_at} L{layer} vs full recompute over {n} positions: "
+            f"[ergo-pf] resume@{resume_at} L{layer} window-only vs full-depth recompute over {n} positions: "
             f"output pcc={scores[0]:.6f} k pcc={scores[1]:.6f} v pcc={scores[2]:.6f} "
             f"max_abs_err={hidden_stats[layer, 6]:.4g}/{kv_stats['k'][layer, 6]:.4g}/{kv_stats['v'][layer, 6]:.4g}"
         )
