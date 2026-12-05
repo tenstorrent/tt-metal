@@ -432,6 +432,7 @@ class Prefill:
 
                 self.grh = PfGrHead(self.mesh)
             n16, ns = self.grh.run(r, self.sd[key], inj=inj)
+            self.mark("gr.head")
         for b in range(4 if not self.o.gr_head else 0):
             if self.o.gr_norm_w:  # the (1 + hcw) scale as the norm's weight (one op per branch)
                 ns.append(ttnn.rms_norm(r[b], weight=self.sd[key][b], epsilon=EPS, compute_kernel_config=cfg["hifi4"],
@@ -442,6 +443,7 @@ class Prefill:
         if not self.o.gr_head:
             n16 = ttnn.concat([ttnn.typecast(n, ttnn.bfloat16) for n in ns], dim=3, memory_config=DRAM)
         d = ttnn.matmul(n16, wdi, dtype=ttnn.float32, compute_kernel_config=f, memory_config=DRAM)
+        self.mark("gr.w_down")
         ttnn.deallocate(n16)
         if self.o.gr_mid:
             if not hasattr(self, "grm"):
@@ -453,7 +455,9 @@ class Prefill:
         else:
             h = ttnn.silu(ttnn.multiply(ttnn.slice(d, [0, 0, 0, 0], [1, 1, Sl, 256]), 0.25), memory_config=DRAM)
             h16 = ttnn.typecast(h, ttnn.bfloat16)
+        self.mark("gr.mid")
         u = ttnn.matmul(h16, wu, dtype=ttnn.float32, compute_kernel_config=f, memory_config=DRAM)
+        self.mark("gr.w_up")
         if self.o.gr_tail:
             if not hasattr(self, "grx"):
                 from models.autoports.qwen_qwen4_35b_a3b.tt.prefill_gr import PfGrTail
@@ -519,6 +523,7 @@ class Prefill:
         proj = ttnn.matmul(
             x, w["gdn_in"], dtype=ttnn.bfloat16, compute_kernel_config=cfg[self.o.dense_fid], memory_config=DRAM
         )  # fmt: skip  [1,1,Sp,3104]
+        self.mark("gdn.in_proj")  # op-level profile sub-stages (prof only; the stage mark charges the rest)
         p3 = ttnn.reshape(proj, (1, Sp, 3104))
         q, k, v = ttnn.experimental.kda.qkv_causal_conv1d_silu(
             p3, cs["hist"], *sd["taps"], 512, 512, 1024,
@@ -555,6 +560,7 @@ class Prefill:
         beta = ttnn.reshape(beta, (1, Sp, 8))
         g = ttnn.reshape(g, (1, Sp, 8))
         eye, tril, ones, masks = self.consts
+        self.mark("gdn.conv_gates")
         if self.o.gdn_fp32_state and not hasattr(self, "gdnc"):
             from models.autoports.qwen_qwen4_35b_a3b.tt.gdn_chunk import GdnChunkFp32
 
@@ -586,11 +592,14 @@ class Prefill:
             ones=ones,
             masks=masks,
         )  # fmt: skip  o [8, Sp, 128] fp32 TILE
+        self.mark("gdn.core")
         n = ttnn.rms_norm(o, weight=sd["norm"], epsilon=EPS, compute_kernel_config=cfg["hifi4"], memory_config=DRAM)
         n = ttnn.experimental.nlp_concat_heads(ttnn.reshape(n, (1, 8, Sp, 128)), memory_config=DRAM)  # [1,1,Sp,1024]
         gated = ttnn.multiply(n, ttnn.sigmoid(z), dtype=ttnn.bfloat16, memory_config=DRAM)
+        self.mark("gdn.norm_gate")
         y = ttnn.matmul(gated, w["gdn_out"], dtype=ttnn.float32, compute_kernel_config=cfg[self.o.dense_fid],
                         memory_config=DRAM)  # fmt: skip
+        self.mark("gdn.out_proj")
         if rec is not None:
             rec["core_out"] = o
             cat = lambda t, n: torch.cat([u.float().reshape(-1, n) for u in chips(t)], 1)[:S]  # noqa: E731
