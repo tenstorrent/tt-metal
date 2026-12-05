@@ -169,12 +169,13 @@ BandsProgram build_bands_program(
     auto& pd = out.program;
     pd.cbs.push_back(cb(Da * kb * m_r * act_tb, everyone, cb_in0, tt::DataFormat::Float16_b, act_tb, th));
     pd.cbs.push_back(cb(m_r * (pair ? wmax / 2 : wmax) * otb, everyone, cb_out, out_fmt, otb, th));
-    pd.cbs.push_back(cb((sh.spill ? m_r * wmax : 1) * th * 32 * 4, everyone, cb_part, tt::DataFormat::Float32,
-                        th * 32 * 4, th));
+    const bool d32 = hw::dst_fp32(w.dst_fp32, epi.fp32_out);  // ISR-7: the partials in the Dst's format
+    const uint32_t ptb = hw::part_tile_bytes(th, d32);
+    const tt::DataFormat pfmt = d32 ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b;
+    pd.cbs.push_back(cb((sh.spill ? m_r * wmax : 1) * ptb, everyone, cb_part, pfmt, ptb, th));
     pd.cbs.push_back(cb(in1_tiles * w.tb, everyone, cb_in1, weight_format(w.wdtype), w.tb, std::nullopt));
     if (ks > 1) {
-        pd.cbs.push_back(cb((ks - 1) * m_r * wmax * th * 32 * 4, everyone, cb_recv, tt::DataFormat::Float32,
-                            th * 32 * 4, th));
+        pd.cbs.push_back(cb((ks - 1) * m_r * wmax * ptb, everyone, cb_recv, pfmt, ptb, th));
     }
     uint32_t cb_bytes = 0;
     for (const auto& c : pd.cbs) {
@@ -515,11 +516,13 @@ BandsProgram build_bands_program(
 
     ComputeConfigDescriptor cc;
     cc.math_fidelity = fidelity(w.fidelity);
-    cc.fp32_dest_acc_en = true;
+    cc.fp32_dest_acc_en = d32;
     cc.dst_full_sync_en = true;
     cc.math_approx_mode = false;
     cc.unpack_to_dest_mode.assign(64, UnpackToDestMode::Default);  // p32_partials
-    cc.unpack_to_dest_mode[cb_recv] = UnpackToDestMode::UnpackToDestFp32;
+    if (d32) {
+        cc.unpack_to_dest_mode[cb_recv] = UnpackToDestMode::UnpackToDestFp32;
+    }
     if (epi.fp32_out) {
         cc.unpack_to_dest_mode[cb_part] = UnpackToDestMode::UnpackToDestFp32;
     }

@@ -1290,7 +1290,7 @@ def program_1d(device, a, w, out, cfg, act=None):
     SwiGLU (act "SWIGLU", a paired weight): pcn and the subblock width are even, the compute packs one tile per gate /
     up pair and the writers get the output geometry halved along N (as program_2d)."""
     import ttnn
-    from ._hw import KDIR, FID, act_defines, is_pair, odt_ttnn, out_tile_bytes, probe_coords, rects_crs
+    from ._hw import KDIR, FID, act_defines, is_pair, odt_ttnn, out_tile_bytes, probe_coords, rects_crs, dst_fp32, part_tile_bytes
 
     Mt, Kt, Nt, NF = cfg["Mt"], w.Kt, w.Nt, w.Nt
     pcn, ibw = cfg["pcn"], cfg["ibw"]
@@ -1450,11 +1450,13 @@ def program_1d(device, a, w, out, cfg, act=None):
     ]
     roles = ["in0_s", "in1", "in0_r"]
     cc = ttnn.ComputeConfigDescriptor()
-    cc.math_fidelity, cc.fp32_dest_acc_en, cc.dst_full_sync_en, cc.math_approx_mode = FID[w.fidelity], True, False, False
+    d32 = dst_fp32(w, odt)  # ISR-7: the Dst and the partials (cb 5) in fp32 unless the caller asked for bf16
+    cc.math_fidelity, cc.fp32_dest_acc_en, cc.dst_full_sync_en, cc.math_approx_mode = FID[w.fidelity], d32, False, False
     modes = [ttnn.UnpackToDestMode.Default] * 64
-    modes[5] = ttnn.UnpackToDestMode.UnpackToDestFp32
+    if d32:
+        modes[5] = ttnn.UnpackToDestMode.UnpackToDestFp32
     cc.unpack_to_dest_mode = modes
-    comp_def = [("FP32_DEST_ACC_EN", "1")] + ([("PACKER_L1_ACC", "1")] if l1acc_en else [])
+    comp_def = ([("FP32_DEST_ACC_EN", "1")] if d32 else []) + ([("PACKER_L1_ACC", "1")] if l1acc_en else [])
     ks.append(
         ttnn.KernelDescriptor(
             kernel_source=os.path.join(KDIR, "mm2d_compute.cpp"),
@@ -1476,7 +1478,8 @@ def program_1d(device, a, w, out, cfg, act=None):
         ttnn.CBDescriptor(total_size=pcn * ibw * nslot1 * w_tb, core_ranges=box,
                           format_descriptors=[fmt(1, w_dtype, w_tb)]),
         ttnn.CBDescriptor(total_size=Mt * pcno * otb, core_ranges=box, format_descriptors=[fmt(4, odt_ttnn(odt), otb)]),
-        ttnn.CBDescriptor(total_size=Mt * pcn * 4096, core_ranges=box, format_descriptors=[fmt(5, ttnn.float32, 4096)]),
+        ttnn.CBDescriptor(total_size=Mt * pcn * part_tile_bytes(32, d32), core_ranges=box,
+                          format_descriptors=[fmt(5, ttnn.float32 if d32 else ttnn.bfloat16, part_tile_bytes(32, d32))]),
     ]
     sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=box, initial_value=0) for i in range(4)]
     info = dict(mode="1D", cores=n, grid=(gx, gy), pcn=pcn, ibw=ibw, sub=(sh, sw), in0=in0_kind, corner=cfg["corner"],

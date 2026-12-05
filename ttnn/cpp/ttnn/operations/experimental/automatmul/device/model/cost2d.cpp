@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cmath>
 #include <array>
+#include <cstdlib>
 #include <limits>
 #include <map>
 #include <mutex>
@@ -44,7 +45,14 @@ constexpr double C_BLK_FB_4 = 75.0, C_NOCW = 100.0, C_REM_SWITCH = 60.0;
 constexpr uint32_t IN0_PFCAP = 32, IN0_PFMIN = 48;
 constexpr double DRAM_CYC_PER_B = 0.022, NOC_CYC_PER_B = 0.011, MC_COL_RX = 18.0;
 constexpr double RTT_W_DRAM_CYC = 389.0, C_WPG = 48.0, WR_DOOR_CYC = 45.8;  // ISR-7 (_cost2d C)
-constexpr bool OUT_LINKS = true;                                           // AMM_2D_OUT_LINKS default
+// AMM_2D_OUT_LINKS (_cost2d C["OUT_LINKS"], default 1; 0 = the writer table, an A/B hook read once)
+inline bool out_links() {
+    static const bool v = [] {
+        const char* e = std::getenv("AMM_2D_OUT_LINKS");
+        return !(e && std::string(e) == "0");
+    }();
+    return v;
+}
 // AMM_2D_NOC: from _noc's mechanisms
 double MC_PR_CYC() { return noc::mc_packet(16384, 0, 1); }
 constexpr double MC_PR_HOP = noc::PR_HOP;
@@ -516,7 +524,7 @@ std::pair<double, Terms> simulate(
     // ISR-7: a DRAM output on its routes (cfg out_px): the writer's own issue (+ the ack round trip of tt-metal's
     // barrier per subblock), the doors / links paced (out_door) from the first packed subblock
     double out_door = 0.0;
-    if (dout && nob == 1 && C::OUT_LINKS && !cfg.out_px.empty()) {
+    if (dout && nob == 1 && C::out_links() && !cfg.out_px.empty()) {
         w = (C::C_WPG * tiles * osc + (cfg.out_perm ? 0.0 : C::RTT_W_DRAM_CYC)) / fk;
         out_door = double(out_write_pages(uint32_t(Mt), uint32_t(Nt), uint32_t(pcm), uint32_t(pcn), tr, cfg.nt0,
                                           cfg.Nt_full ? cfg.Nt_full : uint32_t(Nt), cfg.out_perm, cfg.out_px)) *
@@ -913,7 +921,7 @@ std::pair<double, double> lower_bound(
     const bool tr = cfg.tr;
     double w_cyc = writer_subblock_cycles(dout ? "dram" : "l1", double(sh * sw) * osc, cores, nbx, nby, tr);
     double out_cyc = double(nbt - 1) * blk_cyc + double(nsub) * w_cyc;
-    if (dout && nob == 1 && C::OUT_LINKS && !cfg.out_px.empty()) {  // ISR-7 (as simulate)
+    if (dout && nob == 1 && C::out_links() && !cfg.out_px.empty()) {  // ISR-7 (as simulate)
         w_cyc = C::C_WPG * double(sh * sw) * osc + (cfg.out_perm ? 0.0 : C::RTT_W_DRAM_CYC);
         const double door = double(out_write_pages(uint32_t(Mt), uint32_t(Nt), uint32_t(pcm), uint32_t(pcn), tr, cfg.nt0,
                                                    cfg.Nt_full ? cfg.Nt_full : uint32_t(Nt), cfg.out_perm, cfg.out_px)) *

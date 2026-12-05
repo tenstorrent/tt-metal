@@ -207,7 +207,10 @@ RowsProgram build_rows_program(
     pd.cbs.push_back(cb(NB * kb * mr * act_tb, everyone, cb_in0, tt::DataFormat::Float16_b, act_tb, th));
     pd.cbs.push_back(cb(mr * out_Nt * otb, everyone, cb_out,
                         epi.fp32_out ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b, otb, th));
-    pd.cbs.push_back(cb((sh.spill ? mr * Nt : 1) * th * 128, everyone, cb_part, tt::DataFormat::Float32, th * 128, th));
+    const bool d32 = hw::dst_fp32(w.dst_fp32, epi.fp32_out);  // ISR-7: the partials in the Dst's format
+    const uint32_t ptb = hw::part_tile_bytes(th, d32);
+    pd.cbs.push_back(cb((sh.spill ? mr * Nt : 1) * ptb, everyone, cb_part,
+                        d32 ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b, ptb, th));
     pd.cbs.push_back(cb(Kt * Nt * w.tb, everyone, cb_in1, weight_format(w.wdtype), w.tb, std::nullopt));
     auto xy = [&](const Core& c) {
         const auto& v = w.co.at(c);
@@ -339,11 +342,13 @@ RowsProgram build_rows_program(
     }
     ComputeConfigDescriptor cc;
     cc.math_fidelity = fidelity(w.fidelity);
-    cc.fp32_dest_acc_en = true;
+    cc.fp32_dest_acc_en = d32;
     cc.dst_full_sync_en = true;
     cc.math_approx_mode = false;
     cc.unpack_to_dest_mode.assign(64, UnpackToDestMode::Default);
-    cc.unpack_to_dest_mode[cb_recv] = UnpackToDestMode::UnpackToDestFp32;
+    if (d32) {
+        cc.unpack_to_dest_mode[cb_recv] = UnpackToDestMode::UnpackToDestFp32;
+    }
     if (epi.fp32_out) {
         cc.unpack_to_dest_mode[cb_part] = UnpackToDestMode::UnpackToDestFp32;
     }

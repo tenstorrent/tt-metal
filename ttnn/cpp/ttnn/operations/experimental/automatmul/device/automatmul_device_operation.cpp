@@ -89,7 +89,7 @@ uint64_t WeightLayout::content_hash() const {
     uint64_t h = 0x5EED;
     for (uint64_t v : {uint64_t(K), uint64_t(N), uint64_t(Kt), uint64_t(Nt), uint64_t(wdtype), uint64_t(fidelity),
                        uint64_t(tb), uint64_t(pairs), uint64_t(n_half), uint64_t(out_perm), uint64_t(kt8), uint64_t(kr),
-                       uint64_t(gx), uint64_t(gy)}) {
+                       uint64_t(gx), uint64_t(gy), uint64_t(dst_fp32)}) {
         combine(h, v);
     }
     for (const auto& [c, v] : co) {

@@ -18,7 +18,7 @@ import os
 
 import ttnn
 
-from ._hw import KDIR, FID, act_defines, act_half, p32_partials, bbox_cores, divisors, fast_mm_defines, is_pair, out_tile_bytes, \
+from ._hw import KDIR, FID, act_defines, act_half, p32_partials, dst_fp32, part_tile_bytes, bbox_cores, divisors, fast_mm_defines, is_pair, out_tile_bytes, \
     rects_crs
 from ._bands import (BANDS_MAX_M, NSEM5, S_MAX, SEM_AC, SEM_AV0, SEM_WC, SEM_WV, WSTREAM_PARTNER_SLOTS, act_corner,
                      chunk_blocks, mc_rect_args, start_corner_order, wstream_readers)
@@ -195,22 +195,24 @@ def program_gather(w, M, P, a, out, th=None, cs=1, ks=1, ig=None, og=None, s_for
     in1_tiles = kb * max(Dw[x] * x for x in widths)
     wslot = w.ring_slot(widths, Dw, kb, NB)  # slot-padded ring (_bands.width_rings): AMM_WSLOT in both kernels
     wslot_def = [("AMM_WSLOT", str(wslot))] if wslot else []
+    d32 = dst_fp32(w, w.odt)  # ISR-7: the partials in the Dst's format (_hw.dst_fp32)
+    ptb, pfmt = part_tile_bytes(th, d32), (ttnn.float32 if d32 else ttnn.bfloat16)
     cbs = [
         ttnn.CBDescriptor(total_size=Da * kb * m_r * act_tb, core_ranges=everyone, format_descriptors=[
             ttnn.CBFormatDescriptor(buffer_index=cb_in0, data_format=ttnn.bfloat16, page_size=act_tb, tile=td)]),
         ttnn.CBDescriptor(total_size=m_r * (wmax // 2 if pair else wmax) * otb, core_ranges=everyone,
                           format_descriptors=[ttnn.CBFormatDescriptor(
                               buffer_index=cb_out, data_format=w.out_dtype(), page_size=otb, tile=td)]),
-        ttnn.CBDescriptor(total_size=(m_r * wmax if sh["spill"] else 1) * th * 32 * 4, core_ranges=everyone,
+        ttnn.CBDescriptor(total_size=(m_r * wmax if sh["spill"] else 1) * ptb, core_ranges=everyone,
                           format_descriptors=[ttnn.CBFormatDescriptor(
-                              buffer_index=cb_part, data_format=ttnn.float32, page_size=th * 32 * 4, tile=td)]),
+                              buffer_index=cb_part, data_format=pfmt, page_size=ptb, tile=td)]),
         ttnn.CBDescriptor(total_size=in1_tiles * w.tb, core_ranges=everyone, format_descriptors=[
             ttnn.CBFormatDescriptor(buffer_index=cb_in1, data_format=w.wdtype, page_size=w.tb)]),
     ]
     if ks > 1:
-        cbs.append(ttnn.CBDescriptor(total_size=(ks - 1) * m_r * wmax * th * 32 * 4, core_ranges=everyone,
+        cbs.append(ttnn.CBDescriptor(total_size=(ks - 1) * m_r * wmax * ptb, core_ranges=everyone,
                                      format_descriptors=[ttnn.CBFormatDescriptor(
-                                         buffer_index=cb_recv, data_format=ttnn.float32, page_size=th * 32 * 4,
+                                         buffer_index=cb_recv, data_format=pfmt, page_size=ptb,
                                          tile=td)]))
     cb_bytes = sum(c.total_size for c in cbs)
     assert cb_bytes <= w.cb_budget5(), f"CBs {cb_bytes / 1024:.0f} KB > budget"
@@ -370,8 +372,9 @@ def program_gather(w, M, P, a, out, th=None, cs=1, ks=1, ig=None, og=None, s_for
 
 def _compute_config(w):
     cc = ttnn.ComputeConfigDescriptor()
-    cc.math_fidelity, cc.fp32_dest_acc_en, cc.dst_full_sync_en, cc.math_approx_mode = FID[w.fidelity], True, True, False
-    return p32_partials(cc, odt=w.odt)  # fp32 output: lossless partials copy-out / K-split sum (cb 24 / 25)
+    d32 = dst_fp32(w, w.odt)  # ISR-7
+    cc.math_fidelity, cc.fp32_dest_acc_en, cc.dst_full_sync_en, cc.math_approx_mode = FID[w.fidelity], d32, True, False
+    return p32_partials(cc, odt=w.odt, d32=d32)  # fp32 output: lossless partials copy-out / K-split sum (cb 24 / 25)
 
 
 # ----------------------------------------------------------------------------- entry

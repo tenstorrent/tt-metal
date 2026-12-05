@@ -45,6 +45,9 @@ struct WeightLayout {
     uint32_t out_perm = 0;
     uint32_t kt8 = 0, kr = 0;
     uint32_t gx = 11, gy = 10;
+    // ISR-7: the compute's Dst accumulates in fp32 (default); false = the caller's compute_kernel_config asked for
+    // fp32_dest_acc_en=False (tt's model configs): a bf16 Dst and bf16 partials for a bf16 output (hw::dst_fp32)
+    bool dst_fp32 = true;
     uint32_t num_devices = 1;  // devices the weight is on (an in-place interleaved weight on one die reads tile by tile)
     std::map<Core, std::array<uint32_t, 4>> co;   // logical -> (noc0 x, noc0 y, noc1 x, noc1 y)
     std::vector<std::array<uint32_t, 4>> readers;  // (x, y, bank, j): tt-metal's per-bank anchor + the next cores east

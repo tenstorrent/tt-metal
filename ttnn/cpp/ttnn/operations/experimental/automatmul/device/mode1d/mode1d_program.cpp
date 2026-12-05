@@ -459,16 +459,21 @@ Mode1DProgram build_1d_program(
     {
         ComputeConfigDescriptor cc;
         cc.math_fidelity = fidelity(w.fidelity);
-        cc.fp32_dest_acc_en = true;
+        const bool d32 = hw::dst_fp32(w.dst_fp32, epi.fp32_out);  // ISR-7
+        cc.fp32_dest_acc_en = d32;
         cc.dst_full_sync_en = false;
         cc.math_approx_mode = false;
         cc.unpack_to_dest_mode.assign(64, UnpackToDestMode::Default);
-        cc.unpack_to_dest_mode[5] = UnpackToDestMode::UnpackToDestFp32;
+        if (d32) {
+            cc.unpack_to_dest_mode[5] = UnpackToDestMode::UnpackToDestFp32;
+        }
         KernelDescriptor k;
         k.kernel_source = kdir + "/mm2d_compute.cpp";
         k.core_ranges = work_crs;
         k.compile_time_args = comp_ct;
-        k.defines = {{"FP32_DEST_ACC_EN", "1"}};
+        if (d32) {  // ISR-7: only with the fp32 Dst
+            k.defines = {{"FP32_DEST_ACC_EN", "1"}};
+        }
         if (l1acc_en) {
             k.defines.emplace_back("PACKER_L1_ACC", "1");
         }
@@ -484,7 +489,11 @@ Mode1DProgram build_1d_program(
     pd.cbs.push_back(cb(Mt * ibw * nslot0 * 2048, box, 0, tt::DataFormat::Float16_b, 2048));
     pd.cbs.push_back(cb(pcn * ibw * nslot1 * w.tb, box, 1, weight_format(w.wdtype), w.tb));
     pd.cbs.push_back(cb(Mt * pcno * otb, box, 4, out_fmt, otb));
-    pd.cbs.push_back(cb(Mt * pcn * 4096, box, 5, tt::DataFormat::Float32, 4096));
+    {  // ISR-7: the partials in the Dst's format
+        const bool d32 = hw::dst_fp32(w.dst_fp32, epi.fp32_out);
+        const uint32_t ptb = hw::part_tile_bytes(32, d32);
+        pd.cbs.push_back(cb(Mt * pcn * ptb, box, 5, d32 ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b, ptb));
+    }
     for (uint32_t i = 0; i < 4; ++i) {
         SemaphoreDescriptor s;
         s.id = i;
