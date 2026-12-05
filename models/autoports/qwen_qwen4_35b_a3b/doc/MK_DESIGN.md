@@ -1269,6 +1269,14 @@ earlier in the same program); NCRISC waits, then releases the TRISC through a 1-
   | combine + output | 25 / ~3 | 26 / ~3 |
   | stage | 251 / 66 | 448 / 131 |
 
+  - The qkv x wait in this table is the standalone test's (test_mk_qsa --layer-cfg: the qkv matvec starts cold at
+    kernel start, weights and x from DRAM), not the layer's. br:prologue cmd (ts_mark 1, latest core) is set after
+    core 0's wait on the matvec's "qsa_x" semaphore (raised after all OutL1 writes) and the SEM_X fan-out to the
+    owners, so it is x in L1 plus one hop; at 18 / 28 / 31-35 µs (B 1 / 8 / 16) it measures the cold matvec. In the
+    layer program (test_mk_layer L3, stage ends) x -> qkv_proj end is 13.4 / 13.8 / 13.8 / 15.2 µs at B 1 / 8 / 16 /
+    32 (gr_x_attn 28.6 / 46.1 / 55.0 / 95.2 -> qkv_proj 42.1 / 59.9 / 68.8 / 110.4) against the 13.6 µs DRAM floor
+    and ~64 cycles per bf8 tile of unpack on 24 readers (267 tiles each, ~13 µs): no ~20 µs to take there. What is
+    left is more readers (rpb 4: ~-3 µs per QSA layer, the parked rpb4 item; paper, 0.3 h).
   - Compressed keys: cg = 8192 groups x 128 x bf16 = 2 MiB per user. At B=16 that is 33.5 MB, 780 KB per core, read
     at an aggregate ~340 GB/s; at B=8 it is 16.8 MB at ~480 GB/s.
   - Top-k: the owner's h1 -> h2 (the contributors' round-1 key pass and its histogram) is 25 µs at B=8 and 53 at
