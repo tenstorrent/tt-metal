@@ -237,8 +237,16 @@ def tie_e2e(args, mesh, st, ds, gdir, P, ids, B, fin):
     import os
     import subprocess
 
-    from models.autoports.qwen_qwen4_35b_a3b.tt.mk.moe_stage import topk_result
+    from models.autoports.qwen_qwen4_35b_a3b.tt.mk.moe_stage import router_logits, topk_result
 
+    def rows_unlike0(x):  # rows of x [B, ...] not bitwise equal to row 0
+        x = x.reshape(x.shape[0], -1)
+        return [r for r in range(1, x.shape[0]) if not torch.equal(x[r], x[0])]
+
+    def span(rs):
+        return f"{len(rs)} rows {rs[:4]}{'...' if len(rs) > 4 else ''} (0-15: {sum(r < 16 for r in rs)}, 16-31: {sum(r >= 16 for r in rs)})"
+
+    nbatch = 0  # (layer, step)s with rows unlike row 0 on any chip (identical rows: batch variance)
     T = args.steps
     g0 = torch.load(f"{gdir}/layer_00.pt")
     g0 = g0.get("decode", g0)
@@ -254,11 +262,28 @@ def tie_e2e(args, mesh, st, ds, gdir, P, ids, B, fin):
                 dev_in[(L, t)] = ds.stream.get(0)[
                     :B
                 ].clone()  # every row (tie_ref uses row 0; rows diagnose batch variance)
+                sin = [ds.stream.get(c)[:B].clone() for c in range(HS.NCHIP)] if B > 1 else None
             prog.run()
             ttnn.synchronize_device(mesh)
             if kind == "layer":
                 dev_ids[(L, t)] = torch.as_tensor(topk_result(ds.handles[L].moe, B, 0)[0]).long()
+                if B > 1:  # identical rows: per chip, which rows differ from row 0 (stream in, router logits, top-8)
+                    m_, line = ds.handles[L].moe, []
+                    for c in range(HS.NCHIP):
+                        lg = router_logits(m_, B, c)
+                        d = dict(stream_in=rows_unlike0(sin[c]), logits=rows_unlike0(lg),
+                                 top8=rows_unlike0(torch.as_tensor(topk_result(m_, B, c)[0])))  # fmt: skip
+                        if any(d.values()):
+                            mx = (lg - lg[:1]).abs().max().item()
+                            line.append(f"chip {c}: " + "; ".join(f"{k} {span(v)}" for k, v in d.items() if v)
+                                        + f"; logits max|row-row0| {mx:.3g}")  # fmt: skip
+                    if line:
+                        nbatch += 1
+                        if nbatch <= 12:
+                            print(f"  [tie rows] L{L} t={t} rows unlike row 0: " + " | ".join(line), flush=True)
         dev_logits.append(torch.cat([HS.read_logits(ds.head.hd, B, c) for c in range(HS.NCHIP)], 1))
+    if B > 1:
+        print(f"  [tie rows] (layer, step)s with rows unlike row 0: {nbatch} of {len(dev_ids)}", flush=True)
     out = args.tie_out
     torch.save(
         dict(gdir=gdir, P=P, T=T, B=B, ids=dev_ids, logits=dev_logits, stream_in=dev_in, min_pcc=args.min_pcc), out
