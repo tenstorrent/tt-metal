@@ -1494,6 +1494,20 @@ tt::tt_metal::ProgramDescriptor GroupNormDeviceOperation::GroupNormNoMcastProgra
     }
     desc.cbs.push_back(std::move(ex2pe_desc));
 
+    // Welford row_stats_normalize: per-channel mean and 1/std rows for each of the core's tile columns.
+    if (groupnorm_uses_row_stats_cb(use_welford, fp32_sfpu_normalizer, num_channels_per_group, tile_width)) {
+        constexpr uint32_t row_stats_cb_index = tt::CBIndex::c_1;
+        desc.cbs.push_back(CBDescriptor{
+            .total_size = 2 * per_core_Nt * single_tile_size,
+            .core_ranges = all_cores,
+            .format_descriptors = {{CBFormatDescriptor{
+                .buffer_index = static_cast<uint8_t>(row_stats_cb_index),
+                .data_format = cb_data_format,
+                .page_size = single_tile_size,
+            }}},
+        });
+    }
+
     // Runtime Args
     uint32_t eps_u = std::bit_cast<uint32_t>(eps);
 
