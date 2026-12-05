@@ -155,6 +155,9 @@ class TPAttention:
         self.scale = self.HD**-0.5
         self.rope_dim = args.rope_head_dim
         self.compute_cfg = tpc.COMPUTE_HIFI2
+        # prefill q / k RMSNorm compute config (args.prefill_options.exact_norms); empty = the ttnn default
+        _ncfg = tpc.norm_compute_cfg(args)
+        self._norm_kw = {} if _ncfg is None else {"compute_kernel_config": _ncfg}
         # bf8 SDPA (QWEN_SDPA_BF8=1): bf8 Q + bf8 KV; keeps HiFi2 (HiFi4 was slower)
         self._sdpa_bf8 = os.environ.get("QWEN_SDPA_BF8", "0") == "1"
         # Must match load_attention_weights_tp gates
@@ -525,12 +528,12 @@ class TPAttention:
 
         _qk_mc = tpc.prefill_act_mem(S, ttnn.L1_MEMORY_CONFIG)  # DRAM above S=2048
         q = ttnn.multiply(
-            ttnn.rms_norm(q, epsilon=1e-6, memory_config=_qk_mc),
+            ttnn.rms_norm(q, epsilon=1e-6, memory_config=_qk_mc, **self._norm_kw),
             tw["q_norm"],
             memory_config=_qk_mc,
         )
         k = ttnn.multiply(
-            ttnn.rms_norm(k, epsilon=1e-6, memory_config=_qk_mc),
+            ttnn.rms_norm(k, epsilon=1e-6, memory_config=_qk_mc, **self._norm_kw),
             tw["k_norm"],
             memory_config=_qk_mc,
         )
@@ -1351,12 +1354,12 @@ class TPAttention:
             ttnn.deallocate(gate_flat)
         else:
             q = ttnn.multiply(
-                ttnn.rms_norm(q, epsilon=1e-6, memory_config=_qk_mc),
+                ttnn.rms_norm(q, epsilon=1e-6, memory_config=_qk_mc, **self._norm_kw),
                 tw["q_norm"],
                 memory_config=_qk_mc,
             )
         k = ttnn.multiply(
-            ttnn.rms_norm(k, epsilon=1e-6, memory_config=_qk_mc),
+            ttnn.rms_norm(k, epsilon=1e-6, memory_config=_qk_mc, **self._norm_kw),
             tw["k_norm"],
             memory_config=_qk_mc,
         )
@@ -1389,12 +1392,13 @@ class TPAttention:
         k_paged, v_paged = self.paged_k, self.paged_v
         block_size = k_paged.shape[2]
         if not sp_windowed:  # windowed: k/v stay as gathered, the SDPA reads them directly (no cache fill)
-            # bf8 SDPA: paged_fill_cache doesn't cast — cast K/V to cache dtype before fill
-            if self._sdpa_bf8:
-                _k8 = ttnn.typecast(k, ttnn.bfloat8_b)
+            # paged_fill_cache doesn't cast: cast K/V to the bound cache's dtype (bf8 under QWEN_SDPA_BF8, or a
+            # caller-allocated bf8 cache)
+            if k.dtype != k_paged.dtype:
+                _k8 = ttnn.typecast(k, k_paged.dtype)
                 ttnn.deallocate(k)
                 k = _k8
-                _v8 = ttnn.typecast(v, ttnn.bfloat8_b)
+                _v8 = ttnn.typecast(v, v_paged.dtype)
                 ttnn.deallocate(v)
                 v = _v8
 
