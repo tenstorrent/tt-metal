@@ -395,13 +395,17 @@ LOCAL_ROWS = 16384
 LOCAL_HEADS, LOCAL_KV_HEADS = 8, 2
 WINDOW_TOKENS = 1024
 GLOBAL_TOKENS = 256
-# id: (block_size, GQA, kv_chains, k_chunk)
+# id: (block_size, GQA, kv_chains, k_chunk, with the global queries)
 LOCAL_VARIANTS = {
-    "mha_b64_chains_k256": (64, False, True, 256),
-    "mha_b64_k256": (64, False, False, 256),
-    "mha_b128_k256": (128, False, False, 256),
-    "gqa_b128_k256": (128, True, False, 256),
-    "gqa_b128_k128": (128, True, False, 128),
+    "mha_b64_chains_k256": (64, False, True, 256, True),
+    "mha_b64_k256": (64, False, False, 256, True),
+    "mha_b128_k256": (128, False, False, 256, True),
+    "gqa_b128_k256": (128, True, False, 256, True),
+    "gqa_b128_k128": (128, True, False, 128, True),
+    "window_mha_b64_chains_k256": (64, False, True, 256, False),
+    "window_mha_b64_k256": (64, False, False, 256, False),
+    "window_gqa_b64_k256": (64, True, False, 256, False),
+    "window_gqa_b128_k256": (128, True, False, 256, False),
 }
 
 
@@ -424,8 +428,9 @@ class LocalBench:
         self.kv_gqa = tuple(case._upload(x, case.seq_dims) for x in (k, v))
         self.kv_mha = tuple(case._upload(x.repeat_interleave(case.group, dim=1), case.seq_dims) for x in (k, v))
 
-    def mask(self, block):
-        """[S, H, nb_pad, S * nb_pad] window mask; the last device's last GLOBAL_TOKENS queries keep every block."""
+    def mask(self, block, glob):
+        """[S, H, nb_pad, S * nb_pad] window mask; with glob, the last device's last GLOBAL_TOKENS queries keep every
+        block."""
         geo, S, H = self.geo[block], MESH_CONFIG.sp_size, self.case.H
         nb, nb_pad = geo.nb(), geo.nb_pad()
         w = WINDOW_TOKENS // block
@@ -435,15 +440,16 @@ class LocalBench:
         live_k = (torch.arange(S * nb_pad) % nb_pad) < nb  # padding blocks past each shard's nb
         mask = torch.zeros(S, nb_pad, S * nb_pad, dtype=torch.int32)
         mask[:, :nb] = ((q_index[:, :, None] - k_index[None, None, :]).abs() <= w).to(torch.int32) * live_k
-        mask[S - 1, nb - GLOBAL_TOKENS // block : nb] = live_k.to(torch.int32)
+        if glob:
+            mask[S - 1, nb - GLOBAL_TOKENS // block : nb] = live_k.to(torch.int32)
         return mask[:, None].expand(S, H, nb_pad, S * nb_pad).contiguous()
 
     def call(self, variant):
         rt, case = self.rt, self.case
-        block, gqa, kv_chains, k_chunk = LOCAL_VARIANTS[variant]
+        block, gqa, kv_chains, k_chunk, glob = LOCAL_VARIANTS[variant]
         k, v = self.kv_gqa if gqa else self.kv_mha
         bufs = case if gqa else self.mha_case
-        t_mask = case._upload(self.mask(block), case.dims(0, 1), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT)
+        t_mask = case._upload(self.mask(block, glob), case.dims(0, 1), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT)
         config = ttnn.SDPAProgramConfig(
             compute_with_storage_grid_size=rt.sdpa_compute_grid,
             q_chunk_size=block,
