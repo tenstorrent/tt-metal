@@ -760,6 +760,18 @@ earlier in the same program); NCRISC waits, then releases the TRISC through a 1-
   asserts ('duplicated q/k record', 1, 1, 1), so the timing is not validated. Suspects: (1) GDN worker/holder
   choice runs short or wraps with only 13 free cores; (2) the moved lanes collide with a GDN or glue role, or not
   every AR (ar_attn, moe_ar, GR ar1/ar2 when sharded) gets the same lanes.
+- All-reduce latency in the layer (tests/time_ring_sweep.py QMK_PERCHIP=1: per chip, aligned on each chip's ar_attn
+  end; layers 0 and 2, PASS). "moe_ar 7.6 vs ar_attn 3.0 µs" is a measurement artifact: in test_mk_layer chip c+1
+  launches ~160 µs after chip c (chips 1-3 end out_proj 161 / 318 / 475 µs before their ar_attn result), so ar_attn
+  on chip 0 is only the tail with the other partials already landed. After ar_attn the chips are within 0.2 µs (experts
+  ends). moe_ar is the synchronized latency: B=1 6.5 / 4.7 / 3.4 / 4.7 µs on chips 0-3 (L0: 6.1 / 4.5 / 3.6 / 5.0),
+  B=8 13.1 µs on every chip, vs test_mk_far's synchronized chain 3.1 (B 1 mcast) / 6.7 (B 8 rs). Open, bound (b):
+  -3.4 µs/layer at B=1 (gated by chip 0), -6.4 at B=8 (~0.14 / 0.26 ms/step over 40 layers; more if ar_attn pays
+  the same in the stack). Next: sub-marks in far_mk (producer far_own wait, fabric round, reduce, result writes, the
+  chip 0 vs chip 2 asymmetry), held until the B>=8 race is localised (owner: integration).
+- Experts after top-k (a), B=1: weight stream ends 14.8 µs after top-k (floor 14.7, at floor), then a 7.7 µs serial
+  chain. Bound ~-2 µs/layer: shared expert streamed during the router window (DRAM idle ~11.5 µs; -1.6) + HiFi3
+  (-0.5, needs the KL check). Not started: (b) bounds larger.
 
 ## Layer programs and the decode stack (tt/mk/layer.py, tt/decode.py; owner: layer integration)
 - `build_gdn_layer` / `build_qsa_layer`: one program per layer and chip. Order: attn GR read -> projection (GDN: in_proj
