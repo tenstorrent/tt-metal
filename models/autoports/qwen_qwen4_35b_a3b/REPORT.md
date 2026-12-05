@@ -278,6 +278,12 @@ fixed 03:35Z so run_cost.py can attribute items).
   (block-sparse SDPA ~52 ms), per-query gather 134 ms DRAM floor; not built. The precision trades are opt-in
   switches (QSA_PF_SDPA_FP32ACC=0, QSA_PF_SDPA_EXPAPPROX=1), default only if the whole-model rescore holds.
 
+- QSA decode tile-row limit not lifted (estimate 2-3 h). A score core holds at most 256 compressed-key tile rows,
+  so a step fits only if the sum over users of ceil(floor(n/4)/32) is at most 256 x the score cores. Over that, the
+  guard (038451b113e) writes NaN rows, and the generator refuses to start (f1dd2632f17). Today the KV pools bound
+  the sum below the limit (B=8/16/32), and B=1 needs max_model_len <= ~688K (pool ~736K). The fix is needed only if
+  the pools grow (doc/MK_DESIGN.md QSA).
+
 ## Known limits
 - Prefill output depends on the call chunk size at rounding level. Exact math is chunk-invariant, but rows are
   split across chips by chunk size, which changes the fp32 summation order of the reduce-scatter (first difference:

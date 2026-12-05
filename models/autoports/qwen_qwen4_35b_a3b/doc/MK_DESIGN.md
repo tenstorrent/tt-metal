@@ -1124,7 +1124,10 @@ earlier in the same program); NCRISC waits, then releases the TRISC through a 1-
     | B=16 4K | 398 | 325 | 297 | 293 (43) | - |
     | B=16 32K | 677 | 533 | 460 | 447 (43) | - |
     | B=32 4K | - | 508 | 452 | 438 (43) | - |
-    | B=32 32K | - | 909 | 781 | 741 (43) | - |
+    | B=32 32K | - | (909, invalid) | 781 | 741 (43) | - |
+
+    The 32-core B=32 32K run overflowed MAXTR (tile rows per score core 257 > 256; see the overflow guard below)
+    and failed its own selection check. Its time is not valid.
 
   - Standalone rectangles agree (B=16 32K: 8x3 604, 8x4 465, 8x5 402, 8x6 367, 8x8 365 µs).
   - B=1 does not gain (8x8 61 vs 8x3 54-57 µs at 4K).
@@ -1143,9 +1146,12 @@ earlier in the same program); NCRISC waits, then releases the TRISC through a 1-
   | B=8 32K | 413 | 421 | 390 | 406 |
   | B=16 4K | 397 | 398 | 381 | 384 |
   | B=16 32K | 676 | 678 | 658 | 659 |
-  | B=32 32K | 913 | 912 | 892 | 891 |
+  | B=32 32K | (913) | (912) | (892) | (891) |
 
-  - QSA_VGEARLY (f): measured -22 (B=8 32K), -16/-18 (B=16 4K/32K), -21 (B=32 32K), 0 at B=1. Estimated -20/-22.
+  (B=32 32K on 32 cores: invalid, MAXTR overflow, the check failed in every column; see the overflow guard.)
+
+  - QSA_VGEARLY (f): measured -22 (B=8 32K), -16/-18 (B=16 4K/32K), 0 at B=1 (B=32 32K: invalid run). Estimated
+    -20/-22.
     That is about -0.2 ms/step at B>=8.
   - QSA_HLIST (e): measured ~0, estimated -30 to -75. The round-2 time is not the per-bin atomics. With lists
     everywhere (HLIST=1), the B=16 32K h1->h2 drops 374 -> 361, but the top-k end does not move. B=1 is +10/+25 µs:
@@ -1153,3 +1159,21 @@ earlier in the same program); NCRISC waits, then releases the TRISC through a 1-
     (~5700 keys per core at B=16 on 23 cores, one pass per round, the segments in turn) and the final selection
     lists (tie reports -> sel 37 µs at B=16). Those scale down with more QSA cores (QMK_QSA_MIN_CORES 64). Stays
     off.
+- Tile-row overflow guard (038451b113e). A score core holds at most MAXTR = 256 compressed-key tile rows
+  (MAXK = 8192 keys; the key / candidate / selection scratch and SCR_BTS). Plan::make splits the batch's rows evenly
+  over NS = NC - hlp Bh score cores, so a step fits if the sum over users of ceil(floor(n/4)/32) is at most 256 NS.
+  - The check was missing. B=32 at 32K on 32 cores (qt 257) read page ids outside the user's block table
+    (pcc 0.9925 on u1).
+  - Now Plan::make flags the step, caps every user's rows at MAXTR NS / Bh (no overrun), and the combine writes NaN
+    output rows.
+  - Host side (qsa_stage.py): qsa_max_tile_rows(B, NC) = 256 x min NS over the active spans. It is 5376 at B1/23,
+    11520 at B8/59, 8448 at B16/43 and 8192 at B32/32. qsa_step_fits checks one step exactly. The generator refuses
+    to start over it (f1dd2632f17).
+  - The release KV pools bound the batch sum below the limit at B=8/16/32. B=1 needs max_model_len <= ~688K (pool
+    ~736K).
+  - Not done: lifting the limit (score the overflow rows in a second pass per core, or larger key scratch outside
+    the 96 KB CB_KV). Estimate 2-3 h. Needed only if the pools grow.
+- Bucketed round 1 (QSA_BUCKET, 4c647ab83de, off; estimate -20..-30 µs per layer at B=16 32K). While the owner
+  gathers round 1, a contributor's first two segments counting-sort their key indices by round-1 digit (descending).
+  The round-1 pass then reads only the threshold digit's bucket; the keys above it are the bucket prefix. Exact.
+  Not yet measured.
