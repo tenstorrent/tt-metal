@@ -114,7 +114,7 @@ def test_sub_int8_rejects_activations(device, expect_error, activation_arg):
 def test_subalpha_int8_rejected(device, expect_error):
     a = _to_device(torch.zeros((1, 1, 32, 32), dtype=torch.int8), device)
     b = _to_device(torch.zeros((1, 1, 32, 32), dtype=torch.int8), device)
-    with expect_error(RuntimeError, r"Input activations are not supported for 8-bit subtract"):
+    with expect_error(RuntimeError, r"subalpha requires floating-point inputs"):
         ttnn.subalpha(a, b, 2.0)
 
 

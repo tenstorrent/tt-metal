@@ -266,6 +266,67 @@ TEST_F(MulUnaryScalarCacheFixture, FloatTensorSharesProgramAcrossScalarTypes) {
     }
 }
 
+class MulUnaryPostActivationFixture : public TTNNFixtureWithSuiteDevice<MulUnaryPostActivationFixture> {
+protected:
+    void SetUp() override {
+        if (device_->arch() == tt::ARCH::QUASAR) {
+            GTEST_SKIP() << "Integer mul_unary_tile is not supported on Quasar.";
+        }
+    }
+};
+
+// A MUL_UNARY_SFPU post activation must get the float kernel wherever DST holds fp32: after int32 division, and after
+// a TYPECAST to FLOAT32 in the chain.
+TEST_F(MulUnaryPostActivationFixture, UsesFloatKernelOnFp32Dst) {
+    std::vector<int32_t> lhs(mul_int::kNumElements);
+    for (size_t i = 0; i < lhs.size(); ++i) {
+        lhs[i] = static_cast<int32_t>(i % 2001) - 1000;
+    }
+    const auto lhs_tensor = mul_int::make_tensor(device_, lhs, DataType::INT32);
+    const auto rhs_tensor =
+        mul_int::make_tensor(device_, std::vector<int32_t>(mul_int::kNumElements, 4), DataType::INT32);
+    const std::array<EltwiseUnaryWithParam, 1> mul_two = {EltwiseUnaryWithParam{UnaryOpType::MUL_UNARY_SFPU, 2.0f}};
+    const std::array<EltwiseUnaryWithParam, 2> cast_then_mul = {
+        EltwiseUnaryWithParam{
+            UnaryOpType::TYPECAST, {static_cast<int>(DataType::INT32), static_cast<int>(DataType::FLOAT32)}},
+        EltwiseUnaryWithParam{UnaryOpType::MUL_UNARY_SFPU, 2.5f}};
+
+    const auto check = [&](const Tensor& output, auto expected_fn, const char* name) {
+        ASSERT_EQ(output.dtype(), DataType::FLOAT32) << name;
+        const auto values = output.cpu().to_vector<float>();
+        ASSERT_EQ(values.size(), lhs.size()) << name;
+        size_t mismatches = 0;
+        for (size_t i = 0; i < lhs.size(); ++i) {
+            const float expected = expected_fn(lhs[i]);
+            if (values[i] != expected) {
+                if (mismatches < 8) {
+                    ADD_FAILURE() << name << ": got " << values[i] << ", expected " << expected << " for " << lhs[i];
+                }
+                ++mismatches;
+            }
+        }
+        EXPECT_EQ(mismatches, 0u) << name;
+    };
+    const auto halve_then_double = [](int32_t x) { return static_cast<float>(x) / 4.0f * 2.0f; };
+
+    check(
+        ttnn::divide(lhs_tensor, rhs_tensor, std::nullopt, std::nullopt, std::nullopt, mul_two),
+        halve_then_double,
+        "divide(int32, int32), dtype unset");
+    check(
+        ttnn::divide(lhs_tensor, rhs_tensor, DataType::FLOAT32, std::nullopt, std::nullopt, mul_two),
+        halve_then_double,
+        "divide(int32, int32), dtype=FLOAT32");
+    check(
+        ttnn::divide(lhs_tensor, 4, DataType::FLOAT32, std::nullopt, std::nullopt, mul_two),
+        halve_then_double,
+        "divide(int32, 4), dtype=FLOAT32");
+    check(
+        ttnn::add(lhs_tensor, rhs_tensor, DataType::FLOAT32, std::nullopt, std::nullopt, cast_then_mul),
+        [](int32_t x) { return static_cast<float>(x + 4) * 2.5f; },
+        "add(int32, int32) with [TYPECAST(INT32->FLOAT32), MUL_UNARY_SFPU 2.5]");
+}
+
 class AlphaIntegerRejectionFixture : public TTNNFixtureWithSuiteDevice<AlphaIntegerRejectionFixture> {};
 
 // addalpha / subalpha apply alpha through MUL_UNARY_SFPU, which accepts integer inputs, so they reject them themselves.
