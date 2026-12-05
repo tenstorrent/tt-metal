@@ -8,6 +8,8 @@ Modes, in this order in one process:
   -- one generator prefill of the P prompt tokens (slot 0) --
   C  after the prefill: golden state, generator input stream
   D  after the prefill: golden state, golden stream_in
+E: after the prefill with every decode L1 tensor written back from a host copy taken before it (park_l1 keeps
+  only <= 4 KB per shard). Run with QWEN4_WARM_PREFILL=0 for A / B / E to be meaningful.
 A bad -> the generator's decode setup; A good, C bad -> the prefill corrupts the decode stack (weights / L1 / pools).
 
   tools/devjob.sh gengold 1800 python -m models.autoports.qwen_qwen4_35b_a3b.tests.test_gen_gold --gold decode_P200_T8
@@ -126,6 +128,8 @@ def main():
         run("A no prefill, embed stream ", False)
         run("B no prefill, golden stream", True)
         S1, _ = snapshot(gen)
+        # every L1 tensor of the stack to host (park_l1 keeps only <= 4 KB per shard; larger ones come back as zeros)
+        l1_host = [ttnn.from_device(t) for t in ds.l1_tensors()]
         cuts = list(range(0, P, GC.VB)) + [P]
         for s, e in zip(cuts[:-1], cuts[1:]):
             lg = prefill(gen, 1, r, 0, s, e, final=e == P)
@@ -143,6 +147,11 @@ def main():
         print(f"[gengold] prefill logits at {P - 1}: KL {kl:.4f} top-1 {t1}/{g1}")
         run("C after prefill, embed stream ", False)
         run("D after prefill, golden stream", True)
+        now = ds.l1_tensors()
+        assert len(now) == len(l1_host), (len(now), len(l1_host))
+        for h_, t_ in zip(l1_host, now):
+            ttnn.copy_host_to_device_tensor(h_, t_)
+        run("E after prefill + ALL L1 restored, embed stream", False)
     finally:
         close_mesh(mesh)
 
