@@ -717,6 +717,14 @@ earlier in the same program); NCRISC waits, then releases the TRISC through a 1-
   ring write + DONE 111.7; the ring write now sits before DONE: +7..11 µs vs s4's DONE-before-write).
   Left for <= 15 µs at B >= 8: the ring write after the last o2 page (start it per gn page, DONE after the last
   barrier), o2 ~2.4 µs per page (B 32: 8 pages), the gate's all-gather skew (~5 µs at B 16).
+- Not done: K-split projections (bounded 2026-12-05, dropped by the coordinator: ~35-40 µs/step at B 1 = 0.6 % of
+  the 5.87 ms step for ~5 h, marginal at B 32). Critical path now (s13, standalone, µs): B 1 ids 6.3 -> local rows 7.2
+  -> placement 10.3 -> emb all-gather 20.3 -> key 50.5 -> value 58.3 -> glue DONE / ring 65.1 (B 8: 8.6 / 25.5 / 64.4
+  / 82.7; B 32: 43.6 / 74.4 / 124.5 / 169.2). The replicated projections are 22.3 MB bf8 per chip (43.5 µs floor);
+  the per-chip quarter is 5.6 MB (11 µs). Idea: each chip projects its own 4 heads' emb columns with its K-slice
+  (no emb all-gather), 5 FarMatvec partials of N 2048 + 5 fabric all-reduces -> k, v (bf16) on every chip, same
+  glue. Bound: B 1 ~22-30 µs (lookup 7, 5 serial ARs 7-15, glue 7) vs 65; B 8 ~60 vs 83; B 32 ~155 vs 169 and the
+  AR results (5 x 128 KB per r core) do not fit L1 at TR 32. Estimate 5 h.
 - Estimated 2.5 agent-hours for PLE; actual ~0.9 (incl. the DRAM probe, the converter run and the fixed-point glue rewrite).
   SFPU glue: estimated 5-6 agent-hours, actual ~3.5 (incl. the pool rewrite for the GR B=16 L1 clash).
 - B=1 restructure (design before building; 2026-12-04, from 16:45Z). Measured critical path at p15 with all marks
