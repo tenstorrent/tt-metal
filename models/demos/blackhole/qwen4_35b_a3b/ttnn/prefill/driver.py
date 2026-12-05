@@ -1,0 +1,422 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
+# SPDX-License-Identifier: Apache-2.0
+"""C3: SP4 prefill driver skeleton (host side, NO device import): chunk plan, per-user slot binding, request lifecycle, the decode hand-off
+checklist, the 4-chip collective hooks and the host PLE-rows pipeline.  The device work is a ``Backend`` (one-chip components C1 GDN, C2 QSA,
+C3 MoE / HC / PLE / head glue, or their 4-chip SP4 composition at integration); this file owns the ORDER and the CONTRACT.
+
+Contract (b6/PREFILL_DECISION.md s4, D-47): prefill writes the decode state layouts directly (storage-first); the request runs whole-machine
+chunks of 4096-8192 tokens serially; the first token and the MTP tap (R after layer 39) come from the decode head on the LAST prompt token.
+
+* ``plan_chunks``: all chunks but the last carry ``chunk`` real tokens; the last is padded to a multiple of ``ALIGN`` = 128 (4 chips x one 32-row tile,
+  and the moe_compute call size).  Pad tokens are EOS ids with zero PLE rows; every component masks them (GDN ``t_valid``, QSA masked SDPA and no pool write
+  past ``n_real``, PLE ``n_valid`` tail, pad rows of MoE / HC / matmuls are row independent and dropped).  ``padded_end <= slot rows`` is checked.
+* ``SlotTable``: user -> (decode lane, QSA dp pair, QSA slot); fit = ``prompt + max_new <= context`` (the decode pool holds context + a 128-row window).
+* ``PrefillDriver.prefill_forward``: bind -> begin (zero the lane's state) -> chunks (PLE rows of chunk c+1 prefetched while chunk c runs) -> finish (head on
+  the last row, hand-off) -> verify the checklist -> first token.  Any failure aborts the lane (state zeroed, slot freed) and re-raises.
+* ``Hooks``: the five ring collectives of the SP4 layer schedule (``SP4_LAYER_SCHEDULE``), identity on one chip.
+"""
+
+from __future__ import annotations
+
+import enum
+import time
+from concurrent.futures import Future
+from dataclasses import dataclass, field
+from typing import Callable, Protocol, Sequence
+
+import numpy as np
+
+from models.demos.blackhole.qwen4_35b_a3b.config import FULL, LINEAR
+
+ALIGN = (
+    128  # tokens: 4 chips x 32-row tile; also the moe_compute call size and the QSA index / GDN scan block multiples
+)
+MAX_CHUNK = 8192
+MIN_CHUNK = ALIGN
+DECODE_WINDOW = 128  # pool rows past the context (ttnn/state.py)
+PLE_SLOTS = 9
+GDN_RING = 4
+PLE_TAIL = 2  # host n-gram history = the last (ngram_size - 1) raw tokens
+
+
+class PromptTooLong(ValueError):
+    """The prompt (plus its decode budget) does not fit the per-user pool slot: refuse the request (4xx upstream), never run it."""
+
+
+class SlotBusy(RuntimeError):
+    pass
+
+
+class HandoffIncomplete(RuntimeError):
+    pass
+
+
+class Cancelled(RuntimeError):
+    """``PrefillDriver.cancel`` was honoured between two chunks."""
+
+
+# ---------------------------------------------------------------------------------------------------------------- chunk plan
+@dataclass(frozen=True)
+class Chunk:
+    index: int
+    start: int  # first token position
+    n_real: int  # real tokens
+    n_pad: int  # rows the device runs (multiple of ALIGN)
+    last: bool
+
+    @property
+    def end(self) -> int:
+        return self.start + self.n_real
+
+    @property
+    def padded_end(self) -> int:
+        return self.start + self.n_pad
+
+
+def plan_chunks(n_tokens: int, chunk: int = 4096, slot_rows: int | None = None) -> list[Chunk]:
+    """Chunks of ``chunk`` tokens, the last one shorter and padded up to ``ALIGN``.  ``slot_rows`` (pool rows of the user's slot): the padded
+    end of the last chunk must stay inside it (a padded chunk past the slot killed an engine in the DSV4 rel8 work: pitfall 1).
+    """
+    if n_tokens < 1:
+        raise ValueError("an empty prompt has no first token")
+    if chunk % ALIGN or not MIN_CHUNK <= chunk <= MAX_CHUNK:
+        raise ValueError(f"chunk must be a multiple of {ALIGN} in [{MIN_CHUNK}, {MAX_CHUNK}], got {chunk}")
+    out, pos = [], 0
+    while pos < n_tokens:
+        n = min(chunk, n_tokens - pos)
+        pad = -(-n // ALIGN) * ALIGN
+        out.append(Chunk(len(out), pos, n, pad, pos + n == n_tokens))
+        pos += n
+    if slot_rows is not None and out[-1].padded_end > slot_rows:
+        raise PromptTooLong(f"padded end {out[-1].padded_end} of the last chunk exceeds the slot ({slot_rows} rows)")
+    return out
+
+
+# ---------------------------------------------------------------------------------------------------------------- slots
+@dataclass(frozen=True)
+class Binding:
+    request_id: str
+    user: int  # decode lane 0..users-1 (row of every decode state tile)
+    dp_pair: int  # QSA data-parallel pair holding this user's KV
+    qslot: int  # slot inside the pair's pool [1, qusers, ctx, ...]
+
+
+class SlotTable:
+    """``users`` decode lanes; one prefill at a time (serial users first), any number of decoding lanes."""
+
+    def __init__(self, users: int = 32, context: int = 8192, dp: int = 2):
+        if users % dp:
+            raise ValueError(f"users {users} do not split over dp {dp}")
+        if context % ALIGN:
+            raise ValueError(
+                f"context {context} must be a multiple of {ALIGN} (a padded last chunk stays inside the slot)"
+            )
+        self.users, self.context, self.dp, self.qusers = users, context, dp, users // dp
+        self.slot_rows = context + DECODE_WINDOW  # rows allocated per QSA user (ttnn/state.py: ctx)
+        self._owner: dict[int, str] = {}
+
+    def fit(self, n_prompt: int, max_new: int) -> None:
+        if n_prompt < 1:
+            raise ValueError("empty prompt")
+        if max_new < 0 or n_prompt + max_new > self.context:
+            raise PromptTooLong(f"prompt {n_prompt} + {max_new} new tokens > context {self.context}")
+
+    def bind(self, request_id: str, user: int | None = None) -> Binding:
+        free = [u for u in range(self.users) if u not in self._owner]
+        if user is None:
+            if not free:
+                raise SlotBusy("all decode lanes are bound")
+            user = free[0]
+        elif user in self._owner:
+            raise SlotBusy(f"lane {user} is bound to {self._owner[user]}")
+        elif not 0 <= user < self.users:
+            raise ValueError(f"lane {user} outside 0..{self.users - 1}")
+        self._owner[user] = request_id
+        return Binding(request_id, user, user // self.qusers, user % self.qusers)
+
+    def release(self, binding: Binding) -> None:
+        if self._owner.get(binding.user) != binding.request_id:
+            raise ValueError(f"lane {binding.user} is not bound to {binding.request_id}")
+        del self._owner[binding.user]
+
+    @property
+    def bound(self) -> dict[int, str]:
+        return dict(self._owner)
+
+
+# ---------------------------------------------------------------------------------------------------------------- hooks
+def _identity(x, *_, **__):
+    return x
+
+
+@dataclass
+class Hooks:
+    """The ring collectives of the SP4 schedule; identity on ONE chip (the component view: the chip already holds all T tokens)."""
+
+    all_gather_tokens: Callable = _identity  # [T/4 per chip, 2048] -> [T, 2048] on every chip (token dim), before the head-parallel mixer / the MoE
+    reduce_scatter_out: Callable = _identity  # [T, 2048] per-chip partial -> [T/4, 2048] summed token shard, after the mixer out-proj / the EP4 experts
+    halo_exchange: Callable = _identity  # PLE layer: previous token shard's last 9 conv rows -> this chip (147 KB)
+    broadcast_row: Callable = _identity  # last prompt token's R row [4,2048] from its owner chip to every chip (decode head is vocab parallel)
+    sync: Callable = lambda: None  # optional fence between chunks (host pipeline)
+
+
+# step = (name, kind, tokens_in_per_chip, tokens_out_per_chip); "T" = whole chunk, "T/4" = the chip's token shard
+SP4_LAYER_SCHEDULE = (
+    ("hc_read_attn", "hc", "T/4", "T/4"),
+    ("all_gather_x", "ag", "T/4", "T"),
+    ("mixer_core", "mixer", "T", "T"),  # GDN C1 / QSA C2: this chip's head slice of all T tokens -> partial [T, 2048]
+    ("reduce_scatter_mixer", "rs", "T", "T/4"),
+    ("hc_write_attn", "hc", "T/4", "T/4"),
+    ("hc_read_mlp", "hc", "T/4", "T/4"),
+    ("shared_expert", "moe", "T/4", "T/4"),  # replicated weights, own token shard
+    ("all_gather_x", "ag", "T/4", "T"),
+    (
+        "router_routed_local_experts",
+        "moe",
+        "T",
+        "T",
+    ),  # 64 local experts of the EP4 layout, all T tokens -> partial [T, 2048]
+    ("reduce_scatter_moe", "rs", "T", "T/4"),
+    ("hc_write_mlp", "hc", "T/4", "T/4"),
+)
+PLE_STEP = ("ple_halo_exchange", "halo", "T/4", "T/4")  # once, before decoder layer cfg.ple_layers[0]
+
+
+def check_schedule(schedule=SP4_LAYER_SCHEDULE) -> None:
+    """Token-shard consistency: every step consumes what the previous one produced; AG widens T/4 -> T, RS narrows T -> T/4."""
+    cur = "T/4"
+    for name, kind, tin, tout in schedule:
+        if tin != cur:
+            raise ValueError(f"{name}: expects {tin} tokens but the previous step produced {cur}")
+        if (kind == "ag") != (tin == "T/4" and tout == "T") or (kind == "rs") != (tin == "T" and tout == "T/4"):
+            raise ValueError(f"{name}: kind {kind} does not match {tin} -> {tout}")
+        cur = tout
+    if cur != "T/4":
+        raise ValueError("a layer must end on the token shard")
+
+
+# ---------------------------------------------------------------------------------------------------------------- hand-off checklist
+@dataclass(frozen=True)
+class Item:
+    name: str
+    owner: str  # component that writes it
+    per_layer: str  # '' | 'gdn' | 'qsa'
+    where: str  # the decode state it lands in
+    phase: str  # the position-dependent part the decode step reads
+
+
+HANDOFF_ITEMS = (
+    Item(
+        "gdn_state",
+        "C1",
+        "gdn",
+        "GdnShard.state: fp32 [8, users, 128, 128] head-major, lane = user",
+        "none (recurrent state after token n-1)",
+    ),
+    Item("gdn_conv_ring", "C1", "gdn", "GdnShard.ring[4]: last 3 RAW qkv rows in slots t % 4", "decode phase n % 4"),
+    Item(
+        "qsa_kv_rows",
+        "C2",
+        "qsa",
+        "KV pool [1, qusers, ctx, 2*head_dim] rows [0, n) of the user's slot (rope'd K, V)",
+        "pool row = position",
+    ),
+    Item(
+        "qsa_index_keys",
+        "C2",
+        "qsa",
+        "compressed index keys [qusers, 1, ctx/4 + 32, 128]: every complete block of 4 tokens",
+        "n // 4 complete blocks",
+    ),
+    Item(
+        "qsa_index_ring",
+        "C2",
+        "qsa",
+        "raw-key ring [1, qusers, 32, 128]: the tokens of the incomplete block",
+        "n % 4 pending rows",
+    ),
+    Item(
+        "ple_ring",
+        "C3",
+        "",
+        "PleDevice(ring=True).slots[9] lane u: x_tau in slot tau % 9 for the last 9 normalized rows",
+        "decode phase n % 9",
+    ),
+    Item(
+        "ple_host_tail",
+        "C3",
+        "",
+        "PleHostLookup.contexts[lane] = last 2 prompt tokens (reset(lane, prompt_tail))",
+        "last 2 raw tokens",
+    ),
+    Item(
+        "r_head_tap",
+        "C3",
+        "",
+        "R_head tile [1,4,32,2048] lane u = residual after layer 39 of the LAST prompt token (MTP tap; final mixer input)",
+        "token n-1",
+    ),
+    Item(
+        "first_token",
+        "C3",
+        "",
+        "greedy token of the decode head (candidate gather + resolve) on that R; fed as decode input at position n",
+        "position n",
+    ),
+    Item("position", "driver", "", "decode position counter of the lane = n (all ring phases derive from it)", "n"),
+    Item("lane_live", "driver", "", "decode lane marked live (keep mask 1, user table entry)", "-"),
+)
+
+
+def handoff_names(layer_types: Sequence[str]) -> list[str]:
+    """Every checklist entry a finished prefill of ``layer_types`` (config.LINEAR = GDN, config.FULL = QSA) must report, per layer where it applies."""
+    out = []
+    for it in HANDOFF_ITEMS:
+        if not it.per_layer:
+            out.append(it.name)
+            continue
+        kind = LINEAR if it.per_layer == "gdn" else FULL
+        out += [f"{it.name}[{i}]" for i, k in enumerate(layer_types) if k == kind]
+    return out
+
+
+# ---------------------------------------------------------------------------------------------------------------- backend + driver
+@dataclass
+class ChunkInputs:
+    chunk: Chunk
+    tokens: np.ndarray  # int64 [n_pad]: the chunk's token ids, EOS in the pad
+    ple_rows: np.ndarray | None  # int16 [n_pad, 2048] bf16 bits (zero in the pad) or None when the PLE host path is off
+
+
+class Backend(Protocol):
+    def begin(self, binding: Binding) -> None:
+        """Zero the lane's decode state (GDN S + ring, QSA slot bookkeeping, PLE ring) and allocate the chunk carries."""
+
+    def run_chunk(self, binding: Binding, inputs: ChunkInputs) -> None:
+        """40 layers over the chunk, storage-first (writes the lane's state as it goes); the carries stay inside the backend."""
+
+    def finish(self, binding: Binding, n_tokens: int) -> tuple[int, dict]:
+        """Head on the last row, hand-off into the decode state.  Returns (first token, {checklist name: detail})."""
+
+    def abort(self, binding: Binding) -> None:
+        """Zero the lane's state after a failed / cancelled request."""
+
+
+class State(enum.Enum):
+    NEW = "new"
+    PREFILLING = "prefilling"
+    DONE = "done"  # first token available, decode state written
+    FAILED = "failed"
+    CANCELLED = "cancelled"
+
+
+@dataclass
+class PrefillResult:
+    request_id: str
+    first_token: int
+    n_tokens: int
+    lane: int
+    chunks: list[Chunk]
+    handoff: dict
+    timings: dict = field(default_factory=dict)
+
+
+class PleRows(Protocol):
+    def initial_tail(self) -> np.ndarray:
+        ...
+
+    def submit(self, tokens: np.ndarray, tail: np.ndarray) -> Future:
+        ...  # Future[(int16 [n, 2048], tail_after)]
+
+
+class PrefillDriver:
+    def __init__(
+        self,
+        backend: Backend,
+        slots: SlotTable,
+        *,
+        layer_types: Sequence[str],
+        chunk: int = 4096,
+        hooks: Hooks | None = None,
+        ple: PleRows | None = None,
+        eos_token_id: int = 0,
+    ):
+        plan_chunks(1, chunk)  # validates the chunk size
+        self.backend, self.slots, self.layer_types, self.chunk = backend, slots, tuple(layer_types), chunk
+        self.hooks, self.ple, self.eos = hooks or Hooks(), ple, eos_token_id
+        self.state: dict[str, State] = {}
+        self._cancel: set[str] = set()
+        check_schedule()
+
+    def cancel(self, request_id: str) -> None:
+        """Honoured between chunks (a chunk is the unit of work); the lane is aborted and freed."""
+        self._cancel.add(request_id)
+
+    def _inputs(self, chunk: Chunk, prompt: np.ndarray, rows: np.ndarray | None) -> ChunkInputs:
+        toks = np.full(chunk.n_pad, self.eos, dtype=np.int64)
+        toks[: chunk.n_real] = prompt[chunk.start : chunk.end]
+        if rows is not None:
+            full = np.zeros((chunk.n_pad, rows.shape[1]), dtype=np.int16)
+            full[: chunk.n_real] = rows
+            rows = full
+        return ChunkInputs(chunk, toks, rows)
+
+    def prefill_forward(
+        self, prompt_ids: Sequence[int], request_id: str, *, max_new_tokens: int = 0, user: int | None = None
+    ) -> PrefillResult:
+        prompt = np.asarray(prompt_ids, dtype=np.int64)
+        self.slots.fit(prompt.size, max_new_tokens)
+        plan = plan_chunks(prompt.size, self.chunk, self.slots.slot_rows)
+        binding = self.slots.bind(request_id, user)
+        self.state[request_id] = State.PREFILLING
+        t_start, timings = time.perf_counter(), {}
+        try:
+            self.backend.begin(binding)
+            tail = self.ple.initial_tail() if self.ple else None
+            nxt = self.ple.submit(prompt[plan[0].start : plan[0].end], tail) if self.ple else None
+            for c in plan:
+                if request_id in self._cancel:
+                    raise Cancelled(request_id)
+                rows = None
+                if self.ple:
+                    rows, tail = nxt.result()
+                    if not c.last:  # overlap: the next chunk's host lookup runs while this chunk is on the device
+                        n = plan[c.index + 1]
+                        nxt = self.ple.submit(prompt[n.start : n.end], tail)
+                t0 = time.perf_counter()
+                self.backend.run_chunk(binding, self._inputs(c, prompt, rows))
+                self.hooks.sync()
+                timings[f"chunk{c.index}_s"] = time.perf_counter() - t0
+            token, report = self.backend.finish(binding, prompt.size)
+            missing = sorted(set(handoff_names(self.layer_types)) - set(report) - {"position", "lane_live"})
+            if missing:
+                raise HandoffIncomplete(
+                    f"hand-off checklist not reported: {missing[:6]}{' ...' if len(missing) > 6 else ''}"
+                )
+            report["position"], report["lane_live"] = int(prompt.size), True  # driver-owned items
+        except Cancelled:
+            self._fail(binding, State.CANCELLED)
+            raise
+        except BaseException:
+            self._fail(binding, State.FAILED)
+            raise
+        self.state[request_id] = State.DONE
+        self._cancel.discard(request_id)
+        timings["total_s"] = time.perf_counter() - t_start
+        return PrefillResult(request_id, int(token), int(prompt.size), binding.user, plan, report, timings)
+
+    def release(self, request_id: str) -> None:
+        """Called when the decode of a finished request ends: frees the lane."""
+        for u, rid in self.slots.bound.items():
+            if rid == request_id:
+                self.slots.release(Binding(rid, u, u // self.slots.qusers, u % self.slots.qusers))
+                return
+        raise ValueError(f"no lane bound to {request_id}")
+
+    def _fail(self, binding: Binding, state: State) -> None:
+        try:
+            self.backend.abort(binding)
+        finally:
+            self.slots.release(binding)
+            self.state[binding.request_id] = state
+            self._cancel.discard(binding.request_id)

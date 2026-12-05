@@ -1,0 +1,322 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
+# SPDX-License-Identifier: Apache-2.0
+"""No-device tests of the C3 prefill host pieces: chunk plan, slot fit / binding, request lifecycle with a fake backend (overlap order, abort,
+cancel, incomplete hand-off), the SP4 layer schedule, the hand-off checklist, the MoE host helpers (``call_plan``, ``pack_unified``) and the
+multi-thread PLE rows lookup on a synthetic table (equal to the single-thread hash for any thread count).
+
+    env -u TT_VISIBLE_DEVICES python -m pytest --noconftest -q <this file>
+"""
+
+from concurrent.futures import Future, ThreadPoolExecutor
+
+import numpy as np
+import pytest
+import torch
+
+from models.demos.blackhole.qwen4_35b_a3b.config import Qwen4Config
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.hcdense_consts import SNAPSHOT
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.ple_host import ngram_ids
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.prefill import driver as d
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.prefill import moe as moe_host
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.prefill import ple_rows
+
+
+# ---------------------------------------------------------------------------------------------------------------- chunk plan
+@pytest.mark.parametrize("n", [1, 5, 127, 128, 129, 4095, 4096, 4097, 8192, 8193, 12345, 20000])
+@pytest.mark.parametrize("chunk", [128, 1024, 4096, 8192])
+def test_plan_covers_prompt_exactly(n, chunk):
+    plan = d.plan_chunks(n, chunk)
+    assert sum(c.n_real for c in plan) == n
+    assert [c.start for c in plan] == [i * chunk for i in range(len(plan))]
+    assert all(c.n_real == chunk and c.n_pad == chunk for c in plan[:-1])
+    last = plan[-1]
+    assert last.last and not any(c.last for c in plan[:-1])
+    assert last.n_pad % d.ALIGN == 0 and last.n_real <= last.n_pad < last.n_real + d.ALIGN
+    assert last.end == n and last.padded_end == last.start + last.n_pad
+
+
+def test_plan_rejects_bad_chunks_and_empty():
+    for bad in (0, 64, 4097, 8192 + 128, -128):
+        with pytest.raises(ValueError):  # allow-pytest.raises: --noconftest
+            d.plan_chunks(10, bad)
+    with pytest.raises(ValueError):  # allow-pytest.raises: --noconftest
+        d.plan_chunks(0, 4096)
+
+
+def test_plan_padded_end_must_fit_the_slot():
+    d.plan_chunks(8192, 4096, slot_rows=8192)  # exactly full: ok
+    with pytest.raises(d.PromptTooLong):  # allow-pytest.raises: --noconftest
+        d.plan_chunks(8193, 4096, slot_rows=8192 + 64)  # padded end 8320 > 8256
+
+
+# ---------------------------------------------------------------------------------------------------------------- slots
+def test_slot_fit_and_geometry():
+    s = d.SlotTable(users=32, context=8192, dp=2)
+    assert s.slot_rows == 8192 + 128 and s.qusers == 16
+    s.fit(8192, 0)
+    s.fit(4000, 4192)
+    for n, new in [(8192, 1), (8193, 0), (1, 8192)]:
+        with pytest.raises(d.PromptTooLong):  # allow-pytest.raises: --noconftest
+            s.fit(n, new)
+    with pytest.raises(ValueError):  # allow-pytest.raises: --noconftest
+        s.fit(0, 4)
+    with pytest.raises(ValueError):  # allow-pytest.raises: --noconftest
+        d.SlotTable(context=8000)  # not a multiple of 128: a padded last chunk could leave the slot
+    # the longest allowed prompt always plans inside the slot
+    assert d.plan_chunks(8192, 4096, s.slot_rows)[-1].padded_end <= s.slot_rows
+
+
+def test_slot_binding_maps_lane_to_dp_pair_and_qslot():
+    s = d.SlotTable(users=32, context=1024, dp=2)
+    b = [s.bind(f"r{u}") for u in range(32)]
+    assert [x.user for x in b] == list(range(32))
+    assert [(x.dp_pair, x.qslot) for x in b] == [(u // 16, u % 16) for u in range(32)]
+    with pytest.raises(d.SlotBusy):  # allow-pytest.raises: --noconftest
+        s.bind("r32")
+    s.release(b[5])
+    assert s.bind("again").user == 5
+    with pytest.raises(d.SlotBusy):  # allow-pytest.raises: --noconftest
+        s.bind("x", user=6)
+    with pytest.raises(ValueError):  # allow-pytest.raises: --noconftest
+        s.release(b[5])  # owned by 'again' now
+
+
+# ---------------------------------------------------------------------------------------------------------------- lifecycle
+class FakeBackend:
+    def __init__(self, layer_types, fail_at=None, skip=()):
+        self.ev, self.layer_types, self.fail_at, self.skip = [], layer_types, fail_at, set(skip)
+
+    def begin(self, b):
+        self.ev.append(("begin", b.user))
+
+    def run_chunk(self, b, inp):
+        self.ev.append(("run", inp.chunk.index))
+        assert inp.tokens.shape == (inp.chunk.n_pad,)
+        if inp.ple_rows is not None:
+            assert inp.ple_rows.shape == (inp.chunk.n_pad, 2048) and not inp.ple_rows[inp.chunk.n_real :].any()
+        if self.fail_at == inp.chunk.index:
+            raise RuntimeError("boom")
+
+    def finish(self, b, n):
+        self.ev.append(("finish", n))
+        report = {k: "ok" for k in d.handoff_names(self.layer_types)}
+        for k in self.skip:
+            report.pop(k)
+        return 123, report
+
+    def abort(self, b):
+        self.ev.append(("abort", b.user))
+
+
+class FakePle:
+    """Rows of a token = its id broadcast; records submit order so the test can see the overlap."""
+
+    def __init__(self, ev):
+        self.ev, self.pool = ev, ThreadPoolExecutor(1)
+
+    def initial_tail(self):
+        return np.array([7, 7], dtype=np.int64)
+
+    def submit(self, tokens, tail):
+        self.ev.append(("ple_submit", int(tokens.size), int(tail[-1])))
+        f = Future()
+        f.set_result((np.repeat(tokens.astype(np.int16)[:, None], 2048, axis=1), np.concatenate([tail, tokens])[-2:]))
+        return f
+
+
+@pytest.fixture(scope="module")
+def layer_types():
+    return Qwen4Config.from_json(SNAPSHOT / "config.json").layer_types
+
+
+def _driver(layer_types, backend, ple=True, chunk=128):
+    return d.PrefillDriver(
+        backend, d.SlotTable(4, 1024, 2), layer_types=layer_types, chunk=chunk, ple=FakePle(backend.ev) if ple else None
+    )
+
+
+def test_lifecycle_happy_path_overlaps_ple_with_the_device(layer_types):
+    be = FakeBackend(layer_types)
+    drv = _driver(layer_types, be)
+    r = drv.prefill_forward(list(range(1, 301)), "a", max_new_tokens=8)  # 128 + 128 + 44 (pad to 128)
+    assert r.first_token == 123 and r.n_tokens == 300 and [c.n_real for c in r.chunks] == [128, 128, 44]
+    # the next chunk's host lookup is submitted BEFORE the current chunk runs on the device
+    kinds = [e for e in be.ev if e[0] in ("ple_submit", "run")]
+    assert kinds == [
+        ("ple_submit", 128, 7),
+        ("ple_submit", 128, 128),
+        ("run", 0),
+        ("ple_submit", 44, 256),
+        ("run", 1),
+        ("run", 2),
+    ]
+    assert be.ev[0][0] == "begin" and be.ev[-1] == ("finish", 300)
+    assert r.handoff["position"] == 300 and r.handoff["lane_live"] is True
+    assert drv.state["a"] == d.State.DONE and drv.slots.bound == {0: "a"}  # lane stays bound for the decode
+    drv.release("a")
+    assert drv.slots.bound == {}
+
+
+def test_lifecycle_failure_aborts_and_frees_the_lane(layer_types):
+    be = FakeBackend(layer_types, fail_at=1)
+    drv = _driver(layer_types, be, ple=False)
+    with pytest.raises(RuntimeError, match="boom"):  # allow-pytest.raises: --noconftest
+        drv.prefill_forward(list(range(300)), "a")
+    assert ("abort", 0) in be.ev and drv.slots.bound == {} and drv.state["a"] == d.State.FAILED
+    drv.backend.fail_at = None
+    assert drv.prefill_forward(list(range(10)), "b").lane == 0  # the lane is reusable
+
+
+def test_lifecycle_cancel_between_chunks(layer_types):
+    be = FakeBackend(layer_types)
+    drv = _driver(layer_types, be, ple=False)
+    orig = be.run_chunk
+
+    def run(b, inp):
+        orig(b, inp)
+        if inp.chunk.index == 0:
+            drv.cancel("a")
+
+    be.run_chunk = run
+    with pytest.raises(d.Cancelled):  # allow-pytest.raises: --noconftest
+        drv.prefill_forward(list(range(500)), "a")
+    assert [e for e in be.ev if e[0] == "run"] == [("run", 0)] and ("abort", 0) in be.ev
+    assert drv.slots.bound == {} and drv.state["a"] == d.State.CANCELLED
+
+
+def test_lifecycle_incomplete_handoff_is_refused(layer_types):
+    be = FakeBackend(layer_types, skip=["qsa_kv_rows[3]"])
+    drv = _driver(layer_types, be, ple=False)
+    with pytest.raises(d.HandoffIncomplete, match="qsa_kv_rows"):  # allow-pytest.raises: --noconftest
+        drv.prefill_forward(list(range(10)), "a")
+    assert ("abort", 0) in be.ev and drv.slots.bound == {}
+
+
+def test_lifecycle_refuses_over_length_before_touching_the_device(layer_types):
+    be = FakeBackend(layer_types)
+    drv = _driver(layer_types, be)
+    with pytest.raises(d.PromptTooLong):  # allow-pytest.raises: --noconftest
+        drv.prefill_forward(list(range(1025)), "a")
+    with pytest.raises(d.PromptTooLong):  # allow-pytest.raises: --noconftest
+        drv.prefill_forward(list(range(1000)), "b", max_new_tokens=25)
+    assert be.ev == [] and drv.slots.bound == {}
+
+
+def test_lifecycle_slot_exhaustion(layer_types):
+    be = FakeBackend(layer_types)
+    drv = _driver(layer_types, be, ple=False)
+    for i in range(4):
+        drv.prefill_forward([1, 2, 3], f"r{i}")
+    with pytest.raises(d.SlotBusy):  # allow-pytest.raises: --noconftest
+        drv.prefill_forward([1], "r4")
+
+
+# ---------------------------------------------------------------------------------------------------------------- schedule + checklist
+def test_sp4_schedule_is_consistent_and_has_two_ag_two_rs():
+    d.check_schedule()
+    kinds = [k for _, k, _, _ in d.SP4_LAYER_SCHEDULE]
+    assert kinds.count("ag") == 2 and kinds.count("rs") == 2
+    bad = list(d.SP4_LAYER_SCHEDULE)
+    bad[2] = ("mixer_core", "mixer", "T/4", "T")  # the all-gather was skipped
+    with pytest.raises(ValueError):  # allow-pytest.raises: --noconftest
+        d.check_schedule(bad)
+
+
+def test_handoff_checklist_names_follow_the_layer_types(layer_types):
+    cfg = Qwen4Config.from_json(SNAPSHOT / "config.json")
+    names = d.handoff_names(layer_types)
+    n_gdn, n_qsa = len(cfg.gdn_layers), len(cfg.qsa_layers)
+    assert n_gdn + n_qsa == cfg.num_hidden_layers == len(layer_types)
+    for it in d.HANDOFF_ITEMS:
+        got = [n for n in names if n.split("[")[0] == it.name]
+        assert len(got) == (1 if not it.per_layer else (n_gdn if it.per_layer == "gdn" else n_qsa)), it.name
+    assert len(names) == len(set(names))
+
+
+# ---------------------------------------------------------------------------------------------------------------- MoE host helpers
+def test_call_plan():
+    assert moe_host.call_plan(128) == [(0, 128)]
+    assert moe_host.call_plan(300) == [(0, 128), (128, 128), (256, 44)]
+    with pytest.raises(ValueError):  # allow-pytest.raises: --noconftest
+        moe_host.call_plan(0)
+
+
+def test_pack_unified_is_a_consistent_permutation():
+    g = torch.Generator().manual_seed(0)
+    t, k, lo = 200, 8, 128  # chip 2 of EP4 (experts 128..191)
+    idx = torch.stack([torch.randperm(256, generator=g)[:k] for _ in range(t)])
+    p = moe_host.pack_unified(idx, lo)
+    counts, offsets, rows, spare = p["counts"], p["offsets"], p["rows"], p["spare"]
+    local = (idx >= lo) & (idx < lo + 64)
+    assert int(counts.sum()) == int(local.sum()) and spare % 32 == 0 and rows == spare + 32
+    assert bool((offsets % 32 == 0).all()) and bool((offsets[1:] >= offsets[:-1] + counts[:-1]).all())
+    # every local (token, slot) points at a row inside its expert's block that reads that token; non-local points at the spare zero row
+    for tok in range(t):
+        for slot in range(k):
+            r = int(p["rowpos"][tok, slot])
+            if not local[tok, slot]:
+                assert r == spare
+                continue
+            e = int(idx[tok, slot]) - lo
+            assert offsets[e] <= r < offsets[e] + counts[e] and int(p["row_token"][r]) == tok
+    assert len(set(p["rowpos"][local].tolist())) == int(local.sum())  # no two pairs share a row
+
+
+# ---------------------------------------------------------------------------------------------------------------- PLE rows threading
+class SynthTable:
+    """The slice of ``PleTable`` that ``ple_rows`` touches, with a deterministic gather (row = f(id))."""
+
+    width, eos = 8, 5
+    multipliers = (1000003, 998244353, 1000000007)
+    head_vocab_sizes = (101, 103, 107, 109)
+    head_offsets = (0, 101, 204, 311)
+    mode = "pread"
+
+    class cfg:
+        vocab_size = 50
+
+    def gather(self, ids, out):
+        out[:] = (ids[:, None] * 31 + np.arange(self.width)[None]).astype(np.int16)
+
+    def release_mappings(self):
+        self.released = True
+
+
+@pytest.mark.parametrize("threads", [1, 2, 3, 8])
+@pytest.mark.parametrize("n", [1, 63, 64, 200, 777])
+def test_threaded_rows_equal_the_single_thread_hash(threads, n):
+    t = SynthTable()
+    rng = np.random.default_rng(n)
+    toks = rng.integers(0, 50, n).astype(np.int64)
+    toks[rng.integers(0, n, max(1, n // 7))] = t.eos  # EOS inside the history exercises the shift rule
+    tail = np.array([3, t.eos], dtype=np.int64)
+    ids, hist = ngram_ids(toks[None], tail[None], t.eos, t.multipliers, t.head_vocab_sizes, t.head_offsets)
+    ref = np.empty((n, ids.shape[-1] * t.width), dtype=np.int16)
+    t.gather(ids.reshape(-1), ref.reshape(-1, t.width))
+    with ThreadPoolExecutor(threads) as pool:
+        rows, tail_after = ple_rows.lookup_rows(t, toks, tail, pool, threads)
+    assert np.array_equal(rows, ref) and np.array_equal(tail_after, hist[0, -2:])
+
+
+def test_chunked_rows_chain_the_history():
+    t = SynthTable()
+    toks = np.random.default_rng(1).integers(0, 50, 300).astype(np.int64)
+    one, _ = ple_rows.lookup_rows(t, toks, ple_rows.initial_tail(t))
+    tail, parts = ple_rows.initial_tail(t), []
+    for a, b in [(0, 128), (128, 256), (256, 300)]:
+        rows, tail = ple_rows.lookup_rows(t, toks[a:b], tail)
+        parts.append(rows)
+    assert np.array_equal(np.concatenate(parts), one)
+    assert np.array_equal(tail, ple_rows.next_tail(ple_rows.initial_tail(t), toks))
+
+
+def test_rows_prefetch_runs_in_the_background_and_releases_mappings():
+    t = SynthTable()
+    pf = ple_rows.RowsPrefetch(t, threads=4)
+    try:
+        toks = np.arange(300) % 50
+        rows, tail = pf.submit(toks, ple_rows.initial_tail(t)).result()
+        ref, _ = ple_rows.lookup_rows(t, toks, ple_rows.initial_tail(t))
+        assert np.array_equal(rows, ref) and getattr(t, "released", False)
+    finally:
+        pf.close()
