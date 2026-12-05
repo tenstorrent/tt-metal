@@ -484,13 +484,13 @@ class Qwen4Generator:
         return out
 
     def _after_prefill(self):
-        """(1) leak check, per call: L1 allocated must equal the post-warm-up level exactly; DRAM / L1_SMALL may grow
-        only in a call that added program-cache entries (new entries, bytes per entry and the program-cache DRAM since
-        warm-up are logged). QWEN4_STRICT_PREFILL_CHECK=1 (opt-in until device-validated, gen_e2e_norecap): any new
-        program-cache entry after the warm-up fails (every prefill shape, QSA context buckets included, is warmed:
-        qsa_pf_bk3). (2) INTERIM (REPORT choices): re-capture the decode trace after every prefill (a bitwise no-op,
-        gen_e2e11 / handoff3; 64 ms of TTFT); QWEN4_RECAPTURE_AFTER_PREFILL=0 turns it off (with the strict check, the
-        candidate default)."""
+        """(1) leak / compile check, per call: L1 allocated must equal the post-warm-up level exactly; no prefill may
+        compile a program after the warm-up (every prefill shape, QSA context buckets included, is warmed), so a new
+        program-cache entry fails; with no new entry DRAM / L1_SMALL must not grow (a per-call leak).
+        QWEN4_STRICT_PREFILL_CHECK=0 (non-bucketed bisect runs only) logs new entries instead of failing. (2) No
+        re-capture of the decode trace after a prefill (the interim re-capture was a bitwise no-op, gen_e2e11 /
+        handoff3, and cost 64 ms of TTFT); QWEN4_RECAPTURE_AFTER_PREFILL=1 restores it, and a call that did compile
+        always re-captures. Validated: gen_e2e_norecap (B=1 / 8, every case PASS, no post-warm-up compile)."""
         if self.ds is None or self.ds.tid is None:
             return
         ttnn.synchronize_device(self.mesh)
@@ -507,7 +507,7 @@ class Qwen4Generator:
                 f"device memory grew across a prefill with no new program-cache entry (a per-call leak): "
                 f"(DRAM, L1, L1_SMALL bytes) {prev} -> {now}; program cache entries {pc_prev} -> {pc}"
             )
-        strict = os.environ.get("QWEN4_STRICT_PREFILL_CHECK", "0") == "1"
+        strict = os.environ.get("QWEN4_STRICT_PREFILL_CHECK", "1") == "1"
         if new > 0 and strict:
             raise RuntimeError(
                 f"a prefill compiled {new} new programs after the warm-up ({pc - pc_base} since warm-up; every "
@@ -522,7 +522,7 @@ class Qwen4Generator:
         self.alloc_prev, self.pc_prev = now, pc
         self.timing["pc_new"] = pc - pc_base
         self.timing["pc_dram_mib"] = (now[0] - base[0]) / 2**20
-        if os.environ.get("QWEN4_RECAPTURE_AFTER_PREFILL", "1") == "1" or new > 0:
+        if os.environ.get("QWEN4_RECAPTURE_AFTER_PREFILL", "0") == "1" or new > 0:
             t0 = time.time()
             self.ds.capture()
             ttnn.synchronize_device(self.mesh)
