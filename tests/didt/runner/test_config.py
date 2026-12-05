@@ -78,9 +78,37 @@ def test_daily_is_minimal_matmul_with_its_fallbacks():
     assert daily.hang_secs == load(WEEKLY).hang_secs
 
 
+# The original single-VC screens, then the full transaction-type matrix of #66133 (eth_txns, tensix_all)
+NOC_INTEGRITY_CASES = {
+    "nd:noc-integrity-eth": "eth",
+    "nd:noc-integrity-tensix": "tensix",
+    "nd:noc-integrity-eth-txns": "eth_txns",
+    "nd:noc-integrity-tensix-all": "tensix_all",
+}
+NOC_INTEGRITY_KEYS = list(NOC_INTEGRITY_CASES)
+
+
 def test_install_is_weekly():
     """The deployment suite runs what the weekly health check runs."""
     assert (CONFIGS / "install.json").read_bytes() == WEEKLY.read_bytes()
+
+
+def test_install_noc_integrity_steps():
+    for config in (WEEKLY, CONFIGS / "install.json"):
+        steps = load(config).steps
+        # last, so a NOC hang (slow dispatch, not swept here) cannot cost the DIDT screens their time
+        n = len(NOC_INTEGRITY_KEYS)
+        assert [s.key for s in steps[-n:]] == NOC_INTEGRITY_KEYS
+        for s in steps[-n:]:
+            src = NOC_INTEGRITY_CASES[s.key]
+            assert s.ids == [f"tests/didt/test_noc_integrity.py::test_noc_integrity[blackhole-galaxy-{src}]"]
+            assert (s.runner, s.check, s.env) == ("pytest", "nd_report", {"TT_METAL_SLOW_DISPATCH_MODE": "1"})
+            # the vf_sweep fallback sweeps at the step's own iterations: a multiple of the check interval
+            assert "--didt-workload-iterations=20" in s.opts and "--determinism-check-interval=5" in s.opts
+            assert [(f.name, f.kind) for f in s.fallbacks] == [("vf_sweep", "vf_sweep")]
+            # the sweep reruns this full-mesh id and forces AICLK/VDD only on the failing chips
+            assert "galaxy" in s.ids[0] and not s.pin_id and not s.chip_id
+            assert s.fallbacks[0].force == "failing"
 
 
 def test_weekly_steps_and_fallbacks():
@@ -95,9 +123,10 @@ def test_weekly_steps_and_fallbacks():
         "nd:sdxl-conv-vae-upsample-512",
         "nd:mcast-ack",
         "maxutil:all-devices",
+        *NOC_INTEGRITY_KEYS,
     ]
     for s in c.steps:
-        if s.runner == "pytest":
+        if s.runner == "pytest" and s.key not in NOC_INTEGRITY_KEYS:
             assert ("galaxy" in s.ids[0] or "-all]" in s.ids[0]) and not s.pin_id and not s.chip_id
             assert [(f.name, f.kind) for f in s.fallbacks] == [("throttle", "env"), ("vf_sweep", "vf_sweep")]
     throttle, sweep = c.steps[0].fallbacks
@@ -107,12 +136,13 @@ def test_weekly_steps_and_fallbacks():
     assert c.steps[3].env == {
         "TT_MESH_GRAPH_DESC_PATH": "tt_metal/fabric/mesh_graph_descriptors/single_bh_galaxy_mesh_graph_descriptor.textproto"
     }
-    ack = c.steps[-2]
+    by_key = {s.key: s for s in c.steps}
+    ack = by_key["nd:mcast-ack"]
     assert (ack.runner, ack.env, ack.timeout) == ("each_chip", {"MATMUL_ITERS": "10"}, 1800)
     (fb,) = ack.fallbacks
     assert (fb.name, fb.kind, fb.on) == ("throttle_hang", "env", ("HANG",))
     assert fb.env == {"TT_MM_THROTTLE_PERF": "5", "MATMUL_ITERS": "100"}
-    mu = c.steps[-1]
+    mu = by_key["maxutil:all-devices"]
     assert (mu.runner, mu.check, [f.name for f in mu.fallbacks]) == ("gtest", "gtest", ["util_throttle"])
     assert mu.ids == ["build/test/didt/unit_tests_didt_max_util::MeshDispatchFixture.MaxUtilWorkload_AllDevices"]
     assert mu.fallbacks[0].env == {"MAX_UTIL_FPU_UTILIZATION_PCT": "50"}
