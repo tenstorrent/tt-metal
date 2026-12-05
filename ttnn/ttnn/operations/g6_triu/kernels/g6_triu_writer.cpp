@@ -11,7 +11,8 @@
 //                                one noc_async_writes_flushed, one cb_pop_front(block_tiles)
 //   noc_async_write_barrier once at kernel end.
 // R2: ownership of each zero / keep-edge tile is g6_triu::reader_owns (shared with the reader); tiles the
-// reader owns are skipped here. With EdgeMask::Owner the writer clears its own edge tiles before writing.
+// reader owns are skipped here. With EdgeMask::Owner the writer clears its own edge tiles before writing;
+// with EdgeMask::Split it clears and writes only the second half page (rows 16-31) of every edge tile.
 //
 // Raw dataflow for the DRAM page loop: no kernel_lib helper writes interleaved pages by a computed
 // page list with a per-tile class source (op_design.md "Helpers considered and rejected").
@@ -36,8 +37,9 @@ void kernel_main() {
     constexpr auto edge_mask = static_cast<g6_triu::EdgeMask>(get_compile_time_arg_val(10));
     constexpr auto output_args = TensorAccessorArgs<11>();
     constexpr uint32_t elem_bytes = g6_triu::elem_bytes_of<page_bytes>();
-    constexpr bool writes_zero = reader_zero_num < share_den;
-    constexpr bool writes_nz = reader_nz_num < share_den;
+    constexpr bool split_edges = edge_mask == g6_triu::EdgeMask::Split;
+    constexpr bool needs_zero_page = reader_zero_num < share_den || split_edges;  // zero tiles / zero faces
+    constexpr bool writes_nz = reader_nz_num < share_den || split_edges;
 
     const uint32_t output_addr = get_common_arg_val<uint32_t>(0);
     const int32_t d = static_cast<int32_t>(get_common_arg_val<uint32_t>(1));
@@ -48,7 +50,7 @@ void kernel_main() {
 
     // prepare_zero_page (only when the writer owns some zero writes)
     uint32_t zero_page_addr = 0;
-    if constexpr (writes_zero) {
+    if constexpr (needs_zero_page) {
         dataflow_kernel_lib::prepare_zero_tile<cb_zero_tile>();
         cb_wait_front(cb_zero_tile, 1);
         zero_page_addr = get_read_ptr(cb_zero_tile);
@@ -66,7 +68,7 @@ void kernel_main() {
         bool any_nonzero = false;
         for (uint32_t s = 0; s < n; ++s) {
             if (g6_triu::classify(cursor.delta(d)) == g6_triu::TileClass::Zero) {
-                if constexpr (writes_zero) {
+                if constexpr (reader_zero_num < share_den) {
                     if (!g6_triu::reader_owns<reader_zero_num, share_den>(zero_idx++)) {
                         noc_async_write_tile(cursor.t, output_accessor, zero_page_addr);
                     }
@@ -86,9 +88,11 @@ void kernel_main() {
                 for (uint32_t s = 0; s < n; ++s) {
                     const int32_t delta = c.delta(d);
                     const g6_triu::TileClass cls = g6_triu::classify(delta);
-                    if (cls != g6_triu::TileClass::Zero) {
+                    const uint32_t slot = block_addr + s * page_bytes;
+                    if (split_edges && cls == g6_triu::TileClass::Edge) {
+                        g6_triu::store_edge_half<page_bytes, 1>(slot, delta, zero_page_addr, output_accessor, c.t);
+                    } else if (g6_triu::in_nz_share<edge_mask>(cls)) {
                         if (!g6_triu::reader_owns<reader_nz_num, share_den>(nz_idx++)) {
-                            const uint32_t slot = block_addr + s * page_bytes;
                             if constexpr (edge_mask == g6_triu::EdgeMask::Owner) {
                                 if (cls == g6_triu::TileClass::Edge) {
                                     g6_triu::mask_edge_tile<elem_bytes>(slot, delta);

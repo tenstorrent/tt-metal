@@ -87,19 +87,33 @@ FORCE_INLINE bool reader_owns(uint32_t i) {
 }
 
 // Edge-mask placement (host knob EDGE_MASK_RISC): Reader = the reader clears every edge tile after its read
-// barrier, before the push; Owner = the RISC that writes an edge tile clears it just before writing it.
-enum class EdgeMask : uint32_t { Reader = 0, Owner = 1 };
+// barrier, before the push; Owner = the RISC that writes an edge tile clears it just before writing it;
+// Split = every edge tile is cut in two: the reader clears in-tile rows [0, 16) (faces 0-1, the first half
+// page) and writes that half on NoC0, the writer clears rows [16, 32) (faces 2-3) and writes the second half
+// on NoC1. The halves are disjoint in L1 and in DRAM, so the two RISCs need no extra hand-off. Edge tiles do
+// not take part in the keep/edge write share under Split (they are always halved).
+enum class EdgeMask : uint32_t { Reader = 0, Owner = 1, Split = 2 };
+
+// Does tile class `cls` advance the keep/edge write-share counter? (Split edge tiles are halved, not owned.)
+template <EdgeMask edge_mask>
+FORCE_INLINE bool in_nz_share(TileClass cls) {
+    if constexpr (edge_mask == EdgeMask::Split) {
+        return cls == TileClass::Keep;
+    } else {
+        return cls != TileClass::Zero;
+    }
+}
 
 constexpr uint32_t FACE_DIM = 16;
 
-// Zero the first z(r) = clamp(r - delta, 0, 32) elements of every row r of one tile.
+// Zero the first z(r) = clamp(r - delta, 0, 32) elements of every row r in [r_begin, r_end) of one tile.
 // Faces: 0 = rows 0-15 / cols 0-15, 1 = rows 0-15 / cols 16-31, 2 = rows 16-31 / cols 0-15, 3 = rows 16-31 / cols
 // 16-31. ElemBytes is derived from the page size (single source: the host's page_bytes CT arg).
-template <uint32_t ElemBytes>
+template <uint32_t ElemBytes, uint32_t r_begin = 0, uint32_t r_end = TILE_DIM>
 FORCE_INLINE void mask_edge_tile(uint32_t tile_addr, int32_t delta) {
     constexpr uint32_t FACE_ROW_BYTES = FACE_DIM * ElemBytes;
     constexpr uint32_t FACE_BYTES = FACE_DIM * FACE_ROW_BYTES;
-    for (uint32_t r = 0; r < TILE_DIM; ++r) {
+    for (uint32_t r = r_begin; r < r_end; ++r) {
         int32_t z = static_cast<int32_t>(r) - delta;
         if (z <= 0) {
             continue;
@@ -112,6 +126,57 @@ FORCE_INLINE void mask_edge_tile(uint32_t tile_addr, int32_t delta) {
         if (zu > FACE_DIM) {
             dataflow_kernel_lib::fill_l1_range<ElemBytes>(row_base + FACE_BYTES, (zu - FACE_DIM) * ElemBytes, 0);
         }
+    }
+}
+
+// Split edge store (EdgeMask::Split): one RISC's half of an edge tile = face row `fr` (0: in-tile rows 0-15,
+// faces 0-1, the reader's; 1: rows 16-31, faces 2-3, the writer's). Per face: fully zero -> its bytes come
+// from the core-local zero page (no RISC-V stores); fully kept -> written as read; otherwise its zeroed row
+// prefixes are cleared with RISC-V stores first. Same-source neighbours coalesce into one half-page write.
+//   element (r, c) zeroed  <=>  c - r + delta < 0
+FORCE_INLINE bool face_all_zero(uint32_t fr, uint32_t fc, int32_t delta) {
+    return static_cast<int32_t>(FACE_DIM * fc + FACE_DIM - 1) - static_cast<int32_t>(FACE_DIM * fr) + delta < 0;
+}
+
+template <uint32_t ElemBytes>
+FORCE_INLINE void mask_face(uint32_t tile_addr, uint32_t fr, uint32_t fc, int32_t delta) {
+    constexpr uint32_t FACE_ROW_BYTES = FACE_DIM * ElemBytes;
+    constexpr uint32_t FACE_BYTES = FACE_DIM * FACE_ROW_BYTES;
+    const uint32_t face_base = tile_addr + (2 * fr + fc) * FACE_BYTES;
+    for (uint32_t rr = 0; rr < FACE_DIM; ++rr) {
+        // zeroed cols of this face row: clamp(r - delta - 16*fc, 0, 16)
+        const int32_t z = static_cast<int32_t>(FACE_DIM * fr + rr) - delta - static_cast<int32_t>(FACE_DIM * fc);
+        if (z <= 0) {
+            continue;
+        }
+        const uint32_t zu = z >= static_cast<int32_t>(FACE_DIM) ? FACE_DIM : static_cast<uint32_t>(z);
+        dataflow_kernel_lib::fill_l1_range<ElemBytes>(face_base + rr * FACE_ROW_BYTES, zu * ElemBytes, 0);
+    }
+}
+
+template <uint32_t page_bytes, uint32_t fr, typename Accessor>
+FORCE_INLINE void store_edge_half(
+    uint32_t slot, int32_t delta, uint32_t zero_page_addr, const Accessor& out, uint32_t page_id) {
+    constexpr uint32_t ElemBytes = page_bytes / (TILE_DIM * TILE_DIM);
+    constexpr uint32_t face_bytes = page_bytes / 4;
+    constexpr uint32_t half_off = fr * 2 * face_bytes;
+    const bool z0 = face_all_zero(fr, 0, delta);
+    const bool z1 = face_all_zero(fr, 1, delta);
+    if (!z0) {
+        mask_face<ElemBytes>(slot, fr, 0, delta);
+    }
+    if (!z1) {
+        mask_face<ElemBytes>(slot, fr, 1, delta);
+    }
+    if (z0 == z1) {
+        const uint32_t src = z0 ? zero_page_addr : slot + half_off;
+        noc_async_write(src, out.get_noc_addr(page_id, half_off), 2 * face_bytes);
+    } else {
+        noc_async_write(z0 ? zero_page_addr : slot + half_off, out.get_noc_addr(page_id, half_off), face_bytes);
+        noc_async_write(
+            z1 ? zero_page_addr : slot + half_off + face_bytes,
+            out.get_noc_addr(page_id, half_off + face_bytes),
+            face_bytes);
     }
 }
 

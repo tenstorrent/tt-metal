@@ -18,7 +18,9 @@
 //   reader_nz_num / share_den   : the reader writes this share of the keep/edge tiles itself, straight
 //                                 from their CB slots after the read barrier (no hand-off to the writer)
 //   edge_mask                   : Reader = mask every edge tile here before the push; Owner = mask only
-//                                 the edge tiles this RISC writes (the writer masks its own)
+//                                 the edge tiles this RISC writes (the writer masks its own); Split = mask
+//                                 and write the first half page (rows 0-15) of every edge tile here, the
+//                                 writer does the second half
 // BB-03: every reader write is retired (writes_flushed before a slot is refilled, write barrier at end).
 //
 // Raw dataflow for the DRAM page loop: no kernel_lib helper reads interleaved pages by a computed
@@ -46,7 +48,8 @@ void kernel_main() {
     constexpr auto output_args = TensorAccessorArgs<input_args.next_compile_time_args_offset()>();
     constexpr uint32_t elem_bytes = g6_triu::elem_bytes_of<page_bytes>();
     constexpr bool writes_zero = reader_zero_num > 0;
-    constexpr bool writes_nz = reader_nz_num > 0;
+    constexpr bool split_edges = edge_mask == g6_triu::EdgeMask::Split;
+    constexpr bool writes_nz = reader_nz_num > 0 || split_edges;
 
     const uint32_t input_addr = get_common_arg_val<uint32_t>(0);
     const int32_t d = static_cast<int32_t>(get_common_arg_val<uint32_t>(1));
@@ -57,9 +60,10 @@ void kernel_main() {
     const auto input_accessor = TensorAccessor(input_args, input_addr, page_bytes);
     [[maybe_unused]] const auto output_accessor = TensorAccessor(output_args, output_addr, page_bytes);
 
-    // prepare_zero_page (reader's own; only when it owns zero writes — BB-06: complete before first use)
+    // prepare_zero_page (reader's own; only when it owns zero writes or split edge halves — BB-06: complete
+    // before first use)
     uint32_t zero_page_addr = 0;
-    if constexpr (writes_zero) {
+    if constexpr (writes_zero || split_edges) {
         dataflow_kernel_lib::prepare_zero_tile<cb_zero_tile_reader>();
         cb_wait_front(cb_zero_tile_reader, 1);
         zero_page_addr = get_read_ptr(cb_zero_tile_reader);
@@ -129,9 +133,11 @@ void kernel_main() {
             for (uint32_t s = 0; s < n; ++s) {
                 const int32_t delta = c.delta(d);
                 const g6_triu::TileClass cls = g6_triu::classify(delta);
-                if (cls != g6_triu::TileClass::Zero) {
+                const uint32_t slot = block_addr + s * page_bytes;
+                if (split_edges && cls == g6_triu::TileClass::Edge) {
+                    g6_triu::store_edge_half<page_bytes, 0>(slot, delta, zero_page_addr, output_accessor, c.t);
+                } else if (g6_triu::in_nz_share<edge_mask>(cls)) {
                     if (g6_triu::reader_owns<reader_nz_num, share_den>(i++)) {
-                        const uint32_t slot = block_addr + s * page_bytes;
                         if constexpr (edge_mask == g6_triu::EdgeMask::Owner) {
                             if (cls == g6_triu::TileClass::Edge) {
                                 g6_triu::mask_edge_tile<elem_bytes>(slot, delta);

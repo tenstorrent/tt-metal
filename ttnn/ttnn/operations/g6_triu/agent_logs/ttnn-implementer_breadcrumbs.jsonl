@@ -1,3 +1,4 @@
 {"event":"test_run","status":"pass","tests":"tests/ttnn/unit_tests/operations/g6_triu/ (29, normal+--dev), eval/golden_tests/g6_triu (23)","perf_ns":{"c1":3720,"c2":35956,"c3":2487,"c4":3776},"cores":{"c1":110,"c2":110,"c3":1},"ts":"2026-12-05T04:00:05+01:00"}
 {"event":"test_run","status":"pass","detail":"R1: unit dir 38 passed, golden 23/23; c1 3825->3525ns, c4 3788->3493, c2 36.0->33.8us with min_tiles=4 contiguous","ts":"2026-12-05T04:12:52+01:00"}
 {"event":"test_run","status":"pass","test":"test_g6_triu_sweep.py","params":"c1,c4,c2,c3 x RZ{0,2,4} x RNZ{0,2,4} x EM{reader,owner}, 72 bit-exact","ts":"2026-12-05T04:17:45+01:00"}
+{"event":"test_run","status":"pass","detail":"split edge store bit-exact 144 combos; c1 3607->2870 (split), 2810 (split+nz2/4)","ts":"2026-12-05T04:22:53+01:00"}

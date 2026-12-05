@@ -40,9 +40,10 @@ SHARE_DEN = 4  # granularity of both shares (single source)
 READER_ZERO_SHARE = 0  # zero-class tiles: written from the reader's own zero page, while its reads fly
 READER_NZ_SHARE = 0  # keep/edge tiles: written by the reader straight from their CB slots after its barrier
 # Edge-mask placement: "reader" = the reader clears every edge tile before its push (Phase 0 / R1);
-# "owner" = whichever RISC writes an edge tile clears it just before writing it.
+# "owner" = whichever RISC writes an edge tile clears it just before writing it;
+# "split" = each edge tile is halved: the reader clears + writes rows 0-15 (NoC0), the writer rows 16-31 (NoC1).
 EDGE_MASK_RISC = "reader"
-_EDGE_MASK = {"reader": 0, "owner": 1}  # kernel CT encoding (g6_triu::EdgeMask)
+_EDGE_MASK = {"reader": 0, "owner": 1, "split": 2}  # kernel CT encoding (g6_triu::EdgeMask)
 
 # CB slots (semantic names).
 CB_INPUT_TILES = 0
@@ -121,7 +122,10 @@ def compute_plan(
     block_tiles = max(1, min(block_tiles, core_tiles_max, block_tiles_cap))
     num_blocks_max = _div_up(core_tiles_max, block_tiles)
     eff_depth = max(1, min(cb_depth_blocks, num_blocks_max))
-    zero_pages = (1 if reader_zero_share < share_den else 0) + (1 if reader_zero_share > 0 else 0)
+    split = edge_mask == "split"  # split edge halves source their all-zero faces from each RISC's zero page
+    writer_zero_page = reader_zero_share < share_den or split
+    reader_zero_page = reader_zero_share > 0 or split
+    zero_pages = int(writer_zero_page) + int(reader_zero_page)
     footprint = page_bytes * (block_tiles * eff_depth + zero_pages)
     if footprint > L1_BUDGET:
         raise ValueError(f"g6_triu: L1 footprint {footprint} B exceeds the bound {L1_BUDGET} B")
@@ -185,9 +189,10 @@ def _build_program_descriptor(plan: G6TriuPlan, input_tensor, output_tensor) -> 
     dtype = input_tensor.dtype
 
     cbs = [_cb(CB_INPUT_TILES, plan.page_bytes, plan.block_tiles * plan.eff_depth, dtype, cores)]
-    if plan.reader_zero_share < plan.share_den:
+    split = plan.edge_mask == "split"
+    if plan.reader_zero_share < plan.share_den or split:
         cbs.append(_cb(CB_ZERO_TILE, plan.page_bytes, 1, dtype, cores))
-    if plan.reader_zero_share > 0:
+    if plan.reader_zero_share > 0 or split:
         cbs.append(_cb(CB_ZERO_TILE_READER, plan.page_bytes, 1, dtype, cores))
 
     geometry_ct = [plan.block_tiles, plan.tensor_w_tiles, plan.tensor_h_tiles, plan.tile_stride, plan.page_bytes]
