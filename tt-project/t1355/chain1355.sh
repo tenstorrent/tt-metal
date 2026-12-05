@@ -45,7 +45,7 @@ running_id() { tt-device-mcp status 2>/dev/null | awk '/^RUNNING/ { r = 1; next 
 place() { tt-device-mcp status 2>/dev/null | awk -v id="$1" '/^QUEUED/ { q = 1; next } /^RECENT/ { q = 0 } q && $2 == id { print $1; f = 1; exit } END { if (!f) print "0 (running or ended)" }'; }
 submit() {  # the submit script, and a note the moment the broker has the job
   local out rc=0 id why
-  out=$($D/blx04-submit.sh "$1" 2>&1) || rc=$?
+  out=$(ttp lock blx04-device -- $D/blx04-submit.sh "$1" 2>&1) || rc=$?
   printf '%s\n' "$out"
   id=$(printf '%s\n' "$out" | sed -n 's/^job=\([0-9][0-9]*\).*/\1/p' | head -1)
   if [ -n "$id" ]; then
