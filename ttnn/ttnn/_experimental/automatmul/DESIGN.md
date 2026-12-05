@@ -5067,17 +5067,41 @@ measured bank stream fell with the request size (576 B 19 GB/s, 1-2 KB 37, 2.3 K
     0.916 / 0.800 GHz (fp32 record 1.163 / 0.864 / 0.799), bf16 HiFi2 1.138 / 0.819 / 0.800, the probe's cycles per pair
     34.33 vs 36.16 (bf8 HiFi2). The QB2 default (p03t08) has no d16 points: there a bf16 Dst is priced on the fp32
     contour (conservative) until the die is calibrated (calibrate_clock measures both). Model vs measured (Galaxy 75 W,
-    same plans, fp32 -> bf16 Dst): l70_wo_p1k 51.28 -> 48.99 priced (clock 0.800 -> 0.834 on 88 cores) vs 50.23 -> 48.10
-    measured; l70_ff1_p2k 161.1 -> 160.9 vs 152.0 -> 153.0 (noise; door-paced); l70_ff2_p4k 431.5 -> 430.6 vs 411.2 ->
-    400.4: the model hides ff2's reload saving behind the output link rule's span (out_tail 14.1 -> 17.6 us), the same
-    over-price as ISR-7a (+5 % on this case): §4 ISR-7a. No pick changes under a bf16 Dst for these shapes.
-  - **Validation (3b763fb + the GLX d16 record).** Parity: cost 25662 / 0, og 3438, call path 540 / 350 / 24 on the QB2
-    and Galaxy grids GREEN; with every weight's Dst bf16 (AMM_PARITY_DST16): cost 25660 / 0, og 3438, call path GREEN,
-    and the Galaxy grid with the d16 contour points GREEN. Galaxy suite (exabox 257941, a08u20, 75 W, one process per
-    file): 989 passed / 5 skipped (automatmul 164, 1d 82, act 127, act_fast 241, epi 118, guard 22, l1room 11, l1s 81,
-    mlp 17, raw 126 incl. `test_raw_bf16_dst`), ccl 49 / 49, trace C++ vs Python 54 / 54 equal (median 1.0004),
-    glxmesh one process per case 142 / 142. QB2 (suite, prefill CMP, moved-pick A/B, contour): not run (no free bh_qb2
-    node; queued as exabox 257756).
+    same plans, fp32 -> bf16 Dst, with ISR-7a's link rate): l70_wo_p1k 51.16 -> 48.50 priced (the bf16 pick: sub 1x2, clock
+    0.800 -> 0.808 on 88 cores, + the reload) vs 50.23 -> 48.10 measured; l70_ff1_p2k 154.3 -> 154.0 vs 152.0 -> 153.0
+    (noise; link-paced); l70_ff2_p4k 422.6 -> 421.7 vs 411.2 -> 400.4: the model hides ff2's reload saving behind the
+    output span (the transposed chunk's link phase), measured it is not hidden (open; ff2 priced +2.8 %). No pick
+    changes under a bf16 Dst for these shapes except wo's subblock.
+  - **ISR-7a: the busiest link at its own rate (landed, C++ `cost2d::out_write_cycles` = `_cost2d.out_write_cycles`).**
+    The link rule priced every page of the busiest resource at the door's WR_DOOR_CYC (45.8); in every 2D output here the
+    busiest resource is a link (1.5-1.7 x the busiest door's pages: a door row's westbound links carry both doors'
+    pages), so link-bound phases were 10-19 % over and the planner left transposed (all-NoC1) and short-last-block plans
+    that measure faster. Mechanism: a link moves one flit per cycle, 33 flits per 2 KB page (32 x 64 B + the header);
+    N15's flit model (ack, VC split) adds 4-8 idle cycles per page on the busiest link, all upstream starvation (merging
+    packets on the same VC hold the routers before it; `isr7/wsim4.py` instrumentation), and passes 39.4-41.5 cycles
+    per page on the regressed configs. Per-core stamps of the link-bound output phases (writer end - last block start -
+    one subblock, per busiest-link page; exabox 258161 a08u02, 257713 a07u08): gdn_out M=2048 41.2, lm_head M=1024
+    41.5, qsa_merged M=1024 40.4, l70_ff1_p2k 42.0, tiny M=1024 44.2 (212 pages, the tail weighs). WR_LINK_CYC = 41.0
+    [M]; the write phase = max(busiest door x 45.8, busiest link x 41.0) from the first packed subblock. The flit model
+    vs measured: gdn_out M=2048 46.1 vs 46.3 k cycles (rule at 45.8: 51.2), lm_head 71.5 vs 72.2 (79.5), qsa 34.4 vs
+    34.9 (39.1). A/B on the final code (exabox 258169, a09u08, the planner's pick vs the pre-ISR-7 pick, same tensors,
+    P): faster ff1_70b_tp8 M=256 -8.3 %, gdn_out M=2048 -3.6 %, ff2_70b_tp8 M=1024 -3.1 %, k512 M=4096 -2.1 %, mlp_2560
+    M=2048 -1.4 %; equal (within 0.1 %) bf16_hifi2 M=1024, lm_head M=1024, lmh_odd M=2048, gdn_inproj bf16 HiFi2 / HiFi4
+    M=1024 (were +5.3 / +7.0 %); slower k512 M=256 +2.7 % (1D picked over the old 2D: the model clocks the short 2D
+    program at 1.046 GHz on the GLX_DEFAULT die vs 1.185 measured here, the 1D at 1.195 vs 1.224: the 2D / 1D clock
+    ratio 0.875 priced vs 0.968 measured, a TDP-activity mechanism of short 2D calls, open), tiny M=1024 +1.2 % (the
+    old transposed plan runs 2.5 % higher clock, priced +1.0 %; its K loop measured 15 % shorter than priced, open),
+    gdn_out M=1024 +0.7 %, qsa_merged M=1024 +0.6 % (inside the 1 % band).
+  - **Validation (final code a9d14eab016: ISR-7a + the GLX d16 record).** Parity: cost 25662 / 0, og 3438, call path
+    540 / 350 / 24 on the QB2 and Galaxy grids GREEN; with every weight's Dst bf16 (AMM_PARITY_DST16): cost 25660 / 0,
+    og 3438, call path both grids GREEN, and the Galaxy grid with the GLX "fid|d16" contour points GREEN; kargs 7 / 7.
+    Galaxy (exabox 258169, a09u08, 75 W, one process per file): 989 passed / 5 skipped (automatmul 164, 1d 82, act 127,
+    act_fast 241, epi 118, guard 22, l1room 11, l1s 81, mlp 17, raw 126 incl. `test_raw_bf16_dst`), ccl 49 / 49, trace
+    C++ vs Python 54 / 54 equal (median 1.0003), glxmesh one process per case 142 / 142 (3b763fb on a08u20: the same
+    counts). Galaxy 75 W prefill CMP (258169, ABBA): every case below tt except l70_wo_p1k with the default fp32 Dst
+    (1.037 on this die, tt's bf16-Dst plan at 0.925 GHz vs 0.823; 0.936 with the model's config); vs b87056f all <= 1.006
+    except q27_o_p512 1.029 (die contour spread, ISR-7c). QB2 (suite, prefill CMP, moved-pick A/B, contour): not run (no
+    free bh_qb2 node; queued as exabox 257756).
 
 ## 3. Rejected or removed: do not retry
 
@@ -5944,17 +5968,26 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   per-input request model (REQ_TREE) and REQ_HOL with door_vcs both fail to reproduce it (offline, not landed). Open.
 - **ISR-7 (closed round 5, §2.24 ISR-7): the 2D output writes' door-row head-of-line on one VC (kernel: banks 4-7 on
   VC 3) and their price on the routes; the K loop was priced right (round 4's write stamp sat at the in1 receive).**
-- **ISR-7a: the 2D link rule vs the flit model.** The busiest link or door x WR_DOOR_CYC is +0..+9 % over N15's flit
-  model (VC split, ack per subblock, pacing); where a link feeds two doors on two VCs the flit model passes ~42-44 cycles
-  per page, and the remaining time is column head-of-line between door rows and the far writers' ack round trips. The
-  over-price is larger for short last blocks, which mis-ranks ibw at gdn_inproj bf16 HiFi2 M=1024 (ibw 16 picked, 5.3 %
-  slower than ibw 10) and k512 M=256 (1D picked, 2.8 % slower than 2D). It also hides compute savings behind the output
-  span: l70_ff2_p4k priced 431.5 us vs 411.2 measured, and its bf16-Dst reload saving priced 0.9 us vs 10.8 measured
-  (§2.24 ISR-7). The transposed A/B (§2.24 ISR-7) shows the same: an all-NoC1 (transposed) output is priced 2-8 % over,
-  so the planner leaves transposed plans that measure faster (gdn_inproj bf16 HiFi4 M=1024 +7.0 %, lm_head / tiny /
-  gdn_out / qsa_merged +0.5..+2.2 %). In every config here the busiest resource is a link (1.5-1.7 x the busiest door's
-  pages), priced at the door's 45.8 cycles per page; the flit model passes 42-44 there. A closed form of the flit
-  model (link and door rates per VC side, the subblock pacing) is open; these regressions vs the old pricing are ISR-7a.
+- **ISR-7a (landed round 5, §2.24 ISR-7 "ISR-7a"): the 2D output's busiest link priced at its own rate.** The link rule
+  priced the busiest link's pages at the door's 45.8 cycles; a link passes one 2 KB page per 33 flit-cycles plus the
+  wormhole merge bubbles upstream, 41.0 measured (WR_LINK_CYC). Open residue: the 2D / 1D clock at small M (k512 M=256)
+  and the transposed small-grid K loop (tiny M=1024): §2.24 ISR-7a.
+- **ISR-7c (open, proposal for the user): each die's own contour without user action.** Today the contour is chosen
+  once per device in C++ `die_contour.cpp` `new_device` (first automatmul call / prepare on that device): AMM_DIE_CONTOUR,
+  else the cache `~/.cache/automatmul/contour_<chip id>.json` (`clk::resolve`, checked against the firmware bundle and
+  the TDP cap), else on a Galaxy chip `default_contour(tdp)` = GLX_DEFAULT (a08u02's record), else the p03t08 default.
+  `calibrate_clock(device)` (Python, `_clockcal.measure_contour`) is opt-in and writes that cache; it never runs on its
+  own. Its cost per chip: Galaxy procedure (1.0 / 2.0 s runs, settle) 9 core counts x 6 precisions in ~4.3 min (exabox
+  257942, d16 set), both sets ~7 min (257781); QB2 procedure (0.15 / 0.3 s) ~30 points ~1 s each + one compile per
+  precision. An uncalibrated Galaxy die therefore plans on a08u02's contour; the die-to-die spread below the floor
+  (a09u08 bf8 HiFi2 55 cores 0.949 vs 0.864 GHz) moves picks: q27_o_p512 (96-core pick on the floor vs b87056f's 80-core
+  plan at 0.97 GHz on a09u08, 1.029) and k512 M=256 (1D vs 2D; with a09u08's own contour the planner picks the 2D plan,
+  priced 18.45 us, measured 18.46). Proposal: on a device's first automatmul use with no cache entry, measure only the
+  points that differ between dies and that the planner reads: the precision of that call, at the core counts between
+  the cap and the floor (Galaxy 75 W: 16 / 32 / 55 / 66; the points from 77 cores up sit on the 0.800 floor on every
+  die measured), with short runs (QB2 0.15 / 0.3 s, W8b: within 0.3 % median of 1 / 2 s; whether the Galaxy limiter
+  settles that fast is to be measured, else 1 / 2 s: ~12 s); ~4 x 0.5 s + one compile per precision per chip, cached by chip id + firmware + TDP cap; on a mesh all chips at once (the slowest sets the mesh
+  contour). It must run outside trace capture (prepare_weight or the first eager call), and an env switch turns it off.
 - **ISR-7b: the reload's own price.** In situ the fp32 reload costs 5.2 k / 13.7 k / 13.4 k cycles at 24 / 70 / 78
   tiles vs RELOAD_PTS' 3.2 k / 10.4 k / 11.6 k (lab points, MEAS_cp s4; above 32 tiles extrapolated), and the regular
   blocks are 3-4 % over; the bf16 reload is priced as fp32 - 113 per tile, so both formats carry the same absolute
