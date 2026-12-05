@@ -250,8 +250,11 @@ LayoutPtr wrap_weight(const Tensor& t, prim::Fidelity fid) {
         TT_FATAL(mc.memory_layout() == TensorMemoryLayout::WIDTH_SHARDED && mc.shard_spec().has_value(),
                  "automatmul: a device weight must be WIDTH_SHARDED in DRAM (tt-metal's DRAM-sharded weight)");
         const uint32_t shard_w = mc.shard_spec()->shape[1];
-        TT_FATAL(shard_w * NB == Np && shard_w % 32 == 0 && mc.shard_spec()->shape[0] == K,
-                 "automatmul: expected 8 shards of [K, Wb*32]");
+        // An uneven last shard (8 Wb * 32 > N) is the same bank layout: tt-metal keeps every shard [Kt, Wb] tiles
+        // row-major with holes past N (buffer.cpp generate_buffer_page_mapping); strips past N are not computed and
+        // the output writers stop at Nt (_pyref _wrap_dram_sharded).
+        TT_FATAL(shard_w * NB >= Np && shard_w % 32 == 0 && mc.shard_spec()->shape[0] == K,
+                 "automatmul: expected 8 shards of [K, Wb*32] covering N");
         w->Nt = (w->N + 31) / 32;
         sharded_strips(*w, shard_w / 32);
     }

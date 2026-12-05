@@ -18,6 +18,8 @@
 //   reader: 16 NoC VC, 17 blocks in flight, 18 unused (was the stateful-issue flag: the issue is always stateful),
 //   19 row bytes, 20 row stride (0: contiguous strip)
 // Semaphores: sem_valid, sem_credit (ids from compile args).
+// AMM_OUT_NOCW (ISR-5, host define = the mailbox CB id; AMM_OW_SEM = its two semaphores): after its stream, every
+// member issues the output writes l1s_astream.cpp posts (on this kernel's NoC0; see there) until the last batch.
 // AMM_WSLOT (host define, VOC 2026-11-26): ring slot in tiles when the program's two strip widths have no common ring
 // (_bands.width_rings: the vocabulary head's 60 / 61 tiles): every slot is AMM_WSLOT tiles, this strip's block (blk
 // tiles) fills its front, pushes / pops / forwards count slots, and no 16 KB piece crosses a block end. Absent (or a
@@ -25,6 +27,33 @@
 #include <stdint.h>
 #include "api/dataflow/dataflow_api.h"
 #include "api/debug/kernel_profiler.hpp"
+
+#ifdef AMM_OUT_NOCW
+// ISR-5: issue the output writes l1s_astream.cpp (BRISC) posts, batch by batch, until its last batch.
+inline void amm_ow_drain() {
+    volatile tt_l1_ptr uint32_t* post = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(AMM_OW_SEM));
+    volatile tt_l1_ptr uint32_t* done = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(AMM_OW_SEM + 1));
+    volatile tt_l1_ptr uint32_t* ent = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(AMM_OUT_NOCW));
+    while (true) {
+        uint32_t v;
+        do {
+            invalidate_l1_cache();
+            v = *post;
+        } while (v == 0);
+        *post = 0;
+        const uint32_t n = v & 0x3FFF;
+        for (uint32_t i = 0; i < n; ++i) {
+            const uint32_t xy = ent[4 * i + 1];
+            noc_async_write(ent[4 * i], get_noc_addr(xy >> 16, xy & 0xFFFF, ent[4 * i + 2]), ent[4 * i + 3]);
+        }
+        noc_async_write_barrier();
+        *done = 1;
+        if (v & 0x4000) {
+            return;
+        }
+    }
+}
+#endif
 
 void kernel_main() {
     constexpr uint32_t cb_in1 = get_compile_time_arg_val(0);
@@ -76,6 +105,9 @@ void kernel_main() {
             cb_push_back(cb_in1, n * slot);
         }
         noc_async_atomic_barrier();
+#ifdef AMM_OUT_NOCW
+        amm_ow_drain();
+#endif
         return;
     }
 
@@ -260,6 +292,9 @@ void kernel_main() {
     }
     noc_async_read_set_trid(0);
     noc_async_write_barrier();
+#ifdef AMM_OUT_NOCW
+    amm_ow_drain();
+#endif
     // MAIN-1: give the read command buffer back with the firmware's static request VC (noc_init: VC 1). In dedicated
     // NoC mode a plain noc_async_read never rewrites NOC_CTRL, so the per-bank VC set above outlives this kernel and
     // every later program's reads on this core / NoC go out on it (exabox / p11t03 2026-11-26: a 2D in0 sender then

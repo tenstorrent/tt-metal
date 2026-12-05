@@ -20,7 +20,7 @@ import ttnn
 
 from ._hw import KDIR, FID, act_defines, act_half, p32_partials, bbox_cores, divisors, fast_mm_defines, is_pair, out_tile_bytes, \
     rects_crs
-from ._bands import (BANDS_MAX_M, S_MAX, SEM_AC, SEM_AV0, SEM_WC, SEM_WV, WSTREAM_PARTNER_SLOTS, act_corner,
+from ._bands import (BANDS_MAX_M, NSEM5, S_MAX, SEM_AC, SEM_AV0, SEM_WC, SEM_WV, WSTREAM_PARTNER_SLOTS, act_corner,
                      chunk_blocks, mc_rect_args, start_corner_order, wstream_readers)
 from . import _guards
 
@@ -305,13 +305,19 @@ def program_gather(w, M, P, a, out, th=None, cs=1, ks=1, ig=None, og=None, s_for
                                 1 if ks == 1 or bi == 0 else 2, Ga, bi * NB if ks > 1 else 0, xy(root),
                                 max(bi - 1, 0), ks - 1 if ks > 1 and bi == 0 else 0,
                                 m_r if ks > 1 else min(m_r, sh["Mt"] - bi * m_r)]
+    # ISR-5: an L1-sharded output is written on NoC0 by the weight kernel (l1s_astream.cpp AMM_OUT_NOCW: the activation
+    # kernel posts its writes into a mailbox at cb_part's base, wstream.cpp issues them after its stream; semaphores
+    # NSEM5 and NSEM5 + 1). NoC1's north-then-west routes funnel every write into the shard row's westward links.
+    outw = og is not None and NOC_W == ttnn.NOC.NOC_0
+    ow_def = [("AMM_OUT_NOCW", str(cb_part)), ("AMM_OW_SEM", str(NSEM5))] if outw else []
+    assert not outw or th * 32 * 4 >= 32 * 16  # cb_part holds AMM_OW_BATCH (32) mailbox entries
     wk = ttnn.KernelDescriptor(
         kernel_source=os.path.join(KDIR, "wstream.cpp"),
         source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
         core_ranges=everyone,
         compile_time_args=[cb_in1, w.tb, 0, SEM_WV, SEM_WC, 0],
         runtime_args=w_rt,
-        defines=wslot_def,
+        defines=wslot_def + ow_def,
         config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_1, noc=NOC_W),
     )
     amc = a.memory_config()
@@ -327,7 +333,7 @@ def program_gather(w, M, P, a, out, th=None, cs=1, ks=1, ig=None, og=None, s_for
         core_ranges=everyone,
         compile_time_args=a_ct,
         runtime_args=a_rt,
-        defines=w.perm_defines() + w.pair_defines(),
+        defines=w.perm_defines() + w.pair_defines() + ow_def,
         config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_0, noc=NOC_A),
     )
     cc = _compute_config(w)
@@ -353,7 +359,8 @@ def program_gather(w, M, P, a, out, th=None, cs=1, ks=1, ig=None, og=None, s_for
         runtime_args=rt,
         config=cc,
     )
-    sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=everyone, initial_value=0) for i in range(SEM_AV0 + S_MAX + 1)]
+    sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=everyone, initial_value=0)
+            for i in range(SEM_AV0 + S_MAX + 1 + (2 if outw else 0))]
     info = dict(mode="L1S_GATHER", activation=w.act, out_dtype=w.odt, noc_a=0 if NOC_A == ttnn.NOC.NOC_0 else 1,
                 act_groups=len(groups_act), P=P, cs=cs, ks=ks, th=th, m_r=m_r, kb=kb, NB=NB, D=D, wslot=wslot, Da=Da, Ga=Ga,
                 spill=sh["spill"], S=min(s_max, nchunk), cb_kb=round(cb_bytes / 1024), cores=len(everyone_l),
@@ -405,6 +412,15 @@ def matmul(a, w, M, th, *, memory_config=None, output_tensor=None, plan=None):
         raise ValueError("sharded outputs must be in L1; for a DRAM-sharded result use an interleaved or L1-sharded "
                          "output and ttnn.to_memory_config")
     io = (amc.buffer_type == ttnn.BufferType.L1, mc.buffer_type == ttnn.BufferType.L1)
+    # ISR-5: the planner prices an L1-sharded output's writes on their routes to its shard cores (_cost_bands
+    # out_l1_links): the geometry the output will have (default_out_mc when the config has no shard spec)
+    w.out_geo = None
+    if is_sharded(mc):
+        try:
+            g_ = shard_geom(default_out_mc(a, w, mc, th, M) if output_tensor is None else mc, Mt, w.out_Nt(), th)
+            w.out_geo = (g_["mh"], g_["kw"], g_["ncol"], tuple(tuple(c) for c in g_["cores"]))
+        except ValueError:  # a geometry GATHER cannot write (the conversion route takes it)
+            w.out_geo = None
     p = None
     if plan != "2D":
         # Two ways to run: GATHER (BANDS reading the shards, no conversion) or the interleaved planner's choice (2D at

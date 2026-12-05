@@ -192,6 +192,28 @@ def test_raw_dram_sharded_l1s(device):
         out_mc=ttnn.L1_WIDTH_SHARDED_MEMORY_CONFIG)
 
 
+@pytest.mark.parametrize("N, sw", [(3584, 480), (1056, 160)])
+@pytest.mark.parametrize("M", [32, 1024])
+def test_raw_dram_sharded_uneven(device, N, sw, M):
+    """a DRAM-sharded weight whose last shard is narrower than the shard width (tt-metal accepts it: N 3584 in shards of
+    480 = Llama-70B's ff1 on Galaxy, 7 full shards and one of 224; N 1056 in shards of 160: 6 full, one of 96, one
+    empty bank) is read in place (ISR item 3): tt-metal keeps every shard [Kt, Wb] tiles with holes past N"""
+    K = 2048
+    torch.manual_seed(0)
+    w_t = torch.randn(K, N) / math.sqrt(K)
+    grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(7, 0))})
+    mc = ttnn.MemoryConfig(TM.WIDTH_SHARDED, ttnn.BufferType.DRAM, ttnn.ShardSpec(grid, (K, sw), RM))
+    try:
+        w = ttnn.from_torch(w_t.reshape(1, 1, K, N), dtype=DTYPES["bf8"], layout=ttnn.TILE_LAYOUT, device=device,
+                            memory_config=mc)
+    except RuntimeError as e:  # a layout this tt-metal does not build: nothing for automatmul to accept
+        pytest.skip(f"tt-metal refuses the weight: {str(e)[:120]}")
+    run(device, M, K, N, w=w, w_t=w_t)
+    if M == 32:  # the decode layout: width-sharded L1 input and output (L1S gather)
+        run(device, M, K, N, w=w, w_t=w_t, in_mc=width_mc(device, 8, M, K, 32),
+            out_mc=ttnn.L1_WIDTH_SHARDED_MEMORY_CONFIG)
+
+
 # ---------------------------------------------------------------- N % 256 != 0, caching, fidelity
 @pytest.mark.parametrize("N", [4160, 352, 1056])
 def test_raw_interleaved_unaligned_n(device, N):
