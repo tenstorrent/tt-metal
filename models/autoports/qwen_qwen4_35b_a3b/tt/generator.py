@@ -26,6 +26,7 @@ State mapping (doc/SERVING.md "Generator"; host-side arithmetic in tt/gen_core.p
 
 from __future__ import annotations
 
+import math
 import os
 import re
 import time
@@ -85,6 +86,45 @@ def _alloc_bytes(mesh) -> tuple:
         v = ttnn.get_memory_view(mesh, bt)
         out.append(int(v.num_banks) * int(v.total_bytes_allocated_per_bank))
     return tuple(out)
+
+
+_REC_MAP = None
+
+
+def _rec_map():
+    """index map of gdn_layout.conv_to_records for one user: records [8 * 1152] flat positions `pos` take conv
+    [2048, 3] flat (channel * 3 + step) entries `src`; every other record word is 0. Derived from conv_to_records itself
+    (codes 1..6144, exact in fp32), so the gather equals it bitwise."""
+    global _REC_MAP
+    if _REC_MAP is None:
+        from models.autoports.qwen_qwen4_35b_a3b.tt.mk.gdn_layout import conv_to_records
+
+        code = (torch.arange(2048 * 3, dtype=torch.float32) + 1).reshape(1, 2048, 3)
+        rec = conv_to_records(code).reshape(-1)
+        pos = torch.nonzero(rec > 0).reshape(-1)
+        _REC_MAP = (pos, rec[pos].long() - 1, rec.numel())
+    return _REC_MAP
+
+
+def conv_to_records_fast(conv: torch.Tensor) -> torch.Tensor:
+    """conv [N, 2048, 3] -> records [N, 8, 1152] fp32 (= conv_to_records per user)"""
+    pos, src, n = _rec_map()
+    flat = conv.float().reshape(conv.shape[0], -1)
+    out = torch.zeros(conv.shape[0], n)
+    out[:, pos] = flat[:, src]
+    return out.reshape(conv.shape[0], 8, -1)
+
+
+def records_to_conv_fast(rec: torch.Tensor) -> torch.Tensor:
+    """records [N, 8 * 1152] -> conv [N, 2048, 3] (= records_to_conv per user, check=True: duplicated q / k records
+    must agree, else raises)"""
+    pos, src, n = _rec_map()
+    r = rec.float().reshape(rec.shape[0], n)
+    conv = torch.zeros(rec.shape[0], 2048 * 3)
+    conv[:, src] = r[:, pos]
+    if not torch.equal(conv[:, src], r[:, pos]):
+        raise AssertionError("duplicated q/k record words disagree")
+    return conv.reshape(rec.shape[0], 2048, 3)
 
 
 class PrefillProf:
@@ -502,11 +542,11 @@ class Qwen4Generator:
             # one-launch slot <-> block copy): slot 0 -> null block 0 -> slot 0 (block 0 is the remap scratch region)
             carry, _ = self.pf.run(torch.randint(0, 1000, (GC.PREFILL_BUCKETS[0] - 1,)), slot=0,
                                    chunk=self.prefill_chunk, logits=False)  # fmt: skip
-            self.pf.write_gdn_state(self.state, 0, carry)
+            self.write_gdn_state(0, carry)
             lset = self._gdn_layer_sets()[0]
             self._gdn_xfer(lset, 0, 0, to_block=True)
             self._gdn_xfer(lset, 0, 0, to_block=False)
-            self.pf.import_gdn_state(self.state, 0, carry)
+            self.import_gdn_state(0, carry)
             carry.release()
             # vLLM's zero_kv_cache_blocks programs (before the first request; no request holds a block yet)
             self.zero_blocks([1])
@@ -728,7 +768,7 @@ class Qwen4Generator:
                         ctx, conv = self.ple_store[sb]
                         carry.ple_ctx, carry.ple_conv = ctx.clone(), conv.clone()
                 mk("gdn_xfer_in")
-                self.pf.import_gdn_state(self.state, slot, carry)
+                self.import_gdn_state(slot, carry)
                 mk("import_gdn_state")
             ids = torch.as_tensor(tokens[i]).reshape(-1)[:e].to(torch.int64)
             cuts = [s0]
@@ -743,14 +783,14 @@ class Qwen4Generator:
                                         logits=final and b == e)  # fmt: skip
                 mk("pf_run_tail")
                 if b < e:  # prefill checkpoint at token count b
-                    self.pf.write_gdn_state(self.state, slot, carry)
+                    self.write_gdn_state(slot, carry)
                     for layers, grp in groups:
                         cb = int(grp.checkpoint_blocks[i, 0])
                         if cb:
                             self._gdn_xfer(layers, slot, cb, to_block=True)
                             if PLE_LAYER in layers:
                                 self._keep_ple(cb, carry)
-            self.pf.write_gdn_state(self.state, slot, carry)
+            self.write_gdn_state(slot, carry)
             mk("write_gdn_state")
             for layers, grp in groups:
                 wb = int(grp.windows[i, 0])
@@ -774,6 +814,79 @@ class Qwen4Generator:
             out.append(lg)
             self.timing["prefill_rows"] += 1
             self.timing["prefill_s"] += time.time() - t0
+
+    # ------------------------------------------------------------------------------------------------ GDN hand-off
+    def _read_chips_many(self, ts):
+        """device tensors of equal row-major shape -> host [len(ts), NCHIP, numel] fp32: one device concat and one read
+        per chip (not len(ts) x NCHIP reads); falls back to per-tensor reads if the concat is refused"""
+        n = len(ts)
+        try:
+            flat = [ttnn.reshape(t, [1, int(math.prod(t.shape))]) for t in ts]
+            big = ttnn.concat(flat, dim=0, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+            host = torch.stack([ttnn.to_torch(d).float().reshape(n, -1) for d in ttnn.get_device_tensors(big)], 1)
+            ttnn.deallocate(big)
+            return host
+        except Exception as ex:  # noqa: BLE001
+            if not getattr(self, "_concat_warned", False):
+                logger.warning(f"GDN hand-off: device concat refused ({ex}); per-tensor reads")
+                self._concat_warned = True
+            return torch.stack([torch.stack([ttnn.to_torch(d).float().reshape(-1) for d in ttnn.get_device_tensors(t)])
+                                for t in ts])  # fmt: skip
+
+    def write_gdn_state(self, slot, carry):
+        """= Prefill.write_gdn_state (the reference), batched: S by device copy as there; the conv hist of every layer
+        read in one go, records built by an index gather (conv_to_records_fast), one upload per layer.
+        QWEN4_GDN_XFER_FAST=0: the reference; QWEN4_GDN_XFER_CHECK=1: both, slot rows compared bitwise"""
+        if os.environ.get("QWEN4_GDN_XFER_FAST", "0") != "1":
+            return self.pf.write_gdn_state(self.state, slot, carry)
+        from models.autoports.qwen_qwen4_35b_a3b.tt.prefill import NCHIP, up_shard
+
+        Ls = list(carry.gdn)
+        for L in Ls:
+            ttnn.copy(carry.gdn[L]["S"], ttnn.narrow(self.state.gdn[L][1], 0, slot, 1))
+        host = self._read_chips_many([carry.gdn[L]["hist"] for L in Ls])  # [nL, NCHIP, 3 * 2048]
+        conv = host.reshape(len(Ls) * NCHIP, 3, 2048).transpose(1, 2)  # [nL * NCHIP, 2048, 3]
+        recs = conv_to_records_fast(conv).reshape(len(Ls), NCHIP * 8, -1)
+        for i, L in enumerate(Ls):
+            ttnn.copy(up_shard(self.mesh, recs[i], ttnn.float32, ttnn.ROW_MAJOR_LAYOUT),
+                      ttnn.narrow(self.state.gdn[L][0], 0, 8 * slot, 8))  # fmt: skip
+        if os.environ.get("QWEN4_GDN_XFER_CHECK", "0") == "1":
+            new = self._read_chips_many([ttnn.narrow(self.state.gdn[L][0], 0, 8 * slot, 8) for L in Ls])
+            self.pf.write_gdn_state(self.state, slot, carry)
+            ref = self._read_chips_many([ttnn.narrow(self.state.gdn[L][0], 0, 8 * slot, 8) for L in Ls])
+            if not torch.equal(new, ref):
+                raise RuntimeError(f"GDN_XFER_CHECK write: records differ from the reference "
+                                   f"({int((new != ref).sum())} words)")  # fmt: skip
+            self.timing["xfer_checks"] = self.timing.get("xfer_checks", 0) + 1
+
+    def import_gdn_state(self, slot, carry):
+        """= Prefill.import_gdn_state (the reference), batched: S cloned on device as there; the slot's conv records of
+        every layer read in one go, conv by an index gather (records_to_conv_fast, duplicate check kept), one hist upload
+        per layer"""
+        if os.environ.get("QWEN4_GDN_XFER_FAST", "0") != "1":
+            return self.pf.import_gdn_state(self.state, slot, carry)
+        from models.autoports.qwen_qwen4_35b_a3b.tt.prefill import DRAM, NCHIP, up_shard
+
+        Ls = [L for L in self.state.gdn if L in self.pf.layers]
+        host = self._read_chips_many([ttnn.narrow(self.state.gdn[L][0], 0, 8 * slot, 8) for L in Ls])
+        conv = records_to_conv_fast(host.reshape(len(Ls) * NCHIP, -1))  # [nL * NCHIP, 2048, 3]
+        hist = conv.transpose(1, 2).reshape(len(Ls), NCHIP, 3, 2048)
+        for i, L in enumerate(Ls):
+            S = ttnn.clone(ttnn.narrow(self.state.gdn[L][1], 0, slot, 1), memory_config=DRAM)
+            carry.gdn[L] = dict(S=S, hist=up_shard(self.mesh, hist[i], ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT))
+        if os.environ.get("QWEN4_GDN_XFER_CHECK", "0") == "1":
+            from models.autoports.qwen_qwen4_35b_a3b.tt.prefill import Carry
+
+            ref = Carry()
+            self.pf.import_gdn_state(self.state, slot, ref)
+            a = self._read_chips_many([carry.gdn[L]["hist"] for L in Ls])
+            b = self._read_chips_many([ref.gdn[L]["hist"] for L in Ls])
+            sa = self._read_chips_many([carry.gdn[L]["S"] for L in Ls])
+            sb = self._read_chips_many([ref.gdn[L]["S"] for L in Ls])
+            ref.release()
+            if not (torch.equal(a, b) and torch.equal(sa, sb)):
+                raise RuntimeError("GDN_XFER_CHECK import: hist / S differ from the reference")
+            self.timing["xfer_checks"] = self.timing.get("xfer_checks", 0) + 1
 
     def _remap_tails_dev(self, remap):
         """slot i's QSA tail row <- old slot remap[i]'s, every QSA layer, by device page copies (row = page, 2048 B):
