@@ -249,6 +249,15 @@ Chunk invariance (tests/test_chunk_inv.py, long_B1[:2048], 512 vs 1024): roundin
 - S vs fp32 is the same for chunks 512 / 1024 / 2048 (L0 0.0158, L1 0.044, L2 0.0276).
 Hours: est 3-4, actual so far ~6.5 (model-folder copy ~1, gate and diagnosis ~1.5).
 
+### Served prefill: GDN state hand-off (generator agent; d3ae565c872 opt-in, eb017777ead default)
+Served profile (QWEN4_PREFILL_PROFILE, B=16): the prefill program is 0.40-0.57 s per call with no compile; a fixed
+~1 s per call was Prefill.write_gdn_state (1.05 s) and ~1 s per continuation chunk import_gdn_state (1.07 s), almost all
+the Python loops in conv_to_records / records_to_conv. The generator now does one device concat, one read,
+precomputed index gathers and one upload; S stays a device fp32 copy. Bitwise equal to write / import_gdn_state on
+every call at B=8 (continuation chunks, prefix hit); served checks pass at B=8 / 16. Write 1050 -> 7 ms, import 1070 ->
+12-15 ms; served prefill call 1.75 -> 0.70 s (169 tokens), 1.85 -> 0.79 s (2048), continuation chunk 2.95 -> ~0.85 s.
+Left per call: restore_l1 ~0.285 s and the prefill program. prefill.py's functions stay as the reference.
+
 ### Experts kernel: weight reads overlapped with the math (Opts.xp_gus, PFXP_GU_STREAM; opt-in until gated)
 The host is not the gap (pf_val3, traced replay vs eager): 4K traced 2.30 ms vs eager 2.61, 8K 3.21 vs 3.52. The device
 time is the no-traffic time plus the DRAM time: 8K 1.59 + 1.68 = 3.27 ~ 3.21 (4K 1.06 + 1.05 = 2.11 ~ 2.30). Cause:
