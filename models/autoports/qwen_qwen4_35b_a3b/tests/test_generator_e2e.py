@@ -155,6 +155,7 @@ def main():
     ap.add_argument("--steps", type=int, default=16)
     ap.add_argument("--nvb", type=int, default=64)
     ap.add_argument("--cases", default="recapture,solo,batched,reuse,seeds")
+    ap.add_argument("--cont-full", action="store_true", help="case cont: the whole prompt (KL vs golden at P 3000)")
     a = ap.parse_args()
     cases = a.cases.split(",")
     gold = f"{GROOT}/decode_P3000_T8"
@@ -373,7 +374,7 @@ def main():
             # a 164-row tail) and a 512 chunk at a deep position (4096); with the strict check on, a program missing
             # from the warm-up raises here. Runs last on a fresh block allocator (earlier requests are done).
             ac = Alloc(a.nvb)
-            n1 = min(1700, P)
+            n1 = P if a.cont_full else min(1700, P)
             rc = Req(ids[:n1], ac, B)
             cs = list(range(0, n1, 512)) + [n1]
             t0 = time.time()
@@ -386,6 +387,17 @@ def main():
                     lgr = prefill(gen, B, rr, 0, s0, e, final=e == n1)
                 p_ = pcc(lgc, lgr)
                 ok = p_ > 0.99
+                if gold_next is not None and n1 == P:  # each chunking vs the fp32 golden (final.pt row 0 = pos P-1)
+                    gl = torch.load(f"{gold}/final.pt")["logits"][0].double()
+
+                    def kl_(lg):
+                        d = lg.double().flatten()[: gl.numel()]
+                        return float(
+                            torch.sum(torch.softmax(gl, -1) * (torch.log_softmax(gl, -1) - torch.log_softmax(d, -1)))
+                        )
+
+                    print(f"[gen_e2e] cont: KL vs golden: 512 chunks {kl_(lgc):.4f}, 1024 chunks {kl_(lgr):.4f}, "
+                          f"cold (bucket chunks) {kl_(lg0):.4f}")  # fmt: skip
                 print(f"[gen_e2e] cont: {n1} tokens in 512 chunks vs 1024 chunks: logits pcc {p_:.5f}, top-1 "
                       f"{int(lgc.argmax())} vs {int(lgr.argmax())} ({time.time() - t0:.1f} s): {'PASS' if ok else 'FAIL'}")  # fmt: skip
                 if not ok:
