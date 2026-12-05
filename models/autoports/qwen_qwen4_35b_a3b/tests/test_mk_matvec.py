@@ -261,7 +261,12 @@ RELAY_CHAINS = {
     # complete-only nc 4 at rpb 4) -> a bf8 matvec; each x relayed through the producer (an x epoch per matvec)
     "gr": [(8192, 288, "bf16"), (288, 8192, "bf16"), (8192, 3088, "bf8")],
     "gr2048": [(8192, 288, "bf16"), (288, 2048, "bf16"), (2048, 3088, "bf8")],
-    "nogr": [(8192, 256, "bf16"), (256, 8192, "bf16"), (8192, 3088, "bf8")],  # control: A complete-only (8 groups)
+    "nogr": [(8192, 256, "bf16"), (256, 8192, "bf16"), (8192, 3088, "bf8")],  # A 8 groups (owners every 4th rank)
+    # rpb 4 bisect (mv_relay: gr / nogr bad on the first C segment of A's owners, gr2048 clean)
+    "gr_bnc1": [(8192, 288, "bf16"), (288, 8192, "bf16", 1), (8192, 3088, "bf8")],  # B nc 1 instead of 4
+    "acomp": [(2048, 1024, "bf16"), (1024, 8192, "bf16"), (8192, 3088, "bf8")],  # A complete-only, B nc 4
+    "a_c": [(8192, 288, "bf16"), (288, 3088, "bf8")],  # owners -> bf8, no B
+    "gr_c2048nc4": [(8192, 288, "bf16"), (288, 2048, "bf16", 2), (2048, 8192, "bf16"), (8192, 3088, "bf8")],
 }
 
 
@@ -273,16 +278,17 @@ def build_relay_chain(mesh, B, rpb, shapes, *, seed=3, tiny=True):
     x = torch.randn(B, shapes[0][0]).bfloat16().float()
     xf = b.add(XFeed("x0", PRODUCER, shapes[0][0], x_dram=x_tensor(mesh, x, b.tr)))
     mvs = []
-    for i, (K, N, wd) in enumerate(shapes):
+    for i, (K, N, wd, *nc) in enumerate(shapes):
         w = [torch.randn(K, N) / K**0.5 for _ in range(b.chips)]
+        kw = dict(nc=nc[0]) if nc else {}
         if i < len(shapes) - 1:
             assert shapes[i + 1][0] == N
             buf = b.l1_sharded([PRODUCER], [b.tr, N], "bf16", tile_rows=b.tr)
             out = OutL1([PRODUCER], buf, ("rc", i))
-            mvs.append(b.add(Matvec(f"rc{i}", w, xf, wdtype=wd, out=out)))
+            mvs.append(b.add(Matvec(f"rc{i}", w, xf, wdtype=wd, out=out, **kw)))
             xf = b.add(XFeed(f"x{i + 1}", PRODUCER, N, buf=buf, in_key=("rc", i), in_target=out.targets[PRODUCER]))
         else:
-            mvs.append(b.add(Matvec(f"rc{i}", w, xf, wdtype=wd, out_dtype="fp32")))
+            mvs.append(b.add(Matvec(f"rc{i}", w, xf, wdtype=wd, out_dtype="fp32", **kw)))
     return b, x, mvs
 
 
