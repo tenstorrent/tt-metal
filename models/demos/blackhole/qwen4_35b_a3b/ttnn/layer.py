@@ -23,6 +23,7 @@ the manifest and the tensorbin files itself.
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import torch
@@ -233,6 +234,10 @@ class GdnShard:
         """``gdn_step`` on the carried ring / state (``phase`` = decode position mod 4 selects the ring rotation); the gated
         output lands in ``self.out`` (or ``out``); consumes ``proj``."""
         r = self.ring
+        self._run(proj, [r[(phase + 1) % 4], r[(phase + 2) % 4], r[(phase + 3) % 4]], r[phase % 4], out)
+
+    def _run(self, proj, hist, write, out=None):
+        """``gdn_step``: reads the three conv history rows ``hist`` (oldest first), writes the current row to ``write``; consumes ``proj``."""
         # B < 32 live users: the kernel derives its lane count from the projection's LOGICAL rows. ttnn.reshape with an explicit
         # padded shape (32 rows kept) is a zero-copy view of the same tiles (reshape.cpp: volume-mismatch TILE view branch)
         w = proj.shape[-1]
@@ -241,8 +246,7 @@ class GdnShard:
             if self.rows == ROWS
             else ttnn.reshape(proj, ttnn.Shape([1, 1, self.rows, w]), ttnn.Shape([1, 1, ROWS, w]))
         )
-        gs.run(rows_view, [r[(phase + 1) % 4], r[(phase + 2) % 4], r[(phase + 3) % 4]], r[phase % 4], self.taps,
-               self.constants, self.norm, self.state, self.out if out is None else out)  # fmt: skip
+        gs.run(rows_view, hist, write, self.taps, self.constants, self.norm, self.state, self.out if out is None else out)  # fmt: skip
         ttnn.deallocate(proj)
 
     def out_project(self, src=None):
@@ -301,6 +305,47 @@ class GdnShard:
 
     def restore_rows2(self):
         ttnn.copy(self.snap, self.state)
+
+    # ---- WP2b (per-user advance): the conv ring has ROLES instead of a rotation, so lanes at different positions share one program ---------------------
+    def enable_v2(self, v2):
+        """``v2`` = ``mtp_v2.V2Ctx``.  Roles: ``ring[0..2]`` = the conv history rows t-3, t-2, t-1 of every lane, ``ring[3]`` = scratch W1 (the x row's current row), ``w2`` =
+        scratch W2 (the d row's).  S1 snapshot as in V1.  ``commit`` moves each lane's roles by 1 or 2 positions by its accept flag, in place.
+        """
+        self.enable_rows2(v2.shift, v2.out2)
+        self.v2 = v2
+        self.w2 = ttnn.from_torch(
+            torch.zeros(1, 1, self.rows, D.QKV_WIDTH),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=self.mesh,
+            memory_config=DRAM if os.environ.get("QWEN4_GDN_W2_L1") is None else self.ring[0].memory_config(),
+        )  # fmt: skip  (DRAM: 30 more L1 ring buffers clash with the CB region of some kernels)
+
+    def mixer_v2(self, block):
+        """Two rows per user (x row lane u, d row lane B + u): the V1 2-row GDN on the role-keyed ring.  After the call the state is S2 and the roles are
+        un-committed (``commit`` after the accept flags are known)."""
+        a, b, c, w1 = self.ring
+        proj = self.project(block)
+        proj2 = self.shift.up(proj)
+        self._run(proj, [a, b, c], w1)
+        ttnn.copy(self.state, self.snap)
+        self._run(proj2, [b, c, w1], self.w2, out=self.out2)
+        lo = self.shift.down(self.out2)
+        both = ttnn.add(self.out, lo, memory_config=self.out_mc)
+        ttnn.deallocate(lo)
+        res = self.out_project(both)
+        if not self.out_direct:
+            ttnn.deallocate(both)
+        return res
+
+    def commit(self):
+        """Per lane: advanced 1 (mask ``m_adv2`` = 0): roles (t-3, t-2, t-1) <- (B, C, W1), state S1; advanced 2: (C, W1, W2), state S2 (stays)."""
+        a, b, c, w1 = self.ring
+        m2, m1s = self.v2.m_ring2, self.v2.m_state1
+        ttnn.where(m2, c, b, output_tensor=a)
+        ttnn.where(m2, w1, c, output_tensor=b)
+        ttnn.where(m2, self.w2, w1, output_tensor=c)
+        ttnn.where(m1s, self.snap, self.state, output_tensor=self.state)
 
 
 # ------------------------------------------------------------------------------------------------ MoE (one TP4 / EP4 shard)
@@ -413,7 +458,9 @@ class MoeShard:
     def __init__(self, mesh, unit: Unit, cfg, chip: int, *, experts_fidelity="HiFi4", experts_chip: int | None = None):
         """``experts_chip``: take the routed-expert files of ANOTHER chip (mutation sanity: swapped slices)."""
         self.chip = chip
-        self.geo = es.Geo.from_config(cfg, ep=4, chip=chip)
+        self.geo = es.Geo.from_config(
+            cfg, ep=4, chip=chip if experts_chip is None else experts_chip
+        )  # (the expert id range follows the expert files: slice-0 timing investigation)
         self.bw = block_weights_from_files(cfg, unit, chip)
         self.se = FileExperts(
             mesh, self.geo, unit, chip if experts_chip is None else experts_chip,
@@ -547,6 +594,22 @@ class QsaShard:
         ttnn.deallocate(out1)
         ttnn.deallocate(lo)
         return out
+
+    # ---- WP2b: the lanes chain (``rows_per_user=2``) behind compact <-> (user, row) permutations ---------------------------------------------------------
+    def enable_lanes(self, p_in, p_out, ckc):
+        """``p_in`` / ``p_out`` = 0/1 [32, 32] tiles (``mtp_v2.V2Ctx.lane_perms``): ``p_in @ x`` puts the compact rows (x row u, d row B + u) on this pair's lanes
+        (tile row ``16 p + 2 u' + r``), ``p_out`` is the transpose (every other row of the result is exactly 0)."""
+        self.lane_perm = (p_in, p_out, ckc)
+
+    def mixer_lanes(self, block):
+        p_in, p_out, ckc = self.lane_perm
+        mc = block.memory_config()
+        lanes = ttnn.matmul(p_in, block, memory_config=mc, dtype=ttnn.bfloat16, compute_kernel_config=ckc)
+        out = self.mixer(lanes)
+        ttnn.deallocate(lanes)
+        res = ttnn.matmul(p_out, out, memory_config=out.memory_config(), dtype=ttnn.bfloat16, compute_kernel_config=ckc)
+        ttnn.deallocate(out)
+        return res
 
     def set_pos(self, pos: int, cos, sin):
         """Refresh the position-dependent device inputs in place (outside a trace). Every user at ``pos`` (MTP: row 0 at ``pos``, row 1 at ``pos + 1``)."""
