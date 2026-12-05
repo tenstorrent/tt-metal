@@ -48,3 +48,15 @@ All CPU steps go through fasth3-cpu, so the three post jobs take turns step by s
   `python3 -I tt-project/t1328/head1328.py` (read only); the verdict that decides is task 1324's own table
   (`/home/smarton/fasth3/private/head-dip-rate/table.txt`) and its `HEAD10:` note.
 - Step C: nothing prepared or submitted (waits on step B clearing; and on blx04's device after the chip fault).
+
+## State at 06:39 PST 12-05 (run 4826, after the 06:25 PST update and order o496)
+- Rule line D5 appended to RULE-SHARP2P.txt before any fur row or frame-1/2 head figure was read (hash in RULE-SHARP2P.sha256.d5).
+- Fur-window read: fur1328.sh (detached job fur1328 of run 4826) -> $R/tools/perframe.fur.*.txt, perframe.whole.recheck.txt, TOOLS-FUR.sha256.
+  Read so far: Console fur 2.39 / 2.45 / 2.31 (blur line 2.09 / 2.15 / 2.01 raw). 3+1 Euler is not softer than served on the fur (D5 b PASS,
+  both seeds, raw and sharpened); 3+1 LCM misses D5 b on seed 44 frame 8 sharpened (1.31 against 1.49). No clip of ours reaches the blur
+  line on the raw export. whole.recheck: the edited perframe.py gives the same whole-frame rows as the older file.
+- Pose jump at frames 1-2 (jump1328.py -> $R/JUMP.txt): 3+1 Euler 4 of 10 clips (seeds 45, 47, 48, 50), 3+1 LCM 6 of 10. With RULE-RATE
+  part 4 MISS: no recipe goes to sulphur; the hand-off is the proposal, and it says the head-dip fix comes first.
+- Pairs of task 1324's 10 seeds: pairs10_1328.py -> $R/pairs/H31e-s42..51.mp4, H31l-s42..51.mp4.
+- Left: fur rows of task 1324's 10 seeds (perframe.fur.h10.*), the fur section in the table, PROPOSAL.txt, the rows note to sulphur,
+  2Pe VBench (vbeu1328), ledger entry 7378, result.json.
