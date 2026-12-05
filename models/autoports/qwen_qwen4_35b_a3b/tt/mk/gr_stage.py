@@ -370,6 +370,11 @@ def y_packed(y: torch.Tensor) -> torch.Tensor:
     """y [B, 2048] -> the all-reduce's packed layout (B <= 16: tile n at n 64 B: B face-0 rows (cols 0-15) then B
     face-1 rows (cols 16-31), bf16) as int32 words [1, 64 * 16 B]"""
     B = y.shape[0]
+    if B > 16:  # the whole [32, 32] bf16 tile (faces 0-3), as the all-reduce delivers it for B > 16
+        yp = torch.zeros(32, 2048, dtype=torch.bfloat16)
+        yp[:B] = y.to(torch.bfloat16)
+        v = yp.reshape(2, 16, 64, 2, 16).permute(2, 0, 3, 1, 4).contiguous()  # tile, row half, col half, row, col
+        return v.reshape(-1).view(torch.int32).reshape(1, -1)
     v = y.to(torch.bfloat16).reshape(B, 64, 2, 16).permute(1, 2, 0, 3).contiguous()  # tile, face, row, col
     return v.reshape(-1).view(torch.int32).reshape(1, -1)
 

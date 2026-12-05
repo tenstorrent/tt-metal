@@ -517,9 +517,13 @@ FORCE_INLINE void gr_write_br() {
                     reinterpret_cast<volatile tt_l1_ptr uint32_t*>(w)[i] = 0;
                 }
             }
+            // the all-reduce's packed tile (ArOut): B <= 16: B face-0 rows then B face-1 rows; B > 16: the whole
+            // [32, 32] tile (faces 0 1 = rows 0-15, faces 2 3 = rows 16-31): half v's left / right 16 columns
+            const uint32_t lo = C::B > 16 ? v * 1024 : v * 32 * C::RB;
+            const uint32_t ro = C::B > 16 ? 512 + v * 1024 : 32 * C::B + v * 32 * C::RB;
             for (uint32_t t = 0; t < C::T; t++) {
-                local_copy(w + t * 64 * C::RB, src + t * V + v * 32 * C::RB, 32 * bh);
-                local_copy(w + t * 64 * C::RB + 32 * C::RB, src + t * V + 32 * C::B + v * 32 * C::RB, 32 * bh);
+                local_copy(w + t * 64 * C::RB, src + t * V + lo, 32 * bh);
+                local_copy(w + t * 64 * C::RB + 32 * C::RB, src + t * V + ro, 32 * bh);
             }
         }
         noc_async_read_barrier();
