@@ -60,6 +60,22 @@ inline void xrs_signal_written() {
     }
 }
 #endif
+// ISR-7 (AMM_OUT_WVC, host: a DRAM output): where this kernel writes on NoC1, pages of banks 4-7 (NoC1 doors at x = 9)
+// go on static VC 3 and banks 0-3 (x = 0) on NOC_UNICAST_WRITE_VC, as amm_out_r1.h / astream_out.cpp: a door row's two
+// NoC1 doors share its westbound links, and on one VC a page held at one door blocks the other door's pages behind it
+// (wormhole head-of-line; DESIGN.md 2.18 N15, BSM2, 2.24 ISR-7). One tile per NoC per bank either way (doors unchanged).
+#ifdef AMM_OUT_WVC
+#define AMM_2D_OWRITE(pid)                                                                                              \
+    do {                                                                                                                \
+        const uint32_t p_ = (pid);                                                                                      \
+        noc_async_write(dfb_out.get_read_ptr() + out_read_offset, s.get_noc_addr(p_), output_single_tile_size_bytes,    \
+                        noc_index, (noc_index == 1 && (p_ % NUM_DRAM_BANKS) >= 4) ? 3 : NOC_UNICAST_WRITE_VC);          \
+    } while (0)
+#else
+#define AMM_2D_OWRITE(pid) \
+    noc.async_write(dfb_out, s, output_single_tile_size_bytes, {.offset_bytes = out_read_offset}, {.page_id = (pid)})
+#endif
+
 void kernel_main() {
     // READER
     uint32_t rt_args_idx = 0;
@@ -941,12 +957,7 @@ void kernel_main() {
                                 uint32_t out_tensor_tile_id = out_tensor_sb_row_start_tile_id;
                                 for (uint32_t w = 0; w < out_subblock_w_; ++w) {
                                     if (bw < num_blocks_w_dim_) {
-                                        noc.async_write(
-                                            dfb_out,
-                                            s,
-                                            output_single_tile_size_bytes,
-                                            {.offset_bytes = out_read_offset},
-                                            {.page_id = AMM_OPAGE(out_tensor_tile_id, out_tensor_stride_h)});
+                                        AMM_2D_OWRITE(AMM_OPAGE(out_tensor_tile_id, out_tensor_stride_h));
                                     }
 
                                     out_read_offset += output_single_tile_size_bytes;

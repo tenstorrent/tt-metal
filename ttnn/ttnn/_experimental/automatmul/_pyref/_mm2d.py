@@ -467,6 +467,8 @@ def program_2d(
         if vc is not None:
             in1_s_def = in1_s_def + [("AMM_IN1_VCMAP", str(sum((vc[b] & 3) << (2 * b) for b in range(8))))]
     perm_def = [("AMM_OUT_PERM_WB", str(out_perm))] if out_perm else []
+    if out.memory_config().buffer_type == ttnn.BufferType.DRAM:  # ISR-7: banks 4-7 on VC 3 on NoC1 (DESIGN 2.24)
+        perm_def = perm_def + [("AMM_OUT_WVC", "1")]
     in1_s_def = in1_s_def + perm_def
     # the in1 receiver-writer: tt-metal's (own copy, kernels/tt_mm2d_in1_receiver_writer.cpp), or automatmul's
     # variant that permutes the output columns

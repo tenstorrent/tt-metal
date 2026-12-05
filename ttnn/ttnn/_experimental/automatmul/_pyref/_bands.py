@@ -819,8 +819,11 @@ class AutoMatmulWeight:
             p = self._plans[key]
             return p if (p is None or bound is None or p.t_us < bound) else None
         Mt = math.ceil(M / 32)
+        # ISR-7: the DRAM output's write routes need the die's columns and the output column permutation
+        from ._cost_bands import geometry
+        okw = dict(out_px=tuple(geometry(self).phys_x[:self.g.x]), out_perm=int(getattr(self, "out_perm", 0) or 0))
         r = plan_2d(Mt, self.Kt, self.Nt, self.fidelity, self.tb, grid=(self.g.x, self.g.y),
-                    budget=self.cb_budget2d(), io=io, bound=bound, act_cyc=act_cycles(self.act), **self.epi_kw())
+                    budget=self.cb_budget2d(), io=io, bound=bound, act_cyc=act_cycles(self.act), **self.epi_kw(), **okw)
         if r is None and bound is not None:
             return None
         self._plans[key] = None if r is None else Plan("2D", r[0], dict(cfg=r[1][0], chunks=r[1]), 32, Mt, len(r[1]), 0)

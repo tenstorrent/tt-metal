@@ -248,6 +248,12 @@ CONST = {
                       "1 mis-orders 3 release-vs-previous pairs)"),
     "BW_W_DRAM_BCLK": (236.0, "B/AICLK all cores writing to interleaved DRAM [M] MEAS_dm s1 (236-243)"),
     "BW_W_L1_BCLK": (700.0, "B/AICLK all cores writing to interleaved L1 [M] MEAS_dm s1 (680-722)"),
+    "WR_DOOR_CYC": (45.8, "ISR-7: AICLK cycles per 2 KB write page a DRAM door (and every link of a backed-up write path) "
+                          "passes [M] CLK / N14 W1 (one door alone 45.6-46.0 at 1.35 GHz, a NoC-side pace in cycles): "
+                          "_mode1d.WR_DOOR_CYC / _cost_bands WR_DOOR_CYC, the same measurement"),
+    "OUT_LINKS": (int(os.environ.get("AMM_2D_OUT_LINKS", "1")), "ISR-7: a DRAM output's write phase priced on its routes "
+                  "(out_write_pages x WR_DOOR_CYC from the first packed subblock; the writer's own round trip per "
+                  "subblock) where the plan knows the die's columns (cfg out_px); 0 = the writer table (W_TAB)"),
 }
 C = {k: v[0] for k, v in CONST.items()}
 
@@ -619,6 +625,41 @@ def _w_cap(mem, col):
     of them for "n0" / "n1"), over the subblock sizes 1 / 2 / 4"""
     n = W_CORES[-1] if col == "max" else W_CORES[-1] / 2
     return max(n * stv * 2048 / W_TAB[(mem, stv)][col][-1] for stv in (1, 2, 4))
+
+
+@lru_cache(maxsize=8192)
+def out_write_pages(Mt, Nt, pcm, pcn, tr, nt0, Nt_out, perm, phys_x):
+    """ISR-7: pages of the busiest resource (a NoC link or a DRAM door) of one 2D program's DRAM output writes. Core
+    (bx, by) writes output rows by pcm .. and columns nt0 + bx pcn .. (transposed: on logical core (by, bx)); page
+    m Nt_out + c, bank (m Nt_out + c) % 8, or with an in-place interleaved weight's column permutation (AMM_OPAGE:
+    computed column c is output column (c % perm) 8 + c / perm) bank (m Nt_out + c / perm) % 8. Untransposed, grid row 0
+    and column 0 write on NoC0 (program_2d keeps K1 there), the interior on NoC1; transposed every core on NoC1. Each
+    page runs the dimension-order route from its core (physical column phys_x[logical x], row y + 2) to its bank's
+    door on that NoC (_noc.EP_NOC0 / EP_NOC1); every router link and the door count its pages."""
+    load = {}
+    nbx, nby = -(-Nt // pcn), -(-Mt // pcm)
+    for by in range(nby):
+        for bx in range(nbx):
+            if tr:
+                src, noc = (phys_x[by], bx + 2), 1
+            else:
+                src, noc = (phys_x[bx], by + 2), (0 if (bx == 0 or by == 0) else 1)
+            EP = _noc.EP_NOC0 if noc == 0 else _noc.EP_NOC1
+            hist = [0] * 8
+            for m in range(by * pcm, min(Mt, (by + 1) * pcm)):
+                base = m * Nt_out
+                for n in range(nt0 + bx * pcn, nt0 + min(Nt, (bx + 1) * pcn)):
+                    hist[(base + (n // perm if perm else n)) % 8] += 1
+            for b in range(8):
+                if not hist[b]:
+                    continue
+                d = tuple(EP[b])
+                key = ("door", noc, d)
+                load[key] = load.get(key, 0) + hist[b]
+                for l in _noc.route(noc, src, d):
+                    if l[0] == noc:
+                        load[l] = load.get(l, 0) + hist[b]
+    return max(load.values(), default=0)
 
 
 def writer_subblock_cycles(mem, st, cores, nbx, nby, writer=None):
@@ -1063,6 +1104,15 @@ def simulate(Mt, Kt, Nt, w_tb, fid, cfg, io, f, dtype=None, rho=1.0, act_cyc=0.0
     tiles = sh * sw
     osc = cfg.get("oscale", 1.0)  # epilogue hook (_hw.out_scale): output bytes per computed tile vs bf16
     w = writer_subblock_cycles("dram" if dout else "l1", tiles * osc, cores, nbx, nby, "all1" if tr else cfg.get("writer")) / fk
+    # ISR-7: a DRAM output on its routes (cfg out_px: the die's columns): each subblock costs its writer the issue of its
+    # pages and, with tt-metal's ack barrier per subblock, one round trip (MEAS_dm s1 alone: 389 + 48 per page); the
+    # doors and links pace the phase (out_door below). AMM_OUT_PERM_WB's writer flushes: issue only
+    out_door = 0.0
+    if dout and nob == 1 and C["OUT_LINKS"] and cfg.get("out_px"):
+        perm = int(cfg.get("out_perm", 0) or 0)
+        w = (C["C_WPG"] * tiles * osc + (0.0 if perm else C["RTT_W_DRAM_CYC"])) / fk
+        out_door = out_write_pages(Mt, Nt, pcm, pcn, tr, cfg.get("nt0", 0), cfg.get("Nt_full") or Nt, perm,
+                                   tuple(cfg["out_px"])) * osc * C["WR_DOOR_CYC"] / fk
     wdone = []  # nob > 1: when each output block's writes end (they free the output CB for the next block's packs)
     C_end = [0.0] * nbt
 
@@ -1332,6 +1382,10 @@ def simulate(Mt, Kt, Nt, w_tb, fid, cfg, io, f, dtype=None, rho=1.0, act_cyc=0.0
         avail = max(avail, last_start + (j + 1) * per_sub) + p_act
         wr = max(wr, avail) + w
     span = max(wr, C_end[-1], avail)
+    if out_door:  # ISR-7: the busiest link / door passes one page per WR_DOOR_CYC from the first packed subblock (the
+        # N15 / BSM2 link rule; the kernel writes banks 4-7 on VC 3 on NoC1, AMM_OUT_WVC, so a door row's doors do not
+        # block each other)
+        span = max(span, last_start + per_sub + p_act + out_door)
     rho_new = min(1.0, rd_busy0 / max(1e-9, sum(stream0v)))
 
     # ---- activity for the TDP: compute busy cycles + DRAM bytes + NoC-only bytes
@@ -1527,6 +1581,12 @@ def lower_bound(Mt, Kt, Nt, fid, cfg, io, w_tb, dtype=None, clocked=True, with_c
     tr = bool(cfg.get("tr"))  # PF: the transposed orientation (as simulate)
     w_cyc = writer_subblock_cycles("dram" if dout else "l1", sh * sw * osc, cores, nbx, nby, "all1" if tr else cfg.get("writer"))
     out_cyc = (nbt - 1) * blk_cyc + nsub * w_cyc
+    if dout and nob == 1 and C["OUT_LINKS"] and cfg.get("out_px"):  # ISR-7 (as simulate): own round trip + the routes
+        perm = int(cfg.get("out_perm", 0) or 0)
+        w_cyc = C["C_WPG"] * sh * sw * osc + (0.0 if perm else C["RTT_W_DRAM_CYC"])
+        door = out_write_pages(Mt, Nt, pcm, pcn, tr, cfg.get("nt0", 0), cfg.get("Nt_full") or Nt, perm,
+                               tuple(cfg["out_px"])) * osc * C["WR_DOOR_CYC"]
+        out_cyc = (nbt - 1) * blk_cyc + max(nsub * w_cyc, (blk_cyc + rl_cyc) / nsub + door)
 
     def span_at(f):
         fk = f * 1e3
@@ -1722,6 +1782,14 @@ def _pref(c, fid):
 
 
 _BC = {}
+OUT_KW = ("out_px", "out_perm")
+
+
+def _split_kw(cand_kw):
+    """(candidates() filters, ISR-7 output keys set on every cfg: out_px = the die's physical column of each logical
+    grid column, out_perm = the in-place interleaved weight's output column permutation)"""
+    return ({k: v for k, v in cand_kw.items() if k not in OUT_KW},
+            {k: (tuple(v) if k == "out_px" else int(v)) for k, v in cand_kw.items() if k in OUT_KW and v})
 
 
 def bounded_candidates(Mt, Kt, Nt, dtype, fid, io, grid, budget, w_tb, Nt_full, nt0, **cand_kw):
@@ -1731,8 +1799,9 @@ def bounded_candidates(Mt, Kt, Nt, dtype, fid, io, grid, budget, w_tb, Nt_full, 
     r = _BC.get(key)
     if r is None:
         r = []
-        for c in candidates(Mt, Kt, Nt, fid, w_tb, grid, budget, **cand_kw):
-            c.update(Nt_full=Nt_full or Nt, nt0=nt0)
+        ckw, okw = _split_kw(cand_kw)
+        for c in candidates(Mt, Kt, Nt, fid, w_tb, grid, budget, **ckw):
+            c.update(Nt_full=Nt_full or Nt, nt0=nt0, **okw)
             r.append((lower_bound(Mt, Kt, Nt, fid, c, io, w_tb, dtype, clocked=False), c))
         r.sort(key=lambda p: p[0])
         if len(_BC) > 512:
@@ -1806,7 +1875,7 @@ def _plan(K, N, M, dtype, fid, io="dram", grid=(11, 10), budget=1400 * 1024, w_t
         return memo[key]
 
     def feasible(mt, nt):
-        return any(True for _ in candidates(mt, Kt, nt, fid, w_tb, grid, budget, **cand_kw))
+        return any(True for _ in candidates(mt, Kt, nt, fid, w_tb, grid, budget, **_split_kw(cand_kw)[0]))
 
     lbmin = {}
 

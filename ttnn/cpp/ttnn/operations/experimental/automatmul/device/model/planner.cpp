@@ -15,6 +15,7 @@
 #include "../amm_hw.hpp"
 #include "../bands/bands_geometry.hpp"
 #include "../rows/rows_program.hpp"
+#include "cost_bands.hpp"
 
 namespace ttnn::experimental::prim::automatmul::cost {
 
@@ -61,6 +62,11 @@ std::optional<PlanC> Planner::plan2d(uint32_t M, bool in_l1, bool out_l1, std::o
         kw.tr = true;
         kw.nob = 1;  // _mm2d.NOB_MAX / NOBW_MAX (1: off since exabox 237696)
         kw.nobw = 1;
+        {  // ISR-7: the DRAM output's write routes need the die's columns and the output column permutation
+            const auto g = cost::geometry(w_);
+            kw.out_px.assign(g.phys_x.begin(), g.phys_x.begin() + std::min<size_t>(g.phys_x.size(), w_.gx));
+            kw.out_perm = w_.out_perm;
+        }
         const double osc = hw::out_scale(epi_.act, epi_.fp32_out);  // AutoMatmulWeight.epi_kw
         if (hw::is_pair(epi_.act) || osc != 1.0) {
             kw.pair = hw::is_pair(epi_.act);

@@ -266,6 +266,9 @@ Mm2dProgram build_mm2d_program(
     if (w.out_perm) {
         perm_def.emplace_back("AMM_OUT_PERM_WB", std::to_string(w.out_perm));
     }
+    if (!io.out_l1) {  // ISR-7: DRAM output pages of banks 4-7 on static VC 3 where a writer writes on NoC1 (DESIGN 2.24)
+        perm_def.emplace_back("AMM_OUT_WVC", "1");
+    }
     in1_s_def.insert(in1_s_def.end(), perm_def.begin(), perm_def.end());
     if (nslot1 > 2) {  // AMM_2D_IN1_EARLY default: block k + 1 issued before block k's barrier when its slot is free
         in1_s_def.emplace_back("AMM_IN1_EARLY", "1");
