@@ -60,6 +60,7 @@ struct Geo {
     int east = 6;
     int gx = 11, gy = 10;
     std::optional<std::vector<int>> phys_x;
+    int oy = 0;  // NAT-4: a sub-device view's first die row (its logical row y is die row y + oy)
     auto operator<=>(const Geo&) const = default;
     XY phys(const Core& c) const;  // _geometry(geo).phys[c]
 };
@@ -89,6 +90,7 @@ struct Cfg {
     bool tra = false;   // NAT-4: transpose_a (the in0 transpose pass per K block; tt sender)
     uint32_t l1b = 0;   // NAT-4: an L1 weight's banks (0: DRAM)
     uint32_t l1shr = 0, l1shc = 0;  // NAT-4: an L1-sharded weight's shard in tiles (0: interleaved)
+    bool subdev = false;  // NAT-4: planned on a sub-device's rectangle (WeightLayout::subdev)
 };
 
 struct Terms {
@@ -119,6 +121,7 @@ struct CandKw {
     bool tra = false;         // NAT-4: transpose_a
     uint32_t l1b = 0;         // NAT-4: an L1 weight's banks
     uint32_t l1shr = 0, l1shc = 0;
+    bool subdev = false;      // NAT-4: WeightLayout::subdev
     Geo geo;
     std::optional<Segs> segs;
 };

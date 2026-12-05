@@ -297,7 +297,7 @@ std::string place_name(Place p) { return p == Place::Rows ? "rows" : (p == Place
 
 XY Geo::phys(const Core& c) const {
     const auto px = phys_cols(*this);
-    return {px[c.first], int(c.second) + 2};
+    return {px[c.first], int(c.second) + 2 + oy};
 }
 
 std::optional<Layout> layout(const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb, const Segs& segs, Place place,
@@ -495,13 +495,18 @@ namespace {
 // bank ids over the workers; the exact map is the allocator's and is not in WeightLayout); slice cores and physical
 // positions from the 1D layout (blind placement: core_layout). The expectation over the bank map; tt-metal's shuffled
 // map on the BH Galaxy grid puts 156 KB (vs 133 KB here) of a 32-row block on its busiest link at pcn 1.
+// NAT-4 (sub-device): a DRAM weight read tile by tile into slices packed on a sub-device's rectangle: the same busiest
+// NoC0 link per K row with the responses from the DRAM doors (noc::EP_NOC0 of bank (k Nt + c) % 8, the eight K-row
+// phases averaged) instead of the L1 banks
+bool resp_link_priced(const Cfg& cfg) { return cfg.l1b || (cfg.subdev && cfg.w_interleaved); }
+
 double l1_resp_link_row_bytes(const Cfg& cfg, int64_t Nt, int64_t w_tb) {
-    if (!cfg.geo || !cfg.l1b) {
+    if (!cfg.geo || !resp_link_priced(cfg)) {
         return 0.0;
     }
-    using K = std::tuple<Geo, int64_t, int64_t, int64_t, bool>;
+    using K = std::tuple<Geo, int64_t, int64_t, int64_t, bool, bool>;
     thread_local Memo<K, double> memo;
-    return *memo.get(K{*cfg.geo, Nt, int64_t(cfg.pcn), w_tb, cfg.corner}, [&] {
+    return *memo.get(K{*cfg.geo, Nt, int64_t(cfg.pcn), w_tb, cfg.corner, bool(cfg.l1b)}, [&] {
         const Geo& g = *cfg.geo;
         const int64_t pcn = cfg.pcn, n = cdiv(Nt, pcn);
         const auto cl = core_layout(n, {uint32_t(g.gx), uint32_t(g.gy)}, cfg.corner);
@@ -509,24 +514,35 @@ double l1_resp_link_row_bytes(const Cfg& cfg, int64_t Nt, int64_t w_tb) {
         std::vector<XY> src;
         for (int y = 0; y < g.gy; ++y) {
             for (int x = 0; x < g.gx; ++x) {
-                src.push_back({px[x], y + 2});
+                src.push_back({px[x], y + 2 + g.oy});
             }
         }
         // NoC0 links by (x, y, dir): dir 0 east out of (x, y), 1 south out of (x, y)
         std::vector<double> load(size_t(noc::GX) * noc::GY * 2, 0.0);
         auto at = [&](int x, int y, int d) -> double& { return load[(size_t(y) * noc::GX + x) * 2 + d]; };
+        auto add = [&](XY s, XY dst, double b) {
+            int x = s.first, y = s.second;
+            while (x != dst.first) {
+                at(x, y, 0) += b;
+                x = (x + 1) % noc::GX;
+            }
+            while (y != dst.second) {
+                at(x, y, 1) += b;
+                y = (y + 1) % noc::GY;
+            }
+        };
         for (int64_t i = 0; i < n; ++i) {
-            const double row_b = double((std::min(Nt, (i + 1) * pcn) - i * pcn) * w_tb) / double(src.size());
-            const XY dst{px[cl.work[i].first], int(cl.work[i].second) + 2};
-            for (const XY& s : src) {
-                int x = s.first, y = s.second;
-                while (x != dst.first) {
-                    at(x, y, 0) += row_b;
-                    x = (x + 1) % noc::GX;
+            const XY dst{px[cl.work[i].first], int(cl.work[i].second) + 2 + g.oy};
+            if (cfg.l1b) {
+                const double row_b = double((std::min(Nt, (i + 1) * pcn) - i * pcn) * w_tb) / double(src.size());
+                for (const XY& s : src) {
+                    add(s, dst, row_b);
                 }
-                while (y != dst.second) {
-                    at(x, y, 1) += row_b;
-                    y = (y + 1) % noc::GY;
+            } else {
+                for (int64_t c = i * pcn; c < std::min(Nt, (i + 1) * pcn); ++c) {
+                    for (int64_t k = 0; k < 8; ++k) {
+                        add(noc::EP_NOC0[(k * Nt + c) % 8], dst, double(w_tb) / 8.0);
+                    }
                 }
             }
         }
@@ -545,7 +561,7 @@ double l1_resp_link_us(const Cfg& cfg, int64_t Nt, int64_t ibw, int64_t w_tb, do
 // at 26.6-30.8 B/clk; here LINK_B / 2): the in0 multicast into the box and the in0 pages into the sender, while any
 // in1 block of the slices is in flight.
 bool l1_land_contended(const Cfg& cfg, int64_t Nt, int64_t ibw, int64_t w_tb, int64_t nreq, double req_us, double f) {
-    return cfg.l1b && l1_resp_link_us(cfg, Nt, ibw, w_tb, f) > double(nreq) * req_us;
+    return resp_link_priced(cfg) && l1_resp_link_us(cfg, Nt, ibw, w_tb, f) > double(nreq) * req_us;
 }
 
 // L1W: the end of a NoC1 landing of `work` us (at its own rate) started at t0 that runs at `slow` (<= 1) of that rate
@@ -589,7 +605,9 @@ std::tuple<double, double, int64_t> in1_block_us(
     const double per = double(s.link) / (C::RD1_GBPS * 1e3);
     const double req = req_us.has_value() ? *req_us : C::C_REQ_IN1 / fk;
     const double core = std::max({double(s.link) / (C::LINK_B_CLK * fk), double(s.nreq_max) * req, per});
-    return {core, ch_time_us(cfg, ibw, w_tb, segs, s.rsz, s.occ, f, act_b, lb), s.nreq_max};
+    const double ch = ch_time_us(cfg, ibw, w_tb, segs, s.rsz, s.occ, f, act_b, lb);
+    // (NAT-4: on a sub-device the doors' responses converge on its rectangle: their busiest link bounds the block)
+    return {core, resp_link_priced(cfg) ? std::max(ch, l1_resp_link_us(cfg, Nt, ibw, w_tb, f)) : ch, s.nreq_max};
 }
 
 double door_fluid(const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb, const Segs& segs, Place place, bool corner,
@@ -980,6 +998,7 @@ std::vector<Cfg> candidates(int64_t Mt, int64_t Kt, int64_t Nt, const std::strin
                                 c.l1b = kw.l1b;
                                 c.l1shr = kw.l1shr;
                                 c.l1shc = kw.l1shc;
+                                c.subdev = kw.subdev;
                                 c.geo = kw.geo;
                                 if (kw.oscale != 1.0) {
                                     c.oscale = kw.oscale;
@@ -1453,7 +1472,8 @@ std::optional<Choice> plan(const WeightLayout& w, const cost::CostEpi& epi, std:
     }
     kw.segs = weight_segments(w);
     const auto g = cost::geometry(w);
-    kw.geo = Geo{cost::east_anchor_of(w), int(w.gx), int(w.gy), g.phys_x};
+    kw.geo = Geo{cost::east_anchor_of(w), int(w.gx), int(w.gy), g.phys_x, int(w.oy)};
+    kw.subdev = w.subdev;
     // an in-place DRAM-interleaved weight on one die is read tile by tile (layout_kind "interleaved")
     kw.w_interleaved = w_interleaved || w.il || (w.out_perm != 0 && w.num_devices == 1);
     kw.il = w.il;
