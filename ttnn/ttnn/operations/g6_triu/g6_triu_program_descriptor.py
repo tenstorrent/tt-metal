@@ -33,15 +33,27 @@ BLOCK_TILES_REQUEST = None  # None = whole per-core assignment (clamped by the L
 # R1: contiguous measured faster on c1 / c4 (~-8%) and c2 (~-6%), so it is the default.
 CORE_ASSIGNMENT = "contiguous"
 _ASSIGNMENTS = ("cyclic", "contiguous")
+# R2 cross-RISC rebalance. Within each tile class of a core's list, the reader (NCRISC / NoC0) issues the
+# output write of READER_*_SHARE / SHARE_DEN of the tiles itself (evenly spread); the writer (BRISC / NoC1)
+# issues the rest. 0 = writer writes all (the R1 shape, byte-identical schedule on the writer side).
+SHARE_DEN = 4  # granularity of both shares (single source)
+READER_ZERO_SHARE = 0  # zero-class tiles: written from the reader's own zero page, while its reads fly
+READER_NZ_SHARE = 0  # keep/edge tiles: written by the reader straight from their CB slots after its barrier
+# Edge-mask placement: "reader" = the reader clears every edge tile before its push (Phase 0 / R1);
+# "owner" = whichever RISC writes an edge tile clears it just before writing it.
+EDGE_MASK_RISC = "reader"
+_EDGE_MASK = {"reader": 0, "owner": 1}  # kernel CT encoding (g6_triu::EdgeMask)
 
 # CB slots (semantic names).
 CB_INPUT_TILES = 0
-CB_ZERO_TILE = 1
+CB_ZERO_TILE = 1  # writer's zero page
+CB_ZERO_TILE_READER = 2  # reader's zero page (allocated only when READER_ZERO_SHARE > 0)
 
 # Common runtime-arg slots (per-call values).
 _COMMON_ADDR = 0  # reader: input address, writer: output address
 _COMMON_DIAGONAL = 1  # clamped d, int32 bit pattern
-_NUM_COMMON_ARGS = 2
+_COMMON_READER_OUT_ADDR = 2  # reader only: output address (R2 reader-issued writes)
+_NUM_COMMON_ARGS = 3
 
 
 @dataclass(frozen=True)
@@ -61,6 +73,10 @@ class G6TriuPlan:
     grid: tuple
     core_assignment: str
     tile_stride: int  # distance between consecutive entries of a core's tile list (kernel CT arg)
+    share_den: int = SHARE_DEN
+    reader_zero_share: int = 0
+    reader_nz_share: int = 0
+    edge_mask: str = "reader"
 
 
 def _div_up(a, b):
@@ -69,10 +85,25 @@ def _div_up(a, b):
 
 @lru_cache(maxsize=None)
 def compute_plan(
-    shape, page_bytes, grid, cb_depth_blocks, min_tiles_per_core, block_tiles_request, core_assignment="cyclic"
+    shape,
+    page_bytes,
+    grid,
+    cb_depth_blocks,
+    min_tiles_per_core,
+    block_tiles_request,
+    core_assignment="cyclic",
+    reader_zero_share=0,
+    reader_nz_share=0,
+    edge_mask="reader",
+    share_den=SHARE_DEN,
 ) -> G6TriuPlan:
     if core_assignment not in _ASSIGNMENTS:
         raise ValueError(f"g6_triu: core_assignment must be one of {_ASSIGNMENTS}, got {core_assignment!r}")
+    if edge_mask not in _EDGE_MASK:
+        raise ValueError(f"g6_triu: edge_mask must be one of {tuple(_EDGE_MASK)}, got {edge_mask!r}")
+    for share in (reader_zero_share, reader_nz_share):
+        if not 0 <= share <= share_den:
+            raise ValueError(f"g6_triu: reader shares must lie in [0, {share_den}], got {share}")
     H, W = shape[-2], shape[-1]
     batch = 1
     for s in shape[:-2]:
@@ -90,7 +121,8 @@ def compute_plan(
     block_tiles = max(1, min(block_tiles, core_tiles_max, block_tiles_cap))
     num_blocks_max = _div_up(core_tiles_max, block_tiles)
     eff_depth = max(1, min(cb_depth_blocks, num_blocks_max))
-    footprint = page_bytes * (block_tiles * eff_depth + 1)
+    zero_pages = (1 if reader_zero_share < share_den else 0) + (1 if reader_zero_share > 0 else 0)
+    footprint = page_bytes * (block_tiles * eff_depth + zero_pages)
     if footprint > L1_BUDGET:
         raise ValueError(f"g6_triu: L1 footprint {footprint} B exceeds the bound {L1_BUDGET} B")
 
@@ -110,6 +142,10 @@ def compute_plan(
         grid=grid,
         core_assignment=core_assignment,
         tile_stride=num_cores if core_assignment == "cyclic" else 1,
+        share_den=share_den,
+        reader_zero_share=reader_zero_share,
+        reader_nz_share=reader_nz_share,
+        edge_mask=edge_mask,
     )
 
 
@@ -148,15 +184,18 @@ def _build_program_descriptor(plan: G6TriuPlan, input_tensor, output_tensor) -> 
     cores = _core_range_set(assignment)
     dtype = input_tensor.dtype
 
-    cbs = [
-        _cb(CB_INPUT_TILES, plan.page_bytes, plan.block_tiles * plan.eff_depth, dtype, cores),
-        _cb(CB_ZERO_TILE, plan.page_bytes, 1, dtype, cores),
-    ]
+    cbs = [_cb(CB_INPUT_TILES, plan.page_bytes, plan.block_tiles * plan.eff_depth, dtype, cores)]
+    if plan.reader_zero_share < plan.share_den:
+        cbs.append(_cb(CB_ZERO_TILE, plan.page_bytes, 1, dtype, cores))
+    if plan.reader_zero_share > 0:
+        cbs.append(_cb(CB_ZERO_TILE_READER, plan.page_bytes, 1, dtype, cores))
 
     geometry_ct = [plan.block_tiles, plan.tensor_w_tiles, plan.tensor_h_tiles, plan.tile_stride, plan.page_bytes]
-    reader_ct = [CB_INPUT_TILES] + geometry_ct
+    split_ct = [plan.reader_zero_share, plan.reader_nz_share, plan.share_den, _EDGE_MASK[plan.edge_mask]]
+    reader_ct = [CB_INPUT_TILES, CB_ZERO_TILE_READER] + geometry_ct + split_ct
     reader_ct.extend(ttnn.TensorAccessorArgs(input_tensor).get_compile_time_args())
-    writer_ct = [CB_INPUT_TILES, CB_ZERO_TILE] + geometry_ct
+    reader_ct.extend(ttnn.TensorAccessorArgs(output_tensor).get_compile_time_args())
+    writer_ct = [CB_INPUT_TILES, CB_ZERO_TILE] + geometry_ct + split_ct
     writer_ct.extend(ttnn.TensorAccessorArgs(output_tensor).get_compile_time_args())
 
     reader_rt = ttnn.RuntimeArgs()
@@ -178,7 +217,7 @@ def _build_program_descriptor(plan: G6TriuPlan, input_tensor, output_tensor) -> 
         core_ranges=cores,
         compile_time_args=writer_ct,
         runtime_args=writer_rt,
-        common_runtime_args=[0] * _NUM_COMMON_ARGS,
+        common_runtime_args=[0] * (_NUM_COMMON_ARGS - 1),
         config=ttnn.WriterConfigDescriptor(),
     )
     return ttnn.ProgramDescriptor(kernels=[reader, writer], semaphores=[], cbs=cbs)
@@ -198,6 +237,6 @@ def create_program_descriptor(plan: G6TriuPlan, input_tensor, output_tensor, d: 
         _DESCRIPTOR_CACHE[key] = pd
     d_bits = d & 0xFFFFFFFF
     reader, writer = pd.kernels[0], pd.kernels[1]
-    reader.common_runtime_args = [input_tensor.buffer_address(), d_bits]
+    reader.common_runtime_args = [input_tensor.buffer_address(), d_bits, output_tensor.buffer_address()]
     writer.common_runtime_args = [output_tensor.buffer_address(), d_bits]
     return pd

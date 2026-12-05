@@ -1,0 +1,46 @@
+{
+  "eval/golden_tests/g6_triu/test_golden.py::test_op[1x1x512x512-d1-dtype=BFLOAT16-layout=TILE]": {
+    "dtype": "BFLOAT16",
+    "layout": "TILE"
+  },
+  "eval/golden_tests/g6_triu/test_golden.py::test_op[1x1x2048x2048-d1-dtype=BFLOAT16-layout=TILE]": {
+    "dtype": "BFLOAT16",
+    "layout": "TILE"
+  },
+  "eval/golden_tests/g6_triu/test_golden.py::test_op[1x1x32x32-d0-dtype=BFLOAT16-layout=TILE]": {
+    "dtype": "BFLOAT16",
+    "layout": "TILE"
+  },
+  "eval/golden_tests/g6_triu/test_golden.py::test_op[1x1x512x512-d0-dtype=BFLOAT16-layout=TILE]": {
+    "dtype": "BFLOAT16",
+    "layout": "TILE"
+  },
+  "eval/golden_tests/g6_triu/test_golden.py::test_op_loose[loose0-plain-1x1x512x512-d1-dtype=BFLOAT16-layout=TILE]": {
+    "dtype": "BFLOAT16",
+    "layout": "TILE"
+  },
+  "eval/golden_tests/g6_triu/test_golden.py::test_op_loose[loose1-plain-1x1x2048x2048-d1-dtype=BFLOAT16-layout=TILE]": {
+    "dtype": "BFLOAT16",
+    "layout": "TILE"
+  },
+  "eval/golden_tests/g6_triu/test_golden.py::test_op_loose[loose2-plain-1x1x32x32-d0-dtype=BFLOAT16-layout=TILE]": {
+    "dtype": "BFLOAT16",
+    "layout": "TILE"
+  },
+  "eval/golden_tests/g6_triu/test_golden.py::test_op_loose[loose3-plain-1x1x512x512-d0-dtype=BFLOAT16-layout=TILE]": {
+    "dtype": "BFLOAT16",
+    "layout": "TILE"
+  },
+  "eval/golden_tests/g6_triu/test_golden.py::test_op_loose[loose4-special_values-1x1x512x512-d1-dtype=BFLOAT16-layout=TILE]": {
+    "dtype": "BFLOAT16",
+    "layout": "TILE"
+  },
+  "eval/golden_tests/g6_triu/test_golden.py::test_op_loose[loose5-special_values-1x1x512x512-d0-dtype=BFLOAT16-layout=TILE]": {
+    "dtype": "BFLOAT16",
+    "layout": "TILE"
+  },
+  "eval/golden_tests/g6_triu/test_golden.py::test_op_loose[loose6-fill-1x1x512x512-d1-dtype=BFLOAT16-layout=TILE]": {
+    "dtype": "BFLOAT16",
+    "layout": "TILE"
+  }
+}

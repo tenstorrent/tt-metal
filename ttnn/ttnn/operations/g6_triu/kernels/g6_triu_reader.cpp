@@ -9,7 +9,17 @@
 //   mask_edge_tiles_block    : for each edge slot, RISC-V stores of 0x0000 into the leading z(r)
 //                              elements of every in-tile row (kept bits never touched => bit copy)
 //   then one cb_push_back(block_tiles).
-// Zero tiles are never read; their slots stay unused (the writer never writes them from here).
+// Zero tiles are never read.
+//
+// R2 cross-RISC rebalance (host knobs, defaults chosen on device; see changelog.md):
+//   reader_zero_num / share_den : the reader writes this share of the block's zero tiles itself on NoC0,
+//                                 from its own core-local zero page (cb_zero_tile_reader), issued while
+//                                 its reads are in flight
+//   reader_nz_num / share_den   : the reader writes this share of the keep/edge tiles itself, straight
+//                                 from their CB slots after the read barrier (no hand-off to the writer)
+//   edge_mask                   : Reader = mask every edge tile here before the push; Owner = mask only
+//                                 the edge tiles this RISC writes (the writer masks its own)
+// BB-03: every reader write is retired (writes_flushed before a slot is refilled, write barrier at end).
 //
 // Raw dataflow for the DRAM page loop: no kernel_lib helper reads interleaved pages by a computed
 // page list with a per-tile class skip (op_design.md "Helpers considered and rejected").
@@ -20,62 +30,58 @@
 #include "ttnn/cpp/ttnn/kernel_lib/l1_helpers.hpp"
 #include "g6_triu_tile_class.hpp"
 
-namespace {
-
-constexpr uint32_t FACE_DIM = 16;
-
-// Zero the first z(r) = clamp(r - delta, 0, 32) elements of every row r of one tile.
-// Faces: 0 = rows 0-15 / cols 0-15, 1 = rows 0-15 / cols 16-31, 2 = rows 16-31 / cols 0-15, 3 = rows 16-31 / cols
-// 16-31. ElemBytes is derived from the page size (single source: the host's page_bytes CT arg).
-template <uint32_t ElemBytes>
-FORCE_INLINE void mask_edge_tile(uint32_t tile_addr, int32_t delta) {
-    constexpr uint32_t FACE_ROW_BYTES = FACE_DIM * ElemBytes;
-    constexpr uint32_t FACE_BYTES = FACE_DIM * FACE_ROW_BYTES;
-    for (uint32_t r = 0; r < g6_triu::TILE_DIM; ++r) {
-        int32_t z = static_cast<int32_t>(r) - delta;
-        if (z <= 0) {
-            continue;
-        }
-        const uint32_t zu = z >= static_cast<int32_t>(g6_triu::TILE_DIM) ? g6_triu::TILE_DIM : static_cast<uint32_t>(z);
-        const uint32_t row_face = r < FACE_DIM ? 0 : 2;
-        const uint32_t row_base = tile_addr + row_face * FACE_BYTES + (r % FACE_DIM) * FACE_ROW_BYTES;
-        const uint32_t left = zu < FACE_DIM ? zu : FACE_DIM;
-        dataflow_kernel_lib::fill_l1_range<ElemBytes>(row_base, left * ElemBytes, 0);
-        if (zu > FACE_DIM) {
-            dataflow_kernel_lib::fill_l1_range<ElemBytes>(row_base + FACE_BYTES, (zu - FACE_DIM) * ElemBytes, 0);
-        }
-    }
-}
-
-}  // namespace
-
 void kernel_main() {
     constexpr uint32_t cb_input_tiles = get_compile_time_arg_val(0);
-    constexpr uint32_t block_tiles = get_compile_time_arg_val(1);
-    constexpr uint32_t tensor_w_tiles = get_compile_time_arg_val(2);
-    constexpr uint32_t tensor_h_tiles = get_compile_time_arg_val(3);
-    constexpr uint32_t tile_stride = get_compile_time_arg_val(4);  // list stride: num_cores (cyclic) or 1 (contiguous)
-    constexpr uint32_t page_bytes = get_compile_time_arg_val(5);
-    constexpr auto input_args = TensorAccessorArgs<6>();
-    constexpr uint32_t elem_bytes = page_bytes / (g6_triu::TILE_DIM * g6_triu::TILE_DIM);
-    static_assert(elem_bytes * g6_triu::TILE_DIM * g6_triu::TILE_DIM == page_bytes, "page must be a whole 32x32 tile");
+    constexpr uint32_t cb_zero_tile_reader = get_compile_time_arg_val(1);
+    constexpr uint32_t block_tiles = get_compile_time_arg_val(2);
+    constexpr uint32_t tensor_w_tiles = get_compile_time_arg_val(3);
+    constexpr uint32_t tensor_h_tiles = get_compile_time_arg_val(4);
+    constexpr uint32_t tile_stride = get_compile_time_arg_val(5);  // list stride: num_cores (cyclic) or 1 (contiguous)
+    constexpr uint32_t page_bytes = get_compile_time_arg_val(6);
+    constexpr uint32_t reader_zero_num = get_compile_time_arg_val(7);
+    constexpr uint32_t reader_nz_num = get_compile_time_arg_val(8);
+    constexpr uint32_t share_den = get_compile_time_arg_val(9);
+    constexpr auto edge_mask = static_cast<g6_triu::EdgeMask>(get_compile_time_arg_val(10));
+    constexpr auto input_args = TensorAccessorArgs<11>();
+    constexpr auto output_args = TensorAccessorArgs<input_args.next_compile_time_args_offset()>();
+    constexpr uint32_t elem_bytes = g6_triu::elem_bytes_of<page_bytes>();
+    constexpr bool writes_zero = reader_zero_num > 0;
+    constexpr bool writes_nz = reader_nz_num > 0;
 
     const uint32_t input_addr = get_common_arg_val<uint32_t>(0);
     const int32_t d = static_cast<int32_t>(get_common_arg_val<uint32_t>(1));
+    const uint32_t output_addr = get_common_arg_val<uint32_t>(2);
     const uint32_t first_tile = get_arg_val<uint32_t>(0);
     const uint32_t core_tiles = get_arg_val<uint32_t>(1);
 
     const auto input_accessor = TensorAccessor(input_args, input_addr, page_bytes);
+    [[maybe_unused]] const auto output_accessor = TensorAccessor(output_args, output_addr, page_bytes);
+
+    // prepare_zero_page (reader's own; only when it owns zero writes — BB-06: complete before first use)
+    uint32_t zero_page_addr = 0;
+    if constexpr (writes_zero) {
+        dataflow_kernel_lib::prepare_zero_tile<cb_zero_tile_reader>();
+        cb_wait_front(cb_zero_tile_reader, 1);
+        zero_page_addr = get_read_ptr(cb_zero_tile_reader);
+    }
 
     g6_triu::TileCursor cursor = g6_triu::make_cursor<tensor_w_tiles, tensor_h_tiles, tile_stride>(first_tile);
+    uint32_t zero_idx = 0;  // per-class ownership counters (same walk as the writer)
+    uint32_t nz_idx = 0;
 
     for (uint32_t m0 = 0; m0 < core_tiles; m0 += block_tiles) {
         const uint32_t n = (core_tiles - m0) < block_tiles ? (core_tiles - m0) : block_tiles;  // ragged in work only
+        if constexpr (writes_nz) {
+            if (m0 != 0) {
+                noc_async_writes_flushed();  // slots this RISC wrote from may be refilled below
+            }
+        }
         cb_reserve_back(cb_input_tiles, block_tiles);
         const uint32_t block_addr = get_write_ptr(cb_input_tiles);
 
         // load_nonzero_tiles_block
         const g6_triu::TileCursor block_start = cursor;
+        const uint32_t block_nz_idx = nz_idx;
         bool any_edge = false;
         for (uint32_t s = 0; s < n; ++s) {
             const g6_triu::TileClass cls = g6_triu::classify(cursor.delta(d));
@@ -85,20 +91,61 @@ void kernel_main() {
             }
             g6_triu::advance<tensor_w_tiles, tensor_h_tiles, tile_stride>(cursor);
         }
-        noc_async_read_barrier();
 
-        // mask_edge_tiles_block
-        if (any_edge) {
+        // store_zero_tiles_block (reader share), issued while the reads are in flight
+        if constexpr (writes_zero) {
             g6_triu::TileCursor c = block_start;
             for (uint32_t s = 0; s < n; ++s) {
-                const int32_t delta = c.delta(d);
-                if (g6_triu::classify(delta) == g6_triu::TileClass::Edge) {
-                    mask_edge_tile<elem_bytes>(block_addr + s * page_bytes, delta);
+                if (g6_triu::classify(c.delta(d)) == g6_triu::TileClass::Zero) {
+                    if (g6_triu::reader_owns<reader_zero_num, share_den>(zero_idx++)) {
+                        noc_async_write_tile(c.t, output_accessor, zero_page_addr);
+                    }
                 }
                 g6_triu::advance<tensor_w_tiles, tensor_h_tiles, tile_stride>(c);
             }
         }
+        noc_async_read_barrier();
+
+        // mask_edge_tiles_block (Reader placement: every edge tile, before the writer sees the block)
+        if constexpr (edge_mask == g6_triu::EdgeMask::Reader) {
+            if (any_edge) {
+                g6_triu::TileCursor c = block_start;
+                for (uint32_t s = 0; s < n; ++s) {
+                    const int32_t delta = c.delta(d);
+                    if (g6_triu::classify(delta) == g6_triu::TileClass::Edge) {
+                        g6_triu::mask_edge_tile<elem_bytes>(block_addr + s * page_bytes, delta);
+                    }
+                    g6_triu::advance<tensor_w_tiles, tensor_h_tiles, tile_stride>(c);
+                }
+            }
+        }
 
         cb_push_back(cb_input_tiles, block_tiles);  // nominal quantum (ring-wrap invariant)
+
+        // store_nonzero_tiles_block (reader share): the writer skips these slots
+        if constexpr (writes_nz) {
+            g6_triu::TileCursor c = block_start;
+            uint32_t i = block_nz_idx;
+            for (uint32_t s = 0; s < n; ++s) {
+                const int32_t delta = c.delta(d);
+                const g6_triu::TileClass cls = g6_triu::classify(delta);
+                if (cls != g6_triu::TileClass::Zero) {
+                    if (g6_triu::reader_owns<reader_nz_num, share_den>(i++)) {
+                        const uint32_t slot = block_addr + s * page_bytes;
+                        if constexpr (edge_mask == g6_triu::EdgeMask::Owner) {
+                            if (cls == g6_triu::TileClass::Edge) {
+                                g6_triu::mask_edge_tile<elem_bytes>(slot, delta);
+                            }
+                        }
+                        noc_async_write_tile(c.t, output_accessor, slot);
+                    }
+                }
+                g6_triu::advance<tensor_w_tiles, tensor_h_tiles, tile_stride>(c);
+            }
+            nz_idx = i;
+        }
+    }
+    if constexpr (writes_zero || writes_nz) {
+        noc_async_write_barrier();  // BB-03
     }
 }

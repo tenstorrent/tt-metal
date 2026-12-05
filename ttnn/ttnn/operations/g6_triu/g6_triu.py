@@ -121,6 +121,10 @@ def g6_triu_plan(input_tensor) -> G6TriuPlan:
         _pd.MIN_TILES_PER_CORE,
         _pd.BLOCK_TILES_REQUEST,
         _pd.CORE_ASSIGNMENT,
+        _pd.READER_ZERO_SHARE,
+        _pd.READER_NZ_SHARE,
+        _pd.EDGE_MASK_RISC,
+        _pd.SHARE_DEN,
     )
 
 

@@ -19,6 +19,8 @@
 
 #include <stdint.h>
 
+#include "ttnn/cpp/ttnn/kernel_lib/l1_helpers.hpp"
+
 namespace g6_triu {
 
 constexpr uint32_t TILE_DIM = 32;
@@ -65,6 +67,59 @@ FORCE_INLINE void advance(TileCursor& c) {
     while (c.tr >= Ht) {
         c.tr -= Ht;
     }
+}
+
+// R2 cross-RISC write ownership. Within each class stream (zero tiles, keep/edge tiles) of a core's
+// list, the i-th tile of that class is written by the reader iff reader_owns<num, den>(i); both kernels walk
+// the same list in the same order and keep the same per-class counters, so they agree on every owner.
+// num/den spreads the reader's share evenly (Bresenham): num = 0 -> writer writes all (Phase 0 / R1 path),
+// num = den -> reader writes all.
+template <uint32_t num, uint32_t den>
+FORCE_INLINE bool reader_owns(uint32_t i) {
+    static_assert(den > 0 && num <= den, "reader share must be num/den with 0 <= num <= den");
+    if constexpr (num == 0) {
+        return false;
+    } else if constexpr (num == den) {
+        return true;
+    } else {
+        return ((i + 1) * num) / den != (i * num) / den;
+    }
+}
+
+// Edge-mask placement (host knob EDGE_MASK_RISC): Reader = the reader clears every edge tile after its read
+// barrier, before the push; Owner = the RISC that writes an edge tile clears it just before writing it.
+enum class EdgeMask : uint32_t { Reader = 0, Owner = 1 };
+
+constexpr uint32_t FACE_DIM = 16;
+
+// Zero the first z(r) = clamp(r - delta, 0, 32) elements of every row r of one tile.
+// Faces: 0 = rows 0-15 / cols 0-15, 1 = rows 0-15 / cols 16-31, 2 = rows 16-31 / cols 0-15, 3 = rows 16-31 / cols
+// 16-31. ElemBytes is derived from the page size (single source: the host's page_bytes CT arg).
+template <uint32_t ElemBytes>
+FORCE_INLINE void mask_edge_tile(uint32_t tile_addr, int32_t delta) {
+    constexpr uint32_t FACE_ROW_BYTES = FACE_DIM * ElemBytes;
+    constexpr uint32_t FACE_BYTES = FACE_DIM * FACE_ROW_BYTES;
+    for (uint32_t r = 0; r < TILE_DIM; ++r) {
+        int32_t z = static_cast<int32_t>(r) - delta;
+        if (z <= 0) {
+            continue;
+        }
+        const uint32_t zu = z >= static_cast<int32_t>(TILE_DIM) ? TILE_DIM : static_cast<uint32_t>(z);
+        const uint32_t row_face = r < FACE_DIM ? 0 : 2;
+        const uint32_t row_base = tile_addr + row_face * FACE_BYTES + (r % FACE_DIM) * FACE_ROW_BYTES;
+        const uint32_t left = zu < FACE_DIM ? zu : FACE_DIM;
+        dataflow_kernel_lib::fill_l1_range<ElemBytes>(row_base, left * ElemBytes, 0);
+        if (zu > FACE_DIM) {
+            dataflow_kernel_lib::fill_l1_range<ElemBytes>(row_base + FACE_BYTES, (zu - FACE_DIM) * ElemBytes, 0);
+        }
+    }
+}
+
+template <uint32_t page_bytes>
+constexpr uint32_t elem_bytes_of() {
+    constexpr uint32_t e = page_bytes / (TILE_DIM * TILE_DIM);
+    static_assert(e * TILE_DIM * TILE_DIM == page_bytes, "page must be a whole 32x32 tile");
+    return e;
 }
 
 }  // namespace g6_triu
