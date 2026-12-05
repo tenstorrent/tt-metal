@@ -75,7 +75,7 @@ qwen4)
     # release max_model_len 172032: the served ceiling (QSA prefill select scratch L1; ctx168k_20261205T1325 served checks
     # B=8 / 16 ALL PASS, DRAM measured at 172032). The card's 393K is not servable until QSA_PF_LONG passes its gates
     MAXSEQS=${MAXSEQS_REAL:-$MAXSEQS}; MAXLEN=${MAXLEN_REAL:-${MAXLEN_SET:-172032}}
-    PREFIX_FLAG=${PREFIX_FLAG_REAL:---no-enable-prefix-caching}   # QWEN4_PREFIX_CACHING=1 + --enable-prefix-caching once checked
+    PREFIX_FLAG=${PREFIX_FLAG_REAL:---enable-prefix-caching}   # QWEN4_PREFIX_CACHING default 1 (pfx_val2 + pfx_exact)
   fi
   TTCFG=${TTCFG:-'{"tt":{"sample_on_device_mode":"all","trace_region_size":200000000,"fabric_config":"FABRIC_1D_RING"}}'}
   # The checkpoint's own tokenizer (tiktoken, trust_remote_code) carries no jinja chat_template: without --chat-template every

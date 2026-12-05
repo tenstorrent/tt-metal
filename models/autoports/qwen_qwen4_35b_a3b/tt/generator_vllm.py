@@ -51,7 +51,7 @@ except Exception:  # host-only unit tests
     _FABRIC = None
 
 _BACKEND = os.environ.get("QWEN4_BACKEND", "real")  # real: tt/generator.py (the TT model); stub: tt/stub_model.py
-_PREFIX_CACHING = os.environ.get("QWEN4_PREFIX_CACHING", "0") == "1"  # skeleton default off; flip once the model's
+_PREFIX_CACHING = os.environ.get("QWEN4_PREFIX_CACHING", "1") == "1"  # skeleton default off; flip once the model's
 # prefill resumes from a state block (see "prefix caching" in doc/SERVING.md)
 _MAX_CONTEXT = 1048576
 _TP = 4  # QB2 mesh (1, 4)
