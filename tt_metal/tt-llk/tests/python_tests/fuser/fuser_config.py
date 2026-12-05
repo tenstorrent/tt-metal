@@ -171,6 +171,10 @@ class FuserConfig(TestConfig):
             "_kernel_sources",
             # Host-side determinism-check opt-out; does not affect the compiled kernel.
             "expected_nondeterministic",
+            # Set by the first launch (counters.h launch_word); excluded by TestConfig too. Left in, it would
+            # change the hash of every later run type of the same config, so the consumer would miss the ELF.
+            "counted_zones",
+            "launch_token",
         ]
 
         temp_str = [
