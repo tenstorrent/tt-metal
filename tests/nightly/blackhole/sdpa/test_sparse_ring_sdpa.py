@@ -524,7 +524,7 @@ class Case:
         )
         sparse = ttnn.to_torch(out, mesh_composer=self.composer).float()
         # The references see one K / V head per query head.
-        k, v = (x.repeat_interleave(self.group, dim=1) for x in (k, v))
+        k, v, pooled_k, pooled_v = (x.repeat_interleave(self.group, dim=1) for x in (k, v, pooled_k, pooled_v))
         dense = None
         if want_dense:
             tt_dense = call_sdpa(
