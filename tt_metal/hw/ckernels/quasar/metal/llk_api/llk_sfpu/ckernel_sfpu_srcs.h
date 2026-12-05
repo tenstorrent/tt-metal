@@ -27,6 +27,7 @@ static_assert(sfpi::SFP_SRCSREG_STRIDE == ckernel::math::SFP_ROWS, "one sfpi ind
  * @brief Slot offsets (SFPI steps) and formats of one SrcS slice.
  *
  * @note Slot order must match the SrcS slice convention in llk_sfpu_srcs_api.h: in0 slice 0, in1 slice 1, out slice 2.
+ *       A third input shares the out slice (input(2) == out); calculate_operands loads every input before the store.
  */
 template <sfpi::DataLayout LAYOUT>
 struct SrcsLayout {
@@ -67,13 +68,13 @@ struct SrcsLayout {
  *        hw_clears_valids.
  *
  * @tparam Op: The op type deriving from this base.
- * @tparam L1_INPUTS: Number of inputs unpacked from L1, values = <1/2>
+ * @tparam L1_INPUTS: Number of inputs unpacked from L1, values = <1/2/3>
  * @note The functions are defined in llk_sfpu_srcs_api.h; include it to use them. Call init() once, then unpack()
  *       and pack() to set the L1 buffers and run() for the tiles in them.
  */
 template <typename Op, int L1_INPUTS>
 struct SfpuSrcsOpBase {
-    static_assert(L1_INPUTS == 1 || L1_INPUTS == 2, "SrcS has no pipeline for an SFPU op with this many L1 inputs");
+    static_assert(L1_INPUTS >= 1 && L1_INPUTS <= 3, "SrcS has no pipeline for an SFPU op with this many L1 inputs");
 };
 
 /** @brief What every SrcS pipeline shares. */
@@ -121,6 +122,29 @@ struct SfpuSrcsOpBase<Op, 2> : SfpuSrcsOpCommon<Op> {
 
     static void unpack(
         const std::uint32_t l1_in0_addr_16B, const std::uint32_t l1_in1_addr_16B, const DataFormat l1_format);
+
+    static void run(const std::uint32_t num_tiles = 1);
+};
+
+// All inputs share the L1 format. Example only, not for production: ~2x slower than Dest, see run().
+// Use Dest for ternary ops.
+template <typename Op>
+struct SfpuSrcsOpBase<Op, 3> : SfpuSrcsOpCommon<Op> {
+    static void init();
+
+    static void init(
+        const std::uint32_t l1_in0_addr_16B,
+        const std::uint32_t l1_in1_addr_16B,
+        const std::uint32_t l1_in2_addr_16B,
+        const DataFormat l1_in_format,
+        const std::uint32_t l1_out_addr_16B,
+        const DataFormat l1_out_format);
+
+    static void unpack(
+        const std::uint32_t l1_in0_addr_16B,
+        const std::uint32_t l1_in1_addr_16B,
+        const std::uint32_t l1_in2_addr_16B,
+        const DataFormat l1_format);
 
     static void run(const std::uint32_t num_tiles = 1);
 };
