@@ -172,6 +172,9 @@ struct TensorBindingHandle {
     // num_runtime_field_crta_words are unused).
     bool is_per_node = false;
     uint32_t addr_rta_offset = 0;  // byte offset of this binding's base-address slot within each node's RTA buffer
+    // Byte offset of the node's bank index for the bound tensor within each node's RTA buffer.
+    // Set only for an L1 binding of a kernel compiled in LLK debug mode.
+    std::optional<uint32_t> bank_index_rta_offset;
 };
 
 // Metal 2.0: per-kernel resolved scratchpad binding.

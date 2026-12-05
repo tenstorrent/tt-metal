@@ -11,6 +11,9 @@
 
 namespace tensor_accessor {
 
+// The bank index read_bank_index returns when the kernel has no bank index for a binding.
+inline constexpr uint32_t kNoBankIndex = 0xFFFFFFFFu;
+
 // TensorBindingToken:
 //
 // == What is it? ==
@@ -197,5 +200,20 @@ struct NullTensorBindingToken {
     NullTensorBindingToken& operator=(const NullTensorBindingToken&) = delete;
     NullTensorBindingToken& operator=(NullTensorBindingToken&&) = delete;
 };
+
+namespace detail {
+
+// Returns this node's bank index for the tensor bound to `token`, or kNoBankIndex when the kernel has none.
+// A kernel compiled in LLK debug mode has a bank index for each of its L1 tensor bindings.
+template <uint32_t Cta, uint32_t Addr>
+uint32_t read_bank_index(const TensorBindingToken<Cta, Addr>& /*token*/) {
+    return kNoBankIndex;
+}
+template <uint32_t Cta, uint32_t Addr>
+uint32_t read_bank_index(const PerNodeTensorBindingToken<Cta, Addr>& /*token*/) {
+    return kNoBankIndex;
+}
+
+}  // namespace detail
 
 }  // namespace tensor_accessor
