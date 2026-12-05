@@ -23,11 +23,14 @@ from helpers.sfpu_dispatch_constants import (
 )
 
 # Ops whose kernel reads APPROX: test_eltwise_unary_sfpu_quasar.py _APPROX_MATHOPS, plus Mish, I1, Polygamma and Rdiv,
-# which branch on APPROXIMATION_MODE (Mish directly, the others through the reciprocal); the rest run exact.
+# which branch on APPROXIMATION_MODE (Mish directly, the others through the reciprocal), GeluTanh (APPROX picks
+# calculate_gelu_tanh_fast) and GeluDerivative (calculate_gelu_derivative_polynomial); the rest run exact.
 _APPROX_MATHOPS = (
     MathOperation.Erf,
     MathOperation.Exp,
     MathOperation.Gelu,
+    MathOperation.GeluDerivative,
+    MathOperation.GeluTanh,
     MathOperation.I1,
     MathOperation.Log,
     MathOperation.LogWithBase,

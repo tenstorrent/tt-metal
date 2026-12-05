@@ -73,3 +73,39 @@ def test_only_listed_approximate_variants_are_dropped(monkeypatch):
         f"approx=True variants dropped for ops not in DROPPED_DUPLICATES: {unexpected}. "
         "Add the op to _APPROX_MATHOPS if its kernel reads APPROXIMATION_MODE."
     )
+
+
+def _use_quasar_parser(monkeypatch):
+    parser = importlib.import_module("fuser.quasar.parser")
+    monkeypatch.setattr(sweep, "_get_parser", lambda: parser)
+    monkeypatch.setattr(sweep, "get_chip_architecture", lambda: ChipArchitecture.QUASAR)
+    return parser
+
+
+def _sfpu_nodes(config):
+    for stage in config.get("operations", []):
+        for section in ("math", "pack"):
+            for node in stage.get(section, []):
+                if node.get("type") in ("UnarySfpu", "BinarySfpu", "TernarySfpu"):
+                    yield node
+
+
+def test_an_approximate_case_builds_the_approximate_kernel(monkeypatch):
+    """A fixed approximation_mode: true is never swept or dropped, so an unlisted op would build the exact kernel."""
+    parser = _use_quasar_parser(monkeypatch)
+    exact = defaultdict(set)
+    for path in QUASAR_YAMLS:
+        definition = yaml.load(path.read_text(), Loader=yaml.SafeLoader)
+        for _, config in sweep.expand_fuser_configs(f"quasar/{path.stem}", definition):
+            for node in _sfpu_nodes(config):
+                if (
+                    node.get("approximation_mode") is True
+                    and node["operation"] not in DROPPED_DUPLICATES
+                    and not parser.sfpu_reads_approximation_mode(node)
+                ):
+                    exact[node["operation"]].add(path.name)
+    unexpected = {op: sorted(files) for op, files in exact.items()}
+    assert not unexpected, (
+        f"approx=True cases build the exact kernel for ops not in DROPPED_DUPLICATES: {unexpected}. "
+        "Add the op to _APPROX_MATHOPS if its kernel reads APPROXIMATION_MODE."
+    )
