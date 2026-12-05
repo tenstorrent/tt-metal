@@ -160,9 +160,9 @@ Every stage fills or reads one model, `ManifestFacts` ([docs/MODEL.md](docs/MODE
 | `fabric_manifest.{hpp,cpp}` | `write_fabric_manifest`, and the writer and reader: `make_manifest_json`, `parse_manifest_json` |
 | `fabric_manifest_serialize.hpp` | The walker that writes and reads most blocks |
 | `fabric_manifest_validate.{hpp,cpp}` | `validate_manifest`: the rules the manifest keeps |
-| `fabric_manifest_names.hpp`, `fabric_manifest_paths.{hpp,cpp}` | Keys and paths: `M0`, `C7`, `E0`, `M0/C7/E0` |
+| `fabric_manifest_names.hpp`, `fabric_manifest_paths.{hpp,cpp}` | Keys and paths: `M0`, `C7`, `E0`, `M0/C7/E0`, and the parts of a region's path, such as `channels/senders/vc0/ch1` |
 | `fabric_manifest_type_registry.hpp` | The types the manifest may name, and the name each goes by |
-| `fabric_manifest_regions.hpp` | Walks every L1 region and stream register the manifest names, with its JSON path |
+| `fabric_manifest_regions.hpp` | Walks every L1 region and stream register the manifest names, typed, with its JSON path |
 
 ### The docs
 
