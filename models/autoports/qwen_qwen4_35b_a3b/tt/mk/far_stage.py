@@ -13,6 +13,7 @@ harness (its own program, no builder) is tt/mk/fabric_ar.py.
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass, field
 
 import torch
@@ -256,7 +257,8 @@ class FabricAllReduceStage(Stage):
                       ADDR_SEM=self.addr_sem if self.producers is None else self.addr_sem_p,
                       PUB=int(self.first or self.producers is not None), PB=gm.pb,
                       RESB=gm.resb if gm.f32 else gm.qp * TB, F32=int(gm.f32),
-                      HW_A=self.cb_own, HW_B=self.cb_l[0], HW_OUT=self.cb_red, SLICE_T=self.out.slice_t)  # fmt: skip
+                      HW_A=self.cb_own, HW_B=self.cb_l[0], HW_OUT=self.cb_red, SLICE_T=self.out.slice_t,
+                      SLICE_IDX=int(os.environ.get("QMK_AR_SLICE_IDX", "0") == "1"))  # fmt: skip
         if self.sched == 1 and self.topology(b) != "torus":
             raise ValueError("the rs schedule needs the torus fabric")
 

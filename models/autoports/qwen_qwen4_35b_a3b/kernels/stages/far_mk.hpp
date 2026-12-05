@@ -345,8 +345,29 @@ FORCE_INLINE void far_recv_impl() {
     // segment s of the result (at src) -> every data consumer. Segments go out as they become available: the own
     // reduced segment first, then each peer's as its round-2 packets land
     auto deliver = [&](uint32_t s, uint32_t src) {
-        size_t e = c0;
-        for (uint32_t k = 0; k < n_cons; k++, e += 6) {
+        uint32_t k_lo = 0;
+        if constexpr (C::SLICE_T > 0 && C::SLICE_IDX) {
+            // ArOut.slice_t consumers are entries 0 .. NSL - 1 in tile order: only the ones whose tiles intersect this
+            // lane's segment tiles [t0, t0 + QT) (B 16 in the layer: 32 glue cores x 4 segments of a full entry scan
+            // took ~5.3 us per segment)
+            constexpr uint32_t NSL = C::G * C::S / C::SLICE_T;
+            const uint32_t t0 = s * C::S + h * C::QT;
+            const uint32_t k1 = (t0 + C::QT + C::SLICE_T - 1) / C::SLICE_T;
+            for (uint32_t k = t0 / C::SLICE_T; k < k1 && k < NSL; k++) {
+                const size_t e = c0 + 6 * k;
+                const uint32_t dst = get_arg_val<uint32_t>(e + 5);
+                const uint32_t k0t = k * C::SLICE_T;
+                const uint32_t lo = t0 > k0t ? t0 : k0t;
+                const uint32_t hi = t0 + C::QT < k0t + C::SLICE_T ? t0 + C::QT : k0t + C::SLICE_T;
+                noc_async_write(
+                    src + (lo - t0) * C::V,
+                    get_noc_addr(get_arg_val<uint32_t>(e), get_arg_val<uint32_t>(e + 1), dst + lo * C::V),
+                    (hi - lo) * C::V);
+            }
+            k_lo = NSL;  // the remaining entries (ArOut.rects multicasts) take the general path
+        }
+        size_t e = c0 + 6 * k_lo;
+        for (uint32_t k = k_lo; k < n_cons; k++, e += 6) {
             const uint32_t nw = get_arg_val<uint32_t>(e + 4);
             const uint32_t n = nw & 0xFFFFu;
             const uint32_t dst = get_arg_val<uint32_t>(e + 5);
@@ -379,9 +400,12 @@ FORCE_INLINE void far_recv_impl() {
         deliver(0, red);
     } else {
         deliver(p, red);
+        qmk::mark(120);  // own segment issued
+        uint32_t mk = 121;
         for (uint32_t q = 0; q < NSRC; q++) {
             if (q != p) {
                 wait_ge(word(sync, AR2 + q), *word(sync, AR2 + q + CONSUMED) + NSIG);
+                qmk::mark(mk++);  // 121..123: peer segment k's round-2 packets in
                 *word(sync, AR2 + q + CONSUMED) += NSIG;
                 deliver(q, res + q * C::QP * C::PB);
             }
