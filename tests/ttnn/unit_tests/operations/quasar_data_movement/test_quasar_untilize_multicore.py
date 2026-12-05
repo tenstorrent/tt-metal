@@ -18,7 +18,11 @@ writer rule and the split of blocks over cores and writers can go wrong:
   - 1 and 2 blocks per core, which keep one writer, and 3 and 4, which take four;
   - a last core that receives 2 blocks while the others hold 3, so four writers serve a core below the rule;
   - float32 and int32, whose tiles are twice the size of bfloat16 tiles;
-  - input and output in L1 instead of DRAM.
+  - input and output in L1 instead of DRAM;
+  - four writers with sharded tensors: an output page split between two writers' blocks (width-sharded output),
+    an input ring borrowed from the shard (height-sharded input), a last shard narrower than the others
+    (uneven width-sharded input), and blocks that start in the middle of an output page (width-sharded input to
+    height-sharded output).
 
 Tensor heights follow the device grid, so every case gives each core the stated number of blocks on the
 2-cluster CI grid (TT_METAL_CORE_GRID_OVERRIDE_TODEPRECATE="3,2") and on a full grid alike. On the CI grid
@@ -121,3 +125,54 @@ def test_quasar_untilize_multicore_32bit(device, blocks_per_core, last_core_bloc
 )
 def test_quasar_untilize_multicore_l1(device, blocks_per_core, last_core_blocks, width_tiles):
     _run_untilize(device, blocks_per_core, last_core_blocks, width_tiles, ttnn.bfloat16, L1_INTERLEAVED)
+
+
+# Two cores of row 0, which every Quasar grid has, so the shard specs below hold on the CI grid and on a full one.
+_TWO_SHARD_CORES = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(1, 0))})
+
+
+def _sharded_l1(layout, shard_shape):
+    spec = ttnn.ShardSpec(_TWO_SHARD_CORES, shard_shape, ttnn.ShardOrientation.ROW_MAJOR)
+    return ttnn.MemoryConfig(layout, ttnn.BufferType.L1, spec)
+
+
+def _run_untilize_sharded(device, shape, input_memory_config, output_memory_config):
+    torch.manual_seed(0)
+    x = _random_input(shape, ttnn.bfloat16)
+    tt_in = ttnn.from_torch(x, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)
+    tt_in = ttnn.to_device(tt_in, device, memory_config=input_memory_config)
+
+    out = ttnn.untilize(tt_in, memory_config=output_memory_config, use_multicore=True)
+
+    assert out.layout == ttnn.ROW_MAJOR_LAYOUT
+    got = ttnn.to_torch(out)
+    assert tuple(got.shape) == shape
+    assert torch.equal(got.to(x.dtype), x)
+
+
+def test_quasar_untilize_four_writers_width_sharded_output(device):
+    # Every core holds 4 blocks of 8 tiles; each row it writes spans both output shards.
+    grid = device.compute_with_storage_grid_size()
+    shape = (1, 1, grid.x * grid.y * 4 * TILE, 8 * TILE)
+    output = _sharded_l1(ttnn.TensorMemoryLayout.WIDTH_SHARDED, (shape[2], shape[3] // 2))
+    _run_untilize_sharded(device, shape, L1_INTERLEAVED, output)
+
+
+def test_quasar_untilize_four_writers_height_sharded_input(device):
+    shape = (1, 1, 8 * TILE, 4 * TILE)
+    input_config = _sharded_l1(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, (4 * TILE, shape[3]))
+    _run_untilize_sharded(device, shape, input_config, L1_INTERLEAVED)
+
+
+def test_quasar_untilize_four_writers_uneven_width_sharded_input(device):
+    # Shards of 3 and 2 tiles: the second core's blocks are narrower and start 3 tiles into each row.
+    shape = (1, 1, 4 * TILE, 5 * TILE)
+    input_config = _sharded_l1(ttnn.TensorMemoryLayout.WIDTH_SHARDED, (shape[2], 3 * TILE))
+    _run_untilize_sharded(device, shape, input_config, L1_INTERLEAVED)
+
+
+def test_quasar_untilize_four_writers_width_to_height_sharded(device):
+    shape = (1, 1, 4 * TILE, 8 * TILE)
+    input_config = _sharded_l1(ttnn.TensorMemoryLayout.WIDTH_SHARDED, (shape[2], 4 * TILE))
+    output = _sharded_l1(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, (2 * TILE, shape[3]))
+    _run_untilize_sharded(device, shape, input_config, output)
