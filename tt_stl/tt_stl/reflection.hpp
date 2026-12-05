@@ -1684,7 +1684,7 @@ struct to_json_t<T> {
 template <typename T>
     requires std::is_integral_v<T> or std::is_floating_point_v<T> or std::is_enum_v<T>
 struct from_json_t<T> {
-    T operator()(const nlohmann::json& json_object) noexcept { return json_object.get<T>(); }
+    T operator()(const nlohmann::json& json_object) { return json_object.get<T>(); }
 };
 
 template <>
@@ -1706,7 +1706,7 @@ struct to_json_t<std::string> {
 
 template <>
 struct from_json_t<std::string> {
-    std::string operator()(const nlohmann::json& json_object) noexcept { return json_object.get<std::string>(); }
+    std::string operator()(const nlohmann::json& json_object) { return json_object.get<std::string>(); }
 };
 
 template <typename T>
@@ -1723,7 +1723,7 @@ struct to_json_t<T> {
 template <typename T>
     requires std::is_pointer_v<T>
 struct from_json_t<T> {
-    T operator()(const nlohmann::json& json_object) noexcept {
+    T operator()(const nlohmann::json& json_object) {
         if (json_object.is_null()) {
             return nullptr;
         }
@@ -1749,12 +1749,12 @@ struct to_json_t<std::array<T, N>> {
 
 template <typename T, std::size_t N>
 struct from_json_t<std::array<T, N>> {
-    std::array<T, N> operator()(const nlohmann::json& json_object) noexcept {
+    std::array<T, N> operator()(const nlohmann::json& json_object) {
         std::array<T, N> array{};
         [&array, &json_object]<size_t... Ns>(std::index_sequence<Ns...>) {
             (
                 [&array, &json_object] {
-                    const auto& element = json_object[Ns];
+                    const auto& element = json_object.at(Ns);
                     array[Ns] = from_json<T>(element);
                 }(),
                 ...);
@@ -1790,8 +1790,8 @@ variant_t variant_from_index(std::size_t index, const nlohmann::json& json_objec
 template <typename... Ts>
 struct from_json_t<std::variant<Ts...>> {
     std::variant<Ts...> operator()(const nlohmann::json& json_object) {
-        auto index = json_object["index"].get<std::size_t>();
-        return detail::variant_from_index<std::variant<Ts...>>(index, json_object["value"]);
+        auto index = json_object.at("index").get<std::size_t>();
+        return detail::variant_from_index<std::variant<Ts...>>(index, json_object.at("value"));
     }
 };
 
@@ -1823,7 +1823,7 @@ struct to_json_t<std::optional<T>> {
 
 template <typename T>
 struct from_json_t<std::optional<T>> {
-    std::optional<T> operator()(const nlohmann::json& json_object) noexcept {
+    std::optional<T> operator()(const nlohmann::json& json_object) {
         if (json_object.is_null()) {
             return std::nullopt;
         }
@@ -1844,7 +1844,7 @@ struct to_json_t<std::vector<T>> {
 
 template <typename T>
 struct from_json_t<std::vector<T>> {
-    std::vector<T> operator()(const nlohmann::json& json_object) noexcept {
+    std::vector<T> operator()(const nlohmann::json& json_object) {
         std::vector<T> vector;
         vector.reserve(json_object.size());
         for (const auto& element : json_object) {
@@ -1867,7 +1867,7 @@ struct to_json_t<std::set<T>> {
 
 template <typename T>
 struct from_json_t<std::set<T>> {
-    std::set<T> operator()(const nlohmann::json& json_object) noexcept {
+    std::set<T> operator()(const nlohmann::json& json_object) {
         std::set<T> set;
         for (const auto& element : json_object) {
             set.insert(from_json<T>(element));
@@ -1938,12 +1938,12 @@ struct to_json_t<std::tuple<Ts...>> {
 
 template <typename... Ts>
 struct from_json_t<std::tuple<Ts...>> {
-    std::tuple<Ts...> operator()(const nlohmann::json& json_object) noexcept {
+    std::tuple<Ts...> operator()(const nlohmann::json& json_object) {
         std::tuple<Ts...> tuple;
         [&tuple, &json_object]<std::size_t... Ns>(std::index_sequence<Ns...>) {
             (
                 [&tuple, &json_object] {
-                    const auto& element = json_object[Ns];
+                    const auto& element = json_object.at(Ns);
                     std::get<Ns>(tuple) = from_json<Ts>(element);
                 }(),
                 ...);
@@ -1995,14 +1995,21 @@ struct to_json_t<T> {
 template <typename T>
     requires ttsl::concepts::Reflectable<T>
 struct from_json_t<T> {
-    T operator()(const nlohmann::json& json_object) noexcept {
+    T operator()(const nlohmann::json& json_object) {
         T object;
         reflect::for_each(
             [&object, &json_object](auto I) {
                 const auto& attribute_name = reflect::member_name<I>(object);
-                const auto& attribute = reflect::get<I>(object);
-                reflect::get<I>(object) =
-                    from_json<std::decay_t<decltype(attribute)>>(json_object[std::string{attribute_name}]);
+                using attribute_t = std::decay_t<decltype(reflect::get<I>(object))>;
+                const std::string key{attribute_name};
+                // A missing optional attribute keeps its default, so JSON written before the field existed still
+                // loads. Any other missing key raises instead of reading through the const operator[].
+                if constexpr (ttsl::is_specialization_v<attribute_t, std::optional>) {
+                    if (!json_object.contains(key)) {
+                        return;
+                    }
+                }
+                reflect::get<I>(object) = from_json<attribute_t>(json_object.at(key));
             },
             object);
         return object;
