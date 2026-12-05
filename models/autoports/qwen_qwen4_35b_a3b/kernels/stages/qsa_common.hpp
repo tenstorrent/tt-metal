@@ -153,6 +153,12 @@ constexpr bool QSA_RED_ON = QSA_RED_MODE != 0;
 #ifndef QSA_BUCKET
 #define QSA_BUCKET 0
 #endif
+// unrolled round-1 pass (env QSA_UNROLL, default 0): the contributors test 8 keys per block against the round-1
+// digit (8 loads back to back, one compare of the masked maximum); blocks with a key at or above it go key by key.
+// Exact (same picks, same order)
+#ifndef QSA_UNROLL
+#define QSA_UNROLL 0
+#endif
 // contributor mailbox: per (user, round 0..3) 16 B {a, b, c, tag}
 constexpr uint32_t MB_BYTES = BMAX * 4 * 16;
 constexpr float NEG_BIG = -1.0e30f;

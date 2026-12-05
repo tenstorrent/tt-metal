@@ -1302,6 +1302,8 @@ QSA_HOT void bk_prefix(uint32_t* h, uint16_t* bo) {
 }
 #endif
 
+FORCE_INLINE uint32_t umax(uint32_t a, uint32_t b) { return a > b ? a : b; }
+
 QSA_HOT void nc_score(Ctx& x) {
     const Plan& p = *x.pl;
     const uint32_t lo = p.tr_lo(x.a.me), hi = p.tr_lo(x.a.me + 1);
@@ -1399,8 +1401,10 @@ QSA_HOT void nc_score(Ctx& x) {
             const bool fin = wait_msg(x, s.u, r - 1, b, krem) != 0;
             uint32_t nt = 0, nc = 0;
             const uint32_t n = r == 1 ? s.nkeys : s.ncand;
+            bool plain = r == 1;  // the round-1 pass over every key (else: candidates, or the bucket)
 #if QSA_BUCKET
             if (r == 1 && (s.done & 4)) {  // the digit's bucket only; the keys above it are seli[0, start)
+                plain = false;
                 const uint16_t* bo = bk_starts(h, i);
                 const uint32_t st = b == 1023 ? 0 : bo[b + 1], en = bo[b];
                 const uint32_t* kp = keys + s.koff;
@@ -1418,16 +1422,29 @@ QSA_HOT void nc_score(Ctx& x) {
                     }
                 }
                 s.nsel = st;
-            } else
+            }
 #endif
-                if (r ==
-                    1) {  // every key: a tight pass (most keys are below the digit; locals, no Seg / generic shifts)
+            if (plain) {  // every key: a tight pass (most keys are below the digit; locals, no Seg / generic shifts)
                 const uint32_t klo = b << 21, khi = (b + 1) << 21;  // digit = bits 30..21: compare the masked key
                 const uint32_t* kp = keys + s.koff;
                 uint16_t* sp = seli + s.koff;
                 uint16_t* cp = cand + s.koff;
                 uint32_t ns = s.nsel;
                 for (uint32_t j = 0; j < n; ++j) {
+#if QSA_UNROLL
+                    // at each aligned block of 8 keys: the 8 loads back to back (their L1 latency overlaps), one test
+                    // of the masked maximum; a block with a key at or above the digit goes key by key
+                    if ((j & 7) == 0 && j + 8 <= n) {
+                        const uint32_t* q = kp + j;
+                        const uint32_t a0 = q[0], a1 = q[1], a2 = q[2], a3 = q[3];
+                        const uint32_t a4 = q[4], a5 = q[5], a6 = q[6], a7 = q[7];
+                        const uint32_t m = umax(umax(umax(a0, a1), umax(a2, a3)), umax(umax(a4, a5), umax(a6, a7)));
+                        if ((m & 0x7FFFFFFFu) < klo && m >> 31 == 0) {  // (bit 31 set: tested key by key)
+                            j += 7;
+                            continue;
+                        }
+                    }
+#endif
                     const uint32_t kk = kp[j] & 0x7FFFFFFFu;
                     if (kk < klo) {
                         continue;

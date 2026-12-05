@@ -98,6 +98,8 @@ VGEARLY = int(os.environ.get("QSA_VGEARLY", "0"))
 # round 1 over the threshold digit's bucket only (qsa_dm.hpp QSA_BUCKET: the contributors counting-sort their keys by
 # round-1 digit while the owner gathers the round-1 histograms)
 BUCKET = int(os.environ.get("QSA_BUCKET", "0"))
+# round-1 key pass in blocks of 8 keys (qsa_dm.hpp QSA_UNROLL)
+UNROLL = int(os.environ.get("QSA_UNROLL", "0"))
 assert not (BUCKET and HLIST), "QSA_BUCKET with QSA_HLIST"
 SELORD = int(os.environ.get("QSA_SELORD", "1"))
 assert 1 <= KVR <= CHMAX, KVR
@@ -364,6 +366,7 @@ class QsaStage:
                 ("QSA_HLIST", str(HLIST)),
                 ("QSA_VGEARLY", str(VGEARLY)),
                 ("QSA_BUCKET", str(BUCKET)),
+                ("QSA_UNROLL", str(UNROLL)),
                 ("QSA_SELORD", str(SELORD)),
                 ("QSA_DIET2", str(DIET2)),
             ]
@@ -690,6 +693,7 @@ def _make_qsa_mk():
             lines.append(f"#define QSA_HLIST {HLIST}")
             lines.append(f"#define QSA_VGEARLY {VGEARLY}")
             lines.append(f"#define QSA_BUCKET {BUCKET}")
+            lines.append(f"#define QSA_UNROLL {UNROLL}")
             lines.append(f"#define QSA_SELORD {SELORD}")
             lines.append(f"#define QSA_DIET2 {DIET2}")
             lines += [f"#define QSA_CBOFF_{k} {v}" for k, v in CB_OFF.items()]
