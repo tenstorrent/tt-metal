@@ -69,13 +69,17 @@ consistent with AR slicing growing with B; not bisected.
 B=32 (b32_retime, snapshot e46aa28c46c, same flags; after the B=32 tie gate passed: tie32_grfix, 0 of 320 rows
 unlike row 0; 32 QSA cores, MIN_CORES 64 does not apply at B 32), traced, one run each:
 
-| B  | ctx   | ms/step | tok/s | util vs real-union floor (extrapolated) |
-|----|-------|---------|-------|------------------------------------------|
-| 32 | 4096  | 30.019  | 1066  | 0.33 (floor ~9.9 ms)                     |
-| 32 | 32000 | 35.944  | 890   | 0.28 (floor ~10.2 ms)                    |
+| B  | ctx   | ms/step | tok/s | real-union floor (ms) | util vs real-union floor |
+|----|-------|---------|-------|-----------------------|--------------------------|
+| 32 | 4096  | 30.019  | 1066  | 10.390                | 0.35                     |
+| 32 | 32000 | 35.944  | 890   | 10.677                | 0.30                     |
 
-The B=32 floor is extrapolated, not measured: the B 8 -> 16 real-union floors are linear in the expert union (0.088
-ms per expert), and B=32's union is 101.8. Throughput is +15% (4096) and +10% (32000) over B=16 for 2x the rows;
+Floor: tools/roofline.py --batch 32 --union 102.42 (at 32768 for the 32000 row, as above). The union is counted, not
+extrapolated: distinct experts in prefill_S4096's per-layer moe.topk_ids at the run's 32 rows (--distinct's seed-0
+positions), averaged over the 40 layers (min 68, max 126). The same count gives 44.95 at B 8 and 70.30 at B 16; the
+roofline then gives the 7.125 / 7.268 ms B=16 floors above. These are the golden prefill's routes for those tokens. The
+traced run's own top-k (QSA caches filled with random keys at 4096 / 32000) is not dumped, so it can differ per
+layer. Throughput is +15% (4096) and +10% (32000) over B=16 for 2x the rows;
 per layer 750 / 899 us. Per-part gaps at B=32 are not measured yet: --gaps with QMK_NO_POOL=1 (each layer program its
 own L1 scratch) runs out of L1 at B=32 (GR W_down shard, 147456 B per bank); requeued after swe100 with the pool on.
 
