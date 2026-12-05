@@ -143,7 +143,7 @@ Eval wall time, estimate before launch vs actual:
 | eval | estimate | actual |
 |---|---|---|
 | gpqa198, B=16 | 2.6 h (served_check total_tok_s 150; facts.md answer lengths) | 46.5 min (steady aggregate ~4x that rate, answers shorter) |
-| swe100, B=16 | ~2 h, range 1-8 h (below) | pending |
+| swe100, B=16 | without prefix caching ~2 h (1-8 h); with it (launched with it) ~1.2 h, range 0.7-3 h (below) | pending |
 swe100 estimate. Prefix caching is off (QWEN4_PREFIX_CACHING not validated), so every agent call re-prefills its whole
 conversation, serially on the device. Our two SWE trajectories: 11 and 15 calls, contexts 1.3K -> 5.7K / 10.4K, 45K /
 86K prompt tokens and 2.0K / 4.5K output tokens per task. Scaled to ~20 calls and ~0.25M prompt tokens per task (harder
@@ -152,6 +152,10 @@ cost) = 5000 s, plus ~2000 calls x 0.5 s fixed cost = 1000 s, plus ~0.5M output 
 steps) = 600 s: ~1.8 h. With facts.md's medians instead (45 calls, ~1M prompt tokens per task, ~97% of which a
 prefix cache would skip): ~100M tokens / 5000 = 5.6 h of prefill plus ~1.5 h of the rest, about 7-8 h, past the
 19800 s cap. Prefill bounds this eval: prefix caching is the lever, not decode speed.
+With prefix caching on (flipped before launch): only the new part of each call is prefilled (plus the hit's
+block-aligned overlap, < 1024 tokens), ~2-4M tokens at our trajectories' scale = ~10 min, but each call is now two
+prefill calls (vLLM ends the first at the last cacheable block): ~2000 calls x ~1 s fixed = ~35 min, plus decode
+~10 min and agent / container time overlapping: ~1.2 h; facts.md medians: ~3 h.
 
 ## 4. Accuracy on the served path vs fp32
 Generator path B=1 teacher-forced, scored against the v1 emulation bounds (doc/PRECISION.md "Generator-path accuracy"):
