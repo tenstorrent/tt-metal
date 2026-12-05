@@ -10,12 +10,14 @@ generated kernel source, so the JIT program hash differs per mask). Bits (doc/MK
   GDN  1 all SFPU math, 2 recurrence pass1 / pass2 math, 4 reader input scatter, 8 state DMA (read + write back),
        16 conv / gate math (gdn_pre conv, silu, g, beta; gdn_prep; gdn_norm gated norm)
   GR   1 x feed, 2 n feed, 4 norm partials exchange, 8 h feed (QMK_GR_ABL is an alias)
+  QSA  tt/mk/qsa_stage.py ABL_BITS (QSA_DBG_NOKC / NOGATHER / NOCOMPUTE flags count as bits 1 / 2 / 4)
 Served paths call `assert_off(where)`: an ablated program must never reach an eval."""
 
 import os
 import re
 
-_ALIASES = {"GR": ("QMK_GR_ABL",)}
+_ALIASES = {"GR": ("QMK_GR_ABL",)}  # older mask names
+_FLAGS = {"QSA": {1: "QSA_DBG_NOKC", 2: "QSA_DBG_NOGATHER", 4: "QSA_DBG_NOCOMPUTE"}}  # older 0 / 1 flags (qsa_stage)
 _shown = set()
 
 
@@ -30,6 +32,10 @@ def masks() -> dict:
         for n in names:
             if st not in out and int(os.environ.get(n, "0"), 0):
                 out[st] = int(os.environ[n], 0)
+    for st, bits in _FLAGS.items():
+        for bit, n in bits.items():
+            if os.environ.get(n) == "1":
+                out[st] = out.get(st, 0) | bit
     return out
 
 
