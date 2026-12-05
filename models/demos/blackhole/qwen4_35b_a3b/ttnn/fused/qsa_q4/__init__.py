@@ -22,14 +22,16 @@ qb.MAIN_TAIL["writer_norm"] = fp.kernel_source("qsa_q4", "main_tail_writer_norm.
 
 main_tail = qb.main_tail
 SELECTION_ROW = fp.kernel_source("qsa_q4", "selection_row.cpp")
+SELECTION_ROW_PIPE = fp.kernel_source("qsa_q4", "selection_row_pipe.cpp")
 SELECTION_GROUPS = (
     8  # row groups: 8 slices x 8 groups = 64 cores x 2 RISCs (reader + writer kernel, half of the slice each)
 )
 
 
-def selection_row(block_ids, sentinel_pad, block_offsets, row_keep_bits, row_fill, *, live=None):
+def selection_row(block_ids, sentinel_pad, block_offsets, row_keep_bits, row_fill, *, live=None, pipelined=False):
     """``qsa_block.selection_row`` with ``live = (lo, hi)``: rows outside are dead lanes (keep == 0) and are copied from ``row_fill``; the live rows use
-    the unrolled loop, and the rows are spread over up to 16 core groups (one live row per core) instead of 8."""
+    the unrolled loop, and the rows are spread over up to 16 core groups (one live row per core) instead of 8. ``pipelined``: selection_row_pipe.cpp (all of a
+    core's <= 4 rows read with one barrier, writes overlapped; same math, no synchronisation)."""
 
     ttnn = qb.ttnn
     shape = tuple(block_ids.shape)
@@ -60,6 +62,8 @@ def selection_row(block_ids, sentinel_pad, block_offsets, row_keep_bits, row_fil
     mesh = block_ids.device()
     out = fp.allocate((1, 1, rows, width), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, mesh)
     groups = min(rows, SELECTION_GROUPS)
+    if pipelined and rows > 4 * groups:
+        raise ValueError(f"pipelined selection_row handles at most 4 rows per core, got {rows} rows on {groups} groups")
     nx = mesh.compute_with_storage_grid_size().x
     cores_of = [ttnn.CoreCoord(n % nx, n // nx) for n in range(qb.SELECTION_SLICES * groups)]
     core_set = qb._core_rows(cores_of)
@@ -68,7 +72,7 @@ def selection_row(block_ids, sentinel_pad, block_offsets, row_keep_bits, row_fil
     addresses = [t.buffer_address() for t in tensors]
     kernels = [
         make(
-            SELECTION_ROW,
+            SELECTION_ROW_PIPE if pipelined else SELECTION_ROW,
             core_set,
             compile_args,
             [
@@ -82,21 +86,25 @@ def selection_row(block_ids, sentinel_pad, block_offsets, row_keep_bits, row_fil
         )
         for make, half in ((fp.reader_kernel, 0), (fp.writer_kernel, 1))
     ]
-    cbs = [fp.cb_descriptor(0, ttnn.uint32, 8192, 1, core_set)]
+    cbs = [fp.cb_descriptor(0, ttnn.uint32, 32768 if pipelined else 8192, 1, core_set)]
     return fp.run_program([*tensors[:-1], out], fp.program_descriptor(kernels, cbs=cbs))
 
 
 KV_ROW_WRITER = fp.kernel_source("qsa_q4", "kv_row_writer.cpp")
 RING_ROW_WRITER = fp.kernel_source("qsa_q4", "ring_row_writer.cpp")
 SEGMENT_ROWS = fp.kernel_source("qsa_q4", "segment_rows.cpp")
+SEGMENT_ROWS_MASKED = fp.kernel_source("qsa_q4", "segment_rows_masked.cpp")
 POST_ATTENTION_READER = fp.kernel_source("qsa_q4", "post_attention_reader.cpp")
 POST_ATTENTION_COMPUTE = fp.kernel_source("qsa_q4", "post_attention_compute.cpp")
+POST_SPLIT_READER = fp.kernel_source("qsa_q4", "post_attention_split_reader.cpp")
+POST_SPLIT_COMPUTE = fp.kernel_source("qsa_q4", "post_attention_split_compute.cpp")
 
 
-def post_attention(attention, qg_ws, *, memory_config=None, qg_first: int = 0):
+def post_attention(attention, qg_ws, *, memory_config=None, qg_first: int = 0, tiles: int = 8):
     """``qsa_block.post_attention`` with the batched-read / compute-tilize kernels (qsa_q4/kernels): sigmoid(gate) x attention for the 8 local heads ->
     [1, 1, rows, 2048] bf16 TILE. Same arguments, same bits; only the placement of the attention rows into tiles moved from the reader RISC to the
-    tilizer (the 32-lane form is read-latency / scalar-copy bound in main's kernel)."""
+    tilizer (the 32-lane form is read-latency / scalar-copy bound in main's kernel). ``tiles`` = output tiles per core: 8 = one core per head (default);
+    2 or 4 = 32 / 16 cores through the *_split kernels (same math, same CB protocol, T a compile-time argument)."""
 
     rows = fp.rows_of(qg_ws)
     qb._window(qg_ws, qg_first, qb.QG_WIDTH, "qg")
@@ -111,6 +119,8 @@ def post_attention(attention, qg_ws, *, memory_config=None, qg_first: int = 0):
     out = fp.allocate(
         (1, 1, rows, qb.OUT_WIDTH), qb.BF16, ttnn.TILE_LAYOUT, mesh, memory_config or ttnn.DRAM_MEMORY_CONFIG
     )
+    if tiles != qb.HEAD_TILES:
+        return _post_attention_split(attention, qg_ws, out, rows, qg_first, tiles)
     cores = qb._rect(0, 0, LOCAL_HEADS - 1, 0)
     head_cores = [ttnn.CoreCoord(h, 0) for h in range(LOCAL_HEADS)]
     cbs = [fp.cb_descriptor(cb, qb.BF16, qb.TILE_BF16, qb.HEAD_TILES, cores) for cb in (0, 1, 2, 3, 16)]
@@ -128,6 +138,40 @@ def post_attention(attention, qg_ws, *, memory_config=None, qg_first: int = 0):
         cores,
         [(out, 16)],
         [(c, [(qb.HEAD_TILES, h * qb.HEAD_TILES, 1, qb.HEAD_TILES)]) for h, c in enumerate(head_cores)],
+    )
+    return fp.run_program([attention, qg_ws, out], fp.program_descriptor([reader, compute, writer], cbs=cbs))
+
+
+def _post_attention_split(attention, qg_ws, out, rows, qg_first, tiles):
+    if tiles not in (2, 4):
+        raise ValueError("tiles per core must be 2, 4 or 8")
+    n = LOCAL_HEADS * qb.HEAD_TILES // tiles  # cores, 8 per core row
+    ttnn = qb.ttnn
+    core_list = [ttnn.CoreCoord(c % qb.LANE_COLUMNS, c // qb.LANE_COLUMNS) for c in range(n)]
+    cores = qb._rect(0, 0, qb.LANE_COLUMNS - 1, n // qb.LANE_COLUMNS - 1)
+    cbs = [fp.cb_descriptor(cb, qb.BF16, qb.TILE_BF16, qb.HEAD_TILES, cores) for cb in (0, 1, 2, 3, 16)]
+    reader = fp.reader_kernel(
+        POST_SPLIT_READER,
+        cores,
+        [*fp.accessor_args(attention), *fp.accessor_args(qg_ws), tiles],
+        [
+            (
+                core,
+                [
+                    attention.buffer_address(),
+                    qg_ws.buffer_address(),
+                    rows,
+                    c * tiles // qb.HEAD_TILES,
+                    qg_first,
+                    c * tiles % qb.HEAD_TILES,
+                ],
+            )
+            for c, core in enumerate(core_list)
+        ],
+    )
+    compute = fp.compute_kernel(POST_SPLIT_COMPUTE, cores, [tiles], [(core, []) for core in core_list], fp32_dest=True)
+    writer = qb._writer(
+        cores, [(out, 16)], [(core, [(tiles, c * tiles, 1, tiles)]) for c, core in enumerate(core_list)]
     )
     return fp.run_program([attention, qg_ws, out], fp.program_descriptor([reader, compute, writer], cbs=cbs))
 
@@ -184,9 +228,11 @@ def ring_write(projection, slot, ring, *, lanes, first_tile: int):
     return fp.run_program([projection, slot, ring], fp.program_descriptor([kernel], cbs=cbs))
 
 
-def segment_rows(scores, segments, width: int):
+def segment_rows(scores, segments, width: int, positions=None):
     """Row r of the result [1, 1, len(segments), width] = columns ``segments[r] * width`` .. ``+ width`` of row r of ``scores`` ([1, 1, >= rows, k * width]
     bf16 ROW_MAJOR): the wide indexer's own-user score segment of every row, one core and one 4 KB row copy per row (replaces ttnn.embedding).
+    ``positions`` (uint32 ROW_MAJOR [1, 1, 1, 32], the position P of every tile row): the length mask is applied too (columns >= (P + 1) >> 2 become the
+    most negative finite bf16: replaces ttnn.add(scores, neg_mask), see segment_rows_masked.cpp).
     """
 
     ttnn = qb.ttnn
@@ -205,17 +251,24 @@ def segment_rows(scores, segments, width: int):
     cores = qb._lane_cores(rows, 0)
     core_set = qb._core_rows(cores)
     acc = fp.accessor_args
+    masked = positions is not None
+    if masked and (width * 2) % 64:
+        raise ValueError("masked segment_rows needs width * 2 to be a multiple of 64")
     kernel = fp.reader_kernel(
-        SEGMENT_ROWS,
+        SEGMENT_ROWS_MASKED if masked else SEGMENT_ROWS,
         core_set,
-        [*acc(scores), *acc(out)],
+        [*acc(scores), *acc(out), *(acc(positions) if masked else [])],
         [
-            (core, [scores.buffer_address(), out.buffer_address(), r, int(seg) * width * 2, width * 2])
+            (
+                core,
+                [scores.buffer_address(), out.buffer_address(), r, int(seg) * width * 2, width * 2]
+                + ([positions.buffer_address()] if masked else []),
+            )
             for r, (core, seg) in enumerate(zip(cores, segments))
         ],
     )
-    cbs = [fp.cb_descriptor(0, qb.BF16, width * 2, 1, core_set)]
-    return fp.run_program([scores, out], fp.program_descriptor([kernel], cbs=cbs))
+    cbs = [fp.cb_descriptor(0, qb.BF16, width * 2 + (128 if masked else 0), 1, core_set)]
+    return fp.run_program([scores, *([positions] if masked else []), out], fp.program_descriptor([kernel], cbs=cbs))
 
 
 INDEX_TAIL = {
@@ -443,4 +496,146 @@ def index_tail4(
         compressed_cache,
         out,
     )
+    return fp.run_program(io, fp.program_descriptor(kernels, cbs=cbs, semaphores=semaphores))
+
+
+MAIN_TAIL_LIVE = {
+    "writer_norm": fp.kernel_source("qsa_q4", "main_tail_writer_norm_live.cpp"),
+    "writer_rope": fp.kernel_source("qsa_q4", "main_tail_writer_rope_live.cpp"),
+}
+
+
+def main_tail_live(
+    qg_ws,
+    k_ws,
+    v_ws,
+    q_norm,
+    k_norm,
+    cos,
+    sin,
+    query,
+    *,
+    live,
+    kv_stage,
+    eps: float = qb.EPS,
+    qg_first=0,
+    k_first=0,
+    v_first=0,
+):
+    """``qsa_block.main_tail`` (kv_stage form) into the PERSISTENT sparse-query buffer ``query`` [1, 32, rows, 512] bf16 ROW_MAJOR, which the caller zero-filled
+    once: only the live lanes ``live = (lo, hi)`` of the 8 query heads are written, and only their non-zero bytes (the zero V half, the 24 absent heads
+    and the dead lanes keep their zeros): the head's norm-core writer issues 192 instead of 512 NoC writes. Same cores, CBs, semaphores and
+    handoffs as ``main_tail`` (the two writer kernels are the *_live copies with two more runtime args). Returns ``query``.
+    """
+
+    ttnn = qb.ttnn
+    rows = fp.rows_of(qg_ws)
+    if fp.rows_of(k_ws) != rows or fp.rows_of(v_ws) != rows:
+        raise ValueError("main_tail takes qg, k and v as row tiles of the same rows")
+    qb._window(qg_ws, qg_first, qb.QG_WIDTH, "qg")
+    qb._window(k_ws, k_first, qb.HEAD_DIM, "k")
+    qb._window(v_ws, v_first, qb.HEAD_DIM, "v")
+    if tuple(query.shape) != (1, qb.SPARSE_HEADS, rows, qb.KV_WIDTH) or query.layout != ttnn.ROW_MAJOR_LAYOUT:
+        raise ValueError(f"query must be ROW_MAJOR [1, 32, {rows}, 512], got {tuple(query.shape)}")
+    for label, weight in (("q_norm", q_norm), ("k_norm", k_norm)):
+        qb._expect(weight, (1, 1, 1, qb.HEAD_DIM), qb.BF16, ttnn.TILE_LAYOUT, label)
+    for label, table in (("cos", cos), ("sin", sin)):
+        qb._expect(table, (1, 1, rows, qb.ROPE_DIM), qb.BF16, ttnn.TILE_LAYOUT, label)
+    lo, hi = live
+    mesh = qg_ws.device()
+    q_norm_cores = [ttnn.CoreCoord(h, 0) for h in range(LOCAL_HEADS)]
+    q_rope_cores = [ttnn.CoreCoord(h, 1) for h in range(LOCAL_HEADS)]
+    k_norm_core, k_rope_core = ttnn.CoreCoord(LOCAL_HEADS, 0), ttnn.CoreCoord(LOCAL_HEADS, 1)
+    staging_cores = kv_stage.cores
+    staging_rows = max(c.y for c in staging_cores) - 1
+    qb._require_grid(mesh, LOCAL_HEADS + 2, 2 + staging_rows, "main_tail lanes")
+    every = [*q_norm_cores, *q_rope_cores, k_norm_core, k_rope_core, *staging_cores]
+    coords = qb.noc_coords(mesh, every)
+    xy = lambda c: coords[(c.x, c.y)]
+    all_set = qb._rect(0, 0, LOCAL_HEADS + 1, 1 + staging_rows)
+    staging_xy = [len(staging_cores)] + [v for c in staging_cores for v in xy(c)]
+    cbs = [
+        fp.cb_descriptor(index, dtype, fp.TILE_BYTES[dtype], pages, all_set)
+        for index, dtype, pages in qb._MAIN_TAIL_CBS
+    ]
+    cbs += kv_stage.cb_descriptors(all_set)
+    cbs.append(
+        qb.ttnn.CBDescriptor(
+            total_size=qb.KV_TILES * qb.TILE_BF16,
+            core_ranges=all_set,
+            format_descriptors=[
+                qb.ttnn.CBFormatDescriptor(buffer_index=cb, data_format=qb.BF16, page_size=qb.TILE_BF16)
+                for cb in (qb.CB_STGC, qb.CB_STGW)
+            ],
+        )
+    )
+    cbs += [fp.cb_descriptor(cb, ttnn.uint32, qb.POS_PAGE, 1, all_set) for cb in (qb.CB_MT_POS_R, qb.CB_MT_POS_W)]
+    cbs += [fp.cb_descriptor(cb, ttnn.uint32, qb.POSC_BYTES, 1, all_set) for cb in (qb.CB_MT_POSCR, qb.CB_MT_POSCW)]
+    eps_bits = qb._bits(eps)
+    acc = fp.accessor_args
+    norm_set, rope_set = qb._rect(0, 0, LOCAL_HEADS, 0), qb._rect(0, 1, LOCAL_HEADS, 1)
+    q_norm_set, q_rope_set = qb._rect(0, 0, LOCAL_HEADS - 1, 0), qb._rect(0, 1, LOCAL_HEADS - 1, 1)
+    k_norm_set, k_rope_set = qb._rect(LOCAL_HEADS, 0, LOCAL_HEADS, 0), qb._rect(LOCAL_HEADS, 1, LOCAL_HEADS, 1)
+    staging_set = qb._core_rows(staging_cores)
+    kernels = [
+        fp.reader_kernel(
+            qb.MAIN_TAIL["reader_norm"],
+            q_norm_set,
+            [eps_bits, *acc(qg_ws), *acc(q_norm)],
+            [
+                (c, [qg_ws.buffer_address(), q_norm.buffer_address(), qg_first + 2 * qb.HEAD_TILES * h])
+                for h, c in enumerate(q_norm_cores)
+            ],
+        ),
+        fp.reader_kernel(
+            qb.MAIN_TAIL["reader_norm"],
+            k_norm_set,
+            [eps_bits, *acc(k_ws), *acc(k_norm)],
+            [(k_norm_core, [k_ws.buffer_address(), k_norm.buffer_address(), k_first])],
+        ),
+        fp.compute_kernel(
+            qb.MAIN_TAIL["compute_norm"], norm_set, [], [(c, []) for c in [*q_norm_cores, k_norm_core]], fp32_dest=True
+        ),
+        fp.writer_kernel(
+            MAIN_TAIL_LIVE["writer_norm"],
+            q_norm_set,
+            [0, *acc(query)],
+            [
+                (c, [query.buffer_address(), rows, h, *xy(q_rope_cores[h]), 0, lo, hi])
+                for h, c in enumerate(q_norm_cores)
+            ],
+        ),
+        fp.writer_kernel(
+            MAIN_TAIL_LIVE["writer_norm"],
+            k_norm_set,
+            [1, *acc(query)],
+            [(k_norm_core, [query.buffer_address(), rows, 0, *xy(k_rope_core), *staging_xy])],
+        ),
+        fp.reader_kernel(
+            qb.MAIN_TAIL["reader_rope"],
+            rope_set,
+            [*acc(cos), *acc(sin)],
+            [(c, [cos.buffer_address(), sin.buffer_address()]) for c in [*q_rope_cores, k_rope_core]],
+        ),
+        fp.compute_kernel(
+            qb.MAIN_TAIL["compute_rope"], rope_set, [], [(c, []) for c in [*q_rope_cores, k_rope_core]], fp32_dest=False
+        ),
+        fp.writer_kernel(
+            MAIN_TAIL_LIVE["writer_rope"],
+            q_rope_set,
+            [0, *acc(query)],
+            [(c, [query.buffer_address(), rows, h, 0, lo, hi]) for h, c in enumerate(q_rope_cores)],
+        ),
+        fp.writer_kernel(
+            MAIN_TAIL_LIVE["writer_rope"],
+            k_rope_set,
+            [1, *acc(query)],
+            [(k_rope_core, [query.buffer_address(), rows, 0, *staging_xy])],
+        ),
+    ]
+    kernels += kv_stage.kernels({"acc": acc, "staging_set": staging_set, "xy": xy, "rows": rows})
+    io = qb._io(
+        qg_ws, k_ws, v_ws, q_norm, k_norm, cos, sin, *kv_stage.io, query
+    )  # the query last: run_program returns it
+    semaphores = [fp.semaphore_descriptor(i, all_set) for i in range(3)]
     return fp.run_program(io, fp.program_descriptor(kernels, cbs=cbs, semaphores=semaphores))

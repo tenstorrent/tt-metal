@@ -29,7 +29,7 @@ import torch
 
 import ttnn
 from models.demos.blackhole.qwen4_35b_a3b import gdn_dims as D
-from models.demos.blackhole.qwen4_35b_a3b.ttnn import gdn_p3, moe_front_flag
+from models.demos.blackhole.qwen4_35b_a3b.ttnn import gdn_p3, moe_front_flag, qsa_flag
 from models.demos.blackhole.qwen4_35b_a3b.ttnn import qsa_stock as qs
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import experts_stock as es
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import gdn_step as gs
@@ -377,8 +377,9 @@ class QsaShard:
         self.chip, self.pair, self.head, self.row0 = chip, chip // 2, chip % 2, users * (chip // 2)
         self.shape = qs.QsaShape.from_dims(ws.dims, users=users, ctx=ctx, pad_to=pad)
         self.chain = qs.QsaChipStock(
-            mesh, ws, self.shape, self.row0, wdtype="bf8", sdpa_chunk=chunk, fused=True, mask_out=False, kv_mode=kv_mode
-        )
+            mesh, ws, self.shape, self.row0, wdtype="bf8", sdpa_chunk=chunk, fused=True, mask_out=False, kv_mode=kv_mode,
+            **qsa_flag.chain_options(),
+        )  # fmt: skip
         if unit is not None:
             # qsa_out (file layout [in, out] = the chain's) is consumed from the converter file.  qsa_qkvgi is NOT usable as is: its columns are
             # [q|gate|k|v|index_q|index_k] with q/gate head-major, the chain slices [index_q|index_k|q+gate per head|k|v]; the chain therefore
