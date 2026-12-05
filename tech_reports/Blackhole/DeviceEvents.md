@@ -67,7 +67,9 @@ the first until ARC takes it.
    be findable without it, the way waits find a halted core's record. For an example, see
    `l1_ecc_halt_event_handler()` in `l1_ecc_halt.cpp`.
 4. **Test**: check the record, the mailbox word and the event end to end, as `ArcPmmCoreTypeTest` does for Tensix,
-   Ethernet and DRAM cores.
+   Ethernet and DRAM cores. What to expect depends on two things, checked separately by `device_event_test_utils.hpp`:
+   whether ARC takes the record (its telemetry `FW_ACTIVE_CONFIG_0` bit 3, and coordinate translation on), and whether
+   the host reads events (KMD delivers this chip's firmware events).
 
 ## When an event does not arrive
 
@@ -78,8 +80,8 @@ the first until ARC takes it.
 | A chip without its own PCIe link | It gets no events. Every Blackhole chip tt-metal opens has one. |
 | Coordinate translation off on the core's NoC | ARC forwards no tile records, and the core skips its message. |
 | A BRISC halt while NCRISC writes on the same command buffer (both kernels on one NoC with `SHARED_DISJOINT_TRAFFIC`, NCRISC writing) | The message can be lost, and NCRISC's write misdirected. |
-| KMD older than 2.14.0 | No listener starts. |
-| ARC firmware without device events | The listener runs but receives nothing. |
+| KMD older than 2.14.0 | No listener starts. ARC still takes tile records (it clears the mailbox word and the magic), and drops them once its ring fills. |
+| ARC firmware without device events, or with them off in its firmware table | The listener runs but receives nothing. |
 
 For the L1 ECC halt, the host then falls back to polling: each host wait reads the halt records once it has been stalled
 for 10 s.
