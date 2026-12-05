@@ -220,6 +220,7 @@ tt::tt_metal::ProgramDescriptor build_combine_program_descriptor(
         common::get_linearized_index(mesh_coordinate, mesh_view),
         (uint32_t)topology,
         operation_attributes.locally_reduced,
+        operation_attributes.output_shard_dim,
     };
     TensorAccessorArgs(output_tensor.buffer()).append_to(writer_compile_time_args);
 

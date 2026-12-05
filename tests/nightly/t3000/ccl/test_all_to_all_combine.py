@@ -853,3 +853,59 @@ def test_all_to_all_combine_batch_1(
     torch_ref_output_tensor = output_contrib_tensor.reshape(-1, output_contrib_tensor.shape[-1])
 
     torch.allclose(torch_tt_output_tensor, torch_ref_output_tensor)
+
+
+@pytest.mark.parametrize(
+    "device_params, mesh_device",
+    [
+        (
+            {"dispatch_core_axis": ttnn.DispatchCoreAxis.COL, "fabric_config": ttnn.FabricConfig.FABRIC_1D},
+            (2, 4),
+        )
+    ],
+    indirect=True,
+)
+@pytest.mark.parametrize("local_reduce", [False, True])
+def test_all_to_all_combine_sequence_sharding(mesh_device, local_reduce):
+    mesh_shape = tuple(mesh_device.shape)
+    axis = 1
+    _, input_contrib, expert_mapping, metadata_tensor, expected, data_map = gen_tensors(
+        batch=2,
+        experts=64,
+        selected_experts_k=8,
+        hidden_size=128,
+        seq=8,
+        mesh_shape=mesh_shape,
+        replication_axis=axis,
+        devices=mesh_shape[0] * mesh_shape[1],
+        local_reduce=local_reduce,
+    )
+
+    tensor_kwargs = {
+        "device": mesh_device,
+        "layout": ttnn.ROW_MAJOR_LAYOUT,
+        "memory_config": ttnn.DRAM_MEMORY_CONFIG,
+    }
+    shard_mapper = ttnn.shard_tensor_to_mesh_mapper(mesh_device, dim=0)
+    tt_input_contrib = ttnn.from_torch(input_contrib, dtype=ttnn.bfloat16, mesh_mapper=shard_mapper, **tensor_kwargs)
+    tt_metadata = ttnn.from_torch(metadata_tensor, dtype=ttnn.uint16, mesh_mapper=shard_mapper, **tensor_kwargs)
+    tt_expert_mapping = ttnn.from_torch(
+        expert_mapping,
+        dtype=ttnn.uint16,
+        mesh_mapper=ttnn.replicate_tensor_to_mesh_mapper(mesh_device),
+        **tensor_kwargs,
+    )
+    tt_output = ttnn.all_to_all_combine(
+        tt_input_contrib,
+        tt_metadata,
+        tt_expert_mapping,
+        local_reduce=local_reduce,
+        cluster_axis=axis,
+        output_shard_dim=2,
+    )
+
+    # Join sequence shards within each row, then join the rows along batch.
+    mesh_composer = ttnn.create_mesh_composer(mesh_device, ttnn.MeshComposerConfig([1, 2]))
+    actual = ttnn.to_torch(tt_output, mesh_composer=mesh_composer)
+    assert actual.shape == expected.shape
+    check_results(actual, expected, data_map)
