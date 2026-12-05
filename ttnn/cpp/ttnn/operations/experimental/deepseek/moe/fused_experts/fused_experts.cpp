@@ -35,7 +35,8 @@ Tensor fused_experts(
     const std::optional<Tensor>& persistent_layer_table,
     const std::optional<tt::tt_metal::CoreCoord>& persistent_socket_core,
     const std::optional<std::vector<tt::tt_metal::distributed::MeshSocket>>& persistent_input_sockets,
-    const std::optional<std::vector<Tensor>>& persistent_partials) {
+    const std::optional<std::vector<Tensor>>& persistent_partials,
+    bool router_sigmoid) {
     return ttnn::prim::fused_experts(
         input_tensor,
         gate_up_weights,
@@ -63,7 +64,8 @@ Tensor fused_experts(
         persistent_layer_table,
         persistent_socket_core,
         persistent_input_sockets,
-        persistent_partials);
+        persistent_partials,
+        router_sigmoid);
 }
 
 }  // namespace ttnn::experimental::deepseek::moe

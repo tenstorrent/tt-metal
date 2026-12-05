@@ -37,7 +37,8 @@ inline void llk_math_custom_mm_init(
         (custom_mm_legal_in1_shape<transpose>(get_operand_tensor_shape(operandA_id))),
         "custom_mm: in1 must be a [32, 32] tile, or [32, 16] ([16, 32] with transpose)");
 
-    _llk_math_custom_mm_init_<transpose, layout>(operandB_face_r_dim, ct_dim, operandA_num_faces);
+    // Wormhole: the kernel's fidelity (high fidelity with ct_dim 1, see llk_math_custom_mm.h).
+    _llk_math_custom_mm_init_<transpose, layout, MATH_FIDELITY>(operandB_face_r_dim, ct_dim, operandA_num_faces);
 }
 
 // Shared by the CB-id execute below and the LLKOperand one (experimental/2_0/llk_math_custom_mm.h), which

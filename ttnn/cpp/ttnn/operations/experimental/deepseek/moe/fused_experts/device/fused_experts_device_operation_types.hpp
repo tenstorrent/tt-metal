@@ -112,6 +112,9 @@ struct operation_attributes_t {
     // matching the reference's normalize-then-scale tail.
     float routed_scaling_factor{};
     float routing_eps{};
+    // The in-op router's score function: sqrt(softplus(logit)) (DeepSeek V4) by default, sigmoid(logit) (DeepSeek V3 /
+    // GLM) when set. The ranking is score + router_bias either way.
+    bool router_sigmoid{false};
 
     // Split the per-block activation gather + broadcast across two hubs (the multicast rectangle's
     // two opposite corners), each multicasting half the I dim on its own NoC. This halves the

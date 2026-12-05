@@ -86,6 +86,9 @@ class GLM53DecoderLayer:
         else:
             a = row_norm(x, self.input_norm, self.eps, residual=pending)  # RM row, DRAM: qkv_decode's input
         r1 = row_all_reduce(ctx, self.attn.forward(a, step, reduce=False))
+        if self.is_moe and getattr(self.mlp, "single_op", False):
+            m = row_norm(x, self.post_norm, self.eps, residual=r1)  # ROW_MAJOR DRAM: the single MoE op's input
+            return x, row_all_reduce(ctx, self.mlp.decode_row(m))
         if self.is_moe:
             m = row_norm(x, self.post_norm, self.eps, residual=r1, layout=TL)  # TILE DRAM, the MoE's input
         else:  # the DRAM-sharded gate_up's activation spec, in place

@@ -55,6 +55,10 @@ FUSED_EXPERT_CHUNK = 32  # experts per gate/up interleave pass at build time (bo
 # the shared expert drops the MoE output to PCC ~0.992 vs the bf8 one (test_decoder_layer's MoE bound fails), so the
 # default keeps it a separate bf8 TP MLP added after the op.
 FUSED_SHARED = os.environ.get("GLM_FUSED_SHARED", "0") not in ("0", "", "false")
+# GLM_MOE_SINGLE_OP=1: the whole decode MoE in one fused_experts op (DeepSeek V4.1's layout): the router (sigmoid
+# scores, the correction bias), the top-k and its weights, the routed experts and the shared expert (as one more
+# expert at weight 1), from the ROW_MAJOR normed row to the ROW_MAJOR partial row. The all-reduce stays outside.
+MOE_SINGLE_OP = os.environ.get("GLM_MOE_SINGLE_OP", "1") not in ("0", "", "false")
 
 
 def _nd_dram(rows: int, cols: int, shard_width: int, banks: int) -> ttnn.MemoryConfig:
@@ -210,7 +214,23 @@ class GLM53MoE:
         self.fused = (
             FusedExperts(ctx, self.gate_up, self.down, self.E, self.inter, self.hidden) if FUSED_EXPERTS else None
         )
-        if self.fused is not None and FUSED_SHARED:
+        self.single_op = self.fused is not None and MOE_SINGLE_OP
+        if self.single_op:
+            # the op's router: the gate [D, E] bf16 ND-sharded in DRAM by 32-expert column (the op runs it at HiFi4 on
+            # Wormhole: LoFi logits pick other experts on near-ties), and the correction bias (~35) less its mean: the top-k
+            # order is unchanged, and the bf16 bias (the op's format) keeps ~1e-4 resolution near 0, not 0.25 at 35
+            E, D = self.E, self.hidden
+            try:
+                banks = ctx.device.dram_grid_size().x
+            except Exception:
+                banks = 12
+            gate = load("router_w_fe", lambda: src["mlp.gate.weight"].t().contiguous(), dtype=ttnn.bfloat16)
+            self.fe_gate = ttnn.to_memory_config(gate, _nd_dram(D, E, TILE, banks))
+            ttnn.deallocate(gate)
+            b = src["mlp.gate.e_score_correction_bias"].float()
+            shift = b.mean() + float(os.environ.get("GLM_FE_BIAS_SHIFT", "0"))
+            self.fe_bias = ctx.upload((b - shift).reshape(1, 1, 1, E), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT)
+        if self.fused is not None and (FUSED_SHARED or self.single_op):
             from models.experimental.glm53.tt.decode.mlp import _gate_up_tp
 
             pre = "mlp.shared_experts"
@@ -265,6 +285,30 @@ class GLM53MoE:
         """One decode step (x [1, 1, 32, D] bf16, row 0 real) through the fused experts op."""
         assert self.fused is not None, "the decode step runs on the fused experts op"
         return self._decode_fused(x)
+
+    def decode_row(self, x: ttnn.Tensor) -> ttnn.Tensor:
+        """The single-op decode MoE: the normed row x [1, 1, 1, D] ROW_MAJOR (DRAM) -> this chip's partial sum, the
+        same layout (the caller all-reduces it)."""
+        assert self.single_op, "decode_row runs the single-op MoE (GLM_MOE_SINGLE_OP)"
+        out = ttnn.experimental.deepseek.moe.fused_experts(
+            x,
+            gate_up_weights=self.fused.gate_up,
+            down_weights=self.fused.down,
+            num_experts=self.top_k,
+            intermediate_size=self.inter,
+            swiglu_limit=self.limit,
+            top_k=self.top_k,
+            routed_scaling_factor=self.scaling,
+            routing_eps=1e-20,
+            router_weight=self.fe_gate,
+            router_bias=self.fe_bias,
+            router_sigmoid=True,
+            shared_gate_up_weights=self.fused.shared_gate_up,
+            shared_down_weights=self.fused.shared_down,
+            shared_swiglu_limit=self.limit,
+            memory_config=DRAM,
+        )
+        return ttnn.reshape(out, (1, 1, 1, self.hidden))
 
     def decode_partial(self, x: ttnn.Tensor) -> ttnn.Tensor:
         """``decode_forward`` without the all-reduce: this chip's partial sum (the caller reduces it)."""

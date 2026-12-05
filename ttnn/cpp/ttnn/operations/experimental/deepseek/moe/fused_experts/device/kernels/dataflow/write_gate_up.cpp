@@ -704,7 +704,7 @@ void kernel_main() {
             if (core_index < FE_KSPLIT * num_producers && kpart > 0u) {
                 const uint32_t prod_x = get_arg_val<uint32_t>(kKArg);
                 const uint32_t prod_y = get_arg_val<uint32_t>(kKArg + 1);
-                CircularBuffer cb_mm(FE_CB_MM);
+                CircularBuffer cb_mm(FE_CB_KSEND);  // the helper's partial (cb_mm is the down phase's staging)
                 auto* free_sem = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(FE_SEM_KFREE));
                 for (uint32_t e = 0; e < num_active; ++e) {
                     cb_mm.wait_front(kKPartTiles);

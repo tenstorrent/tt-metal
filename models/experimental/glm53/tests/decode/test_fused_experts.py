@@ -18,6 +18,7 @@ import ttnn
 
 os.environ.setdefault("GLM_PP_FUSED_EXPERTS", "1")  # before the MoE modules are imported
 os.environ.setdefault("GLM_PP_FUSED_KEEP_SPARSE", "1")  # the sparse path is the reference
+os.environ.setdefault("GLM_MOE_SINGLE_OP", "0")  # decode_forward with the bf8 shared expert outside the op
 
 from models.experimental.glm53.tests.helpers import CHECKPOINT_SKIP, build_moe_layer, pcc
 from models.experimental.glm53.tt.prefill.moe import GLM53PrefillMoE

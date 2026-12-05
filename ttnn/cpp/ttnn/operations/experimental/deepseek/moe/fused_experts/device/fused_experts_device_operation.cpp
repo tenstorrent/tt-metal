@@ -745,6 +745,7 @@ tt::tt_metal::operation::Hash FusedExpertsDeviceOperation::compute_program_hash(
         attributes.top_k,
         attributes.routed_scaling_factor,
         attributes.routing_eps,
+        attributes.router_sigmoid,
         // Both of these are baked into the kernels as compile-time args (block size and the
         // two-hub split), so they have to key the program as well.
         attributes.experts_block_size,
@@ -868,7 +869,8 @@ FusedExpertsDeviceOperation::invoke(
     const std::optional<Tensor>& persistent_layer_table,
     const std::optional<tt::tt_metal::CoreCoord>& persistent_socket_core,
     const std::optional<std::vector<tt::tt_metal::distributed::MeshSocket>>& persistent_input_sockets,
-    const std::optional<std::vector<Tensor>>& persistent_partials) {
+    const std::optional<std::vector<Tensor>>& persistent_partials,
+    bool router_sigmoid) {
     operation_attributes_t attributes{
         .num_experts = num_experts,
         .intermediate_size = intermediate_size,
@@ -884,6 +886,7 @@ FusedExpertsDeviceOperation::invoke(
                                                            : top_k,
         .routed_scaling_factor = routed_scaling_factor,
         .routing_eps = routing_eps,
+        .router_sigmoid = router_sigmoid,
         .two_hub_gather = two_hub_gather,
         // A replicated input is L1 HEIGHT_SHARDED over the compute grid; the [1, B, H] result has no
         // meaningful shard spec of its own (the writer addresses it as one row of pages), so it
@@ -1108,7 +1111,8 @@ fused_experts(
     const std::optional<Tensor>& persistent_layer_table,
     const std::optional<tt::tt_metal::CoreCoord>& persistent_socket_core,
     const std::optional<std::vector<tt::tt_metal::distributed::MeshSocket>>& persistent_input_sockets,
-    const std::optional<std::vector<Tensor>>& persistent_partials) {
+    const std::optional<std::vector<Tensor>>& persistent_partials,
+    bool router_sigmoid) {
     using OperationType = ttnn::operations::experimental::deepseek::moe::fused_experts::FusedExpertsDeviceOperation;
     auto [operation_attributes, tensor_args] = OperationType::invoke(
         input_tensor,
@@ -1137,7 +1141,8 @@ fused_experts(
         persistent_layer_table,
         persistent_socket_core,
         persistent_input_sockets,
-        persistent_partials);
+        persistent_partials,
+        router_sigmoid);
     return ttnn::device_operation::launch<OperationType>(operation_attributes, tensor_args);
 }
 }  // namespace ttnn::prim

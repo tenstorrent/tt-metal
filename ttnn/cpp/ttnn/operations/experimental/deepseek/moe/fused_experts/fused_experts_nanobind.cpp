@@ -159,6 +159,8 @@ void bind_fused_experts(nb::module_& mod) {
                 part's sum core, of the op's chips' slots of the part (2H / num_links bytes each) then a
                 flag word per chip, zeroed. Every chip sends its partial row there; the requester's
                 ``persistent_moe_request`` sums them.
+            router_sigmoid: The in-op router's score function: sigmoid(logit) (DeepSeek V3 / GLM) when
+                set, else sqrt(softplus(logit)) (DeepSeek V4). The ranking is score + router_bias.
         )doc",
         &ttnn::experimental::deepseek::moe::fused_experts,
         nb::arg("input_tensor"),
@@ -188,7 +190,8 @@ void bind_fused_experts(nb::module_& mod) {
         nb::arg("persistent_layer_table") = std::nullopt,
         nb::arg("persistent_socket_core") = std::nullopt,
         nb::arg("persistent_input_sockets") = std::nullopt,
-        nb::arg("persistent_partials") = std::nullopt);
+        nb::arg("persistent_partials") = std::nullopt,
+        nb::arg("router_sigmoid") = false);
 
     ttnn::bind_function<"persistent_moe_request", "ttnn.experimental.deepseek.moe.">(
         mod,

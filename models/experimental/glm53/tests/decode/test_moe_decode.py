@@ -15,6 +15,8 @@ width-sharded all-reduce back to a residual row.
 
 from __future__ import annotations
 
+import os
+
 import torch
 from loguru import logger
 
@@ -74,6 +76,17 @@ def _row(ctx, v: torch.Tensor) -> ttnn.Tensor:
     return ctx.upload(x)
 
 
+def _rm_row(ctx, v: torch.Tensor) -> ttnn.Tensor:
+    return ctx.upload(v.reshape(1, 1, 1, -1), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT)
+
+
+def _step(ctx, moe, v: torch.Tensor) -> ttnn.Tensor:
+    """One decode MoE step on row v, all-reduced: the single op on a ROW_MAJOR row, else decode_forward."""
+    if moe.single_op:
+        return row_all_reduce(ctx, moe.decode_row(_rm_row(ctx, v)))
+    return moe.decode_forward(_row(ctx, v), None)
+
+
 def test_moe_decode_matches_hf(tp_stage) -> None:
     ctx, cfg, src, moe = _build(tp_stage)
     torch.manual_seed(0)
@@ -83,8 +96,9 @@ def test_moe_decode_matches_hf(tp_stage) -> None:
     with torch.no_grad():
         want = _hf_moe(src, round_shared=fused_shared)(xs[None])[0]  # what the device holds
         exact_shared = _hf_moe(src)(xs[None])[0] if fused_shared else want  # bf8-era reference, for the log
-    for i in range(STEPS):
-        y = moe.decode_forward(_row(ctx, xs[i]), None)
+    order = list(range(STEPS))[::-1] if os.environ.get("GLM_MOE_TEST_REVERSE") else range(STEPS)
+    for i in order:
+        y = _step(ctx, moe, xs[i])
         got = ctx.download(y).float().reshape(-1, cfg.hidden_size)[0]
         p = pcc(got, want[i])
         ratio = (got.norm() / want[i].norm()).item()
@@ -99,12 +113,18 @@ def test_moe_decode_matches_hf(tp_stage) -> None:
 def test_moe_decode_time(tp_stage) -> None:
     ctx, cfg, src, moe = _build(tp_stage)
     torch.manual_seed(0)
-    x = _row(ctx, (torch.randn(cfg.hidden_size) * src["post_attention_layernorm.weight"].float()))
-    partial = moe.decode_partial(x)
+    v = torch.randn(cfg.hidden_size) * src["post_attention_layernorm.weight"].float()
+    if moe.single_op:
+        x = _rm_row(ctx, v)
+        run = lambda: moe.decode_row(x)
+    else:
+        x = _row(ctx, v)
+        run = lambda: moe.decode_partial(x)
+    partial = run()
     t = {
-        "moe": traced_us(ctx.device, lambda: moe.decode_partial(x)),
+        "moe": traced_us(ctx.device, run),
         "all-reduce": traced_us(ctx.device, lambda: row_all_reduce(ctx, partial)),
-        "moe + all-reduce": traced_us(ctx.device, lambda: row_all_reduce(ctx, moe.decode_partial(x))),
+        "moe + all-reduce": traced_us(ctx.device, lambda: row_all_reduce(ctx, run())),
     }
     logger.info(
         f"TP{ctx.tp} ({tuple(tp_stage.shape)}) MoE decode: " + ", ".join(f"{k} {v:.1f} us" for k, v in t.items())

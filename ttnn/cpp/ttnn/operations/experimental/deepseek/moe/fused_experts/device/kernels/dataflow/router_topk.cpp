@@ -146,7 +146,14 @@ void kernel_main() {
         // values in column order, so local expert i's score is half-word i and its ranking n_tiles*32 + i.
         // A bf16 is the top half of the fp32 it widens to.
         cb_rout.wait_front(2u * n_tiles);
+#ifdef FE_ROUTER_FP32_OUT
+        // fp32 scores and rankings (FE_ROUTER_FP32_OUT): each value is its whole word.
+        CoreLocalMem<volatile uint32_t> vals(cb_rout.get_read_ptr());
+        auto as_f32 = [](uint32_t v) { return v; };
+#else
         CoreLocalMem<volatile uint16_t> vals(cb_rout.get_read_ptr());
+        auto as_f32 = [](uint32_t v) { return v << 16; };
+#endif
         const uint32_t slot_l1 = CircularBuffer(cb_routing_id).get_write_ptr() + cand_offset + slot * cand_slot_bytes;
         {
             DeviceZoneScopedN("FE_R_TOPK");
@@ -157,7 +164,7 @@ void kernel_main() {
             uint32_t best_idx[top_k];
             const uint32_t n_experts = n_tiles * 32u;
             for (uint32_t i = 0; i < n_experts; ++i) {
-                const uint32_t key = f32_order_key(static_cast<uint32_t>(vals[n_experts + i]) << 16);
+                const uint32_t key = f32_order_key(as_f32(static_cast<uint32_t>(vals[n_experts + i])));
                 if (i < top_k || key > best_key[top_k - 1u]) {
                     uint32_t p = 0;
                     while (p < i && p + 1u < top_k && best_key[p] >= key) {
@@ -176,7 +183,7 @@ void kernel_main() {
                 const uint32_t i = best_idx[j];
                 cand[3u * j] = best_key[j];
                 cand[3u * j + 1u] = (slot + (i >> 5) * col_stride) * 32u + (i & 31u);
-                cand[3u * j + 2u] = static_cast<uint32_t>(vals[i]) << 16;
+                cand[3u * j + 2u] = as_f32(static_cast<uint32_t>(vals[i]));
             }
         }
         cb_rout.pop_front(2u * n_tiles);
