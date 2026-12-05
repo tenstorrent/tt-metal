@@ -62,11 +62,15 @@ def _refill(table: ttnn.Tensor | None, new: ttnn.Tensor) -> ttnn.Tensor:
 
 # Ring SDPA (q_chunk, k_chunk) by (heads, rows) per device, swept on the 4x8 Blackhole Galaxy (5 heads,
 # 11x10 worker grid) over q in 64..256 and k in 128..512 at the serving sizes' rows per device.
-# 2304 rows (2048x2048) keeps the default (128, 256). Measured per call against the default:
-# 1632 rows (1360x2048) 1200 -> 1172 us, 1408 rows (2048x1152, 1152x2048) 948 -> 933 us.
+# 2304 and 2048 rows (2048x2048) keep the default (128, 256). Measured per call against the default:
+# 1632 rows (1360x2048) 1200 -> 1172 us, 1408 rows (2048x1152, 1152x2048) 948 -> 933 us, and for the
+# unconditional net's image-only sequence 1376 rows (1360x2048) 943 -> 932 us, 1152 rows (2048x1152,
+# 1152x2048) 869 -> 818 us.
 _RING_SDPA_CHUNKS = {
     (5, 1632): (96, 256),
     (5, 1408): (128, 384),
+    (5, 1376): (128, 384),
+    (5, 1152): (64, 128),
 }
 
 
