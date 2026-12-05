@@ -372,8 +372,14 @@ def run(args):
                             dm = max((stream.get(c)[:chk] - o_).abs().max().item() for c in range(1, 4))
                             fin = bool(torch.isfinite(o_).all())
                             if rv != 0 or iv or dm != 0 or not fin or t == args.steps + args.rows_steps - 1:
+                                rr = [r for r in range(1, o_.shape[0]) if not torch.equal(o_[r], o_[0])]
+                                cr = {c: [r for r in range(o_.shape[0]) if not torch.equal(stream.get(c)[r], o_[r])]
+                                      for c in range(1, 4)}  # fmt: skip
+                                cr = {c: v for c, v in cr.items() if v}
                                 print(f"{tag} t={t} (rows): max|row - row 0| {rv:.3g} top-8 sets differ {iv} chips "
-                                      f"differ {dm:.3g} finite {fin}", flush=True)  # fmt: skip
+                                      f"differ {dm:.3g} finite {fin}; rows unlike row 0 {rr} (0-15: "
+                                      f"{sum(r < 16 for r in rr)}, 16-31: {sum(r >= 16 for r in rr)}); rows unlike "
+                                      f"chip 0 per chip {cr}", flush=True)  # fmt: skip
                             if rv != 0 or iv:
                                 ok = rows_ok = False
                             if dm != 0 or not fin:
