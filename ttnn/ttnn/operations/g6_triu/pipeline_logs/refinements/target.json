@@ -1,0 +1,8 @@
+{
+  "dtype": [
+    "BFLOAT16"
+  ],
+  "layout": [
+    "TILE"
+  ]
+}
