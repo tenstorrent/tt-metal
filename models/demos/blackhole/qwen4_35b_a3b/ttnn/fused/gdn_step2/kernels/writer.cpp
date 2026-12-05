@@ -85,8 +85,9 @@ void kernel_main() {
     const uint32_t out_b_addr = get_arg_val<uint32_t>(arg++);
     const uint32_t sel_addr = get_arg_val<uint32_t>(arg++);
     const uint32_t items = get_arg_val<uint32_t>(arg++);
-    const uint32_t items_arg0 =
-        arg;  // the (lane, head) pairs start here; the item loops read them by index (never through the moving `arg`)
+    // the (lane, head) pairs start here; the item loops read them by index, never through the moving `arg` (audit 2,
+    // W1)
+    const uint32_t items_arg0 = arg;
     const auto state = TensorAccessor(state_args, state_addr);
     const auto out_a = TensorAccessor(out_a_args, out_a_addr);
     const auto out_b = TensorAccessor(out_b_args, out_b_addr);
