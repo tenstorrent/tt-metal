@@ -33,11 +33,14 @@ from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import program as fp  # noq
 ap = argparse.ArgumentParser()
 ap.add_argument("--variant", choices=("custom", "stock"), required=True)
 ap.add_argument("--label", required=True)
-ap.add_argument("--mode", choices=("pcc", "bench", "both", "tracepcc"), default="both")
+ap.add_argument("--mode", choices=("pcc", "bench", "both", "tracepcc", "prof"), default="both")
 ap.add_argument("--steps", type=int, default=10)
 ap.add_argument("--secs", type=float, default=15.0)
 ap.add_argument("--calls", type=int, default=20, help="calls per captured trace")
 ap.add_argument("--aux-mem", choices=("dram", "l1"), default="dram", help="ring slots + taps placement (custom)")
+ap.add_argument(
+    "--state-layout", choices=("interleaved", "sharded"), default="interleaved", help="state tensor layout (custom)"
+)
 ap.add_argument("--out-mem", choices=("dram", "l1"), default="l1", help="op output placement")
 ap.add_argument("--stock-fast", type=int, default=1, help="stock: fast_mode (and fp32_state when 1)")
 ap.add_argument(
@@ -133,7 +136,12 @@ class CustomShard:
             ttnn.bfloat16,
             ttnn.L1_MEMORY_CONFIG if os.environ.get("QWEN4_GDN_CONST_MEM") == "l1" else ttnn.DRAM_MEMORY_CONFIG,
         )
-        self.state = up(torch.zeros(D.USERS, D.HEADS, D.HEAD_DIM, D.HEAD_DIM), ttnn.float32)
+        self.head_major = args.state_layout == "sharded"
+        self.state = up(
+            torch.zeros(*((D.HEADS, D.USERS) if self.head_major else (D.USERS, D.HEADS)), D.HEAD_DIM, D.HEAD_DIM),
+            ttnn.float32,
+            gs.state_memory_config(D.USERS, mesh) if self.head_major else ttnn.DRAM_MEMORY_CONFIG,
+        )
         self.out = fp.allocate((1, 1, D.USERS, D.VALUE_WIDTH), ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh, MEM[args.out_mem])
         self.projected = up(
             torch.zeros(1, 1, D.USERS, H.PROJECTION_WIDTH), ttnn.bfloat16, ttnn.L1_MEMORY_CONFIG
@@ -161,6 +169,8 @@ class CustomShard:
         return down(self.out).reshape(D.USERS, D.VALUE_WIDTH)
 
     def read_state(self):
+        if self.head_major:
+            return down(self.state).reshape(D.HEADS, D.USERS, D.HEAD_DIM, D.HEAD_DIM).permute(1, 0, 2, 3).contiguous()
         return down(self.state).reshape(D.USERS, D.HEADS, D.HEAD_DIM, D.HEAD_DIM)
 
 
@@ -292,10 +302,15 @@ def trace_pcc():
         ttnn.end_trace_capture(mesh, tid, cq_id=0)
         traces.append(tid)
     ttnn.synchronize_device(mesh)
-    zeros_state = ttnn.from_torch(
-        torch.zeros(D.USERS, D.HEADS, D.HEAD_DIM, D.HEAD_DIM), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT
-    )
-    ttnn.copy_host_to_device_tensor(zeros_state, sh.state)
+    if sh.head_major:  # the sharded head-major state is zeroed by a device-side copy of a fresh zero tensor
+        fresh = up(torch.zeros(*sh.state.shape), ttnn.float32, gs.state_memory_config(D.USERS, mesh))
+        ttnn.copy(fresh, sh.state)
+        ttnn.synchronize_device(mesh)
+    else:
+        zeros_state = ttnn.from_torch(
+            torch.zeros(D.USERS, D.HEADS, D.HEAD_DIM, D.HEAD_DIM), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT
+        )
+        ttnn.copy_host_to_device_tensor(zeros_state, sh.state)
     for slot in sh.ring:
         ttnn.copy_host_to_device_tensor(host_tile(torch.zeros(1, 1, D.USERS, D.QKV_WIDTH)), slot)
     ok = True
@@ -318,6 +333,18 @@ def trace_pcc():
         ttnn.release_trace(mesh, tid)
     rec(ev="tracepcc_summary", passed=bool(ok), steps=args.steps)
     return ok
+
+
+def prof(sh):
+    """Eager calls with the device profiler (TT_METAL_DEVICE_PROFILER=1): per-core kernel start/end land in the profiler CSV."""
+    sh.call(0)
+    ttnn.synchronize_device(mesh)
+    ttnn.ReadDeviceProfiler(mesh)
+    for i in range(4):
+        sh.call(1)
+        ttnn.synchronize_device(mesh)
+        ttnn.ReadDeviceProfiler(mesh)
+    rec(ev="prof_done")
 
 
 def bench(sh):
@@ -362,6 +389,11 @@ try:
     if args.mode == "tracepcc":
         sys.exit(0 if trace_pcc() else 3)
     shard0, ok = pcc_run() if args.mode in ("pcc", "both") else (None, True)
+    if args.mode == "prof":
+        weights = H.make_layer(7)
+        shard0 = CustomShard(weights, 0)
+        shard0.load(H.shard_rows(weights, 0, H.step_inputs(11, 1)[0], stock=False))
+        prof(shard0)
     if args.mode in ("bench", "both") and not stop:
         if shard0 is None:
             weights = H.make_layer(7)

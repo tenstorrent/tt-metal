@@ -16,20 +16,46 @@
 #ifndef GDN_STATE_IN_WRITER
 #define GDN_STATE_IN_WRITER 0
 #endif
+// bytes per state transaction: 0 = one page (tile) per transaction (any layout), else the item's 16 tiles in chunks of
+// that size (the state tensor must keep each item's tiles contiguous, e.g. DRAM height-sharded by item)
+#ifndef GDN_STATE_WRITE_IN_READER
+#define GDN_STATE_WRITE_IN_READER 0
+#endif
+#ifndef GDN_STATE_CHUNK
+#define GDN_STATE_CHUNK 0
+#endif
+// 1: the state tensor is head-major [HEADS, rows, 128, 128] (item (lane, head) at tile (head * rows + lane) * 16)
+// instead of lane-major [rows, HEADS, 128, 128]
+#ifndef GDN_STATE_HEAD_MAJOR
+#define GDN_STATE_HEAD_MAJOR 0
+#endif
+// the last GDN_STATE_SPLIT_TILES tiles of every item's state are read by the reader RISC on NoC 1 into a
+// second CB (the DRAM read bandwidth of both NoCs adds up); this RISC reads the others into cb_state
+#ifndef GDN_STATE_SPLIT_TILES
+#define GDN_STATE_SPLIT_TILES 0
+#endif
 
 namespace {
 constexpr uint32_t cb_state = 7, cb_outs = 25, cb_outg = 26, cb_osend = 30, cb_om = 31;
 constexpr bool state_in_writer = GDN_STATE_IN_WRITER;
+constexpr uint32_t state_chunk = GDN_STATE_CHUNK;
+constexpr bool state_head_major = GDN_STATE_HEAD_MAJOR;
 #ifndef GDN_VALUE_HEADS
 #error "gdn_step writer needs -DGDN_VALUE_HEADS"
 #endif
 constexpr uint32_t value_heads = GDN_VALUE_HEADS, head_tiles = 4, head_state_tiles = 16;
+constexpr uint32_t state_read_tiles = head_state_tiles - GDN_STATE_SPLIT_TILES;
 #ifndef GDN_ABLATE
 #define GDN_ABLATE 0
 #endif
 constexpr bool skip_state_read = GDN_ABLATE & 4,
                skip_state_write = GDN_ABLATE & 16;  // perf ablation only, see reader.cpp
 constexpr uint32_t bf16_tile_bytes = 2048, fp32_tile_bytes = 4096, face_bytes = 512, half_row_bytes = 32;
+
+// the state item's index in the state tensor
+constexpr uint32_t item_page(uint32_t lane, uint32_t head, uint32_t rows) {
+    return state_head_major ? head * rows + lane : lane * value_heads + head;
+}
 }  // namespace
 
 void kernel_main() {
@@ -52,17 +78,30 @@ void kernel_main() {
             const uint32_t lane = get_arg_val<uint32_t>(arg + 2 * item);
             const uint32_t head = get_arg_val<uint32_t>(arg + 2 * item + 1);
             CircularBuffer cb(cb_state);
-            cb.reserve_back(head_state_tiles);
-            for (uint32_t t = 0; t < (skip_state_read ? 0 : head_state_tiles); ++t) {
-                noc.async_read(
-                    state,
-                    cb,
-                    state.get_aligned_page_size(),
-                    {.page_id = (lane * value_heads + head) * head_state_tiles + t},
-                    {.offset_bytes = t * fp32_tile_bytes});
+            cb.reserve_back(state_read_tiles);
+            if constexpr (state_chunk) {
+                for (uint32_t c = 0; c < (skip_state_read ? 0 : state_read_tiles * fp32_tile_bytes / state_chunk);
+                     ++c) {
+                    noc.async_read(
+                        state,
+                        cb,
+                        state_chunk,
+                        {.page_id =
+                             item_page(lane, head, rows) * head_state_tiles + c * (state_chunk / fp32_tile_bytes)},
+                        {.offset_bytes = c * state_chunk});
+                }
+            } else {
+                for (uint32_t t = 0; t < (skip_state_read ? 0 : state_read_tiles); ++t) {
+                    noc.async_read(
+                        state,
+                        cb,
+                        state.get_aligned_page_size(),
+                        {.page_id = item_page(lane, head, rows) * head_state_tiles + t},
+                        {.offset_bytes = t * fp32_tile_bytes});
+                }
             }
             noc.async_read_barrier();
-            cb.push_back(head_state_tiles);
+            cb.push_back(state_read_tiles);
             GDN_STAMP(20 + item);
         }
     }
@@ -98,17 +137,32 @@ void kernel_main() {
             om.push_back(head_tiles);
         }
 
-        CircularBuffer(cb_outs).wait_front(head_state_tiles);
-        for (uint32_t t = 0; t < (skip_state_write ? 0 : head_state_tiles); ++t) {
-            noc.async_write(
-                CircularBuffer(cb_outs),
-                state,
-                state.get_aligned_page_size(),
-                {.offset_bytes = t * fp32_tile_bytes},
-                {.page_id = (lane * value_heads + head) * head_state_tiles + t});
+        if constexpr (!GDN_STATE_WRITE_IN_READER) {
+            CircularBuffer(cb_outs).wait_front(head_state_tiles);
+            if constexpr (state_chunk) {
+                for (uint32_t c = 0; c < (skip_state_write ? 0 : head_state_tiles * fp32_tile_bytes / state_chunk);
+                     ++c) {
+                    noc.async_write(
+                        CircularBuffer(cb_outs),
+                        state,
+                        state_chunk,
+                        {.offset_bytes = c * state_chunk},
+                        {.page_id =
+                             item_page(lane, head, rows) * head_state_tiles + c * (state_chunk / fp32_tile_bytes)});
+                }
+            } else {
+                for (uint32_t t = 0; t < (skip_state_write ? 0 : head_state_tiles); ++t) {
+                    noc.async_write(
+                        CircularBuffer(cb_outs),
+                        state,
+                        state.get_aligned_page_size(),
+                        {.offset_bytes = t * fp32_tile_bytes},
+                        {.page_id = item_page(lane, head, rows) * head_state_tiles + t});
+                }
+            }
+            noc.async_write_barrier();
+            CircularBuffer(cb_outs).pop_front(head_state_tiles);
         }
-        noc.async_write_barrier();
-        CircularBuffer(cb_outs).pop_front(head_state_tiles);
         GDN_STAMP(40 + item);
     }
     // the gated outputs of all the core's lanes (one gated norm per core)
