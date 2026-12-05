@@ -497,3 +497,145 @@ def index_tail4(
         out,
     )
     return fp.run_program(io, fp.program_descriptor(kernels, cbs=cbs, semaphores=semaphores))
+
+
+MAIN_TAIL_LIVE = {
+    "writer_norm": fp.kernel_source("qsa_q4", "main_tail_writer_norm_live.cpp"),
+    "writer_rope": fp.kernel_source("qsa_q4", "main_tail_writer_rope_live.cpp"),
+}
+
+
+def main_tail_live(
+    qg_ws,
+    k_ws,
+    v_ws,
+    q_norm,
+    k_norm,
+    cos,
+    sin,
+    query,
+    *,
+    live,
+    kv_stage,
+    eps: float = qb.EPS,
+    qg_first=0,
+    k_first=0,
+    v_first=0,
+):
+    """``qsa_block.main_tail`` (kv_stage form) into the PERSISTENT sparse-query buffer ``query`` [1, 32, rows, 512] bf16 ROW_MAJOR, which the caller zero-filled
+    once: only the live lanes ``live = (lo, hi)`` of the 8 query heads are written, and only their non-zero bytes (the zero V half, the 24 absent heads
+    and the dead lanes keep their zeros): the head's norm-core writer issues 192 instead of 512 NoC writes. Same cores, CBs, semaphores and
+    handoffs as ``main_tail`` (the two writer kernels are the *_live copies with two more runtime args). Returns ``query``.
+    """
+
+    ttnn = qb.ttnn
+    rows = fp.rows_of(qg_ws)
+    if fp.rows_of(k_ws) != rows or fp.rows_of(v_ws) != rows:
+        raise ValueError("main_tail takes qg, k and v as row tiles of the same rows")
+    qb._window(qg_ws, qg_first, qb.QG_WIDTH, "qg")
+    qb._window(k_ws, k_first, qb.HEAD_DIM, "k")
+    qb._window(v_ws, v_first, qb.HEAD_DIM, "v")
+    if tuple(query.shape) != (1, qb.SPARSE_HEADS, rows, qb.KV_WIDTH) or query.layout != ttnn.ROW_MAJOR_LAYOUT:
+        raise ValueError(f"query must be ROW_MAJOR [1, 32, {rows}, 512], got {tuple(query.shape)}")
+    for label, weight in (("q_norm", q_norm), ("k_norm", k_norm)):
+        qb._expect(weight, (1, 1, 1, qb.HEAD_DIM), qb.BF16, ttnn.TILE_LAYOUT, label)
+    for label, table in (("cos", cos), ("sin", sin)):
+        qb._expect(table, (1, 1, rows, qb.ROPE_DIM), qb.BF16, ttnn.TILE_LAYOUT, label)
+    lo, hi = live
+    mesh = qg_ws.device()
+    q_norm_cores = [ttnn.CoreCoord(h, 0) for h in range(LOCAL_HEADS)]
+    q_rope_cores = [ttnn.CoreCoord(h, 1) for h in range(LOCAL_HEADS)]
+    k_norm_core, k_rope_core = ttnn.CoreCoord(LOCAL_HEADS, 0), ttnn.CoreCoord(LOCAL_HEADS, 1)
+    staging_cores = kv_stage.cores
+    staging_rows = max(c.y for c in staging_cores) - 1
+    qb._require_grid(mesh, LOCAL_HEADS + 2, 2 + staging_rows, "main_tail lanes")
+    every = [*q_norm_cores, *q_rope_cores, k_norm_core, k_rope_core, *staging_cores]
+    coords = qb.noc_coords(mesh, every)
+    xy = lambda c: coords[(c.x, c.y)]
+    all_set = qb._rect(0, 0, LOCAL_HEADS + 1, 1 + staging_rows)
+    staging_xy = [len(staging_cores)] + [v for c in staging_cores for v in xy(c)]
+    cbs = [
+        fp.cb_descriptor(index, dtype, fp.TILE_BYTES[dtype], pages, all_set)
+        for index, dtype, pages in qb._MAIN_TAIL_CBS
+    ]
+    cbs += kv_stage.cb_descriptors(all_set)
+    cbs.append(
+        qb.ttnn.CBDescriptor(
+            total_size=qb.KV_TILES * qb.TILE_BF16,
+            core_ranges=all_set,
+            format_descriptors=[
+                qb.ttnn.CBFormatDescriptor(buffer_index=cb, data_format=qb.BF16, page_size=qb.TILE_BF16)
+                for cb in (qb.CB_STGC, qb.CB_STGW)
+            ],
+        )
+    )
+    cbs += [fp.cb_descriptor(cb, ttnn.uint32, qb.POS_PAGE, 1, all_set) for cb in (qb.CB_MT_POS_R, qb.CB_MT_POS_W)]
+    cbs += [fp.cb_descriptor(cb, ttnn.uint32, qb.POSC_BYTES, 1, all_set) for cb in (qb.CB_MT_POSCR, qb.CB_MT_POSCW)]
+    eps_bits = qb._bits(eps)
+    acc = fp.accessor_args
+    norm_set, rope_set = qb._rect(0, 0, LOCAL_HEADS, 0), qb._rect(0, 1, LOCAL_HEADS, 1)
+    q_norm_set, q_rope_set = qb._rect(0, 0, LOCAL_HEADS - 1, 0), qb._rect(0, 1, LOCAL_HEADS - 1, 1)
+    k_norm_set, k_rope_set = qb._rect(LOCAL_HEADS, 0, LOCAL_HEADS, 0), qb._rect(LOCAL_HEADS, 1, LOCAL_HEADS, 1)
+    staging_set = qb._core_rows(staging_cores)
+    kernels = [
+        fp.reader_kernel(
+            qb.MAIN_TAIL["reader_norm"],
+            q_norm_set,
+            [eps_bits, *acc(qg_ws), *acc(q_norm)],
+            [
+                (c, [qg_ws.buffer_address(), q_norm.buffer_address(), qg_first + 2 * qb.HEAD_TILES * h])
+                for h, c in enumerate(q_norm_cores)
+            ],
+        ),
+        fp.reader_kernel(
+            qb.MAIN_TAIL["reader_norm"],
+            k_norm_set,
+            [eps_bits, *acc(k_ws), *acc(k_norm)],
+            [(k_norm_core, [k_ws.buffer_address(), k_norm.buffer_address(), k_first])],
+        ),
+        fp.compute_kernel(
+            qb.MAIN_TAIL["compute_norm"], norm_set, [], [(c, []) for c in [*q_norm_cores, k_norm_core]], fp32_dest=True
+        ),
+        fp.writer_kernel(
+            MAIN_TAIL_LIVE["writer_norm"],
+            q_norm_set,
+            [0, *acc(query)],
+            [
+                (c, [query.buffer_address(), rows, h, *xy(q_rope_cores[h]), 0, lo, hi])
+                for h, c in enumerate(q_norm_cores)
+            ],
+        ),
+        fp.writer_kernel(
+            MAIN_TAIL_LIVE["writer_norm"],
+            k_norm_set,
+            [1, *acc(query)],
+            [(k_norm_core, [query.buffer_address(), rows, 0, *xy(k_rope_core), *staging_xy])],
+        ),
+        fp.reader_kernel(
+            qb.MAIN_TAIL["reader_rope"],
+            rope_set,
+            [*acc(cos), *acc(sin)],
+            [(c, [cos.buffer_address(), sin.buffer_address()]) for c in [*q_rope_cores, k_rope_core]],
+        ),
+        fp.compute_kernel(
+            qb.MAIN_TAIL["compute_rope"], rope_set, [], [(c, []) for c in [*q_rope_cores, k_rope_core]], fp32_dest=False
+        ),
+        fp.writer_kernel(
+            MAIN_TAIL_LIVE["writer_rope"],
+            q_rope_set,
+            [0, *acc(query)],
+            [(c, [query.buffer_address(), rows, h, 0, lo, hi]) for h, c in enumerate(q_rope_cores)],
+        ),
+        fp.writer_kernel(
+            MAIN_TAIL_LIVE["writer_rope"],
+            k_rope_set,
+            [1, *acc(query)],
+            [(k_rope_core, [query.buffer_address(), rows, 0, *staging_xy])],
+        ),
+    ]
+    kernels += kv_stage.kernels({"acc": acc, "staging_set": staging_set, "xy": xy, "rows": rows})
+    io = qb._io(
+        qg_ws, k_ws, v_ws, q_norm, k_norm, cos, sin, *kv_stage.io, query
+    )  # the query last: run_program returns it
+    semaphores = [fp.semaphore_descriptor(i, all_set) for i in range(3)]
+    return fp.run_program(io, fp.program_descriptor(kernels, cbs=cbs, semaphores=semaphores))

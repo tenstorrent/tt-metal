@@ -281,6 +281,7 @@ class QsaChipStock:
         sel_pipe=False,
         post_tiles=8,
         seg_mask=False,
+        mt_live=False,
     ):
         self.dev, self.s, self.row0, self.chunk, self.idx_gather = dev, s, row0, sdpa_chunk, idx_gather
         # indexer program config (k_chunk, head_group_size): (64, 4) = 40.0 us vs 49-52 us for the default (bench_index sweep); None = default
@@ -308,6 +309,19 @@ class QsaChipStock:
             post_tiles  # output tiles per core of post_attention (8 = one core per head; 4 / 2 = split kernels)
         )
         self.sel_pipe = sel_pipe and fused  # selection_row_pipe.cpp (rows pipelined per core)
+        # main_tail into a PERSISTENT zero-initialised sparse query: only the live lanes' non-zero bytes are written (qsa_q4.main_tail_live)
+        self.mt_live = mt_live and fused and kv_mode == "row"
+        self.sq_buf = (
+            ttnn.from_torch(
+                torch.zeros(1, 32, TILE, 2 * s.head_dim).bfloat16(),
+                dtype=ttnn.bfloat16,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                device=dev,
+                memory_config=DRAM,
+            )
+            if self.mt_live
+            else None
+        )
         d = w.dims
         assert (d.query_heads, d.kv_heads) == (s.q_heads, s.kv_heads)
         self.topk_w = s.sel_width
@@ -443,7 +457,8 @@ class QsaChipStock:
             if x is not None:
                 if n in self.tap:
                     self.dbg[n] = ttnn.to_torch(x)
-                ttnn.deallocate(x)
+                if x is not self.sq_buf:  # the persistent sparse query lives as long as the chain
+                    ttnn.deallocate(x)
 
     def free_all(self):
         self._free(*list(self.t))
@@ -715,6 +730,25 @@ class QsaChipStock:
                     stage = qsa_q4.kv_row_stage(
                         T["y"], I["mt_row"], self.kv_flat, lanes=range(self.row0, self.row0 + s.users), v_first=f_v
                     )
+                    if self.mt_live:
+                        qsa_q4.main_tail_live(
+                            T["y"],
+                            T["y"],
+                            T["y"],
+                            self.g_q,
+                            self.g_k,
+                            I["cos"],
+                            I["sin"],
+                            self.sq_buf,
+                            live=(self.row0, self.row0 + s.users),
+                            kv_stage=stage,
+                            eps=self.eps,
+                            qg_first=f_qg,
+                            k_first=f_k,
+                            v_first=f_v,
+                        )
+                        T["sq"] = self.sq_buf  # generic_op's return value may be a new Python object on the same buffer
+                        return
                     T["sq"] = qsa_q4.main_tail(
                         T["y"],
                         T["y"],
