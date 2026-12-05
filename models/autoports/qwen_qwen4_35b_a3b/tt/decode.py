@@ -117,6 +117,8 @@ class DecodeStack:
         if self.arena is not None and verbose:
             print(f"[arena] {self.arena.size} B per core at {self.arena.address()}", flush=True)
             if os.environ.get("QMK_ARENA_MAP"):  # the largest programs' slices
+                print("[arena] kept out (> 4 KB, QMK_ARENA_INCLUDE=dtype:RxC to put in): " + ", ".join(
+                    f"{d}:{rc} x{sorted(n)}" for (d, rc), n in sorted(self.arena.small.items())), flush=True)  # fmt: skip
                 big = sorted(self.arena.progs.values(), key=lambda v: -(v[-1][0] + v[-1][1]))
                 seen = set()
                 for v in big:

@@ -181,6 +181,19 @@ class L1Arena:
         # only tensors this large (bytes per shard) go in: the big activation buffers; the smaller pooled ones (top-k
         # lists, flags, inboxes) stay signature-keyed, as some stages may count on what the same stage left there
         self.min_bytes = int(os.environ.get("QMK_ARENA_MIN", 16384))
+        # QMK_ARENA_INCLUDE="u32:1x1280,fp32:32x288": these shard shapes go in regardless of size (bisecting which
+        # pooled scratch must not share bytes with other programs); QMK_ARENA_MAP lists the candidates
+        inc = os.environ.get("QMK_ARENA_INCLUDE", "")
+        self.include = {tuple(x.split(":")) for x in inc.split(",") if x}
+        self.small: dict = {}  # (dtype, "RxC") -> ncores of pooled tensors > 4 KB kept out (QMK_ARENA_MAP)
+
+    def takes(self, shard_shape, dtype, nbytes: int, ncores: int) -> bool:
+        key = (dtype, "x".join(str(int(v)) for v in shard_shape))
+        if key in self.include or nbytes >= self.min_bytes:
+            return True
+        if nbytes > 4096:
+            self.small.setdefault(key, set()).add(ncores)
+        return False
 
     def _grid(self):
         g = self.mesh.compute_with_storage_grid_size()
@@ -327,7 +340,7 @@ def use_l1_pool(b: MkBuilder, pool: dict | None, extra=None):
         nbytes = {"bf16": 2, "bf8": 1}.get(dtype, 4)
         for v in shard_shape:
             nbytes *= int(v)
-        if arena is not None and nbytes >= arena.min_bytes and not b.state.get("arena_off"):
+        if arena is not None and not b.state.get("arena_off") and arena.takes(shard_shape, dtype, nbytes, len(cores)):
             t, end = arena.view(cursor[0], cores, shard_shape, dtype, tile_rows, layout)
             arena.progs.setdefault(id(b), []).append((cursor[0], end - cursor[0], len(cores), list(shard_shape), dtype))
             cursor[0] = end
