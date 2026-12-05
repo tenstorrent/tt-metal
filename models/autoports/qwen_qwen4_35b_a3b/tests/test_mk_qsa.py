@@ -177,7 +177,7 @@ def layer_cfg_runner(ttnn, mesh, st, t, w, args, B, num_blocks, max_blocks, max_
         cores = cores + extra[: 64 - len(cores)]
         if args.lcfg_layer:  # as build_qsa_layer: the free cores less 8 router cores, then idle cores up to max(B, 23)
             n = max(0, len(avail) - 8)
-            cores = avail[:n] + extra[: max(0, max(B, 23) - n)]
+            cores = avail[:n] + extra[: max(0, max(B, args.lcfg_n) - n)]
         print(f"   layer-cfg: QSA on {len(cores)} cores ({len(extra)} idle rectangle cores available)")
     gen = torch.Generator().manual_seed(77 + B)
     nd = st.ndev
@@ -454,6 +454,7 @@ def main():
         action="store_true",
         help="--layer-cfg --lcfg-rect-idle: build_qsa_layer's core list (free less 8, idle up to max(B, 23))",
     )
+    ap.add_argument("--lcfg-n", type=int, default=23, help="--lcfg-layer: QMK_QSA_MIN_CORES (cores up to max(B, N))")
     ap.add_argument("--x-split", type=int, default=1, help="--layer-cfg: x over the first N QSA cores (XL1 ncores)")
     ap.add_argument(
         "--kc-pages", type=int, default=None, help="builder: QsaMk CB_KC ring pages (default 32 at B=1, else 16)"
