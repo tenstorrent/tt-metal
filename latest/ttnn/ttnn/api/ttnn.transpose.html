@@ -377,27 +377,90 @@
 </h1>
 <span class="target" id="id1"></span><dl class="py function">
 <dt class="sig sig-object py" id="ttnn.transpose">
-<span class="sig-prename descclassname"><span class="pre">ttnn.</span></span><span class="sig-name descname"><span class="pre">transpose</span></span><span class="sig-paren">(</span><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">→</span> <span class="sig-return-typehint"><span class="pre">None</span></span></span><a class="headerlink" href="#ttnn.transpose" title="Permalink to this definition"></a>
+<span class="sig-prename descclassname"><span class="pre">ttnn.</span></span><span class="sig-name descname"><span class="pre">transpose</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">input_tensor</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">ttnn.Tensor</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">dim1</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">int</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">dim2</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">int</span></span></em>, <em class="sig-param"><span class="o"><span class="pre">*</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">memory_config</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">ttnn.MemoryConfig</span></span><span class="w"> </span><span class="o"><span class="pre">=</span></span><span class="w"> </span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">pad_value</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">float</span></span><span class="w"> </span><span class="o"><span class="pre">=</span></span><span class="w"> </span><span class="default_value"><span class="pre">0.0</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">→</span> <span class="sig-return-typehint"><span class="pre">ttnn.Tensor</span></span></span><a class="headerlink" href="#ttnn.transpose" title="Permalink to this definition"></a>
 </dt>
 <dd>
-<p>Returns a tensor that is transposed along dims dim1 and dim2</p>
-<p>Equivalent pytorch code:</p>
-<div class="highlight-python notranslate">
-<div class="highlight"><pre><span></span><span class="n">output_tensor</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">transpose</span><span class="p">(</span><span class="n">input_tensor</span><span class="p">,</span> <span class="mi">0</span><span class="p">,</span> <span class="mi">1</span><span class="p">)</span>
-</pre></div>
-</div>
-<p>:param * <code class="xref py py-attr docutils literal notranslate"><span class="pre">input_tensor</span></code>: Input Tensor.
-:param * <code class="xref py py-attr docutils literal notranslate"><span class="pre">dim1</span></code>: First dim of transpose.
-:param * <code class="xref py py-attr docutils literal notranslate"><span class="pre">dim2</span></code>: Second dim of transpose.
-:param * <code class="xref py py-attr docutils literal notranslate"><span class="pre">pad_value</span></code>: padding value for when tiles are broken in a transpose. Defaults to <cite>0.0</cite>.
-:type * <code class="xref py py-attr docutils literal notranslate"><span class="pre">pad_value</span></code>: float, optional</p>
-<p>:keyword * <code class="xref py py-attr docutils literal notranslate"><span class="pre">memory_config</span></code>: Memory Config of the output tensor</p>
+<p>Returns a tensor with dimensions <code class="docutils literal notranslate"><span class="pre">dim1</span></code> and <code class="docutils literal notranslate"><span class="pre">dim2</span></code> of the input tensor swapped.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span>
+</dt>
+<dd class="field-odd">
+<ul class="simple">
+<li><p><span class="tt-api-param-name"><strong>input_tensor</strong> (<em>ttnn.Tensor</em>)</span><span class="tt-api-param-desc">the input tensor.</span></p></li>
+<li><p><span class="tt-api-param-name"><strong>dim1</strong> (<em>int</em>)</span><span class="tt-api-param-desc">the first dimension to swap. Negative values count from the last dimension.</span></p></li>
+<li><p><span class="tt-api-param-name"><strong>dim2</strong> (<em>int</em>)</span><span class="tt-api-param-desc">the second dimension to swap. Negative values count from the last dimension.</span></p></li>
+</ul>
+</dd>
+<dt class="field-even">Keyword Arguments<span class="colon">:</span>
+</dt>
+<dd class="field-even">
+<ul class="simple">
+<li><p><span class="tt-api-param-name"><strong>memory_config</strong> (<em>ttnn.MemoryConfig</em><em>, </em><em>optional</em>)</span><span class="tt-api-param-desc">Memory configuration for the operation. Defaults to <cite>None</cite>: an interleaved input keeps its memory configuration, and an L1 sharded input gives an L1 output, sharded or interleaved depending on the input’s shard spec and on the dimensions swapped. A given <code class="docutils literal notranslate"><span class="pre">memory_config</span></code> sets the output’s memory configuration.</span></p></li>
+<li><p><span class="tt-api-param-name"><strong>pad_value</strong> (<em>float</em><em>, </em><em>optional</em>)</span><span class="tt-api-param-desc">value that fills the tile padding that the transpose exposes on a <code class="docutils literal notranslate"><span class="pre">BFLOAT16</span></code>, <code class="docutils literal notranslate"><span class="pre">FLOAT32</span></code> or <code class="docutils literal notranslate"><span class="pre">UINT32</span></code> TILE output when exactly one of <code class="docutils literal notranslate"><span class="pre">dim1</span></code> and <code class="docutils literal notranslate"><span class="pre">dim2</span></code> is among the last two dimensions. Must be <cite>0.0</cite> when <code class="docutils literal notranslate"><span class="pre">dim1</span></code> and <code class="docutils literal notranslate"><span class="pre">dim2</span></code> are both among the last two dimensions or both outside them. For an <code class="docutils literal notranslate"><span class="pre">INT32</span></code> TILE output it must be <cite>0.0</cite>. Defaults to <cite>0.0</cite>.</span></p></li>
+</ul>
+</dd>
+<dt class="field-odd">Returns<span class="colon">:</span>
+</dt>
+<dd class="field-odd">
+<p><span class="tt-api-param-name"><em>ttnn.Tensor</em></span><span class="tt-api-param-desc">the output tensor, with the same dtype and layout as the input.</span></p>
+</dd>
+</dl>
 <div class="admonition note">
 <p class="admonition-title">Note</p>
+<p>Supported dtypes and layouts:</p>
+<table class="docutils align-default">
+<thead>
+<tr class="row-odd">
+<th class="head"><p>Dtypes</p></th>
+<th class="head"><p>Layouts</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even">
+<td><p>BFLOAT16, FLOAT32, INT32, UINT32</p></td>
+<td><p>TILE, ROW_MAJOR</p></td>
+</tr>
+<tr class="row-odd">
+<td><p>UINT8</p></td>
+<td><p>ROW_MAJOR</p></td>
+</tr>
+<tr class="row-even">
+<td><p>BFLOAT8_B, BFLOAT4_B</p></td>
+<td><p>TILE</p></td>
+</tr>
+</tbody>
+</table>
+<p><code class="docutils literal notranslate"><span class="pre">BFLOAT8_B</span></code> and <code class="docutils literal notranslate"><span class="pre">BFLOAT4_B</span></code> are supported for interleaved tensors of rank 4 or less.</p>
+<p><code class="docutils literal notranslate"><span class="pre">BFLOAT16</span></code> input values must not be NaN or -0.0 when <code class="docutils literal notranslate"><span class="pre">dim1</span></code> or <code class="docutils literal notranslate"><span class="pre">dim2</span></code> is the last dimension.</p>
 <p>MX tensors (<code class="docutils literal notranslate"><span class="pre">ttnn.MX_DTYPES</span></code>: <code class="docutils literal notranslate"><span class="pre">ttnn.mxfp8_e4m3</span></code>, <code class="docutils literal notranslate"><span class="pre">ttnn.mxfp8_e5m2</span></code>, <code class="docutils literal notranslate"><span class="pre">ttnn.mxfp6_e2m3</span></code>, <code class="docutils literal notranslate"><span class="pre">ttnn.mxfp6_e3m2</span></code>, <code class="docutils literal notranslate"><span class="pre">ttnn.mxfp4</span></code>, <code class="docutils literal notranslate"><span class="pre">ttnn.mxint8</span></code>, <code class="docutils literal notranslate"><span class="pre">ttnn.mxint4</span></code>, <code class="docutils literal notranslate"><span class="pre">ttnn.mxint2</span></code>; Quasar only) are TILE layout only. The N&lt;-&gt;C swap
 moves whole tiles and runs natively, as does a transpose that moves no data. Every other transpose requires
 interleaved input and output (sharded MX tensors are rejected; convert with <code class="docutils literal notranslate"><span class="pre">ttnn.to_memory_config</span></code>
 first); it is done in BFLOAT16 (staged in DRAM) and the result is converted back to the input’s MX format.</p>
+</div>
+<dl class="simple">
+<dt>Memory Support:</dt>
+<dd>
+<ul class="simple">
+<li><p>Interleaved: DRAM and L1</p></li>
+<li><p>Sharded: HEIGHT_SHARDED, WIDTH_SHARDED and BLOCK_SHARDED input and output in L1, for <code class="docutils literal notranslate"><span class="pre">BFLOAT16</span></code> and <code class="docutils literal notranslate"><span class="pre">FLOAT32</span></code> tensors</p></li>
+</ul>
+</dd>
+</dl>
+<div class="admonition-example admonition">
+<p class="admonition-title">Example</p>
+<div class="highlight-python notranslate">
+<div class="highlight"><pre><span></span><span class="c1"># Create a tensor to transpose</span>
+<span class="n">input_tensor</span> <span class="o">=</span> <span class="n">ttnn</span><span class="o">.</span><span class="n">rand</span><span class="p">((</span><span class="mi">1</span><span class="p">,</span> <span class="mi">2</span><span class="p">,</span> <span class="mi">64</span><span class="p">,</span> <span class="mi">32</span><span class="p">),</span> <span class="n">dtype</span><span class="o">=</span><span class="n">ttnn</span><span class="o">.</span><span class="n">bfloat16</span><span class="p">,</span> <span class="n">layout</span><span class="o">=</span><span class="n">ttnn</span><span class="o">.</span><span class="n">Layout</span><span class="o">.</span><span class="n">TILE</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">device</span><span class="p">)</span>
+
+<span class="c1"># Swap the last two dimensions</span>
+<span class="n">transposed_tensor</span> <span class="o">=</span> <span class="n">ttnn</span><span class="o">.</span><span class="n">transpose</span><span class="p">(</span><span class="n">input_tensor</span><span class="p">,</span> <span class="o">-</span><span class="mi">2</span><span class="p">,</span> <span class="o">-</span><span class="mi">1</span><span class="p">)</span>
+<span class="n">logger</span><span class="o">.</span><span class="n">debug</span><span class="p">(</span><span class="sa">f</span><span class="s2">"Transposed Tensor Shape: </span><span class="si">{</span><span class="n">transposed_tensor</span><span class="o">.</span><span class="n">shape</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>  <span class="c1"># Shape([1, 2, 32, 64])</span>
+
+<span class="c1"># Swap dimensions 1 and 2</span>
+<span class="n">transposed_tensor</span> <span class="o">=</span> <span class="n">ttnn</span><span class="o">.</span><span class="n">transpose</span><span class="p">(</span><span class="n">input_tensor</span><span class="p">,</span> <span class="mi">1</span><span class="p">,</span> <span class="mi">2</span><span class="p">)</span>
+<span class="n">logger</span><span class="o">.</span><span class="n">debug</span><span class="p">(</span><span class="sa">f</span><span class="s2">"Transposed Tensor Shape: </span><span class="si">{</span><span class="n">transposed_tensor</span><span class="o">.</span><span class="n">shape</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>  <span class="c1"># Shape([1, 64, 2, 32])</span>
+</pre></div>
+</div>
 </div>
 </dd>
 </dl>

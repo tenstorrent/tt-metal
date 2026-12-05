@@ -2156,7 +2156,7 @@ use <code class="docutils literal notranslate"><span class="pre">align_shape_to_
 </div>
 <div class="tt-api-card docutils container">
 <p class="tt-api-card-name"><a class="reference internal" href="api/ttnn.interleaved_to_sharded_partial.html#ttnn.interleaved_to_sharded_partial" title="ttnn.interleaved_to_sharded_partial"><code class="xref py py-obj docutils literal notranslate"><span class="pre">ttnn.interleaved_to_sharded_partial</span></code></a></p>
-<p class="tt-api-card-desc">Converts a partial tensor from interleaved to sharded memory layout</p>
+<p class="tt-api-card-desc">Copies one slice of an interleaved TILE tensor into a sharded tensor in L1.</p>
 </div>
 <div class="tt-api-card docutils container">
 <p class="tt-api-card-name"><a class="reference internal" href="api/ttnn.moe_expert_token_remap.html#ttnn.moe_expert_token_remap" title="ttnn.moe_expert_token_remap"><code class="xref py py-obj docutils literal notranslate"><span class="pre">ttnn.moe_expert_token_remap</span></code></a></p>
@@ -2200,7 +2200,7 @@ use <code class="docutils literal notranslate"><span class="pre">align_shape_to_
 </div>
 <div class="tt-api-card docutils container">
 <p class="tt-api-card-name"><a class="reference internal" href="api/ttnn.reshape_on_device.html#ttnn.reshape_on_device" title="ttnn.reshape_on_device"><code class="xref py py-obj docutils literal notranslate"><span class="pre">ttnn.reshape_on_device</span></code></a></p>
-<p class="tt-api-card-desc">Returns a tensor with the new shape of <code class="docutils literal notranslate"><span class="pre">[W,</span> <span class="pre">Z,</span> <span class="pre">Y,</span> <span class="pre">X]</span></code>.</p>
+<p class="tt-api-card-desc">Reshapes <cite>input_tensor</cite> to <code class="docutils literal notranslate"><span class="pre">[W,</span> <span class="pre">Z,</span> <span class="pre">Y,</span> <span class="pre">X]</span></code>, keeping its elements in the same row-major order.</p>
 </div>
 <div class="tt-api-card docutils container">
 <p class="tt-api-card-name"><a class="reference internal" href="api/ttnn.reshard.html#ttnn.reshard" title="ttnn.reshard"><code class="xref py py-obj docutils literal notranslate"><span class="pre">ttnn.reshard</span></code></a></p>
@@ -2220,7 +2220,7 @@ use <code class="docutils literal notranslate"><span class="pre">align_shape_to_
 </div>
 <div class="tt-api-card docutils container">
 <p class="tt-api-card-name"><a class="reference internal" href="api/ttnn.sharded_to_interleaved.html#ttnn.sharded_to_interleaved" title="ttnn.sharded_to_interleaved"><code class="xref py py-obj docutils literal notranslate"><span class="pre">ttnn.sharded_to_interleaved</span></code></a></p>
-<p class="tt-api-card-desc">Converts a tensor from sharded to interleaved memory layout</p>
+<p class="tt-api-card-desc">Copies a sharded tensor into an interleaved tensor with the memory configuration <cite>memory_config</cite>.</p>
 </div>
 <div class="tt-api-card docutils container">
 <p class="tt-api-card-name"><a class="reference internal" href="api/ttnn.sharded_to_interleaved_partial.html#ttnn.sharded_to_interleaved_partial" title="ttnn.sharded_to_interleaved_partial"><code class="xref py py-obj docutils literal notranslate"><span class="pre">ttnn.sharded_to_interleaved_partial</span></code></a></p>
@@ -2236,11 +2236,11 @@ use <code class="docutils literal notranslate"><span class="pre">align_shape_to_
 </div>
 <div class="tt-api-card docutils container">
 <p class="tt-api-card-name"><a class="reference internal" href="api/ttnn.split.html#ttnn.split" title="ttnn.split"><code class="xref py py-obj docutils literal notranslate"><span class="pre">ttnn.split</span></code></a></p>
-<p class="tt-api-card-desc">Splits <code class="xref py py-attr docutils literal notranslate"><span class="pre">input_tensor</span></code> into chunks along dimension <code class="xref py py-attr docutils literal notranslate"><span class="pre">dim</span></code> and returns them as a list of tensors.</p>
+<p class="tt-api-card-desc">Splits <cite>input_tensor</cite> into chunks along dimension <cite>dim</cite>.</p>
 </div>
 <div class="tt-api-card docutils container">
 <p class="tt-api-card-name"><a class="reference internal" href="api/ttnn.squeeze.html#ttnn.squeeze" title="ttnn.squeeze"><code class="xref py py-obj docutils literal notranslate"><span class="pre">ttnn.squeeze</span></code></a></p>
-<p class="tt-api-card-desc">Returns a tensor with the specified dimensions squeezed.</p>
+<p class="tt-api-card-desc">Returns <cite>input_tensor</cite> with dimensions of size 1 removed: every dimension of size 1 when <cite>dim</cite> is <cite>None</cite>, or only the dimensions of size 1 that <cite>dim</cite> lists.</p>
 </div>
 <div class="tt-api-card docutils container">
 <p class="tt-api-card-name"><a class="reference internal" href="api/ttnn.stack.html#ttnn.stack" title="ttnn.stack"><code class="xref py py-obj docutils literal notranslate"><span class="pre">ttnn.stack</span></code></a></p>
@@ -2260,7 +2260,7 @@ use <code class="docutils literal notranslate"><span class="pre">align_shape_to_
 </div>
 <div class="tt-api-card docutils container">
 <p class="tt-api-card-name"><a class="reference internal" href="api/ttnn.transpose.html#ttnn.transpose" title="ttnn.transpose"><code class="xref py py-obj docutils literal notranslate"><span class="pre">ttnn.transpose</span></code></a></p>
-<p class="tt-api-card-desc">Returns a tensor that is transposed along dims dim1 and dim2</p>
+<p class="tt-api-card-desc">Returns a tensor with dimensions <code class="docutils literal notranslate"><span class="pre">dim1</span></code> and <code class="docutils literal notranslate"><span class="pre">dim2</span></code> of the input tensor swapped.</p>
 </div>
 <div class="tt-api-card docutils container">
 <p class="tt-api-card-name"><a class="reference internal" href="api/ttnn.unsqueeze.html#ttnn.unsqueeze" title="ttnn.unsqueeze"><code class="xref py py-obj docutils literal notranslate"><span class="pre">ttnn.unsqueeze</span></code></a></p>
@@ -2268,6 +2268,7 @@ use <code class="docutils literal notranslate"><span class="pre">align_shape_to_
 </div>
 <div class="tt-api-card docutils container">
 <p class="tt-api-card-name"><a class="reference internal" href="api/ttnn.unsqueeze_to_4D.html#ttnn.unsqueeze_to_4D" title="ttnn.unsqueeze_to_4D"><code class="xref py py-obj docutils literal notranslate"><span class="pre">ttnn.unsqueeze_to_4D</span></code></a></p>
+<p class="tt-api-card-desc">Returns <cite>tensor</cite> as a rank-4 tensor, with dimensions of size 1 added in front: a tensor of shape <code class="docutils literal notranslate"><span class="pre">[H,</span> <span class="pre">W]</span></code> gives <code class="docutils literal notranslate"><span class="pre">[1,</span> <span class="pre">1,</span> <span class="pre">H,</span> <span class="pre">W]</span></code>.</p>
 </div>
 <div class="tt-api-card docutils container">
 <p class="tt-api-card-name"><a class="reference internal" href="api/ttnn.untilize.html#ttnn.untilize" title="ttnn.untilize"><code class="xref py py-obj docutils literal notranslate"><span class="pre">ttnn.untilize</span></code></a></p>

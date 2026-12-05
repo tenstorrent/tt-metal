@@ -377,50 +377,92 @@
 </h1>
 <span class="target" id="id1"></span><dl class="py function">
 <dt class="sig sig-object py" id="ttnn.split">
-<span class="sig-prename descclassname"><span class="pre">ttnn.</span></span><span class="sig-name descname"><span class="pre">split</span></span><span class="sig-paren">(</span><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">→</span> <span class="sig-return-typehint"><span class="pre">List</span><span class="p"><span class="pre">[</span></span><span class="pre">ttnn.Tensor</span><span class="p"><span class="pre">]</span></span></span></span><a class="headerlink" href="#ttnn.split" title="Permalink to this definition"></a>
+<span class="sig-prename descclassname"><span class="pre">ttnn.</span></span><span class="sig-name descname"><span class="pre">split</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">input_tensor</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">ttnn.Tensor</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">split_size</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">int</span> <span class="pre">or</span> <span class="pre">List[int]</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">dim</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">int</span></span><span class="w"> </span><span class="o"><span class="pre">=</span></span><span class="w"> </span><span class="default_value"><span class="pre">0</span></span></em>, <em class="sig-param"><span class="o"><span class="pre">*</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">memory_config</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">ttnn.MemoryConfig</span></span><span class="w"> </span><span class="o"><span class="pre">=</span></span><span class="w"> </span><span class="default_value"><span class="pre">None</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">→</span> <span class="sig-return-typehint"><span class="pre">List</span><span class="p"><span class="pre">[</span></span><span class="pre">ttnn.Tensor</span><span class="p"><span class="pre">]</span></span></span></span><a class="headerlink" href="#ttnn.split" title="Permalink to this definition"></a>
 </dt>
 <dd>
-<p>Splits <code class="xref py py-attr docutils literal notranslate"><span class="pre">input_tensor</span></code> into chunks along dimension <code class="xref py py-attr docutils literal notranslate"><span class="pre">dim</span></code> and returns them as a list of tensors.</p>
-<p>The behavior depends on the type of <code class="xref py py-attr docutils literal notranslate"><span class="pre">split_size</span></code>:</p>
-<ul class="simple">
-<li><p>If <code class="xref py py-attr docutils literal notranslate"><span class="pre">split_size</span></code> is an <code class="docutils literal notranslate"><span class="pre">int</span></code>, the tensor is split into contiguous chunks of
-<code class="docutils literal notranslate"><span class="pre">split_size</span></code> elements along <code class="xref py py-attr docutils literal notranslate"><span class="pre">dim</span></code>. When <code class="docutils literal notranslate"><span class="pre">input_tensor.shape[dim]</span></code> is not an
-exact multiple of <code class="docutils literal notranslate"><span class="pre">split_size</span></code>, the final chunk holds the remainder and is smaller.
-The number of outputs is <code class="docutils literal notranslate"><span class="pre">ceil(input_tensor.shape[dim]</span> <span class="pre">/</span> <span class="pre">split_size)</span></code>.</p></li>
-<li><p>If <code class="xref py py-attr docutils literal notranslate"><span class="pre">split_size</span></code> is a <code class="docutils literal notranslate"><span class="pre">list[int]</span></code>, the tensor is split into <code class="docutils literal notranslate"><span class="pre">len(split_size)</span></code>
-contiguous chunks whose sizes along <code class="xref py py-attr docutils literal notranslate"><span class="pre">dim</span></code> are the list entries, in order. The
-entries must sum exactly to <code class="docutils literal notranslate"><span class="pre">input_tensor.shape[dim]</span></code>.</p></li>
-</ul>
-<p>Constraints:</p>
-<ul class="simple">
-<li><p>Every chunk size must be greater than 0 (both a zero entry in a <code class="xref py py-attr docutils literal notranslate"><span class="pre">split_size</span></code>
-list and a zero-size split dimension raise an error; zero-volume tensors are not
-supported by the device kernels).</p></li>
-<li><p>For a <code class="xref py py-attr docutils literal notranslate"><span class="pre">split_size</span></code> list, the entries must sum exactly to <code class="docutils literal notranslate"><span class="pre">input_tensor.shape[dim]</span></code>;
-an error is raised for both under- and over-covering lists.</p></li>
-</ul>
-<p>Example:</p>
-<div class="highlight-python notranslate">
-<div class="highlight"><pre><span></span><span class="c1"># int split_size: 6 along dim=1 -&gt; chunks of size 2</span>
-<span class="n">a</span><span class="p">,</span> <span class="n">b</span><span class="p">,</span> <span class="n">c</span> <span class="o">=</span> <span class="n">ttnn</span><span class="o">.</span><span class="n">split</span><span class="p">(</span><span class="n">input_tensor</span><span class="p">,</span> <span class="mi">2</span><span class="p">,</span> <span class="n">dim</span><span class="o">=</span><span class="mi">1</span><span class="p">)</span>  <span class="c1"># input_tensor.shape[1] == 6</span>
-
-<span class="c1"># list split_size: explicit per-chunk sizes summing to shape[1]</span>
-<span class="n">a</span><span class="p">,</span> <span class="n">b</span> <span class="o">=</span> <span class="n">ttnn</span><span class="o">.</span><span class="n">split</span><span class="p">(</span><span class="n">input_tensor</span><span class="p">,</span> <span class="p">[</span><span class="mi">2</span><span class="p">,</span> <span class="mi">4</span><span class="p">],</span> <span class="n">dim</span><span class="o">=</span><span class="mi">1</span><span class="p">)</span>  <span class="c1"># input_tensor.shape[1] == 6</span>
-</pre></div>
-</div>
-<p>:param * <code class="xref py py-attr docutils literal notranslate"><span class="pre">input_tensor</span></code>: Input Tensor.
-:param * <code class="xref py py-attr docutils literal notranslate"><span class="pre">split_size</span></code>: Size of a single chunk, or a list of per-chunk sizes.
-:type * <code class="xref py py-attr docutils literal notranslate"><span class="pre">split_size</span></code>: Union[int, list[int]]
-:param * <code class="xref py py-attr docutils literal notranslate"><span class="pre">dim</span></code>: Dimension along which to split. Negative indexing is supported. Defaults to 0.
-:type * <code class="xref py py-attr docutils literal notranslate"><span class="pre">dim</span></code>: int</p>
-<p>:keyword * <code class="xref py py-attr docutils literal notranslate"><span class="pre">memory_config</span></code>: Memory Config of the output tensors.</p>
+<p>Splits <cite>input_tensor</cite> into chunks along dimension <cite>dim</cite>.</p>
+<p>With an int <cite>split_size</cite>, every chunk has <cite>split_size</cite> elements along <cite>dim</cite> except the last, which holds the
+rest, so there are <code class="docutils literal notranslate"><span class="pre">ceil(input_tensor.shape[dim]</span> <span class="pre">/</span> <span class="pre">split_size)</span></code> chunks. With a list, chunk <code class="docutils literal notranslate"><span class="pre">i</span></code> has
+<code class="docutils literal notranslate"><span class="pre">split_size[i]</span></code> elements along <cite>dim</cite>.</p>
 <dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span>
+</dt>
+<dd class="field-odd">
+<ul class="simple">
+<li><p><span class="tt-api-param-name"><strong>input_tensor</strong> (<em>ttnn.Tensor</em>)</span><span class="tt-api-param-desc">the input tensor, on device, with a size of at least 1 along <cite>dim</cite>. A TILE input must use 32x32 tiles.</span></p></li>
+<li><p><span class="tt-api-param-name"><strong>split_size</strong> (<em>int</em><em> or </em><em>List</em><em>[</em><em>int</em><em>]</em>)</span><span class="tt-api-param-desc">the size of each chunk, or a list with the size of each chunk. Sizes must be at least 1, and the sizes in a list must add up to <code class="docutils literal notranslate"><span class="pre">input_tensor.shape[dim]</span></code>.</span></p></li>
+<li><p><span class="tt-api-param-name"><strong>dim</strong> (<em>int</em><em>, </em><em>optional</em>)</span><span class="tt-api-param-desc">the dimension to split along, in <code class="docutils literal notranslate"><span class="pre">[-r,</span> <span class="pre">r)</span></code> for an input of rank <code class="docutils literal notranslate"><span class="pre">r</span></code>. Negative values count from the last dimension. Defaults to <cite>0</cite>.</span></p></li>
+</ul>
+</dd>
+<dt class="field-even">Keyword Arguments<span class="colon">:</span>
+</dt>
+<dd class="field-even">
+<p><span class="tt-api-param-name"><strong>memory_config</strong> (<em>ttnn.MemoryConfig</em><em>, </em><em>optional</em>)</span><span class="tt-api-param-desc">the memory configuration of the outputs. Defaults to <cite>None</cite>: an interleaved <cite>input_tensor</cite> keeps its memory configuration. A sharded <cite>input_tensor</cite> whose memory configuration has a <cite>shard_spec</cite>, split into chunks of equal size, keeps its memory layout, buffer type and cores, with the shard shape scaled like the chunk shape, when the scaled shape is whole elements and, for a TILE input, whole tiles. Any other sharded <cite>input_tensor</cite>, including every ND-sharded one without a <cite>shard_spec</cite>, gives DRAM interleaved outputs. An L1 <cite>input_tensor</cite> split into more than 2 chunks also gives DRAM outputs when it is too large for the free L1 of a single core.</span></p>
+</dd>
 <dt class="field-odd">Returns<span class="colon">:</span>
 </dt>
 <dd class="field-odd">
-<p><span class="tt-api-param-name"><em>List[ttnn.Tensor]</em></span><span class="tt-api-param-desc">The list of output tensors.</span></p>
+<p><span class="tt-api-param-name"><em>List[ttnn.Tensor]</em></span><span class="tt-api-param-desc">the chunks, in order along <cite>dim</cite>, with the dtype and layout of <cite>input_tensor</cite>.</span></p>
 </dd>
 </dl>
+<div class="admonition note">
+<p class="admonition-title">Note</p>
+<p>Supported dtypes and layouts:</p>
+<table class="docutils align-default">
+<thead>
+<tr class="row-odd">
+<th class="head"><p>Dtypes</p></th>
+<th class="head"><p>Layouts</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even">
+<td><p>BFLOAT16, FLOAT32, INT32, UINT32, UINT16</p></td>
+<td><p>TILE, ROW_MAJOR</p></td>
+</tr>
+<tr class="row-odd">
+<td><p>UINT8</p></td>
+<td><p>ROW_MAJOR</p></td>
+</tr>
+<tr class="row-even">
+<td><p>BFLOAT8_B</p></td>
+<td><p>TILE</p></td>
+</tr>
+</tbody>
+</table>
+<p><code class="docutils literal notranslate"><span class="pre">BFLOAT8_B</span></code> tensors need a rank of 2 or more and, when <cite>dim</cite> is one of the last two dimensions, every
+chunk but the last must have a size that is a multiple of 32.</p>
+<p><code class="docutils literal notranslate"><span class="pre">BFLOAT16</span></code> TILE input values must not be NaN or -0.0 when the input has rank 1, or when <cite>dim</cite> is one of the last
+two dimensions and a chunk other than the last has a size that is not a multiple of 32.</p>
+<p>On Blackhole, the input can also be an <code class="docutils literal notranslate"><span class="pre">FP8_E4M3</span></code> tensor in ROW_MAJOR layout.</p>
+</div>
+<dl class="simple">
+<dt>Memory Support:</dt>
+<dd>
+<ul class="simple">
+<li><p>Interleaved: DRAM and L1</p></li>
+<li><p>Sharded: HEIGHT_SHARDED, WIDTH_SHARDED and BLOCK_SHARDED input and output in L1; WIDTH_SHARDED input and output in DRAM, and HEIGHT_SHARDED for a TILE tensor</p></li>
+<li><p>ND sharded input without a <cite>shard_spec</cite>: DRAM and L1</p></li>
+</ul>
+</dd>
+</dl>
+<div class="admonition-example admonition">
+<p class="admonition-title">Example</p>
+<div class="highlight-python notranslate">
+<div class="highlight"><pre><span></span><span class="c1"># Create a tensor to split</span>
+<span class="n">input_tensor</span> <span class="o">=</span> <span class="n">ttnn</span><span class="o">.</span><span class="n">rand</span><span class="p">((</span><span class="mi">1</span><span class="p">,</span> <span class="mi">1</span><span class="p">,</span> <span class="mi">64</span><span class="p">,</span> <span class="mi">96</span><span class="p">),</span> <span class="n">dtype</span><span class="o">=</span><span class="n">ttnn</span><span class="o">.</span><span class="n">bfloat16</span><span class="p">,</span> <span class="n">layout</span><span class="o">=</span><span class="n">ttnn</span><span class="o">.</span><span class="n">TILE_LAYOUT</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">device</span><span class="p">)</span>
+
+<span class="c1"># Split the last dimension into chunks of 32; the output is a list of tensors</span>
+<span class="n">chunks</span> <span class="o">=</span> <span class="n">ttnn</span><span class="o">.</span><span class="n">split</span><span class="p">(</span><span class="n">input_tensor</span><span class="p">,</span> <span class="mi">32</span><span class="p">,</span> <span class="n">dim</span><span class="o">=-</span><span class="mi">1</span><span class="p">)</span>
+<span class="n">logger</span><span class="o">.</span><span class="n">debug</span><span class="p">(</span><span class="sa">f</span><span class="s2">"Number of chunks: </span><span class="si">{</span><span class="nb">len</span><span class="p">(</span><span class="n">chunks</span><span class="p">)</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>  <span class="c1"># 3</span>
+
+<span class="c1"># Split the last dimension into chunks of 64 and 32</span>
+<span class="n">chunks</span> <span class="o">=</span> <span class="n">ttnn</span><span class="o">.</span><span class="n">split</span><span class="p">(</span><span class="n">input_tensor</span><span class="p">,</span> <span class="p">[</span><span class="mi">64</span><span class="p">,</span> <span class="mi">32</span><span class="p">],</span> <span class="n">dim</span><span class="o">=-</span><span class="mi">1</span><span class="p">)</span>
+<span class="n">logger</span><span class="o">.</span><span class="n">debug</span><span class="p">(</span><span class="sa">f</span><span class="s2">"First Chunk Shape: </span><span class="si">{</span><span class="n">chunks</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span><span class="o">.</span><span class="n">shape</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>  <span class="c1"># Shape([1, 1, 64, 64])</span>
+<span class="n">logger</span><span class="o">.</span><span class="n">debug</span><span class="p">(</span><span class="sa">f</span><span class="s2">"Second Chunk Shape: </span><span class="si">{</span><span class="n">chunks</span><span class="p">[</span><span class="mi">1</span><span class="p">]</span><span class="o">.</span><span class="n">shape</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>  <span class="c1"># Shape([1, 1, 64, 32])</span>
+</pre></div>
+</div>
+</div>
 </dd>
 </dl>
 

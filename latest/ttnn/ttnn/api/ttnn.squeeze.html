@@ -377,19 +377,90 @@
 </h1>
 <span class="target" id="id1"></span><dl class="py function">
 <dt class="sig sig-object py" id="ttnn.squeeze">
-<span class="sig-prename descclassname"><span class="pre">ttnn.</span></span><span class="sig-name descname"><span class="pre">squeeze</span></span><span class="sig-paren">(</span><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">→</span> <span class="sig-return-typehint"><span class="pre">None</span></span></span><a class="headerlink" href="#ttnn.squeeze" title="Permalink to this definition"></a>
+<span class="sig-prename descclassname"><span class="pre">ttnn.</span></span><span class="sig-name descname"><span class="pre">squeeze</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">input_tensor</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">ttnn.Tensor</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">dim</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">int</span> <span class="pre">or</span> <span class="pre">List[int]</span></span><span class="w"> </span><span class="o"><span class="pre">=</span></span><span class="w"> </span><span class="default_value"><span class="pre">None</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">→</span> <span class="sig-return-typehint"><span class="pre">ttnn.Tensor</span></span></span><a class="headerlink" href="#ttnn.squeeze" title="Permalink to this definition"></a>
 </dt>
 <dd>
-<p>Returns a tensor with the specified dimensions squeezed. If <cite>dim</cite> is not provided, all dimensions of size 1 will be squeezed. If <cite>dim</cite> is an integer, only the specified dimension will be squeezed. If <cite>dim</cite> is a list of integers, all specified dimensions will be squeezed.</p>
-<p>If a specified dimension in <cite>dim</cite> does not have size 1, it will be ignored.</p>
-<p>Equivalent pytorch code:</p>
+<p>Returns <cite>input_tensor</cite> with dimensions of size 1 removed: every dimension of size 1 when <cite>dim</cite> is <cite>None</cite>, or only the dimensions of size 1 that <cite>dim</cite> lists.</p>
+<p>When every removed dimension comes before the last two, or, for a ROW_MAJOR input, before the last one, the output is a view of <cite>input_tensor</cite>: it shares the input’s buffer and no data moves.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span>
+</dt>
+<dd class="field-odd">
+<ul class="simple">
+<li><p><span class="tt-api-param-name"><strong>input_tensor</strong> (<em>ttnn.Tensor</em>)</span><span class="tt-api-param-desc">the input tensor.</span></p></li>
+<li><p><span class="tt-api-param-name"><strong>dim</strong> (<em>int</em><em> or </em><em>List</em><em>[</em><em>int</em><em>]</em><em>, </em><em>optional</em>)</span><span class="tt-api-param-desc">the dimension or dimensions to remove, each in <code class="docutils literal notranslate"><span class="pre">[-rank,</span> <span class="pre">rank</span> <span class="pre">-</span> <span class="pre">1]</span></code> and listed once, where <code class="docutils literal notranslate"><span class="pre">rank</span></code> is the rank of <cite>input_tensor</cite>; for a rank-0 input, <code class="docutils literal notranslate"><span class="pre">0</span></code> or <code class="docutils literal notranslate"><span class="pre">-1</span></code>, which return the input unchanged. Negative values count from the last dimension. A listed dimension whose size is not 1 is kept. Defaults to <cite>None</cite>, which removes every dimension of size 1.</span></p></li>
+</ul>
+</dd>
+<dt class="field-even">Returns<span class="colon">:</span>
+</dt>
+<dd class="field-even">
+<p><span class="tt-api-param-name"><em>ttnn.Tensor</em></span><span class="tt-api-param-desc">the output tensor, with the input’s dtype, layout and memory configuration.</span></p>
+</dd>
+</dl>
+<div class="admonition note">
+<p class="admonition-title">Note</p>
+<p>Supported dtypes and layouts:</p>
+<table class="docutils align-default">
+<thead>
+<tr class="row-odd">
+<th class="head"><p>Dtypes</p></th>
+<th class="head"><p>Layouts</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even">
+<td><p>BFLOAT16, FLOAT32, INT32, UINT32, UINT8</p></td>
+<td><p>TILE, ROW_MAJOR</p></td>
+</tr>
+<tr class="row-odd">
+<td><p>BFLOAT8_B, BFLOAT4_B</p></td>
+<td><p>TILE</p></td>
+</tr>
+</tbody>
+</table>
+<p>Also supported when the output is a view:</p>
+<table class="docutils align-default">
+<thead>
+<tr class="row-odd">
+<th class="head"><p>Dtypes</p></th>
+<th class="head"><p>Layouts</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even">
+<td><p>UINT16</p></td>
+<td><p>TILE, ROW_MAJOR</p></td>
+</tr>
+</tbody>
+</table>
+<p>Removing the last dimension of a <code class="docutils literal notranslate"><span class="pre">BFLOAT8_B</span></code> or <code class="docutils literal notranslate"><span class="pre">BFLOAT4_B</span></code> tensor regroups its values into new blocks of 16 that share one exponent.</p>
+<p>On Blackhole, the input can also be an <code class="docutils literal notranslate"><span class="pre">FP8_E4M3</span></code> tensor in ROW_MAJOR layout, when the output is a view.</p>
+</div>
+<dl class="simple">
+<dt>Memory Support:</dt>
+<dd>
+<ul class="simple">
+<li><p>Interleaved: DRAM and L1</p></li>
+<li><p>Sharded: HEIGHT_SHARDED, WIDTH_SHARDED and BLOCK_SHARDED in L1, when the output is a view</p></li>
+</ul>
+</dd>
+</dl>
+<div class="admonition-example admonition">
+<p class="admonition-title">Example</p>
 <div class="highlight-python notranslate">
-<div class="highlight"><pre><span></span><span class="n">input_tensor</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">rand</span><span class="p">((</span><span class="mi">1</span><span class="p">,</span><span class="mi">1</span><span class="p">,</span><span class="mi">1</span><span class="p">,</span><span class="mi">256</span><span class="p">),</span> <span class="n">dtype</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">bfloat16</span><span class="p">)</span>
-<span class="n">output_tensor</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">squeeze</span><span class="p">(</span><span class="n">input_tensor</span><span class="p">,</span> <span class="mi">2</span><span class="p">)</span> <span class="c1"># tensor of shape (1,1,256), where at dimension 2 we removed it</span>
+<div class="highlight"><pre><span></span><span class="c1"># Create a tensor with two dimensions of size 1</span>
+<span class="n">input_tensor</span> <span class="o">=</span> <span class="n">ttnn</span><span class="o">.</span><span class="n">rand</span><span class="p">((</span><span class="mi">1</span><span class="p">,</span> <span class="mi">1</span><span class="p">,</span> <span class="mi">32</span><span class="p">,</span> <span class="mi">64</span><span class="p">),</span> <span class="n">dtype</span><span class="o">=</span><span class="n">ttnn</span><span class="o">.</span><span class="n">bfloat16</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">device</span><span class="p">)</span>
+
+<span class="c1"># Remove every dimension of size 1</span>
+<span class="n">squeezed_tensor</span> <span class="o">=</span> <span class="n">ttnn</span><span class="o">.</span><span class="n">squeeze</span><span class="p">(</span><span class="n">input_tensor</span><span class="p">)</span>
+<span class="n">logger</span><span class="o">.</span><span class="n">debug</span><span class="p">(</span><span class="sa">f</span><span class="s2">"Squeezed Tensor Shape: </span><span class="si">{</span><span class="n">squeezed_tensor</span><span class="o">.</span><span class="n">shape</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>  <span class="c1"># Shape([32, 64])</span>
+
+<span class="c1"># Remove only dimension 0</span>
+<span class="n">squeezed_tensor</span> <span class="o">=</span> <span class="n">ttnn</span><span class="o">.</span><span class="n">squeeze</span><span class="p">(</span><span class="n">input_tensor</span><span class="p">,</span> <span class="mi">0</span><span class="p">)</span>
+<span class="n">logger</span><span class="o">.</span><span class="n">debug</span><span class="p">(</span><span class="sa">f</span><span class="s2">"Squeezed Tensor Shape: </span><span class="si">{</span><span class="n">squeezed_tensor</span><span class="o">.</span><span class="n">shape</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>  <span class="c1"># Shape([1, 32, 64])</span>
 </pre></div>
 </div>
-<p>:param * <code class="xref py py-attr docutils literal notranslate"><span class="pre">input_tensor</span></code>: Input Tensor.
-:param * <code class="xref py py-attr docutils literal notranslate"><span class="pre">dim</span></code>: Dim where we want to squeeze</p>
+</div>
 </dd>
 </dl>
 

@@ -382,6 +382,9 @@
 <dd>
 <p>Moves the elements of the input tensor <code class="docutils literal notranslate"><span class="pre">arg0</span></code> to a location in memory with specified memory layout.</p>
 <p>If no memory layout is specified, output memory will be the same as the input tensor memory config.</p>
+<p>The input tensor is deallocated before the output is placed, so it is gone even if the move raises. This
+happens when an interleaved input overlaps a sharded output and can’t be staged in L1, or when no L1 is
+free below the input for the copy’s circular buffers.</p>
 <table class="docutils align-default">
 <thead>
 <tr class="row-odd">
