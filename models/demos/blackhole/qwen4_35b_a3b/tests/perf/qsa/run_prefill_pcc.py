@@ -32,6 +32,19 @@ ap.add_argument(
 )  # the FAST decode chain (fused, idx_tail, kv row, chunk 96, pad 2112) vs the plain stock P0 chain
 ap.add_argument("--sdpa_fid", default="HiFi2")
 ap.add_argument("--sdpa_exact", type=int, default=0)  # 1 = non-approx exp
+ap.add_argument(
+    "--sparse", type=int, default=1
+)  # 1 = QsaPrefill(sparse=True): contexts beyond 2051 run the top-512-block selection
+ap.add_argument(
+    "--sel", type=int, default=0
+)  # 1 = compare user 0's selected-token mask (sparse path) with the CPU oracle qsa_selected_token_mask
+ap.add_argument("--mm_fp32", type=int, default=1)
+ap.add_argument("--mm_cfg", default="auto")
+ap.add_argument("--expand", default="matmul")
+ap.add_argument("--glue", default="nlp")
+ap.add_argument(
+    "--idx_pc", default=""
+)  # indexer_score_dsa program config "q_chunk,k_chunk,head_group" (default: the op's)
 a = ap.parse_args()
 torch.set_num_threads(8)
 chunks = [int(c) for c in a.chunks.split(",")]
@@ -117,8 +130,18 @@ chainA = QsaChipStock(dev, ws, shape, row0, **ck)
 inA = StepInputs(shape, row0, cos, sin)
 outA = torch.zeros(total + follow, U, H)
 snapA = None
+selA = {}
+if a.sel:
+    chainA.tap = ("sparse",)
 for t in range(total + follow):
     outA[t] = decode_step(chainA, inA, t, X[:, t])
+    if a.sel and t < total and t >= 2051:
+        sp = chainA.dbg.pop("sparse")[0, 0].to(torch.int64) & 0xFFFFFFFF
+        row = sp[row0]
+        toks = row[row != 0xFFFFFFFF]
+        m_ = torch.zeros(t + 1, dtype=torch.bool)
+        m_[toks[toks <= t]] = True
+        selA[t] = m_
     if t == total - 1:
         snapA = snapshot(chainA, total)
 snapA_end = snapshot(chainA, total + follow)
@@ -127,15 +150,33 @@ chainA.close()
 
 # ------------------------------------------------------------------ chain P: prefill every slot, then the same follow-up decode steps
 chainP = QsaChipStock(dev, ws, shape, row0, **ck)
-pre = QsaPrefill(dev, chainP, ws, cos, sin, sdpa_fid=a.sdpa_fid, sdpa_approx=not a.sdpa_exact)
+pre = QsaPrefill(
+    dev,
+    chainP,
+    ws,
+    cos,
+    sin,
+    sdpa_fid=a.sdpa_fid,
+    sdpa_approx=not a.sdpa_exact,
+    sparse=bool(a.sparse),
+    idx_pc=tuple(int(x) for x in a.idx_pc.split(",")) if a.idx_pc else None,
+    mm_fp32=bool(a.mm_fp32),
+    mm_cfg=a.mm_cfg,
+    expand=a.expand,
+    glue=a.glue,
+)
 outP = torch.zeros(total, U, H)
 t0 = time.time()
+pre.tap = ("smask",) if a.sel else ()
+sel_rows = {}
 for u in range(U):
     p0 = 0
     for t in chunks:
         xd = pre.upload(X[u, p0 : p0 + t], p0)
         od = pre.forward(xd, u, p0, t)
         outP[p0 : p0 + t, u] = ttnn.to_torch(od)[0, 0, :t].float()
+        if a.sel and u == 0 and "smask" in pre.dbg:
+            sel_rows[p0] = (t, (pre.dbg.pop("smask")[0, 0, :t] == 0))  # [t, Lk] bool: selected AND visible
         ttnn.deallocate(od)
         ttnn.deallocate(xd)
         p0 += t
@@ -151,6 +192,10 @@ rec(
         pcc_all=round(qd.pcc(outP, refo), 6),
         min_token_row_pcc=round(float(rowpcc.min()), 6),
         users_checked_rows=min(U, 4),
+        worst_rows=[
+            (int(i // total), int(i % total), round(float(rowpcc.flatten()[i]), 5))
+            for i in rowpcc.flatten().argsort()[:5]
+        ],
     )
 )
 for ci, (lo, hi) in enumerate(
@@ -163,6 +208,59 @@ for ci, (lo, hi) in enumerate(
             p0=lo,
             t=hi - lo,
             pcc_min_user=round(min(qd.pcc(outP[lo:hi, u], refo[lo:hi, u]) for u in range(U)), 6),
+        )
+    )
+if a.sel and sel_rows:
+    import torch.nn.functional as F
+
+    from models.demos.blackhole.qwen4_35b_a3b.reference import qsa_selected_token_mask
+
+    xs = X[0, :total].float()
+    proj = F.linear(xs, ws.index_qk.float())
+    iqe = proj[:, : 4 * 128].bfloat16().reshape(1, total, 4, 128)
+    raw = proj[:, 4 * 128 :].bfloat16().reshape(1, total, 128)
+    causal = (torch.arange(total).reshape(1, -1) <= torch.arange(total).reshape(-1, 1)).reshape(1, 1, total, total)
+    orc_sel = qsa_selected_token_mask(
+        iqe,
+        raw,
+        cos[:total].unsqueeze(0),
+        sin[:total].unsqueeze(0),
+        causal,
+        q_norm_weight=ws.index_q_norm,
+        k_norm_weight=ws.index_k_norm,
+        token_budget=2048,
+        compress_ratio=4,
+        eps=ws.eps,
+    )[
+        0, 0
+    ]  # [total, total] bool
+    jac, nsel_dev, nsel_orc, jac_a = [], [], [], []
+    for p0_, (t_, dev_sel) in sel_rows.items():
+        for i in range(t_):
+            pos = p0_ + i
+            d_ = dev_sel[i, : pos + 1]
+            o_ = orc_sel[pos, : pos + 1]
+            jac.append(float((d_ & o_).sum()) / max(1, float((d_ | o_).sum())))
+            if pos in selA:
+                jac_a.append(float((d_ & selA[pos]).sum()) / max(1, float((d_ | selA[pos]).sum())))
+            nsel_dev.append(int(d_.sum()))
+            nsel_orc.append(int(o_.sum()))
+    jt = torch.tensor(jac)
+    first_sparse = max(0, 2052 - 0)
+    rec(
+        dict(
+            event="selection",
+            rows=len(jac),
+            jaccard_min=round(float(jt.min()), 5),
+            jaccard_mean=round(float(jt.mean()), 6),
+            rows_below_1=int((jt < 1.0).sum()),
+            n_selected_dev_max=max(nsel_dev),
+            n_selected_orc_max=max(nsel_orc),
+            sparse_rows_jaccard_min=round(float(jt[first_sparse:].min()), 5) if len(jt) > first_sparse else None,
+            vs_decode_chain_rows=len(jac_a),
+            vs_decode_chain_jaccard_min=round(min(jac_a), 5) if jac_a else None,
+            vs_decode_chain_jaccard_mean=round(sum(jac_a) / len(jac_a), 6) if jac_a else None,
+            vs_decode_chain_rows_below_1=sum(1 for j in jac_a if j < 1.0),
         )
     )
 cmp_state("after_prefill", snapA, snapshot(chainP, total))

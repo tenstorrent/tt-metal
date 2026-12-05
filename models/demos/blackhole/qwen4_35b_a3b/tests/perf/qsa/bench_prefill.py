@@ -28,6 +28,14 @@ ap.add_argument("--reps", type=int, default=5)
 ap.add_argument("--secs", type=float, default=1.0)
 ap.add_argument("--user", type=int, default=5)
 ap.add_argument("--trace", type=int, default=1)
+ap.add_argument(
+    "--sparse", type=int, default=1
+)  # 1: T > 2051 runs the real selection path (index_q, score, topk, block_mask + masked SDPA)
+ap.add_argument("--idx_pc", default="")
+ap.add_argument("--mm_fp32", type=int, default=1)
+ap.add_argument("--mm_cfg", default="auto")
+ap.add_argument("--expand", default="matmul")
+ap.add_argument("--glue", default="nlp")
 a = ap.parse_args()
 torch.set_num_threads(8)
 rec = lambda d: (print(json.dumps(d), flush=True), open(a.out, "a").write(json.dumps(d) + "\n"))
@@ -39,7 +47,19 @@ shape = QsaShape.from_dims(ws.dims, users=16, ctx=a.cap)
 cos, sin = qd.rope_table_cfg(ws.dims, a.cap + 8)
 dev = open_dev(400)
 chain = QsaChipStock(dev, ws, shape, 0)
-pre = QsaPrefill(dev, chain, ws, cos, sin)
+pre = QsaPrefill(
+    dev,
+    chain,
+    ws,
+    cos,
+    sin,
+    sparse=bool(a.sparse),
+    idx_pc=tuple(int(x) for x in a.idx_pc.split(",")) if a.idx_pc else None,
+    mm_fp32=bool(a.mm_fp32),
+    mm_cfg=a.mm_cfg,
+    expand=a.expand,
+    glue=a.glue,
+)
 g = torch.Generator().manual_seed(1)
 for T in [int(x) for x in a.ts.split(",")]:
     x = torch.randn(T, H, generator=g).bfloat16()
@@ -60,6 +80,14 @@ for T in [int(x) for x in a.ts.split(",")]:
             ttnn.deallocate(pre.t.pop("out"))
             pre._free(*list(pre.t))
         steps = {k: round(statistics.median(v), 1) for k, v in per.items()}
+        if a.sparse and T > 2051:
+            pre.op_times = {}
+            for name, f in pre.steps(xd, a.user, a.p0, T):
+                f()
+            ttnn.deallocate(pre.t.pop("out"))
+            pre._free(*list(pre.t))
+            rec(dict(event="block_mask_ops_us", T=T, **{k: round(v, 1) for k, v in pre.op_times.items()}))
+            pre.op_times = None
         rec(dict(event="steps_eager_us", **base, **steps, total=round(sum(steps.values()), 1)))
         if a.trace:
             rec(dict(event="forward_trace", **base, **trace_time(dev, fn, reps=2, secs=a.secs, replays=2)))
