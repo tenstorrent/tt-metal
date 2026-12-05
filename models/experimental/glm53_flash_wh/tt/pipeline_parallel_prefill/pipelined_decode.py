@@ -22,6 +22,8 @@ schedule.
 
 from __future__ import annotations
 
+import queue
+import threading
 from collections import deque
 from typing import Callable, Optional
 
@@ -30,6 +32,7 @@ import torch
 import ttnn
 
 from .common import PACKET_WIDTH, DecodeInfo, sparse_from
+from . import model as _pp
 from .model import SEQ_ALIGN, pad_rows
 from .traced_decode import TracedDecoder, _l1_zeros
 
@@ -172,3 +175,64 @@ class PipelinedDecoder:
 
     def __exit__(self, *exc):
         self.release()
+
+
+def prefill_users(model, prompts: list, sessions: list, chunk: int = 0, on_done: Optional[Callable] = None) -> list:
+    """Prefill several sequences through the pipeline at once: user ``u + 1``'s chunks enter stage 0 as soon as
+    user ``u``'s leave it, so the eight stages work on different users instead of one prompt crossing them alone.
+    Same per-stage step as ``GLMPipelinePrefill.prefill`` (``_stage_step`` with the D2D hand-off), one worker thread
+    per stage, the chunks of every user in one FIFO. ``chunk`` 0: one chunk per prompt up to 2048 rows (the users
+    already fill the stages). -> per-user last-token logits; ``on_done(u)`` fires when user ``u``'s logits are on
+    the host."""
+    assert model.mtp is None, "prefill_users: build the model with mtp=False"
+    n_stages = len(model.stages)
+    links = model.links if _pp.D2D_HANDOFF else None
+    jobs = []  # (user, start, rows, n_valid, offset into ids, want_logits)
+    for u, (ids, sess) in enumerate(zip(prompts, sessions)):
+        n = len(ids)
+        c = chunk or min(2048, pad_rows(n, SEQ_ALIGN))
+        chunks = model._chunks(n, c, sess.pos)
+        for i, (start, rows, nv) in enumerate(chunks):
+            jobs.append((u, start, rows, nv, start - sess.pos, i == len(chunks) - 1))
+    tensors = [torch.as_tensor(ids).reshape(-1) for ids in prompts]
+    queues = [queue.Queue() for _ in range(n_stages + 1)]
+    errors = []
+
+    def worker(s):
+        try:
+            for u, start, rows, nv, _, want in jobs:
+                item = queues[s].get()
+                if item is None:
+                    break
+                out, sessions[u].states[s] = model._stage_step(
+                    s, item, sessions[u].states[s], start, rows, nv, want, links
+                )
+                queues[s + 1].put(out if out is not None else False)
+        except BaseException as e:
+            errors.append((s, e))
+            for q in queues[s + 1 :]:
+                q.put(None)
+
+    threads = [threading.Thread(target=worker, args=(s,), daemon=True) for s in range(n_stages)]
+    for t in threads:
+        t.start()
+    for u, start, rows, nv, i0, _ in jobs:
+        queues[0].put(tensors[u][i0 : i0 + nv])
+    logits = [None] * len(prompts)
+    for u, *_rest, want in jobs:
+        item = queues[n_stages].get()
+        if item is None:
+            break
+        if want:
+            logits[u] = item
+            if on_done:
+                on_done(u)
+    for t in threads:
+        t.join()
+    if errors:
+        s, e = errors[0]
+        raise RuntimeError(f"prefill_users: stage {s} failed") from e
+    for ids, sess in zip(tensors, sessions):
+        sess.pos += ids.numel()
+        sess.tokens.extend(ids.tolist())
+    return logits

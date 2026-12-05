@@ -30,13 +30,26 @@ from .common import (
     pad_rows32,
 )
 
-# Tuning knobs (env, read at import; defaults = the smanoj baseline)
+# Tuning knobs (env, read at import; defaults = smanoj baseline except the K blocks, tuned 2026-12-05)
 EXPERT_BLOCK = int(
     os.environ.get("GLM_PP_EXPERT_BLOCK", 256)
 )  # tokens per grouped sparse_matmul (bounds [E, block, D])
 PADDED_EXPERTS = 320  # router width rounded to a tile multiple for top-k
-PREFILL_K_BLOCK = int(os.environ.get("GLM_PP_PREFILL_K_BLOCK", 4))  # K tiles per block, prefill expert matmuls
-DECODE_K_BLOCK = int(os.environ.get("GLM_PP_DECODE_K_BLOCK", 8))  # K tiles per weight block, decode sparse matmuls
+PREFILL_K_BLOCK = int(
+    os.environ.get("GLM_PP_PREFILL_K_BLOCK", 32)
+)  # K tiles per block, prefill expert matmuls (4 -> 32: -27% gate_up)
+DECODE_K_BLOCK = int(
+    os.environ.get("GLM_PP_DECODE_K_BLOCK", 32)
+)  # K tiles per weight block, decode sparse matmuls (8 -> 32)
+# down projection's K block (its K is only I / tp = 16 tiles); 0: the largest divisor of K tiles <= DECODE_K_BLOCK
+DECODE_K_BLOCK_DOWN = int(os.environ.get("GLM_PP_DECODE_K_BLOCK_DOWN", 0))
+
+
+def _k_block(k: int, cap: int) -> int:
+    """Largest divisor of the ``k`` K tiles that is at most ``cap`` (sparse_matmul needs in0_block_w | K tiles)."""
+    return max(d for d in range(1, min(cap, k) + 1) if k % d == 0)
+
+
 # math fidelity of the routed-expert matmuls (bfloat4_b weights): hifi2 (baseline) | lofi | hifi4
 EXPERT_FIDELITY = os.environ.get("GLM_PP_EXPERT_FIDELITY", "hifi2")
 assert EXPERT_FIDELITY in ("lofi", "hifi2", "hifi4"), EXPERT_FIDELITY
@@ -320,7 +333,9 @@ class MoEEP:
             nnz=None,
             memory_config=DRAM,
             output_tile=ttnn.Tile([32, 32]),
-            program_config=_sparse_matmul_config(c, 2 * self.inter, self.grid, in0_block_w=PREFILL_K_BLOCK),
+            program_config=_sparse_matmul_config(
+                c, 2 * self.inter, self.grid, in0_block_w=_k_block(self.hidden // TILE, PREFILL_K_BLOCK)
+            ),
             compute_kernel_config=getattr(ctx, EXPERT_FIDELITY),
             dtype=ttnn.bfloat16,
         )
@@ -377,7 +392,8 @@ class MoEEP:
             ids0 = ttnn.typecast(ids0, ttnn.uint16)
         idx = ttnn.to_layout(ids0, RM, memory_config=DRAM)
 
-        def experts(a, w_t, n, a_sparse):
+        def experts(a, w_t, n, a_sparse, kb_cap=DECODE_K_BLOCK):
+            kb = _k_block(a.shape[-1] // TILE, kb_cap)
             out = ttnn.sparse_matmul(
                 a,
                 w_t,
@@ -387,7 +403,7 @@ class MoEEP:
                 is_input_b_sparse=True,
                 memory_config=DRAM,
                 output_tile=ttnn.Tile([32, 32]),
-                program_config=_sparse_matmul_config(TILE, n, self.grid, in0_block_w=DECODE_K_BLOCK),
+                program_config=_sparse_matmul_config(TILE, n, self.grid, in0_block_w=kb),
                 compute_kernel_config=getattr(ctx, EXPERT_FIDELITY),
                 dtype=ttnn.bfloat16,
             )
@@ -395,7 +411,7 @@ class MoEEP:
 
         act = swiglu_clamped(experts(x, self.gate_up, 2 * s, False), s, self.limit)  # [1, k, 32, I / tp]
         act = ttnn.multiply(act, w, dtype=ttnn.bfloat16)
-        down = experts(act, self.down, self.hidden, True)  # [1, k, 32, D]
+        down = experts(act, self.down, self.hidden, True, DECODE_K_BLOCK_DOWN or DECODE_K_BLOCK)  # [1, k, 32, D]
         routed = ttnn.experimental.fast_reduce_nc(down, dims=[1])
         y = ttnn.add(ttnn.reshape(routed, (1, 1, c, self.hidden)), self.shared.decode_partial(x))
         return ctx.all_reduce(y)

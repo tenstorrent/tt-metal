@@ -64,6 +64,7 @@ PCIE_ALIGNMENT = 64
 # one-hot stand-in whose argmax is that token. Greedy decode only.
 DEVICE_ARGMAX = os.environ.get("GLM_PP_DEVICE_ARGMAX", "0") not in ("0", "", "false")
 ARGMAX_PAGE = PCIE_ALIGNMENT // 4  # uint32 ids per D2H page
+REUSE_D2H = os.environ.get("GLM_PP_REUSE_D2H", "1") not in ("0", "", "false")
 
 
 def d2h_page_plan(numel: int, elem_bytes: int, page_cap: int = D2H_FIFO_BYTES, align: int = PCIE_ALIGNMENT):
@@ -115,9 +116,13 @@ class _StageTrace:
             self.h2d.set_page_size(PACKET_WIDTH * 4)
         if stage.last:
             self.out_plan = (1, ARGMAX_PAGE) if DEVICE_ARGMAX else d2h_page_plan(stage.vocab, 4)
-            self.d2h = ttnn.D2HSocket(
-                ctx.device, ttnn.MeshCoreCoord(ttnn.MeshCoordinate(0, 0), D2H_CORE), D2H_FIFO_BYTES
-            )
+            # one D2H socket per stage for the model's lifetime: its pinned host FIFO comes out of the small hugepage
+            # aux region, which a released decoder does not give back (a third decoder in one process exhausted it)
+            if not REUSE_D2H or getattr(stage, "_d2h_socket", None) is None:
+                stage._d2h_socket = ttnn.D2HSocket(
+                    ctx.device, ttnn.MeshCoreCoord(ttnn.MeshCoordinate(0, 0), D2H_CORE), D2H_FIFO_BYTES
+                )
+            self.d2h = stage._d2h_socket
             self.d2h.set_page_size(self.out_plan[1] * 4)
         self.trace_id: Optional[int] = None
 

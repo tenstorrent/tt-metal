@@ -7,7 +7,7 @@ warm-up of every shape before the timed run):
 * ``c1``: for each ISL in ``GLM_BENCH_ISL`` (default 128,2048,8192): TTFT = prefill wall time of a fresh prompt
   (its logits give the first token), then ``GLM_BENCH_OSL - 1`` traced decode steps -> TPOT, tok/s/user.
 * ``cN`` for N in ``GLM_BENCH_USERS`` (default 8,32): N fresh ISL ``GLM_BENCH_ISL_MULTI`` (128) prompts prefilled one
-  after another (TTFT of user u = time until its prefill is done), then ``pipelined_decode.PipelinedDecoder`` keeps
+  through the pipeline at once (``prefill_users``; TTFT of user u = time until its logits are on the host), then ``pipelined_decode.PipelinedDecoder`` keeps
   all N in flight through the 8 stages -> per-user decode tok/s, aggregate output tok/s.
 
 Every result is one ``BENCH`` log line (grep-able), e.g.::
@@ -30,7 +30,10 @@ from loguru import logger
 
 from models.experimental.glm53_flash_wh.tt.config import Glm5NextTextConfig
 from models.experimental.glm53_flash_wh.tt.pipeline_parallel_prefill.model import GLMPipeline
-from models.experimental.glm53_flash_wh.tt.pipeline_parallel_prefill.pipelined_decode import PipelinedDecoder
+from models.experimental.glm53_flash_wh.tt.pipeline_parallel_prefill.pipelined_decode import (
+    PipelinedDecoder,
+    prefill_users,
+)
 from models.experimental.glm53_flash_wh.tt.pipeline_parallel_prefill.weights import ModelSource
 
 pytest.importorskip("transformers.models.glm5_next.modeling_glm5_next")
@@ -50,6 +53,14 @@ USERS = _ints("GLM_BENCH_USERS", "8,32")
 ISL_MULTI = int(os.environ.get("GLM_BENCH_ISL_MULTI", "128"))
 OSL = int(os.environ.get("GLM_BENCH_OSL", "128"))
 CHUNK = int(os.environ.get("GLM_PP_CHUNK", "0"))
+MULTI_PREFILL = os.environ.get("GLM_BENCH_MULTI_PREFILL", "pipelined")  # pipelined | sequential
+CHECK = int(os.environ.get("GLM_BENCH_CHECK", "32"))  # > 0: tokens of the solo decode the multi-user run must match
+
+
+PROBE_TEXT = (
+    "Explain how a refrigerator keeps food cold. Describe the refrigeration cycle step by step: the compressor, the "
+    "condenser coils, the expansion valve and the evaporator, and what happens to the refrigerant in each part."
+)
 
 
 def _bench(msg: str) -> None:
@@ -63,6 +74,9 @@ def test_serving_bench(stages):
     t0 = time.perf_counter()
     model = GLMPipeline(stages, cfg, ModelSource(SNAPSHOT), cache_dir=CACHE, mtp=False)
     logger.info(f"built in {time.perf_counter() - t0:.0f}s")
+    from models.experimental.glm53_flash_wh.tt.tokenizer_chat import load_tokenizer
+
+    tokenizer = load_tokenizer(SNAPSHOT)
     gen = torch.Generator().manual_seed(1234)
     prompt = lambda n: torch.randint(1000, cfg.vocab_size - 1000, (n,), generator=gen).tolist()
 
@@ -98,20 +112,44 @@ def test_serving_bench(stages):
 
     # ---- N users in flight -------------------------------------------------------------------------------- #
     for n in USERS:
-        sessions, firsts, ttfts = [], [], []
-        model.prefill(prompt(ISL_MULTI), chunk=CHUNK, session=model.new_session())  # warm-up
-        t_start = time.perf_counter()
-        for u in range(n):
+        # correctness probe: users 0 and n - 1 share a real chat prompt (random-token prompts give near-tied logits,
+        # whose greedy continuation flips with rounding noise between any two runs) whose solo continuation is known
+        probe = tokenizer.encode_chat([{"role": "user", "content": PROBE_TEXT}])
+        max_seq = max(len(probe), ISL_MULTI) + OSL + 1
+        solo = None
+        if CHECK:
             s = model.new_session()
-            lg = model.prefill(prompt(ISL_MULTI), chunk=CHUNK, session=s)
-            ttfts.append(time.perf_counter() - t_start)
-            sessions.append(s)
-            firsts.append(int(lg.argmax()))
+            tok = int(model.prefill(probe, chunk=CHUNK, session=s).argmax())
+            solo = [tok]
+            d = model.traced_decoder(s, max_seq=max_seq)
+            try:
+                for _ in range(CHECK - 1):
+                    tok = int(d.decode(tok).argmax())
+                    solo.append(tok)
+            finally:
+                d.release()
+            del s, d
+        prompts = [probe] + [prompt(ISL_MULTI) for _ in range(n - 2)] + ([probe] if n > 1 else [])
+        prefill_users(model, prompts[:2], [model.new_session() for _ in range(2)])  # warm-up
+        sessions = [model.new_session() for _ in range(n)]
+        done = {}
+        t_start = time.perf_counter()
+        if MULTI_PREFILL == "pipelined":
+            logits = prefill_users(
+                model, prompts, sessions, chunk=CHUNK, on_done=lambda u: done.__setitem__(u, time.perf_counter())
+            )
+        else:
+            logits = []
+            for u in range(n):
+                logits.append(model.prefill(prompts[u], chunk=CHUNK, session=sessions[u]))
+                done[u] = time.perf_counter()
+        ttfts = [done[u] - t_start for u in range(n)]
+        firsts = [int(lg.argmax()) for lg in logits]
         t_prefill_all = time.perf_counter() - t_start
-        dec = PipelinedDecoder(model, sessions, max_seq=ISL_MULTI + OSL + 1)
+        dec = PipelinedDecoder(model, sessions, max_seq=max_seq)
         try:
             # untimed first round (eager + capture of every user's traces), then the timed steps
-            dec.generate(1, first_tokens=firsts)
+            first_round = dec.generate(1, first_tokens=firsts)
             arrivals = {u: [] for u in range(n)}
             clock = time.perf_counter
             t0 = clock()
@@ -119,6 +157,16 @@ def test_serving_bench(stages):
             t_dec = clock() - t0
         finally:
             dec.release()
+        if solo is not None:
+            logger.info(f"CHECK solo      : {solo[:12]}")
+            bad = []
+            for u in sorted({0, n - 1}):
+                got = ([firsts[u]] + first_round[u] + outs[u])[: len(solo)]  # noqa: RUF005
+                match = sum(a == b for a, b in zip(got, solo))
+                logger.info(f"CHECK c{n} user {u}: {match}/{len(solo)} tokens match the solo decode: {got[:12]}")
+                if got[: min(8, len(solo))] != solo[: min(8, len(solo))]:
+                    bad.append(u)
+            assert not bad, f"users {bad} diverge from the solo decode"
         n_tok = sum(len(o) for o in outs)
         per_user = [
             (len(arrivals[u]) - 1) / (arrivals[u][-1] - arrivals[u][0]) for u in range(n) if len(arrivals[u]) > 1
@@ -129,4 +177,4 @@ def test_serving_bench(stages):
             f"tok_s_user={statistics.mean(per_user):.2f} tpot_ms={1e3 / statistics.mean(per_user):.1f} "
             f"tok_s_total_decode={n_tok / t_dec:.1f} decode_tokens={n_tok} decode_s={t_dec:.2f}"
         )
-        del sessions, dec
+        del sessions, dec, logits
