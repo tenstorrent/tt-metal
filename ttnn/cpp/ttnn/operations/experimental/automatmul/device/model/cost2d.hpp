@@ -44,6 +44,8 @@ struct Cfg {
     bool il = false;    // NAT: the weight read tile by tile through its TensorAccessor (WeightLayout::il)
     bool trb = false;   // NAT: stored [N, K] (the read's bank map)
     uint32_t bias_tb = 2048;
+    uint32_t l1b = 0;   // NAT-4: the weight in L1: the L1 banks its pages rotate over (0: DRAM; WeightLayout::l1_banks)
+    bool tra = false;   // NAT-4: transpose_a: the in0 tiles transposed in compute before the matmul (tt sender only)
     uint32_t bq = 0, bg = 1;  // NAT round 3: the batched mode (bq batches per core, bg batch groups; 0: not batched)  // NAT: the fused bias's tile bytes (its dtype)
 };
 
@@ -77,7 +79,11 @@ struct CandKw {
     bool trb = false;       // NAT: WeightLayout::trb: matmul_block (no row loop): whole subblocks only
     uint32_t bias_tb = 2048;  // NAT: the fused bias's tile bytes (its dtype)
     uint32_t bpb = 0;         // NAT-14: WeightLayout::bpb (a batched weight height-sharded by batch over the banks)
+    uint32_t l1b = 0;         // NAT-4: WeightLayout::l1_banks (an L1 weight)
+    bool tra = false;         // NAT-4: transpose_a (C++ only)
 };
+// NAT-4: transpose_a's in0 transpose pass in mm2d_compute (tt-metal's transpose_tile_block): cycles for n in0 tiles
+double tra_pass_cycles(double n);
 
 std::vector<Cfg> candidates(
     uint32_t Mt, uint32_t Kt, uint32_t Nt, const std::string& fid, uint32_t w_tb, std::pair<uint32_t, uint32_t> grid,

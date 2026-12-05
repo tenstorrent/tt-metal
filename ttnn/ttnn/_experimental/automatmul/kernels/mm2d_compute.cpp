@@ -58,6 +58,15 @@
 #if defined(AMM_SFPU_ACT) || defined(AMM_SWIGLU)
 #include "amm_act.h"
 #endif
+// AMM_IN0_TR (NAT-4, transpose_a): the activation tensor is [K, M]; the in0 reader swaps its tile strides and each K
+// block's in0 tiles (cb_in0, as read) are transposed into cb_in0_transposed before the block's matmul (tt-metal's
+// transpose_tile_block, 4 tiles per Dst acquire), which then reads them as in0
+#ifdef AMM_IN0_TR
+#include "api/compute/transpose.h"
+#define AMM_IN0_TR_ON 1
+#else
+#define AMM_IN0_TR_ON 0
+#endif
 #ifndef AMM_REM_W
 #define AMM_REM_W 0
 #endif
@@ -66,6 +75,30 @@
 #endif
 #if defined(AMM_RESID) && !(defined(AMM_FASTBLK) && defined(PACKER_L1_ACC))
 #error "AMM_RESID needs the FASTBLK L1-accumulation path (AMM_2D_FASTBLK=1, l1acc, >= 3 K blocks)"
+#endif
+
+#ifdef AMM_IN0_TR
+template <uint32_t n_tiles>
+inline void amm_transpose_block(uint32_t src_cb, uint32_t dst_cb) {
+    constexpr uint32_t B = 4;  // Dst tiles per acquire whatever the sync mode / format
+    for (uint32_t t0 = 0; t0 < n_tiles; t0 += B) {
+        const uint32_t n = (t0 + B <= n_tiles) ? B : n_tiles - t0;
+        cb_wait_front(src_cb, n);
+        tile_regs_acquire();
+        for (uint32_t i = 0; i < n; ++i) {
+            transpose_tile(src_cb, i, i);
+        }
+        tile_regs_commit();
+        cb_pop_front(src_cb, n);
+        cb_reserve_back(dst_cb, n);
+        tile_regs_wait();
+        for (uint32_t i = 0; i < n; ++i) {
+            pack_tile(i, dst_cb);
+        }
+        tile_regs_release();
+        cb_push_back(dst_cb, n);
+    }
+}
 #endif
 
 void kernel_main() {
@@ -81,7 +114,12 @@ void kernel_main() {
     constexpr uint32_t out_subblock_w = get_compile_time_arg_val(11);
     constexpr uint32_t out_subblock_num_tiles = get_compile_time_arg_val(12);
     constexpr uint32_t out_block_num_tiles = get_compile_time_arg_val(14);
+#ifdef AMM_IN0_TR
+    constexpr uint32_t in0_raw_cb = get_named_compile_time_arg_val("cb_in0");  // as read ([K, M] tiles)
+    constexpr uint32_t in0_cb = get_named_compile_time_arg_val("cb_in0_transposed");
+#else
     constexpr uint32_t in0_cb = get_named_compile_time_arg_val("cb_in0");
+#endif
     constexpr uint32_t in1_cb = get_named_compile_time_arg_val("cb_in1");
     constexpr uint32_t out_cb = get_named_compile_time_arg_val("cb_out");
     constexpr uint32_t part_cb = get_named_compile_time_arg_val("cb_intermed0");
@@ -134,6 +172,25 @@ void kernel_main() {
 #ifdef AMM_PACK_RELU
         if (last_out) {
             pack_relu_config(ReluConfig::zero());  // the final bf16 packs only (the partials before stay unclipped)
+        }
+#endif
+#ifdef AMM_IN0_TR
+        {
+            DeviceZoneScopedN("C_TR0");
+            reconfig_data_format_srca(in1_cb, in0_raw_cb);
+            transpose_init(in0_raw_cb);
+            pack_reconfig_data_format(in0_cb);
+#ifdef PACKER_L1_ACC
+            pack_reconfig_l1_acc(0);
+#endif
+            amm_transpose_block<in0_block_num_tiles>(in0_raw_cb, in0_cb);
+            reconfig_data_format_srca(in0_raw_cb, in1_cb);
+            matmul_block_init(in0_cb, in1_cb, AMM_IN1_TR, out_subblock_w, out_subblock_h, in0_block_w);
+            if constexpr (FAST) {
+                MATH((amm::row_mop_init<MATH_FIDELITY, true>(out_subblock_w)));
+            }
+            cur_w = out_subblock_w;
+            pack_reconfig_data_format(part_cb);
         }
 #endif
         {
@@ -288,8 +345,8 @@ void kernel_main() {
                     tile_regs_wait();
                     if (block == 0) {
                         pack_reconfig_l1_acc(0);
-                    } else if (block == 1) {
-                        pack_reconfig_l1_acc(1);
+                    } else if (block == 1 || (AMM_IN0_TR_ON && part_off == 0)) {
+                        pack_reconfig_l1_acc(1);  // (NAT-4: the transpose pass turned it off for its packs)
                     }
                     for (uint32_t i = 0; i < nt_; ++i) {
                         pack_tile<true>(i, part_cb, part_off + i);
@@ -335,7 +392,7 @@ void kernel_main() {
 #ifdef PACKER_L1_ACC
                     if (block == 0) {
                         pack_reconfig_l1_acc(0);
-                    } else if (block == 1) {
+                    } else if (block == 1 || (AMM_IN0_TR_ON && part_off == 0)) {
                         pack_reconfig_l1_acc(1);
                     }
 #endif

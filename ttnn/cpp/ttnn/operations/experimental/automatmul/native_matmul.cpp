@@ -45,7 +45,7 @@ struct Entry {
 // shape / dtype / tile ("" when allocated by the call): FIX-5; input dtype (NAT); a fused bias and its dtype (NAT);
 // the L1-sharded output's geometry (ISR-5))
 using Key = std::tuple<uint32_t, uint32_t, uint32_t, bool, bool, bool, bool, std::string, uint8_t, std::string, std::string,
-                       uint8_t, bool, uint8_t, std::string>;
+                       uint8_t, bool, uint8_t, std::string, bool>;  // (+ NAT-4: transpose_a)
 struct Last {
     std::shared_ptr<const Entry> e;
     uint32_t M = 0, th = 32;
@@ -252,7 +252,7 @@ Tensor launch(
     const Entry& e, const Tensor& a, const Tensor& w, const std::shared_ptr<const prim::WeightLayout>& layout,
     const std::optional<std::string>& activation_in, prim::Dt odt, const tt::tt_metal::MemoryConfig& omc,
     const std::optional<Tensor>& output, const std::string& kernel_dir, bool arg_tables, uint32_t th,
-    const std::optional<std::string>& force, const std::optional<Tensor>& bias_in) {
+    const std::optional<std::string>& force, const std::optional<Tensor>& bias_in, bool tra = false) {
     const auto bt = omc.buffer_type();
     // NAT: BANDS / GATHER / 2D / 1D fuse a bias (before the activation); any other mode runs without both
     // and the caller adds them after (matmul_io)
@@ -351,7 +351,7 @@ Tensor launch(
     }
     if (p.mode == "2D") {
         return automatmul_2d(a, w, layout, chunks_of(p), activation, odt, bt, e.cb_room, kernel_dir, output, arg_tables,
-                             bias);
+                             bias, tra);
     }
     if (p.mode == "1D" && p.cfg1d) {
         const auto& c = *p.cfg1d;
@@ -377,7 +377,7 @@ Tensor launch(
                 k.phys_x = *c.geo->phys_x;
             }
         }
-        return automatmul_1d(a, w, layout, k, activation, odt, bt, e.cb_room, kernel_dir, output, arg_tables, bias);
+        return automatmul_1d(a, w, layout, k, activation, odt, bt, e.cb_room, kernel_dir, output, arg_tables, bias, tra);
     }
     if (p.mode == "ROWS") {
         return automatmul_rows(a, w, layout, prim::AutomatmulRowsProgramConfig{}, activation, odt, bt, e.cb_room,
@@ -399,7 +399,8 @@ Tensor matmul(
     const std::optional<std::string>& force,
     const std::string& kernel_dir,
     bool arg_tables,
-    const std::optional<Tensor>& bias) {
+    const std::optional<Tensor>& bias,
+    bool tra) {
     const auto& shape = a.logical_shape();
     auto refuse = [](const std::string& m) { throw std::invalid_argument("automatmul: " + m); };
     if (shape.rank() < 2) {
@@ -413,18 +414,25 @@ Tensor matmul(
         refuse(layout->batch > 1 ? "input batch must equal the batched weight's " + std::to_string(layout->batch)
                                  : std::string("leading dims must be 1; fold them into M"));
     }
-    if (shape[-1] != layout->K) {
-        refuse("input K = " + std::to_string(shape[-1]) + " does not match weight K = " + std::to_string(layout->K));
+    // NAT-4 transpose_a: a is [..., K, M] (the 1D / 2D in0 reads swap the tile strides, compute transposes the tiles)
+    const uint32_t a_K = tra ? shape[-2] : shape[-1];
+    if (a_K != layout->K) {
+        refuse("input K = " + std::to_string(a_K) + " does not match weight K = " + std::to_string(layout->K));
     }
     if (a.layout() != tt::tt_metal::Layout::TILE) {
         refuse("input must be in TILE layout");
     }
+    if (tra && (a.tensor_spec().tile().get_height() != 32 || sharded(a.memory_config()) ||
+                (memory_config.has_value() && sharded(*memory_config)) ||
+                (output.has_value() && sharded(output->memory_config())) || layout->batch > 1)) {
+        refuse("transpose_a is read in place on interleaved 32x32-tile inputs with an interleaved output");
+    }
     const prim::Dt idt = dt_of(a.dtype());  // bf16 / fp32 / bf8 / bf4 (NAT: unpacked as given)
-    const uint32_t M = shape[-2];
+    const uint32_t M = tra ? shape[-1] : shape[-2];
     const auto tile = a.tensor_spec().tile();
     const uint32_t th = tile.get_height();
-    if ((idt == prim::Dt::BF8 || idt == prim::Dt::BF4) && th != 32) {
-        refuse("block-float inputs are read in 32x32 tiles only");
+    if ((idt == prim::Dt::BF8 || idt == prim::Dt::BF4) && th == 8) {
+        refuse("block-float inputs are read in 16x32 / 32x32 tiles only (tt-metal refuses 8x32 too)");
     }
     if ((odt == prim::Dt::BF8 || odt == prim::Dt::BF4) && th != 32) {
         refuse("block-float outputs are written in 32x32 tiles only");
@@ -451,7 +459,7 @@ Tensor matmul(
         const auto& os = output->logical_shape();
         bool ok = os.rank() == shape.rank() && os[-1] == out_N;
         for (size_t i = 0; ok && i + 1 < shape.rank(); ++i) {
-            ok = os[i] == shape[i];
+            ok = os[i] == (i + 2 == shape.rank() ? M : shape[i]);  // (NAT-4: M is shape[-1] with transpose_a)
         }
         const auto ot = output->tensor_spec().tile();
         const auto want_dt = data_type_of(odt);
@@ -471,6 +479,7 @@ Tensor matmul(
     epi.idt = idt;
     epi.bias = bias.has_value();
     epi.bdt = bias.has_value() ? dt_of(bias->dtype()) : prim::Dt::BF16;
+    epi.tra = tra;  // NAT-4
     // ISR-5 (_l1s.matmul w.out_geo): the planner prices an L1-sharded output's writes on their routes to its shard
     // cores, so the geometry the output will have is part of the plan and its key
     std::string og_sig;
@@ -493,7 +502,7 @@ Tensor matmul(
         }
     }
     const Key key{M, th, tile.get_width(), in_l1, out_l1, in_sh, out_sh, activation.value_or(""), uint8_t(odt),
-                  force.value_or(""), out_sig, uint8_t(idt), bias.has_value(), uint8_t(epi.bdt), og_sig};
+                  force.value_or(""), out_sig, uint8_t(idt), bias.has_value(), uint8_t(epi.bdt), og_sig, tra};
     auto& cache = cache_of(*layout);
     std::shared_ptr<const Entry> e;
     {
@@ -523,7 +532,7 @@ Tensor matmul(
     }
     // NAT: the call, and whether its bias was fused (recorded on the weight's last call for matmul_io)
     auto launch_rec = [&](const Entry& en) {
-        Tensor y = launch(en, a, w, layout, activation, odt, omc, output, kernel_dir, arg_tables, th, force, bias);
+        Tensor y = launch(en, a, w, layout, activation, odt, omc, output, kernel_dir, arg_tables, th, force, bias, tra);
         if (bias.has_value()) {
             std::lock_guard<std::mutex> lock(cache.mu);
             if (cache.last) {
@@ -616,6 +625,18 @@ bool last_bias_fused(const prim::WeightLayout& w) {
     auto& cache = cache_of(w);
     std::lock_guard<std::mutex> lock(cache.mu);
     return cache.last && cache.last->bias_fused;
+}
+
+void share_last(const prim::WeightLayout& from, const prim::WeightLayout& to) {
+    std::optional<Last> L;
+    {
+        auto& c = cache_of(from);
+        std::lock_guard<std::mutex> lock(c.mu);
+        L = c.last;
+    }
+    auto& c = cache_of(to);
+    std::lock_guard<std::mutex> lock(c.mu);
+    c.last = L;
 }
 
 void set_last_io(const prim::WeightLayout& w, const std::vector<std::string>& io) {

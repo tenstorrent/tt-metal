@@ -31,6 +31,7 @@ uint32_t tile_bytes(WeightDtype d) {
         case WeightDtype::BF16: return 2048;
         case WeightDtype::BF8: return 1088;
         case WeightDtype::BF4: return 576;
+        case WeightDtype::FP32: return 4096;
     }
     return 0;
 }

@@ -105,6 +105,13 @@ void kernel_main() {
     const uint32_t boff = get_arg_val<uint32_t>(29);
     const uint32_t blk = m_r * kb;
     const uint32_t act_tb = get_tile_size(cb_in0);
+#ifdef AMM_IN_PSTRIDE
+    // NAT-4 (NAT-5): a block-float input in 16 / 8-row tiles: its pages (544 / 272 B) sit at the buffer's aligned page
+    // size in each bank (DRAM: 64 B aligned), so the bank offsets step by that, one read per page
+    constexpr uint32_t a_ps = AMM_IN_PSTRIDE;
+#else
+    const uint32_t a_ps = act_tb;
+#endif
     const uint32_t blk_bytes = blk * act_tb;
     const bool resident = nb <= Da;
     const uint32_t credit_addr = get_semaphore(sem_credit_id);
@@ -184,6 +191,12 @@ void kernel_main() {
                                     noc_async_read(get_noc_addr_from_bank_id<true>(dbank, a_), l1, 1024);
                                     l1 += act_tb;
                                 }
+#elif defined(AMM_IN_PSTRIDE)
+                                uint32_t a_ = in_addr + ((mt0 + m) * KT8 + j) * a_ps;
+                                for (uint32_t i = 0; i < nt; ++i, a_ += a_ps) {
+                                    noc_async_read(get_noc_addr_from_bank_id<true>(dbank, a_), l1, act_tb);
+                                    l1 += act_tb;
+                                }
 #else
                                 noc_async_read(
                                     get_noc_addr_from_bank_id<true>(dbank, in_addr + ((mt0 + m) * KT8 + j) * act_tb),
@@ -201,7 +214,7 @@ void kernel_main() {
 #else
                                 constexpr uint32_t pg = 0;
                                 const uint32_t page0 = (mt0 + m) * Kt_in + 8 * j + dbank;
-                                uint32_t bank = page0 % IN_NBANKS, off = in_addr + (page0 / IN_NBANKS) * act_tb;
+                                uint32_t bank = page0 % IN_NBANKS, off = in_addr + (page0 / IN_NBANKS) * a_ps;
 #endif
                                 for (uint32_t i = 0; i < nt; ++i) {
                                     noc_async_read(get_noc_addr_from_bank_id < IN_DRAM == 1 > (bank, off), l1,
@@ -210,7 +223,7 @@ void kernel_main() {
                                     bank += 8;
                                     while (bank >= IN_NBANKS) {
                                         bank -= IN_NBANKS;
-                                        off += pg ? pg : act_tb;
+                                        off += pg ? pg : a_ps;
                                     }
                                 }
                             }
@@ -236,13 +249,13 @@ void kernel_main() {
 #else
                         const uint32_t page = (mt0 + m) * Kt_in + (b + boff) * kb;
                         uint32_t bank = page % IN_NBANKS;
-                        uint32_t off = in_addr + (page / IN_NBANKS) * act_tb;
+                        uint32_t off = in_addr + (page / IN_NBANKS) * a_ps;
                         for (uint32_t k = 0; k < kb; ++k) {
                             noc_async_read(get_noc_addr_from_bank_id < IN_DRAM == 1 > (bank, off), l1, act_tb);
                             l1 += act_tb;
                             if (++bank == IN_NBANKS) {
                                 bank = 0;
-                                off += act_tb;
+                                off += a_ps;
                             }
                         }
 #endif

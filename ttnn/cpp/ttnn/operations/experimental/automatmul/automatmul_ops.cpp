@@ -82,9 +82,10 @@ Tensor automatmul_matmul(
     const std::string& kernel_dir,
     bool arg_tables,
     const std::optional<Tensor>& bias,
-    bool transpose_a) {
+    bool transpose_a,
+    std::optional<tt::tt_metal::SubDeviceId> sub_device_id) {
     return amm::matmul_io(a, w, layout, activation, dtype, memory_config, output_tensor, bias, transpose_a, plan,
-                          kernel_dir, arg_tables);
+                          kernel_dir, arg_tables, sub_device_id);
 }
 
 Tensor automatmul_mlp_call(

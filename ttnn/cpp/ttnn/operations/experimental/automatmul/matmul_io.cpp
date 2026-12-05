@@ -15,9 +15,18 @@
 
 #include <cctype>
 #include <cstring>
+#include <map>
+#include <mutex>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <vector>
+
+#if __has_include(<tt-metalium/mesh/mesh_device.hpp>)  // tt-metal main (the old path warns there)
+#include <tt-metalium/mesh/mesh_device.hpp>
+#else
+#include <tt-metalium/mesh_device.hpp>
+#endif
 
 #include "device/amm_hw.hpp"
 #include "device/l1s/l1s_geometry.hpp"
@@ -146,6 +155,56 @@ operations::unary::EltwiseUnaryWithParam unary_of(const std::string& act) {
     refuse("activation " + act + " cannot follow a bias");
 }
 
+// NAT-4 sub_device_id: the weight layout as seen from a sub-device's worker rectangle [x0, x1] x [y0, y1]: grid gx / gy
+// the rectangle's size, co the rectangle's NoC coordinates (local (x, y) -> die (x + x0, y + y0)), ox / oy the origin
+// (the program factory translates the programs' cores by it), subdev (1D / 2D plans only). Cached per (weight layout,
+// rectangle) so a call signature is planned once; an entry whose weight layout is gone is rebuilt.
+std::shared_ptr<const prim::WeightLayout> sub_view(const std::shared_ptr<const prim::WeightLayout>& base,
+                                                   const tt::tt_metal::CoreRangeSet& cores) {
+    const auto bb = cores.bounding_box();
+    if (cores.num_cores() != bb.size()) {
+        refuse("sub_device_id: the sub-device's worker cores must form one rectangle (as tt-metal's 1D / 2D programs "
+               "need)");
+    }
+    const uint32_t x0 = bb.start_coord.x, y0 = bb.start_coord.y, x1 = bb.end_coord.x, y1 = bb.end_coord.y;
+    if (base->subdev || x1 >= base->gx || y1 >= base->gy) {
+        refuse("sub_device_id: the sub-device's rectangle is outside the weight's die grid");
+    }
+    using K = std::tuple<const prim::WeightLayout*, uint32_t, uint32_t, uint32_t, uint32_t>;
+    static std::mutex mu;
+    static std::map<K, std::pair<std::weak_ptr<const prim::WeightLayout>, std::shared_ptr<const prim::WeightLayout>>>
+        views;
+    std::lock_guard<std::mutex> lock(mu);
+    const K key{base.get(), x0, y0, x1, y1};
+    auto it = views.find(key);
+    if (it != views.end() && !it->second.first.expired() && it->second.first.lock() == base) {
+        return it->second.second;
+    }
+    auto v = std::make_shared<prim::WeightLayout>(*base);
+    v->call_cache.reset();  // (its own planned signatures)
+    v->cached_hash_ = 0;
+    v->gx = x1 - x0 + 1;
+    v->gy = y1 - y0 + 1;
+    v->ox = x0;
+    v->oy = y0;
+    v->subdev = true;
+    v->co.clear();
+    for (uint32_t y = 0; y < v->gy; ++y) {
+        for (uint32_t x = 0; x < v->gx; ++x) {
+            v->co[{x, y}] = base->co.at({x + x0, y + y0});
+        }
+    }
+    v->readers.clear();  // (bank anchors: BANDS / ROWS only, not planned on a sub-device)
+    for (const auto& r : base->readers) {
+        if (r[0] >= x0 && r[0] <= x1 && r[1] >= y0 && r[1] <= y1) {
+            v->readers.push_back({r[0] - x0, r[1] - y0, r[2], r[3]});
+        }
+    }
+    std::shared_ptr<const prim::WeightLayout> cv = v;
+    views[key] = {base, cv};
+    return cv;
+}
+
 // a view with a new logical / padded shape on the same buffer (tile layout: no data moves)
 Tensor view_as(const Tensor& t, const ttnn::Shape& logical, const ttnn::Shape& padded) {
     return ttnn::experimental::view(t, logical, padded);
@@ -225,8 +284,10 @@ Tensor io_impl(
                        "; ttnn cannot retile it on device correctly: pass 32x32 or 16x32 tiles");
             }
             if (a.dtype() != DataType::BFLOAT16 && a.dtype() != DataType::FLOAT32) {
-                a = keep(ttnn::typecast(a, DataType::BFLOAT16));
-                io.push_back(std::string("in0: ") + dt_name(a_dt0) + " -> bfloat16 (typecast)");
+                // (NAT round 3: ttnn::typecast of block-float tiny tiles returns wrong data on Blackhole)
+                refuse(std::string("a ") + dt_name(a.dtype()) + " activation in " + std::to_string(th) +
+                       "x32 tiles is read natively only by the decode plans (M <= 32, one batch); its retile through "
+                       "typecast returns wrong data on Blackhole: pass 32x32 tiles");
             }
             a = keep(ttnn::to_layout(ttnn::to_layout(a, Layout::ROW_MAJOR), Layout::TILE));
             io.push_back("in0: " + std::to_string(th) + "x" + std::to_string(tw) + " tiles -> 32x32 (to_layout x2)");
@@ -234,21 +295,37 @@ Tensor io_impl(
     }
     // bf16 / fp32 / bf8 / bf4 activations are unpacked by the kernels as given (NAT, IO-3) in 32x32 tiles; the
     // tiny-tile decode plans read bf16 only
-    if ((a.dtype() == DataType::BFLOAT8_B || a.dtype() == DataType::BFLOAT4_B) && a.tensor_spec().tile().get_height() != 32) {
-        // NAT round 3: ttnn::typecast of a block-float tensor in 16x32 / 8x32 tiles returns wrong data on Blackhole
-        // (BH Galaxy chip: PCC 0.02 / NaN against torch), so this conversion is refused rather than run (DESIGN NAT-5)
-        refuse(std::string("a ") + dt_name(a.dtype()) + " activation in " +
-               std::to_string(a.tensor_spec().tile().get_height()) +
-               "x32 tiles is not supported (its typecast to bfloat16 returns wrong data); pass 32x32 tiles or bfloat16");
+    if ((a.dtype() == DataType::BFLOAT8_B || a.dtype() == DataType::BFLOAT4_B) && a.tensor_spec().tile().get_height() == 8) {
+        // tt-metal refuses block-float activations in 8x32 tiles (matmul_device_operation.cpp:213), and ttnn::typecast
+        // of them returns wrong data on Blackhole (NAT round 3), so they stay refused
+        refuse(std::string("a ") + dt_name(a.dtype()) +
+               " activation in 8x32 tiles is not supported (tt-metal refuses it too); pass 16x32 / 32x32 tiles or bfloat16");
     }
-    if (a.dtype() != DataType::BFLOAT16 && a.tensor_spec().tile().get_height() != 32) {
+    // NAT-4 (NAT-5): block-float activations in 16x32 tiles are read as they are by the tiny-tile BANDS plans (the
+    // pages at the buffer's aligned page size); fp32 tiny tiles are typecast to bf16 (the tiny-tile plans' CB formats)
+    if (a.dtype() == DataType::FLOAT32 && a.tensor_spec().tile().get_height() != 32) {
         a = keep(ttnn::typecast(a, DataType::BFLOAT16));
         io.push_back(std::string("in0: ") + dt_name(a_dt0) + " in " + std::to_string(a.tensor_spec().tile().get_height()) +
                      "x32 tiles -> bfloat16 (typecast; the tiny-tile plans read bf16)");
     }
+    // NAT-4: transpose_a is read in place by the 1D / 2D programs (the tt in0 sender's swapped tile strides, the tiles
+    // transposed in compute, as tt-metal's 1D / 2D) for an interleaved [K, M] input in 32x32 tiles, one batch, an
+    // interleaved output; other transposed inputs (sharded, tiny tiles, batched) are transposed first
+    bool tra_native = false;
     if (transpose_a) {
-        a = keep(ttnn::transpose(a, -2, -1, interleaved(a.memory_config().buffer_type())));
-        io.push_back("in0: transpose_a (transpose)");
+        bool lead1 = true;
+        for (size_t i = 0; i + 2 < a.logical_shape().rank(); ++i) {
+            lead1 = lead1 && a.logical_shape()[i] == 1;
+        }
+        const MemoryConfig wmc0 =
+            output.has_value() ? output->memory_config() : memory_config.value_or(ttnn::DRAM_MEMORY_CONFIG);
+        tra_native = lead1 && layout->batch == 1 && !sharded(a.memory_config()) && !sharded(wmc0) &&
+                     a.tensor_spec().tile().get_height() == 32 && a.tensor_spec().tile().get_width() == 32;
+        if (!tra_native) {
+            a = keep(ttnn::transpose(a, -2, -1, interleaved(a.memory_config().buffer_type())));
+            io.push_back("in0: transpose_a (transpose; native only for an interleaved 32x32-tile input of one batch "
+                         "with an interleaved output)");
+        }
     }
     if (sharded(a.memory_config()) && a.memory_config().buffer_type() != BufferType::L1) {
         a = keep(ttnn::to_memory_config(a, ttnn::DRAM_MEMORY_CONFIG));
@@ -257,14 +334,15 @@ Tensor io_impl(
     const ttnn::Shape lshape = a.logical_shape(), pshape = a.padded_shape();
     const size_t rank = lshape.rank();
     const uint32_t th = a.tensor_spec().tile().get_height();
-    if (lshape[-1] != layout->K) {
-        refuse("input K = " + std::to_string(lshape[-1]) + " does not match weight K = " + std::to_string(layout->K));
+    const uint32_t a_K = tra_native ? lshape[-2] : lshape[-1];
+    if (a_K != layout->K) {
+        refuse("input K = " + std::to_string(a_K) + " does not match weight K = " + std::to_string(layout->K));
     }
     uint32_t B = 1;
     for (size_t i = 0; i + 2 < rank; ++i) {
         B *= lshape[i];
     }
-    const uint32_t M = lshape[-2], Mp = pshape[-2];
+    const uint32_t M = tra_native ? lshape[-1] : lshape[-2], Mp = tra_native ? pshape[-1] : pshape[-2];
     // NAT round 3: a batched weight [B, K, N] pairs batch b of the input with matrix b (no fold)
     if (layout->batch > 1 && B != layout->batch) {
         refuse("input batch " + std::to_string(B) + " does not match the batched weight's " + std::to_string(layout->batch));
@@ -350,7 +428,7 @@ Tensor io_impl(
         if (!ok) {
             std::string want = "[";
             for (size_t i = 0; i + 1 < rank; ++i) {
-                want += std::to_string(lshape[i]) + ", ";
+                want += std::to_string(i + 2 == rank ? M : lshape[i]) + ", ";
             }
             refuse("output_tensor must be " + want + std::to_string(out_N) + "] (the input's leading dims and M, the "
                    "weight's N)");
@@ -390,15 +468,16 @@ Tensor io_impl(
     std::optional<Tensor> yc;
     try {
         yc = matmul(a, w, layout, core_act, dt_of(core_dt), core_mc, core_out, force, kernel_dir, arg_tables,
-                    bias_try ? bias : std::nullopt);
+                    bias_try ? bias : std::nullopt, tra_native);
     } catch (const std::invalid_argument&) {
         if (th == 32 || !allow_tiny || force.has_value()) {
             throw;
         }
-        if (th != 16) {  // 8-row tiles: no correct device retile (see above)
-            refuse("no plan reads 8x32-tile inputs at M = " + std::to_string(M) +
-                   " for this weight (8-row tiles need M / 8 x the widest weight strip <= 8 tiles), and ttnn cannot "
-                   "retile 8x32 tiles on device correctly: pass 16x32 or 32x32 tiles");
+        if (th != 16 || a.dtype() == DataType::BFLOAT8_B || a.dtype() == DataType::BFLOAT4_B) {
+            // 8-row tiles, block-float 16-row tiles: no correct device retile (see above)
+            refuse("no plan reads " + std::to_string(th) + "x32-tile " + dt_name(a.dtype()) + " inputs at M = " +
+                   std::to_string(M) + " for this weight (tiny tiles need M / th x the widest weight strip <= 8 tiles), "
+                   "and ttnn cannot retile them on device correctly: pass 32x32 tiles");
         }
         // 8/16-row tiles the planner has no plan for at this M and weight (shape5: 8-row tiles need Mt x the widest
         // strip <= 8 tiles, and no K split): the same call on 32x32 tiles (nothing ran yet)
@@ -503,9 +582,19 @@ Tensor matmul_io(
     bool transpose_a,
     const std::optional<std::string>& force,
     const std::string& kernel_dir,
-    bool arg_tables) {
-    return io_detail::io_impl(a, w, layout, activation, dtype, memory_config, output, bias, transpose_a, force, kernel_dir,
-                   arg_tables, {}, true);
+    bool arg_tables,
+    std::optional<tt::tt_metal::SubDeviceId> sub_device_id) {
+    auto lay = layout;
+    if (sub_device_id.has_value()) {  // NAT-4: plan and run on the sub-device's worker rectangle
+        const auto cores = a.device()->worker_cores(tt::tt_metal::HalProgrammableCoreType::TENSIX, *sub_device_id);
+        lay = io_detail::sub_view(layout, cores);
+    }
+    Tensor y = io_detail::io_impl(a, w, lay, activation, dtype, memory_config, output, bias, transpose_a, force,
+                                  kernel_dir, arg_tables, {}, true);
+    if (lay != layout) {
+        share_last(*lay, *layout);
+    }
+    return y;
 }
 
 }  // namespace ttnn::experimental::automatmul

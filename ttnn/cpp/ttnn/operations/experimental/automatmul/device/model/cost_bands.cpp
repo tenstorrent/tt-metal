@@ -200,7 +200,9 @@ std::map<uint32_t, uint32_t> door_vcs(const WeightLayout& w, const std::vector<s
 }
 
 std::string dtype_name(const WeightLayout& w) {
-    return w.tb == 2048 ? "bf16" : (w.tb == 576 ? "bf4" : "bf8");
+    // NAT-4: a float32 weight (4096 B tiles) unpacks to tf32 in SrcA like bf16: the bf16 math tables (fidelity phases);
+    // its bytes are priced through w.tb
+    return w.tb >= 2048 ? "bf16" : (w.tb == 576 ? "bf4" : "bf8");
 }
 
 std::string fid_name(Fidelity f) {

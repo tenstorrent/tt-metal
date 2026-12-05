@@ -470,11 +470,32 @@ double ch_time_us(const Cfg& cfg, int64_t ibw, int64_t w_tb, const Segs& segs, d
     return std::max(ch, double(ibw * lay.link_max) / (C::LINK_B_CLK * fk));
 }
 
+// NAT-4: an L1 weight read tile by tile: page p (k Nt + c, or c Kt + k for [N, K]) is served by L1 bank p % l1b, one
+// target service (noc::T_SVC_L1) plus the response's flits per request; every slice reads the same K block at once.
+// -> the busiest bank's serving time per block (us)
+double l1_serve_us(const Cfg& cfg, int64_t Nt, int64_t ibw, int64_t w_tb, double f) {
+    std::vector<int64_t> cnt(cfg.l1b, 0);
+    for (int64_t c = 0; c < Nt; ++c) {
+        for (int64_t k = 0; k < ibw; ++k) {
+            cnt[(cfg.trb ? c * int64_t(cfg.kt) + k : k * Nt + c) % cfg.l1b] += 1;
+        }
+    }
+    const double svc = double(noc::T_SVC_L1) + double(noc::flits(double(w_tb)));
+    return double(*std::max_element(cnt.begin(), cnt.end())) * svc / (f * 1e3);
+}
+
 std::tuple<double, double, int64_t> in1_block_us(
     const Cfg& cfg, int64_t pcn, int64_t n, int64_t Nt, int64_t ibw, int64_t w_tb, const Segs& segs, double f,
     double act_b, std::optional<double> req_us, bool lb) {
     const double fk = f * 1e3;
     const auto s = in1_shape(pcn, n, Nt, ibw, w_tb, segs, cfg.w_interleaved, &cfg);
+    if (cfg.l1b) {  // NAT-4: an L1 weight: no DRAM channel for it (the activation's DRAM pages still are), L1 banks
+        const double req = req_us.has_value() ? *req_us : C::C_REQ_IN1 / fk;
+        const double core = std::max(double(s.link) / (C::LINK_B_CLK * fk), double(s.nreq_max) * req);
+        const double ch = std::max(act_b ? act_b / (ch_blind(double(w_tb), CH_MED()) * fk) : 0.0,
+                                   l1_serve_us(cfg, Nt, ibw, w_tb, f));
+        return {core, ch, s.nreq_max};
+    }
     const double per = double(s.link) / (C::RD1_GBPS * 1e3);
     const double req = req_us.has_value() ? *req_us : C::C_REQ_IN1 / fk;
     const double core = std::max({double(s.link) / (C::LINK_B_CLK * fk), double(s.nreq_max) * req, per});
@@ -823,6 +844,13 @@ std::vector<Cfg> candidates(int64_t Mt, int64_t Kt, int64_t Nt, const std::strin
                     if (!sl || (in0 && sl->first < 3)) {
                         continue;  // "amm" with 2 slots is the "tt" sender's schedule
                     }
+                    if (in0 && kw.tra) {
+                        continue;  // NAT-4: transpose_a swaps the tt sender's strides (automatmul's walks [M, K])
+                    }
+                    if (kw.tra && Mt * ibw * int64_t(sl->first) * kw.atb + pcn * ibw * int64_t(sl->second) * w_tb +
+                                          Mt * pcn * (int64_t(kw.ocb) + 4096) + Mt * ibw * kw.atb > budget) {
+                        continue;  // NAT-4: the transposed in0 block's CB
+                    }
                     for (const auto& [sh, sw, pad] : subs) {
                         // NAT: a fused bias's CBs (the bias row, the bias pass's fp32 scratch subblock)
                         if (kw.bias && Mt * ibw * int64_t(sl->first) * kw.atb + pcn * ibw * int64_t(sl->second) * w_tb +
@@ -858,6 +886,8 @@ std::vector<Cfg> candidates(int64_t Mt, int64_t Kt, int64_t Nt, const std::strin
                                 c.il = kw.il;
                                 c.trb = kw.trb;
                                 c.kt = uint32_t(Kt);
+                                c.tra = kw.tra;
+                                c.l1b = kw.l1b;
                                 c.geo = kw.geo;
                                 if (kw.oscale != 1.0) {
                                     c.oscale = kw.oscale;
@@ -963,7 +993,8 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
 
     // ---- compute
     const double cyc = c2::pair_cycles(dtype, sh, sw, fid, w_tb, ibw);
-    const double t_blk = (double(Mt * pcn * ibw) * cyc + c2::c_blk(sh * sw, 0, false) + C::C_NOCW) / fk;
+    const double t_blk = (double(Mt * pcn * ibw) * cyc + c2::c_blk(sh * sw, 0, false) + C::C_NOCW +
+                          (cfg.tra ? cost2d::tra_pass_cycles(double(Mt * ibw)) : 0.0)) / fk;  // NAT-4: transpose_a
     const double rl_cyc = nb >= 2 ? c2::reload_cycles(Mt * pcn) : 0.0;
     const double reload = rl_cyc / fk;
     const int64_t nsub = (Mt / sh) * (pcn / sw);
@@ -1134,7 +1165,8 @@ double lower_bound(int64_t Mt, int64_t Kt, int64_t Nt, const std::string& fid, c
     const double f = C::F_MAX;
     const double fk = f * 1e3;
     const double cyc = c2::pair_cycles(dtype, sh, sw, fid, w_tb, ibw);
-    const double blk = (double(Mt * pcn * ibw) * cyc + c2::c_blk(sh * sw, 0, false) + C::C_NOCW) / fk;
+    const double blk = (double(Mt * pcn * ibw) * cyc + c2::c_blk(sh * sw, 0, false) + C::C_NOCW +
+                        (cfg.tra ? cost2d::tra_pass_cycles(double(Mt * ibw)) : 0.0)) / fk;  // NAT-4: transpose_a
     const double comp = double(nb) * blk + (nb >= 2 ? c2::reload_cycles(Mt * pcn) / fk : 0.0) +
                         (cfg.bias ? double((Mt / sh) * (pcn / sw)) * cost2d::bias_sub_cycles(double(sh * sw)) / fk
                                   : 0.0);  // NAT: the bias pass per subblock
@@ -1275,7 +1307,7 @@ bool enabled() {
 std::optional<Choice> plan(const WeightLayout& w, const cost::CostEpi& epi, std::optional<uint32_t> cb_room,
                            uint32_t M, bool in_l1, bool out_l1, std::optional<double> bound, bool w_interleaved) {
     const int64_t Mt = cdiv(M, 32);
-    if (!(mt_min(w) <= Mt && Mt <= MT_MAX) || w.Kt < 1) {
+    if (!(mt_min(w, epi.tra) <= Mt && Mt <= MT_MAX) || w.Kt < 1) {
         return std::nullopt;
     }
     CandKw kw;  // dict(places=PLANNER_PLACES) + _cand_kw() + geo + w_interleaved + epi_kw
@@ -1311,6 +1343,11 @@ std::optional<Choice> plan(const WeightLayout& w, const cost::CostEpi& epi, std:
     kw.w_interleaved = w_interleaved || w.il || (w.out_perm != 0 && w.num_devices == 1);
     kw.il = w.il;
     kw.trb = w.trb;
+    kw.tra = epi.tra;        // NAT-4
+    kw.l1b = w.l1_banks;     // NAT-4
+    if (kw.tra) {
+        kw.in0s = {false};
+    }
     const double osc = hw::out_scale(epi.act, epi.odt);
     if (hw::is_pair(epi.act) || osc != 1.0) {
         kw.pair = hw::is_pair(epi.act);

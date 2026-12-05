@@ -331,6 +331,31 @@ struct In1Shape {
 // one K block (all column senders read the same block at once): row-major [K, N] page k Nt + n, [N, K] page n Kt + k
 // (a block of ibw < 8 rows sits in ibw banks when Kt % 8 == 0). Its own function: the 2D cycle model's strip shape
 // (in1_shape) calls it for il weights only.
+// NAT-4: the same read from an L1 weight: page p is served by L1 bank p % l1b (interleaved; a sharded weight's
+// pages taken as spread over its l1b shard cores the same way), one target service (noc::T_SVC_L1) and the
+// response's flits per request at the bank's core, at AICLK f; no DRAM channel
+In1Shape in1_shape_l1(int64_t pcn, int64_t nbx, int64_t nt0, int64_t Nt, int64_t Nt_full, int64_t ibw, int64_t w_tb,
+                      bool trb, int64_t Kt, uint32_t l1b, double f) {
+    std::vector<double> occ(l1b, 0.0);
+    int64_t nreq_max = 0, tot = 0, link = 0;
+    const double svc = (double(noc::T_SVC_L1) + double(noc::flits(double(w_tb)))) / (f * 1e3);
+    for (int64_t x = 0; x < nbx; ++x) {
+        const int64_t n0 = nt0 + x * pcn, n1 = nt0 + std::min(Nt, (x + 1) * pcn);
+        int64_t nreq = 0, b = 0;
+        for (int64_t n = n0; n < n1; ++n) {
+            for (int64_t k = 0; k < ibw; ++k) {
+                occ[(trb ? n * Kt + k : k * Nt_full + n) % l1b] += svc;
+                nreq += 1;
+                b += w_tb;
+            }
+        }
+        nreq_max = std::max(nreq_max, nreq);
+        tot += b;
+        link = std::max(link, b);
+    }
+    return {double(link), nreq_max, double(tot), *std::max_element(occ.begin(), occ.end())};
+}
+
 In1Shape in1_shape_il(int64_t pcn, int64_t nbx, int64_t nt0, int64_t Nt, int64_t Nt_full, int64_t ibw, int64_t w_tb,
                       bool trb, int64_t Kt) {
     std::array<double, 8> occ{};
@@ -353,7 +378,10 @@ In1Shape in1_shape_il(int64_t pcn, int64_t nbx, int64_t nt0, int64_t Nt, int64_t
 }
 
 In1Shape in1_shape(int64_t pcn, int64_t nbx, int64_t nt0, int64_t Nt, int64_t Nt_full, int64_t ibw, int64_t w_tb,
-                   bool il = false, bool trb = false, int64_t Kt = 0) {
+                   bool il = false, bool trb = false, int64_t Kt = 0, uint32_t l1b = 0, double f = 1.0) {
+    if (il && l1b) {
+        return in1_shape_l1(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, trb, Kt, l1b, f);
+    }
     if (il) {
         return in1_shape_il(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, trb, Kt);
     }
@@ -380,8 +408,9 @@ In1Shape in1_shape(int64_t pcn, int64_t nbx, int64_t nt0, int64_t Nt, int64_t Nt
 }
 
 double in1_block_us(int64_t pcn, int64_t nbx, int64_t nt0, int64_t Nt, int64_t Nt_full, int64_t ibw, int64_t w_tb,
-                    double f, double req_us, bool tr, bool il = false, bool trb = false, int64_t Kt = 0) {
-    const auto s = in1_shape(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, il, trb, Kt);
+                    double f, double req_us, bool tr, bool il = false, bool trb = false, int64_t Kt = 0,
+                    uint32_t l1b = 0) {
+    const auto s = in1_shape(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, il, trb, Kt, l1b, f);
     double agg, per;
     if (!tr) {  // IN1_R0AGG
         agg = r0_bclk(nbx) * f;
@@ -419,7 +448,7 @@ double in0_bank_balance(int64_t Mt, int64_t Kt, int64_t ibw, int64_t nb) {
     return t / double(bal.size());
 }
 
-std::string tb_name(uint32_t w_tb) { return w_tb == 2048 ? "bf16" : (w_tb == 576 ? "bf4" : "bf8"); }
+std::string tb_name(uint32_t w_tb) { return w_tb >= 2048 ? "bf16" : (w_tb == 576 ? "bf4" : "bf8"); }  // (NAT-4: fp32 as bf16)
 
 double out_l1(uint32_t ocb) { return double(ocb + 4096); }  // OUT_IN_PARTIALS off
 
@@ -447,6 +476,13 @@ double in0_shard_cap(double r0, const Io& io, int64_t pcm, int64_t ibw, int64_t 
 // an accumulating pack (43.3), a copy pass (59) and one more unpack (16), per pass 370 [A: BANDS-measured, the 2D
 // kernel's pass not measured]
 double bias_sub_cycles(double tiles) { return tiles * (43.3 + 59.0 + 16.0) + 370.0; }
+// NAT-4: transpose_a's pass (tt-metal's transpose_tile_block, 4 tiles per Dst acquire): per tile the packer's tile pack
+// (59 cycles, the copy-out pack of bias_sub_cycles) bounds the unpack-with-transpose and the datacopy it overlaps;
+// per block the two reconfigurations and the matmul re-init (C_TR_BLK). [A] until tra_probe measures them.
+double tra_pass_cycles(double n) {
+    constexpr double C_TR_TILE = 59.0, C_TR_BLK = 120.0;
+    return n * C_TR_TILE + C_TR_BLK;
+}
 
 double period(double span, uint32_t cores) {
     return std::max(C::FLOOR_A + C::FLOOR_B * cores, span + C::OVH_A + C::OVH_B * cores);
@@ -531,8 +567,8 @@ std::pair<double, Terms> simulate(
         in0_gbps = std::min(agg, double(n0s * nby) * B0 / (tb_ * 1e3));
     }
     const double req1 = in1_req_us(f, in0_gbps, atb);
-    const double rd1 = in1_block_us(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, f, req1, tr, cfg.il, cfg.trb, Kt);
-    const auto shp = in1_shape(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, cfg.il, cfg.trb, Kt);
+    const double rd1 = in1_block_us(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, f, req1, tr, cfg.il, cfg.trb, Kt, cfg.l1b);
+    const auto shp = in1_shape(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, cfg.il, cfg.trb, Kt, cfg.l1b, f);
     // PF4 (N16-1): one reader's own floor for a block (its column link, its request issue)
     const double rd1_own = std::max(double(shp.link) / (C::LINK_B_CLK * f * 1e3), double(shp.nreq_max) * req1);
     const int64_t nreq1 = shp.nreq_max;
@@ -563,7 +599,8 @@ std::pair<double, Terms> simulate(
     }
     // ---- compute
     const double cyc = cfg_pair_cycles(dtype, cfg, fid, w_tb, ibw);
-    const double blk_cyc = double(pcm * pcn * ibw) * cyc + c_blk(sh * sw, nb) + (cores > 1 ? C::C_NOCW : 0.0);
+    const double blk_cyc = double(pcm * pcn * ibw) * cyc + c_blk(sh * sw, nb) + (cores > 1 ? C::C_NOCW : 0.0) +
+                           (cfg.tra ? tra_pass_cycles(double(pcm * ibw)) : 0.0);  // NAT-4: transpose_a
     const double t_blk = blk_cyc / fk;
     const int64_t nsub = n_subblocks(cfg);
     const double rl_cyc = nb >= 2 ? reload_cycles(pcm * pcn) : 0.0;
@@ -940,7 +977,8 @@ std::pair<double, double> lower_bound(
     const std::string dtype = dtype_in.empty() ? tb_name(w_tb) : dtype_in;
     const bool din = io.din, dout = io.dout;
     const double cyc = cfg_pair_cycles(dtype, cfg, fid, w_tb, ibw);
-    const double blk_cyc = double(pcm * pcn * ibw) * cyc + c_blk(sh * sw, nb) + (cores > 1 ? C::C_NOCW : 0.0);
+    const double blk_cyc = double(pcm * pcn * ibw) * cyc + c_blk(sh * sw, nb) + (cores > 1 ? C::C_NOCW : 0.0) +
+                           (cfg.tra ? tra_pass_cycles(double(pcm * ibw)) : 0.0);  // NAT-4: transpose_a
     const double rl_cyc = nb >= 2 ? reload_cycles(pcm * pcn) : 0.0;
     const double comp_cyc = double(nob) * (double(nb) * blk_cyc + rl_cyc) +
                             (cfg.bias ? double(n_subblocks(cfg)) * bias_sub_cycles(double(sh * sw)) : 0.0);  // NAT
@@ -982,7 +1020,7 @@ std::pair<double, double> lower_bound(
             s0 = std::max(s0, L0 + double(nby * nbt) * B0 / (agg * 1e3));
         }
         const double rd1 =
-            in1_block_us(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, f, in1_req_us(f, 0.0, atb), tr, cfg.il, cfg.trb, Kt);
+            in1_block_us(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, f, in1_req_us(f, 0.0, atb), tr, cfg.il, cfg.trb, Kt, cfg.l1b);
         const double mc1 = tr ? mcast_us(B1, nby - 1, C::H_WRONG, f) : mcast_col_us(B1, nby - 1, f);
         const double L1b = C::L_RD_IN1;
         double s1 = nslot1 > 2 ? L1b + double(nbt) * rd1 : double(nbt) * (L1b + rd1 + mc1);
@@ -1000,8 +1038,9 @@ std::pair<double, double> lower_bound(
     double busy = double(nob) * kernel_busy(dtype, fid, sh, sw, pcm, pcn, Kt, nb, cyc, rl_cyc, cores);
     const double A_b = double(nobw * Mt * Kt) * atb, W_b = double(nobm * Kt * Nt * w_tb),
                  O_b = double(Mt * Nt * 2048) * osc;
-    busy += C::DRAM_CYC_PER_B * (W_b + (din ? A_b : 0.0) + (dout ? O_b : 0.0));
-    busy += C::NOC_CYC_PER_B * ((nbx > 1 ? A_b : 0.0) + (nby > 1 ? W_b : 0.0) + (din ? 0.0 : A_b) + (dout ? 0.0 : O_b));
+    busy += C::DRAM_CYC_PER_B * ((cfg.l1b ? 0.0 : W_b) + (din ? A_b : 0.0) + (dout ? O_b : 0.0));
+    busy += C::NOC_CYC_PER_B * ((nbx > 1 ? A_b : 0.0) + (nby > 1 ? W_b : 0.0) + (din ? 0.0 : A_b) + (dout ? 0.0 : O_b) +
+                                (cfg.l1b ? W_b : 0.0));  // (NAT-4: an L1 weight's bytes cross the NoC only)
     auto h = [&](double T) { return period(span_at(clk::clock(dtype, fid, busy / (T * 1e3))), cores); };
     double hi = h(T0);
     double lo = T0;
@@ -1038,7 +1077,7 @@ std::vector<Cfg> candidates_one(
     const bool pair = kw.pair;
     auto ev = [&](int64_t d) { return !pair || d % 2 == 0; };
     std::vector<bool> in0s{false, true};  // ("tt", "amm")
-    if (kw.tt_only) {
+    if (kw.tt_only || kw.tra) {  // (NAT-4: transpose_a reads in0 with the tt sender's swapped strides)
         in0s = {false};
     }
     if (nob * nobw > 1 || kw.amm_only) {
@@ -1123,7 +1162,8 @@ std::vector<Cfg> candidates_one(
                                 const int64_t s1 = ra ? in1_slots(nb) : std::min<int64_t>(nb, 2);
                                 // the output CB keeps one full sw-wide slot per subblock (program_2d pcno_cb, VOC)
                                 const int64_t pcn_o = cdiv(pcn, sw_) * sw_;
-                                const double bias_b = kw.bias ? double(pcn * kw.bias_tb + sh_ * sw_ * 4096) : 0.0;
+                                const double bias_b = (kw.bias ? double(pcn * kw.bias_tb + sh_ * sw_ * 4096) : 0.0) +
+                                                      (kw.tra ? double(pcm * ibw * 2 * kw.atb) : 0.0);  // NAT-4
                                 if (double(pcm * ibw * 2 * kw.atb + s1 * pcn * ibw * w_tb) + double(pcm * pcn) * out_l1(kw.ocb) +
                                         double(pcm * (pcn_o - pcn) * kw.ocb) + bias_b >
                                     double(budget)) {
@@ -1157,6 +1197,8 @@ std::vector<Cfg> candidates_one(
                                 c.bias = kw.bias;
                                 c.il = kw.il;
                                 c.trb = kw.trb;
+                                c.l1b = kw.l1b;
+                                c.tra = kw.tra;
                                 c.bias_tb = kw.bias_tb;
                                 c.rem = rw;
                                 c.tr = tr;

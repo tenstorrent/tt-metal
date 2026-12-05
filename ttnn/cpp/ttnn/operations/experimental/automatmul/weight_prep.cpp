@@ -17,6 +17,11 @@
 #include <tt-metalium/mesh_device.hpp>
 #endif
 
+#if __has_include(<tt-metalium/mesh/allocator.hpp>)  // tt-metal main (the old path warns there)
+#include <tt-metalium/mesh/allocator.hpp>
+#else
+#include <tt-metalium/allocator.hpp>
+#endif
 #include "device/amm_hw.hpp"
 #include "device/arg_tables.hpp"
 #include "die_contour.hpp"
@@ -36,7 +41,8 @@ prim::WeightDtype wdt(DataType d) {
         case DataType::BFLOAT16: return prim::WeightDtype::BF16;
         case DataType::BFLOAT8_B: return prim::WeightDtype::BF8;
         case DataType::BFLOAT4_B: return prim::WeightDtype::BF4;
-        default: TT_THROW("automatmul: weight dtype must be bfloat16, bfloat8_b or bfloat4_b");
+        case DataType::FLOAT32: return prim::WeightDtype::FP32;  // NAT-4: a float32 weight read in place
+        default: TT_THROW("automatmul: weight dtype must be bfloat16, bfloat8_b, bfloat4_b or float32");
     }
 }
 
@@ -219,20 +225,19 @@ LayoutPtr wrap_weight(const Tensor& t, prim::Fidelity fid, bool transposed) {
     auto w = std::make_shared<prim::WeightLayout>();
     const auto mc = t.memory_config();
     auto refuse = [](const std::string& m) { throw std::invalid_argument("automatmul: " + m); };
-    if (mc.buffer_type() != BufferType::DRAM) {
-        refuse("a device weight must be in DRAM");
-    }
+    // NAT-4: a weight in L1 (interleaved or sharded, as tt-metal's matmul takes it) is read in place tile by tile
+    const bool in_l1 = mc.buffer_type() == BufferType::L1;
     const auto tl = t.tensor_spec().tile();
     if (t.layout() != Layout::TILE || tl.get_height() != 32 || tl.get_width() != 32) {  // FIX-6
-        refuse("weight must be bfloat16 / bfloat8_b / bfloat4_b in TILE layout with 32x32 tiles");
+        refuse("weight must be bfloat16 / bfloat8_b / bfloat4_b / float32 in TILE layout with 32x32 tiles");
     }
     const auto& ls = t.logical_shape();
     uint32_t batch = 1;  // NAT round 3: [..., B, K, N] -> B independent [K, N] matrices (the batched mode)
     for (size_t i = 0; i + 2 < ls.rank(); ++i) {
         batch *= ls[i];
     }
-    if (batch > 1 && mc.memory_layout() != TensorMemoryLayout::INTERLEAVED &&
-        mc.memory_layout() != TensorMemoryLayout::HEIGHT_SHARDED) {
+    if (batch > 1 && (in_l1 || (mc.memory_layout() != TensorMemoryLayout::INTERLEAVED &&
+                                mc.memory_layout() != TensorMemoryLayout::HEIGHT_SHARDED))) {
         refuse("a batched weight [..., B, K, N] is read in place when DRAM interleaved or DRAM HEIGHT_SHARDED (whole "
                "batches per bank, tt-metal's batched DRAM-sharded weight)");
     }
@@ -246,6 +251,29 @@ LayoutPtr wrap_weight(const Tensor& t, prim::Fidelity fid, bool transposed) {
     w->wdtype = wdt(t.dtype());
     w->fidelity = fid;
     w->tb = prim::hw::tile_bytes(w->wdtype);
+    if (batch == 1 && (in_l1 || w->wdtype == prim::WeightDtype::FP32)) {
+        // NAT-4: an L1 weight (interleaved or sharded) and a float32 weight are read tile by tile through the weight's
+        // TensorAccessor (1D / 2D; [N, K] with transpose_b as the DRAM-interleaved one), as tt-metal's 1D / 2D read
+        // them. An interleaved L1 weight's pages rotate over the L1 banks (their serving is priced, l1_banks).
+        if (ps[-2] % 32 || ps[-1] % 32) {
+            refuse("a weight read tile by tile needs whole tiles");
+        }
+        if (transposed && mc.memory_layout() != TensorMemoryLayout::INTERLEAVED) {
+            refuse("transpose_b reads an interleaved [N, K] weight in place; convert this sharded one with "
+                   "ttnn.experimental.automatmul.prepare_weight(device, w, transpose_b=True)");
+        }
+        w->Nt = Np / 32;
+        w->il = true;
+        w->trb = transposed;
+        w->out_perm = 0;
+        if (in_l1) {
+            w->l1_banks = mc.memory_layout() == TensorMemoryLayout::INTERLEAVED
+                              ? t.device()->allocator()->get_num_banks(BufferType::L1)
+                              : (mc.shard_spec().has_value() ? mc.shard_spec()->grid.num_cores() : 1u);
+        }
+        probe_geometry(t.device(), *w);
+        return w;
+    }
     if (transposed && mc.memory_layout() != TensorMemoryLayout::INTERLEAVED) {
         refuse("transpose_b reads a DRAM-interleaved [N, K] weight in place; convert this one with "
                "ttnn.experimental.automatmul.prepare_weight(device, w, transpose_b=True)");

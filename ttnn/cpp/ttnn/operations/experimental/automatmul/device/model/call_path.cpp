@@ -74,7 +74,8 @@ CallPlan plan_call(
     // (the half-tile view reads / writes the top or bottom 16 rows of a 32-row tile as contiguous bytes: bf16 / fp32
     // only; a block-float tile keeps its exponents apart from its mantissas)
     // (a fused bias needs 32-row tiles: its bias CB holds 32-row bf16 tiles)
-    const bool half_ok = epi.idt == Dt::BF16 && (epi.odt == Dt::BF16 || epi.odt == Dt::FP32) && !epi.bias && !w.il;
+    const bool half_ok = epi.idt == Dt::BF16 && (epi.odt == Dt::BF16 || epi.odt == Dt::FP32) && !epi.bias && !w.il &&
+                         !epi.tra && !w.subdev;  // (NAT-4: 1D / 2D only)
     if (std::holds_alternative<std::monostate>(force) && th == 32 && M <= 16 && half_ok) {
         CostEpi e16 = epi;
         e16.half32 = true;

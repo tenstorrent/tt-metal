@@ -32,6 +32,7 @@ tt::DataFormat weight_format(WeightDtype d) {
         case WeightDtype::BF16: return tt::DataFormat::Float16_b;
         case WeightDtype::BF8: return tt::DataFormat::Bfp8_b;
         case WeightDtype::BF4: return tt::DataFormat::Bfp4_b;
+        case WeightDtype::FP32: return tt::DataFormat::Float32;  // NAT-4
     }
     return tt::DataFormat::Invalid;
 }
@@ -524,6 +525,10 @@ BandsProgram build_bands_program(
     }
     if (epi.bias) {
         ak.defines.emplace_back("AMM_BIAS", std::to_string(cb_bias));
+    }
+    if (!gather && io.a_pstride && io.a_pstride != act_tb && io.in_tile_h == th) {
+        // NAT-4 (NAT-5): block-float pages in 16 / 8-row tiles sit at the buffer's aligned page size in each bank
+        ak.defines.emplace_back("AMM_IN_PSTRIDE", std::to_string(io.a_pstride));
     }
     if (!gather && th == 16 && io.in_tile_h == 32) {  // half_defines: the 16-row view of a 32-row input
         ak.defines.emplace_back("ROWS_HALF", "1");

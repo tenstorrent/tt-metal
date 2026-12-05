@@ -80,6 +80,7 @@ tt::DataFormat weight_format(WeightDtype d) {
         case WeightDtype::BF16: return tt::DataFormat::Float16_b;
         case WeightDtype::BF8: return tt::DataFormat::Bfp8_b;
         case WeightDtype::BF4: return tt::DataFormat::Bfp4_b;
+        case WeightDtype::FP32: return tt::DataFormat::Float32;  // NAT-4
     }
     return tt::DataFormat::Invalid;
 }

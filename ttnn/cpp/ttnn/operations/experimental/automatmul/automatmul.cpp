@@ -101,6 +101,24 @@ tt::tt_metal::TensorSpec bands_output_spec(
             MemoryConfig(TensorMemoryLayout::INTERLEAVED, out_buffer)));
 }
 
+// NAT-4 transpose_a: a is [..., K, M]: the output is [..., M, N] (32x32 tiles)
+tt::tt_metal::TensorSpec tra_output_spec(
+    const Tensor& a,
+    const ttnn::experimental::prim::automatmul::WeightLayout& w,
+    const ttnn::experimental::prim::automatmul::Epilogue& epi,
+    tt::tt_metal::BufferType out_buffer) {
+    namespace hw = ttnn::experimental::prim::automatmul::hw;
+    ttnn::Shape shape = a.logical_shape();
+    shape[shape.rank() - 2] = a.logical_shape()[-1];
+    shape[shape.rank() - 1] = hw::is_pair(epi.act) ? w.n_half : w.N;
+    using namespace tt::tt_metal;
+    return TensorSpec(
+        shape,
+        TensorLayout(
+            data_type_of(epi.odt), PageConfig(Layout::TILE, Tile({32, 32})),
+            MemoryConfig(TensorMemoryLayout::INTERLEAVED, out_buffer)));
+}
+
 Tensor automatmul_bands(
     const Tensor& a,
     const Tensor& w,
@@ -145,7 +163,8 @@ Tensor automatmul_2d(
     const std::string& kernel_dir,
     const std::optional<Tensor>& output,
     bool arg_tables,
-    const std::optional<Tensor>& bias) {
+    const std::optional<Tensor>& bias,
+    bool transpose_a) {
     namespace prim = ttnn::experimental::prim::automatmul;
     TT_FATAL(!chunks.empty(), "automatmul 2D: no chunks");
     prim::NativeLaunch L;
@@ -156,12 +175,15 @@ Tensor automatmul_2d(
     L.epi.bias = bias.has_value();
     L.epi.bdt = bias.has_value() ? dt_of(bias->dtype()) : prim::Dt::BF16;
     L.epi.act = prim::hw::act_variant(prim::hw::act_key(activation), odt);
+    L.epi.tra = transpose_a;  // NAT-4
     L.cb_room = cb_room;
     L.kernel_dir = kernel_dir;
     L.arg_tables = arg_tables;
     Tensor out = output.has_value()
                      ? *output
-                     : ttnn::create_device_tensor(bands_output_spec(a, *layout, L.epi, 32, out_buffer), a.device());
+                     : ttnn::create_device_tensor(transpose_a ? tra_output_spec(a, *layout, L.epi, out_buffer)
+                                                              : bands_output_spec(a, *layout, L.epi, 32, out_buffer),
+                                                  a.device());
     for (const auto& ch : chunks) {  // consecutive programs into one output (as the Python op runs them)
         L.config = ch;
         ttnn::prim::automatmul_native_launch(a, w, out, L, std::nullopt, std::nullopt, bias);
@@ -221,7 +243,8 @@ Tensor automatmul_1d(
     const std::string& kernel_dir,
     const std::optional<Tensor>& output,
     bool arg_tables,
-    const std::optional<Tensor>& bias) {
+    const std::optional<Tensor>& bias,
+    bool transpose_a) {
     namespace prim = ttnn::experimental::prim::automatmul;
     prim::NativeLaunch L;
     L.config = config;
@@ -232,12 +255,15 @@ Tensor automatmul_1d(
     L.epi.bias = bias.has_value();
     L.epi.bdt = bias.has_value() ? dt_of(bias->dtype()) : prim::Dt::BF16;
     L.epi.act = prim::hw::act_variant(prim::hw::act_key(activation), odt);
+    L.epi.tra = transpose_a;  // NAT-4
     L.cb_room = cb_room;
     L.kernel_dir = kernel_dir;
     L.arg_tables = arg_tables;
     Tensor out = output.has_value()
                      ? *output
-                     : ttnn::create_device_tensor(bands_output_spec(a, *layout, L.epi, 32, out_buffer), a.device());
+                     : ttnn::create_device_tensor(transpose_a ? tra_output_spec(a, *layout, L.epi, out_buffer)
+                                                              : bands_output_spec(a, *layout, L.epi, 32, out_buffer),
+                                                  a.device());
     return ttnn::prim::automatmul_native_launch(a, w, out, L, std::nullopt, std::nullopt, bias);
 }
 

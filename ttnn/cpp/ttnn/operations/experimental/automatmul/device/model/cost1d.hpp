@@ -42,6 +42,8 @@ inline constexpr int64_t MT_MIN = 2, MT_MAX = 16;
 // other weights: at one row tile 1D measured 0-1.8 us slower than BANDS in 3 of 4 decode shapes where the two prices sit
 // within the BANDS model's own +-1 us error (DESIGN 2.24 NAT-8), so a 1D pick there would be a coin toss
 inline int64_t mt_min(const WeightLayout& w) { return w.il ? 1 : MT_MIN; }
+// NAT-4: also at one row tile where no BANDS plan exists for the call: transpose_a (1D / 2D only), a sub-device
+inline int64_t mt_min(const WeightLayout& w, bool no_bands) { return (w.il || no_bands || w.subdev) ? 1 : MT_MIN; }
 inline constexpr uint32_t L1_CB_BUDGET = 1400 * 1024;
 inline constexpr double CH_SHARED_BCLK = 34.8, CH_UNSHARED_BCLK = 47.0;
 inline constexpr double C_PG_L1_TT = 44.7;
@@ -84,6 +86,8 @@ struct Cfg {
     std::optional<uint32_t> atb;  // activation bytes per tile (NAT: bf8 / bf4 / fp32 in0), present only when not 2048
     uint32_t atbv() const { return atb.value_or(2048); }
     bool bias = false;  // NAT: a fused bias (the bias / scratch CBs, the last block's bias pass)
+    bool tra = false;   // NAT-4: transpose_a (the in0 transpose pass per K block; tt sender)
+    uint32_t l1b = 0;   // NAT-4: an L1 weight's banks (0: DRAM)
 };
 
 struct Terms {
@@ -111,6 +115,8 @@ struct CandKw {
     uint32_t atb = 2048;  // activation bytes per tile (hw::dt_tile_bytes(idt, 32))
     bool bias = false;    // NAT: a fused bias (C++ only)
     uint32_t bias_tb = 2048;  // NAT: its tile bytes (dtype)
+    bool tra = false;         // NAT-4: transpose_a
+    uint32_t l1b = 0;         // NAT-4: an L1 weight's banks
     Geo geo;
     std::optional<Segs> segs;
 };

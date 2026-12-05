@@ -101,7 +101,8 @@ Tensor automatmul_2d(
     const std::string& kernel_dir,
     const std::optional<Tensor>& output = std::nullopt,
     bool arg_tables = true,
-    const std::optional<Tensor>& bias = std::nullopt);  // NAT: a fused bias (io 3)
+    const std::optional<Tensor>& bias = std::nullopt,  // NAT: a fused bias (io 3)
+    bool transpose_a = false);  // NAT-4: a is [..., K, M] (the output [..., M, N])
 
 // A ROWS call built by the C++ factory.
 Tensor automatmul_rows(
@@ -146,7 +147,8 @@ Tensor automatmul_1d(
     const std::string& kernel_dir,
     const std::optional<Tensor>& output = std::nullopt,
     bool arg_tables = true,
-    const std::optional<Tensor>& bias = std::nullopt);  // NAT: a fused bias (io 3)
+    const std::optional<Tensor>& bias = std::nullopt,  // NAT: a fused bias (io 3)
+    bool transpose_a = false);  // NAT-4: a is [..., K, M] (the output [..., M, N])
 
 // The fused decode MLP (gate / up with SwiGLU, then down; _mlp._run_fused) built by the C++ factory: one program, the
 // hidden activation in L1 for the call only.

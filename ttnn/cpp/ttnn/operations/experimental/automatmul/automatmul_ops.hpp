@@ -25,6 +25,7 @@
 
 #include "ccl_ops.hpp"
 #include "device/automatmul_weight_layout.hpp"
+#include "native_matmul.hpp"
 #include "ttnn/tensor/tensor.hpp"
 
 namespace tt::tt_metal::distributed {
@@ -59,7 +60,8 @@ Tensor automatmul_matmul(
     const std::string& kernel_dir,
     bool arg_tables,
     const std::optional<Tensor>& bias,
-    bool transpose_a);
+    bool transpose_a,
+    std::optional<tt::tt_metal::SubDeviceId> sub_device_id = std::nullopt);  // NAT-4
 Tensor automatmul_mlp_call(
     const Tensor& a,
     const Tensor& w_gu,

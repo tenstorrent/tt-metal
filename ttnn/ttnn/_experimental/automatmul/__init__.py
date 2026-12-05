@@ -246,6 +246,15 @@ def _pair_columns(g, u):
 def _wrap_checks(t, transposed=False):
     mc = t.memory_config()
     batched = any(d != 1 for d in list(t.shape)[:-2])  # NAT round 3: [..., B, K, N] (per head / per expert)
+    # NAT-4: an L1 weight (interleaved or sharded) and a float32 weight are read in place tile by tile (1D / 2D,
+    # through the weight's TensorAccessor), as tt-metal's 1D / 2D programs read them
+    if (not batched and t.layout == ttnn.TILE_LAYOUT and list(t.tile.tile_shape) == [32, 32] and
+            (t.dtype in _DTYPES or t.dtype == ttnn.float32) and
+            (mc.buffer_type == ttnn.BufferType.L1 or t.dtype == ttnn.float32)):
+        if transposed and mc.memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED:
+            raise ValueError("transpose_b=True reads an interleaved [N, K] weight in place; convert this sharded one "
+                             "once with ttnn.experimental.automatmul.prepare_weight(device, w, transpose_b=True)")
+        return "l1_tiles" if mc.buffer_type == ttnn.BufferType.L1 else "interleaved_tiles"
     if mc.buffer_type != ttnn.BufferType.DRAM or mc.memory_layout not in (
             ttnn.TensorMemoryLayout.INTERLEAVED, ttnn.TensorMemoryLayout.WIDTH_SHARDED) + (
             (ttnn.TensorMemoryLayout.HEIGHT_SHARDED,) if batched else ()):
@@ -423,9 +432,9 @@ def matmul(a, w, *, memory_config=None, output_tensor=None, plan=None, activatio
        COL_MAJOR) at any M. Converted by one ttnn op first: block-float / fp32 in tiny tiles (typecast), ROW_MAJOR
        (tilized), DRAM sharded or an ND shard spec (made interleaved; tt-metal's matmul refuses those), other tiles.
        Leading dims against the one weight are folded into M (a view, no copy).
-    w: AutoMatmulWeight from prepare_weight, or a plain ttnn weight [1, 1, K, N] / [K, N] read in place (TILE 32x32,
-       bf16 / bf8 / bf4, DRAM WIDTH_SHARDED or DRAM interleaved with ceil(N / 32) % 8 == 0). Any other weight
-       (transposed, L1, other N, batched) is refused with the prepare_weight call that converts it once.
+    w: AutoMatmulWeight from prepare_weight, or a plain ttnn weight read in place (TILE 32x32): bf16 / bf8 / bf4 DRAM
+       WIDTH_SHARDED or DRAM interleaved (any N; [N, K] with transpose_b), batched [..., B, K, N], and (NAT-4) any L1
+       weight (interleaved or sharded) and float32 weights, read tile by tile by the 1D / 2D programs.
     memory_config: output placement (default DRAM interleaved). L1 interleaved / L1 sharded native; DRAM sharded and
        ND shard specs are converted from an interleaved result.
     dtype: output dtype; None = a's dtype, as ttnn.matmul. bfloat16 / float32 / bfloat8_b / bfloat4_b packed by the
@@ -436,21 +445,22 @@ def matmul(a, w, *, memory_config=None, output_tensor=None, plan=None, activatio
        "hardsigmoid", "hardtanh", a ttnn.UnaryOpType / ttnn.UnaryWithParam of those, or "swiglu" (a paired weight).
        program_config.fused_activation is taken when activation is None.
     bias: added after the matmul, the activation after it (act(a W + b), as ttnn.linear).
-    transpose_a: a is transposed first (ttnn.transpose). transpose_b: w must have been prepared with transpose_b=True.
+    transpose_a: a is [..., K, M]: read in place by the 1D / 2D programs (swapped tile strides, tiles transposed in
+       compute, as tt-metal) for an interleaved 32x32-tile input of one batch with an interleaved output; otherwise
+       transposed first (ttnn.transpose). transpose_b: a plain [N, K] weight read in place, or a prepared one.
     math_fidelity / compute_kernel_config.math_fidelity: a plain ttnn weight's fidelity (default HiFi2, as
        ttnn.linear); a prepared weight's must match. fp32 accumulation always (fp32_dest_acc_en=False is served more
        accurately than asked); packer_l1_acc, math_approx_mode, dst_full_sync_en: accepted, the planner's choice.
     program_config, core_grid: accepted and ignored except program_config.fused_activation and untilize_out (a
        row-major output: to_layout after the call); automatmul plans the grid and blocking itself. output_tile: must be the output's tile (the input's tile height x 32) or None.
-    global_cb, sub_device_id: refused (no prefetcher / sub-device support).
+    sub_device_id: planned and run on that sub-device's worker rectangle (1D / 2D programs; NAT-4).
+    global_cb: refused (tt-metal refuses a worker-sender global CB on Blackhole; automatmul reads the weight itself).
     plan: force a path for experiments: "2D", "BANDS", "1D", "ROWS", "P<P>c<cs>k<ks>", a band count P, or "gather"
        / "gather:P=..,cs=..,ks=..,S=.." (the L1 activation-relay program).
     Returns [..., M, N] (swiglu: [..., M, n]) in dtype, TILE layout with the input's tile height. See SUPPORT_MATRIX.md."""
     if global_cb is not None:
         raise ValueError("automatmul: global_cb (the DRAM prefetcher's global circular buffer) is not supported; "
                          "automatmul reads the weight from DRAM itself: drop global_cb and the prefetcher for this call")
-    if sub_device_id is not None:
-        raise ValueError("automatmul: sub_device_id is not supported (its programs use the device's whole worker grid)")
     if optional_output_tensor is not None:
         if output_tensor is not None and output_tensor is not optional_output_tensor:
             raise ValueError("pass one of output_tensor / optional_output_tensor")
@@ -488,7 +498,7 @@ def matmul(a, w, *, memory_config=None, output_tensor=None, plan=None, activatio
         y = _N.automatmul_matmul(a, w.W, w.layout, activation=act, dtype=dtype, memory_config=memory_config,
                                  output_tensor=output_tensor, plan=None if plan is None else str(plan),
                                  kernel_dir=KDIR, arg_tables=_debug.get("ARGTAB") != "0", bias=bias,
-                                 transpose_a=bool(transpose_a))
+                                 transpose_a=bool(transpose_a), sub_device_id=sub_device_id)
     finally:
         if raw:
             w.W = None  # the cache does not keep the caller's tensor alive

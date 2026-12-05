@@ -45,6 +45,7 @@ tt::DataFormat weight_format(WeightDtype d) {
         case WeightDtype::BF16: return tt::DataFormat::Float16_b;
         case WeightDtype::BF8: return tt::DataFormat::Bfp8_b;
         case WeightDtype::BF4: return tt::DataFormat::Bfp4_b;
+        case WeightDtype::FP32: return tt::DataFormat::Float32;  // NAT-4
     }
     return tt::DataFormat::Invalid;
 }
@@ -345,6 +346,17 @@ Mm2dProgram build_mm2d_program(
 
     std::vector<uint32_t> in0_s_ct{1, Kt, ibw, pcm * Kt, ibw, pcm, pcm * ibw, 0, 0, 0, 0, 0, num_blocks, 1,
                                    1, SEM_IN0_S, SEM_IN0_R, nbx - 1, nbx - 1, Mt * Kt, 1, 1, 0, 0, 0, 1, 0, 0};
+    // NAT-4 transpose_a: the activation is [K, M] (MtF tile columns): tile (m, k) is page k MtF + m; the tt sender's
+    // strides (along K, along M, next K block, next M block) swap, compute transposes the tiles (AMM_IN0_TR)
+    const bool tra = epi.tra;
+    const uint32_t MtF = cdiv(io.M, 32);
+    TT_FATAL(!tra || (!c.in0_amm && !io.in_sharded), "automatmul 2D: transpose_a needs the tt in0 sender on an interleaved input");
+    if (tra) {
+        in0_s_ct[0] = MtF;
+        in0_s_ct[1] = 1;
+        in0_s_ct[2] = ibw * MtF;
+        in0_s_ct[3] = pcm;
+    }
     std::vector<uint32_t> in0_s_ct_full = in0_s_ct;
     in0_s_ct_full.insert(in0_s_ct_full.end(), io.a_accessor_ct.begin(), io.a_accessor_ct.end());
     in0_s_ct_full.insert(in0_s_ct_full.end(), {0, 0, 0});
@@ -502,7 +514,7 @@ Mm2dProgram build_mm2d_program(
                 const auto st = tr ? noc0(y, std::min<int64_t>(1, xe)) : noc0(xe, y);
                 const auto en = tr ? noc0(y, xe) : noc0(std::min<int64_t>(1, xe), y);
                 slots.push_back({"in0_s", pc, 0, 0, 0});
-                rt_in0_s[pc] = {io.a_addr, (mt0 + nob * pcm * y) * Kt, st[0], st[1], en[0], en[1],
+                rt_in0_s[pc] = {io.a_addr, (mt0 + nob * pcm * y) * (tra ? 1 : Kt), st[0], st[1], en[0], en[1],
                                 y == ye ? rows_last : nob * pcm, 0};
             } else {
                 const Core sp = P(sx, y);
@@ -695,6 +707,9 @@ Mm2dProgram build_mm2d_program(
         } else {
             k.defines.emplace_back("AMM_FAST_MM", "1");
         }
+        if (tra) {
+            k.defines.emplace_back("AMM_IN0_TR", "1");  // NAT-4: the in0 transpose pass (cb 0 -> cb 10)
+        }
         const auto ad = hw::act_defines(epi.act, 0);
         k.defines.insert(k.defines.end(), ad.begin(), ad.end());
         k.defines.insert(k.defines.end(), nob_def1.begin(), nob_def1.end());
@@ -714,6 +729,9 @@ Mm2dProgram build_mm2d_program(
     pd.cbs.push_back(cb(pcm * ibw * nslot0 * in0_tb, all_cores, 0, hw::dt_format(epi.idt), in0_tb));
     pd.cbs.push_back(cb(pcn * ibw * nslot1 * in1_tb, all_cores, 1, weight_format(w.wdtype), in1_tb));
     pd.cbs.push_back(cb(pcm * pcno_cb * out_tb, all_cores, 4, out_fmt, out_tb));
+    if (tra) {  // NAT-4: the transposed in0 block (one block: the pass fills it before each block's matmul)
+        pd.cbs.push_back(cb(pcm * ibw * in0_tb, all_cores, 10, hw::dt_format(epi.idt), in0_tb));
+    }
     pd.cbs.push_back(cb(pcm * pcn * int_tb, all_cores, 5, tt::DataFormat::Float32, int_tb));
     if (bias) {
         const uint32_t btb = hw::dt_tile_bytes(epi.bdt, 32);  // NAT: the bias's dtype

@@ -89,7 +89,8 @@ uint64_t WeightLayout::content_hash() const {
     uint64_t h = 0x5EED;
     for (uint64_t v : {uint64_t(K), uint64_t(N), uint64_t(Kt), uint64_t(Nt), uint64_t(wdtype), uint64_t(fidelity),
                        uint64_t(tb), uint64_t(pairs), uint64_t(n_half), uint64_t(out_perm), uint64_t(kt8), uint64_t(kr),
-                       uint64_t(gx), uint64_t(gy), uint64_t(il), uint64_t(trb), uint64_t(batch), uint64_t(bpb)}) {
+                       uint64_t(gx), uint64_t(gy), uint64_t(il), uint64_t(trb), uint64_t(batch), uint64_t(bpb),
+                       uint64_t(l1_banks), uint64_t(ox), uint64_t(oy), uint64_t(subdev)}) {
         combine(h, v);
     }
     for (const auto& [c, v] : co) {
@@ -225,7 +226,8 @@ uint64_t native_launch_hash(const NativeLaunch& L, const AutomatmulInputs& t) {
         }
     }
     for (uint64_t v : {uint64_t(L.cb_room.value_or(0)), uint64_t(L.cb_room.has_value()), uint64_t(L.epi.odt),
-                       uint64_t(L.epi.idt), uint64_t(L.epi.bias), uint64_t(L.epi.bdt), uint64_t(L.arg_tables)}) {
+                       uint64_t(L.epi.idt), uint64_t(L.epi.bias), uint64_t(L.epi.bdt), uint64_t(L.arg_tables),
+                       uint64_t(L.epi.tra)}) {
         combine(h, v);
     }
     if (L.epi.act.has_value()) {

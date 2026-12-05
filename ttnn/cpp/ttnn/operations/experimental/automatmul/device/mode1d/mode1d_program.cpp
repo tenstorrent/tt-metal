@@ -55,6 +55,7 @@ tt::DataFormat weight_format(WeightDtype d) {
         case WeightDtype::BF16: return tt::DataFormat::Float16_b;
         case WeightDtype::BF8: return tt::DataFormat::Bfp8_b;
         case WeightDtype::BF4: return tt::DataFormat::Bfp4_b;
+        case WeightDtype::FP32: return tt::DataFormat::Float32;  // NAT-4
     }
     return tt::DataFormat::Invalid;
 }
@@ -293,6 +294,16 @@ Mode1DProgram build_1d_program(
 
     std::vector<uint32_t> in0_s_ct{1, Kt, ibw, Mt * Kt, ibw, Mt, Mt * ibw, 0, 0, 0, 0, 0, nb, 1, 1, SEM_IN0_S, SEM_IN0_R,
                                    n - 1, gx * gy - 1, Mt * Kt, 1, 1, 0, 0, 0, 1, 0, 0};
+    // NAT-4 transpose_a: the activation is [K, M]: tile (m, k) at page k Mt + m (the tt sender's strides swap; compute
+    // transposes each tile, AMM_IN0_TR)
+    const bool tra = epi.tra;
+    TT_FATAL(!tra || !cfg.in0_amm, "automatmul 1D: transpose_a needs the tt in0 sender");
+    if (tra) {
+        in0_s_ct[0] = Mt;
+        in0_s_ct[1] = 1;
+        in0_s_ct[2] = ibw * Mt;
+        in0_s_ct[3] = Mt;
+    }
     const std::vector<uint32_t> in0_r_ct{ibw * Mt, nb, 1, 1, SEM_IN0_S, SEM_IN0_R, 1, 0};
     std::vector<uint32_t> in1_ct{1,      NF,      ibw * NF, pcn,      pcn,       ibw, pcn * ibw, nb,       1,  1,
                                  SEM_IN1_S, SEM_IN1_R, 0,  0,        Kt * NF,   1,   1,         0,        0,  1,
@@ -508,6 +519,9 @@ Mode1DProgram build_1d_program(
         } else {
             k.defines.emplace_back("AMM_FAST_MM", "1");
         }
+        if (tra) {
+            k.defines.emplace_back("AMM_IN0_TR", "1");  // NAT-4: the in0 transpose pass (cb 0 -> cb 10)
+        }
         if (bias) {
             k.defines.emplace_back("AMM_BIAS", std::to_string(CB_BTMP));  // the bias pass's fp32 scratch CB
         }
@@ -524,6 +538,9 @@ Mode1DProgram build_1d_program(
     pd.cbs.push_back(cb(pcn * ibw * nslot1 * w.tb, box, 1, weight_format(w.wdtype), w.tb));
     pd.cbs.push_back(cb(Mt * pcno * otb, box, 4, out_fmt, otb));
     pd.cbs.push_back(cb(Mt * pcn * 4096, box, 5, tt::DataFormat::Float32, 4096));
+    if (tra) {  // NAT-4: the transposed in0 block
+        pd.cbs.push_back(cb(Mt * ibw * in0_tb, box, 10, hw::dt_format(epi.idt), in0_tb));
+    }
     if (bias) {
         const uint32_t btb = hw::dt_tile_bytes(epi.bdt, 32);  // NAT: the bias's dtype
         pd.cbs.push_back(cb(pcn * btb, box, CB_BIAS, hw::dt_format(epi.bdt), btb));
