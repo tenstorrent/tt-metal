@@ -111,6 +111,7 @@ Core
    ttnn.get_device_tensors
    ttnn.get_optimal_worker_cores_for_sharded_tensor
    ttnn.load_tensor
+   ttnn.read_ahead
    ttnn.reallocate
    ttnn.split_work_to_cores
    ttnn.to_device
