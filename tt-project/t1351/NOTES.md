@@ -107,5 +107,36 @@ d-4p1-lo, e-s80, f-s88, b-big; each block one warm clip (-w, not timed, not kept
   result folder). Result folder `/home/smarton/fasth3/private/stream-flicker/`: TABLE.txt, table.json, FIRST.txt,
   background/BACKGROUND.txt, rows/, tools/pf/ (perframe output), clips/ (raw `st` and sharpened `st.sharp`
   exports), as/ (as-served exports), pairs/, sheets/ (crops, fur window at frames 5-9), log/.
-- Next: when `t1351/g.done` exists read TABLE.txt; step 3 (10 seeds for an arm through RULE-ADD2 H1-H3) or step 4
-  (pairs and the list of what is left); the reply to sulphur; result.json.
+- 10:57 PST: BACKGROUND: note sent (ex6 handheld orbit, seeds 44 and 42: 3 + 1 Euler inside served's swim ratio,
+  HOLDS). RECIPE-VBENCH.txt: 10 seeds, sharpened exports, 3 + 1 Euler against served: subject_consistency 0.9778
+  against 0.9780, background_consistency 0.9876 against 0.9872, imaging_quality 0.7864 against 0.7856: HOLDS.
+- 11:19 PST: jobs 004, 015 and 023 ended (42 clips: 9 arms x 3 seeds x 1 timed + untimed first clips, 4 ex6 clips).
+  Nothing of this task is on blx04's device after that.
+- 11:29 PST: TABLE.txt complete (101 lines, table rc 0), FIRST: note sent by the post script (FIRST.txt,
+  marker log/sent.first).
+  Result (RULE-ADD2 B2, against 3 + 1 Euler, 3 seeds, raw export): NO ARM IS THROUGH.
+  a-hi (MINIMAX_H3_REFINE_DENOISE=0.4, full forward from 0.975): 6.95 s; gain on both rows (fur-window flicker
+  0.973 = x0.839 of 3 + 1 Euler and under served's 1.077; head travel -3.20 px); losses: raw brightness about
+  3 grey levels darker (-8.5/-8.8/-9.5 against -5.6/-5.8/-6.5; as served within 0.7 of 3 + 1 Euler because
+  serving's tone lift takes up to 12 levels), frame 1-2 step on seed 44 (3.0 px against 1.4).
+  b-big: 8.48 s, over 8.0; head travel -3.36 px; whole-frame flicker +9.9%. a-lo, c-4p1, d-4p1-lo, e-s80,
+  f-s88: no gain (start levels 0.80 and 0.875 raise the fur-window flicker by 3% and 8%).
+  Seconds a clip (mean of 3 timed): served 9.93, 3 + 1 Euler 6.87, a-lo 6.87, a-hi 6.95, c-4p1 7.40,
+  d-4p1-lo 7.54, e-s80 6.70, f-s88 6.79, b-big 8.48.
+  So step 4: no 10-seed job; rows, pairs and the list of what is left go to the user.
+- 11:28 PST update (coordinator; user msg 3283's exceptions for the repainted background of start-picture clips):
+  another issue, no change to this task's plan; acked.
+- 11:35 PST, AI look (mine, on crops of the raw `st` clips; sheets in state/runs/4905/look/):
+  (1) The rule's fur window (BOX=100,330,320,240: x 100-420, y 330-570) does not hold chest fur only. In the start
+  picture and at each of frames 5, 6, 7, 8 and 9 of seed 44 (served, 3 + 1 Euler, a-hi alike) it holds the
+  hedgehog's face, the raised arm, spines, the flowers and the shelf behind; chest fur fills only its lower right
+  third. Its still-pixel share is 44% on 3 + 1 Euler seed 44. So "fur-window" rows are rows of the hedgehog's head
+  and what is around it. This holds for every task that used this box (1328, 1345, 1351).
+  (2) a-hi repaints the face: on seeds 44, 42 and 43 the eyes carry coloured rings and extra lines at frames 8, 24
+  and 120 (served, 3 + 1 Euler and b-big keep clean eyes). Its higher "fur detail" (1.60/2.14/2.12) is in part
+  this. a-hi is not a proposal to serve as it is.
+- 11:36 PST: `t1351/chest1351.sh` queued behind the post job (`ttp detach chest1351`, run 4905): the perframe rows
+  on a chest-only window (x 270, y 520, 120x90), shown beside the rule's rows, not judged ->
+  tools/chest.txt, tools/chest-rows.txt.
+- Next: pairs and sheets end (t1351/g.done); read tools/fur59.txt, sheets/fur59-s44.jpg, tools/chest-rows.txt;
+  the reply to sulphur; o497 receipt; result.json.
