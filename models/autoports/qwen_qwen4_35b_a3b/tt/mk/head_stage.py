@@ -328,12 +328,12 @@ def add_head(b, stream, mixer: GrWeights, lm_head: torch.Tensor, producer, cores
                      in_target=b.sem_add("hd_c", hd.producer, hd.c_incs)))  # fmt: skip
     brows = b.batch if b.batch <= 16 else 32
     vbytes = 2048 if brows >= 32 else 64 * brows
-    # QMK_HEAD_ABUF_XLAND=1 (off until validated on device; then the default at TR >= 32, the B 32 stack's L1 arena): the all-reduce result
+    # QMK_HEAD_ABUF_XLAND=1 (default at TR >= 32: the B 32 stack's L1 arena; validated at B 1 / 8 / 32 both ways, h22; 0 / 1 forces): the all-reduce result
     # lands in the readers' x landing tensor's address range on the merge cores (lockstep L1: that range is reserved
     # on every core and only the reader rectangles use it) instead of its own 128 KB tensor. The host can't read it
     # then (read_candidates returns None).
     ev = os.environ.get("QMK_HEAD_ABUF_XLAND", "")
-    hd.abuf_xland = ev == "1" if ev in ("0", "1") else False  # -> tr >= 32 once validated on device
+    hd.abuf_xland = ev == "1" if ev in ("0", "1") else tr >= 32
     if hd.abuf_xland:
         rect = {tuple(c) for c in b.rect_cores}
         assert not any(tuple(c) in rect for c in hd.mcores), "abuf in x_land's range: merge cores on a reader rect"
