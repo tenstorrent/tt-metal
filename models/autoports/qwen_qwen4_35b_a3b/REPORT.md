@@ -66,6 +66,14 @@ Long-bucket defect localised: the same 32K context built by teacher-forced decod
   3.2K, max 38K); decode 148 tok/s per request; wall 530 s (8.8 min) vs the README estimate 30-60 min (replies shorter
   than assumed; at B=1 the 10 requests run serially: 73.5K / 148 tok/s = 497 s). TTFT median 338 s (queueing at
   B=1). The job waited 32.5 min for the board (queued 03:35:17Z, started 04:07:45Z).
+- gpqa10, B=16 served, NOT a validated result (determinism checks failing): gpqa10_b16, snapshot 2c29d1bf13c (zero_blocks
+  warm fix 71448d8c9df, snapshot-path fix ce330c5b102), KV pool 655360, QMK_AR_SLICE=0, strict check on / no re-capture,
+  concurrency 10, same sampling: 10/10 (CI95 72-100), 0 errors, all finish stop; completion tokens 58.6K (median 1.9K,
+  max 33.3K); per-request decode median 52.9 tok/s, 106 tok/s aggregate over the wall; TTFT median 13.0 s; wall 551 s
+  (estimate ~10 min; the one 33K-token answer sets it). served_check at B=16 FAILED batched_equals_solo (5 of 6
+  differ after ~20 tokens), solo_repeat_equal and seeded_deterministic (PASS: reuse == cold, seeds vary, probe); speed
+  B=1 67 tok/s TTFT 1.7 s, B=16 per-user 60.3 / total 153.8 tok/s, TTFT 22.4 s for 16 simultaneous prompts. Output at
+  B=16 depends on batch content or history; under investigation (gen_slots16), so this score is a served-path check only.
 - swe-short: pending. gpqa198 / swe100: after hour 24.
 
 ## Hours and cost (bringup/run_cost.py)
