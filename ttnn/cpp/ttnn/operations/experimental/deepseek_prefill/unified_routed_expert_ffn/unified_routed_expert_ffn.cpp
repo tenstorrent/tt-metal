@@ -29,7 +29,8 @@ ttnn::Tensor unified_routed_expert_moe(
     uint32_t l1_end,
     const std::optional<ttnn::Tensor>& x_row_index,
     bool output_row_major,
-    uint32_t zero_output_row) {
+    uint32_t zero_output_row,
+    tt::tt_metal::DataType intermediate_dtype) {
     // Single fused device op across ALL local experts. This builds ONE program
     // whose reader/compute/writer kernels iterate over every local expert.
     // Device validation checks gate_projs per activation.
@@ -124,7 +125,8 @@ ttnn::Tensor unified_routed_expert_moe(
         max_active_tokens,
         l1_end,
         x_row_index,
-        zero_output_row);
+        zero_output_row,
+        intermediate_dtype);
 }
 
 }  // namespace ttnn::operations::experimental::deepseek_prefill::unified_routed_expert_ffn

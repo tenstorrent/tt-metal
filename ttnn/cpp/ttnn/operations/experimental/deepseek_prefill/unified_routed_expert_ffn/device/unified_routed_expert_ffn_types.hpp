@@ -83,10 +83,13 @@ struct UnifiedRoutedExpertFfnParams {
     uint32_t experts_per_chip = 1;
 
     // When true, x is a ROW_MAJOR bf16 buffer: the reader streams row-major
-    // sticks and the compute kernel tilizes them (bf16 -> bf8_b) before the
+    // sticks and the compute kernel tilizes them (to intermediate_dtype) before the
     // gate/up matmul, fusing the standalone to_layout. False => x is already
     // TILE bf8_b (the reader reads tile pages directly).
     bool x_is_row_major = false;
+
+    // Tilized row-major x and activated hidden tiles' dtype.
+    tt::tt_metal::DataType intermediate_dtype = tt::tt_metal::DataType::BFLOAT8_B;
 
     // Per-expert FFN activation variant. Baked into the compute kernel as a
     // compile-time define, so each variant caches as a distinct program — hence
@@ -140,6 +143,7 @@ struct UnifiedRoutedExpertFfnParams {
         "m_tiles",
         "experts_per_chip",
         "x_is_row_major",
+        "intermediate_dtype",
         "activation",
         "fuse_bias",
         "fp32_dest_acc_en",
@@ -155,6 +159,7 @@ struct UnifiedRoutedExpertFfnParams {
             m_tiles,
             experts_per_chip,
             x_is_row_major,
+            intermediate_dtype,
             activation,
             fuse_bias,
             fp32_dest_acc_en,

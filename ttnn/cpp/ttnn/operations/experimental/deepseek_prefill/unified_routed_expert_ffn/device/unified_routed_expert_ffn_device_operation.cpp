@@ -73,9 +73,14 @@ void UnifiedRoutedExpertFfnDeviceOperation::validate_on_program_cache_miss(
     // x layout/dtype depends on x_is_row_major:
     //   false (default): x is TILE BFLOAT8_B — the reader reads tile pages directly.
     //   true: x is ROW_MAJOR BFLOAT16 (the dispatch output) — the reader streams
-    //     sticks and the compute kernel tilizes them to bf8_b before the matmul,
+    //     sticks and the compute kernel tilizes them to intermediate_dtype before the matmul,
     //     fusing the standalone to_layout. Off preserves the pre-fusion path for
     //     standalone / Wormhole callers.
+    TT_FATAL(
+        op.intermediate_dtype == tt::tt_metal::DataType::BFLOAT8_B ||
+            op.intermediate_dtype == tt::tt_metal::DataType::BFLOAT16,
+        "intermediate_dtype must be BFLOAT8_B or BFLOAT16, got {}",
+        op.intermediate_dtype);
     if (op.x_is_row_major) {
         TT_FATAL(
             t.x.dtype() == tt::tt_metal::DataType::BFLOAT16,
@@ -486,7 +491,8 @@ ttnn::Tensor unified_routed_expert_moe(
     uint32_t max_active_tokens,
     uint32_t l1_end,
     const std::optional<ttnn::Tensor>& x_row_index,
-    uint32_t zero_output_row) {
+    uint32_t zero_output_row,
+    tt::tt_metal::DataType intermediate_dtype) {
     using OperationType =
         ttnn::operations::experimental::deepseek_prefill::unified_routed_expert_ffn::UnifiedRoutedExpertFfnDeviceOperation;
     // Checked here, not in validate_on_program_cache_miss, so it also runs on cache hits: the reader uses
@@ -500,6 +506,7 @@ ttnn::Tensor unified_routed_expert_moe(
             .m_tiles = m_tiles,
             .experts_per_chip = experts_per_chip,
             .x_is_row_major = x_is_row_major,
+            .intermediate_dtype = intermediate_dtype,
             .activation = activation,
             .fuse_bias = !gate_biases.empty(),
             .compute_kernel_config = compute_kernel_config,

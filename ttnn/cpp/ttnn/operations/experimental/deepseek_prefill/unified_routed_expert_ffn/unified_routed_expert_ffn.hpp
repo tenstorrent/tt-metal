@@ -51,6 +51,8 @@ namespace ttnn::operations::experimental::deepseek_prefill::unified_routed_exper
 //     ReluSquared (ungated relu(x @ up)^2, Amazon Ergo).
 //   gate_biases/up_biases/down_biases: optional per-local-expert biases
 //     (gpt-oss), all three lists together or none, one entry per local expert.
+//   intermediate_dtype: BFLOAT8_B (default) or BFLOAT16 for the tilized
+//     row-major x and the activated hidden fed to the down matmul.
 //
 // Returns:
 //   ttnn::Tensor: expert outputs, same shape as dispatched_buffer.
@@ -77,7 +79,8 @@ ttnn::Tensor unified_routed_expert_moe(
     const std::optional<ttnn::Tensor>& x_row_index = std::nullopt,
     // ROW_MAJOR bf16 output instead of TILE bf8 (row-major dispatched_buffer only), and one of its rows zeroed.
     bool output_row_major = false,
-    uint32_t zero_output_row = std::numeric_limits<uint32_t>::max());
+    uint32_t zero_output_row = std::numeric_limits<uint32_t>::max(),
+    tt::tt_metal::DataType intermediate_dtype = tt::tt_metal::DataType::BFLOAT8_B);
 
 }  // namespace ttnn::operations::experimental::deepseek_prefill::unified_routed_expert_ffn
 

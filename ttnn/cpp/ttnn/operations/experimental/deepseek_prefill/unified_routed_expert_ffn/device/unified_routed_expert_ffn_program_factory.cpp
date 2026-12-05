@@ -423,16 +423,15 @@ tt::tt_metal::ProgramDescriptor UnifiedRoutedExpertFfnProgramFactory::create_des
     //     accumulator (PACKER_L1_ACC adds each K-block's result into the same L1
     //     tiles), so block-float bf8 would lose precision across K-blocks. bf16
     //     keeps a per-element mantissa for the running sum.
-    //   * intermediates (gate/up_intermed, activated) are Bfp8_b: post-activation
-    //     per-element values feeding the next matmul, not accumulators, so
-    //     1KB/tile (half the bf16 cost) is enough and saves L1.
-    const tt::DataFormat intermed_df = tt::DataFormat::Bfp8_b;
+    //   * intermediates (gate_intermed, activated) and the tilized row-major x
+    //     take op.intermediate_dtype: Bfp8_b halves their L1 and NoC bytes,
+    //     Float16_b keeps a per-element exponent for the next matmul.
+    const tt::DataFormat intermed_df = tt::tt_metal::datatype_to_dataformat_converter(op.intermediate_dtype);
     const tt::DataFormat partials_gu_df = tt::DataFormat::Float16_b;
     const tt::DataFormat partials_d_df = tt::DataFormat::Float16_b;
 
-    // See in0_x_ts above: cb_in0_x is bf8_b on the row-major path (tilize output),
-    // else it matches x's dtype (bf8_b on the TILE path).
-    const tt::DataFormat in0_x_df = op.x_is_row_major ? tt::DataFormat::Bfp8_b : x_df;
+    // cb_in0_x holds the tilize output on the row-major path, else x's tiles.
+    const tt::DataFormat in0_x_df = op.x_is_row_major ? intermed_df : x_df;
     const uint32_t in0_x_tile_size = tt::tile_size(in0_x_df);
     const uint32_t gate_tile_size = gated ? tt::tile_size(gate_df) : 0;
     const uint32_t up_tile_size = tt::tile_size(up_df);
