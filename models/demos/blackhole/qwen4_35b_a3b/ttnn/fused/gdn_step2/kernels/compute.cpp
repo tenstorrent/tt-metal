@@ -37,8 +37,27 @@
 #include "../../kernels/source_reciprocal.h"
 #include "api/compute/eltwise_unary/binop_with_scalar.h"
 
+// footprint mode (b2-gdn/WP1_DESIGN.md section 8): GDN_S2_IN_S0 = S2 is packed over the item's S0 pages (the S0 pages
+// are popped after the last read of S2); GDN_OUTG_SHARED = one gated-output CB for both tokens
+#ifndef GDN_S2_IN_S0
+#define GDN_S2_IN_S0 0
+#endif
+#ifndef GDN_OUTG_SHARED
+#define GDN_OUTG_SHARED 0
+#endif
+
 #ifndef GDN_SILU_ROWS
 #define GDN_SILU_ROWS 0
+#endif
+// GDN_ZONES (profiling only, TT_METAL_DEVICE_PROFILER=1): one device zone per phase of the item
+#ifndef GDN_ZONES
+#define GDN_ZONES 0
+#endif
+#if GDN_ZONES
+#include "api/debug/kernel_profiler.hpp"
+#define GDN_ZONE(name) DeviceZoneScopedN(name)
+#else
+#define GDN_ZONE(name)
 #endif
 // SiLU (as silu_tile) on the SFPU iterations [skip, skip + count) of one face only: an iteration is two tile rows, and
 // the conv's useful rows are the core's own lanes (2-3 rows of 32).  Rows outside the range keep their input.
@@ -85,7 +104,8 @@ constexpr uint32_t cb_s1c = 34, cb_s1cb = 35;
 constexpr uint32_t cb_snew2 = 36, cb_outs2 = 37, cb_snew2b = 38, cb_outs2b = 39;
 // row B
 constexpr uint32_t cb_p2 = 40, cb_qkv2 = 41, cb_qrow2 = 42, cb_krow2 = 43, cb_kcol2 = 44, cb_z2 = 45, cb_ab2 = 46,
-                   cb_gall2 = 47, cb_decay2 = 48, cb_beta2 = 49, cb_osend2 = 50, cb_om2 = 51, cb_outg2 = 52;
+                   cb_gall2 = 47, cb_decay2 = 48, cb_beta2 = 49, cb_osend2 = 50, cb_om2 = 51;
+constexpr uint32_t cb_outg2 = GDN_OUTG_SHARED ? cb_outg : 52;
 // The gated norm reuses recurrence buffers of the same format and depth.
 constexpr uint32_t cb_nrmw = cb_sq, cb_nrm = cb_unit, cb_sig = cb_vread, cb_sqo = cb_deltab;
 
@@ -623,12 +643,18 @@ ALWI void recurrence(bool first, bool last) {
         CircularBuffer(cb_smmb).push_back(split_tiles);
         CircularBuffer(cb_smmb).wait_front(split_tiles);
     }
-    read_k(cb_krow, -1);
+    {
+        GDN_ZONE("rA_rk");
+        read_k(cb_krow, -1);
+    }
     CircularBuffer(cb_smm).pop_front(state_a_tiles);
     if constexpr (split_tiles) {
         CircularBuffer(cb_smmb).pop_front(split_tiles);
     }
-    delta_b(cb_qkv, cb_decay, cb_beta);
+    {
+        GDN_ZONE("rA_prep");
+        delta_b(cb_qkv, cb_decay, cb_beta);
+    }
     if (first) {
         build_kcol(cb_krow, cb_kcol);
         build_kcol(cb_krow2, cb_kcol2);
@@ -636,27 +662,44 @@ ALWI void recurrence(bool first, bool last) {
 
     CircularBuffer(cb_kcol).wait_front(head_tiles);
     CircularBuffer(cb_deltab).wait_front(head_tiles);
-    new_state_reserve(0);
-    update_state<0>(cb_decay, cb_kcol);
-    new_state_push(0);  // S1 visible to the compute's matmul views and to the writers
+    {
+        GDN_ZONE("rA_upd");
+        new_state_reserve(0);
+        update_state<0>(cb_decay, cb_kcol);
+        new_state_push(0);
+    }  // S1 visible to the compute's matmul views and to the writers
     CircularBuffer(cb_deltab).pop_front(head_tiles);
-    state_pop();  // S0's pages are free: the writer RISC prefetches the next item's state into them
+    if constexpr (!GDN_S2_IN_S0) {
+        state_pop();  // S0's pages are free: the writer RISC prefetches the next item's state into them
+    }
     CircularBuffer(cb_decay).pop_front(1);
     CircularBuffer(cb_beta).pop_front(1);
 
     // o_A = q_A S1
-    new_state_wait(0);
-    read_out<0>(cb_qrow, cb_osend);
+    {
+        GDN_ZONE("rA_out");
+        new_state_wait(0);
+        read_out<0>(cb_qrow, cb_osend);
+    }
 
     // ---- row B: v_read = k_B S1 (matmul view), delta, then S2 = g_B S1 + k_B^T delta_B from S1's exact copy view
-    read_k(cb_krow2, 0);
-    delta_b(cb_qkv2, cb_decay2, cb_beta2);
+    {
+        GDN_ZONE("rB_rk");
+        read_k(cb_krow2, 0);
+    }
+    {
+        GDN_ZONE("rB_prep");
+        delta_b(cb_qkv2, cb_decay2, cb_beta2);
+    }
     s1_copy_view_wait();
     CircularBuffer(cb_kcol2).wait_front(head_tiles);
     CircularBuffer(cb_deltab).wait_front(head_tiles);
-    new_state_reserve(1);
-    update_state<1>(cb_decay2, cb_kcol2);
-    new_state_push(1);
+    {
+        GDN_ZONE("rB_upd");
+        new_state_reserve(1);
+        update_state<1>(cb_decay2, cb_kcol2);
+        new_state_push(1);
+    }
     s1_copy_view_pop();
     new_state_pop(0);  // the compute's S1 views; the writers hold theirs until they have written S1 to DRAM
     CircularBuffer(cb_deltab).pop_front(head_tiles);
@@ -665,9 +708,15 @@ ALWI void recurrence(bool first, bool last) {
     CircularBuffer(cb_mask).pop_front(1);
 
     // o_B = q_B S2
-    new_state_wait(1);
-    read_out<1>(cb_qrow2, cb_osend2);
+    {
+        GDN_ZONE("rB_out");
+        new_state_wait(1);
+        read_out<1>(cb_qrow2, cb_osend2);
+    }
     new_state_pop(1);
+    if constexpr (GDN_S2_IN_S0) {
+        state_pop();  // S0's pages (now S2's too) are free: the writer prefetches the item GDN_DEPTH_IN ahead into them
+    }
 
     if (last) {
         CircularBuffer(cb_krow).pop_front(head_tiles);
@@ -825,22 +874,27 @@ void kernel_main() {
             CircularBuffer(cb_t).wait_front(4);
             // token A: the conv of the q/k tiles, then their l2 norms while the reader is still fetching the v tiles'
             // inputs, then the conv of the v tiles; the gates; token B the same
-            conv_silu<false>(0, 2 * head_tiles);
-            CircularBuffer(cb_scaler).wait_front(2);  // reader-built: tile 0 = 1.0 (sums), tile 1 = 1/128 (means)
-            CircularBuffer(cb_qkv).wait_front(2 * head_tiles);
-            l2_norm(cb_qkv, 0, cb_qrow);
-            l2_norm(cb_qkv, head_tiles, cb_krow);
-            CircularBuffer(cb_qkv).pop_front(2 * head_tiles);
-            conv_silu<false>(2 * head_tiles, qkv_tiles);
-            gates_all(cb_ab, cb_gall, false);
-
-            conv_silu<true>(0, 2 * head_tiles);
-            CircularBuffer(cb_qkv2).wait_front(2 * head_tiles);
-            l2_norm(cb_qkv2, 0, cb_qrow2);
-            l2_norm(cb_qkv2, head_tiles, cb_krow2);
-            CircularBuffer(cb_qkv2).pop_front(2 * head_tiles);
-            conv_silu<true>(2 * head_tiles, qkv_tiles);
-            gates_all(cb_ab2, cb_gall2, true);
+            {
+                GDN_ZONE("A_front");
+                conv_silu<false>(0, 2 * head_tiles);
+                CircularBuffer(cb_scaler).wait_front(2);  // reader-built: tile 0 = 1.0 (sums), tile 1 = 1/128 (means)
+                CircularBuffer(cb_qkv).wait_front(2 * head_tiles);
+                l2_norm(cb_qkv, 0, cb_qrow);
+                l2_norm(cb_qkv, head_tiles, cb_krow);
+                CircularBuffer(cb_qkv).pop_front(2 * head_tiles);
+                conv_silu<false>(2 * head_tiles, qkv_tiles);
+                gates_all(cb_ab, cb_gall, false);
+            }
+            {
+                GDN_ZONE("B_front");
+                conv_silu<true>(0, 2 * head_tiles);
+                CircularBuffer(cb_qkv2).wait_front(2 * head_tiles);
+                l2_norm(cb_qkv2, 0, cb_qrow2);
+                l2_norm(cb_qkv2, head_tiles, cb_krow2);
+                CircularBuffer(cb_qkv2).pop_front(2 * head_tiles);
+                conv_silu<true>(2 * head_tiles, qkv_tiles);
+                gates_all(cb_ab2, cb_gall2, true);
+            }
             CircularBuffer(cb_p).pop_front(qkv_tiles);
             CircularBuffer(cb_p2).pop_front(qkv_tiles);
             CircularBuffer(cb_s).pop_front(3 * qkv_tiles);
@@ -849,6 +903,7 @@ void kernel_main() {
 
         recurrence(first, last);
         if (last) {  // the o rows of all the core's lanes were merged into cb_om / cb_om2 by the writer
+            GDN_ZONE("gnorm");
             gated_norm(cb_om, cb_z, cb_outg);
             gated_norm(cb_om2, cb_z2, cb_outg2);
         }

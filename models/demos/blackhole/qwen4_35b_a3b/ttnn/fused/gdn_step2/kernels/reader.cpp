@@ -60,7 +60,8 @@ constexpr uint32_t bf16_tile_bytes = 2048, fp32_tile_bytes = 4096, face_elements
 constexpr uint32_t state_chunk = GDN_STATE_CHUNK;
 constexpr uint32_t split_tiles = GDN_STATE_SPLIT_TILES, out_split = GDN_OUT_SPLIT_TILES;
 static_assert(
-    state_chunk != 0 && fp32_tile_bytes % state_chunk == 0, "chunked state: a tile is a whole number of chunks");
+    state_chunk != 0 && state_chunk % fp32_tile_bytes == 0,
+    "chunked state: a chunk is a whole number of tiles (the page arithmetic divides by the tile)");
 static_assert(
     (split_tiles * fp32_tile_bytes) % state_chunk == 0 && (out_split * fp32_tile_bytes) % state_chunk == 0, "");
 constexpr NocOptions conv_opts = NocOptions::TXN_ID;
@@ -306,7 +307,8 @@ void kernel_main() {
         if constexpr (out_split) {
             const uint32_t lane = get_arg_val<uint32_t>(arg_items0 + 2 * j);
             const uint32_t head = get_arg_val<uint32_t>(arg_items0 + 2 * j + 1);
-            const uint32_t slot = sel_words[lane];
+            const uint32_t slot =
+                sel_words[lane] & 1u;  // the slot domain is {0, 1}: an unmasked word would address another head's pages
             constexpr uint32_t first = head_state_tiles - out_split;
             for (uint32_t stage = 0; stage < 2; ++stage) {
                 CircularBuffer outsb(stage ? cb_outs2b : cb_outsb);
@@ -437,7 +439,7 @@ void kernel_main() {
                 for (uint32_t i = 0; i < items; ++i) {
                     const uint32_t item_lane = get_arg_val<uint32_t>(arg_items0 + 2 * i);
                     const uint32_t item_head = get_arg_val<uint32_t>(arg_items0 + 2 * i + 1);
-                    const uint32_t slot = sel_words[item_lane];
+                    const uint32_t slot = sel_words[item_lane] & 1u;
                     for (uint32_t c = 0; c < split_tiles * fp32_tile_bytes / state_chunk; ++c) {
                         noc.async_read(
                             state,

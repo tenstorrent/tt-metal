@@ -116,6 +116,68 @@ def test_fp32_copy_cbs_are_fp32_cbs_of_the_kernel():
 
 
 def test_l1_budget():
-    """The configuration as written fits one core standalone; the 40-layer model needs the trim of WP1_DESIGN.md section 8 first."""
-    assert g.l1_bytes() < 1_000_000
-    assert g.l1_bytes() > g.MODEL_L1_BUDGET, "update WP1_DESIGN.md section 8: the as-written config now fits the model"
+    """The audited layout fits one core standalone; the 40-layer model needs the footprint variant (WP1_DESIGN.md section 8)."""
+    assert g.l1_bytes(3, "full") < 1_000_000
+    assert (
+        g.l1_bytes(3, "full") > g.MODEL_L1_BUDGET
+    ), "update WP1_DESIGN.md section 8: the audited layout now fits the model"
+    with pytest.raises(  # allow-pytest.raises: run with --noconftest, the fixture is in the root conftest
+        RuntimeError, match="exceed the L1 budget"
+    ):
+        g.check_l1(3, footprint="full")
+
+
+@pytest.mark.parametrize("items", [1, 2, 3])
+def test_model_footprint_fits_with_headroom(items):
+    assert g.check_l1(items, footprint="model") == g.l1_bytes(items, "model")
+    assert g.MODEL_L1_BUDGET - g.l1_bytes(items, "model") >= 8 * 1024
+
+
+@pytest.mark.parametrize("items", [1, 2, 3])
+@pytest.mark.parametrize("footprint", ["full", "model"])
+def test_plan_ids_and_alias_capacities(items, footprint):
+    plain, allocs, depth_in, _ = g.cb_plan(items, footprint)
+    ids = [i for i, _, _ in plain] + [i for group, _ in allocs for i in group] + [g.CB_SEL_R, g.CB_SEL_W]
+    assert len(ids) == len(set(ids)), "a CB id is allocated twice"
+    assert set(ids) <= set(python_ids())
+    for group, tiles in allocs:  # every view's capacity is a whole number of its item units (a push may not wrap)
+        assert tiles % (g.STATE_TILES - (g.SPLIT_TILES if g.CB_STATE in group else 0)) == 0 or group[0] in (
+            g.CB_STATE_B,
+            g.CB_SNEW_B,
+            g.CB_SNEW2_B,
+        )
+    if footprint == "model":
+        assert 52 not in ids and g.CB_SNEW2 in dict((grp[0], grp) for grp, _ in allocs)[g.CB_STATE]
+        assert dict(((i, p) for i, _, p in plain))[11] == 8 and dict(((i, p) for i, _, p in plain))[41] == 8
+
+
+def sel_uses(text):
+    return re.findall(r"sel_words\[[^\]]+\][^;,)]*", text)
+
+
+@pytest.mark.parametrize("kernel", ["reader", "writer"])
+def test_c1_every_sel_word_is_masked_to_a_slot(kernel):
+    """Audit C1: slot = sel_words[lane] & 1u at every site (an unmasked word addresses another head's state pages)."""
+    uses = sel_uses(SOURCES[kernel])
+    assert uses and all(u.rstrip().endswith("& 1u") for u in uses), uses
+
+
+@pytest.mark.parametrize("kernel", ["reader", "writer"])
+def test_c4_chunk_is_a_whole_number_of_tiles(kernel):
+    assert "state_chunk % fp32_tile_bytes == 0" in SOURCES[kernel]
+    assert "fp32_tile_bytes % state_chunk" not in SOURCES[kernel]
+
+
+def test_footprint_defines_are_defaulted_in_the_kernels():
+    for kernel in ("writer", "compute"):
+        text = SOURCES[kernel]
+        assert "#define GDN_S2_IN_S0 0" in text and "#define GDN_OUTG_SHARED 0" in text
+    assert "#define GDN_DEPTH_IN 3" in SOURCES["writer"]
+    assert "#define GDN_ZONES 0" in SOURCES["compute"]  # profiling zones compile away by default
+
+
+def test_run2_names_every_kernel_tensor():
+    """run2 keys its tensors by the kernels' argument names (a rename once raised KeyError at the first launch)."""
+    block = re.search(r"buffers = dict\((.*?)\n    \)", Path(g.__file__).read_text(), re.S).group(1)
+    keys = set(re.findall(r"(\w+)=", block))
+    assert {*g.READER_TENSOR_ARGS, *g.WRITER_TENSOR_ARGS} <= keys

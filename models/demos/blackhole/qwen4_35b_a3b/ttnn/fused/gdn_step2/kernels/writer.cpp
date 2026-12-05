@@ -30,6 +30,19 @@
 #ifndef GDN_OUT_SPLIT_TILES
 #define GDN_OUT_SPLIT_TILES 0
 #endif
+// GDN_S2_IN_S0 (footprint mode): S2 is packed into the S0 pages of the same item (cb_snew2 / cb_outs2 are views of the
+// S0 allocation), so the S0 slot is free again only after the compute has finished the item AND this RISC has written
+// S2 out: the prefetch of the item GDN_DEPTH_IN ahead is then issued from the item loop, after the item's S2 drain
+// (GDN_DEPTH_IN < items is possible).
+#ifndef GDN_S2_IN_S0
+#define GDN_S2_IN_S0 0
+#endif
+#ifndef GDN_DEPTH_IN
+#define GDN_DEPTH_IN 3
+#endif
+#ifndef GDN_OUTG_SHARED
+#define GDN_OUTG_SHARED 0
+#endif
 #ifndef GDN_STATE_CHUNK
 #error "gdn_step2 writer needs -DGDN_STATE_CHUNK"
 #endif
@@ -39,13 +52,16 @@
 
 namespace {
 constexpr uint32_t cb_state = 7, cb_outs = 25, cb_outg = 26, cb_osend = 30, cb_om = 31;
-constexpr uint32_t cb_outs2 = 37, cb_osend2 = 50, cb_om2 = 51, cb_outg2 = 52, cb_selw = 54;
+constexpr uint32_t cb_outs2 = 37, cb_osend2 = 50, cb_om2 = 51, cb_selw = 54;
+// footprint mode: one gated-output buffer for both tokens (the compute pushes B's after this RISC popped A's)
+constexpr uint32_t cb_outg2 = GDN_OUTG_SHARED ? cb_outg : 52;
 constexpr uint32_t state_chunk = GDN_STATE_CHUNK;
 constexpr uint32_t value_heads = GDN_VALUE_HEADS, head_tiles = 4, head_state_tiles = 16;
 constexpr uint32_t state_read_tiles = head_state_tiles - GDN_STATE_SPLIT_TILES;
 constexpr uint32_t state_write_tiles = head_state_tiles - GDN_OUT_SPLIT_TILES;
 constexpr uint32_t bf16_tile_bytes = 2048, fp32_tile_bytes = 4096, face_bytes = 512, half_row_bytes = 32;
-static_assert(state_chunk != 0 && fp32_tile_bytes % state_chunk == 0, "chunked state");
+static_assert(
+    state_chunk != 0 && state_chunk % fp32_tile_bytes == 0, "chunked state: a chunk is a whole number of tiles");
 static_assert(
     (state_read_tiles * fp32_tile_bytes) % state_chunk == 0 && (state_write_tiles * fp32_tile_bytes) % state_chunk == 0,
     "");
@@ -92,12 +108,14 @@ void kernel_main() {
     }
     const CoreLocalMem<volatile uint32_t> sel_words(sel_l1);
 
-    // Stream every item's S0 head tiles in right away (the compute pops them in order): the DRAM reads overlap the conv
-    // and the earlier items' recurrence instead of waiting for them.  Slot = sel[lane].
-    for (uint32_t item = 0; item < items; ++item) {
+    // Stream the items' S0 head tiles in right away (the compute pops them in order): the DRAM reads overlap the conv
+    // and the earlier items' recurrence instead of waiting for them.  Slot = sel[lane].  In footprint mode only
+    // GDN_DEPTH_IN items fit (the rest follow from the item loop below).
+    auto prefetch_state = [&](uint32_t item) {
         const uint32_t lane = get_arg_val<uint32_t>(arg + 2 * item);
         const uint32_t head = get_arg_val<uint32_t>(arg + 2 * item + 1);
-        const uint32_t slot = sel_words[lane];
+        const uint32_t slot =
+            sel_words[lane] & 1u;  // the slot domain is {0, 1}: an unmasked word would address another head's pages
         CircularBuffer cb(cb_state);
         cb.reserve_back(state_read_tiles);
         for (uint32_t c = 0; c < state_read_tiles * fp32_tile_bytes / state_chunk; ++c) {
@@ -110,6 +128,10 @@ void kernel_main() {
         }
         noc.async_read_barrier();
         cb.push_back(state_read_tiles);
+    };
+    const uint32_t ahead = (GDN_S2_IN_S0 && items > GDN_DEPTH_IN) ? GDN_DEPTH_IN : items;
+    for (uint32_t item = 0; item < ahead; ++item) {
+        prefetch_state(item);
     }
 
     // The items' read-outs o (4 bf16 tiles each per token, only the item's lane row valid) are merged row by row into
@@ -124,7 +146,8 @@ void kernel_main() {
     for (uint32_t item = 0; item < items; ++item) {
         const uint32_t lane = get_arg_val<uint32_t>(arg++);
         const uint32_t head = get_arg_val<uint32_t>(arg++);
-        const uint32_t slot = sel_words[lane];
+        const uint32_t slot =
+            sel_words[lane] & 1u;  // the slot domain is {0, 1}: an unmasked word would address another head's pages
 
         for (uint32_t stage = 0; stage < 2; ++stage) {
             // the new state of this stage first (the compute hands it over right after packing it: S1 = row A's, S2 =
@@ -164,6 +187,13 @@ void kernel_main() {
         if (item + 1 == items) {
             om.push_back(head_tiles);
             om2.push_back(head_tiles);
+        }
+        if constexpr (GDN_S2_IN_S0) {
+            // S2 of this item is written out (barrier and pop above); the compute pops the item's S0 pages after its
+            // last read of S2, so this reserve waits for exactly that
+            if (item + GDN_DEPTH_IN < items) {
+                prefetch_state(item + GDN_DEPTH_IN);
+            }
         }
     }
     // the gated outputs of all the core's lanes, row A then row B (one gated norm per core and token)

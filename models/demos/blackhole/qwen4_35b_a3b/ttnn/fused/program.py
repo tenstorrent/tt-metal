@@ -164,8 +164,11 @@ def _named(named_compile_time_args) -> list[tuple[str, int]]:
     return [(str(name), int(value)) for name, value in items]
 
 
-def _kernel(source, cores, compile_time_args, runtime_args, defines, config, named=()) -> ttnn.KernelDescriptor:
-    """``named`` = named compile-time args (``get_named_compile_time_arg_val`` in the kernel), a dict or pairs."""
+def _kernel(
+    source, cores, compile_time_args, runtime_args, defines, config, named=(), opt_level=None
+) -> ttnn.KernelDescriptor:
+    """``named`` = named compile-time args (``get_named_compile_time_arg_val`` in the kernel), a dict or pairs; ``opt_level`` = a
+    ``ttnn._ttnn.program_spec.KernelBuildOptLevel`` name ("Os", "O2", ...) or None for the build default."""
 
     return ttnn.KernelDescriptor(
         kernel_source=source,
@@ -176,6 +179,7 @@ def _kernel(source, cores, compile_time_args, runtime_args, defines, config, nam
         defines=list(defines),
         runtime_args=[(core, [int(a) for a in args]) for core, args in runtime_args],
         config=config,
+        opt_level=getattr(ttnn._ttnn.program_spec.KernelBuildOptLevel, opt_level) if opt_level else None,
     )
 
 
@@ -201,6 +205,7 @@ def compute_kernel(
     dst_full_sync: bool = False,
     bfp8_pack_precise: bool = False,
     unpack_to_dest_fp32: Sequence[int] = (),
+    opt_level=None,
 ) -> ttnn.KernelDescriptor:
     """``unpack_to_dest_fp32`` = the CB indices unpacked to DST as exact fp32; the other CBs keep the default."""
 
@@ -219,7 +224,7 @@ def compute_kernel(
             ttnn._ttnn.program_descriptor, "VectorUnpackToDestMode", None
         )
         config.unpack_to_dest_mode = vector(modes) if vector else modes
-    return _kernel(source, cores, compile_time_args, runtime_args, defines, config, named)
+    return _kernel(source, cores, compile_time_args, runtime_args, defines, config, named, opt_level)
 
 
 def semaphore_descriptor(id: int, cores: ttnn.CoreRangeSet, initial: int = 0) -> ttnn.SemaphoreDescriptor:

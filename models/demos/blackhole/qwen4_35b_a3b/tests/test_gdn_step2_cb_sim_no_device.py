@@ -60,3 +60,27 @@ def test_missing_outs_reserve_is_a_race_the_random_schedules_find():
 
 def test_reader_tail_order_is_a_performance_choice_only():
     assert outcome(items=3, split=4, out_split=4, mutant="tails_first") == {"COMPLETE"}
+
+
+# ---- footprint mode (S2 packed over the item's S0 pages, one gated-output CB, 8-page qkv CBs): the 40-layer model's L1 variant
+@pytest.mark.parametrize("items", [1, 2, 3])
+@pytest.mark.parametrize("depth_in", [1, 2, 3])
+def test_footprint_protocol_completes(items, depth_in):
+    assert outcome(items=items, depth_in=depth_in, footprint=True) == {"COMPLETE"}
+
+
+def test_qkv_capacity_floor_is_eight_pages():
+    assert outcome(items=3, qkv_cap=8) == {"COMPLETE"}
+    assert outcome(items=2, qkv_cap=7) == {"DEADLOCK"}  # the q/k tiles (8) are waited for as a whole
+
+
+@pytest.mark.parametrize(
+    "mutant,expected",
+    [
+        ("prefetch_before_s2_drain", "CORRUPTION"),  # the next S0 lands on the pages that still hold this item's S2
+        ("state_pop_early", "CORRUPTION"),  # S0's pages popped before S2 is packed over / read
+    ],
+)
+def test_footprint_mutants_are_caught(mutant, expected):
+    seen = outcome(items=3, depth_in=2, footprint=True, mutant=mutant)
+    assert seen and all(r == expected for r in seen), seen
