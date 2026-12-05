@@ -338,8 +338,7 @@ void validate_runtime_patched_scalars(const RingJointSDPAParams& args, const Rin
             kv_actual_isl,
             args.logical_n);
         if (args.circular_kv_cache) {
-            // Circular sliding KV: logical_n exceeds the physical capacity; chunk group g lives in
-            // local slab g % n_slabs, and rotated (unaligned) chunks wrap per row like the writer.
+            // Circular KV: logical_n may exceed capacity.
             TT_FATAL(
                 tensor_args.kv_slab_count() >= 2,
                 "circular_kv_cache needs >= 2 slabs (current chunk + predecessor window slab). Got {}",

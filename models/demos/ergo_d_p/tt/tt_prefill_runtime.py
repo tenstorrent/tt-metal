@@ -96,7 +96,7 @@ class ErgoPrefillRuntime(TtPrefillRuntime):
         kv = self._resolve_kv(kv_caches)
         assert 0 <= slot_id < kv.num_users, f"slot_id {slot_id} out of range [0, {kv.num_users})"
         if kv.bounded_sliding:
-            # The slabs hold the last padded write's sliding_capacity tokens; the window must still be there.
+            # A resume's window must stay in the slabs.
             end = self.slab_end.get(slot_id)
             window = self.hf_config.sliding_window
             assert actual_start == 0 or (
@@ -115,13 +115,13 @@ class ErgoPrefillRuntime(TtPrefillRuntime):
         if self.config.is_first_rank:
             ttnn.deallocate(input_tensor)
 
-        # Local layers of a bounded cache publish after their rings are rebuilt.
+        # Local layers publish after their ring export.
         deferred = [i for i, (sliding, _, _) in enumerate(kv.layer_map) if sliding] if kv.bounded_sliding else []
         sink = self._layer_completion_sink
         first = self.config.first_layer_idx
 
         def publish(layers: list[int]) -> None:
-            # Migration reads KV outside this command queue; publish only device-complete layers.
+            # Migration reads outside this queue: sync first.
             ttnn.synchronize_device(self.mesh_device)
             for layer in layers:
                 sink.layers_completed(first + layer, first + layer + 1, slot_id, actual_start, actual_end)

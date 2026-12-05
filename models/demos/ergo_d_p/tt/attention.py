@@ -124,10 +124,7 @@ class ErgoAttention:
         cache_layer: int,
         chunk: tuple[int, int],
     ) -> ttnn.Tensor:
-        """One SP chunk ``x`` [1, 1, chunk/SP, hidden] -> attention output, all-reduced over TP.
-
-        ``chunk`` is the chunk's (slot, start) on the host, which the circular sliding cache reads with.
-        """
+        """One SP chunk ``x`` [1, 1, chunk/SP, hidden] -> attention output, all-reduced over TP."""
         seq_local = x.shape[-2]
         sp = self.mesh_config.sp
         axis = self.mesh_config.sp_axis
@@ -171,7 +168,7 @@ class ErgoAttention:
             )
             cache_chunk.deallocate(True)
         if circular:
-            # The ring SDPA reads circular caches through host ints only.
+            # Circular reads take host ints only.
             slot, start = chunk
             read = dict(
                 kv_actual=start,

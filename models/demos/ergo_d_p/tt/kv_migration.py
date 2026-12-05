@@ -77,12 +77,7 @@ def allocate_window_rings(mesh_device, kv: GptOssKVCache, window: int, sp_axis: 
 
 
 def ring_slab_rows(end: int, sp: int, chunk: int, capacity: int, window: int) -> torch.Tensor:
-    """``[sp, window]``: the slab row holding ring row r's position on SP row c, or -1 where c does not hold it.
-
-    Ring row r holds q_r, the newest position below ``end`` with q_r % window == r (none while end <= r). Position q
-    lives on SP row (q % chunk) // (chunk / sp) at slab row ((q // chunk) % (capacity / chunk)) * (chunk / sp) +
-    q % (chunk / sp), the writer's block-cyclic layout wrapped onto the circular slabs.
-    """
+    """``[sp, window]``: the slab row holding ring row r's position on SP row c, or -1 where c does not hold it."""
     local = chunk // sp
     r = torch.arange(window)
     q = end - 1 - torch.remainder(end - 1 - r, window)
@@ -215,7 +210,7 @@ def build_kv_chunk_table(mesh_device, kv: GptOssKVCache, rings: WindowRings, *, 
         blocks = _blocks(tensor)
         for slot in range(kv.num_users):
             if window:
-                # Ring chunk t: rows 32t..32t+31, on SP row t // ring_blocks.
+                # Ring chunk t: SP row t // ring_blocks.
                 for layer, ordinal in local_layers:
                     first = slot * blocks + ordinal * ring_blocks
                     table.set_strided_row(
@@ -228,7 +223,7 @@ def build_kv_chunk_table(mesh_device, kv: GptOssKVCache, rings: WindowRings, *, 
                         config_id,
                     )
                 continue
-            # Chunk c: SP row (c % group) // local_blocks, block (c // group) * local_blocks + c % local_blocks.
+            # Chunk j: SP row j // local_blocks.
             group = rows * local_blocks
             n_global = len(global_layers)
             for layer, ordinal in global_layers:
