@@ -295,6 +295,8 @@ def index_tail4(
     eps: float = qb.EPS,
     index_q_first: int = 0,
     index_k_first: int = 16,
+    user_of=None,
+    query: bool = True,
 ):
     """``qsa_block.index_tail`` for this chip: ``heads`` index query heads (pair j < heads takes head j of the query window) and the raw-key ring / pooled
     key / compressed-cache update of the users in ``lanes`` (tile rows of ``projection``; user i = ``lanes[i]``), ONE program that replaces the
@@ -304,13 +306,28 @@ def index_tail4(
     the FULL position P of every tile row (qsa_q4 kernels read it with one 128 B read; main's kernels need P & ~31 plus 32 one-hot tiles), ``position.kv_row_hit`` is only passed
     for main's argument layout (shape-checked by ``qb._position_inputs``, never read). main's kernels are used unchanged except three copies in qsa_q4/kernels that take two
     more runtime args (cache_base, out_first); the semaphore / CB protocol is main's, replicated on ``heads`` query pairs (each pair only talks to its own rope core).
+
+    MTP (lane = (user, row)): ``user_of`` (default ``lane - lanes[0]``) is the ring / cache USER of every lane in ``lanes`` (which then need not be consecutive):
+    the per-core ``cache_base`` runtime arg is ``lane - user``, so ONE ring / cache serves several lanes of different programs. A user's two rows must NOT be in
+    one program (their ring read-modify-write and cache row would race): call this once for the row-0 lanes (``query=True``) and once for the row-1 lanes
+    (``query=False``: no index query, the returned ``[1, 1, rows, 128]`` tensor is dummy and the caller frees it); the program order is the ordering the two-row
+    block edge needs (row 0 completes its block before row 1's key enters the ring; row 1 sees row 0's key). ``ring`` / ``compressed_cache`` then hold
+    ``max(user_of) + 1 >= len(lanes)`` users.
     """
 
     ttnn = qb.ttnn
     lanes = list(lanes)
     users = len(lanes)
-    if lanes != list(range(lanes[0], lanes[0] + users)):
-        raise ValueError("lanes must be consecutive tile rows")
+    if user_of is None:
+        if lanes != list(range(lanes[0], lanes[0] + users)):
+            raise ValueError("lanes must be consecutive tile rows")
+        user_of = list(range(users))
+    user_of = list(user_of)
+    if len(user_of) != users or len(set(user_of)) != users or min(user_of) < 0:
+        raise ValueError(f"user_of must give one distinct ring / cache user per lane, got {user_of} for lanes {lanes}")
+    pool = max(users, max(user_of) + 1)
+    if not query:
+        heads = 1
     rows = fp.rows_of(projection)
     qb._window(projection, index_q_first, heads * qb.INDEX_HEAD_DIM, "index query")
     qb._window(projection, index_k_first, qb.INDEX_HEAD_DIM, "raw key")
@@ -321,18 +338,18 @@ def index_tail4(
         qb._expect(weight, (1, 1, 1, qb.INDEX_HEAD_DIM), qb.BF16, ttnn.TILE_LAYOUT, label)
     for label, table in (("cos", cos), ("sin", sin), ("block_cos", block_cos), ("block_sin", block_sin)):
         qb._expect(table, (1, 1, rows, qb.ROPE_DIM), qb.BF16, ttnn.TILE_LAYOUT, label)
-    qb._expect(ring, (1, users, fp.TILE, qb.INDEX_HEAD_DIM), qb.BF16, ttnn.TILE_LAYOUT, "raw-key ring")
+    qb._expect(ring, (1, pool, fp.TILE, qb.INDEX_HEAD_DIM), qb.BF16, ttnn.TILE_LAYOUT, "raw-key ring")
     cache_shape = tuple(compressed_cache.shape)
     if (
         len(cache_shape) != 4
-        or cache_shape[0] != users
+        or cache_shape[0] != pool
         or cache_shape[1] != 1
         or cache_shape[2] % fp.TILE
         or cache_shape[3] != qb.INDEX_HEAD_DIM
         or compressed_cache.dtype != qb.BF16
         or compressed_cache.layout != ttnn.TILE_LAYOUT
     ):
-        raise ValueError(f"compressed cache must be TILE bf16 [{users}, 1, 32k, 128], got {cache_shape}")
+        raise ValueError(f"compressed cache must be TILE bf16 [{pool}, 1, 32k, 128], got {cache_shape}")
     lane_tile_rows = cache_shape[2] // fp.TILE
     mesh = projection.device()
     out = fp.allocate((1, heads, rows, qb.INDEX_HEAD_DIM), qb.BF16, ttnn.TILE_LAYOUT, mesh)
@@ -358,9 +375,9 @@ def index_tail4(
     eps_bits = qb._bits(eps)
     acc = fp.accessor_args
     xy = lambda c: coords[(c.x, c.y)]
-    base = lanes[0]
+    base = [lane - user for lane, user in zip(lanes, user_of)]  # per pair: ring / cache user = lane - base
     pairs = range(users)  # pair j: lane lanes[j], 1 lane, query head j when j < heads
-    q = lambda j: int(j < heads)
+    q = lambda j: int(query and j < heads)
     kernels = [
         fp.reader_kernel(
             INDEX_TAIL["reader_norm"],
@@ -392,7 +409,7 @@ def index_tail4(
                         lanes[j],
                         1,
                         q(j),
-                        base,
+                        base[j],
                     ],
                 )
                 for j in pairs
@@ -420,7 +437,7 @@ def index_tail4(
                         lanes[j],
                         1,
                         q(j),
-                        base,
+                        base[j],
                         qb.INDEX_TILES * j,
                     ],
                 )
@@ -473,7 +490,7 @@ def index_tail4(
                         lanes[j],
                         1,
                         q(j),
-                        base,
+                        base[j],
                         qb.INDEX_TILES * j,
                     ],
                 )
