@@ -1,5 +1,35 @@
 # Task 1321: LightX2V frame 0, the pin against a rendered frame 0, adapter v1.2 against v1.3
 
+## State at 05:15 PST 2026-12-05 (run 4819)
+The coordinator let the task go on past the disk line with the pick "run job A now, job B (v1.2) after cleanup".
+- Job A (adapter v1.3, seeds 44, 42, 43, one model load, label `lxh`): chain `v13` started 04:58 PST with
+  `ttp detach v13` (run folder tt-project/state/runs/4819: v13.log, v13.rc); it submitted blx04 broker job 733
+  (600 s limit, preemptable). Chain records here: v13.log, v13.state, v13.results, v13.ran, v13.done.
+  Frames land in `/home/smarton/fasth3/data/t1321/out/lxh/` (`lxh-ex4s-n243-f4-a-s<seed>.yuv`, renders.jsonl,
+  setup.jsonl, run.log). A clip that does not fit before the job's end is left for the chain's next job (exit 7;
+  at most 2 jobs a chain, 4 for the task).
+- Data folder `/home/smarton/fasth3/data/t1321` (prep1321.sh; reflink copies) is in blx04's change ledger as #7365
+  (undo `rm -rf /home/smarton/fasth3/data/t1321`, ends 2026-12-12).
+- Job scripts (copies of task 1299's): blx04-submit.sh, prep1321.sh, run1321.sh, chain1321.sh. Host check passed
+  (`run1321.sh check ...`: "T1205 check ok").
+- v1.2 arm: on hold. `du` of `/home/smarton/fasth3/data` read 1127 G at 05:03 PST (spec line 1080 G), no cleanup
+  task has run, there is no v1.2 weight leaf and the driver refuses any adapter but v1.3. Unless that changes, the
+  cells v12-s44, v12-s42, v12-s43 are reported unrunnable with a follow-up.
+
+## Next step when job 733 has ended (frames of the three seeds exist)
+1. `tt-project/t1321/cpu1321.sh` (detached: `ttp detach cpu3 --cores 4 -- tt-project/t1321/cpu1321.sh`): exports
+   into `/home/smarton/fasth3/private/lx-frame0-pin/exports3/`, rows3.jsonl, tables3.txt, check-perframe3.txt,
+   same-s44.txt (this job's seed 44 against job 707's frames), decide3.txt (decide1321.py: the rule's decisions).
+2. `python3 -I -B tt-project/t1321/mkpage1321.py specs`, then per seed
+   `tt-project/harness/bin/fasth3-cpu python_env/bin/python -I -B tt-project/t1321/lx1321.py page
+   /home/smarton/fasth3/private/lx-frame0-pin/page3/s<seed> <picture> tt-project/t1321/PAGE3-s<seed>.json`,
+   copy tables3.txt and decide3.txt beside the pages, then `mkpage1321.py index`.
+3. Look at the crops of each seed's page, seconds per clip from renders.jsonl (first clip apart), then the answer
+   (ANSWER.md and result.json `message`).
+If job 733 failed: quote the last 20 lines of `/home/smarton/fasth3/data/t1321/out/lxh/run.last.log` and its first
+error line before naming a cause.
+
+## Earlier state, 04:25 PST (run 4807)
 State at 04:25 PST 2026-12-05 (run 4807): seed 44 measured from frames another task had kept; no device job
 submitted. Handed off blocked on this task's disk limit.
 
