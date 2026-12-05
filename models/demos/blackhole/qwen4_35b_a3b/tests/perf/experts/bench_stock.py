@@ -29,6 +29,10 @@ ap.add_argument("--reps", type=int, default=10)
 ap.add_argument("--windows", type=int, default=12)
 ap.add_argument("--out", required=True)
 ap.add_argument("--tag", default="")
+ap.add_argument("--tail", default="legacy", choices=["legacy", "lean"])
+ap.add_argument("--route", default="copy", choices=["copy", "pinned"])
+ap.add_argument("--sharded-out", action="store_true")
+ap.add_argument("--ohsd", type=int, default=1)
 a = ap.parse_args()
 
 geo = es.ep4() if a.geo == "ep4" else es.ep2tp2()
@@ -44,6 +48,10 @@ META = dict(
     inter=geo.inter,
     experts=geo.local_experts,
     wdtype=a.wdtype,
+    tail=a.tail,
+    route=a.route,
+    sharded_out=a.sharded_out,
+    ohsd=a.ohsd,
     fidelity=a.fidelity,
     fp32acc=a.fp32acc,
     kernel_env=os.environ.get("TT_METAL_MOE_COMPUTE_KERNEL", "auto"),
@@ -71,7 +79,15 @@ rec(ev="open", cluster=str(ttnn.cluster.get_cluster_type()), ring=None)
 try:
     t0 = time.time()
     se = es.StockExperts(
-        mesh, geo, wdtype=wdt, math_fidelity=getattr(ttnn.MathFidelity, a.fidelity), fp32_dest_acc_en=a.fp32acc
+        mesh,
+        geo,
+        wdtype=wdt,
+        math_fidelity=getattr(ttnn.MathFidelity, a.fidelity),
+        fp32_dest_acc_en=a.fp32acc,
+        tail=a.tail,
+        route=a.route,
+        sharded_out=a.sharded_out,
+        ohsd=a.ohsd,
     )
     rec(ev="weights_ready", ring=se.ring, secs=round(time.time() - t0, 1), expert_bytes=geo.expert_bytes_bfp4)
 
@@ -101,8 +117,9 @@ try:
         cases = es.routing_cases(geo)
         for r in es.run_pcc(se, cases, repeats=2):
             rec(ev="pcc_eager", **r)
-        for r in es.run_trace_pcc(se, cases[:3] + cases[-2:]):
-            rec(ev="pcc_trace", **r)
+        if a.route == "copy":  # pinned shards are re-created per call: not trace-replayable with new routing
+            for r in es.run_trace_pcc(se, cases[:3] + cases[-2:]):
+                rec(ev="pcc_trace", **r)
     elif a.mode == "parts":
         # the block's pieces timed one by one (natural routing): where the non-expert time of the block goes
         g = torch.Generator().manual_seed(3)

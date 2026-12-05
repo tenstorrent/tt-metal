@@ -145,7 +145,7 @@ def route_all_on(geo: Geo, gen: torch.Generator, experts_used: int | None = None
 def route_active(gen: torch.Generator, geo: Geo, active: int):
     """Exactly ``active`` distinct local experts are routed, ``geo.expected_rows`` local (token, expert) pairs in total
     (each active expert >= 1 row), the remaining slots of each token on distinct non-local experts."""
-    rows = max(geo.expected_rows, active)
+    rows = min(max(geo.expected_rows, active), active * geo.tokens)  # an expert holds at most `tokens` rows
     assert 1 <= active <= geo.local_experts and active <= rows <= geo.tokens * geo.top_k
     locals_ = geo.local_lo + torch.randperm(geo.local_experts, generator=gen)[:active]
     counts = torch.ones(active, dtype=torch.long)
@@ -252,7 +252,17 @@ class StockExperts:
         weights=None,
         math_fidelity=ttnn.MathFidelity.LoFi,
         fp32_dest_acc_en: bool = False,
+        tail: str = "legacy",
+        route: str = "copy",
+        sharded_out: bool = False,
+        ohsd: int = 1,
     ):
+        """tail: legacy = fill + 4-D to_layout (P0, as main); lean = fill + 2-D tilize of [k*T, H] + view (the fill stays:
+        the fast reduce does NOT mask unowned k slots, a stale row of an earlier routing would be summed: PCC 0.4-0.8).  route: copy = DRAM routing -> L1 shards inside
+        the block (P0); pinned = shards prepared outside (the router tail writes them in the layer).  sharded_out: the
+        [k,T,H] combine buffer is a HEIGHT_SHARDED L1 tensor, one 32-row shard per core, tilized sharded."""
+        assert tail in ("legacy", "lean") and route in ("copy", "pinned")
+        self.tail, self.route, self.sharded_out, self.ohsd = tail, route, sharded_out, ohsd
         self.mesh, self.geo, self.wdtype = mesh, geo, wdtype
         self.math_fidelity, self.fp32_dest_acc_en = math_fidelity, fp32_dest_acc_en
         rep = ttnn.ReplicateTensorToMesh(mesh)
@@ -284,7 +294,7 @@ class StockExperts:
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
             mesh_mapper=rep,
         )
-        drain = ttnn.experimental.get_moe_tilize_drain_core(mesh, 1, auto_output_width_shard_dim(h), h)
+        drain = ttnn.experimental.get_moe_tilize_drain_core(mesh, ohsd, auto_output_width_shard_dim(h), h)
         self.routing_l1 = ttnn.MemoryConfig(
             ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
             ttnn.BufferType.L1,
@@ -301,8 +311,33 @@ class StockExperts:
         self.scores = self._up(
             torch.zeros(t, 1, 1, k), ttnn.bfloat16
         )  # [t,1,1,k]: the fast reduce reads dim 0 as tokens
-        self.out = self._up(torch.zeros(k, t, h), ttnn.bfloat16)
+        self.out_mem = ttnn.DRAM_MEMORY_CONFIG
+        self.tile_mem = ttnn.L1_MEMORY_CONFIG
+        if sharded_out:
+            shards = k * t // 32
+            grid = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(shards - 1, 0))])
+            self.out_mem = ttnn.MemoryConfig(
+                ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+                ttnn.BufferType.L1,
+                ttnn.ShardSpec(grid, [32, h], ttnn.ShardOrientation.ROW_MAJOR),
+            )
+            self.tile_mem = self.out_mem  # one k slot = one [32, H] tile row = one shard
+        self.out = ttnn.from_torch(
+            torch.zeros(k, t, h),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=mesh,
+            memory_config=self.out_mem,
+            mesh_mapper=rep,
+        )
         self.last = None
+        self._reduce_ckc = ttnn.init_device_compute_kernel_config(
+            mesh.arch(),
+            math_fidelity=ttnn.MathFidelity.HiFi4,
+            math_approx_mode=False,
+            fp32_dest_acc_en=True,
+            packer_l1_acc=False,
+        )
 
     def _up(self, torch_tensor, dtype, device=True):
         return ttnn.from_torch(
@@ -326,6 +361,8 @@ class StockExperts:
                 ttnn.from_torch(src, dtype=dt, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=self._rep), dst
             )
         self.last = (x, idx, scores)
+        if self.route == "pinned":
+            self.pin_l1_routing()
 
     # one routed call on the persistent L1 routing shards
     def _moe_compute(self, idx_l1, scores_l1):
@@ -338,14 +375,14 @@ class StockExperts:
             self.tt_w01,
             self.tt_w2,
             layer_id=0,
-            output_height_shard_dim=1,
+            output_height_shard_dim=self.ohsd,
             intermediate_size=g.inter,
             has_bias=False,
             cluster_axis=0,
             topology=None,
             num_links=None,
             mux_core_range_set=None,
-            output_memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            output_memory_config=self.out_mem,
             optional_output_tensor=self.out,
             optional_cross_device_semaphore=None,
             activation_type=MoEActivationFunction.SILU,
@@ -359,22 +396,31 @@ class StockExperts:
         return outs[5]
 
     def block(self, with_reduce: bool = True):
-        """fill + routing to L1 + moe_compute (+ weighted reduce): the unit the layer would run.  Returns [1,1,T,H] (or
-        the [k,T,H] combine buffer when ``with_reduce`` is False)."""
+        """[fill] + [routing to L1] + moe_compute (+ weighted reduce): the unit the layer would run.  Returns [1,1,T,H]
+        (or the [k,T,H] combine buffer when ``with_reduce`` is False)."""
         g = self.geo
         ttnn.fill(
             self.out, 0.0, output_tensor=self.out
-        )  # unowned k slots must be finite 0 (0 * NaN poisons the reduce)
-        idx_l1 = ttnn.to_memory_config(ttnn.reshape(self.idx, (1, g.tokens, g.top_k)), self.routing_l1)
-        scores_l1 = ttnn.to_memory_config(ttnn.reshape(self.scores, (1, g.tokens, g.top_k)), self.routing_l1)
+        )  # unowned k slots must be exactly 0 (the reduce sums all k slots)
+        if self.route == "copy":
+            idx_l1 = ttnn.to_memory_config(ttnn.reshape(self.idx, (1, g.tokens, g.top_k)), self.routing_l1)
+            scores_l1 = ttnn.to_memory_config(ttnn.reshape(self.scores, (1, g.tokens, g.top_k)), self.routing_l1)
+        else:
+            idx_l1, scores_l1 = self._idx_l1, self._scores_l1
         combine = self._moe_compute(idx_l1, scores_l1)
-        ttnn.deallocate(idx_l1)
-        ttnn.deallocate(scores_l1)
+        if self.route == "copy":
+            ttnn.deallocate(idx_l1)
+            ttnn.deallocate(scores_l1)
         if not with_reduce:
             return combine
-        stack = ttnn.to_layout(
-            ttnn.unsqueeze(combine, dim=1), ttnn.TILE_LAYOUT, memory_config=ttnn.L1_MEMORY_CONFIG, pad_value=0.0
-        )
+        if self.tail == "legacy":
+            stack = ttnn.to_layout(
+                ttnn.unsqueeze(combine, dim=1), ttnn.TILE_LAYOUT, memory_config=ttnn.L1_MEMORY_CONFIG, pad_value=0.0
+            )
+        else:
+            flat = ttnn.reshape(combine, (g.top_k * g.tokens, g.hidden))
+            tiled = ttnn.tilize(flat, memory_config=self.tile_mem, use_multicore=True)
+            stack = ttnn.experimental.view(tiled, (g.top_k, 1, g.tokens, g.hidden))
         red = ttnn.experimental.deepseek_moe_fast_reduce_nc_fused(
             stack,
             self.idx,
@@ -386,15 +432,10 @@ class StockExperts:
             scores_tensor=self.scores,
             num_shared_experts=0,
             shared_expert_scale=1.0,
-            compute_kernel_config=ttnn.init_device_compute_kernel_config(
-                self.mesh.arch(),
-                math_fidelity=ttnn.MathFidelity.HiFi4,
-                math_approx_mode=False,
-                fp32_dest_acc_en=True,
-                packer_l1_acc=False,
-            ),
+            compute_kernel_config=self._reduce_ckc,
         )
-        ttnn.deallocate(stack)
+        if self.tail == "legacy":
+            ttnn.deallocate(stack)
         return red[0]
 
     def op_only(self):
@@ -481,6 +522,7 @@ def run_pcc(se: StockExperts, cases, repeats: int = 2, with_reduce: bool = True)
                     rows=routed_rows(idx, geo),
                     pcc_orig=pcc(got, ref_full),
                     pcc_dev_weights=pcc(got, ref_q),
+                    gain=float((got * ref_q).sum() / (ref_q * ref_q).sum().clamp_min(1e-30)),
                     finite=bool(torch.isfinite(got).all()),
                     rel_l2_dev_weights=float((got - ref_q).norm() / ref_q.norm().clamp_min(1e-30)),
                 )
