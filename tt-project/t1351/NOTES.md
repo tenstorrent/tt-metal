@@ -167,3 +167,4 @@ d-4p1-lo, e-s80, f-s88, b-big; each block one warm clip (-w, not timed, not kept
   the recipe.
 - 11:53 PST: the rows went to sulphur as note a89e4bd8467332d4 (reply on c48ad649b0568ffd, names f17a7231734021ee).
 - Hand-off: done; no arm through, no 10-seed job; the recipe stays as handed over.
+- 12:05 PST: the chat answer is saved as /home/smarton/fasth3/private/stream-flicker/PROPOSAL.txt (rows, ranked list of cuts with seconds, files); result.json of run 4905 written; o497 receipt sent.
