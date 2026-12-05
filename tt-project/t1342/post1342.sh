@@ -25,11 +25,14 @@ if [ -s "$REF/frames/0021.png" ]; then
     [ -s "$P/clips/cpu-card.sharp.mp4" ] || py "$M" export-png "$REF/frames" cpu-card "$P/clips" || exit 4
     pairs+=("cpu-card=$P/clips/cpu-card.mp4" "cpu-card+sharp=$P/clips/cpu-card.sharp.mp4"); looks+=("cpu-card=$P/clips/cpu-card.mp4")
 fi
-for row in "dev-card-alloff full-card" "dev-card-served srv-card" "dev-stream4 srv-stream4" "dev-cardfl-alloff full-cardfl" "dev-cardfl-served srv-cardfl" \
-    "cpu-latents-tree-vae full-cpulat" "dev-latents-ref-vae xdec-full-card"; do
+if [ -s "$D/out/xdec/full-card/xdec.json" ]; then  # the all-off twin's latents through the reference VAE on CPU (xdec1342.sh)
+    [ -s "$P/clips/xdec-full-card.sharp.mp4" ] || py "$M" export-png "$D/out/xdec/full-card/frames" xdec-full-card "$P/clips" || exit 4
+    pairs+=("dev-alloff-latents-ref-vae=$P/clips/xdec-full-card.mp4" "dev-alloff-latents-ref-vae+sharp=$P/clips/xdec-full-card.sharp.mp4")
+    looks+=("dev-alloff-latents-ref-vae=$P/clips/xdec-full-card.mp4")
+fi
+for row in "dev-card-alloff full-card" "dev-card-served srv-card" "dev-stream4 srv-stream4" "dev-cardfl-alloff full-cardfl" "dev-cardfl-served srv-cardfl"; do
     set -- $row
     src=$D/out/${2%%-*}
-    [ "$1" = dev-latents-ref-vae ] && src=$D/out/xdec
     [ -s "$src/$2.yuv" ] && [ -s "$src/$2.json" ] || continue
     [ -s "$P/clips/$2.sharp.mp4" ] || py "$M" export "$src" "$2" "$P/clips" || exit 4
     pairs+=("$1=$P/clips/$2.mp4" "$1+sharp=$P/clips/$2.sharp.mp4"); looks+=("$1=$P/clips/$2.mp4")
