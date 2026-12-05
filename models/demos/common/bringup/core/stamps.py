@@ -44,7 +44,7 @@ NO_MEASURE = tuple(
         "core/runrec.py",  # FIX.31: files a safe-runner run's result in the stamp store
         "core/multigate.py",  # FIX.31: runs several tasks' pending units in one process (launch, not measurement)
         "core/isolation.py",  # F339: judges which changed lines the isolation units ran (after the runs)
-        "testing/isolation_trace.py",  # F339: records which lines ran (coverage); no test reads it, no number changes
+        "testing/isolation_trace.py",  # F339 / F341: records which lines ran; no test reads it, no number changes
         "core/probe.py",  # F340: writes and judges a perf pick's probe record; no test reads it, no number changes
         "testing/settings_lint.py",  # F234: checks an agent's diff; no test or measurement reads it
         "testing/ops_lint.py",

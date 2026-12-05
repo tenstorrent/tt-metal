@@ -3316,8 +3316,7 @@ folder, and every op it forks, copies to extend or copies to use as-is is create
   BRINGUP_ISOLATION_TRACE is ENV_IGNORED, the gate.py change is inside run_gate (BOOKKEEPING), the waivers are out of
   the spec's key, and the code / under-test keys hash a marked test without its ISOLATION_TEST line
   (stamps._without_marker, semantic_py_hash): DeepSeek-V4.1's code key a65a3108 and under-test key 4001938c are the
-  same before and after this change, so no passed unit runs again. Cost: coverage slows host Python in a traced item
-  (about 2x on call-heavy code); a thread pool started before the item (the resident runner's) is not traced.
+  same before and after this change, so no passed unit runs again. What counts as reached and the tracer: F341.
 - Selftests: test_isolation_reach.py (a reached change passes, an unreached one fails, a raise-only hunk needs its
   function, the owner waiver, no isolation unit fails, gate-only / docs tasks and a model without isolation tests are
   not judged, a native change needs its Python entry, the resident runner records the hits, the marker changes no key).
@@ -3366,3 +3365,37 @@ folder, and every op it forks, copies to extend or copies to use as-is is create
 - F340 addendum (owner 2026-12-05): the probe's model-level part loads the fewest layers that run the changed code
   (layers 0-2 for the chunk setup / engram; BATCH_LAYERS = "executed" + the model's layer-subset switch), never the full
   model (briefs/roles.yaml perf text).
+
+## F341: isolation reach counts the model's load and threads from before the test (DeepSeek-V4.1 HS.1, 2026-12-05)
+- HS.1's accept gate (13:31): every unit passed, then F339 failed it, "not reached" for code that ran: at the model's
+  load (TtDS41Model.__init__, TtEngramRows.__init__: the resident runner loaded the model in an earlier run) and on
+  threads that existed before the isolation item (the "engram-async" pool made in TtDS41Model.__init__, HS.1's upload
+  pool). The tracer ran around each marked item on its own thread and on threads started inside it only. CPU
+  reproduction (plain pytest, the model built before the test): a pool job, a long-lived thread's loop and the load's
+  code all recorded no hit. HS.3 runs its new code on the engram worker: it would fail the same way.
+- The rule: an isolation unit reached what ran, on ANY thread, while one of its items ran, plus what its process ran
+  while loading a model (testing/batch.shared_model's load: in that run, an earlier run or an earlier request of the
+  same process). Code no isolation item and no load ran is still not reached.
+- testing/isolation_trace.py: one Collector a process (anchored on sys: kept over the resident runner's module
+  reload), started as early as pytest loads the plugin (pytest_load_initial_conftests: a plain or batch process at
+  its start, before conftests and test modules import; the resident runner at its first traced run). Windows: each
+  marked item and each model load (shared_model wrapped). The thread that opens one traces only inside it; a
+  ThreadPoolExecutor job (concurrent.futures' _WorkItem.run wrapped: any pool, made before or after) traces itself
+  when it starts inside one; any other thread started after the collector traces from its start (threading.settrace)
+  and counts its lines while a window is open. ``quiet()`` takes the tracer off those other threads (each at its next
+  call): a plain process with no marked item (at collection), an untraced run that calls shared_model. A pure-Python
+  line tracer limited to the traced files replaces coverage (one windowed tracer for every thread; host Python 2-3x
+  slower inside a window, as coverage was). Outside windows: no tracer on the main thread and on pool jobs (one check
+  a job), so a traced gate's perf units are not slowed (only threads that are neither, if a model has any).
+- Python 3.10 cannot trace a thread that was already running when the collector started. The resident runner:
+  core/batch._drive_resident asks for a fresh process (isolation_trace.needs_fresh) for a traced plan with an
+  isolation run unless the runner's process collector (<resident dir>/isolation_trace.json: pid, files, clean =
+  started before any model load, spent = quieted) is the live process's, on the same files, clean and not spent; the
+  restarted process starts its collector at its first run, before its model loads. An accept gate is fresh already.
+- Stamps: isolation_trace.py and core/isolation.py are NO_MEASURE, the batch.py change is inside _drive_resident
+  (BOOKKEEPING); framework key 48e4d2870b1f7a3f and DeepSeek-V4.1's code key f8b5de45695bfd5d (today's tree) are the
+  same before and after: no passed unit runs again. The HS.1 records (rejected) are not judged again.
+- Selftests (test_isolation_reach.py): a plain gate whose changes run on a pool and a long-lived thread that started at
+  the model's load before the test, and in the load itself, passes; a never-run function still fails; the resident
+  runner: the load and threads of an earlier run count for the isolation run, the process serves the next traced
+  request, an untraced run quiets it and the next traced request needs a fresh process.

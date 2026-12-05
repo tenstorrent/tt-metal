@@ -625,6 +625,13 @@ def _drive_resident(d: Path, plan: Path, env: dict, echo) -> int:
             own.append(e["log"])
     plan.write_text(json.dumps(data, indent=1) + "\n")
     fresh = any(phase(e) == -1 or cold(e) for e in data["entries"])  # F297: a cold run too
+    if not fresh:  # F341: a traced isolation unit needs a process whose tracer saw its model load and threads start
+        from models.demos.common.bringup.testing import isolation_trace
+
+        why = isolation_trace.needs_fresh(d, {**env, **(data.get("hints") or {})}, data["entries"])
+        if why:
+            fresh = True
+            echo(f"# F341: a fresh process: {why}\n")
     echo(
         f"# F281: the plan runs on the resident runner ({d}){' in a fresh process (determinism / cold, F297)' if fresh else ''}\n"
     )

@@ -168,6 +168,9 @@ def test_the_resident_runner_records_the_hits(sandbox, tmp_path):
         TR._write(d / "queue" / "r1.json", {"id": "r1", "plan": str(plan), "env": env, "fresh": False, "t_submit": 0})
         assert s.serve(poll=0.01, max_idle=0.3) == "idle"
     finally:
+        from models.demos.common.bringup.testing import isolation_trace
+
+        isolation_trace.stop()
         W.enable(False)
         W.clear()
         TB.release()
@@ -178,6 +181,177 @@ def test_the_resident_runner_records_the_hits(sandbox, tmp_path):
     assert "isolation_reach_test_iso" in reply["runs"]["u.0"]["metrics"]  # the unit's result, next to its metrics
     ok, lines = isolation.judge(sandbox.spec, {"id": "A.1"}, p, M.load("A.1", results), [("A.1", RUN)])
     assert ok, lines
+
+
+# F341: a model whose load builds a pool and a long-lived thread before any isolation item runs
+THREADS_IMPL = """\
+import queue
+import threading
+from concurrent.futures import ThreadPoolExecutor
+
+
+def at_load(x):
+    return x * 2
+
+
+def on_pool(x):
+    return x + 1
+
+
+def on_thread(x):
+    return x - 1
+
+
+def never(x):
+    return x * 3
+
+
+class Model:
+    def __init__(self):
+        self.v = at_load(1)
+        self.pool = ThreadPoolExecutor(1, thread_name_prefix="toy-pool")
+        self.pool.submit(int, 0).result()  # its worker runs before the test
+        self.q, self.out = queue.Queue(), queue.Queue()
+        threading.Thread(target=self.loop, daemon=True).start()
+
+    def loop(self):
+        while True:
+            x = self.q.get()
+            self.out.put(on_thread(x))
+"""
+THREADS_LOAD = """\
+import importlib.util
+from pathlib import Path
+
+from models.demos.common.bringup.testing import batch
+
+_s = importlib.util.spec_from_file_location("toy_impl", Path(__file__).resolve().parents[1] / "tt" / "impl.py")
+impl = importlib.util.module_from_spec(_s)
+_s.loader.exec_module(impl)
+
+
+def model():
+    return batch.shared_model("MESH", [0], seq=1, lm_head=False, load=lambda seq, head: impl.Model())
+"""
+THREADS_TEST = """\
+from toy_load import impl, model
+
+ISOLATION_TEST = True
+M = model()  # the model loads (its pool and its thread start) before the test
+
+
+def test_slots():
+    m = model()
+    assert m.pool.submit(impl.on_pool, 1).result() == 2
+    m.q.put(5)
+    assert m.out.get(timeout=10) == 4
+"""
+WARM_TEST = """\
+from toy_load import model
+
+
+def test_warm():
+    assert model().v == 2
+"""
+
+
+def toy_threads(sandbox):
+    sandbox.write_spec(model_dir=TOY)
+    for d in ("tt", "tests"):
+        (sandbox.repo / TOY / d).mkdir(parents=True)
+    (sandbox.repo / IMPL).write_text(THREADS_IMPL)
+    (sandbox.repo / TOY / "tests" / "toy_load.py").write_text(THREADS_LOAD)
+    (sandbox.repo / TEST).write_text(THREADS_TEST)
+    (sandbox.repo / TOY / "tests" / "test_warm.py").write_text(WARM_TEST)
+    sandbox.git("add", "-A")
+    sandbox.git("commit", "-q", "-m", "toy")
+
+
+RUN_THREADS = (
+    f"{PY} -c \"import sys, pytest; sys.path.insert(0, '{TOY}/tests'); "
+    f"sys.exit(pytest.main(['-q', '-p', 'no:cacheprovider', '{TEST}']))\""
+)
+
+
+def test_code_on_threads_from_before_the_test_and_at_load_is_reached(sandbox):
+    """F341 (HS.1): a function run on a pool and on a long-lived thread that both started before the test, and the
+    model's load-time code, are reached (a plain process: the tracer starts with it); never-run code is not."""
+    toy_threads(sandbox)
+    edit(sandbox, "return x * 2", "y = x * 2\n    return y")  # at_load: the model's load
+    edit(sandbox, "return x + 1", "return 1 + x")  # on_pool: the pool's worker (started at the load)
+    edit(sandbox, "return x - 1", "return -1 + x")  # on_thread: the model's long-lived thread
+    edit(sandbox, "self.v = at_load(1)", "self.v = at_load(1)\n        self.w = 0")  # Model.__init__
+    led = sandbox.tasks(task("A.1", RUN_THREADS, paths=[TOY]))
+    res = run_gate(sandbox.spec, led, "A.1")
+    assert res.verdict == "PASS", res.summary()
+    assert any("isolation reach (F339" in ln and "4 changed function(s)" in ln for ln in res.lines), res.summary()
+
+    edit(sandbox, "return x * 3", "return 3 * x")  # never: nothing runs it
+    res = run_gate(sandbox.spec, led, "A.1")
+    assert res.verdict == "FAIL", res.summary()
+    missed = [ln.strip() for ln in res.lines if "not reached:" in ln]
+    assert missed == [f"not reached: {IMPL}:never (lines 20-20)"], res.summary()
+
+
+def test_the_resident_runner_counts_the_load_and_the_threads_of_an_earlier_run(sandbox, tmp_path, monkeypatch):
+    """F341: the resident runner: the model loads (its pool and thread start) in a run before the isolation run;
+    the isolation run's record holds the load and the threads' hits. The process then serves another traced request
+    of the same files; an untraced run that uses the model quiets the tracer: the next traced request asks for a
+    fresh process (core/batch._drive_resident)."""
+    from models.demos.common.bringup.selftest.test_resident import FP
+    from models.demos.common.bringup.testing import batch as TB
+    from models.demos.common.bringup.testing import isolation_trace as IT
+    from models.demos.common.bringup.testing import resident as TR
+    from models.demos.common.bringup.testing import weights as W
+
+    toy_threads(sandbox)
+    edit(sandbox, "return x * 2", "return 2 * x")
+    p = isolation.plan(sandbox.spec, {"id": "A.1", "paths": [TOY]})
+    results = tmp_path / "results"
+    d = tmp_path / "res"
+    monkeypatch.setenv("BRINGUP_RESIDENT_DIR", str(d))
+    monkeypatch.setitem(TB._LOADS, "n", 0)  # a new process (earlier selftests loaded models in this one)
+    monkeypatch.syspath_prepend(str(sandbox.repo / TOY / "tests"))
+    common = ["-p", "no:cacheprovider", "-q", "--rootdir", str(sandbox.repo)]
+
+    def entry(name, test):
+        return {"name": name, "env": {}, "args": [str(sandbox.repo / test)] + common, "run_all": True,
+                "log": str(tmp_path / f"{name}.log")}  # fmt: skip
+
+    entries = [entry("u.0", f"{TOY}/tests/test_warm.py"), entry("u.1", TEST)]
+    plan = tmp_path / "plan.json"
+    plan.write_text(json.dumps({"entries": entries}))
+    env = dict(isolation.env(sandbox.spec, p), **{M.TASK_ENV: "A.1", M.RESULTS_ENV: str(results)})
+    try:
+        s = TR.Server("MESH", (1, 1), d, run=TB.run_plan, fingerprint=FP(), mesh_memory=lambda m: {})
+        s.launch_env = {}
+        assert IT.needs_fresh(d, env, entries) is not None  # no traced process yet
+        TR._write(d / "queue" / "r1.json", {"id": "r1", "plan": str(plan), "env": env, "fresh": False, "t_submit": 0})
+        assert s.serve(poll=0.01, max_idle=0.3) == "idle"
+        reply = json.loads((d / "done" / "r1.json").read_text())
+        assert reply["rc"] == 0, (tmp_path / "u.1.log").read_text()
+        rec = M.load("A.1", results)["isolation_reach_test_iso"]
+        hit = set(rec["hits"][str(sandbox.repo / IMPL)])
+        assert {7, 11, 15} <= hit and 19 not in hit, rec  # at_load, on_pool, on_thread; never
+        ok, lines = isolation.judge(sandbox.spec, {"id": "A.1"}, p, M.load("A.1", results), [("A.1", RUN_THREADS)])
+        assert ok, lines
+        assert IT.needs_fresh(d, env, entries) is None  # this process traced its model's load: it serves the next
+        assert IT.needs_fresh(d, env, entries[:1]) is None  # (no isolation run: any process)
+
+        plan2 = tmp_path / "plan2.json"  # an untraced run that uses the held model
+        plan2.write_text(json.dumps({"entries": [dict(entries[0], name="w.0", log=str(tmp_path / "w.0.log"))]}))
+        TR._write(d / "queue" / "r2.json", {"id": "r2", "plan": str(plan2), "env": {M.TASK_ENV: "B.1",
+                  M.RESULTS_ENV: str(results)}, "fresh": False, "t_submit": 1})  # fmt: skip
+        assert s.serve(poll=0.01, max_idle=0.3) == "idle"
+        assert json.loads((d / "done" / "r2.json").read_text())["rc"] == 0
+        st = json.loads((d / IT.STATE).read_text())
+        assert st["spent"] and not st["clean"], st
+        assert IT.needs_fresh(d, env, entries) is not None
+    finally:
+        IT.stop()
+        W.enable(False)
+        W.clear()
+        TB.release()
 
 
 def test_the_marker_changes_no_stamp_key(sandbox):

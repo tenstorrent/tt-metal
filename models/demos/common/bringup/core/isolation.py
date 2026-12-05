@@ -9,7 +9,8 @@ A task's change is what its gate commits: the files modified or untracked under 
 Its model code: the model's tt/ and its fork folder ttnn/ttnn/bringup/<ns>/. Once the model has isolation tests (a test
 file under its folder with a module-level ``ISOLATION_TEST = True`` or ``= ("test_a", ...)``), a gate whose task changes
 model code:
-  - traces the changed Python files in its isolation units (``env``: testing/isolation_trace.py, per marked item);
+  - traces the changed Python files in its isolation units (``env``: testing/isolation_trace.py): what ran on any
+    thread while a marked item ran, plus what its process ran while loading the model (F341);
   - fails unless every changed function of every hunk is hit by an isolation unit: a hunk's executable lines in a
     function, at least one hit per function; a hunk with none (a deleted line, a signature, a `raise` only) its
     enclosing function, at least one line of it; module and class level lines (import time) are not judged;
@@ -29,10 +30,9 @@ import re
 import subprocess
 from pathlib import Path
 
-from models.demos.common.bringup.testing.isolation_trace import METRIC, TRACE_ENV
+from models.demos.common.bringup.testing.isolation_trace import MARK, METRIC, TRACE_ENV
 
 PLUGIN = "models.demos.common.bringup.testing.isolation_trace"
-MARK = re.compile(r"^ISOLATION_TEST\s*=\s*(?!False\b|None\b)\S", re.M)
 NATIVE = (".cpp", ".cc", ".cxx", ".c", ".h", ".hpp", ".hh", ".inl")
 _HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@", re.M)
 
