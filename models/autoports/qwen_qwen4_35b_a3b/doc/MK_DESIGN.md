@@ -1023,6 +1023,22 @@ earlier in the same program); NCRISC waits, then releases the TRISC through a 1-
     ~475 GB/s with a NoC1:NoC0 split (hardware.md). In dedicated NoC mode, BRISC and NCRISC use the same read cmd
     buf on different NoCs, so the NoC1 half is issued by the NCRISC itself. Bound -60 µs per layer at B=32 (about
     -0.6 ms per step), est. 3 h. Off by default until validated at B=8/16/32.
+  - Built (QSA_DUAL, a90433e1d17, ~1.5 h). It works differently from the plan above: the BRISC itself reads on the
+    NCRISC's NoC, using read cmd buf 1 with transaction-id barriers. The NCRISC issues no reads in the score/gather
+    windows; it drains its reads before barriers 1/2 and re-syncs its read counter afterwards. Correct: --tie
+    B=1/8/32 at 3K/33K, builder 23 --same, layer-cfg B=32 --same. Measured (devlog 20261205T050438_qsa_dual, two
+    runs each, µs):
+    - 8x8, DUAL=4 (half the gather pages and 2 of 4 KC tiles on NoC1), off -> on:
+      - B=8 32K: 204/216 -> 201/200
+      - B=16 32K: 361/362 -> 353
+      - B=32 4K: 330/334 -> 315
+      - B=32 32K: 614/610 -> 589
+    - 8x8, DUAL=6: worse at every B (B=32 32K 703; score issued at 290 vs 244).
+    - 8x3 (the layer's core count): no gain (B=16 32K: 598/594 off, 610 DUAL=4).
+    - So the B=32 reads are not NoC-bound. 64 readers sit past the ~24-33-reader DRAM optimum (hardware.md: 110 cores
+      ~350-380 GB/s; here ~314-348).
+    - Expected -60, measured -21 at B=32 32K on 8x8 only. Stays off.
+    - The remaining B=32 lever is the wave-ordered restructure below, or fewer score/gather readers per bank.
   - Not done: wave-ordered score and per-user attention start. Users' score/top-k/attention run as waves, so one
     user's gathers overlap the next user's score reads, instead of the three global phases with two barriers. Bound
     ~-100 µs at B=32 32K beyond dual-NoC (the top-k's 132 µs and barrier 2 hidden under reads). Est. 6-10 h
