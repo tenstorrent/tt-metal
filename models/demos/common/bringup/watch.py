@@ -6,8 +6,8 @@
     python -m models.demos.common.bringup.watch --spec S [--timeout 1800] [--quiet-gates]
 
 Reads ``runs/<run>/orchestrator.log`` from its current end and returns on the first line the supervisor acts on (a
-gate result, a second or later attempt, STOPPED, WAITING FOR A PERSON, paused, DEFERRED, KNOWLEDGE CONTRADICTED, a
-traceback, the run's end) or as soon as the orchestrator is not running (its pid file, written by ``run`` /
+gate result, a second or later attempt, STOPPED, WAITING FOR A PERSON, paused, DEFERRED, NO GAIN AT PROBE (F340),
+KNOWLEDGE CONTRADICTED, a traceback, the run's end) or as soon as the orchestrator is not running (its pid file, written by ``run`` /
 ``resume``, is gone or names a dead process). An orchestrator that already exited, e.g. waiting for an approval,
 returns at once with the log's last event (e.g. its WAITING FOR A PERSON line), so a wait can never start on a run that has stopped.
 
@@ -42,6 +42,7 @@ PATTERN = re.compile(
     r"|fix attempt \d+:"  # a scripted step (golden, box, ladder) failed its gate: never routine
     r"|ABORTED by the overseer|OVERSEER NOTE"  # F69
     r"|COMMIT PENDING"  # F149
+    r"|NO GAIN AT PROBE"  # F340: a perf pick ended at its probe (reverted, REJECTED, no A/B)
     r"|gate unit \d+/\d+ \S+ (?:FAIL|STOPPED)"  # F169: the failed unit, as soon as it fails (not the whole gate)
 )
 GATES = re.compile(r"gate PASS|gate FAIL")

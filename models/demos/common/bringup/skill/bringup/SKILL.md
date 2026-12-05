@@ -521,6 +521,12 @@ Standing owner decisions (moved here from private memory, 2026-10-30):
   tt/ and the model's fork folder and fails on a changed function no isolation unit ran, or on no isolation unit; a
   native change needs the task's `isolation_reach: [<module>:<function>]`. Waivers: spec `tests.isolation_waivers`,
   owner only (DeepSeek-V4.1 FIX.50: the gather engine leaked keys for 4 days behind isolation tests that never ran it).
+- A perf pick probes before any long run (owner, 2026-12-05; F340): "There needs to be a probe before doing long
+  accuracy runs and full perf ladders." The agent times the changed op on / off at real shapes and 2-3 ladder cells on /
+  off (one load each) and records it (`python -m models.demos.common.bringup.core.probe write`, results/probes/<task>.json);
+  gate --check and the A/B refuse without verdict `pays`; `no_gain` reverts the change, keeps the evidence and marks the
+  pick REJECTED with no A/B (the watch wakes on `NO GAIN AT PROBE`). `waived` (--why, --by) is yours / the owner's only
+  (DeepSeek-V4.1 IS.1: ~1.5 h of accuracy runs and a gate --check after its own op probe showed it slower everywhere).
 - DeepSeek-V4.1 galaxy_8x4 (branch dnijemcevic/model_bringup; owner, 2026-10-28): work autonomously; push after each
   milestone (a gate PASS such as Paris, a published profile, an accepted pick or fix job) with a hand-off-quality
   supervision.md entry (/scratch is node-local: only what is pushed survives a move). Other branches still need the

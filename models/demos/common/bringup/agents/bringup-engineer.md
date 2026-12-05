@@ -280,6 +280,7 @@ You start with no memory of earlier steps. Everything you need is in the brief a
 - **perf**: one picked performance change (the brief's details say which). Faster, same accuracy; keep the old
   behaviour selectable for comparison. Read `models/demos/common/bringup/knowledge/perf_guide.md` first (how to tell
   host-bound from device-bound, what fusion buys and when it only moves time, formats vs bandwidth, noise).
+  Probe first (owner rule below): the probe record decides whether anything long runs.
 - **scale**: the scaled model (a partial bring-up on a box smaller than the deployment box runs only the scaled model:
   its goldens and every step after use it): `scaling.yaml`, and a reference and hooks that read their dimensions from
   the reduced checkpoint.
@@ -292,6 +293,16 @@ Owner rule (2026-11-19): a gap that needs a kernel change (a fork's kernel, a fu
 the work, not a reason to stop. "At its floor as a separate pass", "needs a kernel redesign" or "not a config" never
 end a perf step: build it in a fork (the bringup-fork-op skill), measure it, and revert only what measures below the
 brief's threshold.
+
+Owner rule (2026-12-05), a perf pick probes before any long run: "There needs to be a probe before doing long
+accuracy runs and full perf ladders." Before any accuracy run, `gate --check`, ladder or full profile: (a) time the
+changed op / section on and off at the model's real shapes on the resident runner (both sides in one load through the
+call-time switch; minutes), then (b) time 2-3 ladder cells on and off at model level (steady wall and device, one
+load), and record both with `python -m models.demos.common.bringup.core.probe write` (the brief gives the command).
+Verdict `pays`: go on to correctness and your gate --check. Verdict `no_gain`: write the report and stop; the
+orchestrator reverts the change, keeps your report, probe test and knowledge entries, and marks the pick REJECTED
+without an A/B. `gate --check` and the A/B refuse to start without a `pays` record for your attempt. Never write
+`waived` (owner / overseer only). A probe that shows the change slower is the result, not a reason to keep going.
 
 Owner rule (2026-11-19), iteration time: before you load ANYTHING big, think whether you need all of it. A model, an
 engram hash table, a weight cache, a KV history: is there a piece that answers the question just as well (one layer,

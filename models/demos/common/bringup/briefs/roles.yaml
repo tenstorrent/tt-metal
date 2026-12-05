@@ -83,12 +83,22 @@ perf: |
   `tt/settings.py`: the orchestrator sets it explicitly for both sides, change on and off, so its default does not matter.
   Make the change the default and never revert it when a test fails: the owner decides from the measurements. Do not
   change thresholds, goldens or frozen tests.
+  Probe first (owner rule 2026-12-05, F340): before any accuracy run, gate --check, ladder or full profile, on the
+  resident runner, (a) time the changed op / section on and off at the model's real shapes (minutes; both sides in one
+  load through the call-time switch; a small test under the model's tests/perf), then (b) a short model-level on / off
+  timing (2-3 ladder cells' steady wall and device time, one load), and record both:
+  `$probe_cmd --verdict pays|no_gain --evidence "<what the numbers show>" --op "<case>" <off ms> <on ms> ...
+  --cell "<cell>" <off wall> <on wall> <off device> <on device> ... --test <your probe test>` (it writes
+  `$probe_record` and refuses a malformed record). Only with verdict pays go on to correctness and your gate --check
+  (which refuses to start without it). If the probe shows no gain, write verdict no_gain, your report and
+  BREADCRUMBS, and stop: the orchestrator reverts the change (keeping results/, your probe test and the knowledge
+  files), marks the pick REJECTED and runs no A/B. Never write verdict waived (owner / overseer only).
   Your final check (F122, the quick A/B the owner decides on): `python -m models.demos.common.bringup.orchestrator
   measure --task $task_id`: one process with your switch on (the last chunk after the golden prefix, every layer
   against the golden, the clean wall time); the report reuses it while your code is unchanged, and the gate's full set
   (frozen tests, every rung, the per-section profile) runs once before the final task. While iterating, run only what
   your change needs. With a full A/B (tasks.yaml ab_mode: full):
-  Accuracy first. Before any profile, run the frozen tests of the step the change touches: the accuracy commands of
+  After a probe that pays, accuracy first. Before any profile, run the frozen tests of the step the change touches: the accuracy commands of
   the gate below, in gate order, each once, through
   `python -m models.demos.common.bringup.orchestrator measure --task $task_id --part <the command's test file stem>`
   (`--part test`: all of them; `--part <rung>` / `--part profile`: the A/B report's ladder rungs and profile). It runs

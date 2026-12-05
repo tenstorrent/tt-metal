@@ -125,8 +125,16 @@ starts in the background during the spec review; by hand: start it from a sessio
 Rules of thumb for choosing and judging a pick (host- vs device-bound, fusion, formats, collectives, noise):
 `knowledge/perf_guide.md`; the perf agent and the opportunity list point to it.
 
-A pick has no gate before or after its agent. The agent makes the change behind a `tt/settings.py` switch and runs the
-gate's frozen tests once; at the first failure it stops (nothing is profiled while a frozen test fails). The
+Probe first (F340, owner 2026-12-05): before any accuracy run, `gate --check` or ladder, the agent times the changed op
+on and off at the model's real shapes and 2-3 ladder cells on and off (one load each, the resident runner) and records
+it with `python -m models.demos.common.bringup.core.probe write --task <t> --verdict pays|no_gain ...`
+(`<ledger>/results/probes/<task>.json`, per agent attempt and brief). Its `gate --check` and the A/B refuse to start
+without verdict `pays`; `no_gain` ends the pick: the change is reverted (results/, the probe test and the knowledge
+files stay and are committed), the task is REJECTED "no gain at probe: ..." with no A/B, and the log says
+`NO GAIN AT PROBE` (the watch wakes). `--verdict waived --why ... --by ...` is the owner's / overseer's (a merge pick).
+
+A pick has no gate before or after its agent. The agent makes the change behind a `tt/settings.py` switch, probes
+it and, when it pays, runs the gate's frozen tests once; at the first failure it stops (nothing is profiled while a frozen test fails). The
 orchestrator then measures the change off (`ab.env`) and on (`ab.change`), both set explicitly: every frozen test, the
 ladder at `ab_rungs` (default: the gate's rung and the last rung) and one plain profile. It writes `table.md` and waits.
 `decide --accept` runs the gate and commits; `--reject` reverts the task's files (REJECTED counts as done).

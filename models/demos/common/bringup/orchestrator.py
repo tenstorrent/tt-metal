@@ -35,7 +35,10 @@ Per task:
   gate passed, commit refused (F149)                       COMMIT_PENDING: the run stops (exit 1), no agent starts;
                                                            on resume the commit alone is retried, nothing re-runs
   perf pick (step perf with a role, F57)                   no gate before or after the agent. The agent makes the
-                                                           change behind its switch and runs the frozen tests once
+                                                           change behind its switch, probes it (F340: op and 2-3
+                                                           ladder cells on / off, results/probes/<task>.json; no
+                                                           A/B without verdict pays, no_gain: reverted, REJECTED)
+                                                           and runs the frozen tests once
                                                            (accuracy first, roles.yaml). Then the orchestrator runs
                                                            the A/B report: per config, off (tasks.yaml ``ab.env``)
                                                            and on, every frozen test of the gate, the ladder at the
@@ -84,7 +87,7 @@ from models.demos.common.bringup.core import batch as B
 from models.demos.common.bringup.core import checkout_env, defaults
 from models.demos.common.bringup.core import freeze as F
 from models.demos.common.bringup.core import metrics as M
-from models.demos.common.bringup.core import stamps
+from models.demos.common.bringup.core import probe, stamps
 from models.demos.common.bringup.core.gate import (
     SAFE_HANG_RC,
     _is_direct_pytest,
@@ -750,6 +753,8 @@ class Orchestrator:
         # F316 (2026-12-01, DeepSeek-V4.1 GE.1): the gate itself adds `.gate_saved/` to the ledger's .gitignore (F315)
         # when an agent runs its own gate: never the agent's change (GE.1 STOPPED after a passed gate over it)
         extra.append(rel(self.spec, self.led.dir / ".gitignore"))
+        if role == "perf":  # F340: the probe record (core/probe.py writes it; results/probes/<task>.json)
+            extra.append(rel(self.spec, probe.path(self.led, task["id"])))
         return list(task.get("paths") or []) + extra + self.common_paths()
 
     # ---- briefs
@@ -801,6 +806,8 @@ class Orchestrator:
             # F268: the ledger dir's report, which the orchestrator reads and allows (a seeded run: not b)
             "knowledge_report": rel(s, kusage.report_path(s.ledger_dir, task["id"], role, attempt)),
             "ab_switch": ab_switch_text(task),
+            "probe_cmd": probe.command(s, task["id"]),  # F340
+            "probe_record": rel(s, probe.path(self.led, task["id"])),
             "scaled_hf": str(s.scaled_hf_dir) if s.has_deploy else "",
         }
         can_defer = defer and role == "implement" and OR.deferrable(task)  # never the debugger (it cannot defer)
@@ -1677,28 +1684,13 @@ class Orchestrator:
 
     # ---- perf picks (F57): the agent makes the change; the orchestrator measures it on vs off; the owner decides
     def perf_pick(self, task: dict) -> bool:
-        # F302: a perf-step task marked `device: false` (a CPU-only design / analysis task) changes nothing to measure
-        # on the device: it is gated like any task, never an on / off device A/B (DeepSeek-V4.1 PS.1, 2026-11-23)
-        # F304: `ab_mode: none` says the same of a device task whose own gate measures what it needs (an op-level probe,
-        # an off == on check before the A/B task): gated, no on-only / on-off device measurement (DeepSeek-V4.1 WA.2)
-        return (
-            task.get("step") == "perf"
-            and bool(task.get("role"))
-            and task.get("device") is not False
-            and task.get("ab_mode") != "none"
-        )
+        # F302 / F304 (CPU-only or `ab_mode: none` perf tasks are gated, never A/B'd); F340: one definition, core/probe
+        return probe.is_perf_pick(task)
 
     def ab_key(self, task: dict) -> str:
-        """What a report and a decision are about: the pick's brief and switch. An edit of the gate (the owner dropping
-        a frozen test) keeps them; a new brief is a new change."""
-        import hashlib
-
-        keep = {k: task.get(k) for k in ("brief", "ab", "ab_rungs", "ab_positions")}
-        if task.get("ab_nonlast"):  # F248: only when set, so the reports of tasks without it keep their key
-            keep["ab_nonlast"] = True
-        if isinstance(keep["ab"], dict) and "keep_default" in keep["ab"]:  # F241: what the accept ships, not measured
-            keep["ab"] = {k: v for k, v in keep["ab"].items() if k != "keep_default"}
-        return hashlib.sha256(json.dumps(keep, sort_keys=True, default=str).encode()).hexdigest()[:16]
+        """What a report and a decision are about: the pick's brief and switch (core/probe.pick_key, F340: a probe
+        record is about the same)."""
+        return probe.pick_key(task)
 
     def ab_code_key(self, task: dict) -> str:
         """The code a side measures: F170 (audit item 14) the same key the gate stamps use (stamps.code_key: every file
@@ -1732,6 +1724,9 @@ class Orchestrator:
             return self._human(task, rec["why"])
         pending = self.led.state().get(tid, {}).get("ab_pending")
         if pending is not None:  # F240: the agent finished; a pause (or a crash) cut the A/B: measure, no new attempt
+            stop = self.probe_gate(task, sorted(pending))  # F340: not without a probe that pays
+            if stop is not None:
+                return stop
             rec = self.ab_report(task, sorted(set(pending) | set(self.changed_under(task))))
             self.led.update(tid, ab=rec, ab_pending=None, status="TODO", reason=[rec["why"]])
             return self._human(task, rec["why"])
@@ -1744,9 +1739,76 @@ class Orchestrator:
             return STOPPED
         # F108: the change is everything uncommitted under the task's paths, an earlier attempt's work included
         self.led.update(tid, ab_pending=sorted(changed))  # F240: a pause in the A/B resumes it, not the agent
+        stop = self.probe_gate(task, sorted(changed))  # F340: the probe decides whether the A/B runs at all
+        if stop is not None:
+            return stop
         rec = self.ab_report(task, sorted(set(changed) | set(self.changed_under(task))))
         self.led.update(tid, ab=rec, ab_pending=None, status="TODO", reason=[rec["why"]])
         return self._human(task, rec["why"])
+
+    def probe_gate(self, task: dict, changed: list[str]) -> int | None:
+        """F340 (owner 2026-12-05: "There needs to be a probe before doing long accuracy runs and full perf ladders"):
+        the agent's probe record decides what follows the agent. pays (or an owner's waived): None, the A/B runs.
+        no_gain: the pick ends here (perf_no_gain). None or stale (another attempt, brief or switch): no A/B; the task
+        waits with how to probe. DeepSeek-V4.1 IS.1: the agent's own op probe showed the change slower at every shape,
+        and ~1.5 h of accuracy runs and its gate --check followed, then the A/B was about to start."""
+        rec, why = probe.current(self.spec, self.led, task)
+        if rec is None:
+            return self._human(task, f"no A/B: {why}. {probe.how(self.spec, task['id'])}; then resume")
+        if rec["verdict"] == "no_gain":
+            return self.perf_no_gain(task, changed, rec)
+        if rec["verdict"] == "waived":
+            self.echo(f"  [{task['id']}] probe waived by {rec.get('by')}: {rec.get('why')}")
+        return None
+
+    def perf_no_gain(self, task: dict, changed: list[str], rec: dict) -> int:
+        """F340: the probe showed no gain: no A/B, no gate. The change is reverted as perf_reject does (the files under
+        the task's paths back to HEAD, new ones removed); the evidence stays and is committed with the records: the
+        ledger's results/ (the report, the probe record, knowledge-use), the probe tests the record names and the
+        model's knowledge files (BREADCRUMBS, known issues: what the agent learned). REJECTED (done: dependents run);
+        an overseer may still rerun it (`rerun --from <task>`)."""
+        tid, repo = task["id"], self.spec.repo
+        res = self.led.results_dir.resolve()
+        evidence_files = set(self.common_paths()) | set(rec.get("tests") or [])
+        changed = sorted(set(changed) | set(self.changed_under(task)))
+
+        def evidence(p: str) -> bool:
+            return (repo / p).resolve().is_relative_to(res) or allowed(p, sorted(evidence_files))
+
+        kept = [p for p in changed if evidence(p) and (repo / p).exists()]
+        owned = [p for p in changed if allowed(p, list(task.get("paths") or [])) and p not in kept]
+        quiet = {"cwd": repo, "stderr": subprocess.DEVNULL}
+        tracked = [p for p in owned if subprocess.run(["git", "cat-file", "-e", f"HEAD:{p}"], **quiet).returncode == 0]
+        if tracked:
+            subprocess.run(["git", "checkout", "HEAD", "--", *tracked], cwd=repo, check=True)
+        for p in set(owned) - set(tracked):
+            (repo / p).unlink(missing_ok=True)
+        text = " ".join(str(rec.get("evidence") or "").split())
+        why = f"no gain at probe: {text}"
+        record = rel(self.spec, probe.path(self.led, tid))
+        self.led.update(
+            tid,
+            status="REJECTED",
+            reason=[why, f"probe record {record}; reverted {len(owned)} files, kept {len(kept)} (evidence)"],
+            waiting=None,
+            ab_pending=None,
+            probe={"verdict": "no_gain", "record": record, "attempt": rec.get("attempt")},
+            history_add={"t": now(), "status": "REJECTED", "why": "no gain at probe"},
+        )
+        accuracy_guard.clear(self.spec, tid)
+        allowed_now = self.allowed_paths(task, "perf")
+        commit = sorted({record} | {p for p in kept if allowed(p, allowed_now)})
+        with self.led.locked():
+            sha = git_commit(
+                self.spec,
+                [rel(self.spec, p) for p in self.led.record_paths()] + commit,
+                f"[{self.spec.tag}][{tid}] {task['title']} (rejected: no gain at probe)",
+                f"{why}\n\nReverted {len(owned)} files; kept the evidence: {', '.join(commit)}",
+            )
+        self.echo(f"  [{tid}] NO GAIN AT PROBE: {text[:400]} (REJECTED, no A/B; reverted {len(owned)} files)")
+        if sha:
+            self.echo(f"  [{tid}] REJECTED at probe -> {sha}")
+        return DONE
 
     def perf_agent(self, task: dict) -> list[str] | None:
         """The perf role until one attempt ends without problems; the files it changed, or None (STOPPED)."""
@@ -1763,6 +1825,9 @@ class Orchestrator:
             attempt += 1
             self.led.update(tid, status="RUNNING", attempt=attempt, role="perf", waiting=None)
             accuracy_guard.clear(self.spec, tid)  # the marker is per attempt
+            kept = probe.archive(self.led, tid)  # F340: the probe record is per attempt
+            if kept:
+                self.echo(f"  [{tid}] an earlier attempt's probe record kept as {rel(self.spec, kept)}")
             problems = self.run_agent(task, "perf", attempt, self.brief(task, "perf", attempt, previous))
             changed |= set(self.last_changed)
             previous = "\n".join(problems)

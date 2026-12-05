@@ -52,7 +52,7 @@ DEFAULT_TRAILER = "Co-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthrop
 @dataclass
 class GateResult:
     tid: str
-    verdict: str  # PASS FAIL HANG BLOCKED COMMIT_PENDING
+    verdict: str  # PASS FAIL HANG BLOCKED COMMIT_PENDING REFUSED (F340: a perf pick's --check before its probe)
     rc: int | None = None
     lines: list[str] = field(default_factory=list)
     log: Path | None = None
@@ -1501,6 +1501,12 @@ def run_gate(
     blocked = [d for d in task.get("deps", []) if not satisfied(state.get(d, {}).get("status"))]
     if blocked and not force:
         return GateResult(tid, "BLOCKED", lines=[f"  deps not PASS or DEFERRED: {blocked}"])
+    if check:  # F340 (owner 2026-12-05): a perf pick's agent probes before its gate --check (the long accuracy runs)
+        from models.demos.common.bringup.core import probe
+
+        why = probe.refusal(spec, ledger, task)
+        if why:
+            return GateResult(tid, "REFUSED", lines=[f"  {why}"])
 
     now = lambda: time.strftime("%Y-%m-%dT%H:%M:%S")  # noqa: E731
     unfrozen = []

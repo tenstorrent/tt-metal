@@ -3321,3 +3321,45 @@ folder, and every op it forks, copies to extend or copies to use as-is is create
 - Selftests: test_isolation_reach.py (a reached change passes, an unreached one fails, a raise-only hunk needs its
   function, the owner waiver, no isolation unit fails, gate-only / docs tasks and a model without isolation tests are
   not judged, a native change needs its Python entry, the resident runner records the hits, the marker changes no key).
+
+## F340: a perf pick probes before any long run (owner 2026-12-05, DeepSeek-V4.1 IS.1)
+- Owner: "There needs to be a probe before doing long accuracy runs and full perf ladders." IS.1: the perf agent's own
+  op probe (07:29) showed the change slower at every shape (+0.05..+0.16 ms a call at 131k, +1..+2 ms at 1M); ~1.5 h of
+  accuracy runs and its gate --check (deep sweep ~35 min) followed, and the orchestrator was about to start the A/B. A
+  pick had no way to end as "does not pay": agent -> gate --check -> A/B -> decide.
+- core/probe.py: the probe record `<ledger>/results/probes/<task>.json` (not results/<task>_*.json: the gate deletes
+  those as its own outputs, F55), written only through `python -m models.demos.common.bringup.core.probe write --task
+  <t> --verdict pays|no_gain --evidence ... --op <case> <off ms> <on ms> ... --cell <cell> <off wall> <on wall> <off
+  device> <on device> ... --test <probe test>` (`show` prints it and whether it holds). Format checked: pays needs op
+  rows, model cells and one model metric faster on than off over the cells; no_gain needs the numbers it rests on;
+  `waived` (--why, --by) is the owner's / overseer's for a pick that cannot be probed on / off in one load (a merge). A
+  record holds for the task's current attempt (state `attempt`) and brief / switch (pick_key, the A/B report's key,
+  moved here with is_perf_pick); each new perf attempt sets an earlier record aside (probes/<task>.attempt<n>.json).
+- Enforced: `gate <pick> --check` returns REFUSED (exit 1, nothing run or recorded) without a pays / waived record
+  (core/gate.run_gate); after the agent (and on resume of an ab_pending pick, F240) orchestrator.probe_gate: no record
+  or a stale one -> WAITING FOR A PERSON with how to probe (no A/B); no_gain -> perf_no_gain: no A/B, no gate; the
+  files under the task's paths go back to HEAD (new ones removed) as perf_reject does, except the evidence: the
+  ledger's results/ (report, probe record, knowledge-use), the probe tests the record names and the model's knowledge
+  files (common_paths: BREADCRUMBS, known issues); REJECTED "no gain at probe: <evidence>" (done: dependents run),
+  committed with the records, and the log line `[<task>] NO GAIN AT PROBE: ...` wakes the watch. An overseer can
+  rerun it (`rerun --from <task>`). Not gated: tasks that are not perf picks (device: false, ab_mode: none, other
+  steps), `measure` (timing only since F330), an owner's `decide --rerun`.
+- The brief (roles.yaml perf, `$probe_cmd` / `$probe_record`) and agents/bringup-engineer.md carry the rule: (a) the
+  changed op / section on and off at the model's real shapes on the resident runner, one load through the call-time
+  switch, (b) 2-3 ladder cells' steady wall and device on and off, one load; correctness and gate --check only after
+  pays. The mock agent (selftest) probes pays by default ("probe": null for none, a dict to override).
+- A/B cheaper-first (2c): already so. Since F285 / F330 every A/B side is timing only (profiles, positions, the gate's
+  executed-layer performance tests); the frozen accuracy tests, ladders and determinism run only in the accept gate,
+  after the owner's accept. A stop-early inside the timing items would need a per-pick gain metric and noise bound the
+  framework does not have (the owner judges the table); the probe is that cheap first look, so the A/B is unchanged.
+- Stamps: core/probe.py is NO_MEASURE; the gate.py change is inside run_gate (BOOKKEEPING), its import local;
+  orchestrator.py, watch.py, briefs, agents, skill and selftests are NO_MEASURE. DeepSeek-V4.1's code key
+  (f1c3ea3db8ce3024 on the tree with IS.1's change) and under-test key (ff90f4b8239c916a) are the same before and after.
+- IS.1 (agent attempt 2 ended with its report, no record; ab_pending set): the overseer writes its no_gain record from
+  the report's op table (`core.probe write --task IS.1 --verdict no_gain ... --test .../tests/perf/test_is1_score_probe.py`),
+  then `orchestrator resume --only IS.1`: reverted, REJECTED, no A/B. The kept probe test calls the reverted
+  `head_reduce_fpu` option, so it is evidence only and fails if run.
+- Selftests: test_perf_probe.py (no probe -> gate --check and A/B refused; a record written afterwards lets the A/B run
+  without a new agent; pays -> the normal flow and the brief's text; no_gain -> reverted, evidence kept and committed,
+  REJECTED, no A/B, dependents run, the watch line; the IS.1 resolution; an earlier attempt's or brief's record does not
+  hold; the format checks and the waiver; non-pick tasks untouched; probe.py measures nothing).
