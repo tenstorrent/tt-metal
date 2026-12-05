@@ -103,6 +103,8 @@ void sparse_salad_correct(uint32_t in, uint32_t sum, uint32_t corr, uint32_t out
 // One online-softmax rescale term for a group of query rows: corr = exp((in_max - new_max) * scale) in corr's first
 // column, then out (+)= in * corr and out_sum (+)= in_sum * corr, L1-accumulating when `accumulate`. corr is reserved,
 // pushed and popped here. Re-inits the PACK-thread exp at unit scale (sub_exp_first_col_blocks applies the scale).
+// The correction uses the fp32 scale, as the chunk exp does: the bf16-truncated one (0.54 % low for 192^-0.5)
+// over-weights earlier chunks whenever the running max rises.
 template <uint32_t rows, uint32_t cols, uint32_t pack_width, uint32_t scale_fp32>
 void rescale_term(
     uint32_t in_max,
@@ -117,7 +119,7 @@ void rescale_term(
     CircularBuffer corr_cb(corr);
     exp_packthread_tile_init<EXP_APPROX_MODE>();
     corr_cb.reserve_back(rows);
-    sub_exp_first_col_blocks<false, scale_fp32>(in_max, new_max, corr, group, rows);
+    sub_exp_first_col_blocks<false, scale_fp32, /*fp32_scale=*/true>(in_max, new_max, corr, group, rows);
     corr_cb.push_back(rows);
     // The products pack adjacent output columns: full Default packer init (earlier pack-width changes reprogram only
     // the MOP, and the untilize and single-tile packs change its geometry).
@@ -136,19 +138,24 @@ ALWI void pack_to_unpack_sync() {
     UNPACK((t6_semaphore_get<>(semaphore::PACK_DONE)));
 }
 
-// Compute exp((score - row_max) * scale) in place and accumulate each row into reduce_cb.
-template <uint32_t scale_fp32>
+// Compute exp((score - row_max) * scale) in place and accumulate each row into reduce_cb. exp_approx: the approximate
+// exp, whose init bakes the scale in; false: the accurate exp, scaled here by the fp32 scale (its init ignores it).
+template <uint32_t scale_fp32, bool exp_approx = true>
 void sub_exp_block_bcast_cols_math(
     uint32_t inout_cb, uint32_t max_cb, uint32_t reduce_cb, uint32_t cols_in_row, uint32_t sbh, uint32_t sbw) {
     sub_bcast_cols_init_short_custom(inout_cb, max_cb, sbw);
-    exp_tile_init<true, scale_fp32, InputClamping::None>();
+    exp_tile_init<exp_approx, scale_fp32, InputClamping::None>();
     CircularBuffer(max_cb).wait_front(sbh);
     for (uint32_t row = 0; row < sbh; ++row) {
         for (uint32_t col = 0; col < cols_in_row; col += sbw) {
             tile_regs_acquire();
             sub_tiles_bcast_cols_custom(inout_cb, max_cb, row * cols_in_row + col, row, 0, sbw);
             for (uint32_t d = 0; d < sbw; ++d) {
-                exp_tile<true, false, InputClamping::None, 32>(d, VectorMode::None);
+                if constexpr (exp_approx) {
+                    exp_tile<true, false, InputClamping::None, 32>(d, VectorMode::None);
+                } else {
+                    sdpa_scaled_exp_accurate_tile<scale_fp32, 32>(d, VectorMode::None);
+                }
             }
             tile_regs_commit();
             tile_regs_wait();
@@ -673,7 +680,7 @@ void kernel_main() {
                 // Several query groups: PACK runs the softmax exp at the softmax scale (salad's correction below
                 // re-inits it to unit scale). One group runs it on MATH (sub_exp_block_bcast_cols_math inits it).
                 if constexpr (q_groups != 1) {
-                    exp_packthread_tile_init<true, scale_fp32, InputClamping::None>();
+                    exp_packthread_tile_init<EXP_APPROX_MODE, scale_fp32, InputClamping::None>();
                 }
 
                 // ===== Phase 1: Q@Kᵀ -> cb_qk_im band, mask, running row-max =====
@@ -745,11 +752,11 @@ void kernel_main() {
 
                     // sub_exp in place: cb_qk_im = exp((cb_qk_im - max)*scale); partial row-sum -> sum_cur (L1-acc).
                     if constexpr (q_groups == 1) {
-                        sub_exp_block_bcast_cols_math<scale_fp32>(
+                        sub_exp_block_bcast_cols_math<scale_fp32, EXP_APPROX_MODE>(
                             cb_qk_im, max_cur.get_cb_id(), sum_cur.get_cb_id(), Skt, qsb, key_cols_per_row);
                     } else {
                         for (uint32_t kc = 0; kc < Skt; kc += exp_sbw) {
-                            sub_exp_block_bcast_cols<false, scale_fp32>(
+                            sub_exp_block_bcast_cols<false, scale_fp32, EXP_APPROX_MODE>(
                                 cb_qk_im,
                                 max_cur.get_cb_id(),
                                 sum_cur.get_cb_id(),
