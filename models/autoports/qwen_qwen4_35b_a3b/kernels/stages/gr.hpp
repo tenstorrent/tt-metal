@@ -321,8 +321,11 @@ FORCE_INLINE void gr_norm_nc() {
             }
             cb_pop_front(C::CB_PT, 1);
         }
+        // every half waits for ALL the incs of the read (HV NG): the senders' half-0 and half-1 incs share SEM_P, so
+        // "tgt - NG" could be reached by fast senders' half-1 incs while a slow sender's half-0 partial is still in
+        // flight (HV 2: half 0 then summed a stale inbox slot -> rows 0-15 off, sporadic; B 32 rows race)
         for (uint32_t v = 0; v < C::HV; v++) {
-            qmk::sem_wait_ge(C::SEM_P, C::TGT_P - (C::HV - 1 - v) * C::NG);
+            qmk::sem_wait_ge(C::SEM_P, C::TGT_P);
             qmk::mark(25);
             cb_reserve_back(C::CB_INB, C::NI);
             cb_push_back(C::CB_INB, C::NI);
