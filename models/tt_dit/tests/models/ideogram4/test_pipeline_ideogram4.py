@@ -26,6 +26,7 @@ from ....pipelines.ideogram4.pipeline_ideogram4 import (
     Ideogram4DecodeStage,
     cfg_blend,
     interleave_layer_taps,
+    interleave_layer_taps_device,
     unpatchify_latent,
 )
 from ....reference.ideogram4.constants import QWEN3_VL_ACTIVATION_LAYERS
@@ -53,6 +54,15 @@ def test_llm_tap_interleave_feature_major() -> None:
     for f in range(d):
         for l in range(layers):
             assert out[0, 0, f * layers + l].item() == float(l), f"interleave not feature-major at f={f}, l={l}"
+
+
+@pytest.mark.parametrize("mesh_device", [(1, 1)], indirect=True)
+def test_llm_tap_interleave_device(*, mesh_device: ttnn.MeshDevice) -> None:
+    """The device interleave the pipeline runs is bit-identical to the host reference."""
+    torch.manual_seed(0)
+    taps = [torch.randn(1, 64, 128, dtype=torch.bfloat16) for _ in QWEN3_VL_ACTIVATION_LAYERS]
+    out = interleave_layer_taps_device([bf16_tensor(t, device=mesh_device) for t in taps])
+    assert torch.equal(ttnn.to_torch(out), interleave_layer_taps(taps))
 
 
 def _build_akl(torch_dtype):
