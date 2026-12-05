@@ -11,6 +11,11 @@ K-slice lockstep harness (K slice models on ONE chip, host-summed partials) with
   chips.sh run b5-ringlite -- timeout -s TERM 900 python run_ringlite.py mesh --layer-ids 0,3 --steps 8 --label s2_mesh
   chips.sh run b5-ringlite -- timeout -s TERM 900 python run_ringlite.py lockstep --layer-ids 0,3 --steps 8 --label s2_lock
   python run_ringlite.py compare --a s2_mesh_eager --b s2_lock          (no device)
+
+S4 (1x4 ring, 40 layers, GDN aux in L1, 16.2 ms replay-only; the final-hidden tap buffer must NOT be a lazily allocated L1 tensor, `--tap-mc dram`):
+  chips.sh run b5-ringlite -- python run_ringlite.py mesh --chips 0,1,2,3 --layer-ids all --fabric ring --steps 24 --traced --label s4_v1
+  chips.sh run b5-ringlite -- env TT_VISIBLE_DEVICES=0 TT_MESH_GRAPH_DESC_PATH=<p150 descriptor> python run_ringlite.py mesh --chips 0 --layer-ids all \
+      --hooks identity --ring-devices 4 --steps 24 --traced --no-eager --label s4_ctl        (1x1 identity-hooks control, same build)
 """
 
 import argparse
