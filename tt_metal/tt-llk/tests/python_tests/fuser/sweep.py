@@ -261,7 +261,8 @@ def expand_fuser_configs(
 
 def _repeats_another_choice(config_dict: dict, axes: list[_SweepAxis]) -> bool:
     for axis in axes:
-        if axis.redundant is None:
+        # A lone choice has no other choice to repeat.
+        if axis.redundant is None or len(axis.choices) < 2:
             continue
         node = config_dict
         for key in axis.path[:-1]:

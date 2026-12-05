@@ -109,3 +109,20 @@ def test_an_approximate_case_builds_the_approximate_kernel(monkeypatch):
         f"approx=True cases build the exact kernel for ops not in DROPPED_DUPLICATES: {unexpected}. "
         "Add the op to _APPROX_MATHOPS if its kernel reads APPROXIMATION_MODE."
     )
+
+
+def test_a_lone_approximate_choice_is_kept(monkeypatch):
+    """approximation_mode: [true] has no exact choice to repeat, so its case stays."""
+    _use_quasar_parser(monkeypatch)
+
+    def modes(choices):
+        node = {"type": "UnarySfpu", "operation": "Abs", "approximation_mode": choices}
+        definition = {"operations": [{"math": [node]}]}
+        return [
+            sfpu["approximation_mode"]
+            for _, config in sweep.expand_fuser_configs("quasar/abs", definition)
+            for sfpu in _sfpu_nodes(config)
+        ]
+
+    assert modes([True]) == [True]
+    assert modes([False, True]) == [False]
