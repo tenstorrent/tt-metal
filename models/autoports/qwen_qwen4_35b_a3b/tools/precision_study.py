@@ -74,6 +74,9 @@ def quant_layer(W, v):
         if v.get("all") == "bf16":  # w_bf16_all: every floating tensor (norms, A_log, dt_bias, conv, router too)
             out[k] = t.to(torch.bfloat16).float() if t.is_floating_point() else t
             continue
+        if fine_class(k) in v.get("bf16_fine", ()):  # these fine classes kept at bf16 on top of the variant
+            out[k] = t.to(torch.bfloat16).float()
+            continue
         c = wclass(k)
         if "only" in v:
             c = "x" if fine_class(k) == v["only"] else None
@@ -112,6 +115,8 @@ VARIANTS["same"] = dict(only="none", fmt="bf16", head="fp32")
 # PLE n-gram table rows in bf8 (16 values along the 128-dim share an exponent), alone and on top of v1
 VARIANTS["ple_tab8"] = dict(only="none", fmt="bf16", head="fp32", ple_tab="bf8")
 VARIANTS["v1_ple_tab8"] = dict(VARIANTS["dense8_exp8_gr16"], ple_tab="bf8")
+# v1 with the GDN in_proj (qkvz + a/b) at bf16: the GDN recurrence's sensitivity to in_proj rounding over long prompts
+VARIANTS["v1_gdnin16"] = dict(VARIANTS["dense8_exp8_gr16"], bf16_fine=("gdn_qkvz", "gdn_ab"))
 
 
 class QuantTable:
