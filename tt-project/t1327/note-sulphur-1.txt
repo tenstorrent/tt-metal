@@ -1,0 +1,30 @@
+Request: please set H3_VAE_TILE_OVERLAP=32 in the load env of the ErosMax stream worker (the one that serves the 10 s 1344x768 first+last-frame clip, v1t, one pass, 4 forwards). Off switch: unset it (the VAE then tiles the decode with its own 64). It is read once at pipeline build, so it needs a worker reload and it holds for every clip that worker decodes. The switch is in every tree you serve (ltx-rt a55b182e028 of 11-28; in d38be857ad21 and f08d45a1ebf1). FastH3 changes nothing on a serving box.
+
+What it does: the video decode runs 4x6 tiles instead of 4x7 at 1344x768 (11 passes instead of 13). Nothing else changes.
+
+Seconds (blx04 jobs 720 and 722 of FastH3 task 1316, tree 1f60777b73a1, your ErosMax load switches, a new prompt each clip, warm clips, seeds 44 / 42):
+- as served: 9.88 / 10.07 s, repeat 10.00 / 10.10 s (mean of four 10.01 s); video decode 1.29 s
+- overlap 32: 9.76 / 9.82 s (mean 9.79 s); video decode 1.11 s
+- saved: 0.22 s a clip, 0.17 s of it in the decode; the parts add up (reconcile passes on both seeds)
+Against the 8.0 s target the clip is at 9.79 s: 1.79 s left.
+
+Rule rows (written before any clip was opened: /home/smarton/fasth3/private/stream-cuts/RULE-CUTS.txt; hedgehog ex4, raw export x264 veryfast crf 17; each seed against the served clip of the same noise). PASS on both seeds:
+- head position, largest move frames 1-8: 14.9 px (served 14.9) / 24.7 px (served 24.7); pulse 0.0
+- fur window, hair share at frames 6/12/24: 0.68/0.88/1.31 (served 0.69/0.88/1.37) / 0.97/0.89/0.73 (served 0.96/0.91/0.71)
+- brightness against the start picture at frames 0/8/24/120: -8.0/-6.9/-7.8/-9.2 and -8.0/-6.3/-7.6/-8.8, the same as served to 0.1 level
+- still-pixel flicker: sign text 0.50 / 0.49 (served 0.50), leaves 0.37 (served 0.37)
+- background (bgstab.py, overlap 32 against served): swim ratio 0.98 / 0.99, static share kept 1.00 / 1.01. The camera stands still in this scene (0.01 px a frame), so the tool gives no verdict of its own and the still-pixel row stands; it passes. No swim.
+Beside the rule: PSNR to served 44.2 / 44.1 dB, PCC 0.999. VBench subject/background/imaging: served 0.9791/0.9875/0.7824 and 0.9781/0.9874/0.7815, overlap 32 0.9792/0.9869/0.7817 and 0.9779/0.9853/0.7808 (largest drop 0.2%; the rule names drops over 1%). Sound: the decoded audio is bit-identical to served on both seeds.
+
+Clips (blx04, readable by you):
+- served: /home/smarton/fasth3/private/stream-cuts/clips/srv-ex4fl-10-f4-eu-s44.mp4 and ...-s42.mp4
+- overlap 32: /home/smarton/fasth3/private/stream-cuts/clips/sol-ex4fl-10-f4-d-s44.mp4 and ...-s42.mp4
+- the same with your export sharpen: the .sharp.mp4 files beside them; crops: /home/smarton/fasth3/private/stream-cuts/crops-s44.jpg and crops-s42.jpg; table: TABLE-CUTS.txt (rows "ov32")
+
+Limits you should know:
+- Measured on this one cell only: ErosMax v1t, 10 s, 1344x768, first+last frame, 4 forwards, 2 seeds, one scene. If that worker also serves other shapes or lengths, they get overlap 32 too. Old Eros and ErosMax portrait, square, 5 s and 15 s are being measured now (FastH3 task 1327); their rows follow in a second note.
+- On 11-28 overlap 32 lowered VBench background by 0.006 (mean of 5 seeds) on 10Eros-Max text and start-picture clips, so it is not proposed for those workers here.
+- No person has watched these clips; the rows and crops were read by AI.
+- Once the cells are in, FastH3 makes 32 the tree's default for the cells that pass, with H3_VAE_TILE_OVERLAP kept as the override; the commit follows in its own note.
+
+[Authored by AI]
