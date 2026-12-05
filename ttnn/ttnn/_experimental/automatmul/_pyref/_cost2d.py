@@ -251,6 +251,15 @@ CONST = {
     "WR_DOOR_CYC": (45.8, "ISR-7: AICLK cycles per 2 KB write page a DRAM door (and every link of a backed-up write path) "
                           "passes [M] CLK / N14 W1 (one door alone 45.6-46.0 at 1.35 GHz, a NoC-side pace in cycles): "
                           "_mode1d.WR_DOOR_CYC / _cost_bands WR_DOOR_CYC, the same measurement"),
+    "WR_LINK_CYC": (41.0, "ISR-7a: AICLK cycles per 2 KB write page the busiest NoC link of a 2D program's DRAM output passes "
+                          "(the link's own rate; the doors keep WR_DOOR_CYC): 33 flits (32 x 64 B + the header) at one flit "
+                          "per cycle plus the wormhole merge bubbles upstream (the link starves while merging packets on its "
+                          "VC hold the routers before it: N15's flit model with ack and VC split, 4-8 idle cycles per page "
+                          "on the busiest link). [M] per-core stamps (exabox 258161 a08u02 and 257713 a07u08), the "
+                          "link-bound output phases (writer end - last block start - one subblock) per busiest-link page: "
+                          "gdn_out M=2048 41.2, lm_head M=1024 41.5, qsa_merged M=1024 40.4, l70_ff1_p2k 42.0, tiny "
+                          "M=1024 44.2 (212 pages: the last page's door + ack tail); the flit model gives 39.4-41.5 on the "
+                          "same configs"),
     "RELOAD_D16_SAVE": (113.0, "ISR-7: cycles per reloaded partials tile the last K block saves with a bf16 Dst and bf16 "
                                "partials (copy_block from 2 KB bf16 tiles) instead of the fp32 ones (4 KB tiles, "
                                "UnpackToDestFp32) [M] exabox 257781 bh-glx-110-a09u08, per-block compute stamps, fp32 vs bf16 "
@@ -642,8 +651,9 @@ def _w_cap(mem, col):
 
 
 @lru_cache(maxsize=8192)
-def out_write_pages(Mt, Nt, pcm, pcn, tr, nt0, Nt_out, perm, phys_x):
-    """ISR-7: pages of the busiest resource (a NoC link or a DRAM door) of one 2D program's DRAM output writes. Core
+def out_write_loads(Mt, Nt, pcm, pcn, tr, nt0, Nt_out, perm, phys_x):
+    """ISR-7 / ISR-7a: (pages of the busiest DRAM door, pages of the busiest NoC link) of one 2D program's DRAM output
+    writes. Core
     (bx, by) writes output rows by pcm .. and columns nt0 + bx pcn .. (transposed: on logical core (by, bx)); page
     m Nt_out + c, bank (m Nt_out + c) % 8, or with an in-place interleaved weight's column permutation (AMM_OPAGE:
     computed column c is output column (c % perm) 8 + c / perm) bank (m Nt_out + c / perm) % 8. Untransposed, grid row 0
@@ -673,7 +683,21 @@ def out_write_pages(Mt, Nt, pcm, pcn, tr, nt0, Nt_out, perm, phys_x):
                 for l in _noc.route(noc, src, d):
                     if l[0] == noc:
                         load[l] = load.get(l, 0) + hist[b]
-    return max(load.values(), default=0)
+    doors = [v for k, v in load.items() if k[0] == "door"]
+    links = [v for k, v in load.items() if k[0] != "door"]
+    return max(doors, default=0), max(links, default=0)
+
+
+def out_write_pages(Mt, Nt, pcm, pcn, tr, nt0, Nt_out, perm, phys_x):
+    """ISR-7: pages of the busiest resource (a NoC link or a DRAM door) of one 2D program's DRAM output writes."""
+    return max(out_write_loads(Mt, Nt, pcm, pcn, tr, nt0, Nt_out, perm, phys_x))
+
+
+def out_write_cycles(Mt, Nt, pcm, pcn, tr, nt0, Nt_out, perm, phys_x):
+    """ISR-7a: AICLK cycles of the write phase's pacing resource (2 KB pages): the busiest door at WR_DOOR_CYC per page,
+    the busiest link at its own rate WR_LINK_CYC per page."""
+    d, l = out_write_loads(Mt, Nt, pcm, pcn, tr, nt0, Nt_out, perm, phys_x)
+    return max(d * C["WR_DOOR_CYC"], l * C["WR_LINK_CYC"])
 
 
 def writer_subblock_cycles(mem, st, cores, nbx, nby, writer=None):
@@ -1125,8 +1149,8 @@ def simulate(Mt, Kt, Nt, w_tb, fid, cfg, io, f, dtype=None, rho=1.0, act_cyc=0.0
     if dout and nob == 1 and C["OUT_LINKS"] and cfg.get("out_px"):
         perm = int(cfg.get("out_perm", 0) or 0)
         w = (C["C_WPG"] * tiles * osc + (0.0 if perm else C["RTT_W_DRAM_CYC"])) / fk
-        out_door = out_write_pages(Mt, Nt, pcm, pcn, tr, cfg.get("nt0", 0), cfg.get("Nt_full") or Nt, perm,
-                                   tuple(cfg["out_px"])) * osc * C["WR_DOOR_CYC"] / fk
+        out_door = out_write_cycles(Mt, Nt, pcm, pcn, tr, cfg.get("nt0", 0), cfg.get("Nt_full") or Nt, perm,
+                                    tuple(cfg["out_px"])) * osc / fk
     wdone = []  # nob > 1: when each output block's writes end (they free the output CB for the next block's packs)
     C_end = [0.0] * nbt
 
@@ -1396,9 +1420,9 @@ def simulate(Mt, Kt, Nt, w_tb, fid, cfg, io, f, dtype=None, rho=1.0, act_cyc=0.0
         avail = max(avail, last_start + (j + 1) * per_sub) + p_act
         wr = max(wr, avail) + w
     span = max(wr, C_end[-1], avail)
-    if out_door:  # ISR-7: the busiest link / door passes one page per WR_DOOR_CYC from the first packed subblock (the
-        # N15 / BSM2 link rule; the kernel writes banks 4-7 on VC 3 on NoC1, AMM_OUT_WVC, so a door row's doors do not
-        # block each other)
+    if out_door:  # ISR-7: from the first packed subblock the busiest door passes one page per WR_DOOR_CYC and the
+        # busiest link one per WR_LINK_CYC (ISR-7a; the N15 / BSM2 link rule; the kernel writes banks 4-7 on VC 3 on NoC1,
+        # AMM_OUT_WVC, so a door row's doors do not block each other)
         span = max(span, last_start + per_sub + p_act + out_door)
     rho_new = min(1.0, rd_busy0 / max(1e-9, sum(stream0v)))
 
@@ -1599,8 +1623,8 @@ def lower_bound(Mt, Kt, Nt, fid, cfg, io, w_tb, dtype=None, clocked=True, with_c
     if dout and nob == 1 and C["OUT_LINKS"] and cfg.get("out_px"):  # ISR-7 (as simulate): own round trip + the routes
         perm = int(cfg.get("out_perm", 0) or 0)
         w_cyc = C["C_WPG"] * sh * sw * osc + (0.0 if perm else C["RTT_W_DRAM_CYC"])
-        door = out_write_pages(Mt, Nt, pcm, pcn, tr, cfg.get("nt0", 0), cfg.get("Nt_full") or Nt, perm,
-                               tuple(cfg["out_px"])) * osc * C["WR_DOOR_CYC"]
+        door = out_write_cycles(Mt, Nt, pcm, pcn, tr, cfg.get("nt0", 0), cfg.get("Nt_full") or Nt, perm,
+                                tuple(cfg["out_px"])) * osc
         out_cyc = (nbt - 1) * blk_cyc + max(nsub * w_cyc, (blk_cyc + rl_cyc) / nsub + door)
 
     def span_at(f):

@@ -46,6 +46,7 @@ constexpr double C_BLK_FB_4 = 75.0, C_NOCW = 100.0, C_REM_SWITCH = 60.0;
 constexpr uint32_t IN0_PFCAP = 32, IN0_PFMIN = 48;
 constexpr double DRAM_CYC_PER_B = 0.022, NOC_CYC_PER_B = 0.011, MC_COL_RX = 18.0;
 constexpr double RTT_W_DRAM_CYC = 389.0, C_WPG = 48.0, WR_DOOR_CYC = 45.8;  // ISR-7 (_cost2d C)
+constexpr double WR_LINK_CYC = 41.0;  // ISR-7a (_cost2d C): the busiest output link, cycles per 2 KB page
 constexpr double RELOAD_D16_SAVE = 113.0;                                  // ISR-7 (_cost2d C)
 // AMM_2D_OUT_LINKS (_cost2d C["OUT_LINKS"], default 1; 0 = the writer table, an A/B hook read once)
 inline bool out_links() {
@@ -531,9 +532,9 @@ std::pair<double, Terms> simulate(
     double out_door = 0.0;
     if (dout && nob == 1 && C::out_links() && !cfg.out_px.empty()) {
         w = (C::C_WPG * tiles * osc + (cfg.out_perm ? 0.0 : C::RTT_W_DRAM_CYC)) / fk;
-        out_door = double(out_write_pages(uint32_t(Mt), uint32_t(Nt), uint32_t(pcm), uint32_t(pcn), tr, cfg.nt0,
-                                          cfg.Nt_full ? cfg.Nt_full : uint32_t(Nt), cfg.out_perm, cfg.out_px)) *
-                   osc * C::WR_DOOR_CYC / fk;
+        out_door = out_write_cycles(uint32_t(Mt), uint32_t(Nt), uint32_t(pcm), uint32_t(pcn), tr, cfg.nt0,
+                                    cfg.Nt_full ? cfg.Nt_full : uint32_t(Nt), cfg.out_perm, cfg.out_px) *
+                   osc / fk;
     }
     std::vector<double> wdone;
     std::vector<double> C_end(nbt, 0.0), Cs_end(nbt, 0.0);
@@ -793,7 +794,7 @@ std::pair<double, Terms> simulate(
         wr = std::max(wr, avail) + w;
     }
     double span = std::max({wr, C_end.back(), avail});
-    if (out_door > 0.0) {  // ISR-7: the busiest link / door, one page per WR_DOOR_CYC (N15 / BSM2 link rule)
+    if (out_door > 0.0) {  // ISR-7: the busiest door at WR_DOOR_CYC, the busiest link at WR_LINK_CYC per page (ISR-7a)
         span = std::max(span, last_start + per_sub + p_act + out_door);
     }
     const double rho_new = std::min(1.0, rd_busy0 / std::max(1e-9, stream0v));
@@ -928,9 +929,9 @@ std::pair<double, double> lower_bound(
     double out_cyc = double(nbt - 1) * blk_cyc + double(nsub) * w_cyc;
     if (dout && nob == 1 && C::out_links() && !cfg.out_px.empty()) {  // ISR-7 (as simulate)
         w_cyc = C::C_WPG * double(sh * sw) * osc + (cfg.out_perm ? 0.0 : C::RTT_W_DRAM_CYC);
-        const double door = double(out_write_pages(uint32_t(Mt), uint32_t(Nt), uint32_t(pcm), uint32_t(pcn), tr, cfg.nt0,
-                                                   cfg.Nt_full ? cfg.Nt_full : uint32_t(Nt), cfg.out_perm, cfg.out_px)) *
-                            osc * C::WR_DOOR_CYC;
+        const double door = out_write_cycles(uint32_t(Mt), uint32_t(Nt), uint32_t(pcm), uint32_t(pcn), tr, cfg.nt0,
+                                             cfg.Nt_full ? cfg.Nt_full : uint32_t(Nt), cfg.out_perm, cfg.out_px) *
+                            osc;
         out_cyc = double(nbt - 1) * blk_cyc + std::max(double(nsub) * w_cyc, (blk_cyc + rl_cyc) / double(nsub) + door);
     }
     const double iss0pg = C::C_ISS0_PG();
@@ -1149,11 +1150,11 @@ std::vector<std::pair<double, Cfg>> bounded_candidates(
 
 }  // namespace
 
-int64_t out_write_pages(
+std::pair<int64_t, int64_t> out_write_loads(
     uint32_t Mt, uint32_t Nt, uint32_t pcm, uint32_t pcn, bool tr, uint32_t nt0, uint32_t Nt_out, uint32_t perm,
     const std::vector<int>& phys_x) {
     using Key = std::tuple<uint32_t, uint32_t, uint32_t, uint32_t, bool, uint32_t, uint32_t, uint32_t, std::vector<int>>;
-    static std::map<Key, int64_t> cache;
+    static std::map<Key, std::pair<int64_t, int64_t>> cache;
     static std::mutex mu;
     const Key key{Mt, Nt, pcm, pcn, tr, nt0, Nt_out, perm, phys_x};
     {
@@ -1190,13 +1191,28 @@ int64_t out_write_pages(
             }
         }
     }
-    int64_t mx = 0;
+    std::pair<int64_t, int64_t> mx{0, 0};  // (busiest door, busiest link)
     for (const auto& [l, v] : load) {
-        mx = std::max(mx, v);
+        auto& m = l.kind == noc::Link::Hop ? mx.second : mx.first;
+        m = std::max(m, v);
     }
     std::lock_guard<std::mutex> lk(mu);
     cache.emplace(key, mx);
     return mx;
+}
+
+int64_t out_write_pages(
+    uint32_t Mt, uint32_t Nt, uint32_t pcm, uint32_t pcn, bool tr, uint32_t nt0, uint32_t Nt_out, uint32_t perm,
+    const std::vector<int>& phys_x) {
+    const auto [d, l] = out_write_loads(Mt, Nt, pcm, pcn, tr, nt0, Nt_out, perm, phys_x);
+    return std::max(d, l);
+}
+
+double out_write_cycles(
+    uint32_t Mt, uint32_t Nt, uint32_t pcm, uint32_t pcn, bool tr, uint32_t nt0, uint32_t Nt_out, uint32_t perm,
+    const std::vector<int>& phys_x) {
+    const auto [d, l] = out_write_loads(Mt, Nt, pcm, pcn, tr, nt0, Nt_out, perm, phys_x);
+    return std::max(double(d) * C::WR_DOOR_CYC, double(l) * C::WR_LINK_CYC);
 }
 
 std::vector<Cfg> candidates(
