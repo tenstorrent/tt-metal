@@ -407,7 +407,9 @@ def test_moe_r2(mesh_device):
             moe_ring.MR["lag"] = 2 if rep in (10, 11) else 1  # (10, 11: merged, combine two deals behind; a70 s24)
             moe_ring.MR["prow0"] = 2 if rep >= 12 else 0  # (12, 13: merged, grid rows 0 / 1 combine only)
             moe_ring.MR["pslow"] = 60 if rep >= 14 else 0  # (14, 15: those rows at 60 % of the expert budget)
-            moe_ring.MR["cbuf"] = 2 if rep >= 16 else 1  # (16: and a double-buffered combine)
+            moe_ring.MR["cbuf"] = 2 if rep == 16 else 1  # (16: and a double-buffered combine)
+            if rep == 17:  # separate expert / combine cores, g170, rows 0 / 1 at 60 % of the expert budget
+                moe_ring.MR["merged"], moe_ring.MR["hopg"] = 0, 0xAA
             if rep in (12, 14):
                 moe_ring.MR["hopg"] = 0xAA
             calls = moe_ring.MR["calls"]

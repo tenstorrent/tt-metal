@@ -266,13 +266,17 @@ def _build(layout, io, hl, n, d, r_rows, rf, pr, p_chunks, top_k, pack1, c, cst=
     nc = ne if merged else last - ne  # (merged: every work core combines)
     # a70 s24 (merged): grid rows below prow0 run no experts, only the combine (rows 0 / 1 next to the fabric's
     # Ethernet row ran ~1.5x slower per expert row in 257541)
-    prow0 = MR["prow0"] if merged else 0
-    n_plan = ne if not prow0 else (gx - 1) * (gy - prow0) + max(0, (gy - nsend - split) - prow0)
+    # (separate expert cores: whole columns only; then prow0 needs pslow, the expert cores stay the same)
+    prow0 = MR["prow0"] if (merged or (ne % gy == 0 and MR["pslow"])) else 0
+    if merged:
+        n_plan = ne if not prow0 else (gx - 1) * (gy - prow0) + max(0, (gy - nsend - split) - prow0)
+    else:
+        n_plan = ne if not prow0 else (ne // gy) * (gy - prow0)
     # pslow (percent): those rows run experts too, last in each deal, at pslow % of the other cores' budget
     pslow = MR["pslow"] if prow0 else 0
     slow_defs = []
     if pslow:
-        assert gy - nsend - split >= prow0, (gy, nsend, split, prow0)
+        assert not merged or gy - nsend - split >= prow0, (gy, nsend, split, prow0)
         slow_defs = [("EX_NFULL", str(n_plan)), ("EX_SLOW_FROM", str(n_plan)), ("EX_SLOW_PCT", str(pslow))]
         n_plan = ne
     expert_cores = id_ranges(0, ne)
