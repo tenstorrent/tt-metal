@@ -126,6 +126,12 @@ class QsaPrefill:
         #   QSA_PF_FASTMASK   (default 1, validated qsa_pf_fm) the split's mask from bits with the bf8 fast paths
         #                     (qsa_pf_selt2.cpp mode 2); 0: selt mode 2
         self.fastmask = os.environ.get("QSA_PF_FASTMASK", "1") == "1"
+        #   QSA_PF_LONG=1     (opt-in until gated) the split's selection / mask from bits with scratch independent of the
+        #                     context (qsa_pf_selt2.cpp -DQSA_PF_LONG: score rows streamed per 8192 groups, uint32 digit
+        #                     histogram, bits per window); same selection and mask bitwise. Lifts the 172032 context cap
+        #                     (2 x scratch < 1200 KB; uint16 histogram counters at Gp >= 65536). Needs the split path
+        #                     (mode 0 and the row-major _select keep the cap: asserted)
+        self.long = os.environ.get("QSA_PF_LONG", "0") == "1"
         #   QSA_PF_KSLICE=1   (opt-in, timing: warm does not cover every pos0 yet) SDPA's K / V / mask columns cut to
         #                     the chunk's last key rounded up to a context bucket (keys past it are all masked)
         self.kslice = os.environ.get("QSA_PF_KSLICE", "0") == "1"
@@ -280,7 +286,7 @@ class QsaPrefill:
             mpd[ttnn.MeshCoordinateRange(m, m)] = prog_fn(c)
         return mpd
 
-    def _dm_program(self, src, args_fn, scr_bytes):
+    def _dm_program(self, src, args_fn, scr_bytes, defines=()):
         """one DM kernel source on BRISC and NCRISC of every core; args_fn(core_index, risc) -> runtime args;
         CB 0 = scratch of 2 x scr_bytes (one half per RISC)"""
         rts = []
@@ -293,7 +299,7 @@ class QsaPrefill:
             ttnn.CBFormatDescriptor(buffer_index=0, data_format=ttnn.uint32, page_size=2 * scr_bytes)])  # fmt: skip
         kd = lambda rt, cfg: ttnn.KernelDescriptor(  # noqa: E731
             kernel_source=ksrc.inline_source(os.path.join(KDIR, src)), source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
-            core_ranges=self.crs, compile_time_args=[], runtime_args=rt, defines=[], config=cfg)  # fmt: skip
+            core_ranges=self.crs, compile_time_args=[], runtime_args=rt, defines=list(defines), config=cfg)  # fmt: skip
         dm = lambda p, noc: ttnn.DataMovementConfigDescriptor(processor=p, noc=noc)  # noqa: E731
         return ttnn.ProgramDescriptor(
             kernels=[
@@ -413,8 +419,22 @@ class QsaPrefill:
         """qsa_pf_selt.cpp program; mode 0 select + mask, 1 select this chip's tile-rows -> bits, 2 mask from bits;
         `mask` = the output tensor (mode 1: the bits; its address is not read)"""
         nr = 2 * len(self.cores)
-        assert gmax < 65536 and gmax % 32 == 0
-        scr = rup(2 * gmax * 4 + 65536 + 2048 + 32 * gmax // 8 + 8 * 2048 + 2048 + 2048, 64)
+        sel2 = (self.fine and mode == 1) or (self.fastmask and mode == 2)
+        if self.long:
+            # qsa_pf_selt2.cpp QSA_PF_LONG layout: 2 score chunks + uint32 histogram + h8 + candidates (g, key) + one
+            # chunk's bit words + the 32 rows' bit window + tile ring + dbg + constant tile (no gmax term)
+            assert sel2 and mode in (
+                1,
+                2,
+            ), "QSA_PF_LONG: the split selection (mode 1, QSA_PF_FINE) and the mask from bits (mode 2, QSA_PF_FASTMASK) only"
+            assert gmax % 32 == 0
+            scr = rup(
+                2 * 8192 * 4 + 32768 * 4 + 2048 + 2 * 8192 * 4 + 8192 // 32 * 4 + 32 * 256 * 4 + 8 * 2048 + 2048 + 2048,
+                64,
+            )
+        else:
+            assert gmax < 65536 and gmax % 32 == 0
+            scr = rup(2 * gmax * 4 + 65536 + 2048 + 32 * gmax // 8 + 8 * 2048 + 2048 + 2048, 64)
         assert 2 * scr < 1200 * 1024, f"select scratch {scr} B per RISC"
         sca = scores.buffer_address() if scores is not None else 0
 
@@ -424,8 +444,8 @@ class QsaPrefill:
                     self.bound.get("selt_phase", 0), mode, bits.buffer_address() if bits is not None else 0, chip,
                     self.ndev]  # fmt: skip
 
-        sel2 = (self.fine and mode == 1) or (self.fastmask and mode == 2)
-        return self._dm_program("qsa_pf_selt2.cpp" if sel2 else "qsa_pf_selt.cpp", args, scr)
+        return self._dm_program("qsa_pf_selt2.cpp" if sel2 else "qsa_pf_selt.cpp", args, scr,
+                                [("QSA_PF_LONG", "1")] if self.long else [])  # fmt: skip
 
     def _prologue(self, xw, rope, wt, Sp):
         """norms / RoPE / casts of the projections (qsa_pf_pro*) -> q16 [1,4,Sp,256] bf16, kv [1,1,Sp,512] bf16

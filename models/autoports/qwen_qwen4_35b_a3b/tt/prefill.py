@@ -43,6 +43,26 @@ DRAM = ttnn.DRAM_MEMORY_CONFIG
 # ttnn.slice (a program per offset) instead of the table gathers (bisect switch)
 SLICE_ROWS = os.environ.get("QWEN4_PF_SLICE", "0") == "1"
 ROWQ = 32 * NCHIP  # chunk row quantum: every chip holds whole tiles
+# QSA's per-chunk transient per chip: scores [n, Gp] fp32 + mask [n, Tp] bfp8_b = n x bucket x (1 + 1088 / 1024) B;
+# chunks at long contexts are halved until it fits the size the served path already holds (8192 rows at 172032)
+QSA_TRANSIENT_B_PER = 1 + 1088 / 1024
+QSA_TRANSIENT_MAX = 8192 * 172032 * QSA_TRANSIENT_B_PER  # 2.9 GB
+
+
+def qsa_transient(n, T):
+    """bytes per chip of QSA's scores + mask for a chunk of n rows ending at context T (its context bucket)"""
+    from models.autoports.qwen_qwen4_35b_a3b.tt.qsa_prefill import ctx_bucket
+
+    return n * ctx_bucket(T, n) * QSA_TRANSIENT_B_PER
+
+
+def chunk_at(pos, chunk):
+    """rows of the next prefill chunk at context position pos: `chunk`, halved (down to 1024) while QSA's transient
+    exceeds QSA_TRANSIENT_MAX (contexts > 172032: 4096 rows up to ~344K, 2048 above)"""
+    n = chunk
+    while n > 1024 and qsa_transient(n, pos + n) > QSA_TRANSIENT_MAX:
+        n //= 2
+    return n
 
 
 def ck(fid="hifi4"):
@@ -1054,7 +1074,7 @@ class Prefill:
         p = 0
         lg = None
         while p < N:
-            S = min(chunk, N - p)
+            S = min(chunk_at(carry.pos, chunk), N - p)
             Sp = self.padded(S)
             cid = ids[p : p + S]
             t0 = time.time()

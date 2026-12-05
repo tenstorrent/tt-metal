@@ -418,6 +418,27 @@ At 4096: experts path 0.255, GR + inject 0.177, QSA 0.129, GDN 0.080, CCL 0.067,
   the GDN fix the prefill-built QSA caches are as close to fp32 as the decode-built ones at every layer and position:
   the remaining long-bucket gap is not in the QSA cache state.
 
+### Long contexts (> 172032): QSA_PF_LONG (opt-in until gated; owner since 2026-12-05: prefill agent)
+The served context was capped at 172032 by the selection / mask programs' L1 scratch (2 x scr < 1200 KB, scr ~ 12 Gp
++ 88 KB) and, past Gp 65535, by uint16 digit-histogram counters (a crowded bin, e.g. relu zeros, would wrap) and the
+gmax < 65536 asserts. QSA_PF_LONG=1 (qsa_pf_selt2.cpp -DQSA_PF_LONG, split path: mode 1 + mode 2): each score row is
+streamed from DRAM in chunks of 8192 groups (double-buffered) through the same passes (uint32 hi-digit histogram;
+candidates kept while <= 8192, else prefix-filtered passes over the stream; tie scan; bit words written per chunk);
+mode 2 loads the 32 rows' bit words per 256-word window. Scratch 318464 B per RISC at any context; the same keys,
+digits and tie rule, so the same selection and mask.
+- CPU check of the kernel source itself (host mock of the dataflow API, scratchpad selemu): long == in-L1 bitwise
+  (selection words, bit rows, every mask tile) at Gp 20480 over 5 score patterns (normal, relu-sparse = candidate
+  overflow, heavy ties, one hi-digit bin, negative zeros) x 4 row lengths; a tie-rule mutation is caught. Score-row
+  DRAM reads 3x the in-L1 path (6x on the overflow path).
+- Not covered (asserted): mode 0 (unsplit; the served path always splits: Sp buckets are multiples of 128) and the
+  row-major _select (mask_tiles=False; no caller).
+- DRAM: QSA's per-chunk transient per chip is scores [n, Gp] fp32 + mask [n, Tp] bfp8_b = n x bucket x 2.06 B
+  (8192 x 172032: 2.9 GB). Prefill.run halves the chunk while it exceeds that (prefill.chunk_at): 8192 rows up to a
+  172032 bucket (unchanged), 4096 up to ~344K (1.45-2.63 GB), 2048 above (1.5-1.7 GB at 393K-401K).
+- Plan: gate 1 test_qsa_prefill --long-cmp (long vs in-L1 bitwise per chunk at 32K and 128K: selection words,
+  attention, sampled mask rows), then --rand at 256K / 393K with QSA_PF_LONG=1 (tiny S first), then the generator's
+  served 400K; auto-enable only for Gp > 43008 after gates 1-3 (own commit). Est 3-3.5 h.
+
 ### Tests (tests/test_qsa_prefill.py, one board job)
 - Golden prefill_S4096 layer 3, one-shot (slot 0): y (sum of the 4 partials) and attn_out (pre-gate) vs the goldens;
   q16 vs the oracle norm / RoPE on the device's own projections (<= 1 bf16 ulp); the mask vs the device's selection

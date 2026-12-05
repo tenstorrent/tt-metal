@@ -72,6 +72,35 @@ void kernel_main() {
     const uint32_t nchip = get_arg_val<uint32_t>(17);
 
     const uint32_t bw = gmax / 32;  // selection bit words per row
+#if defined(QSA_PF_LONG)
+    // long contexts (tt/qsa_prefill.py QSA_PF_LONG): scratch independent of gmax. Mode 1 streams each score row in
+    // chunks of LCH groups (double-buffered) through the passes the in-L1 path makes over keys[] (uint32 hi-digit
+    // histogram; candidates kept while <= CC, else prefix-filtered passes over the stream) and writes the bit row per
+    // chunk; mode 2 loads the 32 rows' bits per window of CW words. Same keys, digits and tie rule: the same bits.
+    // Mode 0 is not supported (the host asserts).
+    constexpr uint32_t LCH = 8192, CC = 8192, CW = 256;
+    const uint32_t kb0_a = scr;
+    const uint32_t kb1_a = kb0_a + LCH * 4;
+    const uint32_t h32_a = kb1_a + LCH * 4;
+    const uint32_t h8_a = h32_a + 32768 * 4;
+    const uint32_t candg_a = h8_a + 2048;
+    const uint32_t candk_a = candg_a + CC * 4;
+    const uint32_t bwb_a = candk_a + CC * 4;  // one chunk's bit words
+    const uint32_t bits_a = bwb_a + LCH / 32 * 4;
+    const uint32_t tb_a = bits_a + 32 * CW * 4;
+    const uint32_t dbg_a = tb_a + NTB * 2048;  // 32 rows x 64 B
+    const uint32_t neg_a = dbg_a + 2048;       // constant all-masked tile
+    volatile tt_l1_ptr uint32_t* h32 = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(h32_a);
+    volatile tt_l1_ptr uint32_t* h8 = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(h8_a);
+    volatile tt_l1_ptr uint32_t* candg = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(candg_a);
+    volatile tt_l1_ptr uint32_t* candk = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(candk_a);
+    volatile tt_l1_ptr uint32_t* bwb = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(bwb_a);
+    volatile tt_l1_ptr uint32_t* bits = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(bits_a);
+    volatile tt_l1_ptr uint32_t* dbg = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(dbg_a);
+    for (uint32_t b = 0; b < 32768; b++) {
+        h32[b] = 0;
+    }
+#else
     const uint32_t keys_a = scr;
     const uint32_t cand_a = keys_a + gmax * 4;
     const uint32_t h16_a = cand_a + gmax * 4;
@@ -89,6 +118,7 @@ void kernel_main() {
     for (uint32_t b = 0; b < 32768; b++) {
         h16[b] = 0;
     }
+#endif
     const uint32_t ntc = Tp / 32;  // key tiles per tile-row
     {
         volatile tt_l1_ptr uint32_t* nw = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(neg_a);
@@ -107,6 +137,7 @@ void kernel_main() {
     }
     uint32_t tb = 0;  // next tile buffer
 
+#if !defined(QSA_PF_LONG)
     // the exact top-512 of row i (its cg complete groups' scores) -> selection bits br[0 .. (cg + 31) / 32), tau, gcut
     auto select_row = [&](uint32_t i, uint32_t cg, volatile tt_l1_ptr uint32_t* br, uint32_t& tau, uint32_t& gcut) {
         noc_async_read(pg(sc_addr, sc_page, i, 0), keys_a, cg * 4);
@@ -174,6 +205,135 @@ void kernel_main() {
             br[w] = m;
         }
     };
+#else
+    // fn(g0, n, keys) for the chunks [g0, g0 + n) of score row i's groups [0, cg); the next chunk's read is in flight
+    auto stream = [&](uint32_t i, uint32_t cg, auto&& fn) {
+        const uint32_t nch = (cg + LCH - 1) / LCH;
+        noc_async_read(pg(sc_addr, sc_page, i, 0), kb0_a, (cg < LCH ? cg : LCH) * 4);
+        for (uint32_t c = 0; c < nch; c++) {
+            noc_async_read_barrier();
+            if (c + 1 < nch) {
+                const uint32_t g1 = (c + 1) * LCH;
+                noc_async_read(
+                    pg(sc_addr, sc_page, i, g1 * 4),
+                    ((c + 1) & 1) ? kb1_a : kb0_a,
+                    (cg - g1 < LCH ? cg - g1 : LCH) * 4);
+            }
+            const uint32_t g0 = c * LCH;
+            fn(g0,
+               cg - g0 < LCH ? cg - g0 : LCH,
+               reinterpret_cast<volatile tt_l1_ptr uint32_t*>((c & 1) ? kb1_a : kb0_a));
+        }
+    };
+    auto nk = [](uint32_t key) -> uint32_t { return (key & 0x80000000u) ? 0u : key; };  // negative -> 0
+    // select_row over the stream; the bit row goes to row u of `bits_addr` per chunk
+    auto select_row_long = [&](uint32_t i, uint32_t cg, uint32_t u, uint32_t& tau, uint32_t& gcut) {
+        uint32_t bmin = 0xFFFF, bmax = 0;
+        stream(i, cg, [&](uint32_t g0, uint32_t n, volatile tt_l1_ptr uint32_t* kk) {
+            for (uint32_t x = 0; x < n; x++) {
+                const uint32_t b = nk(kk[x]) >> 16;
+                h32[b]++;
+                bmin = b < bmin ? b : bmin;
+                bmax = b > bmax ? b : bmax;
+            }
+        });
+        uint32_t need = TOPK;
+        uint32_t b1 = bmax;
+        while (h32[b1] < need) {
+            need -= h32[b1];
+            b1--;
+        }
+        for (uint32_t b = bmin; b <= bmax; b++) {
+            h32[b] = 0;
+        }
+        uint32_t nc = 0;
+        stream(i, cg, [&](uint32_t g0, uint32_t n, volatile tt_l1_ptr uint32_t* kk) {
+            for (uint32_t x = 0; x < n; x++) {
+                const uint32_t key = nk(kk[x]);
+                if ((key >> 16) == b1) {
+                    if (nc < CC) {
+                        candg[nc] = g0 + x;
+                        candk[nc] = key;
+                    }
+                    nc++;
+                }
+            }
+        });
+        for (uint32_t b = 0; b < 512; b++) {
+            h8[b] = 0;
+        }
+        uint32_t d1;
+        if (nc <= CC) {
+            for (uint32_t c = 0; c < nc; c++) {
+                h8[(candk[c] >> 8) & 0xFF]++;
+            }
+            d1 = top_bin(h8, 256, need);
+            for (uint32_t c = 0; c < nc; c++) {
+                const uint32_t key = candk[c];
+                if (((key >> 8) & 0xFF) == d1) {
+                    h8[256 + (key & 0xFF)]++;
+                }
+            }
+        } else {  // more candidates than fit: the same counts from prefix-filtered passes over the stream
+            stream(i, cg, [&](uint32_t g0, uint32_t n, volatile tt_l1_ptr uint32_t* kk) {
+                for (uint32_t x = 0; x < n; x++) {
+                    const uint32_t key = nk(kk[x]);
+                    if ((key >> 16) == b1) {
+                        h8[(key >> 8) & 0xFF]++;
+                    }
+                }
+            });
+            d1 = top_bin(h8, 256, need);
+            const uint32_t pre = (b1 << 8) | d1;
+            stream(i, cg, [&](uint32_t g0, uint32_t n, volatile tt_l1_ptr uint32_t* kk) {
+                for (uint32_t x = 0; x < n; x++) {
+                    const uint32_t key = nk(kk[x]);
+                    if ((key >> 8) == pre) {
+                        h8[256 + (key & 0xFF)]++;
+                    }
+                }
+            });
+        }
+        const uint32_t d2 = top_bin(h8 + 256, 256, need);
+        tau = (b1 << 16) | (d1 << 8) | d2;
+        uint32_t cnt = 0;
+        if (nc <= CC) {
+            for (uint32_t c = 0; c < nc; c++) {
+                if (candk[c] == tau && ++cnt == need) {
+                    gcut = candg[c];
+                    break;
+                }
+            }
+        } else {
+            bool done = false;
+            stream(i, cg, [&](uint32_t g0, uint32_t n, volatile tt_l1_ptr uint32_t* kk) {
+                for (uint32_t x = 0; x < n && !done; x++) {
+                    if (nk(kk[x]) == tau && ++cnt == need) {
+                        gcut = g0 + x;
+                        done = true;
+                    }
+                }
+            });
+        }
+        // selection bits of groups 0 .. cg - 1, one chunk's words at a time (LCH is a multiple of 32)
+        stream(i, cg, [&](uint32_t g0, uint32_t n, volatile tt_l1_ptr uint32_t* kk) {
+            noc_async_write_barrier();  // the previous chunk's words are out
+            const uint32_t nw = (n + 31) / 32;
+            for (uint32_t w = 0; w < nw; w++) {
+                uint32_t m = 0;
+                const uint32_t x1 = 32 * w + 32 < n ? 32 * w + 32 : n;
+                for (uint32_t x = 32 * w; x < x1; x++) {
+                    const uint32_t key = nk(kk[x]);
+                    if (key > tau || (key == tau && g0 + x <= gcut)) {
+                        m |= 1u << (x - 32 * w);
+                    }
+                }
+                bwb[w] = m;
+            }
+            noc_async_write(bwb_a, pg(bits_addr, bw * 4, u, (g0 / 32) * 4), nw * 4);
+        });
+    };
+#endif
 
     const uint32_t ntr = nrows / 32;
     if (mode == 1) {
@@ -192,9 +352,15 @@ void kernel_main() {
             uint32_t tau = 0, gcut = 0, sparse = 0;
             if (cg > TOPK && !(phase & 1)) {
                 sparse = 1;
+#if defined(QSA_PF_LONG)
+                select_row_long(i, cg, u, tau, gcut);
+#else
                 select_row(i, cg, bits + slot * bw, tau, gcut);
+#endif
             }
+#if !defined(QSA_PF_LONG)
             noc_async_write(bits_a + slot * bw * 4, pg(bits_addr, bw * 4, u, 0), bw * 4);
+#endif
             if (dbg_addr) {
                 volatile tt_l1_ptr uint32_t* d = dbg + 16 * slot;
                 d[0] = tau;
@@ -211,6 +377,9 @@ void kernel_main() {
     // mode 0: one tile-row per unit; mode 2: (tile-row, quarter of its key tiles) per unit
     const uint32_t ncg = 1;
     uint32_t kb = 0xFFFFFFFFu;  // tile-row whose bits are in L1 (mode 2)
+#if defined(QSA_PF_LONG)
+    uint32_t w0 = 0xFFFFFFFFu, brow0 = 0;  // the bit-word window in L1 (mode 2) and the tile-row's first bit row
+#endif
     for (uint32_t t = rid;; t += nr) {
         const uint32_t k = t / ncg;  // tile-row
         const uint32_t cgi = t % ncg;
@@ -222,10 +391,15 @@ void kernel_main() {
         if (mode == 2 && k != kb) {  // this tile-row's selection bits (all-gathered)
             kb = k;
             const uint32_t g0row = (k % nchip) * (nrows / nchip) + (k / nchip) * 32;
+#if defined(QSA_PF_LONG)
+            brow0 = g0row;
+            w0 = 0xFFFFFFFFu;  // loaded per window at the first tile that needs it
+#else
             for (uint32_t r = 0; r < 32; r++) {
                 noc_async_read(pg(bits_addr, bw * 4, g0row + r, 0), bits_a + r * bw * 4, bw * 4);
             }
             noc_async_read_barrier();
+#endif
         }
         for (uint32_t r = 0; r < 32; r++) {
             const uint32_t i = 32 * k + r;
@@ -238,7 +412,9 @@ void kernel_main() {
                 sparse = (cg > TOPK && !(phase & 1)) ? 1 : 0;
             } else if (cg > TOPK && !(phase & 1)) {
                 sparse = 1;
+#if !defined(QSA_PF_LONG)
                 select_row(i, cg, bits + r * bw, tau, gcut);
+#endif
             }
             spr[r] = sparse;
             if (dbg_addr && mode != 2) {
@@ -266,6 +442,16 @@ void kernel_main() {
             if (tb == 0) {
                 noc_async_write_barrier();  // the ring of tile buffers (and the constant tile's reads) is free again
             }
+#if defined(QSA_PF_LONG)
+            if (mode == 2 && (j / 4) / CW * CW != w0) {  // the 32 rows' bit words of this tile's window
+                w0 = (j / 4) / CW * CW;
+                const uint32_t nwr = bw - w0 < CW ? bw - w0 : CW;
+                for (uint32_t r = 0; r < 32; r++) {
+                    noc_async_read(pg(bits_addr, bw * 4, brow0 + r, w0 * 4), bits_a + r * CW * 4, nwr * 4);
+                }
+                noc_async_read_barrier();
+            }
+#endif
             const uint32_t t_a = tb_a + tb * 2048;
             volatile tt_l1_ptr uint32_t* tw = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(t_a);
             if (bf8) {
@@ -276,7 +462,11 @@ void kernel_main() {
             for (uint32_t r = 0; r < 32; r++) {
                 const uint32_t p = pr[r];
                 const uint32_t cg = cgr[r];
+#if defined(QSA_PF_LONG)
+                const uint32_t sb = spr[r] ? bits[r * CW + j / 4 - w0] >> (8 * (j % 4)) : 0xFFu;
+#else
                 const uint32_t sb = spr[r] ? bits[r * bw + j / 4] >> (8 * (j % 4)) : 0xFFu;  // 8 groups of this tile
+#endif
                 if (bf8) {  // fast paths: the row's whole 32-key segment (face h = 0 words 0..3, face h = 1 words 0..3)
                     volatile tt_l1_ptr uint32_t* fw0 = tw + (64 + (r / 16) * 512 + (r % 16) * 16) / 4;
                     volatile tt_l1_ptr uint32_t* fw1 = fw0 + 64;

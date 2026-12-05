@@ -745,6 +745,56 @@ def run_time(ttnn, mesh, args):
         del st
 
 
+def run_long_cmp(ttnn, mesh, args):
+    """QSA_PF_LONG (context-independent select / mask scratch) == the in-L1 path, bitwise: random weights / x, a
+    context of S = sum of --long-cmp tokens in chunks of --long-chunk; every chunk run with qp.long off, then on (the
+    cache writes do not depend on the selection): per-row selection words (tau, gcut, cg, sparse), attention output
+    and 8 sampled mask tile-rows equal"""
+    from models.autoports.qwen_qwen4_35b_a3b.tt.device_state import DeviceState
+    from models.autoports.qwen_qwen4_35b_a3b.tt.qsa_prefill import QsaPrefill, random_host_weights
+
+    S, n = args.long_cmp, args.long_chunk
+    hw = random_host_weights(0)
+    w = R.Weights(hw["q_norm"], hw["k_norm"], hw["iq_norm"], hw["ik_norm"])
+    st = DeviceState(mesh, B=1, max_ctx=S, layers=[3], qsa_weights={3: w})
+    qp = QsaPrefill(mesh, st, layers=[3], host_w={3: hw}, debug=True)
+    g = torch.Generator().manual_seed(2)
+    ok, nsparse = True, 0
+    for p0 in range(0, S, n):
+        x = torch.randn(n, 2048, generator=g)
+        xd = ttnn.to_device(ttnn.from_torch(x.reshape(1, 1, n, 2048), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
+                                            mesh_mapper=ttnn.ReplicateTensorToMesh(mesh)), mesh)  # fmt: skip
+        got = []
+        for lng in (False, True):
+            qp.long = lng
+            qp.dbg.clear()
+            qp(3, xd, slot=0, pos0=p0, S=n)
+            m = qp.dbg["mask"][0]
+            Tp = m.shape[-1]
+            rows = sorted(
+                set(
+                    [0, n - 32]
+                    + torch.randint(0, n // 32, (6,), generator=torch.Generator().manual_seed(p0)).mul(32).tolist()
+                )
+            )
+            mk = [chips(ttnn, ttnn.slice(m, [0, 0, r, 0], [1, 1, r + 32, Tp]))[0].float() for r in rows]
+            got.append(dict(split=bool(qp.dbg["split"][0]), sel=[t.clone() for t in chips(ttnn, qp.dbg["sel"][0])],
+                            attn=[t.float() for t in chips(ttnn, qp.dbg["attn"][0])], mask=mk))  # fmt: skip
+            qp.release()
+        a, b = got
+        same_sel = all(torch.equal(u, v) for u, v in zip(a["sel"], b["sel"]))
+        same_att = all(torch.equal(u, v) for u, v in zip(a["attn"], b["attn"]))
+        same_mask = all(torch.equal(u, v) for u, v in zip(a["mask"], b["mask"]))
+        sp = int(sum(t.reshape(-1, 16)[:, 3].sum() for t in a["sel"]))
+        nsparse += sp
+        print(f"long cmp chunk at {p0} (n {n}, Tp {Tp}, split {a['split']}/{b['split']}, sparse row words {sp}): "
+              f"sel {same_sel}, attn {same_att}, mask rows {same_mask}", flush=True)  # fmt: skip
+        ok &= same_sel and same_att and same_mask and a["split"] and b["split"]
+        ttnn.deallocate(xd)
+    print(f"long cmp S {S}: {'equal' if ok else 'DIFFERENT'} (sparse row words {nsparse})")
+    return ok and nsparse > 0
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--layer", type=int, default=3)
@@ -768,6 +818,10 @@ def main():
                     help="--time: only the baseline and the SDPA variants (+ K/V cut variants)")  # fmt: skip
     ap.add_argument("--bounds-only", action="store_true", help="--time: only the baseline and the bound variants")
     ap.add_argument("--buckets", action="store_true", help="no program compiles after QsaPrefill.warm")
+    ap.add_argument(
+        "--long-cmp", type=int, default=0, help="QSA_PF_LONG == in-L1 select / mask bitwise up to this context"
+    )
+    ap.add_argument("--long-chunk", type=int, default=8192, help="--long-cmp chunk rows")
     ap.add_argument("--padded", action="store_true", help="golden: bucketed lengths (N=1000 in 1024, 3000 in 4096)")
     ap.add_argument("--tie", action="store_true", help="random case with exact score ties")
     ap.add_argument("--kpaths", nargs="*", default=["11"],
@@ -801,6 +855,8 @@ def main():
                 ok &= part(run_rand)
         if args.buckets:
             ok &= part(run_buckets)
+        if args.long_cmp:
+            ok &= part(run_long_cmp)
         if args.time:
             part(run_time)
         if args.golden or args.chunked:
