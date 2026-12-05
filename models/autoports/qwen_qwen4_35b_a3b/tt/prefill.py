@@ -222,6 +222,16 @@ def route_dev_finish(h, S, top_k=TOPK):
     return ii[:S], torch.softmax(vv[:, :top_k], dim=-1)
 
 
+QSA_BLOCK_TOK = 128  # tokens per QSA block-table entry (tt/qsa_prefill.BLOCK_TOK)
+
+
+def warm_buckets(buckets, max_tokens):
+    """the buckets Prefill.warm can run: its prompts reach `bucket` tokens (bucket - 1, or 1 + bucket - 1 with
+    QWEN4_PF_WARM_CONT), so a bucket above the slot's token capacity (the QSA block table, i.e. the state's
+    max_seq_len) is skipped; such chunks cannot occur there either. max_tokens None: no limit"""
+    return [b for b in buckets if max_tokens is None or b <= max_tokens]
+
+
 def expert_plan(ids, S, Sp):
     """ids [S, 8] -> (experts [(e, row0, nrows_padded, n)], idx [Npad] token per sorted row, pos [Sp, 8] row of each
     (token, k) pair; padded tokens point at row 0 with weight 0). Vectorized (host time ~1 ms at 8K tokens)."""
@@ -1123,8 +1133,13 @@ class Prefill:
         bucket - 1 tokens (a partial chunk) and a continuation chunk of bucket - 1 tokens at position 1; the decode
         state of `slot` is overwritten (QSA pages of positions < max bucket)"""
         assert self.buckets, "warm() needs buckets"
+        st = getattr(self.qsa_ext, "state", None)  # device QSA: the slot's block table bounds every prompt
+        # blocks a slot really has (DeviceState.bpu, from max_seq_len; the table row is padded to 16 blocks)
+        cap = int(getattr(st, "bpu", st.bt.shape[1])) * QSA_BLOCK_TOK if st is not None else None
+        bks = warm_buckets(self.buckets, cap)
+        assert bks, f"warm(): no bucket fits {cap} tokens"
         g = torch.Generator().manual_seed(0)
-        for b in self.buckets:
+        for b in bks:
             ids = torch.randint(0, 1000, (b - 1,), generator=g)
             carry, _ = self.run(ids, chunk=self.buckets[-1], slot=slot)
             carry.release()
@@ -1133,7 +1148,7 @@ class Prefill:
                                 slot=slot)  # fmt: skip
             carry.release()
             return
-        for b in self.buckets:  # per bucket a chunk at a nonzero position (its own programs): 1 token, then b - 1
+        for b in bks:  # per bucket a chunk at a nonzero position (its own programs): 1 token, then b - 1
             carry, _ = self.run(torch.randint(0, 1000, (1,), generator=g), chunk=b, slot=slot)
             carry, _ = self.run(torch.randint(0, 1000, (b - 1,), generator=g), carry=carry, chunk=b, slot=slot)
             carry.release()
