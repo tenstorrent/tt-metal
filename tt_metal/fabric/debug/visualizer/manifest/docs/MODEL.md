@@ -152,6 +152,10 @@ Each ERISC runs on a physical ERISC the soft reset register has a mask for.
   `MAX_NUM_VCS`.
   - A 2D router's `live_downstreams` are real directions in enum order, each once.
   - A local chip has a `local_sync` exactly when it has routers.
+  - Every ERISC that runs a receiver channel is fed the same `forwards_on_vc` and `intermesh_ingress`, so a reader
+  takes the channel's values from any of them.
+  - No two routers of a chip on one routing plane face the same way (their first ERISC's `my_direction`), so a reader
+  finds the router that receives from a side by the side.
   - Every range fabric init clears starts a region every router describes.
 
 Whether a region or register is `active` is `describe_router`'s and `describe_arch`'s to decide, from the inputs only

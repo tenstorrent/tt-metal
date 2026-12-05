@@ -228,6 +228,34 @@ TEST(ManifestValidators, FlagsLiveDownstreamsThatAreNotDirectionsInOrder) {
     expect_violation(facts, k_e0 + "/live_downstreams/vc1/2", "is count, which is not a direction");
 }
 
+TEST(ManifestValidators, FlagsAReceiverWhoseEriscsForwardOnDifferentVcs) {
+    auto facts = make_facts_with_every_part();
+    // E0's VC0 receiver, run by both ERISCs: the second is fed no forwarding VC, though the first forwards on VC0.
+    ReceiverChannel& receiver = get_e0(facts).channels.receivers.at(0).at(0);
+    receiver.serviced_by_eriscs = {0, 1};
+    receiver.fields.at(1).intermesh_ingress = receiver.fields.at(0).intermesh_ingress;
+    expect_violation(
+        facts, k_e0 + "/channels/receivers/vc0/ch0/forwards_on_vc/erisc1", "is null, but erisc0's is 0");
+}
+
+TEST(ManifestValidators, FlagsAReceiverWhoseEriscsDisagreeOnIntermeshIngress) {
+    auto facts = make_facts_with_every_part();
+    ReceiverChannel& receiver = get_e0(facts).channels.receivers.at(0).at(0);
+    receiver.serviced_by_eriscs = {0, 1};
+    receiver.forwards_on_vc.at(1) = receiver.forwards_on_vc.at(0);
+    receiver.fields.at(1).intermesh_ingress = true;
+    expect_violation(
+        facts, k_e0 + "/channels/receivers/vc0/ch0/fields/erisc1/intermesh_ingress", "is true, but erisc0's is false");
+}
+
+TEST(ManifestValidators, FlagsTwoRoutersOnAPlaneFacingTheSameWay) {
+    auto facts = make_facts_with_every_part();
+    // Z0 says it faces east, as E0 does.
+    get_router(facts, "M0/C0/Z0").fields.at(0).my_direction = eth_chan_directions::EAST;
+    expect_violation(
+        facts, "/meshes/M0/chips/C0/local/routers/Z0/fields/erisc0/my_direction", "is east, as M0/C0/E0's is");
+}
+
 TEST(ManifestValidators, FlagsAnExpressAxisWithoutExpressRouting) {
     auto facts = make_facts_with_every_part();
     facts.meshes.at(1).express_axis.reset();
