@@ -1091,10 +1091,11 @@ def test_moe_r2_step_time(mesh_device):
 
         from models.tt_dit.models.transformers.magi2 import moe_ring as mrmod
 
-        _mm = re.search(r"mring((?:[cpfbsgemtdlrw]\d+)*)$", name)
+        _mm = re.search(r"mring((?:[cpfbsgemtdlrwy]\d+)*)$", name)
         mrmod.MR["on"] = _mm is not None
         if _mm:
-            _opts = dict((k, int(v)) for k, v in re.findall(r"([cpfbsgemtdlrw])(\d+)", _mm.group(1)))
+            _opts = dict((k, int(v)) for k, v in re.findall(r"([cpfbsgemtdlrwy])(\d+)", _mm.group(1)))
+            mrmod.MR["crows"] = _opts.get("y", 0)  # a70 s24 y<k>: separate cores, combine on grid rows below k
             mrmod.MR["pslow"] = _opts.get("w", 0)  # a70 s24 w<pct>: with r<k>, those rows' expert budget in %
             mrmod.MR["prow0"] = _opts.get("r", 0)  # a70 s24 r<k>: merged, grid rows below k without experts
             mrmod.MR["lag"] = _opts.get("l", 1)  # a70 s24 l<k>: merged combine of deal k - lag after deal k
@@ -1208,24 +1209,36 @@ def test_moe_r2_step_time(mesh_device):
             if mrst.MR["cstamps"]:  # a70 s24: merged work cores, per core: deal k's experts E(k), combine C(k)
                 g_ = mesh_device.compute_with_storage_grid_size()
                 ncores = g_.x * g_.y
-                ne_ = ncores - 2 * 2 - int(bool(mrst.MR["split"]))  # (links 2: 4 senders)
+                gy_ = g_.y
+                ylast_ = gy_ - 2 * 2 - int(bool(mrst.MR["split"]))  # (links 2: 4 senders in the last column)
+                merged_ = bool(mrst.MR["merged"])
+                crows_ = 0 if merged_ else mrst.MR["crows"]
+                if merged_:  # the work cores: ids below the senders
+                    ids = list(range(ncores - (gy_ - ylast_)))
+                elif crows_:  # experts on the rows from crows
+                    ids = [i for i in range(ncores) if i % gy_ >= crows_ and (i // gy_ < g_.x - 1 or i % gy_ < ylast_)]
+                else:
+                    ids = list(range(mrst.MR["ne"] or (g_.x - 1 - mrst.MR["ccols"]) * gy_))
+                ne_ = len(ids)
                 hopg = mrst.MR["hopg"] & 0xFE
                 nd = 1 + bin(hopg).count("1")
                 cs = []
                 for t in mrst.MR["cstamps"]:
                     v = ttnn.to_torch(t, mesh_composer=ttnn.ConcatMeshToTensor(mesh_device, dim=0)).to(torch.int64)
-                    v = (v.reshape(-1, ncores, 64)[:, :ne_] & 0xFFFFFFFF).reshape(-1, 64)
+                    v = (v.reshape(-1, ncores, 64)[:, ids] & 0xFFFFFFFF).reshape(-1, 64)
                     cs.append((v - v[:, :1]) % (1 << 32))
                     ttnn.deallocate(t)
                 c_ = torch.cat(cs).double() / 1350.0  # [calls * devices * cores, 64] us from the writer's start
                 y_ = c_[:, 1:1 + nd]
-                cb_ = c_[:, 17:17 + nd]
+                cb_ = c_[:, 17:17 + nd] if merged_ else y_  # (separate cores: no combine, C = 0)
                 # compute order with lag L: E0 .. E(L-1), then E(k), C(k-L) for k >= L, then the last L combines
                 lag_ = max(1, mrst.MR["lag"])
                 order = [("E", k) for k in range(min(lag_, nd))]
                 for k in range(lag_, nd):
                     order += [("E", k), ("C", k - lag_)]
                 order += [("C", k) for k in range(max(0, nd - lag_), nd)]
+                if not merged_:
+                    order = [("E", k) for k in range(nd)] + [("C", k) for k in range(nd)]
                 e_d, c_d = [None] * nd, [None] * nd
                 prev = torch.zeros(c_.shape[0], dtype=c_.dtype)
                 for kind, k in order:
@@ -1236,8 +1249,11 @@ def test_moe_r2_step_time(mesh_device):
                 per_core_e = sum(e_d).reshape(-1, ne_).median(dim=0).values
                 per_core_c = sum(c_d).reshape(-1, ne_).median(dim=0).values
                 slow = torch.argsort(per_core_e, descending=True)[:12].tolist()
-                ct = {"deals": nd, "rows": int(c_.shape[0]), "lag": lag_,
-                      "slowest_cores_E_us": {int(i): round(float(per_core_e[i]), 1) for i in slow},
+                row_of = torch.tensor([i % gy_ for i in ids])
+                per_row = {int(rw): round(float(per_core_e[row_of == rw].median()), 1) for rw in sorted(set(row_of.tolist()))}
+                ct = {"deals": nd, "rows": int(c_.shape[0]), "lag": lag_, "expert_cores": ne_,
+                      "row_E_median_us": per_row,
+                      "slowest_cores_E_us": {int(ids[i]): round(float(per_core_e[i]), 1) for i in slow},
                       "core_E_median_quartiles_us": [round(float(per_core_e.quantile(q)), 1) for q in (0.0, 0.25, 0.5, 0.75, 1.0)],
                       "core_C_median_quartiles_us": [round(float(per_core_c.quantile(q)), 1) for q in (0.0, 0.25, 0.5, 0.75, 1.0)],
                       "E_median_us": [round(float(x.median()), 1) for x in e_d],

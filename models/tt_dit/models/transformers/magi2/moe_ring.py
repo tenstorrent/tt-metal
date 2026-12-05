@@ -71,7 +71,9 @@ MR = {"on": os.environ.get("MAGI2_R2_MRING", "0") == "1", "calls": 0,
       # merged cores: grid rows below it run no experts (combine only)
       "prow0": int(os.environ.get("MAGI2_MRING_PROW0", "0")),
       # with prow0: those rows' expert budget in percent of the others' (0: no experts there)
-      "pslow": int(os.environ.get("MAGI2_MRING_PSLOW", "0"))}  # fmt: skip
+      "pslow": int(os.environ.get("MAGI2_MRING_PSLOW", "0")),
+      # separate cores: the combine on the grid rows below crows, the experts on the rows from crows (0: by ccols)
+      "crows": int(os.environ.get("MAGI2_MRING_CROWS", "0"))}  # fmt: skip
 SEM_X, SEM_AF, SEM_AB, SEM_Y, SEM_YDONE = 0, 1, 2, 3, 4
 CB_WSOFF, CB_RSCR = 12, 11
 CC_XRM, CC_W, CC_META, CC_SCR, CC_X, CC_OUT = 0, 1, 2, 3, 4, 16
@@ -182,7 +184,7 @@ def moe_ring(layout, x_heads: ttnn.Tensor, r2_all: ttnn.Tensor, xri: ttnn.Tensor
                                                ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
         io = io[:-1] + [stamp, out]
     cst = None
-    if MR["cstamp"] and MR["merged"]:  # a70 s24: per-core stamps of the merged work cores ([cores, 64] uint32)
+    if MR["cstamp"]:  # a70 s24: per-core stamps of the expert / merged work cores ([cores, 64] uint32)
         g_ = mesh.compute_with_storage_grid_size()
         cst = ttnn.allocate_tensor_on_device(ttnn.Shape([g_.x * g_.y, 64]), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, mesh,
                                              ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
@@ -193,7 +195,7 @@ def moe_ring(layout, x_heads: ttnn.Tensor, r2_all: ttnn.Tensor, xri: ttnn.Tensor
         c = {**c, "mt": MR["mt"]}  # (L1: the combine's buffers share the cores)
     if MR["emt"]:
         c = {**c, "mt": MR["emt"]}
-    key = ("mring", id(mesh), str(linear_fidelity()), split, MR["merged"], MR["cbuf"], MR["lag"], MR["prow0"], MR["pslow"], cst is not None, MR["hopg"], MR["ne"], MR["slots"], MR["ccols"], rc, MR["bank"], MR["fast"], int(bool(MR["stamp"])), hl, n, d, y_rows, pr, top_k, p_chunks,
+    key = ("mring", id(mesh), str(linear_fidelity()), split, MR["merged"], MR["cbuf"], MR["lag"], MR["prow0"], MR["pslow"], MR["crows"], cst is not None, MR["hopg"], MR["ne"], MR["slots"], MR["ccols"], rc, MR["bank"], MR["fast"], int(bool(MR["stamp"])), hl, n, d, y_rows, pr, top_k, p_chunks,
            info.shape[-1], tuple(sorted((k, v) for k, v in c.items())), expert_kernel._layouts(io))  # fmt: skip
     hit = _PROGS.get(key)
     if hit is None:
@@ -214,7 +216,7 @@ def moe_ring(layout, x_heads: ttnn.Tensor, r2_all: ttnn.Tensor, xri: ttnn.Tensor
                 [cst.buffer_address()] if cst is not None else [])  # fmt: skip
         else:
             k[0].common_runtime_args = a[:7] + [r]  # expert reader
-            k[1].common_runtime_args = ex_w  # expert writer
+            k[1].common_runtime_args = ex_w + ([cst.buffer_address()] if cst is not None else [])  # expert writer
             k[3].common_runtime_args = [a[8], a[9], a[10], a[11], a[2], a[12], r]  # combine reader
             k[4].common_runtime_args = [a[12], a[14], r, *k[4].common_runtime_args[3:-1], a[13]]  # combine writer
         k[ks].common_runtime_args = [a[0], a[5], a[12], a[14], gate_noc.x, gate_noc.y, a[7], a[13], r]  # senders
@@ -281,6 +283,17 @@ def _build(layout, io, hl, n, d, r_rows, rf, pr, p_chunks, top_k, pack1, c, cst=
         n_plan = ne
     expert_cores = id_ranges(0, ne)
     comb_cores = expert_cores if merged else id_ranges(ne, last)
+    crows = 0 if merged else MR["crows"]
+    if crows:  # a70 s24: the combine on the grid rows below crows (next to the fabric), the experts on the others
+        ylast = gy - nsend - split  # (the last column's work cores are its rows below the gate / senders)
+        assert 0 < crows < ylast, (crows, ylast)
+        expert_cores = ttnn.CoreRangeSet([
+            ttnn.CoreRange(ttnn.CoreCoord(0, crows), ttnn.CoreCoord(gx - 2, gy - 1)),
+            ttnn.CoreRange(ttnn.CoreCoord(gx - 1, crows), ttnn.CoreCoord(gx - 1, ylast - 1))])  # fmt: skip
+        comb_cores = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(gx - 1, crows - 1))])
+        ne = (gx - 1) * (gy - crows) + (ylast - crows)  # expert cores (the gate's y count)
+        nc = gx * crows
+        prow0, n_plan, pslow, slow_defs = crows, ne, 0, []
     senders = [ttnn.CoreCoord(gx - 1, gy - nsend + i) for i in range(nsend)]
     send_cores = ttnn.CoreRangeSet([ttnn.CoreRange(senders[0], senders[-1])])
     gate = ttnn.CoreCoord(gx - 1, gy - 1 - split * nsend)
@@ -364,7 +377,8 @@ def _build(layout, io, hl, n, d, r_rows, rf, pr, p_chunks, top_k, pack1, c, cst=
         ("RC_S", str(s_ring)), ("RC_C", str(rc)), ("RC_TS", str(ts)), ("RC_HL", str(hl)), ("RC_NC", str(nc)),
         ("RC_GRID_Y", str(gy)), ("RC_READY_SEM", str(SEM_AF)), ("RC_DONE_SEM", "5"), ("RC_L", str(links)),
         ("RC_LW", str(links)), ("RC_TILEOUT", "1"), ("RC_MAXT", str(maxt)), ("RC_DT", str(dt)), ("RC_SEND_K", "2"),
-        ("RC_MRING", "1"), ("RC_CBASE", str(0 if merged else ne)), ("RC_YREADY_SEM", str(SEM_Y))]  # fmt: skip
+        ("RC_MRING", "1"), ("RC_CBASE", str(0 if merged else ne)), ("RC_YREADY_SEM", str(SEM_Y))] + (
+        [("RC_CROWS", str(crows))] if crows else [])  # fmt: skip
     words = ring2.layout(hl)["words"]
     scr = 2 * (BF16_TILE + 512) + max(d * 2, F32_TILE) + 3 * 32 * top_k * 4 + hl * p_chunks * 512 + words * 4
     scr += maxt * 4 + 128
@@ -470,7 +484,9 @@ def _build(layout, io, hl, n, d, r_rows, rf, pr, p_chunks, top_k, pack1, c, cst=
             else:
                 kernels = [
                     kd("reader_experts.cpp", ec, ex_reader_ct, [0] * 8, ttnn.ReaderConfigDescriptor(), ex_defines),
-                    kd("writer_experts.cpp", ec, ex_writer_ct, [0] * 9, ttnn.WriterConfigDescriptor(), ex_defines),
+                    kd("writer_experts.cpp", ec, ex_writer_ct + (acc(cst) if cst is not None else []),
+                       [0] * (9 + int(cst is not None)), ttnn.WriterConfigDescriptor(),
+                       ex_defines + [("EX_CSTAMP", str(int(cst is not None)))]),
                     kd("compute_experts.cpp", ec, ex_compute_ct, [], ex_cfg, ex_defines),
                     kd("reader_r2rs.cpp", cc, rc_reader_ct, [0] * 7, ttnn.ReaderConfigDescriptor(), rc_defines),
                     kd("writer_r2rs.cpp", cc, rc_writer_ct, [0, 0, r, *sender_noc, 0], ttnn.WriterConfigDescriptor(),

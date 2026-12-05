@@ -410,6 +410,9 @@ def test_moe_r2(mesh_device):
             moe_ring.MR["cbuf"] = 2 if rep == 16 else 1  # (16: and a double-buffered combine)
             if rep == 17:  # separate expert / combine cores, g170, rows 0 / 1 at 60 % of the expert budget
                 moe_ring.MR["merged"], moe_ring.MR["hopg"] = 0, 0xAA
+            moe_ring.MR["crows"] = 2 if rep == 18 else 0
+            if rep == 18:  # separate cores, g170, the combine on grid rows 0 / 1, the experts on the rest
+                moe_ring.MR["merged"], moe_ring.MR["hopg"], moe_ring.MR["prow0"], moe_ring.MR["pslow"] = 0, 0xAA, 0, 0
             if rep in (12, 14):
                 moe_ring.MR["hopg"] = 0xAA
             calls = moe_ring.MR["calls"]
@@ -428,7 +431,7 @@ def test_moe_r2(mesh_device):
         assert all(torch.equal(o, outs_mr[0]) for o in outs_mr[1:]), "moe_ring calls differ"
         moe_ring.MR["parts"], moe_ring.MR["fast"], moe_ring.MR["split"] = parts_mr0, fast_mr0, split_mr0
         moe_ring.MR["hopg"], moe_ring.MR["merged"], moe_ring.MR["lag"] = hopg_mr0, merged_mr0, 1
-        moe_ring.MR["prow0"], moe_ring.MR["pslow"], moe_ring.MR["cbuf"] = 0, 0, 1
+        moe_ring.MR["prow0"], moe_ring.MR["pslow"], moe_ring.MR["cbuf"], moe_ring.MR["crows"] = 0, 0, 1, 0
         if os.environ.get("MAGI2_R2_TEST_MRING_ONLY", "0") == "1":
             return
         # a67: x untilized before the all-gather (row-major gather, 1 or 4 rows per page) and the fast scan / combine

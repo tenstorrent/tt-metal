@@ -96,8 +96,6 @@ void kernel_main() {
 #ifndef EX_MRW
 #define EX_MRW 0
 #endif
-#if EX_MRW  // a70 s23: the combine's writes on the expert cores (deal k - 1's hops after deal k, as the reader)
-#include "mrw_writer.inc"
 #ifndef EX_CSTAMP
 #define EX_CSTAMP 0
 #endif
@@ -108,6 +106,8 @@ void kernel_main() {
     }
     cst[0] = get_timestamp_32b();
 #endif
+#if EX_MRW  // a70 s23: the combine's writes on the expert cores (deal k - 1's hops after deal k, as the reader)
+#include "mrw_writer.inc"
     auto combine_deal = [&](uint32_t kd) {
         for (uint32_t h = kd == 0 ? 0 : glast[kd - 1] + 1; h <= glast[kd]; ++h) {
             cw_combine_hop(h);
@@ -267,10 +267,10 @@ void kernel_main() {
     }
     noc_async_atomic_barrier();
 #endif
-#if EX_MRW
 #if EX_CSTAMP
     cst[1 + hop] = get_timestamp_32b();
 #endif
+#if EX_MRW
     if (hop >= MRW_LAG) {
         combine_deal(hop - MRW_LAG);
     }
@@ -280,18 +280,24 @@ void kernel_main() {
     for (uint32_t kd = EX_NPLAN > MRW_LAG ? EX_NPLAN - MRW_LAG : 0; kd < EX_NPLAN; ++kd) {
         combine_deal(kd);
     }
+#endif
 #if EX_CSTAMP
     {  // (the shard offsets' L1 is free now) page `core` of the stamp tensor
+#if EX_MRW
         constexpr auto cst_args = TensorAccessorArgs<cw_buf_args.next_compile_time_args_offset()>();
         const auto cst_acc = TensorAccessor(cst_args, get_common_arg_val<uint32_t>(MRW_CA + 2 + 4 * CW_L), 256);
+#else  // separate expert cores: after the writer's own args (common arg 9)
+        constexpr auto cst_args = TensorAccessorArgs<so_args.next_compile_time_args_offset()>();
+        const auto cst_acc = TensorAccessor(cst_args, get_common_arg_val<uint32_t>(9), 256);
+#endif
+        const uint32_t cst_core = get_absolute_logical_x() * EX_GRID_Y + get_absolute_logical_y();
         volatile tt_l1_ptr uint32_t* o = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(so_l1);
         for (uint32_t i = 0; i < 64; ++i) {
             o[i] = cst[i];
         }
-        noc_async_write(so_l1, cst_acc.get_noc_addr(cw_core), 256);
+        noc_async_write(so_l1, cst_acc.get_noc_addr(cst_core), 256);
         noc_async_write_barrier();
     }
-#endif
 #endif
 #endif
 #if EX_STAMP

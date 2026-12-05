@@ -33,7 +33,11 @@ void kernel_main() {
 #ifndef RC_CBASE
 #define RC_CBASE 0
 #endif
+#ifdef RC_CROWS  // a70 s24 (moe_ring): the combine cores are the grid rows below RC_CROWS, index column by column
+    const uint32_t core_i = get_absolute_logical_x() * RC_CROWS + get_absolute_logical_y();
+#else
     const uint32_t core_i = get_absolute_logical_x() * RC_GRID_Y + get_absolute_logical_y() - RC_CBASE;
+#endif
     // per-item done counters on the senders (persistent L1, same address on each sender core; the sender clears each
     // after use): a core may run items ahead of others, so one running count would not say an item is complete
     const uint32_t done = get_common_arg_val<uint32_t>(3 + 4 * L);
