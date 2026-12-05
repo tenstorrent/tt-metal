@@ -26,6 +26,8 @@ ap.add_argument("--cap", type=int, default=8320)
 ap.add_argument("--reps", type=int, default=3)
 ap.add_argument("--secs", type=float, default=1.0)
 ap.add_argument("--prefix", type=int, default=1)
+ap.add_argument("--fused", type=int, default=0)
+ap.add_argument("--nomask", type=int, default=0)
 a = ap.parse_args()
 torch.set_num_threads(8)
 w, cfg = qd.load_weights(3)
@@ -35,7 +37,9 @@ case = qd.make_case(w, users=U, hist=hist, steps=4, seed=3)
 ws = w.chip_shard(geom, 0)
 shape = QsaShape.from_dims(ws.dims, users=U, ctx=a.cap, pad_to=a.pad)
 dev = open_dev(300)
-chain = QsaChipStock(dev, ws, shape, 0, wdtype=a.wdtype, sdpa_chunk=a.chunk, fid_sdpa=a.fid)
+chain = QsaChipStock(
+    dev, ws, shape, 0, wdtype=a.wdtype, sdpa_chunk=a.chunk, fid_sdpa=a.fid, fused=bool(a.fused), mask_out=not a.nomask
+)
 cos, sin = qd.rope_table_cfg(ws.dims, hist + 16)
 chain.load_history(
     case["keys"][:, :1], case["values"][:, :1], qd.pool_blocks(case["raw"], cos, sin, ws.index_k_norm, ws.eps)
@@ -48,6 +52,7 @@ fo = open(a.out, "a")
 
 def rec(d):
     d["tag"], d["pos"], d["wdtype"], d["chunk"], d["pad"], d["fid"] = a.tag, a.pos, a.wdtype, a.chunk, a.pad, a.fid
+    d["fused"], d["mask"] = a.fused, int(not a.nomask)
     print(json.dumps(d), flush=True)
     fo.write(json.dumps(d) + "\n")
     fo.flush()

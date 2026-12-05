@@ -26,6 +26,8 @@ ap.add_argument("--seed", type=int, default=1)
 ap.add_argument("--cap", type=int, default=8320)
 ap.add_argument("--chunk", type=int, default=32)
 ap.add_argument("--full", type=int, default=1)
+ap.add_argument("--fused", type=int, default=0)
+ap.add_argument("--nomask", type=int, default=0)
 a = ap.parse_args()
 torch.set_num_threads(8)
 w, cfg = qd.load_weights(3)
@@ -45,7 +47,9 @@ for h in [int(x) for x in a.heads.split(",")]:
     orc = qd.Oracle(ws, qd.shard_case(case, w, slice(0, U), h), U, a.hist, a.steps)
     cos, sin = orc.cos, orc.sin
     t0 = time.time()
-    chain = QsaChipStock(dev, ws, shape, row0, wdtype=a.wdtype, sdpa_chunk=a.chunk)
+    chain = QsaChipStock(
+        dev, ws, shape, row0, wdtype=a.wdtype, sdpa_chunk=a.chunk, fused=bool(a.fused), mask_out=not a.nomask
+    )
     chain.tap = ("sparse", "flat")
     blocks = qd.pool_blocks(case["raw"], cos, sin, ws.index_k_norm, ws.eps)
     chain.load_history(case["keys"][:, h : h + 1], case["values"][:, h : h + 1], blocks)

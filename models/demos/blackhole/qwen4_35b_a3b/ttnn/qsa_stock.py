@@ -186,6 +186,14 @@ class StepInputs:
             fill[r, done_tok:valid] = torch.arange(length - tail_start) + tail_start + lane * s.ctx
         rowmask = torch.zeros(TILE)
         rowmask[r0 : r0 + u] = 1
+        # main's main_tail kernels (fused path): lane r = tile row r. kv_block_start[r] = absolute cache row of lane r's 32-row slab (main_tail is
+        # called with lane_rows=0, so the kernel's lane*lane_rows term vanishes and this vector carries the whole address); the dead lanes (rows
+        # outside row0..row0+U-1) write their garbage slab into the last 32 rows of user 0's region, which no index ever reaches (ctx >= pos + 33).
+        starts = torch.full((TILE,), s.ctx - TILE, dtype=torch.int64)
+        for lane in range(u):
+            starts[r0 + lane] = lane * s.ctx + (pos & ~31)
+        hit_lanes = torch.zeros(1, TILE, TILE, 1)
+        hit_lanes[0, :, pos % TILE, 0] = 1
         return {
             "cos": (cos.expand(1, 1, TILE, -1).contiguous(), bf, ttnn.TILE_LAYOUT),
             "sin": (sin.expand(1, 1, TILE, -1).contiguous(), bf, ttnn.TILE_LAYOUT),
@@ -201,6 +209,8 @@ class StepInputs:
             "keep_bits": (_u32(keep.reshape(1, 1, TILE, -1)), u32, ttnn.ROW_MAJOR_LAYOUT),
             "fill": (_u32(fill.reshape(1, 1, TILE, -1)), u32, ttnn.ROW_MAJOR_LAYOUT),
             "row_mask": (col(rowmask), bf, ttnn.TILE_LAYOUT),
+            "mt_start": (_u32(starts.reshape(1, 1, 1, TILE)), u32, ttnn.ROW_MAJOR_LAYOUT),
+            "mt_hit": (hit_lanes.bfloat16(), bf, ttnn.TILE_LAYOUT),
         }
 
 
@@ -222,8 +232,25 @@ class QsaChipStock:
         sdpa_topk=None,
         fid_sdpa="HiFi4",
         idx_gather="embedding",
+        fused=False,
+        mask_out=True,
+        idx_chunks=(64, 4),
     ):
         self.dev, self.s, self.row0, self.chunk, self.idx_gather = dev, s, row0, sdpa_chunk, idx_gather
+        # indexer program config (k_chunk, head_group_size): (64, 4) = 40.0 us vs 49-52 us for the default (bench_index sweep); None = default
+        self.idx_kw = (
+            {}
+            if idx_chunks is None
+            else dict(
+                program_config=ttnn.IndexerScoreProgramConfig(
+                    q_chunk_size=TILE, k_chunk_size=idx_chunks[0], head_group_size=idx_chunks[1]
+                )
+            )
+        )
+        self.fused, self.mask_out = (
+            fused,
+            mask_out,
+        )  # fused: main's qsa_block programs (selection_row, main_tail, post_attention) for the glue
         d = w.dims
         assert (d.query_heads, d.kv_heads) == (s.q_heads, s.kv_heads)
         self.topk_w = s.sel_width
@@ -289,6 +316,9 @@ class QsaChipStock:
         # row r (live: lane r-row0) reads segment lane of the wide score row r; dead rows read segment 0
         diag = _u32(torch.tensor([r * s.users + (r - row0 if row0 <= r < row0 + s.users else 0) for r in range(TILE)]))
         self.diag_idx = ttnn.from_torch(diag.reshape(1, TILE), dtype=u32, layout=rm, device=dev, memory_config=DRAM)
+        self.sentinel_pad1 = ttnn.from_torch(  # selection_row's [1,1,1,32] sentinel columns
+            _u32(torch.full((1, 1, 1, 2080 - s.budget), SENT)), dtype=u32, layout=rm, device=dev, memory_config=DRAM
+        )
         self.slot_zero = ttnn.from_torch(
             _u32(torch.zeros(1, 1, 1, 1)), dtype=u32, layout=rm, device=dev, memory_config=DRAM
         )
@@ -314,7 +344,9 @@ class QsaChipStock:
         self.idx = ttnn.from_torch(torch.zeros(s.users, 1, s.block_rows, s.idx_dim).bfloat16(), **tile_bf)
         self.idx_flat = ttnn.experimental.view(self.idx, (1, 1, s.users * s.block_rows, s.idx_dim))
         self.ring = ttnn.from_torch(torch.zeros(1, s.users, TILE, s.idx_dim).bfloat16(), **tile_bf)
-        self.staging = ttnn.from_torch(torch.zeros(1, s.users, TILE, 2 * s.head_dim).bfloat16(), **tile_bf)
+        self.staging = ttnn.from_torch(
+            torch.zeros(1, TILE if fused else s.users, TILE, 2 * s.head_dim).bfloat16(), **tile_bf
+        )  # fused: one staging tile set per tile row (lane)
 
     # ------------------------------------------------------------------ host <-> device
     def set_inputs(self, host: dict):
@@ -430,6 +462,7 @@ class QsaChipStock:
                 chunk_start_idx=s.users * s.block_rows - TILE,
                 compute_kernel_config=self.ckc_idx,
                 seq_shard_axes=[0],
+                **self.idx_kw,
             )
             self._free("iqr")
 
@@ -537,6 +570,81 @@ class QsaChipStock:
             T["out"] = ttnn.multiply(p, I["row_mask"], memory_config=DRAM)
             ttnn.deallocate(p)
             self._free("flat")
+
+        if self.fused:
+            from types import SimpleNamespace
+
+            from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import qsa_q4  # also re-points qsa_block to 8 heads
+
+            f_qg, f_k, f_v = (
+                o_qg // TILE,
+                o_k // TILE,
+                o_v // TILE,
+            )  # first tile of each window of the merged projection
+
+            def f_split():  # only the two index windows are sliced; qg / k / v are read in place by main_tail / post_attention
+                y = T["y"]
+                T["iq"], T["ik"] = sl(y, o_iq, o_ik), sl(y, o_ik, o_qg)
+
+            def f_select_row():
+                T["sparse"] = qsa_q4.selection_row(
+                    T["ids"],
+                    self.sentinel_pad1,
+                    self.block_offsets,
+                    I["keep_bits"],
+                    I["fill"],
+                    live=(self.row0, self.row0 + s.users),
+                )
+                self._free("ids")
+
+            def f_main_tail():
+                pos = SimpleNamespace(kv_block_start=I["mt_start"], kv_row_hit=I["mt_hit"])
+                T["sq"] = qsa_q4.main_tail(
+                    T["y"],
+                    T["y"],
+                    T["y"],
+                    pos,
+                    self.g_q,
+                    self.g_k,
+                    I["cos"],
+                    I["sin"],
+                    self.staging,
+                    self.kv_flat,
+                    lane_rows=0,
+                    eps=self.eps,
+                    qg_first=f_qg,
+                    k_first=f_k,
+                    v_first=f_v,
+                )
+
+            def f_post():
+                T["flat"] = qsa_q4.post_attention(T["att"], T["y"], qg_first=f_qg)
+                self._free("att", "y")
+
+            def f_out_proj():
+                p = self.out(T["flat"])
+                if self.mask_out:
+                    T["out"] = ttnn.multiply(p, I["row_mask"], memory_config=DRAM)
+                    ttnn.deallocate(p)
+                else:
+                    T["out"] = p
+                self._free("flat")
+
+            return [
+                ("proj", proj),
+                ("split", f_split),
+                ("index_q", index_q),
+                ("ring_update", ring_update),
+                ("pool_write", pool_write),
+                ("score", score),
+                ("gather_diag", gather_diag),
+                ("mask_topk", mask_topk),
+                ("select_row", f_select_row),
+                ("main_tail", f_main_tail),
+                ("sdpa", sdpa),
+                ("post", f_post),
+                ("out_proj", f_out_proj),
+            ]
 
         return [
             ("proj", proj),

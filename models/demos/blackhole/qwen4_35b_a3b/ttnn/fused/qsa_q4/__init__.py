@@ -1,0 +1,123 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
+# SPDX-License-Identifier: Apache-2.0
+"""Qwen4 (8 live query heads per chip) parametrization of main's ``qsa_block`` programs (B2-QSA).
+
+``qsa_block/`` is a verbatim copy of main's (4ce3c493b43); this package only re-points its module constants and the one
+kernel that holds the head count:
+
+* ``LOCAL_HEADS`` 6 -> 8 (``QG_WIDTH`` 4096, ``OUT_WIDTH`` 2048): the python cores / windows of ``main_tail`` and ``post_attention``.
+* ``main_tail_writer_norm.cpp`` (``local_heads`` = 8: the zero rows of the 24 absent sparse-query heads) and its
+  ``main_tail_cbs.h`` are the copies in ``qsa_q4/kernels``; the other eight ``main_tail`` kernels never read the head count.
+
+Import this module before calling ``qsa_block.main_tail`` / ``post_attention`` (the functions read the globals at call time).
+"""
+from .. import program as fp
+from .. import qsa_block as qb
+
+LOCAL_HEADS = 8
+qb.LOCAL_HEADS = LOCAL_HEADS
+qb.QG_WIDTH = 2 * LOCAL_HEADS * qb.HEAD_DIM
+qb.OUT_WIDTH = LOCAL_HEADS * qb.HEAD_DIM
+qb.MAIN_TAIL["writer_norm"] = fp.kernel_source("qsa_q4", "main_tail_writer_norm.cpp")
+
+main_tail = qb.main_tail
+SELECTION_ROW = fp.kernel_source("qsa_q4", "selection_row.cpp")
+SELECTION_GROUPS = (
+    8  # row groups: 8 slices x 8 groups = 64 cores x 2 RISCs (reader + writer kernel, half of the slice each)
+)
+
+
+def selection_row(block_ids, sentinel_pad, block_offsets, row_keep_bits, row_fill, *, live=None):
+    """``qsa_block.selection_row`` with ``live = (lo, hi)``: rows outside are dead lanes (keep == 0) and are copied from ``row_fill``; the live rows use
+    the unrolled loop, and the rows are spread over up to 16 core groups (one live row per core) instead of 8."""
+
+    ttnn = qb.ttnn
+    shape = tuple(block_ids.shape)
+    rows = shape[2]
+    if (
+        len(shape) != 4
+        or shape[:2] != (1, 1)
+        or shape[3] != qb.BLOCK_IDS
+        or block_ids.dtype != ttnn.uint32
+        or block_ids.layout != ttnn.ROW_MAJOR_LAYOUT
+    ):
+        raise ValueError(f"block ids must be uint32 ROW_MAJOR [1, 1, rows, {qb.BLOCK_IDS}], got {shape}")
+    if (
+        tuple(sentinel_pad.shape) != (1, 1, 1, qb.SELECTION_WIDTH - qb.EXPANDED_WIDTH)
+        or sentinel_pad.dtype != ttnn.uint32
+    ):
+        raise ValueError("sentinel_pad must be uint32 [1, 1, 1, 32]")
+    qb._rows_at_least(block_offsets, 1, qb.EXPANDED_WIDTH, "block_offsets")
+    offset_rows = tuple(block_offsets.shape)[2]
+    if offset_rows != 1 and offset_rows < rows:
+        raise ValueError(f"block_offsets must hold one row or >= {rows} rows, got {offset_rows}")
+    qb._rows_at_least(row_keep_bits, rows, qb.SELECTION_WIDTH, "row_keep_bits")
+    qb._rows_at_least(row_fill, rows, qb.SELECTION_WIDTH, "row_fill")
+    lo, hi = (0, rows) if live is None else live
+    mesh = block_ids.device()
+    out = fp.allocate((1, 1, rows, qb.SELECTION_WIDTH), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, mesh)
+    groups = min(rows, SELECTION_GROUPS)
+    nx = mesh.compute_with_storage_grid_size().x
+    cores_of = [ttnn.CoreCoord(n % nx, n // nx) for n in range(qb.SELECTION_SLICES * groups)]
+    core_set = qb._core_rows(cores_of)
+    tensors = (block_ids, block_offsets, sentinel_pad, row_keep_bits, row_fill, out)
+    compile_args = [a for t in tensors for a in fp.accessor_args(t)]
+    addresses = [t.buffer_address() for t in tensors]
+    kernels = [
+        make(
+            SELECTION_ROW,
+            core_set,
+            compile_args,
+            [
+                (cores_of[g * qb.SELECTION_SLICES + i], [*addresses, rows, i, offset_rows, g, groups, lo, hi, half])
+                for g in range(groups)
+                for i in range(qb.SELECTION_SLICES)
+            ],
+        )
+        for make, half in ((fp.reader_kernel, 0), (fp.writer_kernel, 1))
+    ]
+    cbs = [fp.cb_descriptor(0, ttnn.uint32, 8192, 1, core_set)]
+    return fp.run_program([*tensors[:-1], out], fp.program_descriptor(kernels, cbs=cbs))
+
+
+POST_ATTENTION_READER = fp.kernel_source("qsa_q4", "post_attention_reader.cpp")
+POST_ATTENTION_COMPUTE = fp.kernel_source("qsa_q4", "post_attention_compute.cpp")
+
+
+def post_attention(attention, qg_ws, *, memory_config=None, qg_first: int = 0):
+    """``qsa_block.post_attention`` with the batched-read / compute-tilize kernels (qsa_q4/kernels): sigmoid(gate) x attention for the 8 local heads ->
+    [1, 1, rows, 2048] bf16 TILE. Same arguments, same bits; only the placement of the attention rows into tiles moved from the reader RISC to the
+    tilizer (the 32-lane form is read-latency / scalar-copy bound in main's kernel)."""
+
+    rows = fp.rows_of(qg_ws)
+    qb._window(qg_ws, qg_first, qb.QG_WIDTH, "qg")
+    if (
+        tuple(attention.shape) != (1, qb.SPARSE_HEADS, rows, qb.HEAD_DIM)
+        or attention.dtype != qb.BF16
+        or attention.layout != qb.ttnn.ROW_MAJOR_LAYOUT
+    ):
+        raise ValueError(f"attention must be ROW_MAJOR bf16 [1, 32, {rows}, 256], got {tuple(attention.shape)}")
+    mesh = qg_ws.device()
+    ttnn = qb.ttnn
+    out = fp.allocate(
+        (1, 1, rows, qb.OUT_WIDTH), qb.BF16, ttnn.TILE_LAYOUT, mesh, memory_config or ttnn.DRAM_MEMORY_CONFIG
+    )
+    cores = qb._rect(0, 0, LOCAL_HEADS - 1, 0)
+    head_cores = [ttnn.CoreCoord(h, 0) for h in range(LOCAL_HEADS)]
+    cbs = [fp.cb_descriptor(cb, qb.BF16, qb.TILE_BF16, qb.HEAD_TILES, cores) for cb in (0, 1, 2, 3, 16)]
+    reader = fp.reader_kernel(
+        POST_ATTENTION_READER,
+        cores,
+        [*fp.accessor_args(attention), *fp.accessor_args(qg_ws)],
+        [
+            (c, [attention.buffer_address(), qg_ws.buffer_address(), rows, h, qg_first])
+            for h, c in enumerate(head_cores)
+        ],
+    )
+    compute = fp.compute_kernel(POST_ATTENTION_COMPUTE, cores, [], [(c, []) for c in head_cores], fp32_dest=True)
+    writer = qb._writer(
+        cores,
+        [(out, 16)],
+        [(c, [(qb.HEAD_TILES, h * qb.HEAD_TILES, 1, qb.HEAD_TILES)]) for h, c in enumerate(head_cores)],
+    )
+    return fp.run_program([attention, qg_ws, out], fp.program_descriptor([reader, compute, writer], cbs=cbs))
