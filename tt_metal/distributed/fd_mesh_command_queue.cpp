@@ -450,7 +450,9 @@ void FDMeshCommandQueue::enqueue_mesh_workload(MeshWorkload& mesh_workload, bool
         auto& trace_node = trace_nodes_.back();
         bool use_prefetcher_cache =
             mesh_workload.impl().get_finalized_metadata().max_program_kernels_sizeB <= this->prefetcher_cache_sizeB_;
+        DeviceAddr static_l1_region_end = 0;
         for (auto& [device_range, program] : mesh_workload.get_programs()) {
+            static_l1_region_end = std::max(static_l1_region_end, program.impl().lockstep_static_l1_region_end());
             trace_node.trace_nodes.push_back(std::pair<MeshCoordinateRange, TraceNode>(
                 device_range,
                 program_dispatch::create_trace_node(program.impl(), mesh_device_, num_workers, use_prefetcher_cache)));
@@ -463,6 +465,11 @@ void FDMeshCommandQueue::enqueue_mesh_workload(MeshWorkload& mesh_workload, bool
         }
         trace_node.multicast_go_signals = mcast_go_signals;
         trace_node.sub_device_id = sub_device_id;
+        // Replay rewrites these circular buffers without the L1 check this enqueue ran; replay checks against this.
+        if (static_l1_region_end != 0) {
+            auto& l1_limit = trace_ctx_->static_l1_replay_limit[sub_device_id];
+            l1_limit = std::max(l1_limit, static_l1_region_end);
+        }
         return;
     }
 

@@ -43,6 +43,15 @@ void py_module(nb::module_& mod) {
     mod.def("trace_allocation_tracking_enabled", []() { return tt::tt_metal::trace_allocation_tracking_enabled(); });
     mod.def(
         "trace_allocation_diagnostics_enabled", []() { return tt::tt_metal::trace_allocation_diagnostics_enabled(); });
+    // "off", "all" or "overlap", as TT_METAL_TRACE_ALLOC_TRACKING selects.
+    mod.def("trace_allocation_tracking_mode", []() -> std::string {
+        switch (tt::tt_metal::trace_allocation_tracking_mode()) {
+            case tt::tt_metal::TraceAllocationTrackingMode::Disabled: return "off";
+            case tt::tt_metal::TraceAllocationTrackingMode::All: return "all";
+            case tt::tt_metal::TraceAllocationTrackingMode::Overlap: return "overlap";
+        }
+        return "off";
+    });
 
     mod.def(
         "begin_trace_capture",
