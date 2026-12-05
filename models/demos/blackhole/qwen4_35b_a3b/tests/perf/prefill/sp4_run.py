@@ -47,7 +47,19 @@ ROOT = "/home/ttuser/ssinghal/qwen4_weights_dev/full_chain_1"
 LANE_USERS = 32
 
 
-def prompt_tokens(n: int, seed: int) -> np.ndarray:
+def prompt_tokens(n: int, seed: int, text: bool = False) -> np.ndarray:
+    """``text``: the first n tokens of the committed English doc paragraphs (tests/perf/accuracy/prompts_docs.json, rotated by ``seed`` paragraphs) -
+    real routing / logits instead of the near-ties of random token ids."""
+    if text:
+        from tokenizers import Tokenizer
+
+        from models.demos.blackhole.qwen4_35b_a3b.ttnn.hcdense_consts import SNAPSHOT
+
+        paras = json.loads((Path(__file__).parents[1] / "accuracy" / "prompts_docs.json").read_text())
+        paras = paras[seed % len(paras) :] + paras[: seed % len(paras)]
+        ids = Tokenizer.from_file(str(next(Path(SNAPSHOT).rglob("tokenizer.json")))).encode(" ".join(paras)).ids
+        assert len(ids) >= n, (len(ids), n)
+        return np.asarray(ids[:n], dtype=np.int64)
     g = torch.Generator().manual_seed(seed)
     return torch.randint(1000, CFG.vocab_size, (n,), generator=g).numpy().astype(np.int64)
 
@@ -91,6 +103,17 @@ def main():
     ap.add_argument("--root", default=ROOT)
     ap.add_argument("--cache", default=str(OUT / "oracle"))
     ap.add_argument("--no-oracle", action="store_true", help="SP4 only (no comparison): timing / smoke")
+    ap.add_argument("--text", action="store_true", help="real-text prompt (doc paragraphs) instead of random token ids")
+    ap.add_argument(
+        "--qsa-mask",
+        default=None,
+        help="QWEN4_PF_QSA_MASK: 0 | auto (mask the non-owner QSA pair when the mesh has both) | 1 | per-device own flags '1,0'",
+    )
+    ap.add_argument(
+        "--isolation",
+        action="store_true",
+        help="pool isolation (needs --qsa-mask f0,f1,..): SP4 prefill unmasked vs masked; owner devices bit-equal, the others all zero (no oracle)",
+    )
     ap.add_argument("--traced-oracle", action="store_true", help="oracle decode with traces (fast for long prompts)")
     ap.add_argument("--l1-small", type=int, default=4096)
     ap.add_argument("--trace-mb", type=int, default=256)
@@ -111,6 +134,8 @@ def main():
         with open(jl, "a") as f:
             f.write(line + "\n")
 
+    if a.qsa_mask is not None:
+        os.environ[sp4_dev.QSA_MASK_ENV] = a.qsa_mask
     chips = [int(c) for c in a.chips.split(",")]
     k = len(chips)
     layer_ids = list(range(CFG.num_hidden_layers)) if a.layer_ids == "all" else [int(x) for x in a.layer_ids.split(",")]
@@ -152,7 +177,7 @@ def main():
         driver = drv.PrefillDriver(
             backend, drv.SlotTable(LANE_USERS, 8192, 2), layer_types=ltypes, chunk=a.chunk, ple=ple, eos_token_id=eos
         )
-        prompt = prompt_tokens(a.n, a.seed)
+        prompt = prompt_tokens(a.n, a.seed, a.text)
         lane = a.lane
         p3 = lambda: (
             int(model.layers[0].mix.state.shape[0]) == 8 if model.layers[0].kind == "gdn" else True
@@ -161,8 +186,34 @@ def main():
         def snap():
             return ct.snapshot(model, lane, a.n, io.read, devices=k, qusers=16, p3=p3())
 
+        if a.isolation:
+            assert a.qsa_mask and "," in a.qsa_mask, "--isolation needs --qsa-mask f0,f1,.."
+            flags = sp4_dev.qsa_own_flags(a.qsa_mask, chips, lane // 16)
+            pools = {}
+            for mode in ("0", a.qsa_mask):
+                os.environ[sp4_dev.QSA_MASK_ENV] = mode
+                model.reset_state()
+                io.sync()
+                res = driver.prefill_forward(prompt.tolist(), "r0", user=lane)
+                io.sync()
+                pools[mode] = {kk: v for kk, v in snap().items() if kk.startswith("qsa_")}
+                if mode != "0":
+                    na = ct.nonowner_max_abs(model, lane, io.read, k, owners=lambda d: flags[d] > 0.5)
+                driver.release("r0")
+            same, zero = {}, {}
+            for kk, v in pools[a.qsa_mask].items():
+                d = int(kk.split("@")[1])
+                if flags[d] > 0.5:
+                    same[kk] = bool(torch.equal(v, pools["0"][kk]))
+                else:
+                    zero[kk] = float(v.abs().max())
+            ok = all(same.values()) and all(x == 0.0 for x in na.values())
+            rec(ev="isolation", ok=ok, owner_bit_equal=same, nonowner_snap_absmax=zero, nonowner_slot_absmax=na,
+                finite=bool(all(torch.isfinite(v).all() for v in pools[a.qsa_mask].values())))  # fmt: skip
+            return
         # ------------------------------------------------------------------------------------------------ oracle
         key = f"{a.chips.replace(',', '')}_L{'-'.join(map(str, layer_ids)) if len(layer_ids) < 8 else 'all'}_n{a.n}_s{a.seed}_lane{lane}"
+        key += "_text" if a.text else ""
         cpath = Path(a.cache) / f"{key}.pt"
         oracle = None
         if not a.no_oracle:
@@ -226,6 +277,15 @@ def main():
         if a.profile:
             rec(ev="profile", ms={kk: round(v * 1e3, 2) for kk, v in sorted(ops.profile.items())})
         sn = snap()
+        fl = sp4_dev.qsa_own_flags(os.environ.get(sp4_dev.QSA_MASK_ENV, "auto"), chips, lane // 16)
+        if fl is not None:  # masked pool writes: the chips that do not own the lane's pool must not have been touched
+            na = ct.nonowner_max_abs(model, lane, io.read, k, owners=lambda d: fl[d] > 0.5)
+            rec(
+                ev="nonowner_untouched",
+                ok=all(v == 0.0 for v in na.values()),
+                absmax=max(na.values(), default=0.0),
+                n=len(na),
+            )
         if oracle is not None:
             rep = ct.compare(sn, oracle["snap"])
             summ = ct.summary(rep)

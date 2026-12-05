@@ -329,3 +329,39 @@ def test_contract_expected_keys_cover_the_checklist():
     assert all(f"qsa_kv_rows[{i}]@2" in keys2 for i in qsa)
     gdn = [i for i, t in enumerate(cfg.layer_types) if t == LINEAR]
     assert sum(k.startswith("gdn_state[") for k in keys) == 4 * len(gdn)
+
+
+def test_nonowner_max_abs_reads_only_the_other_pairs_slot():
+    from types import SimpleNamespace as NS
+
+    users, ctx = 16, 8
+    pool = {
+        d: {n: torch.zeros(users, ctx) for n in ("kv", "idx", "ring")} for d in range(4)
+    }  # per device, per tensor: [users, rows]
+    chain = NS(kv="kv", idx="idx", ring="ring")
+    model = NS(layer_ids=[0, 3], layers=[NS(kind="gdn"), NS(kind="qsa", mix=NS(chain=chain))])
+    read = lambda name, d: pool[d][name]  # noqa: E731
+    assert ct.nonowner_max_abs(model, 5, read) == {
+        f"{n}[3]@{d}": 0.0 for n in ("kv", "idx", "ring") for d in (2, 3)
+    }  # lane 5: pair 0 owns
+    pool[2]["kv"][5, 1] = 2.0  # the other pair's slot 5 was clobbered
+    pool[0]["kv"][5, 1] = 9.0  # the owner's value is irrelevant
+    pool[3]["idx"][4, 0] = 7.0  # a different slot of a non-owner: not this lane's business
+    got = ct.nonowner_max_abs(model, 5, read)
+    assert got["kv[3]@2"] == 2.0 and got["idx[3]@3"] == 0.0 and not any("@0" in k or "@1" in k for k in got)
+    assert set(ct.nonowner_max_abs(model, 5, read, owners=lambda d: d == 2)) == {
+        f"{n}[3]@{d}" for n in ("kv", "idx", "ring") for d in (0, 1, 3)
+    }
+
+
+def test_qsa_own_flags():
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn.prefill.sp4_dev import qsa_own_flags
+
+    assert qsa_own_flags("0", (0, 1, 2, 3), 1) is None
+    assert qsa_own_flags("auto", (0, 1, 2, 3), 1) == [0.0, 0.0, 1.0, 1.0]
+    assert qsa_own_flags("auto", (0, 1, 2, 3), 0) == [1.0, 1.0, 0.0, 0.0]
+    assert qsa_own_flags("auto", (0, 1), 0) is None  # one pair: every chip owns
+    assert qsa_own_flags("1", (0, 1), 0) == [1.0, 1.0]
+    assert qsa_own_flags("1,0", (0, 1), 0) == [1.0, 0.0]
+    with pytest.raises(AssertionError):  # allow-pytest.raises: --noconftest
+        qsa_own_flags("1,0,1", (0, 1), 0)

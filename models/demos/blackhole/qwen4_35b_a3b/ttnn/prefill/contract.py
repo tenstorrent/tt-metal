@@ -131,6 +131,26 @@ def snapshot(model, lane: int, n: int, read: Callable, devices: int = 4, qusers:
     return snap
 
 
+def nonowner_max_abs(
+    model, lane: int, read: Callable, devices: int = 4, qusers: int = 16, owners: Callable | None = None
+) -> dict:
+    """Largest |value| in the QSA pool slot (kv / idx / ring) of ``lane % qusers`` on every device that must NOT hold the lane's pool (``owners(d)`` False;
+    default: the chips of the other pair).  After ``reset_state`` + a masked SP4 prefill all of them are exactly 0."""
+    owners = owners or (lambda d: d // 2 == lane // qusers)
+    qslot, out = lane % qusers, {}
+    for li, layer in zip(model.layer_ids, model.layers):
+        if layer.kind == "gdn":
+            continue
+        ch = layer.mix.chain
+        for d in range(devices):
+            if owners(d):
+                continue
+            for name, t in (("kv", ch.kv), ("idx", ch.idx), ("ring", ch.ring)):
+                x = read(t, d).float().reshape(qusers, -1)[qslot]
+                out[f"{name}[{li}]@{d}"] = float(x.abs().max())
+    return out
+
+
 # ---------------------------------------------------------------------------------------------------------------- comparison
 def _item(key: str) -> str:
     return key.split("[")[0].split("@")[0]

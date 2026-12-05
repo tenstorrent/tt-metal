@@ -78,12 +78,12 @@ class MeshIO:
     def rep(self, t: torch.Tensor, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, mc=DRAM):
         return ttnn.from_torch(t.contiguous(), dtype=dtype, layout=layout, device=self.mesh, memory_config=mc)
 
-    def scalar_row(self, values: Sequence[float], key=None):
-        """[1,1,1,2048] bf16 TILE per device filled with ``values[d]`` (a per-device 0/1 select multiplier, row-broadcast over the tokens)."""
-        key = key if key is not None else tuple(values)
+    def scalar_row(self, values: Sequence[float], key=None, width: int = HID):
+        """[1,1,1,width] bf16 TILE per device filled with ``values[d]`` (a per-device 0/1 select multiplier, row-broadcast over the tokens)."""
+        key = (key if key is not None else tuple(values), width)
         if key not in self._const:
             self._const[key] = self.shards(
-                [torch.full((1, 1, 1, HID), float(v)) for v in values], ttnn.bfloat16, ttnn.TILE_LAYOUT
+                [torch.full((1, 1, 1, width), float(v)) for v in values], ttnn.bfloat16, ttnn.TILE_LAYOUT
             )
         return self._const[key]
 
@@ -216,6 +216,24 @@ def experts_view(se, tokens: int = CALL, shared: dict | None = None):
 
 
 # ---------------------------------------------------------------------------------------------------------------- per-layer prefill view
+QSA_MASK_ENV = "QWEN4_PF_QSA_MASK"
+
+
+def qsa_own_flags(mode: str, chips: Sequence[int], pair: int):
+    """Per-device 0/1 'this device holds the lane's QSA pool' flags, or None (every device writes).  ``mode``: '0' off | 'auto' (default: on iff the mesh
+    spans both QSA pairs) | '1' on | 'f0,f1,..' explicit flags, one per device (isolation test on a single pair)."""
+    if mode == "0":
+        return None
+    if "," in mode:
+        flags = [float(x) for x in mode.split(",")]
+        assert len(flags) == len(chips), (mode, chips)
+        return flags
+    if mode == "auto" and len({c // 2 for c in chips}) < 2:
+        return None
+    assert mode in ("auto", "1"), mode
+    return [1.0 if c // 2 == pair else 0.0 for c in chips]
+
+
 class LayerPF:
     """``sp4.LayerOps`` of one decoder layer on the mesh (every method is SPMD: the weights differ per device, the program does not)."""
 
@@ -261,7 +279,6 @@ class LayerPF:
             ck = b.shared.setdefault("pf_checkpoint", Qwen4Checkpoint(SNAPSHOT))
             _, expert_w = load_layer_weights(ck, spec.index, chip)
             self.moe = PrefillMoe(mesh, cfg, bw, expert_w, chip, PrefillMoeOpts(mode="unified"))
-        self._owner: dict = {}
 
     # ---- LayerOps
     def new_carry(self):
@@ -270,10 +287,13 @@ class LayerPF:
     def hc_read(self, which, R):
         return self.hcp[which].read(R)
 
-    def _owner_row(self, pair: int):
-        """[1,1,1,2048] per device: 1 where the device's chip is in the QSA pair that owns the lane's pool, else 0 (non-owner partials must not reach the RS)."""
-        io = self.io_getter()
-        return io.scalar_row([1.0 if c // 2 == pair else 0.0 for c in self.chips], ("owner", pair, self.chips))
+    def _flag_rows(self, flags: Sequence[float], width: int):
+        """(own, keep) [1,1,1,width] per-device rows of the 0/1 owner flags (keep = 1 - own)."""
+        io, key = self.io_getter(), tuple(flags)
+        return (
+            io.scalar_row(flags, ("own", key), width),
+            io.scalar_row([1.0 - f for f in flags], ("keep", key), width),
+        )
 
     def mixer(self, x_full, ctx, carry):
         n_pad = int(x_full.shape[2])
@@ -287,13 +307,29 @@ class LayerPF:
             x = ttnn.pad(x_full, [(0, 0), (0, 0), (0, tp - n_pad), (0, 0)], 0.0, memory_config=DRAM)
         elif tp < n_pad:
             x = ttnn.slice(x_full, (0, 0, 0, 0), (1, 1, tp, HID), memory_config=DRAM)
-        out = qp.forward(x, ctx.binding.qslot, ctx.pos0, t)  # [1,1,tp,2048], the chip's head half
+        pair = ctx.binding.dp_pair
+        wm = qsa_own_flags(os.environ.get(QSA_MASK_ENV, "auto"), self.chips, pair)
+        rs = (
+            wm
+            if wm is not None
+            else qsa_own_flags("1", self.chips, pair)
+            if len({c // 2 for c in self.chips}) > 1
+            else None
+        )
+        if (
+            wm is not None
+        ):  # the pool of the lane lives on ONE pair: the other pair's chips must leave slot lane % 16 of their pool alone
+            qp.write_mask = {w: self._flag_rows(wm, w) for w in (2 * qp.s.head_dim, qp.s.idx_dim)}
+        try:
+            out = qp.forward(x, ctx.binding.qslot, ctx.pos0, t)  # [1,1,tp,2048], the chip's head half
+        finally:
+            qp.write_mask = None
         if tp > n_pad:
             out = ttnn.slice(out, (0, 0, 0, 0), (1, 1, n_pad, HID), memory_config=DRAM)
         elif tp < n_pad:
             out = ttnn.pad(out, [(0, 0), (0, 0), (0, n_pad - tp), (0, 0)], 0.0, memory_config=DRAM)
-        if len({c // 2 for c in self.chips}) > 1:  # chips of both pairs: the other pair holds no pool of this lane
-            out = ttnn.multiply(out, self._owner_row(ctx.binding.dp_pair), memory_config=DRAM)
+        if rs is not None:  # non-owner partials must not reach the reduce-scatter
+            out = ttnn.multiply(out, self._flag_rows(rs, HID)[0], memory_config=DRAM)
         return out
 
     def shared(self, block):
