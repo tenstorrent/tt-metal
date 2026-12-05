@@ -99,17 +99,27 @@ __attribute__((always_inline)) inline void down(std::uintptr_t l1_offset, SemSco
     WAYPOINT("NSDW");
     if (scope == SemScope::DM_LOCAL_CACHED) {
 #ifdef ARCH_QUASAR
+        // Lock, not LR/SC. up() never takes the lock: the count can only rise between the check and the decrement.
         auto* word = reinterpret_cast<std::uint32_t*>(l1_offset);
-        std::uint32_t observed = __atomic_load_n(word, __ATOMIC_RELAXED);
-        {
-            SYNC_WAIT("SYNC-SEM-WAIT", l1_offset);
-            do {
-                while (observed < value) {
-                    observed = __atomic_load_n(word, __ATOMIC_RELAXED);
+        auto* lock_word = reinterpret_cast<std::uint32_t*>(l1_offset + MEM_SEM_CACHED_POOL_LOCK);
+        for (;;) {
+            {
+                SYNC_WAIT("SYNC-SEM-WAIT", l1_offset);
+                while (__atomic_load_n(word, __ATOMIC_RELAXED) < value) {
                 }
+            }
+            if (__atomic_exchange_n(lock_word, 1u, __ATOMIC_ACQUIRE) != 0) {
+                continue;
+            }
+            const bool sufficient = __atomic_load_n(word, __ATOMIC_RELAXED) >= value;
+            if (sufficient) {
                 WAYPOINT("NSDD");
-            } while (!__atomic_compare_exchange_n(
-                word, &observed, observed - value, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST));
+                __atomic_fetch_add(word, 0u - value, __ATOMIC_SEQ_CST);
+            }
+            __atomic_store_n(lock_word, 0u, __ATOMIC_RELEASE);
+            if (sufficient) {
+                break;
+            }
         }
         SYNC_SIGNAL("SYNC-SEM-SET", l1_offset);
 #else
