@@ -366,16 +366,19 @@ def _build(layout, io, hl, n, d, r_rows, rf, pr, p_chunks, top_k, pack1, c, cst=
     scr += maxt * 4 + 128
     cc = comb_cores
     # merged: the combine's CBs next to the experts' (other indices, single-buffered x rows / weights: L1)
-    ci = (17, 18, 19, 20, 21, 22) if merged else (CC_XRM, CC_W, CC_META, CC_SCR, CC_X, CC_OUT)
+    # a70 s24: merged, the combine's tilized x in the experts' CB_X (free while the combine runs; mt >= slots)
+    xshare = merged and mt_max >= slots_k
+    ci = (17, 18, 19, 20, CB_X if xshare else 21, 22) if merged else (CC_XRM, CC_W, CC_META, CC_SCR, CC_X, CC_OUT)
     nbuf = MR["cbuf"] if merged else 2
     cbs += [
         cb(ci[0], nbuf * slots_k * dt, ttnn.bfloat16, BF16_TILE, cc),
         cb(ci[1], nbuf * slots_k, ttnn.float32, F32_TILE, cc),
         cb(ci[2], 2, ttnn.uint32, 64, cc),
         cb(ci[3], 1, ttnn.uint32, rounded(scr), cc),
-        cb(ci[4], slots_k * dt, ttnn.bfloat16, BF16_TILE, cc),
         cb(ci[5], 2 * dt, ttnn.bfloat16, BF16_TILE, cc),
     ]
+    if not xshare:
+        cbs.append(cb(ci[4], slots_k * dt, ttnn.bfloat16, BF16_TILE, cc))
     rc_reader_ct = [ci[0], ci[1], ci[2], ci[3], dt, y.shape[0]] + acc(y) + acc(r2_all) + acc(cnt) + acc(ltab)
     rc_reader_ct += acc(info) + acc(buf)
     rc_writer_ct = [ci[5], dt] + acc(buf) + acc(out)
@@ -383,7 +386,8 @@ def _build(layout, io, hl, n, d, r_rows, rf, pr, p_chunks, top_k, pack1, c, cst=
     if merged:  # the experts' kernels with the combine fragments (mrw_*.inc): defines of both (the experts' win)
         ex_keys = {k for k, _ in ex_defines}
         mrw_defines = ex_defines + [kv for kv in rc_defines if kv[0] not in ex_keys and kv[0] != "EX_SLOTS"] + [
-            ("EX_MRW", "1"), ("MRW_SLOTS", str(slots_k)), ("MRW_LAG", str(max(1, MR["lag"])))]  # fmt: skip
+            ("EX_MRW", "1"), ("MRW_SLOTS", str(slots_k)), ("MRW_LAG", str(max(1, MR["lag"])))] + (
+            [("MRW_XPAGES", str(mt_max * dt))] if xshare else [])  # fmt: skip
         mrw_reader_ct = ex_reader_ct + rc_reader_ct
         mrw_writer_ct = ex_writer_ct + [ci[5], dt] + acc(buf) + (acc(cst) if cst is not None else [])
         mrw_compute_ct = ex_compute_ct + rc_compute_ct

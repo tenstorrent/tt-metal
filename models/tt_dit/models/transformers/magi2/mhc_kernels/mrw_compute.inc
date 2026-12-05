@@ -15,7 +15,13 @@ constexpr uint32_t cc_out = get_compile_time_arg_val(MRW_CT + 4);
 constexpr uint32_t CC_DT = get_compile_time_arg_val(MRW_CT + 5);
 constexpr uint32_t CC_OUT_CT = 4;
 constexpr uint32_t CC_KTMAX = MRW_SLOTS;
+// (a70 s24: cb x may be the experts' tilized-x CB, free while the combine runs: then its whole size, MRW_XPAGES, is
+// reserved and popped each tile so the experts' next reserve starts at the CB's base again)
+#ifdef MRW_XPAGES
+constexpr uint32_t CC_X_PAGES = MRW_XPAGES;
+#else
 constexpr uint32_t CC_X_PAGES = CC_KTMAX * CC_DT;
+#endif
 const uint32_t cc_core = get_absolute_logical_x() * RC_GRID_Y + get_absolute_logical_y();
 CircularBuffer cc_cbxrm(cc_xrm), cc_cbw(cc_w), cc_cbm(cc_meta), cc_cbx(cc_x), cc_cbo(cc_out);
 auto cc_combine_hop = [&](uint32_t hop) {
