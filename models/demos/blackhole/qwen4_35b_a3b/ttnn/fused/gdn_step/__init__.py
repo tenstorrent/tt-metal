@@ -54,10 +54,25 @@ A_COLUMN = QKV_WIDTH + VALUE_WIDTH
 B_COLUMN = A_COLUMN + fp.TILE
 PROJECTION_WIDTH = B_COLUMN + fp.TILE
 STATE_TILES = 16
+# The P3 configuration (QWEN4_GDN_PRESET=p3): every lever of the P3 pass, each still overridable by its own variable.  It needs
+# the state allocated head-major and DRAM height-sharded (``state_memory_config``), see RESULT.md "State layout contract".
+if os.environ.get("QWEN4_GDN_PRESET") == "p3":
+    for _key, _value in {
+        "QWEN4_GDN_CONV_BATCH": "1",
+        "QWEN4_GDN_SILU_ROWS": "3",
+        "QWEN4_GDN_TAPS_ROW": "1",
+        "QWEN4_GDN_CONV_AHEAD": "3",
+        "QWEN4_GDN_L2_EARLY": "1",
+        "QWEN4_GDN_DEPTH_OUT": "3",
+        "QWEN4_GDN_STATE_CHUNK": "4096",
+        "QWEN4_GDN_STATE_SPLIT_TILES": "4",
+    }.items():
+        os.environ.setdefault(_key, _value)
 # items of state buffered ahead of the compute (read side) and behind it (write side); env-gated, default as main
 STATE_IN_WRITER = int(os.environ.get("QWEN4_GDN_STATE_IN_WRITER", "1"))  # the writer RISC prefetches every item's state
 DEPTH_IN = int(os.environ.get("QWEN4_GDN_DEPTH_IN", "3" if STATE_IN_WRITER else "1"))
 DEPTH_OUT = int(os.environ.get("QWEN4_GDN_DEPTH_OUT", "2"))
+SPLIT_TILES = int(os.environ.get("QWEN4_GDN_STATE_SPLIT_TILES", "0"))  # last tiles of each item's state, read on NoC 1
 EPS = 1.0e-6
 
 BF16, FP32 = ttnn.bfloat16, ttnn.float32
@@ -91,9 +106,10 @@ CBS = (
     (31, BF16, 4),
 )
 CB_SNEW, CB_OUTS = 24, 25
+CB_STATE_B, CB_SMM_B = 20, 21  # the NoC-1 part of the state (SPLIT_TILES), same layout as CB_STATE / CB_SMM
 CB_STATE, CB_SMM = 7, 28  # one allocation: copy-only view (exact fp32 unpack) and matmul-operand view
 # fp32 CBs consumed only by copy_tile (exact unpack to DST); matmul, reduce and broadcast operands stay Default
-FP32_COPY_CBS = (5, 7, 18, 19, 22)
+FP32_COPY_CBS = (5, 7, 18, 19, 22) + ((CB_STATE_B,) if SPLIT_TILES else ())
 
 
 def constant_tiles(mesh, dt_bias, neg_exp_A):
@@ -129,6 +145,19 @@ def constant_tiles(mesh, dt_bias, neg_exp_A):
     )
 
 
+def state_memory_config(rows, mesh):
+    """The recurrent state as a head-major [HEADS, rows, 128, 128] fp32 tensor height-sharded over the DRAM banks, one head
+    per bank (needs HEADS == the number of banks): each item's 16 tiles (64 KB) are contiguous in one bank, which the
+    writer kernel moves in a few large transactions."""
+
+    banks = mesh.dram_grid_size().x
+    if banks != HEADS:
+        raise ValueError(f"the head-sharded state layout needs {HEADS} DRAM banks, this device has {banks}")
+    grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(banks - 1, 0))})
+    spec = ttnn.ShardSpec(grid, [rows * HEAD_DIM, HEAD_DIM], ttnn.ShardOrientation.ROW_MAJOR)
+    return ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.DRAM, spec)
+
+
 def head_major_work(rows, mesh):
     """One head per core: each head's ``rows`` lanes in ``min(rows, cores // HEADS)`` contiguous groups (13 groups of 2-3
     lanes at 32 lanes on the 110-core grid), cores in linear grid order."""
@@ -136,12 +165,62 @@ def head_major_work(rows, mesh):
     grid = mesh.compute_with_storage_grid_size()
     groups = min(rows, grid.x * grid.y // HEADS)
     base, extra = divmod(rows, groups)
-    work, start = [], 0
-    for head in range(HEADS):
+    work = []
+    rotate = int(os.environ.get("QWEN4_GDN_HEAD_ROTATE", "0"))  # experiment: which core block serves which head
+    for position in range(HEADS):
+        start = ((position + rotate) % HEADS) * rows  # item index of the head's first lane (head-major order)
         for g in range(groups):
             count = base + (1 if g < extra else 0)
             core = len(work)
             work.append(fp.CoreWork(ttnn.CoreCoord(core // grid.y, core % grid.y), start, count))
+            start += count
+    return work
+
+
+def spread_work(rows, mesh, stride=1):
+    """``head_major_work`` with the cores of a head spread over the grid: core c (linear grid order) serves head
+    (c // stride) % HEADS, the head's groups in the order its cores appear."""
+
+    grid = mesh.compute_with_storage_grid_size()
+    groups = min(rows, grid.x * grid.y // HEADS)
+    base, extra = divmod(rows, groups)
+    seen = [0] * HEADS
+    work, start = [], [h * rows for h in range(HEADS)]
+    for c in range(groups * HEADS):
+        head = (c // stride) % HEADS
+        count = base + (1 if seen[head] < extra else 0)
+        seen[head] += 1
+        work.append(fp.CoreWork(ttnn.CoreCoord(c // grid.y, c % grid.y), start[head], count))
+        start[head] += count
+    assert seen == [groups] * HEADS, f"spread placement stride {stride} does not give {groups} cores per head: {seen}"
+    return work
+
+
+def bank_placed_work(rows, mesh):
+    """``head_major_work`` with the cores of head h chosen near DRAM bank h (the head-sharded state layout keeps head h in
+    bank h): the cores closest to the bank's optimal worker core (ttnn's NOC_0 DRAM-bank worker assignment) get the head's
+    lanes, the closest ones the larger groups.  Greedy over (core, head) pairs by distance, ``groups`` cores per head.
+    """
+
+    grid = mesh.compute_with_storage_grid_size()
+    groups = min(rows, grid.x * grid.y // HEADS)
+    anchors = mesh.get_optimal_dram_bank_to_logical_worker_assignment(ttnn.NOC.NOC_0)
+    cores = [(x, y) for x in range(grid.x) for y in range(grid.y)]
+    pairs = sorted(
+        (abs(x - anchors[h].x) * 2 + abs(y - anchors[h].y), x, y, h) for (x, y) in cores for h in range(HEADS)
+    )
+    taken, per_head = set(), {h: [] for h in range(HEADS)}
+    for dist, x, y, h in pairs:
+        if (x, y) not in taken and len(per_head[h]) < groups:
+            taken.add((x, y))
+            per_head[h].append((dist, x, y))
+    base, extra = divmod(rows, groups)
+    work = []
+    for head in range(HEADS):
+        start = head * rows
+        for g, (_, x, y) in enumerate(sorted(per_head[head])):
+            count = base + (1 if g < extra else 0)  # the closest cores take the larger groups
+            work.append(fp.CoreWork(ttnn.CoreCoord(x, y), start, count))
             start += count
     return work
 
@@ -156,16 +235,25 @@ def run(projected, older, newest, taps, constants, norm, recurrent, out):
     rows = fp.rows_of(projected)
     if fp.tile_width_of(projected) != PROJECTION_WIDTH:
         raise ValueError(f"gdn_step projection width must be {PROJECTION_WIDTH}, got {projected.shape[-1]}")
-    if tuple(recurrent.shape) != (rows, HEADS, HEAD_DIM, HEAD_DIM) or recurrent.dtype != FP32:
+    head_major = tuple(recurrent.shape) == (HEADS, rows, HEAD_DIM, HEAD_DIM)
+    if (tuple(recurrent.shape) != (rows, HEADS, HEAD_DIM, HEAD_DIM) and not head_major) or recurrent.dtype != FP32:
         raise ValueError(
-            f"gdn_step state must be [{rows}, {HEADS}, {HEAD_DIM}, {HEAD_DIM}] fp32, got {recurrent.shape} {recurrent.dtype}"
+            f"gdn_step state must be [{rows}, {HEADS}, {HEAD_DIM}, {HEAD_DIM}] (or head-major [{HEADS}, {rows}, ...]) fp32, "
+            f"got {recurrent.shape} {recurrent.dtype}"
         )
     if len(older) != 3 or len(taps) != 4:
         raise ValueError("gdn_step takes three older ring slots and four taps")
     mesh = projected.device()
     # head-major items, one head per core: the conv / l2 norm / k^T of a head are built once per core and shared by its lanes
     items = [(lane, head) for head in range(HEADS) for lane in range(rows)]
-    work = head_major_work(rows, mesh)
+    placement = os.environ.get("QWEN4_GDN_PLACEMENT", "")
+    work = (
+        bank_placed_work(rows, mesh)
+        if placement == "bank"
+        else spread_work(rows, mesh, int(placement[6:] or 1))
+        if placement.startswith("spread")
+        else head_major_work(rows, mesh)
+    )
     cores = fp.core_set(work)
 
     def pairs(w):
@@ -188,21 +276,52 @@ def run(projected, older, newest, taps, constants, norm, recurrent, out):
     # head counts for the reader/writer (value heads, q/k heads); the compute body is per item and needs neither
     defines = [("INP_FLOAT32", "1")]
     head_defines = [("GDN_VALUE_HEADS", str(HEADS)), ("GDN_QK_HEADS", str(QK_HEADS))]
+    if recurrent.memory_config().is_sharded():
+        # DRAM height-sharded by head (see state_memory_config): each item's 16 tiles are contiguous in one bank
+        head_defines.append(("GDN_STATE_CHUNK", os.environ.get("QWEN4_GDN_STATE_CHUNK", "16384")))
+    if head_major:
+        assert STATE_IN_WRITER, "the head-major state layout needs QWEN4_GDN_STATE_IN_WRITER=1"
+        head_defines.append(("GDN_STATE_HEAD_MAJOR", "1"))
     if STATE_IN_WRITER:
         # the writer blocks on the CB space while it prefetches: every item must fit, or it would wait on a state write
         assert (
             max(w.count for w in work) <= DEPTH_IN
         ), f"QWEN4_GDN_STATE_IN_WRITER needs DEPTH_IN >= {max(w.count for w in work)}"
         head_defines.append(("GDN_STATE_IN_WRITER", "1"))
+    if int(
+        os.environ.get("QWEN4_GDN_L2_EARLY", "0")
+    ):  # q/k l2 norms before the v conv (reader pushes the scalers early)
+        head_defines.append(("GDN_L2_EARLY", "1"))
+    if int(os.environ.get("QWEN4_GDN_CONV_AHEAD", "0")):  # reader: N conv input groups in flight (transaction ids)
+        head_defines.append(("GDN_CONV_AHEAD", os.environ["QWEN4_GDN_CONV_AHEAD"]))
+    if SPLIT_TILES:  # the last SPLIT_TILES tiles of every item's state are read by the reader RISC (NoC 1)
+        assert (
+            recurrent.memory_config().is_sharded()
+        ), "QWEN4_GDN_STATE_SPLIT_TILES needs the chunked (sharded) state layout"
+        assert STATE_IN_WRITER and 0 < SPLIT_TILES < STATE_TILES
+        head_defines.append(("GDN_STATE_SPLIT_TILES", str(SPLIT_TILES)))
+    if int(os.environ.get("QWEN4_GDN_CONV_BATCH", "0")):  # compute: the conv + SiLU in batches of 4 tiles
+        defines.append(("GDN_CONV_BATCH", "1"))
+        if int(os.environ.get("QWEN4_GDN_CONV_ABL", "0")):  # perf ablation only
+            defines.append(("GDN_CONV_ABL", os.environ["QWEN4_GDN_CONV_ABL"]))
+    if int(os.environ.get("QWEN4_GDN_CONV_ONE_ROUND", "0")):  # reader: one barrier for all 12 conv input groups
+        head_defines.append(("GDN_CONV_ONE_ROUND", "1"))
+    if int(os.environ.get("QWEN4_GDN_STATE_WRITE_IN_READER", "0")):  # NCRISC (NoC 1) writes the state back
+        head_defines.append(("GDN_STATE_WRITE_IN_READER", "1"))
+    if int(os.environ.get("QWEN4_GDN_TAPS_ROW", "0")):  # reader: row 0 of each tap tile only (2 = NaN-fill check)
+        head_defines.append(("GDN_TAPS_ROW", os.environ["QWEN4_GDN_TAPS_ROW"]))
+    if int(os.environ.get("QWEN4_GDN_SILU_ROWS", "0")):  # compute: SiLU only on the core's lane rows
+        defines.append(("GDN_SILU_ROWS", os.environ["QWEN4_GDN_SILU_ROWS"]))
     if os.environ.get("QWEN4_GDN_TRACE"):  # wall-clock stamps + DPRINT, see kernels/trace.h
         head_defines.append(("GDN_TRACE", "1"))
     if int(os.environ.get("QWEN4_GDN_ABLATE", "0")):  # perf ablation bitmask, see kernels/reader.cpp
         head_defines.append(("GDN_ABLATE", os.environ["QWEN4_GDN_ABLATE"]))
     cbs = [fp.cb_descriptor(index, dtype, fp.TILE_BYTES[dtype], pages, cores) for index, dtype, pages in CBS]
     # the state read by the reader: copy_tile consumes it exact (CB_STATE), the k read-out matmul sees the same tiles (CB_SMM)
+    split_tiles = SPLIT_TILES
     cbs.append(
         ttnn.CBDescriptor(
-            total_size=STATE_TILES * DEPTH_IN * fp.TILE_BYTES[FP32],
+            total_size=(STATE_TILES - split_tiles) * DEPTH_IN * fp.TILE_BYTES[FP32],
             core_ranges=cores,
             format_descriptors=[
                 ttnn.CBFormatDescriptor(buffer_index=CB_STATE, data_format=FP32, page_size=fp.TILE_BYTES[FP32]),
@@ -210,6 +329,17 @@ def run(projected, older, newest, taps, constants, norm, recurrent, out):
             ],
         )
     )
+    if split_tiles:
+        cbs.append(
+            ttnn.CBDescriptor(
+                total_size=split_tiles * DEPTH_IN * fp.TILE_BYTES[FP32],
+                core_ranges=cores,
+                format_descriptors=[
+                    ttnn.CBFormatDescriptor(buffer_index=CB_STATE_B, data_format=FP32, page_size=fp.TILE_BYTES[FP32]),
+                    ttnn.CBFormatDescriptor(buffer_index=CB_SMM_B, data_format=FP32, page_size=fp.TILE_BYTES[FP32]),
+                ],
+            )
+        )
     # the new state is read back by the compute (CB_SNEW) and drained by the writer (CB_OUTS): one allocation
     cbs.append(
         ttnn.CBDescriptor(
@@ -244,7 +374,7 @@ def run(projected, older, newest, taps, constants, norm, recurrent, out):
         COMPUTE,
         cores,
         [],
-        [(w.core, [w.count]) for w in work],
+        [(w.core, [w.count, items[w.start][0], items[w.start + w.count - 1][0]]) for w in work],
         defines=[*defines, *head_defines[2:]],
         fidelity=getattr(ttnn.MathFidelity, os.environ.get("QWEN4_GDN_FIDELITY", "HiFi4")),
         fp32_dest=True,
@@ -295,7 +425,8 @@ def admits(gdn, projected, window, state) -> bool:
     return (
         slots == 4
         and recurrent is not None
-        and tuple(recurrent.shape) == (projected.shape[-2], HEADS, HEAD_DIM, HEAD_DIM)
+        and tuple(recurrent.shape)
+        in ((projected.shape[-2], HEADS, HEAD_DIM, HEAD_DIM), (HEADS, projected.shape[-2], HEAD_DIM, HEAD_DIM))
         and recurrent.dtype == FP32
     )
 
