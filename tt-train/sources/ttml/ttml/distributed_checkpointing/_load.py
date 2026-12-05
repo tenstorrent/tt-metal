@@ -45,6 +45,7 @@ from ._state_dict import (
     live_group_members,
     local_coords,
     mesh_device,
+    only_trainable,
     reshard_fsdp_modules,
     restore_scalars,
 )
@@ -424,8 +425,13 @@ def load(
     rng: bool | None = None,
     strict: bool = True,
     threads: int | None = None,
+    trainable_only: bool = False,
 ) -> LoadResult:
     """Restore ``model`` and ``optimizer`` in place from the checkpoint directory ``ckpt_dir``.
+
+    With ``trainable_only``, only the model's parameters that require a gradient are restored, as ``save`` wrote them
+    with ``trainable_only``; the others keep their values. A checkpoint saved that way and loaded without it is missing
+    the frozen parameters, which ``strict`` refuses.
 
     Works on any mesh shape and parallelism: each destination shard reads only the bytes it needs. With ``strict``
     (default), a live tensor without an entry, or an entry of a requested role (model, and optimizer state when
@@ -485,6 +491,7 @@ def load(
         int(bool(strict)) + 2 * int(optimizer is not None),
         shown=f"strict={bool(strict)}, optimizer={'passed' if optimizer is not None else 'none'}",
     )
+    group.agree("trainable_only", int(bool(trainable_only)), shown=bool(trainable_only))
     # A resume: the generators come back with the scheduler or the dataloader, which some ranks may not pass (a
     # dataloader on rank 0 alone): the default is agreed, so the ranks of one training restore theirs together.
     passed = group.allgather(passed_components(scheduler=scheduler, dataloader=dataloader))
@@ -533,9 +540,10 @@ def load(
         # replaces is freed as it is replaced instead of at the end (the next forward rebuilds the cache).
         for state in fsdp_states:
             state._cached_shards.clear()
-        live: list[LiveTensor] = collect_model(model)
+        live_model = collect_model(model)
+        live: list[LiveTensor] = only_trainable(live_model) if trainable_only else live_model
         if optimizer is not None:
-            state_live, _ = collect_optimizer(optimizer, live)
+            state_live, _ = collect_optimizer(optimizer, live_model)
             live.extend(state_live)
         return live, set(local_coords())
 

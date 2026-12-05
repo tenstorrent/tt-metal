@@ -1,0 +1,166 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+#
+# SPDX-License-Identifier: Apache-2.0
+
+"""Canonical arrays of a live tensor-parallel model, and saving only its trained parameters, on the ``[1, 2]`` mesh.
+
+The expected canonical arrays are assembled from each device's own slice (``ttnn.get_device_tensors``), so they do
+not go through the layout transforms they check: a fused weight's segments are taken from every shard in turn, and a
+padded weight is cut at its logical row count.
+"""
+
+import ml_dtypes
+import numpy as np
+import pytest
+import ttnn
+from tp_block import device_slices, make_adamw, train_step
+
+import ttml
+import ttml.distributed_checkpointing as dcp
+import ttml.distributed_checkpointing._canonical as canonical_module
+from ttml.modules import AbstractModuleBase, ColumnParallelLinear, LinearLayer
+
+pytestmark = [pytest.mark.requires_device, pytest.mark.timeout(1800)]
+
+DIM = 64
+SEGMENTS = (64, 32, 32)  # [Q; K; V] rows, each split evenly over the two TP shards
+LOGICAL_ROWS = 50  # of a 64-row weight whose last 14 rows are padding
+
+
+class _Fused(AbstractModuleBase):
+    def __init__(self) -> None:
+        super().__init__()
+        self.qkv = ColumnParallelLinear(DIM, sum(SEGMENTS), has_bias=False, fused_segments=SEGMENTS)
+        self.head = ColumnParallelLinear(DIM, 64, has_bias=False, gather_output=True)
+        self.head.weight.checkpoint_layout = {"logical_extent": (2, LOGICAL_ROWS)}
+        self.inp = LinearLayer(DIM, DIM)
+
+    def forward(self, x):
+        return self.head(self.inp(x))
+
+
+def _shards(param) -> list[np.ndarray]:
+    return device_slices(param.get_value(ttml.autograd.PreferredPrecision.NATIVE))
+
+
+def _as_float(array) -> np.ndarray:
+    return np.asarray(array).astype(np.float32)
+
+
+def test_a_fused_weight_comes_back_in_segment_order(tp_mesh):
+    model = _Fused()
+    name = next(n for n in model.parameters() if n.endswith("qkv/weight"))
+    shards = _shards(model.parameters()[name])
+    pieces = []
+    for g, size in enumerate(SEGMENTS):
+        start = sum(SEGMENTS[:g]) // 2
+        pieces.extend(shard[:, :, start : start + size // 2, :] for shard in shards)
+    expected = np.concatenate(pieces, axis=2)
+    ((got_name, got),) = dcp.canonical_parameters(model, names=[name])
+    assert got_name == name
+    np.testing.assert_array_equal(_as_float(got), expected)
+
+
+def test_padding_rows_are_cut_and_a_replicated_weight_is_one_copy(tp_mesh):
+    model = _Fused()
+    params = model.parameters()
+    head = next(n for n in params if n.endswith("head/weight"))
+    inp = next(n for n in params if n.endswith("inp/weight"))
+    out = dict(dcp.canonical_parameters(model, names=[head, inp]))
+    expected_head = np.concatenate(_shards(params[head]), axis=2)[:, :, :LOGICAL_ROWS, :]
+    np.testing.assert_array_equal(_as_float(out[head]), expected_head)
+    np.testing.assert_array_equal(_as_float(out[inp]), _shards(params[inp])[0])
+
+
+def test_a_replicated_weight_is_read_from_one_device_and_a_sharded_one_from_each(tp_mesh, monkeypatch):
+    model = _Fused()
+    params = model.parameters()
+    qkv = next(n for n in params if n.endswith("qkv/weight"))
+    inp = next(n for n in params if n.endswith("inp/weight"))
+    read = canonical_module._read_shards
+    devices_read = []
+
+    def counting(value, mesh_coords):
+        devices_read.append(len(mesh_coords))
+        return read(value, mesh_coords)
+
+    monkeypatch.setattr(canonical_module, "_read_shards", counting)
+    ((_, replicated),) = dcp.canonical_parameters(model, names=[inp])
+    assert devices_read == [1]  # one copy of a weight both devices hold
+    np.testing.assert_array_equal(_as_float(replicated), _shards(params[inp])[0])
+    devices_read.clear()
+    list(dcp.canonical_parameters(model, names=[qkv]))
+    assert devices_read == [2]  # one device per TP shard
+
+
+def test_the_host_read_of_a_checkpoint_matches_the_live_model(tp_mesh, tmp_path):
+    model = _Fused()
+    dcp.save(str(tmp_path / "ckpt"), model=model)
+    live = dict(dcp.canonical_parameters(model))
+    saved = dict(dcp.iter_canonical(str(tmp_path / "ckpt")))
+    assert saved.keys() == live.keys()
+    for name in live:
+        assert saved[name].dtype == live[name].dtype, name
+        np.testing.assert_array_equal(saved[name].view(np.uint16), live[name].view(np.uint16), err_msg=name)
+
+
+def test_trainable_only_saves_and_loads_only_what_is_trained(tp_mesh, tmp_path, expect_error):
+    model = _Fused()
+    params = model.parameters()
+    frozen = [n for n in params if "qkv" in n or "head" in n]
+    for name in frozen:
+        params[name].set_requires_grad(False)
+    trained = [n for n in params if n not in frozen]
+    optimizer = make_adamw(params)
+    train_step(model, optimizer, DIM)
+
+    ckpt = str(tmp_path / "trained")
+    dcp.save(ckpt, model=model, optimizer=optimizer, trainable_only=True)
+    keys = set(dcp.read_index(ckpt).entries)
+    assert {k for k in keys if k.startswith("model/")} == {f"model/{n}" for n in trained}
+    assert not any(frozen_name in key for key in keys for frozen_name in frozen)
+
+    saved = {n: _as_float(a) for n, a in dcp.canonical_parameters(model, names=trained)}
+    frozen_before = {n: _as_float(a) for n, a in dcp.canonical_parameters(model, names=frozen)}
+    train_step(model, optimizer, DIM)  # moves the trained parameters away from the checkpoint
+    with expect_error(dcp.MissingKeyError, "have no entry in the checkpoint"):  # without the flag, the frozen ones
+        dcp.load(ckpt, model=model, optimizer=optimizer)
+    dcp.load(ckpt, model=model, optimizer=optimizer, trainable_only=True)
+    for name, array in dcp.canonical_parameters(model, names=trained):
+        np.testing.assert_array_equal(_as_float(array), saved[name], err_msg=name)
+    for name, array in dcp.canonical_parameters(model, names=frozen):
+        np.testing.assert_array_equal(_as_float(array), frozen_before[name], err_msg=name)
+
+
+def test_assign_canonical_writes_each_device_its_piece(tp_mesh, expect_error):
+    model = _Fused()
+    params = model.parameters()
+    qkv, head, inp = (next(n for n in params if n.endswith(f"{module}/weight")) for module in ("qkv", "head", "inp"))
+    shapes = {name: array.shape for name, array in dcp.canonical_parameters(model, names=[qkv, head, inp])}
+    rng = np.random.default_rng(0)
+    # bf16 values, so they come back bit for bit.
+    arrays = {
+        name: rng.standard_normal(shape).astype(ml_dtypes.bfloat16).astype(np.float32) for name, shape in shapes.items()
+    }
+    dcp.assign_canonical(model, arrays)
+    for name, got in dcp.canonical_parameters(model, names=list(arrays)):
+        np.testing.assert_array_equal(_as_float(got), arrays[name], err_msg=name)
+
+    # Each device holds its own piece, built here by slicing: shard d of the fused weight is [Q_d; K_d; V_d] ...
+    starts = np.cumsum((0, *SEGMENTS))
+    for d, shard in enumerate(_shards(params[qkv])):
+        pieces = [arrays[qkv][:, :, s + d * n // 2 : s + (d + 1) * n // 2] for s, n in zip(starts, SEGMENTS)]
+        np.testing.assert_array_equal(shard, np.concatenate(pieces, axis=2))
+    # ... the padded weight's padding rows are zeros, and the replicated weight is whole on both devices.
+    head_rows = np.concatenate(_shards(params[head]), axis=2)
+    np.testing.assert_array_equal(head_rows[:, :, :LOGICAL_ROWS], arrays[head])
+    assert not head_rows[:, :, LOGICAL_ROWS:].any()
+    for shard in _shards(params[inp]):
+        np.testing.assert_array_equal(shard, arrays[inp])
+
+    # A bad array is refused before any parameter is written.
+    with expect_error(dcp.LayoutError, "canonical"):
+        dcp.assign_canonical(model, {inp: np.zeros(shapes[inp], np.float32), head: np.zeros((1, 1, 3, 3), np.float32)})
+    np.testing.assert_array_equal(_shards(params[inp])[0], arrays[inp])
+    with expect_error(dcp.MissingKeyError, "nope"):
+        dcp.assign_canonical(model, {"nope": arrays[inp]})
