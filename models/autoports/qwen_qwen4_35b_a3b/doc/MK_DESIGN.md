@@ -271,6 +271,12 @@ Status: matvec / broadcast / experts stages built on it (tt/mk/matvec.py, tt/mk/
     Measured H 8 (test_mk_gdn_builder perm rect): B 1 input 1.6..2.8, GDN end 17.5 -> 10.8 us, out_proj done 22.9 ->
     16.5; B 8 input 1.6..4.3, GDN end 32.6 -> 27.8, out_proj 38.6 -> 34.1 (B 8 then compute-bound: pass 2 / norm
     14.7..26.5). PASS B 1 / 2 (inactive) / 8. Layer adoption: integration (build_gdn_layer). Hours ~1.
+- Timing ablation QMK_ABL_GDN (tt/mk/abl.py scheme QMK_ABL_<STAGE>=<bitmask>, default 0; output INVALID, timing
+  only; C::ABL compile-time, so each mask is its own JIT build; one "[abl] ..." line per process when set; served
+  paths call abl.assert_off): 1 all SFPU math, 2 recurrence pass1 / pass2 math, 4 reader input scatter, 8 state DMA
+  (read + write back), 16 conv / gate math (gdn_pre conv / silu / g / beta, gdn_prep, gdn_norm). Every CB wait / push
+  / pop, barrier and semaphore is kept. Recurrence bound = 10, all GDN-internal = 31. Per-bit test_mk_layer deltas
+  and the traced 40-layer bounds: below when measured (gdn_abl).
 
 ## Gated-residual stages (tt/mk/gr_stage.py, kernels/stages/gr.hpp + gr_sfpu.hpp; owner: GDN/GR stages)
 v2 (flat glue + gathered feeds). API (frozen; layer.py, head_stage.py, the PLE / layer tests use it):
@@ -916,17 +922,6 @@ earlier in the same program); NCRISC waits, then releases the TRISC through a 1-
   outside the layer (owner path -> complete-only matvec -> garbage). Caveat: A itself reads rel 0.21 (rpb 4) / 3.4
   (rpb 3) in this harness and B 1.4 at rpb 3, which the layer goldens rule out at rpb 3, so the chain harness (three
   XFeeds from one producer) has its own defect to fix before it can serve as the regression test.
-  mv_reinit (2026-12-05 19:41Z, snapshot 937d9c9b8d1, log mv_reinit): the owner-state lead is REFUTED.
-  test_matvec_owner_chain (one shared x: 2048x288 with the attn_down owner set, 2048x1024 complete-only bf16,
-  2048x3088 bf8) passes at rpb 3 and at rpb 4 with QMK_MV_REINIT 0 / 1 / 2 / 4 / 7 (max rel 3e-4). In the layer at
-  rpb 4, REINIT 7 (unpack + math + pack hw re-configure on the owners after the reduction, 7442584ebd8) changes
-  nothing: L2 B1 in_proj the same 28 bad tiles / readers, L3 B1 qkv_proj garbage, B8 all NaN and the gdn
-  'duplicated q/k record' assert. So the owner path leaves no state in those configs; the old mv_chain failure was
-  its harness (separate DRAM XFeeds racing on the shared x landing). Ingredients only the layer has: a separate x
-  epoch per matvec through the glue, W_down at K 8192 (kt 256), W_up nc 4, the glue / lane / QSA L1 layout at
-  rpb 4. Next: test_matvec_relay_chain (bdc48c760a8; each x its own epoch through the producer, the B=1 GR shapes)
-  and integration's rpb4own (QMK_GR_XL 0 vs 1: does the bad set follow the owners at all).
-  Hours on 1a: est 2-3 h, actual ~2.5 h so far.
   Audit of the default configs (tools/mv_owner_audit.py, paper): rpb 3 at B 1 / 8 / 16 / 32, GDN and QSA layers and
   the head (mix GR + lm_head): NO reader has owner -> complete-only -> format change. Where it would bite: any rpb
   (or matvec shape) that makes the GR W_up complete-only on a reader that owned in W_down: rpb 4 at every B (GDN /

@@ -28,6 +28,7 @@ from dataclasses import dataclass
 import torch
 
 import ttnn
+from models.autoports.qwen_qwen4_35b_a3b.tt.mk.abl import abl as abl_mask
 from models.autoports.qwen_qwen4_35b_a3b.tt.mk.builder import Call, Stage
 from models.autoports.qwen_qwen4_35b_a3b.tt.mk.far_stage import ArOut, FabricAllReduceStage
 from models.autoports.qwen_qwen4_35b_a3b.tt.mk.matvec import Matvec, OutL1, _alloc_x_landing, _hook
@@ -303,7 +304,7 @@ class _Glue(Stage):
                       X_LAND=land, X_SEM=b.sem("x_epoch", b.rect_cores), DBG=int(rd.dbg is not None),
                       CB_DBG=cb.get("DBG", 0), CB_G=cb["G"], XL=int(rd.xl), XL_G=rd.dg, XL_NRECT=0, D_G=rd.dg,
                       D_NT=rd.d_nt, NBR=lay.nbr, SH=int(rd.sh), NOFF=int(rd.noff),
-                      ABL=int(os.environ.get("QMK_GR_ABL", "0")))  # fmt: skip
+                      ABL=abl_mask("GR"))  # fmt: skip
         if rd.sh:  # the all-reduce producers (gr.hpp lane_addr / LanePos)
             (lx0, ly0), (lx1, ly1) = b.noc_xy(rd.ar1.lanes[0]), b.noc_xy(rd.ar1.lanes[-1])
             common.update(LX0=lx0, LY0=ly0, LX1=lx1, LY1=ly1)

@@ -23,8 +23,10 @@
 
 #include "models/autoports/qwen_qwen4_35b_a3b/kernels/stages/gdn_common.hpp"
 
-// GDN_ABL (timing ablations only, results invalid): 1 no SFPU math, 2 no pass1/pass2, 4 no reader scatter,
-// 8 no state DMA (reader + writer)
+// C::ABL (timing ablations only, results invalid; builder: env QMK_ABL_GDN, tt/mk/abl.py; standalone: define
+// GDN_ABL): 1 no SFPU math, 2 no pass1/pass2 (recurrence math), 4 no reader scatter, 8 no state DMA (reader +
+// writer), 16 no conv/gate math (gdn_pre: conv, silu, g, beta; gdn_prep; gdn_norm: gated norm). Every CB
+// reserve/push/wait/pop, barrier and semaphore stays (sync kept), so a bit removes only that work's time.
 #ifndef GDN_ABL
 #define GDN_ABL 0
 #endif
@@ -57,16 +59,19 @@
 #define GDN_STAMP_DM(i)
 #define GDN_STAMP_PK(i)
 #endif
-#if GDN_ABL & 1
-#define GDN_M(x)
-#else
-#define GDN_M(x) x
-#endif
-#if GDN_ABL & 3
-#define GDN_P(x)
-#else
-#define GDN_P(x) x
-#endif
+// math gates (C in scope): M any SFPU math (bit 1), P the recurrence passes (bits 1, 2), G conv/gate (bits 1, 16)
+#define GDN_M(x)                    \
+    if constexpr (!(C::ABL & 1u)) { \
+        x;                          \
+    }
+#define GDN_P(x)                    \
+    if constexpr (!(C::ABL & 3u)) { \
+        x;                          \
+    }
+#define GDN_G(x)                     \
+    if constexpr (!(C::ABL & 17u)) { \
+        x;                           \
+    }
 
 struct GdnRt {
     uint32_t head, blk, b0, bstep, nb;
@@ -150,7 +155,7 @@ FORCE_INLINE void gdn_reader(const GdnRt& a) {
         // trid 1: this core's state tiles (the bulk of the bytes; lands while the inputs are scattered)
         cb_reserve_back(C::CB_S, 4 * NV);
         const uint32_t s_l1 = get_write_ptr(C::CB_S);
-        for (uint32_t mi = 0; mi < ((GDN_ABL & 8) ? 0 : 4); mi++) {
+        for (uint32_t mi = 0; mi < ((C::ABL & 8) ? 0 : 4); mi++) {
             noc_async_read_set_trid(4 + mi);  // per key-tile group: the compute starts pass 1 as each group lands
             for (uint32_t nl = 0; nl < NV; nl++) {
                 noc_async_read(
@@ -232,7 +237,7 @@ FORCE_INLINE void gdn_reader(const GdnRt& a) {
         }
         uint32_t* vec = reinterpret_cast<uint32_t*>(vec_l1);
         const uint32_t* src = reinterpret_cast<const uint32_t*>(scr + sub);
-        if constexpr (!(GDN_ABL & 4) && !C::IN_PERM) {
+        if constexpr (!(C::ABL & 4) && !C::IN_PERM) {
             if constexpr (E == 2) {
                 for (uint32_t c = 0; c < 32; c++) {  // chunk c: 16 bf16 values = 8 words
 #pragma GCC unroll 8
@@ -372,7 +377,7 @@ FORCE_INLINE void gdn_writer(const GdnRt& a) {
             for (uint32_t mi = 0; mi < 4; mi++) {
                 cb_wait_front(C::CB_ST, NV);
                 const uint32_t rp = get_read_ptr(C::CB_ST);
-                for (uint32_t nl = 0; nl < (((GDN_ABL & 8) || !live) ? 0 : NV); nl++) {
+                for (uint32_t nl = 0; nl < (((C::ABL & 8) || !live) ? 0 : NV); nl++) {
                     noc_async_write(
                         rp + nl * TILE32,
                         s_acc.get_noc_addr(item * ST_TILES + mi * 4 + a.blk * NV + nl),
@@ -419,7 +424,7 @@ FORCE_INLINE void gdn_writer(const GdnRt& a) {
 #include "models/autoports/qwen_qwen4_35b_a3b/kernels/stages/gdn_sfpu.hpp"
 
 namespace gdn_detail {
-template <int A, int B>
+template <class C, int A, int B>
 ALWI void bcast2(uint32_t mi) {
     switch (mi) {
         case 0:
@@ -440,7 +445,7 @@ ALWI void bcast2(uint32_t mi) {
             break;
     }
 }
-template <int A>
+template <class C, int A>
 ALWI void bcast1(uint32_t mi) {
     switch (mi) {
         case 0:
@@ -496,9 +501,9 @@ FORCE_INLINE void compute_blk(uint32_t nb) {
         copy_init(C::CB_VEC);
         copy_tile(C::CB_VEC, 0, 4);
         MATH((SFPU_UNARY_INIT(unused)));
-        GDN_M(
+        GDN_G(
             MATH((SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE, DST_ACCUM_MODE, gdn_pre, 0, VectorMode::RC_custom))));
-        GDN_M(MATH(
+        GDN_G(MATH(
             (SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, gdn_prep, (C::SCALE_BITS), 0, VectorMode::RC_custom))));
         for (uint32_t mi = 0; mi < 4; mi++) {
             cb_wait_front(C::CB_S, (mi + 1) * NV);  // key-tile group mi landed (the reader pushes per group)
@@ -507,7 +512,7 @@ FORCE_INLINE void compute_blk(uint32_t nb) {
                 copy_tile(C::CB_S, mi * NV + nl, nl);
             }
             MATH((SFPU_UNARY_INIT(unused)));
-            bcast2<v::VK, v::VQ>(mi);
+            bcast2<C, v::VK, v::VQ>(mi);
             if (mi == 0) {
                 GDN_P(MATH(
                     (SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, gdn_pass1, (true, NV), 0, VectorMode::RC_custom))));
@@ -549,7 +554,7 @@ FORCE_INLINE void compute_blk(uint32_t nb) {
             MATH((SFPU_UNARY_INIT(unused)));
             GDN_M(MATH((
                 SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE, DST_ACCUM_MODE, gdn_masks, 0, VectorMode::RC_custom))));
-            bcast1<v::VKN>(mi);
+            bcast1<C, v::VKN>(mi);
             GDN_P(MATH((SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, gdn_pass2, (NV), 0, VectorMode::RC_custom))));
             tile_regs_commit();
             tile_regs_wait();
@@ -584,7 +589,7 @@ FORCE_INLINE void compute_blk(uint32_t nb) {
             }
         }
         MATH((SFPU_UNARY_INIT(unused)));
-        GDN_M(MATH((SFPU_UNARY_CALL(
+        GDN_G(MATH((SFPU_UNARY_CALL(
             DST_SYNC_MODE,
             DST_ACCUM_MODE,
             gdn_norm,

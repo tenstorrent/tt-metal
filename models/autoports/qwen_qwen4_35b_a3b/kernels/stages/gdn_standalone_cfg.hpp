@@ -38,6 +38,7 @@ struct GdnStandaloneCfg {
     static constexpr bool IN_PERM = get_compile_time_arg_val(23) != 0;
     static constexpr uint32_t IN_MODE = 0, OUT_MODE = 0, IN_P = 1, IN_H = 1;
     static constexpr uint32_t POLL = 32;
+    static constexpr uint32_t ABL = GDN_ABL;  // gdn.hpp (defines GDN_ABL 0 unless set)
     static constexpr uint32_t POS = 0, POS_DRAM = 0, CB_POS = 0;
     static constexpr uint32_t CB_TS = 9;
     static constexpr int WAIT_SEM = -1;

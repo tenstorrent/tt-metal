@@ -31,6 +31,7 @@ import torch
 
 import ttnn
 from models.autoports.qwen_qwen4_35b_a3b.tt.mk import gdn_ref as R
+from models.autoports.qwen_qwen4_35b_a3b.tt.mk.abl import abl as abl_mask
 from models.autoports.qwen_qwen4_35b_a3b.tt.mk.ksrc import MODEL_DIR, inline_source
 
 KDIR = os.path.join("models", "autoports", "qwen_qwen4_35b_a3b", "kernels", "stages")
@@ -386,7 +387,7 @@ class GdnMk(Stage):
                       IN_DRAM=0, OUT_DRAM=0,
                       IN_MODE=2 if len(self.in_holders) > 1 else 1, IN_P=self.in_p, IN_H=len(self.in_holders), OUT_MODE=1, IN_TR=b.tr, OUT_TR=b.tr, SPLIT=self.sp, SCALE_BITS=f32_bits(g.scale),
                       EPS_BITS=f32_bits(g.eps), INV_V_BITS=f32_bits(1.0 / D), WAIT_SEM=self.wait_sem,
-                      SIGNAL_SEM=self.sig_sem, CB_TS=0, POLL=int(os.environ.get("QMK_GDN_POLL", "32")), POS=int(self.pos_t is not None), CB_POS=cb["POS"],
+                      SIGNAL_SEM=self.sig_sem, CB_TS=0, POLL=int(os.environ.get("QMK_GDN_POLL", "32")), ABL=abl_mask("GDN"), POS=int(self.pos_t is not None), CB_POS=cb["POS"],
                       POS_DRAM=int(self.pos_t is not None
                                    and self.pos_t.memory_config().buffer_type == ttnn.BufferType.DRAM))  # fmt: skip
         ix, iy = b.noc_xy(self.in_core)
