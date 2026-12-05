@@ -2,20 +2,24 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // moe_front, worker c, NOC 1 kernel (the reader slot).
-//   1  stream the worker's weights from its DRAM bank: the router tiles (8) first, then gate / up / scalar gate (9,
-//   bf8),
-//      then the shared down tiles (4); one contiguous read each, pushed as it lands (the worker block is
-//      HEIGHT_SHARDED over the banks so a worker's tiles are contiguous: ``prepare_*`` in __init__.py)
-//   2  token workers (c < 32, do_topk): wait the 8 logit slots (reducer n -> experts 32 n .. 32 n + 31 of token c),
-//   top-8
-//      + fixed-point softmax (mf_topk8.h), write token c's row of idx / scores to the drain-core L1 shards moe_compute
-//      reads and to the DRAM row-major tensors the fast reduce reads.
-// Named compile-time args: cb_wr, cb_ws, cb_wdn, cb_lg, cb_ob, cb_sb, wr_tiles, ws_tiles, wdn_tiles, lg_page,
-// do_shared, do_topk, spin_limit. Compile-time args: TensorAccessorArgs(wr), TensorAccessorArgs(ws),
-// TensorAccessorArgs(idx dram), TensorAccessorArgs(scores dram), TensorAccessorArgs(status). Runtime args: 0 wr addr, 1
-// ws addr, 2 c, 3 idx dram addr, 4 scores dram addr, 5 drain noc x, 6 drain noc y, 7 idx l1 addr, 8 scores l1 addr, 9
-// status addr. A token worker leaves a status record (timeouts, polls of the logit wait) in page MF_STATUS_TOKEN + c of
-// the status tensor.
+//   1  stream the worker's weights from DRAM: a router worker its 16 router tiles (K group x 4 router output tiles,
+//   bf16) FIRST and
+//      alone (the router chain is the critical path: nothing competes for the DRAM banks until they have landed); a
+//      shared worker its 16 / 20 gate / up / scalar-gate tiles (bf8); every worker its 4 down tiles (bf8).  One
+//      contiguous read each, pushed as it lands (the weight tensors are HEIGHT_SHARDED over the DRAM banks so a
+//      worker's tiles are contiguous:
+//      ``prepare_*`` in __init__.py).
+//   2  token workers (c < 32 = the router workers, do_topk): wait the 8 logit tiles (reducer n multicasts its whole
+//   tile =
+//      experts 32 n .. 32 n + 31 of all 32 tokens), pick row c out of each, top-8 + fixed-point softmax (mf_topk8.h),
+//      write token c's row of idx / scores to the drain-core L1 shards moe_compute reads and to the DRAM row-major
+//      tensors the fast reduce reads.
+// A token worker leaves a status record (timeouts, polls of the logit wait) in page MF_STATUS_TOKEN + c of the status
+// tensor. Named compile-time args: cb_wr, cb_ws, cb_wdn, cb_lg, cb_rows, cb_ob, cb_sb, wdn_tiles, lg_page, do_shared,
+// do_topk, spin_limit, shared_delay_cycles. Compile-time args: TensorAccessorArgs(wr), (ws), (wd), (idx dram), (scores
+// dram), (status). Runtime args: 0 wr addr, 1 ws addr, 2 wd addr, 3 c, 4 idx dram addr, 5 scores dram addr, 6 drain noc
+// x, 7 drain noc y, 8 idx l1 addr, 9 scores l1 addr, 10 status addr, 11 wr page, 12 ws page, 13 wr tiles (this worker),
+// 14 ws tiles.
 
 #include <cstdint>
 
@@ -27,23 +31,28 @@
 void kernel_main() {
     const uint32_t wr_addr = get_arg_val<uint32_t>(0);
     const uint32_t ws_addr = get_arg_val<uint32_t>(1);
-    const uint32_t c = get_arg_val<uint32_t>(2);
-    const uint32_t idx_addr = get_arg_val<uint32_t>(3);
-    const uint32_t sc_addr = get_arg_val<uint32_t>(4);
-    const uint32_t drain_x = get_arg_val<uint32_t>(5);
-    const uint32_t drain_y = get_arg_val<uint32_t>(6);
-    const uint32_t idx_l1 = get_arg_val<uint32_t>(7);
-    const uint32_t sc_l1 = get_arg_val<uint32_t>(8);
-    const uint32_t status_addr = get_arg_val<uint32_t>(9);
+    const uint32_t wd_addr = get_arg_val<uint32_t>(2);
+    const uint32_t c = get_arg_val<uint32_t>(3);
+    const uint32_t idx_addr = get_arg_val<uint32_t>(4);
+    const uint32_t sc_addr = get_arg_val<uint32_t>(5);
+    const uint32_t drain_x = get_arg_val<uint32_t>(6);
+    const uint32_t drain_y = get_arg_val<uint32_t>(7);
+    const uint32_t idx_l1 = get_arg_val<uint32_t>(8);
+    const uint32_t sc_l1 = get_arg_val<uint32_t>(9);
+    const uint32_t status_addr = get_arg_val<uint32_t>(10);
+    const uint32_t wr_page = get_arg_val<uint32_t>(11);
+    const uint32_t ws_page = get_arg_val<uint32_t>(12);
     constexpr uint32_t cb_wr = get_named_compile_time_arg_val("cb_wr");
     constexpr uint32_t cb_ws = get_named_compile_time_arg_val("cb_ws");
     constexpr uint32_t cb_wdn = get_named_compile_time_arg_val("cb_wdn");
     constexpr uint32_t cb_lg = get_named_compile_time_arg_val("cb_lg");
+    constexpr uint32_t cb_rows = get_named_compile_time_arg_val("cb_rows");
     constexpr uint32_t cb_ob = get_named_compile_time_arg_val("cb_ob");
     constexpr uint32_t cb_sb = get_named_compile_time_arg_val("cb_sb");
     constexpr uint32_t spin_limit = get_named_compile_time_arg_val("spin_limit");
-    constexpr uint32_t wr_tiles = get_named_compile_time_arg_val("wr_tiles");
-    constexpr uint32_t ws_tiles = get_named_compile_time_arg_val("ws_tiles");
+    constexpr uint32_t shared_delay = get_named_compile_time_arg_val("shared_delay_cycles");
+    const uint32_t wr_tiles = get_arg_val<uint32_t>(13);  // router tiles of this worker (16 | 0)
+    const uint32_t ws_tiles = get_arg_val<uint32_t>(14);  // shared first-matmul tiles of this worker (16 | 20 | 0)
     constexpr uint32_t wdn_tiles = get_named_compile_time_arg_val("wdn_tiles");
     constexpr uint32_t lg_page = get_named_compile_time_arg_val("lg_page");
     constexpr bool do_shared = get_named_compile_time_arg_val("do_shared") != 0;
@@ -52,10 +61,12 @@ void kernel_main() {
     constexpr uint32_t slots = 8;
     constexpr auto wr_args = TensorAccessorArgs<0>();
     constexpr auto ws_args = TensorAccessorArgs<wr_args.next_compile_time_args_offset()>();
-    constexpr auto idx_args = TensorAccessorArgs<ws_args.next_compile_time_args_offset()>();
+    constexpr auto wd_args = TensorAccessorArgs<ws_args.next_compile_time_args_offset()>();
+    constexpr auto idx_args = TensorAccessorArgs<wd_args.next_compile_time_args_offset()>();
     constexpr auto sc_args = TensorAccessorArgs<idx_args.next_compile_time_args_offset()>();
     constexpr auto status_args = TensorAccessorArgs<sc_args.next_compile_time_args_offset()>();
 
+    const uint32_t t_start = get_timestamp_32b();
     const Noc noc;
     DataflowBuffer lg(cb_lg);
     const bool token = do_topk && c < tokens;
@@ -67,42 +78,50 @@ void kernel_main() {
         DeviceZoneScopedN("ww_weights");
         const auto wr = TensorAccessor(wr_args, wr_addr);
         const auto ws = TensorAccessor(ws_args, ws_addr);
+        const auto wd = TensorAccessor(wd_args, wd_addr);
         DataflowBuffer bwr(cb_wr);
         DataflowBuffer bws(cb_ws);
         DataflowBuffer bwdn(cb_wdn);
         const uint32_t wr_bytes = get_tile_size(cb_wr);
         const uint32_t ws_bytes = get_tile_size(cb_ws);
-        bwr.reserve_back(wr_tiles);
         NocOptVals trid1, trid2, trid3;
         trid1.trid = 1;
         trid2.trid = 2;
         trid3.trid = 3;
-        noc.async_read<NocOptions::TXN_ID>(
-            wr, CoreLocalMem<uint32_t>(bwr.get_write_ptr()), wr_tiles * wr_bytes, {.page_id = c * wr_tiles}, {}, trid1);
-        if constexpr (do_shared) {
+        if (wr_tiles > 0) {  // the router tiles first and alone
+            bwr.reserve_back(wr_tiles);
+            noc.async_read<NocOptions::TXN_ID>(
+                wr, CoreLocalMem<uint32_t>(bwr.get_write_ptr()), wr_tiles * wr_bytes, {.page_id = wr_page}, {}, trid1);
+            noc.async_read_barrier<NocOptions::TXN_ID>(trid1);
+            bwr.push_back(wr_tiles);
+        }
+        if (ws_tiles > 0 || do_shared) {
+            // The shared weights (and the down tiles) are not on the router critical path: let the router tiles have
+            // the DRAM banks to themselves for the first microseconds.
+            DeviceZoneScopedN("ww_delay");
+            while (static_cast<uint32_t>(get_timestamp_32b() - t_start) < shared_delay) {
+            }
+        }
+        if (ws_tiles > 0) {
             bws.reserve_back(ws_tiles);
+            noc.async_read<NocOptions::TXN_ID>(
+                ws, CoreLocalMem<uint32_t>(bws.get_write_ptr()), ws_tiles * ws_bytes, {.page_id = ws_page}, {}, trid2);
+        }
+        if constexpr (do_shared) {
             bwdn.reserve_back(wdn_tiles);
-            const uint32_t per_worker = ws_tiles + wdn_tiles;
             noc.async_read<NocOptions::TXN_ID>(
-                ws,
-                CoreLocalMem<uint32_t>(bws.get_write_ptr()),
-                ws_tiles * ws_bytes,
-                {.page_id = c * per_worker},
-                {},
-                trid2);
-            noc.async_read<NocOptions::TXN_ID>(
-                ws,
+                wd,
                 CoreLocalMem<uint32_t>(bwdn.get_write_ptr()),
                 wdn_tiles * ws_bytes,
-                {.page_id = c * per_worker + ws_tiles},
+                {.page_id = c * wdn_tiles},
                 {},
                 trid3);
         }
-        noc.async_read_barrier<NocOptions::TXN_ID>(trid1);
-        bwr.push_back(wr_tiles);
-        if constexpr (do_shared) {
+        if (ws_tiles > 0) {
             noc.async_read_barrier<NocOptions::TXN_ID>(trid2);
             bws.push_back(ws_tiles);
+        }
+        if constexpr (do_shared) {
             noc.async_read_barrier<NocOptions::TXN_ID>(trid3);
             bwdn.push_back(wdn_tiles);
         }
@@ -111,8 +130,15 @@ void kernel_main() {
     if (token) {
         DeviceZoneScopedN("ww_topk");
         const MfWait w = mf_wait_flags(lg.get_write_ptr(), lg_page, slots, spin_limit);
+        // row c of each landed logit tile -> 8 contiguous slots of 64 B (32 logits) in the staging CB
+        DataflowBuffer rowsb(cb_rows);
+        volatile uint32_t* stage = reinterpret_cast<volatile uint32_t*>(rowsb.get_write_ptr());
+        for (uint32_t n = 0; n < slots; ++n) {
+            mf_tile_row_to_words(
+                reinterpret_cast<const volatile uint32_t*>(lg.get_write_ptr() + n * lg_page), c, stage + n * 16);
+        }
         uint16_t ids[8], vals[8], scores[8];
-        mf::top8_slots<slots, lg_page / 4>(reinterpret_cast<const volatile uint32_t*>(lg.get_write_ptr()), ids, vals);
+        mf::top8_slots<slots, 16>(stage, ids, vals);
         mf::softmax8(vals, scores);
         mf_clear_flags(lg.get_write_ptr(), lg_page, slots);  // consumed: leave the tails clean for the next launch
         // Staging in the 192 B `ob`: idx at a 64 B aligned address, scores 64 B after it, so the DRAM writes below have
@@ -136,4 +162,6 @@ void kernel_main() {
         mf_write_status(noc, status, MF_STATUS_TOKEN + c, sb.get_write_ptr(), w, 0);
         noc.async_write_barrier();
     }
+    noc.async_write_barrier();  // the x rows (do_xrm) of every worker; the token worker's own writes are covered as
+                                // well
 }

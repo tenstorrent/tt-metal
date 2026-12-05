@@ -41,14 +41,15 @@ def check_plan(plan, layout, opts):
             cb_by_index.setdefault(fd.buffer_index, []).append(cb)
     # (1) names, runtime-arg counts, CB coverage per kernel
     expect_args = {
-        "mf_worker_dm": 4 + 2 * (mf.NT if opts.do_shared else mf.NR) + 1,
-        "mf_worker_weights": 10,
-        "mf_red_writer": 4 + 2 * mf.TOKENS,
+        "mf_worker_dm": None,  # 8 + 2 nw: nw = the 5th runtime arg
+        "mf_worker_weights": 15,
+        "mf_red_writer": 6,
         "mf_g_writer": 4,
+        "mf_rg_writer": 4,
         "mf_red_reader": 2,
         "mf_red_compute": 0,
         "mf_g_compute": 0,
-        "mf_worker_compute": 0,
+        "mf_worker_compute": 2,
     }
     seen_risc = {}
     for k in plan.kernels:
@@ -72,11 +73,13 @@ def check_plan(plan, layout, opts):
             if core not in kcores:
                 problems.append(f"{name}: runtime args for a core outside the kernel's core set: {core}")
             want = expect_args[name]
+            if want is None:
+                want = 8 + 2 * args[4]
             if len(args) != want:
                 problems.append(f"{name}: {len(args)} runtime args on {core}, expected {want}")
             if literal and max(literal) >= len(args):
                 problems.append(f"{name}: reads runtime arg {max(literal)} of {len(args)}")
-        if expect_args[name] > 0 and set(per_core_args) != kcores:
+        if expect_args[name] != 0 and set(per_core_args) != kcores:
             problems.append(f"{name}: runtime args for {len(per_core_args)} cores, kernel on {len(kcores)}")
         for u in sorted(used):
             if u.startswith("cb_") and u in named:
@@ -131,7 +134,11 @@ def main(argv):
         kw[k] = (
             v
             if k.endswith("dtype") or k in ("routing_format", "shared_fidelity")
-            else (float(v) if k == "part_delay_us" else (int(v) if k in ("part_chunk", "spin_limit") else bool(int(v))))
+            else (
+                float(v)
+                if k in ("part_delay_us", "shared_delay_us")
+                else (int(v) if k in ("part_chunk", "spin_limit") else bool(int(v)))
+            )
         )
     opts = mf.FrontOpts(**kw)
     dev = ttnn.open_device(device_id=int(os.environ.get("MF_MOCK_CHIP", "0")))
@@ -175,7 +182,7 @@ def main(argv):
         front = mf.MoeFront(dev, w, shard, opts, layout=layout)
         x = ttnn.from_torch(torch.randn(1, 1, 32, 2048), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev)
         t = dict(
-            x=x, wr=w["wr"], ws=w["ws"], x_rows=front.x_rows, idx=front.idx, scores=front.scores, idx_l1=front.idx_l1,
+            x=x, wr=w["wr"], ws=w["ws"], wd=w["wd"], x_rows=front.x_rows, idx=front.idx, scores=front.scores, idx_l1=front.idx_l1,
             scores_l1=front.scores_l1, out=front.shared, dbg=front.dbg, status=front.status,
         )  # fmt: skip
         _prog, plan = mf.build_program(opts, layout, t)

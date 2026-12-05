@@ -5,7 +5,8 @@
 // tiles on a reducer, the 9 reduced gate / up / scalar-gate tiles on the gather core), builds the zero tile, waits for
 // the pages (in slot chunks, handing each chunk to the compute kernel as it lands).  The whole call shares ONE poll
 // budget (spin_limit); a record (timeouts, polls) goes to page MF_STATUS_RED + core_id of the status tensor. Named
-// compile-time args: cb_part, cb_zero, cb_sb, part_page, part_chunk, workers, spin_limit.  Compile-time args:
+// compile-time args: cb_part, cb_zero, cb_sb, part_page, part_chunk, workers, spin_limit, end_clear (0: leave the flag
+// tails as they landed: the router-gather core forwards the pages, tails included).  Compile-time args:
 // TensorAccessorArgs(status).  Runtime args: 0 core id (reducer n, or 17 = gather core), 1 status addr.
 
 #include <cstdint>
@@ -23,6 +24,7 @@ void kernel_main() {
     constexpr uint32_t chunk = get_named_compile_time_arg_val("part_chunk");
     constexpr uint32_t workers = get_named_compile_time_arg_val("workers");
     constexpr uint32_t spin_limit = get_named_compile_time_arg_val("spin_limit");
+    constexpr bool end_clear = get_named_compile_time_arg_val("end_clear") != 0;
     static_assert(workers % chunk == 0, "the page count must be a multiple of the chunk");
     constexpr auto status_args = TensorAccessorArgs<0>();
     const uint32_t core_id = get_arg_val<uint32_t>(0);
@@ -42,7 +44,9 @@ void kernel_main() {
             total.spins += w.spins;
             part.push_back(chunk);
         }
-        mf_clear_flags(base, part_page, workers);  // consumed: leave the tails clean for the next launch
+        if constexpr (end_clear) {
+            mf_clear_flags(base, part_page, workers);  // consumed: leave the tails clean for the next launch
+        }
     }
     DataflowBuffer sb(cb_sb);
     const auto status = TensorAccessor(status_args, status_addr);

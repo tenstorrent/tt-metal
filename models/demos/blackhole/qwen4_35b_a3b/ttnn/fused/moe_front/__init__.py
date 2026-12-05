@@ -45,19 +45,29 @@ TOKENS = 32
 HIDDEN = 2048
 K_TILES = HIDDEN // TILE  # 64 = workers
 WORKERS = K_TILES
-NR, NG, NU, NSG, NDN = 8, 4, 4, 1, 4  # router / gate / up / scalar-gate / down tiles per worker
+NR, NG, NU, NSG, NDN = 8, 4, 4, 1, 4  # router / gate / up / scalar-gate output tiles; down tiles per worker
 NS = NG + NU + NSG  # 9 shared tiles of the first matmul
-NT = NR + NS  # 17 partial tiles = reducers
-WS_PER_WORKER = NS + NDN  # 13 shared weight tiles per worker
+NT = NR + NS  # 17 output tiles of the first matmul = reducers
+KG, KT = 16, 4  # the 64 workers are a 16 x 4 grid: K group kg = x tiles 4 kg .. 4 kg + 3 ...
+NGRP = 4  # ... x N group ng, the output tiles NSET[ng]
+NSET = {0: list(range(0, 4)), 1: list(range(4, 8)), 2: list(range(8, 12)), 3: list(range(12, 17))}
+WR_TILES = KT * 4  # router tiles of a router worker (K group x 4 router output tiles)
+WS_PER_KG = (NG + NU + NSG) * KT  # shared first-matmul weight tiles of one K group (gate 16, up 16, scalar gate 4)
 MID_PAGES = NG + 1  # mid 0..3 + the sigmoid gate
 SLOTS = NR  # logit slots per token worker
 BF16, FP32, BF8 = ttnn.bfloat16, ttnn.float32, ttnn.bfloat8_b
 FLAG_TAIL = 16
-LG_PAGE = 64 + FLAG_TAIL  # 32 logits (bf16) + tail
+LG_PAGE = 2 * TILE * TILE + FLAG_TAIL  # one whole bf16 logit tile (+ tail) per slot: reducer n multicasts its tile
 GATHER_CANDIDATES = [(8, 7), (9, 7), (8, 6), (9, 6)]
 REDUCER_CELLS = [(x, y) for y in range(9, 4, -1) for x in range(7, 11)]  # 4 columns x 5 rows right of the worker block
 STATUS_TOKEN, STATUS_RED, STATUS_PAGES = 128, 256, 288  # status tensor pages: see kernels/mf_common.h
 WALL_TICKS_PER_US = 1350  # the device wall clock (get_timestamp_32b) runs at <= 1.35 GHz: this many ticks is >= 1 us
+
+
+def worker_role(w: int) -> tuple[int, int]:
+    """Worker index -> (K group, N group).  Workers 0..31 are the router workers (N groups 0 / 1 = router tiles 0..3 / 4..7;
+    they are also the 32 token workers), 32..63 the shared workers (N group 2 = gate, 3 = up + scalar gate)."""
+    return (w % 32) // 2, (w % 2) + (0 if w < 32 else 2)
 
 
 def kernel(name: str) -> str:
@@ -78,6 +88,7 @@ KERNELS = {
         "red_writer",
         "g_compute",
         "g_writer",
+        "rg_writer",
     )
 }
 NOC_PROBE = str(KERNEL_DIR / "mf_noc_probe.cpp")
@@ -102,6 +113,8 @@ CB = dict(
     gin=15,
     gout=16,
     sb=17,
+    xr=18,
+    rgin=19,
 )
 
 
@@ -123,6 +136,9 @@ class FrontOpts:
     shared_fidelity: str = "HiFi4"  # bf8 weights: HiFi2 / LoFi truncate them (~ -1 % gain, invisible to PCC)
     spin_limit: int = 2_000_000  # TOTAL polls one wait call may spend (a lost flag ends the kernel in ~ms, not seconds)
     part_delay_us: float = 4.0  # every worker waits this long (from its kernel start) before its first partial send
+    shared_delay_us: float = (
+        3.0  # the shared / down weight reads start this long after the kernel start (router tiles first)
+    )
 
     def __post_init__(self):
         if (
@@ -135,8 +151,8 @@ class FrontOpts:
             raise ValueError(f"routing_format {self.routing_format!r}")
         if self.spin_limit <= 0 or self.part_delay_us < 0:
             raise ValueError(f"spin_limit / part_delay_us must be positive in {self}")
-        if WORKERS % self.part_chunk or self.part_chunk <= 0:
-            raise ValueError(f"part_chunk {self.part_chunk} must divide {WORKERS}")
+        if KG % self.part_chunk or self.part_chunk <= 0:
+            raise ValueError(f"part_chunk {self.part_chunk} must divide {KG}")
 
 
 DTYPES = {"bf16": BF16, "bf8": BF8, "fp32": FP32}
@@ -150,64 +166,72 @@ def tile_bytes(dtype) -> int:
 
 
 def prepare_router_weights(router: torch.Tensor) -> torch.Tensor:
-    """Router ``[E = 256, H = 2048]`` (HF layout) -> ``[64 * 8 * 32, 32]``: worker c's 8 tiles contiguous; tile n = rows 32 c ..
-    32 c + 31 (K tile c) of the columns 32 n .. 32 n + 31 of ``router.T`` ([H, E])."""
+    """Router ``[E = 256, H = 2048]`` (HF layout) -> ``[32 * 16 * 32, 32]``: router worker rw = 2 kg + ng (kg 0..15, ng 0 / 1) owns the
+    16 contiguous tiles [j][k] = rows of K tile 4 kg + k, columns of router output tile 4 ng + j of ``router.T`` ([H, E]).
+    Page of worker rw = 16 rw, tile (j, k) at 4 j + k."""
     if tuple(router.shape) != (NR * TILE, HIDDEN):
         raise ValueError(f"router must be [{NR * TILE}, {HIDDEN}], got {tuple(router.shape)}")
-    w = router.T.float()  # [H, E]
-    t = w.reshape(K_TILES, TILE, NR, TILE).permute(0, 2, 1, 3)  # c, n, 32, 32
-    return t.reshape(K_TILES * NR * TILE, TILE).contiguous()
+    w = router.T.float().reshape(KG, KT, TILE, 2, 4, TILE)  # kg, k, r, ng, j, c
+    return w.permute(0, 3, 4, 1, 2, 5).reshape(KG * 2 * 4 * KT * TILE, TILE).contiguous()
 
 
 def prepare_shared_weights(
     sh_gate: torch.Tensor, sh_up: torch.Tensor, sh_sg: torch.Tensor, sh_down: torch.Tensor
-) -> torch.Tensor:
-    """This chip's slice of the shared expert -> ``[64 * 13 * 32, 32]``: worker c's 13 tiles contiguous: gate n = 0..3
-    (K tile c, output columns 32 n ..), up n = 0..3, the scalar gate (``sh_sg`` [1, H] as one tile, column 0), then down k = 0..3
-    (K tile k of mid, output column tile c).  sh_gate / sh_up ``[128, H]``, sh_down ``[H, 128]``."""
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """This chip's slice of the shared expert -> (``ws`` ``[16 * 36 * 32, 32]``, ``wd`` ``[64 * 4 * 32, 32]``).
+    ``ws``: K group kg owns 36 contiguous tiles at page 36 kg: gate output tiles 0..3, up 0..3, the scalar gate (``sh_sg``
+    [1, H] as one tile, column 0), each as 4 tiles [k] (K tile 4 kg + k); N group 2 reads the first 16, N group 3 the last 20.
+    ``wd``: worker c owns 4 tiles at page 4 c: down k = 0..3 (K tile k of mid, output column tile c).
+    sh_gate / sh_up ``[128, H]``, sh_down ``[H, 128]``."""
     inter = NG * TILE
     if tuple(sh_gate.shape) != (inter, HIDDEN) or tuple(sh_up.shape) != (inter, HIDDEN):
         raise ValueError("sh_gate / sh_up must be [128, 2048]")
     if tuple(sh_down.shape) != (HIDDEN, inter) or tuple(sh_sg.shape) != (1, HIDDEN):
         raise ValueError("sh_down must be [2048, 128] and sh_sg [1, 2048]")
 
-    def col_tiles(w_hk: torch.Tensor, n: int) -> torch.Tensor:  # [H, n * 32] -> [c, n, 32, 32]
-        return w_hk.reshape(K_TILES, TILE, n, TILE).permute(0, 2, 1, 3)
+    def col_tiles(w_hk: torch.Tensor, n: int) -> torch.Tensor:  # [H, n * 32] -> [kg, n, k, 32, 32]
+        return w_hk.reshape(KG, KT, TILE, n, TILE).permute(0, 3, 1, 2, 4)
 
     gate = col_tiles(sh_gate.T.float(), NG)
     up = col_tiles(sh_up.T.float(), NU)
     sg = torch.zeros(HIDDEN, TILE)
     sg[:, 0] = sh_sg.float()[0]
     sg = col_tiles(sg, 1)
-    down = sh_down.T.float().reshape(NDN, TILE, K_TILES, TILE).permute(2, 0, 1, 3)  # [128, H] -> c, k, 32, 32
-    tiles = torch.cat([gate, up, sg, down], dim=1)  # c, 13, 32, 32
-    return tiles.reshape(K_TILES * WS_PER_WORKER * TILE, TILE).contiguous()
+    ws = torch.cat([gate, up, sg], dim=1)  # kg, 9, k, 32, 32: 9 output tiles x 4 K tiles = 36 tiles per K group
+    down = sh_down.T.float().reshape(NDN, TILE, WORKERS, TILE).permute(2, 0, 1, 3)  # [128, H] -> c, k, 32, 32
+    return ws.reshape(KG * WS_PER_KG * TILE, TILE).contiguous(), down.reshape(WORKERS * NDN * TILE, TILE).contiguous()
 
 
-def weight_memory_config(mesh, tiles_per_worker: int) -> "ttnn.MemoryConfig":
-    """HEIGHT_SHARDED over the DRAM banks: bank s holds workers 8 s .. 8 s + 7 (their tiles stay contiguous)."""
+def weight_memory_config(mesh, tiles: int) -> "ttnn.MemoryConfig":
+    """HEIGHT_SHARDED over the DRAM banks: ``tiles`` in total, in bank-major order (bank s holds the next tiles / banks)."""
     banks = mesh.dram_grid_size().x
-    rows = WORKERS * tiles_per_worker * TILE // banks
+    if tiles % banks:
+        raise ValueError(f"{tiles} tiles do not split over {banks} DRAM banks")
     grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(banks - 1, 0))})
     return ttnn.MemoryConfig(
         ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
         ttnn.BufferType.DRAM,
-        ttnn.ShardSpec(grid, (rows, TILE), ttnn.ShardOrientation.ROW_MAJOR),
+        ttnn.ShardSpec(grid, (tiles * TILE // banks, TILE), ttnn.ShardOrientation.ROW_MAJOR),
     )
 
 
 def upload_weights(mesh, router, sh_gate, sh_up, sh_sg, sh_down, opts: FrontOpts = FrontOpts()) -> dict:
     wr = ttnn.from_torch(
         prepare_router_weights(router), dtype=DTYPES[opts.router_dtype], layout=ttnn.TILE_LAYOUT, device=mesh,
-        memory_config=weight_memory_config(mesh, NR),
+        memory_config=weight_memory_config(mesh, 2 * KG * WR_TILES),
     )  # fmt: skip
-    ws = None
+    ws = wd = None
     if opts.do_shared:
+        ws_h, wd_h = prepare_shared_weights(sh_gate, sh_up, sh_sg, sh_down)
         ws = ttnn.from_torch(
-            prepare_shared_weights(sh_gate, sh_up, sh_sg, sh_down), dtype=DTYPES[opts.shared_dtype], layout=ttnn.TILE_LAYOUT,
-            device=mesh, memory_config=weight_memory_config(mesh, WS_PER_WORKER),
+            ws_h, dtype=DTYPES[opts.shared_dtype], layout=ttnn.TILE_LAYOUT, device=mesh,
+            memory_config=weight_memory_config(mesh, KG * WS_PER_KG),
         )  # fmt: skip
-    return dict(wr=wr, ws=ws)
+        wd = ttnn.from_torch(
+            wd_h, dtype=DTYPES[opts.shared_dtype], layout=ttnn.TILE_LAYOUT, device=mesh,
+            memory_config=weight_memory_config(mesh, WORKERS * NDN),
+        )  # fmt: skip
+    return dict(wr=wr, ws=ws, wd=wd)
 
 
 # ------------------------------------------------------------------ layout
@@ -266,6 +290,7 @@ def check_layout_against(layout: "Layout", expected: dict, grid: tuple[int, int]
         **{("worker", i): c for i, c in enumerate(layout.workers)},
         **{("reducer", i): c for i, c in enumerate(layout.reducers)},
         ("gather", 0): layout.gather,
+        ("rgather", 0): layout.rgather,
         ("drain", 0): layout.drain,
     }
     for (role, i), c in roles.items():
@@ -338,10 +363,12 @@ class Layout:
         self.drain = drain
         free = [c for c in REDUCER_CELLS if c != drain]
         self.gather = next(c for c in GATHER_CANDIDATES if c != drain)
-        self.reducers = [c for c in free if c != self.gather][:NT]
-        if len(self.reducers) != NT:
-            raise RuntimeError(f"only {len(self.reducers)} cores for {NT} reducers")
-        roles = self.workers + self.reducers + [self.gather]
+        rest = [c for c in free if c != self.gather]
+        self.reducers = rest[:NT]
+        if len(rest) < NT + 1:
+            raise RuntimeError(f"only {len(rest)} cores for {NT} reducers + the router-gather core")
+        self.rgather = rest[NT]  # collects the 8 router logit tiles and multicasts them in one go
+        roles = self.workers + self.reducers + [self.gather, self.rgather]
         if len(set(roles)) != len(roles):
             raise RuntimeError("core roles overlap")
         if drain in roles:
@@ -356,7 +383,11 @@ class Layout:
         self.rect_set = _cores(((0, 0), (6, 9)))
         self.red_set = _cores(*[(c, c) for c in self.reducers])
         self.gather_set = _cores((self.gather, self.gather))
-        self.token_workers = self.workers[:TOKENS]
+        self.rgather_set = _cores((self.rgather, self.rgather))
+        self.token_workers = self.workers[:TOKENS]  # = the 32 router workers (worker_role)
+        wg = {"r": range(0, 32), "g": range(32, 64, 2), "u": range(33, 64, 2)}  # worker indices of the 3 role groups
+        self.groups = {k: [self.workers[w] for w in ws] for k, ws in wg.items()}
+        self.group_sets = {k: _cores(*[(c, c) for c in cs]) for k, cs in self.groups.items()}
 
 
 # ------------------------------------------------------------------ program
@@ -392,85 +423,123 @@ def build_program(opts: FrontOpts, layout: Layout, t: dict) -> tuple[ttnn.Progra
     part_dtype = FP32 if opts.partial_dtype == "fp32" else BF16
     wr_dtype, ws_dtype = DTYPES[opts.router_dtype], DTYPES[opts.shared_dtype]
     W, D, G, R = layout.worker_set, layout.red_set, layout.gather_set, layout.rect_set
+    RG = layout.rgather_set
     union = lambda *sets: ttnn.CoreRangeSet([r for cs in sets for r in cs.ranges()])  # noqa: E731
     cb = lambda name, dtype, page, pages, cores: fp.cb_descriptor(CB[name], dtype, page, pages, cores)  # noqa: E731
     nt = NT if opts.do_shared else NR  # partial tiles a worker sends (and reducers that exist)
     cbs = [
-        cb("x", BF16, tile_bytes(BF16), 1, W),
+        cb("x", BF16, tile_bytes(BF16), KT, W),
         cb("xs", BF16, tile_bytes(BF16) + 64, 1, W),  # x-row staging: 32 x 64 B at a 64 B aligned base (+ slack)
-        cb("q", part_dtype, s["part_page"], nt, W),
-        cb("wr", wr_dtype, tile_bytes(wr_dtype), NR, W),
-        cb("ws", ws_dtype, tile_bytes(ws_dtype), NS, W),
+        cb("q", part_dtype, s["part_page"], 5, W),  # a worker's partial tiles (nw = 4 or 5)
+        cb("wr", wr_dtype, tile_bytes(wr_dtype), WR_TILES, W),
+        cb("ws", ws_dtype, tile_bytes(ws_dtype), 5 * KT, W),
         cb("wdn", ws_dtype, tile_bytes(ws_dtype), NDN, W),
         cb("mid", BF16, s["mid_page"], MID_PAGES, union(R, G)),
         cb("out", BF16, tile_bytes(BF16), 1, W),
         cb("dn", BF16, tile_bytes(BF16), 1, W),
-        cb("part", part_dtype, s["part_page"], WORKERS, union(W, D)),
-        cb("lg", BF16, LG_PAGE, SLOTS, union(W, D)),
+        cb("part", part_dtype, s["part_page"], KG, union(W, D)),
+        cb("lg", BF16, LG_PAGE, SLOTS, union(R, RG)),  # landing CB of the router tiles: the whole worker rectangle
         cb("ob", BF16, 192, 1, W),  # idx / scores staging: 64 B aligned inside (+ 64 B alignment slack)
-        cb("zero", part_dtype, tile_bytes(part_dtype), 1, union(D, G)),
+        cb("zero", part_dtype, tile_bytes(part_dtype), 1, union(D, G, RG)),
         cb("rs", BF16, s["rs_page"], 1, D),
-        cb("rows", BF16, LG_PAGE, TOKENS, D),
+        cb("rows", BF16, SLOTS * 64, 1, W),  # token worker: the 8 logit rows of its token (8 x 64 B)
         cb("gin", BF16, s["rs_page"], NS, union(D, G)),
+        cb("rgin", BF16, s["rs_page"], NR, union(D, RG)),  # the 8 router tiles, one slot per reducer n < 8
         cb("gout", BF16, s["mid_page"], MID_PAGES, G),
-        cb("sb", BF16, 128, 1, union(W, D, G)),  # status record staging (64 B aligned inside)
+        cb("xr", BF16, tile_bytes(BF16), 1, W),  # the NCRISC kernel's own copy of x tile c (x rows)
+        cb("sb", BF16, 128, 1, union(W, D, G, RG)),  # status record staging (64 B aligned inside)
     ]  # every CB on every variant: the kernels' static lookups never see an undeclared index
     named = dict(
         cb_x=CB["x"], cb_xs=CB["xs"], cb_q=CB["q"], cb_wr=CB["wr"], cb_ws=CB["ws"], cb_wdn=CB["wdn"], cb_mid=CB["mid"],
         cb_out=CB["out"], cb_dn=CB["dn"], cb_part=CB["part"], cb_lg=CB["lg"], cb_ob=CB["ob"], cb_zero=CB["zero"],
-        cb_rs=CB["rs"], cb_rows=CB["rows"], cb_gin=CB["gin"], cb_gout=CB["gout"], cb_sb=CB["sb"],
-        nt=nt, wr_tiles=NR, ws_tiles=NS, wdn_tiles=NDN, part_page=s["part_page"], mid_page=s["mid_page"], mid_pages=MID_PAGES,
+        cb_rs=CB["rs"], cb_rows=CB["rows"], cb_gin=CB["gin"], cb_gout=CB["gout"], cb_sb=CB["sb"], cb_xr=CB["xr"],
+        cb_rgin=CB["rgin"], end_clear=1, nt=nt, wdn_tiles=NDN if opts.do_shared else 0, part_page=s["part_page"], mid_page=s["mid_page"], mid_pages=MID_PAGES,
         rs_page=s["rs_page"], lg_page=LG_PAGE, do_xrm=int(opts.do_xrm), do_shared=int(opts.do_shared), do_topk=int(opts.do_topk),
-        do_dbg=int(opts.do_dbg), workers=WORKERS, part_chunk=opts.part_chunk, spin_limit=opts.spin_limit,
+        do_dbg=int(opts.do_dbg), workers=KG, part_chunk=opts.part_chunk, spin_limit=opts.spin_limit,
         part_delay_cycles=int(opts.part_delay_us * WALL_TICKS_PER_US),
+        shared_delay_cycles=int(opts.shared_delay_us * WALL_TICKS_PER_US),
     )  # fmt: skip
-    red_xy = [v for c in layout.reducers[:nt] for v in noc[c]]
     drain_xy = noc[layout.drain]
     st_addr = t["status"].buffer_address()
     st_args = fp.accessor_args(t["status"])
-    token_xy = [v for c in layout.token_workers for v in noc[c]]
-    dm = fp.writer_kernel(
-        KERNELS["worker_dm"],
-        W,
-        fp.accessor_args(t["x"]) + fp.accessor_args(t["x_rows"]) + fp.accessor_args(t["out"]) + st_args,
-        [
+    ws_t = t["ws"] if t.get("ws") is not None else t["wr"]  # accessor stand-ins when the shared path is off
+    wd_t = t["wd"] if t.get("wd") is not None else t["wr"]
+    # roles are RUNTIME args (one kernel binary per RISC for all 64 workers: the fewest core ranges / kernel groups for the
+    # dispatcher to launch): router workers (N group 0 / 1: 4 router tiles from wr), gate workers (N group 2: 4 tiles from ws),
+    # up + scalar-gate workers (N group 3: 5 tiles from ws); without the shared path the shared workers have no partial (nw = 0)
+    dm_args, w_args, c_args = [], [], []
+    for w, c in enumerate(layout.workers):
+        kg, ng = worker_role(w)
+        shared_worker = w >= 32
+        nw = len(NSET[ng]) if (opts.do_shared or not shared_worker) else 0
+        tiles = NSET[ng][:nw]
+        cc = ttnn.CoreCoord(*c)
+        dm_args.append(
             (
-                ttnn.CoreCoord(*c),
-                [t["x"].buffer_address(), t["x_rows"].buffer_address(), t["out"].buffer_address(), i, *red_xy, st_addr],
+                cc,
+                [
+                    t["x"].buffer_address(),
+                    t["out"].buffer_address(),
+                    w,
+                    kg,
+                    nw,
+                    st_addr,
+                    t["x_rows"].buffer_address(),
+                    4 * kg + ng,
+                ]
+                + [v for n in tiles for v in noc[layout.reducers[n]]],
             )
-            for i, c in enumerate(layout.workers)
-        ],
-        named=named,
-    )
-    ws_accessor = fp.accessor_args(t["ws"] if t.get("ws") is not None else t["wr"])
-    weights = fp.reader_kernel(
-        KERNELS["worker_weights"],
-        W,
-        fp.accessor_args(t["wr"]) + ws_accessor + fp.accessor_args(t["idx"]) + fp.accessor_args(t["scores"]) + st_args,
-        [
+        )
+        w_args.append(
             (
-                ttnn.CoreCoord(*c),
+                cc,
                 [
                     t["wr"].buffer_address(),
-                    (t["ws"] if t.get("ws") is not None else t["wr"]).buffer_address(),
-                    i,
+                    ws_t.buffer_address(),
+                    wd_t.buffer_address(),
+                    w,
                     t["idx"].buffer_address(),
                     t["scores"].buffer_address(),
                     *drain_xy,
                     t["idx_l1"].buffer_address(),
                     t["scores_l1"].buffer_address(),
                     st_addr,
+                    (2 * kg + ng) * WR_TILES
+                    if not shared_worker
+                    else 0,  # router tiles of router worker rw = 2 kg + ng
+                    kg * WS_PER_KG + (0 if ng == 2 else 4 * KT)
+                    if shared_worker
+                    else 0,  # N group 2: tiles 0.., group 3: 16..
+                    WR_TILES if not shared_worker else 0,
+                    nw * KT if shared_worker else 0,
                 ],
             )
-            for i, c in enumerate(layout.workers)
-        ],
+        )
+        c_args.append((cc, [nw, int(shared_worker)]))
+    dm = fp.writer_kernel(
+        KERNELS["worker_dm"],
+        W,
+        fp.accessor_args(t["x"]) + fp.accessor_args(t["out"]) + st_args + fp.accessor_args(t["x_rows"]),
+        dm_args,
+        named=named,
+    )
+    weights = fp.reader_kernel(
+        KERNELS["worker_weights"],
+        W,
+        fp.accessor_args(t["wr"])
+        + fp.accessor_args(ws_t)
+        + fp.accessor_args(wd_t)
+        + fp.accessor_args(t["idx"])
+        + fp.accessor_args(t["scores"])
+        + st_args,
+        w_args,
         named=named,
     )
     compute = fp.compute_kernel(
         KERNELS["worker_compute"],
         W,
         [],
-        [],
+        c_args,
         named=named,
         fp32_dest=True,
         dst_full_sync=True,
@@ -490,7 +559,10 @@ def build_program(opts: FrontOpts, layout: Layout, t: dict) -> tuple[ttnn.Progra
         KERNELS["red_writer"],
         red_active,
         fp.accessor_args(t["dbg"]),
-        [(c, [n, t["dbg"].buffer_address(), *noc[layout.gather], *token_xy]) for n, c in enumerate(red_cores[:nt])],
+        [
+            (c, [n, t["dbg"].buffer_address(), *noc[layout.gather], *noc[layout.rgather]])
+            for n, c in enumerate(red_cores[:nt])
+        ],
         named=named,
     )
     kernels = [dm, weights, compute, red_reader, red_compute, red_writer]
@@ -501,6 +573,15 @@ def build_program(opts: FrontOpts, layout: Layout, t: dict) -> tuple[ttnn.Progra
             fp.reader_kernel(KERNELS["red_reader"], G, st_args, [(gc, [NT, st_addr])], named=g_named),
             fp.compute_kernel(KERNELS["g_compute"], G, [], [], named=named, fp32_dest=True, dst_full_sync=True),
             fp.writer_kernel(KERNELS["g_writer"], G, [], [(gc, list(layout.rect))], named=named),
+        ]
+    if opts.do_topk:  # router-gather core: the 8 router tiles in, one multicast to the worker rectangle out
+        rg_named = dict(
+            named, cb_part=CB["rgin"], cb_gin=CB["rgin"], part_page=s["rs_page"], part_chunk=NR, workers=NR, end_clear=0
+        )
+        rc = ttnn.CoreCoord(*layout.rgather)
+        kernels += [
+            fp.reader_kernel(KERNELS["red_reader"], RG, st_args, [(rc, [NT + 1, st_addr])], named=rg_named),
+            fp.writer_kernel(KERNELS["rg_writer"], RG, [], [(rc, list(layout.rect))], named=rg_named),
         ]
     prog = fp.program_descriptor(kernels, cbs=cbs)
     return prog, Plan(cbs=cbs, kernels=kernels, named=named)
@@ -536,6 +617,7 @@ def status_pages(opts: FrontOpts) -> dict[str, list[int]]:
         "token": [STATUS_TOKEN + c for c in range(TOKENS)] if opts.do_topk else [],
         "reducer": [STATUS_RED + n for n in range(nt)],
         "gather": [STATUS_RED + NT] if opts.do_shared else [],
+        "rgather": [STATUS_RED + NT + 1] if opts.do_topk else [],
     }
 
 
@@ -601,11 +683,11 @@ class MoeFront:
         if tuple(int(v) for v in x.shape) != (1, 1, TOKENS, HIDDEN) or x.layout != ttnn.TILE_LAYOUT:
             raise ValueError(f"moe_front x must be TILE [1,1,32,2048], got {tuple(x.shape)}")
         t = dict(
-            x=x, wr=self.w["wr"], ws=self.w["ws"], x_rows=self.x_rows, idx=self.idx, scores=self.scores, idx_l1=self.idx_l1,
+            x=x, wr=self.w["wr"], ws=self.w["ws"], wd=self.w["wd"], x_rows=self.x_rows, idx=self.idx, scores=self.scores, idx_l1=self.idx_l1,
             scores_l1=self.scores_l1, out=self.shared, dbg=self.dbg, status=self.status,
         )  # fmt: skip
         prog, _ = build_program(self.opts, self.layout, t)
-        ios = [x, self.w["wr"]] + ([self.w["ws"]] if self.w["ws"] is not None else [])
+        ios = [x, self.w["wr"]] + ([self.w["ws"], self.w["wd"]] if self.w["ws"] is not None else [])
         ios += [self.x_rows, self.idx, self.scores, self.idx_l1, self.scores_l1, self.dbg, self.status, self.shared]
         fp.run_program(ios, prog)
         return dict(

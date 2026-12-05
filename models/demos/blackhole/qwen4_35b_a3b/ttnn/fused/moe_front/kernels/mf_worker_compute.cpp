@@ -2,14 +2,15 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // moe_front, worker c, compute kernel.
-//   1  the 17 partial tiles of K tile c: x_c @ W_c[n] (one matmul_block per output tile, the 32-bit dest, 3 groups: the
-//   8
-//      router tiles, the 4 gate + 4 up tiles, the scalar-gate tile), packed to the partial pages as each group is done
+//   1  the worker's partial tiles: for each of its nw output tiles j, sum over its 4 K tiles of x_k @ W[k][j] (one
+//      matmul_block per (j, k), accumulated in the 32-bit dest), packed to the partial pages (nw = 4 or 5; 0 = this
+//      worker has no partial, e.g. a shared-expert worker of a router-only variant)
 //   2  do_shared: block tile c = (sum_k mid_k @ Wd_k[c]) * sigmoid-gate (column broadcast): the down product of the 4
-//   mid
-//      tiles (accumulated in dest), rounded to bf16 as the stock chain does, then multiplied by the gate column.
-// Named compile-time args: cb_x, cb_wr, cb_ws, cb_wdn, cb_q, cb_mid, cb_dn, cb_out, wr_tiles, ws_tiles, wdn_tiles,
-// do_shared. No runtime args.
+//      mid tiles (accumulated in dest), rounded to bf16 as the stock chain does, then multiplied by the gate column.
+// Named compile-time args: cb_x, cb_wr, cb_ws, cb_wdn, cb_q, cb_mid, cb_dn, cb_out, wdn_tiles, do_shared.  Runtime
+// args: 0 nw (the number of partial tiles of this worker, 0 = none), 1 use_ws (the first-matmul weights are in cb_ws,
+// else in cb_wr): one kernel binary for all workers (role = runtime args), so the program has the fewest core ranges to
+// launch.
 
 #include <cstdint>
 
@@ -31,76 +32,49 @@ void kernel_main() {
     constexpr uint32_t c_mid = get_named_compile_time_arg_val("cb_mid");
     constexpr uint32_t c_dn = get_named_compile_time_arg_val("cb_dn");
     constexpr uint32_t c_out = get_named_compile_time_arg_val("cb_out");
-    constexpr uint32_t wr_tiles = get_named_compile_time_arg_val("wr_tiles");
-    constexpr uint32_t ws_tiles = get_named_compile_time_arg_val("ws_tiles");  // gate 4 + up 4 + scalar gate 1
+    const uint32_t nw = get_arg_val<uint32_t>(0);
+    const uint32_t c_w = get_arg_val<uint32_t>(1) ? c_ws : c_wr;
     constexpr uint32_t wdn_tiles = get_named_compile_time_arg_val("wdn_tiles");
     constexpr bool do_shared = get_named_compile_time_arg_val("do_shared") != 0;
+    constexpr uint32_t kt = 4;         // K tiles of x per worker
     constexpr uint32_t mid_tiles = 4;  // mid 0..3; page 4 of the mid CB is the sigmoid gate
 
     compute_kernel_hw_startup(c_x, c_wr, c_q);
     DataflowBuffer x(c_x);
-    DataflowBuffer wr(c_wr);
-    DataflowBuffer ws(c_ws);
+    DataflowBuffer w(c_w);
     DataflowBuffer wdn(c_wdn);
     DataflowBuffer q(c_q);
     DataflowBuffer mid(c_mid);
     DataflowBuffer dn(c_dn);
     DataflowBuffer out(c_out);
 
-    {
-        DeviceZoneScopedN("wc_waitx");
-        x.wait_front(1);
-    }
-    {
-        // group 0: the 8 router tiles
-        DeviceZoneScopedN("wc_router");
-        wr.wait_front(wr_tiles);
-        reconfig_data_format(c_wr, c_x);
+    if (nw > 0) {
+        {
+            DeviceZoneScopedN("wc_waitx");
+            x.wait_front(kt);
+        }
+        DeviceZoneScopedN("wc_partial");
+        w.wait_front(nw * kt);
+        reconfig_data_format(c_w, c_x);
         pack_reconfig_data_format(c_q);
-        matmul_block_init(c_x, c_wr, 0, 1, 1, 1);
-        q.reserve_back(wr_tiles);
+        matmul_block_init(c_x, c_w, 0, 1, 1, 1);
+        q.reserve_back(nw);
         tile_regs_acquire();
-        for (uint32_t n = 0; n < wr_tiles; ++n) {
-            matmul_block(c_x, c_wr, 0, n, n, 0, 1, 1, 1);
+        for (uint32_t j = 0; j < nw; ++j) {
+            for (uint32_t k = 0; k < kt; ++k) {
+                matmul_block(c_x, c_w, k, j * kt + k, j, 0, 1, 1, 1);
+            }
         }
         tile_regs_commit();
         tile_regs_wait();
-        for (uint32_t n = 0; n < wr_tiles; ++n) {
-            pack_tile(n, c_q);
+        for (uint32_t j = 0; j < nw; ++j) {
+            pack_tile(j, c_q);
         }
         tile_regs_release();
-        q.push_back(wr_tiles);
-        wr.pop_front(wr_tiles);
+        q.push_back(nw);
+        w.pop_front(nw * kt);
+        x.pop_front(kt);
     }
-    if constexpr (do_shared) {
-        // groups 1 and 2: gate 0..3 + up 0..3 (8 tiles), then the scalar gate tile
-        DeviceZoneScopedN("wc_shared");
-        ws.wait_front(ws_tiles);
-        reconfig_data_format(c_ws, c_x);
-        matmul_block_init(c_x, c_ws, 0, 1, 1, 1);
-        q.reserve_back(ws_tiles - 1);
-        tile_regs_acquire();
-        for (uint32_t n = 0; n < ws_tiles - 1; ++n) {
-            matmul_block(c_x, c_ws, 0, n, n, 0, 1, 1, 1);
-        }
-        tile_regs_commit();
-        tile_regs_wait();
-        for (uint32_t n = 0; n < ws_tiles - 1; ++n) {
-            pack_tile(n, c_q);
-        }
-        tile_regs_release();
-        q.push_back(ws_tiles - 1);
-        q.reserve_back(1);
-        tile_regs_acquire();
-        matmul_block(c_x, c_ws, 0, ws_tiles - 1, 0, 0, 1, 1, 1);
-        tile_regs_commit();
-        tile_regs_wait();
-        pack_tile(0, c_q);
-        tile_regs_release();
-        q.push_back(1);
-        ws.pop_front(ws_tiles);
-    }
-    x.pop_front(1);
 
     if constexpr (do_shared) {
         {

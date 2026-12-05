@@ -200,19 +200,31 @@ def _tile(tensor, page):
 
 
 def emulate_front(x, router, sh_gate, sh_up, sh_sg, sh_down):
-    """The dataflow of mf_worker_* / mf_red_* / mf_g_* on host, with the kernels' page indexing (c * 8 + n for the router,
-    c * 13 + [0..8] gate / up / scalar gate, c * 13 + 9 + k down) and bf16 rounding where the device packs bf16."""
+    """The dataflow of mf_worker_* / mf_red_* / mf_g_* on host, with the kernels' page indexing: router worker w reads wr page
+    (2 kg + ng) * 16 + 4 j + k, shared worker w reads ws page 36 kg + (0 | 16) + 4 j + k, every worker wd page 4 c + k, and bf16
+    rounding where the device packs bf16 (a worker's 4-K-tile sum is accumulated in the fp32 dest, rounded once)."""
     wr = mf.prepare_router_weights(router)
-    ws = mf.prepare_shared_weights(sh_gate, sh_up, sh_sg, sh_down)
+    ws, wd = mf.prepare_shared_weights(sh_gate, sh_up, sh_sg, sh_down)
     bf = lambda t: t.to(torch.bfloat16).float()  # noqa: E731
-    partial = torch.zeros(mf.NT, mf.WORKERS, 32, 32)  # [reducer n][worker c] = the page worker c sends to reducer n
-    for c in range(mf.WORKERS):
-        xc = x[:, 32 * c : 32 * (c + 1)]  # the worker's x tile (K tile c)
-        for n in range(mf.NR):
-            partial[n, c] = bf(xc @ _tile(wr, c * mf.NR + n))
-        for n in range(mf.NS):
-            partial[mf.NR + n, c] = bf(xc @ _tile(ws, c * mf.WS_PER_WORKER + n))
-    red = bf(partial.sum(1))  # reducers: fp32 sum of the 64 partials, one bf16 rounding
+    partial = torch.zeros(
+        mf.NT, mf.KG, 32, 32
+    )  # [reducer n][slot kg] = the page the worker of K group kg sends to reducer n
+    seen = set()
+    for w in range(mf.WORKERS):
+        kg, ng = mf.worker_role(w)
+        for j, n in enumerate(mf.NSET[ng]):
+            assert (n, kg) not in seen  # every (output tile, K group) is produced by exactly one worker
+            seen.add((n, kg))
+            if w < 32:
+                page0 = (2 * kg + ng) * mf.WR_TILES
+                tile = lambda k: _tile(wr, page0 + 4 * j + k)  # noqa: E731
+            else:
+                page0 = kg * mf.WS_PER_KG + (0 if ng == 2 else 4 * mf.KT)
+                tile = lambda k: _tile(ws, page0 + 4 * j + k)  # noqa: E731
+            acc = sum(x[:, 32 * (4 * kg + k) : 32 * (4 * kg + k + 1)] @ tile(k) for k in range(mf.KT))
+            partial[n, kg] = bf(acc)
+    assert len(seen) == mf.NT * mf.KG
+    red = bf(partial.sum(1))  # reducers: fp32 sum of the 16 partials, one bf16 rounding
     logits = torch.cat([red[n] for n in range(mf.NR)], dim=1)  # token t, experts 32 n + j
     gate, up = red[mf.NR : mf.NR + mf.NG], red[mf.NR + mf.NG : mf.NR + mf.NG + mf.NU]
     sg = red[mf.NR + mf.NG + mf.NU]
@@ -220,7 +232,7 @@ def emulate_front(x, router, sh_gate, sh_up, sh_sg, sh_down):
     gatev = bf(torch.sigmoid(sg))
     shared = torch.zeros(32, mf.HIDDEN)
     for c in range(mf.WORKERS):
-        dn = bf(sum(mid[k] @ _tile(ws, c * mf.WS_PER_WORKER + mf.NS + k) for k in range(mf.NDN)))
+        dn = bf(sum(mid[k] @ _tile(wd, c * mf.NDN + k) for k in range(mf.NDN)))
         shared[:, 32 * c : 32 * (c + 1)] = bf(dn * gatev[:, :1])
     return logits, shared
 
@@ -245,12 +257,35 @@ def test_prepared_weights_and_kernel_indexing_reproduce_the_front():
     assert err < 2e-2, float(err)
 
 
+def test_worker_roles_cover_the_16x4_grid():
+    roles = [mf.worker_role(w) for w in range(mf.WORKERS)]
+    assert sorted(roles) == [(kg, ng) for kg in range(mf.KG) for ng in range(mf.NGRP)]
+    assert all(ng < 2 for _kg, ng in roles[:32]) and all(
+        ng >= 2 for _kg, ng in roles[32:]
+    )  # token workers = router workers
+    assert sorted(n for ng in range(mf.NGRP) for n in mf.NSET[ng]) == list(range(mf.NT))
+    for banks in (8,):  # every weight tensor splits evenly over the DRAM banks and a worker's tiles sit in one bank
+        assert (2 * mf.KG * mf.WR_TILES) % banks == 0 and (mf.KG * mf.WS_PER_KG) % banks == 0
+        assert (mf.WORKERS * mf.NDN) % banks == 0
+        for w in range(32):
+            kg, ng = mf.worker_role(w)
+            first = (2 * kg + ng) * mf.WR_TILES
+            assert first // (2 * mf.KG * mf.WR_TILES // banks) == (first + mf.WR_TILES - 1) // (
+                2 * mf.KG * mf.WR_TILES // banks
+            )
+        for w in range(32, 64):
+            kg, ng = mf.worker_role(w)
+            first, n = kg * mf.WS_PER_KG + (0 if ng == 2 else 16), (16 if ng == 2 else 20)
+            per = mf.KG * mf.WS_PER_KG // banks
+            assert first // per == (first + n - 1) // per
+
+
 def test_weight_layout_shapes_and_validation():
-    assert mf.prepare_router_weights(torch.zeros(256, 2048)).shape == (64 * 8 * 32, 32)
-    ws = mf.prepare_shared_weights(
+    assert mf.prepare_router_weights(torch.zeros(256, 2048)).shape == (2 * mf.KG * mf.WR_TILES * 32, 32)
+    ws, wd = mf.prepare_shared_weights(
         torch.zeros(128, 2048), torch.zeros(128, 2048), torch.zeros(1, 2048), torch.zeros(2048, 128)
     )
-    assert ws.shape == (64 * 13 * 32, 32)
+    assert ws.shape == (mf.KG * mf.WS_PER_KG * 32, 32) and wd.shape == (mf.WORKERS * mf.NDN * 32, 32)
     with pytest.raises(ValueError):  # allow-pytest.raises: host tests run with --noconftest (no fixtures)
         mf.prepare_router_weights(torch.zeros(255, 2048))
     with pytest.raises(ValueError):  # allow-pytest.raises: host tests run with --noconftest (no fixtures)
@@ -270,16 +305,19 @@ def _noc(grid=(11, 10)):
 def test_layout_roles_and_rectangle():
     lay = mf.Layout(_noc(), (10, 9))
     assert (
-        len(lay.workers) == 64 and len(lay.reducers) == 17 and len(set(lay.workers + lay.reducers + [lay.gather])) == 82
+        len(lay.workers) == 64
+        and len(lay.reducers) == 17
+        and len(set(lay.workers + lay.reducers + [lay.gather, lay.rgather])) == 83
     )
     assert lay.rect == (1, 2, 7, 11) and len(lay.token_workers) == 32
     assert all(7 <= r[0] <= 10 and 5 <= r[1] <= 9 for r in lay.reducers) and lay.gather[0] >= 7
     assert len({r[0] for r in lay.reducers}) == 4  # P1: the partial exchange is spread over 4 NoC columns
     assert lay.drain not in lay.reducers and lay.drain != lay.gather
+    assert [len(lay.groups[k]) for k in ("r", "g", "u")] == [32, 16, 16] and lay.token_workers == lay.groups["r"]
     for drain in mf.REDUCER_CELLS + [(8, 7)]:  # wherever the drain core falls in the right-hand block
         lay = mf.Layout(_noc(), drain)
-        roles = lay.workers + lay.reducers + [lay.gather]
-        assert len(set(roles)) == 82 and drain not in roles
+        roles = lay.workers + lay.reducers + [lay.gather, lay.rgather]
+        assert len(set(roles)) == 83 and drain not in roles
     broken = _noc()
     broken[(3, 5)] = (50, 50)  # a gap inside the worker block
     with pytest.raises(RuntimeError):  # allow-pytest.raises: host tests run with --noconftest (no fixtures)
@@ -314,27 +352,16 @@ def test_status_summary():
 
 def test_cb_ledger_balanced():
     """Every CB of the deadlock review (F1F2_DESIGN.md s3): pages pushed == pages popped, nothing reserved above capacity."""
-    nt, nr = mf.NT, mf.NR
     ledger = {  # name: (capacity pages, [(kernel, op, pages) per use])
-        "x": (1, [("dm", "push", 1), ("compute", "pop", 1)]),
-        "q": (
-            nt,
-            [
-                ("compute", "push", 8),
-                ("compute", "push", 8),
-                ("compute", "push", 1),
-                ("dm", "pop", 8),
-                ("dm", "pop", 8),
-                ("dm", "pop", 1),
-            ],
-        ),
-        "wr": (nr, [("weights", "push", nr), ("compute", "pop", nr)]),
-        "ws": (mf.NS, [("weights", "push", mf.NS), ("compute", "pop", mf.NS)]),
+        "x": (mf.KT, [("dm", "push", mf.KT), ("compute", "pop", mf.KT)]),
+        "q": (5, [("compute", "push", 5), ("dm", "pop", 5)]),  # a worker's nw (4 or 5) partial tiles, one group
+        "wr": (mf.WR_TILES, [("weights", "push", mf.WR_TILES), ("compute", "pop", mf.WR_TILES)]),
+        "ws": (20, [("weights", "push", 20), ("compute", "pop", 20)]),
         "wdn": (mf.NDN, [("weights", "push", mf.NDN), ("compute", "pop", mf.NDN)]),
         "mid": (mf.MID_PAGES, [("dm", "push", mf.MID_PAGES), ("compute", "pop", mf.MID_PAGES)]),
         "dn": (1, [("compute", "push", 1), ("compute", "pop", 1)]),
         "out": (1, [("compute", "push", 1), ("dm", "pop", 1)]),
-        "part": (mf.WORKERS, [("red_reader", "push", mf.WORKERS), ("red_compute", "pop", mf.WORKERS)]),
+        "part": (mf.KG, [("red_reader", "push", mf.KG), ("red_compute", "pop", mf.KG)]),
         "rs": (1, [("red_compute", "push", 1), ("red_writer", "pop", 1)]),
         "gin": (mf.NS, [("g_reader", "push", mf.NS), ("g_compute", "pop", mf.NS)]),
         "gout": (mf.MID_PAGES, [("g_compute", "push", mf.MID_PAGES), ("g_writer", "pop", mf.MID_PAGES)]),
@@ -386,8 +413,8 @@ def test_check_layout_against_catches_wrong_coordinates():
     """The pre-launch assertion: every coordinate the program addresses must be the device's own NoC coordinate."""
     expected = _noc()
     lay = mf.Layout(expected, (10, 9))
-    assert mf.check_layout_against(lay, expected, (11, 10)) == 64 + 17 + 1 + 1 + 2
-    for core in (lay.workers[5], lay.reducers[3], lay.gather, lay.drain):  # one wrong coordinate at a time
+    assert mf.check_layout_against(lay, expected, (11, 10)) == 64 + 17 + 1 + 1 + 1 + 2
+    for core in (lay.workers[5], lay.reducers[3], lay.gather, lay.rgather, lay.drain):  # one wrong coordinate at a time
         wrong = dict(expected)
         wrong[core] = (expected[core][0], expected[core][1] + 1)
         lay2 = mf.Layout.__new__(mf.Layout)

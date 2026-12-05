@@ -10,6 +10,7 @@ stages (each enables only what it checks; every stage with a device program laun
   s3     router + shared expert: gate / up / scalar-gate tiles (debug) and the shared partial vs the oracle
   s4     x rows only (the RM activation of moe_compute)
   full   everything on: idx / scores / x_rows / shared all checked, plus the L1 shards
+  fperf  the front alone in trace replay, no experts (quick perf loop)
   block  fused MoeBlock vs the stock MoeBlock and the oracle (PCC, output gain, top-8 agreement)   [needs the experts: heavy]
   perf   trace-replay time of the front alone and of the block overhead (experts skipped), stock vs fused
 Every stage but probe needs --noc-json (written by the probe rung on the same chip): the Layout is built from the cores' OWN
@@ -35,7 +36,7 @@ from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import moe_front as mf
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused.moe_front import reference as ref
 
 ap = argparse.ArgumentParser()
-ap.add_argument("--stage", required=True, choices=["probe", "s1", "s2", "s3", "s4", "full", "block", "perf"])
+ap.add_argument("--stage", required=True, choices=["probe", "s1", "s2", "s3", "s4", "full", "fperf", "block", "perf"])
 ap.add_argument("--out", required=True)
 ap.add_argument("--tag", default="")
 ap.add_argument("--chip", type=int, default=1)  # the chip role of the EP4 / TP4 layout (selects the shared slice)
@@ -49,8 +50,12 @@ ap.add_argument(
     "--calls", type=int, default=1
 )  # eager launches per draw (the ladder runs ONE: calls=1 before any trace)
 ap.add_argument("--router-scale", type=float, default=1.0)
+ap.add_argument(
+    "--profile", action="store_true"
+)  # ReadDeviceProfiler after every launch (needs TT_METAL_DEVICE_PROFILER=1)
 ap.add_argument("--spin-limit", type=int, default=2_000_000)  # polls one wait may spend in total (ms, not seconds)
 ap.add_argument("--part-delay-us", type=float, default=4.0)  # worker wait before its first partial send
+ap.add_argument("--shared-delay-us", type=float, default=3.0)  # shared / down weight reads start this late
 ap.add_argument(
     "--noc-json", default=""
 )  # probe: dump the logical -> NoC map here; s1..full: load it instead of probing
@@ -76,6 +81,7 @@ STAGE_OPTS = dict(
     s3=dict(do_xrm=False, do_shared=True, do_topk=False, do_dbg=True),
     s4=dict(do_xrm=True, do_shared=False, do_topk=False, do_dbg=False),
     full=dict(do_xrm=True, do_shared=True, do_topk=True, do_dbg=True),
+    fperf=dict(do_xrm=True, do_shared=True, do_topk=True, do_dbg=False),
 )
 
 
@@ -237,7 +243,7 @@ try:
         o = STAGE_OPTS[a.stage]
         fopts = mf.FrontOpts(
             router_dtype=a.router_dtype, shared_dtype=a.shared_dtype, partial_dtype=a.partial_dtype, part_chunk=a.part_chunk,
-            shared_fidelity=a.shared_fidelity, spin_limit=a.spin_limit, part_delay_us=a.part_delay_us, **o,
+            shared_fidelity=a.shared_fidelity, spin_limit=a.spin_limit, part_delay_us=a.part_delay_us, shared_delay_us=a.shared_delay_us, **o,
         )  # fmt: skip
         w = mb.BlockWeights.random(cfg, seed=3, router_scale=a.router_scale)
         sh = (a.chip * 128, (a.chip + 1) * 128)
@@ -269,6 +275,15 @@ try:
             gather=front.layout.gather,
             reducers=front.layout.reducers,
         )
+        if a.stage == "fperf":  # the front alone in trace replay (no experts): the quick perf loop
+            xt = upload_x(mesh, torch.randn(32, 2048, generator=torch.Generator().manual_seed(7)).bfloat16())
+            front.reset_status()
+            front(xt)
+            ttnn.synchronize_device(mesh)
+            status_gate(front, "fperf eager warm-up")
+            rec(ev="front_alone", **trace_time(mesh, lambda: front(xt), secs=1.0, min_windows=8))
+            status_gate(front, "fperf (last replayed launch)")
+            raise SystemExit(0)
         tot = dict(tokens=0, exact=0, tie=0, real=0)
         for d in range(a.batches):
             x = torch.randn(32, 2048, generator=torch.Generator().manual_seed(40 + d)).bfloat16()
@@ -279,6 +294,8 @@ try:
                 res = front(xt)
                 ttnn.synchronize_device(mesh)
                 rec(ev="launch", draw=d, call=call, wall_ms=1e3 * (time.perf_counter() - t0))
+                if a.profile:
+                    ttnn.ReadDeviceProfiler(mesh)
                 status_gate(front, f"{a.stage} draw {d} call {call}")
             xf = x.float()
             lg_ref = bf(xf @ wq.router.float().T)  # the router matmul on the device-format weights, bf16 logits
