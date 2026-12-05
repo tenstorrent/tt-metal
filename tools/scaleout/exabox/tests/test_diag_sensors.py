@@ -28,6 +28,7 @@ from diag import aer, sensors  # noqa: E402
 from diag.galaxy import expected_bdf  # noqa: E402
 from diag.model import FAIL, PASS, SKIP, WARN, Check, Phase  # noqa: E402
 from diag.verdict import attribute_causes, verdict_lines  # noqa: E402
+from fixtures import fresh_sudo_cache  # noqa: E402
 from test_diag_resets import fake_sysfs, root_port  # noqa: E402
 
 CHIP1 = expected_bdf(1, 1)
@@ -49,6 +50,8 @@ class FakeBmc:
         self.refuse = ""  # stderr of a call that fails before reaching the bus
 
     def run(self, cmd, **_kw):
+        if cmd == ["sudo", "-n", "-l"]:  # raw_argv asks for the sudo list: nothing listed, so lower-case bytes
+            return subprocess.CompletedProcess(cmd, 0, "", "")
         self.calls.append(cmd)
         if self.refuse:
             return subprocess.CompletedProcess(cmd, 1, "", self.refuse)
@@ -79,6 +82,7 @@ class FakeBmc:
 
 class SensorCase(unittest.TestCase):
     def setUp(self):
+        fresh_sudo_cache(self)
         self.fake = FakeBmc()
         stack = contextlib.ExitStack()
         self.addCleanup(stack.close)

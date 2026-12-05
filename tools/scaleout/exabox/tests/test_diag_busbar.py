@@ -60,9 +60,13 @@ class BusbarCase(SensorCase):
             (dev.resolve() / "hwmon" / "hwmon0" / "temp1_input").write_text("45000\n")
         self.loads, self.sel, self.vdd_min = {}, [], {}
         for p in (
-            # The fake BMC answers ipmitool raw; anything else (the --hook script) really runs.
+            # The fake BMC answers ipmitool raw and the sudo list; anything else (the --hook script) really runs.
             mock.patch.object(
-                sensors.subprocess, "run", lambda cmd, **kw: (self.fake.run if "raw" in cmd else REAL_RUN)(cmd, **kw)
+                sensors.subprocess,
+                "run",
+                lambda cmd, **kw: (self.fake.run if "raw" in cmd or cmd == ["sudo", "-n", "-l"] else REAL_RUN)(
+                    cmd, **kw
+                ),
             ),
             mock.patch.object(busbar, "LEG_FILE", self.dir / "leg.json"),
             mock.patch.object(busbar, "LOADS", {**busbar.LOADS, **{k: self._load(k) for k in ("didt", "max_util")}}),

@@ -31,7 +31,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 from . import aer, sensors
-from .common import SUITE_DIR, log, root_cmd, run, run_with_timeout, write_command_log
+from .common import SUITE_DIR, log, raw_argv, root_cmd, run, run_with_timeout, write_command_log
 from .eth_status import read_pcie_functions
 from .galaxy import expected_bdf, name_chips, parse_bdf_physical
 from .sensors import (
@@ -239,7 +239,7 @@ class Bmc(sensors.Bmc):
         try:
             with self.locked() if lock else nullcontext():
                 cp = subprocess.run(
-                    [*self.cmd, "raw", *(f"{a:#04x}" for a in args)],
+                    [*self.cmd, "raw", *raw_argv(*args)],
                     capture_output=True,
                     text=True,
                     timeout=READ_TIMEOUT_S,
@@ -287,7 +287,7 @@ def read_regs(bmc: Bmc, names, trays=HSC_BUS) -> dict[tuple[int, int], dict[str,
             r = out[(t, a)] = {}
             for n in names:
                 code, nb = REG[n]
-                cmd = ("raw", *(f"{x:#04x}" for x in (6, 0x52, HSC_BUS[t], a, nb, code)))
+                cmd = ("raw", *raw_argv(6, 0x52, HSC_BUS[t], a, nb, code))
                 listed = n not in VIN_LIMITS or bmc.listed(*cmd)
                 ask = listed and (n == names[0] or r[names[0]] is not None)
                 r[n] = bmc.hsc(t, a, n) if ask else None
@@ -421,8 +421,10 @@ PEAK_PCT = 20  # a feed's peak this far over the median of the others: WARN
 OC_LIMIT_A = (50, 1000)  # a plausible IOUT_OC limit; outside: not read
 POWER_S = 2  # power poll period
 AER_S = 60  # corrected AER rate poll period
-_MUX = ("raw", "0x06", "0x52", f"{BRICK_BUS:#04x}", f"{BRICK_MUX:#04x}")
-BRICK_SUDO = ((*_MUX, "0x01"), (*_MUX, "0x00", "0x01"))  # the mux reads and writes the brick pass makes
+BRICK_SUDO = (
+    (0x06, 0x52, BRICK_BUS, BRICK_MUX, 0x01),
+    (0x06, 0x52, BRICK_BUS, BRICK_MUX, 0x00, 0x01),
+)  # the mux reads and writes the brick pass makes
 BRICK_LOAD_S = (
     110  # the poller's brick pass under load (VOUT, IOUT, VIN: 13-19 s): the HSC VIN sampler loses about a sixth
 )
@@ -772,8 +774,8 @@ def _bricks(bmc: Bmc, d: Path, when: str, args, idle: bool = False) -> None:
             f"WARNING brick reads skipped: no brick_mux row for {host} in --site-data {args.site_data or '(none)'}"
         )
     why = bmc.why
-    if bmc.cmd and not all(bmc.listed(*a) for a in BRICK_SUDO):
-        why = f"sudo -n -l does not list ipmitool {' '.join(BRICK_SUDO[0][:4])} (the brick mux)"
+    if bmc.cmd and not all(bmc.listed("raw", *raw_argv(*a)) for a in BRICK_SUDO):
+        why = f"sudo -n -l does not list ipmitool raw {' '.join(raw_argv(*BRICK_SUDO[0])[:3])} (the brick mux)"
     if why:
         return log(f"brick reads skipped: {why}")
     modes, ident, bmc.failed = _brick_modes(d), {} if idle else None, ""

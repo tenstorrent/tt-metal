@@ -21,6 +21,7 @@ from __future__ import annotations
 import os
 import subprocess
 
+from .common import raw_argv
 from .model import FAIL, PASS, SKIP, WARN, Check, Phase
 
 # Tray number -> I2C bus of its HSCs, and the two HSC addresses on each.
@@ -51,12 +52,7 @@ def _read_register(tray: int, addr: int, reg: tuple[int, int]) -> int | None:
     cmd = [
         *_ipmitool(),
         "raw",
-        "0x06",
-        "0x52",
-        f"{HSC_BUS[tray]:#04x}",
-        f"{addr:#04x}",
-        f"{nbytes:#04x}",
-        f"{code:#04x}",
+        *raw_argv(0x06, 0x52, HSC_BUS[tray], addr, nbytes, code),
     ]
     try:
         cp = subprocess.run(cmd, capture_output=True, text=True, timeout=READ_TIMEOUT_S)

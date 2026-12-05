@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import fnmatch
 import functools
+import itertools
 import os
 import re
 import shutil
@@ -249,6 +250,20 @@ def sudo_rules() -> tuple[tuple[bool, str, tuple[str, ...]], ...]:
             if nopasswd and words:
                 rules.append((allowed, "" if words[0] == "ALL" else words[0], tuple(words[1:])))
     return tuple(rules)
+
+
+@functools.cache
+def raw_argv(*args: int) -> tuple[str, ...]:
+    """The bytes of one ``ipmitool raw`` call as hex words, spelled as ``sudo -n -l`` lists that call: sudo matches
+    arguments case-sensitively and the nodes' sudoers mix cases (bus 0x0d with code 0x7C), while ipmitool reads either.
+    Lower case for root or a call that no spelling of which is listed."""
+    lo = tuple(f"{a:#04x}" for a in args)
+    if os.geteuid() == 0:
+        return lo
+    for words in itertools.product(*(dict.fromkeys((w, w[:2] + w[2:].upper())) for w in lo)):
+        if sudo_allows(["ipmitool", "raw", *words]):
+            return words
+    return lo
 
 
 def sudo_allows(cmd: list[str]) -> bool:

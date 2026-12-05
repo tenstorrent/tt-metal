@@ -18,11 +18,13 @@ from unittest import mock
 TESTS_DIR = Path(__file__).resolve().parent
 SUITE_DIR = TESTS_DIR.parent / "health_check_test_suite"
 sys.path.insert(0, str(SUITE_DIR))
+sys.path.insert(0, str(TESTS_DIR))
 
 from diag import hsc  # noqa: E402
 from diag.device_tests import PYTESTS  # noqa: E402
 from diag.model import FAIL, PASS, SKIP, WARN, Phase  # noqa: E402
 from diag.snapshot_checks import expected_bdf, pcie_enum_check  # noqa: E402
+from fixtures import fresh_sudo_cache  # noqa: E402
 from tiers import TIERS  # noqa: E402
 
 CLEAN = (0x0000, 0x00)
@@ -101,10 +103,15 @@ class TestHscJudgement(unittest.TestCase):
 
 
 class TestHscRead(unittest.TestCase):
+    def setUp(self):
+        fresh_sudo_cache(self)
+
     def test_reads_are_ipmitool_raw_reads_only(self):
         calls = []
 
         def fake_run(cmd, **kw):
+            if cmd == ["sudo", "-n", "-l"]:  # nothing listed: lower-case bytes
+                return mock.Mock(returncode=0, stdout="")
             calls.append(cmd)
             nbytes = int(cmd[-2], 16)
             return mock.Mock(returncode=0, stdout=" ".join(["00"] * nbytes))

@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import NamedTuple
 
-from .common import log
+from .common import log, raw_argv
 from .galaxy import expected_bdf, format_bdf
 from .model import FAIL, PASS, SKIP, WARN, Check, Phase
 
@@ -137,7 +137,7 @@ class Bmc:
         """One ``ipmitool raw`` call: its bytes, None on failure; no sudo or BMC device ends the route."""
         if self.why:
             return None
-        cmd = [*self.cmd, "raw", *(f"{a:#04x}" for a in args)]
+        cmd = [*self.cmd, "raw", *raw_argv(*args)]
         try:
             with self.locked() if lock else nullcontext(True) as held:
                 if not held:

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import fcntl
+import importlib.util
 import json
 import os
 import shutil
@@ -27,10 +28,12 @@ from unittest import mock
 TESTS_DIR = Path(__file__).resolve().parent
 SUITE_DIR = TESTS_DIR.parent / "health_check_test_suite"
 sys.path.insert(0, str(SUITE_DIR))
+sys.path.insert(0, str(TESTS_DIR))
 
-from diag import aer, captures  # noqa: E402
+from diag import aer, captures, common  # noqa: E402
 from diag.model import PASS, SKIP, WARN, Phase  # noqa: E402
 from diag.verdict import verdict_lines  # noqa: E402
+from fixtures import fresh_sudo_cache  # noqa: E402
 
 SEL = """\
    0 | 03/02/2026 | 08:00:00 | Power Unit #0x03 | AC lost | Asserted
@@ -180,6 +183,11 @@ class Fake:
     """Bmc.raw in-process from regs ("<bus> <addr> <code>" -> bytes, None = no answer; zeros otherwise)."""
 
     def __init__(self, case: unittest.TestCase):
+        common.raw_argv.cache_clear()
+        case.addCleanup(common.raw_argv.cache_clear)
+        no_rules = mock.patch.object(common, "sudo_rules", lambda: ())  # not the machine's own sudo list
+        no_rules.start()
+        case.addCleanup(no_rules.stop)
         tmp = tempfile.TemporaryDirectory()
         case.addCleanup(tmp.cleanup)
         self.d = Path(tmp.name)
@@ -816,8 +824,7 @@ User u may run the following commands on h:
         from diag import common
 
         self.common = common
-        common.sudo_rules.cache_clear()
-        self.addCleanup(common.sudo_rules.cache_clear)
+        fresh_sudo_cache(self)
         self.calls = []
 
     def run_(self, argv, **kw):
@@ -844,6 +851,149 @@ User u may run the following commands on h:
             self.assertTrue(ok("dmesg"))
             self.assertFalse(ok("dmesg", "-C"), '"" is no arguments')
             self.assertFalse(ok("journalctl"), "(operator) is not root; (ALL : ALL) ALL asks for a password")
+
+
+class TestListedCase(unittest.TestCase):
+    """sudo matches arguments case-sensitively and a node's list mixes cases: lower-case bus and address bytes
+    (0x0d), upper-case PMBus codes (0x7C). Every raw call must be sent in a spelling the list has."""
+
+    HSC2 = "79 58 55 57 59 88 8C 8B 97 46 4A FA FB A6 AF".split()
+    HSC1 = "7A 7B 7C 7D 7E 80".split()
+    CPLD = ("19", "1E", "1e", "2D")
+
+    @classmethod
+    def mixed(cls) -> list[str]:
+        """The raw rules of a list that spells the tray buses, addresses and CPLD registers in lower case and the HSC
+        and brick register codes in upper case; trays 3 and 4 also have their CPLD rows with an upper-case bus."""
+        rows = []
+        for bus in ("0x11", "0x13", "0x0d", "0x0f"):
+            for addr in ("0x40", "0x42"):
+                rows += [f"{bus} {addr} 0x02 0x{c}" for c in cls.HSC2] + [f"{bus} {addr} 0x01 0x{c}" for c in cls.HSC1]
+            rows += [f"{bus} 0x80 0x01 0x{c}" for c in cls.CPLD]
+        rows += [f"{b} 0x80 0x01 0x{c}" for b in ("0x0D", "0x0F") for c in cls.CPLD]
+        rows += ["0x09 0xec 0x01"] + [f"0x09 0xec 0x00 0x{1 << i:02x}" for i in range(8)] + ["0x09 0xec 0x00 0x00"]
+        rows += [f"0x09 {a} 0x02 0x{c}" for a in ("0xc0", "0xc2") for c in ("8B", "8C", "8D")]
+        rows += ["0x01 0x80 0x02 0x02", "0x01 0x80 0x03 0x08"]
+        return [f"raw 0x06 0x52 {r}" for r in rows]
+
+    def setUp(self):
+        from diag import common, hsc
+
+        self.common, self.hsc = common, hsc
+        fresh_sudo_cache(self)
+        self.sent, self.denied = [], []
+        self.euid = 1000
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def sudo(self, rules: list[str]):
+        """subprocess.run for a non-root user whose list is *rules*: `sudo -n -l` prints it, `sudo -n ipmitool raw ...`
+        runs only on an exact, case-sensitive match of a listed rule, else exits 1 as sudo does."""
+        listing = "User u may run the following commands on h:\n" + "".join(
+            f"    (root) NOPASSWD: /usr/bin/ipmitool {r}\n" for r in rules
+        )
+
+        def run(argv, **kw):
+            if argv == ["sudo", "-n", "-l"]:
+                return subprocess.CompletedProcess(argv, 0, stdout=listing, stderr="")
+            self.sent.append(argv)
+            if argv[:3] == ["sudo", "-n", "ipmitool"] and " ".join(argv[3:]) in rules:
+                words = argv[3:]
+                n = int(words[5], 16) if len(words) > 6 else 1  # a read's count; a mux call answers one byte
+                return subprocess.CompletedProcess(argv, 0, stdout=" ".join(["00"] * (n or 1)) + "\n", stderr="")
+            self.denied.append(argv)
+            return subprocess.CompletedProcess(argv, 1, stdout="", stderr="sudo: a password is required")
+
+        return (
+            mock.patch.object(subprocess, "run", run),
+            mock.patch.object(os, "geteuid", lambda: self.euid),
+            mock.patch.object(shutil, "which", lambda c: f"/usr/bin/{c}"),
+        )
+
+    def run_with(self, rules, fn):
+        p1, p2, p3 = self.sudo(rules)
+        with p1, p2, p3:
+            out = fn()
+        return out
+
+    def bmc(self):
+        return captures.Bmc(lock=str(self.tmp / "i2c.lock"))
+
+    def test_the_mixed_list_allows_every_hsc_register_of_trays_1_to_4(self):
+        got = self.run_with(self.mixed(), lambda: captures.read_regs(self.bmc(), list(captures.REG)))
+        self.assertEqual(len(got), 8)
+        self.assertEqual(self.denied, [])
+        for key, regs in got.items():
+            self.assertTrue(all(v is not None for v in regs.values()), (key, regs))
+        sent = {tuple(a[4:7]) for a in self.sent}
+        self.assertIn(("0x06", "0x52", "0x0d"), sent, "tray 3's bus byte is lower case, as listed")
+        self.assertNotIn(("0x06", "0x52", "0x0D"), sent)
+        self.assertTrue(any(a[-1] == "0x7C" for a in self.sent), "the register code is upper case, as listed")
+
+    def test_the_hsc_check_reads_status_word_and_input_on_every_tray(self):
+        def read():
+            return {
+                (t, a): (
+                    self.hsc._read_register(t, a, self.hsc.STATUS_WORD),
+                    self.hsc._read_register(t, a, self.hsc.STATUS_INPUT),
+                )
+                for t in self.hsc.HSC_BUS
+                for a in self.hsc.HSC_ADDRS
+            }
+
+        got = self.run_with(self.mixed(), read)
+        self.assertEqual(self.denied, [])
+        self.assertEqual(len(got), 8)
+        self.assertTrue(all(w is not None and i is not None for w, i in got.values()), got)
+
+    def test_the_brick_mux_and_brick_reads_are_allowed(self):
+        def go():
+            bmc = self.bmc()
+            ok = all(bmc.listed("raw", *self.common.raw_argv(*a)) for a in captures.BRICK_SUDO)
+            mux = [bmc.raw(0x06, 0x52, captures.BRICK_BUS, captures.BRICK_MUX, 0x01)]
+            mux += [bmc.raw(0x06, 0x52, captures.BRICK_BUS, captures.BRICK_MUX, 0x00, 1 << ch) for ch in range(4)]
+            mux += [bmc.read(captures.BRICK_BUS, a, (c, 2)) for a in (0xC0, 0xC2) for c in (0x8B, 0x8C, 0x8D)]
+            return ok, mux
+
+        ok, mux = self.run_with(self.mixed(), go)
+        self.assertTrue(ok, "the pass's own gate sees the mux as listed")
+        self.assertEqual(self.denied, [])
+        self.assertTrue(all(m is not None for m in mux), mux)
+
+    def test_an_all_lower_case_list_gets_lower_case_bytes(self):
+        rules = [r.lower() for r in self.mixed()]
+        got = self.run_with(rules, lambda: captures.read_regs(self.bmc(), list(captures.REG)))
+        self.assertEqual(self.denied, [])
+        self.assertTrue(all(v is not None for regs in got.values() for v in regs.values()))
+        self.assertTrue(any(a[-1] == "0x7c" for a in self.sent) and not any(a[-1] == "0x7C" for a in self.sent))
+
+    def test_a_list_with_only_upper_case_codes_is_not_sent_upper_case_buses(self):
+        rules = [r for r in self.mixed() if " 0x0D " not in r and " 0x0F " not in r]  # the only trays-3-4 rows: lower
+        self.run_with(rules, lambda: captures.read_regs(self.bmc(), ["STATUS_WORD", "STATUS_INPUT"], trays=(3, 4)))
+        self.assertEqual(self.denied, [])
+        self.assertEqual({a[6] for a in self.sent}, {"0x0d", "0x0f"})
+
+    def test_root_sends_lower_case_without_asking_sudo(self):
+        self.euid = 0
+        got = self.run_with(
+            [],
+            lambda: [self.common.raw_argv(0x06, 0x52, 0x0D, 0x40, 0x01, 0x7C), self.common.raw_argv(0x06, 0x52, 0x11)],
+        )
+        self.assertEqual(got, [("0x06", "0x52", "0x0d", "0x40", "0x01", "0x7c"), ("0x06", "0x52", "0x11")])
+        self.assertEqual(self.sent, [], "no sudo call")
+
+    def test_an_unlisted_call_falls_back_to_lower_case(self):
+        got = self.run_with(self.mixed(), lambda: self.common.raw_argv(0x06, 0x52, 0x0D, 0x40, 0x01, 0x99))
+        self.assertEqual(got, ("0x06", "0x52", "0x0d", "0x40", "0x01", "0x99"))
+
+    def test_the_standalone_cpld_reader_sends_a_listed_spelling_on_every_tray(self):
+        spec = importlib.util.spec_from_file_location("ub0_repro_t", SUITE_DIR / "galaxy" / "ub0_repro.py")
+        ub0 = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(ub0)
+        got = self.run_with(self.mixed(), lambda: ub0.cpld_read("sudo -n ipmitool"))
+        self.assertEqual(self.denied, [])
+        self.assertEqual(sorted(got), [1, 2, 3, 4])
+        self.assertTrue(all(v is not None for regs in got.values() for v in regs.values()), got)
 
 
 class TestVcore(unittest.TestCase):
