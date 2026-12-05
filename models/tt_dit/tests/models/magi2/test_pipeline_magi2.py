@@ -1091,10 +1091,11 @@ def test_moe_r2_step_time(mesh_device):
 
         from models.tt_dit.models.transformers.magi2 import moe_ring as mrmod
 
-        _mm = re.search(r"mring((?:[cpfbsgemtdlr]\d+)*)$", name)
+        _mm = re.search(r"mring((?:[cpfbsgemtdlrw]\d+)*)$", name)
         mrmod.MR["on"] = _mm is not None
         if _mm:
-            _opts = dict((k, int(v)) for k, v in re.findall(r"([cpfbsgemtdlr])(\d+)", _mm.group(1)))
+            _opts = dict((k, int(v)) for k, v in re.findall(r"([cpfbsgemtdlrw])(\d+)", _mm.group(1)))
+            mrmod.MR["pslow"] = _opts.get("w", 0)  # a70 s24 w<pct>: with r<k>, those rows' expert budget in %
             mrmod.MR["prow0"] = _opts.get("r", 0)  # a70 s24 r<k>: merged, grid rows below k without experts
             mrmod.MR["lag"] = _opts.get("l", 1)  # a70 s24 l<k>: merged combine of deal k - lag after deal k
             mrmod.MR["merged"] = int(bool(_opts.get("m", 0)))  # m1: merged work cores (mt from m<k> if k > 1)

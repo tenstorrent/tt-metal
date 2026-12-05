@@ -50,6 +50,15 @@ uint32_t deal(
     volatile tt_l1_ptr uint32_t* out,
     uint32_t* nunits,
     uint32_t* stats = nullptr) {  // !record: [most row tiles on a core, total units] of the deal
+    // a70 s24 EX_SLOW_FROM / EX_SLOW_PCT: deal cores from EX_SLOW_FROM on take EX_SLOW_PCT % of the budget (the
+    // moe_ring's grid rows next to the fabric run slower); default: every core the full budget
+#ifndef EX_SLOW_FROM
+#define EX_SLOW_FROM 0xFFFFFFFFu
+#define EX_SLOW_PCT 100
+#endif
+    const auto capof = [&](uint32_t c) -> uint32_t {
+        return c >= EX_SLOW_FROM ? budget * EX_SLOW_PCT / 100 : budget;
+    };
     uint32_t core = 0, rem = budget, units = 0;
     uint32_t core_tiles = 0, tiles_max = 0, units_all = 0;
     // a piece of k row tiles runs as ceil(k / mt_max) units, each reading the expert's weights once
@@ -62,16 +71,16 @@ uint32_t deal(
             uint32_t take;
             if (cost(t) <= rem) {
                 take = t;
-            } else if (rem >= wcost + 1 && 2 * rem >= budget) {
+            } else if (rem >= wcost + 1 && 2 * rem >= capof(core)) {
                 take = rem - wcost;
                 while (take > 1 && cost(take) > rem) {
                     --take;
                 }
             } else {
                 ++core;
-                rem = budget;
+                rem = capof(core);
                 core_tiles = 0;
-                if (budget < wcost + 1) {
+                if (rem < wcost + 1) {
                     return 0xFFFFFFFFu;  // a budget below one piece's cost never fits
                 }
 #if EX_GALLOP
@@ -114,7 +123,7 @@ uint32_t deal(
             rem -= cost(take);
             if (rem <= wcost) {
                 ++core;
-                rem = budget;
+                rem = capof(core);
                 core_tiles = 0;
             }
         }
@@ -125,7 +134,7 @@ uint32_t deal(
         stats[0] = tiles_max;
         stats[1] = units_all;
     }
-    return core + (rem < budget ? 1 : 0);
+    return core + (rem < capof(core) ? 1 : 0);
 }
 
 // Smallest budget whose deal fits on ncores cores, then this core's units. Returns the unit count.

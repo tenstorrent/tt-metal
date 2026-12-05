@@ -69,7 +69,9 @@ MR = {"on": os.environ.get("MAGI2_R2_MRING", "0") == "1", "calls": 0,
       # merged cores: the combine of deal k - lag after deal k (a lag of 2 hides the slowest core's deal k - 1)
       "lag": int(os.environ.get("MAGI2_MRING_LAG", "1")),
       # merged cores: grid rows below it run no experts (combine only)
-      "prow0": int(os.environ.get("MAGI2_MRING_PROW0", "0"))}  # fmt: skip
+      "prow0": int(os.environ.get("MAGI2_MRING_PROW0", "0")),
+      # with prow0: those rows' expert budget in percent of the others' (0: no experts there)
+      "pslow": int(os.environ.get("MAGI2_MRING_PSLOW", "0"))}  # fmt: skip
 SEM_X, SEM_AF, SEM_AB, SEM_Y, SEM_YDONE = 0, 1, 2, 3, 4
 CB_WSOFF, CB_RSCR = 12, 11
 CC_XRM, CC_W, CC_META, CC_SCR, CC_X, CC_OUT = 0, 1, 2, 3, 4, 16
@@ -191,7 +193,7 @@ def moe_ring(layout, x_heads: ttnn.Tensor, r2_all: ttnn.Tensor, xri: ttnn.Tensor
         c = {**c, "mt": MR["mt"]}  # (L1: the combine's buffers share the cores)
     if MR["emt"]:
         c = {**c, "mt": MR["emt"]}
-    key = ("mring", id(mesh), str(linear_fidelity()), split, MR["merged"], MR["cbuf"], MR["lag"], MR["prow0"], cst is not None, MR["hopg"], MR["ne"], MR["slots"], MR["ccols"], rc, MR["bank"], MR["fast"], int(bool(MR["stamp"])), hl, n, d, y_rows, pr, top_k, p_chunks,
+    key = ("mring", id(mesh), str(linear_fidelity()), split, MR["merged"], MR["cbuf"], MR["lag"], MR["prow0"], MR["pslow"], cst is not None, MR["hopg"], MR["ne"], MR["slots"], MR["ccols"], rc, MR["bank"], MR["fast"], int(bool(MR["stamp"])), hl, n, d, y_rows, pr, top_k, p_chunks,
            info.shape[-1], tuple(sorted((k, v) for k, v in c.items())), expert_kernel._layouts(io))  # fmt: skip
     hit = _PROGS.get(key)
     if hit is None:
@@ -266,6 +268,13 @@ def _build(layout, io, hl, n, d, r_rows, rf, pr, p_chunks, top_k, pack1, c, cst=
     # Ethernet row ran ~1.5x slower per expert row in 257541)
     prow0 = MR["prow0"] if merged else 0
     n_plan = ne if not prow0 else (gx - 1) * (gy - prow0) + max(0, (gy - nsend - split) - prow0)
+    # pslow (percent): those rows run experts too, last in each deal, at pslow % of the other cores' budget
+    pslow = MR["pslow"] if prow0 else 0
+    slow_defs = []
+    if pslow:
+        assert gy - nsend - split >= prow0, (gy, nsend, split, prow0)
+        slow_defs = [("EX_NFULL", str(n_plan)), ("EX_SLOW_FROM", str(n_plan)), ("EX_SLOW_PCT", str(pslow))]
+        n_plan = ne
     expert_cores = id_ranges(0, ne)
     comb_cores = expert_cores if merged else id_ranges(ne, last)
     senders = [ttnn.CoreCoord(gx - 1, gy - nsend + i) for i in range(nsend)]
@@ -298,7 +307,7 @@ def _build(layout, io, hl, n, d, r_rows, rf, pr, p_chunks, top_k, pack1, c, cst=
         ("EX_R", str(r_rows)), ("EX_SLOTSH", str(SLOTS)), ("EX_READY_SEM", str(SEM_X)), ("EX_RSCR", str(CB_RSCR)),
         ("EX_PLAN_BYTES", str(plan_bytes)), ("EX_HOPG", str(hopg)), ("EX_NPLAN", str(nplan)),
         ("EX_WSOFF_CB", str(CB_WSOFF)), ("EX_MRING", "1"), ("EX_YDONE_SEM", str(SEM_YDONE)),
-    ]  # fmt: skip
+    ] + slow_defs  # fmt: skip
 
     def cb(index, pages, dtype, page, cores):
         return ttnn.CBDescriptor(total_size=pages * page, core_ranges=cores, format_descriptors=[

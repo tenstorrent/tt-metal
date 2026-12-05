@@ -298,8 +298,15 @@ void kernel_main() {
 #define EX_PROW0 0
 #endif
             const uint32_t prow = get_absolute_logical_y();
-            const uint32_t pme = get_absolute_logical_x() * (EX_GRID_Y - EX_PROW0) + (prow - EX_PROW0);
-            if (prow >= EX_PROW0 && pme < EX_NCORES) {
+            uint32_t pme = get_absolute_logical_x() * (EX_GRID_Y - EX_PROW0) + (prow - EX_PROW0);
+            bool pin = prow >= EX_PROW0;
+#if defined(EX_NFULL)  // (EX_SLOW_FROM = EX_NFULL): the rows below EX_PROW0 last in the deal, at a reduced budget
+            if (!pin) {
+                pme = EX_NFULL + get_absolute_logical_x() * EX_PROW0 + prow;
+                pin = true;
+            }
+#endif
+            if (pin && pme < EX_NCORES) {
 #if EX_FASTPLAN  // a70: one deal pass per hop, no budget search (EX_FASTPLAN - 1 slack row tiles)
                 hunits = experts_plan::make_plan_fast(hc, EX_G, EX_N, EX_MTMAX, EX_WCOST, EX_NCORES, pme,
                                                       EX_FASTPLAN - 1, hp + 1);
