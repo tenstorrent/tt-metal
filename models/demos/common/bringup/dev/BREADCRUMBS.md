@@ -3399,3 +3399,23 @@ folder, and every op it forks, copies to extend or copies to use as-is is create
   the model's load before the test, and in the load itself, passes; a never-run function still fails; the resident
   runner: the load and threads of an earlier run count for the isolation run, the process serves the next traced
   request, an untraced run quiets it and the next traced request needs a fresh process.
+
+## F342: an isolation unit run by `gate --unit` counts at --continue; HS.3's misses are real (DeepSeek-V4.1 HS.3, 2026-12-05)
+- HS.3's `gate --continue` (22:46) failed F339 after the overseer added tests/packed/test_served_isolation.py and ran it
+  alone (`gate HS.3 --unit HS.3#test_served_isolation`, 22:39-22:46). Suspected: the `--unit` run recorded no hits.
+  Checked: it did. results/HS.3.json, delta/HS.3.json and stamps/HS.3#test_served_isolation.json hold
+  `isolation_reach_test_served_isolation_tagentic_cc` (the metric carries the BRINGUP_POS_TOKENS suffix; the plugin
+  prints nothing to the log on success, so grepping the log finds nothing). run_units_only puts the tracer's env in
+  the unit's env, and the --continue judge unions the hits of every kept isolation unit (its report: "isolation units
+  HS.3#test_packed_fast_tier, HS.3#test_packed_deep_sweep, HS.3#test_served_isolation (5 test(s))"). The hits line up
+  with today's files (model files last written 22:37, before the unit ran).
+- The misses are real: none of the three isolation units ran those lines. _chain_plan's staged branch
+  (`first in self._engram_full and self.engram[first]._packed is not None`: chain_stage, _chain_job, upload) needs the
+  resident engram table, and none of the isolation units' commands sets DS41_ENGRAM_TABLE=resident (only test_no_rebuild,
+  test_packed_walls and test_skip_positions do); the first engram job was _after_chain. The other misses are the
+  blocking fallbacks the IDS_READ_ASYNC=on served path skips: packed_device.ids_from_input, ids_read.PendingIds.get /
+  resolve, TtDS41Model.embed's host-ids branch, DS41DeviceState.note_tokens and to_torch (not called). The served
+  test's chains_started / pending_ids show the chain ran, not that these functions ran.
+- No framework change. Selftest: test_isolation_reach.py::test_an_isolation_unit_run_by_gate_unit_counts_at_continue
+  (a gate fails F339, an isolation unit is added and run with `--unit`, its delta record holds its hits, --continue
+  keeps it and passes on both units' hits). Stamps: selftests only (NO_MEASURE); no key changes.

@@ -10,7 +10,7 @@ import json
 from models.demos.common.bringup.core import isolation
 from models.demos.common.bringup.core import metrics as M
 from models.demos.common.bringup.core import stamps
-from models.demos.common.bringup.core.gate import run_gate
+from models.demos.common.bringup.core.gate import gate_units, run_gate, run_name
 from models.demos.common.bringup.selftest.conftest import PY, record_cmd
 from models.demos.common.bringup.selftest.test_core import task
 
@@ -370,3 +370,41 @@ def test_the_marker_changes_no_stamp_key(sandbox):
     assert stamps.keys_at(spec.repo, "HEAD", spec)[1] == before[0]
     edit(sandbox, "assert impl.reached(1) == 2", "assert impl.reached(2) == 3", TEST)  # a real edit still counts
     assert stamps.code_key(spec.repo, spec) != before[0]
+
+
+TEST2 = f"{TOY}/tests/test_iso_served.py"
+TEST2_TEXT = (
+    TEST_TEXT.split("\n\n\ndef test_slots")[0].format(mark="True")
+    + "\n\n\ndef test_served():\n    assert impl.other(1) == 0\n"
+)
+RUN2 = RUN.replace(TEST, TEST2)
+
+
+def test_an_isolation_unit_run_by_gate_unit_counts_at_continue(sandbox):
+    """DeepSeek-V4.1 HS.3 (2026-12-05): an isolation unit added to a failed gate and run alone (`gate --unit`, its own
+    process) records its hits in its unit record (the delta), and `gate --continue` (every unit kept) judges the hits of
+    every kept isolation unit: the first unit's and the added one's."""
+    toy(sandbox)
+    edit(sandbox, "return x + 1", "return 1 + x")  # reached(): test_iso's test_slots
+    edit(sandbox, "return x - 1", "return -1 + x")  # other(): only the added unit's test reaches it
+    led = sandbox.tasks(task("A.1", RUN, paths=[TOY]))
+    res = run_gate(sandbox.spec, led, "A.1")
+    assert res.verdict == "FAIL" and any(f"not reached: {IMPL}:other" in ln for ln in res.lines), res.summary()
+
+    (sandbox.repo / TEST2).write_text(TEST2_TEXT)
+    led = sandbox.tasks(task("A.1", f"{RUN} && {RUN2}", paths=[TOY]))
+    units = [u for u, _ in gate_units(led.tasks()["A.1"], led.tasks())]
+    assert units == ["A.1#test_iso", "A.1#test_iso_served"], units
+    res = run_gate(sandbox.spec, led, "A.1", units=["A.1#test_iso_served"])  # gate A.1 --unit A.1#test_iso_served
+    assert res.verdict == "PASS", res.summary()
+    rec = stamps.Delta(sandbox.spec.run_dir(run_name(led)), "A.1").get("A.1#test_iso_served")
+    hits = rec["metrics"]["isolation_reach_test_iso_served"]
+    assert [t.rsplit("/", 1)[-1] for t in hits["tests"]] == ["test_iso_served.py::test_served"]
+    assert any(f.endswith(IMPL) and 8 in v for f, v in hits["hits"].items()), hits
+
+    # gate A.1 --continue: the added unit kept (not run again), judged with both units' hits (the first gate's one unit
+    # was named A.1, so A.1#test_iso runs here)
+    res = run_gate(sandbox.spec, led, "A.1")
+    assert res.verdict == "PASS", res.summary()
+    assert res.reused == ["A.1#test_iso_served"], res.summary()
+    assert any("2 changed function(s)" in ln and "A.1#test_iso, A.1#test_iso_served" in ln for ln in res.lines)
