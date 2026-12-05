@@ -1,3 +1,51 @@
+# Task 1327 state, run 4902 (12-05 11:50 PST) - read this first
+
+## Waiting on
+- blx04 job 032 (chain g, label `df2`, v1t) and job 033 (chain h, label `ed2`, old Eros), submitted 11:36 PST, 3 jobs
+  of other projects ahead. rc files `tt-project/state/runs/4902/{g,h}.rc`; records
+  `/home/smarton/fasth3/data/t1327/out/{df2,ed2}/`. Both run the land head 97b1dfc1ca7c with the env unset
+  (tree copy `/home/smarton/fasth3/data/t1327/tree-97b1dfc1ca7c`, change ledger #7430).
+- `ttp checks --detach` on 97b1dfc1ca7c: `ttp checks --result tt-project/state/runs/4902`.
+
+## Land branch `ttp/t1327-default-on-of-video-decode-tile-overlap--land` = origin/ltx-rt 91179de6a19a + 3 commits
+- 2f8438efdf11 a listed job's first 32 px decode releases the denoise traces first (job 019 pass)
+- e10321294504 ErosMax portrait 10 s (768x1344) and 5 s 16:9 at 32
+- 97b1dfc1ca7c old Eros 10 s 1344x768 at 32 (digest EROS_MAX_BETA7_FIX1 moved to policy.py)
+- 89 added lines. Test `test_policy_minimax_h3.py::test_vae_tile_overlap_is_32_only_for_a_listed_first_last_job_unless_the_switch_says`:
+  head 84 passed (with test_lowres_steps); base: e10321294504's test on 2f8438efdf11 code fails
+  `AssertionError: assert None == 32` (10 s 768x1344 row); head test on 2f8438efdf11 code fails
+  `AttributeError: ... policy has no attribute 'EROS_MAX_BETA7_FIX1'`.
+- Ponytail (opus, final diff): pass, two notes; `tt-project/state/runs/4902/ponytail.json` names 97b1dfc1ca7c.
+  A new run must copy that file into its own run dir (or rerun) before the push.
+
+## Next steps, in order
+1. `python3 tt-project/t1327/judge_default.py` (read-only): PASS needs every clip at decode_fields [32, True] with
+   the crc32 of its judged o32 clip. Note the `warm32` seconds of each label for sulphur (v1t: three decodes; old Eros:
+   one) and the decode seconds beside the 32 arm.
+2. If PASS and checks pass: from the land branch `ttp push --detach`; `ttp note "landed: <sha> ..."`.
+   If a cell fails: drop its commit, new head, rerun its label on the new head (chain cap 11, 9 used), checks again.
+3. One note to sulphur (reply chain of 0df8de149181fe7d): the commits as links, cells now 32 by default, each listed
+   job adds one decode to the load warm-up (measured seconds), off switch `H3_VAE_TILE_OVERLAP=64`, square and 15 s
+   stay 64, text and start-picture cells not measured. Ends `[Authored by AI]`.
+4. `bin/fasth3-gap-row vae-decode <saved s> <commit> 1327` for the new cells (old Eros 0.175 s; portrait 0.069 s;
+   5 s 0.085 s); `ttp obligation receipt o497`; `tp-commit --check`.
+5. Final result.json: per-cell table (below, unchanged), note ids 43fcb0507f1ab8ea, 3f1c41cda046e7c2,
+   9a07beaa040eddb0, 0df8de149181fe7d + the new one, follow-ups (two-pass 3 small + 1 full Euler row; text and
+   start-picture cells; the release helper dedupe), what changed for user msg 3283 (passing cells go default without
+   the user's word).
+
+## Cell table (seeds 44 and 42, hedgehog ex4 first+last, 4 Euler forwards, detail rows MARGIN=16)
+| cell | clip s 64 -> 32 | decode s 64 -> 32 | verdict |
+| ErosMax 10 s 1344x768 | 10.01 -> 9.79 | 1.29 -> 1.11 | pass, default landed 91179de6a19a |
+| old Eros 10 s 1344x768 | 9.702 -> 9.591 | 1.278 -> 1.103 | pass (bg 0.991/0.980, static 0.998/1.005, VBench no drop over 1%) |
+| ErosMax 10 s 768x1344 | 10.777 -> 10.704 | 2.106 -> 2.037 | pass (bg 0.967/0.919, static 1.016/1.152, VBench bg 0.8839->0.8771, 0.8883->0.8870) |
+| ErosMax 10 s 768x768 | 4.885 vs 4.938 | same output | pass, no gain: stays 64 |
+| ErosMax 5 s 1344x768 | 4.772 -> 4.734 | 0.694 -> 0.609 | pass (bg 0.993/1.005, static 0.997/0.998) |
+| ErosMax 15 s 1344x768 | 18.249 -> 17.946 | | FAIL row 1 on seed 42 (head pulse 9.597 px vs served 9.166): stays 64 |
+
+---
+(older state below)
+
 # Task 1327 state, run 4893 (12-05 10:55 PST) - read this first
 
 ## Waiting on
