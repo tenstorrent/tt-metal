@@ -167,7 +167,7 @@ def cross(args, mesh, st, ds, B):
     """served-path repro of decoding across vLLM block boundaries (1024 tokens = 8 device blocks of 128): active rows at
     --cross-pos (the other rows idle, pos -1), the block table holding only the blocks up to each row's current one, and
     a page-table reload (as generator._set_bt_rows: one host write, traces in flight) at the step a row enters its next
-    vLLM block; --cross-steps traced replays, non-blocking, a sync + progress line every 25 steps (a hang shows as the
+    vLLM block; --cross-steps traced replays, non-blocking, a sync + progress line every --cross-every steps (a hang shows as the
     last line). Checks: the device positions advance as tracked, the head's logits stay finite."""
     VB = 1024
     dpv = VB // 128  # device blocks per vLLM block
@@ -205,11 +205,12 @@ def cross(args, mesh, st, ds, B):
                 have[u] = cur[u] // VB + 1
             st.set_block_table(table())  # as the served reload: host write between non-blocking replays
             reloads += 1
-            print(f"[cross] step {s}: rows {new} enter vLLM block {[cur[u] // VB for u in new]} (pos "
-                  f"{[cur[u] for u in new]}): page-table reload", flush=True)  # fmt: skip
+            if reloads <= 20 or reloads % 50 == 0:
+                print(f"[cross] step {s}: rows {new} enter vLLM block {[cur[u] // VB for u in new]} (pos "
+                      f"{[cur[u] for u in new]}): page-table reload {reloads}", flush=True)  # fmt: skip
         ds.replay(blocking=False)
         cur = [c + 1 for c in cur]
-        if (s + 1) % 25 == 0 or s + 1 == args.cross_steps:
+        if (s + 1) % args.cross_every == 0 or s + 1 == args.cross_steps:
             ttnn.synchronize_device(mesh)
             dev = st.decode.get(0)
             got = [int(dev[u, HS.S_POS]) for u in range(na)]
@@ -600,6 +601,7 @@ def main():
                    help="served repro: active rows' positions (comma list; other rows idle), page-table growth across "
                    "vLLM 1024-token blocks (fill: --time-pos >= the largest, with --fill)")  # fmt: skip
     p.add_argument("--cross-steps", type=int, default=600)
+    p.add_argument("--cross-every", type=int, default=25, help="--cross-pos: sync + progress line every N steps")
     p.add_argument("--per-layer", action="store_true", help="diagnostic: stream pcc after every layer (host dispatch)")
     p.add_argument("--forced", action="store_true", help="--per-layer: each layer's input = its golden stream_in")
     ok = run(p.parse_args())

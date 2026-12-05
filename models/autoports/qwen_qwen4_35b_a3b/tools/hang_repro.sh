@@ -1,0 +1,72 @@
+#!/bin/bash
+# Decode-hang repro for the served gpqa_cut8_172k stop (B=8, 3 active rows, ~102.4K, page-table reloads): the
+# vLLM-block crossing cases first (test_decode_stack --cross-pos), then fixed-position traced timing at long context.
+# A stall monitor runs live tt-triage once per case when the case prints nothing for STALL_S (default 120 s, under
+# devjob's HANG_S 300), so the dump shows which RISC waits on what before the watchdog kills the job.
+# Run from the repo root under devjob:
+#   PRIO=1 SNAPSHOT=1 HANG_S=300 bash models/autoports/qwen_qwen4_35b_a3b/tools/devjob.sh hang_repro 6000 \
+#     bash models/autoports/qwen_qwen4_35b_a3b/tools/hang_repro.sh <out_dir> [start_by_utc]
+set -u
+OUT=${1:-/tmp/hang_repro}
+START_BY=${2:-}
+STALL_S=${STALL_S:-120}
+mkdir -p "$OUT"
+cd "$(dirname "$0")/../../../.." || exit 1
+if [ -n "$START_BY" ] && [ "$(date +%s)" -gt "$(date -u -d "$START_BY" +%s)" ]; then
+  echo "GATE: past $START_BY, not run"
+  exit 0
+fi
+M=models.autoports.qwen_qwen4_35b_a3b.tests
+BASE="python -m $M.test_decode_stack --layers 0-39 --steps 1 --tiny --head --trace --max-ctx 172032 --fill"
+CROSS="$BASE --time-pos 102124 --cross-pos 101764,102088,102124 --cross-steps 800"
+FIXED="$BASE --time-iters 200 --distinct"
+
+run_case() {  # name, command...: the case's output goes to the job log (devjob's hang watchdog sees it) and a file
+  local name=$1
+  shift
+  local log="$OUT/$name.log"
+  echo "RUN $name"
+  : > "$log"
+  "$@" > >(tee "$log") 2>&1 &
+  local pid=$! triaged=0
+  while kill -0 $pid 2>/dev/null; do
+    sleep 10
+    local age=$(( $(date +%s) - $(stat -c %Y "$log") ))
+    if [ $triaged = 0 ] && [ $age -ge "$STALL_S" ]; then
+      triaged=1
+      echo "[stall] $name: no output for ${age} s: live tt-triage -> $OUT/${name}_triage.*"
+      timeout 150 python3 tools/tt-triage.py --disable-progress --disable-colors \
+        --llm-output-path="$OUT/${name}_triage.csv" --triage-summary-path="$OUT/${name}_triage_summary.txt" \
+        > "$OUT/${name}_triage.txt" 2>&1
+      echo "[stall] tt-triage rc=$? ($(wc -l < "$OUT/${name}_triage.txt") lines)"
+      grep -iE "waiting|stuck|hang|FAIL" "$OUT/${name}_triage_summary.txt" 2>/dev/null | head -n 20
+    fi
+  done
+  wait $pid
+  local rc=$?
+  echo "rc=$rc ($name)"
+  return $rc
+}
+
+run_case CROSS_B8 $CROSS --B 8; c8=$?
+run_case CROSS_B3 $CROSS --B 3; c3=$?
+run_case HANG_B8_100000 $FIXED --B 8 --time-pos 100000
+run_case HANG_B8_131072 $FIXED --B 8 --time-pos 131072
+run_case HANG_B3_100000 $FIXED --B 3 --time-pos 100000
+# step count, not position: the served run made ~100-110K consecutive replays with no prefill between. One trace, B=8
+# with 3 active rows from 4096, LONG_STEPS (default 140000) replays without a reset (positions reach ~144K, page-table
+# reloads every 1024 steps as served). Only when both crossing cases passed, and only if it can end by LONG_END_BY
+# (default 09:00Z 12-06) at LONG_EST_S (default 2700 s)
+LONG_STEPS=${LONG_STEPS:-140000}
+LONG_END_BY=${LONG_END_BY:-2026-12-06 09:00}
+LONG_EST_S=${LONG_EST_S:-2700}
+if [ $c8 = 0 ] && [ $c3 = 0 ]; then
+  if [ $(( $(date +%s) + LONG_EST_S )) -le "$(date -u -d "$LONG_END_BY" +%s)" ]; then
+    run_case LONG_B8 $BASE --time-pos 4300 --cross-pos 4096,4200,4300 --cross-steps "$LONG_STEPS" --cross-every 1000 --B 8
+  else
+    echo "LONG_B8: skipped (would not end by $LONG_END_BY)"
+  fi
+else
+  echo "LONG_B8: skipped (a crossing case failed: rc $c8 / $c3)"
+fi
+echo "hang_repro done"
