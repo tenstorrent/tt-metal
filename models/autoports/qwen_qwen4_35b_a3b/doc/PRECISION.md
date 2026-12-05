@@ -210,3 +210,19 @@ the rule (q / k / v bf16, in_proj bf8 weights): at 2048 tokens, where TF32 drift
 0.0158 vs fp32 for every chunking. The op fed the fp32 reference q / k / v / g / beta gives 0.0027 at 1K
 (tests/test_gdn_long), so the rule itself is not the limit. Not fixed: it would take fp32 GDN projections
 (in_proj bf16 or wider, conv output fp32).
+
+Deep layers (2026-12-05, CPU only): after the 32K "long" prompt, the device GDN state is further from fp32 when built
+by prefill than when built by decode at L18-L32 (ratio 1.15-1.28; L21 0.128 vs 0.105, L24 0.135 vs 0.113; median over
+layers 1.09). Is the layer's own GDN prefill the cause? L21 emulated on CPU from the fp32 L21 input x (layers 0-20 in
+fp32 over the 32768 tokens; chip 0 heads; S and core output vs the fp32 layer):
+| L21 GDN prefill variant | S rel | core_out rel |
+|---|---|---|
+| (a) as shipped: x bf16, in_proj bf8, proj / conv outputs bf16, chunk core TF32 operands + fp32 state | 0.0094 | 0.0106 |
+| (b) proj / conv outputs fp32 (x bf16, in_proj bf8 kept: decode has the same) | 0.0087 | |
+| (c) chunk core all fp32 (proj as shipped) | 0.0093 | 0.0106 |
+| only the outputs bf16 (x / W fp32) | 0.0030 | |
+| only the core TF32 (inputs fp32) | 0.0012 | 0.0015 |
+Neither (b) nor (c) helps: the layer's own op adds <= 0.0094, set by the x bf16 / in_proj bf8 inputs it shares with
+decode, against a pf-vs-dec gap of ~0.07 in quadrature (0.128 vs 0.105). The extra distance arrives with L21's input
+stream, i.e. from upstream prefill stages (GR / inject / MoE / QSA / earlier GDN outputs), not from the GDN prefill op.
+Not changed. Scripts: scratchpad cap_l21.py / emu_l21.py (inputs /home/ubuntu/bringup/ref/gdn_l21/).

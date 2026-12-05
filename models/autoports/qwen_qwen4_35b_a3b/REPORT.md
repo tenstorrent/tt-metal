@@ -214,8 +214,9 @@ rows all in bounds:
 misses (vs decode-built) are all fp32 near-ties (top-1 / top-2 margin < 0.5) with no clustering by position or chunk
 boundary; the KL excess sits in ~10 positions. GDN state S after the prompt vs fp32, prefill-built / decode-built
 distance ratio per layer: median 1.09, 1.15-1.28 at L18-L32 (L21 0.128 vs 0.105, L24 0.135 vs 0.113): prefill leaves
-the deep GDN states 10-25 % further from fp32 than decode, a named precision lever (CPU emulation of the L21 prefill
-variants in progress; doc/PRECISION.md).
+the deep GDN states 10-25 % further from fp32 than decode, a named precision lever. CPU emulation of L21 from fp32 inputs:
+the layer's own GDN prefill adds <= 0.0094 (fp32 projections or an fp32 chunk core: no gain), so the extra distance
+comes with the layer's input stream from upstream prefill stages (doc/PRECISION.md).
 
 ## 5. Evals vs the card
 - gpqa10, B=1 served (gpqa10_b1_park556; snapshot 38ad2d1d47f: park_l1 fix 556291403ab, prefill buckets on, interim
