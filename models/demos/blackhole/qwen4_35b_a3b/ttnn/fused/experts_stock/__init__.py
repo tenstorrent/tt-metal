@@ -9,18 +9,25 @@ weighted full-hidden partial [1,1,32,H] (the sub-block all-reduce is NOT part of
 main ``qwen38_flash_next/ttnn/moe.py`` (``_moe_compute``, local combine + ``deepseek_moe_fast_reduce_nc_fused``) and
 the 1x1 explicit-axis case of ``tests/ttnn/nightly/unit_tests/operations/experimental/test_moe_compute_single_card.py``.
 
-Literals below come from qwen4_research/qwen4_model_spec.md (PKG-SKELETON ``config.py`` has not landed): this is the one
-local constants place of this task.
+Geometry comes from ``Qwen4Config`` (``moe_layout``/``chip_slice``), the reference is the PKG-SKELETON oracle
+``tt/moe.py`` (``Moe._routed`` restricted to this chip's experts and intermediate slice), routing scores use
+``reference.router_topk``.
 """
 
 from __future__ import annotations
 
+import functools
+import os
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from pathlib import Path
 
 import torch
 
 import ttnn
+from models.demos.blackhole.qwen4_35b_a3b.config import Qwen4Config
+from models.demos.blackhole.qwen4_35b_a3b.reference import router_topk
+from models.demos.blackhole.qwen4_35b_a3b.tt.moe import Moe, MoeRouting, MoeWeights
 from ttnn.experimental.moe_compute_utils import (
     auto_output_width_shard_dim,
     get_weight_core_shard_maps,
@@ -30,25 +37,61 @@ from ttnn.experimental.moe_compute_utils import (
 )
 from ttnn.operations.ccl import MoEActivationFunction
 
-HIDDEN = 2048
-TOKENS = 32  # decode batch B
-TOP_K = 8
-GLOBAL_EXPERTS = 256
-TILE = 32
+TOKENS = 32  # decode batch B (a product choice, not a config field)
+SNAPSHOT_CONFIG = os.environ.get(
+    "QWEN4_CONFIG",
+    str(
+        Path.home()
+        / ".cache/huggingface/hub/models--Qwen--Qwen4-35B-A3B/snapshots/849378c8db0d4537b7c6731738147378729d8920/config.json"
+    ),
+)
+
+
+@functools.cache
+def load_config() -> Qwen4Config:
+    return Qwen4Config.from_json(SNAPSHOT_CONFIG)
 
 
 @dataclass(frozen=True)
 class Geo:
-    """One chip's expert block: ``local_experts`` experts [local_lo, local_lo + local_experts) of ``global_experts``,
-    each holding ``inter`` intermediate columns."""
+    """One chip's expert block: experts [local_lo, local_lo + local_experts) of ``global_experts``, each holding the
+    intermediate columns [inter_lo, inter_lo + inter) of ``full_inter``."""
 
-    inter: int = 512
-    local_experts: int = 64
-    local_lo: int = 64  # chip 1 of EP4 owns experts 64..127
-    global_experts: int = GLOBAL_EXPERTS
-    hidden: int = HIDDEN
+    cfg: Qwen4Config = field(repr=False)
+    local_experts: int
+    local_lo: int
+    inter: int
+    inter_lo: int
     tokens: int = TOKENS
-    top_k: int = TOP_K
+
+    @classmethod
+    def from_config(cls, cfg: Qwen4Config, ep: int, chip: int, chips: int = 4, tokens: int = TOKENS) -> "Geo":
+        (e_lo, e_hi), (i_lo, i_hi) = cfg.moe_layout(chips, ep).chip_slice(chip)
+        return cls(cfg, e_hi - e_lo, e_lo, i_hi - i_lo, i_lo, tokens)
+
+    @property
+    def hidden(self) -> int:
+        return self.cfg.hidden_size
+
+    @property
+    def top_k(self) -> int:
+        return self.cfg.top_k
+
+    @property
+    def global_experts(self) -> int:
+        return self.cfg.num_experts
+
+    @property
+    def full_inter(self) -> int:
+        return self.cfg.expert_intermediate_size
+
+    @property
+    def expert_range(self) -> tuple[int, int]:
+        return self.local_lo, self.local_lo + self.local_experts
+
+    @property
+    def inter_range(self) -> tuple[int, int]:
+        return self.inter_lo, self.inter_lo + self.inter
 
     @property
     def expert_bytes_bfp4(self) -> int:
@@ -63,18 +106,23 @@ class Geo:
         return self.local_experts * (1 - (1 - self.top_k / self.global_experts) ** self.tokens)
 
 
-EP4 = Geo()  # whole experts, inter 512, 64 per chip
-EP2TP2 = Geo(inter=256, local_experts=128, local_lo=0)  # a TP2 half of each of 128 experts (EP2 group)
+def ep4(chip: int = 1) -> Geo:
+    """Whole experts, 64 per chip (chip 1 owns experts 64..127)."""
+    return Geo.from_config(load_config(), ep=4, chip=chip)
+
+
+def ep2tp2(chip: int = 0) -> Geo:
+    """EP2 x TP2: the TP2 half (intermediate 256 = 8 tiles) of each of the 128 experts of one EP group."""
+    return Geo.from_config(load_config(), ep=2, chip=chip)
 
 
 # ------------------------------------------------------------------ routing (host)
 
 
-def _scores_from_logits(logits: torch.Tensor, k: int):
-    """softmax over all experts, top-k, renormalise (norm_topk_prob=True)."""
-    probs = torch.softmax(logits.float(), dim=-1)
-    vals, idx = torch.topk(probs, k, dim=-1)
-    return idx.to(torch.int32), (vals / vals.sum(-1, keepdim=True)).to(torch.bfloat16)
+def _scores_from_logits(logits: torch.Tensor, k: int, norm: bool = True):
+    """softmax over all experts, top-k, renormalise: the oracle's ``router_topk`` (norm_topk_prob=True)."""
+    scores, idx = router_topk(logits, k, norm)
+    return idx.to(torch.int32), scores.to(torch.bfloat16)
 
 
 def route_random(gen: torch.Generator, geo: Geo, hot_bias: dict[int, float] | None = None, spread: float = 0.0):
@@ -84,7 +132,7 @@ def route_random(gen: torch.Generator, geo: Geo, hot_bias: dict[int, float] | No
         logits = logits + spread * torch.randn(1, geo.global_experts, generator=gen)
     for e, b in (hot_bias or {}).items():
         logits[:, e] += b
-    return _scores_from_logits(logits, geo.top_k)
+    return _scores_from_logits(logits, geo.top_k, geo.cfg.norm_topk_prob)
 
 
 def route_all_on(geo: Geo, gen: torch.Generator, experts_used: int | None = None):
@@ -136,13 +184,19 @@ def routed_rows(idx: torch.Tensor, geo: Geo) -> int:
 
 
 def make_weights(geo: Geo, seed: int = 0):
-    """Random expert weights of std 1/sqrt(fan_in); torch layout [1, E, K, N] as the moe_compute packers take them."""
+    """Random expert weights of std 1/sqrt(fan_in) at the FULL intermediate width, torch layout [1, E, K, N] (what the
+    moe_compute packers take); the chip's TP slice is ``slice_weights``."""
     g = torch.Generator().manual_seed(seed)
-    e, h, n = geo.local_experts, geo.hidden, geo.inter
+    e, h, n = geo.local_experts, geo.hidden, geo.full_inter
     w0 = (torch.randn(1, e, h, n, generator=g) * h**-0.5).to(torch.bfloat16)
     w1 = (torch.randn(1, e, h, n, generator=g) * h**-0.5).to(torch.bfloat16)
     w2 = (torch.randn(1, e, n, h, generator=g) * n**-0.5).to(torch.bfloat16)
     return w0, w1, w2
+
+
+def slice_weights(geo: Geo, w0, w1, w2):
+    a, b = geo.inter_range
+    return w0[..., a:b].contiguous(), w1[..., a:b].contiguous(), w2[:, :, a:b, :].contiguous()
 
 
 def quantize_like_device(w: torch.Tensor, dtype) -> torch.Tensor:
@@ -152,16 +206,29 @@ def quantize_like_device(w: torch.Tensor, dtype) -> torch.Tensor:
     return ttnn.to_torch(ttnn.from_torch(w, dtype=dtype, layout=ttnn.TILE_LAYOUT)).to(torch.bfloat16)
 
 
-def reference_partial(x, idx, scores, w0, w1, w2, geo: Geo, tp_half: bool = False) -> torch.Tensor:
-    """sum_k score[t,k] * Expert_e(x[t]) over the experts this chip holds, fp32, plain torch. [tokens, hidden]."""
-    out = torch.zeros(geo.tokens, geo.hidden, dtype=torch.float32)
-    local = idx.long() - geo.local_lo
-    xf = x.float()
-    for e in torch.unique(local[(local >= 0) & (local < geo.local_experts)]).tolist():
-        t, k = (local == e).nonzero(as_tuple=True)
-        h = torch.nn.functional.silu(xf[t] @ w0[0, e].float()) * (xf[t] @ w1[0, e].float())
-        out.index_add_(0, t, scores[t, k].float()[:, None] * (h @ w2[0, e].float()))
-    return out
+class OracleSource:
+    """Serves the HF-layout expert tensors the oracle reads (``gate_up_proj [E, 2I, H]`` = gate rows then up rows,
+    ``down_proj [E, H, I]``) for the resident experts only, in fp32, from the [1, E, K, N] test weights."""
+
+    def __init__(self, geo: Geo, w0, w1, w2):
+        self.geo, self.w0, self.w1, self.w2 = geo, w0, w1, w2
+
+    def tensor_slice(self, name: str, selection) -> torch.Tensor:
+        e = selection[0].start - self.geo.local_lo
+        assert 0 <= e < self.geo.local_experts, f"oracle asked for expert {selection[0].start} this chip does not hold"
+        if name.endswith("gate_up_proj"):
+            return torch.cat([self.w0[0, e].T, self.w1[0, e].T], dim=0).float()[None]
+        if name.endswith("down_proj"):
+            return self.w2[0, e].T.float()[None]
+        raise KeyError(name)
+
+
+def reference_partial(x, idx, scores, w0, w1, w2, geo: Geo) -> torch.Tensor:
+    """The oracle's routed output over this chip's experts and intermediate slice, fp32: [tokens, hidden].  ``w*`` are
+    the FULL-width weights (``make_weights`` / ``quantize_like_device`` of them)."""
+    moe = Moe(MoeWeights(OracleSource(geo, w0, w1, w2), geo.cfg, "oracle"))
+    routing = MoeRouting(None, scores.float(), idx.long())
+    return moe._routed(x.float(), routing, experts=geo.expert_range, inter=geo.inter_range)
 
 
 def pcc(a: torch.Tensor, b: torch.Tensor) -> float:
@@ -179,7 +246,7 @@ class StockExperts:
     def __init__(
         self,
         mesh,
-        geo: Geo = EP4,
+        geo: Geo,
         wdtype=ttnn.bfloat4_b,
         seed: int = 0,
         weights=None,
@@ -191,16 +258,17 @@ class StockExperts:
         rep = ttnn.ReplicateTensorToMesh(mesh)
         self._rep = rep
         h, n, e = geo.hidden, geo.inter, geo.local_experts
-        self.w0, self.w1, self.w2 = weights if weights is not None else make_weights(geo, seed)
+        self.w0, self.w1, self.w2 = weights if weights is not None else make_weights(geo, seed)  # full width
+        dev_w0, dev_w1, dev_w2 = slice_weights(geo, self.w0, self.w1, self.w2)
         w01_map, w2_map, dram_crs = get_weight_core_shard_maps(mesh, h, n)
         self.ring = len(w01_map)
         w01_cfg, w2_cfg, _, _ = get_weight_mem_configs(1, e, h, n, w01_map, w2_map, dram_crs, has_bias=False)
-        p01 = prepare_w0_w1_tensor_for_moe_compute(self.w0, self.w1, 1, e, h, n, w01_map)
+        p01 = prepare_w0_w1_tensor_for_moe_compute(dev_w0, dev_w1, 1, e, h, n, w01_map)
         self.tt_w01 = ttnn.from_torch(
             p01, dtype=wdtype, device=mesh, layout=ttnn.TILE_LAYOUT, memory_config=w01_cfg, mesh_mapper=rep
         )
         del p01
-        p2 = prepare_w2_tensor_for_moe_compute(self.w2, 1, e, n, h, w2_map, w01_map)
+        p2 = prepare_w2_tensor_for_moe_compute(dev_w2, 1, e, n, h, w2_map, w01_map)
         self.tt_w2 = ttnn.from_torch(
             p2, dtype=wdtype, device=mesh, layout=ttnn.TILE_LAYOUT, memory_config=w2_cfg, mesh_mapper=rep
         )

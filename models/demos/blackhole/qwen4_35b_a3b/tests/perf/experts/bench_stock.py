@@ -31,7 +31,7 @@ ap.add_argument("--out", required=True)
 ap.add_argument("--tag", default="")
 a = ap.parse_args()
 
-geo = es.EP4 if a.geo == "ep4" else es.EP2TP2
+geo = es.ep4() if a.geo == "ep4" else es.ep2tp2()
 wdt = {"bfp4": ttnn.bfloat4_b, "bfp8": ttnn.bfloat8_b}[a.wdtype]
 fo = open(a.out, "a")
 commit = subprocess.run(
