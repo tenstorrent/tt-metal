@@ -58,3 +58,65 @@ def test_dram_fits():
         pm.dram_gib("C1", 32768)["free"] < 3
     )  # replicated experts do not leave room for 32K context + a 2048-token chunk
     assert pm.routing(128)[0] < pm.routing(1024)[0] < 256
+
+
+# ---- layout shootout (prefill_layouts.py): measured one-chip tables + the ranking invariants the decision rests on
+import prefill_layouts as pl  # noqa: E402
+
+
+def test_measured_tables_load_and_interpolate():
+    assert pl.DENSE and pl.SCAN and pl.SDPA_EFF and pl.HCP  # b6/e1/*.jsonl are present
+    st = pl.STK["S1"]
+    assert abs(pl.dense_us("gdn_in_tp4", 512, st) - 88.0) < 5.0  # e1_dense.py: 88 us (auto cfg) at M=512
+    assert pl.dense_us("gdn_in_full", 1024, st) < 4 * pl.dense_us(
+        "gdn_in_tp4", 1024, st
+    )  # full width is more efficient per flop than the TP4 shard
+    assert abs(pl.scan_meas(4, 2048, 8) - 451.07) < 1.0  # BH=32, T=2048 measured
+    assert pl.scan_meas(1, 1024, 32) == pl.scan_meas(4, 1024, 8)  # the stock op depends on BH only
+    assert pl.sdpa_tf(8) < pl.sdpa_tf(64) < pl.sdpa_tf(256) + 1e-9  # utilisation grows with parallel work units
+
+
+def test_moe_tiers_order_and_measured_anchors():
+    s0, u, k = pl.STOCK128_US, pl.UNIFIED_US, pl.PACKED_US
+    a = 47  # active experts of one 128-token call
+    assert abs(s0[0] + s0[1] * a - 402.0) < 6.0  # stock128 block, e1 draw A=47: 402.5 us
+
+    def uni(A, P):
+        return u[0] * A + max(u[1], u[2] * P - u[3])
+
+    assert abs(uni(60, 10070) - 1771.5) / 1771.5 < 0.08  # unified op, 4096 tokens on 64 local experts
+    assert abs(uni(230, 32768) - 6396.4) / 6396.4 < 0.08  # 256 local experts, 4096 tokens (DP4-replicated case)
+    assert abs(uni(232, 262144) - 18964.3) / 18964.3 < 0.08
+    assert (
+        k[0] + 60 * max(k[1], k[2] * 168) + pl.MOE_GLUE_US_PER_TOKEN["packed"] * 4096
+        < uni(60, 10070) + pl.MOE_GLUE_US_PER_TOKEN["unified"] * 4096
+    )
+
+
+def test_layout_ranking_invariants():
+    for stack, kern in (("S0", False), ("S1U", False), ("S1", True)):
+        rows = {n: r["max"][0] for n, r in pl.rank_rows(stack, 1, 8192, kern) if "max" in r}
+        assert min(rows, key=rows.get) == "L4 SP4"  # one prompt: sequence sharding wins in every MoE tier
+        assert rows["L4 SP4"] < rows["L2 TP4+seqres"] < rows["L1 TP4"]
+        assert rows.get(pl.DP4_REPL, 1e9) > 1.5 * rows["L4 SP4"]  # a one-chip-per-prompt layout idles 3 chips at U=1
+    # the unified op needs the per-expert copy (x4 when experts are replicated): DP4-replicated cannot fit
+    d = pl.dram_check((4, 1, 1), next(pl.options_for((4, 1, 1), None, {"moe_group": 1})), "S1U", 8192, 4, 2048)
+    assert d["free"] < 0
+    d4 = pl.dram_check((1, 4, 1), next(pl.options_for((1, 4, 1), None, None)), "S1U", 32768, 1, 2048)
+    assert d4["free"] > 5.0
+
+
+def test_ring_fit_reproduces_window_points_and_a2a_choice():
+    if not pl.RING_FIT_APPLIED:  # ring window files absent (a fresh checkout): nothing to check
+        return
+    for kind, nbytes, us in (
+        ("ar", 33554432, 519.2),
+        ("rs", 33554432, 306.3),
+        ("ag", 33554432, 218.5),
+    ):  # b6/ring/ring4.jsonl, 32 MB per-chip tensor
+        assert abs(pl.ring(kind, nbytes) - us) / us < 0.10
+    held = 17.0e6  # one 4096-token chunk of q|k|v|g|beta held per chip
+    stock = pl.A2A_FIXED[4] + pl.A2A_BYTES_FACTOR * 0.75 * held / pl.HW["link_rs"][1] * 1e6
+    assert 1300 < stock < 1700  # stock all_to_all_async at 11.6 GB/s of held bytes: ~1.5 ms
+    assert pl.coll("a2a", 4, held) < 0.5 * stock  # the all-gather based re-shard is chosen (>= 2x faster)
+    assert pl.coll("a2a", 2, held) > 0  # pair: all-gather based only (the stock op is Ring-only)
