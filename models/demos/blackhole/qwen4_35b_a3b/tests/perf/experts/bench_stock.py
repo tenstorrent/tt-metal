@@ -153,9 +153,6 @@ try:
             compute_kernel_config=ckc,
         )[0]
         t3 = (1, geo.tokens, geo.top_k)
-        flat = ttnn.reshape(se.out, (geo.top_k * geo.tokens, geo.hidden))
-        lean_tiled = ttnn.tilize(flat, memory_config=se.tile_mem, use_multicore=True)
-        lean_stack = ttnn.experimental.view(lean_tiled, (geo.top_k, 1, geo.tokens, geo.hidden))
         parts = {
             "fill": lambda: ttnn.fill(se.out, 0.0, output_tensor=se.out),
             "idx_to_l1": lambda: ttnn.to_memory_config(ttnn.reshape(se.idx, t3), se.routing_l1),
@@ -168,8 +165,6 @@ try:
             ),
             "fast_reduce_l1_in": lambda: reduce(stack),
             "fast_reduce_dram_in": lambda: reduce(stack_dram),
-            "tilize_lean": lambda: ttnn.tilize(flat, memory_config=se.tile_mem, use_multicore=True),
-            "fast_reduce_lean_in": lambda: reduce(lean_stack),
         }
         for name, fn in parts.items():
             first_ms, med, mn, mx = es.time_trace(mesh, fn, reps=a.reps, windows=a.windows)
