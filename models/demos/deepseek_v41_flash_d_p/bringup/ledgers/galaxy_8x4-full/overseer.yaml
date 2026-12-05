@@ -1240,6 +1240,56 @@ notes:
   t: '2026-12-03T01:32:10'
   text: 'The overseer stopped attempt 3 (overseer): framework gate bookkeeping (FIX.48 metrics), the test already passes:
     no agent attempt'
+- id: OV-119
+  tasks:
+  - KT.1
+  status: closed
+  t: '2026-12-04T11:15:19'
+  text: 'DS41-488 costs every task ~6 min: tests/packed/test_packed_fast_tier.py asserts wall <= 330 s where wall includes
+    the cold runtime.compile (kernel JIT) of a fresh process (PF.4 376 s / GP.2 355 s / SN.1 360 s, compile 95-109 s, every
+    isolation check 0). Change the budget to time the serving work, not the one-time compile: assert (wall - bench.compile_s)
+    <= 330, record packed_fast_tier_s as before plus packed_fast_tier_serving_s; keep every correctness assertion unchanged.
+    Update DS41-488 (Fix: line). Overseer decision (timing budget only, no accuracy limit touched).'
+  closed: '2026-12-04T14:30:26'
+  why_closed: moved to RS.1 (KT.1 rejected and reverted)
+- id: OV-120
+  tasks:
+  - RS.1
+  status: open
+  t: '2026-12-04T14:24:40'
+  text: 'Update known_issues DS41-490 (keep it: the v1 plan still over-fills early regions). Its Fix line is stale: GP.1
+    tried deadline-backwards placement + short-history cover; the exposed sends went to 0 but device stayed flat and walls
+    did not improve, because the plan added 1-4 gather-hide regions whose ops run on the 11 x 10 compute sub-device (DS41-493,
+    DS41-180). Rewrite Fix as: a plan change must weigh a new region''s cost (prefer phases that are regions already); see
+    results/GP.1_report.md. Also fold in KT.1''s correction where it applies: layer 2''s tails region computes ~0.21 ms
+    on the device (PK.2''s 1.0-1.3 ms was host enqueue). State only, no history wording, <= 600 chars.'
+- id: OV-121
+  tasks:
+  - RS.1
+  status: open
+  t: '2026-12-04T14:30:17'
+  text: 'Also in scope for RS.1 (same host-side gather path, same A/B switch is fine): KT.1 found layer 2 host-bound at
+    these histories, so source 2''s owned key send is launched onto an idle device and waits for its own launch on all 32
+    chips (0.20-0.28 ms). The owned sends'' Python geometry checks (tt/owned_gather.py _geom: str(memory_config()), shape,
+    dtype for out / first buffer / every entry) cost ~30-45 us a call on ~12 owned sends a chunk = ~0.4-0.5 ms host a chunk:
+    cache the per-geometry key and check entries by shape and dtype only (results/KT.1_report.md Answer 3). Bytes unchanged.'
+- id: OV-122
+  tasks:
+  - RS.1
+  status: open
+  t: '2026-12-04T14:30:25'
+  text: 'DS41-488 costs every task ~6 min: tests/packed/test_packed_fast_tier.py asserts wall <= 330 s where wall includes
+    the cold runtime.compile (kernel JIT) of a fresh process (PF.4 376 s / GP.2 355 s / SN.1 360 s, compile 95-109 s, every
+    isolation check 0). Change the budget to time the serving work: assert (wall - bench.compile_s) <= 330, record packed_fast_tier_serving_s
+    too; keep every correctness assertion unchanged; update DS41-488 (Fix: line). Overseer decision (timing budget only).
+    (Moved from OV-119: KT.1 was rejected.)'
+- id: OV-123
+  tasks:
+  - DT.1
+  status: open
+  t: '2026-12-04T23:43:28'
+  text: 'Small doc fix while you are in tt/settings.py: MOE_SHARED_OWNER_MOVE''s help text still says the default is all_to_all;
+    the default is fused since MX.1 (accepted). Make the text state the current default (state only, no history).'
 fixes:
 - id: FIX.1
   title: 'Owner order: no padding to get around a kernel limit'
