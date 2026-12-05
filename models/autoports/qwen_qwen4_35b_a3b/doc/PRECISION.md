@@ -177,7 +177,9 @@ Every short-text bucket passes. Defects:
   0-512 0.0394 / 94.79% vs bound 0.0500 / 93.79%; the earlier user-category row is not in this gate output). The fp32
   state is a clear gain and neutral on code (default flip: prefill agent); the long top-1 gap to the decode-built
   context (89.3 vs 94.3%) says something besides the L0-2 GDN prefill state still differs at 32K (QSA prefill or
-  deeper layers): open.
+  deeper layers): open. The long bucket has two parts: prefill-built vs decode-built (top-1 89.3 -> 94.3%, KL 0.0177 ->
+  0.0146) and decode-built vs the bound (the decode-built context is within the KL bound, 0.0146 vs 0.0162, but under
+  the top-1 bound, 94.31 vs 96.42%).
 - 8-16K bucket CLOSED (2026-12-05): scored on every position 8192..16398 (n 8207, all user text) of a decode-built run
   (--record-range 8192 16400, b97c3e7d1c6) against an fp32 reference regenerated for positions < 16400
   (precision_study --save-ref; vs the stored reference on the 120 shared positions KL mean 0.0026, max 0.10) and the
