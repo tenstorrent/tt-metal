@@ -57,6 +57,9 @@ def bindings():
         names |= {w for s in re.findall(r"import\s+\(([^)]*)\)", t, re.S) for w in re.split(r"[,\s]+", s) if w}
         names |= set(re.findall(r"\bas\s+(\w+)", t))
         names.add(p.stem)
+    names |= {
+        d.name for d in (ROOT / "ttnn/ttnn").rglob("*") if d.is_dir() and (d / "__init__.py").exists()
+    }  # subpackages
     cpp = {}
     for p in [*(ROOT / "tt_metal").rglob("*.hpp"), *(ROOT / "tt_metal").rglob("*.h"), *(ROOT / "ttnn").rglob("*.hpp")]:
         t = p.read_text(errors="ignore")
@@ -104,7 +107,7 @@ def main():
     if a.selftest:
         bad = ["ttnn.CoreType.Worker", "ttnn.SemaphoreDescriptr", "ttnn.MathFidelity.HiFi5", "mesh.no_such_method("]
         good = ["ttnn.CoreType.WORKER", "ttnn.SemaphoreDescriptor", "ttnn.MathFidelity.HiFi4", "ttnn.bfloat8_b",
-                "mesh.worker_core_from_logical_core("]  # fmt: skip
+                "mesh.worker_core_from_logical_core(", "from ttnn.tools.trace_allocation_tracker import x"]  # fmt: skip
         ok = all(check_text(t, names, enums, "self") for t in bad) and not any(
             check_text(t, names, enums, "self") for t in good
         )
