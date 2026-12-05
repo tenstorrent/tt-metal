@@ -20,6 +20,7 @@
 """
 
 import os
+import types
 
 import numpy as np
 import pytest
@@ -2162,6 +2163,172 @@ def test_apc_wrapper_order_and_no_hits(env):
     ]
     pp.abort(2)
     assert be.free_slots == [0]
+
+
+class StandInHitApc(StandInApc):
+    """+ hits (PoneApc's restore surface): begin at start > 0 -> (start, plan) with halo records A and B; restore_carry hands each part's
+    restored rows to on_part (PONE_APC_RING_PUT=0: the rows path), part B only when the plan has a B record; the hit's records stay pinned
+    until restored_done (apc_paged: halo_pins); park_record / park_plan as an APC park at a block end the request's hit published
+    """
+
+    def __init__(self, st, parts):
+        super().__init__(st)
+        self.parts, self.t_halo, self.cstage, self.hook = parts, 0.0, None, None
+        self.base, self.pinned = {}, set()
+
+    def begin(self, user, rid, start, total, nocommit):
+        self.calls.append(("begin", user, start))
+        if start <= 0:
+            return 0, None
+        self.base.setdefault(rid, 100_000 * (len(self.base) + 1))
+        self.pinned.add(rid)
+        return start, types.SimpleNamespace(rid=rid, hit_tokens=start, halo_a=1, halo_b=2, src_rid=None)
+
+    def restore_keys(self, user, plan, total):
+        self.calls.append(("keys", user, plan.hit_tokens))
+
+    def rows(self, rid, part, h):
+        return {
+            L: torch.full((1, 1, 128, W), float(self.base[rid] + h + 1000 * (part == "B") + L))
+            for L in self.parts[part]
+        }
+
+    def restore_carry(self, user, plan, put_carry=None, halo_dst=None, on_part=None, rows_only=False):
+        assert rows_only, "the rows path (PONE_APC_RING_PUT=0)"
+        assert getattr(plan, "own", False) or plan.rid in self.pinned, "a hit's records are pinned until restored_done"
+        for part, slot in (("A", plan.halo_a), ("B", plan.halo_b)):
+            if slot is not None and int(slot) >= 0:
+                on_part(part, plan.hit_tokens, list(self.parts[part]), self.rows(plan.rid, part, plan.hit_tokens))
+        self.calls.append(("carry", user, plan.hit_tokens))
+
+    def restore_host(self, user, plan, total, tokens):
+        self.calls.append(("host", user, plan.hit_tokens))
+
+    def restored_done(self, user, t0, apc_s=None):
+        self.pinned.discard(self.rid_of[int(user)])
+
+    def committing(self, user):
+        return False
+
+    def line(self):
+        return "pone APC: stand-in"
+
+    def park_record(self, user, end, rows):
+        return None  # (the hit's own record at its tip: kept)
+
+    def park_plan(self, user, end):
+        # (the request's own record at the park point: the hit's tip record here, B included; not a pending hit's pin)
+        return types.SimpleNamespace(rid=self.rid_of[int(user)], hit_tokens=int(end), halo_a=1, halo_b=2, own=True)
+
+
+def _hit_p(p):
+    """P's restore hooks on the fakes: carry_restored loads each layer's window carry at h (the rows given, or the switch halos / rings when
+    None) and leaves P's ring holding [h - 128, h) (load_ring_device); seed_history sets the slot's id history; every chunk records what it
+    consumed (the loaded carry, which it uses up, and the slot's history). -> the consumed list"""
+    loaded, seeded, consumed = {}, {}, []
+
+    def carry_restored(store, slot, part, h, layers, rows=None):
+        win = p.runtime.state(None, slot).window
+        for L in layers:
+            win[int(L)].ring.write(int(L), int(h) - 128, 128, int(h), None)
+        loaded.setdefault(slot, {})[part] = (
+            int(h),
+            None if rows is None else {int(L): rows[L].clone() for L in layers},
+        )
+
+    def seed_history(slot, tokens, h, spans=None, sent=None):
+        seeded[slot] = (int(h), torch.as_tensor(tokens).reshape(-1)[: int(h)].clone())
+
+    orig = p.runtime.prefill_chunk
+
+    def chunk(inp, kv, **k):
+        s = k["slot_id"]
+        consumed.append(
+            dict(
+                lo=k["actual_start"], hi=k["actual_end"], last=k["last"], loaded=loaded.pop(s, {}), seeded=seeded.get(s)
+            )
+        )
+        return orig(inp, kv, **k)
+
+    p.carry_restored, p.seed_history, p.runtime.prefill_chunk = carry_restored, seed_history, chunk
+    return consumed
+
+
+def _same_chunk_state(a, b):
+    assert (a["lo"], a["hi"], a["last"]) == (b["lo"], b["hi"], b["last"])
+    assert sorted(a["loaded"]) == sorted(b["loaded"]), (sorted(a["loaded"]), sorted(b["loaded"]))
+    for part in a["loaded"]:
+        (ha, ra), (hb, rb) = a["loaded"][part], b["loaded"][part]
+        assert ha == hb and (ra is None) == (rb is None), (part, ha, hb, ra is None, rb is None)
+        if ra is not None:
+            assert sorted(ra) == sorted(rb) and all(torch.equal(ra[L], rb[L]) for L in ra), part
+    assert a["seeded"][0] == b["seeded"][0] and torch.equal(a["seeded"][1], b["seeded"][1])
+
+
+@pytest.mark.parametrize("mode", ["auto", "apc"])
+@pytest.mark.parametrize("path", ["run", "preunpark"])
+def test_prebound_hit_parked_before_its_first_chunk_resumes_exactly(env, monkeypatch, path, mode):
+    """g4k5_b16_43 [M] (served, srpt + pre-bind + DEFER_REBUILD + switch halos, 12-05 02:05:33): request A is pre-bound at its APC hit h at a
+    decode step (its hit restore pending: the history seed + host state wait for the first chunk's tokens), the next prefill step admits a
+    shorter request B instead (srpt), whose begin parks A before A ran a chunk; B finishes; A's first piece must resume A exactly as if it
+    had never been parked: no 'holds no request in prefill' (ApcBackend.chunk ran the pending restore's seed_history before the wire had
+    re-bound A's P slot), and P's state at A's first chunk (the carry it loads, parts A AND B: the decoder carry its zone at the request's
+    start reads with PONE_TAIL_RESUME_B, which the switch halos never held; the slot's id history) equal to a run without the park, also
+    when A was pre-unparked at a decode step (no crash there, but part B was lost) and for an APC-record park (PONE_WIRE_PARK_MODE=apc)
+    """
+    from models.demos.blackhole.deepseek_v41_flash.tt.p_apc import ApcBackend
+
+    for k, v in (("PONE_WIRE_RESUME", "1"), ("PONE_WIRE_DEFER_REBUILD", "1"), ("PONE_TAIL_RESUME_B", "1"), ("PONE_APC_RING_PUT", "0"),
+                 ("PONE_WIRE_PARK_MODE", mode)):  # fmt: skip
+        monkeypatch.setenv(k, v)
+    # (A's suffix 1500 < 2668: its zone starts at h and reads the decoder carry restored at h)
+    hA, nA = 2 * CH, 2 * CH + 1500
+    hB, nB = 3 * CH, 3 * CH + 900
+    tA, tB = toks(61, nA), toks(62, nB)
+
+    def setup():
+        ft, m, p, st, tl, be = mk()
+        st.resume_ok = lambda: True
+        _deferring_store(st, pieces=3)
+        sh = st.switch_halos = type("H", (), {"held": {}})()
+        put0 = st.put_carry
+
+        def put_carry(L, rows, end, order="natural"):
+            sh.held[(st.binding.user, int(L))] = int(end)
+            return put0(L, rows, end, order)
+
+        st.put_carry = put_carry
+        consumed = _hit_p(p)
+        parts = {"A": [L for L in range(20)], "B": list(p.runtime.decoder)}
+        apc = StandInHitApc(st, parts)
+        wb = ApcBackend(be, apc, sizes=(CH,))
+        apc.rid_of = {5: "A", 2: "B"}
+        pp = pp_of(wb)
+        return be, wb, apc, pp, consumed
+
+    # the reference: A pre-bound, its first piece next
+    be0, wb0, apc0, pp0, ref = setup()
+    assert pp0.prebind(5, "A", hA, nA, tokens=tA) == hA
+    out0 = pp0.run([(5, tA, hA, nA)], {5: nA}, {5: True}, {5: "A"}, None, False)
+    assert ref[-1]["lo"] == hA and sorted(ref[-1]["loaded"]) == ["A", "B"]
+    # the park: A pre-bound, B (another hit) admitted first parks A before A's first chunk, B ends, then A's first piece
+    be, wb, apc, pp, got = setup()
+    assert pp.prebind(5, "A", hA, nA, tokens=tA) == hA
+    pp.run([(2, tB, hB, nB)], {2: nB}, {2: True}, {2: "B"}, None, False)
+    assert (
+        5 in be.parked and be.parked[5].chunks == 0 and be.parked[5].park_mode == ("apc" if mode == "apc" else "halo")
+    )
+    assert got[-1]["lo"] == hB  # (B's chunk used up the slot's loaded carry; the slot's history is B's)
+    if path == "preunpark":
+        gen = types.SimpleNamespace(pp=pp, m=types.SimpleNamespace(release_user=lambda u: None))
+        assert PD.prebind_hook(gen, "A", -1, hA, nA) == hA and be.req[5].unpark_pending
+    out = pp.run([(5, tA, hA, nA)], {5: nA}, {5: True}, {5: "A"}, None, False)
+    _same_chunk_state(got[-1], ref[-1])
+    assert out[5] == out0[5]
+    assert be.stats["unparks_hit_restore"] == 1 and not apc.pinned and not apc0.pinned
+    assert wb.pending_restore == {} and wb.parked == {} and be.parked == {} and be.req == {} and be.free_slots == [0]
+    pp.abort(5)
+    pp.abort(2)
 
 
 def test_rel7_paged_apc_is_refused(env, expect_error):

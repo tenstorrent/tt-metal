@@ -1653,11 +1653,12 @@ class PoneBackend:
         a = set(part_layers()["A"])
         return [L for L in built if L in a]
 
-    def _unpark(self, u, tokens, lo):
+    def _unpark(self, u, tokens, lo, restore=None):
         """the parked request of user u back on a P slot at its position c (lo): the store bound at c (write_from = c: the views
         rebuilt), P's Engram history [0, c) seeded, the window carry of the part-A layers loaded from the switch halos (store_api.
         load_window_carry with rows None: exact), the chunk at c and the next eager (as a resume). A request pre-unparked at a decode
-        step (preunpark: the slot + the bind, its rebuild deferred) only runs the second half here."""
+        step (preunpark: the slot + the bind, its rebuild deferred) only runs the second half here. ``restore``: unpark_with's.
+        """
         r = self.parked.get(u)
         if r is None:  # (pre-unparked: bound already)
             r = self.req[u]
@@ -1665,13 +1666,36 @@ class PoneBackend:
                 raise RuntimeError(
                     f"pone wire: pre-unparked user {u} (request {r.rid}) is at {r.pos}, its next chunk starts at {lo}"
                 )
-            return self._unpark_finish(u, tokens)
+            return self._unpark_finish(u, tokens, restore=restore)
         if int(lo) != r.pos:
             raise RuntimeError(
                 f"pone wire: parked user {u} (request {r.rid}) is at {r.pos}, its next chunk starts at {lo}"
             )
         self._unpark_bind(u, defer=False)
-        return self._unpark_finish(u, tokens)
+        return self._unpark_finish(u, tokens, restore=restore)
+
+    def unpark_with(self, user, lo, restore):
+        """parkfix (g4k5_b16_43 [M], 12-05: 'user 13 holds no request in prefill'): user's request parked (or pre-unparked) BEFORE ITS FIRST
+        CHUNK while its APC hit restore is still pending (a pre-bound resume that srpt's next pick parked: ApcBackend.chunk, before the
+        pending restore's seed_history, which needs P's slot bound). The unpark's bind (P's slot, the store at c = the hit h), then
+        ``restore()`` (ApcBackend: the hit's carry again from its records, part A and part B, pinned until its restored_done) in place of the
+        switch halos' part-A load, and no seed here (ApcBackend seeds next, as at a first chunk): P's state at c is then the one the first
+        chunk has without the park, bit for bit (the switch halos never held part B, the decoder carry a zone at the request's start reads
+        through carry_from). -> True, or False when the user's request is neither parked nor pre-unparked (nothing done).
+        """
+        u = int(user)
+        r = self.parked.get(u)
+        if r is None:
+            r = self.req.get(u)
+            if r is None or not r.unpark_pending:
+                return False
+        if r.chunks or r.pos != r.start:
+            raise RuntimeError(
+                f"pone wire: unpark_with of user {u} (request {r.rid}): it ran {r.chunks} chunk(s) to {r.pos} from {r.start} (a hit's "
+                "carry is the state at its start only)"
+            )
+        self._unpark(u, None, lo, restore=restore)
+        return True
 
     def preunpark(self, u):
         """switch pre-bind (rr, coordinator 12-04 ~06:40Z; PONE_WIRE_DEFER_REBUILD=1): at a DECODE step before user u's parked request takes
@@ -1724,8 +1748,9 @@ class PoneBackend:
         self.req[u] = r
         self.last_slot[u] = slot
 
-    def _unpark_finish(self, u, tokens):
-        """the second half: P's Engram history [0, c) seeded, the part-A carry restored (switch halos, or the APC record)"""
+    def _unpark_finish(self, u, tokens, restore=None):
+        """the second half: P's Engram history [0, c) seeded, the part-A carry restored (switch halos, or the APC record); with ``restore``
+        (unpark_with: a request parked before its first chunk) only ``restore()``, the caller seeds"""
         r = self.req[u]
         if not getattr(r, "unpark_pending", False):
             return None
@@ -1733,12 +1758,15 @@ class PoneBackend:
         sw = _SwitchClock(self, parts)
         t1 = time.perf_counter()
         try:
-            with sw("seed"), self._sized(
-                r.size
-            ):  # (a lane request never parks today (can_park); its size's state if it ever does)
-                self.p.seed_history(r.slot, tokens, r.pos)
+            if restore is None:
+                with sw("seed"), self._sized(
+                    r.size
+                ):  # (a lane request never parks today (can_park); its size's state if it ever does)
+                    self.p.seed_history(r.slot, tokens, r.pos)
             with sw("restore"):
-                if (
+                if restore is not None:
+                    restore()
+                elif (
                     r.park_mode == "apc"
                 ):  # (the record's carry -> put_carry (rel7's rings) + carry_restored(rows=): ApcBackend.unpark)
                     self._apc.unpark(u)
@@ -1753,6 +1781,11 @@ class PoneBackend:
         t0 = getattr(r, "sw_t0", t1)
         self._sp_add(u, "unpark_ms", t0)
         self._bind_line(f"unparked ({r.park_mode})", u, r.rid, r.pos, r.total)
+        if restore is not None:
+            self.stats["unparks_hit_restore"] = self.stats.get("unparks_hit_restore", 0) + 1
+            self.log(
+                f"pone wire: user {u} (request {r.rid}) parked before its first chunk: unparked at {r.pos} with its APC hit's carry (A + B)"
+            )
         self.stats["unparks"] = self.stats.get("unparks", 0) + 1
         self.stats["host_ms_unpark"] = self.stats.get("host_ms_unpark", 0.0) + 1e3 * (time.perf_counter() - t0)
         sw.line("unpark", u, r.rid, r.pos, r.total, r.park_mode, t0)

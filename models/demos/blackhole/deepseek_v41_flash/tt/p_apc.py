@@ -1721,8 +1721,51 @@ class ApcBackend:
                 sp["host"] = 1e3 * dh
             self.apc.restored_done(user, t0, apc_s=apc_s + dh)
 
+    def _rebind(self, u, lo):
+        """parkfix (g4k5_b16_43 [M], 12-05 02:05:33 'pone wire: user 13 holds no request in prefill'): a hit whose restore is still pending
+        (pending_restore: no chunk ran since begin) and whose request the inner parked meanwhile (wire: a pre-bound resume parked by the begin
+        of the request srpt picked instead; or pre-unparked since) has no P slot bound, and _restore's seed_history needs one. The inner binds
+        it again at c = h (``unpark_with``) and its carry comes from the hit's records again, parts A and B, exactly as begin restored it (the
+        records stay pinned until restored_done; an APC park record taken at h is superseded): the first chunk then sees the state a run
+        without the park has, bit for bit. No-op for every other chunk (an unpark after a chunk stays inside the inner's chunk).
+        """
+        got = self.pending_restore.get(u)
+        f = getattr(self.inner, "unpark_with", None)
+        if got is None or f is None:
+            return
+
+        def restore():
+            self.parked.pop(u, None)
+            self._carry(u, got[0])
+
+        if f(u, lo, restore):
+            self.apc.stats["unparks_hit_restore"] = self.apc.stats.get("unparks_hit_restore", 0) + 1
+
+    def _carry(self, u, plan):
+        """``plan``'s carry -> P through the inner's hooks (begin's step 4; unpark's and _rebind's after their bind)"""
+        put = getattr(self.inner, "put_carry", None)
+        dst = self.inner.halo_dst(u) if (put is None and hasattr(self.inner, "halo_dst")) else None
+        done = getattr(self.inner, "carry_restored", None)
+        self.apc.restore_carry(
+            u,
+            plan,
+            put_carry=(lambda L, rows, end: put(u, L, rows, end)) if put is not None else None,
+            halo_dst=dst,
+            on_part=(
+                (
+                    lambda part, hh, layers, rows: (
+                        done(u, part, hh, layers) if rows is None else done(u, part, hh, layers, rows=rows)
+                    )
+                )
+                if done is not None
+                else None
+            ),
+            rows_only=self._rows_only(put, done),
+        )
+
     def chunk(self, user, tokens, lo, hi, size, final, vis, want_logits):
         u = int(user)
+        self._rebind(u, lo)
         self._restore(u, tokens)
         lag = self.lag.pop(u, None)
         if lag is not None:
