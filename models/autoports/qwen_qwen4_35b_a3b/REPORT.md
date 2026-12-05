@@ -44,6 +44,10 @@ STATUS: item=served B1 smoke PASS on the real backend (152 tok/s/user, TTFT 1.70
     top-1. The v1 CPU emulation also gives KL 0.93.
   - The multi-position accuracy run (a1) decides between the two. If they are statistically equal, revert to the
     decode copy, which saves the prefill in_proj copy's DRAM.
+- GDN in_proj stays bf8. CPU emulation, long text n=2048 vs fp32: v1 (in_proj bf8) KL mean 0.311 / p95 1.43 / top-1
+  87.5%; in_proj bf16 0.300 / 1.39 / 88.2%. Gain ~0.7 pt top-1 (about 15 of 2032 positions, near noise) for +~5.9 MB
+  per GDN layer per chip, ~+0.35 ms/step at B=1 (~6%). Not worth it; revisit if device long-context accuracy is out
+  of bounds.
 
 ## Incidents
 - ~17:30Z the builder subagent ran `pkill -f "until ! pgrep -f"`, which may have killed other agents' idle shell wait
