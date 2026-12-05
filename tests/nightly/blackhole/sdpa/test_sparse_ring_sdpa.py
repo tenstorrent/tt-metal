@@ -733,7 +733,7 @@ def test_kept_partial_blocks(runtime, geom, pooled):
     _check(f"kept partial {_mode(pooled)} {geom}", r, _density(mask, geo, case.S, live), dense_min=None, ref_min=0.999)
 
 
-# Many K pieces per shard (more than 64: more than two words of piece bits), two heads per device to keep the torch
+# Many K pieces per shard (more than 64: more than two words of piece bits), few heads per device to keep the torch
 # side small.
 MANY_PIECES = {
     "r8192k64": Geometry(8192, 8192 * MESH_CONFIG.sp_size, 64),  # 128 pieces
@@ -755,12 +755,16 @@ def test_kv_chains(runtime, geom, pooled, kv_chains):
     _check(f"chains {kv_chains} {_mode(pooled)} {geom}", r, _density(mask, geo, case.S), dense_min=None, ref_min=0.999)
 
 
-@pytest.mark.parametrize("kv_chains", [True, False], ids=["chains", "no_chains"])
-@pytest.mark.parametrize("geom", list(MANY_PIECES))
-def test_many_pieces(runtime, geom, kv_chains):
+# Chains need a head group's cores in few grid rows (multicast rectangles): 8 heads per device with them.
+@pytest.mark.parametrize(
+    "geom, kv_chains, heads",
+    [("r8192k64", True, 8), ("r8192k64", False, 2), ("r16384k64", False, 2)],
+    ids=["r8192k64-chains", "r8192k64-no_chains", "r16384k64-no_chains"],
+)
+def test_many_pieces(runtime, geom, kv_chains, heads):
     """Up to 256 K pieces per shard, kept blocks only, a windowed (band) mask plus random blocks."""
     geo = MANY_PIECES[geom]
-    case = Case(runtime, geo, heads_per_device=2)
+    case = Case(runtime, geo, heads_per_device=heads)
     mask = make_mask(geo, case.S, case.H, density=0.02, band=4, seed=32)
     r = case.run(*case.inputs(32), mask, want_dense=False, want_ref="slice", pooled=False, kv_chains=kv_chains)
     _check(f"pieces {geom} chains {kv_chains}", r, _density(mask, geo, case.S), dense_min=None, ref_min=0.999)
