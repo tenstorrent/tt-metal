@@ -215,3 +215,54 @@ def test_per_core_routed_expert_program_cache(mesh_device, device_params):
         assert untouched and pcc >= PCC_BAR and rmse <= RMSE_BAR, (seed, pcc, rmse, untouched)
         entries.append(mesh_device.num_program_cache_entries())
     assert entries[1] == entries[0], f"the second routing built new programs: {entries}"
+
+
+@pytest.mark.skipif(not is_blackhole(), reason="per_core_routed_expert_moe is Blackhole-only")
+@pytest.mark.parametrize("mesh_device, device_params", SINGLE_CHIP, indirect=["mesh_device", "device_params"])
+def test_per_core_routed_expert_hidden_slices(mesh_device, device_params):
+    """Hidden slices [0, 384) and [384, 640) give partial rows that sum to the whole-hidden output."""
+    gen = torch.Generator().manual_seed(4)
+    experts, d, hidden, tokens, cap = 4, 128, 640, 256, 256
+    ids = zipf_routing(tokens, experts, 2, 1.0, gen)
+    counts = [int((ids == e).any(dim=-1).sum()) for e in range(experts)]
+    row_index = torch.zeros(experts * cap, dtype=torch.int64)
+    for e in range(experts):
+        tok = (ids == e).any(dim=-1).nonzero().flatten()
+        row_index[e * cap : e * cap + len(tok)] = tok
+    x = torch.randn(tokens, d, generator=gen).bfloat16()
+    w = [
+        (torch.randn(experts, d, hidden, generator=gen) * d**-0.5).bfloat16(),
+        (torch.randn(experts, d, hidden, generator=gen) * d**-0.5).bfloat16(),
+        (torch.randn(experts, hidden, d, generator=gen) * hidden**-0.5).bfloat16(),
+    ]
+
+    def dev(t, dtype, layout=ttnn.ROW_MAJOR_LAYOUT):
+        return ttnn.from_torch(t, dtype=dtype, layout=layout, device=mesh_device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+
+    args = (
+        dev(x, ttnn.bfloat16),
+        uint32_row(mesh_device, [e * cap for e in range(experts)]),
+        uint32_row(mesh_device, counts),
+        uint32_row(mesh_device, list(range(experts))),
+        *[dev(t, ttnn.bfloat16, ttnn.TILE_LAYOUT) for t in w],
+        cap,
+    )
+    kw = dict(
+        activation=ttnn.RoutedExpertActivation.SwiGluOai, x_row_index=uint32_row(mesh_device, row_index.tolist())
+    )
+
+    def run(**slice_kw):
+        return ttnn.to_torch(
+            ttnn.experimental.deepseek_prefill.per_core_routed_expert_moe(*args, **kw, **slice_kw)
+        ).float()
+
+    full = run()
+    parts = run(hidden_offset=0, hidden_size=384) + run(hidden_offset=384, hidden_size=256)
+    valid = torch.zeros(experts * cap, dtype=torch.bool)
+    for e in range(experts):
+        valid[e * cap : e * cap + counts[e]] = True
+    a, b = parts[valid].flatten(), full[valid].flatten()
+    pcc = torch.corrcoef(torch.stack([a, b]))[0, 1].item()
+    rmse = ((a - b).pow(2).mean().sqrt() / b.std()).item()
+    logger.info(f"hidden slices vs whole: PCC {pcc:.6f}, RMSE/std {rmse:.4%}")
+    assert pcc >= PCC_BAR and rmse <= RMSE_BAR, (pcc, rmse)

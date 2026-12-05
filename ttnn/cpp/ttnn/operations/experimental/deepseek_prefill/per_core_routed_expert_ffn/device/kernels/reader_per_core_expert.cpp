@@ -4,10 +4,10 @@
 
 // Per-core routed experts, reader. Reads the routing (counts, local -> global expert ids, region offsets), deals the
 // row tiles over the cores (expert_plan.hpp) and writes this core's units into the plan page the compute and writer
-// kernels read. Then per unit (local expert e, output rows first ... first + rows - 1): gate / up block 0, the unit's
-// x rows (one tile-row of 32 rows per push; row r of the unit is x row x_row_index[first + r], or x row first + r),
-// then gate / up blocks 1 .. J - 1. A gate / up block is block_tiles hidden tiles: per k tile [gate h0, up h0, gate h1,
-// up h1, ...], read from gate_proj / up_proj [E, d, H]. The down blocks are the writer's.
+// kernels read. Then per unit (local expert e, output rows first ... first + rows - 1): the first gate / up block, the
+// unit's x rows (one tile-row of 32 rows per push; row r of the unit is x row x_row_index[first + r], or x row
+// first + r), then the other gate / up blocks of the hidden slice. A gate / up block is block_tiles hidden tiles: per k
+// tile [gate h0, up h0, gate h1, up h1, ...], read from gate_proj / up_proj [E, d, H]. The down blocks are the writer's.
 
 #include <cstdint>
 
@@ -52,7 +52,8 @@ void kernel_main() {
     constexpr uint32_t ROW_BYTES = d_tiles * 32 * 2;  // one bf16 row of x
     constexpr uint32_t GU_WIDTH = 2 * block_tiles;
     constexpr uint32_t GU_TILES = d_tiles * GU_WIDTH;
-    constexpr uint32_t NUM_BLOCKS = hidden_tiles / block_tiles;
+    constexpr uint32_t FIRST_BLOCK = get_named_compile_time_arg_val("first_block");
+    constexpr uint32_t NUM_BLOCKS = get_named_compile_time_arg_val("num_blocks");
 
     const auto x_acc = TensorAccessor(x_args, get_common_arg_val<uint32_t>(0), ROW_BYTES);
     const auto counts_acc = TensorAccessor(counts_args, get_common_arg_val<uint32_t>(1), num_global_experts * 4);
@@ -121,7 +122,7 @@ void kernel_main() {
     for (uint32_t u = 0; u < units; ++u) {
         volatile tt_l1_ptr uint32_t* unit = plan + 1 + u * expert_plan::kUnitWords;
         const uint32_t e = unit[0], first = unit[1], mt = unit[2], rows = unit[3];
-        read_gate_up(e, 0);
+        read_gate_up(e, FIRST_BLOCK);
         volatile tt_l1_ptr uint32_t* ids = nullptr;
         if constexpr (x_indexed) {
             // the unit's x row ids x_row_index[first ...], read from a 64-byte aligned start
@@ -150,7 +151,7 @@ void kernel_main() {
             cbx.push_back(d_tiles);
         }
         for (uint32_t j = 1; j < NUM_BLOCKS; ++j) {
-            read_gate_up(e, j);
+            read_gate_up(e, FIRST_BLOCK + j);
         }
     }
 }

@@ -36,6 +36,10 @@ namespace ttnn::operations::experimental::deepseek_prefill::per_core_routed_expe
 // [x_row_index length (or x rows), d] DRAM tensor.
 // compute_kernel_config: its math_fidelity is used (default HiFi2); fp32_dest_acc_en must not be false.
 // activation: Silu or SwiGluOai.
+// hidden_offset / hidden_size: run only hidden columns [offset, offset + size) of every expert (multiples of 64; size 0:
+// to the end). The output is then a partial row of each routed pair: the slices' outputs sum to the full output, so a
+// caller can split an expert's hidden dimension over calls, cores' resident weight slices or ring hops and combine the
+// partial rows with the pair's routing weight.
 ttnn::Tensor per_core_routed_expert_moe(
     const ttnn::Tensor& dispatched_buffer,
     const ttnn::Tensor& expert_region_offsets,
@@ -48,7 +52,9 @@ ttnn::Tensor per_core_routed_expert_moe(
     const std::optional<const ttnn::DeviceComputeKernelConfig>& compute_kernel_config = std::nullopt,
     RoutedExpertActivation activation = RoutedExpertActivation::Silu,
     const std::optional<ttnn::Tensor>& x_row_index = std::nullopt,
-    const std::optional<ttnn::Tensor>& output = std::nullopt);
+    const std::optional<ttnn::Tensor>& output = std::nullopt,
+    uint32_t hidden_offset = 0,
+    uint32_t hidden_size = 0);
 
 }  // namespace ttnn::operations::experimental::deepseek_prefill::per_core_routed_expert_ffn
 

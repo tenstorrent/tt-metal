@@ -44,6 +44,8 @@ ttnn::Tensor per_core_routed_expert_moe(
     const std::optional<ttnn::Tensor>& x_row_index,
     uint32_t max_rows_per_expert,
     ttnn::operations::experimental::deepseek_prefill::per_core_routed_expert_ffn::RoutedExpertActivation activation,
-    tt::tt_metal::MathFidelity math_fidelity);
+    tt::tt_metal::MathFidelity math_fidelity,
+    uint32_t hidden_offset,
+    uint32_t hidden_size);
 
 }  // namespace ttnn::prim

@@ -77,7 +77,9 @@ tt::tt_metal::ProgramDescriptor PerCoreRoutedExpertFfnProgramFactory::create_des
 
     // Hidden tiles per weight block: an even count (the gate / up matmul fills dest with two hidden tiles' gate and up
     // tiles at a time), 4 where it divides. Down output tiles per dest acquire: up to 4 (fp32 dest, half sync).
-    const uint32_t block_tiles = hidden_tiles % 4 == 0 ? 4 : 2;
+    const uint32_t offset_tiles = op.hidden_offset / TILE;
+    const uint32_t slice_tiles = op.hidden_size / TILE;
+    const uint32_t block_tiles = slice_tiles % 4 == 0 && offset_tiles % 4 == 0 ? 4 : 2;
     const uint32_t down_pack_tiles = d_tiles % 4 == 0 ? 4 : (d_tiles % 2 == 0 ? 2 : 1);
 
     const tt::DataFormat weight_format = tt::tt_metal::datatype_to_dataformat_converter(t.gate_proj.dtype());
@@ -155,6 +157,8 @@ tt::tt_metal::ProgramDescriptor PerCoreRoutedExpertFfnProgramFactory::create_des
         {"d_tiles", d_tiles},
         {"hidden_tiles", hidden_tiles},
         {"block_tiles", block_tiles},
+        {"first_block", offset_tiles / block_tiles},
+        {"num_blocks", slice_tiles / block_tiles},
         {"unit_tiles", unit_tiles},
         {"down_pack_tiles", down_pack_tiles},
         {"num_cores", num_cores},

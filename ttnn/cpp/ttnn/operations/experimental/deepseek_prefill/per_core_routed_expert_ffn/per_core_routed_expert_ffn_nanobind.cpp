@@ -48,6 +48,9 @@ void bind_per_core_routed_expert_ffn(::nanobind::module_& mod) {
             activation (ttnn.RoutedExpertActivation, optional): Silu (default) or SwiGluOai.
             x_row_index (ttnn.Tensor, optional): UINT32 ROW_MAJOR, one row with an entry per output row.
             output (ttnn.Tensor, optional): ROW_MAJOR bf16 (out_rows, d) to write into.
+            hidden_offset, hidden_size (int, optional): run only hidden columns [offset, offset + size) (multiples
+                of 64; size 0: to the end). The output rows are then partial rows that sum over the slices to the
+                full output (combine them with the pair's routing weight).
 
         Returns:
             ttnn.Tensor: the output, ROW_MAJOR bf16 (x_row_index length or dispatched_buffer rows, d) unless given.
@@ -65,7 +68,9 @@ void bind_per_core_routed_expert_ffn(::nanobind::module_& mod) {
         nb::arg("compute_kernel_config") = nb::none(),
         nb::arg("activation") = per_core_routed_expert_ffn::RoutedExpertActivation::Silu,
         nb::arg("x_row_index") = nb::none(),
-        nb::arg("output") = nb::none());
+        nb::arg("output") = nb::none(),
+        nb::arg("hidden_offset") = 0,
+        nb::arg("hidden_size") = 0);
 }
 
 }  // namespace ttnn::operations::experimental::deepseek_prefill::detail

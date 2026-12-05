@@ -77,13 +77,12 @@ constexpr uint32_t cb_partial = get_named_compile_time_arg_val("cb_partial");
 constexpr uint32_t cb_out = get_named_compile_time_arg_val("cb_out");
 constexpr uint32_t cb_plan = get_named_compile_time_arg_val("cb_plan");
 constexpr uint32_t DT = get_named_compile_time_arg_val("d_tiles");
-constexpr uint32_t HT = get_named_compile_time_arg_val("hidden_tiles");
 constexpr uint32_t NB = get_named_compile_time_arg_val("block_tiles");
 constexpr uint32_t MT = get_named_compile_time_arg_val("unit_tiles");
 constexpr uint32_t DN_CT = get_named_compile_time_arg_val("down_pack_tiles");  // down output tiles per dest acquire
 constexpr bool SWIGLU_OAI = get_named_compile_time_arg_val("swiglu_oai") != 0;
 
-constexpr uint32_t NUM_BLOCKS = HT / NB;
+constexpr uint32_t NUM_BLOCKS = get_named_compile_time_arg_val("num_blocks");
 constexpr uint32_t GU_WIDTH = 2 * NB;
 constexpr uint32_t GU_TILES = DT * GU_WIDTH;
 constexpr uint32_t DN_TILES = NB * DT;

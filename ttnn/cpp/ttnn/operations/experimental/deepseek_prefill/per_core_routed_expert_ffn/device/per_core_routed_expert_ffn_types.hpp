@@ -24,10 +24,17 @@ struct PerCoreRoutedExpertFfnParams {
     // x_row_index given: output row r reads x row x_row_index[r]; otherwise output row r reads x row r.
     bool x_indexed = false;
     tt::tt_metal::MathFidelity math_fidelity = tt::tt_metal::MathFidelity::HiFi2;
+    // The hidden columns [hidden_offset, hidden_offset + hidden_size) the op runs: the whole hidden size, or a slice
+    // whose output is a partial row (the slices' outputs sum to the full one; the activation is per hidden column).
+    uint32_t hidden_offset = 0;
+    uint32_t hidden_size = 0;
 
-    static constexpr auto attribute_names =
-        std::forward_as_tuple("max_rows_per_expert", "activation", "x_indexed", "math_fidelity");
-    auto attribute_values() const { return std::forward_as_tuple(max_rows_per_expert, activation, x_indexed, math_fidelity); }
+    static constexpr auto attribute_names = std::forward_as_tuple(
+        "max_rows_per_expert", "activation", "x_indexed", "math_fidelity", "hidden_offset", "hidden_size");
+    auto attribute_values() const {
+        return std::forward_as_tuple(
+            max_rows_per_expert, activation, x_indexed, math_fidelity, hidden_offset, hidden_size);
+    }
 };
 
 // x [rows, d] ROW_MAJOR bf16: the rows the experts read (as the transport left them).

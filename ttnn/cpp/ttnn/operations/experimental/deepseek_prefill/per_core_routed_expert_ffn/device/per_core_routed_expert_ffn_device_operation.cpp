@@ -54,6 +54,14 @@ void PerCoreRoutedExpertFfnDeviceOperation::validate_on_program_cache_miss(
     TT_FATAL(d % tt::constants::TILE_WIDTH == 0, "d ({}) must be a multiple of {}", d, tt::constants::TILE_WIDTH);
     TT_FATAL(hidden % (2 * tt::constants::TILE_WIDTH) == 0, "hidden ({}) must be a multiple of {}", hidden, 2 * tt::constants::TILE_WIDTH);
     TT_FATAL(
+        op.hidden_size > 0 && op.hidden_offset % (2 * tt::constants::TILE_WIDTH) == 0 &&
+            op.hidden_size % (2 * tt::constants::TILE_WIDTH) == 0 && op.hidden_offset + op.hidden_size <= hidden,
+        "hidden slice [{}, {}) must lie in [0, {}) with offset and size multiples of {}",
+        op.hidden_offset,
+        op.hidden_offset + op.hidden_size,
+        hidden,
+        2 * tt::constants::TILE_WIDTH);
+    TT_FATAL(
         t.up_proj.padded_shape() == gate_shape,
         "up_proj {} must match gate_proj {}",
         t.up_proj.padded_shape(),
@@ -147,7 +155,9 @@ ttnn::Tensor per_core_routed_expert_moe(
     const std::optional<ttnn::Tensor>& x_row_index,
     uint32_t max_rows_per_expert,
     ttnn::operations::experimental::deepseek_prefill::per_core_routed_expert_ffn::RoutedExpertActivation activation,
-    tt::tt_metal::MathFidelity math_fidelity) {
+    tt::tt_metal::MathFidelity math_fidelity,
+    uint32_t hidden_offset,
+    uint32_t hidden_size) {
     using OperationType =
         ttnn::operations::experimental::deepseek_prefill::per_core_routed_expert_ffn::PerCoreRoutedExpertFfnDeviceOperation;
     return ttnn::device_operation::launch<OperationType>(
@@ -155,7 +165,9 @@ ttnn::Tensor per_core_routed_expert_moe(
             .max_rows_per_expert = max_rows_per_expert,
             .activation = activation,
             .x_indexed = x_row_index.has_value(),
-            .math_fidelity = math_fidelity},
+            .math_fidelity = math_fidelity,
+            .hidden_offset = hidden_offset,
+            .hidden_size = hidden_size},
         OperationType::tensor_args_t{
             .x = x,
             .gate_proj = gate_proj,

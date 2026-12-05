@@ -29,7 +29,8 @@ void kernel_main() {
 
     constexpr uint32_t ROW_BYTES = d_tiles * 32 * 2;
     constexpr uint32_t DN_TILES = block_tiles * d_tiles;
-    constexpr uint32_t NUM_BLOCKS = hidden_tiles / block_tiles;
+    constexpr uint32_t FIRST_BLOCK = get_named_compile_time_arg_val("first_block");
+    constexpr uint32_t NUM_BLOCKS = get_named_compile_time_arg_val("num_blocks");
 
     const auto down_acc = TensorAccessor(down_args, get_common_arg_val<uint32_t>(0), weight_tile_bytes);
     const auto out_acc = TensorAccessor(out_args, get_common_arg_val<uint32_t>(1), ROW_BYTES);
@@ -46,7 +47,7 @@ void kernel_main() {
         const uint32_t e = unit[0], first = unit[1], mt = unit[2], rows = unit[3];
         for (uint32_t j = 0; j < NUM_BLOCKS; ++j) {
             cbdn.reserve_back(DN_TILES);
-            const uint32_t page = (e * hidden_tiles + j * block_tiles) * d_tiles;
+            const uint32_t page = (e * hidden_tiles + (FIRST_BLOCK + j) * block_tiles) * d_tiles;
             for (uint32_t i = 0; i < DN_TILES; ++i) {
                 noc.async_read(down_acc, cbdn, weight_tile_bytes, {.page_id = page + i}, {.offset_bytes = i * weight_tile_bytes});
             }
