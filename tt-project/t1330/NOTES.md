@@ -1,0 +1,59 @@
+# Task 1330: CPU test of a longer VAE chunk overlap against the chunk-start jump (ErosMax sign-text wobble)
+
+Order o497 (message id 3131, queued on 3193). No tree change, no device job. `no_push`.
+
+## State (07:10 PST 2026-12-05, run 4844)
+
+- stop-check: done, go. Task 1320's jump (frames 17k, 17k+1) on lossless frames is 10.3% of the sign-text F on
+  the one-pass 6 and one-pass 4 clips (0.1038 of 1.0089), 6.6% on the two-pass clip. Not under 10%.
+- Rule written before any decode: `/home/smarton/fasth3/private/erosmax-wobble-overlap/RULE-OVERLAP.txt`
+  (sha256 9ff176cc81c6...; only dated lines may be added). Pass = sign-text F on lossless frames down 10% or more
+  against this task's own CPU decode at today's overlap, leaves F not worse by more than 3%. Verdict on the
+  one-pass 6 clip (`v1t-ex4s-10-f6-eu-s44` of task 1320).
+- The chain `chain1330b` runs detached (started 07:03 PST): log and rc in
+  `tt-project/state/runs/4844/chain1330b.log`, `.rc`. Restart it with
+  `ttp detach --step none --resumable --idle-ok "..." <name> -- tt-project/t1330/chain1330.sh`; it goes on where it was
+  (regions already in `/home/smarton/fasth3/data/t1330/reg/` are skipped).
+
+## What the chunk scheme is
+
+Authors' `AutoencoderKLMiniMaxH3` and the tree's `temporal_minimax_h3.py` agree: chunks of 5 latent frames, each
+decode takes 5 + overlap latent frames; today overlap = 2 latent frames (`token_drop` 3), so 14 decodes of 7 latent
+frames (28 pixel frames: 3 pad, 17 kept, 5 faded into the next chunk's first 5, 3 unused). Frame 17k is all from the
+previous decode's tail; frame 17k+1 is 80% tail.
+Longer arms: overlap 3 (`token_drop` 2: decodes of 8 latent frames, fade over 9 frames) and overlap 4 (`token_drop`
+1: decodes of 9, fade over 13). Latent frames decoded per 10 s clip: 98 today, 112 (+14.3%), 126 (+28.6%).
+The decoder is a ViT with full attention over all tokens of a tile, not causal: each overlap needs its own decodes,
+and 8 or 9 latent frames are outside the length the decoder was trained at.
+
+decode-cost (estimate, no device job): on the measured 1.28 s device decode of the 10 s clip, +0.18 s and +0.37 s
+if time is linear in latent frames; up to +0.39 s and +0.83 s if attention (square of the tokens) dominates.
+
+## How the CPU test runs (`ovl1330.py`, `chain1330.sh`)
+
+- A full-frame CPU decode is 28 tiles a decode (task 1254: 20-46 min each on 4 threads). Only the 2 x 2 tile group
+  each window needs is decoded: sign-text window (1150,300,192) = tile rows 1-2 x columns 5-6; leaves window
+  (0,270,192) = rows 1-2 x columns 0-1. The self-test shows the group's stitch equals the whole frame's stitch in
+  the box that holds the window. 14 decodes x 8 tiles x 3 overlaps = 336 tile decodes.
+- Correction made in this run: the VAE's spatial ratio is 16 (not 8). A 256 px tile is 16 x 16 latents; tile starts
+  y 0,160,336,512 (overlaps 96,80,80) and x 0,176,352,528,704,896,1088 (overlaps 80,80,80,80,64,64).
+- Stages: `time` (one tile at 7, 8, 9 latent frames: seconds, and PSNR against the device's frames as a check of the
+  unpack), `dec text`, `interim text` (window rows from the float join, written to
+  `private/erosmax-wobble-overlap/interim-text.json`, a `ttp note` with the three rows), `dec leaves`,
+  `interim leaves`, `frames` (the CPU regions pasted into task 1320's device float-join frames, so every arm has
+  the same background under the same export), exports (x264 and sharpen), `wobble1320.py read` on both scales,
+  `psnr`, `table` (`TABLE.txt`), `sheet` (a PNG of the text window at frames 101-104).
+- Data: `/home/smarton/fasth3/data/t1330` (machine change 7388 on blx04, undo `rm -rf` of it).
+
+## Next step (the wake after the chain ends)
+
+1. `tail -5 tt-project/state/runs/4844/chain1330b.log`; rc 0 expected. If it stopped, read its last 20 lines and
+   start it again (it resumes).
+2. Read `private/erosmax-wobble-overlap/TABLE.txt`, `psnr.json`, `interim-*.json`, `/home/smarton/fasth3/data/t1330/time.json`.
+3. Judge by RULE-OVERLAP.txt; add a dated verdict line to it (never rewrite).
+4. Remove `reg/`, `tiles/`, `ov*.yuv` under the data folder; keep one pair for a look (`ov2.sharp.mp4`,
+   `ov4.sharp.mp4`, the sheet PNG, in the private folder). Close change 7388 if the folder is gone.
+5. `ttp obligation receipt o497 "<evidence>"`; result.json with `message` (the answer for the chat), cells
+   stop-check, ovl-asis, ovl-long-a, ovl-long-b, decode-cost; `no_push`.
+   Pass: follow-up proposal for a code task (decode-time `token_drop` in the tree's VAE, with the cost above).
+   Miss: what is left of the wobble (the model's own frames 0.160, the sharpen 0.116) as a proposal.
