@@ -13,6 +13,7 @@ import torch
 import torch.nn.functional as F
 
 import ttnn
+from models.demos.deepseek_v3_d_p.tt.mla.rope import ChunkMetadata
 from models.demos.gpt_oss_d_p.utils.general_utils import get_cache_file_name
 
 from .attention import ErgoAttention
@@ -105,7 +106,7 @@ class ErgoDecoderLayer:
                 expert_dtype=expert_dtype,
             )
         self.norm_compute = ttnn.init_device_compute_kernel_config(
-            mesh_device.arch(), math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True
+            mesh_device.arch(), math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=True
         )
 
     def _norm(self, x, weight):
@@ -123,17 +124,19 @@ class ErgoDecoderLayer:
         scaled.deallocate(True)
         return out
 
-    def __call__(self, x, rope_mats, transformation_mat, kv_cache, slot, cache_layer, actual_start, actual_end):
+    def __call__(
+        self, x, rope_mats, transformation_mat, kv_cache, metadata: ChunkMetadata, cache_layer: int
+    ) -> ttnn.Tensor:
         """One SP chunk of the residual stream [1, 1, chunk/SP, hidden] -> the layer output."""
         h = self._norm(x, self.attention_norm)
-        attn = self.attention(h, rope_mats, transformation_mat, kv_cache, slot, cache_layer, actual_start)
+        attn = self.attention(h, rope_mats, transformation_mat, kv_cache, metadata, cache_layer)
         h.deallocate(True)
         x_attn = self._gate(attn, self.post_attention_norm, self.attention_residual, x)
         h = self._norm(x_attn, self.ffn_norm)
         if self.config.is_dense(self.layer_idx):
             ffn = self.ffn(h)
         else:
-            ffn = self.ffn(h, actual_start, actual_end - actual_start)
+            ffn = self.ffn(h, metadata)
         h.deallocate(True)
         out = self._gate(ffn, self.post_ffn_norm, self.ffn_residual, x_attn)
         x_attn.deallocate(True)

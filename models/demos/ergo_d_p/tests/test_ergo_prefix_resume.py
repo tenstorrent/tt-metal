@@ -20,7 +20,15 @@ from loguru import logger
 import ttnn
 from models.demos.common.prefill.chunk_layout import rotate_chunk_tokens, rotated_chunk_positions
 from models.demos.deepseek_v3_d_p.tt.mla.utils import blockcyclic_positions
-from models.demos.ergo_d_p.tests.common import CACHE_ROOT, CHUNK_SIZE, DEVICE_PARAMS, MESH_SHAPE, MODEL_DIR, TTFT_DOC
+from models.demos.ergo_d_p.tests.common import (
+    CACHE_ROOT,
+    CHUNK_SIZE,
+    DEVICE_PARAMS,
+    MESH_SHAPE,
+    MODEL_DIR,
+    TOPOLOGY,
+    TTFT_DOC,
+)
 from models.demos.ergo_d_p.tt.config import ErgoConfig
 from models.demos.ergo_d_p.tt.tt_prefill_runtime import ErgoPrefillRuntime
 from models.demos.gpt_oss_d_p.tt.tt_prefill_runtime import TtPrefillRuntimeConfig
@@ -82,6 +90,7 @@ def test_resume_mid_chunk(mesh_device, device_params, resume_at):
             mesh_shape=MESH_SHAPE,
             default_chunk_size=CHUNK_SIZE,
             num_users=2,
+            topology=TOPOLOGY,
             weight_cache_path=CACHE_ROOT,
         ),
     )

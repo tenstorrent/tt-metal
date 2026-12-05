@@ -5,7 +5,9 @@
 
 The 4x8 mesh runs TP=8 on the columns, SP=4 on the rows and EP=32 for the routed experts. A prompt is
 prefilled in chunks; each chunk is split evenly over the SP rows, every layer writes its K/V into the
-block-cyclic SP cache, and the chunk attends to the cached prefix through the ring SDPA.
+block-cyclic SP cache, and the chunk attends to the cached prefix through the ring SDPA. The chunk's slot and
+real-token range live in persistent device scalars (``ChunkMetadata``) the forward reads on device, so the
+same forward runs eagerly or as one captured trace replayed for every chunk.
 
 Weights convert once into a tensor cache keyed on the checkpoint fingerprint, the mesh, the expert dtype
 and ``CACHE_VERSION``; a layer whose cache is complete is built from the cache alone, without reading the
@@ -18,6 +20,7 @@ import torch
 from loguru import logger
 
 import ttnn
+from models.demos.deepseek_v3_d_p.tt.mla.rope import ChunkMetadata
 from models.demos.gpt_oss_d_p.tt.config import MeshConfig
 from models.demos.gpt_oss_d_p.tt.rope import build_transformation_mat
 from models.demos.gpt_oss_d_p.utils.general_utils import get_cache_file_name
@@ -31,6 +34,22 @@ COMPLETE_MARKER = ".complete"
 def weight_cache_dir(cache_root, config, mesh_shape, expert_dtype) -> Path:
     rows, cols = mesh_shape
     return Path(cache_root) / f"{config.fingerprint}-mesh{rows}x{cols}-{expert_dtype.name.lower()}-v{CACHE_VERSION}"
+
+
+def allocate_chunk_metadata(mesh_device) -> ChunkMetadata:
+    """Persistent device scalars for one chunk's slot and real-token range, rewritten per chunk."""
+
+    def scalar():
+        return ttnn.from_torch(
+            torch.zeros(1, 1, 1, 1, dtype=torch.int32),
+            device=mesh_device,
+            dtype=ttnn.uint32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
+        )
+
+    return ChunkMetadata(slot_id=scalar(), actual_start=scalar(), actual_end=scalar())
 
 
 class ErgoModel:
@@ -118,7 +137,11 @@ class ErgoModel:
             del state
             self._mark_complete(name)
         self.head_compute = ttnn.init_device_compute_kernel_config(
-            mesh_device.arch(), math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, packer_l1_acc=False
+            mesh_device.arch(),
+            math_fidelity=ttnn.MathFidelity.HiFi4,
+            math_approx_mode=False,
+            fp32_dest_acc_en=True,
+            packer_l1_acc=False,
         )
 
     def _state(self, name, read) -> dict:
@@ -143,14 +166,15 @@ class ErgoModel:
         return full
 
     def prefill_forward(
-        self, x, rope_mats, kv_cache, slot, actual_start, actual_end, skip_lm_head=True, on_layer_complete=None
-    ):
+        self, x, rope_mats, kv_cache, metadata: ChunkMetadata, skip_lm_head=True, on_layer_complete=None
+    ) -> ttnn.Tensor:
         """One chunk of the residual stream through every built layer, then the head unless skipped.
 
-        ``on_layer_complete(i)`` runs after layer ``i``; the prefill runner hooks per-layer KV migration on it.
+        ``metadata`` holds the chunk's slot and real-token range on device. ``on_layer_complete(i)`` runs after
+        layer ``i``; the prefill runner hooks per-layer KV migration on it.
         """
         for i, layer in enumerate(self.layers):
-            out = layer(x, rope_mats, self.transformation_mat, kv_cache, slot, i, actual_start, actual_end)
+            out = layer(x, rope_mats, self.transformation_mat, kv_cache, metadata, i)
             x.deallocate(True)
             x = out
             if on_layer_complete is not None:

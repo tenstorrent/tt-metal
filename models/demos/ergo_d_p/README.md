@@ -22,12 +22,18 @@ prefill side of Ergo prefill/decode disaggregation. Decode runs in tt-blaze.
 The mesh is the GPT-OSS prefill mesh: TP=8 on the columns (8 q heads and their kv head per chip), SP=4 on the
 rows, EP=32 for the routed experts (8 per chip). It reuses `gpt_oss_d_p`'s mesh config, CCL manager,
 block-cyclic KV cache and cache-backed ring SDPA, and `deepseek_v3_d_p`'s routing setup, dispatch, combine and
-reduce. The router is `moe_grouped_topk` with one expert group. The fused routed-expert kernels only implement
-gated activations, so each local expert runs extract -> ReLU^2 FFN -> its RMSNorm -> insert.
+reduce. The router is `moe_grouped_topk` with one expert group. All local experts run in one fused routed-expert
+launch, ReLU^2 as a ReLU-GLU with the up weights passed as the gate, and all their output RMSNorms in one
+`routed_expert_rms_norm` launch, each on its expert's real rows.
 
 Precision: bfloat4_b routed experts, bfloat8_b attention weights, bf16 shared expert, dense MLP, LM head and embedding,
 bf16 residual stream, bfloat8_b KV cache. A prompt is prefilled in chunks of at least 512 tokens (the sliding
 ring SDPA needs 128 rows per chip).
+
+The forward reads each chunk's KV slot and real-token range from persistent device scalars (`ChunkMetadata`):
+RoPE, the KV write, the ring SDPA and the MoE padding config all take them on device. One chunk's forward can
+therefore be captured once as a metal trace and replayed for every chunk, after copying the chunk's token ids and
+metadata into the buffers it reads; the throughput test runs that way.
 
 `tt/kv_export.py` reads a layer's K/V back in token order and lays it out as Ergo decode stores it.
 
@@ -50,4 +56,6 @@ pytest models/demos/ergo_d_p/tests/test_ergo_modules.py   # module PCC
 pytest models/demos/ergo_d_p/tests/test_ergo_layers.py    # per-layer output and K/V PCC, teacher-forced
 pytest models/demos/ergo_d_p/tests/test_ergo_model.py     # full-model top-1/top-5, weight cache
 pytest models/demos/ergo_d_p/tests/test_ergo_ttft.py      # time to first token (measured, not gated)
+pytest models/demos/ergo_d_p/tests/test_ergo_traced_vs_eager.py  # traced chunk replay == eager, bit for bit
+pytest models/demos/ergo_d_p/tests/test_ergo_throughput.py       # traced prefill throughput (measured)
 ```
