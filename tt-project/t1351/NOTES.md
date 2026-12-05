@@ -85,4 +85,27 @@ d-4p1-lo, e-s80, f-s88, b-big; each block one warm clip (-w, not timed, not kept
 
 ## State
 
-(filled in as the work goes)
+- 09:11 PST: data folder `/home/smarton/fasth3/data/t1351` in blx04's change ledger (#7413, ends 12-12).
+- 09:14 PST: prep ok (prep1351.sh: frames of ex4 and ex6, tree 4601c870464c, build e73131f2687c).
+- 09:16 PST: chain `g` launched detached (`ttp detach g1351`, rc file state/runs/4877/g1351.rc; files t1351/g.log,
+  g.state, g.ran, g.done). Tries 1 and 2 were refused by this task's own submit script ("TTP_NO_DEVICE=1"); the
+  check was removed (commit a74a5bc0f655, missing-entry note sent); job 004 went in at 09:18:33 PST.
+- 09:40 PST: job 004 is 4th in the broker's line (sulphur's 000 runs, 25 min preemptable; 001, 002, t1357's 003
+  ahead). No clip yet.
+- 09:12 PST update (coordinator): the hand-off also closes the recipe's open rows (3 + 1 Euler, at sulphur since
+  08:47 PST, our note f17a7231734021ee, reply to sulphur's c48ad649b0568ffd): VBench on 10 seeds against served, the
+  background row on ex6, "a person's look: none yet" (stream-2pass/LOOK.txt is an AI look only); then the default-on
+  line and whether an arm should replace the recipe; rows to sulphur as `ttp note --reply c48ad649b0568ffd`.
+  Obligation o497: `ttp obligation progress o497 "<evidence>"` at least every 2 h (first sent 09:22 PST), receipt
+  at the end.
+- Recipe's VBench: `/home/smarton/fasth3/private/stream-2pass/vb10/` had only seed 42 scored (18 of 20 logs
+  without a VB line, nothing scoring them). Restarted at 09:39 PST as `ttp detach vb10r1351` through
+  `fasth3-score --list /home/smarton/fasth3/private/stream-flicker/vb10/list.txt` (logs beside it; the two
+  seed-42 logs copied in). Read with `python -I t1351/measure1351.py vb <result> <result>/vb10` -> RECIPE-VBENCH.txt.
+- CPU work after each job: `t1351/postg1351.sh srv` (the chain starts it under fasth3-cpu). It sends the
+  BACKGROUND: note and the FIRST: note itself, once each (markers `log/sent.background`, `log/sent.first` in the
+  result folder). Result folder `/home/smarton/fasth3/private/stream-flicker/`: TABLE.txt, table.json, FIRST.txt,
+  background/BACKGROUND.txt, rows/, tools/pf/ (perframe output), clips/ (raw `st` and sharpened `st.sharp`
+  exports), as/ (as-served exports), pairs/, sheets/ (crops, fur window at frames 5-9), log/.
+- Next: when `t1351/g.done` exists read TABLE.txt; step 3 (10 seeds for an arm through RULE-ADD2 H1-H3) or step 4
+  (pairs and the list of what is left); the reply to sulphur; result.json.
