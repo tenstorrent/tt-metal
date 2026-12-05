@@ -179,6 +179,24 @@ Model-folder copy, measured (job7, job8, job11):
   -> 0.0177 (p95 0.0564), top-1 87.63 -> 89.30 %. Bound 0.0162 / 96.42 %; decode-built context 0.0146 / 94.31 %. Code
   is unchanged (0.0130 / 98.42 %, every row passes). Default flipped on. The long bucket remains a defect: top-1 is
   5 pt below the decode-built context, from something past the GDN state of layers 0..2.
+- Per-layer state at 32K: every GDN layer, chip-0 S vs fp32. CPU reference model, 40 layers, 2048-token chunks:
+  scratchpad ref_gdn_32768_all.pt. Dumps: test_generator_accuracy --dump-state into ref/accuracy_tt/p16_decbuild,
+  p16_pfbuild and p16_pfbuild_fp32.
+  | layer | decode-built | prefill stock | prefill fp32 state |
+  |---|---|---|---|
+  | L0 | 0.0073 | 0.032 | 0.0101 |
+  | L1 | 0.023 | 0.117 | 0.011 |
+  | L2 | 0.021 | 0.195 | 0.021 |
+  | L5 | 0.024 | 0.351 | 0.018 |
+  | L10 | 0.014 | 0.366 | 0.016 |
+  | L18 | 0.090 | 0.241 | 0.104 |
+  | L25 | 0.132 | 0.344 | 0.159 |
+  | L32 | 0.123 | 0.492 | 0.156 |
+  | L38 | 0.073 | 0.348 | 0.078 |
+  With the fp32 state, prefill-built / decode-built error is 0.48-1.38 over all 30 GDN layers (mostly 1.0-1.2;
+  stock 3-25x); conv state vs decode-built goes from 0.08-0.36 to 0.02-0.13. No GDN layer is clearly farther from
+  fp32 than decode-built. The remaining long gap is in the QSA caches (the QSA prefill agent's diff, against its
+  fp32 cache reference) or in state the dumps do not hold (PLE context / conv).
 - Speed: 32K 4.018 -> 4.263 s (gdn 0.441 -> 0.659 profiled); 4K 0.565 -> 0.582 s. The cost is the plain, non-mcast
   reader and the (dl - 1) I tensor in DRAM: about 1.8 ms per layer-call at 8192.
 Chunk invariance (tests/test_chunk_inv.py, long_B1[:2048], 512 vs 1024): rounding, not a defect.
