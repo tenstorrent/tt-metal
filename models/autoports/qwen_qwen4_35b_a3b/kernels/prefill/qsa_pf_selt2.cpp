@@ -1,7 +1,9 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 // SPDX-License-Identifier: Apache-2.0
 // qsa_pf_selt.cpp with finer work units for the split modes (QSA_PF_FINE=1): mode 1 one ROW per unit (a chip has
-// only ntr / nchip tile-rows, too few for the RISCs), mode 2 one (tile-row, quarter of its key tiles) per unit.
+// only ntr / nchip tile-rows, too few for the RISCs); mode 2 (QSA_PF_FASTMASK=1) one tile-row per unit with a bf8
+// fast path: a row's 32-key segment written whole when it is all attended, all past p, or all complete groups (one
+// word per group from its selection bit), the per-token path only for the row's own partial groups.
 // QSA prefill: per query row the exact top-512 group selection (fp32 scores, ties -> lower group index) and the
 // additive attention mask written directly as bf16 or bfp8_b TILES [nrows, Tp] (0 = attend, NEG = masked).
 // tt/qsa_prefill.py.
@@ -207,7 +209,7 @@ void kernel_main() {
         return;
     }
     // mode 0: one tile-row per unit; mode 2: (tile-row, quarter of its key tiles) per unit
-    const uint32_t ncg = mode == 2 ? 4 : 1;
+    const uint32_t ncg = 1;
     uint32_t kb = 0xFFFFFFFFu;  // tile-row whose bits are in L1 (mode 2)
     for (uint32_t t = rid;; t += nr) {
         const uint32_t k = t / ncg;  // tile-row
@@ -275,6 +277,24 @@ void kernel_main() {
                 const uint32_t p = pr[r];
                 const uint32_t cg = cgr[r];
                 const uint32_t sb = spr[r] ? bits[r * bw + j / 4] >> (8 * (j % 4)) : 0xFFu;  // 8 groups of this tile
+                if (bf8) {  // fast paths: the row's whole 32-key segment (face h = 0 words 0..3, face h = 1 words 0..3)
+                    volatile tt_l1_ptr uint32_t* fw0 = tw + (64 + (r / 16) * 512 + (r % 16) * 16) / 4;
+                    volatile tt_l1_ptr uint32_t* fw1 = fw0 + 64;
+                    if (32 * j > p) {  // every key after p
+                        for (uint32_t q = 0; q < 4; q++) {
+                            fw0[q] = NEG8x4;
+                            fw1[q] = NEG8x4;
+                        }
+                        continue;
+                    }
+                    if (32 * j + 31 <= p && (!spr[r] || 8 * j + 7 < cg)) {  // all causal-visible, all groups complete
+                        for (uint32_t q = 0; q < 4; q++) {
+                            fw0[q] = ((sb >> q) & 1) ? 0u : NEG8x4;
+                            fw1[q] = ((sb >> (4 + q)) & 1) ? 0u : NEG8x4;
+                        }
+                        continue;
+                    }
+                }
                 for (uint32_t h = 0; h < 2; h++) {
                     const uint32_t f = (r / 16) * 2 + h;
                     // bf16: face row = 8 words (2 per group); bf8: face row = 4 words (1 per group)

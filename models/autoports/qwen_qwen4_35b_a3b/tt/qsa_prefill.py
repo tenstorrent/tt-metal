@@ -123,6 +123,9 @@ class QsaPrefill:
         #                     tile-rows). The mask from the bits stays qsa_pf_selt.cpp mode 2 (selt2's key-tile quarters
         #                     measured 32.1 vs 30.1 ms)
         self.fine = os.environ.get("QSA_PF_FINE", "1") == "1"
+        #   QSA_PF_FASTMASK=1 (opt-in until device-validated) the split's mask from bits with the bf8 fast paths
+        #                     (qsa_pf_selt2.cpp mode 2)
+        self.fastmask = os.environ.get("QSA_PF_FASTMASK", "0") == "1"
         # timing bounds only (wrong outputs): {"selt_phase": bit 0 no selection, bit 1 no mask tiles; "sdpa": "causal"
         # (is_causal, no mask) | "nomask_full" (no mask, not causal)}
         self.bound = bound or {}
@@ -413,7 +416,8 @@ class QsaPrefill:
                     self.bound.get("selt_phase", 0), mode, bits.buffer_address() if bits is not None else 0, chip,
                     self.ndev]  # fmt: skip
 
-        return self._dm_program("qsa_pf_selt2.cpp" if (self.fine and mode == 1) else "qsa_pf_selt.cpp", args, scr)
+        sel2 = (self.fine and mode == 1) or (self.fastmask and mode == 2)
+        return self._dm_program("qsa_pf_selt2.cpp" if sel2 else "qsa_pf_selt.cpp", args, scr)
 
     def _prologue(self, xw, rope, wt, Sp):
         """norms / RoPE / casts of the projections (qsa_pf_pro*) -> q16 [1,4,Sp,256] bf16, kv [1,1,Sp,512] bf16
