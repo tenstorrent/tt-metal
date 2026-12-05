@@ -192,11 +192,54 @@ inline void gr2_c() {
     }
 }
 
+// RB = 1 (B = 1): a chunk is half a plane pair (chunk j: pair j / 2, lane groups 2 (j % 2), 2 (j % 2) + 1 = its face-0
+// / face-1 row), so the K-group chunks c = 0..3 sit in planes {0, 1} (c 0, 1) and {2, 3} (c 2, 3) (base + those for
+// the inj chunks 8..11, base 8). Out: chunk base = sum_c s_c chunk c (s_c = S plane SS 32 + c with SC, else 1): per
+// plane parity e, T = A sA + B sB (A, B: planes base + e, base + 2 + e; sA = (s0 s0 s1 s1), sB = (s2 s2 s3 s3) per lane
+// group), then lane groups 2, 3 folded onto 0, 1 by two 4 x 4 (vector, lane group) transposes.
+template <int BASE, bool SC, int SS>
+sfpi_inline void gr_gsum_rb1() {
+    sfpi::vFloat sa = 1.0f, sb = 1.0f;
+    if constexpr (SC) {
+        sfpi::vFloat a0 = sfpi::dst_reg[SS * 32 + 0], a1 = sfpi::dst_reg[SS * 32 + 0];
+        sfpi::vFloat a2 = sfpi::dst_reg[SS * 32 + 1], a3 = sfpi::dst_reg[SS * 32 + 1];
+        gr_transp(a0, a1, a2, a3);  // a0 group j = in_j group 0: (s0, s0, s1, s1) (S is uniform over lanes at RB 1)
+        sfpi::vFloat b0 = sfpi::dst_reg[SS * 32 + 2], b1 = sfpi::dst_reg[SS * 32 + 2];
+        sfpi::vFloat b2 = sfpi::dst_reg[SS * 32 + 3], b3 = sfpi::dst_reg[SS * 32 + 3];
+        gr_transp(b0, b1, b2, b3);
+        sa = a0;
+        sb = b0;
+    }
+#pragma GCC unroll 2
+    for (int e = 0; e < 2; e++) {
+        sfpi::vFloat t = sfpi::dst_reg[BASE + e];
+        sfpi::vFloat u = sfpi::dst_reg[BASE + 2 + e];
+        if constexpr (SC) {
+            t = t * sa + u * sb;
+        } else {
+            t = t + u;
+        }
+        sfpi::vFloat t1 = 0.0f, t2 = 0.0f, t3 = 0.0f;
+        gr_transp(t, t1, t2, t3);  // t .. t3 = (group 0 | 1 | 2 | 3 of t, 0, 0, 0)
+        sfpi::vFloat x = t + t2, y = t1 + t3, z0 = 0.0f, z1 = 0.0f;
+        gr_transp(x, y, z0, z1);  // x = (g0 + g2, g1 + g3, 0, 0)
+        sfpi::dst_reg[BASE + e] = x;
+    }
+}
+
 // K-group partials (W_down x_local): chunk 0 += chunks 1 .. G-1, chunk 8 += chunks 9 .. 7 + G (INJ). A chunk is RB
 // planes (RB >= 2: plane-aligned).
 template <int RB, int G, int INJ>
 inline void gr2_gsum() {
-    static_assert(RB >= 2, "gr2_gsum: chunks are plane-aligned for RB >= 2");
+    if constexpr (RB == 1) {
+        static_assert(G == 4, "gr2_gsum RB 1: 4 K groups");
+        gr_gsum_rb1<0, false, 0>();
+        if constexpr (INJ != 0) {
+            gr_gsum_rb1<8, false, 0>();
+        }
+        return;
+    } else {
+        static_assert(RB >= 2, "gr2_gsum: chunks are plane-aligned for RB >= 2");
 #pragma GCC unroll 1
     for (int p = 0; p < RB; p++) {
         sfpi::vFloat a = sfpi::dst_reg[p];
@@ -214,6 +257,7 @@ inline void gr2_gsum() {
             sfpi::dst_reg[8 * RB + p] = c;
         }
     }
+    }
 }
 
 // QMK_GR_NOFF: the K-group partials of W_down applied to the UNSCALED n (r (1 + w)): group g = branch g, so chunk 0
@@ -221,8 +265,16 @@ inline void gr2_gsum() {
 // planes (gr2_total's layout; plane p of a chunk holds the rows of S class k = (p / 2) % KC, lane group <-> row)
 template <int RB, int G, int INJ, int SS>
 inline void gr2_gsum_s() {
-    static_assert(RB >= 2, "gr2_gsum_s: chunks are plane-aligned for RB >= 2");
-    constexpr int KC = gr_kc<RB>();
+    if constexpr (RB == 1) {
+        static_assert(G == 4, "gr2_gsum_s RB 1: 4 K groups");
+        gr_gsum_rb1<0, true, SS>();
+        if constexpr (INJ != 0) {
+            gr_gsum_rb1<8, true, SS>();
+        }
+        return;
+    } else {
+        static_assert(RB >= 2, "gr2_gsum_s: chunks are plane-aligned for RB >= 2");
+        constexpr int KC = gr_kc<RB>();
 #pragma GCC unroll 1
     for (int p = 0; p < RB; p++) {
         const int k = (p / 2) % KC;
@@ -240,6 +292,7 @@ inline void gr2_gsum_s() {
             }
             sfpi::dst_reg[8 * RB + p] = c;
         }
+    }
     }
 }
 
