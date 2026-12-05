@@ -4,7 +4,30 @@ Times PST. Rule file: /home/smarton/fasth3/private/bg-kept/RULE-BG.txt (never re
 Second rule for the Mystic arms: /home/smarton/fasth3/private/blur-mystic/RULE-MYSTIC-ADD-1.txt lines a-f with
 /home/smarton/fasth3/private/blur-mystic-1352/RULE-MYSTIC-ADD-3.txt (seconds line 14.10 s).
 
-## State at 12:35 PST 12-05 (run 4904)
+## FINAL STATE at 14:25 PST 12-05 (run 4935): task done, nothing left running
+- Answer: /home/smarton/fasth3/private/bg-kept/ANSWER.txt (sha256 in ANSWER.sha256), 14 sections, checked against the tables.
+- (a) Mystic repaint: cause = the weights as served (v1tm025 = low-step ErosMax v1t + Mystic 0.25). Not two passes, not
+  the sampler, not the refine strength, not the port, not the attention mode. No fix candidate (no arm reaches RULE-BG 5a
+  or 5b on any seed). Why Chili keeps the sign: unknown.
+- Mystic arms judged twice (job 039): Euler small + LCM refine, Euler both, one pass 8 LCM all MISS RULE-BG part 5 and
+  RULE-MYSTIC-ADD-1. Nothing went to sulphur; no per-pass sampler key follow-up. Table: private/bg-kept/add1/TABLE.txt;
+  darkening source: add1/dark-s44.txt (the Euler small pass's own decode, -14.2 at frame 120).
+- (b) ErosMax 4 forwards seed 43: a regression of the served recipe (4 small + 3 full on f301/f302), not of the tree.
+  Job 040 same-noise pair: one pass 4 Euler 0.61 KEPT, 4+3 0.19 REPAINTED. Table: private/bg-kept/erosmax4/TABLE.txt.
+  Option (PARTIAL by part 5, a proposal for the coordinator): steps-4 start-picture jobs back to one pass 4 Euler.
+- Stack read (CPU only, l0_stacks.sh -> /home/smarton/fasth3/data/t1361/m1/stacks.tsv, sheets stacks-s44.jpg and
+  stacks-full-s44.jpg): on seed 44 ErosMax FULL + Mystic 0.25 keeps the sign at 49 forwards and with HyperFlow 8 /
+  LightX2V 4; Sulphur 3 cuts on its own. One seed, clips on record as not clean (blur): the next lever, not a candidate.
+- TT Console head row (console_head.sh -> /home/smarton/fasth3/data/t1361/console-head/rows.jsonl): D 6 / 9 / 6 px
+  (s44 / s42 / s43), a tool row nobody looked at.
+- Pairs: /home/smarton/fasth3/private/bg-kept/pairs/ (17 + PAIRS.txt; extra_pairs.sh made the 2 stack pairs and the 3
+  Chili pairs; pairs1361.py the 12 job pairs). Sheets: private/bg-kept/sheets/ (10 + .key files).
+- Device: blx04 jobs 039 (12:28-13:10 PST) and 040 (12:29-13:15 PST), both exit 0. The task's cap is used: no more jobs.
+- Next lever (needs its own task and the coordinator's go): v1nm025 (/home/sulphur/models/v1/v1nm025.safetensors) with
+  HyperFlow 8 and LightX2V 4, and through 8+3, seeds 42/43/44 from the same noise, all part-5 rows on the rule's export.
+
+## Earlier state at 12:35 PST 12-05 (run 4904), kept for the record
+
 - Steps 1-3 done: recipes table (recipes-raw.md), CPU read (M1 table /home/smarton/fasth3/data/t1361/m1/all.tsv,
   `python_env/bin/python3 -I /home/smarton/fasth3/data/t1361/m1c.py '<regex>'`; sheets /home/smarton/fasth3/data/t1361/sheets/
   mystic-s42/43/44.jpg and erosmax-s43.jpg, all read; classes are AI looks). FIRST note posted (see the task notes).
