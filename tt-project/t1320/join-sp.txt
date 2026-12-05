@@ -1,0 +1,15 @@
+JOIN1320 v1t-ex4s-10-f6-eu-s44 {'frames': 243, 'starts_are_17k': True, 'three_host_clips_equal_outside_phases_1_4': True, 'float_fade_vs_tree_max': 0.0}
+JOIN1320 hnew_vs_device {"outside": {"share_equal": 0.7342762014648518, "max": 2, "bytes": 295723008}, "fade": {"share_equal": 0.734712009950047, "max": 2, "bytes": 80510976}, "all": {"share_equal": 0.7343694608937825, "max": 2}}
+JOIN1320 hold_vs_old_device {"outside": {"share_equal": 0.7342762014648518, "max": 2, "bytes": 295723008}, "fade": {"share_equal": 0.734625164648358, "max": 2, "bytes": 80510976}, "all": {"share_equal": 0.7343508767139972, "max": 2}}
+JOIN1320 hnew_vs_hfloat {"outside": {"share_equal": 1.0, "max": 0, "bytes": 295723008}, "fade": {"share_equal": 0.805702057319489, "max": 1, "bytes": 80510976}, "all": {"share_equal": 0.9584218394263927, "max": 1}}
+JOIN1320 hold_vs_hnew {"outside": {"share_equal": 1.0, "max": 0, "bytes": 295723008}, "fade": {"share_equal": 0.8475924574557387, "max": 1, "bytes": 80510976}, "all": {"share_equal": 0.9673860402785943, "max": 1}}
+JOIN1320 v1t-ex4s-10-f8-2p-s44 {'frames': 243, 'starts_are_17k': True, 'three_host_clips_equal_outside_phases_1_4': True, 'float_fade_vs_tree_max': 0.0}
+JOIN1320 hnew_vs_device {"outside": {"share_equal": 0.734626502243613, "max": 2, "bytes": 295723008}, "fade": {"share_equal": 0.7347017504793384, "max": 2, "bytes": 80510976}, "all": {"share_equal": 0.7346426047467313, "max": 2}}
+JOIN1320 hold_vs_old_device {"outside": {"share_equal": 0.734626502243613, "max": 2, "bytes": 295723008}, "fade": {"share_equal": 0.7345901880508814, "max": 2, "bytes": 80510976}, "all": {"share_equal": 0.7346187313052507, "max": 2}}
+JOIN1320 hnew_vs_hfloat {"outside": {"share_equal": 1.0, "max": 0, "bytes": 295723008}, "fade": {"share_equal": 0.8262980317118501, "max": 1, "bytes": 80510976}, "all": {"share_equal": 0.9628292084321655, "max": 1}}
+JOIN1320 hold_vs_hnew {"outside": {"share_equal": 1.0, "max": 0, "bytes": 295723008}, "fade": {"share_equal": 0.8641661231382911, "max": 1, "bytes": 80510976}, "all": {"share_equal": 0.9709326683258894, "max": 1}}
+JOIN1320 v1t-ex4s-10-f4-eu-s44 {'frames': 243, 'starts_are_17k': True, 'three_host_clips_equal_outside_phases_1_4': True, 'float_fade_vs_tree_max': 0.0}
+JOIN1320 hnew_vs_device {"outside": {"share_equal": 0.7373146833404318, "max": 2, "bytes": 295723008}, "fade": {"share_equal": 0.7378856020823794, "max": 2, "bytes": 80510976}, "all": {"share_equal": 0.737436855252289, "max": 2}}
+JOIN1320 hold_vs_old_device {"outside": {"share_equal": 0.7373146833404318, "max": 2, "bytes": 295723008}, "fade": {"share_equal": 0.7377869198853085, "max": 2, "bytes": 80510976}, "all": {"share_equal": 0.7374157380743149, "max": 2}}
+JOIN1320 hnew_vs_hfloat {"outside": {"share_equal": 1.0, "max": 0, "bytes": 295723008}, "fade": {"share_equal": 0.7881913765397652, "max": 1, "bytes": 80510976}, "all": {"share_equal": 0.9546746978603613, "max": 1}}
+JOIN1320 hold_vs_hnew {"outside": {"share_equal": 1.0, "max": 0, "bytes": 295723008}, "fade": {"share_equal": 0.8334001937822738, "max": 1, "bytes": 80510976}, "all": {"share_equal": 0.9643490126612273, "max": 1}}

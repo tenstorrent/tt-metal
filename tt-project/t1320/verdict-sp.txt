@@ -1,0 +1,104 @@
+== first.py grey scale, text window: F old join / new join (device clips), host old / new / float / float no cast
+arm  export          e      n      dF     ho     hn     dF2     hf   floor     hc fade e fade n A/E e A/E n  rule line (device pair); floor
+6    lossless    1.011  1.009    0.2%  1.005  1.003    0.2%  0.995    0.8%  0.993  0.949  0.854  0.49  0.46  does not change it; nothing left to gain in the join
+6    x264 raw    0.579  0.575    0.8%  0.577  0.572    0.8%  0.572    0.1%  0.569  0.550  0.467  0.29  0.28  does not change it; nothing left to gain in the join
+6    x264 sharp  0.695  0.689    0.9%  0.689  0.689    0.1%  0.684    0.7%  0.684  0.682  0.584  0.29  0.28  does not change it; nothing left to gain in the join
+2p   lossless    0.934  0.933    0.1%  0.932  0.931    0.1%  0.924    0.7%  0.922  0.929  0.839  0.45  0.42  does not change it; nothing left to gain in the join
+2p   x264 raw    0.385  0.380    1.3%  0.387  0.381    1.5%  0.381   -0.2%  0.378  0.399  0.319  0.36  0.35  does not change it; nothing left to gain in the join
+2p   x264 sharp  0.505  0.502    0.7%  0.502  0.499    0.5%  0.497    0.4%  0.494  0.539  0.461  0.35  0.34  does not change it; nothing left to gain in the join
+4    lossless    1.023  1.021    0.2%  1.016  1.015    0.2%  1.007    0.8%  1.005  0.969  0.874  0.47  0.45  does not change it; nothing left to gain in the join
+4    x264 raw    0.593  0.589    0.7%  0.588  0.585    0.5%  0.581    0.7%  0.581  0.631  0.512  0.30  0.27  does not change it; nothing left to gain in the join
+4    x264 sharp  0.719  0.710    1.4%  0.709  0.706    0.5%  0.702    0.5%  0.702  0.733  0.637  0.29  0.27  does not change it; nothing left to gain in the join
+== first.py grey scale, leaves window: F old join / new join (device clips), host old / new / float / float no cast
+arm  export          e      n      dF     ho     hn     dF2     hf   floor     hc fade e fade n A/E e A/E n  rule line (device pair); floor
+6    lossless    0.757  0.754    0.4%  0.749  0.746    0.4%  0.735    1.4%  0.732  0.733  0.607  0.57  0.53  does not change it; nothing left to gain in the join
+6    x264 raw    0.366  0.357    2.3%  0.362  0.355    1.8%  0.355    0.1%  0.354  0.394  0.312  0.39  0.39  does not change it; nothing left to gain in the join
+6    x264 sharp  0.461  0.454    1.5%  0.457  0.448    2.0%  0.445    0.6%  0.443  0.490  0.391  0.38  0.37  does not change it; nothing left to gain in the join
+2p   lossless    0.727  0.724    0.4%  0.718  0.715    0.4%  0.706    1.3%  0.703  0.731  0.610  0.62  0.58  does not change it; nothing left to gain in the join
+2p   x264 raw    0.295  0.288    2.2%  0.291  0.286    1.6%  0.283    1.2%  0.285  0.321  0.268  0.44  0.44  does not change it; nothing left to gain in the join
+2p   x264 sharp  0.381  0.374    1.7%  0.375  0.367    2.1%  0.368   -0.3%  0.367  0.434  0.351  0.44  0.43  does not change it; nothing left to gain in the join
+4    lossless    0.820  0.817    0.3%  0.810  0.807    0.3%  0.796    1.3%  0.794  0.762  0.644  0.44  0.42  does not change it; nothing left to gain in the join
+4    x264 raw    0.419  0.412    1.7%  0.416  0.409    1.6%  0.407    0.3%  0.407  0.482  0.383  0.34  0.32  does not change it; nothing left to gain in the join
+4    x264 sharp  0.526  0.519    1.3%  0.515  0.512    0.6%  0.506    1.1%  0.508  0.556  0.479  0.32  0.31  does not change it; nothing left to gain in the join
+== stored Y, text window: F old join / new join (device clips), host old / new / float / float no cast
+arm  export          e      n      dF     ho     hn     dF2     hf   floor     hc fade e fade n A/E e A/E n  rule line (device pair); floor
+6    lossless    0.865  0.863    0.2%  0.860  0.858    0.2%  0.852    0.8%  0.850  0.813  0.733  0.47  0.45  does not change it; nothing left to gain in the join
+6    x264 raw    0.492  0.488    0.8%  0.491  0.487    0.8%  0.486    0.1%  0.484  0.472  0.401  0.28  0.27  does not change it; nothing left to gain in the join
+6    x264 sharp  0.591  0.586    0.8%  0.587  0.587    0.1%  0.583    0.7%  0.583  0.583  0.501  0.28  0.27  does not change it; nothing left to gain in the join
+2p   lossless    0.803  0.801    0.1%  0.800  0.798    0.1%  0.793    0.7%  0.791  0.799  0.721  0.44  0.41  does not change it; nothing left to gain in the join
+2p   x264 raw    0.332  0.327    1.3%  0.332  0.327    1.6%  0.328   -0.3%  0.325  0.344  0.274  0.35  0.34  does not change it; nothing left to gain in the join
+2p   x264 sharp  0.436  0.433    0.7%  0.432  0.430    0.5%  0.428    0.4%  0.425  0.464  0.396  0.35  0.33  does not change it; nothing left to gain in the join
+4    lossless    0.874  0.873    0.2%  0.870  0.868    0.2%  0.861    0.8%  0.860  0.830  0.749  0.45  0.43  does not change it; nothing left to gain in the join
+4    x264 raw    0.503  0.500    0.6%  0.500  0.497    0.6%  0.494    0.7%  0.494  0.541  0.440  0.28  0.26  does not change it; nothing left to gain in the join
+4    x264 sharp  0.612  0.603    1.4%  0.603  0.601    0.4%  0.597    0.5%  0.598  0.628  0.545  0.28  0.26  does not change it; nothing left to gain in the join
+== stored Y, leaves window: F old join / new join (device clips), host old / new / float / float no cast
+arm  export          e      n      dF     ho     hn     dF2     hf   floor     hc fade e fade n A/E e A/E n  rule line (device pair); floor
+6    lossless    0.652  0.649    0.4%  0.645  0.642    0.4%  0.633    1.4%  0.631  0.633  0.524  0.57  0.53  does not change it; nothing left to gain in the join
+6    x264 raw    0.314  0.307    2.4%  0.311  0.305    1.9%  0.305   -0.0%  0.304  0.341  0.269  0.39  0.39  does not change it; nothing left to gain in the join
+6    x264 sharp  0.396  0.390    1.4%  0.394  0.385    2.1%  0.383    0.7%  0.381  0.423  0.337  0.38  0.36  does not change it; nothing left to gain in the join
+2p   lossless    0.620  0.617    0.4%  0.613  0.610    0.4%  0.602    1.3%  0.600  0.622  0.519  0.65  0.61  does not change it; nothing left to gain in the join
+2p   x264 raw    0.250  0.245    2.3%  0.248  0.244    1.7%  0.241    1.1%  0.243  0.273  0.229  0.44  0.45  does not change it; nothing left to gain in the join
+2p   x264 sharp  0.324  0.319    1.7%  0.320  0.313    2.2%  0.314   -0.4%  0.313  0.370  0.300  0.45  0.43  does not change it; nothing left to gain in the join
+4    lossless    0.707  0.705    0.3%  0.699  0.696    0.3%  0.687    1.3%  0.685  0.659  0.555  0.44  0.41  does not change it; nothing left to gain in the join
+4    x264 raw    0.361  0.355    1.8%  0.358  0.352    1.5%  0.351    0.4%  0.350  0.417  0.331  0.34  0.32  does not change it; nothing left to gain in the join
+4    x264 sharp  0.453  0.447    1.3%  0.444  0.441    0.7%  0.436    1.1%  0.437  0.481  0.413  0.32  0.31  does not change it; nothing left to gain in the join
+== stored Y, sign text: the excess over LightX2V in parts (new join; each part is ErosMax minus LightX2V)
+n6   one pass 6 Euler (the cell of the 0.46): lossless excess 0.187 = between the steps 0.144 + chunk-start jump 0.045 (0.086 against LightX2V's 0.041) + join fade -0.002, residue +0.0000
+     raw export excess 0.307 = lossless 0.187 + encoder +0.120 (it takes 0.375 off ErosMax, 0.495 off LightX2V), residue +0.0000
+     sharp export excess 0.329 = raw 0.307 + sharpen +0.022 (it adds 0.098 to ErosMax, 0.076 to LightX2V), residue +0.0000
+     on the x264 raw itself: 0.260 between the join frames + 0.048 at them (step +0.049, fade -0.002)
+     on the x264 sharp itself: 0.281 between the join frames + 0.048 at them (step +0.050, fade -0.002)
+e6   one pass 6 Euler (the cell of the 0.46): lossless excess 0.189 = between the steps 0.141 + chunk-start jump 0.045 (0.086 against LightX2V's 0.041) + join fade +0.003, residue +0.0000
+     raw export excess 0.311 = lossless 0.189 + encoder +0.123 (it takes 0.372 off ErosMax, 0.495 off LightX2V), residue +0.0000
+     sharp export excess 0.334 = raw 0.311 + sharpen +0.023 (it adds 0.099 to ErosMax, 0.076 to LightX2V), residue -0.0000
+     on the x264 raw itself: 0.260 between the join frames + 0.051 at them (step +0.049, fade +0.002)
+     on the x264 sharp itself: 0.281 between the join frames + 0.053 at them (step +0.050, fade +0.003)
+n2p  two passes 8+3 LCM: lossless excess 0.126 = between the steps 0.115 + chunk-start jump 0.011 (0.053 against LightX2V's 0.041) + join fade -0.001, residue +0.0000
+     raw export excess 0.147 = lossless 0.126 + encoder +0.021 (it takes 0.474 off ErosMax, 0.495 off LightX2V), residue +0.0000
+     sharp export excess 0.176 = raw 0.147 + sharpen +0.029 (it adds 0.105 to ErosMax, 0.076 to LightX2V), residue +0.0000
+     on the x264 raw itself: 0.132 between the join frames + 0.014 at them (step +0.016, fade -0.002)
+     on the x264 sharp itself: 0.158 between the join frames + 0.017 at them (step +0.018, fade -0.001)
+e2p  two passes 8+3 LCM: lossless excess 0.127 = between the steps 0.112 + chunk-start jump 0.011 (0.052 against LightX2V's 0.041) + join fade +0.004, residue +0.0000
+     raw export excess 0.151 = lossless 0.127 + encoder +0.024 (it takes 0.471 off ErosMax, 0.495 off LightX2V), residue +0.0000
+     sharp export excess 0.179 = raw 0.151 + sharpen +0.028 (it adds 0.104 to ErosMax, 0.076 to LightX2V), residue +0.0000
+     on the x264 raw itself: 0.133 between the join frames + 0.017 at them (step +0.015, fade +0.002)
+     on the x264 sharp itself: 0.158 between the join frames + 0.021 at them (step +0.017, fade +0.003)
+n4   one pass 4 Euler: lossless excess 0.197 = between the steps 0.152 + chunk-start jump 0.046 (0.087 against LightX2V's 0.041) + join fade -0.001, residue +0.0000
+     raw export excess 0.319 = lossless 0.197 + encoder +0.122 (it takes 0.373 off ErosMax, 0.495 off LightX2V), residue +0.0000
+     sharp export excess 0.347 = raw 0.319 + sharpen +0.027 (it adds 0.103 to ErosMax, 0.076 to LightX2V), residue +0.0000
+     on the x264 raw itself: 0.272 between the join frames + 0.048 at them (step +0.048, fade -0.000)
+     on the x264 sharp itself: 0.297 between the join frames + 0.050 at them (step +0.050, fade -0.000)
+e4   one pass 4 Euler: lossless excess 0.198 = between the steps 0.149 + chunk-start jump 0.046 (0.087 against LightX2V's 0.041) + join fade +0.004, residue +0.0000
+     raw export excess 0.323 = lossless 0.198 + encoder +0.124 (it takes 0.371 off ErosMax, 0.495 off LightX2V), residue +0.0000
+     sharp export excess 0.355 = raw 0.323 + sharpen +0.033 (it adds 0.109 to ErosMax, 0.076 to LightX2V), residue +0.0000
+     on the x264 raw itself: 0.267 between the join frames + 0.056 at them (step +0.050, fade +0.006)
+     on the x264 sharp itself: 0.298 between the join frames + 0.057 at them (step +0.052, fade +0.005)
+== stored Y, sign text: the rule's CAUSE terms (new join), shares of the excess on the export as served
+n6 one pass 6 Euler (the cell of the 0.46), served export sharp, excess 0.329:
+     model and VAE between the joins        +0.144     44%
+     join frames: VAE's chunk-start jump    +0.086     26%
+     join frames: the join code's fade      -0.003     -1%
+     encoder                                -0.375   -114%
+     sharpen                                +0.098     30%
+n2p two passes 8+3 LCM, served export raw, excess 0.147:
+     model and VAE between the joins        +0.115     78%
+     join frames: VAE's chunk-start jump    +0.053     36%
+     join frames: the join code's fade      -0.002     -1%
+     encoder                                -0.474   -323%
+n4 one pass 4 Euler, served export sharp, excess 0.347:
+     model and VAE between the joins        +0.152     44%
+     join frames: VAE's chunk-start jump    +0.087     25%
+     join frames: the join code's fade      -0.002     -1%
+     encoder                                -0.373   -108%
+     sharpen                                +0.103     30%
+== stored Y, sign text: 'between the steps' split, beside and not judged (new join): the plain frames, and the
+   frames where a latent frame starts inside a chunk (17k+5, +9, +13); each part is ErosMax minus LightX2V
+n6   lossless   between the steps 0.144 = plain frames 0.085 + latent-frame starts 0.059 (level there 1.202 against 0.665 on plain frames; LightX2V 0.839 against 0.581), residue -0.0000
+n6   x264 raw   between the steps 0.260 = plain frames 0.192 + latent-frame starts 0.068 (level there 0.740 against 0.315 on plain frames; LightX2V 0.229 against 0.123), residue -0.0000
+n6   x264 sharp between the steps 0.281 = plain frames 0.209 + latent-frame starts 0.072 (level there 0.872 against 0.396 on plain frames; LightX2V 0.325 against 0.187), residue +0.0000
+n2p  lossless   between the steps 0.115 = plain frames 0.086 + latent-frame starts 0.029 (level there 1.061 against 0.667 on plain frames; LightX2V 0.839 against 0.581), residue -0.0000
+n2p  x264 raw   between the steps 0.132 = plain frames 0.105 + latent-frame starts 0.027 (level there 0.462 against 0.228 on plain frames; LightX2V 0.229 against 0.123), residue -0.0000
+n2p  x264 sharp between the steps 0.158 = plain frames 0.128 + latent-frame starts 0.030 (level there 0.595 against 0.315 on plain frames; LightX2V 0.325 against 0.187), residue -0.0000
+n4   lossless   between the steps 0.152 = plain frames 0.079 + latent-frame starts 0.074 (level there 1.264 against 0.660 on plain frames; LightX2V 0.839 against 0.581), residue -0.0000
+n4   x264 raw   between the steps 0.272 = plain frames 0.188 + latent-frame starts 0.084 (level there 0.812 against 0.311 on plain frames; LightX2V 0.229 against 0.123), residue -0.0000
+n4   x264 sharp between the steps 0.297 = plain frames 0.207 + latent-frame starts 0.090 (level there 0.957 against 0.393 on plain frames; LightX2V 0.325 against 0.187), residue -0.0000

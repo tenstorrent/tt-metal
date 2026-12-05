@@ -106,6 +106,22 @@ def main():
                 print(f"n{k} {kl}, served export {served[1:]}, excess {es:.3f}:")
                 for nm, v in terms:
                     print(f"     {nm:38s} {v:+.3f}  {v / es * 100:5.0f}%")
+            print("== stored Y, sign text: 'between the steps' split, beside and not judged (new join): the plain frames, and the")
+            print("   frames where a latent frame starts inside a chunk (17k+5, +9, +13); each part is ErosMax minus LightX2V")
+            for k, kl in ARMS:
+                for x, xl in EXP:
+                    a, b = rows.get(f"n{k}{x}", {}).get("text"), rows.get(f"lx{x}", {}).get("text")
+                    if not a or not b:
+                        continue
+                    t = range(25, a["frames"])
+                    w = sum(1 for i in t if i % 17 in (5, 9, 13)) / sum(1 for i in t if i % 17 not in (0, 1, 3))
+                    lat = lambda r: w * (r["L_latent"] - r["plain"])
+                    d_rest, d_plain, d_lat = a["rest"] - b["rest"], a["plain"] - b["plain"], lat(a) - lat(b)
+                    print(f"n{k:3s} {xl:10s} between the steps {d_rest:.3f} = plain frames {d_plain:.3f} + latent-frame starts {d_lat:.3f} "
+                          f"(level there {a['L_latent']:.3f} against {a['plain']:.3f} on plain frames; LightX2V {b['L_latent']:.3f} against "
+                          f"{b['plain']:.3f}), residue {d_rest - d_plain - d_lat:+.4f}")
+                    out[f"between|n{k}|{xl}"] = {"rest": d_rest, "plain": d_plain, "latent_starts": d_lat, "L_latent": a["L_latent"],
+                                                "L_plain": a["plain"], "L_latent_lx": b["L_latent"], "L_plain_lx": b["plain"]}
     (T / "verdict-sp.json").write_text(json.dumps(out, indent=1, sort_keys=True))
 
 

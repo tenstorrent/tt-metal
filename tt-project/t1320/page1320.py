@@ -26,6 +26,7 @@ V = "/home/smarton/fasth3/data/t1236/out/v1t"
 SO = "/home/smarton/fasth3/data/t1280/out/v1te/v1te-ex4fl-10-f4-eu-s44-c1.yuv"
 SN = "/home/smarton/fasth3/data/t1316/out/srv/srv-ex4fl-10-f4-eu-s44.yuv"
 LX = "/home/smarton/fasth3/data/t1299/out/lxh/lxh-ex4s-n243-f4-a-s44.yuv"
+N = "/home/smarton/fasth3/data/t1320/out/v1t"
 OLD, NEW = "51a4e808fa4c (old join)", "1f60777b73a1 (new join)"
 START = "start picture hedgehog ex4, seed 44, 10 s, 1344x768"
 STREAM = "first+last picture hedgehog ex4 (stream shape), seed 44, 10 s, 1344x768"
@@ -43,6 +44,21 @@ CLIPS = [
     ("e2p.raw", "saved", f"{E}/e2p.raw.mp4", "ErosMax two passes (8 small + 3 full LCM forwards), serving's x264, no sharpen",
      f"{START}; blx04, task 1236, 08:10 PST 12-03, tree {OLD}; export on blx04's CPU 12-05",
      "a web job outside a stream on f301/f302 (10 s 1344x768, text or start picture)"),
+    ("n6", "sp", f"{N}/v1t-ex4s-10-f6-eu-s44.yuv", "ErosMax one pass, 6 Euler forwards, NEW join, lossless frames (same noise as e6)",
+     f"{START}; blx04 job 737 (task 1320), 05:40-06:01 PST 12-05, tree {NEW}",
+     "nobody as it is (lossless frames); every frame outside 17k+1 .. 17k+4 is byte-equal to e6"),
+    ("hf6", "sp", f"{N}/v1t-ex4s-10-f6-eu-s44.hfloat.yuv", "the same chunk decodes, FLOAT join on the host (the floor of what a join can do)",
+     f"{START}; float chunk decodes of job 737, joined on blx04's CPU 12-05",
+     "nobody: no tree joins in float"),
+    ("n6.sharp", "sp", f"{E}/n6.sharp.mp4", "one pass 6, NEW join, serving's x264 with the sharpen 0.5",
+     f"{START}; frames of job 737, export on blx04's CPU 12-05",
+     "what a one-pass ErosMax job would get at 6 forwards on a tree with the join fix (not served today)"),
+    ("n4.sharp", "sp", f"{E}/n4.sharp.mp4", "one pass 4 Euler forwards, NEW join, serving's x264 with the sharpen 0.5",
+     f"{START}; frames of job 737, export on blx04's CPU 12-05",
+     "a one-pass ErosMax web job at 4 steps once serving runs a tree with the join fix"),
+    ("n2p.raw", "sp", f"{E}/n2p.raw.mp4", "two passes (8 small + 3 full LCM forwards), NEW join, serving's x264, no sharpen",
+     f"{START}; frames of job 737, export on blx04's CPU 12-05",
+     "a web job outside a stream on f301/f302 (10 s 1344x768) once serving runs a tree with the join fix"),
     ("so", "stream", SO, "ErosMax stream shape, one pass, 4 Euler forwards, OLD join, lossless frames",
      f"{STREAM}; blx04 job 553 (task 1280), 18:08 PST 12-03, tree {OLD}",
      "nobody as it is (lossless frames)"),
@@ -114,7 +130,7 @@ def clips(out_dir):
 
 def page(out_dir):
     rows = {(stem, scale): json.load(open(os.path.join(T, f"rows-{stem}{'-y' if scale == 'y' else ''}.json")))
-            for stem in ("saved", "stream") for scale in ("gray", "y")}
+            for stem in ("saved", "stream", "sp") for scale in ("gray", "y")}
     cells = []
     for name, stem, path, title, render, who in CLIPS:
         g, y = rows[(stem, "gray")][name]["text"], rows[(stem, "y")][name]["text"]
@@ -146,16 +162,23 @@ The videos on this page were written and checked for length, not played. No pers
 <h3>Answer</h3><pre>{text('ANSWER.txt') if os.path.exists(os.path.join(T, 'ANSWER.txt')) else ''}</pre>
 <h3>Stills (stills/)</h3>
 <p>sheet-stream-lossless.png: frames 118..125 of the stream pair, old join over new join. sheet-start-lossless.png: one pass 6, two passes, LightX2V.
-sheet-served.png: the exports. stream-new-f024/f121/f242.png and start-e6-f024/f121/f242.png: whole frames with the two windows drawn.</p>
+sheet-served.png: the exports. sheet-start-pair-lossless.png and sheet-start-pair-served.png: one pass 6 from the same noise, old join over new join over
+the host float join (lossless, then serving's x264 with the sharpen). stream-new-f024/f121/f242.png and start-e6-f024/f121/f242.png: whole frames with the two windows drawn.</p>
 <img src='stills/sheet-stream-lossless.png' style='max-width:100%'><img src='stills/sheet-start-lossless.png' style='max-width:100%'>
 <img src='stills/sheet-served.png' style='max-width:100%'>
+<img src='stills/sheet-start-pair-lossless.png' style='max-width:100%'><img src='stills/sheet-start-pair-served.png' style='max-width:100%'>
+<h3>Start-picture pair of blx04 job 737: old join, new join, float join, per arm and export, with the verdict lines and the excess over LightX2V in parts (verdict-sp.txt)</h3><pre>{text('verdict-sp.txt')}</pre>
+<h3>Rows: start-picture clips of job 737 and their host joins, first.py's grey scale (rows-sp.txt)</h3><pre>{text('rows-sp.txt')}</pre>
+<h3>Rows: the same, stored Y plane (rows-sp-y.txt)</h3><pre>{text('rows-sp-y.txt')}</pre>
+<h3>Start-picture pair: which frames the fix changes (cmp-sp.txt) and the host joins against the device clips (join-sp.txt)</h3><pre>{text('cmp-sp.txt')}</pre><pre>{text('join-sp.txt')}</pre>
+<h3>First pass, new join against old join, start-picture arms (psnr-sp.txt)</h3><pre>{text('psnr-sp.txt')}</pre>
 <h3>Rows: saved start-picture clips, first.py's grey scale (rows-saved.txt)</h3><pre>{text('rows-saved.txt')}</pre>
 <h3>Rows: saved start-picture clips, stored Y plane (rows-saved-y.txt)</h3><pre>{text('rows-saved-y.txt')}</pre>
 <h3>Rows: stream pair old join against new join, first.py's grey scale (rows-stream.txt)</h3><pre>{text('rows-stream.txt')}</pre>
 <h3>Rows: stream pair, stored Y plane (rows-stream-y.txt)</h3><pre>{text('rows-stream-y.txt')}</pre>
 <h3>Rows: LightX2V 73 frames, old, new and float join (rows-l73.txt, rows-l73-y.txt)</h3><pre>{text('rows-l73.txt')}</pre><pre>{text('rows-l73-y.txt')}</pre>
 <h3>Which frames the fix changes (cmp-stream.txt)</h3><pre>{text('cmp-stream.txt')}</pre>
-<h3>Files read (sha256)</h3><pre>{text('clips.sha256')}{text('clips-stream.sha256')}</pre>
+<h3>Files read (sha256)</h3><pre>{text('clips.sha256')}{text('clips-stream.sha256')}{text('clips-sp.sha256')}</pre>
 """
     with open(os.path.join(out_dir, "index.html.part"), "w") as f:
         f.write(doc)
