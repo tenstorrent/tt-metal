@@ -13,7 +13,13 @@ import pandas as pd
 import pytest
 from filelock import FileLock
 from helpers.chip_architecture import ChipArchitecture
-from helpers.llk_params import PERF_RUN_TYPES_QUASAR, DestAccumulation, PerfRunType
+from helpers.llk_params import (
+    PERF_RUN_TYPES_QUASAR,
+    DestAccumulation,
+    L1Accumulation,
+    PackerReluType,
+    PerfRunType,
+)
 from helpers.logger import logger
 from helpers.perf.core import PerfReport
 from helpers.perf.schema import LOOP_FACTOR_COLUMN, MARKER, TEST_NAME_COLUMN
@@ -30,6 +36,7 @@ from ttexalens.tt_exalens_lib import read_words_from_device
 from .fpu_node import FpuNode
 from .l1_operation import L1Operation
 from .operand import OperandRegistry
+from .pack_node import PackNode
 from .pipeline_plan import plan_pipeline
 from .sentinel import FuserSentinel
 from .sfpu_node import SfpuNode
@@ -46,7 +53,11 @@ class GlobalConfig:
     loop_factor: int = 16
     quasar_use_dvalid: bool = False
     quasar_unpack_to_dest: bool = field(default=False, init=False)
+    pack_relu_used: bool = field(default=False, init=False)
+    pack_l1_acc_used: bool = field(default=False, init=False)
     skip_for_perf: bool = False
+    # The pipeline's datacopies unpack to Dest as production resolves them, not as the case's YAML wrote.
+    unpack_routed: bool = False
     sentinel: FuserSentinel = field(default_factory=FuserSentinel)
 
     @property
@@ -101,6 +112,18 @@ class FuserConfig(TestConfig):
         if self.global_config.architecture is None:
             self.global_config.architecture = self.CHIP_ARCH
         self._configure_unpack_to_dest_sync()
+        pack_nodes = [
+            node
+            for operation in self.pipeline
+            for node in operation.pack_nodes
+            if isinstance(node, PackNode)
+        ]
+        self.global_config.pack_relu_used = any(
+            node.pack_relu != PackerReluType.NoRelu for node in pack_nodes
+        )
+        self.global_config.pack_l1_acc_used = any(
+            node.pack_l1_accumulation == L1Accumulation.Yes for node in pack_nodes
+        )
         self.pipeline_plans = [
             plan_pipeline(
                 operation,
