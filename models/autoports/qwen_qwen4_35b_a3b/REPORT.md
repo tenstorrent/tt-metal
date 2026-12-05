@@ -411,6 +411,11 @@ fixed 03:35Z so run_cost.py can attribute items).
   and not done on its behalf by another agent. The job stays queued.
 
 ## What was not done
+- GR glue hops off the B=1 chain (direct per-core x/n feeds, norm exchange by multicast; est 8 h): dropped on its
+  traced bound. Ablation QMK_GR_ABL (112b39b1aeb: hop payload skipped, sync kept; 40 layers traced, 4K, us/step):
+  B=1 base 6035 -> all hops 5795 (-0.24 ms, under the 0.3 ms bar), feeds n+x 5865, exchange 6009, h feed 5987;
+  B=8 9700 -> 9565 (all), 9653 (h). The built variants were slower: QMK_GR_XDIRECT 8391, QMK_GR_XCHG_MC 9241 (per-core
+  multicasts into the reader / glue rectangles; b93493c68b4, opt-in, off).
 - swe100 rerun with github.com and own-package PyPI downloads blocked in the task containers (~2 h of board): would replace the audited lower bound / raw upper bound pair with one clean score. Deferred by the coordinator for speed gates; run if a 2 h idle board window opens late in the budget.
 - Prefill chunk cuts at absolute multiples of 8192 (not from the start position): cold prefill would then not depend on
   where a prompt starts, narrowing warm vs cold prefix-cache differences (the vLLM cut at the last cached block remains).
