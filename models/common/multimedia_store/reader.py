@@ -11,16 +11,7 @@ class Missing(KeyError):
 
 
 class StoreUnavailable(RuntimeError):
-    """The embedding store cannot serve the request; StoreUnreachable when it is down as a whole."""
-
-
-class StoreUnreachable(StoreUnavailable):
-    """The whole store is down, e.g. its master is unreachable, so no value can be read."""
-
-
-class ReadBufferUnavailable(StoreUnavailable):
-    """The reader cannot register a read buffer large enough for the batch's reads from other hosts, so none of them
-    can be read."""
+    """The embedding store cannot serve a request, or a whole batch."""
 
 
 class FetchRequest(NamedTuple):
@@ -46,9 +37,8 @@ class EmbeddingReader(Protocol):
 
     def fetch_batch(self, requests: Sequence[FetchRequest]) -> list[memoryview | Exception]:
         """For each request, in order, its bytes as a borrowed view (see the class docstring), or the error that
-        failed that request alone: Missing, StoreUnavailable (ReadBufferUnavailable for a read from another host),
-        or ValueError for a request the store rejects. Raises only what fails the whole batch: StoreUnreachable, or
-        StoreUnavailable."""
+        failed that request alone: Missing, StoreUnavailable, or ValueError for a request the store rejects. Raises
+        StoreUnavailable only when the whole batch fails."""
 
     def size(self, media_key: bytes) -> int:
         """Bytes stored under media_key, e.g. to size a staging buffer before fetching. Raises Missing,

@@ -106,27 +106,25 @@ class TtPrefillRuntimeConfig:
         return self.mesh_shape[self.tp_axis]
 
 
-def _fetch_media(reader, hidden: int, media_refs: list) -> tuple[dict, dict]:
-    """({key: rows}, {key: error}) for the forward's refs, from one fetch_batch. A key is an error when the store
-    cannot serve it or its value is not image rows; an error that fails the whole fetch is every key's."""
-    keys = list(dict.fromkeys(ref.media_key for ref in media_refs))
+def _image_rows(key: bytes, buf, hidden: int) -> np.ndarray | ValueError:
+    try:
+        kind = media_format.Header.read(buf).kind
+        if kind != "image":
+            raise ValueError(f"media key {key.hex()} holds {kind!r}, not image rows")
+        return media_format.embeddings(buf, hidden)
+    except ValueError as e:
+        return e.with_traceback(None)  # kept past this call: drop the frames
+
+
+def _fetch_media(reader, hidden: int, keys: list[bytes], failures: Counter) -> dict[bytes, np.ndarray | Exception]:
+    """Each key's image rows, or the error that keeps it from being spliced, from one fetch_batch. An error that fails
+    the whole fetch is every key's, and counts once in failures["batch_failed"]."""
     try:
         got = reader.fetch_batch([FetchRequest(k) for k in keys])
-    except StoreUnavailable as batch_error:
-        return {}, dict.fromkeys(keys, batch_error)
-    values, errors = {}, {}
-    for key, buf in zip(keys, got, strict=True):
-        if isinstance(buf, Exception):
-            errors[key] = buf
-            continue
-        try:
-            kind = media_format.Header.read(buf).kind
-            if kind != "image":
-                raise ValueError(f"media key {key.hex()} holds {kind!r}, not image rows")
-            values[key] = media_format.embeddings(buf, hidden)
-        except ValueError as e:
-            errors[key] = e
-    return values, errors
+    except StoreUnavailable as e:
+        failures["batch_failed"] += 1
+        return dict.fromkeys(keys, StoreUnavailable(str(e)))  # kept past this call: a copy without frames
+    return {k: v if isinstance(v, Exception) else _image_rows(k, v, hidden) for k, v in zip(keys, got, strict=True)}
 
 
 class TtPrefillRuntime:
@@ -167,9 +165,9 @@ class TtPrefillRuntime:
         self._layer_completion_sink = None
         # Where a chunk whose media cannot be served is reported (chunk_failed); None raises instead.
         self._chunk_failure_sink = None
-        # Chunks failed for their media, by the error's class: Missing, ValueError (not image rows of the ref's size),
-        # ReadBufferUnavailable, StoreUnreachable (always batch-wide) and StoreUnavailable (one key, or batch-wide when
-        # Mooncake's binding raised).
+        # Chunks failed for their media, by the error's class: Missing, ValueError (a key or range the store rejects,
+        # or a value that is not image rows of the ref's size) and StoreUnavailable. Also batch_failed: fetches that
+        # failed as a whole, once each.
         self.media_failures = Counter()
 
         # The Model builds `hf_config.num_hidden_layers` decoder layers, but the KV cache (and gather /
@@ -422,16 +420,17 @@ class TtPrefillRuntime:
         sink = self._chunk_failure_sink
         failed = {}  # chunk index -> the first error among its refs
         if rows_of is None:
-            values, errors = _fetch_media(self.media_embedding_reader, self.hf_config.hidden_size, media_refs)
+            keys = list(dict.fromkeys(ref.media_key for ref in media_refs))
+            got = _fetch_media(self.media_embedding_reader, self.hf_config.hidden_size, keys, self.media_failures)
             for ref in media_refs:
-                rows = values.get(ref.media_key)
-                if rows is None:
-                    failed.setdefault(ref.chunk_index, errors[ref.media_key])
+                rows = got[ref.media_key]
+                if isinstance(rows, Exception):
+                    failed.setdefault(ref.chunk_index, rows)
                 elif len(rows) != ref.num_tokens:
                     failed.setdefault(ref.chunk_index, ValueError(f"{ref}: stored value has {len(rows)} tokens"))
             if failed and sink is None:
                 raise next(iter(failed.values()))
-            rows_of = lambda ref: values[ref.media_key]
+            rows_of = lambda ref: got[ref.media_key]
 
         def report_failed():
             for k, e in failed.items():
