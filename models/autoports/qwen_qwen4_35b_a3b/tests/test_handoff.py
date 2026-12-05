@@ -62,12 +62,21 @@ def main():
             nxt = ids[P + j] if a.reload == "every" else (int(lgP.argmax()) if j == 0 else own)
             seq.append(nxt)
             tok[0, 0], pos[0] = nxt, P + j
+            from models.autoports.qwen_qwen4_35b_a3b.tt.mk import head_stage as HS
+
+            def row():
+                r = gen.state.decode.get(0)[0]
+                return {k: int(r[getattr(HS, k)]) for k in ("S_TOK", "S_POS", "S_CTX0", "S_CTX1")}
+
+            if j < 3:
+                print(f"[handoff] step {j} before (host side done after the call): {row()}")
             h = gen.decode(tok, pos, pt, None, reload_inputs=every, reload_page_table=j == 0,
                            reload_sampling_params=False, reset_sampling_state=False)  # fmt: skip
             lg = h["logits"] if isinstance(h, dict) else h
             dec.append(torch.as_tensor(lg).float().reshape(B, -1)[0].clone())
             own = int(gen.read_tokens(h)[0])
             if j < 3:
+                print(f"[handoff] step {j} after: {row()}")
                 print(f"[handoff] step {j}: device token {own}, host logits argmax {int(dec[-1].argmax())}")
         print(f"[handoff] P={P} reload={a.reload}: prefill top-1 {int(lgP.argmax())} (text next {ids[P]})")
         for j in range(T):
