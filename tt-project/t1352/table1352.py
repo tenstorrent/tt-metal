@@ -386,9 +386,14 @@ def main():
         if not recs:
             continue
         warm = arm == "C" or record(arm, 44, "-w") is not None
-        steady = [r["render_s"] for s, r in recs] if warm else [r["render_s"] for s, r in recs if s != 44]
+        # the U decode ran inside the pipeline call's decode hook, so render_s holds it: taken off here (the rule: outside the timed parts)
+        net = lambda r: r["render_s"] - (r.get("u_decode_s") or 0.0)  # noqa: E731
+        steady = [net(r) for s, r in recs] if warm else [net(r) for s, r in recs if s != 44]
         secs[arm] = (mean(steady), len(steady))
-        print(f"{ARMS[arm][1]:48} render_s " + " ".join(f"s{s} {r['render_s']:.2f}" for s, r in recs)
+        if any(r.get("u_decode_s") is not None for _, r in recs):
+            print(f"{ARMS[arm][1]:48} as timed (the U decode inside the call) " + " ".join(f"s{s} {r['render_s']:.2f}" for s, r in recs)
+                  + "; the U decode " + " ".join(f"s{s} {r.get('u_decode_s')}" for s, r in recs) + " s is taken off below")
+        print(f"{ARMS[arm][1]:48} render_s " + " ".join(f"s{s} {net(r):.2f}" for s, r in recs)
               + (f" | steady mean {secs[arm][0]:.2f} s over {len(steady)} clips" if steady else " | no steady clip")
               + (f" ({secs[arm][0] - 13.96:+.2f} s against 8+3) {'at or under the line' if secs[arm][0] <= SECONDS_LINE else 'OVER the line'}" if steady and arm != "C" else ""))
         s, r = recs[-1]
@@ -397,7 +402,7 @@ def main():
         fw = sum(n * st + up for _, n, st, up in steady_parts(r))
         print(f"   s{s}: " + "; ".join(f"{tag} {n} x {st:.3f} + set-up {up:.3f}" for tag, n, st, up in steady_parts(r)) + f" = {fw:.2f} s of forwards; stages "
               + ", ".join(f"{k} {v:.2f}" for k, v in sec.items()) + f"; stages sum {known:.2f} against the clip's {r['render_s']:.2f} (residue {r['render_s'] - known:.2f} s: the call's host work outside the stages)"
-              + (f"; U decode {r['u_decode_s']} s, outside the timed parts" if r.get("u_decode_s") is not None else ""))
+              + (f"; U decode {r['u_decode_s']} s, inside this clip's vae stage and render_s, taken off in the steady mean" if r.get("u_decode_s") is not None else ""))
         print(f"   refine sigmas {r.get('refine_video_sigmas')} | sampler {r.get('sampler')} {str(r.get('sampler_log'))[:70]} | small forwards {r.get('lowres_forwards')} | warnings {str(r.get('warnings'))[:80]}")
 
     pairs = jsonl(R / "pairs.jsonl")
@@ -472,7 +477,9 @@ def main():
         if any(v is not None for v in snd):
             ok_all.append(all(v is not None and v < 3 for v in snd))
             out.append(f"  f sound: longest run at full scale per seed {snd} {'ok' if ok_all[-1] else 'MISS or not read'}")
-        if arm in secs and arm != "C":
+        if arm in secs and arm != "C" and secs[arm][0] is None:
+            out.append("  seconds: no steady clip (the block's first clip only), not judged")
+        elif arm in secs and arm != "C":
             out.append(f"  seconds: steady mean {secs[arm][0]:.2f} s over {secs[arm][1]} clips against the line {SECONDS_LINE:.2f} -> {'no more than 8+3' if secs[arm][0] <= SECONDS_LINE else 'MORE than 8+3'}")
         if arm in swim and "C" in swim and arm != "C":
             out.append(f"  background: swim_mean {swim[arm]:.3f} against C's {swim['C']:.3f} (dense is the base of both)")
