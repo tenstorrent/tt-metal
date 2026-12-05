@@ -22,7 +22,13 @@ def _child():
         kw["ring_kb"] = int(os.environ["QMK_RING_KB"])
     if os.environ.get("QMK_RPB"):
         kw["rpb"] = int(os.environ["QMK_RPB"])
-    print(f"SWEEP ring_kb={kw['ring_kb']} rpb={kw['rpb']}", flush=True)
+    if os.environ.get("QMK_LANES"):  # scratch: the AR lane pair "x,y;x,y" (every AR stage of the program)
+        from models.autoports.qwen_qwen4_35b_a3b.tt.mk import far_stage, layer
+
+        lanes = tuple(tuple(int(v) for v in c.split(",")) for c in os.environ["QMK_LANES"].split(";"))
+        far_stage.DEFAULT_LANES = layer.DEFAULT_LANES = lanes
+        far_stage.FabricAllReduceStage.__init__.__kwdefaults__["lanes"] = lanes
+    print(f"SWEEP ring_kb={kw['ring_kb']} rpb={kw['rpb']} lanes={os.environ.get('QMK_LANES')}", flush=True)
     _install_balance(L)
     L.main()
 
@@ -76,16 +82,18 @@ def main():
         return out
 
     rc = 0
-    for kb in vals("--ring-kb"):
-        for rpb in vals("--rpb"):
+    for kb, rpb, lanes in [(k, r, ln) for k in vals("--ring-kb") for r in vals("--rpb") for ln in vals("--lanes")]:
+        if True:
             env = dict(os.environ)
+            if lanes:
+                env["QMK_LANES"] = lanes
             if kb:
                 env["QMK_RING_KB"] = kb
             if rpb:
                 env["QMK_RPB"] = rpb
             r = subprocess.run([sys.executable, "-m", "models.autoports.qwen_qwen4_35b_a3b.tests.time_ring_sweep",
                                 "--child"] + rest, env=env)  # fmt: skip
-            print(f"SWEEP ring_kb={kb} rpb={rpb} rc={r.returncode}", flush=True)
+            print(f"SWEEP ring_kb={kb} rpb={rpb} lanes={lanes} rc={r.returncode}", flush=True)
             rc |= r.returncode
     sys.exit(rc)
 
