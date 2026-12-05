@@ -774,6 +774,11 @@ earlier in the same program); NCRISC waits, then releases the TRISC through a 1-
     at every step, top-1 8 / 8, KL mean 0.0006: PASS, 19 accepted flips, 0 rejected. Judged on the reference's
     trajectory two flips were above the bound (L31 / L33 at t7: 0.0200 / 0.0222); on the device's own input their
     fp32 router gap is 0.0026 / 0: upstream drift, not router error.
+    B = 8 (t61, 5cee9fed96c, after the QSA batch-invariance fix 9d6124d22f7; every user): 22 accepted, 0 rejected,
+    KL mean 0.00076, top-1 8 / 8: PASS. P3000 golden caches, B = 1 (t70, 7beeaeaf6ae): top-1 8 / 8, 46 accepted,
+    0 rejected, KL mean 0.0027 (max 0.010), verdict FAIL on one step only: t5 logits pcc 0.9889 < 0.999, where the
+    fp32 reference itself, forced onto the device's near-tie routes, is at pcc 0.83 vs the golden (a sensitive step,
+    not a collapse; the gate is not loosened, the FAIL stands as recorded).
   - With the 200 KB window: 6.07 ms/step (ctx ~200), 6.38 ms (ctx 4096, util 0.31), 7.09 ms (ctx 32000, util 0.28).
   - Time per step, traced: 7.44 ms with the 96 KB kernel config window (~41 us between programs: a program's
     config ~70+ KB filled the window, so the next one's was written after it finished); 6.06 ms with 200 KB (gap
