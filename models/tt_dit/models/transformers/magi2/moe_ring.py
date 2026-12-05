@@ -79,7 +79,9 @@ MR = {"on": os.environ.get("MAGI2_R2_MRING", "0") == "1", "calls": 0,
       # separate cores: the combine's y row reads split over the reader and writer RISCs (both NoCs)
       "rsplit": int(os.environ.get("MAGI2_MRING_RSPLIT", "0")),
       # separate cores: the accumulator of shard s starts at s + 1 and ends at s (own shard combined last, locally)
-      "mlast": int(os.environ.get("MAGI2_MRING_MLAST", "0"))}  # fmt: skip
+      "mlast": int(os.environ.get("MAGI2_MRING_MLAST", "0")),
+      # separate combine cores' math fidelity (2: HiFi2, 3: HiFi3, else HiFi4)
+      "cfid": int(os.environ.get("MAGI2_MRING_CFID", "4"))}  # fmt: skip
 SEM_X, SEM_AF, SEM_AB, SEM_Y, SEM_YDONE = 0, 1, 2, 3, 4
 CB_WSOFF, CB_RSCR = 12, 11
 CC_XRM, CC_W, CC_META, CC_SCR, CC_X, CC_OUT = 0, 1, 2, 3, 4, 16
@@ -205,7 +207,7 @@ def moe_ring(layout, x_heads: ttnn.Tensor, r2_all: ttnn.Tensor, xri: ttnn.Tensor
         c = {**c, "mt": MR["mt"]}  # (L1: the combine's buffers share the cores)
     if MR["emt"]:
         c = {**c, "mt": MR["emt"]}
-    key = ("mring", id(mesh), str(linear_fidelity()), split, MR["merged"], MR["cbuf"], MR["lag"], MR["prow0"], MR["pslow"], MR["crows"], pbuf is not None, MR["rsplit"], MR["mlast"], cst is not None, MR["hopg"], MR["ne"], MR["slots"], MR["ccols"], rc, MR["bank"], MR["fast"], int(bool(MR["stamp"])), hl, n, d, y_rows, pr, top_k, p_chunks,
+    key = ("mring", id(mesh), str(linear_fidelity()), split, MR["merged"], MR["cbuf"], MR["lag"], MR["prow0"], MR["pslow"], MR["crows"], pbuf is not None, MR["rsplit"], MR["mlast"], MR["cfid"], cst is not None, MR["hopg"], MR["ne"], MR["slots"], MR["ccols"], rc, MR["bank"], MR["fast"], int(bool(MR["stamp"])), hl, n, d, y_rows, pr, top_k, p_chunks,
            info.shape[-1], tuple(sorted((k, v) for k, v in c.items())), expert_kernel._layouts(io))  # fmt: skip
     hit = _PROGS.get(key)
     if hit is None:
@@ -430,7 +432,9 @@ def _build(layout, io, hl, n, d, r_rows, rf, pr, p_chunks, top_k, pack1, c, cst=
         mrw_reader_ct = ex_reader_ct + rc_reader_ct
         mrw_writer_ct = ex_writer_ct + [ci[5], dt] + acc(buf) + (acc(cst) if cst is not None else [])
         mrw_compute_ct = ex_compute_ct + rc_compute_ct
-    rc_cfg = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True)
+    # (a70 s24 cfid: the combine's W @ Y at HiFi2, the stage's lossless default fidelity; 4 = HiFi4 as ring2_combine)
+    cfid = {2: ttnn.MathFidelity.HiFi2, 3: ttnn.MathFidelity.HiFi3}.get(MR["cfid"], ttnn.MathFidelity.HiFi4)
+    rc_cfg = ttnn.ComputeConfigDescriptor(math_fidelity=cfid, fp32_dest_acc_en=True)
 
     # ---- senders, gate
     bank = MR["bank"]
