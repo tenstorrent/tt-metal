@@ -1,0 +1,34 @@
+# L1 Ledger: g6_squeeze
+
+Regime: R-copy-bank (the only built regime; `op_design.md` → Regimes). One CB per core.
+
+| CB | Capacity (pages) | Live set | Axis accounting | Page format | Producer | Consumer | Lifetime | Shares with / why not |
+|----|------------------|----------|-----------------|-------------|----------|----------|----------|-----------------------|
+| `cb_stage` | `STAGE_DEPTH · block_pages`, with `block_pages = max(1, min(pages_per_core_g1, floor(STAGE_BUDGET_BYTES / (STAGE_DEPTH · A))))`; page size `A` | `2 · block_pages` pages at peak (one slot being filled by the reader while one is drained by the writer); capacity = live set (depth 2 is the pipelining decision, not slack) | `{squeezed_dim: streams → 1 (extent 1, nothing resident), bank: streams → one bank per block (a block never spans banks), bank_local_j: spans → block_pages per slot, page_bytes: spans → A (whole page)}` | bfloat16 descriptor (input dtype); a dataflow-only byte payload that never passes DEST, so DEST width is irrelevant (`fp32_dest_acc_en` does not exist for this op) | reader | writer | whole kernel (every block of the core) | No other buffer exists to share with: data goes DRAM → `cb_stage` → DRAM; the output is written straight from the staging slot (pack-into-destination is the writer's DRAM write itself). A single-buffered slot would serialize read and write (depth 2 = explicit pipelining decision). |
+
+## Symbol table
+
+| Symbol | Meaning | Bound | Predicate establishing the bound |
+|---|---|---|---|
+| `A` | `buffer_aligned_page_size()` of input (= output) | production: 64 B ≤ A ≤ 262 144 B (c6 rows … c17 row); TILE: 2048 B | `validate()` refuses `STAGE_DEPTH · A > STAGE_BUDGET_BYTES` |
+| `P` | `buffer_num_pages()` | ≤ 2 101 248 in production; any `P < 2^32` | not in any capacity expression (only in the schedule) |
+| `pages_per_core_g1` | largest per-core page count from `split_work_to_cores(grid, P)` | `ceil(P / num_cores)` | only lowers `block_pages` |
+| `STAGE_BUDGET_BYTES` | host constant | 1 048 576 (Phase 0) | `≤ 1 347 776` (BB-05) by construction |
+| `STAGE_DEPTH` | host constant | 2 (Phase 0) | — |
+| `NB` | `NUM_DRAM_BANKS` | device constant | not in any capacity expression |
+
+## Total per-core footprint
+
+`L1_op = STAGE_DEPTH · block_pages · A ≤ STAGE_BUDGET_BYTES = 1 048 576 B ≤ 1 347 776 B` for every shape.
+Scales with: `block_pages` (extent knob) × `STAGE_DEPTH` (depth knob) × `A` (page size); bounded by `STAGE_BUDGET_BYTES` via the `block_pages` formula. Examples: c22/c1 TILE (~48–196 tiles per core, cap 256) → ≤ 512 KiB; c28 RM (A = 256, cap 2048 pages) → 1 MiB; c17 (A = 262 144, 1 page) → 512 KiB; c18 (1 tile per core) → 4 KiB.
+
+## Data-movement budget
+
+| Tensor | DRAM crossings | Why that many | Cross-core traffic added |
+|--------|----------------|---------------|--------------------------|
+| `input_tensor` | 1 (read) | each page belongs to exactly one core's `q`-range and is read once into `cb_stage` | 0 |
+| `output` | 1 (write) | each staged block is written once, to the same bank-local offset | 0 |
+
+Totals per call (per device): DRAM read `P·A`, DRAM write `P·A` (c1: 12 582 912 + 12 582 912 B; c28: 537 919 488 + 537 919 488 B); NoC: DRAM↔core only, ≈ `2·P/block_pages` transfer calls plus ≤ 2 per core at bank boundaries; core↔core: 0; L1 local: each byte written once by the NoC and read once by the NoC.
+
+> Cheapest-traffic split considered: R-view (no program, storage reused) — saves `2·P·A` DRAM bytes per call (25 165 824 B for c1, 1 075 838 976 B for c28) and the program launch. Implemented: R-copy-bank (one program, every page crosses DRAM once each way — the minimum for a program). Deferred because the spec allows the no-program outcome only where the returned tensor can be formed without calling another ttnn operation, and the only Python route to the tensor library's view in this checkout is `ttnn::reshape` (`ttnn/cpp/ttnn-nanobind/pytensor.cpp:1704-1736`); open question Q1 to the lead. `validate()`'s storage-condition check is that regime's predicate, so adding it is one branch in the entry point ahead of program construction.
