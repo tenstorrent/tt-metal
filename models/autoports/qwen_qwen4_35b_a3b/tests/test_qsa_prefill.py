@@ -772,22 +772,27 @@ def run_long_cmp(ttnn, mesh, args):
             qp.long = lng
             qp.dbg.clear()
             qp(3, xd, slot=0, pos0=p0, S=n)
-            m = qp.dbg["mask"][0]
-            Tp = m.shape[-1]
-            rows = sorted(
-                set(
-                    [0, n - 32]
-                    + torch.randint(0, n // 32, (6,), generator=torch.Generator().manual_seed(p0)).mul(32).tolist()
+            # one dbg entry per query sub-chunk (Cq rows: fewer than n once Tp > 32768); compare all of them
+            mk, Tp = [], qp.dbg["mask"][0].shape[-1]
+            for j, m in enumerate(qp.dbg["mask"]):
+                nm = m.shape[-2]
+                rows = sorted(
+                    set(
+                        [0, nm - 32]
+                        + torch.randint(0, nm // 32, (6,), generator=torch.Generator().manual_seed(p0 + j))
+                        .mul(32)
+                        .tolist()
+                    )
                 )
-            )
-            mk = [chips(ttnn, ttnn.slice(m, [0, 0, r, 0], [1, 1, r + 32, Tp]))[0].float() for r in rows]
-            got.append(dict(split=bool(qp.dbg["split"][0]), sel=[t.clone() for t in chips(ttnn, qp.dbg["sel"][0])],
-                            attn=[t.float() for t in chips(ttnn, qp.dbg["attn"][0])], mask=mk))  # fmt: skip
+                mk += [chips(ttnn, ttnn.slice(m, [0, 0, r, 0], [1, 1, r + 32, Tp]))[0].float() for r in rows]
+            got.append(dict(split=all(bool(v) for v in qp.dbg["split"]),
+                            sel=[t.clone() for e in qp.dbg["sel"] for t in chips(ttnn, e)],
+                            attn=[t.float() for e in qp.dbg["attn"] for t in chips(ttnn, e)], mask=mk))  # fmt: skip
             qp.release()
         a, b = got
-        same_sel = all(torch.equal(u, v) for u, v in zip(a["sel"], b["sel"]))
-        same_att = all(torch.equal(u, v) for u, v in zip(a["attn"], b["attn"]))
-        same_mask = all(torch.equal(u, v) for u, v in zip(a["mask"], b["mask"]))
+        same_sel = len(a["sel"]) == len(b["sel"]) and all(torch.equal(u, v) for u, v in zip(a["sel"], b["sel"]))
+        same_att = len(a["attn"]) == len(b["attn"]) and all(torch.equal(u, v) for u, v in zip(a["attn"], b["attn"]))
+        same_mask = len(a["mask"]) == len(b["mask"]) and all(torch.equal(u, v) for u, v in zip(a["mask"], b["mask"]))
         sp = int(sum(t.reshape(-1, 16)[:, 3].sum() for t in a["sel"]))
         nsparse += sp
         print(f"long cmp chunk at {p0} (n {n}, Tp {Tp}, split {a['split']}/{b['split']}, sparse row words {sp}): "
