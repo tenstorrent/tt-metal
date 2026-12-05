@@ -52,10 +52,12 @@ struct DeNocOps {
 }  // namespace
 
 void kernel_main() {
-    auto* shared = reinterpret_cast<SoftDmaShared*>(get_arg_val<uint32_t>(0));
+    // Shared with the router DM and the host: CPU accesses go through the uncached L1 alias.
+    auto* shared = reinterpret_cast<SoftDmaShared*>(get_arg_val<uint32_t>(0) + MEM_L1_UNCACHED_BASE);
     const uint32_t bounce_addr = get_arg_val<uint32_t>(1);
-    const auto* table = reinterpret_cast<const AddressTable*>(get_arg_val<uint32_t>(2));
-    const volatile uint32_t* teardown = reinterpret_cast<volatile uint32_t*>(get_arg_val<uint32_t>(3));
+    const auto* table = reinterpret_cast<const AddressTable*>(get_arg_val<uint32_t>(2) + MEM_L1_UNCACHED_BASE);
+    const volatile uint32_t* teardown =
+        reinterpret_cast<volatile uint32_t*>(get_arg_val<uint32_t>(3) + MEM_L1_UNCACHED_BASE);
 
     DeNocOps noc{bounce_addr};
     SoftDmaEngine<DeNocOps> engine(*shared, *table, noc);

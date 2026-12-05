@@ -1,0 +1,86 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+//
+// SPDX-License-Identifier: Apache-2.0
+
+// Host builder for the Yukon router on a mocked multi-module system (TT-sim has no DE cores and one chip).
+//
+// Each mocked module is one tensix column (MockModuleAxis::Column) or row (MockModuleAxis::Row) of the chip. The
+// first core of the module (row 0 of the column, or column 0 of the row) is its pretend DE: DM0 runs the router
+// (yukon_fabric_router.cpp), DM1 the mock DMA engine (yukon_soft_dma.cpp). The rest of the module's cores are its
+// workers. Node id = module index; node n uses DMA queue n.
+//
+// The builder writes every DE's L1 state (RouterConfig, worker records, AddressTable, SoftDmaShared, status,
+// teardown) and returns kernel specs, work units and run args for the caller to place in its ProgramSpec beside its
+// own worker kernels. Workers publish requests with the protocol described in yukon_fabric_router.cpp, using the
+// addresses in YukonWorkerConnection.
+
+#pragma once
+
+#include <cstdint>
+#include <vector>
+
+#include <tt-metalium/core_coord.hpp>
+#include <tt-metalium/experimental/metal2_host_api/kernel_spec.hpp>
+#include <tt-metalium/experimental/metal2_host_api/program_run_args.hpp>
+#include <tt-metalium/experimental/metal2_host_api/program_spec.hpp>
+
+#include "tt_metal/fabric/hw/inc/yukon/address_patcher.hpp"
+#include "tt_metal/fabric/hw/inc/yukon/router_types.hpp"
+#include "tt_metal/fabric/hw/inc/yukon/soft_dma_interface.hpp"
+
+namespace tt::tt_metal {
+class IDevice;
+}
+
+namespace tt::tt_fabric::yukon {
+
+// Per-worker addresses a worker kernel needs to publish requests to its module's router.
+struct YukonWorkerConnection {
+    tt::tt_metal::CoreCoord logical;
+    tt::tt_metal::CoreCoord noc;
+    tt::tt_metal::CoreCoord router_noc;
+    uint32_t first_slot_addr;   // router L1
+    uint32_t slots_per_worker;
+    uint32_t published_addr;    // router L1
+    uint32_t slot_free_addr;    // worker L1
+    uint32_t txn_counter_base;  // worker L1, MEM_FABRIC_MAX_TRANSACTION_IDS words
+    uint32_t scratch_addr;      // worker L1, one 64 B header
+};
+
+struct YukonModuleDe {
+    tt::tt_metal::CoreCoord logical;  // pretend DE
+    tt::tt_metal::CoreCoord noc;
+    std::vector<YukonWorkerConnection> workers;
+};
+
+struct YukonRouterBuildResult {
+    MockModuleAxis axis;
+    std::vector<YukonModuleDe> modules;
+    uint32_t status_addr;       // DE L1, ErrorStatusBlock
+    uint32_t teardown_addr;     // DE L1, non-zero = router and mock DMA exit
+    uint32_t shared_addr;       // DE L1, SoftDmaShared
+    uint32_t worker_user_base;  // first worker L1 address free for the caller
+    std::vector<tt::tt_metal::experimental::KernelSpec> kernels;
+    std::vector<tt::tt_metal::experimental::WorkUnitSpec> work_units;
+    std::vector<tt::tt_metal::experimental::KernelRunArgs> run_args;
+};
+
+// Maximum modules the mock supports on the chip for the axis (8 columns or 4 rows on the TT-sim grid).
+uint32_t max_mock_modules(tt::tt_metal::IDevice* device, MockModuleAxis axis);
+
+// Per-module windows disjoint; atomics region disjoint from every normal window.
+AddressTable make_mock_address_table(uint32_t num_modules);
+
+// Mock modules have a single cluster.
+ClusterOfNoc mock_cluster_of_noc(MockModuleAxis axis);
+
+YukonRouterBuildResult build_yukon_router(
+    tt::tt_metal::IDevice* device, MockModuleAxis axis, uint32_t num_modules, bool common_queue_enabled);
+
+RouterStatus read_yukon_router_status(
+    tt::tt_metal::IDevice* device, const YukonRouterBuildResult& build, uint32_t module);
+
+// Mock DMA sticky fault word (0 = none) for the module.
+uint32_t read_yukon_mock_fault(tt::tt_metal::IDevice* device, const YukonRouterBuildResult& build, uint32_t module);
+
+}  // namespace tt::tt_fabric::yukon
