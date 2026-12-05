@@ -1,0 +1,40 @@
+# L1 Ledger: g6_triu
+
+Schema: `.claude/references/l1-footprint-discipline.md`. Block axis: the flat output-tile axis `t`
+(batch, tile_row, tile_col folded into it; see op_design.md Blocking Model). In-tile r/c are not block axes.
+
+| CB | Capacity (pages) | Live set | Axis accounting | Page format | Producer | Consumer | Lifetime | Shares with / why not |
+|----|------------------|----------|-----------------|-------------|----------|----------|----------|-----------------------|
+| cb_input_tiles | `block_tiles * eff_depth` | `block_tiles` per block in flight; `block_tiles * eff_depth` when the reader is one block ahead | `{flat_tile: spans → block_tiles; batch/tile_row/tile_col: folded into flat_tile}` | bfloat16 (dataflow-only payload, never in DEST) | reader | writer | whole kernel | Cannot share with cb_zero_tile: concurrent lifetime and different producer (reader vs writer). Capacity > keep/edge live set because zero-tile slots stay unused: slot = list position keeps every push/pop at the nominal `block_tiles` (ring-wrap invariant); compacting slots would make pushes variable. Depth 2 only when `num_blocks > 1` (`eff_depth`), else 1 |
+| cb_zero_tile | 1 (constant: one +0.0 tile) | 1 | `{flat_tile: streams (every zero tile of every block writes from this one page); batch/tile_row/tile_col: folded}` | bfloat16 (bits 0x0000) | writer | writer | whole kernel (filled once, never popped) | Cannot share with cb_input_tiles (concurrent lifetime, other producer). Not replaced by writing straight from MEM_ZEROS: that region is 512 B, so each zero tile would be 4 NoC writes instead of one whole-page write (catalog `tile_reorder`) |
+
+## Symbol table
+
+| Symbol | Bound | Established by |
+|--------|-------|----------------|
+| `page_bytes` | 2048 | bfloat16 32x32 tile (SUPPORTED dtype/layout; validate tile shape) |
+| `total_tiles` | `B0*B1*ceil(H/32)*ceil(W/32)`; golden max 4096 | input shape |
+| `num_cores` | `min(gx*gy, ceil(total_tiles / min_tiles_per_core))` | host; `min_tiles_per_core` = 1 in Phase 0 |
+| `core_tiles_max` | `ceil(total_tiles / num_cores)` | cyclic split |
+| `block_tiles_cap` | `floor((1347776 - page_bytes) / (page_bytes * cb_depth_blocks))` = 328 | BB-05 L1 share, `cb_depth_blocks` = 2 |
+| `block_tiles` | `min(core_tiles_max, block_tiles_cap)` ≤ 328 | always bounded by the cap; no predicate needed |
+| `eff_depth` | `min(cb_depth_blocks, ceil(core_tiles_max / block_tiles))` ∈ {1, 2} | one block per core ⇒ 1 |
+
+## Total per-core footprint
+
+`L1 = page_bytes * (block_tiles * eff_depth + 1)` — the `block_tiles * eff_depth` term scales with
+the block-extent and depth knobs, the `+1` is constant. Bounded by `2048 * (328*2 + 1) = 1345536 B ≤ 1347776 B`
+for any shape. Golden shapes (one block per core, `eff_depth = 1`): with a 110-core grid, c2 =
+`2048 * (38 + 1) = 79872 B`, c1/c4 = `2048 * (3 + 1) = 8192 B`, c3 = `2048 * 2 = 4096 B`.
+
+## Data-movement budget
+
+| Tensor | DRAM crossings | Why that many | Cross-core traffic added |
+|--------|----------------|---------------|--------------------------|
+| input x | ≤ 1 per tile; only keep+edge tiles cross (c1/c4 136/256 = 278528 B; c2 2080/4096 = 4259840 B; c3 2048 B) | tile classes (F1): zero tiles need no input bytes; every read tile used once, nothing re-read | none |
+| output | exactly 1 (c1/c4 524288 B; c2 8388608 B; c3 2048 B) | each output tile written once, from its CB slot or the core-local zero page | none |
+| zero page | 0 DRAM (512 B MEM_ZEROS loopback ×4 per core, once) | built in each core's L1 | none (core-local) |
+
+Totals (c2): DRAM read 4259840 B, DRAM write 8388608 B, NoC cross-core 0 B. (c1): read 278528 B, write 524288 B, cross-core 0 B.
+
+> Cheapest-traffic split considered: flat tile index, cyclic — at the DRAM minimum (keep+edge tiles read once, every tile written once), 0 cross-core bytes. Implemented: the same split. Every other split (contiguous ranges, row, column, 2-D) moves identical bytes; they differ only in per-core balance, which is a perf lamp, not a traffic delta.
