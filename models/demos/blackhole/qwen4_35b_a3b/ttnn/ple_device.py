@@ -122,6 +122,9 @@ class PleDevice:
         # (the caller keeps 9 trace variants, one per phase, or runs eagerly).
         self.slots = [self._zeros((1, BRANCHES, ROWS, HIDDEN)) for _ in range(STATE_SLOTS)] if ring else None
         self.state = None if ring else self.zero_state()
+        self.lane_hook = (
+            None  # WP2b: per-lane tap gather / stashed write (``mtp_v2.PleLaneRing``) instead of the static phase
+        )
 
     def _zeros(self, shape):
         return ttnn.from_torch(
@@ -192,7 +195,7 @@ class PleDevice:
         and returns ``(tensor, None)`` (prefix timing; the state is not advanced).  ``phase`` = t mod 9, required in ring mode.
         """
         mid = self.mid
-        if self.ring and phase is None:
+        if self.ring and phase is None and self.lane_hook is None:
             raise ValueError("ring mode needs the static phase (step counter mod 9)")
         n = 0
 
@@ -274,9 +277,8 @@ class PleDevice:
         acc = ttnn.multiply(xn, self.taps[CONV_TAPS - 1], memory_config=mid)
         if self.ring:  # x_{t-9}, x_{t-6}, x_{t-3} live in the slots p, p+3, p+6 (mod 9); one addcmul per tap, no slices
             for j in range(CONV_TAPS - 1):
-                nxt = ttnn.addcmul(
-                    acc, self.slots[(phase + DILATION * j) % STATE_SLOTS], self.taps[j], memory_config=mid
-                )
+                src = self.lane_hook.tap(j) if self.lane_hook else self.slots[(phase + DILATION * j) % STATE_SLOTS]
+                nxt = ttnn.addcmul(acc, src, self.taps[j], memory_config=mid)
                 _free(acc)
                 acc = nxt
         else:
@@ -306,7 +308,10 @@ class PleDevice:
         if stop():
             return h_new, (delta, xn)
         if self.ring:  # x_t overwrites x_{t-9} in slot p (read above): one in-place copy
-            ttnn.copy(xn, self.slots[phase % STATE_SLOTS])
+            if self.lane_hook:
+                self.lane_hook.stash(xn)
+            else:
+                ttnn.copy(xn, self.slots[phase % STATE_SLOTS])
             _free(xn)
             return h_new, delta
         # state <- slots 1..8 + the current normalized row (shift by one slot), in place (address stable under trace replay)

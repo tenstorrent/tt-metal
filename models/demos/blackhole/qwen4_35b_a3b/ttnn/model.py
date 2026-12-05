@@ -85,6 +85,9 @@ class ModelOptions:
     )
     # ---- B5-RINGLITE: devices of the ring the candidate gather spans (4 = the TP4 design; 2 = the pair run, ttnn/mesh_slices.py) --------
     ring_devices: int = 4
+    # ---- WP2b: MTP k=1 with per-user advance: the QSA layers take lane = (user, row) (b2-qsa WP3, 8 users x 2 rows per pair, balanced B / 2 users per pair)
+    mtp_lanes: bool = False
+    mtp_pair_users: int | None = None  # live users served by the slice's QSA pair: lanes mode default B / 2 (balanced), plain default B (pair 0 takes all)
 
     def __post_init__(self):
         if not 1 <= self.live <= self.users:

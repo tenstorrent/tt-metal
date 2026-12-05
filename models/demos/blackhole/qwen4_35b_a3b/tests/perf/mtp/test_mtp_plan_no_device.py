@@ -96,3 +96,18 @@ def test_stop_index_maps_a_stop_string_to_its_token():
     sol = torch.tensor([ord(c) for c in "QA:" + "so The answer is 5.\nmore"])
     assert gs.stop_index(sol, 3, Chars(), solution=True) == 3 + len("so The answer is 5.")
     assert gs.stop_index(sol, 3, Chars()) == len(sol)
+
+
+def test_gsm8k_score_extraction():
+    import gsm8k_score as gs
+
+    sol, term = gs.first_solution(" 3 * 60 = 180. The answer is $1 180.\nQuestion: next 5")
+    assert term and gs.extract(sol) == (1180.0, 1180.0) and gs.arith_errors(sol) == (0, 1)
+    assert gs.extract(" so Answer: \\boxed{280}.") == (280.0, 280.0)
+    assert gs.extract("12 + 5 = 17 apples") == (None, 17.0) and gs.first_solution("no stop here") == (
+        "no stop here",
+        False,
+    )
+    assert gs.arith_errors("2 * 3 + 1 = 8") == (1, 1) and gs.loops(list(range(5)) + [1, 2, 3, 4, 5, 6, 7, 8] * 3)
+    lo, hi = gs.wilson(76, 96)
+    assert 0.69 < lo < 0.71 and 0.85 < hi < 0.87

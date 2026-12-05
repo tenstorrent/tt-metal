@@ -96,7 +96,7 @@ class MtpDraft:
         return x
 
     # ---- one draft step (generator of seams) ----------------------------------------------------------------------------------
-    def body(self, R_main, token_row, ctx, rows2: bool = False):
+    def body(self, R_main, token_row, ctx, rows2: bool = False, v2: bool = False):
         """``R_main`` [1,4,32,2048] bf16 TILE, ``token_row`` fp32 TILE [1,1,1,32] (lane u = x_{t+1} of user u).  ``rows2``: the lanes hold two rows per
         user (x rows 0..B-1, d rows B..2B-1): the layer's mixer runs its 2-row form.  Yields the seams; on return
         ``self.draft_row`` holds the draft ids (global vocabulary ids when the gather spans the ring)."""
@@ -105,7 +105,7 @@ class MtpDraft:
         ttnn.deallocate(ids)
         layer, lc = self.layer, ctx
         block, coef = layer.hc_read("attn", R)
-        partial = layer.mixer2(block, lc) if rows2 else layer.mixer(block, lc)
+        partial = layer.mixer_v2(block, lc) if v2 else layer.mixer2(block, lc) if rows2 else layer.mixer(block, lc)
         reduced = yield _seam("allreduce", MTP_LAYER_INDEX, "attn", partial)
         R = layer.hc_write("attn", reduced, R, coef)
         block, coef = layer.hc_read("mlp", R)
