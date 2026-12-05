@@ -9,6 +9,7 @@
 #include <fstream>
 #include <iterator>
 #include <map>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -176,6 +177,20 @@ TEST(GenerateRankBindingsHelpersTest, WriteRankfile_KeepsIndexesWhenAHostIsShort
     write_rankfile(bindings, path.string(), false, host_cores);
 
     EXPECT_EQ(read_file(path), "rank 0=host-a slot=0\nrank 1=host-a slot=1\nrank 2=host-b slot=0\n");
+}
+
+TEST(GenerateRankBindingsHelpersTest, WriteRankfile_AHostWithoutCoresThrowsUnlessOffline) {
+    const auto path = make_temp_dir("rankfile_missing_host") / "rankfile";
+    const std::vector<RankBindingConfig> bindings = {
+        make_binding(0, 0, 0, "host-a", 0),
+        make_binding(1, 1, 0, "host-b", 0),
+    };
+    const std::map<std::string, std::vector<int>> host_cores = {{"host-a", {0, 1, 2, 3}}};
+
+    EXPECT_THROW(write_rankfile(bindings, path.string(), false, host_cores), std::runtime_error);
+
+    write_rankfile(bindings, path.string(), false, host_cores, /*every_host_reported=*/false);
+    EXPECT_EQ(read_file(path), "rank 0=host-a slot=0\nrank 1=host-b slot=0\n");
 }
 
 TEST(GenerateRankBindingsHelpersTest, WriteRankfile_MockClusterUsesThisHostsCores) {
