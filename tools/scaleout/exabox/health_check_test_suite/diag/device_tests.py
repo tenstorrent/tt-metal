@@ -516,7 +516,11 @@ def run_didt_runner(
         "testcases": {"passed": passed, "failed": failed, "failures": failures, "not_run": not_run},
     }
     if did_not_run:
-        phase.add(setup_error(name, f"not every DIDT runner step ran (passed={passed} failed={failed}{note}) log={log_path}", **data))
+        phase.add(
+            setup_error(
+                name, f"not every DIDT runner step ran (passed={passed} failed={failed}{note}) log={log_path}", **data
+            )
+        )
         return
     phase.add(Check(name=name, status=status, details=details, data=data, ip="other"))
 
