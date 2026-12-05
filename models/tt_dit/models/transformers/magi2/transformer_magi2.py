@@ -3747,10 +3747,14 @@ class Magi2PreviewTransformer(Module):
                     expk_act=int(get("EXPK_ACT", "2")) or None,  # (253108: LP 0.357-0.360 -> 0.3534-0.3537 s)
                     sdpa_approx=get("SDPA_APPROX", "0") == "1",  # a64: approximate exp in the ring SDPA
                     bf4_linears=[s for s in get("BF4", "").split("/") if s],  # a64: bfloat4_b weights
-                    sdpa_kv8=get("SDPA_KV8", "0") == "1",  # a71: preview ring SDPA K / V in bfloat8_b
+                    # a71: preview ring SDPA K / V in bfloat8_b; LP default since s24 (-85 ms at 160 W, 257455; LP
+                    # pipelines fox 33.80 / apple 33.26 vs 33.52 / 33.46 without, frames clean, 257429)
+                    sdpa_kv8=get("SDPA_KV8", "1") == "1",
                     # a72: bf8 MoE transfers (LP8 above)
                     xag8=get("XAG8", "0") == "1", rs8=get("RS8", "0") == "1", tprs8=get("TPRS8", "0") == "1",
-                    s8=int(get("S8", "0") or 0))  # fmt: skip
+                    s8=int(get("S8", "0") or 0),
+                    # a71: the MoE split linear (router input) at HiFi4 in LP too (lossless default since 0281ff77)
+                    split_hifi4=get("SPLIT_HIFI4", "0") == "1")  # fmt: skip
 
     def set_low_precision(self, *, fidelity=ttnn.MathFidelity.HiFi2, bf8_weights: bool = True,
                           router_matmul: bool = False, expert_fidelity=None, fused: bool = False, fused_norm=None,
@@ -3759,7 +3763,7 @@ class Magi2PreviewTransformer(Module):
                           mm_bf8: bool = False, lofi_linears=(), lp_idx: bool = False,
                           expk_bf4: bool = False, expk_act=None, sdpa_approx: bool = False,
                           bf4_linears=(), sdpa_kv8: bool = False, xag8: bool = False, rs8: bool = False,
-                          tprs8: bool = False, s8: int = 0) -> None:  # fmt: skip
+                          tprs8: bool = False, s8: int = 0, split_hifi4: bool = False) -> None:  # fmt: skip
         """The lossy low-precision configuration (separate from the lossless default): the bf16 linears (attention,
         MLP, MoE split / merge / shared experts) and the routed experts at `fidelity` (fp32 accumulation kept), their
         weights in bfloat8_b. Router, mHC, norms, RoPE, adapters (fp32) and attention stay as they are, unless:
@@ -3821,6 +3825,8 @@ class Magi2PreviewTransformer(Module):
         for name, mod in walk(self):
             if isinstance(mod, MagiLinear) and mod.weight.dtype in (ttnn.bfloat16, ttnn.bfloat8_b, ttnn.bfloat4_b):
                 mod.compute = lofi_cfg if any(s in name for s in lofi_linears) else cfg
+                if split_hifi4 and getattr(mod, "router_input", False):  # a71: the router's input linear at HiFi4
+                    mod.compute = mk(ttnn.MathFidelity.HiFi4)
                 if bf8_weights and mod.weight.dtype == ttnn.bfloat16:
                     w = ttnn.typecast(mod.weight.data, ttnn.bfloat8_b)
                     mod.weight.dtype = ttnn.bfloat8_b
@@ -3861,7 +3867,7 @@ class Magi2PreviewTransformer(Module):
                               "moe_kcat": moe_kcat, "mm_bf8": mm_bf8, "lofi_linears": list(lofi_linears),
                               "lp_idx": lp_idx, "expk_bf4": expk_bf4, "expk_act": expk_act, "sdpa_kv8": sdpa_kv8,
                               "sdpa_approx": sdpa_approx, "bf4_linears": list(bf4_linears),
-                              "xag8": xag8, "rs8": rs8, "tprs8": tprs8, "s8": s8}  # fmt: skip
+                              "xag8": xag8, "rs8": rs8, "tprs8": tprs8, "s8": s8, "split_hifi4": split_hifi4}  # fmt: skip
         logger.info(f"preview DiT low-precision configuration: {self.low_precision}")
 
     def moes(self) -> list[CoreMultiHeadMoE]:
