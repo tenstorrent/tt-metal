@@ -3,15 +3,7 @@
 
 // Unified CM sender: stateless/stateful unicast write and scatter write.
 // Dispatches at runtime on noc_pkt_type (0=unicast, 4=scatter) and with_state.
-//
-// Named RT args (indices 0-10):
-//   src_l1_addr, dst_noc_x, dst_noc_y,
-//   dst_l1_addr_a_0, dst_l1_addr_b_0,
-//   dst_l1_addr_a_1, dst_l1_addr_b_1,
-//   chunk_size_a, total_size, noc_pkt_type, with_state
-//
-// ConnectionManager RT args (indices 11-24):
-//   Appended by host via append_routing_plane_connection_manager_rt_args (2 slots).
+// Sends two writes (destinations _0 and _1) through the one slot of the fabric connection binding fabric::conn.
 
 #include "api/dataflow/dataflow_api.h"
 #include "experimental/kernel_args.h"
@@ -34,10 +26,8 @@ void kernel_main() {
     const uint32_t noc_pkt_type = get_arg(args::noc_pkt_type);
     const uint32_t with_state = get_arg(args::with_state);
 
-    std::size_t cm_arg_idx = 11;
-    auto cm = tt::tt_fabric::RoutingPlaneConnectionManager::build_from_args(cm_arg_idx, 2);
+    auto cm = tt::tt_fabric::RoutingPlaneConnectionManager::build_from_binding(fabric::conn);
     PacketHeaderPool::allocate_header_n(1);  // route_id 0
-    PacketHeaderPool::allocate_header_n(1);  // route_id 1
 
     using namespace tt::tt_fabric;
     using namespace tt::tt_fabric::mesh::experimental;
@@ -64,12 +54,12 @@ void kernel_main() {
                 cm, 0, src_l1_addr, hdr_0);
             fabric_unicast_noc_scatter_write_set_state<
                 UnicastScatterWriteUpdateMask::PayloadSize | UnicastScatterWriteUpdateMask::ChunkSizes>(
-                cm, 1, dummy, static_cast<uint16_t>(total_size));
+                cm, 0, dummy, static_cast<uint16_t>(total_size));
             fabric_unicast_noc_scatter_write_with_state<UnicastScatterWriteUpdateMask::DstAddrs>(
-                cm, 1, src_l1_addr, hdr_1);
+                cm, 0, src_l1_addr, hdr_1);
         } else {
             fabric_unicast_noc_scatter_write<false>(cm, 0, src_l1_addr, total_size, hdr_0);
-            fabric_unicast_noc_scatter_write<false>(cm, 1, src_l1_addr, total_size, hdr_1);
+            fabric_unicast_noc_scatter_write<false>(cm, 0, src_l1_addr, total_size, hdr_1);
         }
     } else {
         if (with_state) {
@@ -77,13 +67,13 @@ void kernel_main() {
                 cm, 0, NocUnicastCommandHeader{noc_addr_a_0}, static_cast<uint16_t>(total_size));
             fabric_unicast_noc_unicast_write_with_state<UnicastWriteUpdateMask::None>(cm, 0, src_l1_addr);
             fabric_unicast_noc_unicast_write_set_state<UnicastWriteUpdateMask::All>(
-                cm, 1, NocUnicastCommandHeader{noc_addr_a_1}, static_cast<uint16_t>(total_size));
-            fabric_unicast_noc_unicast_write_with_state<UnicastWriteUpdateMask::None>(cm, 1, src_l1_addr);
+                cm, 0, NocUnicastCommandHeader{noc_addr_a_1}, static_cast<uint16_t>(total_size));
+            fabric_unicast_noc_unicast_write_with_state<UnicastWriteUpdateMask::None>(cm, 0, src_l1_addr);
         } else {
             fabric_unicast_noc_unicast_write<false>(
                 cm, 0, src_l1_addr, total_size, NocUnicastCommandHeader{noc_addr_a_0});
             fabric_unicast_noc_unicast_write<false>(
-                cm, 1, src_l1_addr, total_size, NocUnicastCommandHeader{noc_addr_a_1});
+                cm, 0, src_l1_addr, total_size, NocUnicastCommandHeader{noc_addr_a_1});
         }
     }
 

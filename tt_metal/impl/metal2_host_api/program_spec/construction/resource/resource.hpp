@@ -235,10 +235,11 @@ struct ResolvedFabricConnection {
 };
 using FabricConnectionsBySpec = std::unordered_map<experimental::FabricConnectionsSpecName, ResolvedFabricConnection>;
 
-// Resolve each fabric connection of `spec` on each device of `devices`, check its links, and allocate the two
-// semaphores of each (node, target).
+// Resolve each fabric connection of `spec` on each device of `devices`. On a fabric with routers, also check its links
+// and allocate the two semaphores of each (node, target). On a fabric with flat addressing, a connection uses no
+// router, link or semaphore.
 // precondition: the spec passed ValidateProgramSpec, and `devices` is in the shape of `mesh_device`.
-// side-effect: adds the connection semaphores to `program_impl`.
+// side-effect: on a fabric with routers, adds the connection semaphores to `program_impl`.
 FabricConnectionsBySpec RegisterFabricConnections(
     distributed::MeshDevice& mesh_device,
     const distributed::MeshCoordinateRange& devices,

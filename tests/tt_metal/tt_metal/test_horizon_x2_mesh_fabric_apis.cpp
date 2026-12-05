@@ -13,6 +13,7 @@
 #include <tt-metalium/workload/specification/program_spec.hpp>
 #include <tt-metalium/memory/buffer/mesh_buffer.hpp>
 #include <tt-metalium/experimental/fabric/fabric.hpp>
+#include <tt-metalium/experimental/metal2_host_api/fabric_connections_spec.hpp>
 
 #include <cstdint>
 #include <filesystem>
@@ -225,13 +226,14 @@ void HorizonFabricUnicastCommon(
 // noc_pkt_type: 0 = NOC_UNICAST_WRITE, 4 = NOC_UNICAST_SCATTER_WRITE.
 // with_state:   false = stateless, true = set_state + with_state.
 //
+// The sender binds one FabricConnectionsSpec with one target (tgt_chip) and
+// sends two writes through the connection manager's one slot.
 // Allocates 4 recv bufs (a_0, b_0, a_1, b_1). For unicast, b_N is zeroed but
-// unused by the sender. Runs checker twice — once per CM slot.
+// unused by the sender. Runs checker twice — once per write.
 // ─────────────────────────────────────────────────────────────────────────────
 void HorizonConnectionManagerCommon(
     distributed::MeshDevice& src_device,
     distributed::MeshDevice& tgt_device,
-    ChipId src_chip,
     ChipId tgt_chip,
     uint32_t noc_pkt_type,
     bool with_state) {
@@ -266,83 +268,67 @@ void HorizonConnectionManagerCommon(
     zero_l1(tgt_chip, tgt_virt, result_buf_1->address());
 
     // ── Sender ───────────────────────────────────────────────────────────────
+    // One fabric connection to tgt_chip; the kernel sends both writes through its one slot.
     // For unicast, dst_l1_addr_b_N is passed but unused by the kernel.
-    std::vector<uint32_t> sender_rt_args = {
-        src_buf->address(),
-        static_cast<uint32_t>(tgt_virt.x),
-        static_cast<uint32_t>(tgt_virt.y),
-        recv_buf_a_0->address(),
-        is_scatter ? recv_buf_b_0->address() : recv_buf_a_0->address(),
-        recv_buf_a_1->address(),
-        is_scatter ? recv_buf_b_1->address() : recv_buf_a_1->address(),
-        chunk_size_a,
-        TEST_BYTES,
-        noc_pkt_type,
-        static_cast<uint32_t>(with_state),
-    };
-
-    auto src_node = tt::tt_fabric::FabricNodeId(tt::tt_fabric::MeshId{0}, src_chip);
-    auto dst_node = tt::tt_fabric::FabricNodeId(tt::tt_fabric::MeshId{0}, tgt_chip);
-
     const KernelSpecName SENDER{"mesh_cm_sender"};
-    KernelSpec sender_kernel_spec{
-        .unique_id = SENDER,
-        .source = OVERRIDE_KERNEL_PREFIX
-        "tests/tt_metal/tt_metal/test_kernels/dataflow/"
-        "horizon_mesh_connection_manager_unicast_write_sender.cpp",
-        .num_threads = 1,
-        .runtime_arg_schema = {.runtime_arg_names = {"src_l1_addr",     "dst_noc_x",       "dst_noc_y",
-                                                     "dst_l1_addr_a_0", "dst_l1_addr_b_0", "dst_l1_addr_a_1",
-                                                     "dst_l1_addr_b_1", "chunk_size_a",    "total_size",
-                                                     "noc_pkt_type",    "with_state",      "cm_s0_w0",
-                                                     "cm_s0_w1",        "cm_s0_w2",        "cm_s0_w3",
-                                                     "cm_s1_w0",        "cm_s1_w1",        "cm_s1_w2",
-                                                     "cm_s1_w3",        "cm_my_chip",      "cm_my_mesh",
-                                                     "cm_s0_dst_dev",   "cm_s0_dst_mesh",  "cm_s1_dst_dev",
-                                                     "cm_s1_dst_mesh"}},
-        .hw_config = DataMovementHardwareConfig{},
-    };
-
-    tt::tt_fabric::append_routing_plane_connection_manager_rt_args(
-        src_device,
-        src_node,
-        {dst_node, dst_node},
-        {},
-        sender_kernel_spec,
-        logical_core,
-        sender_rt_args,
-        tt::tt_fabric::FabricApiType::Mesh);
-
+    const experimental::FabricConnectionsSpecName CONNECTION{"conn"};
     ProgramSpec sender_spec{
         .name = "horizon_mesh_cm_write",
-        .kernels = {std::move(sender_kernel_spec)},
+        .kernels = {KernelSpec{
+            .unique_id = SENDER,
+            .source = OVERRIDE_KERNEL_PREFIX "tests/tt_metal/tt_metal/test_kernels/dataflow/"
+                                             "horizon_mesh_connection_manager_unicast_write_sender.cpp",
+            .num_threads = 1,
+            .runtime_arg_schema =
+                {.runtime_arg_names =
+                     {"src_l1_addr",
+                      "dst_noc_x",
+                      "dst_noc_y",
+                      "dst_l1_addr_a_0",
+                      "dst_l1_addr_b_0",
+                      "dst_l1_addr_a_1",
+                      "dst_l1_addr_b_1",
+                      "chunk_size_a",
+                      "total_size",
+                      "noc_pkt_type",
+                      "with_state"}},
+            .hw_config = DataMovementHardwareConfig{},
+            .advanced_options =
+                {.fabric_connection_bindings = {experimental::FabricConnectionBinding{
+                     .fabric_connections_spec_name = CONNECTION, .accessor_name = "conn"}}},
+        }},
         .work_units = {WorkUnitSpec{.name = "main", .kernels = {SENDER}, .target_nodes = logical_core}},
+        .advanced_options =
+            {.fabric_connections = {experimental::FabricConnectionsSpec{
+                 .unique_id = CONNECTION,
+                 .targets =
+                     experimental::Fabric2DTargets{tt::tt_fabric::FabricNodeId(tt::tt_fabric::MeshId{0}, tgt_chip)},
+                 .links = {{logical_core, 0}}}}},
     };
     Program sender_prog(src_device, sender_spec);
     ProgramRunArgs sender_run;
     sender_run.kernel_run_args = {ProgramRunArgs::KernelRunArgs{
         .kernel = SENDER,
         .runtime_arg_values = MakeRuntimeArgsForSingleNode(
-            logical_core, {{"src_l1_addr", sender_rt_args[0]},     {"dst_noc_x", sender_rt_args[1]},
-                           {"dst_noc_y", sender_rt_args[2]},       {"dst_l1_addr_a_0", sender_rt_args[3]},
-                           {"dst_l1_addr_b_0", sender_rt_args[4]}, {"dst_l1_addr_a_1", sender_rt_args[5]},
-                           {"dst_l1_addr_b_1", sender_rt_args[6]}, {"chunk_size_a", sender_rt_args[7]},
-                           {"total_size", sender_rt_args[8]},      {"noc_pkt_type", sender_rt_args[9]},
-                           {"with_state", sender_rt_args[10]},     {"cm_s0_w0", sender_rt_args[11]},
-                           {"cm_s0_w1", sender_rt_args[12]},       {"cm_s0_w2", sender_rt_args[13]},
-                           {"cm_s0_w3", sender_rt_args[14]},       {"cm_s1_w0", sender_rt_args[15]},
-                           {"cm_s1_w1", sender_rt_args[16]},       {"cm_s1_w2", sender_rt_args[17]},
-                           {"cm_s1_w3", sender_rt_args[18]},       {"cm_my_chip", sender_rt_args[19]},
-                           {"cm_my_mesh", sender_rt_args[20]},     {"cm_s0_dst_dev", sender_rt_args[21]},
-                           {"cm_s0_dst_mesh", sender_rt_args[22]}, {"cm_s1_dst_dev", sender_rt_args[23]},
-                           {"cm_s1_dst_mesh", sender_rt_args[24]}}),
+            logical_core,
+            {{"src_l1_addr", src_buf->address()},
+             {"dst_noc_x", static_cast<uint32_t>(tgt_virt.x)},
+             {"dst_noc_y", static_cast<uint32_t>(tgt_virt.y)},
+             {"dst_l1_addr_a_0", recv_buf_a_0->address()},
+             {"dst_l1_addr_b_0", is_scatter ? recv_buf_b_0->address() : recv_buf_a_0->address()},
+             {"dst_l1_addr_a_1", recv_buf_a_1->address()},
+             {"dst_l1_addr_b_1", is_scatter ? recv_buf_b_1->address() : recv_buf_a_1->address()},
+             {"chunk_size_a", chunk_size_a},
+             {"total_size", TEST_BYTES},
+             {"noc_pkt_type", noc_pkt_type},
+             {"with_state", static_cast<uint32_t>(with_state)}}),
     }};
     sender_prog.set_program_run_args(sender_run);
     distributed::MeshWorkload sender_workload;
     sender_workload.add_program(distributed::MeshCoordinateRange(src_device.shape()), std::move(sender_prog));
     distributed::EnqueueMeshWorkload(src_cq, sender_workload, true);
 
-    // ── Checker (reused for both CM slots) ───────────────────────────────────
+    // ── Checker (reused for both writes) ─────────────────────────────────────
     const KernelSpecName CHECKER{"mesh_unicast_write_checker"};
     ProgramSpec checker_spec{
         .name = "horizon_mesh_unicast_write_checker",
@@ -395,8 +381,8 @@ void HorizonConnectionManagerCommon(
     std::vector<uint32_t> r0(1, 0), r1(1, 0);
     cluster.read_core(r0.data(), sizeof(uint32_t), tt_cxy_pair(tgt_chip, tgt_virt), result_buf_0->address());
     cluster.read_core(r1.data(), sizeof(uint32_t), tt_cxy_pair(tgt_chip, tgt_virt), result_buf_1->address());
-    EXPECT_EQ(r0[0], 1u) << "CM checker slot0 failed: 0x" << std::hex << r0[0];
-    EXPECT_EQ(r1[0], 1u) << "CM checker slot1 failed: 0x" << std::hex << r1[0];
+    EXPECT_EQ(r0[0], 1u) << "CM checker write 0 failed: 0x" << std::hex << r0[0];
+    EXPECT_EQ(r1[0], 1u) << "CM checker write 1 failed: 0x" << std::hex << r1[0];
 }
 
 }  // namespace
@@ -433,24 +419,24 @@ TEST_F(HorizonX2MeshFabricApiFixture, HorizonX2MeshScatterWriteStateful) {
 
 TEST_F(HorizonX2MeshFabricApiFixture, HorizonX2MeshConnectionManagerUnicastWrite) {
     for (auto [src, dst] : {std::pair{0, 1}, std::pair{1, 0}}) {
-        HorizonConnectionManagerCommon(*devices_[src], *devices_[dst], src, dst, NOC_UNICAST_WRITE, false);
+        HorizonConnectionManagerCommon(*devices_[src], *devices_[dst], dst, NOC_UNICAST_WRITE, false);
     }
 }
 
 TEST_F(HorizonX2MeshFabricApiFixture, HorizonX2MeshConnectionManagerUnicastWriteStateful) {
     for (auto [src, dst] : {std::pair{0, 1}, std::pair{1, 0}}) {
-        HorizonConnectionManagerCommon(*devices_[src], *devices_[dst], src, dst, NOC_UNICAST_WRITE, true);
+        HorizonConnectionManagerCommon(*devices_[src], *devices_[dst], dst, NOC_UNICAST_WRITE, true);
     }
 }
 
 TEST_F(HorizonX2MeshFabricApiFixture, HorizonX2MeshConnectionManagerScatterWriteStateless) {
     for (auto [src, dst] : {std::pair{0, 1}, std::pair{1, 0}}) {
-        HorizonConnectionManagerCommon(*devices_[src], *devices_[dst], src, dst, NOC_UNICAST_SCATTER_WRITE, false);
+        HorizonConnectionManagerCommon(*devices_[src], *devices_[dst], dst, NOC_UNICAST_SCATTER_WRITE, false);
     }
 }
 
 TEST_F(HorizonX2MeshFabricApiFixture, HorizonX2MeshConnectionManagerScatterWriteStateful) {
     for (auto [src, dst] : {std::pair{0, 1}, std::pair{1, 0}}) {
-        HorizonConnectionManagerCommon(*devices_[src], *devices_[dst], src, dst, NOC_UNICAST_SCATTER_WRITE, true);
+        HorizonConnectionManagerCommon(*devices_[src], *devices_[dst], dst, NOC_UNICAST_SCATTER_WRITE, true);
     }
 }
