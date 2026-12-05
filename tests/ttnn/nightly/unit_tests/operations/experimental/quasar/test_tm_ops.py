@@ -1841,3 +1841,10 @@ def test_quasar_transpose_rm_subaligned_output_wider_than_tensor_raises(device, 
     tt_in = ttnn.from_torch(x, layout=ttnn.ROW_MAJOR_LAYOUT, dtype=ttnn.bfloat16, device=device)
     with expect_error(RuntimeError, "exceeds the tensor width"):
         ttnn.experimental.quasar.transpose(tt_in, 0, 3, memory_config=_width_shard_config(device, 1, 3072, 4))
+
+
+# The copy's host op rejects a new shape whose volume overflows.
+def test_quasar_reshape_rejects_overflowing_volume(device, expect_error):
+    x = ttnn.from_torch(torch.randn(1, 1, 32, 32, dtype=torch.bfloat16), layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+    with expect_error(RuntimeError, "Invalid arguments to reshape: the volume of the new shape overflows"):
+        ttnn.experimental.quasar.reshape(x, [-1, 65536, 65536, 65536, 65536])
