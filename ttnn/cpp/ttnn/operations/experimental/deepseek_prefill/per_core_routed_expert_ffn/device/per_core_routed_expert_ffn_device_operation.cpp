@@ -16,8 +16,6 @@ namespace ttnn::operations::experimental::deepseek_prefill::per_core_routed_expe
 
 namespace {
 
-constexpr uint32_t TILE = tt::constants::TILE_HEIGHT;
-
 // The reader reads each routing vector as page 0 of a row-major tensor: one row holding every entry.
 void validate_vector(const char* name, const ttnn::Tensor& v) {
     TT_FATAL(v.storage_type() == ttnn::StorageType::DEVICE, "{} must be on device", name);
@@ -53,8 +51,8 @@ void PerCoreRoutedExpertFfnDeviceOperation::validate_on_program_cache_miss(
     TT_FATAL(gate_shape.rank() == 3, "gate_proj must be [experts, d, hidden], got {}", t.gate_proj.logical_shape());
     const uint32_t num_experts = gate_shape[0], d = gate_shape[1], hidden = gate_shape[2];
     TT_FATAL(t.x.logical_shape()[-1] == d, "x's last dim {} must equal gate_proj's d {}", t.x.logical_shape()[-1], d);
-    TT_FATAL(d % TILE == 0, "d ({}) must be a multiple of {}", d, TILE);
-    TT_FATAL(hidden % (2 * TILE) == 0, "hidden ({}) must be a multiple of {}", hidden, 2 * TILE);
+    TT_FATAL(d % tt::constants::TILE_WIDTH == 0, "d ({}) must be a multiple of {}", d, tt::constants::TILE_WIDTH);
+    TT_FATAL(hidden % (2 * tt::constants::TILE_WIDTH) == 0, "hidden ({}) must be a multiple of {}", hidden, 2 * tt::constants::TILE_WIDTH);
     TT_FATAL(
         t.up_proj.padded_shape() == gate_shape,
         "up_proj {} must match gate_proj {}",
