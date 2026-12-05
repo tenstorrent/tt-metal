@@ -1,0 +1,108 @@
+# Operation Requirements: g6_ones
+
+## Definition
+- **Formula**: `out[i] = 1` for every logical index `i`, stored as the bit pattern of 1 in `dtype` (bfloat16 `0x3F80`, float32 `0x3F800000`, uint32 `0x00000001`). Tile padding is unspecified.
+- **PyTorch Reference**: `torch.ones(tuple(shape), dtype=dtype)` (`eval/golden_tests/g6_ones/helpers.py:pytorch_g6_ones`)
+- **Import Path**: `from ttnn.operations.g6_ones import g6_ones`
+- **Function Signature**: `g6_ones(shape, *, dtype: ttnn.DataType, layout: ttnn.Layout, device: ttnn.MeshDevice, memory_config: ttnn.MemoryConfig = None) -> ttnn.Tensor`
+
+## Phases
+
+> **Non-regression rule**: Every refinement must pass all tests from prior phases.
+> **Drift signal**: XPASS-strict failures mean the implementer added support but forgot to update SUPPORTED. The implementer fixes by updating SUPPORTED.
+> **Checkbox protocol**: Implementer marks `[x]` when the refinement is complete and all tests pass, `[~]` when real work landed but at least one named axis value is deferred (treated as completed by the queue, surfaced as partial), `[ ]` only when nothing usable was produced.
+> **Refinement ID + follow-up naming (mandatory — the runner parses this)**: Primary refinements are `Refinement N` (e.g. `Refinement 1`, `Refinement 2`). When you ship `[~]` partial and file the sharper follow-up the partial-tick protocol requires, name it by appending a lowercase letter to the parent's number: `Refinement 1b`, `Refinement 1c`, … (never `Refinement 1.5`, `Refinement 1 (follow-up)`, or a fresh number). Order follow-ups immediately after their parent so the queue runs them before later refinements — a partial's remaining-blocker follow-up must be picked next, not leapfrogged. The runner's parser matches exactly `Refinement \d+[a-z]?`; any other shape is invisible to the queue and silently skipped.
+
+### [x] Phase 0 — Core Implementation
+
+- **SUPPORTED dtype**: [bfloat16]
+- **SUPPORTED layout**: [TILE_LAYOUT]
+- **SUPPORTED shape-derived axes**: none. The spec forbids size/shape/rank/alignment axes.
+- **SUPPORTED op-specific axes**: none. `memory_config` ∈ {None, DRAM interleaved} is validated as an argument, not as an axis.
+- **Cores**: the full grid. The flat page axis is split by `split_work_to_cores(row_wise=True)` over `min(grid, ceil(num_pages / MIN_PAGES_PER_CORE))` cores. c2 and c3 run on 110/110 cores.
+- **Kernel**: writer only (BRISC/NoC1). Each core fills one L1 page of ones (`fill_l1_range<4>`), writes its contiguous page range back-to-back, then runs one barrier.
+- **Compute config**: none (no arithmetic).
+- **Golden baseline**: 14 / 20 cells passing. The remaining 6 are `xfail_expected`: c3 fp32 TILE ×3, c4 uint32 RM ×3.
+- **Perf baseline (device kernel ns)**: c2 12 073 ns; c3 5 059 ns, measured with `validate()` bypassed (`tests/ttnn/unit_tests/operations/g6_ones/_op_bench.py`).
+
+### [ ] Refinement 1 — Numerical formats: float32 + uint32
+
+**Goal**:
+- Add `ttnn.float32` and `ttnn.uint32` to `SUPPORTED["dtype"]`.
+- The dtype reaches the kernel only as the CT `one_word` (host `ONE_WORD` table, already populated) and the buffer's page size.
+- This admits c3 `(1, 1, 1, 5120)` fp32 TILE (H = 1, 31 padding rows per tile; page count comes from `out.buffer_num_pages()`). c3 is the full contract of perf target 1: fp32, TILE, DRAM interleaved, no fidelity or DEST knob.
+- It moves the three c3 cells from `xfail_expected` to `supported_pass`.
+- uint32's only contracted case is ROW_MAJOR (c4), so its cells pass once Refinement 2 lands.
+- There is no `compute_kernel_config`: the op has no compute kernel and the spec says none exists. There is no intermediate CB format to set beyond the one source CB, whose format follows `out.dtype`.
+- Do not add an EXCLUSIONS entry.
+
+**Implementation skill**: /numeric-formats-metal
+
+**Verifier notes**:
+- The verifier's probe (`probes/probe_002.py`) already got 0 wrong elements on c3 by dispatching the descriptor directly. Expect zero kernel changes: SUPPORTED edit, golden cells, precision baseline.
+- This must land before Refinement 3. Perf measures fp32 TILE c3 exactly and may not use a bf16 stand-in.
+- Knob-turn (the CT word), so it is not standalone work in kind. It is filed separately from R2 only because it is the perf-1 unlock and has its own skill. One pass may land R1 and R2 together.
+
+**Done when**:
+- The three c3 golden cells pass (cartesian, loose0 perf, loose6 dirty-destination).
+- `test_g6_ones_precision_baseline.py[c3]` passes bit-exact.
+- `verify_supported` shows 0 loud categories.
+
+### [ ] Refinement 2 — ROW_MAJOR layout
+
+**Goal**:
+- Add `ttnn.ROW_MAJOR_LAYOUT` to `SUPPORTED["layout"]`.
+- In RM a page is one row of the last dim. c4 `(1, 1, 1024)` uint32 is one 4096 B page.
+- The writer already passes `size = page_size_bytes` explicitly. The source region is `align_up(page_size, dram_alignment)`, so a non-aligned row is never over-written past its end.
+- Handle RM natively in the kernel. No `ttnn.to_layout` / `tilize` / `untilize` or any host transform (spec MUST).
+- This moves the three c4 cells (uint32 RM) from `xfail_expected` to passing, which completes TARGET.
+
+**Implementation skill**: /memory-layouts
+
+**Verifier notes**:
+- Depends on R1 for uint32, because the only RM case is uint32.
+- The probe got 0 wrong elements on c4, so expect no kernel change.
+- c4 has one page. It runs on one core because `num_cores = min(grid, num_pages)` (the blocking decision, not a shape limit). Do not split the page across cores: R-subpage was rejected in the design.
+- No wrapper escape hatch is needed or allowed.
+
+**Done when**:
+- The three c4 golden cells pass.
+- The golden suite is 20/20 with 0 loud categories.
+- `test_g6_ones_precision_baseline.py[c4]` passes bit-exact.
+
+### [ ] Refinement 3 — Speed up the perf-flagged c3 profile (cheap knobs)
+
+**Type**: perf
+
+**Goal**:
+- `feature_spec.LOOSE_CASES[0]` flags c3 `(1, 1, 1, 5120)`, float32, TILE, DRAM interleaved as the **mandatory perf target**. Goal: faster than stock ttnn and within 1.35× of the hardware bound, one program, each page written once. Gate: exact.
+- Baseline: 5 059 ns device kernel on 110 cores with 1–2 pages each. That is about 130 GB/s against about 261 GB/s that c2 already reaches. c3 is fixed-cost-bound: launch, the 4 KB L1 fill, one write round trip and the final barrier per core.
+- Co-tune the knobs the planner already exposed, together with the cheap levers from `ttnn/ttnn/operations/examples/master.md`:
+  - `MIN_PAGES_PER_CORE` ∈ {2, 4, 8}: fewer cores, more pages each (the design's grid-synchronization lamp).
+  - Posted writes plus `noc_async_posted_writes_flushed()` before return. BB-03 still holds.
+  - Core placement: `ROW_WISE` / a diagonal order (`noc_placement`).
+  - Rotated walk start (`bank_stagger`).
+- Classify first (`/perf-measure` ablation: stub the writes, keep the fill and barrier). A lever aimed at the wrong bound is a no-op.
+- No SUPPORTED change.
+
+**Done when**:
+- Measured device-ns improves on c3 beyond the 2–3 % noise band, moving toward the 1.35×-of-bound goal.
+- c3 stays bit-exact and the golden suite stays green.
+- No regression on the guard set. The op has one kernel path, so the guard set is one representative per dtype × layout: c2 bf16 TILE (the large-output regime) and c4 uint32 RM (functional only; it is under 32 tiles).
+
+### [ ] Refinement 4 — Speed up c3 further: fewer, larger write transactions
+
+**Type**: perf
+
+**Goal**:
+- Continue on the flagged c3 case, using whatever remains after R3, with the ⭐⭐ T2 transfer-shape levers in `ttnn/ttnn/operations/examples/master.md`.
+- Raise `SOURCE_PAGES` and build the design's deferred **R-bankrun** regime: pages contiguous within one DRAM bank written as one longer transfer, up to the 16 KB burst. This is a knob-turn: `source_pages` is already a CT arg, and the work stays (start, count) RT args.
+- If ablation shows BRISC is issue-bound, split each core's range across both data-movement RISCs (`split_reader`, applied to writes, with the second kernel on NoC0).
+- One phase covers both levers because both reshape the write stream of the same single kernel. Keep only measured wins.
+- No SUPPORTED change.
+
+**Done when**:
+- Measured device-ns on c3 improves on R3's result beyond noise, and c3 stays bit-exact.
+- The golden suite stays green.
+- No regression on the guard set (c2 bf16 TILE, c4 uint32 RM).
+- If neither lever wins, record the null result with numbers in the changelog and revert byte-for-byte.
