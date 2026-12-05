@@ -451,6 +451,9 @@ class Qwen4Generator:
         # not coherent). No PosSync then: the host writes the position tensor per step.
         self.reduced = os.environ.get("QWEN4_DECODE_LAYERS", "all") == "gdn"
         dl = [L for L in range(40) if L not in QSA_LAYERS] if self.reduced else range(40)
+        from models.autoports.qwen_qwen4_35b_a3b.tt.mk.abl import assert_off
+
+        assert_off("generator")  # QMK_ABL_* / QMK_GR_ABL timing ablations give invalid output: never serve them
         self.ds = DecodeStack(self.mesh, self.B, st, cache_dir=self.cache_dir, layers=dl, tiny=True,
                               probe=False, head=True, gdn_pos=True, verbose=self.verbose)  # fmt: skip
         self.ple = self.ds.ple_handle.ple
