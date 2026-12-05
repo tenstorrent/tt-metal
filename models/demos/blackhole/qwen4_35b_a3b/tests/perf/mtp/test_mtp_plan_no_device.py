@@ -93,3 +93,6 @@ def test_stop_index_maps_a_stop_string_to_its_token():
     toks = torch.tensor([ord(c) for c in "QA:" + "so 5.\nQuestion: next"])
     assert gs.stop_index(toks, 3, Chars()) == 3 + len("so 5.\n")
     assert gs.stop_index(toks[:12], 3, Chars()) == 12  # no stop string: the whole length
+    sol = torch.tensor([ord(c) for c in "QA:" + "so The answer is 5.\nmore"])
+    assert gs.stop_index(sol, 3, Chars(), solution=True) == 3 + len("so The answer is 5.")
+    assert gs.stop_index(sol, 3, Chars()) == len(sol)
