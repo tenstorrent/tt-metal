@@ -53,7 +53,6 @@ from .temporal_minimax_h3 import (
     StreamingClipAssembly,
     assemble_clip_parts,
     blend,
-    blend_clip_frames,  # noqa: F401 -- re-exported; the stitch tests import it from here
     clip_frames,
     clip_num_frames,
     concat_clip_frames,

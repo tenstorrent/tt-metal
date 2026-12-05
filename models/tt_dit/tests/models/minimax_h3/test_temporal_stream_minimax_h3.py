@@ -83,7 +83,6 @@ FADE_SHAPE = (OVERLAP, 192, 256)
 
 
 def _fade(tail: np.ndarray, head: np.ndarray) -> np.ndarray:
-    """``head``'s frames after the batch assembly cross-faded ``tail`` into them."""
     return assemble_clip_parts([(tail, None), (head, tail)], OVERLAP)[len(tail) :]
 
 
@@ -92,6 +91,7 @@ def test_one_level_apart_a_fifth_of_the_pixels_moves_at_each_fade_frame():
     tail = head + 1
     faded = _fade(tail, head)
     assert np.isin(faded - head, (0, 1)).all()
+    assert (np.diff((faded == head).astype(np.int8), axis=0) >= 0).all()
     assert np.abs((faded == tail).mean(axis=(1, 2)) - [1.0, 0.8, 0.6, 0.4, 0.2]).max() < 0.02
 
 
