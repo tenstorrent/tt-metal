@@ -38,6 +38,14 @@ INTERLEAVE_BANKS_OVER_CORES = True
 # Measured on BH p150 / 110 cores (Refinement 1): 2 KiB runs win on TILE (c1 -12%, c22 -18%)
 # and RM (c28 -30%); 1 KiB / 4 KiB / 8 KiB / 32 KiB runs are slower on c28.
 BANK_RUN_BYTES = 2048
+# Minimum bytes of input each core moves (Grid-synchronization lamp, Refinement 2): the
+# op runs on num_cores = min(grid, ceil(P*A / MIN_BYTES_PER_CORE)) cores, so small cases
+# do not pay per-core launch / grid sync on cores that would move only a few KiB.
+# 0 = always the whole grid (Phase-0 / Refinement-1 behaviour). Measured null on BH p150
+# (Refinement 2): every cap loses — c6 110 cores 2.80 us vs 66/33/17/9 cores 3.74/3.40/
+# 3.65/3.93 us; c18 80 cores 1.31 us vs 40/20/10/5 cores 1.34-1.67/1.50-1.74/1.78/2.05 us.
+# These shapes are DRAM-rate bound, not launch bound (c6 ablation: no-NoC floor 0.34 us).
+MIN_BYTES_PER_CORE = 0
 
 CB_STAGE = 0
 
@@ -50,6 +58,18 @@ def _block_pages(pages_per_core_max: int, aligned_page: int) -> int:
 
 def _run_pages(aligned_page: int) -> int:
     return 0 if BANK_RUN_BYTES == 0 else max(1, BANK_RUN_BYTES // aligned_page)
+
+
+def _work_grid(grid, num_pages: int, aligned_page: int):
+    """Core set the page range is split over: the whole grid, or (MIN_BYTES_PER_CORE > 0)
+    its first ceil(P*A / MIN_BYTES_PER_CORE) cores row-wise."""
+    total = grid.x * grid.y
+    if MIN_BYTES_PER_CORE <= 0:
+        return grid
+    wanted = max(1, -(-(num_pages * aligned_page) // MIN_BYTES_PER_CORE))
+    if wanted >= total:
+        return grid
+    return ttnn.num_cores_to_corerangeset(wanted, grid, True)
 
 
 def _core_order(cores, device):
@@ -94,7 +114,14 @@ def _cache_key(input_tensor: ttnn.Tensor):
         input_tensor.buffer_num_pages(),
         input_tensor.buffer_aligned_page_size(),
         # Host knobs that shape the program (so a knob turn never hits a stale program).
-        (STAGE_BUDGET_BYTES, STAGE_DEPTH, MIN_BLOCKS_PER_CORE, INTERLEAVE_BANKS_OVER_CORES, BANK_RUN_BYTES),
+        (
+            STAGE_BUDGET_BYTES,
+            STAGE_DEPTH,
+            MIN_BLOCKS_PER_CORE,
+            INTERLEAVE_BANKS_OVER_CORES,
+            BANK_RUN_BYTES,
+            MIN_BYTES_PER_CORE,
+        ),
     )
 
 
@@ -125,7 +152,7 @@ def _build_descriptors(input_tensor: ttnn.Tensor, output_tensor: ttnn.Tensor):
         core_group_2,
         pages_per_core_g1,
         pages_per_core_g2,
-    ) = ttnn.split_work_to_cores(grid, num_pages, row_wise=True)
+    ) = ttnn.split_work_to_cores(_work_grid(grid, num_pages, aligned_page), num_pages, row_wise=True)
 
     block_pages = _block_pages(max(pages_per_core_g1, pages_per_core_g2), aligned_page)
 

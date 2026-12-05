@@ -17,3 +17,12 @@
 - Golden test progress: 21/21 passing (test_golden.py).
 - Issues encountered: the Tracy `--profile` wrapper intermittently exits 70 (or drops CSV rows) on multi-op runs; plain re-runs pass — measurement artifact only.
 - Tests added: test_g6_squeeze_perf_sweep.py (env-driven knob sweep, skipped unless `G6_SWEEP` is set; asserts bit-exactness per config).
+
+## Refinement 2 — Speed up the perf-flagged ROW_MAJOR profile (c6)
+- Date: 2026-12-05
+- What was done: Added the planner's Grid-synchronization lamp as a host knob `MIN_BYTES_PER_CORE` in `g6_squeeze_program_descriptor.py` (`_work_grid`: split over the first `ceil(P·A / MIN_BYTES_PER_CORE)` cores row-wise, else the whole grid), included in the descriptor cache key. It is parked at `0`, which keeps the whole grid and produces exactly the same program as before, because every cap measured slower. Reused: `split_work_to_cores` (it now takes a CoreRangeSet), core order, kernels and CB, all unchanged. Added: one knob and one helper.
+- Perf (device kernel ns, BH p150): c6 ≈2.85 µs at default (Phase 0 was 3.4 µs; that gain came from Refinement 1). Core-count sweep on c6: 110 cores 2.80 µs, 66 cores 3.74, 33 cores 3.40, 17 cores 3.65, 9 cores 3.93. Sweep on c18: 80 cores 1.31 µs, 40 cores 1.34–1.67, 20 cores 1.50–1.74, 10 cores 1.78, 5 cores 2.05. `MIN_BLOCKS_PER_CORE` × `BANK_RUN_BYTES` on c6: flat, with 512 B / 1 KiB runs worse. Swapping the reader and writer NoCs: c6 4.1 µs, c1 82 µs (removed). Ablation on c6: no-NoC floor 0.34 µs, reads only 1.85 µs, writes only 2.2 µs, full 2.85 µs, so the bottleneck is the DRAM rate (≈424 GB/s combined, with the write half binding), not launch.
+- Accuracy achieved: bit-exact (torch.equal on the int16 view) on c6, c18 and c1 for every swept config; PCC=1.0, relative RMS=0.
+- Golden test progress: 21/21 (the default program is identical to Refinement 1's; the unit suite was re-run and passes).
+- Issues encountered: None.
+- Tests added: none (the existing `test_g6_squeeze_perf_sweep.py` drives the new knob through `G6_SWEEP=MIN_BYTES_PER_CORE=...`).
