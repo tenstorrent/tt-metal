@@ -19,6 +19,7 @@ answers `writes_kv`, and a residual it talks to rather than carries.
 
 from __future__ import annotations
 
+import os
 from typing import Optional
 
 import ttnn
@@ -73,9 +74,14 @@ class TtKimiK3Block(LightweightModule):
         moe_impl: Optional[str] = None,  # tt/moe_impl.py: "block" (K3's default) / "ttmoe"
     ):
         super().__init__()
-        # The attention and FFN norms as one fused distributed op (USE_FUSED_PREFILL_RMSNORM), as GLM-5.3 and K2.7.
+        # The attention and FFN norms as one fused distributed op (USE_FUSED_PREFILL_RMSNORM), as GLM-5.3 and K2.7;
+        # PREFILL_FUSED_RMSNORM=0 opts out (a [RING,RING] seam stage, whose host cannot resolve every chip of the mesh).
         if use_fused_rmsnorm is None:
-            use_fused_rmsnorm = getattr(model_cfg, "USE_FUSED_PREFILL_RMSNORM", False) and is_blackhole()
+            use_fused_rmsnorm = (
+                getattr(model_cfg, "USE_FUSED_PREFILL_RMSNORM", False)
+                and is_blackhole()
+                and os.environ.get("PREFILL_FUSED_RMSNORM", "1") != "0"
+            )
         # Packed forward (forward_packed): `forward_chunks` chunks of `seq_len` tokens back to back. The
         # attention runs per chunk at the per-chunk size; the FFN (ffn_norm, MoE / dense FFN) runs once over
         # all forward_chunks * seq_len tokens, so the MoE is sized for them.
@@ -305,6 +311,8 @@ class TtKimiK3Block(LightweightModule):
         packed_padding_config=None,
         attn_input_tap=None,
         zero_pad: bool = False,
+        d2h_service=None,
+        ack_records: Optional[list] = None,
     ) -> None:
         """One layer of a packed forward, folded into `residual`: ``len(ctxs)`` chunks back to back on each SP
         chip, ``rows // len(ctxs)`` rows each.
@@ -320,13 +328,16 @@ class TtKimiK3Block(LightweightModule):
 
         on_layer_complete: ``(global layer index, k)`` once per non-empty chunk k, after its attention (and, on an
             MLA layer, its KV write and pad-zero).
-        empty: per chunk, whether it is empty. A traced forward runs every position (an empty one in a scratch
-            slot) and passes all False.
-        zero_pad: on an MLA layer, zero each chunk's KV pad window without acking it (the caller acks later).
+        empty: per chunk, whether it is empty. A traced forward runs every position below its active_chunks (an
+            empty one there in a scratch slot) and passes the tail past it as empty.
+        zero_pad: on an MLA layer, zero each chunk's KV pad window, acking only through d2h_service.
+        d2h_service / ack_records: chunk position k sends its persistent 12 B record ``ack_records[k]`` after its
+            attention (on an MLA layer, after its KV write and pad-zero).
         """
         n = len(ctxs)
         assert n == self.forward_chunks, f"{n} chunks for a block built for {self.forward_chunks}"
         assert len(empty) == n
+        assert d2h_service is None or (ack_records is not None and len(ack_records) == n)
         hidden = residual.open(self.local_idx)
         if attn_input_tap is not None:
             attn_input_tap(self.local_idx, hidden)
@@ -344,6 +355,7 @@ class TtKimiK3Block(LightweightModule):
             out_k = self.attention.forward(normed_k, ctx)
             ttnn.deallocate(normed_k)
             ack = None if on_layer_complete is None else (lambda layer, _k=k: on_layer_complete(layer, _k))
+            record = None if d2h_service is None else ack_records[k]
             if self.attention.writes_kv:
                 zero_pad_and_ack(
                     kvpe_cache=ctx.kvpe_cache,
@@ -357,19 +369,19 @@ class TtKimiK3Block(LightweightModule):
                     seq_len_local=rows,
                     actual_end=ctx.actual_end,
                     metadata=ctx.metadata,
-                    d2h_service=None,
-                    metadata_msg=None,
+                    d2h_service=d2h_service,
+                    metadata_msg=record,
                     on_layer_complete=ack,
                     trace_controller=getattr(self, "_trace_controller", None),
                     tp_axis=self.attention.mla.tp_shard_kv_axis,
-                    zero_only=zero_pad,
+                    zero_only=zero_pad and d2h_service is None,
                 )
-            elif ack is not None and not zero_pad:
+            elif d2h_service is not None or (ack is not None and not zero_pad):
                 send_layer_ack(
                     mesh_device=self.mesh_device,
                     global_layer_idx=self.layer_idx,
-                    d2h_service=None,
-                    metadata_msg=None,
+                    d2h_service=d2h_service,
+                    metadata_msg=record,
                     on_layer_complete=ack,
                     trace_controller=getattr(self, "_trace_controller", None),
                 )
@@ -383,16 +395,26 @@ class TtKimiK3Block(LightweightModule):
             residual.release(hidden)
             return
 
-        # An empty chunk adds zeros: its rows pass through the residual unchanged. Shaped like a real chunk's
-        # output (same rows, dtype and layout, so the concat is uniform); validate_chunks guarantees one exists.
-        template = next(out for out in outs if out is not None)
-        for k in range(n):
-            if outs[k] is None:
-                outs[k] = ttnn.zeros_like(template)
-        attn_out = outs[0] if n == 1 else ttnn.concat(outs, dim=2)
-        if n > 1:
+        # An empty chunk adds zeros: its rows pass through the residual unchanged. One zero block per layer serves
+        # every empty position, shaped like a real chunk's output (same rows, dtype and layout, so the concat is
+        # uniform); validate_chunks guarantees a real one exists. The eager and the traced form (active_chunks) build
+        # it the same way: zeros_like of a TILE bfloat16 device tensor at its own dtype is an on-device fill
+        # (full_like_impl fills on the device for bfloat8_b, bfloat16 and float32 only; integer dtypes go through the
+        # host), so a capture records it like any other op, and the warm pass of the same forward compiles its program.
+        # Built only when a position is empty, so a full forward never reaches zeros_like.
+        zero = None
+        if any(out is None for out in outs):
+            zero = ttnn.zeros_like(next(out for out in outs if out is not None))
+            outs = [zero if out is None else out for out in outs]
+        if n == 1:
+            attn_out = outs[0]  # the one chunk is real: nothing to concatenate and no zero block
+        else:
+            attn_out = ttnn.concat(outs, dim=2)
             for out in outs:
-                ttnn.deallocate(out)
+                if out is not zero:
+                    ttnn.deallocate(out)
+            if zero is not None:
+                ttnn.deallocate(zero)  # once, however many positions it filled
         residual.write(attn_out)
         residual.release(hidden)
 
