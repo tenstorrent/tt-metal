@@ -102,6 +102,8 @@ def build_sampler(
     max_seq_len: int = MAX_SEQ_LEN,
     model_source: str = MODEL_ID,
     instruct: bool = True,
+    tensor_parallel: int = 1,
+    temperature: float = 0.0,
 ):
     """Build a :class:`TTTRolloutSampler` wrapped in :class:`_TttSampler`.
 
@@ -126,11 +128,12 @@ def build_sampler(
         pad_token_id=pad_token_id,
         completions_per_prompt=1,
         max_completion_length=max_seq_len // 2,
-        temperature=0.0,
+        temperature=temperature,
         top_k=0,
         top_p=1.0,
         seed=0,
         dummy_weights=dummy_weights,
+        tensor_parallel=tensor_parallel,
     )
     return _TttSampler(worker, model_source)
 

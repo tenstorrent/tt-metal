@@ -1,10 +1,10 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 #
 # SPDX-License-Identifier: Apache-2.0
-"""Transport-level unit test for :class:`HostWeightBridge` (4->4).
+"""Transport-level unit test for :class:`HostWeightBridge` (N->N, N devices on each rank).
 
-Rank 0 sends synthetic bf16/TILE/DRAM tensors replicated over a ``[1, 4]`` mesh;
-rank 1 splits a ``[1, 4]`` parent into four ``[1, 1]`` submeshes and asserts each
+Rank 0 sends synthetic bf16/TILE/DRAM tensors replicated over a ``[1, N]`` mesh;
+rank 1 splits a ``[1, N]`` parent into N ``[1, 1]`` submeshes and asserts each
 holds the exact sent values. Runs under tt-run with world_size == 2; self-skips
 otherwise (see ``runner_weight_bridge.sh``).
 """
@@ -35,13 +35,14 @@ from ttml.trainers.grpo_trainer.remote_rollout.weight_bridge import (  # noqa: E
     RECEIVER_RANK,
     HostWeightBridge,
 )
+from weight_bridge import _tp_weights  # noqa: E402
 
 # Pin fabric FABRIC_2D before either rank opens a device (both ranks must match).
 pytestmark = pytest.mark.usefixtures("_set_fabric_2d")
 
-# 4->4: 4 sender chips -> 4 receiver submeshes.
-SENDER_SHAPE = (1, 4)
-NUM_SUBMESHES = 4
+# N->N: N sender chips -> N receiver submeshes.
+NUM_SUBMESHES = _tp_weights.num_visible_devices()
+SENDER_SHAPE = (1, NUM_SUBMESHES)
 
 # A few tile-aligned tensor specs (rows/cols multiples of 32 -> no tile padding).
 _SPECS = {
@@ -153,7 +154,7 @@ def _receiver_side(parent, submeshes, num_submeshes) -> None:
 
 
 def test_host_weight_bridge() -> None:
-    """HostWeightBridge: MPI byte transfer, host-upload to each submesh (4->4)."""
+    """HostWeightBridge: MPI byte transfer, host-upload to each submesh (N->N)."""
     _ensure_distributed_context()
     if _MPI_RANK == SENDER_RANK:
         mesh = ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(*SENDER_SHAPE), offset=ttnn.MeshCoordinate(0, 0))
@@ -178,3 +179,24 @@ def test_host_weight_bridge() -> None:
             ttnn.close_mesh_device(parent)
     else:
         raise RuntimeError(f"Unexpected MPI rank {_MPI_RANK} (world_size={_WORLD_SIZE}).")
+
+
+def test_host_weight_bridge_tp() -> None:
+    """HostWeightBridge with TP: each device of the [1, N] sender mesh sends its chunk to the same device of rank 1."""
+    _ensure_distributed_context()
+    mesh = _tp_weights.open_mesh()
+    try:
+        if _MPI_RANK == SENDER_RANK:
+            bridge = HostWeightBridge.init_sender(mesh=mesh, peer_rank=RECEIVER_RANK)
+            bridge.connect()
+            bridge.send_weights(_tp_weights.upload(mesh, version=1))
+            bridge.barrier()
+        else:
+            bridge = HostWeightBridge.init_receiver(mesh=mesh, peer_rank=SENDER_RANK, submeshes=[mesh])
+            bridge.connect()
+            (received,) = bridge.receive_weights()
+            bridge.barrier()
+            _tp_weights.check(received, version=1, num_devices=NUM_SUBMESHES)
+    finally:
+        gc.collect()
+        ttnn.close_mesh_device(mesh)

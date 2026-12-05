@@ -18,6 +18,8 @@ import ttnn
 from .remote_rollout.weight_bridge import TTT_RANK
 
 if TYPE_CHECKING:
+    import torch
+
     from .grpo_trainer import GRPOConfig
 
 
@@ -34,6 +36,16 @@ class BatchLayout:
     fsdp_enabled: bool
     fsdp_sync_axes: Tuple[str, ...]
     grad_sync_world_size: int
+
+    def to_torch(self, tensor: "ttnn.Tensor") -> "torch.Tensor":
+        """Read a batch tensor to host, rows in host order.
+
+        With no composer, every device holds the whole batch (one device, or TP).
+        ttnn cannot read a multi-device tensor without a composer, so read device (0, 0).
+        """
+        if self.composer is not None:
+            return ttnn.to_torch(tensor, mesh_composer=self.composer)
+        return ttnn.to_torch(ttnn.get_device_tensors(tensor)[0])
 
 
 def resolve_batch_layout() -> BatchLayout:
