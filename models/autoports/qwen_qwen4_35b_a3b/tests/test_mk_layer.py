@@ -343,6 +343,28 @@ def run(args):
                                     w = w[0]
                                 y = ar.unpack(w, B)
                                 print(f"   {fmt(nm, metrics(y, rep(gold[gk])))} rows {_rowdiff(y)}", flush=True)
+                        if os.environ.get("QMK_LAYER_DBG") and B > 1:  # the router: logits per core / row, top-8 rows
+                            try:
+                                m_ = h.moe
+                                lb = ttnn.to_torch(ttnn.get_device_tensors(m_.lbuf)[0]).float()
+                                ntr = lb.shape[0] // len(m_.cores)
+                                lgs = [lb[k * ntr : k * ntr + B, :257] for k in range(len(m_.cores))]
+                                lref = gold["moe.router_logits"][t].float().reshape(1, -1)[:, :257]
+                                print(f"   router: {len(m_.cores)} cores {m_.cores} P={m_.select.P}; logits core k vs core 0 "
+                                      f"{[round((g_ - lgs[0]).abs().max().item(), 6) for g_ in lgs]}; core 0 rows "
+                                      f"{_rowdiff(lgs[0])}; vs golden {(lgs[0][:1, :256] - lref[:, :256]).abs().max().item():.4g}",
+                                      flush=True)  # fmt: skip
+                                tw = ttnn.to_torch(ttnn.get_device_tensors(m_.tbuf)[0]).reshape(len(m_.cores), -1)
+                                from models.autoports.qwen_qwen4_35b_a3b.tt.mk.moe_stage import unpack_topk
+
+                                i0, w0, s0 = unpack_topk(tw[0], B)
+                                bad = [r for r in range(B) if not (torch.equal(i0[r], i0[0]) and torch.equal(w0[r], w0[0])
+                                                                    and s0[r].item() == s0[0].item())]  # fmt: skip
+                                print(f"   router top-8 (leader): rows unlike row 0 {bad}; row 0 ids {i0[0].tolist()}; "
+                                      f"first bad {[(r, i0[r].tolist(), w0[r].tolist(), s0[r].item()) for r in bad[:2]]}",
+                                      flush=True)  # fmt: skip
+                            except Exception as ex:  # debug only
+                                print(f"   router dbg failed: {ex!r}", flush=True)
                         if not qsa and os.environ.get("QMK_LAYER_DBG"):  # GDN in / out buffers (chip 0)
                             ib_ = ttnn.to_torch(
                                 ttnn.get_device_tensors(h.in_buf)[0]
