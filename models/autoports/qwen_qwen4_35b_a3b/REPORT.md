@@ -125,6 +125,10 @@ tools/served_check.py, prompts of 35 tokens, 256 output tokens:
 | 1 | a32d473299a (serve_chk_b8) | 81.8 | 81.8 | 1.63 s | - | - | - | - | PASS |
 | 8 | a32d473299a (serve_chk_b8) | 74.5 | 137.9 | 11.4 s (8 at once) | PASS | PASS | PASS | PASS | PASS |
 | 16 | f84441ff252 (serve_chk_b16) | 58.3 | 153.1 | 22.4 s (16 at once) | PASS | PASS | PASS | PASS | PASS |
+| 1 | 69ab8274e74 swe100 gate, 2026-12-05, max_model_len 172032, prefix caching, 12K-word reuse check | 59.1 | 59.1 | 1.73 s | - | - | - | - | PASS |
+| 16 | 69ab8274e74 swe100 gate (same) | 52.6 | 180.4 | 17.9 s (16 at once) | PASS | PASS | PASS (11264 cached) | PASS | PASS |
+| 1 | **current release**: 0685554192a (HEAD, headchk_ab), 2026-12-05 19:23Z, max_model_len 172032, prefix caching, fused GDN prefill + ids-first top-k + QSA ExpApprox on, 12K-word reuse check | **73.5** | 73.5 | 0.68 s | - | - | - | - | PASS |
+| 16 | **current release** 0685554192a (same; gpqa10 10/10 on it) | **64.8** | **388.6** | 6.6 s (16 at once) | PASS | PASS | PASS (11264 cached) | PASS | PASS |
 The B=16 gate failures of gpqa10_b16 (batched != solo, repeat, seeded) are fixed by IDDEAL: MoE sums no longer depend on
 which rows share the batch. B=1 81.8 tok/s here vs 152 above: the earlier number predates the strict check and the
 park_l1 fix; to recheck against the generator's own B=1 step. Speeds during evals: in section 5.
