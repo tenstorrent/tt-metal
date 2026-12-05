@@ -164,3 +164,9 @@ Every short-text bucket passes. Defects:
   worst positions are hard for v1 too (9516: device 15.2 / v1 9.3, 9637: 7.0 / 7.8), but at 8432 (4.4 / 0.20), 11685
   (4.8 / 2.5) and 8312 (0.37 / 0.07) the device misses top-1 where v1 hits. Decode-built: no long prefill involved
   (16-token prefill), so it is not the prefill defect; the generator agent's per-layer diff takes a 12K position.
+- Long defect root cause (generator agent, 2026-12-05): the per-layer diff of the two 32K states (after 32768 tokens)
+  against the fp32 reference (layers 0-2 on CPU): GDN S rel error decode-built 0.007 / 0.023 / 0.021 vs prefill-built
+  0.032 / 0.117 / 0.195 at L00 / L01 / L02, growing smoothly with position (no steps at chunk boundaries). The error
+  starts inside layer 0's prefill GDN op and is not explained by bf16 rounding of its inputs. Owner: prefill agent.
+  The 32768-33066 bucket stays an open defect on the served (prefill-built) path until that op is fixed and a1's long
+  case is rescored; the decode-built score (0.0146 / 94.31%) is the device's decode accuracy at 32K.
