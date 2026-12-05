@@ -26,7 +26,9 @@ B: whole W). Exactly one regime's CBs are allocated in a program.
 | `S` (`segment_elems`) | `max(16, window_bytes/e)`: 32 (bf16), 16 (fp32) on BH; `256 % S == 0` | host plan, mechanism cap (DRAM read alignment) |
 | `window_bytes` | 64 on BH (`ttnn.get_dram_alignment()`) | HAL |
 | `segments_per_block` | `≤ min(max units per core, 2048 / S)` | host plan cap `max_lookups_per_block = 2048` |
-| `R` (`rows_per_group`) | `R_min ≤ R ≤ 32`, `32 % R == 0` | host plan |
+| `R` (`rows_per_group`) | `R_min ≤ R ≤ 32`, `32 % R == 0`; auto: largest fitting `R ≤ min(16, MAX_ROWS_PER_GROUP = 8)` with `Q ∣ R`, or 32 when `Q = 32` | host plan (block extent: CB page rows, NoC piece rows) |
+| `Q` (`row_quantum`) | `R_min ≤ Q`, `Q ∣ R`, `Q = 32 ⇔ R = 32` | host plan: minimizes `ceil(units/cores)*Q` (busiest core's rows), ties → larger Q |
+| `F` (`first_group_rows`) | `Q ≤ F ≤ R`, `Q ∣ F`; default `FIRST_GROUP_ROWS = 32` → `F = R` (disabled) | host plan knob (parked: measured slower on c3) |
 | `K` (B only) | `2*R*K*4 + 2*R*W*e ≤ L1_BUDGET` | `fits_B(R)`; refusal (ValueError) when false at `R_min` |
 | `W` (B only) | same | same; B only selected when `K*window_bytes > W*e` |
 | depths | `min(2, max blocks per core)` each (A: `index_depth`, `window_depth`; B: `index_depth`, `x_rows_depth`) | host constants `INDEX_DEPTH`/`WINDOW_DEPTH`/`X_ROWS_DEPTH` = 2, clamped in `compute_plan` (verifier fix: a second buffer only buys overlap when the core has a second block) |
@@ -39,8 +41,10 @@ B: whole W). Exactly one regime's CBs are allocated in a program.
   c1 and c2 have one block per core, so the depths clamp to 1: c1: 1 segment × 32 × 68 = 2176 B;
   c2: 2 segments × 32 × 68 = 4352 B (were 4352 / 8704 B at depth 2).
 - **B:** `R*K*4*index_depth + R*W*e*x_rows_depth` — scales with R (H-block knob), K and W.
-  c3 fp32 on the 110-core BH grid, R = 8 (128 units, ≤ 2 per core, depth 2): `8*256*4*2 + 8*256*4*2`
-  = 32768 B. c3 shape bf16, R = 8: 24576 B.
+  c3 fp32 on the 110-core BH grid, R = 8, Q = 2 (Refinement 2: 512 two-row units, ≤ 5 per core =
+  ≤ 10 rows, walked in ≤ 3 groups of ≤ 8 rows; depth 2): `8*256*4*2 + 8*256*4*2` = 32768 B.
+  c3 shape bf16, R = 8, Q = 2: 24576 B. A short group (range end / R boundary) fills only the first
+  `rows` rows of each R-row slot of the same page — the page size stays `R*K*4` / `R*W*e`.
 
 Every golden INPUT is far below `L1_BUDGET`.
 

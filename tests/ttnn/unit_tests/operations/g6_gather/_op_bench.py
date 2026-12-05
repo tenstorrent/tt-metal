@@ -40,9 +40,10 @@ def test_bench(device, case):
     )
 
 
-@pytest.mark.parametrize("rows_per_group", [2, 4, 8, 16])
+@pytest.mark.parametrize("first_group_rows", [2, 16])
+@pytest.mark.parametrize("rows_per_group", [4, 8, 16])
 @pytest.mark.parametrize("case", ["c3shape_bf16", "c3_fp32"])
-def test_bench_row_group(device, case, rows_per_group):
+def test_bench_row_group(device, case, rows_per_group, first_group_rows):
     """Regime B block-extent sweep at the auto work quantum (Refinement 2 knob co-tuning)."""
     (xs, ks), dt, tdt = CASES[case]
     x = ttnn.from_torch(torch.randn(xs).to(tdt), dtype=dt, layout=ttnn.TILE_LAYOUT, device=device)
@@ -50,10 +51,18 @@ def test_bench_row_group(device, case, rows_per_group):
         torch.randint(0, xs[-1], ks, dtype=torch.int32), dtype=ttnn.uint32, layout=ttnn.TILE_LAYOUT, device=device
     )
     auto = g6_gather_plan(x, 3, idx)
-    plan = compute_plan(xs, ks, auto.elem_bytes, auto.grid, auto.window_bytes, rows_per_group=rows_per_group)
+    plan = compute_plan(
+        xs,
+        ks,
+        auto.elem_bytes,
+        auto.grid,
+        auto.window_bytes,
+        rows_per_group=rows_per_group,
+        first_group_rows=first_group_rows,
+    )
     out = ttnn.allocate_tensor_on_device(ttnn.Shape(list(ks)), dt, ttnn.TILE_LAYOUT, device, x.memory_config())
     ttnn.generic_op([x, idx, out], create_program_descriptor(plan, x, idx, out))
     ttnn.synchronize_device(device)
     print(
-        f"PLAN {case}: R={plan.rows_per_group} Q={plan.row_quantum} units={plan.total_units} depth={plan.x_rows_depth}"
+        f"PLAN {case}: R={plan.rows_per_group} Q={plan.row_quantum} F={plan.first_group_rows} units={plan.total_units} depth={plan.x_rows_depth}"
     )

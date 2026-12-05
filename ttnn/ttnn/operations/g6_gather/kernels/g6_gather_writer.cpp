@@ -127,9 +127,10 @@ void kernel_main() {
             done += nseg;
         }
     } else {
+        const uint32_t row_first = unit_start * Q;
         const uint32_t row_end = (unit_start + num_units) * Q;
-        for (uint32_t row = unit_start * Q; row < row_end;) {
-            const uint32_t rows = group_rows(row, row_end);
+        for (uint32_t row = row_first; row < row_end;) {
+            const uint32_t rows = group_rows(row, row_end, row_first);
             const uint32_t row_tile = row / TILE_DIM;
             [[maybe_unused]] const uint32_t fh = (row % TILE_DIM) / FACE_DIM;
             [[maybe_unused]] const uint32_t rr0 = row % FACE_DIM;
@@ -137,13 +138,11 @@ void kernel_main() {
             cb_wait_front(cb_index, 1);
             compiler_fence();  // the NoC-landed rows are read through plain pointers from here on
             const uint32_t idx_l1 = get_read_ptr(cb_index);
-#ifndef G6_ABLATE_SELECT
             select_row_group(
                 reinterpret_cast<const elem_t*>(get_read_ptr(cb_x)),
                 reinterpret_cast<const uint32_t*>(idx_l1),
                 reinterpret_cast<elem_t*>(idx_l1),
                 rows);
-#endif
             compiler_fence();  // every out[j] store is issued before the NoC reads the page
 
             // store_row_group: one write per (tile, face column) of the group's rows.

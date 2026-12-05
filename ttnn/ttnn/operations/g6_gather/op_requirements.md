@@ -40,7 +40,7 @@
 
 **Done when**: `verify_supported` shows the 3 float32 cells (c3 cartesian and the two fp32 loose cases) in `supported_pass`, with 0 in every loud category. The acceptance suite passes, including the fp32 regime-A case. Device ns of c1, c2 and c3-shape bf16 are unchanged.
 
-### [ ] Refinement 2 — Balance and slim the regime-B select on the perf-flagged c3 fp32 profile
+### [x] Refinement 2 — Balance and slim the regime-B select on the perf-flagged c3 fp32 profile
 
 **Type**: perf
 
@@ -53,6 +53,8 @@ Draw levers from the T1/T2 entries of `ttnn/ttnn/operations/examples/master.md` 
 **Verifier notes**: depends on Refinement 1 (the target config must be in SUPPORTED). Keep the in-place aliasing invariants (`j*e ≤ j*4`; idx[j] read before out[j] is written) and the `min(i, W-1)` clamp. The select must stay an integer copy. Refinement 3 builds on the per-lookup cost this phase reaches, so record the cycles per lookup.
 
 **Done when**: device ns on c3 fp32 improves measurably from 90.3 µs, with the exact gate still bit-exact (incl. the fp32 special-pattern case). The golden suite stays green. No regression across the config-spanning guard set: c1 bf16 (regime A, 1 block/core), c2 bf16 (regime A, wide W) and c3-shape bf16 (regime B, bf16).
+
+**Outcome**: c3 fp32 **90.3 → 35.5 µs** (2.54×; DEVICE KERNEL DURATION, Tracy, 110 cores), c3-shape bf16 103.9 → 36.6 µs, c1 5.5 µs / c2 10.4 µs unchanged; bit-exact incl. specials. Levers: (1) work quantum Q split from block extent R. Q = 2 gives ≤ 10 rows on the busiest core (was 16; max/avg 1.07 vs 1.72). R = 8 keeps one ≤ 512 B (fp32) read/write per (tile, face column) per group on **both** reader and writer; plain R = 2 balanced the select but went transfer-bound (34 µs of dataflow alone). (2) Slim select: 16-wide unrolled face row, plain pointers + compiler fences, column offset `(i & ~15)*R + (i & 15)`, `minu` clamp → ~8 instructions and **≈ 8.4 ns per lookup** (≈ 11 cycles at 1.35 GHz). The select alone is ≈ 21.6 µs for the busiest core's 2560 lookups: a reads-stubbed run of 26.3 µs minus the 4.7 µs reads+select-stubbed floor. Depth 3 was in the noise (35.5 vs 35.9 µs), so depth stays 2. A short first group (`first_group_rows` = 2) was 3 µs slower and is parked disabled as a knob. Bottleneck now: the single-BRISC select (~22 µs), with ~9 µs of it not overlapped with the ~12–15 µs read stream. Next: Refinement 3's split of the select over NCRISC (+TRISCs). That is a scheme change outside this phase.
 
 ### [ ] Refinement 3 — Spread the regime-B select over more RISC-Vs on the perf-flagged c3 fp32 profile
 

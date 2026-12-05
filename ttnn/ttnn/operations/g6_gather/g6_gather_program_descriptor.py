@@ -39,7 +39,11 @@ X_ROWS_DEPTH = 2
 MAX_LOOKUPS_PER_BLOCK = 2048
 ROW_GROUP_CHOICES = (32, 16, 8, 4, 2, 1)
 # Regime B block extent cap (rows per group when the work quantum is finer than a tile).
-MAX_ROWS_PER_GROUP = 16
+MAX_ROWS_PER_GROUP = 8
+# Regime B cap on each core's first group (clamped to [Q, R]; >= R disables). A short first read
+# starts the select earlier, but measured slower on c3 (fp32 R=8: F=2 38.4 us vs F=R 35.5 us; the
+# start-up read is not what binds), so it is parked disabled as a live knob.
+FIRST_GROUP_ROWS = 32
 
 # CB slots (semantic names; one regime's pair exists per program).
 CB_INDEX = 0  # A: cb_index_seg, B: cb_index_rows
@@ -55,6 +59,7 @@ class G6GatherPlan:
     segments_per_block: int  # A
     rows_per_group: int  # B: R (block extent: CB page rows, NoC piece rows)
     row_quantum: int  # B: Q (work-split unit rows, Q | R)
+    first_group_rows: int  # B: F, cap on a core's first group (Q <= F <= R; F = R disables)
     index_depth: int
     window_depth: int
     x_rows_depth: int
@@ -109,9 +114,11 @@ def _busiest_core_rows(grid, num_tile_rows, R):
 
 
 @lru_cache(maxsize=None)
-def compute_plan(x_shape, idx_shape, e, grid, window_bytes, rows_per_group=None, row_quantum=None) -> G6GatherPlan:
-    """The frozen plan. `rows_per_group` / `row_quantum` force regime B's R / Q (tuning and bench
-    knobs); None = auto."""
+def compute_plan(
+    x_shape, idx_shape, e, grid, window_bytes, rows_per_group=None, row_quantum=None, first_group_rows=None
+) -> G6GatherPlan:
+    """The frozen plan. `rows_per_group` / `row_quantum` / `first_group_rows` force regime B's
+    R / Q / F (tuning and bench knobs); None = auto."""
     N, C, H, W = x_shape
     K = idx_shape[-1]
     assert window_bytes % 64 == 0, f"g6_gather: DRAM read window {window_bytes} must be a multiple of 64"
@@ -136,6 +143,7 @@ def compute_plan(x_shape, idx_shape, e, grid, window_bytes, rows_per_group=None,
         footprint = spb * S * (INDEX_ELEM_BYTES * index_depth + window_bytes * window_depth)
         R = 0
         Q = 0
+        F = 0
     else:
         S = 0
         spb = 0
@@ -165,10 +173,13 @@ def compute_plan(x_shape, idx_shape, e, grid, window_bytes, rows_per_group=None,
             R = rows_per_group
         else:
             R = max(r for r in fits if Q <= r <= min(FACE_DIM, MAX_ROWS_PER_GROUP))
+        F = FIRST_GROUP_ROWS if first_group_rows is None else first_group_rows
+        F = R if R == TILE_DIM else max(Q, min(R, F))
+        assert F % Q == 0, f"g6_gather: first_group_rows {F} must be a multiple of row_quantum {Q}"
         total_units = num_tile_rows * (TILE_DIM // Q)
         num_cores, _, _, max_per_core = _split(grid, total_units)
         # Groups never cross an R-aligned row: a range of max_rows rows spans at most this many.
-        max_groups = -(-(max_per_core * Q) // R) + (1 if R > Q else 0)
+        max_groups = -(-(max_per_core * Q) // R) + (1 if R > Q else 0) + (1 if F < R else 0)
         index_depth = _effective_depth(INDEX_DEPTH, max_groups)
         x_rows_depth = _effective_depth(X_ROWS_DEPTH, max_groups)
         window_depth = 0
@@ -185,6 +196,7 @@ def compute_plan(x_shape, idx_shape, e, grid, window_bytes, rows_per_group=None,
         segments_per_block=spb,
         rows_per_group=R,
         row_quantum=Q,
+        first_group_rows=F,
         index_depth=index_depth,
         window_depth=window_depth,
         x_rows_depth=x_rows_depth,
@@ -249,6 +261,7 @@ def _build_program_descriptor(plan: G6GatherPlan, x, index, out) -> ttnn.Program
         plan.tensor_k_tiles,
         plan.W,
         plan.row_quantum,
+        plan.first_group_rows,
     ]
     reader_ct = list(common_ct)
     reader_ct.extend(ttnn.TensorAccessorArgs(x).get_compile_time_args())
@@ -275,7 +288,6 @@ def _build_program_descriptor(plan: G6GatherPlan, x, index, out) -> ttnn.Program
         compile_time_args=writer_ct,
         runtime_args=writer_rt,
         config=ttnn.WriterConfigDescriptor(),
-        defines=[("G6_ABLATE_SELECT", "1")] if __import__("os").environ.get("G6_ABLATE_SELECT") else [],
     )
     return ttnn.ProgramDescriptor(kernels=[reader, writer], semaphores=[], cbs=cbs)
 

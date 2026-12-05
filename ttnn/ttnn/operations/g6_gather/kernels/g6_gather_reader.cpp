@@ -72,9 +72,10 @@ void kernel_main() {
             done += nseg;
         }
     } else {
+        const uint32_t row_first = unit_start * Q;
         const uint32_t row_end = (unit_start + num_units) * Q;
-        for (uint32_t row = unit_start * Q; row < row_end;) {
-            const uint32_t rows = group_rows(row, row_end);
+        for (uint32_t row = row_first; row < row_end;) {
+            const uint32_t rows = group_rows(row, row_end, row_first);
             const uint32_t row_tile = row / TILE_DIM;
             [[maybe_unused]] const uint32_t fh = (row % TILE_DIM) / FACE_DIM;
             [[maybe_unused]] const uint32_t rr0 = row % FACE_DIM;

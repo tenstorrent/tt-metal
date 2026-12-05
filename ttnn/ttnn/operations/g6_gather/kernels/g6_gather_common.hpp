@@ -33,7 +33,8 @@ constexpr uint32_t tensor_w_tiles = get_compile_time_arg_val(8);
 constexpr uint32_t tensor_k_tiles = get_compile_time_arg_val(9);
 constexpr uint32_t width = get_compile_time_arg_val(10);  // W (extent of x along dim)
 constexpr uint32_t row_quantum = get_compile_time_arg_val(11);  // B: q, rows per work unit (q | R)
-constexpr uint32_t num_common_ct_args = 12;
+constexpr uint32_t first_group_rows = get_compile_time_arg_val(12);  // B: Q <= F <= R
+constexpr uint32_t num_common_ct_args = 13;
 
 static_assert(elem_bytes == 2 || elem_bytes == 4, "g6_gather: element size must be 2 or 4 bytes");
 using elem_t = std::conditional_t<elem_bytes == 2, uint16_t, uint32_t>;
@@ -71,10 +72,16 @@ static_assert(TILE_DIM % R == 0, "g6_gather: rows_per_group must divide 32");
 static_assert(R % Q == 0, "g6_gather: row_quantum must divide rows_per_group");
 static_assert(R < TILE_DIM || Q == TILE_DIM, "g6_gather: whole-tile row groups take whole-tile units");
 
-// Rows of the group starting at global row `row` (stops at the range end or the R-aligned boundary).
-FORCE_INLINE uint32_t group_rows(uint32_t row, uint32_t row_end) {
+// Rows of the group starting at global row `row`: stops at the range end, at the R-aligned
+// boundary, and — for the core's first group only — after `first_group_rows` rows, so the select
+// starts after a short first read instead of waiting out a whole R-row group on a busy DRAM.
+FORCE_INLINE uint32_t group_rows(uint32_t row, uint32_t row_end, uint32_t first_row) {
     const uint32_t block_end = (row & ~(R - 1)) + R;
-    return (row_end < block_end ? row_end : block_end) - row;
+    uint32_t end = row_end < block_end ? row_end : block_end;
+    if (row == first_row && row + first_group_rows < end) {
+        end = row + first_group_rows;
+    }
+    return end - row;
 }
 
 // Tile element offset of the first row of a row-group piece (face half fh, face column fc).
