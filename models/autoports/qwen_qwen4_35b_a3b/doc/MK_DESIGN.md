@@ -830,6 +830,9 @@ earlier in the same program); NCRISC waits, then releases the TRISC through a 1-
     depend on B with tiny tiles). Est 12-16 h. Risks: L1 on the QSA cores (808 KB in use on up to 64 cores), the
     x multicast to more cores, more owner reductions per group.
   - Fix 1b design (qmk agent, 2026-12-05, paper; build only if rpb 4 lands by ~01:00Z 12-06, else REPORT not-done).
+    All bounds in fix 1 / 1b are probe-build estimates (test_mk_layer stage marks, one program). The AR slice-idx
+    fix was predicted 1.4 ms/step from the same marks and measured 0.17 ms/step traced, so whether 1b is built
+    is decided only from a traced-stack measurement of rpb 4 (40 layers, B=1 / 8).
     Two forms, the cheaper first:
     (i) More readers: rpb 5 / 6 (40 / 48 readers inside the 80 reader-rectangle cores, 10 per bank). No new data
     path: the stream-K split, rings and owners are as at rpb 4 (so it waits on the rpb 4 owner fix), the ring per
