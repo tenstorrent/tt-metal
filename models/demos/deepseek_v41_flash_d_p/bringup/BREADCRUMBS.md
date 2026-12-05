@@ -1202,3 +1202,26 @@
   - packed_fast_engine (engine forced on) 0 / 0 / 0 / 0, 0.0, 0 (26 segments).
   - packed_deep (default) 0 / 0 / 0 / 0, 0.0, 0 (484 segments, 1051 s).
   - packed_deep_engine (engine forced on) 0 / 0 / 0 / 0, 0.0, 0 (484 segments, 1045 s).
+
+## WD.1 (overseer 2026-12-05): where a chunk's time goes (investigation, no model change)
+
+- Report: ledgers/galaxy_8x4-full/results/WD.1_report.md. Probe tests/perf/test_wd1_chunk_time.py (20 cells: 4x2k,
+  8x1k, 4x1792s, 1x8k, single x 131072 / 1024000 x steady / resumed, one load, ~15 min), tables
+  tests/perf/wd1_tables.py, mesh-only clock / sync probe tests/perf/test_wd1_sync_probe.py. Raw:
+  /scratch/dnijemcevic/wd1/wd1.json.gz, clock_ghz.json.
+- Needs the full model because the host / device interplay of all 21 layers is the question; the iteration loop ran
+  on 1-2 cells (smoke runs, seconds after the load), the full matrix once.
+- Ladder device ms = Σ rt program spans per chip, slowest chip (ladder_common._device); rt never holds two programs of
+  a queue open, so union == sum (measured).
+- 131k split (packed): prologue 2.6-3.4 + L0 1.3-2.4 + L1 0.4-1.0 + L2 0.9-3.2 (host-bound) + layers 3-20 gaps 1.2-2.8
+  + clock deficit 1.6-3.0 (DS41-505) + sync 0.17. Host leads by 2-43 ms from L3 on (DS41-507).
+- 1M: the ladder's exposed host is K-83 booking (DS41-506); use the stamps.
+- Gotchas: (1) the rt profiler with calls=True doubles the wall (212 vs 92 ms) and the light rt run stalls too, so
+  idle comes from clean stamped runs, busy from rt. (2) The stamp clock is AICLK: per-chip rates differ 1.5-3 % under
+  load, idle rates equal (DS41-505). (3) In the resident runner a test helper module may be gone from sys.modules:
+  use importlib.import_module, not importlib.reload, for a module imported inside the test.
+- Picks ranked in the report section 3 (pipelined prologue under the previous chunk 5-8 ms; ring indexer score head
+  reduction on the FPU -1.6 / up to -11 at 1M; Galaxy matmul re-sweep; attn_index native op; mhc_post; RoPE chain
+  fusion; mesh_partition; prologue Python; compressor fusion; sparse_sdpa row reuse).
+- Per-chunk values (rule 20): no model code changed; the probes only stamp and time.
+- Re-run: see the report's "Re-run" block.

@@ -1,0 +1,83 @@
+{
+ "used": [
+  {
+   "id": "DS41-309",
+   "how": "never judged idle or gaps from an rt-profiled run: idle = clean stamped elapsed - rt busy; confirmed the per-call rt run doubles the wall (212 vs 92 ms)",
+   "traced": false,
+   "cited": true
+  },
+  {
+   "id": "DS41-331",
+   "how": "explained why the ladder's per-chip \u03a3 spans equals the union (no concurrent records) and why gathers are booked over compute instead",
+   "traced": false,
+   "cited": true
+  },
+  {
+   "id": "K-83",
+   "how": "named the 1M over-booking (layer 2's rt busy 3.2-5.8 ms above its stamped elapsed) and dropped the 1M ladder 'host exposed' as a measure (DS41-506)",
+   "traced": null,
+   "cited": true
+  },
+  {
+   "id": "DS41-489",
+   "how": "took PK.2's device-clock stamp method (gather_hide.Stamps, worst / per chip) for the per-layer and per-section timeline",
+   "traced": true,
+   "cited": true
+  },
+  {
+   "id": "DS41-495",
+   "how": "checked and quantified layers 0-2 as host-bound (L0 1.3-2.4, L1 0.4-1.0, L2 0.9-3.2 ms idle at 131k) with fine stamps per section",
+   "traced": null,
+   "cited": true
+  },
+  {
+   "id": "DS41-499",
+   "how": "pick 7 (mesh_partition in L0 / L2) uses OP.1's per-chip-program merge as its method and host-cost scale",
+   "traced": false,
+   "cited": true
+  },
+  {
+   "id": "DS41-500",
+   "how": "read the 1x8k 131k plain wall (89.6 vs PL.5's 93.1) as the bimodal 1x8k wall, not a change",
+   "traced": false,
+   "cited": true
+  }
+ ],
+ "contradicted": [],
+ "missing": [
+  "the stamp clock (RISC-V wall clock) counts AICLK, which drops under load and differs per chip: stamps and rt device ms are idle-rate ticks (now DS41-505)",
+  "what the ladder's device ms is exactly (\u03a3 rt spans on the slowest chip) and that its 1M 'host exposed' is K-83 booking (now DS41-506)"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "n/a",
+   "evidence": "investigation only: probe tests under tests/perf; no kernel, fork, weight or model code touched; nothing padded"
+  }
+ ],
+ "cited_only": [
+  "DS41-505",
+  "DS41-506"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "WD.1",
+  "role": "fix",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-05T07:01:20",
+  "head": "ae8ea68fe38",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/WD.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/WD.1_report.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/WD.1.fix.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/repo_map.md",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_wd1_chunk_time.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_wd1_sync_probe.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/wd1_tables.py"
+  ]
+ }
+}

@@ -2694,5 +2694,9 @@
   "cross_branch_compared_8192": 91,
   "cross_branch_mismatch_8192": 0,
   "cross_branch_repeat_mismatch_8192": 0
+ },
+ "WD.1": {
+  "selftest_failed": 0,
+  "selftest_passed": 13
  }
 }
