@@ -1300,6 +1300,16 @@ void generate_all_descriptors(const JitBuildEnv& env, const JitBuildOptions& opt
     emit_math_scalar_descriptors(out, desc);
     out << "#endif\n\n";
 
+    // LLK_SIZE_MODE_GDN (llk_size_mode.h) and the matmul unpack's row form (unpack_AB_matmul_hoist_rows) read the fidelity
+    // on the unpack TRISC as well
+    out << "#if defined(UCK_CHLKC_UNPACK)\n"
+           "#include \"llk_defs.h\"\n";
+    fmt::format_to(
+        std::ostreambuf_iterator<char>(out),
+        "constexpr ckernel::MathFidelity MATH_FIDELITY = static_cast<ckernel::MathFidelity>({});\n",
+        static_cast<std::uint32_t>(desc.get_hlk_math_fidelity()));
+    out << "#endif\n\n";
+
     out << "#if !defined(UCK_CHLKC_PACK)\n";
     emit_unpack_data_formats(out, fmts.unpack_src, fmts.unpack_dst, max_dfbs, env.get_arch());
     emit_unpack_tile_dims(out, desc, max_dfbs);
