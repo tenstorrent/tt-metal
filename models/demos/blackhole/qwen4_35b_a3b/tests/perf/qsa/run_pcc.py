@@ -32,6 +32,9 @@ ap.add_argument(
     "--nomask", type=int, default=1
 )  # dead lanes attend to a zero KV row: the out-proj rows are exactly 0 without the row-mask multiply
 ap.add_argument("--kv", default="row")
+ap.add_argument(
+    "--idxtail", type=int, default=0
+)  # fused index_tail program (qsa_q4.index_tail4) instead of split/index_q/ring/pool
 a = ap.parse_args()
 torch.set_num_threads(8)
 w, cfg = qd.load_weights(3)
@@ -61,6 +64,7 @@ for h in [int(x) for x in a.heads.split(",")]:
         fused=bool(a.fused),
         mask_out=not a.nomask,
         kv_mode=a.kv,
+        idx_tail=bool(a.idxtail),
     )
     chain.tap = ("sparse", "flat")
     blocks = qd.pool_blocks(case["raw"], cos, sin, ws.index_k_norm, ws.eps)
