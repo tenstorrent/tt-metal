@@ -133,3 +133,34 @@ Full lines: `/home/smarton/fasth3/private/lx-ref-dark/cpu/FWD1-CHECK.txt`. Numbe
   that); control under 103: no reading about length, say both CPU clips are dim and that the rule stops there. Either way
   add the curve observation, the latent rows as unexplained with inputs that differ, one seed, one case, an AI looked.
   The blx04 job that would place the difference was named in run 4742's hand-off: do not file it again.
+
+## Final read, 23:50 PST 12-04 to 00:10 PST 12-05 (run 4785): both CPU clips are in; the task ends `done`
+
+- auto1296 ended rc 0 at 23:50 PST 12-04 (124-frame run ended 23:49:50, post step exit 0). Peak memory (VmHWM): 148.7 GB at
+  158 frames, 144.3 GB at 124 (sized 187 GB, cap 220 GB); the chain ended inside the 36 h cap.
+- RULE-CPU.txt sha256 checked again: a470396c...dfb21d, unchanged.
+- Rows (crf-17 exports; L / H / C; lines 103 / 181 / 13.5): CPU 158: 84.0 / 160.8 / 11.3. Device 158 set like main (job 574):
+  79.8 / 170.8 / 10.2; as served (job 477): 78.7 / 168.0 / 9.9. CPU 124: 110.3 / 192.6 / 16.8 (five frames 115.3, 115.3,
+  110.8, 105.6, 104.6). Device 124 (job 561): 110.2 / 193.8 / 17.2.
+- By the rule: 158-frame CPU clip DIM TOO, 'as dim as the device' (84.0 inside 71.8-87.8), highlights and colour down; the
+  124-frame CPU control holds (110.3, line 103), so the reading about length stands: the authors' code is dim at 158
+  frames as well; the dimming is not made by device code, it comes with the model and adapter at that length.
+- Curve (CURVE-CPU.txt, rerun with cpu124; observation): CPU 124 goes 115.3 to 104.6, never under 103, the same slow
+  fall as the device's 124-frame clip (114.8 to 103.6). CPU 158: 118.0 at frame 0, under 103 from frame 8, 77.2 at frame 24,
+  flat 74.6-75.8 after. Device 158: 76.6 at frame 0, 79.8-82.0 after.
+- Pairs (new tool `pair1296.py`, writes PAIR-CPU.txt; luma PCC on the five frames; observation): 124 frames CPU against
+  device: frame 0 0.992, later 0.56-0.76. 158 frames CPU against device (job 574): frame 0 0.793 (mad 49: CPU bright,
+  device dim), later 0.64-0.72. Device against device at 158 (jobs 477, 574): 0.89-0.97. So frame 0 agrees at 124 and not
+  at 158; after frame 0 the CPU-device agreement is about the same at both lengths and under the device-device scale.
+- Stills of cpu124 (an AI looked, no person): bright store scene, hedgehog left, rabbit centre, sign right, plant shelves;
+  frame 62 has the same composition as the device's frame 62 (job 561).
+- Correction to "Fixed facts": the reference venv's diffusers is 0.40.0 (record.json of both runs and the venv's
+  metadata), not 0.36.0.dev0. ref1227.py's help line: the official pipeline takes 120 to 360 frames, so 158 is inside
+  its range.
+- Page: index.html now also has the five crf-17 clips (copies under cpu/clips/) and links to CURVE-CPU.txt, PAIR-CPU.txt,
+  FWD1-CHECK.txt, added by hand after post1296.py: a rerun of post1296.py drops that block (marker `clips1296`).
+- Housekeeping: both block-ckpt.pt (resume checkpoints, 1.1 G each) deleted; data folder 1.2 G. Ledger: machine change
+  7318 (data folder, ends 12-12) and 7319 (result folder, kept, ends 12-19). Machine change 6475 already read 12-10.
+- Open (named in the hand-off, no follow-up filed: the coordinator's go decision allows none that needs a device job):
+  why frame 0 is bright on CPU and dim on the device at 158 frames; the latent rows DIFFERENT with inputs that differ;
+  other seeds and cases.
