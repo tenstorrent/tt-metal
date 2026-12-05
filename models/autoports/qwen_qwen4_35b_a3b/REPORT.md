@@ -56,6 +56,7 @@ short buckets in bounds. Open defects: long bucket (32768-33066) top-1 87.6% vs 
 (points at the 32K prefill state); code user category 82.95% vs 83.73% (one token of 88). The generator-prefill P200 last-token KL change
 with padding (0.154 / 0.391 / 0.0225 at Sp 256 / 512 / 1024) is rounding variance at one sensitive position, not a pad
 leak (most-padded case best; per-layer GDN state pcc flat across Sp; QSA rows bit-identical across padding).
+Long-bucket defect localised: the same 32K context built by teacher-forced decode is in bounds (KL 0.0146 / top-1 94.31%); built by prefill it is not. GDN state S after 32768 tokens vs fp32, layers 0/1/2: prefill-built 0.032 / 0.117 / 0.195 rel, decode-built 0.0073 / 0.023 / 0.021; the error starts inside layer 0's prefill GDN (ttnn chunk_gated_delta_rule), not from bf16 inputs (0.0006-0.0024). Fix in progress (prefill agent). Separate smaller item: decode-built 8-16K bucket KL 0.731 / 83.8% vs bound 0.593 / 86.74% (n=68, 2 tokens short); QSA decode cleared on the real caches (480/480 runs pcc >= 0.999994); more positions being scored.
 
 ## 5. Evals vs the card
 - gpqa10, B=1 served (gpqa10_b1_park556; snapshot 38ad2d1d47f: park_l1 fix 556291403ab, prefill buckets on, interim
