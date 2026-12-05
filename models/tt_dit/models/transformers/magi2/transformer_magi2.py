@@ -457,6 +457,8 @@ class PreviewAttention(Module):
         self.sdpa_auto = SDPA_CHUNKS.startswith("auto")
         self.sdpa_auto_k = int(SDPA_CHUNKS.split(",")[1]) if self.sdpa_auto and "," in SDPA_CHUNKS else 512
         self._sdpa_configs = {}  # local rows -> (program config, ccl offset)
+        self.sdpa_k1 = SDPA_EXTRA_SINGLE_K  # one-Q-chunk k chunk (0 = off); LP may set it (a71, SDPA_K1)
+        self._sdpa_kdefault = (self.sdpa_auto_k, self.sdpa_k1)
         self._sdpa_fix_configs = {}  # id(program config) -> (it, its fixed_max copy) (a71)
         self.fix_c = None  # a71: this layer's fixed softmax offset (from the q / k norm weights)
         self.sink_fix = None
@@ -676,12 +678,12 @@ class PreviewAttention(Module):
             extra = max(g.x - ccl_cores, 0) if self.sdpa_extra else 0
             q_chunk, width, use_extra = sdpa_auto_chunks_extra(rows, heads, g.x, g.y - 1, self.sdpa_auto_k, extra)
             k_chunk = self.sdpa_auto_k
-            if use_extra and SDPA_EXTRA_SINGLE_K:  # one Q chunk per core where it does not add busiest-core work
+            if use_extra and self.sdpa_k1:  # one Q chunk per core where it does not add busiest-core work
                 cores = g.x * (g.y - 1) + extra
                 per_core = math.ceil(heads * math.ceil(rows / 32 / (q_chunk // 32)) / cores)
                 qt = sdpa_single_chunk(rows, heads, cores, per_core * (q_chunk // 32))
                 if qt:
-                    q_chunk, k_chunk = qt * 32, SDPA_EXTRA_SINGLE_K
+                    q_chunk, k_chunk = qt * 32, self.sdpa_k1
             pc, _, offset = sdpa_setup(dev, q_chunk=q_chunk, k_chunk=k_chunk, reserve="row",
                                        worker=(width, g.y - 1) if width else None, extra=use_extra,
                                        ccl_cores=ccl_cores)  # fmt: skip
@@ -3754,7 +3756,9 @@ class Magi2PreviewTransformer(Module):
                     xag8=get("XAG8", "0") == "1", rs8=get("RS8", "0") == "1", tprs8=get("TPRS8", "0") == "1",
                     s8=int(get("S8", "0") or 0),
                     # a71: the MoE split linear (router input) at HiFi4 in LP too (lossless default since 0281ff77)
-                    split_hifi4=get("SPLIT_HIFI4", "0") == "1")  # fmt: skip
+                    split_hifi4=get("SPLIT_HIFI4", "0") == "1",
+                    # a71: ring SDPA k chunk (auto mode) / one-Q-chunk k chunk in LP (0 = the lossless choice)
+                    sdpa_k=int(get("SDPA_K", "0") or 0), sdpa_k1=int(get("SDPA_K1", "0") or 0))  # fmt: skip
 
     def set_low_precision(self, *, fidelity=ttnn.MathFidelity.HiFi2, bf8_weights: bool = True,
                           router_matmul: bool = False, expert_fidelity=None, fused: bool = False, fused_norm=None,
@@ -3763,7 +3767,8 @@ class Magi2PreviewTransformer(Module):
                           mm_bf8: bool = False, lofi_linears=(), lp_idx: bool = False,
                           expk_bf4: bool = False, expk_act=None, sdpa_approx: bool = False,
                           bf4_linears=(), sdpa_kv8: bool = False, xag8: bool = False, rs8: bool = False,
-                          tprs8: bool = False, s8: int = 0, split_hifi4: bool = False) -> None:  # fmt: skip
+                          tprs8: bool = False, s8: int = 0, split_hifi4: bool = False, sdpa_k: int = 0,
+                          sdpa_k1: int = 0) -> None:  # fmt: skip
         """The lossy low-precision configuration (separate from the lossless default): the bf16 linears (attention,
         MLP, MoE split / merge / shared experts) and the routed experts at `fidelity` (fp32 accumulation kept), their
         weights in bfloat8_b. Router, mHC, norms, RoPE, adapters (fp32) and attention stay as they are, unless:
@@ -3855,6 +3860,9 @@ class Magi2PreviewTransformer(Module):
                 mod.lp_fused = fused_qk
                 mod.sdpa_compute = sdpa_cfg
                 mod.sdpa_kv8 = sdpa_kv8
+                ks = (sdpa_k or mod._sdpa_kdefault[0], sdpa_k1 or mod._sdpa_kdefault[1])
+                if ks != (mod.sdpa_auto_k, mod.sdpa_k1):
+                    mod.sdpa_auto_k, mod.sdpa_k1, mod._sdpa_configs = ks[0], ks[1], {}
             elif isinstance(mod, (PreviewMLP, MultiHeadMoELayer)):
                 mod.swiglu_kw = swiglu_kw
                 if isinstance(mod, MultiHeadMoELayer):
@@ -3867,7 +3875,8 @@ class Magi2PreviewTransformer(Module):
                               "moe_kcat": moe_kcat, "mm_bf8": mm_bf8, "lofi_linears": list(lofi_linears),
                               "lp_idx": lp_idx, "expk_bf4": expk_bf4, "expk_act": expk_act, "sdpa_kv8": sdpa_kv8,
                               "sdpa_approx": sdpa_approx, "bf4_linears": list(bf4_linears),
-                              "xag8": xag8, "rs8": rs8, "tprs8": tprs8, "s8": s8, "split_hifi4": split_hifi4}  # fmt: skip
+                              "xag8": xag8, "rs8": rs8, "tprs8": tprs8, "s8": s8, "split_hifi4": split_hifi4,
+                              "sdpa_k": sdpa_k, "sdpa_k1": sdpa_k1}  # fmt: skip
         logger.info(f"preview DiT low-precision configuration: {self.low_precision}")
 
     def moes(self) -> list[CoreMultiHeadMoE]:
