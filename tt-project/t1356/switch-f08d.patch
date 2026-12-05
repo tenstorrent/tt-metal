@@ -1,0 +1,39 @@
+--- a/models/tt_dit/pipelines/minimax_h3/pipeline_minimax_h3.py	2026-12-05 17:36:47.659471231 +0000
++++ b/models/tt_dit/pipelines/minimax_h3/pipeline_minimax_h3.py	2026-12-05 17:36:47.704471638 +0000
+@@ -725,6 +725,9 @@
+ LOWRES_UPSCALE_ENV = "MINIMAX_H3_LOWRES_UPSCALE"
+ #: `MINIMAX_H3_LOWRES_UPSCALER`: the learned latent upscaler's weights file (the 2D conv file). Read once, at load.
+ LOWRES_UPSCALER_ENV = "MINIMAX_H3_LOWRES_UPSCALER"
++#: `MINIMAX_H3_LOWRES_KEYFRAME_CLEAN=1`: the low-res first stage sees its keyframes as encoded, without the 0.1 %
++#: conditioning noise; the full-resolution stage's keyframes keep theirs. Read per request. Off unless set to 1.
++LOWRES_KEYFRAME_CLEAN_ENV = "MINIMAX_H3_LOWRES_KEYFRAME_CLEAN"
+ # Weights are named by a sha256, never by a file name: of a transformer file's safetensors header (its tensor
+ # table and merge recipe), or of the whole adapter file merged into the plain weights.
+ EROS_MAX_BETA7_FIX1 = "d17bd72c3ed451da8bbb04b904d70121315efd4c4918e91c4858b1d7ee67c146"
+@@ -782,6 +785,14 @@
+     return patchify_video_latents(lowres, patch_size)
+ 
+ 
++def lowres_keyframe_rows(scheduler, rows: torch.Tensor, noise: torch.Tensor) -> torch.Tensor:
++    """The low-res stage's keyframe rows: noised like the canvas rows, or as encoded under
++    `MINIMAX_H3_LOWRES_KEYFRAME_CLEAN=1`."""
++    if os.environ.get(LOWRES_KEYFRAME_CLEAN_ENV) == "1":
++        return rows
++    return scheduler.scale_noise(rows, MINIMAX_H3_KEYFRAME_NOISE_AUG, noise)
++
++
+ def lowres_handoff_rows(
+     lowres_rows: torch.Tensor,
+     noise_rows: torch.Tensor,
+@@ -2789,9 +2800,9 @@
+                 if isinstance(lowres, tuple):
+                     size = lowres[1:]
+                     small = [prepare_keyframe_image(k, size[0] * ratio, size[1] * ratio, True) for k in keyframes]
+-                    lowres_condition_rows = scheduler.scale_noise(
++                    lowres_condition_rows = lowres_keyframe_rows(
++                        scheduler,
+                         hold_first_keyframe(self._encode_keyframes(self._vae, small), keyframe_anchors),
+-                        MINIMAX_H3_KEYFRAME_NOISE_AUG,
+                         lowres_noise_rows(
+                             condition_noise,
+                             len(keyframe_anchors),
