@@ -82,7 +82,7 @@ Router make_intermesh_router(FabricNodeId peer_node) {
                  .fields = {{}}}}}},
         .intra_chip_downstream_edges = {{}},
         .live_downstreams = std::nullopt,
-        .fields = {{}},
+        .fields = {{RouterFields{.my_direction = eth_chan_directions::Z}}},
         .eriscs = {Erisc{.processor = tt::tt_metal::DataMovementProcessor::RISCV_0, .physical_erisc = 0}},
         .leftover_l1 = std::nullopt,
     };

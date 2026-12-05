@@ -10,6 +10,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <optional>
 #include <set>
 #include <span>
@@ -251,6 +252,68 @@ void check_live_downstreams(const Router& router, const std::string& path, Viola
     }
 }
 
+// An optional value as it's written: the value, or "null".
+template <typename T>
+std::string format_optional(const std::optional<T>& value) {
+    return value.has_value() ? fmt::format("{}", *value) : std::string("null");
+}
+
+// Every ERISC that runs a receiver channel is fed the same forwarding VC and intermesh_ingress: each ERISC runs one
+// role, so a reader takes the channel's values from any ERISC that runs it.
+void check_receiver_eriscs_agree(const ReceiverChannel& receiver, const std::string& path, Violations& violations) {
+    std::optional<uint32_t> first_erisc;
+    for (const uint32_t erisc : receiver.serviced_by_eriscs) {
+        // An ERISC past the per-ERISC lists is flagged by the counts' checks.
+        if (erisc >= receiver.forwards_on_vc.size() || erisc >= receiver.fields.size()) {
+            continue;
+        }
+        if (!first_erisc.has_value()) {
+            first_erisc = erisc;
+            continue;
+        }
+        if (receiver.forwards_on_vc[erisc] != receiver.forwards_on_vc[*first_erisc]) {
+            violations.add(
+                fmt::format("{}/forwards_on_vc/{}", path, erisc_key(erisc)),
+                "is {}, but {}'s is {}: every ERISC that runs the channel forwards on the same VC",
+                format_optional(receiver.forwards_on_vc[erisc]),
+                erisc_key(*first_erisc),
+                format_optional(receiver.forwards_on_vc[*first_erisc]));
+        }
+        const std::optional<bool>& intermesh_ingress = receiver.fields[erisc].intermesh_ingress;
+        const std::optional<bool>& first_intermesh_ingress = receiver.fields[*first_erisc].intermesh_ingress;
+        if (intermesh_ingress != first_intermesh_ingress) {
+            violations.add(
+                fmt::format("{}/fields/{}/intermesh_ingress", path, erisc_key(erisc)),
+                "is {}, but {}'s is {}: every ERISC that runs the channel is fed the same intermesh_ingress",
+                format_optional(intermesh_ingress),
+                erisc_key(*first_erisc),
+                format_optional(first_intermesh_ingress));
+        }
+    }
+}
+
+// No two routers of a chip on one routing plane face the same way, so a reader finds the router that receives from a
+// side by the side. A router faces its first ERISC's my_direction.
+void check_router_facings(FabricNodeId node, const LocalChip& chip, Violations& violations) {
+    std::map<std::pair<routing_plane_id_t, eth_chan_directions>, RouterRef> router_by_facing;
+    for (const Router& router : chip.routers) {
+        if (router.fields.empty()) {
+            continue;  // Flagged by the counts' checks.
+        }
+        const RouterRef ref{.node = node, .key = router.key.value};
+        const eth_chan_directions facing = router.fields[0].my_direction;
+        const auto [first, is_new] = router_by_facing.emplace(std::pair{ref.key.routing_plane, facing}, ref);
+        if (!is_new) {
+            violations.add(
+                fmt::format("{}/fields/{}/my_direction", router_node_pointer(ref), erisc_key(0)),
+                "is {}, as {}'s is: two routers on routing plane {} face the same way",
+                lower_enum_name(facing),
+                router_path(first->second),
+                ref.key.routing_plane);
+        }
+    }
+}
+
 void check_router(const ManifestFacts& facts, FabricNodeId node, const Router& router, Violations& violations) {
     const RouterRef ref{.node = node, .key = router.key.value};
     const std::string path = router_node_pointer(ref);
@@ -339,6 +402,7 @@ void check_router(const ManifestFacts& facts, FabricNodeId node, const Router& r
             const ReceiverChannel& receiver = router.channels.receivers[vc][channel];
             const std::string receiver_path = fmt::format("{}/channels/receivers/vc{}/ch{}", path, vc, channel);
             check_serviced_by_eriscs(receiver.serviced_by_eriscs, num_eriscs, receiver_path, violations);
+            check_receiver_eriscs_agree(receiver, receiver_path, violations);
             check_optional_l1(receiver.ring_buffer, receiver_path + "/ring_buffer", violations);
             check_typed_fields(receiver.fields, receiver_path + "/fields", violations);
         }
@@ -489,6 +553,7 @@ std::vector<ManifestViolation> validate_manifest(const ManifestFacts& facts) {
             }
             const FabricNodeId node = get_fabric_node_id(mesh, chip);
             check_local_sync(facts, node, *chip.local, violations);
+            check_router_facings(node, *chip.local, violations);
             for (const Router& router : chip.local->routers) {
                 check_router(facts, node, router, violations);
             }
