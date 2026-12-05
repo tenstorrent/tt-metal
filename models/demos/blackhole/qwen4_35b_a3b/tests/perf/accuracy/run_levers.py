@@ -7,6 +7,7 @@ run round-robin ``--repeat`` times per slice so a drift of the box shows up as a
 
     chips.sh run b5-model -- python run_levers.py --root <converted dir> --slices 0,2 --steps 10 \
         --configs '{"base": {}, "hc_bf8": {"QWEN4_HC_WDTYPE": "bf8"}}'
+    ... --configs '{"B4": {"QWEN4_B": "4"}, "B8": {"QWEN4_B": "8"}, "B16": {"QWEN4_B": "16"}, "B32": {}}'   (E-B: live users B)
 """
 
 import argparse
@@ -46,6 +47,7 @@ def measure(mesh, root, chip, layers, steps, seed):
         options=M.ModelOptions(split_trace=True, warm_calls=1),
     )
     toks = torch.randint(0, CFG.vocab_size, (32, 40), generator=torch.Generator().manual_seed(seed))
+    toks[m.opts.live :] = 0  # B < 32 (``QWEN4_B``): the dead lanes feed token 0
     m.reset_state()
     pos, out = 0, None
     while True:

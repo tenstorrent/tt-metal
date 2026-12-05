@@ -41,6 +41,7 @@ Layers are built by ONE factory (``layer_factory(spec) -> DeviceLayer``; default
 
 from __future__ import annotations
 
+import os
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Generator, Sequence
@@ -53,9 +54,17 @@ USERS = 32  # one tile row of decode users
 
 
 # ------------------------------------------------------------------------------------------------ options, positions, stages
+def _live_default() -> int:
+    """``QWEN4_B``: number of live users B (1..``USERS``); default = every lane live = today's B=32 behaviour."""
+    return int(os.environ.get("QWEN4_B", USERS))
+
+
 @dataclass
 class ModelOptions:
-    users: int = USERS
+    users: int = USERS  # rows of the carrier tile (the residual / every kernel is 32 rows wide)
+    live: int = field(
+        default_factory=_live_default
+    )  # B live users (rows 0..B-1, the rest dead rows fed token 0): GDN state / ring / gdn_step lanes = B, QSA lanes beyond B masked to zero
     context: int = 8192  # QSA KV capacity per user = context + 128 (ttnn/state.py)
     split_trace: bool = True  # A | P | B traces (17 variants) vs one trace per (pos mod 4, pos mod 9) (36)
     use_trace: bool = True
@@ -74,6 +83,10 @@ class ModelOptions:
     ple_advise: bool = (
         True  # pread mode: posix_fadvise(WILLNEED) every row first (cold table; ~0.1 ms when the table is resident)
     )
+
+    def __post_init__(self):
+        if not 1 <= self.live <= self.users:
+            raise ValueError(f"live users B must be in 1..{self.users}, got {self.live}")
 
     @classmethod
     def best(cls, **kw) -> "ModelOptions":
@@ -573,8 +586,8 @@ class Qwen4Model:
         advance together, so they share the position (phase aligned). Dead lanes (fewer prompts than users) feed token 0.
         """
         n = len(prompts)
-        if not 0 < n <= self.opts.users:
-            raise ValueError(f"1..{self.opts.users} prompts, got {n}")
+        if not 0 < n <= self.opts.live:
+            raise ValueError(f"1..{self.opts.live} prompts (live users B), got {n}")
         if any(len(p) == 0 for p in prompts):
             raise ValueError("empty prompt")
         longest = max(len(p) for p in prompts)

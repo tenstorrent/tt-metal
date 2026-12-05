@@ -100,6 +100,12 @@ def main():
     )
     ap.add_argument("--ring", action="store_true", help="1x4 mesh + ttnn CCL hooks (written, NOT TESTED)")
     ap.add_argument(
+        "--live",
+        type=int,
+        default=None,
+        help="B live users 1..32 (rows 0..B-1, the rest dead rows feeding token 0; default env QWEN4_B, else 32)",
+    )
+    ap.add_argument(
         "--sync",
         action="store_true",
         help="plain step() decode instead of generate(pipelined=True) (env QWEN4_PIPELINED=0)",
@@ -127,11 +133,13 @@ def main():
         hooks = None  # identity (the chip's own partial stands in for the reduced one), SliceGatherHooks when the token is fed on the device
     try:
         opts = M.ModelOptions.best(
+            **({} if a.live is None else dict(live=a.live)),
             context=a.context,
             split_trace=not a.fused_trace,
             use_trace=not a.no_trace,
             share_qsa_inputs=not a.no_share_qsa_inputs,
         )
+        prompts = prompts[: opts.live]  # B live users
         if hooks is None:
             hooks = M.SliceGatherHooks(a.chip) if opts.device_feed else M.Hooks()
         pipelined = pipelined and opts.device_feed and opts.use_trace and not a.fused_trace

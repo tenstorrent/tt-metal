@@ -212,7 +212,8 @@ def main():
 
         t0 = time.time()
         for pos in range(S):
-            tok = tokens[:, pos]
+            tok = tokens[:, pos].clone()
+            tok[opts.live :] = 0  # B < 32 (``QWEN4_B``): the dead lanes feed token 0; users 0..B-1 are the live ones
             ctxs = [M.phases(m.cfg, pos) for m in models]
             for m in models:
                 m._feed_tokens(tok)
