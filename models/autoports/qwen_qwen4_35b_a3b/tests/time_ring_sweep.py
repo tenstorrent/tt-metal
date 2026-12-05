@@ -79,7 +79,9 @@ def _install_balance(L):
 
 
 PERCHIP = (
+    "out_proj",
     "ar_attn",
+    "gr_x_mlp",
     "gr_write_attn",
     "mlp_up",
     "moe_router",
