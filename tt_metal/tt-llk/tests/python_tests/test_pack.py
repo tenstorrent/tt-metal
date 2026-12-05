@@ -54,6 +54,7 @@ from helpers.test_variant_parameters import (
     generate_input_dim,
 )
 from helpers.utils import passed_test, result_tensor
+from llk_pack_space import configured_pack_src, llk_accepts
 
 PACK_FORMATS = input_output_formats(
     [
@@ -263,3 +264,9 @@ def test_pack(
         test_passed = True
 
     assert test_passed
+
+
+def _skip_unsupported_conversion(formats, dest_acc):
+    # the pack's hw configure asserts on these (is_packer_to_L1_conversion_supported), and the trapped core wedges the card
+    if not llk_accepts(configured_pack_src(formats, dest_acc), formats.output_format):
+        pytest.skip("The packer does not convert this input to this output format.")
