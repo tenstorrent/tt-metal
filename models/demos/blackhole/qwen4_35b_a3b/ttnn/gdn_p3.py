@@ -27,7 +27,9 @@ GDN_STEP = "models.demos.blackhole.qwen4_35b_a3b.ttnn.fused.gdn_step"
 
 
 def enabled() -> bool:
-    return os.environ.get(ENV) == "1"
+    return (
+        os.environ.get(ENV, "1") == "1"
+    )  # coordinator: P3 is the default (bit-identical to the old layout, -1.07 ms/step); QWEN4_GDN_P3=0 turns it off
 
 
 def configure() -> None:
