@@ -1,0 +1,111 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
+// SPDX-License-Identifier: Apache-2.0
+//
+// gr_read (single program), stats core (branch b, part h), the one data-movement kernel (NOC 0): reads its 8 residual
+// tiles of branch b, sends its partial stats tile (sum of squares) to slot h of the branch reducer's landing CB.  The
+// branch's reducer core (h = 0) also builds the AVG scaler (1/2048) and the eps tile, takes in the 8 partial stats
+// tiles, and, once the compute kernel has the r tile (fp32 rsqrt of the mean square + eps), multicasts it (page = tile
+// + flag tail, see hr_common.h) into slot b of the landing CB of the worker rectangle (one NoC rectangle: the 64
+// workers and 6 stats cores that ignore it). Named compile-time args: cb_x, cb_scaler, cb_stat, cb_sp, cb_avg, cb_eps,
+// cb_r, cb_r_land, sem_sp, part_tiles. Compile-time args: TensorAccessorArgs(residual).  Runtime args: 0 residual addr,
+// 1 first page, 2 is_reducer, 3 reducer noc x, 4 reducer noc y, 5 h (slot), 6 b, 7-10 the worker rectangle (x0 y0 x1
+// y1).
+
+#include <cstdint>
+
+#include "api/debug/kernel_profiler.hpp"
+#include "api/compile_time_args.h"
+#include "hr_common.h"
+#include "ttnn/cpp/ttnn/kernel_lib/reduce_helpers_dataflow.hpp"
+#include "ttnn/cpp/ttnn/kernel_lib/l1_helpers.hpp"
+#include "ttnn/kernel/dataflow/generate_bcast_scalar.hpp"
+
+void kernel_main() {
+    const uint32_t residual_addr = get_arg_val<uint32_t>(0);
+    const uint32_t first = get_arg_val<uint32_t>(1);
+    const uint32_t is_reducer = get_arg_val<uint32_t>(2);
+    const uint32_t rx = get_arg_val<uint32_t>(3);
+    const uint32_t ry = get_arg_val<uint32_t>(4);
+    const uint32_t h = get_arg_val<uint32_t>(5);
+    const uint32_t b = get_arg_val<uint32_t>(6);
+    constexpr uint32_t cb_x = get_named_compile_time_arg_val("cb_x");
+    constexpr uint32_t cb_scaler = get_named_compile_time_arg_val("cb_scaler");
+    constexpr uint32_t cb_stat = get_named_compile_time_arg_val("cb_stat");
+    constexpr uint32_t cb_sp = get_named_compile_time_arg_val("cb_sp");
+    constexpr uint32_t cb_avg = get_named_compile_time_arg_val("cb_avg");
+    constexpr uint32_t cb_eps = get_named_compile_time_arg_val("cb_eps");
+    constexpr uint32_t cb_r = get_named_compile_time_arg_val("cb_r");
+    constexpr uint32_t cb_r_land = get_named_compile_time_arg_val("cb_r_land");
+    constexpr uint32_t sem_sp = get_named_compile_time_arg_val("sem_sp");
+    constexpr uint32_t part_tiles = get_named_compile_time_arg_val("part_tiles");
+    constexpr auto residual_args = TensorAccessorArgs<0>();
+
+    const auto residual = TensorAccessor(residual_args, residual_addr);
+    const uint32_t tile_bytes = get_tile_size(cb_x);
+    const Noc noc;
+    DataflowBuffer x(cb_x);
+    DataflowBuffer stat(cb_stat);
+    DataflowBuffer sp(cb_sp);
+
+    x.reserve_back(part_tiles);
+    {
+        DeviceZoneScopedN("sr_read");
+        for (uint32_t j = 0; j < part_tiles; ++j) {
+            noc.async_read(residual, x, tile_bytes, {.page_id = first + j}, {.offset_bytes = j * tile_bytes});
+        }
+        dataflow_kernel_lib::prepare_reduce_scaler<cb_scaler, ckernel::PoolType::SUM, ckernel::ReduceDim::REDUCE_ROW>(
+            1.0f);
+        noc.async_read_barrier();
+        x.push_back(part_tiles);
+    }
+    if (is_reducer) {
+        sp.reserve_back(part_tiles);
+        dataflow_kernel_lib::prepare_reduce_scaler<cb_avg, ckernel::PoolType::SUM, ckernel::ReduceDim::REDUCE_ROW>(
+            1.0f / 2048.0f);
+        generate_bcast_col_scalar(CircularBuffer(cb_eps), __builtin_bit_cast(uint32_t, 1e-6f));
+    }
+    {
+        DeviceZoneScopedN("sw_wait");
+        stat.wait_front(1);
+    }
+    {
+        DeviceZoneScopedN("sw_send");
+        Semaphore<> landed(sem_sp);
+        hr_send(
+            noc, stat.get_read_ptr(), get_tile_size(cb_stat), rx, ry, sp.get_write_ptr() + h * get_tile_size(cb_stat));
+        landed.up(noc, rx, ry, 1);  // same source, destination and VC as the write: it lands after the tile
+        noc.async_write_barrier();
+        noc.async_atomic_barrier();
+        stat.pop_front(1);
+    }
+    if (is_reducer) {
+        {
+            DeviceZoneScopedN("sr_waitsp");
+            Semaphore<> landed(sem_sp);
+            hr_wait(landed, part_tiles);
+            sp.push_back(part_tiles);
+        }
+        DataflowBuffer r(cb_r);
+        DataflowBuffer land(cb_r_land);
+        constexpr uint32_t r_bytes = get_named_compile_time_arg_val("r_page");  // page = tile + HR_FLAG_TAIL
+        {
+            DeviceZoneScopedN("sw_waitr");
+            r.wait_front(1);
+        }
+        DeviceZoneScopedN("sw_rmc");
+        const uint32_t src = r.get_read_ptr();
+        *hr_flag_word(src, r_bytes) = 1;
+        hr_mcast(
+            noc,
+            src,
+            land,
+            r_bytes,
+            b * r_bytes,
+            get_arg_val<uint32_t>(7),
+            get_arg_val<uint32_t>(8),
+            get_arg_val<uint32_t>(9),
+            get_arg_val<uint32_t>(10));
+        noc.async_write_barrier();
+        r.pop_front(1);
+    }
+}
