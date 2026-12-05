@@ -32,6 +32,18 @@
 // RUN: not %{diagnose} %t/array-source-size.cpp 2>&1 | FileCheck %s --check-prefix=ARRAY_SOURCE
 // RUN: not %{diagnose} %t/anchor-array-span.cpp 2>&1 | FileCheck %s --check-prefix=ANCHOR_ARRAY
 // RUN: not %{diagnose} %t/anchor-group-without-raw.cpp 2>&1 | FileCheck %s --check-prefix=ANCHOR_GROUP
+// RUN: not %{diagnose} %t/bank-write-thread.cpp 2>&1 | FileCheck %s --check-prefix=WRITE_THREAD
+// RUN: not %{diagnose} %t/bank-write-wide.cpp 2>&1 | FileCheck %s --check-prefix=WRITE_WIDE
+// RUN: not %{diagnose} %t/bank-write-section.cpp 2>&1 | FileCheck %s --check-prefix=SECTION
+// RUN: not %{diagnose} %t/bank-read-thread.cpp 2>&1 | FileCheck %s --check-prefix=BANK_READ_THREAD
+// RUN: not %{diagnose} %t/bank-read-section.cpp 2>&1 | FileCheck %s --check-prefix=SECTION
+// RUN: not %{diagnose} %t/bank-construct.cpp 2>&1 | FileCheck %s --check-prefix=BANK_CONSTRUCT
+// RUN: not %{diagnose} %t/indexed-one.cpp 2>&1 | FileCheck %s --check-prefix=INDEXED_ONE
+// RUN: not %{diagnose} %t/indexed-thread.cpp 2>&1 | FileCheck %s --check-prefix=WRITE_THREAD
+// RUN: not %{diagnose} %t/indexed-section.cpp 2>&1 | FileCheck %s --check-prefix=SECTION
+// RUN: not %{diagnose} %t/indexed-shape.cpp 2>&1 | FileCheck %s --check-prefix=INDEXED_SHAPE
+// RUN: not %{diagnose} %t/indexed-uneven.cpp 2>&1 | FileCheck %s --check-prefix=INDEXED_SPACING
+// RUN: not %{diagnose} %t/indexed-decreasing.cpp 2>&1 | FileCheck %s --check-prefix=INDEXED_SPACING
 
 // State: 40 + 184 reaches word 224; 40 + 0xffffffd8 would wrap to zero.
 // Thread: 5 + 63 reaches word 68; 5 + 0xfffffffb would wrap to zero.
@@ -56,6 +68,11 @@
 // ARRAY_SOURCE: error: static assertion failed: CFG word count exceeds source array
 // ANCHOR_ARRAY: error: static assertion failed: CFG array write extends past its anchor field
 // ANCHOR_GROUP: error: static assertion failed: whole-word CFG access requires a Field or a field group with a Raw anchor
+// BANK_READ_THREAD: error: static assertion failed: the state bank holds state CFG only; read thread CFG with read<Access::MMIO>
+// BANK_CONSTRUCT: error: {{.*}}StateBank{{.*}} is private within this context
+// INDEXED_ONE: error: static assertion failed: write_indexed selects between at least two fields; use write for one
+// INDEXED_SHAPE: error: static assertion failed: write_indexed fields must have the same width and bit position
+// INDEXED_SPACING: error: static assertion failed: write_indexed fields must be evenly spaced, increasing words; branch between write calls otherwise
 // clang-format on
 
 //--- fields.h
@@ -292,4 +309,114 @@ void probe(const std::array<std::uint32_t, 5>& values)
 void probe(const std::array<std::uint32_t, 1>& values)
 {
     cfg::write<cfg::Access::MMIO, group_without_raw, cfg::Sec::S0, 1>(values);
+}
+
+//--- bank-write-thread.cpp
+#include "fields.h"
+
+void probe(std::uint32_t value)
+{
+    cfg::state_bank().write<cfg::SrcASet::Base, cfg::Sec::S0>(value);
+}
+
+//--- bank-write-wide.cpp
+#include "fields.h"
+
+void probe(std::uint32_t value)
+{
+    cfg::state_bank().write<state_two_words, cfg::Sec::S0>(value);
+}
+
+//--- bank-write-section.cpp
+#include "fields.h"
+
+void probe(std::uint32_t value)
+{
+    cfg::state_bank().write<state_first, cfg::Sec::S1>(value);
+}
+
+//--- bank-read-thread.cpp
+#include "fields.h"
+
+std::uint32_t probe()
+{
+    return cfg::state_bank().read<cfg::SrcASet::Base, cfg::Sec::S0>();
+}
+
+//--- bank-read-section.cpp
+#include "fields.h"
+
+std::uint32_t probe()
+{
+    return cfg::state_bank().read<state_first, cfg::Sec::S1>();
+}
+
+//--- bank-construct.cpp
+#include "fields.h"
+
+// Only state_bank() builds a bank, so a bank always comes from ckernel::cfg_state_id.
+void probe(volatile std::uint32_t tt_reg_ptr* words)
+{
+    const cfg::StateBank bank {words};
+}
+
+//--- indexed-fields.h
+#pragma once
+
+#include "fields.h"
+
+inline constexpr cfg::Field word_100 {cfg::RegisterScope::State, 32, 100, 0, 0, 32, 1, 0};
+inline constexpr cfg::Field word_101 {cfg::RegisterScope::State, 32, 101, 0, 0, 32, 1, 0};
+inline constexpr cfg::Field word_102 {cfg::RegisterScope::State, 32, 102, 0, 0, 32, 1, 0};
+inline constexpr cfg::Field word_104 {cfg::RegisterScope::State, 32, 104, 0, 0, 32, 1, 0};
+inline constexpr cfg::Field word_101_low {cfg::RegisterScope::State, 32, 101, 0, 0, 16, 1, 0};
+
+//--- indexed-one.cpp
+#include "indexed-fields.h"
+
+void probe(std::uint32_t index, std::uint32_t value)
+{
+    cfg::state_bank().write_indexed<cfg::Sec::S0, word_100>(index, value);
+}
+
+//--- indexed-thread.cpp
+#include "indexed-fields.h"
+
+void probe(std::uint32_t index, std::uint32_t value)
+{
+    cfg::state_bank().write_indexed<cfg::Sec::S0, cfg::SrcASet::Base, cfg::SrcASet::Base>(index, value);
+}
+
+//--- indexed-section.cpp
+#include "indexed-fields.h"
+
+void probe(std::uint32_t index, std::uint32_t value)
+{
+    cfg::state_bank().write_indexed<cfg::Sec::S1, word_100, word_101>(index, value);
+}
+
+//--- indexed-shape.cpp
+#include "indexed-fields.h"
+
+// Same spacing, but the second field is only the low half of its word.
+void probe(std::uint32_t index, std::uint32_t value)
+{
+    cfg::state_bank().write_indexed<cfg::Sec::S0, word_100, word_101_low>(index, value);
+}
+
+//--- indexed-uneven.cpp
+#include "indexed-fields.h"
+
+// Words 100, 101, 104: no single stride reaches all three.
+void probe(std::uint32_t index, std::uint32_t value)
+{
+    cfg::state_bank().write_indexed<cfg::Sec::S0, word_100, word_101, word_104>(index, value);
+}
+
+//--- indexed-decreasing.cpp
+#include "indexed-fields.h"
+
+void probe(std::uint32_t index, std::uint32_t value)
+{
+    cfg::state_bank().write_indexed<cfg::Sec::S0, word_102, word_100>(index, value);
 }
