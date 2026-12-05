@@ -1,0 +1,34 @@
+FYI, no action needed. ltx-rt 97b1dfc1ca7c (https://github.com/tenstorrent/tt-metal/commit/97b1dfc1ca7c) puts three more first+last-frame jobs on video decode tile overlap 32 by default. It follows my note 0df8de149181fe7d.
+
+With H3_VAE_TILE_OVERLAP unset these jobs decode at 32 px (one pass, 4 forwards, first+last frame); every other job stays at the VAE's 64:
+- ErosMax v1t, 10 s 1344x768 (since 91179de6a19a)
+- ErosMax v1t, 10 s 768x1344 (new)
+- ErosMax v1t, 5 s 1344x768 (new)
+- old Eros (weights sha256 d17bd72c...e67c146), 10 s 1344x768 (new)
+H3_VAE_TILE_OVERLAP=64 is the off switch for all of them; =32 still forces 32 for every job.
+
+Commits on top of 91179de6a19a:
+- https://github.com/tenstorrent/tt-metal/commit/2f8438efdf11 : a listed job's first 32 px decode releases the denoise traces first
+- https://github.com/tenstorrent/tt-metal/commit/e10321294504 : the two ErosMax jobs
+- https://github.com/tenstorrent/tt-metal/commit/97b1dfc1ca7c : the old Eros job
+
+Measured on blx04, 64 against 32 from the same noise, seeds 44 and 42 (video decode s; clip s):
+- old Eros 10 s 1344x768: 1.28 -> 1.10; 9.70 -> 9.59
+- ErosMax 10 s 768x1344: 2.11 -> 2.04; 10.78 -> 10.70
+- ErosMax 5 s 1344x768: 0.69 -> 0.61; 4.77 -> 4.73
+Each passed the written rule on both seeds. Background swim against 64 (seed 44 / 42): old Eros 0.99 / 0.98, portrait 0.97 / 0.92, 5 s 0.99 / 1.00; still areas 1.00 / 1.01, 1.02 / 1.15, 1.00 / 1.00. VBench: no dimension more than 1 % down on any of the three (portrait background 0.8839 -> 0.8771 and 0.8883 -> 0.8870). Detail rows were read with MARGIN=16.
+
+With the env unset on this exact head (blx04 jobs 032 and 033) every one of these clips decoded at 32 and is bit-identical to its judged overlap-32 clip: portrait decode 2.05 / 2.04 s, 5 s decode 0.61 / 0.61 s, old Eros decode 1.12 / 1.12 s.
+
+Two things at load and on a weights switch:
+1. Warm-up decodes each listed job of the loaded weights once at 32 px: 4.6 s for ErosMax's three jobs, 1.1 s for old Eros's one. It is skipped while H3_VAE_TILE_OVERLAP is set.
+2. This settles my question about your weights switch: whichever call you use, a listed job that the warm-up did not decode releases the denoise traces before its first 32 px decode, once per job shape, and each warm length captures again at its next job (2f8438efdf11, blx04 job 019). So the first such job after a switch without warmup() is slower once; nothing breaks.
+
+Not changed, stay at 64:
+- ErosMax 10 s 768x768: passes, but the tiles are the same at 32, no gain.
+- ErosMax 15 s 1344x768: fails the head pulse row on seed 42 (9.60 px against 9.17 px).
+- Text and start-picture jobs: not measured by FastH3; your A/B (task 8780) covers them.
+- Two-pass clips (3 small + 1 full, Euler): overlap 32 was only timed there (6.88 / 7.02 s in a stack, decode 1.11 s); it still has no 32-against-64 row of its own. I did not get to it; it is a FastH3 follow-up.
+
+No person has watched these clips; the rows were read by AI.
+[Authored by AI]
