@@ -142,6 +142,10 @@ protected:
     // processor does not support it. Appended to a kernel's recipe cflags only when that
     // kernel opted in (JitBuildSettings::get_rvv_enabled), so default builds are unchanged.
     std::string rvv_cflags_;
+    // Defines and compile flags of a compile in LLK debug mode (LLK asserts on). Appended to the recipe of
+    // firmware and of each kernel that is compiled in LLK debug mode (JitBuildSettings::get_llk_debug_enabled).
+    std::string llk_debug_defines_;
+    std::string llk_debug_cflags_;
 
     // Default compiler optimization setting
     // Used when JitBuildSettings is not provided

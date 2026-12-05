@@ -521,15 +521,6 @@ void JitBuildEnv::init(
         this->defines_ += "-DLIGHTWEIGHT_KERNEL_ASSERTS ";
     }
 
-    if (rtoptions.get_llk_asserts()) {
-        this->defines_ += "-DENABLE_LLK_ASSERT ";
-    }
-
-    if (!rtoptions.get_watcher_enabled() && !rtoptions.get_lightweight_kernel_asserts() &&
-        rtoptions.get_llk_asserts()) {
-        this->defines_ += "-DENABLE_LLK_ASSERT_ONLY ";
-    }
-
     const auto& san = rtoptions.get_sanitizer_settings();
 
     // sanitizer and checkpoint can't both be enabled because they overlap.
@@ -640,6 +631,11 @@ JitBuildState::JitBuildState(const JitBuildEnv& env, const JitBuiltStateConfig& 
                         build_config.processor_class == HalProcessorClassType::COMPUTE;
     // Per-kernel opt-in flags (applied in export_target_recipe); empty when unsupported.
     this->rvv_cflags_ = jit_build_query.rvv_compile_flags(params);
+    this->llk_debug_defines_ = "-DENABLE_LLK_ASSERT ";
+    if (!env_.get_rtoptions().get_watcher_enabled() && !env_.get_rtoptions().get_lightweight_kernel_asserts()) {
+        this->llk_debug_defines_ += "-DENABLE_LLK_ASSERT_ONLY ";
+    }
+    this->llk_debug_cflags_ = jit_build_query.llk_debug_compile_flags(params);
     // Includes
     {
         auto it = std::back_inserter(this->includes_);
@@ -752,6 +748,8 @@ JitBuildState::JitBuildState(const JitBuildEnv& env, const JitBuiltStateConfig& 
         // Not part of default recipes, but a change to the HAL's RVV flag string must still
         // invalidate cached opted-in kernels.
         hasher.update(rvv_cflags_);
+        hasher.update(llk_debug_defines_);
+        hasher.update(llk_debug_cflags_);
         build_state_hash_ = hasher.digest();
     }
 }
@@ -1231,6 +1229,13 @@ tt::jit_build::TargetRecipe JitBuildState::export_target_recipe(const JitBuildSe
     if (settings != nullptr && this->is_compute_ && settings->get_sfpu_replay_optimization_disabled()) {
         target.cflags += " -mno-tt-tensix-optimize-replay ";
     }
+    // Firmware, and a kernel without its own LLK debug mode, follow the LLK asserts runtime option.
+    const std::optional<bool> kernel_llk_debug =
+        settings != nullptr ? settings->get_llk_debug_enabled() : std::optional<bool>{};
+    const bool llk_debug = kernel_llk_debug.value_or(env_.get_rtoptions().get_llk_asserts());
+    if (llk_debug) {
+        target.cflags += this->llk_debug_cflags_;
+    }
     target.lflags = lflags_;
     target.linker_script = linker_script_;
     target.extra_link_objs = extra_link_objs_;
@@ -1255,6 +1260,9 @@ tt::jit_build::TargetRecipe JitBuildState::export_target_recipe(const JitBuildSe
 
     // Build defines: start with build-state base, then enrich with kernel-specific defines.
     std::vector<std::string> defines = tt::jit_build::utils::tokenize_flags(defines_);
+    if (llk_debug) {
+        std::ranges::move(tt::jit_build::utils::tokenize_flags(llk_debug_defines_), std::back_inserter(defines));
+    }
     if (settings && process_defines_at_compile_) {
         settings->process_defines([&defines](const std::string& define, const std::string& value) {
             defines.push_back(fmt::format("-D{}={}", define, value));
