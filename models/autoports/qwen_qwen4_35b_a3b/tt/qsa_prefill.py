@@ -126,6 +126,9 @@ class QsaPrefill:
         #   QSA_PF_FASTMASK=1 (opt-in until device-validated) the split's mask from bits with the bf8 fast paths
         #                     (qsa_pf_selt2.cpp mode 2)
         self.fastmask = os.environ.get("QSA_PF_FASTMASK", "0") == "1"
+        #   QSA_PF_KSLICE=1   (opt-in, timing: warm does not cover every pos0 yet) SDPA's K / V / mask columns cut to
+        #                     the chunk's last key rounded up to a context bucket (keys past it are all masked)
+        self.kslice = os.environ.get("QSA_PF_KSLICE", "0") == "1"
         # timing bounds only (wrong outputs): {"selt_phase": bit 0 no selection, bit 1 no mask tiles; "sdpa": "causal"
         # (is_causal, no mask) | "nomask_full" (no mask, not causal)}
         self.bound = bound or {}
@@ -742,7 +745,16 @@ class QsaPrefill:
                     split
                 )  # split: row i's debug words / scores on chip (i // 32) % ndev
             self._mark("select + mask")
-            nq, nk = n // qc, Tp // kc_
+            Kc, Vc, Tk = K, V, Tp
+            if self.kslice:
+                Tk = min(Tp, ctx_bucket(pos0 + c0 + n, 0))
+                if Tk < Tp and Tk % kc_ == 0:
+                    Kc = ttnn.slice(K, (0, 0, 0, 0), (1, 1, Tk, 256))
+                    Vc = ttnn.slice(V, (0, 0, 0, 0), (1, 1, Tk, 256))
+                    mask = ttnn.slice(mask, (0, 0, 0, 0), (1, 1, n, Tk))
+                else:
+                    Tk = Tp
+            nq, nk = n // qc, Tk // kc_
             bm = torch.zeros(1, 1, nq, nk, dtype=torch.int32)
             for i in range(nq):
                 pm = pos0 + c0 + min((i + 1) * qc, S - c0 if S > c0 else 1) - 1
@@ -752,11 +764,11 @@ class QsaPrefill:
             qq = ttnn.slice(q16, (0, 0, c0, 0), (1, 4, c0 + n, 256))
             if self.bound.get("sdpa") in ("causal", "nomask_full"):  # timing bounds only
                 o = ttnn.transformer.scaled_dot_product_attention(
-                    qq, K, V, is_causal=self.bound["sdpa"] == "causal", scale=R.SCALE, program_config=pc,
+                    qq, Kc, Vc, is_causal=self.bound["sdpa"] == "causal", scale=R.SCALE, program_config=pc,
                     compute_kernel_config=self.ck_sdpa)  # fmt: skip
             else:
                 o = ttnn.transformer.scaled_dot_product_attention(
-                    qq, K, V, is_causal=False, attn_mask=mask, scale=R.SCALE, program_config=pc,
+                    qq, Kc, Vc, is_causal=False, attn_mask=mask, scale=R.SCALE, program_config=pc,
                     compute_kernel_config=self.ck_sdpa,
                     attn_mask_block_map=self._rep(bm, ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT))  # fmt: skip
             self._mark("sdpa")

@@ -666,6 +666,13 @@ def run_time(ttnn, mesh, args):
                     ("all kernels, split, fine, fast mask (QSA_PF_FASTMASK)", dict(split=True, fixed_mm=True, fine=True,
                                                                                fastmask=True))]  # fmt: skip
         variants += [(f"all kernels, SDPA chunks {qk}", dict(sdpa_chunks=qk)) for qk in args.sdpa_chunks]
+        variants += [(f"all kernels, SDPA query rows per call {c}", dict(q_chunk=c)) for c in args.sdpa_rows]
+        if args.sdpa_sweep:  # SDPA knobs on the stock op: K / V / mask cut to the chunk's causal extent
+            variants += [("all kernels, SDPA K/V cut to the chunk's keys (QSA_PF_KSLICE)", dict(kslice=True))]
+            variants += [(f"all kernels, SDPA K/V cut, query rows per call {c}", dict(kslice=True, q_chunk=c))
+                         for c in args.sdpa_rows]  # fmt: skip
+            variants += [(f"all kernels, SDPA K/V cut, chunks {qk}", dict(kslice=True, sdpa_chunks=qk))
+                         for qk in args.sdpa_chunks]  # fmt: skip
         if args.bounds:  # timing bounds (outputs wrong): which part of select + mask / SDPA costs what
             variants += [("BOUND selt: no selection (mask tiles only)", dict(bound={"selt_phase": 1})),
                          ("BOUND selt: selection only (no mask tiles)", dict(bound={"selt_phase": 2})),
@@ -677,7 +684,9 @@ def run_time(ttnn, mesh, args):
                          ("all kernels, weights gathered from the decode bf8 Matvecs", dict(decode_w=True))]  # fmt: skip
         if S > 8192:  # the row-major-mask path takes > 1 s there; bf16 tile mask measured (201-203 ms at 32K)
             variants = [v for v in variants if "RM mask" not in v[0] and "bf16 tile mask" not in v[0]]
-        if args.bounds_only:
+        if args.sdpa_sweep:
+            variants = [v for v in variants if "SDPA" in v[0] or v[0].startswith("all kernels (")]
+        elif args.bounds_only:
             variants = [v for v in variants if v[0].startswith("BOUND") or v[0].startswith("all kernels (")
                         or "split" in v[0] or "fixed matmul" in v[0] or "fine" in v[0]]  # fmt: skip
         for name, kw in variants:
@@ -686,6 +695,7 @@ def run_time(ttnn, mesh, args):
                 nosplit, split = kw.pop("nosplit", False), kw.pop("split", False)
                 fixed_mm, fine = kw.pop("fixed_mm", False), kw.pop("fine", False)
                 fastmask = kw.pop("fastmask", False)
+                kslice = kw.pop("kslice", False)
                 if kw.pop("decode_w", False):
                     # built only for this variant: the decode builders hold L1 buffers (parked during prefill in the
                     # generator) that clash with the 32K selection CB; the gather cost does not depend on S
@@ -699,6 +709,7 @@ def run_time(ttnn, mesh, args):
                 qp.fixed_mm = qp.fixed_mm or fixed_mm
                 qp.fine = qp.fine or fine
                 qp.fastmask = qp.fastmask or fastmask
+                qp.kslice = qp.kslice or kslice
                 qp(3, xd, slot=0, pos0=0, S=S)  # compile / L1 fit check
             except Exception as e:  # noqa: BLE001  (a variant that does not fit is reported, the others still run)
                 print(f"S={S} [{name}]: FAILED to run: {str(e).splitlines()[0][:200]}")
@@ -734,6 +745,10 @@ def main():
                     help="extra timing variants: SDPA q,k chunk sizes (e.g. 256,128)")  # fmt: skip
     ap.add_argument("--decode-w", action="store_true", help="golden: weights from decode Matvecs (dense_src)")
     ap.add_argument("--bounds", action="store_true", help="--time: add the timing-bound variants")
+    ap.add_argument("--sdpa-rows", type=int, nargs="*", default=[],
+                    help="extra timing variants: query rows per SDPA call (QsaPrefill q_chunk)")  # fmt: skip
+    ap.add_argument("--sdpa-sweep", action="store_true",
+                    help="--time: only the baseline and the SDPA variants (+ K/V cut variants)")  # fmt: skip
     ap.add_argument("--bounds-only", action="store_true", help="--time: only the baseline and the bound variants")
     ap.add_argument("--buckets", action="store_true", help="no program compiles after QsaPrefill.warm")
     ap.add_argument("--padded", action="store_true", help="golden: bucketed lengths (N=1000 in 1024, 3000 in 4096)")
