@@ -303,7 +303,17 @@ At 4096: experts path 0.255, GR + inject 0.177, QSA 0.129, GDN 0.080, CCL 0.067,
   (64,512), (512,512) do not fit (the op's static CBs need 1.7-4.2 MB of 1.57 MB L1 with d = 256 and a provided mask);
   query rows per call 4096: 79.1, 2048: 73.9; opt-in QSA_PF_KSLICE (K / V / mask cut to the chunk's last key): 57.4
   (layer 143.8 -> 136.3 ms; not default: the cut width depends on pos0, warm does not cover it).
-- Plan (c), chosen by bound (est 8-12 h): a fused causal flash kernel, the selection bits (the split's gathered bit
+- SDPA compute limit (qsa_pf_sdpa2 / qsa_pf_sdacc, 32K, K/V cut, SDPA ms 57.4): LoFi 51.9, bf16 DEST 36.4, exp approx
+  36.7, both 36.4; bf16 DEST without the cut 45.2. With fp32 DEST the op runs its legacy compute-bound kernel; the
+  softmax / DEST path is the limit, not the FLOPs. Accuracy vs fp32 (random 32K in 8K chunks vs the oracle: rel err;
+  golden 4K layer 3: attn_out / y pcc): default 1.41e-2, 0.999982 / 0.999972; bf16 DEST 2.49e-2 (1.77x), 0.999819 /
+  0.999756 (3.2x); exp approx 2.18e-2 (1.55x), 0.999959 / 0.999943 (1.5x). Opt-in switches QSA_PF_SDPA_FP32ACC=0 /
+  QSA_PF_SDPA_EXPAPPROX=1; exp approx (within 2x of the stock error) sent to the a1 whole-model rescore, default only
+  if a1 holds. Open: the random 32K case fails the strict kc check on one value near 0 (kc[6152, 13] 4.768e-7 vs
+  4.694e-7, 7e-9 abs, all chips and settings alike): RoPE cancellation in the ttnn kc path whose 1/rms is not
+  exported (the k path's two-step check is not yet done for kc); the 8K suite passes.
+- Plan (c) HELD (REPORT not done): the custom kernel would meet the same softmax / DEST limit at fp32 accumulation.
+  As designed, chosen by bound (est 8-12 h): a fused causal flash kernel, the selection bits (the split's gathered bit
   rows, 1 KB / row) applied in-kernel instead of mask tiles, one K/V read serving the chip's 4 q heads, L1 sized for
   d = 256 without a mask CB. Expected SDPA + mask 57-66 + 16 ms -> ~15-20 ms per layer at 32K (7 ms FPU ideal at
   35-45 % of peak: an assumption). (b2) on top of it: skip unselected 4-token groups of each 128-query block's union
