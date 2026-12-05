@@ -323,6 +323,7 @@ steps = {
     "not_collected": [not_collected],
     "some_not_collected": [not_collected, ("nd:ff1", "PASS")],
     "not_collected_and_fail": [not_collected, ("nd:ff1", "FAIL", "PCC mismatch on 3 chips")],
+    "killed": [not_collected, ("maxutil:all-devices", "RUN")],
     "empty": [],
 }[mode]
 doc = {"steps": [{"key": s[0], "status": s[1], "reason": s[2] if len(s) > 2 else "r"} for s in steps]}
@@ -409,6 +410,13 @@ class TestDidtRunnerGrading(unittest.TestCase):
         check, _, _ = self.run_fake("some_not_collected")
         self.assert_setup_error(check)
         self.assertEqual((check.data["testcases"]["passed"], len(check.data["testcases"]["not_run"])), (1, 1))
+
+    def test_a_step_the_runner_never_finished_is_a_fail(self):
+        # A runner killed mid-step leaves that step in state RUN (tests/didt/runner/checks.py): it ran and never ended.
+        check, _, _ = self.run_fake("killed")
+        self.assertEqual(check.status, FAIL, check.details)
+        self.assertNotIn(SETUP_ERROR, check.data)
+        self.assertEqual(check.data["testcases"]["failures"], ["maxutil:all-devices: RUN r"])
 
     def test_a_numeric_mismatch_stays_an_f19_fail(self):
         for mode, key in (("numeric", "nd:minimal"), ("not_collected_and_fail", "nd:ff1")):

@@ -409,7 +409,7 @@ def didt_runner_counts(status_json: Path) -> tuple[int, int, list[str], list[str
             passed += 1
         elif status == "FAIL" and str(step.get("reason", "")).startswith(RUNNER_NOT_COLLECTED):
             not_run.append(line)
-        elif status in ("FAIL", "HANG", "PENDING", "RUNNING"):
+        elif status in ("FAIL", "HANG", "PENDING", "RUN"):
             failed += 1
             failures.append(line)
     return passed, failed, failures, not_run
