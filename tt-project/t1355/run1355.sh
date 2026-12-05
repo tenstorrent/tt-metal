@@ -11,6 +11,9 @@
 #              MINIMAX_H3_SDPA_MM_FIDELITY=lofi; the decode overlap at its default.
 #   label sol  the same fidelity switches with H3_SOL_ATTN=1 H3_SOL_TAU=1.13 H3_SOL_DENSE_STEPS=3 (serving's Sol
 #              values for the Mystic modes) and H3_VAE_TILE_OVERLAP=32: the Sol and decode-overlap cuts.
+#   label land the load of label srv on the landing head 23ef9097eb55 (ltx-rt 91179de6a19a + the one commit that
+#              lands; the trace commit a7c3172462d0 is left out, so the upscaler runs eager and .old is a no-op):
+#              the e2e run of the exact head before its push. Its records go to out/land.
 # One more at load under both labels, which serving sets for its two-pass modes: MINIMAX_H3_LOWRES_UPSCALER, so the
 # two-pass request can run; the one-pass clips never call it. Per request the driver sets MINIMAX_H3_SAMPLER,
 # MINIMAX_H3_PROMPT_REUSE=0, the two-pass keys of arm 2p and the Sol request key of arms d, s1, s2, s3.
@@ -20,6 +23,7 @@
 set -o pipefail
 LABEL=${1:?label}; BUDGET=${2:-570}; PLAN=${3:?plan}; OPT=${4:-}; [ "$OPT" != - ] || OPT=
 SHA=dca74c60578d05e2e5eee7617ee09a5b50bc3260
+[ "$LABEL" != land ] || SHA=23ef9097eb554ea7e2930d8ae8275c3fe81a0f41
 START=$(date +%s)
 P=/home/smarton/fasth3/tt-metal/tt-project; R=/home/smarton/fasth3/data/t1355; D=$P/t1355; RO=$R
 B=$P/worktrees/t1140-land; BUILD=$(cat $P/t1140/COMMIT.build); JIT=$RO/jit
@@ -48,7 +52,7 @@ unset H3_VAE_TILE_OVERLAP H3_SOL_ATTN H3_SOL_PRESET H3_SOL_TAU H3_SOL_DENSE_STEP
 export MINIMAX_H3_MODEL_PATH=/home/smarton/models/minimax-h3 MINIMAX_H3_DYNAMIC_LENGTH=0 LTX_TRACED=1 \
   MINIMAX_H3_WARMUP_SKIP_DECODE_WARM=1 TT_DIT_CACHE_DIR=$R/dit_cache
 case $LABEL in
-srv | sol) STEM=v1t ;;
+srv | sol | land) STEM=v1t ;;
 *) echo "T1355_INPUT unknown label $LABEL"; exit 2 ;;
 esac
 export H3_TRANSFORMER_LAYOUT=comfy_pruned H3_TRANSFORMER_FILE=/home/sulphur/models/v1/$STEM.safetensors

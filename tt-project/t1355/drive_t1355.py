@@ -61,7 +61,7 @@ OPT = [t for t in os.environ.get("T1355_OPT", "").split(",") if t]
 LOAD_KEYS = tuple(os.environ.get("T1355_LOAD_KEYS", "").split())
 REF = LABEL.endswith("ref")
 MODEL = LABEL[:-3] if REF else LABEL
-MODEL = {"srv": "v1t", "sol": "v1t"}.get(MODEL, MODEL)  # the follow-up cells render the v1t file under their own label
+MODEL = {"srv": "v1t", "sol": "v1t", "land": "v1t"}.get(MODEL, MODEL)  # the follow-up cells render the v1t file under their own label
 FILES = {"v1t": "EROS_MAX_V1_TURBO", "v1tm025": "EROS_MAX_V1_TURBO_MYSTIC_025"}
 # serving's per-request H3_SOL_DENSE_JOB=1 cells (h3.py 875cd5289): (kind, forwards) -> over this many seconds (None: any)
 SERVED_DENSE = {
@@ -185,7 +185,7 @@ def test_t1355(mesh_device):
         assert k not in os.environ, f"{k} is a per-request switch here: unset it at load"
     for k in LOAD_KEYS:
         assert k in os.environ, f"load switch {k} is not set"
-    assert LABEL in ("srv", "sol"), LABEL
+    assert LABEL in ("srv", "sol", "land"), LABEL  # land: the load of srv on the landing head 23ef9097eb55
     assert os.environ.get("H3_SOL_ATTN") == ("1" if LABEL == "sol" else "0"), "srv: serving's H3_SOL_ATTN=0; sol: H3_SOL_ATTN=1"
     assert ("H3_VAE_TILE_OVERLAP" in os.environ) == (LABEL == "sol"), "the decode overlap is set under label sol only"
     assert Path(os.environ["MINIMAX_H3_LOWRES_UPSCALER"]).exists(), "no upscaler file"

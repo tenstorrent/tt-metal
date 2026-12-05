@@ -22,7 +22,8 @@ if [ -n "$other" ] && [ "$other" != $$ ] && tr '\0' ' ' < /proc/$other/cmdline 2
 fi
 echo $$ > $PIDF
 CAP=4  # the task's cap over every chain's .ran file: one timing job planned, one landing-head run if a head differs
-SHA=$(cat $R/tree-dca74c60578d/COMMIT); RUN=run1355.sh; TREE="task head"
+T=dca74c60578d; TREE="task head"; [ "$LABEL" != land ] || { T=23ef9097eb55; TREE="landing head"; }
+SHA=$(cat $R/tree-$T/COMMIT); RUN=run1355.sh
 export FH_URGENT_TASK=t1355
 source $P/harness/templates/chain/chainlib.sh
 M=$D/$N.done; rm -f "$M"
