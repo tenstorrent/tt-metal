@@ -88,8 +88,9 @@ class MoeTopkFeed(TopkFeed):
     """the MoE top-k buffer (u32 [544], module docstring) from the router leader's L1 (buf / in_key) or a DRAM tensor
     (src, tests) to the readers' "topk" landing"""
 
-    def __init__(self, name, core, *, src=None, buf=None, in_key=None, in_target=None):
-        Bcast.__init__(self, name, core, pages=1, page_bytes=4 * TB_WORDS, src=src, buf=buf, in_key=in_key,
+    def __init__(self, name, core, *, src=None, buf=None, in_key=None, in_target=None, words: int = TB_WORDS):
+        # words: the first `words` words of the buffer only (the ids-first feed: the ids, 8 per row)
+        Bcast.__init__(self, name, core, pages=1, page_bytes=4 * words, src=src, buf=buf, in_key=in_key,
                        in_target=in_target)  # fmt: skip
 
     def declare(self, b, st):
@@ -134,13 +135,31 @@ class RouterSelect(Stage):
 
     headers = ("stages/moe_math.hpp", "stages/moe_route.hpp")
 
-    def __init__(self, name, mv: Matvec, cores, lbuf, tbuf, workers, parts: int | None = None):
+    KEYW = 768  # ids first: the 8 keys of row r at TBUF word KEYW + 8 r (phase 1 -> phase 2 of the same worker)
+
+    def __init__(self, name, mv: Matvec, cores, lbuf, tbuf, workers, parts: int | None = None, phase: int = 0,
+                 first: "RouterSelect | None" = None):  # fmt: skip
+        """phase 0: moe_route (top-8 + weights + sg in one call); ids first (QMK_MOE_IDS_FIRST): phase 1 (moe_route_ids:
+        the ids, IDS_SEM on the leader, target B) then, after the ids' top-k feed, phase 2 (moe_route_wts, first = the
+        phase-1 stage: the same workers / parts / semaphores; DONE_SEM as phase 0)"""
         self.name, self.mv, self.cores = name, mv, [tuple(c) for c in cores]
         self.lbuf, self.tbuf, self.workers = lbuf, tbuf, workers
         self.leader = self.cores[0]
         self.parts_req = parts
+        self.phase, self.first = phase, first
+        if (phase == 2) != (first is not None):
+            raise ValueError(f"{name}: phase 2 needs the phase-1 stage (first), only it")
 
     def setup(self, b: MkBuilder):
+        if self.phase == 2:  # the phase-1 stage's roles / split / semaphores; its own done signal
+            f = self.first
+            self.roles, self.P, self.lg_sem, self.part_sem = f.roles, f.P, f.lg_sem, f.part_sem
+            self.ids_sem = f.ids_sem
+            self.done_key = ("rt_done", self.name)
+            self.done_sem = b.sem(self.done_key, [self.leader])
+            n = len(self.workers) if self.P == 1 else b.batch * (2 if self.P > 1 else 1)
+            self.done_target = b.sem_add(self.done_key, self.leader, n)
+            return
         self.roles = {}
         for c in self.cores:
             role = f"prod_{c[0]}_{c[1]}"  # the Bcast producer naming: the top-k feed runs on the leader's role
@@ -158,11 +177,17 @@ class RouterSelect(Stage):
             raise ValueError(f"{self.name}: rows {sorted(set(range(B)) - rows)} have no router worker ({W} workers)")
         self.lg_sem = b.sem(self.mv.out.sem_key, self.cores)
         self.part_sem = {r: b.sem(("rt_part", self.name, r), self.cores) for r in ("nc", "br")}
-        self.done_key = ("rt_done", self.name)
-        self.done_sem = b.sem(self.done_key, [self.leader])
-        # signals to the leader: one per worker (P = 1), else per row the owner and the last part (sg)
-        n = len(self.workers) if self.P == 1 else B * (2 if self.P > 1 else 1)
-        self.done_target = b.sem_add(self.done_key, self.leader, n)
+        self.done_sem = self.ids_sem = 0
+        if self.phase == 0:
+            self.done_key = ("rt_done", self.name)
+            self.done_sem = b.sem(self.done_key, [self.leader])
+            # signals to the leader: one per worker (P = 1), else per row the owner and the last part (sg)
+            n = len(self.workers) if self.P == 1 else B * (2 if self.P > 1 else 1)
+            self.done_target = b.sem_add(self.done_key, self.leader, n)
+        if self.phase == 1:  # one increment per row (its owner, after the row's ids reached the leader)
+            self.ids_key = ("rt_ids", self.name)
+            self.ids_sem = b.sem(self.ids_key, [self.leader])
+            self.ids_target = b.sem_add(self.ids_key, self.leader, B)
 
     def tensors(self):
         return [self.lbuf, self.tbuf]
@@ -181,11 +206,12 @@ class RouterSelect(Stage):
                 owner = self.workers[row * P]
             consts = dict(LG_SEM=self.lg_sem, LG_TARGET=self.mv.out.targets[core], TR=tr,
                           LTB=tile_bytes("fp32", tr), BATCH=b.batch, STEP=len(self.workers), P=P,
-                          OWN_SEM=self.part_sem[risc], DONE_SEM=self.done_sem,
-                          DBG=int(os.environ.get("QMK_MOE_DBG", "0")))  # fmt: skip
+                          OWN_SEM=self.part_sem[risc], DONE_SEM=self.done_sem, IDS_SEM=self.ids_sem,
+                          KEYW=self.KEYW, DBG=int(os.environ.get("QMK_MOE_DBG", "0")))  # fmt: skip
             rt = [self.lbuf.buffer_address(), self.tbuf.buffer_address(), row, *lead, part, *b.noc_xy(owner[0]),
                   self.part_sem[owner[1]]]  # fmt: skip
-            out.append(Call(self.roles[core], risc, "moe_route", consts, rt=lambda chip, c, rt=rt: rt))
+            fn = ("moe_route", "moe_route_ids", "moe_route_wts")[self.phase]
+            out.append(Call(self.roles[core], risc, fn, consts, rt=lambda chip, c, rt=rt: rt))
         return out
 
     def active(self, b):
@@ -264,7 +290,7 @@ class Moe:
 def add_moe(b: MkBuilder, mw: MoeWeights, xfeed: XFeed, ar_out: ArOut, *, name: str = "moe",
             router_cores=None, n_router: int | None = None, xp_wdtype: str = "bf8",
             router_wdtype: str = "bf16", router_fidelity: str = "hifi4", ids_stored=None, sched: str = "auto",
-            parts: int | None = None,
+            parts: int | None = None, ids_first: bool | None = None,
             **xp_kw) -> Moe:  # fmt: skip
     """router matvec -> selection -> top-k feed -> experts (+ shared) -> all-reduce into ar_out"""
     m = Moe()
@@ -279,9 +305,27 @@ def add_moe(b: MkBuilder, mw: MoeWeights, xfeed: XFeed, ar_out: ArOut, *, name: 
     lg = OutL1(cores, m.lbuf, f"{name}_lg")
     m.router = b.add(Matvec(f"{name}_router", mw.wr, xfeed, wdtype=router_wdtype, out_dtype="fp32", out=lg,
                             fidelity=router_fidelity))  # fmt: skip
-    m.select = b.add(RouterSelect(f"{name}_sel", m.router, cores, m.lbuf, m.tbuf, workers, parts=parts))
-    m.topk = b.add(MoeTopkFeed(f"{name}_topk", cores[0], buf=m.tbuf, in_key=m.select.done_key,
-                               in_target=m.select.done_target))  # fmt: skip
+    if ids_first is None:
+        ids_first = os.environ.get("QMK_MOE_IDS_FIRST", "0") == "1"
+    if ids_first:
+        # ids first: the experts start streaming on the ids (epoch E); the softmax weights (~3 us of integer math on
+        # the DM RISCs) follow at epoch E + 1, needed only after the first block's gate / up partials (TOPK_W)
+        m.select = b.add(RouterSelect(f"{name}_sel", m.router, cores, m.lbuf, m.tbuf, workers, parts=parts,
+                                      phase=1))  # fmt: skip
+        m.topk = b.add(MoeTopkFeed(f"{name}_topk", cores[0], buf=m.tbuf, in_key=m.select.ids_key,
+                                   in_target=lambda: m.select.ids_target, words=B * TOPK))  # fmt: skip
+        m.select_w = b.add(RouterSelect(f"{name}_selw", m.router, cores, m.lbuf, m.tbuf, workers, parts=parts,
+                                        phase=2, first=m.select))  # fmt: skip
+        m.topk_w = b.add(MoeTopkFeed(f"{name}_topkw", cores[0], buf=m.tbuf, in_key=m.select_w.done_key,
+                                     in_target=lambda: m.select_w.done_target))  # fmt: skip
+        if m.topk_w.epoch != m.topk.epoch + 1:
+            raise ValueError(
+                f"{name}: the weights' top-k epoch must follow the ids' ({m.topk.epoch}, {m.topk_w.epoch})"
+            )
+    else:
+        m.select = b.add(RouterSelect(f"{name}_sel", m.router, cores, m.lbuf, m.tbuf, workers, parts=parts))
+        m.topk = b.add(MoeTopkFeed(f"{name}_topk", cores[0], buf=m.tbuf, in_key=m.select.done_key,
+                                   in_target=m.select.done_target))  # fmt: skip
     m.ar = FabricAllReduceStage(f"{name}_ar", ar_out, sched=sched)
     gu, dn = mw.gu, mw.dn
     if ids_stored is not None:  # a subset of the routed experts (tests): rows ids_stored + the shared expert
@@ -290,6 +334,7 @@ def add_moe(b: MkBuilder, mw: MoeWeights, xfeed: XFeed, ar_out: ArOut, *, name: 
         dn = [d[rows] for d in dn]
     m.experts = b.add(MoeExperts(f"{name}_xp", gu, dn, xfeed, m.topk, m.ar, ids_stored=ids_stored, wdtype=xp_wdtype,
                                  **xp_kw))  # fmt: skip
+    m.experts.topk_w = bool(ids_first)  # xp_io TOPK_W: the weights wait for epoch topk.epoch + 1
     b.add(m.ar)
     m.cores, m.workers = cores, workers
     return m

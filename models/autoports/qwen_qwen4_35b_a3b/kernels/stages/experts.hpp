@@ -127,6 +127,7 @@ FORCE_INLINE void xp_io() {
     qmk::sem_wait_ge(C::S_TOPK, C::TOPK_EPOCH);
     volatile tt_l1_ptr uint32_t* ids = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(topk);
     volatile tt_l1_ptr uint32_t* wts = ids + 256;
+    bool w_ready = !C::TOPK_W;  // TOPK_W: the weights land after the ids, at epoch TOPK_EPOCH + 1
     uint32_t bits[8] = {0, 0, 0, 0, 0, 0, 0, 0};
     for (uint32_t i = 0; i < C::BATCH * C::TOPK; ++i) {
         const uint32_t e = ids[i] & 255;
@@ -253,6 +254,11 @@ FORCE_INLINE void xp_io() {
                         get_noc_addr(mx(sb), my(sb), slot + (gi + NPH) * C::PTB), dst + (C::NS + r) * C::PTB, C::PTB);
                 }
                 // routing weight column (fp32 [PTR, 32], column 0 of both column faces) of the expert
+                if (!w_ready) {  // TOPK_W: wait for the weights' own epoch (the ids came with TOPK_EPOCH)
+                    qmk::sem_wait_ge(C::S_TOPK, C::TOPK_EPOCH + 1);
+                    invalidate_l1_cache();
+                    w_ready = true;
+                }
                 cb_reserve_back(C::CB_WT, 1);
                 volatile tt_l1_ptr uint32_t* wt =
                     reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(C::CB_WT));

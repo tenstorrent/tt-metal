@@ -246,7 +246,7 @@ class Experts(Stage):
                   PTB=ptb, ATB=atb, OUT_TB=otb, CB_TAB=self.cb_tab, CB_META=self.cb_meta, CB_WL=self.cb_wl,
                   CB_HP=self.cb_hp, CB_IN=self.cb_in, CB_WT=self.cb_wt, CB_AO=self.cb_ao, CB_ACT=self.cb_act,
                   CB_Y=self.cb_y, CB_YG=self.cb_yg, CB_OUT=self.cb_out, S_TOPK=self.s_topk,
-                  TOPK_EPOCH=self.topk.epoch, S_HPR=self.s_hpr, S_HPD=self.s_hpd, S_ACR=self.s_acr,
+                  TOPK_EPOCH=self.topk.epoch, TOPK_W=int(getattr(self, "topk_w", False)), S_HPR=self.s_hpr, S_HPD=self.s_hpd, S_ACR=self.s_acr,
                   S_ACD=self.s_acd, S_YG=self.s_yg, S_YO=self.s_yo, OUT_MODE=mode, NDEST=ndest, DEST_SEM=dsem,
                   X_WAIT=int(self.x_wait), X_SEM=b.sem("x_epoch", b.rect_cores), X_EPOCH=self.xfeed.epoch,
                   CB_X=self.cb_x, XCAP=xcap)  # fmt: skip
