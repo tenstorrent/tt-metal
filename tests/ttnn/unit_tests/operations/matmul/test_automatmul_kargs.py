@@ -440,10 +440,37 @@ def _src(k):
     return str(k.k.get("kernel_source"))
 
 
-def _lit_max(src):
-    if src not in _LIT:
-        _LIT[src] = max([int(m) for m in ARG.findall(Path(src).read_text())] or [-1]) if os.path.exists(src) else -1
-    return _LIT[src]
+def _active_text(text, defined):
+    """the source lines a kernel build with these defines compiles: #ifdef / #ifndef / #else / #endif honoured (an #if
+    expression is taken as compiled, the conservative side)"""
+    out, stack = [], []
+    for line in text.split("\n"):
+        t = line.strip()
+        m = re.match(r"#\s*(ifdef|ifndef)\s+(\w+)", t)
+        if m:
+            stack.append([(m.group(2) in defined) == (m.group(1) == "ifdef"), True])
+            continue
+        if re.match(r"#\s*if\b", t):
+            stack.append([True, False])
+            continue
+        if re.match(r"#\s*else\b", t) and stack:
+            if stack[-1][1]:
+                stack[-1][0] = not stack[-1][0]
+            continue
+        if re.match(r"#\s*endif\b", t) and stack:
+            stack.pop()
+            continue
+        if all(on for on, _ in stack):
+            out.append(line)
+    return "\n".join(out)
+
+
+def _lit_max(src, defines=()):
+    key = (src, tuple(sorted(defines)))
+    if key not in _LIT:
+        _LIT[key] = (max([int(m) for m in ARG.findall(_active_text(Path(src).read_text(), set(defines)))] or [-1])
+                     if os.path.exists(src) else -1)
+    return _LIT[key]
 
 
 def _per_core(k):
@@ -506,7 +533,9 @@ def test_runtime_arg_reach(recorded):
     bad = []
     for label, prog in recorded:
         for k in prog.k["kernels"]:
-            hi = _lit_max(_src(k))
+            d = k.k.get("defines") or []
+            d = list(d.keys()) if hasattr(d, "keys") else [x[0] if isinstance(x, (list, tuple)) else x for x in d]
+            hi = _lit_max(_src(k), d)  # (define-aware: an #ifdef-ed read only counts when its define is set)
             for core, args in _per_core(k).items():
                 if len(args) <= hi:
                     bad.append((label, os.path.basename(_src(k)), core, len(args), hi))

@@ -488,6 +488,92 @@ double l1_serve_us(const Cfg& cfg, int64_t Nt, int64_t ibw, int64_t w_tb, double
     return double(*std::max_element(cnt.begin(), cnt.end())) * svc / (f * 1e3);
 }
 
+namespace {
+
+// L1W: an L1 weight's responses on NoC0 (bank core -> slice core, east then south). Bytes per K row on the busiest
+// link. Placement-blind: the page's bank core is taken uniformly over the grid's cores (the allocator shuffles the L1
+// bank ids over the workers; the exact map is the allocator's and is not in WeightLayout); slice cores and physical
+// positions from the 1D layout (blind placement: core_layout). The expectation over the bank map; tt-metal's shuffled
+// map on the BH Galaxy grid puts 156 KB (vs 133 KB here) of a 32-row block on its busiest link at pcn 1.
+double l1_resp_link_row_bytes(const Cfg& cfg, int64_t Nt, int64_t w_tb) {
+    if (!cfg.geo || !cfg.l1b) {
+        return 0.0;
+    }
+    using K = std::tuple<Geo, int64_t, int64_t, int64_t, bool>;
+    thread_local Memo<K, double> memo;
+    return *memo.get(K{*cfg.geo, Nt, int64_t(cfg.pcn), w_tb, cfg.corner}, [&] {
+        const Geo& g = *cfg.geo;
+        const int64_t pcn = cfg.pcn, n = cdiv(Nt, pcn);
+        const auto cl = core_layout(n, {uint32_t(g.gx), uint32_t(g.gy)}, cfg.corner);
+        const auto px = phys_cols(g);
+        std::vector<XY> src;
+        for (int y = 0; y < g.gy; ++y) {
+            for (int x = 0; x < g.gx; ++x) {
+                src.push_back({px[x], y + 2});
+            }
+        }
+        // NoC0 links by (x, y, dir): dir 0 east out of (x, y), 1 south out of (x, y)
+        std::vector<double> load(size_t(noc::GX) * noc::GY * 2, 0.0);
+        auto at = [&](int x, int y, int d) -> double& { return load[(size_t(y) * noc::GX + x) * 2 + d]; };
+        for (int64_t i = 0; i < n; ++i) {
+            const double row_b = double((std::min(Nt, (i + 1) * pcn) - i * pcn) * w_tb) / double(src.size());
+            const XY dst{px[cl.work[i].first], int(cl.work[i].second) + 2};
+            for (const XY& s : src) {
+                int x = s.first, y = s.second;
+                while (x != dst.first) {
+                    at(x, y, 0) += row_b;
+                    x = (x + 1) % noc::GX;
+                }
+                while (y != dst.second) {
+                    at(x, y, 1) += row_b;
+                    y = (y + 1) % noc::GY;
+                }
+            }
+        }
+        return *std::max_element(load.begin(), load.end());
+    });
+}
+
+// L1W: the busiest response link's time per K block (us) at LINK_B_CLK: a bound on the block's in1 read
+double l1_resp_link_us(const Cfg& cfg, int64_t Nt, int64_t ibw, int64_t w_tb, double f) {
+    return double(ibw) * l1_resp_link_row_bytes(cfg, Nt, w_tb) / (C::LINK_B_CLK * f * 1e3);
+}
+
+// L1W (N6, DESIGN 2.18): the block's L1 response flows over-subscribe that link while the slices issue their requests
+// (its bytes take longer at LINK_B_CLK than the busiest slice's nreq requests take to issue). A tile that reads or
+// serves a contended response flow lands its NoC1 traffic at about half its port (P5g: every slowed multicast lands
+// at 26.6-30.8 B/clk; here LINK_B / 2): the in0 multicast into the box and the in0 pages into the sender, while any
+// in1 block of the slices is in flight.
+bool l1_land_contended(const Cfg& cfg, int64_t Nt, int64_t ibw, int64_t w_tb, int64_t nreq, double req_us, double f) {
+    return cfg.l1b && l1_resp_link_us(cfg, Nt, ibw, w_tb, f) > double(nreq) * req_us;
+}
+
+// L1W: the end of a NoC1 landing of `work` us (at its own rate) started at t0 that runs at `slow` (<= 1) of that rate
+// inside the windows (sorted, disjoint: the in1 blocks of the slices)
+double land_end(double t0, double work, double slow, const std::vector<std::pair<double, double>>& win) {
+    double t = t0, w = work;
+    for (const auto& [a, b] : win) {
+        if (b <= t) {
+            continue;
+        }
+        if (a > t) {
+            if (t + w <= a) {
+                return t + w;
+            }
+            w -= a - t;
+            t = a;
+        }
+        if (t + w / slow <= b) {
+            return t + w / slow;
+        }
+        w -= (b - t) * slow;
+        t = b;
+    }
+    return t + w;
+}
+
+}  // namespace
+
 std::tuple<double, double, int64_t> in1_block_us(
     const Cfg& cfg, int64_t pcn, int64_t n, int64_t Nt, int64_t ibw, int64_t w_tb, const Segs& segs, double f,
     double act_b, std::optional<double> req_us, bool lb) {
@@ -496,8 +582,8 @@ std::tuple<double, double, int64_t> in1_block_us(
     if (cfg.l1b) {  // NAT-4: an L1 weight: no DRAM channel for it (the activation's DRAM pages still are), L1 banks
         const double req = req_us.has_value() ? *req_us : C::C_REQ_IN1 / fk;
         const double core = std::max(double(s.link) / (C::LINK_B_CLK * fk), double(s.nreq_max) * req);
-        const double ch = std::max(act_b ? act_b / (ch_blind(double(w_tb), CH_MED()) * fk) : 0.0,
-                                   l1_serve_us(cfg, Nt, ibw, w_tb, f));
+        const double ch = std::max({act_b ? act_b / (ch_blind(double(w_tb), CH_MED()) * fk) : 0.0,
+                                    l1_serve_us(cfg, Nt, ibw, w_tb, f), l1_resp_link_us(cfg, Nt, ibw, w_tb, f)});
         return {core, ch, s.nreq_max};
     }
     const double per = double(s.link) / (C::RD1_GBPS * 1e3);
@@ -1015,8 +1101,29 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
     std::vector<std::pair<double, double>> win, crw;
     const double a_cred = double(std::max<int64_t>(0, n - 1)) * noc::ATOM_TGT / fk;
     const double r_land = double(n0 * noc::flits(double(atb))) / fk;
+    // L1W: contended L1-weight responses slow the box's NoC1 landings (l1_land_contended); the slices' in1 block windows
+    // are computed ahead (block j needs C_end[j - nslot1] only; an interleaved read has nslot1 <= 2: block k + 1's
+    // window is known at block k)
+    const bool l1_cont = l1_land_contended(cfg, Nt, ibw, w_tb, nreq1, req1 ? *req1 : C::C_REQ_IN1 / fk, f);
+    std::vector<std::pair<double, double>> w1;
+    double r1_ahead = 0.0;
+    const double rd1c_w = rd1c, rd1ch_w = rd1ch;  // (no structured bindings in the lambda's captures)
+    auto in1_upto = [&](int64_t k) {  // at block k: the windows of blocks up to k - 1 + nslot1
+        const int64_t last = std::min(nb - 1, k - 1 + nslot1);
+        while (l1_cont && int64_t(w1.size()) <= last) {
+            const int64_t j = int64_t(w1.size());
+            const double t1 = std::max(r1_ahead, j >= nslot1 ? C_end[j - nslot1] : NEG);
+            r1_ahead = std::max({t1 + C::L_RD_IN1 + rd1c_w, t1 + rd1ch_w, t1 + iss1});
+            w1.emplace_back(t1, r1_ahead);
+        }
+    };
+    const double land_b = C::LINK_B_CLK / 2;  // B/clk
+    const double rd0_slow = std::min(1.0, land_b / (double(B0) / (rd0 * fk)));
+    const double mc_fix = (noc::PKT_GAP + noc::PR_FIX + noc::PR_HOP * H) / fk;  // reservation: not a landing
+    const double mc_slow = std::min(1.0, land_b / (double(B0) / ((mc0 - mc_fix) * fk)));
     auto in0_read = [&](double t, double stream0_) {
-        double done = std::max(t + L0, stream0_) + rd0;
+        double done = l1_cont ? land_end(std::max(t + L0, stream0_), rd0, rd0_slow, w1)
+                              : std::max(t + L0, stream0_) + rd0;
         if (din && w_in0 != 0.0) {
             const double t_last = done - L0 / 2;
             bool open = false;
@@ -1037,6 +1144,7 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
         return e > done ? e : done;
     };
     for (int64_t k = 0; k < nb; ++k) {
+        in1_upto(k);
         const double slot_free = k >= nslot0 ? C_end[k - nslot0] : NEG;
         const double ready = std::max(A_prev, slot_free) + cred;
         const double own_free = k >= nslot0 ? Cown[k - nslot0] : NEG;
@@ -1061,7 +1169,7 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
             slow = C::MC_RESP_SLOW;
         }
         t = std::max({t, rd_end0.at(k), ready});
-        t += mc0 * slow;
+        t = l1_cont ? land_end(t + mc_fix, mc0 - mc_fix, mc_slow, w1) : t + mc0 * slow;
         const double A_own = t;
         const double A = t + fl0;
         A_prev = A;
@@ -1126,8 +1234,9 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
     busy *= power_ratio(dtype, fid, sh, sw);
     const int64_t A_b = Mt * Kt * atb, W_b = Kt * Nt * w_tb;
     const double O_b = double(Mt * Nt * 2048) * osc;
-    busy += C::DRAM_CYC_PER_B * (double(W_b + (din ? A_b : 0)) + (dout ? O_b : 0.0));
-    busy += C::NOC_CYC_PER_B * (double(A_b + (din ? 0 : A_b)) + (dout ? 0.0 : O_b));
+    const int64_t W_dram = cfg.l1b ? 0 : W_b, W_noc = cfg.l1b ? W_b : 0;  // L1W: an L1 weight's bytes are NoC energy
+    busy += C::DRAM_CYC_PER_B * (double(W_dram + (din ? A_b : 0)) + (dout ? O_b : 0.0));
+    busy += C::NOC_CYC_PER_B * (double(A_b + (din ? 0 : A_b) + W_noc) + (dout ? 0.0 : O_b));
     Terms tm;
     tm.f = f;
     tm.cores = uint32_t(n);
