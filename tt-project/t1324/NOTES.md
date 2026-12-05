@@ -58,3 +58,28 @@ Rule: /home/smarton/fasth3/private/head-dip-rate/RULE-RATE.txt (A1-A6). Result f
   4. then wait on `state/runs/4823/chain1324b.rc`; after it: `measure1324.py table`, part 3's verdict, job 5
   only on SMALL DUCKS MORE (command above), else `mid-euler-10` goes in `cells_unrunnable`.
 - Cap every read (update of 05:40 PST): `head -n 40`, `cut -c1-200`; never print table.txt or a log whole.
+
+## Run 4839 (12-05, 06:26-06:35 PST)
+- Spec's latest update only retires an earlier text: nothing new to act on (acked by note).
+- Chain a done (rc 0): HEAD10 and ROWS notes sent by the post step at 06:24 PST; o497 progress recorded.
+- Stream pair, read by RULE-RATE part 4 (export reading; D served | 3+1, T 48 px served | 3+1, reading):
+  42: 0 | 0, 38.6 | 33.5 BETTER; 43: 0 | 0, 24.2 | 28.2 WORSE; 44: 2 | 2, 14.9 | 26.4 WORSE;
+  45: 14 | 10, 16.3 | 24.1 WORSE; 46: 2 | 4, 24.3 | 23.3 SAME; 47: 4 | 7, 27.0 | 23.0 BETTER;
+  48: 3 | 6, 24.3 | 31.4 WORSE; 49: 1 | 0, 30.6 | 25.0 BETTER; 50: 0 | 0, 35.5 | 37.7 WORSE; 51: 6 | 1, 19.1 | 26.2 WORSE.
+  Ducks (D >= 3): served 4 of 10 (45, 47, 48, 51), 3+1 4 of 10 (45, 46, 47, 48): not more seeds.
+  Head row: MISS, exactly at the line (WORSE 6 - BETTER 3 = 3; one seed the other way would be a narrow pass);
+  median T(3+1) - T(SRV) +3.1 px. Optional 3+1 LCM arm: ducks 3 of 10, WORSE 7, BETTER 2: MISS.
+- What the paths show (rows/*.json, export r48 shift): in BOTH arms the head rises 20-38 px within frames 1-12 on
+  every seed, mostly in frames 5-8, then stays. T measures that rise up to frame 8, so T differences are partly
+  timing of the same rise (seed 44: served rises later, 14.9 px at frame 8 and 23 px at frame 12). No person has
+  watched the pairs.
+- Seconds (job's timers, warm-up left out): served 9.97 s (+1.97 s over 8.0); 3+1 Euler 7.10 s (0.90 s under 8.0;
+  forwards 3.78, decode 1.44, upscaler 0.30, set-up 0.35, text 0.37, picture 0.36, sound 0.41, residue 0.08);
+  3+1 LCM 8.35 s (range 7.33-10.12, host load 159 during that block: not a clean time).
+- Chain b: job 740 started 06:22 PST; S-E and S-L done (small clip 7.4 s Euler, 7.7 s LCM), F-E running at
+  16.6 s a clip (steady forward 1.82 s; first full clip timed 17.5 s). Rest of F-L goes to one more job: 3 jobs
+  in all without a candidate (738, 740, one more), 4 with job 5.
+- Next wake (probe: chain1324b.rc of run 4823): 1. `tail -n 5 t1324/b.post.log`, `tail -n 4 t1324/b.log`;
+  2. `awk '/^D PER SEED/{p=1} /^STREAM PAIR/{p=0} p' table.txt | cut -c1-220 | head -n 60` and part 3's verdict line;
+  3. ALIKE or FULL DUCKS MORE: `mid-euler-10` in `cells_unrunnable` (stop condition), hand off done with the
+  message (stream row first, per seed, from this section); SMALL DUCKS MORE: chain c (command in Run 4823, later).
