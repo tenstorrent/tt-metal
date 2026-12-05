@@ -35,7 +35,7 @@ git fetch -q origin ltx-rt; TIP=$(git rev-parse FETCH_HEAD)
 moved=$(git diff --name-only $BASE $TIP -- models/tt_dit/pipelines/minimax_h3 \
   models/tt_dit/tests/models/minimax_h3 models/tt_dit/tests/pipelines/minimax_h3 2>/dev/null | head -3 | paste -sd' ')
 [ -z "$moved" ] || fail 6 "ltx-rt changed $moved since the tested base ${BASE:0:12}: the device result may not hold, nothing pushed"
-out=$($T push --detach 2>&1); rc=$?; echo "$out"
+out=$($T push --land --detach 2>&1); rc=$?; echo "$out"
 marker=$(echo "$out" | sed -n 's/^marker: *//p' | head -1)
 [ -n "$marker" ] || fail 4 "ttp push gave no marker (rc=$rc)"
 echo "$marker" > $EV/land1355.marker

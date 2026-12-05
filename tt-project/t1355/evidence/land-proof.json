@@ -1,0 +1,79 @@
+{
+ "ok": true,
+ "job": [
+  "030"
+ ],
+ "clips": 7,
+ "cells": {
+  "ex4fl-10-f3r1-2e-s44": {
+   "hashes": {
+    "latent_sha256": "05ff5d6955c95367",
+    "crc32": "333c6adb",
+    "audio_sha256": "4a95c36ffa3d8a47"
+   },
+   "equal": true,
+   "clips": 2,
+   "timed_s": [
+    6.696
+   ]
+  },
+  "ex4fl-10-f3r1-2e-s42": {
+   "hashes": {
+    "latent_sha256": "4bbaf901225284c8",
+    "crc32": "787c85e6",
+    "audio_sha256": "a63e59af1f14e172"
+   },
+   "equal": true,
+   "clips": 1,
+   "timed_s": [
+    6.984
+   ]
+  },
+  "ex4fl-10-f4r1-2p-s44": {
+   "hashes": {
+    "latent_sha256": "3d6fd43c0400a8ef",
+    "crc32": "f8946e8b",
+    "audio_sha256": "309f34522612574c"
+   },
+   "equal": true,
+   "clips": 1,
+   "timed_s": []
+  },
+  "ex4fl-10-f4r1-2p-s42": {
+   "hashes": {
+    "latent_sha256": "ca586b31a1c53acc",
+    "crc32": "ac31f7a1",
+    "audio_sha256": "38ecb0b53fc51685"
+   },
+   "equal": true,
+   "clips": 1,
+   "timed_s": [
+    7.681
+   ]
+  },
+  "ex4s-10-f8r3-2p-s44": {
+   "hashes": {
+    "latent_sha256": "7c84733e30954915",
+    "crc32": "a1b1961e",
+    "audio_sha256": "ede895c67b77af66"
+   },
+   "equal": true,
+   "clips": 1,
+   "timed_s": []
+  },
+  "ex4s-10-f8r3-2p-s42": {
+   "hashes": {
+    "latent_sha256": "91b112e038af43a6",
+    "crc32": "ecad9bf0",
+    "audio_sha256": "42f55f3757bffd02"
+   },
+   "equal": true,
+   "clips": 1,
+   "timed_s": [
+    14.124
+   ]
+  }
+ },
+ "missing": [],
+ "differ": []
+}

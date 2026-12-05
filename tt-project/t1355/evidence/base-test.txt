@@ -1,0 +1,7 @@
+The two tests the landing commit 23ef9097eb55 changes, run with the base commit's pipeline file
+(git show 91179de6a19a:models/tt_dit/pipelines/minimax_h3/pipeline_minimax_h3.py over the worktree's, then restored),
+run 4915, 12:16 PST 2026-12-05, environment of harness/checks/ltx-unit-tests.sh:
+  python -m pytest -q -p no:cacheprovider --noconftest models/tt_dit/tests/models/minimax_h3/test_lowres_steps_minimax_h3.py \
+    -k "test_a_recipe_request_at_a_shape_the_recipe_cannot_run_renders_one_pass or test_a_request_for_the_refine_pass_alone_gets_it_unless_a_default_stage_did_not_run"
+base pipeline: 3 failed, 1 passed, 79 deselected (the refine noise is still drawn: `assert 1 == (1 - 1)`, `not [(37, 48, 64, 207)]`)
+head 23ef9097eb55: 4 passed, 79 deselected

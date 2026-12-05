@@ -1,0 +1,27 @@
+ttp checks: checking 23ef9097eb55 (branch ttp/t1355-trace-the-learned-upscaler-of-the-two-pa) in worktree /home/smarton/fasth3/tt-metal/tt-project/worktrees/t1355
+ttp checks: finished with exit code 0
+ttp checks: full output ('$ cmd' lines, test results) in /home/smarton/fasth3/tt-metal/tt-project/state/runs/4901/checks.log
+ttp checks: slowest 5 tests (/home/smarton/fasth3/tt-metal/tt-project/state/runs/4901/slowest-tests.json):
+ttp checks:     70.2s models/tt_dit/tests/unit/test_minimax_h3_adaln_precompute.py::test_resident_tables_equal_the_on_device_tables[one_time]
+ttp checks:     61.8s models/tt_dit/tests/unit/test_minimax_h3_adaln_precompute.py::test_resident_tables_equal_the_on_device_tables[two_time]
+ttp checks:     24.8s models/tt_dit/tests/models/minimax_h3/test_lowres_steps_minimax_h3.py::test_the_full_resolution_stage_counts_the_lowres_forwards_only_under_the_switch
+ttp checks:     13.6s models/tt_dit/tests/models/minimax_h3/test_sol_schedule_minimax_h3.py::test_route_factors_compose_to_the_route_constants[rule1-8-10336-77467-4607]
+ttp checks:     12.4s models/tt_dit/tests/models/minimax_h3/test_sol_schedule_minimax_h3.py::test_route_factors_compose_to_the_route_constants[rule1-8-14400-110219-843]
+ttp checks: checking 23ef9097eb55 (branch ttp/t1355-trace-the-learned-upscaler-of-the-two-pa) in worktree /home/smarton/fasth3/tt-metal/tt-project/worktrees/t1355
+ttp checks: python env 0c594e2e7d0528a0 (python 3.10.12, pytest 8.4.2, lock ebc5d1617eb5 from /home/smarton/sulphur/ltx-server/tt-project/harness/runtime/ttp/checks-python.lock)
+ttp checks: 1 untracked file(s) in this worktree are not checked: the checks run on a clean checkout of commit 23ef9097eb55
+ttp checks: #1355's checks verified dca74c60578d, which is no longer an ancestor of 23ef9097eb55 (history was rewritten): full verification
+ttp checks: no test slots free for this run (its project's test-worker budget or the host's pool is full, fewer than checks.test_run_min are free, or the host's load is above checks.load_guard): waiting outside the queue for a host-wide checks slot, keeping this place; limit now: the host's test pool is full: 18 of 18 held (limit checks.test_pool)
+ttp checks: no test slots free for this run (its project's test-worker budget or the host's pool is full, fewer than checks.test_run_min are free, or the host's load is above checks.load_guard): waiting outside the queue for a host-wide checks slot, keeping this place
+ttp checks: queued for a host-wide checks slot: 1 of 2 running, cap 2: the free-core fit (checks.host_max unset), 0 ahead, 3 projects, first in its project as an open obligation's owner
+ttp checks: host-wide checks slot taken after 6.0 min (priority p-1, owner of o497, arrived 11:24 PST)
+ttp checks: test slots: 8 granted of a host pool of 16 (at most 8 per run, 16 per project) after 0 s waiting; tests run with PYTEST_XDIST_AUTO_NUM_WORKERS=8
+ttp checks: check commands run at low priority, behind the host's other processes: nice 19 (checks.nice); ionice class idle (checks.ionice); checks.nice false runs them at normal priority
+ttp checks: running in a clean checkout of 23ef9097eb55: files only on disk in /home/smarton/fasth3/tt-metal/tt-project/worktrees/t1355 are not seen
+ttp checks: running 1/4: /home/smarton/fasth3/tt-metal/tt-project/harness/checks/push-branch-code-only.sh
+ttp checks: running 2/4: /home/smarton/fasth3/tt-metal/tt-project/harness/checks/ltx-unit-tests.sh
+ttp checks: running 3/4: /home/smarton/fasth3/tt-metal/tt-project/harness/checks/ltx-ref-tests.sh
+ttp checks: running 4/4: /home/smarton/fasth3/tt-metal/tt-project/harness/checks/h3-host-tests.sh
+ttp checks: 4 check(s) passed on 23ef9097eb55; recorded for the draft PR (full output: /home/smarton/fasth3/tt-metal/tt-project/state/runs/4901/checks.log)
+ttp checks: phase finished; limits: max_wait_s 300 s (default), wall_cap_s 3600 s (3x the longest of the last 20 runs, within 1-6 h), stall_s 900 s (default: this, or one usual passing run if longer)
+ttp checks: passed

@@ -39,3 +39,16 @@ the H3 pipeline since 91179de6a19a: rebase the one commit, rerun the H3 host tes
 --target origin/ltx-rt`, say which head the e2e ran on, push. Exit 7: read state/runs/4901/checks.out.
 After a landing by hand: `ttp note "landed: <sha> ..."`, `finish1355.py note` to sulphur, the o497 receipt,
 `finish1355.py final` for the hand-off (its chat `message`).
+
+## Run 4915 (12:25 PST 12-05): at the review, nothing in flight
+- land1355.sh ended with 4 twice: `ttp push --detach` wants `--land`, and `ttp push --land` refuses a head
+  with no passed harness review ("Commit, run `ttp checks` and hand off; the review lands the change").
+  So the worker does not push to ltx-rt: the hand-off is `done` and the review lands 23ef9097eb55.
+  land1355.sh and onpass1355.sh are no longer used.
+- Done by hand: branch published with `ttp push --own` (origin/ttp/t1355-trace-the-learned-upscaler-of-the-two-pa
+  = 23ef9097eb55, ltx-rt tip 91179de6a19a + 1 commit); note to sulphur bbea449515cf7f8e (no action, 0 s saved,
+  no switch, nothing to warm); o497 receipt; /home/smarton/fasth3/data/t1355 removed, blx04 ledger 7417 closed;
+  renders/setup jsonl of both jobs saved in evidence/.
+- Base-commit test (evidence/base-test.txt): the two changed tests of test_lowres_steps_minimax_h3.py with the
+  pipeline file of 91179de6a19a: 3 failed, 1 passed; on the head: 4 passed.
+- No `landed:` note was posted: the landing is the review's. After it lands nothing is left for this task.

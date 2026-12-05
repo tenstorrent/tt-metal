@@ -1,0 +1,342 @@
+30 clips, 20 timed, 10 warm-up or failed left out
+
+== fl f3r1-2e .new: 4 clips (f3r1-2e-s44.new1, f3r1-2e-s42.new1, f3r1-2e-s44-b.new2, f3r1-2e-s42-b.new2)
+   clip s per clip: 6.849 6.906 6.923 6.804 | load1: 71 69 109 105
+   clip                                                 6.8705   min 6.8040 max 6.9230
+   to first forward                                     0.6957   min 0.6780 max 0.7120
+   _encode_request_prompt                               0.3700   min 0.3592 max 0.3812
+   _encode_keyframes                                    0.2492   min 0.2428 max 0.2522
+   _lowres_stage                                        0.0002   min 0.0002 max 0.0002
+   _denoise_lowres                                      2.4505   min 2.3985 max 2.5027
+   _denoise                                             4.0548   min 4.0044 max 4.1187
+   _learned_upscale                                     0.3368   min 0.3201 max 0.3661
+   _refine_noise                                        0.0380   min 0.0268 max 0.0523
+   _denoise_refine                                      2.0263   min 1.9862 max 2.0699
+   _decode_audio                                        0.4133   min 0.3860 max 0.4425
+   _decode_video                                        1.2819   min 1.2781 max 1.2886
+   _refine_noise on request thread                      0.0000   min 0.0000 max 0.0000
+   first step                                           0.8060   min 0.7790 max 0.8290
+   later forward                                        0.6346   min 0.6330 max 0.6370
+   last small forward's end to refine forward's end     2.3883   min 2.3380 max 2.4270
+   after the last forward                               1.7120   min 1.6830 max 1.7470
+   denoise window, per forward: in trace calls          0.0401   min 0.0401 max 0.0401
+   denoise window, per forward: trace calls             0.2500   min 0.2500 max 0.2500
+   denoise window, per forward: in sync calls           0.7485   min 0.6991 max 0.7783
+   denoise window, per forward: sync calls              8.7500   min 8.7500 max 8.7500
+   denoise window, per forward: host outside both       0.3271   min 0.2872 max 0.3793
+   after the last forward: in trace calls               0.0000   min 0.0000 max 0.0000
+   after the last forward: in sync calls                0.0004   min 0.0003 max 0.0004
+   before the first forward: in trace + sync calls      0.0623   min 0.0585 max 0.0652
+   decode.host_prep                                     0.0823   min 0.0546 max 0.1151
+   decode.upload                                        0.0269   min 0.0202 max 0.0342
+   decode.device                                        0.7159   min 0.7050 max 0.7319
+   decode.device_synced                                 0.0000   min 0.0000 max 0.0000
+   decode.readback                                      0.0562   min 0.0513 max 0.0594
+   decode.blend                                         0.0126   min 0.0119 max 0.0132
+   decode.readback_join                                 0.3650   min 0.3210 max 0.4119
+   decode.total                                         1.2672   min 1.2646 max 1.2695
+   load1                                               88.8129   min 69.4634 max 109.2017
+   MemAvailable G                                     420.2500   min 418.6000 max 421.6000
+
+== fl f3r1-2e .old: 4 clips (f3r1-2e-s44.old1, f3r1-2e-s42.old1, f3r1-2e-s44-b.old2, f3r1-2e-s42-b.old2)
+   clip s per clip: 6.736 6.765 6.885 6.848 | load1: 64 68 118 116
+   clip                                                 6.8085   min 6.7360 max 6.8850
+   to first forward                                     0.7167   min 0.6880 max 0.7330
+   _encode_request_prompt                               0.3870   min 0.3661 max 0.4012
+   _encode_keyframes                                    0.2455   min 0.2411 max 0.2488
+   _lowres_stage                                        0.0002   min 0.0002 max 0.0002
+   _denoise_lowres                                      2.4197   min 2.3860 max 2.4483
+   _denoise                                             4.0133   min 3.9365 max 4.0801
+   _learned_upscale                                     0.3222   min 0.3080 max 0.3434
+   _refine_noise                                        0.0404   min 0.0285 max 0.0533
+   _denoise_refine                                      2.0067   min 1.9695 max 2.0605
+   _decode_audio                                        0.3847   min 0.3661 max 0.4166
+   _decode_video                                        1.2783   min 1.2767 max 1.2795
+   _refine_noise on request thread                      0.0000   min 0.0000 max 0.0000
+   first step                                           0.8027   min 0.7760 max 0.8220
+   later forward                                        0.6299   min 0.6265 max 0.6330
+   last small forward's end to refine forward's end     2.3500   min 2.3040 max 2.4200
+   after the last forward                               1.6795   min 1.6620 max 1.7100
+   denoise window, per forward: in trace calls          0.0000   min 0.0000 max 0.0000
+   denoise window, per forward: trace calls             0.0000   min 0.0000 max 0.0000
+   denoise window, per forward: in sync calls           0.7700   min 0.7566 max 0.7778
+   denoise window, per forward: sync calls              8.7500   min 8.7500 max 8.7500
+   denoise window, per forward: host outside both       0.3331   min 0.3139 max 0.3539
+   after the last forward: in trace calls               0.0000   min 0.0000 max 0.0000
+   after the last forward: in sync calls                0.0004   min 0.0004 max 0.0005
+   before the first forward: in trace + sync calls      0.0649   min 0.0564 max 0.0707
+   decode.host_prep                                     0.1227   min 0.0725 max 0.1617
+   decode.upload                                        0.0231   min 0.0197 max 0.0263
+   decode.device                                        0.7045   min 0.6987 max 0.7104
+   decode.device_synced                                 0.0000   min 0.0000 max 0.0000
+   decode.readback                                      0.0564   min 0.0512 max 0.0588
+   decode.blend                                         0.0128   min 0.0120 max 0.0140
+   decode.readback_join                                 0.3372   min 0.2991 max 0.3845
+   decode.total                                         1.2652   min 1.2645 max 1.2670
+   load1                                               91.3450   min 63.7554 max 118.2246
+   MemAvailable G                                     423.4250   min 421.3000 max 425.8000
+
+== fl f4r1-2p .new: 4 clips (f4r1-2p-s44.new1, f4r1-2p-s42.new1, f4r1-2p-s44-b.new2, f4r1-2p-s42-b.new2)
+   clip s per clip: 7.658 7.589 7.808 7.823 | load1: 78 77 93 91
+   clip                                                 7.7195   min 7.5890 max 7.8230
+   to first forward                                     0.6673   min 0.6400 max 0.6980
+   _encode_request_prompt                               0.3446   min 0.3257 max 0.3642
+   _encode_keyframes                                    0.2467   min 0.2412 max 0.2597
+   _lowres_stage                                        0.0002   min 0.0002 max 0.0002
+   _denoise_lowres                                      3.3200   min 3.2851 max 3.3639
+   _denoise                                             4.9551   min 4.8977 max 5.0307
+   _learned_upscale                                     0.3247   min 0.3037 max 0.3406
+   _refine_noise                                        0.0337   min 0.0278 max 0.0370
+   _denoise_refine                                      2.0247   min 1.9734 max 2.0860
+   _decode_audio                                        0.4239   min 0.4018 max 0.4486
+   _decode_video                                        1.2794   min 1.2755 max 1.2867
+   _refine_noise on request thread                      0.0000   min 0.0000 max 0.0000
+   first step                                           0.8695   min 0.8360 max 0.8970
+   later forward                                        0.7026   min 0.6977 max 0.7090
+   last small forward's end to refine forward's end     2.3670   min 2.2960 max 2.4460
+   after the last forward                               1.7085   min 1.6900 max 1.7310
+   denoise window, per forward: in trace calls          0.0321   min 0.0321 max 0.0321
+   denoise window, per forward: trace calls             0.2000   min 0.2000 max 0.2000
+   denoise window, per forward: in sync calls           0.0169   min 0.0166 max 0.0170
+   denoise window, per forward: sync calls              7.1500   min 7.0000 max 7.2000
+   denoise window, per forward: host outside both       1.0198   min 1.0029 max 1.0407
+   after the last forward: in trace calls               0.0000   min 0.0000 max 0.0000
+   after the last forward: in sync calls                0.0002   min 0.0001 max 0.0004
+   before the first forward: in trace + sync calls      0.0701   min 0.0609 max 0.0835
+   decode.host_prep                                     0.1054   min 0.0723 max 0.1749
+   decode.upload                                        0.0255   min 0.0234 max 0.0299
+   decode.device                                        0.7157   min 0.7101 max 0.7192
+   decode.device_synced                                 0.0000   min 0.0000 max 0.0000
+   decode.readback                                      0.0523   min 0.0490 max 0.0540
+   decode.blend                                         0.0134   min 0.0122 max 0.0149
+   decode.readback_join                                 0.3448   min 0.2672 max 0.3851
+   decode.total                                         1.2660   min 1.2639 max 1.2687
+   load1                                               84.9766   min 77.3413 max 93.4248
+   MemAvailable G                                     422.3500   min 420.9000 max 424.0000
+
+== fl f4r1-2p .old: 4 clips (f4r1-2p-s44.old1, f4r1-2p-s42.old1, f4r1-2p-s44-b.old2, f4r1-2p-s42-b.old2)
+   clip s per clip: 7.657 7.635 7.811 7.834 | load1: 75 75 96 95
+   clip                                                 7.7342   min 7.6350 max 7.8340
+   to first forward                                     0.6780   min 0.6570 max 0.7070
+   _encode_request_prompt                               0.3559   min 0.3411 max 0.3745
+   _encode_keyframes                                    0.2473   min 0.2410 max 0.2568
+   _lowres_stage                                        0.0002   min 0.0002 max 0.0002
+   _denoise_lowres                                      3.3140   min 3.2850 max 3.3438
+   _denoise                                             4.9595   min 4.8820 max 5.0665
+   _learned_upscale                                     0.3125   min 0.3046 max 0.3219
+   _refine_noise                                        0.0379   min 0.0291 max 0.0492
+   _denoise_refine                                      2.0316   min 1.9760 max 2.1000
+   _decode_audio                                        0.4240   min 0.3968 max 0.4547
+   _decode_video                                        1.2827   min 1.2756 max 1.2949
+   _refine_noise on request thread                      0.0000   min 0.0000 max 0.0000
+   first step                                           0.8792   min 0.8510 max 0.9070
+   later forward                                        0.7000   min 0.6970 max 0.7037
+   last small forward's end to refine forward's end     2.3653   min 2.3080 max 2.4250
+   after the last forward                               1.7117   min 1.6790 max 1.7530
+   denoise window, per forward: in trace calls          0.0000   min 0.0000 max 0.0000
+   denoise window, per forward: trace calls             0.0000   min 0.0000 max 0.0000
+   denoise window, per forward: in sync calls           0.0167   min 0.0161 max 0.0171
+   denoise window, per forward: sync calls              7.1000   min 7.0000 max 7.2000
+   denoise window, per forward: host outside both       1.0522   min 1.0353 max 1.0715
+   after the last forward: in trace calls               0.0000   min 0.0000 max 0.0000
+   after the last forward: in sync calls                0.0003   min 0.0002 max 0.0004
+   before the first forward: in trace + sync calls      0.0611   min 0.0415 max 0.0705
+   decode.host_prep                                     0.0925   min 0.0833 max 0.1014
+   decode.upload                                        0.0284   min 0.0211 max 0.0321
+   decode.device                                        0.7436   min 0.7161 max 0.7675
+   decode.device_synced                                 0.0000   min 0.0000 max 0.0000
+   decode.readback                                      0.0578   min 0.0528 max 0.0655
+   decode.blend                                         0.0128   min 0.0122 max 0.0138
+   decode.readback_join                                 0.3243   min 0.2911 max 0.3719
+   decode.total                                         1.2690   min 1.2633 max 1.2790
+   load1                                               85.3820   min 74.8618 max 96.0801
+   MemAvailable G                                     421.4250   min 417.7000 max 424.2000
+
+== s f8r3-2p .new: 2 clips (srv-ex4s-10-f8r3-2p-s44.new1, srv-ex4s-10-f8r3-2p-s42.new1)
+   clip s per clip: 14.547 14.334 | load1: 148 138
+   clip                                                14.4405   min 14.3340 max 14.5470
+   to first forward                                     0.5600   min 0.5510 max 0.5690
+   _encode_request_prompt                               0.3341   min 0.3327 max 0.3355
+   _encode_keyframes                                    0.1590   min 0.1586 max 0.1595
+   _lowres_stage                                        0.0002   min 0.0002 max 0.0002
+   _denoise_lowres                                      6.3274   min 6.2002 max 6.4547
+   _denoise                                            11.7409   min 11.6071 max 11.8746
+   _learned_upscale                                     0.3095   min 0.3089 max 0.3101
+   _refine_noise                                        0.0457   min 0.0427 max 0.0487
+   _denoise_refine                                      5.8390   min 5.8353 max 5.8426
+   _decode_audio                                        0.4180   min 0.4097 max 0.4263
+   _decode_video                                        1.2902   min 1.2862 max 1.2941
+   _refine_noise on request thread                      0.0000   min 0.0000 max 0.0000
+   first step                                           0.9185   min 0.9120 max 0.9250
+   later forward                                        0.7241   min 0.7057 max 0.7426
+   last small forward's end to refine forward's end     2.4085   min 2.3960 max 2.4210
+   later refine forward                                 1.8842   min 1.8840 max 1.8845
+   after the last forward                               1.7160   min 1.7080 max 1.7240
+   denoise window, per forward: in trace calls          0.0146   min 0.0146 max 0.0146
+   denoise window, per forward: trace calls             0.0909   min 0.0909 max 0.0909
+   denoise window, per forward: in sync calls           0.0079   min 0.0075 max 0.0083
+   denoise window, per forward: sync calls              3.7273   min 3.7273 max 3.7273
+   denoise window, per forward: host outside both       1.0834   min 1.0725 max 1.0942
+   after the last forward: in trace calls               0.0000   min 0.0000 max 0.0000
+   after the last forward: in sync calls                0.0005   min 0.0004 max 0.0005
+   before the first forward: in trace + sync calls      0.0397   min 0.0357 max 0.0438
+   decode.host_prep                                     0.0777   min 0.0515 max 0.1040
+   decode.upload                                        0.0273   min 0.0253 max 0.0293
+   decode.device                                        0.7357   min 0.7339 max 0.7375
+   decode.device_synced                                 0.0000   min 0.0000 max 0.0000
+   decode.readback                                      0.0512   min 0.0499 max 0.0525
+   decode.blend                                         0.0127   min 0.0125 max 0.0129
+   decode.readback_join                                 0.3540   min 0.3273 max 0.3808
+   decode.total                                         1.2747   min 1.2730 max 1.2764
+   load1                                              143.2219   min 138.4639 max 147.9800
+   MemAvailable G                                     421.1500   min 420.5000 max 421.8000
+
+== s f8r3-2p .old: 2 clips (srv-ex4s-10-f8r3-2p-s44.old1, srv-ex4s-10-f8r3-2p-s42.old1)
+   clip s per clip: 14.251 14.450 | load1: 152 155
+   clip                                                14.3505   min 14.2510 max 14.4500
+   to first forward                                     0.5440   min 0.5320 max 0.5560
+   _encode_request_prompt                               0.3163   min 0.2979 max 0.3346
+   _encode_keyframes                                    0.1697   min 0.1630 max 0.1764
+   _lowres_stage                                        0.0002   min 0.0002 max 0.0002
+   _denoise_lowres                                      6.2220   min 6.1102 max 6.3338
+   _denoise                                            11.7089   min 11.6474 max 11.7703
+   _learned_upscale                                     0.3026   min 0.2979 max 0.3074
+   _refine_noise                                        0.0549   min 0.0538 max 0.0561
+   _denoise_refine                                      5.9122   min 5.8826 max 5.9417
+   _decode_audio                                        0.3772   min 0.3681 max 0.3863
+   _decode_video                                        1.2929   min 1.2887 max 1.2970
+   _refine_noise on request thread                      0.0000   min 0.0000 max 0.0000
+   first step                                           0.9165   min 0.8900 max 0.9430
+   later forward                                        0.7111   min 0.7004 max 0.7217
+   last small forward's end to refine forward's end     2.4295   min 2.4220 max 2.4370
+   later refine forward                                 1.9020   min 1.8915 max 1.9125
+   after the last forward                               1.6790   min 1.6790 max 1.6790
+   denoise window, per forward: in trace calls          0.0000   min 0.0000 max 0.0000
+   denoise window, per forward: trace calls             0.0000   min 0.0000 max 0.0000
+   denoise window, per forward: in sync calls           0.0078   min 0.0077 max 0.0079
+   denoise window, per forward: sync calls              3.8182   min 3.8182 max 3.8182
+   denoise window, per forward: host outside both       1.0947   min 1.0867 max 1.1027
+   after the last forward: in trace calls               0.0000   min 0.0000 max 0.0000
+   after the last forward: in sync calls                0.0002   min 0.0002 max 0.0002
+   before the first forward: in trace + sync calls      0.0520   min 0.0384 max 0.0657
+   decode.host_prep                                     0.1091   min 0.1071 max 0.1111
+   decode.upload                                        0.0259   min 0.0234 max 0.0284
+   decode.device                                        0.7194   min 0.7143 max 0.7244
+   decode.device_synced                                 0.0000   min 0.0000 max 0.0000
+   decode.readback                                      0.0571   min 0.0522 max 0.0619
+   decode.blend                                         0.0139   min 0.0138 max 0.0140
+   decode.readback_join                                 0.3361   min 0.3275 max 0.3447
+   decode.total                                         1.2729   min 1.2674 max 1.2783
+   load1                                              153.3213   min 151.8838 max 154.7588
+   MemAvailable G                                     422.0500   min 421.0000 max 423.1000
+
+== fl f3r1-2e: old minus new (seconds saved by the head; + is a gain)
+   clip                                                 6.8085 ->   6.8705   -0.0620
+   to first forward                                     0.7167 ->   0.6957   +0.0210
+   _encode_request_prompt                               0.3870 ->   0.3700   +0.0170
+   _encode_keyframes                                    0.2455 ->   0.2492   -0.0037
+   _lowres_stage                                        0.0002 ->   0.0002   +0.0000
+   _denoise_lowres                                      2.4197 ->   2.4505   -0.0308
+   _denoise                                             4.0133 ->   4.0548   -0.0415
+   _learned_upscale                                     0.3222 ->   0.3368   -0.0146
+   _refine_noise                                        0.0404 ->   0.0380   +0.0024
+   _denoise_refine                                      2.0067 ->   2.0263   -0.0196
+   _decode_audio                                        0.3847 ->   0.4133   -0.0286
+   _decode_video                                        1.2783 ->   1.2819   -0.0036
+   first step                                           0.8027 ->   0.8060   -0.0033
+   later forward                                        0.6299 ->   0.6346   -0.0048
+   last small forward's end to refine forward's end     2.3500 ->   2.3883   -0.0383
+   after the last forward                               1.6795 ->   1.7120   -0.0325
+   denoise window, per forward: in trace calls          0.0000 ->   0.0401   -0.0401
+   denoise window, per forward: trace calls             0.0000 ->   0.2500   -0.2500
+   denoise window, per forward: in sync calls           0.7700 ->   0.7485   +0.0215
+   denoise window, per forward: sync calls              8.7500 ->   8.7500   +0.0000
+   denoise window, per forward: host outside both       0.3331 ->   0.3271   +0.0060
+   after the last forward: in trace calls               0.0000 ->   0.0000   +0.0000
+   after the last forward: in sync calls                0.0004 ->   0.0004   +0.0000
+   before the first forward: in trace + sync calls      0.0649 ->   0.0623   +0.0026
+   decode.host_prep                                     0.1227 ->   0.0823   +0.0404
+   decode.upload                                        0.0231 ->   0.0269   -0.0038
+   decode.device                                        0.7045 ->   0.7159   -0.0114
+   decode.device_synced                                 0.0000 ->   0.0000   +0.0000
+   decode.readback                                      0.0564 ->   0.0562   +0.0002
+   decode.blend                                         0.0128 ->   0.0126   +0.0002
+   decode.readback_join                                 0.3372 ->   0.3650   -0.0278
+   decode.total                                         1.2652 ->   1.2672   -0.0020
+
+== fl f4r1-2p: old minus new (seconds saved by the head; + is a gain)
+   clip                                                 7.7342 ->   7.7195   +0.0147
+   to first forward                                     0.6780 ->   0.6673   +0.0107
+   _encode_request_prompt                               0.3559 ->   0.3446   +0.0113
+   _encode_keyframes                                    0.2473 ->   0.2467   +0.0007
+   _lowres_stage                                        0.0002 ->   0.0002   +0.0000
+   _denoise_lowres                                      3.3140 ->   3.3200   -0.0060
+   _denoise                                             4.9595 ->   4.9551   +0.0044
+   _learned_upscale                                     0.3125 ->   0.3247   -0.0121
+   _refine_noise                                        0.0379 ->   0.0337   +0.0041
+   _denoise_refine                                      2.0316 ->   2.0247   +0.0069
+   _decode_audio                                        0.4240 ->   0.4239   +0.0002
+   _decode_video                                        1.2827 ->   1.2794   +0.0033
+   first step                                           0.8792 ->   0.8695   +0.0098
+   later forward                                        0.7000 ->   0.7026   -0.0026
+   last small forward's end to refine forward's end     2.3653 ->   2.3670   -0.0017
+   after the last forward                               1.7117 ->   1.7085   +0.0032
+   denoise window, per forward: in trace calls          0.0000 ->   0.0321   -0.0321
+   denoise window, per forward: trace calls             0.0000 ->   0.2000   -0.2000
+   denoise window, per forward: in sync calls           0.0167 ->   0.0169   -0.0002
+   denoise window, per forward: sync calls              7.1000 ->   7.1500   -0.0500
+   denoise window, per forward: host outside both       1.0522 ->   1.0198   +0.0324
+   after the last forward: in trace calls               0.0000 ->   0.0000   +0.0000
+   after the last forward: in sync calls                0.0003 ->   0.0002   +0.0001
+   before the first forward: in trace + sync calls      0.0611 ->   0.0701   -0.0090
+   decode.host_prep                                     0.0925 ->   0.1054   -0.0129
+   decode.upload                                        0.0284 ->   0.0255   +0.0028
+   decode.device                                        0.7436 ->   0.7157   +0.0280
+   decode.device_synced                                 0.0000 ->   0.0000   +0.0000
+   decode.readback                                      0.0578 ->   0.0523   +0.0055
+   decode.blend                                         0.0128 ->   0.0134   -0.0006
+   decode.readback_join                                 0.3243 ->   0.3448   -0.0205
+   decode.total                                         1.2690 ->   1.2660   +0.0030
+
+== s f8r3-2p: old minus new (seconds saved by the head; + is a gain)
+   clip                                                14.3505 ->  14.4405   -0.0900
+   to first forward                                     0.5440 ->   0.5600   -0.0160
+   _encode_request_prompt                               0.3163 ->   0.3341   -0.0178
+   _encode_keyframes                                    0.1697 ->   0.1590   +0.0107
+   _lowres_stage                                        0.0002 ->   0.0002   +0.0000
+   _denoise_lowres                                      6.2220 ->   6.3274   -0.1055
+   _denoise                                            11.7089 ->  11.7409   -0.0320
+   _learned_upscale                                     0.3026 ->   0.3095   -0.0069
+   _refine_noise                                        0.0549 ->   0.0457   +0.0092
+   _denoise_refine                                      5.9122 ->   5.8390   +0.0732
+   _decode_audio                                        0.3772 ->   0.4180   -0.0408
+   _decode_video                                        1.2929 ->   1.2902   +0.0027
+   first step                                           0.9165 ->   0.9185   -0.0020
+   later forward                                        0.7111 ->   0.7241   -0.0131
+   last small forward's end to refine forward's end     2.4295 ->   2.4085   +0.0210
+   later refine forward                                 1.9020 ->   1.8842   +0.0178
+   after the last forward                               1.6790 ->   1.7160   -0.0370
+   denoise window, per forward: in trace calls          0.0000 ->   0.0146   -0.0146
+   denoise window, per forward: trace calls             0.0000 ->   0.0909   -0.0909
+   denoise window, per forward: in sync calls           0.0078 ->   0.0079   -0.0001
+   denoise window, per forward: sync calls              3.8182 ->   3.7273   +0.0909
+   denoise window, per forward: host outside both       1.0947 ->   1.0834   +0.0113
+   after the last forward: in trace calls               0.0000 ->   0.0000   +0.0000
+   after the last forward: in sync calls                0.0002 ->   0.0005   -0.0003
+   before the first forward: in trace + sync calls      0.0520 ->   0.0397   +0.0123
+   decode.host_prep                                     0.1091 ->   0.0777   +0.0314
+   decode.upload                                        0.0259 ->   0.0273   -0.0014
+   decode.device                                        0.7194 ->   0.7357   -0.0163
+   decode.device_synced                                 0.0000 ->   0.0000   +0.0000
+   decode.readback                                      0.0571 ->   0.0512   +0.0059
+   decode.blend                                         0.0139 ->   0.0127   +0.0012
+   decode.readback_join                                 0.3361 ->   0.3540   -0.0179
+   decode.total                                         1.2729 ->   1.2747   -0.0018
+
+== same output: every clip of a split and seed, all variants
+   fl f3r1-2e seed 42: 4 clips, latents ['4bbaf901225284c8'], frames crc32 ['787c85e6'], sound ['a63e59af1f14e172']; frames+latent+sound equal to the first clip in 2 of 2; the earlier tree's latent, frames and sound (where held): no
+   fl f3r1-2e seed 44: 8 clips, latents ['05ff5d6955c95367'], frames crc32 ['333c6adb'], sound ['4a95c36ffa3d8a47']; frames+latent+sound equal to the first clip in 6 of 6; the earlier tree's latent, frames and sound (where held): no
+   fl f4r1-2p seed 42: 4 clips, latents ['ca586b31a1c53acc'], frames crc32 ['ac31f7a1'], sound ['38ecb0b53fc51685']; frames+latent+sound equal to the first clip in 2 of 2; the earlier tree's latent, frames and sound (where held): same
+   fl f4r1-2p seed 44: 8 clips, latents ['3d6fd43c0400a8ef'], frames crc32 ['f8946e8b'], sound ['309f34522612574c']; frames+latent+sound equal to the first clip in 6 of 6; the earlier tree's latent, frames and sound (where held): same
+   s f8r3-2p seed 42: 2 clips, latents ['91b112e038af43a6'], frames crc32 ['ecad9bf0'], sound ['42f55f3757bffd02']; frames+latent+sound equal to the first clip in 1 of 1; the earlier tree's latent, frames and sound (where held): none on record
+   s f8r3-2p seed 44: 4 clips, latents ['7c84733e30954915'], frames crc32 ['a1b1961e'], sound ['ede895c67b77af66']; frames+latent+sound equal to the first clip in 3 of 3; the earlier tree's latent, frames and sound (where held): none on record
