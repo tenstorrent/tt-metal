@@ -173,30 +173,48 @@ def gaps(args, mesh, st, ds, B):
     ds.capture()
     for _ in range(3):
         ds.replay(blocking=True)
-    rows = []
+    rows, per_chip = [], []
     for (kind, L), prog in zip(ds.keys, ds.programs):
         mk = prog.marks()
         if mk is None:
             continue
-        m = mk[0]
-        st0 = [int(v[w]) for v in m.values() for w in (96, 97) if int(v[w]) > 0]
-        # the latest wall-clock mark of any slot (legacy 0-95, per-RISC 128-511; 96 / 97 = starts, 127 = NoC id)
-        lo = min(st0)
-        ends = [int(v[w]) for v in m.values() for w in list(range(96)) + list(range(128, 512))
-                if int(v[w]) > 0 and 0 <= (int(v[w]) - lo) % (1 << 32) < 1350 * 5000]  # fmt: skip
-        if not st0 or not ends:  # no probe marks (e.g. PosSync)
+        se = {}  # chip: (first kernel start, last mark) in that chip's own wall clock
+        for c, m in mk.items():
+            st0 = [int(v[w]) for v in m.values() for w in (96, 97) if int(v[w]) > 0]
+            if not st0:
+                continue
+            # the latest wall-clock mark of any slot (legacy 0-95, per-RISC 128-511; 96 / 97 = starts, 127 = NoC id)
+            lo = min(st0)
+            ends = [int(v[w]) for v in m.values() for w in list(range(96)) + list(range(128, 512))
+                    if int(v[w]) > 0 and 0 <= (int(v[w]) - lo) % (1 << 32) < 1350 * 5000]  # fmt: skip
+            if ends:
+                se[c] = (lo, max(ends))
+        if 0 not in se:  # no probe marks (e.g. PosSync)
             print(f"  {kind}{'' if L is None else L}: no probe marks", flush=True)
             continue
-        rows.append((f"{kind}{'' if L is None else L}", min(st0), max(ends)))
+        rows.append((f"{kind}{'' if L is None else L}", se[0][0], se[0][1]))
+        per_chip.append(se)
     W, f = 1 << 32, 1350.0  # 32-bit wall clock at AICLK MHz
+    # per chip (own clock): gap = next program's first kernel start - this program's last mark on that chip
+    for i in range(len(per_chip) - 1):
+        a_, b_ = per_chip[i], per_chip[i + 1]
+        g = {c: ((b_[c][0] - a_[c][1]) % W) / f for c in a_ if c in b_}
+        d = {c: ((a_[c][1] - a_[c][0]) % W) / f for c in a_}
+        rows[i] = rows[i] + (g, d)
     base = rows[0][1]
     tot_gap = 0.0
-    for i, (n, s0, e) in enumerate(rows):
+    for i, (n, s0, e, *_) in enumerate(rows):
         dur = ((e - s0) % W) / f
         gap = ((rows[i + 1][1] - e) % W) / f if i + 1 < len(rows) else 0.0
         tot_gap += gap
+        pc = ""
+        if len(rows[i]) > 3:  # per chip gap to next / duration (own clocks): the boundary's spread over chips
+            g, d = rows[i][3], rows[i][4]
+            pc = ("  per chip gap " + " ".join(f"{g[c]:.1f}" for c in sorted(g))
+                  + " | dur " + " ".join(f"{d[c]:.1f}" for c in sorted(d)))  # fmt: skip
         print(
-            f"  {n:8s} start {((s0 - base) % W) / f:8.1f} us  dur {dur:6.1f} us  gap to next {gap:5.1f} us", flush=True
+            f"  {n:8s} start {((s0 - base) % W) / f:8.1f} us  dur {dur:6.1f} us  gap to next {gap:5.1f} us{pc}",
+            flush=True,
         )
     span = ((rows[-1][2] - base) % W) / f
     print(f"gaps: {len(rows)} programs, device span {span:.0f} us, sum of gaps {tot_gap:.0f} us "
