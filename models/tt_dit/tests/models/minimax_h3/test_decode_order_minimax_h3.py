@@ -40,6 +40,7 @@ def _pipeline(coresident: bool, calls: list):
     )
     pipeline._log = lambda message: None
     pipeline._prepare_transformer = lambda: "transformer"
+    pipeline.trace_denoise = False  # no denoise trace to release ahead of a listed job's first decode
     pipeline.denoises = []  # the keyword arguments of each `_denoise` call
 
     def denoise(transformer, layout, embeds, video, audio, *args, **kwargs):

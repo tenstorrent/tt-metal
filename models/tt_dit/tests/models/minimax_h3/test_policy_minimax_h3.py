@@ -758,10 +758,15 @@ def test_vae_tile_overlap_is_32_only_for_a_listed_first_last_job_unless_the_swit
         """The tile columns of a 1344x768 decode, and whether its stitch packs the spare mesh columns."""
         return len(vae.decode_tile_grid(48, 84)[1][0]), vae.pack_spare_columns
 
+    released = []  # each trace release, by whose traces
+
     def pipeline_of(cls=MiniMaxH3Pipeline, task="t2va", file=listed):
         pipeline = cls.__new__(cls)
         pipeline.task, pipeline.transformer_file, pipeline._vae, pipeline.vae_config = task, file, vae, vae.config
-        pipeline.mesh_device = SimpleNamespace(get_num_devices=lambda: 32)
+        pipeline.mesh_device, pipeline.trace_denoise = SimpleNamespace(get_num_devices=lambda: 32), True
+        pipeline._transformer = SimpleNamespace(release_traces=lambda: released.append("denoise"))
+        audio = SimpleNamespace(release_trace=lambda: released.append("audio"))
+        pipeline._audio_decoder = SimpleNamespace(decoder=audio)
         return pipeline
 
     def decode(*, references=None, anchors=both, seconds=10, forwards=4, **which):
@@ -792,6 +797,30 @@ def test_vae_tile_overlap_is_32_only_for_a_listed_first_last_job_unless_the_swit
         assert warmed == [((frames[10], 48, 84), (6, True), "yuv420")] * jobs, which
         assert tiling() == (7, False)
 
+    # A listed job's first decode on a pipeline builds its programs, under no trace: the denoise traces are released
+    # ahead of it, once (with `MINIMAX_H3_RECAPTURE_KEEPS_AUDIO=0` the audio decoder's too). The load's warm-up has
+    # built them already, a decode at the VAE's own overlap builds nothing new, and a pipeline that traces no denoise
+    # (a 4x8 mesh) has no trace to release.
+    for traced, warm_up, keeps_audio, expected in (
+        (True, False, "1", ["denoise"]),
+        (True, False, "0", ["audio", "denoise"]),
+        (True, True, "1", []),
+        (False, False, "0", []),
+    ):
+        monkeypatch.setenv("MINIMAX_H3_RECAPTURE_KEEPS_AUDIO", keeps_audio)
+        pipeline = pipeline_of()
+        pipeline.trace_denoise = traced
+        if warm_up:
+            pipeline._warm_vae_decode_overlap_32()
+        released.clear()
+        pipeline._set_decode_tile_overlap(None, both, frames[10], 48, 84, 8)
+        assert released == []
+        pipeline._set_decode_tile_overlap(None, both, frames[10], 48, 84, 4)
+        pipeline._set_decode_tile_overlap(None, both, frames[10], 48, 84, 4)
+        assert released == expected, (traced, warm_up, keeps_audio)
+        assert tiling() == (6, True)
+    monkeypatch.delenv("MINIMAX_H3_RECAPTURE_KEEPS_AUDIO")
+
     def failing(latents, output_type):
         raise RuntimeError("no room")
 
@@ -802,9 +831,11 @@ def test_vae_tile_overlap_is_32_only_for_a_listed_first_last_job_unless_the_swit
     vae.decode = lambda latents, output_type: warmed.append((tuple(latents.shape[2:]), tiling(), output_type))
     warmed.clear()
 
+    released.clear()
     monkeypatch.setenv(policy.VAE_TILE_OVERLAP_ENV, "64")
     assert decode() == (7, True)
     pipeline_of()._warm_vae_decode_overlap_32()  # the switch gives every decode its overlap: no cell to warm
     assert warmed == []
     monkeypatch.setenv(policy.VAE_TILE_OVERLAP_ENV, "32")
     assert decode(anchors=()) == (6, True)
+    assert released == []  # nor a first decode to release for: the load's warm-up ran at the switch's overlap
