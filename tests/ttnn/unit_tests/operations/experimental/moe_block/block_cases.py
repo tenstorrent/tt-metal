@@ -23,7 +23,11 @@ from models.demos.deepseek_v3_d_p.tests.fabric_profiles import (
     torus_xy_device_params,
     torus_y_device_params,
 )
-from models.demos.deepseek_v3_d_p.tt.moe_impl import moe_block_fabric_payload, moe_block_words_slab
+from models.demos.deepseek_v3_d_p.tt.moe_impl import (
+    moe_block_fabric_payload,
+    moe_block_split_rows,
+    moe_block_words_slab,
+)
 
 moe_block_utils = ttnn._ttnn.operations.experimental.moe_block
 
@@ -223,6 +227,10 @@ def _m3_reference(x, sd):
     return acc + glu(x @ shared["gate_proj"].float().T, x @ shared["up_proj"].float().T) @ shared["down_proj"].float().T
 
 
+# The last seeded state dict built, by (model, chips): GLM-5.3's 256 distinct experts take ~65 s of host randn, so the
+# cases of one process share it. Read-only after it is built: the adapter and the host references only read it.
+_STATE_DICT_CACHE: dict = {}
+
 BARRIER_L1_SMALL = 4096  # (test_moe_block_perf's barrier: L1_SMALL a bank for its all-gathers)
 
 
@@ -239,10 +247,19 @@ class BlockModel:
     x_scale: float = 1.0  # (the random input's scale)
     weka: bool = False  # real layers + golden activations on Weka
 
+    def state_dict(self, chips: int) -> dict:
+        """weights(chips), reused while the process asks for the same (model, chips) (one entry kept: the host holds one
+        model's experts at a time)."""
+        key = (self.name, chips)
+        if key not in _STATE_DICT_CACHE:
+            _STATE_DICT_CACHE.clear()
+            _STATE_DICT_CACHE[key] = self.weights(chips)
+        return _STATE_DICT_CACHE[key]
+
     def mesh_params(self, trace_region: int = 64 << 20) -> dict:
         width = getattr(self.cfg, "ROUTED_EXPERT_HIDDEN_SIZE", None) or self.cfg.EMB_SIZE
         return dict(
-            fabric_payload_size=moe_block_fabric_payload(width),
+            fabric_payload_size=moe_block_fabric_payload(width, moe_block_split_rows(self.cfg)),
             worker_l1_size=ttnn._ttnn.device.DEFAULT_WORKER_L1_SIZE,
             # (the model's L1_SMALL_SIZE, else the block's words' slab and the allocator's 64 B alignment; + the perf
             # test's barrier: its all-gathers' semaphores go in L1_SMALL - DSv4.1's mesh opened with exactly the block's
@@ -276,8 +293,15 @@ MESHES = {  # id -> (mesh shape, device params maker, requires_mesh_topology's t
     # TT_MESH_GRAPH_DESC_PATH = experimental_descriptors/single_bh_galaxy_tray_half_sp1_graph_descriptor.textproto and
     # TT_VISIBLE_DEVICES = the half's 16 chips, gen_pipeline_binding.py --layout 4x4) - the block on the transposed mesh
     "4x4-sp1": ((4, 4), torus_x_device_params, "mesh-4x4"),
+    # The [RING, RING] 4x4 prefill stage: the sub-torus carve of one Galaxy (single_bh_galaxy_subtorus_xy4 descriptor, run
+    # by run_subtorus_4x4_tests.sh), both axes rings, SP on the axis-1 ring and TP on the axis-0 ring
+    "xy4-sp1": ((4, 4), torus_xy_device_params, "mesh-4x4"),
     # MiniMax-M3 on a 4x2 stage (SP 4 x TP 2, one tray's 8 chips, plain Fabric2D: run with TT_MESH_GRAPH_DESC_PATH =
     # experimental_descriptors/single_bh_galaxy_sub_4x2_graph_descriptor.textproto and TT_VISIBLE_DEVICES = 0-7)
     "4x2": ((4, 2), fabric2d_device_params, "mesh-4x2"),
+    # The 4x4 stage on the single-Galaxy [RING, RING] carve (sparse MLA's "Galaxy 4x4 subtorus"): SP on mesh axis 1 as
+    # on 4x4-sp1, rings on both axes (run through tests/run_subtorus_4x4_tests.sh, which narrows the Galaxy to the
+    # carve's 16 chips and the xy4 descriptor; its row selector matches the "-xy4" in the id)
+    "xy4-sp1": ((4, 4), torus_xy_device_params, "mesh-4x4"),
 }
-MESH_SP_AXIS = {"4x4-sp1": 1}  # (the mesh axis SP runs on; 0 elsewhere)
+MESH_SP_AXIS = {"4x4-sp1": 1, "xy4-sp1": 1}  # (the mesh axis SP runs on; 0 elsewhere)

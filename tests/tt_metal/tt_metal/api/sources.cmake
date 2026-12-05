@@ -23,6 +23,7 @@ set(UNIT_TESTS_API_SOURCES
     core_coord/test_CoreRangeSet_contains.cpp
     core_coord/test_CoreRangeSet_intersects.cpp
     core_coord/test_CoreRangeSet_merge.cpp
+    core_coord/test_grid_to_cores.cpp
     dataflow_buffer/test_alias_dataflow_buffer.cpp
     dataflow_buffer/test_dataflow_buffer_apis.cpp
     dataflow_buffer/test_dataflow_buffer_base.cpp
@@ -35,6 +36,7 @@ set(UNIT_TESTS_API_SOURCES
     dataflow_buffer/test_borrowed_memory_dataflow_buffer.cpp
     dataflow_buffer/test_dfb_write_barrier_bench.cpp
     dataflow_buffer/test_dataflow_buffer_kernel_exit.cpp
+    dataflow_buffer/test_sfpu_op_dataflow_buffer.cpp
     distribution_spec/test_buffer_distribution_spec.cpp
     sram_arena/test_sram_arena.cpp
     test_kernel_thread_sync.cpp
