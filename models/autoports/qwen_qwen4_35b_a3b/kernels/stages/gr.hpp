@@ -303,57 +303,69 @@ FORCE_INLINE void gr_norm_nc() {
         cb_reserve_back(C::CB_GT, 1);
         cb_push_back(C::CB_GT, 1);
     }
-    // per half: packed partials (planes 0, 1 = the first 256 B of the page) -> slot s of every core's inbox (half v:
-    // inbox pages v NI ..)
-    for (uint32_t v = 0; v < C::HV; v++) {
-        cb_wait_front(C::CB_PT, 1);
-        qmk::mark(24);
-        const uint32_t src = get_read_ptr(C::CB_PT);
-        const uint32_t inb = cb_base(C::CB_INB) + v * C::NI * P32 + s * 256;
-        for (uint32_t i = 0; i < C::NG; i++) {
-            noc_async_write(src, core_addr<C>(i, inb), 256);
-        }
-        noc_async_write_barrier();
-        for (uint32_t i = 0; i < C::NG; i++) {
-            noc_semaphore_inc(core_addr<C>(i, get_semaphore(C::SEM_P)), 1);
-        }
-        cb_pop_front(C::CB_PT, 1);
-    }
-    for (uint32_t v = 0; v < C::HV; v++) {
-        qmk::sem_wait_ge(C::SEM_P, C::TGT_P - (C::HV - 1 - v) * C::NG);
-        qmk::mark(25);
-        cb_reserve_back(C::CB_INB, C::NI);
-        cb_push_back(C::CB_INB, C::NI);
-    }
-    // n (bf16, flat; both halves) -> gather buffer tiles b 64 + s T + t, in NRN rounds of 256 / NRN tiles (the gather
-    // buffer holds one round: B > 16): round r = branches [4 r / NRN, 4 (r + 1) / NRN); the leader frees the buffer
-    // for the next round (GFREE_SEM on every glue core) once both its RISCs multicast it
-    constexpr uint32_t NRN = C::NRN, GT = 64 * C::NBR / NRN, BPR = C::NBR / NRN;
-    cb_wait_front(C::CB_NB, C::HV * C::NQ);
-    qmk::mark(26);
-    const uint32_t nb = get_read_ptr(C::CB_NB);
-    for (uint32_t r = 0; r < NRN; r++) {
-        if (r > 0) {
-            qmk::sem_wait_ge(C::GFREE_SEM, C::TGT_GFREE - (NRN - 1) + r);
+    // QMK_GR_NOFF: the (unscaled) n feed first, the norm reduction behind it (gr_mid applies S)
+    auto xchg = [&]() {
+        // per half: packed partials (planes 0, 1 = the first 256 B of the page) -> slot s of every core's inbox (half
+        // v: inbox pages v NI ..)
+        for (uint32_t v = 0; v < C::HV; v++) {
+            cb_wait_front(C::CB_PT, 1);
+            qmk::mark(24);
+            const uint32_t src = get_read_ptr(C::CB_PT);
+            const uint32_t inb = cb_base(C::CB_INB) + v * C::NI * P32 + s * 256;
+            for (uint32_t i = 0; i < C::NG; i++) {
+                noc_async_write(src, core_addr<C>(i, inb), 256);
+            }
+            noc_async_write_barrier();
+            for (uint32_t i = 0; i < C::NG; i++) {
+                noc_semaphore_inc(core_addr<C>(i, get_semaphore(C::SEM_P)), 1);
+            }
+            cb_pop_front(C::CB_PT, 1);
         }
         for (uint32_t v = 0; v < C::HV; v++) {
-            for (uint32_t b = r * BPR; b < (r + 1) * BPR; b++) {
-                gather<C>(nb + v * C::NQ * P16 + b * C::T * 32 * C::RB * 2, b * 64 + s * C::T - r * GT, C::T, v);
-            }
+            qmk::sem_wait_ge(C::SEM_P, C::TGT_P - (C::HV - 1 - v) * C::NG);
+            qmk::mark(25);
+            cb_reserve_back(C::CB_INB, C::NI);
+            cb_push_back(C::CB_INB, C::NI);
         }
-        noc_async_write_barrier();
-        gather_done<C>();
-        if (s == 0) {
-            leader_round_n<C>(r, NRN, C::VAL_SEM);
-            if (r < NRN - 1) {
-                qmk::sem_wait_ge(C::LDONE_SEM, C::TGT_LDONE - (NRN - 1) + r + 1);  // the BRISC's east half
-                for (uint32_t i = 0; i < C::NG; i++) {
-                    noc_semaphore_inc(core_addr<C>(i, get_semaphore(C::GFREE_SEM)), 1);
+    };
+    auto feed = [&]() {
+        // n (bf16, flat; both halves) -> gather buffer tiles b 64 + s T + t, in NRN rounds of 256 / NRN tiles (the
+        // gather buffer holds one round: B > 16): round r = branches [4 r / NRN, 4 (r + 1) / NRN); the leader frees the
+        // buffer for the next round (GFREE_SEM on every glue core) once both its RISCs multicast it
+        constexpr uint32_t NRN = C::NRN, GT = 64 * C::NBR / NRN, BPR = C::NBR / NRN;
+        cb_wait_front(C::CB_NB, C::HV * C::NQ);
+        qmk::mark(26);
+        const uint32_t nb = get_read_ptr(C::CB_NB);
+        for (uint32_t r = 0; r < NRN; r++) {
+            if (r > 0) {
+                qmk::sem_wait_ge(C::GFREE_SEM, C::TGT_GFREE - (NRN - 1) + r);
+            }
+            for (uint32_t v = 0; v < C::HV; v++) {
+                for (uint32_t b = r * BPR; b < (r + 1) * BPR; b++) {
+                    gather<C>(nb + v * C::NQ * P16 + b * C::T * 32 * C::RB * 2, b * 64 + s * C::T - r * GT, C::T, v);
+                }
+            }
+            noc_async_write_barrier();
+            gather_done<C>();
+            if (s == 0) {
+                leader_round_n<C>(r, NRN, C::VAL_SEM);
+                if (r < NRN - 1) {
+                    qmk::sem_wait_ge(C::LDONE_SEM, C::TGT_LDONE - (NRN - 1) + r + 1);  // the BRISC's east half
+                    for (uint32_t i = 0; i < C::NG; i++) {
+                        noc_semaphore_inc(core_addr<C>(i, get_semaphore(C::GFREE_SEM)), 1);
+                    }
                 }
             }
         }
+        cb_pop_front(C::CB_NB, C::HV * C::NQ);
+    };
+    if constexpr (C::NOFF) {
+        feed();
+        xchg();
+    } else {
+        xchg();
+        feed();
     }
-    cb_pop_front(C::CB_NB, C::HV * C::NQ);
     qmk::mark(27);
     if (s == 0) {
         qmk::mark(31);
@@ -568,26 +580,34 @@ ALWI void pack_from(uint32_t cb, uint32_t d0, uint32_t n) {
     }
 
 namespace gr {
-template <class C, int Q>
+// M (QMK_GR_NOFF): 0 n = r (1 + w) S -> NF and NB; 1 r (1 + w) (no S) -> NB only (the feed, before the norm
+// reduction); 2 r (1 + w) S -> NF only (after it)
+template <class C, int Q, int M = 0>
 ALWI void norm_apply_tile(uint32_t v) {
     if constexpr (Q < C::NQ) {
         tile_regs_acquire();
         copy(C::CB_R, v * C::NQ + Q, 0);
         copy(C::CB_W, C::RB <= 4 ? Q : Q * 4 / C::RB, 1);  // the W chunks of RBW = min(RB, 4) rows (gr2_apply)
-        copy(C::CB_SB, 0, 2);
+        if constexpr (M != 1) {
+            copy(C::CB_SB, 0, 2);
+        }
         MATH((SFPU_UNARY_INIT(unused)));
-        GR_SFPU(gr2_apply, (C::RB, C::T, Q, C::NBR));
+        GR_SFPU(gr2_apply, (C::RB, C::T, Q, C::NBR, M != 1));
         tile_regs_commit();
         tile_regs_wait();
-        pack_from(C::CB_NF, 0, 1);
-        pack_from(C::CB_NB, 0, 1);
-        if constexpr (Q == 0) {
+        if constexpr (M != 1) {
+            pack_from(C::CB_NF, 0, 1);
+        }
+        if constexpr (M != 2) {
+            pack_from(C::CB_NB, 0, 1);
+        }
+        if constexpr (Q == 0 && M != 1) {
             if (v == 0) {
                 GR_DBG(0);
             }
         }
         tile_regs_release();
-        norm_apply_tile<C, Q + 1>(v);
+        norm_apply_tile<C, Q + 1, M>(v);
     }
 }
 }  // namespace gr
@@ -610,6 +630,11 @@ FORCE_INLINE void gr_norm_tr() {
     cb_wait_front(C::CB_R, NR);
     cb_wait_front(C::CB_W, C::NWP);
     cb_wait_front(C::CB_MM, 1);
+    if constexpr (C::NOFF) {  // QMK_GR_NOFF (HV 1, x_local): the unscaled feed r (1 + w) first; S goes to gr_mid
+        cb_reserve_back(C::CB_NB, C::NQ);
+        norm_apply_tile<C, 0, 1>(0);
+        cb_push_back(C::CB_NB, C::NQ);
+    }
     // packed partial sums of r^2 -> CB_PT (one page per half)
     for (uint32_t v = 0; v < C::HV; v++) {
         cb_reserve_back(C::CB_PT, 1);
@@ -652,11 +677,16 @@ FORCE_INLINE void gr_norm_tr() {
         // n = r (1 + w) S -> CB_NF (fp32, kept for gr_x) and CB_NB (bf16, the feed)
         cb_wait_front(C::CB_SB, 1);
         cb_reserve_back(C::CB_NF, C::NQ);
-        cb_reserve_back(C::CB_NB, C::NQ);
-        norm_apply_tile<C, 0>(v);
-        cb_push_back(C::CB_NF, C::NQ);
-        cb_push_back(C::CB_NB, C::NQ);
-        cb_pop_front(C::CB_SB, 1);
+        if constexpr (C::NOFF) {  // NB went out unscaled; S stays in CB_SB for gr_mid (gr2_gsum_s), which pops it
+            norm_apply_tile<C, 0, 2>(v);
+            cb_push_back(C::CB_NF, C::NQ);
+        } else {
+            cb_reserve_back(C::CB_NB, C::NQ);
+            norm_apply_tile<C, 0>(v);
+            cb_push_back(C::CB_NF, C::NQ);
+            cb_push_back(C::CB_NB, C::NQ);
+            cb_pop_front(C::CB_SB, 1);
+        }
     }
     cb_pop_front(C::CB_W, C::NWP);
     qmk::mark(C::MARK);
@@ -678,7 +708,14 @@ FORCE_INLINE void gr_mid_tr() {
         tile_regs_acquire();
         copy_n(C::CB_DIN, C::ND, 0);
         copy(C::CB_MM, 0, 6);
-        if constexpr (C::D_G > 1) {  // the K-group partials -> chunks 0 / 8
+        if constexpr (C::NOFF) {  // the K-group partials of the unscaled n, scaled by the norm's S -> chunks 0 / 8
+            static_assert(C::D_G == 4 && C::HV == 1, "QMK_GR_NOFF: x_local, one glue half");
+            cb_wait_front(C::CB_SB, 1);
+            copy(C::CB_SB, 0, 7);
+            MATH((SFPU_UNARY_INIT(unused)));
+            GR_SFPU(gr2_gsum_s, (C::RB, C::D_G, C::INJECT, 7));
+            cb_pop_front(C::CB_SB, 1);
+        } else if constexpr (C::D_G > 1) {  // the K-group partials -> chunks 0 / 8
             MATH((SFPU_UNARY_INIT(unused)));
             GR_SFPU(gr2_gsum, (C::RB, C::D_G, C::INJECT));
         }

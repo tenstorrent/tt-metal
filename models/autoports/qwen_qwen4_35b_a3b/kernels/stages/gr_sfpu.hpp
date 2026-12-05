@@ -147,7 +147,8 @@ inline void gr2_total() {
 // the flat layout of RBW = min(RB, 4) rows (batch-independent: every row of a chunk carries the same 32 values): RB <=
 // 4: the same planes as r; RB > 4: chunk c's face h rows sit in w plane pair 2 c + h (w page Q 4 / RB, plane offset
 // of tile Q's first chunk)
-template <int RB, int T, int Q, int NBR = 4>
+// SC false (QMK_GR_NOFF: the n feed before the norm reduction): n = r * w, no S (slot 2 unused)
+template <int RB, int T, int Q, int NBR = 4, bool SC = true>
 inline void gr2_apply() {
     constexpr int TP = T * RB, KC = gr_kc<RB>();
 #pragma GCC unroll 32
@@ -160,8 +161,12 @@ inline void gr2_apply() {
             const int i = g % RB;
             const int wp = RB <= 4 ? p : WP0 + (p / RB) * 4 + ((i / 2) < RB / 4 ? 0 : 2) + i % 2;
             const sfpi::vFloat w = sfpi::dst_reg[32 + wp];
-            const sfpi::vFloat s = sfpi::dst_reg[64 + v];
-            sfpi::dst_reg[p] = r * w * s;
+            if constexpr (SC) {
+                const sfpi::vFloat s = sfpi::dst_reg[64 + v];
+                sfpi::dst_reg[p] = r * w * s;
+            } else {
+                sfpi::dst_reg[p] = r * w;
+            }
         }
     }
 }
@@ -205,6 +210,33 @@ inline void gr2_gsum() {
 #pragma GCC unroll 3
             for (int g = 1; g < G; g++) {
                 c = c + sfpi::dst_reg[(8 + g) * RB + p];
+            }
+            sfpi::dst_reg[8 * RB + p] = c;
+        }
+    }
+}
+
+// QMK_GR_NOFF: the K-group partials of W_down applied to the UNSCALED n (r (1 + w)): group g = branch g, so chunk 0
+// = sum_g S_g * chunk g and chunk 8 = sum_g S_g * chunk 8 + g (INJ), S_g per batch row = S vector g KC + k at slot SS
+// planes (gr2_total's layout; plane p of a chunk holds the rows of S class k = (p / 2) % KC, lane group <-> row)
+template <int RB, int G, int INJ, int SS>
+inline void gr2_gsum_s() {
+    static_assert(RB >= 2, "gr2_gsum_s: chunks are plane-aligned for RB >= 2");
+    constexpr int KC = gr_kc<RB>();
+#pragma GCC unroll 1
+    for (int p = 0; p < RB; p++) {
+        const int k = (p / 2) % KC;
+        sfpi::vFloat a = sfpi::dst_reg[p] * sfpi::dst_reg[SS * 32 + k];
+#pragma GCC unroll 3
+        for (int g = 1; g < G; g++) {
+            a = a + sfpi::dst_reg[g * RB + p] * sfpi::dst_reg[SS * 32 + g * KC + k];
+        }
+        sfpi::dst_reg[p] = a;
+        if constexpr (INJ != 0) {
+            sfpi::vFloat c = sfpi::dst_reg[8 * RB + p] * sfpi::dst_reg[SS * 32 + k];
+#pragma GCC unroll 3
+            for (int g = 1; g < G; g++) {
+                c = c + sfpi::dst_reg[(8 + g) * RB + p] * sfpi::dst_reg[SS * 32 + g * KC + k];
             }
             sfpi::dst_reg[8 * RB + p] = c;
         }

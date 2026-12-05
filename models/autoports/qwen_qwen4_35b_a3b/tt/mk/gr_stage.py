@@ -296,7 +296,7 @@ class _Glue(Stage):
                       TGT_GFREE=rd.tgt_gfree, LDONE_SEM=rd.ldone_sem, TGT_LDONE=rd.tgt_ldone,
                       X_LAND=land, X_SEM=b.sem("x_epoch", b.rect_cores), DBG=int(rd.dbg is not None),
                       CB_DBG=cb.get("DBG", 0), CB_G=cb["G"], XL=int(rd.xl), XL_G=rd.dg, XL_NRECT=0, D_G=rd.dg,
-                      D_NT=rd.d_nt, NBR=lay.nbr, SH=int(rd.sh))  # fmt: skip
+                      D_NT=rd.d_nt, NBR=lay.nbr, SH=int(rd.sh), NOFF=int(rd.noff))  # fmt: skip
         if rd.sh:  # the all-reduce producers (gr.hpp lane_addr / LanePos)
             (lx0, ly0), (lx1, ly1) = b.noc_xy(rd.ar1.lanes[0]), b.noc_xy(rd.ar1.lanes[-1])
             common.update(LX0=lx0, LY0=ly0, LX1=lx1, LY1=ly1)
@@ -434,6 +434,12 @@ def add_gr_read(b, name: str, stream: GrStream, w: GrWeights, *, wdtype: str = "
     assert not (rd.xl and rd.sh), "x_local is for the replicated GR (sharded: W_down has K 2048)"
     assert not rd.xl or RB >= 2, "GR x_local needs RB >= 2"
     rd.dg = 4 if rd.xl else 1
+    # QMK_GR_NOFF=1 (off by default): the norm off the critical path. The n feed is r (1 + w) without the norm scale S
+    # (sent before the cross-core r^2 reduction); gr_mid scales the 4 x_local K-group partials (group g = branch g) by
+    # S_g per batch row (gr_sfpu gr2_gsum_s). Needs x_local (RB >= 2), one glue half and one n-feed round.
+    rd.noff = os.environ.get("QMK_GR_NOFF", "0") == "1"
+    if rd.noff:
+        assert rd.xl and HV == 1 and not rd.sh, "QMK_GR_NOFF needs x_local W_down (QMK_GR_XL=1, RB >= 2) and HV 1"
     rd.nd = -(-(12 if rd.xl else 9) * 32 * RB // 1024)  # d: 9 chunks (x_local: h partials at 0..3, inj at 8..11)
     rd.nh = 1  # h: one chunk per core s < 8
     f = "fp32"
@@ -444,6 +450,7 @@ def add_gr_read(b, name: str, stream: GrStream, w: GrWeights, *, wdtype: str = "
     # the leader's gather buffer (same address on every glue core): 256 bf16 landing tiles, or a quarter (one branch per
     # round of the n feed) when B > 16 (512 KB at TR 32 does not fit next to x_land)
     rd.nrn = int(os.environ.get("QMK_GR_NRN", 1 if HV == 1 or rd.sh else 4))  # env: test the rounds at B <= 16
+    assert not rd.noff or rd.nrn == 1, "QMK_GR_NOFF: one n-feed round"
     gbytes = 64 * NBR // rd.nrn * 32 * tr * 2
     # per half: PT, SB, NB, DIN, HB, UIN, XB, YIN cycle once per half; INB, NF, C hold both halves
     cbs = dict(PT=cb("PT", f, 1), INB=cb("INB", f, HV * rd.ni, True), SB=cb("SB", f, 1, True),
