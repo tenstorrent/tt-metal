@@ -5092,6 +5092,53 @@ measured bank stream fell with the request size (576 B 19 GB/s, 1-2 KB 37, 2.3 K
     ratio 0.875 priced vs 0.968 measured, a TDP-activity mechanism of short 2D calls, open), tiny M=1024 +1.2 % (the
     old transposed plan runs 2.5 % higher clock, priced +1.0 %; its K loop measured 15 % shorter than priced, open),
     gdn_out M=1024 +0.7 %, qsa_merged M=1024 +0.6 % (inside the 1 % band).
+  - **ISR-7d (round 6): the busiest link from its eject and pass-through pages (landed, C++ + _pyref, replaces ISR-7a's
+    flat WR_LINK_CYC).** ISR-7a's 41 cycles per busiest-link page was the average of two kinds of page. On a link that
+    ends at a door (the busiest one in every 2D output here: a door row's last westbound hop), a page that leaves into
+    that door is held by it, WR_DOOR_CYC (45.8), and a page passing through takes its 33 flit cycles (WR_FLIT_CYC =
+    2048 / 64 + 1, NOC-1); the pass-through pages queue behind the eject pages (a writer's next pages wait for its
+    previous ones: tt-metal's barrier per subblock and the writer's single request queue): link = eject x 45.8 + pass x
+    33 (`out_write_loads` keeps every link's (eject, pass) pages, `out_write_cycles`). Stamps of link-bound output phases
+    (per-core, 258161 / 257713): gdn_out M=2048 640 + 420 pages, 43.2 k cycles priced vs 43.6 k measured; lm_head
+    M=1024 1024 + 672, 69.1 vs 70.4 k; qsa_merged 480 + 315, 32.4 vs 32.1 k; l70_ff1_p2k 741 + 399, 47.1 vs 47.9 k
+    (ISR-7a: 43.5 / 69.5 / 32.6 / 46.7). Tried and dropped: the in-place weight's flush-only writer (AMM_OUT_PERM_WB)
+    priced as sharing the link over both VCs (max(eject x 45.8, all x 33)): it fits l70_ff2_p4k in place (one
+    untransposed chunk, door-bound) but its picks measured slower on a09u08 (exabox 258269, vs the a9d14ea picks):
+    q27_qkvg_p2k 284.22 vs 274.88 us (+3.4 %), q27_down_p4k 655.73 vs 649.69 (+0.9 %), l70_ff2_p4k 413.25 vs 410.95
+    (+0.6 %). With one rule the only Galaxy CMP pick that moves from a9d14ea's is l70_ff2_p4k in place (two chunks,
+    one transposed; measured +0.65 %, 258275 a08u02); its single chunk's busiest-link bound (920 eject + 230 pass, 49.7 k) is
+    not reached:
+    measured compute-paced (row drift, below).
+  - **ff2's bf16-Dst saving (round 6 question 2): row drift (found, not priced).** The device's plan for l70_ff2_p4k
+    (in place) is one untransposed chunk, 11 x 10, pcm 13, pcn 6, ibw 14, sub 1x3, out_perm 8 (round 5's two-chunk
+    analysis was the offline prepared weight's plan). The model's last block is right on the slowest core (fp32 47.2 k
+    vs 49.2 k cycles, bf16 38.4 k vs 40.7 k: the saving 8.8 k vs 8.5 k). The grid rows drift: the last block starts at
+    326.4 us on row 9, 334.6-337.0 on rows 0-2, 343.6-346.4 on rows 3-5 and 346.0-348.0 on rows 6-8 (stamps 257781,
+    bf16 Dst; the rows' in0 DRAM reads run at different rates), so the writes of the early rows run 22 us before the
+    slowest row's last block: from the earliest first subblock to the last write 57.1 k cycles, compute-paced (the
+    writes end 0.7 k after the slowest core's compute). The model has one timeline (the slowest row's) and starts every
+    page's write at its last block, so the busiest link's bound (920 eject + 230 pass, 49.7 k) ends 6.5 us past the
+    bf16 compute end and hides the saving. Pricing it needs per-row in0 timelines (the model carries the rows' drift
+    only as the read concurrency rho): open, ISR-7e. Two other explanations are refuted by a door-bound probe at the
+    75 W clock (exabox 258281, a08u02, 0.80 GHz, K 512 N 4096 M 2048, one 7 x 12 chunk, per-core stamps): (a) the
+    in-place weight's flush-only writer serializes like the barrier writer (busiest link 912 eject + 228 pass: 48.1 k
+    cycles measured vs 49.3 k priced; both-VC sharing would be 41.8 k); (b) the door takes ~44.5 AICLK cycles per page
+    at 0.80 GHz (48.1 k - 228 x 33 over 912 pages), as at 1.35 GHz: it is NoC-side, not a DRAM-side 60.4 GB/s rate.
+    The prepared weight's writer on the same chunk: 58.2 k measured vs 53.5 k priced (798 eject + 513 pass; -8 %).
+  - **tiny M=1024 (round 6 question 1): no 15 % K-loop gap.** The round-5 note compared microseconds at different
+    clocks. Per-block stamps (258161, a08u02, 0.92 GHz) against the model at the same clock, the old transposed plan:
+    in1 ready every 3.44 k cycles measured vs 3.41 k priced (the in1 path: read 1.87 k + latency 0.28 k + multicast 1.03 k
+    + loop 0.2 k), compute starts 4136 / 7623 / 11076 / 14458 vs 3936 / 7241 / 11009 / 14436, compute end 19.78 k vs
+    18.99 k (-4 %: the last block's reload, 5.32 k vs 4.55 k, ISR-7b). The pick loss was the output phase: its busiest
+    link (128 eject + 84 pass) at ISR-7a's 41 = 8.7 k vs 8.6 k with ISR-7d, which with the clock (measured 2.5 % higher
+    than the untransposed plan, priced 1.1 %) makes ISR-7d pick the old transposed plan (29.6 vs 29.7 us priced; a marginal
+    price difference). Measured, the ISR-7d pick vs a9d14ea's: 29.71 vs 30.24 us (a08u02, 258275), 27.03 vs 27.25
+    (a09u08, 258269).
+  - **Validation (round 6 final code 009fabbabc0, ISR-7d).** Parity: cost 25662 / 0, og 3438, call path 540 / 350 / 24
+    on both grids GREEN; AMM_PARITY_DST16: cost 25660 / 0, og 3438, call path both grids GREEN, and the Galaxy grid with the d16 contour points GREEN; kargs 7 / 7 (6875 s). Galaxy (exabox 258275, a08u02, 75 W): 989
+    passed / 5 skipped, ccl 49 / 49, trace 54 / 54 equal (glxmesh not rerun: fused collectives price without out_px,
+    unchanged). Galaxy 75 W CMP (same job): every case below tt (l70_wo_p1k 0.942 with the default fp32 Dst on this
+    die), vs b87056f all <= 1.005 (l70_ff2_p4k 1.005, l8_qkv_p1k 1.003, g31_up_p1k 1.002).
   - **Validation (final code a9d14eab016: ISR-7a + the GLX d16 record).** Parity: cost 25662 / 0, og 3438, call path
     540 / 350 / 24 on the QB2 and Galaxy grids GREEN; with every weight's Dst bf16 (AMM_PARITY_DST16): cost 25660 / 0,
     og 3438, call path both grids GREEN, and the Galaxy grid with the GLX "fid|d16" contour points GREEN; kargs 7 / 7.
@@ -5992,6 +6039,11 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   the 80-core plan 54.93-55.37 at 0.88-0.90 (the pick is right on the die it is priced on); CMP there q27_o_p512 52.41
   vs b87056f 55.39 (0.946), l70_wo_p1k 49.94 vs tt 53.11 (0.940, default fp32 Dst) / b87056f 50.58 (0.987),
   l8_qkv_p1k 71.15 vs 71.02 (1.002).
+- **ISR-7e (open, round 6): the grid rows' drift in the 2D K loop.** The rows' in0 DRAM reads run at different rates
+  (l70_ff2_p4k in place, a09u08: last block start 326 us on row 9 .. 348 on rows 6-7); the model has one timeline (the
+  slowest row's) and starts every output write at its last block, so a link-bound output phase is priced later than
+  the hardware, whose early rows write during the late rows' K loop (ff2's bf16-Dst saving hidden: §2.24 ISR-7d). A
+  per-row in0 timeline (rows' read windows and their door shares) would price it.
 - **ISR-7b: the reload's own price.** In situ the fp32 reload costs 5.2 k / 13.7 k / 13.4 k cycles at 24 / 70 / 78
   tiles vs RELOAD_PTS' 3.2 k / 10.4 k / 11.6 k (lab points, MEAS_cp s4; above 32 tiles extrapolated), and the regular
   blocks are 3-4 % over; the bf16 reload is priced as fp32 - 113 per tile, so both formats carry the same absolute
