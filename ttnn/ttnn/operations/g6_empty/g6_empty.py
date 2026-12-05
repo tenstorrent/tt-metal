@@ -50,13 +50,16 @@ INPUT_TAGGERS = {
 
 
 # ---------------------------------------------------------------------------
-# 2. SUPPORTED (Phase 0)
+# 2. SUPPORTED
+#    "width_sharded" added at verification (drift fix): it is the same
+#    allocation call with the caller's L1 width-sharded memory_config; c3
+#    verified on device (exact shard spec, zero programs).
 # ---------------------------------------------------------------------------
 
 SUPPORTED = {
     "dtype": [ttnn.bfloat16],
     "layout": [ttnn.TILE_LAYOUT],
-    "out_scheme": ["interleaved"],
+    "out_scheme": ["interleaved", "width_sharded"],
 }
 
 

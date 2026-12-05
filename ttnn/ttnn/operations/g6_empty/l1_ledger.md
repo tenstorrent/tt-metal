@@ -34,5 +34,5 @@ Total bytes per tier: DRAM 0, NoC 0, L1 0, PCIe 0. Programs: 0.
 
 > Cheapest-traffic split considered: none needed. Allocation only moves 0 B on every tier.
 > Implemented: allocation only (the cheapest possible). Nothing is deferred on traffic grounds.
-> `width_sharded` is deferred only as a SUPPORTED-scope step, and it is the same zero-byte
-> allocation.
+> `width_sharded` was added to SUPPORTED at verification (same zero-byte allocation, the caller's
+> shard spec passed through); both regimes are built.
