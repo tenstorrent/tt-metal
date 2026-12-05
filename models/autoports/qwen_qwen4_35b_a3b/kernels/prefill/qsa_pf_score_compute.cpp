@@ -24,7 +24,7 @@ void kernel_main() {
     ScoreArgs a;
     QPF_READ_SCORE_ARGS(a)
     compute_kernel_hw_startup(CB_Q, CB_KC, CB_SC);
-    for (uint32_t k = a.me; k < a.ntr; k += a.NC) {
+    QPF_FOR_ROWS(a, k) {
         const uint32_t nj = row_tiles(a, k);
         if (nj == 0) {
             continue;

@@ -12,7 +12,11 @@
 // past every row's position are copies of one constant all-masked tile.
 // Runtime args: sc_addr, sc_page (Gp * 4), mask_addr, dbg_addr (0 = off; [nrows, 16] u32: tau, gcut, cg, sparse), p0,
 // nvalid, nrows, Tp, rid, nr, scratch offset in CB 0, gmax, bf8 (mask tile format), phase (timing bounds only, 0 in
-// use: bit 0 skips the selection (sparse rows attend densely), bit 1 skips the mask tiles).
+// use: bit 0 skips the selection (sparse rows attend densely), bit 1 skips the mask tiles), mode, bits_addr, chip,
+// nchip. mode 0: selection + mask of every tile-row. mode 1 (rows split across chips): the selection of this chip's
+// tile-rows k = chip (mod nchip) only, its bit rows -> bits (this chip's [nrows / nchip, gmax / 32] u32, local tile-row
+// k / nchip), no mask. mode 2: the mask of every tile-row from the all-gathered bits ([nrows, gmax / 32]: row i of
+// tile-row k at (k % nchip) * nrows / nchip + (k / nchip) * 32 + i % 32), no selection.
 #include <cstdint>
 
 #include "api/dataflow/dataflow_api.h"
@@ -58,6 +62,10 @@ void kernel_main() {
     const uint32_t bf8 = get_arg_val<uint32_t>(12);  // 1: mask tiles bfp8_b (1088 B), 0: bf16 (2048 B)
     const uint32_t tsz = bf8 ? 1088 : 2048;
     const uint32_t phase = get_arg_val<uint32_t>(13);
+    const uint32_t mode = get_arg_val<uint32_t>(14);
+    const uint32_t bits_addr = get_arg_val<uint32_t>(15);
+    const uint32_t chip = get_arg_val<uint32_t>(16);
+    const uint32_t nchip = get_arg_val<uint32_t>(17);
 
     const uint32_t bw = gmax / 32;  // selection bit words per row
     const uint32_t keys_a = scr;
@@ -95,9 +103,21 @@ void kernel_main() {
     }
     uint32_t tb = 0;               // next tile buffer
 
-    for (uint32_t k = rid; k < nrows / 32; k += nr) {
+    const uint32_t ntr = nrows / 32;
+    for (uint32_t t = rid;; t += nr) {
+        const uint32_t k = mode == 1 ? chip + nchip * t : t;  // tile-row
+        if (k >= ntr) {
+            break;
+        }
         uint32_t pr[32], cgr[32], spr[32];
-        noc_async_write_barrier();  // dbg rows of the previous tile-row are out
+        noc_async_write_barrier();  // dbg / bit rows of the previous tile-row are out
+        if (mode == 2) {            // this tile-row's selection bits (all-gathered)
+            const uint32_t g0row = (k % nchip) * (nrows / nchip) + (k / nchip) * 32;
+            for (uint32_t r = 0; r < 32; r++) {
+                noc_async_read(pg(bits_addr, bw * 4, g0row + r, 0), bits_a + r * bw * 4, bw * 4);
+            }
+            noc_async_read_barrier();
+        }
         for (uint32_t r = 0; r < 32; r++) {
             const uint32_t i = 32 * k + r;
             const uint32_t p = i < nvalid ? p0 + i : 0;
@@ -105,7 +125,9 @@ void kernel_main() {
             pr[r] = p;
             cgr[r] = cg;
             uint32_t tau = 0, gcut = 0, sparse = 0;
-            if (cg > TOPK && !(phase & 1)) {
+            if (mode == 2) {
+                sparse = (cg > TOPK && !(phase & 1)) ? 1 : 0;
+            } else if (cg > TOPK && !(phase & 1)) {
                 sparse = 1;
                 noc_async_read(pg(sc_addr, sc_page, i, 0), keys_a, cg * 4);
                 noc_async_read_barrier();
@@ -174,7 +196,7 @@ void kernel_main() {
                 }
             }
             spr[r] = sparse;
-            if (dbg_addr) {
+            if (dbg_addr && mode != 2) {
                 volatile tt_l1_ptr uint32_t* d = dbg + 16 * r;
                 d[0] = tau;
                 d[1] = gcut;
@@ -182,6 +204,12 @@ void kernel_main() {
                 d[3] = sparse;
                 noc_async_write(dbg_a + 64 * r, pg(dbg_addr, 64, i, 0), 64);
             }
+        }
+        if (mode == 1) {  // bit rows of this tile-row -> this chip's share (local tile-row t)
+            for (uint32_t r = 0; r < 32; r++) {
+                noc_async_write(bits_a + r * bw * 4, pg(bits_addr, bw * 4, t * 32 + r, 0), bw * 4);
+            }
+            continue;
         }
         // mask tiles: all key tiles of the tile-row (SDPA ignores the block map, streaming every block, when its
         // K/V chains win: < ~40 % of the blocks masked, e.g. a later query chunk against the whole context)

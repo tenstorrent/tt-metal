@@ -51,8 +51,14 @@ def dev_selection(ttnn, qp, S):
     """per row: (sparse, cg, selected group set) from the debug words + device scores (chip 0)"""
     rows = []
     for ci, (seld, sc) in enumerate(zip(qp.dbg["sel"], qp.dbg["scores"])):
-        sw = chips(ttnn, seld)[0].reshape(-1, 16).to(torch.int64) & 0xFFFFFFFF
-        scf = chips(ttnn, sc)[0].float().reshape(sw.shape[0], -1) if sc is not None else None
+        split = qp.dbg.get("split", [False] * (ci + 1))[ci]
+        sws = [t.reshape(-1, 16).to(torch.int64) & 0xFFFFFFFF for t in chips(ttnn, seld)]
+        scs = [t.float().reshape(sws[0].shape[0], -1) for t in chips(ttnn, sc)] if sc is not None else None
+        nd = len(sws)
+        # rows split across chips: row i was selected (and scored) on chip (i // 32) % nd only
+        sw = torch.stack([sws[(i // 32) % nd if split else 0][i] for i in range(sws[0].shape[0])])
+        scf = (torch.stack([scs[(i // 32) % nd if split else 0][i] for i in range(sw.shape[0])])
+               if scs is not None else None)  # fmt: skip
         for i in range(sw.shape[0]):
             tau, gcut, cg, sp = (int(v) for v in sw[i, :4])
             if not sp:
@@ -664,7 +670,8 @@ def run_time(ttnn, mesh, args):
                     ("ttnn prologue + score kernel + RM mask", dict(score_kernel=True, mask_tiles=False,
                                                                     prologue_kernel=False)),
                     ("all kernels, bf16 tile mask", dict(mask_bf8=False)),
-                    ("all kernels (prologue, score, bf8 tile mask)", dict())]  # fmt: skip
+                    ("all kernels (prologue, score, bf8 tile mask)", dict()),
+                    ("all kernels, rows NOT split across chips (QSA_PF_NOSPLIT)", dict(nosplit=True))]  # fmt: skip
         variants += [(f"all kernels, SDPA chunks {qk}", dict(sdpa_chunks=qk)) for qk in args.sdpa_chunks]
         if args.bounds:  # timing bounds (outputs wrong): which part of select + mask / SDPA costs what
             variants += [("BOUND selt: no selection (mask tiles only)", dict(bound={"selt_phase": 1})),
@@ -677,12 +684,16 @@ def run_time(ttnn, mesh, args):
                          ("all kernels, weights gathered from the decode bf8 Matvecs",
                           dict(dense_src={3: decode_matvecs(ttnn, mesh, hw)}))]  # fmt: skip
         if S > 8192:  # the row-major-mask path takes > 1 s there; bf16 tile mask measured (201-203 ms at 32K)
-            variants = variants[3:]
+            variants = [v for v in variants if "RM mask" not in v[0] and "bf16 tile mask" not in v[0]]
         if args.bounds_only:
-            variants = [v for v in variants if v[0].startswith("BOUND") or v[0].startswith("all kernels (")]
+            variants = [v for v in variants if v[0].startswith("BOUND") or v[0].startswith("all kernels (")
+                        or "NOT split" in v[0]]  # fmt: skip
         for name, kw in variants:
             try:
+                kw = dict(kw)
+                nosplit = kw.pop("nosplit", False)
                 qp = QsaPrefill(mesh, st, layers=[3], host_w={3: hw}, **kw)
+                qp.split = qp.split and not nosplit
                 qp(3, xd, slot=0, pos0=0, S=S)  # compile / L1 fit check
             except Exception as e:  # noqa: BLE001  (a variant that does not fit is reported, the others still run)
                 print(f"S={S} [{name}]: FAILED to run: {str(e).splitlines()[0][:200]}")

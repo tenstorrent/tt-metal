@@ -23,7 +23,7 @@ void kernel_main() {
     noc_async_read(get_noc_addr_from_bank_id<true>(0, a.bt_addr), bt, (a.nbt * 4 + 63) / 64 * 64);
     noc_async_read_barrier();
     volatile tt_l1_ptr uint32_t* btv = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(bt);
-    for (uint32_t k = a.me; k < a.ntr; k += a.NC) {
+    QPF_FOR_ROWS(a, k) {
         const uint32_t nj = row_tiles(a, k);
         if (nj == 0) {
             continue;
@@ -51,7 +51,7 @@ void kernel_main() {
         }
     }
 #else
-    for (uint32_t k = a.me; k < a.ntr; k += a.NC) {
+    QPF_FOR_ROWS(a, k) {
         const uint32_t nj = row_tiles(a, k);
         for (uint32_t j = 0; j < nj; j++) {
             cb_wait_front(CB_SC, 1);

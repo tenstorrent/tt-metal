@@ -9,7 +9,8 @@
 // NCRISC: score tile -> 64 face-row segments of 64 B into the ROW_MAJOR score rows.
 // Shared runtime args (all RISCs): me, NC, nrow_tiles (chunk tile-rows), c0 (chunk's first row, chunk-local to the
 // call), p0 (position of call row 0), S (valid rows of the call), G (complete groups of the context), iq_addr, Spt
-// (tile-rows of q_idx per head), kc_addr, bt_addr (u32 row of block ids), nbt (entries), sc_addr, Gp.
+// (tile-rows of q_idx per head), kc_addr, bt_addr (u32 row of block ids), nbt (entries), sc_addr, Gp, chip, nchip
+// (rows split across chips: this chip does the tile-rows k = chip (mod nchip); 0, 1 = all).
 #pragma once
 #include <cstdint>
 
@@ -18,7 +19,7 @@ constexpr uint32_t CB_Q = 0, CB_KC = 1, CB_SC = 2, CB_SCR = 3;
 constexpr uint32_t TOPK_G = 512;
 
 struct ScoreArgs {
-    uint32_t me, NC, ntr, c0, p0, S, G, iq_addr, Spt, kc_addr, bt_addr, nbt, sc_addr, Gp;
+    uint32_t me, NC, ntr, c0, p0, S, G, iq_addr, Spt, kc_addr, bt_addr, nbt, sc_addr, Gp, chip, nchip;
 };
 
 #define QPF_READ_SCORE_ARGS(a)             \
@@ -35,7 +36,12 @@ struct ScoreArgs {
     a.bt_addr = get_arg_val<uint32_t>(10); \
     a.nbt = get_arg_val<uint32_t>(11);     \
     a.sc_addr = get_arg_val<uint32_t>(12); \
-    a.Gp = get_arg_val<uint32_t>(13);
+    a.Gp = get_arg_val<uint32_t>(13);      \
+    a.chip = get_arg_val<uint32_t>(14);    \
+    a.nchip = get_arg_val<uint32_t>(15);
+
+// this core's tile-rows of the chunk (of this chip's share)
+#define QPF_FOR_ROWS(a, k) for (uint32_t k = (a).chip + (a).nchip * (a).me; k < (a).ntr; k += (a).nchip * (a).NC)
 
 // group tiles of chunk tile-row k: the complete groups of its last valid row (0 = not sparse: skipped)
 inline uint32_t row_tiles(const ScoreArgs& a, uint32_t k) {

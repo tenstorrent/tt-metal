@@ -110,6 +110,10 @@ class QsaPrefill:
         if os.environ.get("QSA_PF_OWN_W", "0") == "1":
             dense_src = None
         self.nobucket = os.environ.get("QSA_PF_NOBUCKET", "0") == "1"
+        #   QSA_PF_NOSPLIT=1  every chip scores and selects every row (the indexer is replicated: 4x the work); default:
+        #                     each chip its quarter of the tile-rows, the selection bits all-gathered, every chip the
+        #                     whole mask from them
+        self.split = os.environ.get("QSA_PF_NOSPLIT", "0") != "1"
         # timing bounds only (wrong outputs): {"selt_phase": bit 0 no selection, bit 1 no mask tiles; "sdpa": "causal"
         # (is_causal, no mask) | "nomask_full" (no mask, not causal)}
         self.bound = bound or {}
@@ -235,6 +239,14 @@ class QsaPrefill:
         return self._rep(t.reshape(npg, 256).to(torch.int32), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT), n
 
     # -------------------------------------------------------------------------------------------- kernels
+    def _mesh(self, prog_fn):
+        """per-chip programs: prog_fn(chip) -> ProgramDescriptor, chip c at mesh coordinate (0, c)"""
+        mpd = ttnn.MeshProgramDescriptor()
+        for c in range(self.ndev):
+            m = ttnn.MeshCoordinate(0, c)
+            mpd[ttnn.MeshCoordinateRange(m, m)] = prog_fn(c)
+        return mpd
+
     def _dm_program(self, src, args_fn, scr_bytes):
         """one DM kernel source on BRISC and NCRISC of every core; args_fn(core_index, risc) -> runtime args;
         CB 0 = scratch of 2 x scr_bytes (one half per RISC)"""
@@ -291,12 +303,22 @@ class QsaPrefill:
         io = [scores if scores is not None else self._dummy()] + ([dbg] if dbg is not None else []) + [mask]
         ttnn.generic_op(io, self._dm_program("qsa_pf_sel.cpp", args, scr))
 
-    def _score(self, iq, kc, btd, nbt, scores, c0, n, pos0, S, G, Gp, Sp):
+    def _score(self, iq, kc, btd, nbt, scores, c0, n, pos0, S, G, Gp, Sp, split=False):
+        if split:  # chip c: tile-rows k = c (mod ndev)
+            mpd = self._mesh(
+                lambda c: self._score_prog(iq, kc, btd, nbt, scores, c0, n, pos0, S, G, Gp, Sp, c, self.ndev)
+            )
+            ttnn.generic_op([iq, kc, btd, scores], mpd)
+        else:
+            ttnn.generic_op([iq, kc, btd, scores], self._score_prog(iq, kc, btd, nbt, scores, c0, n, pos0, S, G, Gp, Sp,
+                                                                     0, 1))  # fmt: skip
+
+    def _score_prog(self, iq, kc, btd, nbt, scores, c0, n, pos0, S, G, Gp, Sp, chip, nchip):
         """fused indexer scores of the chunk's sparse tile-rows -> scores [n, Gp] fp32 ROW_MAJOR (qsa_pf_score*)"""
         NC = len(self.cores)
         ntr = n // 32
         base = [NC, ntr, c0, pos0, S, G, iq.buffer_address(), Sp // 32, kc.buffer_address(), btd.buffer_address(),
-                nbt, scores.buffer_address(), Gp]  # fmt: skip
+                nbt, scores.buffer_address(), Gp, chip, nchip]  # fmt: skip
         rt = ttnn.RuntimeArgs()
         for i, c in enumerate(self.cores):
             rt[c.x][c.y] = [i] + base
@@ -329,10 +351,30 @@ class QsaPrefill:
             semaphores=[],
             cbs=cbs,
         )
-        ttnn.generic_op([iq, kc, btd, scores], prog)
+        return prog
 
-    def _select_tiles(self, scores, mask, dbg, p0, nvalid, nrows, Tp, gmax, qc, kc):
-        """selection + the additive mask as bf16 TILES (qsa_pf_selt.cpp)"""
+    def _select_tiles(self, scores, mask, dbg, p0, nvalid, nrows, Tp, gmax, qc, kc, split=False):
+        """selection + the additive mask as bf16 / bfp8_b TILES (qsa_pf_selt.cpp). split: each chip selects its
+        tile-rows (mode 1) -> bit rows all-gathered -> every chip the whole mask from them (mode 2)"""
+        if split:
+            bw = gmax // 32
+            loc = ttnn.empty([1, 1, nrows // self.ndev, bw], ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, self.mesh,
+                             ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
+            io = [scores] + ([dbg] if dbg is not None else []) + [loc]
+            ttnn.generic_op(io, self._mesh(lambda c: self._selt_prog(scores, loc, dbg, p0, nvalid, nrows, Tp, gmax, 1,
+                                                                     loc, c)))  # fmt: skip
+            allb = ttnn.all_gather(loc, 2, cluster_axis=1, topology=ttnn.Topology.Linear,
+                                   memory_config=ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
+            ttnn.deallocate(loc)
+            ttnn.generic_op([allb, mask], self._selt_prog(None, mask, None, p0, nvalid, nrows, Tp, gmax, 2, allb, 0))
+            ttnn.deallocate(allb)
+            return
+        io = [scores if scores is not None else self._dummy()] + ([dbg] if dbg is not None else []) + [mask]
+        ttnn.generic_op(io, self._selt_prog(scores, mask, dbg, p0, nvalid, nrows, Tp, gmax, 0, None, 0))
+
+    def _selt_prog(self, scores, mask, dbg, p0, nvalid, nrows, Tp, gmax, mode, bits, chip):
+        """qsa_pf_selt.cpp program; mode 0 select + mask, 1 select this chip's tile-rows -> bits, 2 mask from bits;
+        `mask` = the output tensor (mode 1: the bits; its address is not read)"""
         nr = 2 * len(self.cores)
         assert gmax < 65536 and gmax % 32 == 0
         scr = rup(2 * gmax * 4 + 65536 + 2048 + 32 * gmax // 8 + 8 * 2048 + 2048 + 2048, 64)
@@ -342,10 +384,10 @@ class QsaPrefill:
         def args(i, risc):
             return [sca, gmax * 4, mask.buffer_address(), dbg.buffer_address() if dbg is not None else 0, p0, nvalid,
                     nrows, Tp, 2 * i + risc, nr, risc * scr, gmax, int(mask.dtype == ttnn.bfloat8_b),
-                    self.bound.get("selt_phase", 0)]  # fmt: skip
+                    self.bound.get("selt_phase", 0), mode, bits.buffer_address() if bits is not None else 0, chip,
+                    self.ndev]  # fmt: skip
 
-        io = [scores if scores is not None else self._dummy()] + ([dbg] if dbg is not None else []) + [mask]
-        ttnn.generic_op(io, self._dm_program("qsa_pf_selt.cpp", args, scr))
+        return self._dm_program("qsa_pf_selt.cpp", args, scr)
 
     def _prologue(self, xw, rope, wt, Sp):
         """norms / RoPE / casts of the projections (qsa_pf_pro*) -> q16 [1,4,Sp,256] bf16, kv [1,1,Sp,512] bf16
@@ -629,10 +671,14 @@ class QsaPrefill:
                 (pos0 + c0 + n) // 4 if self.nobucket else Tp // 4
             ) > R.TOPK_G  # by the bucket, not the position: one program set per bucket
             scores = None
+            # rows split across the chips (by tile-row mod ndev) for the scores and the selection
+            split = (self.split and sparse and self.score_kernel and self.mask_tiles and self.ndev > 1
+                     and n % (32 * self.ndev) == 0)  # fmt: skip
+            self.last_split = split
             if sparse and self.score_kernel:
                 # every column the selection reads is written by the kernel (no zero fill: 64 MB / chunk at 32K)
                 scores = ttnn.empty([1, 1, n, Gp], FP32, ttnn.ROW_MAJOR_LAYOUT, self.mesh, ttnn.DRAM_MEMORY_CONFIG)
-                self._score(iq, st["kc"], P["btd"], P["nbt"], scores, c0, n, pos0, S, G, Gp, Sp)
+                self._score(iq, st["kc"], P["btd"], P["nbt"], scores, c0, n, pos0, S, G, Gp, Sp, split=split)
             elif sparse:
                 iqc = ttnn.slice(iq, (0, 0, c0, 0), (1, 4, c0 + n, 128))
                 sc = ttnn.relu(ttnn.matmul(iqc, kcT, dtype=FP32, compute_kernel_config=self.ck_mm))  # [1,4,n,Gp]
@@ -646,7 +692,8 @@ class QsaPrefill:
                 qc, kc_ = (128 if n % 128 == 0 else 32), 128
             if self.mask_tiles:
                 mask = ttnn.empty([1, 1, n, Tp], self.mask_dtype, ttnn.TILE_LAYOUT, self.mesh, ttnn.DRAM_MEMORY_CONFIG)
-                self._select_tiles(scores, mask, seld, pos0 + c0, max(0, min(n, S - c0)), n, Tp, Gp, qc, kc_)
+                self._select_tiles(scores, mask, seld, pos0 + c0, max(0, min(n, S - c0)), n, Tp, Gp, qc, kc_,
+                                   split=split)  # fmt: skip
             else:
                 mask = self._zeros((1, 1, n, Tp), BF16, ttnn.ROW_MAJOR_LAYOUT)
                 self._select(scores, mask, seld, pos0 + c0, max(0, min(n, S - c0)), n, Tp, Gp)
@@ -655,6 +702,9 @@ class QsaPrefill:
                 dbg.setdefault("mask", []).append(mask)
                 dbg.setdefault("sel", []).append(seld)
                 dbg.setdefault("scores", []).append(scores)
+                dbg.setdefault("split", []).append(
+                    split
+                )  # split: row i's debug words / scores on chip (i // 32) % ndev
             self._mark("select + mask")
             nq, nk = n // qc, Tp // kc_
             bm = torch.zeros(1, 1, nq, nk, dtype=torch.int32)
