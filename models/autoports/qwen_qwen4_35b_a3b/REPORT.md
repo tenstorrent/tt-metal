@@ -37,6 +37,20 @@ The floor is the real-union floor from the table above, taken at 32768 for the 3
 | 16 | 4096  | 20.035            | 799   | 0.36                     | 19.587             | +0.45 ms (+2.3%) |
 | 16 | 32000 | 24.286            | 659   | 0.30                     | 23.516             | +0.77 ms (+3.3%) |
 
+QSA cores (341b5f3af97): QMK_QSA_MIN_CORES defaults to 64 at 8 <= B <= 16. That gives 59 QSA cores at B=8 and 43 at
+B=16, against 23 before. It passed three gates: SAME vs NEIGHBORS rows bitwise on layers 3 and 39 over 108 steps, and
+the traced tie gate at B=8 and B=16. Timings below are distinct tokens, IDDEAL on, mc64_gate, snapshot 646a43276a8,
+run back to back with the old default:
+
+| B  | ctx   | ms/step (release, 64) | tok/s | util vs real-union floor | ms/step with 23 cores | change |
+|----|-------|-----------------------|-------|--------------------------|-----------------------|--------|
+| 8  | 4096  | 12.696                | 630   | 0.38                     | 13.615                | -6.7%  |
+| 8  | 32000 | 14.038                | 570   | 0.35                     | 15.890                | -11.7% |
+| 16 | 4096  | 18.547                | 863   | 0.38                     | 19.740                | -6.0%  |
+| 16 | 32000 | 21.075                | 759   | 0.34                     | 23.981                | -12.1% |
+
+The 23-core runs repeat t91's IDDEAL-on numbers to within 1.1-1.5%, which is the run-to-run noise.
+
 IDDEAL (MoE expert-id dealing, 08b0a65801c) is the cost of batch invariance at B > 1. It deals each expert's partial
 to the reader group `id % 3` (a fixed summation order per row) instead of by union position. That makes groups
 unbalanced, and a group can be empty. The cost is 0.45-0.77 ms/step (2-5%; 9-17 us per layer program in the single-layer
