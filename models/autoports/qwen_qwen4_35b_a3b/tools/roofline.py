@@ -63,6 +63,33 @@ def decode_bytes(batch, ctx, prec, union=None):
     return d
 
 
+def program_bytes(batch, ctx, prec, union=None):
+    """bytes per chip per step, by decode program (one GDN layer, one QSA layer, the PLE program, the head) and by
+    part inside it: the per-program split of decode_bytes (40 GDN/QSA layers + PLE + head sum to its total)."""
+    u = union if union is not None else expected_union(batch)
+    dn, gr, ex = DT[prec["dense"]], DT[prec["gr"]], DT[prec["expert"]]
+    common = {
+        "gr_attn": GR * gr / CHIPS,
+        "gr_mlp": GR * gr / CHIPS,
+        "router": 256 * H * DT[prec["router"]] / CHIPS,
+        "shared": (3 * 512 * H + H) * dn / CHIPS,
+        "experts": u * P["expert"] * ex / CHIPS,
+    }
+    gdn = {"gdn_w": P["gdn"] / N_GDN * dn / CHIPS, "gdn_state": batch * (32 // CHIPS) * 128 * 128 * DT[prec["state"]]}
+    sel = min(ctx, 2051)
+    qsa = {
+        "qsa_w": P["qsa"] / N_QSA * dn / CHIPS,
+        "kv": batch * sel * 2 * 256 * DT[prec["kv"]],
+        "indexer_k": batch * (ctx / 4) * 128 * DT[prec["kv"]] / CHIPS,
+    }
+    return {
+        "gdn_layer": {**common, **gdn},
+        "qsa_layer": {**common, **qsa},
+        "ple": {"ple": P["ple"] * dn / CHIPS},
+        "head": {"final_mix": 2 * 256 * 4 * H * gr / CHIPS, "lm_head": P["lm_head"] * DT[prec["lm_head"]] / CHIPS},
+    }
+
+
 def prefill_tiles(Ltok, union_tokens_per_expert=None):
     """Tile matmuls on the busiest chip for a prompt of Ltok tokens (TP=4 split of every projection)."""
     m = math.ceil(Ltok / 32)
@@ -106,9 +133,26 @@ def main():
     ap.add_argument("--cores", type=int, default=110)
     ap.add_argument("--prefill-s", type=float)
     ap.add_argument("--len", type=int)
+    ap.add_argument("--programs", action="store_true", help="per-program / per-part floors at --batch / --ctx (us)")
     a = ap.parse_args()
     prec = dict(dense=a.dense, expert=a.expert, gr=a.gr, router="bf16", lm_head=a.lm_head, kv=a.kv, state=a.state)
     spec = json.load(open(a.spec))
+    if a.programs and a.batch and a.ctx:
+        pb = program_bytes(a.batch, a.ctx, prec, a.union)
+        tot = 0.0
+        for name, parts in pb.items():
+            n = {"gdn_layer": N_GDN, "qsa_layer": N_QSA}.get(name, 1)
+            sb = sum(parts.values())
+            tot += n * sb
+            ps = " ".join(f"{k} {v / 1e3:.0f} KB {v / DRAM_BPS * 1e6:.2f} us" for k, v in parts.items())
+            print(
+                f"b={a.batch} ctx={a.ctx} {name:9s} x{n:2d}: {sb / 1e6:7.3f} MB/chip {sb / DRAM_BPS * 1e6:7.2f} us  [{ps}]"
+            )
+        ref = sum(decode_bytes(a.batch, a.ctx, prec, a.union).values())
+        print(
+            f"b={a.batch} ctx={a.ctx} step: {tot / 1e6:.1f} MB/chip {tot / DRAM_BPS * 1e3:.3f} ms (decode_bytes {ref / 1e6:.1f} MB)"
+        )
+        return
     if a.step_ms and a.batch and a.ctx:
         d = decode_bytes(a.batch, a.ctx, prec, a.union)
         tot = sum(d.values())
