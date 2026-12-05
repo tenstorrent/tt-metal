@@ -75,6 +75,16 @@ if [ -r /etc/resolv.conf ]; then
 fi
 
 # ── nydusd config (one dedicated nydusd per image, FUSE driver, registry backend) ──
+# nydusd v2.4.x explicitly calls reqwest's .no_proxy() when backend.config.proxy.url
+# is empty, ignoring HTTP_PROXY/HTTPS_PROXY env vars. Forward the runner's proxy
+# into nydusd's config so self-hosted runners behind an egress proxy can fetch blobs.
+PROXY_URL="${NYDUS_PROXY_URL:-${HTTPS_PROXY:-${https_proxy:-${HTTP_PROXY:-${http_proxy:-}}}}}"
+PROXY_JSON=""
+if [ -n "$PROXY_URL" ]; then
+  echo "Configuring nydusd backend proxy: ${PROXY_URL}"
+  PROXY_JSON=$(printf ',\n        "proxy": {\n          "url": "%s",\n          "fallback": false\n        }' "$PROXY_URL")
+fi
+
 sudo tee "${CONF_DIR}/nydusd-config.fusedev.json" > /dev/null << EOF
 {
   "device": {
@@ -83,7 +93,7 @@ sudo tee "${CONF_DIR}/nydusd-config.fusedev.json" > /dev/null << EOF
       "config": {
         "timeout": 60,
         "connect_timeout": 10,
-        "retry_limit": 3
+        "retry_limit": 3${PROXY_JSON}
       }
     },
     "cache": {
