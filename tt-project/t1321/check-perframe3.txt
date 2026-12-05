@@ -1,4 +1,4 @@
-check-perframe3.txt  the chat's perframe.py (918e87ffbc6dfebf) as it is now, 05:29 PST 2026-12-05
+check-perframe3.txt  the chat's perframe.py (21c036a2dd368667) as it is now, 07:34 PST 2026-12-05
 --- seed 44, MARGIN=0 (whole frame, the rule's D)
 v13-s44-pin.mp4 frames 243 still 86% flicker 0.53
   frame :     0     1     2     3     4     5     6     8    10    12    16    24    48   120

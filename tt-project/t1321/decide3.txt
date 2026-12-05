@@ -29,10 +29,15 @@ DECISION 2: why Console's frame 0 reads sharper than the picture (raw23 D at fra
   v13 seed 43: raw23 1.26 against Console 1.34 (-6.3%): within 10% yes; Console-header recipe 1.25 (-6.6%)
       beside the rule, with the 16-pixel border left out (D16): raw23 1.26 against Console 1.22 (+3.4%): within 10% yes
   v13: within 10% on 3 of 3 seeds
-  v12: no rows (not rendered)
+  v12 seed 44: raw23 1.28 against Console 1.34 (-4.2%): within 10% yes; Console-header recipe 1.28 (-4.3%)
+      beside the rule, with the 16-pixel border left out (D16): raw23 1.28 against Console 1.22 (+5.2%): within 10% yes
+  v12 seed 42: raw23 1.29 against Console 1.34 (-3.4%): within 10% yes; Console-header recipe 1.29 (-3.3%)
+      beside the rule, with the 16-pixel border left out (D16): raw23 1.29 against Console 1.22 (+6.2%): within 10% yes
+  v12 seed 43: raw23 1.29 against Console 1.34 (-4.2%): within 10% yes; Console-header recipe 1.29 (-3.9%)
+      beside the rule, with the 16-pixel border left out (D16): raw23 1.28 against Console 1.22 (+5.7%): within 10% yes
+  v12: within 10% on 3 of 3 seeds
 
 DECISION 3: adapter v1.2 against v1.3 (raw arm, mean over frames 8, 24, 120 of D and of H(fur))
-  no v1.2 rows: v1.2 was not rendered; decisions 2 and 3 are answered for v1.3 only (the rule's last line of decision 3)
-  beside it, not the rule's pair: seed 44 Console's clip (v1.2 on its own stack) D 1.44, H(fur) 2.06; ours v1.3 at Console's export recipe D 1.68, H(fur) 2.36
-  beside it, not the rule's pair: seed 42 Console's clip (v1.2 on its own stack) D 1.43, H(fur) 1.94; ours v1.3 at Console's export recipe D 1.64, H(fur) 2.16
-  beside it, not the rule's pair: seed 43 Console's clip (v1.2 on its own stack) D 1.40, H(fur) 1.67; ours v1.3 at Console's export recipe D 1.91, H(fur) 2.33
+  seed 44: D 1.39 against 1.72 (-19.1%), H(fur) 1.97 against 2.47 (-20.4%): softer
+  seed 42: D 1.34 against 1.75 (-23.0%), H(fur) 1.75 against 2.26 (-22.7%): softer
+  seed 43: D 1.33 against 1.98 (-32.4%), H(fur) 1.58 against 2.54 (-37.9%): softer
