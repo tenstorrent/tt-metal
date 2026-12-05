@@ -158,4 +158,4 @@ tt-run <the workload's options> $TT_METAL_HOME/build/tools/fabric_capture --capt
 tt-run <the workload's options> $TT_METAL_HOME/build/tools/fabric_decode --capture-id <id>
 ```
 
-See capture's [README](capture/README.md) for its options and output, and `fabric_decode --help` for decode's.
+See capture's [README](capture/README.md) and decode's [README](decode/README.md) for their options and output.
