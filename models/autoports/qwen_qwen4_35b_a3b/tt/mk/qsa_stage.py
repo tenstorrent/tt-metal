@@ -76,7 +76,8 @@ FP32, BF16, U32 = ttnn.float32, ttnn.bfloat16, ttnn.uint32
 KC_PAGES = int(os.environ.get("QSA_KC_PAGES", "32"))  # CB_KC request (tiles); it aliases OST (96 KB): <= 48 free
 SCR_BYTES = 32768
 N_SEM = 7
-# top-k round-1 histogram reducers (qsa_common.hpp QSA_RED_MODE): 0 off, 1 two dependent pulls, 2 one pull per reducer
+# top-k round-1 histogram reducers (qsa_common.hpp QSA_RED_MODE): 0 off, 1 two dependent pulls, 2 one pull per reducer,
+# 3 reducers push to the owner
 RED_MODE = int(os.environ.get("QSA_RED", "0"))
 # W4: selection straight to the attention cores + Q read before barrier 2 (qsa_common.hpp QSA_W4)
 W4 = int(os.environ.get("QSA_W4", "1"))

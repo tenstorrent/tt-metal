@@ -98,7 +98,9 @@ constexpr uint32_t H1F = 0, H1C = 1024, H2F = 1056, H2C = 2080, H3F = 2112, H3C 
 constexpr uint32_t OWN_WORDS = HREP + 4 * 64;
 constexpr uint32_t NRED = 8;  // histogram reducer cores (Plan::red)
 // reducer mode (define QSA_RED_MODE, env QSA_RED at build): 0 off, 1 two dependent pulls (coarse, then the threshold's
-// fine block), 2 one pull per reducer (round-1 fine + coarse words, 4.2 KB) summed on the owner
+// fine block), 2 one pull per reducer (round-1 fine + coarse words, 4.2 KB) summed on the owner, 3 PUSH: each reducer
+// waits for its contributors (their SEM_PART increments on it) and writes its 4.2 KB into the owner's KV_RED slot (no
+// pull round trip on the owner's path; the owner's round-1 wait counts NRED reducers instead of the contributors)
 #ifndef QSA_RED_MODE
 #define QSA_RED_MODE 0
 #endif
@@ -206,7 +208,7 @@ struct Plan {
     // 1 + c % NRED instead of the owner (the owner's NoC endpoint serializes the atomics), the owner pulls the sums
     // OFF: measured round 1 -2.4 / -9.5 µs (4K / 32K) but the owner's two dependent pulls added ~6.5 µs to round 2
     // (net +5 / -1); kept for a one-shot pull (coarse + all fine bins in one read per reducer)
-    uint32_t red() const { return (QSA_RED_ON && Bh == 1 && NC >= 24) ? NRED : 0; }
+    uint32_t red() const { return (QSA_RED_ON && Bh == 1 && NC >= (QSA_RED_MODE == 3 ? 2 * NRED : 24)) ? NRED : 0; }
     bool w4() const { return QSA_W4 && Bh == 1 && qp == 1; }
     uint32_t p2_user(uint32_t c, uint32_t& mask) const {
         uint32_t v = B;

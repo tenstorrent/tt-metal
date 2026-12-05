@@ -561,17 +561,20 @@ QSA_HOT void red_pull(const Ctx& x, uint32_t off, uint32_t n) {
     }
 }
 
-#if QSA_RED_MODE == 2
-// owner, one-pull reducer mode: each reducer's round-1 words [H1F, H1C + 32) in one read; the coarse sums, then the
-// fine sums of the threshold's coarse block only (radix_pick reads no other fine bin)
+#if QSA_RED_MODE == 2 || QSA_RED_MODE == 3
+// owner, one-pull reducer mode (push mode: the reducers already wrote KV_RED): each reducer's round-1 words [H1F, H1C +
+// 32) in one read; the coarse sums, then the fine sums of the threshold's coarse block only (radix_pick reads no other
+// fine bin)
 QSA_HOT void red_pull_all(const Ctx& x, uint32_t krem) {
     constexpr uint32_t W = H1C + 32;
     volatile tt_l1_ptr uint32_t* own = w32(x.kvb + KV_OWN);
     const uint32_t* rb = reinterpret_cast<const uint32_t*>(x.kvb + KV_RED);
+#if QSA_RED_MODE == 2
     for (uint32_t k = 0; k < NRED; ++k) {
         rd(x.core(1 + k, x.kvb + KV_OWN + 4 * H1F), x.kvb + KV_RED + 4 * W * k, 4 * W);
     }
     noc_async_read_barrier();
+#endif
     invalidate_l1_cache();
     uint32_t cum = 0, cb = 31;
     for (uint32_t i = 0; i < 32; ++i) {
@@ -618,13 +621,13 @@ __attribute__((noinline)) void br_coordinate(Ctx& x, uint32_t u) {
     };
     // digit rounds; FINAL (fin = 1) when the threshold bin is needed whole (v == krem: no ties to break) or after the
     // last digit: the contributors then select digit > b, keep digit == b as tie candidates and report
-    uint32_t cnt = nc;
+    uint32_t cnt = (QSA_RED_MODE == 3 && p.red()) ? NRED : nc;  // (push mode: round 1 counts the reducers)
     sem_wait_ge(SEM_OWN, cnt);
     for (uint32_t r = 0; r < 3; ++r) {
         ts_mark(8 + r);
         const uint32_t hf = r == 0 ? H1F : (r == 1 ? H2F : H3F), hcw = r == 0 ? H1C : (r == 1 ? H2C : H3C);
         if (p.red() && r == 0) {  // round 1: the coarse bins, then the fine bins of the threshold's coarse bin
-#if QSA_RED_MODE == 2
+#if QSA_RED_MODE == 2 || QSA_RED_MODE == 3
             red_pull_all(x, krem);
 #else
             red_pull(x, hcw, 32);
@@ -1064,8 +1067,32 @@ QSA_HOT void send_hist(const Ctx& x, uint32_t owner, uint32_t fine_w, uint32_t c
         }
     }
     noc_async_atomic_barrier();
-    sem_inc(x.core(owner, get_semaphore(SEM_OWN)), 1);
+    // (reducer push mode, round 1: the reducer counts its contributors and pushes the sums to the owner)
+    const bool push = QSA_RED_MODE == 3 && dst != owner;
+    sem_inc(push ? x.core(dst, get_semaphore(SEM_PART)) : x.core(owner, get_semaphore(SEM_OWN)), 1);
 }
+
+#if QSA_RED_MODE == 3
+// reducer core 1 + k (push mode; Plan::red: one active user, owner core 0): once its contributors (cores c with
+// 1 + c % NRED == me) have added their round-1 counts, write the round-1 words [H1F, H1C + 32) into the owner's KV_RED
+// slot k and count on the owner's SEM_OWN (SEM_PART is free on a non-owner core until the attention: reset here)
+__attribute__((noinline)) void red_push(const Ctx& x) {
+    const Plan& p = *x.pl;
+    constexpr uint32_t W = H1C + 32;
+    uint32_t first, nc, mine = 0;
+    p.contributors(0, first, nc);
+    for (uint32_t c = first; c < first + nc; ++c) {
+        mine += (1 + c % NRED == x.a.me) ? 1 : 0;
+    }
+    sem_wait_ge(SEM_PART, mine);
+    noc_semaphore_set(sem(SEM_PART), 0);
+    invalidate_l1_cache();
+    wr(x.kvb + KV_OWN + 4 * H1F, x.core(0, x.kvb + KV_RED + 4 * W * (x.a.me - 1)), 4 * W);
+    noc_async_write_barrier();
+    sem_inc(x.core(0, get_semaphore(SEM_OWN)), 1);
+    noc_async_atomic_barrier();
+}
+#endif
 
 __attribute__((noinline)) uint32_t wait_msg(const Ctx& x, uint32_t u, uint32_t r, uint32_t& a0, uint32_t& a1) {
     volatile tt_l1_ptr uint32_t* m = w32(x.scr + SCR_MBOX + (u * 4 + r) * 16);
@@ -1127,6 +1154,11 @@ QSA_HOT void nc_score(Ctx& x) {
         trl += s.n;
         t += s.n;
     }
+#if QSA_RED_MODE == 3
+    if (p.red() && x.a.me >= 1 && x.a.me <= NRED) {  // a reducer: its contributors' sums -> the owner
+        red_push(x);
+    }
+#endif
     // rounds r = 1, 2, 3: the digit b of round r - 1 -> definite selections (digit > b) / candidates (digit == b),
     // then (not final) the round-r histogram of the candidates' next digit, or (final: the owner's flag, always after
     // the last digit) the report (selected, ties) to the owner
