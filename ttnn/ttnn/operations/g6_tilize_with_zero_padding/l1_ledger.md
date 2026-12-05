@@ -9,6 +9,17 @@ Blocking Model): `tile_row` (extent `block_tile_rows`), `width_tile` (extent `bl
 | `cb_rows_in` | `IN_DEPTH_BLOCKS * block_tile_rows * block_width_tiles` (page = 2048 B) | `block_tile_rows * block_width_tiles` pages (one block being tilized) + one block being filled when a core owns >1 unit | `{tile_row: streams → depth window of IN_DEPTH_BLOCKS blocks, width_tile: spans → block_width_tiles, row_in_tile: spans → 32 (all rows incl. zero rows), col_in_tile: spans → 32}` | `UInt16` (16-bit, matches 16-bit DEST; chosen over `Float16_b` for bit-exactness, probe_002) | reader | compute | whole kernel | none — concurrent with `cb_tiles_out` (tilize reads one while packing the other; they cannot alias). Capacity > live set by one block = double buffering (`IN_DEPTH_BLOCKS = 2`). The zero rows are written **into** this CB (pack-into-destination pattern) — no separate zero CB. |
 | `cb_tiles_out` | `OUT_DEPTH_BLOCKS * block_tile_rows * block_width_tiles` (page = 2048 B) | `block_tile_rows * block_width_tiles` pages (one block being written) + one being packed | `{tile_row: streams → depth window of OUT_DEPTH_BLOCKS blocks, width_tile: spans → block_width_tiles, row_in_tile: spans → 32, col_in_tile: spans → 32}` | `UInt16` (same reason; output tensor is bf16, identical bytes) | compute | writer | whole kernel | none — concurrent lifetime with `cb_rows_in`; tilize cannot be done in place (row-major and tile orders differ, same CB would be read and written out of order). Capacity > live set by one block = double buffering (`OUT_DEPTH_BLOCKS = 2`). |
 
+**Refinement 1 (pipeline grain).** Capacities are unchanged (still in units of whole blocks, so a
+unit's reservation never wraps). The CB *quantum* is now one piece (`piece_tiles` pages): the reader
+reserves the whole unit, then pushes piece by piece as each piece's transaction id retires; compute
+tilizes one piece per `tilize_block`; the writer waits/pops one piece. Live set of `cb_rows_in` at one
+unit/core (c1 default): the unit's reservation; at `sub_blocks > 1` up to `sub_blocks` pieces in flight
+plus the pieces being tilized. The c1 finding "second slot unused at one unit/core" still stands at the
+default `SUB_BLOCKS = 1` — width pieces were measured slower on c1 (512 B → 256 B row reads double the
+DRAM request count: 6.75 → 9.8 µs at sub_blocks = 2), so the second slot stays idle there; it is used
+whenever a core owns ≥ 2 units (k=4, BLOCK_TILE_ROWS > 1, small grids).
+Axis accounting per piece: `{tile_row: 1, width_tile: spans → piece_tiles, row_in_tile: 32, col_in_tile: 32}`.
+
 Inventory: 2 CBs — the minimum for an engine reorder (one input order, one output order). No
 scaler, no scratch, no zero-tile CB (zeros written in place into `cb_rows_in`).
 
@@ -19,6 +30,9 @@ scaler, no scratch, no zero-tile CB (zeros written in place into `cb_rows_in`).
 | `block_tile_rows` | `= BLOCK_TILE_ROWS = 1` (Phase 0) | host constant |
 | `block_width_tiles` | `min(Wt, 4) <= block_width_tiles <= Wt`, divisor of Wt; contract max Wt = 16 | split-selection function (op_design.md); golden INPUTS max W = 512 |
 | `IN_DEPTH_BLOCKS`, `OUT_DEPTH_BLOCKS` | `= 2` | host constants |
+| `sub_blocks` | largest divisor of `block_width_tiles` `<= SUB_BLOCKS` (default 1) | host constant (Refinement 1, pipeline grain) |
+| `piece_tiles` | `block_width_tiles / sub_blocks` | derived |
+| `READ_TRIDS` | `1..15` (default 4) | host constant; reader transaction-id ring depth |
 | page size | 2048 B (32×32 × 2 B) | tile format, bf16/UInt16 |
 
 ### Total per-core footprint

@@ -26,3 +26,15 @@
 - Device kernel time (Blackhole p150, 110-core grid): c1 6932 ns (64 cores), c2 2053 ns (8), c3 1725 ns (2).
 - Perf lamp L1 measured on c1: k=1 (32 cores) 7009 ns, k=2 (default, 64 cores) 6932 ns,
   k=4 (110 cores, 18 cores own 2 units) 10735 ns — the tie-break toward the coarser block is right.
+
+## Refinement 1 — Overlap read / tilize / write inside each core on the perf-flagged profile
+- Date: 2026-12-05
+- What was done:
+  - **Sub-block pipeline grain** (new knob `SUB_BLOCKS`, default 1; `READ_TRIDS` ring depth, default 4): a unit is split into pieces (tile row × `piece_tiles` = `block_width_tiles / sub_blocks`), laid out piece-major in `cb_rows_in`. The reader reserves the whole unit, zero-fills the tail rows first, issues each piece's reads under its own transaction id and pushes each piece as soon as its trid retires (zero barrier before the first push). Compute tilizes `tilize<piece_tiles>` over `tile_rows × sub_blocks` pieces; the writer waits, writes, flushes and pops per piece. Measured slower on c1 at every sub_blocks > 1 (smaller row reads, so the DRAM request count rises): parked at 1, still a live knob.
+  - **Bank stagger** (new knob `STAGGER`, default True, reader + writer twins): each unit's row reads start at row `u mod 32` and each piece's tile writes at tile `u mod piece_tiles`, as two straight in-order runs (a per-read wrap test cost ~150 ns of NCRISC on the small cells, so it was removed).
+  - Reused: the R-grid descriptor, work split, CBs and the tilize helper call. Added: CT args `sub_blocks`, `read_trids`, `stagger`; `plan()` reports `sub_blocks`, `piece_tiles` and `read_trids`; the cache key includes `SUB_BLOCKS`, `READ_TRIDS` and `STAGGER`; the L1 ledger records the piece quantum.
+- Device time (Blackhole p150, one fresh-cache run per variant, repeated A/B): c1 6.85–6.97 → 6.45–6.61 µs (≈ −6 %); c2 ~1.97 µs, c3 ~1.66–1.71 µs (unchanged within noise). Stock `ttnn.clone` of the same bytes: 5.8 µs (RM) / 6.6 µs (TILE). The sub-block sweep on c1: sub_blocks 2/4/8 = 9.8/16.3/30.4 µs, so DRAM request rate binds, not per-core serialization. k=1 + stagger = 6.63 µs; k=4 + stagger = 9.9 µs.
+- Accuracy achieved: bit-exact (PCC=1.0, relative RMS=0, 0 bit mismatches) on [(1,1,1000,512), (1,1,100,256), (1,1,33,64)] and every knob test shape.
+- Golden test progress: 10/10 passing (8 golden + 2 regression).
+- Issues encountered: the first stagger implementation used a per-read wrap branch and cost ~100–150 ns on c2/c3. Rewritten as two straight loops; c2/c3 back within noise.
+- Tests added: knob cases `SUB_BLOCKS` ∈ {2, 4 (with BLOCK_TILE_ROWS=3, READ_TRIDS=2), 8 (k=1, READ_TRIDS=1)} and `STAGGER=False` in test_g6_tilize_with_zero_padding_knobs.py; test_g6_tilize_with_zero_padding_perf.py (env-driven perf-variant harness + opt-in clone bound reference).

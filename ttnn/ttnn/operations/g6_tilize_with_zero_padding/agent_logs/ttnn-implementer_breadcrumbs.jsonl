@@ -1,1 +1,2 @@
 {"event":"test_run","result":"pass","detail":"acceptance 13/13, knobs 15/15 (--dev), golden 10/10; c1 6932ns k=2, k=1 7009ns, k=4 10735ns","ts":"2026-12-05T03:57:50+01:00"}
+{"event":"test_run","refinement":1,"result":"pass","c1_ns":"6.45-6.61us (was 6.85-6.97)","levers":"stagger on (win ~6%), SUB_BLOCKS parked at 1 (DRAM request-count bound)","ts":"2026-12-05T04:13:11+01:00"}

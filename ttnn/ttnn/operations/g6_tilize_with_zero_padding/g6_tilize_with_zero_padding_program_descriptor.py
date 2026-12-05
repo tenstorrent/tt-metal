@@ -8,11 +8,17 @@ A row block is BLOCK_TILE_ROWS tile rows (the last one of the tensor may be shor
 is block_width_tiles tile columns (a divisor of Wt, chosen by `select_split`). Units are spread over
 the grid with ttnn.split_work_to_cores, contiguous ranges per core.
 
-  reader  (NCRISC/NoC0): per unit, the live rows of each tile row (row chunk of block_width_tiles*64 B
-                         per row) into one cb_rows_in reservation; the padding rows of each image's
-                         last tile row zero-filled in L1 (async_write_zeros); one read barrier, push.
-  compute (TRISCs):      compute_kernel_lib::tilize<block_width_tiles> over UInt16 CBs (bit-exact).
-  writer  (BRISC/NoC1):  whole 2048 B tile writes; one flush per unit, one barrier at kernel end.
+Each unit is split into pieces (SUB_BLOCKS, the pipeline grain): piece (t, p) = tile row t x
+piece_tiles = block_width_tiles / sub_blocks tile columns, laid out piece-major in the CB.
+
+  reader  (NCRISC/NoC0): per unit, one cb_rows_in reservation; the padding rows of each image's last
+                         tile row zero-filled in L1 (async_write_zeros); each piece's live row chunks
+                         (piece_tiles*64 B per row) read under its own transaction id (READ_TRIDS ring),
+                         each piece pushed as soon as its trid retires (zero barrier before the first).
+  compute (TRISCs):      compute_kernel_lib::tilize<piece_tiles> over UInt16 CBs (bit-exact).
+  writer  (BRISC/NoC1):  per piece, whole 2048 B tile writes; one flush per piece, one barrier at end.
+  STAGGER rotates each unit's row-read and tile-write issue order so the grid's cores do not all
+  open on the same DRAM bank.
 
 Both CBs are UInt16: the bf16 bytes are reinterpreted so the unpacker/packer move bits unchanged
 (bf16 CBs canonicalize NaN and flush subnormals / -0 — op_design.md engine-path decision).
@@ -44,6 +50,16 @@ IN_DEPTH_BLOCKS = 2
 OUT_DEPTH_BLOCKS = 2
 # Work-split traversal order across the grid.
 ROW_WISE = True
+# Pipeline grain (Refinement 1): pieces per tile row of a unit along width. The effective factor is
+# the largest divisor of block_width_tiles <= SUB_BLOCKS (1 = one push per unit). Each piece is
+# read under its own transaction id, pushed as soon as it lands, tilized and written on its own,
+# so read / tilize / write of consecutive pieces overlap inside a core.
+SUB_BLOCKS = 1
+# Transaction-id ring depth of the reader: pieces in flight before the oldest is retired.
+READ_TRIDS = 4
+# Bank stagger (lamp L4): rotate each unit's row-read and tile-write issue order by the unit index so
+# the grid does not open every block on the same DRAM bank. Reader and writer twins share this knob.
+STAGGER = True
 
 # --- CB slots -----------------------------------------------------------------------------------
 CB_ROWS_IN = 0
@@ -94,6 +110,7 @@ def plan(input_shape, grid_size):
     num_col_blocks = select_split(num_row_blocks, width_tiles, num_cores)
     block_width_tiles = width_tiles // num_col_blocks
     num_units = num_row_blocks * num_col_blocks
+    sub_blocks = max(d for d in range(1, min(SUB_BLOCKS, block_width_tiles) + 1) if block_width_tiles % d == 0)
     return {
         "height": h,
         "tile_rows_per_image": tile_rows_per_image,
@@ -104,6 +121,9 @@ def plan(input_shape, grid_size):
         "block_width_tiles": block_width_tiles,
         "num_units": num_units,
         "num_active_cores": min(num_units, num_cores),
+        "sub_blocks": sub_blocks,
+        "piece_tiles": block_width_tiles // sub_blocks,
+        "read_trids": READ_TRIDS,
     }
 
 
@@ -170,6 +190,9 @@ def _build(input_tensor, out, grid_size):
         p["tile_rows_per_image"],
         p["height"],
         chunk_bytes,
+        p["sub_blocks"],
+        p["read_trids"],
+        int(STAGGER),
     ]
     reader_ct.extend(ttnn.TensorAccessorArgs(input_tensor).get_compile_time_args())
 
@@ -181,10 +204,12 @@ def _build(input_tensor, out, grid_size):
         p["tensor_tile_rows"],
         p["width_tiles"],
         tile_bytes,
+        p["sub_blocks"],
+        int(STAGGER),
     ]
     writer_ct.extend(ttnn.TensorAccessorArgs(out).get_compile_time_args())
 
-    compute_ct = [CB_ROWS_IN, CB_TILES_OUT, bw]
+    compute_ct = [CB_ROWS_IN, CB_TILES_OUT, p["piece_tiles"]]
 
     src_addr = input_tensor.buffer_address()
     dst_addr = out.buffer_address()
@@ -195,7 +220,7 @@ def _build(input_tensor, out, grid_size):
     for core, unit_start, num_units in assignment:
         reader_rt[core.x][core.y] = [src_addr, unit_start, num_units]
         writer_rt[core.x][core.y] = [dst_addr, unit_start, num_units]
-        compute_rt[core.x][core.y] = [_tile_rows_in_units(p, unit_start, num_units)]
+        compute_rt[core.x][core.y] = [_tile_rows_in_units(p, unit_start, num_units) * p["sub_blocks"]]
         cores.append((core.x, core.y))
 
     reader = ttnn.KernelDescriptor(
@@ -240,6 +265,9 @@ def get_program_descriptor(device, input_tensor, out):
         IN_DEPTH_BLOCKS,
         OUT_DEPTH_BLOCKS,
         ROW_WISE,
+        SUB_BLOCKS,
+        READ_TRIDS,
+        STAGGER,
     )
     entry = _DESCRIPTOR_CACHE.get(key)
     if entry is None:

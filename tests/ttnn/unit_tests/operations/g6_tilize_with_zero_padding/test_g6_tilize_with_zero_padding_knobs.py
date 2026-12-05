@@ -29,6 +29,11 @@ def _ref(x):
         {"BLOCK_TILE_ROWS": 2, "FORCE_NUM_COL_BLOCKS": 1},
         {"FORCE_NUM_COL_BLOCKS": 2, "IN_DEPTH_BLOCKS": 1, "OUT_DEPTH_BLOCKS": 3},
         {"MIN_BLOCK_WIDTH_TILES": 1},
+        # Refinement 1: pipeline grain (piece-major CB layout, per-piece trid retire) and bank stagger.
+        {"SUB_BLOCKS": 2},
+        {"SUB_BLOCKS": 4, "BLOCK_TILE_ROWS": 3, "READ_TRIDS": 2},
+        {"SUB_BLOCKS": 8, "FORCE_NUM_COL_BLOCKS": 1, "READ_TRIDS": 1},
+        {"STAGGER": False},
     ],
     ids=str,
 )

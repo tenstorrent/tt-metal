@@ -33,7 +33,7 @@
 - **Golden baseline**: 8 / 8 axis-tagged cells passing + 2 / 2 regression tests (per verifier CLI)
 - **Device time (30-run median)**: c1 7310 ns (stock 16877 ns), c2 2528 ns (stock 10173), c3 2185 ns (stock 3491)
 
-### [ ] Refinement 1 — Overlap read / tilize / write inside each core on the perf-flagged profile
+### [x] Refinement 1 — Overlap read / tilize / write inside each core on the perf-flagged profile
 
 **Type**: perf
 
@@ -47,6 +47,7 @@ No SUPPORTED change. Keep every knob a single-source parameter (a sub-block fact
 **Verifier notes**: the L1 ledger's "capacity 2 blocks vs live set 1 block (second slot unused at one unit/core)" finding is folded here — whatever sub-block / depth scheme lands, update `l1_ledger.md` rows (capacity, live set, axis accounting) and the plan report (`plan()`, BB-08) to match. Bit-exactness is the gate — the zero-fill must still land (barrier) before the push of whichever piece holds the tail rows, and no piece may be pushed with stale rows. The cache key must include any new knob.
 
 **Done when**: measured device-ns on c1 improves beyond noise (> ~3 %) moving it toward ≤ 1.35× the measured bound; golden suite green (bit-exact, incl. stale-buffer / special-bits loose cases) and acceptance + knob tests green; no regression on the guard set (one representative per distinct kernel path × layout × placement — here the single R-grid path: c1, plus c2/c3 staying green).
+**Outcome**: c1 6.85–6.97 µs → 6.45–6.61 µs (≈ −6 %, repeated A/B runs on the same build, STAGGER on/off: 6.45/6.46/6.48/6.49/6.61 vs 6.86/6.97/7.20/7.25) from **bank stagger** of both the reader's row issue order and the writer's tile issue order (default on); c2/c3 within noise (1.97 vs 1.91–1.95 µs; 1.66–1.71 vs 1.64–1.67 µs). The **sub-block pipeline** (SUB_BLOCKS pieces per unit, per-piece transaction-id retire with a READ_TRIDS ring, per-piece tilize/write) is implemented, bit-exact and parked at SUB_BLOCKS = 1: on c1 width pieces shrink the 512 B row reads, and the DRAM request count, not per-core latency, binds — sub_blocks 2/4/8 = 9.8/16.3/30.4 µs; k=1 (1024 B reads, 32 cores) puts the reader done at 3.2 µs but the writes then take 2.8 µs. Bottleneck now: aggregate DRAM bandwidth with reads and writes serialized on the same channels — 2.07 MB in ~6.0 µs of kernel ≈ 340 GB/s; the stock `ttnn.clone` of the same 1 MB (DRAM→DRAM, 110 cores) measures 5.8 µs (RM) / 6.6 µs (TILE), so c1 is ≈ 1.1× that measured copy and ≈ 1.6× the nominal 4.05 µs. Next to try: fewer and larger DRAM requests on the read side without losing grid occupancy (e.g. k=1 full-row reads on 32 cores, with the second DM RISC issuing half the tile writes, Refinement 2); not done here because it is a DM-RISC split, outside this heading's scope.
 
 ### [ ] Refinement 2 — Remaining c1 headroom: data-movement RISC issue / both-DM-RISC split
 
