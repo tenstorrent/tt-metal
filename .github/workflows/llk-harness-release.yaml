@@ -1,0 +1,136 @@
+name: "LLK harness release"
+
+# Publishes the tt-llk Python test harness to TestPyPI, as tt-llk-test-harness, when its VERSION file changes on main
+# (tt_metal/tt-llk/docs/tests/getting_started.md, "Releasing the harness").
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - tt_metal/tt-llk/tests/python_tests/tt_llk_harness/VERSION
+  pull_request:
+    paths:
+      - .github/workflows/llk-harness-release.yaml
+      - tt_metal/tt-llk/tests/harness_wheel/**
+      # What verify_wheel.sh installs with: no other pull request job resolves the wheel against them.
+      - tt_metal/tt-llk/tests/requirements.txt
+      - tt_metal/tt-llk/tests/install_sfpi.sh
+      - tt_metal/tt-llk/tests/sfpi-info.sh
+      - tt_metal/tt-llk/tests/python_tests/tt_llk_harness/VERSION
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: "On main: publish the release of VERSION (for one that failed after its merge)"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+# One release at a time, never cancelled. A push to main and a manual run on main share a group; a pull request
+# (refs/pull/...) or a run on another branch cannot be in it.
+concurrency:
+  group: llk-harness-release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  LLK_PATH: tt_metal/tt-llk
+  # The Python of the LLK image, which the harness and its pinned requirements are run on.
+  PYTHON_VERSION: '3.10'
+
+jobs:
+  build-and-verify:
+    name: "Build and verify"
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      release: ${{ steps.wheel.outputs.release }}
+      version: ${{ steps.wheel.outputs.version }}
+      wheel: ${{ steps.wheel.outputs.wheel }}
+      sha256: ${{ steps.wheel.outputs.sha256 }}
+    steps:
+      # The whole tree: the fixture the wheel is verified with compiles against tt-metal's hw headers.
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2 cachew: keep
+        timeout-minutes: 20
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: Install SFPI
+        shell: bash
+        run: ./${{ env.LLK_PATH }}/tests/install_sfpi.sh
+      - name: Build the wheel
+        id: wheel
+        shell: bash
+        env:
+          # A release: the push of VERSION to main, or a manual run on main that publishes. Nothing else publishes.
+          RELEASE: >-
+            ${{ github.event_name == 'push' ||
+                (github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/main') }}
+        run: |
+          set -euo pipefail
+          echo "release=$RELEASE" >> "$GITHUB_OUTPUT"
+          options=(--out-dir dist)
+          if [ "$RELEASE" = "true" ]; then
+            options+=(--release)
+            # Greater than every release there is, whichever way this run was started. A lookup that fails stops
+            # the release; only a project TestPyPI does not have yet makes this the first one.
+            newest="$(python3 "$LLK_PATH/tests/harness_wheel/newest_release.py")"
+            if [ -n "$newest" ]; then
+              options+=(--after "$newest")
+            else
+              echo "No tt-llk-test-harness release on TestPyPI yet: this is the first one."
+            fi
+          fi
+          # Sets the step's version, wheel and sha256 outputs.
+          python3 "$LLK_PATH/tests/harness_wheel/make_wheel.py" "${options[@]}"
+      - name: Verify the wheel in a new environment
+        shell: bash
+        run: ./${{ env.LLK_PATH }}/tests/harness_wheel/verify_wheel.sh dist/*.whl
+      # The wheel that was verified is the one published: the publish job runs nothing of the repository.
+      - name: Hand the wheel to the publish job
+        if: ${{ steps.wheel.outputs.release == 'true' }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: tt-llk-harness-wheel
+          path: dist/${{ steps.wheel.outputs.wheel }}
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    name: "Publish to TestPyPI"
+    needs: build-and-verify
+    if: ${{ needs.build-and-verify.outputs.release == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # TestPyPI trusts this repository, this workflow file and this environment, and not a branch: the environment's
+    # deployment rule (main only) is what keeps a run from another branch from publishing.
+    environment: llk-harness-release
+    permissions:
+      # The token TestPyPI's trusted publisher takes; no TestPyPI password or API token is stored. Only this job has it,
+      # and it checks out and runs no code of the repository.
+      id-token: write
+    env:
+      WHEEL: ${{ needs.build-and-verify.outputs.wheel }}
+      VERIFIED_SHA256: ${{ needs.build-and-verify.outputs.sha256 }}
+    steps:
+      - name: Get the verified wheel
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: tt-llk-harness-wheel
+          path: dist
+      - name: Check that it is the wheel that was verified
+        shell: bash
+        run: echo "$VERIFIED_SHA256  dist/$WHEEL" | sha256sum --check
+      # A version on TestPyPI cannot be replaced, or deleted for reuse. An upload that fails publishes nothing, so
+      # the run can be started again once the cause is fixed.
+      - name: Publish the wheel to TestPyPI
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          packages-dir: dist
+          # TestPyPI; without this the action uploads to pypi.org.
+          repository-url: https://test.pypi.org/legacy/
