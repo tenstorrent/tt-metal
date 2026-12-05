@@ -114,6 +114,29 @@ reduce_scatter takes use_l1_small_for_semaphores=True; all_gather puts its semap
 kernels use CBs only. tests/test_prefill_l1.py checks the L1 allocator view before == after compile / warm /
 chunked calls (layers 0-3 incl. the device QSA stage).
 
+## Options round 2 (Opts flags, off by default; QWEN4_PF_OPTS="a=1,b=1"; served chunk 8192, MoE sub-pass 8192)
+| option | what | expected gain | measured |
+|---|---|---|---|
+| xp_split | experts kernel: reader = weights only, writer reads the x rows (PFXP_SPLIT) | 0.2-0.4 ms/layer at 4K | kernel 2.648 -> 2.324 ms (4K), 3.552 -> 3.505 (8K); bitwise equal |
+| xp_wact | + routing weight applied to the activations before D, 8-tile untilized output groups (PFXP_WACT) | ~0.2 ms/layer | 2.324 -> 2.173 (4K), 3.505 -> 3.290 (8K); rel 2.9e-3 vs 2.1e-3 default, pcc 0.999996 |
+| xp_shared | shared expert as bank slot 256 inside the experts kernel; gate sigmoid(x sh_gate) folded into the combine (PFC_SHG) | moe.shared 0.24 s -> ~0.08 at 32K | moe.shared 0.241 -> 0.081 s at 32K; pcc 0.999998 |
+| gr_head | fused GR head kernel (pf_grh: 4 RMSNorms x (1+w), fp32 SFPU, n fp32 + n16 bf16) | GR 0.785 -> ~0.6 s at 32K | unit: Sl 2048 1.18 -> 0.68 ms, Sl 8192 4.39 -> 2.23 ms; Sl 1024 equal (0.62); n rel 6e-8 (ttnn 5.6e-4) |
+| gr_mid | GR middle kernel (pf_grm: silu(d/4) -> h16, c = 2 sigmoid(d/4)) | small | equal to the ttnn path |
+All five together (job pf_val2, HEAD 332d7242264): layer goldens 0/1/3 PASS (L0 stream_out rel 6.77e-3 -> 8.66e-3,
+every sub-stage equal or better; per-option attribution pending), xp-src decode (257-slot bank) PASS,
+test_prefill_l1 PASS. Speed: 32768 as 4 x 8192 5.047 -> 4.748 s (-5.9%); 4096 0.613 -> 0.578 s (-5.7%).
+Profiled 32K default -> all five (s): gr 0.785 -> 0.764, moe.experts 0.675 -> 0.633, moe.combine 0.267 -> 0.257,
+moe.shared 0.241 -> 0.081, rest equal (qsa 1.90, ccl 0.48, gdn 0.45, inject 0.34, moe.tables host 0.20, route 0.19,
+moe.items host 0.15). At 4K gr got worse (0.113 -> 0.139): per-tile SFPU init churn in pf_grh; batched 4 tiles per DST
+group (ac157208e22), remeasure pending.
+Padding (S 200, Sp 256 vs 512, default opts): no stage differs by more than 5% rel (L0 stream_out 6.35e-3 vs
+6.29e-3); real rows do not depend on the pad count beyond rounding (M-dependent matmul configs).
+
+Experts kernel at 8K without traffic (no weight reads, no slab writes): ~2.0 ms, the same at 4K (1.97) and 8K
+(1.99). Balance is not the cause: the item schedule on the L20 routes gives the busiest core 13 row tiles at 4K and
+22 at 8K (HiFi4 FPU 0.47 / 0.80 ms; mean 0.38 / 0.72). A constant ~1.2-1.5 ms per call is left: host dispatch
+(python plan, item table upload, descriptors) or a fixed device cost; the traced-replay probe splits the two.
+
 ## Roofline per run_spec prefill length (pf_roof, HEAD 345dc451d08, one chunk, device PLE, all defaults)
 FPU floor: tools/roofline.py (busiest chip, 110 cores, 1350 MHz, HiFi2; the Floors table above). Time by part: a
 profiled run (device sync per stage, so the parts sum above the unprofiled total).
@@ -164,6 +187,10 @@ At 4096: experts path 0.255, GR + inject 0.177, QSA 0.129, GDN 0.080, CCL 0.067,
 | trace probe + DRAM item tables for the experts kernel | 1.5 | 1.5 |
 | in-kernel x rows (PFXP_XRM) + GR tail kernel + dense-from-decode wiring and tests | 2.5 | 3 |
 | inject kernel, experts-kernel probes, L1-after-prefill fix + test | 1.5 | 1.5 |
+| experts split + wact (reader/writer split, weights on activations) | 1.5 | 2 |
+| xp_tables (one sort, int16 stable) + shared expert as slot 256 + gated combine | 1.5 | 1.5 |
+| GR head kernel (pf_grh) + GR middle kernel (pf_grm) + tests | 2 | 2.5 |
+| validation jobs, pad-count question, test fixes (bucket head=True, layer --bucket) | 0.5 | 1 |
 
 ## QSA prefill attention (owner: QSA prefill agent; tt/qsa_prefill.py, tt/qsa_prefill_weights.py, kernels/prefill/qsa_pf_*, tests/test_qsa_prefill.py)
 - Call: `QsaPrefill(mesh, state)(L, x, slot=, pos0=, S=)` (or `qsa_prefill(L, x, slot=, pos0=, S=, state=, weights=)`),
