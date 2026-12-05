@@ -315,6 +315,54 @@ def plan_chunks(start, end, sizes, total=None):
     return out
 
 
+# ---- resume fit -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+
+def p_max_seq():
+    """P's slot length in tokens (``P7_P_MAXSEQ``, the max_seq_len tt/pone_wire.build_backend builds P with): a chunk [lo, lo + size) must end
+    inside it (the d_p adapter's prefill_chunk refuses lo + size > max_seq_len)"""
+    return int(os.environ.get("P7_P_MAXSEQ", "1044480"))
+
+
+def _plugin_piece_end(pos, total, step):
+    """where the plugin ends the piece that starts at ``pos``: one step of ``step`` tokens, a piece that reaches ``total`` left alone, else its
+    zone cut and the cut's align as ``zone_cut_capability`` declares them (plugin scheduler._cut_at_zone)"""
+    end = min(int(pos) + int(step), int(total))
+    if end >= int(total) or not split_on():
+        return end
+    from models.demos.blackhole.deepseek_v41_flash.tt import p_tail as PT
+
+    return PT.piece_end(pos, end, total, step, split=True, align=resume_align_on() and _plugin_aligns())
+
+
+def resume_chunks(h, total, image=False, cap=None):
+    """the P chunks PPrefill runs for a request that P begins at ``h``: the plugin's pieces from ``h``, each through plan_chunks at the sizes
+    _sizes_for gives (the lane: request_size from h)"""
+    cap = cap or PCapacity.from_env()
+    h, total = int(h), int(total)
+    sizes = (request_size(h, total, cap.sizes, image=image),) if lane_on() else tuple(cap.sizes)
+    lo, hi = h, _plugin_piece_end(h, total, cap.step_tokens)
+    out = []
+    while True:
+        out += plan_chunks(lo, hi, sizes, total=total)
+        if hi >= total:
+            return out
+        lo, hi = hi, _plugin_piece_end(hi, total, cap.step_tokens)
+
+
+def resume_fits(h, total, image=False, cap=None, max_seq=None):
+    """True when every chunk of ``resume_chunks`` ends inside P's slot (lo + size <= ``p_max_seq()``). A chunk is padded to its size, so a
+    resume at an APC hit near the slot end (any start off the main chunk grid) can need rows past max_seq_len that a cold plan from 0 never
+    does; the APC index plans only hits that fit (PoneApc sets ``BlockIndex.hit_fits``), so the plugin and the wire start where P can run.
+    A resume below vLLM's start (place's own blocks: P's first piece [h, end), the plugin's pieces from end) fits whenever this holds for h
+    and for vLLM's start, because P's slot is a multiple of its main chunk (runners/kv_contract)."""
+    cap = cap or PCapacity.from_env()
+    m = p_max_seq() if max_seq is None else int(max_seq)
+    if int(total) - 1 + int(cap.step_tokens) <= m:  # (no chunk starts at or past total, none is longer than the step)
+        return True
+    return all(c.lo + c.size <= m for c in resume_chunks(h, total, image=image, cap=cap))
+
+
 # ---- lifecycle ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
 
 FREE, BOUND, PREFILL, FINAL, DECODE = "FREE", "BOUND", "PREFILL", "FINAL", "DECODE"
@@ -1008,8 +1056,11 @@ def _resume_from_own_blocks(gen, i, rid, toks, total, st):
     paged = getattr(gen, "paged", None)
     if paged is None or rid is None or total is None:
         return None
+    # (the lookup does not know whether the request has images, and an image request runs at the main size: the main size's fit, which
+    # implies the lane's)
+    fits = lambda h, n, _img: resume_fits(h, n, image=True)  # noqa: E731
     try:
-        plan = paged.idx.plan_hit(rid, toks, int(total), max_hit=int(st))
+        plan = paged.idx.plan_hit(rid, toks, int(total), max_hit=int(st), fits=fits)
     except Exception:  # noqa: BLE001 - never worse than a recompute
         return None
     if plan is None or plan.hit_tokens <= 0 or plan.user < 0 or plan.user in gen.slots.live:

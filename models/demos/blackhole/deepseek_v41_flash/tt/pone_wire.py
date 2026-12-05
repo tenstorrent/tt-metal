@@ -1151,6 +1151,12 @@ class PoneBackend:
             )
         if bool(final) != (hi == r.total):
             raise ValueError(f"pone wire: chunk [{lo}, {hi}) final={final}, the request ends at {r.total}")
+        maxp = int(self.p.runtime.config.max_seq_len)
+        if lo + rs > maxp:
+            raise ValueError(
+                f"pone wire: chunk [{lo}, {hi}) of request {r.rid} (began at {r.start}, {r.total} tokens) as size {rs} needs rows up to "
+                f"{lo + rs}, past P's slot of {maxp}: its start does not fit (pone_driver.resume_fits caps APC hits)"
+            )
         if vis is not None and getattr(self.p.runtime, "vision", None) is None:
             raise RuntimeError(
                 "pone wire: an image chunk, but P has no VisionP (P_VIS=1 + DSV41_VISION=1 install it at P's build)"
@@ -2478,7 +2484,7 @@ def build_backend(m, vision_install=None, log=print):
         check_mesh_l1_small(m.md, lane, log=log)
     weight_source.install(PT.Rel7Weights(m))
     slots = int(os.environ.get("DSV41_PONE_P_SLOTS", "1"))
-    max_seq = int(os.environ.get("P7_P_MAXSEQ", "1044480"))
+    max_seq = PD.p_max_seq()
     if engram_share_on():
         install_shared_engram(m, log=log)
     Cls = _pinproc_cls()

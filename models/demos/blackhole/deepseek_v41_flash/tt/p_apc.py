@@ -49,6 +49,7 @@ import torch
 
 from models.demos.blackhole.deepseek_v41_flash.tt import apc_paged as AP
 from models.demos.blackhole.deepseek_v41_flash.tt import apc_paged_model as APM
+from models.demos.blackhole.deepseek_v41_flash.tt import pone_driver as PD
 
 GRID = 512
 WINDOW = 128
@@ -659,15 +660,18 @@ def lookup_line(d, protect_live=False):
     """the per-lookup miss-reason line from ``BlockIndex.last_diag``. Tiers, deepest first (tokens lost to each; 0 = not the limit):
     new = never published (n - ever: the request's new tokens + anything never committed), blocks_evicted = published earlier and evicted
     (ever - depth), halo_a = resident blocks past the deepest halo A record (depth - a_depth), halo_b = the deepest A record needs B (past the
-    zone start p0) and has none / a later zone (a_depth - any_hit), busy_row = the deepest valid hit sits on a row without a free user and no
-    cross-row copy was planned (any_hit - planned). Key blocks / Engram are no lookup tier: a published block always has its key slot (no slot
+    zone start p0) and has none / a later zone (a_depth - max(any_hit, slot_cap)), busy_row = the deepest valid hit sits on a row without a free user and no
+    cross-row copy was planned (any_hit - planned), slot = a deeper valid hit whose chunks would run past P's slot (pone_driver.resume_fits;
+    slot_cap - any_hit). Key blocks / Engram are no lookup tier: a published block always has its key slot (no slot
     -> no block: counted under new), the Engram history is rebuilt from the tokens. reason = the tier that lost the most tokens.
     """
     n, top, ever, depth, a_depth, anyh = d["n"], d["top"], d["ever"], d["depth"], d["a_depth"], d["any_hit"]
     planned = d["xrow"] or d["hit"]
+    cap = int(d.get("slot_cap") or 0)
     lost = dict(
         busy_row=max(anyh - planned, 0),
-        halo_b=max(a_depth - anyh, 0),
+        slot=max(cap - anyh, 0),
+        halo_b=max(a_depth - max(anyh, cap), 0),
         halo_a=max(depth - a_depth, 0),
         blocks_evicted=max(ever - depth, 0),
     )
@@ -938,6 +942,8 @@ class PoneApc(APM.PagedApc):
             loss_log=self.log if os.environ.get("DSV41_APC_LOSS_LOG", "0") == "1" else None,
         )
         self.idx.diag = diag_on() or branch_record_on()
+        # (P begins a request at its planned hit: every chunk from there must end inside P's slot)
+        self.idx.hit_fits = PD.resume_fits
         self.idx.touch_path = os.environ.get("PONE_APC_TOUCH_PATH", "0") == "1"
         self.idx.track_src = view_prefix_on()
         self.branch_hint, self.branch = (

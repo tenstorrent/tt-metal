@@ -287,6 +287,9 @@ class BlockIndex:
         # track_src (pone, PONE_STORE_VIEW_PREFIX; default off = rel7 unchanged): ``bind`` of a local hit sets ``HitPlan.src_rid``, the request id whose
         # page table holds the hit's [0, h) pages, so the store keeps a read view of that request instead of rebuilding it (``_src_of``)
         self.track_src = False
+        # hit_fits (pone: PoneApc sets pone_driver.resume_fits; None = rel7 unchanged): callable(hit, num_tokens, image) -> bool; a resident hit
+        # is planned only where it returns True (P pads every chunk to its size, and a resume near the slot end can need rows past P's slot)
+        self.hit_fits = None
         self._gen = 0
         self._rid_gen = OrderedDict()  # req id -> gen of its latest binding (bounded; a forgotten id gives no src)
         # DSV41_APC_PAGED_HALO_TIP=1 (default off): the halo records of a prompt's TIP block (the boundary the next turn of the conversation resumes at) are evicted last as long as no deeper block extends
@@ -325,7 +328,7 @@ class BlockIndex:
         self.counters = dict(
             lookups=0, hits=0, hit_tokens=0, lost=0, binds=0, misses_bound=0, commits=0, dup_commits=0, upgrades=0,
             ev_block=0, ev_halo_a=0, ev_halo_b=0, out_of_pages=0, resets=0, expired=0, busy_loss=0, busy_loss_tokens=0, halo_loss=0, halo_loss_tokens=0,
-            xrow_plans=0, xrow_tokens=0, xrow_done=0, xrow_failed=0, xrow_nopages=0,
+            xrow_plans=0, xrow_tokens=0, xrow_done=0, xrow_failed=0, xrow_nopages=0, slot_cap=0, slot_cap_tokens=0,
         )  # fmt: skip
 
     # ---- listeners ---------------------------------------------------------------------------------------------------------------------------------------
@@ -485,14 +488,15 @@ class BlockIndex:
                 self._drop_halo_b(ri, blk)
         return row.free_b.pop() if row.free_b else -1
 
-    def _lookup_row(self, ri, digests, num_tokens, max_hit, spans=None):
-        """-> (hit tokens, [blocks 1..hit/chunk]) on row ``ri`` (no pins)."""
+    def _lookup_row(self, ri, digests, num_tokens, max_hit, spans=None, fits=None):
+        """-> (hit tokens, [blocks 1..hit/chunk]) on row ``ri`` (no pins): the deepest valid block end that ``fits`` (default ``hit_fits``;
+        None: any) accepts; ``_fit_cut``: the deepest valid one it refused (0: none)."""
         row = self._rows[ri]
         top = min(int(num_tokens) - self.margin, int(max_hit) if max_hit is not None else 1 << 60)
         top = max(top, 0) // self.chunk * self.chunk
         p0 = zone_start(num_tokens, self.zone, self.chunk)
-        best, path, cur = 0, [], []
-        self._depth = self._a_depth = 0
+        valid, cur = [], []
+        self._depth = self._a_depth = self._fit_cut = 0
         for i in range(1, top // self.chunk + 1):
             blk = row.blocks.get(digests[i - 1])
             if blk is None:
@@ -507,8 +511,14 @@ class BlockIndex:
                 and (s <= p0 or (blk.halo_b >= 0 and self._b_ok(blk, p0)))
                 and self._boundary_ok(s, spans)
             ):
-                best, path = s, list(cur)
-        return best, path
+                valid.append(i)
+        fits = self.hit_fits if fits is None else fits
+        for i in reversed(valid):
+            s = i * self.chunk
+            if fits is None or fits(s, int(num_tokens), bool(spans)):
+                return s, cur[:i]
+            self._fit_cut = self._fit_cut or s
+        return 0, []
 
     def _b_ok(self, blk, p0):
         return blk.b_zone == p0 if self.strict_zone_equal else blk.b_zone <= p0
@@ -621,8 +631,9 @@ class BlockIndex:
         )
 
     @_locked
-    def plan_hit(self, req_id, key_tokens, num_tokens, max_hit=None, salt=b"", spans=None, finished_ids=()):
-        """``finished_ids``: request ids the scheduler finished since the model was last told (their users count as free, see ``_free_users``)"""
+    def plan_hit(self, req_id, key_tokens, num_tokens, max_hit=None, salt=b"", spans=None, finished_ids=(), fits=None):
+        """``finished_ids``: request ids the scheduler finished since the model was last told (their users count as free, see ``_free_users``).
+        ``fits``: callable(hit, num_tokens, image) in place of ``hit_fits`` for this lookup"""
         self._expire()
         fin_users = {r.user for r in (self._reqs.get(i) for i in finished_ids) if r is not None and r.state == "bound"}
         self._drop(req_id)
@@ -649,10 +660,11 @@ class BlockIndex:
             depth
         ) = 0  # diagnostics: the deepest hit of any row (ignoring free users) and the deepest block chain (ignoring halos)
         row_info = []
-        a_depth = 0
+        a_depth = cut = 0
         for ri in range(self.rows):
             free = self._free_users(ri, fin_users)
-            hit, path = self._lookup_row(ri, digests, num_tokens, max_hit, spans)
+            hit, path = self._lookup_row(ri, digests, num_tokens, max_hit, spans, fits)
+            cut = max(cut, self._fit_cut)
             row_info.append((hit, len(free)))
             any_hit = max(any_hit, hit)
             if hit > deep[0]:
@@ -667,9 +679,12 @@ class BlockIndex:
         if any_hit > hit:
             self.counters["busy_loss"] += 1
             self.counters["busy_loss_tokens"] += any_hit - hit
-        if depth > any_hit:
+        if cut > any_hit:
+            self.counters["slot_cap"] += 1
+            self.counters["slot_cap_tokens"] += cut - any_hit
+        if depth > max(any_hit, cut):
             self.counters["halo_loss"] += 1
-            self.counters["halo_loss_tokens"] += depth - any_hit
+            self.counters["halo_loss_tokens"] += depth - max(any_hit, cut)
         if self.loss_log is not None:
             self._log_loss(req_id, num_tokens, top, digests, hit, ri, any_hit, depth, deep[1], row_info)
         if self.diag:
@@ -683,7 +698,7 @@ class BlockIndex:
             self.last_diag = dict(
                 req=req_id, n=num_tokens, top=top, ever=ev * self.chunk, depth=depth, a_depth=a_depth, any_hit=any_hit,
                 hit=hit, row=ri, home=deep[1], row_hits=[h for h, _ in row_info], free=[f for _, f in row_info], xrow=0,
-                p0=zone_start(num_tokens, self.zone, self.chunk),
+                p0=zone_start(num_tokens, self.zone, self.chunk), slot_cap=cut,
             )  # fmt: skip
         if self._xrow_on() and deep[0] - hit >= self.xrow_min and deep[0] <= self.xrow_max:
             xp = self._plan_xrow(req_id, chain, num_tokens, deep, ri, fin_users)
