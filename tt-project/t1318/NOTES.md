@@ -46,13 +46,13 @@ frames are gone.
   passes. Against one pass sharpened as served two passes read worse on 23 of 24 rows (18 of 19 passing rows flip).
 - Recommendation: keep the seven listed cells, add sq768x768-8s; by the letter alone the three cells with a miss
   come off. The list change is the coordinator's.
-- post1318c (`post1318.sh all`, ttp detach) had finished first.py (first.txt, 72 lines) and was running perframe.py
-  (the cross-check, perframe.txt) at the hand-off; its last line removes the warm-up frames (out/v1t/*-w.yuv).
-- table1318f (ttp detach, `t1318/table-after-post.sh 2565290`) waits for post1318c to end and then runs
-  table1318.py again, so each row carries its perframe.py line. No verdict uses those lines; nobody has compared
-  them with the rows.
+- post1318c and table1318f (ttp detach) both ended rc 0 at 04:15 PST: first.txt (72 lines), perframe.txt (290 lines),
+  the warm-up frames removed, and the table written again (705 lines) with a perframe.py line in each row.
+- cross1318.py sets perframe.txt beside the rows: CROSS-CHECK-PERFRAME.txt. Detail ratios agree within 0.016 at 132
+  points. Luma does not: perframe.py takes still pixels, the rule's tool the whole frame; each puts 4 of 24 rows over
+  the +2 bound and only p768x1344-5s seed 43 is in both. Still pixels put sq768x768-8s seed 42 and p768x1344-8s seeds
+  43 and 44 over the bound; they do not show the luma misses of p768x1344-4s seed 43 and sq768x768-15s seeds 42, 43.
+  No verdict uses the cross-check; the message to the chat says all this.
 
 ## Left open
-- If state/runs/4803/table1318f.rc is not 0: run `python3 -I t1318/table1318.py` from tt-project/ once
-  three-seeds/perframe.txt exists (the table says the cross-check was still running until then).
 - Machine changes #7342 (data folder) and #7347 (result folder) on blx04 stay open until their end dates.
