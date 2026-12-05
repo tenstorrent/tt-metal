@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from functools import partial
 from typing import TYPE_CHECKING, List, Optional, Tuple, Union
 
+from helpers.chip_architecture import ChipArchitecture
 from helpers.llk_params import (
     DestSync,
     GoldenType,
@@ -26,6 +27,22 @@ from .sfpu_node import SfpuNode
 
 if TYPE_CHECKING:
     from .fuser_config import GlobalConfig
+
+# Zone ids the host never counts: counters.h fixes INIT=0 and TILE_LOOP=1.
+UNCOUNTED_ZONE_IDS = {"INIT": 2, "TILE_LOOP": 3}
+
+
+def counter_scope(config: "GlobalConfig", stage_id: int, name: str) -> str:
+    if stage_id == config.counted_stage:
+        return f'MEASURE_PERF_COUNTERS("{name}")\n'
+    return (
+        "const llk_perf::perf_counter_scoped<PERF_RUN_TYPE> "
+        f"perf_counter_other_stage({UNCOUNTED_ZONE_IDS[name]}u);\n"
+    )
+
+
+def _opens_counter_scope(config: "GlobalConfig", name: str) -> bool:
+    return config.architecture == ChipArchitecture.QUASAR and name in UNCOUNTED_ZONE_IDS
 
 
 @dataclass
@@ -115,6 +132,8 @@ class L1Operation:
         if not config.profiler_enabled:
             return body
         code = "{\n"
+        if _opens_counter_scope(config, name):
+            code += counter_scope(config, self.stage_id, name)
         code += f'ZONE_SCOPED("{name}")\n'
         code += body
         code += "PROFILER_SYNC();\n"
@@ -125,6 +144,8 @@ class L1Operation:
         if not config.profiler_enabled:
             return body
         code = "{\n"
+        if _opens_counter_scope(config, name):
+            code += counter_scope(config, self.stage_id, name)
         code += f'ZONE_SCOPED("{name}")\n'
         code += f"for(int loop = 0; loop < {config.loop_factor}; loop++)\n"
         code += "{\n"
