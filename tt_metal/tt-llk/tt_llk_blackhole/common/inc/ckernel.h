@@ -676,8 +676,8 @@ enum ExecBool : bool
     Exec
 };
 
-// Cleared by load_replay_buf, which writes the replay buffer; nothing else writes or reads it, so its stores vanish.
-// Internal linkage, as with the other pack state.
+// Set while the replay buffer holds _llk_pack_block_fast_init_'s tile; it assumes no compiler-made record (#58433) runs
+// on this thread in between. Internal linkage: its stores vanish unless the fast block init is compiled in.
 [[maybe_unused]] static bool pack_fast_replay_valid = false;
 #if defined(TRISC_PACK) || defined(LLK_TRISC_PACK)
 #define LLK_PACK_REPLAY_WRITTEN() (pack_fast_replay_valid = false)
