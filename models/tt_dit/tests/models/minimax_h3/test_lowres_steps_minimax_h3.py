@@ -639,7 +639,7 @@ def _fullres_stage(weights, frames, forwards):
     stages = []
     pipeline = _decode_pipeline(False, [])
     pipeline.transformer_config = {"patch_size": PATCH}
-    pipeline.vae_config = SimpleNamespace(latent_channels=CHANNELS)
+    pipeline.vae_config = SimpleNamespace(spatial_compression_ratio=16, latent_channels=CHANNELS)
     pipeline._pdd_active = None
     pipeline._lowres_weights = lambda: weights
 

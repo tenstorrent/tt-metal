@@ -171,6 +171,7 @@ from .policy import (
     SOL_DENSE_JOB_ENV,
     SOL_DENSE_STEPS_JOB_ENV,
     SOL_PRESET_TASK,
+    VAE_TILE_OVERLAP_ENV,
     SolSchedule,
     align_num_frames,
     decodable_canvases,
@@ -185,6 +186,8 @@ from .policy import (
     sol_ref_job_kind,
     sol_schedule,
     step_cache_default,
+    vae_tile_overlap,
+    vae_tile_overlap_32_jobs,
     validate_request,
 )
 from .references import encode_references, prepare_references, reference_condition_shapes, split_condition_blocks
@@ -1248,9 +1251,9 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             waves_per_device=self.vae_waves_per_device,
             # H3_VAE_ASSEMBLE_BESIDE_DECODE=0: assemble the clip after the decode, not beside it (default: beside).
             assemble_beside_decode=os.environ.get("H3_VAE_ASSEMBLE_BESIDE_DECODE") != "0",
-            # H3_VAE_TILE_OVERLAP: the decode's tile overlap in px (default: the VAE's 64); set, the strip stitch
-            # also packs every spare mesh column.
-            decode_tile_overlap=int(os.environ["H3_VAE_TILE_OVERLAP"]) if "H3_VAE_TILE_OVERLAP" in os.environ else None,
+            # H3_VAE_TILE_OVERLAP: the decode's tile overlap in px (default: the VAE's 64, and per job what
+            # `vae_tile_overlap` lists); set, the strip stitch also packs every spare mesh column.
+            decode_tile_overlap=int(os.environ[VAE_TILE_OVERLAP_ENV]) if VAE_TILE_OVERLAP_ENV in os.environ else None,
             # H3_VAE_DECODER_MM_FIDELITY (e.g. LoFi): math fidelity of the decoder blocks' matmuls and attention.
             decoder_matmul_fidelity=math_fidelity_from_env("H3_VAE_DECODER_MM_FIDELITY"),
         )
@@ -3203,6 +3206,15 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         # of following it. Only a coresident pipeline has room for the audio decoder while the transformer
         # is loaded: elsewhere the VAE decoder evicts the transformer first, and the audio waits for that.
         audio = decode_audio() if self.coresident else None
+        one_pass = scheduler is whole_schedule and refine is None
+        self._set_decode_tile_overlap(
+            reference_kinds,
+            keyframe_anchors,
+            num_latent_frames,
+            latent_height,
+            latent_width,
+            whole_schedule.num_inference_steps if one_pass else None,
+        )
         with self._track_cache_misses(on_event, "vae"):
             video = self._decode_video(
                 self._vae,
@@ -3636,6 +3648,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                 num_latents = config.tokens_chunk_size * (wave_size // full + 1) - config.token_drop
             latents = torch.zeros(1, config.latent_channels, num_latents, height // ratio, width // ratio)
             self._vae.decode(latents, output_type="yuv420")
+        self._warm_vae_decode_overlap_32()
         self._host_log(f"VAE decode warmed: +{self.mesh_device.num_program_cache_entries() - before} programs")
 
     def _audio_warm_inputs(self) -> list[torch.Tensor]:
@@ -4319,6 +4332,55 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         """Whether the cache serves this pipeline's denoise: bucketed, untraced, on one host. The cache decides each
         step from a host readback of one host's sums; the mask is one rung's shape."""
         return not (self.trace_denoise or self.dynamic_length or ttnn.using_distributed_env())
+
+    def _tile_overlap_weights(self) -> str | None:
+        """What `VAE_TILE_OVERLAP_32` names this pipeline's weights by. Only a t2va pipeline's own transformer file
+        can be listed: an adapter pipeline and the reference weights have no name there."""
+        listed = type(self) is MiniMaxH3Pipeline and self.task == "t2va"
+        return self._lowres_weights() if listed else None
+
+    def _set_decode_tile_overlap(
+        self,
+        reference_kinds: Sequence[str] | None,
+        keyframe_anchors: Sequence[str],
+        num_latent_frames: int,
+        latent_height: int,
+        latent_width: int,
+        forwards: int | None,
+    ) -> None:
+        """Set the video decode's tile overlap for the job about to decode (`vae_tile_overlap`). Every job sets it, so
+        one job's overlap never reaches the next. `forwards` is a one-pass job's forward count, None after a low-res
+        stage or a refine pass. A job with references is never listed: it decodes at the VAE's overlap unless
+        `H3_VAE_TILE_OVERLAP` is set."""
+        ratio = self.vae_config.spatial_compression_ratio
+        self._vae.set_decode_tile_overlap(
+            vae_tile_overlap(
+                os.environ,
+                self._tile_overlap_weights() if reference_kinds is None else None,
+                keyframe_anchors,
+                num_latent_frames,
+                latent_width * ratio,
+                latent_height * ratio,
+                forwards,
+            )
+        )
+
+    def _warm_vae_decode_overlap_32(self) -> None:
+        """Decode each job `VAE_TILE_OVERLAP_32` lists for the loaded weights once at 32 px tile overlap, at its own
+        length, so every program of its decode exists before any trace is captured: at that overlap the stitch packs
+        the wave's spare columns, with a program per wave of the job's chunk count that one chunk does not reach.
+        The VAE is left at its own overlap, also when the decode raises."""
+        config, vae = self.vae_config, self._vae
+        ratio = config.spatial_compression_ratio
+        for num_latents, height, width in vae_tile_overlap_32_jobs(os.environ, self._tile_overlap_weights()):
+            vae.set_decode_tile_overlap(32)
+            try:
+                (_, y_lengths, _), (_, x_lengths, _) = vae.decode_tile_grid(height // ratio, width // ratio)
+                if len(y_lengths) * len(x_lengths) <= self.mesh_device.get_num_devices():  # as `_warm_vae_decode`
+                    latents = torch.zeros(1, config.latent_channels, num_latents, height // ratio, width // ratio)
+                    vae.decode(latents, output_type="yuv420")
+            finally:
+                vae.set_decode_tile_overlap(None)
 
     def _step_cache_default(
         self, num_inference_steps: int, num_latent_frames: int, *, keyframe_anchors: Sequence[str]

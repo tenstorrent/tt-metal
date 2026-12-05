@@ -17,7 +17,7 @@ import ttnn
 from ....pipelines.events import null_callback
 from ....pipelines.minimax_h3.pipeline_minimax_h3 import _PROMPT_REUSE_ENV as PROMPT_REUSE_ENV
 from ....pipelines.minimax_h3.pipeline_minimax_h3 import LOWRES_STEPS_ENV, MiniMaxH3Pipeline
-from ....pipelines.minimax_h3.policy import get_num_frames
+from ....pipelines.minimax_h3.policy import EROS_MAX_V1_TURBO, get_num_frames, video_latent_num_frames
 
 
 def _pipeline(coresident: bool, calls: list):
@@ -30,7 +30,14 @@ def _pipeline(coresident: bool, calls: list):
     pipeline.audio_config = {"decoder_rates": [8, 100]}
     pipeline.last_program_cache_misses = {}
     pipeline.mesh_device = SimpleNamespace(num_program_cache_entries=lambda: 0)
-    pipeline._vae = SimpleNamespace(modules=[], reserve_decode_output=lambda *shape: None)
+    pipeline.task, pipeline.transformer_file = "t2va", None
+    pipeline.vae_config = SimpleNamespace(spatial_compression_ratio=16)
+    pipeline.overlaps = []  # each `set_decode_tile_overlap` call: the overlap, and whether the video had decoded
+    pipeline._vae = SimpleNamespace(
+        modules=[],
+        reserve_decode_output=lambda *shape: None,
+        set_decode_tile_overlap=lambda overlap: pipeline.overlaps.append((overlap, "video" in calls)),
+    )
     pipeline._log = lambda message: None
     pipeline._prepare_transformer = lambda: "transformer"
     pipeline.denoises = []  # the keyword arguments of each `_denoise` call
@@ -55,21 +62,26 @@ def _pipeline(coresident: bool, calls: list):
     return pipeline
 
 
-def _run(pipeline, on_audio):
+def _run(pipeline, on_audio, **job):
     return pipeline._denoise_and_decode(
-        layout=SimpleNamespace(num_condition_video_rows=0, num_condition_audio_rows=0),
-        prompt_embeds=None,
-        video_rows=torch.zeros(1),
-        audio_rows=torch.zeros(1),
-        scheduler=SimpleNamespace(num_inference_steps=1),
-        audio_scheduler=None,
-        num_inference_steps=1,
-        num_latent_frames=1,
-        latent_height=1,
-        latent_width=1,
-        num_audio_latents=1,
-        on_event=null_callback,
-        on_audio=on_audio,
+        **{
+            **dict(
+                layout=SimpleNamespace(num_condition_video_rows=0, num_condition_audio_rows=0),
+                prompt_embeds=None,
+                video_rows=torch.zeros(1),
+                audio_rows=torch.zeros(1),
+                scheduler=SimpleNamespace(num_inference_steps=1),
+                audio_scheduler=None,
+                num_inference_steps=1,
+                num_latent_frames=1,
+                latent_height=1,
+                latent_width=1,
+                num_audio_latents=1,
+                on_event=null_callback,
+                on_audio=on_audio,
+            ),
+            **job,
+        }
     )
 
 
@@ -130,3 +142,56 @@ def test_a_base_10_s_text_request_hands_its_step_cache_default_only_to_a_whole_s
     pipeline("a prompt", num_frames=get_num_frames(10))
 
     assert [kwargs.get("step_cache_default", "") for kwargs in pipeline.denoises] == handed
+
+
+def test_a_job_sets_the_decode_tile_overlap_before_its_video_decode():
+    """Each job sets the VAE's tile overlap ahead of its own video decode (`_set_decode_tile_overlap`): the VAE's
+    own for a job no table lists."""
+    calls = []
+    pipeline = _pipeline(True, calls)
+    _run(pipeline, None)
+    assert "video" in calls and pipeline.overlaps == [(None, False)]
+
+
+def test_a_listed_job_asked_as_grid_points_decodes_at_32(monkeypatch):
+    """`VAE_TILE_OVERLAP_32` counts forwards, a request counts grid points, one more: the listed 4-forward ErosMax
+    first+last-frame job, asked as `num_inference_steps=5`, decodes at 32 px, and the same job of 5 forwards at the
+    VAE's own. So does the listed job once a low-res stage or a refine pass runs beside its forwards."""
+    monkeypatch.setattr(ttnn, "deallocate", lambda tensor: None)  # the refine case frees its stand-in prompt
+
+    def lowres(pipeline, left=lambda scheduler: SimpleNamespace(num_inference_steps=2)):
+        # a low-res stage ran: the schedule that is left is a new one
+        pipeline._denoise_lowres = (
+            lambda transformer, layout, embeds, video, audio, scheduler, audio_scheduler, *rest: (
+                video,
+                audio,
+                left(scheduler),
+                audio_scheduler,
+                False,
+            )
+        )
+
+    def refine(pipeline):  # no low-res stage, so the whole schedule runs, and a refine pass after it
+        lowres(pipeline, left=lambda scheduler: scheduler)
+        pipeline._refine_schedulers = lambda: ("video schedule", "audio schedule")
+        pipeline._refine_noise = lambda *shape: None
+        pipeline._denoise_refine = lambda transformer, layout, embeds, video, *rest, **kwargs: video
+
+    for forwards, passes, overlap in ((4, None, 32), (5, None, None), (4, lowres, None), (4, refine, None)):
+        pipeline = _pipeline(True, [])
+        pipeline._lowres_weights = lambda: EROS_MAX_V1_TURBO
+        pipeline.transformer_config, pipeline._warming = {"patch_size": (1, 2, 2)}, False  # for the low-res gate
+        if passes is not None:
+            passes(pipeline)
+        _run(
+            pipeline,
+            None,
+            layout=SimpleNamespace(num_condition_video_rows=2, num_condition_audio_rows=0),
+            scheduler=SimpleNamespace(num_inference_steps=forwards),
+            num_inference_steps=forwards + 1,
+            num_latent_frames=video_latent_num_frames(get_num_frames(10)),
+            latent_height=48,
+            latent_width=84,
+            keyframe_anchors=("first", "last"),
+        )
+        assert pipeline.overlaps == [(overlap, False)], (forwards, passes)

@@ -6,6 +6,7 @@
 the pipeline can pack, and the text budget must sit exactly inside the prompt arena cap."""
 
 import hashlib
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -14,7 +15,13 @@ from PIL import Image
 import ttnn
 
 from ....encoders.qwen3vl.model_qwen3vl import dynamic_length_warm_rows, prompt_warm_walk
-from ....models.vae.minimax_h3.vae_minimax_h3 import DEFAULT_TILE_OVERLAP, DEFAULT_TILE_SIZE, split_tiles
+from ....models.vae.minimax_h3.vae_minimax_h3 import (
+    DEFAULT_TILE_OVERLAP,
+    DEFAULT_TILE_SIZE,
+    MiniMaxH3Vae,
+    MiniMaxH3VaeConfig,
+    split_tiles,
+)
 from ....pipelines.minimax_h3 import packing as p
 from ....pipelines.minimax_h3 import packing_ref2va as rp
 from ....pipelines.minimax_h3 import policy
@@ -702,3 +709,102 @@ def test_first_hold_keeps_the_seeds_video_and_audio_noise():
     held = hold_first_keyframe(held, ("first", "first_hold"))
     assert torch.equal(video, video_h) and torch.equal(audio, audio_h)
     assert torch.equal(held, torch.cat([noise, noise]))
+
+
+def test_vae_tile_overlap_is_32_only_for_a_listed_first_last_job_unless_the_switch_says(
+    monkeypatch, tmp_path, expect_error
+):
+    """The video decode overlaps its tiles by 32 px only for a listed one-pass first+last-frame job of listed weights
+    (ErosMax v1t at 10 s 1344x768 in 4 forwards); `H3_VAE_TILE_OVERLAP` overrides both ways. Every job of a pipeline
+    sets the VAE's overlap, so a listed job's 32 px never reaches the next job, an adapter pipeline or the reference
+    weights. Warm-up decodes each listed job once at 32 px, at its own length, and leaves the VAE at its own overlap,
+    also when that decode fails."""
+    frames = {seconds: p.video_latent_num_frames(policy.get_num_frames(seconds)) for seconds in (5, 10, 15)}
+    both, eros = ("first", "last"), policy.EROS_MAX_V1_TURBO
+    assert policy.vae_tile_overlap({}, eros, both, frames[10], 1344, 768, 4) == 32
+    assert policy.vae_tile_overlap({}, eros, ("first", "first_hold", "last"), frames[10], 1344, 768, 4) == 32
+    for weights, anchors, seconds, width, height, forwards in (
+        (eros, (), 10, 1344, 768, 4),
+        (eros, ("first",), 10, 1344, 768, 4),
+        (eros, both, 5, 1344, 768, 4),
+        (eros, both, 15, 1344, 768, 4),
+        (eros, both, 10, 768, 1344, 4),
+        (eros, both, 10, 1344, 768, 8),
+        (eros, both, 10, 1344, 768, None),  # a low-res stage or a refine pass ran
+        (policy.EROS_MAX_V1_TURBO_MYSTIC, both, 10, 1344, 768, 4),
+        (None, both, 10, 1344, 768, 4),
+    ):
+        job = (weights, anchors, frames[seconds], width, height, forwards)
+        assert policy.vae_tile_overlap({}, *job) is None, job
+        assert policy.vae_tile_overlap({policy.VAE_TILE_OVERLAP_ENV: "32"}, *job) == 32
+    assert policy.vae_tile_overlap({policy.VAE_TILE_OVERLAP_ENV: "64"}, eros, both, frames[10], 1344, 768, 4) == 64
+    assert policy.vae_tile_overlap_32_jobs({}, eros) == [(frames[10], 768, 1344)]
+    assert policy.vae_tile_overlap_32_jobs({}, None) == []
+    assert policy.vae_tile_overlap_32_jobs({policy.VAE_TILE_OVERLAP_ENV: "64"}, eros) == []
+
+    class Adapter(MiniMaxH3Pipeline):
+        pass
+
+    # A transformer file is known by its header's digest, never by its name.
+    listed, other = tmp_path / "renamed.safetensors", tmp_path / "other.safetensors"
+    listed.write_bytes((2).to_bytes(8, "little") + b"[]")
+    other.write_bytes((2).to_bytes(8, "little") + b"{}")
+    monkeypatch.setattr(policy, "VAE_TILE_OVERLAP_32", {hashlib.sha256(b"[]").hexdigest(): ((10, 1344, 768, 4),)})
+    monkeypatch.delenv(policy.VAE_TILE_OVERLAP_ENV, raising=False)
+    vae = MiniMaxH3Vae.__new__(MiniMaxH3Vae)
+    vae.config, vae.tile_size, vae.tile_overlap = MiniMaxH3VaeConfig(), DEFAULT_TILE_SIZE, DEFAULT_TILE_OVERLAP
+
+    def tiling():
+        """The tile columns of a 1344x768 decode, and whether its stitch packs the spare mesh columns."""
+        return len(vae.decode_tile_grid(48, 84)[1][0]), vae.pack_spare_columns
+
+    def pipeline_of(cls=MiniMaxH3Pipeline, task="t2va", file=listed):
+        pipeline = cls.__new__(cls)
+        pipeline.task, pipeline.transformer_file, pipeline._vae, pipeline.vae_config = task, file, vae, vae.config
+        pipeline.mesh_device = SimpleNamespace(get_num_devices=lambda: 32)
+        return pipeline
+
+    def decode(*, references=None, anchors=both, seconds=10, forwards=4, **which):
+        pipeline_of(**which)._set_decode_tile_overlap(references, anchors, frames[seconds], 48, 84, forwards)
+        return tiling()
+
+    assert decode() == (6, True)
+    for job in (
+        {"anchors": ("first",)},
+        {"seconds": 5},
+        {"forwards": 8},
+        {"forwards": None},
+        {"file": other},
+        {"file": None},
+        {"cls": Adapter},
+        {"task": "ref2va"},
+        {"references": ["image"]},
+    ):
+        assert decode() == (6, True)
+        assert decode(**job) == (7, False), job
+
+    warmed = []  # each warm-up decode: its latent's frames and size, and the tiling it ran at
+    vae.decode = lambda latents, output_type: warmed.append((tuple(latents.shape[2:]), tiling(), output_type))
+    for which, jobs in (({}, 1), ({"file": other}, 0), ({"cls": Adapter}, 0), ({"task": "ref2va"}, 0)):
+        warmed.clear()
+        pipeline_of(**which)._warm_vae_decode_overlap_32()
+        # the listed job's whole length: one chunk misses the stitch programs of its packed waves
+        assert warmed == [((frames[10], 48, 84), (6, True), "yuv420")] * jobs, which
+        assert tiling() == (7, False)
+
+    def failing(latents, output_type):
+        raise RuntimeError("no room")
+
+    vae.decode = failing
+    with expect_error(RuntimeError, "no room"):
+        pipeline_of()._warm_vae_decode_overlap_32()
+    assert tiling() == (7, False)  # a failed warm decode leaves the VAE at its own overlap
+    vae.decode = lambda latents, output_type: warmed.append((tuple(latents.shape[2:]), tiling(), output_type))
+    warmed.clear()
+
+    monkeypatch.setenv(policy.VAE_TILE_OVERLAP_ENV, "64")
+    assert decode() == (7, True)
+    pipeline_of()._warm_vae_decode_overlap_32()  # the switch gives every decode its overlap: no cell to warm
+    assert warmed == []
+    monkeypatch.setenv(policy.VAE_TILE_OVERLAP_ENV, "32")
+    assert decode(anchors=()) == (6, True)

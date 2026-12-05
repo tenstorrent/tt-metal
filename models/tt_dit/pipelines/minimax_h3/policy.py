@@ -330,6 +330,49 @@ def sampler(env: Mapping[str, str], weights: str | None, job: tuple[str, int], a
     return "lcm" if attention in SAMPLER_LCM_DEFAULT.get(weights, {}).get(job, ()) else "euler"
 
 
+#: `H3_VAE_TILE_OVERLAP=<px>` sets the video decode's tile overlap of every job of the process (64 is the VAE's own
+#: and the off switch of `VAE_TILE_OVERLAP_32`). Unset, `vae_tile_overlap` picks per job.
+VAE_TILE_OVERLAP_ENV = "H3_VAE_TILE_OVERLAP"
+
+#: The first+last-frame jobs whose video decode overlaps its tiles by 32 px when the env is unset: per transformer
+#: file (header digest), each `(seconds, width, height, forwards)`, a one-pass job of that many forwards, judged
+#: against 64 from the same noise on two seeds (head position, fur detail, brightness, still-pixel flicker, background
+#: stability). Every other job decodes at the VAE's.
+VAE_TILE_OVERLAP_32: Mapping[str, tuple[tuple[int, int, int, int], ...]] = {EROS_MAX_V1_TURBO: ((10, 1344, 768, 4),)}
+
+
+def vae_tile_overlap(
+    env: Mapping[str, str],
+    weights: str | None,
+    keyframe_anchors: Sequence[str],
+    num_latent_frames: int,
+    width: int,
+    height: int,
+    forwards: int | None,
+) -> int | None:
+    """The video decode's tile overlap of one job with no references, in px (None: the VAE's own): what
+    `H3_VAE_TILE_OVERLAP` says, else 32 for the first+last-frame jobs `VAE_TILE_OVERLAP_32` lists for `weights`.
+    `forwards` is a one-pass job's forward count, None for a job with a low-res stage or a refine pass."""
+    forced = env.get(VAE_TILE_OVERLAP_ENV)
+    if forced is not None:
+        return int(forced)
+    if policy_anchors(keyframe_anchors) != ("first", "last"):
+        return None
+    job = (num_latent_frames, width, height, forwards)
+    cells = VAE_TILE_OVERLAP_32.get(weights, ())
+    listed = any((video_latent_num_frames(get_num_frames(s)), w, h, f) == job for s, w, h, f in cells)
+    return 32 if listed else None
+
+
+def vae_tile_overlap_32_jobs(env: Mapping[str, str], weights: str | None) -> list[tuple[int, int, int]]:
+    """The `(latent frames, height, width)` of each `VAE_TILE_OVERLAP_32` job of `weights`, for warm-up: none while
+    `H3_VAE_TILE_OVERLAP` is set, which gives every decode its value."""
+    if VAE_TILE_OVERLAP_ENV in env:
+        return []
+    cells = VAE_TILE_OVERLAP_32.get(weights, ())
+    return sorted({(video_latent_num_frames(get_num_frames(s)), height, width) for s, width, height, _ in cells})
+
+
 #: `MINIMAX_H3_REFINE_STEPS=N` adds a refine pass of N forwards after every job's denoise (`scheduler.refine_sigmas`).
 #: Opt-in: no default table sets it, and unset or 0 runs none.
 REFINE_STEPS_ENV = "MINIMAX_H3_REFINE_STEPS"

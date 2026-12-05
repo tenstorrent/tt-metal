@@ -331,11 +331,7 @@ class MiniMaxH3Vae:
         self.dtype = dtype
         self.tile_size = tile_size
         self.tile_overlap = tile_overlap
-        # The decode's own tile overlap (the encoders keep `tile_overlap`). Set, the strip stitch also packs every
-        # spare mesh column: 1344 px wide at 32 px is 6 tile columns on 8 devices, 4 chunks in 3 waves.
-        self.decode_tile_overlap = tile_overlap if decode_tile_overlap is None else decode_tile_overlap
-        assert self.decode_tile_overlap % config.spatial_compression_ratio == 0, "tiles start on the latent grid"
-        self.pack_spare_columns = decode_tile_overlap is not None
+        self.set_decode_tile_overlap(decode_tile_overlap)
         # Math fidelity of the decoder blocks' matmuls and attention (None: the decoder's own).
         self.decoder_matmul_fidelity = decoder_matmul_fidelity
         # On (default), a yuv420 decode with no frame consumer assembles its clip while later chunks decode: same bytes.
@@ -385,6 +381,14 @@ class MiniMaxH3Vae:
             self._make_encoder(num_frames=config.clip_length, temporal_taps=3) if task == "ref2va" else None
         )
         self.modules = tuple(m for m in (self.decoder, self.image_encoder, self.video_encoder) if m is not None)
+
+    def set_decode_tile_overlap(self, overlap: int | None) -> None:
+        """The decode's own tile overlap from the next decode on (the encoders keep `tile_overlap`; None: theirs).
+        Set, the strip stitch also packs every spare mesh column: 1344 px wide at 32 px is 6 tile columns on 8
+        devices, 4 chunks in 3 waves."""
+        self.decode_tile_overlap = self.tile_overlap if overlap is None else overlap
+        assert self.decode_tile_overlap % self.config.spatial_compression_ratio == 0, "tiles start on the latent grid"
+        self.pack_spare_columns = overlap is not None
 
     def decode_unit_shape(self) -> tuple[int, int, int]:
         """The ``(T, H, W)`` of one decoder work unit: one temporal chunk of one spatial tile."""
