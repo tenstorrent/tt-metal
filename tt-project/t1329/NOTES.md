@@ -75,4 +75,11 @@ Bucket reads (records: task 1249 job 474 rows-v1ts.txt, task 1316 job 720):
   c03c0c2ef67d refine noise beside the first pass). Landed note posted; notes to sulphur 75a7fd9e39477be2 (ab1329921b92,
   with the question on the traced sound decode) and 2fda3972184af264 (c03c0c2ef67d). Left: result.json of the run, receipt o497.
 
-- 07:58 PST 12-05: hand-off written (result.json of run 4853), receipt o497 recorded; a dated section with job 755's measured rows appended to /home/smarton/fasth3/private/stream-cuts/LIST.txt (copy before: ~/fasth3/data/t1329/notes/LIST.before-t1329.txt). Left: nothing in this task; follow-up: trace the learned upscaler.
+- 07:47 PST 12-05: hand-off written (result.json of run 4853), receipt o497 recorded; a dated section with job 755's measured rows appended to /home/smarton/fasth3/private/stream-cuts/LIST.txt (copy before: ~/fasth3/data/t1329/notes/LIST.before-t1329.txt). Left: nothing in this task; follow-up: trace the learned upscaler.
+- 08:13 PST 12-05: the hand-off check sent the hand-off back once (de-slop scan: 'models: magic +2', the 2**64 of the
+  refine seed's wrap written a second time by c03c0c2ef67d). Fixed by 4601c870464c (one helper, `_refine_seed`, +7/-3,
+  same values): scan clean, 97 CPU tests pass, `ttp checks` 4 of 4, a fresh review passes, landed on ltx-rt 08:13 PST.
+  No device job on it (same values by construction; blx04's disk check refuses submits since 07:25 PST).
+- 07:55 PST 12-05: sulphur answered (note adf8b5e6962a5bee): its H3 workers keep the traced sound decode, so the sound
+  row is 'already in serving, no gain'; the one-pass clip with serving's settings is 9.59 s, 1.59 s over 8.0 s.
+  message.md, LIST.txt and result.json say so. Left: nothing in this task; follow-up: trace the learned upscaler.
