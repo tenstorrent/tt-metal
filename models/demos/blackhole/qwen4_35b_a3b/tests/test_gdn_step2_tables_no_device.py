@@ -88,7 +88,8 @@ def test_argument_order(kernel, tensors, scalars):
     expected = [f"{t}_addr" for t in tensors] + list(scalars)
     names = kernel_arg_names(text)
     assert names[: len(expected)] == expected
-    assert names[len(expected) :] == ["lane", "head"]  # then the (lane, head) pairs, read in the item loop
+    # then the (lane, head) pairs: the reader walks them with `arg++` in its item loop, the writer indexes them from `items_arg0` (W1)
+    assert names[len(expected) :] == (["lane", "head"] if kernel == "reader" else [])
     assert kernel_accessors(text) == list(tensors)
 
 
@@ -181,3 +182,35 @@ def test_run2_names_every_kernel_tensor():
     block = re.search(r"buffers = dict\((.*?)\n    \)", Path(g.__file__).read_text(), re.S).group(1)
     keys = set(re.findall(r"(\w+)=", block))
     assert {*g.READER_TENSOR_ARGS, *g.WRITER_TENSOR_ARGS} <= keys
+
+
+@pytest.mark.parametrize("kernel", ["reader", "writer"])
+def test_w1_no_runtime_arg_is_read_through_the_moving_cursor(kernel):
+    """Audit 2 W1: a lambda reading ``get_arg_val(arg + ...)`` sees `arg` AFTER the item loop's ``arg++`` (wrong RTAs at 3 items per core).
+    The (lane, head) pairs are read by index from a fixed base."""
+    text = SOURCES[kernel]
+    assert not re.search(r"get_arg_val<uint32_t>\(\s*arg\s*\+(?!\+)", text)
+    if kernel == "writer":
+        assert "const uint32_t items_arg0 = arg;" in text
+        assert text.index("items_arg0 = arg;") < text.index("auto prefetch_state")
+        assert (
+            text.count("get_arg_val<uint32_t>(arg++)") == 5
+        )  # the 4 tensor addresses and `items`, nothing in the item loops
+
+
+def test_unrun_paths_are_refused_without_the_opt_in(monkeypatch):
+    """Audit 2: footprint=model and a multi-layer ring_commit never ran on a device: loud refusal unless QWEN4_GDN2_UNRUN_OK=1; run2 also
+    needs l1_budget for the model footprint."""
+
+    class Stacked:
+        shape = (2, 1, 32, 2048)
+
+    monkeypatch.setattr(g, "UNRUN_OK", False)
+    with pytest.raises(RuntimeError, match="NEVER run"):  # allow-pytest.raises: run with --noconftest
+        g.ring_commit([Stacked(), Stacked(), Stacked()], None, None, None)
+    monkeypatch.setattr(g, "FOOTPRINT", "model")
+    with pytest.raises(RuntimeError, match="NEVER run"):  # allow-pytest.raises: run with --noconftest
+        g.run2(*[None] * 12)
+    monkeypatch.setattr(g, "UNRUN_OK", True)
+    with pytest.raises(ValueError, match="l1_budget"):  # allow-pytest.raises: run with --noconftest
+        g.run2(*[None] * 12)
