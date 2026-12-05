@@ -539,8 +539,10 @@ def run_buckets(ttnn, mesh, args):
             S = min(S, 2048)
             Sp = next(b for b in buckets if b >= S)
             x = torch.randn(Sp, 2048, generator=g)
-            xd = ttnn.from_torch(x.reshape(1, 1, Sp, 2048), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh,
-                                 mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))  # fmt: skip
+            # host tilize + upload (a device-side tilize of the test's input would itself compile per shape)
+            xd = ttnn.to_device(ttnn.from_torch(x.reshape(1, 1, Sp, 2048), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
+                                                mesh_mapper=ttnn.ReplicateTensorToMesh(mesh)), mesh)  # fmt: skip
+            n0 = mesh.num_program_cache_entries()  # only the QSA call is counted
             y = qp(3, xd, slot=0, pos0=pos0, S=S)
             ttnn.deallocate(y)
             ttnn.deallocate(xd)
