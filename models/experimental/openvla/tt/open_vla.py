@@ -48,6 +48,7 @@ from models.tt_transformers.tt.common import (
     num_blocks_in_seq,
     preprocess_inputs_prefill,
     sample_host,
+    sample_top_p,
 )
 from models.tt_transformers.tt.generator import Generator, create_submeshes
 from models.tt_transformers.tt.model import Transformer
@@ -175,6 +176,26 @@ class PerfCheckpoints:
 CHECKPOINTS = PerfCheckpoints()
 
 
+def reverse_permute(tensor, n_heads, dim1, dim2):
+    """Convert HF Q/K weights to Meta format for Llama's NeoX-style RoPE.
+
+    HF format: [n_heads * head_dim, ...] with head_dim split as [real_half, imag_half]
+    Meta format: [n_heads * head_dim, ...] with head_dim interleaved as [r0, i0, r1, i1, ...]
+    """
+    return tensor.view(n_heads, 2, dim1 // n_heads // 2, dim2).transpose(1, 2).reshape(dim1, dim2)
+
+
+def reverse_permute_1d(tensor):
+    """Convert 1D tensor (bias/norm) from separate real/imag to interleaved RoPE format."""
+    shape = tensor.shape
+    dim = shape[-1]
+    assert dim % 2 == 0, "Last dimension must be even"
+    reals = tensor[..., : dim // 2]
+    imags = tensor[..., dim // 2 :]
+    interleaved = torch.stack((reals, imags), dim=-1).flatten(start_dim=len(shape) - 1)
+    return interleaved
+
+
 def map_openvla_hf_to_meta_keys(loaded_weights):
     hf_to_meta = {
         # Top level mappings
@@ -223,23 +244,48 @@ def map_openvla_hf_to_meta_keys(loaded_weights):
         "language_model.model.layers.{layer}.mlp.down_proj.weight": "layers.{layer}.feed_forward.w2.weight",
     }
 
+    # Head dimension for Llama-2-7B (4096 / 32 = 128)
+    HEAD_DIM = 128
+
     meta_state_dict = {}
     for key, tensor in loaded_weights.items():
         if key in hf_to_meta:
             # Direct match for top-level keys
-            meta_state_dict[hf_to_meta[key]] = tensor
+            new_key = hf_to_meta[key]
+            # Apply Q/K permutation for RoPE compatibility
+            if "q_proj.weight" in key or "k_proj.weight" in key:
+                n_heads = tensor.shape[0] // HEAD_DIM
+                tensor = reverse_permute(tensor, n_heads, tensor.shape[0], tensor.shape[1])
+            elif "q_proj.bias" in key or "k_proj.bias" in key:
+                n_heads = tensor.shape[0] // HEAD_DIM
+                tensor = reverse_permute(tensor, n_heads, tensor.shape[0], 1).squeeze(-1)
+            elif "q_norm.weight" in key or "k_norm.weight" in key:
+                tensor = reverse_permute_1d(tensor)
+            meta_state_dict[new_key] = tensor
         elif "language_model.model.layers." in key:
             # Extract layer number and form a template key
             parts = key.split(".")
             layer_num = parts[3]
             template_key = "language_model.model.layers.{layer}." + ".".join(parts[4:])
             if template_key in hf_to_meta:
-                meta_state_dict[hf_to_meta[template_key].format(layer=layer_num)] = tensor
+                new_key = hf_to_meta[template_key].format(layer=layer_num)
+                # Apply Q/K permutation for RoPE compatibility
+                if "q_proj.weight" in key or "k_proj.weight" in key:
+                    n_heads = tensor.shape[0] // HEAD_DIM
+                    tensor = reverse_permute(tensor, n_heads, tensor.shape[0], tensor.shape[1])
+                elif "q_proj.bias" in key or "k_proj.bias" in key:
+                    n_heads = tensor.shape[0] // HEAD_DIM
+                    tensor = reverse_permute(tensor, n_heads, tensor.shape[0], 1).squeeze(-1)
+                elif "q_norm.weight" in key or "k_norm.weight" in key:
+                    tensor = reverse_permute_1d(tensor)
+                meta_state_dict[new_key] = tensor
 
     return meta_state_dict
 
 
 def get_LLama2OpenVLAArgs(state_dict, use_bf16_lm_head=True):
+    from models.ttt_compat.tt.load_checkpoints import reverse_permute
+
     class LLama2OpenVLAArgs(ModelArgs):
         # BF16 LM head helps avoid token logit corruption on multi-device
         # but causes OOM on single device (P150/N150)
@@ -289,6 +335,18 @@ def get_LLama2OpenVLAArgs(state_dict, use_bf16_lm_head=True):
             if state_dict is None:
                 return super().load_state_dict()
             new_state_dict = map_openvla_hf_to_meta_keys(state_dict)
+
+            # Apply Q/K permutation for RoPE layout (Llama-2-7b: hidden_size=4096, num_heads=32, head_dim=128)
+            head_dim = 128
+            n_heads = 32
+            for key, tensor in new_state_dict.items():
+                if "wq.weight" in key or "wk.weight" in key:
+                    # Permute Q/K weights for RoPE: [n_heads, 2, head_dim//2, hidden_size] -> [hidden_size, hidden_size]
+                    new_state_dict[key] = reverse_permute(tensor, n_heads, tensor.shape[0], tensor.shape[1])
+                elif "wq.bias" in key or "wk.bias" in key:
+                    # Permute Q/K biases
+                    new_state_dict[key] = reverse_permute(tensor, n_heads, tensor.shape[0], 1).squeeze(-1)
+
             return new_state_dict
 
         def weight_cache_path(self, dtype):
@@ -919,6 +977,23 @@ class PrismaticVisionBackbone(nn.Module):
             # Initialize TTNN SigLIP encoder (optimized)
             if ttnn_device is not None:
                 CHECKPOINTS.checkpoint("start_SIGLIPINIT")
+                # Extract all SigLIP parameters including positional embeddings
+                siglip_params = tt_optimized_openvla_vision.get_siglip_params(self.fused_featurizer)
+                pos_embed = siglip_params.get("pos_embed")
+                if pos_embed is not None:
+                    # Convert pos_embed to ttnn tensor (add batch dim if needed)
+                    if pos_embed.dim() == 3:  # [1, seq_len, hidden_dim]
+                        pos_embed = pos_embed.squeeze(0)  # [seq_len, hidden_dim]
+                    pos_embed = ttnn.from_torch(
+                        pos_embed.to(torch.bfloat16),
+                        dtype=ttnn.bfloat16,
+                        layout=ttnn.ROW_MAJOR_LAYOUT,
+                        device=ttnn_device,
+                    )
+                    self.siglip_pos_embed = pos_embed
+                else:
+                    self.siglip_pos_embed = None
+
                 self.featurize_parameters_2 = preprocess_model_parameters(
                     initialize_model=lambda: self.fused_featurizer.to(torch.bfloat16),
                     device=ttnn_device,
@@ -930,6 +1005,7 @@ class PrismaticVisionBackbone(nn.Module):
                         embedding=lambda x: tt_optimized_openvla_vision.siglip_patch_embeddings(
                             x,
                             parameters=self.featurize_parameters_2.patch_embed.patch_embeddings,
+                            pos_embed=self.siglip_pos_embed,
                         ),
                         encoder=lambda x: tt_optimized_openvla_vision.siglip_encoder(
                             x,
@@ -1503,7 +1579,8 @@ class PrismaticForConditionalGeneration(PrismaticPreTrainedModel):
 
 def get_final_action(generated_ids, action_dims, bin_centers, vocab_size, action_norm_stats):
     # Extract predicted action tokens and translate into (normalized) continuous actions
-    predicted_action_token_ids = generated_ids[0, -action_dims:].cpu().numpy()
+    # Off-by-one fix: skip first generated token (not an action token), take next action_dims tokens
+    predicted_action_token_ids = generated_ids[0, -(action_dims + 1):-1].cpu().numpy()
     discretized_actions = vocab_size - predicted_action_token_ids
     discretized_actions = np.clip(discretized_actions - 1, a_min=0, a_max=bin_centers.shape[0] - 1)
     normalized_actions = bin_centers[discretized_actions]
@@ -1607,15 +1684,23 @@ class TTOpenVLAForActionPrediction(PrismaticForConditionalGeneration, Generation
             )
 
         # Run VLA inference
-        if self.ttnn_device is not None:
-            self.language_model.num_actions = self.get_action_dim(unnorm_key)
-        generated_ids = self.generate(input_ids, max_new_tokens=self.get_action_dim(unnorm_key), **kwargs)
-
-        # Extract action tokens (last N tokens where N = action_dim)
+        # Generate action_dim + 1 tokens and skip the first generated token (off-by-one fix)
+        # The first generated token after the prompt is not an action token (e.g., newline/start token)
         action_dim = self.get_action_dim(unnorm_key)
-        action_token_ids = (
-            generated_ids[0, -action_dim:].tolist() if generated_ids.dim() > 1 else generated_ids[-action_dim:].tolist()
-        )
+        if self.ttnn_device is not None:
+            self.language_model.num_actions = action_dim
+            # Use TTNN generator directly to get correct action token sequence including prefill token
+            generated_ids = self._generate_ttnn_action(input_ids, action_dim + 1, **kwargs)
+        else:
+            generated_ids = self.generate(input_ids, max_new_tokens=action_dim + 1, **kwargs)
+
+        # Extract action tokens: skip first generated token, take next action_dim tokens
+        # generated_ids contains [input_tokens, generated_token_0, generated_token_1, ..., generated_token_action_dim]
+        # We want generated_token_1 through generated_token_action_dim (indices -(action_dim+1) to -1)
+        if generated_ids.dim() > 1:
+            action_token_ids = generated_ids[0, -(action_dim + 1):-1].tolist()
+        else:
+            action_token_ids = generated_ids[-(action_dim + 1):-1].tolist()
 
         # get final actions
         actions = get_final_action(
@@ -1629,6 +1714,95 @@ class TTOpenVLAForActionPrediction(PrismaticForConditionalGeneration, Generation
         if return_tokens:
             return actions, action_token_ids
         return actions
+
+    def _generate_ttnn_action(self, input_ids: torch.LongTensor, action_dim: int, **kwargs) -> torch.LongTensor:
+        """Generate action tokens using TTNN generator, including prefill-produced first action token.
+        
+        The TTNN generator yields tokens one by one: 1 from prefill + (action_dim - 1) from decode.
+        We collect all action_dim tokens and return them appended to the prompt.
+        """
+        # Prepare prompt tokens
+        prompt_tokens = input_ids[0].tolist()
+        
+        # Use language model's generator
+        gen = self.language_model.generator
+        model_id = 0
+        
+        # Collect all generated tokens (prompt + action tokens)
+        all_tokens = list(prompt_tokens)
+        
+        # Run prefill and get first token (this is the first action token)
+        xattn_caches = gen.model[model_id].setup_cache(gen.model_args[model_id].max_batch_size)
+        (
+            xattn_caches,
+            prefill_cross_attention_masks,
+            prefill_full_text_row_masked_out_mask,
+            decode_cross_attention_masks,
+            decode_full_text_row_masked_out_mask,
+            logits,
+        ) = gen._prefill_forward_single_user(
+            None,  # vision_images - will use cached if available
+            None,  # vision_mask
+            torch.tensor(prompt_tokens, dtype=torch.long).reshape(1, -1),
+            xattn_caches,
+            user_id=0,
+            total_len=len(prompt_tokens) + action_dim,
+            prefill_len=len(prompt_tokens),
+            model_id=model_id,
+        )
+        
+        last_token_idx = len(prompt_tokens) - 1
+        logits = gen.model[model_id].process_output_prefill(logits.cpu(), 1, last_token_idx=(last_token_idx % 32))
+        logits = logits.view(1, 1, gen.model_args[model_id].vocab_size)
+        
+        # Sample first token (prefill-produced action token)
+        temperature = kwargs.get("temperature", 0)
+        top_p = kwargs.get("top_p", 0.9)
+        if temperature > 0:
+            probs = torch.softmax(logits[:, -1] / temperature, dim=-1)
+            next_token = sample_top_p(probs, top_p)
+        else:
+            next_token = torch.argmax(logits[:, -1], dim=-1)
+        next_token = next_token.reshape(-1)
+        all_tokens.append(next_token[0].item())
+        
+        # Decode remaining action tokens
+        prefill_output_xattn_masks = [[] for _ in range(gen.data_parallel)]
+        prefill_output_full_text_row_masked_out_masks = [[] for _ in range(gen.data_parallel)]
+        decode_output_xattn_masks = [[] for _ in range(gen.data_parallel)]
+        decode_output_full_text_row_masked_out_masks = [[] for _ in range(gen.data_parallel)]
+        prefill_output_xattn_masks[model_id].append(prefill_cross_attention_masks)
+        prefill_output_full_text_row_masked_out_masks[model_id].append(prefill_full_text_row_masked_out_mask)
+        decode_output_xattn_masks[model_id].append(decode_cross_attention_masks)
+        decode_output_full_text_row_masked_out_masks[model_id].append(decode_full_text_row_masked_out_mask)
+        
+        for gen_idx in range(action_dim - 1):
+            position_id = torch.tensor([len(prompt_tokens) + gen_idx])
+            next_token_tensor = next_token.reshape(1, 1)
+            
+            logits = gen.decode_forward_llama_vision(
+                position_id,
+                next_token_tensor,
+                prefill_output_xattn_masks,
+                prefill_output_full_text_row_masked_out_masks,
+                decode_output_xattn_masks,
+                decode_output_full_text_row_masked_out_masks,
+                [xattn_caches],
+                enable_trace=False,
+            )
+            
+            if isinstance(logits, tuple):
+                logits = logits[0]
+            
+            if temperature > 0:
+                probs = torch.softmax(logits[:, -1] / temperature, dim=-1)
+                next_token = sample_top_p(probs, top_p)
+            else:
+                next_token = torch.argmax(logits[:, -1], dim=-1)
+            next_token = next_token.reshape(-1)
+            all_tokens.append(next_token[0].item())
+        
+        return torch.tensor(all_tokens, dtype=torch.long).unsqueeze(0)
 
     @staticmethod
     def _check_unnorm_key(norm_stats: Dict[str, Dict[str, Any]], unnorm_key: Optional[str]) -> str:
