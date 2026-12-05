@@ -21,8 +21,8 @@
 // core. A reader waits for the value t before its first column of shard hop[t].
 //
 // Compile-time args: 0 H, 1 NBPT, 2 NBGT, 3 DT, 4 KT, 5 MC, 6 NX, 7 NY, 8 UNITS, 9 COARSE, 10 SCALE, 11 RT, 12 PC,
-// 13 NCORES (the cores that take units, the first NCORES in row-major order), then TensorAccessorArgs of q_bar, kv_g,
-// consts, cand_t, col_bias, row_bias, pad_row, then the pool reader's.
+// 13 NCORES (the cores that take units, the first NCORES in row-major order), 14 DIAGONAL (the writer's), then
+// TensorAccessorArgs of q_bar, kv_g, consts, cand_t, col_bias, row_bias, pad_row, then the pool reader's.
 // Common runtime args: 0..6 the seven buffer addresses in the same order, 7..10 noc x0, y0, x1, y1 of the grid, then
 // S words each: hop (shards in release and column order, this device's first), the arrival slot address of each shard,
 // its expected count; then the pool reader's. The barrier and release multicasts cover the full NX x NY grid.
@@ -53,7 +53,7 @@ void kernel_main() {
     constexpr bool COARSE = get_compile_time_arg_val(9) == 1;
     constexpr uint32_t PC = get_compile_time_arg_val(12);
     constexpr uint32_t NCORES = get_compile_time_arg_val(13);
-    constexpr auto q_args = TensorAccessorArgs<14>();
+    constexpr auto q_args = TensorAccessorArgs<15>();
     constexpr auto kv_args = TensorAccessorArgs<q_args.next_compile_time_args_offset()>();
     constexpr auto const_args = TensorAccessorArgs<kv_args.next_compile_time_args_offset()>();
     constexpr auto cand_args = TensorAccessorArgs<const_args.next_compile_time_args_offset()>();
