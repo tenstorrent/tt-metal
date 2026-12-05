@@ -1091,13 +1091,15 @@ def test_moe_r2_step_time(mesh_device):
 
         from models.tt_dit.models.transformers.magi2 import moe_ring as mrmod
 
-        _mm = re.search(r"mring((?:[cpfbsgem]\d+)*)$", name)
+        _mm = re.search(r"mring((?:[cpfbsgemtd]\d+)*)$", name)
         mrmod.MR["on"] = _mm is not None
         if _mm:
-            _opts = dict((k, int(v)) for k, v in re.findall(r"([cpfbsgem])(\d+)", _mm.group(1)))
+            _opts = dict((k, int(v)) for k, v in re.findall(r"([cpfbsgemtd])(\d+)", _mm.group(1)))
             mrmod.MR["merged"] = int(bool(_opts.get("m", 0)))  # m1: merged work cores (mt from m<k> if k > 1)
             mrmod.MR["mt"] = _opts["m"] if _opts.get("m", 0) > 1 else 8
             mrmod.MR["ne"] = _opts.get("e", 0)  # e<k>: k expert cores
+            mrmod.MR["emt"] = _opts.get("t", 0)  # a70 s24 t<k>: expert row tiles per unit (any mode)
+            mrmod.MR["cbuf"] = _opts.get("d", 1)  # a70 s24 d<k>: merged combine buffers
             mrmod.MR["split"] = _opts.get("s", 0)
             mrmod.MR["hopg"] = _opts.get("g", 0xFE)
             mrmod.MR["ccols"] = _opts.get("c", 2)
@@ -1160,7 +1162,12 @@ def test_moe_r2_step_time(mesh_device):
         if _mr_apply(name):
             rsmod.RS["on"] = False
         calls = tmod.R2["calls"]
-        _, out = step()  # warm-up (compile, weights on a switch)
+        try:  # a70 s24: a config that cannot build (e.g. L1) is logged and skipped
+            _, out = step()  # warm-up (compile, weights on a switch)
+        except Exception as e:  # noqa: BLE001
+            res[f"{name}_error"] = f"{type(e).__name__}: {str(e)[:300]}"
+            logger.warning(f"R2 AB {name} failed: {res[f'{name}_error']}")
+            continue
         res.setdefault(name, []).extend(step()[0] for _ in range(n_steps))
         res.setdefault(f"{name}_engaged", tmod.R2["calls"] > calls)
         outs.setdefault(name, [tuple(t.clone() for t in o) for o in out])

@@ -60,7 +60,10 @@ MR = {"on": os.environ.get("MAGI2_R2_MRING", "0") == "1", "calls": 0,
       "ne": int(os.environ.get("MAGI2_MRING_NE", "0")),
       # merged work cores (a70 s23): every work core runs the experts and the combine (EX_MRW: the combine of deal k - 1
       # after deal k), no separate combine cores; the expert row tiles per unit then MR["mt"] (L1)
-      "merged": int(os.environ.get("MAGI2_MRING_MERGED", "0")), "mt": int(os.environ.get("MAGI2_MRING_MT", "8"))}  # fmt: skip
+      "merged": int(os.environ.get("MAGI2_MRING_MERGED", "0")), "mt": int(os.environ.get("MAGI2_MRING_MT", "8")),
+      # a70 s24: expert row tiles per unit in any mode (0: merged MR["mt"], else expert_kernel's); the combine's x /
+      # weight buffers on merged cores (1: single, 2: double)
+      "emt": int(os.environ.get("MAGI2_MRING_EMT", "0")), "cbuf": int(os.environ.get("MAGI2_MRING_CBUF", "1"))}  # fmt: skip
 SEM_X, SEM_AF, SEM_AB, SEM_Y, SEM_YDONE = 0, 1, 2, 3, 4
 CB_WSOFF, CB_RSCR = 12, 11
 CC_XRM, CC_W, CC_META, CC_SCR, CC_X, CC_OUT = 0, 1, 2, 3, 4, 16
@@ -175,7 +178,9 @@ def moe_ring(layout, x_heads: ttnn.Tensor, r2_all: ttnn.Tensor, xri: ttnn.Tensor
 
     if MR["merged"]:
         c = {**c, "mt": MR["mt"]}  # (L1: the combine's buffers share the cores)
-    key = ("mring", id(mesh), str(linear_fidelity()), split, MR["merged"], MR["hopg"], MR["ne"], MR["slots"], MR["ccols"], rc, MR["bank"], MR["fast"], int(bool(MR["stamp"])), hl, n, d, y_rows, pr, top_k, p_chunks,
+    if MR["emt"]:
+        c = {**c, "mt": MR["emt"]}
+    key = ("mring", id(mesh), str(linear_fidelity()), split, MR["merged"], MR["cbuf"], MR["hopg"], MR["ne"], MR["slots"], MR["ccols"], rc, MR["bank"], MR["fast"], int(bool(MR["stamp"])), hl, n, d, y_rows, pr, top_k, p_chunks,
            info.shape[-1], tuple(sorted((k, v) for k, v in c.items())), expert_kernel._layouts(io))  # fmt: skip
     hit = _PROGS.get(key)
     if hit is None:
@@ -335,7 +340,7 @@ def _build(layout, io, hl, n, d, r_rows, rf, pr, p_chunks, top_k, pack1, c):
     cc = comb_cores
     # merged: the combine's CBs next to the experts' (other indices, single-buffered x rows / weights: L1)
     ci = (17, 18, 19, 20, 21, 22) if merged else (CC_XRM, CC_W, CC_META, CC_SCR, CC_X, CC_OUT)
-    nbuf = 1 if merged else 2
+    nbuf = MR["cbuf"] if merged else 2
     cbs += [
         cb(ci[0], nbuf * slots_k * dt, ttnn.bfloat16, BF16_TILE, cc),
         cb(ci[1], nbuf * slots_k, ttnn.float32, F32_TILE, cc),
