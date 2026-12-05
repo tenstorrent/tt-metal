@@ -540,16 +540,23 @@ class Prefill:
 
             # padded tokens get weight-0 routes so every slab row is written; experts kernel scatters rows to the
             # token-major slabs, the combine kernel sums them (fp32) onto the shared expert's output
+            self.mark("moe.xslice")
             idf, plan, idx, dst, wk, wsr = scatter_tables(ids, wts, S, Sp)
             npad = idx.numel()
             xrm = ttnn.to_layout(ttnn.reshape(xa, (Sp, H)), ttnn.ROW_MAJOR_LAYOUT)
+            self.mark("moe.xrm")
             if self.o.xp_rm and self.o.xp_xrm:  # x rows read in the kernel: no gathered copy
                 from models.autoports.qwen_qwen4_35b_a3b.tt.prefill_xp import rm_table
 
                 tab_t = up_rep(self.mesh, rm_table(dst, wsr, idx), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
                 slabs = ttnn.empty([1, 1, 8 * Sp + 32, H], ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, self.mesh, DRAM)
-                self.mark("moe.xgather")
-                self.xpk.run(xrm, plan, y=slabs, wt=w["xp_bank"], dst=tab_t, rm=True, xrm=True, items=self.xp_items)
+                self.mark("moe.tables")
+                pl = plan
+                if self.prof and self.o.xp_items_dram:  # the item schedule + table write alone (host), then the kernel
+                    self.xpk.write_items(plan, self.xp_items)
+                    self.mark("moe.items")
+                    pl = None
+                self.xpk.run(xrm, pl, y=slabs, wt=w["xp_bank"], dst=tab_t, rm=True, xrm=True, items=self.xp_items)
                 self.mark("moe.experts")
                 out = self.combr.run(slabs, ysh)
                 self.mark("moe.combine")
