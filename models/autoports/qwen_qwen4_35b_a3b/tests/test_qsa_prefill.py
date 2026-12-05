@@ -792,6 +792,9 @@ def run_long_cmp(ttnn, mesh, args):
         nsparse += sp
         print(f"long cmp chunk at {p0} (n {n}, Tp {Tp}, split {a['split']}/{b['split']}, sparse row words {sp}): "
               f"sel {same_sel}, attn {same_att}, mask rows {same_mask}", flush=True)  # fmt: skip
+        if not same_sel:  # which of the 16 dbg words differ, rows differing per word
+            nd = sum((u.reshape(-1, 16) != v.reshape(-1, 16)).sum(0) for u, v in zip(a["sel"], b["sel"]))
+            print(f"  sel rows differing per word: {nd.tolist()}", flush=True)
         ok &= same_sel and same_att and same_mask and a["split"] and b["split"]
         ttnn.deallocate(xd)
     print(f"long cmp S {S}: {'equal' if ok else 'DIFFERENT'} (sparse row words {nsparse})")

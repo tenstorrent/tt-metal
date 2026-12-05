@@ -119,6 +119,13 @@ void kernel_main() {
         h16[b] = 0;
     }
 #endif
+    if (dbg_addr) {
+        // dbg rows are 64 B but only words 0..3 are set: zero the rest so the written rows are defined
+        // (stale L1 there made the long / in-L1 dbg rows compare unequal)
+        for (uint32_t w = 0; w < 512; w++) {
+            dbg[w] = 0;
+        }
+    }
     const uint32_t ntc = Tp / 32;  // key tiles per tile-row
     {
         volatile tt_l1_ptr uint32_t* nw = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(neg_a);
