@@ -1185,7 +1185,8 @@ earlier in the same program); NCRISC waits, then releases the TRISC through a 1-
 
   - QSA_VGEARLY (f): measured -22 (B=8 32K), -16/-18 (B=16 4K/32K), 0 at B=1 (B=32 32K: invalid run). Estimated
     -20/-22.
-    Not flipped. The traced 40-layer distinct-token timing at HEAD on the layer's real core list (QMK_QSA_MIN_CORES
+    Not flipped. The traced 40-layer timing (same token in every row: run without --distinct, so not comparable to
+    REPORT outcome 1) at HEAD on the layer's real core list (QMK_QSA_MIN_CORES
     64: B=8 on 59 cores, B=16 on 43) was run back to back, twice per case (qsa_vg, snapshot 69ab8274e74). B=8 4K/32K:
     9809/10811 -> 9810/10816 µs/step (0; helpers, the flag never acts). B=16 4K: 13002 -> 13097 (+95); B=16 32K:
     14892 -> 15043 (+150, +3.8 µs/layer). The 23-core gain does not carry to 43 cores, so it stays off. Tie gate with
