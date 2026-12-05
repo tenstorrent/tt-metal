@@ -1,0 +1,411 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
+# SPDX-License-Identifier: Apache-2.0
+
+"""B4-LAYER0: decoder layers assembled at the PER-CHIP shape on ONE chip (no CCL), from the existing pieces only.
+
+    [HC-attn read -> mixer -> (all-reduce) -> HC-attn write] + [HC-mlp read -> MoE -> (all-reduce) -> HC-mlp write]
+
+Pieces (all merged in the base branch, none re-implemented here):
+  * HC read / write      ``ttnn/fused/gr_read`` + ``gr_write`` (one program each; the rms norm is INSIDE the read)
+  * GDN mixer            ``Lin`` (DRAM-sharded pipeline matmul) in-projection -> ``ttnn/fused/gdn_step`` -> ``Lin`` out-projection
+  * QSA mixer            ``ttnn/qsa_stock.QsaChipStock`` (fused path: ``qsa_block`` / ``qsa_q4`` programs), projections from the files
+  * MoE                  ``ttnn/fused/moe_block`` (router + shared expert + combine) around ``experts_stock`` (moe_compute)
+Weights come from the b2-wconv converter output (``<root>/<unit>/<tensor>/chip<k>.tensorbin``): the first consumer of those files.
+
+The all-reduce between a mixer and the HC write is NOT a device op here: the PCC runs emulate chip k of the TP4 design
+one after the other on this chip (own weights slice, own state) and sum the 4 partials on the host (bf16, like the
+reduced tensor); the perf chain feeds the un-reduced partial to the write and adds the measured all-reduce analytically.
+
+Device processes must NOT import ``convert.store`` (it forces TT_METAL_MOCK_CLUSTER_DESC_PATH): the loader below reads
+the manifest and the tensorbin files itself.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import torch
+
+import ttnn
+from models.demos.blackhole.qwen4_35b_a3b import gdn_dims as D
+from models.demos.blackhole.qwen4_35b_a3b.ttnn import qsa_stock as qs
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import experts_stock as es
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import gdn_step as gs
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import gr_read as grr
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import moe_block as mb
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import program as fp
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused.gr_write import gr_write
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.hc_stock import DTYPES, dm
+
+WEIGHTS_DEV = Path("/home/ttuser/ssinghal/qwen4_weights_dev/b4_layer0")
+ROWS = 32
+HIDDEN = 2048
+DRAM = ttnn.DRAM_MEMORY_CONFIG
+L1 = ttnn.L1_MEMORY_CONFIG
+
+
+# ------------------------------------------------------------------------------------------------ converter files
+class Unit:
+    """One converter unit directory (``<root>/layerNN``): host tensors of chip ``k`` (replicated tensors: any chip)."""
+
+    def __init__(self, unit: int | str, root: Path = WEIGHTS_DEV):
+        self.dir = Path(root) / (f"layer{unit:02d}" if isinstance(unit, int) else unit)
+
+    def entry(self, name: str) -> dict:
+        return json.loads((self.dir / name / "manifest.json").read_text())
+
+    def host(self, name: str, chip: int = 0):
+        """The HOST ttnn tensor of the file (no device needed)."""
+        e = self.entry(name)
+        return ttnn.load_tensor(str(self.dir / name / e["files"][str(chip)]["file"]))
+
+    def torch(self, name: str, chip: int = 0) -> torch.Tensor:
+        """Dequantized torch view of the file (what the device holds)."""
+        return ttnn.to_torch(self.host(name, chip))
+
+
+def to_device_weight(mesh, host, k: int, n: int, *, via_torch: bool = False):
+    """A converter weight file ``[K, N]`` on the chip in the DRAM-sharded bank layout of ``decode_matmul`` (the manifest's
+    ``dram_sharded_weight``). ``via_torch`` = dequantize and re-pack (fallback if ``to_device`` rejects the layout)."""
+    mc = dm.dram_sharded_weight_memory_config(mesh, k, n)
+    if via_torch:
+        raise NotImplementedError  # filled in only if to_device fails (see RESULT.md)
+    return ttnn.to_device(ttnn.reshape(host, (1, 1, k, n)), mesh, memory_config=mc)
+
+
+class Lin:
+    """Stock DRAM-sharded decode linear, M = 32, weight from a converter file, multi-core pipeline (b2-hcdense configs)."""
+
+    def __init__(
+        self, mesh, host_w, dtype_name: str, nc: int, readers: int, ibw: int | None = None, fidelity: str | None = None
+    ):
+        k, n = int(host_w.shape[-2]), int(host_w.shape[-1])
+        self.k, self.n, self.mesh = k, n, mesh
+        self.w = to_device_weight(mesh, host_w, k, n)
+        self.act_mc, pc = dm.dram_sharded_matmul_configs(mesh, k, n, num_cores=nc)
+        self.pc = ttnn.MatmulMultiCoreReuseMultiCastDRAMShardedProgramConfig(
+            in0_block_w=ibw or pc.in0_block_w,
+            per_core_M=1,
+            per_core_N=pc.per_core_N,
+            fused_activation=None,
+            num_workers_per_dram_bank=readers,
+            use_multicore_pipeline=True,
+        )
+        fid = fidelity or dm.dense_math_fidelity_name(DTYPES[dtype_name])
+        self.ckc = ttnn.init_device_compute_kernel_config(
+            mesh.arch(),
+            math_fidelity=getattr(ttnn.MathFidelity, fid),
+            math_approx_mode=False,
+            fp32_dest_acc_en=True,
+            packer_l1_acc=False,
+        )
+
+    def shard(self, x):
+        return ttnn.to_memory_config(x, self.act_mc)
+
+    def __call__(self, xs):
+        """``xs`` already in ``act_mc`` -> ``[1,1,32,N]`` bf16 L1 width-sharded."""
+        return ttnn.linear(
+            xs,
+            self.w,
+            program_config=self.pc,
+            memory_config=ttnn.L1_WIDTH_SHARDED_MEMORY_CONFIG,
+            dtype=ttnn.bfloat16,
+            compute_kernel_config=self.ckc,
+        )
+
+
+# ------------------------------------------------------------------------------------------------ hyper-connection
+class Hc:
+    """HC read / write of one sub-block (``attn`` or ``mlp``) of a unit, replicated residual ``[1,4,32,2048]`` bf16."""
+
+    def __init__(self, mesh, unit: Unit, which: str, layout: grr.Layout, wdtype: str = "bf16"):
+        host_w = {
+            "norm_scale": unit.torch(f"{which}_norm_scale").float().reshape(1, 1, 1, -1),
+            "down_inject": unit.torch(f"{which}_down_inject").float(),
+            "up": unit.torch(f"{which}_up").float(),
+        }
+        self.state = grr.prepare(mesh, host_w, wdtype)
+        self.layout, self.mesh = layout, mesh
+
+    def read(self, residual, block_memory=None):
+        """-> (block [1,1,32,2048] bf16 TILE, coef [1,1,1,128] bf16 RM)."""
+        return grr.gr_read(residual, self.state, layout=self.layout, block_memory=block_memory)
+
+    def write(self, block_output, residual, coef, memory_config=None):
+        return gr_write(block_output, residual, coef, memory_config=memory_config)
+
+
+# ------------------------------------------------------------------------------------------------ GDN mixer (one TP4 shard)
+class GdnShard:
+    """One chip-slice (head shard ``chip`` of 4) of the GDN mixer: in-projection -> ``gdn_step`` -> out-projection.
+
+    State per shard: fp32 recurrent ``[32, 8, 128, 128]`` (updated in place) and the 4-slot conv ring (L1), exactly as the
+    oracle's ``initial_state`` (zeros) unless ``init`` carries something else. The ring list rotates host-side every step
+    (``phase = step % 4``); a trace is valid for one phase.
+
+    Flags (one change per process, see tests/perf/layer): ``proj_direct`` = gdn_step reads the in-projection's sharded output
+    as is (no to_memory_config); ``out_direct`` = gdn_step writes straight into the out-projection's activation shard;
+    ``aux`` = placement of ring / taps (L1 is the b2-gdn final config)."""
+
+    def __init__(
+        self,
+        mesh,
+        unit: Unit,
+        chip: int,
+        *,
+        proj_direct: bool = False,
+        out_direct: bool = False,
+        aux=L1,
+        out_mem=L1,
+        init_state: torch.Tensor | None = None,
+        in_chip: int | None = None,
+        out_chip: int | None = None,
+    ):
+        """``in_chip`` / ``out_chip``: take the in-/out-projection files of ANOTHER chip (mutation sanity: swapped slices)."""
+        self.mesh, self.chip = mesh, chip
+        self.proj_direct, self.out_direct = proj_direct, out_direct
+        rep = ttnn.ReplicateTensorToMesh(mesh)
+        up = lambda t, dtype, mem=DRAM: ttnn.from_torch(  # noqa: E731
+            t.contiguous(), dtype=dtype, layout=ttnn.TILE_LAYOUT, device=mesh, memory_config=mem, mesh_mapper=rep
+        )
+        self.w_in = Lin(mesh, unit.host("gdn_in", chip if in_chip is None else in_chip), "bf8", nc=32, readers=2)
+        self.w_out = Lin(mesh, unit.host("gdn_out", chip if out_chip is None else out_chip), "bf8", nc=16, readers=2)
+        taps = unit.torch("gdn_conv_taps", chip).bfloat16().reshape(4, D.QKV_WIDTH)
+        self.taps = [up(taps[i].reshape(1, 1, 1, -1), ttnn.bfloat16, aux) for i in range(4)]
+        dt = up(unit.torch("gdn_dt_bias", chip).float().reshape(1, 1, 1, -1), ttnn.float32)
+        na = up(unit.torch("gdn_neg_exp_A", chip).float().reshape(1, 1, 1, -1), ttnn.float32)
+        self.constants = gs.constant_tiles(mesh, dt, na)
+        self.norm = up(unit.torch("gdn_norm", chip).bfloat16().reshape(1, 1, 1, -1), ttnn.bfloat16)
+        self.ring = [up(torch.zeros(1, 1, ROWS, D.QKV_WIDTH), ttnn.bfloat16, aux) for _ in range(4)]
+        state = torch.zeros(ROWS, D.HEADS, D.HEAD_DIM, D.HEAD_DIM) if init_state is None else init_state
+        self.state = up(state, ttnn.float32)
+        self.out_mc = self.w_out.act_mc if out_direct else out_mem
+        self.out = fp.allocate((1, 1, ROWS, D.VALUE_WIDTH), ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh, self.out_mc)
+
+    def reset(self, init_state: torch.Tensor | None = None):
+        state = torch.zeros(ROWS, D.HEADS, D.HEAD_DIM, D.HEAD_DIM) if init_state is None else init_state
+        ttnn.copy_host_to_device_tensor(ttnn.from_torch(state, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT), self.state)
+        zero = ttnn.from_torch(torch.zeros(1, 1, ROWS, D.QKV_WIDTH), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)
+        for slot in self.ring:
+            ttnn.copy_host_to_device_tensor(zero, slot)
+
+    def project(self, block, block_is_act: bool = False):
+        """in-projection: ``block`` [1,1,32,2048] bf16 TILE -> the fused row [1,1,32,3136] (q|k|v|z|a|b) bf16, L1."""
+        xs = block if block_is_act else self.w_in.shard(block)
+        y = self.w_in(xs)
+        if not block_is_act:
+            ttnn.deallocate(xs)
+        if self.proj_direct:
+            return y
+        proj = ttnn.to_memory_config(y, L1)
+        ttnn.deallocate(y)
+        return proj
+
+    def step(self, proj, phase: int):
+        """``gdn_step`` on the carried ring / state (``phase`` = decode position mod 4 selects the ring rotation); the gated
+        output lands in ``self.out``; consumes ``proj``."""
+        r = self.ring
+        gs.run(proj, [r[(phase + 1) % 4], r[(phase + 2) % 4], r[(phase + 3) % 4]], r[phase % 4], self.taps,
+               self.constants, self.norm, self.state, self.out)  # fmt: skip
+        ttnn.deallocate(proj)
+
+    def out_project(self):
+        """out-projection of ``self.out`` -> the shard's PARTIAL [1,1,32,2048] bf16, L1 interleaved."""
+        gated = self.out if self.out_direct else ttnn.to_memory_config(self.out, self.w_out.act_mc)
+        o = self.w_out(gated)
+        if not self.out_direct:
+            ttnn.deallocate(gated)
+        partial = ttnn.to_memory_config(o, L1)
+        ttnn.deallocate(o)
+        return partial
+
+    def mixer(self, block, phase: int, block_is_act: bool = False):
+        """``block`` -> the shard's PARTIAL [1,1,32,2048] bf16 (L1): project -> gdn_step -> out_project."""
+        self.step(self.project(block, block_is_act), phase)
+        return self.out_project()
+
+    @property
+    def act_mc(self):
+        return self.w_in.act_mc
+
+
+# ------------------------------------------------------------------------------------------------ MoE (one TP4 / EP4 shard)
+class FileExperts(es.StockExperts):
+    """``StockExperts`` whose packed bfp4 weights are the converter files (``to_device`` of the host tensors, no repack).
+
+    Everything else is ``StockExperts.__init__`` verbatim (that init takes torch weights only; this copy swaps the two
+    ``from_torch`` weight uploads for ``to_device``).  The converter packs with ring 8: asserted against the live chip.
+    """
+
+    def __init__(self, mesh, geo, unit: Unit, chip: int, *, math_fidelity=ttnn.MathFidelity.HiFi4, ohsd: int = 8):
+        from ttnn.experimental.moe_compute_utils import (
+            auto_output_width_shard_dim,
+            get_weight_core_shard_maps,
+            get_weight_mem_configs,
+        )
+
+        self.tail, self.route, self.sharded_out, self.ohsd = "lean", "pinned", True, ohsd
+        self.mesh, self.geo, self.wdtype = mesh, geo, ttnn.bfloat4_b
+        self.math_fidelity, self.fp32_dest_acc_en = math_fidelity, True
+        rep = ttnn.ReplicateTensorToMesh(mesh)
+        self._rep = rep
+        h, n, e = geo.hidden, geo.inter, geo.local_experts
+        self.w0 = self.w1 = self.w2 = None
+        w01_map, w2_map, dram_crs = get_weight_core_shard_maps(mesh, h, n)
+        self.ring = len(w01_map)
+        meta = unit.entry("experts_w0_w1")["meta"]
+        assert self.ring == meta["ring"] == 8, f"live ring {self.ring} != converter ring {meta['ring']}"
+        w01_cfg, w2_cfg, _, _ = get_weight_mem_configs(1, e, h, n, w01_map, w2_map, dram_crs, has_bias=False)
+        self.tt_w01 = ttnn.to_device(unit.host("experts_w0_w1", chip), mesh, memory_config=w01_cfg)
+        self.tt_w2 = ttnn.to_device(unit.host("experts_w2", chip), mesh, memory_config=w2_cfg)
+        mapping = torch.ones(1, geo.global_experts, dtype=torch.int32)
+        mapping[0, geo.local_lo : geo.local_lo + e] = 0
+        self.mapping = ttnn.from_torch(
+            mapping, dtype=ttnn.uint16, layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh, memory_config=DRAM, mesh_mapper=rep
+        )
+        drain = ttnn.experimental.get_moe_tilize_drain_core(mesh, ohsd, auto_output_width_shard_dim(h), h)
+        self.routing_l1 = ttnn.MemoryConfig(
+            ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+            ttnn.BufferType.L1,
+            ttnn.ShardSpec(
+                ttnn.CoreRangeSet({ttnn.CoreRange(drain, drain)}),
+                [geo.tokens, geo.top_k],
+                ttnn.ShardOrientation.ROW_MAJOR,
+            ),
+        )
+        t, k = geo.tokens, geo.top_k
+        self.x = self._up(torch.zeros(1, t, h), ttnn.bfloat16)
+        self.idx = self._up(torch.zeros(1, 1, t, k, dtype=torch.int32), ttnn.uint16)
+        self.scores = self._up(torch.zeros(t, 1, 1, k), ttnn.bfloat16)
+        self.out_mem = DRAM
+        shards = k * t // 32
+        grid = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(shards - 1, 0))])
+        self.out_mem = ttnn.MemoryConfig(
+            ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+            ttnn.BufferType.L1,
+            ttnn.ShardSpec(grid, [32, h], ttnn.ShardOrientation.ROW_MAJOR),
+        )
+        self.tile_mem = self.out_mem
+        self.out = ttnn.from_torch(
+            torch.zeros(k, t, h),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=mesh,
+            memory_config=self.out_mem,
+            mesh_mapper=rep,
+        )
+        self.last = None
+        self._reduce_ckc = ttnn.init_device_compute_kernel_config(
+            mesh.arch(),
+            math_fidelity=ttnn.MathFidelity.HiFi4,
+            math_approx_mode=False,
+            fp32_dest_acc_en=True,
+            packer_l1_acc=False,
+        )
+
+
+def block_weights_from_files(cfg, unit: Unit, chip: int) -> mb.BlockWeights:
+    """``MoeBlock``'s HF-layout ``BlockWeights`` from the converter's router / shared-expert files (dequantized; the rows of
+    the shared expert that belong to OTHER chips are zero, ``MoeBlock`` slices exactly this chip's 128)."""
+    big_s = cfg.shared_expert_intermediate_size
+    sh = big_s // 4
+    a, b = chip * sh, (chip + 1) * sh
+    gu = unit.torch("shared_gate_up", chip).float()  # [H, 2 * sh] = gate_c | up_c
+    gate, up = torch.zeros(big_s, cfg.hidden_size), torch.zeros(big_s, cfg.hidden_size)
+    gate[a:b], up[a:b] = gu[:, :sh].t(), gu[:, sh:].t()
+    down = torch.zeros(cfg.hidden_size, big_s)
+    down[:, a:b] = unit.torch("shared_down", chip).float().t()
+    sg = unit.torch("shared_scalar_gate", chip).float()[:, :1].t()  # column 0 live
+    bf = lambda t: t.contiguous().to(torch.bfloat16)  # noqa: E731
+    return mb.BlockWeights(bf(unit.torch("router", chip).float().t()), bf(gate), bf(up), bf(down), bf(sg))
+
+
+class MoeShard:
+    """One chip-slice of the MoE sub-block: router (replicated) + the chip's 64 experts + its 128-column shared expert."""
+
+    def __init__(self, mesh, unit: Unit, cfg, chip: int, *, experts_fidelity="HiFi4", experts_chip: int | None = None):
+        """``experts_chip``: take the routed-expert files of ANOTHER chip (mutation sanity: swapped slices)."""
+        self.chip = chip
+        self.geo = es.Geo.from_config(cfg, ep=4, chip=chip)
+        self.bw = block_weights_from_files(cfg, unit, chip)
+        self.se = FileExperts(
+            mesh, self.geo, unit, chip if experts_chip is None else experts_chip,
+            math_fidelity=getattr(ttnn.MathFidelity, experts_fidelity),
+        )  # fmt: skip
+        self.blk = mb.MoeBlock(mesh, self.se, self.bw, chip, mb.BlockOpts())
+
+    def partial(self, x, keep_routing=False):
+        """x [1,1,32,2048] bf16 TILE (the HC-mlp read output) -> the chip's PARTIAL [1,1,32,2048] bf16 DRAM."""
+        return self.blk.block(x, keep_routing=keep_routing)
+
+
+# ------------------------------------------------------------------------------------------------ QSA mixer (one TP4 shard)
+class FileDense(qs.Dense):
+    """``qsa_stock.Dense`` call path (to-shard, linear, to-DRAM) on a converter-file weight instead of a torch tensor."""
+
+    def __init__(self, mesh, host_w, dtype_name: str, readers: int, nc: int, ibw: int | None = None):
+        lin = Lin(mesh, host_w, dtype_name, nc, readers, ibw)
+        self.k, self.n, self.w, self.act_mc, self.pc, self.ckc = lin.k, lin.n, lin.w, lin.act_mc, lin.pc, lin.ckc
+
+
+class QsaShard:
+    """One chip-slice of the QSA mixer: chip = (pair p, kv head h) = (chip // 2, chip % 2) serves the 16 users of rows 16p..16p+15 with
+    kv head h and its 8 q heads (the 4-head indexer is replicated); every other row of its partial is exactly zero, so the sum of the 4
+    chip partials (= the all-reduce) is the full 32-user, 16-head mixer output.  ``ws`` = the shard's ``QsaWeights`` (norm gammas,
+    config and the projection weight (dequantized converter file); the out-projection is the converter file itself (``Dense`` -> ``FileDense``).
+    """
+
+    def __init__(self, mesh, ws, unit: Unit | None, chip: int, *, ctx=8320, users=16, chunk=96, pad=2112, kv_mode="row", files_chip: int | None = None,):  # fmt: skip
+        """``files_chip``: take the projection files of ANOTHER chip (mutation sanity: swapped slices)."""
+        fc = chip if files_chip is None else files_chip
+        self.chip, self.pair, self.head, self.row0 = chip, chip // 2, chip % 2, users * (chip // 2)
+        self.shape = qs.QsaShape.from_dims(ws.dims, users=users, ctx=ctx, pad_to=pad)
+        self.chain = qs.QsaChipStock(
+            mesh, ws, self.shape, self.row0, wdtype="bf8", sdpa_chunk=chunk, fused=True, mask_out=False, kv_mode=kv_mode
+        )
+        if unit is not None:
+            # qsa_out (file layout [in, out] = the chain's) is consumed from the converter file.  qsa_qkvgi is NOT usable as is: its columns are
+            # [q|gate|k|v|index_q|index_k] with q/gate head-major, the chain slices [index_q|index_k|q+gate per head|k|v]; the chain therefore
+            # builds its own proj weight from the DEQUANTIZED file (``ws``): 256/128-column blocks only move, so re-quantizing to bfp8 is exact.
+            ttnn.deallocate(self.chain.out.w)
+            self.chain.out = FileDense(mesh, unit.host("qsa_out", fc), "bf8", 2, 32)
+
+    def load_history(self, keys, values, blocks):
+        self.chain.load_history(keys, values, blocks)
+
+    def set_pos(self, pos: int, cos, sin):
+        """Refresh the position-dependent device inputs in place (outside a trace)."""
+        self.chain.set_inputs(qs.StepInputs(self.shape, self.row0, cos, sin).host(pos))
+
+    def mixer(self, block):
+        """block [1,1,32,2048] bf16 TILE (the HC-attn read output) -> this chip's PARTIAL [1,1,32,2048] bf16 DRAM."""
+        self.chain.hidden = block
+        return self.chain.run()
+
+
+def upload_residual(mesh, r4: torch.Tensor, mc=DRAM):
+    """``[4, 32, 2048]`` -> ``[1,4,32,2048]`` bf16 TILE on the chip."""
+    return ttnn.from_torch(
+        r4.reshape(1, 4, ROWS, HIDDEN).bfloat16().contiguous(),
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        device=mesh,
+        memory_config=mc,
+    )
+
+
+def upload_block(mesh, y: torch.Tensor, mc=L1):
+    """``[32, 2048]`` -> ``[1,1,32,2048]`` bf16 TILE (the all-reduced block output)."""
+    return ttnn.from_torch(
+        y.reshape(1, 1, ROWS, HIDDEN).bfloat16().contiguous(),
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        device=mesh,
+        memory_config=mc,
+    )
+
+
+def download(t, shape) -> torch.Tensor:
+    return ttnn.to_torch(t).float().reshape(shape)
