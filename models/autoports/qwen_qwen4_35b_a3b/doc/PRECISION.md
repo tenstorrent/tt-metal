@@ -150,3 +150,17 @@ Every short-text bucket passes. Defects:
   agent): /home/ubuntu/bringup/ref/accuracy_tt/p16_decbuild/state_long.pt and p16_pfbuild/state_long.pt. Same run,
   earlier positions (user text, decode-built, no v1 bound): 2-4K 0.095 / 94.4%, 4-8K 0.20 / 94.1%, 8-16K 0.73 /
   83.8% (n 68), 16-32K 0.15 / 92.7%.
+- Long text below 16K, decode-built context (2026-12-05): v1b emulation of the long text's first 16400 tokens
+  (precision_study --text long --n 16400, bc68aa0131e+ weights classes; /home/ubuntu/bringup/ref/accuracy_v1b_long),
+  scored on the same reference positions as the decode-built device run, same bound rule:
+
+  | bucket | n | device KL / top-1 | v1 KL / top-1 | bound KL / top-1 | |
+  |---|---|---|---|---|---|
+  | 2048-4096 | 18 | 0.095 / 94.44% | 0.178 / 83.33% | 0.223 / 81.83% | ok |
+  | 4096-8192 | 34 | 0.202 / 94.12% | 0.169 / 91.18% | 0.212 / 89.68% | ok |
+  | 8192-16384 | 68 | 0.731 / 83.82% | 0.474 / 88.24% | 0.593 / 86.74% | DEFECT (open) |
+
+  The 8-16K miss is 2 tokens of top-1 (1 token = 1.5 pt) and outlier-driven KL: median KL 0.026 (v1 0.020); the
+  worst positions are hard for v1 too (9516: device 15.2 / v1 9.3, 9637: 7.0 / 7.8), but at 8432 (4.4 / 0.20), 11685
+  (4.8 / 2.5) and 8312 (0.37 / 0.07) the device misses top-1 where v1 hits. Decode-built: no long prefill involved
+  (16-token prefill), so it is not the prefill defect; the generator agent's per-layer diff takes a 12K position.
