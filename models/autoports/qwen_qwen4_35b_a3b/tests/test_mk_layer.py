@@ -363,6 +363,9 @@ def run(args):
                                 print(f"   router top-8 (leader): rows unlike row 0 {bad}; row 0 ids {i0[0].tolist()}; "
                                       f"first bad {[(r, i0[r].tolist(), w0[r].tolist(), s0[r].item()) for r in bad[:2]]}",
                                       flush=True)  # fmt: skip
+                                if t == 0:
+                                    for c_ in m_.cores:
+                                        print(f"   {h.b.core_report(c_)}", flush=True)
                             except Exception as ex:  # debug only
                                 print(f"   router dbg failed: {ex!r}", flush=True)
                         if not qsa and os.environ.get("QMK_LAYER_DBG"):  # GDN in / out buffers (chip 0)
