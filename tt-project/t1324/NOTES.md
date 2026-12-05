@@ -154,3 +154,20 @@ Rule: /home/smarton/fasth3/private/head-dip-rate/RULE-RATE.txt (A1-A6). Result f
    broker's recent jobs for a job of this task, then hand off done with a follow-up for the M-E arm.
 3. `ttp obligation receipt o497 "<evidence>"`, `tp-commit` of what changed, result.json `done` with ANSWER.md plus
    the M-E lines as `message`.
+
+## Run 4868 (07:55-08:06 PST 12-05): the M-E job ran; hand-off waiting on after1324c (no foreground wait)
+- The disk check passed at 07:51 PST; chain c submitted blx04 job 795 (M-E: 1120x640, Euler, 8 forwards, seeds 42-51
+  plus the warm-up clip): 07:51-07:56 PST, status completed, exit 0, 296.9 s, log
+  /var/log/tt-device-broker/2026-12-05_155138_795.log. 4 of 5 jobs used (738, 740, 754, 795).
+- At 08:02 PST post1324.sh was exporting (seed 50 of 42-51); then after-b ends and after1324c (pid 2358220) re-makes
+  the table, pose rows, sheets and pages and runs step4d.py only if the table names M-E AS THE FIX.
+- Updates acked: 07:45 PST (tp-commit: none of ours was uncommitted at 07:56 PST; this file committed at hand-off),
+  08:00 PST (no foreground wait: handed off waiting on `ttp detach --check state/runs/4854/after1324c.rc`).
+- `ttp obligation progress o497` recorded at 07:57 PST (job 795). The receipt is still owed: next wake.
+
+## Next step (the wake after after1324c ends; about $5 of budget left: few calls, capped reads)
+1. `cat t1324/after-c.status; cut -c1-420 t1324/after-c.summary.txt; tail -n 6 state/runs/4854/after1324c.log | cut -c1-200`
+2. `grep -n "M-E" /home/smarton/fasth3/private/head-dip-rate/table.txt | head -n 14 | cut -c1-300` for D per seed,
+   seconds per forward and per clip. `named`: also `head -n 40 /home/smarton/fasth3/private/head-dip-rate/rows/step4d.txt`.
+3. Write the answer: ANSWER.md with sections 3 and 5 replaced by the M-E result (see the earlier 'Next step' block
+   above for the wording per status), `ttp obligation receipt o497`, tp-commit, result.json done with all 9 cells.
