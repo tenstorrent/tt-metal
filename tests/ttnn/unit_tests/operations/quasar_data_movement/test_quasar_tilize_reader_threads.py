@@ -27,7 +27,8 @@ these choices:
     tiles from DRAM, which get two readers and the tile-by-tile writer;
   - input and output in different memories, which the reader count and the writer choice read separately;
   - L1 almost full: the same call first with L1 free, which builds the two-reader program, and then with too
-    little L1 left for its rings, which must build the one-reader program and not reuse the cached one.
+    little L1 left for its rings, which must build the one-reader program and not reuse the cached one; and a
+    call with 2 blocks per core, which runs one reader whatever L1 holds, so the cached program must be reused.
 
 Together the cases run all four kernel pairings: the other architectures' kernels, one Quasar reader with the
 one-barrier writer, and two readers with either writer. The tests only check the data; which kernels a case
@@ -36,7 +37,8 @@ compiles can be read from the JIT cache of a run.
 The block-count and data-type cases run with the tensors in DRAM and in L1.
 
 Tensor heights follow the device grid, so every case gives each core the stated number of blocks on the
-2-cluster CI grid (TT_METAL_CORE_GRID_OVERRIDE_TODEPRECATE="3,2") and on a full grid alike.
+2-cluster CI grid (TT_METAL_CORE_GRID_OVERRIDE_TODEPRECATE="3,2") and on a full grid alike. Every case is
+skipped on other architectures.
 
 WHAT IT VALIDATES
 -----------------
@@ -59,6 +61,12 @@ pytestmark = pytest.mark.use_module_device
 
 TILE = 32
 L1_INTERLEAVED = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.INTERLEAVED, ttnn.BufferType.L1)
+
+
+@pytest.fixture(autouse=True)
+def _quasar_only(device):
+    if device.arch() != ttnn.device.Arch.QUASAR:
+        pytest.skip("the cases check program plans that only Quasar builds")
 
 
 def _random_input(shape, dtype):
@@ -101,6 +109,20 @@ def _fill_l1_leaving(device, bytes_per_core):
     return ttnn.allocate_tensor_on_device(
         ttnn.Shape((1, 1, TILE, tiles * TILE)), ttnn.bfloat16, ttnn.TILE_LAYOUT, device, L1_INTERLEAVED
     )
+
+
+def _programs_added_under_l1_pressure(device, call, bytes_per_core):
+    """Run `call` with L1 free and again with about `bytes_per_core` of L1 left on every core. Return how many
+    programs the second run added to the cache, or None when the program cache is off."""
+    call()
+    programs_with_l1_free = device.num_program_cache_entries()
+    filler = _fill_l1_leaving(device, bytes_per_core)
+    try:
+        call()
+        added = device.num_program_cache_entries() - programs_with_l1_free
+    finally:
+        ttnn.deallocate(filler)
+    return added if programs_with_l1_free else None
 
 
 # (blocks on every core but the last, blocks on the last core, block width in tiles)
@@ -181,9 +203,9 @@ def test_quasar_tilize_32bit(device, blocks_per_core, last_core_blocks, width_ti
     _run_tilize(device, blocks_per_core, last_core_blocks, width_tiles, dtype, memory_config)
 
 
-def test_quasar_tilize_second_reader_needs_free_l1(device):
-    # 64 KB blocks read from L1: two readers keep 192 KB of rings, one reader 128 KB.
-    width_tiles, blocks_per_core = 32, 4
+def _tilize_64_kb_blocks_from_l1(device, blocks_per_core):
+    """Return a call that tilizes an L1 tensor of 64 KB blocks, `blocks_per_core` on every core, into DRAM."""
+    width_tiles = 32
     grid = device.compute_with_storage_grid_size()
     shape = (1, 1, grid.x * grid.y * blocks_per_core * TILE, width_tiles * TILE)
     torch.manual_seed(0)
@@ -197,12 +219,15 @@ def test_quasar_tilize_second_reader_needs_free_l1(device):
         assert torch.equal(ttnn.to_torch(out).to(x.dtype), x)
         ttnn.deallocate(out)
 
-    tilize_and_check()
-    programs_with_l1_free = device.num_program_cache_entries()
-    filler = _fill_l1_leaving(device, 160 * 1024)
-    try:
-        tilize_and_check()
-        if programs_with_l1_free:
-            assert device.num_program_cache_entries() > programs_with_l1_free
-    finally:
-        ttnn.deallocate(filler)
+    return tilize_and_check
+
+
+def test_quasar_tilize_second_reader_needs_free_l1(device):
+    # Two readers keep 192 KB of rings, one reader 128 KB.
+    added = _programs_added_under_l1_pressure(device, _tilize_64_kb_blocks_from_l1(device, 4), 160 * 1024)
+    assert added is None or added > 0
+
+
+def test_quasar_tilize_one_reader_program_ignores_l1(device):
+    added = _programs_added_under_l1_pressure(device, _tilize_64_kb_blocks_from_l1(device, 2), 160 * 1024)
+    assert added is None or added == 0
