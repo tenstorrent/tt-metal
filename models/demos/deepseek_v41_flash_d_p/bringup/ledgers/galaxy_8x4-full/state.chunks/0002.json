@@ -8388,6 +8388,34 @@
    "VF.4#test_skip_positions": "PASS"
   }
  },
+ "VX.1": {
+  "attempts": 0,
+  "duration_s": 336.8,
+  "history": [
+   {
+    "s": 336.8,
+    "status": "PASS",
+    "t": "2026-12-05T06:07:32"
+   }
+  ],
+  "last_run": "2026-12-05T06:07:29",
+  "log": "/scratch/dnijemcevic/bringup/deepseek_v41_flash_d_p/runs/galaxy_8x4-full/run1/logs/VX.1.log",
+  "rc": 0,
+  "reason": [],
+  "stamp": {
+   "reused": [],
+   "units": {
+    "VX.1": "c80e78338125c36a",
+    "VX.1#test_determinism": "89ba97de41aafdd8"
+   }
+  },
+  "started": "2026-12-05T06:01:52",
+  "status": "PASS",
+  "units": {
+   "VX.1": "PASS",
+   "VX.1#test_determinism": "PASS"
+  }
+ },
  "WA.0": {
   "attempts": 0,
   "duration_s": 35.5,

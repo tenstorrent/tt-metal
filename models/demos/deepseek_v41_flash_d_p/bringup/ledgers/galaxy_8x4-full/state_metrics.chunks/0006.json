@@ -2684,5 +2684,10 @@
   "top5_overlap_c8192_from0_limit": 0.994286,
   "top5_overlap_c8192_last": 1.0,
   "top5_overlap_c8192_last_limit": 0.994286
+ },
+ "VX.1": {
+  "cross_branch_compared_5120": 91,
+  "cross_branch_mismatch_5120": 0,
+  "cross_branch_repeat_mismatch_5120": 0
  }
 }
