@@ -33,6 +33,7 @@ Not yet measured: ctx 1048576 (KV pool holds ~822K tokens per chip set at 1 slot
 Gap by part, B=1 4K (per program, measured | floor): GDN layer 123-129 | 42 us (x30: ~2.5 ms over), QSA layer 205 | 43
 us (x10: ~1.6 ms over), PLE 60 | 11 us (replicated projections; design floor 47; K-split not built: ~35 us/step for ~5 h),
 head 310 | 268 us. Program boundaries ~0.2 us each (200 KB config window).
+Critical path at B=1 (one layer = one serial chain): GDN layer L2 122.4 us vs ~68 floor: reader matvecs after their input 48.3 (compute-bound: ~54 cycles per bf8 weight tile at HiFi4, weights already in L1; fidelity sweep running), GR glue 23.0 (two cross-core norms 7.5 + 5.7), routed experts 22.6 (13.1 floor), GDN core 11.7, all-reduces 10.6, router 5.2. QSA layer L3 163-183 us: QSA stage 50-71, the same GR / projection chain before it (42) and MLP / MoE chain after it (70). So ~90 us of every layer is chains of 3-8 us serial hops, not DRAM; the levers are matvec math per tile and the GR hop count, both shared by all 40 layers.
 
 ## 2. Prefill: seconds and FPU utilization (doc/PREFILL.md)
 | length | s | tok/s | FPU floor s | FPU util |
