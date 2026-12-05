@@ -87,6 +87,58 @@ def _alloc_bytes(mesh) -> tuple:
     return tuple(out)
 
 
+class DramPeak:
+    """QWEN4_DRAM_PEAK=1 (measurement only): a thread polls the DRAM allocator (mutex-guarded stats) and keeps the
+    highest bytes allocated and the lowest largest-contiguous-free per chip from the warm-up on, so dram_plan can size
+    the KV pool from measured headroom (tools/dram_measured.json) instead of a guessed reserve. Polls land between
+    Python-level calls (the switch interval is lowered while it runs), so a buffer that lives only inside one C++ op
+    is not seen: dram_plan keeps a margin for that."""
+
+    def __init__(self, mesh, period_s: float = 0.0005):
+        import sys
+        import threading
+
+        self.mesh, self.period = mesh, period_s
+        self.peak, self.min_largest, self.n = 0, None, 0
+        self._stop = threading.Event()
+        self._sw = sys.getswitchinterval()
+        sys.setswitchinterval(1e-4)
+        self.sample()
+        self.t = threading.Thread(target=self._run, daemon=True, name="qwen4-dram-peak")
+        self.t.start()
+
+    def sample(self):
+        v = ttnn.get_memory_view(self.mesh, ttnn.BufferType.DRAM)
+        nb = int(v.num_banks)
+        alloc = nb * int(v.total_bytes_allocated_per_bank)
+        largest = nb * int(v.largest_contiguous_bytes_free_per_bank)
+        self.peak = max(self.peak, alloc)
+        self.min_largest = largest if self.min_largest is None else min(self.min_largest, largest)
+        self.n += 1
+        return alloc, largest
+
+    def _run(self):
+        while not self._stop.wait(self.period):
+            try:
+                self.sample()
+            except Exception:  # the mesh closing under the poller: stop quietly
+                return
+
+    def stop(self):
+        import sys
+
+        self._stop.set()
+        self.t.join(timeout=2)
+        sys.setswitchinterval(self._sw)
+
+    def report(self) -> dict:
+        v = ttnn.get_memory_view(self.mesh, ttnn.BufferType.DRAM)
+        nb = int(v.num_banks)
+        total = nb * int(v.total_bytes_per_bank)
+        return dict(total_bytes=total, peak_alloc_bytes=self.peak, min_free_bytes=total - self.peak,
+                    min_largest_free_bytes=self.min_largest, samples=self.n)  # fmt: skip
+
+
 def _dram_gb(mesh) -> float:
     v = ttnn.get_memory_view(mesh, ttnn.BufferType.DRAM)
     return round(v.num_banks * v.total_bytes_allocated_per_bank / 1e9, 3)
@@ -235,6 +287,7 @@ class Qwen4Generator:
         self.embed = torch.load(f"{PW.ROOT}/head/embed.pt").to(torch.bfloat16)  # [V, 2048] host (stream reloads)
         self.copier = PageCopier(mesh)
         self.state = self.ds = self.pf = None
+        self.dram_peak = None  # QWEN4_DRAM_PEAK=1: DramPeak from allocate() on
         self.book = GC.SamplingBook(32)
         self.pos = [-1] * 32  # host mirror of each slot's current position (advanced per replayed step)
         self.fresh = {}  # slot -> (end, (ctx0, ctx1)) of a final prefill not yet reloaded into a decode row
@@ -255,6 +308,7 @@ class Qwen4Generator:
         from models.autoports.qwen_qwen4_35b_a3b.tt.qsa_prefill import QsaPrefill
 
         t0 = time.time()
+        self.dram_peak = DramPeak(self.mesh) if os.environ.get("QWEN4_DRAM_PEAK", "0") == "1" else None
         self.dram_gb = dict(start=_dram_gb(self.mesh))  # allocated per chip after each part (calibrates dram_plan)
         attn = [(L, e) for L, e in enumerate(per_layer_specs) if not is_mamba(e)]
         assert [L for L, _ in attn] == list(QSA_LAYERS), f"attention layers {[L for L, _ in attn]}"
@@ -358,6 +412,8 @@ class Qwen4Generator:
         self.ds.capture()
         ttnn.synchronize_device(self.mesh)
         self.alloc_base = _alloc_bytes(self.mesh)  # after the bucket warm-up + capture: the steady level
+        if self.dram_peak is not None:
+            self._dram_peak_log("warm")
         self.pc_base = self.mesh.num_program_cache_entries()
         self.alloc_prev, self.pc_prev = self.alloc_base, self.pc_base
         self._reset_slot_rows_after_warmup()
@@ -400,6 +456,15 @@ class Qwen4Generator:
                 self.ds.restore_l1()
         logger.info(f"Qwen4 prefill warmup (buckets {GC.PREFILL_BUCKETS}) {time.time() - t0:.1f}s")
 
+    def _dram_peak_log(self, tag):
+        """one line the measurement job reads (tools/dram_measured.json): pool as vLLM sized it, measured headroom"""
+        import json
+
+        r = self.dram_peak.report()
+        r.update(tag=tag, slots=self.B, num_vblocks=self.num_vblocks, steady_bytes=_alloc_bytes(self.mesh)[0],
+                 kv_bytes_per_token=GC.N_QSA * GC.KV_BYTES_PER_TOKEN_LAYER, dram_gb=self.dram_gb)  # fmt: skip
+        logger.info("QWEN4_DRAM_PEAK " + json.dumps(r))
+
     def _reset_slot_rows_after_warmup(self):
         from models.autoports.qwen_qwen4_35b_a3b.tt.mk import head_stage as HS
 
@@ -407,6 +472,10 @@ class Qwen4Generator:
                                                   [0.0] * 32, [1] * 32, [1.0] * 32))  # fmt: skip
 
     def release(self):
+        if getattr(self, "dram_peak", None) is not None:
+            self._dram_peak_log("release")
+            self.dram_peak.stop()
+            self.dram_peak = None
         if self.ds is not None:
             self.ds.release()
 
@@ -519,6 +588,10 @@ class Qwen4Generator:
         if self.ds is None or self.ds.tid is None:
             return
         ttnn.synchronize_device(self.mesh)
+        dp = getattr(self, "dram_peak", None)
+        if dp is not None and dp.peak > getattr(self, "_dram_peak_logged", 0):
+            self._dram_peak_logged = dp.peak
+            self._dram_peak_log("prefill")
         now = _alloc_bytes(self.mesh)
         pc = self.mesh.num_program_cache_entries()
         base, pc_base = self.alloc_base, self.pc_base

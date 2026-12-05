@@ -293,6 +293,37 @@ N_GDN = 30
 GDN_SLOT_BYTES = S_TILES * 4096 + REC_ROWS * REC_PAGE  # 561152 per layer per slot
 
 
+DRAM_MEASURED_JSON = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tools", "dram_measured.json"
+)
+
+
+def dram_plan_measured(slots: int, margin_gb: float | None = None, path: str | None = None) -> dict | None:
+    """KV pool from a measured served init (QWEN4_DRAM_PEAK=1, tools/dram_measured.json): at pool P0 the warm-up and
+    the probe left at least H bytes free per chip (lowest largest-contiguous free seen, every bank), so the pool can
+    grow by (H - margin) / KV bytes per token (or must shrink, H < margin). The margin covers buffers the poller cannot
+    see (alive only inside one op). Uses the measurement for the smallest measured slot count >= slots (GDN slot rows
+    grow with slots: a larger-slot measurement is conservative); None when there is none."""
+    import json
+
+    path = path or os.environ.get("QWEN4_DRAM_JSON") or DRAM_MEASURED_JSON
+    if not os.path.exists(path):
+        return None
+    meas = {int(k): v for k, v in json.load(open(path)).items()}
+    keys = sorted(k for k in meas if k >= slots)
+    if not keys:
+        return None
+    m = meas[keys[0]]
+    margin = float(os.environ.get("QWEN4_DRAM_MARGIN_GB", "0.5") if margin_gb is None else margin_gb) * 1e9
+    head = min(int(m["min_largest_free_bytes"]), int(m["min_free_bytes"]))
+    per_tok = int(m["kv_bytes_per_token"])
+    grow = int((head - margin) // per_tok)
+    tokens = max(0, (int(m["pool_tokens"]) + grow) // VB * VB)
+    return dict(measured_slots=keys[0], measured_pool_tokens=int(m["pool_tokens"]), headroom_gb=round(head / 1e9, 3),
+                margin_gb=round(margin / 1e9, 3), kv_bytes_per_token=per_tok, pool_tokens=tokens,
+                source=m.get("source", ""))  # fmt: skip
+
+
 def dram_plan(slots: int = 32, prefill_weights_gb: float | None = None, reserve_gb: float = 1.5) -> dict:
     """per-chip DRAM plan -> KV pool tokens.  Weights: the decode cache (layers + head), PLE table, prefill-only
     weights (v0 own copy ~9 GB/chip until prefill reads the decode layouts), GDN slot rows (30 layers x slots), a
