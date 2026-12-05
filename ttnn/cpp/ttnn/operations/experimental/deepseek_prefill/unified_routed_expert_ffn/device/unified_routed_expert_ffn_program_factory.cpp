@@ -327,8 +327,8 @@ tt::tt_metal::ProgramDescriptor UnifiedRoutedExpertFfnProgramFactory::create_des
     // Single source of truth for the dst-accumulator mode: drives DST_CAPACITY,
     // the ComputeConfig below, and (via -DFP32_DEST_ACC_EN) the compute kernel's
     // SwiGLU-OAI dst budget + SFPU fp32-dest template, so they can't drift.
-    constexpr bool kFp32DestAccEn = false;
-    constexpr uint32_t DST_CAPACITY = kFp32DestAccEn ? 4u : 8u;
+    const bool kFp32DestAccEn = op.fp32_dest_acc_en;
+    const uint32_t DST_CAPACITY = kFp32DestAccEn ? 4u : 8u;
     const uint32_t gu_out_subblock_h = 1;
     uint32_t gu_sub_w = 1;
     for (uint32_t cand = DST_CAPACITY; cand >= 1; --cand) {
@@ -421,13 +421,16 @@ tt::tt_metal::ProgramDescriptor UnifiedRoutedExpertFfnProgramFactory::create_des
     //   * intermediates (gate/up_intermed, activated) are Bfp8_b: post-activation
     //     per-element values feeding the next matmul, not accumulators, so
     //     1KB/tile (half the bf16 cost) is enough and saves L1.
-    const tt::DataFormat intermed_df = tt::DataFormat::Bfp8_b;
-    const tt::DataFormat partials_gu_df = tt::DataFormat::Float16_b;
-    const tt::DataFormat partials_d_df = tt::DataFormat::Float16_b;
+    // Precise mode (fp32 DEST) keeps a reference expert's numerics: fp32 partials
+    // and bf16 intermediates.
+    const tt::DataFormat intermed_df = kFp32DestAccEn ? tt::DataFormat::Float16_b : tt::DataFormat::Bfp8_b;
+    const tt::DataFormat partials_gu_df = kFp32DestAccEn ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b;
+    const tt::DataFormat partials_d_df = partials_gu_df;
 
-    // See in0_x_ts above: cb_in0_x is bf8_b on the row-major path (tilize output),
-    // else it matches x's dtype (bf8_b on the TILE path).
-    const tt::DataFormat in0_x_df = op.x_is_row_major ? tt::DataFormat::Bfp8_b : x_df;
+    // See in0_x_ts above: cb_in0_x is bf8_b on the row-major path (tilize output; bf16
+    // in precise mode), else it matches x's dtype (bf8_b on the TILE path).
+    const tt::DataFormat in0_x_df =
+        op.x_is_row_major ? (kFp32DestAccEn ? tt::DataFormat::Float16_b : tt::DataFormat::Bfp8_b) : x_df;
     const uint32_t in0_x_tile_size = tt::tile_size(in0_x_df);
     const uint32_t gate_tile_size = tt::tile_size(gate_df);
     const uint32_t up_tile_size = tt::tile_size(up_df);
@@ -1246,7 +1249,7 @@ tt::tt_metal::ProgramDescriptor UnifiedRoutedExpertFfnProgramFactory::create_des
     compute_kernel_desc.named_compile_time_args = std::move(compute_named_args);
     compute_kernel_desc.defines = std::move(compute_defines);
     compute_kernel_desc.config = tt::tt_metal::ComputeConfigDescriptor{
-        .math_fidelity = tt::tt_metal::MathFidelity::LoFi,
+        .math_fidelity = op.math_fidelity,
         .fp32_dest_acc_en = kFp32DestAccEn,
         .dst_full_sync_en = false,
         .math_approx_mode = false,

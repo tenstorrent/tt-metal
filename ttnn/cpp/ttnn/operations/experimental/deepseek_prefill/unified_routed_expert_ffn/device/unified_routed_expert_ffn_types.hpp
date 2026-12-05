@@ -128,6 +128,13 @@ struct UnifiedRoutedExpertFfnParams {
     // program (part of the cache key).
     bool weights_tile_transposed = false;
 
+    // Precise mode (compute_kernel_config with fp32_dest_acc_en=True, at HiFi2 or HiFi4; set by the prim from the
+    // config): fp32 DEST, fp32 K-loop partials, bf16 tilized x and bf16 intermediates: the bf16-in / fp32-accumulate
+    // numerics of a reference expert. Default: LoFi, bf16 DEST and partials, bf8 x / intermediates. Both change the
+    // compute program (part of the cache key).
+    bool fp32_dest_acc_en = false;
+    tt::tt_metal::MathFidelity math_fidelity = tt::tt_metal::MathFidelity::LoFi;
+
     static constexpr auto attribute_names = std::forward_as_tuple(
         "m_tiles",
         "experts_per_chip",
@@ -140,7 +147,9 @@ struct UnifiedRoutedExpertFfnParams {
         "x_indexed",
         "output_row_major",
         "zero_output_row",
-        "weights_tile_transposed");
+        "weights_tile_transposed",
+        "fp32_dest_acc_en",
+        "math_fidelity");
     auto attribute_values() const {
         return std::forward_as_tuple(
             m_tiles,
@@ -154,7 +163,9 @@ struct UnifiedRoutedExpertFfnParams {
             x_indexed,
             output_row_major,
             zero_output_row,
-            weights_tile_transposed);
+            weights_tile_transposed,
+            fp32_dest_acc_en,
+            math_fidelity);
     }
 };
 
