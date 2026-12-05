@@ -186,7 +186,11 @@ void kernel_main() {
 #if !EX_DNW  // EX_DNW: the writer reads the down weights
         cbdn.reserve_back(DN_TILES);
 #endif
+#ifndef EX_WSKIP
+#define EX_WSKIP 1
+#endif
 #if !(EX_DIAG & 1)  // diagnostic: no weight reads
+        if (j % EX_WSKIP == 0) {  // ringx diagnostic EX_WSKIP: only every EX_WSKIP-th block's weights read
         const uint32_t gu_page = (g * EX_J + j) * GU_TILES;
         for (uint32_t k = 0; k < GU_TILES; ++k) {
             uint32_t i = k + gu_rot;
@@ -202,6 +206,7 @@ void kernel_main() {
         }
 #endif
         noc.async_read_barrier();
+        }
 #endif
         cbgu.push_back(GU_TILES);
 #if !EX_DNW

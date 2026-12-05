@@ -379,7 +379,7 @@ def _build(layout, io, hl, n, d, r_rows, rf, pr, p_chunks, top_k, pack1, c, cst=
         ("EX_MTMAX", str(mt_max)), ("EX_NCORES", str(n_plan)), ("EX_PROW0", str(prow0)), ("EX_GRID_Y", str(gy)),
         ("EX_PLAN_CAP", str(plan_cap)), ("EX_IDX_BYTES", str(groups * n * 4)), ("EX_WCOST", str(wcost)),
         ("EX_IL", "0"), ("EX_NOACT", "0"), ("EX_XN", str(hl * n)), ("EX_XPACK", "1"), ("EX_WTILE", str(BF16_TILE)),
-        ("EX_DIAG", str(c["diag"] & 3)), ("EX_NOWAIT", str((c["diag"] >> 2) & 1)), ("EX_ACTFN", str(c["act"])), ("EX_ROWMOP", str(c["rowmop"])), ("EX_STAMP", "0"),
+        ("EX_DIAG", str(c["diag"] & 3)), ("EX_NOWAIT", str((c["diag"] >> 2) & 1)), ("EX_WSKIP", str(4 if c["diag"] & 16 else 2 if c["diag"] & 8 else 1)), ("EX_ACTFN", str(c["act"])), ("EX_ROWMOP", str(c["rowmop"])), ("EX_STAMP", "0"),
         ("EX_ROT", str(c["rot"])), ("EX_JROT", "0"), ("EX_DNW", str(c["dnw"])), ("EX_ACTMATH", str(c["actmath"])),
         ("EX_WAUTO", str(c["wauto"])), ("EX_GALLOP", str(c["gallop"])), ("EX_INVAL", str(c["inval"])),
         ("EX_FENCE", str(c["fence"])), ("EX_DZERO", str(c["dzero"])), ("EX_DUO", "0"), ("EX_SCATTER", "0"),

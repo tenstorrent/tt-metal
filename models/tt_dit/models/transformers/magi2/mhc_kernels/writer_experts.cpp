@@ -193,11 +193,16 @@ void kernel_main() {
                     noc_semaphore_wait_min(arr_ptr, blocks);
                 }
 #elif !(EX_DIAG & 1)
+#ifndef EX_WSKIP
+#define EX_WSKIP 1
+#endif
+                if (jj % EX_WSKIP == 0) {  // (ringx diagnostic: only every EX_WSKIP-th block read)
                 const uint32_t dn_page = (g * HT + jj * EX_NB) * EX_DT;
                 for (uint32_t i = 0; i < DN_TILES; ++i) {
                     noc.async_read(dn_acc, cbdn, TILE_BYTES, {.page_id = dn_page + i}, {.offset_bytes = i * TILE_BYTES});
                 }
                 noc.async_read_barrier();
+                }
 #endif
                 cbdn.push_back(DN_TILES);
             }
