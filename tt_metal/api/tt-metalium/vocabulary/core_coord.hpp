@@ -286,3 +286,11 @@ struct from_json_t<tt::tt_metal::CoreRangeSet> {
 };
 
 }  // namespace ttsl::json
+
+inline int ctidy_ab_probe(int x) {
+    if (x) {
+        return 1;
+    } else {
+        return 2;
+    }
+}
