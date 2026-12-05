@@ -1,4 +1,4 @@
-STATUS: current item: post-gpqa198 device window (served prefill 2.8 s fixed cost profile, B=32 GR race fix, QSA top-k (e)/(f), prefill fused GDN + expert streaming, NOFF traced, long2) | started at: 2026-12-05T12:40Z | next item: swe100 at B=16 (start <=19:00Z), then rerun of the 8 gpqa198 answers cut at 65536 at the card cap; decode buckets | decode DRAM util @ b1 ctx32768: 0.30 (t77, random keys)
+STATUS: current item: post-gpqa198 device window (served prefill fixed cost: GDN hand-off done, restore_l1 next; 400K ctx validation; B=32 GR race fix, QSA top-k (e)/(f), prefill fused GDN + expert streaming, NOFF traced, long2) | started at: 2026-12-05T12:40Z | next item: swe100 at B=16 (start <=19:00Z), then rerun of the 8 gpqa198 answers cut at 65536 at the card cap; decode buckets | decode DRAM util @ b1 ctx32768: 0.30 (t77, random keys)
 
 # Qwen4-35B-A3B on QB2 (1x4 Blackhole, TP=4)
 
@@ -159,7 +159,7 @@ Long-bucket defect localised: the same 32K context built by teacher-forced decod
 - swe100: planned at B=16, start no later than 19:00Z.
 
 ## Hours and cost (bringup/run_cost.py)
-At 08:35Z 12-05: $995 API-equivalent over 20.8 h (opus $980, sonnet $15; 11622 model calls). Largest per agent: integration/AR $168, head+PLE $129, generator $122, builder $105, GDN decode $83, QSA decode $77, QSA prefill $69, prefill pipeline $63, coordinator $59 (full table: python3 bringup/run_cost.py). Per item: from the status line (format
+At 13:20Z 12-05: $1179 API-equivalent over 25.5 h (opus $1165, sonnet $15; 13198 model calls). Largest per agent: integration/AR $186, head+PLE $164, generator $146, builder $135, GDN decode $95, QSA decode $90, prefill speed $78, QSA prefill $76, coordinator $73, prefill pipeline $63. Per item so far: before the first status line $801 / 16.2 h; gpqa10 B1 $11 / 0.5 h; served B=16 + swe-short sizing $79 / 1.5 h; served B=16 fixes for swe-short and long evals $227 / 5.9 h; gpqa198 at B=16 $62 / 1.5 h (full table: python3 bringup/run_cost.py). Per item: from the status line (format
 fixed 03:35Z so run_cost.py can attribute items).
 
 ## Choices (running list)
