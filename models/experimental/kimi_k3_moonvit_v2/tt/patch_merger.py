@@ -11,9 +11,13 @@ and the mean is a no-op). The rows arrive in window order (`host_prep.to_window_
 on each device to one row per window of its t merged tokens side by side, then the mean of those t
 slices: no collective, and the output is in the reference's token order.
 
+The reshape runs on row-major rows: the input is untilized into L1, reshaped there as a view, and tilized
+back, which gives the same output as a reshape of the tiled tensor and was faster on one chip at the
+production shape.
+
 The mean adds the t slices in fp32 and scales by 1/t into bf16, as the reference's bf16 `mean`
-accumulates in fp32 and rounds once. t is a Python int, part of the op sequence: each t runs its own
-programs, so a trace serves one t.
+accumulates in fp32 and rounds once. The fp32 slices and sums sit in L1. t is a Python int, part of the
+op sequence: each t runs its own programs, so a trace serves one t.
 
 Each device's share of `max_patches` must be a whole number of 32-row tiles of merged rows for t
 (`resolve_parallel` checks t = 1, `forward` checks t; `model_config.RING_ROW_MULTIPLE` holds every t
@@ -43,23 +47,29 @@ class TT_Patch_Merger(Module):
         if rows % (group * 32):
             raise ValueError(f"{rows} rows per device do not merge into 32-row tiles of {frames}-frame windows")
         width = self.config.merged_dim
-        merged = ttnn.reshape(x, (*batch, rows // group, frames * width))
+        merged_rows = rows // group
+        row_major = ttnn.to_layout(x, ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.L1_MEMORY_CONFIG)
+        # A view of `row_major`'s buffer, freed with it.
+        view = ttnn.reshape(row_major, (*batch, merged_rows, frames * width))
+        merged = ttnn.to_layout(view, ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        ttnn.deallocate(row_major)
         if frames == 1:
             return merged
         # Frame f's merged tokens are columns [f*width, (f+1)*width): whole tiles. Each is cast to fp32 before the
         # add, so the sum is an fp32 add of fp32 values.
         total = None
         for f in range(frames):
-            part = ttnn.slice(merged, (*[0] * len(batch), 0, f * width), (*batch, rows // group, (f + 1) * width))
-            frame = ttnn.typecast(part, ttnn.float32, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+            part = ttnn.slice(merged, (*[0] * len(batch), 0, f * width), (*batch, merged_rows, (f + 1) * width))
+            frame = ttnn.typecast(part, ttnn.float32, memory_config=ttnn.L1_MEMORY_CONFIG)
             ttnn.deallocate(part)
             if total is None:
                 total = frame
                 continue
-            summed = ttnn.add(total, frame, dtype=ttnn.float32, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+            summed = ttnn.add(total, frame, dtype=ttnn.float32, memory_config=ttnn.L1_MEMORY_CONFIG)
             ttnn.deallocate(total)
             ttnn.deallocate(frame)
             total = summed
+        ttnn.deallocate(merged)
         out = ttnn.multiply(total, 1.0 / frames, dtype=ttnn.bfloat16, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         ttnn.deallocate(total)
         return out
