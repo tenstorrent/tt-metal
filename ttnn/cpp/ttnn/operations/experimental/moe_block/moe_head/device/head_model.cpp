@@ -426,6 +426,7 @@ std::shared_ptr<const HeadModel> make_head_model(
         }
     }
     model.x_segments_per_shard = model.k_steps_per_shard / model.x_segment_steps;
+    model.group = port_group(shape);
     model.tiles_per_packet =
         std::max<uint32_t>(1, std::min<uint32_t>(sizing.k_step_tiles, model.payload / kBf16TileBytes));
     for (uint32_t row = 0; row < model.mesh_rows; ++row) {
