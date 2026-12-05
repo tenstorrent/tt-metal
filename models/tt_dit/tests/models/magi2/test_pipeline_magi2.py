@@ -1197,7 +1197,7 @@ def test_moe_r2_step_time(mesh_device):
             from models.tt_dit.models.transformers.magi2 import moe_ring as _mrb
 
             tmod.R2["time_ex"], tmod.R2["ex_log"] = True, []
-            tmod.R2["ex_diags"] = [int(v) for v in os.environ.get("MAGI2_RINGX_EXDIAGS", "").split(",") if v]
+            tmod.R2["ex_diags"] = [int(v) for v in os.environ.get("MAGI2_RINGX_EXDIAGS", "").replace("+", ",").split(",") if v]
             _mrb.BENCH["on"], _mrb.BENCH["log"] = int(_mrb.MR["on"]), []
             _mrb.BENCH["diags"] = [int(v) for v in os.environ.get("MAGI2_RINGX_DIAGS", "1,2,3,4").split(",") if v]
             try:
