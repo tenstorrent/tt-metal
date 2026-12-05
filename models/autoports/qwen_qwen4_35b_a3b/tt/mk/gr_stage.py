@@ -326,7 +326,7 @@ class _Glue(Stage):
                     Call("gr", "tr", "gr_norm_tr", c, rt=rt2)]  # fmt: skip
         if self.kind == "mid":
             f = rd.feeds["h"]
-            c = dict(common, CB_DIN=cb["DIN"], CB_C=cb["C"], CB_HB=cb["HB"], CB_MM=cb["MM"], ND=rd.nd, NH=rd.nh,
+            c = dict(common, CB_DIN=cb["DIN"], CB_C=cb["C"], CB_HB=cb["HB"], CB_MM=cb["MM"], CB_SB=cb["SB"], ND=rd.nd, NH=rd.nh,
                      INJECT=int(rd.inject), SEM_D=rd.sem_d, TGT_D=rd.tgt_d, D_LAND=rd.dland.buffer_address(),
                      SEM_F=f["sem"], TGT_F=f["tgt"], VAL_SEM=f["val"], VAL_SEM_BR=f["val_br"],
                      EPOCH=f["feed"].epoch, FEED_KIND=1)  # fmt: skip
