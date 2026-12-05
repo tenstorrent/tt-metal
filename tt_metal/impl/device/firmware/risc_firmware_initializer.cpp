@@ -68,7 +68,8 @@ int firmware_wait_timeout_ms(const llrt::RunTimeOptions& rtoptions) {
     return kDefaultTimeoutMs;
 }
 
-// The handler of every device event type tt-metal handles. A new type adds its handler here.
+// The handler of every device event type tt-metal handles. A new type adds its handler here; see
+// tech_reports/Blackhole/DeviceEvents.md.
 std::vector<internal::DeviceEventHandler> device_event_handlers(MetalContext& ctx) {
     std::vector<internal::DeviceEventHandler> handlers;
     if (auto handler = internal::l1_ecc_halt_event_handler(ctx)) {
