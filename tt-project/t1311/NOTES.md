@@ -38,3 +38,32 @@ The answer is in `/home/smarton/fasth3/private/console-compare/READ.txt` (three 
 ## Not checked
 No person has looked at a frame for this read. No arm of the ranking is measured. Console's deployed
 tt-metal commit is not in any source read.
+
+## Second run, 2026-12-05 about 03:00 PST: corrections after the 02:00 PST update
+The first run read serving at its working checkout (53b0d6c93 of 12-02), which is stale. Serving's
+main as fetched into /home/smarton/sulphur/ltx-server is `github/main` aca13af825f1 (12-05 01:29 PST).
+Read it with `git -C /home/smarton/sulphur/ltx-server show github/main:ltx_server/<file>`, never the
+working files. READ.txt is rewritten on that commit. Three statements of the first run were wrong:
+- "no export sharpen": wrong. `SHARPEN_VF = "unsharp=5:5:0.5:5:5:0"` for the four modes of
+  EROS_V1_TURBO_MODES (h3.py:128-129, 237-239), stream clips too; applied as ffmpeg -vf in the
+  streamed x264 encode (h3.py:1733-1742, h3_stream.py:145, h3.py:961-963); dropped on a two-pass job
+  (h3.py:1782). None on old Eros, LightX2V, HyperFlow. Back on since serving commit 182c889d5
+  (12-03 05:37 PST).
+- "serving does not set the second pass": wrong. TWO_PASS_ENV (LCM, 2/3 size, learned upscaler,
+  3 refine forwards; h3.py:341-343) on boxes f301 and f302, never a stream clip or a reference job
+  (h3.py:346-368).
+- "old Eros is replaced": wrong. It is served on /v1 and streams (h3.py:425; config.py:812-813).
+Also new: V1 modes run to_qkv at HiFi2 but keep balanced all-gather, LoFi FF-up and LoFi ring
+attention matmuls (h3.py:158-175); LightX2V start-picture clips are luma-matched by default
+(h3.py:1115); a LightX2V stream clip is conditioned on a picture with 0.65 of its fine detail
+(h3.py:249-259).
+
+Times: the chat summary's "render" is serving's render_s (job_record.py:90). Same clock, the chat
+client's submit to "completed": Console 22 / 22 / 22 s, our LightX2V 19 / 15 / 15 s (seeds 44 / 42 / 43).
+
+Open: the chat's ErosMax clips ran on om-f3-gbh02 = box f302 (fleet.py:116), a two-pass box. Whether
+its 4-forward clips are one pass with the sharpen or 4 small + 3 full LCM forwards without it is not
+in the files this task may read (serving's job records video_41386-41388 would say).
+
+ltx-rt tip at 02:50 PST 12-05: 1f60777b73a1. Since 17:50 PST 12-04: 988af3f8762d (02:01 PST) and
+1f60777b73a1 (02:03 PST), both the VAE chunk-join fix; neither touches a line READ.txt cites.
