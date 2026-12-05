@@ -63,7 +63,9 @@ def wclass(k):
         return None
     if "ple_embedding" in k:
         return None
-    if k.endswith("_proj.weight") or k.endswith("shared_expert_gate.weight"):
+    # GDN in_proj_{qkv,z,a,b}.weight do not end in "_proj.weight": matched explicitly (they are bf8 dense on device;
+    # before this fix every v1 emulation left them at fp32)
+    if k.endswith("_proj.weight") or k.endswith("shared_expert_gate.weight") or fine_class(k) in ("gdn_qkvz", "gdn_ab"):
         return "dense"
     return None
 
