@@ -634,39 +634,64 @@ class TestRankCpuBinding:
     @pytest.mark.parametrize(
         "text, binding, mpi_args, expected",
         [
-            (CORE_LIST_RANKFILE, "auto", [], []),
-            (INDEX_RANKFILE, "auto", [], ["--bind-to", "none"]),
+            (CORE_LIST_RANKFILE, "cores", [], []),
             (CORE_LIST_RANKFILE, "none", [], ["--bind-to", "none"]),
-            (CORE_LIST_RANKFILE, "auto", ["--bind-to", "core"], []),
-            (INDEX_RANKFILE, "auto", ["--bind-to=socket"], []),
+            (INDEX_RANKFILE, "none", [], ["--bind-to", "none"]),
+            (INDEX_RANKFILE, "none", ["--bind-to=socket"], []),
+            (INDEX_RANKFILE, None, [], []),
         ],
-        ids=["mpi_binds_core_lists", "unbound_indexes", "opted_out", "user_bind_to", "user_bind_to_indexes"],
+        ids=["mpi_binds_core_lists", "opted_out", "opted_out_indexes", "user_bind_to", "rank_binding_run"],
     )
     def test_phase2_binding_args(self, rankfile, text, binding, mpi_args, expected):
-        assert ttrun_module.phase2_cpu_binding_args(rankfile(text), mpi_args, binding, None) == expected
+        assert ttrun_module.phase2_cpu_binding_args(rankfile(text), mpi_args, binding) == expected
 
-    def test_numa_based_affinity_leaves_ranks_unbound(self, rankfile, monkeypatch):
-        monkeypatch.setenv("TT_METAL_NUMA_BASED_AFFINITY", "1")
-        args = ttrun_module.phase2_cpu_binding_args(rankfile(CORE_LIST_RANKFILE), [], "auto", None)
-        assert args == ["--bind-to", "none"]
-
-    def test_no_phase1_rankfile_leaves_mpi_args_alone(self):
-        assert ttrun_module.phase2_cpu_binding_args(None, [], "auto", None) == []
+    @pytest.mark.parametrize("text", [INDEX_RANKFILE, None], ids=["indexes", "no_rankfile"])
+    def test_cores_fails_unless_every_rank_has_its_own_cores(self, rankfile, expect_error, text):
+        path = rankfile(text) if text else None
+        with expect_error(click.ClickException, "could not give every rank at least 2 cores"):
+            ttrun_module.phase2_cpu_binding_args(path, [], "cores")
 
     @pytest.mark.parametrize(
-        "has_rankfile, binding, numa, message",
+        "binding, new_mode, mpi_args, numa, expected",
         [
-            (True, "none", "", "no effect with --rank-cpu-binding none"),
-            (True, "auto", "1", "cannot be honored"),
-            (False, "auto", "", "needs --mesh-graph-descriptor"),
+            (None, True, [], "", "cores"),
+            (None, False, [], "", None),
+            ("none", True, ["--oversubscribe", "--bind-to", "core"], "1", "none"),
+            ("none", False, [], "", "none"),
         ],
-        ids=["opted_out", "numa_affinity", "no_phase1"],
+        ids=["new_mode_binds", "rank_binding_run", "opted_out", "opted_out_rank_binding_run"],
     )
-    def test_exclude_errors(self, rankfile, monkeypatch, expect_error, has_rankfile, binding, numa, message):
+    def test_resolve_binding(self, monkeypatch, binding, new_mode, mpi_args, numa, expected):
         monkeypatch.setenv("TT_METAL_NUMA_BASED_AFFINITY", numa)
-        path = rankfile(CORE_LIST_RANKFILE) if has_rankfile else None
+        assert ttrun_module.resolve_rank_cpu_binding(binding, None, mpi_args, new_mode) == expected
+
+    @pytest.mark.parametrize(
+        "binding, exclude, new_mode, mpi_args, numa, message",
+        [
+            ("cores", None, False, [], "", "needs --mesh-graph-descriptor"),
+            (None, "1,2", False, [], "", "needs --mesh-graph-descriptor"),
+            ("none", "1,2", True, [], "", "no effect with --rank-cpu-binding none"),
+            (None, None, True, ["--bind-to", "core"], "", "--bind-to in --mpi-args"),
+            (None, None, True, ["--oversubscribe"], "", "--oversubscribe stops Open MPI"),
+            (None, "1,2", True, [], "1", "TT_METAL_NUMA_BASED_AFFINITY=1"),
+        ],
+        ids=["cores_without_phase1", "exclude_without_phase1", "exclude_opted_out", "bind_to", "oversubscribe", "numa"],
+    )
+    def test_resolve_binding_errors(
+        self, monkeypatch, expect_error, binding, exclude, new_mode, mpi_args, numa, message
+    ):
+        monkeypatch.setenv("TT_METAL_NUMA_BASED_AFFINITY", numa)
         with expect_error(click.UsageError, message):
-            ttrun_module.phase2_cpu_binding_args(path, [], binding, "1,2")
+            ttrun_module.resolve_rank_cpu_binding(binding, exclude, mpi_args, new_mode)
+
+    def test_cli_rejects_a_run_it_cannot_bind_before_phase1(self, runner, temp_dir):
+        mgd = temp_dir / "mgd.textproto"
+        mgd.write_text("mesh")
+        with patch.object(ttrun_module, "run_phase1_generate_rank_bindings") as phase1:
+            result = runner.invoke(main, ["-m", str(mgd), "--mpi-args", "--oversubscribe", "--dry-run", "echo"])
+        assert result.exit_code != 0
+        assert "--oversubscribe stops Open MPI" in result.output
+        phase1.assert_not_called()
 
     def test_invalid_exclude_is_rejected(self, runner, sample_rank_binding_yaml):
         result = runner.invoke(
@@ -713,8 +738,8 @@ class TestRankCpuBinding:
 
     @pytest.mark.parametrize(
         "text, binding, unbound",
-        [(CORE_LIST_RANKFILE, "auto", False), (INDEX_RANKFILE, "auto", True), (CORE_LIST_RANKFILE, "none", True)],
-        ids=["mpi_binds", "indexes", "opted_out"],
+        [(CORE_LIST_RANKFILE, "cores", False), (INDEX_RANKFILE, "none", True), (CORE_LIST_RANKFILE, "none", True)],
+        ids=["mpi_binds", "opted_out_indexes", "opted_out"],
     )
     def test_phase2_rerun_command_keeps_the_binding(self, rankfile, text, binding, unbound):
         """The logged Phase 2 re-run line binds the ranks the way the run it came from did."""
@@ -734,7 +759,7 @@ class TestRankCpuBinding:
             )
         parts = shlex.split(fake_logger.info.call_args.args[0].split(": ", 1)[1])
         mpi_args = shlex.split(parts[parts.index("--mpi-args") + 1])
-        assert (["--bind-to", "none"] == mpi_args[-2:]) is unbound
+        assert (("--rank-cpu-binding", "none") in zip(parts, parts[1:])) is unbound
         assert ("--oversubscribe" in mpi_args) is (text == INDEX_RANKFILE)
 
 

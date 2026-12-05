@@ -404,7 +404,9 @@ def test_streaming_profiler_torus_routers_fit():
     """With the profiler on, every fabric router fits its kernel config buffer (MEM_ERISC_KERNEL_CONFIG_SIZE). The
     routers are built on a mock cluster, which fails the same way as silicon when one overflows."""
     mpi_args = "--allow-run-as-root --oversubscribe " + " ".join(f"-x {name}" for name in TORUS_ENV)
+    # Every mock rank runs on this host, too many to give each its own cores.
     tt_run = ["tt-run", "-m", TORUS_MGD, "--mock-cluster-rank-binding", TORUS_MOCK_CLUSTER, "--mpi-args", mpi_args]
+    tt_run += ["--rank-cpu-binding", "none"]
     out = run([*tt_run, "--", sys.executable, TORUS_OPEN], TORUS_ENV, TORUS_TIMEOUT_S, expect_capture=False)
     # tt-run can exit 0 when a rank fails, so every rank must also report that it opened its mesh.
     assert out.count("TORUS_OPEN_OK") == TORUS_RANKS, f"not every rank opened its mesh:\n{out[-4000:]}"
