@@ -281,6 +281,8 @@ You start with no memory of earlier steps. Everything you need is in the brief a
   behaviour selectable for comparison. Read `models/demos/common/bringup/knowledge/perf_guide.md` first (how to tell
   host-bound from device-bound, what fusion buys and when it only moves time, formats vs bandwidth, noise).
   Probe first (owner rule below): the probe record decides whether anything long runs.
+  Order (owner, 2026-12-05): a quick accuracy probe that nothing broke (minutes), then the small perf probe, then -- only
+  when it pays -- full accuracy and the full perf ladder. There is no point in measuring accuracy of a perf regression.
 - **scale**: the scaled model (a partial bring-up on a box smaller than the deployment box runs only the scaled model:
   its goldens and every step after use it): `scaling.yaml`, and a reference and hooks that read their dimensions from
   the reduced checkpoint.

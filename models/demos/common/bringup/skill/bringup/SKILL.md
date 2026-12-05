@@ -521,6 +521,11 @@ Standing owner decisions (moved here from private memory, 2026-10-30):
   tt/ and the model's fork folder and fails on a changed function no isolation unit ran, or on no isolation unit; a
   native change needs the task's `isolation_reach: [<module>:<function>]`. Waivers: spec `tests.isolation_waivers`,
   owner only (DeepSeek-V4.1 FIX.50: the gather engine leaked keys for 4 days behind isolation tests that never ran it).
+- Perf pick order (owner, 2026-12-05, binding): (1) a quick accuracy probe that nothing is broken (minutes); (2) a small
+  perf probe (op, then the fewest layers); (3) only if it pays: full accuracy and the full perf ladder. "There is no point
+  in measuring accuracy of something that is a perf regression." The overseer NEVER accepts on a probe: only a measured
+  full-ladder gain (the A/B) is accepted, and an accept starts the hour-long accept gate (DeepSeek-V4.1 HS.1: accepted on a
+  layers 0-2 probe while the full-model A/B showed noise; ~2 h of accuracy runs on a change that did not pay).
 - A perf pick probes before any long run (owner, 2026-12-05; F340): "There needs to be a probe before doing long
   accuracy runs and full perf ladders." The agent times the changed op on / off at real shapes and 2-3 ladder cells on /
   off (one load each) and records it (`python -m models.demos.common.bringup.core.probe write`, results/probes/<task>.json);

@@ -83,6 +83,11 @@ perf: |
   `tt/settings.py`: the orchestrator sets it explicitly for both sides, change on and off, so its default does not matter.
   Make the change the default and never revert it when a test fails: the owner decides from the measurements. Do not
   change thresholds, goldens or frozen tests.
+  ORDER (owner rule 2026-12-05, binding): 1. a quick accuracy probe that nothing is broken (the changed op vs its
+  reference at the model's shapes, or the fewest layers vs the golden: minutes, a rough check, not the gate); 2. a small
+  perf probe (below); 3. only when the perf probe pays: full accuracy (your gate --check) and the full perf ladder (the
+  orchestrator's A/B). There is no point in measuring accuracy of something that is a perf regression: never run full
+  accuracy, determinism, isolation suites or ladders before the small perf probe shows a gain.
   Probe first (owner rule 2026-12-05, F340): before any accuracy run, gate --check, ladder or full profile, on the
   resident runner, (a) time the changed op / section on and off at the model's real shapes (minutes; both sides in one
   load through the call-time switch; a small test under the model's tests/perf), then (b) a short model-level on / off
