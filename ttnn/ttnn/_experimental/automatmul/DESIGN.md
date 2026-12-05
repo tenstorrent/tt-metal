@@ -5100,7 +5100,7 @@ measured bank stream fell with the request size (576 B 19 GB/s, 1-2 KB 37, 2.3 K
     C++ vs Python 54 / 54 equal (median 1.0003), glxmesh one process per case 142 / 142 (3b763fb on a08u20: the same
     counts). Galaxy 75 W prefill CMP (258169, ABBA): every case below tt except l70_wo_p1k with the default fp32 Dst
     (1.037 on this die, tt's bf16-Dst plan at 0.925 GHz vs 0.823; 0.936 with the model's config); vs b87056f all <= 1.006
-    except q27_o_p512 1.029 (die contour spread, ISR-7c). QB2 (suite, prefill CMP, moved-pick A/B, contour): not run (no
+    except q27_o_p512 1.029 (die contour spread, ISR-7c; 0.946 on a08u02, the GLX_DEFAULT die, 258194). QB2 (suite, prefill CMP, moved-pick A/B, contour): not run (no
     free bh_qb2 node; queued as exabox 257756).
 
 ## 3. Rejected or removed: do not retry
@@ -5988,6 +5988,10 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   die measured), with short runs (QB2 0.15 / 0.3 s, W8b: within 0.3 % median of 1 / 2 s; whether the Galaxy limiter
   settles that fast is to be measured, else 1 / 2 s: ~12 s); ~4 x 0.5 s + one compile per precision per chip, cached by chip id + firmware + TDP cap; on a mesh all chips at once (the slowest sets the mesh
   contour). It must run outside trace capture (prepare_weight or the first eager call), and an env switch turns it off.
+  Same-die check on the GLX_DEFAULT die (exabox 258194, a08u02): q27_o_p512 the 96-core pick 52.73 us at 0.801 GHz vs
+  the 80-core plan 54.93-55.37 at 0.88-0.90 (the pick is right on the die it is priced on); CMP there q27_o_p512 52.41
+  vs b87056f 55.39 (0.946), l70_wo_p1k 49.94 vs tt 53.11 (0.940, default fp32 Dst) / b87056f 50.58 (0.987),
+  l8_qkv_p1k 71.15 vs 71.02 (1.002).
 - **ISR-7b: the reload's own price.** In situ the fp32 reload costs 5.2 k / 13.7 k / 13.4 k cycles at 24 / 70 / 78
   tiles vs RELOAD_PTS' 3.2 k / 10.4 k / 11.6 k (lab points, MEAS_cp s4; above 32 tiles extrapolated), and the regular
   blocks are 3-4 % over; the bf16 reload is priced as fp32 - 113 per tile, so both formats carry the same absolute
