@@ -30,11 +30,12 @@ side() {  # devices id peer
     local apps=()
     for m in "${!meshes[@]}"; do
         [[ $m -gt 0 ]] && apps+=(:)
-        apps+=(-np 1 -x TT_MESH_ID=$m -x TT_VISIBLE_DEVICES=${meshes[$m]} "$BIN" --gtest_filter=InterDomain.$TEST)
+        # each rank compiles into its own kernel cache: ranks sharing one race on the JIT build
+        apps+=(-np 1 -x TT_MESH_ID=$m -x TT_VISIBLE_DEVICES=${meshes[$m]} -x TT_METAL_CACHE=$TT_METAL_CACHE/m$m "$BIN" --gtest_filter=InterDomain.$TEST)
     done
     timeout "${TIMEOUT:-600}" "$MPIRUN" --allow-run-as-root --oversubscribe --tag-output -x TT_METAL_HOME -x TT_METAL_RUNTIME_ROOT \
         -x TT_METAL_FABRIC_GRAPH_BUILDER -x TT_METAL_FABRIC_INTER_DOMAIN -x TT_INTER_DOMAIN_DIR -x TT_MESH_GRAPH_DESC_PATH \
-        -x TT_INTER_DOMAIN_ID -x TT_INTER_DOMAIN_PEER_ID -x TT_METAL_CACHE -x TT_INTER_DOMAIN_FABRIC -x TT_INTER_DOMAIN_ROUNDS -x TT_METAL_FABRIC_TELEMETRY -x TT_METAL_OPERATION_TIMEOUT_SECONDS -x TT_INTER_DOMAIN_DEADLINE_S "${apps[@]}" \
+        -x TT_INTER_DOMAIN_ID -x TT_INTER_DOMAIN_PEER_ID -x TT_INTER_DOMAIN_FABRIC -x TT_INTER_DOMAIN_ROUNDS -x TT_METAL_FABRIC_TELEMETRY -x TT_METAL_OPERATION_TIMEOUT_SECONDS -x TT_INTER_DOMAIN_DEADLINE_S "${apps[@]}" \
         > "$DIR/d$2.log" 2>&1
 }
 side "$A" 1 2 &
