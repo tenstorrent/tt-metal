@@ -20,6 +20,12 @@ $PROGRAM/b2/b2-experts/RESULT.md): P0 (main's block) op 196.8 us / block 323.2 u
 weights work (the ring program's weight CB is hard-coded Bfp4_b: bfp8 gives garbage without an error), the combine buffer
 must be zero-filled every call (the fast reduce does not mask unowned k slots), and ``fp32_dest_acc_en=True`` removes the
 +4.5 % output gain of the default bf16 accumulation for ~0 us.
+
+P3 (chip 0, A = 44.8 busiest chip, trace median, block + the shared-expert add): production recipe (HiFi4 + fp32 acc, fill, stock
+reduce) 250.4 us; LoFi + gain trim 1/0.991 + fused tail ``ttnn/fused/experts_tail`` (``block_fused``: no fill, ownership mask from idx,
+shared add folded) 221.7 us.  LoFi's output gain is 0.9910 (srcB mantissa-LSB truncation, 3 matmul inputs), HiFi4 1.0000: the trim
+recovers 1.000 at LoFi cost.  ``fill=False`` / ``score_trim`` / ``mask_scores`` emulate what a router tail could emit for the stock
+reduce (R0: block 228.0 us at A=45 vs 246.2).
 """
 
 from __future__ import annotations
@@ -249,8 +255,34 @@ def pcc(a: torch.Tensor, b: torch.Tensor) -> float:
 # ------------------------------------------------------------------ device block
 
 
+def reduce_scores(idx: torch.Tensor, scores: torch.Tensor, geo: "Geo", trim: float = 1.0, mask: bool = False):
+    """The scores the weighted reduce should read: x ``trim``, slots whose expert is not on this chip zeroed (``mask``).
+    bf16, as the router tail would write them (a custom front kernel does both for free)."""
+    s = scores.float() * trim
+    if mask:
+        s = s * ((idx >= geo.local_lo) & (idx < geo.local_lo + geo.local_experts))
+    return s.to(torch.bfloat16)
+
+
 class StockExperts:
     """Weights + persistent buffers + the traced block of one chip (1x1 mesh)."""
+
+    fill, score_trim, mask_scores = True, 1.0, False  # class defaults: subclasses with their own __init__ (FileExperts)
+    poison_scale = 0.0  # test hook, see ``enable_poison``
+    _poison_n = 0
+
+    def enable_poison(self, scale: float = 100.0):
+        """No-fill stress: before every call ``poison()`` fills the whole combine buffer with a large FINITE constant (+scale,
+        -scale/3 alternating), so any stale row that is not multiplied by an exact 0 score shows up as an error (natural
+        staleness is much milder).  Same op as the production fill, so no extra L1."""
+        self.poison_scale = scale
+
+    def poison(self):
+        if self.poison_scale:
+            self._poison_n += 1
+            v = self.poison_scale if self._poison_n % 2 else -self.poison_scale / 3
+            ttnn.fill(self.out, float(v), output_tensor=self.out)
+            ttnn.synchronize_device(self.mesh)
 
     def __init__(
         self,
@@ -265,8 +297,15 @@ class StockExperts:
         route: str = "copy",
         sharded_out: bool = False,
         ohsd: int = 1,
+        fill: bool = True,
+        score_trim: float = 1.0,
+        mask_scores: bool = False,
     ):
-        """tail: legacy = fill + 4-D to_layout (P0, as main); lean = fill + 2-D tilize of [k*T, H] + view (the fill stays:
+        """fill / score_trim / mask_scores (P3 R0, host emulation of what the router tail would emit): ``fill=False`` drops the
+        7.4 us zero-fill and needs ``mask_scores=True`` (scores of slots whose expert is NOT on this chip are zeroed, so the
+        reduce multiplies the stale FINITE rows by 0); ``score_trim`` scales the scores the reduce reads (1/0.991 undoes the
+        LoFi gain bias).  Both only touch the reduce's DRAM scores, ``set_inputs`` applies them.
+        tail: legacy = fill + 4-D to_layout (P0, as main); lean = fill + 2-D tilize of [k*T, H] + view (the fill stays:
         the fast reduce does NOT mask unowned k slots, a stale row of an earlier routing would be summed: PCC 0.4-0.8).  route: copy = DRAM routing -> L1 shards inside
         the block (P0); pinned = shards prepared outside (the router tail writes them in the layer).  sharded_out: the
         [k,T,H] combine buffer is a HEIGHT_SHARDED L1 tensor, one 32-row shard per core, tilized sharded."""
@@ -277,6 +316,8 @@ class StockExperts:
             warnings.warn(
                 f"moe_compute is BFP4-only: {wdtype} weights silently compute garbage (b2-experts NEG result)"
             )
+        assert fill or mask_scores, "fill=False is only correct with mask_scores=True (stale rows x score 0)"
+        self.fill, self.score_trim, self.mask_scores = fill, score_trim, mask_scores
         self.tail, self.route, self.sharded_out, self.ohsd = tail, route, sharded_out, ohsd
         self.mesh, self.geo, self.wdtype = mesh, geo, wdtype
         self.math_fidelity, self.fp32_dest_acc_en = math_fidelity, fp32_dest_acc_en
@@ -367,10 +408,11 @@ class StockExperts:
     def set_inputs(self, x, idx, scores):
         """Refresh the persistent input tensors in place (trace-safe: same buffers, new bytes)."""
         g = self.geo
+        sc = reduce_scores(idx, scores, g, self.score_trim, self.mask_scores)
         for dst, src, dt in (
             (self.x, x.reshape(1, g.tokens, g.hidden), ttnn.bfloat16),
             (self.idx, idx.reshape(1, 1, g.tokens, g.top_k), ttnn.uint16),
-            (self.scores, scores.reshape(g.tokens, 1, 1, g.top_k), ttnn.bfloat16),
+            (self.scores, sc.reshape(g.tokens, 1, 1, g.top_k), ttnn.bfloat16),
         ):
             ttnn.copy_host_to_device_tensor(
                 ttnn.from_torch(src, dtype=dt, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=self._rep), dst
@@ -414,9 +456,10 @@ class StockExperts:
         """[fill] + [routing to L1] + moe_compute (+ weighted reduce): the unit the layer would run.  Returns [1,1,T,H]
         (or the [k,T,H] combine buffer when ``with_reduce`` is False)."""
         g = self.geo
-        ttnn.fill(
-            self.out, 0.0, output_tensor=self.out
-        )  # unowned k slots must be exactly 0 (the reduce sums all k slots)
+        if (
+            self.fill
+        ):  # unowned k slots must be exactly 0 unless their scores are 0 (mask_scores): the reduce sums all k slots
+            ttnn.fill(self.out, 0.0, output_tensor=self.out)
         if self.route == "copy":
             idx_l1 = ttnn.to_memory_config(ttnn.reshape(self.idx, (1, g.tokens, g.top_k)), self.routing_l1)
             scores_l1 = ttnn.to_memory_config(ttnn.reshape(self.scores, (1, g.tokens, g.top_k)), self.routing_l1)
@@ -452,6 +495,18 @@ class StockExperts:
         if self.tail == "legacy":
             ttnn.deallocate(stack)
         return red[0]
+
+    def block_fused(self, tail, shared=None):
+        """P3 R1 block: moe_compute + sharded tilize + ONE fused tail op (``experts_tail.RoutedTail``: ownership mask from idx, gain
+        trim, weighted sum over the k slots, + the shared-expert partial) instead of fill + fast reduce + combine add.  No fill:
+        the tail multiplies slots this chip does not own by an exact 0.  Needs ``tail="lean"``-style sharded tilize inputs
+        (``sharded_out=True``), the pinned L1 routing and a combine buffer that is zero-initialised ONCE (it is, at construction).
+        Returns the tail's persistent [1,1,T,H] output (routed + shared)."""
+        g = self.geo
+        combine = self._moe_compute(self._idx_l1, self._scores_l1)
+        flat = ttnn.reshape(combine, (g.top_k * g.tokens, g.hidden))
+        tiled = ttnn.tilize(flat, memory_config=self.tile_mem, use_multicore=True)
+        return tail(tiled, self._idx_l1, self._scores_l1, shared)
 
     def op_only(self):
         """moe_compute alone on pre-placed L1 routing (the raw op cost)."""
@@ -513,7 +568,30 @@ def routing_cases(geo: Geo, seed: int = 1):
     return cases
 
 
-def run_pcc(se: StockExperts, cases, repeats: int = 2, with_reduce: bool = True):
+def soak_cases(geo: Geo, n: int, seed: int = 21):
+    """n varied routings for the trace-replay soak: random, active-count sweep (8..64), skew, hot experts, the all-on-8 edge."""
+    g = torch.Generator().manual_seed(seed)
+    hot = {geo.local_lo + 3: 6.0, geo.local_lo + 17: 6.0, geo.local_lo + 40: 6.0}
+    out = []
+    for i in range(n):
+        kind = i % 6
+        if kind == 0:
+            idx, sc = route_random(g, geo)
+        elif kind == 1:
+            idx, sc = route_active(g, geo, int(torch.randint(8, geo.local_experts + 1, (1,), generator=g)))
+        elif kind == 2:
+            idx, sc = route_random(g, geo, spread=1.5)
+        elif kind == 3:
+            idx, sc = route_random(g, geo, hot_bias=hot)
+        elif kind == 4:
+            idx, sc = route_active(g, geo, round(geo.expected_active))
+        else:
+            idx, sc = route_all_on(geo, g) if i % 12 == 5 else route_random(g, geo)
+        out.append((f"soak{i}_k{kind}", idx, sc))
+    return out
+
+
+def run_pcc(se: StockExperts, cases, repeats: int = 2, with_reduce: bool = True, post=None):
     """Eager calls: for every routing, fresh x, ``repeats`` consecutive calls, PCC vs (a) the plain-torch expert MLP on
     the original bf16 weights and (b) the same MLP on the weights as the device holds them.  Returns rows."""
     geo = se.geo
@@ -526,7 +604,10 @@ def run_pcc(se: StockExperts, cases, repeats: int = 2, with_reduce: bool = True)
         ref_full = reference_partial(x, idx, scores, se.w0, se.w1, se.w2, geo)
         ref_q = reference_partial(x, idx, scores, *q, geo)
         for r in range(repeats):
+            se.poison()
             out = se.block(with_reduce)
+            if post is not None:  # e.g. the block's combine add with the fused gain trim
+                out = post(out)
             ttnn.synchronize_device(se.mesh)
             got = se.read(out)
             if with_reduce:
@@ -564,14 +645,18 @@ def run_trace_pcc(se: StockExperts, cases):
     for name, idx, scores in cases:
         x = torch.randn(geo.tokens, geo.hidden, generator=g).to(torch.bfloat16)
         se.set_inputs(x, idx, scores)
+        ref_q = reference_partial(x, idx, scores, *q, geo)
         for r in range(2):
+            se.poison()
             ttnn.execute_trace(se.mesh, tid, cq_id=0, blocking=True)
             got = se.read(out)
             rows.append(
                 dict(
                     case=name,
                     replay=r,
-                    pcc_dev_weights=pcc(got, reference_partial(x, idx, scores, *q, geo)),
+                    pcc_dev_weights=pcc(got, ref_q),
+                    gain=float((got * ref_q).sum() / (ref_q * ref_q).sum().clamp_min(1e-30)),
+                    active=active_local(idx, geo),
                     finite=bool(torch.isfinite(got).all()),
                 )
             )

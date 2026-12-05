@@ -18,7 +18,7 @@ import ttnn
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import experts_stock as es
 
 ap = argparse.ArgumentParser()
-ap.add_argument("--mode", required=True, choices=["pcc", "perf", "sweep", "parts", "tilize"])
+ap.add_argument("--mode", required=True, choices=["pcc", "perf", "sweep", "parts", "tilize", "redplace", "soak"])
 ap.add_argument("--geo", default="ep4", choices=["ep4", "ep2tp2"])
 ap.add_argument("--wdtype", default="bfp4", choices=["bfp4", "bfp8"])
 ap.add_argument("--fidelity", default="LoFi")
@@ -33,6 +33,23 @@ ap.add_argument("--tail", default="legacy", choices=["legacy", "lean"])
 ap.add_argument("--route", default="copy", choices=["copy", "pinned"])
 ap.add_argument("--sharded-out", action="store_true")
 ap.add_argument("--ohsd", type=int, default=1)
+ap.add_argument("--no-fill", action="store_true")  # P3 R0: needs --mask-scores
+ap.add_argument("--mask-scores", action="store_true")  # zero the reduce scores of non-local slots (router tail's job)
+ap.add_argument(
+    "--poison", type=float, default=0.0
+)  # no-fill stress: junk of this scale over the combine buffer before each call
+ap.add_argument(
+    "--combine-trim", type=float, default=0.0
+)  # pcc: x TRIM fused into a combine add (stock ttnn.add) after the reduce
+ap.add_argument("--cases", type=int, default=60)  # soak: number of varied routings replayed from ONE trace
+ap.add_argument(
+    "--neg-no-mask", action="store_true"
+)  # NEGATIVE control: no-fill with the mask switched off after construction (must FAIL)
+ap.add_argument(
+    "--tile-mem", default="sharded", choices=["sharded", "l1", "dram"]
+)  # where the tilized combine stack goes
+ap.add_argument("--x-l1", action="store_true")  # moe_compute's activation in L1 interleaved instead of DRAM
+ap.add_argument("--trim", type=float, default=1.0)  # scale of the reduce scores (1/0.991 for LoFi)
 a = ap.parse_args()
 
 geo = es.ep4() if a.geo == "ep4" else es.ep2tp2()
@@ -54,6 +71,14 @@ META = dict(
     ohsd=a.ohsd,
     fidelity=a.fidelity,
     fp32acc=a.fp32acc,
+    fill=not a.no_fill,
+    mask_scores=a.mask_scores,
+    trim=a.trim,
+    combine_trim=a.combine_trim,
+    neg_no_mask=a.neg_no_mask,
+    tile_mem=a.tile_mem,
+    poison=a.poison,
+    x_l1=a.x_l1,
     kernel_env=os.environ.get("TT_METAL_MOE_COMPUTE_KERNEL", "auto"),
     row_tiles_env=os.environ.get("TT_METAL_MOE_COMPUTE_ROW_TILES"),
     tag=a.tag,
@@ -88,7 +113,27 @@ try:
         route=a.route,
         sharded_out=a.sharded_out,
         ohsd=a.ohsd,
+        fill=not a.no_fill,
+        score_trim=a.trim,
+        mask_scores=a.mask_scores,
     )
+    if a.tile_mem == "l1":
+        se.tile_mem = ttnn.L1_MEMORY_CONFIG
+    elif a.tile_mem == "dram":
+        se.tile_mem = ttnn.DRAM_MEMORY_CONFIG
+    if a.neg_no_mask:
+        se.mask_scores = False
+    if a.poison:
+        se.enable_poison(a.poison)
+    if a.x_l1:  # the router tail / x_rows op can leave x in L1 for free
+        se.x = ttnn.from_torch(
+            torch.zeros(1, geo.tokens, geo.hidden),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=mesh,
+            memory_config=ttnn.L1_MEMORY_CONFIG,
+            mesh_mapper=se._rep,
+        )
     rec(ev="weights_ready", ring=se.ring, secs=round(time.time() - t0, 1), expert_bytes=geo.expert_bytes_bfp4)
 
     def timed(label, idx, scores, active):
@@ -115,7 +160,20 @@ try:
 
     if a.mode == "pcc":
         cases = es.routing_cases(geo)
-        for r in es.run_pcc(se, cases, repeats=2):
+        post = None
+        if a.combine_trim:
+            zero = ttnn.from_torch(
+                torch.zeros(1, 1, geo.tokens, geo.hidden),
+                dtype=ttnn.bfloat16,
+                layout=ttnn.TILE_LAYOUT,
+                device=mesh,
+                memory_config=ttnn.L1_MEMORY_CONFIG,
+            )  # stands for the shared-expert partial
+            act = [ttnn.UnaryWithParam(ttnn.UnaryOpType.MUL_UNARY_SFPU, a.combine_trim)]
+            post = lambda red: ttnn.add(
+                red, zero, memory_config=ttnn.DRAM_MEMORY_CONFIG, dtype=ttnn.bfloat16, input_tensor_a_activations=act
+            )
+        for r in es.run_pcc(se, cases, repeats=2, post=post):
             rec(ev="pcc_eager", **r)
         if a.route == "copy":  # pinned shards are re-created per call: not trace-replayable with new routing
             for r in es.run_trace_pcc(se, cases[:3] + cases[-2:]):
@@ -190,6 +248,49 @@ try:
             except Exception as e:  # a variant the op refuses is a result, not a crash
                 rec(ev="part_error", part=name, error=str(e)[:300])
                 break
+    elif a.mode == "soak":
+        for r in es.run_trace_pcc(se, es.soak_cases(geo, a.cases)):
+            rec(ev="pcc_trace", **r)
+    elif a.mode == "redplace":
+        # P3: stock fast reduce with its small inputs (idx / mapping / scores) and its output in L1 instead of DRAM
+        g = torch.Generator().manual_seed(3)
+        idx, sc = es.route_active(g, geo, 45)
+        se.set_inputs(torch.randn(geo.tokens, geo.hidden).to(torch.bfloat16), idx, sc)
+        ttnn.deallocate(se.block())
+        flat = ttnn.reshape(se.out, (geo.top_k * geo.tokens, geo.hidden))
+        stack = ttnn.experimental.view(
+            ttnn.tilize(flat, memory_config=se.tile_mem, use_multicore=True), (geo.top_k, 1, geo.tokens, geo.hidden)
+        )
+        L1, DR = ttnn.L1_MEMORY_CONFIG, ttnn.DRAM_MEMORY_CONFIG
+        idx_l1, map_l1, sc_l1 = (ttnn.to_memory_config(t, L1) for t in (se.idx, se.mapping, se.scores))
+
+        def red(i, m, c, out_mc):
+            return ttnn.experimental.deepseek_moe_fast_reduce_nc_fused(
+                stack,
+                i,
+                m,
+                reduce_dim=0,
+                split_size=geo.hidden,
+                cluster_axis=0,
+                output_memory_config=out_mc,
+                scores_tensor=c,
+                num_shared_experts=0,
+                shared_expert_scale=1.0,
+                compute_kernel_config=se._reduce_ckc,
+            )[0]
+
+        variants = {
+            "stock_dram_in_dram_out": lambda: red(se.idx, se.mapping, se.scores, DR),
+            "dram_in_l1_out": lambda: red(se.idx, se.mapping, se.scores, L1),
+            "l1_in_dram_out": lambda: red(idx_l1, map_l1, sc_l1, DR),
+            "l1_in_l1_out": lambda: red(idx_l1, map_l1, sc_l1, L1),
+        }
+        for name, fn in variants.items():
+            try:
+                first_ms, med, mn, mx = es.time_trace(mesh, fn, reps=a.reps, windows=a.windows)
+                rec(ev="part", part=name, median_us=round(med, 2), min_us=round(mn, 2), max_us=round(mx, 2))
+            except Exception as e:  # a variant the op refuses is a result, not a crash
+                rec(ev="part_error", part=name, error=str(e)[:300])
     elif a.mode == "perf":
         g = torch.Generator().manual_seed(3)
         for i in range(a.draws):
