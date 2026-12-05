@@ -74,6 +74,60 @@ def _install_balance(L):
         return out
 
     L.stage_times = st
+    if os.environ.get("QMK_PERCHIP"):
+        _install_perchip(L)
+
+
+PERCHIP = (
+    "ar_attn",
+    "gr_write_attn",
+    "mlp_up",
+    "moe_router",
+    "moe_sel",
+    "moe_topk",
+    "moe_xp",
+    "moe_ar",
+    "gr_write_mlp",
+)
+
+
+def _install_perchip(L):
+    """per chip, stage last ends relative to that chip's ar_attn last end (the attention all-reduce aligns the chips
+    to within its link hops; the probe clocks of different chips are not comparable): BRISC / NCRISC last end and
+    the core of the last end. Shows which chip's experts end gates the MoE all-reduce."""
+    prev = L.stage_times
+    done = set()
+
+    def st(h):
+        out = prev(h)
+        key = (id(h.prog), h.b.batch)
+        if key in done:
+            return out
+        done.add(key)
+        idx = {s.name: s.index for s in h.b.stages if s.index in h.mark_slot}
+        if "ar_attn" not in idx:
+            return out
+        print(f"PC B={h.b.batch}: stage  per chip: BRISC last / NCRISC last end (us after ar_attn) @ core", flush=True)
+        rows = {n: [] for n in PERCHIP if n in idx}
+        for chip, m in sorted(h.prog.marks().items()):
+
+            def last(n, o):
+                k = h.mark_slot[idx[n]]
+                e = [(int(v[o + k]), xy) for xy, v in m.items() if int(v[o + k]) > 0]
+                return max(e) if e else None
+
+            ra = [x for x in (last("ar_attn", 0), last("ar_attn", 32)) if x]
+            ref = max(ra)[0]
+            for n in rows:
+                br, nc = last(n, 0), last(n, 32)
+                f = [f"{(x[0] - ref) / L.AICLK:6.1f}" if x else "     -" for x in (br, nc)]
+                at = max(x for x in (br, nc) if x)[1] if (br or nc) else "-"
+                rows[n].append(f"c{chip} {f[0]} /{f[1]} @{at}")
+        for n, r in rows.items():
+            print(f"PC {n:14s} " + " | ".join(r), flush=True)
+        return out
+
+    L.stage_times = st
 
 
 def main():
