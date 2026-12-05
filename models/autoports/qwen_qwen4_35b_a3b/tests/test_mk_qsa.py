@@ -252,7 +252,7 @@ def run_case(ttnn, mesh, st_cls, args, B, ctx, tie=False):
 
     caches = make_users(B, ctx, w, gen, tie, args.same)
     bt, _ = block_table(B, max_blocks, num_blocks, max_pos, gen)
-    kv, kc, tail = paged_caches(caches + [None] * (32 - B), bt, num_blocks)
+    kv, kc, tail = paged_caches(caches + [None] * (32 - B), bt, num_blocks, stale=args.stale, seed=ctx)
     st = st_cls(mesh, num_blocks=num_blocks, max_blocks=max_blocks, max_pos=max_pos + 8, grid=(8, 8), B=32)
     nd = st.ndev
     # the selection dump (QSA_DEBUG_SEL) exists only in the standalone program
@@ -294,7 +294,8 @@ def run_case(ttnn, mesh, st_cls, args, B, ctx, tie=False):
                     [kvd[bt[u, tok // BLOCK].long() * 32 + (tok % BLOCK) // 4, tok % 4] for u in range(B)]
                 )
                 dkv = (rows - rows[:1]).abs().amax(dim=1)
-                dtl = (tld[:B] - tld[:1]).abs().flatten(1).amax(dim=1)
+                nt = tok % 4 + 1  # the slots written so far in the open group (others: don't care, --stale)
+                dtl = (tld[:B, :nt] - tld[:1, :nt]).abs().flatten(1).amax(dim=1)
                 if dkv.max().item() != 0.0 or dtl.max().item() != 0.0:
                     ok = False
                     print(f"   CACHE ROWS DIFFER chip {d} step {s} pos {tok}: kv users "
@@ -478,6 +479,9 @@ def main():
         action="store_true",
         help="--layer-cfg --lcfg-rect-idle: build_qsa_layer's core list (free less 8, idle up to max(B, 23))",
     )
+    ap.add_argument("--stale", type=float, default=0.0,
+                    help="unwritten cache entries (kv rows >= n, kc groups >= cg, tail rows >= n %% 4) random of this "
+                         "scale instead of zeros: a reused slot must give the same output")  # fmt: skip
     ap.add_argument("--lcfg-n", type=int, default=23, help="--lcfg-layer: QMK_QSA_MIN_CORES (cores up to max(B, N))")
     ap.add_argument("--x-split", type=int, default=1, help="--layer-cfg: x over the first N QSA cores (XL1 ncores)")
     ap.add_argument(

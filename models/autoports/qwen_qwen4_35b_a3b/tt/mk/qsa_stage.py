@@ -104,17 +104,19 @@ CB_GROUPS = [
     *(
         [[("WQK", FP32, 4096, 8), ("XG", FP32, 4096, 8), ("O", FP32, 4096, 8)]]  # XQK / XV: in KVRM's region
         if DIET2 >= 2
-        else [  # DIET2: XV / XG reuse the XQK / WQK regions (read after the TRISC popped those)
-            [("XQK", FP32, 4096, 8), ("XV", FP32, 4096, 8), ("S", FP32, 4096, CHMAX)],
-            [("WQK", FP32, 4096, 8), ("XG", FP32, 4096, 8), ("O", FP32, 4096, 8)],
-        ]
-        if DIET2
-        else [
-            [("XQK", FP32, 4096, 8), ("S", FP32, 4096, CHMAX)],
-            [("XG", FP32, 4096, 8), ("P", FP32, 4096, CHMAX)],
-            [("XV", FP32, 4096, 8), ("E", FP32, 4096, CHMAX)],
-            [("WQK", FP32, 4096, 8), ("O", FP32, 4096, 8)],
-        ]
+        else (
+            [  # DIET2: XV / XG reuse the XQK / WQK regions (read after the TRISC popped those)
+                [("XQK", FP32, 4096, 8), ("XV", FP32, 4096, 8), ("S", FP32, 4096, CHMAX)],
+                [("WQK", FP32, 4096, 8), ("XG", FP32, 4096, 8), ("O", FP32, 4096, 8)],
+            ]
+            if DIET2
+            else [
+                [("XQK", FP32, 4096, 8), ("S", FP32, 4096, CHMAX)],
+                [("XG", FP32, 4096, 8), ("P", FP32, 4096, CHMAX)],
+                [("XV", FP32, 4096, 8), ("E", FP32, 4096, CHMAX)],
+                [("WQK", FP32, 4096, 8), ("O", FP32, 4096, 8)],
+            ]
+        )
     ),
     [("QIS", FP32, 4096, 4), ("LST", FP32, 4096, MAXSTACK)],
     # score-phase CBs share regions with the owner's combine stacks (init_stacks after the score at sparse steps)
@@ -300,8 +302,8 @@ class QsaStage:
         """Device tensors; each argument is a list of per-chip torch tensors (or None: zeros on device)."""
         n = self.ndev
         t = {}
-        put = (
-            lambda v, shape, dt, lay: self._put(v, dt, lay) if v is not None else self._zeros(shape, dt, lay)
+        put = lambda v, shape, dt, lay: (
+            self._put(v, dt, lay) if v is not None else self._zeros(shape, dt, lay)
         )  # noqa: E731
         t["kv"] = put(kv, (self.num_blocks * PAGES_PER_BLOCK, 2048), BF16, ttnn.ROW_MAJOR_LAYOUT)
         t["kc"] = put(kc, (self.num_blocks * PAGES_PER_BLOCK, 128), BF16, ttnn.TILE_LAYOUT)
@@ -373,7 +375,7 @@ class QsaStage:
             defines.append(("QSA_DEBUG_SEL", "1"))
         xys = [(lambda v: (int(v.x), int(v.y)))(self.mesh.worker_core_from_logical_core(c)) for c in self.cores]
         xy = pack_xy(xys)
-        addr = lambda k: int(t[k].buffer_address())  # noqa: E731
+        addr = lambda k: int(t[k].buffer_address())
         base = [self.NC, self.B, addr("x"), addr("kv"), addr("kc"), addr("tail"), addr("bt"), addr("pos"),
                 addr("rope"), addr("cst"), addr("out"), self.max_blocks * 4, loops,
                 addr("sel") if "sel" in t else 0, 0, 32, 0, 0, 0, 32, 0,
@@ -427,12 +429,20 @@ class QsaStage:
 
 
 # ---------------------------------------------------------------------------------------------------- host helpers
-def paged_caches(users: list, bt: torch.Tensor, num_blocks: int):
+def paged_caches(users: list, bt: torch.Tensor, num_blocks: int, stale: float = 0.0, seed: int = 0):
     """Oracle UserCaches (qsa_ref.UserCache, one per batch slot; None = empty) + block table [32, max_blocks] ->
-    the device layouts (kv [num_blocks*32, 2048], kc [num_blocks*32, 128], tail [32, 512]) as torch tensors."""
-    kv = torch.zeros(num_blocks * PAGES_PER_BLOCK, 4, 512)
-    kc = torch.zeros(num_blocks * PAGES_PER_BLOCK, 128)
-    tail = torch.zeros(32, 4, 128)
+    the device layouts (kv [num_blocks*32, 2048], kc [num_blocks*32, 128], tail [32, 512]) as torch tensors.
+    stale > 0: every entry no user wrote (kv rows >= n, kc groups >= cg, tail rows >= n % 4, free blocks) holds
+    finite random values of scale `stale` instead of zeros (a slot reused after another request)."""
+    if stale:
+        g = torch.Generator().manual_seed(seed)
+        kv = (torch.randn(num_blocks * PAGES_PER_BLOCK, 4, 512, generator=g) * stale).bfloat16().float()
+        kc = (torch.randn(num_blocks * PAGES_PER_BLOCK, 128, generator=g) * stale).bfloat16().float()
+        tail = torch.randn(32, 4, 128, generator=g) * stale
+    else:
+        kv = torch.zeros(num_blocks * PAGES_PER_BLOCK, 4, 512)
+        kc = torch.zeros(num_blocks * PAGES_PER_BLOCK, 128)
+        tail = torch.zeros(32, 4, 128)
     for u, uc in enumerate(users):
         if uc is None:
             continue
@@ -443,7 +453,9 @@ def paged_caches(users: list, bt: torch.Tensor, num_blocks: int):
         cg = uc.kc.shape[0]
         g = torch.arange(cg)
         kc[bt[u, g // 32].long() * 32 + g % 32] = uc.kc
-        tail[u] = uc.tail
+        tail[u, : n % 4] = uc.tail[: n % 4]
+        if not stale:
+            tail[u] = uc.tail
     return kv.reshape(-1, 2048), kc, tail.reshape(32, 512)
 
 
@@ -569,8 +581,7 @@ def _make_qsa_mk():
 
         headers: tuple = ()
 
-        def __init__(self, name, weights, *, num_blocks, max_blocks, max_pos, cores=None, ncores=64, x=None,
-                     out=None, tensors=None, kc_pages=None):  # fmt: skip
+        def __init__(self, name, weights, *, num_blocks, max_blocks, max_pos, cores=None, ncores=64, x=None,out=None, tensors=None, kc_pages=None):  # fmt: skip
             self.name, self.w = name, weights
             self.kc_pages = kc_pages  # CB_KC ring (tiles, multiple of 4); None: 32 (it aliases OST)
             self.num_blocks, self.max_blocks, self.max_pos = num_blocks, max_blocks, max_pos
