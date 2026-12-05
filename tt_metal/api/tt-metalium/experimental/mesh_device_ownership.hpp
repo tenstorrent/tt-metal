@@ -20,12 +20,11 @@ namespace experimental {
 /// @return The MPI rank that drives the device at `coord`. Coordinates are local to `mesh_device`, so a submesh is
 /// addressed from its own origin. Every rank can ask about every coordinate, including devices other ranks drive and
 /// meshes this rank drives no device of: the answer comes from this process's control plane, with no communication.
-/// Throws if `coord` is not within the mesh shape.
+/// Throws if `coord` has the wrong number of dimensions or lies outside the mesh shape.
 ///
-/// Ranks are numbered as in the current world (DistributedContext::get_current_world()); in a single-process job the
-/// answer is this process's rank. Split jobs (TT_RUN_SUBCONTEXT_ID) are not translated: the answer comes from the
-/// control plane's global bindings, which can number ranks differently there (see the TODO in
-/// MeshDeviceImpl::coowner_context).
+/// In a job that is not split into sub-contexts, the rank can be used as is in the current communicator
+/// (DistributedContext::get_current_world()); in a split job (TT_RUN_SUBCONTEXT_ID) it is not translated to that
+/// communicator's ranks (see the TODO in MeshDeviceImpl::coowner_context).
 distributed::multihost::Rank get_owner_rank(
     const distributed::MeshDevice& mesh_device, const distributed::MeshCoordinate& coord);
 
