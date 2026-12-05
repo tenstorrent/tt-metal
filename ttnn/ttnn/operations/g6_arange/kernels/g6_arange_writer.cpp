@@ -1,16 +1,32 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-// g6_arange — the op's only kernel (BRISC / NoC1). No reader, no compute kernel
+// g6_arange — the op's only kernel source, run on BOTH data-movement RISCs of each used core:
+// BRISC (NoC1) on the first contiguous half of the core's unit range, NCRISC (NoC0) on the second
+// half (CT arg staging_slot_base keeps their staging slots apart). No compute kernel
 // (op_design.md: R-ENGINE rejected — no per-element iota primitive in the compute API;
 // kernel_lib fill_l1_range writes one constant, not a ramp). Values are made by plain
 // 32-bit stores into cb_value_staging (raw L1 scratch, same-thread producer/consumer, no
 // CB handshake) and stored with async NoC writes; one barrier at the end.
 //
-// Schedule per core:
-//   for block: make_values_block (int64 ramp -> dtype bits into slot block % depth)
-//              store_block       (TILE: two 64-B face-row writes per unit; RM: one run per block)
+// Schedule per RISC:
+//   for block: make_values (float32: incremental exact-run encode, else int64 RNE per element;
+//                           uint32: wrapping 32-bit ramp) into slot block % depth
+//              store_issue (TILE: two 64-B face-row writes per unit on two cmd bufs; RM: one run per block)
 //   drain_writes (noc_async_write_barrier)
+//
+// HELPER BYPASS (Perf 1, measured — do not "fix" back to noc_async_write): the TILE store programs
+// the NoC command buffers directly so the two face-row writes of a unit go out on two command
+// buffers (write_cmd_buf + write_reg_cmd_buf) instead of serializing on write_cmd_buf, which is all
+// noc_async_write / noc_async_write_one_packet_with_state can drive. Whole op, f32 TILE
+// (0, 1<<20, 1): 37977 ns -> 33716 ns; u32 TILE same shape: 37279 -> 33767 ns; see changelog Perf 1
+// (perf_experiments/tile_store_issue). write_reg_cmd_buf is fully reprogrammed by every inline
+// write and by noc_init, so leaving it in write state is safe; the nonposted write counters are
+// bumped once per block, so noc_async_writes_flushed / noc_async_write_barrier stay valid.
+// Dedicated-NoC mode only (static_assert below).
+//
+// Zones (DeviceZoneScopedN, compiled out unless the device profiler is on — keep them):
+//   slot_flush_wait, make_values, store_issue, drain_writes.
 
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
@@ -110,6 +126,15 @@ FORCE_INLINE void fill_linear(uint32_t* w, uint32_t n, uint32_t x, uint32_t d) {
     }
 }
 
+// Raw cmd-buf issue of one 64-B TILE row write (see the TILE store below for the justification).
+FORCE_INLINE void tile_row_issue(uint32_t buf, uint32_t src, uint32_t coord, uint32_t dst_lo) {
+    while (!noc_cmd_buf_ready(noc_index, buf));
+    NOC_CMD_BUF_WRITE_REG(noc_index, buf, NOC_RET_ADDR_COORDINATE, coord);
+    NOC_CMD_BUF_WRITE_REG(noc_index, buf, NOC_TARG_ADDR_LO, src);
+    NOC_CMD_BUF_WRITE_REG(noc_index, buf, NOC_RET_ADDR_LO, dst_lo);
+    NOC_CMD_BUF_WRITE_REG(noc_index, buf, NOC_CMD_CTRL, NOC_CTRL_SEND_REQ);
+}
+
 }  // namespace
 
 void kernel_main() {
@@ -154,6 +179,24 @@ void kernel_main() {
     const uint32_t tz_step = (uint32_t)__builtin_ctzll(astep);
     const uint64_t step_unit_last = (uint64_t)(unit_elems - 1) * step;
     const uint64_t step_unit = (uint64_t)unit_elems * step;
+
+    static_assert(noc_mode == DM_DEDICATED_NOC, "raw TILE store assumes dedicated-NoC counters");
+    constexpr uint32_t wbuf_a = write_cmd_buf;      // face-0 row
+    constexpr uint32_t wbuf_b = write_reg_cmd_buf;  // face-1 row
+    if constexpr (store_mapping == STORE_TILE) {
+        if (units_this_core > 0) {
+            // CTRL (acked unicast write), RET_ADDR_MID = 0, LEN = 64 B on buf A; mirror onto buf B.
+            noc_async_write_one_packet_set_state(out.get_noc_addr(first_unit, 0), half_unit_bytes);
+            const uint32_t ctrl = NOC_CMD_BUF_READ_REG(noc_index, wbuf_a, NOC_CTRL);
+            const uint32_t self_coord = NOC_CMD_BUF_READ_REG(noc_index, wbuf_a, NOC_TARG_ADDR_COORDINATE);
+            while (!noc_cmd_buf_ready(noc_index, wbuf_b));
+            NOC_CMD_BUF_WRITE_REG(noc_index, wbuf_b, NOC_CTRL, ctrl);
+            NOC_CMD_BUF_WRITE_REG(noc_index, wbuf_b, NOC_TARG_ADDR_MID, 0);
+            NOC_CMD_BUF_WRITE_REG(noc_index, wbuf_b, NOC_TARG_ADDR_COORDINATE, self_coord);
+            NOC_CMD_BUF_WRITE_REG(noc_index, wbuf_b, NOC_RET_ADDR_MID, 0);
+            NOC_CMD_BUF_WRITE_REG(noc_index, wbuf_b, NOC_AT_LEN_BE, half_unit_bytes);
+        }
+    }
 
     uint32_t unit0 = first_unit;
     for (uint32_t block = 0; block < num_blocks; ++block) {
@@ -209,10 +252,14 @@ void kernel_main() {
             if constexpr (store_mapping == STORE_TILE) {
                 for (uint32_t j = 0; j < this_units; ++j) {
                     const uint32_t src = slot_addr + j * unit_bytes;
-                    const uint32_t page = unit0 + j;
-                    noc_async_write(src, out.get_noc_addr(page, 0), half_unit_bytes);
-                    noc_async_write(src + half_unit_bytes, out.get_noc_addr(page, face_bytes), half_unit_bytes);
+                    const uint64_t dst = out.get_noc_addr(unit0 + j, 0);
+                    const uint32_t coord = (uint32_t)(dst >> NOC_ADDR_COORD_SHIFT) & NOC_COORDINATE_MASK;
+                    const uint32_t lo = (uint32_t)dst;
+                    tile_row_issue(wbuf_a, src, coord, lo);
+                    tile_row_issue(wbuf_b, src + half_unit_bytes, coord, lo + face_bytes);
                 }
+                noc_nonposted_writes_num_issued[noc_index] += 2 * this_units;
+                noc_nonposted_writes_acked[noc_index] += 2 * this_units;
             } else {
                 const uint32_t elems_left = num_elems - unit0 * unit_elems;
                 const uint32_t run_elems = block_elems < elems_left ? block_elems : elems_left;
