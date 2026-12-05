@@ -1848,3 +1848,29 @@ is not slowed (1M: 3.71 ms off, 3.72 on), so the DRAM pass is a worse case than 
 - The build (unpack_fp8_rows at index_keys._decode): KEYS_EARLY batches the decodes a source; a source with one
   segment's decode flushed it as the single-target op inside the region, a program the warm-up never built. Fix:
   index_keys.batched(multi=True) in that path keeps unpack_fp8_rows_targets (its key has no target count).
+
+## The ring indexer score's head sum as an FPU matmul is slower than its eltwise MAC
+
+Probe: tests/perf/test_is1_score_probe.py on the held 8x4 model (model dtypes q bfloat4_b, keys bfloat8_b, HiFi2 +
+fp32 DEST, 1048576-token slot capacity, random data), ms a call (4 calls between syncs, median of 3):
+
+| form / history | sfpu k32 (default before) | fpu k32 | sfpu k64 / k128 | fpu k64 / k128 / k256 |
+|---|---|---|---|---|
+| single 131072 | 1.115-1.153 | 1.240-1.279 | 1.103 / 1.040 | 1.204-1.239 / 1.175-1.199 / 1.148 |
+| ranges 131072 | 1.486-1.526 | 1.551-1.582 | 1.263 / 1.257 | 1.277-1.288 / 1.273-1.304 / 1.262 |
+| owned 131072 | 1.210-1.211 | 1.264-1.306 | 1.101 / 1.081 | 1.130-1.185 / 1.143-1.168 / 1.112 |
+| single 1024000 | 8.805-8.807 | 10.80-10.83 | 10.62 / 10.66 | 10.84-11.20 / 10.92-10.94 / 10.81 |
+| ranges 1024000 | 10.24-10.56 | 11.67-11.72 | 11.31 / 11.39 | 11.46-11.89 / 11.50-11.55 / 11.35 |
+| owned 1024000 | 8.814-8.843 | 10.51-10.54 | 10.25 / 10.65 | 10.39-10.87 / 10.65-10.85 / 10.72 |
+
+Accuracy (single, chip 0 rows 0-31 and chip 31 rows 224-255, vs the CPU score of the device's rounded inputs, fp32
+dots, fp64 head sum): rel L2 sfpu 4.69-4.81e-3, fpu 4.47-4.65e-3; one bf16 rounding of the reference 1.66e-3;
+top-512 overlap sfpu 0.9910-0.9940, fpu 0.9891-0.9934, the bf16-rounded reference 0.9903-0.9945. |fpu - sfpu| rel
+2.7-2.8e-3. Same values at k32 and k128 in both modes (the blocked eltwise MUL honours the fidelity: K-13 out of
+date). fpu deterministic (written columns).
+
+Why: per 32 x 32 score tile the default runs 128 QK tile matmuls, packs 32 fp32 relu(q.k) tiles and MACs them
+with 32 FPU eltwise bcast-col multiplies into DEST. The FPU form packs bf16 relu(q.k) (the reference's tile
+width) but needs 32 full tile matmuls with diagonal gate tiles (srcB) for the sum: ~1.4 us a score tile more
+(about 2k cycles), and the halved pack/unpack bytes save almost nothing. No dense matmul form exists: the gate
+depends on (token, head) and relu(q.k) on (head, token, key), so the token is a batch index of both operands.

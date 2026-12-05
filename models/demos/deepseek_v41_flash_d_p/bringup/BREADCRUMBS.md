@@ -1225,3 +1225,63 @@
   fusion; mesh_partition; prologue Python; compressor fusion; sparse_sdpa row reuse).
 - Per-chunk values (rule 20): no model code changed; the probes only stamp and time.
 - Re-run: see the report's "Re-run" block.
+
+## IS.1 (perf, WD.1 pick 2): the ring indexer score's head reduction on the FPU (INDEXER_HEAD_REDUCE)
+
+- Expected saving (written before the change): the score's work unit on 8x4 is one 32 x 32 tile (Q_CHUNK 32 by
+  DS41-117, K_CHUNK 32): per output tile 128 tile matmuls (32 heads x 4 dim tiles) + 32 relu(q.k) tiles packed to L1 as
+  FP32 (4 KB each, fp32 DEST) + 32 fp32 unpacks + 32 bcast-col ELWMULs (FPU eltwise, not SFPU) + an eltwise<->matmul
+  reconfig. ~19.5k cycles a tile measured (1.09 ms / ~75 tiles a core) vs ~4.1k of HiFi2 matmul: the fp32 pack /
+  unpack of the 32 intermediate tiles is the largest item. Change: relu(q.k) packed as bf16 (the official model.py
+  holds the index-score tile in bf16: reference/ds41_ref.py:1002, so this is the reference's own width, rule 7) and
+  the 32-head weighted sum as a second matmul, sum_h diag(w_h) @ relu(q_h k^T) (K = 32 heads, the reader writes the
+  diagonal gate tiles once per q group): no eltwise mode, half the intermediate bytes. Expect -25..-40 % of the
+  score: device -1.0..-1.6 ms a chunk at 131k, -6..-9 ms at 1M (3 calls); host 0 (same launches, same args).
+- Bytes: NOT identical (bf16 intermediate, another accumulation order): scores move within bf16 noise; the top-k
+  overlap and the gate's accuracy limits decide. Deterministic (fixed order).
+- Built: fork option `head_reduce_fpu` (ttnn.bringup.ds41.ring_indexer_score; define INDEXER_SCORE_FPU_HEAD_REDUCE):
+  cb_qk bf16; the reader's gate expansion writes diag(w[:, h]) tiles; the compute's gate phase is matmul_block(cb_w,
+  cb_qk, transpose 0, ct = cols, kt = heads), heads accumulated in DEST, both the per-column (KC 1) and head-major
+  (KC > 1) paths; set_matmul_mode reconfigures unconditionally in this mode (cb_qk shares bf16 with the mask: a
+  guarded reconfig could skip a real change after the untilize). Hashed. Setting INDEXER_HEAD_REDUCE (fpu default,
+  sfpu = before), call-time (hooks batch_call_settings / batch_call_apply), read per call by tt/indexer.head_reduce_fpu
+  at the three call sites (TtIndexer.scores, packed_glued lanes ring, packed_glued ranges / keys_gathered score).
+- Core map: unchanged. Both matmuls run on the score cores (inside max_grid, 11 x 10 = 110 on the Galaxy); the
+  all-gather workers stay in column 11 (ccl_beyond_grid); the reader / writer roles are the same cores' data movers.
+- Needs the full model? No: the op-level probe (tests/perf/test_is1_score_probe.py) runs on the held model's
+  indexer objects with random data at the model's shapes (seconds a run; the load once in the resident runner).
+- Measured (probe, ms a call; DS41-508 has the table): sfpu k32 -> fpu k32: single 131k 1.12-1.15 -> 1.24-1.28,
+  ranges 1.49-1.53 -> 1.55-1.58, owned 1.21 -> 1.26-1.31; 1M single 8.81 -> 10.80-10.83, ranges 10.24-10.56 ->
+  11.67-11.72, owned 8.81-8.84 -> 10.51-10.54. The expected saving (-1.0..-1.6 ms a chunk at 131k, -6..-9 at 1M) did
+  not come: +0.3..+0.5 ms a chunk at 131k, +3.4..+6 ms at 1M (3 calls). Why: the old gate multiply was already on the
+  FPU (bcast-col eltwise MAC, not SFPU); the head sum has no dense matmul form (the token is a batch index of both
+  operands), so the matmul runs 32 tile matmuls a score tile with 31/32 zero MACs; the bf16 pack saves little.
+- Accuracy (probe, vs the CPU score of the device's rounded inputs): rel 4.5-4.7e-3 (sfpu 4.7-4.8e-3; one bf16
+  rounding 1.7e-3); top-512 overlap 0.989-0.993 (sfpu 0.991-0.994, the bf16-rounded reference 0.990-0.994).
+  Deterministic. The fork check (tests/unit/test_head_reduce_fpu.py, run on the 8x4 through the probe's
+  test_is1_fork_check): 192 cases within 4 x one bf16 rounding (worst 3.08 x).
+- Side finding: K-13's "k_chunk > 32 ignores fidelity in the gate multiply" is out of date (the blackhole
+  _llk_math_bcast_cols_reuse_custom_ walks the fidelity phases; the probe's k128 scores equal k32's). k_chunk 64-128
+  saves 0.1-0.25 ms a call in the packed forms at 131k but costs +1.4..+1.8 ms at 1M (both modes): not taken here.
+- Bytes: not identical (stated up front): bf16 relu(q.k) and the matmul accumulation; |fpu - sfpu| rel 2.7e-3.
+- Per-chunk values (rule 20): none new. head_reduce_fpu is a hashed op attribute fixed by a setting (not a chunk
+  value); starts, kv_lens and ranges stay runtime args as before.
+- Switch kept: INDEXER_HEAD_REDUCE=sfpu is the path before, both programs in one load (call-time).
+- Re-run: probe `IS1_KCHUNKS=32,64,128 IS1_CHECK_K=128 <walls env> scripts/run_safe_pytest.sh --run-all
+  --no-precompile models/demos/deepseek_v41_flash_d_p/tests/perf/test_is1_score_probe.py` through the resident runner;
+  `orchestrator measure --task IS.1`; `gate IS.1 --check`.
+- Lanes form (lane_rows, the PACKED_GLUED_DYNAMIC=off glued path): fpu vs sfpu rel 2.7e-3, deterministic; 131k
+  1.42 -> 1.40, 1M 10.53 -> 11.51 ms a call.
+- Gate (`gate IS.1 --check`, after the code edits): every metric ok (determinism 0, chunk8192 reference err / top5,
+  no_rebuild 0 builds, walls 1x8k / 4x2k / 4x1792s / 8x1k, skip positions; fast tier and deep sweep rc 0), FAIL only on
+  the F339 isolation reach: (1) tt/packed_glued.py GluedCall._index line 951 (the lanes-ring call of the
+  PACKED_GLUED_DYNAMIC=off path; the isolation units run DYNAMIC=on) is not reached; (2) the fork-folder test file I
+  had added (moved into tests/perf/test_is1_score_probe.py::test_is1_fork_check: test code, outside the reach roots).
+  (1) is not hidden: the switch must switch every call site; an isolation test forcing the lanes ring (e.g.
+  packed_glued.RANGES[0] = False, as FIX.50's *_engine tests force their path) belongs in a frozen isolation file or
+  the owner waives the item (spec tests.isolation_waivers). Neither is this step's to edit.
+- Attempt 2 (overseer OV-126): stopped at op level, as the overseer asked. The FPU head sum is slower at every shape
+  (131k +0.03..+0.16 ms a call; 1M +1.0..+2.0; lanes -0.02 / +0.98). No device run, no gate, no A/B in this attempt.
+  Report: ledgers/galaxy_8x4-full/results/IS.1_report.md (numbers, why it is slower, what bounds the op). Fixed the
+  DS41-508 entry (Found:, detail heading). The code stays behind INDEXER_HEAD_REDUCE (fpu default, sfpu = before)
+  for the owner's decision.

@@ -1,0 +1,58 @@
+{
+ "used": [
+  {
+   "id": "DS41-117",
+   "how": "the score's work unit on 8x4 is Q_CHUNK 32: the per-tile cost analysis in IS.1_report.md uses it",
+   "traced": false,
+   "cited": false
+  },
+  {
+   "id": "DS41-505",
+   "how": "judged at op level by back-to-back walls between syncs; the report names no rt device ms as a saving",
+   "traced": false,
+   "cited": false
+  }
+ ],
+ "contradicted": [
+  {
+   "id": "K-13",
+   "evidence": "'k_chunk > 32 ignores fidelity in the gate multiply' is out of date: tt_metal/tt-llk/tt_llk_blackhole/llk_lib/experimental/llk_math_eltwise_binary_custom.h (_llk_math_bcast_cols_reuse_custom_ walks the fidelity phases); IS.1 probe tests/perf/test_is1_score_probe.py: k128 scores equal k32's in both modes",
+   "cited": true
+  }
+ ],
+ "missing": [
+  "the ring indexer score's gate multiply is an FPU bcast-col eltwise MAC, not SFPU work (the WD.1 pick's premise said SFPU)"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "n/a",
+   "evidence": "no padding or inflation added; the diag(w_h) gate tiles are the matmul form itself (and why it does not pay)"
+  },
+  {
+   "id": "OV-126",
+   "answer": "done",
+   "evidence": "no device runs in attempt 2; report ledgers/galaxy_8x4-full/results/IS.1_report.md has the numbers, why the FPU path is slower and what bounds the op; DS41-508 fixed"
+  }
+ ],
+ "cited_only": [
+  "DS41-508"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "IS.1",
+  "role": "perf",
+  "attempt": 2,
+  "agent": "bringup-engineer",
+  "t": "2026-12-05T08:54:33",
+  "head": "c4193aa79b2",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues_detail.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/IS.1_report.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/IS.1.perf.2.json"
+  ]
+ }
+}

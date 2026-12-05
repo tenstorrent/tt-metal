@@ -1,0 +1,53 @@
+{
+ "task": "IS.1",
+ "attempt": 2,
+ "key": "ebfec895f3a69937",
+ "verdict": "no_gain",
+ "evidence": "INDEXER_HEAD_REDUCE=fpu slower than sfpu at every shape: +0.03..+0.16 ms a call at 131072 (+0.3..+0.5 ms a chunk), +1.0..+2.0 ms a call at 1024000 (+3.4..+6 ms a chunk); lanes 131072 -0.02 (noise). The old path's gate multiply is already an FPU eltwise MAC; the head sum has no dense matmul form. Op probe only (OV-126); report results/IS.1_report.md",
+ "op": [
+  {
+   "case": "single 131072",
+   "off_ms": 1.134,
+   "on_ms": 1.26
+  },
+  {
+   "case": "ranges 131072",
+   "off_ms": 1.506,
+   "on_ms": 1.567
+  },
+  {
+   "case": "owned 131072",
+   "off_ms": 1.211,
+   "on_ms": 1.285
+  },
+  {
+   "case": "lanes 131072",
+   "off_ms": 1.42,
+   "on_ms": 1.4
+  },
+  {
+   "case": "single 1024000",
+   "off_ms": 8.806,
+   "on_ms": 10.815
+  },
+  {
+   "case": "ranges 1024000",
+   "off_ms": 10.4,
+   "on_ms": 11.695
+  },
+  {
+   "case": "owned 1024000",
+   "off_ms": 8.829,
+   "on_ms": 10.525
+  },
+  {
+   "case": "lanes 1024000",
+   "off_ms": 10.53,
+   "on_ms": 11.51
+  }
+ ],
+ "model": [],
+ "tests": [],
+ "written": "2026-12-05T09:13:52",
+ "report": "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/IS.1_report.md"
+}

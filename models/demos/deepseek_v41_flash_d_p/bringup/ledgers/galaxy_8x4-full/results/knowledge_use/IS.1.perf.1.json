@@ -1,0 +1,46 @@
+{
+ "used": [],
+ "contradicted": [
+  {
+   "id": "K-13",
+   "evidence": "'k_chunk > 32 ignores fidelity in the gate multiply' is out of date: tt_metal/tt-llk/tt_llk_blackhole/llk_lib/experimental/llk_math_eltwise_binary_custom.h:91-152 (_llk_math_bcast_cols_reuse_custom_ walks num_phases = the fidelity's phases), indexer_mul_custom.h 'Honours MATH_FIDELITY'; IS.1 probe (tests/perf/test_is1_score_probe.py) compares the k_chunk > 32 eltwise path's scores with the CPU reference",
+   "cited": false
+  }
+ ],
+ "missing": [],
+ "overseer": [],
+ "cited_only": [],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "IS.1",
+  "role": "perf",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-05T08:52:32",
+  "head": "c4193aa79b2",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/hooks.py",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues_detail.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/IS.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/IS.1.perf.1.json",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_is1_score_probe.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/indexer.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/packed_glued.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/settings.py",
+   "ttnn/ttnn/bringup/INDEX.md",
+   "ttnn/ttnn/bringup/ds41/indexer_score/CHANGELOG.md",
+   "ttnn/ttnn/bringup/ds41/indexer_score/README.md",
+   "ttnn/ttnn/bringup/ds41/indexer_score/device/indexer_score_device_operation.cpp",
+   "ttnn/ttnn/bringup/ds41/indexer_score/device/indexer_score_device_operation.hpp",
+   "ttnn/ttnn/bringup/ds41/indexer_score/device/indexer_score_device_operation_types.hpp",
+   "ttnn/ttnn/bringup/ds41/indexer_score/device/kernels/compute_indexer_score.cpp",
+   "ttnn/ttnn/bringup/ds41/indexer_score/device/kernels/reader_indexer_score.cpp",
+   "ttnn/ttnn/bringup/ds41/indexer_score/device/ring_indexer_score_dsa_program_factory.cpp",
+   "ttnn/ttnn/bringup/ds41/indexer_score/indexer_score_nanobind.cpp",
+   "ttnn/ttnn/bringup/ds41/indexer_score/tests/unit/test_head_reduce_fpu.py"
+  ]
+ }
+}
