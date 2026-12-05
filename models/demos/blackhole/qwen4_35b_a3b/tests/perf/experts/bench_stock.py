@@ -18,7 +18,7 @@ import ttnn
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import experts_stock as es
 
 ap = argparse.ArgumentParser()
-ap.add_argument("--mode", required=True, choices=["pcc", "perf", "sweep"])
+ap.add_argument("--mode", required=True, choices=["pcc", "perf", "sweep", "parts", "tilize"])
 ap.add_argument("--geo", default="ep4", choices=["ep4", "ep2tp2"])
 ap.add_argument("--wdtype", default="bfp4", choices=["bfp4", "bfp8"])
 ap.add_argument("--fidelity", default="LoFi")
@@ -103,6 +103,87 @@ try:
             rec(ev="pcc_eager", **r)
         for r in es.run_trace_pcc(se, cases[:3] + cases[-2:]):
             rec(ev="pcc_trace", **r)
+    elif a.mode == "parts":
+        # the block's pieces timed one by one (natural routing): where the non-expert time of the block goes
+        g = torch.Generator().manual_seed(3)
+        idx, sc = es.route_random(g, geo)
+        se.set_inputs(torch.randn(geo.tokens, geo.hidden).to(torch.bfloat16), idx, sc)
+        ttnn.deallocate(se.block())
+        stack = ttnn.to_layout(
+            ttnn.unsqueeze(se.out, dim=1), ttnn.TILE_LAYOUT, memory_config=ttnn.L1_MEMORY_CONFIG, pad_value=0.0
+        )
+        stack_dram = ttnn.to_layout(
+            ttnn.unsqueeze(se.out, dim=1), ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG, pad_value=0.0
+        )
+        ckc = ttnn.init_device_compute_kernel_config(
+            mesh.arch(),
+            math_fidelity=ttnn.MathFidelity.HiFi4,
+            math_approx_mode=False,
+            fp32_dest_acc_en=True,
+            packer_l1_acc=False,
+        )
+        reduce = lambda st: ttnn.experimental.deepseek_moe_fast_reduce_nc_fused(
+            st,
+            se.idx,
+            se.mapping,
+            reduce_dim=0,
+            split_size=geo.hidden,
+            cluster_axis=0,
+            output_memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            scores_tensor=se.scores,
+            num_shared_experts=0,
+            shared_expert_scale=1.0,
+            compute_kernel_config=ckc,
+        )[0]
+        t3 = (1, geo.tokens, geo.top_k)
+        parts = {
+            "fill": lambda: ttnn.fill(se.out, 0.0, output_tensor=se.out),
+            "idx_to_l1": lambda: ttnn.to_memory_config(ttnn.reshape(se.idx, t3), se.routing_l1),
+            "scores_to_l1": lambda: ttnn.to_memory_config(ttnn.reshape(se.scores, t3), se.routing_l1),
+            "to_layout_l1": lambda: ttnn.to_layout(
+                ttnn.unsqueeze(se.out, dim=1), ttnn.TILE_LAYOUT, memory_config=ttnn.L1_MEMORY_CONFIG, pad_value=0.0
+            ),
+            "to_layout_dram": lambda: ttnn.to_layout(
+                ttnn.unsqueeze(se.out, dim=1), ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG, pad_value=0.0
+            ),
+            "fast_reduce_l1_in": lambda: reduce(stack),
+            "fast_reduce_dram_in": lambda: reduce(stack_dram),
+        }
+        for name, fn in parts.items():
+            first_ms, med, mn, mx = es.time_trace(mesh, fn, reps=a.reps, windows=a.windows)
+            rec(ev="part", part=name, median_us=round(med, 2), min_us=round(mn, 2), max_us=round(mx, 2))
+    elif a.mode == "tilize":
+        # RM [k, T, H] combine buffer -> TILE [k,1,T,H] variants (the 94 us of the P0 block)
+        rows = geo.top_k * geo.tokens
+        L1, DR = ttnn.L1_MEMORY_CONFIG, ttnn.DRAM_MEMORY_CONFIG
+        flat = ttnn.reshape(se.out, (rows, geo.hidden))
+        shards = rows // 32
+        l1_sharded = ttnn.create_sharded_memory_config(
+            (32, geo.hidden),
+            core_grid=ttnn.CoreGrid(y=1, x=shards),
+            strategy=ttnn.ShardStrategy.HEIGHT,
+            use_height_and_width_as_shard_shape=True,
+        )
+        variants = {
+            "to_layout_4d_l1": lambda: ttnn.to_layout(
+                ttnn.unsqueeze(se.out, dim=1), ttnn.TILE_LAYOUT, memory_config=L1, pad_value=0.0
+            ),
+            "to_layout_2d_l1": lambda: ttnn.to_layout(flat, ttnn.TILE_LAYOUT, memory_config=L1, pad_value=0.0),
+            "tilize_2d_l1": lambda: ttnn.tilize(flat, memory_config=L1, use_multicore=True),
+            "tilize_2d_dram": lambda: ttnn.tilize(flat, memory_config=DR, use_multicore=True),
+            "tilize_3d_l1": lambda: ttnn.tilize(se.out, memory_config=L1, use_multicore=True),
+            "sharded_in_then_tilize_l1": lambda: ttnn.tilize(
+                ttnn.to_memory_config(flat, l1_sharded), memory_config=l1_sharded, use_multicore=True
+            ),
+            "to_l1_sharded_only": lambda: ttnn.to_memory_config(flat, l1_sharded),
+        }
+        for name, fn in variants.items():
+            try:
+                first_ms, med, mn, mx = es.time_trace(mesh, fn, reps=a.reps, windows=a.windows)
+                rec(ev="part", part=name, median_us=round(med, 2), min_us=round(mn, 2), max_us=round(mx, 2))
+            except Exception as e:  # a variant the op refuses is a result, not a crash
+                rec(ev="part_error", part=name, error=str(e)[:300])
+                break
     elif a.mode == "perf":
         g = torch.Generator().manual_seed(3)
         for i in range(a.draws):

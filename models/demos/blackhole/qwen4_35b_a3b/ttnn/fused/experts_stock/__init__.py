@@ -353,7 +353,7 @@ def time_trace(mesh, fn, reps: int = 10, windows: int = 12, inner: int = 5, keep
     first = fn()
     ttnn.synchronize_device(mesh)
     first_ms = (time.perf_counter() - t0) * 1e3
-    ttnn.deallocate(first)
+    del first  # not deallocate(): op_only returns the persistent combine buffer
     tid = ttnn.begin_trace_capture(mesh, cq_id=0)
     outs = [fn() for _ in range(reps)]
     ttnn.end_trace_capture(mesh, tid, cq_id=0)
@@ -403,7 +403,8 @@ def run_pcc(se: StockExperts, cases, repeats: int = 2, with_reduce: bool = True)
             out = se.block(with_reduce)
             ttnn.synchronize_device(se.mesh)
             got = se.read(out)
-            ttnn.deallocate(out)
+            if with_reduce:
+                ttnn.deallocate(out)
             rows.append(
                 dict(
                     case=name,
