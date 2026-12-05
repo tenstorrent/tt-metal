@@ -110,6 +110,12 @@ uint64_t padded_work_per_core(
     return static_cast<uint64_t>(ring_size) * tt::div_up(M_tiles / ring_size, m_cores) * tt::div_up(N_tiles, n_cores);
 }
 
+bool rows_on_grid_x(uint32_t M_tiles, uint32_t N_tiles, uint32_t ring_size, uint32_t grid_x, uint32_t grid_y) {
+    const uint64_t work_on_y = padded_work_per_core(M_tiles, N_tiles, ring_size, grid_y, grid_x);
+    const uint64_t work_on_x = padded_work_per_core(M_tiles, N_tiles, ring_size, grid_x, grid_y);
+    return work_on_x != work_on_y ? work_on_x < work_on_y : M_tiles > N_tiles;
+}
+
 std::vector<std::vector<uint32_t>> assign_producers(uint32_t num_cores, uint32_t num_senders) {
     TT_FATAL(num_senders >= 1, "num_senders must be >= 1, got {}", num_senders);
     std::vector<std::vector<uint32_t>> producers(num_senders);

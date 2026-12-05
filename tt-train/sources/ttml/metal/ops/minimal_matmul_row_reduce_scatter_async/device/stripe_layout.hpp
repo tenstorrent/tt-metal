@@ -10,6 +10,9 @@
 #include "kernels/minimal_matmul_row_reduce_scatter_async_utils.hpp"
 
 namespace ttml::metal::ops::minimal_matmul_row_reduce_scatter_async {
+// Output tiles per fabric packet: as many as a landed increment rides behind (send_on_grid.cpp).
+inline constexpr uint32_t kTilesPerPacket = 2;
+
 // The product's rows (M) are split into one stripe per device, and every core owns the same piece of each stripe: a
 // run of the stripe's rows (its m piece, shared by the cores of an in0 chain) by a run of the columns (its n piece,
 // shared by the cores of an in1 chain). A core works through its piece in M blocks x N blocks, once per ring step.
@@ -51,6 +54,10 @@ StripeLayout make_stripe_layout(
 // n_cores.
 uint64_t padded_work_per_core(
     uint32_t M_tiles, uint32_t N_tiles, uint32_t ring_size, uint32_t m_cores, uint32_t n_cores);
+
+// Whether a stripe's rows are spread along the grid's x axis (else along y): whichever leaves less padded work per
+// core.
+bool rows_on_grid_x(uint32_t M_tiles, uint32_t N_tiles, uint32_t ring_size, uint32_t grid_x, uint32_t grid_y);
 
 // The cores (by index) that hand their running sums to each of a direction's senders: dealt round-robin, so the
 // senders' loads differ by at most one core.

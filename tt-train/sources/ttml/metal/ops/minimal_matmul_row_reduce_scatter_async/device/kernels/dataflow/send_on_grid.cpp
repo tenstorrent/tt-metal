@@ -210,8 +210,6 @@ struct BankedPages {
 // then sends the batch that landed last round while the next one is read. Packets go out through the router
 // connection's stateful command buffers, one NOC write per packet.
 void kernel_main() {
-    constexpr uint32_t slots_cb = tt::CBIndex::c_4;
-    constexpr uint32_t ready_cb = tt::CBIndex::c_6;  // the ready table: one mmrs::ProducerRecord per producer
     constexpr uint32_t tile_size = get_compile_time_arg_val(0);
     constexpr uint32_t tiles_per_packet = get_compile_time_arg_val(1);
     constexpr uint32_t slot_packets = get_compile_time_arg_val(2);
@@ -263,10 +261,12 @@ void kernel_main() {
     BankedPages<tile_size> neighbour_pages;
     local_pages.fill(local_address);
     neighbour_pages.fill(neighbour_address);
-    const uint32_t ready_base = CircularBuffer(ready_cb).get_write_ptr();
+    const uint32_t ready_base = CircularBuffer(mmrs::kReadyTableCb).get_write_ptr();
     using Slots = SendSlots<tile_size, tiles_per_packet, slot_header_bytes>;
     constexpr uint32_t kAlign = NOC_DRAM_READ_ALIGNMENT_BYTES;
-    const Slots slots{.base = (CircularBuffer(slots_cb).get_write_ptr() + kAlign - 1) & ~(kAlign - 1)};
+    // The factory lays the slots out in alignment units of its own: they have to be the DRAM read's.
+    static_assert(slot_header_bytes % kAlign == 0 && Slots::kSlotBytes % kAlign == 0);
+    const Slots slots{.base = (CircularBuffer(mmrs::kSendSlotsCb).get_write_ptr() + kAlign - 1) & ~(kAlign - 1)};
 
     // Every producer's record starts from zero and is then published through the producer's go semaphore: from then on
     // the producer bumps `ready` in it for every block it stages.

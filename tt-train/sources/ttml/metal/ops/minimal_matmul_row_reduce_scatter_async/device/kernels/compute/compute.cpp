@@ -72,7 +72,7 @@ void add_and_pack_block(
 // the matmul. The first `tiles` tiles of the block are real. The transposed block goes to a CB of its own, from which
 // the data mover also forwards it down the chain.
 void transpose_in0_block(uint32_t in_cb, uint32_t out_cb, uint32_t in1_cb, uint32_t tiles, uint32_t block_tiles) {
-    constexpr uint32_t tiles_per_dst = 4;
+    constexpr uint32_t tiles_per_dst = mmrs::kMinDstTiles;
     CircularBuffer cb_in(in_cb);
     CircularBuffer cb_out(out_cb);
     pack_reconfig_l1_acc(0);  // the matmul's partials accumulate in L1; this copy must not
@@ -168,15 +168,15 @@ void kernel_main() {
     // chain get in0 already transposed.
     constexpr bool transposes_in0 = get_compile_time_arg_val(12) == 1;
 
-    constexpr uint32_t in0_cb = tt::CBIndex::c_0;
-    constexpr uint32_t in1_cb = tt::CBIndex::c_1;
-    constexpr uint32_t out_cb = tt::CBIndex::c_2;
-    constexpr uint32_t intermediate_cb = tt::CBIndex::c_3;
-    constexpr uint32_t incoming_cb = tt::CBIndex::c_5;  // the previous device's running sum for the block
-    constexpr uint32_t mm_in0_cb = transposes_in0 ? tt::CBIndex::c_7 : in0_cb;  // where the matmul takes in0 from
+    constexpr uint32_t in0_cb = mmrs::kIn0Cb;
+    constexpr uint32_t in1_cb = mmrs::kIn1Cb;
+    constexpr uint32_t out_cb = mmrs::kOutCb;
+    constexpr uint32_t intermediate_cb = mmrs::kPartialsCb;
+    constexpr uint32_t incoming_cb = mmrs::kIncomingCb;  // the previous device's running sum for the block
+    constexpr uint32_t mm_in0_cb = transposes_in0 ? mmrs::kIn0TransposedCb : in0_cb;  // where the matmul takes in0 from
 
     CircularBuffer cb_in0(mm_in0_cb);
-    CircularBuffer cb_transposed_ready(tt::CBIndex::c_8);  // one token per transposed block, for the data mover
+    CircularBuffer cb_transposed_ready(mmrs::kTransposedReadyCb);  // one token per transposed block, for the data mover
     CircularBuffer cb_in1(in1_cb);
     CircularBuffer cb_out(out_cb);
     CircularBuffer cb_intermediate(intermediate_cb);

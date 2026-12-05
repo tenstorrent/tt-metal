@@ -5,20 +5,27 @@
 #include "minimal_matmul_row_reduce_scatter_async_device_operation.hpp"
 
 #include <algorithm>
+#include <string_view>
 #include <tt-metalium/constants.hpp>
+#include <utility>
+#include <vector>
 
 #include "metal/common/tensor_validation.hpp"
+#include "ttnn/mesh_device_operation_utils.hpp"
 #include "ttnn/operations/ccl/ccl_common.hpp"
+#include "ttnn/operations/ccl/common/host/ccl_topology_utils.hpp"
 #include "ttnn/operations/ccl/common/host/moe_utils.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
 
 using namespace tt::constants;
 using namespace tt::tt_metal;
 
-namespace ttml::metal::ops::minimal_matmul_row_reduce_scatter_async {
 namespace {
 constexpr std::string_view kOp = "minimal_matmul_row_reduce_scatter_async";
+}  // namespace
 
+namespace ttml::metal::ops::minimal_matmul_row_reduce_scatter_async {
+namespace {
 void check_leading_dims_are_one(const ttnn::Shape& shape, std::string_view name) {
     for (int i = 0; i < static_cast<int>(shape.rank()) - 2; ++i) {
         TT_FATAL(
@@ -30,6 +37,43 @@ void check_leading_dims_are_one(const ttnn::Shape& shape, std::string_view name)
             i,
             shape[i],
             shape);
+    }
+}
+
+// A program runs on the devices the tensors are stored on, and a ring works only if each of its devices runs one: a
+// device left out would keep its neighbours waiting. Devices of another host are that host's to check.
+void check_programs_cover_their_rings(
+    const MinimalMatmulRowReduceScatterAsyncInputs& tensor_args, uint32_t cluster_axis, uint32_t ring_size) {
+    namespace utils = ttnn::device_operation::mesh_device_operation_utils;
+    if (utils::all_tensors_have_uniform_storage(tensor_args)) {
+        return;  // the programs run on the whole mesh
+    }
+    auto* device = tensor_args.input_tensor.device();
+    const std::vector<ttnn::MeshCoordinate> coords = utils::extract_tensor_coordinates(tensor_args, device);
+    const ttnn::MeshCoordinateRange local_devices = device->get_view().get_local_mesh_coord_range();
+    const auto stored_on = [](const auto& stored, const ttnn::MeshCoordinate& coord) {
+        return std::find(stored.begin(), stored.end(), coord) != stored.end();
+    };
+    for (const auto& coord : coords) {
+        for (const ttnn::Tensor* tensor :
+             {&tensor_args.input_tensor, &tensor_args.weight_tensor, &tensor_args.persistent_buffer}) {
+            TT_FATAL(
+                stored_on(tensor->device_storage().get_coords(), coord),
+                "{}: input, weight and persistent_buffer must be on the same devices, but device {} lacks one of them",
+                kOp,
+                coord);
+        }
+        for (uint32_t ring_index = 0; ring_index < ring_size; ++ring_index) {
+            ttnn::MeshCoordinate peer = coord;
+            peer[cluster_axis] = ring_index;
+            TT_FATAL(
+                !local_devices.contains(peer) || stored_on(coords, peer),
+                "{}: the tensors are on device {} but not on device {} of the same ring along mesh axis {}",
+                kOp,
+                coord,
+                peer,
+                cluster_axis);
+        }
     }
 }
 
@@ -115,6 +159,10 @@ void MinimalMatmulRowReduceScatterAsyncDeviceOperation::validate_on_program_cach
     check_leading_dims_are_one(x_shape, "input");
     check_leading_dims_are_one(w_shape, "weight");
     check_leading_dims_are_one(buffer_shape, "persistent_buffer");
+    // The factory takes the tile counts from the padded shapes.
+    check_tile_padding(x, kOp, "input");
+    check_tile_padding(w, kOp, "weight");
+    check_tile_padding(buffer, kOp, "persistent_buffer");
 
     // The first operand is stored [M, K], or [K, M] with transpose_a; the second [K, N], or [N, K] with transpose_b.
     const int n_dim = attrs.transpose_b ? -2 : -1;
@@ -135,10 +183,6 @@ void MinimalMatmulRowReduceScatterAsyncDeviceOperation::validate_on_program_cach
         attrs.ring_size >= 2,
         "The reduce-scatter needs a ring of at least 2 devices, got ring_size={}.",
         attrs.ring_size);
-    TT_FATAL(
-        attrs.num_directions == 1 || attrs.ring_size > 2,
-        "A ring of 2 devices has the same neighbour in both directions, so both senders of a link would share one "
-        "fabric router channel; pass bidirectional=false");
     TT_FATAL(
         M % (attrs.ring_size * TILE_HEIGHT) == 0,
         "M ({}) must be a multiple of ring_size * {} = {}, so every device keeps a tile-aligned stripe of rows",
@@ -170,10 +214,19 @@ void MinimalMatmulRowReduceScatterAsyncDeviceOperation::validate_on_program_cach
     const ttnn::CoreRange all_cores({0, 0}, {device_grid.x - 1, device_grid.y - 1});
     for (const auto& sem : attrs.semaphores) {
         TT_FATAL(
+            sem.device() == x.device(),
+            "{}: multi_device_global_semaphore must belong to the input's mesh device",
+            kOp);
+        TT_FATAL(
             std::get<0>(sem.attribute_values()).contains(all_cores),
             "multi_device_global_semaphore must be created on the whole compute grid {}",
             all_cores.str());
     }
+    // One counter per direction: the same semaphore twice would let one direction's sums satisfy the other's wait.
+    TT_FATAL(
+        attrs.semaphores[0].address() != attrs.semaphores[1].address(),
+        "{}: multi_device_global_semaphore lists the same semaphore twice",
+        kOp);
     TT_FATAL(attrs.num_links >= 1, "num_links must be >= 1, got {}.", attrs.num_links);
     // The senders run on the sink row's free data movers, one core each.
     const ttnn::CoreCoord matmul_grid =
@@ -186,10 +239,12 @@ void MinimalMatmulRowReduceScatterAsyncDeviceOperation::validate_on_program_cach
         attrs.num_directions * attrs.num_links,
         matmul_grid.x);
     TT_FATAL(attrs.cluster_axis.has_value(), "cluster_axis must be set: it names the ring the rows are scattered over");
+    // Two devices are each other's neighbour both ways and need no wrap-around link.
     TT_FATAL(
-        ttnn::ccl::is_axis_wrap_wired(*x.device(), attrs.cluster_axis.value()),
+        attrs.ring_size == 2 || ttnn::ccl::is_axis_wrap_wired(*x.device(), attrs.cluster_axis.value()),
         "The reduce-scatter runs on a ring, but mesh axis {} has no wrap-around link on this mesh",
         attrs.cluster_axis.value());
+    check_programs_cover_their_rings(tensor_args, attrs.cluster_axis.value(), attrs.ring_size);
     const size_t available_links = ttnn::operations::ccl::common::get_num_links(*x.device(), attrs.cluster_axis);
     TT_FATAL(
         attrs.num_links <= available_links,
@@ -211,7 +266,9 @@ MinimalMatmulRowReduceScatterAsyncDeviceOperation::compute_output_specs(
     ttnn::Shape output_shape(x.logical_shape());
     output_shape[-2] = x.logical_shape()[attrs.transpose_a ? -1 : -2] / attrs.ring_size;
     output_shape[-1] = tensor_args.weight_tensor.logical_shape()[attrs.transpose_b ? -2 : -1];
-    const auto& memory_config = attrs.output_mem_config.value_or(x.memory_config());
+    // Interleaved DRAM unless the caller asks for something else, whatever layout the input has.
+    const auto memory_config =
+        attrs.output_mem_config.value_or(MemoryConfig{TensorMemoryLayout::INTERLEAVED, BufferType::DRAM});
     const auto dtype = attrs.output_dtype.value_or(x.dtype());
     return TensorSpec(output_shape, TensorLayout(dtype, PageConfig(Layout::TILE), memory_config));
 }
@@ -220,6 +277,21 @@ MinimalMatmulRowReduceScatterAsyncDeviceOperation::tensor_return_value_t
 MinimalMatmulRowReduceScatterAsyncDeviceOperation::create_output_tensors(
     const operation_attributes_t& attrs, const tensor_args_t& tensor_args) {
     return ttnn::create_device_tensor(compute_output_specs(attrs, tensor_args), tensor_args.input_tensor.device());
+}
+
+// The product takes the operands' labels combined, as a plain matmul's output would. The reduce-scatter sums it over
+// cluster_axis and leaves each device of the ring its stripe of the rows.
+std::vector<TensorTopology> MinimalMatmulRowReduceScatterAsyncDeviceOperation::compute_output_topologies(
+    const operation_attributes_t& attrs, const tensor_args_t& tensor_args) {
+    namespace common = ttnn::operations::ccl::common;
+    const auto& x = tensor_args.input_tensor;
+    const TensorTopology& input_label = x.tensor_topology();
+    TensorTopology product_label = common::union_topology(
+        {std::cref(input_label), std::cref(tensor_args.weight_tensor.tensor_topology())}, input_label.mesh_coords());
+    const auto rank = static_cast<uint32_t>(x.logical_shape().rank());
+    std::optional<TensorTopology> output_label = common::reduce_scatter_output_topology(
+        product_label, attrs.cluster_axis, x.device()->shape(), rank, static_cast<int32_t>(rank) - 2);
+    return {std::move(output_label).value_or(std::move(product_label))};
 }
 }  // namespace ttml::metal::ops::minimal_matmul_row_reduce_scatter_async
 
@@ -240,9 +312,15 @@ ttnn::Tensor ttml_minimal_matmul_row_reduce_scatter_async(
     bool bidirectional) {
     using OperationType =
         ttml::metal::ops::minimal_matmul_row_reduce_scatter_async::MinimalMatmulRowReduceScatterAsyncDeviceOperation;
+    // The ring size below comes from the input's mesh, before validation runs.
+    TT_FATAL(
+        input_tensor.storage_type() == StorageType::DEVICE && input_tensor.is_allocated(),
+        "{}: input must be an allocated device tensor",
+        kOp);
     auto* device = input_tensor.device();
     const uint32_t ring_size = ttnn::ccl::get_topological_dimension(input_tensor, cluster_axis);
-    const uint32_t num_directions = bidirectional ? 2 : 1;
+    // Two devices have one neighbour each, so there both directions are the same one.
+    const uint32_t num_directions = bidirectional && ring_size > 2 ? 2 : 1;
     // By default every link of the axis, as far as one row of the matmul grid has a core for each link's senders.
     uint32_t links = num_links.value_or(0);
     if (!num_links.has_value()) {

@@ -81,10 +81,10 @@ void kernel_main() {
         ring.sender_noc_x[dir] = get_arg_val<uint32_t>(argidx++);
         ring.sender_noc_y[dir] = get_arg_val<uint32_t>(argidx++);
     }
-    ring.go_sem_addr[0] = get_semaphore(go_fwd_semaphore_id);
-    ring.go_sem_addr[1] = get_semaphore(go_bwd_semaphore_id);
-    ring.taken_sem_addr[0] = get_semaphore(taken_fwd_semaphore_id);
-    ring.taken_sem_addr[1] = get_semaphore(taken_bwd_semaphore_id);
+    ring.go_sem_id[0] = go_fwd_semaphore_id;
+    ring.go_sem_id[1] = go_bwd_semaphore_id;
+    ring.taken_sem_id[0] = taken_fwd_semaphore_id;
+    ring.taken_sem_id[1] = taken_bwd_semaphore_id;
     // Sink row only: the previous core of the in1 chain.
     const uint32_t in1_upstream_noc_x = sink_in1 ? get_arg_val<uint32_t>(argidx++) : 0;
     const uint32_t in1_upstream_noc_y = sink_in1 ? get_arg_val<uint32_t>(argidx++) : 0;
@@ -98,14 +98,12 @@ void kernel_main() {
 
     constexpr uint32_t in0_block_num_tiles = M_block_tiles * K_block_tiles;
 
-    constexpr uint32_t cb_in0_id = tt::CBIndex::c_0;
-    constexpr uint32_t cb_in1_id = tt::CBIndex::c_1;
-    CircularBuffer cb_in0(cb_in0_id);
-    CircularBuffer cb_in0_transposed(tt::CBIndex::c_7);    // transpose_a, injector: the block compute transposed
-    CircularBuffer cb_transposed_ready(tt::CBIndex::c_8);  // one token from compute per transposed block
+    CircularBuffer cb_in0(mmrs::kIn0Cb);
+    CircularBuffer cb_in0_transposed(mmrs::kIn0TransposedCb);  // transpose_a, injector: the block compute transposed
+    CircularBuffer cb_transposed_ready(mmrs::kTransposedReadyCb);  // one token from compute per transposed block
 
     constexpr uint32_t in1_block_num_tiles = K_block_tiles * N_block_tiles;
-    CircularBuffer cb_in1(cb_in1_id);
+    CircularBuffer cb_in1(mmrs::kIn1Cb);
     Semaphore<> in1_sender_semaphore(in1_sender_semaphore_id);
     Semaphore<> in1_receiver_semaphore(in1_receiver_semaphore_id);
 
@@ -149,7 +147,7 @@ void kernel_main() {
                     if constexpr (is_injector_core) {
                         read_in0_block<K_block_tiles, transpose_a>(
                             in0_reader,
-                            cb_in0_id,
+                            mmrs::kIn0Cb,
                             in0_tile_size,
                             M_tiles,
                             K_tiles,
@@ -184,9 +182,7 @@ void kernel_main() {
                             {},
                             {.noc_x = in0_dest_noc_x, .noc_y = in0_dest_noc_y, .addr = in0_start_address});
 
-#ifdef ARCH_BLACKHOLE
                         noc.async_writes_flushed();  // the block must leave before its valid flag
-#endif
 
                         in0_valid_semaphore.relay_unicast(noc, in0_receiver_semaphore, in0_dest_noc_x, in0_dest_noc_y);
                         if constexpr (forward_transposed) {  // the copy has left: compute may transpose the next block

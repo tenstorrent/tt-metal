@@ -24,7 +24,9 @@ namespace ttml::metal {
 // be one call ahead, so alternate two buffers between back-to-back calls on the same ring.
 //
 // multi_device_global_semaphore holds two distinct semaphores, one per ring direction, on the whole compute grid,
-// starting at 0 and used by this op only. One pair serves calls of any shape.
+// starting at 0 and used by this op only. One pair serves back-to-back calls of any shape that have the same
+// cluster_axis, num_links and matmul grid. Calls on another cluster_axis take a pair and two buffers of their own,
+// alternated over that axis's calls. Calls with another num_links or matmul grid take a pair of their own.
 ttnn::Tensor minimal_matmul_row_reduce_scatter_async(
     const ttnn::Tensor& input_tensor,
     const ttnn::Tensor& weight_tensor,

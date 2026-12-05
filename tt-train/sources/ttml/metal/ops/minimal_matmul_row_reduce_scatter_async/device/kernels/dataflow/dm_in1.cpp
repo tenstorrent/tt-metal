@@ -77,10 +77,10 @@ void kernel_main() {
         ring.sender_noc_x[dir] = get_arg_val<uint32_t>(argidx++);
         ring.sender_noc_y[dir] = get_arg_val<uint32_t>(argidx++);
     }
-    ring.go_sem_addr[0] = get_semaphore(go_fwd_semaphore_id);
-    ring.go_sem_addr[1] = get_semaphore(go_bwd_semaphore_id);
-    ring.taken_sem_addr[0] = get_semaphore(taken_fwd_semaphore_id);
-    ring.taken_sem_addr[1] = get_semaphore(taken_bwd_semaphore_id);
+    ring.go_sem_id[0] = go_fwd_semaphore_id;
+    ring.go_sem_id[1] = go_bwd_semaphore_id;
+    ring.taken_sem_id[0] = taken_fwd_semaphore_id;
+    ring.taken_sem_id[1] = taken_bwd_semaphore_id;
     // Sink row only: the previous core of the in0 chain.
     const uint32_t in0_upstream_noc_x = sink_in0 ? get_arg_val<uint32_t>(argidx++) : 0;
     const uint32_t in0_upstream_noc_y = sink_in0 ? get_arg_val<uint32_t>(argidx++) : 0;
@@ -94,12 +94,10 @@ void kernel_main() {
 
     constexpr uint32_t in1_block_num_tiles = K_block_tiles * N_block_tiles;
 
-    constexpr uint32_t cb_in0_id = tt::CBIndex::c_0;
-    constexpr uint32_t cb_in1_id = tt::CBIndex::c_1;
-    CircularBuffer cb_in1(cb_in1_id);
+    CircularBuffer cb_in1(mmrs::kIn1Cb);
 
     constexpr uint32_t in0_block_num_tiles = M_block_tiles * K_block_tiles;
-    CircularBuffer cb_in0(cb_in0_id);
+    CircularBuffer cb_in0(mmrs::kIn0Cb);
     Semaphore<> in0_sender_semaphore(in0_sender_semaphore_id);
     Semaphore<> in0_receiver_semaphore(in0_receiver_semaphore_id);
 
@@ -144,7 +142,7 @@ void kernel_main() {
                         if (region.cols > 0) {
                             read_in1_block<K_block_tiles, N_block_tiles, transpose_b>(
                                 in1_reader,
-                                cb_in1_id,
+                                mmrs::kIn1Cb,
                                 in1_tile_size,
                                 K_tiles,
                                 N_tiles,
@@ -180,9 +178,7 @@ void kernel_main() {
                             }
                         }
 
-#ifdef ARCH_BLACKHOLE
                         noc.async_writes_flushed();  // the block must leave before its valid flag
-#endif
 
                         in1_valid_semaphore.relay_unicast(noc, in1_receiver_semaphore, in1_dest_noc_x, in1_dest_noc_y);
                     }

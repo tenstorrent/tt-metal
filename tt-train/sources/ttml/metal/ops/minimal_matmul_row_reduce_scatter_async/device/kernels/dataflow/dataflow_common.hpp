@@ -11,8 +11,8 @@
 #include "api/dataflow/circular_buffer.h"
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
+#include "tt-train/sources/ttml/metal/common/dataflow_utils.hpp"
 #include "tt-train/sources/ttml/metal/ops/minimal_matmul_row_reduce_scatter_async/device/kernels/minimal_matmul_row_reduce_scatter_async_utils.hpp"
-#include "ttnn/operations/experimental/minimal_matmul/device/kernels/matmul_dataflow_common.hpp"
 
 // A core's piece of every stripe: rows [m_off, m_off + m_width) inside the stripe by columns [n_off, n_off + n_width).
 struct CorePiece {
@@ -62,7 +62,7 @@ inline void read_in0_block(
         for (uint32_t i = 0; i < K_block_tiles; i++, ptr += tile_bytes) {
             const uint32_t k = k_start + i;
             if (k >= K_tiles) {  // K padding
-                fill_zeros_async(noc, cb, tile_bytes, ptr - base);
+                fill_zeros_async(noc, cb_id, tile_bytes, ptr - base);
             } else {
                 noc.async_read(
                     input,
@@ -97,7 +97,7 @@ inline void read_in1_block(
         uint32_t ptr = base + (i * N_block_tiles * tile_bytes);
         for (uint32_t j = 0; j < cols; j++, ptr += tile_bytes) {
             if (k >= K_tiles) {  // K padding
-                fill_zeros_async(noc, cb, tile_bytes, ptr - base);
+                fill_zeros_async(noc, cb_id, tile_bytes, ptr - base);
             } else {
                 noc.async_read(
                     weight,
@@ -179,8 +179,8 @@ struct RingWriterArgs {
     uint32_t landed_sem_addr[2] = {};  // global semaphore: running sums that have landed here for this core
     uint32_t sender_noc_x[2] = {};     // this core's sender
     uint32_t sender_noc_y[2] = {};
-    uint32_t go_sem_addr[2] = {};     // the sender writes the address of this core's ProducerRecord here
-    uint32_t taken_sem_addr[2] = {};  // L1 staging: blocks the sender has read out of our output CB
+    uint32_t go_sem_id[2] = {};     // the sender writes the address of this core's ProducerRecord here
+    uint32_t taken_sem_id[2] = {};  // L1 staging: blocks the sender has read out of our output CB
 };
 
 // The output side of a core's data mover. A finished block is not written at once: compute packs its output during
@@ -212,7 +212,7 @@ public:
         tile_bytes_(tile_bytes),
         N_tiles_(N_tiles),
         args_(args),
-        out_base_(CircularBuffer(kOutCb).get_read_ptr()) {
+        out_base_(CircularBuffer(mmrs::kOutCb).get_read_ptr()) {
     }
 
     // Every K block: tell the senders about blocks staged since the last time and, at this core's K block, deal with
@@ -235,7 +235,7 @@ public:
             noc_semaphore_wait_min(
                 reinterpret_cast<volatile tt_l1_ptr uint32_t*>(args_.landed_sem_addr[dir]), ++consumed_[dir]);
         }
-        read_incoming_block<M_block_tiles, N_block_tiles>(buffer_, kIncomingCb, tile_bytes_, N_tiles_, region);
+        read_incoming_block<M_block_tiles, N_block_tiles>(buffer_, mmrs::kIncomingCb, tile_bytes_, N_tiles_, region);
     }
 
     // A block's inputs are through. The call's last block is written out right away, row by row as compute packs it.
@@ -244,18 +244,14 @@ public:
         if (last) {
             release_held();
             write_block<M_block_tiles, N_block_tiles, true>(
-                out_, kOutCb, tile_bytes_, N_tiles_, own_first_row(), region);
+                out_, mmrs::kOutCb, tile_bytes_, N_tiles_, own_first_row(), region);
             return;
         }
         deferred_ = {.region = region, .dir = dir, .staged = step + 1 < ring_size, .pending = true};
     }
 
-    // End of the call: nothing stays deferred, unsignalled or held, and the semaphores are left as the next call
-    // expects them.
+    // End of the call: nothing stays unsignalled or held, and this call's counts come off the landed semaphores.
     void finish() {
-        if (deferred_.pending) {
-            write_deferred();
-        }
         Noc noc;
         noc.async_write_barrier();
         signal_ready();
@@ -265,16 +261,10 @@ public:
             if (consumed_[dir] > 0) {
                 noc_semaphore_inc(get_noc_addr(args_.landed_sem_addr[dir]), -consumed_[dir]);
             }
-            if constexpr (stage_in_l1) {  // every held block has been taken, the next call counts from 0
-                noc_semaphore_set(taken_sem(dir), 0);
-            }
         }
     }
 
 private:
-    static constexpr uint32_t kOutCb = tt::CBIndex::c_2;
-    static constexpr uint32_t kIncomingCb = tt::CBIndex::c_5;
-
     // A finished block that waits for its K block.
     struct Deferred {
         BlockRegion region;
@@ -294,19 +284,15 @@ private:
         return args_.ring_index * stripe_tiles;
     }
 
-    volatile tt_l1_ptr uint32_t* taken_sem(uint32_t dir) const {
-        return reinterpret_cast<volatile tt_l1_ptr uint32_t*>(args_.taken_sem_addr[dir]);
-    }
-
     // Frees the held block's place in the output CB once the sender has read the block.
     void release_held() {
         if (!held_.active) {
             return;
         }
         if (held_.sent) {
-            noc_semaphore_wait_min(taken_sem(held_.dir), ++taken_[held_.dir]);
+            noc_semaphore_wait_min(get_sem_ptr(args_.taken_sem_id[held_.dir]), ++taken_[held_.dir]);
         }
-        CircularBuffer(kOutCb).pop_front(M_block_tiles * N_block_tiles);
+        CircularBuffer(mmrs::kOutCb).pop_front(M_block_tiles * N_block_tiles);
         held_.active = false;
     }
 
@@ -315,16 +301,16 @@ private:
         if (deferred_.staged) {
             if constexpr (stage_in_l1) {
                 // The block stays where compute packed it.
-                CircularBuffer(kOutCb).wait_front(M_block_tiles * N_block_tiles);
+                CircularBuffer(mmrs::kOutCb).wait_front(M_block_tiles * N_block_tiles);
                 held_ = {.dir = deferred_.dir, .sent = !deferred_.region.empty(), .active = true};
             } else {
                 write_block<M_block_tiles, N_block_tiles, false>(
-                    buffer_, kOutCb, tile_bytes_, N_tiles_, 0, deferred_.region);
+                    buffer_, mmrs::kOutCb, tile_bytes_, N_tiles_, 0, deferred_.region);
             }
             unsignalled_[deferred_.dir]++;
         } else {
             write_block<M_block_tiles, N_block_tiles, false>(
-                out_, kOutCb, tile_bytes_, N_tiles_, own_first_row(), deferred_.region);
+                out_, mmrs::kOutCb, tile_bytes_, N_tiles_, own_first_row(), deferred_.region);
         }
         deferred_.pending = false;
     }
@@ -343,7 +329,7 @@ private:
             }
             if (ready_addr_[dir] == 0) {
                 // The first block for this sender: wait until it has published where our record is in its L1.
-                auto* go = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(args_.go_sem_addr[dir]);
+                auto* go = get_sem_ptr(args_.go_sem_id[dir]);
                 noc_semaphore_wait_min(go, 1);
                 ready_addr_[dir] = *go;
                 if constexpr (stage_in_l1) {  // tell it where our output CB is

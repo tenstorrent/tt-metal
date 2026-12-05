@@ -9,11 +9,9 @@
 #include <map>
 #include <set>
 #include <string>
-#include <tt-metalium/allocator.hpp>
 #include <tt-metalium/constants.hpp>
 #include <tt-metalium/experimental/device.hpp>
 #include <tt-metalium/experimental/fabric/fabric.hpp>
-#include <tt-metalium/hal.hpp>
 #include <tt-metalium/host_api.hpp>
 #include <tt-metalium/math.hpp>
 #include <tt-metalium/tensor_accessor_args.hpp>
@@ -39,8 +37,6 @@ constexpr uint32_t kRtSenderBufferAddrIdx = 0;
 constexpr uint32_t kRtSenderLandedSemIdx = 1;
 // A sender gets as many packet slots as L1 has room for next to the matmul's CBs, up to this many.
 constexpr uint32_t kMaxSendSlots = 16;
-// Output tiles per fabric packet: as many as a landed increment rides behind (send_on_grid.cpp).
-constexpr uint32_t kTilesPerPacket = 2;
 // Each send slot has its packet header in front of the payload (send_on_grid.cpp). The header area holds the fabric's
 // packet header and is a whole number of alignment units, as is the slot, which keeps every payload aligned for DRAM
 // reads.
@@ -110,6 +106,7 @@ CoreRole core_role(const ttnn::CoreCoord& core, bool transpose_core_grid, uint32
 struct SenderPlacement {
     ttnn::CoreCoord core;
     ttnn::CoreCoord virtual_core;
+    uint32_t fabric_link = 0;  // the routing plane its packets leave on
 };
 }  // namespace
 
@@ -133,10 +130,14 @@ MinimalMatmulRowReduceScatterAsyncProgramFactory::create_at(
     const uint32_t ring_size = operation_attributes.ring_size;
     const uint32_t ring_index =
         ttnn::ccl::get_linearized_index_from_physical_coord(input_tensor, mesh_coordinate, axis);
-    const std::optional<ttnn::MeshCoordinate> forward_coord =
+    std::optional<ttnn::MeshCoordinate> forward_coord =
         ttnn::ccl::get_physical_neighbor_from_physical_coord(input_tensor, mesh_coordinate, 1, topology, axis);
-    const std::optional<ttnn::MeshCoordinate> backward_coord =
+    std::optional<ttnn::MeshCoordinate> backward_coord =
         ttnn::ccl::get_physical_neighbor_from_physical_coord(input_tensor, mesh_coordinate, -1, topology, axis);
+    // Two devices are each other's neighbour both ways, whichever of them comes first on the mesh axis.
+    if (ring_size == 2) {
+        forward_coord = backward_coord = forward_coord.has_value() ? forward_coord : backward_coord;
+    }
     TT_FATAL(
         forward_coord.has_value() && backward_coord.has_value(),
         "Device {} has no ring neighbour on mesh axis {}",
@@ -172,7 +173,7 @@ MinimalMatmulRowReduceScatterAsyncProgramFactory::create_at(
     uint32_t M_block_tiles = kDefaultBlockTiles;
     uint32_t K_block_tiles = kDefaultBlockTiles;
     uint32_t N_block_tiles = kDefaultBlockTiles;
-    uint32_t subblock_h = 4;
+    uint32_t subblock_h = mmrs::kMinDstTiles;
     uint32_t subblock_w = 1;
     if (config.has_value()) {
         M_block_tiles = config.value().M_block_size;
@@ -187,10 +188,7 @@ MinimalMatmulRowReduceScatterAsyncProgramFactory::create_at(
     auto small_input_risc = tt::tt_metal::DataMovementProcessor::RISCV_1;
     auto large_input_noc = tt::tt_metal::detail::preferred_noc_for_dram_read(device->arch());
     auto large_input_risc = tt::tt_metal::DataMovementProcessor::RISCV_0;
-    const uint64_t work_rows_on_y = padded_work_per_core(M_tiles, N_tiles, ring_size, grid_size.y, grid_size.x);
-    const uint64_t work_rows_on_x = padded_work_per_core(M_tiles, N_tiles, ring_size, grid_size.x, grid_size.y);
-    // Put M on whichever grid axis leaves less padded work per core.
-    const bool transpose_core_grid = work_rows_on_x != work_rows_on_y ? work_rows_on_x < work_rows_on_y : M > N;
+    const bool transpose_core_grid = rows_on_grid_x(M_tiles, N_tiles, ring_size, grid_size.x, grid_size.y);
     auto in0_noc = transpose_core_grid ? large_input_noc : small_input_noc;
     auto in0_risc = transpose_core_grid ? large_input_risc : small_input_risc;
     uint32_t in0_parallel_axis_cores = transpose_core_grid ? grid_size.x : grid_size.y;
@@ -226,27 +224,17 @@ MinimalMatmulRowReduceScatterAsyncProgramFactory::create_at(
     // staging, to be read by the sender.
     constexpr uint32_t out_cb_blocks = double_buffer_factor;
     tt::tt_metal::create_cb(
-        tt::CBIndex::c_0,
-        program,
-        core_grid,
-        in0_tile_size,
-        in0_block_num_tiles * double_buffer_factor,
-        in0_data_format);
+        mmrs::kIn0Cb, program, core_grid, in0_tile_size, in0_block_num_tiles * double_buffer_factor, in0_data_format);
     tt::tt_metal::create_cb(
-        tt::CBIndex::c_1,
-        program,
-        core_grid,
-        in1_tile_size,
-        in1_block_num_tiles * double_buffer_factor,
-        in1_data_format);
+        mmrs::kIn1Cb, program, core_grid, in1_tile_size, in1_block_num_tiles * double_buffer_factor, in1_data_format);
     tt::tt_metal::create_cb(
-        tt::CBIndex::c_2, program, core_grid, out_tile_size, out_block_num_tiles * out_cb_blocks, output_data_format);
+        mmrs::kOutCb, program, core_grid, out_tile_size, out_block_num_tiles * out_cb_blocks, output_data_format);
     // Partials accumulate here (packer L1 accumulation) before being copied out in the output format.
     tt::tt_metal::create_cb(
-        tt::CBIndex::c_3, program, core_grid, intermediate_tile_size, out_block_num_tiles, intermediate_data_format);
+        mmrs::kPartialsCb, program, core_grid, intermediate_tile_size, out_block_num_tiles, intermediate_data_format);
     // The running sum the previous device sent for a block, read back from the persistent buffer for compute to add.
     tt::tt_metal::create_cb(
-        tt::CBIndex::c_5, program, core_grid, out_tile_size, out_block_num_tiles, output_data_format);
+        mmrs::kIncomingCb, program, core_grid, out_tile_size, out_block_num_tiles, output_data_format);
 
     // The matmul cores are dealt over the links: a core hands its running sums to its link's sender of each direction.
     const uint32_t num_links = operation_attributes.num_links;
@@ -282,12 +270,12 @@ MinimalMatmulRowReduceScatterAsyncProgramFactory::create_at(
         }
     }
     const ttnn::CoreRangeSet in0_injectors(in0_injector_cores);
-    // transpose_a: an in0 injector's compute kernel transposes every in0 block into c_7, and a token in c_8 tells the
-    // data mover that the block is there to forward.
+    // transpose_a: an in0 injector's compute kernel transposes every in0 block into a CB of its own, and a token in
+    // another one tells the data mover that the block is there to forward.
     if (transpose_a) {
         tt::tt_metal::create_cb(
-            tt::CBIndex::c_7, program, in0_injectors, in0_tile_size, in0_block_num_tiles, in0_data_format);
-        tt::tt_metal::create_cb(tt::CBIndex::c_8, program, in0_injectors, in0_tile_size, 1, in0_data_format);
+            mmrs::kIn0TransposedCb, program, in0_injectors, in0_tile_size, in0_block_num_tiles, in0_data_format);
+        tt::tt_metal::create_cb(mmrs::kTransposedReadyCb, program, in0_injectors, in0_tile_size, 1, in0_data_format);
     }
     // A sender's packet slots and ready table go into the L1 the matmul's CBs leave free: as many slots as fit, up to
     // kMaxSendSlots, in pairs (a filling and a sending half).
@@ -453,6 +441,7 @@ MinimalMatmulRowReduceScatterAsyncProgramFactory::create_at(
             tt::tt_metal::ComputeConfig{
                 .math_fidelity = math_fidelity,
                 .fp32_dest_acc_en = fp32_dest_acc_en,
+                .dst_full_sync_en = dst_full_sync_en,
                 .math_approx_mode = math_approx_mode,
                 .compile_args =
                     {K_blocks,
@@ -483,13 +472,13 @@ MinimalMatmulRowReduceScatterAsyncProgramFactory::create_at(
     // the fewest NOC hops to the worker closest to its link's Ethernet core: its packets leave on large_input_noc.
     std::array<std::vector<SenderPlacement>, 2> senders_by_dir;
     const tt::tt_metal::IDevice* chip = tt::tt_metal::internal::get_device(*device, mesh_coordinate);
-    const auto sender_node_id = device->get_fabric_node_id(mesh_coordinate);
+    const auto src_node_id = device->get_fabric_node_id(mesh_coordinate);
     std::set<uint32_t> sender_columns;
     for (uint32_t link = 0; link < num_links; ++link) {
         for (uint32_t dir = 0; dir < num_dirs; ++dir) {
             const auto& peer = dir == mmrs::kForward ? forward_coord : backward_coord;
             const auto peer_node_id = device->get_fabric_node_id(peer.value());
-            const auto fabric_links = tt::tt_fabric::get_forwarding_link_indices(*device, sender_node_id, peer_node_id);
+            const auto fabric_links = tt::tt_fabric::get_forwarding_link_indices(*device, src_node_id, peer_node_id);
             TT_FATAL(
                 link < fabric_links.size(),
                 "num_links={} but only {} fabric links lead to the neighbour in direction {}",
@@ -497,7 +486,7 @@ MinimalMatmulRowReduceScatterAsyncProgramFactory::create_at(
                 fabric_links.size(),
                 dir);
             const ttnn::CoreCoord eth_core =
-                tt::tt_fabric::get_forwarding_eth_core(*device, sender_node_id, peer_node_id, fabric_links[link]);
+                tt::tt_fabric::get_forwarding_eth_core(*device, src_node_id, peer_node_id, fabric_links[link]);
             const auto closest =
                 tt::tt_metal::experimental::Device::get_closest_worker_to_eth_core(*chip, eth_core, large_input_noc);
             std::optional<uint32_t> best_column;
@@ -524,7 +513,7 @@ MinimalMatmulRowReduceScatterAsyncProgramFactory::create_at(
                 grid_size.x);
             sender_columns.insert(*best_column);
             const ttnn::CoreCoord core{*best_column, sink_row};
-            senders_by_dir[dir].push_back({core, device->worker_core_from_logical_core(core)});
+            senders_by_dir[dir].push_back({core, device->worker_core_from_logical_core(core), fabric_links[link]});
         }
     }
     // A direction none of a core's N blocks travels in has nothing to send and gets no sender kernel.
@@ -636,7 +625,6 @@ MinimalMatmulRowReduceScatterAsyncProgramFactory::create_at(
     std::vector<shared_variables_t::Sender> senders;
     const auto [forward_route, backward_route] = ttnn::ccl::get_forward_backward_line_unicast_configuration(
         mesh_coordinate, forward_coord, backward_coord, device);
-    const auto src_node_id = device->get_fabric_node_id(mesh_coordinate);
 
     for (uint32_t link = 0; link < num_links; ++link) {
         for (uint32_t dir = 0; dir < num_dirs; ++dir) {
@@ -644,12 +632,13 @@ MinimalMatmulRowReduceScatterAsyncProgramFactory::create_at(
                 continue;
             }
             const auto& neighbour = dir == mmrs::kForward ? forward_coord : backward_coord;
-            const ttnn::CoreCoord send_core = senders_by_dir[dir][link].core;
+            const SenderPlacement& placement = senders_by_dir[dir][link];
+            const ttnn::CoreCoord send_core = placement.core;
             const std::vector<uint32_t>& producers = producers_by_link[link];
 
             // Packet slots (header + payload each), plus one alignment unit of slack so the kernel can align the base.
             tt::tt_metal::create_cb(
-                tt::CBIndex::c_4,
+                mmrs::kSendSlotsCb,
                 program,
                 send_core,
                 kSendSlotAlignBytes,
@@ -657,7 +646,7 @@ MinimalMatmulRowReduceScatterAsyncProgramFactory::create_at(
                 tt::DataFormat::UInt32);
             // The ready table: one record per producer, which the producers write to over the NOC.
             tt::tt_metal::create_cb(
-                tt::CBIndex::c_6, program, send_core, kReadyStrideBytes, max_producers, tt::DataFormat::UInt32);
+                mmrs::kReadyTableCb, program, send_core, kReadyStrideBytes, max_producers, tt::DataFormat::UInt32);
             std::vector<uint32_t> send_ct = {
                 out_tile_size,
                 tiles_per_packet,
@@ -696,7 +685,7 @@ MinimalMatmulRowReduceScatterAsyncProgramFactory::create_at(
                 *device,
                 src_node_id,
                 {device->get_fabric_node_id(neighbour.value())},
-                {link},
+                {placement.fabric_link},
                 program,
                 send_id,
                 send_core,

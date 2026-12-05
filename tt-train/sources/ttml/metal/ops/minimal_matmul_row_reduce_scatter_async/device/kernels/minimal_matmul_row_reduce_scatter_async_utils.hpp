@@ -15,6 +15,20 @@ inline constexpr uint32_t kBackward = 1;
 // Compile-time args of the data movers and of send_on_grid.cpp before their tensor accessors (and the sender's route).
 inline constexpr uint32_t kDmScalarCtArgs = 30;
 inline constexpr uint32_t kSendScalarCtArgs = 18;
+// Devices use different Ethernet cores for the same link, so the layout is per device.
+// DST tiles every compute config has (fp32 accumulation, half sync).
+inline constexpr uint32_t kMinDstTiles = 4;
+
+// The circular buffers.
+inline constexpr uint32_t kIn0Cb = 0;
+inline constexpr uint32_t kIn1Cb = 1;
+inline constexpr uint32_t kOutCb = 2;              // finished blocks, in the output format
+inline constexpr uint32_t kPartialsCb = 3;         // a block's partials, in the accumulation format
+inline constexpr uint32_t kSendSlotsCb = 4;        // sender: its packet slots
+inline constexpr uint32_t kIncomingCb = 5;         // the previous device's running sum for a block
+inline constexpr uint32_t kReadyTableCb = 6;       // sender: one ProducerRecord per producer
+inline constexpr uint32_t kIn0TransposedCb = 7;    // transpose_a, in0 injectors: the in0 block compute transposed
+inline constexpr uint32_t kTransposedReadyCb = 8;  // transpose_a, in0 injectors: one token per transposed block
 
 // A producer's entry in its sender's ready table. A producer is a matmul core that hands its running sums to the
 // sender.
@@ -24,7 +38,7 @@ inline constexpr uint32_t kSendScalarCtArgs = 18;
 //          semaphore with a NOC write.
 // The NOC reads and writes L1 on 16-byte boundaries (L1_ALIGNMENT), where semaphores sit, so `taken`, the source of
 // that write, starts on one too. A producer keeps its block until the count arrives: a write that went wrong would
-// leave it waiting for ever.
+// leave it waiting for ever. A record's address is also the address of its `ready` counter.
 struct ProducerRecord {
     uint32_t ready;
     uint32_t out_base;
@@ -33,6 +47,7 @@ struct ProducerRecord {
     uint32_t reserved1[3];  // padding: a record is 32 bytes, so `taken` is aligned in every record of the table
 };
 static_assert(sizeof(ProducerRecord) == 32);
+static_assert(offsetof(ProducerRecord, ready) == 0 && offsetof(ProducerRecord, taken) % 16 == 0);
 
 struct Span {
     uint32_t start = 0;
