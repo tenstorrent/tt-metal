@@ -815,7 +815,8 @@ earlier in the same program); NCRISC waits, then releases the TRISC through a 1-
     from kernel start into the rings (24 x 400 KB = 9.6 MB in flight), so they are mostly in L1 before each x lands:
     the matvecs after x are bound by the readers' unpack (~64 cycles per bf8 tile, ~100 per bf16 GR tile; LoFi =
     HiFi4), not by DRAM. Evidence: in_proj 13.5 µs = 259 tiles x 64 cycles on each of 24 readers; the rpb 4 trial
-    (32 readers) moved in_proj 13.6 -> ~10 µs and mlp_down 6.2 µs lower, i.e. in proportion to the reader count. The
+    (32 readers, same attn_down end 14.8) moved the in_proj end 39.1 -> 35.5 µs (-3.6 of ~13.5, close to 24/32) and
+    the mlp_down end 71.7 -> 65.5. The
     experts' 7.5 MB (15 µs) cannot start before the ids (90.8). So DRAM is busy ~42 of 121 µs; the longest idle
     windows are 39.6-59.4 (GDN core, out_proj from the ring, ar_attn), 59.4-83.5 (the MLP GR read, its 2.1 MB long
     in L1), 83.5-90.8 (router / select) and 113.7-121.1 (moe_ar). DRAM is not what limits B=1; the serial chain of
