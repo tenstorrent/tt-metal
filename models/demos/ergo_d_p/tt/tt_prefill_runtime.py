@@ -19,6 +19,7 @@ from typing import Optional
 from loguru import logger
 
 import ttnn
+from models.demos.common.prefill.runners.migration import serialize_prebuilt_kv_chunk_table
 from models.demos.deepseek_v3_d_p.tt.mla.rope import write_chunk_metadata
 from models.demos.gpt_oss_d_p.tt.ccl import CCLManager
 from models.demos.gpt_oss_d_p.tt.tt_prefill_runtime import TtPrefillRuntime
@@ -172,5 +173,4 @@ class ErgoPrefillRuntime(TtPrefillRuntime):
         kv = self._resolve_kv(kv_caches)
         assert kv.bounded_sliding, "the Ergo migration table addresses the bounded cache and its rings"
         table = build_window_kv_chunk_table(self.mesh_device, kv, kv_caches.rings, chunk_size=self.max_chunk_size)
-        ttnn.experimental.disaggregation.export_to_protobuf_file(table, path)
-        return path
+        return serialize_prebuilt_kv_chunk_table(table=table, path=path)
