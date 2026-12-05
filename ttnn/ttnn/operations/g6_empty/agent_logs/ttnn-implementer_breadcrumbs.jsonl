@@ -1,1 +1,2 @@
 {"event":"test_run","status":"pass","test":"tests/ttnn/unit_tests/operations/g6_empty/test_g6_empty.py + eval/golden_tests/g6_empty","result":"acceptance 20 passed 2 xfailed (c3 width_sharded, Phase 0 refusal); golden 19 passed 3 xfailed","ts":"2026-12-05T03:57:38+01:00"}
+{"event":"test_run","status":"pass","test":"tests/ttnn/unit_tests/operations/g6_empty/","detail":"57 passed; golden 22/22 plain; eval_test_runner 3/22 same as phase0 (L1ProfilingError peak_total=0 on DRAM rows, harness)","ts":"2026-12-05T04:33:50+01:00"}

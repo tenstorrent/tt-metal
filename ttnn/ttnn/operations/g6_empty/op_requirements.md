@@ -26,7 +26,7 @@ TARGET − SUPPORTED is empty on every axis, so there are no generality refineme
 holds only perf work. Cost here means host-visible cost per call: device-ns is 0 by
 construction, because no program runs.
 
-### [ ] Refinement 1 — Cut host cost per call on the perf-flagged cases (c1, c3)
+### [x] Refinement 1 — Cut host cost per call on the perf-flagged cases (c1, c3)
 
 **Type**: perf
 
@@ -63,3 +63,10 @@ the same refusal classes), the registry declarations, and new storage on every c
 - Zero programs remain: `num_program_cache_entries()` is unchanged.
 - The acceptance suite and the golden suite stay green (22/22, verify_supported loud categories all 0).
 - No regression in metadata or validation behaviour on the guard set: c1 for DRAM interleaved and c3 for L1 width-sharded, plus every malformed-request case.
+
+**Outcome**: Host µs/call (quiet runs of `test_g6_empty_precision_baseline.py`, 3 runs) went from c1 12.2 to 8.8–9.0 (bound 8.8–9.1, stock 9.1–9.5), c2 12.1 to 8.8–9.0, c8 12.3 to 8.9–9.0 (one 9.44 outlier), and c3 28.6 to 22.5–23.3 (bound 22.6–23.4, stock 23.5–23.6). That is 0.97–1.02× the bare-allocation bound and 0.94–0.99× stock. Three levers did it:
+- an inlined, accept-only fast path in `validate()` that falls through to the unchanged generic gate, so every error is raised by the same code;
+- a value-keyed memo of accepted requests that returns the derived TensorSpec. It is metadata only: storage is still new on every call, and the memo is keyed on a private copy of the MemoryConfig;
+- calling the raw nanobind `allocate_tensor_on_device` (TensorSpec overload), skipping the Python FastOperation wrapper unless graph IO recording, the slow, comparison or logging runtime, or trace-allocation tracking is on.
+
+The op now beats the "bound" because the bound itself pays the wrapper and the TensorSpec build. What remains is the C++ `create_device_tensor` (~7 µs DRAM, ~21 µs c3 sharded) plus ~0.5 µs of Python call and guard plumbing, so no Python lever is left. The next step would be C++ work in the allocator (sharded buffer page mapping), which is outside this op's scope. Gate note: under `eval/eval_test_runner.sh` (EVAL_CAPTURE_L1=1) the 19 DRAM rows fail with `L1ProfilingError: peak_total=0`. This is identical at Phase 0 and is a harness limitation: a DRAM-interleaved empty touches 0 L1 bytes by spec. It is not an op defect, and the only op-side "fix" would be to allocate unneeded L1, which the spec forbids as pure cost.
