@@ -857,14 +857,39 @@ double xchg_cycles(
 }
 
 namespace {
-// ISR-6 (_cost_bands.standing_requests): request flits each NoC0 link holds while every door is backlogged, per
-// (VC, dateline) slot. A door's requests beyond REQ_DOOR_ACC fill its request tree from the door backwards (links in
-// order of distance, each split equally among the readers behind it that still have requests to place, REQ_VC_BUF per
-// slot); pass 2 caps a link pass 1 filled past NOC_LOW at NOC_LOW / slots per slot.
+// ISR-6 (_cost_bands.standing_requests / standing_at / credit_extra). A door's requests beyond REQ_DOOR_ACC fill its
+// request tree from the door backwards (links in order of distance, each split equally among the readers behind it that
+// still have requests to place, REQ_VC_BUF per (VC, dateline) slot); pass 2 caps a link pass 1 filled past NOC_LOW at
+// NOC_LOW / slots per slot. The backlog B0 stands while the readers have more than their in-flight requests left and
+// then shrinks with the door's remaining requests: B(u) = min(B0, R (1 - u) - REQ_DOOR_ACC).
+constexpr int CREDIT_NU = 32;
 using LinkKey = std::array<int, 4>;
-using SlotMap = std::map<std::pair<int, int>, double>;
+struct StandEnt {
+    uint32_t bank;
+    std::pair<int, int> slot;  // (vc, dateline)
+    double prior, put;
+};
+using DoorBR = std::map<uint32_t, std::pair<double, double>>;  // bank -> (B0, R)
 
-std::map<LinkKey, SlotMap> standing_requests(const WeightLayout& w, const Geometry& die, const Plan& pl) {
+std::pair<double, size_t> standing_at(const std::vector<StandEnt>& ents, const DoorBR& doors, double u) {
+    const double buf = double(noc::REQ_VC_BUF);
+    std::map<std::pair<int, int>, double> sl;
+    for (const auto& e : ents) {
+        const auto& [b0, R] = doors.at(e.bank);
+        const double back = std::min(b0, R * (1.0 - u) - noc::REQ_DOOR_ACC);
+        const double v = std::min(e.put, std::max(0.0, back - e.prior));
+        double& x = sl[e.slot];
+        x = std::min(buf, x + v);
+    }
+    double tot = 0.0;
+    for (const auto& [k, v] : sl) {
+        tot += v;
+    }
+    return {tot, sl.size()};
+}
+
+std::pair<std::map<LinkKey, std::vector<StandEnt>>, DoorBR> standing_requests(
+    const WeightLayout& w, const Geometry& die, const Plan& pl) {
     std::vector<std::pair<Core, uint32_t>> rd;
     rd.reserve(pl.readers.size());
     for (const auto& r : pl.readers) {
@@ -872,13 +897,17 @@ std::map<LinkKey, SlotMap> standing_requests(const WeightLayout& w, const Geomet
     }
     const auto vcs = door_vcs(w, rd, 0);
     struct Tree {
+        uint32_t bank = 0;
         int vc = 0;
         std::vector<double> q;
         std::map<std::array<int, 6>, std::vector<int>> order;
     };
     std::vector<Tree> trees;
+    DoorBR doors;
     for (uint32_t b = 0; b < 8; ++b) {
         Tree t;
+        t.bank = b;
+        double R = 0.0;
         int i = 0;
         for (const auto& r : pl.readers) {
             if (r.bank != b) {
@@ -886,6 +915,7 @@ std::map<LinkKey, SlotMap> standing_requests(const WeightLayout& w, const Geomet
             }
             const int64_t nblk = std::min<int64_t>({int64_t(C::DEPTH), int64_t(r.nb), int64_t(r.D)});
             t.q.push_back(std::max(1.0, double(nblk * int64_t(r.blk)) / std::max(1.0, r.piece)));
+            R += double(int64_t(r.blk) * r.nb) / r.piece;
             const auto rt = noc::route(0, die.ph(r.core), noc::EP_NOC0[b]);
             const auto dl = noc::req_dateline(0, rt);
             std::vector<std::pair<noc::Link, int>> hops;
@@ -905,18 +935,20 @@ std::map<LinkKey, SlotMap> standing_requests(const WeightLayout& w, const Geomet
             continue;
         }
         t.vc = int(vcs.at(b));
+        double b0 = 0.0;
+        for (double v : t.q) {
+            b0 += v;
+        }
+        doors[b] = {b0 - noc::REQ_DOOR_ACC, R};
         trees.push_back(std::move(t));
     }
     const double buf = double(noc::REQ_VC_BUF);
     auto run = [&](const std::map<LinkKey, double>& caps) {
-        std::map<LinkKey, SlotMap> cred;
+        std::map<LinkKey, std::vector<StandEnt>> cred;
         for (const auto& t : trees) {
-            double back = 0.0;
-            for (double v : t.q) {
-                back += v;
-            }
-            back -= noc::REQ_DOOR_ACC;
+            double back = doors.at(t.bank).first;
             std::vector<double> rem = t.q;
+            double prior = 0.0;
             for (const auto& [key, us] : t.order) {
                 if (back <= 0) {
                     break;
@@ -950,8 +982,8 @@ std::map<LinkKey, SlotMap> standing_requests(const WeightLayout& w, const Geomet
                 }
                 back -= put;
                 if (put > 0) {
-                    double& v = cred[l][{t.vc, key[5]}];
-                    v = std::min(buf, v + put);
+                    cred[l].push_back({t.bank, {t.vc, key[5]}, prior, put});
+                    prior += put;
                 }
             }
         }
@@ -959,24 +991,21 @@ std::map<LinkKey, SlotMap> standing_requests(const WeightLayout& w, const Geomet
     };
     const auto c1 = run({});
     std::map<LinkKey, double> cap2;
-    for (const auto& [l, sl] : c1) {
-        double tot = 0.0;
-        for (const auto& [k, v] : sl) {
-            tot += v;
-        }
+    for (const auto& [l, ents] : c1) {
+        const auto [tot, n] = standing_at(ents, doors, 0.0);
         if (tot > noc::NOC_LOW) {
-            cap2[l] = std::min(buf, double(noc::NOC_LOW) / double(sl.size()));
+            cap2[l] = std::min(buf, double(noc::NOC_LOW) / double(n));
         }
     }
-    return run(cap2);
+    return {run(cap2), doors};
 }
 
-// ISR-6 (_cost_bands.credit_extra): extra AICLK cycles per bank. A response crossing NoC0 link l holds at most
-// W = NOC_LOW - (standing request flits on l) credits there before l turns to low-throughput mode: it streams at most
-// W flits per credit loop (L_HOP + NOC_CREDIT); below the bank's own pace its time grows to flits / rate.
+// A response crossing NoC0 link l holds at most W = NOC_LOW - (standing request flits on l) credits there before l
+// turns to low-throughput mode: it streams at most W flits per credit loop (L_HOP + NOC_CREDIT); below the bank's own
+// pace its time grows to flits / rate. Evaluated at CREDIT_NU points of the stream. -> extra AICLK cycles per bank
 std::array<double, 8> credit_extra(
     const WeightLayout& w, const Geometry& die, const Plan& pl, const std::array<double, 8>& ch_b, double f) {
-    const auto cred = standing_requests(w, die, pl);
+    const auto [cred, doors] = standing_requests(w, die, pl);
     const double tl = double(noc::L_HOP + noc::NOC_CREDIT);
     std::array<double, 8> out{};
     for (uint32_t b = 0; b < 8; ++b) {
@@ -989,22 +1018,31 @@ std::array<double, 8> credit_extra(
             const double fl = double(noc::flits(r.piece));
             const double ln = r.piece / chc;
             const double pace = fl / ln;
-            double rate = pace;
+            std::vector<const std::vector<StandEnt>*> ents;
             for (const auto& l : noc::route(0, noc::EP_NOC0[b], die.ph(r.core))) {
                 if (l.kind != noc::Link::Hop) {
                     continue;
                 }
                 const auto it = cred.find(LinkKey{l.a.first, l.a.second, l.b.first, l.b.second});
                 if (it != cred.end() && !it->second.empty()) {
-                    double tot = 0.0;
-                    for (const auto& [k, v] : it->second) {
-                        tot += v;
-                    }
-                    rate = std::min(rate, std::max(1.0, double(noc::NOC_LOW) - tot) / tl);
+                    ents.push_back(&it->second);
                 }
             }
-            if (rate < pace) {
-                e += double(int64_t(r.blk) * r.nb) / r.piece * (fl / rate - ln);
+            if (ents.empty()) {
+                continue;
+            }
+            const double n = double(int64_t(r.blk) * r.nb) / r.piece;
+            for (int j = 0; j < CREDIT_NU; ++j) {
+                const double u = (j + 0.5) / CREDIT_NU;
+                double rate = pace;
+                for (const auto* el : ents) {
+                    const auto [tot, ns] = standing_at(*el, doors, u);
+                    (void)ns;
+                    rate = std::min(rate, std::max(1.0, double(noc::NOC_LOW) - tot) / tl);
+                }
+                if (rate < pace) {
+                    e += n / CREDIT_NU * (fl / rate - ln);
+                }
             }
         }
         out[b] = e;
