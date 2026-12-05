@@ -95,6 +95,10 @@ HLIST = int(os.environ.get("QSA_HLIST", "0"))
 # prologue part 2's v / gate inputs read while the owner waits on the top-k rounds (qsa_dm.hpp QSA_VGEARLY; DIET2
 # without helpers: else after the top-k)
 VGEARLY = int(os.environ.get("QSA_VGEARLY", "0"))
+# round 1 over the threshold digit's bucket only (qsa_dm.hpp QSA_BUCKET: the contributors counting-sort their keys by
+# round-1 digit while the owner gathers the round-1 histograms)
+BUCKET = int(os.environ.get("QSA_BUCKET", "0"))
+assert not (BUCKET and HLIST), "QSA_BUCKET with QSA_HLIST"
 SELORD = int(os.environ.get("QSA_SELORD", "1"))
 assert 1 <= KVR <= CHMAX, KVR
 W2 = int(os.environ.get("QSA_W2", "0"))
@@ -359,6 +363,7 @@ class QsaStage:
                 ("QSA_DUAL", str(DUAL)),
                 ("QSA_HLIST", str(HLIST)),
                 ("QSA_VGEARLY", str(VGEARLY)),
+                ("QSA_BUCKET", str(BUCKET)),
                 ("QSA_SELORD", str(SELORD)),
                 ("QSA_DIET2", str(DIET2)),
             ]
@@ -654,6 +659,7 @@ def _make_qsa_mk():
             lines.append(f"#define QSA_DUAL {DUAL}")
             lines.append(f"#define QSA_HLIST {HLIST}")
             lines.append(f"#define QSA_VGEARLY {VGEARLY}")
+            lines.append(f"#define QSA_BUCKET {BUCKET}")
             lines.append(f"#define QSA_SELORD {SELORD}")
             lines.append(f"#define QSA_DIET2 {DIET2}")
             lines += [f"#define QSA_CBOFF_{k} {v}" for k, v in CB_OFF.items()]

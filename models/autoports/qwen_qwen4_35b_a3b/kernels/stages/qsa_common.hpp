@@ -147,6 +147,12 @@ constexpr bool QSA_RED_ON = QSA_RED_MODE != 0;
 #ifndef QSA_VGEARLY
 #define QSA_VGEARLY 0
 #endif
+// bucketed round 1 (env QSA_BUCKET, default 0): a contributor's first two segments counting-sort their key indices by
+// round-1 digit (descending) while the owner gathers the round-1 histograms; the round-1 pass then reads the threshold
+// digit's bucket only (the keys above it are the bucket prefix) instead of every key. Exact (same selections).
+#ifndef QSA_BUCKET
+#define QSA_BUCKET 0
+#endif
 // contributor mailbox: per (user, round 0..3) 16 B {a, b, c, tag}
 constexpr uint32_t MB_BYTES = BMAX * 4 * 16;
 constexpr float NEG_BIG = -1.0e30f;

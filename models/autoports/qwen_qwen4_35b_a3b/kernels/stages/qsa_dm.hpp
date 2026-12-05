@@ -1167,7 +1167,9 @@ struct Seg {
 
 // send the touched bins of the local histogram (fine digits tl[0, nt); coarse = digit / 32) to the owner's at
 // (fine_w, coarse_w) with NoC atomic increments, clearing them (the histogram is all zero between rounds)
-QSA_HOT void send_hist(const Ctx& x, uint32_t owner, uint32_t fine_w, uint32_t coarse_w, uint32_t nt) {
+// (QSA_BUCKET keep: the fine bins stay for bk_prefix, the sent coarse bins get bit 31 instead of 0)
+QSA_HOT void send_hist(
+    const Ctx& x, uint32_t owner, uint32_t fine_w, uint32_t coarse_w, uint32_t nt, bool keep = false) {
     // reducer mode (Plan::red), round 1 only (its counts pile on few bins; later rounds: the pulls cost more)
     const uint32_t dst = (x.pl->red() && fine_w == H1F) ? 1 + x.a.me % NRED : owner;
     uint32_t* h = reinterpret_cast<uint32_t*>(x.scr + SCR_HIST);
@@ -1204,6 +1206,21 @@ QSA_HOT void send_hist(const Ctx& x, uint32_t owner, uint32_t fine_w, uint32_t c
             sem_inc(x.core(owner, get_semaphore(SEM_OWN)), 1);
             return;
         }
+    }
+#endif
+#if QSA_BUCKET
+    if (keep) {
+        for (uint32_t i = 0; i < nt; ++i) {
+            const uint32_t d = tl[i];
+            sem_inc(x.core(dst, own + 4 * (fine_w + d)), h[d]);
+            const uint32_t c = d >> 5;
+            const uint32_t vc = hc[c];
+            if (vc && !(vc >> 31)) {
+                sem_inc(x.core(dst, own + 4 * (coarse_w + c)), vc);
+                hc[c] = vc | 0x80000000u;
+            }
+        }
+        nt = 0;
     }
 #endif
     for (uint32_t i = 0; i < nt; ++i) {
@@ -1255,6 +1272,36 @@ __attribute__((noinline)) uint32_t wait_msg(const Ctx& x, uint32_t u, uint32_t r
     return m[2];
 }
 
+#if QSA_BUCKET
+static_assert(!QSA_HLIST, "QSA_BUCKET keeps the round-1 bins: atomics path only");
+constexpr uint32_t BK_SEGS = 2;  // bucket starts of segment i: u16 x 1024 in the histogram's upper half (bins >= 1024
+                                 // are used by round 3 only, after every segment's round-1 pass has zeroed them)
+FORCE_INLINE uint16_t* bk_starts(uint32_t* h, uint32_t i) { return reinterpret_cast<uint16_t*>(h + 1024) + 1024 * i; }
+// the segment's round-1 bins (h fine < 1024, kept by send_hist) -> bucket starts in descending digit order (every
+// digit, empty ones too: the end of bucket d is the start of bucket d - 1); clears h and hc
+QSA_HOT void bk_prefix(uint32_t* h, uint16_t* bo) {
+    uint32_t* hc = h + 2048;
+    uint32_t run = 0;
+    for (int32_t c = 31; c >= 0; --c) {
+        const uint32_t vc = hc[c] & 0x7FFFFFFFu;
+        hc[c] = 0;
+        uint16_t* o = bo + 32 * c;
+        uint32_t* hh = h + 32 * c;
+        if (vc == 0) {
+            for (uint32_t k = 0; k < 32; ++k) {
+                o[k] = run;
+            }
+            continue;
+        }
+        for (int32_t k = 31; k >= 0; --k) {
+            o[k] = run;
+            run += hh[k];
+            hh[k] = 0;
+        }
+    }
+}
+#endif
+
 QSA_HOT void nc_score(Ctx& x) {
     const Plan& p = *x.pl;
     const uint32_t lo = p.tr_lo(x.a.me), hi = p.tr_lo(x.a.me + 1);
@@ -1299,7 +1346,14 @@ QSA_HOT void nc_score(Ctx& x) {
         s.ncand = 0;
         s.done = 0;
         ts_mark(10);  // (scoring cores; owners reuse 10-13 later) extraction done
-        send_hist(x, u, H1F, H1C, nt);
+#if QSA_BUCKET
+        if (nseg <= BK_SEGS) {  // (s.done: 2 = bucket starts written, 4 = keys sorted)
+            send_hist(x, u, H1F, H1C, nt, true);
+            bk_prefix(h, bk_starts(h, nseg - 1));
+            s.done = 2;
+        } else
+#endif
+            send_hist(x, u, H1F, H1C, nt);
         ts_mark(11);
         koff += nk;
         trl += s.n;
@@ -1310,6 +1364,26 @@ QSA_HOT void nc_score(Ctx& x) {
         red_push(x);
     }
 #endif
+#if QSA_BUCKET
+    // while the owners gather round 1: each bucketed segment's key indices into seli by digit (descending; within a
+    // digit in key order), unless its round-1 digit is already here (then the plain pass)
+    for (uint32_t i = 0; i < nseg && i < BK_SEGS; ++i) {
+        Seg& s = seg[i];
+        volatile tt_l1_ptr uint32_t* m = w32(x.scr + SCR_MBOX + (s.u * 4) * 16);
+        invalidate_l1_cache();
+        if (m[3] == 1) {
+            continue;
+        }
+        uint16_t* bo = bk_starts(h, i);
+        const uint32_t* kp = keys + s.koff;
+        uint16_t* sp = seli + s.koff;
+        for (uint32_t j = 0; j < s.nkeys; ++j) {
+            sp[bo[(kp[j] >> 21) & 1023]++] = j;  // -> bo[d] = the end of bucket d
+        }
+        s.done = 6;
+    }
+    ts_mark(14);
+#endif
     // rounds r = 1, 2, 3: the digit b of round r - 1 -> definite selections (digit > b) / candidates (digit == b),
     // then (not final) the round-r histogram of the candidates' next digit, or (final: the owner's flag, always after
     // the last digit) the report (selected, ties) to the owner
@@ -1318,14 +1392,36 @@ QSA_HOT void nc_score(Ctx& x) {
         const uint32_t sh1 = r == 1 ? 11 : 0, m1 = r == 1 ? 1023 : 2047;
         for (uint32_t i = 0; i < nseg; ++i) {
             Seg& s = seg[i];
-            if (s.done) {
+            if (s.done & 1) {
                 continue;
             }
             uint32_t b, krem;
             const bool fin = wait_msg(x, s.u, r - 1, b, krem) != 0;
             uint32_t nt = 0, nc = 0;
             const uint32_t n = r == 1 ? s.nkeys : s.ncand;
-            if (r == 1) {  // every key: a tight pass (most keys are below the digit; locals, no Seg / generic shifts)
+#if QSA_BUCKET
+            if (r == 1 && (s.done & 4)) {  // the digit's bucket only; the keys above it are seli[0, start)
+                const uint16_t* bo = bk_starts(h, i);
+                const uint32_t st = b == 1023 ? 0 : bo[b + 1], en = bo[b];
+                const uint32_t* kp = keys + s.koff;
+                const uint16_t* sp = seli + s.koff;
+                uint16_t* cp = cand + s.koff;
+                for (uint32_t q = st; q < en; ++q) {
+                    const uint32_t j = sp[q];
+                    cp[nc++] = j;
+                    if (!fin) {
+                        const uint32_t d2 = (kp[j] >> 11) & 1023;
+                        if (h[d2]++ == 0) {
+                            tl[nt++] = d2;
+                        }
+                        hc[d2 >> 5]++;
+                    }
+                }
+                s.nsel = st;
+            } else
+#endif
+                if (r ==
+                    1) {  // every key: a tight pass (most keys are below the digit; locals, no Seg / generic shifts)
                 const uint32_t klo = b << 21, khi = (b + 1) << 21;  // digit = bits 30..21: compare the masked key
                 const uint32_t* kp = keys + s.koff;
                 uint16_t* sp = seli + s.koff;
@@ -1369,6 +1465,15 @@ QSA_HOT void nc_score(Ctx& x) {
                 }
             }
             s.ncand = nc;
+#if QSA_BUCKET
+            if (r == 1 && (s.done & 2)) {  // bins >= 1024 zero again before round 3's 11-bit histogram
+                uint32_t* z = h + 1024 + 512 * i;
+                for (uint32_t w = 0; w < 512; ++w) {
+                    z[w] = 0;
+                }
+                s.done = 0;
+            }
+#endif
             if (!fin) {
                 ts_mark(12);
                 send_hist(x, s.u, r == 1 ? H2F : H3F, r == 1 ? H2C : H3C, nt);
