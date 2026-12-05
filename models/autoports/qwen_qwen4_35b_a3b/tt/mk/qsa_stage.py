@@ -100,6 +100,8 @@ VGEARLY = int(os.environ.get("QSA_VGEARLY", "0"))
 BUCKET = int(os.environ.get("QSA_BUCKET", "0"))
 # round-1 key pass in blocks of 8 keys (qsa_dm.hpp QSA_UNROLL)
 UNROLL = int(os.environ.get("QSA_UNROLL", "0"))
+# per-user attention start instead of barrier 2 (qsa_dm.hpp QSA_EARLYATT)
+EARLYATT = int(os.environ.get("QSA_EARLYATT", "0"))
 assert not (BUCKET and HLIST), "QSA_BUCKET with QSA_HLIST"
 SELORD = int(os.environ.get("QSA_SELORD", "1"))
 assert 1 <= KVR <= CHMAX, KVR
@@ -367,6 +369,7 @@ class QsaStage:
                 ("QSA_VGEARLY", str(VGEARLY)),
                 ("QSA_BUCKET", str(BUCKET)),
                 ("QSA_UNROLL", str(UNROLL)),
+                ("QSA_EARLYATT", str(EARLYATT)),
                 ("QSA_SELORD", str(SELORD)),
                 ("QSA_DIET2", str(DIET2)),
             ]
@@ -694,6 +697,7 @@ def _make_qsa_mk():
             lines.append(f"#define QSA_VGEARLY {VGEARLY}")
             lines.append(f"#define QSA_BUCKET {BUCKET}")
             lines.append(f"#define QSA_UNROLL {UNROLL}")
+            lines.append(f"#define QSA_EARLYATT {EARLYATT}")
             lines.append(f"#define QSA_SELORD {SELORD}")
             lines.append(f"#define QSA_DIET2 {DIET2}")
             lines += [f"#define QSA_CBOFF_{k} {v}" for k, v in CB_OFF.items()]

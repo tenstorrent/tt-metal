@@ -45,6 +45,7 @@ constexpr uint32_t SCR_SELST = 10368;    // contributor: its final page ids (+ 1
 constexpr uint32_t SCR_BTS = 12544;      // score: page-table entries of this core's tile rows (MAXTR words)
 constexpr uint32_t SCR_BTT = 13632;      // score: page-table read staging (MAXTR words + 64 B)
 constexpr uint32_t SCR_SELL = 14784;     // attention: the partial's slice of the owner's selection (8 CHMAX words)
+constexpr uint32_t SCR_URDY = 15040;     // QSA_EARLYATT: per user (BMAX words) the count of its ready signals
 constexpr uint32_t SCR_QRDY = 15296;     // W4: word 0 set (by the q core, after its part 2) when its Q is final;
                                          // word 4: the q core's staging of the value 1
 constexpr uint32_t SCR_HIST = 15360;     // contributor histogram: 2048 fine + 64 coarse words
@@ -773,6 +774,32 @@ __attribute__((noinline)) void br_read_q(const Ctx& x, uint32_t qc) {
 }
 
 // attention gathers of this core's chunks; one OP_ATT per partial
+#if QSA_EARLYATT
+// (in place of barrier 2) this core's top-k and prologue work is done: for the user it owns and the user whose
+// prologue part 2 it ran, one increment of that user's ready word on every core holding a partial of it. A user is
+// ready at 1 + hlp increments (owner; + the q core; + the gates core): its selection, Q, cache rows and the owner's
+// stacks are final.
+__attribute__((noinline)) void signal_ready(const Ctx& x, bool own) {
+    const Plan& p = *x.pl;
+    uint32_t mm;
+    const uint32_t a = own ? x.a.me : p.B, b = p.p2_user(x.a.me, mm);
+    for (uint32_t r = 0; r < 2; ++r) {
+        const uint32_t v = r == 0 ? a : b;
+        if (v >= p.B || (r == 1 && v == a)) {
+            continue;
+        }
+        const UserPlan& up = p.u[v];
+        for (uint32_t c = 0; c < p.NC; ++c) {
+            const uint32_t lo = p.ch_lo(c), hi = p.ch_lo(c + 1);
+            if (lo < up.ch0 + up.nch && hi > up.ch0) {
+                sem_inc(x.core(c, x.scr + SCR_URDY + 4 * v), 1);
+            }
+        }
+    }
+    noc_async_atomic_barrier();
+}
+#endif
+
 __attribute__((noinline)) void br_attend(Ctx& x) {
     const Plan& p = *x.pl;
     const uint32_t lo = p.ch_lo(x.a.me), hi = p.ch_lo(x.a.me + 1);
@@ -804,6 +831,14 @@ __attribute__((noinline)) void br_attend(Ctx& x) {
         const bool keepq = QSA_KEEPQ && k1 < up.nch && up.ch0 + k1 < hi;
         const bool newq = !QSA_KEEPQ || u != x.q_u;
         x.q_u = keepq ? u : 0xFFFFFFFF;
+#if QSA_EARLYATT
+        if (p.any_sparse && !p.w4()) {  // user u's selection, Q, cache rows and stacks are final
+            volatile tt_l1_ptr uint32_t* rdy = w32(x.scr + SCR_URDY + 4 * u);
+            while (rdy[0] < 1 + p.hlp) {
+                invalidate_l1_cache();
+            }
+        }
+#endif
         push_cmd(OP_ATT, nch, (masked ? 1 : 0) | (keepq ? 2 : 0));
         if (x.qpre) {  // W4: Q read before barrier 2 (its barrier below)
             x.qpre = 0;
@@ -928,6 +963,11 @@ FORCE_INLINE void qsa_brisc(const DmArgs& args) {
         if (p.w4()) {  // cleared before barrier 1; the q core sets it after barrier 1
             w32(x.scr + SCR_QRDY)[0] = 0;
         }
+#if QSA_EARLYATT
+        for (uint32_t i = 0; i < BMAX; ++i) {  // (cleared before barrier 1: the signals come after it)
+            w32(x.scr + SCR_URDY)[i] = 0;
+        }
+#endif
         if (p.any_sparse) {
             br_prefetch(x);
         }
@@ -982,7 +1022,12 @@ FORCE_INLINE void qsa_brisc(const DmArgs& args) {
                 br_read_q(x, p.qcore(0));  // overlaps barrier 2 (Q is read only once the q core says it is final)
                 x.qpre = 1;
             }
-            global_barrier(x, ++x.nbar);
+#if QSA_EARLYATT
+            if (!p.w4()) {  // no barrier 2: each user's attention starts once its owner / q / gates cores are here
+                signal_ready(x, own);
+            } else
+#endif
+                global_barrier(x, ++x.nbar);
             sem_inc_local(SEM_BR);
             ts_mark(6);
         }
