@@ -1226,12 +1226,11 @@ double out_write_cycles(
     uint32_t Mt, uint32_t Nt, uint32_t pcm, uint32_t pcn, bool tr, uint32_t nt0, uint32_t Nt_out, uint32_t perm,
     const std::vector<int>& phys_x) {
     const auto& [d, links] = out_write_loads(Mt, Nt, pcm, pcn, tr, nt0, Nt_out, perm, phys_x);
-    // the write barrier per subblock serializes a door-ended link's pass-through pages behind its eject pages; the
-    // flush-only writer (perm > 0, AMM_OUT_PERM_WB) shares the link across both VCs (_cost2d.out_write_cycles)
+    // a door-ended link's pass-through pages queue behind its eject pages' door time (_cost2d.out_write_cycles)
     const double dc = C::WR_DOOR_CYC, fc = C::WR_FLIT_CYC;
     double mx = double(d) * dc;
     for (const auto& [e, p] : links) {
-        mx = std::max(mx, perm ? std::max(double(e) * dc, double(e + p) * fc) : double(e) * dc + double(p) * fc);
+        mx = std::max(mx, double(e) * dc + double(p) * fc);
     }
     return mx;
 }

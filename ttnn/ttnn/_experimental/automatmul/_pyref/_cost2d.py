@@ -697,19 +697,13 @@ def out_write_pages(Mt, Nt, pcm, pcn, tr, nt0, Nt_out, perm, phys_x):
 
 def out_write_cycles(Mt, Nt, pcm, pcn, tr, nt0, Nt_out, perm, phys_x):
     """ISR-7d: AICLK cycles of the write phase's pacing resource (2 KB pages): the busiest door, WR_DOOR_CYC per page, or
-    the busiest link, whose pages each take WR_FLIT_CYC flit cycles. With tt-metal's write barrier per subblock (the
-    writers of every layout but an in-place weight's) a subblock's pages span both doors of the row and the writer
-    issues its next subblock only once all of them are acknowledged: on a link that ends at a door, the pages passing
-    through wait behind the eject pages' door time, so the link's time is eject x WR_DOOR_CYC + pass-through x
-    WR_FLIT_CYC. The flush-only writer (AMM_OUT_PERM_WB, perm > 0) does not wait for the acknowledgements: both VCs
-    share the link, max(eject x WR_DOOR_CYC, all x WR_FLIT_CYC)."""
+    the busiest link. A page that leaves a link into its door is held by the door, WR_DOOR_CYC; a page passing through
+    takes its WR_FLIT_CYC flit cycles; on a door-ended link the pass-through pages queue behind the eject pages (a
+    writer's next pages wait for its previous ones: tt-metal's barrier per subblock, and the single request queue of
+    a writer's NoC), so the link's time is eject x WR_DOOR_CYC + pass-through x WR_FLIT_CYC."""
     d, links = out_write_loads(Mt, Nt, pcm, pcn, tr, nt0, Nt_out, perm, phys_x)
     dc, fc = C["WR_DOOR_CYC"], C["WR_FLIT_CYC"]
-    if perm:
-        lc = max([max(e * dc, (e + p) * fc) for e, p in links], default=0.0)
-    else:
-        lc = max([e * dc + p * fc for e, p in links], default=0.0)
-    return max(d * dc, lc)
+    return max(d * dc, max([e * dc + p * fc for e, p in links], default=0.0))
 
 
 def writer_subblock_cycles(mem, st, cores, nbx, nby, writer=None):
