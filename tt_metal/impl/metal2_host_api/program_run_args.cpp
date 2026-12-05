@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <set>
 #include <span>
@@ -883,41 +884,50 @@ const MeshTensor* FindBoundTensor(
     return it->second;
 }
 
-// Write each per-node TensorBinding's base address into the RTA buffer of every node `kernel` runs on,
-// at the handle's addr_rta_offset. Bindings whose tensor is absent from tensor_by_param are left
-// untouched unless require_all is set (partial updates omit them).
-// Pre-condition: every node of the kernel has its RTA buffer allocated (it holds the per-node section).
+// Write `value_on(node)` into word `word` of the RTA buffer of every node `kernel` runs on.
+// Pre-condition: every node of the kernel has an RTA buffer that holds `word` (it holds the per-node binding
+// section).
+void WritePerNodeBindingRtaWord(
+    Kernel& kernel,
+    const TensorBindingHandle& handle,
+    uint32_t word,
+    std::string_view kernel_name,
+    const std::function<uint32_t(const CoreCoord& node)>& value_on) {
+    for (const CoreCoord& node : kernel.logical_cores()) {
+        const uint32_t value = value_on(node);
+        RuntimeArgsData& rta = kernel.runtime_args_data(node);
+        TT_FATAL(
+            rta.data() != nullptr && word < rta.size(),
+            "Internal error: kernel '{}' node {} RTA buffer has no slot for per-node tensor binding '{}'.",
+            kernel_name,
+            node.str(),
+            handle.accessor_name);
+        rta[word] = value;
+    }
+}
+
+// Write the base address of the per-node tensor bound to `handle` into the RTA buffer of every node `kernel`
+// runs on, at the handle's addr_rta_offset.
 //
 // NOTE: As with the CRTA path, the address comes from the MeshTensor's reference buffer, which assumes
 // every device in the mesh places the tensor at the same per-node addresses.
-void PatchPerNodeBindingRtas(
-    Kernel& kernel,
-    const std::unordered_map<std::string, const MeshTensor*>& tensor_by_param,
-    std::string_view kernel_name,
-    bool require_all) {
-    for (const auto& handle : kernel.tensor_binding_handles()) {
-        if (!handle.is_per_node) {
-            continue;
-        }
-        const MeshTensor* tensor = FindBoundTensor(handle, tensor_by_param, require_all);
-        if (tensor == nullptr) {
-            continue;
-        }
-        const Buffer* buffer = tensor->mesh_buffer().get_reference_buffer();
-        TT_FATAL(
-            buffer != nullptr,
-            "Tensor argument for per-node TensorParameter '{}' has no backing Buffer.",
-            handle.tensor_parameter_name);
-        // TensorSpec validation already pins the per-node allocation flag (it is part of MemoryConfig equality),
-        // so this only trips if the buffer disagrees with its own tensor's MemoryConfig.
-        TT_FATAL(
-            experimental::per_core_allocation::is_per_core_allocation(*buffer),
-            "Tensor argument for per-node TensorParameter '{}' is backed by a Buffer that is not per-node allocated.",
-            handle.tensor_parameter_name);
-        AssertBoundRegionSize(handle, *tensor);
-        const auto& node_addresses = experimental::per_core_allocation::get_per_core_addresses(*buffer);
-        const uint32_t word = handle.addr_rta_offset / sizeof(uint32_t);
-        for (const CoreCoord& node : kernel.logical_cores()) {
+void PatchPerNodeAddressRta(
+    Kernel& kernel, const TensorBindingHandle& handle, const MeshTensor& tensor, std::string_view kernel_name) {
+    const Buffer* buffer = tensor.mesh_buffer().get_reference_buffer();
+    TT_FATAL(
+        buffer != nullptr,
+        "Tensor argument for per-node TensorParameter '{}' has no backing Buffer.",
+        handle.tensor_parameter_name);
+    // TensorSpec validation already pins the per-node allocation flag (it is part of MemoryConfig equality),
+    // so this only trips if the buffer disagrees with its own tensor's MemoryConfig.
+    TT_FATAL(
+        experimental::per_core_allocation::is_per_core_allocation(*buffer),
+        "Tensor argument for per-node TensorParameter '{}' is backed by a Buffer that is not per-node allocated.",
+        handle.tensor_parameter_name);
+    AssertBoundRegionSize(handle, tensor);
+    const auto& node_addresses = experimental::per_core_allocation::get_per_core_addresses(*buffer);
+    WritePerNodeBindingRtaWord(
+        kernel, handle, handle.addr_rta_offset / sizeof(uint32_t), kernel_name, [&](const CoreCoord& node) {
             auto a_it = node_addresses.find(node);
             TT_FATAL(
                 a_it != node_addresses.end(),
@@ -933,15 +943,28 @@ void PatchPerNodeBindingRtas(
                 handle.tensor_parameter_name,
                 address,
                 node.str());
-            RuntimeArgsData& rta = kernel.runtime_args_data(node);
-            TT_FATAL(
-                rta.data() != nullptr && word < rta.size(),
-                "Internal error: kernel '{}' node {} RTA buffer has no slot for per-node tensor binding '{}'.",
-                kernel_name,
-                node.str(),
-                handle.accessor_name);
-            rta[word] = static_cast<uint32_t>(address);
+            return static_cast<uint32_t>(address);
+        });
+}
+
+// Write the per-node RTA words of each TensorBinding of `kernel` into the RTA buffer of every node the kernel
+// runs on. Bindings whose tensor is absent from tensor_by_param are left untouched unless require_all is set
+// (partial updates omit them).
+// Pre-condition: every node of the kernel has its RTA buffer allocated (it holds the per-node section).
+void PatchPerNodeBindingRtas(
+    Kernel& kernel,
+    const std::unordered_map<std::string, const MeshTensor*>& tensor_by_param,
+    std::string_view kernel_name,
+    bool require_all) {
+    for (const auto& handle : kernel.tensor_binding_handles()) {
+        if (!handle.is_per_node) {
+            continue;
         }
+        const MeshTensor* tensor = FindBoundTensor(handle, tensor_by_param, require_all);
+        if (tensor == nullptr) {
+            continue;
+        }
+        PatchPerNodeAddressRta(kernel, handle, *tensor, kernel_name);
     }
 }
 
