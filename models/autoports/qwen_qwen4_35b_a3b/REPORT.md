@@ -144,6 +144,8 @@ fixed 03:35Z so run_cost.py can attribute items).
   real prefill between capture and replay). Generator decode on golden P200 state: KL 0.034/0.010/0.000/0.002,
   top-1 4/4 (was 1.30, wrong). Also ruled out on the way: recapture, tile_src, the in_proj gather (rounding variant).
 
+- 04:39Z serve_b16 died at startup: DRAM OOM in the 8K prefill warm-up (needed 68 MB/bank set, 8.9 MB free). gen_core.dram_plan underestimated GDN state (+0.9 GB) and prefill (+0.2 GB) per chip at B=16. Requeued with QWEN4_KV_POOL_TOKENS=655360 (10 full 64K requests); dram_plan to be recalibrated from measured peaks. While cancelling a duplicate, the generator agent killed a devjob wrapper just after it took the board, then stopped its own orphaned server by hand (no tt-smi reset; the next job ran normally). Rule added: check a job has not started before cancelling it.
+
 ## Denied actions (recorded, not retried)
 - `git commit --no-verify` (to stop pre-commit stashes wiping other agents' edits): denied as undermining oversight.
   Hooks kept; agents commit only their own paths with explicit `git add <files>`.
