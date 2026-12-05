@@ -5,7 +5,8 @@
 Every case runs tt-run in mock mode with two ranks on this host, with the C++ probe ``rank_cpu_affinity_probe`` as the
 rank program. The probe reports the CPUs its process and its threads may run on, and the CPUs its threads ran on while
 busy. Two mock setups: one descriptor that a T3K split 2x2 shares (one Phase 1 process), and a two-host mapping (two
-Phase 1 processes on this host, each reporting its cores).
+Phase 1 processes on this host, each reporting its cores). A run that cannot give each rank its own cores fails before
+any rank runs.
 """
 
 from __future__ import annotations
@@ -59,8 +60,8 @@ def usable_cores(exclude: set[int] = frozenset()) -> set[frozenset[int]]:
     return {core for core in physical_cores(allowed) if core <= allowed and not core & exclude}
 
 
-def run_ranks(setup: tuple[Path, Path], *ttrun_args: str) -> list[set[int]]:
-    """Launch the probe through tt-run and return each rank's allowed CPUs, by rank."""
+def launch(setup: tuple[Path, Path], *ttrun_args: str) -> tuple[int, str]:
+    """Launch the probe through tt-run and return its exit code and output."""
     mgd, mock_cluster = setup
     cmd = [
         sys.executable,
@@ -76,8 +77,13 @@ def run_ranks(setup: tuple[Path, Path], *ttrun_args: str) -> list[set[int]]:
         str(PROBE),
     ]
     result = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, timeout=600)
-    output = result.stdout + result.stderr
-    assert result.returncode == 0, output[-6000:]
+    return result.returncode, result.stdout + result.stderr
+
+
+def run_ranks(setup: tuple[Path, Path], *ttrun_args: str) -> list[set[int]]:
+    """Launch the probe through tt-run and return each rank's allowed CPUs, by rank."""
+    returncode, output = launch(setup, *ttrun_args)
+    assert returncode == 0, output[-6000:]
     reports = {int(m[1]): m for m in PROBE_LINE.finditer(output)}
     assert sorted(reports) == list(range(RANKS)), output[-6000:]
     allowed = []
@@ -101,14 +107,20 @@ def assert_split(allowed: list[set[int]], cores: set[frozenset[int]]) -> None:
     assert set().union(*shares) == cores
 
 
+def assert_fails(message: str, setup: tuple[Path, Path], *ttrun_args: str) -> str:
+    returncode, output = launch(setup, *ttrun_args)
+    assert returncode != 0 and message in output, output[-6000:]
+    assert PROBE_LINE.search(output) is None, "a rank ran"
+    return output
+
+
 @pytest.mark.parametrize("setup", [SPLIT_T3K, DUAL_HOST], ids=["one_phase1_process", "two_phase1_processes"])
 def test_ranks_get_their_own_cores(setup):
     cores = usable_cores()
-    allowed = run_ranks(setup)
     if len(cores) < RANKS * MIN_CORES_PER_RANK:
-        assert all(cpus == os.sched_getaffinity(0) for cpus in allowed), "too few cores to split: ranks run unbound"
+        assert_fails("could not give every rank", setup)
     else:
-        assert_split(allowed, cores)
+        assert_split(run_ranks(setup), cores)
 
 
 def test_excluded_cpus_are_left_out():
@@ -118,6 +130,22 @@ def test_excluded_cpus_are_left_out():
         pytest.skip("too few cores to split after the exclusion")
     allowed = run_ranks(DUAL_HOST, "--rank-cpu-exclude", ",".join(map(str, sorted(excluded))))
     assert_split(allowed, cores)
+
+
+def test_too_few_cores_after_the_exclusion_fails_before_any_rank_runs():
+    """Keeping one core fewer than the ranks need leaves a rank short, and the Phase 1 log names the host."""
+    cores = sorted(usable_cores(), key=min)
+    kept = RANKS * MIN_CORES_PER_RANK - 1
+    if len(cores) <= kept:
+        pytest.skip("this host already has too few cores")
+    excluded = sorted(cpu for core in cores[kept:] for cpu in core)
+    output = assert_fails("could not give every rank", DUAL_HOST, "--rank-cpu-exclude", ",".join(map(str, excluded)))
+    assert f"has {kept} usable cores for {RANKS} ranks" in output
+
+
+def test_excluding_a_cpu_the_host_lacks_fails():
+    missing = max(os.sched_getaffinity(0)) + 4096
+    assert_fails("does not have", DUAL_HOST, "--rank-cpu-exclude", str(missing))
 
 
 def test_binding_none_leaves_ranks_unbound():

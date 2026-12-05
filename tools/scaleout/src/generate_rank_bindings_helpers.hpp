@@ -322,11 +322,24 @@ inline void write_rankfile(
 
     std::vector<std::string> core_slots(sorted_bindings.size());
     bool bind = !host_cores.empty();
-    for (const auto& [hostname, ranks] : ranks_on_host) {
+    for (auto host = ranks_on_host.begin(); bind && host != ranks_on_host.end(); ++host) {
+        const auto& [hostname, ranks] = *host;
         const auto cores = host_cores.find(get_actual_hostname(hostname));
-        const auto runs = cores == host_cores.end() ? std::vector<std::vector<int>>{}
-                                                    : split_cores_among_ranks(cores->second, ranks.size());
+        if (cores == host_cores.end()) {
+            log_warning(
+                tt::LogFabric, "Rankfile leaves ranks unbound: no Phase 1 process reported host {}'s cores", hostname);
+            bind = false;
+            break;
+        }
+        const auto runs = split_cores_among_ranks(cores->second, ranks.size());
         if (runs.empty()) {
+            log_warning(
+                tt::LogFabric,
+                "Rankfile leaves ranks unbound: host {} has {} usable cores for {} ranks, fewer than {} per rank",
+                hostname,
+                cores->second.size(),
+                ranks.size(),
+                kMinCoresPerRank);
             bind = false;
             break;
         }
@@ -336,11 +349,6 @@ inline void write_rankfile(
     }
     if (bind) {
         log_info(tt::LogFabric, "Rankfile binds each rank to its own cores");
-    } else if (!host_cores.empty()) {
-        log_info(
-            tt::LogFabric,
-            "Rankfile leaves ranks unbound: a host has fewer than {} usable cores per rank",
-            kMinCoresPerRank);
     }
 
     for (std::size_t i = 0; i < sorted_bindings.size(); ++i) {

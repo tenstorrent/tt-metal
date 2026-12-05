@@ -513,6 +513,12 @@ std::vector<int> usable_logical_cores(const std::string& exclude) {
         hwloc_topology_destroy(topology);
         throw std::invalid_argument("--cpu-exclude is not a CPU list: " + exclude);
     }
+    if (!hwloc_bitmap_isincluded(excluded.get(), hwloc_topology_get_complete_cpuset(topology))) {
+        hwloc_topology_destroy(topology);
+        throw std::invalid_argument(
+            "--cpu-exclude " + exclude + " names CPUs that host " + get_actual_hostname("localhost") +
+            " does not have");
+    }
 
     std::vector<int> cores;
     for (hwloc_obj_t core = hwloc_get_next_obj_by_type(topology, HWLOC_OBJ_CORE, nullptr); core != nullptr;

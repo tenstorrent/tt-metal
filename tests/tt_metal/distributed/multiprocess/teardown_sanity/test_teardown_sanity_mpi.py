@@ -375,6 +375,8 @@ def phase1_cmd(tree: Path, ttrun_extra: tuple = ()) -> list:
         "--mock-cluster-rank-binding",
         str(MAPPING),
         "--force-rediscovery",
+        "--rank-cpu-binding",
+        "none",
         "--mpi-args",
         "--allow-run-as-root --oversubscribe -x PROBE_SCENARIO -x PROBE_VICTIM -x PROBE_NP -x PROBE_PIDDIR",
         "/bin/true",  # Phase 2's program: never reached, Phase 1 ends the job

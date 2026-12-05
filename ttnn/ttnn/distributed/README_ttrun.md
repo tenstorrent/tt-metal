@@ -264,21 +264,28 @@ rank 0=host-a slot=0-7
 rank 1=host-a slot=8-15
 ```
 
-A host with one rank gets all its cores. When any host would give its ranks fewer than two cores each, as in
-oversubscribed CPU-only runs, the rankfile names only each rank's index on its host and tt-run passes `--bind-to none`,
-leaving the ranks unbound. A `--bind-to` in `--mpi-args` replaces tt-run's choice, and `--oversubscribe` turns the
-binding off. Slots are hwloc logical core indexes (`lstopo -l`), the numbering Open MPI rankfiles use.
+A host with one rank gets all its cores. Slots are hwloc logical core indexes (`lstopo -l`), the numbering Open MPI
+rankfiles use.
+
+Binding is the default (`--rank-cpu-binding cores`), and a run that cannot bind every rank fails before any rank
+starts, saying why:
+- a host has fewer than two usable cores per rank (the Phase 1 log names the host), as in mock runs that put many
+  ranks on one machine;
+- `--oversubscribe` in `--mpi-args`, which turns Open MPI's binding off;
+- a `--bind-to` in `--mpi-args`, which replaces it;
+- `TT_METAL_NUMA_BASED_AFFINITY=1`, which binds device worker threads across every host CPU.
+
+Pass `--rank-cpu-binding none` to run such jobs with the ranks unbound.
+
+- `--rank-cpu-exclude 1,2` leaves the listed CPUs and the rest of their cores out of every rank's share on every
+  host, for example cores a storage client keeps busy. Takes a Linux CPU list (`1,2`, `0-3`). Naming a CPU a host
+  does not have is an error, as is combining it with `--rank-cpu-binding none`.
 
 The Phase 1 cache key includes the CPUs tt-run may use on the launching host, so a run with a different CPU set there
 writes a new rankfile. If the CPUs a job may use change on another host, pass `--force-rediscovery`.
 
-- `--rank-cpu-exclude 1,2` leaves the listed CPUs and the rest of their cores out of every rank's share on every
-  host, for example cores a storage client keeps busy. It applies when the rankfile binds the ranks. Takes a Linux
-  CPU list (`1,2`, `0-3`). It is an error together with `--rank-cpu-binding none` or
-  `TT_METAL_NUMA_BASED_AFFINITY=1`.
-- `--rank-cpu-binding none` leaves ranks unbound.
-
-`--rank-binding` runs have no Phase 1, so tt-run does not bind their ranks.
+`--rank-binding` runs have no Phase 1 to give each rank its cores, so tt-run leaves their binding as it was; only
+`--rank-cpu-binding none` applies there.
 
 ## Launcher Selection and Exit Codes
 
