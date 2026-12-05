@@ -37,18 +37,18 @@ _ASSIGNMENTS = ("cyclic", "contiguous")
 # output write of READER_*_SHARE / SHARE_DEN of the tiles itself (evenly spread); the writer (BRISC / NoC1)
 # issues the rest. 0 = writer writes all (the R1 shape, byte-identical schedule on the writer side).
 SHARE_DEN = 4  # granularity of both shares (single source)
-READER_ZERO_SHARE = 0  # zero-class tiles: written from the reader's own zero page, while its reads fly
-READER_NZ_SHARE = 0  # keep/edge tiles: written by the reader straight from their CB slots after its barrier
+READER_ZERO_SHARE = 0  # zero-class tiles from the reader's zero page; R2: any share > 0 measured +12-35% on c1
+READER_NZ_SHARE = 2  # keep (and non-split edge) tiles from their CB slots after the reader's barrier; R2: c2 -11%
 # Edge-mask placement: "reader" = the reader clears every edge tile before its push (Phase 0 / R1);
 # "owner" = whichever RISC writes an edge tile clears it just before writing it;
 # "split" = each edge tile is halved: the reader clears + writes rows 0-15 (NoC0), the writer rows 16-31 (NoC1).
-EDGE_MASK_RISC = "reader"
+EDGE_MASK_RISC = "split"  # R2: c1 / c4 -20% (the RISC-V edge clear was the critical stage on diagonal cores)
 _EDGE_MASK = {"reader": 0, "owner": 1, "split": 2}  # kernel CT encoding (g6_triu::EdgeMask)
 
 # CB slots (semantic names).
 CB_INPUT_TILES = 0
 CB_ZERO_TILE = 1  # writer's zero page
-CB_ZERO_TILE_READER = 2  # reader's zero page (allocated only when READER_ZERO_SHARE > 0)
+CB_ZERO_TILE_READER = 2  # reader's zero page (allocated only when READER_ZERO_SHARE > 0 or EDGE_MASK_RISC == "split")
 
 # Common runtime-arg slots (per-call values).
 _COMMON_ADDR = 0  # reader: input address, writer: output address

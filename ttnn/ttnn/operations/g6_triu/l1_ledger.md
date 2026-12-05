@@ -7,6 +7,7 @@ Schema: `.claude/references/l1-footprint-discipline.md`. Block axis: the flat ou
 |----|------------------|----------|-----------------|-------------|----------|----------|----------|-----------------------|
 | cb_input_tiles | `block_tiles * eff_depth` | `block_tiles` per block in flight; `block_tiles * eff_depth` when the reader is one block ahead | `{flat_tile: spans → block_tiles; batch/tile_row/tile_col: folded into flat_tile}` | bfloat16 (dataflow-only payload, never in DEST) | reader | writer | whole kernel | Cannot share with cb_zero_tile: concurrent lifetime and different producer (reader vs writer). Capacity > keep/edge live set because zero-tile slots stay unused: slot = list position keeps every push/pop at the nominal `block_tiles` (ring-wrap invariant); compacting slots would make pushes variable. Depth 2 only when `num_blocks > 1` (`eff_depth`), else 1 |
 | cb_zero_tile | 1 (constant: one +0.0 tile) | 1 | `{flat_tile: streams (every zero tile of every block writes from this one page); batch/tile_row/tile_col: folded}` | bfloat16 (bits 0x0000) | writer | writer | whole kernel (filled once, never popped) | Cannot share with cb_input_tiles (concurrent lifetime, other producer). Not replaced by writing straight from MEM_ZEROS: that region is 512 B, so each zero tile would be 4 NoC writes instead of one whole-page write (catalog `tile_reorder`) |
+| cb_zero_tile_reader (R2) | 1 (constant: one +0.0 tile); allocated only when `READER_ZERO_SHARE > 0` or `EDGE_MASK_RISC == "split"` (default since R2) | 1 | `{flat_tile: streams (reader-owned zero tiles and the all-zero faces of the reader's edge halves); batch/tile_row/tile_col: folded}` | bfloat16 (bits 0x0000) | reader | reader | whole kernel (filled once, never popped) | Cannot share with cb_zero_tile: that page is produced and consumed by the writer, and a second consumer of one CB on another RISC breaks single-producer/single-consumer; 2 KB is cheaper than a cross-RISC handshake. Cannot share with cb_input_tiles (concurrent lifetime) |
 
 ## Symbol table
 
@@ -22,8 +23,10 @@ Schema: `.claude/references/l1-footprint-discipline.md`. Block axis: the flat ou
 
 ## Total per-core footprint
 
-`L1 = page_bytes * (block_tiles * eff_depth + 1)` — the `block_tiles * eff_depth` term scales with
-the block-extent and depth knobs, the `+1` is constant. Bounded by `2048 * (328*2 + 1) = 1345536 B ≤ 1347776 B`
+`L1 = page_bytes * (block_tiles * eff_depth + zero_pages)` — the `block_tiles * eff_depth` term scales with
+the block-extent and depth knobs; `zero_pages` ∈ {1, 2} is constant per plan (writer page unless the reader owns all
+zero writes and edges are not split, reader page when it owns zero writes or edges are split; 2 at the R2 defaults).
+Before R2 it was the `+1` below. Bounded by `2048 * (328*2 + 1) = 1345536 B ≤ 1347776 B`
 for any shape. Golden shapes (one block per core, `eff_depth = 1`): with a 110-core grid, c2 =
 `2048 * (38 + 1) = 79872 B`, c1/c4 = `2048 * (3 + 1) = 8192 B` at Phase 0, `2048 * (4 + 1) = 10240 B` since R1 (64 cores x 4 tiles), c3 = `2048 * 2 = 4096 B`.
 

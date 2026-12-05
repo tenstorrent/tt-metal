@@ -64,3 +64,47 @@
   - `test_g6_triu_sweep.py`: an env-driven knob sweep for profiling, bit-exact checked.
   - `test_g6_triu_debug.py::test_knobs`: now parametrized on assignment, with cyclic cases added and contiguous as
     the default path.
+
+## Refinement 2 — Rebalance c1's work across the two data-movement RISCs
+- Date: 2026-12-05
+- What was done:
+  - Measured first: per-RISC kernel durations put BRISC (writer) on the critical path everywhere (c1: BRISC 3.53 /
+    NCRISC 3.1 us; c2: 34.4 / 19.8 us). Ablation by moving the edge mask to the writer ("owner") dropped NCRISC to
+    1.4 us with no change to the wall. So on c1 the RISC-V edge clear (≈1.8 us) on the diagonal cores was the
+    critical stage, chained behind the read barrier.
+  - New host knobs in `g6_triu_program_descriptor.py`, each with a single source and plumbed into the plan and kernel CT args:
+    - `READER_ZERO_SHARE` / `READER_NZ_SHARE` (of `SHARE_DEN = 4`) give the share of zero tiles and of keep tiles
+      whose output write the reader issues on NoC0. Zero tiles come from the reader's own zero page
+      (`cb_zero_tile_reader`, CB 2), issued while its reads are in flight. Keep tiles go straight from the CB slot
+      after the read barrier, with no hand-off. Ownership is `g6_triu::reader_owns` (Bresenham spread over
+      per-class counters), shared by both kernels.
+    - `EDGE_MASK_RISC` ∈ {"reader" (R1), "owner", "split"}. "split" halves every edge tile: the reader clears and
+      writes rows 0–15 (faces 0–1) on NoC0, and the writer clears and writes rows 16–31 (faces 2–3) on NoC1. A
+      face that is entirely zero is written from the zero page rather than cleared with RISC-V stores, which
+      balances the two halves on the diagonal: for d=1, face 2 is all zero. The halves are disjoint in L1 and in
+      DRAM, so no extra hand-off is needed.
+    - The `mask_edge_tile` / `mask_face` / `store_edge_half` helpers moved into the shared `g6_triu_tile_class.hpp`.
+  - BB-03: the reader flushes its own writes before a slot is refilled (`noc_async_writes_flushed` at the top of
+    each later block) and issues a write barrier at kernel end. BB-06: each zero page is built and completed
+    (`write_zeros_l1_barrier`) before its first use.
+  - Defaults: `EDGE_MASK_RISC = "split"`, `READER_NZ_SHARE = 2`, `READER_ZERO_SHARE = 0`. Reader zero writes were
+    +12–35% on c1, so that knob stays live but parked at its byte-identical 0.
+  - Device-ns medians of 3 runs, R1 defaults → R2 defaults:
+    - c1: 3570 → 2799 (−21.6%)
+    - c4: 3493 → 2693 (−22.9%)
+    - c2: 34.4 → 31.0 us (−10.1%)
+  - The two levers move different shapes:
+    - "split" alone: c1 −19%, c4 −19%, c2 flat.
+    - nz share 2 alone: c2 −11%, c1/c4 flat.
+- Accuracy achieved: bit-exact (PCC=1.0, relative RMS=0). Shapes: 512² (d 0, 1), 2048² (d 1, 17, −40), 96x320 (d 7, −20)
+  and 32². Knob products swept: reader zero share {0..4} x reader keep share {0..4} x edge mask {reader, owner,
+  split} x assignment {cyclic, contiguous} x min tiles {1, 4}; 192 + 144 + 72 variants, all bit-exact.
+- Golden test progress: test_golden.py 11/11 passing (regression rows untouched by this change; the harness re-runs all).
+- Issues encountered:
+  - None blocking.
+  - Finding: c1 now sits at ≈1.75x its ≈1.6 us bandwidth bound, with BRISC ≈ NCRISC ≈ 2.8 us. What binds is the
+    per-core read-latency → barrier → write chain, which is R3 territory (per-tile / trid read retirement).
+- Tests added:
+  - `test_g6_triu_debug.py::test_rebalance_knobs`: 7 cases covering multi-block, single-buffer refill after the
+    reader's own writes, ragged blocks, cyclic assignment, and two edge deltas per row.
+  - `test_g6_triu_sweep.py`: now also sweeps `G6_RZ` / `G6_RNZ` / `G6_EM`, plus a c3 case.

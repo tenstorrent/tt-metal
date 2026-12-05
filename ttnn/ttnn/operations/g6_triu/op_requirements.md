@@ -84,7 +84,7 @@ If a chosen setting makes a new kernel path the default, add a knob case there.
 
 **Outcome**: new defaults `MIN_TILES_PER_CORE=4` (c1/c4 run on 64 cores x 4 tiles) and `CORE_ASSIGNMENT="contiguous"` (new host knob; cyclic kept live). Device-ns medians of 3 runs, old → new: c1 3825 → 3525 (−7.8%), c4 3788 → 3493 (−7.8%), c2 36.0 → 33.8 us (−6.0%); c3 and the golden suite (23/23) are green and bit-exact. Swept: min_tiles {1..6, 8} x {cyclic, contiguous}; block {whole, 2, 4, 8, 16} x depth {2, 3}. Block size and depth sit inside the ~3% noise band on c1 and c2, so `BLOCK_TILES_REQUEST=None` (whole assignment) stays. c1 is still ≈2.2x its bandwidth bound (802816 B ≈ 1.6 us at DRAM peak), and every core-count setting lands at 3.5–4.0 us. That points at fixed per-core latency (launch plus the serial read→barrier→write chain), not bandwidth. Next: R2 (move zero writes onto the idle NCRISC) and R3 (per-tile read retirement). Neither was tried here because both are kernel changes, outside this knob-turn's scope.
 
-### [ ] Refinement 2 — Rebalance c1's work across the two data-movement RISCs
+### [x] Refinement 2 — Rebalance c1's work across the two data-movement RISCs
 
 **Type**: perf
 
@@ -113,6 +113,8 @@ can be turned off without a code revert.
 - measured device-ns on c1 improves beyond noise over the R1 result;
 - the golden suite is green and bit-exact;
 - c2 and c4 show no regression, and c3 passes.
+
+**Outcome**: new defaults `EDGE_MASK_RISC="split"`, `READER_NZ_SHARE=2` (of `SHARE_DEN=4`), `READER_ZERO_SHARE=0`. Device-ns medians of 3 runs, R1 → R2: c1 3570 → 2799 (−21.6%), c4 3493 → 2693 (−22.9%), c2 34.4 → 31.0 us (−10.1%); c3 and the golden test file (11/11) are green and bit-exact. Measured first (per-RISC durations): c1's critical stage was the RISC-V edge clear on the diagonal cores (≈1.8 us; NCRISC fell 3.2 → 1.4 us when the mask moved off it), not NoC issue. The win comes from splitting each edge tile: the reader clears and writes rows 0–15 on NoC0, the writer rows 16–31 on NoC1, and fully-zero faces are written from each RISC's zero page instead of being cleared. c2 is writer-bound (BRISC 34 us vs NCRISC 20 us), and the reader writing half the keep tiles balances it. Reader-side zero-tile writes (`READER_ZERO_SHARE` > 0) were +12–35% slower on c1, so they are parked at 0 as a live knob. c1 is now ≈1.75x its ≈1.6 us bandwidth bound, with BRISC ≈ NCRISC ≈ 2.8 us: the per-core serial read→barrier→write latency chain binds. Next: R3 (per-tile / trid read retirement, issue order). It was not tried here because it is a different lever with its own heading.
 
 ### [ ] Refinement 3 — Keep more bytes in flight on c1 (barrier granularity + issue order)
 

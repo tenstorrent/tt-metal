@@ -39,3 +39,37 @@ def test_knobs(shape, diagonal, block_tiles, depth, min_tiles, assignment, devic
     assert plan.block_tiles == min(block_tiles, plan.core_tiles_max)
     out = ttnn.to_torch(g6_triu(x_dev, diagonal))
     assert torch.equal(out.view(torch.int16), torch.triu(x, diagonal).view(torch.int16))
+
+
+# R2 cross-RISC knobs: reader zero/keep-write shares (of pd.SHARE_DEN) and edge-mask placement, on the
+# multi-block, single-buffer, ragged and cyclic paths (the reader must flush its own writes before a slot is
+# refilled), and on diagonals that put edge tiles at many deltas (two edge tiles per row when d % 32 != 0).
+@pytest.mark.parametrize(
+    "shape,diagonal,block_tiles,depth,min_tiles,assignment,rz,rnz,edge_mask",
+    [
+        ((1, 1, 512, 512), 1, 1, 2, 4, "contiguous", 0, 2, "split"),  # R2 defaults, 4 blocks of 1
+        ((1, 1, 512, 512), 0, 2, 1, 8, "contiguous", 1, 3, "split"),  # single-buffer refill after own writes
+        ((1, 1, 2048, 2048), 17, 8, 2, 1, "contiguous", 2, 2, "split"),  # ragged, two edge deltas per row
+        ((1, 1, 2048, 2048), -40, 5, 2, 64, "cyclic", 4, 4, "owner"),  # reader writes everything
+        ((1, 1, 96, 320), 7, 3, 2, 4, "cyclic", 0, 4, "split"),
+        ((1, 1, 96, 320), -20, 3, 1, 2, "contiguous", 3, 1, "owner"),
+        ((1, 1, 512, 512), 1, 2, 2, 8, "contiguous", 2, 0, "reader"),
+    ],
+)
+def test_rebalance_knobs(
+    shape, diagonal, block_tiles, depth, min_tiles, assignment, rz, rnz, edge_mask, device, monkeypatch
+):
+    monkeypatch.setattr(pd, "CORE_ASSIGNMENT", assignment)
+    monkeypatch.setattr(pd, "BLOCK_TILES_REQUEST", block_tiles)
+    monkeypatch.setattr(pd, "CB_DEPTH_BLOCKS", depth)
+    monkeypatch.setattr(pd, "MIN_TILES_PER_CORE", min_tiles)
+    monkeypatch.setattr(pd, "READER_ZERO_SHARE", rz)
+    monkeypatch.setattr(pd, "READER_NZ_SHARE", rnz)
+    monkeypatch.setattr(pd, "EDGE_MASK_RISC", edge_mask)
+    torch.manual_seed(0)
+    x = torch.randn(shape, dtype=torch.float32).to(torch.bfloat16)
+    x_dev = ttnn.from_torch(x, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    plan = g6_triu_plan(x_dev)
+    assert (plan.reader_zero_share, plan.reader_nz_share, plan.edge_mask) == (rz, rnz, edge_mask)
+    out = ttnn.to_torch(g6_triu(x_dev, diagonal))
+    assert torch.equal(out.view(torch.int16), torch.triu(x, diagonal).view(torch.int16))
