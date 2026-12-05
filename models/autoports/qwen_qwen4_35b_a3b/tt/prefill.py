@@ -118,6 +118,9 @@ class Opts:
         self.gdn_fp32_state = True
         # gdn_fp32_state as one program (the op's fused structure with our kernels, GdnChunkFp32.run_fused); opt-in
         self.gdn_fused = False
+        self.gdn_fused_min = (
+            0  # with gdn_fused: fused only for calls of >= this many rows (short calls: phased is faster)
+        )
         # experts kernel: GU pushed per K chunk, D per bank, so the math overlaps the weight reads (PFXP_GU_STREAM,
         # bitwise equal); opt-in until gated
         self.xp_gus = False
@@ -508,9 +511,11 @@ class Prefill:
             self.gdnc = GdnChunkFp32(self.mesh)
         gdn_rule = (
             (
-                lambda *t, **kw: (self.gdnc.run_fused if self.o.gdn_fused else self.gdnc.run)(
-                    *t[:5], cs["S"], self.consts
-                )
+                lambda *t, **kw: (
+                    self.gdnc.run_fused
+                    if self.o.gdn_fused and t[0].shape[-2] >= self.o.gdn_fused_min
+                    else self.gdnc.run
+                )(*t[:5], cs["S"], self.consts)
             )
             if self.o.gdn_fp32_state
             else ttnn.transformer.chunk_gated_delta_rule
