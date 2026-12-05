@@ -44,7 +44,7 @@
 #include "tt_metal/fabric/fabric_host_utils.hpp"
 #include "tt_metal/fabric/hw/inc/edm_fabric/fabric_trimming_types.hpp"
 #include "tt_metal/fabric/builder/fabric_builder_config.hpp"
-#include <tt-metalium/experimental/fabric/control_plane.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
 #include <llrt/tt_cluster.hpp>
 
 #include "tt_metal/fabric/channel_trimming_export.hpp"

@@ -18,7 +18,7 @@
 #include <vector>
 #include <tt_stl/cleanup.hpp>
 #include <tt-metalium/experimental/context/metal_env.hpp>
-#include <tt-metalium/experimental/fabric/control_plane.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
 #include <tt-metalium/experimental/tensor_prefetcher.hpp>
 #include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/discovery/system_mesh.hpp>
