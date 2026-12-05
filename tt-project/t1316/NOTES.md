@@ -75,3 +75,23 @@ Data folder: /home/smarton/fasth3/data/t1316 (ledger #7345): tree-1f60777b73a1, 
   12 pairs, then crops, the table and the page; marker `/home/smarton/fasth3/private/stream-cuts/log/table1.done`;
   then it waits for the two VBench lists and writes the table again (`post1316b.rc`).
 - Next: the "Next step" section above.
+
+## 05:05 PST 12-05: final (hand-off done, no_push)
+- Table final: /home/smarton/fasth3/private/stream-cuts/TABLE-CUTS.txt (04:45 PST, sections A-E, all 12 arms x 2 seeds, VBench in).
+  List final: /home/smarton/fasth3/private/stream-cuts/LIST.txt (05:05 PST; ANSWER block first, then the measured ranked list).
+- Clip now 10.01 s (one-pass stream path, 4 Euler forwards, host load 96-98), target 8.0 s, gap 2.01 s.
+- Passed on both seeds: decode overlap 32 (`H3_VAE_TILE_OVERLAP=32`, load env), 0.22 s, clip 9.79 s.
+- Reaches 8.0 s: two passes 3 small + 1 full 7.53 s (6.95 s with overlap 32 measured; 7.31-7.35 s by parts, the rest is host load 80
+  against 95). MISS by the letter: seed 44 head row (21.0 px against 14.9, pulse 10.4 px) and fur edge at frame 6; seed 42 passes.
+  Update 3 of the spec: "seed 44 misses by the letter; the 10-seed row follows from the head-dip rate task" (task 1324). No new job.
+- Miss on both seeds: Sol on late forwards (still-pixel flicker sign 0.50 -> 0.75-0.77), one pass at 3 forwards (detail down).
+- Correction to these notes: the two-pass arms ran `MINIMAX_H3_SAMPLER=lcm` (drive_t1316.py ARMS: "2p": "lcm"), as serving's
+  TWO_PASS_ENV sets it; the one-pass arms ran Euler.
+- Extra CPU step at 04:50 PST (harness/bin/fasth3-cpu): the 3+1 and 4+1 two-pass clips exported again with serving's sharpen
+  (`measure1316.py export ... --sharp`) into /home/smarton/fasth3/private/stream-cuts/extra-sharp2p/, measured with the chat's
+  perframe.py (sha256 b0b87a0e409b9696): detail at frames 8 / 24 / 120 1.34-1.49 / 1.62-1.71 / 1.69-1.70 for 3+1 (raw
+  0.84-0.92 / 0.98-1.03 / 1.02-1.03). Serving drops the sharpen on two-pass jobs today (h3.py:1782 at aca13af825f1).
+- Serving's two-pass route at aca13af825f1 is 8 + 3 and excludes stream clips (h3.py 330-343, 360, 378-393): 3 + 1 on streams
+  needs a change there. `H3_VAE_TILE_OVERLAP` is in f08d45a1ebf1, d38be857ad21 and 1f60777b73a1 (pipeline_minimax_h3.py:1245-1247).
+- Data folder /home/smarton/fasth3/data/t1316 kept for the follow-ups (lossless frames; change-ledger #7345 with its undo).
+- Nothing pushed, nothing changed on a serving box, no person has watched a clip.
