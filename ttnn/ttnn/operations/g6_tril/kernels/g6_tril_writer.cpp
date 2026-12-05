@@ -1,0 +1,68 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// g6_tril writer (BRISC, NoC1). Regime store_route (op_design.md):
+//   make_zero_page   : prepare_zero_tile (kernel_lib) into cb_zero_tile, once
+//   store_zero_range : the core's whole zero-list range from the one resident zero page, issued
+//                      first (stall shadow: no dependency on the reader)
+//   store_block      : per block one cb_wait_front(block_tiles), the block's writes, one
+//                      writes-flushed, one cb_pop_front(block_tiles)
+// Ends with one noc_async_write_barrier (BB-03). Raw dataflow for the page writes: no kernel_lib
+// helper wraps an interleaved-page block write (op_design.md "Helpers considered and rejected").
+
+#include <cstdint>
+#include "api/dataflow/dataflow_api.h"
+#include "ttnn/cpp/ttnn/kernel_lib/l1_helpers.hpp"
+#include "g6_tril_common.hpp"
+
+using namespace g6tril;
+
+void kernel_main() {
+    const uint32_t out_addr = get_common_arg_val<uint32_t>(COMMON_ARG_ADDR);
+    const int32_t d_eff = get_common_arg_val<int32_t>(COMMON_ARG_D_EFF);
+    const uint32_t core = get_arg_val<uint32_t>(ARG_CORE_INDEX);
+
+    constexpr auto out_args = TensorAccessorArgs<num_common_ct_args>();
+    const auto out_acc = TensorAccessor(out_args, out_addr, tile_bytes);
+
+    const Classification cl = classify(d_eff);
+    const uint32_t n_nz = total_nz(cl);
+    const Range nz = core_range(n_nz, core);
+    const Range zr = core_range(tensor_h_tiles * tensor_w_tiles - n_nz, core);
+
+    // make_zero_page + store_zero_range
+    if (zr.count > 0) {
+        dataflow_kernel_lib::prepare_zero_tile<cb_zero_tile>();
+        cb_wait_front(cb_zero_tile, 1);
+        const uint32_t zero_addr = get_read_ptr(cb_zero_tile);
+        Walk<true> zw(cl, zr.begin);
+        for (uint32_t i = 0; i < zr.count; ++i) {
+            noc_async_write_page(zw.page_id(), out_acc, zero_addr);
+            if (i + 1 < zr.count) {
+                zw.next();
+            }
+        }
+    }
+
+    // store_block
+    if (nz.count > 0) {
+        Walk<false> walk(cl, nz.begin);
+        uint32_t remaining = nz.count;
+        while (remaining > 0) {
+            const uint32_t extent = remaining < block_tiles ? remaining : block_tiles;
+            cb_wait_front(cb_input_tiles, block_tiles);
+            const uint32_t base = get_read_ptr(cb_input_tiles);
+            for (uint32_t s = 0; s < extent; ++s) {
+                noc_async_write_page(walk.page_id(), out_acc, base + s * tile_bytes);
+                if (s + 1 < remaining) {
+                    walk.next();
+                }
+            }
+            noc_async_writes_flushed();
+            cb_pop_front(cb_input_tiles, block_tiles);
+            remaining -= extent;
+        }
+    }
+
+    noc_async_write_barrier();
+}

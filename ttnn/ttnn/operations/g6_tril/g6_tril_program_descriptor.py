@@ -1,0 +1,177 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+"""g6_tril program descriptor: the plan (Blocking Model knobs), CBs, kernels, args.
+
+Every block knob is defined once (module constants / G6TrilPlan) and every CB size, trip count
+and kernel arg derives from it. Nothing that depends on the diagonal is compiled in: d_eff is a
+common runtime arg of both kernels, patched on every call together with the buffer address, so
+one cached program serves every diagonal of a shape (rule 4, BB-07).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from functools import lru_cache
+from pathlib import Path
+
+import ttnn
+
+KERNEL_DIR = Path(__file__).parent / "kernels"
+
+TILE_DIM = 32
+REGIME_STORE_ROUTE = "store_route"
+
+# BB-05: L1 the op may use per core.
+L1_BUDGET_BYTES = 1347776
+
+# Host knobs (op_design.md "Committed scheme" / "Buffer-depth knobs" / "Mechanism caps").
+MIN_TILES_PER_CORE = 1
+INPUT_DEPTH = 2
+
+# CB slots (semantic names).
+CB_INPUT_TILES = 0  # nonzero input tiles, reader -> writer, masked in place
+CB_ZERO_TILE = 1  # one resident 0x0000 page: source of every zero-tile write
+
+
+def block_tiles_cap(tile_bytes: int) -> int:
+    """Largest block whose depth-INPUT_DEPTH ring plus the zero page fits the L1 bound."""
+    return (L1_BUDGET_BYTES - tile_bytes) // (INPUT_DEPTH * tile_bytes)
+
+
+@dataclass(frozen=True)
+class G6TrilPlan:
+    regime: str
+    H: int
+    W: int
+    tensor_h_tiles: int
+    tensor_w_tiles: int
+    total_tiles: int
+    grid: tuple
+    num_cores: int
+    block_tiles: int
+    input_depth: int
+    tile_bytes: int
+    footprint_bytes: int
+
+
+@lru_cache(maxsize=None)
+def compute_plan(H: int, W: int, grid: tuple, tile_bytes: int) -> G6TrilPlan:
+    ht = -(-H // TILE_DIM)
+    wt = -(-W // TILE_DIM)
+    total = ht * wt
+    if total >= 2**31 or H >= 2**30 or W >= 2**30:
+        raise ValueError("g6_tril: shape exceeds the int32 kernel arithmetic range")
+    grid_cores = grid[0] * grid[1]
+    num_cores = min(grid_cores, -(-total // MIN_TILES_PER_CORE))
+    per_core = -(-total // num_cores)
+    block_tiles = max(1, min(per_core, block_tiles_cap(tile_bytes)))
+    max_blocks_per_core = -(-per_core // block_tiles)
+    input_depth = max(1, min(INPUT_DEPTH, max_blocks_per_core))
+    footprint = tile_bytes * (block_tiles * input_depth + 1)
+    if footprint > L1_BUDGET_BYTES:
+        raise ValueError(f"g6_tril: L1 footprint {footprint} B exceeds the bound {L1_BUDGET_BYTES} B")
+    return G6TrilPlan(
+        regime=REGIME_STORE_ROUTE,
+        H=H,
+        W=W,
+        tensor_h_tiles=ht,
+        tensor_w_tiles=wt,
+        total_tiles=total,
+        grid=grid,
+        num_cores=num_cores,
+        block_tiles=block_tiles,
+        input_depth=input_depth,
+        tile_bytes=tile_bytes,
+        footprint_bytes=footprint,
+    )
+
+
+def _core_coords(plan: G6TrilPlan):
+    """Core index c -> (x, y), enumerated row-wise over the grid (noc_placement)."""
+    gx = plan.grid[0]
+    return [(c % gx, c // gx) for c in range(plan.num_cores)]
+
+
+def _core_range_set(plan: G6TrilPlan) -> ttnn.CoreRangeSet:
+    gx = plan.grid[0]
+    full_rows, tail = divmod(plan.num_cores, gx)
+    ranges = []
+    if full_rows:
+        ranges.append(ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(gx - 1, full_rows - 1)))
+    if tail:
+        ranges.append(ttnn.CoreRange(ttnn.CoreCoord(0, full_rows), ttnn.CoreCoord(tail - 1, full_rows)))
+    return ttnn.CoreRangeSet(ranges)
+
+
+def _cb(index, page_size, num_pages, dtype, cores):
+    return ttnn.CBDescriptor(
+        total_size=page_size * num_pages,
+        core_ranges=cores,
+        format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=index, data_format=dtype, page_size=page_size)],
+    )
+
+
+# BB-07: built once per plan (+ dtype); the plan fixes shape, grid and every knob, and validate()
+# fixes dtype/layout/placement. On a hit only the common RT args (address, d_eff) are rewritten.
+_DESCRIPTOR_CACHE = {}
+
+_COMMON_ARG_ADDR = 0
+_COMMON_ARG_D_EFF = 1
+
+
+def _build_program_descriptor(plan: G6TrilPlan, x, out) -> ttnn.ProgramDescriptor:
+    cores = _core_range_set(plan)
+    cbs = [
+        _cb(CB_INPUT_TILES, plan.tile_bytes, plan.block_tiles * plan.input_depth, x.dtype, cores),
+        _cb(CB_ZERO_TILE, plan.tile_bytes, 1, x.dtype, cores),
+    ]
+    common_ct = [
+        plan.tensor_h_tiles,
+        plan.tensor_w_tiles,
+        plan.num_cores,
+        plan.block_tiles,
+        CB_INPUT_TILES,
+        CB_ZERO_TILE,
+        plan.tile_bytes,
+    ]
+    reader_ct = common_ct + list(ttnn.TensorAccessorArgs(x).get_compile_time_args())
+    writer_ct = common_ct + list(ttnn.TensorAccessorArgs(out).get_compile_time_args())
+
+    reader_rt = ttnn.RuntimeArgs()
+    writer_rt = ttnn.RuntimeArgs()
+    for c, (cx, cy) in enumerate(_core_coords(plan)):
+        reader_rt[cx][cy] = [c]
+        writer_rt[cx][cy] = [c]
+
+    reader = ttnn.KernelDescriptor(
+        kernel_source=str(KERNEL_DIR / "g6_tril_reader.cpp"),
+        core_ranges=cores,
+        compile_time_args=reader_ct,
+        runtime_args=reader_rt,
+        common_runtime_args=[0, 0],
+        config=ttnn.ReaderConfigDescriptor(),
+    )
+    writer = ttnn.KernelDescriptor(
+        kernel_source=str(KERNEL_DIR / "g6_tril_writer.cpp"),
+        core_ranges=cores,
+        compile_time_args=writer_ct,
+        runtime_args=writer_rt,
+        common_runtime_args=[0, 0],
+        config=ttnn.WriterConfigDescriptor(),
+    )
+    return ttnn.ProgramDescriptor(kernels=[reader, writer], semaphores=[], cbs=cbs)
+
+
+def create_program_descriptor(plan: G6TrilPlan, x, out, d_eff: int) -> ttnn.ProgramDescriptor:
+    """The cached descriptor of (plan, dtype) with this call's addresses and d_eff patched in."""
+    key = (plan, x.dtype)
+    pd = _DESCRIPTOR_CACHE.get(key)
+    if pd is None:
+        pd = _build_program_descriptor(plan, x, out)
+        _DESCRIPTOR_CACHE[key] = pd
+    d_word = d_eff & 0xFFFFFFFF
+    kernels = pd.kernels
+    kernels[0].common_runtime_args = [x.buffer_address(), d_word]
+    kernels[1].common_runtime_args = [out.buffer_address(), d_word]
+    return pd
