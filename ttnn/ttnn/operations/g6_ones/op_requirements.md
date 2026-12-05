@@ -70,7 +70,7 @@
 - The golden suite is 20/20 with 0 loud categories.
 - `test_g6_ones_precision_baseline.py[c4]` passes bit-exact.
 
-### [ ] Refinement 3 — Speed up the perf-flagged c3 profile (cheap knobs)
+### [x] Refinement 3 — Speed up the perf-flagged c3 profile (cheap knobs)
 
 **Type**: perf
 
@@ -89,6 +89,8 @@
 - Measured device-ns improves on c3 beyond the 2–3 % noise band, moving toward the 1.35×-of-bound goal.
 - c3 stays bit-exact and the golden suite stays green.
 - No regression on the guard set. The op has one kernel path, so the guard set is one representative per dtype × layout: c2 bf16 TILE (the large-output regime) and c4 uint32 RM (functional only; it is under 32 tiles).
+
+**Outcome**: c3 device kernel time went from ~4990 ns (median of 4 runs, 4873–5318) to ~3000 ns (2967–3049), 1.66× faster. Stock `ttnn.ones` takes ~3900 ns on c3, so c3 is now ~1.3× faster than stock. c2 is unchanged within noise: 11.0–11.9k before, 11.0–11.4k after. Ablation (old kernel, c3): full 4990, writes stubbed 1500, fill stubbed 2560, both stubbed 280. The 4 KB RISC fill ran in series ahead of the writes and was ~half the wall time. Two levers won and stay on: (1) an unrolled fill loop (4990 → ~3700); (2) the `WRITE_CHUNK_BYTES` = 1024 knob, which fills only 1 KB and writes each page as ⌈page/1 KB⌉ writes from it (→ ~3000). The chunk knob is gated to ≤ `WRITE_CHUNK_MAX_CORE_PAGES` = 4 pages per core, because on c2 it measured 1–3 % slower. These levers are measured and left at their trivial default, because each landed inside the noise band on top of the chunk: `POSTED_WRITES` (2863; it also weakens the BB-03 completion point from acked to departed), `BANK_STAGGER` (2952), `MIN_PAGES_PER_CORE` = 2/4/8 (3026 at 2; 2/4/8 were all worse than 1 before the chunk), and `ROW_WISE` = False (2928). A pipelined fill (write each filled chunk while the next one is being filled) reached ~3100 and was dropped in favour of the simpler, faster small source. The bottleneck now is the writes themselves: ~110 cores × 1–2 × 4 KB in flight plus launch, where the fill-stubbed floor was ~2560 ns. Next to try: R4's longer per-bank transfers and splitting writes over both RISCs/NoCs. Not tried here because they are R4's scope.
 
 ### [ ] Refinement 4 — Speed up c3 further: fewer, larger write transactions
 

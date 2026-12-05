@@ -5,3 +5,4 @@
 {"event":"test_run","status":"pass","tests":"unit dir + golden -k float32|uint32","detail":"c3 fp32 TILE 3/3 golden pass, precision c3 bit-exact; uint32 RM xfail pending R2","ts":"2026-12-05T02:31:39+01:00"}
 {"event":"tool_use","tool":"Skill","skill":"memory-layouts","args":"","ts":"2026-12-05T02:33:29+01:00"}
 {"event":"test_run","status":"pass","tests":"tests/ttnn/unit_tests/operations/g6_ones/ (88) + eval/golden_tests/g6_ones (20/20)","ts":"2026-12-05T02:34:27+01:00"}
+{"event":"test_run","refinement":3,"result":"pass","c3_ns_before":4990,"c3_ns_after":3000,"stock_ns":3900,"levers_on":["unrolled_fill","WRITE_CHUNK_BYTES=1024 gated <=4 pages/core"],"parked":["POSTED_WRITES","BANK_STAGGER","MIN_PAGES_PER_CORE","ROW_WISE"],"ts":"2026-12-05T02:49:52+01:00"}

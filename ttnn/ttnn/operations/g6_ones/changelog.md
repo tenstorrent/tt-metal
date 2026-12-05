@@ -25,3 +25,20 @@
 - Golden test progress: 20/20 passing.
 - Issues encountered: None. c4 is one page and runs on one core, as the design intends.
 - Tests added: `tests/ttnn/unit_tests/operations/g6_ones/test_g6_ones_layout_matrix.py` (60 cases).
+
+## Refinement 3 — Speed up the perf-flagged c3 profile (cheap knobs)
+- Date: 2026-12-05
+- What was done: The ablation classified c3 as fill + write serialized (old kernel, c3: full 4990 ns; writes stubbed 1500; fill stubbed 2560; both stubbed 280). The 4 KB per-core RISC fill sat on the critical path ahead of every write. Levers:
+  - **Unrolled fill** (won, on). A local 8-way unrolled volatile store loop replaces `fill_l1_range<4>`. The helper does one store per iteration with no unrolling; the substitution is justified at the kernel head. c3 4990 → ~3700 ns.
+  - **`WRITE_CHUNK_BYTES` = 1024** (won, on, path-gated). Only 1 KB of ones is filled, and each page goes out as ⌈page/1 KB⌉ NoC writes from it. c3 → ~3000 ns. It is gated by `WRITE_CHUNK_MAX_CORE_PAGES` = 4, so c2 (14 pages per core, where it measured 1–3 % slower) keeps whole-page writes. Every page is still written exactly once.
+  - **`POSTED_WRITES`** (new CT knob, parked False). Measured 2863 vs ~3000, which is noise, and the completion point weakens from acked to departed.
+  - **`BANK_STAGGER`** (new CT knob plus `core_idx` RT arg, parked False). 2952, noise.
+  - **`MIN_PAGES_PER_CORE`** ∈ {2, 4, 8} (existing knob, kept at 1). Worse or noise.
+  - **`ROW_WISE`** = False (existing knob, kept True). Noise.
+  - **Pipelined fill** (tried, removed). Writing each chunk while the next one fills reached ~3100. It was superseded by the simpler small-source lever.
+  - Reused: the writer kernel, descriptor, work split and CB. Added: three knobs (chunk + gate, posted, stagger), the core_idx RT arg, the unrolled fill, and `G6_KNOBS` env overrides in `_op_bench.py`.
+- Perf: c3 ~4990 → ~3000 ns (1.66×). Stock `ttnn.ones` on c3 is ~3900 ns. c2 is unchanged within noise (~11.1k). The remaining bottleneck is the write traffic itself: the fill-stubbed floor is ~2560 ns. Next: R4 (longer bank-run transfers, writes split over both RISCs).
+- Accuracy achieved: bit-exact (PCC=1.0, relative RMS=0) on c1–c4 and the 60-case layout matrix.
+- Golden test progress: 20/20 passing.
+- Issues encountered: profiler-run noise is about ±5 % on c3, so each variant was repeated 2–4×. The Tracy capture tool exits with code 3, but the device-kernel summary line is still emitted.
+- Tests added: none (existing unit suite: 88 passing). `_op_bench.py` gained `G6_KNOBS` knob overrides.

@@ -10,12 +10,21 @@ before the generality refinement that admits it; once it is in SUPPORTED the pub
 is used. One call per case: device kernel time has no warm-up transient.
 """
 
+import os
+
 import pytest
 
 import ttnn
 from ttnn.operations.g6_ones import g6_ones
 from ttnn.operations.g6_ones.g6_ones import SUPPORTED
+import ttnn.operations.g6_ones.g6_ones_program_descriptor as g6_pd
 from ttnn.operations.g6_ones.g6_ones_program_descriptor import get_program_descriptor
+
+# Knob sweep without editing the op: G6_KNOBS="MIN_PAGES_PER_CORE=4,POSTED_WRITES=1,ROW_WISE=0"
+for _kv in filter(None, os.environ.get("G6_KNOBS", "").split(",")):
+    _k, _v = _kv.split("=")
+    _cur = getattr(g6_pd, _k)
+    setattr(g6_pd, _k, (_v not in ("0", "False")) if isinstance(_cur, bool) else (None if _v == "None" else int(_v)))
 
 CASES = [
     ((1, 512, 3072), ttnn.bfloat16, ttnn.TILE_LAYOUT),  # c2
