@@ -283,6 +283,9 @@ You start with no memory of earlier steps. Everything you need is in the brief a
   Probe first (owner rule below): the probe record decides whether anything long runs.
   Order (owner, 2026-12-05): a quick accuracy probe that nothing broke (minutes), then the small perf probe, then -- only
   when it pays -- full accuracy and the full perf ladder. There is no point in measuring accuracy of a perf regression.
+  A probe that finds the change's own fixable cost (e.g. Python holding the GIL against the main thread, an extra copy,
+  a launch you added) is not no_gain: fix that in your change (C++ that releases the GIL, fewer steps) and probe again.
+  Record no_gain only when the idea itself does not pay, with the reason measured.
 - **scale**: the scaled model (a partial bring-up on a box smaller than the deployment box runs only the scaled model:
   its goldens and every step after use it): `scaling.yaml`, and a reference and hooks that read their dimensions from
   the reduced checkpoint.

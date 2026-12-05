@@ -88,6 +88,9 @@ perf: |
   perf probe (below); 3. only when the perf probe pays: full accuracy (your gate --check) and the full perf ladder (the
   orchestrator's A/B). There is no point in measuring accuracy of something that is a perf regression: never run full
   accuracy, determinism, isolation suites or ladders before the small perf probe shows a gain.
+  A probe that finds the change's own fixable cost (e.g. Python holding the GIL against the main thread, an extra copy,
+  a launch you added) is not no_gain: fix that in your change (C++ that releases the GIL, fewer steps) and probe again.
+  Record no_gain only when the idea itself does not pay, with the reason measured.
   Probe first (owner rule 2026-12-05, F340): before any accuracy run, gate --check, ladder or full profile, on the
   resident runner, (a) time the changed op / section on and off at the model's real shapes (minutes; both sides in one
   load through the call-time switch; a small test under the model's tests/perf), then (b) a short model-level on / off
