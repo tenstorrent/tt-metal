@@ -22,3 +22,42 @@ Data folder: /home/smarton/fasth3/data/t1316 (ledger #7345): tree-1f60777b73a1, 
   blx04-submit.sh (lint, users-first check, the locked submit), prep1316.sh (the staging), fasth3_ab.py (the table).
 
 ## Log (PST)
+- 03:17 update from the coordinator: serving's main (aca13af825f1) sharpens one-pass ErosMax/Mystic exports
+  (`unsharp=5:5:0.5:5:5:0`); a cut and its base use the same raw export; the served one-pass arms also get the
+  sharpened export for the rows set beside the chat's and Console's figures.
+- 03:19:00 chain a (label srv) submitted blx04 job 720 (`run1316.sh srv 570`); it started 03:27:53 behind serving's
+  job 718 and job 719 of task 1318 (8.9 min in line).
+- measure1316.py (export / rows / pair / crops) and post1316.sh (CPU steps of one label) written; the Console clips
+  ttc-s44/42/43 are measured in /home/smarton/fasth3/private/stream-cuts/rows.jsonl. Console's hedgehog moves by frame 8
+  (arms up, eyes open): its head-move and fur-window rows show that motion, not a fault; brightness, the two still
+  windows, the whole-frame shares and perframe.py are the rows that compare.
+- 03:27:53-03:36 blx04 job 720 (label srv) ran clean, exit 0. Warm clips, seed 44 / 42, seconds per clip from the
+  job's own timers: served 9.88 / 10.07, served-repeat 10.00 / 10.10 (mean of four 10.01 s; parts: text 0.37,
+  picture 0.17, forwards 7.68, sound 0.38, decode 1.29, residue 0.08); two passes 4+1 8.05 / 8.05; 3+1 7.53 / 7.53;
+  4+2 9.90 / 9.92; one pass 3 forwards 8.68 / 8.12. Served and served-repeat frames are bit-identical.
+- 03:38 update 3 from the coordinator (user msg 3172, order o496): perframe.py and bands.py were fixed at 02:50 PST
+  (true units; sha256 b0b87a0e... and 63c6423e...); Console LightX2V row 1.37 / 1.48 / 1.41 at frames 8 / 24 / 120,
+  line to reach 1.40; the stream path is one pass, 4 Euler forwards, export sharpen 0.5 (my base cell); a non-stream
+  10 s first+last-frame job on f302 takes two passes 4+3; the chat's stream clips are cb/b1/sem-s4x.mp4. LIST.txt
+  carries its time on line 1 and is named in a `LIST:` note.
+- 03:39-03:44 chain b (label sol: Sol load + H3_VAE_TILE_OVERLAP=32) = blx04 job 722, exit 0, under 3 min in line.
+  Seconds per clip, seed 44 / 42: overlap 32 alone (dddd) 9.76 / 9.82; + ddds 9.33 / 9.32; + ddss 8.72 / 8.74;
+  + dsss 8.41 / 8.20; + two passes 4+1 7.79 / 7.70; + two passes 3+1 6.88 / 7.02. A Sol forward 1.38 s against
+  1.88 s dense; decode 1.11 s against 1.29 s.
+- Post steps, all detached from run 4801: `post1316srv` (post1316.sh srv: exports, rows, pairs, perframe, bgstab),
+  `vb1316srv` (fasth3-score --list vb/list-srv.txt), `post1316b` (post2.sh: waits for post1316srv, then post1316.sh
+  sol, the VBench list of the sol clips, perframe and rows of the chat's ttc/sem/soe/em4 clips, crops sheets,
+  table1316.py -> TABLE-CUTS.txt and index.html, once before and once after the VBench wait).
+  First table: /home/smarton/fasth3/private/stream-cuts/log/table1.done exists. Final: post1316b.rc in the run folder.
+- Rule's rows so far (srv arms, raw export, background rows open): every srv cut misses row 1 (head) or row 2 (fur
+  window) on at least one seed; the still-pixel flicker, brightness and whole-frame detail rows favour the two-pass
+  arms. Open: my clips read 6-7 levels darker than the start picture from frame 0 on, the chat's sem clips about 1-3.
+
+## Next step (if this run ends before the table)
+1. `tail -n 12 <run folder>/post1316b.log`; `cat /home/smarton/fasth3/private/stream-cuts/log/table.err`.
+2. Read /home/smarton/fasth3/private/stream-cuts/TABLE-CUTS.txt sections A-E (120 lines a call), check index.html
+   and crops-s44.jpg / crops-s42.jpg exist. If the table is missing, run
+   `python_env/bin/python -I tt-project/t1316/table1316.py <result folder> /home/smarton/fasth3/data/t1316/out <result folder>/index.html`.
+3. Update LIST.txt (time on line 1, measured seconds of jobs 720 and 722, verdicts, what to land first), write a
+   `ttp note` starting `LIST:`, `ttp obligation receipt o497 "<files>"`, then result.json (cells: ranked-list, served,
+   served-repeat, top-cut-1, top-cut-2, top-cut-3, best-stack, console-row; no_push).

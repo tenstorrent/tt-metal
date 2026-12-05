@@ -1,0 +1,7 @@
+ID=t1316-a
+TASK=t1316
+CONFIG=t1316-srv
+TIMEOUT=600
+WORKDIR=/home/smarton/fasth3/data/t1316
+ENV=/home/smarton/fasth3/tt-metal/tt-project/t636/env636.yaml
+CMD=bash /home/smarton/fasth3/tt-metal/tt-project/t1316/run1316.sh srv 570 ex4fl-10-f4-eu-s44-w,ex4fl-10-f4-eu-s44,ex4fl-10-f4-eu-s42,ex4fl-10-f4r1-2p-s44-w,ex4fl-10-f4r1-2p-s44,ex4fl-10-f4r1-2p-s42,ex4fl-10-f3r1-2p-s44-w,ex4fl-10-f3r1-2p-s44,ex4fl-10-f3r1-2p-s42,ex4fl-10-f3-eu-s44-w,ex4fl-10-f3-eu-s44,ex4fl-10-f3-eu-s42,ex4fl-10-f4-eu-s44-wb,ex4fl-10-f4-eu-s44-b,ex4fl-10-f4-eu-s42-b ex4fl-10-f4r2-2p-s44-w,ex4fl-10-f4r2-2p-s44,ex4fl-10-f4r2-2p-s42
