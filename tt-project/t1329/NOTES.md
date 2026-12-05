@@ -9,7 +9,7 @@ State at 06:55 PST 12-05:
 - The one timing job: blx04 broker job 755, submitted 06:41 PST by chain `chain1329` (ttp detach; state a.state, rc a.done).
   Broker log /var/log/tt-device-broker/2026-12-05_144102_755.log. Output /home/smarton/fasth3/data/t1329/out/srv/
   (renders.jsonl, setup.jsonl, run.log, done or stopped).
-- Plan (plans/srv.plan): per split (one pass 4; two passes 3 small + 1 full) warm-ups, then blocks old1 new1 old2 new2 of
+- Plan (plans/srv.plan): per split (one pass 4; two passes 4 small + 1 full) warm-ups, then blocks old1 new1 old2 new2 of
   seeds 44 and 42; then .prof (decode profile with device sync), .snd (sound trace kept), .reuse (prompt reuse on).
 
 What the result means:
@@ -51,3 +51,23 @@ Bucket reads (records: task 1249 job 474 rows-v1ts.txt, task 1316 job 720):
 - beyond the list: the four forwards 7.52-7.58 s (host share: `waits`), text encode 0.44 s (kept by default per prompt +
   picture hash, so a stream's clips with new pictures get no reuse; `.reuse` gives the repeat case, 0.018 s in task 1249),
   upscaler trace (est. 0.2 s on two passes), the old drivers' noise hash on the timed path (est. 0.06-0.08 s over-count).
+
+## Added 07:40 PST 12-05: job 755 result (table-job755.txt beside this file)
+
+- Job 755 ended clean 07:25 PST: 29 of 29 clips, 22 timed. Host load1 45-106 (other tasks), MemAvailable 447-452 G.
+- The two-pass arm of the plan is 4 small + 1 full (token f4r1), not 3 + 1 as these notes said before.
+- One pass 4 forwards, 4 clips each: old 9.957 s -> new 9.918 s (+0.039 s, inside the spread 9.87-10.07);
+  picture encode 0.167 -> 0.160 s.
+- Two passes 4 small + 1 full, 4 clips each: old 8.058 s (7.773 8.490 8.005 7.962) -> new 7.788 s (7.698 7.817 7.793 7.844).
+  In the buckets the cuts change: picture encode 0.348 -> 0.245 s (+0.104), refine noise on the request thread 0.048 -> 0 s.
+  The other 0.12 s of the 0.27 s is spread in buckets the cuts do not touch (sound decode 0.45 -> 0.38, upscale 0.34 -> 0.30;
+  old clip s42.old1 read 8.49 s). Paired old-new: +0.075, +0.673, +0.212, +0.118; median +0.165.
+- Same output: every clip of a split and seed has the same latent sha256, frames crc32 and sound sha256 across
+  old/new/prof/snd/reuse, and the same latent and frames as task 1316's job 720 clips.
+- .prof (decode with device sync): device 0.72 -> 1.17 s, read-back join 0.35 -> 0.010 s, decode total 1.27 -> 1.34 s:
+  the join bucket is the wait for the device. .snd (sound trace kept): sound decode 0.39 -> 0.056 s, clip 9.587 s.
+  .reuse (same prompt and pictures, third and fourth run): text encode 0.385 -> 0.019 s, clip 9.31 s (sound trace kept too).
+- Checks passed on c03c0c2ef67d (run 4827, recorded); landing push started 07:29 PST:
+  state/pushes/t1329-20261205-152917-2034780.json.
+- fasth3-gap-row not run: the gap table (t879) is the 8-forward text clip against 3.73 s and has no row for the stream
+  clip's host side; any existing key would replace another task's measured saving.

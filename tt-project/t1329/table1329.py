@@ -3,7 +3,7 @@
 
   table1329.py <renders.jsonl>
 
-Per split (one pass 4, two passes 3 small + 1 full) and variant (.old = the per-keyframe encoder
+Per split (one pass 4, two passes 4 small + 1 full) and variant (.old = the per-keyframe encoder
 calls and the refine noise on the request's thread, .new = the head as it is, .prof, .snd, .reuse):
 the mean over the timed clips of the clip time, of each timed call of the pipeline and of the
 forwards, then old minus new, then the proof that every clip of a split and seed is the same
