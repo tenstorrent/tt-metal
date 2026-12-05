@@ -56,7 +56,7 @@ Draw levers from the T1/T2 entries of `ttnn/ttnn/operations/examples/master.md` 
 
 **Outcome**: c3 fp32 **90.3 → 35.5 µs** (2.54×; DEVICE KERNEL DURATION, Tracy, 110 cores), c3-shape bf16 103.9 → 36.6 µs, c1 5.5 µs / c2 10.4 µs unchanged; bit-exact incl. specials. Levers: (1) work quantum Q split from block extent R. Q = 2 gives ≤ 10 rows on the busiest core (was 16; max/avg 1.07 vs 1.72). R = 8 keeps one ≤ 512 B (fp32) read/write per (tile, face column) per group on **both** reader and writer; plain R = 2 balanced the select but went transfer-bound (34 µs of dataflow alone). (2) Slim select: 16-wide unrolled face row, plain pointers + compiler fences, column offset `(i & ~15)*R + (i & 15)`, `minu` clamp → ~8 instructions and **≈ 8.4 ns per lookup** (≈ 11 cycles at 1.35 GHz). The select alone is ≈ 21.6 µs for the busiest core's 2560 lookups: a reads-stubbed run of 26.3 µs minus the 4.7 µs reads+select-stubbed floor. Depth 3 was in the noise (35.5 vs 35.9 µs), so depth stays 2. A short first group (`first_group_rows` = 2) was 3 µs slower and is parked disabled as a knob. Bottleneck now: the single-BRISC select (~22 µs), with ~9 µs of it not overlapped with the ~12–15 µs read stream. Next: Refinement 3's split of the select over NCRISC (+TRISCs). That is a scheme change outside this phase.
 
-### [ ] Refinement 3 — Spread the regime-B select over more RISC-Vs on the perf-flagged c3 fp32 profile
+### [x] Refinement 3 — Spread the regime-B select over more RISC-Vs on the perf-flagged c3 fp32 profile
 
 **Type**: perf
 
@@ -69,3 +69,13 @@ Pick and verify the split from `ttnn/ttnn/operations/examples/master.md` (`split
 **Verifier notes**: depends on Refinement 2. It's a scheme change inside one core (a new intra-core hand-over), not a cross-core one: no mcast, and x is still read once (prompt rule: no row band read per core that uses it). BB-03: every hand-over completes before kernels return. BB-06: three repeat runs bit-identical (an early hand-over gives a run-to-run difference). BB-04: the kernel image must still fit with profiler zones on.
 
 **Done when**: device ns on c3 fp32 improves measurably over the Refinement 2 result, toward ≤ 1.35× of the reconciled bound. Bit-exact under the exact gate (incl. specials and three repeat runs). Golden suite green. No regression on the guard set (c1 bf16, c2 bf16, c3-shape bf16).
+
+**Outcome**: c3 fp32 **35.6 → 20.2 µs** (1.76×; DEVICE KERNEL DURATION, Tracy, 110 cores). c3-shape bf16 36.6 → 19.2 µs. c1 5.6 µs and c2 10.3 µs are unchanged. Bit-exact incl. specials, with three repeat runs identical. The select is split by slot over four RISC-Vs: reader, UNPACK TRISC, PACK TRISC and writer, 4 of the 16 slots each.
+- The slot split needs no data hand-over. Out slot s sits at idx slot s's start, so the ranges are disjoint.
+- The reader selects the previous group after issuing the next group's reads.
+- The TRISCs poll a CB stream counter (`cb_select_go`). They report on `cb_select_done+t`, and the writer stores their slots after it waits on that counter.
+- Measured steps: reader/writer only 25.5 µs (best 8/16). 4-way 20.0–20.3 µs. Giving the TRISCs 5 slots each was no better.
+- fp32 ablation (all four selects stubbed / reads stubbed / both): 15.2 / 9.2 / 4.6 µs. So the 4-way select is ≈ 4.6 µs, but it barely overlaps the ≈ 10.6 µs read/write stream (sum 4.6 + 10.6 + 4.6 floor ≈ 20.2).
+- Bottleneck now: the busiest core has 10 rows in only 2–3 R = 8 groups. The first group's read (DRAM-bandwidth bound, all cores in phase) and the last group's select + write are exposed. The DRAM stream itself runs at ~300 GB/s with 512 B pieces.
+- A short first group (F = 2/4) is still slower (23–26 µs). R = 16 is within noise (19.5 µs).
+- Next: finer landing signals inside a group (per-slot read barriers, e.g. by transaction id), so the select starts before a whole R = 8 group lands without shrinking the 512 B transfers. Also larger contiguous DRAM pieces to raise the stream above ~300 GB/s. The MATH TRISC as a 5th selector is worth ≤ ~1 µs (its firmware has no CB interfaces). Not done here: these change the read pipeline, not the select spread.

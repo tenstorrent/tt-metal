@@ -218,3 +218,63 @@ def test_g6_gather_row_group_knob(device, dtype, rows_per_group, row_quantum):
     )
     out = ttnn.generic_op([x_dev, idx_dev, out], create_program_descriptor(plan, x_dev, idx_dev, out))
     assert_bit_exact(out, reference(x, 3, index), idx_shape, dtype)
+
+
+@pytest.mark.parametrize(
+    "dtype, rows_per_group, row_quantum, reader_select_slots, trisc_select_slots",
+    [
+        (ttnn.float32, 8, 2, 0, 0),
+        (ttnn.float32, 8, 2, 8, 0),
+        (ttnn.float32, 8, 2, 3, 5),
+        (ttnn.float32, 32, 32, 2, 2),
+        (ttnn.float32, 1, 1, 16, 0),
+        (ttnn.bfloat16, 8, 2, 4, 4),
+        (ttnn.bfloat16, 16, 2, 1, 7),
+        (ttnn.bfloat16, 32, 32, 3, 1),
+    ],
+    ids=[
+        "fp32_writer_only",
+        "fp32_rd8",
+        "fp32_rd3_tr5",
+        "fp32_R32_rd2_tr2",
+        "fp32_R1_reader_only",
+        "bf16_rd4_tr4",
+        "bf16_R16_rd1_tr7",
+        "bf16_R32_rd3_tr1",
+    ],
+)
+def test_g6_gather_select_split(device, dtype, rows_per_group, row_quantum, reader_select_slots, trisc_select_slots):
+    """Refinement 3: regime B's select is split over reader / UNPACK+PACK TRISCs / writer by slot; every
+    split (incl. writer-only, reader-only and bf16, whose out slots sit at their idx slot starts) is
+    bit-exact with specials, and three repeat runs are bit-identical (BB-06: no early hand-over)."""
+    from ttnn.operations.g6_gather.g6_gather_program_descriptor import compute_plan, create_program_descriptor
+
+    x_shape, idx_shape = C3
+    x, index = make_inputs(x_shape, idx_shape, _TORCH[dtype], special=True)
+    x_dev, idx_dev = to_device(x, index, device, dtype)
+    auto = g6_gather_plan(x_dev, 3, idx_dev)
+    plan = compute_plan(
+        x_shape,
+        idx_shape,
+        auto.elem_bytes,
+        auto.grid,
+        auto.window_bytes,
+        rows_per_group=rows_per_group,
+        row_quantum=row_quantum,
+        reader_select_slots=reader_select_slots,
+        trisc_select_slots=trisc_select_slots,
+    )
+    assert (plan.reader_select_slots, plan.trisc_select_slots) == (reader_select_slots, trisc_select_slots)
+    ref = reference(x, 3, index)
+    first = None
+    for _ in range(3):
+        out = ttnn.allocate_tensor_on_device(
+            ttnn.Shape(list(idx_shape)), dtype, ttnn.TILE_LAYOUT, device, x_dev.memory_config()
+        )
+        out = ttnn.generic_op([x_dev, idx_dev, out], create_program_descriptor(plan, x_dev, idx_dev, out))
+        assert_bit_exact(out, ref, idx_shape, dtype)
+        got = ttnn.to_torch(out)
+        if first is None:
+            first = got
+        else:
+            assert torch.equal(first.view(torch.uint8), got.view(torch.uint8)), "repeat run differs"

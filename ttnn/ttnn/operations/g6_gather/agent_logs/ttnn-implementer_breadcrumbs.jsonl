@@ -5,3 +5,5 @@
 {"event":"test_run","status":"pass","tests":"test_g6_gather.py 15/15 (incl c3_fp32, special_values[c3_fp32], c1_fp32_regimeA); golden 15/15; precision_baseline 4/4","ts":"2026-12-05T15:45:38+01:00"}
 {"event":"test_run","status":"pass","test":"test_g6_gather.py","detail":"22 pass after R/Q split + slim select","ts":"2026-12-05T15:57:45+01:00"}
 {"event":"test_run","status":"pass","detail":"final: c3 fp32 90.3->35.5us, bf16 103.9->36.6us, c1/c2 unchanged; unit 26/26, golden fp32 3/3","ts":"2026-12-05T16:03:04+01:00"}
+{"event":"test_run","status":"pass","test":"test_g6_gather.py + _op_bench test_bench","detail":"reader/writer slot split 0.5: c3 fp32 25.5us, c3 bf16 24.6us","ts":"2026-12-05T16:07:45+01:00"}
+{"event":"test_run","status":"pass","test":"unit dir 34/34 + golden 15/15","detail":"4-way select split: c3 fp32 35.6->20.2us; ablation select-stub 15.2 / reads-stub 9.2 / both 4.6us","ts":"2026-12-05T16:16:52+01:00"}

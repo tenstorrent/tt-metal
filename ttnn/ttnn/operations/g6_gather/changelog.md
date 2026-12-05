@@ -48,3 +48,32 @@
 - Tests added:
   - `test_g6_gather_row_group_knob` (7 forced (R, Q) cells, specials on).
   - `_op_bench.py::test_bench_row_group` (R × F sweep on the c3 shape, both dtypes).
+
+## Refinement 3 — Spread the regime-B select over more RISC-Vs on the perf-flagged c3 fp32 profile
+- Date: 2026-12-05
+- What was done:
+  - Regime B's per-group select is split by **slot** over four RISC-Vs. A slot is one (tile, face column) R-row piece, or a whole tile at R = 32.
+    - The reader takes `[0, a)`, the UNPACK and PACK TRISCs take `b` slots each, and the writer takes the rest. Defaults: `READER_SELECT_SHARE = TRISC_SELECT_SHARE = 0.25`, i.e. 4/4/4/4 of 16.
+    - `compute_plan(reader_select_slots=, trisc_select_slots=)` override them. `(0, 0)` is the Phase-0 writer-only path, the same code at that setting.
+  - Out slot s now starts at idx slot s's byte start (stride `R*16*4`, also for bf16). Every slot is self-contained in place, so the RISCs never touch each other's idx words and no data hand-over is needed.
+  - The reader selects and stores its slots of the previous group right after issuing this group's reads (or before reserving, at depth 1). It flushes its writes before refilling a page and ends with a write barrier (BB-03).
+  - New `kernels/g6_gather_select_trisc.cpp` (compute kernel, but integer only: no hw startup, unpack, pack or FPU). The UNPACK/PACK TRISCs find the cb_x/cb_index pages from their CB interfaces, as page g % depth.
+    - Go signal: they poll `cb_select_go`'s stream counter, which the reader pushes after its barrier.
+    - Done signal: they bump `cb_select_done+t` after a `fence`, and the writer waits/pops it before storing their slots and freeing the page.
+    - The MATH TRISC stays idle: its firmware sets up no CB interfaces.
+  - `select_slots` / `store_slots` / `select_face_row` moved to `g6_gather_common.hpp`, shared by all three kernels. `invalidate_l1_cache()` is added before each CPU read of NoC-landed data (BH write-through L1 cache).
+  - New CT args 13–17: reader slots, depth, TRISC slots, go CB, done CB. Reader runtime arg 4 = out address, plus the out TensorAccessor.
+- Device ns (Tracy DEVICE KERNEL DURATION, 110 cores):
+  - c3 fp32 35.6 → 25.5 µs (reader + writer) → **20.2 µs** (4-way).
+  - c3-shape bf16 36.6 → 19.2 µs. c1 5.6 µs and c2 10.3 µs unchanged.
+  - Split sweep (R = 8, fp32): writer-only 35.6; reader 8 → 25.8; 4/4/4/4 → 20.0; 3+4×2 → 20.8; 2+5×2 → 20.5. R = 16 is within noise (19.5); R = 4 is worse (26.1).
+  - Ablation (fp32, 4-way): selects stubbed 15.2, reads stubbed 9.2, both stubbed 4.6 µs. The select (~4.6 µs) and the DM stream (~10.6 µs) barely overlap, because 2–3 groups per core leave the fill and drain exposed.
+  - A short first group (F = 2/4) is still slower (23–26 µs).
+- Accuracy achieved: bit-exact (PCC=1.0, relative RMS=0) on c3 fp32 and c3-shape bf16 (1,1,1024,256)/K=256 incl. specials, 8 forced split cells (writer-only, reader-only, uneven, R = 1/8/16/32, both dtypes), and three repeat runs identical. c1/c2 bf16 also bit-exact.
+- Golden test progress: 15/15 passing (`EVAL_CAPTURE_L1=0`); unit dir 34/34.
+- Issues encountered:
+  - The MATH TRISC has no CB interfaces, and TRISCs can't reach semaphores (`sem_l1_base` is not set on TRISC), so the hand-over uses CB stream counters, which firmware resets at launch.
+  - A pre-commit hook run left one commit unrecorded the first time; re-committed.
+- Tests added:
+  - `test_g6_gather_select_split` (8 split cells, specials, 3 repeat runs bit-identical).
+  - `_op_bench.py::test_bench_select_split` (split × R sweep); `test_bench_row_group` F sweep widened to {2, 4, 16}.

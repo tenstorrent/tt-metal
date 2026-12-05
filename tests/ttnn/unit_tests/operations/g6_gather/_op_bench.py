@@ -40,7 +40,7 @@ def test_bench(device, case):
     )
 
 
-@pytest.mark.parametrize("first_group_rows", [2, 16])
+@pytest.mark.parametrize("first_group_rows", [2, 4, 16])
 @pytest.mark.parametrize("rows_per_group", [4, 8, 16])
 @pytest.mark.parametrize("case", ["c3shape_bf16", "c3_fp32"])
 def test_bench_row_group(device, case, rows_per_group, first_group_rows):

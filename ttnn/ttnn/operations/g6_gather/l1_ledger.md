@@ -18,6 +18,13 @@ B: whole W). Exactly one regime's CBs are allocated in a program.
 |----|------------------|----------|-----------------|-------------|----------|----------|----------|-----------------------|
 | `cb_index_rows` (page `R*K*4` B) | `index_depth` | 1 page (one row group); 2 with the reader one unit ahead | {NC: streams, H: spans → R, K: spans → whole K (bounded by the B predicate and BB-05 refusal), W: streams (no W extent)} | UInt32 (dataflow-only) | reader | writer | whole kernel | **out aliased in place** (`j*e ≤ j*4`); cannot share with `cb_x_rows`: concurrent lifetime during selection; depth 2 = pipelining |
 | `cb_x_rows` (page `R*W*e` B) | `x_rows_depth` | 1 page; 2 with the reader one unit ahead | {NC: streams, H: spans → R, K: streams (not in x), W: spans → whole W (predicate-guarded resident: `fits_B`)} | x dtype (dataflow-only) | reader | writer | whole kernel | concurrent with `cb_index_rows` during selection; depth 2 = pipelining (overlap lamp) |
+| `cb_select_go` (page 16 B, Refinement 3) | `x_rows_depth` | none (counter only: its stream register's received count = groups landed) | {no axis: one push per row group} | UInt32, no payload | reader (push only, no reserve) | UNPACK + PACK TRISCs (poll the count, never pop) | whole kernel; only when `trisc_select_slots > 0` | cannot share: it is a sync counter, not data; the page budget is enforced by `cb_x_rows`/`cb_index_rows` (the writer frees a page only after every TRISC reported the group) |
+| `cb_select_done + t`, t ∈ {0, 1} (page 16 B, Refinement 3) | `x_rows_depth` each | none (counter only) | {no axis: one raw push per group per TRISC} | UInt32, no payload | select TRISC t (raw received-count increment) | writer (wait/pop before storing TRISC t's slots) | whole kernel; only when `trisc_select_slots > 0` | one per TRISC: a CB counter has one producer |
+
+Regime B select split (Refinement 3): every group's slots ((tile, face column) R-row pieces, or tiles at
+R = 32) are split reader `[0, a)` / UNPACK TRISC / PACK TRISC (`b` each) / writer (rest), in place over
+`cb_index_rows`. Out slot s is written from the byte start of idx slot s (stride `R*16*4` B, also for
+bf16), so the RISCs' slot ranges are disjoint in L1. No new data buffer; the sync CBs add 3 × 32 B.
 
 ## Symbol table
 
