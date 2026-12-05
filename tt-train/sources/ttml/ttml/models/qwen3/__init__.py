@@ -24,7 +24,7 @@ from ttml.modules import AbstractModuleBase, Embedding, ModuleList, LinearLayer
 
 from .. import RunnerType, WeightTyingType, memory_efficient_runner
 from .transformer import Qwen3Block, Qwen3RMSNorm
-from .safetensors_loader import load_from_safetensors
+from .safetensors_loader import export_hf_checkpoint, export_hf_model, hf_layout, load_from_safetensors
 
 
 @dataclass(frozen=True)
@@ -133,6 +133,9 @@ class Qwen3(AbstractModuleBase):
 
         if config.weight_tying == ttml.models.WeightTyingType.Enabled:
             self.tok_emb.weight = self.fc.weight
+        else:
+            # Rows past the vocab round it up to a tile; checkpoints and exports leave them out.
+            self.tok_emb.weight.checkpoint_layout = {"logical_extent": (2, config.vocab_size)}
 
         rope_params = build_rope_params_from_config(config, config.head_dim)
 
@@ -220,5 +223,8 @@ __all__ = [
     "Qwen3RopeScalingConfig",
     "calculate_flops_per_token",
     "create_qwen3_config_from_hf",
+    "export_hf_checkpoint",
+    "export_hf_model",
+    "hf_layout",
     "load_from_safetensors",
 ]
