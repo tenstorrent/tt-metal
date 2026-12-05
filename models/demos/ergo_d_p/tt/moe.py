@@ -224,10 +224,10 @@ class ErgoMoE:
             fp32_dest_acc_en=True,
             packer_l1_acc=False,
         )
-        # HiFi2, above K3/GLM LoFi, for the top-1 gate.
+        # HiFi3 reads the bf16 activations' last mantissa bit.
         self.expert_compute = ttnn.init_device_compute_kernel_config(
             mesh_device.arch(),
-            math_fidelity=ttnn.MathFidelity.HiFi2,
+            math_fidelity=ttnn.MathFidelity.HiFi3,
             math_approx_mode=False,
             fp32_dest_acc_en=True,
             packer_l1_acc=True,
