@@ -103,7 +103,7 @@ jobs:
             - >-
               ninja -C .build/clang-tidy -t targets all | grep -E 'tt_metal/.*\.cpp\.o:' | sed -n 1,400p > /tmp/objs.txt; wc -l /tmp/objs.txt
             - >-
-              grep -l 'tt-metalium/core_coord.hpp' tt_metal/impl/program/*.cpp tt_metal/impl/buffers/*.cpp | sed -n 1,3p | tee /tmp/tus.txt
+              grep -rl --include=*.cpp 'core_coord.hpp' tt_metal/impl | sed -n 1,3p | tee /tmp/tus.txt
             - >-
               for tu in $(cat /tmp/tus.txt); do o=$(grep -F "$(basename $tu).o:" /tmp/objs.txt | sed -n 1p | cut -d: -f1);
               echo "TU $tu -> $o"; CTCACHE_DUMP=1 CTCACHE_DUMP_DIR=/tmp/dump CTCACHE_LOG_LEVEL=DEBUG CTCACHE_DEBUG=1 ninja -C .build/clang-tidy "$o" 2>&1 | tail -5; done
