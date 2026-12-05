@@ -362,7 +362,7 @@ class FuserConfigSchema(BaseModel):
             pipeline=pipeline,
             global_config=GlobalConfig(
                 dest_acc=self.dest_acc,
-                test_name=test_name,
+                test_name=f"{test_name}__unpack_to_dest" if routed else test_name,
                 loop_factor=self.loop_factor,
                 quasar_use_dvalid=self.quasar_use_dvalid,
                 skip_for_perf=self.skip_for_perf or unrouted,
