@@ -25,8 +25,8 @@ from loguru import logger
 import ttnn
 from models.demos.common.prefill.runners.migration import _host_tag_int, get_num_dram_banks
 from models.demos.gpt_oss_d_p.tt.attention.kv_cache import NUM_CONTIGUOUS_TOKENS_IN_DRAM_BANK, GptOssKVCache
+from models.demos.gpt_oss_d_p.tt.runners.kv_chunk_table import _chunk_size_bytes, _make_config, _stable_config_name
 
-TILE_BYTES = 1088
 SP_AXIS = 0
 
 
@@ -153,24 +153,13 @@ def export_window_rings(
         packed.deallocate(True)
 
 
-def _config(*, num_layers, max_seq_len, num_users, chunk_bytes, tensor_type):
-    cfg = ttnn.experimental.disaggregation.KvChunkAddressTableConfig()
-    cfg.num_layers = num_layers
-    cfg.max_sequence_length = max_seq_len
-    cfg.num_slots = num_users
-    cfg.chunk_n_tokens = NUM_CONTIGUOUS_TOKENS_IN_DRAM_BANK
-    cfg.chunk_size_bytes = chunk_bytes
-    cfg.tensor_type = tensor_type
-    return cfg
-
-
 def build_window_kv_chunk_table(mesh_device, kv: GptOssKVCache, rings: WindowRings, *, chunk_size: int):
     """The 32-config table: global layers' full-depth rows, then the local layers' rings, per kv head."""
     disagg = ttnn.experimental.disaggregation
     rows, cols = tuple(mesh_device.shape)
     banks = get_num_dram_banks(mesh_device)
     head_dim = kv.k.shape[-1]
-    chunk_bytes = head_dim // ttnn.TILE_SIZE * TILE_BYTES
+    chunk_bytes = _chunk_size_bytes(kv.k.dtype, head_dim)
     tokens = NUM_CONTIGUOUS_TOKENS_IN_DRAM_BANK
     local_blocks = chunk_size // rows // tokens
     assert local_blocks % banks == 0, f"a chunk's {local_blocks} blocks per chip must fill whole bank sweeps"
@@ -180,17 +169,16 @@ def build_window_kv_chunk_table(mesh_device, kv: GptOssKVCache, rings: WindowRin
 
     specs = [(f"{which}_h{h}", h, False, getattr(kv, which)) for which in ("k", "v") for h in range(cols)]
     specs += [(f"{which}_window_h{h}", h, True, getattr(rings, which)) for which in ("k", "v") for h in range(cols)]
-    names = [f"{i:02d}" for i in range(len(specs))]
-    configs = {
-        name: _config(
+    names = [_stable_config_name(i, len(specs)) for i in range(len(specs))]
+    configs = {}
+    for name, (_, _, is_ring, _) in zip(names, specs):
+        configs[name] = _make_config(
             num_layers=kv.num_layers,
             max_seq_len=rings.window if is_ring else kv.max_seq_len,
             num_users=kv.num_users,
-            chunk_bytes=chunk_bytes,
-            tensor_type=disagg.KvChunkTensorType.Snapshot if is_ring else disagg.KvChunkTensorType.Kv,
+            chunk_size_bytes=chunk_bytes,
         )
-        for name, (_, _, is_ring, _) in zip(names, specs)
-    }
+        configs[name].tensor_type = disagg.KvChunkTensorType.Snapshot if is_ring else disagg.KvChunkTensorType.Kv
     table = disagg.KvChunkAddressTable(configs, {name: disagg.ChunkCompression.STRIDED_ROWS for name in names})
 
     host_name = f"host-{_host_tag_int():08x}"
