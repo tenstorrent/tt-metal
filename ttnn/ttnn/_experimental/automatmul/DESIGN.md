@@ -5839,6 +5839,18 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   66.7 (bank 2's: 62.9-67.3): no VC map removes it. Reading: column 9's door backlogs back bank 6's requests up into row
   9, which bank 2's row requests share; a request-network congestion chain, not a single-VC head-of-line. The 4-reader-
   per-input request model (REQ_TREE) and REQ_HOL with door_vcs both fail to reproduce it (offline, not landed). Open.
+- **ISR-7 (open, round 4): the 2D model's K-loop / output-phase split (l70_ff1_p2k at 75 W).** Galaxy a07u08 / a08u02
+  (75 W, fw 19.17.1.0, all on the 0.800 GHz floor): the planner's two M chunks (pcm 3 / 4, pcn 10, ibw 16, 96 / 120
+  cores) 171.2-173.6 us, one 120-core chunk (pcm 7) 161.2-162.3, tt 166.1-166.6: the pick loses to tt by 2.9-4.4 %.
+  Per-core L1 stamps on every core (`fp_model/isr/isr_2dstamp.py`: in0 kernels, in1 writers, the first output write;
+  `out/exa75_2dstamp2_a07u08.jsonl`): the output phase (first output write -> last writer end) is ~half the program:
+  one chunk 89 us for 14.7 MB, the two chunks 31 + 52 us for 5.5 + 9.2 MB, i.e. 165-180 GB/s = ~210-220 B/AICLK, the
+  all-cores DRAM write cap MEAS_dm s1 measured (BW_W_DRAM_BCLK 236). The model prices that phase from the writer table's
+  per-NoC caps (NoC0 and NoC1 writers each at their own column's aggregate): 71.8 / 24.6 + 41.5 us, 20-25 % short, and
+  the K loop long (one chunk: fill + 3 blocks 92 us priced, first write at ~71 measured). A floor of the output phase at
+  the last block's bytes / (8 banks x one page per WR_DOOR_CYC) was tried and is too fast (357 B/clk); at
+  BW_W_DRAM_BCLK it would rank the 120-core chunk first (priced 171.8 vs 174.4) but the K-loop term is still ~25 % high
+  for pcm 7 x pcn 10 x ibw 16 (bf4 LoFi, 1 x 2 subblocks): both terms need fixing together, against these stamps.
 - **ISR-4: the swap variant with small strided pieces.** kv512_bf4 k2 swap (weights on NoC1) measures 10.89 vs 9.05
   unswapped and the model priced it 8.14 with REQ_A_RD on NoC1; NoC1 reads keep REQ_A_CYC 5 (no NoC1 measurement).
 
