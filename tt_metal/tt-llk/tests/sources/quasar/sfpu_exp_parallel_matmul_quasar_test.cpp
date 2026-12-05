@@ -231,24 +231,16 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const Operand& buffer_S         = params.buffer_S;
     const Operand& buffer_Res       = params.buffer_Res;
 #endif
-    const std::uint32_t num_tiles = TILE_CNT;
-    const DataFormat unpack_S_dst = static_cast<DataFormat>(formats.unpack_S_dst);
-    const DataFormat pack_S_src   = static_cast<DataFormat>(formats.pack_S_src);
+    const std::uint32_t num_tiles  = TILE_CNT;
+    const DataFormat unpack_S_dst  = static_cast<DataFormat>(formats.unpack_S_dst);
+    const DataFormat pack_S_src    = static_cast<DataFormat>(formats.pack_S_src);
+    const DataFormat l1_in_format  = static_cast<DataFormat>(formats.unpack_S_src);
+    const DataFormat l1_out_format = static_cast<DataFormat>(formats.pack_S_dst);
 
     {
         START_PERF_MEASURE("INIT")
         // The SrcS layout is known only at runtime, so init and the tile loop each dispatch once.
-        dispatch_sfpu_srcs_op<op::Exp<APPROX_MODE>, EXP_IMPL>(
-            unpack_S_dst,
-            pack_S_src,
-            [&](auto op)
-            {
-                decltype(op)::init(
-                    L1_ADDRESS(buffer_S[0]),
-                    static_cast<DataFormat>(formats.unpack_S_src),
-                    L1_ADDRESS(buffer_Res[0]),
-                    static_cast<DataFormat>(formats.pack_S_dst));
-            });
+        dispatch_sfpu_srcs_op<op::Exp<APPROX_MODE>, EXP_IMPL>(unpack_S_dst, pack_S_src, [&](auto op) { decltype(op)::init(); });
         PROFILER_SYNC();
     }
     {
@@ -261,9 +253,16 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 pack_S_src,
                 [&](auto op)
                 {
+                    using Op = decltype(op);
                     for (std::uint32_t loop = 0; loop < LOOP_FACTOR; ++loop)
                     {
-                        decltype(op)::run(num_tiles);
+                        // As SfpuOp<op::Exp<>, SfpuReg::SrcS, Unpack<S>, Pack<Res>>: unpack, pack and tile per tile.
+                        for (std::uint32_t tile = 0; tile < num_tiles; ++tile)
+                        {
+                            Op::unpack(L1_ADDRESS(buffer_S[tile]), l1_in_format);
+                            Op::pack(L1_ADDRESS(buffer_Res[tile]), l1_out_format);
+                            Op::run();
+                        }
                     }
                 });
         }
