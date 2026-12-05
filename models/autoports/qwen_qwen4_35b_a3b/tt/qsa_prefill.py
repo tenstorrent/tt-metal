@@ -118,6 +118,9 @@ class QsaPrefill:
         #                     rows by 1 ulp); default (validated qsa_pf_split2): one program config whose K blocking does
         #                     not depend on the row count (every row's result the same for any chunking / bucket)
         self.fixed_mm = os.environ.get("QSA_PF_FIXED_MM", "1") == "1"
+        #   QSA_PF_FINE=1     (opt-in until device-validated) the split's selection with one row per work unit and its
+        #                     mask with (tile-row, quarter of the key tiles) units (qsa_pf_selt2.cpp)
+        self.fine = os.environ.get("QSA_PF_FINE", "0") == "1"
         # timing bounds only (wrong outputs): {"selt_phase": bit 0 no selection, bit 1 no mask tiles; "sdpa": "causal"
         # (is_causal, no mask) | "nomask_full" (no mask, not causal)}
         self.bound = bound or {}
@@ -408,7 +411,7 @@ class QsaPrefill:
                     self.bound.get("selt_phase", 0), mode, bits.buffer_address() if bits is not None else 0, chip,
                     self.ndev]  # fmt: skip
 
-        return self._dm_program("qsa_pf_selt.cpp", args, scr)
+        return self._dm_program("qsa_pf_selt2.cpp" if (self.fine and mode) else "qsa_pf_selt.cpp", args, scr)
 
     def _prologue(self, xw, rope, wt, Sp):
         """norms / RoPE / casts of the projections (qsa_pf_pro*) -> q16 [1,4,Sp,256] bf16, kv [1,1,Sp,512] bf16
