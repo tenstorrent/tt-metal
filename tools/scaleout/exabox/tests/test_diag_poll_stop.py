@@ -45,7 +45,7 @@ class PollStop(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             d, samples = Path(td), []
             bmc = FakeBmc(d)
-            args = types.SimpleNamespace(ipmitool="fake", i2c_lock="", brick_mux=False)
+            args = types.SimpleNamespace(ipmitool="fake", i2c_lock="")
             with mock.patch.object(captures, "Bmc", lambda *a: bmc), mock.patch.object(
                 captures, "chips", lambda: []
             ), mock.patch.object(captures._AerRate, "sample", lambda self, f: samples.append(1)):

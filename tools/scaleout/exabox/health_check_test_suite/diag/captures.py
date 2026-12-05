@@ -6,21 +6,17 @@
 ``python -m diag.captures EVENT STEP STATUS OUTDIR``, tray power, drops, hangs and PCIe errors around each stage.
 
 ``run_event(event, step, status, outdir, args)`` returns an event's FAIL and WARN lines; the rest goes to the log and to
-``<outdir>/captures/`` (its state too, so separate runs work as one). Reads only, except what a flag asks for:
-CLEAR_FAULTS (--hsc-clear), the brick mux select and restore (--brick-mux), a hung chip's PCI remove (--hang-guard)
-and the pinned vendor CPLD dump's page selects (--cpld-dump). With no root or BMC route a capture says why and
-degrades. The SEL and kernel captures are evidence rather than findings: their phase never votes."""
+``<outdir>/captures/`` (its state too, so separate runs work as one). Reads only, except CLEAR_FAULTS when
+--hsc-clear asks for it. With no root or BMC route a capture says why and degrades. The SEL and kernel captures are evidence rather than findings: their phase never votes."""
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import os
 import re
 import shlex
 import shutil
 import signal
-import socket
 import statistics
 import subprocess
 import sys
@@ -35,21 +31,16 @@ from .common import SUITE_DIR, log, raw_argv, root_cmd, run, run_with_timeout, w
 from .eth_status import read_pcie_functions
 from .galaxy import expected_bdf, name_chips, parse_bdf_physical
 from .sensors import (
-    BRICK_BUS,
-    BRICK_MUX,
-    BRICKS,
     HSC_ADDRS,
     HSC_BUS,
     INPUT_BITS,
     IOUT_LSB,
-    LOCK_WAIT_S,
     POLL_S,
     READ_TIMEOUT_S,
     TRAY_CPLD,
     VIN_LSB,
     WORD_BITS,
     PollStep,
-    lin11,
     read_hsc,
 )
 from .model import PASS, SKIP, WARN, Check, Phase
@@ -196,9 +187,6 @@ CML = 0x02  # STATUS_WORD's communication-fault bit: not power
 SENSORS = dict(zip((0x35, 0x36, 0x37, 0x38, 0x60), (10, 10, 10, 10, 2)))
 SENSORS |= dict(zip((0x31, 0x32, 0x33, 0x34, 0x1E, 0x1F, 0x3E), (20, 20, 20, 20, 1, 1, 1)))
 
-# The 54 V fan rail's current monitor, on the box's power board.
-FAN_BUS, FAN_ADDR, FAN_CUR_LSB = 0x01, 0x80, 43.04 / 32768
-
 
 def tray_bdfs(tray: int) -> str:  # '81:00.0-88:00.0': the tray's chips
     return f"{expected_bdf(tray, 1)[5:]}-{expected_bdf(tray, 8)[5:]}"
@@ -259,11 +247,6 @@ class Bmc(sensors.Bmc):
             pass
         return None
 
-    def block(self, bus: int, addr: int, code: int, lock: bool = True) -> bytes | None:
-        """A PMBus block read: the length byte, then that many bytes; None when it did not answer or sent none."""
-        b = self.raw(0x06, 0x52, bus, addr, 33, code, lock=lock)
-        return bytes(b[1 : 1 + b[0]]) if b and 0 < b[0] < len(b) else None
-
     def hsc(self, tray: int, addr: int, name: str) -> int | None:
         return self.read(HSC_BUS[tray], addr, REG[name])
 
@@ -313,105 +296,7 @@ def vin_limit(name: str, raw: int | None) -> str:
     )
 
 
-BRICK_ID = (("MFR_ID", 0x99), ("MFR_MODEL", 0x9A), ("MFR_REVISION", 0x9B), ("MFR_DATE", 0x9D), ("MFR_SERIAL", 0x9E))
-
-
-def _exp(mode: int) -> int:  # the exponent of a VOUT_MODE byte: 5 bits, two's complement
-    return (mode & 31) - (32 if mode & 16 else 0)
-
-
-def _brick(bmc: Bmc, name: str, addr: int, modes: dict, load: bool, stop, fails: list, ident: dict | None) -> tuple:
-    """(volts, amps, watts, temp_C, vin) of one brick, None = not read. Vout by the brick's own VOUT_MODE exponent:
-    bricks of one box differ (2^-10 or 2^-12 V); *modes* caches it per brick. Under *load* VOUT, IOUT and VIN (no
-    temperature), and VOUT_MODE only while not cached. A read that fails, other than by timeout, is read once more (the BMC's own I2C traffic drops
-    single reads), then named in *fails*; once *stop* says so nothing more is read. *ident* (the idle pass): the brick's
-    MFR_* strings and VOUT_MODE and VOUT_COMMAND go in it as text, None = not read."""
-
-    def rd(code: int, n: int = 0) -> int | bytes | None:  # n = 0: a block read
-        for _ in range(2):
-            if stop():
-                return None
-            x = bmc.read(BRICK_BUS, addr, (code, n), False) if n else bmc.block(BRICK_BUS, addr, code, False)
-            if x is not None:
-                return x
-            if bmc.failed == "ipmitool rc 124":  # a timeout is not read again: it would hold the I2C lock twice as long
-                break
-        why = bmc.failed or "short answer"
-        fails.append(f"brick read failed: {name} bus {BRICK_BUS:#04x} addr {addr:#04x} code {code:#04x} ({why})")
-        return None
-
-    if (mode := modes.get(name) if load else None) is None and (mode := rd(0x20, 1)) is not None:
-        modes[name] = mode
-    if ident is not None:
-        ident[name] = {
-            k: None if (x := rd(c)) is None else x.decode("ascii", "replace").strip(" \x00") for k, c in BRICK_ID
-        }
-        ident[name]["VOUT_MODE"] = None if mode is None else f"{mode:#04x}"
-        cmd = rd(0x21, 2)
-        ident[name]["VOUT_COMMAND"] = None if None in (mode, cmd) or mode >> 5 else f"{cmd * 2.0 ** _exp(mode):.4f} V"
-    vout, vin = rd(0x8B, 2), rd(0x88, 2)
-    iout, temp = rd(0x8C, 2), None if load else rd(0x8D, 2)
-    v = vout * 2.0 ** _exp(mode) if None not in (mode, vout) and mode >> 5 == 0 else None
-    i, temp, vin = (None if x is None else lin11(x) for x in (iout, temp, vin))
-    return v, i, v * i if None not in (v, i) else None, temp, vin
-
-
-def brick_pass(
-    bmc: Bmc, modes: dict | None = None, load: bool = False, stop=lambda: False, ident: dict | None = None
-) -> tuple[list[tuple], list[str], list[str]]:
-    """One pass over the bricks and the fan rail: ``(name, volts, amps, watts, temp_C, vin)`` rows, notes and read
-    failures. Per mux channel, under one hold of the I2C lock: save the mux's control byte, select the channel, read
-    its two bricks and write the saved byte back, also on an error. *load*: the pass under load reads only each
-    brick's VOUT, IOUT and VIN (VOUT_MODE from *modes*) and the fan rail's VBUS. Once *stop* says so it reads nothing
-    more: the mux is still restored and the rows so far returned. *ident*: the idle pass also reads each brick's
-    MFR_* strings, VOUT_MODE and VOUT_COMMAND into it (name -> {field: text})."""
-    rows, notes, fails, modes = [], [], [], {} if modes is None else modes
-    for ch in range(4):
-        if stop():
-            return rows, notes, fails
-        with bmc.locked():
-            if stop():  # a stop during the lock wait: no mux write left to restore
-                return rows, notes, fails
-            saved = bmc.raw(0x06, 0x52, BRICK_BUS, BRICK_MUX, 0x01, lock=False)
-            saved = saved[0] if saved and len(saved) == 1 else None
-            ok = saved is not None and bmc.raw(0x06, 0x52, BRICK_BUS, BRICK_MUX, 0x00, 1 << ch, lock=False) is not None
-            if not ok:
-                fails.append(f"brick mux read or select failed: bus {BRICK_BUS:#04x} mux {BRICK_MUX:#04x} channel {ch}")
-            try:
-                rows += [
-                    (n, *(_brick(bmc, n, a, modes, load, stop, fails, ident) if ok else (None,) * 5))
-                    for n, (c, a) in BRICKS.items()
-                    if c == ch
-                ]
-            finally:
-                if saved is not None and bmc.raw(0x06, 0x52, BRICK_BUS, BRICK_MUX, 0x00, saved, lock=False) is None:
-                    notes.append(
-                        f"brick mux restore failed: bus {BRICK_BUS:#04x} mux {BRICK_MUX:#04x} (was {saved:#04x})"
-                    )
-
-    def be(code: int, n: int) -> int | None:  # the fan rail monitor's registers are big-endian
-        b = bmc.raw(0x06, 0x52, FAN_BUS, FAN_ADDR, n, code)
-        return int.from_bytes(bytes(b), "big") if b and len(b) == n else None
-
-    if stop():
-        return rows, notes, fails
-    vbus, cur, pw = be(0x05, 2), None, None
-    if vbus is None:
-        fails.append(f"54 V rail read failed: bus {FAN_BUS:#04x} addr {FAN_ADDR:#04x} code 0x05")
-    if load:  # under load the rail's VBUS only
-        pass
-    elif be(0x02, 2):  # SHUNT_CAL is only read: unset, the current and power read nothing
-        c, p = be(0x07, 2), be(0x08, 3)
-        cur = (c - 65536 if c >= 32768 else c) * FAN_CUR_LSB if c is not None else None
-        pw = p * 0.2 * FAN_CUR_LSB if p is not None else None
-    else:
-        notes.append("fan rail current not read: SHUNT_CAL unset")
-    rows.append(("FAN", vbus * 0.003125 if vbus is not None else None, cur, pw, None, None))
-    return rows, notes, fails
-
-
 EVENTS = ("stage-start", "before", "after", "stage-end", "reset", "run")
-LOAD_JUDGED_PCT = 80  # under this share of the planned load a clean HSC proves nothing
 VIN_MIN_V = 11.0  # a loaded VIN under this: WARN
 FEED_VIN_MIN_V = 11.15  # bus-bar stage: VIN floor of the marginal 12 V feed WARN
 SAG_MOHM, SAG_INFO_MOHM = 13.0, 11.0  # 12 V sag (idle VIN - VIN) / IOUT: WARN over, said over
@@ -421,18 +306,8 @@ PEAK_PCT = 20  # a feed's peak this far over the median of the others: WARN
 OC_LIMIT_A = (50, 1000)  # a plausible IOUT_OC limit; outside: not read
 POWER_S = 2  # power poll period
 AER_S = 60  # corrected AER rate poll period
-BRICK_SUDO = (
-    (0x06, 0x52, BRICK_BUS, BRICK_MUX, 0x01),
-    (0x06, 0x52, BRICK_BUS, BRICK_MUX, 0x00, 0x01),
-)  # the mux reads and writes the brick pass makes
-BRICK_LOAD_S = (
-    110  # the poller's brick pass under load (VOUT, IOUT, VIN: 13-19 s): the HSC VIN sampler loses about a sixth
-)
 RESET_MASK_S = 40  # VR power-good falls this near a reset are the reset's
 COLLAPSE_W, HOLD_W = 50, 600  # one tray at or under COLLAPSE_W while every other holds HOLD_W: its 12 V collapsed
-CPLD_DUMP_MAX = 4
-CPLD_DUMP_SHA256 = "ad0f966b78ba9f810f8add56e0942bad2b9bd02c434d0d66eb3ba687de89fc14"  # the one vendor script run
-CPLD_DUMP_ACTIONS = ("DIAG", "PSU")  # of its read actions DIAG, PSU, UBBQ, BOTH; never UBT1-4, LOG, SCAN or credentials
 VCORE_HIGH_MV = 30  # a chip's mean core voltage this far over the box median of chip means: said
 PCI = Path("/sys/bus/pci/devices")
 ALL_BDFS = [expected_bdf(t, a) for t in HSC_BUS for a in range(1, 9)]
@@ -443,17 +318,12 @@ def add_args(ap: argparse.ArgumentParser) -> None:
     g.add_argument(
         "--hsc-clear", action="store_true", help="CLEAR_FAULTS once per HSC per run (none when any reads OFF)"
     )
-    g.add_argument("--brick-mux", action="store_true", help="read the power bricks: mux channel select, read, restore")
     g.add_argument(
         "--i2c-lock", help="lock file for in-band BMC I2C (default $HSC_I2C_LOCK, else /tmp/tray-bmc-<uid>.lock)"
     )
-    g.add_argument("--site-data", help="site rows: 'brick_mux <host|*> <why>'")
-    g.add_argument("--load-pct", type=float, default=100.0, help="share of the planned load the stage reached")
-    g.add_argument("--hang-guard", action="store_true", help="take a hung chip off PCIe (root only)")
     g.add_argument(
         "--vcore-s", type=float, default=0.1, help="core voltage sample period in the heavy step (0.1 s least)"
     )
-    g.add_argument("--cpld-dump", help="the vendor CPLD dump script, run only at its pinned sha256 (default: none)")
     g.add_argument("--ipmitool", help="the ipmitool command as is (default ipmitool, or sudo -n ipmitool)")
 
 
@@ -517,13 +387,6 @@ def _lines(path) -> list[str]:
         return Path(path).read_text().splitlines() if path else []
     except OSError:
         return []
-
-
-def _brick_host(args) -> bool:
-    host = socket.gethostname().split(".")[0]
-    return any(
-        r[:1] == ["brick_mux"] and len(r) > 1 and r[1] in (host, "*") for r in map(str.split, _lines(args.site_data))
-    )
 
 
 def _alive(pid: int, group: bool = False) -> bool:  # a process group: alive also when not ours to signal
@@ -639,9 +502,7 @@ def _peak_lines(step: str, peaks: dict, pk: dict, lims: dict) -> list[str]:
 
 def _judge(step: str, before: dict, after: dict, peaks: dict, samples: dict, st: dict, args, pset: dict) -> list[str]:
     out, info, named, sag, fails, loaded, refs = [], [], set(st.setdefault("named", [])), {}, {}, {}, {}
-    # the bus-bar stage judges its feeds when its load was reached
-    bb, low = step == "busbar", args.load_pct < LOAD_JUDGED_PCT
-    feed = bb and not low
+    feed = step == "busbar"  # the bus-bar stage judges its feeds
     lims = st["run"].get("regs", {})
     for k, a in after.items():
         b = before.get(k) or {}
@@ -694,7 +555,6 @@ def _judge(step: str, before: dict, after: dict, peaks: dict, samples: dict, st:
             elif r > SAG_INFO_MOHM:
                 info.append(f"HSC sag information {line}, over {SAG_INFO_MOHM} mOhm: information only, not a warn")
     pk = {k: r["READ_IOUT_PEAK"] * IOUT_LSB for k, r in peaks.items() if r.get("READ_IOUT_PEAK") is not None}
-    n_before = len(out)
     st["peak_lines"] = _peak_lines(step, peaks, pk, lims)  # not findings: _stage_end files them in captures/peaks.live
     info += st["peak_lines"]
     for k, p in pk.items():
@@ -718,10 +578,6 @@ def _judge(step: str, before: dict, after: dict, peaks: dict, samples: dict, st:
             out.append(
                 f"HSC WARN {_where(k)}: IOUT peak {p:.1f} A during {step}, {(p / m - 1) * 100:.0f}% above the median {m:.1f} A of the other {len(others)} feeds; WARN only, not a finding"
             )
-    if bb and low and len(out) > n_before:  # a peak WARN fired
-        info.append(
-            f"HSC feed margin not judged: bus-bar load {args.load_pct:.0f}%, under {LOAD_JUDGED_PCT}% of the planned load; the peak WARNs above are the plain peak WARNs"
-        )
     gaps = {
         k: statistics.median([x for j, x in loaded.items() if j != k]) - v for k, v in loaded.items() if len(loaded) > 1
     }
@@ -738,8 +594,6 @@ def _judge(step: str, before: dict, after: dict, peaks: dict, samples: dict, st:
     st["named"] = sorted(named)
     uvl = [k for k, a in after.items() if (a["STATUS_INPUT"] or 0) & 0x30]
     judged = "UV latched: " + (", ".join(uvl) or "none")
-    if not uvl and low:
-        judged = f"UV not judged: load not reached ({args.load_pct:.0f}% of the planned load)"
     if unr := {k: _unread(a) for k, a in after.items() if _unread(a)}:
         judged += "; not read, UV not judged there: " + ", ".join(f"{k} {'+'.join(u)}" for k, u in unr.items())
     vmin = ", ".join(f"{k} {min(v for v, _ in s):.2f}" for k, s in samples.items() if s)
@@ -766,106 +620,6 @@ def _judge(step: str, before: dict, after: dict, peaks: dict, samples: dict, st:
     return out
 
 
-def _bricks(bmc: Bmc, d: Path, when: str, args, idle: bool = False) -> None:
-    """One brick pass. *idle*: the run-start pass, on every box, site row or not, that also reads each brick's ID."""
-    if not idle and not _brick_host(args):
-        host = socket.gethostname().split(".")[0]
-        return log(
-            f"WARNING brick reads skipped: no brick_mux row for {host} in --site-data {args.site_data or '(none)'}"
-        )
-    why = bmc.why
-    if bmc.cmd and not all(bmc.listed("raw", *raw_argv(*a)) for a in BRICK_SUDO):
-        why = f"sudo -n -l does not list ipmitool raw {' '.join(raw_argv(*BRICK_SUDO[0])[:3])} (the brick mux)"
-    if why:
-        return log(f"brick reads skipped: {why}")
-    modes, ident, bmc.failed = _brick_modes(d), {} if idle else None, ""
-    timed_out = []
-
-    def stop() -> bool:  # the idle pass runs on every box: one timed-out read ends it (the mux is still restored)
-        if idle and bmc.failed == "ipmitool rc 124":
-            timed_out.append(1)
-        return bool(timed_out)
-
-    rows, notes, fails = brick_pass(bmc, modes, stop=stop, ident=ident)
-    (d / "brick_mode.json").write_text(json.dumps(modes))  # the exponents the poller's load pass reads Vout by
-    _brick_rows(d, when, rows)
-    if idle:
-        return _brick_ids(d, when, rows, ident, notes, fails)
-    bricks = ", ".join(f"{r[0]} {_f3(r[1], ' V')} {_f3(r[2], ' A')}" for r in rows)
-    log(f"bricks and the 54 V rail {when}: {bricks}" + "".join(f"; {n}" for n in notes + fails))
-
-
-def _brick_ids(d: Path, when: str, rows, ident: dict, notes: list[str], fails: list[str]) -> None:
-    """One line per brick (ID fields, Vout) and one for the 54 V rail (with the pass's notes), to the report and
-    captures/brick_id.txt; one WARNING line for the reads that failed."""
-    got = {r[0]: r for r in rows}  # a pass that stopped early has no row for the rest: those say "not read"
-    lines = [
-        f"brick {n} {when}: "
-        + ", ".join(f"{k} {v if v is not None else 'not read'}" for k, v in ident.get(n, {"MFR_*": None}).items())
-        + f", Vout {_f3(got[n][1] if n in got else None, ' V')}"
-        for n in BRICKS
-    ] + [f"54 V rail {when}: {_f3(got['FAN'][1] if 'FAN' in got else None, ' V')}" + "".join(f"; {n}" for n in notes)]
-    (d / "brick_id.txt").write_text("".join(f"{ln}\n" for ln in lines))
-    for ln in lines:
-        log(ln)
-    if fails:  # one WARN line for the pass; the run goes on
-        log(f"WARNING brick reads {when}: {'; '.join(fails)}")
-
-
-def _brick_modes(d: Path) -> dict:
-    with suppress(OSError, ValueError):
-        return json.loads((d / "brick_mode.json").read_text())
-    return {}
-
-
-def _brick_rows(d: Path, when: str, rows) -> None:
-    t = f"{time.time():.0f}"  # one stamp per pass: _brick_load counts passes by it
-    with open(d / "brick.tsv", "a") as fh:
-        fh.writelines("\t".join([t, when, r[0], *map(_f3, r[1:])]) + "\n" for r in rows)
-
-
-def _brick_passes(d: Path, step: str, t0: float) -> dict[str, list[list[str]]]:
-    """The poller's brick.tsv rows of the passes during *step* since *t0*, grouped by the pass's time stamp."""
-    passes: dict[str, list[list[str]]] = {}
-    for r in (r.split("\t") for r in _lines(d / "brick.tsv")):
-        if len(r) > 3 and r[1] == f"during {step}" and float(r[0]) >= t0:
-            passes.setdefault(r[0], []).append(r)
-    return passes
-
-
-def _brick_load(d: Path, step: str, t0: float) -> str | None:
-    """The poller's brick passes during *step* since *t0*: the lowest Vout per brick and of the 54 V rail."""
-    lo: dict[str, float] = {}
-    passes = _brick_passes(d, step, t0)
-    for r in (r for rows in passes.values() for r in rows):
-        with suppress(ValueError):
-            lo[r[2]] = min(lo.get(r[2], 99.0), float(r[3]))
-    if passes:
-        v = ", ".join(f"{k} {x:.3f} V" for k, x in sorted(lo.items())) or "none read"
-        return f"bricks during {step}: {len(passes)} pass(es), every {BRICK_LOAD_S} s; min Vout {v}"
-    return None
-
-
-def _brick_amps(d: Path, step: str, t0: float) -> str | None:
-    """'brick output V/I under load: ...': every brick's Vout and Iout (and the 54 V rail's) from the poller's pass
-    nearest the middle of *step* (t0 to now), one pass: the owner's headroom table reads it."""
-    passes = _brick_passes(d, step, t0)
-    if not passes:
-        return None
-    mid = (t0 + time.time()) / 2
-    t = min(passes, key=lambda k: abs(float(k) - mid))
-    got = {r[2]: r + ["-"] * (5 - len(r)) for r in passes[t]}
-
-    def cell(n: str) -> str:
-        r = got.get(n)
-        return f"{n} not read" if r is None or r[3] == "-" else f"{n} {r[3]} V {r[4] + ' A' if r[4] != '-' else '-'}"
-
-    fan = got.get("FAN", ["-"] * 4)[3]
-    rail = f"; 54 V rail {fan} V" if fan != "-" else "; 54 V rail not read"
-    where = f"pass {sorted(passes).index(t) + 1} of {len(passes)}, {float(t) - t0:.0f} s into {step}"
-    return f"brick output V/I under load: {', '.join(map(cell, BRICKS))}{rail} ({where})"
-
-
 def _dump_tray(bmc: Bmc, d: Path, t: int, what: str) -> str:
     """The tray's HSC and CPLD power state (alive, thermal trip, VR power-good) before a reset clears it, to a file."""
     f = d / f"drop_{time.strftime('%Y%m%dT%H%M%S')}_tray{t}.txt"
@@ -887,46 +641,10 @@ def _dump_tray(bmc: Bmc, d: Path, t: int, what: str) -> str:
     return f"{head}: CPLD {cpld}; {hs} (dump {f})"
 
 
-def _cpld_dump(bmc: Bmc, st: dict, d: Path, trays: list[int], args) -> str:
-    """The vendor CPLD dump from the --cpld-dump path, only at CPLD_DUMP_SHA256: once per drop event, at most
-    CPLD_DUMP_MAX a run, under the I2C lock; each tray CPLD's index 0x50 restored."""
-    tool = Path(args.cpld_dump or "")
-    if not args.cpld_dump or not tool.is_file():
-        return f"CPLD dump: not installed ({'no --cpld-dump' if not args.cpld_dump else f'{tool} missing'})"
-    if (sha := hashlib.sha256(tool.read_bytes()).hexdigest()) != CPLD_DUMP_SHA256:
-        return f"CPLD dump: refused, {tool} sha256 {sha[:12]} is not the pinned {CPLD_DUMP_SHA256[:12]}"
-    if trays == st.get("cpld_open") or st.get("cpld_n", 0) >= CPLD_DUMP_MAX:
-        return f"CPLD dump of tray(s) {trays}: not run (same event, or {CPLD_DUMP_MAX} dumps this run)"
-    st["cpld_open"], st["cpld_n"] = trays, st.get("cpld_n", 0) + 1
-    runs = {m: root_cmd(["timeout", "-s", "KILL", "90", "bash", str(tool), m])[0] for m in CPLD_DUMP_ACTIONS}
-    if not bmc.cmd:
-        return f"CPLD dump not run: {bmc.why}"
-    if None in runs.values():
-        return f"CPLD dump not run: no root, and sudo -n -l does not list 'timeout -s KILL 90 bash {tool} DIAG|PSU'"
-    f = d / "cpld" / f"{time.strftime('%Y%m%dT%H%M%S')}_tray{'+'.join(map(str, trays))}.txt"
-    f.parent.mkdir(exist_ok=True)
-    with bmc.locked() as held:
-        if not held:
-            return f"CPLD dump not run: the I2C lock {bmc.lock} was not free in {LOCK_WAIT_S} s"
-        idx = {t: bmc.read(HSC_BUS[t], TRAY_CPLD, (0x50, 1), lock=False) for t in HSC_BUS}
-        text = "".join(f"=== {m}\n" + "".join(run_with_timeout(argv, 100, cwd=d)[1:3]) for m, argv in runs.items())
-        for t, v in idx.items():
-            if v is not None:
-                bmc.raw(0x06, 0x52, HSC_BUS[t], TRAY_CPLD, 0x00, 0x50, v, lock=False)
-    f.write_text(
-        text
-        + "".join(
-            f"tray {t} CPLD index 0x50 before: {'not read' if v is None else hex(v)}, written back\n"
-            for t, v in idx.items()
-        )
-    )
-    return f"CPLD dump saved: {f}"
-
-
-def _evidence(bmc: Bmc, st: dict, d: Path, what: str, trays: list[int], args) -> None:
-    """Before anything resets what it shows: each tray's power dump, the vendor CPLD dump, the SEL and the kernel log."""
+def _evidence(bmc: Bmc, d: Path, what: str, trays: list[int]) -> None:
+    """Before anything resets what it shows: each tray's power dump, the SEL and the kernel log."""
     ts = time.strftime("%Y%m%dT%H%M%S")
-    lines = [_dump_tray(bmc, d, t, what) for t in trays] + ([_cpld_dump(bmc, st, d, trays, args)] if trays else [])
+    lines = [_dump_tray(bmc, d, t, what) for t in trays]
     if not bmc.cmd:
         lines.append(f"SEL not saved: {bmc.why}")
     elif bmc.listed("sel", "elist"):
@@ -940,38 +658,26 @@ def _evidence(bmc: Bmc, st: dict, d: Path, what: str, trays: list[int], args) ->
         log(f"{what}: {ln}")
 
 
-def _remove(bdf: str, args) -> str:
-    if not args.hang_guard:
-        return "not removed (--hang-guard off)"
-    if os.geteuid() != 0:
-        return "not removed: needs root"
-    try:
-        (PCI / bdf / "remove").write_text("1")
-        return "removed from PCIe"
-    except OSError as e:
-        return f"not removed: {e}"
-
-
-def _guard(st: dict, d: Path, step: str, args) -> None:
-    """Name the hung chips the poller saw (and took off PCIe with --hang-guard) and any found now. A chip the poller
-    saw mid-reset that answers again is not hung; a removed chip (no config space) or one still all ones stays."""
+def _guard(st: dict, d: Path, step: str) -> None:
+    """Name the hung chips the poller saw and any found now. A chip the poller saw mid-reset that answers again is not
+    hung; a chip gone from PCIe (no config space) or one still all ones stays."""
     seen = {}
     with suppress(ValueError):
         for ln in _lines(d / "hung.tsv"):
-            t, b, how = ln.split("\t", 2)
-            seen.setdefault(b, (float(t), how))
+            t, b = ln.split("\t")[:2]
+            seen.setdefault(b, float(t))
     for b in (st.get("stage") or {}).get("chips", []):
         if b not in seen and hung(b):
-            seen[b] = (time.time(), _remove(b, args))
-    for b, (t, how) in seen.items():
+            seen[b] = time.time()
+    for b, t in seen.items():
         if answers(b):
             continue
         log(
-            f"hang guard: {b} (tray {_tray(b)}) config space reads ffffffff, first seen {_hhmm(t)} ({time.time() - t:.0f} s before the end of {step}); {how}"
+            f"hang guard: {b} (tray {_tray(b)}) config space reads ffffffff, first seen {_hhmm(t)} ({time.time() - t:.0f} s before the end of {step})"
         )
 
 
-def _drops(bmc: Bmc, st: dict, d: Path, step: str, status: str, args) -> None:
+def _drops(bmc: Bmc, st: dict, d: Path, step: str, status: str) -> None:
     """Chips gone since the stage started (else of the 32): each tray's evidence once; a bad step's SEL and kernel log."""
     gone = sorted(set(st["stage"]["chips"] if "stage" in st else ALL_BDFS) - set(chips()))
     trays = sorted({_tray(b) for b in gone} - set(st.get("dropped", [])))
@@ -981,7 +687,7 @@ def _drops(bmc: Bmc, st: dict, d: Path, step: str, status: str, args) -> None:
             f"chips lost during {step}: {', '.join(b.split(':', 1)[1] for b in gone)} (tray {', '.join(map(str, trays))})"
         )
     if trays or status.lower() in ("hung", "hang", "fail", "drop", "lost"):
-        _evidence(bmc, st, d, f"the end of {step}", trays, args)
+        _evidence(bmc, d, f"the end of {step}", trays)
 
 
 def _hwmon(bdf: str) -> tuple[float | None, float | None]:
@@ -1079,11 +785,7 @@ def poll(d: Path, watch: int, args, step: str) -> None:
     power and current to chips.tsv, a newly hung chip to hung.tsv; every AER_S the AER rate to aer_min.tsv."""
     bmc, stop, bdfs, sweep, nxt = Bmc(args.ipmitool, args.i2c_lock), d / "poll.stop", chips(), 0, 0.0
     rate, nxt_aer = _AerRate(), time.time() + AER_S
-    bricks = bool(args.brick_mux and bmc.cmd and _brick_host(args))
-    nxt_brick, modes, said = time.time() + BRICK_LOAD_S, _brick_modes(d), set()
-    signal.signal(
-        signal.SIGTERM, lambda *_: sys.exit(143)
-    )  # a stop past its wait: the brick pass still restores its mux
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))  # a stop past its wait: a clean exit
     files = [open(d / f"{n}.tsv", "a") for n in ("vin", "power", "chips", "hung", "aer_min")]
     fv, fp, fc, fh, fa = files
     while not stop.exists() and _alive(watch, group=True):
@@ -1106,7 +808,7 @@ def poll(d: Path, watch: int, args, step: str) -> None:
             for b in list(bdfs):
                 if hung(b):
                     bdfs.remove(b)
-                    fh.write(f"{time.time():.0f}\t{b}\t{_remove(b, args)}\n")
+                    fh.write(f"{time.time():.0f}\t{b}\n")
                 elif None not in (w := _hwmon(b)):
                     fc.write(f"{time.time():.0f}\t{b}\t{w[0]:.1f}\t{w[1]:.1f}\n")
             if time.time() >= nxt_aer:
@@ -1114,14 +816,6 @@ def poll(d: Path, watch: int, args, step: str) -> None:
                 rate.sample(fa)
             for f in files:
                 f.flush()
-        if bricks and time.time() >= nxt_brick:
-            rows, notes, fails = brick_pass(bmc, modes, load=True, stop=stop.exists)
-            nxt_brick = time.time() + BRICK_LOAD_S
-            _brick_rows(d, f"during {step}", rows)
-            for n in notes + fails:
-                if n not in said:  # a fault that stays is said once per stage, not on every pass
-                    said.add(n)
-                    log(n)
         time.sleep(0.05)
     rate.sample(fa)  # the stage's last minute
     for f in files:
@@ -1215,8 +909,6 @@ def _poll_start(st: dict, d: Path, args, mode: str = "poll", step: str = "") -> 
     argv += ["--watch-pgid", str(os.getpgrp())]
     argv += ["--vcore-s", str(args.vcore_s)] if mode == "vcore" else []
     argv += [x for k, v in (("--ipmitool", args.ipmitool), ("--i2c-lock", args.i2c_lock)) if v for x in (k, v)]
-    argv += ["--hang-guard"] if args.hang_guard else []
-    argv += ["--brick-mux", "--site-data", args.site_data] if args.brick_mux and args.site_data else []
     with open(d / f"{mode}.err", "a") as err:
         p = subprocess.Popen(
             argv, cwd=SUITE_DIR, start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=err
@@ -1228,7 +920,7 @@ def _poll_stop(st: dict, d: Path, mode: str = "poll") -> None:
     if not (pid := st.pop(f"{mode}_pid", None)):
         return
     (d / f"{mode}.stop").touch()
-    for _ in range(150):  # one HSC read or brick pass at most
+    for _ in range(150):  # one HSC read at most
         if not _alive(pid):
             return
         time.sleep(0.1)
@@ -1341,8 +1033,6 @@ def _stage_start(bmc: Bmc, st: dict, d: Path, step: str, status: str, args) -> l
         log(
             f"HSC idle box before {step}: VIN median {statistics.median(vin.values()):.3f} V, min {vin[lo]:.3f} V ({lo}), max {vin[hi]:.3f} V ({hi})"
         )
-    if args.brick_mux:
-        _bricks(bmc, d, f"before {step}", args)
     st["dropped"] = []
     st["stage"] = {"t0": time.time(), "before": before, "last": before, "since": "the stage's before read", "pset": {}}
     st["stage"].update(chips=chips(), aer=aer.read_aer(PCI.parents[2]))
@@ -1374,8 +1064,8 @@ def _after(bmc: Bmc, st: dict, d: Path, step: str, status: str, args) -> list[st
         s["since"] = step
     if s and (ln := load_line(d, (s.get("part") or [step, s["t0"]])[1], step)):
         log(ln)
-    _drops(bmc, st, d, step, status, args)
-    _guard(st, d, step, args)
+    _drops(bmc, st, d, step, status)
+    _guard(st, d, step)
     return []
 
 
@@ -1396,12 +1086,6 @@ def _stage_end(bmc: Bmc, st: dict, d: Path, step: str, status: str, args) -> lis
         out += _power_lines(d, s, step, st) + _aer_rate(d, s["t0"], step)
         out += aer.aer_lines(s["aer"], now := aer.read_aer(PCI.parents[2]), f"during {step}")
         st["aer_last"] = now
-    if args.brick_mux:
-        if s and (ln := _brick_load(d, step, s["t0"])):
-            log(ln)
-        if s and (ln := _brick_amps(d, step, s["t0"])):
-            log(ln)
-        _bricks(bmc, d, f"after {step}", args)
     return out
 
 
@@ -1415,7 +1099,7 @@ def _reset(bmc: Bmc, st: dict, d: Path, step: str, status: str, args) -> list[st
     have = set(chips())
     if trays := sorted({_tray(b) for b in ALL_BDFS if b not in have} - set(st.get("dumped", {}).get(step, []))):
         st.setdefault("dumped", {})[step] = trays
-        _evidence(bmc, st, d, f"the {step} reset", trays, args)
+        _evidence(bmc, d, f"the {step} reset", trays)
     last = st.get("aer_last") or (st.get("stage") or {}).get("aer")
     st["aer_last"] = now = aer.read_aer(PCI.parents[2])
     return aer.aer_lines(last, now, f"before {step}") if last is not None else []
@@ -1433,8 +1117,6 @@ def run_event(event: str, step: str, status: str, outdir, args, bmc: Bmc | None 
     bmc = bmc or Bmc(args.ipmitool, args.i2c_lock)
     first = "run" not in st
     out = _run_start(bmc, st, args) if first else []
-    if first and args.brick_mux:  # idle, before any load or reset; the mux select only with its flag
-        _bricks(bmc, d, "at run start", args, idle=True)
     if event == "before" and "stage" in st:
         st["stage"]["part"] = [step, time.time()]
     if event == "before" and step in ("heavy", "part_heavy"):  # the heavy step's core voltage, read through it only
@@ -1445,37 +1127,14 @@ def run_event(event: str, step: str, status: str, outdir, args, bmc: Bmc | None 
     return out
 
 
-def sample(args) -> None:
-    """One sweep for a telemetry stream: the '#route' line, a row per HSC register and brick, '#note' lines."""
-    bmc = Bmc(args.ipmitool, args.i2c_lock)
-    print(f"#route ok {' '.join(bmc.cmd)}" if bmc.cmd else f"#route none {bmc.why}")
-    if not bmc.cmd:
-        return
-    for t in HSC_BUS:
-        for a in HSC_ADDRS:
-            for n in ("READ_VIN", "READ_IOUT", "READ_PIN", "STATUS_WORD", "STATUS_INPUT"):
-                v = bmc.hsc(t, a, n)
-                print(f"{time.time():.3f}\t{t}\t{a:#04x}\t0x{REG[n][0]:02X}\t{'-' if v is None else v}")
-    if args.brick_mux and _brick_host(args):
-        rows, notes, fails = brick_pass(bmc)
-        for r in rows:
-            print("\t".join([f"{time.time():.0f}", r[0], "ina238" if r[0] == "FAN" else "brick", *map(_f3, r[1:])]))
-        for n in notes:
-            print(f"#note {n}")
-        for n in fails:  # stderr: a busy BMC's dropped reads stay out of the stream's notes
-            log(n)
-
-
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="python3 -m diag.captures", description=__doc__.split("\n\n")[0])
-    ap.add_argument("event", choices=[*EVENTS, "sample", "poll", "vcore"])
+    ap.add_argument("event", choices=[*EVENTS, "poll", "vcore"])
     ap.add_argument("args", nargs="*", help="STEP STATUS OUTDIR for an event; DIR STEP for poll; DIR for vcore")
     ap.add_argument("--watch-pgid", type=int, default=0, help=argparse.SUPPRESS)
     add_args(ap)
     a = ap.parse_args(argv)
-    if a.event == "sample":
-        sample(a)
-    elif a.event == "poll" and len(a.args) == 2:
+    if a.event == "poll" and len(a.args) == 2:
         poll(Path(a.args[0]), a.watch_pgid, a, a.args[1])
     elif a.event == "vcore" and len(a.args) == 1:
         vcore(Path(a.args[0]), a.watch_pgid, a)
