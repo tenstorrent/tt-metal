@@ -61,10 +61,11 @@ from models.autoports.qwen_qwen4_35b_a3b.tt.mk.ksrc import MODEL_DIR, inline_sou
 KDIR = os.path.join("models", "autoports", "qwen_qwen4_35b_a3b", "kernels", "stages")
 BLOCK_TOK = 128
 PAGES_PER_BLOCK = 32
-# QSA_DIET2 (default 0 until validated in the stack): -96 KB static CBs per QSA core: CHMAX 3 (CB_KV 96 KB; the
-# plan's cp was 3 at B=1 / 32 anyway) and the PREST v / gate inputs read into the q / k input regions once the TRISC
-# has consumed those (qsa_dm.hpp in2_vg)
-DIET2 = int(os.environ.get("QSA_DIET2", "0"))
+# QSA_DIET2 (default 2: validated 56b80dadef3 standalone / builder 23 / layer-cfg / timing; 0 = the 712 KB layout):
+# 1: -96 KB static CBs per QSA core: CHMAX 3 (CB_KV 96 KB; the plan's cp was 3 at B=1 / 32 anyway) and the PREST v /
+# gate inputs read into the q / k input regions once the TRISC has consumed those (qsa_dm.hpp in2_vg); 2: also XQK /
+# XV / ROPE at offsets inside CB_KVRM's region and S / E next to TMP2 / M4: 580 KB (-132 KB)
+DIET2 = int(os.environ.get("QSA_DIET2", "2"))
 CHMAX = 3 if DIET2 else 4
 MINCH = 3
 MAXSTACK = 3  # partial stacks per user (qsa_common.hpp MAXPART = 8 MAXSTACK)

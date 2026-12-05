@@ -931,3 +931,69 @@ earlier in the same program); NCRISC waits, then releases the TRISC through a 1-
     cores 0..K-1 (OutL1 dests [(k tpc, (k+1) tpc)]), so it costs 200/K KB at TR16 instead of 200 KB. The kernel
     maps x tile j to core j / tpc. TR16 needed ~208 KB: K=10 frees 180 KB, plus KC16's 32 KB.
     Test: `--layer-cfg --x-split K`.
+  - Static CB diet (afa260cbd95 / f5ceaaf1486): more phase aliasing in CB_GROUPS (MST / LST / WS / OST / XIX / XCM
+    / WIX / EW next to score- or prologue-only CBs): 996 -> 808 KB per QSA core.
+  - B=32 needs ~155 KB more (integration t62/t63, arena on: B=32 layer 3's static CBs end at 975936 vs the lockstep
+    floor 820608; B=16 / 8 fit with the arena alone). Cuts, per QSA core:
+    - 2918fd2e146 (default): CB_KVRM ring 2 chunks instead of 4 (QSA_KVR; chunk j + 2 is gathered once the TRISC
+      has tilized chunk j) -64 KB; MAXPART 24 (3 stacks; the plan keeps nparts <= 24) -32 KB (OST). 808 -> 712 KB.
+      Expected cost: 0 at B=32 (DRAM-bound gathers), <= 2 µs at B=1. Measured, together with the new attention plan
+      (one run each; 808 KB build at f5ceaaf1486 -> 712 KB at 56b80dadef3), B=1 4K / 32K: 64.8 / 84.9 -> 61.8 / 89.4;
+      B=32 4K / 32K: 370.3 / 652.2 -> 325.0 / 590.9 (the balanced partial plan; B=1 within the ~3 µs noise).
+    - QSA_DIET2=1 (167f0d07e27): CHMAX 3 (CB_KV 96 KB; the KV scratch assert counts the reducer bins only with
+      QSA_RED; the plan's cp was 3 at B=1 / 32 already) and the PREST v / gate inputs read into the XQK / WQK
+      regions once the TRISC popped those (in2_vg; the BRISC's sparse path reads them after the top-k coordination).
+      712 -> 616 KB. Expected cost: dense steps + the q/k TRISC time (~2 µs) on the prologue chain; sparse ~0.
+    - QSA_DIET2=2 (ce09581cc88): CBs at byte offsets inside their alias region (qsa_stage.py CB_OFF; every RISC
+      moves its local CB interface once at kernel start: cb_shift / tc_shift, TRISC addresses in 16-B units): the
+      prologue-only XQK / XV (at 16 KB) and ROPE (48 KB) inside the attention-only CB_KVRM region (QK16 / XIX at 0);
+      S / E next to TMP2 / M4. 616 -> 580 KB (-132 KB vs 712). Expected cost 0. Measured (same job as the 712 KB numbers above): B=1 4K /
+      32K 60.8 / 85.7, B=32 4K / 32K 332.3 / 609.1 (+7 / +18 at B=32, one run: within ~3 %). Default since validation
+      (QSA_DIET2=2 in qsa_stage.py; 0 = the 712 KB layout).
+    - Left (not built): KVRM single-chunk ring -32 KB (serialized gathers); bf16 Q32 / G -32 KB (precision).
+      Attention-phase live set (KV, OST, KVRM, Q32, G, QA, O, S/P/E, stacks, SCR) is ~540 KB: the floor of this
+      structure.
+  - CB rings in alias groups (56b80dadef3): ttnn gives every index of a CB descriptor the whole region as its fifo,
+    so a member wraps at region / page, not at its request. MAXSTACK 3 made the KC / OST region 96 KB: CB_KC wrapped
+    at 48 pages while the kernels' ring arithmetic assumed QSA_KC_PAGES = 32 (fine before only because 128 KB = 64
+    pages is a multiple of 32); 4-row KC batches straddled the real wrap and wrote past the region: wrong scores and
+    selections at B = 16 / 24 / 32, ctx 33000 (|s - thr| ~4; B=24 page ids outside the block table; B=32 kv rows
+    err 8.6). Found by bisect with hybrid snapshots (old plan + MAXSTACK 3 fails, new plan + MAXSTACK 4 passes).
+    The same class: MST / LST (3 pages in 4-page SR / QIS regions) started the 2nd timing loop at page 3 (the
+    --time hang), and DIET2=2's shifted XQK / XV / ROPE rings ran to region end + offset. Fixes: QSA_KC_PAGES = the
+    real capacity (kc_ring_pages), MST / LST / OST rewound every step (NCRISC and op_combine), cb_shift / tc_shift
+    bound a shifted ring to its own bytes (QSA_CBSZ_*). Guard: qsa_stage.check_rings runs where the CBs are created
+    (QsaStage.program, QsaMk.setup) and fails the build unless every non-rewound CB's real capacity is a multiple of
+    its kernel push (PUSH; pushes over a cycle sum to the capacity) and KC / KVRM equal the kernel ring sizes.
+    Validated (qsa_fix2): B 32 / 16 / 24 at 33000, B 1 / 8 / 32 at 100 / 3000 / 33000, --same --tie B 8 / 32,
+    builder 23 --same, layer-cfg tiny x-split 20 --same, timing loops 21 (no hang); the same with QSA_DIET2=2.
+- Batch invariance (2026-12-04; found by the layer test's identical-rows check f746c1364e1: identical rows left
+  layer 3 differing ~3e-4, by row mod 3). Two slot-dependent orders, both fixed:
+  - attention split: the chunk list was flattened over users and cut q per core, so a user's partials (chunk split,
+    hence the owner's combine terms) depended on where its span started (B=8 P200 on 23 cores: q=3, nch=7 -> splits
+    3,3,1 / 2,3,2 / 1,3,3). First fix 9d6124d22f7 padded each user's span to a multiple of q (invariant, but at B=8
+    sparse on 23 cores q grew 23 -> 33 chunks per core). Now (2918fd2e146): each user's chunks are cut into partials
+    of cp chunks from the user's own start (cp in [3, 4], chosen per step to minimize chunks per core, MAXPART 24
+    respected), and the flattened PARTIAL list is split qp per core: invariant and balanced (B=8 / 23 cores 24
+    chunks per core, B=32 / 64 cores 33, B=1 / 64 cores 3 as before).
+  - selection order: each top-k contributor wrote its final page ids as its strict picks round by round, then its
+    tie quota, at its offset in the owner's list; the list order (hence which groups share a chunk) depended on the
+    score split (qt tile rows per core, users at different offsets). Contributors now emit their picks in key order
+    (a bitmap over the segment's keys in SCR_TL), so the list is in group order whatever the split.
+  - Test: `test_mk_qsa --same` (identical users: inputs, caches, positions; output rows must be bitwise equal),
+    standalone 64 cores and the 23-core builder / layer-cfg (the 64-core standalone hid the selection-order case:
+    24 tile rows per user divide qt = 3).
+- Top-k "fewer rounds" bounds (not built; the top-k is a chain of sync rounds, ~3.3 µs each at B=1: h1 25.8,
+  h2 29.1, tie 32.0, selection 35.2 in the p15 phases):
+  - More bits per round (2 rounds of 16 / 15 bits instead of 10 / 10 / 11): the owner's histogram becomes 64 Ki
+    bins (256 KB: no L1 for it; the KV scratch is 96 KB) and round 1's touched-bin atomics grow from <= 1024 to
+    ~ one per key. Variant that fits: round 1 at 10 bits, then the contributors send their threshold-bin
+    candidates (real P3000 scores: ~12% of the keys, ~1000 per user at 32K, 4 KB) and the owner selects locally
+    (~1000 keys x 2 digit passes on one RISC, ~3 µs). Saves one sync round (-3.3) for the owner's local select
+    (+3) and a 4 KB gather: bound ~0 at B=1. Not worth building.
+  - Local pre-filter: a contributor's keys outside its own top-512 can never be selected (exact, no sync). At B=1
+    32K a core holds ~132 keys (< 512): no effect. At B=32 32K a core holds ~4096 keys, but with real score
+    statistics round 2 already runs over ~12% of them (~500), so the gain is ~0 there too; the local top-512 costs
+    one more pass over all keys (~4096 x ~8 cycles = ~25 µs). It only bounds the clustered-key case
+    (--time-kc-common c: 32K B=32 808 µs at c=2, 1410 at c=8, where round 2 sees most keys): there it would cap
+    round 2/3 at 512 keys per core. Kept as the fix if real batches show clustered indexer scores; not built.
