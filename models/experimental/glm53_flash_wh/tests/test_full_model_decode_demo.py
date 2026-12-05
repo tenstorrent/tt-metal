@@ -71,6 +71,9 @@ _DEFAULT_TEXT = (
     "numbered lists, one for the best and one for the worst."
 )
 TEXT = os.environ.get("GLM_PP_PROMPT", _DEFAULT_TEXT if MAX_NEW_TOKENS >= 10 else "I")
+# > 0: repeat the prompt text inside the chat turn until the prompt is at least this many tokens (decode timing at a
+# given context length; the text is then not a sensible request)
+PROMPT_TOKENS = int(os.environ.get("GLM_PP_PROMPT_TOKENS", "0"))
 
 
 class _InterruptFlag:
@@ -116,7 +119,11 @@ def test_full_model_decode_demo(stages):
     logger.info(f"built {n_layers}/{cfg.num_hidden_layers} layers in {time.perf_counter() - t0:.0f}s")
     _assert_parallelism(model, n_layers)
 
-    prompt_ids = tokenizer.encode_chat([{"role": "user", "content": TEXT}])
+    text_in = TEXT
+    prompt_ids = tokenizer.encode_chat([{"role": "user", "content": text_in}])
+    while len(prompt_ids) < PROMPT_TOKENS:
+        text_in = text_in + "\n\n" + TEXT
+        prompt_ids = tokenizer.encode_chat([{"role": "user", "content": text_in}])
     real_len = len(prompt_ids)
     sparse_from = cfg.index_topk + cfg.index_kpool - 1  # first position whose DSA selection is sparse
     end_pos = real_len + MAX_NEW_TOKENS - 1
@@ -190,6 +197,13 @@ def test_full_model_decode_demo(stages):
         logger.info(
             f"decode throughput (overall): {total_tokens / total_time:.2f} tok/s "
             f"({total_tokens} steps in {total_time:.2f}s, {1e3 * total_time / total_tokens:.0f} ms/token)"
+        )
+        # one greppable line for notes/tt-metal-only (TTFT = this prefill; the first token comes from its logits)
+        logger.info(
+            f"PERF_SUMMARY prompt_tokens={real_len} prefill_s={t_prefill:.3f} prefill_tok_s={real_len / t_prefill:.1f} "
+            f"first_step_s={first_step:.3f} decode_steps={total_tokens} "
+            f"decode_ms={1e3 * total_time / total_tokens:.2f} decode_tok_s={total_tokens / total_time:.2f} "
+            f"traced={int(TRACED)}"
         )
     assert generated, "no tokens were generated"
     assert session.pos == real_len + len(generated) - 1
