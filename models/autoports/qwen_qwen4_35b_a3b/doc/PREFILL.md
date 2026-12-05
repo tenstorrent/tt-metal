@@ -114,6 +114,28 @@ reduce_scatter takes use_l1_small_for_semaphores=True; all_gather puts its semap
 kernels use CBs only. tests/test_prefill_l1.py checks the L1 allocator view before == after compile / warm /
 chunked calls (layers 0-3 incl. the device QSA stage).
 
+## Roofline per run_spec prefill length (pf_roof, HEAD 345dc451d08, one chunk, device PLE, all defaults)
+FPU floor: tools/roofline.py (busiest chip, 110 cores, 1350 MHz, HiFi2; the Floors table above). Time by part: a
+profiled run (device sync per stage, so the parts sum above the unprofiled total).
+| length | s | tok/s | FPU floor s | FPU util | profiled s |
+|---|---|---|---|---|---|
+| 4096 | 0.635 | 6447 | 0.0204 | 0.032 | 0.807 |
+| 32768 | 4.745 | 6906 | 0.166 | 0.035 | 5.605 |
+| 1048576 | not supported | | 6.45 | | |
+
+Gap by part at 32768 (s, profiled | floor s | x floor):
+| part | s | floor | x |
+|---|---|---|---|
+| QSA (10 layers; qsa_prefill.py, QSA partner) | 1.759 | 0.025 (proj 15.4 + attn 8.8 + indexer 1.1 ms) | 70 |
+| MoE routed experts: kernel 0.827 + x/tables 0.372 + combine 0.261 | 1.460 | 0.054 | 27 |
+| GR (2 per layer) + inject | 0.922 | 0.019 | 48 |
+| GDN (30 layers: projections + core) | 0.489 | 0.060 | 8 |
+| CCL (all-gather x, reduce-scatter y) | 0.438 | - | |
+| MoE router + top-8 (device) + shared expert | 0.394 | 0.008 | 50 |
+| PLE (layer 1) | 0.068 | - | |
+At 4096: experts path 0.255, GR + inject 0.177, QSA 0.129, GDN 0.080, CCL 0.067, router + shared 0.064, PLE 0.013.
+1048576 is not supported (prefill chunks up to 8192 + QSA paged cache; the 1M context is a decode-only run_spec item).
+
 ## Op table (ms per layer, profiled with a device sync per stage: 32768 tokens one chunk | 2048 at 4096 context)
 | op | 32K | 2K | floor 32K | why not fused / next |
 |---|---|---|---|---|
