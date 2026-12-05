@@ -111,7 +111,7 @@ def run_g1(mesh, a):
     if a.mutate == "ple":
         m.ple_lane.slot_offset = 1
     elif a.mutate == "qsa":
-        m.lane_mutation = 1
+        m.lane_mutation = a.qsa_offset
     elif a.mutate == "gdn":
         m.v2.mutate_ring = True
     res_all = {}
@@ -162,8 +162,11 @@ def run_g3(mesh, a):
     m = build(mesh, a, lanes=True, use_trace=True)
     prompts = batch_prompts(a, "random")
     t0 = time.time()
+    hook = (
+        (lambda rnd, emitted, d: torch.tensor([e[-1] for e in emitted])) if a.d_eq_x else None
+    )  # d row = x token: both rows of a user route alike
     res = m.generate_mtp(
-        prompts, a.new_tokens
+        prompts, a.new_tokens, draft_hook=hook
     )  # eager prefill; first round of each variant = eager + capture, the rest replay
     emit(
         ev="g3_run",
@@ -173,7 +176,18 @@ def run_g3(mesh, a):
         commit_traced=m._cm is not None,
         **spreads(res.rounds, B),
     )
+    if (
+        a.stats
+    ):  # the slice-0 timing investigation: is the 4H residual after layer 39 finite / how large (data-dependent kernels)?
+        R = ttnn.to_torch(m.R_head).float()[0]  # [4, 32, 2048]
+        rows = R[:, : 2 * B]
+        emit(ev="r_stats", chip=a.chip, finite=bool(torch.isfinite(R).all()), nan=int(torch.isnan(R).sum()), inf=int(torch.isinf(R).sum()),
+             absmax=float(rows.abs().max()), rms_per_row=[round(float(x), 2) for x in rows.pow(2).mean(dim=(0, 2)).sqrt()],
+             dead_rows_absmax=float(R[:, 2 * B :].abs().max()))  # fmt: skip
     rnd, com = m.round_us(reps=a.reps, windows=a.windows)
+    res = m.generate_mtp(
+        prompts, a.new_tokens, draft_hook=hook
+    )  # second pass: every variant replays (steady-state host-driven rounds: uploads + replay + token read + commit)
     wall = res.rounds_s / max(1, len(res.rounds))
     emit(ev="g3", live=B, layers=a.layers, chip=a.chip, pair_users=m.opts.mtp_pair_users or B // 2, round_us=round(rnd, 1), commit_us=round(com, 1),
          total_ms=round((rnd + com) / 1e3, 3), wall_per_round_ms=round(wall * 1e3, 3))  # fmt: skip
@@ -209,6 +223,13 @@ def main():
         help="plain: extra tokens (users that run ahead need the reference past new-tokens)",
     )
     ap.add_argument("--mutate", choices=["none", "gdn", "ple", "qsa"], default="none")
+    ap.add_argument("--qsa-offset", type=int, default=1, help="--mutate qsa: user 1 lane positions off by this much")
+    ap.add_argument(
+        "--d-eq-x",
+        action="store_true",
+        help="g3: the draft is the current token (both rows of a user carry the same token: MoE routing overlaps)",
+    )
+    ap.add_argument("--stats", action="store_true", help="g3: residual statistics (finite, absmax, rms)")
     ap.add_argument("--trace", action="store_true", help="g1: traced rounds")
     ap.add_argument("--trace-mb", type=int, default=512)
     ap.add_argument("--reps", type=int, default=20)

@@ -23,6 +23,7 @@ the manifest and the tensorbin files itself.
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import torch
@@ -313,9 +314,12 @@ class GdnShard:
         self.enable_rows2(v2.shift, v2.out2)
         self.v2 = v2
         self.w2 = ttnn.from_torch(
-            torch.zeros(1, 1, self.rows, D.QKV_WIDTH), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.mesh,
-            memory_config=self.ring[0].memory_config(),
-        )  # fmt: skip
+            torch.zeros(1, 1, self.rows, D.QKV_WIDTH),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=self.mesh,
+            memory_config=DRAM if os.environ.get("QWEN4_GDN_W2_L1") is None else self.ring[0].memory_config(),
+        )  # fmt: skip  (DRAM: 30 more L1 ring buffers clash with the CB region of some kernels)
 
     def mixer_v2(self, block):
         """Two rows per user (x row lane u, d row lane B + u): the V1 2-row GDN on the role-keyed ring.  After the call the state is S2 and the roles are
@@ -454,7 +458,9 @@ class MoeShard:
     def __init__(self, mesh, unit: Unit, cfg, chip: int, *, experts_fidelity="HiFi4", experts_chip: int | None = None):
         """``experts_chip``: take the routed-expert files of ANOTHER chip (mutation sanity: swapped slices)."""
         self.chip = chip
-        self.geo = es.Geo.from_config(cfg, ep=4, chip=chip)
+        self.geo = es.Geo.from_config(
+            cfg, ep=4, chip=chip if experts_chip is None else experts_chip
+        )  # (the expert id range follows the expert files: slice-0 timing investigation)
         self.bw = block_weights_from_files(cfg, unit, chip)
         self.se = FileExperts(
             mesh, self.geo, unit, chip if experts_chip is None else experts_chip,
