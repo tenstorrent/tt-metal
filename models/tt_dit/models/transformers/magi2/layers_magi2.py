@@ -384,8 +384,9 @@ LIN_FID = {"hifi4": os.environ.get("MAGI2_HIFI4", "0") == "1"}
 # at HiFi2 against the 1 % bar, 257421; 0.58 % at HiFi4).
 LIN_FID["experts_hifi4"] = os.environ.get("MAGI2_EXPERT_HIFI4", "0") == "1"
 # Session 24: the MoE split linear's output is the exact fp32 router's input: at HiFi2 the MoE layer test's top-6
-# agreement with the CPU reference fell from 0.9918 to 0.9697 (257464). MAGI2_SPLIT_HIFI4=1 keeps that linear on HiFi4.
-LIN_FID["split_hifi4"] = os.environ.get("MAGI2_SPLIT_HIFI4", "0") == "1"
+# agreement with the CPU reference fell from 0.9918 to 0.9697 (257464); on HiFi4 it is 0.9918 again (257477) for +11 ms
+# per full-size preview CFG step (257479, 160 W). Default on; MAGI2_SPLIT_HIFI4=0: the linear fidelity.
+LIN_FID["split_hifi4"] = os.environ.get("MAGI2_SPLIT_HIFI4", "1") == "1"
 
 
 def linear_fidelity() -> ttnn.MathFidelity:

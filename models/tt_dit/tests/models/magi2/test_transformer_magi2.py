@@ -69,9 +69,10 @@ GALAXY = pytest.mark.parametrize(
 )
 SP_AXIS, TP_AXIS, NUM_LINKS = 1, 0, 2
 ATTN_PCC, ATTN_RMSE = FLOOR_PCC, FLOOR_RMSE  # lowered (stage 1b, measured bf16 SDPA floor); flagged in results
-# Session 24: the routed experts at HiFi2 (a74, the lossless default) give the MoE layer RMSE/std 1.40 % (PCC 0.99995)
-# against 0.58 % at HiFi4 (257421, 257446); the bar for the MoE layer checks is lowered to 1.5 % at HiFi2 (flagged in
-# stage 4's results; MAGI2_EXPERT_HIFI4=1 / MAGI2_HIFI4=1 keep the 1 % bar).
+# Session 24: with the routed experts at HiFi2 (a74, the lossless default) and the router's input linear at HiFi4
+# (MAGI2_SPLIT_HIFI4, default) the MoE layer's RMSE/std is 1.08 % (PCC 0.99997; 257477) against 0.79 % with HiFi4 experts
+# (257478) and 0.59 % all HiFi4 (256190): the bar for the MoE layer checks is lowered to 1.5 % with HiFi2 experts (flagged
+# in stage 4's results; MAGI2_EXPERT_HIFI4=1 / MAGI2_HIFI4=1 keep the 1 % bar).
 MOE_RMSE = BF16_RMSE if os.environ.get("MAGI2_EXPERT_HIFI4", "0") == "1" or os.environ.get("MAGI2_HIFI4", "0") == "1" \
     else 0.015  # fmt: skip
 PREVIEW_VIDEO, PREVIEW_AUDIO, PREVIEW_TEXT = (8, 16, 28), 250, 98
