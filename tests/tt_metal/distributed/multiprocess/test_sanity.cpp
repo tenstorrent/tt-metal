@@ -19,6 +19,7 @@
 #include <tt-metalium/experimental/fabric/fabric_types.hpp>
 #include <tt-metalium/experimental/device.hpp>
 #include <tt-metalium/experimental/mesh_device_ownership.hpp>
+#include <tt_stl/cleanup.hpp>
 #include <tt-metalium/memory/buffer/host_buffer.hpp>
 #include <tt-metalium/memory/buffer/mesh_buffer.hpp>
 #include <tt-metalium/execution/distributed.hpp>
@@ -246,7 +247,9 @@ TEST_F(BigMeshDualRankTest2x4, WorkerCoreFromLogicalCoreRejectsCoordinatesOwnedB
 // Each rank answers for every chip without communicating. At every coordinate the answer must be the rank that drives
 // that chip, which the ranks learn here by pooling their local chips.
 TEST_F(BigMeshDualRankTest2x4, OwnerRankOfEveryCoordinate) {
-    const auto& world = multihost::DistributedContext::get_current_world();
+    // A copy, not a reference: set_current_world() below replaces the global a reference would follow.
+    // NOLINTNEXTLINE(performance-unnecessary-copy-initialization)
+    const multihost::ContextPtr world = multihost::DistributedContext::get_current_world();
     struct Case {
         std::shared_ptr<MeshDevice> mesh;
         size_t num_owners;
@@ -258,7 +261,7 @@ TEST_F(BigMeshDualRankTest2x4, OwnerRankOfEveryCoordinate) {
         // One rank's chips only: the other rank drives none of this mesh and still gets an answer.
         {mesh_device_->create_submesh(MeshShape(2, 2), MeshCoordinate(0, 0)), 1},
     };
-    // Every case is pooled before any query, so a rank whose query throws cannot leave the other in a collective.
+    // Every collective runs before any query, so a rank whose query throws cannot leave the other in one.
     std::vector<std::vector<int>> owner_by_case;
     for (const auto& c : cases) {
         std::vector<int> local_owner;
@@ -268,6 +271,8 @@ TEST_F(BigMeshDualRankTest2x4, OwnerRankOfEveryCoordinate) {
         auto& owner = owner_by_case.emplace_back(local_owner.size());
         world->all_reduce(ttsl::Span<int>(local_owner), ttsl::Span<int>(owner), multihost::ReduceOp::MAX);
     }
+    // A one-rank world for the check at the end; split() is collective, so it is made here.
+    const multihost::ContextPtr solo = world->split(multihost::Color{*world->rank()}, multihost::Key{0});
 
     for (size_t i = 0; i < cases.size(); ++i) {
         const auto& [mesh, num_owners] = cases[i];
@@ -288,6 +293,24 @@ TEST_F(BigMeshDualRankTest2x4, OwnerRankOfEveryCoordinate) {
             num_owners > 1 ? std::vector<int>(owners.begin(), owners.end()) : std::vector<int>{};
         EXPECT_EQ(mesh->impl().coowner_ranks(), expected_coowners) << mesh->shape();
     }
+
+    // The answer is relative to the mesh's communicator, so a one-rank current world installed while the mesh is open
+    // must not change it, for a chip of the other rank in particular.
+    std::optional<MeshCoordinate> remote_coord;
+    int remote_owner = -1;
+    size_t index = 0;
+    for (const auto& coord : MeshCoordinateRange(mesh_device_->shape())) {
+        const int owner = owner_by_case[0][index++];
+        if (owner != *world->rank()) {
+            remote_coord = coord;
+            remote_owner = owner;
+            break;
+        }
+    }
+    ASSERT_TRUE(remote_coord.has_value());
+    multihost::DistributedContext::set_current_world(solo);
+    const auto restore_world = ttsl::make_cleanup([&] { multihost::DistributedContext::set_current_world(world); });
+    EXPECT_EQ(*experimental::get_owner_rank(*mesh_device_, *remote_coord), remote_owner) << *remote_coord;
 }
 
 TEST_F(BigMeshDualRankTest2x4, SubmeshCreationSingleSubmesh) {

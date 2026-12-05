@@ -22,8 +22,9 @@ namespace experimental {
 /// meshes this rank drives no device of: the answer comes from this process's control plane, with no communication.
 /// Throws if `coord` has the wrong number of dimensions or lies outside the mesh shape.
 ///
-/// In a job that is not split into sub-contexts, the rank can be used as is in the current communicator
-/// (DistributedContext::get_current_world()). Throws in a job split into sub-contexts (TT_RUN_SUBCONTEXT_ID).
+/// The rank is relative to the mesh's communicator: the one its environment retained when it was created, which was
+/// the current world (DistributedContext::get_current_world()) then. Installing another current world afterwards does
+/// not change the answer. Throws in a job split into sub-contexts (TT_RUN_SUBCONTEXT_ID).
 distributed::multihost::Rank get_owner_rank(
     const distributed::MeshDevice& mesh_device, const distributed::MeshCoordinate& coord);
 
