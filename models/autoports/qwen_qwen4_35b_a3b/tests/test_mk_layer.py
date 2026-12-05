@@ -401,6 +401,29 @@ def run(args):
                             oref = (oref * torch.sigmoid(zz)).reshape(B, 1024)
                             print(f"   {fmt('gdn o (out_buf)', metrics(ob, oref))} rows {_rowdiff(ob)}", flush=True)
                         if qsa and os.environ.get("QMK_LAYER_DBG"):
+                            # the cache rows this step wrote (token npos + t): identical inputs -> every user's row
+                            # bitwise equal to user 0's, per chip (kv: k | v of the chip's KV head; kc: the compressed
+                            # key once a group of 4 completes; tail: the open group's raw index keys)
+                            from models.autoports.qwen_qwen4_35b_a3b.tt.mk.qsa_stage import BLOCK_TOK, PAGES_PER_BLOCK
+
+                            tok, msgs = npos + t, []
+                            for c in range(4):
+                                bt_ = qst.read(qt, "bt")[c].long()
+                                kv_d = qst.read(qt, "kv")[c].float().reshape(-1, 4, 512)
+                                rows = torch.stack([kv_d[bt_[u, tok // BLOCK_TOK] * PAGES_PER_BLOCK
+                                                         + (tok % BLOCK_TOK) // 4, tok % 4] for u in range(B)])  # fmt: skip
+                                tl = qst.read(qt, "tail")[c].float().reshape(32, 4, 128)[:B]
+                                kvb = [u for u in range(B) if not torch.equal(rows[u], rows[0])]
+                                tlb = [u for u in range(B) if not torch.equal(tl[u], tl[0])]
+                                m = (f"chip {c}: kv users unlike user 0 {kvb} (max {(rows - rows[:1]).abs().max().item():.3g}, "
+                                     f"finite {bool(torch.isfinite(rows).all())}); tail unlike {tlb}")  # fmt: skip
+                                if tok % 4 == 3:  # the group of 4 completed: its compressed key
+                                    g = tok // 4
+                                    kc_d = qst.read(qt, "kc")[c].float()
+                                    kr = torch.stack([kc_d[bt_[u, g // 32] * 32 + g % 32] for u in range(B)])
+                                    m += f"; kc unlike {[u for u in range(B) if not torch.equal(kr[u], kr[0])]}"
+                                msgs.append(m)
+                            print(f"   cache rows written at t={t} (pos {tok}): " + " | ".join(msgs), flush=True)
                             for nm, buf in (("qsa x", h.xbuf), ("qsa out", h.obuf)):
                                 v = ttnn.to_torch(ttnn.get_device_tensors(buf)[0]).float()
                                 print(f"   {nm}: nan {int(v.isnan().sum())} max|v| {float(v.nan_to_num().abs().max()):.4g} "
