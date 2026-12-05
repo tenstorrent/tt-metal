@@ -81,19 +81,16 @@ def _memory_string(memory_config):
     return f"{buffer}/{scheme}"
 
 
-def validate(input_tensor):
-    # Device / rank checks first so a host tensor never reaches memory_config().
-    if not ttnn.is_tensor_storage_on_device(input_tensor):
-        raise ValueError("g6_empty_like: input_tensor must be a device tensor")
-    rank = len(input_tensor.shape)
-    if rank != 4:
-        raise ValueError(f"g6_empty_like: input_tensor must be rank 4, got rank {rank}")
+def _check_cell(spec):
+    """Full registry check from a TensorSpec: taggers -> SUPPORTED -> EXCLUSIONS.
 
+    Returns None when the cell is supported, else the SupportRefusal to raise.
+    """
     scenario = {
-        "input_shape": tuple(int(d) for d in input_tensor.shape),
-        "dtype": input_tensor.dtype,
-        "layout": input_tensor.layout,
-        "memory": _memory_string(input_tensor.memory_config()),
+        "input_shape": tuple(int(d) for d in spec.shape),
+        "dtype": spec.dtype,
+        "layout": spec.layout,
+        "memory": _memory_string(spec.memory_config),
     }
     axes = {}
     for axis_name, tagger in INPUT_TAGGERS.items():
@@ -101,11 +98,42 @@ def validate(input_tensor):
 
     for axis, allowed in SUPPORTED.items():
         if axes[axis] not in allowed:
-            raise UnsupportedAxisValue(f"g6_empty_like: {axis}={axes[axis]!r} not in SUPPORTED {allowed}")
+            return UnsupportedAxisValue(f"g6_empty_like: {axis}={axes[axis]!r} not in SUPPORTED {allowed}")
 
     for exc in EXCLUSIONS:
         if all(axes.get(k) == v for k, v in exc.items()):
-            raise ExcludedCell(f"g6_empty_like: unsupported combination (refinement candidate): {exc}")
+            return ExcludedCell(f"g6_empty_like: unsupported combination (refinement candidate): {exc}")
+    return None
+
+
+# Per-cell verdict cache. The whole op is a host allocation, so validate() is a
+# large share of its cost (op_design.md, Perf lamps). The verdict depends only
+# on what the taggers read -- dtype, layout and the memory string (buffer type +
+# memory layout); no tagger reads the shape (the spec forbids a size/rank axis)
+# -- so it is cached under those four cheap enums. Every call still validates:
+# a miss runs the full tagger path once, a hit re-raises the cached refusal.
+_VERDICTS = {}
+
+
+def validate(input_tensor):
+    """Raise for unsupported input; return input_tensor.spec (the entry point reuses it)."""
+    # Device / rank checks first so a host tensor never reaches memory_config().
+    if not ttnn.is_tensor_storage_on_device(input_tensor):
+        raise ValueError("g6_empty_like: input_tensor must be a device tensor")
+    spec = input_tensor.spec
+    rank = spec.shape.rank
+    if rank != 4:
+        raise ValueError(f"g6_empty_like: input_tensor must be rank 4, got rank {rank}")
+
+    memory_config = spec.memory_config
+    key = (spec.dtype, spec.layout, memory_config.buffer_type, memory_config.memory_layout)
+    try:
+        refusal = _VERDICTS[key]
+    except KeyError:
+        refusal = _VERDICTS[key] = _check_cell(spec)
+    if refusal is not None:
+        raise type(refusal)(*refusal.args)
+    return spec
 
 
 # ---------------------------------------------------------------------------
@@ -114,7 +142,7 @@ def validate(input_tensor):
 
 
 def g6_empty_like(input_tensor):
-    validate(input_tensor)
+    spec = validate(input_tensor)
     # One fresh allocation from x's own TensorSpec: placement (shard spec
     # included) is x's by construction. Zero device programs.
-    return ttnn.allocate_tensor_on_device(input_tensor.spec, input_tensor.device())
+    return ttnn.allocate_tensor_on_device(spec, input_tensor.device())
