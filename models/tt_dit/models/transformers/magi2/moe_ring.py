@@ -65,7 +65,9 @@ MR = {"on": os.environ.get("MAGI2_R2_MRING", "0") == "1", "calls": 0,
       # weight buffers on merged cores (1: single, 2: double)
       "emt": int(os.environ.get("MAGI2_MRING_EMT", "0")), "cbuf": int(os.environ.get("MAGI2_MRING_CBUF", "1")),
       # timeline tests: per-core stamps of the merged work cores into MR["cstamps"] (writer_experts.cpp EX_CSTAMP)
-      "cstamp": 0, "cstamps": []}  # fmt: skip
+      "cstamp": 0, "cstamps": [],
+      # merged cores: the combine of deal k - lag after deal k (a lag of 2 hides the slowest core's deal k - 1)
+      "lag": int(os.environ.get("MAGI2_MRING_LAG", "1"))}  # fmt: skip
 SEM_X, SEM_AF, SEM_AB, SEM_Y, SEM_YDONE = 0, 1, 2, 3, 4
 CB_WSOFF, CB_RSCR = 12, 11
 CC_XRM, CC_W, CC_META, CC_SCR, CC_X, CC_OUT = 0, 1, 2, 3, 4, 16
@@ -187,7 +189,7 @@ def moe_ring(layout, x_heads: ttnn.Tensor, r2_all: ttnn.Tensor, xri: ttnn.Tensor
         c = {**c, "mt": MR["mt"]}  # (L1: the combine's buffers share the cores)
     if MR["emt"]:
         c = {**c, "mt": MR["emt"]}
-    key = ("mring", id(mesh), str(linear_fidelity()), split, MR["merged"], MR["cbuf"], cst is not None, MR["hopg"], MR["ne"], MR["slots"], MR["ccols"], rc, MR["bank"], MR["fast"], int(bool(MR["stamp"])), hl, n, d, y_rows, pr, top_k, p_chunks,
+    key = ("mring", id(mesh), str(linear_fidelity()), split, MR["merged"], MR["cbuf"], MR["lag"], cst is not None, MR["hopg"], MR["ne"], MR["slots"], MR["ccols"], rc, MR["bank"], MR["fast"], int(bool(MR["stamp"])), hl, n, d, y_rows, pr, top_k, p_chunks,
            info.shape[-1], tuple(sorted((k, v) for k, v in c.items())), expert_kernel._layouts(io))  # fmt: skip
     hit = _PROGS.get(key)
     if hit is None:
@@ -366,7 +368,7 @@ def _build(layout, io, hl, n, d, r_rows, rf, pr, p_chunks, top_k, pack1, c, cst=
     if merged:  # the experts' kernels with the combine fragments (mrw_*.inc): defines of both (the experts' win)
         ex_keys = {k for k, _ in ex_defines}
         mrw_defines = ex_defines + [kv for kv in rc_defines if kv[0] not in ex_keys and kv[0] != "EX_SLOTS"] + [
-            ("EX_MRW", "1"), ("MRW_SLOTS", str(slots_k))]  # fmt: skip
+            ("EX_MRW", "1"), ("MRW_SLOTS", str(slots_k)), ("MRW_LAG", str(max(1, MR["lag"])))]  # fmt: skip
         mrw_reader_ct = ex_reader_ct + rc_reader_ct
         mrw_writer_ct = ex_writer_ct + [ci[5], dt] + acc(buf) + (acc(cst) if cst is not None else [])
         mrw_compute_ct = ex_compute_ct + rc_compute_ct

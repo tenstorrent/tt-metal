@@ -378,13 +378,15 @@ void kernel_main() {
                 }
             }
 #if EX_MRW
-            if (k > 0) {  // E(k) pushed: now C(k - 1) (lag one deal: the other cores finish deal k - 1 meanwhile)
-                combine_deal(k - 1);
+            if (k >= MRW_LAG) {  // E(k) pushed: now C(k - lag) (the other cores finish deal k - lag meanwhile)
+                combine_deal(k - MRW_LAG);
             }
 #endif
         }
 #if EX_MRW
-        combine_deal(EX_NPLAN - 1);
+        for (uint32_t kd = EX_NPLAN > MRW_LAG ? EX_NPLAN - MRW_LAG : 0; kd < EX_NPLAN; ++kd) {
+            combine_deal(kd);
+        }
 #endif
     }
 #else

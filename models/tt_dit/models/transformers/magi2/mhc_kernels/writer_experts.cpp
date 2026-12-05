@@ -271,13 +271,15 @@ void kernel_main() {
 #if EX_CSTAMP
     cst[1 + hop] = get_timestamp_32b();
 #endif
-    if (hop > 0) {
-        combine_deal(hop - 1);
+    if (hop >= MRW_LAG) {
+        combine_deal(hop - MRW_LAG);
     }
 #endif
     }  // hop
 #if EX_MRW
-    combine_deal(EX_NPLAN - 1);
+    for (uint32_t kd = EX_NPLAN > MRW_LAG ? EX_NPLAN - MRW_LAG : 0; kd < EX_NPLAN; ++kd) {
+        combine_deal(kd);
+    }
 #if EX_CSTAMP
     {  // (the shard offsets' L1 is free now) page `core` of the stamp tensor
         constexpr auto cst_args = TensorAccessorArgs<cw_buf_args.next_compile_time_args_offset()>();

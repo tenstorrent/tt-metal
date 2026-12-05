@@ -509,12 +509,14 @@ void kernel_main() {
         cbpart.pop_front(P_MAX);
     }
 #if EX_MRW
-    if (hop > 0) {
-        combine_deal(hop - 1);
+    if (hop >= MRW_LAG) {
+        combine_deal(hop - MRW_LAG);
     }
 #endif
     }  // hop
 #if EX_MRW
-    combine_deal(HOPS - 1);
+    for (uint32_t kd = HOPS > MRW_LAG ? HOPS - MRW_LAG : 0; kd < HOPS; ++kd) {
+        combine_deal(kd);
+    }
 #endif
 }

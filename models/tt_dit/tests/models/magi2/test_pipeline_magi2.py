@@ -1091,10 +1091,11 @@ def test_moe_r2_step_time(mesh_device):
 
         from models.tt_dit.models.transformers.magi2 import moe_ring as mrmod
 
-        _mm = re.search(r"mring((?:[cpfbsgemtd]\d+)*)$", name)
+        _mm = re.search(r"mring((?:[cpfbsgemtdl]\d+)*)$", name)
         mrmod.MR["on"] = _mm is not None
         if _mm:
-            _opts = dict((k, int(v)) for k, v in re.findall(r"([cpfbsgemtd])(\d+)", _mm.group(1)))
+            _opts = dict((k, int(v)) for k, v in re.findall(r"([cpfbsgemtdl])(\d+)", _mm.group(1)))
+            mrmod.MR["lag"] = _opts.get("l", 1)  # a70 s24 l<k>: merged combine of deal k - lag after deal k
             mrmod.MR["merged"] = int(bool(_opts.get("m", 0)))  # m1: merged work cores (mt from m<k> if k > 1)
             mrmod.MR["mt"] = _opts["m"] if _opts.get("m", 0) > 1 else 8
             mrmod.MR["ne"] = _opts.get("e", 0)  # e<k>: k expert cores
@@ -1217,10 +1218,26 @@ def test_moe_r2_step_time(mesh_device):
                 c_ = torch.cat(cs).double() / 1350.0  # [calls * devices * cores, 64] us from the writer's start
                 y_ = c_[:, 1:1 + nd]
                 cb_ = c_[:, 17:17 + nd]
-                # compute order: E0, E1, C0, E2, C1, ..., E(nd-1), C(nd-2), C(nd-1)
-                e_d = [y_[:, 0], y_[:, 1] - y_[:, 0]] + [y_[:, k] - cb_[:, k - 2] for k in range(2, nd)]
-                c_d = [cb_[:, k] - y_[:, k + 1] for k in range(nd - 1)] + [cb_[:, nd - 1] - y_[:, nd - 1].maximum(cb_[:, nd - 2])]
-                ct = {"deals": nd, "rows": int(c_.shape[0]),
+                # compute order with lag L: E0 .. E(L-1), then E(k), C(k-L) for k >= L, then the last L combines
+                lag_ = max(1, mrst.MR["lag"])
+                order = [("E", k) for k in range(min(lag_, nd))]
+                for k in range(lag_, nd):
+                    order += [("E", k), ("C", k - lag_)]
+                order += [("C", k) for k in range(max(0, nd - lag_), nd)]
+                e_d, c_d = [None] * nd, [None] * nd
+                prev = torch.zeros(c_.shape[0], dtype=c_.dtype)
+                for kind, k in order:
+                    t_ = y_[:, k] if kind == "E" else cb_[:, k]
+                    (e_d if kind == "E" else c_d)[k] = t_ - prev
+                    prev = t_
+                # per core id (median over calls x devices): the slowest cores' expert / combine busy time
+                per_core_e = sum(e_d).reshape(-1, ne_).median(dim=0).values
+                per_core_c = sum(c_d).reshape(-1, ne_).median(dim=0).values
+                slow = torch.argsort(per_core_e, descending=True)[:12].tolist()
+                ct = {"deals": nd, "rows": int(c_.shape[0]), "lag": lag_,
+                      "slowest_cores_E_us": {int(i): round(float(per_core_e[i]), 1) for i in slow},
+                      "core_E_median_quartiles_us": [round(float(per_core_e.quantile(q)), 1) for q in (0.0, 0.25, 0.5, 0.75, 1.0)],
+                      "core_C_median_quartiles_us": [round(float(per_core_c.quantile(q)), 1) for q in (0.0, 0.25, 0.5, 0.75, 1.0)],
                       "E_median_us": [round(float(x.median()), 1) for x in e_d],
                       "E_mean_us": [round(float(x.mean()), 1) for x in e_d],
                       "E_max_us": [round(float(x.max()), 1) for x in e_d],
