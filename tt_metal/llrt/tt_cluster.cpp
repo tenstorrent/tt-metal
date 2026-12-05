@@ -1191,11 +1191,11 @@ std::unique_ptr<tt::umd::SysmemBuffer> Cluster::map_sysmem_buffer(
     size_t sysmem_buffer_size,
     bool map_to_noc,
     tt::umd::DeviceBufferAccess device_access) const {
-    tt::umd::SystemMemoryAllocator* allocator = this->driver_->get_chip(device_id)->get_system_memory_allocator();
-    if (!allocator) {
-        TT_THROW("Failed to get SystemMemoryAllocator for device {}", device_id);
+    tt::umd::SysmemManager* sysmem_manager = this->driver_->get_chip(device_id)->get_sysmem_manager();
+    if (!sysmem_manager) {
+        TT_THROW("Failed to get SysmemManager for device {}", device_id);
     }
-    return allocator->map_user_buffer(buffer, sysmem_buffer_size, map_to_noc, device_access);
+    return sysmem_manager->map_sysmem_buffer(buffer, sysmem_buffer_size, map_to_noc, device_access);
 }
 
 std::optional<tt::umd::SemVer> Cluster::get_ethernet_firmware_version() const {
