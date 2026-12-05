@@ -84,7 +84,7 @@ def main():
             eq = (d16 == ref16).float().mean().item()
             print(f"chip {c} n16: == bf16(ref) {eq:.5f}, > 1 ulp: kernel {fk:.2e}, ttnn path {ft:.2e}")
             ok &= fk <= max(2 * ft, 1e-5)
-        for t in r + w + ns + tns + [n16, t16]:
+        for t in r + ns + tns + [n16, t16]:  # w is kept for the timing
             ttnn.deallocate(t)
         # GR middle: d -> h16 = bf16(silu(d / 4)), c = 2 sigmoid(d / 4), vs torch fp32 and vs the ttnn ops it replaces
         dh = torch.randn(Sl, 288, generator=g) * 6
