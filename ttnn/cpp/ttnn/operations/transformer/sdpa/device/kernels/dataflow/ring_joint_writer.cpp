@@ -440,7 +440,7 @@ inline QChunkInfo get_q_chunk_info(
     const uint32_t nq,
     const uint32_t num_local_q_chunks,
     const uint32_t Sq_chunk_t,
-    const uint32_t DHt,
+    const uint32_t vDHt,
     const uint32_t Lt,
     const uint32_t q_local_padded_Nt) {
     QChunkInfo info;
@@ -448,7 +448,7 @@ inline QChunkInfo get_q_chunk_info(
         info.is_joint_q = q_chunk >= num_local_q_chunks;
         if (info.is_joint_q) {
             const uint32_t joint_out_row_start_tile = (q_chunk - num_local_q_chunks) * Sq_chunk_t;
-            info.out_slice = Slice(nb, nq, joint_out_row_start_tile, joint_out_row_start_tile + Sq_chunk_t, 0, DHt);
+            info.out_slice = Slice(nb, nq, joint_out_row_start_tile, joint_out_row_start_tile + Sq_chunk_t, 0, vDHt);
             info.stats_seq_start_tile = q_local_padded_Nt + (q_chunk - num_local_q_chunks) * Sq_chunk_t;
             info.stats_seq_end_tile = info.stats_seq_start_tile + Sq_chunk_t;
             info.stats_seq_start_tile = std::min(info.stats_seq_start_tile, q_local_padded_Nt + Lt);
@@ -459,7 +459,11 @@ inline QChunkInfo get_q_chunk_info(
         info.is_joint_q = false;
     }
     const uint32_t out_row_start_tile = q_chunk * Sq_chunk_t;
-    info.out_slice = Slice(nb, nq, out_row_start_tile, out_row_start_tile + Sq_chunk_t, 0, DHt);
+    // output_concat_heads: head nq's columns of the one [B, 1, N, NH * vDH] output
+    constexpr bool output_concat_heads = get_named_compile_time_arg_val("output_concat_heads") == 1;
+    const uint32_t out_head = output_concat_heads ? 0 : nq;
+    const uint32_t out_col = output_concat_heads ? nq * vDHt : 0;
+    info.out_slice = Slice(nb, out_head, out_row_start_tile, out_row_start_tile + Sq_chunk_t, out_col, out_col + vDHt);
     info.stats_seq_start_tile = q_chunk * Sq_chunk_t;
     info.stats_seq_end_tile = info.stats_seq_start_tile + Sq_chunk_t;
     info.stats_seq_start_tile = std::min(info.stats_seq_start_tile, q_local_padded_Nt);
@@ -798,10 +802,14 @@ void kernel_main() {
 
     constexpr bool output_has_no_padding =
         !dynamic_local_n && !has_joint_q && (q_local_padded_Nt_ct % Sq_chunk_t == 0);
-    using StaticOutputTileShape = StaticTensorTileShape<B, NH, q_local_padded_Nt_ct, vDHt>;
+    // output_concat_heads: [B, 1, N, NH * vDH], the heads side by side
+    constexpr bool output_concat_heads = get_named_compile_time_arg_val("output_concat_heads") == 1;
+    constexpr uint32_t out_heads = output_concat_heads ? 1 : NH;
+    constexpr uint32_t out_Wt = output_concat_heads ? NH * vDHt : vDHt;
+    using StaticOutputTileShape = StaticTensorTileShape<B, out_heads, q_local_padded_Nt_ct, out_Wt>;
     using OutputTileShape = std::conditional_t<output_has_no_padding, StaticOutputTileShape, TensorTileShape>;
 
-    const auto output_tile_logical = OutputTileShape(B, NH, q_local_padded_Nt, vDHt);
+    const auto output_tile_logical = OutputTileShape(B, out_heads, q_local_padded_Nt, out_Wt);
     const auto joint_tile_logical = TensorTileShape(B, NH, Lt, vDHt);
     // stats tensor is 2× the sequence length: first half stores max (used by both eager and
     // deferred-norm paths), second half stores sum (deferred-norm only).
