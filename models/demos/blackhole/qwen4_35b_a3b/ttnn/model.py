@@ -67,6 +67,13 @@ class ModelOptions:
     share_qsa_inputs: bool = (
         True  # the 10 QSA layers of a chip alias ONE set of position-dependent step inputs (written once per step)
     )
+    # ---- B5-HOSTGAP levers (all default off: the shipped step is unchanged) --------------------------------------------------------
+    early_positions: bool = False  # enqueue the position-dependent inputs of step n+1 right after the launches of step n, before the token read
+    device_feed: bool = False  # stage A embeds from the device ``token_row`` (resolve of the previous step, or a host write) instead of ``ids4``
+    ple_mode: str = "pread"  # host PLE row gather: pread | mmap (ttnn/ple_host.py)
+    ple_advise: bool = (
+        True  # pread mode: posix_fadvise(WILLNEED) every row first (cold table; ~0.1 ms when the table is resident)
+    )
 
 
 @dataclass(frozen=True)
@@ -156,6 +163,31 @@ class Hooks:
 
     def candidate_gather(self, candidates, seam: Seam):
         return candidates
+
+
+class SliceGatherHooks(Hooks):
+    """Single-chip slice mode that runs the ring's tail: the chip's candidate rows go to slot ``chip`` of the 4-chip gathered row (the other
+    slots hold a value no logit beats), so ``resolve`` (the ring path's kernel) writes the global token row exactly as after the real
+    all_gather. Needed by ``ModelOptions.device_feed`` (the next token is fed on the device). Costs one concat instead of the all_gather.
+    """
+
+    NEG = -1.0e30
+
+    def __init__(self, chip: int, devices: int = 4):
+        self.chip, self.devices, self._pad = chip, devices, None
+
+    def candidate_gather(self, candidates, seam: Seam):
+        import torch as _torch
+
+        import ttnn
+
+        if self._pad is None:  # first call is an eager step (before any capture): persistent from then on
+            self._pad = ttnn.from_torch(
+                _torch.full(tuple(candidates.shape), self.NEG), dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT,
+                device=candidates.device(), memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )  # fmt: skip
+        parts = [self._pad] * self.chip + [candidates] + [self._pad] * (self.devices - 1 - self.chip)
+        return ttnn.concat(parts, dim=3, memory_config=ttnn.DRAM_MEMORY_CONFIG)
 
 
 class RingHooks(Hooks):
@@ -284,6 +316,7 @@ class Qwen4Model:
         self.R_buf = self.parts.alloc_residual()
         self.token_row = self.parts.alloc_token_row()
         self.pos = 0
+        self._pos_fed: int | None = None  # position whose step inputs are already on the device (early_positions)
         self._traces: dict[tuple, Any] = {}  # variant key -> (trace handle, kept outputs)
         self._eager_calls: dict[tuple, int] = {}
         self._cand = None
@@ -299,13 +332,14 @@ class Qwen4Model:
             self.parts.reset_ple(torch.zeros(self.opts.users))
             self.parts.ple_host.reset()
         self.pos = 0
+        self._pos_fed = None
 
     # ---- one stage ---------------------------------------------------------------------------------------------------------
     def _stage_body(self, st: Stage, ctx: StepCtx) -> Generator[Seam, Any, None]:
         """Eager body of one stage; yields a seam at every all-reduce / candidate gather and receives the hook's result."""
         p = self.parts
         if st.embed:
-            R = p.residual(self.ids4)
+            R = p.residual_from_token_row(self.token_row) if self.opts.device_feed else p.residual(self.ids4)
         else:
             R = self.R_buf
         if st.name == "P":
@@ -349,7 +383,10 @@ class Qwen4Model:
 
     # ---- host feeds ---------------------------------------------------------------------------------------------------------
     def _feed_tokens(self, tokens: torch.Tensor):
-        self.parts.upload_ids(tokens, self.ids4)
+        if self.opts.device_feed:
+            self.parts.upload_token_row(tokens, self.token_row)
+        else:
+            self.parts.upload_ids(tokens, self.ids4)
 
     def _feed_positions(self, pos: int):
         for layer in self.layers:
@@ -400,7 +437,9 @@ class Qwen4Model:
         ctx = phases(self.cfg, pos)
         th = time.perf_counter()
         self._feed_tokens(tokens)
-        self._feed_positions(pos)
+        if self._pos_fed != pos:  # early_positions already wrote this step's inputs behind the previous step
+            self._feed_positions(pos)
+        self._pos_fed = None
         host_s = time.perf_counter() - th
         keys, flags = [], []
         need_ple = self.uses_ple
@@ -414,6 +453,10 @@ class Qwen4Model:
             if need_ple and st.name == "A":  # split trace: the host lookup runs while stage A executes on the device
                 host_s += self._timed(self._feed_ple, tokens)
                 need_ple = False
+        if self.opts.early_positions and pos + 1 < self.opts.context:
+            # in-order queue: the writes execute after this step's traces, so the host work of the next step's inputs overlaps the device
+            host_s += self._timed(self._feed_positions, pos + 1)
+            self._pos_fed = pos + 1
         th = time.perf_counter()
         out = self.parts.read_tokens(self.token_row, self._cand, self.chip)
         host_s += time.perf_counter() - th
@@ -424,8 +467,93 @@ class Qwen4Model:
             out, pos, time.perf_counter() - t0, host_s, all(flags), tuple(keys)
         )  # traced = every stage replayed
 
+    # ---- pipelined decode (device-fed tokens, lagged token read) -----------------------------------------------------------------
+    def _captured(self, pos: int) -> bool:
+        ctx = phases(self.cfg, pos)
+        return all(st.key(ctx) in self._traces for st in self.stages)
+
+    def can_pipeline(self, pos: int, steps: int) -> bool:
+        """Every variant of positions ``pos .. pos+steps-1`` is captured (a pipelined step only replays) and the tail feeds the next token."""
+        cover = range(pos, pos + min(steps, 36))  # the variants repeat with period lcm(4, 9) = 36
+        return (
+            self.opts.device_feed
+            and self.opts.use_trace
+            and self.driver is not None
+            and self.uses_ple
+            and self.opts.split_trace
+            and all(self._captured(p) for p in cover)
+        )
+
+    def decode_pipelined(self, tokens, pos0: int, steps: int, on_step=None) -> list:
+        """``steps`` decode steps from position ``pos0`` where every input token after the first is fed ON THE DEVICE (the previous step's
+        resolved ``token_row``) and the host reads token n only after step n+1's stage A is enqueued:
+
+            B(n) enqueued -> D2H of token_row(n) + event -> position inputs(n+1) -> A(n+1) enqueued -> [host waits event(n)]
+            -> PLE lookup/upload from token(n) (overlaps A(n+1)) -> P(n+1), B(n+1) enqueued -> ...
+
+        Everything is queued on cq 0 in order, so the device runs B(n), the token copy, the (small) input writes and A(n+1) back to back and
+        the host work (input build ~0.5-1 ms, PLE lookup ~0.5-0.9 ms) hides behind device time. Results are the same ops on the same data as
+        ``step``: tokens and state are bit-identical. ``StepResult.wall_s`` = interval between consecutive token arrivals on the host.
+        """
+        if not self.can_pipeline(pos0, steps):
+            raise RuntimeError("decode_pipelined needs device_feed, split traces and every variant of the run captured")
+        tokens = torch.as_tensor(tokens, dtype=torch.int64).reshape(-1)
+        if pos0 + steps > self.opts.context:
+            raise ValueError(f"{pos0 + steps} positions exceed the allocated context {self.opts.context}")
+        stA, stP, stB = self.stages
+        res: list[StepResult] = []
+        t_prev = time.perf_counter()
+
+        def launch(st, pos):
+            self._run_stage(st, phases(self.cfg, pos))
+
+        self._feed_tokens(tokens)  # step 0: host token into token_row (teacher forced / first generated)
+        if self._pos_fed != pos0:
+            self._feed_positions(pos0)
+        self._pos_fed = None
+        launch(stA, pos0)
+        pending, tokens_in = None, tokens
+        for i in range(steps):
+            pos = pos0 + i
+            if (
+                pending is not None
+            ):  # token(i-1) = the input of this step: wait for it (the device is already running A(i))
+                tokens_in = self.parts.read_tokens_finish(pending)
+                now = time.perf_counter()
+                r = StepResult(tokens_in, pos - 1, now - t_prev, 0.0, True, ())
+                t_prev = now
+                res.append(r)
+                if on_step is not None:
+                    on_step(pos - 1, r)
+            self._feed_ple(tokens_in)
+            launch(stP, pos)
+            launch(stB, pos)
+            pending = self.parts.read_tokens_async(self.token_row)
+            if i + 1 < steps:
+                self._feed_positions(pos + 1)
+                launch(stA, pos + 1)
+        tokens_out = self.parts.read_tokens_finish(pending)
+        now = time.perf_counter()
+        r = StepResult(tokens_out, pos0 + steps - 1, now - t_prev, 0.0, True, ())
+        res.append(r)
+        if on_step is not None:
+            on_step(pos0 + steps - 1, r)
+        self.pos = pos0 + steps
+        self._pos_fed = None
+        self.stats["steps"] += steps
+        self.last_tokens = tokens_out
+        return res
+
     # ---- generation ---------------------------------------------------------------------------------------------------------
-    def generate(self, prompts: Sequence[Sequence[int]], new_tokens: int, *, on_step=None, warmup: int = 3):
+    def generate(
+        self,
+        prompts: Sequence[Sequence[int]],
+        new_tokens: int,
+        *,
+        on_step=None,
+        warmup: int = 3,
+        pipelined: bool = False,
+    ):
         """Greedy decode of up to ``users`` prompts, ONE token per step for everyone: a prompt is fed token by token (teacher
         forcing, 'prefill by decode'; a real prefill is a later tier), then each lane generates ``new_tokens`` tokens. All lanes
         advance together, so they share the position (phase aligned). Dead lanes (fewer prompts than users) feed token 0.
@@ -446,6 +574,14 @@ class Qwen4Model:
         out = [[] for _ in range(n)]
         steps = []
         for pos in range(total):
+            if pipelined and pos + 1 >= longest and self.can_pipeline(pos, total - pos):
+                # every lane generates from here on and every variant is captured: device-fed tokens, lagged read (``decode_pipelined``)
+                for r in self.decode_pipelined(cur, pos, total - pos, on_step):
+                    steps.append(r)
+                    for u in range(n):
+                        if len(out[u]) < new_tokens:
+                            out[u].append(int(r.tokens[u]))
+                break
             r = self.step(cur, pos)
             steps.append(r)
             for u in range(n):

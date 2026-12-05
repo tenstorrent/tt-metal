@@ -139,7 +139,9 @@ class FileParts:
             if with_ple_host:
                 from models.demos.blackhole.qwen4_35b_a3b.ttnn.ple_host import PleHostLookup, PleTable
 
-                self.ple_host = PleHostLookup(PleTable.open(SNAPSHOT), lanes=o.users)
+                self.ple_host = PleHostLookup(
+                    PleTable.open(SNAPSHOT, mode=o.ple_mode, advise=o.ple_advise), lanes=o.users
+                )
         self._resolved = False
 
     # ---- persistent buffers (before any capture)
@@ -167,12 +169,24 @@ class FileParts:
     def upload_ple_rows(self, staging: torch.Tensor, buf):
         ttnn.copy_host_to_device_tensor(self.ple.host_rows(staging), buf)
 
+    def upload_token_row(self, tokens: torch.Tensor, buf):
+        """Host tokens into the resident fp32 TILE token row (device_feed: stage A embeds from it)."""
+        host = ttnn.from_torch(tokens.float().reshape(1, 1, 1, self.users), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT)
+        ttnn.copy_host_to_device_tensor(host, buf)
+
     def reset_ple(self, keep: torch.Tensor):
         self.ple.reset_lanes(keep)
 
     # ---- device ops
     def residual(self, ids4):
         return self.emb.residual(ids4)
+
+    def residual_from_token_row(self, token_row):
+        """Token row (fp32 TILE [1,1,1,32], the resolve output) -> R [1,4,32,2048]: 4 id programs + the embedding, all device side."""
+        ids4 = eh.tokens_from_row(token_row, streams=self.cfg.residual_branches)
+        R = self.emb.residual(ids4)
+        ttnn.deallocate(ids4)
+        return R
 
     def head_logits(self, R):
         r = ttnn.to_memory_config(
@@ -198,6 +212,16 @@ class FileParts:
             return ttnn.to_torch(token_row).float().reshape(-1)[: self.users].long()
         packed = ttnn.to_torch(cand).float().reshape(self.users, -1)  # slice mode: this chip's candidates only
         return packed[:, 1].long() + chip * self.cfg.per_chip(4).vocab_per_chip
+
+    # ---- lagged token read (decode_pipelined): enqueue the D2H after the launches, wait on an event later
+    def read_tokens_async(self, token_row):
+        host = ttnn.from_device(token_row, blocking=False)
+        return host, ttnn.record_event(self.mesh, 0)
+
+    def read_tokens_finish(self, pending) -> torch.Tensor:
+        host, event = pending
+        ttnn.event_synchronize(event)
+        return ttnn.to_torch(host).float().reshape(-1)[: self.users].long()
 
 
 def default_parts_factory(build) -> FileParts:
