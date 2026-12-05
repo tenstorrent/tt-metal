@@ -122,3 +122,24 @@ Route-flip cascades on the system prompt make that bucket sensitive to any pertu
 expected. Not rerun: the PLE table bf8 study above compared v1 against v1 + bf8 table with the same omission on both
 sides, so its decision is relative and stands (both sides lacked the same bf8 in_proj).
 Run time: 3 texts in parallel at 4 threads each, about 640 s per text (host shared with other jobs).
+
+## Generator-path accuracy, B=1 teacher-forced (a1 at 556291403ab)
+
+tests/test_generator_accuracy.py: B=1, 16-token prefill, then teacher-forced decode over the whole text (long: 32768
+prefill + 299 decode steps). Scored by tools/accuracy_gate.py against the v1 emulation regenerated at bc68aa0131e
+(accuracy_v1b). Output in /home/ubuntu/bringup/ref/accuracy_tt/p16_park. An earlier a1 (af48200895c) had garbage
+decode because park_l1 dropped persistent L1 tensors; fixed in 556291403ab.
+
+| text | KL mean | top-1 | v1 KL / top-1 | assistant KL / top-1 |
+|---|---|---|---|---|
+| reasoning | 0.0291 | 96.64% | 0.0295 / 96.64% | 0.0075 / 97.63% |
+| code | 0.0129 | 97.87% | 0.0122 / 97.87% | 0.0113 / 98.27% |
+| agentic | 0.1698 | 87.58% | 0.1618 / 85.60% | 0.0142 / 95.80% (model-written tokens) |
+| long 32768-33066 | 0.0576 | 87.63% | short pooled 0.0397 / 96.05% | |
+
+Every short-text bucket passes. Defects:
+- code, user category: top-1 82.95% vs bound 83.73% (n=88, so one token is 1.1 pt; one token short). KL passes.
+- long bucket: top-1 87.6% vs 94.05% (2 pt under the short buckets), and KL 0.058 vs 0.050. This is flat over the 299 steps
+  (50-step windows: 80, 88, 92, 88, 84, 94%), i.e. no decode drift. The error is there from the first steps after the
+  32K prefill, so it points at the state the long prefill writes (the generator's prefill logits are also off: KL 0.39
+  at P200, 0.35 at P3000; under investigation by the generator agent).
