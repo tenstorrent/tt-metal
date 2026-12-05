@@ -7,7 +7,9 @@
 
 On a MOCK cluster it turns the run into a cache warm:
   sessionstart     ttnn._ttnn.device.BeginDryRun(): programs queue their kernel builds instead of building
-                   (tt-metalium/experimental/dry_run.hpp)
+                   (tt-metalium/experimental/dry_run.hpp), and ttnn.from_torch onto the mock skips converting the
+                   data (ttnn/core/tensor/py_to_tt_tensor.cpp); torch's random data functions return zeros
+                   (_zero_random_inputs)
   pyfunc_call      the test function runs inside try/except: KeyboardInterrupt is raised again; any other exception
                    (failed check, error, skip, xfail) is counted by kind, its frames are cleared
                    (traceback.clear_frames) and it is NOT raised, so pytest never holds it; then gc.collect(1) at once,
@@ -56,11 +58,62 @@ def pytest_configure(config):
         _say("inert (no mock cluster: TT_METAL_MOCK_CLUSTER_DESC_PATH unset); tests run as usual")
 
 
+def _zero_random_inputs():
+    """Random test data is zeros on the mock: a mock never reads it, and generating it costs host time only. Indices,
+    positions and page tables (randint, randperm, ...) stay random: they can decide which programs run. The ttnn tracer
+    restores torch's creation functions after each test (tests/ttnn/conftest.py), so its saved copies are zeros too."""
+    import torch
+
+    def zeros(*size, generator=None, **kw):
+        return torch.zeros(*size, **kw)
+
+    def zeros_like(x, *args, generator=None, **kw):
+        return torch.zeros_like(x, *args, **kw)
+
+    def bernoulli(x, *args, generator=None, out=None, **kw):
+        return out.zero_() if out is not None else torch.zeros_like(x)
+
+    real_normal = torch.normal
+
+    def normal(*args, generator=None, **kw):
+        size = kw.pop("size", args[2] if len(args) > 2 else None)
+        if size is not None and "out" not in kw:
+            return torch.zeros(size, dtype=kw.get("dtype"), device=kw.get("device"))
+        tensors = [t for t in args[:2] if isinstance(t, torch.Tensor)]
+        if size is None and tensors and not kw:
+            return torch.zeros(torch.broadcast_shapes(*(t.shape for t in tensors)), dtype=tensors[0].dtype)
+        return real_normal(*args, generator=generator, **kw)
+
+    _zeros.update(randn=zeros, rand=zeros, randn_like=zeros_like, rand_like=zeros_like, normal=normal)
+    _zeros["bernoulli"] = bernoulli
+    torch.Tensor.normal_ = torch.Tensor.uniform_ = lambda self, *args, **kw: self.zero_()
+    try:
+        import ttnn.torch_tracer as tracer
+
+        for i, name in enumerate(tracer.TORCH_CREATION_OPERATION_NAMES):
+            if name in _zeros:
+                tracer.TORCH_CREATION_OPERATIONS[i] = _zeros[name]
+    except (ImportError, AttributeError):
+        pass
+    _apply_zeros()
+
+
+_zeros = {}
+
+
+def _apply_zeros():
+    import torch
+
+    for name, function in _zeros.items():
+        setattr(torch, name, function)
+
+
 def pytest_sessionstart(session):
     if not MOCK:
         return
     import ttnn
 
+    _zero_random_inputs()
     ttnn._ttnn.device.BeginDryRun()
     _say(f"on (mock {os.environ['TT_METAL_MOCK_CLUSTER_DESC_PATH']}): BeginDryRun; failures are caught, not reported")
 
@@ -79,6 +132,7 @@ def pytest_sessionstart(session):
 def pytest_pyfunc_call(pyfuncitem):
     if not MOCK:
         return (yield)
+    _apply_zeros()
     start = time.perf_counter()
     try:
         yield
