@@ -54,25 +54,9 @@ json make_array_json(const T (&values)[N]) {
     return json(std::vector<T>(std::begin(values), std::end(values)));
 }
 
-// A number or flag field's value: a flag is 0 or 1. Null for a field of another kind.
-std::optional<uint32_t> read_field_value(const manifest::Field& field) {
-    if (!field.content.has_value()) {
-        return std::nullopt;
-    }
-    if (const auto* number = std::get_if<manifest::content::Number>(&*field.content)) {
-        return number->value;
-    }
-    if (const auto* flag = std::get_if<manifest::content::Flag>(&*field.content)) {
-        return flag->value ? 1 : 0;
-    }
-    return std::nullopt;
-}
-
-// The value of the number or flag field `key` on ERISC `erisc` of `router`. Null when it isn't there.
-std::optional<uint32_t> find_erisc_field_value(
-    const manifest::Router& router, uint32_t erisc, manifest::RouterFieldKey key) {
-    const manifest::Field* field = manifest::find_erisc_field(router.fields_by_erisc, erisc, key);
-    return field == nullptr ? std::nullopt : read_field_value(*field);
+// What ERISC `erisc` of `router` is fed for the router as a whole. Null when the router has no such ERISC.
+const manifest::RouterFields* find_erisc_router_fields(const manifest::Router& router, uint32_t erisc) {
+    return erisc < router.fields.size() ? &router.fields[erisc] : nullptr;
 }
 
 // Whether any of the router's ERISCs writes `statistic`.
@@ -202,12 +186,12 @@ bool is_handshake_complete(const erisc::datamover::handshake::handshake_info_t& 
 }
 
 bool writes_telemetry_statistic(const manifest::Router& router, uint32_t erisc, DynamicStatistics statistic) {
-    const std::optional<uint32_t> enabled = find_erisc_field_value(router, erisc, "telemetry_enabled");
-    const std::optional<uint32_t> stats_mask = find_erisc_field_value(router, erisc, "telemetry_stats_mask");
-    if (!enabled.has_value() || !stats_mask.has_value()) {
+    const manifest::RouterFields* fields = find_erisc_router_fields(router, erisc);
+    if (fields == nullptr) {
         return false;
     }
-    return is_telemetry_statistic_written(*enabled != 0, static_cast<uint8_t>(*stats_mask), statistic);
+    return is_telemetry_statistic_written(
+        fields->telemetry_enabled, static_cast<uint8_t>(fields->telemetry_stats_mask), statistic);
 }
 
 json summarize_bytes(std::span<const std::byte> bytes) {
@@ -290,10 +274,8 @@ json Interpreter<CodeProfilingTimerResult>::make_json(
     json out;
     out["timer"] = make_code_profiling_timer_json(context.element_index);
     if (context.erisc.has_value() && context.element_index < sizeof(uint32_t) * 8) {
-        const std::optional<uint32_t> timers =
-            find_erisc_field_value(context.router, *context.erisc, "code_profiling_timers");
-        if (timers.has_value()) {
-            out["enabled"] = (*timers & (uint32_t{1} << context.element_index)) != 0;
+        if (const manifest::RouterFields* fields = find_erisc_router_fields(context.router, *context.erisc)) {
+            out["enabled"] = (fields->code_profiling_timers & (uint32_t{1} << context.element_index)) != 0;
         }
     }
     out["total_cycles"] = value.total_cycles;

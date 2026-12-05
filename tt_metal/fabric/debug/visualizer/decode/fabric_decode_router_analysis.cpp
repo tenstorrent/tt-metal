@@ -21,13 +21,13 @@ namespace {
 eth_chan_directions find_edge_direction(eth_chan_directions facing, const manifest::DownstreamEdge& edge) {
     for (uint32_t value = 0; value < eth_chan_directions::COUNT; ++value) {
         const auto direction = static_cast<eth_chan_directions>(value);
-        if (direction != facing && edge.edge == Routing2DCodec::compact_index_on(facing, direction) + 1) {
+        if (direction != facing && edge.number.value == Routing2DCodec::compact_index_on(facing, direction) + 1) {
             return direction;
         }
     }
     TT_THROW(
         "Fabric decode: downstream edge {} names no direction of a router facing {}",
-        edge.edge,
+        edge.number.value,
         static_cast<int>(facing));
 }
 
@@ -76,7 +76,11 @@ std::optional<std::vector<VcDirections>> find_router_directions(const manifest::
     const eth_chan_directions facing = find_router_facing(router);
     std::vector<VcDirections> directions;
     for (uint32_t vc = 0; vc < manifest::k_num_vcs_with_downstream_array; ++vc) {
-        VcDirections vc_directions{.vc = vc, .live = (*router.live_downstreams)[vc]};
+        VcDirections vc_directions{.vc = vc};
+        for (const eth_chan_directions direction :
+             router.live_downstreams->get(static_cast<manifest::DownstreamArrayVc>(vc))) {
+            vc_directions.live |= static_cast<uint8_t>(1u << direction);
+        }
         if (vc < router.intra_chip_downstream_edges.size()) {
             for (const manifest::DownstreamEdge& edge : router.intra_chip_downstream_edges[vc]) {
                 vc_directions.connected |= static_cast<uint8_t>(1u << find_edge_direction(facing, edge));

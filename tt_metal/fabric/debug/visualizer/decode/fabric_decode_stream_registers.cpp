@@ -27,87 +27,64 @@ std::optional<uint32_t> find_channel_depth(const std::optional<manifest::content
     return ring_buffer.has_value() ? std::optional(ring_buffer->num_elements) : std::nullopt;
 }
 
-// The router on `ref`'s chip and routing plane that faces `sibling`'s direction. Null when the manifest has none.
-const manifest::Router* find_sibling_router(
-    const manifest::ManifestFacts& facts, const manifest::RouterRef& ref, const manifest::SiblingRouterRef& sibling) {
-    const manifest::Chip* chip = manifest::find_chip(facts, ref.node);
-    if (chip == nullptr) {
-        return nullptr;
-    }
-    for (const manifest::Router& router : chip->routers) {
-        if (router.identity.key.direction == sibling.direction &&
-            router.identity.key.routing_plane == ref.key.routing_plane) {
-            return &router;
-        }
-    }
-    return nullptr;
-}
-
 // The slots of the sibling sender channel `edge`, on `vc`, lands on. Null for an edge landing on the tensix mux, or a
 // sibling or channel the manifest doesn't have.
 std::optional<uint32_t> find_landing_channel_depth(
-    const manifest::ManifestFacts& facts,
-    const manifest::RouterRef& ref,
-    const manifest::DownstreamEdge& edge,
-    size_t vc) {
+    const manifest::ManifestFacts& facts, const manifest::DownstreamEdge& edge, size_t vc) {
     if (edge.through_tensix_mux) {
         return std::nullopt;
     }
-    const manifest::Router* sibling = find_sibling_router(facts, ref, edge.downstream_channel.target);
+    const manifest::Router* sibling = manifest::find_router(facts, edge.downstream_channel.router);
     if (sibling == nullptr || vc >= sibling->channels.senders.size()) {
         return std::nullopt;
     }
-    const std::vector<manifest::SenderChannel>& senders = sibling->channels.senders[vc];
-    const uint32_t landing = edge.downstream_channel.landing_channel;
+    const manifest::ByChannel<manifest::SenderChannel>& senders = sibling->channels.senders[vc];
+    const uint32_t landing = edge.downstream_channel.channel;
     return landing < senders.size() ? find_channel_depth(senders[landing].ring_buffer) : std::nullopt;
 }
 
 // Whether ERISC `erisc` of `router` takes VC `vc`'s packets at first-level ack: the builder feeds each ERISC
-// ENABLE_FIRST_LEVEL_ACK_VC<v>, which the manifest records as the acked credits of the router's sender channels on
-// that VC. Null when the router has no sender channel there.
+// ENABLE_FIRST_LEVEL_ACK_VC<v>, which the manifest records as the first_level_ack field of the router's sender
+// channels on that VC. Null when the router has no sender channel there.
 std::optional<bool> find_first_level_ack(const manifest::Router& router, size_t vc, size_t erisc) {
     if (vc >= router.channels.senders.size()) {
         return std::nullopt;
     }
     for (const manifest::SenderChannel& sender : router.channels.senders[vc]) {
-        if (erisc < sender.credits_by_erisc.size()) {
-            return sender.credits_by_erisc[erisc].acked.has_value();
+        if (erisc < sender.fields.size()) {
+            return sender.fields[erisc].first_level_ack;
         }
     }
     return std::nullopt;
 }
 
 // Adds `facts_for_erisc(erisc)` for each stream register among `fields_by_erisc`.
-template <typename FactsForErisc>
+template <typename Fields, typename FactsForErisc>
 void add_field_stream_registers(
-    const manifest::FieldsByErisc& fields_by_erisc,
+    const manifest::ByErisc<Fields>& fields_by_erisc,
     const FactsForErisc& facts_for_erisc,
     StreamRegisterFactsByRegister& out) {
     for (size_t erisc = 0; erisc < fields_by_erisc.size(); ++erisc) {
-        for (const manifest::Field& field : fields_by_erisc[erisc]) {
-            if (!field.content.has_value()) {
-                continue;
+        manifest::for_each_region_member(fields_by_erisc[erisc], [&](std::string_view, const auto& region) {
+            if constexpr (std::is_same_v<std::decay_t<decltype(region)>, manifest::content::StreamReg>) {
+                out.emplace(&region, facts_for_erisc(erisc));
             }
-            if (const auto* stream = std::get_if<manifest::content::StreamReg>(&*field.content)) {
-                out.emplace(stream, facts_for_erisc(erisc));
-            }
-        }
+        });
     }
 }
 
-// The full read of the count register the field `key` names, on the first ERISC of `fields_by_erisc` whose field has
-// one in `reads`. Null when none does.
-const StreamCountRead* find_field_count_read(
-    const manifest::FieldsByErisc& fields_by_erisc, std::string_view key, const StreamCountReads& reads) {
-    for (const std::vector<manifest::Field>& fields : fields_by_erisc) {
-        for (const manifest::Field& field : fields) {
-            if (field.key != key || !field.content.has_value()) {
-                continue;
-            }
-            const auto* stream = std::get_if<manifest::content::StreamReg>(&*field.content);
-            if (const auto read = stream == nullptr ? reads.end() : reads.find(stream); read != reads.end()) {
-                return &read->second;
-            }
+// The full read of the free_slots register, on the first ERISC of `fields_by_erisc` whose register has one in
+// `reads`. Null when none does.
+template <typename Fields>
+const StreamCountRead* find_free_slots_count_read(
+    const manifest::ByErisc<Fields>& fields_by_erisc, const StreamCountReads& reads) {
+    for (const Fields& fields : fields_by_erisc) {
+        if (!fields.free_slots.has_value()) {
+            continue;
+        }
+        const manifest::content::StreamReg& stream = *fields.free_slots;
+        if (const auto read = reads.find(&stream); read != reads.end()) {
+            return &read->second;
         }
     }
     return nullptr;
@@ -121,8 +98,8 @@ const manifest::DownstreamEdge* find_edge_into_channel(
         return nullptr;
     }
     for (const manifest::DownstreamEdge& edge : producer.intra_chip_downstream_edges[vc]) {
-        if (!edge.through_tensix_mux && edge.downstream_channel.target.direction == consumer_direction &&
-            edge.downstream_channel.landing_channel == channel) {
+        if (!edge.through_tensix_mux && edge.downstream_channel.router.key.direction == consumer_direction &&
+            edge.downstream_channel.channel == channel) {
             return &edge;
         }
     }
@@ -132,18 +109,18 @@ const manifest::DownstreamEdge* find_edge_into_channel(
 }  // namespace
 
 StreamRegisterFactsByRegister collect_stream_register_facts(
-    const manifest::ManifestFacts& facts, const manifest::RouterRef& ref, const manifest::Router& router) {
+    const manifest::ManifestFacts& facts, const manifest::Router& router) {
     StreamRegisterFactsByRegister out;
     for (const auto& senders : router.channels.senders) {
         for (const manifest::SenderChannel& sender : senders) {
             const StreamRegisterFacts channel_facts{.depth = find_channel_depth(sender.ring_buffer)};
-            add_field_stream_registers(sender.fields_by_erisc, [&](size_t) { return channel_facts; }, out);
+            add_field_stream_registers(sender.fields, [&](size_t) { return channel_facts; }, out);
         }
     }
     for (size_t vc = 0; vc < router.channels.receivers.size(); ++vc) {
         for (const manifest::ReceiverChannel& receiver : router.channels.receivers[vc]) {
             add_field_stream_registers(
-                receiver.fields_by_erisc,
+                receiver.fields,
                 [&](size_t erisc) {
                     return StreamRegisterFacts{
                         .depth = find_channel_depth(receiver.ring_buffer),
@@ -154,11 +131,11 @@ StreamRegisterFactsByRegister collect_stream_register_facts(
     }
     for (size_t vc = 0; vc < router.intra_chip_downstream_edges.size(); ++vc) {
         for (const manifest::DownstreamEdge& edge : router.intra_chip_downstream_edges[vc]) {
-            const StreamRegisterFacts edge_facts{.depth = find_landing_channel_depth(facts, ref, edge, vc)};
-            add_field_stream_registers(edge.fields_by_erisc, [&](size_t) { return edge_facts; }, out);
+            const StreamRegisterFacts edge_facts{.depth = find_landing_channel_depth(facts, edge, vc)};
+            add_field_stream_registers(edge.fields, [&](size_t) { return edge_facts; }, out);
         }
     }
-    add_field_stream_registers(router.fields_by_erisc, [](size_t) { return StreamRegisterFacts{}; }, out);
+    add_field_stream_registers(router.fields, [](size_t) { return StreamRegisterFacts{}; }, out);
     return out;
 }
 
@@ -186,12 +163,12 @@ std::optional<UncreditedAtPeer> find_uncredited_at_peer(
     const manifest::SenderChannel& sender = consumer.router.channels.senders.at(vc).at(channel);
     const std::optional<uint32_t> depth = find_channel_depth(sender.ring_buffer);
     const manifest::DownstreamEdge* edge =
-        find_edge_into_channel(producer.router, vc, consumer.router.identity.key.direction, channel);
+        find_edge_into_channel(producer.router, vc, consumer.router.key.value.direction, channel);
     if (!depth.has_value() || edge == nullptr) {
         return std::nullopt;
     }
-    const StreamCountRead* edge_read = find_field_count_read(edge->fields_by_erisc, "free_slots", producer.reads);
-    const StreamCountRead* channel_read = find_field_count_read(sender.fields_by_erisc, "free_slots", consumer.reads);
+    const StreamCountRead* edge_read = find_free_slots_count_read(edge->fields, producer.reads);
+    const StreamCountRead* channel_read = find_free_slots_count_read(sender.fields, consumer.reads);
     if (edge_read == nullptr || channel_read == nullptr) {
         return std::nullopt;
     }

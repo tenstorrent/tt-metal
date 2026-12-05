@@ -46,18 +46,18 @@ RouteMesh describe_route_mesh(const manifest::Mesh& mesh) {
     TT_FATAL(
         mesh.shape.size() == 2,
         "Fabric decode: mesh {} has a {}-dimensional shape; routes are walked on 2D meshes",
-        *mesh.mesh_id,
+        *mesh.mesh_id.value,
         mesh.shape.size());
     RouteMesh out{
-        .mesh_id = mesh.mesh_id,
+        .mesh_id = mesh.mesh_id.value,
         .num_rows = mesh.shape[0],
         .num_columns = mesh.shape[1],
-        .torus = mesh.torus.value_or(manifest::MeshTorus{}),
+        .torus = mesh.torus,
         .express_axis = mesh.express_axis,
     };
     out.chip_by_coord.resize(size_t{out.num_rows} * out.num_columns);
     for (const manifest::Chip& chip : mesh.chips) {
-        const std::string path = manifest::chip_path(chip.fabric_node_id);
+        const std::string path = manifest::chip_path(manifest::get_fabric_node_id(mesh, chip));
         TT_FATAL(chip.mesh_coord.size() == 2, "Fabric decode: chip {}'s mesh_coord isn't 2D", path);
         const MeshCoord coord{.y = chip.mesh_coord[0], .x = chip.mesh_coord[1]};
         TT_FATAL(
@@ -72,9 +72,9 @@ RouteMesh describe_route_mesh(const manifest::Mesh& mesh) {
         TT_FATAL(
             !placed_chip.has_value(),
             "Fabric decode: chips {} and {} share a mesh_coord",
-            manifest::chip_path(FabricNodeId(mesh.mesh_id, placed_chip.value_or(0))),
+            manifest::chip_path(FabricNodeId(mesh.mesh_id.value, placed_chip.value_or(0))),
             path);
-        placed_chip = chip.fabric_node_id.chip_id;
+        placed_chip = chip.chip_id.value;
     }
     // FabricContext counts the corner's neighbors over ControlPlane's links; here they're its coordinate steps, which
     // the mesh's shape and torus give. Z isn't counted: only 1D reads this, and 1D has no express links.
@@ -92,7 +92,7 @@ auto read_receiver_value(
     std::string_view what,
     const ReadEriscValue& read_erisc_value) -> std::optional<decltype(read_erisc_value(uint32_t{}))> {
     std::optional<decltype(read_erisc_value(uint32_t{}))> value;
-    for (const uint32_t erisc : channel.serviced_by) {
+    for (const uint32_t erisc : channel.serviced_by_eriscs) {
         auto erisc_value = read_erisc_value(erisc);
         TT_FATAL(
             !value.has_value() || *value == erisc_value,
@@ -104,27 +104,15 @@ auto read_receiver_value(
     return value;
 }
 
-// The flag field `key` of ERISC `erisc` of a channel. False when the ERISC isn't fed it.
-bool read_channel_flag(const manifest::FieldsByErisc& fields_by_erisc, uint32_t erisc, std::string_view key) {
-    if (erisc >= fields_by_erisc.size()) {
-        return false;
-    }
-    const auto field = std::ranges::find(fields_by_erisc[erisc], key, &manifest::Field::key);
-    if (field == fields_by_erisc[erisc].end() || !field->content.has_value()) {
-        return false;
-    }
-    const auto* flag = std::get_if<manifest::content::Flag>(&*field->content);
-    return flag != nullptr && flag->value;
-}
-
 RouteReceiver describe_route_receiver(const manifest::ReceiverChannel& channel, std::string_view path) {
     const std::optional<std::optional<uint32_t>> forwards_on =
         read_receiver_value(channel, path, "forwarding VCs", [&](uint32_t erisc) {
-            return erisc < channel.forwards_on_by_erisc.size() ? channel.forwards_on_by_erisc[erisc] : std::nullopt;
+            return erisc < channel.forwards_on_vc.size() ? channel.forwards_on_vc[erisc] : std::nullopt;
         });
     const std::optional<bool> intermesh_ingress =
         read_receiver_value(channel, path, "intermesh_ingress values", [&](uint32_t erisc) {
-            return read_channel_flag(channel.fields_by_erisc, erisc, "intermesh_ingress");
+            // Fed only on 2D fabric: false in 1D, and on an ERISC with no fields.
+            return erisc < channel.fields.size() && channel.fields[erisc].intermesh_ingress.value_or(false);
         });
     return RouteReceiver{
         .forwards_on = forwards_on.value_or(std::nullopt), .intermesh_ingress = intermesh_ingress.value_or(false)};
@@ -151,12 +139,8 @@ RouteRouter describe_route_router(const manifest::RouterRef& ref, const manifest
 }  // namespace
 
 eth_chan_directions find_router_facing(const manifest::Router& router) {
-    const manifest::Field* field = manifest::find_erisc_field(router.fields_by_erisc, 0, "my_direction");
-    const auto* direction = field != nullptr && field->content.has_value()
-                                ? std::get_if<manifest::content::Enum>(&*field->content)
-                                : nullptr;
-    TT_FATAL(direction != nullptr, "Fabric decode: a router's manifest entry has no my_direction field");
-    return static_cast<eth_chan_directions>(direction->value);
+    TT_FATAL(!router.fields.empty(), "Fabric decode: a router's manifest entry has no ERISC fields");
+    return router.fields[0].my_direction;
 }
 
 eth_chan_directions get_opposite_direction(eth_chan_directions direction) {
@@ -207,9 +191,14 @@ RouteView::RouteView(const manifest::ManifestFacts& facts) {
     for (const manifest::Mesh& mesh : facts.meshes) {
         meshes_.push_back(describe_route_mesh(mesh));
         for (const manifest::Chip& chip : mesh.chips) {
-            coord_by_chip_.emplace(chip.fabric_node_id, MeshCoord{.y = chip.mesh_coord[0], .x = chip.mesh_coord[1]});
-            for (const manifest::Router& router : chip.routers) {
-                const manifest::RouterRef ref{.node = chip.fabric_node_id, .key = router.identity.key};
+            const FabricNodeId node = manifest::get_fabric_node_id(mesh, chip);
+            coord_by_chip_.emplace(node, MeshCoord{.y = chip.mesh_coord[0], .x = chip.mesh_coord[1]});
+            // Only local chips have routers.
+            if (!chip.local.has_value()) {
+                continue;
+            }
+            for (const manifest::Router& router : chip.local->routers) {
+                const manifest::RouterRef ref{.node = node, .key = router.key.value};
                 const size_t index = routers_.size();
                 const RouteRouter& route_router = routers_.emplace_back(describe_route_router(ref, router));
                 router_by_key_.emplace(std::tuple{ref.node, ref.key.direction, ref.key.routing_plane}, index);
