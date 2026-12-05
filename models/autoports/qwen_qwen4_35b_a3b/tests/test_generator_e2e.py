@@ -307,6 +307,26 @@ def main():
             print(f"[gen_e2e] seeds: {outs} {'PASS' if ok else 'FAIL'}")
             if not ok:
                 fails.append("seeded determinism")
+        if "zero" in cases:
+            # vLLM's zero_kv_cache_blocks with 1 / 3 / 11 blocks (11 = two table groups): no program compiled after
+            # the warm-up, and the zeroed kv / kc pages read back zero
+            pc0 = mesh.num_program_cache_entries()
+            for ids_z in ([5], [6, 7, 8], list(range(10, 21))):
+                gen.zero_blocks(ids_z)
+            ttnn.synchronize_device(mesh)
+            pc1 = mesh.num_program_cache_entries()
+            kvt = gen.state.qsa[QSA_LAYERS[0]]["kv"]
+            nz = []
+            if kvt.layout == ttnn.ROW_MAJOR_LAYOUT and kvt.shape[-1] * kvt.element_size() == 4096:  # row = 4 KiB page
+                pg = ttnn.to_torch(ttnn.get_device_tensors(kvt)[0]).float().reshape(-1, kvt.shape[-1])
+                R = GC.PAGES_PER_VB
+                nz = [b for b in (5, 8, 20) if pg[b * R : (b + 1) * R].abs().sum() != 0]
+            else:
+                print(f"[gen_e2e] zero: kv layout {kvt.layout} row {kvt.shape[-1]}: content check skipped")
+            ok = pc1 == pc0 and not nz
+            print(f"[gen_e2e] zero: program cache {pc0} -> {pc1}, non-zero blocks {nz}: {'PASS' if ok else 'FAIL'}")
+            if not ok:
+                fails.append("zero_blocks compiled after warm-up or left data")
         if "cont" in cases:
             # chunked prefill at 512-row chunks (a full bucket at a nonzero position: 512 at 512 / 1024 / 1536, then
             # a 164-row tail) and a 512 chunk at a deep position (4096); with the strict check on, a program missing

@@ -215,6 +215,9 @@ class PageCopier:
         ttnn.generic_op([src, tdev, dst], prog)
 
 
+ZERO_GROUP = 8  # blocks per zero_blocks table (fixed table shape)
+
+
 class Qwen4Generator:
     def __init__(self, mesh, *, max_batch_size: int, max_seq_len: int, cache_dir: str | None = None,
                  prefill_chunk: int = 8192, verbose: bool = True):  # fmt: skip
@@ -384,6 +387,8 @@ class Qwen4Generator:
             self._gdn_xfer(lset, 0, 0, to_block=False)
             self.pf.import_gdn_state(self.state, 0, carry)
             carry.release()
+            # vLLM's zero_kv_cache_blocks programs (before the first request; no request holds a block yet)
+            self.zero_blocks([1])
             ttnn.synchronize_device(self.mesh)
         finally:
             if park:
@@ -409,16 +414,23 @@ class Qwen4Generator:
             return
         for b in ids:
             self.ple_store.pop(b, None)
-        kv_ent = torch.tensor([[0, 0, b * GC.PAGES_PER_VB + k, 0] for b in ids for k in range(GC.PAGES_PER_VB)])
-        kc_ent = torch.tensor([[0, 0, 32 * b + k, 0] for b in ids for k in range(32)])
-        tkv = self.copier.table(None, kv_ent)
-        tkc = self.copier.table(None, kc_ent)
-        for L in QSA_LAYERS:
-            t = self.state.qsa[L]
-            self.copier.copy(self.zero_src, t["kv"], tkv, 4096, 4096, 4096)
-            self.copier.copy(self.zero_src, t["kc"], tkc, 2048, 4096, 2048)
-        ttnn.deallocate(tkv[0])
-        ttnn.deallocate(tkc[0])
+        # groups of ZERO_GROUP blocks, each table padded to the full group by repeating its last block (zeroing a
+        # page twice is a no-op): one table shape, so the copy programs are the warmed ones (_warm_prefill) for any
+        # number of blocks (a variable table shape compiled new programs after the warm-up: serve_b16 05:44Z)
+        G = ZERO_GROUP
+        for g0 in range(0, len(ids), G):
+            grp = ids[g0 : g0 + G]
+            grp = grp + [grp[-1]] * (G - len(grp))
+            kv_ent = torch.tensor([[0, 0, b * GC.PAGES_PER_VB + k, 0] for b in grp for k in range(GC.PAGES_PER_VB)])
+            kc_ent = torch.tensor([[0, 0, 32 * b + k, 0] for b in grp for k in range(32)])
+            tkv = self.copier.table(None, kv_ent)
+            tkc = self.copier.table(None, kc_ent)
+            for L in QSA_LAYERS:
+                t = self.state.qsa[L]
+                self.copier.copy(self.zero_src, t["kv"], tkv, 4096, 4096, 4096)
+                self.copier.copy(self.zero_src, t["kc"], tkc, 2048, 4096, 2048)
+            ttnn.deallocate(tkv[0])
+            ttnn.deallocate(tkc[0])
 
     def _gdn_xfer(self, layers, slot: int, block: int, to_block: bool):
         """GDN state of `layers` between DeviceState slot rows and vLLM block `block` (aliased in the kv tensors)"""
