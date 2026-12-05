@@ -57,7 +57,7 @@ submit() {  # the submit script, and a note the moment the broker has the job
   if [ -n "$id" ]; then
     : > $D/$N.refused
     wait20 "$id" < /dev/null >> $D/$N.log 2>&1 &
-    ttp note "LINE: task #1321 $N: blx04 job $id ($LABEL on $TREE ${SHA:0:12}; plan $PLAN; optional $OPT) submitted $(now), place $(place "$id") in line, 600 s preemptable; ahead of it: $(ahead "$id")" >> $D/$N.log 2>&1 || true
+    ttp note "LINE: task #1321 $N: blx04 job $id ($LABEL on $TREE ${SHA:0:12}; plan $PLAN; optional $OPT) submitted $(now), place $(place "$id") in line, 600 s preemptable; expected new data ${EXPECT_G:-1.2} G under /home/smarton/fasth3/data/t1321 (the data folder read 1100 G at 05:38 PST 12-05); ahead of it: $(ahead "$id")" >> $D/$N.log 2>&1 || true
   else
     # refused or made to wait: the exact reason in a note at once, each new reason once
     why=$(printf '%s\n' "$out" | grep -v '^$' | tail -3 | tr '\n' ' ' | cut -c1-500)

@@ -60,9 +60,13 @@ lxd*) export T1205_SET= ;;  # the tree's defaults, no switch
 *) echo "T1205_INPUT unknown label $LABEL"; exit 2 ;;
 esac
 A=/home/smarton/models/lightx2v-h3-turbo
+DRIVER=$D/drive_t1205.py
 case $LABEL in
 hf*) export T1205_ADAPTER=$A/minimax_h3_hyperflow_8step_v1.0.safetensors
   LEAF=transformer_resident_adaln_minimax_h3_hyperflow_8step_v1.0_9297f4505bfd_x1.0 ;;
+lxh12*) export T1205_ADAPTER=$A/minimax_h3_fl2v_turbo_4step_v1.2_768p_bf16.safetensors T1205_DIGEST=c3d4a2cf618e T1205_PRESET=none
+  # adapter v1.2 (TT Console's file): the tree names no preset for it, and under the lxh switches (full attention) none is used
+  LEAF=transformer_resident_adaln_minimax_h3_fl2v_turbo_4step_v1.2_768p_bf16_c3d4a2cf618e_x1.0; DRIVER=$P/t1321/drive_t1321.py ;;
 lx*) export T1205_ADAPTER=$A/minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16.safetensors
   LEAF=transformer_resident_adaln_minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16_97b775707bb5_x1.0 ;;
 *) echo "T1205_INPUT unknown label $LABEL"; exit 2 ;;
@@ -72,6 +76,9 @@ ENC=$E/vae_encoder_t1_h256_w256_taps1_pxnorm_cin14c8c9dc/TP1_0_mesh4x8_fp32_cc8a
 # the served commit's start-frame encoder is the bfloat16 one (float32 came with 07d96d4d2f21)
 [ "${SHA:0:12}" != 9cf21b09f31b ] || ENC=$E/vae_encoder_t1_h256_w256_taps1_pxnorm_bfloat16_cin40278e44
 LEAF=$E/$LEAF/TP4_0_SP8_1_mesh4x8_bf16/cache_dict.json
+case $LABEL in lxh12*)  # our own v1.2 leaf: the first job converts and writes it (about 63 G), later jobs read it
+  [ -e $LEAF ] || { export T1205_CONVERT=1; LEAF=$T1205_ADAPTER; } ;;
+esac
 O=$R/out/$LABEL
 export T1205_ROOT=$O T1205_LABEL=$LABEL T1205_CASES=$R/cases.json T1205_FRAME=$R/frames/ex4-first.png T1205_END=$R/frames/ex4-last.png T1205_PLAN=$PLAN T1205_OPT=$OPT
 for f in $T1205_ADAPTER $LEAF $B/ttnn/ttnn/_ttnn.so $B/build_Release/lib/_ttnncpp.so $MINIMAX_H3_MODEL_PATH/transformer \
@@ -83,7 +90,6 @@ for f in $T1205_ADAPTER $LEAF $B/ttnn/ttnn/_ttnn.so $B/build_Release/lib/_ttnncp
 done
 [ -z "$(find $TT_DIT_CACHE_DIR -maxdepth 4 -xtype l 2>/dev/null | head -1)" ] || { echo "T1205_INPUT broken link under $TT_DIT_CACHE_DIR"; exit 3; }
 [ "$BUDGET" != check ] || { echo "T1205 check ok: $LABEL on $SHA, build $BUILD, plan $PLAN, optional ${OPT:-none}, adapter ${T1205_ADAPTER:-none}, load switches $(env | grep -E '^(H3_SOL|MINIMAX_H3_(AGMM|QKV|FF_UP|SDPA|STEP_CACHE|ADALN)|H3_VAE_DECODER)' | sort | tr '\n' ' ')"; exit 0; }
-DRIVER=$D/drive_t1205.py
 if [ "${T1205_COLLECT:-}" = 1 ]; then  # CPU only: the driver's imports and names, no device opened
   DRV=$W/models/tt_dit/tests/models/minimax_h3/drive_t1205_${LABEL}_collect.py
   cp $DRIVER $DRV; rc=0

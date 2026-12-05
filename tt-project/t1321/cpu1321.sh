@@ -10,7 +10,8 @@ PY="tt-project/harness/bin/fasth3-cpu python_env/bin/python -I -B"
 FR=/home/smarton/fasth3/data/t1321/out/lxh; PIC=/home/smarton/fasth3/data/t1321/frames/ex4-first.png
 X=/home/smarton/fasth3/private/lx-frame0-pin/exports3; C=/home/smarton/chat-run/cb/b1; CT=/home/smarton/chat-run
 ROWS=$T/rows3.jsonl
-seeds=${*:-44 42 43}; have=
+FR12=/home/smarton/fasth3/data/t1321/out/lxh12
+seeds=${*:-44 42 43}; have=; have12=
 for s in $seeds; do
     y=$FR/lxh-ex4s-n243-f4-a-s$s.yuv
     [ -e $y ] && [ -e ${y%.yuv}.json ] || { echo "CPU1321 seed $s: no finished frames yet"; continue; }
@@ -20,6 +21,14 @@ for s in $seeds; do
     for a in pin nopin raw; do it="$it v13-s$s-$a=$X/v13-s$s-$a.mp4,$X/v13-s$s-$a.pre.npy"; done
     $PY $T/lx1321.py rows $PIC $ROWS $it v13-s$s-raw23=$X/v13-s$s-raw23.mp4 v13-s$s-raw23sf=$X/v13-s$s-raw23sf.mp4 \
         console-s$s=$C/ttc-s$s.mp4 served-s$s=$C/lx-s$s.mp4
+    # adapter v1.2 on our stack (label lxh12), same noise: the raw arm and the two Console recipes
+    y=$FR12/lxh12-ex4s-n243-f4-a-s$s.yuv
+    if [ -e $y ] && [ -e ${y%.yuv}.json ]; then
+        { [ -e $X/v12-s$s-raw23sf.mp4 ] && [ -e $X/v12-s$s.fit.json ]; } || $PY $T/lx1321.py export $y $PIC $X v12-s$s
+        $PY $T/lx1321.py rows $PIC $ROWS v12-s$s-raw=$X/v12-s$s-raw.mp4,$X/v12-s$s-raw.pre.npy v12-s$s-nopin=$X/v12-s$s-nopin.mp4,$X/v12-s$s-nopin.pre.npy \
+            v12-s$s-raw23=$X/v12-s$s-raw23.mp4 v12-s$s-raw23sf=$X/v12-s$s-raw23sf.mp4
+        have12="$have12 $s"
+    fi
 done
 [ -n "$have" ] || { echo "CPU1321 nothing to do"; exit 4; }
 {
@@ -33,7 +42,8 @@ done
     echo "perframe.py's default since its change at 05:09 PST 12-05. A whole-frame figure never sits beside a D16 one unnamed."
     for s in $have; do
         echo; echo "=== seed $s ==="
-        $PY $T/lx1321.py table $ROWS v13-s$s-pin v13-s$s-nopin v13-s$s-raw v13-s$s-raw23 v13-s$s-raw23sf console-s$s served-s$s
+        v12=; case " $have12 " in *" $s "*) v12="v12-s$s-raw v12-s$s-raw23 v12-s$s-raw23sf" ;; esac
+        $PY $T/lx1321.py table $ROWS v13-s$s-pin v13-s$s-nopin v13-s$s-raw v13-s$s-raw23 v13-s$s-raw23sf $v12 console-s$s served-s$s
     done
 } > $T/tables3.txt.tmp
 mv $T/tables3.txt.tmp $T/tables3.txt
@@ -54,4 +64,4 @@ if [ -e $FR/lxh-ex4s-n243-f4-a-s44.yuv ]; then
     mv $T/same-s44.txt.tmp $T/same-s44.txt
 fi
 python3 -I -B $T/decide1321.py $ROWS > $T/decide3.txt.tmp; mv $T/decide3.txt.tmp $T/decide3.txt
-echo "CPU1321 done:$have"
+echo "CPU1321 done:$have; adapter v1.2:${have12:- none}"

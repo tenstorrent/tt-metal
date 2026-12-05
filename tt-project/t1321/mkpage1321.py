@@ -90,6 +90,11 @@ def specs():
             ],
             "tables": tb[s],
         }
+        y12 = FR.parent / "lxh12" / f"lxh12-ex4s-n243-f4-a-s{s}.yuv"
+        if (X / f"v12-s{s}-raw.mp4").exists() and y12.exists():  # adapter v1.2 on our stack, same noise
+            spec["columns"][3:3] = [["raw v1.2", str(X / f"v12-s{s}-raw.mp4"), "adapter v1.2 (Console's file) on our stack, same noise: raw frames, crf 17"]]
+            spec["facts"].append(f"Column 'raw v1.2': adapter minimax_h3_fl2v_turbo_4step_v1.2_768p_bf16 on the same tree, box and switches, "
+                                 f"rendered {pst(os.path.getmtime(y12))} (label lxh12).")
         json.dump(spec, open(T / f"PAGE3-s{s}.json", "w"), indent=1)
         print(f"spec PAGE3-s{s}.json (job {r['job']}, rendered {when})")
 

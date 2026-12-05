@@ -1,4 +1,4 @@
-"""mkdrive1321.py: writes drive_t1321.py beside it, task 1321's driver for the adapter v1.2 arm (labels lxhv12c, lxhv12).
+"""mkdrive1321.py: writes drive_t1321.py beside it, task 1321's driver for the adapter v1.2 arm (label lxh12).
 It is task 1205's drive_t1205.py with three exact replacements (each must match once), so the request, the noise and the
 kept files stay that driver's:
   1. the weights digest the load must report comes from T1205_DIGEST (v1.2: c3d4a2cf618e, the file's sha256; unset: v1.3's);
