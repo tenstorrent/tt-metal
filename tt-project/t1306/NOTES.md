@@ -129,20 +129,47 @@ no_push: notes, drivers and measurement only. Base H3 + LightX2V reference adapt
   `extra1306.sh`): it waits for `cpu1306.rc`, then one read through fasth3-cpu, table
   `/home/smarton/fasth3/data/t1306/cpu/read/EXTRA-BLOCKS.txt` (copied to the private blocks folder).
 
-## Next step
+## Run 4834 (standard wake, 2026-12-05, about 06:05 to 06:25 PST): the final read; the task ends here
 
-1. When `tt-project/state/runs/4824/extra1306.rc` is there (the chain `cpu1306` ended before it): read narrowly
-   `/home/smarton/fasth3/private/lx-ref-dark/blocks/TABLE-BLOCKS.txt` (VERDICT lines, FORCED TEST line, forced rows
-   f and u for blocks 0, 24, 37, 38, 49, the T row, the state check against task 1296's forward00.pt, the bit-equal
-   flag), the `READ1306` line of `/home/smarton/fasth3/data/t1306/cpu/read.log`, and `EXTRA-BLOCKS.txt`.
-2. If the chain's reader failed or left no table: rerun `read1306.py` by hand through fasth3-cpu, `python -I`,
-   `--cpu /home/smarton/fasth3/data/t1306/cpu/blocks --dev /home/smarton/fasth3/data/t1306/blocks/dev --out
-   /home/smarton/fasth3/data/t1306/cpu/read --state-mine /home/smarton/fasth3/data/t1306/cpu/forward00.pt --state-ref
-   /home/smarton/fasth3/data/t1296/ref/ex4-158-s44/forward00.pt --bit-equal yes --table <the private table>`.
-3. Name the fix (file and function on the device side) and the smallest check from the verdict and the forced test;
-   make none. With 'not told apart' or 'a common part': the smallest check is a bf16 host run of forward 1 (the
-   authors' code with the stream in bf16), read by the same rule; no device job is left to this task.
-4. Final hand-off in the run folder of that wake: BL-R, BL-D, BL-C, BL-F, BL-L, BL-X first, `message` for the chat,
-   cells step0-files, rule-blocks, device-blocks, cpu-blocks, read-blocks, `no_push`. No time figure anywhere.
+The chain `cpu1306` and the extra read both ended 0. Final table: `/home/smarton/fasth3/private/lx-ref-dark/blocks/TABLE-BLOCKS.txt`.
+
+- Rule's verdict (RULE-BLOCKS.txt, written first): 2b, 'not one block: the difference grows over blocks 31..38', k* 38
+  on video rows (B37 0.292 / PCC 0.957, B38 0.334 / 0.944, rise +0.043, under the 0.10 a single block needs): a miss
+  on naming one block. Inputs: E agrees in all four classes (rel L2 0.004 to 0.013), T agrees (0.006, rows paired by
+  timestep value), P agrees (0.000). Picture and audio rows never part; text rows part only at B49 (0.368 / 0.932).
+- Forced test: 'not told apart' (no bf16 host run was made, the controls stood in). Video rows, f / u: block 0
+  0.033 / 0.038, 24 0.006 / 0.026, 37 0.021 / 0.040, 38 0.024 / 0.051, 49 0.036 / 0.048.
+- State check: this CPU run's state after forward 1 is bit-equal to task 1296's forward00.pt (x, xa, v, va).
+  Device save job 675: bit-equal to job 643's arm cpu-both.
+- Video rows over the 50 blocks: 0.032 at B00, 0.014 to 0.020 from B01 to B17, 0.037 at B18, 0.041 at B24, 0.078 at
+  B29, 0.107 at B30, 0.138 at B31, 0.292 at B37, 0.334 at B38, 0.597 at B44, 0.749 at B48, 0.602 at B49.
+- Outside the rule (never moves its verdict), `amp1306.py`, table `AMP-BLOCKS.txt` beside the others: the authors'
+  own fp32 block k on the device's input to block k, against the CPU's block k ('own'), beside the device's block
+  against the CPU ('dev'). Video rows, in / own / dev: block 0 0.005 / 0.005 / 0.032; 24 0.041 / 0.041 / 0.041;
+  37 0.262 / 0.291 / 0.292; 38 0.292 / 0.334 / 0.334; 49 0.749 / 0.603 / 0.602. So at blocks 24, 37, 38 and 49 the
+  authors' own fp32 block makes of the incoming difference what the device's block makes of it: the growth over
+  blocks 18 to 48 is the model's own response at sigma 1.0 to a difference that is already in the stream, not a
+  fault of those device blocks. Only at block 0 is the device's own share visible beside the input (0.005 in,
+  0.032 out, f 0.033). `EXTRA-BLOCKS.txt`: the growth is in the bulk channels too (not carried by a few giant
+  channels) and even over the latent frames.
+- Fix named, none made: no one block and no input to fix. What is left is the per-block arithmetic difference of the
+  device (f 0.006 to 0.036 on video rows, 2.6 to 5.1% of a block's update), a part common to all tested blocks:
+  `MiniMaxH3TransformerBlock.forward` (`models/tt_dit/models/transformers/minimax_h3/transformer_block_minimax_h3.py`:
+  bf16 stream between blocks, bf16 weights with the adapter folded in, HiFi2 matmuls) and the attention's kernel
+  settings in `MiniMaxH3Attention.__init__` (`attention_minimax_h3.py`, `sdpa_compute_kernel_config`: HiFi2,
+  `fp32_dest_acc_en=False`). None of them is shown to be the cause; whether the per-block figure is all bf16's share
+  is not told apart.
+- Smallest check (CPU only, no device): the authors' forward 1 on the host with the weights (adapter folded in) and
+  the stream between blocks rounded to bf16, block outputs kept, read by RULE-BLOCKS.txt against the fp32 blocks on
+  disk, with h_0 and h_38 for the rule's forced test. Video rows that grow like the device's (about 0.33 at B38, 0.60
+  at B49): the difference is bf16's share. Rows that stay at AGREES: a forced read per sublayer inside block 0 is
+  next, and a device arm with `MINIMAX_H3_SDPA_MM_FIDELITY`, `MINIMAX_H3_QKV_MM_FIDELITY` and
+  `MINIMAX_H3_FF_UP_MM_FIDELITY` at HiFi4 is a task of its own. Both are in the hand-off's `followups`.
+- Step 0 (a) stands first in the answer: the authors' code on CPU is dark at 158 frames too (L 84.0 against the
+  device's 79.8 set like main and 78.7 as served; line 103), so the darkness is not a device fault.
+- Not covered: one seed, one case, forward 1 only, 158 frames where the card's workflow runs 124; step 0 (b); no bf16
+  host run; the forced test on blocks 0, 24, 37, 38 and 49 only; which timestep-table row each token reads.
+
+Nothing of this task is left running. No device job is left to it.
 
 Machine change #7277 covers `/home/smarton/fasth3/data/t1306` (undo `rm -rf` of it, ends 2026-12-11).
