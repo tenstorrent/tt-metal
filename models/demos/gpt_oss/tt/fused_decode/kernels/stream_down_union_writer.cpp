@@ -149,7 +149,13 @@ void kernel_main() {
             volatile tt_l1_ptr uint16_t* aug =
                 reinterpret_cast<volatile tt_l1_ptr uint16_t*>(slot + (seg_tiles - 1) * tiny_bytes);
             for (uint32_t i = 0; i < 32 * rows; ++i) {
+#if defined(UNION_SPLIT) || defined(W_TRANSPOSED)
+                // the split / transposed streams' two bias terms at K = 0 and 16 (mxfp4_split.py bias_tiles_t):
+                // column 0 of both faces of every row, as stream_down_writer.cpp
+                aug[i] = i % 16 == 0 ? w[((i / 16) % rows) * 32 + order[e]] : 0;
+#else
                 aug[i] = (i < 16 * rows && i % 16 < nbias) ? w[(i / 16) * 32 + order[e]] : 0;
+#endif
             }
         }
         // Slot e is complete once all gate|up cores counted it; push each slot as it arrives (compute waits per slot).

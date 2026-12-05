@@ -26,9 +26,8 @@ from models.demos.gpt_oss.demo.dflash_demo import (
 )
 
 ISLS = {"1k": 1024, "16k": 16384}  # 16K: the long-context attention paths (block attention over many slices)
-# measured with the release settings on (2026-12-03, a QuietBox 2 emulated on 4 Galaxy chips): agreement 0.988 at 1K,
-# 0.976 at 16K (every disagreement a near-tie: decode's top logit <= 0.375 above DFlash's token), 3.66 / 3.71 tokens
-# per round; settings off: 3.89 / 4.05 tokens per round
+# measured with the release settings on (2026-12-05, a QuietBox 2 emulated on 4 Galaxy chips): agreement 0.988 at 1K,
+# 0.976 at 16K, 3.22 / 4.05 tokens per round; settings off (2026-12-03): 3.89 / 4.05 tokens per round
 MIN_AGREEMENT = 0.95  # teacher-forced top-1 agreement
 MIN_ACCEPT = 3.0  # mean accepted tokens per round
 
