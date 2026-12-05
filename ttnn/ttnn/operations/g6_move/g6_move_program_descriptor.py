@@ -31,8 +31,10 @@ def shard_bytes_of(input_tensor) -> int:
     return tiles_per_shard * input_tensor.buffer_page_size()
 
 
-def effective_max_chunk_bytes(shard_bytes: int) -> int:
-    c = shard_bytes if MAX_CHUNK_BYTES is None else min(MAX_CHUNK_BYTES, shard_bytes)
+def effective_max_chunk_bytes(shard_bytes: int, max_chunk_bytes=None) -> int:
+    """Resolve the block-extent knob. `max_chunk_bytes=None` -> the module knob MAX_CHUNK_BYTES."""
+    knob = MAX_CHUNK_BYTES if max_chunk_bytes is None else max_chunk_bytes
+    c = shard_bytes if knob is None else min(knob, shard_bytes)
     assert c > 0 and c % L1_ALIGN == 0, f"MAX_CHUNK_BYTES={c} must be a positive multiple of {L1_ALIGN}"
     return c
 
@@ -51,14 +53,18 @@ class CachedProgram:
 
 
 def build_program(input_tensor) -> CachedProgram:
-    shard_bytes = shard_bytes_of(input_tensor)
-    assert shard_bytes % L1_ALIGN == 0
-    grid = input_tensor.memory_config().shard_spec.grid  # core-assignment = the shard grid
+    # core-assignment = the shard grid (BB-17: the caller's rectangle(s), one kernel group)
+    return build_program_for(shard_bytes_of(input_tensor), input_tensor.memory_config().shard_spec.grid)
+
+
+def build_program_for(shard_bytes: int, grid, max_chunk_bytes=None) -> CachedProgram:
+    """Spec-level builder (also used by the kernel tests to pin src/dst/d directly)."""
+    assert shard_bytes > 0 and shard_bytes % L1_ALIGN == 0
 
     kernel = ttnn.KernelDescriptor(
         kernel_source=str(KERNEL_DIR / "g6_move_reader.cpp"),
         core_ranges=grid,
-        compile_time_args=[shard_bytes, effective_max_chunk_bytes(shard_bytes)],
+        compile_time_args=[shard_bytes, effective_max_chunk_bytes(shard_bytes, max_chunk_bytes)],
         runtime_args=ttnn.RuntimeArgs(),
         common_runtime_args=[0, 0],
         config=ttnn.ReaderConfigDescriptor(),

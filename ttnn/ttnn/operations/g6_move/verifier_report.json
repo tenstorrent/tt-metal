@@ -1,0 +1,94 @@
+{
+  "summary": {
+    "total": 9,
+    "supported_pass": 9,
+    "supported_fail": 0,
+    "supported_marked_xfail": 0,
+    "supported_skipped": 0,
+    "supported_other": 0,
+    "xfail_expected": 0,
+    "xpass_drift": 0,
+    "xfail_wrong_mode": 0,
+    "xfail_other": 0,
+    "invalid_skipped": 0,
+    "invalid_unexpected": 0,
+    "infeasible_skipped": 0,
+    "no_axes_found": 0
+  },
+  "by_category": {
+    "supported_pass": [
+      {
+        "nodeid": "eval/golden_tests/g6_move/test_golden.py::test_op[1x1x2048x256-dtype=BFLOAT8_B-layout=TILE]",
+        "axes": {
+          "dtype": "BFLOAT8_B",
+          "layout": "TILE"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_move/test_golden.py::test_op_loose[L0-above_half-1x1x2048x256-dtype=BFLOAT8_B-layout=TILE]",
+        "axes": {
+          "dtype": "BFLOAT8_B",
+          "layout": "TILE"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_move/test_golden.py::test_op_loose[L1-none-1x1x2048x256-dtype=BFLOAT8_B-layout=TILE]",
+        "axes": {
+          "dtype": "BFLOAT8_B",
+          "layout": "TILE"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_move/test_golden.py::test_op_loose[L2-above_full-1x1x2048x256-dtype=BFLOAT8_B-layout=TILE]",
+        "axes": {
+          "dtype": "BFLOAT8_B",
+          "layout": "TILE"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_move/test_golden.py::test_op_loose[L3-lowest-1x1x2048x256-dtype=BFLOAT8_B-layout=TILE]",
+        "axes": {
+          "dtype": "BFLOAT8_B",
+          "layout": "TILE"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_move/test_golden.py::test_op_loose[L4-repeat_d-1x1x2048x256-dtype=BFLOAT8_B-layout=TILE]",
+        "axes": {
+          "dtype": "BFLOAT8_B",
+          "layout": "TILE"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_move/test_regression.py::test_stored_bytes",
+        "axes": {
+          "dtype": "BFLOAT8_B",
+          "layout": "TILE"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_move/test_regression.py::test_repeat",
+        "axes": {
+          "dtype": "BFLOAT8_B",
+          "layout": "TILE"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_move/test_regression.py::test_input_released",
+        "axes": {
+          "dtype": "BFLOAT8_B",
+          "layout": "TILE"
+        },
+        "status": "passed"
+      }
+    ]
+  }
+}

@@ -14,7 +14,8 @@ import ttnn
 
 from ttnn.operations._op_contract import ExcludedCell, UnsupportedAxisValue
 
-from .g6_move_program_descriptor import build_program, shard_bytes_of
+from . import g6_move_program_descriptor as _pd
+from .g6_move_program_descriptor import build_program
 
 # ---------------------------------------------------------------------------
 # 1. INPUT_TAGGERS — no shape-derived axis
@@ -112,6 +113,7 @@ def _cache_key(input_tensor):
         input_tensor.layout,
         str(input_tensor.memory_config()),
         input_tensor.buffer_page_size(),
+        _pd.MAX_CHUNK_BYTES,  # block-extent knob: a CT arg, so it must key the Python cache too
     )
 
 

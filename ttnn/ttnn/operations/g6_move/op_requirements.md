@@ -1,0 +1,103 @@
+# Operation Requirements: g6_move
+
+## Definition
+- **Formula**: `bits(out[i]) = bits(x[i])` for every logical index `i`. The storage of `x` is released
+  and `out` is allocated afterwards with `x`'s spec. Per core this is `L1[dst + k] ← L1[src + k]` for
+  `k ∈ [0, S)`, with memmove semantics, `d = dst − src`.
+- **PyTorch Reference**: `def pytorch_g6_move(x): return x.clone()`
+- **Import Path**: `from ttnn.operations.g6_move import g6_move`
+- **Function Signature**: `g6_move(input_tensor: ttnn.Tensor) -> ttnn.Tensor`. `input_tensor` is rank 4,
+  bfloat8_b, TILE, L1 BLOCK_SHARDED, and is consumed (released). The output has the same shape,
+  dtype, layout and memory configuration.
+
+## Phases
+
+> **Non-regression rule**: Every refinement must pass all tests from prior phases.
+> **Drift signal**: XPASS-strict failures mean the implementer added support but forgot to update SUPPORTED. The implementer fixes by updating SUPPORTED.
+> **Checkbox protocol**: Implementer marks `[x]` when the refinement is complete and all tests pass, `[~]` when real work landed but at least one named axis value is deferred (treated as completed by the queue, surfaced as partial), `[ ]` only when nothing usable was produced.
+> **Refinement ID + follow-up naming (mandatory — the runner parses this)**: Primary refinements are `Refinement N` (e.g. `Refinement 1`, `Refinement 2`). When you ship `[~]` partial and file the sharper follow-up the partial-tick protocol requires, name it by appending a lowercase letter to the parent's number: `Refinement 1b`, `Refinement 1c`, … (never `Refinement 1.5`, `Refinement 1 (follow-up)`, or a fresh number). Order follow-ups immediately after their parent so the queue runs them before later refinements — a partial's remaining-blocker follow-up must be picked next, not leapfrogged. The runner's parser matches exactly `Refinement \d+[a-z]?`; any other shape is invisible to the queue and silently skipped.
+
+### [x] Phase 0 — Core Implementation
+
+- **SUPPORTED dtype**: [bfloat8_b]  (== TARGET)
+- **SUPPORTED layout**: [TILE_LAYOUT]  (== TARGET)
+- **SUPPORTED shape-derived axes**: none (`INPUT_TAGGERS = {}`)
+- **SUPPORTED op-specific axes**: none; placement is an argument, not an axis
+- **Cores**: the input's shard grid. Production is 64 cores, (0,0)–(7,7), one rectangle, and every
+  core moves its own resident shard.
+- **Compute config**: none (the op does no arithmetic, and the contract forbids a compute config)
+- **Regimes**: `no_program` (d = 0, host), `disjoint_copy` (|d| ≥ S), `ordered_copy` (0 < |d| < S,
+  chunk = |d|, barrier per chunk). The two copy regimes are selected in-kernel from the common RT
+  addresses, so one cached program serves every d.
+- **Golden baseline**: 9 / 9 cells passing (`supported_pass` 9; every other bucket 0)
+- **Device time, perf-flagged case** (c1, `above_half`, d = +4352): ≈ 873 ns median.
+  The 64-core launch floor is 728 ns and the disjoint copy is 790 ns (`verification_report.md`).
+
+### Generality gap
+
+`TARGET − SUPPORTED = ∅` on every axis (`dtype`: {bfloat8_b}, `layout`: {TILE}). `INVALID = []`
+and `xfail_expected = 0`. **No generality refinement exists to file.** The lead's contract (BB-22,
+feature_spec docstring) fixes TARGET to the single production dtype and layout. Other placements
+(grids, orientations, shard shapes) are not axes: the same per-shard scheme already accepts them
+(`validate()` refuses none of them), so there is nothing to unlock. Under the 2:1 cadence, an
+exhausted generality list leaves perf-only phases. The queue below is one perf refinement on the
+perf-flagged loose case. The verifier's measurement shows that after it the op sits on the
+launch floor, so no further device-side headroom exists to queue.
+
+### [ ] Refinement 1 — Speed up the perf-flagged production move (overlap from above, d = +4352)
+
+**Type**: perf
+
+**Goal**:
+- **Target**: `feature_spec.LOOSE_CASES[0]` (`attention: PERF FOCUS`). That is c1 (1, 1, 2048, 256)
+  bfloat8_b TILE, L1 BLOCK_SHARDED grid (0,0)–(7,7), shard (256, 32), ROW_MAJOR, setup
+  `hole="above_half"` → d = +4352 B per core (`ordered_copy`). Its goal is to be within 1.35× of the
+  case's hardware bound and faster than the incumbent; the gate is `exact`.
+- **Where the time goes**: the measured ~873 ns breaks down into a ~728 ns launch floor, ~62 ns of
+  copy, and ~85 ns spent in the overlap regime's hazard chain. The hazard chain is two chunks of
+  |d|, each a full NoC-read round trip drained by a full `async_read_barrier()` before the next is
+  issued.
+- **Primary lever — pipeline the hazard chain with transaction ids**: see
+  `ttnn/ttnn/operations/examples/master.md` → `trid_double_issue` (⭐⭐ T2) and the design's perf lamp
+  "Barrier-per-chunk in ordered_copy".
+  - Cut the overlapping range into sub-chunks `c = |d| / m`.
+  - Keep `m` reads outstanding, tagged with rotating trids (`dataflow_kernel_lib::set_read_trid` /
+    `async_read_barrier_with_trid`, `local_copy_helpers_dataflow.hpp`).
+  - In the copy order, sub-chunk `j`'s destination intersects only the source of sub-chunk `j − m`,
+    so retire exactly that trid before issuing `j`, never the whole queue.
+  - `m` (the in-flight depth) becomes a new block knob next to `MAX_CHUNK_BYTES`. Give it one host
+    source, make it a CT arg, and add it to the Python cache key.
+  - `c` must stay a multiple of `L1_ALIGNMENT` and the effective chunk is still derived in-kernel
+    from the RT addresses, because rule 7 requires one program for every d.
+- **Secondary lever, only if the primary leaves measurable copy time**: split the per-core range
+  over both DM RISCs (NCRISC/NoC0 + BRISC/NoC1). See `master.md` → `split_reader` (⭐⭐ T2), which
+  pays only if one RISC is issue-bound.
+  - For `disjoint_copy` the two halves are independent.
+  - For `ordered_copy` the two RISCs must take ranges that respect the hazard order.
+  - Measure before keeping it.
+- No SUPPORTED change.
+
+**Verifier notes**:
+- **Correctness is the binding constraint.** The contract MUSTs (no output byte written before the
+  source bytes it covers are read, for every d of either sign) are what the `test_g6_move_kernel_regimes.py`
+  pinned-address test checks: d < 0, small |d| and the chunk knob. The allocator never produces
+  those cases.
+- Extend that test with the new depth knob, at least `m ∈ {1, 2, 4}`, with d = +4352, −4352 and
+  +1088. Re-run its mutation-style sanity check (an inverted order must fail).
+- Measure with `tests/ttnn/unit_tests/operations/g6_move/perf/test_g6_move_perf_bench.py` through
+  `eval/eval_test_runner.sh` (it prints `device_kernel_ns`). The baseline medians are the table in
+  `verification_report.md`.
+- The practical floor for this case is about the disjoint time (~790 ns). The launch floor
+  (~728 ns) is not the op's to remove.
+- Do not add a CB or scratch buffer to get overlap: R2 (released source under the CB region) and
+  the zero-CB ledger forbid it.
+- Keep the BB-21 zones covering every new wait: each trid barrier sits in its own zone.
+
+**Done when**:
+- The measured device-ns on the flagged case (golden L0 / bench `up_half`, d = +4352) improves
+  beyond noise (> 3 %) and stays bit-exact.
+- The guard set does not regress (> 3 %): bench `up_full` (d = +8704, disjoint), `down_half`
+  (d = −4352), `up_tile` (d = +1088), and the d = 0 no-program path (golden L1, still zero
+  programs).
+- The golden suite is 9/9 and the unit suite (acceptance + kernel regimes + precision) is green.
+- If the secondary lever measures within noise, it is left out and recorded in the changelog.
