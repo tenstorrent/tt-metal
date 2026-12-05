@@ -417,3 +417,11 @@ fixed 03:35Z so run_cost.py can attribute items).
   512 vs decode-built: 8 vs 4 (p 0.39). The discordant positions are fp32 near-ties (top-1 / top-2 log-prob margin
   < 0.5, median 1.47 overall). GDN state and QSA caches of the two builds are equally far from fp32 at every layer
   (doc/PREFILL.md), so the long gap is recorded as rounding sensitivity at n=299, not a defect.
+- DEFECT (rule as written): long + long2 pooled 32768-65536, prefill-built, KL 0.0088 / top-1 95.43 % (n 1598) vs
+  the long rule 0.0140 / 95.91 % (pooled short device KL x 1.25 / top-1 - 2 pt); decode-built pooled 0.0088 /
+  96.56 %: ok. long2 (6c715846663; second 32K text, pydantic / rich, 1299 positions of the port's own greedy
+  response, B 1, frozen) alone is at the v1 emulation: prefill-built 0.0068 / 96.84 %, decode-built 0.0074 / 97.07 %,
+  v1 0.0073 / 97.07 % (v1 bound 0.0273 / 95.57 %: ok; long rule: ok). The pooled deficit (-0.48 pt) comes from
+  "long" (n 299, prefill-built 89.30 %); the pooled top-1 SE is ~0.5 pt at n 1598, so the miss is ~1 SE. The one
+  open signal: on "long" prefill-built vs decode-built is 89.3 vs 94.3 % on the same text (prefill path, not
+  decode). Gates: hdbatch_3 (ec7b8c213e7), tools/accuracy_gate.py rows "long2 bkt" / "long+long2 bkt".
