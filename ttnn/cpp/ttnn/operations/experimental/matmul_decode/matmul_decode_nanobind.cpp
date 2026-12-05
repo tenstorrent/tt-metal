@@ -14,7 +14,7 @@
 #include "ttnn/operations/experimental/matmul_decode/matmul_decode.hpp"
 #include "ttnn/operations/experimental/matmul_decode/device/matmul_decode_descriptor.hpp"
 #include "ttnn/types.hpp"
-#include <tt-metalium/mesh_coord.hpp>
+#include <tt-metalium/vocabulary/mesh_coord.hpp>
 #include <tt-metalium/experimental/prefetcher_pipe.hpp>
 
 namespace ttnn::operations::experimental::matmul_decode::detail {

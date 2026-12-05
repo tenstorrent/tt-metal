@@ -6,7 +6,7 @@
 
 #include <cstdint>
 
-#include <tt-metalium/core_coord.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
 
 namespace ttnn::operations::experimental::matmul_decode {
 

@@ -15,13 +15,13 @@
 #include "ttnn/types.hpp"
 #include "ttnn/distributed/types.hpp"
 #include <tt-metalium/experimental/sockets/mesh_socket.hpp>
-#include <tt-metalium/program_descriptors.hpp>
-#include <tt-metalium/workload_descriptor.hpp>
+#include <tt-metalium/workload/legacy/program_descriptors.hpp>
+#include <tt-metalium/workload/legacy/workload_descriptor.hpp>
 
 #include "fused_experts_device_operation_types.hpp"
 
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/tile.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/data_formats/tile.hpp>
 
 namespace ttnn::operations::experimental::deepseek::moe::fused_experts {
 

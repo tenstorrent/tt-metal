@@ -8,7 +8,7 @@
 #include <array>
 #include <set>
 
-#include <tt-metalium/constants.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt-metalium/experimental/fabric/fabric.hpp>
 
 #include "d2d_routes.hpp"
