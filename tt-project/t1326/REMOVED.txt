@@ -1,0 +1,3 @@
+# t1326: removals in /home/smarton/fasth3/data on blx04, 2026-12-05 (times PST). One line per removal:
+# path | G | why regenerable | task status
+/home/smarton/fasth3/data/t940/dit_cache/minimax-h3/comfy_pruned_v1nm_40222982264_resident_adaln | 38.6 | 05:30 PST. Reflink copy of converted Mystic Full (v1nm) weights; source /home/sulphur/tt_dit_cache/minimax-h3-v1/minimax-h3/comfy_pruned_v1nm_40222982264_resident_adaln exists and holds the same extents (530 files same, 2 inline-equal: extents-t940-v1nm.tsv). Restore: cp -a --reflink=always <source> <path>. No symlink pointed in, no process had it open. Earlier hold (t1198 decision 2: stays while task 1181 is open) ended: 1181 is done | task 940 done

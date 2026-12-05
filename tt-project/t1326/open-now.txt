@@ -1,0 +1,6 @@
+    530 /home/smarton/fasth3/data/t1124/venv-ref
+      5 /home/smarton/fasth3/data/t1306/cpu
+      4 /home/smarton/fasth3/data/t1324/tree-f08d45a1ebf1.new
+      4 /home/smarton/fasth3/data/t1257/jit-main
+      3 /home/smarton/fasth3/data/t1321/tmp
+      1 /home/smarton/fasth3/data/t1106/ref
