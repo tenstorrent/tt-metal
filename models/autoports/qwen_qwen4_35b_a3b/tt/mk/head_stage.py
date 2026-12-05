@@ -207,14 +207,15 @@ class _Sample(Stage):
         self.hd, self.name = hd, "hd_sample"
 
     def tensors(self):
-        return [self.hd.state.t, self.hd.abuf, self.hd.tslot]
+        return [t for t in (self.hd.state.t, self.hd.abuf, self.hd.tslot) if t is not None]
 
     def calls(self, b):
         hd = self.hd
         rank = {c: i for i, c in enumerate(hd.mcores)}
         rxy = [v for c in hd.stream.cores for v in b.noc_xy(c)]
         st = hd.state.t
-        args = [hd.abuf.buffer_address(), st.buffer_address(), hd.tslot.buffer_address()]
+        ab = int(hd.abuf_addr) if hd.abuf is None else hd.abuf.buffer_address()
+        args = [ab, st.buffer_address(), hd.tslot.buffer_address()]
 
         def rt(chip, core):
             return [rank[core]] + args + rxy
@@ -327,8 +328,21 @@ def add_head(b, stream, mixer: GrWeights, lm_head: torch.Tensor, producer, cores
                      in_target=b.sem_add("hd_c", hd.producer, hd.c_incs)))  # fmt: skip
     brows = b.batch if b.batch <= 16 else 32
     vbytes = 2048 if brows >= 32 else 64 * brows
-    hd.abuf = b.l1_sharded(hd.mcores, [1, 64 * vbytes // 4], "u32")
-    hd.ar = FabricAllReduceStage("hd_ar", ArOut(list(hd.merge), hd.abuf, "hd_res"))
+    # QMK_HEAD_ABUF_XLAND=1 (off until validated on device; then the default at TR >= 32, the B 32 stack's L1 arena): the all-reduce result
+    # lands in the readers' x landing tensor's address range on the merge cores (lockstep L1: that range is reserved
+    # on every core and only the reader rectangles use it) instead of its own 128 KB tensor. The host can't read it
+    # then (read_candidates returns None).
+    ev = os.environ.get("QMK_HEAD_ABUF_XLAND", "")
+    hd.abuf_xland = ev == "1" if ev in ("0", "1") else False  # -> tr >= 32 once validated on device
+    if hd.abuf_xland:
+        rect = {tuple(c) for c in b.rect_cores}
+        assert not any(tuple(c) in rect for c in hd.mcores), "abuf in x_land's range: merge cores on a reader rect"
+        hd.abuf = None
+        hd.abuf_addr = _XLandAddr(b, 64 * vbytes)
+    else:
+        hd.abuf = b.l1_sharded(hd.mcores, [1, 64 * vbytes // 4], "u32")
+        hd.abuf_addr = hd.abuf
+    hd.ar = FabricAllReduceStage("hd_ar", ArOut(list(hd.merge), hd.abuf_addr, "hd_res"))
     hd.xchg = b.add(FarMatvec("hd_xchg", placement_weights(), xc, hd.ar, wdtype="bf8", fidelity="hifi4"))
     b.add(hd.ar)
     hd.tslot = b.l1_sharded(list(stream.cores), [1, 32 * 4], "u32")
@@ -351,8 +365,25 @@ def read_logits(hd, B: int, chip: int) -> torch.Tensor:
     return out
 
 
+class _XLandAddr:
+    """int(): the readers' x landing tensor's address (allocated at build), checked to hold `need` bytes per core"""
+
+    def __init__(self, b, need: int):
+        self.b, self.need = b, need
+
+    def __int__(self):
+        t = self.b.state["x"]["land"]
+        shard = t.memory_config().shard_spec.shape
+        have = shard[0] * shard[1] * 2  # bf16
+        assert have >= self.need, f"x_land shard {have} B < the all-reduce result {self.need} B"
+        return t.buffer_address()
+
+
 def read_candidates(hd, B: int, chip: int = 0):
-    """decode the exchanged candidates on `chip`: keys [B, 4, 32] (int64), global ids [B, 4, 32]"""
+    """decode the exchanged candidates on `chip`: keys [B, 4, 32] (int64), global ids [B, 4, 32]; None when the
+    result lands in x_land's range (hd.abuf_xland: not readable from the host)"""
+    if hd.abuf is None:
+        return None
     w = ttnn.to_torch(ttnn.get_device_tensors(hd.abuf)[chip]).to(torch.int64) & 0xFFFFFFFF
     raw = w[0].to(torch.int32).contiguous()
     shard = raw.view(torch.int16).to(torch.int64) & 0xFFFF  # bf16 bits in the packed layout
