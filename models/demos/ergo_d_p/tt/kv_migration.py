@@ -48,30 +48,33 @@ def allocate_window_rings(mesh_device, kv: GptOssKVCache, window: int, sp_axis: 
     assert window % (sp * NUM_CONTIGUOUS_TOKENS_IN_DRAM_BANK) == 0, f"window {window} must split into 32-row chunks"
     shard_dims = [None, None]
     shard_dims[sp_axis] = 0
-
-    def device_tensor(host: torch.Tensor, dtype, layout, memory_config, mapper) -> ttnn.Tensor:
-        return ttnn.from_torch(
-            host, dtype=dtype, layout=layout, device=mesh_device, memory_config=memory_config, mesh_mapper=mapper
-        )
-
-    replicate = ttnn.ReplicateTensorToMesh(mesh_device)
     by_row = ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=tuple(mesh_device.shape), dims=shard_dims)
-    ring_shape = (kv.num_users, 1, n_local * window // sp, head_dim)
     k, v = (
-        device_tensor(
-            torch.zeros(ring_shape), ttnn.bfloat8_b, ttnn.TILE_LAYOUT, kv.k_sliding.memory_config(), replicate
+        ttnn.from_torch(
+            torch.zeros(kv.num_users, 1, n_local * window // sp, head_dim),
+            dtype=ttnn.bfloat8_b,
+            layout=ttnn.TILE_LAYOUT,
+            device=mesh_device,
+            memory_config=kv.k_sliding.memory_config(),
+            mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
         )
         for _ in range(2)
     )
-    index = device_tensor(
+    index = ttnn.from_torch(
         torch.zeros(sp, n_local * window, dtype=torch.int32),
-        ttnn.uint32,
-        ttnn.ROW_MAJOR_LAYOUT,
-        ttnn.DRAM_MEMORY_CONFIG,
-        by_row,
+        dtype=ttnn.uint32,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=mesh_device,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        mesh_mapper=by_row,
     )
-    mask = device_tensor(
-        torch.zeros(sp, 1, window, head_dim), ttnn.bfloat16, ttnn.TILE_LAYOUT, ttnn.DRAM_MEMORY_CONFIG, by_row
+    mask = ttnn.from_torch(
+        torch.zeros(sp, 1, window, head_dim),
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        device=mesh_device,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        mesh_mapper=by_row,
     )
     return WindowRings(k=k, v=v, index=index, mask=mask, window=window)
 
@@ -161,11 +164,6 @@ def _config(*, num_layers, max_seq_len, num_users, chunk_bytes, tensor_type):
     return cfg
 
 
-def _blocks(tensor: ttnn.Tensor) -> int:
-    """32-row ND shards per batch entry of a cache-layout tensor."""
-    return tensor.shape[2] // NUM_CONTIGUOUS_TOKENS_IN_DRAM_BANK
-
-
 def build_window_kv_chunk_table(
     mesh_device, kv: GptOssKVCache, rings: WindowRings, *, chunk_size: int, sp_axis: int = 0
 ):
@@ -211,7 +209,7 @@ def build_window_kv_chunk_table(
 
     for config_id, (_, h, is_ring, tensor) in enumerate(specs):
         base = tensor.buffer_address()
-        blocks = _blocks(tensor)
+        blocks = tensor.shape[2] // tokens
         for slot in range(kv.num_users):
             if is_ring:
                 # Ring chunk t: SP row t // ring_blocks.

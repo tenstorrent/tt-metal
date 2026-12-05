@@ -98,9 +98,8 @@ class ErgoPrefillRuntime(TtPrefillRuntime):
         if kv.bounded_sliding:
             # A resume's window must stay in the slabs.
             end = self.slab_end.get(slot_id)
-            window = self.hf_config.sliding_window
             assert actual_start == 0 or (
-                end is not None and end - kv.sliding_capacity + window - 1 <= actual_start <= end
+                end is not None and end - kv.sliding_capacity + self.hf_config.sliding_window - 1 <= actual_start <= end
             ), f"slot {slot_id} resumes at {actual_start} but its slabs end at {end} ({kv.sliding_capacity} tokens)"
             self.slab_end[slot_id] = actual_start + chunk_size
         write_chunk_metadata(
