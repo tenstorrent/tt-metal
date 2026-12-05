@@ -1,4 +1,4 @@
-STATUS: current item: post-gpqa198 device window (served prefill fixed cost: GDN hand-off done, restore_l1 next; 400K ctx validation; B=32 GR race fix, QSA top-k (e)/(f), prefill fused GDN + expert streaming, NOFF traced, long2) | started at: 2026-12-05T12:40Z | next item: swe100 at B=16 (start <=19:00Z), then rerun of the 8 gpqa198 answers cut at 65536 at the card cap; decode buckets | decode DRAM util @ b1 ctx32768: 0.30 (t77, random keys)
+STATUS: current item: pre-swe100 device window (prefix caching validated + default 49d925e03f0, served ceiling 172032, B=32 tie gate green, QSA VGEARLY/bucket timing, prefill fused GDN crossover + QSA long-context gate, rpb4 cause) | started at: 2026-12-05T12:40Z | next item: swe100 at B=16 with prefix caching (lock by 19:00Z), then B=32 retime/served checks, gpqa198 cut-answer rerun, abs chunk cuts | decode DRAM util @ b1 ctx32768: 0.30 (t77, random keys)
 
 # Qwen4-35B-A3B on QB2 (1x4 Blackhole, TP=4)
 
