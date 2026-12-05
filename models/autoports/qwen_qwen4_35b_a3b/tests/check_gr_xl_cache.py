@@ -26,9 +26,17 @@ def main():
     ap.add_argument("--cache", default=None)
     args = ap.parse_args()
     from models.autoports.qwen_qwen4_35b_a3b.reference.weights import Checkpoint
+    from models.autoports.qwen_qwen4_35b_a3b.tt.mk.builder import MkBuilder
     from models.autoports.qwen_qwen4_35b_a3b.tt.mk.layer import GdnLayerWeights, QsaLayerWeights
+    from models.autoports.qwen_qwen4_35b_a3b.tt.mk.matvec import XFeed
     from models.autoports.qwen_qwen4_35b_a3b.tt.mk.mesh import close_mesh, open_mesh
 
+    def tiny_builder(
+        mesh, rpb, batch=1, chunk_bytes=16384
+    ):  # the decode stack's tiny tiles (x_local at RB 1 needs TR 1)
+        return MkBuilder(mesh, batch=batch, rpb=rpb, chunk_bytes=chunk_bytes, tiny=True), XFeed
+
+    W._builder = tiny_builder
     out_dir = args.cache or W.default_dir("v1")
     gm = json.load(open(os.path.join(out_dir, "manifest.json")))
     rpb, prec = gm.get("rpb", 3), W._precision(gm.get("precision", "v1"))
