@@ -3,10 +3,13 @@
 
 """g6_arange program descriptor — R-TILE / R-RM (op_design.md → Blocking Model).
 
-One data-movement kernel (BRISC / NoC1) over the used cores; no reader, no compute kernel.
-The `elem` axis is grouped into column units of UNIT_ELEMS elements, dealt to cores as
-contiguous unit ranges by split_work_to_cores(row_wise=True). Each core walks its range in
-blocks of `block_units` units through `staging_depth_eff` slots of `cb_value_staging`.
+One data-movement kernel source, run on BOTH data-movement RISCs of every used core (BRISC /
+NoC1 and NCRISC / NoC0); no compute kernel. The `elem` axis is grouped into column units of
+UNIT_ELEMS elements, dealt to cores as contiguous unit ranges by split_work_to_cores(row_wise=True);
+each core's range is cut into two contiguous halves, BRISC the first ceil(n/2) units, NCRISC the
+rest (Perf 1: the kernel is RISC-V-bound, so two RISCs halve it — perf_experiments/split_dm_riscs).
+Each RISC walks its half in blocks of `block_units` units through its own `staging_depth_eff`
+slots of `cb_value_staging`.
 """
 
 from pathlib import Path
@@ -23,9 +26,10 @@ FACE_ELEMS = 16 * 16  # one 16x16 face
 FACE_BYTES = FACE_ELEMS * ELEM_BYTES  # face-1 row 0 offset inside a tile page
 
 # ---- Blocking-model knobs (single source of truth) ----
-MAX_BLOCK_UNITS = 256  # L1 clamp on block_units (staging <= STAGING_DEPTH * 256 * 128 B)
+MAX_BLOCK_UNITS = 16  # block_units clamp; small blocks let writes drain while the next block is made (Perf 1)
 STAGING_DEPTH = 2  # staging slots; effective depth = min(STAGING_DEPTH, max_blocks_per_core)
 MIN_UNITS_PER_CORE = 1  # grid-synchronization lamp: cores_used = ceil(tensor_units / this)
+NUM_DM_RISCS = 2  # BRISC + NCRISC share each core's unit range (contiguous halves)
 
 # ---- CT flags (regime selection) ----
 STORE_TILE = 0
@@ -72,18 +76,20 @@ def create_program_descriptor(output_tensor, start, step, n, device) -> ttnn.Pro
         tensor_units,
         output_tensor.dtype,
         output_tensor.layout,
-        (MAX_BLOCK_UNITS, STAGING_DEPTH, MIN_UNITS_PER_CORE),
+        (MAX_BLOCK_UNITS, STAGING_DEPTH, MIN_UNITS_PER_CORE, NUM_DM_RISCS),
     )
     cached = _DESCRIPTOR_CACHE.get(key)
     if cached is None:
         cached = _build(output_tensor, tensor_units, grid)
         _DESCRIPTOR_CACHE[key] = cached
-    kernel, cb = cached
+    kernels, cb = cached
 
     start_lo, start_hi = _split_word64(start)
     step_lo, step_hi = _split_word64(step)
-    kernel.common_runtime_args = [output_tensor.buffer_address(), start_lo, start_hi, step_lo, step_hi, n]
-    return ttnn.ProgramDescriptor(kernels=[kernel], semaphores=[], cbs=[cb])
+    common = [output_tensor.buffer_address(), start_lo, start_hi, step_lo, step_hi, n]
+    for kernel in kernels:
+        kernel.common_runtime_args = common
+    return ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=[cb])
 
 
 def _build(output_tensor, tensor_units, grid):
@@ -102,13 +108,30 @@ def _build(output_tensor, tensor_units, grid):
         units_per_core_g2,
     ) = ttnn.split_work_to_cores(_work_grid(grid, tensor_units), tensor_units, row_wise=True)
 
-    max_units_per_core = max(units_per_core_g1, units_per_core_g2)
-    block_units = min(max_units_per_core, MAX_BLOCK_UNITS)
-    max_blocks_per_core = _ceil_div(max_units_per_core, block_units)
-    staging_depth_eff = min(STAGING_DEPTH, max_blocks_per_core)
+    # Per-core contiguous ranges, each cut into NUM_DM_RISCS contiguous halves.
+    per_risc = [ttnn.RuntimeArgs() for _ in range(NUM_DM_RISCS)]
+    first_unit = 0
+    max_units_per_risc = 0
+    for group, per_core in ((core_group_1, units_per_core_g1), (core_group_2, units_per_core_g2)):
+        if per_core == 0:
+            continue
+        for core in ttnn.corerange_to_cores(group, None, True):
+            f = first_unit
+            for r in range(NUM_DM_RISCS):
+                share = _ceil_div(per_core - (f - first_unit), NUM_DM_RISCS - r)
+                per_risc[r][core.x][core.y] = [f, share]
+                max_units_per_risc = max(max_units_per_risc, share)
+                f += share
+            assert f == first_unit + per_core
+            first_unit += per_core
+    assert first_unit == tensor_units
+
+    block_units = min(max_units_per_risc, MAX_BLOCK_UNITS)
+    max_blocks_per_risc = _ceil_div(max_units_per_risc, block_units)
+    staging_depth_eff = min(STAGING_DEPTH, max_blocks_per_risc)
 
     cb = ttnn.CBDescriptor(
-        total_size=staging_depth_eff * block_units * UNIT_STAGE_BYTES,
+        total_size=NUM_DM_RISCS * staging_depth_eff * block_units * UNIT_STAGE_BYTES,
         core_ranges=all_cores,
         format_descriptors=[
             ttnn.CBFormatDescriptor(
@@ -119,34 +142,30 @@ def _build(output_tensor, tensor_units, grid):
         ],
     )
 
-    rt = ttnn.RuntimeArgs()
-    first_unit = 0
-    for group, per_core in ((core_group_1, units_per_core_g1), (core_group_2, units_per_core_g2)):
-        if per_core == 0:
-            continue
-        for core in ttnn.corerange_to_cores(group, None, True):
-            rt[core.x][core.y] = [first_unit, per_core]
-            first_unit += per_core
-    assert first_unit == tensor_units
-
-    ct = [
-        CB_VALUE_STAGING,
-        UNIT_ELEMS,
-        block_units,
-        staging_depth_eff,
-        STORE_TILE if is_tile else STORE_ROW_MAJOR,
-        ENCODE_FLOAT32 if output_tensor.dtype == ttnn.float32 else ENCODE_UINT32,
-        FACE_BYTES,
-        ELEM_BYTES,
-    ]
-    ct.extend(ttnn.TensorAccessorArgs(output_tensor).get_compile_time_args())
-
-    kernel = ttnn.KernelDescriptor(
-        kernel_source=str(KERNEL_DIR / "g6_arange_writer.cpp"),
-        core_ranges=all_cores,
-        compile_time_args=ct,
-        runtime_args=rt,
-        common_runtime_args=[0] * 6,
-        config=ttnn.WriterConfigDescriptor(),
-    )
-    return kernel, cb
+    accessor_ct = ttnn.TensorAccessorArgs(output_tensor).get_compile_time_args()
+    configs = [ttnn.WriterConfigDescriptor(), ttnn.ReaderConfigDescriptor()]  # BRISC/NoC1, NCRISC/NoC0
+    kernels = []
+    for r in range(NUM_DM_RISCS):
+        ct = [
+            CB_VALUE_STAGING,
+            UNIT_ELEMS,
+            block_units,
+            staging_depth_eff,
+            STORE_TILE if is_tile else STORE_ROW_MAJOR,
+            ENCODE_FLOAT32 if output_tensor.dtype == ttnn.float32 else ENCODE_UINT32,
+            FACE_BYTES,
+            ELEM_BYTES,
+            r * staging_depth_eff,  # this RISC's first staging slot
+        ]
+        ct.extend(accessor_ct)
+        kernels.append(
+            ttnn.KernelDescriptor(
+                kernel_source=str(KERNEL_DIR / "g6_arange_writer.cpp"),
+                core_ranges=all_cores,
+                compile_time_args=ct,
+                runtime_args=per_risc[r],
+                common_runtime_args=[0] * 6,
+                config=configs[r],
+            )
+        )
+    return kernels, cb

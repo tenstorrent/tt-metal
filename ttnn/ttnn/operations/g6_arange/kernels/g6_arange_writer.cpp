@@ -121,7 +121,8 @@ void kernel_main() {
     constexpr uint32_t value_encoding = get_compile_time_arg_val(5);
     constexpr uint32_t face_bytes = get_compile_time_arg_val(6);
     constexpr uint32_t elem_bytes = get_compile_time_arg_val(7);
-    constexpr auto out_args = TensorAccessorArgs<8>();
+    constexpr uint32_t staging_slot_base = get_compile_time_arg_val(8);  // 0: BRISC, staging_depth: NCRISC
+    constexpr auto out_args = TensorAccessorArgs<9>();
     static_assert(elem_bytes == sizeof(uint32_t), "staging words are 32-bit");
 
     constexpr uint32_t faces_per_tile = 4;  // 32x32 tile = four 16x16 faces
@@ -141,7 +142,7 @@ void kernel_main() {
     const uint32_t page_bytes = store_mapping == STORE_TILE ? face_bytes * faces_per_tile : num_elems * elem_bytes;
     const auto out = TensorAccessor(out_args, out_addr, page_bytes);
 
-    const uint32_t staging_base = get_write_ptr(cb_value_staging);
+    const uint32_t staging_base = get_write_ptr(cb_value_staging) + staging_slot_base * slot_bytes;
     const uint32_t num_blocks = (units_this_core + block_units - 1) / block_units;
 
     // int64 running value (wrapping uint64 arithmetic == two's-complement int64).
