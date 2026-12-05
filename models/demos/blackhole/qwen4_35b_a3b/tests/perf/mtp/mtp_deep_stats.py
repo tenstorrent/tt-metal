@@ -24,6 +24,7 @@ TREES = {  # name -> (widths per level, chain length c after level 1 from the ra
     "chain3": [1] * 3,
     "chain4": [1] * 4,
     "chain5": [1] * 5,
+    "chain6": [1] * 6,
     "chain7": [1] * 7,
     "[2]": [2],
     "[3]": [3],
@@ -87,29 +88,32 @@ def ratio_ci(num, den):
     return dict(v=f(torch.arange(num.shape[0])).item(), ci=boot(f, num.shape[0]), n=int(den.sum()))
 
 
-def chain_stats(rk, fed):
+def chain_stats(rk, fed, m=None):
+    """m [U,P] 0/1 weight of the origin positions (None = all): e.g. the answer region of GSM8K."""
     hit = (rk == 1).float()
+    m = torch.ones_like(hit[..., 0]) if m is None else m.float()
     out = {}
     for d in range(1, D + 1):
         joint = hit[..., :d].prod(-1)
         prev = hit[..., : d - 1].prod(-1) if d > 1 else torch.ones_like(joint)
-        cond = fed[..., :d].float().prod(-1)  # decode-loop state: all d fed tokens are the main model's own picks
+        cond = fed[..., :d].float().prod(-1) * m  # decode-loop state: all d fed tokens are the main model's own picks
         out[d] = dict(
-            a_tf=ratio_ci(joint.sum(1), prev.sum(1)),
-            joint_tf=ratio_ci(joint.sum(1), torch.ones_like(joint).sum(1)),
+            a_tf=ratio_ci((joint * m).sum(1), (prev * m).sum(1)),
+            joint_tf=ratio_ci((joint * m).sum(1), m.sum(1)),
             a_loop=ratio_ci((cond * joint).sum(1), (cond * prev).sum(1)),
             joint_loop=ratio_ci((cond * joint).sum(1), cond.sum(1)),
         )
     return out
 
 
-def e_pair(ps, conds, U):
+def e_pair(ps, conds, U, m=None):
     """E[tokens] = 1 + sum_d P(path of depth d in tree [| decode-loop condition d]); returns TF value + CI and loop value + CI (bootstrap over users)."""
-    num = [p.sum(1) for p in ps]
-    num_l = [(c * p).sum(1) for p, c in zip(ps, conds)]
+    m = torch.ones_like(ps[0]) if m is None else m.float()
+    num = [(p * m).sum(1) for p in ps]
+    num_l = [(c * p).sum(1) for p, c in zip(ps, conds)]  # conds already carry the position weight m
     den_l = [c.sum(1) for c in conds]
-    cnt = [p.shape[1] for p in ps]
-    tf = lambda idx: 1 + sum(n[idx].sum() / (c * len(idx)) for n, c in zip(num, cnt))
+    den = m.sum(1)
+    tf = lambda idx: 1 + sum(n[idx].sum() / den[idx].sum().clamp(min=1) for n in num)
     lp = lambda idx: 1 + sum(n[idx].sum() / d[idx].sum().clamp(min=1) for n, d in zip(num_l, den_l))
     al = torch.arange(U)
     return dict(
@@ -117,30 +121,32 @@ def e_pair(ps, conds, U):
     )
 
 
-def tree_stats(rk, fed):
+def tree_stats(rk, fed, m=None):
     out = {}
     U = rk.shape[0]
-    cond = lambda d: fed[..., :d].float().prod(-1)
+    m = torch.ones_like(rk[..., 0], dtype=torch.float) if m is None else m.float()
+    cond = lambda d: fed[..., :d].float().prod(-1) * m
     for name, w in TREES.items():
         ps = [
             (torch.stack([(rk[..., l] <= w[l]).float() for l in range(d)], -1).prod(-1)) for d in range(1, len(w) + 1)
         ]
-        out[name] = dict(N=nodes(w), depth=len(w), **e_pair(ps, [cond(d) for d in range(1, len(w) + 1)], U))
-    for name, (m, c) in SPINE.items():
-        ps = [(rk[..., 0] <= m).float()] + [(rk[..., : d + 1] == 1).float().prod(-1) for d in range(1, c + 1)]
-        out[name] = dict(N=m + c, depth=c + 1, **e_pair(ps, [cond(d) for d in range(1, c + 2)], U))
+        out[name] = dict(N=nodes(w), depth=len(w), **e_pair(ps, [cond(d) for d in range(1, len(w) + 1)], U, m))
+    for name, (m_, c) in SPINE.items():
+        ps = [(rk[..., 0] <= m_).float()] + [(rk[..., : d + 1] == 1).float().prod(-1) for d in range(1, c + 1)]
+        out[name] = dict(N=m_ + c, depth=c + 1, **e_pair(ps, [cond(d) for d in range(1, c + 2)], U, m))
     # per-level top-m coverage given the top-1 chain was right so far (m = 1..4), and given the path was covered by width-2 / 3 trees
     cov = {}
     for l in range(D):
-        base = (rk[..., :l] == 1).float().prod(-1) if l else torch.ones_like(rk[..., 0], dtype=torch.float)
-        cov[l + 1] = {m: ratio_ci(((rk[..., l] <= m).float() * base).sum(1), base.sum(1))["v"] for m in (1, 2, 3, 4, 5)}
+        base = ((rk[..., :l] == 1).float().prod(-1) if l else torch.ones_like(m)) * m
+        cov[l + 1] = {k: ratio_ci(((rk[..., l] <= k).float() * base).sum(1), base.sum(1))["v"] for k in (1, 2, 3, 4, 5)}
     out["coverage_given_top1_chain"] = cov
     covl = (
         {}
     )  # decode-loop state: also every fed token so far is the main model's own pick; the path so far was covered by a width-4 tree
     for l in range(D):
         base = (rk[..., :l] <= 4).float().prod(-1) * (fed[..., : l + 1].float().prod(-1)) if l else fed[..., 0].float()
-        covl[l + 1] = {m: ratio_ci(((rk[..., l] <= m).float() * base).sum(1), base.sum(1)) for m in (1, 2, 3, 4)}
+        base = base * m
+        covl[l + 1] = {k: ratio_ci(((rk[..., l] <= k).float() * base).sum(1), base.sum(1)) for k in (1, 2, 3, 4)}
     out["coverage_loop_given_path_in_top4"] = covl
     return out
 

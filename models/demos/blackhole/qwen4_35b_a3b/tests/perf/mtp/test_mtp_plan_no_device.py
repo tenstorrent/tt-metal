@@ -63,3 +63,33 @@ def test_tree_shapes_and_deep_model():
     assert dm.shape_info("", [4, 2, 1, 1])["N"] == 28 and dm.shape_info("", (2, 4))["P"] == 2
     # a deeper chain always costs more step time at the same B (serial GDN rows + one more draft pass)
     assert dm.step(4, [1] * 3)[0] > dm.step(4, [1] * 2)[0] > dm.step(4, [1])[0]
+
+
+def test_region_mask_is_a_position_weight():
+    import mtp_deep_stats as ds
+
+    ds.NBOOT = 5
+    g = torch.Generator().manual_seed(1)
+    rk = torch.randint(1, 7, (6, 12, 7), generator=g)
+    fed = torch.rand(6, 12, 7, generator=g) < 0.7
+    ones, half = torch.ones(6, 12), torch.zeros(6, 12)
+    half[:, 6:] = 1
+    c0, c1, c2 = ds.chain_stats(rk, fed), ds.chain_stats(rk, fed, ones), ds.chain_stats(rk[:, 6:], fed[:, 6:])
+    assert all(c0[d][k]["v"] == c1[d][k]["v"] for d in (1, 3, 7) for k in ("a_tf", "joint_loop"))
+    ch = ds.chain_stats(rk, fed, half)  # masking the first 6 positions = dropping them
+    assert all(abs(ch[d][k]["v"] - c2[d][k]["v"]) < 1e-6 for d in (1, 2, 5) for k in ("a_tf", "joint_tf", "a_loop"))
+    t = ds.tree_stats(rk, fed, half)["chain2"]
+    t2 = ds.tree_stats(rk[:, 6:], fed[:, 6:])["chain2"]
+    assert abs(t["E"] - t2["E"]) < 1e-6 and abs(t["E_loop"] - t2["E_loop"]) < 1e-6
+
+
+def test_stop_index_maps_a_stop_string_to_its_token():
+    import mtp_gsm8k_stats as gs
+
+    class Chars:  # one token per character
+        def decode(self, ids, skip_special_tokens=False):
+            return "".join(map(chr, ids))
+
+    toks = torch.tensor([ord(c) for c in "QA:" + "so 5.\nQuestion: next"])
+    assert gs.stop_index(toks, 3, Chars()) == 3 + len("so 5.\n")
+    assert gs.stop_index(toks[:12], 3, Chars()) == 12  # no stop string: the whole length

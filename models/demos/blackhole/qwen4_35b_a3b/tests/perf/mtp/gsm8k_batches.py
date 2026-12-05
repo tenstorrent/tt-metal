@@ -1,0 +1,68 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
+# SPDX-License-Identifier: Apache-2.0
+"""GSM8K (openai/gsm8k main, test split, public) token batches for the device chain dumps (b6-mtp-plan).
+
+Text = lm-eval 0-shot format ``Question: {question}\\nAnswer: {reference solution}``, no BOS (as the b5 docs batches), teacher forced.
+Examples: question <= 90 tokens and the annotation-stripped text >= S+1 tokens, first 96 in dataset order, 3 batches x 32 users.
+Variants: ``gsm8k`` = the reference solution as is (with the ``<<a*b=c>>`` calculator annotations), ``gsm8kclean`` = annotations removed.
+Writes ``b6/gsm8k/tokens_<variant><i>.pt`` ([32, S+1] int64) and ``meta_<variant><i>.pt`` (prompt length per user).
+
+    env -u TT_VISIBLE_DEVICES python gsm8k_batches.py --steps 192
+"""
+
+import argparse
+import glob
+import re
+from pathlib import Path
+
+import pyarrow as pa
+import torch
+from tokenizers import Tokenizer
+
+OUT = Path("/home/ttuser/ssinghal/qwen4_program/b6/gsm8k")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--steps", type=int, default=192)
+    ap.add_argument("--batches", type=int, default=3)
+    a = ap.parse_args()
+    arrow = glob.glob(str(Path.home() / ".cache/huggingface/datasets/openai___gsm8k/main/0.0.0/*/gsm8k-test.arrow"))[0]
+    with open(arrow, "rb") as f:
+        table = pa.ipc.open_stream(f).read_all()
+    tk = Tokenizer.from_file(
+        glob.glob(
+            str(
+                Path.home()
+                / ".cache/huggingface/hub/models--Qwen--Qwen4-35B-A3B/snapshots/*/tokenizer-compat/tokenizer.json"
+            )
+        )[0]
+    )
+    OUT.mkdir(parents=True, exist_ok=True)
+    rows = []
+    for q, ans in zip(table.column("question").to_pylist(), table.column("answer").to_pylist()):
+        prompt = f"Question: {q}\nAnswer:"
+        clean = re.sub(r"<<[^>]*>>", "", ans)
+        n_prompt = len(tk.encode(prompt).ids)
+        ids_c = tk.encode(prompt + " " + clean).ids
+        if n_prompt <= 90 and len(ids_c) >= a.steps + 1:
+            rows.append((prompt, ans, clean, n_prompt))
+    rows = rows[: 32 * a.batches]
+    assert len(rows) == 32 * a.batches, len(rows)
+    for variant, col in (("gsm8k", 1), ("gsm8kclean", 2)):
+        for b in range(a.batches):
+            toks, plen = [], []
+            for r in rows[32 * b : 32 * (b + 1)]:
+                ids = tk.encode(r[0] + " " + r[col]).ids[: a.steps + 1]
+                assert len(ids) == a.steps + 1
+                toks.append(ids)
+                plen.append(r[3])
+            torch.save(torch.tensor(toks), OUT / f"tokens_{variant}{b}.pt")
+            torch.save(torch.tensor(plen), OUT / f"meta_{variant}{b}.pt")
+    print(
+        f"{len(rows)} examples, S+1 = {a.steps + 1}; prompt tokens median {sorted(r[3] for r in rows)[len(rows) // 2]}"
+    )
+
+
+if __name__ == "__main__":
+    main()
