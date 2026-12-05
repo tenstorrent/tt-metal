@@ -47,6 +47,13 @@ class _SpecStage:
         ctx = self.ctx = stage.ctx
         self.stage = stage
         n = N_TOK
+        if stage.last and (not REUSE_D2H or getattr(stage, "_d2h_socket", None) is None):
+            # the last stage's one D2H socket (shared with TracedDecoder, see traced_decode.REUSE_D2H: a fresh socket
+            # per decoder exhausts the hugepage aux region its pinned host FIFO comes out of). Made before any of
+            # this decoder's L1 buffers: it outlives them, and below them it clashes with a later prefill's CBs.
+            stage._d2h_socket = ttnn.D2HSocket(
+                ctx.device, ttnn.MeshCoreCoord(ttnn.MeshCoordinate(0, 0), D2H_CORE), D2H_FIFO_BYTES
+            )
         has_mla = any(not layer.is_kda for layer in stage.layers)
         self.info = VerifyInfo(ctx, max_seq, n, kpool, attention_masks=has_mla)
         self.caches = [layer.spec_cache(st, max_seq, n) for layer, st in zip(stage.layers, states)]
@@ -59,12 +66,6 @@ class _SpecStage:
         self.mtp = mtp
         if stage.last:
             self.out_plan = d2h_page_plan(n * stage.vocab, 4)
-            # the last stage's one D2H socket (shared with TracedDecoder, see traced_decode.REUSE_D2H): a fresh
-            # socket per decoder exhausts the hugepage aux region its pinned host FIFO comes out of
-            if not REUSE_D2H or getattr(stage, "_d2h_socket", None) is None:
-                stage._d2h_socket = ttnn.D2HSocket(
-                    ctx.device, ttnn.MeshCoreCoord(ttnn.MeshCoordinate(0, 0), D2H_CORE), D2H_FIFO_BYTES
-                )
             self.d2h = stage._d2h_socket
             self.d2h.set_page_size(self.out_plan[1] * 4)
             self.h_keep = ctx.upload(torch.zeros(1, 1, 32, stage.hidden), ttnn.bfloat16)  # rows 0, 1: h[p], h[p+1]

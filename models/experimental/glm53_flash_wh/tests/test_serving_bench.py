@@ -19,6 +19,7 @@ Every result is one ``BENCH`` log line (grep-able), e.g.::
 
 from __future__ import annotations
 
+import gc
 import os
 import statistics
 import time
@@ -112,6 +113,7 @@ def test_serving_bench(stages):
                 f"tok_s_total_e2e={sum(n_tok) / e2e:.2f}"
             )
             del session, dec
+            gc.collect()  # the spec decoder's L1 buffers sit in reference cycles; left alive they clash with prefill CBs
             continue
         dec = model.traced_decoder(session, max_seq=isl + OSL + 1)
         steps = []
