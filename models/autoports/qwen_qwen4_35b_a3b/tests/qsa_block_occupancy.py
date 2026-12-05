@@ -77,6 +77,8 @@ def main():
     ap.add_argument("--n", type=int, default=32768)
     ap.add_argument("--layers", type=int, default=39)
     ap.add_argument("--chunk", type=int, default=8192)
+    ap.add_argument("--save-caches", default="", help="also save every QSA layer's fp32 reference caches here: "
+                    "{L: {k, v: [2, n, 256] bf16 (post norm + RoPE), ckeys: [n / 4, 128] fp32}}")  # fmt: skip
     a = ap.parse_args()
     ids, _ = texts.long_chat(a.n, 1)
     ids = torch.tensor(ids[: a.n])
@@ -96,6 +98,7 @@ def main():
         return y
 
     M.qsa = qsa_rec
+    caches = {}
     t0 = time.time()
     for L in range(a.layers + 1):
         tl = time.time()
@@ -107,6 +110,10 @@ def main():
             e = min(N, s + a.chunk)
             outs.append(M.run_layer(cfg, L, W, stream[s:e], ids[s:e], s, st, table))
         stream = torch.cat(outs)
+        if qsa_layer and a.save_caches:
+            q_ = st["qsa"]
+            caches[L] = dict(k=q_["k"].bfloat16(), v=q_["v"].bfloat16(), ckeys=q_["ckeys"].float().clone())
+            torch.save(caches, a.save_caches)
         del outs, W, st
         msg = f"layer {L} {cfg.layer_types[L]} {time.time() - tl:.0f}s (total {time.time() - t0:.0f}s)"
         if qsa_layer:
