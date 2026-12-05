@@ -227,7 +227,7 @@ class GdnChunkFp32:
                            (CB_FINAL, kvl, 1), (CB_EYE, 1, 1), (CB_S3, kvl, 1)):  # fmt: skip
             add_cb(rcv_set, idx, n, nb)
         SEM_READY, SEM_INIT, SEM_VALID = 0, 1, 2
-        sems = [ttnn.SemaphoreDescriptor(id=i, core_type=ttnn.CoreType.Worker, core_ranges=union_set, initial_value=0)
+        sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=union_set, initial_value=0)  # core_type: WORKER (default)
                 for i in range(SEM_VALID + nbuf)]  # fmt: skip
         TAG = 0x47444E00 | 1
         acc = lambda t: list(ttnn.TensorAccessorArgs(t).get_compile_time_args())  # noqa: E731
