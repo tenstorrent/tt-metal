@@ -29,7 +29,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 from enum import Enum
-from typing import Dict, List, Literal, Optional, Tuple, Union
+from typing import Dict, List, Literal, Mapping, Optional, Tuple, Union
 
 import click
 import yaml
@@ -1456,6 +1456,30 @@ def rankfile_binds_ranks(rankfile_path: Optional[Path]) -> bool:
 # cores: each rank is bound to its own cores, and a run where that cannot happen is an error. none: ranks run unbound.
 RankCpuBinding = Literal["cores", "none"]
 RUN_UNBOUND_HINT = "or pass --rank-cpu-binding none to run the ranks unbound"
+# mpirun options that replace the rankfile's placement or binding, or turn the binding off (--oversubscribe).
+BINDING_OVERRIDE_OPTIONS = ("bind-to", "oversubscribe", "rankfile", "map-by", "cpu-set", "cpu-list")
+MCA_OPTIONS = ("--mca", "-mca", "--prtemca", "-prtemca", "--omca", "-omca")
+# MCA parameters with the same effect, in Open MPI 4 (hwloc_base_*, rmaps_base_*) and PRRTE (hwloc_default_*, ...).
+BINDING_MCA_PARAM = re.compile(r"(binding_policy|mapping_policy|oversubscribe|cpu_set)$")
+MCA_ENV_PREFIXES = ("OMPI_MCA_", "PRTE_MCA_")
+
+
+def binding_override(mpi_args: List[str], environ: Mapping[str, str]) -> Optional[str]:
+    """The first MPI setting in ``mpi_args`` or ``environ`` that would undo a rankfile's binding, or None."""
+    for i, arg in enumerate(mpi_args):
+        option = arg.lstrip("-").split("=", 1)[0]
+        if arg.startswith("-") and (option in BINDING_OVERRIDE_OPTIONS or arg == "-rf"):
+            return f"{arg.split('=', 1)[0]} in --mpi-args"
+        nxt = mpi_args[i + 1] if i + 1 < len(mpi_args) else ""
+        if arg in MCA_OPTIONS and BINDING_MCA_PARAM.search(nxt):
+            return f"{arg} {nxt} in --mpi-args"
+        name = nxt.split("=", 1)[0]
+        if arg in ("-x", "--x") and name.startswith(MCA_ENV_PREFIXES) and BINDING_MCA_PARAM.search(name):
+            return f"-x {name} in --mpi-args"
+    for name in environ:
+        if name.startswith(MCA_ENV_PREFIXES) and BINDING_MCA_PARAM.search(name):
+            return f"{name} in the environment"
+    return None
 
 
 def resolve_rank_cpu_binding(
@@ -1479,15 +1503,9 @@ def resolve_rank_cpu_binding(
         if rank_cpu_exclude:
             raise click.UsageError("--rank-cpu-exclude has no effect with --rank-cpu-binding none")
         return binding
-    if mpi_args_specify_bind_to(mpi_args):
-        raise click.UsageError(
-            "--bind-to in --mpi-args replaces the binding to each rank's cores; pass --rank-cpu-binding none to keep it"
-        )
-    if mpi_args and "--oversubscribe" in mpi_args:
-        raise click.UsageError(
-            f"--oversubscribe stops Open MPI from binding each rank to its cores; drop it from --mpi-args, "
-            f"{RUN_UNBOUND_HINT}"
-        )
+    override = binding_override(mpi_args or [], os.environ)
+    if override:
+        raise click.UsageError(f"{override} would override each rank's own cores; drop it, {RUN_UNBOUND_HINT}")
     if os.environ.get(NUMA_AFFINITY_ENV, "").startswith("1"):
         raise click.UsageError(
             f"{NUMA_AFFINITY_ENV}=1 binds device worker threads across every host CPU, ignoring each rank's cores; "
