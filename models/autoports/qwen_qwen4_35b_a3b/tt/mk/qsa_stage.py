@@ -72,7 +72,7 @@ MAXTR = 256
 N_CONST = 19 + 32
 C_WQK, C_WIX, C_WKC, C_MASK4, C_W01, C_ZERO, C_MASKV = 0, 8, 12, 16, 17, 18, 19
 FP32, BF16, U32 = ttnn.float32, ttnn.bfloat16, ttnn.uint32
-KC_PAGES = int(os.environ.get("QSA_KC_PAGES", "32"))  # CB_KC ring (tiles); it aliases OST (96 KB): <= 48 free
+KC_PAGES = int(os.environ.get("QSA_KC_PAGES", "32"))  # CB_KC request (tiles); it aliases OST (96 KB): <= 48 free
 SCR_BYTES = 32768
 N_SEM = 7
 # top-k round-1 histogram reducers (qsa_common.hpp QSA_RED_MODE): 0 off, 1 two dependent pulls, 2 one pull per reducer
@@ -145,6 +145,59 @@ for _g in CB_GROUPS:
     _big = max(page * pages for _, _, page, pages in _g)
     for _n, _, _page, _pages in _g:
         assert CB_OFF.get(_n, 0) + _page * _pages <= _big, (_n, _g)
+# a group member's fifo is the whole region from its base (ttnn: every index of a CB descriptor gets total_size), so
+# its ring wraps at region / page, not at its request: the kernel's KC ring arithmetic (kc_wr / kc_rd, never
+# straddling the end) must use that capacity (KC_PAGES 32 in a 96 KB region wraps at 48: straddling batches wrote
+# past the region and scored garbage keys, B >= 16 at 32K)
+CB_SZ = {_n: _page * _pages for _g in CB_GROUPS for _n, _, _page, _pages in _g if _n in CB_OFF}
+
+
+def kc_ring_pages(kc_pages):
+    """CB_KC's ring capacity (tiles) when its request is kc_pages: its group's region / 2048 (builder.py
+    _alias_size: the largest member, rounded to a multiple of every member's page)"""
+    g = next(_g for _g in CB_GROUPS if any(_m[0] == "KC" for _m in _g))
+    sz = [(page, kc_pages if n == "KC" else pages) for n, _, page, pages in g]
+    step = math.lcm(*[page for page, _ in sz])
+    region = -(-max(page * n for page, n in sz) // step) * step
+    cap = region // 2048
+    assert cap % 4 == 0 and cap >= kc_pages, (cap, kc_pages)
+    return cap
+
+
+# CB ring guard (check_rings, run wherever the CBs are created). A member's capacity is its region / page (or its own
+# bytes / page when shifted, CB_OFF); a CB the kernels push without rewinding must take pushes that sum to the
+# capacity over one cycle: a constant push must divide it, and a kernel ring with its own wrap arithmetic must assume
+# the real capacity. PUSH: the kernels' push sizes (pages); REWOUND: CBs rewound to their base before each use cycle
+# (cb_rewind / tc_rewind), any push size. KC (4-page multiples, never straddling KC_PAGES) and KVRM (16-page chunks,
+# a ring of 16 KVR pages) are checked against their kernel ring sizes.
+PUSH = {"CMD": 1, "G": 8, "KC16": 4, "L": 1, "LINV": 1, "M4": 1, "MASK": 1, "MB": 1, "MX": 1, "O": 8, "OUT": 8,
+        "Q32": 8, "QA": 8, "QI": 4, "QIS": 4, "QK16": 8, "ROPE": 4, "SC": 1, "TMP2": 1, "V16": 8, "W01": 1, "WIX": 4,
+        "WKC": 4, "WQK": 8, "XCM": 4, "XG": 8, "XIX": 4, "XQK": 8, "XV": 8, "KC": 4, "KVRM": 16}  # fmt: skip
+REWOUND = {"E", "EW", "KV", "P", "S", "SR", "TMP", "WS", "MST", "LST", "OST"}
+NOT_A_RING = {"SCR", "ZERO"}  # addressed directly, never pushed
+
+
+def check_rings(region_of, kc_pages):
+    """region_of(group index) -> the region bytes the CB descriptor really gets; raises if a ring's capacity does not
+    match the kernels' pushes (the class of the KC_PAGES 32-in-48 overflow)"""
+    for gi, g in enumerate(CB_GROUPS):
+        region = region_of(gi)
+        for n, _, page, pages in g:
+            if n in NOT_A_RING or n in REWOUND:
+                continue
+            assert n in PUSH, f"CB {n}: no push size in qsa_stage.PUSH (add it, or REWOUND)"
+            if n in CB_OFF:
+                assert CB_OFF[n] + CB_SZ[n] <= region, (n, CB_OFF[n], CB_SZ[n], region)
+                cap = CB_SZ[n] // page
+            else:
+                cap = region // page
+            assert cap % PUSH[n] == 0, f"CB {n}: capacity {cap} pages (region {region} B), push {PUSH[n]}"
+            if n == "KC":
+                assert cap == kc_ring_pages(kc_pages), f"CB KC: capacity {cap} vs kernel KC_PAGES"
+            if n == "KVRM":
+                assert cap == 16 * KVR, f"CB KVRM: capacity {cap} vs the kernel ring 16 KVR = {16 * KVR}"
+
+
 UNPACK_TO_DEST = {"XQK", "XG", "XV", "XIX", "XCM", "ROPE", "WQK", "WIX", "WKC", "M4", "TMP", "TMP2", "SR", "MASK", "S",
                   "MX", "E", "MST", "MB", "LINV", "G"}  # fmt: skip
 CB = {}
@@ -272,12 +325,13 @@ class QsaStage:
     # ------------------------------------------------------------------------------------------------ program
     def program(self, t: dict, loops: int = 1):
         cbs = []
-        for g in CB_GROUPS:
-            size = max(page * pages for _, _, page, pages in g)
+        sizes = [max(page * pages for _, _, page, pages in g) for g in CB_GROUPS]
+        check_rings(lambda gi: sizes[gi], KC_PAGES)
+        for g, size in zip(CB_GROUPS, sizes):
             cbs.append(ttnn.CBDescriptor(total_size=size, core_ranges=self.crs, format_descriptors=[
                 ttnn.CBFormatDescriptor(buffer_index=CB[name], data_format=dt, page_size=page)
                 for name, dt, page, _ in g]))  # fmt: skip
-        defines = [(f"QSA_CB_{k}", str(v)) for k, v in CB.items()] + [("QSA_KC_PAGES", str(KC_PAGES))]
+        defines = [(f"QSA_CB_{k}", str(v)) for k, v in CB.items()] + [("QSA_KC_PAGES", str(kc_ring_pages(KC_PAGES)))]
         defines += (
             [
                 ("QSA_RED_MODE", str(RED_MODE)),
@@ -287,6 +341,7 @@ class QsaStage:
                 ("QSA_DIET2", str(DIET2)),
             ]
             + [(f"QSA_CBOFF_{k}", str(v)) for k, v in CB_OFF.items()]
+            + [(f"QSA_CBSZ_{k}", str(v)) for k, v in CB_SZ.items()]
             + [
                 ("QSA_W2", str(W2)),
                 ("QSA_KEEPQ", str(KEEPQ)),
@@ -538,6 +593,10 @@ def _make_qsa_mk():
                         kw["alias"] = (self.name, gi)
                     self.cb[name] = b.cb((self.name, name), self.cores, DT[dt], pages,
                                          fp32_dest=name in UNPACK_TO_DEST, **kw)  # fmt: skip
+            ag = b._alias_groups()
+            check_rings(lambda gi: (b._alias_size(ag[(self.name, gi)]) if len(CB_GROUPS[gi]) > 1 else
+                                    b._cb_page(b.cb_reqs[(self.name, CB_GROUPS[gi][0][0])]) *
+                                    b.cb_reqs[(self.name, CB_GROUPS[gi][0][0])]["pages"]), self.kc_pages)  # fmt: skip
             self.sem = {n: b.sem((self.name, n), self.cores) for n in SEM_NAMES}
             if isinstance(self.out, XL1):
                 self.out_target = b.sem_add(self.out.sem_key, self.out.core, b.batch)
@@ -555,13 +614,14 @@ def _make_qsa_mk():
             lines = ["// generated by tt/mk/qsa_stage.py QsaMk"]
             lines += [f"#define QSA_CB_{k} {v}" for k, v in self.cb.items()]
             lines += [f"#define QSA_SEM_{k} {v}" for k, v in self.sem.items()]
-            lines.append(f"#define QSA_KC_PAGES {self.kc_pages}")
+            lines.append(f"#define QSA_KC_PAGES {kc_ring_pages(self.kc_pages)}")
             lines.append(f"#define QSA_RED_MODE {RED_MODE}")
             lines.append(f"#define QSA_W4 {W4}")
             lines.append(f"#define QSA_KVR {KVR}")
             lines.append(f"#define QSA_SELORD {SELORD}")
             lines.append(f"#define QSA_DIET2 {DIET2}")
             lines += [f"#define QSA_CBOFF_{k} {v}" for k, v in CB_OFF.items()]
+            lines += [f"#define QSA_CBSZ_{k} {v}" for k, v in CB_SZ.items()]
             lines.append(f"#define QSA_W2 {W2}")
             lines.append(f"#define QSA_KEEPQ {KEEPQ}")
             lines.append("#define QSA_ONE_STEP 1")

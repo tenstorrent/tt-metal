@@ -49,16 +49,23 @@ constexpr uint32_t F_INV128 = 0x3C000000u;      // 1 / 128
 constexpr uint32_t F_QUARTER = 0x3E800000u;     // 0.25
 constexpr uint32_t F_INVSQRT128 = 0x3DB504F3u;  // 1 / sqrt(128)
 
-ALWI void tc_shift(uint32_t cb, uint32_t off) {  // (TRISC CB addresses are in 16-B units)
+// (qsa_dm.hpp cb_shift; TRISC CB addresses and sizes are in 16-B units)
+ALWI void tc_shift(uint32_t cb, uint32_t off, uint32_t bytes) {
     UNPACK(({
         LocalCBInterface& i = get_local_cb_interface(cb);
-        i.fifo_limit += off >> cb_addr_shift;
+        const uint32_t base = i.fifo_limit - i.fifo_size + (off >> cb_addr_shift);
         i.fifo_rd_ptr += off >> cb_addr_shift;
+        i.fifo_limit = base + (bytes >> cb_addr_shift);
+        i.fifo_size = bytes >> cb_addr_shift;
+        i.fifo_num_pages = i.fifo_size / i.fifo_page_size;
     }));
     PACK(({
         LocalCBInterface& i = get_local_cb_interface(cb);
-        i.fifo_limit += off >> cb_addr_shift;
+        const uint32_t base = i.fifo_limit - i.fifo_size + (off >> cb_addr_shift);
         i.fifo_wr_ptr += off >> cb_addr_shift;
+        i.fifo_limit = base + (bytes >> cb_addr_shift);
+        i.fifo_size = bytes >> cb_addr_shift;
+        i.fifo_num_pages = i.fifo_size / i.fifo_page_size;
     }));
 }
 ALWI void tc_rewind(uint32_t cb) {
@@ -545,6 +552,9 @@ ALWI void op_attend(uint32_t nch, bool masked, bool popq) {
 }
 
 ALWI void op_combine(uint32_t nst) {
+    tc_rewind(CB_MST);  // (the NCRISC rewinds them too, before its push: qsa_ncrisc)
+    tc_rewind(CB_LST);
+    tc_rewind(CB_OST);
     tc_rewind(CB_WS);
     tc_rewind(CB_EW);  // batches of 3 never straddle the ring end
     cb_wait_front(CB_MB, 1);
@@ -705,13 +715,13 @@ ALWI void qsa_trisc_loop() {
 // DIET2 >= 2: CBs at offsets inside their region (once per kernel, before any CB use; the builder entry calls it too)
 ALWI void qsa_tc_shift() {
     if constexpr (QSA_CBOFF_XQK != 0) {
-        tc_shift(CB_XQK, QSA_CBOFF_XQK);
+        tc_shift(CB_XQK, QSA_CBOFF_XQK, QSA_CBSZ_XQK);
     }
     if constexpr (QSA_CBOFF_XV != 0) {
-        tc_shift(CB_XV, QSA_CBOFF_XV);
+        tc_shift(CB_XV, QSA_CBOFF_XV, QSA_CBSZ_XV);
     }
     if constexpr (QSA_CBOFF_ROPE != 0) {
-        tc_shift(CB_ROPE, QSA_CBOFF_ROPE);
+        tc_shift(CB_ROPE, QSA_CBOFF_ROPE, QSA_CBSZ_ROPE);
     }
 }
 

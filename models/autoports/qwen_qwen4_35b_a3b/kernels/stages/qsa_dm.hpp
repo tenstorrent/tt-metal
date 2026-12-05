@@ -139,21 +139,25 @@ FORCE_INLINE Acc dram(uint32_t addr, uint32_t page) {
     return a;
 }
 
-FORCE_INLINE void cb_shift(uint32_t cb, uint32_t off) {
+// the CB at [region base + off, + bytes): pointers moved by off, the ring limited to its own bytes
+FORCE_INLINE void cb_shift(uint32_t cb, uint32_t off, uint32_t bytes) {
     LocalCBInterface& i = get_local_cb_interface(cb);
-    i.fifo_limit += off;
+    const uint32_t base = i.fifo_limit - i.fifo_size + off;
     i.fifo_rd_ptr += off;
     i.fifo_wr_ptr += off;
+    i.fifo_limit = base + bytes;
+    i.fifo_size = bytes;
+    i.fifo_num_pages = bytes / i.fifo_page_size;
 }
 FORCE_INLINE void qsa_cb_shift() {
     if constexpr (QSA_CBOFF_XQK != 0) {
-        cb_shift(CB_XQK, QSA_CBOFF_XQK);
+        cb_shift(CB_XQK, QSA_CBOFF_XQK, QSA_CBSZ_XQK);
     }
     if constexpr (QSA_CBOFF_XV != 0) {
-        cb_shift(CB_XV, QSA_CBOFF_XV);
+        cb_shift(CB_XV, QSA_CBOFF_XV, QSA_CBSZ_XV);
     }
     if constexpr (QSA_CBOFF_ROPE != 0) {
-        cb_shift(CB_ROPE, QSA_CBOFF_ROPE);
+        cb_shift(CB_ROPE, QSA_CBOFF_ROPE, QSA_CBSZ_ROPE);
     }
 }
 FORCE_INLINE uint32_t cb_base(uint32_t cb) {
@@ -1401,6 +1405,11 @@ FORCE_INLINE void qsa_ncrisc(const DmArgs& args) {
         const uint32_t nst = own ? (p.nparts(x.a.me) + 7) / 8 : 0;
         if (own) {
             // the stacks are pushed at full capacity (every loop starts at the CB base)
+            // rewound every step (as the TRISC in op_combine): MST / LST hold MAXSTACK pages of a larger region
+            // (SR / QIS: capacity 4), so the next step's push would otherwise start at page 3 and run past it
+            cb_rewind(CB_MST);
+            cb_rewind(CB_LST);
+            cb_rewind(CB_OST);
             ocb_reserve_back(CB_MST, MAXSTACK);
             ocb_reserve_back(CB_LST, MAXSTACK);
             ocb_reserve_back(CB_OST, 8 * MAXSTACK);

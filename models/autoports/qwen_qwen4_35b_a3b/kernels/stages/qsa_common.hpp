@@ -29,8 +29,9 @@ constexpr uint32_t KC_TILES = 4;            // compressed-key tiles per tile row
 #ifndef QSA_DIET2
 #define QSA_DIET2 0
 #endif
-// DIET2 >= 2: CBs placed at byte offsets inside their alias region (qsa_stage.py CB_OFF); every RISC moves its local
-// CB interface once at kernel start (qsa_cb_shift)
+// DIET2 >= 2: CBs placed at byte offsets inside their alias region (qsa_stage.py CB_OFF; QSA_CBSZ_*: their own bytes);
+// every RISC moves its local CB interface once at kernel start (qsa_cb_shift): [base + off, base + off + size), so
+// the ring wraps inside the CB's own bytes (a group member's fifo is otherwise the whole region from its base)
 #ifndef QSA_CBOFF_XQK
 #define QSA_CBOFF_XQK 0
 #endif
@@ -39,6 +40,15 @@ constexpr uint32_t KC_TILES = 4;            // compressed-key tiles per tile row
 #endif
 #ifndef QSA_CBOFF_ROPE
 #define QSA_CBOFF_ROPE 0
+#endif
+#ifndef QSA_CBSZ_XQK
+#define QSA_CBSZ_XQK 0
+#endif
+#ifndef QSA_CBSZ_XV
+#define QSA_CBSZ_XV 0
+#endif
+#ifndef QSA_CBSZ_ROPE
+#define QSA_CBSZ_ROPE 0
 #endif
 constexpr uint32_t CHMAX = QSA_DIET2 ? 3 : 4;  // chunks (32 tokens) per partial (max)
 constexpr uint32_t MINCH = 3;               // min chunks per partial (bounds partials per user)
