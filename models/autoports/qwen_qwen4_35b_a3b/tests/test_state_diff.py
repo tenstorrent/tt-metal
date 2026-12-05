@@ -16,8 +16,8 @@ import torch
 
 from models.autoports.qwen_qwen4_35b_a3b.tests.test_generator_e2e import GROOT, Alloc, Req, prefill, specs
 from models.autoports.qwen_qwen4_35b_a3b.tt import gen_core as GC
+from models.autoports.qwen_qwen4_35b_a3b.tt.device_state import chip_channels
 from models.autoports.qwen_qwen4_35b_a3b.tt.generator import QSA_LAYERS, Qwen4Generator
-from models.autoports.qwen_qwen4_35b_a3b.tt.mk import gdn_ref as GR
 from models.autoports.qwen_qwen4_35b_a3b.tt.mk import head_stage as HS
 from models.autoports.qwen_qwen4_35b_a3b.tt.mk import qsa_ref as R
 from models.autoports.qwen_qwen4_35b_a3b.tt.mk.mesh import close_mesh, open_mesh
@@ -94,7 +94,7 @@ def main():
                 out = []
                 for c in range(st.ndev):
                     conv, S = st.read_gdn(L, c)
-                    gconv = cache["gdn.conv_state"][GR.chip_channels(c), 1:4].float()
+                    gconv = cache["gdn.conv_state"][chip_channels(c), 1:4].float()
                     gS = cache["gdn.rec_state"][8 * c : 8 * c + 8].float()
                     out.append(f"chip{c} conv {rel(conv[0].float().reshape(gconv.shape), gconv):.4f} "
                                f"S {rel(S[0].float(), gS):.4f}")  # fmt: skip
