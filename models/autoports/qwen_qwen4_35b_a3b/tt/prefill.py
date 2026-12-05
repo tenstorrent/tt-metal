@@ -118,6 +118,9 @@ class Opts:
         self.gdn_fp32_state = True
         # gdn_fp32_state as one program (the op's fused structure with our kernels, GdnChunkFp32.run_fused); opt-in
         self.gdn_fused = False
+        # chunks end on absolute multiples of the chunk size (chunk_at(pos)): a resume at any position re-joins the cuts
+        # of a cold run from 0, so prefix-cache hits give the same chunking (opt-in until validated)
+        self.abs_cuts = False
         self.gdn_fused_min = (
             0  # with gdn_fused: fused only for calls of >= this many rows (short calls: phased is faster)
         )
@@ -1079,7 +1082,8 @@ class Prefill:
         p = 0
         lg = None
         while p < N:
-            S = min(chunk_at(carry.pos, chunk), N - p)
+            n = chunk_at(carry.pos, chunk)
+            S = min(n - carry.pos % n if self.o.abs_cuts else n, N - p)
             Sp = self.padded(S)
             cid = ids[p : p + S]
             t0 = time.time()
