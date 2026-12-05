@@ -470,6 +470,14 @@ class Qwen4Generator:
         groups = self._groups(mamba_state) if mamba_state is not None else []
         ckpt_pos = getattr(mamba_state, "checkpoint_positions", None) if mamba_state is not None else None
         out, admits = [], []
+        # a row starting at a group boundary (start % 4 == 0: a new request, a prefix-cache hit, or a continuation with
+        # no partial group) has no valid QSA tail rows: clear the slot's tail, so rows the prefill does not write
+        # ((start + S) % 4 of 4) do not keep the previous occupant's tokens (gen_slots16: history FAIL, served B=16
+        # solo_repeat / batched==solo). QWEN4_CLEAR_TAIL_ON_ADMIT=1, opt-in until validated.
+        if os.environ.get("QWEN4_CLEAR_TAIL_ON_ADMIT", "0") == "1":
+            clr = sorted({int(sl) for s0, sl in zip(starts, slots) if int(s0) % 4 == 0})
+            if clr:
+                self._clear_tails(clr)
         # the decode stack's L1 tensors are parked for the prefill (the prefill kernels' static CBs overlap them);
         # QWEN4_PARK_L1=0 (with QWEN4_PREFILL_XP=loop) keeps them, for plumbing tests only
         park = os.environ.get("QWEN4_PARK_L1", "1") == "1"
@@ -601,6 +609,19 @@ class Qwen4Generator:
             out.append(lg)
             self.timing["prefill_rows"] += 1
             self.timing["prefill_s"] += time.time() - t0
+
+    def _clear_tails(self, slots):
+        """zero the QSA tail rows of `slots` in every QSA layer (host read-modify-write, as the slot remap)"""
+        t0 = time.time()
+        idx = torch.as_tensor(slots)
+        for L in QSA_LAYERS:
+            new = []
+            for t in self.state.read_qsa(L, "tail"):
+                t = t.reshape(32, -1).clone()
+                t[idx] = 0
+                new.append(t)
+            self.state.qsa_stage.write(self.state.qsa[L], "tail", new)
+        self.timing["tail_clear_s"] = self.timing.get("tail_clear_s", 0.0) + time.time() - t0
 
     def _keep_ple(self, block, carry):
         if carry.ple_conv is not None:
