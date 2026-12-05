@@ -1,0 +1,741 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
+# SPDX-License-Identifier: Apache-2.0
+"""Qwen4 QSA PREFILL core for ONE chip of the TP2 x DP2 layout (B2-QSA, prefill build step 1, component C2), STOCK ttnn ops only.
+
+Chip = (pair p, kv head h): the user's 8 q heads (head_dim 256, partial RoPE 64, sigmoid gate), ONE kv head, the 4-head indexer. ``QsaPrefill`` shares
+the decode chain's state tensors (``QsaChipStock.kv / idx / ring``, the zero-centred gammas) and writes them DIRECTLY in the decode layout:
+  * ``kv``   [1,U,ctx,512] bf16 RM, row u*ctx + p = [V | K roped] of position p of user slot u           (``ttnn.experimental.slice_write``)
+  * ``idx``  [U,1,block_rows,128] bf16 TILE, row b of slot u = pooled -> zero-centred rms_norm -> RoPE(4b) index key of the COMPLETE block b
+  * ``ring`` [1,U,32,128] bf16 TILE, tile row s of slot u = the raw index key of the latest position < T with position % 4 == s
+(``update_padded_kv_cache`` on the flat views for the two TILE caches: 32-row aligned starts, so the unaligned head of a chunk is re-written from
+the cache itself.)  The chunk (positions ``p0 .. p0 + T - 1``) may start anywhere: the previous chunk's state IS this chunk's initial state (K/V rows,
+compressed blocks, the ring that carries the raw keys of the open block).
+
+Attention regimes (``qsa_selected_token_mask`` / the decode chain): query position p sees ``(p + 1) // 4`` complete blocks; while that is <= 512 (budget
+2048 / ratio 4), i.e. p + 1 <= 2051, every visible token is selected -> plain causal SDPA; no index query / score / top-k is needed (the index KEYS are
+still written). ``forward`` raises beyond ``DENSE_CTX`` = 2051 unless ``sparse`` is enabled (``forward_sparse``, see its docstring).
+"""
+from __future__ import annotations
+
+import time
+
+import torch
+
+import ttnn
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.hc_stock import DTYPES, dm
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.qsa_stock import DRAM, TILE, _rope
+
+DENSE_CTX = 2051  # last context length whose selection is "everything"
+MASK_NEG = -1.0e9
+BIG = float(2**30)  # exactly representable in bf16
+BLK_COLS = 4096  # block-mask width: valid block ids < 4096 (ctx <= 16384); the sentinel 0xFFFFFFFF & 4095 lands on the unused column 4095
+
+
+def _dram(x):
+    """``apply_partial_rope_prefill`` leaves its result in L1 up to S = 2048; the 256-row SDPA chunks need that L1 for their circular buffers."""
+    if x.memory_config().buffer_type == ttnn.BufferType.DRAM:
+        return x
+    y = ttnn.to_memory_config(x, DRAM)
+    ttnn.deallocate(x)
+    return y
+
+
+def plan_pieces(cache_rows: int, rows: int) -> list[tuple[int, int]]:
+    """(offset, size) pieces of a ``rows``-row slab (multiple of 32) for ``update_padded_kv_cache``, which requires the written chunk to divide the
+    cache rows: the fewest power-of-two (x 32 rows) pieces that divide ``cache_rows``, largest first."""
+    sizes = [TILE << k for k in range(12) if cache_rows % (TILE << k) == 0][::-1]
+    out, off = [], 0
+    while off < rows:
+        size = next(z for z in sizes if z <= rows - off)
+        out.append((off, size))
+        off += size
+    return out
+
+
+def update_rows(cache, slab, start: int):
+    """``update_padded_kv_cache`` of a TILE ``slab`` [1,1,R,D] (R % 32 == 0) at row ``start`` (32-aligned) of the flat cache [1,1,N,D]."""
+    r = slab.shape[2]
+    for off, size in plan_pieces(cache.shape[2], r):
+        piece = (
+            slab
+            if (off == 0 and size == r)
+            else ttnn.slice(slab, (0, 0, off, 0), (1, 1, off + size, slab.shape[3]), memory_config=DRAM)
+        )
+        ttnn.experimental.deepseek_prefill.update_padded_kv_cache(cache, piece, 0, 0, 1, start + off, 0)
+        if piece is not slab:
+            ttnn.deallocate(piece)
+
+
+def ring_sources(n: int, ratio: int = 4) -> list[tuple[str, int]]:
+    """Where ring slot s takes its raw key from after a chunk: rows of R = [open-block head | chunk rows] are positions 4 * (p0 // 4) + i (n = len(R));
+    slot s = the latest row i < n with i % 4 == s, or (n < 4, s >= n) the previous ring row s."""
+    out = []
+    for slot in range(ratio):
+        if n >= ratio:
+            out.append(("r", n - ratio + ((slot - n) % ratio)))
+        elif slot < n:
+            out.append(("r", slot))
+        else:
+            out.append(("old", slot))
+    return out
+
+
+def sparse_mask_inputs(p0: int, tp: int, lk: int, ratio: int = 4):
+    """Host side of the sparse additive mask for queries p0 .. p0 + tp - 1 over lk key tokens: ``cb`` [tp] = complete blocks visible to each query (block cb
+    holds its tail tokens and is always selected), ``cmb`` [tp, lk] = -BIG where the key is visible, -2 BIG where it is in the future. The device adds
+    BIG at every selected block (expanded to its tokens): selected & visible -> 0, anything else <= -BIG."""
+    pq = p0 + torch.arange(tp)
+    kj = torch.arange(lk).reshape(1, -1)
+    return (pq + 1) // ratio, torch.where(kj <= pq.reshape(-1, 1), -BIG, -2 * BIG)
+
+
+def _ceil(x: int, m: int) -> int:
+    return -(-x // m) * m
+
+
+class QsaPrefill:
+    def __init__(
+        self,
+        dev,
+        chain,
+        w,
+        cos_tab: torch.Tensor,
+        sin_tab: torch.Tensor,
+        *,
+        wdtype="bf8",
+        sdpa_fid="HiFi2",
+        sdpa_approx=True,
+        sdpa_chunk=256,
+        mask_chunks=(256, 128),
+        write="slice_write",
+        sparse=True,
+        idx_pc=None,
+        mm_fp32=True,
+        mm_cfg="auto",
+        expand="matmul",
+        glue="nlp",
+    ):
+        """``chain`` = the QsaChipStock whose pool this prefill fills; ``w`` = the chip's QsaWeights shard (same host weights the chain was built from);
+        cos_tab / sin_tab [positions, rope] bf16 (the chain's StepInputs tables)."""
+        self.dev, self.chain, self.s = dev, chain, chain.s
+        self.cos, self.sin = cos_tab, sin_tab
+        self.eps = chain.eps
+        s = self.s
+        self.write = write
+        d = w.dims
+        self.dims = d
+        self.glue = glue
+        qd_ = d.query_heads * d.head_dim
+        if (
+            glue == "nlp"
+        ):  # columns [q heads | k | v | gate | index_q | raw index key]: nlp_create_qkv_heads reads the first 2560 as a fused qkv
+            qg = w.qg.T.reshape(-1, d.query_heads, 2 * d.head_dim)
+            wm = torch.cat(
+                [
+                    qg[:, :, : d.head_dim].reshape(-1, qd_),
+                    w.k.T,
+                    w.v.T,
+                    qg[:, :, d.head_dim :].reshape(-1, qd_),
+                    w.index_qk.T,
+                ],
+                dim=1,
+            )
+        else:
+            wm = torch.cat([w.index_qk.T, w.qg.T, w.k.T, w.v.T], dim=1)  # [2048, 640 + 4096 + 256 + 256]
+        assert wm.shape[1] == s.proj_width
+        mk = lambda t: ttnn.from_torch(
+            t.reshape(1, 1, *t.shape).bfloat16(),
+            dtype=DTYPES[wdtype],
+            layout=ttnn.TILE_LAYOUT,
+            device=dev,
+            memory_config=DRAM,
+        )
+        self.w_proj, self.w_out = mk(wm.float()), mk(w.out.T.float())
+        fid = {"bf8": "HiFi2", "bf16": "HiFi4", "bf4": "LoFi"}.get(wdtype, "HiFi2")
+        self.ckc = ttnn.init_device_compute_kernel_config(
+            dev.arch(),
+            math_fidelity=getattr(ttnn.MathFidelity, fid),
+            math_approx_mode=False,
+            fp32_dest_acc_en=mm_fp32,
+            packer_l1_acc=False,
+        )
+        # projection / out-proj matmuls: "auto" = ttnn.linear default program config (any M); "prefill" = decode_matmul.prefill_matmul_program_config on <= 2048-row
+        # slices of the chunk (that 2D config does not fit L1 at M >= 4096 for N >= 3136)
+        self.mm_cfg, self.mm_rows, self._mm_pc = mm_cfg, 2048, {}
+        # block -> token expansion of the selection mask: "repeat" = repeat_interleave on the row-major mask, "matmul" = bf16 matmul by a constant 0/1 matrix
+        self.expand, self._expm = expand, {}
+        self.ckc_norm = chain.ckc
+        self.ckc_exp = ttnn.init_device_compute_kernel_config(
+            dev.arch(),
+            math_fidelity=ttnn.MathFidelity.HiFi4,
+            math_approx_mode=False,
+            fp32_dest_acc_en=True,
+            packer_l1_acc=False,
+        )
+        self.ckc_sdpa = ttnn.init_device_compute_kernel_config(
+            dev.arch(),
+            math_fidelity=getattr(ttnn.MathFidelity, sdpa_fid),
+            math_approx_mode=sdpa_approx,
+            fp32_dest_acc_en=False,
+            packer_l1_acc=False,
+        )
+        self.sdpa_chunk = sdpa_chunk
+        self.sparse = sparse  # True: contexts beyond DENSE_CTX run the top-512-block selection (indexer_score_dsa + topk + scatter mask)
+        self.idx_kw = (
+            {}
+            if idx_pc is None
+            else dict(
+                program_config=ttnn.IndexerScoreProgramConfig(
+                    q_chunk_size=idx_pc[0], k_chunk_size=idx_pc[1], head_group_size=idx_pc[2]
+                )
+            )
+        )
+        self.ckc_idx = chain.ckc_idx
+        self.op_times = None  # dict -> block_mask per-op us (bench only)
+        self.tap: tuple = ()  # names copied to host (self.dbg) before they are freed: "smask" (sparse additive mask)
+        self.dbg: dict = {}
+        self.mask_chunks = (
+            mask_chunks  # (q, k) chunk of the masked (chunk > 0) SDPA: the mask CBs do not fit L1 at 256 / 256
+        )
+        self.grid = dev.compute_with_storage_grid_size()
+        self.ring_flat = ttnn.experimental.view(chain.ring, (1, 1, s.users * TILE, s.idx_dim))
+        self._prep: dict = {}
+        self.t: dict = {}
+
+    # ------------------------------------------------------------------ host-built per-chunk constants
+    def _pad_rows(self, t: int) -> int:
+        """Rows of the padded chunk: the SDPA chunk multiple once T reaches it, else the next tile."""
+        return _ceil(t, self.sdpa_chunk) if t > self.sdpa_chunk else _ceil(t, TILE)
+
+    def prepare(self, p0: int, t: int, sparse_blocks: bool = False):
+        """Host tensors of one chunk (positions p0..p0+t-1), uploaded once and cached by (p0, t)."""
+        key = (p0, t)
+        if key in self._prep:
+            return self._prep[key]
+        s = self.s
+        tp = self._pad_rows(t)
+        if p0 + t > s.ctx - 1:
+            raise ValueError(f"chunk positions {p0}..{p0 + t - 1} exceed the pool (ctx {s.ctx}, row ctx-1 stays zero)")
+        pos = torch.arange(p0, p0 + tp).clamp(max=len(self.cos) - 1)
+        bf = dict(dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.dev, memory_config=DRAM)
+
+        def up(x):
+            return ttnn.from_torch(x.bfloat16(), **bf)
+
+        prep = dict(
+            tp=tp,
+            cos=up(self.cos[pos].reshape(1, 1, tp, -1)),
+            sin=up(self.sin[pos].reshape(1, 1, tp, -1)),
+        )
+        m = p0 % s.ratio
+        n = m + t  # raw index-key rows from the chunk's first open block start
+        nb = n // s.ratio  # complete blocks that this chunk finishes (incl. the one it continues)
+        b0 = p0 // s.ratio
+        nbp = _ceil(max(nb, 1), TILE)
+        starts = (b0 + torch.arange(nbp)) * s.ratio
+        starts = starts.clamp(max=len(self.cos) - 1)
+        prep.update(
+            m=m,
+            n=n,
+            nb=nb,
+            b0=b0,
+            nbp=nbp,
+            cosb=up(self.cos[starts].reshape(1, 1, nbp, -1)),
+            sinb=up(self.sin[starts].reshape(1, 1, nbp, -1)),
+        )
+        sparse_mode = self.sparse and p0 + t > DENSE_CTX
+        if (
+            p0 > 0 and not sparse_mode
+        ):  # rectangular mask over the history keys (causal: key j visible to query i iff j <= p0 + i)
+            lk = self.kv_rows(p0, t)
+            qi = torch.arange(tp).reshape(-1, 1) + p0
+            kj = torch.arange(lk).reshape(1, -1)
+            mask = torch.where(kj <= qi, 0.0, MASK_NEG)
+            prep.update(lk=lk, mask=up(mask.reshape(1, 1, tp, lk)))
+        if sparse_mode:
+            lk = self.kv_rows(p0, t)
+            cb, cmb = sparse_mask_inputs(p0, tp, lk, s.ratio)  # the padded query rows continue the sequence
+            if s.block_rows >= BLK_COLS:
+                raise ValueError(
+                    f"sparse regime: {s.block_rows} compressed rows do not fit the {BLK_COLS}-column block mask"
+                )
+            kvl = _ceil((p0 + t) // s.ratio, TILE)
+            if kvl < s.topk:
+                raise ValueError(f"sparse regime needs >= {s.topk} compressed rows, got {kvl}")
+            rm = dict(dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.dev, memory_config=DRAM)
+            # indexer_score_dsa wants a tile-aligned chunk_start: the index queries start at p0 rounded down to 32, the r0 leading rows are zero padding
+            r0 = p0 % TILE
+            sq = _ceil(r0 + tp, TILE)
+            pos_i = (p0 - r0 + torch.arange(sq)).clamp(max=len(self.cos) - 1)
+            prep.update(
+                r0=r0,
+                sq=sq,
+                cos_i=up(self.cos[pos_i].reshape(1, 1, sq, -1)),
+                sin_i=up(self.sin[pos_i].reshape(1, 1, sq, -1)),
+                lk=lk,
+                kvl=kvl,
+                cmb=up(cmb.reshape(1, 1, tp, lk)),
+                cbcol=ttnn.from_torch(
+                    cb.reshape(1, 1, tp, 1).to(torch.int64).to(torch.uint32),
+                    dtype=ttnn.uint32,
+                    layout=ttnn.ROW_MAJOR_LAYOUT,
+                    device=self.dev,
+                    memory_config=DRAM,
+                ),
+                zeros=ttnn.from_torch(torch.zeros(1, 1, tp, BLK_COLS).bfloat16(), **rm),
+                src=ttnn.from_torch(torch.full((1, 1, tp, s.topk + 1), BIG).bfloat16(), **rm),
+                gate_w=up(torch.full((1, 1, sq, s.idx_heads), s.idx_dim**-0.5)),
+            )
+        self._prep[key] = prep
+        return prep
+
+    def kv_rows(self, p0: int, t: int) -> int:
+        """History rows read back for the chunk's attention: through the last chunk row, rounded to the SDPA chunk (capped at the pool slot)."""
+        return min(_ceil(p0 + t, self.sdpa_chunk), self.s.ctx)
+
+    def free_prepared(self):
+        for p in self._prep.values():
+            for v in p.values():
+                if isinstance(v, ttnn.Tensor):
+                    ttnn.deallocate(v)
+        self._prep.clear()
+
+    def _mm(self, x, w, k, n):
+        """[1,1,M,K] TILE x weight [K,N] -> [1,1,M,N] bf16 TILE DRAM."""
+        if self.mm_cfg == "auto":
+            return ttnn.linear(x, w, dtype=ttnn.bfloat16, compute_kernel_config=self.ckc, memory_config=DRAM)
+        m = x.shape[2]
+        step = min(m, self.mm_rows)
+        outs = []
+        for r in range(0, m, step):
+            e = min(r + step, m)
+            xs = x if (r == 0 and e == m) else ttnn.slice(x, (0, 0, r, 0), (1, 1, e, k), memory_config=DRAM)
+            key = (e - r, k, n)
+            if key not in self._mm_pc:
+                self._mm_pc[key] = dm.prefill_matmul_program_config(self.dev, e - r, k, n)
+            outs.append(
+                ttnn.matmul(
+                    xs,
+                    w,
+                    program_config=self._mm_pc[key],
+                    dtype=ttnn.bfloat16,
+                    compute_kernel_config=self.ckc,
+                    memory_config=DRAM,
+                )
+            )
+            if xs is not x:
+                ttnn.deallocate(xs)
+        if len(outs) == 1:
+            return outs[0]
+        y = ttnn.concat(outs, dim=2, memory_config=DRAM)
+        for o in outs:
+            ttnn.deallocate(o)
+        return y
+
+    def _expander(self, lk):
+        """[cols, lk] bf16 TILE 0/1 matrix, E[c, 4c + j] = 1: (block mask) @ E repeats every block column 4 times."""
+        if lk not in self._expm:
+            cols = lk // self.s.ratio
+            e = torch.zeros(cols, lk)
+            idx = torch.arange(cols)
+            for j in range(self.s.ratio):
+                e[idx, self.s.ratio * idx + j] = 1.0
+            self._expm[lk] = ttnn.from_torch(
+                e.reshape(1, 1, cols, lk).bfloat16(),
+                dtype=ttnn.bfloat16,
+                layout=ttnn.TILE_LAYOUT,
+                device=self.dev,
+                memory_config=DRAM,
+            )
+        return self._expm[lk]
+
+    # ------------------------------------------------------------------ the chunk
+    def upload(self, x: torch.Tensor, p0: int):
+        """x [T, hidden] bf16 -> device [1,1,Tp,hidden] TILE (zero padded rows)."""
+        t = x.shape[0]
+        tp = self._pad_rows(t)
+        xp = torch.zeros(1, 1, tp, x.shape[1], dtype=torch.bfloat16)
+        xp[0, 0, :t] = x.bfloat16()
+        return ttnn.from_torch(xp, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.dev, memory_config=DRAM)
+
+    def _free(self, *names):
+        for n in names:
+            x = self.t.pop(n, None)
+            if x is not None:
+                ttnn.deallocate(x)
+
+    def forward(self, x_dev, user: int, p0: int, t: int, sparse_ok: bool = False):
+        """Prefill one chunk of ``t`` tokens (``x_dev`` = ``upload`` result) for pool slot ``user`` at positions p0..p0+t-1. Returns the layer output
+        ``[1,1,Tp,hidden]`` (rows >= t are padding). Writes kv / idx / ring of that slot only."""
+        if p0 + t > DENSE_CTX and not (self.sparse or sparse_ok):
+            raise NotImplementedError(
+                f"QsaPrefill dense regime only: context {p0 + t} > {DENSE_CTX} (top-512-block selection starts to drop tokens); "
+                "build QsaPrefill(sparse=True) for the indexer_score_dsa + topk + scatter-mask path (sparse_ok=True times the dense ops only)"
+            )
+        for name, fn in self.steps(x_dev, user, p0, t):
+            fn()
+        out = self.t.pop("out")
+        self._free(*list(self.t))
+        return out
+
+    def steps(self, x_dev, user: int, p0: int, t: int):
+        s, T = self.s, self.t
+        pr = self.prepare(p0, t)
+        sparse_mode = "kvl" in pr
+        tp, m, n, nb, b0, nbp = pr["tp"], pr["m"], pr["n"], pr["nb"], pr["b0"], pr["nbp"]
+        rm, tile = ttnn.ROW_MAJOR_LAYOUT, ttnn.TILE_LAYOUT
+        qh, hd, idm, ih = s.q_heads, s.head_dim, s.idx_dim, s.idx_heads
+        qd = qh * hd
+        o_ik, o_qg, o_k, o_v = ih * idm, (ih + 1) * idm, (ih + 1) * idm + 2 * qd, (ih + 1) * idm + 2 * qd + hd
+        ch = self.chain
+
+        def sl(x, a, b):
+            return ttnn.slice(x, (0, 0, 0, a), (1, 1, tp, b), memory_config=DRAM)
+
+        def proj():
+            T["y"] = self._mm(x_dev, self.w_proj, s.hidden, s.proj_width)
+
+        def qkv():
+            y = T["y"]
+            if self.glue == "nlp":
+                qkv_ = sl(y, 0, qd + 2 * hd)
+                T["q8"], T["k"], T["v"] = ttnn.experimental.nlp_create_qkv_heads(
+                    qkv_, num_heads=qh, num_kv_heads=1, transpose_k_heads=False, memory_config=DRAM
+                )
+                ttnn.deallocate(qkv_)
+                T["gate"] = sl(y, qd + 2 * hd, 2 * qd + 2 * hd)
+                T["rk"] = sl(y, 2 * qd + 2 * hd + ih * idm, 2 * qd + 2 * hd + (ih + 1) * idm)
+                if sparse_mode:
+                    T["iq"] = sl(y, 2 * qd + 2 * hd, 2 * qd + 2 * hd + ih * idm)
+                self._free("y")
+                return
+            qg = ttnn.to_layout(sl(y, o_qg, o_k), rm, memory_config=DRAM)
+            g = ttnn.reshape(qg, (1, tp, qh, 2 * hd))
+            q = ttnn.slice(g, (0, 0, 0, 0), (1, tp, qh, hd), memory_config=DRAM)
+            gt = ttnn.slice(g, (0, 0, 0, hd), (1, tp, qh, 2 * hd), memory_config=DRAM)
+            q = ttnn.permute(q, (0, 2, 1, 3), memory_config=DRAM)
+            T["q8"] = ttnn.to_layout(q, tile, memory_config=DRAM)
+            T["gate"] = ttnn.to_layout(ttnn.reshape(gt, (1, 1, tp, qd)), tile, memory_config=DRAM)
+            T["k"], T["v"], T["rk"] = sl(y, o_k, o_v), sl(y, o_v, o_v + hd), sl(y, o_ik, o_qg)
+            if sparse_mode:
+                T["iq"] = sl(y, 0, o_ik)
+            for x in (qg, q, gt):
+                ttnn.deallocate(x)
+            self._free("y")
+
+        def qk_norm_rope():
+            n_ = ttnn.rms_norm(
+                T["q8"], epsilon=self.eps, weight=ch.g_q, memory_config=DRAM, compute_kernel_config=self.ckc_norm
+            )
+            T["q8r"] = _dram(_rope(n_, pr["cos"], pr["sin"], qh, s.rope))
+            ttnn.deallocate(n_)
+            n_ = ttnn.rms_norm(
+                T["k"], epsilon=self.eps, weight=ch.g_k, memory_config=DRAM, compute_kernel_config=self.ckc_norm
+            )
+            T["kr"] = _dram(_rope(n_, pr["cos"], pr["sin"], 1, s.rope))
+            ttnn.deallocate(n_)
+            self._free("q8", "k")
+
+        def kv_write():
+            packed = ttnn.concat([T["v"], T["kr"]], dim=3, memory_config=DRAM)
+            r = ttnn.to_layout(packed, rm, memory_config=DRAM)
+            if tp != t:
+                r = ttnn.slice(r, (0, 0, 0, 0), (1, 1, t, 2 * hd), memory_config=DRAM)
+            ttnn.experimental.slice_write(r, ch.kv, [0, user, p0, 0], [1, user + 1, p0 + t, 2 * hd], [1, 1, 1, 1])
+            ttnn.deallocate(packed)
+            ttnn.deallocate(r)
+
+        def attention():
+            q = T["q8r"]
+            pc = None
+            if tp % self.sdpa_chunk == 0:
+                pc = ttnn.SDPAProgramConfig(
+                    compute_with_storage_grid_size=(self.grid.x, self.grid.y),
+                    q_chunk_size=self.sdpa_chunk,
+                    k_chunk_size=self.sdpa_chunk,
+                    exp_approx_mode=True,
+                )
+            if p0 == 0 and not sparse_mode:
+                T["att"] = ttnn.transformer.scaled_dot_product_attention(
+                    q,
+                    T["kr"],
+                    T["v"],
+                    is_causal=True,
+                    scale=hd**-0.5,
+                    program_config=pc,
+                    compute_kernel_config=self.ckc_sdpa,
+                )
+            else:
+                lk = pr["lk"]
+                kv = ttnn.slice(ch.kv, (0, user, 0, 0), (1, user + 1, lk, 2 * hd), memory_config=DRAM)
+                kv = ttnn.to_layout(kv, tile, memory_config=DRAM)
+                v = ttnn.slice(kv, (0, 0, 0, 0), (1, 1, lk, hd), memory_config=DRAM)
+                k = ttnn.slice(kv, (0, 0, 0, hd), (1, 1, lk, 2 * hd), memory_config=DRAM)
+                qc, kc = self.mask_chunks
+                pc2 = (
+                    ttnn.SDPAProgramConfig(
+                        compute_with_storage_grid_size=(self.grid.x, self.grid.y),
+                        q_chunk_size=qc,
+                        k_chunk_size=kc,
+                        exp_approx_mode=True,
+                    )
+                    if tp % qc == 0 and lk % kc == 0
+                    else None
+                )
+                T["att"] = ttnn.transformer.scaled_dot_product_attention(
+                    q,
+                    k,
+                    v,
+                    attn_mask=T["smask"] if sparse_mode else pr["mask"],
+                    is_causal=False,
+                    scale=hd**-0.5,
+                    program_config=pc2,
+                    compute_kernel_config=self.ckc_sdpa,
+                )
+                for x in (kv, k, v):
+                    ttnn.deallocate(x)
+            if "smask" in self.tap and "smask" in T:
+                self.dbg["smask"] = ttnn.to_torch(T["smask"])
+            self._free("q8r", "kr", "v", "smask")
+
+        def gate_mul():
+            if self.glue == "nlp":
+                flat = ttnn.experimental.nlp_concat_heads(T["att"], memory_config=DRAM)  # [1,Tp,2048]... [1,1,Tp,2048]
+                T["flat"] = ttnn.multiply(
+                    flat, T["gate"], input_tensor_b_activations=[ttnn.UnaryOpType.SIGMOID], memory_config=DRAM
+                )
+                ttnn.deallocate(flat)
+                self._free("att", "gate")
+                return
+            a = ttnn.permute(T["att"], (0, 2, 1, 3), memory_config=DRAM)  # [1,Tp,8,256]
+            a = ttnn.reshape(a, (1, 1, tp, qd))
+            g = ttnn.sigmoid(T["gate"], memory_config=DRAM)
+            T["flat"] = ttnn.multiply(ttnn.to_layout(a, tile, memory_config=DRAM), g, memory_config=DRAM)
+            for x in (a, g):
+                ttnn.deallocate(x)
+            self._free("att", "gate")
+
+        def out_proj():
+            T["out"] = self._mm(T["flat"], self.w_out, qd, s.hidden)
+            self._free("flat")
+
+        def index_q():
+            """Index queries of the chunk: 4 heads x 128, zero-centred rms_norm, RoPE at the token position (as the decode chain's index_q); ``r0`` zero rows
+            in front put row 0 on a 32-aligned position."""
+            r = ttnn.to_layout(T["iq"], rm, memory_config=DRAM)
+            if pr["sq"] != tp:
+                r = ttnn.pad(r, [(0, 0), (0, 0), (pr["r0"], pr["sq"] - tp - pr["r0"]), (0, 0)], 0.0, memory_config=DRAM)
+            r = ttnn.reshape(r, (1, pr["sq"], ih, idm))
+            r = ttnn.permute(r, (0, 2, 1, 3), memory_config=DRAM)
+            q4 = ttnn.to_layout(r, tile, memory_config=DRAM)
+            n_ = ttnn.rms_norm(
+                q4, epsilon=self.eps, weight=ch.g_iq, memory_config=DRAM, compute_kernel_config=self.ckc_norm
+            )
+            T["iqr"] = _rope(n_, pr["cos_i"], pr["sin_i"], ih, s.rope)
+            for x in (r, q4, n_):
+                ttnn.deallocate(x)
+            self._free("iq")
+
+        def score():
+            """Causal compressed-key scores of every query over the user's idx rows (index_state wrote the chunk's own blocks first)."""
+            T["sc"] = ttnn.experimental.indexer_score_dsa(
+                T["iqr"],
+                ch.idx,
+                pr["gate_w"],
+                chunk_start_idx=p0 - pr["r0"],
+                key_compression_ratio=s.ratio,
+                kv_len=pr["kvl"],
+                cache_batch_idx=user,
+                compute_kernel_config=self.ckc_idx,
+                **self.idx_kw,
+            )  # [1,1,Sq,block_rows] bf16 RM, future columns -inf, only [0, kvl) written
+            self._free("iqr")
+
+        def topk():
+            ids = ttnn.experimental.topk_large_indices(
+                T["sc"], k=s.topk, valid_length=pr["kvl"]
+            )  # u32 RM [1,1,Sq,512], -inf picks = 0xFFFFFFFF
+            self._free("sc")
+            if pr["sq"] != tp:
+                ids2 = ttnn.slice(ids, (0, 0, pr["r0"], 0), (1, 1, pr["r0"] + tp, s.topk), memory_config=DRAM)
+                ttnn.deallocate(ids)
+                ids = ids2
+            T["ids"] = ids
+
+        def block_mask():
+            """top-512 block ids (+ each query's open block, which holds its tail tokens) -> additive token mask [1,1,Tp,Lk]."""
+            tm = self.op_times  # name -> us (filled when not None: sync around every op, for the breakdown only)
+
+            def stamp(name):
+                if tm is not None:
+                    ttnn.synchronize_device(self.dev)
+                    now = time.perf_counter()
+                    tm[name] = tm.get(name, 0.0) + (now - stamp.t) * 1e6
+                    stamp.t = now
+
+            stamp.t = time.perf_counter()
+            ids = ttnn.bitwise_and(T["ids"], BLK_COLS - 1, memory_config=DRAM)  # sentinel -> the unused column 4095
+            self._free("ids")
+            stamp("and")
+            ids = ttnn.concat([ids, pr["cbcol"]], dim=3, memory_config=DRAM)
+            stamp("concat")
+            bm = ttnn.scatter(pr["zeros"], 3, ids, pr["src"], memory_config=DRAM)  # BIG at the selected blocks
+            ttnn.deallocate(ids)
+            stamp("scatter")
+            bm = ttnn.slice(bm, (0, 0, 0, 0), (1, 1, tp, pr["lk"] // s.ratio), memory_config=DRAM)
+            stamp("slice")
+            if self.expand == "matmul":  # block -> its 4 tokens: BIG * 1 is exact, one nonzero per output
+                bt = ttnn.to_layout(bm, tile, memory_config=DRAM)
+                ttnn.deallocate(bm)
+                stamp("tilize")
+                bm = ttnn.matmul(
+                    bt,
+                    self._expander(pr["lk"]),
+                    dtype=ttnn.bfloat16,
+                    compute_kernel_config=self.ckc_exp,
+                    memory_config=DRAM,
+                )
+                ttnn.deallocate(bt)
+                stamp("expand_mm")
+            else:
+                bm = ttnn.repeat_interleave(bm, s.ratio, 3, memory_config=DRAM)  # block -> its 4 tokens
+                stamp("repeat")
+                bm = ttnn.to_layout(bm, tile, memory_config=DRAM)
+                stamp("tilize")
+            T["smask"] = ttnn.add(bm, pr["cmb"], memory_config=DRAM, fast_and_approximate_mode=False)
+            ttnn.deallocate(bm)
+            stamp("add")
+
+        def index_state():
+            """Index blocks + ring from the raw keys (chunk rows) and the ring head (the open block's earlier keys of the previous chunk)."""
+            tmp = []
+
+            def keep(x):
+                tmp.append(x)
+                return x
+
+            def row_slice(x, a, b):
+                return keep(ttnn.slice(x, (0, 0, a, 0), (1, 1, b, idm), memory_config=DRAM))
+
+            def ring_of_user():
+                return keep(
+                    ttnn.to_layout(
+                        ttnn.slice(ch.ring, (0, user, 0, 0), (1, user + 1, TILE, idm), memory_config=DRAM),
+                        rm,
+                        memory_config=DRAM,
+                    )
+                )
+
+            rk = keep(ttnn.to_layout(T["rk"], rm, memory_config=DRAM))
+            rk = row_slice(rk, 0, t)
+            old_ring = None
+            if m:
+                old_ring = ring_of_user()
+                r = keep(ttnn.concat([row_slice(old_ring, 0, m), rk], dim=2, memory_config=DRAM))
+            else:
+                r = rk
+            if (
+                nb
+            ):  # complete blocks: mean of 4 raw keys (fp32 acc, like the decode ring sum) -> zero-centred rms_norm -> RoPE at the block start
+                grp = row_slice(r, 0, nb * s.ratio)
+                grp = keep(ttnn.reshape(grp, (1, nb, s.ratio, idm)))
+                grp = keep(ttnn.to_layout(grp, tile, memory_config=DRAM))
+                pooled = keep(
+                    ttnn.sum(
+                        grp,
+                        dim=2,
+                        keepdim=True,
+                        memory_config=DRAM,
+                        compute_kernel_config=ch.ckc,
+                        scalar=1.0 / s.ratio,
+                    )
+                )  # [1,nb,1,128]
+                nrm = keep(
+                    ttnn.rms_norm(
+                        pooled,
+                        epsilon=self.eps,
+                        weight=ch.g_ik,
+                        memory_config=DRAM,
+                        compute_kernel_config=self.ckc_norm,
+                    )
+                )
+                blk = keep(ttnn.to_layout(nrm, rm, memory_config=DRAM))
+                blk = keep(ttnn.reshape(blk, (1, 1, nb, idm)))
+                if nbp != nb:
+                    blk = keep(ttnn.pad(blk, [(0, 0), (0, 0), (0, nbp - nb), (0, 0)], 0.0, memory_config=DRAM))
+                blk = keep(ttnn.to_layout(blk, tile, memory_config=DRAM))
+                blk = keep(_rope(blk, pr["cosb"], pr["sinb"], 1, s.rope))  # [1,1,nbp,128]
+                self._write_blocks(blk, user, b0, nb)
+            # ring: slot sl = the latest position < p0 + t with position % 4 == sl (rows of r are positions 4 * (p0 // 4) + i)
+            rows = []
+            for kind, i in ring_sources(n, s.ratio):
+                if kind == "r":
+                    rows.append(row_slice(r, i, i + 1))
+                else:  # n < 4: this slot keeps the previous chunk's key
+                    old_ring = old_ring or ring_of_user()
+                    rows.append(row_slice(old_ring, i, i + 1))
+            tile4 = keep(ttnn.concat(rows, dim=2, memory_config=DRAM))
+            tile32 = keep(ttnn.pad(tile4, [(0, 0), (0, 0), (0, TILE - s.ratio), (0, 0)], 0.0, memory_config=DRAM))
+            tile32 = keep(ttnn.to_layout(tile32, tile, memory_config=DRAM))
+            update_rows(self.ring_flat, tile32, user * TILE)
+            for x in tmp:
+                ttnn.deallocate(x)
+            self._free("rk")
+
+        sparse_steps = (
+            [("index_q", index_q), ("score", score), ("topk", topk), ("block_mask", block_mask)] if sparse_mode else []
+        )
+        return [
+            ("proj", proj),
+            ("qkv", qkv),
+            ("qk_norm_rope", qk_norm_rope),
+            ("kv_write", kv_write),
+            ("index_state", index_state),
+            *sparse_steps,
+            ("attention", attention),
+            ("gate_mul", gate_mul),
+            ("out_proj", out_proj),
+        ]
+
+    def _write_blocks(self, blk, user, b0, nb):
+        """blk [1,1,nbp,128] TILE (rows >= nb are padding): write block rows b0..b0+nb-1 of slot ``user`` of ``idx``. ``update_padded_kv_cache`` needs a
+        32-row aligned start, so the slab is [rows ba..b0-1 re-read from idx | the new blocks | zero pad] from ba = b0 rounded down to 32.
+        """
+        s, ch = self.s, self.chain
+        rm = ttnn.ROW_MAJOR_LAYOUT
+        ba = (b0 // TILE) * TILE
+        lead = b0 - ba
+        tot = lead + nb
+        totp = _ceil(tot, TILE)
+        if lead == 0 and blk.shape[2] == totp:
+            slab, tmp = blk, []
+        else:
+            tmp = []
+            parts = []
+            if lead:
+                tile_rows = ttnn.slice(
+                    ch.idx, (user, 0, ba, 0), (user + 1, 1, ba + TILE, s.idx_dim), memory_config=DRAM
+                )
+                tile_rows = ttnn.to_layout(tile_rows, rm, memory_config=DRAM)
+                parts.append(ttnn.slice(tile_rows, (0, 0, 0, 0), (1, 1, lead, s.idx_dim), memory_config=DRAM))
+                tmp += [tile_rows, parts[0]]
+            new = ttnn.to_layout(
+                ttnn.slice(blk, (0, 0, 0, 0), (1, 1, nb, s.idx_dim), memory_config=DRAM), rm, memory_config=DRAM
+            )
+            tmp.append(new)
+            cat = ttnn.concat([*parts, new], dim=2, memory_config=DRAM) if parts else new
+            if cat is not new:
+                tmp.append(cat)
+            if totp != tot:
+                cat = ttnn.pad(cat, [(0, 0), (0, 0), (0, totp - tot), (0, 0)], 0.0, memory_config=DRAM)
+                tmp.append(cat)
+            slab = ttnn.to_layout(cat, ttnn.TILE_LAYOUT, memory_config=DRAM)
+            tmp.append(slab)
+        update_rows(ch.idx_flat, slab, user * s.block_rows + ba)
+        for x in tmp:
+            ttnn.deallocate(x)
+
+    def close(self):
+        self.free_prepared()
+        for x in (self.w_proj, self.w_out, self.ring_flat):
+            ttnn.deallocate(x)
