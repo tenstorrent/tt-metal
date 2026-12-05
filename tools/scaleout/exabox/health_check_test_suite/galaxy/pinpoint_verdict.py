@@ -80,7 +80,6 @@ PHASE_WHAT = dict(
     nw="cores write DRAM over NOC1",
     rw="DRAM to DRAM copy",
 )
-CCL_PARTS = {"h3"}  # chunk_sched.py: the only sustained part with CCL (ETH) traffic
 
 
 def read_lines(path):
@@ -540,16 +539,6 @@ def repeat_line(rp, s, ch=None):
     return f"not back in {rp.get('launches', 0)} launches ({rp.get('s', 0)} s){load}"
 
 
-def eth_note(t, any_hit):
-    if t.get("c4"):
-        return "eth excluded (the C4 matmul that failed uses no ETH link)"
-    if t.get("parts") and t["parts"] <= CCL_PARTS and not any_hit:
-        return "eth/ccl suspected (only the sustained h3 part with CCL failed; local splits clean)"
-    if t.get("parts") & CCL_PARTS:
-        return "eth not tested alone (the sustained h3 part has CCL)"
-    return "eth excluded (the failing sustained parts use no ETH link)" if t.get("parts") else ""
-
-
 def report(numeric_lines, c7_lines, res, why=""):
     """The NUMERIC-PINPOINT lines: findings for every chip with hits, one verdict per failing chip."""
     tg = targets(numeric_lines, c7_lines)
@@ -565,7 +554,6 @@ def report(numeric_lines, c7_lines, res, why=""):
             out.append(f"NUMERIC-PINPOINT {bdf} tray {tray} component={comp} hits {k} (split {split}; {detail}){extra}")
         if bdf not in tg:
             continue
-        note = eth_note(tg[bdf], bool(fs))
         if fs:
             comp, split, k, detail = fs[0]
             v = f"{label(comp, detail, ch)} ({split} {k})"
@@ -597,7 +585,7 @@ def report(numeric_lines, c7_lines, res, why=""):
                 f"not isolated (0/{n}: " + ", ".join(f"{s} {kn(ch[s])}" for s in ran) + "): the fault did not come "
                 f"back in {res.get('s', '?')} s; intermittent, rerun the pinpoint or the run"
             )
-        tail = "; ".join(x for x in (note, why if fs and why else "") if x)
+        tail = why if fs and why else ""
         out.append(f"NUMERIC-PINPOINT VERDICT {bdf} tray {tray}: {v}" + (f"; {tail}" if tail else ""))
         r = repeat_line(res.get("repeat"), ch.get("repeat"), ch)
         if r:

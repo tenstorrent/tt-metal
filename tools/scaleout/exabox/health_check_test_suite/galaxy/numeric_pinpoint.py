@@ -726,7 +726,7 @@ def main(argv=None):
                     try:
                         hv = a.heavy_op or os.environ.get("TRAY_HEAVY") or ub.HEAVY_DEFAULT
                         op, _, desc = ub.heavy_op(
-                            argparse.Namespace(heavy=hv, m=HM, k=HK, n=HN, topo="none"),
+                            argparse.Namespace(heavy=hv, m=HM, k=HK, n=HN),
                             ttnn,
                             torch,
                             st["mesh"],

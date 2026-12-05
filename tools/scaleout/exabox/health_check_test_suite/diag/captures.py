@@ -335,10 +335,6 @@ def _hx(x) -> str:
     return "not read" if x is None else f"{x:#04x}"
 
 
-def _f3(x, unit: str = "") -> str:
-    return "-" if x is None else f"{x:.3f}{unit}"
-
-
 def _hhmm(t: float) -> str:
     return time.strftime("%H:%M:%S", time.localtime(t))
 

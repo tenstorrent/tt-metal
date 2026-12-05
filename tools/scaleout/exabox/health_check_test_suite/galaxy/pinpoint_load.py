@@ -85,7 +85,6 @@ class Load:
                 m=32,
                 k=k,
                 n=32,
-                topo="none",
             )
             op, _, d = ub.heavy_op(
                 ns, ttnn, self.torch, mesh, None, None, cq1=self.cq1, fabric=False, cq_why=self.cq_why

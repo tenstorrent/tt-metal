@@ -80,6 +80,30 @@ class TestShellWrappersAgree(unittest.TestCase):
         self.assertEqual(len(arms), 1, arms)
         self.assertEqual(arms[0], ACCEPTED)
 
+    def test_docker_forwards_options_to_the_container(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            docker = Path(tmp) / "docker"
+            docker.write_text("#!/bin/sh\nexit 0\n")
+            docker.chmod(0o755)
+            env = {**os.environ, "PATH": f"{tmp}:{os.environ['PATH']}"}
+            run = subprocess.run(
+                [
+                    "bash",
+                    str(SUITE_DIR / "run_diag_docker.sh"),
+                    "daily",
+                    "--tt-smi-path",
+                    "/opt/tt-smi",
+                    "--dry-run",
+                    "-o",
+                    tmp,
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn("forwarded:  --tt-smi-path /opt/tt-smi --dry-run", run.stderr + run.stdout)
+
     def test_docker_sys_triage_tiers(self):
         # run_diag_docker.sh adds the journal mounts and the BMC credentials
         # only for these (and pre_reboot, the old name of pre_bmc_reboot).
