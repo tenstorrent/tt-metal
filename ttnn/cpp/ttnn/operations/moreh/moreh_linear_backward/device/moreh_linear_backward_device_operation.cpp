@@ -28,6 +28,15 @@ void MorehBiasAddBackwardOperation::validate_inputs(
             "bias_grad dtype {} must match the output_grad dtype {}",
             bias_grad_tensor.dtype(),
             tensor_args.output_grad.dtype());
+        // The kernel writes one tile per output_grad width tile, so a narrower bias_grad
+        // would be written past its end instead of being rejected.
+        if (!is_scalar(bias_grad_tensor)) {
+            TT_FATAL(
+                bias_grad_tensor.logical_shape()[-1] == tensor_args.output_grad.logical_shape()[-1],
+                "bias_grad last dimension {} must match the output_grad last dimension {}",
+                bias_grad_tensor.logical_shape()[-1],
+                tensor_args.output_grad.logical_shape()[-1]);
+        }
     }
 }
 
