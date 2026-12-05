@@ -1,0 +1,125 @@
+--- g6_ones.py	2026-12-05 16:42:38.173764217 +0100
++++ perf_experiments/host_fixed_trim/g6_ones.py	2026-12-05 17:07:53.416734267 +0100
+@@ -14,7 +14,14 @@
+
+ from ttnn.operations._op_contract import ExcludedCell, UnsupportedAxisValue
+
+-from .g6_ones_program_descriptor import get_program_descriptor
++from .g6_ones_program_descriptor import (
++    _CALL_CACHE,
++    RT_DST_ADDR,
++    dst_addr_slots,
++    get_program_descriptor,
++    get_program_descriptor_entry,
++    knob_key,
++)
+
+
+ # ---------------------------------------------------------------------------
+@@ -58,14 +65,19 @@
+ # ---------------------------------------------------------------------------
+
+
++# Resolved once: the device classes a call may pass, and the one memory config a call usually
++# passes. A per-call getattr over ttnn (and nanobind attribute reads on the memory config) was
++# most of validate()'s host time.
++_DEVICE_TYPES = tuple(
++    cls for cls in (getattr(ttnn, name, None) for name in ("MeshDevice", "Device", "IDevice")) if isinstance(cls, type)
++)
++_DRAM_MEMORY_CONFIG = ttnn.DRAM_MEMORY_CONFIG
++_SUPPORTED_DTYPES = tuple(SUPPORTED["dtype"])
++_SUPPORTED_LAYOUTS = tuple(SUPPORTED["layout"])
++
++
+ def _is_device(device):
+-    if device is None:
+-        return False
+-    for name in ("MeshDevice", "Device", "IDevice"):
+-        cls = getattr(ttnn, name, None)
+-        if isinstance(cls, type) and isinstance(device, cls):
+-            return True
+-    return False
++    return device is not None and isinstance(device, _DEVICE_TYPES)
+
+
+ def _validate_arguments(shape, dtype, layout, device, memory_config):
+@@ -74,13 +86,14 @@
+     if len(shape) not in (3, 4):
+         raise ValueError(f"g6_ones: shape must have rank 3 or 4, got rank {len(shape)}")
+     for d in shape:
+-        if isinstance(d, bool) or not isinstance(d, int) or d < 1:
++        # type(d) is int: the common case, no bool (bool is its own type), no further check.
++        if type(d) is not int and (isinstance(d, bool) or not isinstance(d, int)) or d < 1:
+             raise ValueError(f"g6_ones: every shape entry must be an int >= 1, got {shape!r}")
+     if not isinstance(dtype, ttnn.DataType):
+         raise ValueError(f"g6_ones: dtype must be a ttnn.DataType, got {dtype!r}")
+     if not isinstance(layout, ttnn.Layout):
+         raise ValueError(f"g6_ones: layout must be a ttnn.Layout, got {layout!r}")
+-    if memory_config is not None:
++    if memory_config is not None and memory_config is not _DRAM_MEMORY_CONFIG:
+         if not isinstance(memory_config, ttnn.MemoryConfig) or not (
+             memory_config.buffer_type == ttnn.BufferType.DRAM
+             and memory_config.memory_layout == ttnn.TensorMemoryLayout.INTERLEAVED
+@@ -92,6 +105,9 @@
+
+ def validate(shape, *, dtype, layout, device, memory_config=None):
+     _validate_arguments(shape, dtype, layout, device, memory_config)
++    # Fast accept: the axes INPUT_TAGGERS project are the dtype and layout themselves.
++    if dtype in _SUPPORTED_DTYPES and layout in _SUPPORTED_LAYOUTS and not EXCLUSIONS:
++        return
+
+     scenario = {"shape": tuple(shape), "dtype": dtype, "layout": layout}
+     axes = {}
+@@ -112,10 +128,52 @@
+ # ---------------------------------------------------------------------------
+
+
++# Variant switches (bench only; the proposed diff keeps the defaults).
++USE_CALL_CACHE = True
++# False: through ttnn's FastOperation wrappers. True: the bound functions directly.
++# "guarded": directly only when the wrappers would take their plain path anyway (fast runtime
++# mode, no comparison mode, no logging, no python-IO graph recording) - one check per call
++# instead of one per wrapped op, and the wrapper otherwise.
++USE_RAW_BINDINGS = "guarded"
++_RAW_ALLOCATE = ttnn.allocate_tensor_on_device.function
++_RAW_GENERIC_OP = ttnn.generic_op.function
++_CONFIG = ttnn.CONFIG
++_is_python_io_recording_enabled = ttnn.graph.is_python_io_recording_enabled
++
++
++def _wrappers_are_plain():
++    return (
++        _CONFIG.enable_fast_runtime_mode
++        and not _CONFIG.enable_comparison_mode
++        and not _CONFIG.enable_logging
++        and not _is_python_io_recording_enabled()
++    )
++
++
+ def g6_ones(shape, *, dtype, layout, device, memory_config=None):
+     """Return a new DRAM-interleaved tensor of `shape`/`dtype`/`layout` filled with 1."""
+     validate(shape, dtype=dtype, layout=layout, device=device, memory_config=memory_config)
+
++    if USE_CALL_CACHE:
++        # validate() admitted only ints >= 1 (no bool) and enum members (singletons, so id()).
++        call_key = (id(device), tuple(shape), id(dtype), id(layout))
++        hit = _CALL_CACHE.get(call_key)
++        if hit is not None:
++            knobs, spec, descriptor, slots = hit
++            if knobs == knob_key():
++                raw = USE_RAW_BINDINGS is True or (USE_RAW_BINDINGS == "guarded" and _wrappers_are_plain())
++                out = (_RAW_ALLOCATE if raw else ttnn.allocate_tensor_on_device)(spec, device)
++                dst_addr = out.buffer_address()
++                for slot in slots:
++                    slot[RT_DST_ADDR] = dst_addr
++                return (_RAW_GENERIC_OP if raw else ttnn.generic_op)([out], descriptor)
++
++        spec = ttnn.TensorSpec(ttnn.Shape(list(shape)), dtype, layout, ttnn.DRAM_MEMORY_CONFIG)
++        out = ttnn.allocate_tensor_on_device(spec, device)
++        descriptor, entry = get_program_descriptor_entry(device, out)
++        _CALL_CACHE[call_key] = (knob_key(), spec, descriptor, dst_addr_slots(entry))
++        return ttnn.generic_op([out], descriptor)
++
+     out = ttnn.allocate_tensor_on_device(
+         ttnn.Shape(list(shape)),
+         dtype,

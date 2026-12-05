@@ -1,0 +1,93 @@
+--- g6_ones_program_descriptor.py	2026-12-05 16:59:56.360836586 +0100
++++ perf_experiments/host_fixed_trim/g6_ones_program_descriptor.py	2026-12-05 17:07:15.013064508 +0100
+@@ -160,12 +160,8 @@
+     return descriptor, cores
+
+
+-def get_program_descriptor(device, out):
+-    """Return the (cached) descriptor for `out`, with dst_addr patched to out's buffer."""
+-    grid_size = device.compute_with_storage_grid_size()
+-    num_pages = out.buffer_num_pages()
+-    page_size_bytes = out.buffer_page_size()
+-    key = (
++def _structural_key(device, grid_size, num_pages, page_size_bytes, out):
++    return (
+         id(device),
+         grid_size.x,
+         grid_size.y,
+@@ -184,12 +180,10 @@
+         BANK_MAJOR,
+         NUM_WRITERS,
+     )
+-    entry = _DESCRIPTOR_CACHE.get(key)
+-    if entry is None:
+-        entry = _build(device, out, grid_size, num_pages, page_size_bytes)
+-        _DESCRIPTOR_CACHE[key] = entry
+-        return entry[0]
+
++
++def patch_program_descriptor(entry, out):
++    """Patch `out`'s buffer address into a cached (descriptor, cores) entry and return the descriptor."""
+     descriptor, cores = entry
+     dst_addr = out.buffer_address()
+     for kernel in descriptor.kernels:
+@@ -197,3 +191,59 @@
+         for x, y in cores:
+             rt[x][y][RT_DST_ADDR] = dst_addr
+     return descriptor
++
++
++def dst_addr_slots(entry):
++    """The arg vectors holding dst_addr, as live views into the cached descriptor.
++
++    Resolved once per entry: walking descriptor.kernels -> runtime_args -> [x][y] through
++    nanobind on every call costs ~0.35 us per (kernel, core); writing through a held view
++    costs ~0.05 us. The descriptor is never restructured after _build, so the views stay valid
++    (each keeps the descriptor alive).
++    """
++    descriptor, cores = entry
++    return [kernel.runtime_args[x][y] for kernel in descriptor.kernels for x, y in cores]
++
++
++def get_program_descriptor_entry(device, out):
++    """Return (descriptor patched for `out`, cache entry); builds on a structural-key miss."""
++    grid_size = device.compute_with_storage_grid_size()
++    num_pages = out.buffer_num_pages()
++    page_size_bytes = out.buffer_page_size()
++    key = _structural_key(device, grid_size, num_pages, page_size_bytes, out)
++    entry = _DESCRIPTOR_CACHE.get(key)
++    if entry is None:
++        entry = _build(device, out, grid_size, num_pages, page_size_bytes)
++        # The structural key decides the program, so it stands in for generic_op's walk of the
++        # whole descriptor (kernels, CT args, core ranges, CBs) on every call. The program cache
++        # is per device and generic_op folds its own type hash on top.
++        entry[0].custom_program_hash = hash(("g6_ones",) + key[1:]) & 0xFFFFFFFFFFFFFFFF
++        _DESCRIPTOR_CACHE[key] = entry
++        return entry[0], entry
++    return patch_program_descriptor(entry, out), entry
++
++
++def get_program_descriptor(device, out):
++    """Return the (cached) descriptor for `out`, with dst_addr patched to out's buffer."""
++    return get_program_descriptor_entry(device, out)[0]
++
++
++def knob_key():
++    return (
++        MIN_PAGES_PER_CORE,
++        MAX_BLOCK_PAGES,
++        SOURCE_PAGES,
++        ROW_WISE,
++        WRITE_CHUNK_BYTES,
++        WRITE_CHUNK_MAX_CORE_PAGES,
++        POSTED_WRITES,
++        BANK_STAGGER,
++        BANK_MAJOR,
++        NUM_WRITERS,
++    )
++
++
++# Per-call fast path of g6_ones(): (id(device), shape, id(dtype), id(layout)) ->
++# (knob_key, TensorSpec, descriptor, dst_addr slots). A hit whose knob_key no longer matches
++# the module knobs is treated as a miss (tuning sweeps reassign the knobs at runtime).
++_CALL_CACHE = {}

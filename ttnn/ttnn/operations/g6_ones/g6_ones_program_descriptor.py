@@ -161,19 +161,9 @@ def _build(device, out, grid_size, num_pages, page_size_bytes):
     return descriptor, list(descriptor.kernels)
 
 
-def get_program_descriptor(device, out):
-    """Return the (cached) descriptor for `out`, with dst_addr patched to out's buffer."""
-    grid_size = device.compute_with_storage_grid_size()
-    num_pages = out.buffer_num_pages()
-    page_size_bytes = out.buffer_page_size()
-    key = (
-        id(device),
-        grid_size.x,
-        grid_size.y,
-        num_pages,
-        page_size_bytes,
-        out.dtype,
-        out.layout,
+def knob_key():
+    """Every module knob that shapes the program (part of every cache key; knobs may be overridden at run time)."""
+    return (
         MIN_PAGES_PER_CORE,
         MAX_BLOCK_PAGES,
         SOURCE_PAGES,
@@ -185,16 +175,39 @@ def get_program_descriptor(device, out):
         BANK_MAJOR,
         NUM_WRITERS,
     )
+
+
+def patch_dst_addr(kernels, dst_addr):
+    """Write the one per-call value. nanobind returns a copy of common_runtime_args, so assign the
+    list; `kernels` are references into the cached descriptor's kernel vector."""
+    dst = [dst_addr]
+    for kernel in kernels:
+        kernel.common_runtime_args = dst
+
+
+def get_program_descriptor_entry(device, out):
+    """Return the cached (descriptor, kernels) entry for `out`, with dst_addr patched to out's buffer."""
+    grid_size = device.compute_with_storage_grid_size()
+    num_pages = out.buffer_num_pages()
+    page_size_bytes = out.buffer_page_size()
+    key = (
+        id(device),
+        grid_size.x,
+        grid_size.y,
+        num_pages,
+        page_size_bytes,
+        out.dtype,
+        out.layout,
+    ) + knob_key()
     entry = _DESCRIPTOR_CACHE.get(key)
     if entry is None:
         entry = _build(device, out, grid_size, num_pages, page_size_bytes)
         _DESCRIPTOR_CACHE[key] = entry
-        return entry[0]
+        return entry
+    patch_dst_addr(entry[1], out.buffer_address())
+    return entry
 
-    # Cache hit: patch the one per-call value (nanobind returns a copy of common_runtime_args, so
-    # assign the list; `kernels` are references into the cached descriptor's kernel vector).
-    descriptor, kernels = entry
-    dst = [out.buffer_address()]
-    for kernel in kernels:
-        kernel.common_runtime_args = dst
-    return descriptor
+
+def get_program_descriptor(device, out):
+    """Return the (cached) descriptor for `out`, with dst_addr patched to out's buffer."""
+    return get_program_descriptor_entry(device, out)[0]

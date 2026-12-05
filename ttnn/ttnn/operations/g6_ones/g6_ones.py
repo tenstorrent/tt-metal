@@ -14,7 +14,7 @@ import ttnn
 
 from ttnn.operations._op_contract import ExcludedCell, UnsupportedAxisValue
 
-from .g6_ones_program_descriptor import get_program_descriptor
+from .g6_ones_program_descriptor import get_program_descriptor_entry, knob_key, patch_dst_addr
 
 
 # ---------------------------------------------------------------------------
@@ -58,14 +58,17 @@ EXCLUSIONS = []
 # ---------------------------------------------------------------------------
 
 
+# Resolved once per process: the device classes a call may pass, the memory config a call usually
+# passes, and the SUPPORTED values (a per-call getattr over ttnn and nanobind attribute reads on the
+# memory config were most of validate()'s host time).
+_DEVICE_TYPES = tuple(
+    cls for cls in (getattr(ttnn, name, None) for name in ("MeshDevice", "Device", "IDevice")) if isinstance(cls, type)
+)
+_DRAM_MEMORY_CONFIG = ttnn.DRAM_MEMORY_CONFIG
+
+
 def _is_device(device):
-    if device is None:
-        return False
-    for name in ("MeshDevice", "Device", "IDevice"):
-        cls = getattr(ttnn, name, None)
-        if isinstance(cls, type) and isinstance(device, cls):
-            return True
-    return False
+    return device is not None and isinstance(device, _DEVICE_TYPES)
 
 
 def _validate_arguments(shape, dtype, layout, device, memory_config):
@@ -74,13 +77,14 @@ def _validate_arguments(shape, dtype, layout, device, memory_config):
     if len(shape) not in (3, 4):
         raise ValueError(f"g6_ones: shape must have rank 3 or 4, got rank {len(shape)}")
     for d in shape:
-        if isinstance(d, bool) or not isinstance(d, int) or d < 1:
+        # type(d) is int: the common case (bool is its own type), no further type check.
+        if (type(d) is not int and (isinstance(d, bool) or not isinstance(d, int))) or d < 1:
             raise ValueError(f"g6_ones: every shape entry must be an int >= 1, got {shape!r}")
     if not isinstance(dtype, ttnn.DataType):
         raise ValueError(f"g6_ones: dtype must be a ttnn.DataType, got {dtype!r}")
     if not isinstance(layout, ttnn.Layout):
         raise ValueError(f"g6_ones: layout must be a ttnn.Layout, got {layout!r}")
-    if memory_config is not None:
+    if memory_config is not None and memory_config is not _DRAM_MEMORY_CONFIG:
         if not isinstance(memory_config, ttnn.MemoryConfig) or not (
             memory_config.buffer_type == ttnn.BufferType.DRAM
             and memory_config.memory_layout == ttnn.TensorMemoryLayout.INTERLEAVED
@@ -112,16 +116,28 @@ def validate(shape, *, dtype, layout, device, memory_config=None):
 # ---------------------------------------------------------------------------
 
 
+# Per-call cache: (device, shape, dtype, layout, grid) -> (knobs, TensorSpec, descriptor entry).
+# A repeat call skips the TensorSpec build and the descriptor-cache key build (several nanobind
+# queries); it still allocates a new buffer and patches its address (one common arg per kernel).
+_CALL_CACHE = {}
+
+
 def g6_ones(shape, *, dtype, layout, device, memory_config=None):
     """Return a new DRAM-interleaved tensor of `shape`/`dtype`/`layout` filled with 1."""
     validate(shape, dtype=dtype, layout=layout, device=device, memory_config=memory_config)
 
-    out = ttnn.allocate_tensor_on_device(
-        ttnn.Shape(list(shape)),
-        dtype,
-        layout,
-        device,
-        ttnn.DRAM_MEMORY_CONFIG,
-    )
-    descriptor = get_program_descriptor(device, out)
-    return ttnn.generic_op([out], descriptor)
+    grid = device.compute_with_storage_grid_size()
+    call_key = (id(device), tuple(shape), dtype, layout, grid.x, grid.y)
+    knobs = knob_key()
+    hit = _CALL_CACHE.get(call_key)
+    if hit is not None and hit[0] == knobs:
+        _, spec, (descriptor, kernels) = hit
+        out = ttnn.allocate_tensor_on_device(spec, device)
+        patch_dst_addr(kernels, out.buffer_address())
+        return ttnn.generic_op([out], descriptor)
+
+    spec = ttnn.TensorSpec(ttnn.Shape(list(shape)), dtype, layout, ttnn.DRAM_MEMORY_CONFIG)
+    out = ttnn.allocate_tensor_on_device(spec, device)
+    entry = get_program_descriptor_entry(device, out)
+    _CALL_CACHE[call_key] = (knobs, spec, entry)
+    return ttnn.generic_op([out], entry[0])
