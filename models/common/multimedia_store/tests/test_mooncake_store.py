@@ -17,13 +17,7 @@ import numpy as np
 import pytest
 
 from models.common.multimedia_store.config import MediaEmbeddingStoreConfig
-from models.common.multimedia_store.reader import (
-    FetchRequest,
-    Missing,
-    ReadBufferUnavailable,
-    StoreUnavailable,
-    StoreUnreachable,
-)
+from models.common.multimedia_store.reader import FetchRequest, Missing, StoreUnavailable
 
 if not sys.platform.startswith("linux"):
     pytest.skip("Mooncake publishes Linux wheels only", allow_module_level=True)
@@ -249,16 +243,18 @@ def test_failed_buffer_registration_is_unavailable(setup, expect_error):
     client.registrable = remote.nbytes - 1
     got = reader.fetch_batch([FetchRequest(_key(1)), FetchRequest(_key(2))])
     assert bytes(got[0]) == local.tobytes()  # in place: needs no buffer
-    assert type(got[1]) is ReadBufferUnavailable and "registering a" in str(got[1])
-    assert not client.registered and reader.stats.snapshot()["errors"] == 1
+    assert type(got[1]) is StoreUnavailable and "registering a" in str(got[1])
+    s = reader.stats.snapshot()
+    assert not client.registered and (s["errors"], s["read_buffer_failures"]) == (1, 1)
     (rows,) = reader.fetch_batch([FetchRequest(_key(2), 0, 4096)])
     assert bytes(rows) == remote[:4096].tobytes() and list(client.registered.values()) == [4096]
     client.registrable = 6000  # doubling to 8192 B does not register
     (rows,) = reader.fetch_batch([FetchRequest(_key(2), 0, 5000)])
     assert bytes(rows) == remote[:5000].tobytes() and list(client.registered.values()) == [5000]
     (got,) = reader.fetch_batch([FetchRequest(_key(2), 0, 7000)])
-    assert type(got) is ReadBufferUnavailable and "registering a 7000 B" in str(got)  # neither 10000 nor 7000 B
-    assert not client.registered and reader.stats.snapshot()["read_buffer_bytes"] == 0
+    assert type(got) is StoreUnavailable and "registering a 7000 B" in str(got)  # neither 10000 nor 7000 B
+    s = reader.stats.snapshot()
+    assert not client.registered and (s["read_buffer_bytes"], s["read_buffer_failures"]) == (0, 2)
     (rows,) = reader.fetch_batch([FetchRequest(_key(2), 0, 4000)])
     assert bytes(rows) == remote[:4000].tobytes() and list(client.registered.values()) == [4000]
 
@@ -289,19 +285,20 @@ def test_replicated_value_is_unavailable(setup, expect_error):
     assert type(e.value) is StoreUnavailable
 
 
-def test_unreachable_master_is_unreachable(setup, expect_error):
+def test_unreachable_master_fails_the_batch(setup, expect_error):
     client, reader, _, _ = setup
     client.master_up = False
-    with expect_error(StoreUnreachable, "unreachable"):
+    with expect_error(StoreUnavailable, "unreachable"):
         reader.fetch_batch([FetchRequest(_key(1)), FetchRequest(_key(2))])
-    assert reader.stats.snapshot()["errors"] == 2
+    s = reader.stats.snapshot()
+    assert (s["errors"], s["unreachable"]) == (2, 1)
 
 
-def test_closed_reader_is_unreachable(setup, expect_error):
+def test_closed_reader_is_unavailable(setup, expect_error):
     _, reader, _, _ = setup
     reader.close()
     for read in (reader.fetch, reader.size):
-        with expect_error(StoreUnreachable, "closed"):
+        with expect_error(StoreUnavailable, "closed"):
             read(_key(1))
 
 
@@ -330,7 +327,7 @@ def test_failed_remote_read_is_unavailable(setup):
     assert type(got[1]) is StoreUnavailable and "read -800 of" in str(got[1])
 
 
-def test_master_gone_during_a_remote_read_is_unreachable(setup, expect_error):
+def test_master_gone_during_a_remote_read_fails_the_batch(setup, expect_error):
     client, reader, _, _ = setup
 
     def read(*args):
@@ -338,8 +335,9 @@ def test_master_gone_during_a_remote_read_is_unreachable(setup, expect_error):
         return [[[-900]]]
 
     client.get_into_ranges_from_snapshot = read
-    with expect_error(StoreUnreachable, "unreachable"):
+    with expect_error(StoreUnavailable, "unreachable"):
         reader.fetch_batch([FetchRequest(_key(2), 0, 8)])  # remote only: no lookup after the read
+    assert reader.stats.snapshot()["unreachable"] == 1
 
 
 def test_mooncake_raising_is_unavailable(setup, expect_error):
@@ -391,10 +389,9 @@ def test_failed_start_closes_the_client(monkeypatch, expect_error, fail, message
     else:
         client.get_hostname = _raise
     monkeypatch.setattr(mooncake_store, "MooncakeDistributedStore", lambda: client)
-    with expect_error(StoreUnavailable, message) as e:
+    with expect_error(StoreUnavailable, message):
         MooncakeEmbeddingReader.open(CONFIG)
     assert client.closed
-    assert (type(e.value) is StoreUnreachable) == (fail == "master unreachable")
 
 
 def test_failing_to_create_a_client_is_unavailable(monkeypatch, expect_error):
@@ -479,9 +476,11 @@ def test_failed_unregistration_keeps_the_read_buffer(setup, expect_error):
     (old,) = client.registered
     client.put(_key(3), OTHER, np.zeros(2 * remote.nbytes, dtype=np.uint8))
     client.unregister_rc = -1
-    with expect_error(ReadBufferUnavailable, "unregistering the"):
+    with expect_error(StoreUnavailable, "unregistering the"):
         reader.fetch(_key(3))
-    assert list(client.registered) == [old] and reader.stats.snapshot()["read_buffer_bytes"] == remote.nbytes
+    s = reader.stats.snapshot()
+    assert list(client.registered) == [old] and s["read_buffer_bytes"] == remote.nbytes
+    assert s["read_buffer_failures"] == 1
     client.unregister_rc = 0
     assert bytes(reader.fetch(_key(3))) == bytes(2 * remote.nbytes)
 

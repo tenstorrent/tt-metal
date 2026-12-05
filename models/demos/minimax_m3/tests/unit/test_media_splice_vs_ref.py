@@ -17,13 +17,7 @@ import torch
 import torch.nn.functional as F
 
 import ttnn
-from models.common.multimedia_store.reader import (
-    FetchRequest,
-    Missing,
-    ReadBufferUnavailable,
-    StoreUnavailable,
-    StoreUnreachable,
-)
+from models.common.multimedia_store.reader import FetchRequest, Missing, StoreUnavailable
 from models.demos.common.prefill.chunk_layout import pack_forward_tokens
 from models.demos.common.prefill.media.plan import plan_media_splice, table_height
 from models.demos.common.prefill.media.splice import MediaSpliceBuffers
@@ -441,9 +435,7 @@ class RejectingStore(Store):
         return [self.error if FetchRequest(*r).media_key == self.rejected else g for r, g in zip(requests, got)]
 
 
-@pytest.mark.parametrize(
-    "bad", ["missing", "wrong_size", "corrupt_value", "rejected_key", "unreadable_key", "no_read_buffer"]
-)
+@pytest.mark.parametrize("bad", ["missing", "wrong_size", "corrupt_value", "rejected_key", "unreadable_key"])
 def test_bad_media_fails_only_its_chunk(bad):
     """A packed forward of two slots: the chunk with two images that cannot be served is reported once through the
     failure sink, by its slot and range, and the other slot's image is still spliced."""
@@ -452,14 +444,13 @@ def test_bad_media_fails_only_its_chunk(bad):
     embs = {good: torch.randn(40, HIDDEN).to(torch.bfloat16)}
     if bad == "wrong_size":
         embs[other] = torch.randn(10, HIDDEN).to(torch.bfloat16)
-    if bad in ("corrupt_value", "rejected_key", "unreadable_key", "no_read_buffer"):  # stored, unusable or unreadable
+    if bad in ("corrupt_value", "rejected_key", "unreadable_key"):  # stored, unusable or unreadable
         embs[other] = torch.randn(20, HIDDEN).to(torch.bfloat16)
     chunks = [PrefillChunk(2, 0, chunk), PrefillChunk(5, 64, 154)]
     refs = [MediaRef(0, 10, 50, good), MediaRef(1, 84, 104, other), MediaRef(1, 120, 140, other)]
     errors = {
         "rejected_key": ValueError("not valid UTF-8"),
         "unreadable_key": StoreUnavailable("2 replicas"),
-        "no_read_buffer": ReadBufferUnavailable("registering a read buffer"),
     }
     store = RejectingStore(embs, other, errors[bad]) if bad in errors else SharedBufferStore(embs)
     if bad == "corrupt_value":
@@ -475,7 +466,7 @@ def test_bad_media_fails_only_its_chunk(bad):
 
     assert failed == [(5, 64, 154)]
     assert order == ["refill", "failed"], "the report waits on the ring, so the other images are copied first"
-    want = {"missing": "Missing", "unreadable_key": "StoreUnavailable", "no_read_buffer": "ReadBufferUnavailable"}
+    want = {"missing": "Missing", "unreadable_key": "StoreUnavailable"}
     assert runtime.media_failures == {want.get(bad, "ValueError"): 1}
     u16 = lambda r: embs[r.media_key].view(torch.int16).numpy().view(np.uint16)
     want = plan_media_splice(refs[:1], chunks, u16, sp, chunk // sp)
@@ -515,17 +506,12 @@ class FailingStore(Store):
         raise self.error
 
 
-@pytest.mark.parametrize(
-    "error",
-    [StoreUnreachable("master is unreachable"), StoreUnavailable("raised")],
-    ids=["unreachable", "binding_raised"],
-)
-def test_a_batch_wide_store_error_fails_every_chunk_with_media(error):
-    """One fetch, no retry: every chunk with media fails, each counted under the error's class, and the chunk without
-    media is untouched."""
+def test_a_batch_wide_store_error_fails_every_chunk_with_media():
+    """One fetch, no retry: every chunk with media fails, each counted under the error's class, the fetch counts once
+    as batch_failed, and the chunk without media is untouched."""
     chunks = [PrefillChunk(0, 0, CHUNK), PrefillChunk(1, 0, CHUNK), PrefillChunk(2, 0, CHUNK)]
     refs = [MediaRef(0, 10, 40, bytes([1]) * 32), MediaRef(2, 5, 25, bytes([2]) * 32)]
-    store = FailingStore(error)
+    store = FailingStore(StoreUnavailable("master is unreachable"))
     runtime = runtime_with(store, sp=2, chunk_size=CHUNK, mesh_shape=(2, 1))
     failed = []
     runtime._chunk_failure_sink = SimpleNamespace(chunk_failed=lambda *chunk_range: failed.append(chunk_range))
@@ -534,7 +520,7 @@ def test_a_batch_wide_store_error_fails_every_chunk_with_media(error):
     assert TtPrefillRuntime._media_splice(runtime, chunks, refs) is None
     assert store.calls == 1
     assert failed == [(0, 0, CHUNK), (2, 0, CHUNK)]
-    assert runtime.media_failures == {type(error).__name__: 2}
+    assert runtime.media_failures == {"StoreUnavailable": 2, "batch_failed": 1}
 
 
 @pytest.mark.parametrize("shard_vocab_on_sp", [True, False], ids=["vocab_sharded_2d", "by_position_1d"])

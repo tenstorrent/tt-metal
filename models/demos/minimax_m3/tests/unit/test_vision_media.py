@@ -11,7 +11,7 @@ import numpy as np
 import pytest
 import torch
 
-from models.common.multimedia_store.reader import FetchRequest, Missing, StoreUnreachable
+from models.common.multimedia_store.reader import FetchRequest, Missing, StoreUnavailable
 from models.demos.common.prefill.media.stub_keys import stub_media_key
 from models.demos.minimax_m3.multimodal import format as media_format
 from models.demos.minimax_m3.multimodal.media import IMAGE_END, IMAGE_START, M3Image, MiniMaxM3Media
@@ -413,5 +413,5 @@ def test_stub_reader_serves_stub_keys(expect_error):
         with expect_error(Missing, key.hex()):
             reader.fetch(key)
     reader.close()
-    with expect_error(StoreUnreachable, "closed"):
+    with expect_error(StoreUnavailable, "closed"):
         reader.size(stub_media_key(6, 0))
