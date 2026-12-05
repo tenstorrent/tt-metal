@@ -271,6 +271,10 @@ def run(args):
                     # --idle: only row 0 decodes; rows 1.. are idle slots (NaN stream, QSA pos -1): row 0 must match the
                     # golden (same gates), and an idle slot's GDN state must survive the step
                     act = 1 if args.idle else B
+                    # --neighbors: every row decodes, row 0 the golden token, rows 1.. different (random) contents:
+                    # only row 0 is checked (vs the golden, and bitwise vs --row0-ref: the same run with identical rows)
+                    chk = 1 if args.neighbors else act
+                    row0 = []
                     s0 = None
                     if args.idle and st is not None:
                         s0 = [st.gdn.read_state(st.rec_t, st.s_t, B, dev=c)[1] for c in range(4)]
@@ -287,6 +291,9 @@ def run(args):
                             # --idle-nan: NaN (stricter, checks that no op mixes rows, e.g. a 0 * NaN mask product)
                             g = torch.Generator().manual_seed(1000 + t)
                             xin[1:] = float("nan") if args.idle_nan else torch.randn(xin[1:].shape, generator=g) * 3
+                        if args.neighbors:  # active neighbours with other contents (the stream's scale)
+                            g = torch.Generator().manual_seed(2000 + t)
+                            xin[1:] = torch.randn(xin[1:].shape, generator=g) * xin[0].float().std()
                         stream.set(xin)
                         if not qsa and gpos is not None:
                             pv = torch.full((1, 32), -1, dtype=torch.int32)
@@ -308,12 +315,13 @@ def run(args):
                         h.prog.run()
                         ttnn.synchronize_device(mesh)
                         out = stream.get(0)
+                        row0.append(out[0].clone())
                         ids_d, _, _ = topk_result(h.moe, B, 0)
                         if t >= args.steps:  # --rows-steps: batch invariance and chip agreement only
-                            o_ = out[:act]
+                            o_ = out[:chk]
                             rv = (o_ - o_[:1]).abs().max().item() if act > 1 else 0.0
-                            iv = any(set(ids_d[r].tolist()) != set(ids_d[0].tolist()) for r in range(act))
-                            dm = max((stream.get(c)[:act] - o_).abs().max().item() for c in range(1, 4))
+                            iv = any(set(ids_d[r].tolist()) != set(ids_d[0].tolist()) for r in range(chk))
+                            dm = max((stream.get(c)[:chk] - o_).abs().max().item() for c in range(1, 4))
                             fin = bool(torch.isfinite(o_).all())
                             if rv != 0 or iv or dm != 0 or not fin or t == args.steps + args.rows_steps - 1:
                                 print(f"{tag} t={t} (rows): max|row - row 0| {rv:.3g} top-8 sets differ {iv} chips "
@@ -323,28 +331,28 @@ def run(args):
                             if dm != 0 or not fin:
                                 ok = rows_ok = False
                             continue
-                        sref, n_acc, n_rej = tie_check(gold, t, torch.as_tensor(ids_d)[:act], fm)
+                        sref, n_acc, n_rej = tie_check(gold, t, torch.as_tensor(ids_d)[:chk], fm)
                         if args.idle and not args.idle_nan and not bool(torch.isfinite(out).all()):
                             print(f"{tag} t={t}: non-finite values in the stream rows (idle rows included)", flush=True)
                             ok = False
-                        out = out[:act]
+                        out = out[:chk]
                         flips[0] += n_acc
                         flips[1] += n_rej
                         mo = acc("stream_out", metrics(out, sref))
-                        dm = max((stream.get(c)[:act] - out).abs().max().item() for c in range(1, 4))
-                        a = sum(len(set(ids_d[r].tolist()) & set(gold["moe.topk_ids"][t].tolist())) for r in range(act))
-                        agree.append(a / (8 * act))
+                        dm = max((stream.get(c)[:chk] - out).abs().max().item() for c in range(1, 4))
+                        a = sum(len(set(ids_d[r].tolist()) & set(gold["moe.topk_ids"][t].tolist())) for r in range(chk))
+                        agree.append(a / (8 * chk))
                         times.append(stage_times(h))
                         print(f"{tag} t={t}: {fmt('stream_out', mo)} | top8 agree {agree[-1]:.3f} | chips differ "
                               f"{dm:.3g}", flush=True)  # fmt: skip
                         if not dm == 0:
                             ok = False
                         # batch invariance: every row has the same input, so every row's output must be bitwise equal
-                        rv = (out - out[:1]).abs().max().item() if act > 1 else 0.0
-                        iv = any(set(ids_d[r].tolist()) != set(ids_d[0].tolist()) for r in range(act))
+                        rv = (out - out[:1]).abs().max().item() if chk > 1 else 0.0
+                        iv = any(set(ids_d[r].tolist()) != set(ids_d[0].tolist()) for r in range(chk))
                         if rv != 0 or iv:
                             print(f"{tag} t={t}: ROWS DIFFER (identical inputs): stream_out max|row - row 0| {rv:.3g} "
-                                  f"per row {[(out[r] - out[0]).abs().max().item() for r in range(act)]}; top-8 sets "
+                                  f"per row {[(out[r] - out[0]).abs().max().item() for r in range(chk)]}; top-8 sets "
                                   f"differ {iv}", flush=True)  # fmt: skip
                             ok = rows_ok = False
                         if os.environ.get("QMK_LAYER_DBG"):  # the two all-reduce results vs the goldens' y
@@ -443,6 +451,18 @@ def run(args):
                         for c in range(4):
                             _, S_d = st.gdn.read_state(st.rec_t, st.s_t, B, dev=c)
                             acc("state", metrics(S_d[0], gold["gdn.rec_after"][args.steps - 1, 8 * c : 8 * c + 8]))
+                    if args.row0_out:  # row 0's stream rows per step, keyed by layer / gold / B
+                        r0 = torch.load(args.row0_out) if os.path.exists(args.row0_out) else {}
+                        r0[tag] = torch.stack(row0)
+                        torch.save(r0, args.row0_out)
+                    if args.row0_ref:  # bitwise: row 0 must not depend on its neighbours' contents
+                        ref0 = torch.load(args.row0_ref)[tag]
+                        d0 = [(a_ - b_).abs().max().item() for a_, b_ in zip(torch.stack(row0), ref0)]
+                        same0 = all(v == 0 for v in d0) and len(d0) == ref0.shape[0]
+                        print(f"{tag} row 0 vs {args.row0_ref}: {'bitwise equal' if same0 else 'DIFFERS'} at "
+                              f"{len(d0)} steps; per step max|diff| {[round(v, 6) for v in d0]}", flush=True)  # fmt: skip
+                        rows_ok &= same0
+                        ok &= same0
                     for k, v in worst.items():
                         print(f"{tag} WORST {k}: max|err| {v[0]:.4g} pcc {v[1]:.7f} |gain-1| {v[2]:.2e}", flush=True)
                     good = (
@@ -490,6 +510,9 @@ def main():
     p.add_argument("--B", type=int, nargs="+", default=[1, 8])
     p.add_argument("--steps", type=int, default=8)
     p.add_argument("--rows-steps", type=int, default=0, help="extra steps after the golden ones: identical-rows check")
+    p.add_argument("--neighbors", action="store_true", help="rows 1.. active with random contents; only row 0 checked")
+    p.add_argument("--row0-out", default=None, help="save row 0's stream rows per step (torch file, keyed by case)")
+    p.add_argument("--row0-ref", default=None, help="compare row 0 bitwise with a --row0-out file of another run")
     p.add_argument("--gold", nargs="+", default=["P200"], help="golden sets decode_<name>_T8 (P200, P3000)")
     p.add_argument("--wdtype", default="bf8", help="projection weights (GR weights stay bf16)")
     p.add_argument("--xp-wdtype", default="bf8")
