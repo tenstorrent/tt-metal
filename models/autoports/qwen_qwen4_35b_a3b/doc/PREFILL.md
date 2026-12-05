@@ -204,6 +204,40 @@ Model-folder copy, measured (job7, job8, job11):
   512): KL 0.0159, top-1 278 / 299 (93.0 %); 512 vs 1024 differ on 15 vs 4 (p 0.019); 512 vs decode-built on
   8 vs 4 (p 0.39). The gap is rounding sensitivity at n=299 (REPORT known limits). Closed.
   Hours: ~2 (dumps, references, paired analysis).
+
+### Handoff (prefill agent, 2026-12-05 ~11:30Z): gdn_fp32_state speed recovery, the fused port
+Measured (tests/test_gdn_chunk_time.py, one chip's 8 heads per call, at 8192 tokens; 1024 in brackets):
+| path | ms |
+|---|---|
+| stock fused | 0.94 (0.30) |
+| stock phased | 2.10 (0.40) |
+| ours total | 2.85 (1.60) |
+| ours: prep prim | 0.86 |
+| ours: (dl - 1) I | 0.27 |
+| ours: scan, plain reader | 1.90 |
+The cost of gdn_fp32_state (+0.22 s at 32K) is the phased structure (prep's DRAM round trip, no multicast) plus
+host descriptor building.
+Plan, approved (est 3-4 h, bound -0.23 s at 32K / -0.04 s at 4K): port the stock FUSED program into tt/gdn_chunk.py
+with our kernels.
+- Factory to mirror: ttnn/.../chunk_gated_delta_rule/device/chunk_gdn_fused_program_factory.cpp
+  (create_descriptor). It is a ProgramDescriptor, so it maps 1:1 onto generic_op.
+- Python helpers already bound in ttnn._ttnn.operations.transformer: chunk_gdn_fused_geometry (nv / np /
+  placement / nbuf / pool share for grid, BH, NC, Vt), chunk_gdn_fused_placement (receiver / producer cores),
+  chunk_gdn_fused_item_map (items per producer).
+- MeshDevice.worker_core_from_logical_core packs the virtual coords. KernelDescriptor takes opt_level (Os for the
+  prep reader) and common_runtime_args. The writer is on NOC_1 on Blackhole: the multicast rectangle is
+  (bottom-right, top-left).
+- Defaults: nbuf 2, unicast 1, posted 0, handoff_checks 0, tinv HORNER. Prep compute defines GDN_HOIST_RECONFIG=1.
+  Defines: prep reader GDN_FUSED_PRODUCER=1, receiver reader GDN_FUSED_RECEIVER=1. 7 hand-off CBs plus u on the
+  union core set; semaphores 0 .. kFusedSemValid + nbuf - 1 on the union, initial 0.
+- Kernels to copy into kernels/gdn_chunk: reader_chunk_gdn_prep.cpp, compute/chunk_gdn_prep.cpp,
+  writer_chunk_gdn_fused.cpp, the full reader_chunk_gdn_scan.cpp (receiver variant), chunk_gdn_fused_map.hpp,
+  chunk_gdn_handoff*.hpp.
+- In prep, pack dl - 1 formed in fp32 DST (the private-tree change, scratchpad gdn_fix.diff) so the scan's
+  ((dl - 1) I) @ S + kdec^T v_new works without the dlm1 ttnn ops.
+- Gate: ours_fused == ours_phased (test_gdn_long; the factory documents fused == phased bit for bit), the padded
+  check, layer goldens, test_gdn_chunk_time, prefill speed. Opt-in (Opts.gdn_fused) until gated, then a separate
+  flip commit. Board after gpqa198 (~14:30Z).
 - Speed: 32K 4.018 -> 4.263 s (gdn 0.441 -> 0.659 profiled); 4K 0.565 -> 0.582 s. The cost is the plain, non-mcast
   reader and the (dl - 1) I tensor in DRAM: about 1.8 ms per layer-call at 8192.
 Chunk invariance (tests/test_chunk_inv.py, long_B1[:2048], 512 vs 1024): rounding, not a defect.
