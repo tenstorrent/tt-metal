@@ -284,10 +284,11 @@ LayoutPtr wrap_weight(const Tensor& t, prim::Fidelity fid, bool transposed) {
         sharded_strips(*w, Nt / NB);
         w->out_perm = Nt / NB;
     } else {
-        // tt-metal's DRAM-sharded weight: WIDTH_SHARDED over the 8 banks in order, shard [K, Wb 32]. The last shard may
-        // be partial (Llama-70B BH: N = 3584 as 8 x 480): every shard is allocated at the full shard shape, so a bank's
-        // K rows are Wb tiles apart and the last bank's strips stop at the last tile column. Anything else: ValueError
-        // naming prepare_weight (DESIGN 2.22; it was a TT_FATAL before IO).
+        // tt-metal's DRAM-sharded weight: WIDTH_SHARDED over the 8 banks in order, shard [K, Wb 32]. An uneven last shard
+        // (8 Wb 32 > N, Llama-70B BH: N = 3584 as 8 x 480) is the same bank layout: tt-metal keeps every shard [Kt, Wb]
+        // tiles row-major with holes past N (buffer.cpp generate_buffer_page_mapping); strips past N are not computed
+        // and the output writers stop at Nt (ISR, _pyref _wrap_dram_sharded). Anything else: ValueError naming
+        // prepare_weight (DESIGN 2.22; it was a TT_FATAL before IO).
         const std::string fix = "; convert it once with ttnn.experimental.automatmul.prepare_weight(device, w)";
         if (mc.memory_layout() != TensorMemoryLayout::WIDTH_SHARDED || !mc.shard_spec().has_value()) {
             refuse("a DRAM-sharded weight is read in place only when WIDTH_SHARDED with a shard spec (tt-metal's "
@@ -301,10 +302,9 @@ LayoutPtr wrap_weight(const Tensor& t, prim::Fidelity fid, bool transposed) {
             banks_in_order = bb.start_coord.x == 0 && bb.start_coord.y == 0 && bb.end_coord.x == NB - 1 &&
                              bb.end_coord.y == 0;
         }
-        if (!banks_in_order || shard_w % 32 != 0 || ss.shape[0] != K || shard_w * NB < Np ||
-            shard_w * (NB - 1) >= Np) {
+        if (!banks_in_order || shard_w % 32 != 0 || ss.shape[0] != K || shard_w * NB < Np) {
             refuse("a DRAM WIDTH_SHARDED weight is read in place only as 8 shards [K, Wb x 32] over banks 0..7 in "
-                   "order (the last one may be partial); got shard [" + std::to_string(ss.shape[0]) + ", " +
+                   "order covering N; got shard [" + std::to_string(ss.shape[0]) + ", " +
                    std::to_string(shard_w) + "] on " + std::to_string(ss.grid.num_cores()) + " banks for [" +
                    std::to_string(K) + ", " + std::to_string(Np) + "]" + fix);
         }

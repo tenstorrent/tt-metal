@@ -142,6 +142,7 @@ def mlp_price(wm, M, th=32, io=(True, True), room=None):
     gu.half32 = dn.half32 = False  # the MLP plans whole 32-row (or tiny) tiles, never the th = 16 view
     in_l1, out_l1 = io
     gu.cb_room = dn.cb_room = room
+    gu.out_geo = dn.out_geo = None  # ISR-5: no shard geometry (the C++ mlp_price's CostEpi has none)
     sA, _ = gu.plan(M, th=th, io=(in_l1, True))
     sB, _ = dn.plan(M, th=th, io=(True, out_l1))
     split = sA.t_us + sB.t_us

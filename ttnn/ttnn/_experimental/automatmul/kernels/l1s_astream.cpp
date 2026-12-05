@@ -16,6 +16,17 @@
 // AMM_OUT_PERM_WB: an in-place DRAM-interleaved weight; computed column c is output column AMM_OCOL(c) (astream_out.cpp).
 // AMM_OUT_PAIR: the SwiGLU epilogue, m_r x w / 2 output tiles at output column c0 / 2 (astream_out.cpp). The output
 // tile size is cb_out's (bf16 or fp32).
+// AMM_OUT_NOCW (ISR-5, host define = cb_part's id; AMM_OW_SEM = the first of two semaphores): the output writes go out
+// on the weight kernel's NoC0 instead of this kernel's NoC1. This kernel still decides every write (source, shard core,
+// offset, bytes) and posts it into a mailbox; wstream.cpp (NCRISC, NoC0) issues the posted writes after its weight
+// stream (amm_ow_drain) and reports them done. Why: an L1-sharded output's shards sit on one core row (tt-metal's
+// decode outputs: logical row 0); NoC1 routes north then west, so every member's writes funnel into that row's westward
+// links (130-608 KB on the busiest link for the CMP decode cases), while NoC0 (east, then south down each shard's column)
+// spreads them over the shard columns (36-144 KB). Measured on qb2-120-p04t01 (L1 stamps, DESIGN 2.24 ISR-5):
+// g31_qkv_full 34.26 -> 32.76 us, l8_o 12.16 -> 10.97, q27_lmh c2 100.97 -> 95.77. Mailbox: entries {src, xy, off,
+// bytes} at cb_part's base (dead on an output core once cb_out is complete: compute's last cb_part read precedes its
+// last cb_out push), up to AMM_OW_BATCH a post; post word = 0x8000 | last (0x4000) | n, done word set by NCRISC. The
+// semaphores start at 0 every launch. A member without an output (K-split partial sender) posts an empty last batch.
 #include <stdint.h>
 #include "api/dataflow/dataflow_api.h"
 #include "api/debug/kernel_profiler.hpp"
@@ -23,6 +34,11 @@
 #define AMM_OCOL(c) ((((c) % AMM_OUT_PERM_WB) << 3) + (c) / AMM_OUT_PERM_WB)
 #else
 #define AMM_OCOL(c) (c)
+#endif
+#ifdef AMM_OUT_NOCW
+#ifndef AMM_OW_BATCH
+#define AMM_OW_BATCH 32
+#endif
 #endif
 
 void kernel_main() {
@@ -101,6 +117,34 @@ void kernel_main() {
         noc_async_read_barrier();
         cb_push_back(cb_bias, w);
     }
+#endif
+#ifdef AMM_OUT_NOCW
+    volatile tt_l1_ptr uint32_t* ow_post = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(AMM_OW_SEM));
+    volatile tt_l1_ptr uint32_t* ow_done = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(AMM_OW_SEM + 1));
+    volatile tt_l1_ptr uint32_t* ow_ent = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_part));
+    uint32_t ow_n = 0;
+    auto ow_flush = [&](uint32_t last) {  // post the batch, wait until NCRISC has written it
+        *ow_post = 0x8000 | last | ow_n;
+        do {
+            invalidate_l1_cache();
+        } while (*ow_done == 0);
+        *ow_done = 0;
+        ow_n = 0;
+    };
+    auto out_write = [&](uint32_t src, uint32_t xy, uint32_t off, uint32_t bytes) {
+        volatile tt_l1_ptr uint32_t* e = ow_ent + 4 * ow_n;
+        e[0] = src;
+        e[1] = xy;
+        e[2] = off;
+        e[3] = bytes;
+        if (++ow_n == AMM_OW_BATCH) {
+            ow_flush(0);
+        }
+    };
+#else
+    auto out_write = [&](uint32_t src, uint32_t xy, uint32_t off, uint32_t bytes) {
+        noc_async_write(src, get_noc_addr(xy >> 16, xy & 0xFFFF, off), bytes);
+    };
 #endif
 
     // a run of n K tiles of tile row `row` starting at tile column k, inside one shard (sharded input)
@@ -309,7 +353,7 @@ void kernel_main() {
                     const uint32_t s = (row / OMH) * ONCOL + oc / OKW;
                     const uint32_t xy = kernel_compile_time_args[OUT_TAB + s];
                     const uint32_t off = out_addr + ((row % OMH) * OKW + oc % OKW) * otb;
-                    noc_async_write(src0 + (m * ow + n - oc0) * otb, get_noc_addr(xy >> 16, xy & 0xFFFF, off), otb);
+                    out_write(src0 + (m * ow + n - oc0) * otb, xy, off, otb);
                 }
 #else
                 for (uint32_t n = oc0; n < cend;) {
@@ -318,7 +362,7 @@ void kernel_main() {
                     const uint32_t s = (row / OMH) * ONCOL + n / OKW;
                     const uint32_t xy = kernel_compile_time_args[OUT_TAB + s];
                     const uint32_t off = out_addr + ((row % OMH) * OKW + n % OKW) * otb;
-                    noc_async_write(src0 + (m * ow + n - oc0) * otb, get_noc_addr(xy >> 16, xy & 0xFFFF, off), run * otb);
+                    out_write(src0 + (m * ow + n - oc0) * otb, xy, off, run * otb);
                     n += run;
                 }
 #endif
@@ -335,9 +379,17 @@ void kernel_main() {
                 }
             }
         }
+#ifdef AMM_OUT_NOCW
+        ow_flush(0x4000);
+#endif
         noc_async_write_barrier();
         cb_pop_front(cb_out, nt);
     }
+#ifdef AMM_OUT_NOCW
+    if (has_out != 1) {
+        ow_flush(0x4000);
+    }
+#endif
     noc_async_write_barrier();
     noc_async_atomic_barrier();
 }

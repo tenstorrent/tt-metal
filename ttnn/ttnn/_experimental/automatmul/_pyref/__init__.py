@@ -407,6 +407,7 @@ def _matmul(a, w, memory_config, output_tensor, plan, act, odt="bf16"):
     _omc = output_tensor.memory_config() if output_tensor is not None else memory_config
     gather = isinstance(plan, str) and plan.split(":")[0] == "gather"  # the activation-relay path, any input
     w.cb_room = _cb_room(a, w, M, th, _omc, output_tensor)
+    w.out_geo = None  # ISR-5: set by _l1s.matmul for an L1-sharded output
     if gather or a.memory_config().memory_layout != _il or (_omc is not None and _omc.memory_layout != _il):
         from . import _l1s  # sharded L1 input and/or sharded output
 

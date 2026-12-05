@@ -646,10 +646,13 @@ def build(w, M, P, th=None, cs=1, ks=1, in_l1=False, out_l1=False, swap=False, a
             senders = order[:S]
             mv = min(m_r, sh["Mt"] - bi * m_r) if ks == 1 else m_r
             agroups.append(dict(band=bi, members=members, rects=rects, senders=senders, S=S, m_valid=mv))
+    # ISR-5: an L1-sharded output's shard geometry (mh, kw, ncol, shard cores) when the caller set one (w.out_geo,
+    # _l1s.matmul): its writes are priced on their NoC0 routes (out_l1_links); None prices the aggregate L1 write cap
+    out_geo = getattr(w, "out_geo", None) if out_l1 else None
     return dict(sh=sh, lay=lay, swap=swap, noc_a=noc_a, noc_w=noc_w, Dw=Dw, wslot=wslot, KCB=KCB, readers=readers,
                 member_of=member_of, member_w=member_w, agroups=agroups, Ga=Ga, nchunk=nchunk, ks=ks, P=P, cs=cs,
                 th=th, m_r=m_r, kb=kb, NB=NB, Da=Da, act_tb=act_tb, in_l1=in_l1, out_l1=out_l1, bbox=bbox,
-                spill=sh["spill"], M=M, act=act, compact=compact, corner=corner)
+                spill=sh["spill"], M=M, act=act, compact=compact, corner=corner, out_geo=out_geo)
 
 
 def _corner_order(B, co, order, rects, noc1):
@@ -1306,6 +1309,46 @@ def write_links(w, pl, die=None):
         wl[m] = cnt
     pl["_wr_links"] = wl
     return wl
+
+
+def out_l1_links(w, pl, die=None):
+    """ISR-5: the writes of an L1-sharded output (pl["out_geo"] = (mh, kw, ncol, shard cores)) on NoC0, where they go
+    out (l1s_astream.cpp AMM_OUT_NOCW: the weight kernel's NoC0; swap: the activation kernel's NoC0) -> {member:
+    {link: bytes}}: every link (inject and eject included) of the NoC0 route from the member to the shard core of each
+    output tile it writes. Output tile (row r, column oc) is in shard (r // mh) * ncol + oc // kw; a computed column n
+    is output column n // 2 under SwiGLU, AMM_OCOL(n) for an in-place interleaved weight. Cached in the plan."""
+    ol = pl.get("_ol_links")
+    if ol is not None:
+        return ol
+    from . import _hw as H
+
+    N_ = _c2._noc
+    die = die or geometry(w)
+    mh, kw, ncol, cores = pl["out_geo"]
+    act = getattr(w, "act", None)
+    pair = H.is_pair(act)
+    out_tb = pl["th"] * 64 * H.out_scale(act, getattr(w, "odt", "bf16"))
+    perm = getattr(w, "out_perm", 0)
+    ks, m_r, Mt = pl["ks"], pl["m_r"], pl["sh"]["Mt"]
+    ol = {}
+    for m, (g_, bi) in pl["member_of"].items():
+        if ks > 1 and bi > 0:
+            continue
+        mt0 = 0 if ks > 1 else bi * m_r
+        mv = m_r if ks > 1 else min(m_r, Mt - bi * m_r)
+        src = tuple(die.phys[m])
+        cnt = {}
+        for n in range(g_["strip"].c0, g_["strip"].c0 + pl["member_w"][m]):
+            if n >= w.Nt:
+                continue
+            oc = n // 2 if pair else ((n % perm) * 8 + n // perm if perm else n)
+            for r in range(mt0, mt0 + mv):
+                d = tuple(die.phys[tuple(cores[(r // mh) * ncol + oc // kw])])
+                for l in N_.route(0, src, d):
+                    cnt[l] = cnt.get(l, 0) + out_tb
+        ol[m] = cnt
+    pl["_ol_links"] = ol
+    return ol
 
 
 def simulate(w, pl, f, c=C, fid=None):
@@ -2093,7 +2136,24 @@ def simulate(w, pl, f, c=C, fid=None):
     t_first = min(t for _, t in out_starts) if out_starts else 0.0
     # [M] MEAS_dm s1: per core 66 + 48 (n - 1) cycles of issue, the burst capped at 236 (DRAM) / 700 (L1) B/AICLK
     lwr = c.L_L1_US if pl["out_l1"] else c.L_WR_US
-    if pl["out_l1"]:
+    fin = None
+    if pl["out_l1"] and pl.get("out_geo") is not None:
+        # ISR-5: an L1-sharded output's writes on their NoC0 routes (out_l1_links). Every link passes EP_B_PER_CLK
+        # bytes per cycle; in the order the members' outputs become ready, a member's writes take each of its links
+        # from the later of its ready time and the link's previous user, for its bytes on that link: its writes end
+        # when its busiest share ends. Measured on qb2-120-p04t01 (L1 stamps, DESIGN 2.24 ISR-5): on NoC1 the shard
+        # row's westward links carried 130-608 KB and the write tail was 1.5-6.9 us.
+        ol = out_l1_links(w, pl, die)
+        avail, fin = {}, {}
+        for m, t in sorted(out_starts, key=lambda mt: (mt[1], mt[0])):
+            e_ = t
+            for l, nbytes in ol.get(m, {}).items():
+                a_ = max(avail.get(l, 0.0), t) + us(nbytes / c.EP_B_PER_CLK)
+                avail[l] = a_
+                e_ = max(e_, a_)
+            fin[m] = e_
+        t_w = 0.0
+    elif pl["out_l1"]:
         t_w = tot_out / (c.BW_W_L1 * fk)
     else:
         # BSM2 (BSM-2): the write phase on its routes. Every link of a page's route on noc_a and its bank's door pass
@@ -2112,7 +2172,7 @@ def simulate(w, pl, f, c=C, fid=None):
         t_w = us(max(load.values(), default=0.0) * c.WR_DOOR_CYC / 2048.0)
     for m, t in out_starts:
         iss = us(c.C_WPAGE0 + c.C_WPAGE * max(wpt * nt[m] - 1, 0)) if nt[m] else 0.0
-        ends[m] = max(t + iss, t_first + t_w) + lwr
+        ends[m] = max(t + iss, fin[m] if fin is not None else t_first + t_w) + lwr
     end = max(ends.values())
     if c.FWD_OVERLAP and fwd_now:  # BSM: this pass's forward rounds, for the next iteration's link sharing
         full = {}

@@ -459,6 +459,16 @@ BandsProgram build_bands_program(
         wk.runtime_args.emplace_back(CoreCoord{c.first, c.second}, v);
     }
     wk.defines = wslot_def;
+    // ISR-5 (_l1s.program_gather): an L1-sharded output is written on NoC0 by the weight kernel (l1s_astream.cpp
+    // AMM_OUT_NOCW: mailbox in cb_part, semaphores NSEM5 and NSEM5 + 1)
+    const bool outw = gather && gather->og.has_value() && noc_w == NOC::NOC_0;
+    hw::Defines ow_def;
+    if (outw) {
+        TT_FATAL(th * 32 * 4 >= 32 * 16, "automatmul: cb_part holds AMM_OW_BATCH mailbox entries");
+        ow_def.emplace_back("AMM_OUT_NOCW", std::to_string(cb_part));
+        ow_def.emplace_back("AMM_OW_SEM", std::to_string(NSEM5));
+    }
+    wk.defines.insert(wk.defines.end(), ow_def.begin(), ow_def.end());
     wk.config = DataMovementConfigDescriptor{.processor = DataMovementProcessor::RISCV_1, .noc = noc_w};
 
     const uint32_t in_dram = io.in_l1 ? 0 : 1;
@@ -522,6 +532,7 @@ BandsProgram build_bands_program(
     if (!gather && !io.out_l1 && noc1_a) {  // BSM2 out_wvc_defines: DRAM output on NoC1, banks 4-7 on VC 3
         ak.defines.emplace_back("AMM_OUT_WVC", "1");
     }
+    ak.defines.insert(ak.defines.end(), ow_def.begin(), ow_def.end());
     ak.config = DataMovementConfigDescriptor{.processor = DataMovementProcessor::RISCV_0, .noc = noc_a};
 
     ComputeConfigDescriptor cc;
@@ -583,7 +594,7 @@ BandsProgram build_bands_program(
     pd.kernels.push_back(std::move(wk));
     pd.kernels.push_back(std::move(ak));
     pd.kernels.push_back(std::move(ck));
-    for (uint32_t i = 0; i < NSEM5; ++i) {
+    for (uint32_t i = 0; i < NSEM5 + (outw ? 2u : 0u); ++i) {
         SemaphoreDescriptor s;
         s.id = i;
         s.core_ranges = everyone;
