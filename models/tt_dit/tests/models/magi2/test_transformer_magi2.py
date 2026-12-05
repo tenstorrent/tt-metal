@@ -391,10 +391,13 @@ def test_moe_r2(mesh_device):
         outs_mr = []
         split_mr0 = moe_ring.MR["split"]
         hopg_mr0 = moe_ring.MR["hopg"]
-        for rep in range(8):  # (rep 3, 4: split senders; 5-7: deal groups 0xAA, 0x54, 0x24; a70 s23)
+        merged_mr0 = moe_ring.MR["merged"]
+        reps = [int(v) for v in os.environ.get("MAGI2_MRING_TEST_REPS", "0,1,2,3,4,5,6,7,8,9").split(",")]
+        for rep in reps:  # (3, 4: split senders; 5-7: deal groups 0xAA, 0x54, 0x24; 8, 9: merged work cores)
             moe_ring.MR["on"], moe_ring.MR["fast"] = True, (3 if rep == 2 else 0)
             moe_ring.MR["split"] = int(rep in (3, 4))
-            moe_ring.MR["hopg"] = {5: 0xAA, 6: 0x54, 7: 0x24}.get(rep, 0xFE)
+            moe_ring.MR["hopg"] = {5: 0xAA, 6: 0x54, 7: 0x24, 9: 0xAA}.get(rep, 0xFE)
+            moe_ring.MR["merged"] = int(rep >= 8)
             calls = moe_ring.MR["calls"]
             out_mr = tok.to_host(moe(tok.to_device(x), tok.masks))
             moe_ring.MR["on"] = False
@@ -402,7 +405,7 @@ def test_moe_r2(mesh_device):
             a, b = out_mr.flatten().float(), out_r2.flatten().float()
             pcc = torch.corrcoef(torch.stack([a, b]))[0, 1].item()
             rel = float(((a - b).pow(2).mean().sqrt() / b.std()).item())
-            logger.info(f"a70 moe_ring call {rep} (parts {moe_ring.MR['parts']}, fast {moe_ring.MR['fast']}, split {moe_ring.MR['split']}): max "
+            logger.info(f"a70 moe_ring call {rep} (parts {moe_ring.MR['parts']}, fast {moe_ring.MR['fast']}, split {moe_ring.MR['split']}, hopg {moe_ring.MR['hopg']:#x}, merged {moe_ring.MR['merged']}): max "
                         f"|mring - r2| {float((a - b).abs().max())}, PCC {pcc:.7f}, RMSE/std {rel:.5f}")  # fmt: skip
             check("moe_r2_mring", out_mr, given, pcc=BF16_PCC, rmse=BF16_RMSE, tokens=tok.n)
             assert pcc >= 0.9999 and rel <= 0.01, (pcc, rel)
@@ -410,7 +413,7 @@ def test_moe_r2(mesh_device):
         logger.info(f"a70 moe_ring calls bitwise equal: {[torch.equal(o, outs_mr[0]) for o in outs_mr[1:]]}")
         assert all(torch.equal(o, outs_mr[0]) for o in outs_mr[1:]), "moe_ring calls differ"
         moe_ring.MR["parts"], moe_ring.MR["fast"], moe_ring.MR["split"] = parts_mr0, fast_mr0, split_mr0
-        moe_ring.MR["hopg"] = hopg_mr0
+        moe_ring.MR["hopg"], moe_ring.MR["merged"] = hopg_mr0, merged_mr0
         if os.environ.get("MAGI2_R2_TEST_MRING_ONLY", "0") == "1":
             return
         # a67: x untilized before the all-gather (row-major gather, 1 or 4 rows per page) and the fast scan / combine

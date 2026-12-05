@@ -22,6 +22,9 @@
 #include "api/compute/pack_untilize.h"
 #include "api/dataflow/circular_buffer.h"
 #include "dest_zero.hpp"
+#if defined(EX_MRW) && EX_MRW
+#include "ring_rs_sched.hpp"
+#endif
 #if defined(TRISC_PACK) || defined(TRISC_MATH)
 #include "ttnn/cpp/ttnn/operations/experimental/ccl/moe_gpt/device/kernels/swiglu_sfpu.h"
 
@@ -137,6 +140,27 @@ void kernel_main() {
 #define EX_NPLAN EX_RING
 #endif
     constexpr uint32_t HOPS = EX_RING ? EX_NPLAN : 1;  // (a70 EX_HOPG: one page per deal)
+#ifndef EX_MRW
+#define EX_MRW 0
+#endif
+#if EX_MRW  // a70 s23: the combine on the expert cores, deal k - 1's hops after deal k (the reader's order)
+#include "mrw_compute.inc"
+    uint32_t cc_glast[EX_RING];  // last hop of each deal (ring_seg::mring_groups)
+    {
+        uint32_t ng = 0;
+        for (uint32_t k = 0; k < EX_RING; ++k) {
+            if (k == 0 || ((EX_HOPG >> k) & 1)) {
+                ++ng;
+            }
+            cc_glast[ng - 1] = k;
+        }
+    }
+    auto combine_deal = [&](uint32_t kd) {
+        for (uint32_t h = kd == 0 ? 0 : cc_glast[kd - 1] + 1; h <= cc_glast[kd]; ++h) {
+            cc_combine_hop(h);
+        }
+    };
+#endif
     for (uint32_t hop = 0; hop < HOPS; ++hop) {
     cbplan.wait_front(hop + 1);
     uint32_t plan_l1 = 0;
@@ -484,5 +508,13 @@ void kernel_main() {
         pack_untilize_uninit(cb_out);
         cbpart.pop_front(P_MAX);
     }
+#if EX_MRW
+    if (hop > 0) {
+        combine_deal(hop - 1);
+    }
+#endif
     }  // hop
+#if EX_MRW
+    combine_deal(HOPS - 1);
+#endif
 }

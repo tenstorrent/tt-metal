@@ -14,6 +14,9 @@
 #include "api/tensor/noc_traits.h"
 #include "experts_plan.hpp"
 #include "ring_seg.hpp"
+#if defined(EX_MRW) && EX_MRW
+#include "ring_rs_sched.hpp"
+#endif
 
 #ifndef MEM_L1_ARC_FW_SCRATCH
 #define MEM_L1_ARC_FW_SCRATCH 16  // Blackhole dev_mem_map.h
@@ -89,6 +92,17 @@ void kernel_main() {
     const uint32_t ydone_base = get_common_arg_val<uint32_t>(8);
 #else
     ring_seg::groups<S>(get_common_arg_val<uint32_t>(5), EX_HOPG, gmask, glast);
+#endif
+#ifndef EX_MRW
+#define EX_MRW 0
+#endif
+#if EX_MRW  // a70 s23: the combine's writes on the expert cores (deal k - 1's hops after deal k, as the reader)
+#include "mrw_writer.inc"
+    auto combine_deal = [&](uint32_t kd) {
+        for (uint32_t h = kd == 0 ? 0 : glast[kd - 1] + 1; h <= glast[kd]; ++h) {
+            cw_combine_hop(h);
+        }
+    };
 #endif
     for (uint32_t hop = 0; hop < EX_NPLAN; ++hop) {
     cbplan.wait_front(hop + 1);
@@ -240,7 +254,15 @@ void kernel_main() {
     }
     noc_async_atomic_barrier();
 #endif
+#if EX_MRW
+    if (hop > 0) {
+        combine_deal(hop - 1);
+    }
+#endif
     }  // hop
+#if EX_MRW
+    combine_deal(EX_NPLAN - 1);
+#endif
 #endif
 #if EX_STAMP
     // page: core, units, row tiles, reader start, plan done, writer saw the plan, first output, end

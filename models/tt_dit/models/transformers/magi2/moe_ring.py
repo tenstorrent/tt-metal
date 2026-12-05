@@ -57,7 +57,10 @@ MR = {"on": os.environ.get("MAGI2_R2_MRING", "0") == "1", "calls": 0,
       # hop; 0xAA: {0}, {1, 2}, {3, 4}, {5, 6}, {7}
       "hopg": int(os.environ.get("MAGI2_MRING_HOPG", str(0xFE)), 0),
       # expert cores (core ids below it; 0: by ccols), the rest up to the senders combine
-      "ne": int(os.environ.get("MAGI2_MRING_NE", "0"))}  # fmt: skip
+      "ne": int(os.environ.get("MAGI2_MRING_NE", "0")),
+      # merged work cores (a70 s23): every work core runs the experts and the combine (EX_MRW: the combine of deal k - 1
+      # after deal k), no separate combine cores; the expert row tiles per unit then MR["mt"] (L1)
+      "merged": int(os.environ.get("MAGI2_MRING_MERGED", "0")), "mt": int(os.environ.get("MAGI2_MRING_MT", "8"))}  # fmt: skip
 SEM_X, SEM_AF, SEM_AB, SEM_Y, SEM_YDONE = 0, 1, 2, 3, 4
 CB_WSOFF, CB_RSCR = 12, 11
 CC_XRM, CC_W, CC_META, CC_SCR, CC_X, CC_OUT = 0, 1, 2, 3, 4, 16
@@ -170,7 +173,9 @@ def moe_ring(layout, x_heads: ttnn.Tensor, r2_all: ttnn.Tensor, xri: ttnn.Tensor
     c = expert_kernel.cfg()
     from .layers_magi2 import linear_fidelity
 
-    key = ("mring", id(mesh), str(linear_fidelity()), split, MR["hopg"], MR["ne"], MR["slots"], MR["ccols"], rc, MR["bank"], MR["fast"], int(bool(MR["stamp"])), hl, n, d, y_rows, pr, top_k, p_chunks,
+    if MR["merged"]:
+        c = {**c, "mt": MR["mt"]}  # (L1: the combine's buffers share the cores)
+    key = ("mring", id(mesh), str(linear_fidelity()), split, MR["merged"], MR["hopg"], MR["ne"], MR["slots"], MR["ccols"], rc, MR["bank"], MR["fast"], int(bool(MR["stamp"])), hl, n, d, y_rows, pr, top_k, p_chunks,
            info.shape[-1], tuple(sorted((k, v) for k, v in c.items())), expert_kernel._layouts(io))  # fmt: skip
     hit = _PROGS.get(key)
     if hit is None:
@@ -179,16 +184,24 @@ def moe_ring(layout, x_heads: ttnn.Tensor, r2_all: ttnn.Tensor, xri: ttnn.Tensor
     a = [t.buffer_address() for t in io[:14]] + [out.buffer_address()]
     st_addr = stamp.buffer_address() if stamp is not None else 0
     gate_noc = mesh.worker_core_from_logical_core(gate)
+    merged = int(bool(MR["merged"]))
+    ks, kg = (3, 4) if merged else (6, 7)  # sender, gate kernel index
     for (_, prog), r in zip(mesh_prog, per_prog):
         k = prog.kernels
-        k[0].common_runtime_args = a[:7] + [r]  # expert reader
-        k[1].common_runtime_args = [a[8], 0, a[4], a[2], a[6], r, gate_noc.x, gate_noc.y, a[7] + 4 * yw]  # experts
-        k[3].common_runtime_args = [a[8], a[9], a[10], a[11], a[2], a[12], r]  # combine reader
-        k[4].common_runtime_args = [a[12], a[14], r, *k[4].common_runtime_args[3:-1], a[13]]  # combine writer
-        k[6].common_runtime_args = [a[0], a[5], a[12], a[14], gate_noc.x, gate_noc.y, a[7], a[13], r]  # senders
-        k[7].common_runtime_args = [a[7], *k[7].common_runtime_args[1:15], st_addr]  # gate
+        ex_w = [a[8], 0, a[4], a[2], a[6], r, gate_noc.x, gate_noc.y, a[7] + 4 * yw]
+        if merged:  # expert kernels with the combine (EX_MRW): its args after the experts'
+            k[0].common_runtime_args = a[:7] + [r] + [a[8], a[9], a[10], a[11], a[2], a[12]]
+            nl = 4 * links
+            k[1].common_runtime_args = ex_w + [a[12], *k[1].common_runtime_args[10:10 + nl], a[13]]
+        else:
+            k[0].common_runtime_args = a[:7] + [r]  # expert reader
+            k[1].common_runtime_args = ex_w  # expert writer
+            k[3].common_runtime_args = [a[8], a[9], a[10], a[11], a[2], a[12], r]  # combine reader
+            k[4].common_runtime_args = [a[12], a[14], r, *k[4].common_runtime_args[3:-1], a[13]]  # combine writer
+        k[ks].common_runtime_args = [a[0], a[5], a[12], a[14], gate_noc.x, gate_noc.y, a[7], a[13], r]  # senders
+        k[kg].common_runtime_args = [a[7], *k[kg].common_runtime_args[1:15], st_addr]  # gate
         if split:
-            k[8].common_runtime_args = list(k[6].common_runtime_args)  # sender reader RISCs
+            k[kg + 1].common_runtime_args = list(k[ks].common_runtime_args)  # sender reader RISCs
     MR["calls"] += 1
     ttnn.generic_op(io, mesh_prog)
     ttnn.deallocate(x_local)
@@ -215,8 +228,9 @@ def _build(layout, io, hl, n, d, r_rows, rf, pr, p_chunks, top_k, pack1, c):
     split = int(bool(MR["split"]))
     # expert cores: the core ids x gy + y below ne (MR["ne"], else the first gx - 1 - ccols columns); combine cores: the
     # ids from ne up to the senders / gate (both ranges contiguous in id order)
-    ne = MR["ne"] or (gx - 1 - MR["ccols"]) * gy
+    merged = int(bool(MR["merged"]))
     last = gx * gy - nsend - split  # first id of the gate / senders
+    ne = last if merged else (MR["ne"] or (gx - 1 - MR["ccols"]) * gy)
 
     def id_ranges(a, b):  # core ids [a, b) as column-major core ranges
         out = []
@@ -227,10 +241,10 @@ def _build(layout, io, hl, n, d, r_rows, rf, pr, p_chunks, top_k, pack1, c):
             a += y1 - y
         return ttnn.CoreRangeSet(out)
 
-    assert 0 < ne < last - 1, (ne, last)
-    nc = last - ne
+    assert merged or 0 < ne < last - 1, (ne, last)
+    nc = ne if merged else last - ne  # (merged: every work core combines)
     expert_cores = id_ranges(0, ne)
-    comb_cores = id_ranges(ne, last)
+    comb_cores = expert_cores if merged else id_ranges(ne, last)
     senders = [ttnn.CoreCoord(gx - 1, gy - nsend + i) for i in range(nsend)]
     send_cores = ttnn.CoreRangeSet([ttnn.CoreRange(senders[0], senders[-1])])
     gate = ttnn.CoreCoord(gx - 1, gy - 1 - split * nsend)
@@ -314,23 +328,33 @@ def _build(layout, io, hl, n, d, r_rows, rf, pr, p_chunks, top_k, pack1, c):
         ("RC_S", str(s_ring)), ("RC_C", str(rc)), ("RC_TS", str(ts)), ("RC_HL", str(hl)), ("RC_NC", str(nc)),
         ("RC_GRID_Y", str(gy)), ("RC_READY_SEM", str(SEM_AF)), ("RC_DONE_SEM", "5"), ("RC_L", str(links)),
         ("RC_LW", str(links)), ("RC_TILEOUT", "1"), ("RC_MAXT", str(maxt)), ("RC_DT", str(dt)), ("RC_SEND_K", "2"),
-        ("RC_MRING", "1"), ("RC_CBASE", str(ne)), ("RC_YREADY_SEM", str(SEM_Y))]  # fmt: skip
+        ("RC_MRING", "1"), ("RC_CBASE", str(0 if merged else ne)), ("RC_YREADY_SEM", str(SEM_Y))]  # fmt: skip
     words = ring2.layout(hl)["words"]
     scr = 2 * (BF16_TILE + 512) + max(d * 2, F32_TILE) + 3 * 32 * top_k * 4 + hl * p_chunks * 512 + words * 4
     scr += maxt * 4 + 128
     cc = comb_cores
+    # merged: the combine's CBs next to the experts' (other indices, single-buffered x rows / weights: L1)
+    ci = (17, 18, 19, 20, 21, 22) if merged else (CC_XRM, CC_W, CC_META, CC_SCR, CC_X, CC_OUT)
+    nbuf = 1 if merged else 2
     cbs += [
-        cb(CC_XRM, 2 * slots_k * dt, ttnn.bfloat16, BF16_TILE, cc),
-        cb(CC_W, 2 * slots_k, ttnn.float32, F32_TILE, cc),
-        cb(CC_META, 2, ttnn.uint32, 64, cc),
-        cb(CC_SCR, 1, ttnn.uint32, rounded(scr), cc),
-        cb(CC_X, slots_k * dt, ttnn.bfloat16, BF16_TILE, cc),
-        cb(CC_OUT, 2 * dt, ttnn.bfloat16, BF16_TILE, cc),
+        cb(ci[0], nbuf * slots_k * dt, ttnn.bfloat16, BF16_TILE, cc),
+        cb(ci[1], nbuf * slots_k, ttnn.float32, F32_TILE, cc),
+        cb(ci[2], 2, ttnn.uint32, 64, cc),
+        cb(ci[3], 1, ttnn.uint32, rounded(scr), cc),
+        cb(ci[4], slots_k * dt, ttnn.bfloat16, BF16_TILE, cc),
+        cb(ci[5], 2 * dt, ttnn.bfloat16, BF16_TILE, cc),
     ]
-    rc_reader_ct = [CC_XRM, CC_W, CC_META, CC_SCR, dt, y.shape[0]] + acc(y) + acc(r2_all) + acc(cnt) + acc(ltab)
+    rc_reader_ct = [ci[0], ci[1], ci[2], ci[3], dt, y.shape[0]] + acc(y) + acc(r2_all) + acc(cnt) + acc(ltab)
     rc_reader_ct += acc(info) + acc(buf)
-    rc_writer_ct = [CC_OUT, dt] + acc(buf) + acc(out)
-    rc_compute_ct = [CC_XRM, CC_W, CC_META, CC_X, CC_OUT, dt]
+    rc_writer_ct = [ci[5], dt] + acc(buf) + acc(out)
+    rc_compute_ct = [ci[0], ci[1], ci[2], ci[4], ci[5], dt]
+    if merged:  # the experts' kernels with the combine fragments (mrw_*.inc): defines of both (the experts' win)
+        ex_keys = {k for k, _ in ex_defines}
+        mrw_defines = ex_defines + [kv for kv in rc_defines if kv[0] not in ex_keys and kv[0] != "EX_SLOTS"] + [
+            ("EX_MRW", "1"), ("MRW_SLOTS", str(slots_k))]  # fmt: skip
+        mrw_reader_ct = ex_reader_ct + rc_reader_ct
+        mrw_writer_ct = ex_writer_ct + [ci[5], dt] + acc(buf)
+        mrw_compute_ct = ex_compute_ct + rc_compute_ct
     rc_cfg = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True)
 
     # ---- senders, gate
@@ -393,14 +417,27 @@ def _build(layout, io, hl, n, d, r_rows, rf, pr, p_chunks, top_k, pack1, c):
             for k, core in enumerate(senders):
                 send_rt[core.x][core.y] = [k // 2, k % 2]
                 read_rt[core.x][core.y] = [k // 2, k % 2]
-            kernels = [
-                kd("reader_experts.cpp", ec, ex_reader_ct, [0] * 8, ttnn.ReaderConfigDescriptor(), ex_defines),
-                kd("writer_experts.cpp", ec, ex_writer_ct, [0] * 9, ttnn.WriterConfigDescriptor(), ex_defines),
-                kd("compute_experts.cpp", ec, ex_compute_ct, [], ex_cfg, ex_defines),
-                kd("reader_r2rs.cpp", cc, rc_reader_ct, [0] * 7, ttnn.ReaderConfigDescriptor(), rc_defines),
-                kd("writer_r2rs.cpp", cc, rc_writer_ct, [0, 0, r, *sender_noc, 0], ttnn.WriterConfigDescriptor(),
-                   rc_defines),
-                kd("compute_r2rs.cpp", cc, rc_compute_ct, [], rc_cfg, rc_defines),
+            if merged:
+                kernels = [
+                    kd("reader_experts.cpp", ec, mrw_reader_ct, [0] * 14, ttnn.ReaderConfigDescriptor(),
+                       mrw_defines + [("MRW_CT", str(len(ex_reader_ct))), ("MRW_CA", "8")]),
+                    kd("writer_experts.cpp", ec, mrw_writer_ct, [0] * 9 + [0, *sender_noc, 0],
+                       ttnn.WriterConfigDescriptor(), mrw_defines + [("MRW_CT", str(len(ex_writer_ct))), ("MRW_CA", "9")]),
+                    kd("compute_experts.cpp", ec, mrw_compute_ct, [], ex_cfg,
+                       mrw_defines + [("MRW_CT", str(len(ex_compute_ct)))]),
+                ]  # fmt: skip
+            else:
+                kernels = [
+                    kd("reader_experts.cpp", ec, ex_reader_ct, [0] * 8, ttnn.ReaderConfigDescriptor(), ex_defines),
+                    kd("writer_experts.cpp", ec, ex_writer_ct, [0] * 9, ttnn.WriterConfigDescriptor(), ex_defines),
+                    kd("compute_experts.cpp", ec, ex_compute_ct, [], ex_cfg, ex_defines),
+                    kd("reader_r2rs.cpp", cc, rc_reader_ct, [0] * 7, ttnn.ReaderConfigDescriptor(), rc_defines),
+                    kd("writer_r2rs.cpp", cc, rc_writer_ct, [0, 0, r, *sender_noc, 0], ttnn.WriterConfigDescriptor(),
+                       rc_defines),
+                    kd("compute_r2rs.cpp", cc, rc_compute_ct, [], rc_cfg, rc_defines),
+                ]  # fmt: skip
+            ks = len(kernels)
+            kernels += [
                 kd("mring_send.cpp", send_cores, send_ct, [0] * 9, ttnn.WriterConfigDescriptor(),
                    send_defines + [("MR_ROLE", "2" if split else "0")], rt=send_rt),
                 kd("mring_gate.cpp", gate_cores, gate_ct, [0, *corners, gate_noc.x, gate_noc.y, 0],
@@ -417,7 +454,7 @@ def _build(layout, io, hl, n, d, r_rows, rf, pr, p_chunks, top_k, pack1, c):
                 peer[sp_axis] = (peer[sp_axis] + (1 if fwd else -1)) % s_ring
                 dst = mesh.get_fabric_node_id(ttnn.MeshCoordinate(*peer))
                 fabric = list(ttnn.setup_fabric_connection(mesh, src, dst, link, prog, core))
-                prog.kernels[6].runtime_args[core.x][core.y].extend([1, *fabric, 0] if fwd else [0, 1, *fabric])
+                prog.kernels[ks].runtime_args[core.x][core.y].extend([1, *fabric, 0] if fwd else [0, 1, *fabric])
             prog.custom_program_hash = ttnn.compute_program_descriptor_hash(prog)
             mesh_prog[ttnn.MeshCoordinateRange(coord, coord)] = prog
             per_prog.append(r)

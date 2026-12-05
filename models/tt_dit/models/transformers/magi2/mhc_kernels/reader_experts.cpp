@@ -18,6 +18,13 @@
 #include "experts_plan.hpp"
 #include "ring_seg.hpp"
 #include "store_fence.hpp"
+#ifndef EX_MRW
+#define EX_MRW 0
+#endif
+#if EX_MRW  // a70 s23: the combine on the expert cores (moe_ring.py merged work cores)
+#include "r2_common.hpp"
+#include "ring_rs_sched.hpp"
+#endif
 
 void kernel_main() {
     const uint32_t x_addr = get_common_arg_val<uint32_t>(0);
@@ -269,6 +276,15 @@ void kernel_main() {
         const auto emask = [&](uint32_t g, uint32_t k) -> uint32_t {
             return cnts[g] == 0 ? 0u : late(g) ? (k == EX_NPLAN - 1 ? FULL : 0u) : gmask[k];
         };
+#if EX_MRW
+#include "mrw_reader.inc"
+        // after deal k: the combine of the previous deal's hops (their y is being finished by the other cores)
+        auto combine_deal = [&](uint32_t kd) {
+            for (uint32_t h = kd == 0 ? 0 : glast[kd - 1] + 1; h <= glast[kd]; ++h) {
+                cr_combine_hop(h);
+            }
+        };
+#endif
         for (uint32_t k = 0; k < EX_NPLAN; ++k) {
             for (uint32_t g = 0; g < EX_G; ++g) {
                 hc[g] = ring_seg::count<NSEG>(soff + g * SOW, emask(g, k));
@@ -361,7 +377,15 @@ void kernel_main() {
                     read_block(g, j);
                 }
             }
+#if EX_MRW
+            if (k > 0) {  // E(k) pushed: now C(k - 1) (lag one deal: the other cores finish deal k - 1 meanwhile)
+                combine_deal(k - 1);
+            }
+#endif
         }
+#if EX_MRW
+        combine_deal(EX_NPLAN - 1);
+#endif
     }
 #else
     for (uint32_t u = 0; u < units; ++u) {
