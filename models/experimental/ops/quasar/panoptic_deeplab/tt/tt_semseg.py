@@ -556,8 +556,8 @@ class TtPanopticDeepLabSemSegHead(TtDeepLabV3PlusHead):
             device,
             input_batch=1,
             input_channels=32,  # true value is 19; this is padded somewhere
-            input_height=128,
-            input_width=256,
+            input_height=train_size[0] // common_stride if train_size else 128,
+            input_width=train_size[1] // common_stride if train_size else 256,
             scale=common_stride,
             input_channels_first=False,
             output_channels_first=True,

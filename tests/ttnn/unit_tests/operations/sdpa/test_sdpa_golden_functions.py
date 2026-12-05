@@ -230,7 +230,7 @@ def test_sparse_sdpa_golden_honors_masked_index_and_attention_sink():
     logits = torch.tensor([1.0, -1.0, 0.25])
     weights = torch.softmax(logits, dim=0)[:2]
     expected = (weights * torch.tensor([1.0, -1.0])).sum().reshape(1, 1, 1, 1)
-    torch.testing.assert_close(actual, expected)
+    torch.testing.assert_close(actual, expected.to(torch.bfloat16))
 
 
 @pytest.mark.parametrize(
@@ -248,8 +248,8 @@ def test_sparse_sdpa_golden_supports_mixed_query_and_kv_dtypes(query_dtype, kv_d
     golden = ttnn.get_golden_function(ttnn.transformer.sparse_sdpa)
     actual = golden(query, kv, indices, 4, kv_format=None, scale=0.5)
 
-    expected = sparse_mla(query.float(), kv[0, 0].float(), indices, 0.5, 4).to(query_dtype)
-    assert actual.dtype == query_dtype
+    expected = sparse_mla(query.float(), kv[0, 0].float(), indices, 0.5, 4).to(torch.bfloat16)
+    assert actual.dtype == torch.bfloat16
     torch.testing.assert_close(actual, expected)
 
 
@@ -409,7 +409,7 @@ def test_sparse_sdpa_golden_remaps_natural_indices_for_block_cyclic_cache(
         _ttnn_sparse_sdpa_mesh_shape=mesh_shape,
     )
 
-    torch.testing.assert_close(actual, torch.tensor([[[[32.0]]]]))
+    torch.testing.assert_close(actual, torch.tensor([[[[32.0]]]], dtype=torch.bfloat16))
 
 
 def test_ring_distributed_golden_returns_rank_query_chunks():

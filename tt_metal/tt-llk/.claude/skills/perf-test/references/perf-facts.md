@@ -73,6 +73,18 @@ comparison.
   versions are not comparable, except across a rename recorded in `aliases` or
   `test_name_aliases`, which the comparer maps (`perf-test`, "Renames";
   `perf-regression-check`, "Interpreting results").
+- Schema versions are independent per module: each counts that module's own
+  column changes, so `perf_sfpu_add_parallel_matmul_quasar` at v4 and
+  `perf_sfpu_exp_parallel_matmul_quasar` at v7 are not out of step. Compare
+  versions only for one module, never across modules.
+- Quasar `Sqrt` ignores `APPROXIMATION_MODE`: it always issues the hardware
+  `SFPNONLINEAR` `SQRT_MODE` (`ckernel_sfpu_sqrt.h`). Its `approx_mode=No` row
+  therefore measures the approximate path, not the WH/BH `approx_mode=No`
+  Sqrt kernel; do not pair the two on `approx_mode`.
+- `quasar_variant` is a run-level setting (chosen by the environment, the same
+  for every id in a run). It is recorded in the `quasar_variant` CSV column and
+  in the compile-artefact suffix (`TestConfig._quasar_variant_suffix`), and is
+  deliberately not part of the pytest ids, which stay stable across variants.
 - A `tile_cnt` accounting change makes rows incomparable without a version
   bump. When `tile_cnt` counts both operand tiles of a two-operand kernel,
   per-tile `MATH_ISOLATE` is about half a result tile; that halving is not a

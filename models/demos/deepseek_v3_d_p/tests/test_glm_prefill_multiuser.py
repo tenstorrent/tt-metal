@@ -29,8 +29,8 @@ but the pipeline test also run on a LoudBox.
   TtPrefillRuntime.prefill_forward with use_trace (one capture per real-chunk count, the one matching each
   forward replayed; per-chunk metadata and the MoE padding config read on device) must fill the same KV as the
   eager packed forward, and nothing may compile after the captures.
-* test_glm_packed_presend_matches_inline_push: the packed schedule with two shared layers in a row; the sparse-KV
-  push's per-step pre-sends must leave every shared step only its rest and match pushing every row in line.
+* test_glm_packed_presend_matches_inline_dispatch: the packed schedule with two shared layers in a row; the sparse KV
+  dispatch's per-step pre-sends must leave every shared step only its rest and match sending every row in line.
 * test_glm_packed_mtp_traced_matches_eager: traced packed forwards with MTP through prefill_forward (per-chunk level
   geometries, both MTP captures replayed) must fill the same trunk and MTP KV as the eager packed MTP forward.
 * test_glm_packed_pipeline_matches_one_rank (8x4 only): the model split over two pipeline ranks on one mesh,
@@ -57,7 +57,7 @@ from loguru import logger
 import ttnn
 from models.common.utility_functions import is_blackhole
 from models.demos.common.prefill.chunk_layout import pack_forward_tokens, rotated_chunk_positions
-from models.demos.common.prefill.prefill_chunk import PrefillChunk, validate_chunks
+from models.demos.common.prefill.prefill_chunk import INVALID_SLOT, PrefillChunk, validate_chunks
 from models.demos.common.prefill.runners.runner_utils import stage_sp_axis
 from models.demos.deepseek_v3_d_p.reference.glm_5_3_config import GLM53Config
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import (
@@ -827,8 +827,8 @@ def test_glm_packed_pad_rows_skip_the_moe(variant, config_only, mesh_device, dev
         transformer.release_sub_device_managers()
 
 
-# Two shared layers in a row, so the sparse-KV push hands a pre-send from a full layer to a shared one, within a shared
-# layer from chunk to chunk, and from one shared layer to the next.
+# Two shared layers in a row, so the sparse KV dispatch hands a pre-send from a full layer to a shared one, within a
+# shared layer from chunk to chunk, and from one shared layer to the next.
 _PRESEND_INDEXER_TYPES = ["full", "full", "shared", "shared"]
 
 
@@ -838,10 +838,10 @@ _PRESEND_INDEXER_TYPES = ["full", "full", "shared", "shared"]
 @pytest.mark.parametrize("variant", ["glm_5_3"], indirect=True, ids=["glm53"])
 @pytest.mark.skipif(not is_blackhole(), reason="GLM DSA ops (indexer / sparse SDPA) are Blackhole-only")
 @pytest.mark.timeout(0)
-def test_glm_packed_presend_matches_inline_push(variant, config_only, mesh_device, device_params, num_links):
-    """Packed forwards pre-send each shared attention step's prefix rows beside the step before it (#62997's push,
-    per step): with pre-sends (slots 0..3) every shared step pushes only its rest, and the KV caches and outputs must
-    match the same forwards pushing every row in line (pre-sends off, slots 4..7)."""
+def test_glm_packed_presend_matches_inline_dispatch(variant, config_only, mesh_device, device_params, num_links):
+    """Packed forwards pre-send each shared attention step's prefix rows beside the step before it (the sparse KV
+    dispatch, per step): with pre-sends (slots 0..3) every shared step sends only its rest, and the KV caches and
+    outputs must match the same forwards sending every row in line (pre-sends off, slots 4..7)."""
     assert_gate_mode_matches_adapter(variant, GATE_MODE)
     sp = mesh_device.shape[_sp_axis(mesh_device)]
     chunk = PREFILL_CHUNK_TOKENS_PER_CHIP * sp
@@ -860,20 +860,20 @@ def test_glm_packed_presend_matches_inline_push(variant, config_only, mesh_devic
         forward_chunks=FORWARD_CHUNKS,
         indexer_types=_PRESEND_INDEXER_TYPES,
     )
-    planner = transformer.layers[2].mla._push
+    planner = transformer.layers[2].mla._dispatch
     try:
         if planner is None:
-            pytest.skip("the sparse-KV push does not support this mesh; shared layers gather the whole prefix")
+            pytest.skip("the sparse KV dispatch does not support this mesh; shared layers gather the whole prefix")
         ids = _token_ids(config, num_users, max(lengths))
         ids_by_slot = {s: ids[s % num_users] for s in range(num_slots)}
         shared_layers = sum(t == "shared" for t in _PRESEND_INDEXER_TYPES)
         real_chunks = sum(not c.is_empty for chunks in forwards for c in chunks)
         shared_steps = shared_layers * real_chunks
 
-        hidden, pushes, builds = {}, {}, {}
+        hidden, sends, builds = {}, {}, {}
         for presend, offset in ((True, 0), (False, num_users)):
             planner.presend = presend
-            planner.pushes.clear()
+            planner.dispatches.clear()
             planner.builds = 0
             for chunks in forwards:
                 chunks = [
@@ -885,16 +885,16 @@ def test_glm_packed_presend_matches_inline_push(variant, config_only, mesh_devic
                         hidden[(c.slot_id, c.actual_start)] = _chunk_real_rows(
                             out, k, FORWARD_CHUNKS, c, sp, chunk_local
                         )
-            pushes[presend] = dict(planner.pushes)
+            sends[presend] = dict(planner.dispatches)
             builds[presend] = planner.builds
             logger.info(
-                f"[presend={presend}] pushes {pushes[presend]}, {builds[presend]} plans built over {shared_steps} "
+                f"[presend={presend}] sends {sends[presend]}, {builds[presend]} plans built over {shared_steps} "
                 "shared steps"
             )
         planner.presend = True
         # Every shared step got its prefix from the step before it (the first from the last full layer's last chunk).
-        assert pushes[True] == {"PREFIX": shared_steps, "REST": shared_steps}, pushes[True]
-        assert pushes[False] == {"ALL": shared_steps}, pushes[False]
+        assert sends[True] == {"PREFIX": shared_steps, "REST": shared_steps}, sends[True]
+        assert sends[False] == {"ALL": shared_steps}, sends[False]
         # One plan per chunk of each forward, reused by every shared layer (not rebuilt chunk after chunk per layer).
         assert builds == {True: real_chunks, False: real_chunks}, builds
 
@@ -909,7 +909,7 @@ def test_glm_packed_presend_matches_inline_push(variant, config_only, mesh_devic
                 failures.append(f"slot {slot} @{start} hidden PCC {pcc:.6f} < {INTERLEAVED_PCC}")
         kv_slots = _read_user_slots(kvpe_cache, mesh_device, NUM_LAYERS, num_slots)
         idx_slots = _read_user_slots(index_kv_cache, mesh_device, full_indexer_rank(config, NUM_LAYERS), num_slots)
-        # KV through the first shared layer comes from layers that read no pushed rows, so it must not move at all.
+        # KV through the first shared layer comes from layers that read no sent rows, so it must not move at all.
         first_shared = _PRESEND_INDEXER_TYPES.index("shared")
         for u in range(num_users):
             for name, slots in (("kvpe", kv_slots), ("indexer_k", idx_slots)):
@@ -1646,8 +1646,8 @@ def test_glm_packed_pipeline_matches_one_rank(variant, config_only, mesh_device,
     layer, with the activation and every chunk's GLM-5.3 indexer indices handed from rank 0 to rank 1 the way the
     runner's D2D sockets hand them over (the same per-chip tensors).
 
-    Rank 0 acks through a real D2H service: one 12 B (slot, start, end) record per non-empty chunk per layer, each
-    chunk's records contiguous and in pack order (#63438's packed contract), all after the forward's KV writes.
+    Rank 0 acks through a real D2H service: one 12 B (slot, start, end) record per non-empty chunk per layer, layer by
+    layer in pack order, each after its chunk's KV write.
 
     Eager: the split must be bit-exact against one rank holding every layer (same programs on the same inputs).
     Traced: the ranks replay their captures (per-chunk metadata, MoE padding config, persistent input and indices
@@ -1753,6 +1753,7 @@ def test_glm_packed_pipeline_matches_one_rank(variant, config_only, mesh_device,
                 r.capture_trace(caches)
             warm = _read_d2h_records(d2h, ranks[0].warmup_ack_count())
             logger.info(f"[pipeline] drained {len(warm)} warm-up D2H records")
+            assert set(warm) == {(INVALID_SLOT, 0, 0)}, f"warm-up D2H records name a chunk: {set(warm)}"
 
         for f, chunks in enumerate(forwards):
             logger.info(f"[pipeline {'traced' if traced else 'eager'}] forward {f}: {chunks}")
@@ -1762,13 +1763,17 @@ def test_glm_packed_pipeline_matches_one_rank(variant, config_only, mesh_device,
             if not traced:
                 ttnn.deallocate(out)
             assert ranks[1].prefill_forward(act, rank_caches[1], chunks, indexer_indices=idx) is None
+            # Layer by layer in pack order. The full-capture fallback (short of trace region) sends
+            # (INVALID_SLOT, 0, 0) for empty positions; skip those as the LayerAckService does.
             want = [
                 (c.slot_id, c.actual_start, c.actual_end)
+                for _ in range(acks_per_chunk)
                 for c in chunks
                 if not c.is_empty
-                for _ in range(acks_per_chunk)
             ]
-            got = _read_d2h_records(d2h, len(want))
+            got = []
+            while len(got) < len(want):
+                got += [r for r in _read_d2h_records(d2h, len(want) - len(got)) if r != (INVALID_SLOT, 0, 0)]
             assert got == want, f"forward {f}: D2H records {got} != {want}"
         if traced:
             # Eager reference on the same two models (their host-scalar programs, not the captured ones), slots 4..7.

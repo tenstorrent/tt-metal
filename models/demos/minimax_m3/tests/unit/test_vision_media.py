@@ -11,8 +11,11 @@ import numpy as np
 import pytest
 import torch
 
+from models.common.multimedia_store.reader import FetchRequest, Missing, StoreUnavailable
+from models.demos.common.prefill.media.stub_keys import stub_media_key
 from models.demos.minimax_m3.multimodal import format as media_format
 from models.demos.minimax_m3.multimodal.media import IMAGE_END, IMAGE_START, M3Image, MiniMaxM3Media
+from models.demos.minimax_m3.multimodal.stub_reader import StubEmbeddingReader
 
 CONFIG = {
     "image_token_index": 200025,
@@ -391,3 +394,24 @@ def test_load_rejects_bad_warmup_sizes(tmp_path, expect_error, warmup_sizes, mes
     """A warmup_sizes that is not a list of resized image sizes raises ValueError before load imports ttnn."""
     with expect_error(ValueError, message):
         MiniMaxM3Media(CONFIG).load(None, str(tmp_path), "image", {"warmup_sizes": warmup_sizes})
+
+
+def test_stub_reader_serves_stub_keys(expect_error):
+    reader = StubEmbeddingReader(64, max_bytes=3 * media_format.stored_nbytes(6, 64))
+    key = stub_media_key(6, 0)
+    value = reader.fetch(key)
+    assert media_format.embeddings(value, 64).shape == (6, 64)
+    assert bytes(value) == bytes(reader.fetch(key)) != bytes(reader.fetch(stub_media_key(6, 1)))
+    head, rest = reader.fetch_batch([FetchRequest(key, 0, 16), FetchRequest(key, 16)])
+    assert bytes(head) + bytes(rest) == bytes(value)
+    reader.fetch(stub_media_key(6, 2))
+    reader.fetch(stub_media_key(6, 3))
+    assert list(reader._values) == [key, stub_media_key(6, 2), stub_media_key(6, 3)], "least recently used goes first"
+    reader.fetch(stub_media_key(6, 4))
+    assert key not in reader._values and bytes(reader.fetch(key)) == bytes(value)
+    for key in (bytes(32), b"\0"):
+        with expect_error(Missing, key.hex()):
+            reader.fetch(key)
+    reader.close()
+    with expect_error(StoreUnavailable, "closed"):
+        reader.size(stub_media_key(6, 0))
