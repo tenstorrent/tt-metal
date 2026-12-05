@@ -1,0 +1,76 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
+# SPDX-License-Identifier: Apache-2.0
+"""b2-moeblock: the fused ``moe_front`` (router + shared expert + x rows in ONE program) and b2-experts' R1 (the fused routed tail) in the model.
+
+The front is the DEFAULT for every ``MoeShard`` (fp32 partials = the strict router-id gate, ``RESULT.md`` of b2-moeblock section 9);
+``QWEN4_MOE_FRONT=0`` keeps the stock chain.  With the front on, the stock chain's router / shared weights are NOT uploaded (``front_keep_stock=False``:
+DRAM x1, not x2) and the front's per-layer output tensors are shared across the layers of a model (they are consumed before the next layer's
+front runs, in one command queue): ``QWEN4_MOE_FRONT_KEEP_STOCK=1`` keeps the stock chain built too (``MoeBlock.use_front`` A/B in one process).
+
+``QWEN4_EXPERTS_R1=1`` (default off; independent of the front) replaces fill + fast reduce + combine add by the ONE fused tail op (``fused/experts_tail``, the
+shared partial is folded in) and runs the experts in LoFi with the 1/0.991 gain trim; the tail's persistent output (= the block partial) is shared
+by the layers of a model.
+"""
+
+from __future__ import annotations
+
+import os
+
+import ttnn
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import moe_block as mb
+
+ENV = "QWEN4_MOE_FRONT"
+ENV_R1 = "QWEN4_EXPERTS_R1"
+OUTPUTS = (
+    "idx",
+    "scores",
+    "idx_l1",
+    "scores_l1",
+    "x_rows",
+    "shared",
+    "dbg",
+)  # status stays per layer (its records are the diagnosis)
+
+
+def enabled() -> bool:
+    return os.environ.get(ENV, "1") == "1"
+
+
+def r1_enabled() -> bool:
+    return os.environ.get(ENV_R1, "0") == "1"
+
+
+def experts_fidelity(requested: str) -> str:
+    """R1 needs LoFi experts (the fused tail trims LoFi's 0.991 gain); an explicit non-default request is kept."""
+    return "LoFi" if r1_enabled() and requested == "HiFi4" else requested
+
+
+def block_opts() -> mb.BlockOpts:
+    """The ``BlockOpts`` of one ``MoeShard``'s block."""
+    kw = dict(r1=r1_enabled())
+    if enabled():
+        kw.update(
+            fused_front=True, front_partial="fp32", front_keep_stock=os.environ.get(ENV + "_KEEP_STOCK", "0") == "1"
+        )
+    return mb.BlockOpts(**kw)
+
+
+def _alias(pool, key, obj, names) -> None:
+    first = pool.get(key)
+    if first is None:
+        pool[key] = {n: getattr(obj, n) for n in names}
+        return
+    for n in names:
+        ttnn.deallocate(getattr(obj, n))
+        setattr(obj, n, first[n])
+
+
+def share_outputs(build, blk) -> None:
+    """Alias the persistent output tensors of ``blk`` (a ``MoeBlock``) onto the first layer's.  The front's (scratch consumed inside the block: 40 layers x
+    ~0.3 MB DRAM and 80 L1 shards on the drain core -> one set) are shared by every slice model of the build; R1's tail output IS the block's partial (an
+    all-reduce seam reads it, and the lockstep harness holds the 4 slice models' partials at once): one per chip, shared by the layers of that model.
+    """
+    if blk.front is not None:
+        _alias(build.shared, "front_out", blk.front, OUTPUTS)
+    if blk.tail is not None:
+        _alias(build.shared, ("tail_out", build.chip), blk.tail, ("out",))

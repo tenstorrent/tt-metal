@@ -29,7 +29,7 @@ import torch
 
 import ttnn
 from models.demos.blackhole.qwen4_35b_a3b import gdn_dims as D
-from models.demos.blackhole.qwen4_35b_a3b.ttnn import gdn_p3
+from models.demos.blackhole.qwen4_35b_a3b.ttnn import gdn_p3, moe_front_flag
 from models.demos.blackhole.qwen4_35b_a3b.ttnn import qsa_stock as qs
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import experts_stock as es
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import gdn_step as gs
@@ -346,9 +346,9 @@ class MoeShard:
         self.bw = block_weights_from_files(cfg, unit, chip)
         self.se = FileExperts(
             mesh, self.geo, unit, chip if experts_chip is None else experts_chip,
-            math_fidelity=getattr(ttnn.MathFidelity, experts_fidelity),
+            math_fidelity=getattr(ttnn.MathFidelity, moe_front_flag.experts_fidelity(experts_fidelity)),
         )  # fmt: skip
-        self.blk = mb.MoeBlock(mesh, self.se, self.bw, chip, mb.BlockOpts())
+        self.blk = mb.MoeBlock(mesh, self.se, self.bw, chip, moe_front_flag.block_opts())
 
     def partial(self, x, keep_routing=False):
         """x [1,1,32,2048] bf16 TILE (the HC-mlp read output) -> the chip's PARTIAL [1,1,32,2048] bf16 DRAM."""
