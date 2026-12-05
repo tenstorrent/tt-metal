@@ -168,6 +168,45 @@ ALWI void state_pop() {
         CircularBuffer(cb_stateb).pop_front(split_tiles);
     }
 }
+// The last GDN_OUT_SPLIT_TILES tiles of the new state go out on a second CB pair (cb_snewb / cb_outsb, one allocation
+// like cb_snew / cb_outs), written to DRAM by the reader RISC on NoC 1; the others on cb_snew / cb_outs (writer RISC,
+// NoC 0)
+#ifndef GDN_OUT_SPLIT_TILES
+#define GDN_OUT_SPLIT_TILES 0
+#endif
+constexpr uint32_t cb_snewb = 32, cb_outsb = 33;
+constexpr uint32_t out_split = GDN_OUT_SPLIT_TILES, snew_a_tiles = head_state_tiles - out_split;
+ALWI uint32_t snew_cb(uint32_t t) { return t < snew_a_tiles ? cb_snew : cb_snewb; }
+ALWI uint32_t snew_idx(uint32_t t) { return t < snew_a_tiles ? t : t - snew_a_tiles; }
+ALWI void outs_reserve() {
+    CircularBuffer(cb_outs).reserve_back(snew_a_tiles);  // the writers have drained the previous item's state
+    CircularBuffer(cb_snew).reserve_back(snew_a_tiles);
+    if constexpr (out_split) {
+        CircularBuffer(cb_outsb).reserve_back(out_split);
+        CircularBuffer(cb_snewb).reserve_back(out_split);
+    }
+}
+ALWI void snew_push() {
+    CircularBuffer(cb_snew).push_back(snew_a_tiles);
+    if constexpr (out_split) {
+        CircularBuffer(cb_snewb).push_back(out_split);
+    }
+}
+ALWI void snew_wait() {
+    CircularBuffer(cb_snew).wait_front(snew_a_tiles);
+    if constexpr (out_split) {
+        CircularBuffer(cb_snewb).wait_front(out_split);
+    }
+}
+// the new state is read back (pop snew) and handed to the writer RISCs (push outs: same bytes)
+ALWI void snew_to_outs() {
+    CircularBuffer(cb_snew).pop_front(snew_a_tiles);
+    CircularBuffer(cb_outs).push_back(snew_a_tiles);
+    if constexpr (out_split) {
+        CircularBuffer(cb_snewb).pop_front(out_split);
+        CircularBuffer(cb_outsb).push_back(out_split);
+    }
+}
 constexpr uint32_t eps_bits = 0x358637BD;       // 1e-6f: l2 norm eps and RMS_NORM_EPS
 constexpr uint32_t qk_scale_bits = 0x3DB504F3;  // 128^-0.5
 constexpr uint32_t one_bits = 0x3F800000, twenty_bits = 0x41A00000;
@@ -450,8 +489,12 @@ ALWI void recurrence(bool first, bool last) {
         CircularBuffer(cb_krow).wait_front(head_tiles);
         CircularBuffer(cb_qrow).wait_front(head_tiles);
         CircularBuffer(cb_qkv).wait_front(head_tiles);
-        CircularBuffer(cb_outs).reserve_back(head_state_tiles);
-        CircularBuffer(cb_outs).push_back(head_state_tiles);
+        CircularBuffer(cb_outs).reserve_back(snew_a_tiles);
+        CircularBuffer(cb_outs).push_back(snew_a_tiles);
+        if constexpr (out_split) {
+            CircularBuffer(cb_outsb).reserve_back(out_split);
+            CircularBuffer(cb_outsb).push_back(out_split);
+        }
         fake_push(cb_osend, head_tiles);
         state_pop();
         CircularBuffer(cb_decay).pop_front(1);
@@ -561,8 +604,7 @@ ALWI void recurrence(bool first, bool last) {
 
     CircularBuffer(cb_kcol).wait_front(head_tiles);
     CircularBuffer(cb_deltab).wait_front(head_tiles);
-    CircularBuffer(cb_outs).reserve_back(head_state_tiles);  // the writer has drained the previous item's state
-    CircularBuffer(cb_snew).reserve_back(head_state_tiles);
+    outs_reserve();
     pack_reconfig_data_format(cb_snew);
     // 3 state tiles per DST section (slot 3 holds the decay): tile t = (i, j) = (t / 4, t % 4)
     for (uint32_t t0 = 0; t0 < (abl_p3 ? 3 : head_state_tiles); t0 += 3) {
@@ -586,11 +628,11 @@ ALWI void recurrence(bool first, bool last) {
         tile_regs_commit();
         tile_regs_wait();
         for (uint32_t s = 0; s < n; ++s) {
-            pack_tile(s, cb_snew);
+            pack_tile(s, snew_cb(t0 + s));
         }
         tile_regs_release();
     }
-    CircularBuffer(cb_snew).push_back(head_state_tiles);
+    snew_push();
     if (last) {
         CircularBuffer(cb_kcol).pop_front(head_tiles);
     }
@@ -600,14 +642,14 @@ ALWI void recurrence(bool first, bool last) {
     CircularBuffer(cb_beta).pop_front(1);
     CircularBuffer(cb_mask).pop_front(1);
 
-    CircularBuffer(cb_snew).wait_front(head_state_tiles);
+    snew_wait();
     reconfig_data_format<SrcOrder::Reverse>(cb_qrow, cb_snew);
     matmul_init(cb_qrow, cb_snew);
     pack_reconfig_data_format(cb_osend);
     tile_regs_acquire();
     for (uint32_t j = 0; j < head_tiles; ++j) {
         for (uint32_t i = 0; i < (abl_p4 ? 1 : head_tiles); ++i) {
-            matmul_tiles(cb_qrow, cb_snew, i, i * head_tiles + j, j);
+            matmul_tiles(cb_qrow, snew_cb(i * head_tiles + j), i, snew_idx(i * head_tiles + j), j);
         }
     }
     binop_with_scalar_tile_init();
@@ -622,8 +664,7 @@ ALWI void recurrence(bool first, bool last) {
     }
     CircularBuffer(cb_osend).push_back(head_tiles);
     tile_regs_release();
-    CircularBuffer(cb_snew).pop_front(head_state_tiles);
-    CircularBuffer(cb_outs).push_back(head_state_tiles);  // same bytes as cb_snew: hands the new state to the writer
+    snew_to_outs();
     if (last) {
         CircularBuffer(cb_qrow).pop_front(head_tiles);
     }

@@ -23,6 +23,7 @@ import torch
 import ttnn
 from models.demos.blackhole.qwen4_35b_a3b.config import LINEAR, Qwen4Config
 from models.demos.blackhole.qwen4_35b_a3b.ttnn import embedding_head as eh
+from models.demos.blackhole.qwen4_35b_a3b.ttnn import gdn_p3
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.hc_stock import HCStock
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.hcdense_consts import SNAPSHOT
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.weights import Unit
@@ -315,4 +316,5 @@ def _rope_tables(cfg: Qwen4Config, length: int):
 
 
 def default_layer_factory(spec) -> ConverterLayer:
+    gdn_p3.configure()  # QWEN4_GDN_P3=1: the p3 gdn_step preset (before the layer module imports gdn_step)
     return ConverterLayer(spec, layer_impl())

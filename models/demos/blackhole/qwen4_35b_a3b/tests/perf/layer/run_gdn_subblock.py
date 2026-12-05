@@ -93,8 +93,8 @@ try:
             y=pcc(y.float(), y_o), new_resid=pcc(new, new_o),
             new_resid_vs_original=pcc(new, new_full) if full4 else None,
             y_vs_original=pcc(y.float(), full_o) if full4 else None,
-            state=[round(pcc(L.download(sh.state, (32, 8, 128, 128)), orc.state_slice(c)), 6) for c, sh in enumerate(shards)],
-            state_vs_original=[round(pcc(L.download(sh.state, (32, 8, 128, 128)), orc.full_state_slice(c)), 6) for c, sh in enumerate(shards)] if full4 else None,
+            state=[round(pcc(sh.state_host(), orc.state_slice(c)), 6) for c, sh in enumerate(shards)],
+            state_vs_original=[round(pcc(sh.state_host(), orc.full_state_slice(c)), 6) for c, sh in enumerate(shards)] if full4 else None,
             finite=bool(torch.isfinite(new).all()),
         )  # fmt: skip
         rec(**row)

@@ -34,6 +34,11 @@
 #ifndef GDN_STATE_SPLIT_TILES
 #define GDN_STATE_SPLIT_TILES 0
 #endif
+// the last GDN_OUT_SPLIT_TILES tiles of every item's new state are written by the reader RISC on NoC 1 (second CB pair,
+// see compute.cpp); this RISC writes the others from cb_outs
+#ifndef GDN_OUT_SPLIT_TILES
+#define GDN_OUT_SPLIT_TILES 0
+#endif
 
 namespace {
 constexpr uint32_t cb_state = 7, cb_outs = 25, cb_outg = 26, cb_osend = 30, cb_om = 31;
@@ -45,6 +50,7 @@ constexpr bool state_head_major = GDN_STATE_HEAD_MAJOR;
 #endif
 constexpr uint32_t value_heads = GDN_VALUE_HEADS, head_tiles = 4, head_state_tiles = 16;
 constexpr uint32_t state_read_tiles = head_state_tiles - GDN_STATE_SPLIT_TILES;
+constexpr uint32_t state_write_tiles = head_state_tiles - GDN_OUT_SPLIT_TILES;
 #ifndef GDN_ABLATE
 #define GDN_ABLATE 0
 #endif
@@ -138,9 +144,9 @@ void kernel_main() {
         }
 
         if constexpr (!GDN_STATE_WRITE_IN_READER) {
-            CircularBuffer(cb_outs).wait_front(head_state_tiles);
+            CircularBuffer(cb_outs).wait_front(state_write_tiles);
             if constexpr (state_chunk) {
-                for (uint32_t c = 0; c < (skip_state_write ? 0 : head_state_tiles * fp32_tile_bytes / state_chunk);
+                for (uint32_t c = 0; c < (skip_state_write ? 0 : state_write_tiles * fp32_tile_bytes / state_chunk);
                      ++c) {
                     noc.async_write(
                         CircularBuffer(cb_outs),
@@ -151,7 +157,7 @@ void kernel_main() {
                              item_page(lane, head, rows) * head_state_tiles + c * (state_chunk / fp32_tile_bytes)});
                 }
             } else {
-                for (uint32_t t = 0; t < (skip_state_write ? 0 : head_state_tiles); ++t) {
+                for (uint32_t t = 0; t < (skip_state_write ? 0 : state_write_tiles); ++t) {
                     noc.async_write(
                         CircularBuffer(cb_outs),
                         state,
@@ -161,7 +167,7 @@ void kernel_main() {
                 }
             }
             noc.async_write_barrier();
-            CircularBuffer(cb_outs).pop_front(head_state_tiles);
+            CircularBuffer(cb_outs).pop_front(state_write_tiles);
         }
         GDN_STAMP(40 + item);
     }

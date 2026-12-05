@@ -124,7 +124,7 @@ try:
             gdn_block=pcc(L.download(blk, (32, 2048)), block_o) if not d else None,
             gdn_partial=[round(pcc(p, q), 6) for p, q in zip(parts, pa_o)],
             gdn_y=pcc(ya.float(), sum(pa_o[:NS])), R1=pcc(R1_t, R1_o), R1_vs_original=pcc(R1_t, R1_orig) if R1_orig is not None else None,
-            gdn_state=[round(pcc(L.download(sh.state, (32, 8, 128, 128)), gorc.state_slice(c)), 6) for c, sh in enumerate(gdn)],
+            gdn_state=[round(pcc(sh.state_host(), gorc.state_slice(c)), 6) for c, sh in enumerate(gdn)],
             moe_x=pcc(xm_t, xm_o_same), moe_x_indep=pcc(xm_t, xm_o),
             moe_partial=[round(pcc(p, q), 6) for p, q in zip(pm, pm_o)],
             moe_y=pcc(ym.float(), ym_o), R2_same_input=pcc(R2_t, R2_same), R2_independent=pcc(R2_t, R2_o),
