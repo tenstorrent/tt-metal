@@ -10,7 +10,7 @@
 # Options: --tests  run the plugin tests/tt smoke suite against the live server
 #          --keep   leave the server running after the probe (YOU must stop it; never leave it idle)
 #          --probe-only  skip the plugin suite (default)
-# Env: SERVED_CHECK=1 (tools/served_check.py); EVAL_CMD="..." runs an eval in eval_env against the live server ($URL,
+# Env: SERVED_CHECK=1 (tools/served_check.py); HEARTBEAT_S (60: a metrics line while the server progresses); EVAL_CMD="..." runs an eval in eval_env against the live server ($URL,
 #      $MODEL_NAME exported), output in eval.log, before the server stops
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -154,12 +154,30 @@ if [ $RUN_TESTS = 1 ]; then
       ${PYTEST_ARGS:-} 2>&1 | tee "$OUT/pytest.log" )
   [ ${PIPESTATUS[0]} = 0 ] || RC=1
 fi
+heartbeat() {   # one line per HEARTBEAT_S while the server makes progress (generated tokens or finished requests grew):
+  # a stuck server prints nothing, so devjob's hang watchdog (HANG_S) still fires on a real hang during a quiet eval
+  local p_gen=-1 p_fin=-1 p_t=$(date +%s)
+  while sleep "${HEARTBEAT_S:-60}"; do
+    local m; m=$(curl -sf --max-time 10 "http://localhost:$PORT/metrics") || continue
+    local run gen fin now
+    run=$(awk '/^vllm:num_requests_running[{ ]/{s+=$NF} END{printf "%d", s}' <<<"$m")
+    gen=$(awk '/^vllm:generation_tokens_total[{ ]/{s+=$NF} END{printf "%d", s}' <<<"$m")
+    fin=$(awk '/^vllm:request_success_total[{ ]/{s+=$NF} END{printf "%d", s}' <<<"$m")
+    now=$(date +%s)
+    if [ "$gen" != "$p_gen" ] || [ "$fin" != "$p_fin" ]; then
+      [ $p_gen -ge 0 ] && echo "[heartbeat] $(date -u +%H:%M:%S) running $run finished $fin generated $gen tok ($(( (gen - p_gen) / (now - p_t > 0 ? now - p_t : 1) )) tok/s)"
+      p_gen=$gen; p_fin=$fin; p_t=$now
+    fi
+  done
+}
 if [ -n "${EVAL_CMD:-}" ]; then   # an eval against the live server (eval_env; URL / MODEL exported), then the server stops
   TE=$(date +%s)
+  heartbeat & HBPID=$!
   ( export URL="http://127.0.0.1:$PORT/v1" MODEL_NAME="$SERVED"; source "$BRINGUP/eval_env/bin/activate" && bash -c "$EVAL_CMD" ) \
      2>&1 | tee "$OUT/eval.log"
   [ ${PIPESTATUS[0]} = 0 ] || RC=1
   echo "[serve_run] eval wall $(( $(date +%s) - TE ))s"
+  kill $HBPID 2>/dev/null; wait $HBPID 2>/dev/null
 fi
 echo "[serve_run] steps run in $(( $(date +%s) - T0 ))s total, rc=$RC"
 if [ $KEEP = 1 ]; then echo "[serve_run] --keep: server pid $SPID left running (stop it yourself)"; fi
