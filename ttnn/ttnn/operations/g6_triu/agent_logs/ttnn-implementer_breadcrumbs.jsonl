@@ -1,0 +1,1 @@
+{"event":"test_run","status":"pass","tests":"tests/ttnn/unit_tests/operations/g6_triu/ (29, normal+--dev), eval/golden_tests/g6_triu (23)","perf_ns":{"c1":3720,"c2":35956,"c3":2487,"c4":3776},"cores":{"c1":110,"c2":110,"c3":1},"ts":"2026-12-05T04:00:05+01:00"}
