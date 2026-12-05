@@ -411,49 +411,43 @@ std::vector<RankBindingConfig> extract_rank_bindings(
 /**
  * @brief Collect one string from every MPI rank on rank 0, indexed by rank; other ranks get an empty vector.
  *
- * Every rank takes part in the exchange and the final barrier, even with an empty string, so rank 0 cannot block on
- * recv while another rank returns early. Each caller passes its own pair of tags.
+ * Every rank must call this, even with an empty string. gather needs the same length from every rank, so each string is
+ * padded to the longest one and cut back to its own length on rank 0.
  */
 std::vector<std::string> gather_strings_to_root(
     const std::shared_ptr<tt::tt_metal::distributed::multihost::DistributedContext>& distributed_context,
-    const std::string& mine,
-    tt::tt_metal::distributed::multihost::Tag size_tag,
-    tt::tt_metal::distributed::multihost::Tag payload_tag) {
+    const std::string& mine) {
     using namespace tt::tt_metal::distributed::multihost;
     constexpr int root_rank = 0;
-    const auto my_rank = *distributed_context->rank();
-    const auto world_size = *distributed_context->size();
+    const auto world_size = static_cast<std::size_t>(*distributed_context->size());
     if (world_size == 1) {
         return {mine};
     }
 
-    std::vector<std::string> gathered;
-    if (my_rank == root_rank) {
-        gathered.push_back(mine);
-        for (int r = 1; r < static_cast<int>(world_size); ++r) {
-            std::size_t size = 0;
-            distributed_context->recv(
-                ttsl::Span<std::byte>(reinterpret_cast<std::byte*>(&size), sizeof(size)), Rank{r}, size_tag);
-            std::vector<char> buf(size);
-            if (size > 0) {
-                distributed_context->recv(
-                    ttsl::as_writable_bytes(ttsl::Span<uint8_t>(reinterpret_cast<uint8_t*>(buf.data()), buf.size())),
-                    Rank{r},
-                    payload_tag);
-            }
-            gathered.emplace_back(buf.begin(), buf.end());
-        }
-    } else {
-        std::size_t size = mine.size();
-        distributed_context->send(
-            ttsl::Span<std::byte>(reinterpret_cast<std::byte*>(&size), sizeof(size)), Rank{root_rank}, size_tag);
-        if (size > 0) {
-            std::vector<uint8_t> bytes(mine.begin(), mine.end());
-            distributed_context->send(
-                ttsl::as_writable_bytes(ttsl::Span<uint8_t>(bytes.data(), bytes.size())), Rank{root_rank}, payload_tag);
-        }
+    std::size_t my_size = mine.size();
+    std::vector<std::size_t> sizes(world_size);
+    distributed_context->all_gather(
+        ttsl::as_writable_bytes(ttsl::Span<std::size_t>(&my_size, 1)),
+        ttsl::as_writable_bytes(ttsl::Span<std::size_t>(sizes.data(), sizes.size())));
+    const std::size_t width = *std::max_element(sizes.begin(), sizes.end());
+
+    const bool is_root = *distributed_context->rank() == root_rank;
+    std::string padded = mine;
+    padded.resize(width);
+    std::string all(is_root ? width * world_size : 0, '\0');
+    if (width > 0) {
+        distributed_context->gather(
+            ttsl::as_writable_bytes(ttsl::Span<char>(padded.data(), padded.size())),
+            ttsl::as_writable_bytes(ttsl::Span<char>(all.data(), all.size())),
+            Rank{root_rank});
     }
-    distributed_context->barrier();
+    if (!is_root) {
+        return {};
+    }
+    std::vector<std::string> gathered;
+    for (std::size_t r = 0; r < world_size; ++r) {
+        gathered.push_back(all.substr(r * width, sizes[r]));
+    }
     return gathered;
 }
 
@@ -469,7 +463,6 @@ std::vector<std::string> gather_strings_to_root(
 void gather_mock_cluster_desc_paths(
     const std::shared_ptr<tt::tt_metal::distributed::multihost::DistributedContext>& distributed_context,
     std::map<int, std::string>& mpi_rank_to_path) {
-    using namespace tt::tt_metal::distributed::multihost;
     std::string my_path;
     const char* my_path_env = std::getenv("TT_METAL_MOCK_CLUSTER_DESC_PATH");
     if (my_path_env && std::strlen(my_path_env) > 0) {
@@ -481,7 +474,7 @@ void gather_mock_cluster_desc_paths(
         }
     }
 
-    const auto paths = gather_strings_to_root(distributed_context, my_path, Tag{100}, Tag{101});
+    const auto paths = gather_strings_to_root(distributed_context, my_path);
     for (std::size_t r = 0; r < paths.size(); ++r) {
         if (!paths[r].empty()) {
             mpi_rank_to_path[static_cast<int>(r)] = paths[r];
@@ -529,13 +522,12 @@ std::vector<int> usable_logical_cores(const std::string& exclude) {
 std::map<std::string, std::vector<int>> gather_host_cores(
     const std::shared_ptr<tt::tt_metal::distributed::multihost::DistributedContext>& distributed_context,
     const std::string& exclude) {
-    using namespace tt::tt_metal::distributed::multihost;
     std::string mine = get_actual_hostname("localhost");
     for (int core : usable_logical_cores(exclude)) {
         mine += " " + std::to_string(core);
     }
     std::map<std::string, std::vector<int>> host_cores;
-    for (const auto& entry : gather_strings_to_root(distributed_context, mine, Tag{102}, Tag{103})) {
+    for (const auto& entry : gather_strings_to_root(distributed_context, mine)) {
         std::istringstream fields(entry);
         std::string hostname;
         fields >> hostname;
