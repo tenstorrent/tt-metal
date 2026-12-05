@@ -10,8 +10,7 @@
 // the host, where UMD reads them. Each event has a 16-bit type and a 16-bit source. Shared by host and firmware.
 //
 // These values are a contract with tt-system-firmware lib/tenstorrent/bh_arc/device_events.h (EVENT_TYPE_*,
-// EVENT_SOURCE_*) and device_events.c (TILE_RECORD_MAGIC, PMM_*), and the source layout with tt-umd
-// tt-umd-workload/api/tt-umd-workload/device_event_source.hpp. Change them only together with those files.
+// EVENT_SOURCE_*) and device_events.c (TILE_RECORD_MAGIC, PMM_*). Change them only together with those files.
 
 // A type's range says who assigns it, so producers cannot collide:
 //   0x0000-0x0FFF  ARC firmware
@@ -48,7 +47,8 @@ constexpr uint32_t tile_event_record_alignment = 512;
 
 // ARC's PMM (power management messaging) block. With NOC translation on, ARC has these coordinates on both NOCs. A
 // message selects its sender's mailbox word by the NOC0 x/y it carries; the word keeps the message's low 16 bits. ARC
-// drops a message whose x/y is outside the grid.
+// drops a message whose x/y is outside the grid. All RISCs of a tile share its word, so a tile has one record in
+// flight: a second message replaces the first until ARC takes it.
 constexpr uint32_t arc_noc_x = 8;
 constexpr uint32_t arc_noc_y = 0;
 constexpr uint32_t arc_pmm_message_addr = 0x80400000;
@@ -64,9 +64,11 @@ constexpr uint32_t arc_pmm_message_coord_mask = 0x3F;
 constexpr uint32_t arc_pmm_flag0 = 1u << 12;
 constexpr uint32_t arc_pmm_message_data_mask = 0xFF;
 
+static_assert((tile_event_record_alignment & (tile_event_record_alignment - 1)) == 0);
+
 // Whether a record at record_addr can be announced: aligned, and below 128 KB so its address fits the data bits.
 constexpr bool arc_pmm_record_addr_fits(uint32_t record_addr) {
-    return record_addr % tile_event_record_alignment == 0 &&
+    return (record_addr & (tile_event_record_alignment - 1)) == 0 &&
            record_addr / tile_event_record_alignment <= arc_pmm_message_data_mask;
 }
 

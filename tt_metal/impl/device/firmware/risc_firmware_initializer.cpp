@@ -224,6 +224,9 @@ void RiscFirmwareInitializer::run_launch_phase(const std::set<tt::ChipId>& devic
     if (!cluster_.is_mock_or_emulated()) {
         terminate_active_ethernet_cores_on_all_chips();
 
+        // Before any firmware starts, since a reader sees only the events that arrive after it.
+        device_events_ = std::make_unique<internal::DeviceEventListener>(
+            *cluster_.get_driver(), device_ids, device_event_handlers(descriptor_->metal_context()));
         for (tt::ChipId device_id : device_ids) {
             ClearNocData(descriptor_->env_impl(), device_id);
             // Wait for base FW to finish its eth_init() on all idle ETH cores before
@@ -255,8 +258,6 @@ void RiscFirmwareInitializer::run_launch_phase(const std::set<tt::ChipId>& devic
                 throw;
             }
         }
-        device_events_ = std::make_unique<internal::DeviceEventListener>(
-            *cluster_.get_driver(), device_ids, device_event_handlers(descriptor_->metal_context()));
     }
     initialized_ = true;
 }

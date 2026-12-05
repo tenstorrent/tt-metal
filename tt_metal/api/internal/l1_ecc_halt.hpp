@@ -24,12 +24,12 @@ namespace tt::tt_metal::internal {
 // silicon, unless TT_METAL_DISABLE_L1_ECC_HALT=1, also reads the watched chips' halt records
 // (l1_ecc_halt_slot_t::record) once the wait has been stalled for about 10 s, and every 10 s after that, and reports a
 // halted Tensix BRISC as a device error.
-class L1EccHaltWatch {
+class DeviceErrorWatch {
 public:
     // Watches one chip.
-    L1EccHaltWatch(MetalContext& ctx, ChipId device_id);
+    DeviceErrorWatch(MetalContext& ctx, ChipId device_id);
     // Watches the mesh's chips. A null mesh_device disables the watch.
-    explicit L1EccHaltWatch(const distributed::MeshDevice* mesh_device);
+    explicit DeviceErrorWatch(const distributed::MeshDevice* mesh_device);
 
     // Call on every iteration of the wait that has not finished yet. Reads the device only once the wait has been
     // stalled for a while (see above). Throws on a device error.

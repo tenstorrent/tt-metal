@@ -86,14 +86,6 @@ protected:
         return workload;
     }
 
-    tt_cxy_pair arc_target() {
-        const auto arc = MetalContext::instance()
-                             .get_cluster()
-                             .get_soc_desc(test_target_.chip)
-                             .get_cores(tt::CoreType::ARC, tt::CoordSystem::TRANSLATED);
-        return tt_cxy_pair(test_target_.chip, arc.at(0).x, arc.at(0).y);
-    }
-
     uint64_t halt_record_addr() {
         const auto& hal = MetalContext::instance().hal();
         return hal.get_dev_addr(HalProgrammableCoreType::TENSIX, HalL1MemAddrType::L1_ECC_HALT) +
@@ -105,7 +97,7 @@ protected:
     void expect_check_reports(const std::string& text) {
         get_shared_devices().needs_recovery = true;
         EXPECT_THAT(
-            [&] { internal::L1EccHaltWatch(devices_[0].get()).check_now(); },
+            [&] { internal::DeviceErrorWatch(devices_[0].get()).check_now(); },
             ThrowsMessage<std::runtime_error>(HasSubstr(text)));
     }
 
@@ -186,7 +178,7 @@ TEST_F(L1EccHaltTest, UnpopulatedRowErrorsAreIgnored) {
     EXPECT_EQ(int_no, 0u) << "BRISC interrupt left latched";
     // The DBEs raised IRQ 3, and only the handler's clear drops it.
     EXPECT_EQ(irq3, 0u) << "IRQ 3 still raised: the handler did not run";
-    EXPECT_NO_THROW(internal::L1EccHaltWatch(devices_[0].get()).check_now());
+    EXPECT_NO_THROW(internal::DeviceErrorWatch(devices_[0].get()).check_now());
     EXPECT_FALSE(ctx.device_error_detected());
 }
 
@@ -273,7 +265,7 @@ TEST_F(L1EccHaltTest, MretWithAliasedBranchReturns) {
     ctx.get_cluster().read_reg(&irq3, test_target_, hal.get_tensix_debug_reg_addr(TensixDebugReg::PIC_HW_INT_3));
     EXPECT_EQ(int_no, 0u) << "BRISC still in the interrupt handler";
     EXPECT_EQ(irq3, 0u) << "IRQ 3 still raised";
-    EXPECT_NO_THROW(internal::L1EccHaltWatch(devices_[0].get()).check_now());
+    EXPECT_NO_THROW(internal::DeviceErrorWatch(devices_[0].get()).check_now());
     EXPECT_FALSE(ctx.device_error_detected());
 }
 
@@ -325,13 +317,13 @@ TEST_F(L1EccHaltTest, DbeInWordOfLoggedSbeInterrupts) {
     EXPECT_EQ(result[0], wanted) << "at most " << result[0] << " of " << wanted
                                  << " DBEs in a row in the word of a logged SBE interrupted in " << result[1]
                                  << " loads";
-    EXPECT_NO_THROW(internal::L1EccHaltWatch(devices_[0].get()).check_now());
+    EXPECT_NO_THROW(internal::DeviceErrorWatch(devices_[0].get()).check_now());
     EXPECT_FALSE(ctx.device_error_detected());
 }
 
 TEST_F(L1EccHaltTest, WatchdogHaltIsReleasedOnReopen) {
     auto& ctx = MetalContext::instance();
-    const tt_cxy_pair arc = arc_target();
+    const tt_cxy_pair arc(test_target_.chip, arc_noc_x, arc_noc_y);
     // The handler's message, and so its mailbox word, carry the core's NOC0 coordinates.
     const auto noc0 = ctx.get_cluster().get_soc_desc(test_target_.chip).translate_coord_to(
         tt_xy_pair(test_target_.x, test_target_.y), tt::CoordSystem::TRANSLATED, tt::CoordSystem::NOC0);
@@ -354,14 +346,17 @@ TEST_F(L1EccHaltTest, WatchdogHaltIsReleasedOnReopen) {
         events.reset();
         log_info(tt::LogTest, "No device events from KMD: {}", e.what());
     }
+    // ARC firmware forwards tile records only when it publishes events and NOC translation is on.
+    const bool arc_handles_pmm =
+        events != nullptr && ctx.get_cluster().get_cluster_desc()->get_noc_translation_table_en().at(test_target_.chip);
 
     auto workload = single_core_workload(hang_kernel, {1});  // raises IRQ 3
     auto& cq = devices_[0]->mesh_command_queue();
     distributed::EnqueueMeshWorkload(cq, workload, false);
     const auto halt_start = std::chrono::steady_clock::now();
     expect_halt_reported_by([&] { distributed::Finish(cq); });
-    // Firmware that publishes events reports the halt to the runtime's own reader, which ends the wait early.
-    if (events) {
+    // The runtime's own listener gets the halt event, which ends the wait early.
+    if (arc_handles_pmm) {
         EXPECT_LT(std::chrono::steady_clock::now() - halt_start, event_report_deadline);
     }
 
@@ -388,43 +383,51 @@ TEST_F(L1EccHaltTest, WatchdogHaltIsReleasedOnReopen) {
     const uint32_t pmm_sent =
         arc_pmm_record_message(x, y, static_cast<uint32_t>(halt_record_addr())) & arc_pmm_mailbox_mask;
     const uint32_t magic = record_.view().magic();
-    const bool arc_forwarded = pmm_word == 0 && magic == 0;
-    EXPECT_TRUE(arc_forwarded || (pmm_word == pmm_sent && magic == tile_event_record_magic))
-        << std::hex << "PMM mailbox word 0x" << pmm_word << " (sent 0x" << pmm_sent << "), record magic 0x" << magic;
     log_info(
         tt::LogTest,
-        "Core ({}, {}): PMM mailbox word 0x{:x}, record magic 0x{:x}: {}",
+        "Core ({}, {}): PMM mailbox word 0x{:x}, record magic 0x{:x}: ARC firmware {} PMM messages",
         x,
         y,
         pmm_word,
         magic,
-        arc_forwarded ? "ARC forwarded the record" : "no ARC handler, the message is still in the mailbox");
-
-    // The event carries the record's header and its first 3 data words; the host reads the rest from L1.
-    if (arc_forwarded && events) {
+        arc_handles_pmm ? "handles" : "does not handle");
+    if (!arc_handles_pmm) {
+        EXPECT_EQ(pmm_word, pmm_sent) << "the halt message did not land";
+        EXPECT_EQ(magic, tile_event_record_magic) << "record magic changed";
+    } else {
+        // ARC clears the mailbox word even when it rejects the record, and the magic only when it takes it.
+        EXPECT_EQ(pmm_word, 0u) << "ARC did not clear the mailbox word";
+        EXPECT_EQ(magic, 0u) << "ARC did not take the record";
+        // The event carries the record's header and its first 3 data words; the host reads the rest from L1.
         const uint16_t source = device_event_source_tile(test_target_.x, test_target_.y);
         bool found = false;
-        for (const tt::umd::DeviceEvent& e : events->read_for(16, std::chrono::milliseconds(1000)).events) {
-            if (e.source != source) {
-                continue;
+        // Other events on the chip can arrive first, so read until this core's arrives.
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+        while (!found && std::chrono::steady_clock::now() < deadline) {
+            const auto left =
+                std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
+            for (const tt::umd::DeviceEvent& e : events->read_for(16, left).events) {
+                if (e.source != source) {
+                    continue;
+                }
+                found = true;
+                EXPECT_EQ(e.type, DEVICE_EVENT_L1_ECC_HALT);
+                EXPECT_EQ(e.cause, L1_ECC_HALT_REASON_UNEXPECTED);
+                EXPECT_EQ(e.data[0], record_.view().ecc_ctrl());
+                EXPECT_EQ(e.data[1], record_.view().l1_counts());
+                EXPECT_EQ(e.data[2], record_.view().last_l1_error_banks_0_15());
+                log_info(
+                    tt::LogTest,
+                    "Event seq {} source 0x{:x} type 0x{:x} cause 0x{:x} data 0x{:x} 0x{:x} 0x{:x}",
+                    e.seq,
+                    e.source,
+                    e.type,
+                    e.cause,
+                    e.data[0],
+                    e.data[1],
+                    e.data[2]);
+                break;
             }
-            found = true;
-            EXPECT_EQ(e.type, DEVICE_EVENT_L1_ECC_HALT);
-            EXPECT_EQ(e.cause, L1_ECC_HALT_REASON_UNEXPECTED);
-            EXPECT_EQ(e.data[0], record_.view().ecc_ctrl());
-            EXPECT_EQ(e.data[1], record_.view().l1_counts());
-            EXPECT_EQ(e.data[2], record_.view().last_l1_error_banks_0_15());
-            log_info(
-                tt::LogTest,
-                "Event seq {} source 0x{:x} type 0x{:x} cause 0x{:x} data 0x{:x} 0x{:x} 0x{:x}",
-                e.seq,
-                e.source,
-                e.type,
-                e.cause,
-                e.data[0],
-                e.data[1],
-                e.data[2]);
-            break;
         }
         EXPECT_TRUE(found) << "no device event from translated (" << test_target_.x << ", " << test_target_.y << ")";
     }

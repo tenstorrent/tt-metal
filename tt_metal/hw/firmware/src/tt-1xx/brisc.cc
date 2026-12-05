@@ -235,6 +235,10 @@ inline __attribute__((always_inline)) void clear_l1_ecc_error() {
 inline __attribute__((always_inline)) void send_pmm_message(tt_l1_ptr l1_ecc_halt_slot_t* slot) {
     const uint32_t noc = noc_index;
     constexpr uint32_t cmd_buf = BRISC_WR_CMD_BUF;
+    // ARC takes tile records only with NOC translation on, and without it ARC is not at (8, 0) on NOC1.
+    if (((NOC_CMD_BUF_READ_REG(noc, 0, NOC_CFG(NIU_CFG_0)) >> NIU_CFG_0_NOC_ID_TRANSLATE_EN) & 0x1) == 0) {
+        return;
+    }
     // The PMM picks the mailbox word from the NOC0 x/y in the message, whichever NOC carries it. These are the core's
     // physical coordinates, NOC0's NOC_NODE_ID; my_x and my_y are translated.
     const uint32_t node_id = NOC_CMD_BUF_READ_REG(0, 0, NOC_NODE_ID);
@@ -276,8 +280,8 @@ inline __attribute__((always_inline, noreturn)) void halt_on_ecc_error(uint32_t 
     // The host takes a known reason, and ARC a set magic, as a complete record.
     slot->record.reason = l1_dbe ? L1_ECC_HALT_REASON_DBE : L1_ECC_HALT_REASON_UNEXPECTED;
     slot->record.magic = tile_event_record_magic;
-    send_pmm_message(slot);
     WAYPOINT("ECCH");
+    send_pmm_message(slot);
     while (true) {
     }
 }

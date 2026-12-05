@@ -83,13 +83,12 @@ void DeviceEventListener::run() {
             for (const umd::ChipEventBatch& chip_batch : listener_->read(events_per_read)) {
                 const ChipId device_id = chip_batch.chip_id;
                 const umd::DeviceEventBatch& batch = chip_batch.batch;
-                if (batch.lost != 0 || batch.device_lost) {
+                if (batch.lost != 0) {
+                    log_warning(tt::LogMetal, "Chip {}: {} device events lost", device_id, batch.lost);
+                }
+                if (batch.device_lost) {
                     log_warning(
-                        tt::LogMetal,
-                        "Chip {}: {} device events lost{}",
-                        device_id,
-                        batch.lost,
-                        batch.device_lost ? " to a device reset or removal" : "");
+                        tt::LogMetal, "Chip {}: reset or removed; its device events are no longer read", device_id);
                 }
                 for (const umd::DeviceEvent& e : batch.events) {
                     if (e.type == fw_events_lost_event_type) {

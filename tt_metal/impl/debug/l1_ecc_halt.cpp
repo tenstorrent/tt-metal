@@ -223,17 +223,17 @@ void report_l1_ecc_at_close(MetalContext& ctx, ChipId device_id) {
     }
 }
 
-L1EccHaltWatch::L1EccHaltWatch(MetalContext& ctx, ChipId device_id) :
+DeviceErrorWatch::DeviceErrorWatch(MetalContext& ctx, ChipId device_id) :
     ctx_(&ctx), scan_(l1_ecc_halt_enabled(ctx)), device_id_(device_id) {}
 
-L1EccHaltWatch::L1EccHaltWatch(const distributed::MeshDevice* mesh_device) : mesh_device_(mesh_device) {
+DeviceErrorWatch::DeviceErrorWatch(const distributed::MeshDevice* mesh_device) : mesh_device_(mesh_device) {
     if (mesh_device != nullptr) {
         ctx_ = &mesh_device->impl().metal_context();
         scan_ = l1_ecc_halt_enabled(*ctx_);
     }
 }
 
-void L1EccHaltWatch::check_now() {
+void DeviceErrorWatch::check_now() {
     if (ctx_ == nullptr) {
         return;
     }
@@ -254,15 +254,15 @@ void L1EccHaltWatch::check_now() {
     check_chips(*ctx_, {device_id_});
 }
 
-void L1EccHaltWatch::poll() {
-    // The wait loops poll back to back, so the clock is read only every few polls.
-    if (ctx_ == nullptr || (++polls_ & (l1_ecc_polls_per_clock_read - 1)) != 0) {
+void DeviceErrorWatch::poll() {
+    if (ctx_ == nullptr) {
         return;
     }
     if (ctx_->device_error_detected()) {
         TT_THROW("{}", ctx_->device_error_message());
     }
-    if (!scan_) {
+    // The wait loops poll back to back, so the clock is read only every few polls.
+    if (!scan_ || (++polls_ & (l1_ecc_polls_per_clock_read - 1)) != 0) {
         return;
     }
     const auto now = std::chrono::steady_clock::now();
@@ -308,12 +308,17 @@ std::optional<DeviceEventHandler> l1_ecc_halt_event_handler(MetalContext& ctx) {
                 } catch (const std::exception& error) {
                     log_warning(
                         tt::LogMetal, "Chip {} core {}: halt record not read: {}", device_id, core.str(), error.what());
-                    // The event carries the record's banks 0-15 last-error word, not the banks 16-31 one.
+                    // The event carries ECC_CTRL, the L1 counts and the banks 0-15 last-error word, but not the banks
+                    // 16-31 one or the program.
                     message = fmt::format(
-                        "Chip {} core {}: BRISC halted on {}. Reopening the device releases it.",
+                        "Chip {} core {}: BRISC halted on {} (L1 DBE count {}, L1 SBE count {}, ECC_CTRL 0x{:x}). "
+                        "Reopening the device releases it.",
                         device_id,
                         core.str(),
-                        halt_cause(e.cause, e.data[2], 0));
+                        halt_cause(e.cause, e.data[2], 0),
+                        e.data[1] & ECC_DBE_COUNT_MASK,
+                        (e.data[1] & ECC_SBE_COUNT_MASK) >> ECC_SBE_COUNT_SHIFT,
+                        e.data[0]);
                 }
                 if (!message) {
                     log_warning(
