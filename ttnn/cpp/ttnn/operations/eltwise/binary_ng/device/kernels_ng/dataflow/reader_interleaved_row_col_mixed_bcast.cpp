@@ -15,6 +15,9 @@ void kernel_main() {
     const uint32_t start_tile_id = get_arg_val<uint32_t>(1);
     const uint32_t src_num_tiles = get_arg_val<uint32_t>(2);
     const uint32_t dst_num_tiles = get_arg_val<uint32_t>(3);
+    if (dst_num_tiles == 0) {
+        return;
+    }
     const uint32_t dst_shard_width = get_arg_val<uint32_t>(4);
     const uint32_t nD_stride = get_arg_val<uint32_t>(5);
     const uint32_t d_stride = get_arg_val<uint32_t>(6);
@@ -32,6 +35,8 @@ void kernel_main() {
     const uint32_t n_stride_b = get_arg_val<uint32_t>(18);
     const uint32_t c_stride_b = get_arg_val<uint32_t>(19);
     const uint32_t src_num_tiles_b = get_arg_val<uint32_t>(20);
+    const uint32_t a_row_wt = get_arg_val<uint32_t>(21);
+    const uint32_t b_row_wt = get_arg_val<uint32_t>(22);
 
     constexpr auto cb_id_src = tt::CBIndex::c_0;
     constexpr auto cb_id_src_b = tt::CBIndex::c_1;
@@ -73,7 +78,6 @@ void kernel_main() {
     // this is the INPUT tile offset
     uint32_t tile_offset = start_nd * nD_stride + start_d * d_stride + start_n * n_stride + start_c * c_stride;
 
-    uint32_t next_c_shift = c_stride - HtWt;
     uint32_t next_n_shift = n_stride - c_stride * C;
     uint32_t next_d_shift = d_stride - n_stride * N;
     uint32_t next_nd_shift = nD_stride - d_stride * D;
@@ -81,7 +85,6 @@ void kernel_main() {
     uint32_t tile_offset_b =
         start_nd * nD_stride_b + start_d * d_stride_b + start_n * n_stride_b + start_c * c_stride_b;
 
-    uint32_t next_c_shift_b = c_stride_b - HtWt;
     uint32_t next_n_shift_b = n_stride_b - c_stride_b * C;
     uint32_t next_d_shift_b = d_stride_b - n_stride_b * N;
     uint32_t next_nd_shift_b = nD_stride_b - d_stride_b * D;
@@ -95,7 +98,8 @@ void kernel_main() {
 #if SRC_BCAST_COL
                         cb_src.reserve_back(onetile);
 #if !SRC_SHARDED
-                        noc.async_read(src, cb_src, src_tile_bytes, {.page_id = tile_offset + th}, {.offset_bytes = 0});
+                        noc.async_read(
+                            src, cb_src, src_tile_bytes, {.page_id = tile_offset + th * a_row_wt}, {.offset_bytes = 0});
                         noc.async_read_barrier();
 #endif
                         FILL_TILE_WITH_FIRST_COLUMN(cb_src.get_write_ptr());
@@ -104,7 +108,11 @@ void kernel_main() {
                         cb_src_b.reserve_back(onetile);
 #if !SRC_SHARDED_B
                         noc.async_read(
-                            src_b, cb_src_b, src_tile_bytes_b, {.page_id = tile_offset_b + th}, {.offset_bytes = 0});
+                            src_b,
+                            cb_src_b,
+                            src_tile_bytes_b,
+                            {.page_id = tile_offset_b + th * b_row_wt},
+                            {.offset_bytes = 0});
                         noc.async_read_barrier();
 #endif
                         FILL_TILE_WITH_FIRST_COLUMN_B(cb_src_b.get_write_ptr());
@@ -152,9 +160,6 @@ void kernel_main() {
                         }
                     }
 #if !SRC_SHARDED
-                    // same as following logically
-                    // tile_offset += HtWt;
-                    // tile_offset += next_c_shift;
                     tile_offset += c_stride;
 #endif
 #if !SRC_SHARDED_B
