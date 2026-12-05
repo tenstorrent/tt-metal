@@ -11,7 +11,8 @@
 // Tiles written per tile-row: all Tp / 32 key tiles (SDPA reads every block when it ignores the block map); tiles
 // past every row's position are copies of one constant all-masked tile.
 // Runtime args: sc_addr, sc_page (Gp * 4), mask_addr, dbg_addr (0 = off; [nrows, 16] u32: tau, gcut, cg, sparse), p0,
-// nvalid, nrows, Tp, rid, nr, scratch offset in CB 0, gmax, bf8 (mask tile format).
+// nvalid, nrows, Tp, rid, nr, scratch offset in CB 0, gmax, bf8 (mask tile format), phase (timing bounds only, 0 in
+// use: bit 0 skips the selection (sparse rows attend densely), bit 1 skips the mask tiles).
 #include <cstdint>
 
 #include "api/dataflow/dataflow_api.h"
@@ -56,6 +57,7 @@ void kernel_main() {
     const uint32_t gmax = get_arg_val<uint32_t>(11);
     const uint32_t bf8 = get_arg_val<uint32_t>(12);  // 1: mask tiles bfp8_b (1088 B), 0: bf16 (2048 B)
     const uint32_t tsz = bf8 ? 1088 : 2048;
+    const uint32_t phase = get_arg_val<uint32_t>(13);
 
     const uint32_t bw = gmax / 32;  // selection bit words per row
     const uint32_t keys_a = scr;
@@ -103,7 +105,7 @@ void kernel_main() {
             pr[r] = p;
             cgr[r] = cg;
             uint32_t tau = 0, gcut = 0, sparse = 0;
-            if (cg > TOPK) {
+            if (cg > TOPK && !(phase & 1)) {
                 sparse = 1;
                 noc_async_read(pg(sc_addr, sc_page, i, 0), keys_a, cg * 4);
                 noc_async_read_barrier();
@@ -187,7 +189,7 @@ void kernel_main() {
         for (uint32_t r = 0; r < 32; r++) {
             pmax = pr[r] > pmax ? pr[r] : pmax;
         }
-        for (uint32_t j = 0; j < ntc; j++) {
+        for (uint32_t j = 0; j < ((phase & 2) ? 0 : ntc); j++) {
             const uint64_t dst = pg(mask_addr, tsz, k * ntc + j, 0);
             if (32 * j > pmax) {  // every key of the tile is after every row's position
                 noc_async_write(neg_a, dst, tsz);

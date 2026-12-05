@@ -664,12 +664,20 @@ def run_time(ttnn, mesh, args):
                     ("all kernels, bf16 tile mask", dict(mask_bf8=False)),
                     ("all kernels (prologue, score, bf8 tile mask)", dict())]  # fmt: skip
         variants += [(f"all kernels, SDPA chunks {qk}", dict(sdpa_chunks=qk)) for qk in args.sdpa_chunks]
+        if args.bounds:  # timing bounds (outputs wrong): which part of select + mask / SDPA costs what
+            variants += [("BOUND selt: no selection (mask tiles only)", dict(bound={"selt_phase": 1})),
+                         ("BOUND selt: selection only (no mask tiles)", dict(bound={"selt_phase": 2})),
+                         ("BOUND selt: neither (launch + score reads)", dict(bound={"selt_phase": 3})),
+                         ("BOUND SDPA causal, no mask", dict(bound={"sdpa": "causal"})),
+                         ("BOUND SDPA full, no mask", dict(bound={"sdpa": "nomask_full"}))]  # fmt: skip
         if args.decode_w:
             variants += [("all kernels, own bf8 weights", dict(wdtype="bf8")),
                          ("all kernels, weights gathered from the decode bf8 Matvecs",
                           dict(dense_src={3: decode_matvecs(ttnn, mesh, hw)}))]  # fmt: skip
         if S > 8192:  # the row-major-mask path takes > 1 s there; bf16 tile mask measured (201-203 ms at 32K)
             variants = variants[3:]
+        if args.bounds_only:
+            variants = [v for v in variants if v[0].startswith("BOUND") or v[0].startswith("all kernels (")]
         for name, kw in variants:
             try:
                 qp = QsaPrefill(mesh, st, layers=[3], host_w={3: hw}, **kw)
@@ -707,6 +715,8 @@ def main():
     ap.add_argument("--sdpa-chunks", type=lambda v: tuple(int(t) for t in v.split(",")), nargs="*", default=[],
                     help="extra timing variants: SDPA q,k chunk sizes (e.g. 256,128)")  # fmt: skip
     ap.add_argument("--decode-w", action="store_true", help="golden: weights from decode Matvecs (dense_src)")
+    ap.add_argument("--bounds", action="store_true", help="--time: add the timing-bound variants")
+    ap.add_argument("--bounds-only", action="store_true", help="--time: only the baseline and the bound variants")
     ap.add_argument("--buckets", action="store_true", help="no program compiles after QsaPrefill.warm")
     ap.add_argument("--padded", action="store_true", help="golden: bucketed lengths (N=1000 in 1024, 3000 in 4096)")
     ap.add_argument("--tie", action="store_true", help="random case with exact score ties")

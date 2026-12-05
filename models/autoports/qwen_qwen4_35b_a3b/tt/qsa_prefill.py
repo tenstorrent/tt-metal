@@ -95,7 +95,8 @@ class QsaPrefill:
     def __init__(self, mesh, state, layers=QSA_LAYERS, host_w: dict | None = None, cache_dir: str = DEFAULT_CACHE,
                  q_chunk: int | None = None, debug: bool = False, score_kernel: bool = True,
                  mask_tiles: bool = True, prologue_kernel: bool = True, wdtype: str = "bf16",
-                 mask_bf8: bool = True, sdpa_chunks: tuple = (128, 256), dense_src: dict | None = None):  # fmt: skip
+                 mask_bf8: bool = True, sdpa_chunks: tuple = (128, 256), dense_src: dict | None = None,
+                 bound: dict | None = None):  # fmt: skip
         """host_w: {L: host_weights dict} (default: from the checkpoint via the cache files).
         dense_src: {L: {"qsa_in": decode qkv Matvec (h.mv_in), "qsa_out": decode o_proj Matvec (h.mv_out)}}: the
         projection / o_proj weights are then gathered per call from the decode copy (tt/prefill_gather.py) into one
@@ -109,6 +110,9 @@ class QsaPrefill:
         if os.environ.get("QSA_PF_OWN_W", "0") == "1":
             dense_src = None
         self.nobucket = os.environ.get("QSA_PF_NOBUCKET", "0") == "1"
+        # timing bounds only (wrong outputs): {"selt_phase": bit 0 no selection, bit 1 no mask tiles; "sdpa": "causal"
+        # (is_causal, no mask) | "nomask_full" (no mask, not causal)}
+        self.bound = bound or {}
         self.ndev = int(mesh.get_num_devices())
         self.q_chunk = q_chunk
         self.score_kernel = score_kernel
@@ -337,7 +341,8 @@ class QsaPrefill:
 
         def args(i, risc):
             return [sca, gmax * 4, mask.buffer_address(), dbg.buffer_address() if dbg is not None else 0, p0, nvalid,
-                    nrows, Tp, 2 * i + risc, nr, risc * scr, gmax, int(mask.dtype == ttnn.bfloat8_b)]  # fmt: skip
+                    nrows, Tp, 2 * i + risc, nr, risc * scr, gmax, int(mask.dtype == ttnn.bfloat8_b),
+                    self.bound.get("selt_phase", 0)]  # fmt: skip
 
         io = [scores if scores is not None else self._dummy()] + ([dbg] if dbg is not None else []) + [mask]
         ttnn.generic_op(io, self._dm_program("qsa_pf_selt.cpp", args, scr))
@@ -659,10 +664,15 @@ class QsaPrefill:
             pc = ttnn.SDPAProgramConfig(compute_with_storage_grid_size=ttnn.CoreCoord(self.gx, self.gy),
                                         q_chunk_size=qc, k_chunk_size=kc_, exp_approx_mode=False)  # fmt: skip
             qq = ttnn.slice(q16, (0, 0, c0, 0), (1, 4, c0 + n, 256))
-            o = ttnn.transformer.scaled_dot_product_attention(
-                qq, K, V, is_causal=False, attn_mask=mask, scale=R.SCALE, program_config=pc,
-                compute_kernel_config=self.ck_sdpa,
-                attn_mask_block_map=self._rep(bm, ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT))  # fmt: skip
+            if self.bound.get("sdpa") in ("causal", "nomask_full"):  # timing bounds only
+                o = ttnn.transformer.scaled_dot_product_attention(
+                    qq, K, V, is_causal=self.bound["sdpa"] == "causal", scale=R.SCALE, program_config=pc,
+                    compute_kernel_config=self.ck_sdpa)  # fmt: skip
+            else:
+                o = ttnn.transformer.scaled_dot_product_attention(
+                    qq, K, V, is_causal=False, attn_mask=mask, scale=R.SCALE, program_config=pc,
+                    compute_kernel_config=self.ck_sdpa,
+                    attn_mask_block_map=self._rep(bm, ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT))  # fmt: skip
             self._mark("sdpa")
             if dbg is not None:
                 dbg.setdefault("attn", []).append(o)
