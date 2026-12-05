@@ -94,13 +94,13 @@ What the rows say so far (158-frame clips; the 124-frame device clip reads 110.2
 Left to do in this order: read rows-match.txt (m44, a45, m45, a-gammac, s-gammac), look at the sheets, write
 TABLE-MATCH.txt (answer on top + .defs.txt + rows-match.txt), finish these notes, tp-commit, result.json.
 
-## Final (table written 02:45 PST 12-05, assembled after the last look at the stills)
+## Final (table written 02:40 PST 12-05, assembled after the last look at the stills)
 
 All three jobs of run 4797 ended (`match1313`, `post1313`, `more1313`; more1313.log ends `SHEETS DONE`,
 `TABLE DONE 179 lines`). 83 rows in rows.jsonl. Nothing of this task still runs.
 
 `/home/smarton/fasth3/private/lx-ref-dark/match/TABLE-MATCH.txt`: 305 lines, sha256
-201e27814f3808cc339b52069f19533430c523fb2d4a7ab4e5326c204c422e51 (answer, recommendation, how it was read, rows).
+6d693199e33b531f3ad25066771ccace3ffe3f57a7643041937ccf99f17bc421 (answer, recommendation, how it was read, rows).
 Beside it: rows.jsonl, rows-match.txt, 27 jpg sheets and details, clips/ (11 stream-recipe exports), stills/.
 
 Correction to the 02:28 reading: by frame 0, the clips that hold sit 9-10 under the pictures' mean (m45 8.9, a44 9.8),
