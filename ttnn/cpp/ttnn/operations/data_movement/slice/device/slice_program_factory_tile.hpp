@@ -26,6 +26,14 @@ struct SliceTileProgramFactory {
 
     static void override_runtime_arguments(
         cached_program_t& cached_program, const SliceParams& args, const SliceInputs& tensor_args, Tensor& output);
+
+    // The most bytes one barrier covers on the batched path; the ring holds two such batches.
+    static constexpr uint32_t max_batch_bytes = 32 * 1024;
+
+    // Whether the two-batch ring fits the L1 that is free for program buffers right now. On Quasar the answer
+    // picks between the batched and the one-tile kernels, and it changes with what lives in L1 while the tensor
+    // specs stay the same, so the program hash includes it.
+    static bool batch_ring_fits_l1(const Tensor& input);
 };
 
 }  // namespace ttnn::prim

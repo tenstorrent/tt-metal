@@ -486,6 +486,13 @@ ttsl::hash::hash_t SliceDeviceOperation::compute_program_hash(
         input.dtype(),
         input.memory_config());
 
+    // On Quasar the tile program batches only when its ring fits the L1 that is free when it is built, so two
+    // calls with the same specs can need different programs.
+    const bool tile_batch_ring_fits_l1 = std::holds_alternative<SliceTileProgramFactory>(factory) &&
+                                         input.device()->arch() == tt::ARCH::QUASAR &&
+                                         SliceTileProgramFactory::batch_ring_fits_l1(input);
+    hash = ttsl::hash::hash_objects(hash, tile_batch_ring_fits_l1);
+
     if (tensor_args.start_tensor.has_value()) {
         const auto& st = tensor_args.start_tensor.value();
         hash = ttsl::hash::hash_objects(
