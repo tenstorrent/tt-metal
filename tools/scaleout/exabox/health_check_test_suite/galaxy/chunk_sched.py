@@ -4,8 +4,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """chunk_sched.py: the chunk scheduler, quiet gate and rows parser of the
-chunked sustained stage (chunk_load.py). Standard library only, so it is unit-tested without a device
-(tests/test_chunk_sched.py).
+chunked sustained stage (chunk_load.py). Standard library only, so it runs without a device.
 
 Schedule (the one place it is kept): RAMP_MIN, load chunks of 1, 2, 3, 4 and 15 min (25 min), each followed by its
 chunk-end verify (readback) and QUIET_S s of forced quiet: the device is synchronized, nothing is enqueued, no data

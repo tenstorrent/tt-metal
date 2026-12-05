@@ -73,13 +73,6 @@ CONC_NOTE = CONC_WHERE + "; never a compute or Tensix-core cause"
 COMPUTE = "compute side, likely"
 LANE = 0.9  # one 16-bit lane holding this share: named in the detail
 PHASES = ("hr", "nr", "hl", "nw", "rw")
-PHASE_WHAT = dict(
-    hr="host write+read of DRAM",
-    nr="cores read DRAM over NOC0",
-    hl="host write+read of L1",
-    nw="cores write DRAM over NOC1",
-    rw="DRAM to DRAM copy",
-)
 
 
 def read_lines(path):

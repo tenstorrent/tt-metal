@@ -249,9 +249,8 @@ def main(argv=None):
         def per_chip(t, H, W):
             """One launch: the check's readback, under the load (a burst ahead of the check op, one heavy op behind it), the
             chips' W and C read while it runs, then the gap and the next check's burst."""
-            on = L is not None and L.before_read(st["mesh"])
-            if T is not None:
-                T.sample(st["split"] + ("" if on else " (no load)"))
+            on = L.before_read(st["mesh"])
+            T.sample(st["split"] + ("" if on else " (no load)"))
             got = [
                 ttnn.to_torch(d).reshape(H, W).contiguous().view(torch.int16) for d in ttnn.get_device_tensors(t.cpu())
             ]
@@ -317,8 +316,7 @@ def main(argv=None):
                         ]
                     if decoupled:
                         s["decoupled"] = True
-                if T is not None:
-                    T.faulted(mesh_bdf[i])
+                T.faulted(mesh_bdf[i])
                 if gt.dim() == 2 and len(s.setdefault("locs", [])) < 8:  # where: the first bad word
                     j = int(bad[0])
                     rw_, cl_ = divmod(j, int(gt.shape[1]))
@@ -719,10 +717,10 @@ def main(argv=None):
 
             try:
                 xh, wh, _ = heavy_dev()  # kept for the heavy split
-                load = L.build(st["mesh"]) if L is not None else None
+                load = L.build(st["mesh"])
                 if load is not None:  # the max-load stage's own op, in its bursts and gaps
                     rp["load"] = L.desc
-                else:  # load off: run.sh's heavy op alone, back to back
+                else:  # the load did not build: run.sh's heavy op alone, back to back
                     try:
                         hv = a.heavy_op or os.environ.get("TRAY_HEAVY") or ub.HEAVY_DEFAULT
                         op, _, desc = ub.heavy_op(
@@ -777,7 +775,7 @@ def main(argv=None):
                             held.append(acc)
                     if stop:
                         break
-                    if load is not None and L is not None and L.op is load:  # a burst of the load, then its gap
+                    if load is not None and L.op is load:  # a burst of the load, then its gap
                         if n and n % L.la.burst_steps == 0:
                             ttnn.synchronize_device(st["mesh"])
                             T.sample("repeat")
