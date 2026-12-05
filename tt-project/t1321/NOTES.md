@@ -1,6 +1,6 @@
 # Task 1321: LightX2V frame 0, the pin against a rendered frame 0, adapter v1.2 against v1.3
 
-State at 04:30 PST 2026-12-05 (run 4807): seed 44 measured from frames another task had kept; no device job
+State at 04:25 PST 2026-12-05 (run 4807): seed 44 measured from frames another task had kept; no device job
 submitted. Handed off blocked on this task's disk limit.
 
 ## Done
@@ -26,19 +26,21 @@ submitted. Handed off blocked on this task's disk limit.
 
 ## Not done, and why
 - v13-s42, v13-s43 and the v1.2 arm: `du -sxBG /home/smarton/fasth3/data` read 1082 G at 03:34 PST and 1110 G at
-  04:12 PST (1108 G at 04:22 PST); this task's spec says hand off blocked at 1080 G or more. The harness's own check
+  04:12 PST (1108 G at 04:20 PST); this task's spec says hand off blocked at 1080 G or more. The harness's own check
   (`fasth3-blx04-disk`, limit 1300 G, 300 G free on /home) would pass.
 - v1.2 has no converted weight leaf (the file is at /home/smarton/models/lightx2v-h3-turbo/, sha256 c3d4a2cf...);
   converting adds about 40 G or more.
 
 ## Next steps once room is allowed
-1. Settings: answered at 04:30 PST. Serving (ltx-server main aca13af825f1, ltx_server/h3.py line 154, OFF_ENV)
+1. Settings: answered at 04:25 PST. Serving (ltx-server main aca13af825f1, ltx_server/h3.py line 154, OFF_ENV)
    renders the adapter modes (LightX2V, HyperFlow) with MINIMAX_H3_LOWRES_STEPS=0 and H3_SOL_ATTN=0. That is task
    1299's label `lxh` and job 707's settings, so the seed-44 frames are as served. Use label `lxh` again.
 2. Copy task 1299's job scripts (tt-project/t1299: blx04-submit.sh, prep1299.sh, run1299.sh, chain1299.sh; its job
    707 made the seed-44 clip) to this folder as *1321*, data root /home/smarton/fasth3/data/t1321 (reflink copies
-   of /home/smarton/fasth3/data/t1299/tree-1f60777b73a1, t1299/jit, t1299/dit_cache, cases.json and
-   frames/ex4-first.png, each checked with cmp as prep1317.sh does), ledger entry with
+   of /home/smarton/fasth3/data/t1316/tree-1f60777b73a1, t1316/jit and t1267/dit_cache, which holds the v1.3
+   LightX2V leaf, text encoder, VAE, audio and vision tower (all three seen at 04:25 PST; task 1299 has removed its
+   own tree, jit and dit_cache), with t1299's cases.json and frames/ex4-first.png, each checked with cmp as
+   prep1317.sh does), ledger entry with
    `ttp machines change add blx04 ... --undo "rm -rf /home/smarton/fasth3/data/t1321" --expires 2026-12-12`.
    The driver is tt-project/t1205/drive_t1205.py (run1299.sh copies it into the tree). Host check before the first
    job: `bash run1321.sh <commit> lxh check <plan> -` and the CPU-only collect (`T1205_COLLECT=1`).
