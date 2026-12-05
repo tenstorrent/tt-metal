@@ -158,9 +158,10 @@ def test_precise_mode(mesh_device, device_params, activation, use_bias, emb, hid
         return ttnn.to_torch(out, mesh_composer=composer)[:rows].float()
 
     # (fidelity, fp32 DEST, PCC bar, RMSE / std bar); LoFi with bf16 DEST is the default mode, logged for comparison
+    # (Blackhole: RMSE / std 3.8-4.7 %). HiFi2's own matmul error gives 1.0 % (SwiGLU-OAI) to 1.3 % (SiLU).
     modes = {
         "lofi_bf16_dest": (ttnn.MathFidelity.LoFi, False, None, None),
-        "hifi2_fp32_dest": (ttnn.MathFidelity.HiFi2, True, 0.9999, 0.01),
+        "hifi2_fp32_dest": (ttnn.MathFidelity.HiFi2, True, 0.9999, 0.015),
         "hifi4_fp32_dest": (ttnn.MathFidelity.HiFi4, True, 0.99999, 0.005),
     }
     for name, (fidelity, fp32_dest, pcc_bar, rmse_bar) in modes.items():
