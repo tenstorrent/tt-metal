@@ -19,6 +19,8 @@ The weights are the SAME host tensors as the decode chain (``hc_stock.prepare_fr
 
 from __future__ import annotations
 
+import os
+
 import torch
 
 import ttnn
@@ -57,9 +59,17 @@ class HCPrefill:
         )
         self.ckc_w, self.ckc = mk(fid), mk(ttnn.MathFidelity.HiFi4)
         self.dram = ttnn.DRAM_MEMORY_CONFIG
+        # K1-HC: QWEN4_HC_FUSED_PREFILL=1 swaps read / write for the fused programs (ttnn/fused/hc_prefill); default = this stock chain
+        self.fused = None
+        if inject and os.environ.get("QWEN4_HC_FUSED_PREFILL", "0") == "1":
+            from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused.hc_prefill import HCPrefillFused
+
+            self.fused = HCPrefillFused(self, host_w)
 
     def read(self, R):
         """R [1,4,M,2048] bf16 TILE -> (block [1,1,M,2048] bf16, injection [1,1,M,4] bf16 | None)."""
+        if self.fused is not None:
+            return self.fused.read(R)
         dram = self.dram
         unit = ttnn.rms_norm(R, epsilon=EPS, memory_config=dram, compute_kernel_config=self.ckc)
         nws = ttnn.multiply(unit, self.norm_scale, dtype=ttnn.bfloat16, memory_config=dram)
@@ -105,6 +115,8 @@ class HCPrefill:
 
     def write(self, block, injection, R):
         """R'[b] = R[b] + injection[b] * block (block [1,1,M,2048], injection [1,1,M,4], R [1,4,M,2048])."""
+        if self.fused is not None:
+            return self.fused.write(block, injection, R)
         coef = ttnn.permute(injection, (0, 3, 2, 1), memory_config=self.dram)  # [1,4,M,1]
         upd = ttnn.multiply(block, coef, memory_config=self.dram)
         ttnn.deallocate(coef)
@@ -113,6 +125,8 @@ class HCPrefill:
         return out
 
     def deallocate(self):
+        if self.fused is not None:
+            self.fused.deallocate()
         for t in (self.norm_scale, self.down, self.up):
             ttnn.deallocate(t)
 
