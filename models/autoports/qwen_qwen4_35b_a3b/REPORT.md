@@ -1,4 +1,4 @@
-STATUS: current item: generator prefill pad-count error (pfpad / pfmean: leak vs rounding variance), then gpqa10_b1 | started at: 2026-12-05T03:35Z | next item: a1 long/code rerun, B=32 tie gate + served B=8/16/32, GDN layer critical path | decode DRAM util @ b1 ctx32768: 0.28 (all-tie worst case; random-key re-time queued)
+STATUS: current item: generator prefill pad-count error (pfpad / pfmean: leak vs rounding variance), then gpqa10_b1 | started at: 2026-12-05T03:35Z | next item: a1 long/code rerun, B=32 tie gate + served B=8/16/32, GDN layer critical path | decode DRAM util @ b1 ctx32768: 0.30 (t77, random keys)
 
 # Qwen4-35B-A3B on QB2 (1x4 Blackhole, TP=4)
 
@@ -29,16 +29,7 @@ B > 16, fix pending). Earlier B 1 ctx 32768 util 0.28 was timed with an empty (a
 Versions: Claude Code 2.1.336, claude-opus-5-5, bringup-kit-v3.2, tt-metal base cc489da40e5, host qb2-120-p06t04,
 firmware 19.15.0.0. Run spec: run_spec.json (copy of bringup/run_spec.json).
 
-## 1. Decode: ms/step and DRAM utilization (traced, 40 fused layer programs + head, TP=4)
-| batch | ctx | ms/step | tok/s/user | tok/s total | DRAM floor ms | DRAM util | note |
-|---|---|---|---|---|---|---|---|
-| 1 | ~200 | 5.87 | 170 | 170 | | | |
-| 1 | 4096 | 6.18-6.38 | ~159 | ~159 | ~2.0 | ~0.32 | |
-| 1 | 32768 | 7.09 | 141 | 141 | ~2.0 | 0.28 | all-tie worst-case keys; random-key re-time queued |
-| 8 | ~200 | 9.84 | 102 | 813 | | | tie gate PASS |
-| 16 | ~200 | 12.76 | 78 | 1254 | | | tie gate PASS (arena) |
-| 32 | ~200 | 24.05 | 42 | 1331 | | | numerics invalid at time of measure (GR write B>16, fixed 9d229f88566); re-time pending |
-| any | 1048576 | | | | | | pending: KV pool holds 822K tokens/chip set at 1 slot |
+Not yet measured: ctx 1048576 (KV pool holds ~822K tokens per chip set at 1 slot: the largest that fits replaces it); B=32 re-time after its fix; B>1 with distinct tokens per row (real expert union) instead of one token on every row.
 Gap by part, B=1 4K (per program, measured | floor): GDN layer 123-129 | 42 us (x30: ~2.5 ms over), QSA layer 205 | 43
 us (x10: ~1.6 ms over), PLE 60 | 11 us (replicated projections; design floor 47; K-split not built: ~35 us/step for ~5 h),
 head 310 | 268 us. Program boundaries ~0.2 us each (200 KB config window).
