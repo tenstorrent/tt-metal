@@ -27,6 +27,7 @@ from models.demos.common.prefill.runners.migration import _host_tag_int, get_num
 from models.demos.gpt_oss_d_p.tt.attention.kv_cache import NUM_CONTIGUOUS_TOKENS_IN_DRAM_BANK, GptOssKVCache
 
 TILE_BYTES = 1088
+SP_AXIS = 0
 
 
 @dataclass
@@ -40,14 +41,14 @@ class WindowRings:
     window: int
 
 
-def allocate_window_rings(mesh_device, kv: GptOssKVCache, window: int, sp_axis: int = 0) -> WindowRings:
+def allocate_window_rings(mesh_device, kv: GptOssKVCache, window: int) -> WindowRings:
     """Zeroed rings for every user's local layers in the slabs' memory layout, and the lookup buffers."""
-    sp = mesh_device.shape[sp_axis]
+    sp = mesh_device.shape[SP_AXIS]
     n_local = kv.k_sliding.shape[0] // kv.num_users
     head_dim = kv.k_sliding.shape[-1]
     assert window % (sp * NUM_CONTIGUOUS_TOKENS_IN_DRAM_BANK) == 0, f"window {window} must split into 32-row chunks"
     shard_dims = [None, None]
-    shard_dims[sp_axis] = 0
+    shard_dims[SP_AXIS] = 0
     by_row = ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=tuple(mesh_device.shape), dims=shard_dims)
     k, v = (
         ttnn.from_torch(
@@ -93,8 +94,7 @@ def export_window_rings(
     mesh_device, kv: GptOssKVCache, rings: WindowRings, ccl, *, slot: int, end: int, chunk_size: int
 ):
     """Rebuild ``slot``'s local-layer rings from its slabs for positions applied up to ``end``."""
-    sp_axis = 0
-    sp = mesh_device.shape[sp_axis]
+    sp = mesh_device.shape[SP_AXIS]
     n_local = kv.k_sliding.shape[0] // kv.num_users
     cap_local = kv.sliding_capacity // sp
     head_dim = kv.k_sliding.shape[-1]
@@ -102,7 +102,7 @@ def export_window_rings(
     index = rows.clamp(min=0)[:, None, :] + (torch.arange(n_local) * cap_local)[None, :, None]
     mask = (rows >= 0).to(torch.bfloat16)[:, None, :, None].expand(sp, 1, rings.window, head_dim)
     shard_dims = [None, None]
-    shard_dims[sp_axis] = 0
+    shard_dims[SP_AXIS] = 0
     by_row = ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=tuple(mesh_device.shape), dims=shard_dims)
     ttnn.copy_host_to_device_tensor(
         ttnn.from_torch(index.reshape(sp, -1).to(torch.int32), dtype=ttnn.uint32, mesh_mapper=by_row), rings.index
@@ -135,7 +135,7 @@ def export_window_rings(
             num_links=ccl.num_links,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
             topology=ccl.topology,
-            cluster_axis=sp_axis,
+            cluster_axis=SP_AXIS,
             barrier_semaphore=ccl.get_barrier_semaphore(),
         )
         held.deallocate(True)
@@ -148,7 +148,7 @@ def export_window_rings(
             layer_idx=0,
             num_layers=1,
             kv_actual_global=0,
-            cluster_axis=sp_axis,
+            cluster_axis=SP_AXIS,
         )
         packed.deallocate(True)
 
@@ -164,13 +164,10 @@ def _config(*, num_layers, max_seq_len, num_users, chunk_bytes, tensor_type):
     return cfg
 
 
-def build_window_kv_chunk_table(
-    mesh_device, kv: GptOssKVCache, rings: WindowRings, *, chunk_size: int, sp_axis: int = 0
-):
+def build_window_kv_chunk_table(mesh_device, kv: GptOssKVCache, rings: WindowRings, *, chunk_size: int):
     """The 32-config table: global layers' full-depth rows, then the local layers' rings, per kv head."""
     disagg = ttnn.experimental.disaggregation
     rows, cols = tuple(mesh_device.shape)
-    assert sp_axis == 0, "Ergo prefill runs SP on mesh axis 0"
     banks = get_num_dram_banks(mesh_device)
     head_dim = kv.k.shape[-1]
     chunk_bytes = head_dim // ttnn.TILE_SIZE * TILE_BYTES

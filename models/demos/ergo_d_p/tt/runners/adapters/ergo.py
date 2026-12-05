@@ -81,7 +81,7 @@ class ErgoPrefillAdapter(PrefillModelAdapter):
             sliding_window=hf_config.sliding_window,
             bank_aligned=True,
         )
-        return ErgoKvCaches([kv], allocate_window_rings(mesh_device, kv, hf_config.sliding_window, params.sp_axis))
+        return ErgoKvCaches([kv], allocate_window_rings(mesh_device, kv, hf_config.sliding_window))
 
     def build_runtime(self, *, mesh_device, hf_config, params: PrefillRunParams):
         import ttnn
