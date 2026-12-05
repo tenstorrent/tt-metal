@@ -1,4 +1,4 @@
-STATUS: current item: served B=16 (served_check + gpqa10 B16) and swe-short, sizing the long evals | started at: 2026-12-05T04:22Z | next item: long evals gpqa198 / swe100 at hour 24; a1 long-bucket defect; B=32 QSA row variance; GDN layer critical path | decode DRAM util @ b1 ctx32768: 0.30 (t77, random keys)
+STATUS: current item: served B=16 (zero-blocks warm fix -> serve_b16 -> prefix caching) for swe-short and the long evals | started at: 2026-12-05T05:56Z | next item: prefill GDN TF32 state fix (32K accuracy), B=32 row defect (rows32o), gpqa198/swe100 at ~11:46Z | decode DRAM util @ b1 ctx32768: 0.30 (t77, random keys)
 
 # Qwen4-35B-A3B on QB2 (1x4 Blackhole, TP=4)
 
