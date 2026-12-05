@@ -579,6 +579,10 @@ ttnn::device_operation::ProgramArtifacts MinimalMatmulDeviceOperation::ProgramFa
     if (fuse_swiglu) {
         defines["FUSE_SWIGLU"] = "1";
     }
+    if (operation_attributes.swiglu_oai) {
+        TT_FATAL(!is_quasar, "minimal_matmul swiglu_oai is not supported on Quasar");
+        defines["SWIGLU_OAI"] = "1";
+    }
     // Without a bias the compute kernel applies SwiGLU on the pack thread in each output block's last K block
     // (matmul_blocks_swiglu); with one it runs the swiglu_block epilogue. The in-loop path pairs gate / up tiles within
     // one DST subblock, so an odd subblock_w (a pair straddling two subblocks) takes the epilogue too. Quasar always
