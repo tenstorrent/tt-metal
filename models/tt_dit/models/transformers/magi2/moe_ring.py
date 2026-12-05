@@ -63,7 +63,9 @@ MR = {"on": os.environ.get("MAGI2_R2_MRING", "0") == "1", "calls": 0,
       "merged": int(os.environ.get("MAGI2_MRING_MERGED", "0")), "mt": int(os.environ.get("MAGI2_MRING_MT", "8")),
       # a70 s24: expert row tiles per unit in any mode (0: merged MR["mt"], else expert_kernel's); the combine's x /
       # weight buffers on merged cores (1: single, 2: double)
-      "emt": int(os.environ.get("MAGI2_MRING_EMT", "0")), "cbuf": int(os.environ.get("MAGI2_MRING_CBUF", "1"))}  # fmt: skip
+      "emt": int(os.environ.get("MAGI2_MRING_EMT", "0")), "cbuf": int(os.environ.get("MAGI2_MRING_CBUF", "1")),
+      # timeline tests: per-core stamps of the merged work cores into MR["cstamps"] (writer_experts.cpp EX_CSTAMP)
+      "cstamp": 0, "cstamps": []}  # fmt: skip
 SEM_X, SEM_AF, SEM_AB, SEM_Y, SEM_YDONE = 0, 1, 2, 3, 4
 CB_WSOFF, CB_RSCR = 12, 11
 CC_XRM, CC_W, CC_META, CC_SCR, CC_X, CC_OUT = 0, 1, 2, 3, 4, 16
@@ -173,6 +175,11 @@ def moe_ring(layout, x_heads: ttnn.Tensor, r2_all: ttnn.Tensor, xri: ttnn.Tensor
         stamp = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 128]), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, mesh,
                                                ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
         io = io[:-1] + [stamp, out]
+    cst = None
+    if MR["cstamp"] and MR["merged"]:  # a70 s24: per-core stamps of the merged work cores ([cores, 64] uint32)
+        g_ = mesh.compute_with_storage_grid_size()
+        cst = ttnn.allocate_tensor_on_device(ttnn.Shape([g_.x * g_.y, 64]), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, mesh,
+                                             ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
     c = expert_kernel.cfg()
     from .layers_magi2 import linear_fidelity
 
@@ -180,11 +187,11 @@ def moe_ring(layout, x_heads: ttnn.Tensor, r2_all: ttnn.Tensor, xri: ttnn.Tensor
         c = {**c, "mt": MR["mt"]}  # (L1: the combine's buffers share the cores)
     if MR["emt"]:
         c = {**c, "mt": MR["emt"]}
-    key = ("mring", id(mesh), str(linear_fidelity()), split, MR["merged"], MR["cbuf"], MR["hopg"], MR["ne"], MR["slots"], MR["ccols"], rc, MR["bank"], MR["fast"], int(bool(MR["stamp"])), hl, n, d, y_rows, pr, top_k, p_chunks,
+    key = ("mring", id(mesh), str(linear_fidelity()), split, MR["merged"], MR["cbuf"], cst is not None, MR["hopg"], MR["ne"], MR["slots"], MR["ccols"], rc, MR["bank"], MR["fast"], int(bool(MR["stamp"])), hl, n, d, y_rows, pr, top_k, p_chunks,
            info.shape[-1], tuple(sorted((k, v) for k, v in c.items())), expert_kernel._layouts(io))  # fmt: skip
     hit = _PROGS.get(key)
     if hit is None:
-        hit = _PROGS[key] = _build(layout, io, hl, n, d, r_rows, rf, pr, p_chunks, top_k, pack1, c)
+        hit = _PROGS[key] = _build(layout, io, hl, n, d, r_rows, rf, pr, p_chunks, top_k, pack1, c, cst)
     mesh_prog, per_prog = hit
     a = [t.buffer_address() for t in io[:14]] + [out.buffer_address()]
     st_addr = stamp.buffer_address() if stamp is not None else 0
@@ -197,7 +204,8 @@ def moe_ring(layout, x_heads: ttnn.Tensor, r2_all: ttnn.Tensor, xri: ttnn.Tensor
         if merged:  # expert kernels with the combine (EX_MRW): its args after the experts'
             k[0].common_runtime_args = a[:7] + [r] + [a[8], a[9], a[10], a[11], a[2], a[12]]
             nl = 4 * links
-            k[1].common_runtime_args = ex_w + [a[12], *k[1].common_runtime_args[10:10 + nl], a[13]]
+            k[1].common_runtime_args = ex_w + [a[12], *k[1].common_runtime_args[10:10 + nl], a[13]] + (
+                [cst.buffer_address()] if cst is not None else [])  # fmt: skip
         else:
             k[0].common_runtime_args = a[:7] + [r]  # expert reader
             k[1].common_runtime_args = ex_w  # expert writer
@@ -213,10 +221,12 @@ def moe_ring(layout, x_heads: ttnn.Tensor, r2_all: ttnn.Tensor, xri: ttnn.Tensor
     ttnn.deallocate(y)
     if stamp is not None:
         MR["stamps"].append(stamp)
+    if cst is not None:
+        MR["cstamps"].append(cst)
     return out
 
 
-def _build(layout, io, hl, n, d, r_rows, rf, pr, p_chunks, top_k, pack1, c):
+def _build(layout, io, hl, n, d, r_rows, rf, pr, p_chunks, top_k, pack1, c, cst=None):
     from . import ring2
 
     mesh = layout.mesh_device
@@ -358,7 +368,7 @@ def _build(layout, io, hl, n, d, r_rows, rf, pr, p_chunks, top_k, pack1, c):
         mrw_defines = ex_defines + [kv for kv in rc_defines if kv[0] not in ex_keys and kv[0] != "EX_SLOTS"] + [
             ("EX_MRW", "1"), ("MRW_SLOTS", str(slots_k))]  # fmt: skip
         mrw_reader_ct = ex_reader_ct + rc_reader_ct
-        mrw_writer_ct = ex_writer_ct + [ci[5], dt] + acc(buf)
+        mrw_writer_ct = ex_writer_ct + [ci[5], dt] + acc(buf) + (acc(cst) if cst is not None else [])
         mrw_compute_ct = ex_compute_ct + rc_compute_ct
     rc_cfg = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True)
 
@@ -426,8 +436,9 @@ def _build(layout, io, hl, n, d, r_rows, rf, pr, p_chunks, top_k, pack1, c):
                 kernels = [
                     kd("reader_experts.cpp", ec, mrw_reader_ct, [0] * 14, ttnn.ReaderConfigDescriptor(),
                        mrw_defines + [("MRW_CT", str(len(ex_reader_ct))), ("MRW_CA", "8")]),
-                    kd("writer_experts.cpp", ec, mrw_writer_ct, [0] * 9 + [0, *sender_noc, 0],
-                       ttnn.WriterConfigDescriptor(), mrw_defines + [("MRW_CT", str(len(ex_writer_ct))), ("MRW_CA", "9")]),
+                    kd("writer_experts.cpp", ec, mrw_writer_ct, [0] * 9 + [0, *sender_noc, 0] + [0] * int(cst is not None),
+                       ttnn.WriterConfigDescriptor(), mrw_defines + [("MRW_CT", str(len(ex_writer_ct))), ("MRW_CA", "9"),
+                                                                    ("EX_CSTAMP", str(int(cst is not None)))]),
                     kd("compute_experts.cpp", ec, mrw_compute_ct, [], ex_cfg,
                        mrw_defines + [("MRW_CT", str(len(ex_compute_ct)))]),
                 ]  # fmt: skip

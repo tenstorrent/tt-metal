@@ -98,10 +98,23 @@ void kernel_main() {
 #endif
 #if EX_MRW  // a70 s23: the combine's writes on the expert cores (deal k - 1's hops after deal k, as the reader)
 #include "mrw_writer.inc"
+#ifndef EX_CSTAMP
+#define EX_CSTAMP 0
+#endif
+#if EX_CSTAMP  // a70 s24: per-core wall-clock stamps: [0] start, [1 + k] deal k's y written, [17 + k] deal k combined
+    uint32_t cst[64];
+    for (uint32_t i = 0; i < 64; ++i) {
+        cst[i] = 0;
+    }
+    cst[0] = get_timestamp_32b();
+#endif
     auto combine_deal = [&](uint32_t kd) {
         for (uint32_t h = kd == 0 ? 0 : glast[kd - 1] + 1; h <= glast[kd]; ++h) {
             cw_combine_hop(h);
         }
+#if EX_CSTAMP
+        cst[17 + kd] = get_timestamp_32b();
+#endif
     };
 #endif
     for (uint32_t hop = 0; hop < EX_NPLAN; ++hop) {
@@ -255,6 +268,9 @@ void kernel_main() {
     noc_async_atomic_barrier();
 #endif
 #if EX_MRW
+#if EX_CSTAMP
+    cst[1 + hop] = get_timestamp_32b();
+#endif
     if (hop > 0) {
         combine_deal(hop - 1);
     }
@@ -262,6 +278,18 @@ void kernel_main() {
     }  // hop
 #if EX_MRW
     combine_deal(EX_NPLAN - 1);
+#if EX_CSTAMP
+    {  // (the shard offsets' L1 is free now) page `core` of the stamp tensor
+        constexpr auto cst_args = TensorAccessorArgs<cw_buf_args.next_compile_time_args_offset()>();
+        const auto cst_acc = TensorAccessor(cst_args, get_common_arg_val<uint32_t>(MRW_CA + 2 + 4 * CW_L), 256);
+        volatile tt_l1_ptr uint32_t* o = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(so_l1);
+        for (uint32_t i = 0; i < 64; ++i) {
+            o[i] = cst[i];
+        }
+        noc_async_write(so_l1, cst_acc.get_noc_addr(cw_core), 256);
+        noc_async_write_barrier();
+    }
+#endif
 #endif
 #endif
 #if EX_STAMP

@@ -1181,6 +1181,7 @@ def test_moe_r2_step_time(mesh_device):
 
         _mr_apply(mr_name)
         mrst.MR["on"], mrst.MR["stamp"], mrst.MR["stamps"] = True, 1, []
+        mrst.MR["cstamp"], mrst.MR["cstamps"] = 1, []
         try:
             step()
             rows_st = []
@@ -1201,10 +1202,43 @@ def test_moe_r2_step_time(mesh_device):
             tl["end_mean_us"] = round(float(st[:, 127].mean()), 1)
             res[f"mring_timeline_{mr_name}"] = tl
             logger.info(f"R2 AB mring timeline {mr_name} {json.dumps(tl)}")
+            if mrst.MR["cstamps"]:  # a70 s24: merged work cores, per core: deal k's experts E(k), combine C(k)
+                g_ = mesh_device.compute_with_storage_grid_size()
+                ncores = g_.x * g_.y
+                ne_ = ncores - 2 * 2 - int(bool(mrst.MR["split"]))  # (links 2: 4 senders)
+                hopg = mrst.MR["hopg"] & 0xFE
+                nd = 1 + bin(hopg).count("1")
+                cs = []
+                for t in mrst.MR["cstamps"]:
+                    v = ttnn.to_torch(t, mesh_composer=ttnn.ConcatMeshToTensor(mesh_device, dim=0)).to(torch.int64)
+                    v = (v.reshape(-1, ncores, 64)[:, :ne_] & 0xFFFFFFFF).reshape(-1, 64)
+                    cs.append((v - v[:, :1]) % (1 << 32))
+                    ttnn.deallocate(t)
+                c_ = torch.cat(cs).double() / 1350.0  # [calls * devices * cores, 64] us from the writer's start
+                y_ = c_[:, 1:1 + nd]
+                cb_ = c_[:, 17:17 + nd]
+                # compute order: E0, E1, C0, E2, C1, ..., E(nd-1), C(nd-2), C(nd-1)
+                e_d = [y_[:, 0], y_[:, 1] - y_[:, 0]] + [y_[:, k] - cb_[:, k - 2] for k in range(2, nd)]
+                c_d = [cb_[:, k] - y_[:, k + 1] for k in range(nd - 1)] + [cb_[:, nd - 1] - y_[:, nd - 1].maximum(cb_[:, nd - 2])]
+                ct = {"deals": nd, "rows": int(c_.shape[0]),
+                      "E_median_us": [round(float(x.median()), 1) for x in e_d],
+                      "E_mean_us": [round(float(x.mean()), 1) for x in e_d],
+                      "E_max_us": [round(float(x.max()), 1) for x in e_d],
+                      "C_median_us": [round(float(x.median()), 1) for x in c_d],
+                      "C_max_us": [round(float(x.max()), 1) for x in c_d],
+                      "y_done_median_us": [round(float(y_[:, k].median()), 1) for k in range(nd)],
+                      "c_done_median_us": [round(float(cb_[:, k].median()), 1) for k in range(nd)],
+                      "end_median_us": round(float(cb_[:, nd - 1].median()), 1),
+                      "end_max_us": round(float(cb_[:, nd - 1].max()), 1),
+                      "busy_E_mean_us": round(float(sum(x.mean() for x in e_d)), 1),
+                      "busy_C_mean_us": round(float(sum(x.mean() for x in c_d)), 1)}
+                res[f"mring_cores_{mr_name}"] = ct
+                logger.info(f"R2 AB mring cores {mr_name} {json.dumps(ct)}")
         except Exception as e:  # noqa: BLE001 - diagnostics only
             res[f"mring_timeline_error_{mr_name}"] = f"{type(e).__name__}: {e}"
-            logger.warning(f"mring timeline failed: {res['mring_timeline_error']}")
+            logger.warning(f"mring timeline failed: {res[f'mring_timeline_error_{mr_name}']}")
         mrst.MR["stamp"], mrst.MR["stamps"], mrst.MR["on"] = 0, [], False
+        mrst.MR["cstamp"], mrst.MR["cstamps"] = 0, []
     # one untimed step each with ring2's per-device pairs read back: busiest / mean device per MoE layer
     from models.tt_dit.models.transformers.magi2 import ring_rs as rsmod2, ring_x as rxmod2
 
