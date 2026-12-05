@@ -1,0 +1,91 @@
+{
+ "used": [
+  {
+   "id": "DS41-486",
+   "how": "kept the per-row from_device reads with one wait for the ids; the one-mesh-read alternative the brief asked for measured slower (DS41-512), so HOST_SETUP=v2 leaves the readback alone",
+   "traced": null,
+   "cited": false
+  },
+  {
+   "id": "DS41-507",
+   "how": "targeted the host-bound start (prologue, L0, L1's wait) and probed on layers 0-2 only; the probe showed layer 2's entry = layer-1 job end + ~2.8 ms, so the job, not the prologue, got the work",
+   "traced": false,
+   "cited": false
+  },
+  {
+   "id": "DS41-442",
+   "how": "host work before layer 0 lands on the wall: moved the engram job's submission ahead of the bookkeeping and kept its uploads off layer 0's launches",
+   "traced": null,
+   "cited": false
+  },
+  {
+   "id": "DS41-446",
+   "how": "v2 keeps note_tokens(ids[:0], run_end, run_end) for idle segments (their tails as of run_end)",
+   "traced": true,
+   "cited": false
+  },
+  {
+   "id": "DS41-264",
+   "how": "alternated v1 / v2 every round (side order flipping) in one load, 6-9 rounds a cell, medians",
+   "traced": null,
+   "cited": false
+  },
+  {
+   "id": "DS41-505",
+   "how": "judged by walls and host stamps, rt device ms only as a side column",
+   "traced": false,
+   "cited": false
+  },
+  {
+   "id": "DS41-332",
+   "how": "every v2 upload stays below the 32 MiB pinned-write threshold (pipe_pieces only raises upload_pieces' count)",
+   "traced": false,
+   "cited": false
+  }
+ ],
+ "contradicted": [],
+ "missing": [
+  "an engram upload holds the command queue for its whole copy, so overlapping it with the main thread's launches moves time instead of removing it; a copy queued behind a device backlog is ~1.5x slower (now DS41-511)",
+  "the in-model engram gather is ~2x its host-only time (CPU contention with the dispatch threads): more threads or pieces measured alone do not carry over",
+  "the F339 isolation tracer follows only threads started during a marked item; model work on a pool created at load (the engram worker) is never seen, so a change there fails isolation reach however the isolation tests run (now DS41-513)"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "n/a",
+   "evidence": "no padding or inflated work: host scheduling only; the pieces split the same bytes (2 = upload_pieces' own count at 8192)"
+  }
+ ],
+ "cited_only": [
+  "DS41-511",
+  "DS41-512",
+  "DS41-513"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "HS.1",
+  "role": "perf",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-05T11:59:23",
+  "head": "bc8abf6fc8e",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/hooks.py",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues_detail.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/HS.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/HS.1.perf.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/probes/HS.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/repo_map.md",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_hs1_host_setup_probe.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/test_hs1_engram_pipe.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/csrc/engram_host.cpp",
+   "models/demos/deepseek_v41_flash_d_p/tt/engram.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/engram_host_cpp.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/model.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/settings.py"
+  ]
+ }
+}

@@ -1,0 +1,53 @@
+{
+ "used": [
+  {
+   "id": "K-52",
+   "how": "kept --no-precompile and no shared-state mutation across passes (bench closed in finally, sink restored)",
+   "traced": false,
+   "cited": false
+  },
+  {
+   "id": "DS41-488",
+   "how": "wall recorded with runtime.compile's time split out (served_iso_compile_s), no timing budget gated on a cold JIT",
+   "traced": null,
+   "cited": false
+  },
+  {
+   "id": "DS41-503",
+   "how": "mixed histories in one packed chunk with lanes >= 1 (A at 2048 / 4096 in lanes 1-2) as the case that broke isolation before",
+   "traced": false,
+   "cited": false
+  }
+ ],
+ "contradicted": [],
+ "missing": [
+  "model.sync() does not wait for HS.3's C++ ids/engram chain; host reads of slot tails/history need wait_engram (added as DS41-513)"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "n/a",
+   "evidence": "test-only step: no kernel, fork or padding change"
+  }
+ ],
+ "cited_only": [
+  "DS41-513"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "IT.1",
+  "role": "fix",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-05T22:36:24",
+  "head": "981bd386c50",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/IT.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/IT.1.fix.1.json",
+   "models/demos/deepseek_v41_flash_d_p/tests/packed/test_served_isolation.py"
+  ]
+ }
+}

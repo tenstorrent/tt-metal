@@ -1426,3 +1426,79 @@ Row table: `scripts/run_safe_pytest.sh --run-all models/demos/deepseek_v41_flash
 - Re-run: `python -m models.demos.common.bringup.resident submit --spec $BRINGUP_SPEC --cmd "<the gate's walls env>
   HS2_SIDES=off,on,main HS2_N=10 scripts/run_safe_pytest.sh --run-all --no-precompile
   models/demos/deepseek_v41_flash_d_p/tests/perf/test_hs2_ids_async_probe.py"` (~22 min for 16 cells x 2 sides).
+
+## HS.3 perf (attempt 1): ids read async, the engram chain in one GIL-free C++ job (IDS_READ_ASYNC)
+
+- perf_guide read (section 3: host work off the critical path; the GIL trap). DS41-511 decides the design: HS.2's
+  worker took the GIL back for each Python step (event wait, to_torch, un-shuffle, tails), so its first job started
+  2.3-4.7 ms late. Here no Python thread runs between the read's completion and the staged rows.
+- Bytes: meant to stay identical (the same ids, history, tails and engram rows; only when and where they are made).
+- Expected saving per chunk (written before the first device run): device 0. Host: layer 0's launches start ~1 ms
+  earlier (HS.2 measured 0.9-1.3 ms on the stamps), and layer 1's rows are ready no later than today (the chain starts
+  at the read's completion instead of after the setup + a GIL hand-off). Sync wall: -0.5..-1.2 ms where the chunk start
+  is host-bound (131072, single and packed), ~0..-0.5 ms at 1M (the device leads there, DS41-496 / DS41-507).
+- Loads: "needs the full model (layers 0-20 under DECODER_SKIP=decode) because the owner's binding probe for this
+  pick is the full-model 10-round wall with device-clock stamps"; one load serves the smoke (quick bytes check) and
+  the probe. The ttnn binding change (events.cpp) needs a fresh runner process (its .so changed).
+- Change (IDS_READ_ASYNC on / off, call-time, default on):
+  - The ttnn hook `ttnn._ttnn.events.mesh_event_wait_handle` (events.cpp, built with ./build_metal.sh, rc 0) gives
+    event_synchronize as a C function pointer.
+  - tt/ids_read.PendingIds: non-blocking reads of column 0, a mesh event, the buffers' addresses, the un-shuffle map
+    (single: server_rows; packed: _nat_from_rows of an iota).
+  - engram_host.cpp chain_start / chain_wait: one persistent C++ thread waits on the event, then makes the natural
+    ids, the history, every new tail, and the first engram layer's hash + gather (glued_core, refactored out of
+    engram_glued_job).
+  - model._chain_plan starts it at the top of begin_chunk / begin_packed, before the setup (host-only plan). The
+    device rows are still allocated where the off path allocates them. _chain_job waits for the chain and uploads.
+    The later layers' jobs are unchanged and run after it (FIFO).
+- DS41-511 decided the design: no Python on the chain. DS41-512 is the new entry: a chain started after the setup lost.
+- Quick accuracy (smoke, 3 cells x 1 round, then again after the fix): 0/21 layers differ, stress 0 bad, 0 builds.
+  CPU: tests/test_ids_chain_cpp.py (4 cases, bit-identical to fill_job / glued_job) and test_engram_host_cpp.py
+  (12 pass after the glued_core refactor).
+- Probe: pays (results/probes/HS.3.json, results/HS.3_report.md).
+  - b2b (the engine's pattern) faster in all 16 cells, +0.8..+6.3 ms, median +3.34.
+  - sync median +0.27: 131072 better in 7 of 8; 1M packed 4x2k / 8x1k -0.4..-0.6 within the spread.
+  - Layer 0 earlier in every cell by 0.11-0.65 ms. The first engram wait is longer only in the single-request cells
+    (3 of 16).
+  - The expectation (sync -0.5..-1.2 at 131072) was met in 5 of 8 cells.
+- Stopped after the probe as the brief says: no gate --check, no measure.
+- Gotchas:
+  - A HostBuffer's DLPack export is uint8: view it as int32 before reading ids (test_hs3_ids_read_probe).
+  - pre-commit's clang-format refuses unstaged files: apply `git-clang-format --diff HEAD` output with git apply.
+  - The resident runner does not take `--one-process`: submit one request per test file.
+- Per-chunk values (rule 20) this change touches, and how each reaches the device:
+  - ids, start, end, segment rows: read back on the host as before;
+  - the un-shuffle map: host, from the chunk header;
+  - the slots' tails / history: host;
+  - engram rows: the existing upload.
+  No new device data and no op attribute: 0 builds.
+- Core map: unchanged (no device op). MoE untouched. tt-d-gen contract unchanged.
+- Loads: 1 device open and 1 model load (the runner restarted for the new _ttnn.so). Requests on that load: 2
+  smokes, 2 timelines, 1 op probe, 1 full probe (23 min).
+- Re-run the probe: `python -m models.demos.common.bringup.resident submit --spec $BRINGUP_SPEC --task HS.3 --cmd "<the
+  gate's walls env> HS3_N=10 HS3_STRESS=6 scripts/run_safe_pytest.sh --run-all --no-precompile
+  models/demos/deepseek_v41_flash_d_p/tests/perf/test_hs3_ids_chain_probe.py"` (HS3_CELLS / HS3_KINDS narrow it).
+  Timeline: tests/perf/test_hs3_timeline.py (HS3T_CELLS, HS3T_N). Op probe: tests/perf/test_hs3_ids_read_probe.py.
+
+## IT.1 (fix 1): slot isolation through both served entries with HS.3 on
+
+- New test `tests/packed/test_served_isolation.py` (ISOLATION_TEST, BATCH_SHARED; test code only, no model change).
+  Both entries with the engine's device input: `prefill_packed` (runtime.make_packed_input) and `prefill_chunk` with
+  `prev_token_ids` (server_rules.server_payload + caches.payload_tensor). IDS_READ_ASYNC=on (asserted, and
+  runtime._ids_async() True).
+- Seven calls (3 packed: up to 3 segments, lanes 1-2 with histories 2048 / 4096, a 1-token acks-only segment, a 1-chip
+  segment; 4 single: fresh, continued, padded 800, resumed with global_write_start 2048) in three worlds: alone
+  (references, slots 6-11), synced mixed (slots 0-5: warm-up junk; sync + served read after each call, host ack sink),
+  back to back (the same calls in the reused slots 0-5, no sync, no ack sink so no per-layer device sync, no host read;
+  the captured layers' rows cloned on the device and read after the series; each slot's served records / host state
+  read after the series against its last chunk alone). Canary slot 12: whole slabs unchanged.
+- Compared bit-exact: captured layer outputs, served records [0, cap), engram tails, packed slots' id history [0, cap),
+  acks (synced world). Path: one PendingIds and one chain start per serving call (27 / 27); packed fallback 0;
+  builds after runtime.compile 0 (the test's own clone programs subtracted).
+- Gate: PASS IT.1 (526 s with the gate's determinism re-run). Test wall 163 s (compile 76.7 s); alone 13 calls 33 s,
+  synced 7 calls 24.5 s, b2b 7 calls 1.1 s; every mismatch count 0, max |diff| 0.
+- DS41-513: model.sync() does not wait for the C++ chain; the test calls model.wait_engram() before reading tails /
+  history. isolation_common.Bench.served (fast tier) reads tails after sync only.
+- Per-chunk values: none changed (test only).
+- Re-run: `PYTHONPATH=$PWD python -m models.demos.common.bringup gate IT.1 --spec
+  models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/spec.yaml --check`.

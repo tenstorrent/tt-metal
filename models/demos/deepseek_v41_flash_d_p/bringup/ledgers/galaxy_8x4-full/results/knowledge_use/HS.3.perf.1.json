@@ -1,0 +1,88 @@
+{
+ "used": [
+  {
+   "id": "DS41-511",
+   "how": "the whole worker chain (wait, un-shuffle, history, tails, hash, gather) moved into one native C++ thread with no Python step, instead of HS.2's Python steps on the worker",
+   "traced": null,
+   "cited": true
+  },
+  {
+   "id": "DS41-486",
+   "how": "kept column 0's SP-row reads enqueued back to back (now non-blocking, one mesh event behind them) rather than one blocking read a row",
+   "traced": null,
+   "cited": false
+  },
+  {
+   "id": "DS41-136",
+   "how": "the chain writes the existing per-layer staging in place (tile-row addresses made once a staging); no bytes copy or tensor wrap on the worker",
+   "traced": true,
+   "cited": false
+  },
+  {
+   "id": "DS41-410",
+   "how": "reused the glued one-call job (engram_glued_job) as glued_core for the chain's first-layer job, so a single chunk and a glued chunk take the same one parallel_for path",
+   "traced": false,
+   "cited": false
+  },
+  {
+   "id": "DS41-505",
+   "how": "judged the probe by walls (sync and back to back) and device-clock stamps, not rt device ms",
+   "traced": false,
+   "cited": false
+  },
+  {
+   "id": "DS41-507",
+   "how": "the target: the chunk's host-bound prologue before layers 0-2; the timeline test measures it from the entry",
+   "traced": false,
+   "cited": false
+  }
+ ],
+ "contradicted": [],
+ "missing": [
+  "how to wait on a ttnn mesh event from native code without the GIL (no binding existed: added mesh_event_wait_handle)",
+  "a ttnn HostBuffer's DLPack export is uint8 bytes regardless of the tensor's dtype",
+  "the resident runner refuses scripts/run_safe_pytest.sh --one-process with several files (one request a file)"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "n/a",
+   "evidence": "no padding, duplication or inflated work: the chain does the old path's work (the same rows, byte-identical; tests/test_ids_chain_cpp.py and 0/21 layers differing in all 16 probe cells)"
+  }
+ ],
+ "cited_only": [
+  "DS41-512"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "HS.3",
+  "role": "perf",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-05T16:55:21",
+  "head": "0de6afbbba8",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/hooks.py",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/HS.3_report.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/HS.3.perf.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/probes/HS.3.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/repo_map.md",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_hs3_ids_chain_probe.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_hs3_ids_read_probe.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_hs3_timeline.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/test_ids_chain_cpp.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/csrc/engram_host.cpp",
+   "models/demos/deepseek_v41_flash_d_p/tt/engram.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/engram_host_cpp.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/ids_read.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/model.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/packed_device.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/runners/adapter.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/settings.py",
+   "ttnn/cpp/ttnn-nanobind/events.cpp"
+  ]
+ }
+}
