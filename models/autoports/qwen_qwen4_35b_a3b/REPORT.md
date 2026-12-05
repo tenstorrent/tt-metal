@@ -201,6 +201,22 @@ with padding (0.154 / 0.391 / 0.0225 at Sp 256 / 512 / 1024) is rounding varianc
 leak (most-padded case best; per-layer GDN state pcc flat across Sp; QSA rows bit-identical across padding).
 Long-bucket defect localised: the same 32K context built by teacher-forced decode is in bounds (KL 0.0146 / top-1 94.31%); built by prefill it is not. GDN state S after 32768 tokens vs fp32, layers 0/1/2: prefill-built 0.032 / 0.117 / 0.195 rel, decode-built 0.0073 / 0.023 / 0.021; the error starts inside layer 0's prefill GDN (ttnn chunk_gated_delta_rule), not from bf16 inputs (0.0006-0.0024). Fix in progress (prefill agent). 8-16K decode-built bucket: CLOSED, in bounds at n=8207 (every position 8192-16398 vs an fp32 reference to 16400): KL 0.527 / top-1 84.03% vs bound 0.589 / 83.81% (v1 0.472 / 85.31%); the earlier n=68 miss (2 tokens) was sampling noise.
 
+Long bucket, current state (served default since 2f7ba3aa5cf: QSA prefill SDPA exp approx on; the served path's
+accuracy rows reflect that default pending the generator's served_check). One scorer (tools/accuracy_gate.py), short
+rows all in bounds:
+| 32768-65536, prefill-built | n | KL mean | top-1 | bound (long rule) | |
+|---|---|---|---|---|---|
+| long + long2 pooled, exp approx on (l2exp_pf) | 1598 | 0.0083 | 96.25 % | 0.0137 / 96.04 % | ok |
+| long + long2 pooled, exp approx off (history, hdbatch_3) | 1598 | 0.0088 | 95.43 % | 0.0140 / 95.91 % | was DEFECT |
+| long2 alone, exp approx on (v1 0.0073 / 97.07 %) | 1299 | 0.0066 | 96.77 % | 0.0137 / 96.04 % | ok |
+| long alone, exp approx on | 299 | 0.0158 | 93.98 % | 0.0137 / 96.04 % | DEFECT |
+"long" alone stays a DEFECT (decode-built on the same text: 0.0146 / 94.31 %). Analysis: the 20 prefill-only top-1
+misses (vs decode-built) are all fp32 near-ties (top-1 / top-2 margin < 0.5) with no clustering by position or chunk
+boundary; the KL excess sits in ~10 positions. GDN state S after the prompt vs fp32, prefill-built / decode-built
+distance ratio per layer: median 1.09, 1.15-1.28 at L18-L32 (L21 0.128 vs 0.105, L24 0.135 vs 0.113): prefill leaves
+the deep GDN states 10-25 % further from fp32 than decode, a named precision lever (CPU emulation of the L21 prefill
+variants in progress; doc/PRECISION.md).
+
 ## 5. Evals vs the card
 - gpqa10, B=1 served (gpqa10_b1_park556; snapshot 38ad2d1d47f: park_l1 fix 556291403ab, prefill buckets on, interim
   re-capture on; max-model-len 65536, concurrency 10, launcher sampling temp 1.0 / top_p 0.95 / top_k 20, reasoning
@@ -417,7 +433,7 @@ fixed 03:35Z so run_cost.py can attribute items).
   512 vs decode-built: 8 vs 4 (p 0.39). The discordant positions are fp32 near-ties (top-1 / top-2 log-prob margin
   < 0.5, median 1.47 overall). GDN state and QSA caches of the two builds are equally far from fp32 at every layer
   (doc/PREFILL.md), so the long gap is recorded as rounding sensitivity at n=299, not a defect.
-- DEFECT (rule as written): long + long2 pooled 32768-65536, prefill-built, KL 0.0088 / top-1 95.43 % (n 1598) vs
+- Was a DEFECT (rule as written), now ok with exp approx on (outcome 4; 0.0083 / 96.25 % vs 0.0137 / 96.04 %): long + long2 pooled 32768-65536, prefill-built, exp approx off, KL 0.0088 / top-1 95.43 % (n 1598) vs
   the long rule 0.0140 / 95.91 % (pooled short device KL x 1.25 / top-1 - 2 pt); decode-built pooled 0.0088 /
   96.56 %: ok. long2 (6c715846663; second 32K text, pydantic / rich, 1299 positions of the port's own greedy
   response, B 1, frozen) alone is at the v1 emulation: prefill-built 0.0068 / 96.84 %, decode-built 0.0074 / 97.07 %,
