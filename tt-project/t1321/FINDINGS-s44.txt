@@ -54,3 +54,9 @@ Seeds 42 and 43 of our arms and adapter v1.2 are not rendered yet: the rule's ve
 
 Frames of seed 44: task 1299's blx04 job 707 (02:28 PST 12-05, tree ltx-rt 1f60777b73a1, adapter v1.3, Sol attention
 off, no low-res steps), kept lossless before any pin or level match.
+
+6. Added 04:30 PST: are the seed-44 frames rendered as serving renders LightX2V?
+   Yes. Serving (ltx-server main aca13af825f1, ltx_server/h3.py line 154) renders the adapter modes with Sol
+   attention off and no low-res first steps, which is how blx04 job 707 rendered these frames. The chat's as-served
+   seed-44 clip still differs from them (1.38 / 1.54 / 1.79 against 1.51 / 1.67 / 1.98 at frames 8 / 24 / 120): a
+   different render, not a different setting; the three as-served seeds differ among themselves by as much.

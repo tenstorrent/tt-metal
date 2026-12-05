@@ -1,6 +1,6 @@
 # Task 1321: LightX2V frame 0, the pin against a rendered frame 0, adapter v1.2 against v1.3
 
-State at 04:20 PST 2026-12-05 (run 4807): seed 44 measured from frames another task had kept; no device job
+State at 04:30 PST 2026-12-05 (run 4807): seed 44 measured from frames another task had kept; no device job
 submitted. Handed off blocked on this task's disk limit.
 
 ## Done
@@ -26,20 +26,34 @@ submitted. Handed off blocked on this task's disk limit.
 
 ## Not done, and why
 - v13-s42, v13-s43 and the v1.2 arm: `du -sxBG /home/smarton/fasth3/data` read 1082 G at 03:34 PST and 1110 G at
-  04:12 PST; this task's spec says hand off blocked at 1080 G or more. The harness's own check
+  04:12 PST (1108 G at 04:22 PST); this task's spec says hand off blocked at 1080 G or more. The harness's own check
   (`fasth3-blx04-disk`, limit 1300 G, 300 G free on /home) would pass.
 - v1.2 has no converted weight leaf (the file is at /home/smarton/models/lightx2v-h3-turbo/, sha256 c3d4a2cf...);
   converting adds about 40 G or more.
 
 ## Next steps once room is allowed
-1. Read what serving runs for h3-fast (Sol attention, low-res steps) in /home/smarton/sulphur/ltx-server (read
-   only) and choose the job's settings to match; say so on the page. Job 707's frames were Sol off, no low-res steps.
+1. Settings: answered at 04:30 PST. Serving (ltx-server main aca13af825f1, ltx_server/h3.py line 154, OFF_ENV)
+   renders the adapter modes (LightX2V, HyperFlow) with MINIMAX_H3_LOWRES_STEPS=0 and H3_SOL_ATTN=0. That is task
+   1299's label `lxh` and job 707's settings, so the seed-44 frames are as served. Use label `lxh` again.
 2. Copy task 1299's job scripts (tt-project/t1299: blx04-submit.sh, prep1299.sh, run1299.sh, chain1299.sh; its job
-   707 made the seed-44 clip) to this folder as *1321*, data under /home/smarton/fasth3/data/t1321 (reflink copies
-   of /home/smarton/fasth3/data/t1316/tree-1f60777b73a1, t1316/jit, t1267/dit_cache), ledger entry with
-   `ttp machines change add blx04 ... --expires 2026-12-12`. Host check of the driver before the first job.
-3. Job A: one model load, v1.3, start picture, seeds 44, 42, 43, 243 frames, lossless frames kept. 600 s,
-   preemptable, through blx04-submit.sh; `LINE:` note within 5 minutes of the submit.
-4. Job B (v1.2): only after a cleanup; one job to convert, one to render the three seeds.
+   707 made the seed-44 clip) to this folder as *1321*, data root /home/smarton/fasth3/data/t1321 (reflink copies
+   of /home/smarton/fasth3/data/t1299/tree-1f60777b73a1, t1299/jit, t1299/dit_cache, cases.json and
+   frames/ex4-first.png, each checked with cmp as prep1317.sh does), ledger entry with
+   `ttp machines change add blx04 ... --undo "rm -rf /home/smarton/fasth3/data/t1321" --expires 2026-12-12`.
+   The driver is tt-project/t1205/drive_t1205.py (run1299.sh copies it into the tree). Host check before the first
+   job: `bash run1321.sh <commit> lxh check <plan> -` and the CPU-only collect (`T1205_COLLECT=1`).
+   Change in blx04-submit.sh: the filter on `tt-project/t1299/` becomes `tt-project/t1321/`; CAP stays 600.
+3. Job A: one model load, v1.3, start picture, plan `ex4s-n243-f4-a-s44,ex4s-n243-f4-a-s42,ex4s-n243-f4-a-s43`
+   (seed 44 again so the three seeds come from one job; compare its frames with job 707's: the same noise should
+   give the same clip), lossless frames kept (the driver writes <label>-<token>.yuv). 600 s, preemptable, budget
+   570 s; a job that keeps part of its plan exits 7 and the chain's second job renders the rest. `LINE:` note
+   within 5 minutes of the submit, `WAIT20:` if it waits over 20 minutes behind other projects.
+   Seconds per clip come from the job's renders.jsonl (render_s, step_s, sections_s, decode device and total);
+   drop the job's first clip (job 707's one clip was a first clip: 78.4 s with set-up).
+4. Job B (v1.2): only after a cleanup. The driver refuses any adapter but v1.3 (drive_t1205.py line 57 ADAPTERS,
+   the digest check at line 426) and never converts weights (its load wrapper sets create_cache=False), so a copy of
+   the driver needs a `lx12` entry (6.0, 3.0, 4, "c3d4a2cf618e"), T1205_ADAPTER=
+   /home/smarton/models/lightx2v-h3-turbo/<the v1.2 file>, and one job that converts the leaf (create_cache on)
+   before the render job. If the conversion does not fit 600 s, report the v1.2 arm as unrunnable in one line.
 5. Per seed: `lx1321.py export`, `rows`, `table`, `page`; then the rule's three decisions on three seeds, the
    look, and the hand-off message with the Console rows beside every table.
