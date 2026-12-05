@@ -150,3 +150,16 @@ Tested at 08:24 PST with `finalize1340.py --test DIR` on three made-up verdicts 
 message lines each, the fix candidate and its bound follow the share (0.67 or more: VAE side, bound 0.072 plus what
 the plain frames share; between: both, VAE side share x 0.072; 0.33 or less: latents side, two passes 0.575 to
 0.380). Extras without their stored-Y rows are given from the float-Y files and named as not finished.
+
+## Wake of 08:40 PST (run 4886): the own-text row is in, the wait is unchanged
+
+- Woken by a task update that carried no text. No change of plan.
+- `rows-own-text.json` came at 08:31 PST. OWN (CPU decode of the clip's own latents, sign-text window, stored Y,
+  frames after 24): latent starts 1.187, plain 0.633, P +0.554, R 1.87, chunk starts 1.455. The device decode of
+  the same frames: 1.199 / 0.650 / P +0.549 / R 1.84, so the CPU decode reproduces the device's pulse (1%; the
+  rule's cross-check line is 30%). There is a pulse to split (R 1.87 against the rule's 1.3).
+- ramp-text began 08:31:49 PST, 81 s a tile now (4 of 28 at 08:37 PST): `rows-ramp-text.json` likely about
+  09:12 PST, conservative 09:45 PST. `verdict1340.py` at 08:41 PST: "not complete: no text row for ramp".
+- `extras1340c` (run 4874): the first extra's stored-Y read is done (enc-still text: latent starts 0.692, plain
+  0.508, P +0.184, R 1.36, S_enc 0.33); the second extra's three reads wait for the task's CPU place.
+- The hand-off is the same wait as 08:18 PST: `finalize1340.py` as `on_pass_cmd` once `rows-ramp-text.json` is there.
