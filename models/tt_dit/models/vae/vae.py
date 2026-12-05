@@ -599,7 +599,7 @@ class VaeResnetBlock(Module):
         h = self.conv2.forward(zero_padding(h, padding), hw)
 
         if self.conv_shortcut is not None:
-            x = self.conv_shortcut.forward(x)
+            x = self.conv_shortcut.forward(x, use_persistent_buffer=False)
 
         return x + h
 
