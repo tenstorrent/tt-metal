@@ -59,7 +59,8 @@ VARIANTS = (
     8,
     16,
     32,
-)  # batch buckets whose GR layouts are captured: (NG, HV, XL) = (16, 1, 0), (16, 1, 1), (32, 1, 1), (32, 2, 1)
+)  # batch buckets whose GR layouts are captured: (NG, HV, XL) = (16, 1, 0), (16, 1, 1), (32, 1, 1), (32, 2, 1); XL is
+# gr_stage.gr_x_local (QMK_GR_XL, QMK_GR_NOFF): under NOFF bucket 1 keys (16, 1, 1) and loads B 8's ng16x (no new capture)
 QSA_LAYERS = tuple(range(3, 40, 4))
 PLE_LAYER = 1
 PRODUCER = (4, 4)
