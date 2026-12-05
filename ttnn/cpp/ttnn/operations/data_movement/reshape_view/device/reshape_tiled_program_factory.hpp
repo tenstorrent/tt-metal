@@ -19,6 +19,11 @@ struct ReshapeViewTiledProgramFactory {
         const ReshapeViewParams& operation_attributes,
         const ReshapeViewInputs& tensor_args,
         Tensor& tensor_return_value);
+
+    // How many reader/writer pairs (1 to 3) fit the L1 that is free for program buffers right now, with each
+    // pair's mapping page counted at its largest possible size. On Quasar the answer caps the pair count, and it
+    // changes with what lives in L1 while the tensor specs stay the same, so the program hash includes it.
+    static uint32_t max_pairs_fitting_l1(const Tensor& input);
 };
 
 }  // namespace ttnn::prim
