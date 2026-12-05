@@ -79,6 +79,9 @@ class Opts:
         self.xp_xrm = True  # experts kernel reads the x rows from the row-major activations (no gathered copy)
         self.xp_split = False  # experts kernel: weights on RISC0, x rows + output rows on RISC1 (PFXP_SPLIT)
         self.xp_wact = False  # experts kernel (with xp_split): routing weight on the act rows before D (PFXP_WACT)
+        # shared expert as bank slot 256 inside the experts kernel (9th slab; its gate applied in the combine): no
+        # shared-expert ttnn ops, no sh_gu / sh_dn gather or copy
+        self.xp_shared = False
         # top-8 of the fp32 router logits on device (ttnn.topk fp32, stable): reads back 8 values + 8 ids per token
         # instead of the 256 logits (host: softmax of the 8)
         self.route_dev = True
@@ -238,12 +241,18 @@ class Prefill:
         if xp_banks:
             assert self.o.xp == "kernel", "decode expert banks need the experts kernel"
         self.dense = None
+        if dense_src and self.o.xp_shared:  # the shared expert is read in the experts kernel from the bank
+            dense_src = {
+                L: {k: v for k, v in d.items() if k not in ("bank", "bank_experts")} for L, d in dense_src.items()
+            }
         if dense_src:
             from models.autoports.qwen_qwen4_35b_a3b.tt.prefill_dense import DenseFromDecode
 
             self.dense = DenseFromDecode(mesh, dense_src)
-        skip = lambda L: (("xp_gu", "xp_dn") if L in xp_banks else ()) + (  # noqa: E731
-            tuple(self.dense.names(L)) if self.dense else ()
+        skip = (
+            lambda L: (("xp_gu", "xp_dn") if L in xp_banks else ())
+            + (tuple(self.dense.names(L)) if self.dense else ())  # noqa: E731
+            + (("sh_gu", "sh_dn") if (self.o.xp_shared and L in xp_banks) else ())
         )
         self.w = {L: PW.load(mesh, L, root, skip=skip(L)) for L in self.layers}
         if self.o.xp == "kernel":
@@ -251,11 +260,21 @@ class Prefill:
             from models.autoports.qwen_qwen4_35b_a3b.tt.prefill_xp import PfCombine, PfCombineRM, PfExperts
 
             # v0 cache -> the decode bank layout on device (served: the decode Experts stage's tensor, one copy)
-            conv = ExpertsToBank(mesh)
+            if self.o.xp_shared:
+                assert self.o.xp_rm and self.o.xp_xrm, "xp_shared needs the row-major slab path"
+            conv = ExpertsToBank(mesh, shared=self.o.xp_shared)
             for L in self.layers:
                 w = self.w[L]
-                w["xp_bank"] = xp_banks[L] if L in xp_banks else conv(w.pop("xp_gu"), w.pop("xp_dn"))
-            ttnn.deallocate(conv.table)
+                if L in xp_banks:
+                    w["xp_bank"] = xp_banks[L]
+                elif self.o.xp_shared:  # slot 256 = the shared expert (as the decode MoE stage's tensor)
+                    gu, dn, sgu, sdn = w.pop("xp_gu"), w.pop("xp_dn"), w.pop("sh_gu"), w.pop("sh_dn")
+                    w["xp_bank"] = conv(gu, dn, sgu, sdn)
+                    for t in (gu, dn, sgu, sdn):
+                        ttnn.deallocate(t)
+                else:
+                    w["xp_bank"] = conv(w.pop("xp_gu"), w.pop("xp_dn"))
+            conv.release()
             self.xpk = PfExperts(mesh, None, mb=self.o.xp_mb, fid=self.o.dense_fid, items_dram=self.o.xp_items_dram,
                                  split=self.o.xp_split, wact=self.o.xp_wact)  # fmt: skip
             self.xp_items = self.xpk.items_buffer() if self.o.xp_items_dram else None
@@ -498,17 +517,13 @@ class Prefill:
         xa = self.gather(x16)  # [1,1,Sp,2048] bf16 replicated
         ttnn.deallocate(x16)
         f = cfg[self.o.dense_fid]
-        # shared expert (intermediate 128c..), gate replicated
-        hs = ttnn.matmul(xa, w["sh_gu"], dtype=ttnn.float32, compute_kernel_config=f, memory_config=DRAM)
-        act = ttnn.multiply(ttnn.silu(ttnn.slice(hs, [0, 0, 0, 0], [1, 1, Sp, 128])),
-                            ttnn.slice(hs, [0, 0, 0, 128], [1, 1, Sp, 256]), dtype=ttnn.bfloat16)  # fmt: skip
-        sh = ttnn.matmul(act, w["sh_dn"], dtype=ttnn.float32, compute_kernel_config=f, memory_config=DRAM)
-        sg = ttnn.matmul(xa, w["sh_gate"], dtype=ttnn.float32, compute_kernel_config=cfg[self.o.router_fid],
-                         memory_config=DRAM)  # fmt: skip
-        sgs = ttnn.sigmoid(ttnn.slice(sg, [0, 0, 0, 0], [1, 1, Sp, 1]))
-        y = ttnn.multiply(sh, sgs, memory_config=DRAM)
-        for t in (hs, act, sh, sg, sgs):
-            ttnn.deallocate(t)
+        if self.o.xp_shared:  # the shared expert runs in the experts kernel; here only its gate sigmoid(x w_sg)
+            sg = ttnn.matmul(xa, w["sh_gate"], dtype=ttnn.float32, compute_kernel_config=cfg[self.o.router_fid],
+                             memory_config=DRAM)  # fmt: skip
+            y = ttnn.sigmoid(sg, memory_config=DRAM)  # [Sp, 32] fp32, column 0
+            ttnn.deallocate(sg)
+        else:
+            y = self._shared(w, xa, Sp, f, cfg)
         self.mark("moe.shared")
         # routed experts in token sub-passes of <= moe_chunk tokens (bounds the gathered rows: 8 per token); each
         # returns shared + routed for its tokens
@@ -521,7 +536,7 @@ class Prefill:
                 t1 = min(Sp, t0 + mc)
                 n = max(0, min(S, t1) - t0)
                 xs = ttnn.slice(xa, [0, 0, t0, 0], [1, 1, t1, H])
-                ys = ttnn.slice(y, [0, 0, t0, 0], [1, 1, t1, H])
+                ys = ttnn.slice(y, [0, 0, t0, 0], [1, 1, t1, y.shape[-1]])
                 parts.append(self._routed(w, xs, ids[t0 : t0 + n], wts[t0 : t0 + n], n, t1 - t0, f, ys))
                 ttnn.deallocate(xs)
             ttnn.deallocate(y)
@@ -531,6 +546,20 @@ class Prefill:
         if rec is not None:
             rec["topk_ids"], rec["topk_w"], rec["router_logits"] = ids, wts, lg
         ttnn.deallocate(xa)
+        return y
+
+    def _shared(self, w, xa, Sp, f, cfg):
+        """shared expert (intermediate 128c..) x its gate (replicated) -> fp32 [1, 1, Sp, 2048]"""
+        hs = ttnn.matmul(xa, w["sh_gu"], dtype=ttnn.float32, compute_kernel_config=f, memory_config=DRAM)
+        act = ttnn.multiply(ttnn.silu(ttnn.slice(hs, [0, 0, 0, 0], [1, 1, Sp, 128])),
+                            ttnn.slice(hs, [0, 0, 0, 128], [1, 1, Sp, 256]), dtype=ttnn.bfloat16)  # fmt: skip
+        sh = ttnn.matmul(act, w["sh_dn"], dtype=ttnn.float32, compute_kernel_config=f, memory_config=DRAM)
+        sg = ttnn.matmul(xa, w["sh_gate"], dtype=ttnn.float32, compute_kernel_config=cfg[self.o.router_fid],
+                         memory_config=DRAM)  # fmt: skip
+        sgs = ttnn.sigmoid(ttnn.slice(sg, [0, 0, 0, 0], [1, 1, Sp, 1]))
+        y = ttnn.multiply(sh, sgs, memory_config=DRAM)
+        for t in (hs, act, sh, sg, sgs):
+            ttnn.deallocate(t)
         return y
 
     def _routed(self, w, xa, ids, wts, S, Sp, f, ysh):
@@ -547,9 +576,11 @@ class Prefill:
             if self.o.xp_rm and self.o.xp_xrm:  # x rows read in the kernel: no gathered copy
                 from models.autoports.qwen_qwen4_35b_a3b.tt.prefill_xp import xp_tables
 
-                plan, tab = xp_tables(ids, wts, S, Sp)
+                sh = self.o.xp_shared  # ysh is then the shared gate; the shared expert is slot 256 (9th slab)
+                plan, tab = xp_tables(ids, wts, S, Sp, shared=sh)
                 tab_t = up_rep(self.mesh, tab, ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
-                slabs = ttnn.empty([1, 1, 8 * Sp + 32, H], ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, self.mesh, DRAM)
+                slabs = ttnn.empty([1, 1, (9 if sh else 8) * Sp + 32, H], ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT,
+                                   self.mesh, DRAM)  # fmt: skip
                 self.mark("moe.tables")
                 pl = plan
                 if self.prof and self.o.xp_items_dram:  # the item schedule + table write alone (host), then the kernel
@@ -558,7 +589,7 @@ class Prefill:
                     pl = None
                 self.xpk.run(xrm, pl, y=slabs, wt=w["xp_bank"], dst=tab_t, rm=True, xrm=True, items=self.xp_items)
                 self.mark("moe.experts")
-                out = self.combr.run(slabs, ysh)
+                out = self.combr.run(slabs, ysh, gate=sh)
                 self.mark("moe.combine")
                 for t in (xrm, tab_t, slabs, ysh):
                     ttnn.deallocate(t)

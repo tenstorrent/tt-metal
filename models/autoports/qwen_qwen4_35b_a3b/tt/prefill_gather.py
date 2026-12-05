@@ -64,11 +64,11 @@ class Gather:
         return tensors[-1][0]
 
 
-def experts_bank_words(E=256, kt=64, nt_gu=8, kt_d=4, nt_d=64):
+def experts_bank_words(E=256, kt=64, nt_gu=8, kt_d=4, nt_d=64, slots=None):
     """(src words, dst words) for xp_gu [E, 2048, 256] (tensor 0) + xp_dn [E, 128, 2048] (tensor 1) interleaved ->
-    the bank tensor (tensor 2; shard pages E * 96)"""
+    slots 0 .. E-1 of the bank tensor (tensor 2; shard pages slots * 96, slots >= E)"""
     src, dst = [], []
-    sp = E * 96
+    sp = (slots or E) * 96
     for b in range(NBANKS):
         j, h = b % 4, b // 4
         i = np.arange(32)
@@ -95,16 +95,35 @@ def bank_tensor_empty(mesh, E=256, dtype=ttnn.bfloat8_b):
 class ExpertsToBank:
     """standard xp_gu / xp_dn (DRAM interleaved TILE) -> a new decode-layout bank tensor"""
 
-    def __init__(self, mesh, E=256, page_bytes=1088, dtype=ttnn.bfloat8_b):
+    def __init__(self, mesh, E=256, page_bytes=1088, dtype=ttnn.bfloat8_b, shared=False):
+        """shared: the bank gets slot E = the shared expert (sh_gu [2048, 256], sh_dn [128, 2048]; as the decode MoE
+        stage's tensor, E + 1 = 257 slots)"""
         self.g = Gather(mesh)
         self.E, self.pb, self.dtype = E, page_bytes, dtype
-        s, d = experts_bank_words(E)
+        self.slots = E + (1 if shared else 0)
+        s, d = experts_bank_words(E, slots=self.slots)
         self.n = len(s)
         self.table = upload_table(mesh, s, d)
+        self.table_sh = None
+        if shared:  # the inverse of prefill_dense.shared_expert_words (bank slot E -> sh_gu / sh_dn)
+            from models.autoports.qwen_qwen4_35b_a3b.tt.prefill_dense import shared_expert_words
 
-    def __call__(self, gu, dn):
-        out = bank_tensor_empty(self.g.mesh, self.E, self.dtype)
-        return self.g.run(self.table, self.n, self.pb, [(gu, 0, 1), (dn, 0, 1), (out, 1, self.E * 96)])
+            a, b = shared_expert_words(E, self.slots)
+            m = (np.int64(1) << 28) - 1
+            self.n_sh = len(a)
+            self.table_sh = upload_table(mesh, word((b >> 28) - 1, b & m), word(2, a & m))
+
+    def __call__(self, gu, dn, sh_gu=None, sh_dn=None):
+        out = bank_tensor_empty(self.g.mesh, self.slots, self.dtype)
+        self.g.run(self.table, self.n, self.pb, [(gu, 0, 1), (dn, 0, 1), (out, 1, self.slots * 96)])
+        if self.table_sh is not None:
+            self.g.run(self.table_sh, self.n_sh, self.pb, [(sh_gu, 0, 1), (sh_dn, 0, 1), (out, 1, self.slots * 96)])
+        return out
+
+    def release(self):
+        for t in (self.table, self.table_sh):
+            if t is not None:
+                ttnn.deallocate(t)
 
 
 def matvec_words(mv):

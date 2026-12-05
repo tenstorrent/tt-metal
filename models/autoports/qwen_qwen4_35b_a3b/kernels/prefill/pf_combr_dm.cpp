@@ -35,12 +35,19 @@ void kernel_main() {
             noc_async_read_barrier();
             cb_push_back(CB_RM, CG);
         }
+#if defined(PFC_SHG)
+        cb_reserve_back(CB_SH, 1);  // the gate tile of row tile i
+        noc_async_read(page(ysh, TB, i), get_write_ptr(CB_SH), TB);
+        noc_async_read_barrier();
+        cb_push_back(CB_SH, 1);
+#else
         for (uint32_t n = n0; n < n0 + CG; n++) {
             cb_reserve_back(CB_SH, 1);
             noc_async_read(page(ysh, TB, i * NT + n), get_write_ptr(CB_SH), TB);
             noc_async_read_barrier();
             cb_push_back(CB_SH, 1);
         }
+#endif
 #else
         for (uint32_t n = n0; n < n0 + CG; n++) {
             cb_wait_front(CB_O, 1);

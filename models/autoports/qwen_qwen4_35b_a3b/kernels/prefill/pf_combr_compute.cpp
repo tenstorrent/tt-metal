@@ -10,6 +10,7 @@
 #include "api/compute/eltwise_binary_sfpu.h"
 #include "api/compute/pack.h"
 #include "api/compute/reconfig_data_format.h"
+#include "api/compute/sfpu_binary_bcast.h"
 #include "api/compute/tile_move_copy.h"
 #include "api/compute/tilize.h"
 #include "models/autoports/qwen_qwen4_35b_a3b/kernels/prefill/pf_combr.hpp"
@@ -33,12 +34,15 @@ void kernel_main() {
         }
         tilize_uninit(CB_RM, CB_T);
         cb_wait_front(CB_T, K * CG);
+#if defined(PFC_SHG)
+        cb_wait_front(CB_SH, 1);
+#endif
         pack_reconfig_data_format(CB_O);
         for (uint32_t n = 0; n < CG; n++) {
             tile_regs_acquire();
             reconfig_data_format_srca(CB_T);
             copy_init(CB_T);
-            for (uint32_t k = 0; k < K; k++) {
+            for (uint32_t k = 0; k < 8; k++) {
                 copy_tile(CB_T, k * CG + n, k);
             }
             add_binary_tile_init();
@@ -49,6 +53,17 @@ void kernel_main() {
             add_binary_tile(0, 2, 0);
             add_binary_tile(4, 6, 4);
             add_binary_tile(0, 4, 0);
+#if defined(PFC_SHG)
+            copy_init(CB_T);
+            copy_tile(CB_T, 8 * CG + n, 1);  // the shared expert's tile
+            reconfig_data_format_srca(CB_SH);
+            copy_init(CB_SH);
+            copy_tile(CB_SH, 0, 2);  // its gate (column 0)
+            sfpu_mul_bcast_col_init();
+            sfpu_mul_bcast_col(1, 2, VectorMode::RC);
+            add_binary_tile_init();
+            add_binary_tile(1, 0, 0);
+#else
             cb_wait_front(CB_SH, 1);
             reconfig_data_format_srca(CB_SH);
             copy_init(CB_SH);
@@ -56,6 +71,7 @@ void kernel_main() {
             cb_pop_front(CB_SH, 1);
             add_binary_tile_init();
             add_binary_tile(1, 0, 0);
+#endif
             tile_regs_commit();
             cb_reserve_back(CB_O, 1);
             tile_regs_wait();
@@ -64,6 +80,9 @@ void kernel_main() {
             cb_push_back(CB_O, 1);
         }
         cb_pop_front(CB_T, K * CG);
+#if defined(PFC_SHG)
+        cb_pop_front(CB_SH, 1);
+#endif
         pack_reconfig_data_format(CB_T);
     }
 }

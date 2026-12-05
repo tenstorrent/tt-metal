@@ -276,7 +276,8 @@ class PfCombineRM:
         self.cores = [ttnn.CoreCoord(x, y) for y in range(int(g.y)) for x in range(int(g.x))]
         self.crs = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(int(g.x) - 1, int(g.y) - 1))])
 
-    def run(self, ys, ysh, out=None):
+    def run(self, ys, ysh, out=None, gate=False):
+        """gate: ysh is the shared expert's gate [Sp, 32] fp32 (column 0) and ys has the shared expert's 9th slab"""
         Sp = ysh.shape[-2]
         if out is None:
             out = ttnn.empty([1, 1, Sp, H], ttnn.float32, ttnn.TILE_LAYOUT, self.mesh, ttnn.DRAM_MEMORY_CONFIG)
@@ -292,7 +293,8 @@ class PfCombineRM:
             return ttnn.CBDescriptor(total_size=n * page, core_ranges=self.crs, format_descriptors=[
                 ttnn.CBFormatDescriptor(buffer_index=idx, data_format=fmt, page_size=page)])  # fmt: skip
 
-        defs = [("PFC_CG", str(self.CG))]
+        defs = [("PFC_CG", str(self.CG))] + ([("PFC_SHG", "1")] if gate else [])
+        K = 9 if gate else 8
         kd = lambda src, cfg, extra=(): ttnn.KernelDescriptor(  # noqa: E731
             kernel_source=inline_source(os.path.join(KDIR, src)),
             source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE, core_ranges=self.crs, compile_time_args=[],
@@ -311,7 +313,7 @@ class PfCombineRM:
                 kd("pf_combr_compute.cpp", cc),
             ],
             semaphores=[],
-            cbs=[cb(0, ttnn.bfloat16, 2048, 2 * CG), cb(1, ttnn.bfloat16, 2048, 8 * CG), cb(2, ttnn.float32, 4096, 2),
+            cbs=[cb(0, ttnn.bfloat16, 2048, 2 * CG), cb(1, ttnn.bfloat16, 2048, K * CG), cb(2, ttnn.float32, 4096, 2),
                  cb(3, ttnn.float32, 4096, 2)],
         )  # fmt: skip
         ttnn.generic_op([ys, ysh, out], prog)
@@ -335,7 +337,7 @@ def xp_tables(ids, wts, S, Sp, shared=False):
     and table bytes): routes of S real tokens (padded tokens [S, Sp) get experts 0..7 with weight 0) -> (plan [(e,
     row0, rows_padded, n)], int32 table [npad / 32, 96] = destination rows | routing weight bits | token per sorted
     row). shared: the shared expert as slot 256 over all Sp tokens after the routed rows (weight 1, 9th slab rows
-    8 Sp + t)"""
+    8 Sp + t; the spare rows move to 9 Sp ..: slabs [9 Sp + 32, 2048])"""
     NE, K = 256, 8
     idf = torch.cat([ids.long(), torch.arange(K).repeat(Sp - S, 1)]) if Sp > S else ids.long()
     wf = torch.cat([wts.float(), torch.zeros(Sp - S, K)]) if Sp > S else wts.float()
@@ -350,7 +352,7 @@ def xp_tables(ids, wts, S, Sp, shared=False):
     nr = int(padded.sum())
     npad = nr + (Sp if shared else 0)
     tab = torch.zeros(npad, 3, dtype=torch.int32)
-    tab[:, 0] = K * Sp + (torch.arange(npad) % 32)  # padded sorted rows -> the spare tile row
+    tab[:, 0] = (K + shared) * Sp + (torch.arange(npad) % 32)  # padded sorted rows -> the spare tile row
     tok = order // K
     tab[rows, 0] = ((order % K) * Sp + tok).to(torch.int32)
     tab[rows, 1] = wf.reshape(-1)[order].view(torch.int32)

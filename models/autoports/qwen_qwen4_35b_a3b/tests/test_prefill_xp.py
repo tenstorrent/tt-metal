@@ -70,8 +70,9 @@ def main():
     ap.add_argument("--no-host-trace", action="store_true", help="timing: skip the host / traced-replay split")
     a = ap.parse_args()
     g = torch.Generator().manual_seed(0)
-    gus = [(torch.randn(E, H, 2 * I, generator=g) * 0.03).bfloat16() for _ in range(4)]
-    dns = [(torch.randn(E, I, H, generator=g) * 0.05).bfloat16() for _ in range(4)]
+    # 256 routed experts + the shared one at slot 256 (as the decode MoE stage's tensor)
+    gus = [(torch.randn(E + 1, H, 2 * I, generator=g) * 0.03).bfloat16() for _ in range(4)]
+    dns = [(torch.randn(E + 1, I, H, generator=g) * 0.05).bfloat16() for _ in range(4)]
     mesh = open_mesh(trace_region_size=64 << 20)
     res = dict(S=a.S, mb=a.mb, fid=a.fid)
     ok = True
@@ -85,9 +86,12 @@ def main():
                                 layout=ttnn.TILE_LAYOUT, mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=0))  # fmt: skip
             return ttnn.to_device(h, mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG)
 
-        sgu, sdn = std(gus), std(dns)
+        sgu, sdn = std([t[:E] for t in gus]), std([t[:E] for t in dns])
+        shg, shd = std([t[E] for t in gus]), std([t[E] for t in dns])
         t0 = time.time()
-        wt2 = ExpertsToBank(mesh)(sgu, sdn)
+        conv = ExpertsToBank(mesh, shared=True)
+        wt2 = conv(sgu, sdn, shg, shd)
+        conv.release()
         ttnn.synchronize_device(mesh)
         t_conv = time.time() - t0
         a0 = ttnn.to_torch(ttnn.get_device_tensors(wt)[1])
@@ -100,7 +104,7 @@ def main():
                   f"{bad[:8].tolist()}; experts touched {bad[:, 0].unique().numel()}")  # fmt: skip
         print(f"relayout to bank layout: equal {same} ({t_conv:.3f} s incl. compile)")
         ok &= same
-        for t in (sgu, sdn, wt2):
+        for t in (sgu, sdn, shg, shd, wt2):
             ttnn.deallocate(t)
         xp = PfExperts(mesh, wt, mb=a.mb, fid=a.fid)
         ids = routes(a.S, g)
@@ -227,6 +231,31 @@ def main():
                   f"ref rel {res[f'combr_chip{c}']['rel']:.2e}); vs default pcc {sd['pcc']:.7f} rel {sd['rel']:.2e}")  # fmt: skip
             ok &= st["pcc"] > 0.9999 and abs(st["gain"] - 1) < 2e-3
         ttnn.deallocate(out6)
+        # the shared expert as bank slot 256 in the kernel (9th slab, weight 1) + its gate in the combine (PFC_SHG)
+        gate = torch.rand(Sp, generator=g)
+        gt = torch.zeros(Sp, 32)
+        gt[:, 0] = gate
+        gate_t = rep(gt.reshape(1, 1, Sp, 32), ttnn.float32)
+        plan_s, tab_s = xp_tables(ids, wts, S, Sp, shared=True)
+        tab_st = rep(tab_s, ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
+        sl9 = ttnn.empty([1, 1, 9 * Sp + 32, H], ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG)
+        for nm, xk in (("default", xpd), ("split_wact", xpw)):
+            xk.run(xa_t, plan_s, y=sl9, dst=tab_st, rm=True, xrm=True, items=items)
+            o9 = combr.run(sl9, gate_t, gate=True)
+            for c, t in enumerate(ttnn.get_device_tensors(o9)):
+                if c >= a.chips:
+                    continue
+                h = xa.float() @ q8(gus[c][E])
+                act = (torch.nn.functional.silu(h[:, :I]) * h[:, I:]).bfloat16().float()
+                ref = refs[c] - ysh + gate[:, None] * (act @ q8(dns[c][E]))
+                st = stats(ttnn.to_torch(t).reshape(Sp, H)[:S], ref[:S])
+                res[f"shared_{nm}_chip{c}"] = st
+                print(f"shared expert in-kernel ({nm}) + gated combine chip {c}: pcc {st['pcc']:.6f} rel "
+                      f"{st['rel']:.2e} gain {st['gain']:.5f}")  # fmt: skip
+                ok &= st["pcc"] > 0.9999 and abs(st["gain"] - 1) < 2e-3
+            ttnn.deallocate(o9)
+        for t in (gate_t, tab_st, sl9):
+            ttnn.deallocate(t)
         for t in (
             xg,
             dst_t,
