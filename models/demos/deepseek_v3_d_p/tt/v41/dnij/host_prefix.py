@@ -438,7 +438,7 @@ class HostPrefix:
                 out += [(("xc", i, 0), halves[0].contiguous()), (("xc", i, 1), halves[1].contiguous())]
         return out
 
-    def _bulk(self, st, parts, nkv, wins, end, entries=True, prof=None, key=None) -> dict:
+    def _bulk(self, st, parts, nkv, wins, end, entries=True, prof=None, rec=None) -> dict:
         """{piece index: device tensor}: every piece of a record in one batch per row width (module comment). The KV
         pieces keep their shape; a window piece becomes its ring's ``ring_upload_rows`` arrangement [1, 1, RING, 512].
         """
@@ -468,7 +468,9 @@ class HostPrefix:
                     width,
                     prof,
                     cache=self.devcache,
-                    key=None if key is None else (key, width, len(items)),
+                    key=None
+                    if rec is None
+                    else (rec, width, len(items)),  # (NOT `key`: the export-carry loop above rebinds it)
                 )
                 try:
                     for (k, h, shape), o in zip(items, offs):
@@ -522,7 +524,7 @@ class HostPrefix:
             self.pending[slot] = {"kv": kv, "end": end, "parts": [p.clone() for p in parts[nkv:]]}
         kparts = parts[:nkv] if defer else parts
         prof.mark("flush_pending")
-        dev = self._bulk(st, kparts, nkv, wins, end, prof=prof, key=key) if _flag(ENV_BULK, "1") else None
+        dev = self._bulk(st, kparts, nkv, wins, end, prof=prof, rec=key) if _flag(ENV_BULK, "1") else None
         if self.devcache is not None and self.devcache.hits + self.devcache.misses >= self._devcache_logged + 256:
             from loguru import logger
 
