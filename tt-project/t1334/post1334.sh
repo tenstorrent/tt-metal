@@ -9,8 +9,9 @@ PART=${2:-all}
 T=/home/smarton/fasth3/tt-metal/tt-project
 PY=/home/smarton/fasth3/tt-metal/python_env/bin/python
 CPU=$T/harness/bin/fasth3-cpu
-# the chain starts this script under fasth3-cpu already (its lock is held, nice 19, CPUs 16-23): a second call would wait on itself
-[ "$(nice)" = 19 ] && CPU=env
+# the chain starts this script under fasth3-cpu (its lock on fd 8 inherited, nice 19, CPUs 16-23): give that lock back, so
+# every command below takes it for itself and a later run's short CPU steps get their turn between them
+exec 8>&-
 CHAT=/home/smarton/chat-run
 PIC=$CHAT/chili/ex4-first.jpg
 B1=$CHAT/cb/b1
@@ -70,7 +71,7 @@ ours() { ls "$R"/clips/v1t*.mp4 2>/dev/null | grep -v '\.sharp\.mp4$'; }
 ours_sharp() { ls "$R"/clips/v1t*.sharp.mp4 2>/dev/null; }
 console() { for s in $SEEDS; do echo "$B1/ttc-s$s.mp4"; done; }
 have() { [ -s "$(clip "$1")" ]; }
-table() { "$PY" -I "$T/t1334/table1334.py" > "$R/TABLE.txt.tmp" 2>> "$R/log/table.log" && mv "$R/TABLE.txt.tmp" "$R/TABLE.txt" || say "table failed (log/table.log)"; }
+table() { "$PY" -I "$T/t1334/table1334.py" > "$R/TABLE.txt.tmp.$BASHPID" 2>> "$R/log/table.log" && mv "$R/TABLE.txt.tmp.$BASHPID" "$R/TABLE.txt" || { say "table failed (log/table.log)"; rm -f "$R/TABLE.txt.tmp.$BASHPID"; }; }
 
 main() {
     say "post $LABEL main: start"
@@ -97,11 +98,15 @@ main() {
     fi
     table
     say "rows done"
-    sheets
-    pairs
-    table
-    # the mark a wake waits for: only once the job's own clips are in (the driver's end mark), never on a dry run
-    if [ -e "$SRC/done" ]; then : > "$R/main.done"; fi
+    # sheets and pairs only once the job's own clips are all in (the driver's end mark): a sheet made from a partial
+    # job would be skipped later; SHEETS=1 forces them
+    if [ -e "$SRC/done" ] || [ "${SHEETS:-0}" = 1 ]; then sheets; pairs; table; fi
+    # the mark a wake waits for: only once the job's own clips are in, never on a dry run; with it one note of the
+    # table's arithmetic lines (model-free; looks are not in it)
+    if [ -e "$SRC/done" ] && ! [ -e "$R/main.done" ]; then
+        : > "$R/main.done"
+        "$T/harness/bin/ttp" note "task #1334 $(TZ=America/Los_Angeles date +%H:%M) PST: rows of blx04 job $(cat "$SRC/done" 2>/dev/null | head -c 12) are in $R/TABLE.txt (arithmetic only, looks still to do); fur window, raw export, arms C 8+3 served, A 8+4, F first+last 4+3 in this order: $(sed -n '/^== VERDICT ARITHMETIC/,$p' "$R/TABLE.txt" | grep 'a fur line raw' | sed 's/^ *a fur line raw: //' | cut -c1-200 | head -3 | tr '\n' ';' | head -c 640)" > /dev/null 2>> "$R/log/note.log" || say "note failed"
+    fi
     say "post $LABEL main: done ($(ls "$SRC"/*-s4[234].yuv 2>/dev/null | wc -l) clips of the job; end mark $(ls "$SRC" 2>/dev/null | grep -cx 'done\|stopped'))"
 }
 
@@ -168,9 +173,13 @@ bg() {
     if [ -s "$R/bg/pairs.txt.tmp" ] && ! cmp -s "$R/bg/pairs.txt.tmp" "$R/bg/pairs.txt"; then
         mv "$R/bg/pairs.txt.tmp" "$R/bg/pairs.txt"
         rm -f "$R/bg/rows.jsonl"
-        timeout 2400 "$CPU" "$PY" "$T/t990/bgstab.py" --pairs "$R/bg/pairs.txt" --out "$R/bg/rows.jsonl" --cell mystic >> "$R/log/bg.log" 2>&1 || say "bgstab ended rc $?"
     fi
     rm -f "$R/bg/pairs.txt.tmp"
+    # one call per seed (its dense side is read once); the tool skips labels already in the rows file
+    for s in $SEEDS; do
+        grep -- "-s$s " "$R/bg/pairs.txt" > "$R/bg/pairs-s$s.txt" 2>/dev/null || continue
+        timeout 1200 "$CPU" "$PY" "$T/t990/bgstab.py" --pairs "$R/bg/pairs-s$s.txt" --out "$R/bg/rows.jsonl" --cell mystic >> "$R/log/bg.log" 2>&1 || say "bgstab seed $s ended rc $?"
+    done
     table
     : > "$R/bg.done"
     say "background rows: $(wc -l < "$R/bg/rows.jsonl" 2>/dev/null)"
@@ -195,7 +204,7 @@ case "$PART" in
     main) main ;;
     bg) bg ;;
     vb) vb ;;
-    all) main; bg; vb ;;
+    all) main; if [ -e "$R/main.done" ]; then vb & bg; wait; table; else say "job's clips not all in: background and VBench wait"; fi ;;
     *) echo "usage: post1334.sh <label> [main|bg|vb|all]" >&2; exit 2 ;;
 esac
 say "post $LABEL $PART: end; frames kept under $SRC"
