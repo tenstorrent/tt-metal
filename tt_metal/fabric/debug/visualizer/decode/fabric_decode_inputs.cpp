@@ -93,10 +93,15 @@ RouterPairing pair_routers_with_record(const DecodeInputs& inputs) {
     // corresponding record from the capture record
     for (const manifest::Mesh& mesh : inputs.manifest.facts.meshes) {
         for (const manifest::Chip& chip : mesh.chips) {
-            const auto chip_record = entries.chips.find(manifest::chip_path(chip.fabric_node_id));
-            for (const manifest::Router& router : chip.routers) {
+            // Only local chips have routers.
+            if (!chip.local.has_value()) {
+                continue;
+            }
+            const FabricNodeId node = manifest::get_fabric_node_id(mesh, chip);
+            const auto chip_record = entries.chips.find(manifest::chip_path(node));
+            for (const manifest::Router& router : chip.local->routers) {
                 CapturedRouter captured{
-                    .ref = {.node = chip.fabric_node_id, .key = router.identity.key},
+                    .ref = {.node = node, .key = router.key.value},
                     .chip = &chip,
                     .router = &router,
                     .chip_record = chip_record == entries.chips.end() ? nullptr : chip_record->second,

@@ -49,9 +49,12 @@ std::string describe_copies(const ChipRouting& routing) {
 
 // A copy whose mesh id, device id or coordinates aren't the manifest chip's. The coordinates are compared in 2D only.
 void add_identity_finding(
-    const RoutingTableCopy& copy, const manifest::Chip& chip, bool is_2d, std::vector<Finding>& findings) {
+    const RoutingTableCopy& copy,
+    FabricNodeId node,
+    const manifest::Chip& chip,
+    bool is_2d,
+    std::vector<Finding>& findings) {
     const routing_l1_info_t& table = copy.read.table;
-    const FabricNodeId node = chip.fabric_node_id;
     const bool has_coord = is_2d && chip.mesh_coord.size() == 2;
     const bool coord_matches =
         !has_coord || (table.my_mesh_coord_y == chip.mesh_coord[0] && table.my_mesh_coord_x == chip.mesh_coord[1]);
@@ -118,7 +121,7 @@ void add_chip_findings(
     const manifest::Mesh* mesh = manifest::find_mesh(facts, routing.chip.mesh_id);
     for (const RoutingTableCopy& copy : routing.copies) {
         if (chip != nullptr) {
-            add_identity_finding(copy, *chip, is_2d, findings);
+            add_identity_finding(copy, routing.chip, *chip, is_2d, findings);
         }
         if (is_2d && mesh != nullptr) {
             add_shape_findings(copy, *mesh, findings);

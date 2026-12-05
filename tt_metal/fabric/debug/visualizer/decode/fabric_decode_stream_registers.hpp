@@ -41,10 +41,10 @@ struct StreamRegisterFacts {
 // for_each_router_region hands over. A stream register named by several fields comes once per field.
 using StreamRegisterFactsByRegister = std::map<const manifest::content::StreamReg*, StreamRegisterFacts>;
 
-// The facts for every stream register `router` names. The router is `ref` in `facts`, from which an edge's sibling is
-// found on the router's chip and routing plane.
+// The facts for every stream register `router` names. An edge's landing channel is found in `facts` by the reference
+// the edge holds.
 StreamRegisterFactsByRegister collect_stream_register_facts(
-    const manifest::ManifestFacts& facts, const manifest::RouterRef& ref, const manifest::Router& router);
+    const manifest::ManifestFacts& facts, const manifest::Router& router);
 
 // -- Counts (every StreamRole).
 
