@@ -1600,13 +1600,12 @@ def rw_lines(r, n):
 GDDR = "ABCDEFGH"
 
 
-def dbi_lines(r, n, at=None, name="G3b"):
+def dbi_lines(r, n):
     """A "dbi" row (chunk_load.py --dbi-wall-s): G3b, the DRAM byte/DBI pattern check right after G3.
     One NUMERIC FAIL per chip with a bad byte, with "DRAM" and its worst bank (GDDR controller A-H) in it, the byte offset
     in the 32-byte burst, the XOR of the flipped bits and the patterns; then one summary line. A check that raised is a
-    NUMERIC WARN, never a pass. at/name: another run of the same check (fabric_open.py's after the C9 reset). Returns (lines,
-    trays that failed)."""
-    at = at or f"after chunk {r['k'] + 1}/{n}"
+    NUMERIC WARN, never a pass. Returns (lines, trays that failed)."""
+    at, name = f"after chunk {r['k'] + 1}/{n}", "G3b"
     cs_ = r.get("chips") or {}
     order = lambda kv: (kv[1].get("tray") is None, kv[1].get("tray") or 0, str(kv[1].get("pci")))  # noqa: E731
     out, bad = [], set()

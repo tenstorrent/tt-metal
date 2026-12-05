@@ -1350,9 +1350,9 @@ hand.
 
 `galaxy/` holds the single-galaxy device programs the [galaxy load](#the-galaxy-load) runs,
 which an outside harness can drive too: the load stages
-(`chunk_load.py`, `agloop.py`, `ub0_repro.py`), the numeric checks (G3 `numeric_check.py`, G3b
+(`chunk_load.py`, `ub0_repro.py`), the numeric checks (G3 `numeric_check.py`, G3b
 `dram_dbi.py`, `numeric_pinpoint.py`, `l1_march.py`, `rf_walk.py`, `noc_a2a.py`), the link tests
-(`link_pattern.py`, `fabric_open.py`), the quiet-clock check (`quiet_clock.py`) and the firmware
+(`link_pattern.py`, `fabric_repro.py`), the quiet-clock check (`quiet_clock.py`) and the firmware
 code readback (`code_readback.py` via `exalens_probe.py`). Run each as a script from `galaxy/`,
 or import it by its flat name with `galaxy/` on `sys.path`; every import stays inside `galaxy/`,
 the standard library and the device stack (`ttnn`, `torch`, `tt_umd`, `ttexalens`). A script prints

@@ -235,16 +235,6 @@ def fail_line(label, never, waited_s, cap_s=CAP_S):
     )
 
 
-def kmd_pci():
-    """/dev/tenstorrent id -> PCI address (sysfs, read-only)."""
-    import glob
-
-    out = {}
-    for d in glob.glob(os.path.join(os.environ.get("UB0_SYS_ROOT", "/sys"), "class", "tenstorrent", "tenstorrent!*")):
-        out[int(d.rsplit("!", 1)[1])] = os.path.basename(os.path.realpath(os.path.join(d, "device")))
-    return out
-
-
 PCIE_FLOOR_GBS = 0.25  # pcie_lines: FAIL under this GB/s either way
 PCIE_WARN_FRAC = 0.5  # pcie_lines: WARN under this fraction of the box median
 
@@ -292,11 +282,7 @@ def pcie_lines(rs, floor, frac, host, sysfs="/sys"):
 
 
 if __name__ == "__main__":
-    # quiet_clock.py settle <label>: the clock check on every chip of this host (run.sh's idle_clocks, before each try)
     # quiet_clock.py send <code> <chip>...: arc_send's sender
-    if len(sys.argv) >= 3 and sys.argv[1] == "send":
-        send_batch([int(c) for c in sys.argv[3:]], int(sys.argv[2], 0))
-        sys.exit(0)
-    if len(sys.argv) < 3 or sys.argv[1] != "settle":
-        sys.exit("usage: quiet_clock.py settle <label>")
-    QuietClock(kmd_pci(), say=lambda s: print(s, flush=True)).settle(" ".join(sys.argv[2:]))
+    if len(sys.argv) < 3 or sys.argv[1] != "send":
+        sys.exit("usage: quiet_clock.py send <code> <chip>...")
+    send_batch([int(c) for c in sys.argv[3:]], int(sys.argv[2], 0))
