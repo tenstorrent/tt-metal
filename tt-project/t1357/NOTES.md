@@ -1,62 +1,52 @@
-# Task 1357 notes (old Eros, new step grid g31 against served, 10 seeds)
+# t1357: old Eros at 4 forwards on the new step grid (g31) against served, 10 seeds
 
-State at 09:39 PST 2026-12-05 (run 4885). No tree change in this task (`no_push`).
+State at 13:20 PST 12-05 (run 4922): finished. No device job is left to run and none may start (two used: the stop
+condition). Nothing was sent to sulphur: two rule lines miss.
 
-## Done
-- Rule, written before any clip of this job existed: `/home/smarton/fasth3/private/blur-olderos/RULE-GRID10.txt`
-  (08:48 PST, mode 444, sha256 starts `15dde2678ad1f2bc`). Never rewrite it; only dated additions after the first read.
-- Step 1 (CPU, no device), sent as the `FIRST:` note at 08:55 PST: serving's tone lift accounts for the brightness gap.
-  Served arm, whole frame, frames 8 / 24 / 120, 3 seeds (44 42 43): raw export -4.3 / -4.5 / -4.6 grey levels; the same
-  frames as served (as8: tone lift 4-5 levels, pinned first frame, 8-frame fade) +0.4 / -0.1 / -0.3; serving's own clips
-  -0.7 / -0.9 / -0.8; TT Console -0.8 / -1.2 / -1.1. Exports: `grid10/tone/`.
-  Correction that follows: rows of tasks 1315, 1332 and 1334 that compare two arms on the raw export stand; rows that set
-  our raw export against the start picture, Console's clip or serving's clip are 4-5 levels too dark for what users see.
-- Machine change ledger (blx04): #7409 data folder `/home/smarton/fasth3/data/t1357`, #7410 result folder
-  `/home/smarton/fasth3/private/blur-olderos/grid10` and the rule file (both 7 days).
-- Device job: chain `c1357q7a` (detached, `chain1357.sh`), plan `plan.txt` (10 served clips, then 10 g31 clips, seeds
-  42-51). Submitted 09:18:13 PST as blx04 broker job `003` (the broker's ids wrapped after 999), log
-  `/var/log/tt-device-broker/2026-12-05_171813_003.log`. `-t 600`, preemptable, one model load. Chain files here:
-  `c1357q7a.state` (job id), `.pid`, `.log`, `.done` (rc, written when the chain ends).
-- The first submit was refused (`TTP_NO_DEVICE=1: this task holds no device`): the task has no blx04 device tag though
-  its spec orders the job. Settled as for tasks 1203, 1342 and 1352: missing-entry note at 09:19 PST, the check taken out
-  of this task's `blx04-submit.sh` (commit 745b5533390a).
-- Step 4 fact: origin/ltx-rt (tip 4601c870464c) has NO env or request key for a PDD node list.
-  `_build_schedulers` (`pipeline_minimax_h3.py:3033-3049`) calls `comfy_h3.pdd_step_indices(contract, steps - 1)`, which
-  gives the balanced subset (0 8 16 24 32 at 4 forwards). The driver applies g31 (0 12 24 31 32) by a hook on
-  `pipeline._build_schedulers`. Serving cannot switch it on today: a code task (a node-list key, CPU tests, device test,
-  review) is the follow-up if the rule holds; the note or the proposal must say so.
+## What ran
 
-## Running
-- CPU post loop, detached at 09:29 PST: `post1357.sh loop` (log `state/runs/4885/post1357.log`, rc `post1357.rc`).
-  Each minute: the `WAIT20:` note if the job waits over 20 min, one `ttp progress report result` per rendered clip,
-  exports (raw, as8, raw-sharp) into `grid10/clips/`, the VBench list once all 20 raw exports exist
-  (`grid10/vb/list.txt`, through `fasth3-score --list`), the rule's rows (`measure1357.py`: noise, pf fur/whole, pose,
-  head, first, pair, sheets) and `grid10/TABLE.txt` + `grid10/verdict.json`. It ends after the chain's `.done`, a last
-  pass and the scoring, with `grid10/log/post.done`.
-- Milestone reports, detached at 09:38 PST: `prog1357.sh loop` (log `state/runs/4885/prog1357.log`): one
-  `ttp progress report result` per stage reached (clips, exports, rows, pairs, sheets, scores; markers in
-  `grid10/log/milestones.seen`) and a note at the four big ones, so obligation o496 has evidence while no model runs.
-  It ends with `grid10/log/post.done` or after 8 h.
-- Notes commit: 387454dfcf2f. Scripts: d6821c01e709, 745b5533390a, eccf26c4ec6a, then `prog1357.sh`.
-- Wait probe for the hand-off: `bash tt-project/t1357/wait1357.sh` (exit 0 once the post step ended or the chain died).
+- Rule, written before any render: `/home/smarton/fasth3/private/blur-olderos/RULE-GRID10.txt` (08:48 PST, never rewritten).
+- Step 1 (tone lift): served old Eros clips of task 1332, raw against as served (as8), seeds 44 42 43. Luma offset at
+  frames 8 / 24 / 120: raw -4.3 / -4.5 / -4.6, as8 +0.4 / -0.1 / -0.3, serving's own clips -0.7 / -0.9 / -0.8,
+  TT Console -0.8 / -1.2 / -1.1. Serving's tone lift accounts for the brightness gap.
+- Renders: blx04 broker jobs 003 (513.5 s, 'plan not all kept, resumable', no error) and 012 (the rest), `-t 600`,
+  one model load each; 20 clips, seeds 42-51, sv and g31 from the same noise (noise sha equal per seed).
+- Post step (`post1357.sh`): exports raw / as8 / sharp, rows, pairs, sheets, the scoring list (60 VBench rows through
+  `fasth3-score`, exabox CPU jobs 258643, 258665, 258686 in `tt-project/exabox/JOBS.md`), `TABLE.txt` at 13:05 PST.
+- Second views added in run 4922: `chest1357.py` (the chest-fur window BOX=270,520,120,90 of the coordinator's update
+  of 12:15 PST, `CHEST.txt`, `chest-look.txt`) and `motion1357.py` (a flow count beside dynamic_degree, `MOTION.txt`).
 
-## Next step (the wake that follows)
-1. `cat tt-project/t1357/c1357q7a.done` (0 = plan kept) and `tail` of `c1357q7a.log`; a failed job: quote its last 20
-   log lines and first error line. 20 records under `/home/smarton/fasth3/data/t1357/out/q7a/`.
-2. Read `grid10/TABLE.txt`. Lines with rows missing print `OPEN`; rerun `post1357.sh pass` if any is left open by a
-   failed step (logs under `grid10/log/`).
-3. The AI look (say it is an AI look): `grid10/crops/q7a-s<seed>-fur-2x.jpg` (served | g31 | Console for 44 42 43),
-   `grid10/first/q7a-s<seed>-frames0-11.jpg` (served on top), `grid10/stills/q7a-s<seed>-pair-stills.jpg`. Write
-   `grid10/look.json`: `{"h": true|false, "notes": ["..."], "pose_seen": [seeds]}`; then
-   `harness/bin/fasth3-cpu $PY -I t1357/measure1357.py table`.
-4. Judge each rule line as written. All hold: one note to sulphur (nodes `[0, 12, 24, 31, 32]`, no key on ltx-rt yet,
-   rows, off switch, pairs' paths, "does not reach Console's line", the e1/e2 statement if e2 misses, under 4000
-   characters, `[Authored by AI]`). Any miss: no note; rows, pairs and a one-paragraph proposal in the chat message.
-5. `ttp obligation receipt o496 "<evidence>"` once the table and the note or proposal exist and are checked; then
-   `result.json` (message = the full answer with step 1's conclusion; cells tone-lift-read, grid10-render, rows, vbench,
-   pairs; context gaps: no node-list key exists, the task had no device tag).
+## Result (all under `/home/smarton/fasth3/private/blur-olderos/grid10/`)
 
-## Early signals (task 1332's three seeds, not this job)
-- g31 seed 44 reads as a pose jump (X 10.4, Q 0.63) where served reads clean (X 6.77, Q 0.378), and its head sinks
-  24 px (search edge) against 12 px: rule lines (a) and (b) may miss on 10 seeds.
-- Test of every `measure1357.py` command on those clips: `/home/smarton/fasth3/data/t1357/tmp/gtest`.
+`TABLE.txt`: a1 holds, **a2 MISSES**, b holds, c1 holds, c2 holds, d holds, e1 raw holds, e1 as8 holds, f holds,
+**g MISSES**, h holds (an AI look). Outcome line: no note to sulphur; rows, pairs and a proposal.
+
+- a2: the head travels further in frames 1-8 on 7 of 10 seeds (43 44 45 46 47 48 51; limit 5). Mean travel 32.1 -> 34.7 px.
+- g: dynamic_degree 0.80 -> 0.50 (limit -0.10); seeds 43, 44, 47 go from dynamic to static. The other four dimensions
+  hold (within 0.004). `MOTION.txt`: pairs over 18 px 24.4 -> 22.1 of 80 (x0.91), median pair score x0.92: a small real
+  loss of motion on clips that sit at VBench's threshold of 20 pairs in both arms.
+- d: head-window fur detail raw, frames 8 / 24 / 120: served 1.15 / 1.36 / 1.24, g31 1.55 / 1.72 / 1.46, TT Console
+  2.39 / 2.45 / 2.31 (line 2.09 / 2.15 / 2.01). Chest fur: served 1.16 / 1.39 / 1.26, g31 1.33 / 1.62 / 1.55, Console
+  1.91 / 2.64 / 1.60. An improvement at no cost in seconds, never a pass of the blur rule.
+- c: flicker ratio fur 0.928, whole 0.908; f: leaves 0.784.
+- e: luma raw served -4.0 / -4.2 / -4.5, g31 -2.1 / -2.4 / -3.2 (e2 raw misses on the bright side); as8 served
+  +0.3 / -0.1 / -0.5, g31 -0.1 / -0.3 / -1.2 (e2 as8 holds).
+- Seconds per clip: served 9.55, g31 9.59; denoise + decode 8.84 / 8.88; gap to 8.0 s +0.84 / +0.88; denoise g31 - served +0.027 s.
+
+## Reading
+
+Same 4 forwards, but g31 evaluates the model at sigma 0.999, 0.951, 0.799, 0.279 where served does at 0.999, 0.972,
+0.922, 0.799: one forward moves from the high-noise part (pose and motion) to the low-noise end (detail). The detail
+gain is as large on the seeds that kept their motion flag, so lost motion does not explain it.
+
+## Next step (a follow-up, not this task)
+
+One same-noise read of two untested same-cost grids that keep the last step from sigma 0.279 and served's opening:
+`0 8 16 31 32` (served's first two steps bit for bit) and `0 8 24 31 32` (served's first step), 10 seeds each, against
+the kept served and g31 clips, by the same rule file unchanged; a2 and g are the lines to watch. origin/ltx-rt has no
+key for a PDD node list (`_build_schedulers` calls `comfy_h3.pdd_step_indices(contract, steps - 1)`): a grid that holds
+every line needs a code task before sulphur can serve it.
+
+## Ledger
+
+Machine changes #7409 (`/home/smarton/fasth3/data/t1357`) and #7410 (the `grid10` folder) on blx04.
