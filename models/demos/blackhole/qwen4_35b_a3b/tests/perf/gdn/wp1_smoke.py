@@ -10,7 +10,7 @@ finite (zero padding), NaN only in the UNSELECTED state slot.  One variant per p
   S2 in the other) per lane vs ``gdn_step2.reference_two_row`` through the host protocol model, stage rows (bit exact), outA / outB, ring and sel
   unchanged.  Gate: PCC >= 0.99998 per state slot.
 
-  env: TT_METAL_OPERATION_TIMEOUT_SECONDS=30 TT_METAL_WATCHER=5 ; run: chips.sh run b2-gdn -- timeout -s TERM 120 python .../wp1_smoke.py --label X --rows 4
+  env: TT_METAL_OPERATION_TIMEOUT_SECONDS=30 TT_METAL_WATCHER=5 QWEN4_GDN2_OPT=Os (the watcher's text growth: O2 would not fit the kernel config buffer) ; run: chips.sh run b2-gdn -- timeout -s TERM 120 python .../wp1_smoke.py --label X --rows 4
 """
 
 import argparse

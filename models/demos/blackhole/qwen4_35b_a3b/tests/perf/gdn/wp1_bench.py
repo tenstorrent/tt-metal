@@ -1,0 +1,219 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
+# SPDX-License-Identifier: Apache-2.0
+"""WP1 timing of the serial 2-row ``gdn_step2`` on ONE chip (defaults only; the PCC gate is wp1_smoke.py's), in a trace like the E1 probe:
+
+  S  [sep]                         a small different program (the "previous program" of the real chain)
+  B  [sep, call]                   gdn_step2 behind a different program                   -> in situ t = B - S
+  K  [commit]                      the verify-side ``commit_step`` (sel ^= accept + ring fix-up) alone
+  R0 [pre, post]  R1 [pre, call, post]  R2 [pre, call, commit, post]   the layer's own Lin / to_memory_config neighbours (M = 32 padded)
+                                   -> in situ t = R1 - R0, with the commit = R2 - R0
+
+  chips.sh run b2-gdn -- python .../wp1_bench.py --label X --rows 32      (one variant per process, SIGTERM only)
+"""
+
+import argparse
+import json
+import os
+import signal
+import statistics
+import sys
+import time
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[7]
+os.chdir(REPO)
+sys.path.insert(0, str(REPO))
+
+import torch  # noqa: E402
+
+import ttnn  # noqa: E402
+from models.demos.blackhole.qwen4_35b_a3b import gdn_dims as D  # noqa: E402
+from models.demos.blackhole.qwen4_35b_a3b.tests import gdn_harness as H  # noqa: E402
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import gdn_step as gs  # noqa: E402
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import gdn_step2 as g2  # noqa: E402
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import program as fp  # noqa: E402
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.layer import Lin  # noqa: E402
+
+ap = argparse.ArgumentParser()
+ap.add_argument("--label", required=True)
+ap.add_argument("--rows", type=int, default=32)
+ap.add_argument("--secs", type=float, default=4.0, help="timing seconds per trace variant")
+ap.add_argument("--units", type=int, default=20)
+ap.add_argument("--replays", type=int, default=5)
+ap.add_argument("--only", default="S,B,K,R0,R1,R2", help="comma list of variants")
+ap.add_argument(
+    "--prof",
+    action="store_true",
+    help="(TT_METAL_DEVICE_PROFILER=1) 3 replays of the B unit for prof_core_parse.py instead of the timing",
+)
+args = ap.parse_args()
+ROWS = args.rows
+
+OUT = f"/home/ttuser/ssinghal/qwen4_program/b2/b2-gdn/logs/{args.label}.jsonl"
+os.makedirs(os.path.dirname(OUT), exist_ok=True)
+fo = open(OUT, "a")
+stop = False
+
+
+def on_term(*_):
+    global stop
+    stop = True
+
+
+signal.signal(signal.SIGTERM, on_term)
+
+
+def rec(**k):
+    s = json.dumps(k, default=str)
+    print(s, flush=True)
+    fo.write(s + "\n")
+    fo.flush()
+
+
+L1, DRAM = ttnn.L1_MEMORY_CONFIG, ttnn.DRAM_MEMORY_CONFIG
+mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 1), trace_region_size=96 << 20)
+rep = ttnn.ReplicateTensorToMesh(mesh)
+rec(ev="open", label=args.label, rows=ROWS, visible=os.environ.get("TT_VISIBLE_DEVICES"), args=vars(args),
+    knobs={k: v for k, v in os.environ.items() if k.startswith(("QWEN4_GDN2", "TT_METAL_WATCHER", "TT_METAL_OPERATION"))},
+    split=g2.SPLIT_TILES, out_split=g2.OUT_SPLIT, footprint=g2.FOOTPRINT, opt=g2.COMPUTE_OPT)  # fmt: skip
+
+
+def up(t, dtype, mem=DRAM):
+    return ttnn.from_torch(t, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=mesh, memory_config=mem, mesh_mapper=rep)
+
+
+def host_tile(t, dtype=ttnn.bfloat16):
+    return ttnn.from_torch(t, dtype=dtype, layout=ttnn.TILE_LAYOUT)
+
+
+class Shard:
+    """Shard 0 of the layer at ``ROWS`` lanes with the double-slot state (mixed ``sel``), everything the model places in L1 in L1."""
+
+    def __init__(self, weights):
+        taps, dt_bias, neg_exp_a, norm, _ = H.shard_constants(weights, 0)
+        self.ring = g2.alloc_ring2(mesh, ROWS, L1)
+        self.taps = [up(taps[i].reshape(1, 1, 1, -1), ttnn.bfloat16, L1) for i in range(4)]
+        self.constants = gs.constant_tiles(
+            mesh, up(dt_bias.reshape(1, 1, 1, -1), ttnn.float32), up(neg_exp_a.reshape(1, 1, 1, -1), ttnn.float32)
+        )
+        self.norm = up(norm.reshape(1, 1, 1, -1), ttnn.bfloat16)
+        self.state = g2.alloc_state2(mesh, ROWS)
+        self.sel = g2.alloc_sel(mesh, values=torch.arange(ROWS) % 2)
+        self.accept = g2.alloc_sel(mesh, values=(torch.arange(ROWS) + 1) % 2)
+        self.proj = [up(torch.zeros(1, 1, ROWS, H.PROJECTION_WIDTH), ttnn.bfloat16, L1) for _ in range(2)]
+        self.out = [
+            fp.allocate((1, 1, ROWS, D.VALUE_WIDTH), ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh, L1) for _ in range(2)
+        ]
+        torch.manual_seed(3)
+        wi = ttnn.from_torch(
+            torch.randn(D.HIDDEN, H.PROJECTION_WIDTH) * 0.02, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT
+        )
+        wo = ttnn.from_torch(torch.randn(D.VALUE_WIDTH, D.HIDDEN) * 0.02, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT)
+        self.w_in, self.w_out = Lin(mesh, wi, "bf8", nc=32, readers=2), Lin(mesh, wo, "bf8", nc=16, readers=2)
+        self.blk = up(torch.randn(1, 1, 32, D.HIDDEN), ttnn.bfloat16, L1)
+        self.out32 = fp.allocate((1, 1, 32, D.VALUE_WIDTH), ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh, L1)
+        self.sep_a = up(torch.zeros(1, 1, 32, 32), ttnn.bfloat16, L1)
+        self.sep_b = up(torch.zeros(1, 1, 32, 32), ttnn.bfloat16, L1)
+
+    def call(self):
+        g2.run2(self.proj[0], self.proj[1], self.ring[:3], self.ring[3], self.ring[4], self.taps, self.constants, self.norm,
+                self.state, self.sel, self.out[0], self.out[1])  # fmt: skip
+
+    def commit(self):
+        g2.commit_step(self.sel, self.ring[:3], self.ring[3], self.ring[4], self.accept, ROWS)
+
+    def sep(self):
+        ttnn.copy(self.sep_a, self.sep_b)
+
+    def pre(self):  # GdnShard.project, then the step's ttnn.deallocate(proj)
+        xs = self.w_in.shard(self.blk)
+        y = self.w_in(xs)
+        ttnn.deallocate(xs)
+        proj = ttnn.to_memory_config(y, L1)
+        ttnn.deallocate(y)
+        ttnn.deallocate(proj)
+
+    def post(self):  # GdnShard.out_project
+        gated = ttnn.to_memory_config(self.out32, self.w_out.act_mc)
+        o = self.w_out(gated)
+        ttnn.deallocate(gated)
+        partial = ttnn.to_memory_config(o, L1)
+        ttnn.deallocate(o)
+        ttnn.deallocate(partial)
+
+
+UNITS = {
+    "S": lambda s: (s.sep(),),
+    "B": lambda s: (s.sep(), s.call()),
+    "K": lambda s: (s.commit(),),
+    "R0": lambda s: (s.pre(), s.post()),
+    "R1": lambda s: (s.pre(), s.call(), s.post()),
+    "R2": lambda s: (s.pre(), s.call(), s.commit(), s.post()),
+}
+
+
+def capture(sh, name, units):
+    tid = ttnn.begin_trace_capture(mesh, cq_id=0)
+    for _ in range(units):
+        UNITS[name](sh)
+    ttnn.end_trace_capture(mesh, tid, cq_id=0)
+    ttnn.synchronize_device(mesh)
+    return tid
+
+
+def bench_run(sh):
+    names = args.only.split(",")
+    for name in names:  # eager compile of everything used
+        UNITS[name](sh)
+    ttnn.synchronize_device(mesh)
+    res = {}
+    for name in names:
+        if stop:
+            break
+        tid = capture(sh, name, args.units)
+        ttnn.execute_trace(mesh, tid, cq_id=0, blocking=True)
+        wins, t_end = [], time.time() + args.secs
+        while time.time() < t_end and not stop:
+            t0 = time.perf_counter()
+            for _ in range(args.replays):
+                ttnn.execute_trace(mesh, tid, cq_id=0, blocking=False)
+            ttnn.synchronize_device(mesh)
+            wins.append((time.perf_counter() - t0) / (args.replays * args.units) * 1e6)
+        ttnn.release_trace(mesh, tid)
+        res[name] = dict(median_us=round(statistics.median(wins), 2), min_us=round(min(wins), 2), windows=len(wins))
+        rec(ev="wp1_bench", rows=ROWS, unit=name, **res[name])
+    return res
+
+
+def prof_run(sh):
+    UNITS["B"](sh)
+    ttnn.synchronize_device(mesh)
+    ttnn.ReadDeviceProfiler(mesh)
+    tid = capture(sh, "B", 1)
+    for _ in range(3):
+        ttnn.execute_trace(mesh, tid, cq_id=0, blocking=True)
+        ttnn.synchronize_device(mesh)
+        ttnn.ReadDeviceProfiler(mesh)
+    ttnn.release_trace(mesh, tid)
+    rec(ev="prof_done")
+
+
+try:
+    weights = H.make_layer(7)
+    if args.prof:
+        prof_run(Shard(weights))
+        sys.exit(0)
+    res = bench_run(Shard(weights))
+    summary = dict(ev="wp1_summary", rows=ROWS)
+    if {"S", "B"} <= set(res):
+        summary["t_situ_sep_us"] = round(res["B"]["median_us"] - res["S"]["median_us"], 2)
+    if {"R0", "R1"} <= set(res):
+        summary["t_situ_us"] = round(res["R1"]["median_us"] - res["R0"]["median_us"], 2)
+    if {"R0", "R2"} <= set(res):
+        summary["t_situ_with_commit_us"] = round(res["R2"]["median_us"] - res["R0"]["median_us"], 2)
+    if "K" in res:
+        summary["commit_us"] = res["K"]["median_us"]
+    rec(**summary)
+finally:
+    ttnn.close_mesh_device(mesh)
+    rec(ev="closed", terminated=stop)

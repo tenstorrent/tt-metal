@@ -173,3 +173,11 @@ def test_footprint_defines_are_defaulted_in_the_kernels():
         text = SOURCES[kernel]
         assert "#define GDN_S2_IN_S0 0" in text and "#define GDN_OUTG_SHARED 0" in text
     assert "#define GDN_DEPTH_IN 3" in SOURCES["writer"]
+    assert "#define GDN_ZONES 0" in SOURCES["compute"]  # profiling zones compile away by default
+
+
+def test_run2_names_every_kernel_tensor():
+    """run2 keys its tensors by the kernels' argument names (a rename once raised KeyError at the first launch)."""
+    block = re.search(r"buffers = dict\((.*?)\n    \)", Path(g.__file__).read_text(), re.S).group(1)
+    keys = set(re.findall(r"(\w+)=", block))
+    assert {*g.READER_TENSOR_ARGS, *g.WRITER_TENSOR_ARGS} <= keys

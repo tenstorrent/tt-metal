@@ -88,6 +88,10 @@ STATE_CHUNK = int(os.environ.get("QWEN4_GDN2_STATE_CHUNK", "4096"))
 # "full" (default, the audited layout, standalone) or "model": the 40-layer model's L1 footprint (S2 packed over the item's S0 pages, one
 # gated-output CB, 8-page qkv CBs, S0 depth = min(items, 2)); no splits.  See WP1_DESIGN.md section 8.
 FOOTPRINT = os.environ.get("QWEN4_GDN2_FOOTPRINT", "full")
+# the RISC kernel text of one core (brisc + ncrisc + 3 trisc) must fit the 70,688 B kernel config buffer.  Measured (watcher off / on), compute
+# kernel built at: O3 85.7 / 95 KB (does not fit), O2 62 / 73.6 KB (fits without the watcher), Os 48 KB; the 1-row P3 gdn_step is 68 KB at O3.
+# A compiler flag, no CB protocol change.  Watcher runs need QWEN4_GDN2_OPT=Os.  In situ at 32 lanes: Os 279 us, O1 247, O2 223 (RESULT.md).
+COMPUTE_OPT = os.environ.get("QWEN4_GDN2_OPT", "O2") or None
 
 # CB ids 0..33 as in gdn_step (the P3 table: tiles per CB), 34.. new; indices must match the three kernels
 CB_SNEW, CB_OUTS = 24, 25
@@ -413,7 +417,7 @@ def run2(
         assert (tiles * 4096) % STATE_CHUNK == 0, f"{tiles} tiles are not whole chunks of {STATE_CHUNK} B"
     # C5: written buffers never alias read ones (a ring slot as the staging row would be a cross-core race: no semaphore guards it)
     buffers = dict(
-        projected_a=projected_a, projected_b=projected_b, slot0=ring[0], slot1=ring[1], slot2=ring[2], tap0=taps[0], tap1=taps[1],
+        projected=projected_a, projected_b=projected_b, slot0=ring[0], slot1=ring[1], slot2=ring[2], tap0=taps[0], tap1=taps[1],
         tap2=taps[2], tap3=taps[3], dtna=constants, norm=norm, state=state, stage_a=stage_a, stage_b=stage_b, sel=sel, out_a=out_a,
         out_b=out_b,
     )  # fmt: skip
@@ -468,6 +472,7 @@ def run2(
     compute_defines = [
         ("INP_FLOAT32", "1"),
         ("GDN_SILU_ROWS", str(SILU_ROWS)),
+        ("GDN_ZONES", os.environ.get("QWEN4_GDN2_ZONES", "0")),
         ("GDN_STATE_SPLIT_TILES", str(SPLIT_TILES)),
         ("GDN_OUT_SPLIT_TILES", str(OUT_SPLIT)),
         *footprint_defines,
@@ -496,6 +501,7 @@ def run2(
         fidelity=getattr(ttnn.MathFidelity, os.environ.get("QWEN4_GDN2_FIDELITY", "HiFi4")),
         fp32_dest=True,
         unpack_to_dest_fp32=FP32_COPY_CBS,
+        opt_level=COMPUTE_OPT,
     )
     fp.run_program([*named.values()], fp.program_descriptor([reader, writer, compute], cbs))
     return out_a, out_b
