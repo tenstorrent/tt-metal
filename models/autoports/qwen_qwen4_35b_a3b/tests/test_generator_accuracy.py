@@ -203,10 +203,12 @@ def main():
     refs = {c: load_ref(c, a.p0) for c in cases}
     if a.dump_at is not None and "long" in refs:
         refs["long"] = refs["long"][:2] + (a.dump_at,)
-    maxlen = max(len(v[0]) for v in refs.values())
+    # the generator's prefill warm-up runs a (bucket - 1)-token prompt per GC.PREFILL_BUCKETS entry in slot 0: the
+    # context must hold the largest (short cases alone: max_seq_len 4096 < 8191, QSA prefill ran off the block table)
+    maxlen = max(max(len(v[0]) for v in refs.values()), max(GC.PREFILL_BUCKETS))
     B = a.B
     if B == 1:
-        need = max(-(-(len(v[0]) + 64) // GC.VB) + 6 for v in refs.values())
+        need = max(-(-(n + 64) // GC.VB) + 6 for n in [len(v[0]) for v in refs.values()] + [maxlen])
     else:
         need = sum(-(-(len(refs[cases[i % len(cases)]][0]) + 64) // GC.VB) + 6 for i in range(B))
     nvb = a.nvb or need + 2
