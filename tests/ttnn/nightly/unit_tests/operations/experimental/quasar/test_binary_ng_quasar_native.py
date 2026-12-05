@@ -68,7 +68,8 @@ _RULE_COMPUTE_THREADS = 4
 # The FPU kernel's rule batch is 8, the tiles that a 16-bit DST section holds, at every ring stride.
 _RULE_TILES_PER_CYCLE = 8
 # The SFPU kernel's rule batch is 4: it holds a tile in two DST slots, so 4 tiles fill a 16-bit DST section. In fp32
-# the rule runs it at 2; no prediction reads that batch, as SFPU batches are exact, and the log test checks it.
+# the rule runs it at 2; no prediction reads that batch, as SFPU batches are exact, and the log test checks it. Plain
+# fp32 add runs at 1 on SrcS and at 4 with one operand in DST.
 _RULE_SFPU_TILES_PER_CYCLE = 4
 _USER_DM_CORES = 6
 
@@ -614,11 +615,12 @@ _GUARD_ARMS = [
         [("dram_128/multiply", "dram", None, None, (4 * 32, 32 * 32), {"op": "multiply"})],
     ),
     (
-        # In a 32-bit DST the SFPU kernel runs at most 2 tiles, so a set batch of 4 is refused for fp32 add.
+        # In a 32-bit DST the SFPU kernel runs at most 2 tiles, so a set batch of 4 is refused for fp32 multiply. Plain
+        # fp32 add runs on SrcS, at a batch of 1 whatever is set.
         "sfpu-batch-fp32",
         {"TTNN_QSR_TILES_PER_CYCLE": "4"},
         "tiles_per_cycle=4 (TTNN_QSR_TILES_PER_CYCLE) exceeds 2, the most the SFPU kernel runs in a 32-bit DST",
-        [("dram_128/fp32", "dram", None, None, (4 * 32, 32 * 32), {"dtype": "float32"})],
+        [("dram_128/fp32/multiply", "dram", None, None, (4 * 32, 32 * 32), {"dtype": "float32", "op": "multiply"})],
     ),
 ]
 
@@ -1906,6 +1908,7 @@ def test_native_activations_match_the_prediction(name, knobs):
 # fp32: add, subtract, multiply and divide all run the SFPU kernel, in a 32-bit DST, where the rule's compute batch is 2.
 # They run the op mixes, the shards whose last tiles go through the tail rings, and three activations: SQUARE on a and
 # SQUARE on b, which run the Float32 activation rings of a and of b, and a lone RELU on the result, in the packer.
+# Add takes its op type's routes: SrcS, mixed with SQUARE on one operand, and Dest with the RELU.
 # maximum and minimum run the SFPU kernel too, on their two mixes (_MINMAX_MIXES), and nowhere else in this section.
 _FP32_OPS = ("add", "subtract", "multiply", "divide")
 
@@ -1938,7 +1941,8 @@ _FP32_ACT_CASES = [
 ]
 _FP32_CONFIGS = {name: _MIXED_CONFIGS[name] for name in ("R1C1W1", "rule-n1", "rule")}
 # The configurations that have tail rings: at C = 1 every shard divides, and R4C4W2-n1 builds rule-n1's program. At the
-# rule, height_67 runs eight full batches of 2 in each compute thread before its tail block.
+# rule, height_67 runs eight full batches of 2 in each compute thread before its tail block; add, on SrcS, runs
+# sixteen batches of 1.
 _FP32_TAIL_CONFIGS = {name: _BORROWED_CONFIGS_C2[name] for name in ("rule-n1", "R1C2W1-n1", "rule")}
 
 
@@ -2191,7 +2195,7 @@ _OUTER = [
         "outer_b/multiply_fast", _OUTER_SHAPE, [1, 3, 64, 160], _modes(b_outer=True), op="multiply_fast", walk=_NOC_WALK
     ),
 ]
-# fp32: all four ops run the SFPU kernel, in L1, at the rule's batch of 2.
+# fp32: all four ops run the SFPU kernel, in L1, at the rule's batch of 2; add, on SrcS, at 1.
 _OUTER_FP32 = [
     _bcast(
         f"outer_b/fp32/{op}",
@@ -3780,7 +3784,8 @@ def test_native_refused_op_raises(device, expect_error, name):
 #
 # The native factory writes fp32 operands' result as bf16, and bf16 operands' result as fp32, where the chain allows it.
 # A narrowing output (fp32 in, bf16 out) runs the fp32 program, then a TYPECAST post activation on the SFPU, which
-# rounds to nearest even. A widening output (bf16 in, fp32 out) runs the whole program with a 32-bit DST: the FPU then
+# rounds to nearest even; plain add on SrcS or mixed has no TYPECAST, and packer 1 narrows its result.
+# A widening output (bf16 in, fp32 out) runs the whole program with a 32-bit DST: the FPU then
 # keeps its aligned sum unrounded, and the SFPU keeps its fp32 result. A widening output is admitted only where the
 # chain has no approximate SFPU step, so not for logaddexp, logaddexp2, bias_gelu, hypot or pow;
 # test_native_refused_op_raises checks the refusal for logaddexp, logaddexp2 and bias_gelu. Each case compares its
