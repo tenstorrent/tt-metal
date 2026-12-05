@@ -45,6 +45,51 @@ void kernel_main() {
 
     Noc noc;
     CircularBuffer cbo(cb_out);
+#ifndef RC_PSPLIT
+#define RC_PSPLIT 0
+#endif
+#if RC_PSPLIT  // a70 s24 MoE ring, split combine (reader_r2rs.cpp): one meta word per op from the reader
+    {
+        const auto pbuf_acc = TensorAccessor(buf_args, get_common_arg_val<uint32_t>(4 + 4 * L), TROW_BYTES);
+        CircularBuffer cbwm(RC_WMETA_CB);
+        volatile tt_l1_ptr uint32_t* pdone = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(RC_PDONE_SEM));
+        uint32_t pcount = 0, items_done = 0;
+        while (items_done < S * 2 * RC_C) {
+            cbwm.wait_front(1);
+            invalidate_l1_cache();
+            const uint32_t v = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cbwm.get_read_ptr())[0];
+            cbwm.pop_front(1);
+            if (v & (1u << 29)) {  // item done marker: one count on its direction's senders
+                const ring_rs::Item it = ring_rs::item<S, RC_C, RC_TS, RC_HL>(r, (v >> 20) & 0xFFu);
+                const uint32_t dir = it.p < RC_C ? 0 : 1;
+                for (uint32_t l = 0; l < L; ++l) {
+                    const uint32_t x = get_common_arg_val<uint32_t>(3 + 2 * (dir * L + l));
+                    const uint32_t y = get_common_arg_val<uint32_t>(4 + 2 * (dir * L + l));
+                    noc_semaphore_inc(get_noc_addr(x, y, done + 4 * idx[dir]), 1);
+                }
+                noc_async_atomic_barrier();
+                ++idx[dir];
+                ++items_done;
+                continue;
+            }
+            const uint32_t tt = v & 0xFFFFFu;
+            const bool to_p = (v >> 28) & 1u;
+            cbo.wait_front(DT);
+            if (to_p) {
+                noc.async_write(cbo, pbuf_acc, TROW_BYTES, {.offset_bytes = 0}, {.page_id = tt});
+            } else {
+                noc.async_write(cbo, buf_acc, TROW_BYTES, {.offset_bytes = 0}, {.page_id = tt});
+            }
+            noc.async_write_barrier();
+            cbo.pop_front(DT);
+            if (to_p) {
+                *pdone = ++pcount;
+            }
+        }
+        (void)out_acc;
+        return;
+    }
+#endif
     for (uint32_t i = 0; i < S * 2 * RC_C; ++i) {
         const ring_rs::Item it = ring_rs::item<S, RC_C, RC_TS, RC_HL>(r, i);
         uint32_t m0, m1;
