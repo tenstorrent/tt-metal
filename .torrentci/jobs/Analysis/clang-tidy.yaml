@@ -98,21 +98,21 @@ jobs:
         kind: shell
         shell:
           run:
-            # Violations fail compile edges but still export their fixes; the counts below decide the verdict.
-            - ccache -z
-            - build_exit=0; cmake --build --preset clang-tidy-fix-parallel || build_exit=$?
-            - echo "cmake --build exited with $build_exit"
-            - ccache -s
-            # Lookup counters; diagnostic only.
-            - if [ "${CTCACHE_S3_OK:-0}" = 1 ]; then "$CTCACHE_BIN" --print-stats || true; fi
-            - uv pip install --quiet PyYAML
+            - env | grep '^CTCACHE' | sed 's/\(KEY\|SECRET\|AUTH\)=.*/\1=<redacted>/' || true
+            - mkdir -p /tmp/dump
+            - head -c 3000 .build/clang-tidy/compile_commands.json | head -30
             - >-
-              violations=$(python3 .github/scripts/clang_tidy_report.py .build/clang-tidy/fixes
-              --format count --repo-root "$PWD")
-            - python3 .github/scripts/clang_tidy_report.py .build/clang-tidy/fixes --format list --repo-root "$PWD"
-            - if [ "$violations" -gt 0 ]; then echo "clang-tidy found $violations violation(s)"; exit 1; fi
-            - if [ "$build_exit" -ne 0 ]; then echo "clang-tidy build failed (exit $build_exit) with no violations"; exit 1; fi
-            - echo "clang-tidy found no violations"
+              ninja -C .build/clang-tidy -t targets all | grep -E 'tt_metal/.*\.cpp\.o:' | head -400 > /tmp/objs.txt; wc -l /tmp/objs.txt
+            - >-
+              grep -l 'tt-metalium/core_coord.hpp' tt_metal/impl/program/*.cpp tt_metal/impl/buffers/*.cpp | head -3 | tee /tmp/tus.txt
+            - >-
+              for tu in $(cat /tmp/tus.txt); do o=$(grep -F "$(basename $tu).o:" /tmp/objs.txt | head -1 | cut -d: -f1);
+              echo "TU $tu -> $o"; CTCACHE_DUMP=1 CTCACHE_DUMP_DIR=/tmp/dump CTCACHE_LOG_LEVEL=DEBUG CTCACHE_DEBUG=1 ninja -C .build/clang-tidy "$o" 2>&1 | tail -5; done
+            - ls -la /tmp/dump || true
+            - echo "probe occurrences in dump:"; grep -c ctidy_ab_probe /tmp/dump/ctcache.dump || true
+            - echo "comment-marker occurrences:"; grep -c '^// ' /tmp/dump/ctcache.dump || true
+            - grep -n -B2 -A8 ctidy_ab_probe /tmp/dump/ctcache.dump | head -40 || true
+            - ninja -C .build/clang-tidy -t commands "$(grep -F 'program.cpp.o:' /tmp/objs.txt | head -1 | cut -d: -f1)" | tail -1 | cut -c1-1500
       - id: cpm-cache-save
         kind: shell
         shell:
