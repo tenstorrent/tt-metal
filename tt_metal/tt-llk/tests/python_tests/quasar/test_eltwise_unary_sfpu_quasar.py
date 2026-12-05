@@ -40,6 +40,7 @@ from helpers.param_config import (
     runtime,
     unique_quasar_sfpu_formats,
 )
+from helpers.perf.blaze import compile_only
 from helpers.perf.core import create_test_or_perf_config
 from helpers.sfpu_dispatch_constants import (
     DROPOUT_PROBABILITY_MAX,
@@ -1925,7 +1926,8 @@ def run_eltwise_unary_sfpu_quasar(
     """Shared unary SFPU runner for the functional and perf tests.
 
     *format_variant* overrides the resolved route, for routes the resolver never picks.
-    *compute_api_kernels* runs exp through ``calculate_exponential`` instead of the op type.
+    *compute_api_kernels* runs exp and square through ``calculate_exponential`` / ``calculate_square`` instead of
+    the op types; perf ids always do.
     *inverse_trig_edges* swaps the stimulus for prepare_inverse_trig_edge_inputs.
     *power_iterative_exponent* sets the exponent and swaps in the power_iterative stimulus and model;
     *power_iterative_runtime* has the kernel see it as a runtime value.
@@ -2102,7 +2104,12 @@ def run_eltwise_unary_sfpu_quasar(
                 if is_max_min and max_min_sign_magnitude
                 else []
             ),
-            *([SFPU_COMPUTE_API_KERNELS(True)] if compute_api_kernels else []),
+            # Perf ids time the kernels the compute API calls.
+            *(
+                [compile_only(SFPU_COMPUTE_API_KERNELS(True))]
+                if compute_api_kernels or is_perf
+                else []
+            ),
             *(
                 [
                     SFPU_POWER_ITERATIVE_EXPONENT(
@@ -2364,15 +2371,15 @@ def test_eltwise_unary_sfpu_quasar(
     )
 
 
-# exp_tile reaches the kernel through calculate_exponential, which takes the HW-implied Dest format. The
-# sweeps above run exp through the Dest op type (SfpuDestOp) with an explicit layout, so this keeps that entry covered.
-_EXP_COMPUTE_API_FORMATS = [
+# exp_tile and square_tile reach the kernels through calculate_exponential and calculate_square, which take the
+# HW-implied Dest format. The sweeps above run the op types with an explicit layout, so this keeps those entries covered.
+_COMPUTE_API_FORMATS = [
     InputOutputFormat(DataFormat.Float16_b, DataFormat.Float16_b),
     InputOutputFormat(DataFormat.Float32, DataFormat.Float32),
 ]
 
 
-def _exp_compute_api_dest_acc(formats):
+def _compute_api_dest_acc(formats):
     """A 16-bit Dest for Float16_b, a 32-bit Dest for Float32."""
     if formats.output_format == DataFormat.Float32:
         return [DestAccumulation.Yes]
@@ -2381,12 +2388,12 @@ def _exp_compute_api_dest_acc(formats):
 
 @pytest.mark.quasar
 @parametrize(
-    mathop=[MathOperation.Exp],
-    formats=_EXP_COMPUTE_API_FORMATS,
-    dest_acc=_exp_compute_api_dest_acc,
+    mathop=[MathOperation.Exp, MathOperation.Square],
+    formats=_COMPUTE_API_FORMATS,
+    dest_acc=_compute_api_dest_acc,
 )
-def test_exp_compute_api_kernel_quasar(mathop, formats, dest_acc):
-    """exp through calculate_exponential, the kernel exp_tile calls, on a 16-bit and a 32-bit Dest."""
+def test_unary_compute_api_kernel_quasar(mathop, formats, dest_acc):
+    """exp and square through the kernels exp_tile and square_tile call, on a 16-bit and a 32-bit Dest."""
     run_eltwise_unary_sfpu_quasar(
         formats,
         dest_acc,
