@@ -22,6 +22,8 @@ from __future__ import annotations
 import os
 from typing import Optional
 
+from loguru import logger
+
 import ttnn
 
 moe_block_utils = ttnn._ttnn.operations.experimental.moe_block
@@ -126,19 +128,65 @@ def moe_block_enabled(model=None, moe_impl: Optional[str] = None) -> bool:
     return moe_impl_of(model, moe_impl) == BLOCK
 
 
-def moe_block_fabric_payload(emb_dim: int) -> int:
-    """Fabric payload bytes the block's combine needs: one row (emb_dim bf16) plus its trailer, 64-B aligned."""
-    return (2 * emb_dim + 32 + 63) // 64 * 64
+FABRIC_DEFAULT_PAYLOAD = 4352  # the fabric's default packet payload (4 x 1088 B)
+
+
+_SPLIT_ROWS_ENV = "MOE_BLOCK_SPLIT_ROWS"
+_SPLIT_ROWS_VALUES = ("0", "1", "3")
+_split_rows_override_logged = False
+
+
+def moe_block_split_rows(model_cfg=None) -> int:
+    """How the block sends a combine row: 0 whole (the meshes' fabric payload raised to a row); 1 half a row's payload
+    (GLM-5.3: 6208 B, 2 packets a row); 3 the fabric's default payload (4352 B, a GLM-5.3 row in 3 packets). The dispatch
+    and the combine send a row above the payload as the fewest packets that fit, on its one route (the combine's
+    trailer with the last). The model config's MOE_BLOCK_SPLIT_ROWS (GLM-5.3: 1), else 0.
+    $MOE_BLOCK_SPLIT_ROWS ("0" / "1" / "3"; anything else raises) overrides it for every model, on purpose: it is the
+    lab knob the runner applies to whatever model it runs (GLM and Kimi-K3 experiments alike), so a value exported for
+    one model also changes the others. Logged once a process when it differs from the model's value.
+    Perf (GLM-5.3 4x4 [RING,RING] 10240, traced): the combine 1378 us whole rows | ~1400 at 2 packets | ~1470 at 3;
+    moe_head +80 / +258 and moe_tail +17 / +63 at 6208 / 4352 B."""
+    global _split_rows_override_logged
+    cfg = model_config_of(model_cfg)
+    own = int(getattr(cfg, "MOE_BLOCK_SPLIT_ROWS", 0)) if cfg is not None else 0
+    v = os.environ.get(_SPLIT_ROWS_ENV, "").strip()
+    if not v:
+        return own
+    if v not in _SPLIT_ROWS_VALUES:
+        raise ValueError(
+            f"${_SPLIT_ROWS_ENV}={os.environ[_SPLIT_ROWS_ENV]!r}: must be one of {', '.join(_SPLIT_ROWS_VALUES)} "
+            "(or unset for the model's own MOE_BLOCK_SPLIT_ROWS)"
+        )
+    split = int(v)
+    if split != own and not _split_rows_override_logged:
+        _split_rows_override_logged = True
+        name = getattr(cfg, "__name__", "the model")
+        logger.info(f"${_SPLIT_ROWS_ENV}={split} overrides {name}'s MOE_BLOCK_SPLIT_ROWS={own}")
+    return split
+
+
+def moe_block_fabric_payload(emb_dim: int, split: int) -> int:
+    """Fabric payload bytes the block's combine needs: one row (emb_dim bf16) plus its trailer, 64-B aligned - or half
+    a row plus the trailer with split 1 (the fabric's default with 3), and never below one fp32 tile (the head's router
+    logits packets). `split`: the model's moe_block_split_rows."""
+    if split == 3:
+        return FABRIC_DEFAULT_PAYLOAD
+    row_bytes = emb_dim if split else 2 * emb_dim
+    return max(4096, (row_bytes + 32 + 63) // 64 * 64)
 
 
 def moe_block_fabric_payload_size(model_cfg, fabric_payload: int, moe_impl: Optional[str] = None) -> int:
     """The fabric payload a mesh of this model opens with: the model's own, raised to one combine row of the routed
-    width (Kimi-K3: the latent) when the MoE block is the model's MoE."""
+    width (Kimi-K3: the latent) when the MoE block is the model's MoE - or, when the model splits its rows
+    (moe_block_split_rows), its FABRIC_PAYLOAD_SIZE raised to the split row's payload."""
     if not moe_block_enabled(model_cfg, moe_impl):
         return fabric_payload
     cfg = model_config_of(model_cfg)
     width = getattr(cfg, "ROUTED_EXPERT_HIDDEN_SIZE", None) or cfg.EMB_SIZE
-    return max(fabric_payload, moe_block_fabric_payload(width))
+    split = moe_block_split_rows(cfg)
+    if split:  # (not TtMoe's whole-token raise of the payload: the model's own and the split row)
+        fabric_payload = getattr(cfg, "FABRIC_PAYLOAD_SIZE", 0)
+    return max(fabric_payload, moe_block_fabric_payload(width, split))
 
 
 def moe_block_device_params(model_cfg, params: dict, moe_impl: Optional[str] = None) -> dict:
