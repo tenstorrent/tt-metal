@@ -748,6 +748,19 @@ earlier in the same program); NCRISC waits, then releases the TRISC through a 1-
   also need the partial and combine TRISC paths at ~1/3 of their current op latency. Estimate 5 h for D1-D5;
   B=32 must stay within noise (D1 also helps B=32 round 2, D2-D5 are B-independent or B=1-only).
 
+## GDN layer critical path (owner: head/PLE agent; measurements only, changes go through the stage owners)
+- B=1 layer 2 (rpb 3, ring_kb 400): layer 122.4-122.8 µs = matvec after x 48.3 + GR glue 23 + experts after top-k
+  22.6 + ARs 10.6 (moe_ar 7.6, ar_attn 3.0) + GDN core 11.7 + router/sel/top-k 5.2. Ruled out: bigger rings (flat),
+  reader load balance (tight, <= 1.8 µs spread), matvec fidelity (LoFi = HiFi4: compute is the bf8 unpack and
+  per-call overhead, not the FPU).
+- Open (owner: builder, after the B=32 AR slicing lands; est 1.5 h): rpb 4 (32 readers). Indicative trial
+  (tests/time_ring_sweep.py --rpb 4 --lanes auto, snapshot 2c29d1bf13c): B=1 attn_down 14.8 -> 14.8, in_proj
+  39.1 -> 35.5, mlp_down 71.7 -> 65.5, layer 122.8 -> 115.4 (-7.4 µs/layer, ~0.3 ms/step), AR lanes moved to
+  (6,8),(6,9) (DEFAULT_LANES (10,8),(10,9) fall inside the reader rects). Output NaN at B 1 and 8, gdn read_state
+  asserts ('duplicated q/k record', 1, 1, 1), so the timing is not validated. Suspects: (1) GDN worker/holder
+  choice runs short or wraps with only 13 free cores; (2) the moved lanes collide with a GDN or glue role, or not
+  every AR (ar_attn, moe_ar, GR ar1/ar2 when sharded) gets the same lanes.
+
 ## Layer programs and the decode stack (tt/mk/layer.py, tt/decode.py; owner: layer integration)
 - `build_gdn_layer` / `build_qsa_layer`: one program per layer and chip. Order: attn GR read -> projection (GDN: in_proj
   -> GdnMk; QSA: qkv|indexer proj, fp32 out into the L1 of QSA core 0 -> QsaMk, x / out as XL1) -> o feed -> out_proj
