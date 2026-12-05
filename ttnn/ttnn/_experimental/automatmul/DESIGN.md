@@ -5911,19 +5911,35 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   at NOC_LOW: one flit per credit loop) by more. A closed form for the time-averaged occupancy (or the cycle model in the
   planner, C++ and pyref alike) would make the price exact and allow a per-plan request depth (measured to remove the
   loss).
-- **ISR-9 (open, round 5, found by the ISR-6 grid probe; not from ISR-6): the 75 W clock of BANDS streams on prepared
-  strip weights.** bf16 HiFi4 K 3072 N 3072 M 64, Galaxy (a09u20 / a08u02, jobs 257830 / 258068, stamped AICLK): c1 41.52 us
-  at 1.188 GHz, priced 47.14 at 1.056; c2 42.26 at 1.177, priced 45.00 at 0.984. The cycle model is right at the
-  measured clock (simulate at 1.188 / 1.177: 43.7 / 42.6 us); the miss is the clock: the busy-cycle activity
-  (busy_cyc + DRAM_CYC_PER_B x DRAM bytes + NOC_CYC_PER_B x NoC bytes) put through the 75 W contour (GLX_DEFAULT, a
-  compute-saturated probe) gives 0.95 / 0.91 GHz at the measured activity. The measured clocks map back to 14-37 % less
-  activity than priced (bf8 LoFi M 64 +14 %, bf16 HiFi2 +37 %, HiFi4 +23 %; M 32 HiFi4 runs at 1.346, priced 1.231):
-  no single coefficient (the DRAM term alone would fit HiFi2 / HiFi4 and not LoFi). Next: the BANDS kernels' power per
-  busy cycle and per DRAM byte at 75 W measured directly (forced AICLK, true power: the tt_umd arc_msg 0x33 method), not
-  inferred from these clocks. Not priced (no fitted factor); the pick it costs: DRAM I/O 1D 44.50 vs c1 41.52 (7 %).
-  The same probe (`fp_model/isr6/exa/258068/isr6_grid_g3.jsonl`) also shows ISR-6's c3 price high on prepared strips
-  (c3 measured 47.44 / 42.62 / 25.86 / 43.32 for bf16 HiFi4 M 64 / M 32, bf8 LoFi M 64, bf16 HiFi2 M 64; the model at
-  the measured clock 51.85 / 49.25 / 36.47 / 50.09): ISR-8; no pick depends on it (c3 is not picked there).
+- **ISR-9 (post-release pricing item, round 5; found by the ISR-6 grid probe, not from ISR-6): the 75 W clock of BANDS
+  streams on prepared strip weights.** bf16 HiFi4 K 3072 N 3072 M 64, Galaxy (stamped AICLK, jobs 257830 / 258068): c1
+  41.52 us at 1.188 GHz, priced 47.14 at 1.056; c2 42.26 at 1.177, priced 45.00 at 0.984. The cycle model is right at the
+  measured clock (simulate at 1.188 / 1.177: 43.7 / 42.6 us): the miss is the clock. The busy-cycle activity (busy_cyc +
+  DRAM_CYC_PER_B x DRAM bytes + NOC_CYC_PER_B x NoC bytes) on the 75 W contour (GLX_DEFAULT, a compute-saturated probe)
+  gives 0.95 / 0.91 GHz at the measured activity; the measured clocks map back to 14-37 % less activity than priced
+  (bf8 LoFi M 64 +14 %, bf16 HiFi2 M 64 +37 %, HiFi4 M 64 +23 %; M 32 HiFi4 runs 1.346, priced 1.231; M 128 c1 1.152,
+  priced 1.113), and no single coefficient fits (the DRAM term would fit HiFi2 / HiFi4 and not LoFi). Not priced (no
+  fitted factor). Release impact checked (coordinator): nothing loses to tt on these shapes (tt best same I/O, DRAM,
+  pass a over ttnn's default and the interleaved families, job 258116: M 32 / 64 / 128 47.98 / 52.83 / 66.43 us vs amm
+  in place 39.92 / 41.97 / 57.42, 0.83 / 0.79 / 0.86; the DRAM-I/O 1D pick of the probe, 44.50, 0.84), and the 75 W
+  Galaxy CMP set shows no clock mis-pick (every decode pick priced within -4 / +4 % of its measured time at a measured
+  1.35 GHz, except kv512_bf4 (ISR-4) and l70_qkv (priced 15 % high, still the pick)).
+  - Measurement plan (needs the user's OK: it forces AICLK): the BANDS kernels' power per busy cycle and per DRAM byte at
+    75 W, by the forced-clock true-power method (tt_umd arc_msg 0x33 holds AICLK; telemetry power at 2-3 forced clocks
+    gives the dynamic power per GHz), on a Galaxy 75 W chip: the shapes above (bf16 HiFi4 / HiFi2, bf8 LoFi; K 3072 N 3072;
+    M 32 / 64 / 128; c1 / c2 / c3; DRAM and L1 I/O), plus the probe kernel itself at the same clocks for the ratio. The
+    price then takes per-kernel power coefficients (FPU busy cycles by fidelity, DRAM bytes, NoC bytes) instead of the
+    probe's.
+  - The same probe (`fp_model/isr6/exa/258068/isr6_grid_g3.jsonl`) also shows ISR-6's c3 price high on prepared strips
+    (c3 measured 47.44 / 42.62 / 25.86 / 43.32 for bf16 HiFi4 M 64 / M 32, bf8 LoFi M 64, bf16 HiFi2 M 64; the model at
+    the measured clock 51.85 / 49.25 / 36.47 / 50.09): ISR-8; no pick depends on it.
+- **ISR-10 (open, round 5, found by the ISR-9 check; from the ISR branch's BANDS pricing, not ISR-6): prepared strips,
+  bf16 HiFi4 K 3072 N 3072 M 32, DRAM I/O: the pick is c2 where c1 is faster.** Same die (a08u02, job 258126, amm only):
+  ISR-6 tree prepared strips c2 40.36 us vs b87056f's c1 39.80 (+1.4 %); the probe: c1 39.80 / c2 40.71 at 1.346 GHz,
+  priced c1 40.32 / c2 39.88; at the measured clock the cycle model gives c1 40.09 / c2 39.72 (c2 under-priced ~1 us: not
+  the clock). In place (no conversion) the same case is faster than b87056f (39.92 vs 41.05). M 128 c3 (both trees) read
+  +1.2-1.8 % vs b87056f in that back-to-back pair at 0.87 vs 0.83 GHz while job 258116 measured 57.4 at 0.95: the 75 W
+  limiter's run-to-run spread; needs an interleaved ABBA before a verdict.
 - **ISR-4: the swap variant with small strided pieces.** kv512_bf4 k2 swap (weights on NoC1) measures 10.89 vs 9.05
   unswapped and the model priced it 8.14 with REQ_A_RD on NoC1; NoC1 reads keep REQ_A_CYC 5 (no NoC1 measurement).
 
