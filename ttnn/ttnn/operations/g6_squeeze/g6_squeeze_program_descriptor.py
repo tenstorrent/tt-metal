@@ -23,6 +23,10 @@ STAGE_DEPTH = 2
 # Minimum number of blocks per core (Overlap lamp). 1 = design Phase 0: the coarsest
 # block (whole per-core share if it fits the stage budget).
 MIN_BLOCKS_PER_CORE = 1
+# Core-assignment order of the bank-major q-ranges (Bank-stagger lamp):
+#   False = q-range k on the k-th core of the row-wise split (neighbouring cores share a bank);
+#   True  = q-ranges transposed over the cores so neighbouring cores sit on different banks.
+INTERLEAVE_BANKS_OVER_CORES = True
 
 CB_STAGE = 0
 
@@ -31,6 +35,25 @@ def _block_pages(pages_per_core_max: int, aligned_page: int) -> int:
     by_budget = STAGE_BUDGET_BYTES // (STAGE_DEPTH * aligned_page)
     by_share = -(-pages_per_core_max // MIN_BLOCKS_PER_CORE)
     return max(1, min(by_share, by_budget))
+
+
+def _core_order(cores, device):
+    """Core that runs bank-major q-range k, for k = 0..len(cores)-1.
+
+    q-range k lies (mostly) in bank k // m with m = ceil(len / NB) ranges per bank. When
+    interleaving, range (bank b, i-th of that bank) goes to the core at row-wise position
+    i * NB + b (the transpose), so the cores reading one bank are spread over the grid.
+    """
+    n = len(cores)
+    if not INTERLEAVE_BANKS_OVER_CORES or n <= 1:
+        return list(cores)
+    num_banks = device.dram_grid_size().x
+    per_bank = -(-n // num_banks)
+    keys = sorted(range(n), key=lambda k: (k % per_bank, k // per_bank))
+    order = [None] * n
+    for position, k in enumerate(keys):
+        order[k] = cores[position]
+    return order
 
 
 def create_program_descriptor(input_tensor: ttnn.Tensor, output_tensor: ttnn.Tensor) -> ttnn.ProgramDescriptor:
@@ -64,17 +87,25 @@ def create_program_descriptor(input_tensor: ttnn.Tensor, output_tensor: ttnn.Ten
         ],
     )
 
-    # Contiguous bank-major q-ranges, cores in the split's row-wise order.
-    reader_rt = ttnn.RuntimeArgs()
-    writer_rt = ttnn.RuntimeArgs()
-    q_start = 0
+    # Contiguous bank-major q-ranges k = 0..num_cores-1 (sizes from the split's two groups).
+    cores = []
+    counts = []
     for group, per_core in ((core_group_1, pages_per_core_g1), (core_group_2, pages_per_core_g2)):
         if per_core == 0:
             continue
-        for core in ttnn.corerange_to_cores(group, None, True):
-            reader_rt[core.x][core.y] = [q_start, per_core]
-            writer_rt[core.x][core.y] = [q_start, per_core]
-            q_start += per_core
+        group_cores = ttnn.corerange_to_cores(group, None, True)
+        cores.extend(group_cores)
+        counts.extend([per_core] * len(group_cores))
+    core_of_range = _core_order(cores, input_tensor.device())
+
+    reader_rt = ttnn.RuntimeArgs()
+    writer_rt = ttnn.RuntimeArgs()
+    q_start = 0
+    for k, per_core in enumerate(counts):
+        core = core_of_range[k]
+        reader_rt[core.x][core.y] = [q_start, per_core]
+        writer_rt[core.x][core.y] = [q_start, per_core]
+        q_start += per_core
     assert q_start == num_pages
 
     common_ct = [CB_STAGE, aligned_page, num_pages, block_pages]
