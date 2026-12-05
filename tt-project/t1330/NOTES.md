@@ -2,7 +2,39 @@
 
 Order o497 (message id 3131, queued on 3193). No tree change, no device job. `no_push`.
 
-## State (07:20 PST 2026-12-05, run 4844)
+## Result (08:05 PST 2026-12-05, run 4866): MISS, the task is done
+
+- Verdict by the rule: MISS for overlap 3 and overlap 4. Dated lines added to
+  `/home/smarton/fasth3/private/erosmax-wobble-overlap/RULE-OVERLAP.txt` (sha256 now d22c2a953d3e...).
+- Read on frames 0-50 of the one-pass 6 clip (3 of 14 chunks of the sign-text window; the leaves window was not
+  decoded), not on the whole clip. Change per frame on the sign-text window from frame 25 on, old flicker scale:
+
+  | arm | lossless | x264 | x264 + sharpen | chunk-start frames 34, 35 (lossless) | PSNR to overlap 2 |
+  |---|---|---|---|---|---|
+  | device decode (float join) | 0.944 | 0.551 | 0.667 | 1.85, 1.74 | 51.2 dB |
+  | CPU, overlap 2 (today) | 0.938 | 0.538 | 0.658 | 1.77, 1.71 | - |
+  | CPU, overlap 3 | 3.326 (+255%) | 3.225 | 3.491 | 12.9, 15.5 | 27.8 dB |
+  | CPU, overlap 4 | 5.349 (+470%) | 5.386 | 5.831 | 14.9, 15.7 | 26.0 dB |
+
+  Stored Y, lossless: 0.801, 2.856, 4.585. Rows: `early-read.json`, `early-export.json` in the private folder.
+- Why: the decoder scales its time positions to the length of the decode (`MiniMaxH3VideoRotaryPosEmbed` in the
+  authors' `autoencoder_kl_minimax_h3.py`: `2 * (arange(0.5, size) / size) - 1`), so 8 or 9 latent frames sit at a
+  spacing it was not trained at (always 7 latent frames). The frames of the longer tail come out dark and blurred
+  (`text-window-f32-36-ov2-ov3-ov4.png`: frames 32-36, rows overlap 2, 3, 4).
+- The ceiling of any overlap or join change, whole device clip, lossless, old scale, sign-text window: chunk-start
+  frames (17k, 17k+1) 1.76, other latent-frame starts (17k+5, +9, +13) 1.39, plain frames 0.77, F 0.995. Frames 17k
+  and 17k+1 are latent-frame starts in either decode (each chunk's first latent frame holds one picture), so only the
+  part above the other latent-frame starts can go: 0.043 of 0.995 = 4.4% (leaves window 3.1%). The rule needs 10%.
+- The chain `chain1330b` was stopped at 08:00 PST with `ttp detach --stop` (the remaining 11 chunks, about 6.5 h of
+  CPU, could not change the verdict). `early1330.py` made the export rows on the 51 frames.
+- Clean-up: `/home/smarton/fasth3/data/t1330` removed, machine change 7388 closed. Kept for a look in the private
+  folder: `early-ov2.sharp.mp4`, `early-ov4.sharp.mp4` (51 frames, serving's export with the sharpen), the PNG,
+  `time.json`, `tile-seconds.txt`, `SHA256.txt`.
+- What is left of the wobble (proposals in the hand-off, none started): the pulse at every latent-frame start
+  (5 of 17 frames; 18% of F), whose source (model's latents or the VAE's decode) is not known; the plain
+  frame-to-frame change (77% of F); the sharpen (0.116).
+
+## State before (07:20 PST 2026-12-05, run 4844)
 
 - stop-check: done, go. Task 1320's jump (frames 17k, 17k+1) on lossless frames is 10.3% of the sign-text F on
   the one-pass 6 and one-pass 4 clips (0.1038 of 1.0089), 6.6% on the two-pass clip. Not under 10%.
@@ -56,7 +88,7 @@ if time is linear in latent frames; up to +0.39 s and +0.83 s if attention (squa
   `psnr`, `table` (`TABLE.txt`), `sheet` (a PNG of the text window at frames 101-104).
 - Data: `/home/smarton/fasth3/data/t1330` (machine change 7388 on blx04, undo `rm -rf` of it).
 
-## Next step (the wake after the chain ends)
+## Next step as planned in run 4844 (overtaken by the result above)
 
 1. `tail -5 tt-project/state/runs/4844/chain1330b.log`; rc 0 expected. If it stopped, read its last 20 lines and
    start it again (it resumes).
