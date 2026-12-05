@@ -1,0 +1,7 @@
+ID=t1334-a
+TASK=t1334
+CONFIG=t1334-v1tm025
+TIMEOUT=600
+WORKDIR=/home/smarton/fasth3/data/t1334
+ENV=/home/smarton/fasth3/tt-metal/tt-project/t636/env636.yaml
+CMD=bash /home/smarton/fasth3/tt-metal/tt-project/t1334/run1334.sh v1tm025 570 ex4s-10-f8-2p-s44-w,ex4s-10-f8-2p-s44,ex4s-10-f8-2p-s42,ex4s-10-f8-2p-s43,ex4s-10-f8r4-2p-s44-w,ex4s-10-f8r4-2p-s44,ex4s-10-f8r4-2p-s42,ex4s-10-f8r4-2p-s43,ex4fl-10-f4-2p-s44-w,ex4fl-10-f4-2p-s44,ex4fl-10-f4-2p-s42,ex4fl-10-f4-2p-s43 ex4s-10-f8-eu-s42,ex4s-10-f8-eu-s43
