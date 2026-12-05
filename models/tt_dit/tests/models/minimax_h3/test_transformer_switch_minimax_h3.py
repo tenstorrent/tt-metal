@@ -52,7 +52,7 @@ def _built_pipeline(tmp_path, monkeypatch, log, *, coresident):
     pipeline.vsa_config, pipeline.dit_fsdp, pipeline.dit_parallel_config, pipeline.ccl_manager = None, False, None, None
     pipeline._vision_parallel_config = None
     pipeline._text_encoder = _Module("text_encoder", log, loaded=False)
-    pipeline._vae = SimpleNamespace(modules=vae_modules, decoder=vae_modules[1])
+    pipeline._vae = SimpleNamespace(modules=vae_modules, decoder=vae_modules[1], video_encoder=None)
     pipeline._vision_tower = _Module("vision_tower", log, loaded=True)
     pipeline._audio_encoder, pipeline._audio_decoder = None, _Module("audio_decoder", log, loaded=False)
     pipeline._text_encoder_spec = lambda: {"subfolder": "text_encoder"}
@@ -107,6 +107,7 @@ def test_video_encoder_of_a_task_switch_gets_its_residency_entry(tmp_path, monke
 
     # A serving task switch to reference pictures: the VAE gets its ref2v video encoder, not loaded, and lists it.
     video_encoder = _Module("vae_video_encoder", log)
+    vae.video_encoder = video_encoder
     vae.modules = (decoder, image_encoder, video_encoder)
     log.clear()
 
