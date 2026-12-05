@@ -20,12 +20,14 @@ kernels. The cases walk both sides of each limit, counted in output tiles per co
   - 100: more full batches and a short one.
 
 Further cases cut the tensor away from the origin in the channel dim, end the slice in the middle of a tile,
-use the 32-bit and 8-bit data types, and keep the tensors in L1. The last case runs the same slice first with L1
-free, which builds the batched program, and then with too little L1 left for its 64 KB ring, which must build the
-tile-at-a-time program and not reuse the cached one.
+use the 32-bit and 8-bit data types, and keep the tensors in L1. The last cases run with L1 almost full: the same
+slice first with L1 free, which builds the batched program, and then with too little L1 left for its 64 KB ring,
+which must build the tile-at-a-time program and not reuse the cached one; and a slice with 7 tiles per core,
+which runs the tile-at-a-time kernels whatever L1 holds, so the cached program must be reused.
 
 Output shapes follow the device grid, so every case gives the cores the stated number of tiles on the
-2-cluster CI grid (TT_METAL_CORE_GRID_OVERRIDE_TODEPRECATE="3,2") and on a full grid alike.
+2-cluster CI grid (TT_METAL_CORE_GRID_OVERRIDE_TODEPRECATE="3,2") and on a full grid alike. Every case is skipped
+on other architectures.
 
 WHAT IT VALIDATES
 -----------------
@@ -48,6 +50,12 @@ pytestmark = pytest.mark.use_module_device
 
 TILE = 32
 L1_INTERLEAVED = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.INTERLEAVED, ttnn.BufferType.L1)
+
+
+@pytest.fixture(autouse=True)
+def _quasar_only(device):
+    if device.arch() != ttnn.device.Arch.QUASAR:
+        pytest.skip("the cases check program plans that only Quasar builds")
 
 
 def _random_input(shape, dtype):
@@ -85,6 +93,20 @@ def _fill_l1_leaving(device, bytes_per_core):
     return ttnn.allocate_tensor_on_device(
         ttnn.Shape((1, 1, TILE, tiles * TILE)), ttnn.bfloat16, ttnn.TILE_LAYOUT, device, L1_INTERLEAVED
     )
+
+
+def _programs_added_under_l1_pressure(device, call, bytes_per_core):
+    """Run `call` with L1 free and again with about `bytes_per_core` of L1 left on every core. Return how many
+    programs the second run added to the cache, or None when the program cache is off."""
+    call()
+    programs_with_l1_free = device.num_program_cache_entries()
+    filler = _fill_l1_leaving(device, bytes_per_core)
+    try:
+        call()
+        added = device.num_program_cache_entries() - programs_with_l1_free
+    finally:
+        ttnn.deallocate(filler)
+    return added if programs_with_l1_free else None
 
 
 def _num_cores(device):
@@ -166,12 +188,14 @@ def test_quasar_slice_tile_l1(device, tiles_per_core):
 
 
 def test_quasar_slice_tile_batches_need_free_l1(device):
-    _run_even_split(device, 64, ttnn.bfloat16, ttnn.DRAM_MEMORY_CONFIG)
-    programs_with_l1_free = device.num_program_cache_entries()
-    filler = _fill_l1_leaving(device, 32 * 1024)
-    try:
-        _run_even_split(device, 64, ttnn.bfloat16, ttnn.DRAM_MEMORY_CONFIG)
-        if programs_with_l1_free:
-            assert device.num_program_cache_entries() > programs_with_l1_free
-    finally:
-        ttnn.deallocate(filler)
+    added = _programs_added_under_l1_pressure(
+        device, lambda: _run_even_split(device, 64, ttnn.bfloat16, ttnn.DRAM_MEMORY_CONFIG), 32 * 1024
+    )
+    assert added is None or added > 0
+
+
+def test_quasar_slice_tile_one_tile_program_ignores_l1(device):
+    added = _programs_added_under_l1_pressure(
+        device, lambda: _run_even_split(device, 7, ttnn.bfloat16, ttnn.DRAM_MEMORY_CONFIG), 32 * 1024
+    )
+    assert added is None or added == 0
