@@ -236,6 +236,15 @@ fixed 03:35Z so run_cost.py can attribute items).
   accumulation. The patch against the op is not applied to the live tree (its op-test job was denied). This model
   ships the same fix in its own kernel copy (kernels/gdn_chunk, tt/gdn_chunk.py, Opts.gdn_fp32_state); details
   in doc/PREFILL.md.
+- QSA prefill fused flash kernel ("(c)": selection bits applied in-kernel, no mask tiles): held. Bound first (32K,
+  per QSA layer, busiest chip): SDPA 65.8 ms, 57.5 with the K/V cut (QSA_PF_KSLICE, opt-in), mask from bits 16.4.
+  The stock op with fp32 DEST runs its legacy compute-bound kernel: a bf16 DEST gives 36.4 ms, approximate exp 36.7,
+  LoFi only 51.5 (qsa_pf_sdpa2), so the limit is the softmax / DEST path, not the FLOPs (7 ms ideal), K/V traffic
+  (already one read per KV head through the op's chains) or the mask. A custom kernel at fp32 accumulation and exact
+  exp would meet the same limit; the expected 15-20 ms needed those trades too. Sparse alternatives bounded on the
+  fp32 reference's 32K selections (tests/qsa_block_occupancy.py): 79 % of the causal 32x32 blocks non-empty
+  (block-sparse SDPA ~52 ms), per-query gather 134 ms DRAM floor; not built. The precision trades are opt-in
+  switches (QSA_PF_SDPA_FP32ACC=0, QSA_PF_SDPA_EXPAPPROX=1), default only if the whole-model rescore holds.
 
 ## Known limits
 - Prefill output depends on the call chunk size at rounding level. Exact math is chunk-invariant, but rows are
