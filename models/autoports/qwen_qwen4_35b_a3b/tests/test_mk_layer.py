@@ -41,6 +41,41 @@ GROOT = "/home/ubuntu/bringup/ref/goldens"
 AICLK = 1350.0
 
 
+def _stage_rows(h, qsa: bool, B: int, ncores: int) -> dict:
+    """row 0 of each intermediate a layer program leaves in L1 (chip 0): x = the attention input projection (QSA xbuf /
+    GDN in_buf), o = the attention output (obuf / out_buf), lg = the router logits, tk = top-8 weights + sg, y = the
+    MoE all-reduce result (the shared y buffer); for the bitwise stage-by-stage comparison of two runs (--stages0)"""
+    from models.autoports.qwen_qwen4_35b_a3b.tt.mk.moe_stage import unpack_topk
+
+    d = {}
+    dev0 = lambda t: ttnn.to_torch(ttnn.get_device_tensors(t)[0])  # noqa: E731
+    if qsa:
+        K_ = getattr(h, "x_split", 1)
+        xs = dev0(h.xbuf).float()
+        tr_ = xs.numel() // 3200
+        d["x"] = xs.reshape(K_, tr_, 3200 // K_).permute(1, 0, 2).reshape(tr_, 3200)[0]
+        d["o"] = dev0(h.obuf).float().reshape(-1, 1024)[0]
+    else:
+        ib_ = dev0(h.in_buf).float()
+        tr_ = int(h.in_buf.memory_config().shard_spec.shape[0])
+        d["x"] = ib_.reshape(-1, tr_, ib_.shape[-1]).permute(1, 0, 2).reshape(tr_, -1)[0]
+        d["o"] = dev0(h.out_buf).float().reshape(-1, 1024)[0]
+    m_ = h.moe
+    lb = dev0(m_.lbuf).float()
+    d["lg"] = lb[0, :257].clone()
+    i0, w0, sg0 = unpack_topk(dev0(m_.tbuf).reshape(len(m_.cores), -1)[0], B)
+    d["tk"] = torch.cat([i0[0].float(), w0[0], sg0[:1]])
+    w = dev0(h.ybuf_m).reshape(ncores, -1)
+    ar = m_.ar
+    if ar.out.slice_t:
+        n = w.shape[1] // ncores
+        w = torch.cat([w[k, k * n : (k + 1) * n] for k in range(ncores)])
+    else:
+        w = w[0]
+    d["y"] = ar.unpack(w, B)[0]
+    return d
+
+
 def _rowdiff(x):
     """per row: max |row - row 0| (identical inputs: all 0)"""
     x = x.float()
@@ -285,6 +320,7 @@ def run(args):
                     # only row 0 is checked (vs the golden, and bitwise vs --row0-ref: the same run with identical rows)
                     chk = 1 if args.neighbors else act
                     row0 = []
+                    st0 = []  # --stages0: row 0 of each intermediate per step
                     s0 = None
                     if args.idle and st is not None:
                         s0 = [st.gdn.read_state(st.rec_t, st.s_t, B, dev=c)[1] for c in range(4)]
@@ -326,6 +362,8 @@ def run(args):
                         ttnn.synchronize_device(mesh)
                         out = stream.get(0)
                         row0.append(out[0].clone())
+                        if args.stages0:
+                            st0.append(_stage_rows(h, qsa, B, len(stream.cores)))
                         ids_d, _, _ = topk_result(h.moe, B, 0)
                         if t >= args.steps:  # --rows-steps: batch invariance and chip agreement only
                             o_ = out[:chk]
@@ -464,6 +502,8 @@ def run(args):
                     if args.row0_out:  # row 0's stream rows per step, keyed by layer / gold / B
                         r0 = torch.load(args.row0_out) if os.path.exists(args.row0_out) else {}
                         r0[tag] = torch.stack(row0)
+                        if st0:
+                            r0[tag + "/stages"] = st0
                         torch.save(r0, args.row0_out)
                     if args.row0_ref:  # bitwise: row 0 must not depend on its neighbours' contents
                         ref0 = torch.load(args.row0_ref)[tag]
@@ -471,6 +511,15 @@ def run(args):
                         same0 = all(v == 0 for v in d0) and len(d0) == ref0.shape[0]
                         print(f"{tag} row 0 vs {args.row0_ref}: {'bitwise equal' if same0 else 'DIFFERS'} at "
                               f"{len(d0)} steps; per step max|diff| {[round(v, 6) for v in d0]}", flush=True)  # fmt: skip
+                        rst = torch.load(args.row0_ref).get(tag + "/stages")
+                        if st0 and rst:  # the first stage (program order) whose row 0 differs, per step
+                            order = ["x", "o", "lg", "tk", "y"]
+                            for t_, (a_, b_) in enumerate(zip(st0, rst)):
+                                bad_ = [k for k in order if not torch.equal(a_[k], b_[k])]
+                                if bad_ or d0[t_] != 0:
+                                    print(f"{tag} t={t_}: stages differing (program order) {bad_} "
+                                          f"{[(k, (a_[k] - b_[k]).abs().max().item()) for k in bad_]}; stream "
+                                          f"{d0[t_]:.3g}", flush=True)  # fmt: skip
                         rows_ok &= same0
                         ok &= same0
                     for k, v in worst.items():
@@ -521,6 +570,7 @@ def main():
     p.add_argument("--steps", type=int, default=8)
     p.add_argument("--rows-steps", type=int, default=0, help="extra steps after the golden ones: identical-rows check")
     p.add_argument("--stale-tail", action="store_true", help="QSA: tail rows past the count hold garbage (slot reuse)")
+    p.add_argument("--stages0", action="store_true", help="--row0-out/-ref: also row 0 of every intermediate")
     p.add_argument("--neighbors", action="store_true", help="rows 1.. active with random contents; only row 0 checked")
     p.add_argument("--row0-out", default=None, help="save row 0's stream rows per step (torch file, keyed by case)")
     p.add_argument("--row0-ref", default=None, help="compare row 0 bitwise with a --row0-out file of another run")
