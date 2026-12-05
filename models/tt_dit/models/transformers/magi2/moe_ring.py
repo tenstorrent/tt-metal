@@ -75,7 +75,9 @@ MR = {"on": os.environ.get("MAGI2_R2_MRING", "0") == "1", "calls": 0,
       # separate cores: the combine on the grid rows below crows, the experts on the rows from crows (0: by ccols)
       "crows": int(os.environ.get("MAGI2_MRING_CROWS", "0")),
       # separate cores: split combine (P = W @ Y per hop as soon as its y is written, then A = P + the arrived sum)
-      "psplit": int(os.environ.get("MAGI2_MRING_PSPLIT", "0"))}  # fmt: skip
+      "psplit": int(os.environ.get("MAGI2_MRING_PSPLIT", "0")),
+      # separate cores: the combine's y row reads split over the reader and writer RISCs (both NoCs)
+      "rsplit": int(os.environ.get("MAGI2_MRING_RSPLIT", "0"))}  # fmt: skip
 SEM_X, SEM_AF, SEM_AB, SEM_Y, SEM_YDONE = 0, 1, 2, 3, 4
 CB_WSOFF, CB_RSCR = 12, 11
 CC_XRM, CC_W, CC_META, CC_SCR, CC_X, CC_OUT = 0, 1, 2, 3, 4, 16
@@ -201,7 +203,7 @@ def moe_ring(layout, x_heads: ttnn.Tensor, r2_all: ttnn.Tensor, xri: ttnn.Tensor
         c = {**c, "mt": MR["mt"]}  # (L1: the combine's buffers share the cores)
     if MR["emt"]:
         c = {**c, "mt": MR["emt"]}
-    key = ("mring", id(mesh), str(linear_fidelity()), split, MR["merged"], MR["cbuf"], MR["lag"], MR["prow0"], MR["pslow"], MR["crows"], pbuf is not None, cst is not None, MR["hopg"], MR["ne"], MR["slots"], MR["ccols"], rc, MR["bank"], MR["fast"], int(bool(MR["stamp"])), hl, n, d, y_rows, pr, top_k, p_chunks,
+    key = ("mring", id(mesh), str(linear_fidelity()), split, MR["merged"], MR["cbuf"], MR["lag"], MR["prow0"], MR["pslow"], MR["crows"], pbuf is not None, MR["rsplit"], cst is not None, MR["hopg"], MR["ne"], MR["slots"], MR["ccols"], rc, MR["bank"], MR["fast"], int(bool(MR["stamp"])), hl, n, d, y_rows, pr, top_k, p_chunks,
            info.shape[-1], tuple(sorted((k, v) for k, v in c.items())), expert_kernel._layouts(io))  # fmt: skip
     hit = _PROGS.get(key)
     if hit is None:
@@ -226,7 +228,8 @@ def moe_ring(layout, x_heads: ttnn.Tensor, r2_all: ttnn.Tensor, xri: ttnn.Tensor
             pb = [pbuf.buffer_address()] if pbuf is not None else []
             k[3].common_runtime_args = [a[8], a[9], a[10], a[11], a[2], a[12], r] + pb  # combine reader
             nl = 4 * links
-            k[4].common_runtime_args = [a[12], a[14], r, *k[4].common_runtime_args[3:3 + nl], a[13]] + pb  # writer
+            ry = [a[8]] if (MR["rsplit"] and pbuf is None) else []  # (split y reads: the writer's y address)
+            k[4].common_runtime_args = [a[12], a[14], r, *k[4].common_runtime_args[3:3 + nl], a[13]] + pb + ry
         k[ks].common_runtime_args = [a[0], a[5], a[12], a[14], gate_noc.x, gate_noc.y, a[7], a[13], r]  # senders
         k[kg].common_runtime_args = [a[7], *k[kg].common_runtime_args[1:15], st_addr]  # gate
         if split:
@@ -292,6 +295,7 @@ def _build(layout, io, hl, n, d, r_rows, rf, pr, p_chunks, top_k, pack1, c, cst=
     expert_cores = id_ranges(0, ne)
     comb_cores = expert_cores if merged else id_ranges(ne, last)
     crows = 0 if merged else MR["crows"]
+    rsplit = bool(MR["rsplit"]) and not merged and pbuf is None
     if crows:  # a70 s24: the combine on the grid rows below crows (next to the fabric), the experts on the others
         ylast = gy - nsend - split  # (the last column's work cores are its rows below the gate / senders)
         assert 0 < crows < ylast, (crows, ylast)
@@ -387,7 +391,8 @@ def _build(layout, io, hl, n, d, r_rows, rf, pr, p_chunks, top_k, pack1, c, cst=
         ("RC_LW", str(links)), ("RC_TILEOUT", "1"), ("RC_MAXT", str(maxt)), ("RC_DT", str(dt)), ("RC_SEND_K", "2"),
         ("RC_MRING", "1"), ("RC_CBASE", str(0 if merged else ne)), ("RC_YREADY_SEM", str(SEM_Y))] + (
         [("RC_CROWS", str(crows))] if crows else []) + (
-        [("RC_PSPLIT", "1"), ("RC_WMETA_CB", "5"), ("RC_PDONE_SEM", "6")] if pbuf is not None else [])  # fmt: skip
+        [("RC_PSPLIT", "1"), ("RC_WMETA_CB", "5"), ("RC_PDONE_SEM", "6")] if pbuf is not None else []) + (
+        [("RC_RSPLIT", "1"), ("RC_RS_REQ", "7"), ("RC_RS_DONE", "8"), ("RC_RS_MB", "9")] if rsplit else [])  # fmt: skip
     words = ring2.layout(hl)["words"]
     scr = 2 * (BF16_TILE + 512) + max(d * 2, F32_TILE) + 3 * 32 * top_k * 4 + hl * p_chunks * 512 + words * 4
     scr += maxt * 4 + 128
@@ -410,7 +415,7 @@ def _build(layout, io, hl, n, d, r_rows, rf, pr, p_chunks, top_k, pack1, c, cst=
         cbs.append(cb(ci[4], slots_k * dt, ttnn.bfloat16, BF16_TILE, cc))
     rc_reader_ct = [ci[0], ci[1], ci[2], ci[3], dt, y.shape[0]] + acc(y) + acc(r2_all) + acc(cnt) + acc(ltab)
     rc_reader_ct += acc(info) + acc(buf)
-    rc_writer_ct = [ci[5], dt] + acc(buf) + acc(out)
+    rc_writer_ct = [ci[5], dt] + acc(buf) + acc(out) + (acc(y) if rsplit else [])
     rc_compute_ct = [ci[0], ci[1], ci[2], ci[4], ci[5], dt]
     if merged:  # the experts' kernels with the combine fragments (mrw_*.inc): defines of both (the experts' win)
         ex_keys = {k for k, _ in ex_defines}
@@ -464,7 +469,8 @@ def _build(layout, io, hl, n, d, r_rows, rf, pr, p_chunks, top_k, pack1, c, cst=
                 p0 = mesh.worker_core_from_logical_core(core)
                 sender_noc += [p0.x, p0.y]
     semaphores = [ttnn.SemaphoreDescriptor(id=i, core_ranges=all_cores, initial_value=0)
-                  for i in (SEM_X, SEM_AF, SEM_AB, SEM_Y, SEM_YDONE) + ((6,) if pbuf is not None else ())]  # fmt: skip
+                  for i in (SEM_X, SEM_AF, SEM_AB, SEM_Y, SEM_YDONE) + ((6,) if pbuf is not None else ()) + (
+                      (7, 8, 9) if rsplit else ())]  # fmt: skip
 
     def kd(src, cores, ct, common, config, defs, rt=None):
         return ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, src), core_ranges=cores,
@@ -501,7 +507,7 @@ def _build(layout, io, hl, n, d, r_rows, rf, pr, p_chunks, top_k, pack1, c, cst=
                     kd("compute_experts.cpp", ec, ex_compute_ct, [], ex_cfg, ex_defines),
                     kd("reader_r2rs.cpp", cc, rc_reader_ct, [0] * (7 + int(pbuf is not None)),
                        ttnn.ReaderConfigDescriptor(), rc_defines),
-                    kd("writer_r2rs.cpp", cc, rc_writer_ct, [0, 0, r, *sender_noc, 0] + [0] * int(pbuf is not None),
+                    kd("writer_r2rs.cpp", cc, rc_writer_ct, [0, 0, r, *sender_noc, 0] + [0] * (int(pbuf is not None) + int(rsplit)),
                        ttnn.WriterConfigDescriptor(), rc_defines),
                     kd("compute_r2rs.cpp", cc, rc_compute_ct, [], rc_cfg, rc_defines),
                 ]  # fmt: skip

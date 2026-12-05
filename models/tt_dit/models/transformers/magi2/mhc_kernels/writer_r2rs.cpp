@@ -90,6 +90,49 @@ void kernel_main() {
         return;
     }
 #endif
+#ifndef RC_RSPLIT
+#define RC_RSPLIT 0
+#endif
+#if RC_RSPLIT
+    // a70 s24: the reader's odd K tiles of y rows, read here (this RISC's NoC) on the reader's request
+    constexpr auto y_args = TensorAccessorArgs<out_args.next_compile_time_args_offset()>();
+    const auto y_acc = TensorAccessor(y_args, get_common_arg_val<uint32_t>(4 + 4 * L), ROW_BYTES);
+    volatile tt_l1_ptr uint32_t* rs_req = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(RC_RS_REQ));
+    volatile tt_l1_ptr uint32_t* rs_done = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(RC_RS_DONE));
+    uint32_t served = 0;
+    constexpr uint32_t F32T_ = 32 * 32 * 4;
+    constexpr uint32_t ZB = F32T_ > ROW_BYTES ? F32T_ : ROW_BYTES;
+    constexpr uint32_t ZR = ZB / ROW_BYTES;
+    const auto serve = [&]() {
+        invalidate_l1_cache();
+        if (*rs_req <= served) {
+            return;
+        }
+        volatile tt_l1_ptr uint32_t* mb = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
+            *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(RC_RS_MB)));
+        const uint32_t x_l1 = mb[0], x_lim = mb[1], x_size = mb[2], npairs = mb[3], kpairs = mb[4];
+        const uint32_t* rowsv = reinterpret_cast<const uint32_t*>(mb[5]);
+        const uint64_t zero_noc = get_noc_addr(mb[6]);
+        for (uint32_t tq = 1; tq < kpairs; tq += 2) {
+            uint32_t xs = x_l1 + tq * DT * 2048;
+            xs = xs >= x_lim ? xs - x_size : xs;
+            const uint32_t j0 = tq * 32;
+            const uint32_t j1 = npairs < j0 + 32 ? npairs : j0 + 32;
+            for (uint32_t j = j0; j < j1; ++j) {
+                noc.async_read(y_acc, CoreLocalMem<uint32_t>(xs + (j - j0) * ROW_BYTES), ROW_BYTES,
+                               {.page_id = rowsv[j]}, {});  // fmt: skip
+            }
+            const uint32_t used = j1 > j0 ? j1 - j0 : 0;
+            for (uint32_t rz = used; rz < 32; rz += ZR) {
+                const uint32_t nr = 32 - rz < ZR ? 32 - rz : ZR;
+                noc_async_read(zero_noc, xs + rz * ROW_BYTES, nr * ROW_BYTES);
+            }
+        }
+        noc.async_read_barrier();
+        ++served;
+        *rs_done = served;
+    };
+#endif
     for (uint32_t i = 0; i < S * 2 * RC_C; ++i) {
         const ring_rs::Item it = ring_rs::item<S, RC_C, RC_TS, RC_HL>(r, i);
         uint32_t m0, m1;
@@ -97,6 +140,11 @@ void kernel_main() {
         // (a70 s23 MoE ring: every hop's sums go to the ring buffer; the senders take the last hop's to the owner)
         const bool last = !RC_MRING && it.k == S - 1;
         for (uint32_t m = m0; m < m1; ++m) {
+#if RC_RSPLIT
+            while (!cbo.pages_available_at_front(DT)) {
+                serve();
+            }
+#endif
             cbo.wait_front(DT);
             if (last) {
                 const uint32_t lt = ring_rs::local_tile<RC_TS>(it, m);

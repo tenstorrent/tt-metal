@@ -136,6 +136,18 @@ void kernel_main() {
 #ifndef RC_PSPLIT
 #define RC_PSPLIT 0
 #endif
+#ifndef RC_RSPLIT
+#define RC_RSPLIT 0
+#endif
+#if RC_RSPLIT  // mailbox: x_l1, x_lim, x_size, npairs, kpairs, rows_l1, zero_l1
+    volatile tt_l1_ptr uint32_t* rs_mb = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(list_l1 + RC_MAXT * 4);
+    volatile tt_l1_ptr uint32_t* rs_req = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(RC_RS_REQ));
+    volatile tt_l1_ptr uint32_t* rs_done = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(RC_RS_DONE));
+    rs_mb[5] = rows_l1;
+    rs_mb[6] = zero_l1;
+    EX_STORE_FENCE();
+    *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(RC_RS_MB)) = list_l1 + RC_MAXT * 4;
+#endif
 #if RC_PSPLIT
     // a70 s24 MoE ring, split combine: from hop 1 on each token tile is two ops. P: W @ Y of the hop (no sum) into
     // the partial buffer pbuf (as soon as the hop's y is written, not waiting for the accumulator); A: P + the arrived
@@ -433,7 +445,21 @@ void kernel_main() {
             }
         }
 #endif
-        for (uint32_t tq = 0; tq < kpairs; ++tq) {
+#if RC_RSPLIT
+        // a70 s24: the odd K tiles' y rows are read by the writer RISC (its own NoC), the even ones here: the request
+        // (mailbox in the scratch after the tile list, its address in semaphore RC_RS_MB) is sequence k + 1
+        rs_mb[0] = x_l1;
+        rs_mb[1] = x_lim;
+        rs_mb[2] = x_size;
+        rs_mb[3] = npairs;
+        rs_mb[4] = kpairs;
+        EX_STORE_FENCE();
+        *rs_req = k + 1;
+        constexpr uint32_t TQ_STEP = 2;
+#else
+        constexpr uint32_t TQ_STEP = 1;
+#endif
+        for (uint32_t tq = 0; tq < kpairs; tq += TQ_STEP) {
             uint32_t xs = x_l1 + tq * DT * 2048;
             xs = xs >= x_lim ? xs - x_size : xs;
             const uint32_t j0 = tq * 32;
@@ -488,6 +514,11 @@ void kernel_main() {
                 wt[((ti >> 4) * 2 + (ti >> 4)) * 256 + (ti & 15) * 16 + (ti & 15)] = 0x3F800000u;
             }
         }
+#if RC_RSPLIT
+        do {  // the writer's half landed (and it no longer reads this tile's row list)
+            invalidate_l1_cache();
+        } while (*rs_done < k + 1);
+#endif
         for (uint32_t tq = 0; tq < kt; ++tq) {
             cbx.push_back(DT);
         }
