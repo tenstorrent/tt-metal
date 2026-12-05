@@ -1,4 +1,4 @@
-STATUS: current item: pre-swe100 device window (prefix caching validated + default 49d925e03f0, served ceiling 172032, B=32 tie gate green, QSA VGEARLY/bucket timing, prefill fused GDN crossover + QSA long-context gate, rpb4 cause) | started at: 2026-12-05T12:40Z | next item: swe100 at B=16 with prefix caching (lock by 19:00Z), then B=32 retime/served checks, gpqa198 cut-answer rerun, abs chunk cuts | decode DRAM util @ b1 ctx32768: 0.30 (t77, random keys)
+STATUS: current item: swe100 at B=16 (served, rev 69ab8274e74, prefix caching on, max_model_len 172032; lock 17:20Z, served_check ALL PASS 17:30Z) + 172032 served-speed regression check | started at: 2026-12-05T17:20Z | next item: post-swe100 device window (AR slice-idx gates, QSA top-k fixes, rpb4 re-init bisect, prefill MoE/GR/abs_cuts, 128K/393K QSA long), gpqa198 cut-answer rerun, decode buckets | decode DRAM util @ b1 ctx32768: 0.30 (t77, random keys)
 
 # Qwen4-35B-A3B on QB2 (1x4 Blackhole, TP=4)
 
