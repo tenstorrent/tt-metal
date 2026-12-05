@@ -142,7 +142,9 @@ FORCE_INLINE void xp_io() {
             const uint32_t b = __builtin_ctz(v);
             v &= v - 1;
             const uint32_t e = (w << 5) | b;
-            if (n % C::RPB == grp) {
+            // IDDEAL: expert e goes to group e % RPB (a fixed group per expert: a row's experts are summed in the same
+            // groups and order whatever the other rows selected -> batch invariant); else union position n % RPB
+            if ((C::IDDEAL ? e % C::RPB : n % C::RPB) == grp) {
                 wl[1 + m] = table[e];
                 wl[1 + 256 + m] = e;  // the ids (routing weights below)
                 ++m;
@@ -151,7 +153,8 @@ FORCE_INLINE void xp_io() {
         }
     }
     wl[0] = m;
-    const uint32_t groups = n < C::RPB ? n : C::RPB;
+    // IDDEAL: every group takes part in the reduction (a fixed summation order; a group without experts sends zeros)
+    const uint32_t groups = C::IDDEAL ? C::RPB : (n < C::RPB ? n : C::RPB);
     cb_push_back(C::CB_WL, 1);  // -> the weight streamer
     cb_reserve_back(C::CB_META, 1);
     volatile tt_l1_ptr uint32_t* meta = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(C::CB_META));
@@ -298,6 +301,14 @@ FORCE_INLINE void xp_io() {
         }
         qmk::sem_wait_ge(C::S_HPD, need);
         cb_pop_front(C::CB_HP, hp_front);
+    }
+    if (m == 0 && grp < groups) {  // (IDDEAL) a group without experts: zero partials (its D accumulators)
+        cb_reserve_back(C::CB_Y, 8);
+        volatile tt_l1_ptr uint32_t* z = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(C::CB_Y));
+        for (uint32_t i = 0; i < 8 * C::PTB / 4; ++i) {
+            z[i] = 0;
+        }
+        cb_push_back(C::CB_Y, 8);
     }
     // group reduction (reduce-scatter): output tile c belongs to group c % groups; every group sends its partials of
     // the other groups' tiles (YG slot k * 8 + c, k = the sender's rank among the others), sums its own tiles and
@@ -562,7 +573,7 @@ FORCE_INLINE void xp_compute() {
     if (C::X_POP) {
         cb_pop_front(C::CB_X, C::XCAP);
     }
-    if (m > 0) {  // this group's output tiles (c % groups == grp): Y + the other groups' partials (YG k * 8 + c)
+    if (grp < groups) {  // this group's output tiles (c % groups == grp): Y + the other groups' partials (YG k * 8 + c)
         const uint32_t ng = groups - 1;
         cb_wait_front(C::CB_Y, 8);
         if (ng > 0) {

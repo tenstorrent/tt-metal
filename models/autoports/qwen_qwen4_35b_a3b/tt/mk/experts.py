@@ -15,6 +15,8 @@ to the epoch (Bcast).
 
 from __future__ import annotations
 
+import os
+
 import torch
 
 import ttnn
@@ -232,7 +234,9 @@ class Experts(Stage):
                 gm += list(b.noc_xy(member[(bank, min(gg, rd.rpb - 1))]))
             return [g, bank, topk_land, self.table.buffer_address(), *mem, *gm, *dargs]
 
+        # QMK_XP_IDDEAL=1: experts dealt to the groups by id (batch-invariant sums; xp_io)
         io = dict(BATCH=b.batch, TOPK=TOPK, RPB=rd.rpb, L1=self.l1, L2=self.l2, DH=self.dh, DA=self.da, PTR=b.ptr,
+                  IDDEAL=int(os.environ.get("QMK_XP_IDDEAL", "0") == "1"),
                   M=self.M, KS=self.ks, NP=self.np, NS=self.ns,
                   PTB=ptb, ATB=atb, OUT_TB=otb, CB_TAB=self.cb_tab, CB_META=self.cb_meta, CB_WL=self.cb_wl,
                   CB_HP=self.cb_hp, CB_IN=self.cb_in, CB_WT=self.cb_wt, CB_AO=self.cb_ao, CB_ACT=self.cb_act,
