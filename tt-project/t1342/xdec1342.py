@@ -2,7 +2,7 @@
 """Task 1342: decode a device twin's final latents with the reference VAE on CPU (ComfyUI's VAE code, fp32).
 
 The tree's rows (the rows its own decode took, saved by drive_t1342.py as NAME.lat.npy, in the model's normalized
-latent space, one row per latent pixel in t, h, w order) are put back into ComfyUI's layout (1, C, T, H, W); ComfyUI's
+latent space, one row per spatial patch in t, h, w order) are put back into ComfyUI's layout (1, C, T, H, W); ComfyUI's
 latent format for this model has scale 1 and no shift, so the rows go to `vae.decode` as they are, as the sampler's
 output does in the card's workflow. Frames are written as PNG, the way ref1342.py's decode stage writes them.
 
@@ -40,9 +40,14 @@ rec = json.load(open(a.json))
 frames, height, width, cond = (int(v) for v in rec["decode_geometry"])
 rows = torch.from_numpy(np.load(a.lat, allow_pickle=False)).float()
 rows = rows.reshape(-1, rows.shape[-1])[cond:]
-channels = rows.shape[-1]
-assert rows.shape[0] == frames * height * width, (tuple(rows.shape), frames, height, width, cond)
-video = rows.reshape(frames, height, width, channels).permute(3, 0, 1, 2)[None].contiguous()
+area = frames * height * width // rows.shape[0]  # latent pixels a row holds: the tree's spatial patch, 1 or 2x2
+side = int(round(area ** 0.5))
+channels = rows.shape[-1] // area
+assert side * side == area and rows.shape[0] * area == frames * height * width and channels * area == rows.shape[-1], (
+    tuple(rows.shape), frames, height, width, cond)
+# the inverse of the tree's patchify_video_latents (packing.py: unpatchify_video_tokens), temporal patch 1
+video = rows.reshape(1, frames, height // side, width // side, channels, 1, side, side).permute(0, 4, 1, 5, 2, 6, 3, 7)
+video = video.reshape(1, channels, frames, height, width).contiguous()
 sd, metadata = comfy.utils.load_torch_file(a.vae, return_metadata=True)
 vae = comfy.sd.VAE(sd=sd, metadata=metadata)
 t = time.time()

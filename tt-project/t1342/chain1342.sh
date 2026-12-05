@@ -21,7 +21,9 @@ if [ -n "$other" ] && [ "$other" != $$ ] && tr '\0' ' ' < /proc/$other/cmdline 2
   exit 0
 fi
 echo $$ > $PIDF
-CAP=4  # the task's cap over every chain's .ran file: 2 jobs planned (two loads), one more each if the clock cuts it
+CAP=12  # the task's cap over every chain's .ran file. It was 4 (two loads, one more each); raised 09:12 PST 12-05: the
+# 22-frame shapes build their kernels cold (about 24 s a batch), so a 600 s job gets through one stage's build at most
+# and the next job goes on from the kernel cache (more1342.sh starts the chains again with 6 jobs a label).
 SHA=$(cat $R/tree-1f60777b73a1/COMMIT); RUN=run1342.sh; TREE="ltx-rt commit"
 export FH_URGENT_TASK=t1342
 source $P/harness/templates/chain/chainlib.sh
