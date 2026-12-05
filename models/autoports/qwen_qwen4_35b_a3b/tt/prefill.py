@@ -87,6 +87,9 @@ class Opts:
         self.route_dev = True
         self.gr_norm_w = False  # GR head: rms_norm with the fp32 (1 + hcw) weight (else rms_norm then multiply)
         self.gr_head = False  # GR head as one kernel (kernels/prefill/pf_grh: 4 norms x scale -> n fp32 + n16 concat)
+        self.gr_mid = (
+            False  # GR middle as one kernel (kernels/prefill/pf_grm: d -> h16 = silu(d / 4), c = 2 sigmoid(d / 4))
+        )
         self.topology = ttnn.Topology.Linear
         for k, v in kw.items():
             assert hasattr(self, k), k
@@ -356,8 +359,16 @@ class Prefill:
             n16 = ttnn.concat([ttnn.typecast(n, ttnn.bfloat16) for n in ns], dim=3, memory_config=DRAM)
         d = ttnn.matmul(n16, wdi, dtype=ttnn.float32, compute_kernel_config=f, memory_config=DRAM)
         ttnn.deallocate(n16)
-        h = ttnn.silu(ttnn.multiply(ttnn.slice(d, [0, 0, 0, 0], [1, 1, Sl, 256]), 0.25), memory_config=DRAM)
-        h16 = ttnn.typecast(h, ttnn.bfloat16)
+        if self.o.gr_mid:
+            if not hasattr(self, "grm"):
+                from models.autoports.qwen_qwen4_35b_a3b.tt.prefill_gr import PfGrMid
+
+                self.grm = PfGrMid(self.mesh)
+            h16, cm = self.grm.run(d)
+            h = h16
+        else:
+            h = ttnn.silu(ttnn.multiply(ttnn.slice(d, [0, 0, 0, 0], [1, 1, Sl, 256]), 0.25), memory_config=DRAM)
+            h16 = ttnn.typecast(h, ttnn.bfloat16)
         u = ttnn.matmul(h16, wu, dtype=ttnn.float32, compute_kernel_config=f, memory_config=DRAM)
         if self.o.gr_tail:
             if not hasattr(self, "grx"):
@@ -375,12 +386,16 @@ class Prefill:
                 x = t if x is None else ttnn.add(x, t, memory_config=DRAM)
             x = ttnn.multiply(x, 0.25, memory_config=DRAM)
         c = None
-        if inject:
+        if self.o.gr_mid:
+            c = cm if inject else None
+            if not inject:
+                ttnn.deallocate(cm)
+        elif inject:
             ci = ttnn.slice(d, [0, 0, 0, 256], [1, 1, Sl, 288])
             c = ttnn.multiply(ttnn.sigmoid(ttnn.multiply(ci, 0.25)), 2.0, memory_config=DRAM)  # cols 0..3 valid
         if rec is not None:
             rec["x"], rec["c"] = x, c
-        for t in ns + [d, h, h16, u] + ([m] if m is not u else []):
+        for t in ns + [d, h] + ([h16] if h16 is not h else []) + [u] + ([m] if m is not u else []):
             ttnn.deallocate(t)
         return x, c
 

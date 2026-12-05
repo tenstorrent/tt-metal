@@ -20,7 +20,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..",
 
 import ttnn  # noqa: E402
 from models.autoports.qwen_qwen4_35b_a3b.tt.mk.mesh import close_mesh, open_mesh  # noqa: E402
-from models.autoports.qwen_qwen4_35b_a3b.tt.prefill_gr import PfGrHead  # noqa: E402
+from models.autoports.qwen_qwen4_35b_a3b.tt.prefill_gr import PfGrHead, PfGrMid  # noqa: E402
 from models.autoports.qwen_qwen4_35b_a3b.tt.prefill_ref import stats  # noqa: E402
 
 H, EPS = 2048, 1e-6
@@ -85,6 +85,29 @@ def main():
             print(f"chip {c} n16: == bf16(ref) {eq:.5f}, > 1 ulp: kernel {fk:.2e}, ttnn path {ft:.2e}")
             ok &= fk <= max(2 * ft, 1e-5)
         for t in r + w + ns + tns + [n16, t16]:
+            ttnn.deallocate(t)
+        # GR middle: d -> h16 = bf16(silu(d / 4)), c = 2 sigmoid(d / 4), vs torch fp32 and vs the ttnn ops it replaces
+        dh = torch.randn(Sl, 288, generator=g) * 6
+        d = rep(dh.reshape(1, 1, Sl, 288))
+        grm = PfGrMid(mesh)
+        kh, kc = grm.run(d)
+        th = ttnn.typecast(ttnn.silu(ttnn.multiply(ttnn.slice(d, [0, 0, 0, 0], [1, 1, Sl, 256]), 0.25)), ttnn.bfloat16)
+        tc = ttnn.multiply(ttnn.sigmoid(ttnn.multiply(ttnn.slice(d, [0, 0, 0, 256], [1, 1, Sl, 288]), 0.25)), 2.0)
+        rh = torch.nn.functional.silu(dh[:, :256] / 4)
+        rc = 2 * torch.sigmoid(dh[:, 256:] / 4)
+        errs = {}
+        for nm, (a_, b_) in (("kernel", (kh, kc)), ("ttnn", (th, tc))):
+            hh = ttnn.to_torch(ttnn.get_device_tensors(a_)[0]).reshape(Sl, 256).float()
+            cc = ttnn.to_torch(ttnn.get_device_tensors(b_)[0]).reshape(Sl, 32).float()
+            eh = ((hh - rh).abs() / rh.abs().clamp_min(1e-2)).max().item()
+            ec = ((cc - rc).abs() / rc.abs().clamp_min(1e-3)).max().item()
+            print(f"GR mid {nm}: h16 max rel err {eh:.2e} (bf16 ulp 3.9e-3), c max rel err {ec:.2e}")
+            errs[nm] = (eh, ec)
+        # no worse than the ttnn ops it replaces (or within 1 bf16 ulp / 1e-5)
+        ok &= errs["kernel"][0] <= max(1.5 * errs["ttnn"][0], 4e-3) and errs["kernel"][1] <= max(
+            1.5 * errs["ttnn"][1], 1e-5
+        )
+        for t in (d, kh, kc, th, tc):
             ttnn.deallocate(t)
         for Sl in a.time_Sl:
             r = [ttnn.full([1, 1, Sl, H], 0.5 + 0.1 * b, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=mesh,
