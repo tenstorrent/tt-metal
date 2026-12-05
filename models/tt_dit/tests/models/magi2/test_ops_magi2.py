@@ -350,13 +350,35 @@ def test_ring_attention_sink(mesh_device, tokens, inputs):
                rmse=BF16_RMSE, asserted=False)  # fmt: skip
     except RuntimeError as e:
         logger.info(f"fp32_dest_acc probe not run: {str(e).splitlines()[0]}")
-    out = run(ops.sink_tensor(stress, scale, mesh_device, TP_AXIS))
+    # a71 MAGI2_SDPA_FIXMAX=1: the sink runs with the fixed-offset softmax, c from the inputs' own Cauchy-Schwarz bound
+    # (as the model's from its norm weights); sink tensor -exp(sink - c). The no-sink runs above stay online.
+    sink_of = lambda s: ops.sink_tensor(s, scale, mesh_device, TP_AXIS)  # noqa: E731
+    if os.environ.get("MAGI2_SDPA_FIXMAX") == "1":
+        from models.tt_dit.models.transformers.magi2.transformer_magi2 import sdpa_fixed_offset, sdpa_with_fixed_max
+
+        bound = (q[0, :, :tokens].float().norm(dim=-1).amax(-1) * k[0, :, :tokens].float().norm(dim=-1).amax(-1)
+                 ).max().item() * scale  # fmt: skip
+        c = sdpa_fixed_offset(bound)
+        logger.info(f"a71 fixmax: score bound {bound:.3f}, c {c}")
+        if c <= 60.0:
+            program_config = sdpa_with_fixed_max(program_config, c)
+            dims = [None, None]
+            dims[TP_AXIS] = 1
+
+            def sink_of(s):
+                return ttnn.from_torch(
+                    (-torch.exp(s.float().view(-1) - c)).view(1, -1, 1, 1), dtype=ttnn.bfloat16,
+                    layout=ttnn.TILE_LAYOUT, device=mesh_device, memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                    mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=tuple(mesh_device.shape), dims=dims),
+                )  # fmt: skip
+
+    out = run(sink_of(stress))
     # The sink as the op sees it (bf16 sink / scale): separates the sink's bf16 rounding from the kernel's error.
     stress_bf16 = (stress / scale).bfloat16().float() * scale
     _check(f"ring_sdpa_stress_sink_as_bf16[{name}]", out, with_sink(stress_bf16), pcc=BF16_PCC, rmse=BF16_RMSE,
            asserted=False)  # fmt: skip
     _check(f"ring_sdpa_stress_sink[{name}]", out, with_sink(stress), pcc=BF16_PCC, rmse=BF16_RMSE, asserted=False)
-    out = run(ops.sink_tensor(CHECKPOINT_SINKS, scale, mesh_device, TP_AXIS))
+    out = run(sink_of(CHECKPOINT_SINKS))
     _check(f"ring_sdpa_checkpoint_sink[{name}]", out, with_sink(CHECKPOINT_SINKS), pcc=ATTN_PCC, rmse=ATTN_RMSE,
            asserted=asserted, heads=heads, sp=sp, tp=tp, lowered=True)  # fmt: skip
 

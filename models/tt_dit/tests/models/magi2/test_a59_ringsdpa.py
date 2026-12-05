@@ -91,14 +91,33 @@ def test_ring_sdpa_variants(mesh_device):
                                       ccl_cores=2 * links)  # fmt: skip
         if os.environ.get("A59_PACK"):
             pc.min_blocked_pack_tiles = int(os.environ["A59_PACK"])
+        if os.environ.get("A59_FIXMAX"):  # a71: fixed-offset softmax with this c (sink as -exp(sink - c))
+            from models.tt_dit.models.transformers.magi2.transformer_magi2 import sdpa_with_fixed_max
+
+            pc = sdpa_with_fixed_max(pc, float(os.environ["A59_FIXMAX"]))
         return pc, compute, off, f"q{qa} k{k_chunk} w{wa} extra{extra} pack{pc.min_blocked_pack_tiles} links{links}"
 
     ccl = None
     pc, compute, off, desc = make_config()
     logger.info(f"a59 ring SDPA: tokens {tokens}, grid {g.x}x{g.y}, {desc}, reps {reps}")
 
+    sinks = {}
+
+    def sink_for(pc):
+        c = getattr(pc, "fixed_max", None)
+        if c is None:
+            return sink
+        if c not in sinks:
+            sinks[c] = ttnn.from_torch(
+                (-torch.exp(CHECKPOINT_SINKS.float().view(-1) - c)).view(1, -1, 1, 1), dtype=ttnn.bfloat16,
+                layout=ttnn.TILE_LAYOUT, device=mesh_device, memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=tuple(mesh_device.shape),
+                                                   dims=[None, 1] if TP_AXIS == 1 else [1, None]),
+            )  # fmt: skip
+        return sinks[c]
+
     def call():
-        return ops.ring_attention_with_sink(q, k, v, sink, ccl_manager=ccl, sp_axis=SP_AXIS, logical_n=tokens,
+        return ops.ring_attention_with_sink(q, k, v, sink_for(pc), ccl_manager=ccl, sp_axis=SP_AXIS, logical_n=tokens,
                                             scale=scale, program_config=pc, compute_kernel_config=compute,
                                             ccl_core_grid_offset=off)  # fmt: skip
 
