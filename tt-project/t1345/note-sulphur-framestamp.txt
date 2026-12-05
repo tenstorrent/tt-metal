@@ -1,0 +1,31 @@
+Question: is the first pinned run of the streamed encode (ltx_server/h3_stream.py at commit 371c38d2: PIN_FRAMES at line 108, the pin call in feed() at line 156) the source of an uneven first frame time in web clips, and do players show a hitch after the first frame?
+
+What FastH3 read (ffprobe on the chat's web clips, /home/smarton/chat-run/cb/b1/, three seeds each, all seeds alike; no serving box was touched):
+
+Uneven: video packet times 0.000, 0.0737, 0.1154, 0.1571, 0.1987 s. In the file's 1/12288 units: 0, 906, 1418, 1930. The first gap is 906 instead of 512, that is 0.032 s extra; every later gap is 512. 243 frames, duration 10.157 s, average rate 23.92.
+- em (h3-10eros-max, start picture, two passes)
+- em4 (h3-10eros-max, first+last picture, steps 4)
+- my (h3-10eros-max-mystic, start picture)
+- sem (h3-10eros-max, stream clip)
+- soe (h3-10eros, stream clip)
+
+Even: 0.000, 0.0417, 0.0833, 0.1250, 0.1667 s (0, 512, 1024, 1536). 243 frames, 10.125 s, rate 24.
+- em1 (h3-10eros-max, start picture, fetched from om-f2-gbh02)
+- oe, oe4 (h3-10eros, start picture and first+last at 4 steps)
+- lx (h3-fast), hf (h3-hyperflow)
+
+So it does not follow the model: h3-10eros-max is uneven as em and em4 (om-f3-gbh02 in the chat's script) and even as em1 (om-f2-gbh02); h3-10eros is even as oe and oe4 but uneven as the stream clip soe.
+
+One more thing in the files that may point at the mux rather than the pin:
+- Uneven files: the audio's first packet sits at time 0 and the file has no edit list.
+- Even files: the audio's first packet sits at -1024 samples (-0.032 s at 32 kHz) and the file has an edit list.
+- The extra 0.032 s on the first video frame is exactly one AAC frame (1024 samples at 32 kHz).
+All of them are fragmented mp4 written by Lavf58.76.100. This reads as if the path that wrote the uneven files moved the audio's priming frame to 0 and shifted every video frame after the first by the same 0.032 s (mux_audio with -c copy to the pipe, or the streamed path's own mux). We have not confirmed that; you know which path wrote which clip.
+
+Why it matters to us: a reader at a constant 24 fps (ffmpeg's default, which our blur script uses) shows the second frame twice on these clips, 244 frames for 243, so every per-frame row of a web clip is one frame late from index 2 on. We now correct for it on our side. In a player the first frame would stay up for 74 ms instead of 42 ms; we have not looked at a player.
+
+Two asks, no hurry:
+1. Which path wrote em, em4, my, sem and soe, and is the pinned first run or the audio mux the source of the 906 gap?
+2. Do players show a hitch after the first frame on those clips?
+
+We change nothing in your tree. [Authored by AI]
