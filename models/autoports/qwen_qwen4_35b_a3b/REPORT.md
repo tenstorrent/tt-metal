@@ -51,6 +51,21 @@ run back to back with the old default:
 
 The 23-core runs repeat t91's IDDEAL-on numbers to within 1.1-1.5%, which is the run-to-run noise.
 
+Refresh at the current release default (o1_refresh, snapshot 291bc4f0a52, 2026-12-05): distinct tokens, IDDEAL on,
+MIN_CORES 64, AR sliced delivery on (296d9bbf9bd), GR norm exchange race fix (b0a57834b5d), traced, one run each:
+
+| B  | ctx   | ms/step | tok/s | util vs real-union floor | mc64_gate (646a43276a8) | change |
+|----|-------|---------|-------|--------------------------|-------------------------|--------|
+| 8  | 4096  | 12.465  | 642   | 0.39                     | 12.696                  | -1.8%  |
+| 8  | 32000 | 13.812  | 579   | 0.36                     | 14.038                  | -1.6%  |
+| 16 | 4096  | 17.224  | 929   | 0.41                     | 18.547                  | -7.1%  |
+| 16 | 32000 | 19.744  | 810   | 0.37                     | 21.075                  | -6.3%  |
+
+Between the two snapshots the decode path changed by AR sliced delivery (its single-layer measurement: B=8 211 ->
+205 us, B=32 505 -> 426), the GR race fix (synchronization only) and the QSA flags added behind off-by-default
+switches. B=8 moves by about the run-to-run noise (1.1-1.5%). B=16 is faster by about 1.3 ms (about 33 us per layer),
+consistent with AR slicing growing with B; not bisected.
+
 IDDEAL (MoE expert-id dealing, 08b0a65801c) is the cost of batch invariance at B > 1. It deals each expert's partial
 to the reader group `id % 3` (a fixed summation order per row) instead of by union position. That makes groups
 unbalanced, and a group can be empty. The cost is 0.45-0.77 ms/step (2-5%; 9-17 us per layer program in the single-layer
