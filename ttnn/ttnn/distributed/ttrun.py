@@ -1435,6 +1435,20 @@ def mpi_args_specify_bind_to(mpi_args: Optional[List[str]]) -> bool:
     return False
 
 
+def mpi_args_without_bind_to(mpi_args: List[str]) -> List[str]:
+    """``mpi_args`` with any ``--bind-to`` / ``-bind-to`` and its policy removed."""
+    kept: List[str] = []
+    skip_value = False
+    for arg in mpi_args:
+        if skip_value:
+            skip_value = False
+        elif arg in ("--bind-to", "-bind-to"):
+            skip_value = True
+        elif not arg.startswith(("--bind-to=", "-bind-to=")):
+            kept.append(arg)
+    return kept
+
+
 def parse_rank_cpu_exclude(value: Optional[str]) -> Optional[str]:
     """Validate a ``--rank-cpu-exclude`` CPU list (``"1,2"``, ``"0-3"``) and return it unchanged."""
     if not value:
@@ -1453,8 +1467,9 @@ def rankfile_binds_ranks(rankfile_path: Optional[Path]) -> bool:
     return bool(lines) and all(RANKFILE_CORE_LIST_SLOT.search(line) for line in lines)
 
 
-# cores: each rank is bound to its own cores, and a run where that cannot happen is an error. none: ranks run unbound.
-RankCpuBinding = Literal["cores", "none"]
+# auto: each rank is bound to its own cores when it can be, else the ranks run unbound with a warning. cores: the same,
+# but a run that cannot be bound is an error. none: ranks run unbound.
+RankCpuBinding = Literal["auto", "cores", "none"]
 RUN_UNBOUND_HINT = "or pass --rank-cpu-binding none to run the ranks unbound"
 # mpirun options that replace the rankfile's placement or binding, or turn the binding off (--oversubscribe).
 BINDING_OVERRIDE_OPTIONS = ("bind-to", "oversubscribe", "rankfile", "map-by", "cpu-set", "cpu-list")
@@ -1488,30 +1503,39 @@ def resolve_rank_cpu_binding(
     mpi_args: Optional[List[str]],
     new_mode: bool,
 ) -> Optional[RankCpuBinding]:
-    """The binding mode for this run, after rejecting option combinations that cannot be honored.
+    """The binding mode for this run, checked before Phase 1 so a run that cannot be bound is caught early.
 
-    New mode binds by default. ``--rank-binding`` runs have no Phase 1 to write each rank's cores, so they get no mode
-    unless one is given, and only ``none`` works there. Checked before Phase 1, so a bad combination fails fast.
+    New mode binds by default (``auto``). A setting that would undo the binding is an error with ``cores``; with
+    ``auto`` it is a warning and the run goes on as ``none``. ``--rank-binding`` runs have no Phase 1 to write each
+    rank's cores, so only ``none`` applies there.
     """
     if not new_mode:
         if rank_cpu_binding == "cores" or rank_cpu_exclude:
             option = "--rank-cpu-binding cores" if rank_cpu_binding == "cores" else "--rank-cpu-exclude"
             raise click.UsageError(f"{option} needs --mesh-graph-descriptor: Phase 1 writes each rank's cores")
-        return rank_cpu_binding
-    binding = rank_cpu_binding or "cores"
+        return "none" if rank_cpu_binding == "none" else None
+    binding = rank_cpu_binding or "auto"
     if binding == "none":
         if rank_cpu_exclude:
             raise click.UsageError("--rank-cpu-exclude has no effect with --rank-cpu-binding none")
         return binding
     override = binding_override(mpi_args or [], os.environ)
     if override:
-        raise click.UsageError(f"{override} would override each rank's own cores; drop it, {RUN_UNBOUND_HINT}")
-    if os.environ.get(NUMA_AFFINITY_ENV, "").startswith("1"):
-        raise click.UsageError(
-            f"{NUMA_AFFINITY_ENV}=1 binds device worker threads across every host CPU, ignoring each rank's cores; "
-            f"unset it, {RUN_UNBOUND_HINT}"
-        )
-    return binding
+        reason = f"{override} would override each rank's own cores"
+    elif os.environ.get(NUMA_AFFINITY_ENV, "").startswith("1"):
+        reason = f"{NUMA_AFFINITY_ENV}=1 binds device worker threads across every host CPU, ignoring each rank's cores"
+    else:
+        return binding
+    if binding == "cores":
+        raise click.UsageError(f"{reason}; drop it, {RUN_UNBOUND_HINT}")
+    warn_unbound(reason)
+    return "none"
+
+
+def warn_unbound(reason: str) -> None:
+    logger.warning(
+        f"{TT_RUN_PREFIX} Running the ranks unbound: {reason}. Pass --rank-cpu-binding cores to make this an error."
+    )
 
 
 def phase2_cpu_binding_args(
@@ -1519,17 +1543,21 @@ def phase2_cpu_binding_args(
 ) -> List[str]:
     """MPI args that decide how Phase 2 binds its ranks.
 
-    With ``cores``, Open MPI binds each rank to the cores its Phase 1 rankfile slot names, so the rankfile must give
-    every rank its own. With ``none``, ranks run unbound unless ``--mpi-args`` has its own ``--bind-to``.
+    With ``auto`` and ``cores``, Open MPI binds each rank to the cores its Phase 1 rankfile slot names. When the
+    rankfile cannot give every rank its own, ``cores`` fails and ``auto`` warns and runs the ranks unbound. With
+    ``none``, ranks run unbound unless ``--mpi-args`` has its own ``--bind-to``.
     """
     if rank_cpu_binding == "none":
         return [] if mpi_args_specify_bind_to(mpi_args) else ["--bind-to", "none"]
-    if rank_cpu_binding == "cores" and not rankfile_binds_ranks(rankfile):
+    if rank_cpu_binding is None or rankfile_binds_ranks(rankfile):
+        return []
+    reason = "Phase 1 could not give every rank at least 2 cores of its own; its log names the host that is short"
+    if rank_cpu_binding == "cores":
         raise click.ClickException(
-            "Phase 1 could not give every rank at least 2 cores of its own; its log names the host that is short. "
-            f"Use fewer ranks per host or a smaller --rank-cpu-exclude, {RUN_UNBOUND_HINT}"
+            f"{reason}. Use fewer ranks per host or a smaller --rank-cpu-exclude, {RUN_UNBOUND_HINT}"
         )
-    return []
+    warn_unbound(reason)
+    return ["--bind-to", "none"]
 
 
 def mpi_args_contain_rankfile_options(mpi_args: Optional[List[str]]) -> bool:
@@ -2259,20 +2287,19 @@ def build_generate_rank_bindings_mpi_cmd(
             )
         )
 
-    # Add user-provided MPI args (e.g., --allow-run-as-root for Docker containers)
+    # Add user-provided MPI args (e.g., --allow-run-as-root for Docker containers). A --bind-to there is for Phase 2's
+    # ranks; Phase 1 always runs unbound, below.
     if mpi_args:
-        cmd.extend(mpi_args)
+        cmd.extend(mpi_args_without_bind_to(mpi_args))
 
-    # Mirror tt-run's default binding policy (see the ``--bind-to none`` block in the main launch path).
     # Without an explicit binding directive, OpenMPI binds each rank to a single core. Phase 1 is
     # compute-heavy: the placement solve runs on one rank while the other ranks busy-spin in MPI waiting
     # for it. With per-core binding those spinning ranks get pinned onto the same cores as the solver rank
     # on core-limited runners (e.g. CI's cpu_medium), serializing them and slowing the solve ~5-6x. This
     # is why the SC36 sweep's Phase-1 producer took ~17 min on CI but tt-run (which already adds
-    # --bind-to none) did not. Let the OS load-balance ranks across all cores instead. Skip only when the
-    # caller already chose a binding policy.
-    if not mpi_args_specify_bind_to(mpi_args):
-        cmd.extend(["--bind-to", "none"])
+    # --bind-to none) did not. Let the OS load-balance ranks across all cores instead. Unbound, each Phase 1
+    # process also sees every core of its host, which the rankfile splits among the ranks and the Phase 1 cache keeps.
+    cmd.extend(["--bind-to", "none"])
 
     use_mapping = mesh_graph_path_is_mgd_mapping_yaml(mgd_path) if mgd_is_mapping_yaml is None else mgd_is_mapping_yaml
     mgd_arg = (
@@ -4031,7 +4058,7 @@ def _log_new_mode_phase2_rerun_command(
     if phase2_mock_binding_path:
         phase2_parts.extend(["--mock-cluster-rank-binding", _path_for_display(phase2_mock_binding_path)])
     # The rankfile's core lists bind the ranks on their own, so only an unbound run needs saying.
-    if rank_cpu_binding == "none":
+    if rank_cpu_binding == "none" or not rankfile_binds_ranks(rankfile_path.resolve()):
         phase2_parts.extend(["--rank-cpu-binding", "none"])
     if rankfile_syntax is not None:
         syntax_name = (
@@ -4081,7 +4108,7 @@ def new_mode_flow(
     rankfile_syntax: Optional[RankfileSyntax] = None,
     force_rediscovery: bool = False,
     tracy_args: Optional[str] = None,
-    rank_cpu_binding: RankCpuBinding = "cores",
+    rank_cpu_binding: RankCpuBinding = "auto",
     rank_cpu_exclude: Optional[str] = None,
     factory_system_descriptor: Optional[Path] = None,
     offline: bool = False,
@@ -4526,12 +4553,13 @@ def new_mode_flow(
 )
 @click.option(
     "--rank-cpu-binding",
-    type=click.Choice(["cores", "none"]),
+    type=click.Choice(["auto", "cores", "none"]),
     default=None,
-    help="cores (default with --mesh-graph-descriptor): Phase 1's rankfile gives each rank an equal, contiguous share "
-    "of its host's cores, at least 2, and Open MPI binds the rank to them, so ranks sharing a host do not pin their "
-    "device worker threads onto the same CPUs. A run where that cannot happen is an error: too few cores per rank, "
-    "--oversubscribe or --bind-to in --mpi-args, or TT_METAL_NUMA_BASED_AFFINITY=1. none: leave ranks unbound.",
+    help="With --mesh-graph-descriptor, Phase 1's rankfile gives each rank an equal, contiguous share of its host's "
+    "cores, at least 2, and Open MPI binds the rank to them, so ranks sharing a host do not pin their device worker "
+    "threads onto the same CPUs. It cannot when a host has too few cores per rank, --mpi-args overrides the binding "
+    "(--bind-to, --oversubscribe, --map-by, ...), or TT_METAL_NUMA_BASED_AFFINITY=1. auto (default): bind when it "
+    "can, else warn and leave ranks unbound. cores: bind, else fail. none: leave ranks unbound.",
 )
 @click.option(
     "--rank-cpu-exclude",

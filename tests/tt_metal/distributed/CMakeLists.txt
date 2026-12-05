@@ -42,7 +42,7 @@ if(ENABLE_DISTRIBUTED)
                 ${PROJECT_BINARY_DIR}/test/tt_metal/distributed
     )
 
-    # The rank program of tests/ttnn/distributed/test_rank_cpu_affinity.py: reports the CPUs tt-run binds it to.
+    # The rank program of test_rank_cpu_affinity.py: reports the CPUs tt-run binds it to.
     find_package(Threads REQUIRED)
     add_executable(rank_cpu_affinity_probe multiprocess/rank_cpu_affinity_probe.cpp)
     target_link_libraries(rank_cpu_affinity_probe PRIVATE Threads::Threads)

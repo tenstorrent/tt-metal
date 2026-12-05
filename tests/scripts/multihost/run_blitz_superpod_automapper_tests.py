@@ -1196,8 +1196,7 @@ def run_superpod_control_plane(
         cmd.extend(["--tcp-interface", tcp_interface])
 
     if mock_mapping is not None:
-        # Every mock rank runs on this host, too many to give each its own cores.
-        cmd.extend(["--mock-cluster-rank-binding", str(mock_mapping), "--rank-cpu-binding", "none"])
+        cmd.extend(["--mock-cluster-rank-binding", str(mock_mapping)])
     else:
         cmd.extend(["--hosts", hosts])
 

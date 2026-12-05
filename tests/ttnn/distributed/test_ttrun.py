@@ -634,16 +634,29 @@ class TestRankCpuBinding:
     @pytest.mark.parametrize(
         "text, binding, mpi_args, expected",
         [
+            (CORE_LIST_RANKFILE, "auto", [], []),
             (CORE_LIST_RANKFILE, "cores", [], []),
+            (INDEX_RANKFILE, "auto", [], ["--bind-to", "none"]),
             (CORE_LIST_RANKFILE, "none", [], ["--bind-to", "none"]),
             (INDEX_RANKFILE, "none", [], ["--bind-to", "none"]),
             (INDEX_RANKFILE, "none", ["--bind-to=socket"], []),
             (INDEX_RANKFILE, None, [], []),
         ],
-        ids=["mpi_binds_core_lists", "opted_out", "opted_out_indexes", "user_bind_to", "rank_binding_run"],
+        ids=[
+            "auto_binds_core_lists",
+            "cores_binds_core_lists",
+            "auto_falls_back",
+            "opted_out",
+            "opted_out_indexes",
+            "user_bind_to",
+            "rank_binding_run",
+        ],
     )
     def test_phase2_binding_args(self, rankfile, text, binding, mpi_args, expected):
-        assert ttrun_module.phase2_cpu_binding_args(rankfile(text), mpi_args, binding) == expected
+        with patch.object(ttrun_module, "logger") as fake_logger:
+            assert ttrun_module.phase2_cpu_binding_args(rankfile(text), mpi_args, binding) == expected
+        # Only a fallback from binding warns.
+        assert fake_logger.warning.called is (binding == "auto" and text == INDEX_RANKFILE)
 
     @pytest.mark.parametrize("text", [INDEX_RANKFILE, None], ids=["indexes", "no_rankfile"])
     def test_cores_fails_unless_every_rank_has_its_own_cores(self, rankfile, expect_error, text):
@@ -652,18 +665,35 @@ class TestRankCpuBinding:
             ttrun_module.phase2_cpu_binding_args(path, [], "cores")
 
     @pytest.mark.parametrize(
-        "binding, new_mode, mpi_args, numa, expected",
+        "binding, new_mode, mpi_args, numa, expected, warns",
         [
-            (None, True, [], "", "cores"),
-            (None, False, [], "", None),
-            ("none", True, ["--oversubscribe", "--bind-to", "core"], "1", "none"),
-            ("none", False, [], "", "none"),
+            (None, True, [], "", "auto", False),
+            ("cores", True, [], "", "cores", False),
+            (None, True, ["--oversubscribe"], "", "none", True),
+            ("auto", True, ["--bind-to", "core"], "", "none", True),
+            (None, True, [], "1", "none", True),
+            (None, False, [], "", None, False),
+            ("auto", False, [], "", None, False),
+            ("none", True, ["--oversubscribe", "--bind-to", "core"], "1", "none", False),
+            ("none", False, [], "", "none", False),
         ],
-        ids=["new_mode_binds", "rank_binding_run", "opted_out", "opted_out_rank_binding_run"],
+        ids=[
+            "new_mode_binds",
+            "cores",
+            "auto_oversubscribe",
+            "auto_bind_to",
+            "auto_numa_affinity",
+            "rank_binding_run",
+            "auto_rank_binding_run",
+            "opted_out",
+            "opted_out_rank_binding_run",
+        ],
     )
-    def test_resolve_binding(self, monkeypatch, binding, new_mode, mpi_args, numa, expected):
+    def test_resolve_binding(self, monkeypatch, binding, new_mode, mpi_args, numa, expected, warns):
         monkeypatch.setenv("TT_METAL_NUMA_BASED_AFFINITY", numa)
-        assert ttrun_module.resolve_rank_cpu_binding(binding, None, mpi_args, new_mode) == expected
+        with patch.object(ttrun_module, "logger") as fake_logger:
+            assert ttrun_module.resolve_rank_cpu_binding(binding, None, mpi_args, new_mode) == expected
+        assert fake_logger.warning.called is warns
 
     @pytest.mark.parametrize(
         "binding, exclude, new_mode, mpi_args, numa, message",
@@ -671,9 +701,9 @@ class TestRankCpuBinding:
             ("cores", None, False, [], "", "needs --mesh-graph-descriptor"),
             (None, "1,2", False, [], "", "needs --mesh-graph-descriptor"),
             ("none", "1,2", True, [], "", "no effect with --rank-cpu-binding none"),
-            (None, None, True, ["--bind-to", "core"], "", "--bind-to in --mpi-args would override"),
-            (None, None, True, ["--oversubscribe"], "", "--oversubscribe in --mpi-args would override"),
-            (None, "1,2", True, [], "1", "TT_METAL_NUMA_BASED_AFFINITY=1"),
+            ("cores", None, True, ["--bind-to", "core"], "", "--bind-to in --mpi-args would override"),
+            ("cores", None, True, ["--oversubscribe"], "", "--oversubscribe in --mpi-args would override"),
+            ("cores", "1,2", True, [], "1", "TT_METAL_NUMA_BASED_AFFINITY=1"),
         ],
         ids=["cores_without_phase1", "exclude_without_phase1", "exclude_opted_out", "bind_to", "oversubscribe", "numa"],
     )
@@ -722,8 +752,9 @@ class TestRankCpuBinding:
     def test_cli_rejects_a_run_it_cannot_bind_before_phase1(self, runner, temp_dir):
         mgd = temp_dir / "mgd.textproto"
         mgd.write_text("mesh")
+        args = ["-m", str(mgd), "--rank-cpu-binding", "cores", "--mpi-args", "--oversubscribe", "--dry-run", "echo"]
         with patch.object(ttrun_module, "run_phase1_generate_rank_bindings") as phase1:
-            result = runner.invoke(main, ["-m", str(mgd), "--mpi-args", "--oversubscribe", "--dry-run", "echo"])
+            result = runner.invoke(main, args)
         assert result.exit_code != 0
         assert "--oversubscribe in --mpi-args would override" in result.output
         phase1.assert_not_called()
@@ -751,6 +782,20 @@ class TestRankCpuBinding:
         )
         assert list(zip(cmd, cmd[1:])).count(("--cpu-exclude", "1,2")) == 2
 
+    @pytest.mark.parametrize(
+        "bind_to", [["--bind-to", "core"], ["--bind-to=socket"], []], ids=["split", "equals", "no_bind_to"]
+    )
+    def test_phase1_runs_unbound_whatever_phase2_binds(self, temp_dir, bind_to):
+        """Phase 1 sees every core of its host whatever --mpi-args binds Phase 2 to, so its rankfile and cache do not
+        depend on --mpi-args."""
+        mgd = temp_dir / "mgd.textproto"
+        mgd.write_text("mesh")
+        cmd = build_generate_rank_bindings_mpi_cmd(
+            Path("/bin/generate_rank_bindings"), mgd, ["h"], temp_dir, None, ["--allow-run-as-root", *bind_to]
+        )
+        assert [b for a, b in zip(cmd, cmd[1:]) if a == "--bind-to"] == ["none"]
+        assert "--allow-run-as-root" in cmd
+
     def test_exclude_changes_the_phase1_cache_key(self, temp_dir):
         mgd = temp_dir / "mgd.textproto"
         mgd.write_text("mesh")
@@ -773,8 +818,13 @@ class TestRankCpuBinding:
 
     @pytest.mark.parametrize(
         "text, binding, unbound",
-        [(CORE_LIST_RANKFILE, "cores", False), (INDEX_RANKFILE, "none", True), (CORE_LIST_RANKFILE, "none", True)],
-        ids=["mpi_binds", "opted_out_indexes", "opted_out"],
+        [
+            (CORE_LIST_RANKFILE, "auto", False),
+            (INDEX_RANKFILE, "auto", True),
+            (INDEX_RANKFILE, "none", True),
+            (CORE_LIST_RANKFILE, "none", True),
+        ],
+        ids=["mpi_binds", "fell_back", "opted_out_indexes", "opted_out"],
     )
     def test_phase2_rerun_command_keeps_the_binding(self, rankfile, text, binding, unbound):
         """The logged Phase 2 re-run line binds the ranks the way the run it came from did."""

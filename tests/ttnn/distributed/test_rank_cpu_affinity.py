@@ -5,8 +5,8 @@
 Every case runs tt-run in mock mode with two ranks on this host, with the C++ probe ``rank_cpu_affinity_probe`` as the
 rank program. The probe reports the CPUs its process and its threads may run on, and the CPUs its threads ran on while
 busy. Two mock setups: one descriptor that a T3K split 2x2 shares (one Phase 1 process), and a two-host mapping (two
-Phase 1 processes on this host, each reporting its cores). A run that cannot give each rank its own cores fails before
-any rank runs.
+Phase 1 processes on this host, each reporting its cores). A run that cannot give each rank its own cores warns and runs
+the ranks unbound, or with ``--rank-cpu-binding cores`` fails before any rank runs.
 """
 
 from __future__ import annotations
@@ -80,8 +80,8 @@ def launch(setup: tuple[Path, Path], *ttrun_args: str) -> tuple[int, str]:
     return result.returncode, result.stdout + result.stderr
 
 
-def run_ranks(setup: tuple[Path, Path], *ttrun_args: str) -> list[set[int]]:
-    """Launch the probe through tt-run and return each rank's allowed CPUs, by rank."""
+def run_ranks(setup: tuple[Path, Path], *ttrun_args: str) -> tuple[list[set[int]], str]:
+    """Launch the probe through tt-run and return each rank's allowed CPUs, by rank, and tt-run's output."""
     returncode, output = launch(setup, *ttrun_args)
     assert returncode == 0, output[-6000:]
     reports = {int(m[1]): m for m in PROBE_LINE.finditer(output)}
@@ -92,7 +92,7 @@ def run_ranks(setup: tuple[Path, Path], *ttrun_args: str) -> list[set[int]]:
         assert threads == "inherit", f"rank {rank}: its threads may run on other CPUs than the process"
         assert parse_cpus(ran_on) <= parse_cpus(cpus), f"rank {rank} ran on {ran_on}, outside {cpus}"
         allowed.append(parse_cpus(cpus))
-    return allowed
+    return allowed, output
 
 
 def assert_split(allowed: list[set[int]], cores: set[frozenset[int]]) -> None:
@@ -114,13 +114,19 @@ def assert_fails(message: str, setup: tuple[Path, Path], *ttrun_args: str) -> st
     return output
 
 
+def assert_unbound(allowed: list[set[int]], output: str) -> None:
+    assert all(cpus == os.sched_getaffinity(0) for cpus in allowed)
+    assert "Running the ranks unbound" in output
+
+
 @pytest.mark.parametrize("setup", [SPLIT_T3K, DUAL_HOST], ids=["one_phase1_process", "two_phase1_processes"])
 def test_ranks_get_their_own_cores(setup):
     cores = usable_cores()
+    allowed, output = run_ranks(setup)
     if len(cores) < RANKS * MIN_CORES_PER_RANK:
-        assert_fails("could not give every rank", setup)
+        assert_unbound(allowed, output)
     else:
-        assert_split(run_ranks(setup), cores)
+        assert_split(allowed, cores)
 
 
 def test_excluded_cpus_are_left_out():
@@ -128,18 +134,25 @@ def test_excluded_cpus_are_left_out():
     cores = usable_cores(excluded)
     if len(cores) < RANKS * MIN_CORES_PER_RANK:
         pytest.skip("too few cores to split after the exclusion")
-    allowed = run_ranks(DUAL_HOST, "--rank-cpu-exclude", ",".join(map(str, sorted(excluded))))
+    allowed, _ = run_ranks(DUAL_HOST, "--rank-cpu-exclude", ",".join(map(str, sorted(excluded))))
     assert_split(allowed, cores)
 
 
-def test_too_few_cores_after_the_exclusion_fails_before_any_rank_runs():
-    """Keeping one core fewer than the ranks need leaves a rank short, and the Phase 1 log names the host."""
+@pytest.mark.parametrize("binding", ["auto", "cores"])
+def test_too_few_cores_after_the_exclusion(binding):
+    """Keeping one core fewer than the ranks need leaves a rank short, and the Phase 1 log names the host. auto warns
+    and runs the ranks unbound; cores fails before any rank runs."""
     cores = sorted(usable_cores(), key=min)
     kept = RANKS * MIN_CORES_PER_RANK - 1
     if len(cores) <= kept:
         pytest.skip("this host already has too few cores")
-    excluded = sorted(cpu for core in cores[kept:] for cpu in core)
-    output = assert_fails("could not give every rank", DUAL_HOST, "--rank-cpu-exclude", ",".join(map(str, excluded)))
+    excluded = ",".join(map(str, sorted(cpu for core in cores[kept:] for cpu in core)))
+    args = ("--rank-cpu-binding", binding, "--rank-cpu-exclude", excluded)
+    if binding == "cores":
+        output = assert_fails("could not give every rank", DUAL_HOST, *args)
+    else:
+        allowed, output = run_ranks(DUAL_HOST, *args)
+        assert_unbound(allowed, output)
     assert f"has {kept} usable cores for {RANKS} ranks" in output
 
 
@@ -149,5 +162,5 @@ def test_excluding_a_cpu_the_host_lacks_fails():
 
 
 def test_binding_none_leaves_ranks_unbound():
-    allowed = run_ranks(DUAL_HOST, "--rank-cpu-binding", "none")
+    allowed, _ = run_ranks(DUAL_HOST, "--rank-cpu-binding", "none")
     assert all(cpus == os.sched_getaffinity(0) for cpus in allowed)

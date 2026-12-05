@@ -101,8 +101,7 @@ fi
 
 # Refresh Phase 1 rank-binding cache on every tt-run (new mode with --mesh-graph-descriptor).
 # Ignored for legacy --rank-binding-only invocations; harmless there.
-# Mock runs put many ranks on this one runner with --oversubscribe, so they cannot have cores of their own.
-TT_RUN_FLAGS=(--force-rediscovery --rank-cpu-binding none)
+TT_RUN_FLAGS=(--force-rediscovery)
 
 # tt-run argument order (MGD/mock first for readability): --mesh-graph-descriptor, --mock-cluster-rank-binding,
 # [--rank-binding | --rank-bindings-mapping], --mpi-args, "${TT_RUN_FLAGS[@]}", then the test binary.
