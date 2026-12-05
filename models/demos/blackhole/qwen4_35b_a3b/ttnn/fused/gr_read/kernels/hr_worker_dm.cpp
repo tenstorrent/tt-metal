@@ -33,7 +33,6 @@ void kernel_main() {
     constexpr uint32_t cb_q = get_named_compile_time_arg_val("cb_q");
     constexpr uint32_t cb_part = get_named_compile_time_arg_val("cb_part");
     constexpr uint32_t cb_out = get_named_compile_time_arg_val("cb_out");
-    constexpr uint32_t sem_part = get_named_compile_time_arg_val("sem_part");
     constexpr uint32_t hidden_tiles = get_named_compile_time_arg_val("hidden_tiles");
     constexpr uint32_t branches = get_named_compile_time_arg_val("branches");
     constexpr uint32_t lr_tiles = get_named_compile_time_arg_val("lr_tiles");
@@ -59,6 +58,7 @@ void kernel_main() {
     constexpr uint32_t gamma_bytes = 64;
     constexpr uint32_t r_bytes = get_named_compile_time_arg_val("r_page");  // pages carry a flag tail (hr_common.h)
     constexpr uint32_t lr_bytes = get_named_compile_time_arg_val("lr_page");
+    constexpr uint32_t part_bytes = get_named_compile_time_arg_val("part_page");
 
     x.reserve_back(branches);
     gs.reserve_back(branches);
@@ -67,6 +67,13 @@ void kernel_main() {
     lr.reserve_back(lr_tiles);
     hr_clear_flags(r.get_write_ptr(), r_bytes, branches);
     hr_clear_flags(lr.get_write_ptr(), lr_bytes, lr_tiles);
+    {  // the flag tails of the partial pages (the compute kernel packs only the tile part): set once, sent with the
+       // tile
+        const uint32_t q_base = q.get_read_ptr();
+        for (uint32_t n = 0; n < npart; ++n) {
+            *hr_flag_word(q_base + n * part_bytes, part_bytes) = 1;
+        }
+    }
     NocOptVals trid3;
     trid3.trid = 3;
     {
@@ -97,29 +104,29 @@ void kernel_main() {
         hr_wait_flags(r.get_write_ptr(), r_bytes, branches);
         r.push_back(branches);
     }
-    {
-        DeviceZoneScopedN("wr_waitq");
-        q.wait_front(npart);
-    }
-    {
+    // the partial tiles go out in two phases: the 8 rank tiles as soon as the down matmul of the 4 rank chunks is done,
+    // the inject tile (its 4 weight tiles come last) after; tile + flag tail travel as one packet stream (hr_common.h)
+    const uint32_t land = part.get_write_ptr() + c * part_bytes;
+    for (uint32_t phase = 0; phase < 2; ++phase) {
+        const uint32_t n0 = phase == 0 ? 0 : npart - 1;
+        const uint32_t n1 = phase == 0 ? npart - 1 : npart;
+        {
+            DeviceZoneScopedN("wr_waitq");
+            q.wait_front(n1 - n0);
+        }
         DeviceZoneScopedN("wr_part");
-        Semaphore<> landed(sem_part);
         const uint32_t src = q.get_read_ptr();
-        const uint32_t land = part.get_write_ptr() + c * q_bytes;
-        for (uint32_t n = 0; n < npart;
-             ++n) {  // each semaphore raise follows its tile on the same path (in-order delivery)
+        for (uint32_t n = n0; n < n1; ++n) {
             hr_send(
                 noc,
-                src + n * q_bytes,
-                q_bytes,
+                src + (n - n0) * part_bytes,
+                part_bytes,
                 get_arg_val<uint32_t>(4 + 2 * n),
                 get_arg_val<uint32_t>(5 + 2 * n),
                 land);
-            landed.up(noc, get_arg_val<uint32_t>(4 + 2 * n), get_arg_val<uint32_t>(5 + 2 * n), 1);
         }
         noc.async_write_barrier();
-        noc.async_atomic_barrier();
-        q.pop_front(npart);
+        q.pop_front(n1 - n0);
     }
     {
         DeviceZoneScopedN("wr_lr");

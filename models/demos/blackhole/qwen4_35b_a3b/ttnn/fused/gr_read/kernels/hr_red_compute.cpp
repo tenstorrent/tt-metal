@@ -20,6 +20,7 @@ void kernel_main() {
     constexpr uint32_t devices = get_named_compile_time_arg_val("devices");
     const uint32_t inject = get_arg_val<uint32_t>(0);
     constexpr uint32_t c_pg = get_named_compile_time_arg_val("cb_part");
+    constexpr uint32_t chunk = get_named_compile_time_arg_val("part_chunk");
     constexpr uint32_t c_zero = get_named_compile_time_arg_val("cb_zero");
     constexpr uint32_t c_lr = get_named_compile_time_arg_val("cb_lr");
     constexpr uint32_t c_inj = get_named_compile_time_arg_val("cb_inj");
@@ -30,17 +31,16 @@ void kernel_main() {
     DataflowBuffer lr(c_lr);
     DataflowBuffer inj(c_inj);
 
-    {
-        DeviceZoneScopedN("dc_wait");
-        zero.wait_front(1);
-        pg.wait_front(devices);
-    }
+    zero.wait_front(1);
     DeviceZoneScopedN("dc_sum");
     add_init(c_pg, c_zero, true);
     reconfig_data_format(c_pg, c_zero);
     tile_regs_acquire();
-    for (uint32_t d = 0; d < devices; ++d) {
-        add_tiles(c_pg, c_zero, d, 0, 0);
+    for (uint32_t k = 0; k < devices; k += chunk) {  // sum each chunk of slots as the reader hands it over
+        pg.wait_front(k + chunk);
+        for (uint32_t d = k; d < k + chunk; ++d) {
+            add_tiles(c_pg, c_zero, d, 0, 0);
+        }
     }
     if (inject) {
         sigmoid_tile_init<false>();

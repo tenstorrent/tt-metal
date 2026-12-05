@@ -16,15 +16,17 @@
 void kernel_main() {
     constexpr uint32_t cb_part = get_named_compile_time_arg_val("cb_part");
     constexpr uint32_t cb_zero = get_named_compile_time_arg_val("cb_zero");
-    constexpr uint32_t sem_part = get_named_compile_time_arg_val("sem_part");
+    constexpr uint32_t part_bytes = get_named_compile_time_arg_val("part_page");
+    constexpr uint32_t chunk = get_named_compile_time_arg_val("part_chunk");
     constexpr uint32_t workers = get_named_compile_time_arg_val("workers");
     DataflowBuffer part(cb_part);
-    Semaphore<> landed(sem_part);
     part.reserve_back(workers);
+    hr_clear_flags(part.get_write_ptr(), part_bytes, workers);
     dataflow_kernel_lib::prepare_zero_tile<cb_zero>();
-    {
-        DeviceZoneScopedN("dr_wait");
-        hr_wait(landed, workers);
+    DeviceZoneScopedN("dr_wait");
+    const uint32_t base = part.get_write_ptr();
+    for (uint32_t k = 0; k < workers; k += chunk) {  // hand the partials to the sum in slot chunks as they land
+        hr_wait_flags(base + k * part_bytes, part_bytes, chunk);
+        part.push_back(chunk);
     }
-    part.push_back(workers);
 }

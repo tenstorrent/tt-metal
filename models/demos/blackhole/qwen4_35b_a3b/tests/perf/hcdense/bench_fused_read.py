@@ -36,10 +36,22 @@ ap.add_argument("--sigmoid-mode", type=int, default=2, help="0 exact fp32, 1 fas
 ap.add_argument("--up-delay-us", type=float, default=None)
 ap.add_argument("--bank-noc", default="none", help="0 | 1 | none: worker placement by DRAM bank")
 ap.add_argument("--weights-noc", type=int, default=1)
+ap.add_argument("--part-chunk", type=int, default=8)
+ap.add_argument("--up-depth", type=int, default=1)
+ap.add_argument("--down-depth", type=int, default=1)
+ap.add_argument("--gate-pipe", type=int, default=-1, help="-1 auto (bf16), 0 off, 1 on")
 ap.add_argument("--mem", default="dram", help="residual memory: dram | l1")
 ap.add_argument("--block-mem", default="dram", help="block output memory: dram | l1")
 args = ap.parse_args()
-KW = dict(sigmoid_mode=args.sigmoid_mode, up_delay_us=args.up_delay_us, weights_noc=args.weights_noc)
+KW = dict(
+    sigmoid_mode=args.sigmoid_mode,
+    up_delay_us=args.up_delay_us,
+    weights_noc=args.weights_noc,
+    part_chunk=args.part_chunk,
+    gate_pipe=None if args.gate_pipe < 0 else bool(args.gate_pipe),
+    up_depth=args.up_depth,
+    down_depth=args.down_depth,
+)
 signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(SystemExit(143)))
 dev = open_dev()
 MEM = {"dram": ttnn.DRAM_MEMORY_CONFIG, "l1": ttnn.L1_MEMORY_CONFIG}

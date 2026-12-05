@@ -51,6 +51,7 @@ void kernel_main() {
     constexpr uint32_t k_tiles = get_named_compile_time_arg_val("k_tiles");
     constexpr uint32_t sigmoid_mode =
         get_named_compile_time_arg_val("sigmoid_mode");  // 0 exact fp32, 1 fast approx, 2 exact bf16-precision
+    constexpr bool gate_pipe = get_named_compile_time_arg_val("gate_pipe") != 0;
     constexpr bool fast_sigmoid = sigmoid_mode == 1;
     constexpr bool sigmoid_fp32 = sigmoid_mode == 0;
     constexpr uint32_t pass_tiles = 8;  // dest tiles per matmul pass (32-bit dest, full sync)
@@ -108,37 +109,94 @@ void kernel_main() {
     }
 
     {
-        // partial of the down|inject product: output tile n = sum_b nws_b x W[b][n]; weights are (branch, n)-major
+        // partial of the down|inject product.  Weights per worker: 4 chunks of 8 tiles (branch b, rank tiles n = 0..7),
+        // then the 4 inject tiles (one per branch).  Pass A accumulates the 8 rank tiles over the branches as the
+        // chunks land, pass B is the inject tile.
         {
             DeviceZoneScopedN("wc_waitwd");
-            wd.wait_front(branches * npart);
             nws.wait_front(branches);
         }
         DeviceZoneScopedN("wc_down");
         reconfig_data_format(c_wd, c_nws);
         pack_reconfig_data_format(c_q);
         matmul_block_init(c_nws, c_wd, 0, 1, 1, 1);
-        for (uint32_t n0 = 0; n0 < npart; n0 += pass_tiles) {
-            const uint32_t n1 = (n0 + pass_tiles < npart) ? n0 + pass_tiles : npart;
-            q.reserve_back(n1 - n0);
-            tile_regs_acquire();
-            for (uint32_t n = n0; n < n1; ++n) {
-                for (uint32_t b = 0; b < branches; ++b) {
-                    matmul_block(c_nws, c_wd, b, b * npart + n, n - n0, 0, 1, 1, 1);
-                }
+        q.reserve_back(k_tiles);
+        tile_regs_acquire();
+        for (uint32_t b = 0; b < branches; ++b) {
+            wd.wait_front(k_tiles * (b + 1));
+            for (uint32_t n = 0; n < k_tiles; ++n) {
+                matmul_block(c_nws, c_wd, b, b * k_tiles + n, n, 0, 1, 1, 1);
             }
-            tile_regs_commit();
-            tile_regs_wait();
-            for (uint32_t n = n0; n < n1; ++n) {
-                pack_tile(n - n0, c_q);
-            }
-            tile_regs_release();
-            q.push_back(n1 - n0);
         }
+        tile_regs_commit();
+        tile_regs_wait();
+        for (uint32_t n = 0; n < k_tiles; ++n) {
+            pack_tile(n, c_q);
+        }
+        tile_regs_release();
+        q.push_back(k_tiles);
+        wd.wait_front(branches * npart);
+        q.reserve_back(1);
+        tile_regs_acquire();
+        for (uint32_t b = 0; b < branches; ++b) {
+            matmul_block(c_nws, c_wd, b, branches * k_tiles + b, 0, 0, 1, 1, 1);
+        }
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_tile(0, c_q);
+        tile_regs_release();
+        q.push_back(1);
         wd.pop_front(branches * npart);
     }
 
-    {
+    if constexpr (gate_pipe) {
+        // the gate branch by branch as the up-weight chunks land: up_b = lr x Wup[b] (dest tile b, fp32 accumulate over
+        // the rank tiles), sigmoid, x nws_b, and the running branch sum; the same operations as the unpipelined gate
+        {
+            DeviceZoneScopedN("wc_waitlr");
+            lr.wait_front(k_tiles);
+            nws.wait_front(branches);
+        }
+        DeviceZoneScopedN("wc_gate");
+        tile_regs_acquire();
+        for (uint32_t b = 0; b < branches; ++b) {
+            {
+                DeviceZoneScopedN("gp_wait");
+                wu.wait_front(k_tiles * (b + 1));
+            }
+            DeviceZoneScopedN("gp");
+            reconfig_data_format(c_wu, c_lr);
+            matmul_block_init(c_lr, c_wu, 0, 1, 1, 1);
+            for (uint32_t kt = 0; kt < k_tiles; ++kt) {
+                matmul_block(c_lr, c_wu, kt, b * k_tiles + kt, b, 0, 1, 1, 1);
+            }
+            sigmoid_tile_init<fast_sigmoid>();
+            sigmoid_tile<VectorMode::RC, fast_sigmoid, sigmoid_fp32>(b);
+            reconfig_data_format_srca(c_wu, c_nws);
+            copy_init(c_nws);
+            copy_tile(c_nws, b, branches + b);
+            mul_binary_tile_init();
+            mul_binary_tile<true>(b, branches + b, b);
+            if (b == 1) {
+                add_binary_tile_init();
+                add_binary_tile<ckernel::DstRoundingMode::Default, true>(0, 1, 0);
+            } else if (b == 3) {
+                add_binary_tile_init();
+                add_binary_tile<ckernel::DstRoundingMode::Default, true>(2, 3, 2);
+                add_binary_tile<ckernel::DstRoundingMode::Default, true>(0, 2, 0);
+            }
+        }
+        wu.pop_front(branches * k_tiles);
+        lr.pop_front(k_tiles);
+        tile_regs_commit();
+        out.reserve_back(1);
+        tile_regs_wait();
+        pack_reconfig_data_format(c_out);
+        pack_tile(0, c_out);
+        tile_regs_release();
+        out.push_back(1);
+        nws.pop_front(branches);
+    } else {
         {
             DeviceZoneScopedN("wc_waitlr");
             lr.wait_front(k_tiles);

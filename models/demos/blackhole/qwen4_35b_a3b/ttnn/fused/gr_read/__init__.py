@@ -11,19 +11,23 @@ No CCL: everything is on one chip, one ``generic_op`` program (JIT kernels, no C
 
 * 64 **workers** (7 x 10 block minus 6 spare cores; worker c owns hidden column c of all 4 branches).  ``worker_dm`` (NoC 0):
   residual + gamma reads, norm (x * r * gamma) in ``worker_compute``, the 9 partial tiles of the down|inject product from its
-  4 K tiles are sent to the reducers, later the lr tiles are received, the up product, sigmoid, gate * nws and the branch sum
-  give block tile c.  ``worker_weights`` (NoC 1) streams the worker's 68 weight tiles (36 down, then 32 up, one contiguous DRAM
-  read each from the DRAM-sharded layout of ``prepare_worker_weights``); the up read is started after ``up_delay_us`` so that
-  it does not slow the down read that gates the critical path.
+  4 K tiles (8 rank tiles first, the inject tile after) are sent to the reducers, later the 8 lr tiles are received, then the
+  up product, sigmoid, gate * nws and the branch sum give block tile c.  ``worker_weights`` (NoC 1) streams the worker's 68
+  weight tiles (``prepare_worker_weights``: 4 rank chunks of 8 tiles (one per branch), the 4 inject tiles, the 32 up tiles; DRAM
+  sharded so a worker's tiles are contiguous in its bank): every chunk is its own read, pushed when it lands, so the compute
+  kernel accumulates the down product branch by branch and (bf16) runs the gate branch by branch (``gate_pipe``) while the
+  later chunks are in flight.  The up stream starts ``up_delay_us`` after the down stream so the up reads of early workers do
+  not slow the down reads of the late ones.
 * 32 **stats cores** (branch b, part h of 8): sum of squares of 8 residual tiles; the 4 stats reducers (one per branch) add the
   8 partials, rsqrt, and multicast the fp32 r tile to the worker rectangle.
-* 9 **reducers** (one per down output tile): sum the 64 workers' partial tiles, silu (-> lr tile) or, for the inject tile,
-  2 * sigmoid -> the coefficient vector.  The 8 lr tiles are unicast to a gather core which multicasts them as ONE transaction.
+* 9 **reducers** (one per down output tile): sum the 64 workers' partial tiles (in chunks of ``part_chunk`` slots as they
+  land), silu (-> lr tile) or, for the inject tile, 2 * sigmoid -> the coefficient vector.  The 8 lr tiles are unicast to a
+  gather core which multicasts them as ONE transaction.
 
-Synchronisation of the multicasts (r, lr) is **flag in payload**: every landing page is the tile plus a 16 B tail; the sender
-writes 1 into the tail word and the receivers poll it (they zero their tails at kernel start; a sender starts later).  It relies
-on in-order delivery of one packet stream, no semaphore and no ack.  Two semaphores are used (partials landed, stats landed).
-The worker rectangle must be one NoC rectangle (checked in ``Layout``).  Multi-flow design history and measurements:
+Synchronisation is **flag in payload**: every landing page (r, lr, partial) is the tile plus a 16 B tail; the sender writes 1
+into the tail word and the receivers poll it (they zero their tails at kernel start; the senders start later).  It relies on
+in-order delivery of one packet stream, no semaphore and no ack.  One semaphore is used (stats tiles landed).
+The worker rectangle must be one NoC rectangle (checked in ``Layout``).  Design history and measurements:
 ``qwen4_program/b2/b2-hcdense/RESULT.md``.
 """
 
@@ -64,12 +68,13 @@ KERNEL = {
     )
 }
 NOC_PROBE = fp.kernel_source(NAME, "noc_probe.cpp")
-SEM_PART, SEM_SP = 0, 1  # counting semaphores (partial tiles landed, stats tiles landed)
+SEM_SP = 0  # counting semaphore: stats tiles landed
 AICLK_MHZ = 1350  # wall-clock cycles per us (the profiler's CHIP_FREQ)
 DRAM_GBPS = 455.0  # DRAM-sharded read rate used to size the up-block delay
 FLAG_TAIL = 16  # bytes after a multicast tile page: the arrival flag (kernels/hr_common.h)
 R_PAGE = TILE_FP32 + FLAG_TAIL
 LR_PAGE = TILE_BF16 + FLAG_TAIL
+PART_PAGE = TILE_BF16 + FLAG_TAIL
 # CB indices (one namespace for all core roles; a landing CB is declared on its receivers and its senders)
 CB = dict(
     x=0, gs=1, g=2, r=3, u=4, nws=5, wd=6, wu=7, q=8, part=9, lr=10, zero=11, out=16,
@@ -80,17 +85,19 @@ _NOC_MAPS: dict[int, dict[tuple[int, int], tuple[int, int]]] = {}
 
 
 def prepare_worker_weights(host_w: dict[str, torch.Tensor]) -> torch.Tensor:
-    """``hc_stock.prepare_host_weights`` layouts -> ``[64 * 68 * 32, 32]`` fp32: worker c's 68 tiles contiguous, the 36 down
-    tiles (K tile 64 b + c, output tile n) branch-major, then the 32 up tiles (rank tile k, up column tile 64 b + c) branch-major,
-    k minor."""
+    """``hc_stock.prepare_host_weights`` layouts -> ``[64 * 68 * 32, 32]`` fp32: worker c's 68 tiles contiguous: the 32 rank
+    tiles of the down product (K tile 64 b + c, output tile n < 8) branch-major, the 4 inject tiles (n = 8, one per branch), then
+    the 32 up tiles (rank tile k, up column tile 64 b + c) branch-major, k minor."""
 
     down = host_w["down_inject"].reshape(BRANCHES * HIDDEN, NPART * fp.TILE)
     up = host_w["up"].reshape(-1, BRANCHES * HIDDEN)[: RANK_TILES * fp.TILE]
     d = down.reshape(BRANCHES, HIDDEN_TILES, fp.TILE, NPART, fp.TILE).permute(1, 0, 3, 2, 4)  # c, b, n, 32, 32
     u = up.reshape(RANK_TILES, fp.TILE, BRANCHES, HIDDEN_TILES, fp.TILE).permute(3, 2, 0, 1, 4)  # c, b, k, 32, 32
-    tiles = torch.cat(
-        [d.reshape(WORKERS, DOWN_TILES, fp.TILE, fp.TILE), u.reshape(WORKERS, UP_TILES, fp.TILE, fp.TILE)], 1
-    )
+    rank = d[:, :, :RANK_TILES].reshape(
+        WORKERS, BRANCHES * RANK_TILES, fp.TILE, fp.TILE
+    )  # branch-major, rank tile minor
+    inject = d[:, :, INJECT_TILE].reshape(WORKERS, BRANCHES, fp.TILE, fp.TILE)
+    tiles = torch.cat([rank, inject, u.reshape(WORKERS, UP_TILES, fp.TILE, fp.TILE)], 1)
     return tiles.reshape(WORKERS * WORKER_TILES * fp.TILE, fp.TILE).contiguous()
 
 
@@ -232,6 +239,10 @@ def gr_read(
     sigmoid_mode: int = 2,
     up_delay_us: float | None = None,
     weights_noc: int = 1,
+    part_chunk: int = 8,
+    gate_pipe: bool | None = None,
+    up_depth: int = 1,
+    down_depth: int = 1,
 ):
     """One HC read.  Returns ``(block [1, 1, rows, 2048] bf16 TILE, coef [1, 1, 1, 128] bf16 ROW_MAJOR)``."""
 
@@ -244,6 +255,8 @@ def gr_read(
     coef = fp.allocate((1, 1, 1, BRANCHES * fp.TILE), BF16, ttnn.ROW_MAJOR_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG)
     weights, gamma, wfmt, wtile = state["weights"], state["gamma"], state["wfmt"], state["wtile"]
     noc = layout.noc
+    if gate_pipe is None:  # bf16: the up stream is on the critical path, so the gate follows the weight chunks
+        gate_pipe = state["wdtype"] == "bf16"
     wd_fidelity = ttnn.MathFidelity.HiFi4 if state["wdtype"] == "bf16" else ttnn.MathFidelity.HiFi2
     if up_delay_us is None:  # the down blocks of all workers at the DRAM-sharded rate, plus a margin
         up_delay_us = WORKERS * DOWN_TILES * wtile / DRAM_GBPS / 1e3 + 1.0
@@ -265,8 +278,8 @@ def gr_read(
         cb("nws", BF16, TILE_BF16, BRANCHES, W),
         cb("wd", wfmt, wtile, DOWN_TILES, W),
         cb("wu", wfmt, wtile, UP_TILES, W),
-        cb("q", BF16, TILE_BF16, NPART, W),
-        cb("part", BF16, TILE_BF16, WORKERS, w_and_d),
+        cb("q", BF16, PART_PAGE, NPART, W),
+        cb("part", BF16, PART_PAGE, WORKERS, w_and_d),
         cb("lr", BF16, LR_PAGE, RANK_TILES, lr_set),
         cb("zero", BF16, TILE_BF16, 1, w_and_d),
         cb("out", BF16, TILE_BF16, 1, W),
@@ -287,7 +300,7 @@ def gr_read(
         cb("dvec", BF16, 2 * BRANCHES * fp.TILE, 1, D),
     ]
     all_cores = ttnn.CoreRangeSet(list(W.ranges()) + list(S.ranges()) + list(D.ranges()))
-    sems = [fp.semaphore_descriptor(i, all_cores) for i in (SEM_PART, SEM_SP)]
+    sems = [fp.semaphore_descriptor(i, all_cores) for i in (SEM_SP,)]
 
     # ---- stats cores
     stats_named = dict(
@@ -321,9 +334,9 @@ def gr_read(
     worker_named = dict(
         cb_x=CB["x"], cb_gs=CB["gs"], cb_g=CB["g"], cb_r=CB["r"], cb_u=CB["u"], cb_nws=CB["nws"], cb_wd=CB["wd"],
         cb_wu=CB["wu"], cb_q=CB["q"], cb_part=CB["part"], cb_lr=CB["lr"], cb_zero=CB["zero"], cb_out=CB["out"],
-        sem_part=SEM_PART, hidden_tiles=HIDDEN_TILES, branches=BRANCHES,
+        hidden_tiles=HIDDEN_TILES, branches=BRANCHES,
         down_tiles=DOWN_TILES, up_tiles=UP_TILES, lr_tiles=RANK_TILES, npart=NPART, k_tiles=RANK_TILES,
-        sigmoid_mode=sigmoid_mode, r_page=R_PAGE, lr_page=LR_PAGE, up_delay_cycles=int(up_delay_us * AICLK_MHZ),
+        sigmoid_mode=sigmoid_mode, r_page=R_PAGE, lr_page=LR_PAGE, part_page=PART_PAGE, gate_pipe=int(gate_pipe), up_chunks=BRANCHES if gate_pipe else 1, up_depth=up_depth, down_depth=down_depth, up_delay_cycles=int(up_delay_us * AICLK_MHZ),
     )  # fmt: skip
     red_xy = [v for c in layout.reducers for v in noc[c]]
     dm_kernel, weights_kernel = (
@@ -363,7 +376,7 @@ def gr_read(
     # ---- reducers (items 0..7: lr multicast; item 8: the injection / coefficient vector): one kernel set, runtime item / inject
     red_named = dict(
         cb_part=CB["part"], cb_zero=CB["zero"], cb_lr=CB["dlr"], cb_inj=CB["dinj"], cb_vec=CB["dvec"],
-        cb_lr_land=CB["lr"], cb_lrg=CB["lrg"], lr_tiles=RANK_TILES, sem_part=SEM_PART, lr_page=LR_PAGE, workers=WORKERS, devices=WORKERS,
+        cb_lr_land=CB["lr"], cb_lrg=CB["lrg"], lr_tiles=RANK_TILES, part_page=PART_PAGE, part_chunk=part_chunk, lr_page=LR_PAGE, workers=WORKERS, devices=WORKERS,
     )  # fmt: skip
     cores = [ttnn.CoreCoord(*c) for c in layout.reducers]
     kernels = [stats_dm, stats_compute, worker_dm, worker_compute, worker_weights]
