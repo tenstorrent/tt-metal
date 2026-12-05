@@ -689,6 +689,10 @@ def test_io_weight_l1_fp32(device, kind, M):
           "fp32_ws": smc(TM.WIDTH_SHARDED, BT.DRAM, crs(0, 0, 7, 0), (K, N // 8))}.get(kind, ttnn.DRAM_MEMORY_CONFIG)
     t = ttnn.from_torch(w_t, dtype=dt, layout=ttnn.TILE_LAYOUT, device=device, memory_config=mc)
     a, a_q = act(device, (1, 1, M, K))
+    if kind == "l1_hs":  # tt-metal refuses an L1 height-sharded weight in every config: refused here too
+        with pytest.raises(ValueError, match="HEIGHT_SHARDED"):
+            amm.linear(a, t)
+        return
     y = amm.linear(a, t, math_fidelity="HiFi4" if dt == ttnn.float32 else "HiFi2")
     w = amm._raw_weight(t, "HiFi4" if dt == ttnn.float32 else "HiFi2")
     assert not w.last_info["io"], w.last_info["io"]

@@ -254,6 +254,9 @@ def _wrap_checks(t, transposed=False):
         if transposed and mc.memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED:
             raise ValueError("transpose_b=True reads an interleaved [N, K] weight in place; convert this sharded one "
                              "once with ttnn.experimental.automatmul.prepare_weight(device, w, transpose_b=True)")
+        if mc.buffer_type == ttnn.BufferType.L1 and mc.memory_layout == ttnn.TensorMemoryLayout.HEIGHT_SHARDED:
+            raise ValueError("an L1 HEIGHT_SHARDED weight is not supported (tt-metal refuses it too); use L1 "
+                             "interleaved, WIDTH or BLOCK_SHARDED, or ttnn.experimental.automatmul.prepare_weight(device, w)")
         return "l1_tiles" if mc.buffer_type == ttnn.BufferType.L1 else "interleaved_tiles"
     if mc.buffer_type != ttnn.BufferType.DRAM or mc.memory_layout not in (
             ttnn.TensorMemoryLayout.INTERLEAVED, ttnn.TensorMemoryLayout.WIDTH_SHARDED) + (

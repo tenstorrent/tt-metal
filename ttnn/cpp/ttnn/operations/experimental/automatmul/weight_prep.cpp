@@ -262,6 +262,13 @@ LayoutPtr wrap_weight(const Tensor& t, prim::Fidelity fid, bool transposed) {
             refuse("transpose_b reads an interleaved [N, K] weight in place; convert this sharded one with "
                    "ttnn.experimental.automatmul.prepare_weight(device, w, transpose_b=True)");
         }
+        if (in_l1 && mc.memory_layout() == TensorMemoryLayout::HEIGHT_SHARDED) {
+            // tt-metal refuses an L1 height-sharded weight in every program config on Blackhole (NAT-4 sweep,
+            // matmul_device_operation.cpp:2556 "input B in L1 must be WIDTH_SHARDED"), and the tile-by-tile read of
+            // one returned wrong data here (BH Galaxy, PCC 0.02): refused
+            refuse("an L1 HEIGHT_SHARDED weight is not supported (tt-metal refuses it too); use L1 interleaved, WIDTH or "
+                   "BLOCK_SHARDED, or ttnn.experimental.automatmul.prepare_weight(device, w)");
+        }
         w->Nt = Np / 32;
         w->il = true;
         w->trb = transposed;
