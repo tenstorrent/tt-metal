@@ -59,6 +59,27 @@ _BLOCKS: dict = {}  # (id(mesh), chunk, forward_chunks, options) -> (mesh, MoEBl
 _BLOCK_USERS: dict = {}
 _TOKENS = itertools.count()
 _FACE_MAPS: dict = {}  # ((H, I, E, the plan's packing fields), experts a batch) -> gather_batches of flat_face_map
+# Opt-in (share_prepared_weights): one process's prepared weights of cache-backed layers, shared by every model later
+# built on the same mesh from the same TTNN cache - a test session that builds the same model several times (one model
+# per test) then reads and lays out each layer's weights once. Off by default: production builds one model a process.
+_SHARE_WEIGHTS = False
+_SHARED_WEIGHTS: dict = {}  # (id(mesh), cache, layer, adapter, dims, options, head key, routed key) -> (mesh, weights)
+
+
+def share_prepared_weights(enabled: bool = True) -> None:
+    """Keep each cache-backed layer's prepared MoEBlockWeights for later models on the same mesh (see _SHARED_WEIGHTS).
+    The caller must drop them (release_shared_weights) before the mesh closes. Turning it off drops them all."""
+    global _SHARE_WEIGHTS
+    _SHARE_WEIGHTS = bool(enabled)
+    if not _SHARE_WEIGHTS:
+        _SHARED_WEIGHTS.clear()
+
+
+def release_shared_weights(mesh_device=None) -> None:
+    """Drop the shared prepared weights (of mesh_device; None: of every mesh); their device buffers go with the last
+    model still holding them."""
+    for key in [k for k in list(_SHARED_WEIGHTS) if mesh_device is None or k[0] == id(mesh_device)]:
+        del _SHARED_WEIGHTS[key]
 
 
 def release_blocks(mesh_device=None):
@@ -483,6 +504,22 @@ class TtMoEBlockFfn:
             )
         return w
 
+    def _shared_key(self, head_key, routed_key):
+        """This layer's key in _SHARED_WEIGHTS, or None when sharing is off or the weights are not the cache's (host
+        state dict weights carry no identity a later model could match)."""
+        if not _SHARE_WEIGHTS or self.cache is None or self.host_sd is not None:
+            return None
+        return (
+            id(self.mesh),
+            str(self.cache),
+            self.layer_idx,
+            type(self.adapter).__qualname__,
+            repr(self.dims),
+            self.options,
+            head_key,
+            routed_key,
+        )
+
     def _weights(self, block):
         """This layer's MoEBlockWeights for the block: each part laid out for the block's plans (_packing) - made for
         the first block that needs that layout, reused by every block with the same one."""
@@ -493,6 +530,16 @@ class TtMoEBlockFfn:
         hit = self._prepared.get((head_key, routed_key))
         if hit is not None:
             self._by_block[id(block)] = (block, hit)
+            return hit
+        shared_key = self._shared_key(head_key, routed_key)
+        shared = _SHARED_WEIGHTS.get(shared_key) if shared_key is not None else None
+        if shared is not None and shared[0] is self.mesh:
+            hit = shared[1]
+            self._heads[head_key], self._w_up = hit.head, hit.w_up
+            self._routed_w[routed_key] = (hit.expert_ids, hit.gate_up, hit.down)
+            self._prepared[(head_key, routed_key)] = hit
+            self._by_block[id(block)] = (block, hit)
+            logger.info(f"MoE block layer {self.layer_idx}: weights for head {head_key} shared by an earlier model")
             return hit
         res = block.resources
         t0 = time.time()
@@ -548,6 +595,8 @@ class TtMoEBlockFfn:
         weights = MoEBlockWeights(head=head, expert_ids=gidx, gate_up=w_gu, down=w_d, w_up=w_up)
         self._prepared[(head_key, routed_key)] = weights
         self._by_block[id(block)] = (block, weights)
+        if shared_key is not None:
+            _SHARED_WEIGHTS[shared_key] = (self.mesh, weights)
         logger.info(
             f"MoE block layer {self.layer_idx}: weights for head {head_key}, {len(self._heads)} head / "
             f"{len(self._routed_w)} routed layouts held; routed {t1 - t0:.0f} s (the checkpoint read alongside), then "

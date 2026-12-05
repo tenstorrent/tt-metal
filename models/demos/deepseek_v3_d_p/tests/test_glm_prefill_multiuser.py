@@ -49,6 +49,7 @@ host RAM.
 
 import copy
 import gc
+import json
 
 import pytest
 import torch
@@ -60,6 +61,7 @@ from models.demos.common.prefill.chunk_layout import pack_forward_tokens, rotate
 from models.demos.common.prefill.prefill_chunk import INVALID_SLOT, PrefillChunk, validate_chunks
 from models.demos.common.prefill.runners.runner_utils import stage_sp_axis
 from models.demos.deepseek_v3_d_p.reference.glm_5_3_config import GLM53Config
+from models.demos.deepseek_v3_d_p.tests._reuse import cached_host
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import (
     fabric2d_device_params,
     moe_fabric_payload,
@@ -248,6 +250,29 @@ MTP_MESH_PARAMS = MESH_PARAMS
 TRACED_MTP_MESH_PARAMS = _traced_mesh_params(MTP_L1_SMALL_EXTRA)
 
 
+def _tree_copy(value):
+    """The dicts and lists of a state dict copied, its tensors shared: a build pops keys from its layer dicts."""
+    if isinstance(value, dict):
+        return {k: _tree_copy(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_tree_copy(v) for v in value]
+    return value
+
+
+def _random_state_dict(config, num_layers):
+    """glm_random_transformer_state_dict(config, ..., num_layers, share_experts=True): made once a session with
+    DS_PREFILL_REUSE_MODEL=1 (cached_host; seeded, so every test gets the same weights) instead of at every build,
+    where its ~19 GB of random experts are made on the host again, and handed out as a fresh tree (_tree_copy)."""
+    to_dict = getattr(config, "to_dict", None)
+    fields = to_dict() if callable(to_dict) else dict(vars(config))
+    fields.pop("max_seq_len", None)  # (set per build; the weights do not depend on it)
+    key = ("glm53_random_state_dict", num_layers, json.dumps(fields, sort_keys=True, default=str))
+    state_dict = cached_host(
+        key, lambda: glm_random_transformer_state_dict(config, _TestGLM53Config, num_layers, share_experts=True)
+    )
+    return _tree_copy(state_dict)
+
+
 def _build(mesh_device, config, device_params, num_links, chunk, num_slots, forward_chunks=1, indexer_types=None):
     """Random-weight chunked transformer plus KVPE and indexer-K caches with ``num_slots`` user slots."""
     sp_axis = _sp_axis(mesh_device)
@@ -258,7 +283,7 @@ def _build(mesh_device, config, device_params, num_links, chunk, num_slots, forw
     config = _test_config(config, indexer_types)
     config.max_seq_len = seq_cache
 
-    state_dict = glm_random_transformer_state_dict(config, _TestGLM53Config, NUM_LAYERS, share_experts=True)
+    state_dict = _random_state_dict(config, NUM_LAYERS)
     transformer = TtPrefillTransformer(
         mesh_device=mesh_device,
         config=config,
@@ -950,7 +975,7 @@ def _mtp_test_weights(config, levels):
     g = torch.Generator().manual_seed(77)
 
     # One more layer than the trunk: its weights are the MTP decoder layer's (an MoE layer, sharing the experts).
-    state_dict = glm_random_transformer_state_dict(config, _TestGLM53Config, NUM_LAYERS + 1, share_experts=True)
+    state_dict = _random_state_dict(config, NUM_LAYERS + 1)
     mtp_layer = state_dict["layers"].pop()
     state_dict["norm_weight"] = (torch.randn(hidden, generator=g) * 0.1 + 1.0).to(torch.bfloat16)
     state_dict["lm_head_weight"] = (torch.randn(config.vocab_size, hidden, generator=g) * hidden**-0.5).to(
@@ -1293,7 +1318,7 @@ def test_glm_packed_traced_matches_eager(variant, config_only, mesh_device, devi
         tp_shard_kv=True,
     )
     mesh_device.enable_program_cache()
-    state_dict = glm_random_transformer_state_dict(config, _TestGLM53Config, NUM_LAYERS, share_experts=True)
+    state_dict = _random_state_dict(config, NUM_LAYERS)
     runtime = TtPrefillRuntime(mesh_device, config, state_dict, rt_config)
     del state_dict
     cache_slots = rt_config.cache_num_users  # the users plus the traced forward's scratch slot
@@ -1690,7 +1715,7 @@ def test_glm_packed_pipeline_matches_one_rank(variant, config_only, mesh_device,
             is_last_rank=first_layer_idx + num_layers == NUM_LAYERS,
         )
 
-    state_dict = glm_random_transformer_state_dict(config, _TestGLM53Config, NUM_LAYERS, share_experts=True)
+    state_dict = _random_state_dict(config, NUM_LAYERS)
 
     def layers(a, b):  # shallow copies: a build may pop keys from its layer dicts
         return {"embed_weight": state_dict["embed_weight"], "layers": [dict(l) for l in state_dict["layers"][a:b]]}

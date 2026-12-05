@@ -628,8 +628,10 @@
     # K3.1 section's TorusXY exports, see the entry comment) -- unlike the accuracy suite
     # above, where it is load-bearing because one section must NOT see another's KIMI_K3_HF_MODEL.
     # Repeating the exports per section rather than hoisting them is what keeps each body verbatim.
+    # [1-2/5] is the exception: the depth ladder and the chunked test run in one process (see its comment), so the
+    # 24 layers' MoE weights load once for both.
 
-    k3_transformer_depth() (
+    k3_depth_and_chunked() (
       export LOGURU_LEVEL=INFO
       export TT_METAL_HOME=${TT_METAL_HOME:-$PWD}
       export PYTHONPATH=${TT_METAL_HOME}${PYTHONPATH:+:$PYTHONPATH}
@@ -637,24 +639,15 @@
       export KIMI_K3_CKPT=/mnt/weka/model-weights/llm/moonshotai/Kimi-K3-dequantized
       export TT_KIMI_K3_PREFILL_TTNN_CACHE=/mnt/weka/model-cache/scratch/moonshotai/Kimi-K3-Cache/Kimi-K3-Cache-prefill
       export TT_MESH_GRAPH_DESC_PATH=$TT_METAL_HOME/tt_metal/fabric/mesh_graph_descriptors/single_bh_galaxy_torus_xy_graph_descriptor.textproto
-      timeout -k 2m 70m mpirun --bind-to none --pernode --tag-output bash -lc '
+      # Both tests in one process on one open mesh, the chunked test's model reusing the MoE weights the depth
+      # ladder's model laid out (DS_PREFILL_SHARE_MOE_WEIGHTS): each MoE layer is read once, not twice (~18 s a
+      # layer). A failed test closes the mesh, so the next one opens a fresh device (tests/_reuse.py).
+      # Previously two sections, 11 + 13 min, each loading the 24 layers.
+      export DS_PREFILL_REUSE_MODEL=1
+      export DS_PREFILL_SHARE_MOE_WEIGHTS=1
+      timeout -k 2m 120m mpirun --bind-to none --pernode --tag-output bash -lc '
         export OMP_NUM_THREADS=$(nproc)
-        python3 -m pytest models/demos/deepseek_v3_d_p/tests/kimi_k3/test_transformer_depth.py::test_depth_ladder_matches_golden -k "L24" -vvv --tb=short
-      '
-    )
-
-    k3_chunked_prefill() (
-      export LOGURU_LEVEL=INFO
-      export TT_METAL_HOME=${TT_METAL_HOME:-$PWD}
-      export PYTHONPATH=${TT_METAL_HOME}${PYTHONPATH:+:$PYTHONPATH}
-      export KIMI_K3_HF_MODEL=/mnt/weka/model-weights/llm/moonshotai/Kimi-K3-mxfp4-2496450e
-      export KIMI_K3_CKPT=/mnt/weka/model-weights/llm/moonshotai/Kimi-K3-dequantized
-      export TT_KIMI_K3_PREFILL_TTNN_CACHE=/mnt/weka/model-cache/scratch/moonshotai/Kimi-K3-Cache/Kimi-K3-Cache-prefill
-      export TT_MESH_GRAPH_DESC_PATH=$TT_METAL_HOME/tt_metal/fabric/mesh_graph_descriptors/single_bh_galaxy_torus_xy_graph_descriptor.textproto
-      # Measured 10m01s in CI (main, 2026-11-18); 75 min leaves headroom for a cold weight load and JIT cache.
-      timeout -k 2m 75m mpirun --bind-to none --pernode --tag-output bash -lc '
-        export OMP_NUM_THREADS=$(nproc)
-        python3 -m pytest models/demos/deepseek_v3_d_p/tests/kimi_k3/test_chunked_prefill.py -k "L24" -vvv --tb=short
+        python3 -m pytest models/demos/deepseek_v3_d_p/tests/kimi_k3/test_transformer_depth.py::test_depth_ladder_matches_golden models/demos/deepseek_v3_d_p/tests/kimi_k3/test_chunked_prefill.py::test_chunked_prefill_carries_kda_state -k "L24" -vvv --tb=short
       '
     )
 
@@ -699,6 +692,9 @@
       # each user alone, packed forwards (two chunks per forward, one MoE block call) vs one chunk per forward, and
       # traced vs eager packed forwards. Measured 10m39s as CI runs it (TtMoe on the 2D mesh); on the MoE block
       # it opens the torus-XY mesh, as the other K3 sections. The 4x4-stage cases skip on the full Galaxy.
+      # One open mesh while device_params stay the same, and the MoE weights laid out once for the tests' models.
+      export DS_PREFILL_REUSE_MODEL=1
+      export DS_PREFILL_SHARE_MOE_WEIGHTS=1
       timeout -k 2m 15m mpirun --bind-to none --pernode --tag-output bash -lc '
         set -eo pipefail
         export OMP_NUM_THREADS=$(nproc)
@@ -707,10 +703,8 @@
       '
     )
 
-    echo "===== [1/5] (Kimi-K3-2.8T) prefill transformer accuracy L24 vs golden trace ====="
-    k3_transformer_depth || exit $?
-    echo "===== [2/5] (Kimi-K3-2.8T) chunked prefill accuracy L24 55k@5k vs golden trace ====="
-    k3_chunked_prefill || exit $?
+    echo "===== [1-2/5] (Kimi-K3-2.8T) prefill transformer accuracy L24 + chunked prefill accuracy L24 55k@5k vs golden trace ====="
+    k3_depth_and_chunked || exit $?
     echo "===== [3/5] (Kimi-K3-2.8T) traced chunked prefill accuracy L24 55k@5k vs golden trace ====="
     k3_transformer_traced || exit $?
     echo "===== [4/5] (Kimi-K3.1) prefill accuracy L24 10k@5k and chunked L24 128k@5k vs vLLM traces ====="
@@ -978,6 +972,9 @@
       # call) vs one chunk per forward, traced vs eager packed forwards, and two pipeline ranks vs one (eager
       # and traced), the sparse KV dispatch's per-step pre-sends vs sending in line, and packed pad rows kept out of the
       # MoE. ~26 min on galaxy 8x4 before the pad-row test.
+      # One open mesh while device_params stay the same, and the seeded random weights (~19 GB) made once, not at
+      # every model build (tests/_reuse.py cached_host).
+      export DS_PREFILL_REUSE_MODEL=1
       timeout -k 2m 40m mpirun --bind-to none --pernode --tag-output bash -lc '
         export OMP_NUM_THREADS=$(nproc)
         python3 -m pytest models/demos/deepseek_v3_d_p/tests/test_glm_prefill_multiuser.py -k "torus-xy-8x4 and not mtp" -vvv --tb=short

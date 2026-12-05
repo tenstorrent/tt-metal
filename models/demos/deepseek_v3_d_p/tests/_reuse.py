@@ -11,6 +11,9 @@ and the chunked-transformer run functions fetch an already built model through
 other device module. Everything is released at session end, when ``device_params`` change, or after
 any failed test, so a test that leaves the device in an unknown state is followed by a fresh open and
 a fresh build. Host weights from ``cached_host`` hold no device state and stay for the whole session.
+With ``DS_PREFILL_SHARE_MOE_WEIGHTS=1`` too, prepared MoE block weights of cache-backed layers are shared
+between models on the open device (moe_block_ffn.share_prepared_weights), so a model that each test
+builds again reads and lays out its MoE layers once.
 """
 
 import json
@@ -19,6 +22,9 @@ import os
 from loguru import logger
 
 REUSE_ENV = "DS_PREFILL_REUSE_MODEL"
+# With reuse on, also share prepared MoE block weights between models built on the open device (opt-in on its own,
+# so the suites that already reuse models are unchanged).
+SHARE_MOE_WEIGHTS_ENV = "DS_PREFILL_SHARE_MOE_WEIGHTS"
 
 
 def reuse_enabled() -> bool:
@@ -62,6 +68,10 @@ class _Registry:
             logger.info("reusing open mesh device")
             return self.device
         self.close_all()
+        from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block_ffn import share_prepared_weights
+
+        # Every model built on this device from the same TTNN cache lays out each MoE layer's weights once.
+        share_prepared_weights(os.environ.get(SHARE_MOE_WEIGHTS_ENV) == "1")
         gen = root_mesh_device.__wrapped__(request, silicon_arch_name, device_params)
         self.device = next(gen)
         self.device_gen = gen
@@ -130,9 +140,11 @@ class _Registry:
             self.models.clear()
             self.modules.clear()
             return
+        from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block_ffn import release_shared_weights
         from models.demos.deepseek_v3_d_p.tt.tt_ccl import clear_tt_ccl_cache
 
         self.release_models()
+        release_shared_weights(self.device)
         clear_tt_ccl_cache()
         gen, self.device, self.device_gen, self.device_key = self.device_gen, None, None, None
         next(gen, None)
