@@ -125,7 +125,9 @@ class PfGrHead:
         self.cores = [ttnn.CoreCoord(x, y) for y in range(int(g.y)) for x in range(int(g.x))]
         self.crs = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(int(g.x) - 1, int(g.y) - 1))])
 
-    def run(self, r, w):
+    def run(self, r, w, inj=None):
+        """inj: (y fp32 [Sl, 2048], c fp32 [Sl, 32]): r_b <- y * c[:, b] + r_b first, in place (-DPFGH_INJ; the
+        PfInject math in the same fp32 op order), and the norms run on the updated r_b"""
         Sl = r[0].shape[-2]
         D = ttnn.DRAM_MEMORY_CONFIG
         n16 = ttnn.empty([1, 1, Sl, 4 * H], ttnn.bfloat16, ttnn.TILE_LAYOUT, self.mesh, D)
@@ -135,9 +137,10 @@ class PfGrHead:
         rt = ttnn.RuntimeArgs()
         base = ([t.buffer_address() for t in r] + [t.buffer_address() for t in w] + [n16.buffer_address()]
                 + [t.buffer_address() for t in ns])  # fmt: skip
+        tail = [inj[0].buffer_address(), inj[1].buffer_address()] if inj is not None else []
         for i, c in enumerate(self.cores):
             u0, u1 = i * nu // nc, (i + 1) * nu // nc
-            rt[c.x][c.y] = base + [u0, u1 - u0]
+            rt[c.x][c.y] = base + [u0, u1 - u0] + tail
 
         def cb(idx, fmt, page, n):
             return ttnn.CBDescriptor(total_size=n * page, core_ranges=self.crs, format_descriptors=[
@@ -152,19 +155,28 @@ class PfGrHead:
                                           fp32_dest_acc_en=True, dst_full_sync_en=True)  # fmt: skip
         modes = [ttnn.UnpackToDestMode.Default] * 64
         modes[0] = modes[1] = modes[2] = ttnn.UnpackToDestMode.UnpackToDestFp32
+        if inj is not None:  # r stream, y, gate tile
+            modes[6] = modes[7] = modes[8] = ttnn.UnpackToDestMode.UnpackToDestFp32
         cc.unpack_to_dest_mode = ttnn._ttnn.program_descriptor.VectorUnpackToDestMode(modes)
         f32 = ttnn.float32
+        cbs = [cb(0, f32, 4096, 128), cb(1, f32, 4096, 8), cb(2, f32, 4096, 1), cb(3, f32, 4096, 8),
+               cb(4, ttnn.bfloat16, 2048, 8), cb(5, ttnn.uint32, 4 * 64 * 128, 1)]  # fmt: skip
+        ex = []
+        if inj is not None:
+            assert inj[0].dtype == f32 and inj[1].dtype == f32 and inj[1].shape[-1] == 32, (inj[0].dtype, inj[1].shape)
+            cbs += [cb(6, f32, 4096, 8), cb(7, f32, 4096, 8), cb(8, f32, 4096, 1), cb(9, f32, 4096, 8),
+                    cb(10, f32, 4096, 1)]  # fmt: skip
+            ex = [("PFGH_INJ", "1")]
         prog = ttnn.ProgramDescriptor(
             kernels=[
-                kd("pf_grh_dm.cpp", dm(ttnn.DataMovementProcessor.RISCV_0, ttnn.NOC.RISCV_0_default), [("PFGH_READER", "1")]),
-                kd("pf_grh_dm.cpp", dm(ttnn.DataMovementProcessor.RISCV_1, ttnn.NOC.RISCV_1_default)),
-                kd("pf_grh_compute.cpp", cc),
+                kd("pf_grh_dm.cpp", dm(ttnn.DataMovementProcessor.RISCV_0, ttnn.NOC.RISCV_0_default), [("PFGH_READER", "1")] + ex),
+                kd("pf_grh_dm.cpp", dm(ttnn.DataMovementProcessor.RISCV_1, ttnn.NOC.RISCV_1_default), ex),
+                kd("pf_grh_compute.cpp", cc, ex),
             ],
             semaphores=[],
-            cbs=[cb(0, f32, 4096, 128), cb(1, f32, 4096, 8), cb(2, f32, 4096, 1), cb(3, f32, 4096, 8),
-                 cb(4, ttnn.bfloat16, 2048, 8), cb(5, ttnn.uint32, 4 * 64 * 128, 1)],
+            cbs=cbs,
         )  # fmt: skip
-        ttnn.generic_op(list(r) + list(w) + [n16] + ns, prog)
+        ttnn.generic_op(list(r) + list(w) + (list(inj) if inj is not None else []) + [n16] + ns, prog)
         return n16, ns
 
 

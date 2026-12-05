@@ -2,7 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Prefill GR head kernel (tt/prefill_gr.PfGrHead, kernels/prefill/pf_grh*) vs an fp32 torch reference and vs the
 ttnn path it replaces (4 rms_norm + 4 multiply + 4 typecast + concat), on random branch tensors with per-row scales
-spanning 1e-2 .. 1e2; then timing of both paths at each --time-Sl (local rows per chip).
+spanning 1e-2 .. 1e2; the inject folded into the head (PFGH_INJ, Opts.gr_inj) == PfInject then the head, bitwise
+(r in place, n fp32, n16); then timing of both paths at each --time-Sl (local rows per chip), and inject + head vs
+the folded head.
 
   tools/devjob.sh pf_grh 600 python -m models.autoports.qwen_qwen4_35b_a3b.tests.test_prefill_grh
 """
@@ -20,7 +22,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..",
 
 import ttnn  # noqa: E402
 from models.autoports.qwen_qwen4_35b_a3b.tt.mk.mesh import close_mesh, open_mesh  # noqa: E402
-from models.autoports.qwen_qwen4_35b_a3b.tt.prefill_gr import PfGrHead, PfGrMid  # noqa: E402
+from models.autoports.qwen_qwen4_35b_a3b.tt.prefill_gr import PfGrHead, PfGrMid, PfInject  # noqa: E402
 from models.autoports.qwen_qwen4_35b_a3b.tt.prefill_ref import stats  # noqa: E402
 
 H, EPS = 2048, 1e-6
@@ -109,6 +111,31 @@ def main():
         )
         for t in (d, kh, kc, th, tc):
             ttnn.deallocate(t)
+        # inject folded into the head == PfInject then PfGrHead, bitwise (r updated in place, n, n16)
+        Sl = a.Sl
+        inj = PfInject(mesh)
+        r0 = [torch.randn(Sl, H, generator=g) * torch.exp(torch.randn(Sl, 1, generator=g)) for _ in range(4)]
+        yh = torch.randn(Sl, H, generator=g)
+        chh = torch.rand(Sl, 32, generator=g) * 2
+        res = []
+        for fold in (False, True):
+            rr_ = [rep(t.reshape(1, 1, Sl, H)) for t in r0]
+            y_, c_ = rep(yh.reshape(1, 1, Sl, H)), rep(chh.reshape(1, 1, Sl, 32))
+            if fold:
+                n16, ns = grh.run(rr_, w, inj=(y_, c_))
+            else:
+                inj.run(rr_, y_, c_)
+                n16, ns = grh.run(rr_, w)
+            ttnn.synchronize_device(mesh)
+            res.append([[ttnn.to_torch(t) for t in ttnn.get_device_tensors(x)] for x in rr_ + ns + [n16]])
+            for t in rr_ + ns + [n16, y_, c_]:
+                ttnn.deallocate(t)
+        same = all(torch.equal(u, v) for a_, b_ in zip(*res) for u, v in zip(a_, b_))
+        refr = [t + yh * chh[:, b : b + 1] for b, t in enumerate(r0)]
+        rmax = max((res[1][b][0].reshape(Sl, H) - refr[b]).abs().max().item() for b in range(4))
+        print(f"inject folded into the head (Sl {Sl}): r / n / n16 bitwise == inject + head: {same}; r vs torch "
+              f"y * c + r max |d| {rmax:.2e}", flush=True)  # fmt: skip
+        ok &= same
         for Sl in a.time_Sl:
             r = [ttnn.full([1, 1, Sl, H], 0.5 + 0.1 * b, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=mesh,
                            memory_config=ttnn.DRAM_MEMORY_CONFIG) for b in range(4)]  # fmt: skip
@@ -125,6 +152,26 @@ def main():
                 tm[nm] = (time.time() - t0) / a.reps * 1e3
                 for t in [outs[0]] + list(outs[1]):
                     ttnn.deallocate(t)
+            y_ = ttnn.full([1, 1, Sl, H], 0.25, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=mesh,
+                           memory_config=ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
+            c_ = ttnn.full([1, 1, Sl, 32], 0.5, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=mesh,
+                           memory_config=ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
+            for nm, fn in (("inject + head", lambda: (inj.run(r, y_, c_), grh.run(r, w))[1]),
+                           ("folded head", lambda: grh.run(r, w, inj=(y_, c_)))):  # fmt: skip
+                outs = fn()
+                ttnn.synchronize_device(mesh)
+                t0 = time.time()
+                for _ in range(a.reps):
+                    for t in [outs[0]] + list(outs[1]):
+                        ttnn.deallocate(t)
+                    outs = fn()
+                ttnn.synchronize_device(mesh)
+                tm[nm] = (time.time() - t0) / a.reps * 1e3
+                for t in [outs[0]] + list(outs[1]):
+                    ttnn.deallocate(t)
+            ttnn.deallocate(y_)
+            ttnn.deallocate(c_)
+            print(f"Sl {Sl}: inject + head {tm['inject + head']:.3f} ms, folded head {tm['folded head']:.3f} ms")
             byt = 4 * Sl * H * 4 * 2 + Sl * 4 * H * 2
             print(f"Sl {Sl}: GR head kernel {tm['kernel']:.3f} ms, ttnn path {tm['ttnn']:.3f} ms; kernel DRAM bytes "
                   f"{byt / 1e6:.0f} MB = {byt / 512e9 * 1e3:.3f} ms at 512 GB/s")  # fmt: skip

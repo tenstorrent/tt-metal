@@ -135,6 +135,10 @@ class Opts:
         # experts table and item lists built there (bit-identical to the host's); the host only reads back the 8 top
         # values for the routing weights (softmax, as before) and uploads them; implies moe_overlap (opt-in)
         self.moe_dev_plan = False
+        # inject folded into the next GR head (kernels/prefill/pf_grh -DPFGH_INJ: r_b <- y c_b + r_b, then the norms on
+        # it, one program): the inject before a GR is deferred into that GR (same fp32 op order; needs gr_head and
+        # inject_kernel; record runs and the PLE layer / last layer flush it with the inject kernel). Opt-in
+        self.gr_inj = False
         self.topology = ttnn.Topology.Linear
         for k, v in kw.items():
             assert hasattr(self, k), k
@@ -415,17 +419,19 @@ class Prefill:
                 )  # fmt: skip
 
     # ---- GatedResidual on local rows
-    def gr(self, r, key, wdi, wu, inject=True, rec=None):
+    def gr(self, r, key, wdi, wu, inject=True, rec=None, inj=None):
+        """inj: a deferred inject (y, c) applied to r in the head first (Opts.gr_inj; r updated in place)"""
         cfg = _cfg()
         f = cfg[self.o.gr_fid]
         Sl = r[0].shape[-2]
         ns = []
+        assert inj is None or self.o.gr_head
         if self.o.gr_head:
             if not hasattr(self, "grh"):
                 from models.autoports.qwen_qwen4_35b_a3b.tt.prefill_gr import PfGrHead
 
                 self.grh = PfGrHead(self.mesh)
-            n16, ns = self.grh.run(r, self.sd[key])
+            n16, ns = self.grh.run(r, self.sd[key], inj=inj)
         for b in range(4 if not self.o.gr_head else 0):
             if self.o.gr_norm_w:  # the (1 + hcw) scale as the norm's weight (one op per branch)
                 ns.append(ttnn.rms_norm(r[b], weight=self.sd[key][b], epsilon=EPS, compute_kernel_config=cfg["hifi4"],
@@ -958,12 +964,18 @@ class Prefill:
         kind = "qsa" if L in QSA_LAYERS else "gdn"
         self.mark("other")
         rr = {} if rec is not None else None
+        ginj = self.o.gr_inj and self.o.gr_head and self.o.inject_kernel and rec is None
         if L == PLE_LAYER:
+            r = self.flush_inject(r)
             r = self.ple(r, ids, S, carry, rr.setdefault("ple", {}) if rr is not None else None)
             if rr is not None:
                 rr["stream_after_ple"] = self.stream_rows(r, S)
             self.mark("ple")
-        x, c = self.gr(r, (L, "attn"), w["attn_wdi"], w["attn_wu"])
+        pend, self._pend = getattr(self, "_pend", None), None
+        x, c = self.gr(r, (L, "attn"), w["attn_wdi"], w["attn_wu"], inj=pend)
+        if pend is not None:
+            for t in pend:
+                ttnn.deallocate(t)
         self.mark("gr")
         if rr is not None:
             rr["attn_gr.x"], rr["attn_gr.c"] = rows_of(x, S), rows_of(c, S)[:, :4]
@@ -999,13 +1011,19 @@ class Prefill:
         y = self.rscatter(yp)
         ttnn.deallocate(yp)
         self.mark("ccl")
-        r = self.inject(r, y, c)
-        ttnn.deallocate(y)
-        ttnn.deallocate(c)
-        self.mark("inject")
-        if rr is not None:
-            rr["stream_mid"] = self.stream_rows(r, S)
-        x, c = self.gr(r, (L, "mlp"), w["mlp_wdi"], w["mlp_wu"])
+        if ginj:  # the inject runs in the mlp GR's head
+            x, c2 = self.gr(r, (L, "mlp"), w["mlp_wdi"], w["mlp_wu"], inj=(y, c))
+            ttnn.deallocate(y)
+            ttnn.deallocate(c)
+            c = c2
+        else:
+            r = self.inject(r, y, c)
+            ttnn.deallocate(y)
+            ttnn.deallocate(c)
+            self.mark("inject")
+            if rr is not None:
+                rr["stream_mid"] = self.stream_rows(r, S)
+            x, c = self.gr(r, (L, "mlp"), w["mlp_wdi"], w["mlp_wu"])
         self.mark("gr")
         if rr is not None:
             rr["mlp_gr.x"], rr["mlp_gr.c"] = rows_of(x, S), rows_of(c, S)[:, :4]
@@ -1019,14 +1037,27 @@ class Prefill:
         y = self.rscatter(yp)
         ttnn.deallocate(yp)
         self.mark("ccl")
-        r = self.inject(r, y, c)
-        ttnn.deallocate(y)
-        ttnn.deallocate(c)
-        self.mark("inject")
+        if ginj:  # deferred into the next layer's attn GR head (flush_inject when no GR follows)
+            self._pend = (y, c)
+        else:
+            r = self.inject(r, y, c)
+            ttnn.deallocate(y)
+            ttnn.deallocate(c)
+            self.mark("inject")
         if rr is not None:
             rr["stream_out"] = self.stream_rows(r, S)
             rec.setdefault(L, []).append(rr)  # one dict per chunk
         for t in dtmp:
+            ttnn.deallocate(t)
+        return r
+
+    def flush_inject(self, r):
+        """apply a deferred inject (Opts.gr_inj) with the inject kernel: before the PLE layer and after the last layer"""
+        pend, self._pend = getattr(self, "_pend", None), None
+        if pend is None:
+            return r
+        r = self.inject(r, *pend)
+        for t in pend:
             ttnn.deallocate(t)
         return r
 
@@ -1169,8 +1200,10 @@ class Prefill:
             cid = ids[p : p + S]
             t0 = time.time()
             r = self.stream_in(stream[p : p + S], Sp) if stream is not None else self.embed(cid, Sp)
+            self._pend = None
             for L in self.layers:
                 r = self.layer(L, r, cid, S, carry.pos, carry, slot=slot, rec=rec)
+            r = self.flush_inject(r)
             if logits and self.head is not None and p + S == N:
                 lg = self.logits_last(r, S)
             ttnn.synchronize_device(self.mesh)

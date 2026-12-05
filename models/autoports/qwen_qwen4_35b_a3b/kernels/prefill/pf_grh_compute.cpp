@@ -34,6 +34,51 @@ void kernel_main() {
     const uint32_t nu = get_arg_val<uint32_t>(ARG_NU);
     compute_kernel_hw_startup(CB_R, CB_N);
     for (uint32_t u = 0; u < nu; u++) {
+#if defined(PFGH_INJ)
+        // r_b = y * c_b + r_b (pf_inj_compute.cpp's op order) -> CB_R (kept for the passes) and CB_RO (writer)
+        cb_wait_front(CB_C, 1);
+        for (uint32_t d = 0; d < NT; d += G) {
+            cb_wait_front(CB_Y, G);
+            cb_wait_front(CB_RI, G);
+            tile_regs_acquire();
+            reconfig_data_format_srca(CB_Y);
+            copy_init(CB_Y);
+            for (uint32_t j = 0; j < G; j++) {
+                copy_tile(CB_Y, j, j);
+            }
+            copy_init(CB_C);
+            copy_tile(CB_C, 0, G);
+            mul_binary_tile_init();
+            for (uint32_t j = 0; j < G; j++) {
+                mul_binary_tile(j, G, j);
+            }
+            copy_init(CB_RI);
+            for (uint32_t j = 0; j < G; j++) {
+                copy_tile(CB_RI, j, G + j);
+            }
+            add_binary_tile_init();
+            for (uint32_t j = 0; j < G; j++) {
+                add_binary_tile(j, G + j, j);
+            }
+            tile_regs_commit();
+            cb_pop_front(CB_Y, G);
+            cb_pop_front(CB_RI, G);
+            cb_reserve_back(CB_R, G);
+            cb_reserve_back(CB_RO, G);
+            tile_regs_wait();
+            pack_reconfig_data_format(CB_R);
+            for (uint32_t j = 0; j < G; j++) {
+                pack_tile(j, CB_R);
+            }
+            for (uint32_t j = 0; j < G; j++) {
+                pack_tile(j, CB_RO);
+            }
+            tile_regs_release();
+            cb_push_back(CB_R, G);
+            cb_push_back(CB_RO, G);
+        }
+        cb_pop_front(CB_C, 1);
+#endif
         cb_wait_front(CB_R, NT);
         // 1 / rms per row -> CB_F (column 0..31 all equal per row after the row reduce)
         cb_reserve_back(CB_F, 1);
