@@ -284,6 +284,30 @@ def run_case(ttnn, mesh, st_cls, args, B, ctx, tie=False):
                 print(f"   ROWS DIFFER (identical users): max|row - row 0| {rv.max().item():.3g} rows {bad}")
             else:
                 print(f"   identical users: all {B} rows bitwise equal")
+        if args.same and B > 1:  # every chip: the cache row / tail each user wrote this step equal user 0's
+            tok = caches[0].n  # (the row of position n, written by this step; identical users share positions)
+            kv_all, tl_all = st.read(t, "kv"), st.read(t, "tail")
+            for d in range(nd):
+                kvd = kv_all[d].float().reshape(-1, 4, 512)
+                tld = tl_all[d].float().reshape(32, 4, 128)
+                rows = torch.stack(
+                    [kvd[bt[u, tok // BLOCK].long() * 32 + (tok % BLOCK) // 4, tok % 4] for u in range(B)]
+                )
+                dkv = (rows - rows[:1]).abs().amax(dim=1)
+                dtl = (tld[:B] - tld[:1]).abs().flatten(1).amax(dim=1)
+                if dkv.max().item() != 0.0 or dtl.max().item() != 0.0:
+                    ok = False
+                    print(f"   CACHE ROWS DIFFER chip {d} step {s} pos {tok}: kv users "
+                          f"{[u for u in range(B) if dkv[u] != 0]} (max {dkv.max().item():.3g}), tail users "
+                          f"{[u for u in range(B) if dtl[u] != 0]} (max {dtl.max().item():.3g})")  # fmt: skip
+            if args.layer_cfg:  # every chip's QSA output rows (read_out: chip 0)
+                for d, ob in enumerate(ttnn.get_device_tensors(step.l1[1])):
+                    o = ttnn.to_torch(ob).float().reshape(-1, 1024)[:B]
+                    rv = (o - o[:1]).abs().amax(dim=1)
+                    if rv.max().item() != 0.0:
+                        ok = False
+                        print(f"   ROWS DIFFER chip {d} step {s}: users {[u for u in range(B) if rv[u] != 0]} "
+                              f"max {rv.max().item():.3g}")  # fmt: skip
         pre = [R.UserCache(c.kv, c.kc, c.tail.clone(), c.n) for c in caches]  # (a re-run with the device selection)
         o_ref, extras = R.decode_step(x, caches, w)
         err, pcc, gain, mx = metrics(o_dev, o_ref)
