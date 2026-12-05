@@ -973,6 +973,7 @@ FabricEriscDatamoverBuilder::FabricEriscDatamoverBuilder(
         on_domain_edge_ = graph_inputs->on_domain_edge;
         vc2_domain_ = graph_inputs->vc2_domain;
         link_peer_ = graph_inputs->link_peer;
+        graph_first_level_ack_ = graph_inputs->first_level_ack;
     }
 
     TT_FATAL(
@@ -1334,6 +1335,21 @@ FabricEriscDatamoverBuilder::CompileTimeArgs FabricEriscDatamoverBuilder::get_co
     const bool final_enable_first_level_ack_vc0 = final_enable_deadlock_avoidance;
     const bool final_enable_first_level_ack_vc1 =
         final_enable_deadlock_avoidance && builder_config::bubble_flow_control_enabled_on_vc(1, fabric_topology);
+    // The fabric graph validated its first-level ACKs; the kernel must run the same (the graph models no trim).
+    if (!vc0_is_terminal_or_source_only_after_trim) {
+        const std::array<bool, 2> kernel = {final_enable_first_level_ack_vc0, final_enable_first_level_ack_vc1};
+        for (size_t vc = 0; vc < kernel.size(); ++vc) {
+            TT_FATAL(
+                !graph_first_level_ack_[vc].has_value() || kernel[vc] == *graph_first_level_ack_[vc],
+                "Router at fabric node {}, Ethernet channel {}: VC{} first-level ACKs are {} but the fabric graph has "
+                "them {}",
+                this->local_fabric_node_id,
+                this->my_eth_channel,
+                vc,
+                kernel[vc] ? "on" : "off",
+                graph_first_level_ack_[vc].value_or(false) ? "on" : "off");
+        }
+    }
     TT_FATAL(
         !(this->udm_mode && final_enable_deadlock_avoidance),
         "The fabric router does not support UDM (FabricTensixConfig::UDM) with deadlock avoidance (a torus or ring "

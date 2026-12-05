@@ -229,19 +229,18 @@ GraphFabricBuildSession::GraphFabricBuildSession(FabricContext& fabric_context) 
     const auto runs_bubble_flow_control = [&](RouterIndex r, uint32_t vc) {
         return deadlock_avoidance(r) && builder_config::bubble_flow_control_enabled_on_vc(vc, topology);
     };
-    const auto first_level_ack = [&](RouterIndex r, uint32_t vc) {
-        return vc <= 1 && runs_bubble_flow_control(r, vc);  // ENABLE_FIRST_LEVEL_ACK_VC0 / _VC1
+    // first-level ACKs run exactly where bubble flow control does (ENABLE_FIRST_LEVEL_ACK_VC0 / _VC1)
+    mark_first_level_acks(channels.logical, runs_bubble_flow_control);
+    const auto vc_runs_bubble_flow_control = [&](uint32_t vc) {
+        return builder_config::bubble_flow_control_enabled_on_vc(vc, topology);
     };
-    throw_if_any("first-level ACK", first_level_ack_problems(channels.logical, first_level_ack));
     throw_if_any(
-        "bubble flow control ACKs",
-        bubble_flow_control_ack_problems(
-            channels.logical, channels.enters_ring, runs_bubble_flow_control, first_level_ack));
-    const bool has_rings = topology == Topology::Ring || topology == Topology::Torus;
+        "first-level ACK",
+        first_level_ack_problems(
+            channels.logical, channels.enters_ring, runs_bubble_flow_control, vc_runs_bubble_flow_control));
     throw_if_any(
-        "bubble flow control", bubble_flow_control_problems(channels.logical, channels.enters_ring, [&](uint32_t vc) {
-            return has_rings && builder_config::bubble_flow_control_enabled_on_vc(vc, topology);
-        }));
+        "bubble flow control",
+        bubble_flow_control_problems(channels.logical, channels.enters_ring, vc_runs_bubble_flow_control));
 
     // physical: addresses from the stock allocator, then the legacy link pairings
     const auto& reference = stock_allocator(fabric_context);

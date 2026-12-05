@@ -340,71 +340,66 @@ TEST(FabricGraphValidation, RejectsUnwiredTransit) {
     }));
 }
 
-TEST(FabricGraphValidation, FirstLevelAcksNeedAnAckingReceiver) {
+TEST(FabricGraphValidation, FirstLevelAcksAgreeOnEachRouter) {
     auto [ports, g, rules] = lower(metal_mgd("single_bh_galaxy_torus_xy_graph_descriptor.textproto"), k2D);
-    EXPECT_TRUE(first_level_ack_problems(g, [](RouterIndex, uint32_t) { return true; }).empty());
-    // one receiver that doesn't ack VC0: every VC0 sender into it is flagged
+    const std::vector<bool> no_entries(g.channels.size(), false);
+    const auto all = [](RouterIndex, uint32_t) { return true; };
+    mark_first_level_acks(g, all);
+    EXPECT_TRUE(first_level_ack_problems(g, no_entries, all, [](uint32_t) { return true; }).empty());
+    // one router without first-level ACKs: its incoming links have them, its outgoing ones don't
     const auto quiet = *g.find_router("m0.c5.E.p0");
-    const auto problems =
-        first_level_ack_problems(g, [&](RouterIndex r, uint32_t vc) { return vc == 0 && r != quiet; });
-    size_t vc0_senders_across = 0;
-    for (ChannelIndex c : g.channels_of(*g.routers[quiet].peer, ChannelKind::Sender)) {
-        vc0_senders_across += g.channels[c].vc == 0 ? 1 : 0;
-    }
-    ASSERT_GT(vc0_senders_across, 0u);
-    ASSERT_EQ(problems.size(), vc0_senders_across);
-    EXPECT_NE(problems[0].find("doesn't send them"), std::string::npos) << problems[0];
-    // a VC0 sender into another VC's receiver is flagged
+    mark_first_level_acks(g, [&](RouterIndex r, uint32_t) { return r != quiet; });
+    const auto problems = first_level_ack_problems(g, no_entries, all, [](uint32_t) { return true; });
+    ASSERT_FALSE(problems.empty());
+    EXPECT_TRUE(std::any_of(problems.begin(), problems.end(), [](const std::string& p) {
+        return p.find("a router has one setting per VC") != std::string::npos;
+    }));
+    // first-level ACKs on a link into another VC's receiver
+    mark_first_level_acks(g, all);
     const auto sender = g.channels_of(*g.find_router("m0.c5.W.p0"), ChannelKind::Sender).front();
     for (auto& e : g.edges) {
         if (e.from == sender && e.transport == Transport::Eth) {
             g.channels[e.to].vc = 1;
         }
     }
-    const auto vc = first_level_ack_problems(g, [](RouterIndex, uint32_t) { return true; });
-    ASSERT_FALSE(vc.empty());
-    EXPECT_NE(vc[0].find("VC1 receiver, which never sends them"), std::string::npos) << vc[0];
+    const auto vc = first_level_ack_problems(g, no_entries, all, [](uint32_t) { return true; });
+    EXPECT_TRUE(std::any_of(vc.begin(), vc.end(), [](const std::string& p) {
+        return p.find("first-level ACKs across VCs") != std::string::npos;
+    }));
 }
 
-TEST(FabricGraphValidation, Vc1FirstLevelAcksNeedAnAckingReceiver) {
+TEST(FabricGraphValidation, RingEdgesNeedFirstLevelAcks) {
     const WiringOptions options{.topology = Topology::Torus, .vc_config = IntermeshVCConfig::full_mesh()};
     auto [ports, g, rules] = lower(
         metal_path("tests/tt_metal/tt_fabric/custom_mesh_descriptors/"
                    "single_galaxy_per_mesh_torus_yx_mesh_graph_descriptor.textproto"),
         options);
-    // a VC1 sender waits for ACKs that the far VC1 receiver doesn't send
-    ChannelIndex vc1_sender = g.channels.size();
-    for (const auto& e : g.edges) {
-        if (e.transport == Transport::Eth && g.channels[e.from].kind == ChannelKind::Sender &&
-            g.channels[e.from].vc == 1 && g.channels[e.to].vc == 1) {
-            vc1_sender = e.from;
-            break;
-        }
-    }
-    ASSERT_LT(vc1_sender, g.channels.size()) << "no VC1 link in this graph";
-    const auto sender_router = g.channels[vc1_sender].router;
-    const auto problems = first_level_ack_problems(
-        g, [&](RouterIndex r, uint32_t vc) { return vc == 1 && r == sender_router; });
+    const std::vector<bool> no_entries(g.channels.size(), false);
+    const auto on = [](RouterIndex, uint32_t vc) { return vc <= 1; };
+    mark_first_level_acks(g, on);
+    EXPECT_TRUE(first_level_ack_problems(g, no_entries, on, [](uint32_t vc) { return vc <= 1; }).empty());
+    // VC1 closes rings: every VC1 link on them needs first-level ACKs, injection or not
+    mark_first_level_acks(g, [](RouterIndex, uint32_t vc) { return vc == 0; });
+    const auto problems = first_level_ack_problems(g, no_entries, on, [](uint32_t vc) { return vc <= 1; });
     ASSERT_FALSE(problems.empty());
-    EXPECT_NE(problems[0].find("whose VC1 receiver doesn't send them"), std::string::npos) << problems[0];
+    EXPECT_NE(problems[0].find("VC1"), std::string::npos) << problems[0];
+    EXPECT_NE(problems[0].find("on a ring without first-level ACKs"), std::string::npos) << problems[0];
+    // a cycle on a VC without bubble flow control (VC2 over the wraps) needs none
+    EXPECT_TRUE(first_level_ack_problems(g, no_entries, on, [](uint32_t vc) { return vc == 0; }).empty());
 }
 
-TEST(FabricGraphValidation, BubbleFlowControlNeedsFirstLevelAcks) {
-    const WiringOptions options{.topology = Topology::Torus, .vc_config = IntermeshVCConfig::full_mesh()};
-    auto [ports, g, rules] = lower(
-        metal_path("tests/tt_metal/tt_fabric/custom_mesh_descriptors/"
-                   "single_galaxy_per_mesh_torus_yx_mesh_graph_descriptor.textproto"),
-        options);
+TEST(FabricGraphValidation, BubbleChecksNeedFirstLevelAcks) {
+    // no wraps, so no rings: only the bubble check asks for first-level ACKs here
+    auto [ports, g, rules] = lower(metal_mgd("single_bh_galaxy_mesh_graph_descriptor.textproto"), k2D);
+    ASSERT_TRUE(g.rings.empty());
     const std::vector<bool> every_sender_enters(g.channels.size(), true);
-    const auto vc1_bfc = [](RouterIndex, uint32_t vc) { return vc <= 1; };
-    EXPECT_TRUE(bubble_flow_control_ack_problems(g, every_sender_enters, vc1_bfc, vc1_bfc).empty());
-    // VC1 under bubble flow control without its ACKs
-    const auto problems =
-        bubble_flow_control_ack_problems(g, every_sender_enters, vc1_bfc, [](RouterIndex, uint32_t vc) {
-            return vc == 0;
-        });
+    const auto vc0 = [](RouterIndex, uint32_t vc) { return vc == 0; };
+    mark_first_level_acks(g, vc0);
+    EXPECT_TRUE(first_level_ack_problems(g, every_sender_enters, vc0, [](uint32_t vc) { return vc == 0; }).empty());
+    mark_first_level_acks(g, [](RouterIndex, uint32_t) { return false; });
+    const auto problems = first_level_ack_problems(g, every_sender_enters, vc0, [](uint32_t vc) { return vc == 0; });
     ASSERT_FALSE(problems.empty());
-    EXPECT_NE(problems[0].find("VC1 has no first-level ACKs"), std::string::npos) << problems[0];
+    EXPECT_NE(problems[0].find("bubble check is on without first-level ACKs"), std::string::npos) << problems[0];
 }
 
 TEST(FabricGraphValidation, BubbleFlowControlNeedsRingEntries) {

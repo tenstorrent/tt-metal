@@ -29,16 +29,18 @@ void validate(const LogicalGraph& graph, const WiringRules& rules, const Validat
 // Whether a router does something on a VC (runs first-level ACKs, bubble flow control).
 using RouterVcPredicate = std::function<bool(RouterIndex, uint32_t)>;
 
-// A sender that waits for first-level ACKs must feed a receiver of its own VC whose router sends them.
-std::vector<std::string> first_level_ack_problems(const LogicalGraph& graph, const RouterVcPredicate& first_level_ack);
+// Marks the eth edges whose sending router runs first-level ACKs on the edge's VC.
+void mark_first_level_acks(LogicalGraph& graph, const RouterVcPredicate& first_level_ack);
 
-// Bubble flow control counts the far receiver's free slots, which first-level ACKs return: a ring entry on a router
-// running bubble flow control on its VC needs first-level ACKs on that VC.
-std::vector<std::string> bubble_flow_control_ack_problems(
+// Under bubble flow control, the only deadlock avoidance, first-level ACKs must cover:
+//  - every eth edge on a ring of a VC that runs bubble flow control, injection or not;
+//  - every edge out of a channel whose bubble check is on (it enters a ring on a router running bubble flow control).
+// A router has one first-level ACK setting per VC, for its senders and its receiver alike: its eth edges on a VC agree.
+std::vector<std::string> first_level_ack_problems(
     const LogicalGraph& graph,
     const std::vector<bool>& enters_ring,
     const RouterVcPredicate& runs_bubble_flow_control,
-    const RouterVcPredicate& first_level_ack);
+    const std::function<bool(uint32_t)>& vc_runs_bubble_flow_control);
 
 // On each VC with bubble flow control, every sender into one of the graph's rings either continues along it or is a
 // ring entry; on every VC, no edge steps down to a lower VC.

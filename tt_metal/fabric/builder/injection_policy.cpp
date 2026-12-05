@@ -24,9 +24,7 @@ NonExpressInjectionPolicy::NonExpressInjectionPolicy(Topology topology, eth_chan
 }
 
 bool NonExpressInjectionPolicy::participates(uint32_t vc) const {
-    // Linear/Mesh mark no injection channels.
-    return builder_config::bubble_flow_control_enabled_on_vc(vc, topology_) && topology_ != Topology::Linear &&
-           topology_ != Topology::Mesh;
+    return builder_config::bubble_flow_control_enabled_on_vc(vc, topology_);
 }
 
 bool NonExpressInjectionPolicy::worker_is_injection(uint32_t /*vc*/) const {

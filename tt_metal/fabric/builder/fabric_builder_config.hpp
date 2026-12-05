@@ -145,10 +145,10 @@ constexpr uint32_t bubble_flow_control_injection_min_free_slots(uint32_t far_rec
     return std::max(arch_floor, beyond_cap);
 }
 
-// The VCs that route over ring/torus wraps: VC0, and on a 2D torus VC1, which carries landed inter-mesh traffic around
-// the destination mesh. Injection flags, the protected-slot check and first-level ACKs share this.
+// The VCs that route over ring/torus wraps: VC0, and VC1, which carries landed inter-mesh traffic around the destination
+// mesh. Injection flags, the protected-slot check and first-level ACKs share this.
 constexpr bool bubble_flow_control_enabled_on_vc(uint32_t vc, Topology topology) {
-    return vc == 0 || (vc == 1 && topology == Topology::Torus);
+    return is_ring_or_torus(topology) && vc <= 1;
 }
 
 uint32_t get_sender_channel_count(bool is_2D_routing);
