@@ -342,6 +342,14 @@ fp32acc / exp-approx switches (32K SDPA 57.5 -> 36 ms/layer, ~-0.15 s) are accur
 With 0-3: ~4.2 -> ~2.6 s at 32K, FPU util ~6%. Past ~10% needs every stage within ~3x of its floor, i.e. the
 prefill layer as one fused program per layer type (the decode MK design), not per-stage kernels.
 To refine after swe100 (one ~10 min job): op-level split inside GR and the GDN projections (--prof stages are coarse).
+Fix 1 re-scoped (2026-12-05 ~16:30Z, after reading the code): at the served 8192-token chunks an expert averages 8 row
+tiles (items hold <= 12), so its weights are already read once per chunk (215 MB / chip / call, ~0.42 ms): no grouping
+gain. The combine is a cross-core reduction of each token's 9 rows (not foldable into the experts kernel), at ~2x its
+DRAM bytes: <= -0.1 s. The experts kernel is bytes-bound, not FPU-bound: per 8192-token call ~820 MB / chip (x rows read
+once per expert 302 MB, weighted slab writes 302 MB, weights 215 MB) = 1.6 ms at 512 GB/s, 2.2 ms at the ~380 GB/s of
+110 readers, vs FPU 0.8 ms at HiFi4; measured 3.5 ms profiled: bound without precision trades ~-0.08 s at 32K. Built
+instead: (a) moe_overlap, bound ~-0.2 s at 32K, and (b) moe_dev_plan (no host tables / items / uploads; helps the short
+served suffix most: the host plan is ~13% of a 2K suffix at 4K context), bound beyond (a) ~0.15-0.25 s at 32K.
 
 ## Op table (ms per layer, profiled with a device sync per stage: 32768 tokens one chunk | 2048 at 4096 context)
 | op | 32K | 2K | floor 32K | why not fused / next |
@@ -379,6 +387,10 @@ To refine after swe100 (one ~10 min job): op-level split inside GR and the GDN p
 | GDN 32K state defect: references, emulation, op kernel fix, device validation, model-folder copy, chunk invariance | 3-4 | ~6.5 (open) |
 | GDN fused port (gdn_fused: stock fused structure with our kernels, dl - 1 in prep) | 3-4 | ~3 (2 CPU + 2 device jobs, one lost to a bad enum name) |
 | experts GU / D stream (xp_gus) | 1 | ~1 (rejected: bitwise equal, not faster) |
+| MoE fix 1a: moe_overlap (non-blocking top-8 read, device work queued before the host wait) | 1-1.5 | ~0.7 (device gate pf_moeovl21 pending) |
+| MoE fix 1b: moe_dev_plan (PfPlan kernel, host mock == host tables / items bitwise) | 4-5 | ~1.5 CPU so far (device gate pf_moeovl21 pending) |
+| MoE fix 1c (experts kernel efficiency): bounded on paper, not built (DRAM-bound: ~820 MB / chip / 8192-token call) | 0.3 | 0.3 |
+| warm bucket cap (test_generator_accuracy max_seq_len 4096) | 0.3 | 0.3 |
 
 ## QSA prefill attention (owner: QSA prefill agent; tt/qsa_prefill.py, tt/qsa_prefill_weights.py, kernels/prefill/qsa_pf_*, tests/test_qsa_prefill.py)
 - Call: `QsaPrefill(mesh, state)(L, x, slot=, pos0=, S=)` (or `qsa_prefill(L, x, slot=, pos0=, S=, state=, weights=)`),
