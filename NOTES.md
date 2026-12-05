@@ -23,3 +23,9 @@ Next
 2. VBench in -> post1327.sh; cells whose background is not worse (old Eros, portrait, 5 s) go in a second small commit
    (old Eros needs its digest in policy.py); square and 15 s stay at 64; text and start-picture cells: not measured.
 3. result.json with the per-cell table in `message`.
+
+## Run 4863, 08:30 PST 12-05
+- Landing head: 91179de6a19ac2a8b0b200ee591fa74b32cc5d9f (on origin/ltx-rt 4601c870464c), land branch `ttp/t1327-default-on-of-video-decode-tile-overlap--land`. 306 added lines. Review (ponytail.json) passed on cbfd3f216d44; its two test notes are in 91179de6a19a.
+- Default path on the device: job 879 on cbfd3f216d44 passed (decode at 32, 1.11 s, clip 9.71 s, identical to task 1316's overlap-32 clips). Job 982 (chain e, detached d1327c, run 4863) repeats it on 91179de6a19a; outputs in data/t1327/out/dfl, then `post1327.sh default-path`.
+- Next: `ttp push --detach` from the land branch; after it lands: `ttp note "landed: ..."`, `ttp note --to sulphur` (text: tt-project/t1327/note-sulphur-2.txt), `bin/fasth3-gap-row vae-decode 0.19 <commit> 1327`.
+- VBench batch v1327 (20 clips, detached from run 4828): 7 of 20 scored at 08:28 PST. When done: `post1327.sh all`; cells with no dimension over 1% down (old Eros 10 s, ErosMax portrait, ErosMax 5 s) go default-on in a second small commit (old Eros needs its digest EROS_MAX_BETA7_FIX1 in policy.py), each with its own default-path device run. Square (no gain) and 15 s (fails head pulse, seed 42) stay at 64.
