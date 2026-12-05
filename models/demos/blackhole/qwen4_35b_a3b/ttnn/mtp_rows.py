@@ -29,23 +29,30 @@ ROWS = 32
 DRAM = ttnn.DRAM_MEMORY_CONFIG
 
 
+def shift_matrices(live: int):
+    """``(up, down, keep)`` host constants of ``RowShift``: ``up @ x`` moves rows B..2B-1 to 0..B-1 (the rest zero), ``down @ x`` moves rows 0..B-1 to
+    B..2B-1 (the rest zero), ``keep`` [32, 1] is 1 on rows < B."""
+    if not 1 <= live <= ROWS // 2:
+        raise ValueError(f"2 rows per user need B <= 16, got {live}")
+    up, dn, keep = torch.zeros(ROWS, ROWS), torch.zeros(ROWS, ROWS), torch.zeros(ROWS, 1)
+    for i in range(live):
+        up[i, live + i] = 1
+        dn[live + i, i] = 1
+    keep[:live] = 1
+    return up, dn, keep
+
+
 class RowShift:
     """Constant 0/1 matrices: ``up(x)`` rows B..2B-1 -> 0..B-1 (rows >= B zero), ``down(x)`` rows 0..B-1 -> B..2B-1 (all other rows zero)."""
 
     def __init__(self, mesh, live: int):
-        if not 1 <= live <= ROWS // 2:
-            raise ValueError(f"2 rows per user need B <= 16, got {live}")
         self.mesh, self.live = mesh, live
-        up, dn, keep = torch.zeros(ROWS, ROWS), torch.zeros(ROWS, ROWS), torch.zeros(1, 1, ROWS, 1)
-        for i in range(live):
-            up[i, live + i] = 1
-            dn[live + i, i] = 1
-        keep[..., :live, :] = 1
+        up, dn, keep = shift_matrices(live)
         mk = lambda t: ttnn.from_torch(  # noqa: E731
             t.reshape(1, 1, *t.shape[-2:]).bfloat16().contiguous(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
             device=mesh, memory_config=DRAM,
         )  # fmt: skip
-        self.p_up, self.p_dn, self.keep = mk(up), mk(dn), mk(keep.reshape(ROWS, 1))
+        self.p_up, self.p_dn, self.keep = mk(up), mk(dn), mk(keep)
         self.ckc = ttnn.init_device_compute_kernel_config(
             mesh.arch(), math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=True,
             packer_l1_acc=False,
@@ -142,6 +149,7 @@ class MtpModel(Qwen4Model):
             self.ple_rows2 = self.parts.alloc_ple_rows()
             self.ple_snap = self.parts.ple._zeros((1, self.cfg.residual_branches, ROWS, self.cfg.hidden_size))
         self.round_mode = False
+        self._rb = None  # trace of the GDN rollback copies
         self._tables = {False: (self._traces, self._eager_calls), True: ({}, {})}
 
     # ---- mode ---------------------------------------------------------------------------------------------------------------------
@@ -152,6 +160,11 @@ class MtpModel(Qwen4Model):
     def reset_state(self):
         super().reset_state()
         self.draft.reset()
+
+    def generate(self, *a, **kw):
+        """The plain greedy loop (the gate G1's reference): always plain mode."""
+        self.set_mode(False)
+        return super().generate(*a, **kw)
 
     def _feed_positions(self, pos: int):
         super()._feed_positions(pos)
@@ -235,11 +248,45 @@ class MtpModel(Qwen4Model):
         return RoundOut(y[:B], y[B : 2 * B], dd[:B], dd[B : 2 * B], time.perf_counter() - t0, all(flags)), ctx_after
 
     # ---- rollback (the d row rejected: the state is that after the x row) -----------------------------------------------------------------
-    def rollback(self, pos: int):
+    def _restore_gdn(self):
         for layer in self.layers:
             layer.restore_rows2()
+
+    def rollback(self, pos: int):
+        """GDN states back to S1 (one trace of every layer's copy once traces are on) and the PLE ring slot ``(pos + 1) % 9``."""
+        if self.opts.use_trace and self.driver is not None:
+            if self._rb is None:
+                self._restore_gdn()
+                self.driver.sync()
+                self._rb, _ = self.driver.capture(self._restore_gdn)
+            else:
+                self.driver.replay(self._rb, blocking=False)
+        else:
+            self._restore_gdn()
         if self.uses_ple:
             restore_ple(self.parts.ple, phases(self.cfg, pos).ple_phase, self.ple_snap)
+
+    def rollback_us(self, reps: int = 20, windows: int = 5) -> float:
+        """Replay-only microseconds of the GDN rollback trace (``rollback`` must have run once with traces on)."""
+        wins = []
+        for _ in range(windows):
+            self.driver.sync()
+            t0 = time.perf_counter()
+            for _ in range(reps):
+                self.driver.replay(self._rb, blocking=False)
+            self.driver.sync()
+            wins.append((time.perf_counter() - t0) / reps * 1e6)
+        return sorted(wins)[len(wins) // 2]
+
+    def close(self):
+        if self._rb is not None:
+            self.driver.release(self._rb)
+            self._rb = None
+        for traces, _ in self._tables.values():
+            for handle, _ in traces.values():
+                self.driver.release(handle)
+            traces.clear()
+        super().close()
 
     # ---- prefill + rounds (eager) ------------------------------------------------------------------------------------------------------
     def _draft_slot(self, nxt: torch.Tensor, t: int):
@@ -249,13 +296,9 @@ class MtpModel(Qwen4Model):
         self._drive(self.draft.body(self.R_head, self.draft.next_row, phases(self.cfg, t)))
 
     def generate_mtp(self, prompts, new_tokens: int, *, draft_hook=None, on_round=None) -> MtpResult:
-        """Greedy decode with the MTP k=1 rounds.  Equal-length prompts (n <= B); eager.  ``draft_hook(round, emitted, d) -> d`` replaces the
-        drafts (tests: force accept / reject patterns).  The emitted ids equal ``generate`` of the same build (the gate G1).
-        """
-        if self.opts.use_trace:
-            raise ValueError(
-                "generate_mtp is the eager correctness path (use_trace=False); time the round with round() + replay_only_us"
-            )
+        """Greedy decode with the MTP k=1 rounds.  Equal-length prompts (n <= B); eager prefill, rounds eager or traced (``opts.use_trace``).
+        ``draft_hook(round, emitted, d) -> d`` replaces the drafts (tests: force accept / reject patterns).  The emitted ids equal ``generate``
+        of the same build (the gate G1)."""
         n = len(prompts)
         if not 0 < n <= self.opts.live or len({len(p) for p in prompts}) != 1:
             raise ValueError(f"1..{self.opts.live} prompts of one length")
@@ -263,6 +306,10 @@ class MtpModel(Qwen4Model):
         if P + new_tokens + 2 > self.opts.context:
             raise ValueError("context too small")
         tp = time.perf_counter()
+        traced, self.opts.use_trace = (
+            self.opts.use_trace,
+            False,
+        )  # prefill is eager: its R feeds the draft slots on the host side
         self.set_mode(False)
         self.reset_state()
         pr = torch.as_tensor(prompts, dtype=torch.int64)
@@ -277,6 +324,7 @@ class MtpModel(Qwen4Model):
         d = self.draft.read_draft(self.chip)[:n].clone()
         emitted = [[int(x[u])] for u in range(n)]
         prefill_s, tr = time.perf_counter() - tp, time.perf_counter()
+        self.opts.use_trace = traced  # the rounds replay their captured variants
         self.set_mode(True)
         pos, rounds = P, []
         host = self.parts.ple_host if self.uses_ple else None

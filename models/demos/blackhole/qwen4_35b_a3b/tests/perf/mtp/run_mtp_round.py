@@ -25,6 +25,7 @@ REPO = Path(__file__).resolve().parents[7]
 os.chdir(REPO)
 sys.path.insert(0, str(REPO))
 ROOT = "/home/ttuser/ssinghal/qwen4_weights_dev/full_chain_1"
+ACC = Path("/home/ttuser/ssinghal/qwen4_program/b5/b5-model/acc")
 
 
 def _term(*_):
@@ -62,7 +63,9 @@ def build(mesh, a, **opt_kw):
         CFG,
         a.root,
         chip=a.chip,
-        layer_ids=list(range(a.layers)),
+        layer_ids=(
+            [int(i) for i in a.layer_ids.split(",") if i != ""] if a.layer_ids is not None else list(range(a.layers))
+        ),
         options=opts,
         hooks=M.SliceGatherHooks(a.chip),
     )
@@ -188,74 +191,118 @@ def run_rows(mesh, a):
 
 
 # ------------------------------------------------------------------------------------------------------------------------ g1
+def batch_prompts(a, batch):
+    """First B users x ``--prompt-len`` tokens of an accuracy batch (``acc/tokens[_<batch>].pt``); ``random`` = seeded random ids."""
+    if batch == "random":
+        return prompts_for(a, a.live)
+    f = ACC / ("tokens.pt" if batch == "main" else f"tokens_{batch}.pt")
+    return torch.load(f)[: a.live, : a.prompt_len].tolist()
+
+
 def run_g1(mesh, a):
     B = a.live
     m = build(mesh, a, use_trace=False)
-    prompts = prompts_for(a, B)
-    ref = m.generate(prompts, a.new_tokens).tokens
-    emit(ev="plain_done", tokens=[r[:8] for r in ref[:2]])
-    # forced patterns first (exercise accept / reject / partial accept with the true next token as the draft), then the model's own drafts
-    pats = [lambda u: True, lambda u: u != 0, lambda u: False, lambda u: True]
-
-    def hook(rnd, emitted, d):
-        k = pats[rnd % len(pats)]
-        out = d.clone()
-        for u in range(len(emitted)):
-            nxt = ref[u][len(emitted[u])] if len(emitted[u]) < len(ref[u]) else 0
-            out[u] = nxt if k(u) else (nxt + 1) % CFG.vocab_size
-        return out
-
-    for name, h in (("forced", hook), ("own", None)):
+    res_all = {}
+    for batch in a.batches.split(","):
+        prompts = batch_prompts(a, batch)
         t0 = time.time()
-        res = m.generate_mtp(prompts, a.new_tokens, draft_hook=h)
-        same = [res.tokens[u] == ref[u] for u in range(B)]
-        adv = [r["advance"] for r in res.rounds]
-        emit(ev="g1", drafts=name, equal=bool(all(same)), per_user_equal=same, rounds=len(adv), advance2=adv.count(2),
-             tokens_per_round=round(sum(adv) / len(adv), 3), secs=round(time.time() - t0, 1))  # fmt: skip
-        if not all(same):
-            u = same.index(False)
-            k = next(i for i, (p, q) in enumerate(zip(res.tokens[u], ref[u])) if p != q)
-            emit(
-                ev="g1_first_diff",
-                user=u,
-                index=k,
-                mtp=res.tokens[u][max(0, k - 2) : k + 3],
-                plain=ref[u][max(0, k - 2) : k + 3],
-            )
+        ref = m.generate(prompts, a.new_tokens).tokens
+        emit(ev="plain_done", batch=batch, secs=round(time.time() - t0, 1), tokens=[r[:8] for r in ref[:2]])
+        # forced patterns first (accept / reject / partial accept with the true next token as the draft), then the model's own drafts
+        pats = [lambda u: True, lambda u: u != 0, lambda u: False, lambda u: True]
+
+        def hook(rnd, emitted, d):
+            k = pats[rnd % len(pats)]
+            out = d.clone()
+            for u in range(len(emitted)):
+                nxt = ref[u][len(emitted[u])] if len(emitted[u]) < len(ref[u]) else 0
+                out[u] = nxt if k(u) else (nxt + 1) % CFG.vocab_size
+            return out
+
+        for name, h in (("forced", hook), ("own", None)):
+            t0 = time.time()
+            res = m.generate_mtp(prompts, a.new_tokens, draft_hook=h)
+            same = [res.tokens[u] == ref[u] for u in range(B)]
+            adv = [r["advance"] for r in res.rounds]
+            acc_user = [sum(r["acc"][u] for r in res.rounds) / len(res.rounds) for u in range(B)]
+            row = dict(ev="g1", batch=batch, drafts=name, equal=bool(all(same)), per_user_equal=same, rounds=len(adv),
+                       advance2=adv.count(2), tokens_per_round=round(sum(adv) / len(adv), 3),
+                       draft_acceptance_per_user=[round(x, 3) for x in acc_user], secs=round(time.time() - t0, 1))  # fmt: skip
+            res_all[f"{batch}/{name}"] = row
+            emit(**row)
+            if not all(same):
+                u = same.index(False)
+                k = next(i for i, (p, q) in enumerate(zip(res.tokens[u], ref[u])) if p != q)
+                emit(
+                    ev="g1_first_diff",
+                    user=u,
+                    index=k,
+                    mtp=res.tokens[u][max(0, k - 2) : k + 3],
+                    plain=ref[u][max(0, k - 2) : k + 3],
+                )
+    emit(ev="g1_done", all_equal=all(r["equal"] for r in res_all.values()))
 
 
 # ------------------------------------------------------------------------------------------------------------------------ g3
 def run_g3(mesh, a):
+    """The traced round: eager prefill, then rounds at ``--warm`` consecutive positions (first call of each variant = eager + capture, second = replay),
+    replay-only microseconds of every stage back to back, the GDN rollback trace, and the wall of a host-driven round loop.
+    """
     B = a.live
     m = build(mesh, a, use_trace=True)
     pr = torch.as_tensor(prompts_for(a, B), dtype=torch.int64)
-    P = a.prompt_len
-    users = m.opts.users
+    P, users = a.prompt_len, m.opts.users
+    m.opts.use_trace = False  # prefill eager (no plain trace is captured)
     m.set_mode(False)
     m.reset_state()
     for t in range(P):
         tok = torch.zeros(users, dtype=torch.int64)
         tok[:B] = pr[:, t]
         m.step(tok, t)
+    m.opts.use_trace = True
+    plain = None
+    if a.plain:  # the plain step of the same build, same positions (variants captured on the second pass)
+        for _ in range(2):
+            for k in range(a.warm):
+                tok = torch.zeros(users, dtype=torch.int64)
+                tok[:B] = pr[:, k]
+                m.step(tok, P + k)
+        plain = {P + k: m.replay_only_us(P + k, reps=a.reps, windows=a.windows) for k in range(a.warm)}
+        m.reset_state()
+        m.opts.use_trace = False
+        for t in range(P):
+            tok = torch.zeros(users, dtype=torch.int64)
+            tok[:B] = pr[:, t]
+            m.step(tok, t)
+        m.opts.use_trace = True
     m.set_mode(True)
-    x = pr[:, -1].clone()
-    d = pr[:, -2].clone()
-    pos = P
-    for k in range(2 * a.warm):  # eager + capture, then replays, of the variants of each position
-        ro, _ = m.round(x, d, pos + (k % a.warm))
+    x, d = pr[:, -1].clone(), pr[:, -2].clone()
+    t0 = time.time()
+    for _ in range(2):
+        for k in range(a.warm):
+            m.round(x, d, P + k)
+    emit(ev="g3_captured", secs=round(time.time() - t0, 1), variants=len(m._traces))
     out = {}
     for k in range(a.warm):
-        try:
-            out[pos + k] = m.replay_only_us(pos + k, reps=a.reps, windows=a.windows)
-        except KeyError as e:
-            out[pos + k] = str(e)
-    emit(ev="g3", live=B, layers=a.layers, rows=2 * B, replay=out)
+        out[P + k] = m.replay_only_us(P + k, reps=a.reps, windows=a.windows)
+    m.rollback(P)  # eager once, then the capture
+    m.rollback(P)
+    rb = m.rollback_us()
+    walls = []
+    for k in range(a.rounds):
+        walls.append(m.round(x, d, P + k % a.warm)[0].wall_s)
+    walls.sort()
+    emit(ev="g3", live=B, layers=a.layers, layer_ids=a.layer_ids, plain=plain, chip=a.chip, rows=2 * B, replay=out, rollback_us=round(rb, 1),
+         round_wall_median_ms=round(walls[len(walls) // 2] * 1e3, 3), round_wall_min_ms=round(walls[0] * 1e3, 3))  # fmt: skip
+    m.close()
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("mode", choices=["shift", "rows", "g1", "g3"])
     ap.add_argument("--layers", type=int, default=4)
+    ap.add_argument("--layer-ids", default=None, help="comma list overriding --layers (empty = embedding + head only)")
+    ap.add_argument("--plain", action="store_true", help="g3: also time the plain step of the same build (replay-only)")
     ap.add_argument("--live", type=int, default=4)
     ap.add_argument("--chip", type=int, default=0)
     ap.add_argument("--context", type=int, default=8192)
@@ -264,10 +311,12 @@ def main():
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--root", default=ROOT)
     ap.add_argument("--fused-trace", action="store_true")
+    ap.add_argument("--batches", default="random", help="g1: random | main | docs0 .. docs7 (comma list)")
     ap.add_argument("--mutate", choices=["none", "rollback"], default="none")
     ap.add_argument("--trace-mb", type=int, default=512)
     ap.add_argument("--l1-small", type=int, default=0)
     ap.add_argument("--warm", type=int, default=3, help="g3: positions whose variants are captured / timed")
+    ap.add_argument("--rounds", type=int, default=30, help="g3: host-driven rounds for the wall figure")
     ap.add_argument("--reps", type=int, default=20)
     ap.add_argument("--windows", type=int, default=5)
     a = ap.parse_args()

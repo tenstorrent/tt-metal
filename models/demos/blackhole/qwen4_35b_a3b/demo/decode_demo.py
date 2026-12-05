@@ -4,6 +4,7 @@
 
     chips.sh run <task> -- python demo/decode_demo.py --layers 4 --new-tokens 40            # 1 chip, identity all-reduce (timing only)
     chips.sh run <task> -- python demo/decode_demo.py --ring --new-tokens 128               # 1x4 mesh, ttnn CCL hooks (NOT TESTED: needs the ring)
+    chips.sh run <task> -- python demo/decode_demo.py --mtp --live 4 --new-tokens 64 --trace-mb 1024   # MTP k=1 verify rounds (B <= 16, 2 rows per user)
 
 Prompts are fed token by token through decode steps ("prefill by decode"; a real prefill is a later tier), so every lane is at the same
 position. ``--prompts-file`` is a json list of token-id lists (the Qwen4 tokenizer needs ``xgrammar``; text prompts only when it loads).
@@ -60,6 +61,72 @@ def replay_only(model, last_pos):
         except KeyError:
             continue
     return None, None
+
+
+def run_mtp(a, mesh, prompts):
+    """``--mtp``: greedy decode with the MTP k=1 verify rounds (ttnn/mtp_rows.py, existing kernels, naive GDN twice + snapshot) on this chip's slice.
+    Slice mode (identity all-reduce) makes the loop's own acceptance meaningless: the replay-only figure is the number, tokens/round comes from ``--alpha``
+    (device acceptance of the real model, run_mtp_draft_device.py) and the real 1x4 ring is WP4."""
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn.mtp_rows import MtpModel
+
+    opts = M.ModelOptions(
+        **({} if a.live is None else dict(live=a.live)),
+        context=a.context,
+        split_trace=not a.fused_trace,
+        use_trace=not a.no_trace,
+        share_qsa_inputs=not a.no_share_qsa_inputs,
+        ple_mode=os.environ.get("QWEN4_PLE_MODE", "mmap"),
+    )  # device_feed / early_positions off: the round feeds its ids (x | d) from the host
+    B = opts.live
+    if B > 16:
+        raise SystemExit(f"--mtp needs B <= 16 (2 rows per user in the 32-row tile), got {B}")
+    prompts = [p[: a.prompt_len] for p in prompts[:B]]
+    model = MtpModel(
+        mesh, CFG, a.root, chip=a.chip, layer_ids=list(range(a.layers)), options=opts, hooks=M.SliceGatherHooks(a.chip),
+        log=lambda s: print("  " + s, flush=True),
+    )  # fmt: skip
+    print(
+        f"built {a.layers} layers + MTP in {model.build_s:.1f}s; B={B} users x 2 rows, {a.new_tokens} new tokens, trace={opts.use_trace}",
+        flush=True,
+    )
+    walls = []
+    res = model.generate_mtp(prompts, a.new_tokens, on_round=lambda r, ro: walls.append((ro.wall_s, ro.traced)))
+    adv = [r["advance"] for r in res.rounds]
+    n = len(res.tokens)
+    acc_user = [sum(r["acc"][u] for r in res.rounds) / len(res.rounds) for u in range(n)]
+    steady = sorted(w for w, tr in walls if tr)
+    out = dict(chip=a.chip, layers=a.layers, live=B, rows=2 * B, trace=opts.use_trace, rounds=len(adv), advance2=adv.count(2),
+               tokens_per_round_loop_v1=round(sum(adv) / len(adv), 3), loop_draft_acceptance_per_user=[round(x, 3) for x in acc_user],
+               prefill_s=round(res.prefill_s, 2), rounds_s=round(res.rounds_s, 2))  # fmt: skip
+    if (
+        steady
+    ):  # traced rounds only (the first call of each variant is eager + capture); host feeds + token reads included, rollback not
+        med = steady[len(steady) // 2]
+        out["round_wall_median_ms"] = round(med * 1e3, 3)
+        out["tok_s_user_wall_steady_loop_v1"] = round(out["tokens_per_round_loop_v1"] / med, 2)
+    if opts.use_trace:
+        pos, rep = replay_only(model, res.rounds[-1]["pos"] + 1)
+        if rep:
+            rb = model.rollback_us() if model._rb is not None else None
+            ms = rep["median_us"] / 1e3
+            out.update(replay_only_pos=pos, round_replay_only_us=rep, rollback_us=None if rb is None else round(rb, 1))
+            for tag, alpha in (("A1", a.alpha), ("A2", a.alpha_loop)):
+                tpr = 1 + alpha
+                out[f"tok_s_user_{tag}_alpha{alpha}_ar{a.ar_ms}"] = round(tpr / (ms + a.ar_ms) * 1e3, 2)
+            out["tok_s_user_v1_uniform_advance"] = round((1 + a.alpha**B) / (ms + a.ar_ms) * 1e3, 2)
+            print(
+                f"round replay-only (pos {pos}, {rep['stages']} traces, 2x{B} rows): {rep['median_us']} us (min {rep['min_us']}); rollback {out['rollback_us']} us",
+                flush=True,
+            )
+    print(
+        f"V1 loop: {len(adv)} rounds, advance-2 {adv.count(2)}, tokens/round {out['tokens_per_round_loop_v1']} (slice-mode acceptance is meaningless)",
+        flush=True,
+    )
+    print(json.dumps(out))
+    if a.json:
+        with open(a.json, "a") as f:
+            f.write(json.dumps(out) + "\n")
+    model.close()
 
 
 def main():
@@ -122,6 +189,27 @@ def main():
         default=int(os.environ.get("QWEN4_TORCH_THREADS", "1")),
         help="torch.set_num_threads (0 = leave): intra-op threads of the small host tensors thrash on a loaded box",
     )
+    ap.add_argument(
+        "--mtp", action="store_true", help="MTP k=1 verify rounds (B <= 16, 2 rows per user; slice mode, see run_mtp)"
+    )
+    ap.add_argument(
+        "--alpha",
+        type=float,
+        default=0.7245,
+        help="--mtp: first-draft acceptance, teacher forced (device, 9 accuracy batches)",
+    )
+    ap.add_argument(
+        "--alpha-loop",
+        type=float,
+        default=0.791,
+        help="--mtp: acceptance in the decode-loop case (fed token = the main pick)",
+    )
+    ap.add_argument(
+        "--ar-ms",
+        type=float,
+        default=0.76,
+        help="--mtp: analytic all-reduce + gather per step added to the slice figure (ring-lite 0.57..0.95)",
+    )
     ap.add_argument("--json", default=None, help="append the summary as one json line to this file")
     a = ap.parse_args()
     if a.torch_threads:
@@ -143,6 +231,9 @@ def main():
         mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 1), trace_region_size=a.trace_mb << 20, l1_small_size=a.l1_small)
         hooks = None  # identity (the chip's own partial stands in for the reduced one), SliceGatherHooks when the token is fed on the device
     try:
+        if a.mtp:
+            run_mtp(a, mesh, prompts)
+            return
         opts = M.ModelOptions.best(
             **({} if a.live is None else dict(live=a.live)),
             context=a.context,
