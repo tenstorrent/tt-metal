@@ -24,7 +24,9 @@ void bind_unified_routed_expert_ffn(nb::module_& mod) {
         .value("Silu", RoutedExpertActivation::Silu)
         .value("SwiGluOai", RoutedExpertActivation::SwiGluOai)
         .value("SituGlu", RoutedExpertActivation::SituGlu)
-        .value("ClampedSiluGlu", RoutedExpertActivation::ClampedSiluGlu);
+        .value("ClampedSiluGlu", RoutedExpertActivation::ClampedSiluGlu)
+        .value("ReluGlu", RoutedExpertActivation::ReluGlu)
+        .value("ReluSquared", RoutedExpertActivation::ReluSquared);
 
     // The worker rectangle this op fixes regardless of device grid. Exported so a hybrid forward can
     // pass moe_fused_swiglu the same grid -- that op defaults to the whole device instead -- without
@@ -52,7 +54,7 @@ void bind_unified_routed_expert_ffn(nb::module_& mod) {
             expert_region_offsets (ttnn.Tensor): UINT32 1D, per-expert start.
             expert_token_counts (ttnn.Tensor): UINT32 1D, per-expert counts.
             global_expert_idx_table (ttnn.Tensor): UINT32 1D, local->global id map.
-            gate_projs (list[ttnn.Tensor]): one (emb, hidden) per local expert.
+            gate_projs (list[ttnn.Tensor]): one (emb, hidden) per local expert; empty for ReluSquared.
             up_projs (list[ttnn.Tensor]): one (emb, hidden) per local expert.
             down_projs (list[ttnn.Tensor]): one (hidden, emb) per local expert.
             max_dispatched_tokens_per_expert (int): rows extract gives back.
@@ -62,7 +64,8 @@ void bind_unified_routed_expert_ffn(nb::module_& mod) {
             activation (ttnn.RoutedExpertActivation, optional):
                 Silu (default, DeepSeek), SwiGluOai (clamped, MiniMax-M3 / gpt-oss),
                 SituGlu (tanh-capped, Kimi K3; Blackhole only), or ClampedSiluGlu
-                (silu(min(gate,10)) * clamp(up,+/-10), DeepSeek V4; Blackhole only).
+                (silu(min(gate,10)) * clamp(up,+/-10), DeepSeek V4; Blackhole only), ReluGlu
+                (relu(gate) * up), or ReluSquared (ungated relu(x @ up)^2, Amazon Ergo; no gate_projs).
 
             l1_end (int, optional): L1 address the op's circular buffers must end below; 0 (default)
                 uses the whole L1. Pass the lowest address of buffers kept resident in L1
@@ -75,6 +78,9 @@ void bind_unified_routed_expert_ffn(nb::module_& mod) {
                 dispatched_buffer only). Rows outside every expert region stay uninitialized.
             zero_output_row (int, optional): with output_row_major, one output row the op sets to zeros.
                 It must not hold a routed token (it is never written with expert output).
+            intermediate_dtype (ttnn.DataType, optional): ttnn.bfloat8_b (default) or ttnn.bfloat16, the
+                dtype of the tilized ROW_MAJOR dispatched_buffer and of the activated hidden fed to the down
+                matmul. bfloat16 keeps each element's exponent; the L1 fit may narrow the gate/up K-blocks.
 
         Each per-expert FFN picks its chunk_M_tiles / per_core_M / num_chunks at
         RUNTIME from the device-resident token count, so there is no expected-token
@@ -103,7 +109,8 @@ void bind_unified_routed_expert_ffn(nb::module_& mod) {
         nb::arg("l1_end") = 0,
         nb::arg("x_row_index") = nb::none(),
         nb::arg("output_row_major") = false,
-        nb::arg("zero_output_row") = std::numeric_limits<uint32_t>::max());
+        nb::arg("zero_output_row") = std::numeric_limits<uint32_t>::max(),
+        nb::arg("intermediate_dtype") = ttnn::DataType::BFLOAT8_B);
 }
 
 }  // namespace ttnn::operations::experimental::deepseek_prefill::unified_routed_expert_ffn::detail

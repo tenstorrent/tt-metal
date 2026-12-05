@@ -337,6 +337,7 @@ void kernel_main() {
                             mcast_go_sem.wait_min(mc_seq);
                             in1_ready_sem.wait(in1_num_receivers);
                             in1_ready_sem.set(0);
+#ifndef UNGATED
                             CircularBuffer cb_in1_gate_buf(cb_in1_gate);
                             const uint32_t gate_tile_bytes = get_tile_size(cb_in1_gate);
                             const uint32_t gate_slot_bytes = g_in1_block_num_tiles * gate_tile_bytes;
@@ -356,6 +357,7 @@ void kernel_main() {
                                  .noc_y_end = in1_mc_ny_end,
                                  .offset_bytes = gate_slot_offset},
                                 /*linked=*/true);
+#endif
                             noc_up.async_write_multicast(
                                 CoreLocalMem<uint32_t>(cb_in1_up_buf.get_write_ptr() + up_slot_offset),
                                 cb_in1_up_buf,

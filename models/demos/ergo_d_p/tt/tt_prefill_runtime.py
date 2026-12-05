@@ -5,9 +5,9 @@
 
 The KV cache, chunk inputs, compile warm-up, migration table and slot readback are GPT-OSS prefill's, whose
 cache layout Ergo shares (one kv head per TP column, block-cyclic over the SP rows), so this subclasses its
-runtime and swaps in the Ergo model, its RoPE table and its embedding. ``prefill_chunk`` also hands the MoE
-the chunk's real length, so pad rows route to no expert. One chunk size per runtime: the MoE's router bias
-and dispatch buffers are built for it.
+runtime and swaps in the Ergo model, its RoPE table and its embedding. ``prefill_chunk`` writes the chunk's
+slot and real-token range into persistent device scalars the forward reads, so pad rows route to no expert.
+One chunk size per runtime: the MoE's router bias and dispatch buffers are built for it.
 """
 
 from typing import Optional
@@ -15,12 +15,13 @@ from typing import Optional
 from loguru import logger
 
 import ttnn
+from models.demos.deepseek_v3_d_p.tt.mla.rope import write_chunk_metadata
 from models.demos.gpt_oss_d_p.tt.ccl import CCLManager
 from models.demos.gpt_oss_d_p.tt.tt_prefill_runtime import TtPrefillRuntime
 from models.demos.gpt_oss_d_p.utils.general_utils import get_default_num_links
 
 from .checkpoint import ErgoCheckpoint
-from .model import ErgoModel
+from .model import ErgoModel, allocate_chunk_metadata
 from .rope import build_indexed_rope
 
 
@@ -46,6 +47,7 @@ class ErgoPrefillRuntime(TtPrefillRuntime):
             with_head=c.is_last_rank,
             expert_dtype=c.expert_weight_dtype,
         )
+        self.metadata = allocate_chunk_metadata(self.mesh_device)
         self.model_built = True
 
     def _build_indexed_rope(self) -> None:
@@ -86,6 +88,15 @@ class ErgoPrefillRuntime(TtPrefillRuntime):
         assert chunk_size == self.max_chunk_size, f"chunk_size {chunk_size} != the runtime's {self.max_chunk_size}"
         assert actual_start < actual_end <= actual_start + chunk_size <= self.config.max_seq_len
         kv = self._resolve_kv(kv_caches)
+        assert 0 <= slot_id < kv.num_users, f"slot_id {slot_id} out of range [0, {kv.num_users})"
+        write_chunk_metadata(
+            self.metadata,
+            (slot_id, actual_start, actual_end),
+            hf_config=self.hf_config,
+            mesh_device=self.mesh_device,
+            chunk_size_global=chunk_size,
+            sp_axis=self.config.sp_axis,
+        )
         x = self._embed_tokens(input_tensor) if self.config.is_first_rank else input_tensor
         if self.config.is_first_rank:
             ttnn.deallocate(input_tensor)
@@ -104,9 +115,7 @@ class ErgoPrefillRuntime(TtPrefillRuntime):
             x,
             self.rope_indexed[chunk_size],
             kv,
-            slot_id,
-            actual_start,
-            actual_end,
+            self.metadata,
             skip_lm_head=skip_lm_head or not self.config.is_last_rank,
             on_layer_complete=on_layer_complete,
         )

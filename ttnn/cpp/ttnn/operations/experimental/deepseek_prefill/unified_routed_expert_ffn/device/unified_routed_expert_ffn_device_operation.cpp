@@ -47,17 +47,13 @@ bool is_dram_nd_sharded_by_tile_rows(const ttnn::Tensor& t) {
            shard_shape[-1] % tt::constants::TILE_WIDTH == 0;
 }
 
-// The program factory builds the kernels for LoFi, a bf16 DEST and exact SFPU whatever the
-// caller asks for, and compute_kernel_config is not in the program hash. Reject any other
-// setting instead of silently running LoFi.
+// The program factory builds the kernels for exact SFPU whatever the caller asks for, and only
+// fp32_dest_acc_en and math_fidelity of compute_kernel_config are in the program hash. Reject
+// approx mode instead of silently running exact.
 void validate_compute_kernel_config(const std::optional<ttnn::DeviceComputeKernelConfig>& config) {
     if (!config.has_value()) {
         return;
     }
-    TT_FATAL(
-        config->math_fidelity == tt::tt_metal::MathFidelity::LoFi,
-        "unified_routed_expert_ffn runs at LoFi only; pass math_fidelity=LoFi");
-    TT_FATAL(!config->fp32_dest_acc_en, "unified_routed_expert_ffn needs fp32_dest_acc_en=False (bf16 DEST)");
     TT_FATAL(!config->math_approx_mode, "unified_routed_expert_ffn needs math_approx_mode=False");
 }
 }  // namespace
@@ -77,9 +73,14 @@ void UnifiedRoutedExpertFfnDeviceOperation::validate_on_program_cache_miss(
     // x layout/dtype depends on x_is_row_major:
     //   false (default): x is TILE BFLOAT8_B — the reader reads tile pages directly.
     //   true: x is ROW_MAJOR BFLOAT16 (the dispatch output) — the reader streams
-    //     sticks and the compute kernel tilizes them to bf8_b before the matmul,
+    //     sticks and the compute kernel tilizes them to intermediate_dtype before the matmul,
     //     fusing the standalone to_layout. Off preserves the pre-fusion path for
     //     standalone / Wormhole callers.
+    TT_FATAL(
+        op.intermediate_dtype == tt::tt_metal::DataType::BFLOAT8_B ||
+            op.intermediate_dtype == tt::tt_metal::DataType::BFLOAT16,
+        "intermediate_dtype must be BFLOAT8_B or BFLOAT16, got {}",
+        op.intermediate_dtype);
     if (op.x_is_row_major) {
         TT_FATAL(
             t.x.dtype() == tt::tt_metal::DataType::BFLOAT16,
@@ -103,35 +104,41 @@ void UnifiedRoutedExpertFfnDeviceOperation::validate_on_program_cache_miss(
 
     // Per-local-expert weight lists: one entry per expert, all identical shape.
     // The kernels loop over experts and index a per-expert address array, so the
-    // three lists must be non-empty, equal-length, and match experts_per_chip.
+    // up/down lists must be non-empty, equal-length, and match experts_per_chip.
+    // An ungated activation takes no gate list; a gated one takes one per expert.
+    const bool gated = is_gated(op.activation);
     TT_FATAL(
-        !t.gate_projs.empty() && t.gate_projs.size() == t.up_projs.size() && t.gate_projs.size() == t.down_projs.size(),
-        "gate/up/down projection lists must be non-empty and equal length (got {}, {}, {})",
-        t.gate_projs.size(),
+        !t.up_projs.empty() && t.up_projs.size() == t.down_projs.size(),
+        "up/down projection lists must be non-empty and equal length (got {}, {})",
         t.up_projs.size(),
         t.down_projs.size());
     TT_FATAL(
-        t.gate_projs.size() == op.experts_per_chip,
+        t.up_projs.size() == op.experts_per_chip,
         "weight-list length ({}) must equal experts_per_chip ({})",
-        t.gate_projs.size(),
+        t.up_projs.size(),
         op.experts_per_chip);
+    TT_FATAL(
+        t.gate_projs.size() == (gated ? t.up_projs.size() : 0),
+        "gate_projs is empty for an ungated activation, else one per expert: expected {}, got {}",
+        gated ? t.up_projs.size() : 0,
+        t.gate_projs.size());
 
     const auto& x_shape = t.x.padded_shape();
-    const auto& gate_shape = t.gate_projs[0].padded_shape();
     const auto& up_shape = t.up_projs[0].padded_shape();
     const auto& down_shape = t.down_projs[0].padded_shape();
 
-    TT_FATAL(
-        x_shape[-1] == gate_shape[-2] && x_shape[-1] == up_shape[-2],
-        "x's last dim {} must match gate/up's K dim ({}, {})",
-        x_shape[-1],
-        gate_shape[-2],
-        up_shape[-2]);
-    TT_FATAL(
-        gate_shape[-1] == up_shape[-1] && gate_shape[-1] == down_shape[-2],
-        "gate/up N ({}) must equal down K ({})",
-        gate_shape[-1],
-        down_shape[-2]);
+    TT_FATAL(x_shape[-1] == up_shape[-2], "x's last dim {} must match up's K dim ({})", x_shape[-1], up_shape[-2]);
+    TT_FATAL(up_shape[-1] == down_shape[-2], "up N ({}) must equal down K ({})", up_shape[-1], down_shape[-2]);
+    if (gated) {
+        const auto& gate_shape = t.gate_projs[0].padded_shape();
+        TT_FATAL(
+            gate_shape[-2] == up_shape[-2] && gate_shape[-1] == up_shape[-1],
+            "gate shape ({}, {}) must match up shape ({}, {})",
+            gate_shape[-2],
+            gate_shape[-1],
+            up_shape[-2],
+            up_shape[-1]);
+    }
     TT_FATAL(down_shape[-1] == x_shape[-1], "down N ({}) must equal x K ({})", down_shape[-1], x_shape[-1]);
 
     constexpr uint32_t TILE = tt::constants::TILE_HEIGHT;
@@ -155,12 +162,11 @@ void UnifiedRoutedExpertFfnDeviceOperation::validate_on_program_cache_miss(
     // contract AND must be identical in shape/dtype to expert 0 (the program is
     // built once for all experts, and the kernels reuse one accessor layout
     // descriptor per role with only the base address varying per expert).
-    for (uint32_t e = 0; e < op.experts_per_chip; ++e) {
-        for (const auto& [name, w, ref] :
-             std::initializer_list<std::tuple<const char*, const ttnn::Tensor&, const ttnn::Tensor&>>{
-                 {"gate_proj", t.gate_projs[e], t.gate_projs[0]},
-                 {"up_proj", t.up_projs[e], t.up_projs[0]},
-                 {"down_proj", t.down_projs[e], t.down_projs[0]}}) {
+    for (const auto& [name, list] : std::initializer_list<std::pair<const char*, const std::vector<ttnn::Tensor>&>>{
+             {"gate_proj", t.gate_projs}, {"up_proj", t.up_projs}, {"down_proj", t.down_projs}}) {
+        for (uint32_t e = 0; e < list.size(); ++e) {
+            const ttnn::Tensor& w = list[e];
+            const ttnn::Tensor& ref = list[0];
             TT_FATAL(w.storage_type() == ttnn::StorageType::DEVICE, "{}[{}] must be on device", name, e);
             TT_FATAL(w.layout() == tt::tt_metal::Layout::TILE, "{}[{}] must be TILE layout", name, e);
             TT_FATAL(
@@ -399,7 +405,7 @@ void UnifiedRoutedExpertFfnDeviceOperation::validate_on_program_cache_miss(
         for (uint32_t e = 0; e < op.experts_per_chip; ++e) {
             for (const auto& [name, b, expected_n] :
                  std::initializer_list<std::tuple<const char*, const ttnn::Tensor&, uint32_t>>{
-                     {"gate_bias", t.gate_biases[e], static_cast<uint32_t>(gate_shape[-1])},
+                     {"gate_bias", t.gate_biases[e], static_cast<uint32_t>(up_shape[-1])},
                      {"up_bias", t.up_biases[e], static_cast<uint32_t>(up_shape[-1])},
                      {"down_bias", t.down_biases[e], static_cast<uint32_t>(down_shape[-1])}}) {
                 TT_FATAL(b.storage_type() == ttnn::StorageType::DEVICE, "{}[{}] must be on device", name, e);
@@ -485,7 +491,8 @@ ttnn::Tensor unified_routed_expert_moe(
     uint32_t max_active_tokens,
     uint32_t l1_end,
     const std::optional<ttnn::Tensor>& x_row_index,
-    uint32_t zero_output_row) {
+    uint32_t zero_output_row,
+    tt::tt_metal::DataType intermediate_dtype) {
     using OperationType =
         ttnn::operations::experimental::deepseek_prefill::unified_routed_expert_ffn::UnifiedRoutedExpertFfnDeviceOperation;
     // Checked here, not in validate_on_program_cache_miss, so it also runs on cache hits: the reader uses
@@ -499,9 +506,13 @@ ttnn::Tensor unified_routed_expert_moe(
             .m_tiles = m_tiles,
             .experts_per_chip = experts_per_chip,
             .x_is_row_major = x_is_row_major,
+            .intermediate_dtype = intermediate_dtype,
             .activation = activation,
             .fuse_bias = !gate_biases.empty(),
             .compute_kernel_config = compute_kernel_config,
+            .fp32_dest_acc_en = compute_kernel_config.has_value() && compute_kernel_config->fp32_dest_acc_en,
+            .math_fidelity = compute_kernel_config.has_value() ? compute_kernel_config->math_fidelity
+                                                               : tt::tt_metal::MathFidelity::LoFi,
             .min_active_tokens = min_active_tokens,
             .max_active_tokens = max_active_tokens,
             .l1_end = l1_end,

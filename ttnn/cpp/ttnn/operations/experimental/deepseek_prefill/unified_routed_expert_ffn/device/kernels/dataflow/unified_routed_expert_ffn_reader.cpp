@@ -14,7 +14,8 @@
 //     gx=0 NoC-mcasts the x K-block to its M-row receivers (in0 mcast);
 //     sender at gy=0 NoC-mcasts the gate+up K-block to its N-col
 //     receivers (in1 mcast). Handshakes are per-K-block ready/valid
-//     sems (in0_*_sem, in1_*_sem).
+//     sems (in0_*_sem, in1_*_sem). UNGATED (one projection) moves only
+//     up: no gate read, multicast or cb_in1_gate, same handshakes.
 //   - Phase 4 (down matmul): per K-block kb, exactly one core in the
 //     M-row (gx==kb) is the "activated sender" — it L1-mcasts its
 //     cb_activated tiles to all M-row cores' cb_in0_down_full (with
@@ -209,10 +210,14 @@ void kernel_main() {
     // gate/up/down accessor LAYOUT descriptors (compile-time). All experts share
     // one layout; the per-expert accessor is built inside the expert loop from
     // the descriptor + that expert's base address (runtime args).
+#ifdef UNGATED
+    constexpr uint32_t up_accessor_offset = x_args.next_compile_time_args_offset();
+#else
     constexpr uint32_t gate_accessor_offset = x_args.next_compile_time_args_offset();
     constexpr auto gate_args = TensorAccessorArgs<gate_accessor_offset>();
 
     constexpr uint32_t up_accessor_offset = gate_args.next_compile_time_args_offset();
+#endif
     constexpr auto up_args = TensorAccessorArgs<up_accessor_offset>();
 
     constexpr uint32_t down_accessor_offset = up_args.next_compile_time_args_offset();
@@ -235,8 +240,14 @@ void kernel_main() {
 
     // Per-expert weight base addresses follow start_addr in three contiguous
     // common-runtime-arg blocks of experts_per_chip each: gate[0..N), up[0..N),
-    // down[0..N). gate_addr(e) = arg[COMMON_WEIGHTS + e], etc.
+    // down[0..N). gate_addr(e) = arg[COMMON_WEIGHTS + e], etc. UNGATED has no gate block.
     constexpr uint32_t COMMON_WEIGHTS = 4;
+#ifdef UNGATED
+    constexpr uint32_t COMMON_UP = COMMON_WEIGHTS;
+#else
+    constexpr uint32_t COMMON_UP = COMMON_WEIGHTS + experts_per_chip;
+#endif
+    constexpr uint32_t COMMON_DOWN = COMMON_UP + experts_per_chip;
 
 #ifdef FUSE_BIAS
     // gpt-oss expert biases. CT bias CB ids + accessor descriptors follow the
@@ -244,7 +255,7 @@ void kernel_main() {
     // three further runtime-arg blocks (gate_bias[0..N), up_bias, down_bias)
     // starting at COMMON_BIAS. Read per expert in the loop, added by the compute
     // kernel (gate/up before the activation, down after the down matmul).
-    constexpr uint32_t COMMON_BIAS = COMMON_WEIGHTS + 3 * experts_per_chip;
+    constexpr uint32_t COMMON_BIAS = COMMON_DOWN + experts_per_chip;
     constexpr uint32_t bias_cb_offset = start_args.next_compile_time_args_offset();
     constexpr uint32_t cb_gate_bias = get_compile_time_arg_val(bias_cb_offset + 0);
     constexpr uint32_t cb_up_bias = get_compile_time_arg_val(bias_cb_offset + 1);
@@ -262,7 +273,7 @@ void kernel_main() {
     constexpr uint32_t COMMON_ROW_IDX = COMMON_BIAS + 3 * experts_per_chip;
 #else
     constexpr uint32_t idx_rows_accessor_offset = start_args.next_compile_time_args_offset();
-    constexpr uint32_t COMMON_ROW_IDX = COMMON_WEIGHTS + 3 * experts_per_chip;
+    constexpr uint32_t COMMON_ROW_IDX = COMMON_DOWN + experts_per_chip;
 #endif
     // x_row_index (x_indexed): one ROW_MAJOR page of UINT32 x-row ids, read in per-chunk slices.
     uint32_t row_idx_l1 = 0;
@@ -282,7 +293,9 @@ void kernel_main() {
     // D2.0 CircularBuffer wrappers for method-form access. Compile-time CB
     // indices are unchanged.
     CircularBuffer cb_in0_x_obj(cb_in0_x);
+#ifndef UNGATED
     CircularBuffer cb_in1_gate_obj(cb_in1_gate);
+#endif
     CircularBuffer cb_in1_up_obj(cb_in1_up);
     CircularBuffer cb_in1_down_obj(cb_in1_down);
     CircularBuffer cb_in0_down_full_obj(cb_in0_down_full);
@@ -418,7 +431,9 @@ void kernel_main() {
     const volatile tt_l1_ptr uint32_t* start_ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(start_l1);
 
     const uint32_t x_tile_bytes = get_tile_size(cb_in0_x);
+#ifndef UNGATED
     const uint32_t gate_tile_bytes = get_tile_size(cb_in1_gate);
+#endif
     const uint32_t up_tile_bytes = get_tile_size(cb_in1_up);
     const uint32_t down_tile_bytes = get_tile_size(cb_in1_down);
 
@@ -448,13 +463,12 @@ void kernel_main() {
     for (uint32_t local_expert_id = 0; local_expert_id < experts_per_chip; ++local_expert_id) {
         // Per-expert weight accessors, built from the shared layout descriptors
         // and this expert's base addresses (runtime-arg arrays after start).
-        const uint32_t gate_addr_e =
-            get_common_arg_val<uint32_t>(COMMON_WEIGHTS + 0 * experts_per_chip + local_expert_id);
-        const uint32_t up_addr_e =
-            get_common_arg_val<uint32_t>(COMMON_WEIGHTS + 1 * experts_per_chip + local_expert_id);
-        const uint32_t down_addr_e =
-            get_common_arg_val<uint32_t>(COMMON_WEIGHTS + 2 * experts_per_chip + local_expert_id);
+#ifndef UNGATED
+        const uint32_t gate_addr_e = get_common_arg_val<uint32_t>(COMMON_WEIGHTS + local_expert_id);
         const auto gate_acc = TensorAccessor(gate_args, gate_addr_e, gate_tile_bytes);
+#endif
+        const uint32_t up_addr_e = get_common_arg_val<uint32_t>(COMMON_UP + local_expert_id);
+        const uint32_t down_addr_e = get_common_arg_val<uint32_t>(COMMON_DOWN + local_expert_id);
         const auto up_acc = TensorAccessor(up_args, up_addr_e, up_tile_bytes);
         const auto down_acc = TensorAccessor(down_args, down_addr_e, down_tile_bytes);
 
@@ -687,7 +701,9 @@ void kernel_main() {
                 }
             }
             x_stage_obj.reserve_back(g_in0_block_tiles_max);
+#ifndef UNGATED
             cb_in1_gate_obj.reserve_back(g_in1_block_num_tiles);
+#endif
             if constexpr (reader_mcasts_up) {
                 cb_in1_up_obj.reserve_back(g_in1_block_num_tiles);
             }
@@ -840,9 +856,6 @@ void kernel_main() {
                     in1_ready_sem.set(0);
                 }
 
-                // DRAM read gate region first.
-                uint32_t l1_w_gate = cb_in1_gate_obj.get_write_ptr();
-                const uint32_t gate_block_start = l1_w_gate;
                 // N-OOB hidden padding columns (col >= N_gate_tiles_full == down's K_down_tiles)
                 // are left UNWRITTEN: their gate output lands on a down K position the down
                 // matmul never reduces (see the compute's real_k_tiles bound), so the stale L1
@@ -850,6 +863,10 @@ void kernel_main() {
                 const uint32_t gate_col0 = my_nt_gu * per_core_N_gu;
                 const uint32_t gate_col_end =
                     (gate_col0 + per_core_N_gu < N_gate_tiles_full) ? gate_col0 + per_core_N_gu : N_gate_tiles_full;
+#ifndef UNGATED
+                // DRAM read gate region first.
+                uint32_t l1_w_gate = cb_in1_gate_obj.get_write_ptr();
+                const uint32_t gate_block_start = l1_w_gate;
                 for (uint32_t k = 0; k < in0_block_w_gu; ++k) {
                     GuRuns::read(
                         noc_read,
@@ -862,6 +879,7 @@ void kernel_main() {
                         gate_tile_bytes);
                     l1_w_gate += per_core_N_gu * gate_tile_bytes;
                 }
+#endif
                 // `up` slot. LEGACY: reader reads it on NoC 0. UP_SPLIT: writer
                 // already read it on NoC 1; reader just takes the L1 start and
                 // waits on up_done (below) before mcasting.
@@ -903,6 +921,7 @@ void kernel_main() {
                 // locally-read weights go straight to compute via cb_push_back.
                 // IN1_WRITER_MCAST moves this whole multicast to the writer's NoC 1.
                 if (!writer_mcasts_in1 && in1_num_receivers > 0) {
+#ifndef UNGATED
                     const uint32_t gate_block_bytes = g_in1_block_num_tiles * gate_tile_bytes;
                     // The LAST in1 data multicast before the in1_valid sem must
                     // be linked=true so the (posted) valid-sem multicast travels
@@ -928,6 +947,7 @@ void kernel_main() {
                          .noc_x_end = in1_mcast_nx_end,
                          .noc_y_end = in1_mcast_ny_end},
                         /*linked=*/true);
+#endif
 
                     if constexpr (reader_mcasts_up) {
                         const uint32_t up_block_bytes = g_in1_block_num_tiles * up_tile_bytes;
@@ -944,7 +964,9 @@ void kernel_main() {
                             /*linked=*/true);
                     }
                 }
+#ifndef UNGATED
                 cb_in1_gate_obj.push_back(g_in1_block_num_tiles);
+#endif
                 if constexpr (reader_mcasts_up) {
                     cb_in1_up_obj.push_back(g_in1_block_num_tiles);
                 }
@@ -968,7 +990,9 @@ void kernel_main() {
             }
             if (!is_in1_sender) {
                 in1_valid_sem.wait(IN1_VALID);
+#ifndef UNGATED
                 cb_in1_gate_obj.push_back(g_in1_block_num_tiles);
+#endif
                 if constexpr (reader_mcasts_up) {
                     cb_in1_up_obj.push_back(g_in1_block_num_tiles);
                 }
