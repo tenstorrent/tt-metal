@@ -81,6 +81,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--gold", default="decode_P200_T8")
     ap.add_argument("--T", type=int, default=4)
+    ap.add_argument("--prefill-only", action="store_true", help="only the generator prefill's last-token KL vs golden")
     a = ap.parse_args()
     gd = f"{GROOT}/{a.gold}"
     idx = json.load(open(f"{gd}/index.json"))
@@ -121,6 +122,14 @@ def main():
             ds.set_input = orig_set_input
             print(f"[gengold] {mode}: " + " | ".join(out))
 
+        if a.prefill_only:
+            r = Req(ids[:P], Alloc(64), 1)
+            cuts = list(range(0, P, GC.VB)) + [P]
+            for s, e in zip(cuts[:-1], cuts[1:]):
+                lg = prefill(gen, 1, r, 0, s, e, final=e == P)
+            kl, t1, g1 = kl_top1(lg.flatten(), fin["logits"][0])
+            print(f"[gengold] PREFILL-ONLY P={P}: KL {kl:.4f} top-1 {t1}/{g1}")
+            return
         S0, big = snapshot(gen)
         print(f"[gengold] probe: {len(S0)} decode io tensors checksummed ({big} larger ones skipped)")
         # the golden state's pages: the request's page table (slot 0) as the device block table
