@@ -670,7 +670,7 @@ class TestStageOrder(unittest.TestCase):
         def opened(_tt_metal, _cfg, phase, *_a, **_kw):
             phase.add(Check(name=END_FABRIC, status="PASS", ip="eth"))
 
-        for label, kw, resets in (
+        for label, kw, n_resets in (
             ("default", {}, 1),
             ("--skip-reset", {"skip_reset": True}, 0),
             ("--skip-triage", {"skip_triage": True}, 0),
@@ -682,7 +682,7 @@ class TestStageOrder(unittest.TestCase):
                 _rc, report = run_weekly(
                     tt_smi_path="/usr/bin/true", skip_qsfp_tests=True, skip_sys_triage=True, hook="H", **kw
                 )
-                self.assertEqual((post.call_count, end.call_count), (resets, 1))
+                self.assertEqual((post.call_count, end.call_count), (n_resets, 1))
                 self.assertIn(END_FABRIC, [c["name"] for c in report["phases"]["post_test_reset"]["checks"]])
                 self.assertIn(("H", "stage-start", "end"), [c.args[:3] for c in hook.call_args_list])
 

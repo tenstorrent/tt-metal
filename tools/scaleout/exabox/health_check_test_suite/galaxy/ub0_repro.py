@@ -1761,7 +1761,7 @@ def heavy_op(a, ttnn, torch, mesh, x, w, cq1=None, fabric=True, cq_why=None):
     ax = 1 if len(shape) == 2 and shape[1] <= shape[0] else 0  # the 4-way axis (axis 1 of 8x4), in-box links only
     off = {}  # extra -> why it is off
     if not fabric:
-        off["all_gather"] = "all_gather off: no fabric (--topo none)"
+        off["all_gather"] = "all_gather off: no fabric"
     lin = getattr(getattr(ttnn, "Topology", None), "Linear", None)
 
     def ag():

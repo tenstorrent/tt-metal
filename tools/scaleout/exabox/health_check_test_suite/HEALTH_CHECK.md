@@ -213,9 +213,9 @@ adds the same on every tier. `run_health_check.py` gives each of these tiers its
 timeout for that: 120 min for `daily`, 240 for `weekly`, 300 for `full` (30 for
 the other tiers).
 
-`--skip-tests` skips the load with the other tests. The flags in
-[Flags](#flags) change single values of the plan; on a tier without the load
-they are an error. Each step prints its plan line to stderr as it starts and
+`--skip-tests` skips the load with the other tests. `--trays` (see
+[Flags](#flags)) loads only some trays; on a tier without the load it is an
+error. Each step prints its plan line to stderr as it starts and
 writes its log to `logs/galaxy/busbar/<step>/busbar_<step>.log`, the pair
 tests theirs under `logs/galaxy/links/`. The steps `weekly` runs, for example:
 

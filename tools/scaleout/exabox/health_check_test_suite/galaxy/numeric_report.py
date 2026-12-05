@@ -15,7 +15,7 @@ Lines (one per mismatched chip, then one per clean tray; chips summed over every
   NUMERIC WARN tray N (<BDFs>): ...         a burst's checked outputs left unread (budget spent or checks off,
                                           ub0_repro.py result['burst']['numeric_skipped'])
   NUMERIC ERROR <try>: <why>                a check that could not run (the chip is not blamed)
-  NUMERIC: not checked (...)                no try wrote a numeric section (all-gather load, TRAY_NUMERIC=0, ...)
+  NUMERIC: not checked (...)                no try wrote a numeric section (TRAY_NUMERIC=0, ...)
 """
 import glob
 import json
@@ -130,7 +130,7 @@ def lines(paths):
     tries, chips, errors = collect(paths)
     if not tries:
         return [
-            "NUMERIC: not checked (no try wrote a numeric result: all-gather load, TRAY_NUMERIC=0, or no burst ended)"
+            "NUMERIC: not checked (no try wrote a numeric result: TRAY_NUMERIC=0, or no burst ended)"
         ]
     out = []
     fails = sorted(
