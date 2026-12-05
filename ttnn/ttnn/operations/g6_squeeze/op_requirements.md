@@ -28,7 +28,7 @@
 - **Regime**: R-copy-bank — one program, reader → `cb_stage` → writer, bank-local coalesced blocks
 - **Golden baseline**: 21 / 21 SUPPORTED cells passing (verifier CLI: supported_pass 21, every loud category 0). The 14 regression tests are `no_axes_found`; 9 pass, and 5 refusal tests fail **only** under the eval runner's L1-capture harness (`peak_total=0` when the op correctly refuses before allocating) — they pass under `run_safe_pytest.sh` (see verification_report.md).
 
-### [ ] Refinement 1 — Speed up the perf-flagged TILE profile (c1)
+### [x] Refinement 1 — Speed up the perf-flagged TILE profile (c1)
 
 **Type**: perf
 
@@ -41,6 +41,8 @@ No SUPPORTED change. The same streaming path serves c5, c20/c21, c22 and the lar
 **Verifier notes**: Ledger finding folded here: on single-block cores the second slot (~112 KiB/core on c1) is dead capacity — the Overlap-lamp split (`block_pages = ceil(share / k)`) both trims it and buys overlap; settle the footprint by measurement, not by the budget. Keep the knobs single-sourced in `g6_squeeze_program_descriptor.py` (block_pages derived once, CT arg to both kernels); a new knob (trid depth, cores-per-bank) is one host constant, never a literal restated in a kernel. Any knob that changes the program must stay in the descriptor-cache key (`_cache_key`, BB-07). Re-check BB-05 (≤ 1 347 776 B L1) and BB-17 (few rectangular core ranges) for any core-count change.
 
 **Done when**: measured device-kernel ns on c1 improves over 66.5 µs (bit-exact, golden green); no regression across the guard set — c22 (large TILE), c18 (tiny TILE), c6 (small RM), c28 (large RM), c17 (one page).
+
+**Outcome**: c1 68.2 → ~59–62 µs (same-session A/B, BH p150, 110 cores; 25.2 MB at ≈420 GB/s), bit-exact, golden 21/21. Lever that won: `BANK_RUN_BYTES = 2048` — page order = superblocks of `run_pages·NB` page ids walked bank-major, so each core sweeps all 8 banks in 2 KiB coalesced runs instead of streaming one bank (c1 −12%, c22 290 → 238 µs, c5 76 → 66, c20 278 → 233, c28 3.42 → 2.41 ms, c29 1.68 → 1.22 ms, c27 1.66 → 1.22 ms, c14 780 → 613 µs, c12 368 → 311 µs, c10 94 → 81 µs, c7 23.4 → 21.1, c18 1.44 → 1.33, c6 2.94 → 2.87, c17 unchanged ≈8.8). Run sweep on c28: 1 KiB 2.51 / 2 KiB 2.40 / 4 KiB 2.54 / 8 KiB 2.75 / 32 KiB 2.99 ms. Plus `MIN_BLOCKS_PER_CORE = 2` (both slots live, c1 ≈ −4%, neutral elsewhere, halves the c1 footprint). Measured nulls: `MIN_BLOCKS_PER_CORE` × `STAGE_DEPTH` sweep 1–56 × 2–8 on the Phase-0 order (flat/worse), posted writes (flat; reverted for BB-03 completion semantics); `INTERLEAVE_BANKS_OVER_CORES` is now ±3% (kept on). Bottleneck now: DRAM — ablation on c1 gives read-only 33 µs (≈380 GB/s), write-only 42 µs (≈300 GB/s), full 59–62 µs, i.e. the write half binds and the combined rate is ≈82% of the 512 GB/s nominal. Next would be the write path (write ordering across banks / per-bank NoC endpoint choice); not tried here because writes alone already sit near the measured DRAM write rate. Refinement 3's c28 target (≤1.35× of 2.10 ms ≈ 2.84 ms) is already met at 2.41 ms.
 
 ### [ ] Refinement 2 — Speed up the perf-flagged ROW_MAJOR profile (c6)
 

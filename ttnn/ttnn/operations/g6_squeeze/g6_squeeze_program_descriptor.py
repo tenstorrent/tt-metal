@@ -4,9 +4,11 @@
 """g6_squeeze program descriptor — R-copy-bank (op_design.md → Blocking Model).
 
 One CB (`cb_stage`), a reader (NCRISC/NoC0) and a writer (BRISC/NoC1) over the whole
-grid. The flat page sequence is enumerated in bank-major order q and split into
-contiguous q-ranges across cores; inside a core the range is cut into blocks of at
-most `block_pages` bank-local consecutive pages (one NoC read + one NoC write each).
+grid. The flat page sequence is enumerated in order q (superblocks of run_pages·NB page
+ids, each walked bank-major — see kernels/g6_squeeze_schedule.hpp) and split into
+contiguous q-ranges across cores; inside a core the range is cut into blocks of at most
+`block_pages` pages (one CB slot, one read barrier / write flush), each block moved as
+bank-local runs of <= run_pages pages (one NoC read + one NoC write per run).
 """
 
 from pathlib import Path
@@ -21,12 +23,21 @@ STAGE_BUDGET_BYTES = 1 << 20
 # Slots in cb_stage: reader fills slot k+1 while writer drains slot k.
 STAGE_DEPTH = 2
 # Minimum number of blocks per core (Overlap lamp). 1 = design Phase 0: the coarsest
-# block (whole per-core share if it fits the stage budget).
-MIN_BLOCKS_PER_CORE = 1
+# block (whole per-core share if it fits the stage budget). 2 (Refinement 1): both
+# cb_stage slots live on every core so read and write overlap; c1 ~-4%, others neutral.
+MIN_BLOCKS_PER_CORE = 2
 # Core-assignment order of the bank-major q-ranges (Bank-stagger lamp):
 #   False = q-range k on the k-th core of the row-wise split (neighbouring cores share a bank);
 #   True  = q-ranges transposed over the cores so neighbouring cores sit on different banks.
 INTERLEAVE_BANKS_OVER_CORES = True
+# Bank-run length of the page order, in bytes (Bank-spread lamp, g6_squeeze_schedule.hpp):
+# the page range is cut into superblocks of run_pages * NB page ids (run_pages =
+# max(1, BANK_RUN_BYTES // aligned_page)), each walked bank-major, so every core's range
+# sweeps all NB banks in coalesced runs of <= run_pages pages instead of streaming one bank.
+# 0 = one superblock = pure bank-major order (Phase 0 schedule: longest runs, 1-2 banks/core).
+# Measured on BH p150 / 110 cores (Refinement 1): 2 KiB runs win on TILE (c1 -12%, c22 -18%)
+# and RM (c28 -30%); 1 KiB / 4 KiB / 8 KiB / 32 KiB runs are slower on c28.
+BANK_RUN_BYTES = 2048
 
 CB_STAGE = 0
 
@@ -35,6 +46,10 @@ def _block_pages(pages_per_core_max: int, aligned_page: int) -> int:
     by_budget = STAGE_BUDGET_BYTES // (STAGE_DEPTH * aligned_page)
     by_share = -(-pages_per_core_max // MIN_BLOCKS_PER_CORE)
     return max(1, min(by_share, by_budget))
+
+
+def _run_pages(aligned_page: int) -> int:
+    return 0 if BANK_RUN_BYTES == 0 else max(1, BANK_RUN_BYTES // aligned_page)
 
 
 def _core_order(cores, device):
@@ -78,6 +93,8 @@ def _cache_key(input_tensor: ttnn.Tensor):
         str(input_tensor.memory_config()),
         input_tensor.buffer_num_pages(),
         input_tensor.buffer_aligned_page_size(),
+        # Host knobs that shape the program (so a knob turn never hits a stale program).
+        (STAGE_BUDGET_BYTES, STAGE_DEPTH, MIN_BLOCKS_PER_CORE, INTERLEAVE_BANKS_OVER_CORES, BANK_RUN_BYTES),
     )
 
 
@@ -145,7 +162,7 @@ def _build_descriptors(input_tensor: ttnn.Tensor, output_tensor: ttnn.Tensor):
         q_start += per_core
     assert q_start == num_pages
 
-    common_ct = [CB_STAGE, aligned_page, num_pages, block_pages]
+    common_ct = [CB_STAGE, aligned_page, num_pages, block_pages, _run_pages(aligned_page)]
 
     reader_ct = list(common_ct)
     reader_ct.extend(ttnn.TensorAccessorArgs(input_tensor).get_compile_time_args())
