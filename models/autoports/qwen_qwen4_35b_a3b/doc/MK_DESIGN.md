@@ -888,6 +888,12 @@ earlier in the same program); NCRISC waits, then releases the TRISC through a 1-
   rebuild after a recipe change (GDN in_perm, 5175aa01903): 175 s for all 40 layers (one devjob, head fresh and
   skipped); the first build was 141 s. Any change to GdnLayerWeights / QsaLayerWeights.load or a stage's weight layout
   makes load_layer raise StaleCache until rebuilt (`python -m ...tt.weight_cache build`).
+  The cache is shared and follows HEAD: a device job from an older snapshot fails with StaleCache as soon as any
+  agent rebuilds it for a newer layout (2026-12-05: an A/B series pinned to 23f38ad9c4f ran its flag-off half at
+  14:01Z, the cache was rebuilt for a new pg_down layout, and the flag-on half failed at 15:38Z). So an A/B or gate
+  series (on vs off, tie gates) runs as ONE devjob on one current snapshot (a driver that runs the cases back to back
+  under the one board lock, e.g. snap_hd/hdbatch.py), not as separate jobs pinned to an old rev; separate jobs also
+  each wait for the (non-FIFO) lock and can straddle a cache rebuild.
 - GDN in the layer: in_perm (fp32 in_buf, w_in columns permuted: no reader scatter, ~4 us); GDN also on the reader
   rectangles' idle cores (MkBuilder.rect_idle_cores; the MoE router's cores reserved first). Tiny tiles at B = 1
   (TR 1): the GDN reader's 64-B chunks hold both bf16 face rows (fixed in f37c0c19428 / 76f19b7a1a5).
