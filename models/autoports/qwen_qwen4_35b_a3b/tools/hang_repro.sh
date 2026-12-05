@@ -35,7 +35,7 @@ run_case() {  # name, command...: the case's output goes to the job log (devjob'
     if [ $triaged = 0 ] && [ $age -ge "$STALL_S" ]; then
       triaged=1
       echo "[stall] $name: no output for ${age} s: live tt-triage -> $OUT/${name}_triage.*"
-      timeout 150 python3 tools/tt-triage.py --disable-progress --disable-colors \
+      timeout 150 python3 /home/ubuntu/bringup/tt-metal/tools/tt-triage.py --disable-progress --disable-colors \
         --llm-output-path="$OUT/${name}_triage.csv" --triage-summary-path="$OUT/${name}_triage_summary.txt" \
         > "$OUT/${name}_triage.txt" 2>&1
       echo "[stall] tt-triage rc=$? ($(wc -l < "$OUT/${name}_triage.txt") lines)"
