@@ -26,3 +26,11 @@
 - Golden test progress: 21/21 (the default program is identical to Refinement 1's; the unit suite was re-run and passes).
 - Issues encountered: None.
 - Tests added: none (the existing `test_g6_squeeze_perf_sweep.py` drives the new knob through `G6_SWEEP=MIN_BYTES_PER_CORE=...`).
+
+## Refinement 3 — Speed up the large members of the flagged ROW_MAJOR class (c28)
+- Date: 2026-12-05
+- What was done: Changed no code; the verifier note asks for this when Refinement 1 has already brought c28 within 1.35× of its bound. Measured c28 on the current tree: 2.41 ms. That is down from 3 517 µs and is 1.15× of the 2.10 ms nominal bound, the gain coming from Refinement 1's 2 KiB all-bank runs plus 2 blocks per core. Ran the refinement's suggested block × depth co-tune on the Refinement-1 page order through `test_g6_squeeze_perf_sweep.py`. Settings (STAGE_DEPTH, STAGE_BUDGET_BYTES): (2, 1 MiB), (3, 1 MiB), (4, 1 MiB), (8, 1 MiB), (4, 256 KiB), (2, 256 KiB), (2, 1.25 MiB), and (2, 1 MiB) with MIN_BLOCKS_PER_CORE=1. Results were 2.388–2.425 ms, all within noise (measured null), so the defaults stay. Bottleneck: the DRAM rate (≈447 GB/s combined), with the write half binding, as the c1 and c6 ablations found. Next lever would be the write path (trid double-issue on writes, write order across banks).
+- Accuracy achieved: bit-exact (torch.equal on the int16 view) for every swept config on c28; PCC=1.0, relative RMS=0.
+- Golden test progress: 21/21 (the program is unchanged since Refinement 2).
+- Issues encountered: None.
+- Tests added: none (the sweep uses the existing test_g6_squeeze_perf_sweep.py).
