@@ -43,6 +43,7 @@ ENV_CAPDEFER = "DNIJ_CAPTURE_DEFER"
 # synchronized ONCE, and the same host rows are assembled from them. 0 = as before. DNIJ_CAPTURE_BATCH_CHECK=1 (device tests):
 # each batched piece is compared with the old path's read of the same device tensor, and a mismatch raises.
 ENV_CAPBATCH, ENV_CAPBATCH_CHECK = "DNIJ_CAPTURE_BATCH", "DNIJ_CAPTURE_BATCH_CHECK"
+ENV_CAPTIME = "DNIJ_CAPTURE_TIMING"  # 1: a log line a captured chunk with its read-back time (diagnosis; no extra sync)
 ENV_PROFILE = (
     "DNIJ_RESTORE_PROFILE"  # 1: fenced per-stage restore timings, one log line a restore (diagnosis only: adds syncs)
 )
@@ -270,6 +271,7 @@ class HostPrefix:
         if self._capbatch and not self._capdefer:
             raise ValueError(f"{ENV_CAPBATCH}=1 batches the deferred capture's reads: it needs {ENV_CAPDEFER}=1")
         self._capbatch_check = _flag(ENV_CAPBATCH_CHECK, "0")
+        self._captime = _flag(ENV_CAPTIME, "0")
         self.capture_dev = {}
         mib = int(os.environ.get(ENV_DEVCACHE, "0"))
         self.devcache = _DevCache(mib << 20) if mib > 0 else None
@@ -409,10 +411,12 @@ class HostPrefix:
                 self.capture = {} if entry is None and self.store.no_chunks is None else None
                 self.flush(slot)
                 rt._compute(inp, kv, slot, start, end, last, burst_last)
+                t_cap = time.perf_counter()
                 if self.capture is not None and self._capbatch:
                     parts = self._capture_batched(kv, slot, end)
                     if parts is None:
                         return False  # cannot vouch for a complete private carry
+                    self._capture_timed(t_cap, start, end, "batched")
                     self.store.put(h, parent, start, end, ids, parts, stamp)
                     self.chain[slot] = (end, h, stamp)
                     return hit
@@ -427,6 +431,7 @@ class HostPrefix:
                             if c.snap_missing is not None or not c.ring.holds(end - 192, end):
                                 return False  # cannot vouch for a complete private carry
                             parts.append(c._ring_natural(end - 192, end))
+                    self._capture_timed(t_cap, start, end, "blocking" if self._capdefer else "inline")
                     self.store.put(h, parent, start, end, ids, parts, stamp)
             self.chain[slot] = (end, h, stamp)
             return hit
@@ -434,6 +439,16 @@ class HostPrefix:
             if self.capture_dev:
                 self._drain_capture(keep=False)
             self.capture = None
+
+    def _capture_timed(self, t0, start, end, how) -> None:
+        """ENV_CAPTIME: one log line a captured chunk, the host time from the end of the chunk's dispatch until its record's
+        pieces are on the host (no extra sync: the reads wait out the chunk's device work either way)."""
+        if self._captime:
+            from loguru import logger
+
+            logger.info(
+                f"[dnij host-prefix] capture [{start}, {end}) read-back {(time.perf_counter() - t0) * 1e3:.1f} ms ({how})"
+            )
 
     def _capture_batched(self, kv, slot, end):
         """ENV_CAPBATCH: the record's pieces, in ``run``'s order (each source's ckv and key rows, then each window layer's
