@@ -37,3 +37,12 @@ Totals per call (per device): DRAM read `P·A`, DRAM write `P·A` (c1: 12 582 91
 
 - `MIN_BLOCKS_PER_CORE` (Overlap lamp) only lowers `block_pages`, so the footprint bound above is unchanged. Default 1 measured best or tied with bank interleaving on (c1/c22/c28 sweep over 1/4/8 blocks, depth 2/3/4).
 - Core assignment: `INTERLEAVE_BANKS_OVER_CORES = True` transposes the bank-major q-ranges over the row-wise core list so neighbouring cores read different banks. Kernel groups and CB core ranges are unchanged; only which core runs which q-range moves. DRAM crossings are unchanged (1 read + 1 write per page).
+
+## Verifier audit (Phase 0)
+
+- **Currency**: one CB declared (`cb_stage`, index 0, `STAGE_DEPTH · block_pages · A`); the row matches the code. Measured L1 peaks (golden L1 capture) equal the formula: c1 229 376 B (2·56·2048), c18 4 096 B, c17 524 288 B, the big RM cases 1 048 576 B (= `STAGE_BUDGET_BYTES`). All ≤ 1 347 776 B (BB-05).
+- **Capacity vs live set**: the second slot is live only on a core that issues ≥2 blocks. When a core's whole share fits one block (c1: 56 tiles/core, c2, c5, c22 at `MIN_BLOCKS_PER_CORE = 1`) it holds one block, *except* on the cores whose q-range crosses a bank boundary (≤ NB−1 of them), which issue two segments. A CB has one size across its core range, so those cores set the depth for all cores: `STAGE_DEPTH = 2` is justified by the straddling cores (and by every multi-block core on the large cases), not by slack. Trimming the idle slot on the single-block cores (≈112 KiB/core on c1) needs a per-core block split (e.g. `block_pages = ceil(share/2)` with depth 2, which is the Overlap lamp); folded into op_requirements Refinement 1, where the same knob is tuned.
+- **Page format**: dataflow-only byte payload, never traverses DEST; `fp32_dest_acc_en` does not exist for this op. No finding.
+- **Disjoint lifetime**: single CB. No pairs.
+- **Bounds**: every symbol is bounded; the total is closed-form and capped by `STAGE_BUDGET_BYTES`.
+- **Traffic**: 1 read + 1 write per page, as implemented. Cheapest split (R-view, 0 crossings) is a `deferred` regime row with a positive reason (no legal Python route to a metadata view that is not a ttnn op call; lead question Q1).

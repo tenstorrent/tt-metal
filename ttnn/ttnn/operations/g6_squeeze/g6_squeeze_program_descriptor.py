@@ -47,6 +47,8 @@ def _core_order(cores, device):
     n = len(cores)
     if not INTERLEAVE_BANKS_OVER_CORES or n <= 1:
         return list(cores)
+    # Perf-only heuristic: the kernel's bank mapping uses NUM_DRAM_BANKS (correctness never
+    # depends on this value). dram_grid_size().x equals it on WH (12) and BH (8).
     num_banks = device.dram_grid_size().x
     per_bank = -(-n // num_banks)
     keys = sorted(range(n), key=lambda k: (k % per_bank, k // per_bank))
@@ -56,7 +58,42 @@ def _core_order(cores, device):
     return order
 
 
+# BB-07: the program description is built once per call signature. The cache holds the
+# kernel + CB descriptors; a repeat call only rewrites the two buffer addresses (the only
+# per-call values, carried as common runtime args) and wraps them in a fresh ProgramDescriptor.
+_DESCRIPTOR_CACHE = {}
+
+
+def _cache_key(input_tensor: ttnn.Tensor):
+    device = input_tensor.device()
+    grid = device.compute_with_storage_grid_size()
+    # Everything the program depends on: page geometry (from shape, padded shape, layout and
+    # dtype), placement, and the grid. `dim` does not reach the program (storage condition).
+    return (
+        device.id(),
+        (grid.x, grid.y),
+        tuple(input_tensor.padded_shape),
+        input_tensor.dtype,
+        input_tensor.layout,
+        str(input_tensor.memory_config()),
+        input_tensor.buffer_num_pages(),
+        input_tensor.buffer_aligned_page_size(),
+    )
+
+
 def create_program_descriptor(input_tensor: ttnn.Tensor, output_tensor: ttnn.Tensor) -> ttnn.ProgramDescriptor:
+    key = _cache_key(input_tensor)
+    cached = _DESCRIPTOR_CACHE.get(key)
+    if cached is None:
+        cached = _build_descriptors(input_tensor, output_tensor)
+        _DESCRIPTOR_CACHE[key] = cached
+    reader, writer, cb_stage = cached
+    reader.common_runtime_args = [input_tensor.buffer_address()]
+    writer.common_runtime_args = [output_tensor.buffer_address()]
+    return ttnn.ProgramDescriptor(kernels=[reader, writer], semaphores=[], cbs=[cb_stage])
+
+
+def _build_descriptors(input_tensor: ttnn.Tensor, output_tensor: ttnn.Tensor):
     num_pages = input_tensor.buffer_num_pages()
     aligned_page = input_tensor.buffer_aligned_page_size()
     # Storage condition (validated) makes the page geometry identical on both sides.
@@ -132,4 +169,4 @@ def create_program_descriptor(input_tensor: ttnn.Tensor, output_tensor: ttnn.Ten
         config=ttnn.WriterConfigDescriptor(),
     )
 
-    return ttnn.ProgramDescriptor(kernels=[reader, writer], semaphores=[], cbs=[cb_stage])
+    return reader, writer, cb_stage
