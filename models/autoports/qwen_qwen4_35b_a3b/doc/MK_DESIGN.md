@@ -1357,7 +1357,8 @@ earlier in the same program); NCRISC waits, then releases the TRISC through a 1-
     than the scatter. The scatter (one pass over every key, plus the 1024-bin prefix per segment) therefore sits on
     the critical path in place of the plain pass and costs more than it. Stays off. Not explained: why B=16 32K pays
     +41 when B=16 4K pays +10.
-- QSA stage floor breakdown at 32K (paper; measured = qsa_bk flag-off phases, layer core list, latest core, µs from
+- QSA stage floor breakdown at 32K (probe-build estimate: debug-ts phases of the standalone layer-cfg build; the
+  keep / flip decisions use the traced 40-layer us/step; paper; measured = qsa_bk flag-off phases, layer core list, latest core, µs from
   kernel start; per chip, 512 GB/s DRAM, AICLK 1.35 GHz):
 
   | part | B=8 (59 cores, NS 51) measured / floor | B=16 (43 cores, NS 43) measured / floor |
