@@ -128,6 +128,14 @@ class Qwen4TTForCausalLM:
             m = GC.dram_plan_measured(
                 seqs, max_ctx=int(max_model_len or 65536)
             )  # raises when there is no measurement: never the static plan (OOMs)
+            if _PREFIX_CACHING:
+                # mamba_cache_mode align: vLLM's MambaSpec sizing gives each running request 2 state blocks per GDN
+                # group instead of 1 (pfx_val 14:00Z: 715 blocks for pool 616448 = 602 + 16 x 7 + 1, vs 705 = 640 +
+                # 16 x 4 + 1 in mode none, where the measurement was taken). The measurement holds for its total block
+                # count, so the pool gives up the extra blocks: same total for the same headroom
+                extra = seqs * (GC.N_GDN // GC.N_QSA) * GC.VB
+                m["align_extra_tokens"] = extra
+                m["pool_tokens"] = max(0, (m["pool_tokens"] - extra) // GC.VB * GC.VB)
             logger.info(f"Qwen4 DRAM plan (measured, per chip): {m}")
             if max_model_len and m["pool_tokens"] < int(max_model_len):
                 raise ValueError(f"KV pool {m['pool_tokens']} tokens < max_model_len {max_model_len} ({m})")
