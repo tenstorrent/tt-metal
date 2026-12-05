@@ -1,0 +1,63 @@
+RULE-PIN.txt  task #1321 (FastH3), part of order o496 (message id 3142, chat c3897f6)
+Written 03:30 PST 2026-12-05, before any clip of this task exists and before any clip or figure of the chat's
+batch (/home/smarton/chat-run/cb/b1/) is opened by this task. Known beforehand, from the task's text only: on the
+chat's measure Console's frame 0 reads about 1.34 times the picture and our pinned frame 0 about 1.05 (true units).
+This file is not rewritten after a result.
+
+WHAT IS RENDERED
+  LightX2V on base H3 (4 forwards, shift 6/3, strength 1.0), start-picture clips of the hedgehog case ex4, 10 s
+  (243 frames) 1344x768, seeds 44, 42, 43, on blx04, ltx-rt tip. Adapter v1.3 (ours); adapter v1.2 (Console's file)
+  from the same start noise if its weights can be built. The lossless yuv420p frames are kept as decoded.
+  Exports of the v1.3 frames with a copy of serving's functions (ltx-server main aca13af825f1):
+    pin    level match, then the picture pinned as frame 0 with the 8-frame hand-off (as served)
+    nopin  level match only (serving's test option nopin)
+    raw    the frames as decoded (as Console shows them)
+  each at x264 veryfast crf 17 mbtree=0; raw also at crf 23 ultrafast (raw23) to sit beside Console's clips.
+
+FIGURES (per export and seed; frames 0, 1, 4, 8, 24, 120)
+  D   the chat's detail: variance of the 4-neighbour Laplacian of the stored Y plane, whole frame, as a share of
+      the picture's (picture cover-cropped, BT.601 luma, mapped to 16-235). Read on the export.
+  H   hair-scale detail: mean (Y - gauss 0.8)^2, and E edge-scale: mean (gauss 0.8 - gauss 3.0)^2, native size,
+      as a share of the picture's, in the fur window (x 256, y 464, 176 x 176) and on the whole frame.
+      Read on the frames before x264 and on the export.
+  L   level offset: mean Y of the frame minus mean Y of the picture (16-235), whole frame, grey levels.
+  P   frame 0 against the picture: PCC and PSNR of Y, whole frame (first pass).
+  F   still-area flicker, first.py's formula (mean |f[t+1]-f[t]| in the text window 1150,300,192 and the leaves
+      window 0,270,192, each frame's mean step removed), over frames 0-24 and over the whole clip; first.py itself
+      (frames 24-end) beside it.
+  S   sharpening-in = D at frame 8 over D at frame 0 (the same with H in the fur window beside it).
+
+DECISION 1: THE PIN
+  A seed votes 'drop the pin' only if all four hold:
+    a. the pin export shows a step: S(pin) >= 1.15 or <= 0.87 (frame 0 is the picture, frame 8 is rendered);
+    b. the nopin export does not: |S(nopin) - 1| <= 0.5 * |S(pin) - 1|;
+    c. nopin's frame 0 stays the user's picture to the eye of the figures: |L| <= 2.0 grey levels,
+       PCC >= 0.98, and D and H(fur) of frame 0 each >= 0.90 (not softer than the picture);
+    d. nopin's flicker over frames 0-24 is not above the pin export's by more than 0.07 grey levels in either
+       window.
+  'Drop the pin for LightX2V (serve level match without the pin)' needs the vote of at least 2 of the 3 seeds
+  and a side-by-side look that finds no jump, flash or softer first frames in nopin that the pin export lacks.
+  Anything else: the pin stays. If a. fails on 2 seeds the pin costs nothing visible and stays. If a. and b.
+  hold but c. or d. fails, the pin stays and the row names the part that failed.
+  The raw arm decides only whether the level match is needed without the pin: it is needed if raw's |L| at
+  frame 0 is over 2.0 on any seed.
+
+DECISION 2: WHY CONSOLE'S FRAME 0 READS SHARPER THAN THE PICTURE
+  Like for like is raw23 against Console's clip (same crf 23 ultrafast recipe; Console's film tune is not in
+  ours and is named as the difference left). If raw23's D at frame 0 is within 10% of Console's on 2 of 3 seeds,
+  the answer is 'a rendered frame 0, which we replace by the picture'. If v1.3 raw23 is more than 10% lower and
+  v1.2 raw23 is within 10%, the answer is 'the adapter'. If both are more than 10% lower, the answer is 'not
+  the rendered frame 0 and not the adapter', and the gap left is given.
+
+DECISION 3: ADAPTER v1.2 AGAINST v1.3 (raw arm, same noise, same export)
+  'v1.2 is sharper' if the mean over frames 8, 24, 120 of D, and of H in the fur window, are each >= 10% above
+  v1.3's on at least 2 of 3 seeds; 'softer' if each is >= 10% below; else 'the same within 10%'.
+  'v1.2 is the better file to serve' needs 'sharper' and, on at least 2 of 3 seeds: whole-clip flicker not
+  above v1.3's by more than 0.07 in either window, |L| at frames 8, 24, 120 not larger by more than 1.0, and
+  VBench (the fast dimensions) not lower by more than 0.01 in any dimension; and a side-by-side look with no
+  artifact v1.3 lacks. Anything else: v1.3 stays.
+  If v1.2 cannot be rendered, decisions 2 and 3 are answered for v1.3 only and the v1.2 cells are named unrunnable.
+
+FIRST PASS AND WHO LOOKS
+  PSNR and PCC are a first pass; a miss is reported, never dropped. The look is by an AI (this task's worker) on
+  the page's frames and crops unless a person's look is named in the answer.

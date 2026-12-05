@@ -1,0 +1,13 @@
+stretched whole picture: mean squared Laplacian by column, left 10: 35 48 43 41 43 40 37 37 35 49 | right 10: 29 27 20 23 25 24 69 7875 3726 541 | all columns 63 | top 4 rows 15 bottom 4 rows 14
+our cropped picture: mean squared Laplacian by column, left 10: 36 37 34 48 38 34 36 40 37 55 | right 10: 32 34 35 28 31 39 28 27 20 22 | all columns 54 | top 4 rows 5 bottom 4 rows 12
+detail against our cropped picture: whole frame at frames 0 8 24 120 | 16-pixel margin left out
+ttc-s44.mp4              1.34 1.46 1.46 1.39 | 1.22 1.35 1.34 1.28
+ttc-s42.mp4              1.34 1.33 1.54 1.43 | 1.21 1.21 1.43 1.26
+ttc-s43.mp4              1.34 1.32 1.45 1.41 | 1.22 1.20 1.34 1.28
+v13-s44-raw23sf.mp4      1.27 1.46 1.62 1.97 | 1.26 1.46 1.63 1.98
+v13-s44-raw.mp4          1.21 1.51 1.67 1.97 | 1.21 1.52 1.68 1.98
+v13-s44-nopin.mp4        1.21 1.51 1.67 1.97 | 1.21 1.52 1.68 1.98
+v13-s44-pin.mp4          1.05 1.51 1.67 1.97 | 1.04 1.52 1.68 1.99
+lx-s44.mp4               1.05 1.38 1.54 1.79 | 1.05 1.38 1.54 1.80
+lx-s42.mp4               1.05 1.67 1.70 1.72 | 1.05 1.68 1.71 1.71
+lx-s43.mp4               1.05 1.53 1.71 2.13 | 1.05 1.54 1.72 2.15

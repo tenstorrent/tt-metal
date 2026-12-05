@@ -1,0 +1,47 @@
+picture stretch-lanczos  lap whole   63.3 inside   56.8
+picture stretch-bicubic  lap whole   57.0 inside   51.2
+picture stretch-bilinear lap whole   45.4 inside   40.7
+picture cover-lanczos    lap whole   54.0 inside   56.3
+picture ours-png         lap whole   54.0 inside   56.3
+ttc-s44.mp4 lap whole 72.3 inside 68.6
+   stretch-lanczos  PCC 0.9965 PSNR 36.26 D whole 1.141 inside 1.208 L -1.25
+   stretch-bicubic  PCC 0.9966 PSNR 36.34 D whole 1.268 inside 1.338 L -1.24
+   stretch-bilinear PCC 0.9967 PSNR 36.51 D whole 1.593 inside 1.685 L -1.26
+   cover-lanczos    PCC 0.9360 PSNR 24.11 D whole 1.339 inside 1.218 L -1.65
+   ours-png         PCC 0.9360 PSNR 24.11 D whole 1.339 inside 1.218 L -1.65
+ttc-s42.mp4 lap whole 72.1 inside 68.4
+   stretch-lanczos  PCC 0.9965 PSNR 36.30 D whole 1.139 inside 1.205 L -1.16
+   stretch-bicubic  PCC 0.9965 PSNR 36.39 D whole 1.266 inside 1.335 L -1.16
+   stretch-bilinear PCC 0.9967 PSNR 36.55 D whole 1.590 inside 1.681 L -1.18
+   cover-lanczos    PCC 0.9350 PSNR 24.03 D whole 1.336 inside 1.215 L -1.57
+   ours-png         PCC 0.9350 PSNR 24.03 D whole 1.336 inside 1.215 L -1.57
+ttc-s43.mp4 lap whole 72.5 inside 68.4
+   stretch-lanczos  PCC 0.9964 PSNR 36.29 D whole 1.145 inside 1.206 L -1.10
+   stretch-bicubic  PCC 0.9965 PSNR 36.38 D whole 1.272 inside 1.336 L -1.10
+   stretch-bilinear PCC 0.9966 PSNR 36.55 D whole 1.598 inside 1.682 L -1.12
+   cover-lanczos    PCC 0.9350 PSNR 24.04 D whole 1.343 inside 1.216 L -1.51
+   ours-png         PCC 0.9350 PSNR 24.04 D whole 1.343 inside 1.216 L -1.51
+v13-s44-raw23sf.mp4 lap whole 68.3 inside 71.2
+   stretch-lanczos  PCC 0.9341 PSNR 23.94 D whole 1.079 inside 1.254 L -0.96
+   stretch-bicubic  PCC 0.9343 PSNR 23.96 D whole 1.199 inside 1.389 L -0.96
+   stretch-bilinear PCC 0.9355 PSNR 24.05 D whole 1.506 inside 1.749 L -0.97
+   cover-lanczos    PCC 0.9972 PSNR 36.99 D whole 1.266 inside 1.264 L -1.36
+   ours-png         PCC 0.9972 PSNR 36.99 D whole 1.266 inside 1.264 L -1.36
+v13-s44-raw.mp4 lap whole 65.3 inside 68.2
+   stretch-lanczos  PCC 0.9341 PSNR 23.94 D whole 1.032 inside 1.201 L -0.98
+   stretch-bicubic  PCC 0.9343 PSNR 23.95 D whole 1.147 inside 1.330 L -0.97
+   stretch-bilinear PCC 0.9355 PSNR 24.04 D whole 1.440 inside 1.675 L -0.99
+   cover-lanczos    PCC 0.9974 PSNR 37.16 D whole 1.211 inside 1.211 L -1.38
+   ours-png         PCC 0.9974 PSNR 37.16 D whole 1.211 inside 1.211 L -1.38
+v13-s44-pin.mp4 lap whole 56.4 inside 58.8
+   stretch-lanczos  PCC 0.9355 PSNR 24.10 D whole 0.891 inside 1.036 L +0.42
+   stretch-bicubic  PCC 0.9357 PSNR 24.11 D whole 0.990 inside 1.147 L +0.43
+   stretch-bilinear PCC 0.9369 PSNR 24.21 D whole 1.244 inside 1.445 L +0.41
+   cover-lanczos    PCC 0.9998 PSNR 49.47 D whole 1.045 inside 1.044 L +0.02
+   ours-png         PCC 0.9998 PSNR 49.47 D whole 1.045 inside 1.044 L +0.02
+lx-s44.mp4 lap whole 56.5 inside 58.9
+   stretch-lanczos  PCC 0.9355 PSNR 24.10 D whole 0.892 inside 1.037 L -0.25
+   stretch-bicubic  PCC 0.9357 PSNR 24.12 D whole 0.991 inside 1.149 L -0.24
+   stretch-bilinear PCC 0.9369 PSNR 24.21 D whole 1.245 inside 1.446 L -0.26
+   cover-lanczos    PCC 0.9998 PSNR 47.13 D whole 1.047 inside 1.045 L -0.65
+   ours-png         PCC 0.9998 PSNR 47.13 D whole 1.047 inside 1.045 L -0.65

@@ -1,0 +1,56 @@
+Task 1321, LightX2V frame 0: findings after seed 44 (written 04:20 PST 2026-12-05 by the task's worker, an AI).
+Rule: RULE-PIN.txt (03:30 PST, sha256 87d39df8551d..., written before any clip was read). Tables: tables.txt,
+inside.txt, resize.txt, jump.txt. Page: page-s44/index.html. All detail figures are in true units (Y plane as stored).
+Seeds 42 and 43 of our arms and adapter v1.2 are not rendered yet: the rule's verdicts need 2 of 3 seeds.
+
+1. Why Console's frame 0 reads 1.34 against the input picture (all three seeds)
+   a. Console's frame 0 is rendered by the model; ours is replaced by the picture (the pin). Our own rendered frame 0
+      (adapter v1.3, seed 44) reads 1.21 at our export (crf 17) and 1.27 at Console's (crf 23); the pinned one 1.04-1.05.
+   b. tt-metal main's pipeline, which Console runs, stretches the whole 1920x1088 picture to 1344x768 (Lanczos;
+      models/tt_dit/pipelines/minimax_h3/packing.py prepare_keyframe_image, stretch for the first keyframe). Serving
+      scales it to 1356x768 and cuts 6 columns from each side. Console's frame 0 matches the stretch (PCC 0.9965,
+      PSNR 36.3 dB) and not the crop (PCC 0.936).
+   c. The test picture has a hard vertical line 2-4 columns from its right edge. The stretch keeps it, Console's clip
+      shows it in every frame, and the chat's reference picture (the crop) does not have it. With a 16-pixel margin left
+      out Console reads 1.22 / 1.25 / 1.37 / 1.27 at frames 0 / 8 / 24 / 120 (three-seed means; whole frame 1.34 /
+      1.37 / 1.48 / 1.41). Our clips read the same with and without the margin.
+   So: frame 0 at 1.34 = a rendered frame 0 (about 1.21-1.22, the same as ours when we do not pin) + about 0.12 from
+   that line. Nothing in Console's recipe sharpens. Like for like, the line our clips are held against is about
+   1.25 / 1.37 / 1.27 at frames 8 / 24 / 120, not 1.37 / 1.48 / 1.41.
+
+2. The pin (rule decision 1), seed 44 only
+   a. S(pin) = detail at frame 8 over frame 0 = 1.45 (>= 1.15: holds).
+   b. S(nopin) = 1.25; |S - 1| = 0.25 against the limit 0.225 (half of the pin's 0.45): fails, narrowly.
+   c. nopin's frame 0: level -0.38, PCC 0.9974, detail 1.21, hair scale in the fur window 1.14: holds.
+   d. flicker of the still windows over frames 0-24: nopin 0.29 / 0.48, pin 0.45 / 0.62: holds (nopin is lower).
+   Seed 44 does not vote 'drop the pin'. By the rule the pin stays unless 2 of 3 seeds vote to drop it.
+   The rise in detail after the start is the model's own: 1.21 -> 1.51 -> 1.67 -> 1.97 at frames 0 / 8 / 24 / 120
+   without the pin. The pin adds the step from 1.04 to 1.22 between frames 0 and 1.
+   Level match without the pin: the raw frame 0 is 1.38 levels darker than the picture (limit 2.0): not needed by the
+   rule on this seed; the fit is an offset of +1.46 with slope 1.0.
+
+3. The look (an AI, at the two crop sheets of page-s44; the videos were not watched; no person has looked)
+   - crops-fur-2x.png (frames 0, 8, 24, 120): the rendered frame 0 (nopin, raw, Console) looks very close to the
+     picture, the fur slightly crisper. At frames 8, 24, 120 our arms look the same as each other. Console's clip
+     moves differently; its fur at frame 120 looks softer than ours.
+   - crops-fur-2x-start.png (frames 0, 1, 2, 4, 8): under the pin, frames 1 and 2 show a faint outline of the
+     picture's open mouth around the mouth the model has already closed: the pin adds picture-minus-rendered-frame-0
+     to frames 1-7 with a fade, and the subject has moved. nopin and raw do not show it.
+   - In every arm of ours the mouth closes abruptly between frames 0 and 1. That step is the model's (mean change of
+     the Y plane 2.91 with the pin, 2.95 without; Console's clips 1.81-2.16).
+   - nopin shows no jump, flash or softer first frames that the pin lacks.
+
+4. Decoding our served clips
+   The chat's saved clips of ours (lx-s4x.mp4) have an audio stream that starts at -0.032 s. ffmpeg's default decode
+   to raw frames then repeats frame 0 and returns every later frame one late (244 frames for 243). perframe.py and
+   first.py decode that way. With `-map 0:v:0 -vsync passthrough` the 243 real frames come out. Console's clips and
+   this task's exports are not affected. Rows as the tools read them: rows-served-default-decode.jsonl.
+
+5. Not explained
+   Serving's own frame 0 reads level -0.65 and PSNR 47.1 dB against the picture; this task's copy of the pin reads
+   +0.02 and 49.5 dB. The cause was not looked for.
+   Seed 42's flicker is high for Console (1.27 / 1.09) and for our served clip (1.71 / 1.11): the two windows are
+   probably not still on that seed.
+
+Frames of seed 44: task 1299's blx04 job 707 (02:28 PST 12-05, tree ltx-rt 1f60777b73a1, adapter v1.3, Sol attention
+off, no low-res steps), kept lossless before any pin or level match.
