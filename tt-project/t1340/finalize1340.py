@@ -203,7 +203,7 @@ def main():
         rc = None
         for proj in (os.environ.get("TTP_PROJECT") or R + "/tt-project", "FastH3"):
             try:
-                p = subprocess.run(["ttp", "obligation", "--project", proj, "--task", "1340", "receipt", "o497",
+                p = subprocess.run([R + "/tt-project/harness/bin/ttp", "obligation", "--project", proj, "--task", "1340", "receipt", "o497",
                                     f"task #1340 answer: {PRIV}/ANSWER.txt (verdict: {v['verdict']})"],
                                    capture_output=True, text=True, timeout=120)
                 rc = p.returncode
