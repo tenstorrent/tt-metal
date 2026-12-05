@@ -24,13 +24,17 @@ RM = ttnn.ROW_MAJOR_LAYOUT
 TL = ttnn.TILE_LAYOUT
 
 
+# packer L1 accumulation for the HiFi4 config (the baseline leaves it off; HiFi2 / LoFi have it on)
+HIFI4_L1_ACC = os.environ.get("GLM_PP_HIFI4_L1_ACC", "0") not in ("0", "", "false")
+
+
 def hifi4(device):
     return ttnn.init_device_compute_kernel_config(
         device.arch(),
         math_fidelity=ttnn.MathFidelity.HiFi4,
         math_approx_mode=False,
         fp32_dest_acc_en=True,
-        packer_l1_acc=False,
+        packer_l1_acc=HIFI4_L1_ACC,
     )
 
 

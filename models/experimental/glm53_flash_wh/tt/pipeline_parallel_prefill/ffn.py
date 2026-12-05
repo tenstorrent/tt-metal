@@ -30,10 +30,16 @@ from .common import (
     pad_rows32,
 )
 
-EXPERT_BLOCK = 256  # tokens per grouped sparse_matmul (bounds the [E_local, block, D] intermediates)
+# Tuning knobs (env, read at import; defaults = the smanoj baseline)
+EXPERT_BLOCK = int(
+    os.environ.get("GLM_PP_EXPERT_BLOCK", 256)
+)  # tokens per grouped sparse_matmul (bounds [E, block, D])
 PADDED_EXPERTS = 320  # router width rounded to a tile multiple for top-k
-PREFILL_K_BLOCK = 4  # K tiles per block of the prefill expert matmuls (8 tile rows of tokens)
-DECODE_K_BLOCK = 8  # K tiles per weight block of the decode sparse matmuls (one tile row of tokens)
+PREFILL_K_BLOCK = int(os.environ.get("GLM_PP_PREFILL_K_BLOCK", 4))  # K tiles per block, prefill expert matmuls
+DECODE_K_BLOCK = int(os.environ.get("GLM_PP_DECODE_K_BLOCK", 8))  # K tiles per weight block, decode sparse matmuls
+# math fidelity of the routed-expert matmuls (bfloat4_b weights): hifi2 (baseline) | lofi | hifi4
+EXPERT_FIDELITY = os.environ.get("GLM_PP_EXPERT_FIDELITY", "hifi2")
+assert EXPERT_FIDELITY in ("lofi", "hifi2", "hifi4"), EXPERT_FIDELITY
 
 
 def _gate_up_tp(gate, up, tp):
@@ -315,7 +321,7 @@ class MoEEP:
             memory_config=DRAM,
             output_tile=ttnn.Tile([32, 32]),
             program_config=_sparse_matmul_config(c, 2 * self.inter, self.grid, in0_block_w=PREFILL_K_BLOCK),
-            compute_kernel_config=ctx.hifi2,
+            compute_kernel_config=getattr(ctx, EXPERT_FIDELITY),
             dtype=ttnn.bfloat16,
         )
         gu = ttnn.reshape(gu, (1, e, c, 2 * self.inter))
@@ -327,7 +333,13 @@ class MoEEP:
         # re-tilizes the whole tensor)
         act = ttnn.reshape(ttnn.transpose(act, -2, -1), (1, 1, e * self.inter, c))
         act = ttnn.transpose(act, -2, -1)
-        out = ttnn.matmul(act, self.down_flat, dtype=ttnn.bfloat16, compute_kernel_config=ctx.hifi2, memory_config=DRAM)
+        out = ttnn.matmul(
+            act,
+            self.down_flat,
+            dtype=ttnn.bfloat16,
+            compute_kernel_config=getattr(ctx, EXPERT_FIDELITY),
+            memory_config=DRAM,
+        )
         ttnn.deallocate(act)
         return out
 
@@ -376,7 +388,7 @@ class MoEEP:
                 memory_config=DRAM,
                 output_tile=ttnn.Tile([32, 32]),
                 program_config=_sparse_matmul_config(TILE, n, self.grid, in0_block_w=DECODE_K_BLOCK),
-                compute_kernel_config=ctx.hifi2,
+                compute_kernel_config=getattr(ctx, EXPERT_FIDELITY),
                 dtype=ttnn.bfloat16,
             )
             return ttnn.reshape(out, (1, k, c, n))
