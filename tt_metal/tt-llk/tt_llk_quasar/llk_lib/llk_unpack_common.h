@@ -154,8 +154,8 @@ inline std::uint32_t _llk_unpack_dest_bank_tile_offset_()
  * @tparam EN_32BIT_DEST: FP32 dest accumulation (validated with unpack_src_format / unpack_dst_format).
  * @param unpack_src_format: BD/L1 input DataFormat (used only for the conversion check).
  * @param unpack_dst_format: OUT_DATA_FORMAT register value to program (unpacker gasket output).
- * @param unpack_to_dest: The operand is unpacked to Dest (UNP_DEST), which needs the gasket at Float32 for a Float32
- *        operand; only used for the format check.
+ * @param unpack_to_dest: The operand is routed through UNP_DEST, which shares Unp0 and its output format with UNP_A;
+ *        admits the Dest-only conversions (Float32 to Float32, Int32 to Int32) in the check.
  */
 template <std::uint32_t UNP_SEL, bool EN_32BIT_DEST>
 inline void _llk_unpack_reconfig_data_format_src_(
