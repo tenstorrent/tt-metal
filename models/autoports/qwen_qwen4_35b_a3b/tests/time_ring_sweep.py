@@ -23,7 +23,37 @@ def _child():
     if os.environ.get("QMK_RPB"):
         kw["rpb"] = int(os.environ["QMK_RPB"])
     print(f"SWEEP ring_kb={kw['ring_kb']} rpb={kw['rpb']}", flush=True)
+    _install_balance(L)
     L.main()
+
+
+def _install_balance(L):
+    """per reader stage: the readers' output (NCRISC) end, min / median / max over the readers (load balance), and
+    the time from the stage's x arrival (the previous non-reader stage end) to its slowest reader"""
+    prev = L.stage_times
+    done = set()
+
+    def st(h):
+        out = prev(h)
+        key = (id(h.prog), h.b.batch)
+        if key in done:
+            return out
+        done.add(key)
+        m = h.prog.marks()[0]
+        rd = [tuple(c) for c in h.b.readers.cores]
+        t0 = min(int(v[w]) for v in m.values() for w in (96, 97) if int(v[w]) > 0)
+        print(f"LB B={h.b.batch} readers {len(rd)}: stage  min / median / max reader output end (us)  span", flush=True)
+        for s in h.b.stages:
+            if s.index not in h.mark_slot:
+                continue
+            k = h.mark_slot[s.index]
+            v = sorted((int(m[c][32 + k]) - t0) / L.AICLK for c in rd if c in m and int(m[c][32 + k]) > t0)
+            if len(v) < len(rd) // 2:
+                continue
+            print(f"LB {s.name:22s} {v[0]:7.1f} {v[len(v) // 2]:7.1f} {v[-1]:7.1f}  {v[-1] - v[0]:5.1f}", flush=True)
+        return out
+
+    L.stage_times = st
 
 
 def main():
