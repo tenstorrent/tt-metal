@@ -217,6 +217,20 @@ TEST_F(LtaPageCheckHWTest, ElementAccessToDataPagesDoesNotAssert) {
     EXPECT_EQ(RunAndReadWatcherException(*mesh_device, workload), "");
 }
 
+TEST_F(LtaPageCheckHWTest, ElementAccessToAPaddingPageDoesNotAssertWhenLlkDebugModeIsDisabled) {
+    // A kernel with llk_debug_mode DISABLE may touch padding on purpose: the page check is off for it.
+    std::shared_ptr<distributed::MeshDevice> mesh_device = devices_.at(0);
+    // 3 tiles high, 2 tiles per shard: local page 1 of node (1, 0) is padding.
+    const TensorParameter t = MakeShardedTensorParameter("t", Shape{3 * 32, 32}, {2 * 32, 32}, /*num_cores=*/2);
+    KernelSpec kernel = MakeElementReadingDMKernel();
+    kernel.advanced_options.llk_debug_mode = LLKDebugMode::DISABLE;
+    MeshTensor tensor = MeshTensor::allocate_on_device(*mesh_device, t.spec);
+    distributed::MeshWorkload workload = MakeTwoNodeWorkload(*mesh_device, kernel, {t});
+    SetRunArgs(workload, "dm", "element", 1 * kElementsPerPage, {{"t", &tensor}});
+
+    EXPECT_EQ(RunAndReadWatcherException(*mesh_device, workload), "");
+}
+
 TEST_F(LtaPageCheckHWTest, ElementAccessToAPagePaddedByTheBoundShapeAsserts) {
     // With dynamic_tensor_shape, the page check follows the shape of the bound tensor, not the declared shape.
     std::shared_ptr<distributed::MeshDevice> mesh_device = devices_.at(0);
