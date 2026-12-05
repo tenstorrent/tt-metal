@@ -23,5 +23,10 @@ struct TilizeMultiCoreDefaultProgramFactory {
         const TilizeInputs& tensor_args,
         Tensor& tensor_return_value,
         const std::optional<ttnn::MeshCoordinate>& mesh_dispatch_coordinate = std::nullopt);
+
+    // Whether the rings of two readers fit the L1 that is free for program buffers right now. On Quasar the
+    // answer picks the reader count, and it changes with what lives in L1 while the tensor specs stay the same,
+    // so the program hash includes it.
+    static bool second_reader_fits_l1(const TilizeParams& operation_attributes, const TilizeInputs& tensor_args);
 };
 }  // namespace ttnn::prim

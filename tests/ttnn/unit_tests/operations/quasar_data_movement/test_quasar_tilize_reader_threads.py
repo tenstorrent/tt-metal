@@ -25,7 +25,9 @@ these choices:
   - DRAM blocks of 64 KB to 1 MB, which get one reader and the one-barrier writer;
   - float32 and int32, whose tiles are twice the size of bfloat16 tiles, and 8 blocks per core of two float32
     tiles from DRAM, which get two readers and the tile-by-tile writer;
-  - input and output in different memories, which the reader count and the writer choice read separately.
+  - input and output in different memories, which the reader count and the writer choice read separately;
+  - L1 almost full: the same call first with L1 free, which builds the two-reader program, and then with too
+    little L1 left for its rings, which must build the one-reader program and not reuse the cached one.
 
 Together the cases run all four kernel pairings: the other architectures' kernels, one Quasar reader with the
 one-barrier writer, and two readers with either writer. The tests only check the data; which kernels a case
@@ -86,6 +88,19 @@ def _run_tilize(
     got = ttnn.to_torch(out)
     assert tuple(got.shape) == shape
     assert torch.equal(got.to(x.dtype), x)
+
+
+def _fill_l1_leaving(device, bytes_per_core):
+    """Allocate an L1 tensor that leaves about `bytes_per_core` free for program buffers on every core."""
+    view = ttnn.get_memory_view(device, ttnn.BufferType.L1)
+    free = view.largest_contiguous_bytes_free_per_bank
+    if free <= bytes_per_core:
+        pytest.skip(f"only {free} bytes of L1 are free per core, the case needs to leave {bytes_per_core}")
+    bf16_tile_bytes = TILE * TILE * 2
+    tiles = (free - bytes_per_core) // bf16_tile_bytes * view.num_banks
+    return ttnn.allocate_tensor_on_device(
+        ttnn.Shape((1, 1, TILE, tiles * TILE)), ttnn.bfloat16, ttnn.TILE_LAYOUT, device, L1_INTERLEAVED
+    )
 
 
 # (blocks on every core but the last, blocks on the last core, block width in tiles)
@@ -164,3 +179,30 @@ def test_quasar_tilize_two_tile_float32_blocks(device):
 @_MEMORY_CONFIGS
 def test_quasar_tilize_32bit(device, blocks_per_core, last_core_blocks, width_tiles, dtype, memory_config):
     _run_tilize(device, blocks_per_core, last_core_blocks, width_tiles, dtype, memory_config)
+
+
+def test_quasar_tilize_second_reader_needs_free_l1(device):
+    # 64 KB blocks read from L1: two readers keep 192 KB of rings, one reader 128 KB.
+    width_tiles, blocks_per_core = 32, 4
+    grid = device.compute_with_storage_grid_size()
+    shape = (1, 1, grid.x * grid.y * blocks_per_core * TILE, width_tiles * TILE)
+    torch.manual_seed(0)
+    x = _random_input(shape, ttnn.bfloat16)
+    tt_in = ttnn.from_torch(
+        x, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=L1_INTERLEAVED
+    )
+
+    def tilize_and_check():
+        out = ttnn.tilize(tt_in, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        assert torch.equal(ttnn.to_torch(out).to(x.dtype), x)
+        ttnn.deallocate(out)
+
+    tilize_and_check()
+    programs_with_l1_free = device.num_program_cache_entries()
+    filler = _fill_l1_leaving(device, 160 * 1024)
+    try:
+        tilize_and_check()
+        if programs_with_l1_free:
+            assert device.num_program_cache_entries() > programs_with_l1_free
+    finally:
+        ttnn.deallocate(filler)
