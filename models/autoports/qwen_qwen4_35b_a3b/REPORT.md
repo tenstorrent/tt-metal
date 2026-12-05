@@ -1,4 +1,4 @@
-STATUS: current item: swe100 at B=16 (served, rev 69ab8274e74, prefix caching on, max_model_len 172032; lock 17:20Z, served_check ALL PASS 17:30Z) + 172032 served-speed regression check | started at: 2026-12-05T17:20Z | next item: post-swe100 device window (AR slice-idx gates, QSA top-k fixes, rpb4 re-init bisect, prefill MoE/GR/abs_cuts, 128K/393K QSA long), gpqa198 cut-answer rerun, decode buckets | decode DRAM util @ b1 ctx32768: 0.30 (t77, random keys)
+STATUS: current item: post-swe100 device window: headchk_ab (served_check + gpqa10 on HEAD with fused-GDN / ids-first / ExpApprox flips, 65536 vs 172032 A/B; board 19:23Z) | started at: 2026-12-05T19:23Z | next item: ar_gates -> AR slice-idx flip, stream_probe (long defect), pf_qsalong20, qsa_ur, mv_reinit/rpb4, gaps_b1/b32, gpqa198 cut-answer rerun at 172032, decode buckets | decode DRAM util @ b1 ctx32768: 0.30 (t77, random keys)
 
 # Qwen4-35B-A3B on QB2 (1x4 Blackhole, TP=4)
 
@@ -293,7 +293,7 @@ comes with the layer's input stream from upstream prefill stages (doc/PRECISION.
   Wall estimate and actual in section 3.
 
 ## Hours and cost (bringup/run_cost.py)
-At 17:05Z 12-05: $1315 API-equivalent over 29.3 h (14427 model calls). At 13:20Z: $1179 / 25.5 h. At 13:20Z 12-05: $1179 API-equivalent over 25.5 h (opus $1165, sonnet $15; 13198 model calls). Largest per agent: integration/AR $186, head+PLE $164, generator $146, builder $135, GDN decode $95, QSA decode $90, prefill speed $78, QSA prefill $76, coordinator $73, prefill pipeline $63. Per item so far: before the first status line $801 / 16.2 h; gpqa10 B1 $11 / 0.5 h; served B=16 + swe-short sizing $79 / 1.5 h; served B=16 fixes for swe-short and long evals $227 / 5.9 h; gpqa198 at B=16 $62 / 1.5 h (full table: python3 bringup/run_cost.py). Per item: from the status line (format
+At 19:32Z 12-05: $1375 API-equivalent over 31.7 h (14930 model calls); swe100 at B=16 item $60 / 2.4 h. At 17:05Z 12-05: $1315 API-equivalent over 29.3 h (14427 model calls). At 13:20Z: $1179 / 25.5 h. At 13:20Z 12-05: $1179 API-equivalent over 25.5 h (opus $1165, sonnet $15; 13198 model calls). Largest per agent: integration/AR $186, head+PLE $164, generator $146, builder $135, GDN decode $95, QSA decode $90, prefill speed $78, QSA prefill $76, coordinator $73, prefill pipeline $63. Per item so far: before the first status line $801 / 16.2 h; gpqa10 B1 $11 / 0.5 h; served B=16 + swe-short sizing $79 / 1.5 h; served B=16 fixes for swe-short and long evals $227 / 5.9 h; gpqa198 at B=16 $62 / 1.5 h (full table: python3 bringup/run_cost.py). Per item: from the status line (format
 fixed 03:35Z so run_cost.py can attribute items).
 
 ## Choices (running list)
