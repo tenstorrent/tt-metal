@@ -1337,23 +1337,41 @@ def test_tilize_with_val_padding_returns_host_tile_input(module_name, entry):
     assert torch.equal(ttnn.to_torch(output), torch_input)
 
 
-@pytest.mark.parametrize("shape", [(2, 0, 3), (0, 5), (0, 32, 32), (1, 2, 0, 33)])
-def test_tilize_empty_keeps_logical_shape(device, shape):
+def _empty_tilize_padded(shape, requested=None):
+    """Padded shape of an empty tilized tensor; a zero H or W stays zero, other H/W take the request or round up."""
+    padded = list(shape)
+    for dim in (-2, -1):
+        if shape[dim] != 0:
+            padded[dim] = requested[dim] if requested else (shape[dim] + 31) // 32 * 32
+    return padded
+
+
+@pytest.mark.parametrize("pad_shape_type", [list, ttnn.Shape], ids=["list", "ttnn_shape"])
+@pytest.mark.parametrize(
+    "shape, requested",
+    [
+        ((2, 0, 3), (2, 32, 32)),
+        ((0, 5), (32, 32)),
+        ((0, 32, 32), (0, 32, 32)),
+        ((1, 2, 0, 33), (1, 2, 32, 64)),
+        ((2, 3, 0), (2, 32, 32)),
+        ((2, 3, 0), (2, 64, 64)),
+    ],
+)
+def test_tilize_empty_keeps_logical_shape(device, shape, requested, pad_shape_type):
     """Tilizing an empty ROW_MAJOR tensor preserves its logical shape on every entry point."""
     tensor = ttnn.from_torch(torch.zeros(shape), dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+    expected_padded = _empty_tilize_padded(shape)
 
     tiled = ttnn.to_layout(tensor, ttnn.TILE_LAYOUT)
     assert tuple(tiled.shape) == shape
-    assert tiled.padded_shape[-1] % 32 == 0
+    assert list(tiled.padded_shape) == expected_padded
     assert tuple(ttnn.to_layout(tiled, ttnn.ROW_MAJOR_LAYOUT).shape) == shape
 
     zero_padded = ttnn.tilize_with_zero_padding(tensor)
     assert tuple(zero_padded.shape) == shape
-    assert zero_padded.padded_shape[-1] % 32 == 0
+    assert list(zero_padded.padded_shape) == expected_padded
 
-    padded_shape = list(shape)
-    padded_shape[-2] = (padded_shape[-2] + 31) // 32 * 32 + 32
-    padded_shape[-1] = (padded_shape[-1] + 31) // 32 * 32
-    val_padded = ttnn.tilize_with_val_padding(tensor, padded_shape, 0.0)
+    val_padded = ttnn.tilize_with_val_padding(tensor, pad_shape_type(requested), 0.0)
     assert tuple(val_padded.shape) == shape
-    assert list(val_padded.padded_shape) == padded_shape
+    assert list(val_padded.padded_shape) == _empty_tilize_padded(shape, requested)
