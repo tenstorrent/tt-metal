@@ -356,6 +356,33 @@ def test_slice_rm(device, n, c, h, w):
     assert_equal(torch_output_tensor, activation_pyt_padded_out)
 
 
+@pytest.mark.parametrize("dtype", [ttnn.float32, ttnn.bfloat16])
+@pytest.mark.parametrize("layout", [ttnn.ROW_MAJOR_LAYOUT, ttnn.TILE_LAYOUT])
+@pytest.mark.parametrize(
+    "shape, begin, end",
+    [
+        # The exact case from the issue: output row = 1024*4 = 4096 B, a multiple of 2*align (fp32).
+        ((5, 65, 1025), (0, 0, 1), (5, 64, 1025)),
+        ((3, 129, 2049), (0, 0, 1), (3, 128, 2049)),
+        # Minimal 16-elem row to hit the no-headroom boundary directly (fp32 = 64 B = 2*align).
+        ((5, 65, 17), (0, 0, 1), (5, 64, 17)),
+        # Larger misaligned begin (fp32 = 20 B) so `unpadded + misalignment` crosses an align boundary.
+        ((5, 65, 1029), (0, 0, 5), (5, 64, 1029)),
+    ],
+)
+def test_slice_rm_misaligned_begin_truncated_dim(device, dtype, layout, shape, begin, end):
+    """#57382: a nonzero (misaligned) innermost begin plus a truncated non-innermost dim made the
+    row-major reader spill a stick into the next DFB ring entry, so a discarded padded input row
+    surfaced at batch boundaries. A non-tile-aligned begin downgrades TILE input to ROW_MAJOR, so the
+    TILE cases exercise the same factory. Bit-exact because PCC masked the thin corruption."""
+    torch_input = random_torch_tensor(dtype, shape)
+    tt_input = ttnn.from_torch(torch_input, dtype=dtype, layout=layout, device=device)
+    tt_output = ttnn.slice(tt_input, list(begin), list(end), [1, 1, 1])
+    got = ttnn.to_torch(ttnn.from_device(tt_output))
+    want = torch_input[begin[0] : end[0], begin[1] : end[1], begin[2] : end[2]]
+    assert_exact(want, got)
+
+
 def slice_test(
     input_layout,
     input_tensor_shape,
