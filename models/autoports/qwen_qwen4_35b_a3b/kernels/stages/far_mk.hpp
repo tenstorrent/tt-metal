@@ -159,8 +159,17 @@ FORCE_INLINE void far_send_impl() {
     }
     // one stream of QP pages from src to (peer) dst, over the targets tg[0..n): fused write + inc of cnt every GRP
     // packets (and on the last)
-    auto stream = [&](uint32_t n, const uint32_t* tg, const uint32_t* src, const uint32_t* dst, const uint64_t* cnt) {
+    // wait_red: round 2, packet i leaves once the reduction pushed its pages (CB_RED)
+    auto stream = [&](uint32_t n,
+                      const uint32_t* tg,
+                      const uint32_t* src,
+                      const uint32_t* dst,
+                      const uint64_t* cnt,
+                      bool wait_red = false) {
         for (uint32_t i = 0; i < NPKT; i++) {
+            if (wait_red) {
+                cb_wait_front(C::CB_RED, (i + 1) * C::PKT_T < C::QP ? (i + 1) * C::PKT_T : C::QP);
+            }
             const uint32_t off = i * C::PKT_T * C::PB;
             const uint32_t len = (i + 1 < NPKT ? C::PKT_T : C::QP - i * C::PKT_T) * C::PB;
             const bool sig = (i + 1) % C::GRP == 0 || i + 1 == NPKT;
@@ -198,6 +207,7 @@ FORCE_INLINE void far_send_impl() {
         wait_ge(word(sync, BARRIER), (g - C::NBUF) * (NSRC - 1));
     }
     qmk::sem_wait_ge(C::OWN_SEM, C::OWN_TARGET);
+    qmk::mark(110);  // profiling (probe builds): the partial is in CB_OWN
     const uint32_t own = cb_base(C::CB_OWN);
     const uint32_t par = ((g - 1) % C::NBUF) * C::QP * C::PB;
     const uint32_t land = cb_base(MkCbs<C>::L[p]) + par;
@@ -222,8 +232,9 @@ FORCE_INLINE void far_send_impl() {
         const uint32_t dst[3] = {land, land, cb_base(MkCbs<C>::X[p]) + par};
         const uint64_t cn[3] = {cnt, cnt, safe_get_noc_addr(lx, ly, sync + (ARX + p) * WORD, 0)};
         stream(3, tg, src, dst, cn);
-        // round 2: the reduced segment to every peer (2 hops east + 1 west)
-        cb_wait_front(C::CB_RED, C::QP);
+        qmk::mark(111);
+        // round 2: the reduced segment to every peer (2 hops east + 1 west), packet by packet as it is reduced
+        qmk::mark(112);
         const uint32_t tg2[2] = {2, 1};
         const uint32_t red = get_read_ptr(C::CB_RED);
         const uint32_t src2[2] = {red, red};
@@ -231,8 +242,9 @@ FORCE_INLINE void far_send_impl() {
         const uint32_t dst2[2] = {res, res};
         const uint64_t c2 = safe_get_noc_addr(lx, ly, sync + (AR2 + p) * WORD, 0);
         const uint64_t cn2[2] = {c2, c2};
-        stream(2, tg2, src2, dst2, cn2);
+        stream(2, tg2, src2, dst2, cn2, true);
     }
+    qmk::mark(113);
     *word(sync, SENT) = g;
     wait_ge(word(sync, RES_DONE), g);
     if constexpr (!C::DEFER) {
@@ -304,6 +316,7 @@ FORCE_INLINE void far_recv_impl() {
     qmk::sem_wait_ge(C::OWN_SEM, C::OWN_TARGET);
     cb_reserve_back(C::CB_OWN, C::PT);
     cb_push_back(C::CB_OWN, C::PT);
+    qmk::mark(114);
     for (uint32_t j = 0; j < NSIG; j++) {
         const uint32_t t0 = j * C::GRP * C::PKT_T;
         const uint32_t t1 = (j + 1) * C::GRP * C::PKT_T < C::QP ? (j + 1) * C::GRP * C::PKT_T : C::QP;
@@ -321,29 +334,25 @@ FORCE_INLINE void far_recv_impl() {
             *word(sync, MkCbs<C>::cnt(q, p) + CONSUMED) += NSIG;
         }
     }
+    qmk::mark(115);  // round-1 arrivals in
     cb_wait_front(C::CB_RED, C::QP);
-    if constexpr (C::SCHED == 1) {
-        for (uint32_t q = 0; q < NSRC; q++) {
-            if (q != p) {
-                wait_ge(word(sync, AR2 + q), *word(sync, AR2 + q + CONSUMED) + NSIG);
-                *word(sync, AR2 + q + CONSUMED) += NSIG;
-            }
-        }
-    }
+    qmk::mark(116);  // reduced
     const uint32_t red = get_read_ptr(C::CB_RED);
     const uint32_t res = cb_base(C::CB_RES);
     const uint32_t n_cons = get_arg_val<uint32_t>(a++);
     const uint32_t sem_addr = get_semaphore(C::CSEM);
     const size_t c0 = a;
-    for (uint32_t k = 0; k < n_cons; k++, a += 6) {
-        const uint32_t nw = get_arg_val<uint32_t>(a + 4);
-        const uint32_t n = nw & 0xFFFFu;
-        const uint32_t dst = get_arg_val<uint32_t>(a + 5);
-        if (nw & (1u << 17)) {  // a semaphore-only consumer
-            continue;
-        }
-        for (uint32_t s = 0; s < C::G; s++) {
-            const uint32_t src = (C::SCHED == 0 || s == p) ? red : res + s * C::QP * C::PB;
+    // segment s of the result (at src) -> every data consumer. Segments go out as they become available: the own
+    // reduced segment first, then each peer's as its round-2 packets land
+    auto deliver = [&](uint32_t s, uint32_t src) {
+        size_t e = c0;
+        for (uint32_t k = 0; k < n_cons; k++, e += 6) {
+            const uint32_t nw = get_arg_val<uint32_t>(e + 4);
+            const uint32_t n = nw & 0xFFFFu;
+            const uint32_t dst = get_arg_val<uint32_t>(e + 5);
+            if (nw & (1u << 17)) {  // a semaphore-only consumer
+                continue;
+            }
             const uint32_t d = dst + (s * C::S + h * C::QT) * C::V;
             if constexpr (C::SLICE_T > 0) {
                 if (n == 0) {  // this lane's segment tiles [t0, t0 + QT) within consumer k's [k T, k T + T)
@@ -353,20 +362,34 @@ FORCE_INLINE void far_recv_impl() {
                     if (lo < hi) {
                         noc_async_write(
                             src + (lo - t0) * C::V,
-                            get_noc_addr(get_arg_val<uint32_t>(a), get_arg_val<uint32_t>(a + 1), dst + lo * C::V),
+                            get_noc_addr(get_arg_val<uint32_t>(e), get_arg_val<uint32_t>(e + 1), dst + lo * C::V),
                             (hi - lo) * C::V);
                     }
                     continue;
                 }
             }
             if (n == 0) {
-                noc_async_write(src, get_noc_addr(get_arg_val<uint32_t>(a), get_arg_val<uint32_t>(a + 1), d), C::RESB);
+                noc_async_write(src, get_noc_addr(get_arg_val<uint32_t>(e), get_arg_val<uint32_t>(e + 1), d), C::RESB);
             } else {
-                noc_async_write_multicast(src, mc(a, d), C::RESB, n);
+                noc_async_write_multicast(src, mc(e, d), C::RESB, n);
+            }
+        }
+    };
+    if constexpr (C::SCHED == 0) {
+        deliver(0, red);
+    } else {
+        deliver(p, red);
+        for (uint32_t q = 0; q < NSRC; q++) {
+            if (q != p) {
+                wait_ge(word(sync, AR2 + q), *word(sync, AR2 + q + CONSUMED) + NSIG);
+                *word(sync, AR2 + q + CONSUMED) += NSIG;
+                deliver(q, res + q * C::QP * C::PB);
             }
         }
     }
+    qmk::mark(117);  // round-2 arrivals in, every segment issued
     noc_async_write_barrier();
+    qmk::mark(118);  // result delivered
     a = c0;
     for (uint32_t k = 0; k < n_cons; k++, a += 6) {
         const uint32_t nw = get_arg_val<uint32_t>(a + 4);
@@ -381,6 +404,7 @@ FORCE_INLINE void far_recv_impl() {
         }
     }
     noc_async_atomic_barrier();
+    qmk::mark(119);                // consumers signalled
     wait_ge(word(sync, SENT), g);  // round 2 read CB_RED; CB_OWN left this core
     cb_pop_front(C::CB_RED, C::QP);
     if constexpr (C::PUB) {
@@ -409,6 +433,26 @@ inline void sum4_f32(const uint32_t, const uint32_t, const uint32_t) {
         sfpi::dst_reg++;
     }
 }
+// slot 0 <- bf16_rne((s0 + s1) + (s2 + s3)) as fabric_ar.hpp's sum4_rne, with the RNE constants (1, 0x7fff, the
+// mask) loaded once into local registers rather than per row. (Not the programmable constant registers: other stages'
+// SFPU inits in the same fused program own those.)
+template <int ITERATIONS>
+inline void sum4_rne_p(const uint32_t, const uint32_t, const uint32_t) {
+    constexpr uint32_t T = 32;
+    const sfpi::vUInt one = 1, half = 0x7fff, hi = 0xFFFF0000U;
+#pragma GCC unroll 8
+    for (int d = 0; d < ITERATIONS; d++) {
+        sfpi::vFloat s01 = sfpi::dst_reg[0];
+        s01 = s01 + sfpi::dst_reg[T];
+        sfpi::vFloat s23 = sfpi::dst_reg[2 * T];
+        s23 = s23 + sfpi::dst_reg[3 * T];
+        sfpi::vUInt bits = sfpi::as<sfpi::vUInt>(s01 + s23);
+        sfpi::vUInt lsb = (bits >> 16) & one;
+        bits = bits + half + lsb;
+        sfpi::dst_reg[0] = sfpi::as<sfpi::vFloat>(bits & hi);
+        sfpi::dst_reg++;
+    }
+}
 }  // namespace sfpu
 #endif
 // C: SCHED, QP, PT, NBUF, CB_OWN, CB_L0..3, CB_RED, FIRST, F32, RT. runtime args at RT: sync, p
@@ -432,9 +476,10 @@ FORCE_INLINE void far_reduce_impl() {
     reconfig_data_format_srca(C::CB_OWN);
     pack_reconfig_data_format(C::CB_RED);
     cb_wait_front(C::CB_OWN, C::PT);
+    copy_init(C::CB_OWN);  // once: every source CB has CB_OWN's format and tile shape
+    add_binary_tile_init();
     for (uint32_t t = 0; t < C::QP; t++) {
         tile_regs_acquire();
-        copy_init(C::CB_OWN);
         for (uint32_t k = 0; k < 2; k++) {
             const uint32_t pr = k == 0 ? p / 2 : 1 - p / 2;  // the pair holding this chip's own slot first
             for (uint32_t q = 2 * pr; q < 2 * pr + 2; q++) {
@@ -446,11 +491,10 @@ FORCE_INLINE void far_reduce_impl() {
                 }
             }
         }
-        add_binary_tile_init();
         if constexpr (C::F32) {
             MATH((_llk_math_eltwise_binary_sfpu_params_(sfpu::sum4_f32<8>, 0, 1, 0, VectorMode::RC)));
         } else {
-            MATH((_llk_math_eltwise_binary_sfpu_params_(sfpu::sum4_rne<8>, 0, 1, 0, VectorMode::RC)));
+            MATH((_llk_math_eltwise_binary_sfpu_params_(sfpu::sum4_rne_p<8>, 0, 1, 0, VectorMode::RC)));
         }
         tile_regs_commit();
         tile_regs_wait();

@@ -106,6 +106,20 @@ def timing(prog, ar, mv, sink, b_readers, mhz):
             if ((t - t_mv) & 0xFFFFFFFF) < 1 << 31
             else -(((t_mv - t) & 0xFFFFFFFF) / mhz)
         )  # noqa: E731,E501
+        W = {
+            "own": (128, 110),
+            "r1sent": (128, 111),
+            "red_br": (128, 112),
+            "r2sent": (128, 113),
+            "ownpush": (256, 114),
+            "r1in": (256, 115),
+            "red": (256, 116),
+            "r2in": (256, 117),
+            "dlv": (256, 118),
+            "sig": (256, 119),
+        }
+        print(f"    chip {chip} lane phases (us after the last reader's matvec end, max over lanes): " + " ".join(
+            f"{k} {max(d(int(r[o + i])) for r in lanes):.2f}" for k, (o, i) in W.items()), flush=True)  # fmt: skip
         out[chip] = dict(
             send=max(d(int(r[ar.index])) for r in lanes),
             reduce=max(d(int(r[64 + ar.index])) for r in lanes),
