@@ -72,9 +72,9 @@ out = tt_model.run(pixel_values, grid_thws)  # (h*w, 3, 14, 14), [[1, h, w]] -> 
 Images must be RGB; other modes raise `ValueError`. Any image size is accepted. HF's resize keeps
 the image's whole patches to `in_patch_limit` (65,536), but it rounds them down and pads to 28 px
 afterwards, so the padded grid can be larger: at most 67,320 patches (510x132, from a 1889x7377
-image). The padded length is sized for video too, which is not supported yet: a 4-frame chunk is one
-sequence, each frame resized to `in_patch_limit_each_frame` (16,384), and the largest chunk is
-4 x 17,856 = 71,424 patches (496x36 frames, from a 489x7081 frame). `max_patches` is that rounded up to a
+image). The padded length also holds every video chunk: a 4-frame chunk is one sequence, each frame
+resized to `in_patch_limit_each_frame` (16,384), and the largest chunk is 4 x 17,856 = 71,424 patches
+(496x36 frames, from a 489x7081 frame). `max_patches` is that rounded up to a
 multiple of 6,144 (4 chips x the least common multiple of 128 rows, a 32-row tile after the 2x2 merge, and
 ring attention's Q and K chunks of 192 and 512 rows): 73,728.
 
@@ -148,7 +148,9 @@ elsewhere. CI (Blaze models prefill, `kimi_k3_moonvit`) runs `-m real -k "real_r
 model_trace_perf or small_image"` on a Galaxy, with the MXFP4 checkpoint on Weka (`KIMI_K3_HF_MODEL`, set in the job);
 `test_vision_model_small_image` runs the full model on a 48x48-patch
 image against an fp32 CPU reference computed in the test; `test_full_size_model_trace_perf` (random or real weights) asserts the traced model's
-time on 144x496 (the largest video chunk's patch count) is within the system mesh's `MODEL_TRACE_LIMIT_MS` (lower and upper) and checks no output.
+time is within the system mesh's `MODEL_TRACE_LIMIT_MS` (lower and upper) and checks no output, in two cases: `image`, 144x496 (the largest
+video chunk's patch count, one frame), and `video`, the largest video chunk, 4x496x36, through the 4-frame merge-and-project trace. A case
+with no limits for the system mesh logs its time and skips.
 CI runs it on `bh_sc1`, the 8 kW (power-capped) Galaxy pool.
 Row-wise tests run on one P150 (`p150`) standing in for one ring chip: it runs that chip's 18,432-row
 quarter of the padded sequence (`MeshRows`).

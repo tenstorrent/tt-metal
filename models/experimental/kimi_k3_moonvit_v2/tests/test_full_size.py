@@ -4,7 +4,8 @@
 
 """Device, the 4-chip ring (one LoudBox row): full-size encoder layers, each on its own, the full 27-layer
 encoder and the full model against reference outputs saved by `goldens.py`, real weights. Also
-`test_full_size_model_trace_perf`, random or real weights, which asserts the traced model's time and checks no output.
+`test_full_size_model_trace_perf`, random or real weights, which asserts the traced model's time on the largest image
+and video sequences (`PERF_GRIDS`) and checks no output.
 
 Three image sizes (`SIZES`), each with its own saved outputs:
   256x256: 65,536 of the 73,728 padded rows real
@@ -26,7 +27,8 @@ it) are checked on their own; a wrong chip cannot hide behind three right ones.
 The other `_trace` variants are the traced perf tests: they capture the same forward in a trace, check its
 first replay (it must equal the untraced run exactly and pass the same checks), then time back-to-back
 replays on the saved input. The encoder and model ones, and `test_full_size_model_trace_perf`, trace the model as
-the service does (`ModelTraces`: the encoder trace, then the merge-and-project trace of one frame). The layer one runs
+the service does (`ModelTraces`: the encoder trace, then the merge-and-project trace of the grid's frame count, one
+frame except for the perf test's video case). The layer one runs
 TRACE_LAYER only, twice per replay, so that back-to-back replays alternate CCL slots (`layer_forward(twice=True)`).
 """
 
@@ -82,16 +84,22 @@ LAYER_RELATIVE_RMSE = 0.03
 ENCODER_PCC = 0.99
 ENCODER_RELATIVE_RMSE = 0.15
 MODEL_RELATIVE_RMSE = 0.17
-# `test_full_size_model_trace_perf`: the largest sequence the model is sized for (`MAX_CHUNK_PATCHES`), and the
-# (lower, upper) limits on
-# one traced replay of the model there per system mesh, with headroom around the current time so run-to-run
-# noise does not fail it. Falling below the lower limit means the model got faster (or skipped work): check
-# it and tighten both limits.
+# `test_full_size_model_trace_perf`: (t, h, w) grids of the largest sequence the model is sized for
+# (`MAX_CHUNK_PATCHES`), each as the service runs it:
+#   image: 144x496, one frame
+#   video: 4x496x36, the largest video chunk, through the merge-and-project trace of 4 frames
+# and per case and system mesh, the (lower, upper) limits on one traced replay of the model there, with headroom
+# around the current time so run-to-run noise does not fail it. Falling below the lower limit means the model got
+# faster (or skipped work): check it and tighten both limits. A case with no limits for the system mesh logs its time
+# and skips.
 # CI runs this test on `bh_sc1`, the 8 kW (power-capped) Galaxy pool; the ring joint SDPA perf job runs on the
 # 14 kW pool, `bh_sc1_high_power`.
-PERF_SIZE = SIZES["144x496"]
+PERF_GRIDS = {"image": (1, 144, 496), "video": (4, 496, 36)}
 GALAXY_SHAPE = (8, RING_SIZE)
-MODEL_TRACE_LIMIT_MS = {LOUDBOX_SHAPE: (2900, 3250), GALAXY_SHAPE: (3700, 4150)}
+MODEL_TRACE_LIMIT_MS = {
+    "image": {LOUDBOX_SHAPE: (2850, 3210), GALAXY_SHAPE: (3650, 4100)},
+    "video": {LOUDBOX_SHAPE: (2850, 3200), GALAXY_SHAPE: (3650, 4100)},
+}
 
 
 @pytest.fixture(params=list(SIZES.values()), ids=list(SIZES))
@@ -324,13 +332,14 @@ def test_full_size_encoder_trace(mesh_device, sp_axis, num_links, config, refere
         )
 
 
-def model_inputs(mesh_device, sp_axis, num_links, config, reference, size):
+def model_inputs(mesh_device, sp_axis, num_links, config, reference, size, frames: int = 1):
     """`(model, pixels, grid_thws)`: the full model with `reference`'s weights (the checkpoint's, or random
-    ones for the perf test), and the pixels `goldens.py` used."""
+    ones for the perf test), and the pixels `goldens.py` used (one frame; `frames` > 1 for the perf test's video
+    chunk)."""
     sequence_parallel, ccl = ring_parallel(mesh_device, sp_axis, num_links)
     tt = TT_MoonViT_Vision_Model(config, mesh_device=mesh_device, sequence_parallel=sequence_parallel, ccl=ccl)
     tt.load_torch_state_dict(reference.state_dict())
-    pixels, grid_thws = random_patches(config, [(1, *size)], SEED)
+    pixels, grid_thws = random_patches(config, [(frames, *size)], SEED)
     return tt, pixels, grid_thws
 
 
@@ -400,22 +409,27 @@ def test_full_size_model_trace(mesh_device, sp_axis, num_links, config, referenc
 @RING_TRACE
 @SYNTHETIC
 @REAL
-def test_full_size_model_trace_perf(mesh_device, sp_axis, num_links, config, reference):
-    """`test_full_size_model_trace` on PERF_SIZE, for time only: no saved outputs,
-    no output checks. Asserts the time per replay (the encoder trace, then the merge-and-project trace of one frame, as
-    the service replays them) is within the system mesh's MODEL_TRACE_LIMIT_MS."""
+@pytest.mark.parametrize("case", list(PERF_GRIDS))
+def test_full_size_model_trace_perf(mesh_device, sp_axis, num_links, config, reference, case):
+    """`test_full_size_model_trace` on PERF_GRIDS[case], for time only: no saved outputs, no output checks. Asserts the
+    time per replay (the encoder trace, then the merge-and-project trace of the grid's frame count, as the service
+    replays them) is within the system mesh's MODEL_TRACE_LIMIT_MS[case]; with no limits there, logs it and skips."""
     system_shape = tuple(ttnn._ttnn.multi_device.SystemMeshDescriptor().shape())
-    if system_shape not in MODEL_TRACE_LIMIT_MS:
+    if system_shape not in (LOUDBOX_SHAPE, GALAXY_SHAPE):
         pytest.skip(f"no time limit for system mesh {system_shape}")
-    lower_limit_ms, upper_limit_ms = MODEL_TRACE_LIMIT_MS[system_shape]
-    tt, pixels, grid_thws = model_inputs(mesh_device, sp_axis, num_links, config, reference, PERF_SIZE)
+    t, h, w = PERF_GRIDS[case]
+    tt, pixels, grid_thws = model_inputs(mesh_device, sp_axis, num_links, config, reference, (h, w), frames=t)
     inputs = tt.prepare_inputs(pixels, grid_thws)
 
     # ModelTraces runs the model untraced first: compiles the programs and allocates the ring attention buffers.
     with ModelTraces(tt, inputs) as traces:
         milliseconds = traces.time_replays(
-            f"full-size {PERF_SIZE[0]}x{PERF_SIZE[1]} model ({config.num_hidden_layers} layers, merger, " "projector)"
+            f"full-size {case} {t}x{h}x{w} model ({config.num_hidden_layers} layers, merger, projector)", frames=t
         )
+    limits = MODEL_TRACE_LIMIT_MS[case].get(system_shape)
+    if limits is None:
+        pytest.skip(f"no {case} time limit for system mesh {system_shape}: {milliseconds:.1f} ms per traced replay")
+    lower_limit_ms, upper_limit_ms = limits
     assert (
         lower_limit_ms <= milliseconds <= upper_limit_ms
     ), f"{milliseconds:.1f} ms per traced replay outside [{lower_limit_ms}, {upper_limit_ms}] ms on {system_shape}"

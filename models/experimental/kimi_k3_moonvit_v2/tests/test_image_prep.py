@@ -19,6 +19,7 @@ from PIL import Image
 from models.experimental.kimi_k3_moonvit_v2.reference.kimi_k3_vision_processing import KimiK3VisionProcessor
 from models.experimental.kimi_k3_moonvit_v2.reference.media_utils import navit_resize_image
 from models.experimental.kimi_k3_moonvit_v2.tt import host_prep, image_prep
+from models.experimental.kimi_k3_moonvit_v2.tt.video_prep import frame_config
 from models.experimental.kimi_k3_moonvit_v2.tt.model_config import (
     IN_PATCH_LIMIT,
     IN_PATCH_LIMIT_EACH_FRAME,
@@ -97,11 +98,6 @@ KNOWN_FRAME_GRIDS = {
     (3840, 2160): (98, 172),
     (1920, 1080): (78, 138),
 }
-
-
-def frame_config(config):
-    """`config` with the per-frame limit in place of the image limit: the resize HF's video path does per frame."""
-    return dataclasses.replace(config, in_patch_limit=IN_PATCH_LIMIT_EACH_FRAME)
 
 
 def frame_cfg(media_proc_cfg: dict) -> dict:

@@ -50,7 +50,7 @@ class TT_Patch_Merger(Module):
         # add, so the sum is an fp32 add of fp32 values.
         total = None
         for f in range(frames):
-            part = ttnn.slice(merged, (0, 0, 0, f * width), (1, 1, rows // group, (f + 1) * width))
+            part = ttnn.slice(merged, (*[0] * len(batch), 0, f * width), (*batch, rows // group, (f + 1) * width))
             frame = ttnn.typecast(part, ttnn.float32, memory_config=ttnn.DRAM_MEMORY_CONFIG)
             ttnn.deallocate(part)
             if total is None:

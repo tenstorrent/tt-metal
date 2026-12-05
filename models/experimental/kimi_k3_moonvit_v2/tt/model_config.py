@@ -32,7 +32,7 @@ IN_PATCH_LIMIT = 65536
 # `in_patch_limit` is not a hard cap on it: the processor applies the limit to the image's whole
 # patches before the resize, which rounds them down, and pads to 28 px after it.
 MAX_PROCESSOR_PATCHES = 67320
-# Video, not supported yet but sized for: the processor resizes each frame to `in_patch_limit_each_frame`
+# Video: the processor resizes each frame to `in_patch_limit_each_frame`
 # and the encoder attends over chunks of `temporal_merge_kernel_size` frames at once, so one chunk is one
 # sequence. The largest frame grid is 496x36, from a 489x7081 frame (found by searching every frame size
 # up to 20,000 px a side; rounded down and padded as above), so the largest chunk, 71,424 patches, is
