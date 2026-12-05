@@ -39,6 +39,9 @@ from .mlp import ReluSquaredMLP
 from .norm import load_tp_row, tp_rms_norm
 
 DISPATCH_CAPACITY_FACTOR = 2
+# Swept on one chip at 1,280 x 8,192 x 256.
+ROUTER_GRID = ttnn.CoreCoord(8, 10)
+ROUTER_IN0_BLOCK_W = 16
 
 
 class ErgoMoE:
@@ -220,6 +223,20 @@ class ErgoMoE:
             fp32_dest_acc_en=True,
             packer_l1_acc=False,
         )
+        m_per_core = -(-seq_len_per_chip // (ttnn.TILE_SIZE * ROUTER_GRID.y))
+        n_per_core = -(-num_experts // (ttnn.TILE_SIZE * ROUTER_GRID.x))
+        self.router_program = ttnn.MatmulMultiCoreReuseMultiCastProgramConfig(
+            compute_with_storage_grid_size=ROUTER_GRID,
+            in0_block_w=ROUTER_IN0_BLOCK_W,
+            out_subblock_h=max(h for h in range(1, 5) if m_per_core % h == 0),
+            out_subblock_w=1,
+            out_block_h=m_per_core,
+            out_block_w=n_per_core,
+            per_core_M=m_per_core,
+            per_core_N=n_per_core,
+            transpose_mcast=False,
+            fuse_batch=True,
+        )
         # Kimi K3.1 / GLM-5.3: bfp4 experts at LoFi.
         self.expert_compute = ttnn.init_device_compute_kernel_config(
             mesh_device.arch(),
@@ -269,7 +286,13 @@ class ErgoMoE:
             pad_side=0,
             cluster_axis=self.mesh_config.sp_axis,
         )
-        logits = ttnn.linear(x, self.router_w, dtype=ttnn.float32, compute_kernel_config=self.router_compute)
+        logits = ttnn.linear(
+            x,
+            self.router_w,
+            dtype=ttnn.float32,
+            program_config=self.router_program,
+            compute_kernel_config=self.router_compute,
+        )
         weights, indices = ttnn.experimental.deepseek_prefill.moe_grouped_topk(
             ttnn.reshape(logits, (seq_local, logits.shape[-1])),
             self.router_bias,
