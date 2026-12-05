@@ -80,6 +80,16 @@ def test_hifi_full_ab(mesh_device):
         return round(time.time() - t0, 4), [tuple(t.clone().float() for t in o) for o in out]
 
     names = {True: "hifi4", False: "hifi2"}
+    if os.environ.get("MAGI2_AB_EXPERTS_ONLY", "0") == "1":  # session 24: "hifi4" = only the routed experts on HiFi4
+
+        def set_fid(m, hi):
+            lm.LIN_FID["experts_hifi4"] = hi
+            lm.set_linear_fidelity_orig(m, False)
+
+        if not hasattr(lm, "set_linear_fidelity_orig"):
+            lm.set_linear_fidelity_orig = lm.set_linear_fidelity
+        lm.set_linear_fidelity = set_fid
+        logger.info("HIFI AB: experts only (linears HiFi2 on both sides)")
     res = {"tokens": [s.n for s in seqs], "hifi4": {"untraced": [], "traced": []},
            "hifi2": {"untraced": [], "traced": []}}  # fmt: skip
     outs, first = {}, {}

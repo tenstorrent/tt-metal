@@ -946,7 +946,7 @@ class CoreMultiHeadMoE(Module):
         self.compute = hifi4(dev)  # router / 0/1 selections (exact)
         # routed expert matmuls: the lossless linear fidelity (a74: HiFi2, MAGI2_HIFI4=1 HiFi4; lower fidelity in the
         # low-precision configuration); fused_precise: the fused op's precise mode at that fidelity
-        self.expert_compute = linear_compute(dev)
+        self.expert_compute = linear_compute(dev, experts=True)
         self.fused_precise = self.expert_compute
         self.bf8_experts = False  # low-precision configuration: gathered expert weights in bfloat8_b
         self._consts: dict = {}

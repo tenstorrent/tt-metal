@@ -380,6 +380,9 @@ def hifi4(device) -> ttnn.DeviceComputeKernelConfig:
 # tiered path) run HiFi2 with fp32 accumulation. HiFi4 stays where exactness needs it: the router, mHC, norms, RoPE,
 # the 0/1 selection / permutation matmuls and the fp32 adapters. MAGI2_HIFI4=1 restores HiFi4 for all of them.
 LIN_FID = {"hifi4": os.environ.get("MAGI2_HIFI4", "0") == "1"}
+# Session 24: MAGI2_EXPERT_HIFI4=1 puts only the routed experts back on HiFi4 (the MoE layer tests' RMSE/std is 1.40 %
+# at HiFi2 against the 1 % bar, 257421; 0.58 % at HiFi4).
+LIN_FID["experts_hifi4"] = os.environ.get("MAGI2_EXPERT_HIFI4", "0") == "1"
 
 
 def linear_fidelity() -> ttnn.MathFidelity:
@@ -387,11 +390,16 @@ def linear_fidelity() -> ttnn.MathFidelity:
     return ttnn.MathFidelity.HiFi4 if LIN_FID["hifi4"] else ttnn.MathFidelity.HiFi2
 
 
-def linear_compute(device) -> ttnn.DeviceComputeKernelConfig:
-    """hifi4's config at linear_fidelity() (fp32 dest, packer L1 accumulation)."""
+def expert_fidelity() -> ttnn.MathFidelity:
+    """The lossless routed experts' math fidelity: linear_fidelity(), or HiFi4 with MAGI2_EXPERT_HIFI4=1."""
+    return ttnn.MathFidelity.HiFi4 if LIN_FID["experts_hifi4"] else linear_fidelity()
+
+
+def linear_compute(device, experts: bool = False) -> ttnn.DeviceComputeKernelConfig:
+    """hifi4's config at linear_fidelity() (expert_fidelity() with `experts`) (fp32 dest, packer L1 accumulation)."""
     return ttnn.init_device_compute_kernel_config(
         device.arch(),
-        math_fidelity=linear_fidelity(),
+        math_fidelity=expert_fidelity() if experts else linear_fidelity(),
         math_approx_mode=False,
         fp32_dest_acc_en=True,
         packer_l1_acc=True,
@@ -412,7 +420,7 @@ def set_linear_fidelity(root, hifi4: bool) -> None:
         elif hasattr(mod, "expert_compute") and hasattr(mod, "fused_precise"):  # CoreMultiHeadMoE
             if getattr(mod, "lp_expk_fidelity", None) is None and getattr(mod, "fused_compute", None) is None \
                     and not getattr(mod, "bf8_experts", False):  # fmt: skip
-                mod.expert_compute = mod.fused_precise = cfg
+                mod.expert_compute = mod.fused_precise = linear_compute(root.layout.mesh_device, experts=True)
         rw = mod.__dict__.get("_rows_w")  # refiner row-split weights (refiner_rows.RowWeights)
         if rw is not None and hasattr(mod, "attention"):
             rw.compute = mod.attention.linear_qkv.compute
