@@ -15,9 +15,9 @@
   "task": 871
  },
  "vae-decode": {
-  "measured_s": 0.0,
-  "commit": "4c41f0737823b52d7fb959db85d0d27679c7e21f",
-  "task": 939
+  "measured_s": 0.18,
+  "commit": "91179de6a19a",
+  "task": 1327
  },
  "ref2va-setup": {
   "measured_s": 0.508,
