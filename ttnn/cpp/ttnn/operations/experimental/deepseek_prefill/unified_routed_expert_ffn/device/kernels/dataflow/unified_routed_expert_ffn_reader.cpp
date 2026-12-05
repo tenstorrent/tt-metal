@@ -182,6 +182,8 @@ void kernel_main() {
     constexpr bool writer_mcasts_in1 = get_compile_time_arg_val(31) != 0;
     constexpr uint32_t min_active_tokens = get_compile_time_arg_val(32);
     constexpr uint32_t max_active_tokens = get_compile_time_arg_val(33);
+    // Rows the expert regions may span.
+    constexpr uint32_t buffer_rows = get_named_compile_time_arg_val("buffer_rows");
     // Tile columns per DRAM ND shard of the weight tensors, 0 when they are DRAM-interleaved.
     // A core's per_core_N-wide slice of one K-row is exactly one shard, so it reads as a single
     // NoC transaction instead of per_core_N of them; see weight_runs.hpp. gate and up share one
@@ -193,7 +195,6 @@ void kernel_main() {
     // x_indexed: buffer row r of an expert region reads x row x_row_index[r] (x is the token-ordered input).
     constexpr bool x_indexed = get_compile_time_arg_val(36) != 0;
     constexpr uint32_t cb_x_row_idx = get_compile_time_arg_val(37);
-    // x's row count: rows at or past it are not read (dispatch drops tokens past its buffer).
     constexpr uint32_t x_rows = get_compile_time_arg_val(38);
     constexpr uint32_t x_row_index_len = get_compile_time_arg_val(39);  // entries in the x_row_index vector
 
@@ -476,8 +477,10 @@ void kernel_main() {
         const uint32_t global_expert_id = idx_ptr[local_expert_id];
         // Hybrid dispatch: experts outside this op's band belong to the other routed-expert
         // op and are dropped here exactly like a zero count.
-        const uint32_t count_value =
-            adaptive_chunk::count_in_band(counts_ptr[global_expert_id], min_active_tokens, max_active_tokens);
+        const uint32_t count_value = adaptive_chunk::clip_to_buffer(
+            adaptive_chunk::count_in_band(counts_ptr[global_expert_id], min_active_tokens, max_active_tokens),
+            start_ptr[global_expert_id],
+            buffer_rows);
         // counts[] is device-produced and unvalidated: bound it by the capacity
         // this program was built for (num_chunks_max * chunk_M_max tile-rows)
         // BEFORE deriving anything from it. The clamp is arithmetic so it also
@@ -658,7 +661,7 @@ void kernel_main() {
                     } else {
                         stick = x_start_stick + row_base + r;
                     }
-                    if (stick < x_rows) {
+                    if (!x_indexed || stick < x_rows) {
                         noc_read.async_read(
                             x_acc_rm,
                             CoreLocalMem<uint32_t>(l1_x),
@@ -794,16 +797,13 @@ void kernel_main() {
                 // `row < count_tiles` guard), so it never reaches the output.
                 for (uint32_t m = 0; m < valid_tile_rows; ++m) {
                     const uint32_t row = this_core_first_row + m;
-                    const bool in_x = (x_start_stick / TILE_HEIGHT + row) * TILE_HEIGHT < x_rows;
                     for (uint32_t k = 0; k < in0_block_w_gu; ++k) {
                         const uint32_t col = kb * in0_block_w_gu + k;
                         // x_start_tile_idx offsets into this expert's region
                         // of a shared buffer (0 when x is per-expert).
                         const uint32_t tile_idx = x_start_tile_idx + row * K_gate_tiles + col;
-                        if (in_x) {
-                            noc_read.async_read(
-                                x_acc, CoreLocalMem<uint32_t>(l1_x), x_tile_bytes, {.page_id = tile_idx}, {});
-                        }
+                        noc_read.async_read(
+                            x_acc, CoreLocalMem<uint32_t>(l1_x), x_tile_bytes, {.page_id = tile_idx}, {});
                         l1_x += x_tile_bytes;
                     }
                 }
