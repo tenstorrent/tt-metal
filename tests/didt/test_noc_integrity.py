@@ -356,8 +356,10 @@ class NocIntegrityTest(OpTestBase):
         max_sources = max(len(c["sources"]) for c in self.chips.values())
         for chip in self.chips.values():  # room for a slot per source, before any waves
             chip["extra"], chip["golden"] = self._extra_dests(chip["coord"], max_sources * self.p["slice_size"])
-        self.max_dests = len(tensix_dests) + len(dram_dests) + max(
-            len(c["eth_dests"]) + len(c["extra"]) for c in self.chips.values()
+        self.max_dests = (
+            len(tensix_dests)
+            + len(dram_dests)
+            + max(len(c["eth_dests"]) + len(c["extra"]) for c in self.chips.values())
         )
         self.num_batches = math.ceil(self.max_dests / MAX_DESTS)
         slice_size = self.p["slice_size"]
