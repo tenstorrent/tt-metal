@@ -836,6 +836,12 @@ earlier in the same program); NCRISC waits, then releases the TRISC through a 1-
   2048], all bf8) and the head's hd_xchg; the branch-sharded GR (W_down [2048, 260] / W_up [256, 2048] per chip; not
   the stack default: decode.py builds GrStream(mesh, B, cores), sharded=False) is clean at rpb 3 and exposed at rpb 4
   like the replicated one. Prefill does not use matvec.hpp (ttnn.matmul).
+  PARKED (integration, 2 h box 14:05-16:05Z; estimate 2 h, actual 2 h, with no device time inside the box): cause
+  located on paper and reproduced outside the layer by the builder's mv_chain; not confirmed in the layer. The QMK_GR_XL
+  discriminator (rpb4own) did not run in the box; it is queued behind gaps_b1 and runs after swe100 if it misses the
+  pre-swe100 window. Next: the builder's bisect of the state the owner path leaves (which unpacker / math config
+  reconfig_full_operand + mm_init does not rewrite), then the full re-init fix with an rpb 3 unit test. The mv_chain
+  harness defect comes first, so it can serve as that test.
 - All-reduce latency in the layer (tests/time_ring_sweep.py QMK_PERCHIP=1: per chip, aligned on each chip's ar_attn
   end; layers 0 and 2, PASS). "moe_ar 7.6 vs ar_attn 3.0 µs" is a measurement artifact: in test_mk_layer chip c+1
   launches ~160 µs after chip c (chips 1-3 end out_proj 161 / 318 / 475 µs before their ar_attn result), so ar_attn
