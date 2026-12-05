@@ -481,6 +481,13 @@ FORCE_INLINE void global_barrier(const Ctx& x, uint32_t k) {
 
 // score phase, before barrier 1: the page-table entries of this core's compressed-key tile rows, and the first tile
 // rows themselves (as many as CB_KC holds; not the row a completing group is being written into: it stops there)
+// timing ablation (QSA_DBG_NOKC, wrong output): the compressed-key tile reads skipped, their CB pushes and barriers
+// kept (the score runs on whatever CB_KC holds)
+#if defined(QSA_DBG_NOKC)
+#define KC_RD(r)
+#else
+#define KC_RD(r) r
+#endif
 __attribute__((noinline)) void br_prefetch(Ctx& x) {
     const Plan& p = *x.pl;
     const uint32_t lo = p.tr_lo(x.a.me), hi = p.tr_lo(x.a.me + 1);
@@ -519,7 +526,7 @@ __attribute__((noinline)) void br_prefetch(Ctx& x) {
         for (uint32_t j = 0; j < n; ++j) {
             const uint32_t R = bts[j];
             for (uint32_t d = 0; d < 4; ++d) {
-                rd(x.kc.get_noc_addr(R * 4 + d), w + (4 * j + d) * T16, T16);
+                KC_RD(rd(x.kc.get_noc_addr(R * 4 + d), w + (4 * j + d) * T16, T16));
             }
         }
         noc_async_read_barrier();
@@ -569,7 +576,7 @@ __attribute__((noinline)) void br_score(Ctx& x) {
                     if (d < QSA_DUAL / 2) {
                         rdo(x.kc.get_noc_addr_o(R * 4 + d), w + (4 * j + d) * T16, T16);
                     } else {
-                        rd(x.kc.get_noc_addr(R * 4 + d), w + (4 * j + d) * T16, T16);
+                        KC_RD(rd(x.kc.get_noc_addr(R * 4 + d), w + (4 * j + d) * T16, T16));
                     }
                 }
             }
@@ -579,7 +586,7 @@ __attribute__((noinline)) void br_score(Ctx& x) {
             for (uint32_t j = 0; j < nb; ++j) {
                 const uint32_t R = bts[trl + i + j];
                 for (uint32_t d = 0; d < 4; ++d) {
-                    rd(x.kc.get_noc_addr(R * 4 + d), w + (4 * j + d) * T16, T16);
+                    KC_RD(rd(x.kc.get_noc_addr(R * 4 + d), w + (4 * j + d) * T16, T16));
                 }
             }
 #endif

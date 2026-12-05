@@ -382,6 +382,8 @@ class QsaStage:
             defines.append(("QSA_DBG_NOGATHER", "1"))
         if os.environ.get("QSA_DBG_NOCOMPUTE") == "1":  # timing experiment: gathers only (wrong output)
             defines.append(("QSA_DBG_NOCOMPUTE", "1"))
+        if os.environ.get("QSA_DBG_NOKC") == "1":  # timing ablation: no compressed-key reads (wrong output)
+            defines.append(("QSA_DBG_NOKC", "1"))
         if "ts" in t:
             defines.append(("QSA_DEBUG_TS", "1"))
             if os.environ.get("QSA_TRISC_TS") == "1":
@@ -700,6 +702,9 @@ def _make_qsa_mk():
             lines.append(f"#define QSA_W2 {W2}")
             lines.append(f"#define QSA_KEEPQ {KEEPQ}")
             lines.append("#define QSA_ONE_STEP 1")
+            for dbg in ("QSA_DBG_NOKC", "QSA_DBG_NOGATHER"):  # timing ablations (wrong output): the layer build too
+                if os.environ.get(dbg) == "1":
+                    lines.append(f"#define {dbg} 1")
             if "sel" in self.t:  # the selection dump (tests): QsaStage.alloc(debug_sel=True)
                 lines.append("#define QSA_DEBUG_SEL 1")
             if "ts" in self.t:  # phase timestamps (QsaStage.alloc(debug_ts=True); read back: phase_report)
