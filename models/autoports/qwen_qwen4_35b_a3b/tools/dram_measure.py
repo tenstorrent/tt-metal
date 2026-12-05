@@ -16,7 +16,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 
 
 def parse(log):
-    peak, pool = None, None
+    peak, pool, ctx = None, None, None
     for line in open(log, errors="replace"):
         m = re.search(r"QWEN4_DRAM_PEAK (\{.*\})", line)
         if m:
@@ -24,9 +24,12 @@ def parse(log):
         m = re.search(r"max_tokens_all_users=(\d+)", line)
         if m:
             pool = int(m.group(1))
+        m = re.search(r"'max_model_len': (\d+)", line)
+        if m and ctx is None:
+            ctx = int(m.group(1))
     if peak is None or pool is None:
         raise SystemExit(f"{log}: no QWEN4_DRAM_PEAK line or max_tokens_all_users (QWEN4_DRAM_PEAK=1 run?)")
-    return peak, pool
+    return peak, pool, ctx
 
 
 def main():
@@ -37,12 +40,13 @@ def main():
     a = ap.parse_args()
     out = json.load(open(a.out)) if os.path.exists(a.out) else {}
     for log in a.log:
-        p, pool = parse(log)
+        p, pool, ctx = parse(log)
         rec = dict(pool_tokens=pool, num_vblocks=p["num_vblocks"], min_free_bytes=p["min_free_bytes"],
                    min_largest_free_bytes=p["min_largest_free_bytes"], peak_alloc_bytes=p["peak_alloc_bytes"],
                    steady_bytes=p["steady_bytes"], total_bytes=p["total_bytes"], kv_bytes_per_token=p["kv_bytes_per_token"],
                    samples=p["samples"], tag=p["tag"], source=a.source or os.path.dirname(log))  # fmt: skip
-        out[str(p["slots"])] = rec
+        rec["max_model_len"] = ctx
+        out[str(p["slots"]) if ctx in (None, 65536) else f"{p['slots']}@{ctx}"] = rec
         print(f"slots {p['slots']}: pool {pool}, headroom {min(rec['min_free_bytes'], rec['min_largest_free_bytes']) / 1e9:.3f} GB "
               f"(peak {rec['peak_alloc_bytes'] / 1e9:.3f} of {rec['total_bytes'] / 1e9:.3f} GB, {rec['samples']} samples, {rec['tag']})")  # fmt: skip
     json.dump(out, open(a.out, "w"), indent=1, sort_keys=True)

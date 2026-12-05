@@ -305,7 +305,9 @@ def seq_steady_bytes() -> int:
     return N_GDN * GDN_SLOT_BYTES + (1 + N_GDN // N_QSA) * VB * N_QSA * KV_BYTES_PER_TOKEN_LAYER
 
 
-def dram_plan_measured(slots: int, margin_gb: float | None = None, path: str | None = None) -> dict:
+def dram_plan_measured(
+    slots: int, margin_gb: float | None = None, path: str | None = None, max_ctx: int = 65536
+) -> dict:
     """KV pool from a measured served init (QWEN4_DRAM_PEAK=1, tools/dram_measured.json): at pool P0 the warm-up and
     the probe left at least H bytes free per chip (lowest largest-contiguous free seen, every bank), so the pool can
     grow by (H - margin) / KV bytes per token (or must shrink, H < margin). The margin covers buffers the poller cannot
@@ -319,9 +321,19 @@ def dram_plan_measured(slots: int, margin_gb: float | None = None, path: str | N
     if not os.path.exists(path):
         raise RuntimeError(f"no DRAM measurement {path}: run tools/dram_measure.py on a QWEN4_DRAM_PEAK=1 served init "
                            f"(or QWEN4_KV_POOL_TOKENS / QWEN4_DRAM_MEASURED=0)")  # fmt: skip
-    meas = {int(k): v for k, v in json.load(open(path)).items()}
+    # keys "B" (measured at max_model_len 65536) or "B@ctx": the QSA prefill warm-up's largest context bucket (and so
+    # the workspace peak) grows with max_model_len, so only a measurement at >= this max_ctx counts
+    allm = {}
+    for k, v in json.load(open(path)).items():
+        b, _, c = k.partition("@")
+        allm.setdefault(int(b), []).append((int(c) if c else 65536, v))
+    meas = {}
+    for b, lst in allm.items():
+        ok = sorted((c, v) for c, v in lst if c >= int(max_ctx))
+        if ok:
+            meas[b] = ok[0][1]
     if not meas:
-        raise RuntimeError(f"{path} holds no measurement")
+        raise RuntimeError(f"{path} holds no measurement at max_model_len >= {max_ctx} (run dram_meas at that length)")
     head_of = lambda m: min(int(m["min_largest_free_bytes"]), int(m["min_free_bytes"]))  # noqa: E731
     keys = sorted(k for k in meas if k >= slots)
     if keys:
