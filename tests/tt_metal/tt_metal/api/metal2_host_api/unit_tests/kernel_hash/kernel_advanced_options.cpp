@@ -119,5 +119,20 @@ TEST_F(ProgramSpecTestGen1, CPU_DifferentCompileTimeVarargCountProducesDifferent
     EXPECT_NE(kernel_a->compute_hash(), kernel_b->compute_hash());
 }
 
+TEST_F(ProgramSpecTestGen1, CPU_LlkDebugModeEnableAndDisableProduceDifferentKernelHashes) {
+    // A kernel compiled in LLK debug mode and the same kernel compiled out of it do not share a JIT cache slot.
+    auto make_spec = [](LLKDebugMode mode) {
+        ProgramSpec spec = MakeMinimalGen1ValidProgramSpec();
+        spec.kernels[0].advanced_options.llk_debug_mode = mode;
+        return spec;
+    };
+    Program enabled(*mesh_device_, make_spec(LLKDebugMode::ENABLE));
+    Program disabled(*mesh_device_, make_spec(LLKDebugMode::DISABLE));
+
+    EXPECT_NE(
+        enabled.impl().get_kernel_by_spec_name("dm_kernel")->compute_hash(),
+        disabled.impl().get_kernel_by_spec_name("dm_kernel")->compute_hash());
+}
+
 }  // namespace
 }  // namespace tt::tt_metal::experimental
