@@ -92,6 +92,10 @@ def main():
     ap.add_argument("--par", default="", help="one-pass placeholder drafting: comma list of rep,zero")
     ap.add_argument("--par-depth", type=int, default=4)
     ap.add_argument("--chain", type=int, default=0, help="chain depth D >= 2: also the chained drafts 2..D (k = D)")
+    ap.add_argument("--acc-dir", default=str(ACC), help="directory of the device chain dumps")
+    ap.add_argument(
+        "--acc-pat", default="sw_base_{batch}_28_40.pt", help="dump file name pattern (GSM8K: gsm_{batch}_28_40.pt)"
+    )
     a = ap.parse_args()
     torch.set_num_threads(min(a.threads, 24))
     OUT.mkdir(parents=True, exist_ok=True)
@@ -117,7 +121,7 @@ def main():
     mtp = Mtp.load(src, CFG, layers=(layer,))
     print(f"loaded {time.time() - t0:.0f}s", flush=True)
     for batch in a.batches.split(","):
-        d = torch.load(ACC / f"sw_base_{batch}_28_40.pt")
+        d = torch.load(Path(a.acc_dir) / a.acc_pat.format(batch=batch))
         tokens = d["tokens"][: a.users]  # [U,S]
         U, S = tokens.shape
         R = d["R"].permute(2, 0, 1, 3).reshape(32, S, -1)[:U].contiguous()  # [S,4,32,H] -> [U,S,4H], stream-major

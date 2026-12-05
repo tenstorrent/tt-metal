@@ -15,6 +15,7 @@ Verify rows per user 1 + N (N draft nodes), T = B (1 + N) <= 32 (one tile; else 
 
 import json
 import math
+import sys
 from pathlib import Path
 
 import mtp_batch_model as bm
@@ -106,15 +107,20 @@ def bytes_floor_us(B, rows_per_user, head_mb=135.0):
     return (26.3 + 4.5 + 1.768 * a + head_mb) / 0.455
 
 
-def main():
-    st = json.loads((PROG / "mtp_deep.json").read_text())
+def main(workload=""):
+    """workload "" = docs (mtp_deep.json); "gsm8k" = mtp_deep_gsm8k.json (GSM8K answer region, mtp_gsm8k_stats.py)."""
+    sfx = f"_{workload}" if workload else ""
+    st = json.loads((PROG / f"mtp_deep{sfx}.json").read_text())
+    pr_e = (
+        st.get("pruned16k_answer", {}).get("2", {}).get("PR_E", PR_E)
+    )  # E loss of the 16K pruned head, measured per workload
     chain_E = {}
     for k in (1, 2, 3, 4, 5, 6, 7):
         chain_E[k] = (
             1 + sum(st["chain"][str(d)]["joint_tf"]["v"] for d in range(1, k + 1)),
             1 + sum(st["chain"][str(d)]["joint_loop"]["v"] for d in range(1, k + 1)),
         )
-    shapes = {f"chain{k}": [1] * k for k in (1, 2, 3, 4, 5, 7)}
+    shapes = {f"chain{k}": [1] * k for k in (1, 2, 3, 4, 5, 6, 7)}
     shapes.update(
         {
             "[2]": [2],
@@ -157,8 +163,8 @@ def main():
                 A=e * 1e6 / sA,
                 stepB=sB / 1e3,
                 Bt=e * 1e6 / sB,
-                prA=e * PR_E * 1e6 / pA,
-                prB=e * PR_E * 1e6 / pB,
+                prA=e * pr_e * 1e6 / pA,
+                prB=e * pr_e * 1e6 / pB,
                 stepC=pB / 1e3,
                 need200=e / 0.2,
                 A_tf=e_tf * 1e6 / sA,
@@ -177,13 +183,14 @@ def main():
             f"MTP pass DRAM floor B={B} rows/user={r}: full head {bytes_floor_us(B, r):.0f} us, pruned 16K {bytes_floor_us(B, r, 8.9):.0f} us [C]; measured-unit pass {pass_us(B, r, True, HEAD_FULL, ()):.0f} us / pruned {pass_us(B, r, True, HEAD_PRUNED[16384], ()):.0f} us"
         )
     lines.append("plain B: " + json.dumps({B: round(bm.step(B, 1) / 1e3, 2) for B in (4, 8, 16)}))
-    (PROG / "mtp_deep_model.json").write_text(
+    lines.append(f"pruned-16K head E factor used: {pr_e:.4f}")
+    (PROG / f"mtp_deep_model{sfx}.json").write_text(
         json.dumps(dict(rows=rows, chain_E=chain_E, head_pruned=HEAD_PRUNED), indent=1)
     )
     txt = "\n".join(lines)
-    (PROG / "mtp_deep_model.txt").write_text(txt)
+    (PROG / f"mtp_deep_model{sfx}.txt").write_text(txt)
     print(txt)
 
 
 if __name__ == "__main__":
-    main()
+    main(sys.argv[1] if len(sys.argv) > 1 else "")
