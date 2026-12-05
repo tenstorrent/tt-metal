@@ -71,3 +71,62 @@ Rows read at 02:21 PST (L / H / C on the RULE export; white and flicker on the s
 Earlier sheets of the same clips (task 1292, `private/lx-ref-dark/bracket/*-sheet.jpg`), looked at by an AI at
 02:25 PST: the dim clips (l44, a45, l45) show a darker store (grey walls, dark shelves), the holding clips (a44, m45)
 a bright store with light walls. The dim clip is a darker scene, not the bright scene under-exposed.
+
+## Reading at 02:28 PST (rows of l44, pin, cpu158, l45 in; m44, a45, m45 and the two added variants still running)
+
+Ledger: blx04 change #7340 (result folder, ends in 14 days).
+
+What the rows say so far (158-frame clips; the 124-frame device clip reads 110.2 / 193.8 / 17.2):
+- Sulphur's two shipped methods cannot run on a reference job as they are (no start picture). Forced with the first
+  reference picture: ToneHold lifts its cap of 12 (L 90.7-95.0, under the line 103); the luma match fits frame 0
+  against a picture frame 0 does not show: on the device clips the slope hits its clamp of 0.80, L goes to 128 and
+  about 6% of pixels clip to white; on the CPU clip, whose frame 0 is bright, it changes little (91.0).
+- Gain about black reaches L but clips (H 227-244, white 4-6%; toward the pictures 7-10%) and raises the still-pixel
+  flicker about 1.5 times. Offset reaches L with about 0.6-1.2% white and lifts black. Neither changes colour
+  (C 9.9-11.6, line 13.5).
+- A power curve reaches L and H with 0.00% clipped; with a chroma gain of 1.49-1.76 colour reaches the 124-frame
+  clip's level too. Flicker up about 4-16%. Not a method sulphur ships.
+- Serving has no 124-frame twin to aim at: only the reference pictures (mean 124.6; the clips that hold on this case
+  sit 7-14 under it) and the clip's own first frames. Rows `a-gammac` and `s-gammac` measure those two targets.
+- Seed rows (TABLE-BRACKET.txt): 158 frames dim on 2 of 2 seeds and on the CPU reference; 124 and 141 frames each dim
+  on 1 of 2 seeds. A 5 s limit removes the length that is always dim here, it does not remove dim clips.
+
+Left to do in this order: read rows-match.txt (m44, a45, m45, a-gammac, s-gammac), look at the sheets, write
+TABLE-MATCH.txt (answer on top + .defs.txt + rows-match.txt), finish these notes, tp-commit, result.json.
+
+## Final (table written 02:45 PST 12-05, assembled after the last look at the stills)
+
+All three jobs of run 4797 ended (`match1313`, `post1313`, `more1313`; more1313.log ends `SHEETS DONE`,
+`TABLE DONE 179 lines`). 83 rows in rows.jsonl. Nothing of this task still runs.
+
+`/home/smarton/fasth3/private/lx-ref-dark/match/TABLE-MATCH.txt`: 305 lines, sha256
+201e27814f3808cc339b52069f19533430c523fb2d4a7ab4e5326c204c422e51 (answer, recommendation, how it was read, rows).
+Beside it: rows.jsonl, rows-match.txt, 27 jpg sheets and details, clips/ (11 stream-recipe exports), stills/.
+
+Correction to the 02:28 reading: by frame 0, the clips that hold sit 9-10 under the pictures' mean (m45 8.9, a44 9.8),
+the dim device clips 34-49 under (l44 49.0, pin 48.0, l45 45.8, m44 36.6, a45 34.3).
+
+Rows that came in last (L / H / C on the RULE export; white and flicker on the stream export):
+- Curve plus chroma gain toward the pictures, fitted on the whole clip (`a-gammac`): l44 124.1 / 197.2 / 20.1, white
+  0.00%, flicker 0.558; pin 124.1 / 198.4 / 20.4; cpu158 129.1 / 192.0 / 22.6; l45 124.6 / 190.4 / 20.1.
+- The same fitted on frame 0 alone, lift only (`s-gammac`): l44 127.9 / 198.8 / 18.7 (0.541); pin 128.0 / 200.2 / 19.0;
+  l45 125.5 / 191.0 / 20.0 (0.386 against 0.330 as rendered); m44 125.7 / 206.6 / 20.0; a45 125.9 / 205.2 / 20.0;
+  cpu158 90.8 / 166.2 / 11.3 (stays dim: its frame 0 is bright, 117.9); m45, which holds, goes 117.4 -> 126.5.
+- Luma match forced with the first picture (`c2`): l45 125.6 / 223.6, white 3.44%; m44 126.0 / 249.8, white 7.78%;
+  a45 126.0 / 246.0, white 6.29%; m45 117.4 -> 126.4 / 199.4, white 0.50%.
+- Gain raises the still-pixel flicker 1.50-1.58 times, the curve by up to 17%.
+
+Stills looked at by an AI only (sheet-l44-1, -2, -4, detail-l44-f79, sheet-cpu158-2, detail-pin-f79, sheet-l45-2,
+sheet-m45); no person has watched a clip or a still:
+- As rendered the dim clip is a coherent picture of a darker store (grey walls, dull teal sign); the clips that hold
+  show a bright store. No match changes that.
+- Offset: grey veil. Gain: the rabbit's white fur and the lamps blow out. Curve alone: right level, pale. Curve with
+  chroma gain toward the 124-frame clip: closest to a normally lit clip, colours warm. Toward the pictures: too
+  bright, the hedgehog over-saturated yellow-orange. Luma match forced: milky veil, blown whites, pale.
+
+Recommendation (top of TABLE-MATCH.txt): (a) do not turn the shipped match on for reference jobs; (b) limit
+`h3-fast-r2v` to 5 s now: 6 s is dim on 2 of 2 seeds, job 574 and the CPU reference, 5 s on 1 of 2 seeds; (c) only if
+dim 5 s clips still matter, a new lift step in serving's post-process: the power curve plus chroma gain fitted on
+frame 0, only when frame 0 sits more than 25 levels under the pictures' mean, aimed at the pictures' mean less 14 and
+0.86 of their chroma, exponent not under 0.6, chroma gain not over 1.8; first a person watches the kept clips and it
+is tried on a prompt meant to be dark. Limits of this read: one case (ex4), two seeds, nothing at 4 s or past 6 s.
