@@ -3,9 +3,10 @@
 
 """g6_ones ProgramDescriptor (regime R-page, op_design.md "Blocking Model").
 
-Writer-only program: on every active core the writer fills `cb_ones_source`
-(source_pages pages of the one-word) once, then writes its contiguous range
-of output pages from it in blocks of `block_pages`, one write barrier per block.
+Writer-only program: on every active core NUM_WRITERS instances of the same
+writer kernel (BRISC/NoC1, and NCRISC/NoC0 when 2) each fill a private region of
+`cb_ones_source` once, then write their half of the core's contiguous range of
+output pages (in write units of up to the source size), one barrier per block.
 No reader, no compute kernel (design: data_movement creation op).
 """
 
@@ -32,13 +33,20 @@ ROW_WISE = True
 # (one write per page). A small source shrinks the per-core RISC fill on the critical path, which
 # only matters when each core writes few pages (c3: fill ~= the write work); with many pages per
 # core the fill amortizes and whole-page writes are kept.
-WRITE_CHUNK_BYTES = 1024
+WRITE_CHUNK_BYTES = 512
 # Chunked writes apply only when no core has more than this many pages (path gate).
 WRITE_CHUNK_MAX_CORE_PAGES = 4
 # Posted (no-ack) page writes, completed by noc_async_posted_writes_flushed() instead of the ack barrier.
 POSTED_WRITES = False
 # Rotate each core's walk start by (core_idx % core_pages) pages within its range (catalog bank_stagger).
 BANK_STAGGER = False
+# R-bankrun: enumerate pages bank by bank so a core's range is runs of same-bank pages, contiguous in
+# that bank; consecutive ones go out as one write of up to the source size (SOURCE_PAGES pages; needs
+# WRITE_CHUNK off for that core shape). Applies to DRAM-interleaved TILE outputs (page == bank slot).
+BANK_MAJOR = False
+# Data-movement RISCs writing per core: 1 = BRISC/NoC1 only; 2 = also NCRISC/NoC0 (split_reader
+# applied to writes), each taking half of the core's write units.
+NUM_WRITERS = 2
 
 # --- CB slots ------------------------------------------------------------------
 CB_ONES_SOURCE = 0
@@ -98,26 +106,35 @@ def _build(device, out, grid_size, num_pages, page_size_bytes):
     use_chunk = WRITE_CHUNK_BYTES is not None and max_core_pages <= WRITE_CHUNK_MAX_CORE_PAGES
     write_chunk_bytes = _div_up(WRITE_CHUNK_BYTES, align) * align if use_chunk else source_bytes
     write_chunk_bytes = max(align, min(write_chunk_bytes, source_bytes))
+    # Per-writer source region: one chunk when chunking, else SOURCE_PAGES page slots.
+    fill_bytes = write_chunk_bytes if write_chunk_bytes < source_bytes else SOURCE_PAGES * source_bytes
+    bank_major = BANK_MAJOR and page_size_bytes == source_bytes
 
     cb_ones_source = ttnn.CBDescriptor(
-        total_size=SOURCE_PAGES * source_bytes,
+        total_size=NUM_WRITERS * fill_bytes,
         core_ranges=all_cores,
         format_descriptors=[
-            ttnn.CBFormatDescriptor(buffer_index=CB_ONES_SOURCE, data_format=out.dtype, page_size=source_bytes)
+            ttnn.CBFormatDescriptor(buffer_index=CB_ONES_SOURCE, data_format=out.dtype, page_size=fill_bytes)
         ],
     )
 
-    writer_ct_args = [
-        CB_ONES_SOURCE,
-        ONE_WORD[out.dtype],
-        page_size_bytes,
-        source_bytes,
-        SOURCE_PAGES,
-        write_chunk_bytes,
-        int(POSTED_WRITES),
-        int(BANK_STAGGER),
-    ]
-    writer_ct_args.extend(ttnn.TensorAccessorArgs(out).get_compile_time_args())
+    def writer_ct_args(writer_id):
+        args = [
+            CB_ONES_SOURCE,
+            ONE_WORD[out.dtype],
+            page_size_bytes,
+            source_bytes,
+            fill_bytes,
+            write_chunk_bytes,
+            int(POSTED_WRITES),
+            int(BANK_STAGGER),
+            int(bank_major),
+            num_pages,
+            writer_id,
+            NUM_WRITERS,
+        ]
+        args.extend(ttnn.TensorAccessorArgs(out).get_compile_time_args())
+        return args
 
     dst_addr = out.buffer_address()
     writer_rt_args = ttnn.RuntimeArgs()
@@ -127,14 +144,19 @@ def _build(device, out, grid_size, num_pages, page_size_bytes):
         writer_rt_args[core.x][core.y] = [dst_addr, start_page, block_pages, num_blocks, last_block_pages, core_idx]
         cores.append((core.x, core.y))
 
-    writer_kernel = ttnn.KernelDescriptor(
-        kernel_source=WRITER_SOURCE,
-        core_ranges=all_cores,
-        compile_time_args=writer_ct_args,
-        runtime_args=writer_rt_args,
-        config=ttnn.WriterConfigDescriptor(),
-    )
-    descriptor = ttnn.ProgramDescriptor(kernels=[writer_kernel], semaphores=[], cbs=[cb_ones_source])
+    # Writer 0 on BRISC/NoC1, writer 1 on NCRISC/NoC0; same source, same per-core RT args.
+    configs = [ttnn.WriterConfigDescriptor(), ttnn.ReaderConfigDescriptor()][:NUM_WRITERS]
+    kernels = [
+        ttnn.KernelDescriptor(
+            kernel_source=WRITER_SOURCE,
+            core_ranges=all_cores,
+            compile_time_args=writer_ct_args(writer_id),
+            runtime_args=writer_rt_args,
+            config=config,
+        )
+        for writer_id, config in enumerate(configs)
+    ]
+    descriptor = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=[cb_ones_source])
     return descriptor, cores
 
 
@@ -159,6 +181,8 @@ def get_program_descriptor(device, out):
         WRITE_CHUNK_MAX_CORE_PAGES,
         POSTED_WRITES,
         BANK_STAGGER,
+        BANK_MAJOR,
+        NUM_WRITERS,
     )
     entry = _DESCRIPTOR_CACHE.get(key)
     if entry is None:
@@ -168,7 +192,8 @@ def get_program_descriptor(device, out):
 
     descriptor, cores = entry
     dst_addr = out.buffer_address()
-    rt = descriptor.kernels[0].runtime_args
-    for x, y in cores:
-        rt[x][y][RT_DST_ADDR] = dst_addr
+    for kernel in descriptor.kernels:
+        rt = kernel.runtime_args
+        for x, y in cores:
+            rt[x][y][RT_DST_ADDR] = dst_addr
     return descriptor

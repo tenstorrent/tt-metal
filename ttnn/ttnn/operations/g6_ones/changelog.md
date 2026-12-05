@@ -42,3 +42,18 @@
 - Golden test progress: 20/20 passing.
 - Issues encountered: profiler-run noise is about ±5 % on c3, so each variant was repeated 2–4×. The Tracy capture tool exits with code 3, but the device-kernel summary line is still emitted.
 - Tests added: none (existing unit suite: 88 passing). `_op_bench.py` gained `G6_KNOBS` knob overrides.
+
+## Refinement 4 — Speed up c3 further: fewer, larger write transactions
+- Date: 2026-12-05
+- What was done: Both named levers were built as knobs in the single writer source and measured on device (fresh run per variant; c3 = (1,1,1,5120) fp32 TILE, c2 = (1,512,3072) bf16 TILE).
+  - **Second writer on NCRISC/NoC0** (`NUM_WRITERS` = 2, won, on). The same kernel runs a second time as a `ReaderConfigDescriptor` instance with CT `writer_id` = 1. A core's work is core_pages × units_per_page write units, and writer w takes the contiguous unit range [w·U/2, (w+1)·U/2). Each writer fills its own region of `cb_ones_source`, so each region keeps a single producer and consumer. c3 3010 → 2490; c2 11.1k → 9.4k.
+  - **`WRITE_CHUNK_BYTES` re-tuned 1024 → 512** (existing knob). On top of the second writer, c3 2490 → ~2360. 256 measured 2530. The gate stays at `WRITE_CHUNK_MAX_CORE_PAGES` = 4; chunking c2 as well measured the same, 9529.
+  - **R-bankrun** (`BANK_MAJOR` + `SOURCE_PAGES`, built, parked off). The kernel enumerates pages bank by bank (`bank_major_page`, using `NUM_DRAM_BANKS`) and coalesces any walk-consecutive pages that are bank-contiguous (next page = page + NUM_DRAM_BANKS, page == slot) into one write of up to the source size. It measured slower in every setting: c3 chunked 3029; 2-page 8 KB runs on 80 cores 4530; 4-page 16 KB runs on 40 cores 6733; c2 14.1k. Bank-major ranges load 1–2 banks at a time, and a multi-page source fill costs more than the transactions it saves. It was checked bit-exact under several knob combinations by probe.
+  - **`POSTED_WRITES`** on the new defaults: 2038 ns. It stays parked because the completion point weakens to departed (BB-03).
+  - **`BANK_STAGGER`**: 2453. **`MIN_PAGES_PER_CORE`** = 2: 2778. Both are worse; the defaults are unchanged.
+  - Reused: the writer kernel, descriptor, work split, chunk/posted/stagger knobs and the CB. Added: the `NUM_WRITERS` and `BANK_MAJOR` knobs, a unit-range walk with bank-contiguous coalescing, and per-writer source regions.
+- Perf: c3 ~3010 → ~2360 ns (1.28×; stock `ttnn.ones` ~3900). c2 ~11.1k → ~9.4k ns (1.18×).
+- Accuracy achieved: bit-exact (PCC=1.0, relative RMS=0) on c1–c4 and the 60-case layout matrix (88 unit tests). The probe also checked bit-exact output under the parked knob combinations.
+- Golden test progress: 20/20 passing.
+- Issues encountered: the Tracy profiler run occasionally emits no CSV, so the measurement script retries.
+- Tests added: none. The existing unit suite covers the new default path, including 1-page cores where writer 0 gets no units, and RM pages shorter than the unit.

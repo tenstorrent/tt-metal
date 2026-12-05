@@ -1,18 +1,28 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-// g6_ones writer (BRISC / NoC1) — the op's only kernel.
+// g6_ones writer — the op's only kernel source. One instance per data-movement RISC in use:
+// writer 0 on BRISC / NoC1 always; writer 1 on NCRISC / NoC0 when num_writers == 2.
 //
-//   make_ones_source():  fill cb_ones_source with one_word, once: write_chunk_bytes when the
-//                        chunk is smaller than a page slot, else source_pages * source_bytes.
-//   store_block(b):      write block_pages output pages (the core's contiguous range, optionally
-//                        rotated by bank_stagger); each page is ceil(page / write_chunk) NoC
-//                        writes from the same source. One completion barrier per block (ack
-//                        barrier, or posted flush with posted_writes).
+//   make_ones_source():  fill this writer's private region of cb_ones_source (fill_bytes of
+//                        one_word, at writer_id * fill_bytes), once.
+//   store_block(b):      write the writer's share of the core's walk (block_pages pages per block).
+//                        The core's work is core_pages pages x units_per_page write units of
+//                        unit_bytes; writer w owns the contiguous unit range
+//                        [w * U / num_writers, (w + 1) * U / num_writers). Consecutive units that
+//                        are contiguous in DRAM (same page, or the next page of the walk is the
+//                        next row of the same bank: page + NUM_DRAM_BANKS, page == slot) are
+//                        coalesced into one NoC write of up to fill_bytes (the source size).
+//                        One completion barrier per block.
 //
-// cb_ones_source is a writer-private scratch region: produced (RISC stores) and consumed
-// (NoC write source) by this kernel only; no reserve/push/wait/pop.
-// store_block uses the raw dataflow API: no kernel_lib helper writes pages to DRAM.
+// Walk order: walk index w -> page. Linear (bank_major = 0): start_page + (w + rotation) % core_pages.
+// Bank-major (R-bankrun): the walk index q = start_page + w enumerates pages bank by bank
+// (bank 0 rows 0.., bank 1 rows 0.., ...), so a core's range is long runs of same-bank pages that
+// are contiguous in that bank and go out as single long writes.
+//
+// cb_ones_source is a writer-private scratch region: produced (RISC stores) and consumed (NoC
+// write source) by the same kernel instance; the two instances use disjoint regions; no
+// reserve/push/wait/pop. Writes use the raw dataflow API: no kernel_lib helper writes pages to DRAM.
 //
 // Helper substitution: the fill uses a local 8-way unrolled store loop instead of
 // dataflow_kernel_lib::fill_l1_range<4>. The helper issues one volatile store per loop iteration
@@ -39,16 +49,44 @@ FORCE_INLINE void fill_words_unrolled8(uint32_t addr, uint32_t n_bytes, uint32_t
     }
 }
 
+// Bank-major walk index q -> page id. Banks 0..rem-1 hold full+1 pages, the rest hold full.
+template <uint32_t num_pages_total>
+FORCE_INLINE uint32_t bank_major_page(uint32_t q) {
+    constexpr uint32_t full = num_pages_total / NUM_DRAM_BANKS;
+    constexpr uint32_t rem = num_pages_total % NUM_DRAM_BANKS;
+    constexpr uint32_t big = rem * (full + 1);
+    uint32_t bank, row;
+    if (q < big) {
+        bank = q / (full + 1);
+        row = q - bank * (full + 1);
+    } else {
+        const uint32_t q2 = q - big;
+        bank = rem + q2 / full;
+        row = q2 - (bank - rem) * full;
+    }
+    return row * NUM_DRAM_BANKS + bank;
+}
+
 void kernel_main() {
     constexpr uint32_t cb_ones_source = get_compile_time_arg_val(0);
     constexpr uint32_t one_word = get_compile_time_arg_val(1);
     constexpr uint32_t page_size_bytes = get_compile_time_arg_val(2);
-    constexpr uint32_t source_bytes = get_compile_time_arg_val(3);
-    constexpr uint32_t source_pages = get_compile_time_arg_val(4);
-    constexpr uint32_t write_chunk_bytes = get_compile_time_arg_val(5);
+    constexpr uint32_t source_bytes = get_compile_time_arg_val(3);  // bank-slot stride of one page
+    constexpr uint32_t fill_bytes = get_compile_time_arg_val(4);    // this writer's source region
+    constexpr uint32_t unit_bytes = get_compile_time_arg_val(5);    // write unit (chunk, <= page)
     constexpr bool posted_writes = get_compile_time_arg_val(6) != 0;
     constexpr bool bank_stagger = get_compile_time_arg_val(7) != 0;
-    constexpr auto out_args = TensorAccessorArgs<8>();
+    constexpr bool bank_major = get_compile_time_arg_val(8) != 0;
+    constexpr uint32_t num_pages_total = get_compile_time_arg_val(9);
+    constexpr uint32_t writer_id = get_compile_time_arg_val(10);
+    constexpr uint32_t num_writers = get_compile_time_arg_val(11);
+    constexpr auto out_args = TensorAccessorArgs<12>();
+
+    constexpr uint32_t units_per_page = (page_size_bytes + unit_bytes - 1) / unit_bytes;
+    // Pages of the walk may merge into one write only if a page fills its whole bank slot.
+    constexpr bool pages_can_merge = page_size_bytes == source_bytes && fill_bytes > page_size_bytes;
+    static_assert(fill_bytes % 32 == 0, "fill must be whole 32 B groups (DRAM-aligned slot/chunk)");
+    static_assert(fill_bytes >= unit_bytes, "source must hold one write unit");
 
     const uint32_t dst_addr = get_arg_val<uint32_t>(0);
     const uint32_t start_page = get_arg_val<uint32_t>(1);
@@ -62,10 +100,7 @@ void kernel_main() {
     const auto out_accessor = TensorAccessor(out_args, dst_addr, source_bytes);
 
     // ---- make_ones_source ----
-    const uint32_t src_addr = get_write_ptr(cb_ones_source);
-    constexpr uint32_t fill_bytes =
-        (write_chunk_bytes < source_bytes) ? write_chunk_bytes : source_pages * source_bytes;
-    static_assert(fill_bytes % 32 == 0, "fill must be whole 32 B groups (DRAM-aligned slot/chunk)");
+    const uint32_t src_addr = get_write_ptr(cb_ones_source) + writer_id * fill_bytes;
     fill_words_unrolled8(src_addr, fill_bytes, one_word);
     // Read back the last stored word through a volatile pointer so the RISC stores have
     // landed in L1 before the NoC engine reads the region (design risk K2).
@@ -76,34 +111,62 @@ void kernel_main() {
         }
     }
 
-    // ---- store_block × num_blocks_this_core ----
-    // Walk index w in [0, core_pages) maps to page start_page + (w + rotation) % core_pages.
+    // ---- store_block over this writer's unit range ----
     const uint32_t core_pages = (num_blocks_this_core - 1) * block_pages + last_block_pages;
-    uint32_t offset = bank_stagger ? (core_idx % core_pages) : 0;
-    for (uint32_t block_idx = 0; block_idx < num_blocks_this_core; ++block_idx) {
-        const uint32_t pages_this_block = (block_idx + 1 == num_blocks_this_core) ? last_block_pages : block_pages;
-        for (uint32_t p = 0; p < pages_this_block; ++p) {
-            const uint32_t page_id = start_page + offset;
-            // One write when write_chunk_bytes >= page_size_bytes (compile-time single iteration).
-            for (uint32_t byte_off = 0; byte_off < page_size_bytes; byte_off += write_chunk_bytes) {
-                const uint32_t remaining = page_size_bytes - byte_off;
-                noc_async_write_page<decltype(out_accessor), true, posted_writes>(
-                    page_id,
-                    out_accessor,
-                    src_addr,
-                    remaining < write_chunk_bytes ? remaining : write_chunk_bytes,
-                    byte_off);
-            }
-            if (++offset == core_pages) {
-                offset = 0;
+    const uint32_t rotation = (bank_stagger && !bank_major) ? (core_idx % core_pages) : 0;
+    auto page_of = [&](uint32_t w) -> uint32_t {
+        if constexpr (bank_major) {
+            return bank_major_page<num_pages_total>(start_page + w);
+        } else {
+            uint32_t r = w + rotation;
+            return start_page + (r >= core_pages ? r - core_pages : r);
+        }
+    };
+    const uint32_t core_units = core_pages * units_per_page;
+    const uint32_t block_units = block_pages * units_per_page;
+    const uint32_t u_end = (writer_id + 1) * core_units / num_writers;
+    uint32_t u = writer_id * core_units / num_writers;
+    uint32_t w = u / units_per_page;
+    uint32_t c = u - w * units_per_page;
+    uint32_t page = page_of(w);
+    while (u < u_end) {
+        const uint32_t off = c * unit_bytes;
+        const uint64_t dst = out_accessor.get_noc_addr(page, off);
+        uint32_t bytes = (page_size_bytes - off < unit_bytes) ? page_size_bytes - off : unit_bytes;
+        // advance one unit
+        ++u;
+        if (++c == units_per_page) {
+            c = 0;
+            ++w;
+            if (u < u_end) {
+                const uint32_t next = page_of(w);
+                if constexpr (pages_can_merge) {
+                    // coalesce whole following pages while bank-contiguous and the source holds them
+                    uint32_t cur = page;
+                    uint32_t nxt = next;
+                    while (nxt == cur + NUM_DRAM_BANKS && bytes + page_size_bytes <= fill_bytes && u < u_end &&
+                           (u % block_units) != 0 && units_per_page == 1) {
+                        bytes += page_size_bytes;
+                        ++u;
+                        ++w;
+                        cur = nxt;
+                        nxt = (u < u_end) ? page_of(w) : 0;
+                    }
+                    page = nxt;
+                } else {
+                    page = next;
+                }
             }
         }
+        noc_async_write<NOC_MAX_BURST_SIZE + 1, true, posted_writes>(src_addr, dst, bytes);
         // Completion point per block (BB-03): every write acked; with posted writes, every
         // write has departed this core's NoC interface.
-        if constexpr (posted_writes) {
-            noc_async_posted_writes_flushed();
-        } else {
-            noc_async_write_barrier();
+        if (u == u_end || (u % block_units) == 0) {
+            if constexpr (posted_writes) {
+                noc_async_posted_writes_flushed();
+            } else {
+                noc_async_write_barrier();
+            }
         }
     }
 }
