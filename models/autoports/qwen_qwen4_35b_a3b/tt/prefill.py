@@ -93,8 +93,9 @@ class Opts:
             True  # GR middle as one kernel (kernels/prefill/pf_grm: d -> h16 = silu(d / 4), c = 2 sigmoid(d / 4))
         )
         # GDN chunk rule with the recurrent state in fp32 (tt/gdn_chunk.py: the op's prep prim + our scan kernel);
-        # the stock op's TF32 state decay drifts over long prompts (doc/PREFILL.md)
-        self.gdn_fp32_state = False
+        # the stock op's TF32 state decay drifts over long prompts (doc/PREFILL.md). On by default since the a1 rescore:
+        # long KL 0.0576 -> 0.0177, top-1 87.6 -> 89.3 %, code unchanged; 32K +0.22 s. QWEN4_PF_OPTS=gdn_fp32_state=0 reverts
+        self.gdn_fp32_state = True
         self.topology = ttnn.Topology.Linear
         for k, v in kw.items():
             assert hasattr(self, k), k

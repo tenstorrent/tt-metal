@@ -175,6 +175,10 @@ Model-folder copy, measured (job7, job8, job11):
 - Gengold --prefill-only, default vs ours: P200 mean KL 0.017 vs 0.039 (top-1 9/9 vs 6/9); P3000 0.37 vs 1.54.
   Single-position KL is dominated by amplified rounding: the same P3000 prompt gives 0.055 vs 0.304 by call chunking
   alone (see below). The arbiter is the multi-position a1 long score.
+- a1 rescore (head agent, served prefill-built path, ref/accuracy_tt/p16_gdnfp32), long 32768-33066: KL mean 0.0576
+  -> 0.0177 (p95 0.0564), top-1 87.63 -> 89.30 %. Bound 0.0162 / 96.42 %; decode-built context 0.0146 / 94.31 %. Code
+  is unchanged (0.0130 / 98.42 %, every row passes). Default flipped on. The long bucket remains a defect: top-1 is
+  5 pt below the decode-built context, from something past the GDN state of layers 0..2.
 - Speed: 32K 4.018 -> 4.263 s (gdn 0.441 -> 0.659 profiled); 4K 0.565 -> 0.582 s. The cost is the plain, non-mcast
   reader and the (dl - 1) I tensor in DRAM: about 1.8 ms per layer-call at 8192.
 Chunk invariance (tests/test_chunk_inv.py, long_B1[:2048], 512 vs 1024): rounding, not a defect.
