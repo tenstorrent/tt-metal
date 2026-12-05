@@ -1,4 +1,4 @@
-STATUS: current item: served B=8/16 determinism (MoE IDDEAL fix 08b0a65801c validated -> served checks -> GO by 10:30Z) | started at: 2026-12-05T07:35Z | next item: gpqa198 at 11:46Z (B=8 if GO else B=1), prefill GDN fp32-state fix (pf_gdn8), B=32 uninitialized-L1 defect (poison32) | decode DRAM util @ b1 ctx32768: 0.30 (t77, random keys)
+STATUS: current item: gpqa198 at B=16 (served, snapshot 6642691d607, lock 11:48Z, est 2.6 h) | started at: 2026-12-05T11:48Z | next item: swe100 at B=8/16 after gpqa198; B=1 decode gaps (GR chain, QSA top-k, router fusion); B=32 GR race fix validation; prefill fused GDN + expert streaming gates | decode DRAM util @ b1 ctx32768: 0.30 (t77, random keys)
 
 # Qwen4-35B-A3B on QB2 (1x4 Blackhole, TP=4)
 
