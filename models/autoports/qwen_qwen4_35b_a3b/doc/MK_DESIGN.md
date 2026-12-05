@@ -623,6 +623,13 @@ earlier in the same program); NCRISC waits, then releases the TRISC through a 1-
 - Inactive rows (decode state POS = 0xFFFFFFFF, generator contract): hd_sample leaves the row's state exactly as is
   (no TOK / CTX shift, no POS + 1) and writes the embedding of its own pending TOK into r (finite, unused); the PLE
   glue keeps its ring rows (451f3390bde).
+- QMK_HEAD_LOGITS_DRAM=1 (off by default; 339922015b5, validated h24 at B 1 / 8 / 32 both ways): each top-k core's
+  BRISC copies its logit tiles to a DRAM [TR, VCHIP] fp32 tensor per chip after its semaphores, and read_logits reads
+  that (one to_torch per chip) instead of the hd cores' L1 (at TR 32 lbuf is an L1-arena slice). For host-sampling
+  accuracy runs at B 32 (tests/test_generator_accuracy.py). The DRAM copy equals the L1 logits bitwise. Cost (head
+  end): B 1 +1.8 µs, B 8 +3.9, B 32 +36 (466 -> 503: ~165 KB per core at B 32 delays the same BRISC's hd_merge;
+  merge_inbox_full 382 -> 419). Acceptable for accuracy runs; served decode samples on device and leaves it off.
+  Estimated 3 h, actual ~0.7 h.
 - Estimated 2.5 agent-hours for the head (of the 5 for head + PLE); actual ~0.8 (incl. the sampler, the stat test and three rounds of top-k speed work). Streaming top-k round: estimated ~2 h, actual ~2 h. Round 3 (5 RISCs, B = 32, merge split): estimated ~2 h, actual ~1.5 h.
 
 ## PLE stage (layer 1 only; tt/mk/ple_stage.py, kernels/stages/ple.hpp, tools/ple_table_convert.py; owner: head/PLE agent)
