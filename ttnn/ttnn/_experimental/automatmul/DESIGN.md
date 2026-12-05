@@ -6053,8 +6053,22 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   only from its partial block), and the partial last row reads fewer pages. The 2-4 / 5-10 split is therefore not a
   door-share rule of the traffic mix; it appears only with the K loop's timing (the rows' reads in situ overlap
   partially, by the slot coupling with compute and the in1 multicast), and it is not explained from first principles
-  yet. Not priced. Next probe: the rows' read windows in situ (per-block start / end stamps of every row's reads
-  against the others'), to see whether the groups are set by which rows' windows overlap.
+  yet. Not priced. In-situ read windows (exabox 258373, a08u02, 0.807 GHz; l70_ff2_p4k in place, the device's plan;
+  per row and block: slot wait, read start, read end, receivers ready, push; `isr7/out/rw1/`): every row's reads start
+  only when its CB slot frees (slot waits 12-21 k cycles a block: the K loop is compute / in1 paced, 35.2 k cycles a
+  block), so each row's start is set by its own previous block. Steady blocks: physical row 11 reads first and alone
+  (154 pages in 6.3 k, 41 cycles per page, 50 B/clk), rows 2-4 start ~6 k later (182 pages in 11.5-12.0 k, 63-66 per
+  page, 31-32 B/clk; time-weighted 4.8-5.3 rows reading during their window), rows 5-10 ~5 k after those (14.5-16.4 k,
+  80-89 per page, 23-26 B/clk; 5.7-6.5 rows reading). Hypothesis tested (each reading row gets the column cap / the
+  rows reading at that moment, from the stamped start times): with a constant cap (180 B/clk, per-reader 52-64) the
+  predicted read times are 20-45 % short; with the measured aggregate-vs-readers curve (50 / 111 / 164 / 180 B/clk at
+  1 / 4 / 8 / 10 readers) rows 5-10 come within +1..+17 % but rows 2-4 are predicted 23-35 % slower than measured:
+  while both groups read, rows 2-4 get ~32 B/clk and rows 5-10 ~24. The shares are unequal by row, not by count, and
+  the routes do not explain it (every column-0 reader's NoC1 responses cross the same column-0 / column-9 links; sums
+  of hops 132-148 and the largest link sharing 20-24 flows for every row, `isr7` route table in the round-7 report).
+  Physical row 11's lab advantage (90 vs 105-112 cycles per page, all rows reading) is not explained by its routes
+  either. Not priced; the arbitration at the doors / column merges under ff2's lockstep bank walk (every row's page
+  m Kt + k hits bank k % 8 at the same time, Kt % 8 = 0) is the next thing to probe.
 - **ISR-7b: the reload's own price.** In situ the fp32 reload costs 5.2 k / 13.7 k / 13.4 k cycles at 24 / 70 / 78
   tiles vs RELOAD_PTS' 3.2 k / 10.4 k / 11.6 k (lab points, MEAS_cp s4; above 32 tiles extrapolated), and the regular
   blocks are 3-4 % over; the bf16 reload is priced as fp32 - 113 per tile, so both formats carry the same absolute
