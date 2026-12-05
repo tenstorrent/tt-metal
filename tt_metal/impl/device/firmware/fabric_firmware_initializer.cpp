@@ -23,6 +23,7 @@
 #include "impl/dispatch/dispatch_core_manager.hpp"
 #include "impl/dispatch/dry_run_device.hpp"
 #include "llrt.hpp"
+#include "llrt/mock_board_snapshot.hpp"
 #include "program/program_impl.hpp"
 #include "program/slow_dispatch.hpp"
 #include "tt_metal/fabric/fabric_init.hpp"
@@ -396,6 +397,12 @@ void FabricFirmwareInitializer::teardown(std::unordered_set<InitializerKey>& ini
     TT_FATAL(
         !init_done.contains(InitializerKey::Dispatch),
         "FabricFirmwareInitializer must be torn down after DispatchKernelInitializer");
+    if (descriptor_->is_mock_device() && tt::llrt::mock_board_snapshot::captured()) {
+        // A mock with a board snapshot (a cache warm for that board) ends in the state the board's teardown leaves, so
+        // that the next open sets fabric up again as on the board; the board's termination writes are device I/O.
+        reset_state(init_done);
+        return;
+    }
     if (descriptor_->is_mock_device() || skip_fabric_fw_for_emule(cluster_)) {
         log_info(tt::LogMetal, "Skipping fabric teardown for mock/emule devices");
         // Free any compiled fabric programs and the session, but leave devices_/initialized_ as they were.
