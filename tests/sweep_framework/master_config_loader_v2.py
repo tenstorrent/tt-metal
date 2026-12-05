@@ -666,7 +666,8 @@ def dict_to_memory_config(mem_cfg):
     shard_spec_data = mem_cfg.get("shard_spec")
     if shard_spec_data == "None":
         shard_spec_data = None
-    if not shard_spec_data or not isinstance(shard_spec_data, dict):
+    # A traced INTERLEAVED config can carry a shard spec, which an INTERLEAVED MemoryConfig can't have.
+    if layout == ttnn.TensorMemoryLayout.INTERLEAVED or not shard_spec_data or not isinstance(shard_spec_data, dict):
         return ttnn.MemoryConfig(layout, buffer_type_ttnn)
 
     grid_list = shard_spec_data.get("grid", [])
