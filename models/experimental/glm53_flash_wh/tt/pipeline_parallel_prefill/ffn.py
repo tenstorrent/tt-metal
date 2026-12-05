@@ -50,6 +50,14 @@ def _k_block(k: int, cap: int) -> int:
     return max(d for d in range(1, min(cap, k) + 1) if k % d == 0)
 
 
+# prefill MoE dataflow: "dense" (baseline: every chosen expert computes every row of the block) | "grouped" (each
+# expert computes only its own tokens: rows gathered into 32-row expert slots with ttnn.embedding, the decode path's
+# indexed sparse_matmul over the slots, the 8 rows of every token gathered back and summed; routing read to the host)
+PREFILL_MOE = os.environ.get("GLM_PP_PREFILL_MOE", "grouped")  # grouped: ISL128/2K/8K TTFT -41% / -27% / -53%
+assert PREFILL_MOE in ("dense", "grouped"), PREFILL_MOE
+MAX_SLOTS = 288  # indexed sparse_matmul: at most E ids a call
+SLOT_BUCKET = int(os.environ.get("GLM_PP_SLOT_BUCKET", 96))  # slot-count granularity up to MAX_SLOTS (divides it)
+assert MAX_SLOTS % SLOT_BUCKET == 0
 # math fidelity of the routed-expert matmuls (bfloat4_b weights): hifi2 (baseline) | lofi | hifi4
 EXPERT_FIDELITY = os.environ.get("GLM_PP_EXPERT_FIDELITY", "hifi2")
 assert EXPERT_FIDELITY in ("lofi", "hifi2", "hifi4"), EXPERT_FIDELITY
@@ -361,6 +369,10 @@ class MoEEP:
     def forward(self, x: ttnn.Tensor, valid=None) -> ttnn.Tensor:
         if self.fused is not None:
             return self._prefill_fused(x, valid)
+        if PREFILL_MOE == "grouped":
+            routed = self._routed_grouped(x, self.route(x, valid))
+            y = ttnn.add(routed, self.shared.partial(x))
+            return self.ctx.all_reduce(y)
         t = x.shape[-2]
         w = self.route(x, valid)
         parts = []
@@ -372,6 +384,94 @@ class MoEEP:
         routed = parts[0] if len(parts) == 1 else ttnn.concat(parts, dim=2)
         y = ttnn.add(routed, self.shared.partial(x))
         return self.ctx.all_reduce(y)
+
+    # ---------------------------------------------------------------------------------------------------------
+    def _group_plan(self, w_host: torch.Tensor):
+        """Host side of the grouped prefill MoE. w_host [T, E] fp32 routing weights (0 = not chosen) ->
+        slot expert ids, gather rows (token index per slot row), per-row routing weights, and the combine index
+        (row of the slot output holding token r's j-th expert; the trailing all-zero slot for missing ones)."""
+        t, e = w_host.shape
+        tok, exp = torch.nonzero(w_host > 0, as_tuple=True)  # sorted by token, then expert
+        order = torch.argsort(exp * t + tok)  # by expert, then token
+        tok_e, exp_e = tok[order], exp[order]
+        counts = torch.bincount(exp_e, minlength=e)
+        slots_per = (counts + TILE - 1) // TILE
+        slot_exp = torch.repeat_interleave(torch.arange(e), slots_per)
+        # + at least one all-zero slot (the combine's missing entries), padded to a few fixed slot counts so the
+        # slot-shaped programs compile once (a new count per layer would JIT every op of every layer)
+        need = int(slots_per.sum()) + 1
+        n_slots = -(-need // SLOT_BUCKET) * SLOT_BUCKET if need <= MAX_SLOTS else -(-need // MAX_SLOTS) * MAX_SLOTS
+        slot_exp = torch.cat([slot_exp, torch.zeros(n_slots - slot_exp.numel(), dtype=slot_exp.dtype)])
+        # position of each (token, expert) pair inside its expert's padded run
+        start = torch.cumsum(slots_per * TILE, 0) - slots_per * TILE
+        first = torch.cumsum(counts, 0) - counts
+        rank = torch.arange(tok_e.numel()) - first[exp_e]
+        rows = start[exp_e] + rank
+        gather = torch.zeros(n_slots * TILE, dtype=torch.int32)  # pad rows read token 0, weighted 0
+        gather[rows] = tok_e.to(torch.int32)
+        rw = torch.zeros(n_slots * TILE)
+        rw[rows] = w_host[tok_e, exp_e]
+        # combine: token r's chosen experts in order -> their slot rows; missing -> a row of the zero slot
+        k = max(self.top_k, int(torch.bincount(tok, minlength=t).max()) if tok.numel() else 1)  # ties: > top_k
+        zero_row = (n_slots - 1) * TILE
+        comb = torch.full((k, t), zero_row, dtype=torch.int32)
+        per_tok_rank = (
+            torch.arange(tok.numel())
+            - (torch.cumsum(torch.bincount(tok, minlength=t), 0) - torch.bincount(tok, minlength=t))[tok]
+        )
+        row_of_pair = torch.empty_like(rows)
+        row_of_pair[order] = rows  # back to (token, expert) order
+        comb[per_tok_rank, tok] = row_of_pair.to(torch.int32)
+        return slot_exp, gather, rw, comb, k
+
+    def _routed_grouped(self, x: ttnn.Tensor, w: ttnn.Tensor) -> ttnn.Tensor:
+        """x [1, 1, T, D] bf16, w [1, 1, T, E] fp32 -> this chip's partial routed output [1, 1, T, D] bf16."""
+        ctx = self.ctx
+        t, d, s = x.shape[-2], self.hidden, self.inter
+        slot_exp, gather, rw, comb, k = self._group_plan(ctx.download(w).float().reshape(t, -1)[:, : self.E])
+        n_slots = slot_exp.numel()
+        up = lambda a, dtype, layout=RM: ttnn.from_torch(
+            a, dtype=dtype, layout=layout, device=ctx.device, memory_config=DRAM, mesh_mapper=ctx.replicate()
+        )
+        x_tab = ttnn.reshape(ttnn.to_layout(x, RM, memory_config=DRAM), (t, d))
+        xg = ttnn.embedding(up(gather.reshape(1, -1), ttnn.uint32), x_tab, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16)
+        xg = ttnn.reshape(xg, (1, n_slots, TILE, d))
+        rw_dev = up(rw.reshape(1, n_slots, TILE, 1), ttnn.bfloat16, ttnn.TILE_LAYOUT)
+        kb_gu = _k_block(d // TILE, DECODE_K_BLOCK)
+        kb_dn = _k_block(s // TILE, DECODE_K_BLOCK_DOWN or DECODE_K_BLOCK)
+        outs = []
+        for a0 in range(0, n_slots, MAX_SLOTS):
+            a1 = min(n_slots, a0 + MAX_SLOTS)
+            n = a1 - a0
+            idx = up(slot_exp[a0:a1].to(torch.int32).reshape(1, 1, 1, n), ttnn.uint16)
+            xa = xg if (a0, a1) == (0, n_slots) else ttnn.slice(xg, (0, a0, 0, 0), (1, a1, TILE, d))
+
+            def experts(a, w_t, width, kb):
+                out = ttnn.sparse_matmul(
+                    a,
+                    w_t,
+                    sparsity=self.no_sparsity,
+                    indices=idx,
+                    is_input_a_sparse=True,
+                    is_input_b_sparse=True,
+                    memory_config=DRAM,
+                    output_tile=ttnn.Tile([32, 32]),
+                    program_config=_sparse_matmul_config(TILE, width, self.grid, in0_block_w=kb),
+                    compute_kernel_config=getattr(ctx, EXPERT_FIDELITY),
+                    dtype=ttnn.bfloat16,
+                )
+                return ttnn.reshape(out, (1, n, TILE, width))
+
+            act = swiglu_clamped(experts(xa, self.gate_up, 2 * s, kb_gu), s, self.limit)  # [1, n, 32, I / tp]
+            rwa = rw_dev if (a0, a1) == (0, n_slots) else ttnn.slice(rw_dev, (0, a0, 0, 0), (1, a1, TILE, 1))
+            act = ttnn.multiply(act, rwa, dtype=ttnn.bfloat16)
+            outs.append(experts(act, self.down, d, kb_dn))  # [1, n, 32, D]
+            ttnn.deallocate(act)
+        y = outs[0] if len(outs) == 1 else ttnn.concat(outs, dim=1)
+        y_tab = ttnn.reshape(ttnn.to_layout(y, RM, memory_config=DRAM), (n_slots * TILE, d))
+        g = ttnn.embedding(up(comb.reshape(1, -1), ttnn.uint32), y_tab, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16)
+        g = ttnn.reshape(g, (1, k, t, d))
+        return ttnn.reshape(ttnn.experimental.fast_reduce_nc(g, dims=[1]), (1, 1, t, d))
 
     # ---------------------------------------------------------------------------------------------------------
     def decode_forward(self, x: ttnn.Tensor, valid: ttnn.Tensor) -> ttnn.Tensor:

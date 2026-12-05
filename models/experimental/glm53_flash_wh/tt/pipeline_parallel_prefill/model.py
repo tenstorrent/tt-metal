@@ -51,6 +51,7 @@ from .weights import ModelSource
 
 SEQ_ALIGN = 128  # prefill chunk rows are padded to the SDPA chunk size
 MAX_CHUNK = 2048  # the largest prefill chunk (the auto size never exceeds it)
+GROUPED_MIN_CHUNK = 1024  # auto chunk floor with the grouped prefill MoE (ISL 2K: 256 -> 1024 = 4.57 -> 4.26 s TTFT)
 # prefill streams go stage to stage over device-to-device sockets (send_async / recv_async, 4 cores a chip: ~3 ms
 # for a 2048-token chunk) instead of a host download + upload (~150 ms); 0: through the host. The socket FIFO is in
 # DRAM (as fast as L1 here): prefill programs' circular buffers reach within ~20 KB of the top of L1. The pipeline-
@@ -224,11 +225,26 @@ def _link(sender_mesh, receiver_mesh):
     return ttnn.create_socket_pair(sender_mesh, receiver_mesh, cfg)
 
 
+def _d2d_prefill(n_chunks: int = 2) -> bool:
+    """Stage-to-stage prefill hand-off over D2D sockets, unless the grouped prefill MoE (which reads each layer's
+    routing to the host mid-chunk) is on with more than one chunk in flight: a stage thread blocked in that read while
+    its device waits on the previous stage's socket send deadlocks pipelined chunks, so those hand off through the
+    host (a single chunk crosses the stages one at a time and keeps the sockets)."""
+    from .ffn import PREFILL_MOE
+
+    return D2D_HANDOFF and (PREFILL_MOE != "grouped" or n_chunks <= 1)
+
+
 def auto_chunk(n_tokens: int, n_stages: int) -> int:
     """The chunk that splits a prompt over at least ``n_stages`` chunks (every stage busy at once), in SEQ_ALIGN
     steps, at most MAX_CHUNK."""
+    from .ffn import PREFILL_MOE
+
     per = -(-n_tokens // n_stages)
-    return max(SEQ_ALIGN, min(MAX_CHUNK, pad_rows(per, SEQ_ALIGN)))
+    chunk = max(SEQ_ALIGN, min(MAX_CHUNK, pad_rows(per, SEQ_ALIGN)))
+    if PREFILL_MOE == "grouped":  # a chunk's cost is mostly one read of its active experts: fewer, larger chunks
+        chunk = min(pad_rows(n_tokens, SEQ_ALIGN), max(chunk, GROUPED_MIN_CHUNK))
+    return chunk
 
 
 class GLMPipelinePrefill:
@@ -356,7 +372,7 @@ class GLMPipelinePrefill:
 
     def _prefill_chunks(self, ids, chunks, states, pipelined, all_chunk_logits):
         """Run ``chunks`` (start, rows, n_valid, offset into ids) through the stages, advancing ``states`` in place."""
-        links = self.links if D2D_HANDOFF else None
+        links = self.links if _d2d_prefill(len(chunks)) else None
         return self._run_chunks(ids, chunks, states, pipelined, all_chunk_logits, links)
 
     def _run_chunks(self, ids, chunks, states, pipelined, all_chunk_logits, links):

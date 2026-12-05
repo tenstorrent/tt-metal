@@ -177,6 +177,9 @@ class PipelinedDecoder:
         self.release()
 
 
+SHORT_PROMPT_ROWS = 512
+
+
 def prefill_users(model, prompts: list, sessions: list, chunk: int = 0, on_done: Optional[Callable] = None) -> list:
     """Prefill several sequences through the pipeline at once: user ``u + 1``'s chunks enter stage 0 as soon as
     user ``u``'s leave it, so the eight stages work on different users instead of one prompt crossing them alone.
@@ -186,7 +189,6 @@ def prefill_users(model, prompts: list, sessions: list, chunk: int = 0, on_done:
     the host."""
     assert model.mtp is None, "prefill_users: build the model with mtp=False"
     n_stages = len(model.stages)
-    links = model.links if _pp.D2D_HANDOFF else None
     jobs = []  # (user, start, rows, n_valid, offset into ids, want_logits)
     for u, (ids, sess) in enumerate(zip(prompts, sessions)):
         n = len(ids)
@@ -194,6 +196,22 @@ def prefill_users(model, prompts: list, sessions: list, chunk: int = 0, on_done:
         chunks = model._chunks(n, c, sess.pos)
         for i, (start, rows, nv) in enumerate(chunks):
             jobs.append((u, start, rows, nv, start - sess.pos, i == len(chunks) - 1))
+    # many short prompts: the dense MoE with the D2D hand-off pipelines better than the grouped MoE (whose mid-chunk
+    # host routing read forces the host hand-off once several chunks are in flight): ISL128 c8 TTFT 3.2 -> 2.4 s
+    from . import ffn as _ffn
+
+    saved_moe = _ffn.PREFILL_MOE
+    if saved_moe == "grouped" and len(jobs) > 1 and max(j[2] for j in jobs) <= SHORT_PROMPT_ROWS:
+        _ffn.PREFILL_MOE = "dense"
+    try:
+        return _prefill_jobs(model, prompts, sessions, jobs, on_done)
+    finally:
+        _ffn.PREFILL_MOE = saved_moe
+
+
+def _prefill_jobs(model, prompts, sessions, jobs, on_done):
+    n_stages = len(model.stages)
+    links = model.links if _pp._d2d_prefill(len(jobs)) else None
     tensors = [torch.as_tensor(ids).reshape(-1) for ids in prompts]
     queues = [queue.Queue() for _ in range(n_stages + 1)]
     errors = []

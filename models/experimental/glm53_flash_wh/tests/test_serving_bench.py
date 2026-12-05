@@ -28,7 +28,10 @@ import pytest
 import torch
 from loguru import logger
 
-from models.experimental.glm53_flash_wh.tt.config import Glm5NextTextConfig
+# greedy serving: the last stage picks the token on device (identical tokens, +5% at c8); set before the model import
+os.environ.setdefault("GLM_PP_DEVICE_ARGMAX", "1")
+
+from models.experimental.glm53_flash_wh.tt.config import Glm5NextTextConfig  # noqa: E402
 from models.experimental.glm53_flash_wh.tt.pipeline_parallel_prefill.model import GLMPipeline
 from models.experimental.glm53_flash_wh.tt.pipeline_parallel_prefill.pipelined_decode import (
     PipelinedDecoder,
