@@ -33,12 +33,20 @@ CALL = 128  # moe_compute hard limit: tokens per call
 COMBINE = 2048  # tokens per fast-reduce call of the unified path (its CBs grow with T: L1 overflow at 4096)
 H, I_ROUTED, I_SHARED, E, K = 2048, 512, 512, 256, 8
 MOE_ENV = "QWEN4_PREFILL_MOE"  # stock (S0, default) | unified (S1U)
+GLUE_ENV = "QWEN4_PREFILL_GLUE"  # S1U glue: host (default: host pack + 4 transfers + gather + weighted sum) | fused (host pack + post_combine_reduce) | device (moe_pack + post_combine_reduce)
 
 
 def moe_mode() -> str:
     mode = os.environ.get(MOE_ENV, "stock")
     if mode not in ("stock", "unified"):
         raise ValueError(f"{MOE_ENV} must be stock or unified, got {mode!r}")
+    return mode
+
+
+def glue_mode() -> str:
+    mode = os.environ.get(GLUE_ENV, "host")
+    if mode not in ("host", "fused", "device"):
+        raise ValueError(f"{GLUE_ENV} must be host, fused or device, got {mode!r}")
     return mode
 
 
@@ -128,6 +136,7 @@ class PrefillMoeOpts:
     )  # activation format inside the unified op (bf16: ~2x the intermediate bytes, no 8-bit rounding)
     unified_fidelity: object = ttnn.MathFidelity.LoFi  # TtRoutedExpert's default (LoFi, bf16 dest, packer L1 acc)
     unified_fp32_dest: bool = False
+    glue: str | None = None  # S1U glue: None = QWEN4_PREFILL_GLUE (host | fused | device)
 
 
 class PrefillMoe:
@@ -136,6 +145,7 @@ class PrefillMoe:
     def __init__(self, mesh, cfg, bw: BlockWeights, expert_w, chip: int, opts: PrefillMoeOpts = PrefillMoeOpts()):
         self.mesh, self.cfg, self.chip, self.opts = mesh, cfg, chip, opts
         self.mode = opts.mode or moe_mode()
+        self.glue = opts.glue or glue_mode()
         assert (cfg.hidden_size, cfg.num_experts, cfg.top_k) == (H, E, K), "constants follow the Qwen4-35B-A3B geometry"
         dev = lambda t, dt: ttnn.from_torch(
             t.contiguous(), dtype=dt, layout=ttnn.TILE_LAYOUT, device=mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG
@@ -217,7 +227,7 @@ class PrefillMoe:
         if t % CALL:
             raise ValueError(f"routed(): T={t} must be a multiple of {CALL} (the driver pads the last chunk)")
         if self.mode == "unified":
-            return self._routed_unified(x, r)
+            return self._routed_unified_dev(x, r) if self.glue == "device" else self._routed_unified(x, r)
         return self._routed_stock(x, r)
 
     def _routed_stock(self, x, r: Routing):
@@ -270,6 +280,20 @@ class PrefillMoe:
             }
             for e in range(n)
         ]
+        self.gidx = ttnn.from_torch(  # local slot -> GLOBAL expert id (K1-MOE device glue: counts / offsets are indexed by global id)
+            torch.arange(self.geo.local_lo, self.geo.local_lo + n, dtype=torch.int32),
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=self.mesh,
+            dtype=ttnn.uint32,
+        )
+        self.packs = {}  # T -> LocalRoutedGather (one program per chunk size)
+        dt = torch.full((E,), -1, dtype=torch.int32)
+        dt[self.geo.local_lo : self.geo.local_lo + n] = 0
+        self.disp_table = (
+            ttnn.from_torch(  # post_combine_reduce expert skip: 0 = this chip's expert, -1 = another chip's
+                dt, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.mesh, dtype=ttnn.int32
+            )
+        )
         self.all_local_map = ttnn.from_torch(  # expert -> device 0 for all 256: the combine reads every slot
             torch.zeros(1, E, dtype=torch.int32),
             dtype=ttnn.uint16,
@@ -279,6 +303,7 @@ class PrefillMoe:
         )
         self.unified_weights = weights
         self.unified = {}  # max_tokens -> TtRoutedExpert (its output buffers are sized by max_tokens)
+        self.unified_max = 8192  # the one TtRoutedExpert the device glue takes its weight lists from (max_tokens is not used by the op there)
 
     def _unified_expert(self, max_tokens: int):
         from models.demos.deepseek_v3_d_p.tt.moe.tt_routed_expert import TtRoutedExpert
@@ -318,25 +343,54 @@ class PrefillMoe:
             return time.perf_counter()
         return 0.0
 
-    def _routed_unified(self, x, r: Routing):
+    def host_pack(self, r: Routing, t: int):
+        """Host packing of the S1U path (D2H of the ids, ``pack_unified``, the H2D transfers): a dict of device tensors + the host dict ``p``.
+
+        ``kpos`` (k-major row positions per COMBINE-token slice) is for the stock gather + weighted sum; ``rowpos`` [1,1,T,K] for ``post_combine_reduce``.
+        Kept apart from the device part so a traced replay can time the device ops alone (tests/perf/prefill/k1_moe.py).
+        """
+        u32 = lambda v, shape: ttnn.from_torch(  # noqa: E731
+            v.to(torch.int32).reshape(*shape), layout=ttnn.ROW_MAJOR_LAYOUT, device=self.mesh, dtype=ttnn.uint32
+        )
+        idx_h = ttnn.to_torch(r.idx).reshape(-1, K)[:t].to(torch.int64)
+        p = pack_unified(idx_h, self.geo.local_lo, self.geo.local_experts)
+        pk = dict(
+            p=p,
+            counts=u32(p["counts"], (-1,)),
+            offsets=u32(p["offsets"], (-1,)),
+            row_index=u32(p["row_token"], (1, -1)),
+            maxc=max(32, int(-(-int(p["counts"].max().item()) // 32) * 32)),  # busiest expert, tile aligned
+        )
+        if self.glue == "fused":
+            pk["rowpos"] = u32(p["rowpos"], (1, 1, t, K))
+        else:
+            pk["kpos"] = [
+                u32(p["rowpos"][a : a + COMBINE].t().contiguous(), (K, min(COMBINE, t - a)))
+                for a in range(0, t, COMBINE)
+            ]
+        return pk
+
+    def _routed_unified(self, x, r: Routing, pack=None):
+        """S1U, host glue.  ``QWEN4_PREFILL_GLUE=host``: stock gather (embedding) + ``deepseek_moe_fast_reduce_nc_fused`` combine in <= COMBINE-token slices;
+        ``fused``: ONE ``post_combine_reduce`` with ``combine_row_index`` over the expert table (K1-MOE b: no gathered copy, no slicing limit).
+        ``pack``: a ``host_pack`` result made earlier (nothing host-side then runs: traceable)."""
         import time
 
         dram = ttnn.DRAM_MEMORY_CONFIG
         t = int(x.shape[2])
         t0 = time.perf_counter()
-        idx_h = (
-            ttnn.to_torch(r.idx).reshape(-1, K)[:t].to(torch.int64)
-        )  # D2H of the ids (host packing: the [E] glue of the model)
-        p = pack_unified(idx_h, self.geo.local_lo, self.geo.local_experts)
-        maxc = max(32, int(-(-int(p["counts"].max().item()) // 32) * 32))  # busiest expert, tile aligned
-        ex = self._unified_expert(
-            -(-t // 32) * 32
-        )  # built once per chunk size (an expert sees each token at most once)
-        u32 = lambda v, shape: ttnn.from_torch(  # noqa: E731
-            v.to(torch.int32).reshape(*shape), layout=ttnn.ROW_MAJOR_LAYOUT, device=self.mesh, dtype=ttnn.uint32
+        own_pack = pack is None
+        pack = self.host_pack(r, t) if own_pack else pack
+        p, counts, offsets, row_index, maxc = (
+            pack["p"],
+            pack["counts"],
+            pack["offsets"],
+            pack["row_index"],
+            pack["maxc"],
         )
-        counts, offsets = u32(p["counts"], (-1,)), u32(p["offsets"], (-1,))
-        row_index = u32(p["row_token"], (1, -1))
+        ex = self._unified_expert(
+            self.unified_max
+        )  # one weight set for every chunk size (max_tokens only labels the TtRoutedExpert: both glue paths pass the op their own bound)
         t0 = self._tick("pack_h2d", t0)
         x_rm = ttnn.untilize(x, use_multicore=True, memory_config=dram)
         x_rm = ttnn.reshape(x_rm, (t, H))
@@ -359,12 +413,30 @@ class PrefillMoe:
         table = ttnn.slice(rows_out, [0, 0], [p["rows"], H], memory_config=dram)  # [rows, H] RM
         s_rm = ttnn.untilize(r.scores, use_multicore=True)
         i_rm = ttnn.untilize(r.idx, use_multicore=True)
+        if self.glue == "fused":
+            out = ttnn.experimental.deepseek_prefill.post_combine_reduce(
+                table,
+                ttnn.reshape(s_rm, (1, 1, t, K)),
+                ttnn.reshape(i_rm, (1, 1, t, K)),
+                self.disp_table,  # the DeepSeek expert skip: another chip's experts are never read
+                expert_dim=3,
+                output_memory_config=dram,
+                combine_row_index=pack["rowpos"],
+                skip_row=p["spare"],
+            )  # [1,1,T,H] bf16 TILE
+            t0 = self._tick("combine", t0)
+            tmps = [x_rm, rows_out, s_rm, i_rm] + ([counts, offsets, row_index, pack["rowpos"]] if own_pack else [])
+            for tmp in tmps:
+                ttnn.deallocate(tmp)
+            if table is not rows_out:
+                ttnn.deallocate(table)
+            return out
         # k-major gather: stack[k, t] = row of (token t, slot k) (all-zero spare row for non-local slots), TILE for the weighted reduce.
         # The fast-reduce CBs grow with the token count (L1 overflow at 4096), so the combine runs over <= COMBINE-token slices.
         outs, tmps = [], []
-        for a in range(0, t, COMBINE):
+        for si, a in enumerate(range(0, t, COMBINE)):
             n = min(COMBINE, t - a)
-            kpos = u32(p["rowpos"][a : a + n].t().contiguous(), (K, n))
+            kpos = pack["kpos"][si]
             gathered = ttnn.embedding(kpos, table, layout=ttnn.TILE_LAYOUT, memory_config=dram)  # [K, n, H]
             stack = ttnn.reshape(gathered, (K, 1, n, H))
             t0 = self._tick("gather", t0)
@@ -386,14 +458,54 @@ class PrefillMoe:
                 )[0]
             )  # [1,1,n,H]
             t0 = self._tick("wsum", t0)
-            tmps += [kpos, gathered] + ([s_n, i_n] if n != t else [])
+            tmps += [gathered] + ([s_n, i_n] if n != t else [])
         out = outs[0] if len(outs) == 1 else ttnn.concat(outs, dim=2, memory_config=dram)
         if len(outs) > 1:
             tmps += outs
-        for tmp in [counts, offsets, row_index, x_rm, rows_out, s_rm, i_rm] + tmps:
+        own = [counts, offsets, row_index] + pack["kpos"] if own_pack else []
+        for tmp in own + [x_rm, rows_out, s_rm, i_rm] + tmps:
             ttnn.deallocate(tmp)
         if table is not rows_out:  # a full-range slice returns its input
             ttnn.deallocate(table)
+        return out
+
+    def _routed_unified_dev(self, x, r: Routing):
+        """K1-MOE: the S1U routed path with NO host work and no slicing limit (trace-safe, static shapes).
+
+        ``moe_pack.LocalRoutedGather`` (one program: counts / offsets / expert-major rows / per-token row index + weights from the router's
+        ``idx`` / ``scores``) -> ``unified_routed_expert_moe`` on the expert-major buffer (RM bf16 out) -> ``post_combine_reduce`` with
+        ``combine_row_index`` (gather of the 8 slot rows + weighted sum in ONE program, reading the expert table directly).
+        """
+        from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import moe_pack
+
+        dram = ttnn.DRAM_MEMORY_CONFIG
+        t = int(x.shape[2])
+        pk = self.packs.get(t)
+        if pk is None:
+            pk = self.packs[t] = moe_pack.LocalRoutedGather(t, E, self.geo.local_experts, K, H)
+        x_rm = ttnn.untilize(x, use_multicore=True, memory_config=dram)  # [1,1,T,H] RM
+        buf, counts, offsets, row_index, weights = pk.op(x_rm, r.idx, r.scores, self.gidx)
+        ttnn.deallocate(x_rm)
+        ex = self._unified_expert(
+            self.unified_max
+        )  # the weight lists only: max_dispatched_tokens_per_expert is the static T below
+        rows_out = ttnn.experimental.deepseek_prefill.unified_routed_expert_moe(
+            buf,
+            offsets,
+            counts,
+            self.gidx,
+            ex.gate_projs,
+            ex.up_projs,
+            ex.down_projs,
+            max_dispatched_tokens_per_expert=t,  # an expert sees each token at most once: the static bound (counts are read on device)
+            activation=ttnn.RoutedExpertActivation.Silu,
+            output_row_major=True,
+        )  # [M, H] RM bf16; only the experts' real rows are written
+        out = ttnn.experimental.deepseek_prefill.post_combine_reduce(
+            rows_out, weights, expert_dim=3, output_memory_config=dram, combine_row_index=row_index
+        )  # [1,1,T,H] bf16 TILE
+        for tmp in (buf, counts, offsets, row_index, weights, rows_out):
+            ttnn.deallocate(tmp)
         return out
 
     # ---- convenience ---------------------------------------------------------------------------------------------------
