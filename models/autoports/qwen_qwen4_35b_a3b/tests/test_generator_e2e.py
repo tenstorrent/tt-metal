@@ -307,6 +307,17 @@ def main():
             print(f"[gen_e2e] seeds: {outs} {'PASS' if ok else 'FAIL'}")
             if not ok:
                 fails.append("seeded determinism")
+        if "slots" in cases and "solo" in res:
+            # the same request alone in other decode slots (B 16: rows 8..15 untested by batched), and a fresh cold
+            # prefill + decode in slot 0 after everything above (served solo_repeat_equal failed at B 16)
+            for s_ in [x for x in (1, 7, 8, 15, 0) if x < B]:
+                rs, lgs, _ = cold(s_)
+                o_, _ = decode_run(gen, B, {s_: (rs, int(lgs.argmax()), P)}, a.steps)
+                got = [int(lgs.argmax())] + o_[s_]
+                ok = got == res["solo"]
+                print(f"[gen_e2e] slots: slot {s_} {'PASS' if ok else 'FAIL'} {got}")
+                if not ok:
+                    fails.append(f"slot {s_} != solo slot 0")
         if "zero" in cases:
             # vLLM's zero_kv_cache_blocks with 1 / 3 / 11 blocks (11 = two table groups): no program compiled after
             # the warm-up, and the zeroed kv / kc pages read back zero
