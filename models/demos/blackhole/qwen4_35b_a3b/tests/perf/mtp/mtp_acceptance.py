@@ -86,8 +86,12 @@ def main():
         help="comma list of K: also the draft top-1 restricted to token ids < K (draft-vocab lever)",
     )
     ap.add_argument(
-        "--chain", action="store_true", help="also the CHAINED 2nd draft (k=2): slot s fed (MTP out of s-1, emb x[s+1])"
+        "--prune", default="", help="comma list of K: draft top-1 over the K most frequent tokens (held-out ranking)"
     )
+    ap.add_argument("--bf4head", action="store_true", help="first draft also through a bfp4 LM head")
+    ap.add_argument("--par", default="", help="one-pass placeholder drafting: comma list of rep,zero")
+    ap.add_argument("--par-depth", type=int, default=4)
+    ap.add_argument("--chain", type=int, default=0, help="chain depth D >= 2: also the chained drafts 2..D (k = D)")
     a = ap.parse_args()
     torch.set_num_threads(min(a.threads, 24))
     OUT.mkdir(parents=True, exist_ok=True)
@@ -99,6 +103,16 @@ def main():
         LM_HEAD_NAME
     )  # the deployed head (main model and draft share it)
     limits = tuple(int(x) for x in a.limits.split(",") if x)
+    prune = [int(x) for x in a.prune.split(",") if x]
+    order = torch.load(OUT.parent / "vocab_rank_heldout.pt") if prune else None
+    heads_pr = {K: (order[:K], head[order[:K]].float()) for K in prune}
+    head4 = QuantSource(base, {"lm_head": "bfp4"}).tensor(LM_HEAD_NAME) if a.bf4head else None
+
+    def pruned(mixed, p, res, var):
+        for K, (ids_k, h_k) in heads_pr.items():
+            lg = F.linear(mixed.reshape(-1, mixed.shape[-1]).float(), h_k)
+            res[f"pr{K}_p{p}_{var}"] = ids_k[lg.argmax(-1)].view(mixed.shape[0], mixed.shape[1])
+
     layer = DecoderLayer.load(src, CFG, mtp=0)
     mtp = Mtp.load(src, CFG, layers=(layer,))
     print(f"loaded {time.time() - t0:.0f}s", flush=True)
@@ -126,29 +140,62 @@ def main():
             out1, mixed_mtp, st1 = mtp.forward(
                 emb, R[:, : S - 1], hidden_norm=var, position_embeddings=pos, attention_mask=mask
             )
-            if (
-                a.chain
-            ):  # query q = slot s = q+1: input (chained 4H out of slot q, emb x[q+2]); KV of slots <= q from pass 1 (main R), own KV chained
-                S1, n2 = S - 1, S - 2
-                cos, sin = pos
-                pos2 = (torch.cat([cos[:, :S1], cos[:, 1:S1]], 1), torch.cat([sin[:, :S1], sin[:, 1:S1]], 1))
-                q = torch.arange(n2).view(-1, 1)
-                vis = torch.cat([torch.arange(S1).view(1, -1) <= q, torch.eye(n2, dtype=torch.bool)], 1)
-                mask2 = vis.view(1, 1, n2, S1 + n2).expand(U, -1, -1, -1)
-                _, mixed2, _ = mtp.forward(
-                    emb[:, 1:S1],
-                    out1[:, :n2],
-                    hidden_norm=var,
-                    states=st1,
-                    position_embeddings=pos2,
-                    attention_mask=mask2,
-                )
-                ids2, lp2, _ = topk_chunks(mixed2.reshape(-1, mixed2.shape[-1]), head)
-                res[f"mtp2_ids_{var}"] = ids2.view(U, n2, 5)
+            if a.chain:
+                # chain pass p = 2..D: query q (origin slot q) sits at position q+p-1, input = (chained 4H out of pass p-1 for origin q, emb of x[q+p]);
+                # keys = main-R KV of slots <= q (pass 1) + the chained keys of the SAME origin from passes 2..p-1 + its own: exactly the decode loop.
+                S1, cos, sin, st, prev = S - 1, pos[0], pos[1], st1, out1
+                cps, sps, widths = [cos[:, :S1]], [sin[:, :S1]], []
+                for pp in range(2, a.chain + 1):
+                    n = S - pp
+                    cps.append(cos[:, pp - 1 : pp - 1 + n])
+                    sps.append(sin[:, pp - 1 : pp - 1 + n])
+                    q = torch.arange(n).view(-1, 1)
+                    cols = [torch.arange(S1).view(1, -1) <= q]
+                    cols += [(torch.arange(w).view(1, -1) == q) for w in widths]
+                    cols.append(torch.eye(n, dtype=torch.bool))
+                    vis = torch.cat(cols, 1)
+                    widths.append(n)
+                    prev, mixed_p, st = mtp.forward(
+                        emb[:, pp - 1 : pp - 1 + n],
+                        prev[:, :n],
+                        hidden_norm=var,
+                        states=st,
+                        position_embeddings=(torch.cat(cps, 1), torch.cat(sps, 1)),
+                        attention_mask=vis.view(1, 1, n, -1).expand(U, -1, -1, -1),
+                    )
+                    ids_p, _, _ = topk_chunks(mixed_p.reshape(-1, mixed_p.shape[-1]), head)
+                    res[f"mtp{pp}_ids_{var}"] = ids_p.view(U, n, 5)
+                    pruned(mixed_p, pp, res, var)
             ids, lp, lim = topk_chunks(mixed_mtp.reshape(-1, mixed_mtp.shape[-1]), head, limits=limits)
             res[f"mtp_ids_{var}"], res[f"mtp_lp_{var}"] = ids.view(U, S - 1, 5), lp.view(U, S - 1, 5)
             for K, v in lim.items():
                 res[f"mtp_top1_lim{K}_{var}"] = v.view(U, S - 1)
+            pruned(mixed_mtp, 1, res, var)
+            if head4 is not None:
+                i4, _, _ = topk_chunks(mixed_mtp.reshape(-1, mixed_mtp.shape[-1]), head4)
+                res[f"mtp_ids_bf4_{var}"] = i4.view(U, S - 1, 5)
+            for pad in [
+                x for x in a.par.split(",") if x
+            ]:  # one pass, rows j = 2..D: (stale R_i, placeholder embedding), self + main-R KV only
+                S1, cos, sin = S - 1, pos[0], pos[1]
+                for jj in range(2, a.par_depth + 1):
+                    n = S - jj
+                    q = torch.arange(n).view(-1, 1)
+                    vis = torch.cat([torch.arange(S1).view(1, -1) <= q, torch.eye(n, dtype=torch.bool)], 1)
+                    e_pad = emb[:, :n] if pad == "rep" else torch.zeros_like(emb[:, :n])
+                    _, mixed_q, _ = mtp.forward(
+                        e_pad,
+                        R[:, :n],
+                        hidden_norm=var,
+                        states=st1,
+                        position_embeddings=(
+                            torch.cat([cos[:, :S1], cos[:, jj - 1 : jj - 1 + n]], 1),
+                            torch.cat([sin[:, :S1], sin[:, jj - 1 : jj - 1 + n]], 1),
+                        ),
+                        attention_mask=vis.view(1, 1, n, -1).expand(U, -1, -1, -1),
+                    )
+                    ids_q, _, _ = topk_chunks(mixed_q.reshape(-1, mixed_q.shape[-1]), head)
+                    res[f"par_{pad}{jj}_ids_{var}"] = ids_q.view(U, n, 5)
             agree = (res[f"mtp_ids_{var}"][:, 8:, 0] == main_ids[:, 9:, 0]).float().mean().item()
             print(
                 f"[{batch}] {var}: first-draft acceptance (pos>=8, teacher-forced) {agree:.4f}  ({time.time() - t1:.0f}s)",
