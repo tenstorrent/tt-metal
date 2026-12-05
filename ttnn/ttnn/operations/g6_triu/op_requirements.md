@@ -1,0 +1,141 @@
+# Operation Requirements: g6_triu
+
+## Definition
+- **Formula**: `out[..., i, j] = x[..., i, j]` (bit copy) if `j - i >= diagonal`, else `+0.0` (0x0000)
+- **PyTorch Reference**: `torch.triu(x, diagonal)`
+- **Import Path**: `from ttnn.operations.g6_triu import g6_triu`
+- **Function Signature**: `g6_triu(input_tensor: ttnn.Tensor, diagonal: int = 0) -> ttnn.Tensor`. The input
+  is (1, 1, H, W), bf16, TILE, DRAM interleaved, with H and W multiples of 32. `diagonal` is any Python int,
+  clamped to `[-H, W]`.
+
+## Phases
+
+> **Non-regression rule**: Every refinement must pass all tests from prior phases.
+> **Drift signal**: XPASS-strict failures mean the implementer added support but forgot to update SUPPORTED. The implementer fixes by updating SUPPORTED.
+> **Checkbox protocol**: Implementer marks `[x]` when the refinement is complete and all tests pass, `[~]` when real work landed but at least one named axis value is deferred (treated as completed by the queue, surfaced as partial), `[ ]` only when nothing usable was produced.
+> **Refinement ID + follow-up naming (mandatory — the runner parses this)**: Primary refinements are `Refinement N` (e.g. `Refinement 1`, `Refinement 2`). When you ship `[~]` partial and file the sharper follow-up the partial-tick protocol requires, name it by appending a lowercase letter to the parent's number: `Refinement 1b`, `Refinement 1c`, … (never `Refinement 1.5`, `Refinement 1 (follow-up)`, or a fresh number). Order follow-ups immediately after their parent so the queue runs them before later refinements — a partial's remaining-blocker follow-up must be picked next, not leapfrogged. The runner's parser matches exactly `Refinement \d+[a-z]?`; any other shape is invisible to the queue and silently skipped.
+
+> **Queue shape**: `TARGET − SUPPORTED = ∅`. dtype {bfloat16} and layout {TILE} are both supported at Phase 0,
+> INVALID is empty, and EXCLUSIONS is empty, so there are no generality refinements. Under the 2:1 cadence, once
+> generality is exhausted every remaining phase is perf. Every perf refinement targets the **flagged** loose
+> case, `feature_spec.LOOSE_CASES[0]`:
+> - c1: (1, 1, 512, 512), bf16, TILE, DRAM interleaved, `diagonal = 1`
+> - perf goal: faster than stock ttnn and within 1.35x of the hardware bound
+> - gate: `exact`
+>
+> This exact config is already fully in SUPPORTED. There is no compute config to match: the op does no arithmetic.
+>
+> **Measurement rules** (`eval/prompts/perf_rules.txt`):
+> - Only cells of more than 32 tiles are measured, so c3 only has to stay green.
+> - A device-ns difference within ~2–3% is noise.
+> - **Guard set**: one representative per distinct kernel path × layout × placement. There is one layout and one
+>   placement, so the paths are:
+>   - c2 (2048², d1): the many-tiles-per-core path
+>   - c4 (512², d0): same shape as c1 with a different `d`, so a different class mix
+>   - c3 (32², d0): the one-core edge-tile path; correctness only
+
+### [x] Phase 0 — Core Implementation
+
+- **SUPPORTED dtype**: [bfloat16]
+- **SUPPORTED layout**: [TILE_LAYOUT]
+- **SUPPORTED shape-derived axes**: none. The op takes any (1, 1, H, W) with H and W multiples of 32,
+  H != W allowed.
+- **SUPPORTED op-specific axes**: `diagonal`, any int (runtime arg, host-clamped).
+- **Cores**: full grid. `num_cores = min(110, ceil(total_tiles / MIN_TILES_PER_CORE))`, cyclic tile→core split,
+  cores taken row-wise.
+- **Compute config**: none (no compute kernel; bit copy via data movement).
+- **Golden baseline**: 23 / 23 passing (11 supported_pass + 12 regression rows; graded with `EVAL_CAPTURE_L1=0`,
+  see the harness finding in verification_report.md).
+- **Device ns**: c1 ≈ 4.1 us, c4 ≈ 4.0 us, c2 ≈ 36.3 us, c3 ≈ 3.0 us.
+
+### [ ] Refinement 1 — Co-tune the exposed host knobs on the flagged c1 profile
+
+**Type**: perf
+
+**Goal**: speed up `LOOSE_CASES[0]` (c1, 512², d1, perf focus; goal: within 1.35x of the hardware bound,
+exact gate) by turning the knobs the planner already exposed in `g6_triu_program_descriptor.py`. These are
+knob-turns: no kernel restructure and no SUPPORTED change.
+
+Why c1 is slow now: it puts ~2–3 tiles on each of 110 cores. Its 4.1 us is far above its bandwidth bound
+(~0.8 MB), so per-core fixed cost (launch, RT args, first-read latency) and the read→write chain on each core
+dominate.
+
+Levers to sweep (the design's perf lamps; catalog `ttnn/ttnn/operations/examples/master.md`, all ⭐ T1-sized
+here):
+- `MIN_TILES_PER_CORE` ∈ {1, 2, 4, 8}: fewer cores, more tiles each (the "grid synchronization" lamp).
+- **Core assignment**: cyclic (current) vs contiguous `split_work_to_cores(..., row_wise=True)` ranges, and/or a
+  bank-staggered start (`bank_stagger`, `noc_placement`). If contiguous wins, expose it as a host switch with
+  one source of truth rather than replacing cyclic, because cyclic balances reads on c2.
+- `BLOCK_TILES_REQUEST` × `CB_DEPTH_BLOCKS` (`double_buffer`). Stay at whole tiles, ~4–8 tiles per block once a
+  core holds enough tiles to have more than one block. This mainly matters for whatever `MIN_TILES_PER_CORE`
+  wins, and for the c2 guard.
+
+Pick the plan per shape from the knobs if one setting does not win everywhere. The plan stays reportable via
+`g6_triu_plan()` (BB-08). Every knob keeps its single host source.
+
+**Verifier notes**: this is the cheapest phase, so it goes first. Its outcome (the per-core tile count c1 runs
+at) decides whether R2's cross-RISC split has anything to split. Keep `test_g6_triu_debug.py::test_knobs` green.
+If a chosen setting makes a new kernel path the default, add a knob case there.
+
+**Done when**:
+- measured device-ns on c1 improves beyond noise (>3%);
+- the golden suite is green and bit-exact;
+- c2 and c4 show no regression beyond noise, and c3 passes.
+
+### [ ] Refinement 2 — Rebalance c1's work across the two data-movement RISCs
+
+**Type**: perf
+
+**Goal**: speed up `LOOSE_CASES[0]` (c1, 512², d1; same goal and gate) by moving work off the critical RISC.
+
+Today the writer (BRISC / NoC1) issues **every** output write: zero tiles plus keep/edge tiles. NCRISC goes
+idle after its reads and its edge masking. Levers from the design's perf lamps (catalog `split_reader`,
+`noc_placement`; ⭐⭐ T2):
+- **Zero-write RISC**: let the reader issue the zero-tile writes of its block on NoC0, either all of them or a
+  host-chosen share. The source is the core-local zero page, so the reader needs that page too: it builds it,
+  or a host knob decides which RISC owns `prepare_zero_page`.
+- **Edge-clear placement**: clear edge rows on the writer just before its write instead of after the reader's
+  barrier, or split the clear between the two RISCs.
+
+Expose each change as a host knob with a single source, defaulting to whatever measures best, so a bad lever
+can be turned off without a code revert.
+
+**Verifier notes**:
+- Measure first which RISC is on c1's critical path (device profiler zones per RISC). The catalog is explicit
+  that `split_reader` does nothing unless a DM RISC is the bottleneck.
+- BB-03: any writes the reader now issues must be retired with a write barrier before the reader returns.
+- BB-06: a zero page built on the reader must be complete (zero-write barrier) before its first write.
+- Keep the classifier shared, so the reader and writer still agree on every tile's class and owner.
+
+**Done when**:
+- measured device-ns on c1 improves beyond noise over the R1 result;
+- the golden suite is green and bit-exact;
+- c2 and c4 show no regression, and c3 passes.
+
+### [ ] Refinement 3 — Keep more bytes in flight on c1 (barrier granularity + issue order)
+
+**Type**: perf
+
+**Goal**: speed up `LOOSE_CASES[0]` (c1, 512², d1; same goal and gate) by attacking the NoC idle time left after
+R1 and R2. Levers (catalog `ttnn/ttnn/operations/examples/master.md`; ⭐⭐ T2):
+- **Retire reads per tile or per transaction id** (`trid_double_issue`) instead of one drain-everything barrier
+  per block, so the writer can start on the first landed keep/edge tile while later reads are still in flight.
+  This needs a per-tile hand-off (CB push per slot, or a trid ring).
+- **Issue order inside a core's list**: read the keep/edge tiles first, then interleave the zero-tile writes.
+  Alternatively, rotate the start so concurrently issued requests from the grid land on different DRAM banks
+  (`bank_stagger`).
+
+Gate on headroom: if R1/R2 leave c1 within ~1.35x of its measured latency floor, use `/perf-ceiling-dm` to
+check, and if there is no headroom, record that in the changelog and tick `[x]` with the measurement as evidence
+rather than forcing a lever.
+
+**Verifier notes**:
+- Read the `trid_double_issue` README before writing the trid ring: the CB write pointer lags in-flight blocks.
+- A per-tile push changes the nominal push/pop quantum. The ring-wrap invariant (pushes and pops always the same
+  fixed count) must still hold; update `l1_ledger.md` if the CB live set changes.
+
+**Done when**:
+- measured device-ns on c1 improves beyond noise over the R2 result, or a recorded headroom measurement shows
+  none is left;
+- the golden suite is green and bit-exact;
+- c2 and c4 show no regression, and c3 passes.

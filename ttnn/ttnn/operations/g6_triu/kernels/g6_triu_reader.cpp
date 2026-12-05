@@ -23,14 +23,14 @@
 namespace {
 
 constexpr uint32_t FACE_DIM = 16;
-constexpr uint32_t ELEM_BYTES = 2;                          // bfloat16
-constexpr uint32_t FACE_ROW_BYTES = FACE_DIM * ELEM_BYTES;  // 32
-constexpr uint32_t FACE_BYTES = FACE_DIM * FACE_ROW_BYTES;  // 512
 
-// Zero the first z(r) = clamp(r - delta, 0, 32) elements of every row r of one bf16 tile.
+// Zero the first z(r) = clamp(r - delta, 0, 32) elements of every row r of one tile.
 // Faces: 0 = rows 0-15 / cols 0-15, 1 = rows 0-15 / cols 16-31, 2 = rows 16-31 / cols 0-15, 3 = rows 16-31 / cols
-// 16-31.
+// 16-31. ElemBytes is derived from the page size (single source: the host's page_bytes CT arg).
+template <uint32_t ElemBytes>
 FORCE_INLINE void mask_edge_tile(uint32_t tile_addr, int32_t delta) {
+    constexpr uint32_t FACE_ROW_BYTES = FACE_DIM * ElemBytes;
+    constexpr uint32_t FACE_BYTES = FACE_DIM * FACE_ROW_BYTES;
     for (uint32_t r = 0; r < g6_triu::TILE_DIM; ++r) {
         int32_t z = static_cast<int32_t>(r) - delta;
         if (z <= 0) {
@@ -40,9 +40,9 @@ FORCE_INLINE void mask_edge_tile(uint32_t tile_addr, int32_t delta) {
         const uint32_t row_face = r < FACE_DIM ? 0 : 2;
         const uint32_t row_base = tile_addr + row_face * FACE_BYTES + (r % FACE_DIM) * FACE_ROW_BYTES;
         const uint32_t left = zu < FACE_DIM ? zu : FACE_DIM;
-        dataflow_kernel_lib::fill_l1_range<ELEM_BYTES>(row_base, left * ELEM_BYTES, 0);
+        dataflow_kernel_lib::fill_l1_range<ElemBytes>(row_base, left * ElemBytes, 0);
         if (zu > FACE_DIM) {
-            dataflow_kernel_lib::fill_l1_range<ELEM_BYTES>(row_base + FACE_BYTES, (zu - FACE_DIM) * ELEM_BYTES, 0);
+            dataflow_kernel_lib::fill_l1_range<ElemBytes>(row_base + FACE_BYTES, (zu - FACE_DIM) * ElemBytes, 0);
         }
     }
 }
@@ -57,6 +57,8 @@ void kernel_main() {
     constexpr uint32_t num_cores = get_compile_time_arg_val(4);  // cyclic stride
     constexpr uint32_t page_bytes = get_compile_time_arg_val(5);
     constexpr auto input_args = TensorAccessorArgs<6>();
+    constexpr uint32_t elem_bytes = page_bytes / (g6_triu::TILE_DIM * g6_triu::TILE_DIM);
+    static_assert(elem_bytes * g6_triu::TILE_DIM * g6_triu::TILE_DIM == page_bytes, "page must be a whole 32x32 tile");
 
     const uint32_t input_addr = get_common_arg_val<uint32_t>(0);
     const int32_t d = static_cast<int32_t>(get_common_arg_val<uint32_t>(1));
@@ -91,7 +93,7 @@ void kernel_main() {
             for (uint32_t s = 0; s < n; ++s) {
                 const int32_t delta = c.delta(d);
                 if (g6_triu::classify(delta) == g6_triu::TileClass::Edge) {
-                    mask_edge_tile(block_addr + s * page_bytes, delta);
+                    mask_edge_tile<elem_bytes>(block_addr + s * page_bytes, delta);
                 }
                 g6_triu::advance<tensor_w_tiles, tensor_h_tiles, num_cores>(c);
             }
