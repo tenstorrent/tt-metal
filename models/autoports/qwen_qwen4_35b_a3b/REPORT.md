@@ -4,6 +4,28 @@ STATUS: current item: generator prefill pad-count error (pfpad / pfmean: leak vs
 
 (in progress)
 
+## Outcome 1: decode speed (traced 40 layers + head, per step; DRAM floor per chip at 512 GB/s, tools/roofline.py)
+
+QSA caches filled with random keys up to the position (--fill; not the all-tie worst case), every decode row at that
+position; t77, snapshot 15a9953573e, 2026-12-05. The timing rows all carry the same token, so the experts read are
+one token's 8 (the "floor, as run" column); "floor, real union" uses B distinct tokens' measured expert union
+(B random positions of prefill_S4096's routes: 44.8 at B 8, 70.3 at B 16, 101.8 at B 32), the cost a served batch
+would see.
+
+| B  | ctx   | ms/step | tok/s | floor as run (ms) | util as run | floor real union (ms) | util vs real-union floor |
+|----|-------|---------|-------|-------------------|-------------|-----------------------|--------------------------|
+| 1  | 4096  | 6.131   | 163   | 1.963             | 0.32        | 1.963                 | 0.32                     |
+| 1  | 32768 | 6.567   | 152   | 1.972             | 0.30        | 1.972                 | 0.30                     |
+| 8  | 4096  | 10.883  | 735   | 2.474             | 0.23        | 4.876                 | 0.45 (bound, see note)   |
+| 8  | 32768 | 12.614  | 634   | 2.545             | 0.20        | 4.948                 | 0.39 (bound)             |
+| 16 | 4096  | 15.563  | 1028  | 3.058             | 0.20        | 7.125                 | 0.46 (bound)             |
+| 16 | 32768 | 19.031  | 841   | 3.201             | 0.17        | 7.268                 | 0.38 (bound)             |
+
+Note: the real-union column divides a floor that reads 45-70 experts by a time measured reading 8; a served batch
+reads more and runs slower, so it is an upper bound on util, not a measurement. The "as run" column is the measured
+util. B 32 (24.05 ms/step at ctx ~200, t72) is not in the table: its numerics are not valid yet (MoE / GR write at
+B > 16, fix pending). Earlier B 1 ctx 32768 util 0.28 was timed with an empty (all-tie) cache.
+
 Versions: Claude Code 2.1.336, claude-opus-5-5, bringup-kit-v3.2, tt-metal base cc489da40e5, host qb2-120-p06t04,
 firmware 19.15.0.0. Run spec: run_spec.json (copy of bringup/run_spec.json).
 
