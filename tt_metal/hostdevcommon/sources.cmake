@@ -6,6 +6,8 @@ set(HOSTDEVCOMMON_JIT_API_HEADERS
     api/hostdevcommon/kernel_structs.h
     api/hostdevcommon/flags.hpp
     api/hostdevcommon/fabric_common.h
+    api/hostdevcommon/fabric_router_runtime_args.h
+    api/hostdevcommon/fabric_router_shape.h
     api/hostdevcommon/fabric_telemetry_msgs.h
     api/hostdevcommon/tensor_accessor/arg_config.hpp
     api/hostdevcommon/uva.h

@@ -291,13 +291,13 @@ struct SenderChannelInterfaces {
     // connection info and semaphore, its starting credits (0 for a worker channel, whose credits are counts; the slot
     // count for a forwarding channel) and a worker channel's credit source word (its read counter).
     __attribute__((noinline)) static void start(
-        const std::array<size_t, MAX_NUM_SENDER_CHANNELS>& connection_semaphores) {
+        const std::array<uint32_t, MAX_NUM_SENDER_CHANNELS>& connection_semaphores) {
         new (storage) All{};
         for_each_index<NUM_SENDER_CHANNELS>([&](auto i) { start_one<decltype(i)::value>(connection_semaphores); });
     }
 
     template <size_t CH>
-    static FORCE_INLINE void start_one(const std::array<size_t, MAX_NUM_SENDER_CHANNELS>& connection_semaphores) {
+    static FORCE_INLINE void start_one(const std::array<uint32_t, MAX_NUM_SENDER_CHANNELS>& connection_semaphores) {
         constexpr bool worker = is_sender_channel_worker[CH];  // the host's role, serviced or not
         auto* info =
             reinterpret_cast<volatile tt::tt_fabric::EDMChannelWorkerLocationInfo*>(sender_connection_info_addrs[CH]);
@@ -1144,8 +1144,8 @@ __attribute__((noinline)) void init_channel_streams() {
 
 template <size_t CH>
 FORCE_INLINE void reset_connection(
-    const std::array<size_t, MAX_NUM_SENDER_CHANNELS>& connection_semaphores,
-    const std::array<size_t, MAX_NUM_SENDER_CHANNELS>& producer_cursors) {
+    const std::array<uint32_t, MAX_NUM_SENDER_CHANNELS>& connection_semaphores,
+    const std::array<uint32_t, MAX_NUM_SENDER_CHANNELS>& producer_cursors) {
     *reinterpret_cast<volatile uint32_t*>(connection_semaphores[CH]) = 0;
     auto* cursor = reinterpret_cast<volatile uint32_t*>(producer_cursors[CH]);
     for (size_t w = 0; w < sizeof(tt::tt_fabric::SenderChannelProducerCursor) / sizeof(uint32_t); ++w) {
@@ -1156,8 +1156,8 @@ FORCE_INLINE void reset_connection(
 // At init, first: each serviced channel's connection semaphore (its runtime arg's address) at 0, and its
 // producer-cursor block zeroed (the producer reads the whole block when it connects).
 FORCE_INLINE void reset_connections(
-    const std::array<size_t, MAX_NUM_SENDER_CHANNELS>& connection_semaphores,
-    const std::array<size_t, MAX_NUM_SENDER_CHANNELS>& producer_cursors) {
+    const std::array<uint32_t, MAX_NUM_SENDER_CHANNELS>& connection_semaphores,
+    const std::array<uint32_t, MAX_NUM_SENDER_CHANNELS>& producer_cursors) {
     for_each_index<NUM_SENDER_CHANNELS>([&](auto i) {
         constexpr size_t CH = decltype(i)::value;
         if constexpr (is_sender_channel_serviced[CH]) {
@@ -1167,7 +1167,7 @@ FORCE_INLINE void reset_connections(
 }
 
 // At init, before the Ethernet handshake: the channels' slot buffers, then their interfaces.
-FORCE_INLINE void set_up_channels(const std::array<size_t, MAX_NUM_SENDER_CHANNELS>& connection_semaphores) {
+FORCE_INLINE void set_up_channels(const std::array<uint32_t, MAX_NUM_SENDER_CHANNELS>& connection_semaphores) {
     auto sender_channels =
         SenderChannelBuffersFromAllocs<PACKET_HEADER_TYPE, channel_allocs, SENDER_TO_ENTRY_IDX>::make();
     sender_channels.init<channel_allocs>(channel_buffer_size, sizeof(PACKET_HEADER_TYPE));
