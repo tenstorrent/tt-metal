@@ -4,7 +4,9 @@
 
 #include "nb_core.hpp"
 
+#include <fmt/core.h>
 #include <nanobind/nanobind.h>
+#include <nanobind/ndarray.h>
 #include <nanobind/stl/optional.h>
 #include <nanobind/stl/pair.h>
 #include <nanobind/stl/shared_ptr.h>
@@ -13,8 +15,12 @@
 #include <nanobind/stl/variant.h>
 #include <nanobind/stl/vector.h>
 
+#include <cstdint>
 #include <iomanip>
 #include <sstream>
+#include <stdexcept>
+#include <tt-metalium/data_formats/bfloat16.hpp>
+#include <ttnn/distributed/api.hpp>
 #include <ttnn/distributed/distributed_tensor.hpp>
 
 #include "nanobind/nb_export_enum.hpp"
@@ -326,6 +332,106 @@ void py_module(nb::module_& m) {
             nb::arg("tensor"),
             nb::arg("cluster_axis") = nb::none(),
             "Raw all_reduce without autograd tracking. Returns a new ttnn::Tensor.");
+
+        using BorrowedShard = nb::ndarray<const uint16_t, nb::numpy, nb::c_contig, nb::device::cpu>;
+        // Wrap one C-contiguous uint16 (bf16 bits) numpy array per mesh device without copying, then combine them
+        // into a mesh host tensor in row-major mesh coordinate order. Each backing numpy array is pinned in the
+        // tensor's MemoryPin for the lifetime of the host tensor; do not mutate the array until upload completes.
+        static auto borrowed_mesh_host_tensor = [](const std::vector<nb::object>& shard_objs,
+                                                   const char* what) -> ttnn::Tensor {
+            if (shard_objs.empty()) {
+                throw std::invalid_argument(fmt::format("{}: shards must not be empty", what));
+            }
+            auto& device = ttml::autograd::ctx().get_device();
+            if (shard_objs.size() != device.num_devices()) {
+                throw std::invalid_argument(fmt::format(
+                    "{}: expected one shard per mesh device ({}), got {}",
+                    what,
+                    device.num_devices(),
+                    shard_objs.size()));
+            }
+            std::vector<BorrowedShard> shards;
+            shards.reserve(shard_objs.size());
+            for (size_t idx = 0; idx < shard_objs.size(); ++idx) {
+                BorrowedShard shard;
+                if (!nb::try_cast<BorrowedShard>(shard_objs[idx], shard, /*convert=*/false)) {
+                    throw std::invalid_argument(fmt::format(
+                        "{}: shard {} must be a C-contiguous uint16 CPU ndarray (implicit conversion is not allowed)",
+                        what,
+                        idx));
+                }
+                shards.push_back(std::move(shard));
+            }
+            const auto& first = shards.front();
+            if (first.ndim() == 0U) {
+                throw std::invalid_argument(fmt::format("{}: shards must have rank >= 1, got rank 0", what));
+            }
+            ttsl::SmallVector<uint32_t> dims;
+            dims.reserve(first.ndim());
+            for (size_t i = 0; i < first.ndim(); ++i) {
+                dims.push_back(static_cast<uint32_t>(first.shape(i)));
+            }
+            const tt::tt_metal::Shape shape(dims);
+            std::vector<ttnn::Tensor> host;
+            host.reserve(shards.size());
+            for (size_t idx = 0; idx < shards.size(); ++idx) {
+                const auto& a = shards[idx];
+                bool same_shape = a.ndim() == first.ndim();
+                for (size_t d = 0; same_shape && d < first.ndim(); ++d) {
+                    same_shape = a.shape(d) == first.shape(d);
+                }
+                if (!same_shape) {
+                    throw std::invalid_argument(
+                        fmt::format("{}: shard {} shape differs from shard 0 shape {}", what, idx, shape));
+                }
+                if (a.size() == 0U) {
+                    throw std::invalid_argument(
+                        fmt::format("{}: shard {} has zero elements (shape {})", what, idx, shape));
+                }
+                if (reinterpret_cast<std::uintptr_t>(a.data()) % alignof(bfloat16) != 0U) {
+                    throw std::invalid_argument(
+                        fmt::format("{}: shard {} data must be aligned to {} bytes", what, idx, alignof(bfloat16)));
+                }
+                // Pin the backing Python ndarray object until the borrowed host tensor is destroyed so temporary
+                // arrays passed to borrowed_shards_host() cannot be freed before copy_host_to_device_tensor() runs.
+                PyObject* owner = shard_objs[idx].ptr();
+                Py_INCREF(owner);
+                std::shared_ptr<void> holder(owner, [](void* p) {
+                    if (Py_IsInitialized()) {
+                        nb::gil_scoped_acquire gil;
+                        Py_DECREF(static_cast<PyObject*>(p));
+                    }
+                });
+                auto* data = reinterpret_cast<bfloat16*>(const_cast<uint16_t*>(a.data()));
+                host.push_back(ttnn::Tensor::from_borrowed_data<bfloat16>(
+                    ttsl::Span<bfloat16>(data, a.size()), shape, tt::tt_metal::MemoryPin(std::move(holder))));
+            }
+            return host.size() == 1U ? host.front() : ttnn::distributed::from_host_shards(host, device.shape());
+        };
+
+        py_distributed.def(
+            "borrowed_shards_to_device",
+            [](const std::vector<nb::object>& shards, std::optional<tt::tt_metal::MemoryConfig> memory_config) {
+                auto& device = ttml::autograd::ctx().get_device();
+                const ttnn::Tensor combined = borrowed_mesh_host_tensor(shards, "borrowed_shards_to_device");
+                const auto mc = memory_config.value_or(tt::tt_metal::MemoryConfig{});
+                nb::gil_scoped_release release;
+                return ttnn::to_device(combined, &device, mc);
+            },
+            nb::arg("shards"),
+            nb::arg("memory_config") = nb::none(),
+            "Upload one C-contiguous uint16 (bf16 bit-pattern) numpy array per mesh device in row-major coordinate "
+            "order without a host copy. Do not mutate the arrays until the upload completes on device.");
+
+        py_distributed.def(
+            "borrowed_shards_host",
+            [](const std::vector<nb::object>& shards) {
+                return borrowed_mesh_host_tensor(shards, "borrowed_shards_host");
+            },
+            nb::arg("shards"),
+            "Build the borrowed bf16 mesh host tensor without uploading it, for ttnn.copy_host_to_device_tensor into "
+            "a preallocated device buffer (e.g. overlapped on CQ1). Backing arrays are pinned for the host tensor's "
+            "lifetime; do not mutate them until the copy completes on device.");
 
         py_distributed.def(
             "placements_per_axis",
