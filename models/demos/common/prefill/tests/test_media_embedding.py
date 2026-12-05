@@ -55,6 +55,7 @@ def test_positions_match_the_chunk_layout(sp, chunk_local):
 @pytest.mark.parametrize(
     "chunks,refs",
     [
+        pytest.param([PrefillChunk(0, 0, C)], [], id="no_images"),
         pytest.param([PrefillChunk(0, 0, C)], [ref(0, 10, 40, 1)], id="inside_one_chunk"),
         pytest.param([PrefillChunk(0, 0, C)], [ref(0, 3, 20, 1), ref(0, 40, 30, 2), ref(0, 100, 12, 3)], id="several"),
         pytest.param([PrefillChunk(0, 0, C)], [ref(0, 100, 300, 1)], id="image_head"),
