@@ -89,7 +89,7 @@ Long-bucket defect localised: the same 32K context built by teacher-forced decod
 - swe-short: pending. gpqa198 / swe100: after hour 24.
 
 ## Hours and cost (bringup/run_cost.py)
-At 03:30Z 12-05: $769 API-equivalent over 15.7 h (opus $755, sonnet $14). Per item: from the status line (format
+At 08:35Z 12-05: $995 API-equivalent over 20.8 h (opus $980, sonnet $15; 11622 model calls). Largest per agent: integration/AR $168, head+PLE $129, generator $122, builder $105, GDN decode $83, QSA decode $77, QSA prefill $69, prefill pipeline $63, coordinator $59 (full table: python3 bringup/run_cost.py). Per item: from the status line (format
 fixed 03:35Z so run_cost.py can attribute items).
 
 ## Choices (running list)
