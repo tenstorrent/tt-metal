@@ -94,7 +94,7 @@ class ErgoAttention:
             exp_approx_mode=False,
         )
         self.sdpa_compute = ttnn.init_device_compute_kernel_config(
-            mesh_device.arch(), math_fidelity=ttnn.MathFidelity.HiFi2, math_approx_mode=False, fp32_dest_acc_en=False
+            mesh_device.arch(), math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=False
         )
         # HiFi3 + fp32 dest: wqkv feeds the KV cache.
         self.qkv_compute = ttnn.init_device_compute_kernel_config(
