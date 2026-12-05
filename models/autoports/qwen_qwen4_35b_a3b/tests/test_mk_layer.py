@@ -275,6 +275,7 @@ def run(args):
                     if args.idle and st is not None:
                         s0 = [st.gdn.read_state(st.rec_t, st.s_t, B, dev=c)[1] for c in range(4)]
                     tag = f"L{L} {gname} B={B}"
+                    rows_ok = True  # identical rows bitwise equal at every step (batch invariance)
                     for t in range(args.steps):
                         rep = lambda v: v[t : t + 1].expand(B, *v.shape[1:])  # noqa: E731
                         xin = rep(gold["stream_in"]).clone()
@@ -328,7 +329,7 @@ def run(args):
                             print(f"{tag} t={t}: ROWS DIFFER (identical inputs): stream_out max|row - row 0| {rv:.3g} "
                                   f"per row {[(out[r] - out[0]).abs().max().item() for r in range(act)]}; top-8 sets "
                                   f"differ {iv}", flush=True)  # fmt: skip
-                            ok = False
+                            ok = rows_ok = False
                         if os.environ.get("QMK_LAYER_DBG"):  # the two all-reduce results vs the goldens' y
                             ys = (("attn y", h.ar_a, h.ybuf_a, "qsa.y" if qsa else "gdn.y"),
                                   ("moe y", h.moe.ar, h.ybuf_m, "moe.y"))  # fmt: skip
@@ -376,7 +377,11 @@ def run(args):
                             acc("state", metrics(S_d[0], gold["gdn.rec_after"][args.steps - 1, 8 * c : 8 * c + 8]))
                     for k, v in worst.items():
                         print(f"{tag} WORST {k}: max|err| {v[0]:.4g} pcc {v[1]:.7f} |gain-1| {v[2]:.2e}", flush=True)
-                    good = worst["stream_out"][1] > 0.9999 and ("state" not in worst or worst["state"][1] > 0.999)
+                    good = (
+                        rows_ok
+                        and worst["stream_out"][1] > 0.9999
+                        and ("state" not in worst or worst["state"][1] > 0.999)
+                    )
                     if s0 is not None:  # idle slots' GDN state must be unchanged (bitwise)
                         kept = all(torch.equal(st.gdn.read_state(st.rec_t, st.s_t, B, dev=c)[1][1:], s0[c][1:])
                                    for c in range(4))  # fmt: skip
