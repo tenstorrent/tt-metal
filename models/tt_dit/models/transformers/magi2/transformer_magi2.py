@@ -3749,9 +3749,10 @@ class Magi2PreviewTransformer(Module):
                     expk_act=int(get("EXPK_ACT", "2")) or None,  # (253108: LP 0.357-0.360 -> 0.3534-0.3537 s)
                     sdpa_approx=get("SDPA_APPROX", "0") == "1",  # a64: approximate exp in the ring SDPA
                     bf4_linears=[s for s in get("BF4", "").split("/") if s],  # a64: bfloat4_b weights
-                    # a71: preview ring SDPA K / V in bfloat8_b; LP default since s24 (-85 ms at 160 W, 257455; LP
-                    # pipelines fox 33.80 / apple 33.26 vs 33.52 / 33.46 without, frames clean, 257429)
-                    sdpa_kv8=get("SDPA_KV8", "1") == "1",
+                    # a71: preview ring SDPA K / V in bfloat8_b (-72..-85 ms at 160 W, 257455 / 257542; test-size LP
+                    # pipelines pass, 257429) but the FULL-size LP pipeline fails with it (fox CLIP 18.10, gray frames,
+                    # 257589 / 257623): default off
+                    sdpa_kv8=get("SDPA_KV8", "0") == "1",
                     # a72: bf8 MoE transfers (LP8 above)
                     xag8=get("XAG8", "0") == "1", rs8=get("RS8", "0") == "1", tprs8=get("TPRS8", "0") == "1",
                     s8=int(get("S8", "0") or 0),
