@@ -1012,3 +1012,23 @@ earlier in the same program); NCRISC waits, then releases the TRISC through a 1-
     one more pass over all keys (~4096 x ~8 cycles = ~25 µs). It only bounds the clustered-key case
     (--time-kc-common c: 32K B=32 808 µs at c=2, 1410 at c=8, where round 2 sees most keys): there it would cap
     round 2/3 at 512 keys per core. Kept as the fix if real batches show clustered indexer scores; not built.
+  - Built and measured: reducer push (QSA_RED_MODE=3: the 8 reducers push partial histograms to the owner, which
+    waits on 8 instead of nc arrivals). Correct, but no gain: 8x8 B=1 4K / 32K 60.5 / 87.1 off vs 65.3 / 82.6 on
+    (second run 63.0 / 85.9 vs 69.9 / 89.5); 8x3 +3.5 / +6 µs. Round 1 got ~4 µs shorter, round 2 did not. Off.
+  - Closed: the top-k round chain at B=1 is at its bound for this design (32K: h1 37.6, h2 45.6, selection 54.3
+    µs from kernel start on 8x8; each round is one sync hop plus one pass over the round's keys).
+- B=32 32K phase map (8x8, µs from kernel start): barrier 1 at 28; score reads issued by 244 (215 µs vs 132 DRAM
+  floor, ~314 GB/s); top-k done 375 (132); barrier 2 390; gathers done 583 (194 vs 132, ~348 GB/s); combine 606.
+  - Dual-NoC reads (next): both KC score reads and KV gathers go out on BRISC NoC0 only. Best DRAM rate is
+    ~475 GB/s with a NoC1:NoC0 split (hardware.md). In dedicated NoC mode, BRISC and NCRISC use the same read cmd
+    buf on different NoCs, so the NoC1 half is issued by the NCRISC itself. Bound -60 µs per layer at B=32 (about
+    -0.6 ms per step), est. 3 h. Off by default until validated at B=8/16/32.
+  - Not done: wave-ordered score and per-user attention start. Users' score/top-k/attention run as waves, so one
+    user's gathers overlap the next user's score reads, instead of the three global phases with two barriers. Bound
+    ~-100 µs at B=32 32K beyond dual-NoC (the top-k's 132 µs and barrier 2 hidden under reads). Est. 6-10 h
+    (restructure of the barrier/owner protocol and the KC/KVRM ring sharing). Not started.
+- Where a B=1 QSA layer's time goes (test_mk_layer L3, median stage ends, layer program 162.7 µs at P200 /
+  183.4 at P3000): before QSA 41.9 µs (gr_norm_attn, attn_down, gr_mid, attn_up, gr_x, qkv_proj: serial hops of
+  3-13 µs); QSA 50.3 / 70.8 µs; after QSA 70.5 µs (out_proj, ar_attn, gr_norm_mlp, mlp_down, gr_mid_mlp, mlp_up,
+  gr_x_mlp, router, sel, topk, moe_xp 22 µs, moe_ar 7.5). About 110 µs of the layer is outside QSA and is mostly
+  chained small hops, not DRAM. That is the larger B=1 lever; it belongs to the GR/MoE stages.
