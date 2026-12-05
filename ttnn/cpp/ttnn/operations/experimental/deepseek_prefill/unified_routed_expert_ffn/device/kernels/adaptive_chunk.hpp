@@ -150,6 +150,12 @@ inline uint32_t clamp_count_tiles(
     return (count_tiles < cap) ? count_tiles : cap;
 }
 
+// Rows left in the buffer from `start`: dispatch drops the overflow.
+inline uint32_t clip_to_buffer(uint32_t count, uint32_t start, uint32_t buffer_rows) {
+    const uint32_t room = start < buffer_rows ? buffer_rows - start : 0;
+    return count < room ? count : room;
+}
+
 // Active-token band, applied to the RAW token count before it becomes tiles.
 //
 // A hybrid dispatch runs this op and moe_fused_swiglu over the SAME counts vector and

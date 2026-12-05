@@ -8,7 +8,7 @@
 //      is spilled to cb_accumulate between blocks and scaled by 1/W after the last
 //      (layernorm_large_tensor.cpp's variance loop, RMSNorm branch);
 //   2. x * rsqrt(mean + eps) * gamma, block by block (layernorm.cpp's RMSNorm path with gamma).
-// UNPACK derives this core's tile-row count for each expert from the counts the reader published
+// UNPACK derives this core's tile-row count for each expert from the counts and offsets the reader published
 // and hands it to MATH and PACK through the mailbox, as fused_swiglu.cpp does.
 
 #include <cstdint>
@@ -43,6 +43,7 @@ void kernel_main() {
     constexpr uint32_t cb_fusion = get_named_compile_time_arg_val("cb_fusion");
     constexpr uint32_t cb_out = get_named_compile_time_arg_val("cb_out");
     constexpr uint32_t cb_counts = get_named_compile_time_arg_val("cb_counts");
+    constexpr uint32_t cb_offsets = get_named_compile_time_arg_val("cb_offsets");
     constexpr uint32_t cb_idx = get_named_compile_time_arg_val("cb_idx");
     constexpr uint32_t Wt = get_named_compile_time_arg_val("Wt");
     constexpr uint32_t block_size = get_named_compile_time_arg_val("block_size");
@@ -64,6 +65,7 @@ void kernel_main() {
     DataflowBuffer fusion(cb_fusion);
     DataflowBuffer out(cb_out);
     DataflowBuffer counts(cb_counts);
+    DataflowBuffer offsets(cb_offsets);
     DataflowBuffer idx(cb_idx);
 
     // Read by offset, popped whole per row.
@@ -77,6 +79,7 @@ void kernel_main() {
 
     compute_kernel_hw_startup(cb_x, cb_scaler, cb_x2);
     counts.wait_front(onetile);
+    offsets.wait_front(onetile);
     idx.wait_front(onetile);
     scaler.wait_front(onetile);
     eps.wait_front(onetile);
@@ -86,9 +89,11 @@ void kernel_main() {
         UNPACK(({
             const volatile tt_l1_ptr uint32_t* counts_ptr = reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(
                 get_local_cb_interface(cb_counts).fifo_rd_ptr << 4);
+            const volatile tt_l1_ptr uint32_t* offsets_ptr = reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(
+                get_local_cb_interface(cb_offsets).fifo_rd_ptr << 4);
             const volatile tt_l1_ptr uint32_t* idx_ptr =
                 reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(get_local_cb_interface(cb_idx).fifo_rd_ptr << 4);
-            num_rows = Split::core_rows(counts_ptr, idx_ptr, e).count;
+            num_rows = Split::core_rows(counts_ptr, offsets_ptr, idx_ptr, e).count;
             ckernel::mailbox_write(ckernel::ThreadId::MathThreadId, num_rows);
             ckernel::mailbox_write(ckernel::ThreadId::PackThreadId, num_rows);
         }));

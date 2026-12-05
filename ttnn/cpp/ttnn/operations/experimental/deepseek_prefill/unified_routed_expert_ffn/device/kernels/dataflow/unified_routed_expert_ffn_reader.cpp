@@ -182,6 +182,8 @@ void kernel_main() {
     constexpr bool writer_mcasts_in1 = get_compile_time_arg_val(31) != 0;
     constexpr uint32_t min_active_tokens = get_compile_time_arg_val(32);
     constexpr uint32_t max_active_tokens = get_compile_time_arg_val(33);
+    // Rows the expert regions may span.
+    constexpr uint32_t buffer_rows = get_named_compile_time_arg_val("buffer_rows");
     // Tile columns per DRAM ND shard of the weight tensors, 0 when they are DRAM-interleaved.
     // A core's per_core_N-wide slice of one K-row is exactly one shard, so it reads as a single
     // NoC transaction instead of per_core_N of them; see weight_runs.hpp. gate and up share one
@@ -475,8 +477,10 @@ void kernel_main() {
         const uint32_t global_expert_id = idx_ptr[local_expert_id];
         // Hybrid dispatch: experts outside this op's band belong to the other routed-expert
         // op and are dropped here exactly like a zero count.
-        const uint32_t count_value =
-            adaptive_chunk::count_in_band(counts_ptr[global_expert_id], min_active_tokens, max_active_tokens);
+        const uint32_t count_value = adaptive_chunk::clip_to_buffer(
+            adaptive_chunk::count_in_band(counts_ptr[global_expert_id], min_active_tokens, max_active_tokens),
+            start_ptr[global_expert_id],
+            buffer_rows);
         // counts[] is device-produced and unvalidated: bound it by the capacity
         // this program was built for (num_chunks_max * chunk_M_max tile-rows)
         // BEFORE deriving anything from it. The clamp is arithmetic so it also

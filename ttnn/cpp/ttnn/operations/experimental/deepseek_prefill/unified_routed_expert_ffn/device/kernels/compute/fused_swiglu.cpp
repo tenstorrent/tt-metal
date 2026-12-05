@@ -1121,6 +1121,8 @@ void kernel_main() {
     constexpr uint32_t d_K_down_tiles = get_compile_time_arg_val(35);
     constexpr uint32_t min_active_tokens = get_compile_time_arg_val(36);
     constexpr uint32_t max_active_tokens = get_compile_time_arg_val(37);
+    // Rows the expert regions may span.
+    constexpr uint32_t buffer_rows = get_named_compile_time_arg_val("buffer_rows");
 
     // CBs
     constexpr uint32_t cb_in0_x = get_named_compile_time_arg_val("cb_in0_x");
@@ -1137,6 +1139,7 @@ void kernel_main() {
     constexpr uint32_t cb_out = get_named_compile_time_arg_val("cb_out");
     constexpr uint32_t cb_counts_scratch = get_named_compile_time_arg_val("cb_counts_scratch");
     constexpr uint32_t cb_idx_scratch = get_named_compile_time_arg_val("cb_idx_scratch");
+    constexpr uint32_t cb_start_scratch = get_named_compile_time_arg_val("cb_start_scratch");
     // This expert's region size in tile-rows; caps the device-provided count.
     constexpr uint32_t m_tiles_full = get_named_compile_time_arg_val("m_tiles_full");
     // Row-major bf16 x staging (x_is_row_major only); tilize input CB. Unused
@@ -1213,8 +1216,12 @@ void kernel_main() {
             const uint32_t global_expert_id = idx_ptr[local_expert_id];
             // Hybrid dispatch: experts outside this op's band belong to the other
             // routed-expert op and are dropped here exactly like a zero count.
-            count_value =
-                adaptive_chunk::count_in_band(counts_ptr[global_expert_id], min_active_tokens, max_active_tokens);
+            const volatile tt_l1_ptr uint32_t* start_ptr = reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(
+                get_local_cb_interface(cb_start_scratch).fifo_rd_ptr << 4);
+            count_value = adaptive_chunk::clip_to_buffer(
+                adaptive_chunk::count_in_band(counts_ptr[global_expert_id], min_active_tokens, max_active_tokens),
+                start_ptr[global_expert_id],
+                buffer_rows);
             ckernel::mailbox_write(ckernel::ThreadId::MathThreadId, count_value);
             ckernel::mailbox_write(ckernel::ThreadId::PackThreadId, count_value);
         }));

@@ -643,6 +643,8 @@ tt::tt_metal::ProgramDescriptor UnifiedRoutedExpertFfnProgramFactory::create_des
     // dst_M_tiles bounds destination writes: the shared output buffer's
     // tile-row count.
     const uint32_t dst_M_tiles = tensor_return_value.padded_shape()[-2] / TILE;
+    // Regions index x unless x is token-ordered.
+    const uint32_t buffer_rows = op.x_indexed ? dst_M_tiles * TILE : t.x.padded_shape()[-2];
 
     // -------------------------- semaphores --------------------------------
     // Weight-multicast semaphores for in1 (gate/up/down). Pattern: per
@@ -1059,7 +1061,7 @@ tt::tt_metal::ProgramDescriptor UnifiedRoutedExpertFfnProgramFactory::create_des
     reader_kernel_desc.core_ranges = core_range_set;
     reader_kernel_desc.compile_time_args = std::move(reader_ct_args);
     reader_kernel_desc.defines = std::move(reader_defines);
-    reader_kernel_desc.named_compile_time_args = {{"cb_x_tilized", CB_X_TILIZED}};
+    reader_kernel_desc.named_compile_time_args = {{"cb_x_tilized", CB_X_TILIZED}, {"buffer_rows", buffer_rows}};
     reader_kernel_desc.config = tt::tt_metal::ReaderConfigDescriptor{};
 
     // Writer compile-time args (must match writer's get_compile_time_arg_val order).
@@ -1137,6 +1139,7 @@ tt::tt_metal::ProgramDescriptor UnifiedRoutedExpertFfnProgramFactory::create_des
     writer_kernel_desc.source_type = tt::tt_metal::KernelDescriptor::SourceType::FILE_PATH;
     writer_kernel_desc.core_ranges = core_range_set;
     writer_kernel_desc.compile_time_args = std::move(writer_ct_args);
+    writer_kernel_desc.named_compile_time_args = {{"buffer_rows", buffer_rows}};
     if (!gated) {
         writer_kernel_desc.defines.emplace_back("UNGATED", "1");
     }
@@ -1215,6 +1218,8 @@ tt::tt_metal::ProgramDescriptor UnifiedRoutedExpertFfnProgramFactory::create_des
         // bounds its chunk loop by effective_chunks = ceil(count/chunk_M_tiles).
         {"cb_counts_scratch", CB_COUNTS_SCRATCH},
         {"cb_idx_scratch", CB_IDX_SCRATCH},
+        {"cb_start_scratch", CB_START_SCRATCH_READER},
+        {"buffer_rows", buffer_rows},
         // Region size in tile-rows: caps the device-provided per-expert count
         // (adaptive_chunk::clamp_count_tiles). Reader and writer take it as a
         // positional CT arg; compute has no free positional slot, so it is named.
