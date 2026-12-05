@@ -266,7 +266,8 @@ def greedy_candidates_transposed(logits, *, memory_config=ttnn.L1_MEMORY_CONFIG,
     """The decode tail's candidates WITHOUT scalar scans of the whole vocabulary: stock transpose (``[1,1,rows,V]`` ->
     ``[1,1,V,32]``), a free reshape to ``[G, V/G, 32]`` and a stock reduce-H max (multi-core over the G groups), then ONE
     data-movement program (``find.cpp``, one core per user) that picks the first winning group and the first matching id
-    inside it.  Returns ``packed`` fp32 ROW_MAJOR ``[1,1,rows,16]`` (``greedy_candidates``' ``PACKED_LANES_ROWS`` format)."""
+    inside it.  Returns ``packed`` fp32 ROW_MAJOR ``[1,1,rows,16]`` (``greedy_candidates``' ``PACKED_LANES_ROWS`` format).
+    """
 
     rows = _rows_of(logits)
     if not 1 <= rows <= TILE:
@@ -281,7 +282,9 @@ def greedy_candidates_transposed(logits, *, memory_config=ttnn.L1_MEMORY_CONFIG,
     transposed = ttnn.transpose(logits, -2, -1, memory_config=memory_config)
     grouped = ttnn.reshape(transposed, (g, 1, width // g, TILE))
     m1 = ttnn.max(grouped, dim=-2, keepdim=True, memory_config=memory_config)  # [G,1,1,32] TILE
-    packed = fp.allocate((1, 1, rows, PACKED_LANES_ROWS), ttnn.float32, ttnn.ROW_MAJOR_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG)
+    packed = fp.allocate(
+        (1, 1, rows, PACKED_LANES_ROWS), ttnn.float32, ttnn.ROW_MAJOR_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG
+    )
     work = fp.split_work(rows, mesh, cores=rows)  # one user per core
     grid = fp.core_rectangle(work, mesh)
     pages = -(-(g * 64 + 2 * 64 * group_tiles + 64) // 2048)
@@ -290,10 +293,7 @@ def greedy_candidates_transposed(logits, *, memory_config=ttnn.L1_MEMORY_CONFIG,
         KERNELS["find"],
         grid,
         [a for t in tensors for a in fp.accessor_args(t)],
-        [
-            (w.core, [logits.buffer_address(), m1.buffer_address(), packed.buffer_address(), w.start])
-            for w in work
-        ],
+        [(w.core, [logits.buffer_address(), m1.buffer_address(), packed.buffer_address(), w.start]) for w in work],
         named={"cb_stage": CB_STAGE, "groups": g, "group_tiles": group_tiles},
     )
     fp.run_program(

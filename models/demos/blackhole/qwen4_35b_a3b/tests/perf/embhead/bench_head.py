@@ -4,10 +4,10 @@
 Real checkpoint weights (final mixer, lm_head vocab shard ``--shard``). Per piece: trace-replay us (median/min over windows) and
 PCC / agreement vs the fp32 CPU oracle on the same bf16 inputs. mode=perf: pieces; mode=agree: 256 vectors x all 4 vocab shards,
 the per-chip candidates merged with the resolve semantics (also through the resolve kernel on the device)."""
+
 import argparse
 import json
 import os
-import time
 
 import torch
 
@@ -16,8 +16,8 @@ from models.demos.blackhole.qwen4_35b_a3b.checkpoint import Qwen4Checkpoint
 from models.demos.blackhole.qwen4_35b_a3b.tests.perf.hcdense.bench_util import (
     load_hc_weights,
     make_residual,
-    oracle_read_write,
     open_dev,
+    oracle_read_write,
     pcc,
     trace_time,
 )
@@ -54,7 +54,9 @@ dram = ttnn.DRAM_MEMORY_CONFIG
 
 
 def up_res(R4, mc=dram):
-    return ttnn.from_torch(R4.reshape(1, 4, 32, 2048), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev, memory_config=mc)
+    return ttnn.from_torch(
+        R4.reshape(1, 4, 32, 2048), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev, memory_config=mc
+    )
 
 
 def oracle_hidden(R4):
@@ -71,9 +73,16 @@ def unpack(packed_t):
     return p[:, 0], p[:, 1].long()  # value, local id
 
 
+def head_tail(head, R):
+    """mixer -> LM head -> transposed-reduce greedy tail: the whole per-chip tail of a step (packed candidate rows out)."""
+    lg = head.logits(R)
+    pk = gt.greedy_candidates_transposed(lg)
+    ttnn.deallocate(lg)
+    return pk
+
 
 if a.mode == "agree":
-    from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused.greedy_tail import ResolveConstants
+    pass
 
     cfg = eh.CFG
     consts = gt.ResolveConstants(dev, cfg)
@@ -98,7 +107,12 @@ if a.mode == "agree":
     for dn in a.lm.split(","):
         heads = [
             eh.FinalHead(
-                dev, mix_w if s_ == 0 else None, W[s_], mixer_opts=MIX[a.mixer.split(",")[0]], lm_dtype=dn, lm_readers=a.readers
+                dev,
+                mix_w if s_ == 0 else None,
+                W[s_],
+                mixer_opts=MIX[a.mixer.split(",")[0]],
+                lm_dtype=dn,
+                lm_readers=a.readers,
             )
             for s_ in range(4)
         ]
@@ -113,7 +127,13 @@ if a.mode == "agree":
                     hid_t = heads[0].hidden(Rs)
                     ref_h = oracle_hidden(R4)
                 else:
-                    hid_t = ttnn.from_torch(hid_in.reshape(1, 1, 32, 2048), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev, memory_config=dram)
+                    hid_t = ttnn.from_torch(
+                        hid_in.reshape(1, 1, 32, 2048),
+                        dtype=ttnn.bfloat16,
+                        layout=ttnn.TILE_LAYOUT,
+                        device=dev,
+                        memory_config=dram,
+                    )
                     ref_h = hid_in.float()
                 L32 = ref_h @ Wf  # [32, 248320] fp32 oracle
                 Lb = L32.bfloat16().float()
@@ -133,7 +153,13 @@ if a.mode == "agree":
                 ids = torch.stack([p_[:, 1] for p_ in packed], dim=1).gather(1, owner[:, None])[:, 0].long()
                 tok = ids + owner * eh.VOCAB_PER_CHIP
                 # the same through the device resolve program on the gathered [1,1,32,64] rows
-                gathered = ttnn.from_torch(torch.cat(packed, dim=1).reshape(1, 1, 32, 64), dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT, device=dev, memory_config=dram)
+                gathered = ttnn.from_torch(
+                    torch.cat(packed, dim=1).reshape(1, 1, 32, 64),
+                    dtype=ttnn.float32,
+                    layout=ttnn.ROW_MAJOR_LAYOUT,
+                    device=dev,
+                    memory_config=dram,
+                )
                 row = gt.resolve(gathered, consts.tie_break, consts.vocab_starts)
                 tok_dev = ttnn.to_torch(row).float().reshape(-1)[:32].long()
                 res_ok &= bool(torch.equal(tok_dev, tok))
@@ -147,7 +173,9 @@ if a.mode == "agree":
                 tot["agree_fp32"] += int((~mism).sum())
                 tot["agree_bf16"] += int((tok == Lb.argmax(1)).sum())
                 tot["mism"] += int(mism.sum())
-                tot["gap_small"] += int((mism & (gap < top2[:, 0].abs() * 2**-7)).sum())  # flip inside one bf16 ulp of the top logit
+                tot["gap_small"] += int(
+                    (mism & (gap < top2[:, 0].abs() * 2**-7)).sum()
+                )  # flip inside one bf16 ulp of the top logit
                 # tie-aware: the device token's oracle logit is within one bf16 ulp of the oracle maximum
                 short = top2[:, 0] - L32.gather(1, tok[:, None])[:, 0]
                 tot["tie_aware"] += int((short <= top2[:, 0].abs() * 2**-7).sum())
@@ -161,12 +189,20 @@ if a.mode == "agree":
                 ttnn.deallocate(hid_t)
             n = tot["n"]
             rec(
-                ev="agree", lm=dn, mixer=a.mixer.split(",")[0], inputs=kind, vectors=n,
-                argmax_agree_vs_fp32=round(tot["agree_fp32"] / n, 4), argmax_agree_vs_bf16_oracle=round(tot["agree_bf16"] / n, 4),
+                ev="agree",
+                lm=dn,
+                mixer=a.mixer.split(",")[0],
+                inputs=kind,
+                vectors=n,
+                argmax_agree_vs_fp32=round(tot["agree_fp32"] / n, 4),
+                argmax_agree_vs_bf16_oracle=round(tot["agree_bf16"] / n, 4),
                 argmax_agree_tie_aware_1ulp=round(tot["tie_aware"] / n, 4),
-                users_with_margin_ge_2ulp=tot["big_gap_n"], agree_on_those=round(tot["big_gap_ok"] / max(1, tot["big_gap_n"]), 4),
-                mismatches=tot["mism"], mismatches_within_1_bf16_ulp_of_top=tot["gap_small"],
-                pcc_logits_min=round(min(pccs), 6), recall_at_k={k: round(v / n, 4) for k, v in recall.items()},
+                users_with_margin_ge_2ulp=tot["big_gap_n"],
+                agree_on_those=round(tot["big_gap_ok"] / max(1, tot["big_gap_n"]), 4),
+                mismatches=tot["mism"],
+                mismatches_within_1_bf16_ulp_of_top=tot["gap_small"],
+                pcc_logits_min=round(min(pccs), 6),
+                recall_at_k={k: round(v / n, 4) for k, v in recall.items()},
                 tail_and_resolve_consistent=res_ok,
             )
         for h in heads:
@@ -198,8 +234,12 @@ if a.mode == "perf":
                     got = to_cpu_logits(lg)
                     exp = rh.bfloat16().float() @ w_t.float()
                     rec(
-                        ev="pcc", **tag, step=step, pcc_hidden=round(pcc(hh, rh), 6),
-                        pcc_logits=round(pcc(got, exp), 6), pcc_logits_vs_fp32=round(pcc(got, rh @ w_t.float()), 6),
+                        ev="pcc",
+                        **tag,
+                        step=step,
+                        pcc_hidden=round(pcc(hh, rh), 6),
+                        pcc_logits=round(pcc(got, exp), 6),
+                        pcc_logits_vs_fp32=round(pcc(got, rh @ w_t.float()), 6),
                         argmax_agree_vs_bf16hidden=float((got.argmax(1) == exp.argmax(1)).float().mean()),
                         argmax_agree_vs_fp32=float((got.argmax(1) == (rh @ w_t.float()).argmax(1)).float().mean()),
                     )
@@ -212,6 +252,7 @@ if a.mode == "perf":
                     "mixer": lambda: head.hidden(R),
                     "head_linear": lambda: head.head(hid),
                     "mixer+head": lambda: head.logits(R),
+                    "mixer+head+tail": lambda: head_tail(head, R),
                 }
                 for name, fn in pieces.items():
                     t = trace_time(dev, fn, reps=3 if name != "mixer" else 10, secs=a.secs)
@@ -248,7 +289,13 @@ if a.mode == "perf":
                     vals, idx, packed = fn()
                     v, i = unpack(packed)
                     mx, am = gotl.max(1)
-                    rec(ev="tail_check", **tag, tail=name, value_equal=bool(torch.equal(v, mx)), id_equal=bool(torch.equal(i, am)))
+                    rec(
+                        ev="tail_check",
+                        **tag,
+                        tail=name,
+                        value_equal=bool(torch.equal(v, mx)),
+                        id_equal=bool(torch.equal(i, am)),
+                    )
             except Exception as e:
                 rec(ev="error", **tag, error=" | ".join(l.strip() for l in str(e).splitlines() if l.strip())[:600])
             head.deallocate()

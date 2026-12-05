@@ -3,6 +3,7 @@
 """B2-EMBHEAD part A bench (ONE chip, via chips.sh): token embedding on the replicated real table.
 Exactness (bit-exact vs the checkpoint rows, varying ids, >= 5 calls incl. trace replays with overwritten ids) + trace-replay us
 per variant: ids4 single lookup, ids+repeat, from the resolve token row (typecast/to_layout/reshape/repeat|concat)."""
+
 import argparse
 import json
 import os

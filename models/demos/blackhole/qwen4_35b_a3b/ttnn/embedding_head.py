@@ -13,20 +13,14 @@
     fp32 TILE token row ``[1,1,1,32]`` = global ids; ``tokens_from_row`` / ``TokenEmbedding.from_token_row`` feed the next step.
 Shapes come from ``Qwen4Config``/``PerChip`` (vocab/4 = 62080 columns, hidden 2048, 4 streams).
 """
+
 from __future__ import annotations
 
 import torch
 
 import ttnn
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.hc_stock import DTYPES, HCOpts, HCStock, dm, prepare_from
-from models.demos.blackhole.qwen4_35b_a3b.ttnn.hcdense_consts import (
-    BRANCHES,
-    CFG,
-    HIDDEN,
-    PC,
-    RESIDUAL_SHAPE,
-    ROWS,
-)
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.hcdense_consts import BRANCHES, CFG, HIDDEN, PC, RESIDUAL_SHAPE, ROWS
 
 TP = 4
 VOCAB = CFG.vocab_size
@@ -63,7 +57,9 @@ class TokenEmbedding:
 
     def __init__(self, dev, table: torch.Tensor):
         if tuple(table.shape) != (VOCAB, HIDDEN) or table.dtype != torch.bfloat16:
-            raise ValueError(f"embedding table must be bf16 ({VOCAB}, {HIDDEN}), got {table.dtype} {tuple(table.shape)}")
+            raise ValueError(
+                f"embedding table must be bf16 ({VOCAB}, {HIDDEN}), got {table.dtype} {tuple(table.shape)}"
+            )
         self.dev = dev
         self.table = ttnn.from_torch(
             table, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG
@@ -90,7 +86,9 @@ class TokenEmbedding:
     # ---- lookups -----------------------------------------------------------------------------------------------------
     def residual(self, ids4, memory_config=ttnn.DRAM_MEMORY_CONFIG):
         """ids4 uint32 RM [4,32] -> R [1,4,32,2048] bf16 TILE (1 program)."""
-        out = ttnn.embedding(ids4, self.table, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16, memory_config=memory_config)
+        out = ttnn.embedding(
+            ids4, self.table, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16, memory_config=memory_config
+        )
         return ttnn.reshape(out, RESIDUAL_SHAPE)
 
     def residual_repeat(self, ids, memory_config=ttnn.DRAM_MEMORY_CONFIG):
@@ -136,7 +134,8 @@ def tokens_from_row(token_row, *, streams: int = 1, variant: str = "repeat"):
 # --------------------------------------------------------------------------------------------------------------------
 def embedding_table(ck) -> torch.Tensor:
     """The full ``[vocab, hidden]`` bf16 table in ANONYMOUS memory. ``ck.tensor`` is a zero-copy view of the mmap'd safetensors
-    file; ``ttnn.from_torch`` on that view spends minutes in the kernel (pinning file-backed pages) where a clone takes 0.07 s."""
+    file; ``ttnn.from_torch`` on that view spends minutes in the kernel (pinning file-backed pages) where a clone takes 0.07 s.
+    """
     return ck.tensor(EMBEDDING_NAME).clone()
 
 

@@ -18,6 +18,7 @@ are the tiles of ``[1,1,32,8192]``, so the 4-stream <-> flat views are free):
     delta = gv + c;  h' = h + delta;  state <- last 9 normalized rows (shift by one slot)
 The conv state is ``[9, 4, 32, 2048]`` bf16 TILE (slot s = x_{t-9+s}); a user joins with ``reset_lanes`` (zero that lane's 9 rows).
 """
+
 from __future__ import annotations
 
 import math
@@ -53,8 +54,20 @@ class PleDevice:
     ``weights``: ``tt/ple.py::PleWeights`` (checkpoint layout, bf16 or fp32 tensors).  ``wdtype``: matmul weight format (bf16 |
     bf8 | bf4).  ``act_dtype``: dtype of the elementwise chain (bf16)."""
 
-    def __init__(self, device, weights, *, wdtype: str = "bf16", readers: int = 3, mid=ttnn.DRAM_MEMORY_CONFIG):
-        self.dev, self.wdtype, self.mid = device, wdtype, mid
+    def __init__(
+        self,
+        device,
+        weights,
+        *,
+        wdtype: str = "bf16",
+        readers: int = 3,
+        mid=ttnn.DRAM_MEMORY_CONFIG,
+        ring: bool = False,
+        lean: bool = False,
+    ):
+        # lean (P1 algebra, PCC-level equal to the oracle): 1/sqrt(2048) folded into (1 + w_key) in fp32, sign(g) sqrt(max(|g|, eps)) =
+        # g * rsqrt(max(|g|, eps)) (differs only for |g| < 1e-6, where both gates are ~1e-3 -> sigmoid ~ 0.5), silu fused into the add
+        self.dev, self.wdtype, self.mid, self.ring, self.lean = device, wdtype, mid, ring, lean
         w = weights
         if (w.hidden_size, w.branches, w.conv_kernel, w.conv_dilation) != (HIDDEN, BRANCHES, CONV_TAPS, DILATION):
             raise ValueError("PLE weights do not match the config geometry")
@@ -90,18 +103,51 @@ class PleDevice:
             )
 
         self.g_key, self.g_query, self.g_conv = gamma(w.norm_key), gamma(w.norm_query), gamma(w.norm_conv)
+        if lean:
+            _free(self.g_key)
+            self.g_key = gamma((1.0 + w.norm_key.float()) * GATE_SCALE - 1.0)  # (1 + w) / sqrt(2048)
         taps = w.conv.float().reshape(KEY_WIDTH, CONV_TAPS)  # [channel, tap], channel = stream * 2048 + h
         self.taps = [
             ttnn.from_torch(
                 taps[:, j].reshape(1, BRANCHES, 1, HIDDEN).contiguous(),
-                dtype=ttnn.float32,
+                dtype=ttnn.bfloat16,  # the checkpoint's conv weights are bf16 already: exact (addcmul needs one dtype)
                 layout=ttnn.TILE_LAYOUT,
                 device=device,
                 memory_config=ttnn.DRAM_MEMORY_CONFIG,
             )
             for j in range(CONV_TAPS)
         ]
-        self.state = self.zero_state()
+        # shift mode (P0): one [9,4,32,2048] tensor shifted by one slot per step.  ring mode (P1): 9 persistent [1,4,32,2048]
+        # slots, x_tau lives in slot tau mod 9, so a step reads 3 slots, writes 1 and needs the STATIC phase t mod 9
+        # (the caller keeps 9 trace variants, one per phase, or runs eagerly).
+        self.slots = [self._zeros((1, BRANCHES, ROWS, HIDDEN)) for _ in range(STATE_SLOTS)] if ring else None
+        self.state = None if ring else self.zero_state()
+
+    def _zeros(self, shape):
+        return ttnn.from_torch(
+            torch.zeros(shape),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=self.dev,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+
+    def alloc_rows(self):
+        """Persistent device buffer for the host rows in the matmul's activation layout (TILE bf16, L1 width-sharded over 32
+        cores): ``copy_host_to_device_tensor(host_rows(staging), buf)`` replaces the tilize + interleaved_to_sharded programs.
+        """
+        return ttnn.from_torch(
+            torch.zeros(1, 1, ROWS, HIDDEN),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=self.dev,
+            memory_config=self.act_mc,
+        )
+
+    def host_rows(self, staging: torch.Tensor):
+        return ttnn.from_torch(
+            staging.reshape(1, 1, ROWS, HIDDEN), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, memory_config=self.act_mc
+        )
 
     def _ckc(self, fidelity):
         return ttnn.init_device_compute_kernel_config(
@@ -126,9 +172,11 @@ class PleDevice:
             device=self.dev,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
-        out = ttnn.multiply(self.state, mask, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-        ttnn.copy(out, self.state)
-        _free(out, mask)
+        for st in self.slots if self.ring else (self.state,):
+            out = ttnn.multiply(st, mask, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+            ttnn.copy(out, st)
+            _free(out)
+        _free(mask)
 
     # ---------------------------------------------------------------------------------------------------------------
     def _zrms(self, x4, gamma):
@@ -138,11 +186,14 @@ class PleDevice:
         _free(n)
         return out
 
-    def step(self, ple_rows, h, *, upto: int | None = None):
+    def step(self, ple_rows, h, *, upto: int | None = None, phase: int | None = None):
         """``ple_rows`` ``[1,1,32,2048]`` bf16 ROW_MAJOR or TILE (the host staging uploaded), ``h`` ``[1,4,32,2048]`` bf16 TILE.
         Returns ``(h_new, delta)`` and advances ``self.state`` (an address-stable in-place copy). ``upto`` stops after that stage
-        and returns ``(tensor, None)`` (prefix timing; the state is not advanced)."""
+        and returns ``(tensor, None)`` (prefix timing; the state is not advanced).  ``phase`` = t mod 9, required in ring mode.
+        """
         mid = self.mid
+        if self.ring and phase is None:
+            raise ValueError("ring mode needs the static phase (step counter mod 9)")
         n = 0
 
         def stop():  # returns True when the prefix ends here
@@ -150,12 +201,15 @@ class PleDevice:
             n += 1
             return upto == n
 
-        e = ple_rows if ple_rows.layout == ttnn.TILE_LAYOUT else ttnn.to_layout(ple_rows, ttnn.TILE_LAYOUT)
-        x = ttnn.to_memory_config(e, self.act_mc)
-        if e is not ple_rows:
-            _free(e)
+        if ple_rows.is_sharded():  # alloc_rows() buffer: already TILE in the matmul's activation layout
+            x = ple_rows
+        else:
+            e = ple_rows if ple_rows.layout == ttnn.TILE_LAYOUT else ttnn.to_layout(ple_rows, ttnn.TILE_LAYOUT)
+            x = ttnn.to_memory_config(e, self.act_mc)
+            if e is not ple_rows:
+                _free(e)
         if stop():
-            return x, None
+            return (None if x is ple_rows else x), None  # (never hand the caller the persistent rows buffer)
         kv_s = ttnn.linear(  # [1,1,32,10240]
             x,
             self.w_kv,
@@ -164,7 +218,8 @@ class PleDevice:
             dtype=ttnn.bfloat16,
             compute_kernel_config=self.ckc_w,
         )
-        _free(x)
+        if x is not ple_rows:
+            _free(x)
         if stop():
             return kv_s, None
         kv = ttnn.to_memory_config(kv_s, mid)
@@ -186,17 +241,29 @@ class PleDevice:
         _free(key_n, query_n)
         g = ttnn.sum(prod, dim=-1, keepdim=True, memory_config=mid, compute_kernel_config=self.ckc)  # [1,4,32,1]
         _free(prod)
-        g = ttnn.multiply(g, GATE_SCALE, memory_config=mid)
+        if not self.lean:
+            g = ttnn.multiply(g, GATE_SCALE, memory_config=mid)
         if stop():
             return g, value
-        # sign(g) * sqrt(max(|g|, 1e-6)) -> sigmoid
-        mag = ttnn.sqrt(ttnn.clamp(ttnn.abs(g, memory_config=mid), min=MIN_GATE, memory_config=mid), memory_config=mid)
-        signed = ttnn.multiply(mag, ttnn.sign(g, memory_config=mid), memory_config=mid)
+        if self.lean:  # g * rsqrt(max(|g|, eps)) -> sigmoid
+            inv = ttnn.rsqrt(
+                ttnn.clamp(ttnn.abs(g, memory_config=mid), min=MIN_GATE, memory_config=mid), memory_config=mid
+            )
+            signed = ttnn.multiply(g, inv, memory_config=mid)
+            _free(inv)
+        else:  # sign(g) * sqrt(max(|g|, 1e-6)) -> sigmoid
+            mag = ttnn.sqrt(
+                ttnn.clamp(ttnn.abs(g, memory_config=mid), min=MIN_GATE, memory_config=mid), memory_config=mid
+            )
+            signed = ttnn.multiply(mag, ttnn.sign(g, memory_config=mid), memory_config=mid)
+            _free(mag)
         coef = ttnn.sigmoid(signed, memory_config=mid)
-        _free(g, mag, signed)
+        _free(g, signed)
         if stop():
             return coef, value
-        gv = ttnn.multiply(value, coef, dtype=ttnn.bfloat16, memory_config=mid)  # [1,1,32,2048] x [1,4,32,1] -> [1,4,32,2048]
+        gv = ttnn.multiply(
+            value, coef, dtype=ttnn.bfloat16, memory_config=mid
+        )  # [1,1,32,2048] x [1,4,32,1] -> [1,4,32,2048]
         _free(value, coef)
         if stop():
             return gv, None
@@ -205,30 +272,52 @@ class PleDevice:
             return xn, gv
         # dilated causal depthwise conv over the state slots 0, 3, 6 and the current x, then silu
         acc = ttnn.multiply(xn, self.taps[CONV_TAPS - 1], memory_config=mid)
-        for j, slot in enumerate(TAP_SLOTS):
-            tap_in = ttnn.slice(self.state, (slot, 0, 0, 0), (slot + 1, BRANCHES, ROWS, HIDDEN), memory_config=mid)
-            term = ttnn.multiply(tap_in, self.taps[j], memory_config=mid)
-            nxt = ttnn.add(acc, term, memory_config=mid)
-            _free(tap_in, term, acc)
-            acc = nxt
+        if self.ring:  # x_{t-9}, x_{t-6}, x_{t-3} live in the slots p, p+3, p+6 (mod 9); one addcmul per tap, no slices
+            for j in range(CONV_TAPS - 1):
+                nxt = ttnn.addcmul(
+                    acc, self.slots[(phase + DILATION * j) % STATE_SLOTS], self.taps[j], memory_config=mid
+                )
+                _free(acc)
+                acc = nxt
+        else:
+            for j, slot in enumerate(TAP_SLOTS):
+                tap_in = ttnn.slice(self.state, (slot, 0, 0, 0), (slot + 1, BRANCHES, ROWS, HIDDEN), memory_config=mid)
+                term = ttnn.multiply(tap_in, self.taps[j], memory_config=mid)
+                nxt = ttnn.add(acc, term, memory_config=mid)
+                _free(tap_in, term, acc)
+                acc = nxt
         if stop():
             return acc, (xn, gv)
-        c = ttnn.silu(acc, memory_config=mid)
-        _free(acc)
-        delta = ttnn.add(gv, c, dtype=ttnn.bfloat16, memory_config=mid)
-        _free(c, gv)
+        if self.lean:  # silu fused into the add: delta = gv + silu(acc)
+            delta = ttnn.add(
+                gv,
+                acc,
+                input_tensor_b_activations=[ttnn.UnaryWithParam(ttnn.UnaryOpType.SILU)],
+                dtype=ttnn.bfloat16,
+                memory_config=mid,
+            )
+            _free(acc, gv)
+        else:
+            c = ttnn.silu(acc, memory_config=mid)
+            _free(acc)
+            delta = ttnn.add(gv, c, dtype=ttnn.bfloat16, memory_config=mid)
+            _free(c, gv)
         h_new = ttnn.add(h, delta, memory_config=mid)
         if stop():
             return h_new, (delta, xn)
+        if self.ring:  # x_t overwrites x_{t-9} in slot p (read above): one in-place copy
+            ttnn.copy(xn, self.slots[phase % STATE_SLOTS])
+            _free(xn)
+            return h_new, delta
         # state <- slots 1..8 + the current normalized row (shift by one slot), in place (address stable under trace replay)
         tail = ttnn.slice(self.state, (1, 0, 0, 0), (STATE_SLOTS, BRANCHES, ROWS, HIDDEN), memory_config=mid)
-        shifted = ttnn.concat([tail, ttnn.unsqueeze(xn, 0) if len(xn.shape) == 3 else xn], dim=0, memory_config=mid)
+        shifted = ttnn.concat([tail, xn], dim=0, memory_config=mid)
         ttnn.copy(shifted, self.state)
         _free(tail, shifted, xn)
         return h_new, delta
 
     def deallocate(self):
-        _free(self.w_kv, self.g_key, self.g_query, self.g_conv, self.state, *self.taps)
+        _free(self.w_kv, self.g_key, self.g_query, self.g_conv, *self.taps, *(self.slots or [self.state]))
 
 
 STAGES = {

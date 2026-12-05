@@ -1,11 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 """Probe (ONE chip, via chips.sh): stock-op candidates for the per-chip argmax over the bf16 logits [1,1,32,62080].
-One JSON line per variant: trace-replay us (median/min) + whether the result equals torch max/argmax (first-max on ties)."""
+One JSON line per variant: trace-replay us (median/min) + whether the result equals torch max/argmax (first-max on ties).
+"""
+
 import argparse
 import json
 import os
-import time
 
 import torch
 
@@ -34,8 +35,12 @@ g = torch.Generator().manual_seed(3)
 x = (torch.randn(32, N, generator=g) * 3).bfloat16()
 ref_max, ref_arg = x.float().max(1)
 dram, l1 = ttnn.DRAM_MEMORY_CONFIG, ttnn.L1_MEMORY_CONFIG
-lg_dram = ttnn.from_torch(x.reshape(1, 1, 32, N), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev, memory_config=dram)
-lg_l1 = ttnn.from_torch(x.reshape(1, 1, 32, N), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev, memory_config=l1)
+lg_dram = ttnn.from_torch(
+    x.reshape(1, 1, 32, N), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev, memory_config=dram
+)
+lg_l1 = ttnn.from_torch(
+    x.reshape(1, 1, 32, N), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev, memory_config=l1
+)
 want = set(a.only.split(",")) if a.only else None
 
 
@@ -56,16 +61,44 @@ def host(t):
 
 
 # 1. direct reductions
-run("max_tile_dram", lambda: ttnn.max(lg_dram, dim=-1, keepdim=True), lambda o: torch.equal(host(o).reshape(32), ref_max))
-run("max_tile_l1", lambda: ttnn.max(lg_l1, dim=-1, keepdim=True, memory_config=l1), lambda o: torch.equal(host(o).reshape(32), ref_max))
+run(
+    "max_tile_dram",
+    lambda: ttnn.max(lg_dram, dim=-1, keepdim=True),
+    lambda o: torch.equal(host(o).reshape(32), ref_max),
+)
+run(
+    "max_tile_l1",
+    lambda: ttnn.max(lg_l1, dim=-1, keepdim=True, memory_config=l1),
+    lambda o: torch.equal(host(o).reshape(32), ref_max),
+)
 rm = lambda: ttnn.to_layout(lg_dram, ttnn.ROW_MAJOR_LAYOUT)
 run("to_rm", rm)
 lg_rm = ttnn.to_layout(lg_dram, ttnn.ROW_MAJOR_LAYOUT)
-run("argmax_rm", lambda: ttnn.argmax(lg_rm, dim=-1, keepdim=False), lambda o: torch.equal(ttnn.to_torch(o).reshape(32).long(), ref_arg))
-run("argmax_rm_mc", lambda: ttnn.argmax(lg_rm, dim=-1, keepdim=False, use_multicore=True), lambda o: torch.equal(ttnn.to_torch(o).reshape(32).long(), ref_arg))
-run("argmax_tile_mc", lambda: ttnn.argmax(lg_dram, dim=-1, keepdim=False, use_multicore=True), lambda o: torch.equal(ttnn.to_torch(o).reshape(32).long(), ref_arg))
-run("topk1_tile", lambda: ttnn.topk(lg_dram, 1, dim=-1), lambda o: torch.equal(ttnn.to_torch(o[1]).reshape(32).long(), ref_arg))
-run("topk32_tile", lambda: ttnn.topk(lg_dram, 32, dim=-1), lambda o: torch.equal(ttnn.to_torch(o[1]).reshape(32, 32)[:, 0].long(), ref_arg))
+run(
+    "argmax_rm",
+    lambda: ttnn.argmax(lg_rm, dim=-1, keepdim=False),
+    lambda o: torch.equal(ttnn.to_torch(o).reshape(32).long(), ref_arg),
+)
+run(
+    "argmax_rm_mc",
+    lambda: ttnn.argmax(lg_rm, dim=-1, keepdim=False, use_multicore=True),
+    lambda o: torch.equal(ttnn.to_torch(o).reshape(32).long(), ref_arg),
+)
+run(
+    "argmax_tile_mc",
+    lambda: ttnn.argmax(lg_dram, dim=-1, keepdim=False, use_multicore=True),
+    lambda o: torch.equal(ttnn.to_torch(o).reshape(32).long(), ref_arg),
+)
+run(
+    "topk1_tile",
+    lambda: ttnn.topk(lg_dram, 1, dim=-1),
+    lambda o: torch.equal(ttnn.to_torch(o[1]).reshape(32).long(), ref_arg),
+)
+run(
+    "topk32_tile",
+    lambda: ttnn.topk(lg_dram, 32, dim=-1),
+    lambda o: torch.equal(ttnn.to_torch(o[1]).reshape(32, 32)[:, 0].long(), ref_arg),
+)
 run("sampling_ops_absent", lambda: None)
 
 
