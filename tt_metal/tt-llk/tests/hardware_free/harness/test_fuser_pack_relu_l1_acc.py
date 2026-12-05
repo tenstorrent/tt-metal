@@ -8,13 +8,15 @@ import sys
 from pathlib import Path
 from types import SimpleNamespace
 
-import pytest
-
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "python_tests"))
 
 from fuser.quasar.packer import common  # noqa: E402
 from helpers.format_config import DataFormat  # noqa: E402
-from helpers.llk_params import DestAccumulation, L1Accumulation, PackerReluType  # noqa: E402
+from helpers.llk_params import (  # noqa: E402
+    DestAccumulation,
+    L1Accumulation,
+    PackerReluType,
+)
 
 
 def _config(relu_used, l1_acc_used):
