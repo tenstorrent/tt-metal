@@ -219,7 +219,7 @@ def run(args):
                     glue = free_cores(probe, [PRODUCER] + [tuple(c) for c in DEFAULT_LANES])
                     stream = GrStream(mesh, B, glue[: Layout(B).NG])
                     if qsa:
-                        qst, qt, geo, npos = qsa_tensors(mesh, lw, cache, B, args.steps)
+                        qst, qt, geo, npos = qsa_tensors(mesh, lw, cache, B, args.steps + args.rows_steps)
                         h = build_qsa_layer(mesh, lw, B, stream, qt, **geo, wdtype=args.wdtype,
                                             xp_wdtype=args.xp_wdtype, moe_ids=ids, tiny=args.tiny)  # fmt: skip
                         st = None
@@ -276,8 +276,11 @@ def run(args):
                         s0 = [st.gdn.read_state(st.rec_t, st.s_t, B, dev=c)[1] for c in range(4)]
                     tag = f"L{L} {gname} B={B}"
                     rows_ok = True  # identical rows bitwise equal at every step (batch invariance)
-                    for t in range(args.steps):
-                        rep = lambda v: v[t : t + 1].expand(B, *v.shape[1:])  # noqa: E731
+                    # --rows-steps N: N more steps after the golden ones, inputs = the golden step t % steps (identical
+                    # rows), positions / state keep advancing; checked: rows bitwise equal, chips equal (no golden)
+                    for t in range(args.steps + args.rows_steps):
+                        tg = t % args.steps
+                        rep = lambda v: v[tg : tg + 1].expand(B, *v.shape[1:])  # noqa: E731
                         xin = rep(gold["stream_in"]).clone()
                         if args.idle:
                             # idle rows hold finite garbage (on device: the embedding of the row's pending token);
@@ -292,7 +295,7 @@ def run(args):
                                 ttnn.from_torch(pv, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT,
                                                 mesh_mapper=ttnn.ReplicateTensorToMesh(mesh)), gpos)  # fmt: skip
                         if h.ple is not None:
-                            p_ = P + t
+                            p_ = P + tg
                             ple["state"].set(HS.DecodeState.rows([tok_ids[p_]] * B, [p_] * B,
                                                                  [(tok_ids[p_ - 2], tok_ids[p_ - 1])] * B, [0] * B,
                                                                  [0.0] * B, [32] * B, [1.0] * B))  # fmt: skip
@@ -306,6 +309,20 @@ def run(args):
                         ttnn.synchronize_device(mesh)
                         out = stream.get(0)
                         ids_d, _, _ = topk_result(h.moe, B, 0)
+                        if t >= args.steps:  # --rows-steps: batch invariance and chip agreement only
+                            o_ = out[:act]
+                            rv = (o_ - o_[:1]).abs().max().item() if act > 1 else 0.0
+                            iv = any(set(ids_d[r].tolist()) != set(ids_d[0].tolist()) for r in range(act))
+                            dm = max((stream.get(c)[:act] - o_).abs().max().item() for c in range(1, 4))
+                            fin = bool(torch.isfinite(o_).all())
+                            if rv != 0 or iv or dm != 0 or not fin or t == args.steps + args.rows_steps - 1:
+                                print(f"{tag} t={t} (rows): max|row - row 0| {rv:.3g} top-8 sets differ {iv} chips "
+                                      f"differ {dm:.3g} finite {fin}", flush=True)  # fmt: skip
+                            if rv != 0 or iv:
+                                ok = rows_ok = False
+                            if dm != 0 or not fin:
+                                ok = rows_ok = False
+                            continue
                         sref, n_acc, n_rej = tie_check(gold, t, torch.as_tensor(ids_d)[:act], fm)
                         if args.idle and not args.idle_nan and not bool(torch.isfinite(out).all()):
                             print(f"{tag} t={t}: non-finite values in the stream rows (idle rows included)", flush=True)
@@ -401,7 +418,7 @@ def run(args):
                                 f"   {fmt('qsa out (obuf)', metrics(ob, rep(gold['qsa.attn_out'])[:, :1024] * torch.sigmoid(rep(gold['qsa.gate'])[:, :1024])))}",
                                 flush=True,
                             )
-                    if st is not None:
+                    if st is not None and not args.rows_steps:  # (the golden state is after step steps - 1)
                         for c in range(4):
                             _, S_d = st.gdn.read_state(st.rec_t, st.s_t, B, dev=c)
                             acc("state", metrics(S_d[0], gold["gdn.rec_after"][args.steps - 1, 8 * c : 8 * c + 8]))
@@ -451,6 +468,7 @@ def main():
     p.add_argument("--layer", type=int, nargs="+", default=[0, 2])
     p.add_argument("--B", type=int, nargs="+", default=[1, 8])
     p.add_argument("--steps", type=int, default=8)
+    p.add_argument("--rows-steps", type=int, default=0, help="extra steps after the golden ones: identical-rows check")
     p.add_argument("--gold", nargs="+", default=["P200"], help="golden sets decode_<name>_T8 (P200, P3000)")
     p.add_argument("--wdtype", default="bf8", help="projection weights (GR weights stay bf16)")
     p.add_argument("--xp-wdtype", default="bf8")
