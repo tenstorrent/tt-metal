@@ -20,53 +20,76 @@
 #include "ttnn/cpp/ttnn/kernel_lib/tilize_helpers.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/untilize_helpers.hpp"
 #include "api/dataflow/dataflow_buffer.h"
+#include "experimental/kernel_args.h"
 
 void kernel_main() {
-    constexpr bool do_gamma = get_compile_time_arg_val(1) == 1;
-    constexpr bool do_beta = get_compile_time_arg_val(2) == 1;
+#ifdef FUSE_GAMMA
+    constexpr bool do_gamma = true;
+#else
+    constexpr bool do_gamma = false;
+#endif
+#ifdef FUSE_BETA
+    constexpr bool do_beta = true;
+#else
+    constexpr bool do_beta = false;
+#endif
 
-    constexpr std::uint32_t num_batches = get_compile_time_arg_val(4);
-    constexpr std::uint32_t num_groups = get_compile_time_arg_val(5);
+    constexpr std::uint32_t num_batches = get_arg(args::num_batches);
+    constexpr std::uint32_t num_groups = get_arg(args::num_groups);
 
-    constexpr std::uint32_t block_h = get_compile_time_arg_val(7);
-    constexpr std::uint32_t block_w = get_compile_time_arg_val(8);
+    constexpr std::uint32_t block_h = get_arg(args::block_h);
+    constexpr std::uint32_t block_w = get_arg(args::block_w);
 
-    constexpr std::uint32_t per_core_M = get_compile_time_arg_val(12);
-    constexpr std::uint32_t per_core_N = get_compile_time_arg_val(13);
-    constexpr std::uint32_t per_core_MN = get_compile_time_arg_val(14);
+    constexpr std::uint32_t per_core_M = get_arg(args::per_core_M);
+    constexpr std::uint32_t per_core_N = get_arg(args::per_core_N);
+    constexpr std::uint32_t per_core_MN = get_arg(args::per_core_MN);
 
     // Distance in tiles between the start of one batch and the start of the next batch within this
     // core's shard.
-    constexpr std::uint32_t num_tiles_per_batch = get_compile_time_arg_val(18);
+    constexpr std::uint32_t num_tiles_per_batch = get_arg(args::num_tiles_per_batch);
 
-    constexpr std::uint32_t num_tiles_input_mask = get_compile_time_arg_val(19);
-    constexpr std::uint32_t num_channels_per_group = get_compile_time_arg_val(24);
-    constexpr std::uint32_t tile_width = get_compile_time_arg_val(25);
+    constexpr std::uint32_t num_tiles_input_mask = get_arg(args::num_tiles_input_mask);
+    constexpr std::uint32_t num_channels_per_group = get_arg(args::num_channels_per_group);
+    constexpr std::uint32_t tile_width = get_arg(args::tile_width);
 
-    // Welford-fp32 alias args. When the alias is active, cb_in0_welford_id points
-    // to c_29 (shares SRAM with c_0) and cb_in_welford_id points to c_31 (shares SRAM with c_1).
+    // Welford-fp32 alias args. When the alias is active, dfb_in0_welford_id points
+    // to in0_welford (shares SRAM with in0) and dfb_in_welford_id points to in_welford (shares SRAM with in).
     // Both alias indices are configured with unpack_to_dest_mode=UnpackToDestFp32 so
     // transpose_tile preserves FP32 precision for the SFPU Welford.
-    // The final-stage sub_tiles_bcast_scalar reads c_0 / c_1 (Default SrcA path).
+    // The final-stage sub_tiles_bcast_scalar reads in0 / in (Default SrcA path).
     //
     // Unlike the mcast / no_mcast groupnorm kernels, no separate
     // welford_unpack_fp32_active flag is needed here. Both the TILIZE_IN and
     // non-TILIZE_IN branches route the welford intake transpose through an alias
-    // CB (cb_in_welford_id or cb_in0_welford_id), so the unpack-to-DEST fp32
+    // DFB (dfb_in_welford_id or dfb_in0_welford_id), so the unpack-to-DEST fp32
     // path is active on both branches iff the alias is active. In the
     // mcast/no_mcast kernels the TILIZE_IN branch tilizes directly into the
-    // unpack-fp32 CB without an alias, so those kernels need the unpack-fp32
+    // unpack-fp32 DFB without an alias, so those kernels need the unpack-fp32
     // state and the alias gating to be tracked independently.
-    constexpr bool welford_fp32_alias = get_named_compile_time_arg_val("welford_fp32_alias") != 0;
-    constexpr std::uint32_t dfb_in0_welford_id = get_named_compile_time_arg_val("cb_in0_welford");
-    constexpr std::uint32_t dfb_in_welford_id = get_named_compile_time_arg_val("cb_in_welford");
+#ifdef WELFORD_FP32_ALIAS
+    constexpr bool welford_fp32_alias = true;
+    constexpr std::uint32_t dfb_in0_welford_id = dfb::in0_welford;
+    constexpr std::uint32_t dfb_in_welford_id = dfb::in_welford;
+#else
+    // Without the alias, the welford intake reads the input buffers themselves.
+    constexpr bool welford_fp32_alias = false;
+    constexpr std::uint32_t dfb_in0_welford_id = dfb::in0;
+    constexpr std::uint32_t dfb_in_welford_id = dfb::in;
+#endif
     // True when a reconfig-relevant operand is fp32: the per-tile reconfig_data_format calls below
     // are then required. All-bf16 compiles them out (no-ops). See program factory.
-    constexpr bool enable_fp32_reconfig = get_named_compile_time_arg_val("enable_fp32_reconfig") != 0;
-    constexpr std::uint32_t sfpu_two_pass_reciprocal = get_named_compile_time_arg_val("sfpu_two_pass_reciprocal");
-    constexpr bool fp32_sfpu_normalizer = get_named_compile_time_arg_val("fp32_sfpu_normalizer") != 0;
-    constexpr std::uint32_t dfb_ex_global_fp32_id = get_named_compile_time_arg_val("cb_ex_global_fp32");
-    constexpr std::uint32_t dfb_ex2pe_fp32_id = get_named_compile_time_arg_val("cb_ex2pe_fp32");
+    constexpr bool enable_fp32_reconfig = get_arg(args::enable_fp32_reconfig) != 0;
+    constexpr std::uint32_t sfpu_two_pass_reciprocal = get_arg(args::sfpu_two_pass_reciprocal);
+#ifdef FP32_SFPU_NORMALIZER
+    constexpr bool fp32_sfpu_normalizer = true;
+    constexpr std::uint32_t dfb_ex_global_fp32_id = dfb::ex_global_fp32;
+    constexpr std::uint32_t dfb_ex2pe_fp32_id = dfb::ex2pe_fp32;
+#else
+    // Without the fp32 normalizer, the finalizer reads the statistics buffers themselves.
+    constexpr bool fp32_sfpu_normalizer = false;
+    constexpr std::uint32_t dfb_ex_global_fp32_id = dfb::ex_global;
+    constexpr std::uint32_t dfb_ex2pe_fp32_id = dfb::ex2pe;
+#endif
 
     // dst regs
     constexpr std::uint32_t dst0 = 0;
@@ -76,28 +99,34 @@ void kernel_main() {
     constexpr std::uint32_t stats_tiles_per_group = 2;
 
     // input cbs
-    constexpr std::uint32_t dfb_in0_id = tt::CBIndex::c_0;
-    constexpr std::uint32_t dfb_in_id = tt::CBIndex::c_1;
-    constexpr std::uint32_t dfb_eps_id = tt::CBIndex::c_3;
-    constexpr std::uint32_t dfb_gamma_id = tt::CBIndex::c_5;
-    constexpr std::uint32_t dfb_beta_id = tt::CBIndex::c_6;
-    constexpr std::uint32_t dfb_input_mask_id = tt::CBIndex::c_7;
+    constexpr std::uint32_t dfb_in0_id = dfb::in0;
+    constexpr std::uint32_t dfb_in_id = dfb::in;
+    constexpr std::uint32_t dfb_eps_id = dfb::eps;
+#ifdef FUSE_GAMMA
+    constexpr std::uint32_t dfb_gamma_id = dfb::gamma;
+#endif
+#ifdef FUSE_BETA
+    constexpr std::uint32_t dfb_beta_id = dfb::beta;
+#endif
+    constexpr std::uint32_t dfb_input_mask_id = dfb::input_mask;
 
     // interm cbs
-    constexpr std::uint32_t dfb_repack_id = tt::CBIndex::c_11;
-    constexpr std::uint32_t dfb_repack_out_id = tt::CBIndex::c_12;
-    constexpr std::uint32_t dfb_x_id = tt::CBIndex::c_13;
-    constexpr std::uint32_t dfb_xmm_id = tt::CBIndex::c_2;
-    constexpr std::uint32_t dfb_ex_partial_id = tt::CBIndex::c_8;
-    constexpr std::uint32_t dfb_ex_global_id = tt::CBIndex::c_15;
-    constexpr std::uint32_t dfb_ex2pe_id = tt::CBIndex::c_17;
+#ifdef READER_REPACK
+    constexpr std::uint32_t dfb_repack_id = dfb::repack;
+    constexpr std::uint32_t dfb_repack_out_id = dfb::repack_out;
+#endif
+    constexpr std::uint32_t dfb_x_id = dfb::x;
+    constexpr std::uint32_t dfb_xmm_id = dfb::xmm;
+    constexpr std::uint32_t dfb_ex_partial_id = dfb::ex_partial;
+    constexpr std::uint32_t dfb_ex_global_id = dfb::ex_global;
+    constexpr std::uint32_t dfb_ex2pe_id = dfb::ex2pe;
 
-    // output cb
-    constexpr std::uint32_t dfb_out0_id = tt::CBIndex::c_16;
+    // output dfb
+    constexpr std::uint32_t dfb_out0_id = dfb::out0;
 #ifdef UNTILIZE_OUT
     // The tilised input remains live throughout normalisation. Never use its
     // full FIFO as output staging, including gamma-only and beta-only calls.
-    constexpr std::uint32_t dfb_untilize_in_id = tt::CBIndex::c_30;
+    constexpr std::uint32_t dfb_untilize_in_id = dfb::out_rm;
     constexpr int dfb_untilize_out_id =
 #ifdef READER_REPACK
         dfb_repack_out_id;
@@ -106,14 +135,18 @@ void kernel_main() {
 #endif
 #endif
 
+#ifdef FUSE_BETA
     DataflowBuffer dfb_beta(dfb_beta_id);
+#endif
     DataflowBuffer dfb_eps(dfb_eps_id);
     DataflowBuffer dfb_ex2pe(dfb_ex2pe_id);
     DataflowBuffer dfb_ex2pe_fp32(dfb_ex2pe_fp32_id);
     DataflowBuffer dfb_ex_global(dfb_ex_global_id);
     DataflowBuffer dfb_ex_global_fp32(dfb_ex_global_fp32_id);
     DataflowBuffer dfb_ex_partial(dfb_ex_partial_id);
+#ifdef FUSE_GAMMA
     DataflowBuffer dfb_gamma(dfb_gamma_id);
+#endif
     DataflowBuffer dfb_in(dfb_in_id);
     DataflowBuffer dfb_in_welford(dfb_in_welford_id);
     const DataflowBuffer dfb_in0_welford(dfb_in0_welford_id);
@@ -148,7 +181,7 @@ void kernel_main() {
 #endif  // READER_REPACK
     dfb_in.wait_front(per_core_MN);
     if constexpr (welford_fp32_alias) {
-        // Mirror the tilize push on the alias (c_31, shares SRAM with dfb_in / c_1) so it tracks
+        // Mirror the tilize push on the alias (in_welford, shares SRAM with dfb_in) so it tracks
         // dfb_in's state. Must be done in compute: the producer of dfb_in is the
         // tilize call above (a compute op), not the reader; the reader never writes dfb_in.
         dfb_in_welford.reserve_back(per_core_MN);
@@ -162,18 +195,18 @@ void kernel_main() {
     dfb_eps.wait_front(1);
     dfb_input_mask.wait_front(num_tiles_input_mask);
 
-    if constexpr (do_gamma) {
-        dfb_gamma.wait_front(per_core_N);
-    }
-    if constexpr (do_beta) {
-        dfb_beta.wait_front(per_core_N);
-    }
+#ifdef FUSE_GAMMA
+    dfb_gamma.wait_front(per_core_N);
+#endif
+#ifdef FUSE_BETA
+    dfb_beta.wait_front(per_core_N);
+#endif
 
     for (std::uint32_t b = 0; b < num_batches; ++b) {
         std::uint32_t tile_id = b * num_tiles_per_batch;
         dfb_ex_partial.reserve_back(2);
         if constexpr (welford_fp32_alias) {
-            // The alias carries UnpackToDestFp32 while c_0 / c_1 stay Default; transpose_init only
+            // The alias carries UnpackToDestFp32 while in0 / in stay Default; transpose_init only
             // programs the MOP, so without the reconfig the fp32 intake is silently truncated to TF32.
 #ifdef TILIZE_IN
             reconfig_data_format_srca(dfb_in_welford_id);
@@ -357,7 +390,7 @@ void kernel_main() {
         dfb_ex_partial.push_back(2);
 
         // Start Variance Calc
-        // Wait for final welford values in cb_ex_global_id
+        // Wait for final welford values in dfb_ex_global_id
         dfb_ex_global.wait_front(2 * num_groups);
         if constexpr (fp32_sfpu_normalizer) {
             dfb_ex_global_fp32.reserve_back(2 * num_groups);
@@ -504,12 +537,12 @@ void kernel_main() {
                     mul_tiles_bcast_rows(dfb_xmm_id, dfb_input_mask_id, 0, mask_index, dst0);
                     dfb_xmm.pop_front(1);
 
-                    // // d. Accumulate into cb_x_id.
+                    // // d. Accumulate into dfb_x_id.
                     if (group_offset != 0) {
-                        // Not the first group for this tile: add what is already in cb_x.
+                        // Not the first group for this tile: add what is already in dfb_x.
                         reconfig_data_format_srca(dfb_x_id);
                         // DEST_TO_SRCB moves DEST into SrcB in SrcB's current format: the mask's, after the mask
-                        // multiply. Use cb_x's format so fp32 results are not truncated to the mask's format.
+                        // multiply. Use dfb_x's format so fp32 results are not truncated to the mask's format.
                         if constexpr (enable_fp32_reconfig) {
                             reconfig_data_format_srcb(dfb_input_mask_id, dfb_x_id);
                         }
@@ -520,14 +553,14 @@ void kernel_main() {
                     }
                     tile_regs_commit();
 
-                    // Then we pack the result into cb_x_id
+                    // Then we pack the result into dfb_x_id
                     dfb_x.reserve_back(1);
                     tile_regs_wait();
                     pack_tile(dst0, dfb_x_id);
                     tile_regs_release();
                     dfb_x.push_back(1);
 
-                    // The blocks after this loop assume srcb still carries cb_xmm's format.
+                    // The blocks after this loop assume srcb still carries dfb_xmm's format.
                     reconfig_data_format_srcb(dfb_xmm_id);
 
                     const std::uint32_t cols_available = tile_width - group_offset;
@@ -559,7 +592,8 @@ void kernel_main() {
                 }
                 ++tile_id;
 
-                if constexpr (do_gamma) {
+#ifdef FUSE_GAMMA
+                {
                     // fp32: reset SrcA to dfb_x (fp32).
                     if constexpr (enable_fp32_reconfig) {
                         reconfig_data_format_srca(dfb_x_id);
@@ -580,13 +614,19 @@ void kernel_main() {
                         dfb_x.push_back(1);
                     }
                 }
+#endif
 
-                if constexpr (do_beta) {
+#ifdef FUSE_BETA
+                {
                     // fp32: reset SrcA to dfb_x (fp32).
                     if constexpr (enable_fp32_reconfig) {
                         reconfig_data_format_srca(dfb_x_id);
                     }
-                    reconfig_data_format_srcb(do_gamma ? dfb_gamma_id : dfb_xmm_id, dfb_beta_id);
+#ifdef FUSE_GAMMA
+                    reconfig_data_format_srcb(dfb_gamma_id, dfb_beta_id);
+#else
+                    reconfig_data_format_srcb(dfb_xmm_id, dfb_beta_id);
+#endif
                     add_bcast_rows_init(dfb_x_id, dfb_beta_id);
 
                     dfb_x.wait_front(1);
@@ -595,6 +635,7 @@ void kernel_main() {
                     tile_regs_commit();
                     dfb_x.pop_front(1);
                 }
+#endif
 
                 if constexpr (!do_gamma && !do_beta) {
                     if constexpr (enable_fp32_reconfig) {
@@ -648,13 +689,13 @@ void kernel_main() {
     dfb_eps.pop_front(1);
     dfb_input_mask.pop_front(num_tiles_input_mask);
 
-    // Pop all the cb_beta_id and cb_gamma_id if used
-    if constexpr (do_beta) {
-        dfb_beta.pop_front(per_core_N);
-    }
-    if constexpr (do_gamma) {
-        dfb_gamma.pop_front(per_core_N);
-    }
+    // Pop all the dfb_beta_id and dfb_gamma_id if used
+#ifdef FUSE_BETA
+    dfb_beta.pop_front(per_core_N);
+#endif
+#ifdef FUSE_GAMMA
+    dfb_gamma.pop_front(per_core_N);
+#endif
 
 #ifdef TILIZE_IN
     // The tilized input is produced once by the tilize above and then read by tile offset for the
