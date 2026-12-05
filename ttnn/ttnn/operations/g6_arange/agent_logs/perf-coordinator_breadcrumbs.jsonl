@@ -1,0 +1,14 @@
+{"event":"scope","note":"all LOOSE_CASES (c1 2 tiles, c2-c4 1 element) are <=32 tiles: excluded from measurement by round rule; free-selected large supported shapes; focus f32 TILE (0,1<<20,1) = 32768 tiles","ts":"2026-12-05T17:39:03+01:00"}
+{"event":"breakdown","focus":"f32tile_1m","full_ns":278606,"make_only_ns":227030,"stores_only_ns":32713,"sync_only_ns":398,"make_values_cyc_per_lane":333970,"store_issue_cyc_med":28022,"kernel_span_cyc":376118,"u32tile_1m":{"full":68750,"stores_only":33179,"make_only":35802},"f32rm_1m":{"full":272415,"stores_only":66097,"make_only":227357},"u32rm_1m":{"full":96834,"stores_only":66739,"make_only":35799},"rm_store_roofline_ns":65800,"ranked":["f32 encode in make_values (81%)","TILE store issue (~33us, issue-bound, 1200 64B writes/core)","generic make loop (5 cyc/elem)","make/store serialization (RM bank-bound)"],"ts":"2026-12-05T17:39:03+01:00"}
+{"event":"idea","slug":"f32_incremental_encode","ts":"2026-12-05T17:39:03+01:00"}
+{"event":"idea","slug":"make_loop_tight","ts":"2026-12-05T17:39:03+01:00"}
+{"event":"idea","slug":"tile_store_issue","ts":"2026-12-05T17:39:03+01:00"}
+{"event":"idea","slug":"split_dm_riscs","ts":"2026-12-05T17:39:03+01:00"}
+{"event":"idea","slug":"make_store_pipeline","ts":"2026-12-05T17:39:03+01:00"}
+{"event":"graduation_step","ideas":["f32_incremental_encode","make_loop_tight"],"whole_op_ns":{"f32tile_1m":[278606,48572],"f32tile_64k":[17361,3924],"f32tile_4k":[2290,1602],"f32tile_big":[531208,54497],"f32rm_1m":[272415,78737],"u32rm_1m":[96834,79115],"u32rm_64k":[7285,5967],"u32tile_1m":[68750,47280]},"note":"first integration had per-unit base recompute -> GCC out-of-order stores, 71us; fixed to running x by ref","ts":"2026-12-05T17:58:44+01:00"}
+{"event":"verdict","slug":"f32_incremental_encode","verdict":"WIN","focus_ns":[263866,47810],"ts":"2026-12-05T18:04:13+01:00"}
+{"event":"verdict","slug":"make_loop_tight","verdict":"WIN","u32tile_ns":[68070,47280],"ts":"2026-12-05T18:04:13+01:00"}
+{"event":"verdict","slug":"tile_store_issue","verdict":"WIN","stores_only_ns":[34246,30664],"ts":"2026-12-05T18:04:13+01:00"}
+{"event":"verdict","slug":"split_dm_riscs","verdict":"WIN","focus_ns":[263742,127209],"ts":"2026-12-05T18:04:13+01:00"}
+{"event":"verdict","slug":"make_store_pipeline","verdict":"WIN","graduated":false,"reason":"superseded by split+block16; RM within 5% of single-bank roofline","ts":"2026-12-05T18:04:13+01:00"}
+{"event":"graduation","graduated":["f32_incremental_encode","make_loop_tight","split_dm_riscs","tile_store_issue"],"carve_outs":[],"whole_op_focus_ns":[278606,35313],"golden":"22/22","unit":"41/41","dev":"pass","ts":"2026-12-05T18:04:13+01:00"}
