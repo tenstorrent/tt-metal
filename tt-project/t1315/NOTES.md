@@ -83,3 +83,28 @@ Old Eros card line: 8 steps Euler, shift 12/3: `olderos-card` = q7a e8. Shift is
 2. If `log/table.log` shows a failure, fix `table1315.py` (temp file, rename) and run it once by hand.
 3. Background and VBench rows arrive later (`log/post.done`); "not ready" is said where they are missing.
 4. `ttp obligation receipt o496`, result.json with the 12 cells, `tp-commit` of the notes.
+
+## Result at 05:20 PST (run 4820; the answer for the chat is in that run's result.json `message`)
+
+- No arm reaches 1.40 on the raw export at frames 8/24/120 and none is inside 8.0 s. The served arms are over 8.0 s
+  themselves (denoise + decode: ErosMax 9.02 s, old Eros 8.83 s; 2 timed clips each, host load 66-98).
+- Nearest arm: ErosMax two passes 4 small + 3 full LCM (v1t 2p4): 1.11/1.19/1.20 (mean of seeds 44/42/43; served
+  0.85/0.83/0.82), flicker 0.797 (served 0.970), sign text 0.50 -> 0.36, background swim 0.093 -> 0.079,
+  denoise + decode 11.06 s (+2.04 s over served). It reaches 1.40 only with the sharpen (1.87/2.02/2.03): not a pass.
+- Old Eros: nothing by request keys. Nearest q7a p31 (1.02/1.08/0.92 at 10.98 s; needs a tree change: a refine pass
+  on its PDD grid). With higher-fidelity matmuls (q7ah p30, read from the lossless frames by `q7ah_rows.py` of run
+  4820, file `q7ah-lossless.txt`): 1.19/1.19/1.01 at 15.02 s a clip. Sharpen on the served arm (a measure):
+  1.44/1.51/1.30, misses at frame 120.
+- Console row (the chat's clips as they are): 1.37/1.48/1.41 whole frame; with a 16-pixel margin left out
+  1.25/1.37/1.27 (`inside.txt`, task 1321's method; as served and 2p4 read the same either way).
+- Background rows: `bg/summary.txt` (42 rows; t990/bgstab.py). Only q7a e8 swims more than served (0.101 -> 0.113).
+- Crop look (AI only): ErosMax seeds 44 and 43 close-ups, old Eros seed 44 sheet. Console shows separate strands,
+  no arm of ours does. No person has watched a clip or a crop.
+- Corrected in this run: `table1315.py` said Console's export is "crf 23 ultrafast"; task 1321 read its file header:
+  x264 superfast, film tune, crf 23. The table's next rewrite carries the corrected line.
+- Facts from sister tasks used in the answer: task 1316 (tree ltx-rt 1f60777b73a1, seeds 44/42): two passes
+  3 small + 1 full 7.53 s a clip (raw detail about 0.84-0.92 / 0.98-1.03 / 1.02-1.03), 4+1 8.05 s, 4+2 9.90 s,
+  served 10.01 s; serving's two-pass route at ltx-server aca13af825f1 is 8 + 3 and leaves stream clips out.
+- Still running without a model run: `post1315b` (pid 3972144): VBench on 48 clips (`vb/list.txt`, none scored at
+  05:15 PST), then the table, `log/post.done`, then one more pass that adds the q7ah rows by the chat's tool, and
+  "loop done" in its log. Data folder limit for any further job: under 1145 G (05:08 PST update); none is planned.

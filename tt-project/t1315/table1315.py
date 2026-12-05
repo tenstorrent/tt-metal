@@ -240,7 +240,7 @@ def main():
         for s, p in cs["seeds"].items():
             L.append(line(tag, "chat clip", s, p["d"], None, bd(f"{tag}-s{s}"), ROWS.get(f"{tag}-s{s}"), p["flicker"], None))
         L.append(line(tag, "chat clip", "mean", cs["d"], None, cs["fin"], None, cs["flicker"], None) + f"   frame 0: {f2(cs['d'].get(0))}   <- {what}")
-    L.append("Console's export differs from ours: crf 23 ultrafast, bf16 VAE, a rendered frame 0. The chat's clips are measured as they are.")
+    L.append("Console's export differs from ours: x264 superfast, film tune, crf 23 (its file header, read by task 1321; not ultrafast), bf16 VAE, a rendered frame 0, and the whole picture stretched where serving crops 6 columns a side. With a 16-pixel margin left out Console reads 1.25/1.37/1.27 at frames 8/24/120 (inside.txt; as served and two passes 4+3 read the same either way). The chat's clips are measured as they are.")
     L.append("")
     for cell, l, a, what in ARMS:
         st = stats[(l, a)]
