@@ -96,15 +96,16 @@ class MtpDraft:
         return x
 
     # ---- one draft step (generator of seams) ----------------------------------------------------------------------------------
-    def body(self, R_main, token_row, ctx):
-        """``R_main`` [1,4,32,2048] bf16 TILE, ``token_row`` fp32 TILE [1,1,1,32] (lane u = x_{t+1} of user u).  Yields the seams; on return
+    def body(self, R_main, token_row, ctx, rows2: bool = False):
+        """``R_main`` [1,4,32,2048] bf16 TILE, ``token_row`` fp32 TILE [1,1,1,32] (lane u = x_{t+1} of user u).  ``rows2``: the lanes hold two rows per
+        user (x rows 0..B-1, d rows B..2B-1): the layer's mixer runs its 2-row form.  Yields the seams; on return
         ``self.draft_row`` holds the draft ids (global vocabulary ids when the gather spans the ring)."""
         ids = eh.tokens_from_row(token_row, streams=1)
         R = self.fuse(R_main, ids)
         ttnn.deallocate(ids)
         layer, lc = self.layer, ctx
         block, coef = layer.hc_read("attn", R)
-        partial = layer.mixer(block, lc)
+        partial = layer.mixer2(block, lc) if rows2 else layer.mixer(block, lc)
         reduced = yield _seam("allreduce", MTP_LAYER_INDEX, "attn", partial)
         R = layer.hc_write("attn", reduced, R, coef)
         block, coef = layer.hc_read("mlp", R)
@@ -118,10 +119,18 @@ class MtpDraft:
         self.cand = gathered
         if self.parts.can_resolve(gathered):
             self.parts.resolve(gathered, into=self.draft_row)
-        return R  # the chained 4H state (a second draft would start from it)
+        self.R_out = R  # the chained 4H state (a second draft would start from it)
+        return R
 
     def set_position(self, pos: int):
         self.layer.set_position(pos)
+
+    def set_position2(self, pos: int):
+        self.layer.set_position(pos)
+        self.layer.set_position2(pos)
+
+    def enable_rows2(self, shift, shared):
+        self.layer.enable_rows2(shift, shared)
 
     def reset(self):
         self.layer.reset()

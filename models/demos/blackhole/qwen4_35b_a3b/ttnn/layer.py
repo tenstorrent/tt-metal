@@ -229,9 +229,9 @@ class GdnShard:
         ttnn.deallocate(y)
         return proj
 
-    def step(self, proj, phase: int):
+    def step(self, proj, phase: int, out=None):
         """``gdn_step`` on the carried ring / state (``phase`` = decode position mod 4 selects the ring rotation); the gated
-        output lands in ``self.out``; consumes ``proj``."""
+        output lands in ``self.out`` (or ``out``); consumes ``proj``."""
         r = self.ring
         # B < 32 live users: the kernel derives its lane count from the projection's LOGICAL rows. ttnn.reshape with an explicit
         # padded shape (32 rows kept) is a zero-copy view of the same tiles (reshape.cpp: volume-mismatch TILE view branch)
@@ -242,12 +242,13 @@ class GdnShard:
             else ttnn.reshape(proj, ttnn.Shape([1, 1, self.rows, w]), ttnn.Shape([1, 1, ROWS, w]))
         )
         gs.run(rows_view, [r[(phase + 1) % 4], r[(phase + 2) % 4], r[(phase + 3) % 4]], r[phase % 4], self.taps,
-               self.constants, self.norm, self.state, self.out)  # fmt: skip
+               self.constants, self.norm, self.state, self.out if out is None else out)  # fmt: skip
         ttnn.deallocate(proj)
 
-    def out_project(self):
-        """out-projection of ``self.out`` -> the shard's PARTIAL [1,1,32,2048] bf16, L1 interleaved."""
-        gated = self.out if self.out_direct else ttnn.to_memory_config(self.out, self.w_out.act_mc)
+    def out_project(self, src=None):
+        """out-projection of ``self.out`` (or ``src``) -> the shard's PARTIAL [1,1,32,2048] bf16, L1 interleaved."""
+        gated = self.out if src is None else src
+        gated = gated if self.out_direct else ttnn.to_memory_config(gated, self.w_out.act_mc)
         o = self.w_out(gated)
         if not self.out_direct:
             ttnn.deallocate(gated)
@@ -263,6 +264,43 @@ class GdnShard:
     @property
     def act_mc(self):
         return self.w_in.act_mc
+
+    # ---- WP2 (MTP k=1, naive): two rows per user = the x row (lane u) and the draft row d (lane B+u) of one 32-row tile -------------------------
+    def enable_rows2(self, shift, out2):
+        """``shift`` = ``mtp_rows.RowShift`` (B lanes up / down), ``out2`` = the scratch ``gdn_step`` output shared by every GDN layer. Allocates the
+        S1 snapshot (state after the x row) with the state's own layout. Call before any trace capture."""
+        self.shift, self.out2 = shift, out2
+        self.snap = (
+            gdn_p3.alloc_state(self.mesh, self.rows)
+            if gdn_p3.enabled()
+            else ttnn.from_torch(
+                torch.zeros(self.rows, D.HEADS, D.HEAD_DIM, D.HEAD_DIM), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT,
+                device=self.mesh, memory_config=DRAM, mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh),
+            )
+        )  # fmt: skip
+
+    def mixer_rows2(self, block, phase: int):
+        """Naive 2-row GDN (``gdn_two_rows``; WP1's serial kernel replaces the body): ``gdn_step`` on the x rows (lanes 0..B-1) at ring phase ``phase``, snapshot of
+        the state (S1), ``gdn_step`` on the d rows moved to lanes 0..B-1 at ``phase + 1``; the two outputs are merged back to rows 0..B-1 | B..2B-1.
+        After the call the state is S2 (the d row accepted); ``restore_rows2`` puts S1 back (rejected). The ring needs no rollback: the next
+        step's phase (``phase + 1`` after a reject) never reads the slot the d row wrote."""
+        proj = self.project(block)
+        proj2 = self.shift.up(proj)
+        self.step(proj, phase)
+        ttnn.copy(self.state, self.snap)
+        self.step(proj2, phase + 1, out=self.out2)
+        lo = self.shift.down(self.out2)
+        both = ttnn.add(self.out, lo, memory_config=self.out_mc)
+        ttnn.deallocate(lo)
+        res = self.out_project(both)
+        if self.out_direct:
+            pass
+        else:
+            ttnn.deallocate(both)
+        return res
+
+    def restore_rows2(self):
+        ttnn.copy(self.snap, self.state)
 
 
 # ------------------------------------------------------------------------------------------------ MoE (one TP4 / EP4 shard)
@@ -460,6 +498,38 @@ class QsaShard:
 
     def load_history(self, keys, values, blocks):
         self.chain.load_history(keys, values, blocks)
+
+    # ---- WP2 (MTP k=1, naive): QSA lanes == users in the existing kernels, so the d rows are a SECOND pass of the same chain ------------------
+    def enable_rows2(self, shift, inp2: dict):
+        """``shift`` = ``mtp_rows.RowShift``; ``inp2`` = the dict of the pass-2 step inputs (position + 1), shared by the layers of this chip."""
+        self.shift, self.chain.inp2 = shift, inp2
+
+    def set_pos2(self, pos: int, cos, sin):
+        """Pass-2 inputs: the d rows (moved to lanes 0..B-1) sit at position ``pos + 1``."""
+        saved, self.chain.inp = self.chain.inp, self.chain.inp2
+        try:
+            self.chain.set_inputs(qs.StepInputs(self.shape, self.row0, cos, sin, self.live).host(pos + 1))
+        finally:
+            self.chain.inp = saved
+
+    def mixer_rows2(self, block):
+        """block [1,1,32,2048] (x rows 0..B-1, d rows B..2B-1) -> PARTIAL [1,1,32,2048]: pass 1 on the x rows (the d rows are dead lanes: exact 0),
+        pass 2 on the d rows moved to lanes 0..B-1 (its KV / index rows land after pass 1's, so d attends x), the result moved back to rows B..2B-1.
+        """
+        out1 = self.mixer(block)
+        b2 = self.shift.up(block)
+        saved, self.chain.inp = self.chain.inp, self.chain.inp2
+        try:
+            out2 = self.mixer(b2)
+        finally:
+            self.chain.inp = saved
+        ttnn.deallocate(b2)
+        lo = self.shift.down(out2)
+        ttnn.deallocate(out2)
+        out = ttnn.add(out1, lo, memory_config=DRAM)
+        ttnn.deallocate(out1)
+        ttnn.deallocate(lo)
+        return out
 
     def set_pos(self, pos: int, cos, sin):
         """Refresh the position-dependent device inputs in place (outside a trace)."""

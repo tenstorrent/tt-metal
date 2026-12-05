@@ -330,6 +330,34 @@ class ConverterLayer:
         share_experts_workspace(b, self.moe_shard.se)
         moe_front_flag.share_outputs(b, self.moe_shard.blk)
 
+    # ---- WP2 (MTP k=1): two rows per user ------------------------------------------------------------------------------------------------
+    def enable_rows2(self, shift, shared):
+        """``shared`` = ``BuildContext.shared`` of the model: the scratch gdn out and the pass-2 QSA inputs are shared across layers."""
+        chip = self.mix.chip
+        if self.kind == "gdn":
+            from models.demos.blackhole.qwen4_35b_a3b import gdn_dims as D
+
+            out2 = shared.get("gdn_out2")
+            if out2 is None:
+                out2 = shared["gdn_out2"] = ttnn.from_torch(
+                    torch.zeros(1, 1, 32, D.VALUE_WIDTH), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
+                    device=self.mix.mesh, memory_config=ttnn.L1_MEMORY_CONFIG,
+                )  # fmt: skip
+            self.mix.enable_rows2(shift, out2)
+        else:
+            self.mix.enable_rows2(shift, shared.setdefault(("qsa_inputs2", chip), {}))
+
+    def mixer2(self, block, ctx):
+        return self.mix.mixer_rows2(block, ctx.gdn_phase) if self.kind == "gdn" else self.mix.mixer_rows2(block)
+
+    def set_position2(self, pos):
+        if self.kind == "qsa" and self.owns_inputs:
+            self.mix.set_pos2(pos, self.cos, self.sin)
+
+    def restore_rows2(self):
+        if self.kind == "gdn":
+            self.mix.restore_rows2()
+
     def hc_read(self, which, R):
         return self.hc[which].read(R)
 
