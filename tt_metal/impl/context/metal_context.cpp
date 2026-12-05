@@ -146,8 +146,8 @@ void MetalContext::initialize(
     if (MetalEnvAccessor(*env_).impl().consume_force_reinit()) {
         force_reinit_ = true;
     }
-    // After an L1 ECC halt, tear down so the dispatch cores stuck on the halted worker are reset.
-    if (l1_ecc_halt_detected()) {
+    // After a device error, tear down so the dispatch cores stuck on the failed worker are reset.
+    if (device_error_detected()) {
         force_reinit_ = true;
     }
 
@@ -193,7 +193,7 @@ void MetalContext::initialize(
         }
     }
     // run_launch_phase below releases any BRISC still halted and zeroes every halt record.
-    set_l1_ecc_halt_detected(false);
+    clear_device_error();
 
     initialized_ = true;
 
@@ -814,6 +814,26 @@ bool MetalContext::is_coord_in_range(CoreCoord coord, CoreType core_type) {
     CoreCoord virtual_coord = get_cluster().get_virtual_coordinate_from_logical_coordinates(id, coord, core_type);
     return get_cluster().is_ethernet_core(virtual_coord, id) || get_cluster().is_worker_core(virtual_coord, id) ||
            get_cluster().is_dram_core(virtual_coord, id) || get_cluster().is_dispatch_core(virtual_coord, id);
+}
+
+void MetalContext::report_device_error(const std::string& message) {
+    log_error(tt::LogMetal, "{}", message);
+    std::lock_guard<std::mutex> lock(device_error_mutex_);
+    if (!device_error_detected_.load(std::memory_order_relaxed)) {
+        device_error_message_ = message;
+        device_error_detected_.store(true, std::memory_order_release);
+    }
+}
+
+std::string MetalContext::device_error_message() const {
+    std::lock_guard<std::mutex> lock(device_error_mutex_);
+    return device_error_message_;
+}
+
+void MetalContext::clear_device_error() {
+    std::lock_guard<std::mutex> lock(device_error_mutex_);
+    device_error_message_.clear();
+    device_error_detected_.store(false, std::memory_order_release);
 }
 
 void MetalContext::on_dispatch_timeout_detected() {

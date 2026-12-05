@@ -22,6 +22,7 @@
 #include "internal/profiler/perf_counters.hpp"
 #include "internal/profiler/tile_counters.hpp"
 #include "hostdev/dev_msgs.h"
+#include "hostdev/device_events.h"
 #include "hostdev/l1_ecc_halt_constants.h"
 #include "internal/risc_attribs.h"
 #include "internal/circular_buffer_interface.h"
@@ -228,9 +229,46 @@ inline __attribute__((always_inline)) void clear_l1_ecc_error() {
     *ecc_ctrl = l1_ecc_ctrl_armed;
 }
 
-// Records the ECC state for the host and halts the core until the next device open releases it.
+// Announces the halt record to ARC with one PMM message on BRISC_WR_CMD_BUF. NCRISC uses that buffer only when both
+// kernels share one NOC (SHARED_DISJOINT_TRAFFIC) and NCRISC writes; a halt during one of its writes can then lose the
+// message or misdirect the write, and the waits' halt-record scan still finds the halt. The interrupted code may have
+// changed the MID registers and source coordinate, so they are reprogrammed.
+inline __attribute__((always_inline)) void send_pmm_message(tt_l1_ptr l1_ecc_halt_slot_t* slot) {
+    const uint32_t noc = noc_index;
+    constexpr uint32_t cmd_buf = BRISC_WR_CMD_BUF;
+    // ARC takes tile records only with NOC translation on, and without it ARC is not at (8, 0) on NOC1.
+    if (((NOC_CMD_BUF_READ_REG(noc, 0, NOC_CFG(NIU_CFG_0)) >> NIU_CFG_0_NOC_ID_TRANSLATE_EN) & 0x1) == 0) {
+        return;
+    }
+    // The PMM picks the mailbox word from the NOC0 x/y in the message, whichever NOC carries it. These are the core's
+    // physical coordinates, NOC0's NOC_NODE_ID; my_x and my_y are translated.
+    const uint32_t node_id = NOC_CMD_BUF_READ_REG(0, 0, NOC_NODE_ID);
+    slot->pmm_message = arc_pmm_record_message(
+        node_id & NOC_NODE_ID_MASK, (node_id >> NOC_ADDR_NODE_ID_BITS) & NOC_NODE_ID_MASK, MEM_L1_ECC_HALT_BASE);
+    // Read back and fence so the record and message stores reach L1 before the NoC reads them.
+    (void)slot->pmm_message;
+    asm volatile("fence" ::: "memory");
+    while (!noc_cmd_buf_ready(noc, cmd_buf));
+    NOC_CMD_BUF_WRITE_REG(noc, cmd_buf, NOC_TARG_ADDR_MID, 0);
+    NOC_CMD_BUF_WRITE_REG(noc, cmd_buf, NOC_RET_ADDR_MID, 0);
+    noc_cmd_buf_set_targ_addr_coordinate(noc, cmd_buf, NOC_XY_COORD(my_x[noc], my_y[noc]));
+    ncrisc_noc_fast_write<DM_DEDICATED_NOC, /*use_trid=*/true, /*update_counter=*/false>(
+        noc,
+        cmd_buf,
+        reinterpret_cast<uint32_t>(&slot->pmm_message),
+        NOC_XY_ADDR(arc_noc_x, arc_noc_y, arc_pmm_message_addr),
+        sizeof(slot->pmm_message),
+        NOC_UNICAST_WRITE_VC,
+        /*mcast=*/false,
+        /*linked=*/false,
+        /*num_dests=*/1,
+        /*multicast_path_reserve=*/false);
+}
+
+// Records the ECC state for the host and ARC, and halts the core until the next device open releases it.
 inline __attribute__((always_inline, noreturn)) void halt_on_ecc_error(uint32_t last_l1_error_banks_0_15) {
     tt_l1_ptr l1_ecc_halt_slot_t* const slot = reinterpret_cast<tt_l1_ptr l1_ecc_halt_slot_t*>(MEM_L1_ECC_HALT_BASE);
+    slot->record.type = DEVICE_EVENT_L1_ECC_HALT;
     slot->record.ecc_ctrl = *reinterpret_cast<volatile tt_reg_ptr uint32_t*>(RISCV_DEBUG_REG_ECC_CTRL);
     slot->record.l1_counts = read_ecc_view(EccView::L1_COUNTS);
     slot->record.last_l1_error_banks_0_15 = last_l1_error_banks_0_15;
@@ -240,8 +278,11 @@ inline __attribute__((always_inline, noreturn)) void halt_on_ecc_error(uint32_t 
     // A valid last error here is in a populated row and is treated as a DBE: a DBE in the last error's word interrupts
     // without counting, so the DBE count can be 0. Without one, IRQ 3 came from another source (the watchdog).
     bool l1_dbe = last_l1_error_banks_0_15 & ECC_LAST_ERR_VALID_MASK;
+    // The host takes a known reason, and ARC a set magic, as a complete record.
     slot->record.reason = l1_dbe ? L1_ECC_HALT_REASON_DBE : L1_ECC_HALT_REASON_UNEXPECTED;
+    slot->record.magic = tile_event_record_magic;
     WAYPOINT("ECCH");
+    send_pmm_message(slot);
     while (true) {
     }
 }
