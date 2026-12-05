@@ -12,7 +12,7 @@
 #include <memory>
 #include <set>
 #include <optional>
-#include <sstream>
+#include <type_traits>
 #include <stdexcept>
 #include <string>
 #include <tuple>
@@ -409,14 +409,16 @@ std::vector<RankBindingConfig> extract_rank_bindings(
 }
 
 /**
- * @brief Collect one string from every MPI rank on rank 0, indexed by rank; other ranks get an empty vector.
+ * @brief Collect one list from every MPI rank on rank 0, indexed by rank; other ranks get an empty vector.
  *
- * Every rank must call this, even with an empty string. gather needs the same length from every rank, so each string is
+ * Every rank must call this, even with an empty list. gather needs the same length from every rank, so each list is
  * padded to the longest one and cut back to its own length on rank 0.
  */
-std::vector<std::string> gather_strings_to_root(
+template <typename T>
+std::vector<std::vector<T>> gather_to_root(
     const std::shared_ptr<tt::tt_metal::distributed::multihost::DistributedContext>& distributed_context,
-    const std::string& mine) {
+    const std::vector<T>& mine) {
+    static_assert(std::is_trivially_copyable_v<T>);
     using namespace tt::tt_metal::distributed::multihost;
     constexpr int root_rank = 0;
     const auto world_size = static_cast<std::size_t>(*distributed_context->size());
@@ -432,21 +434,32 @@ std::vector<std::string> gather_strings_to_root(
     const std::size_t width = *std::max_element(sizes.begin(), sizes.end());
 
     const bool is_root = *distributed_context->rank() == root_rank;
-    std::string padded = mine;
+    std::vector<T> padded = mine;
     padded.resize(width);
-    std::string all(is_root ? width * world_size : 0, '\0');
+    std::vector<T> all(is_root ? width * world_size : 0);
     if (width > 0) {
         distributed_context->gather(
-            ttsl::as_writable_bytes(ttsl::Span<char>(padded.data(), padded.size())),
-            ttsl::as_writable_bytes(ttsl::Span<char>(all.data(), all.size())),
+            ttsl::as_writable_bytes(ttsl::Span<T>(padded.data(), padded.size())),
+            ttsl::as_writable_bytes(ttsl::Span<T>(all.data(), all.size())),
             Rank{root_rank});
     }
     if (!is_root) {
         return {};
     }
-    std::vector<std::string> gathered;
+    std::vector<std::vector<T>> gathered;
     for (std::size_t r = 0; r < world_size; ++r) {
-        gathered.push_back(all.substr(r * width, sizes[r]));
+        const auto first = all.begin() + static_cast<std::ptrdiff_t>(r * width);
+        gathered.emplace_back(first, first + static_cast<std::ptrdiff_t>(sizes[r]));
+    }
+    return gathered;
+}
+
+std::vector<std::string> gather_strings_to_root(
+    const std::shared_ptr<tt::tt_metal::distributed::multihost::DistributedContext>& distributed_context,
+    const std::string& mine) {
+    std::vector<std::string> gathered;
+    for (const auto& chars : gather_to_root(distributed_context, std::vector<char>(mine.begin(), mine.end()))) {
+        gathered.emplace_back(chars.begin(), chars.end());
     }
     return gathered;
 }
@@ -522,20 +535,11 @@ std::vector<int> usable_logical_cores(const std::string& exclude) {
 std::map<std::string, std::vector<int>> gather_host_cores(
     const std::shared_ptr<tt::tt_metal::distributed::multihost::DistributedContext>& distributed_context,
     const std::string& exclude) {
-    std::string mine = get_actual_hostname("localhost");
-    for (int core : usable_logical_cores(exclude)) {
-        mine += " " + std::to_string(core);
-    }
+    const auto hostnames = gather_strings_to_root(distributed_context, get_actual_hostname("localhost"));
+    auto cores = gather_to_root(distributed_context, usable_logical_cores(exclude));
     std::map<std::string, std::vector<int>> host_cores;
-    for (const auto& entry : gather_strings_to_root(distributed_context, mine)) {
-        std::istringstream fields(entry);
-        std::string hostname;
-        fields >> hostname;
-        std::vector<int> cores;
-        for (int core = 0; fields >> core;) {
-            cores.push_back(core);
-        }
-        host_cores.emplace(hostname, std::move(cores));
+    for (std::size_t r = 0; r < hostnames.size(); ++r) {
+        host_cores.emplace(hostnames[r], std::move(cores[r]));
     }
     return host_cores;
 }
