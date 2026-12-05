@@ -92,6 +92,9 @@ class Opts:
         self.gr_mid = (
             True  # GR middle as one kernel (kernels/prefill/pf_grm: d -> h16 = silu(d / 4), c = 2 sigmoid(d / 4))
         )
+        # GDN chunk rule with the recurrent state in fp32 (tt/gdn_chunk.py: the op's prep prim + our scan kernel);
+        # the stock op's TF32 state decay drifts over long prompts (doc/PREFILL.md)
+        self.gdn_fp32_state = False
         self.topology = ttnn.Topology.Linear
         for k, v in kw.items():
             assert hasattr(self, k), k
@@ -473,7 +476,16 @@ class Prefill:
         beta = ttnn.reshape(beta, (1, Sp, 8))
         g = ttnn.reshape(g, (1, Sp, 8))
         eye, tril, ones, masks = self.consts
-        o, fs = ttnn.transformer.chunk_gated_delta_rule(
+        if self.o.gdn_fp32_state and not hasattr(self, "gdnc"):
+            from models.autoports.qwen_qwen4_35b_a3b.tt.gdn_chunk import GdnChunkFp32
+
+            self.gdnc = GdnChunkFp32(self.mesh)
+        gdn_rule = (
+            (lambda *t, **kw: self.gdnc.run(*t[:5], cs["S"], self.consts))
+            if self.o.gdn_fp32_state
+            else ttnn.transformer.chunk_gated_delta_rule
+        )
+        o, fs = gdn_rule(
             q,
             k,
             v,

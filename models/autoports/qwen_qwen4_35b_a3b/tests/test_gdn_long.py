@@ -61,13 +61,21 @@ def main():
             "c8192_phased_horner": (8192, dict(program_config=ph(), wy_inverse=wy.HORNER)),
             "c8192_noconsts": (8192, dict(consts=False)),
             "c8192_cs64": (8192, dict(consts=False, chunk_size=64)),
+            "ours_c8192": (8192, dict(ours=True)),  # tt/gdn_chunk.py (Opts.gdn_fp32_state)
+            "ours_c1024": (1024, dict(ours=True)),
         }
+        gdnc = None
         for name, (CL, kw) in V.items():
             if a.variants and name not in a.variants:
                 continue
             kw = dict(kw)
             use_c = kw.pop("consts", True)
             cs = kw.pop("chunk_size", 32)
+            ours = kw.pop("ours", False)
+            if ours and gdnc is None:
+                from models.autoports.qwen_qwen4_35b_a3b.tt.gdn_chunk import GdnChunkFp32
+
+                gdnc = GdnChunkFp32(mesh)
             S = up(torch.zeros(1, 8, 128, 128), ttnn.float32)
             out = {}
             try:
@@ -80,7 +88,10 @@ def main():
                     b = up(d["beta"][sl][None].contiguous(), ttnn.float32)
                     if use_c:
                         kw.update(eye=consts[0], tril=consts[1], ones=consts[2], masks=consts[3])
-                    o, S1 = T.chunk_gated_delta_rule(q, k, v, g, b, scale=128**-0.5, initial_state=S,
+                    if ours:
+                        o, S1 = gdnc.run(q, k, v, g, b, S, consts)
+                    else:
+                        o, S1 = T.chunk_gated_delta_rule(q, k, v, g, b, scale=128**-0.5, initial_state=S,
                                                      output_final_state=True, chunk_size=cs, output_head_major=True,
                                                      **kw)  # fmt: skip
                     for t in (q, k, v, g, b, o, S):
@@ -99,6 +110,23 @@ def main():
             for n, r in out.items():
                 print(f"{name:20s} n {n:6d}: S rel vs fp32 ref {r['ref']:.5f}, vs bf16-qkv ref {r['ref16']:.5f}; "
                       f"per head {r['heads16']}", flush=True)  # fmt: skip
+        if (
+            gdnc is not None
+        ):  # o of one 2048-token call from zero state: ours vs the stock op (state drift is small here)
+            sl = slice(0, 2048)
+            args = [up(d[n][sl][None].contiguous(), ttnn.bfloat16) for n in ("q", "k", "v")]
+            args += [up(d[n][sl][None].contiguous(), ttnn.float32) for n in ("g", "beta")]
+            S = up(torch.zeros(1, 8, 128, 128), ttnn.float32)
+            o1, f1 = gdnc.run(*args, S, consts)
+            o2, f2 = T.chunk_gated_delta_rule(*args, scale=128**-0.5, initial_state=S, output_final_state=True,
+                                              chunk_size=32, output_head_major=True, eye=consts[0], tril=consts[1],
+                                              ones=consts[2], masks=consts[3])  # fmt: skip
+            h = lambda t: ttnn.to_torch(ttnn.get_device_tensors(t)[0]).float()  # noqa: E731
+            r = dict(o=rel(h(o1), h(o2)), S=rel(h(f1), h(f2)))
+            print(f"one 2048 call, ours vs stock: o rel {r['o']:.2e}, S rel {r['S']:.2e}")
+            res["ours_vs_stock_2048"] = r
+            ok = r["o"] < 1e-2
+            print("PASS" if ok else "FAIL")
     finally:
         close_mesh(mesh)
     if a.out:
