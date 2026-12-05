@@ -82,6 +82,25 @@ Looks made so far (AI looks, no person; self-test sheets of seed 44 from task 13
   but still no single strands. Console's pose differs (arm reaching left) but the fur stays inside the window.
 - frames 0-11, served on top and the forward from 0.279 below: same pose at frames 0-2, no jump on seed 44.
 
+## Run 4855 (07:20-07:35 PST 12-05): web-served rows, wait probe
+
+- Housekeeping update of 07:20 PST: nothing was uncommitted (`tp-commit --check` listed none).
+- Cell `web-served`: no clip rendered. Rows are measured on the chat's own clips made through serving
+  (`/home/smarton/chat-run/cbench.sh`: `oe` = h3-10eros start-picture web job, `oe4` = first+last frame at 4 steps,
+  the stream shape), serving's own export, same tool call as the fur rows. Script `web1332.sh`; table
+  `/home/smarton/fasth3/private/blur-olderos/TABLE-WEB.txt`; rows in `fur/oe*-s*.txt` and `pf16/oe*-s*.txt`.
+  Fur window, frames 8 / 24 / 120, fur flicker (line 2.09 / 2.15 / 2.01; Console 2.39 / 2.45 / 2.31, 2.07):
+  web job, start picture 1.03 / 1.08 / 1.38, flicker 4.94; first+last frame 4 steps 1.20 / 1.36 / 1.12, 1.41;
+  stream clip 1.22 / 1.34 / 1.09, 1.38. Whole frame: web job 0.91 / 0.87 / 0.67, flicker 2.28 (Console 0.82);
+  first+last 4 steps 0.94 / 0.95 / 0.82, 1.16. These match the chat's own summary.json and its fur row (1.03 / 1.08 / 1.38).
+  Our own served arm `sv` (raw export) reads 1.20 / 1.45 / 1.13 in the fur window: it reproduces serving's first+last-frame clip.
+  The start-picture web job is the worst old Eros row: lower detail at frames 8 and 24 and 2.4 times Console's fur flicker.
+  No step count was read from a job record: task 1311 read 4 forwards for both from serving's code.
+- Wait probe `tt-project/t1332/wait1332.sh`: passes when the post step and the progress reporter of run 4831 ended,
+  or when a chain driver is gone without its `.done` marker (then: read the chain's log and the broker log first).
+- 07:28 PST: jobs 759 and 760 still queued, 2nd and 3rd behind running 757 (FastH3 task 1321) and 758 (another
+  project). `WAIT20:` note sent.
+
 ## Next step (the wake)
 
 1. `ls tt-project/t1332/*.done`; `cat` them (rc); if a chain failed, read its broker log first (last 20 lines, first error line).
@@ -92,3 +111,4 @@ Looks made so far (AI looks, no person; self-test sheets of seed 44 from task 13
 5. Write the hand-off message (at most 30 lines), cells: olderos-read, rule, fl-served, web-served, fl-regrid-4, fl-p279-hifi,
    fl-two-low, sharpen-measure, recommendation; unrunnable: fl-2p-4p3, fl-2p-3p1, fl-2p-card-sampler, web-2p-8p3 (NO2P).
 6. `ttp obligation receipt o496 "<evidence>"` once the message is checked. A note to sulphur only for an arm passing every row.
+7. The message's `web-served` cell comes from TABLE-WEB.txt (above); say the rows are serving's own export of the chat's clips.
