@@ -314,6 +314,35 @@ Gap by part at 32768 (s, profiled | floor s | x floor):
 At 4096: experts path 0.255, GR + inject 0.177, QSA 0.129, GDN 0.080, CCL 0.067, router + shared 0.064, PLE 0.013.
 1048576 is not supported (prefill chunks up to 8192 + QSA paged cache; the 1M context is a decode-only run_spec item).
 
+## 32K FPU-util breakdown (2026-12-05, CPU-only: from the newest profile at today's defaults)
+Source: pf_gdn7 (ec42d2f5a00, test_prefill_speed --len 32768 --chunk 8192 --ple dev --prof, gdn_fp32_state=1 = today's
+default): unprofiled 4.263 s (today's base: 4.235 s, pf_gdnspeed18), profiled 4.995 s (device sync per stage, so parts
+sum above the plain run; scale x0.85 for unprofiled shares). FPU floor 166 ms (Floors table): util 3.9%.
+GDN core split from test_gdn_chunk_time (8192-token call, one chip): phased 2.587 ms x 4 chunks x 30 layers = 0.31 s.
+| stage | profiled s | FPU floor ms | x floor | what is in it |
+|---|---|---|---|---|
+| QSA (10 layers) | 1.411 | 25.3 (proj 15.4, attn 8.8, indexer 1.1) | 56 | SDPA dense masked ~47%, select + mask ~23%, cache writes + K/V gather ~12%, proj + o_proj ~9%, scores ~6% (per-op shares from the 32K one-shot QSA op table) |
+| MoE experts path | 1.142 | 54.2 | 21 | kernel 0.557 (half DRAM: every item reloads its expert's weights), combine 0.220, host tables 0.188, host items 0.141, xrm 0.036 |
+| GR (2 per layer) + inject | 0.942 | 19.2 | 49 | GR 0.676 (head / mid / tail kernels + ttnn norms, glue, 2 matmuls), inject 0.266 |
+| GDN (30 layers) | 0.659 | 59.5 | 11 | core 0.31 (floor 5.1: 61x; fused at 8192 -> 0.19) + projections / conv / norm / gate 0.35 (floor 54.4: 6.4x) |
+| CCL (all-gather x, reduce-scatter y) | 0.478 | - (no FPU) | | ~200 MB/chip/layer at 32K (2 ops x 3/4 x 32768 x 2048 x 2 B) -> ~17 GB/s effective; stock ttnn ops |
+| router + top-8 + shared expert | 0.254 | 7.9 | 32 | route 0.176, shared 0.078 |
+| PLE (layer 1) | 0.079 | - | | |
+Dense projections are inside the rows above: GDN projections ~6x, QSA proj + o_proj ~6x (12 vs 1.9 ms/layer one-shot),
+the shared expert inside the experts kernel; they are the closest stages to their floors. The gap is everything else.
+Top fixes (bound = the stage at ~2-3x its floor, unprofiled seconds at 32K; hours by the speed-skill table):
+| # | fix | bound | est h |
+|---|---|---|---|
+| 0 | gdn_fused + min 3072 (built, gated; flip after swe100) | -0.13 (measured) | 0.2 |
+| 1 | MoE: device routing plan (tables / items built on device from the device top-8, no host round trip) + experts kernel items grouped per expert so each expert's weights stream once per chunk (32K: ~7.6 ms of bytes) + combine folded into the kernel's write-back | -0.6 (tables + items 0.33, kernel 0.557 -> ~0.2, combine 0.22 -> ~0.05) | 5-7 |
+| 2 | GR + inject as one program per GR (norms, both matmuls, tail, inject; x stays in L1 per row block) | -0.6 (0.94 -> ~0.15-0.3; floor 19 ms) | 5-6 (new fused kernel ~2.5-3 + gates) |
+| 3 | QSA: flash-style SDPA reading the selection bits directly (no dense mask, no mask build) + a pooling / paged K-V read in place of the gathers | -0.5 to -0.7 (SDPA + mask + gathers ~1.0 s of the 1.41 -> ~0.3) | 8-12 (designed earlier, est 8-12) |
+Also: CCL overlapped with the GR / GDN projections (own fabric kernels; bound -0.4, ~4-8 h); the opt-in SDPA
+fp32acc / exp-approx switches (32K SDPA 57.5 -> 36 ms/layer, ~-0.15 s) are accuracy-for-speed and need KL first.
+With 0-3: ~4.2 -> ~2.3 s at 32K, FPU util ~7%. Past ~10% needs every stage within ~3x of its floor, i.e. the
+prefill layer as one fused program per layer type (the decode MK design), not per-stage kernels.
+To refine after swe100 (one ~10 min job): op-level split inside GR and the GDN projections (--prof stages are coarse).
+
 ## Op table (ms per layer, profiled with a device sync per stage: 32768 tokens one chunk | 2048 at 4096 context)
 | op | 32K | 2K | floor 32K | why not fused / next |
 |---|---|---|---|---|
