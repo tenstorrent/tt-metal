@@ -976,15 +976,19 @@ TEST(FabricGraphPerimeter, NoLinksNoPorts) {
 const auto kP300 = tt::tt_metal::ClusterType::P300;
 
 // with_vc1: the fabric also carries VC1 (a domain of several meshes). domain_planes: the domain routes on its first
-// planes only (fewer routing planes than its chips have links)
+// planes only (fewer routing planes than its chips have links). down_past_chip_planes: keep down links on planes the
+// chip doesn't route on, as on a chip routing more planes than this model's two (relay chains need one)
 Lowered lower_with_perimeter(
     const std::vector<UnusedLink>& links,
     bool with_vc1 = false,
-    uint32_t domain_planes = std::numeric_limits<uint32_t>::max()) {
+    uint32_t domain_planes = std::numeric_limits<uint32_t>::max(),
+    bool down_past_chip_planes = false) {
     MeshGraph mesh_graph(kP300, metal_mgd("p300_mesh_graph_descriptor.textproto").string());
     auto ports = ports_from_mesh_graph(mesh_graph, {});
     std::erase_if(ports, [&](const Port& p) { return p.plane >= domain_planes; });
-    const auto open = ports_from_perimeter(perimeter_ports(links, ports, mesh_graph, Topology::Mesh));
+    const auto open = ports_from_perimeter(
+        perimeter_ports(links, ports, mesh_graph, Topology::Mesh),
+        down_past_chip_planes ? std::vector<Port>{} : ports);
     ports.insert(ports.end(), open.begin(), open.end());
     auto vc_config = vc2_only();
     vc_config.vc2_forwards = true;
@@ -1149,7 +1153,9 @@ TEST(FabricGraphRelay, DownLinkRouterRelaysEverySender) {
 }
 
 TEST(FabricGraphRelay, ChainEndsAtTheLiveLink) {
-    const auto [ports, g, rules] = lower_with_perimeter(chip0_north({true, false, false}));
+    const auto [ports, g, rules] = lower_with_perimeter(
+        chip0_north({true, false, false}), /*with_vc1=*/false, std::numeric_limits<uint32_t>::max(),
+        /*down_past_chip_planes=*/true);
     const auto p0 = *g.find_router("m0.c0.N.p0");
     const auto p1 = *g.find_router("m0.c0.N.p1");
     for (const auto& [from, to] : relays_from(g, "m0.c0.N.p2")) {
@@ -1436,7 +1442,9 @@ TEST(FabricGraphScatter, NoDownLinkNoScatter) {
 
 TEST(FabricGraphScatter, OnlyTheRouterRelayingDirectlyIsAPartner) {
     // p1 relays into p0, p2 into p1 (the domain has planes 0 and 1): p0 scatters onto plane 1 only, p2 lands nothing
-    const auto [ports, g, rules] = lower_with_perimeter(chip0_north({true, false, false}));
+    const auto [ports, g, rules] = lower_with_perimeter(
+        chip0_north({true, false, false}), /*with_vc1=*/false, std::numeric_limits<uint32_t>::max(),
+        /*down_past_chip_planes=*/true);
     EXPECT_EQ(vc2_producers(g, "m0.c0.E.p1", "N"), (std::set<std::string>{"m0.c0.N.p0"}));
     EXPECT_EQ(vc2_turns_out(g, "m0.c0.N.p0"), 2u);
     EXPECT_EQ(vc2_turns_out(g, "m0.c0.N.p1"), 0u);
@@ -1445,18 +1453,15 @@ TEST(FabricGraphScatter, OnlyTheRouterRelayingDirectlyIsAPartner) {
 }
 
 // RP_MM_2, the side routing on as many planes as it has live links: the domain routes on plane 0 only and plane 1's
-// link is down. Its sender narrows like any (plane 1's router relays into plane 0's), and its receiver passes through:
-// plane 1 has no domain router here, so the live router lands only on its own plane and nothing splits.
+// link is down. Both directions pass through: the down link takes plane 1, which the chip doesn't route on, so it has
+// no router and relays nothing; the live router lands only on its own plane and nothing splits.
 TEST(FabricGraphScatter, DomainOnFewerPlanesPassesThrough) {
     const auto [ports, g, rules] =
         lower_with_perimeter({unused(0, 8, 7), down(0, 9, 7)}, /*with_vc1=*/false, /*domain_planes=*/1);
     EXPECT_FALSE(g.find_router("m0.c0.E.p1").has_value()) << "the domain routes on plane 0 only";
-    const auto relaying = g.find_router("m0.c0.N.p1");
-    ASSERT_TRUE(relaying.has_value());
-    EXPECT_EQ(g.routers[*relaying].port.relay_plane, std::optional<uint32_t>{0});
+    EXPECT_FALSE(g.find_router("m0.c0.N.p1").has_value()) << "the down link is past the chip's planes";
     EXPECT_EQ(vc2_producers(g, "m0.c0.E.p0", "N"), (std::set<std::string>{"m0.c0.N.p0"}));
     EXPECT_EQ(vc2_turns_out(g, "m0.c0.N.p0"), 1u) << "no partner plane to scatter onto";
-    EXPECT_EQ(vc2_turns_out(g, "m0.c0.N.p1"), 0u);
     EXPECT_TRUE(relays_from(g, "m0.c0.N.p0").empty()) << "the live router neither relays nor splits";
     EXPECT_TRUE(find_problems(g, *rules, ValidationLimits{}).empty());
 }
@@ -1539,14 +1544,14 @@ TEST(FabricGraphSplit, TwoAuxRoutersPairWithTheOwnersInPlaneOrder) {
     EXPECT_TRUE(find_problems(g, *rules, ValidationLimits{}).empty());
 }
 
-TEST(FabricGraphSplit, AnOwnerThatScattersTakesNoSplit) {
-    // plane 1 is down and relays into plane 0, which scatters onto plane 1: plane 0 splits onto no aux router (its VC0
-    // downstream register is the scatter's), so planes 2 and 3 land only for their own chip
+TEST(FabricGraphSplit, ADownLinkPastTheChipsPlanesHasNoRouter) {
+    // chans 8, 10, 11 live and 9 down, on a chip routing two planes: the live links take planes 0..2 and the down one
+    // plane 3, past the chip's planes, so it has no router and relays nothing; plane 2 is an aux router taking plane
+    // 0's split. (A side never has both a down link on a routed plane and an aux router.)
     const auto [ports, g, rules] = lower_with_perimeter(chip0_north({true, false, true, true}));
-    EXPECT_TRUE(splits_of(g).empty());
-    EXPECT_EQ(vc2_turns_out(g, "m0.c0.N.p0"), 2u) << "plane 0 still scatters";
-    EXPECT_EQ(vc2_turns_out(g, "m0.c0.N.p2"), 0u);
-    EXPECT_EQ(vc2_turns_out(g, "m0.c0.N.p3"), 0u);
+    EXPECT_FALSE(g.find_router("m0.c0.N.p3").has_value());
+    ASSERT_TRUE(g.find_router("m0.c0.N.p2").has_value());
+    EXPECT_EQ(splits_of(g).size(), 1u);
     EXPECT_TRUE(find_problems(g, *rules, ValidationLimits{}).empty());
 }
 
