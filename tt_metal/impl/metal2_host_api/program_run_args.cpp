@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cstring>
 #include <functional>
+#include <iterator>
 #include <limits>
 #include <set>
 #include <span>
@@ -23,6 +24,8 @@
 #include <tt-metalium/experimental/per_core_allocation/buffer.hpp>
 #include <tt-metalium/experimental/prefetcher_pipe.hpp>
 #include <tt-metalium/memory/buffer/mesh_buffer.hpp>
+#include <tt-metalium/memory/buffer/buffer_distribution_spec.hpp>
+#include <tt-metalium/mesh/allocator.hpp>
 #include <tt_stl/fmt.hpp>
 #include "impl/sram_arena/sram_arena_impl.hpp"
 #include "impl/kernels/kernel.hpp"
@@ -947,6 +950,31 @@ void PatchPerNodeAddressRta(
         });
 }
 
+// The bank index a node gets for a tensor of which it holds no bank. Matches tensor_accessor::kNoBankIndex on the
+// device.
+constexpr uint32_t kNoBankIndex = 0xFFFFFFFFu;
+
+// Write each node's bank index for the tensor bound to `handle` into the RTA buffer of every node `kernel` runs on,
+// at the handle's bank_index_rta_offset. A node's bank index is its position in the shard grid for a sharded tensor,
+// and its L1 bank for an interleaved tensor.
+// Pre-condition: handle.bank_index_rta_offset is set, and the tensor is stored in L1.
+void PatchBankIndexRta(
+    Kernel& kernel, const TensorBindingHandle& handle, const MeshTensor& tensor, std::string_view kernel_name) {
+    // The shard grid of the bound tensor's TensorSpec is the one whose bank coordinates the device has.
+    const BufferShardingArgs sharding_args = tensor.tensor_spec().compute_buffer_sharding_args();
+    const std::optional<BufferDistributionSpec>& bds = sharding_args.buffer_distribution_spec();
+    const Allocator& allocator = *tensor.mesh_buffer().get_reference_buffer()->allocator();
+    WritePerNodeBindingRtaWord(
+        kernel, handle, *handle.bank_index_rta_offset / sizeof(uint32_t), kernel_name, [&](const CoreCoord& node) {
+            if (!bds.has_value()) {
+                return allocator.get_bank_ids_from_logical_core(BufferType::L1, node).at(0);
+            }
+            const std::vector<CoreCoord>& cores = bds->cores();
+            const auto it = std::ranges::find(cores, node);
+            return it == cores.end() ? kNoBankIndex : static_cast<uint32_t>(std::distance(cores.begin(), it));
+        });
+}
+
 // Write the per-node RTA words of each TensorBinding of `kernel` into the RTA buffer of every node the kernel
 // runs on. Bindings whose tensor is absent from tensor_by_param are left untouched unless require_all is set
 // (partial updates omit them).
@@ -957,14 +985,19 @@ void PatchPerNodeBindingRtas(
     std::string_view kernel_name,
     bool require_all) {
     for (const auto& handle : kernel.tensor_binding_handles()) {
-        if (!handle.is_per_node) {
+        if (!handle.is_per_node && !handle.bank_index_rta_offset.has_value()) {
             continue;
         }
         const MeshTensor* tensor = FindBoundTensor(handle, tensor_by_param, require_all);
         if (tensor == nullptr) {
             continue;
         }
-        PatchPerNodeAddressRta(kernel, handle, *tensor, kernel_name);
+        if (handle.is_per_node) {
+            PatchPerNodeAddressRta(kernel, handle, *tensor, kernel_name);
+        }
+        if (handle.bank_index_rta_offset.has_value()) {
+            PatchBankIndexRta(kernel, handle, *tensor, kernel_name);
+        }
     }
 }
 

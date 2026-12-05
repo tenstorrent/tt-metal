@@ -144,6 +144,7 @@ ResolvedTensorParameter ResolveTensorParameterStaticCTAs(
 
     ResolvedTensorParameter result{
         .is_per_node = is_per_node,
+        .is_l1 = buffer_type == BufferType::L1,
         .llk_metadata = LLKMetadataFromTensorSpec(spec),
         .region_size_bytes = RegionSizeBytesFromTensorParameter(tensor_parameter, mesh_device)};
     std::vector<uint32_t>& cta_payload = result.cta_payload;
@@ -245,6 +246,8 @@ ResolvedTensorParameter ResolveTensorParameterStaticCTAs(
 //     is set on a sharded TensorParameter).
 //     A per-node binding instead takes one address slot in each node's RTA buffer, in a section
 //     immediately following the user-named RTAs, and no CRTA words.
+//     In LLK debug mode, an L1 binding also takes one slot in each node's RTA buffer, in the same section,
+//     for the node's bank index of the bound tensor.
 //  4. Record the resulting CRTA buffer layout (the three section sizes) on the output, so
 //     the headergen and runtime can consult it directly instead of re-summing the bindings.
 //
@@ -255,7 +258,8 @@ TensorBindingsForKernel ResolveTensorBindingsForKernel(
     const std::unordered_map<TensorParamName, ResolvedTensorParameter>& resolved_tensor_parameters,
     size_t base_named_crta_words,
     size_t base_named_rta_words,
-    uint32_t base_cta_offset) {
+    uint32_t base_cta_offset,
+    bool llk_debug) {
     TensorBindingsForKernel out;
     out.handles.reserve(kernel.tensor_bindings.size());
 
@@ -286,6 +290,10 @@ TensorBindingsForKernel ResolveTensorBindingsForKernel(
             const uint32_t binding_words = 1u + resolved.extra_crta_words;
             crta_word_index += binding_words;
             binding_section_words += binding_words;
+        }
+        if (llk_debug && resolved.is_l1) {
+            handle.bank_index_rta_offset = static_cast<uint32_t>(rta_word_index * sizeof(uint32_t));
+            ++rta_word_index;
         }
 
         out.cta_words.insert(out.cta_words.end(), binding_ctas.begin(), binding_ctas.end());

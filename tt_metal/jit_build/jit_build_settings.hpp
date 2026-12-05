@@ -104,13 +104,20 @@ inline void emit_semaphore_binding_tokens(std::ostream& os, const std::vector<Se
     os << "}  // namespace sem\n";
 }
 
-// A tensor binding token's constructor arguments: the LLK metadata initializer, then the region size in bytes.
+// A tensor binding token's constructor arguments: the LLK metadata initializer, the region size in bytes, then the
+// byte offset of the node's bank index in the per-node runtime args.
 // The JIT's kernel bindings header and the emulator's both embed this string verbatim.
 inline std::string tensor_binding_token_args(
-    const LLKMetadata& llk_metadata, std::optional<uint32_t> region_size_bytes, tt::ARCH arch) {
+    const LLKMetadata& llk_metadata,
+    std::optional<uint32_t> region_size_bytes,
+    std::optional<uint32_t> bank_index_rta_offset,
+    tt::ARCH arch) {
     const std::string region_size = region_size_bytes.has_value() ? std::to_string(*region_size_bytes) + "u"
                                                                   : std::string("::tensor_accessor::kNoRegionSize");
-    return serialize_llk_metadata(llk_metadata, arch) + ", " + region_size;
+    const std::string bank_index = bank_index_rta_offset.has_value()
+                                       ? std::to_string(*bank_index_rta_offset) + "u"
+                                       : std::string("::tensor_accessor::kNoBankIndexRtaOffset");
+    return serialize_llk_metadata(llk_metadata, arch) + ", " + region_size + ", " + bank_index;
 }
 
 // Metal 2.0: precomputed layout of a kernel's common runtime args (CRTA) buffer.
@@ -286,6 +293,8 @@ public:
     //  - llk_metadata: the operand's host format and tile, baked onto the binding token.
     //  - region_size_bytes: bytes reserved for the tensor in each L1 bank, baked onto the binding token
     //    (std::nullopt when not known at compile time).
+    //  - bank_index_rta_offset: byte offset of the node's bank index in the per-node runtime args, baked onto the
+    //    binding token (std::nullopt when the kernel has no bank index for the binding).
     // (The tensor_parameter_name is also part of TensorBindingHandle, but we don't need it for codegen.)
     virtual void process_tensor_binding_handles(const std::function<void(
                                                     const std::string& accessor_name,
@@ -294,7 +303,8 @@ public:
                                                     uint32_t addr_offset,
                                                     uint32_t num_runtime_field_crta_words,
                                                     const LLKMetadata&,
-                                                    std::optional<uint32_t> region_size_bytes)>&) const {}
+                                                    std::optional<uint32_t> region_size_bytes,
+                                                    std::optional<uint32_t> bank_index_rta_offset)>&) const {}
 
     // Scratchpad binding callback emits the codegen-relevant fields:
     //  - accessor_name: kernel-side identifier, used as the symbol name in the `scratch::` namespace

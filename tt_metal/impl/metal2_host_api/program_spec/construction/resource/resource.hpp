@@ -62,6 +62,9 @@ struct ResolvedTensorParameter {
     // Per-node allocated tensor (see TensorBindingHandle::is_per_node).
     bool is_per_node = false;
 
+    // The tensor is stored in L1 (SRAM) node-local memory.
+    bool is_l1 = false;
+
     // Compile-time LLK metadata derived from the TensorParameter's spec, baked onto the binding token.
     // Always present: a tensor has a dtype and a tile.
     LLKMetadata llk_metadata;
@@ -91,12 +94,14 @@ struct TensorBindingsForKernel {
     KernelRtaLayout rta_layout;
 };
 
+// `llk_debug` is whether the kernel is compiled in LLK debug mode.
 TensorBindingsForKernel ResolveTensorBindingsForKernel(
     const KernelSpec& kernel,
     const std::unordered_map<TensorParamName, ResolvedTensorParameter>& resolved_tensor_parameters,
     size_t base_named_crta_words,
     size_t base_named_rta_words,
-    uint32_t base_cta_offset);
+    uint32_t base_cta_offset,
+    bool llk_debug);
 
 // ----------------------------------------------------------------------------
 // Dataflow buffers (dfb.cpp)
