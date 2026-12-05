@@ -378,12 +378,16 @@ class QsaPrefill:
             loc = ttnn.empty([1, 1, nrows // self.ndev, bw], ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, self.mesh,
                              ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
             io = [scores] + ([dbg] if dbg is not None else []) + [loc]
+            self._mark(None)  # (timing runs: the split's three steps as their own sections)
             ttnn.generic_op(io, self._mesh(lambda c: self._selt_prog(scores, loc, dbg, p0, nvalid, nrows, Tp, gmax, 1,
                                                                      loc, c)))  # fmt: skip
+            self._mark("  split: select own rows")
             allb = ttnn.all_gather(loc, 2, cluster_axis=1, topology=ttnn.Topology.Linear,
                                    memory_config=ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
             ttnn.deallocate(loc)
+            self._mark("  split: all-gather bits")
             ttnn.generic_op([allb, mask], self._selt_prog(None, mask, None, p0, nvalid, nrows, Tp, gmax, 2, allb, 0))
+            self._mark("  split: mask from bits")
             ttnn.deallocate(allb)
             return
         io = [scores if scores is not None else self._dummy()] + ([dbg] if dbg is not None else []) + [mask]
