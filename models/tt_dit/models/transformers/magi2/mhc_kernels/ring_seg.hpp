@@ -64,10 +64,16 @@ template <uint32_t S>
 inline uint32_t mring_hop_mask(uint32_t r, uint32_t h) {
     return (1u << (2 * ((r + S - h) % S))) | (1u << (2 * ((r + h) % S) + 1));
 }
-template <uint32_t S>
+// v2 (EX_STAG 2): the last two deals single hops for class A ({S - 2} at deal S - 2, {S - 1} at S - 1) and class B
+// {S - 1} at S - 1: hops S - 3 and S - 2 complete after deal S - 2, so the last deal holds one hop of work and only
+// one hop's combine follows it (~S / 2 + 1.5 weight reads per expert).
+template <uint32_t S, uint32_t V>
 inline uint32_t stag_mask(uint32_t r, uint32_t g, uint32_t k) {
-    static_assert(S % 2 == 0, "stag: even ring");
+    static_assert(S % 2 == 0 && S >= 4, "stag: even ring");
     uint32_t m = 0;
+    if (V == 2 && (g & 1) && k >= S - 2) {  // A, last two deals: single hops
+        return mring_hop_mask<S>(r, k);
+    }
     if (g & 1) {  // A
         if (k & 1) {
             m = mring_hop_mask<S>(r, k - 1) | mring_hop_mask<S>(r, k);
@@ -82,6 +88,15 @@ inline uint32_t stag_mask(uint32_t r, uint32_t g, uint32_t k) {
         }
     }
     return m;
+}
+
+// the deal after which hop h's y is complete (every expert class)
+template <uint32_t S, uint32_t V>
+inline uint32_t stag_done(uint32_t h) {
+    if (h == S - 1) {
+        return S - 1;
+    }
+    return (V == 2 && h == S - 2) ? S - 2 : h + 1;
 }
 
 // rows of mask's shards

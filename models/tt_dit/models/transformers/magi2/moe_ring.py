@@ -384,7 +384,7 @@ def _build(layout, io, hl, n, d, r_rows, rf, pr, p_chunks, top_k, pack1, c, cst=
         ("EX_R", str(r_rows)), ("EX_SLOTSH", str(SLOTS)), ("EX_READY_SEM", str(SEM_X)), ("EX_RSCR", str(CB_RSCR)),
         ("EX_PLAN_BYTES", str(plan_bytes)), ("EX_HOPG", str(hopg)), ("EX_NPLAN", str(nplan)),
         ("EX_WSOFF_CB", str(CB_WSOFF)), ("EX_MRING", "1"), ("EX_YDONE_SEM", str(SEM_YDONE)),
-        ("EX_STAG", str(int(bool(MR["stag"])))),
+        ("EX_STAG", str(MR["stag"])),
     ] + slow_defs  # fmt: skip
 
     def cb(index, pages, dtype, page, cores):

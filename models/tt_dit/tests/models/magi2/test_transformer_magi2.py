@@ -416,8 +416,8 @@ def test_moe_r2(mesh_device):
             moe_ring.MR["mlast"] = int(rep in (24, 25, 27))  # (24: g170, 25: per hop; accumulators end at the owner)
             moe_ring.MR["cfid"] = 2 if rep in (26, 27) else 4  # (26: g170, 27: g170 + k1; combine at HiFi2)
             moe_ring.MR["dyn"] = int(rep in (28, 29))  # (28: g170, 29: per hop; items in arrival order, bitwise)
-            moe_ring.MR["stag"] = int(rep == 30)  # (ringx 30: separate cores, a deal per hop, staggered windows)
-            if rep == 30:
+            moe_ring.MR["stag"] = {30: 1, 31: 2}.get(rep, 0)  # (ringx 30 / 31: separate cores, staggered windows v1 / v2)
+            if rep in (30, 31):
                 moe_ring.MR["merged"], moe_ring.MR["prow0"], moe_ring.MR["pslow"], moe_ring.MR["crows"] = 0, 0, 0, 0
                 moe_ring.MR["hopg"] = 0xFE
             if rep in (28, 29):
