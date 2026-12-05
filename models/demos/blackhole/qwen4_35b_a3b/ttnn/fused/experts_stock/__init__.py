@@ -19,6 +19,7 @@ from __future__ import annotations
 import functools
 import os
 import time
+import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -262,6 +263,12 @@ class StockExperts:
         the block (P0); pinned = shards prepared outside (the router tail writes them in the layer).  sharded_out: the
         [k,T,H] combine buffer is a HEIGHT_SHARDED L1 tensor, one 32-row shard per core, tilized sharded."""
         assert tail in ("legacy", "lean") and route in ("copy", "pinned")
+        if (
+            wdtype != ttnn.bfloat4_b
+        ):  # measured: the ring program's weight CB is Bfp4_b, bfp8 weights give PCC ~0 and NaN
+            warnings.warn(
+                f"moe_compute is BFP4-only: {wdtype} weights silently compute garbage (b2-experts NEG result)"
+            )
         self.tail, self.route, self.sharded_out, self.ohsd = tail, route, sharded_out, ohsd
         self.mesh, self.geo, self.wdtype = mesh, geo, wdtype
         self.math_fidelity, self.fp32_dest_acc_en = math_fidelity, fp32_dest_acc_en

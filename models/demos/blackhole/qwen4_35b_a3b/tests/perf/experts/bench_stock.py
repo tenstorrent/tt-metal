@@ -153,6 +153,9 @@ try:
             compute_kernel_config=ckc,
         )[0]
         t3 = (1, geo.tokens, geo.top_k)
+        flat = ttnn.reshape(se.out, (geo.top_k * geo.tokens, geo.hidden))
+        lean_tiled = ttnn.tilize(flat, memory_config=se.tile_mem, use_multicore=True)
+        lean_stack = ttnn.experimental.view(lean_tiled, (geo.top_k, 1, geo.tokens, geo.hidden))
         parts = {
             "fill": lambda: ttnn.fill(se.out, 0.0, output_tensor=se.out),
             "idx_to_l1": lambda: ttnn.to_memory_config(ttnn.reshape(se.idx, t3), se.routing_l1),
@@ -165,6 +168,8 @@ try:
             ),
             "fast_reduce_l1_in": lambda: reduce(stack),
             "fast_reduce_dram_in": lambda: reduce(stack_dram),
+            "tilize_lean": lambda: ttnn.tilize(flat, memory_config=se.tile_mem, use_multicore=True),
+            "fast_reduce_lean_in": lambda: reduce(lean_stack),
         }
         for name, fn in parts.items():
             first_ms, med, mn, mx = es.time_trace(mesh, fn, reps=a.reps, windows=a.windows)
@@ -174,13 +179,6 @@ try:
         rows = geo.top_k * geo.tokens
         L1, DR = ttnn.L1_MEMORY_CONFIG, ttnn.DRAM_MEMORY_CONFIG
         flat = ttnn.reshape(se.out, (rows, geo.hidden))
-        shards = rows // 32
-        l1_sharded = ttnn.create_sharded_memory_config(
-            (32, geo.hidden),
-            core_grid=ttnn.CoreGrid(y=1, x=shards),
-            strategy=ttnn.ShardStrategy.HEIGHT,
-            use_height_and_width_as_shard_shape=True,
-        )
         variants = {
             "to_layout_4d_l1": lambda: ttnn.to_layout(
                 ttnn.unsqueeze(se.out, dim=1), ttnn.TILE_LAYOUT, memory_config=L1, pad_value=0.0
@@ -189,10 +187,6 @@ try:
             "tilize_2d_l1": lambda: ttnn.tilize(flat, memory_config=L1, use_multicore=True),
             "tilize_2d_dram": lambda: ttnn.tilize(flat, memory_config=DR, use_multicore=True),
             "tilize_3d_l1": lambda: ttnn.tilize(se.out, memory_config=L1, use_multicore=True),
-            "sharded_in_then_tilize_l1": lambda: ttnn.tilize(
-                ttnn.to_memory_config(flat, l1_sharded), memory_config=l1_sharded, use_multicore=True
-            ),
-            "to_l1_sharded_only": lambda: ttnn.to_memory_config(flat, l1_sharded),
         }
         for name, fn in variants.items():
             try:

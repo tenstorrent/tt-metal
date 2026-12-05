@@ -76,13 +76,16 @@ def test_bfp4_roundtrip_host():
 
 @pytest.mark.skipif(not os.environ.get("QWEN4_B2_DEVICE"), reason="needs a claimed chip (chips.sh run)")
 @pytest.mark.parametrize("which", ["ep4", "ep2tp2"])
-def test_device_pcc(which):
+@pytest.mark.parametrize("cfg", ["p0", "p1"])
+def test_device_pcc(which, cfg):
     """Kernel PCC vs the oracle on the weights as the device holds them (>= 0.999); vs the original bf16 weights BFP4
     adds its own format noise (random gaussian weights: ~0.98), checked at >= 0.975."""
     geo = es.ep4() if which == "ep4" else es.ep2tp2()
     mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 1), trace_region_size=64 << 20)
     try:
-        se = es.StockExperts(mesh, geo)
+        # p0 = as main's block; p1 = lean tail (2-D tilize), pinned L1 routing, sharded L1 combine buffer, 8 output height shards
+        kw = dict(tail="lean", route="pinned", sharded_out=True, ohsd=8) if cfg == "p1" else {}
+        se = es.StockExperts(mesh, geo, **kw)
         for r in es.run_pcc(se, es.routing_cases(geo), repeats=2):
             print(r)
             assert r["finite"] and r["pcc_dev_weights"] >= 0.999 and r["pcc_orig"] >= 0.975, r
