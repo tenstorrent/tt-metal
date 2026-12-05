@@ -15,6 +15,10 @@ void kernel_main() {
     constexpr std::uint32_t intermediate_l1_addr = get_arg(args::intermediate_l1_addr);
     constexpr std::uint32_t size_bytes = get_arg(args::size_bytes);
 
+#if defined(ARCH_QUASAR)
+    // Clean the scratch lines first so no dirty line from before the kernel is written back over the NOC reads.
+    invalidate_l2_cache_range(intermediate_l1_addr, size_bytes);
+#endif
     for (uint32_t id = 0; id < NUM_L1_BANKS; id += 1) {
         uint32_t bank_id;
         bank_id = umodsi3_const_divisor<NUM_L1_BANKS>(id);
@@ -25,8 +29,7 @@ void kernel_main() {
         noc_async_read(noc_addr, intermediate_l1_addr, size_bytes);
         noc_async_read_barrier();
 #if defined(ARCH_QUASAR)
-        // Quasar L1 is cacheable: drop any stale cached copy of the buffer the NOC just filled.
-        invalidate_l1_dcache(intermediate_l1_addr);
+        // Quasar L1 is cacheable: drop any stale cached copy (L2 and every D$) of the buffer the NOC just filled.
         invalidate_l2_cache_range(intermediate_l1_addr, size_bytes);
 #endif
 
