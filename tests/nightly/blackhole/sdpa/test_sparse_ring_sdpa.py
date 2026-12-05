@@ -810,7 +810,8 @@ def test_gqa(runtime, geom, group, block):
 
 def test_gqa_passes(runtime):
     """GQA with each core's Q blocks split into two passes."""
-    case = Case(runtime, ALIGNED["r1024k256"], heads_per_device=8, kv_heads_per_device=2)
+    geo = Geometry(2048, 2048 * MESH_CONFIG.sp_size, 256)  # at least two Q blocks on every core
+    case = Case(runtime, geo, heads_per_device=8, kv_heads_per_device=2)
     mask = make_mask(case.geo, case.S, case.H, density=0.2, seed=36)
     r = case.run(
         *case.inputs(36),
