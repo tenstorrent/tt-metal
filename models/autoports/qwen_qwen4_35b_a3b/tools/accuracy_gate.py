@@ -21,7 +21,7 @@ import torch
 from models.autoports.qwen_qwen4_35b_a3b.reference.accuracy.score import score
 
 REF = "/home/ubuntu/bringup/ref/accuracy"
-V1 = "/home/ubuntu/bringup/ref/accuracy_v1"
+V1 = "/home/ubuntu/bringup/ref/accuracy_v1b"  # emulation at bc68aa0131e (GDN in_proj bf8); accuracy_v1 = pre-fix
 
 
 def subset(v1_path, tt_path, out_path):

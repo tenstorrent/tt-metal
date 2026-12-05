@@ -23,7 +23,8 @@ GR bf16, LM head bf8; whole text, --save-logits, scored with the same scorer aga
   device KL mean <= max(1.25 x v1 KL mean, v1 KL mean + 0.02)  and  device top-1 >= v1 top-1 - 1.5 pt.
 Long (32768 prompt, `long` case; no v1 emulation at 32K): the 32768-65536 bucket's top-1 within 2 pt of the short
 buckets' (same run) and its KL mean similar (<= 1.25 x the short texts' pooled device KL mean). Out of bounds = a
-defect. v1 logits: /home/ubuntu/bringup/ref/accuracy_v1/<text>_dense8_exp8_gr16.pt.
+defect. v1 logits: /home/ubuntu/bringup/ref/accuracy_v1b/<text>_dense8_exp8_gr16.pt (regenerated at bc68aa0131e,
+where the emulation first quantizes the GDN in_proj_{qkv,z,a,b} to bf8 as the device does; see doc/PRECISION.md).
 
 Run: SNAPSHOT=1 tools/devjob.sh gen_acc 7200 python -m models.autoports.qwen_qwen4_35b_a3b.tests.test_generator_accuracy \
        --B 1 --cases reasoning,code,agentic,long

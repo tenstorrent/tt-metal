@@ -83,3 +83,42 @@ most and top-1 -0.5 pt at most. n=512, KL over positions 16..511.
 KL passes, top-1 fails on both texts (-1.8 and -1.0 pt, same sign): rejected, table stays bf16. No outlier-row
 fallback: on 400K random rows the bf8 relative row error is uniform (median 0.0076, p99 0.0093, p99.9 0.0100; crest
 factor p99 3.85), i.e. it is the mantissa width, not a few rows. Run time: 4 streams, 570 s per text.
+
+## Accuracy-gate bounds: v1 emulation regenerated (GDN in_proj bf8)
+
+Until bc68aa0131e, tools/precision_study.py's wclass matched dense weights only by the suffix "_proj.weight". The GDN
+in_proj_{qkv,z,a,b}.weight keys don't end that way, so every v1 emulation so far left them at fp32, while the device
+stores them in bf8. Every other dense and expert weight was checked and was already quantized. The v1 emulation that
+sets the per-text accuracy bounds (tests/test_generator_accuracy.py: device KL mean <= max(1.25 x v1, v1 + 0.02),
+top-1 >= v1 - 1.5 pt) was therefore regenerated at bc68aa0131e (whole texts, --no-fp32, --save-logits,
+/home/ubuntu/bringup/ref/accuracy_v1b; the pre-fix logits stay in accuracy_v1). This is the correct emulation of the
+deployed weights, not a relaxed check. The bounds were fixed before any valid device decode number was scored, and the
+device a1 rerun is scored only against accuracy_v1b (tools/accuracy_gate.py V1).
+
+| text | slice | old v1 KL / top-1 | corrected v1 KL / top-1 |
+|---|---|---|---|
+| reasoning | overall | 0.0254 / 96.9% | 0.0294 / 96.7% |
+| reasoning | 0-512 | 0.1054 / 92.6% | 0.1263 / 91.8% |
+| reasoning | 512-1024 | 0.0035 / 99.0% | 0.0032 / 98.4% |
+| reasoning | 1024-2048 | 0.0080 / 97.4% | 0.0086 / 97.5% |
+| reasoning | 2048-4096 | 0.0064 / 97.8% | 0.0060 / 97.8% |
+| reasoning | assistant | 0.0068 / 97.8% | 0.0070 / 97.7% |
+| code | overall | 0.0125 / 98.1% | 0.0122 / 97.9% |
+| code | 0-512 | 0.0428 / 92.8% | 0.0361 / 93.6% |
+| code | 512-1024 | 0.0098 / 99.4% | 0.0095 / 99.0% |
+| code | 1024-2048 | 0.0057 / 99.1% | 0.0059 / 98.8% |
+| code | 2048-4096 | 0.0074 / 98.9% | 0.0090 / 98.3% |
+| code | assistant | 0.0101 / 98.5% | 0.0107 / 98.2% |
+| agentic | overall | 0.1579 / 89.5% | 0.1621 / 85.7% |
+| agentic | 0-512 | 0.2940 / 82.4% | 0.2993 / 76.1% |
+| agentic | 512-1024 | 0.0006 / 100.0% | 0.0008 / 100.0% |
+| agentic | 1024-2048 | 0.0158 / 97.1% | 0.0128 / 95.7% |
+| agentic | 2048-4096 | 0.0129 / 96.8% | 0.0191 / 95.8% |
+| agentic | assistant | 0.0133 / 96.5% | 0.0116 / 96.0% |
+
+Effect: small on reasoning and code; on agentic, top-1 drops 3.8 pt overall, almost all of it in the 0-512 bucket
+(system prompt, -6.3 pt; system category 74.8% -> 67.1%). Its assistant tokens barely move (96.5% -> 96.0%).
+Route-flip cascades on the system prompt make that bucket sensitive to any perturbation, so the new numbers are
+expected. Not rerun: the PLE table bf8 study above compared v1 against v1 + bf8 table with the same omission on both
+sides, so its decision is relative and stands (both sides lacked the same bf8 in_proj).
+Run time: 3 texts in parallel at 4 threads each, about 640 s per text (host shared with other jobs).
