@@ -110,6 +110,7 @@ list(
     ${CMAKE_CURRENT_LIST_DIR}/integration_tests/global_semaphore.cpp
     ${CMAKE_CURRENT_LIST_DIR}/integration_tests/kernel_args_loopbacks.cpp
     ${CMAKE_CURRENT_LIST_DIR}/integration_tests/llk_operand_mul.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/integration_tests/local_tensor_accessor_page_check.cpp
     ${CMAKE_CURRENT_LIST_DIR}/integration_tests/mesh_workload_factories.cpp
     ${CMAKE_CURRENT_LIST_DIR}/integration_tests/sram_arena.cpp
     ${CMAKE_CURRENT_LIST_DIR}/integration_tests/scratchpad.cpp

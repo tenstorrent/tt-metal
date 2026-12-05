@@ -1,0 +1,269 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+//
+// SPDX-License-Identifier: Apache-2.0
+
+// LocalTensorAccessor page checks on hardware: in LLK debug mode, a kernel that touches an L1 page holding no
+// tensor data, through element access or through an LLK operand, trips a device assert.
+
+#include <gtest/gtest.h>
+#include <chrono>
+#include <cstdint>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+#include <tt-metalium/workload/specification/program_spec.hpp>
+#include <tt-metalium/workload/mesh_workload.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
+#include <tt-metalium/memory/tensor/mesh_tensor.hpp>
+#include <tt-metalium/execution/distributed.hpp>
+
+#include "tt_metal/impl/context/metal_context.hpp"
+#include "tt_metal/impl/debug/watcher_server.hpp"
+#include "metal2_host_api/test_helpers/test_helpers.hpp"
+#include "metal2_host_api/test_helpers/program_spec_hw_fixture.hpp"
+
+namespace tt::tt_metal::experimental {
+namespace {
+
+using test_helpers::BindTensorParameterToKernel;
+using test_helpers::MakeMinimalGen1ComputeKernel;
+using test_helpers::MakeMinimalGen1DMKernel;
+using test_helpers::MakeMinimalWorkUnit;
+using test_helpers::MakeShardedTensorParameter;
+using test_helpers::ProgramSpecHWTest;
+
+const NodeCoord kNode0{0, 0};
+const NodeCoord kNode1{1, 0};
+// A bfloat16 32x32 tile is 2048 B: 512 uint32_t elements per page.
+constexpr uint32_t kElementsPerPage = 512;
+
+// ProgramSpecHWTest with the Watcher and LLK asserts on, so that a failed device assert is reported to the host.
+class LtaPageCheckHWTest : public ProgramSpecHWTest {
+protected:
+    void SetUp() override {
+        llrt::RunTimeOptions& rtoptions = MetalContext::instance().rtoptions();
+        previous_watcher_enabled_ = rtoptions.get_watcher_enabled();
+        previous_watcher_interval_ = rtoptions.get_watcher_interval();
+        previous_watcher_noinline_ = rtoptions.get_watcher_noinline();
+        previous_test_mode_ = rtoptions.get_test_mode_enabled();
+        previous_llk_asserts_ = rtoptions.get_llk_asserts();
+        rtoptions.set_watcher_enabled(true);
+        rtoptions.set_watcher_interval(kWatcherIntervalMs);
+        rtoptions.set_watcher_noinline(true);
+        rtoptions.set_test_mode_enabled(true);
+        rtoptions.set_llk_asserts(true);
+        ProgramSpecHWTest::SetUp();
+    }
+
+    void TearDown() override {
+        ProgramSpecHWTest::TearDown();
+        llrt::RunTimeOptions& rtoptions = MetalContext::instance().rtoptions();
+        rtoptions.set_watcher_enabled(previous_watcher_enabled_);
+        rtoptions.set_watcher_interval(previous_watcher_interval_);
+        rtoptions.set_watcher_noinline(previous_watcher_noinline_);
+        rtoptions.set_test_mode_enabled(previous_test_mode_);
+        rtoptions.set_llk_asserts(previous_llk_asserts_);
+    }
+
+    static constexpr int kWatcherIntervalMs = 250;
+
+private:
+    bool previous_watcher_enabled_{};
+    int previous_watcher_interval_{};
+    bool previous_watcher_noinline_{};
+    bool previous_test_mode_{};
+    bool previous_llk_asserts_{};
+};
+
+// Reads element `element` of binding "t" through LocalTensorAccessor::operator[].
+constexpr const char* kReadElementSource = R"(
+#include <cstdint>
+#include "api/tensor/local_tensor_accessor.h"
+#include "experimental/kernel_args.h"
+void kernel_main() {
+    LocalTensorAccessor<uint32_t> t(tensor::t);
+    volatile uint32_t element = t[get_arg(args::element)];
+    (void)element;
+}
+)";
+
+// Copies tile `tile` of binding "a" to tile 0 of binding "c", through LLK operands that LocalTensorAccessor makes.
+constexpr const char* kCopyTileSource = R"(
+#include <cstdint>
+#include "api/compute/common.h"
+#include "api/compute/experimental/2_0/eltwise_binary.h"
+#include "api/compute/experimental/2_0/hw_startup.h"
+#include "api/compute/experimental/2_0/pack.h"
+#include "api/llk_operand_from_tokens.h"
+#include "api/tensor/local_tensor_accessor.h"
+#include "experimental/kernel_args.h"
+void kernel_main() {
+    LocalTensorAccessor<uint32_t> a(tensor::a);
+    LocalTensorAccessor<uint32_t> c(tensor::c);
+    using AOp = LLKOperandFrom<tensor::a>;
+    using COp = LLKOperandFrom<tensor::c>;
+    const uint32_t tile = get_arg(args::tile);
+
+    compute_kernel_hw_startup(AOp{0}, AOp{0}, COp{0});
+    ckernel::experimental::add_init(AOp{0}, /*acc_to_dest=*/false);
+    tile_regs_acquire();
+    ckernel::experimental::add_tiles(a.operand<AOp>(), a.operand<AOp>(), tile, tile, 0);
+    tile_regs_commit();
+    tile_regs_wait();
+    ckernel::experimental::pack_tile(c.operand<COp>(), 0, 0);
+    tile_regs_release();
+}
+)";
+
+// Test helper (not a public API): a Gen1 DM kernel that reads element `element` (a runtime arg) of TensorParameter
+// "t" through LocalTensorAccessor::operator[].
+KernelSpec MakeElementReadingDMKernel() {
+    KernelSpec kernel = MakeMinimalGen1DMKernel("dm");
+    kernel.source = KernelSpec::SourceCode{kReadElementSource};
+    kernel.runtime_arg_schema = {.runtime_arg_names = {"element"}};
+    BindTensorParameterToKernel(kernel, "t", "t");
+    return kernel;
+}
+
+// Test helper (not a public API): a Gen1 compute kernel that copies tile `tile` (a runtime arg) of TensorParameter
+// "a" to tile 0 of TensorParameter "c", through LocalTensorAccessor::operand().
+KernelSpec MakeTileCopyingComputeKernel() {
+    KernelSpec kernel = MakeMinimalGen1ComputeKernel("compute");
+    kernel.source = KernelSpec::SourceCode{kCopyTileSource};
+    kernel.runtime_arg_schema = {.runtime_arg_names = {"tile"}};
+    BindTensorParameterToKernel(kernel, "a", "a");
+    BindTensorParameterToKernel(kernel, "c", "c");
+    return kernel;
+}
+
+// Test helper (not a public API): a MeshWorkload that runs `kernel` on kNode0 and kNode1 of every device, with
+// TensorParameters `parameters`.
+distributed::MeshWorkload MakeTwoNodeWorkload(
+    distributed::MeshDevice& mesh_device, const KernelSpec& kernel, std::vector<TensorParameter> parameters) {
+    ProgramSpec spec{
+        .name = "lta_page_check",
+        .kernels = {kernel},
+        .tensor_parameters = std::move(parameters),
+        .work_units = {MakeMinimalWorkUnit("work_unit", NodeRange{kNode0, kNode1}, {kernel.unique_id.get()})},
+    };
+    distributed::MeshWorkload workload;
+    workload.add_program(distributed::MeshCoordinateRange(mesh_device.shape()), Program(mesh_device, spec));
+    return workload;
+}
+
+// Test helper (not a public API): binds run args to the one Program of `workload`: runtime arg `arg_name` = `value`
+// for kernel `kernel_name` on kNode0 and kNode1, and each tensor to the TensorParameter of the same name.
+void SetRunArgs(
+    distributed::MeshWorkload& workload,
+    const std::string& kernel_name,
+    const std::string& arg_name,
+    uint32_t value,
+    const std::vector<std::pair<std::string, const MeshTensor*>>& tensors) {
+    ProgramRunArgs::KernelRunArgs::RuntimeArgValues runtime_arg_values;
+    for (const NodeCoord& node : {kNode0, kNode1}) {
+        AddRuntimeArgsForNode(runtime_arg_values, node, {{arg_name, value}});
+    }
+    ProgramRunArgs run_args{
+        .kernel_run_args = {{.kernel = KernelSpecName{kernel_name}, .runtime_arg_values = runtime_arg_values}}};
+    for (const auto& [name, tensor] : tensors) {
+        run_args.tensor_args.insert({TensorParamName{name}, TensorArgument{*tensor}});
+    }
+    workload.get_programs().begin()->second.set_program_run_args(run_args);
+}
+
+// Test helper (not a public API): runs `workload` and returns the Watcher exception message, or an empty string when
+// no device assert fired before two more Watcher dumps (at most 5 s).
+std::string RunAndReadWatcherException(distributed::MeshDevice& mesh_device, distributed::MeshWorkload& workload) {
+    try {
+        distributed::EnqueueMeshWorkload(mesh_device.mesh_command_queue(), workload, /*blocking=*/true);
+    } catch (const std::runtime_error&) {
+        // The host's wait aborts when the Watcher trips; the message is read below.
+    }
+    WatcherServer& watcher = *MetalContext::instance().watcher_server();
+    const int target_dump_count = watcher.dump_count() + 2;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (watcher.exception_message().empty() && watcher.dump_count() < target_dump_count &&
+           !watcher.killed_due_to_error() && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    return watcher.exception_message();
+}
+
+TEST_F(LtaPageCheckHWTest, ElementAccessToAPaddingPageAsserts) {
+    // operator[] on a page of a partial shard that holds no tensor data trips a device assert.
+    std::shared_ptr<distributed::MeshDevice> mesh_device = devices_.at(0);
+    // 3 tiles high, 2 tiles per shard: local page 1 of node (1, 0) is padding.
+    const TensorParameter t = MakeShardedTensorParameter("t", Shape{3 * 32, 32}, {2 * 32, 32}, /*num_cores=*/2);
+    MeshTensor tensor = MeshTensor::allocate_on_device(*mesh_device, t.spec);
+    distributed::MeshWorkload workload = MakeTwoNodeWorkload(*mesh_device, MakeElementReadingDMKernel(), {t});
+    SetRunArgs(workload, "dm", "element", 1 * kElementsPerPage, {{"t", &tensor}});
+
+    EXPECT_FALSE(RunAndReadWatcherException(*mesh_device, workload).empty());
+}
+
+TEST_F(LtaPageCheckHWTest, ElementAccessToDataPagesDoesNotAssert) {
+    // operator[] on a page that holds tensor data on every node passes the page check.
+    std::shared_ptr<distributed::MeshDevice> mesh_device = devices_.at(0);
+    // 3 tiles high, 2 tiles per shard: local page 0 holds data on both nodes.
+    const TensorParameter t = MakeShardedTensorParameter("t", Shape{3 * 32, 32}, {2 * 32, 32}, /*num_cores=*/2);
+    MeshTensor tensor = MeshTensor::allocate_on_device(*mesh_device, t.spec);
+    distributed::MeshWorkload workload = MakeTwoNodeWorkload(*mesh_device, MakeElementReadingDMKernel(), {t});
+    SetRunArgs(workload, "dm", "element", 0, {{"t", &tensor}});
+
+    EXPECT_EQ(RunAndReadWatcherException(*mesh_device, workload), "");
+}
+
+TEST_F(LtaPageCheckHWTest, ElementAccessToAPagePaddedByTheBoundShapeAsserts) {
+    // With dynamic_tensor_shape, the page check follows the shape of the bound tensor, not the declared shape.
+    std::shared_ptr<distributed::MeshDevice> mesh_device = devices_.at(0);
+    // Declared 4 tiles high (no padding); the bound tensor is 3 tiles high, so local page 1 of node (1, 0) is padding.
+    TensorParameter t = MakeShardedTensorParameter("t", Shape{4 * 32, 32}, {2 * 32, 32}, /*num_cores=*/2);
+    t.relaxations = TensorSpecRelaxations{.dynamic_tensor_shape = true};
+    MeshTensor tensor = MeshTensor::allocate_on_device(
+        *mesh_device, MakeShardedTensorParameter("t", Shape{3 * 32, 32}, {2 * 32, 32}, /*num_cores=*/2).spec);
+    distributed::MeshWorkload workload = MakeTwoNodeWorkload(*mesh_device, MakeElementReadingDMKernel(), {t});
+    SetRunArgs(workload, "dm", "element", 1 * kElementsPerPage, {{"t", &tensor}});
+
+    EXPECT_FALSE(RunAndReadWatcherException(*mesh_device, workload).empty());
+}
+
+TEST_F(LtaPageCheckHWTest, LlkOperandOnAPaddingTileAsserts) {
+    // An LLK op that reads a tile of a partial shard that holds no tensor data trips a device assert.
+    std::shared_ptr<distributed::MeshDevice> mesh_device = devices_.at(0);
+    if (mesh_device->arch() != tt::ARCH::BLACKHOLE) {
+        GTEST_SKIP() << "Blackhole-only: the 2.0 compute API does not compile on other architectures";
+    }
+    // 3 tiles high, 2 tiles per shard: local tile 1 of node (1, 0) is padding.
+    const TensorParameter a = MakeShardedTensorParameter("a", Shape{3 * 32, 32}, {2 * 32, 32}, /*num_cores=*/2);
+    const TensorParameter c = MakeShardedTensorParameter("c", Shape{2 * 32, 32}, {32, 32}, /*num_cores=*/2);
+    MeshTensor a_tensor = MeshTensor::allocate_on_device(*mesh_device, a.spec);
+    MeshTensor c_tensor = MeshTensor::allocate_on_device(*mesh_device, c.spec);
+    distributed::MeshWorkload workload = MakeTwoNodeWorkload(*mesh_device, MakeTileCopyingComputeKernel(), {a, c});
+    SetRunArgs(workload, "compute", "tile", 1, {{"a", &a_tensor}, {"c", &c_tensor}});
+
+    EXPECT_FALSE(RunAndReadWatcherException(*mesh_device, workload).empty());
+}
+
+TEST_F(LtaPageCheckHWTest, LlkOperandOnDataTilesDoesNotAssert) {
+    // An LLK op that reads a tile that holds tensor data on every node passes the page check.
+    std::shared_ptr<distributed::MeshDevice> mesh_device = devices_.at(0);
+    if (mesh_device->arch() != tt::ARCH::BLACKHOLE) {
+        GTEST_SKIP() << "Blackhole-only: the 2.0 compute API does not compile on other architectures";
+    }
+    // 3 tiles high, 2 tiles per shard: local tile 0 holds data on both nodes.
+    const TensorParameter a = MakeShardedTensorParameter("a", Shape{3 * 32, 32}, {2 * 32, 32}, /*num_cores=*/2);
+    const TensorParameter c = MakeShardedTensorParameter("c", Shape{2 * 32, 32}, {32, 32}, /*num_cores=*/2);
+    MeshTensor a_tensor = MeshTensor::allocate_on_device(*mesh_device, a.spec);
+    MeshTensor c_tensor = MeshTensor::allocate_on_device(*mesh_device, c.spec);
+    distributed::MeshWorkload workload = MakeTwoNodeWorkload(*mesh_device, MakeTileCopyingComputeKernel(), {a, c});
+    SetRunArgs(workload, "compute", "tile", 0, {{"a", &a_tensor}, {"c", &c_tensor}});
+
+    EXPECT_EQ(RunAndReadWatcherException(*mesh_device, workload), "");
+}
+
+}  // namespace
+}  // namespace tt::tt_metal::experimental
