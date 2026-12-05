@@ -2,7 +2,7 @@
 
 Order o497 (message id 3131, queued on 3193). No tree change, no device job. `no_push`.
 
-## State (07:10 PST 2026-12-05, run 4844)
+## State (07:20 PST 2026-12-05, run 4844)
 
 - stop-check: done, go. Task 1320's jump (frames 17k, 17k+1) on lossless frames is 10.3% of the sign-text F on
   the one-pass 6 and one-pass 4 clips (0.1038 of 1.0089), 6.6% on the two-pass clip. Not under 10%.
@@ -14,6 +14,12 @@ Order o497 (message id 3131, queued on 3193). No tree change, no device job. `no
   `tt-project/state/runs/4844/chain1330b.log`, `.rc`. Restart it with
   `ttp detach --step none --resumable --idle-ok "..." <name> -- tt-project/t1330/chain1330.sh`; it goes on where it was
   (regions already in `/home/smarton/fasth3/data/t1330/reg/` are skipped).
+- Timing (host load average 90-100 from other jobs): one tile took 142.5 s at 7 latent frames, 107.2 s at 8 and
+  200.4 s at 9 (`time.json`, `tile-seconds.txt` in the data folder). 168 tile decodes at about 150 s: about 7 h.
+  The sign-text window is done first (about 3.5 h, near 10:45 PST): the `interim text` stage posts a `ttp note`
+  with F at the three overlaps and the percent change against the rule's 10%. The chain should end near 14:30 PST.
+- The `time` stage's check of the unpack passed: the CPU tile at today's overlap against the device's float-join
+  frames reads 51.1-51.9 dB.
 
 ## What the chunk scheme is
 
@@ -31,10 +37,15 @@ if time is linear in latent frames; up to +0.39 s and +0.83 s if attention (squa
 
 ## How the CPU test runs (`ovl1330.py`, `chain1330.sh`)
 
-- A full-frame CPU decode is 28 tiles a decode (task 1254: 20-46 min each on 4 threads). Only the 2 x 2 tile group
-  each window needs is decoded: sign-text window (1150,300,192) = tile rows 1-2 x columns 5-6; leaves window
-  (0,270,192) = rows 1-2 x columns 0-1. The self-test shows the group's stitch equals the whole frame's stitch in
-  the box that holds the window. 14 decodes x 8 tiles x 3 overlaps = 336 tile decodes.
+- A full-frame CPU decode is 28 tiles a decode (task 1254: 20-46 min each on 4 threads). Only the two tiles (one
+  above the other) that hold each window are decoded: sign-text window (1150,300,192) = tile rows 1-2 x column 6;
+  leaves window (0,270,192) = rows 1-2 x column 0. 14 decodes x 4 tiles x 3 overlaps = 168 tile decodes (the first
+  plan, the 2 x 2 group of 336 tiles, would have taken about 14 h).
+- What the pair leaves out (the self-test measures it on random tiles): the pair's stitch equals the whole frame's
+  stitch at x 1152-1344 (text) and x 0-176 (leaves). The sign-text window's first 2 of 192 columns (x 1150, 1151)
+  lack the left neighbour tile's share of 3.1% and 1.6%; the leaves window's last 16 columns (x 176-191) lack the
+  right neighbour's share of 0 to 18.75% (the tile's own pixels stand in, `stitch_pair`). The same in all three
+  arms. Say this beside the table.
 - Correction made in this run: the VAE's spatial ratio is 16 (not 8). A 256 px tile is 16 x 16 latents; tile starts
   y 0,160,336,512 (overlaps 96,80,80) and x 0,176,352,528,704,896,1088 (overlaps 80,80,80,80,64,64).
 - Stages: `time` (one tile at 7, 8, 9 latent frames: seconds, and PSNR against the device's frames as a check of the

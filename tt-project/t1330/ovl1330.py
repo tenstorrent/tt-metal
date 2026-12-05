@@ -15,9 +15,12 @@ Stages:
 
 Why windows only: the decoder is a ViT over all latent frames of a decode (not causal), so each overlap needs its
 own decode, and a whole 1344x768 decode takes 20-46 min on 4 threads (task 1254). The authors' VAE decodes
-256x256 tiles on their own and blends them; a window's pixels need only the tiles that touch it, so the 4 tiles
-around each window give the window exactly as the whole decode would. Region kept per group: where the 2x2
-group's stitch equals the whole stitch.
+256x256 tiles on their own and blends them; a window's pixels need only the tiles that touch it. A tile takes
+2.5 to 6 minutes on 4 loaded threads, so each window gets the two tiles (one above the other) that hold it, not
+the neighbour column: the sign-text window's first 2 columns (x 1150, 1151) lack the left tile's blend share
+(3.1% and 1.6%), the leaves window's last 16 columns (x 176-191) the right tile's (0 to 18.75%; the tile's own
+pixels stand in for it, see stitch_pair). Everywhere else the pair's stitch equals the whole frame's stitch. The
+same holds for every overlap, so the arms compare like for like.
 """
 import hashlib
 import json
@@ -42,7 +45,7 @@ ROWS_SHA = "bf50a24dedae3d04"
 WOBBLE_SHA = "55f681526ffe08e9b1f11fa52170a0e6e9a2905b5a4f37e07e0ee5b7fb7fdbd9"
 W, H, FRAMES, CLIPS = 1344, 768, 243, 14
 OVERLAPS = (2, 3, 4)  # latent frames; 2 is today's
-GROUPS = {"text": ((1, 2), (5, 6)), "leaves": ((1, 2), (0, 1))}  # tile rows, tile columns of the 4 x 7 grid
+GROUPS = {"text": ((1, 2), (6,)), "leaves": ((1, 2), (0,))}  # tile rows, tile column of the 4 x 7 grid
 log = vae17.log
 
 
@@ -82,15 +85,24 @@ class Geo:
         assert (self.ys, self.yov) == ([0, 160, 336, 512], [96, 80, 80]), (self.ys, self.yov)
         assert (self.xs, self.xov) == ([0, 176, 352, 528, 704, 896, 1088], [80, 80, 80, 80, 64, 64]), (self.xs, self.xov)
 
+    def exact_x(self, group):
+        """Pixel columns (x0, x1) where the group's one tile column is not blended with a neighbour column."""
+        b = GROUPS[group][1][0]
+        x0 = self.xs[b] + (self.xov[b - 1] if b else 0)
+        x1 = self.xs[b] + 256 - self.xov[b] if b < len(self.xs) - 1 else W
+        return x0, x1
+
     def valid(self, group):
-        """Pixel box (y0, y1, x0, x1) where the 2x2 group's stitch equals the whole frame's stitch."""
-        (a0, a1), (b0, b1) = GROUPS[group]
+        """Pixel box (y0, y1, x0, x1) kept per group: the rows where the pair's stitch equals the whole frame's
+        stitch, the columns of exact_x widened to hold the window (inside the tile)."""
+        (a0, a1), (b,) = GROUPS[group]
         y0 = self.ys[a0] + (self.yov[a0 - 1] if a0 else 0)
         y1 = self.ys[a1] + 256 - self.yov[a1] if a1 < len(self.ys) - 1 else H
-        x0 = self.xs[b0] + (self.xov[b0 - 1] if b0 else 0)
-        x1 = self.xs[b1] + 256 - self.xov[b1] if b1 < len(self.xs) - 1 else W
         wx, wy, size = wobble1320.WINDOWS[group]
-        assert y0 <= wy and wy + size <= y1 and x0 <= wx and wx + size <= x1, (group, y0, y1, x0, x1)
+        x0, x1 = self.exact_x(group)
+        x0, x1 = min(x0, wx), max(x1, wx + size)
+        assert self.xs[b] <= x0 and x1 <= self.xs[b] + 256, (group, x0, x1)
+        assert y0 <= wy and wy + size <= y1, (group, y0, y1)
         assert not (y0 % 2 or y1 % 2 or x0 % 2 or x1 % 2)
         return y0, y1, x0, x1
 
@@ -124,6 +136,18 @@ def clip_latents(z, k, i):
     zc = z[:, :, 5 * i : 5 * i + 5 + k]
     assert zc.shape[2] == 5 + k, (zc.shape, k, i)
     return zc
+
+
+def stitch_pair(j, geo, group, col):
+    """The group's two tiles (one above the other) joined as the whole frame's stitch joins them. A group whose
+    missing neighbour column lies to the right (leaves) gets that neighbour's share from the tile's own pixels:
+    the authors' stitch mixes the left tile unblended in height with the right one there, and this keeps that."""
+    (a0, _), (b,) = GROUPS[group]
+    if b == len(geo.xs) - 1:
+        return j._stitch_tiles([[t] for t in col], [geo.yov[a0]], [])
+    e = geo.xov[b]
+    stand_in = [torch.cat([t[..., -e:], t[..., : 256 - e]], -1) for t in col]  # only its first e columns reach the box
+    return j._stitch_tiles([[t, f] for t, f in zip(col, stand_in)], [geo.yov[a0]], [e])[..., :256]
 
 
 def tile_path(k, i, a, b):
@@ -201,7 +225,7 @@ def stage_dec(group):
     vae = vae17.load_vae()
     check_vae(vae)
     geo, z = Geo(), latents()
-    (a0, a1), (b0, b1) = GROUPS[group]
+    (a0, a1), (b0,) = GROUPS[group]
     y0, y1, x0, x1 = geo.valid(group)
     oy, ox = geo.ys[a0], geo.xs[b0]
     for i in range(CLIPS):
@@ -210,14 +234,12 @@ def stage_dec(group):
                 continue
             zc = clip_latents(z, k, i)
             t0 = time.time()
-            tiles = [[decode_tile(vae, geo, zc, k, i, a, b) for b in (b0, b1)] for a in (a0, a1)]
-            out = vae._stitch_tiles(tiles, [geo.yov[a0]], [geo.xov[b0]])
+            out = stitch_pair(vae, geo, group, [decode_tile(vae, geo, zc, k, i, a, b0) for a in (a0, a1)])
             reg = out[..., y0 - oy : y1 - oy, x0 - ox : x1 - ox]
             assert reg.shape == (1, 3, 4 * (5 + k), y1 - y0, x1 - x0), reg.shape
             save(reg_path(k, group, i), np.ascontiguousarray(reg.numpy()))
             for a in (a0, a1):
-                for b in (b0, b1):
-                    os.remove(tile_path(k, i, a, b))
+                os.remove(tile_path(k, i, a, b0))
             log(f"dec {group}: clip {i} overlap {k} region {tuple(reg.shape)} in {time.time() - t0:.0f} s")
             subprocess.run(["ttp", "progress", "report", "result", "--key", f"t1330-ov{k}-{group}-c{i:02d}",
                             f"task 1330: decode {i} of 14, overlap {k}, {group} window decoded on the CPU"],
@@ -250,6 +272,12 @@ def stage_interim(group):
     res["psnr"] = {"ov2_vs_device_float_join": psnr(wins[2], dev), "ov3_vs_ov2": psnr(wins[3], wins[2]), "ov4_vs_ov2": psnr(wins[4], wins[2])}
     log(f"interim {group}: PSNR", json.dumps(res["psnr"]))
     json.dump(res, open(f"{OUT}/interim-{group}.json", "w"))
+    f = {k: res[f"ov{k}"]["gray"]["F"] for k in OVERLAPS}
+    need = "the rule needs a cut of 10% or more" if group == "text" else "the rule allows up to +3%"
+    subprocess.run(["ttp", "note", f"t1330 interim (lossless frames, CPU decode): {group} window F at chunk overlap 2 / 3 / 4 latent frames = "
+                    f"{f[2]:.3f} / {f[3]:.3f} / {f[4]:.3f} (old flicker scale); change against today's overlap "
+                    f"{100 * (f[3] / f[2] - 1):+.1f}% and {100 * (f[4] / f[2] - 1):+.1f}% ({need}); the verdict follows with the export rows"],
+                   check=False, capture_output=True, timeout=60)
 
 
 def stage_frames():
@@ -330,20 +358,27 @@ def stage_sheet():
 
 
 def stage_selftest():
-    """No weights: the 2x2 group's stitch against the whole frame's stitch on random tiles, and the join's frame
+    """No weights: the tile pair's stitch against the whole frame's stitch on random tiles, and the join's frame
     count and fade weights on constant clips."""
     geo, j = Geo(), Join(2)
     g = torch.Generator().manual_seed(1330)
     tiles = [[torch.rand(1, 3, 1, 256, 256, generator=g) for _ in geo.xs] for _ in geo.ys]
     whole = j._stitch_tiles(tiles, geo.yov, geo.xov)
     assert whole.shape[-2:] == (H, W), whole.shape
-    for group, ((a0, a1), (b0, b1)) in GROUPS.items():
+    for group, ((a0, a1), (b0,)) in GROUPS.items():
         y0, y1, x0, x1 = geo.valid(group)
-        part = j._stitch_tiles([[tiles[a][b] for b in (b0, b1)] for a in (a0, a1)], [geo.yov[a0]], [geo.xov[b0]])
+        e0, e1 = geo.exact_x(group)
+        part = stitch_pair(j, geo, group, [tiles[a][b0] for a in (a0, a1)])
         reg = part[..., y0 - geo.ys[a0] : y1 - geo.ys[a0], x0 - geo.xs[b0] : x1 - geo.xs[b0]]
-        assert torch.equal(reg, whole[..., y0:y1, x0:x1]), group
-        assert not torch.equal(part[..., :8, :8], whole[..., geo.ys[a0] : geo.ys[a0] + 8, geo.xs[b0] : geo.xs[b0] + 8]) or not (a0 or b0)
-        log(f"selftest: {group} region y {y0}-{y1} x {x0}-{x1} equals the whole stitch there")
+        diff = (reg - whole[..., y0:y1, x0:x1]).abs().amax((0, 1, 2, 3))  # per column; tiles are in 0-1
+        assert float(diff[e0 - x0 : e1 - x0].max()) == 0, group
+        off = [x for x in range(x0, x1) if not e0 <= x < e1]
+        worst = max((float(diff[x - x0]) for x in off), default=0.0)
+        wx, _, size = wobble1320.WINDOWS[group]
+        n = sum(wx <= x < wx + size for x in off)
+        assert worst <= 0.1875 and n <= 16, (group, worst, n)
+        log(f"selftest: {group} region y {y0}-{y1} x {x0}-{x1}: equals the whole stitch at x {e0}-{e1}; {n} window columns "
+            f"lack the neighbour tile's share, at most {worst:.3f} of the tiles' difference")
     for k in OVERLAPS:
         e = max(4 * k - 3, 0)
         regs = (torch.full((1, 3, 4 * (5 + k), 2, 2), float(i)) for i in range(CLIPS))
