@@ -21,7 +21,7 @@ Order o497 (message id 3131, queued on 3193). No tree change, no device job. `no
   authors' `autoencoder_kl_minimax_h3.py`: `2 * (arange(0.5, size) / size) - 1`), so 8 or 9 latent frames sit at a
   spacing it was not trained at (always 7 latent frames). The frames of the longer tail come out dark and blurred
   (`text-window-f32-36-ov2-ov3-ov4.png`: frames 32-36, rows overlap 2, 3, 4).
-- Check that the damage is in the decode, not only in the join (08:25 PST, `early-ov4.sharp.mp4` against
+- Check that the damage is in the decode, not only in the join (08:07 PST, `early-ov4.sharp.mp4` against
   `early-ov2.sharp.mp4`, sign-text window, stored Y, frames 17-50): the frames outside the 13-frame fade (17k+13 to
   17k+16) differ from today's decode too, 33.5, 28.6, 25.2 and 23.3 dB, and are 4 grey levels brighter; inside each
   group of 4 frames the distance grows frame by frame; frame 17k is 32 levels darker (85.5 against 117.8). The join
@@ -31,7 +31,7 @@ Order o497 (message id 3131, queued on 3193). No tree change, no device job. `no
   frames (17k, 17k+1) 1.76, other latent-frame starts (17k+5, +9, +13) 1.39, plain frames 0.77, F 0.995. Frames 17k
   and 17k+1 are latent-frame starts in either decode (each chunk's first latent frame holds one picture), so only the
   part above the other latent-frame starts can go: 0.043 of 0.995 = 4.4% (leaves window 3.1%). The rule needs 10%.
-- The chain `chain1330b` was stopped at 08:00 PST with `ttp detach --stop` (the remaining 11 chunks, about 6.5 h of
+- The chain `chain1330b` was stopped at 08:01 PST with `ttp detach --stop` (the remaining 11 chunks, about 6.5 h of
   CPU, could not change the verdict). `early1330.py` made the export rows on the 51 frames.
 - Clean-up: `/home/smarton/fasth3/data/t1330` removed, machine change 7388 closed. Kept for a look in the private
   folder: `early-ov2.sharp.mp4`, `early-ov4.sharp.mp4` (51 frames, serving's export with the sharpen), the PNG,
