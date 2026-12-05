@@ -105,6 +105,20 @@ served_check after it (gdnx_val, B=16): ALL PASS. TTFT of 16 simultaneous prompt
 tok/s, per user 64.9 tok/s. B=1 TTFT 0.66 s, 73 tok/s. served_check's total_tok_s includes that TTFT; steady aggregate
 at 16 running was 560-660 tok/s in gpqa198, before this fix.
 
+Eval wall time, estimate before launch vs actual:
+| eval | estimate | actual |
+|---|---|---|
+| gpqa198, B=16 | 2.6 h (served_check total_tok_s 150; facts.md answer lengths) | 46.5 min (steady aggregate ~4x that rate, answers shorter) |
+| swe100, B=16 | ~2 h, range 1-8 h (below) | pending |
+swe100 estimate. Prefix caching is off (QWEN4_PREFIX_CACHING not validated), so every agent call re-prefills its whole
+conversation, serially on the device. Our two SWE trajectories: 11 and 15 calls, contexts 1.3K -> 5.7K / 10.4K, 45K /
+86K prompt tokens and 2.0K / 4.5K output tokens per task. Scaled to ~20 calls and ~0.25M prompt tokens per task (harder
+tasks longer): 25M prefill tokens at ~5000 tok/s served (6900 in the generator at 4-32K, less the per-call fixed
+cost) = 5000 s, plus ~2000 calls x 0.5 s fixed cost = 1000 s, plus ~0.5M output tokens at B=16 (~16 rows x 20 ms
+steps) = 600 s: ~1.8 h. With facts.md's medians instead (45 calls, ~1M prompt tokens per task, ~97% of which a
+prefix cache would skip): ~100M tokens / 5000 = 5.6 h of prefill plus ~1.5 h of the rest, about 7-8 h, past the
+19800 s cap. Prefill bounds this eval: prefix caching is the lever, not decode speed.
+
 ## 4. Accuracy on the served path vs fp32
 Generator path B=1 teacher-forced, scored against the v1 emulation bounds (doc/PRECISION.md "Generator-path accuracy"):
 reasoning KL 0.029 / top-1 96.6%, code 0.013 / 97.9%, agentic 0.170 / 87.6% (model-written tokens 0.014 / 95.8%), all
@@ -158,7 +172,9 @@ Long-bucket defect localised: the same 32K context built by teacher-forced decod
     and replies were shorter than facts.md (median 1.3K vs 9-16K).
   - The early partial score (61/64) was survivorship (short, easy replies finish first). It was checked during the
     run: same setup as gpqa10, shuffled options, balanced gold and predicted letters, reasoning present.
-- swe100: planned at B=16, start no later than 19:00Z.
+- swe100: B=16, workers 16, max_model_len 172032, measured pool 616448 (launcher refuses a pool not from the measured
+  plan), served_check gate, eval capped at 19800 s; launch after the 12-05 device queue drains, lock by 19:00Z.
+  Wall estimate and actual in section 3.
 
 ## Hours and cost (bringup/run_cost.py)
 At 13:20Z 12-05: $1179 API-equivalent over 25.5 h (opus $1165, sonnet $15; 13198 model calls). Largest per agent: integration/AR $186, head+PLE $164, generator $146, builder $135, GDN decode $95, QSA decode $90, prefill speed $78, QSA prefill $76, coordinator $73, prefill pipeline $63. Per item so far: before the first status line $801 / 16.2 h; gpqa10 B1 $11 / 0.5 h; served B=16 + swe-short sizing $79 / 1.5 h; served B=16 fixes for swe-short and long evals $227 / 5.9 h; gpqa198 at B=16 $62 / 1.5 h (full table: python3 bringup/run_cost.py). Per item: from the status line (format
