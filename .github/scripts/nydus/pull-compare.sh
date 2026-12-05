@@ -48,20 +48,23 @@ now_ms() { date +%s%3N; }
 # Allocated disk blocks (not --apparent-size: nydus blobcache uses sparse files),
 # staying on one filesystem (-x) so mounted FUSE RAFS trees are not traversed.
 dir_bytes() { sudo du -sx --block-size=1 "$@" 2> /dev/null | awk '{ s += $1 } END { print s + 0 }'; }
+df_summary() { df -h "$1" 2> /dev/null | awk 'NR==2 { printf "%s used / %s avail (%s)", $3, $4, $5 }'; }
 human() { numfmt --to=iec-i --suffix=B "${1:-0}" 2> /dev/null || echo "${1:-0}B"; }
 secs() { awk -v ms="${1:-0}" 'BEGIN { printf "%.1f", ms / 1000 }'; }
 
 RESULTS='[]'
 
-# record <mode> <ref> <pull_ms> <pull_rx> <run_ms> <run_rx> <disk_bytes> <run_rc>
+# record <mode> <ref> <pull_ms> <pull_rx> <run_ms> <run_rx> <disk_bytes> <run_rc> <df_before> <df_after>
 record() {
   RESULTS=$(jq -c \
     --arg mode "$1" --arg ref "$2" \
     --argjson pull_ms "$3" --argjson pull_rx "$4" \
     --argjson run_ms "$5" --argjson run_rx "$6" \
     --argjson disk "$7" --argjson rc "$8" \
+    --arg df_before "${9:-n/a}" --arg df_after "${10:-n/a}" \
     '. + [{mode: $mode, ref: $ref, pull_ms: $pull_ms, pull_rx_bytes: $pull_rx,
-           run_ms: $run_ms, run_rx_bytes: $run_rx, on_disk_bytes: $disk, run_exit_code: $rc}]' \
+           run_ms: $run_ms, run_rx_bytes: $run_rx, on_disk_bytes: $disk, run_exit_code: $rc,
+           df_before: $df_before, df_after: $df_after}]' \
     <<< "$RESULTS")
 }
 
@@ -69,8 +72,10 @@ record() {
 measure() {
   local mode="$1" snap="$2" ref="$3"
   shift 3
-  local rx0 rx1 rx2 t0 t1 t2 rc=0
+  local rx0 rx1 rx2 t0 t1 t2 rc=0 df0 df1
 
+  df0=$(df_summary "$ROOT")
+  echo "${mode}: df -h before (${ROOT}): ${df0}"
   echo "::group::${mode}: pull ${ref}"
   rx0=$(rx_bytes)
   t0=$(now_ms)
@@ -94,8 +99,10 @@ measure() {
     echo "::error::${mode}: smoke command exited ${rc}"
   fi
 
+  df1=$(df_summary "$ROOT")
+  echo "${mode}: df -h after (${ROOT}): ${df1}"
   record "$mode" "$ref" "$((t1 - t0))" "$((rx1 - rx0))" "$((t2 - t1))" "$((rx2 - rx1))" \
-    "$(dir_bytes "$@")" "$rc"
+    "$(dir_bytes "$@")" "$rc" "$df0" "$df1"
   return "$rc"
 }
 
@@ -110,8 +117,12 @@ measure "oci-overlayfs" overlayfs "$STD_REF" \
 "$NERDCTL" --snapshotter overlayfs rmi -f "$STD_REF" > /dev/null 2>&1 || true
 
 # 2) Nydus image: pull fetches manifest + RAFS bootstrap only; file data is
-#    fetched lazily by nydusd (HTTP range requests) while the smoke command runs.
-measure "nydus-lazy" nydus "$NYDUS_REF" \
+#    fetched lazily (or prefetched in background if NYDUS_PREFETCH_ALL=true).
+NYDUS_MODE="nydus-lazy"
+if [ "${NYDUS_PREFETCH_ALL:-false}" = "true" ]; then
+  NYDUS_MODE="nydus-prefetch"
+fi
+measure "$NYDUS_MODE" nydus "$NYDUS_REF" \
   "${ROOT}/containerd/io.containerd.content.v1.content" \
   "${ROOT}/nydus" || FAILED=1
 
@@ -154,12 +165,12 @@ jq . "$RESULTS_JSON"
 {
   echo "### Nydus pull comparison${LABEL:+: ${LABEL}}"
   echo ""
-  echo "| Mode | Pull time | Pull rx | Smoke run time | Run rx (lazy fetch) | On disk | Exit |"
-  echo "|---|---|---|---|---|---|---|"
+  echo "| Mode | Pull time | Pull rx | Smoke run time | Run rx (lazy fetch) | On disk | df -h before | df -h after | Exit |"
+  echo "|---|---|---|---|---|---|---|---|---|"
   jq -r '.results[] | [.mode, (.pull_ms|tostring), (.pull_rx_bytes|tostring), (.run_ms|tostring),
-         (.run_rx_bytes|tostring), (.on_disk_bytes|tostring), (.run_exit_code|tostring)] | @tsv' "$RESULTS_JSON" |
-    while IFS=$'\t' read -r mode pms prx rms rrx disk rc; do
-      echo "| ${mode} | $(secs "$pms")s | $(human "$prx") | $(secs "$rms")s | $(human "$rrx") | $(human "$disk") | ${rc} |"
+         (.run_rx_bytes|tostring), (.on_disk_bytes|tostring), (.df_before // "n/a"), (.df_after // "n/a"), (.run_exit_code|tostring)] | @tsv' "$RESULTS_JSON" |
+    while IFS=$'\t' read -r mode pms prx rms rrx disk dfb dfa rc; do
+      echo "| ${mode} | $(secs "$pms")s | $(human "$prx") | $(secs "$rms")s | $(human "$rrx") | $(human "$disk") | ${dfb} | ${dfa} | ${rc} |"
     done
   echo ""
   echo "Standard: \`${STD_REF}\`  "

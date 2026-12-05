@@ -173,6 +173,11 @@ on:
         type: string
         default: "ghcr"
         description: "Registry source for build-artifact-nydus (ghcr or harbor)"
+      nydus-prefetch-all:
+        required: false
+        type: boolean
+        default: false
+        description: "Enable nydusd fs_prefetch.prefetch_all=true in build-artifact-nydus"
     outputs:
       ci-build-docker-image:
         description: >-
@@ -332,6 +337,11 @@ on:
         type: string
         default: "ghcr"
         description: "Registry source for build-artifact-nydus (ghcr or harbor)"
+      nydus-prefetch-all:
+        required: false
+        type: boolean
+        default: false
+        description: "Enable nydusd fs_prefetch.prefetch_all=true in build-artifact-nydus"
 
 jobs:
   # =============================================================================
@@ -1070,7 +1080,7 @@ jobs:
         uses: ./.github/actions/setup-nydus-snapshotter
         with:
           root: ${{ steps.refs.outputs.root }}
-          prefetch-all: "false"
+          prefetch-all: ${{ inputs.nydus-prefetch-all && 'true' || 'false' }}
 
       - name: 📦 Compute CPM cache key
         id: cpm-key
@@ -1110,10 +1120,13 @@ jobs:
           }
           now_ms() { date +%s%3N; }
           dir_bytes() { sudo du -sx --block-size=1 "$@" 2> /dev/null | awk '{ s += $1 } END { print s + 0 }'; }
+          df_summary() { df -h "$1" 2> /dev/null | awk 'NR==2 { printf "%s used / %s avail (%s)", $3, $4, $5 }'; }
           human() { numfmt --to=iec-i --suffix=B "${1:-0}" 2> /dev/null || echo "${1:-0}B"; }
           secs() { awk -v ms="${1:-0}" 'BEGIN { printf "%.1f", ms / 1000 }'; }
 
-          echo "::group::nydus-lazy: pull ${NYDUS_REF}"
+          DF_BEFORE=$(df_summary "$NYDUS_ROOT")
+          echo "df -h before (${NYDUS_ROOT}): ${DF_BEFORE}"
+          echo "::group::nydus: pull ${NYDUS_REF}"
           rx0=$(rx_bytes)
           t0=$(now_ms)
           "$NYDUS_NERDCTL" --snapshotter nydus pull --quiet --platform linux/amd64 "$NYDUS_REF"
@@ -1223,6 +1236,8 @@ jobs:
           # shellcheck disable=SC1091
           source work/.nydus-build-timings.env
           DISK=$(dir_bytes "${NYDUS_ROOT}/containerd/io.containerd.content.v1.content" "${NYDUS_ROOT}/nydus")
+          DF_AFTER=$(df_summary "$NYDUS_ROOT")
+          echo "df -h after (${NYDUS_ROOT}): ${DF_AFTER}"
 
           echo "::group::nydusd metrics"
           if [ -n "${NYDUS_BIN_DIR:-}" ] && [ -x "${NYDUS_BIN_DIR}/nydusctl" ]; then
@@ -1235,11 +1250,11 @@ jobs:
           echo "::endgroup::"
 
           {
-            echo "### Nydus build timings (${DISTRO} ${VERSION} ${BUILD_TYPE:-${{ inputs.build-type }}})"
+            echo "### Nydus build timings (${DISTRO} ${VERSION} ${BUILD_TYPE:-${{ inputs.build-type }}}, prefetch-all=${{ inputs.nydus-prefetch-all && 'true' || 'false' }})"
             echo ""
-            echo "| Pull time | Pull rx | Configure | Compile | Total container | Run rx (incl. ccache/CPM) | Nydus on disk |"
-            echo "|---|---|---|---|---|---|---|"
-            echo "| $(secs $((t1 - t0)))s | $(human $((rx1 - rx0))) | $(secs "$CONFIGURE_MS")s | $(secs "$COMPILE_MS")s | $(secs $((t2 - t1)))s | $(human $((rx2 - rx1))) | $(human "$DISK") |"
+            echo "| Pull time | Pull rx | Configure | Compile | Total container | Run rx (incl. ccache/CPM) | Nydus on disk | df -h before | df -h after |"
+            echo "|---|---|---|---|---|---|---|---|---|"
+            echo "| $(secs $((t1 - t0)))s | $(human $((rx1 - rx0))) | $(secs "$CONFIGURE_MS")s | $(secs "$COMPILE_MS")s | $(secs $((t2 - t1)))s | $(human $((rx2 - rx1))) | $(human "$DISK") | ${DF_BEFORE} | ${DF_AFTER} |"
             echo ""
             echo "Image: \`${NYDUS_REF}\`"
           } | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}"

@@ -123,6 +123,11 @@ on:
         type: string
         default: "ubuntu-latest"
         description: "Runner label for the Nydus comparison (needs passwordless sudo + /dev/fuse; Harbor needs a tt runner)"
+      nydus-prefetch-all:
+        required: false
+        type: boolean
+        default: false
+        description: "Enable nydusd fs_prefetch.prefetch_all=true for Nydus jobs"
   workflow_dispatch:
     inputs:
       with-retries:
@@ -250,6 +255,11 @@ on:
         default: "ubuntu-latest"
         type: string
         description: "Runner label for the Nydus comparison (passwordless sudo + /dev/fuse; Harbor needs a tt runner)"
+      nydus-prefetch-all:
+        required: false
+        default: false
+        type: boolean
+        description: "Enable nydusd fs_prefetch.prefetch_all=true for Nydus jobs"
   push:
     # Every push to main runs the simulator legs only (see generate-sku-matrix), so a
     # sim-visible break goes red on the commit that caused it. Silicon stays on the cron.
@@ -381,6 +391,7 @@ jobs:
       checkout-filter: tree:0
       use-nydus: ${{ inputs.use-nydus || false }}
       nydus-pull-source: ${{ inputs.nydus-pull-source || 'ghcr' }}
+      nydus-prefetch-all: ${{ inputs.nydus-prefetch-all || false }}
 
   resolve-docker-pull-refs:
     needs: [check-harbor, build-artifact]
@@ -822,12 +833,13 @@ jobs:
         uses: ./.github/actions/setup-nydus-snapshotter
         with:
           root: ${{ steps.refs.outputs.root }}
-          prefetch-all: "false"
+          prefetch-all: ${{ inputs.nydus-prefetch-all && 'true' || 'false' }}
 
       - name: Compare standard vs Nydus pull
         env:
           STANDARD_REF: ${{ steps.refs.outputs.standard }}
           NYDUS_REF: ${{ steps.refs.outputs.nydus }}
+          NYDUS_PREFETCH_ALL: ${{ inputs.nydus-prefetch-all && 'true' || 'false' }}
           RESULT_LABEL: "${{ matrix.image.name }} via ${{ steps.refs.outputs.source }} on ${{ runner.name }}"
           RESULTS_JSON: ${{ runner.temp }}/nydus-results/results.json
           DOCKER_BASELINE: "true"
@@ -963,12 +975,13 @@ jobs:
         uses: ./.github/actions/setup-nydus-snapshotter
         with:
           root: ${{ steps.refs.outputs.root }}
-          prefetch-all: "false"
+          prefetch-all: ${{ inputs.nydus-prefetch-all && 'true' || 'false' }}
 
       - name: Compare standard vs Nydus on real TTSim unit tests
         env:
           STANDARD_REF: ${{ steps.refs.outputs.standard }}
           NYDUS_REF: ${{ steps.refs.outputs.nydus }}
+          NYDUS_PREFETCH_ALL: ${{ inputs.nydus-prefetch-all && 'true' || 'false' }}
           RESULT_LABEL: "ci-test real TTSim unit tests via ${{ steps.refs.outputs.source }} on ${{ runner.name }}"
           RESULTS_JSON: ${{ runner.temp }}/nydus-real-test/results.json
           DOCKER_BASELINE: "false"
