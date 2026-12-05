@@ -689,3 +689,20 @@ def test_per_core_view_is_rejected(device, expect_error):
     )
     with expect_error(RuntimeError, "per-core allocated tensor"):
         ttnn.experimental.view(owner, [128, 32])
+
+
+@requires_hybrid_allocator
+def test_per_core_view_with_a_page_size_the_buffer_cannot_hold_is_rejected(device, expect_error):
+    core = ttnn.CoreCoord(0, 0)
+    shard_spec = ttnn.ShardSpec(
+        ttnn.CoreRangeSet([ttnn.CoreRange(core, core)]), [64, 64], ttnn.ShardOrientation.ROW_MAJOR
+    )
+    config = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, shard_spec)
+    config.experimental_set_per_core_allocation(True)
+    owner = ttnn.from_torch(
+        torch.randn(64, 48, dtype=torch.bfloat16), layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=config
+    )
+    # The view's 192-byte rows don't divide the source's 8192-byte buffer, so building the view buffer would fail
+    # with a page size error; the per-core check runs first.
+    with expect_error(RuntimeError, "per-core allocated tensor"):
+        ttnn.experimental.view(owner, [32, 96])
