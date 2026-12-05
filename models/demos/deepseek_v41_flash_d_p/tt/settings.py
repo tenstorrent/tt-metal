@@ -1173,6 +1173,17 @@ TABLE = {
         "bytes, one dispatch instead of 32. per_chip = a program a chip (before OP.1). Each value is its own cached "
         "program (the op's key); runtime.compile's warm-up builds the run's value",
     ),
+    "GATHER_ENGINE_ALWAYS": Setting(
+        "off",
+        ("on", "off"),
+        "EA.1 (OWNER 2026-12-04: one gather path instead of two; default off until the owner decides, FIX.50: "
+        "re-measured as its own pick; the packed isolation gates run it on too), read per chunk (CALL-TIME: a held model takes the "
+        "run's value through hooks.batch_call_apply): on = the gather engine takes every chunk with a history on both "
+        "paths (packed: PACKED_GATHER_ENGINE=on, GATHER_ENGINE_MIN_HIST ignored; single: SINGLE_GATHER_ENGINE=on, "
+        "SINGLE_GATHER_ENGINE_MIN_HIST ignored; SINGLE_GATHER_MIN_CHUNK, a chunk-size rule, still applies). off = the "
+        "history thresholds pick the engine or GH.1's plan / the serial prefetch (the path before). The same bytes at "
+        "the same rows either way (data moves; only when and beside what)",
+    ),
     "SINGLE_GATHER_ENGINE_MIN_HIST": Setting(
         917504,
         None,

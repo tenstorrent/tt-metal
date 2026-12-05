@@ -1,0 +1,108 @@
+{
+ "used": [
+  {
+   "id": "DS41-503",
+   "how": "EA.1's entry gave the failing chunk (G@0 / A@8192 / D@1536) and the build site: the reproducer and the second fix (lone decode)",
+   "traced": true,
+   "cited": true
+  },
+  {
+   "id": "DS41-501",
+   "how": "DT.1 derive suspected first; gather_engine.CHECK showed the derived table equal to the host one on every chip, so the derive was ruled out",
+   "traced": true,
+   "cited": false
+  },
+  {
+   "id": "DS41-488",
+   "how": "budgeted the bench's first-run compile (~5 min) once: every diagnostic variant ran in one bench on the resident runner",
+   "traced": null,
+   "cited": false
+  },
+  {
+   "id": "K-83",
+   "how": "judged the engine by its progress pages and the gathered buffer's bytes, not by profiler regions",
+   "traced": null,
+   "cited": false
+  }
+ ],
+ "contradicted": [
+  {
+   "id": "DS41-503",
+   "evidence": "The cause was 'not localized (engine plan vs DT.1 derive at sub-chunk / zero histories)', and the title said 'below its threshold'. FIX.50 diagnostic: the derived table == the host table (CHECK, 32 chips). The K pieces read lane 0's key buffer at any history: tt/packed_device.PackedChunk built GluedCall -> Hide._e_init before pk.bind(); the shipped engine path (>= 393216) is exposed too. Entry rewritten -> DS41-504.",
+   "cited": true
+  },
+  {
+   "id": "DS41-502",
+   "evidence": "Said 'GATHER_ENGINE_ALWAYS (default on, owner decides)'; the FIX.50 brief makes it default off (tt/settings.py). Entry updated.",
+   "cited": true
+  }
+ ],
+ "missing": [
+  "Packed A/B and walls cells give every segment the same text, so a cross-lane buffer mix-up is byte-invisible there: isolation needs segments of different requests (test_packed_fast_tier / deep sweep)",
+  "Which objects a packed chunk rebinds per lane (index-key key_layer, non-owned history_key) and that anything built in PackedChunk.__init__ must run after the bind"
+ ],
+ "overseer": [
+  {
+   "id": "FIX.50",
+   "answer": "done",
+   "evidence": "Root cause: the engine table was built before the lane bind (K pieces read lane 0's key buffer). Fixed in tt/packed_device.PackedChunk (bind before GluedCall); lone-decode build fixed via index_keys.batched(multi=True). Diagnostic with the engine on: 0 mismatches over fast tier chunks 0-4, 0 builds. Permanent tests test_packed_fast_tier_engine / test_packed_deep_sweep_engine. Report: results/FIX_engine_isolation_report.md. GATHER_ENGINE_ALWAYS default off."
+  },
+  {
+   "id": "OV-124",
+   "answer": "done",
+   "evidence": "No long history was built: the fast tier's own chunks with the engine forced on reproduced the bug (chunk 2) and are the permanent tests, next to the default run in the same files. The shipped-path exposure follows from the root cause (the same _e_init at any history)."
+  },
+  {
+   "id": "OV-3",
+   "answer": "n/a",
+   "evidence": "No padding or inflated work; the fix reorders the bind and keeps the warmed targets program."
+  },
+  {
+   "id": "OV-23",
+   "answer": "n/a",
+   "evidence": "No Python-built op added or touched (superseded by rule 21: native ops; the ops used are native C++)."
+  },
+  {
+   "id": "OV-25",
+   "answer": "done",
+   "evidence": "No fork regression suites ran; only model-level runs on the resident runner and the gate."
+  },
+  {
+   "id": "OV-114",
+   "answer": "n/a",
+   "evidence": "No perf ladder, A/B or table in this fix; the fast tier's chunk 4 holds 8 segments and the deep sweep 8-segment chunks, both run with the engine on."
+  },
+  {
+   "id": "OV-115",
+   "answer": "n/a",
+   "evidence": "No perf numbers quoted; both steady and replay (resumed) segments are in the isolation tiers run both ways."
+  }
+ ],
+ "cited_only": [
+  "DS41-504"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "FIX.50",
+  "role": "overseer",
+  "attempt": 2,
+  "agent": "bringup-engineer",
+  "t": "2026-12-05T04:50:39",
+  "head": "f3e366068d1",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues_detail.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/FIX.50.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/FIX_engine_isolation_report.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/FIX.50.overseer.2.json",
+   "models/demos/deepseek_v41_flash_d_p/tests/packed/test_fix50_diag.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_deep_sweep.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_fast_tier.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/index_keys.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/packed_device.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/settings.py"
+  ]
+ }
+}

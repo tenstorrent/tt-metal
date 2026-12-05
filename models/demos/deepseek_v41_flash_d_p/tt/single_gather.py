@@ -86,10 +86,14 @@ def on() -> bool:
 
 def use(start: int, chunk: int) -> bool:
     """The engine for a single chunk at ``start`` (its history; runtime data) of the load's ``chunk`` tokens: on,
-    start >= SINGLE_GATHER_ENGINE_MIN_HIST and chunk >= SINGLE_GATHER_MIN_CHUNK."""
+    chunk >= SINGLE_GATHER_MIN_CHUNK and (GATHER_ENGINE_ALWAYS=on or start >= SINGLE_GATHER_ENGINE_MIN_HIST)."""
     if not on():
         return False
     if _FORCE[0] == "all":
+        return True
+    if int(chunk) < int(settings.get("SINGLE_GATHER_MIN_CHUNK")):
+        return False
+    if gather_engine.always():  # EA.1 (GATHER_ENGINE_ALWAYS=on): every history (begin skips a chunk without one)
         return True
     return int(start) >= int(settings.get("SINGLE_GATHER_ENGINE_MIN_HIST")) and int(chunk) >= int(
         settings.get("SINGLE_GATHER_MIN_CHUNK")

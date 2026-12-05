@@ -1,0 +1,78 @@
+{
+ "used": [
+  {
+   "id": "DS41-498",
+   "how": "EG.1's engine-forced cells (131k/262k/524k) set the expectation and the risk cells; re-measured after OP.1/DT.1",
+   "traced": false,
+   "cited": false
+  },
+  {
+   "id": "DS41-442",
+   "how": "explains the single 262k resumed loss: the engine's host work lands in the host-bound span at the engram wait",
+   "traced": null,
+   "cited": false
+  },
+  {
+   "id": "DS41-500",
+   "how": "seeded random side order (not fixed ABBA) and a 40-round recheck before judging a cell",
+   "traced": false,
+   "cited": false
+  },
+  {
+   "id": "K-83",
+   "how": "rt device times under sub-devices treated as diagnostic; the verdict is on wall medians",
+   "traced": null,
+   "cited": false
+  },
+  {
+   "id": "DS41-501",
+   "how": "warm-up per side before timing so every lane-rotation template exists; builds counted (0)",
+   "traced": false,
+   "cited": false
+  },
+  {
+   "id": "K-53",
+   "how": "PYTHONPATH pinned to the checkout for every command",
+   "traced": false,
+   "cited": false
+  }
+ ],
+ "contradicted": [],
+ "missing": [
+  "single-chunk host stalls of +20-35 ms hit both sides at random on this host; a short A/B (2 rounds) reads them as a 6-7 ms regression",
+  "the gather engine was only ever validated (DT.1 / GE.1) at histories >= its threshold with uniform segment histories; no entry warned that chunks mixing zero / sub-chunk / short histories take a different engine path (fast tier chunk 2)"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "n/a",
+   "evidence": "no padding or inflated work: the change is a host decision (which existing path runs a chunk); no kernel or fork touched"
+  }
+ ],
+ "cited_only": [
+  "DS41-502",
+  "DS41-503"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "EA.1",
+  "role": "perf",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-05T02:50:01",
+  "head": "0277982bf3d",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/hooks.py",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/EA.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/EA.1_report.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/EA.1.perf.1.json",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_ea1_ab.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/gather_engine.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/settings.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/single_gather.py"
+  ]
+ }
+}

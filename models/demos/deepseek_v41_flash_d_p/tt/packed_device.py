@@ -207,6 +207,7 @@ class PackedChunk:
         # PB.9G: every other chunk's attention once a layer over every segment (tt/packed_glued.GluedCall: the
         # one-call path, per-chunk tables derived on the device from the chunk header); a chunk it cannot run raises
         self.oc = None
+        self._bound = False
         if not self.trivial and segs:
             if not self.glued:
                 raise ValueError(
@@ -217,7 +218,16 @@ class PackedChunk:
             why = glued_call_ok(model, desc, segs)
             if why is not None:
                 raise ValueError(f"PB.9G: this packed chunk is not supported ({why}); no fallback path")
-            self.oc = GluedCall(self)
+            # FIX.50 (DS41-504): the lanes bound BEFORE the call is built. Its gather-hide (tt/gather_hide.Hide) writes
+            # the gather engine's piece table at construction (_e_init), each segment's index-key source buffer
+            # resolved through its cache's key_layer; built before the bind, every lane read lane 0's key buffer
+            # (another request's keys on a lane >= 1 segment's chips). GluedCall's own PB.HG switch decides owned.
+            self.bind(owned=history_gather.owned_on())
+            try:
+                self.oc = GluedCall(self)
+            except BaseException:
+                self.unbind()
+                raise
         if segs:
             STATS["trivial" if self.trivial else "onecall" if self.oc is not None else "fallback"] += 1
         # PB.7C: the dynamic parts' chunk kind (tt/page_copy.KIND; a fixed-lane chunk keeps PB.7B's programs)
@@ -252,11 +262,17 @@ class PackedChunk:
             r.fields[f] = getattr(m, f)
 
     # ------------------------------------------------------------------ per-lane buffers
-    def bind(self) -> None:
+    def bind(self, owned: bool | None = None) -> None:
         """Every lane >= 1 reads its own history-gather and index-key buffers (lane 0: today's), bound to the slot's
-        caches for this chunk (``unbind`` puts the keys back). Acquired once a process (v1: held until exit)."""
+        caches for this chunk (``unbind`` puts the keys back). Acquired once a process (v1: held until exit). Once a
+        chunk (FIX.50: __init__ binds a one-call chunk before its GluedCall is built; begin_packed's call is then a
+        no-op). ``owned``: PB.HG's one history buffer a source, no lane history buffers (default: the call's)."""
+        if self._bound:
+            return
+        self._bound = True
         mesh = self.model.mesh
-        owned = getattr(self.oc, "owned", False)  # PB.HG: one history buffer a source, no lane buffers
+        if owned is None:
+            owned = getattr(self.oc, "owned", False)  # PB.HG: one history buffer a source, no lane buffers
         for r in self.segs:
             if r.lane == 0:
                 continue
@@ -301,6 +317,7 @@ class PackedChunk:
             for obj, name, v in reversed(r.restore):
                 setattr(obj, name, v)
             r.restore.clear()
+        self._bound = False
 
     # ------------------------------------------------------------------ prefetch (P.75 / P.76, every segment)
     def prefetch(self) -> None:
@@ -313,12 +330,12 @@ class PackedChunk:
         # count as the per-segment steps (gather_hide.Split.region places gather j by j n / k)
         batch = index_keys.glue_batch() and len(self.segs) > 1
 
-        def batched(steps: list) -> list:
+        def batched(steps: list, multi: bool = False) -> list:
             if not batch:
                 return steps
 
             def first(prev):
-                with index_keys.batched():
+                with index_keys.batched(multi=multi):
                     for st in steps:
                         prev = st(prev)
                 return prev
@@ -335,8 +352,14 @@ class PackedChunk:
                     m.prefetch_index_keys(only=i, keep=i != srcs[-1])
                 self.leave(r)
 
+            # FIX.50: multi=True: a source whose decodes are one segment's (one segment with a key history: a long
+            # request beside fresh ones) still runs unpack_fp8_rows_targets, the program the warm-up built for this
+            # region (the target count is a runtime value); the lone unpack_fp8_rows there was a build after warm-up
             hide.decodes_src(
-                [(i, batched([lambda prev, r=r, i=i: step_src(prev, r, i) for r in self.segs])) for i in srcs]
+                [
+                    (i, batched([lambda prev, r=r, i=i: step_src(prev, r, i) for r in self.segs], multi=True))
+                    for i in srcs
+                ]
             )
             return
         if hide is not None and hide.dec_layer is not None:  # PB.3H: the decodes beside prefetch gathers

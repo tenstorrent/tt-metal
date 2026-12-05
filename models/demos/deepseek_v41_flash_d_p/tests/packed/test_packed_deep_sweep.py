@@ -24,6 +24,9 @@ packed_deep_bystander_mismatches, packed_deep_fallback_mismatches (== 0), packed
 Recorded: packed_deep_segments, packed_deep_one_ring_layers, packed_deep_long_pool_layers, packed_deep_hide_regions,
 packed_deep_program_builds_after_warmup, packed_deep_sweep_s.
 
+FIX.50 (OWNER 2026-12-05; DS41-504): ``test_packed_deep_sweep_engine`` runs the same sweep with the gather engine forced
+on (GATHER_ENGINE_ALWAYS=on, call-time) at its short histories, next to the default run (packed_deep_engine_*).
+
     BRINGUP_CHUNK=8192 DS41_PACKED=on ... (the gate's switches) scripts/run_safe_pytest.sh --run-all --no-precompile \\
         models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_deep_sweep.py
 """
@@ -41,6 +44,7 @@ import pytest
 from models.demos.common.bringup.core import metrics
 from models.demos.common.bringup.testing.harness import device_timeout, mesh_parametrize, spec
 from models.demos.deepseek_v41_flash_d_p.tests.packed import isolation_common as _ic
+from models.demos.deepseek_v41_flash_d_p.tests.packed import packed_common as _pc
 from models.demos.deepseek_v41_flash_d_p.tests.packed import test_packed_fast_tier as _ft
 
 
@@ -54,6 +58,7 @@ def _fresh(mod):
 
 
 _ic = _fresh(_ic)
+_pc = _fresh(_pc)
 _ft = _fresh(_ft)
 
 S = spec()
@@ -217,6 +222,26 @@ def fuzz_plan(text_len: int):
 def test_packed_deep_sweep(mesh_device):
     if mesh_device is None:
         pytest.skip("device test")
+    _sweep(mesh_device, "packed_deep")
+
+
+@mesh_parametrize(timeout_s=3600)
+def test_packed_deep_sweep_engine(mesh_device):
+    """FIX.50 (OWNER 2026-12-05, DS41-504): the sweep with the gather engine forced on at its short histories (the
+    engine's table code is the same at every history)."""
+    if mesh_device is None:
+        pytest.skip("device test")
+    from models.demos.deepseek_v41_flash_d_p.tt import gather_hide
+
+    e0 = int(gather_hide.STATS.get("engine_chunks", 0))
+    with _pc.switch("GATHER_ENGINE_ALWAYS", "on"):
+        _sweep(mesh_device, "packed_deep_engine")
+    eng = int(gather_hide.STATS.get("engine_chunks", 0)) - e0
+    metrics.record("packed_deep_engine_chunks", eng)
+    assert eng > 0, "GATHER_ENGINE_ALWAYS=on: no packed chunk took the gather engine"
+
+
+def _sweep(mesh_device, prefix: str) -> None:
     t0 = time.time()
     from models.demos.common.bringup.reference.golden import Golden
 
@@ -235,16 +260,16 @@ def test_packed_deep_sweep(mesh_device):
         R = {n: _ic.Req(n, off, slot) for n, (off, slot) in f_reqs.items()}
         for r, s in zip(R.values(), range(FIRST_ALONE + len(KINDS), slots)):
             r.alone_slot = s
-        w = _ic.Worlds(bench, text, R, f_chunks, f_by, label="packed_deep fuzz")
+        w = _ic.Worlds(bench, text, R, f_chunks, f_by, label=f"{prefix} fuzz")
         w.packed(w.alone(), v)
 
     # part 1 through run_tier (its alone slots FIRST_ALONE ..), part 2 as its extra world
     reqs = dict(o_reqs)
     v, paths, hide, fallback, bench, _ = _ft.run_tier(
-        mesh_device, "packed_deep", reqs, o_chunks, [], MAX_SEQ, slots=slots, extra=fuzz, alone_from=FIRST_ALONE
+        mesh_device, prefix, reqs, o_chunks, [], MAX_SEQ, slots=slots, extra=fuzz, alone_from=FIRST_ALONE
     )
     wall = time.time() - t0
-    metrics.record("packed_deep_sweep_s", round(wall, 1))
+    metrics.record("packed_deep_sweep_s" if prefix == "packed_deep" else f"{prefix}_sweep_s", round(wall, 1))
     assert v.out_mm == 0 and v.served_mm == 0 and v.ack_mm == 0 and v.bystander_mm == 0, "slot isolation broken"
     assert v.out_diff == 0, v.out_diff
     assert fallback == 0, f"{fallback} packed chunks did not run the one call"

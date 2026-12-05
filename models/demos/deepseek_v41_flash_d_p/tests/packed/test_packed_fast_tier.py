@@ -34,6 +34,11 @@ runtime.compile's (packed_fast_tier_serving_s <= 330, OV-122: a fresh process's 
 Recorded: packed_fast_tier_s (the wall), packed_fast_long_pool_layers, packed_fast_segments,
 packed_fast_fallback_chunks, packed_fast_compile_s.
 
+FIX.50 (OWNER 2026-12-05; DS41-504): ``test_packed_fast_tier_engine`` runs the same tier with the gather engine forced
+on at these short histories (GATHER_ENGINE_ALWAYS=on, call-time): the engine runs the same code at any history, so its
+slot isolation is checked here, next to the default run (packed_fast_engine_* metrics, the same == 0 checks, and
+packed_fast_engine_chunks > 0: the engine took chunks, one of them with index-key pieces of a lane >= 1 segment).
+
     BRINGUP_CHUNK=8192 DS41_PACKED=on ... (the gate's switches) scripts/run_safe_pytest.sh --run-all --no-precompile \\
         models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_fast_tier.py
 """
@@ -50,6 +55,7 @@ from models.demos.common.bringup.core import metrics
 from models.demos.common.bringup.reference.golden import Golden
 from models.demos.common.bringup.testing.harness import device_timeout, mesh_parametrize, spec
 from models.demos.deepseek_v41_flash_d_p.tests.packed import isolation_common as _ic
+from models.demos.deepseek_v41_flash_d_p.tests.packed import packed_common as _pc
 
 
 def _fresh(mod):
@@ -62,6 +68,7 @@ def _fresh(mod):
 
 
 _ic = _fresh(_ic)
+_pc = _fresh(_pc)
 
 S = spec()
 pytestmark = device_timeout(S)
@@ -218,3 +225,30 @@ def test_packed_fast_tier(mesh_device):
     assert hide > 0, "no history gather hid (PACKED_GATHER_HIDE)"
     assert bench.builds == 0, f"{bench.builds} programs built after runtime.compile"
     assert serving <= 330, f"the fast tier's serving work took {serving:.0f} s (> 330; wall {wall:.0f} s)"
+
+
+@mesh_parametrize(timeout_s=1800)
+def test_packed_fast_tier_engine(mesh_device):
+    """FIX.50 (OWNER 2026-12-05, DS41-504): the fast tier with the gather engine forced on (GATHER_ENGINE_ALWAYS=on) at
+    its short histories. Built before its lanes were bound, the engine's table sent lane 0's index keys to every
+    segment (chunk 2: A[8192, 10240) in lane 1 got lane 0's keys, outputs differ from layer 2); the shipped path runs
+    the same table code at every history >= GATHER_ENGINE_MIN_HIST."""
+    if mesh_device is None:
+        pytest.skip("device test")
+    from models.demos.deepseek_v41_flash_d_p.tt import gather_hide
+
+    t0 = time.time()
+    e0 = int(gather_hide.STATS.get("engine_chunks", 0))
+    with _pc.switch("GATHER_ENGINE_ALWAYS", "on"):
+        v, paths, hide, fallback, bench, _ = run_tier(
+            mesh_device, "packed_fast_engine", REQS, CHUNKS, BYSTANDERS, MAX_SEQ, slots=CANARY + 1 + len(REQS)
+        )
+    eng = int(gather_hide.STATS.get("engine_chunks", 0)) - e0
+    metrics.record("packed_fast_engine_chunks", eng)
+    metrics.record("packed_fast_engine_tier_s", round(time.time() - t0, 1))
+    assert eng > 0, "GATHER_ENGINE_ALWAYS=on: no packed chunk took the gather engine"
+    assert v.out_mm == 0 and v.served_mm == 0 and v.ack_mm == 0 and v.bystander_mm == 0, "slot isolation broken"
+    assert v.out_diff == 0, v.out_diff
+    assert fallback == 0, f"{fallback} packed chunks did not run the one call"
+    assert paths.one_ring, "no indexer layer took the one ring call"
+    assert bench.builds == 0, f"{bench.builds} programs built after runtime.compile"

@@ -97,8 +97,15 @@ def on() -> bool:
 def use(hist: int) -> bool:
     """The engine for a packed chunk whose longest segment history is ``hist`` tokens (runtime data, the chunk
     header's): PACKED_GATHER_ENGINE=on and ``hist`` >= GATHER_ENGINE_MIN_HIST (overseer 2026-12-01: short histories
-    keep GH.1's plan, where the engine's host calls cost more than its hiding gains)."""
-    return on() and int(hist) >= int(settings.get("GATHER_ENGINE_MIN_HIST"))
+    keep GH.1's plan, where the engine's host calls cost more than its hiding gains); GATHER_ENGINE_ALWAYS=on (EA.1):
+    every history."""
+    return on() and (always() or int(hist) >= int(settings.get("GATHER_ENGINE_MIN_HIST")))
+
+
+def always() -> bool:
+    """GATHER_ENGINE_ALWAYS=on (EA.1, call-time, read per chunk): the engine at every history on both paths (no
+    history threshold: GATHER_ENGINE_MIN_HIST / SINGLE_GATHER_ENGINE_MIN_HIST ignored)."""
+    return settings.get("GATHER_ENGINE_ALWAYS") == "on"
 
 
 def table_on_device() -> bool:

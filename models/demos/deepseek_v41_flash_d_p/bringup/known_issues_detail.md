@@ -1823,3 +1823,28 @@ is not slowed (1M: 3.71 ms off, 3.72 on), so the DRAM pass is a worse case than 
   non-matmul ones there cost more than on 12 x 10 (DS41-180), so each new region slows its phase by about what the
   overrun cost; the early layers' remaining exposure overlaps the host's enqueue (PK.2: host-bound there).
 - To verify: the same attention phase's device time in a region with no gather vs outside (stamps around it).
+
+## DS41-504: the gather engine's key pieces read lane 0's buffer (FIX.50)
+
+- Reproducer: test_packed_fast_tier with GATHER_ENGINE_ALWAYS=on (chunk 2: G[0,2048) lane 0, A[8192,10240) lane 1,
+  D[1536,2560) lane 2). Only A has an index-key history ([0, 512) local rows a W block), so only its K entry has rows.
+- Piece isolation (one load, the packed world re-run per variant, tests/packed diagnostic kept at
+  /scratch/dnijemcevic/fix50_diag_test.py): base 4 output mismatches; Keys.finish sending every row itself 0;
+  every owned history reader sending [0, local rows) itself 4; no region skip 4; no lookahead 4. So the K pieces.
+- Rows: after the K drain, A's chips (8-15) rows [0, 512) of all 8 owners differ from the senders' key buffers, the
+  chip's own owner row (the home core's local copy) included; the drain moved nothing (K(2) progress 1/1 since region
+  ('attn', 1), after the decode region was joined: no race). The table's source word for A was 2144029376 = the
+  buffer of key_layer 2 (lane 0); the decodes wrote (2, "lane", 1) = 2302478016. Keys.finish trusts the table for
+  [0, pred) (gather_hide._e_keys_ready: held = min(holds, pred)) and sends only [512, 1024).
+- Why the A/B missed it: EA.1's packed cells (ladder_common.packed_ladder) give every segment the same text, so lane
+  0's keys equal every lane's. The derived table (DT.1) matched the host table on every chip (CHECK): both built from
+  the same unbound buffers.
+- Shipped path: the same _e_init runs whenever the engine takes a packed chunk (longest segment >= 393216): every
+  lane >= 1 segment with c = start // chunk >= 1 received lane 0's keys for [0, c wr) (lane 0's request's when it
+  decoded this chunk, else whatever the buffer held): wrong top-k and cross-request leakage. GH.1's plan resolves the
+  buffers at send time (after the bind): correct.
+- Fix: tt/packed_device.PackedChunk.__init__ binds the lanes (bind(owned=history_gather.owned_on()), GluedCall's own
+  switch) before building GluedCall; bind is once a chunk (begin_packed's call a no-op), unbind on a failed build.
+- The build (unpack_fp8_rows at index_keys._decode): KEYS_EARLY batches the decodes a source; a source with one
+  segment's decode flushed it as the single-target op inside the region, a program the warm-up never built. Fix:
+  index_keys.batched(multi=True) in that path keeps unpack_fp8_rows_targets (its key has no target count).

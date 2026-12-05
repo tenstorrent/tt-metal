@@ -1093,3 +1093,112 @@
 - Gate: `measure --task DT.1 --part test` rc 0 (no_rebuild, walls 1x8k / 4x2k / 8x1k, skip_positions); `measure --task
   DT.1` rc 0 (reused); `gate DT.1 --check` PASS (163 metrics, determinism 0). Fork regression (test_gather_engine_op,
   test_single_gather_op): 2 passed. Report: results/DT.1_report.md.
+
+## EA.1 (perf 1, OWNER 2026-12-04): the gather engine at every history (GATHER_ENGINE_ALWAYS)
+
+- Expected a chunk, written before the change (perf_guide s2; EG.1 report s3 measured the engine forced on below the
+  thresholds before OP.1 / DT.1; OP.1 then cut the engine's launch 0.45-0.9 ms host a chunk and the owned sends
+  GH.1 uses by a similar share; DT.1 cut the table 0.1-0.4 ms):
+  - device: -0.3..-1.1 ms at 131k-524k (EG.1: the engine leaves 0.6-0.9 ms exposed where GH.1 leaves 0.8-1.9);
+    ~0 at 51,200 (little history to hide).
+  - host: +0.5..+1.5 ms net a chunk (EG.1's +1.3..+2 net of the owned sends, minus OP.1's / DT.1's engine-only
+    share; GH.1's owned sends got OP.1's cut too).
+  - wall: single 262k ~+0.5, 524k ~0, 51k ~-0.3 (host-bound span, DS41-442); packed -0.5..+0.7 ms. Inside the owner's
+    +-0.5 ms band in most cells; the risk cells are the shortest histories (51,200) where the engine's regions and
+    host calls have the least to hide.
+- Needs the full 21-layer load once: walls are only real on the served path with every layer (DS41-496 / -498), and
+  the engine's short-history plans only arise from real chunks. Iteration on pieces: none needed (no kernel change;
+  a host decision per chunk only).
+- Built: `GATHER_ENGINE_ALWAYS` (on default / off), call-time (hooks.batch_call_settings + batch_call_apply).
+  - `tt/gather_engine.always()`; `gather_engine.use(hist)` = on() and (always or hist >= GATHER_ENGINE_MIN_HIST).
+  - `tt/single_gather.use(start, chunk)` = on, chunk >= SINGLE_GATHER_MIN_CHUNK, and (always or start >=
+    SINGLE_GATHER_ENGINE_MIN_HIST). SINGLE_GATHER_MIN_CHUNK is a chunk-size rule, not a history threshold, so it stays
+    (GS.1: the engine lost at 5120). begin() still skips a chunk with no history (start < chunk).
+  - No warm-up change: runners/adapter.compile already builds both paths (single: force("all") and force(False);
+    packed: every engine-taken warm layout again with force(False)). test_no_rebuild and the A/B: 0 builds.
+- New `tests/perf/test_ea1_ab.py` (BATCH_SHARED):
+  - Packed cells use the walls ladder's chunk; single cells use the serving entry (test_ge2_host.Cell, PACKED=off).
+  - Per cell and kind: EA1_N rounds in a seeded random side order, the real previous chunk untimed first.
+  - Per-layer output digests of the same chunk on both sides; EA1_PROF rt-profiled chunks a side; a build count.
+  - `seq` in the json keeps every timed run's (side, wall, host, the engine's host breakdown).
+- Measured (results/EA.1_report.md; /scratch/dnijemcevic/ea1/ab.json, recheck.json):
+  - Bytes identical in 24 of 24 cells (0/21 layers differ), 0 builds, engine on 20/20 on-side chunks.
+  - Walls within +-0.5 ms except single 262,144 resumed: +1.01 / +0.96 ms (20 and 40 rounds; host +1.7, device
+    -0.2). 8x1k 131,072 is mixed (steady +0.74 in run 1, resumed +0.59 / +0.91 paired in the recheck).
+  - Device time: single 524k -0.7 / -1.1 ms; elsewhere within the profiler's noise (K-83).
+- Decision: the owner's rule fails in that cell, so the thresholds and the short-history plan code stay. Nothing was
+  deleted. The switch ships on, per the brief; the owner decides. Deletion scope if the owner keeps it is in the report:
+  the serial prefetch must stay for 5120 loads, boxes with no gather column and bf16 history.
+- Gotcha: host stalls of +20-35 ms hit single chunks at random, on both sides. A 2-round smoke run read +6.8 ms
+  for the engine; 20-40 shuffled rounds and medians are the minimum.
+- Per-chunk values (rule 20): none new. The switch is a host decision on runtime data: the chunk header's / the
+  request's start, as before with the thresholds. Both paths' programs are built at warm-up.
+- Re-run: results/EA.1_report.md "Re-run". Accuracy with the switch on: `measure --task EA.1 --part test` rc 0
+  (no_rebuild, walls 4x2k / 4x1792s / 8x1k, skip_positions).
+- **Gate: FAIL** (`gate EA.1 --check`). test_determinism (max abs diff 0), test_chunk8192_reference, no_rebuild,
+  walls and skip_positions pass. **test_packed_fast_tier fails with the switch on:**
+  - `FAIL packed_fast_output_mismatches: 12 (need == 0)`, `packed_fast_served_mismatches: 120 (need == 0)`,
+    `packed_fast_output_max_abs_diff: 8.97 (need == 0)`, `packed_fast_program_builds_after_warmup: 1 (need == 0)`.
+    The test asserts "slot isolation broken" before recording; the numbers are its ISOLATION line.
+  - Where: chunk 2 = G[0,2048) (history 0), A[8192,10240) (history 8192), D[1536,2560) (history 1536). With the
+    switch on, the engine takes this chunk (largest history 8192); with it off, GH.1's plan does.
+  - A's outputs differ from A alone at layers [2, 3, 14, 19], the KV-source layers' readers. Its served window_kv /
+    snapshot differ from layer 3 on. Chunks 3-4 (A again) carry the wrong KV.
+  - The build is `bringup.ds41.unpack_fp8_rows` at index_keys.py:189 `_decode`, first call at this site. Warm-up
+    (runners/adapter.compile) does not run the engine path at these mixed short histories.
+  - The uniform-history A/B cells (51k-524k, every segment at the same history) were byte-identical. The bug needs
+    segments with different, short histories in one engine chunk.
+  - Not localized: the brief says stop on an accuracy failure. Next check (one fast-tier run, ~3 min held):
+    GATHER_TABLE_SOURCE=host with the switch on separates DT.1's device derive from the engine plan itself. Candidate
+    (code reading only): the per-segment ranges are derived as (start // chunk) x rows. A segment whose history is
+    not a whole number of chunks (D at 1536) or is 0 (G) is where host plan and engine table can disagree
+    (gather_hide._e_init, tt/gather_engine DERIVE).
+  - Per the brief, the switch stays default on (the owner decides). GATHER_ENGINE_ALWAYS=off is today's path and passes.
+
+## FIX.50 (overseer, OWNER 2026-12-05): slot isolation with the gather engine on (EA.1's failure)
+
+- Reproducer: EA.1's change applied (pending/ea1_always_on.patch + tests/perf/test_ea1_ab.py), test_packed_fast_tier's
+  chunks with GATHER_ENGINE_ALWAYS=on at their short histories (OV-124: no long histories built). One load on the
+  resident runner; a temporary diagnostic test re-ran the packed world per variant (kept at
+  /scratch/dnijemcevic/fix50_diag_test.py, not in the tree).
+- Located (DS41-504): only chunk 2 fails (G@0 lane 0, A@8192 lane 1, D@1536 lane 2); A's outputs from layer 2.
+  - The device-derived table equals the host-built one on all 32 chips in every chunk (gather_engine.CHECK): not DT.1.
+  - Per piece: Keys.finish sending every key row itself -> 0 mismatches; owned history + tails sent serially -> 4;
+    no region skip -> 4; no lookahead -> 4. The index-key pieces K(s).
+  - After K(2)'s drain, A's chips 8-15 hold wrong rows [0, 512) for all 8 owners, the home core's own copy included.
+    K(2) was walked in region ('attn', 1), after the decode region was joined (progress 0 -> 1 there): not a race.
+  - The table's source for A's entry: the key buffer of key_layer 2 (lane 0). The decode wrote (2, "lane", 1).
+- Root cause: TtDS41Model.begin_packed built PackedChunk, whose __init__ builds GluedCall -> gather_hide.Hide ->
+  _e_init (the engine table, each segment's key buffer resolved through ik.key_layer) BEFORE pk.bind() rebinds lanes
+  >= 1. GH.1's plan resolves the buffers at send time (after the bind), so it was right. EA.1's A/B missed it: every
+  packed cell's segments carry the same text.
+- Shipped path: exposed (yes, by the code). The same _e_init runs whenever the engine takes a packed chunk
+  (GATHER_ENGINE_ALWAYS=off: longest segment >= GATHER_ENGINE_MIN_HIST 393216). Every lane >= 1 segment with a key
+  history (start >= 8192) got lane 0's keys for [0, c wr): the wrong top-k, and another request's keys (leakage).
+  No 393k history built (OV-124); the engine's table code does not depend on the history length.
+- Fix (tt/packed_device.py): PackedChunk.__init__ binds the lanes before GluedCall
+  (bind(owned=history_gather.owned_on()), GluedCall's own PB.HG switch). bind is once a chunk (begin_packed's call is
+  then a no-op) and is undone if GluedCall raises.
+- Second fix, the EA.1 build (`unpack_fp8_rows` first call at index_keys._decode): KEYS_EARLY batches the decodes per
+  source. A source with one segment's decode (one long request beside fresh ones) flushed it as the single-target op
+  inside the region: a program the warm-up never built (the shipped path too, for such a chunk).
+  `index_keys.batched(multi=True)` in that path keeps unpack_fp8_rows_targets, whose key has no target count, so it
+  hits the program the warm-up built for the region. Same bytes (each row decodes on its own).
+- Measured (diagnostic, engine forced on, fast tier chunks 0-4): 0 output / 0 served mismatches; A's drained keys equal
+  the senders' buffers on every owner; 0 builds after warm-up in a fresh process.
+- Permanent tests (run by the packed gates' units with --run-all, next to the default run):
+  test_packed_fast_tier.py::test_packed_fast_tier_engine and test_packed_deep_sweep.py::test_packed_deep_sweep_engine
+  (GATHER_ENGINE_ALWAYS=on through packed_common.switch; the same == 0 checks, builds == 0, engine chunks > 0).
+- GATHER_ENGINE_ALWAYS ships default off (the brief; always-on is re-measured as its own pick).
+- Per-chunk values (rule 20): none new. The bind is host metadata (which lane buffer a cache reads) set before the
+  chunk's first program, as before but earlier. The engine template key holds the lane buffers' addresses: a new lane
+  rotation is a new template (a device tensor written once, DS41-501), not a program. The decode count is a runtime
+  value of the warmed targets program.
+- Re-run: `gate FIX.50 --check` (the fast tier / deep sweep units run both tests). Report:
+  ledgers/galaxy_8x4-full/results/FIX_engine_isolation_report.md.
+- Gate: `gate FIX.50 --check` **PASS** (determinism 0, chunk8192 reference, no_rebuild, walls 1x8k / 4x2k / 8x1k,
+  skip_positions all ok). Isolation (outputs / served / acks / bystanders, max |diff|, builds after warm-up):
+  - packed_fast (default) 0 / 0 / 0 / 0, 0.0, 0 (26 segments).
+  - packed_fast_engine (engine forced on) 0 / 0 / 0 / 0, 0.0, 0 (26 segments).
+  - packed_deep (default) 0 / 0 / 0 / 0, 0.0, 0 (484 segments, 1051 s).
+  - packed_deep_engine (engine forced on) 0 / 0 / 0 / 0, 0.0, 0 (484 segments, 1045 s).

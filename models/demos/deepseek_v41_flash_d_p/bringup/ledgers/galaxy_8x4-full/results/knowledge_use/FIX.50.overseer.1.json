@@ -1,0 +1,19 @@
+{
+ "used": [],
+ "contradicted": [],
+ "missing": [],
+ "cited_only": [],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "FIX.50",
+  "role": "overseer",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-05T03:14:14",
+  "head": "f3e366068d1",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/tests/packed/test_fix50_diag.py"
+  ]
+ }
+}

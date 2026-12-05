@@ -123,10 +123,11 @@ def glue_batch() -> bool:
 
 
 @contextlib.contextmanager
-def batched(on: bool = True):
+def batched(on: bool = True, multi: bool = False):
     """GP.2 (PACKED_GLUE_BATCH=multi): every ``_decode`` inside the block (a packed chunk's segments' history prefetches
     or tail decodes, each into its own lane's buffer) as one multi-target call at the block's end. The same bytes as
-    the per-segment calls (a row decodes on its own). Nested or off: the decodes run as they come."""
+    the per-segment calls (a row decodes on its own). Nested or off: the decodes run as they come. ``multi`` (FIX.50):
+    a lone decode too as the multi-target call (its program: the target count is a runtime value), not ``_decode``."""
     global _PENDING
     if not on or _PENDING is not None:
         yield
@@ -137,18 +138,18 @@ def batched(on: bool = True):
         pend = _PENDING
     finally:
         _PENDING = None
-    _flush(pend)
+    _flush(pend, multi)
 
 
-def _flush(pend: list) -> None:
+def _flush(pend: list, multi: bool = False) -> None:
     """The collected decodes [(cache, buf, lo, hi)]: one unpack_fp8_rows_targets a served-rows spec (whole grid,
-    common values; the count and every range runtime values, rule 20); a lone decode as ``_decode``."""
+    common values; the count and every range runtime values, rule 20); a lone decode as ``_decode`` unless ``multi``."""
     groups: dict = {}
     for item in pend:
         t = item[0].served.tensor
         groups.setdefault((tuple(t.shape), t.dtype, str(t.memory_config())), []).append(item)
     for items in groups.values():
-        if len(items) == 1:
+        if len(items) == 1 and not multi:
             _decode(*items[0])
             continue
         ttnn.bringup.ds41.unpack_fp8_rows_targets(
