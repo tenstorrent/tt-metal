@@ -82,6 +82,7 @@ class Opts:
         # instead of the 256 logits (host: softmax of the 8)
         self.route_dev = True
         self.gr_norm_w = False  # GR head: rms_norm with the fp32 (1 + hcw) weight (else rms_norm then multiply)
+        self.gr_head = False  # GR head as one kernel (kernels/prefill/pf_grh: 4 norms x scale -> n fp32 + n16 concat)
         self.topology = ttnn.Topology.Linear
         for k, v in kw.items():
             assert hasattr(self, k), k
@@ -318,14 +319,21 @@ class Prefill:
         f = cfg[self.o.gr_fid]
         Sl = r[0].shape[-2]
         ns = []
-        for b in range(4):
+        if self.o.gr_head:
+            if not hasattr(self, "grh"):
+                from models.autoports.qwen_qwen4_35b_a3b.tt.prefill_gr import PfGrHead
+
+                self.grh = PfGrHead(self.mesh)
+            n16, ns = self.grh.run(r, self.sd[key])
+        for b in range(4 if not self.o.gr_head else 0):
             if self.o.gr_norm_w:  # the (1 + hcw) scale as the norm's weight (one op per branch)
                 ns.append(ttnn.rms_norm(r[b], weight=self.sd[key][b], epsilon=EPS, compute_kernel_config=cfg["hifi4"],
                                         memory_config=DRAM))  # fmt: skip
                 continue
             n = ttnn.rms_norm(r[b], epsilon=EPS, compute_kernel_config=cfg["hifi4"], memory_config=DRAM)
             ns.append(ttnn.multiply(n, self.sd[key][b], memory_config=DRAM))
-        n16 = ttnn.concat([ttnn.typecast(n, ttnn.bfloat16) for n in ns], dim=3, memory_config=DRAM)
+        if not self.o.gr_head:
+            n16 = ttnn.concat([ttnn.typecast(n, ttnn.bfloat16) for n in ns], dim=3, memory_config=DRAM)
         d = ttnn.matmul(n16, wdi, dtype=ttnn.float32, compute_kernel_config=f, memory_config=DRAM)
         ttnn.deallocate(n16)
         h = ttnn.silu(ttnn.multiply(ttnn.slice(d, [0, 0, 0, 0], [1, 1, Sl, 256]), 0.25), memory_config=DRAM)

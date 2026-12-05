@@ -1,0 +1,19 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+// SPDX-License-Identifier: Apache-2.0
+// Prefill GR head: per branch b, n_b = r_b / sqrt(mean(r_b^2) + eps) * (1 + w_b) (fp32 SFPU), written as fp32 n_b
+// [Sl, 2048] (the tail's input) and as bf16 into the concatenated W_down input n16 [Sl, 8192] (columns 2048 b ..).
+// Replaces 4 rms_norm + 4 multiply + 4 typecast + concat (tt/prefill.py Prefill.gr, Opts.gr_head).
+// r_b: fp32 TILE [Sl, 2048]; w_b: the fp32 TILE [1, 1, 1, 2048] scale (row 0 of each tile; read once into a compact
+// 128 B per tile cache, rebuilt into a row-0 tile per use: the SFPU row broadcast reads row 0 only).
+// Work unit = (row tile i, branch b), u = 4 i + b; a core takes a contiguous range. The unit's 64 r tiles stay in L1
+// for the two passes (sum of squares, then normalize).
+// runtime args: r0..r3, w0..w3, n16, n0..n3 addresses, u0, nu
+#pragma once
+
+#include <cstdint>
+
+namespace pfgh {
+constexpr uint32_t CB_R = 0, CB_W = 1, CB_F = 2, CB_N = 3, CB_N16 = 4, CB_WC = 5;
+constexpr uint32_t NT = 64, TB = 4096, TB16 = 2048;
+constexpr uint32_t ARG_U0 = 13, ARG_NU = 14;
+}  // namespace pfgh

@@ -108,3 +108,57 @@ class PfInject:
         )  # fmt: skip
         ttnn.generic_op([y, c] + list(r), prog)
         return r
+
+
+class PfGrHead:
+    """GR head (kernels/prefill/pf_grh*): per branch n_b = rms_norm(r_b) * (1 + w_b) in fp32 -> (n16 bf16 [Sl, 8192] =
+    concat_b bf16(n_b), [n_b fp32 [Sl, 2048]] x 4); r: the 4 fp32 branch tensors, w: the 4 fp32 [1, 1, 1, 2048] scales
+    """
+
+    def __init__(self, mesh):
+        self.mesh = mesh
+        g = mesh.compute_with_storage_grid_size()
+        self.cores = [ttnn.CoreCoord(x, y) for y in range(int(g.y)) for x in range(int(g.x))]
+        self.crs = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(int(g.x) - 1, int(g.y) - 1))])
+
+    def run(self, r, w):
+        Sl = r[0].shape[-2]
+        D = ttnn.DRAM_MEMORY_CONFIG
+        n16 = ttnn.empty([1, 1, Sl, 4 * H], ttnn.bfloat16, ttnn.TILE_LAYOUT, self.mesh, D)
+        ns = [ttnn.empty([1, 1, Sl, H], ttnn.float32, ttnn.TILE_LAYOUT, self.mesh, D) for _ in range(4)]
+        nu = (Sl // 32) * 4
+        nc = len(self.cores)
+        rt = ttnn.RuntimeArgs()
+        base = ([t.buffer_address() for t in r] + [t.buffer_address() for t in w] + [n16.buffer_address()]
+                + [t.buffer_address() for t in ns])  # fmt: skip
+        for i, c in enumerate(self.cores):
+            u0, u1 = i * nu // nc, (i + 1) * nu // nc
+            rt[c.x][c.y] = base + [u0, u1 - u0]
+
+        def cb(idx, fmt, page, n):
+            return ttnn.CBDescriptor(total_size=n * page, core_ranges=self.crs, format_descriptors=[
+                ttnn.CBFormatDescriptor(buffer_index=idx, data_format=fmt, page_size=page)])  # fmt: skip
+
+        kd = lambda src, cfg, extra=(): ttnn.KernelDescriptor(  # noqa: E731
+            kernel_source=inline_source(os.path.join(KDIR, src)),
+            source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE, core_ranges=self.crs, compile_time_args=[],
+            runtime_args=rt, defines=list(extra), config=cfg)  # fmt: skip
+        dm = lambda p, noc: ttnn.DataMovementConfigDescriptor(processor=p, noc=noc)
+        cc = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False,
+                                          fp32_dest_acc_en=True, dst_full_sync_en=True)  # fmt: skip
+        modes = [ttnn.UnpackToDestMode.Default] * 64
+        modes[0] = modes[1] = modes[2] = ttnn.UnpackToDestMode.UnpackToDestFp32
+        cc.unpack_to_dest_mode = ttnn._ttnn.program_descriptor.VectorUnpackToDestMode(modes)
+        f32 = ttnn.float32
+        prog = ttnn.ProgramDescriptor(
+            kernels=[
+                kd("pf_grh_dm.cpp", dm(ttnn.DataMovementProcessor.RISCV_0, ttnn.NOC.RISCV_0_default), [("PFGH_READER", "1")]),
+                kd("pf_grh_dm.cpp", dm(ttnn.DataMovementProcessor.RISCV_1, ttnn.NOC.RISCV_1_default)),
+                kd("pf_grh_compute.cpp", cc),
+            ],
+            semaphores=[],
+            cbs=[cb(0, f32, 4096, 128), cb(1, f32, 4096, 2), cb(2, f32, 4096, 1), cb(3, f32, 4096, 8),
+                 cb(4, ttnn.bfloat16, 2048, 8), cb(5, ttnn.uint32, 4 * 64 * 128, 1)],
+        )  # fmt: skip
+        ttnn.generic_op(list(r) + list(w) + [n16] + ns, prog)
+        return n16, ns
