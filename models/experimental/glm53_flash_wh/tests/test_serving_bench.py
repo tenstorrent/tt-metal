@@ -58,6 +58,7 @@ OSL = int(os.environ.get("GLM_BENCH_OSL", "128"))
 CHUNK = int(os.environ.get("GLM_PP_CHUNK", "0"))
 MULTI_PREFILL = os.environ.get("GLM_BENCH_MULTI_PREFILL", "pipelined")  # pipelined | sequential
 CHECK = int(os.environ.get("GLM_BENCH_CHECK", "32"))  # > 0: tokens of the solo decode the multi-user run must match
+SPEC = os.environ.get("GLM_BENCH_SPEC", "0") not in ("0", "", "false")  # c1 rows decode with MTP speculative decode
 
 
 PROBE_TEXT = (
@@ -75,7 +76,7 @@ def _bench(msg: str) -> None:
 def test_serving_bench(stages):
     cfg = Glm5NextTextConfig.from_json(str(SNAPSHOT))
     t0 = time.perf_counter()
-    model = GLMPipeline(stages, cfg, ModelSource(SNAPSHOT), cache_dir=CACHE, mtp=False)
+    model = GLMPipeline(stages, cfg, ModelSource(SNAPSHOT), cache_dir=CACHE, mtp=SPEC)
     logger.info(f"built in {time.perf_counter() - t0:.0f}s")
     from models.experimental.glm53_flash_wh.tt.tokenizer_chat import load_tokenizer
 
@@ -92,6 +93,26 @@ def test_serving_bench(stages):
         logits = model.prefill(ids, chunk=CHUNK, session=session)
         ttft = time.perf_counter() - t
         tok = int(logits.argmax())
+        if SPEC:  # MTP: 1 or 2 tokens a verify step; tok/s/user over the steps after the eager / capture ones
+            dec = model.spec_decoder(session, max_seq=isl + OSL + 8)
+            stamps, n_tok = [], []
+            try:
+                for new in dec.generate(tok, OSL):
+                    stamps.append(time.perf_counter())
+                    n_tok.append(len(new))
+                acc = dec.stats["accepted"] / max(dec.stats["steps"], 1)
+            finally:
+                dec.release()
+            k = 3  # past the bootstrap draft and the eager steps + trace captures
+            rate = sum(n_tok[k + 1 :]) / (stamps[-1] - stamps[k])
+            e2e = stamps[-1] - t  # t: the prefill start
+            _bench(
+                f"c1-mtp isl={isl} osl={OSL} ttft_ms={1e3 * ttft:.1f} prefill_tok_s={isl / ttft:.1f} "
+                f"tok_s_user={rate:.2f} tpot_ms={1e3 / rate:.2f} acceptance={acc:.3f} "
+                f"tok_s_total_e2e={sum(n_tok) / e2e:.2f}"
+            )
+            del session, dec
+            continue
         dec = model.traced_decoder(session, max_seq=isl + OSL + 1)
         steps = []
         try:
@@ -114,7 +135,7 @@ def test_serving_bench(stages):
         del session, dec
 
     # ---- N users in flight -------------------------------------------------------------------------------- #
-    for n in USERS:
+    for n in [] if SPEC else USERS:  # prefill_users / PipelinedDecoder run without the MTP layer
         # correctness probe: users 0 and n - 1 share a real chat prompt (random-token prompts give near-tied logits,
         # whose greedy continuation flips with rounding noise between any two runs) whose solo continuation is known
         probe = tokenizer.encode_chat([{"role": "user", "content": PROBE_TEXT}])

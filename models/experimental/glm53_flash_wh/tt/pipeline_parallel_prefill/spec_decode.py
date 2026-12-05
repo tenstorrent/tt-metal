@@ -37,7 +37,7 @@ import ttnn
 from .common import PACKET_WIDTH, RM, VerifyInfo, decode_mm, decode_rms_norm, pad_rows32, sparse_from
 from .decode_mhc import embed_rows_n, pack_streams_n, stream_mean_n, unpack_streams_n
 from .model import Session, Stage
-from .traced_decode import D2H_CORE, D2H_FIFO_BYTES, _l1_zeros, _socket_pair, d2h_page_plan
+from .traced_decode import D2H_CORE, D2H_FIFO_BYTES, REUSE_D2H, _l1_zeros, _socket_pair, d2h_page_plan
 
 N_TOK = 2  # tokens a verify step: the bonus token and one draft
 
@@ -59,9 +59,13 @@ class _SpecStage:
         self.mtp = mtp
         if stage.last:
             self.out_plan = d2h_page_plan(n * stage.vocab, 4)
-            self.d2h = ttnn.D2HSocket(
-                ctx.device, ttnn.MeshCoreCoord(ttnn.MeshCoordinate(0, 0), D2H_CORE), D2H_FIFO_BYTES
-            )
+            # the last stage's one D2H socket (shared with TracedDecoder, see traced_decode.REUSE_D2H): a fresh
+            # socket per decoder exhausts the hugepage aux region its pinned host FIFO comes out of
+            if not REUSE_D2H or getattr(stage, "_d2h_socket", None) is None:
+                stage._d2h_socket = ttnn.D2HSocket(
+                    ctx.device, ttnn.MeshCoreCoord(ttnn.MeshCoordinate(0, 0), D2H_CORE), D2H_FIFO_BYTES
+                )
+            self.d2h = stage._d2h_socket
             self.d2h.set_page_size(self.out_plan[1] * 4)
             self.h_keep = ctx.upload(torch.zeros(1, 1, 32, stage.hidden), ttnn.bfloat16)  # rows 0, 1: h[p], h[p+1]
             if mtp is not None:

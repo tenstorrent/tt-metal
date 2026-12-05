@@ -519,8 +519,65 @@ class MoEEP:
     def decode_verify(self, x: ttnn.Tensor, n: int) -> ttnn.Tensor:
         """A speculative verify step's MoE: rows 0 .. n - 1 of x [1, 1, 32, D] the tokens (one ``fused_experts`` call:
         each expert the n tokens chose is read once)."""
-        assert self.fused is not None, "the verify step runs on the fused experts op"
-        return self._decode_fused(x, n)
+        if self.fused is not None:
+            return self._decode_fused(x, n)
+        return self._decode_verify_indexed(x, n)
+
+    def _decode_verify_indexed(self, x: ttnn.Tensor, n: int) -> ttnn.Tensor:
+        """Stock-ttnn verify MoE: the n tokens' top-8 experts as n * 8 slots of one indexed ``sparse_matmul`` (as
+        ``decode_forward``), each slot's output kept only on its own token's row (a constant row mask folded into the
+        routing weights), the slots summed -> row t of the result is token t's routed output."""
+        ctx = self.ctx
+        c, k, s = x.shape[-2], self.top_k, self.inter
+        scores, choice = self._route_scores(x, decode=True)
+        _, ids = ttnn.topk(choice, k=k, dim=-1, largest=True, sorted=True)  # [1, 1, 32, k]
+        ids_n = ttnn.slice(ids, (0, 0, 0, 0), (1, 1, n, k))
+        sel = ttnn.gather(ttnn.slice(scores, (0, 0, 0, 0), (1, 1, n, scores.shape[-1])), -1, index=ids_n)
+        w = ttnn.multiply(ttnn.div(sel, ttnn.sum(sel, dim=-1, keepdim=True)), self.scaling)  # [1, 1, n, k]
+        w = ttnn.to_layout(ttnn.reshape(ttnn.to_layout(w, RM), (1, n * k, 1, 1)), ttnn.TILE_LAYOUT)
+        if ids_n.dtype != ttnn.uint16:
+            ids_n = ttnn.typecast(ids_n, ttnn.uint16)
+        idx = ttnn.reshape(ttnn.to_layout(ids_n, RM, memory_config=DRAM), (1, 1, 1, n * k))
+        key = ("verify_mask", n, c)
+        consts = self.__dict__.setdefault("_verify_consts", {})
+        if key not in consts:  # made on the eager first step, before the verify trace is captured
+            m = torch.zeros(1, n * k, c, 1)
+            for j in range(n * k):
+                m[0, j, j // k, 0] = 1.0
+            consts[key] = ttnn.from_torch(
+                m,
+                dtype=ttnn.bfloat16,
+                layout=ttnn.TILE_LAYOUT,
+                device=ctx.device,
+                memory_config=DRAM,
+                mesh_mapper=ctx.replicate(),
+            )
+        mask = consts[key]
+
+        def experts(a, w_t, width, a_sparse, kb_cap):
+            out = ttnn.sparse_matmul(
+                a,
+                w_t,
+                sparsity=self.no_sparsity,
+                indices=idx,
+                is_input_a_sparse=a_sparse,
+                is_input_b_sparse=True,
+                memory_config=DRAM,
+                output_tile=ttnn.Tile([32, 32]),
+                program_config=_sparse_matmul_config(
+                    TILE, width, self.grid, in0_block_w=_k_block(a.shape[-1] // TILE, kb_cap)
+                ),
+                compute_kernel_config=getattr(ctx, EXPERT_FIDELITY),
+                dtype=ttnn.bfloat16,
+            )
+            return ttnn.reshape(out, (1, n * k, c, width))
+
+        act = swiglu_clamped(experts(x, self.gate_up, 2 * s, False, DECODE_K_BLOCK), s, self.limit)
+        act = ttnn.multiply(ttnn.multiply(act, w, dtype=ttnn.bfloat16), mask, dtype=ttnn.bfloat16)
+        down = experts(act, self.down, self.hidden, True, DECODE_K_BLOCK_DOWN or DECODE_K_BLOCK)
+        routed = ttnn.experimental.fast_reduce_nc(down, dims=[1])
+        y = ttnn.add(ttnn.reshape(routed, (1, 1, c, self.hidden)), self.shared.decode_partial(x))
+        return ctx.all_reduce(y)
 
     def _decode_fused(self, x: ttnn.Tensor, n: int = 1) -> ttnn.Tensor:
         """The routed experts as one ``fused_experts`` op on the token row (row 0): it ranks the biased scores, takes
