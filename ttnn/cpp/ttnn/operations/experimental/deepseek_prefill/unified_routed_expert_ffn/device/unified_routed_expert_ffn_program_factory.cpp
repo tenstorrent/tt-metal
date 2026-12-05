@@ -1010,8 +1010,8 @@ tt::tt_metal::ProgramDescriptor UnifiedRoutedExpertFfnProgramFactory::create_des
         // x_indexed: x row of buffer row r = x_row_index[r] (row-major x only); its scratch CB.
         static_cast<uint32_t>(op.x_indexed),  // 36
         CB_X_ROW_IDX,                         // 37
-        // x_indexed: x's row count; an index at or past it is not read (a bad index must not read past x).
-        op.x_indexed ? x_buffer->num_pages() : 0,  // 38
+        // x's row count; a row at or past it is not read.
+        static_cast<uint32_t>(t.x.physical_volume() / t.x.padded_shape()[-1]),  // 38
         // x_indexed: entries in x_row_index; the reader clips its index-slice reads to them.
         op.x_indexed ? static_cast<uint32_t>(t.x_row_index->logical_shape()[-1]) : 0,  // 39
     };

@@ -193,6 +193,7 @@ void kernel_main() {
     // x_indexed: buffer row r of an expert region reads x row x_row_index[r] (x is the token-ordered input).
     constexpr bool x_indexed = get_compile_time_arg_val(36) != 0;
     constexpr uint32_t cb_x_row_idx = get_compile_time_arg_val(37);
+    // x's row count: rows at or past it are not read (dispatch drops tokens past its buffer).
     constexpr uint32_t x_rows = get_compile_time_arg_val(38);
     constexpr uint32_t x_row_index_len = get_compile_time_arg_val(39);  // entries in the x_row_index vector
 
@@ -657,7 +658,7 @@ void kernel_main() {
                     } else {
                         stick = x_start_stick + row_base + r;
                     }
-                    if (!x_indexed || stick < x_rows) {
+                    if (stick < x_rows) {
                         noc_read.async_read(
                             x_acc_rm,
                             CoreLocalMem<uint32_t>(l1_x),
@@ -793,13 +794,16 @@ void kernel_main() {
                 // `row < count_tiles` guard), so it never reaches the output.
                 for (uint32_t m = 0; m < valid_tile_rows; ++m) {
                     const uint32_t row = this_core_first_row + m;
+                    const bool in_x = (x_start_stick / TILE_HEIGHT + row) * TILE_HEIGHT < x_rows;
                     for (uint32_t k = 0; k < in0_block_w_gu; ++k) {
                         const uint32_t col = kb * in0_block_w_gu + k;
                         // x_start_tile_idx offsets into this expert's region
                         // of a shared buffer (0 when x is per-expert).
                         const uint32_t tile_idx = x_start_tile_idx + row * K_gate_tiles + col;
-                        noc_read.async_read(
-                            x_acc, CoreLocalMem<uint32_t>(l1_x), x_tile_bytes, {.page_id = tile_idx}, {});
+                        if (in_x) {
+                            noc_read.async_read(
+                                x_acc, CoreLocalMem<uint32_t>(l1_x), x_tile_bytes, {.page_id = tile_idx}, {});
+                        }
                         l1_x += x_tile_bytes;
                     }
                 }
