@@ -42,6 +42,39 @@ FORCE_INLINE void x_row(uint32_t x_addr, uint32_t rt) {
     }
 }
 #endif
+#if defined(PFXP_READER) && defined(PFXP_RMOUT)
+// row weight tiles (fp32, the row's weight in all 32 columns) of row tiles rt0 .. rt0 + mb - 1 -> CB_WT (MB per item:
+// fixed push size)
+FORCE_INLINE void row_weights(uint32_t dst_addr, uint32_t rt0, uint32_t mb) {
+    cb_reserve_back(CB_WT, MB);
+    const uint32_t wt = get_write_ptr(CB_WT);
+#if defined(PFXP_SPLIT)
+    for (uint32_t r = 0; r < mb; r++) {  // all rows' weights staged at their tile ends, one barrier
+        noc_async_read(page(dst_addr, TABW * 4, rt0 + r) + 128, wt + r * Y_TB + Y_TB - 128, 128);
+    }
+    noc_async_read_barrier();
+#endif
+    for (uint32_t r = 0; r < mb; r++) {
+#if !defined(PFXP_SPLIT)
+        noc_async_read(page(dst_addr, TABW * 4, rt0 + r) + 128, wt + r * Y_TB + Y_TB - 128, 128);
+        noc_async_read_barrier();
+#endif
+        volatile tt_l1_ptr uint32_t* t = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(wt + r * Y_TB);
+        uint32_t v[32];
+        for (uint32_t i = 0; i < 32; i++) {
+            v[i] = t[(Y_TB - 128) / 4 + i];
+        }
+        for (uint32_t i = 0; i < 32; i++) {
+            volatile tt_l1_ptr uint32_t* f = t + ((i / 16) * 2) * 256 + (i % 16) * 16;
+            for (uint32_t c = 0; c < 16; c++) {
+                f[c] = v[i];
+                f[256 + c] = v[i];
+            }
+        }
+    }
+    cb_push_back(CB_WT, MB);
+}
+#endif
 }  // namespace
 
 void kernel_main() {
@@ -97,6 +130,9 @@ void kernel_main() {
         x_row(x_addr, rt0);
 #endif
 #endif
+#if defined(PFXP_WACT)
+        row_weights(dst_addr, rt0, mb);
+#endif
         // D: bank b tiles 64 + (nh, k, n4) -> L1 [k][n 64], n = 8b + 4nh + n4 (4 contiguous tiles per (nh, k))
         cb_reserve_back(CB_DW, 4 * NT);
         const uint32_t dw = get_write_ptr(CB_DW);
@@ -112,35 +148,8 @@ void kernel_main() {
         }
         noc_async_read_barrier();
         cb_push_back(CB_DW, 4 * NT);
-#if defined(PFXP_RMOUT)
-        // row weight tiles (fp32, the row's weight in all 32 columns), MB per item (fixed push size)
-        cb_reserve_back(CB_WT, MB);
-        const uint32_t wt = get_write_ptr(CB_WT);
-#if defined(PFXP_SPLIT)
-        for (uint32_t r = 0; r < mb; r++) {  // all rows' weights staged at their tile ends, one barrier
-            noc_async_read(page(dst_addr, TABW * 4, rt0 + r) + 128, wt + r * Y_TB + Y_TB - 128, 128);
-        }
-        noc_async_read_barrier();
-#endif
-        for (uint32_t r = 0; r < mb; r++) {
-#if !defined(PFXP_SPLIT)
-            noc_async_read(page(dst_addr, TABW * 4, rt0 + r) + 128, wt + r * Y_TB + Y_TB - 128, 128);
-            noc_async_read_barrier();
-#endif
-            volatile tt_l1_ptr uint32_t* t = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(wt + r * Y_TB);
-            uint32_t v[32];
-            for (uint32_t i = 0; i < 32; i++) {
-                v[i] = t[(Y_TB - 128) / 4 + i];
-            }
-            for (uint32_t i = 0; i < 32; i++) {
-                volatile tt_l1_ptr uint32_t* f = t + ((i / 16) * 2) * 256 + (i % 16) * 16;
-                for (uint32_t c = 0; c < 16; c++) {
-                    f[c] = v[i];
-                    f[256 + c] = v[i];
-                }
-            }
-        }
-        cb_push_back(CB_WT, MB);
+#if defined(PFXP_RMOUT) && !defined(PFXP_WACT)
+        row_weights(dst_addr, rt0, mb);
 #endif
 #if !defined(PFXP_SPLIT)
         for (uint32_t r = 1; r < mb; r++) {
@@ -166,22 +175,27 @@ void kernel_main() {
             volatile tt_l1_ptr uint32_t* dv = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(dl);
 #endif
 #if defined(PFXP_RMOUT)
-            for (uint32_t g = 0; g < 16; g++) {  // 4 output tiles: columns (8 (g / 2) + 4 (g % 2)) * 32 ..
-                cb_wait_front(CB_OUT, 4);
+#if defined(PFXP_WACT)
+            constexpr uint32_t GW = 8;  // output tiles per group: columns 32 GW g ..
+#else
+            constexpr uint32_t GW = 4;  // columns (8 (g / 2) + 4 (g % 2)) * 32 .. == 32 GW g ..
+#endif
+            for (uint32_t g = 0; g < NT / GW; g++) {
+                cb_wait_front(CB_OUT, GW);
                 const uint32_t s = get_read_ptr(CB_OUT);
-                const uint32_t cb0 = (8 * (g / 2) + 4 * (g % 2)) * 64;
+                const uint32_t cb0 = GW * g * 64;
                 for (uint32_t i = 0; i < 32; i++) {
                     const uint32_t d = dv[i];
 #if defined(PFXP_PROBE_NOY)  // timing probe: skip the output row writes
                     continue;
 #endif
                     noc_async_write(
-                        s + i * 256,
+                        s + i * GW * 64,
                         get_noc_addr_from_bank_id<true>(d % NUM_DRAM_BANKS, y_addr + (d / NUM_DRAM_BANKS) * 4096 + cb0),
-                        256);
+                        GW * 64);
                 }
                 noc_async_writes_flushed();
-                cb_pop_front(CB_OUT, 4);
+                cb_pop_front(CB_OUT, GW);
             }
 #else
             for (uint32_t b = 0; b < 8; b++) {

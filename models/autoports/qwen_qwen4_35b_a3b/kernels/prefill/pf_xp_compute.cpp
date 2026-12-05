@@ -34,6 +34,9 @@ void kernel_main() {
 #endif
         // GU + swiglu
         cb_wait_front(CB_W, KT * 8);
+#if defined(PFXP_WACT)
+        cb_wait_front(CB_WT, MB);
+#endif
         cb_reserve_back(CB_ACT, MB * 4);
         pack_reconfig_data_format(CB_ACT);
         for (uint32_t r = 0; r < mb; r++) {
@@ -70,6 +73,17 @@ void kernel_main() {
             for (uint32_t t = 0; t < 4; t++) {
                 mul_binary_tile(t, 4 + t, t);
             }
+#if defined(PFXP_WACT)
+            // routing weight on the activation rows (fp32 DST): (w act) @ D == w (act @ D)
+            reconfig_data_format_srca(CB_W, CB_WT);
+            copy_init(CB_WT);
+            copy_tile(CB_WT, r, 4);
+            mul_binary_tile_init();
+            for (uint32_t t = 0; t < 4; t++) {
+                mul_binary_tile(t, 4, t);
+            }
+            reconfig_data_format_srca(CB_WT, CB_W);
+#endif
             tile_regs_commit();
             tile_regs_wait();
             for (uint32_t t = 0; t < 4; t++) {
@@ -78,12 +92,34 @@ void kernel_main() {
             tile_regs_release();
         }
         cb_pop_front(CB_W, KT * 8);
+#if defined(PFXP_WACT)
+        cb_pop_front(CB_WT, MB);
+#endif
         cb_push_back(CB_ACT, MB * 4);
         // D
         cb_wait_front(CB_ACT, MB * 4);
         cb_wait_front(CB_DW, 4 * NT);
         pack_reconfig_data_format(CB_OUT);
-#if defined(PFXP_RMOUT)
+#if defined(PFXP_WACT)
+        // weighted activations: D in groups of 8 output tiles, packed untilized (512-B row segments)
+        pack_untilize_dest_init<8, 8>(CB_OUT);
+        matmul_block_init(CB_ACT, CB_DW, 0, 8, 1, 4);
+        for (uint32_t r = 0; r < mb; r++) {
+            for (uint32_t g = 0; g < 8; g++) {
+                tile_regs_acquire();
+                for (uint32_t k = 0; k < 4; k++) {
+                    matmul_block(CB_ACT, CB_DW, r * 4 + k, k * NT + 8 * g, 0, 0, 8, 1, 4);
+                }
+                tile_regs_commit();
+                cb_reserve_back(CB_OUT, 8);
+                tile_regs_wait();
+                pack_untilize_dest<8, 8>(CB_OUT, 1, 0);
+                tile_regs_release();
+                cb_push_back(CB_OUT, 8);
+            }
+        }
+        pack_untilize_uninit(CB_OUT);
+#elif defined(PFXP_RMOUT)
         cb_wait_front(CB_WT, MB);
         pack_untilize_dest_init<4, 4>(CB_OUT);
         for (uint32_t r = 0; r < mb; r++) {

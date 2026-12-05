@@ -207,6 +207,20 @@ def main():
         res["split_equal"] = same
         print(f"split roles (weights RISC0, x + y RISC1) == default roles: {same}")
         ok &= same
+        # routing weight on the activation rows before D (PFXP_WACT): vs the reference (same bars) and vs the default
+        xpw = PfExperts(mesh, wt, mb=a.mb, fid=a.fid, items_dram=True, split=True, wact=True)
+        xpw.run(xa_t, plan, y=slr4, dst=tab3, rm=True, xrm=True, items=items)
+        out6 = combr.run(slr4, ysh_t)
+        for c, t in enumerate(ttnn.get_device_tensors(out6)):
+            if c >= a.chips:
+                continue
+            ow = ttnn.to_torch(t).reshape(Sp, H)
+            st, sd = stats(ow[:S], refs[c][:S]), stats(ow[:S], od2[c][:S])
+            res[f"wact_chip{c}"] = dict(ref=st, vs_default=sd)
+            print(f"wact chip {c}: vs ref pcc {st['pcc']:.6f} rel {st['rel']:.2e} gain {st['gain']:.5f} (default vs "
+                  f"ref rel {res[f'combr_chip{c}']['rel']:.2e}); vs default pcc {sd['pcc']:.7f} rel {sd['rel']:.2e}")  # fmt: skip
+            ok &= st["pcc"] > 0.9999 and abs(st["gain"] - 1) < 2e-3
+        ttnn.deallocate(out6)
         for t in (
             xg,
             dst_t,
@@ -305,13 +319,27 @@ def main():
                 return f
 
             xps = PfExperts(mesh, wt, mb=a.mb, fid=a.fid, split=True)
+            xpw = PfExperts(mesh, wt, mb=a.mb, fid=a.fid, split=True, wact=True)
+
+            def probe_w(defs):
+                def f():
+                    os.environ["PFXP_PROBE"] = defs
+                    try:
+                        xpw.run(xa_t, plan, y=slr, dst=tab3, rm=True, xrm=True)
+                    finally:
+                        os.environ.pop("PFXP_PROBE", None)
+
+                return f
+
             tm = {}
             vs = (("sorted", f_sorted), ("scatter", f_scatter), ("combine", f_comb), ("rm", f_rm),
                   ("combine_rm", f_combr), ("rm_xrm", f_xrm), ("x_gather", f_gather),
                   ("xrm_no_w", probe("PFXP_PROBE_NOW")), ("xrm_no_y", probe("PFXP_PROBE_NOY")),
                   ("xrm_no_w_y", probe("PFXP_PROBE_NOW,PFXP_PROBE_NOY")), ("split", f_split),
                   ("split_no_w", probe_s("PFXP_PROBE_NOW")), ("split_no_y", probe_s("PFXP_PROBE_NOY")),
-                  ("split_no_w_y", probe_s("PFXP_PROBE_NOW,PFXP_PROBE_NOY")))  # fmt: skip
+                  ("split_no_w_y", probe_s("PFXP_PROBE_NOW,PFXP_PROBE_NOY")), ("wact", probe_w("")),
+                  ("wact_no_w", probe_w("PFXP_PROBE_NOW")), ("wact_no_y", probe_w("PFXP_PROBE_NOY")),
+                  ("wact_no_w_y", probe_w("PFXP_PROBE_NOW,PFXP_PROBE_NOY")))  # fmt: skip
             for nm, fn in vs:
                 if a.variants and nm not in a.variants:
                     continue

@@ -78,6 +78,7 @@ class Opts:
         self.xp_items_dram = True  # experts kernel item lists from a DRAM table (fixed runtime args)
         self.xp_xrm = True  # experts kernel reads the x rows from the row-major activations (no gathered copy)
         self.xp_split = False  # experts kernel: weights on RISC0, x rows + output rows on RISC1 (PFXP_SPLIT)
+        self.xp_wact = False  # experts kernel (with xp_split): routing weight on the act rows before D (PFXP_WACT)
         # top-8 of the fp32 router logits on device (ttnn.topk fp32, stable): reads back 8 values + 8 ids per token
         # instead of the 256 logits (host: softmax of the 8)
         self.route_dev = True
@@ -256,7 +257,7 @@ class Prefill:
                 w["xp_bank"] = xp_banks[L] if L in xp_banks else conv(w.pop("xp_gu"), w.pop("xp_dn"))
             ttnn.deallocate(conv.table)
             self.xpk = PfExperts(mesh, None, mb=self.o.xp_mb, fid=self.o.dense_fid, items_dram=self.o.xp_items_dram,
-                                 split=self.o.xp_split)  # fmt: skip
+                                 split=self.o.xp_split, wact=self.o.xp_wact)  # fmt: skip
             self.xp_items = self.xpk.items_buffer() if self.o.xp_items_dram else None
             self.comb = PfCombine(mesh)
             self.combr = PfCombineRM(mesh)

@@ -45,12 +45,13 @@ def bank_tensor(mesh, gus, dns, wdtype="bf8"):
 class PfExperts:
     IW = (1 + 3 * MAX_ITEMS + 15) // 16 * 16  # item-table words per core (items_dram)
 
-    def __init__(self, mesh, wt, *, slot=None, mb: int = 12, fid: str = "hifi4", wdtype: str = "bf8",items_dram: bool = False, split: bool = False):  # fmt: skip
+    def __init__(self, mesh, wt, *, slot=None, mb: int = 12, fid: str = "hifi4", wdtype: str = "bf8",items_dram: bool = False, split: bool = False, wact: bool = False):  # fmt: skip
         """items_dram: the per-core item lists come from a DRAM table (fixed runtime args: traceable). split (xrm + rm
         only): RISC0 reads only the weights (GU, D, row weights; prefetched as the CBs free), RISC1 the x rows and
-        the output rows (PFXP_SPLIT)"""
+        the output rows (PFXP_SPLIT). wact (with split): the routing weight scales the activation rows before D (D in
+        8-tile groups, 512-B output row segments; PFXP_WACT)"""
         self.mesh, self.wt, self.mb, self.fid = mesh, wt, mb, fid
-        self.split = split
+        self.split, self.wact = split, wact
         self.items_dram = items_dram
         self.wfmt, self.wtb = WDT[wdtype]
         self.slot = slot or (lambda e: e)
@@ -157,7 +158,8 @@ class PfExperts:
         if xrm:  # row-major x chunks (32 rows x 16 tiles) + the reader's token-index scratch
             cbs += [cb(9, ttnn.bfloat16, 2048, 32), cb(10, ttnn.uint32, 128, 1)]
         if rm:
-            cbs += [cb(5, ttnn.bfloat16, 2048, 8), cb(7, ttnn.float32, 4096, MB)]
+            wact = self.split and xrm and self.wact  # 8-tile output groups, double-buffered
+            cbs += [cb(5, ttnn.bfloat16, 2048, 16 if wact else 8), cb(7, ttnn.float32, 4096, MB)]
         else:
             cbs += [cb(5, ttnn.float32, 4096, 16)]
         defs = (
@@ -167,6 +169,7 @@ class PfExperts:
             + [(d, "1") for d in os.environ.get("PFXP_PROBE", "").split(",") if d]  # timing probes (tests only)
             + ([("PFXP_XRM", "1")] if xrm else [])
             + ([("PFXP_SPLIT", "1")] if (self.split and xrm) else [])
+            + ([("PFXP_WACT", "1")] if (self.split and xrm and self.wact) else [])
             + ([("PFXP_ITEMS_DRAM", "1"), ("PFXP_IW", str(self.IW))] if self.items_dram else [])
         )
         kd = lambda src, cfg, extra=(): ttnn.KernelDescriptor(  # noqa: E731
