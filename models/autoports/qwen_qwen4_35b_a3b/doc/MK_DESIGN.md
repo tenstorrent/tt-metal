@@ -478,6 +478,21 @@ earlier in the same program); NCRISC waits, then releases the TRISC through a 1-
   B >= 8: the experts stage's own open items). The router path (x -> top-k on the readers) is ~8.5 us at B = 1, during
   which DRAM is idle: the shared expert (known before the router) could be streamed then (not done: the experts
   streamer takes its list after the top-k).
+- Ids-first top-k (opt-in QMK_MOE_IDS_FIRST=1, ad2727753b6; add_moe(ids_first=)). The select splits in two phases:
+  moe_route_ids sends the row's 8 ids (32 B) to the leader once the top-8 is known (keys kept at TBUF word 768 + 8 r)
+  and the ids feed goes out at epoch E; moe_route_wts then computes the integer-softmax weights and sg (~1.6 us at
+  B=1: mark 24 top-8 known 89.8 -> mark 21 weights 91.4 us) and a second feed of the full buffer goes out at epoch
+  E+1. The experts stream on the ids (S_TOPK >= E) and wait once for E+1 (TOPK_W) before their first routing-weight
+  read; each feed has a single sender setting an absolute epoch, so no wait can be released by the other phase.
+  Gates (idsval, snapshot e96245816ca, all PASS): test_mk_layer goldens and rows L0 / L3 at B 1 / 8 / 32 with the
+  flag; default regression L0 / L3 B 1 / 8; the top-k landing poisoned (NaN bits) before every run, flag on at L0 B1,
+  L0 B8, L3 B32 and off at L0 B8. Layer program (us, default -> ids-first): L0 B1 122.6-123.0 -> 121.1-121.3, L3 B1
+  163.0 -> 161.5, L0 B8 201-204 -> 199.5-199.8, L3 B8 240.6 -> 238.4, L0 B32 ~416.9 -> 413.5, L3 B32 422.5 ->
+  418.6. B=1 timeline: top-k end 92.6 -> ids feed end 90.7-90.9, experts end 115.4 -> 113.6. Expected -3 us/layer
+  at B=1 (0.14 ms/step), measured -1.7 (~0.07 ms/step; the ids feed still needs the select's merge and the leader
+  hop, ~1 us); B=8 -2 to -4, B=32 -3.4 to -3.9. Est 2-3 h, actual ~2 h (plus device time). Default stays off until
+  the tie gate passes at B 1 / 8 / 32 with the flag. Not done, (b): skip the leader hop (each owner multicasts its
+  rows' ids itself): <= ~0.5 us at B=1 and needs a multi-owner gather for B>1.
 
 ## QSA stage (tt/mk/qsa_stage.py, kernels/stages/qsa_*.hpp; owner: QSA stage)
 - One program, 64 cores (8x8). Phases per step: prologue (indexer q + compressed key = PIX on the owner; q/k, v,
@@ -807,6 +822,12 @@ earlier in the same program); NCRISC waits, then releases the TRISC through a 1-
   mm_init (the same calls attn_up already makes). Discriminator: QMK_GR_XL=1 moves the attn_down owners to 28 of 32
   readers (all but 7, 15, 23, 31). Fix (builder, matvec.hpp): a full unpacker / math re-init after the owner path,
   with a rpb 3 unit repro (owner -> complete-only bf16 -> bf8; mv_chain).
+  mv_chain (scratchpad, 2026-12-05 14:10Z log mv_chain; A 8192x260 bf16, B 256x8192 bf16, C 2048x3088 bf8, all fp32
+  out, x from DRAM, one program): rpb 4: C after A, B max rel 9.6e37 (bad on readers 0, 1, 3, 4, 7, 8, ...), B 9.0e34
+  (complete-only, every tile), C alone 2.8e-4 PASS; rpb 3: C after A, B 3.6e-4 PASS. Reproduces the layer symptom
+  outside the layer (owner path -> complete-only matvec -> garbage). Caveat: A itself reads rel 0.21 (rpb 4) / 3.4
+  (rpb 3) in this harness and B 1.4 at rpb 3, which the layer goldens rule out at rpb 3, so the chain harness (three
+  XFeeds from one producer) has its own defect to fix before it can serve as the regression test.
   Audit of the default configs (tools/mv_owner_audit.py, paper): rpb 3 at B 1 / 8 / 16 / 32, GDN and QSA layers and
   the head (mix GR + lm_head): NO reader has owner -> complete-only -> format change. Where it would bite: any rpb
   (or matvec shape) that makes the GR W_up complete-only on a reader that owned in W_down: rpb 4 at every B (GDN /
