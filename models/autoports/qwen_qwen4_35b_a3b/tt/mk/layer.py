@@ -178,6 +178,9 @@ class L1Arena:
     def __init__(self, mesh):
         self.mesh, self.size, self.t, self._ph = mesh, 0, None, None
         self.progs: dict = {}  # id(builder) -> [(offset, bytes, ncores, shard, dtype)] (QMK_ARENA_MAP)
+        # only tensors this large (bytes per shard) go in: the big activation buffers; the smaller pooled ones (top-k
+        # lists, flags, inboxes) stay signature-keyed, as some stages may count on what the same stage left there
+        self.min_bytes = int(os.environ.get("QMK_ARENA_MIN", 16384))
 
     def _grid(self):
         g = self.mesh.compute_with_storage_grid_size()
@@ -305,7 +308,7 @@ def use_l1_pool(b: MkBuilder, pool: dict | None, extra=None):
         nbytes = {"bf16": 2, "bf8": 1}.get(dtype, 4)
         for v in shard_shape:
             nbytes *= int(v)
-        if arena is not None and nbytes > 4096:
+        if arena is not None and nbytes >= arena.min_bytes:
             t, end = arena.view(cursor[0], cores, shard_shape, dtype, tile_rows, layout)
             arena.progs.setdefault(id(b), []).append((cursor[0], end - cursor[0], len(cores), list(shard_shape), dtype))
             cursor[0] = end
