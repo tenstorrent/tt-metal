@@ -101,10 +101,11 @@ void kernel_main() {
 
     // ---- make_ones_source ----
     const uint32_t src_addr = get_write_ptr(cb_ones_source) + writer_id * fill_bytes;
-    fill_words_unrolled8(src_addr, fill_bytes, one_word);
-    // Read back the last stored word through a volatile pointer so the RISC stores have
-    // landed in L1 before the NoC engine reads the region (design risk K2).
     {
+        DeviceZoneScopedN("writer_fill");
+        fill_words_unrolled8(src_addr, fill_bytes, one_word);
+        // Read back the last stored word through a volatile pointer so the RISC stores have
+        // landed in L1 before the NoC engine reads the region (design risk K2).
         volatile tt_l1_ptr uint32_t* last =
             reinterpret_cast<volatile tt_l1_ptr uint32_t*>(src_addr + fill_bytes - sizeof(uint32_t));
         while (*last != one_word) {
@@ -112,6 +113,7 @@ void kernel_main() {
     }
 
     // ---- store_block over this writer's unit range ----
+    DeviceZoneScopedN("writer_write");
     const uint32_t core_pages = (num_blocks_this_core - 1) * block_pages + last_block_pages;
     const uint32_t rotation = (bank_stagger && !bank_major) ? (core_idx % core_pages) : 0;
     auto page_of = [&](uint32_t w) -> uint32_t {
@@ -162,6 +164,7 @@ void kernel_main() {
         // Completion point per block (BB-03): every write acked; with posted writes, every
         // write has departed this core's NoC interface.
         if (u == u_end || (u % block_units) == 0) {
+            DeviceZoneScopedN("writer_barrier");
             if constexpr (posted_writes) {
                 noc_async_posted_writes_flushed();
             } else {
