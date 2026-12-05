@@ -194,6 +194,23 @@ def stage_times(h):
     return out
 
 
+def _bad_cols(h, y, ref, tag):
+    """QMK_LAYER_DBG: the column tiles of the first projection that differ from the reference (> 5% of max |ref|)
+    and the reader cores whose stream-K units touch them"""
+    mv = h.mv_in
+    d = (y.float() - ref.float()).abs().nan_to_num(1e30).amax(0)
+    d = torch.nn.functional.pad(d, (0, (-d.numel()) % 32)).reshape(-1, 32).amax(1)
+    bad = [i for i, v in enumerate(d.tolist()) if v > 0.05 * float(ref.abs().max())]
+    rd = h.b.readers
+    who = {}
+    for n in bad[:12]:
+        g = n // mv.nc
+        who[n] = [rd.cores[r] for r, (u0, u1) in enumerate(mv.ranges) if u0 < (g + 1) * mv.kt and u1 > g * mv.kt]
+    print(
+        f"   {tag}: bad column tiles {bad[:48]} (n {len(bad)} of {d.numel()}); readers of the first: {who}", flush=True
+    )
+
+
 def qsa_tensors(mesh, lw, cache: dict, B: int, steps: int):
     """QsaStage tensors of one QSA layer from cache_after_prefill (qsa.k / qsa.v [2, n, 256] post norm + rope,
     qsa.idx_ckeys [n // 4, 128], qsa.idx_tail_raw [n % 4, 128]) of one user, replicated to B users (own pages each)"""
@@ -456,6 +473,7 @@ def run(args):
                             iref = rep(gold["attn_gr.x"]) @ lw.w_in[0]
                             print(f"   {fmt('in_proj (in_buf)', metrics(ib[:, :3088], iref))} rows {_rowdiff(ib)}",
                                   flush=True)  # fmt: skip
+                            _bad_cols(h, ib[:, :3088], iref, "in_proj")
                             ob = ttnn.to_torch(ttnn.get_device_tensors(h.out_buf)[0]).float().reshape(-1, 1024)[:B]
                             co = rep(gold["gdn.core_out"])[:, :1024].reshape(B, 8, 128)
                             zz = rep(gold["gdn.z"])[:, :1024].reshape(B, 8, 128)
@@ -498,6 +516,7 @@ def run(args):
                             xref = rep(gold["attn_gr.x"]) @ lw.w_in[0].float()
                             print(f"   {fmt('qkv_proj (xbuf)', metrics(xb[:B, : xref.shape[1]], xref))} rows "
                                   f"{_rowdiff(xb[:B])}", flush=True)  # fmt: skip
+                            _bad_cols(h, xb[:B, : xref.shape[1]], xref, "qkv_proj")
                             ob = ttnn.to_torch(ttnn.get_device_tensors(h.obuf)[0]).float().reshape(-1, 1024)[:B]
                             oref_ = rep(gold["qsa.attn_out"])[:, :1024] * torch.sigmoid(rep(gold["qsa.gate"])[:, :1024])
                             print(f"   {fmt('qsa out (obuf)', metrics(ob, oref_))} rows {_rowdiff(ob)}", flush=True)
