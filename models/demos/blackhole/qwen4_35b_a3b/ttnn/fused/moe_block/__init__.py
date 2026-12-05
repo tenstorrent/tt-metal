@@ -107,6 +107,7 @@ class BlockOpts:
     front_partial: str = "bf16"  # fused front: dtype of the partial tiles the workers send (bf16 | fp32)
     front_spin_limit: int = 2_000_000  # fused front: total polls of one flag wait (a lost flag ends the kernel in ms)
     front_part_delay_us: float = 2.5  # fused front: worker wait before its first partial send (trace-replay clear race)
+    front_keep_stock: bool = True  # fused front: keep the stock chain built (the ``use_front`` fallback); False: do not upload its weights (DRAM x1, not x2)
 
 
 def _fidelity(dtype_name: str, name: str | None = None):
@@ -179,18 +180,19 @@ class MoeBlock:
             w.sh_sg.T.contiguous()
         )  # [H, 1] scalar gate: logical width 1 (stored as one bank-padded tile) so it broadcasts
         nc, ibw, rd = o.act_cores, o.ibw, o.readers
-        if o.merge == "all":
-            self.m_lin = Lin(mesh, torch.cat([wr, wg, wu, wsg], dim=1), o.router_dtype, nc, ibw, rd)
-            self.act_mc = self.m_lin.act_mc
-        else:
-            self.r_lin = Lin(mesh, wr, o.router_dtype, nc, ibw, rd)
-            self.g_lin = Lin(mesh, wg, o.shared_dtype, nc, ibw, rd, o.shared_fidelity)
-            self.u_lin = Lin(mesh, wu, o.shared_dtype, nc, ibw, rd, o.shared_fidelity)
-            self.sg_lin = Lin(mesh, wsg, o.shared_dtype, nc, ibw, rd, o.shared_fidelity)
-            self.act_mc = self.r_lin.act_mc
-        down_nc = 4  # K = 128 = 4 tiles: one per core, the same grid / shard the gate and up outputs land on
-        self.d_lin = Lin(mesh, wd, o.shared_dtype, down_nc, 8, rd, o.shared_fidelity)
-        self.mid_mc = self.d_lin.act_mc
+        if not o.fused_front or o.front_keep_stock:  # the stock chain's weights (the fused front uploads its own copy)
+            if o.merge == "all":
+                self.m_lin = Lin(mesh, torch.cat([wr, wg, wu, wsg], dim=1), o.router_dtype, nc, ibw, rd)
+                self.act_mc = self.m_lin.act_mc
+            else:
+                self.r_lin = Lin(mesh, wr, o.router_dtype, nc, ibw, rd)
+                self.g_lin = Lin(mesh, wg, o.shared_dtype, nc, ibw, rd, o.shared_fidelity)
+                self.u_lin = Lin(mesh, wu, o.shared_dtype, nc, ibw, rd, o.shared_fidelity)
+                self.sg_lin = Lin(mesh, wsg, o.shared_dtype, nc, ibw, rd, o.shared_fidelity)
+                self.act_mc = self.r_lin.act_mc
+            down_nc = 4  # K = 128 = 4 tiles: one per core, the same grid / shard the gate and up outputs land on
+            self.d_lin = Lin(mesh, wd, o.shared_dtype, down_nc, 8, rd, o.shared_fidelity)
+            self.mid_mc = self.d_lin.act_mc
         self.ckc_sm = _ckc(
             mesh, ttnn.MathFidelity.HiFi4
         )  # softmax over 8 values: fp32 acc (bf16 dest: 0.012 abs error)
