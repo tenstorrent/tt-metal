@@ -19,13 +19,18 @@ walk the pair count and the deal, counted in output tiles per core:
   - half of the cores hold 2 tiles and the other half 1: two pairs, and on the cores with 1 tile the second
     pair exits empty.
 
-Further cases use the 32-bit data types and keep the tensors in L1. The last case runs the same reshape first
-with L1 free, which builds three pairs, and then with too little L1 left for their buffers, which must build the
-single pair and not reuse the cached program.
+Further cases use the 32-bit data types and keep the tensors in L1. The last cases run with L1 almost full:
 
-Every case folds a tensor a few tile rows high into one tile row, which changes the last dimension, so the
-reshape cannot be a view. Shapes follow the device grid, so every case gives the cores the stated number of tiles
-on the 2-cluster CI grid (TT_METAL_CORE_GRID_OVERRIDE_TODEPRECATE="3,2") and on a full grid alike.
+  - the same reshape first with L1 free, which builds three pairs, and then with too little L1 left for their
+    buffers, which must build the single pair and not reuse the cached program;
+  - one output tile per core, which runs a single pair whatever L1 holds, so the cached program must be reused;
+  - a tensor whose last dimension is 1. Its mapping page is larger than the L1 limit on the pair count assumes,
+    so the program must keep the single pair, which still fits when two or three pairs would not.
+
+Every case but the last folds a tensor a few tile rows high into one tile row, which changes the last dimension,
+so the reshape cannot be a view. Shapes follow the device grid, so every case gives the cores the stated number
+of tiles on the 2-cluster CI grid (TT_METAL_CORE_GRID_OVERRIDE_TODEPRECATE="3,2") and on a full grid alike. Every
+case is skipped on other architectures.
 
 WHAT IT VALIDATES
 -----------------
@@ -50,6 +55,12 @@ TILE = 32
 L1_INTERLEAVED = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.INTERLEAVED, ttnn.BufferType.L1)
 
 
+@pytest.fixture(autouse=True)
+def _quasar_only(device):
+    if device.arch() != ttnn.device.Arch.QUASAR:
+        pytest.skip("the cases check program plans that only Quasar builds")
+
+
 def _random_input(shape, dtype):
     if dtype == ttnn.int32:
         return torch.randint(-1000, 1000, shape, dtype=torch.int32)
@@ -71,6 +82,20 @@ def _fill_l1_leaving(device, bytes_per_core):
     )
 
 
+def _programs_added_under_l1_pressure(device, call, bytes_per_core):
+    """Run `call` with L1 free and again with about `bytes_per_core` of L1 left on every core. Return how many
+    programs the second run added to the cache, or None when the program cache is off."""
+    call()
+    programs_with_l1_free = device.num_program_cache_entries()
+    filler = _fill_l1_leaving(device, bytes_per_core)
+    try:
+        call()
+        added = device.num_program_cache_entries() - programs_with_l1_free
+    finally:
+        ttnn.deallocate(filler)
+    return added if programs_with_l1_free else None
+
+
 def _run_reshape(device, input_tile_rows, output_tiles_times_two_per_core, dtype, memory_config):
     """Fold `input_tile_rows` tile rows into one. The output is one tile row holding
     `output_tiles_times_two_per_core / 2` tiles per core on average: 3 means half the cores get 2 and half get 1."""
@@ -82,7 +107,10 @@ def _run_reshape(device, input_tile_rows, output_tiles_times_two_per_core, dtype
     input_width_tiles = output_tiles // input_tile_rows
     shape = (1, 1, input_tile_rows * TILE, input_width_tiles * TILE)
     new_shape = (1, 1, TILE, output_tiles * TILE)
+    _check_reshape(device, shape, new_shape, dtype, memory_config)
 
+
+def _check_reshape(device, shape, new_shape, dtype, memory_config):
     torch.manual_seed(0)
     x = _random_input(shape, dtype)
     tt_in = ttnn.from_torch(x, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device, memory_config=memory_config)
@@ -134,12 +162,36 @@ def test_quasar_reshape_tiled_l1(device, input_tile_rows, output_tiles_times_two
 
 
 def test_quasar_reshape_tiled_pairs_need_free_l1(device):
-    _run_reshape(device, 2, 14, ttnn.bfloat16, ttnn.DRAM_MEMORY_CONFIG)
-    programs_with_l1_free = device.num_program_cache_entries()
-    filler = _fill_l1_leaving(device, 10 * 1024)
-    try:
-        _run_reshape(device, 2, 14, ttnn.bfloat16, ttnn.DRAM_MEMORY_CONFIG)
-        if programs_with_l1_free:
-            assert device.num_program_cache_entries() > programs_with_l1_free
-    finally:
-        ttnn.deallocate(filler)
+    added = _programs_added_under_l1_pressure(
+        device, lambda: _run_reshape(device, 2, 14, ttnn.bfloat16, ttnn.DRAM_MEMORY_CONFIG), 10 * 1024
+    )
+    assert added is None or added > 0
+
+
+def test_quasar_reshape_tiled_single_pair_program_ignores_l1(device):
+    added = _programs_added_under_l1_pressure(
+        device, lambda: _run_reshape(device, 2, 2, ttnn.bfloat16, ttnn.DRAM_MEMORY_CONFIG), 10 * 1024
+    )
+    assert added is None or added == 0
+
+
+@pytest.mark.parametrize(
+    "bytes_per_core",
+    [
+        pytest.param(68 * 1024, id="68_kb_left_three_pairs_would_not_fit"),
+        pytest.param(44 * 1024, id="44_kb_left_two_pairs_would_not_fit"),
+    ],
+)
+def test_quasar_reshape_tiled_large_mapping_page_keeps_single_pair(device, bytes_per_core):
+    # Three output tiles per core, each drawing on 40 input tiles: a 20 KB mapping page, 24 KB of buffers per pair.
+    grid = device.compute_with_storage_grid_size()
+    num_cores = grid.x * grid.y
+    if num_cores % 2:
+        pytest.skip(f"{num_cores} cores do not split into three output tiles per core")
+    channels = 3 * num_cores // 2
+    shape, new_shape = (channels, 40 * TILE, 1), (channels, TILE, 40)
+    _programs_added_under_l1_pressure(
+        device,
+        lambda: _check_reshape(device, shape, new_shape, ttnn.bfloat16, ttnn.DRAM_MEMORY_CONFIG),
+        bytes_per_core,
+    )
