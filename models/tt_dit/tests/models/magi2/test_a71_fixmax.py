@@ -276,3 +276,78 @@ def test_pipeline_fixmax_other(mesh_device):
                   f"{os.environ.get('MAGI2_OUTPUT', 'magi2_output')}_fixmax_{'on' if on else 'off'}")  # fmt: skip
     finally:
         tm.SDPA_FIXMAX["on"] = saved
+
+
+@MESH
+@pytest.mark.timeout(2400)
+def test_lp_repeat(mesh_device):
+    """s24: run-to-run check of the 10 s LP CFG step (the 10 s LP pipeline fails at random). The same inputs
+    (real weights, random text, t = A71_T, default 999) A71_REPEAT times (default 5) per LP configuration in
+    A71_LP_SPECS ("name:KEY=v+KEY=v;..."; first lossless when A71_LOSSLESS=1), untraced. Per run vs run 0 of the same
+    configuration: elements that differ, max abs diff, rows that differ (16 bins over each output's rows), NaN / inf
+    counts, max |value|. Writes a71_lp_repeat.json."""
+    from models.tt_dit.models.transformers.magi2.transformer_magi2 import PreviewSequencePair
+    from models.tt_dit.pipelines.magi2.pipeline_magi2 import Magi2Pipeline
+    from models.tt_dit.tests.models.magi2.test_pipeline_magi2 import (
+        FULL_SECONDS,
+        HEIGHT,
+        SEED,
+        TEXT_TOKENS,
+        WIDTH,
+        _ckpt,
+    )
+
+    reps = int(os.environ.get("A71_REPEAT", "5"))
+    t_step = float(os.environ.get("A71_T", "999"))
+    specs = [tuple(s.split(":", 1)) for s in os.environ.get("A71_LP_SPECS", "default:").split(";") if ":" in s]
+    pipe = Magi2Pipeline(mesh_device, _ckpt())
+    pipe.load_transformer(os.environ.get("MAGI2_DIT_CACHE"))
+    model, cfg = pipe.transformer, pipe.config
+    model.speculate, model.trace = False, False
+    (t_len, h, w), n_audio = pipe.latent_shape(float(os.environ.get("MAGI2_SECONDS", FULL_SECONDS)), WIDTH, HEIGHT)
+    gen = torch.Generator().manual_seed(SEED)
+    texts = [torch.randn(n, 5120, generator=gen) * 0.5 for n in TEXT_TOKENS]
+    tv = torch.randn(t_len * h * w, cfg.z_dim, generator=gen)
+    ta = torch.randn(n_audio, cfg.audio_channels, generator=gen)
+    seqs = model.cfg_sequences((t_len, h, w), n_audio, list(TEXT_TOKENS))
+    rows = [model.prepare_text(s, x) for s, x in zip(seqs, texts)]
+    pair, pair_rows = PreviewSequencePair(*seqs), model.pair_text_rows(rows)
+
+    def step():
+        out = model.forward_cfg(pair, pair_rows, tv, ta, t_step)
+        ttnn.synchronize_device(mesh_device)
+        return [t.clone().float() for o in out for t in o]
+
+    def stats(outs, ref):
+        res = []
+        for a, b in zip(outs, ref):
+            sa = a.squeeze()  # rows first (leading size-1 dims dropped)
+            a2, b2 = sa.reshape(sa.shape[0], -1), b.squeeze().reshape(sa.shape[0], -1)
+            diff = (a2 - b2).abs()
+            bad_rows = (diff > 0).any(dim=1) | ~torch.isfinite(a2).all(dim=1)
+            n = a2.shape[0]
+            bins = torch.bincount((torch.nonzero(bad_rows).flatten() * 16 // max(n, 1)), minlength=16).tolist()
+            res.append({"shape": list(a.shape), "n_diff": int((diff > 0).sum()), "max_diff": float(torch.nan_to_num(diff, nan=1e30).max()),
+                        "rows_diff_bins16": bins, "nan": int(torch.isnan(a2).sum()), "inf": int(torch.isinf(a2).sum()),
+                        "max_abs": float(torch.nan_to_num(a2.abs(), nan=1e30).max())})  # fmt: skip
+        return res
+
+    res = {"t": t_step, "tokens": [s.n for s in seqs]}
+    if os.environ.get("A71_LOSSLESS", "0") == "1":
+        specs = [("lossless", None)] + specs
+    for name, spec in specs:
+        if spec is not None:
+            model.set_low_precision(**model.low_precision_env(spec))
+            model.prepare_expert_weights()
+        step()  # warm-up
+        ref = step()
+        runs = [stats(ref, ref)]
+        for i in range(reps - 1):
+            runs.append(stats(step(), ref))
+            logger.info(f"A71 REPEAT {name} run {i + 1}: {json.dumps(runs[-1])}")
+        res[name] = runs
+    logger.info(f"A71 REPEAT SUMMARY {json.dumps(res)}")
+    out_dir = os.environ.get("MAGI2_OUTPUT", "magi2_output")
+    os.makedirs(out_dir, exist_ok=True)
+    with open(os.path.join(out_dir, "a71_lp_repeat.json"), "w") as f:
+        json.dump(res, f, indent=1)
