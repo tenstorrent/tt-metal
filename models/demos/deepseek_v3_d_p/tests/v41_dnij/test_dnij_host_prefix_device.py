@@ -170,6 +170,22 @@ def test_cold_vs_restored(mesh_device, tmp_path):
         for key in want:
             assert got[key] == want[key], (boundary, restored, key)
     assert not warm[-1][2], "the last boundary must be a computed chunk (the seal: every window row compared)"
+    dc = rt.host_prefix.devcache
+    if (
+        dc is not None
+    ):  # DNIJ_RESTORE_DEVCACHE_MIB (DS41F-0178): restore b AGAIN, its records now served from the device cache
+        hits0 = dc.hits
+        run([v ^ 1 for v in a], False)  # displace the slot again
+        before = rt.chunks.copy()
+        warm2 = run(b, True)
+        assert rt.chunks["restored"] - before["restored"] == 2
+        assert dc.hits > hits0, f"no device-cache hit on the second warm restore ({dc.stats()})"
+        print(f"device record cache after warm2: {dc.stats()}", flush=True)
+        for boundary, ((want_all, want_nowin, _), (got_all, got_nowin, restored)) in enumerate(zip(cold, warm2), 1):
+            want, got = (want_nowin, got_nowin) if (restored and defer) else (want_all, got_all)
+            assert got.keys() == want.keys()
+            for key in want:
+                assert got[key] == want[key], ("devcache", boundary, restored, key)
     if os.environ.get("DNIJ_TEST_PREFIX_PAIRS") == "1":
         from dnij_prefix_pairs import benchmark
 

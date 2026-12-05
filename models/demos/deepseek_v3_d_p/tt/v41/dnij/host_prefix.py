@@ -25,6 +25,12 @@ ENV_BULK, ENV_GATHER, ENV_CHECK = "DNIJ_RESTORE_BULK", "DNIJ_RESTORE_GATHER", "D
 # ring, all 128 snapshot rows), so its window work is dropped; anything else on the slot materializes it first.
 # DNIJ_RESTORE_DEFER=0: the window work on every restored chunk (lean restore 3).
 ENV_DEFER = "DNIJ_RESTORE_DEFER"
+# DS41F-0178 (12-05) device-resident records: keep each restored record's SHARDED upload (per row width: chip (r, c) holds its
+# 1 / (rs cs) of the batch, ~0.9 MiB a 5,120-token chunk per chip) in DRAM, keyed by the record's chain hash, LRU within this
+# many MiB PER CHIP. A repeat restore of the record skips the host batch build and the PCIe upload (~10 of the 18.5 ms a chunk,
+# round 5) and runs only the fabric gathers, slices and their writers. The cached shard is the very tensor a fresh upload of the
+# same host rows makes, and nothing writes to it (the gathers only read). 0 = off (as before). Fabric (gather) path only.
+ENV_DEVCACHE = "DNIJ_RESTORE_DEVCACHE_MIB"
 ENV_PROFILE = (
     "DNIJ_RESTORE_PROFILE"  # 1: fenced per-stage restore timings, one log line a restore (diagnosis only: adds syncs)
 )
@@ -89,7 +95,51 @@ def _log_dram(mesh) -> None:
         logger.warning(f"[dnij host-prefix] DRAM memory view unavailable: {type(e).__name__}: {e}")
 
 
-def _replicated(mesh, hosts: list, width: int, prof=None):
+class _DevCache:
+    """LRU of sharded record uploads (ENV_DEVCACHE): key (record hash, width) -> (device part tensor, bytes per chip)."""
+
+    def __init__(self, budget_per_chip: int):
+        from collections import OrderedDict
+
+        self.budget, self.used, self.d = int(budget_per_chip), 0, OrderedDict()
+        self.hits = self.misses = self.evictions = 0
+
+    def get(self, key):
+        v = self.d.get(key)
+        if v is not None:
+            self.d.move_to_end(key)
+            self.hits += 1
+            return v[0]
+        self.misses += 1
+        return None
+
+    def put(self, key, t, nbytes: int) -> bool:
+        if nbytes > self.budget:
+            return False
+        while self.used + nbytes > self.budget and self.d:
+            _, (old, b) = self.d.popitem(last=False)
+            ttnn.deallocate(old)
+            self.used -= b
+            self.evictions += 1
+        self.d[key] = (t, int(nbytes))
+        self.used += int(nbytes)
+        return True
+
+    def clear(self):
+        for t, _ in self.d.values():
+            if t.is_allocated():
+                ttnn.deallocate(t)
+        self.d.clear()
+        self.used = 0
+
+    def stats(self) -> str:
+        return (
+            f"hits {self.hits} misses {self.misses} evictions {self.evictions}, {len(self.d)} shards, "
+            f"{self.used / 2**20:.0f} of {self.budget / 2**20:.0f} MiB per chip"
+        )
+
+
+def _replicated(mesh, hosts: list, width: int, prof=None, cache=None, key=None):
     """Host row blocks [n_i, width] -> ONE device tensor [1, 1, R, width] bf16 ROW_MAJOR, the same rows on every chip,
     and each block's first row. On a mesh with the fabric collectives: a sharded upload (chip (r, c) gets rows
     [(r cs + c) per, + per)) + all_gather over the TP axis then the SP axis (dim 2, a data move: exact)."""
@@ -100,14 +150,25 @@ def _replicated(mesh, hosts: list, width: int, prof=None):
     gather = tt is not None and rs * cs > 1 and _flag(ENV_GATHER, "1")
     g = rs * cs if gather else 1
     per = -(-total // g)
-    flat = torch.empty(g * per, width, dtype=torch.bfloat16)
-    offs, o = [], 0
-    for h in hosts:
-        n = int(h.shape[0])
-        flat[o : o + n] = h
-        offs.append(o)
-        o += n
-    flat[o:].zero_()  # (only the padding: every other row is written above)
+    cached = None
+    if gather and cache is not None and key is not None:
+        cached = cache.get(key)
+        if (
+            cached is not None
+        ):  # (ENV_DEVCACHE hit: no host batch, no upload; the offsets are the host blocks' prefix sums)
+            offs, o = [], 0
+            for h in hosts:
+                offs.append(o)
+                o += int(h.shape[0])
+    if cached is None:
+        flat = torch.empty(g * per, width, dtype=torch.bfloat16)
+        offs, o = [], 0
+        for h in hosts:
+            n = int(h.shape[0])
+            flat[o : o + n] = h
+            offs.append(o)
+            o += n
+        flat[o:].zero_()  # (only the padding: every other row is written above)
     if prof is not None:
         prof.mark(f"flat{width}")
     if not gather:
@@ -121,20 +182,28 @@ def _replicated(mesh, hosts: list, width: int, prof=None):
         )
         return t, offs
     ccl, cores = tt
-    part = cores.from_torch(
-        flat.view(rs, 1, cs * per, width),
-        dtype=ttnn.bfloat16,
-        layout=ttnn.ROW_MAJOR_LAYOUT,
-        device=mesh,
-        memory_config=ttnn.DRAM_MEMORY_CONFIG,
-        mesh_mapper=ttnn.ShardTensor2dMesh(mesh, mesh_shape=(rs, cs), dims=(0, 2)),
-    )
+    keep = False
+    if cached is not None:
+        part = cached
+        keep = True
+    else:
+        part = cores.from_torch(
+            flat.view(rs, 1, cs * per, width),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=mesh,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mesh_mapper=ttnn.ShardTensor2dMesh(mesh, mesh_shape=(rs, cs), dims=(0, 2)),
+        )
+        if cache is not None and key is not None:
+            keep = cache.put(key, part, per * width * 2)  # (bf16 rows: per x width x 2 B on each chip)
     if prof is not None:
         prof.mark(f"upload{width}")
     try:
         row = ccl.all_gather(part, dim=2, cluster_axis=1)  # [1, 1, cs per, width]: this mesh row's blocks
     finally:
-        ccl.dealloc(part)
+        if not keep:
+            ccl.dealloc(part)
     try:
         full = ccl.all_gather(row, dim=2, cluster_axis=0)  # [1, 1, rs cs per, width]: every block, in order
     finally:
@@ -184,6 +253,9 @@ class HostPrefix:
         self.active_end = {}
         self.pending = {}  # slot -> the last restored chunk's deferred window work (ENV_DEFER)
         self.deferred = {"dropped": 0, "materialized": 0}
+        mib = int(os.environ.get(ENV_DEVCACHE, "0"))
+        self.devcache = _DevCache(mib << 20) if mib > 0 else None
+        self._devcache_logged = 0
 
     def bind(self, kv):
         # Identity is the live runtime + allocation, not a path or a guessed model name. No persistent/shared cache.
@@ -194,6 +266,8 @@ class HostPrefix:
             self.failed.clear()
             self.active_end.clear()
             self.pending.clear()
+            if self.devcache is not None:
+                self.devcache.clear()  # (records belong to the store being replaced)
             self.store = ChunkStore(self.budget, tip_budget_bytes=0, tag="dnij-host-prefix")
             _log_dram(
                 self.rt.mesh_device
@@ -293,7 +367,7 @@ class HostPrefix:
         hit = entry is not None and self.reused.get(slot) == start
         try:
             if hit:
-                self._restore(kv, slot, start, end, ids, self.store.rows(entry))
+                self._restore(kv, slot, start, end, ids, self.store.rows(entry), key=h)
                 self.store.touch(h, stamp)
                 self.reused[slot] = end
             else:
@@ -364,7 +438,7 @@ class HostPrefix:
                 out += [(("xc", i, 0), halves[0].contiguous()), (("xc", i, 1), halves[1].contiguous())]
         return out
 
-    def _bulk(self, st, parts, nkv, wins, end, entries=True, prof=None) -> dict:
+    def _bulk(self, st, parts, nkv, wins, end, entries=True, prof=None, key=None) -> dict:
         """{piece index: device tensor}: every piece of a record in one batch per row width (module comment). The KV
         pieces keep their shape; a window piece becomes its ring's ``ring_upload_rows`` arrangement [1, 1, RING, 512].
         """
@@ -388,7 +462,14 @@ class HostPrefix:
             for width, items in groups.items():
                 if prof is not None:
                     prof.mark("prep")
-                full, offs = _replicated(self.rt.mesh_device, [h for _, h, _ in items], width, prof)
+                full, offs = _replicated(
+                    self.rt.mesh_device,
+                    [h for _, h, _ in items],
+                    width,
+                    prof,
+                    cache=self.devcache,
+                    key=None if key is None else (key, width, len(items)),
+                )
                 try:
                     for (k, h, shape), o in zip(items, offs):
                         dev[k] = _rows(full, o, o + int(h.shape[0]), shape)
@@ -411,7 +492,7 @@ class HostPrefix:
             raise
         return dev
 
-    def _restore(self, kv, slot, start, end, ids, parts):
+    def _restore(self, kv, slot, start, end, ids, parts, key=None):
         pass
 
         rt = self.rt
@@ -441,7 +522,12 @@ class HostPrefix:
             self.pending[slot] = {"kv": kv, "end": end, "parts": [p.clone() for p in parts[nkv:]]}
         kparts = parts[:nkv] if defer else parts
         prof.mark("flush_pending")
-        dev = self._bulk(st, kparts, nkv, wins, end, prof=prof) if _flag(ENV_BULK, "1") else None
+        dev = self._bulk(st, kparts, nkv, wins, end, prof=prof, key=key) if _flag(ENV_BULK, "1") else None
+        if self.devcache is not None and self.devcache.hits + self.devcache.misses >= self._devcache_logged + 256:
+            from loguru import logger
+
+            self._devcache_logged = self.devcache.hits + self.devcache.misses
+            logger.info(f"[dnij host-prefix] device record cache: {self.devcache.stats()}")
         xw = {key: dev.pop(key) for key in [key for key in (dev or {}) if isinstance(key, tuple)]}
         xe = {}
         for key in [key for key in xw if key[0] == "xe"]:
