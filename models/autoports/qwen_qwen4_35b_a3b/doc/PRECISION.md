@@ -170,3 +170,10 @@ Every short-text bucket passes. Defects:
   starts inside layer 0's prefill GDN op and is not explained by bf16 rounding of its inputs. Owner: prefill agent.
   The 32768-33066 bucket stays an open defect on the served (prefill-built) path until that op is fixed and a1's long
   case is rescored; the decode-built score (0.0146 / 94.31%) is the device's decode accuracy at 32K.
+- 8-16K bucket CLOSED (2026-12-05): scored on every position 8192..16398 (n 8207, all user text) of a decode-built run
+  (--record-range 8192 16400, b97c3e7d1c6) against an fp32 reference regenerated for positions < 16400
+  (precision_study --save-ref; vs the stored reference on the 120 shared positions KL mean 0.0026, max 0.10) and the
+  v1b-long emulation on the same positions: device KL 0.5265 / top-1 84.03% vs v1 0.4715 / 85.31%, bound 0.5893 /
+  83.81%: in bounds. The n 68 miss (2 tokens) was sampling noise on hard user-text positions. At position 11685 the
+  decode-built state misses and the prefill-built one hits (KL 4.82 vs 2.85, v1 2.52); the generator agent's all-layer
+  GDN check at 11685 finds the decode-built state closer to fp32 at every layer: a hard position, not a defect.
