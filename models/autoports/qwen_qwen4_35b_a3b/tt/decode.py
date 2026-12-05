@@ -407,6 +407,7 @@ class DecodeStack:
             pt["rebound"] = self._rebind_cbs(only=new)
         else:
             self._rebind_cbs()
+        t5c = _t.time()
         if fast and os.environ.get("QWEN4_RESTORE_FAST_CHECK", "0") == "1":
             left = _swap_refs(self, new, record=True)
             assert (
@@ -425,7 +426,12 @@ class DecodeStack:
         self.restore_s = _t.time() - t0
         if prof:
             pt.update(
-                dealloc_ack=t4 - t3, swap_refs=t5 - t4, rebind_cbs=t6 - t5, sync=_t.time() - t6, total=self.restore_s
+                dealloc_ack=t4 - t3,
+                swap_refs=t5 - t4,
+                rebind_cbs=t5c - t5,
+                fast_check_s=t6 - t5c,
+                sync=_t.time() - t6,
+                total=self.restore_s,
             )
             print("[restore_l1] " + " ".join(f"{k} {v * 1e3:.1f}ms" if isinstance(v, float) else f"{k} {v}"
                                              for k, v in pt.items()), flush=True)  # fmt: skip
