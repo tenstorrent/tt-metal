@@ -200,7 +200,9 @@ std::optional<PlanC> Planner::rows(uint32_t M, bool in_l1, bool out_l1) {
 
 std::vector<PlanC> Planner::plan_others(uint32_t M, std::optional<uint32_t> th, bool in_l1, bool out_l1, double bound) {
     std::vector<PlanC> out;
-    auto p2 = plan2d(M, in_l1, out_l1, bound < INF ? std::optional<double>(bound) : std::nullopt);
+    // (NAT-4: the 2D / 1D / ROWS programs read 32-row tiles only; 16-row tiles above M = 32 are BANDS's)
+    auto p2 = (th && *th != 32) ? std::nullopt
+                                : plan2d(M, in_l1, out_l1, bound < INF ? std::optional<double>(bound) : std::nullopt);
     if (p2) {
         out.push_back(*p2);
     }
@@ -258,8 +260,10 @@ std::pair<PlanC, std::vector<PlanC>> Planner::plan(
     if (th && *th != 8 && *th != 16 && *th != 32) {
         throw std::invalid_argument("unsupported activation tile height");
     }
-    if (th && (*th == 8 || *th == 16) && M > 32) {
-        throw std::invalid_argument("tiny tiles above M = 32");
+    // (NAT-4: 16-row tiles in one band up to BANDS_MAX_M: tt-metal's 1D / 2D / reuse take them at any M; 8-row tiles'
+    // plans need M <= 32)
+    if (th && ((*th == 8 && M > 32) || (*th == 16 && M > BANDS_MAX_M))) {
+        throw std::invalid_argument("tiny tiles above M = 32 (8-row) / 256 (16-row)");
     }
     if (fs && *fs == "ROWS") {
         auto p = rows(M, in_l1, out_l1);
@@ -412,7 +416,8 @@ std::pair<PlanC, std::vector<PlanC>> Planner::plan(
         }
     }
     PlanC pick = cands[pk];
-    if (fnone && M > 32 && pick.mode == "BANDS" && pick.ks == 1 && Mt32 <= w_.gy && w_.Nt <= w_.gx) {  // kept rule (M bands only, QKV)
+    if (fnone && M > 32 && (!th || *th == 32) && pick.mode == "BANDS" && pick.ks == 1 && Mt32 <= w_.gy &&
+        w_.Nt <= w_.gx) {  // (NAT-4: not for 16-row tiles, which only BANDS reads)  // kept rule (M bands only, QKV)
         auto p2 = plan2d(M, in_l1, out_l1, std::nullopt);
         if (p2 && p2->chunks.size() == 1 && p2->chunks[0].cfg.pcm == 1 && p2->chunks[0].cfg.pcn == 1) {
             bool in = false;

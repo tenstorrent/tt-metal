@@ -226,12 +226,13 @@ def test_io_row_major_input(device, M, mc, idt):
 
 
 @pytest.mark.parametrize("tile, M, status", [((32, 32), 32, "native"), ((16, 32), 16, "native"), ((8, 32), 8, "native"),
-                                             ((16, 32), 32, "native"), ((16, 32), 64, "converted"),
-                                             ((16, 32), 128, "converted"), ((8, 32), 128, "refused"),
+                                             ((16, 32), 32, "native"), ((16, 32), 64, "native"),
+                                             ((16, 32), 128, "native"), ((16, 32), 512, "converted"),
+                                             ((8, 32), 128, "refused"),
                                              ((32, 16), 32, "refused")])
 def test_io_tiles(device, tile, M, status):
-    """8/16-row tiles are native at M <= 32 (BANDS tiny-tile plans). 16x32 tiles above are converted to 32x32 through
-    row-major (to_layout x 2). 8x32 above M = 32 and tile widths other than 32 are refused: ttnn's device untilize
+    """8-row tiles are native at M <= 32, 16-row tiles up to 256 rows (NAT-4) (BANDS tiny-tile plans, one band). 16x32
+    tiles above are converted to 32x32 through row-major (to_layout x 2). 8x32 above M = 32 and tile widths other than 32 are refused: ttnn's device untilize
     returns wrong data for those tiles (measured: to_layout(ROW_MAJOR) of an 8x32 / 32x16-tile tensor differs from
     its contents; fp_model/io/dbg_tiles.py)."""
     w_t, w = weight(device, K0, N0)
@@ -654,7 +655,7 @@ def test_io_bfp_tiny_tiles_refused(device, dt):
 
 
 @pytest.mark.parametrize("dt", ["bf8", "bf4"])
-@pytest.mark.parametrize("M", [16, 32])
+@pytest.mark.parametrize("M", [16, 32, 64, 256])
 @pytest.mark.parametrize("mc", ["dram_i", "l1_i"])
 @pytest.mark.parametrize("w_kind", ["prepared", "raw_strips"])
 def test_io_bfp_tiny_tiles(device, dt, M, mc, w_kind):
@@ -672,6 +673,18 @@ def test_io_bfp_tiny_tiles(device, dt, M, mc, w_kind):
     wl = amm._raw_weight(w, "HiFi2") if w_kind == "raw_strips" else w
     assert not wl.last_info["io"], wl.last_info["io"]
     check(f"tiny_bfp:{dt}:{mc}:{w_kind}:M{M}", wl, y, a_q.reshape(M, K0) @ w_t)
+
+
+@pytest.mark.parametrize("odt", ["bf8", "bf4"])
+@pytest.mark.parametrize("M", [16, 64])
+def test_io_bfp_tiny_out(device, odt, M):
+    """bf8 activation in 16x32 tiles with a block-float output (tt-metal's dtype=None default): correct either way; the
+    io record says whether it was packed natively or typecast"""
+    w_t, w = weight(device, K0, N0)
+    a, a_q = act(device, (1, 1, M, K0), dtype=ttnn.bfloat8_b, tile=(16, 32))
+    y = amm.matmul(a, w, dtype=DT[odt])
+    assert y.dtype == DT[odt] and list(y.tile.tile_shape) == [16, 32], (y.dtype, y.tile)
+    check(f"tiny_bfp_out:{odt}:M{M}", w, y, a_q.reshape(M, K0) @ w_t, out_dt=odt)
 
 
 @pytest.mark.parametrize("kind", ["l1_ws", "l1_hs", "l1_bs", "l1_i_n1100", "fp32_n1100", "fp32_ws", "fp32_l1"])

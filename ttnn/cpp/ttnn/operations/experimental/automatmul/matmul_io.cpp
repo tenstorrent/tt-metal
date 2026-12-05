@@ -271,7 +271,17 @@ Tensor io_impl(
             lead1 = lead1 && a.logical_shape()[i] == 1;
         }
         // tiny tiles serve M <= 32 of one batch only (the planner's tiny-tile plans); other tiles go through row-major
-        const bool tile_ok = tw == 32 && (th == 32 || ((th == 8 || th == 16) && M <= 32 && lead1 && !transpose_a));
+        // (NAT-4: 16-row tiles up to 256 rows, batches folded: one BANDS band reads them; 8-row tiles M <= 32)
+        uint32_t rows16 = 0;
+        if (th == 16) {
+            uint32_t Bl = 1;
+            for (size_t i = 0; i + 2 < a.logical_shape().rank(); ++i) {
+                Bl *= a.logical_shape()[i];
+            }
+            rows16 = Bl * ((M + 15) / 16 * 16);
+        }
+        const bool tile_ok = tw == 32 && !transpose_a &&
+                             (th == 32 || (th == 8 && M <= 32 && lead1) || (th == 16 && rows16 <= 256));
         if (!tile_ok) {
             if (!(th == 16 && tw == 32)) {
                 // the device retile goes through untilize, which returns wrong data for 8x32 and 32x16 tiles in this
