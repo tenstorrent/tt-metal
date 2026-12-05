@@ -131,3 +131,34 @@ the clips named here was read. Nothing above changes.
      (float join). Read on frames 25..72 with the same windows, lossless, raw and sharp export. The floor line
      above (F(new) - F(float) under 3% of F(new) = nothing left to gain) is read on it and named "LightX2V, 73
      frames"; it is given beside and settles nothing for ErosMax.
+
+ADDED 05:05 PST 2026-12-05 (before the device job is submitted and before any row of its clips is read)
+ 10. The device job of the start-picture clips (hedgehog ex4, seed 44, 10 s, 1344x768, v1t as served): one pass
+     6 Euler (the judged cell), two passes 8+3 LCM, one pass 4 Euler; tree ltx-rt 1f60777b73a1 (new join); one
+     model load. The spec's stop on the data folder's size was passed by the coordinator's update (the unanswered
+     ask took "run it"); the harness's own disk check passes.
+     a) Device pair, the row that decides dF: old join = task 1236's saved clip (clips.sha256), new join = this
+        job's own clip. Used as a pair only if every frame outside the fade phases 0..4 (frames 17k..17k+4, k >= 1)
+        is byte-equal (cmp1320.py ends CLEAN). A pair that is not clean is reported so and decides nothing.
+     b) Float join. In the same model load the same latents are decoded once more by the tree's own decode with
+        output_type="float" (no colour conversion on the device), and the chunk decodes the tree hands to its join
+        (assemble_clip_parts) are kept as float32. On the host three joins are made from those same chunk decodes
+        with one conversion C: clamp to [-1, 1], cast to bfloat16 (both as the tree does before its device
+        conversion), BT.601 limited range, chroma = mean of 2x2, round to nearest:
+          host-float : fade the clamped, cast chunk decodes in float32 (the tree's blend), then C once.
+          host-old   : C on each chunk decode, then the old join (uint8 fade, round to nearest: file at d38be857ad21).
+          host-new   : C on each chunk decode, then the new join (uint8 fade, fixed thresholds: 1f60777b73a1).
+        The floor line (F(new) - F(float) under 3% of F(new) = nothing left to gain in the join) is read on
+        host-new and host-float, sign text, on lossless frames and on both exports. host-old against host-new is
+        given beside the device pair as a second dF; where the two differ in verdict the device pair decides (it
+        is what serving makes) and the difference is reported.
+        Checks given with the rows, moving no line: share of bytes equal and largest difference of host-new
+        against the job's device clip and of host-old against task 1236's clip (the device converts in bfloat16
+        arithmetic, so the host conversion is not expected to be byte-equal); the three host clips must be
+        byte-equal outside phases 1..4; the host float fade against the tree's own float-joined frames at two
+        joins (largest difference). Beside, not judged: host-float without the bfloat16 cast.
+     c) If the float decode does not run on the device or does not fit the job (600 s, preemptable), the
+        float-join cell of the start-picture clips is reported as not runnable with the log lines, and the floor
+        is given from the LightX2V 73 frames (addition 9) only. One more job for the float decode alone is
+        allowed, no more.
+     d) The verdict lines above are unchanged.
