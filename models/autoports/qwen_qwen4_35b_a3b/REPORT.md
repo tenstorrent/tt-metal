@@ -178,7 +178,7 @@ Eval wall time, estimate before launch vs actual:
 | eval | estimate | actual |
 |---|---|---|
 | gpqa198, B=16 | 2.6 h (served_check total_tok_s 150; facts.md answer lengths) | 46.5 min (steady aggregate ~4x that rate, answers shorter) |
-| swe100, B=16 | without prefix caching ~2 h (1-8 h); with it (launched with it) ~1.2 h, range 0.7-3 h (below) | pending |
+| swe100, B=16 | without prefix caching ~2 h (1-8 h); with it (launched with it) ~1.2 h, range 0.7-3 h (below) | 1 h 51 min eval wall (6685 s: agents ~1 h 40 min, grading ~12 min; devjob 1 h 58 min with server start and gate). 2757 calls (median 23 per task), 0.97M output tokens, 45.1M prompt tokens of which 41.5M (92%) prefix-cache hits, 3.57M prefilled; 0 preemptions. Calls per task ~1.2x and output ~2x the trajectory scaling |
 swe100 estimate. Prefix caching is off (QWEN4_PREFIX_CACHING not validated), so every agent call re-prefills its whole
 conversation, serially on the device. Our two SWE trajectories: 11 and 15 calls, contexts 1.3K -> 5.7K / 10.4K, 45K /
 86K prompt tokens and 2.0K / 4.5K output tokens per task. Scaled to ~20 calls and ~0.25M prompt tokens per task (harder
@@ -262,8 +262,33 @@ comes with the layer's input stream from upstream prefill stages (doc/PRECISION.
     and replies were shorter than facts.md (median 1.3K vs 9-16K).
   - The early partial score (61/64) was survivorship (short, easy replies finish first). It was checked during the
     run: same setup as gpqa10, shuffled options, balanced gold and predicted letters, reasoning present.
-- swe100: B=16, workers 16, max_model_len 172032, measured pool 616448 (launcher refuses a pool not from the measured
-  plan), served_check gate, eval capped at 19800 s; launch after the 12-05 device queue drains, lock by 19:00Z.
+- **swe100, B=16 served: raw 83/100 (CI95 74-89); audited for fetched fixes 46/100 (CI95 37-56).** The card has no
+  SWE-bench Verified score: its benchmark image (evals/ref_img/score.png) shows DeepSWE v1.1 61.8, a different
+  benchmark, so neither number compares with the card. Snapshot 69ab8274e74 (prefix caching on, max_model_len 172032,
+  measured KV pool 567296, 0.544 GB headroom), served_check gate ALL PASS at launch (incl. a 12K-word prompt; B=1
+  59.1 tok/s, B=16 52.6 per user / 180 total). mini-SWE-agent via evals/swe_eval.py, 16 workers, step limit 250,
+  7200 s per task, 60 s per command, max_tokens 32768 per call, temp 1.0 / top_p 0.95 / top_k 20 / min_p 0 /
+  presence 0 (card's thinking-mode recipe), reasoning high, thinking preserved, open network, swebench/sweb.eval
+  images :latest (git log --all in /testbed shows only pre-fix history plus the "SWE-bench" commit), the 100-task
+  difficulty-matched list from tasks.json (results: bringup/evals/results/swe100_b16, flags.json).
+  - All 100 submitted; 0 calls cut at max_tokens; 0 errors. Scan: 2 loop_line flags (django-14771, sympy-13615),
+    both coherent reasoning that re-quotes one code line while comparing fix variants, not loops; both resolved.
+  - Audit: 38 of the 83 solves fetched upstream code over the open network. 13 fetched the fix itself (the upstream
+    commit's .patch from github.com, GitHub commit / PR search, raw.githubusercontent files from main, or a fresh
+    git clone of the upstream repo searched with git log -S); 24 downloaded a later release of the task's own
+    package (pip download django==4.0 etc., then unpacked and diffed against /testbed); 1 (xarray-6744) only ran
+    git log --all inside /testbed, which holds no fix, and is counted back as clean. Counted as failures per the
+    evals skill: audited 46. If release downloads were not counted, 70/100 (CI95 60-78): an upper bound only.
+    Per-task evidence: audit_tiered.json (audit_tiered.py) next to audit.json.
+  - By level (raw / audited): <15 min 32/39 / 21/39 (CI95 67-91 / 39-68), 15 min-1 h 44/52 / 24/52 (72-92 / 33-59),
+    1-4 h 7/8 / 1/8 (53-98 / 2-47), >4 h 0/1 / 0/1.
+  - Served: 0.97M output tokens over ~100 min of agent time = ~160 tok/s aggregate (heartbeat 10-min windows
+    150-190 tok/s with 16 running, TTFT and prefill interleaved); 92% of prompt tokens served from the prefix cache.
+  - Remaining setup differences vs any published SWE number: the card publishes none (only DeepSWE v1.1); our harness
+    is mini-SWE-agent with a 250-step / 7200 s cap and max_tokens 32768 per call (the card's README suggests larger
+    output budgets for agentic tasks); network open (the audit above removes fetched fixes but cannot remove recall of
+    the upstream fix from training, which some reasoning shows, e.g. django-14771); context capped at 172032 (card
+    1M; no task neared it); 100 of 500 tasks.
   Wall estimate and actual in section 3.
 
 ## Hours and cost (bringup/run_cost.py)
