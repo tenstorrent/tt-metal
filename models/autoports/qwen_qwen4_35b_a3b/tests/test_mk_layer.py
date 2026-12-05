@@ -506,18 +506,10 @@ def run(args):
                                     f"obuf rows {_rowdiff(oc_)} finite {bool(oc_.isfinite().all())}",
                                     flush=True,
                                 )
-                                del xt_, ot_
-                            for ci_, (xt_, ot_) in enumerate(
-                                zip(ttnn.get_device_tensors(h.xbuf), ttnn.get_device_tensors(h.obuf))
-                            ):  # every chip
-                                xc_ = ttnn.to_torch(xt_).float().reshape(K_, tr_, 3200 // K_).permute(1, 0, 2)
-                                xc_ = xc_.reshape(tr_, 3200)[:B]
-                                oc_ = ttnn.to_torch(ot_).float().reshape(-1, 1024)[:B]
-                                print(
-                                    f"   chip {ci_}: xbuf rows {_rowdiff(xc_)} finite {bool(xc_.isfinite().all())}; "
-                                    f"obuf rows {_rowdiff(oc_)} finite {bool(oc_.isfinite().all())}",
-                                    flush=True,
-                                )
+                                if B > 16 and not torch.equal(xc_[16], xc_[0]):  # which 32-column tiles differ
+                                    dt_ = (xc_[16] - xc_[0]).abs().reshape(100, 32).amax(-1)
+                                    bad_ = [i for i in range(100) if dt_[i] > 0]
+                                    print(f"   chip {ci_}: xbuf row 16 vs 0 differs in tiles {bad_}", flush=True)
                                 del xt_, ot_
                     if st is not None and not args.rows_steps:  # (the golden state is after step steps - 1)
                         for c in range(4):
