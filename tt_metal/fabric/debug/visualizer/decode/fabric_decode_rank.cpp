@@ -81,7 +81,7 @@ DecodedRouter decode_router(
     const CapturedRouter& captured = snapshot.get_router();
     const manifest::Router& router = *captured.router;
     DecodedRouter decoded{.ref = captured.ref, .path = captured.path, .router = captured.router};
-    const StreamRegisterFactsByRegister register_facts = collect_stream_register_facts(facts, captured.ref, router);
+    const StreamRegisterFactsByRegister register_facts = collect_stream_register_facts(facts, router);
     manifest::for_each_router_region(router, [&](std::string_view path, const auto& region) {
         const InterpretContext context = make_interpret_context(facts, routes, captured.ref, router, path);
         json region_decoded;
@@ -289,14 +289,11 @@ void analyze_uncredited_at_peer(DecodedRank& rank) {
             for (size_t channel = 0; channel < senders[vc].size(); ++channel) {
                 const std::optional<manifest::SenderChannelProducer>& producer = senders[vc][channel].producer;
                 const auto* sibling =
-                    producer.has_value() ? std::get_if<manifest::SiblingRouterRef>(&*producer) : nullptr;
+                    producer.has_value() ? std::get_if<manifest::SiblingRouter>(&*producer) : nullptr;
                 if (sibling == nullptr) {
                     continue;
                 }
-                const manifest::RouterRef producer_ref{
-                    .node = consumer.ref.node,
-                    .key = {.direction = sibling->direction, .routing_plane = consumer.ref.key.routing_plane}};
-                const DecodedRouter* producer_router = find_decoded_router(rank, producer_ref);
+                const DecodedRouter* producer_router = find_decoded_router(rank, sibling->router);
                 if (producer_router == nullptr) {
                     continue;
                 }
