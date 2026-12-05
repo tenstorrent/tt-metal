@@ -1,6 +1,6 @@
 # Task 1357 notes (old Eros, new step grid g31 against served, 10 seeds)
 
-State at 09:35 PST 2026-12-05 (run 4885). No tree change in this task (`no_push`).
+State at 09:39 PST 2026-12-05 (run 4885). No tree change in this task (`no_push`).
 
 ## Done
 - Rule, written before any clip of this job existed: `/home/smarton/fasth3/private/blur-olderos/RULE-GRID10.txt`
@@ -33,6 +33,11 @@ State at 09:35 PST 2026-12-05 (run 4885). No tree change in this task (`no_push`
   (`grid10/vb/list.txt`, through `fasth3-score --list`), the rule's rows (`measure1357.py`: noise, pf fur/whole, pose,
   head, first, pair, sheets) and `grid10/TABLE.txt` + `grid10/verdict.json`. It ends after the chain's `.done`, a last
   pass and the scoring, with `grid10/log/post.done`.
+- Milestone reports, detached at 09:38 PST: `prog1357.sh loop` (log `state/runs/4885/prog1357.log`): one
+  `ttp progress report result` per stage reached (clips, exports, rows, pairs, sheets, scores; markers in
+  `grid10/log/milestones.seen`) and a note at the four big ones, so obligation o496 has evidence while no model runs.
+  It ends with `grid10/log/post.done` or after 8 h.
+- Notes commit: 387454dfcf2f. Scripts: d6821c01e709, 745b5533390a, eccf26c4ec6a, then `prog1357.sh`.
 - Wait probe for the hand-off: `bash tt-project/t1357/wait1357.sh` (exit 0 once the post step ended or the chain died).
 
 ## Next step (the wake that follows)
