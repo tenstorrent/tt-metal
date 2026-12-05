@@ -78,8 +78,9 @@ sc4_rr_layout() {
 }
 
 # Kimi-K3's and Kimi-K3.1's stage layout for ${CONFIG}: <cache root> <cache model name> <8x4 slots> <checkpoint>.
-# The manifests describe a 4x4 stage: SP=4 on the mesh axis they name (K3's axis 1, K3.1's axis 0), 2560-token
-# chunks (640 tokens per chip), and the slots that layout fits. Runner and producer both read them.
+# The manifests describe a 4x4 stage: SP=4 on the mesh axis they name (K3.1's axis 0; K3's axis 1, the only one its 4x4
+# weight cache is built for), 2560-token chunks (640 tokens per chip), and the slots that layout fits. Runner and
+# producer both read them.
 kimi_layout() {
   CHUNK_SIZE=$(manifest_env PREFILL_CHUNK_SIZE)
   case "${CONFIG}" in
@@ -293,6 +294,14 @@ case "${MODEL}" in
       DFLASH_PCC_THRESHOLD="${PREFILL_DFLASH_PCC:-0.85}"
       PRODUCER_ENV="export PREFILL_DFLASH_PCC=${DFLASH_PCC_THRESHOLD};"
       TABLE_WAIT_DEFAULT=7200
+    elif [ "${VARIANT}" = _packed ]; then
+      # Four 2,560-token chunks per forward (kimi_k3_packed.json), as K3.1's packed variant below; 110 slots, under the
+      # ~118 the full SC4 pipeline's tightest stages (5-6) fit with four chunks' MoE buffers. 4x4 only.
+      case "${CONFIG}" in
+        sc1|sc4) ;;
+        *) echo "${MODEL} --variant packed runs the 4x4 configs (sc1, sc4) only" >&2; exit 2 ;;
+      esac
+      MANIFEST="${MANIFEST_DIR}/kimi_k3_packed.json"
     fi
     # 8x4 slots as #63502 measured them: 100, 34 with the drafter.
     kimi_layout "${PREFILL_TTNN_CACHE:-/mnt/weka/model-cache/scratch/moonshotai/Kimi-K3-Cache/Kimi-K3-Cache-prefill}" \
@@ -366,16 +375,17 @@ if [ -n "${VARIANT}" ]; then
   [ "${TAIL_GOLDEN}" = 1 ] || PRODUCER_ENV+=" export PREFILL_PCC_GOLDEN_LEN=${GOLDEN_LEN};"
   PRODUCER_ENV+=" export PREFILL_PRODUCER_MAX_REQUESTS=1; export PREFILL_PRODUCER_MULTI_TURN_PROB=0;"
   EXPECTED_TPS=""
-  if [ "${VARIANT}" = _packed ]; then
-    # Packed is gated on its own baseline (perf_baselines.json <model>/<config>_packed), and must measure
-    # something even before it has one.
-    PERF_CONFIG="${CONFIG}${VARIANT}"
-    REQUIRE_TPS=1
-  else
-    PERF_BASELINES=""
-    REQUIRE_TPS=0
-  fi
+  # Every variant is gated on its own baseline (perf_baselines.json <model>/<config><variant>, e.g. sc1_packed or
+  # sc4_rr_mtp_kv_share), and must measure something even before it has one.
+  PERF_CONFIG="${CONFIG}${VARIANT}"
+  REQUIRE_TPS=1
 fi
+# Kimi-K3's, Kimi-K3.1's and GLM-5.3's legs are all perf legs: one with no baseline fails (after reporting what it
+# measured, so the baseline can be taken from that run) rather than pass ungated.
+case "${MODEL}" in
+  kimi_k3|kimi_k3_1|glm53) REQUIRE_BASELINE="${PREFILL_REQUIRE_BASELINE:-1}" ;;
+  *) REQUIRE_BASELINE=0 ;;
+esac
 PRODUCER_ENV="export PREFILL_PRODUCER_MANIFEST='${MANIFEST}'; ${PRODUCER_ENV}"
 
 # Every stage but a 4x4 one runs SP on axis 0 only: SP on axis 1 of an 8x4 stage (SP=4, TP=8) has no chunk, slot count
@@ -892,7 +902,7 @@ if [ "${PROD_RC}" -eq 0 ]; then
 fi
 
 PERF_GATE_RC=0
-if [ "${REQUIRE_TPS}" = 1 ] || [ -n "${EXPECTED_TPS}" ] || [ -f "${PERF_BASELINES}" ]; then
+if [ "${REQUIRE_TPS}" = 1 ] || [ "${REQUIRE_BASELINE}" = 1 ] || [ -n "${EXPECTED_TPS}" ] || [ -f "${PERF_BASELINES}" ]; then
   # The summary normally runs in the EXIT trap, after this point; force it early so the gate has
   # a file to read. The trap's own call is a no-op once this one has run.
   emit_summary
@@ -915,7 +925,7 @@ if [ "${REQUIRE_TPS}" = 1 ] || [ -n "${EXPECTED_TPS}" ] || [ -f "${PERF_BASELINE
     "${PREFILL_SUMMARIES}/perf_json/${RUN_NAME}_${CONFIG}.json" \
     --table "${PERF_BASELINES}" --model "${MODEL}" --config "${PERF_CONFIG:-${CONFIG}}" --power "${PERF_POWER}" \
     --expected-tps "${EXPECTED_TPS}" --margin "${PREFILL_PERF_MARGIN:-}" \
-    --require "${REQUIRE_TPS}" 2>&1 | tee -a "${GATE_LOG}" || PERF_GATE_RC=$?
+    --require "${REQUIRE_TPS}" --require-baseline "${REQUIRE_BASELINE}" 2>&1 | tee -a "${GATE_LOG}" || PERF_GATE_RC=$?
 fi
 
 PCC_GATE_RC=0
