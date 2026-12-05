@@ -315,6 +315,12 @@ class Qwen4Generator:
             for a in ("tile_src", "shard_tiles", "kt", "nt", "wdtype", "wt"):
                 assert getattr(lm, a, None) is not None, ("lm_head", a)
             dense.setdefault(39, {})["lm_head"] = lm
+            # QWEN4_PREFILL_DENSE_SKIP="router,lm_head": those parts load from the prefill cache instead (bisecting)
+            for k in filter(None, os.environ.get("QWEN4_PREFILL_DENSE_SKIP", "").split(",")):
+                for d in dense.values():
+                    d.pop(k, None)
+                    if k == "bank":
+                        d.pop("bank_experts", None)
         self.pf = self.PF.Prefill(self.mesh, qsa=QsaPrefill(self.mesh, st), ple_dev=PleTableView(self.ds.ple_table),
                                   xp_banks=xp, dense_src=dense, opts=self.PF.Opts(xp=xp_mode, **_pf_opts()),
                                   buckets=GC.PREFILL_BUCKETS if PF_BUCKETS else None)  # fmt: skip
