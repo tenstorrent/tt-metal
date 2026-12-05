@@ -22,7 +22,21 @@ def _child():
         kw["ring_kb"] = int(os.environ["QMK_RING_KB"])
     if os.environ.get("QMK_RPB"):
         kw["rpb"] = int(os.environ["QMK_RPB"])
-    if os.environ.get("QMK_LANES"):  # scratch: the AR lane pair "x,y;x,y" (every AR stage of the program)
+    if os.environ.get("QMK_LANES") == "auto":  # scratch: the last two free cores of the first layer free_cores call
+        from models.autoports.qwen_qwen4_35b_a3b.tt.mk import far_stage, layer
+
+        orig, st = layer.free_cores, {}
+
+        def fc(b, exclude=()):
+            if "lanes" not in st:
+                free = orig(b, [c for c in exclude if tuple(c) not in {tuple(x) for x in far_stage.DEFAULT_LANES}])
+                st["lanes"] = tuple(free[-2:])
+                print(f"SWEEP auto lanes {st['lanes']} (free {len(free)})", flush=True)
+                far_stage.FabricAllReduceStage.__init__.__kwdefaults__["lanes"] = st["lanes"]
+            return orig(b, list(exclude) + list(st["lanes"]))
+
+        layer.free_cores = fc
+    elif os.environ.get("QMK_LANES"):  # scratch: the AR lane pair "x,y;x,y" (every AR stage of the program)
         from models.autoports.qwen_qwen4_35b_a3b.tt.mk import far_stage, layer
 
         lanes = tuple(tuple(int(v) for v in c.split(",")) for c in os.environ["QMK_LANES"].split(";"))
