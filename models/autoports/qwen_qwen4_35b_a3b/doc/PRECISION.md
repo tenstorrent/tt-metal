@@ -143,3 +143,10 @@ Every short-text bucket passes. Defects:
   (50-step windows: 80, 88, 92, 88, 84, 94%), i.e. no decode drift. The error is there from the first steps after the
   32K prefill, so it points at the state the long prefill writes (the generator's prefill logits are also off: KL 0.39
   at P200, 0.35 at P3000; under investigation by the generator agent).
+- Long defect localized (2026-12-05, `--build decode`, 3499aa5865d / 9ba9e798f2f): the same 32K context built by
+  teacher-forced decode (16-token prefill, then 32752 decode steps, 250 s) instead of prefill gives, on the same 299
+  positions, KL 0.0146 / top-1 94.31% (in bounds: 0.050 / 94.05%) vs prefill-built 0.058 / 87.6%. So the defect is the
+  long-context prefill's state; decode reading a 32K context is fine. State dumps for the per-layer diff (generator
+  agent): /home/ubuntu/bringup/ref/accuracy_tt/p16_decbuild/state_long.pt and p16_pfbuild/state_long.pt. Same run,
+  earlier positions (user text, decode-built, no v1 bound): 2-4K 0.095 / 94.4%, 4-8K 0.20 / 94.1%, 8-16K 0.73 /
+  83.8% (n 68), 16-32K 0.15 / 92.7%.
