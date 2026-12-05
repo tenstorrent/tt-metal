@@ -37,7 +37,8 @@ Order o497 (message id 3131, queued on 3193). No tree change, no device job. `no
   folder: `early-ov2.sharp.mp4`, `early-ov4.sharp.mp4` (51 frames, serving's export with the sharpen), the PNG,
   `time.json`, `tile-seconds.txt`, `SHA256.txt`.
 - What is left of the wobble (proposals in the hand-off, none started): the pulse at every latent-frame start
-  (5 of 17 frames; 18% of F), whose source (model's latents or the VAE's decode) is not known; the plain
+  (5 of 17 frames; 0.226 = 23% of F: 18% at the level of the other latent-frame starts plus the chunk start's own
+  4.4%), whose source (model's latents or the VAE's decode) is not known; the plain
   frame-to-frame change (77% of F); the sharpen (0.116).
 
 ## State before (07:20 PST 2026-12-05, run 4844)
