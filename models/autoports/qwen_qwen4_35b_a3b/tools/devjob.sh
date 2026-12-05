@@ -15,9 +15,13 @@ echo "[devjob] waiting for board lock ($NAME)" >&2
 # while a live priority job waits hands the lock back and retries.
 PD=/home/ubuntu/bringup/devjob.prio.d; mkdir -p $PD
 [ "${PRIO:-0}" = 1 ] && echo $$ > $PD/$$
+# aging: flock is not FIFO, so a non-priority job waiting longer than AGE_S (default 3600) becomes a priority job
+W0=$(date +%s); AGED=0
 while true; do
   flock 9
   [ "${PRIO:-0}" = 1 ] && break
+  if [ $AGED = 0 ] && [ $(( $(date +%s) - W0 )) -gt ${AGE_S:-3600} ]; then AGED=1; echo $$ > $PD/$$; echo "[devjob] aged into priority ($NAME)" >&2; fi
+  [ $AGED = 1 ] && break
   live=0; for f in $PD/*; do [ -e "$f" ] || continue; kill -0 "$(basename $f)" 2>/dev/null && live=1 || rm -f "$f"; done
   [ $live = 0 ] && break
   flock -u 9; sleep 3
