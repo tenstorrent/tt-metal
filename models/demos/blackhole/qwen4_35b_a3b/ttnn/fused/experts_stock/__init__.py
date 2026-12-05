@@ -470,6 +470,8 @@ def time_trace(mesh, fn, reps: int = 10, windows: int = 12, inner: int = 5, keep
     ttnn.synchronize_device(mesh)
     first_ms = (time.perf_counter() - t0) * 1e3
     del first  # not deallocate(): op_only returns the persistent combine buffer
+    fn()  # second warm call: sharded-L1 outputs land at new addresses once the first result is freed, cache that program too
+    ttnn.synchronize_device(mesh)
     tid = ttnn.begin_trace_capture(mesh, cq_id=0)
     outs = [fn() for _ in range(reps)]
     ttnn.end_trace_capture(mesh, tid, cq_id=0)
