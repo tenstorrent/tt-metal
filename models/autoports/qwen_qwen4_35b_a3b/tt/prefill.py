@@ -77,18 +77,20 @@ class Opts:
         self.gr_tail = True  # GR x = 1/4 sum sigmoid(u_b) n_b as one kernel (kernels/prefill/pf_grx)
         self.xp_items_dram = True  # experts kernel item lists from a DRAM table (fixed runtime args)
         self.xp_xrm = True  # experts kernel reads the x rows from the row-major activations (no gathered copy)
-        self.xp_split = False  # experts kernel: weights on RISC0, x rows + output rows on RISC1 (PFXP_SPLIT)
-        self.xp_wact = False  # experts kernel (with xp_split): routing weight on the act rows before D (PFXP_WACT)
+        # xp_split / xp_wact / xp_shared / gr_head / gr_mid on by default after pf_val2-4 (layer goldens, l1, gengold
+        # P200 / P3000 not worse, 32K -5%, 4K -6%); QWEN4_PF_OPTS=xp_split=0,... reverts
+        self.xp_split = True  # experts kernel: weights on RISC0, x rows + output rows on RISC1 (PFXP_SPLIT)
+        self.xp_wact = True  # experts kernel (with xp_split): routing weight on the act rows before D (PFXP_WACT)
         # shared expert as bank slot 256 inside the experts kernel (9th slab; its gate applied in the combine): no
         # shared-expert ttnn ops, no sh_gu / sh_dn gather or copy
-        self.xp_shared = False
+        self.xp_shared = True
         # top-8 of the fp32 router logits on device (ttnn.topk fp32, stable): reads back 8 values + 8 ids per token
         # instead of the 256 logits (host: softmax of the 8)
         self.route_dev = True
         self.gr_norm_w = False  # GR head: rms_norm with the fp32 (1 + hcw) weight (else rms_norm then multiply)
-        self.gr_head = False  # GR head as one kernel (kernels/prefill/pf_grh: 4 norms x scale -> n fp32 + n16 concat)
+        self.gr_head = True  # GR head as one kernel (kernels/prefill/pf_grh: 4 norms x scale -> n fp32 + n16 concat)
         self.gr_mid = (
-            False  # GR middle as one kernel (kernels/prefill/pf_grm: d -> h16 = silu(d / 4), c = 2 sigmoid(d / 4))
+            True  # GR middle as one kernel (kernels/prefill/pf_grm: d -> h16 = silu(d / 4), c = 2 sigmoid(d / 4))
         )
         self.topology = ttnn.Topology.Linear
         for k, v in kw.items():
