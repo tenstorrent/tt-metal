@@ -5911,9 +5911,19 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   at NOC_LOW: one flit per credit loop) by more. A closed form for the time-averaged occupancy (or the cycle model in the
   planner, C++ and pyref alike) would make the price exact and allow a per-plan request depth (measured to remove the
   loss).
-- **ISR-9 (open, round 5, found by the ISR-6 grid probe; not from ISR-6): BANDS c1 / c2 over-priced on a prepared bf16
-  HiFi4 strip weight at M 64.** K 3072 N 3072, Galaxy a09u20: c1 41.45 / c2 42.13 us measured, priced 47.13 / 45.00
-  (DRAM I/O; L1 I/O 40.71 / 41.11 vs 46.48 / 44.47); the DRAM-I/O pick is 1D at 44.50 (priced 44.58), 7 % above c1.
+- **ISR-9 (open, round 5, found by the ISR-6 grid probe; not from ISR-6): the 75 W clock of BANDS streams on prepared
+  strip weights.** bf16 HiFi4 K 3072 N 3072 M 64, Galaxy (a09u20 / a08u02, jobs 257830 / 258068, stamped AICLK): c1 41.52 us
+  at 1.188 GHz, priced 47.14 at 1.056; c2 42.26 at 1.177, priced 45.00 at 0.984. The cycle model is right at the
+  measured clock (simulate at 1.188 / 1.177: 43.7 / 42.6 us); the miss is the clock: the busy-cycle activity
+  (busy_cyc + DRAM_CYC_PER_B x DRAM bytes + NOC_CYC_PER_B x NoC bytes) put through the 75 W contour (GLX_DEFAULT, a
+  compute-saturated probe) gives 0.95 / 0.91 GHz at the measured activity. The measured clocks map back to 14-37 % less
+  activity than priced (bf8 LoFi M 64 +14 %, bf16 HiFi2 +37 %, HiFi4 +23 %; M 32 HiFi4 runs at 1.346, priced 1.231):
+  no single coefficient (the DRAM term alone would fit HiFi2 / HiFi4 and not LoFi). Next: the BANDS kernels' power per
+  busy cycle and per DRAM byte at 75 W measured directly (forced AICLK, true power: the tt_umd arc_msg 0x33 method), not
+  inferred from these clocks. Not priced (no fitted factor); the pick it costs: DRAM I/O 1D 44.50 vs c1 41.52 (7 %).
+  The same probe (`fp_model/isr6/exa/258068/isr6_grid_g3.jsonl`) also shows ISR-6's c3 price high on prepared strips
+  (c3 measured 47.44 / 42.62 / 25.86 / 43.32 for bf16 HiFi4 M 64 / M 32, bf8 LoFi M 64, bf16 HiFi2 M 64; the model at
+  the measured clock 51.85 / 49.25 / 36.47 / 50.09): ISR-8; no pick depends on it (c3 is not picked there).
 - **ISR-4: the swap variant with small strided pieces.** kv512_bf4 k2 swap (weights on NoC1) measures 10.89 vs 9.05
   unswapped and the model priced it 8.14 with REQ_A_RD on NoC1; NoC1 reads keep REQ_A_CYC 5 (no NoC1 measurement).
 
