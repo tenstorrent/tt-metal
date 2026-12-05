@@ -8,6 +8,7 @@ copied into `reference/`. The device side, load and encode, is `test_media_encod
 from __future__ import annotations
 
 import json
+import os
 import pickle
 import subprocess
 import sys
@@ -21,11 +22,20 @@ from PIL import Image
 from models.experimental.kimi_k3_moonvit_v2.reference.checkpoint import CHECKPOINT_ENV
 from models.experimental.kimi_k3_moonvit_v2.reference.kimi_k3_vision_processing import KimiK3VisionProcessor
 from models.experimental.kimi_k3_moonvit_v2.service import format as media_format
-from models.experimental.kimi_k3_moonvit_v2.service.media import KimiK3Media, _stub_rows, tokenizer_source
+from models.experimental.kimi_k3_moonvit_v2.service.media import (
+    TOKENIZER_FILES,
+    KimiK3Media,
+    _stub_rows,
+    tokenizer_source,
+)
+from models.experimental.kimi_k3_moonvit_v2.tests.test_image_prep import NON_RGB, NON_RGB_IDS, mode_image
 from models.experimental.kimi_k3_moonvit_v2.tests.common import MEDIA_CONFIG, MEDIA_PAD, random_array
 from models.experimental.kimi_k3_moonvit_v2.tt.image_prep import pixels_to_patches
 from models.experimental.kimi_k3_moonvit_v2.tt.vision_model import check_output_rows
 
+pytestmark = pytest.mark.skipif(
+    not os.environ.get(CHECKPOINT_ENV), reason=f"set ${CHECKPOINT_ENV} to a Kimi-K3 checkpoint folder"
+)
 REFERENCE_DIR = Path(__file__).parents[1] / "reference"
 TEXT_HIDDEN = 7168
 
@@ -63,7 +73,7 @@ def test_expansion_matches_hf_prompt():
     the ids HF gets from the same chat with its processor's image prompts, each <|media_pad|> widened to the image's
     embeddings as the model does."""
     media = KimiK3Media(MEDIA_CONFIG)
-    tokenizer = media.tokenizer
+    tokenizer = hf_tokenizer()
     # (height, width): unresized, padded, resized by the side limit, and sizes whose digits cross 3-digit groups.
     items = [media.prepare("image", random_array(*hw)) for hw in [(1080, 1920), (20, 33), (300, 8000), (1, 1)]]
     content = [{"type": "image_url", "image_url": {"url": f"file://{i}.png"}} for i in range(len(items))]
@@ -81,19 +91,58 @@ def test_expansion_matches_hf_prompt():
     assert ours == hf_ids
 
 
-def test_tokenizer_source(monkeypatch):
-    """The local checkpoint folder when $KIMI_K3_HF_MODEL names one, else the Hugging Face repo."""
-    monkeypatch.delenv(CHECKPOINT_ENV, raising=False)
-    assert tokenizer_source() == "moonshotai/Kimi-K3"
-    monkeypatch.setenv(CHECKPOINT_ENV, "/weights/Kimi-K3")
-    assert tokenizer_source() == "/weights/Kimi-K3"
+def hf_tokenizer():
+    """The checkpoint's own tokenizer, which runs its `tokenization_kimi.py`."""
+    from transformers import AutoTokenizer
+
+    return AutoTokenizer.from_pretrained(os.environ[CHECKPOINT_ENV], trust_remote_code=True, local_files_only=True)
+
+
+def test_tokenizer_matches_the_checkpoints_own():
+    """KimiTokenizer, built from the data files, gives the ids of the checkpoint's own tokenizer: image prompts of
+    many sizes, text around special tokens, and every special token's id."""
+    ours, hf = KimiK3Media(MEDIA_CONFIG).tokenizer, hf_tokenizer()
+    rng = np.random.default_rng(0)
+    sizes = [(1, 1), (999, 1000), (1889, 7377), (65536, 100000), *rng.integers(1, 20000, (500, 2)).tolist()]
+    texts = [KimiK3VisionProcessor.make_image_prompt(width, height) for width, height in sizes]
+    texts += ["", "hello <|media_pad|> world\n", "图像 1x2", "<|im_end|>[EOS]<|reserved_token_163700|>"]
+    for text in texts:
+        assert ours.encode(text) == hf.encode(text), text
+    for token, token_id in ours.special_tokens.items():
+        assert hf.convert_tokens_to_ids(token) == token_id, token
+
+
+def test_tokenizer_source(monkeypatch, tmp_path, expect_error):
+    """The folder given, else the one $KIMI_K3_HF_MODEL names; an error, not a download, when a file is missing."""
+    for name in TOKENIZER_FILES:
+        (tmp_path / name).touch()
+    other = tmp_path / "other"
+    other.mkdir()
+    (other / "tiktoken.model").touch()
+    monkeypatch.setenv(CHECKPOINT_ENV, str(other))
+    assert tokenizer_source(str(tmp_path)) == str(tmp_path)
+    with expect_error(FileNotFoundError, f"{other} has no tokenizer_config.json"):
+        tokenizer_source()
+    monkeypatch.setenv(CHECKPOINT_ENV, str(tmp_path))
+    assert tokenizer_source() == str(tmp_path)
+    monkeypatch.delenv(CHECKPOINT_ENV)
+    with expect_error(ValueError, "no checkpoint folder for Kimi's tokenizer: pass weights_path or set"):
+        tokenizer_source()
+
+
+def test_constructor_takes_the_checkpoint_folder(monkeypatch):
+    """`weights_path` alone is enough: the tokenizer loads with $KIMI_K3_HF_MODEL unset."""
+    folder = os.environ[CHECKPOINT_ENV]
+    monkeypatch.delenv(CHECKPOINT_ENV)
+    media = KimiK3Media(MEDIA_CONFIG, weights_path=folder)
+    assert media.tokenizer.special_tokens["<|media_pad|>"] == MEDIA_PAD
 
 
 def test_constructor_loads_the_tokenizer(expect_error):
     """The constructor loads the tokenizer, once per process, and checks it against config.json's placeholder."""
     media = KimiK3Media(MEDIA_CONFIG)
     assert media.tokenizer is KimiK3Media(MEDIA_CONFIG).tokenizer
-    assert media.tokenizer.convert_tokens_to_ids("<|media_pad|>") == MEDIA_PAD
+    assert media.tokenizer.special_tokens["<|media_pad|>"] == MEDIA_PAD
     with expect_error(ValueError, "to 163605, config.json's media_placeholder_token_id is 163606"):
         KimiK3Media({**MEDIA_CONFIG, "media_placeholder_token_id": MEDIA_PAD + 1})
 
@@ -111,6 +160,21 @@ def test_constructor_loads_the_tokenizer(expect_error):
 def test_prepare_rejects(expect_error, kind, array, message):
     with expect_error(ValueError, message):
         KimiK3Media(MEDIA_CONFIG).prepare(kind, array)
+
+
+@pytest.mark.parametrize("size", [(100, 57), (8000, 300)], ids=["100x57", "8000x300_resized"])
+@pytest.mark.parametrize("mode, transparency", (("RGB", False), *NON_RGB), ids=["RGB", *NON_RGB_IDS])
+def test_prepare_image_matches_hf(processor, mode, transparency, size):
+    """prepare_image takes the decoded image in its own mode and matches HF for every mode, resized or not; the
+    item outlives the image."""
+    image = mode_image(mode, *size, transparency=transparency)
+    hf = processor.preprocess([{"type": "image", "image": image.copy()}])
+    media = KimiK3Media(MEDIA_CONFIG)
+    item = media.prepare_image(image)
+    image.close()
+    assert (item.width, item.height) == size and item.pixels.shape[2] == 3
+    pixel_values, grid_thws = pixels_to_patches(item.pixels, media.config)
+    assert torch.equal(grid_thws, hf["grid_thws"]) and torch.equal(pixel_values, hf["pixel_values"])
 
 
 def test_prepare_takes_read_only_and_flipped_images():
@@ -137,7 +201,7 @@ def test_image_pickles_out_of_band():
 
 def test_prepare_does_not_import_ttnn():
     """The constructor, prepare and stored_nbytes run where the service prepares images, which may have no ttnn
-    (expansion too; the constructor imports only transformers and the tokenizer). A fresh interpreter, since this one
+    (expansion too; the constructor imports only tiktoken). A fresh interpreter, since this one
     has ttnn imported already."""
     code = (
         "import sys, numpy as np\n"
