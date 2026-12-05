@@ -164,7 +164,27 @@ and the prefill-built 32K state check; then flip the default. Upstream op fix: R
 With the fix: layer goldens 0/1/3 pass unchanged; speed 32K 4.081 vs 4.083 s (gdn profiled 0.443 vs 0.445), 4K
 0.569 vs 0.596 (all stages slower in that run; repeat pending). Numbers above are the patched op; the model-folder
 copy is to be checked against them in job7 (bounds for the prefill-built 32K state: 0.007 / 0.023 / 0.021).
-Hours: est 3-4, actual so far ~4 (model-folder copy ~1).
+Model-folder copy, measured (job7, job8, job11):
+- tests/test_gdn_long: 32K layer-0 S rel 0.0300 stock vs 0.00396 ours, the patched op's numbers exactly. Padded calls
+  (S < Sp, garbage tile padding) and carried state: ours vs stock o rel 1.4e-3, (dl - 1) vs torch 1.4e-8.
+- Layer goldens 0/1/3 pass. Layer 0 core_out rel is 2.1e-2 stock vs 5.5e-3 ours (S=2048 in 1024-token chunks,
+  also padded); stream_out is unchanged.
+- End to end, tests/test_gdn_state_long: the long_B1 32K prompt through Prefill layers 0..2, chip-0 S vs fp32.
+  Stock L0 / L1 / L2 0.032 / 0.119 / 0.196 (the generator's prefill-built numbers). Ours 0.010 / 0.011 / 0.010.
+  L1 and L2 are within their bounds; L0 is above 0.007, but stock is already 0.0158 at 2K (bf16 projections).
+- Gengold --prefill-only, default vs ours: P200 mean KL 0.017 vs 0.039 (top-1 9/9 vs 6/9); P3000 0.37 vs 1.54.
+  Single-position KL is dominated by amplified rounding: the same P3000 prompt gives 0.055 vs 0.304 by call chunking
+  alone (see below). The arbiter is the multi-position a1 long score.
+- Speed: 32K 4.018 -> 4.263 s (gdn 0.441 -> 0.659 profiled); 4K 0.565 -> 0.582 s. The cost is the plain, non-mcast
+  reader and the (dl - 1) I tensor in DRAM: about 1.8 ms per layer-call at 8192.
+Chunk invariance (tests/test_chunk_inv.py, long_B1[:2048], 512 vs 1024): rounding, not a defect.
+- L0 is bitwise equal through blk.y. The first difference is stream_mid after the reduce-scatter (rel 2.6e-4) on
+  rows whose chip changes with the chunk size (token-split rows).
+- MoE top-k near-ties then flip (49 rows in L0, 139 in L1) and amplify the difference through the layers (40-layer
+  logits pcc 0.957 at 3000 tokens).
+- PLE n-grams are bitwise equal at chunk starts.
+- S vs fp32 is the same for chunks 512 / 1024 / 2048 (L0 0.0158, L1 0.044, L2 0.0276).
+Hours: est 3-4, actual so far ~6.5 (model-folder copy ~1, gate and diagnosis ~1.5).
 
 ## Roofline per run_spec prefill length (pf_roof, HEAD 345dc451d08, one chunk, device PLE, all defaults)
 FPU floor: tools/roofline.py (busiest chip, 110 cores, 1350 MHz, HiFi2; the Floors table above). Time by part: a
@@ -221,7 +241,7 @@ At 4096: experts path 0.255, GR + inject 0.177, QSA 0.129, GDN 0.080, CCL 0.067,
 | GR head kernel (pf_grh) + GR middle kernel (pf_grm) + tests | 2 | 2.5 |
 | validation jobs, pad-count question, test fixes (bucket head=True, layer --bucket) | 0.5 | 1 |
 | GR head batching (G=4), per-option attribution, defaults flip, warm continuation probe | 1 | 1.5 |
-| GDN 32K state defect: references, emulation, op kernel fix, device validation, model-folder copy | 3-4 | ~4 (open) |
+| GDN 32K state defect: references, emulation, op kernel fix, device validation, model-folder copy, chunk invariance | 3-4 | ~6.5 (open) |
 
 ## QSA prefill attention (owner: QSA prefill agent; tt/qsa_prefill.py, tt/qsa_prefill_weights.py, kernels/prefill/qsa_pf_*, tests/test_qsa_prefill.py)
 - Call: `QsaPrefill(mesh, state)(L, x, slot=, pos0=, S=)` (or `qsa_prefill(L, x, slot=, pos0=, S=, state=, weights=)`),
