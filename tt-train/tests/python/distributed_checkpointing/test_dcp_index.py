@@ -44,7 +44,7 @@ from ttml.distributed_checkpointing._index import (
     write_header,
     write_index,
 )
-from ttml.distributed_checkpointing._layouts import Pad, fused_segments
+from ttml.distributed_checkpointing._layouts import FusedSegments, Pad, fused_segments
 from ttml.distributed_checkpointing._topology import Label, Placement, dist_coords
 
 
@@ -104,6 +104,7 @@ def _index() -> Index:
                 ChunkRecord(Box((0, 0, 32, 0), (1, 1, 32, 16)), 1, 0, 2048, 0x00000001),
             ],
             tp_split=(1, 1, 2, 1),
+            fused=FusedSegments(2, ("q", "k", "v"), (32, 16, 16)),
         ),
     }
     files = [FileRecord(data_file_name(0, 0, c), 8192, 0, 0, c) for c in dist_coords((2, 2))]
@@ -135,6 +136,9 @@ def test_index_round_trips_through_json_with_columnar_chunks():
     assert decoded.scalars == index.scalars and type(decoded.scalars["optimizer/amsgrad"]) is bool
     assert decoded.live_key_map()["model/Llama/tok_emb/weight"] == "model/Llama/fc/weight"
     assert all(entry["tp_split"] == [1, 1, 2, 1] for entry in encoded["state"].values()), "every entry records it"
+    qkv = encoded["state"]["model/Llama/blocks/0/attention/qkv_linear/weight"]
+    assert qkv["fused"] == {"dim": 2, "names": ["q", "k", "v"], "sizes": [32, 16, 16]}
+    assert "fused" not in encoded["state"]["model/Llama/fc/weight"], "only a fused weight records segments"
     # The three entries share one label: the index holds it once and the entries point at it.
     assert len(encoded["labels"]) == 1 and all(entry["label"] == 0 for entry in encoded["state"].values())
     assert len({id(entry.label) for entry in decoded.entries.values()}) == 1, "decoded once, shared"
@@ -208,6 +212,30 @@ def test_malformed_shapes_and_chunk_boxes_are_refused(field, value, message, exp
     entry = encoded["state"]["model/Llama/fc/weight"]
     (entry["chunks"] if field in ("offsets", "sizes", "file") else entry)[field] = value
     with expect_error(CheckpointError, "index entry 'model/Llama/fc/weight': " + message):
+        Index.from_json(encoded)
+
+
+@pytest.mark.parametrize(
+    "fused, message",
+    [
+        (
+            {"dim": 2, "names": ["q", "k", "v"], "sizes": [32, 16, 8]},
+            r"fused segments \[q 32, k 16, v 8\] on dim 2 do not fit its global shape \[1, 1, 64, 16\]",
+        ),
+        ({"dim": 5, "names": ["q", "k", "v"], "sizes": [32, 16, 16]}, r"fused segments .* on dim 5 do not fit its"),
+        ({"dim": 2, "names": ["q", "k"], "sizes": [32, 16, 16]}, "malformed fused segments"),
+        (
+            {"dim": 2, "names": ["q", "q", "v"], "sizes": [32, 16, 16]},
+            r"malformed fused segments .*: segment names \['q', 'q', 'v'\] repeat a name",
+        ),
+        ([2, ["q", "k", "v"], [32, 16, 16]], "malformed fused segments"),
+        (None, "malformed fused segments"),
+    ],
+)
+def test_malformed_fused_segments_are_refused(fused, message, expect_error):
+    encoded = json.loads(json.dumps(_index().to_json()))
+    encoded["state"]["model/Llama/blocks/0/attention/qkv_linear/weight"]["fused"] = fused
+    with expect_error(CheckpointError, r"index entry 'model/Llama/blocks/0/attention/qkv_linear/weight': " + message):
         Index.from_json(encoded)
 
 

@@ -4,6 +4,7 @@
 
 from typing import Callable, Sequence
 import math
+import operator
 
 import ttnn
 import ttml
@@ -25,6 +26,35 @@ def _input_layout_error(layer: str, x, expected: str, cluster_axis: int) -> Valu
         f"{layer} takes its input {expected} across mesh axis {ttml.mesh().axis_names[cluster_axis]!r}, but the input "
         f"is laid out as {ttml.Sharding.from_tensor(x).describe()}"
     )
+
+
+def _named_segments(fused_segments) -> tuple[tuple[str, int], ...] | None:
+    """``fused_segments`` as ``((name, size), ...)``. Only recorded here: ``ttml.distributed_checkpointing`` checks the
+    names and sizes against the weight whenever it plans a checkpoint."""
+    if fused_segments is None:
+        return None
+    segments = []
+    try:
+        for name, size in fused_segments:
+            segments.append((name, size))
+    except (TypeError, ValueError):
+        raise ValueError(
+            f"fused_segments {fused_segments!r} must name every segment: ((name, size), ...), e.g. "
+            f"(('q', 4096), ('k', 1024), ('v', 1024))"
+        ) from None
+    try:
+        return tuple((name, operator.index(size)) for name, size in segments)
+    except TypeError:
+        raise ValueError(f"fused_segments {fused_segments!r}: every segment's size must be an int") from None
+
+
+def _declare_fused(weight: Parameter, bias: Parameter | None, segments: tuple[tuple[str, int], ...] | None) -> None:
+    """Record a fused weight's segments on it (output rows, dim 2) and on its bias (dim 3)."""
+    if segments is None:
+        return
+    weight.checkpoint_layout = {"fused": (2, segments)}
+    if bias is not None:
+        bias.checkpoint_layout = {"fused": (3, segments)}
 
 
 def replicate_for_tp(x, cluster_axis: int, sequence_parallel: bool):
@@ -80,7 +110,12 @@ def gather_features(x, cluster_axis: int):
 
 
 class LinearLayer(AbstractModuleBase):
-    """Fully-connected linear layer: y = x @ W^T + b."""
+    """Fully-connected linear layer: y = x @ W^T + b.
+
+    Args:
+        fused_segments: When the layer fuses several projections into one weight, each segment's name and output
+            size, in row order; see ``ColumnParallelLinear``.
+    """
 
     def __init__(
         self,
@@ -89,11 +124,13 @@ class LinearLayer(AbstractModuleBase):
         has_bias: bool = True,
         weight_init: Callable | None = None,
         bias_init: Callable | None = None,
+        fused_segments: Sequence[tuple[str, int]] | None = None,
     ) -> None:
         super().__init__()
 
         self.in_features = in_features
         self.out_features = out_features
+        self.fused_segments = _named_segments(fused_segments)
 
         if weight_init is None:
             k = math.sqrt(1.0 / in_features)
@@ -110,11 +147,12 @@ class LinearLayer(AbstractModuleBase):
             self.bias = Parameter(bias_init(bias_shape))
         else:
             self.bias = None
+        _declare_fused(self.weight, self.bias, self.fused_segments)
 
     def __reduce__(self):
         return (
             self.__class__,
-            (self.in_features, self.out_features, self.bias is not None),
+            (self.in_features, self.out_features, self.bias is not None, None, None, self.fused_segments),
             self.__getstate__(),
         )
 
@@ -155,13 +193,16 @@ class ColumnParallelLinear(AbstractModuleBase):
             the matmul. Otherwise the input must be replicated.
         axis_name: Mesh axis used for tensor parallelism.
         fused_segments: When the layer fuses several projections into one weight
-            (``[Q | K | V]``, ``[gate | up]``), the global output size of each
-            segment in order. Each segment is split evenly across the TP shards and
+            (``[Q | K | V]``, ``[gate | up]``), each segment's name and global output
+            size, in row order: ``(("q", 4096), ("k", 1024), ("v", 1024))``. Name each
+            segment for the projection it holds, in the order the op that consumes the
+            output reads them. Each segment is split evenly across the TP shards and
             shard ``d`` holds piece ``d`` of every segment, so the full weight's row
             order ``[Q_0 | K_0 | V_0 | Q_1 | ...]`` depends on the TP size. The
-            declaration is recorded on the parameters so ``ttml.distributed_checkpointing``
-            can reshard the weight across TP sizes; without it a checkpoint of a
-            fused weight loads correctly only onto the same TP size.
+            declaration is recorded on the parameters, so ``ttml.distributed_checkpointing``
+            can reshard the weight across TP sizes, and refuses to load a checkpoint
+            whose segments are named or ordered differently; without it a checkpoint
+            of a fused weight loads correctly only onto the same TP size.
     """
 
     def __init__(
@@ -174,7 +215,7 @@ class ColumnParallelLinear(AbstractModuleBase):
         gather_output: bool = False,
         sequence_parallel: bool = False,
         axis_name: str = "tp",
-        fused_segments: Sequence[int] | None = None,
+        fused_segments: Sequence[tuple[str, int]] | None = None,
     ) -> None:
         super().__init__()
 
@@ -184,8 +225,7 @@ class ColumnParallelLinear(AbstractModuleBase):
         self.sequence_parallel = sequence_parallel
         self.axis_name = axis_name
         self.cluster_axis = ttml.mesh().axis_index(axis_name)
-        # The declaration is only recorded here; ttml.distributed_checkpointing checks it when a checkpoint is planned.
-        fused_segments = tuple(int(s) for s in fused_segments) if fused_segments is not None else None
+        fused_segments = _named_segments(fused_segments)
 
         if weight_init is None:
             k = math.sqrt(1.0 / in_features)
@@ -198,17 +238,14 @@ class ColumnParallelLinear(AbstractModuleBase):
         mesh = ttml.mesh()
         weight_mapper = mesh.axis_mapper(axis_name, tdim=2)
         self.weight = Parameter(weight_init(weight_shape, mapper=weight_mapper))
-        if fused_segments is not None:
-            self.weight.checkpoint_layout = {"fused": (2, fused_segments)}
 
         if has_bias:
             bias_shape = (1, 1, 1, out_features)
             bias_mapper = mesh.axis_mapper(axis_name, tdim=3)
             self.bias = Parameter(bias_init(bias_shape, mapper=bias_mapper))
-            if fused_segments is not None:
-                self.bias.checkpoint_layout = {"fused": (3, fused_segments)}
         else:
             self.bias = None
+        _declare_fused(self.weight, self.bias, fused_segments)
 
     def forward(self, x):
         x = replicate_for_tp(x, self.cluster_axis, self.sequence_parallel)
