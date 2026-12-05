@@ -11,6 +11,7 @@
 #include <optional>
 #include <span>
 #include <tt-metalium/utils/work_split.hpp>
+#include <tt-metalium/experimental/work_split.hpp>
 #include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
 #include <tt-metalium/workload/mesh_workload.hpp>
@@ -24,9 +25,25 @@ using namespace tt::tt_metal;
 
 namespace ttnn::prim {
 
-bool SliceTileProgramFactory::batch_ring_fits_l1(const Tensor& input) {
-    // Sized for the largest ring, not for this call's, so that the answer does not depend on the work split.
-    return 2 * uint64_t{max_batch_bytes} <= ttnn::operations::core::usable_program_l1_capacity(input.device());
+bool SliceTileProgramFactory::batches_tiles(const SliceParams& args, const SliceInputs& tensor_args) {
+    auto* device = tensor_args.input.device();
+    if (device->arch() != tt::ARCH::QUASAR) {
+        return false;
+    }
+    // The batch bookkeeping costs a few dozen DM instructions, which a core with fewer tiles does not win back.
+    constexpr uint32_t min_tiles_per_core_to_batch = 8;
+    const uint32_t num_output_tiles =
+        SliceDeviceOperation::compute_output_specs(args, tensor_args).padded_shape().volume() / TILE_HW;
+    const auto grid = device->compute_with_storage_grid_size();
+    const uint32_t num_cores = args.sub_core_grids.has_value() ? args.sub_core_grids->num_cores() : grid.x * grid.y;
+    const uint32_t tiles_on_busiest_core =
+        tt::tt_metal::experimental::split_work_to_cores_counts(num_cores, num_output_tiles).units_per_leading_core;
+    if (tiles_on_busiest_core < min_tiles_per_core_to_batch) {
+        return false;
+    }
+    // L1 is asked last, so that the answer, and with it the program hash, does not change with L1 for a program
+    // that keeps the one-tile path anyway. The check is sized for the largest ring, not for this call's.
+    return 2 * uint64_t{max_batch_bytes} <= ttnn::operations::core::usable_program_l1_capacity(device);
 }
 
 ttnn::device_operation::ProgramArtifacts SliceTileProgramFactory::create_program_artifacts(
@@ -56,20 +73,18 @@ ttnn::device_operation::ProgramArtifacts SliceTileProgramFactory::create_program
 
     // --- Dataflow buffer ---
     // Quasar's single NoC charges the full read latency at every barrier and its DM harts are issue-bound on
-    // 2 KB transfers, so there one barrier covers a batch of tiles and the ring holds two batches. The batch
-    // bookkeeping costs a few dozen DM instructions, so the program takes the batched path only when its busiest
-    // core holds 8 or more tiles; a core below that then runs one short batch. The batch is at most 32 KB of tiles
+    // 2 KB transfers, so there one barrier covers a batch of tiles and the ring holds two batches. The program
+    // takes the batched path only when its busiest core holds enough tiles to win back the batch bookkeeping
+    // (batches_tiles()); a core below that then runs one short batch. The batch is at most 32 KB of tiles
     // (16 bfloat16 tiles, 8 float32 tiles), so the bytes in flight behind one barrier stay fixed rather than growing
     // with the tensor or the element size: a DRAM tensor is read and written through the same DRAM links, and
     // larger bursts of one kind hold the other back. The batched kernels sync the ring explicitly, which needs
     // implicit sync off. The ring is far larger than the two tiles of the one-tile path, so when tensors leave too
     // little L1 for it the program keeps the one-tile path. WH/BH always keep the one-tile path, which leaves
     // their kernels and build inputs unchanged.
-    constexpr uint32_t min_tiles_per_core_to_batch = 8;
     const uint32_t max_tiles_per_batch = std::max<uint32_t>(max_batch_bytes / single_tile_size, 1);
     const uint32_t max_tiles_per_core = std::max(num_tiles_per_core_group_1, num_tiles_per_core_group_2);
-    const bool batch_tiles = device->arch() == tt::ARCH::QUASAR && max_tiles_per_core >= min_tiles_per_core_to_batch &&
-                             batch_ring_fits_l1(input);
+    const bool batch_tiles = batches_tiles(args, tensor_args);
     const uint32_t tiles_per_batch = batch_tiles ? std::min(max_tiles_per_core, max_tiles_per_batch) : 1;
     uint32_t num_input_tiles = 2 * tiles_per_batch;
 
