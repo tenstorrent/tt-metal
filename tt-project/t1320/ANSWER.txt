@@ -1,0 +1,84 @@
+ErosMax sign-text wobble: does it sit at the VAE chunk joins, and does the chunk-join fix change it
+Task #1320, order o497 (message id 3131). Written 04:30 PST 2026-12-05. Rule: RULE-WOBBLE.txt (written before any row).
+
+Clip: hedgehog ex4, seed 44, 10 s, 1344x768, ErosMax v1t, all rendered on blx04. Window: the sign text
+(192 px at x 1150, y 300). Number F: mean change of a pixel from one frame to the next after the frame's mean
+change is taken out, frames 24 on. Every figure below is on first.py's grey scale; the same rows on the stored
+Y plane (true units, 1.164 times lower) are in the tables. Tool for every row: tt-project/t1320/wobble1320.py,
+sha256 55f681526ffe08e9b1f11fa52170a0e6e9a2905b5a4f37e07e0ee5b7fb7fdbd9; it gives the same line as
+/home/smarton/chat-run/first.py (sha256 c743bdcf3acccc86d1cab40ae5e9ca2c4ad0267e5f4d373be06b69635b870c8f).
+
+THE ANSWER IN THE ORDER'S WORDS
+
+Cause: known in part.
+- The wobble sits at the chunk joins only partly, and the part that does is not made by the join code.
+  One pass 6 forwards, lossless frames: F 1.011 against LightX2V 0.792, excess 0.219. The join frames (17k, 17k+1,
+  17k+3) carry 0.106 of it (49%; rule line "partly"). On the x264 exports they carry 29% (0.107 of 0.365 raw,
+  0.115 of 0.393 with the sharpen). Two passes: 45% lossless, 36% raw.
+- Of that 0.106, 0.103 is a jump at the first two frames of every 17-frame chunk. It is the VAE's own: the
+  authors' VAE shows it on a still picture (task #1254). Smaller pulses sit where each latent group starts
+  (17k+5, +9, +13). The cross-fade frame, the only thing the join code makes, carries 0.003.
+- Cause terms of the rule, as shares of the excess over LightX2V on the export as served (0.393):
+    the model's own frames between the joins   0.160  41%   the largest: the cause is in the model's own frames
+    the export sharpen (unsharp 0.5)           0.116  30%
+    the join frames                            0.106  27%   (VAE's jump 26%, the join code's fade 1%: not a cause)
+    the x264 encoder                          -0.432        it lowers the number: not a cause
+  Beside it: the encoder removes more from LightX2V (0.792 to 0.214) than from ErosMax (1.011 to 0.579), so the
+  excess over LightX2V grows through the export: 0.219 lossless, 0.365 raw, 0.393 with the sharpen. On the export
+  as served, 0.326 of the 0.393 sits between the join frames and 0.067 at them.
+
+Fix in hand: the chunk-join fix (ltx-rt 988af3f8762d) does not change the wobble.
+- Measured on the stream shape (first+last frame, one pass 4 Euler forwards), same latents (sha aaceb484c11d1c71)
+  decoded on a tree with the old join (51a4e808fa4c, blx04 job 553) and on one with the new join (1f60777b73a1,
+  blx04 job 720). Every frame outside the fade frames is byte-equal, so the pair differs only by the join.
+    lossless frames              1.001 to 0.999   -0.1%
+    x264 raw                     0.554 to 0.548   -1.1%
+    x264 with the sharpen        0.679 to 0.675   -0.6%   (what a stream user gets)
+  Rule line: under 3% is "does not change it". The fade frame 17k+3 itself falls 9% lossless and 16% on both
+  exports (0.920 to 0.833, 0.509 to 0.429, 0.657 to 0.553), but it is one frame in 17 and was never the pulse.
+- A float join would not do better: on the LightX2V 73 frames the new join is within 0.4-1.2% of the float join.
+- Start-picture clips (the cell the 0.46 came from): not measured. No decode with the new join exists and
+  task #1236 kept no latents. The rule's bound (all of frames 17k to 17k+5 over the other frames) is 0.168 of
+  1.011, not under 3%, so the rule asks for the device job below. The fade frame, the only frame the fix
+  touches, carries 0.003 of 1.011 there, as in the stream clip (0.002), so the same reading is expected.
+- What does cut it today: two passes. Same frames, serving's export: 0.579 one pass to 0.385 two passes (-33%);
+  against one pass with the sharpen, 0.695 to 0.385 (-45%). Two-pass jobs carry no sharpen.
+- The sharpen adds 0.116 to 0.127 (one pass 6: 0.579 to 0.695; stream: 0.548 to 0.675).
+- No fix in hand for the VAE's jump at chunk starts or for the model's own frame-to-frame change.
+
+Next step and its cost: 1 preemptable blx04 job of at most 600 s (2 if the saves do not fit one model load).
+- Render the three start-picture arms again on the ltx-rt tip from the same noise (one pass 6 and 4 Euler, two
+  passes 8+3), keep the final latents and each chunk's decode, then join old, new and float on the CPU. The
+  latents come back bit for bit (task #1317's job 723 gave a clip byte-equal to task #1236's), so this is a pure
+  decode comparison. Expected to confirm the stream reading.
+- Not run in this task: the spec says to stop when /home/smarton/fasth3/data reads 1080 G or more; it read
+  1082, 1092, 1108 and 1108 G (03:35, 03:46, 04:08, 04:22 PST). No device job was submitted.
+- After it, with the latents kept, a CPU-only test of a longer chunk overlap against the jump at 17k and 17k+1
+  (the only join-side part left, 0.103). Untested; no device job.
+
+THE ORDER'S 0.46 AND 0.27, RECOMPUTED WITH THE SAME TOOL
+- On task #1236's own mp4s: 0.455 one pass 6 forwards, 0.273 two passes (0.390 and 0.235 on stored Y).
+- Those mp4s were encoded without serving's bframes=0:mbtree=0. With serving's arguments the same frames read
+  0.579 one pass, 0.695 one pass with the sharpen, 0.385 two passes (0.492, 0.591, 0.332 on stored Y).
+
+WHO GETS WHICH CELL (sign text, x264 as served, first.py scale / stored Y)
+- stream clip (one pass 4 Euler, sharpen 0.5)                       0.675 / 0.574 on the fixed tree (0.679 before)
+- web job outside a stream on f301/f302, 10 s 1344x768 (two passes
+  8+3 LCM, no sharpen)                                              0.385 / 0.332
+- one-pass web job at 4 steps with the sharpen (other boxes)        0.719 / 0.612
+- one pass 6 Euler forwards (the cell of the 0.46)                  nobody gets it today; 0.695 / 0.591 with the
+                                                                    sharpen, 0.579 / 0.492 without
+- LightX2V 4 forwards, for comparison                               0.214 / 0.181 raw, 0.302 / 0.257 with the sharpen
+
+FIRST PASS, new join against old join (stream pair, stored Y, whole clip)
+- lossless 62.5 dB, PCC 0.99999, largest difference 1 level
+- x264 raw 46.5 dB, PCC 0.9996 (the encoder's own distance from the lossless frames is 46.2 dB)
+- x264 with the sharpen 45.5 dB, PCC 0.9995 (encoder and sharpen from lossless: 43.3 dB)
+- VBench quick dimensions, stream pair as served (x264 with the sharpen), old join to new join: subject
+  consistency 0.9783 to 0.9783, background consistency 0.9859 to 0.9864, imaging quality 0.7870 to 0.7870: not
+  worse (fasth3-score, tags t1320-so-sharp and t1320-sn-sharp; logs in /home/smarton/fasth3/data/t1320/vb/).
+
+WHO LOOKED: an AI (the worker of task #1320), on the stills and the difference sheets in stills/. The sign text
+stays inside the window through the clip. Letter edges light up at frames 119 and 120 (chunk start) and 124
+(latent-group start) and are nearly dark at the other frames; old and new join look the same; the two-pass row is
+a little weaker. No person has looked. A look moves no line of the rule.
