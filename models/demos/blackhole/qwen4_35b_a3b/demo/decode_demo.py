@@ -98,6 +98,12 @@ def main():
         default=0,
         help="converter chip slice (0..3) one chip runs without a ring: the experts differ per slice",
     )
+    ap.add_argument(
+        "--l1-small",
+        type=int,
+        default=0,
+        help="l1_small_size of the 1x1 mesh (the b5-ringlite ring runs use 4096: same L1 heap)",
+    )
     ap.add_argument("--ring", action="store_true", help="1x4 mesh + ttnn CCL hooks (written, NOT TESTED)")
     ap.add_argument(
         "--sync",
@@ -117,13 +123,18 @@ def main():
     pipelined = not a.sync and os.environ.get("QWEN4_PIPELINED", "1") == "1"
 
     prompts = load_prompts(a)
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn import gdn_p3
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn import model_build as _mb
+
+    gdn_p3.configure()  # before the layer module imports gdn_step (same as the default layer factory)
+    print("layer impl:", _mb.layer_impl().__file__, flush=True)
     layer_ids = list(range(a.layers))
     if a.ring:
         ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
         mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 4), trace_region_size=a.trace_mb << 20)
         hooks = M.RingHooks()
     else:
-        mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 1), trace_region_size=a.trace_mb << 20)
+        mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 1), trace_region_size=a.trace_mb << 20, l1_small_size=a.l1_small)
         hooks = None  # identity (the chip's own partial stands in for the reduced one), SliceGatherHooks when the token is fed on the device
     try:
         opts = M.ModelOptions.best(

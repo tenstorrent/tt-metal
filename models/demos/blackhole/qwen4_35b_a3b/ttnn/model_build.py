@@ -135,7 +135,12 @@ class FileParts:
         self.emb = _Embedding(mesh, ttnn.reshape(table, (cfg.vocab_size, cfg.hidden_size)))
         mixer = HCStock(mesh, mixer_host_weights(g, build.chip), eh.MIXER_P1 if o.mixer == "p1" else eh.MIXER_P0)
         self.head = FileHead(mesh, mixer, ld.load("global", "lm_head"), lm_dtype=o.lm_dtype)
-        self.devices = 4  # chips of the TP4 design: width of the gathered candidate rows is devices * 16
+        self.devices = getattr(
+            o, "ring_devices", 4
+        )  # chips of the ring: width of the gathered candidate rows is devices * 16
+        self.multi = (
+            int(mesh.get_num_devices()) > 1
+        )  # a real multi-device mesh (b5-ringlite): host reads take device 0's copy
         self.consts = gt.ResolveConstants(mesh, cfg, self.devices)
         self.ple = self.ple_host = None
         if with_ple and cfg.ple_layers:
@@ -216,10 +221,14 @@ class FileParts:
     def copy_into(self, src, dst):
         ttnn.copy(src, dst)
 
+    def _t0(self, t) -> torch.Tensor:
+        """Host copy of a (replicated) device tensor; on a multi-device mesh device 0's shard (to_torch needs a composer there)."""
+        return ttnn.to_torch(ttnn.get_device_tensors(t)[0] if self.multi else t)
+
     def read_tokens(self, token_row, cand, chip: int) -> torch.Tensor:
         if self.can_resolve(cand):  # gathered rows of all chips: the resolved global ids
-            return ttnn.to_torch(token_row).float().reshape(-1)[: self.users].long()
-        packed = ttnn.to_torch(cand).float().reshape(self.users, -1)  # slice mode: this chip's candidates only
+            return self._t0(token_row).float().reshape(-1)[: self.users].long()
+        packed = self._t0(cand).float().reshape(self.users, -1)  # slice mode: this chip's candidates only
         return packed[:, 1].long() + chip * self.cfg.per_chip(4).vocab_per_chip
 
     # ---- lagged token read (decode_pipelined): enqueue the D2H after the launches, wait on an event later
@@ -230,6 +239,8 @@ class FileParts:
     def read_tokens_finish(self, pending) -> torch.Tensor:
         host, event = pending
         ttnn.event_synchronize(event)
+        if self.multi:  # first device's copy (replicated)
+            host = ttnn.get_device_tensors(host)[0]
         return ttnn.to_torch(host).float().reshape(-1)[: self.users].long()
 
 
@@ -291,6 +302,11 @@ class ConverterLayer:
         self.hc = {w: L.Hc(mesh, unit, w, layout, hc_wdtype()) for w in ("attn", "mlp")}
         if self.kind == "gdn":
             aux = ttnn.DRAM_MEMORY_CONFIG if os.environ.get("QWEN4_GDN_RING_DRAM") else ttnn.L1_MEMORY_CONFIG
+            n_dram = int(
+                os.environ.get("QWEN4_GDN_RING_DRAM_N", "0")
+            )  # only the first N GDN layers keep their aux in DRAM (L1 headroom for the ring's CCL)
+            if n_dram and sum(cfg.layer_types[i] == "linear_attention" for i in range(spec.index)) < n_dram:
+                aux = ttnn.DRAM_MEMORY_CONFIG
             self.mix = L.GdnShard(mesh, unit, chip, aux=aux)
         else:
             self.cos, self.sin = _rope_tables(cfg, b.opts.context + 256)

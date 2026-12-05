@@ -246,6 +246,15 @@ class GdnShard:
 
 
 # ------------------------------------------------------------------------------------------------ MoE (one TP4 / EP4 shard)
+# B5-RINGLITE: ``moe_compute`` reads page ``linearized mesh coordinate`` of the expert mapping tensor and keeps the experts whose entry == that
+# coordinate, so on a mesh of N devices the tensor is ``[N, experts]`` (one page per device) with the owner's coordinate (any other value
+# elsewhere); the 1x1 form ``[1, experts]`` with 0 = local only works for device 0.  ``ttnn/mesh_slices.py`` sets this to a ``geo -> tensor`` function.
+EXPERT_MAPPING = None
+# B5-RINGLITE: QSA ``row0`` (= 16 * (chip // 2)) differs between the pairs of a 1x4 mesh but is baked into the chain's ops: see ``QsaShard``.  Set by
+# ``ttnn/mesh_slices.py`` when the mesh holds slices of both pairs; False = the 1x1 slice model / a pair mesh (slices 0, 1: same row0).
+QSA_CANONICAL_ROWS = False
+
+
 class FileExperts(es.StockExperts):
     """``StockExperts`` whose packed bfp4 weights are the converter files (``to_device`` of the host tensors, no repack).
 
@@ -276,6 +285,10 @@ class FileExperts(es.StockExperts):
         self.tt_w2 = ttnn.to_device(unit.host("experts_w2", chip), mesh, memory_config=w2_cfg)
         mapping = torch.ones(1, geo.global_experts, dtype=torch.int32)
         mapping[0, geo.local_lo : geo.local_lo + e] = 0
+        if (
+            EXPERT_MAPPING is not None
+        ):  # a multi-device mesh (b5-ringlite): one mapping page per device, see ``EXPERT_MAPPING``
+            mapping = EXPERT_MAPPING(geo)
         self.mapping = ttnn.from_torch(
             mapping, dtype=ttnn.uint16, layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh, memory_config=DRAM, mesh_mapper=rep
         )
@@ -375,6 +388,31 @@ class QsaShard:
         """``files_chip``: take the projection files of ANOTHER chip (mutation sanity: swapped slices)."""
         fc = chip if files_chip is None else files_chip
         self.chip, self.pair, self.head, self.row0 = chip, chip // 2, chip % 2, users * (chip // 2)
+        self.perm_in = self.perm_out = None
+        if QSA_CANONICAL_ROWS:
+            # row0 is baked into the chain's ops / kernel args, which a mesh runs SPMD: every device runs the row0 = 0 chain on a ROW-PERMUTED block
+            # (this pair's users to rows 0..U-1), and its partial is permuted back.  P is a 0/1 permutation: the HiFi4 / fp32-acc matmul is exact.
+            order = list(range(self.row0, self.row0 + users)) + [
+                r for r in range(ROWS) if not self.row0 <= r < self.row0 + users
+            ]
+            perm = torch.zeros(ROWS, ROWS)
+            perm[torch.arange(ROWS), torch.tensor(order)] = 1
+            up = lambda t: ttnn.from_torch(  # noqa: E731
+                t.reshape(1, 1, ROWS, ROWS).bfloat16().contiguous(),
+                dtype=ttnn.bfloat16,
+                layout=ttnn.TILE_LAYOUT,
+                device=mesh,
+                memory_config=DRAM,
+            )
+            self.perm_in, self.perm_out = up(perm), up(perm.t())  # (P @ x)[i] = x[order[i]];  P^T = P^-1
+            self._perm_ckc = ttnn.init_device_compute_kernel_config(
+                mesh.arch(),
+                math_fidelity=ttnn.MathFidelity.HiFi4,
+                math_approx_mode=False,
+                fp32_dest_acc_en=True,
+                packer_l1_acc=False,
+            )
+            self.row0 = 0
         self.shape = qs.QsaShape.from_dims(ws.dims, users=users, ctx=ctx, pad_to=pad)
         self.chain = qs.QsaChipStock(
             mesh, ws, self.shape, self.row0, wdtype="bf8", sdpa_chunk=chunk, fused=True, mask_out=False, kv_mode=kv_mode,
@@ -396,8 +434,25 @@ class QsaShard:
 
     def mixer(self, block):
         """block [1,1,32,2048] bf16 TILE (the HC-attn read output) -> this chip's PARTIAL [1,1,32,2048] bf16 DRAM."""
+        if self.perm_in is not None:
+            block = ttnn.matmul(
+                self.perm_in,
+                block,
+                memory_config=block.memory_config(),
+                dtype=ttnn.bfloat16,
+                compute_kernel_config=self._perm_ckc,
+            )
         self.chain.hidden = block
-        return self.chain.run()
+        out = self.chain.run()
+        if self.perm_out is not None:
+            out = ttnn.matmul(
+                self.perm_out,
+                out,
+                memory_config=out.memory_config(),
+                dtype=ttnn.bfloat16,
+                compute_kernel_config=self._perm_ckc,
+            )
+        return out
 
 
 def upload_residual(mesh, r4: torch.Tensor, mc=DRAM):
