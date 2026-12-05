@@ -3770,8 +3770,9 @@ class Magi2PreviewTransformer(Module):
                     s8=int(get("S8", "0") or 0),
                     # a71: the MoE split linear (router input) at HiFi4 in LP too (lossless default since 0281ff77)
                     split_hifi4=get("SPLIT_HIFI4", "0") == "1",
-                    # a71: ring SDPA k chunk (auto mode) / one-Q-chunk k chunk in LP (0 = the lossless choice)
-                    sdpa_k=int(get("SDPA_K", "0") or 0), sdpa_k1=int(get("SDPA_K1", "0") or 0))  # fmt: skip
+                    # a71: ring SDPA k chunk (auto mode) / one-Q-chunk k chunk in LP (0 = the lossless choice). SDPA_K1
+                    # default 512 since session 24: LP step -16 ms at 160 W (257927, 257561), 10 s LP pipeline clean
+                    sdpa_k=int(get("SDPA_K", "0") or 0), sdpa_k1=int(get("SDPA_K1", "512") or 0))  # fmt: skip
 
     def set_low_precision(self, *, fidelity=ttnn.MathFidelity.HiFi2, bf8_weights: bool = True,
                           router_matmul: bool = False, expert_fidelity=None, fused: bool = False, fused_norm=None,
