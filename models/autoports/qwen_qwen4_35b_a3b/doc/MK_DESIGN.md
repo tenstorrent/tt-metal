@@ -490,8 +490,10 @@ earlier in the same program); NCRISC waits, then releases the TRISC through a 1-
   163.0 -> 161.5, L0 B8 201-204 -> 199.5-199.8, L3 B8 240.6 -> 238.4, L0 B32 ~416.9 -> 413.5, L3 B32 422.5 ->
   418.6. B=1 timeline: top-k end 92.6 -> ids feed end 90.7-90.9, experts end 115.4 -> 113.6. Expected -3 us/layer
   at B=1 (0.14 ms/step), measured -1.7 (~0.07 ms/step; the ids feed still needs the select's merge and the leader
-  hop, ~1 us); B=8 -2 to -4, B=32 -3.4 to -3.9. Est 2-3 h, actual ~2 h (plus device time). Default stays off until
-  the tie gate passes at B 1 / 8 / 32 with the flag. Not done, (b): skip the leader hop (each owner multicasts its
+  hop, ~1 us); B=8 -2 to -4, B=32 -3.4 to -3.9. Est 2-3 h, actual ~2 h (plus device time). Tie gate with the flag
+  (tie_ids, snapshot 58ce2e8dfc7, 40 layers + head, 8 steps): B=1 19 accepted / 0 rejected, KL mean 0.00058; B=8 27 / 0,
+  KL 0.00063, rows 0 of 320 unlike row 0; B=32 19 / 0, KL 0.00047, rows 0 of 320: PASS. Default on since then
+  (QMK_MOE_IDS_FIRST=0 restores the one-phase select). Not done, (b): skip the leader hop (each owner multicasts its
   rows' ids itself): <= ~0.5 us at B=1 and needs a multi-owner gather for B>1.
 
 ## QSA stage (tt/mk/qsa_stage.py, kernels/stages/qsa_*.hpp; owner: QSA stage)

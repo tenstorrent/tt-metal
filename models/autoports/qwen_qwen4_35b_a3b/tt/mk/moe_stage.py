@@ -306,7 +306,9 @@ def add_moe(b: MkBuilder, mw: MoeWeights, xfeed: XFeed, ar_out: ArOut, *, name: 
     m.router = b.add(Matvec(f"{name}_router", mw.wr, xfeed, wdtype=router_wdtype, out_dtype="fp32", out=lg,
                             fidelity=router_fidelity))  # fmt: skip
     if ids_first is None:
-        ids_first = os.environ.get("QMK_MOE_IDS_FIRST", "0") == "1"
+        ids_first = (
+            os.environ.get("QMK_MOE_IDS_FIRST", "1") == "1"
+        )  # default since the tie gate B 1/8/32 (tie_ids); 0: one-phase
     if ids_first:
         # ids first: the experts start streaming on the ids (epoch E); the softmax weights (~3 us of integer math on
         # the DM RISCs) follow at epoch E + 1, needed only after the first block's gate / up partials (TOPK_W)
