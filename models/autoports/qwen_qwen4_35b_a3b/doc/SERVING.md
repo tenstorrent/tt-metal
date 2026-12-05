@@ -397,3 +397,78 @@ decode expert banks, `QWEN4_PREFILL_XP_FROM_DECODE=1`). KV + GDN blocks: 10.88 K
 | own copy (QWEN4_PREFILL_XP_FROM_DECODE=0) | 1 / 32 | 405,504 / 358,400 | 405K / 358K (1M does not fit) |
 | shared with decode (default; pf8 verified) | 1 / 32 | 1,186,816 / 1,138,688 | 1,048,576 fits; batch at 1M context: 1 |
 Batch cap at long context = pool / context (e.g. 32K context: 34 users with own experts, 34+ -> 32 with shared).
+
+## 11. Decode batch buckets (design, 2026-12-05; not built)
+
+**Problem.** The real backend declares one decode bucket, max_num_seqs, in generator_vllm.py's
+`tt_supported_decode_batch_sizes = [max_batch_size]`. So every served step replays the B=max trace, whatever the
+active count. Measured at gpqa198_b16's gate: one user on the B=16 server gets 59.3 tok/s (about 16.9 ms/step, the B=16
+step plus host time). On the B=8 server the same user gets 81.8 tok/s. Offline B=1 is 6.1-6.6 ms/step (152-163 tok/s).
+Eval tails (one long answer left) and agent runs below full concurrency pay the B=max step.
+
+**What the plugin already does.** It pads decode to the smallest declared bucket that holds the active count
+(model_runner.py "tt_supported_decode_batch_sizes"). It puts the requests in rows 0..n-1 and passes `slot_remap`, which
+gathers each request's state into its row. The generator already implements that gather: GDN rows, QSA tails (device),
+PLE rings and decode rows. A bucket must only be declared once its trace is captured. Our generator may still run a
+larger stack than the plugin's bucket, padding the extra rows idle, which allows hysteresis on our side.
+
+**Design: one DecodeStack per bucket over one DeviceState.**
+- *Shared:* the DeviceState (KV pool, GDN slot rows, QSA tails, decode rows and shared_pos are all 32-row or
+  max-row tensors addressed by row), the PageCopier, the prefill, and every weight with the same layout.
+  WC.share_uploads already dedups uploads across builds.
+- *Per bucket:*
+  - The GR weights in that bucket's layout. VARIANTS keys B 1 = ng16, B 8 = ng16x, B 16 = ng32x. Each costs
+    17.9 MB per layer per chip (attn / mlp up + down, replicated), so **+0.72 GB per chip per extra bucket**, about
+    66K KV tokens. Under QMK_GR_NOFF, B 1 loads B 8's ng16x, so {1, 8, 16} costs the same DRAM as {1, 16}.
+  - The head mix_down variant.
+  - The L1 stream and pools.
+  - The PLE program, whose step counter is in L1 and whose ring is in DRAM with a layout of [9 NG, HV NQ 1024], so it
+    depends on the bucket.
+  - The trace.
+- *Check before building:* programs built for B < max read row-addressed DeviceState tensors sized for max (GDN
+  conv / S, QSA, build_pos_program over state.decode.t / shared_pos). Any shape-derived stride or assert on B has to
+  be found first, or the DeviceState has to keep B=max row strides.
+- *L1:* the B=16 stack runs with QMK_ARENA (it only fits with it). Two stacks almost certainly do not fit in L1
+  together. Only the active stack is resident; the others stay parked (park_l1 / restore_l1: same addresses, so
+  captured traces and runtime args stay valid).
+  - *Build order:* build and capture the max stack, then park it. Build and capture each smaller stack in turn,
+    parking each one. Restore the max stack.
+  - Each stack's static CBs are checked against its own live L1 only, plus anything resident in every bucket
+    (nothing today).
+- *Switch (A → B):*
+  1. Sync.
+  2. `A.park_l1()`, about 5 ms (park test).
+  3. Read A's PLE ring and step counter. Convert the rows of the active slots on the host to B's ring layout and
+     `set_ring` them into B. The ring is a few MB per chip; estimate 10-30 ms, to measure.
+  4. `B.restore_l1()`. Park tests measured 135-200 ms; that dominates.
+  5. Force `reload_inputs`, so the stream r of the next step is written from the host tokens: rows can move.
+  6. Replay B's trace.
+  A device ring copy, and a restore that rewrites only the persistent tensors, could cut the switch later.
+- *Policy and hysteresis:*
+  - Going up, when more rows are active than the stack holds, the switch is immediate. It nearly always follows an
+    admission, and admission already runs a prefill that parks and restores the decode stack. So the up switch rides
+    on that restore: restore B instead of A, plus the ring conversion. That costs almost nothing extra.
+  - Going down, the switch happens only after the active count has stayed within a smaller bucket for K consecutive
+    steps. A switch costs about 0.2 s, which equals about 12 B=16 steps; B=1 saves about 10 ms per step, so it pays
+    back after about 20 steps. Start with K=32. The plugin's bucket is just an upper bound; the generator runs
+    `max(plugin bucket, current stack)` until the hysteresis passes.
+- *Trace region:* each trace adds to trace_region_size (256 MiB today for the B=16 stack's 42 programs). Read the
+  TRACE buffer use after each capture and set the region to the sum plus margin. The DRAM it takes comes out of the
+  KV pool, so re-run dram_meas (QWEN4_DRAM_PEAK=1) for each bucket set and commit the new tools/dram_measured.json.
+- *Gates (default off until all pass):*
+  - Traced tie gate per bucket.
+  - Served checks at B=8 and B=16 servers with switching forced: QWEN4_BUCKET_HYST=1 makes every count change switch.
+    batched==solo across switches; reuse==cold and seeded at each bucket.
+  - Speed per active count: 1 / 2-8 / 9-16.
+  - dram_meas per bucket set.
+
+**Staged estimate.** Build the generic N-stack code once.
+1. {1, max} (B=16 server: {1, 16}): the stacks, ring conversion, park / restore switch, hysteresis, warm-up and
+   capture of both, dram_meas. About 0.5-1 day of code and 1-2 h of device time (tie gates, served checks with
+   switching, speed).
+   - Gain: one active user goes from 59 to about 140 tok/s.
+   - Cost: -0.72 GB per chip of pool plus the B=1 trace.
+2. {1, 8, 16} on top of (1): almost no extra code. Another warm-up and capture of about 1-2 min, one more tie gate,
+   and the 2-8 switch paths in the served checks: about +1 h of device time. Another 0.72 GB per chip, unless
+   QMK_GR_NOFF shares ng16x.
+   - Gain: 2-8 active users go from about 20 to about 13.8 ms/step (1.45x).
