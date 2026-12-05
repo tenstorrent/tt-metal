@@ -1,0 +1,505 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
+# SPDX-License-Identifier: Apache-2.0
+"""SP4 prefill backend, DEVICE side: the ttnn implementation of the ``sp4.Ops`` / ``LayerOps`` / ``PleOps`` protocols on a 1xK mesh (K = 4 ring, 2 pair)
+whose device d holds converter slice ``chips[d]`` (``mesh_slices.MeshSlices``), the mesh seam resolver (real ring collectives) and the builders.
+
+One decode ``Qwen4Model`` carries everything: its layers are wrapped (``Sp4Layer``) so the decode protocol is untouched (``__getattr__`` delegation) and every
+layer owns a prefill view ``layer.pf`` built from the SAME converter files in the same ``MeshSlices`` replay (GDN ``GdnPrefill`` C1, QSA ``QsaPrefill`` C2,
+``HCPrefill`` / ``PrefillMoe`` / ``PlePrefill`` C3), writing the decode state in place.  The decode model is therefore also the oracle (prefill by decode steps).
+
+Per layer and chunk (L2 form, ``sp4.chunk_body``): HC read on the device's own T/K tokens -> all-gather -> head-slice cores (GDN C1 / QSA C2: the device's
+heads; MoE C3: its experts) on ALL chunk tokens -> reduce-scatter back to token shards -> HC write; the shared expert (full width) on the own tokens.
+
+Variant hooks (env-gated, default = the stock path run today; the fused K1 kernels slot in here without touching the schedule):
+  ``QWEN4_PREFILL_HC``   ``stock`` (``hc.HCPrefill``)                 -> ``HC_IMPLS``
+  ``QWEN4_PREFILL_MOE``  ``stock`` (S0 moe_compute) | ``unified`` (S1U)     -> ``moe.PrefillMoe`` (``MOE_IMPLS`` may add fused builders)
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import os
+import time
+from typing import Callable, Sequence
+
+import numpy as np
+import torch
+
+import ttnn
+from models.demos.blackhole.qwen4_35b_a3b import gdn_dims as GD
+from models.demos.blackhole.qwen4_35b_a3b.ttnn import model_build as mbd
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import experts_stock as es
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused.moe_block import BlockWeights
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.gdn_prefill import HALO as GDN_HALO
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.gdn_prefill import GdnPrefill
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.prefill import hc as hcm
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.prefill import head as headm
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.prefill import ple as plem
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.prefill import ple_rows as plr
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.prefill import sp4
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.prefill.moe import CALL, PrefillMoe, PrefillMoeOpts
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.qsa_prefill import QsaPrefill
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.weights import Unit
+
+DRAM = ttnn.DRAM_MEMORY_CONFIG
+HID = 2048
+HC_ENV, MOE_ENV = "QWEN4_PREFILL_HC", "QWEN4_PREFILL_MOE"
+HC_IMPLS: dict[str, Callable] = {
+    "stock": hcm.HCPrefill
+}  # name -> class(mesh, host_w, wdtype=..., inject=...) with read / write
+MOE_IMPLS: dict[
+    str, Callable
+] = {}  # extra name -> builder(mesh, cfg, bw, se, chip, opts) -> object with route / routed / shared
+
+
+def _free(*ts):
+    for t in ts:
+        if t is not None:
+            ttnn.deallocate(t)
+
+
+# ---------------------------------------------------------------------------------------------------------------- mesh helpers
+class MeshIO:
+    """Per-device uploads / reads on the mesh (device d = token shard d / converter slice ``chips[d]``)."""
+
+    def __init__(self, mesh, chips: Sequence[int], topology, ccl_topology):
+        self.mesh, self.chips, self.k = mesh, tuple(chips), int(mesh.get_num_devices())
+        self.topology, self.ccl = topology, ccl_topology
+        self._const: dict = {}
+
+    def shards(self, per_dev: Sequence[torch.Tensor], dtype, layout, mc=DRAM):
+        """One tensor per device (different data per device) -> a mesh tensor."""
+        assert len(per_dev) == self.k, (len(per_dev), self.k)
+        host = [ttnn.from_torch(t.contiguous(), dtype=dtype, layout=layout) for t in per_dev]
+        dev = ttnn.to_device(ttnn.from_host_shards(host, self.mesh.shape), self.mesh, memory_config=mc)
+        dev.update_tensor_topology(self.topology)
+        return dev
+
+    def rep(self, t: torch.Tensor, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, mc=DRAM):
+        return ttnn.from_torch(t.contiguous(), dtype=dtype, layout=layout, device=self.mesh, memory_config=mc)
+
+    def scalar_row(self, values: Sequence[float], key=None):
+        """[1,1,1,2048] bf16 TILE per device filled with ``values[d]`` (a per-device 0/1 select multiplier, row-broadcast over the tokens)."""
+        key = key if key is not None else tuple(values)
+        if key not in self._const:
+            self._const[key] = self.shards(
+                [torch.full((1, 1, 1, HID), float(v)) for v in values], ttnn.bfloat16, ttnn.TILE_LAYOUT
+            )
+        return self._const[key]
+
+    def read(self, t, d: int) -> torch.Tensor:
+        return ttnn.to_torch(ttnn.get_device_tensors(t)[d])
+
+    def sync(self):
+        ttnn.synchronize_device(self.mesh)
+
+
+class MeshSeams:
+    """``sp4.Seam`` resolution with the real ring collectives (``drive_mesh``): ag / rs on dim 2 of the [1,1,*,2048] tensors, halo / ple_window / bcast on the
+    small PLE and head rows, candidate gather through the model's own hooks."""
+
+    def __init__(self, io: MeshIO, model):
+        self.io, self.model = io, model
+        k = io.k
+        # halo select: device d takes the chunk carry (d == 0) or the tail of device d-1
+        self.sel = [
+            io.scalar_row([1.0 if d == j else 0.0 for d in range(k)], ("halo", j)) for j in range(k)
+        ]  # sel[0]: carry, sel[j]: tail of device j-1
+        self.count: dict = {}
+
+    def _ag(self, x, dim=2):
+        return ttnn.all_gather(x, dim=dim, cluster_axis=1, topology=self.io.ccl, memory_config=DRAM)
+
+    def __call__(self, s: sp4.Seam):
+        k, io = s.kind, self.io
+        self.count[k] = self.count.get(k, 0) + 1
+        if k == "ag":
+            return self._ag(s.payload)
+        if k == "rs":
+            return ttnn.reduce_scatter(s.payload, dim=2, cluster_axis=1, topology=io.ccl, memory_config=DRAM)
+        if k == "halo":
+            tail, carry = s.payload  # [1,4,9,2048] RM bf16
+            g = self._ag(tail)  # [1,4,9K,2048]
+            tile = lambda t: ttnn.to_layout(t, ttnn.TILE_LAYOUT, memory_config=DRAM)  # noqa: E731
+            acc = ttnn.multiply(tile(carry), self.sel[0], memory_config=DRAM)
+            for j in range(io.k - 1):
+                piece = tile(ttnn.slice(g, (0, 0, 9 * j, 0), (1, 4, 9 * j + 9, HID), memory_config=DRAM))
+                nxt = ttnn.addcmul(acc, piece, self.sel[j + 1], memory_config=DRAM)
+                _free(acc, piece)
+                acc = nxt
+            state = ttnn.to_layout(acc, ttnn.ROW_MAJOR_LAYOUT, memory_config=DRAM)
+            last = ttnn.slice(g, (0, 0, 9 * (io.k - 1), 0), (1, 4, 9 * io.k, HID), memory_config=DRAM)
+            return state, last
+        if k == "ple_window":
+            xn, carry = s.payload
+            full = self._ag(xn.rm)  # [1,4,n_pad,2048]
+            ext = ttnn.concat([carry, full], dim=2, memory_config=DRAM)
+            return ttnn.slice(ext, (0, 0, s.meta, 0), (1, 4, s.meta + 9, HID), memory_config=DRAM)
+        if k == "bcast":
+            row = ttnn.to_layout(s.payload, ttnn.ROW_MAJOR_LAYOUT, memory_config=DRAM)  # [1,4,1,2048]
+            g = self._ag(row)  # [1,4,K,2048]
+            out = ttnn.slice(g, (0, 0, s.meta, 0), (1, 4, s.meta + 1, HID), memory_config=DRAM)
+            return ttnn.to_layout(out, ttnn.TILE_LAYOUT, memory_config=DRAM)
+        if k == "candidate_gather":
+            return self.model.hooks.candidate_gather(s.payload, None)
+        raise ValueError(k)
+
+
+# ---------------------------------------------------------------------------------------------------------------- weights
+def full_block_weights(cfg, unit: Unit, chips: Sequence[int] = (0, 1, 2, 3)) -> BlockWeights:
+    """Full-width router + shared expert (``PrefillMoe`` runs the shared expert on the own T/K tokens at the full 512): the four chips' TP4 slices of the
+    converter files stitched together (``layer.block_weights_from_files`` keeps one slice and zeroes the rest).  ``chips``: only the slices the mesh
+    holds (a pair run is a truncated network: its decode shared expert is the sum of 2 TP4 slices, the prefill must match that).
+    """
+    big = cfg.shared_expert_intermediate_size
+    sh = big // 4
+    gate, up = torch.zeros(big, cfg.hidden_size), torch.zeros(big, cfg.hidden_size)
+    down = torch.zeros(cfg.hidden_size, big)
+    for c in chips:
+        gu = unit.torch("shared_gate_up", c).float()
+        gate[c * sh : (c + 1) * sh], up[c * sh : (c + 1) * sh] = gu[:, :sh].t(), gu[:, sh:].t()
+        down[:, c * sh : (c + 1) * sh] = unit.torch("shared_down", c).float().t()
+    sg = unit.torch("shared_scalar_gate", 0).float()[:, :1].t()
+    bf = lambda t: t.contiguous().to(torch.bfloat16)  # noqa: E731
+    return BlockWeights(bf(unit.torch("router", 0).float().t()), bf(gate), bf(up), bf(down), bf(sg))
+
+
+def experts_view(se, tokens: int = CALL, shared: dict | None = None):
+    """A ``tokens``-token ``StockExperts`` over the decode layer's own expert weights / mapping (no second copy of the 5 GiB), the C3-validated S0 form
+    (legacy tail, pinned routing, ohsd 1, HiFi4 + fp32 acc); the small input / output buffers are shared across layers through ``shared``.
+    """
+    from ttnn.experimental.moe_compute_utils import auto_output_width_shard_dim
+
+    v = es.StockExperts.__new__(es.StockExperts)
+    geo = dataclasses.replace(se.geo, tokens=tokens)
+    mesh, h = se.mesh, geo.hidden
+    v.fill, v.score_trim, v.mask_scores = True, 1.0, False
+    v.tail, v.route, v.sharded_out, v.ohsd = "legacy", "pinned", False, 1
+    v.mesh, v.geo, v.wdtype = mesh, geo, ttnn.bfloat4_b
+    v.math_fidelity, v.fp32_dest_acc_en = ttnn.MathFidelity.HiFi4, True
+    v._rep = ttnn.ReplicateTensorToMesh(mesh)
+    v.ring, v.tt_w01, v.tt_w2, v.mapping = se.ring, se.tt_w01, se.tt_w2, se.mapping
+    v.w0 = v.w1 = v.w2 = None
+    drain = ttnn.experimental.get_moe_tilize_drain_core(mesh, 1, auto_output_width_shard_dim(h), h)
+    v.routing_l1 = ttnn.MemoryConfig(
+        ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+        ttnn.BufferType.L1,
+        ttnn.ShardSpec(
+            ttnn.CoreRangeSet({ttnn.CoreRange(drain, drain)}), [tokens, geo.top_k], ttnn.ShardOrientation.ROW_MAJOR
+        ),
+    )
+    ws = None if shared is None else shared.get("pf_experts_ws")
+    if ws is None:
+        t, k = tokens, geo.top_k
+        ws = dict(
+            x=v._up(torch.zeros(1, t, h), ttnn.bfloat16),
+            idx=v._up(torch.zeros(1, 1, t, k, dtype=torch.int32), ttnn.uint16),
+            scores=v._up(torch.zeros(t, 1, 1, k), ttnn.bfloat16),
+            out=ttnn.from_torch(
+                torch.zeros(k, t, h), dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh, memory_config=DRAM,
+                mesh_mapper=v._rep,
+            ),
+        )  # fmt: skip
+        if shared is not None:
+            shared["pf_experts_ws"] = ws
+    v.x, v.idx, v.scores, v.out = ws["x"], ws["idx"], ws["scores"], ws["out"]
+    v.out_mem, v.tile_mem = DRAM, ttnn.L1_MEMORY_CONFIG
+    v.last = None
+    v._reduce_ckc = ttnn.init_device_compute_kernel_config(
+        mesh.arch(),
+        math_fidelity=ttnn.MathFidelity.HiFi4,
+        math_approx_mode=False,
+        fp32_dest_acc_en=True,
+        packer_l1_acc=False,
+    )
+    return v
+
+
+# ---------------------------------------------------------------------------------------------------------------- per-layer prefill view
+class LayerPF:
+    """``sp4.LayerOps`` of one decoder layer on the mesh (every method is SPMD: the weights differ per device, the program does not)."""
+
+    def __init__(self, dec, spec, L, chips: Sequence[int], io_getter: Callable[[], MeshIO]):
+        b = spec.build
+        mesh, chip, cfg = b.mesh, b.chip, b.cfg
+        self.dec, self.mesh, self.cfg, self.index, self.kind = dec, mesh, cfg, spec.index, dec.kind
+        self.chips, self.io_getter = tuple(chips), io_getter
+        unit = Unit(spec.index, b.weights_root)
+        hc_name = os.environ.get(HC_ENV, "stock")
+        host = lambda w: {  # noqa: E731
+            "norm_scale": unit.torch(f"{w}_norm_scale").float().reshape(1, 1, 1, -1),
+            "down_inject": unit.torch(f"{w}_down_inject").float(),
+            "up": unit.torch(f"{w}_up").float(),
+        }
+        self.hcp = {w: HC_IMPLS[hc_name](mesh, host(w), wdtype=mbd.hc_wdtype()) for w in ("attn", "mlp")}
+        self.gp = self.qp = None
+        if self.kind == "gdn":
+            self.gp = GdnPrefill(mesh, unit, chip)
+        else:
+            # the decode model keeps persistent L1 tensors (~150 KB/core): the SDPA circular buffers of C2's 256-row chunks no longer fit beside them
+            # (TT_THROW 'static circular buffers clash with L1 buffers'), so the chunk sizes are knobs (QWEN4_PF_SDPA_CHUNK, QWEN4_PF_MASK_CHUNKS = "q,k")
+            kw = dict(sdpa_chunk=int(os.environ.get("QWEN4_PF_SDPA_CHUNK", "256")))
+            if "QWEN4_PF_MASK_CHUNKS" in os.environ:
+                kw["mask_chunks"] = tuple(int(x) for x in os.environ["QWEN4_PF_MASK_CHUNKS"].split(","))
+            self.qp = QsaPrefill(
+                mesh, dec.mix.chain, mbd.qsa_weights_from_files(cfg, unit, chip), dec.cos, dec.sin, **kw
+            )
+        mode = os.environ.get(MOE_ENV, "stock")
+        bw = full_block_weights(cfg, unit, self.chips)
+        if mode == "stock":
+            se = experts_view(
+                dec.moe_shard.se, CALL
+            )  # per-layer buffers: a shared dict would make the collect and build upload sequences differ
+            self.moe = PrefillMoe(mesh, cfg, bw, None, chip, PrefillMoeOpts(mode="stock"), se=se)
+        elif mode in MOE_IMPLS:
+            self.moe = MOE_IMPLS[mode](mesh, cfg, bw, dec.moe_shard.se, chip, PrefillMoeOpts())
+        else:  # unified: per-expert bfp4 copy from the checkpoint tensors (+4.2 GiB over 40 layers)
+            from models.demos.blackhole.qwen4_35b_a3b.checkpoint import Qwen4Checkpoint
+            from models.demos.blackhole.qwen4_35b_a3b.ttnn.hcdense_consts import SNAPSHOT
+            from models.demos.blackhole.qwen4_35b_a3b.ttnn.prefill.moe import load_layer_weights
+
+            ck = b.shared.setdefault("pf_checkpoint", Qwen4Checkpoint(SNAPSHOT))
+            _, expert_w = load_layer_weights(ck, spec.index, chip)
+            self.moe = PrefillMoe(mesh, cfg, bw, expert_w, chip, PrefillMoeOpts(mode="unified"))
+        self._owner: dict = {}
+
+    # ---- LayerOps
+    def new_carry(self):
+        return self.gp.new_carry() if self.gp is not None else None
+
+    def hc_read(self, which, R):
+        return self.hcp[which].read(R)
+
+    def _owner_row(self, pair: int):
+        """[1,1,1,2048] per device: 1 where the device's chip is in the QSA pair that owns the lane's pool, else 0 (non-owner partials must not reach the RS)."""
+        io = self.io_getter()
+        return io.scalar_row([1.0 if c // 2 == pair else 0.0 for c in self.chips], ("owner", pair, self.chips))
+
+    def mixer(self, x_full, ctx, carry):
+        n_pad = int(x_full.shape[2])
+        if self.kind == "gdn":
+            out = self.gp.chunk(ttnn.reshape(x_full, (1, n_pad, HID)), carry, t_valid=ctx.n_real)
+            return ttnn.reshape(out, (1, 1, n_pad, HID))
+        qp, t = self.qp, ctx.n_real
+        tp = qp._pad_rows(t)
+        x = x_full
+        if tp > n_pad:
+            x = ttnn.pad(x_full, [(0, 0), (0, 0), (0, tp - n_pad), (0, 0)], 0.0, memory_config=DRAM)
+        elif tp < n_pad:
+            x = ttnn.slice(x_full, (0, 0, 0, 0), (1, 1, tp, HID), memory_config=DRAM)
+        out = qp.forward(x, ctx.binding.qslot, ctx.pos0, t)  # [1,1,tp,2048], the chip's head half
+        if tp > n_pad:
+            out = ttnn.slice(out, (0, 0, 0, 0), (1, 1, n_pad, HID), memory_config=DRAM)
+        elif tp < n_pad:
+            out = ttnn.pad(out, [(0, 0), (0, 0), (0, n_pad - tp), (0, 0)], 0.0, memory_config=DRAM)
+        if len({c // 2 for c in self.chips}) > 1:  # chips of both pairs: the other pair holds no pool of this lane
+            out = ttnn.multiply(out, self._owner_row(ctx.binding.dp_pair), memory_config=DRAM)
+        return out
+
+    def shared(self, block):
+        return self.moe.shared(block)
+
+    def routed(self, x_full, ctx):
+        r = self.moe.route(x_full)
+        out = self.moe.routed(x_full, r)
+        if r.scores is not None:
+            _free(r.scores, r.idx)
+        return out
+
+    def combine(self, reduced, shared):
+        out = ttnn.add(reduced, shared, memory_config=DRAM)
+        _free(shared)
+        return out
+
+    def hc_write(self, which, out, R, coef):
+        return self.hcp[which].write(out, coef, R)
+
+    def hand_off(self, carry, binding, n: int) -> dict:
+        if self.kind == "gdn":
+            gdn_hand_off(self.gp, carry, self.dec.mix, binding.user, n, self.mesh)
+            return {"gdn_state": "state lane", "gdn_conv_ring": "3 raw rows"}
+        return {
+            "qsa_kv_rows": "written in place",
+            "qsa_index_keys": "written in place",
+            "qsa_index_ring": "written in place",
+        }
+
+
+def gdn_hand_off(gp: GdnPrefill, carry, shard, lane: int, pos: int, mesh):
+    """Mesh form of ``GdnPrefill.hand_off`` (device ops only: ``ttnn.to_torch`` of a mesh tensor has no composer-less path): the fp32 state into the
+    head-major state's lane, the three raw rows into ring slots ``t % 4`` of tokens ``pos-3 .. pos-1``."""
+    rows = shard.rows
+    gp.write_lane(carry.state, shard.state, rows, lane)
+    for j in range(GDN_HALO):
+        slot = shard.ring[(pos - GDN_HALO + j) % 4]
+        h = int(slot.shape[2])
+        sel = torch.zeros(1, 1, h, 1)
+        sel[0, 0, lane, 0] = 1.0
+        onehot = ttnn.from_torch(sel, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh, memory_config=DRAM)
+        keep = ttnn.from_torch(1.0 - sel, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh, memory_config=DRAM)
+        row = ttnn.slice(carry.history, (0, j, 0), (1, j + 1, GD.QKV_WIDTH), memory_config=DRAM)  # [1,1,2048] RM
+        row_t = ttnn.to_layout(ttnn.reshape(row, (1, 1, 1, GD.QKV_WIDTH)), ttnn.TILE_LAYOUT, memory_config=DRAM)
+        put = ttnn.multiply(onehot, row_t, memory_config=DRAM)
+        kept = ttnn.multiply(slot, keep, memory_config=DRAM)
+        new = ttnn.add(kept, put, memory_config=DRAM)
+        ttnn.copy(new, slot)
+        _free(onehot, keep, row, row_t, put, kept, new)
+
+
+class PleView:
+    """``sp4.PleOps`` over ``PlePrefill`` + the decode PLE ring / host contexts."""
+
+    def __init__(self, pf: plem.PlePrefill, model, io: MeshIO):
+        self.pf, self.model, self.io = pf, model, io
+
+    def pre(self, rows, R):
+        return self.pf.pre(rows, R)
+
+    def tail(self, xn):
+        return self.pf.tail(xn)
+
+    def post(self, gv, xn, R, state):
+        h, ext = self.pf.post(gv, xn, R, state)
+        _free(ext, gv)
+        return h
+
+    def zero_state(self):
+        return self.pf.zero_state()
+
+    def hand_off(self, window, binding, n: int) -> dict:
+        p = self.model.parts
+        plem.handoff_lane(p.ple.slots, window, binding.user, n, self.model.mesh)
+        tail = getattr(self, "prompt_tail", [])
+        p.ple_host.reset(binding.user, tail)
+        return {"ple_ring": "9 slots", "ple_host_tail": list(tail)}
+
+
+# ---------------------------------------------------------------------------------------------------------------- the model-level ops
+class Sp4Ops:
+    """``sp4.Ops`` for ONE view on the mesh (``Sp4Backend(resolve_mesh=MeshSeams)``)."""
+
+    def __init__(self, model, io: MeshIO, ple_pf: plem.PlePrefill | None):
+        self.model, self.io = model, io
+        self.layer_ids = model.layer_ids
+        self.layers = [layer.pf for layer in model.layers]
+        self.ple = PleView(ple_pf, model, io) if ple_pf is not None and model.uses_ple else None
+        self.ple_layer = model.cfg.ple_layers[0] if self.ple is not None else None
+        self._tail = np.full(
+            2, model.parts.ple_host.table.eos if model.parts.ple_host is not None else 0, dtype=np.int64
+        )
+        self.t_stage = 0.0
+
+    # ---- inputs
+    def stage(self, plan: sp4.ShardPlan, ci):
+        t0 = time.perf_counter()
+        io, m = self.io, plan.m
+        ids = [torch.as_tensor(a, dtype=torch.int32).reshape(1, m).expand(4, m) for a in plan.split(ci.tokens)]
+        ids_dev = io.shards(ids, ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
+        rows_dev = None
+        if self.ple is not None:
+            rows = ci.ple_rows if ci.ple_rows is not None else np.zeros((ci.chunk.n_pad, HID), dtype=np.int16)
+            shards = [
+                torch.from_numpy(np.ascontiguousarray(a)).view(torch.bfloat16).reshape(1, 1, m, HID)
+                for a in plan.split(rows)
+            ]
+            rows_dev = io.shards(shards, ttnn.bfloat16, ttnn.TILE_LAYOUT)
+        self._tail = np.concatenate([self._tail, ci.tokens[: ci.chunk.n_real]])[
+            -2:
+        ].copy()  # host n-gram history after this chunk
+        if self.ple is not None:
+            self.ple.prompt_tail = [
+                int(t) for t in self._tail
+            ]  # read by the PLE hand-off (which runs before finish_head)
+        self.t_stage += time.perf_counter() - t0
+        return ids_dev, rows_dev, m
+
+    def embed(self, staged):
+        ids, _, m = staged
+        out = ttnn.embedding(
+            ids, self.model.parts.emb.table, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16, memory_config=DRAM
+        )
+        return ttnn.reshape(out, (1, 4, m, HID))
+
+    def ple_rows(self, staged):
+        return staged[1]
+
+    def take_row(self, R, row: int):
+        return headm.last_row(R, row)
+
+    # ---- head
+    def head(self, row, binding):
+        m, p = self.model, self.model.parts
+        tile = headm.lane_tile(m.mesh, row, binding.user)
+        m.R_head = tile  # the MTP tap: residual before the final mixer, lane = the user
+        return p.tail(p.head_logits(tile))
+
+    def finish_request(self, binding, n_tokens: int):
+        """The decode position counter (shared by the 32 lanes: one prefilled prompt at a time) continues at n."""
+        self.model.pos, self.model._pos_fed = int(n_tokens), None
+
+    def finish_head(self, gathered, row, binding):
+        m, p = self.model, self.model.parts
+        m._cand = gathered
+        if not p.can_resolve(gathered):
+            raise RuntimeError(
+                "the candidate gather is not the full ring width: set ModelOptions.ring_devices to the mesh size"
+            )
+        p.resolve(gathered, into=m.token_row)
+        tok = int(p.read_tokens(m.token_row, gathered, m.chip)[binding.user])
+        return tok, {"r_head_tap": "lane tile", "first_token": tok}
+
+
+# ---------------------------------------------------------------------------------------------------------------- builders
+def sp4_layer_factory(base: Callable, chips: Sequence[int], io_holder: dict):
+    """``MeshSlices.layer_factory`` base: the decode ``ConverterLayer`` + its prefill view, built in one replay."""
+
+    def factory(spec):
+        dec = base(spec)
+        layer = Sp4Layer(dec)
+        layer.pf = LayerPF(dec, spec, mbd.layer_impl(), chips, lambda: io_holder["io"])
+        return layer
+
+    return factory
+
+
+class Sp4Layer:
+    """The decode layer, unchanged for the decode protocol (attribute delegation), plus ``pf`` (the prefill view)."""
+
+    def __init__(self, dec):
+        self.__dict__["dec"] = dec
+        self.__dict__["pf"] = None
+
+    def __getattr__(self, name):
+        return getattr(self.__dict__["dec"], name)
+
+
+def sp4_parts_factory(base: Callable):
+    """``MeshSlices.parts_factory`` base: the decode parts + the PLE prefill weights (the same converter files as ``FileParts``' ``PleDevice``)."""
+
+    def factory(build):
+        parts = base(build)
+        parts.ple_pf = None
+        cfg = build.cfg
+        if cfg.ple_layers and parts.ple is not None:
+            w = mbd.ple_host_weights(cfg, Unit(f"layer{cfg.ple_layers[0]:02d}", build.loader.root), build.chip)
+            parts.ple_pf = plem.PlePrefill(build.mesh, w)
+        return parts
+
+    return factory
+
+
+class PleRowsAdapter:
+    """``driver.PleRows`` over the decode parts' host PLE table (mmap mode, chunk-ahead prefetch)."""
+
+    def __init__(self, table, threads: int = 8):
+        self.table = table
+        self.pre = plr.RowsPrefetch(table, threads)
+
+    def initial_tail(self):
+        return plr.initial_tail(self.table)
+
+    def submit(self, tokens, tail):
+        return self.pre.submit(tokens, tail)
+
+    def close(self):
+        self.pre.close()

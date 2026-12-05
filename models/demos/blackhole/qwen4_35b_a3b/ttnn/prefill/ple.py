@@ -92,12 +92,9 @@ class PlePrefill:
         _free(n)
         return out
 
-    def forward(self, rows, h, state, n_valid: int | None = None):
-        """``rows`` [1,1,M,2048] bf16 TILE (host rows), ``h`` [1,4,M,2048] bf16 TILE (residual entering the PLE layer), ``state`` the 9 previous
-        normalized rows [1,4,9,2048] RM.  ``n_valid`` = real tokens when the chunk is
-        padded (the pad rows come AFTER the valid ones, so they never reach a valid row's conv; only the exported tail must skip them).  Returns (h_new, tail [1,4,9,2048] RM = the last 9 normalized rows = the next chunk's ``state``).
-        """
-        m = int(h.shape[2])
+    def pre(self, rows, h):
+        """Everything before the conv: ``rows`` [1,1,M,2048] TILE, ``h`` [1,4,M,2048] TILE -> (gv, Xn): gv [1,4,M,2048] (the value gated by the
+        key-query coefficient) and the normalized rows ``xn`` (TILE and ROW_MAJOR forms), the conv input."""
         x4 = ttnn.repeat(rows, ttnn.Shape((1, BRANCHES, 1, 1)), memory_config=DRAM)
         key = ttnn.matmul(x4, self.wk, dtype=ttnn.bfloat16, memory_config=DRAM, compute_kernel_config=self.ckc_w)
         _free(x4)
@@ -118,11 +115,15 @@ class PlePrefill:
         gv = ttnn.multiply(value, coef, dtype=ttnn.bfloat16, memory_config=DRAM)  # [1,1,M,2048] x [1,4,M,1]
         _free(value, coef)
         xn = self._zrms(gv, self.g_conv)
-        # dilated causal depthwise conv over TIME: x_ext = [state | xn] in ROW_MAJOR (row offsets 3 and 6 are not tile aligned)
         xn_rm = ttnn.to_layout(xn, ttnn.ROW_MAJOR_LAYOUT, memory_config=DRAM)
-        ext = ttnn.concat([state, xn_rm], dim=2, memory_config=DRAM)  # [1,4,9+M,2048]
-        _free(xn_rm)
-        acc = ttnn.multiply(xn, self.taps[CONV_TAPS - 1], memory_config=DRAM)
+        return gv, Xn(xn, xn_rm)
+
+    def post(self, gv, xn, h, state):
+        """The dilated causal depthwise conv over TIME with ``state`` (the 9 normalized rows before this block's first row, [1,4,9,2048] RM) +
+        residual update.  Returns (h_new, ext [1,4,9+M,2048] RM = [state | xn])."""
+        m = int(h.shape[2])
+        ext = ttnn.concat([state, xn.rm], dim=2, memory_config=DRAM)  # [1,4,9+M,2048]
+        acc = ttnn.multiply(xn.tile, self.taps[CONV_TAPS - 1], memory_config=DRAM)
         for j in range(CONV_TAPS - 1):  # tap j reads x[t - (3 - j) * 3] = ext rows [3j, 3j + M)
             sl = ttnn.slice(ext, (0, 0, DILATION * j, 0), (1, BRANCHES, DILATION * j + m, HIDDEN), memory_config=DRAM)
             slt = ttnn.to_layout(sl, ttnn.TILE_LAYOUT, memory_config=DRAM)
@@ -136,15 +137,38 @@ class PlePrefill:
             dtype=ttnn.bfloat16,
             memory_config=DRAM,
         )
-        _free(acc, gv, xn)
+        _free(acc)
         h_new = ttnn.add(h, delta, memory_config=DRAM)
         _free(delta)
+        return h_new, ext
+
+    def tail(self, xn):
+        """The last 9 normalized rows of this block (padded positions included), [1,4,9,2048] RM: the next block's conv state."""
+        m = int(xn.rm.shape[2])
+        return ttnn.slice(xn.rm, (0, 0, m - STATE_SLOTS, 0), (1, BRANCHES, m, HIDDEN), memory_config=DRAM)
+
+    def forward(self, rows, h, state, n_valid: int | None = None):
+        """``rows`` [1,1,M,2048] bf16 TILE (host rows), ``h`` [1,4,M,2048] bf16 TILE (residual entering the PLE layer), ``state`` the 9 previous
+        normalized rows [1,4,9,2048] RM.  ``n_valid`` = real tokens when the chunk is
+        padded (the pad rows come AFTER the valid ones, so they never reach a valid row's conv; only the exported tail must skip them).  Returns (h_new, tail [1,4,9,2048] RM = the last 9 normalized rows = the next chunk's ``state``).
+        """
+        m = int(h.shape[2])
+        gv, xn = self.pre(rows, h)
+        h_new, ext = self.post(gv, xn, h, state)
+        _free(gv, xn.tile, xn.rm)
         nv = m if n_valid is None else n_valid
         tail = ttnn.slice(
             ext, (0, 0, nv, 0), (1, BRANCHES, nv + STATE_SLOTS, HIDDEN), memory_config=DRAM
         )  # ext row nv + i = valid row nv - 9 + i
         _free(ext)
         return h_new, tail
+
+
+class Xn:
+    """The normalized PLE rows in the two layouts the conv needs (TILE for the multiplies, ROW_MAJOR for the row-offset concat / slices)."""
+
+    def __init__(self, tile, rm):
+        self.tile, self.rm = tile, rm
 
 
 def handoff_lane(slots, tail, lane: int, total_tokens: int, mesh):

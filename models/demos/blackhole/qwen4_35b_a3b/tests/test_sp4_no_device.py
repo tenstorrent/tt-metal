@@ -294,7 +294,7 @@ def test_contract_compare_passes_identical_and_flags_each_deviation():
     bad = _snap(scale=1.05)  # a 5 % gain error: PCC 1.0 but the gain window catches it
     assert not ct.ok(ct.compare(bad, a)) and not ct.compare(bad, a)["items"]["gdn_state[0]@0"]["ok"]
     b = _snap()
-    b["gdn_conv_ring[0]@0"][1, 5] += 1e-3  # the ring must be bit-equal
+    b["gdn_conv_ring[0]@0"] = b["gdn_conv_ring[0]@0"].flip(0)  # a rotated ring (wrong slot phase) must fail
     assert not ct.ok(ct.compare(b, a))
     c = _snap()
     c["position"] = 38

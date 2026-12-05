@@ -363,9 +363,14 @@ class Sp4Backend:
                     report[f"{name}[{li}]"] = detail
             if v.ple is not None:
                 report.update(v.ple.hand_off(st.ple_carry, binding, n_tokens))
+            else:  # a layer subset without the PLE layer (bring-up runs): nothing to hand off
+                report.update(ple_ring="n/a (no PLE layer)", ple_host_tail="n/a (no PLE layer)")
             token, extra = v.finish_head(st.cand, st.row, binding)
             report.update(extra)
         report["first_token"] = token
+        for v in self.views:
+            if hasattr(v, "finish_request"):  # model-level bookkeeping (decode position counter)
+                v.finish_request(binding, n_tokens)
         return int(token), report
 
     def abort(self, binding: Binding) -> None:
