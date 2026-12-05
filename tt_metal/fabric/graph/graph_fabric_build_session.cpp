@@ -222,14 +222,14 @@ GraphFabricBuildSession::GraphFabricBuildSession(FabricContext& fabric_context) 
                     p.plane);
             }
         }
-        // every other perimeter port keeps its router, a down one relaying (#65596): one landing on a plane without
-        // routers on its chip is an aux router, which an owning router on the side splits onto (#65598) and which lands
-        // only its own chip's traffic (#65599)
+        // every other live perimeter port keeps its router: one landing on a plane without routers on its chip is an aux
+        // router, which an owning router on the side splits onto (#65598). A down one relays (#65596) where its chip
+        // routes its plane (ports_from_perimeter).
         std::vector<PerimeterPort> with_routers;
         std::copy_if(perimeter_.begin(), perimeter_.end(), std::back_inserter(with_routers), [&](const auto& p) {
             return !is_unroutable_z_port(p);
         });
-        const auto open_ports = ports_from_perimeter(with_routers);
+        const auto open_ports = ports_from_perimeter(with_routers, ports);
         std::set<std::tuple<FabricNodeId, RoutingDirection, uint32_t>> routed;
         for (const auto& p : open_ports) {
             routed.emplace(p.node, *p.direction, p.plane);
