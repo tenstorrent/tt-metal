@@ -26,10 +26,29 @@ reads more and runs slower, so it is an upper bound on util, not a measurement. 
 util. B 32 (24.05 ms/step at ctx ~200, t72) is not in the table: its numerics are not valid yet (MoE / GR write at
 B > 16, fix pending). Earlier B 1 ctx 32768 util 0.28 was timed with an empty (all-tie) cache.
 
+Measured with distinct tokens (--distinct: B random positions of prefill_S4096, so the experts read are their real
+union; t91 retime_id, snapshot a3f22daacd7, 2026-12-05, ctx 4096 / 32000, random-key fill), IDDEAL on (release) vs off.
+The floor is the real-union floor from the table above, taken at 32768 for the 32000 rows:
+
+| B  | ctx   | ms/step IDDEAL on | tok/s | util vs real-union floor | ms/step IDDEAL off | IDDEAL cost      |
+|----|-------|-------------------|-------|--------------------------|--------------------|------------------|
+| 8  | 4096  | 13.776            | 581   | 0.35                     | 13.238             | +0.54 ms (+4.1%) |
+| 8  | 32000 | 16.045            | 499   | 0.31                     | 15.345             | +0.70 ms (+4.6%) |
+| 16 | 4096  | 20.035            | 799   | 0.36                     | 19.587             | +0.45 ms (+2.3%) |
+| 16 | 32000 | 24.286            | 659   | 0.30                     | 23.516             | +0.77 ms (+3.3%) |
+
+IDDEAL (MoE expert-id dealing, 08b0a65801c) is the cost of batch invariance at B > 1. It deals each expert's partial
+to the reader group `id % 3` (a fixed summation order per row) instead of by union position. That makes groups
+unbalanced, and a group can be empty. The cost is 0.45-0.77 ms/step (2-5%; 9-17 us per layer program in the single-layer
+B=16 runs). The gain: identical rows give bitwise identical outputs whatever the other rows hold (row-0 bitwise checks
+at B=8/16 with random neighbours). The served batched == solo, solo repeat, seeded and session-reuse checks pass at
+B=8/16; they failed without it. The traced tie gate (40 layers + head, all rows identical) passes at B=8 (27 accepted
+near-tie flips, 0 rejected, KL mean 6.3e-4) and at B=16 (19 accepted, 0 rejected, KL 4.7e-4). Kept on for B > 1.
+
 Versions: Claude Code 2.1.336, claude-opus-5-5, bringup-kit-v3.2, tt-metal base cc489da40e5, host qb2-120-p06t04,
 firmware 19.15.0.0. Run spec: run_spec.json (copy of bringup/run_spec.json).
 
-Not yet measured: ctx 1048576 (KV pool holds ~822K tokens per chip set at 1 slot: the largest that fits replaces it); B=32 re-time after its fix; B>1 with distinct tokens per row (real expert union) instead of one token on every row.
+Not yet measured: ctx 1048576 (KV pool holds ~822K tokens per chip set at 1 slot: the largest that fits replaces it); B=32 re-time after its fix; (B>1 with distinct tokens: measured above).
 Gap by part, B=1 4K (per program, measured | floor): GDN layer 123-129 | 42 us (x30: ~2.5 ms over), QSA layer 205 | 43
 us (x10: ~1.6 ms over), PLE 60 | 11 us (replicated projections; design floor 47; K-split not built: ~35 us/step for ~5 h),
 head 310 | 268 us. Program boundaries ~0.2 us each (200 KB config window).
