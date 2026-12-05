@@ -273,8 +273,16 @@ void kernel_main() {
 #endif
         constexpr uint32_t FULL = (1u << NSEG) - 1;
         const auto late = [&](uint32_t g) { return EX_LATE > 0 && cnts[g] <= EX_LATE * 32; };
+#ifndef EX_STAG
+#define EX_STAG 0
+#endif
         const auto emask = [&](uint32_t g, uint32_t k) -> uint32_t {
+#if EX_STAG
+            static_assert(EX_MRING && EX_NPLAN == S && !EX_LATE, "stag: moe_ring, a deal per hop");
+            return cnts[g] == 0 ? 0u : ring_seg::stag_mask<S>(r, g, k);
+#else
             return cnts[g] == 0 ? 0u : late(g) ? (k == EX_NPLAN - 1 ? FULL : 0u) : gmask[k];
+#endif
         };
 #if EX_MRW
 #include "mrw_reader.inc"

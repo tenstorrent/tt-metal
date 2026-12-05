@@ -223,9 +223,16 @@ void kernel_main() {
             const uint32_t valid = left < 32 ? left : 32;
 #if EX_RING
             {
+#ifndef EX_STAG
+#define EX_STAG 0
+#endif
+#if EX_STAG
+                const uint32_t em = cnts[g] == 0 ? 0u : ring_seg::stag_mask<S>(get_common_arg_val<uint32_t>(5), g, hop);
+#else
                 const uint32_t em = cnts[g] == 0 ? 0u
                                     : (EX_LATE > 0 && cnts[g] <= EX_LATE * 32) ? (hop == EX_NPLAN - 1 ? FULL : 0u)
                                                                                : gmask[hop];
+#endif
                 ring_seg::Cursor<NSEG> cur;
                 cur.start(soff + g * SOW, em, row0 + m * 32);
                 for (uint32_t r = 0; r < valid;) {
@@ -262,9 +269,18 @@ void kernel_main() {
 #if EX_RING
 #if EX_MRING
     noc.async_write_barrier();  // this hop's y rows landed (each tile-row's writes were already barriered)
+#if EX_STAG  // (stag: hop h is complete after deal h + 1, the last hop after the last deal)
+    if (hop >= 1) {
+        noc_semaphore_inc(get_noc_addr(gx_, gy_, ydone_base + 4 * (hop - 1)), 1);
+    }
+    if (hop == EX_NPLAN - 1) {
+        noc_semaphore_inc(get_noc_addr(gx_, gy_, ydone_base + 4 * hop), 1);
+    }
+#else
     for (uint32_t h = hop == 0 ? 0 : glast[hop - 1] + 1; h <= glast[hop]; ++h) {  // the deal's hops
         noc_semaphore_inc(get_noc_addr(gx_, gy_, ydone_base + 4 * h), 1);
     }
+#endif
     noc_async_atomic_barrier();
 #endif
 #if EX_CSTAMP

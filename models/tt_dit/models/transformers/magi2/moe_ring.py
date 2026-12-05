@@ -86,7 +86,9 @@ MR = {"on": os.environ.get("MAGI2_R2_MRING", "0") == "1", "calls": 0,
       "dyn": int(os.environ.get("MAGI2_MRING_DYN", "0")),
       # ringx diagnostics on the expert cores (wrong results; bench re-runs only): bit 1 no weight reads, 2 no
       # matmuls / activation, 4 no wait for the x arrivals
-      "diag": 0}  # fmt: skip
+      "diag": 0,
+      # ringx: staggered two-hop windows per expert class (separate cores, a deal per hop; ring_seg::stag_mask)
+      "stag": int(os.environ.get("MAGI2_MRING_STAG", "0"))}  # fmt: skip
 # ringx bench: per moe_ring call, host-synchronized time of the program, then of each MR["diag"] variant in BENCH["diags"]
 # on the same inputs (outputs discarded) -> BENCH["log"] [(variant, us)]
 BENCH = {"on": 0, "diags": [], "log": []}
@@ -243,7 +245,9 @@ def _moe_ring_once(layout, x_heads: ttnn.Tensor, r2_all: ttnn.Tensor, xri: ttnn.
         c = {**c, "mt": MR["emt"]}
     if MR["diag"]:
         c = {**c, "diag": MR["diag"]}
-    key = ("mring", id(mesh), str(linear_fidelity()), split, MR["merged"], MR["cbuf"], MR["lag"], MR["prow0"], MR["pslow"], MR["crows"], pbuf is not None, MR["rsplit"], MR["mlast"], MR["cfid"], MR["dyn"], cst is not None, MR["hopg"], MR["ne"], MR["slots"], MR["ccols"], rc, MR["bank"], MR["fast"], int(bool(MR["stamp"])), hl, n, d, y_rows, pr, top_k, p_chunks,
+    if MR["stag"]:
+        assert not MR["merged"] and (MR["hopg"] & 0xFE) == 0xFE, "stag: separate cores, a deal per hop"
+    key = ("mring", id(mesh), str(linear_fidelity()), MR["stag"], split, MR["merged"], MR["cbuf"], MR["lag"], MR["prow0"], MR["pslow"], MR["crows"], pbuf is not None, MR["rsplit"], MR["mlast"], MR["cfid"], MR["dyn"], cst is not None, MR["hopg"], MR["ne"], MR["slots"], MR["ccols"], rc, MR["bank"], MR["fast"], int(bool(MR["stamp"])), hl, n, d, y_rows, pr, top_k, p_chunks,
            info.shape[-1], tuple(sorted((k, v) for k, v in c.items())), expert_kernel._layouts(io))  # fmt: skip
     hit = _PROGS.get(key)
     if hit is None:
@@ -380,6 +384,7 @@ def _build(layout, io, hl, n, d, r_rows, rf, pr, p_chunks, top_k, pack1, c, cst=
         ("EX_R", str(r_rows)), ("EX_SLOTSH", str(SLOTS)), ("EX_READY_SEM", str(SEM_X)), ("EX_RSCR", str(CB_RSCR)),
         ("EX_PLAN_BYTES", str(plan_bytes)), ("EX_HOPG", str(hopg)), ("EX_NPLAN", str(nplan)),
         ("EX_WSOFF_CB", str(CB_WSOFF)), ("EX_MRING", "1"), ("EX_YDONE_SEM", str(SEM_YDONE)),
+        ("EX_STAG", str(int(bool(MR["stag"])))),
     ] + slow_defs  # fmt: skip
 
     def cb(index, pages, dtype, page, cores):

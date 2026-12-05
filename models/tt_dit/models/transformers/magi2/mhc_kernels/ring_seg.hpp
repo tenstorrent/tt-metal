@@ -55,6 +55,35 @@ inline uint32_t mring_groups(uint32_t r, uint32_t hopg, uint32_t* gmask, uint32_
     return ng;
 }
 
+// ringx EX_STAG (moe_ring.py, a deal per hop): staggered two-hop windows per expert class, so each expert's weights
+// are read ~S / 2 + 1 times per call instead of S, while every deal k still needs only hops <= k (no extra x waits).
+// Class A (odd local expert ids): deals 1, 3, 5, .. take hops {k - 1, k}; class B (even ids): deal 0 hop 0, deals
+// 2, 4, .. hops {k - 1, k}, the last deal also hop S - 1. Every hop h < S - 1 is complete after deal h + 1, hop S - 1
+// after deal S - 1 (S even).
+template <uint32_t S>
+inline uint32_t mring_hop_mask(uint32_t r, uint32_t h) {
+    return (1u << (2 * ((r + S - h) % S))) | (1u << (2 * ((r + h) % S) + 1));
+}
+template <uint32_t S>
+inline uint32_t stag_mask(uint32_t r, uint32_t g, uint32_t k) {
+    static_assert(S % 2 == 0, "stag: even ring");
+    uint32_t m = 0;
+    if (g & 1) {  // A
+        if (k & 1) {
+            m = mring_hop_mask<S>(r, k - 1) | mring_hop_mask<S>(r, k);
+        }
+    } else {  // B
+        if (k == 0) {
+            m = mring_hop_mask<S>(r, 0);
+        } else if (!(k & 1)) {
+            m = mring_hop_mask<S>(r, k - 1) | mring_hop_mask<S>(r, k);
+        } else if (k == S - 1) {
+            m = mring_hop_mask<S>(r, S - 1);
+        }
+    }
+    return m;
+}
+
 // rows of mask's shards
 template <uint32_t S>
 inline uint32_t count(const volatile tt_l1_ptr uint32_t* so, uint32_t mask) {
