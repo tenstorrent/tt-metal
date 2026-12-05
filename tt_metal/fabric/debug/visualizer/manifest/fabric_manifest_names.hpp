@@ -120,19 +120,27 @@ inline std::string edge_key(uint32_t edge) { return fmt::format("edge{}", edge);
 // The field_sets key of the `index`th distinct fields block, e.g. "F0".
 inline std::string field_set_key(size_t index) { return fmt::format("F{}", index); }
 
-// The number in a key made of `prefix` and a number written as the writer writes it, such as 7 in "C7". Fails on any
+// The number in a key made of `prefix` and a number written as the writer writes it, such as 7 in "C7". Null for any
 // other key, including one whose number has a leading zero, since the writer never writes one.
-inline uint32_t parse_key_number(std::string_view key, std::string_view prefix) {
-    const std::string_view digits = key.substr(std::min(prefix.size(), key.size()));
+inline std::optional<uint32_t> find_key_number(std::string_view key, std::string_view prefix) {
+    if (!key.starts_with(prefix)) {
+        return std::nullopt;
+    }
+    const std::string_view digits = key.substr(prefix.size());
     uint32_t number = 0;
     const auto [end, error] = std::from_chars(digits.data(), digits.data() + digits.size(), number);
-    TT_FATAL(
-        key.starts_with(prefix) && !digits.empty() && error == std::errc{} && end == digits.data() + digits.size() &&
-            (digits.size() == 1 || digits.front() != '0'),
-        "Fabric manifest: {} is not a key {}<number>",
-        key,
-        prefix);
+    if (digits.empty() || error != std::errc{} || end != digits.data() + digits.size() ||
+        (digits.size() > 1 && digits.front() == '0')) {
+        return std::nullopt;
+    }
     return number;
+}
+
+// find_key_number's number, failing on any key it gives none for.
+inline uint32_t parse_key_number(std::string_view key, std::string_view prefix) {
+    const std::optional<uint32_t> number = find_key_number(key, prefix);
+    TT_FATAL(number.has_value(), "Fabric manifest: {} is not a key {}<number>", key, prefix);
+    return *number;
 }
 
 inline MeshId parse_mesh_key(std::string_view key) { return MeshId{parse_key_number(key, "M")}; }

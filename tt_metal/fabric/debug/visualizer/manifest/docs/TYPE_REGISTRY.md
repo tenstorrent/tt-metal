@@ -243,9 +243,17 @@ bool visit_registered_type(std::string_view name, OnType&& on_type);
 
 The regions to read come from `fabric_manifest_regions.hpp`. `for_each_router_region` calls its function for every L1
 region and stream register a router names, with the region's path below the router's node in a `PER_ROUTER` manifest,
-such as `fields/erisc0/edm_status` or `channels/senders/vc0/ch1/ring_buffer`. `for_each_arch_area` does the
-same for the areas in `arch.l1_areas`, which every router core has its own copy of. Capture collects each router's stream
-registers through `for_each_router_region` too, so capture and decode agree on which regions a router has.
+such as `fields/erisc0/edm_status` or `channels/senders/vc0/ch1/ring_buffer`. Each region comes as the model holds it:
+an `L1At<T>` or `StreamReg<T>`, so a reader knows `T` when it compiles, or a `content::L1` for a ring buffer, whose
+header type the run picks. `for_each_arch_area` does the same for the areas in `arch.l1_areas`, which every router core
+has its own copy of. Capture collects each router's stream registers through `for_each_router_region` too, so capture
+and decode agree on which regions a router has.
+
+The paths are written by `fabric_manifest_paths.hpp`, which reads their parts back too: `find_region_path_channel`,
+`find_region_path_edge` and `find_region_path_erisc` give the channel, edge and ERISC a region's path names, or null
+when it names none. The `Manifest_RegionPaths` check (`ManifestRegions.*` in the unit tests) holds the walk, the paths
+and the JSON together: each region is at its path in the `PER_ROUTER` JSON, comes typed, and is a member of what its
+path's parts name.
 
 The rest of this section is a sketch of what decode does with a region.
 

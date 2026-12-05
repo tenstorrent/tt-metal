@@ -78,6 +78,7 @@ set(FABRIC_MANIFEST_UNIT_TESTS_SRC
     fabric_visualizer/manifest/unit/test_padding.cpp
     fabric_visualizer/manifest/unit/test_describe_chip.cpp
     fabric_visualizer/manifest/unit/test_reader.cpp
+    fabric_visualizer/manifest/unit/test_regions.cpp
     fabric_visualizer/manifest/unit/test_round_trip.cpp
     fabric_visualizer/manifest/unit/test_router_args.cpp
     fabric_visualizer/manifest/unit/test_serialize.cpp

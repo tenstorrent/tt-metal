@@ -116,7 +116,9 @@ mux (`TensixMux`), or a sibling (`SiblingRouter`, holding the sibling's `RouterR
 
 `find_mesh`, `find_chip` and `find_router` look a part up in the facts, and return null when the
 manifest doesn't have it, such as a `RouterRef` to a router on a remote chip. In the JSON a reference is written as a
-path, such as `M0/C7/E0` ([FORMAT.md](FORMAT.md)); `fabric_manifest_paths.hpp` writes and parses each kind.
+path, such as `M0/C7/E0` ([FORMAT.md](FORMAT.md)); `fabric_manifest_paths.hpp` writes and parses each kind. It also
+writes the paths of a router's regions, and reads back the channel, edge and ERISC each names ([TYPE_REGISTRY.md](TYPE_REGISTRY.md),
+"How decode uses it").
 
 ## Tables in the model
 
