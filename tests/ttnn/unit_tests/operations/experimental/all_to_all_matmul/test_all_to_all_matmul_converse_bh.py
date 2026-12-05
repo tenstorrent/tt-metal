@@ -496,6 +496,10 @@ def test_converse_direction_and_mode_errors(mesh_device, device_params, expect_e
     )
     with expect_error(ValueError, "resources were made for in_dim=1, out_dim=2"):
         converse(case.attn_tt, case.w_tt, resources=forward_resources)
+    with expect_error(ValueError, "concat_heads needs the converse"):
+        ttnn.experimental.all_to_all_matmul(
+            case.attn_tt, case.w_tt, cluster_axis=CLUSTER_AXIS, resources=forward_resources, concat_heads=True
+        )
     # a warmed op still refuses, and the next valid call hits and is right
     out = converse(case.attn_tt, case.w_tt)
     check_output(out, case)
@@ -591,6 +595,41 @@ def test_converse_output_in_dram(mesh_device, device_params, attn_shape, w_shape
         assert torch.equal(a, b), f"chip {chip}: the DRAM output differs from the L1 output"
     ttnn.deallocate(out_dram)
     ttnn.deallocate(out_l1)
+
+
+@_blackhole
+@_mesh
+@pytest.mark.parametrize("row_blocks", [1, 2], ids=["rb1", "rb2-T192"])
+@pytest.mark.parametrize("mem", [ttnn.L1_MEMORY_CONFIG, ttnn.DRAM_MEMORY_CONFIG], ids=["l1", "dram"])
+@pytest.mark.parametrize(
+    "attn_shape, w_shape",
+    [((1, 96, 160, 512), (1, 96, 512, 128)), ((1, 64, 160, 512), (1, 64, 512, 256))],
+    ids=["kimi_k31", "glm_53"],
+)
+def test_converse_concat_heads(mesh_device, device_params, attn_shape, w_shape, mem, row_blocks):
+    """concat_heads=True: (1, 1, T*G, H/G*V), bit-identical to nlp_concat_heads of the per-head output, labelled
+    sharded along the width."""
+    if row_blocks == 2:  # T/32 must split into the row blocks
+        attn_shape = (*attn_shape[:2], 192, attn_shape[3])
+    case = Case(mesh_device, 100, attn_shape=attn_shape, w_shape=w_shape)
+    resources = ttnn.experimental.all_to_all_matmul_resources(
+        case.attn_tt, case.w_tt, cluster_axis=CLUSTER_AXIS, in_dim=2, out_dim=1, row_blocks=row_blocks
+    )
+    kw = dict(resources=resources, memory_config=mem, row_blocks=row_blocks)
+    per_head = converse(case.attn_tt, case.w_tt, **kw)
+    want = ttnn.experimental.nlp_concat_heads(per_head, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    out = converse(case.attn_tt, case.w_tt, concat_heads=True, **kw)
+    hpc, rows = attn_shape[1] // N, attn_shape[2] * N
+    assert list(out.shape) == [1, 1, rows, hpc * w_shape[-1]], list(out.shape)
+    assert out.dtype == ttnn.bfloat8_b and out.memory_config().buffer_type == mem.buffer_type
+    for chip, (a, b) in enumerate(zip(read_back(out), read_back(want))):
+        assert torch.equal(a, b), f"chip {chip}: differs from nlp_concat_heads of the per-head output"
+    placements = [repr(p) for p in out.tensor_topology().placements()]
+    labels = ["PlacementReplicate()"] * len(placements)
+    labels[CLUSTER_AXIS] = "PlacementShard(3)"
+    assert placements == labels, f"not labelled width-sharded along the ring: {placements}"
+    for t in (per_head, want, out):
+        ttnn.deallocate(t)
 
 
 @_blackhole

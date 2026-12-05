@@ -34,6 +34,8 @@ struct AllToAllMatmulResources {
     uint32_t num_ready = 0;
     uint32_t num_rope = 0;
     uint32_t num_counters = 0;
+    // Forward: the cores the calls run on (every worker core when empty).
+    std::optional<tt::tt_metal::CoreRangeSet> core_grid;
 };
 
 // Fused all-to-all (head-sharded -> sequence-sharded) + per-head matmul over a ring of G devices along
@@ -60,6 +62,8 @@ struct AllToAllMatmulResources {
 //   memory_config          L1 interleaved (the default for this direction) or DRAM interleaved
 //   compute_kernel_config  default HiFi2, no fp32 DEST (fp32_dest_acc_en=True is refused), exact math
 //   resources              from all_to_all_matmul_resources with in_dim=2, out_dim=1 (required)
+//   concat_heads           return (1, 1, T*G, H/G*V) instead: this chip's heads concatenated along the width, as
+//                          nlp_concat_heads of the per-head output would (default false)
 // Returns (1, H/G, T*G, V) per device, bfloat8_b, TILE, in memory_config. Shapes: H divisible by G, T/L/V multiples of
 // 32, V <= 256 (e.g. Kimi K3.1 (1, 96, 160, 512) x (1, 96, 512, 128), GLM-5.3 (1, 64, 160, 512) x (1, 64, 512, 256)),
 // on a 4-chip ring.
@@ -74,7 +78,8 @@ Tensor all_to_all_matmul(
     const std::optional<tt::tt_metal::ComputeConfigDescriptor>& compute_kernel_config = std::nullopt,
     int32_t in_dim = 1,
     int32_t out_dim = 2,
-    int32_t row_blocks = 1);
+    int32_t row_blocks = 1,
+    bool concat_heads = false);
 
 // q-stem mode (MLA early-Q stem in one call): the input is the unsplit q_b_proj output, per device
 //   input_tensor           (1, 1, S, Hl * (K + qk_rope_head_dim)), bfloat16, TILE, DRAM or L1 interleaved; head j's
@@ -108,7 +113,8 @@ std::tuple<Tensor, Tensor> all_to_all_matmul_qstem(
 // begin_trace_capture. qk_rope_head_dim: the q-stem call's (nullopt: the plain call's); in_dim, out_dim: the call's
 // direction; row_blocks: the call's (a plan with more row blocks can need more counters, so make the resources with
 // the row_blocks of the calls they serve); semaphore_buffer_type: L1 (default) or L1_SMALL, for a caller that sized its
-// L1_SMALL region to hold them (the op only takes their addresses).
+// L1_SMALL region to hold them (the op only takes their addresses); core_grid (forward only): the cores the calls run
+// on, e.g. one sub-device's (default: every worker core).
 AllToAllMatmulResources all_to_all_matmul_resources(
     const Tensor& input_tensor,
     const Tensor& weight,
@@ -121,6 +127,7 @@ AllToAllMatmulResources all_to_all_matmul_resources(
     int32_t in_dim = 1,
     int32_t out_dim = 2,
     int32_t row_blocks = 1,
-    tt::tt_metal::BufferType semaphore_buffer_type = tt::tt_metal::BufferType::L1);
+    tt::tt_metal::BufferType semaphore_buffer_type = tt::tt_metal::BufferType::L1,
+    const std::optional<tt::tt_metal::CoreRangeSet>& core_grid = std::nullopt);
 
 }  // namespace ttnn::experimental

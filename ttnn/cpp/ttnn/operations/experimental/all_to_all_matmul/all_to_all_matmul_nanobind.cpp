@@ -48,9 +48,13 @@ std::variant<Tensor, std::tuple<Tensor, Tensor>> all_to_all_matmul_any(
     const std::optional<MemoryConfig>& rope_memory_config,
     int32_t in_dim,
     int32_t out_dim,
-    int32_t row_blocks) {
+    int32_t row_blocks,
+    bool concat_heads) {
     if (qk_rope_head_dim.has_value() && (in_dim != 1 || out_dim != 2)) {
         throw std::invalid_argument("all_to_all_matmul: qk_rope_head_dim (q-stem mode) needs in_dim=1, out_dim=2");
+    }
+    if (qk_rope_head_dim.has_value() && concat_heads) {
+        throw std::invalid_argument("all_to_all_matmul: concat_heads needs the converse (in_dim=2, out_dim=1)");
     }
     if (qk_rope_head_dim.has_value()) {
         return ttnn::experimental::all_to_all_matmul_qstem(
@@ -80,7 +84,8 @@ std::variant<Tensor, std::tuple<Tensor, Tensor>> all_to_all_matmul_any(
         compute_kernel_config,
         in_dim,
         out_dim,
-        row_blocks);
+        row_blocks,
+        concat_heads);
 }
 
 }  // namespace
@@ -160,10 +165,13 @@ void bind_all_to_all_matmul(nb::module_& mod) {
                 input, 2 with an L1 one); not on a line. The converse (in_dim=2, out_dim=1) also takes it: each core
                 then holds two row blocks of its output in L1 instead of all T tokens, so larger chunks fit (no faster:
                 the converse already streams one token tile row at a time); T/32 a multiple of row_blocks.
+            concat_heads (bool): converse only: return this chip's heads concatenated along the width,
+                (1, 1, T*G, H/G*V), as ``nlp_concat_heads`` of the per-head output would. Defaults to False.
 
         Returns:
             ttnn.Tensor: (B, H, S/G, N) per device, the input's dtype, TILE. In q-stem mode a tuple
-            (prefix (1, H, S/G, N), rope_seq (1, H, S/G, R)).
+            (prefix (1, H, S/G, N), rope_seq (1, H, S/G, R)). The converse: (1, H/G, T*G, V), or (1, 1, T*G, H/G*V)
+            with ``concat_heads``, bfloat8_b.
 
         Raises:
             ValueError: inputs that do not fit together (ranks, heads, K, S % G, links, placement, a direction other
@@ -186,7 +194,8 @@ void bind_all_to_all_matmul(nb::module_& mod) {
         nb::arg("rope_memory_config") = nb::none(),
         nb::arg("in_dim") = 1,
         nb::arg("out_dim") = 2,
-        nb::arg("row_blocks") = 1);
+        nb::arg("row_blocks") = 1,
+        nb::arg("concat_heads") = false);
 
     ttnn::bind_function<"all_to_all_matmul_resources", "ttnn.experimental.">(
         mod,
@@ -203,6 +212,8 @@ void bind_all_to_all_matmul(nb::module_& mod) {
         and a call refuses resources that hold too few.
         ``semaphore_buffer_type``: ``ttnn.BufferType.L1`` (default) or ``ttnn.BufferType.L1_SMALL``, for a caller that
         sized its L1_SMALL region (``l1_small_size`` at device open) to hold them; the op only takes their addresses.
+        ``core_grid`` (forward only): the cores the calls run on, e.g. one sub-device's (default: every worker core);
+        the calls take it from the resources.
         )doc",
         &ttnn::experimental::all_to_all_matmul_resources,
         nb::arg("input_tensor"),
@@ -217,7 +228,8 @@ void bind_all_to_all_matmul(nb::module_& mod) {
         nb::arg("in_dim") = 1,
         nb::arg("out_dim") = 2,
         nb::arg("row_blocks") = 1,
-        nb::arg("semaphore_buffer_type") = tt::tt_metal::BufferType::L1);
+        nb::arg("semaphore_buffer_type") = tt::tt_metal::BufferType::L1,
+        nb::arg("core_grid") = nb::none());
 }
 
 }  // namespace ttnn::operations::experimental

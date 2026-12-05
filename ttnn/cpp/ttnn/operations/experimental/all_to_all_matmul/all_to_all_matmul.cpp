@@ -366,8 +366,13 @@ std::vector<Tensor> launch(
     AllToAllMatmulParams params,
     const ttnn::experimental::AllToAllMatmulResources& resources) {
     MeshDevice* mesh = input_tensor.device();
+    params.core_grid = resources.core_grid;
     const a2a::MeshTopology& mesh_topo = a2a::mesh_topology(
-        mesh, params.cluster_axis, params.num_links, params.topology == tt::tt_fabric::Topology::Ring);
+        mesh,
+        params.cluster_axis,
+        params.num_links,
+        params.topology == tt::tt_fabric::Topology::Ring,
+        params.core_grid);
     const a2a::Plan& plan = a2a::solve_plan(mesh_topo, a2a::plan_inputs_of(params, mesh_topo, input_tensor, weight));
     const a2a::ForwardSemaphoreCounts need = a2a::forward_semaphore_counts(plan);
     check_direction(resources, 1, 2);
@@ -409,14 +414,23 @@ ttnn::experimental::AllToAllMatmulResources make_forward_resources(
     MeshDevice* mesh = input_tensor.device();
     check_not_capturing(mesh);
     const a2a::MeshTopology& mesh_topo = a2a::mesh_topology(
-        mesh, params.cluster_axis, params.num_links, params.topology == tt::tt_fabric::Topology::Ring);
+        mesh,
+        params.cluster_axis,
+        params.num_links,
+        params.topology == tt::tt_fabric::Topology::Ring,
+        params.core_grid);
     const a2a::Plan& plan = a2a::solve_plan(mesh_topo, a2a::plan_inputs_of(params, mesh_topo, input_tensor, weight));
     // Exactly what this call's plan needs (its row_blocks included): a call whose plan needs more of any counter
     // refuses the resources.
     const a2a::ForwardSemaphoreCounts need = a2a::forward_semaphore_counts(plan);
     const CoreRangeSet ports = a2a::port_cores(mesh_topo);
     ttnn::experimental::AllToAllMatmulResources resources{
-        .in_dim = 1, .out_dim = 2, .num_arrival = need.arrival, .num_ready = need.ready, .num_rope = need.rope};
+        .in_dim = 1,
+        .out_dim = 2,
+        .num_arrival = need.arrival,
+        .num_ready = need.ready,
+        .num_rope = need.rope,
+        .core_grid = params.core_grid};
     resources.semaphores.reserve(static_cast<size_t>(need.arrival) + need.ready + need.rope);
     for (uint32_t i = 0; i < need.arrival; ++i) {
         resources.semaphores.push_back(make_semaphore(mesh, mesh_topo.compute_cores, sem_type));
@@ -541,9 +555,11 @@ Tensor all_to_all_matmul_converse(
     int32_t num_links,
     const std::optional<MemoryConfig>& memory_config,
     const std::optional<tt::tt_metal::ComputeConfigDescriptor>& compute_kernel_config,
-    int32_t row_blocks) {
+    int32_t row_blocks,
+    bool concat_heads) {
     auto [params, plan] = resolve_converse(
         input_tensor, weight, cluster_axis, topology, num_links, memory_config, compute_kernel_config, row_blocks);
+    params.concat_heads = concat_heads;
     MeshDevice* mesh = input_tensor.device();
     const uint32_t heads_per_core = plan.core_plan.heads_per_core;
     check_direction(resources, 2, 1);
@@ -575,7 +591,8 @@ Tensor all_to_all_matmul(
     const std::optional<tt::tt_metal::ComputeConfigDescriptor>& compute_kernel_config,
     int32_t in_dim,
     int32_t out_dim,
-    int32_t row_blocks) {
+    int32_t row_blocks,
+    bool concat_heads) {
     if (in_dim == 2 && out_dim == 1) {
         return all_to_all_matmul_converse(
             input_tensor,
@@ -586,7 +603,11 @@ Tensor all_to_all_matmul(
             num_links,
             memory_config,
             compute_kernel_config,
-            row_blocks);
+            row_blocks,
+            concat_heads);
+    }
+    if (concat_heads) {
+        throw std::invalid_argument("all_to_all_matmul: concat_heads needs the converse (in_dim=2, out_dim=1)");
     }
     if (row_blocks != 1) {
         throw std::invalid_argument(fmt::format(
@@ -649,7 +670,8 @@ AllToAllMatmulResources all_to_all_matmul_resources(
     int32_t in_dim,
     int32_t out_dim,
     int32_t row_blocks,
-    BufferType semaphore_buffer_type) {
+    BufferType semaphore_buffer_type,
+    const std::optional<CoreRangeSet>& core_grid) {
     if (semaphore_buffer_type != BufferType::L1 && semaphore_buffer_type != BufferType::L1_SMALL) {
         throw std::invalid_argument(fmt::format(
             "all_to_all_matmul_resources: semaphore_buffer_type={} not supported; supported: [L1, L1_SMALL]",
@@ -664,6 +686,9 @@ AllToAllMatmulResources all_to_all_matmul_resources(
     if (in_dim == 2 && out_dim == 1) {
         if (qk_rope_head_dim.has_value()) {
             throw std::invalid_argument("all_to_all_matmul: qk_rope_head_dim (q-stem mode) needs in_dim=1, out_dim=2");
+        }
+        if (core_grid.has_value()) {
+            throw std::invalid_argument("all_to_all_matmul: core_grid needs in_dim=1, out_dim=2");
         }
         const auto [params, plan] = resolve_converse(
             input_tensor, weight, cluster_axis, topology, num_links, memory_config, compute_kernel_config, row_blocks);
@@ -687,7 +712,7 @@ AllToAllMatmulResources all_to_all_matmul_resources(
     if (qk_rope_head_dim.has_value() && rope <= 0) {
         throw std::invalid_argument(fmt::format("all_to_all_matmul: qk_rope_head_dim must be positive, got {}", rope));
     }
-    const AllToAllMatmulParams params = resolve_params(
+    AllToAllMatmulParams params = resolve_params(
         input_tensor,
         weight,
         cluster_axis,
@@ -698,6 +723,7 @@ AllToAllMatmulResources all_to_all_matmul_resources(
         rope,
         std::nullopt,
         row_blocks);
+    params.core_grid = core_grid;
     return make_forward_resources(input_tensor, weight, params, semaphore_buffer_type);
 }
 

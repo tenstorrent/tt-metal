@@ -23,22 +23,7 @@
 #include "api/dataflow/circular_buffer.h"
 #include "api/dataflow/noc.h"
 #include "api/tensor/noc_traits.h"
-
-// Extract column 0 of one fp32 tile into out[0..tile_h) (one value per block row); face-aware walk.
-template <uint32_t face_h, uint32_t face_w, uint32_t FACE_ROWS, uint32_t FACE_ROW_STRIDE>
-static inline void extract_first_column(volatile tt_l1_ptr uint32_t* tile, uint32_t* out) {
-    uint32_t s = 0;
-    uint32_t face_base = 0;  // = face_row * FACE_ROW_STRIDE
-    for (uint32_t fr = 0; fr < FACE_ROWS; ++fr) {
-        uint32_t col0_idx = face_base;  // in-face row 0, col 0
-        for (uint32_t r = 0; r < face_h; ++r) {
-            out[s] = tile[col0_idx];
-            col0_idx += face_w;
-            ++s;
-        }
-        face_base += FACE_ROW_STRIDE;
-    }
-}
+#include "ttnn/cpp/ttnn/operations/experimental/deepseek_prefill/per_token_cast_to_fp8/device/kernels/dataflow/fp8_block_quant_dataflow.hpp"
 
 void kernel_main() {
 #ifdef INPUT_TILE_LAYOUT
@@ -69,11 +54,7 @@ void kernel_main() {
     constexpr uint32_t face_w = get_compile_time_arg_val(9);
     constexpr uint32_t block_w = 128;
     constexpr uint32_t tiles_per_block = block_w / tile_w;
-    constexpr uint32_t scale_bytes = sizeof(uint32_t);                // fp32 scale = one 32-bit word = 4 bytes
-    constexpr uint32_t face_elems = face_h * face_w;                  // fp32 per face
-    constexpr uint32_t faces_per_row = tile_w / face_w;               // face columns per tile
-    constexpr uint32_t FACE_ROWS = tile_h / face_h;                   // face rows per tile
-    constexpr uint32_t FACE_ROW_STRIDE = faces_per_row * face_elems;  // fp32 stride per face row
+    constexpr uint32_t scale_bytes = sizeof(uint32_t);  // fp32 scale = one 32-bit word = 4 bytes
 
     constexpr auto output_e4m3_accessor_args = TensorAccessorArgs<10>();
     constexpr auto scale_args = TensorAccessorArgs<output_e4m3_accessor_args.next_compile_time_args_offset()>();
@@ -132,7 +113,7 @@ void kernel_main() {
 
         cb_output_e4m3_obj.wait_front(tiles_per_block);
         cb_scale_tiles_obj.wait_front(1);
-        extract_first_column<face_h, face_w, FACE_ROWS, FACE_ROW_STRIDE>(
+        fp8_block_quant::extract_first_column<tile_h, tile_w, face_h, face_w>(
             reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cb_scale_tiles_obj.get_read_ptr()), block_scales);
 
         const uint32_t col_byte_offset = col_block * block_w;
@@ -169,7 +150,7 @@ void kernel_main() {
 
         cb_output_e4m3_obj.wait_front(tiles_per_block);
         cb_scale_tiles_obj.wait_front(1);
-        extract_first_column<face_h, face_w, FACE_ROWS, FACE_ROW_STRIDE>(
+        fp8_block_quant::extract_first_column<tile_h, tile_w, face_h, face_w>(
             reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cb_scale_tiles_obj.get_read_ptr()), block_scales);
 
         uint32_t br = 0;  // block-local row

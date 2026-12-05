@@ -245,6 +245,17 @@ void RotaryEmbeddingIndexedDeviceOperation::validate_on_program_cache_miss(
     TT_FATAL(cos.storage_type() == StorageType::DEVICE, "cos must be on device");
     TT_FATAL(sin.storage_type() == StorageType::DEVICE, "sin must be on device");
     TT_FATAL(trans_mat.storage_type() == StorageType::DEVICE, "trans_mat must be on device");
+    if (args.sub_core_grids.has_value()) {
+        const auto& cores = *args.sub_core_grids;
+        const auto grid = input.device()->compute_with_storage_grid_size();
+        TT_FATAL(
+            cores.num_cores() > 0 && cores.bounding_box().end_coord.x < grid.x &&
+                cores.bounding_box().end_coord.y < grid.y,
+            "rotary_embedding_indexed: sub_core_grids {} must be non-empty and within the {}x{} worker grid",
+            cores.str(),
+            grid.x,
+            grid.y);
+    }
 
     // Every operand is bound as a tensor parameter and accessed on the input's mesh device, so all
     // must be allocated and live on that same device.
@@ -395,6 +406,7 @@ ttsl::hash::hash_t RotaryEmbeddingIndexedDeviceOperation::compute_program_hash(
         args.compute_kernel_config,
         args.output_mem_config,
         args.row_major_output,
+        args.sub_core_grids,
         tensor_args.input.tensor_spec(),
         tensor_args.cos.tensor_spec(),
         tensor_args.sin.tensor_spec(),
@@ -466,16 +478,15 @@ RotaryEmbeddingIndexedDeviceOperation::MeshWorkloadFactory::create_at(
     auto [math_fidelity, math_approx_mode, fp32_dest_acc_en, packer_l1_acc, dst_full_sync_en] =
         get_compute_kernel_config_args(mesh_device->arch(), args.compute_kernel_config);
 
-    auto compute_with_storage_grid_size = mesh_device->compute_with_storage_grid_size();
-    const uint32_t num_cores_x = compute_with_storage_grid_size.x;
-    const uint32_t num_cores_y = compute_with_storage_grid_size.y;
-    CoreRange all_cores = CoreRange({0, 0}, {num_cores_x - 1, num_cores_y - 1});
+    const auto grid = mesh_device->compute_with_storage_grid_size();
+    const CoreRangeSet available =
+        args.sub_core_grids.value_or(CoreRangeSet(CoreRange({0, 0}, {grid.x - 1, grid.y - 1})));
 
     const uint32_t num_input_tiles = 2 * head_dim_t;
     const uint32_t num_output_tiles = num_input_tiles;
 
     const bool row_major = true;
-    const uint32_t num_cores = num_cores_x * num_cores_y;
+    const uint32_t num_cores = available.num_cores();
     const uint32_t batch_parallel_factor = std::min(batch, num_cores);
     const uint32_t seq_parallel_factor = std::min(num_cores / batch_parallel_factor, seq_len_t);
     const uint32_t head_parallel_factor = std::min(n_heads, num_cores / (batch_parallel_factor * seq_parallel_factor));
@@ -489,7 +500,27 @@ RotaryEmbeddingIndexedDeviceOperation::MeshWorkloadFactory::create_at(
     uint32_t num_cos_sin_tiles = 2 * head_dim_t * num_sin_cos_rows_per_core;
     uint32_t input_cb_num_tiles = num_sin_cos_rows_per_core * num_input_tiles;
 
-    const bool use_reload_impl = num_rows_per_core > 8 || freq_per_head;
+    // The tiled writer's staging of the channels it copies through; the row-major writer copies none.
+    const uint32_t zero_scratch_tiles =
+        args.row_major_output ? 1u : std::max(1u, prefix_head_dim_t + input_head_dim_t - head_dim_t);
+    // Without reload only for a few rows a core (it saves re-reading sin/cos) and only when its buffers below take at
+    // most half the core's L1 above the allocator base, leaving the rest to L1-resident tensors: on few cores
+    // (sub_core_grids) or with a wide row-major prefix they would not fit.
+    uint64_t no_reload_l1_bytes =
+        static_cast<uint64_t>(input_single_tile_size) * (input_cb_num_tiles + head_dim_t) +
+        static_cast<uint64_t>(cos_single_tile_size + sin_single_tile_size) * (num_cos_sin_tiles + head_dim_t) +
+        trans_mat_single_tile_size +
+        static_cast<uint64_t>(output_single_tile_size) * (num_output_tiles + zero_scratch_tiles) +
+        (has_metadata ? kMetadataBytes : 0);
+    if (args.row_major_output) {
+        // The prefix and rows buffers (two buffered tile rows, see below).
+        no_reload_l1_bytes += static_cast<uint64_t>(input_single_tile_size) * std::max(2u, num_sin_cos_rows_per_core) *
+                                  prefix_head_dim_t +
+                              static_cast<uint64_t>(output_single_tile_size) * 2 * output_head_dim_t;
+    }
+    const uint64_t buffer_l1_bytes = mesh_device->l1_size_per_core() -
+                                     mesh_device->allocator()->get_base_allocator_addr(tt::tt_metal::HalMemType::L1);
+    const bool use_reload_impl = num_rows_per_core > 8 || freq_per_head || no_reload_l1_bytes > buffer_l1_bytes / 2;
     if (use_reload_impl) {
         input_cb_num_tiles = num_input_tiles;
         num_cos_sin_tiles = num_input_tiles;
@@ -560,9 +591,7 @@ RotaryEmbeddingIndexedDeviceOperation::MeshWorkloadFactory::create_at(
     }
 
     std::vector<ScratchpadSpec> scratchpads = {
-        ScratchpadSpec{
-            .unique_id = ZERO_SCRATCH,
-            .size_per_node = output_single_tile_size * std::max(1u, prefix_head_dim_t + input_head_dim_t - head_dim_t)},
+        ScratchpadSpec{.unique_id = ZERO_SCRATCH, .size_per_node = output_single_tile_size * zero_scratch_tiles},
     };
     if (has_metadata) {
         scratchpads.push_back(ScratchpadSpec{.unique_id = META_SCRATCH, .size_per_node = kMetadataBytes});
@@ -750,7 +779,7 @@ RotaryEmbeddingIndexedDeviceOperation::MeshWorkloadFactory::create_at(
     }
 
     // ------------------------------------------------------------------ per-node runtime args
-    const auto& cores = grid_to_cores(num_cores, num_cores_x, num_cores_y, row_major);
+    const auto cores = corerange_to_cores(available, num_cores, row_major);
 
     struct CoreArgs {
         uint32_t start_batch = 0;
@@ -824,7 +853,7 @@ RotaryEmbeddingIndexedDeviceOperation::MeshWorkloadFactory::create_at(
         .dataflow_buffers = dfbs,
         .scratchpads = scratchpads,
         .tensor_parameters = tensor_params,
-        .work_units = {WorkUnitSpec{.name = "main", .kernels = {READER, WRITER, COMPUTE}, .target_nodes = all_cores}}};
+        .work_units = {WorkUnitSpec{.name = "main", .kernels = {READER, WRITER, COMPUTE}, .target_nodes = available}}};
 
     ProgramRunArgs run_args;
     run_args.kernel_run_args = {reader_run, writer_run, compute_run};
@@ -953,7 +982,8 @@ ttnn::Tensor rotary_embedding_indexed(
     const std::optional<uint32_t>& rotary_dim,
     uint32_t rotary_offset,
     const std::optional<ttnn::Tensor>& concat_prefix,
-    bool row_major_output) {
+    bool row_major_output,
+    const std::optional<CoreRangeSet>& sub_core_grids) {
     using OperationType = ttnn::operations::experimental::deepseek_prefill::rotary_embedding_indexed::
         RotaryEmbeddingIndexedDeviceOperation;
 
@@ -979,6 +1009,7 @@ ttnn::Tensor rotary_embedding_indexed(
         .output_mem_config = out_mem_config,
         .compute_kernel_config = kernel_config_val,
         .row_major_output = row_major_output,
+        .sub_core_grids = sub_core_grids,
     };
     auto tensor_args = OperationType::tensor_args_t{
         .input = input,

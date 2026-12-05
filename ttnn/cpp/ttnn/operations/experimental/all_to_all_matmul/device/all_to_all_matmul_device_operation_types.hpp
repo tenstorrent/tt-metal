@@ -39,11 +39,17 @@ struct AllToAllMatmulParams {
     // converse: the matmul first, then sequence -> heads; AllToAllMatmulConverseProgramFactory).
     uint32_t in_dim = 1;
     uint32_t out_dim = 2;
+    // Converse only: the output is (1, 1, T*G, H/G*V), this chip's heads concatenated along the width
+    // (nlp_concat_heads of the per-head (1, H/G, T*G, V) output).
+    bool concat_heads = false;
     // L1 addresses of the caller's global semaphores (from all_to_all_matmul_resources), in the order the factory reads
     // them: forward: arrival[slots_per_core_max], ready[n_ready], then rope (q-stem only); converse: ready, done,
     // counters[heads_per_core]. Kernels take them as runtime args, which a program-cache hit does not refresh, so they
     // are part of the key: resources at other addresses get their own program.
     std::vector<uint32_t> semaphore_addresses;
+    // Forward only: the cores the program may use (every worker core when empty), e.g. one sub-device's. The forward
+    // entries always take it from the resources, whose semaphores sit on those cores.
+    std::optional<tt::tt_metal::CoreRangeSet> core_grid;
 
     bool is_converse() const { return in_dim == 2 && out_dim == 1; }
 };
