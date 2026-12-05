@@ -273,7 +273,7 @@ class Qwen4Generator:
         self.zero_src = ttnn.from_torch(torch.zeros(1, 1, 32, 1024), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT,
                                         device=self.mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG,
                                         mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh))  # fmt: skip
-        # QSA tail remap scratch (QWEN4_TAIL_REMAP_DEV): same shape / layout as a layer's tail [32, 512] fp32 row-major
+        # QSA tail remap scratch (QWEN4_TAIL_REMAP_DEV, default on: serve_chk_b8 / b16 ALL PASS): same shape / layout as a layer's tail [32, 512] fp32 row-major
         self.tail_tmp = ttnn.zeros([32, 512], dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.mesh,
                                    memory_config=ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
         t1 = time.time()
@@ -750,7 +750,7 @@ class Qwen4Generator:
                             self.copier.arena_table(key, GC.xfer_table(lay, None))
                         self.copier.multi(self.copier.tables[key], GC.bases(slot_a=src, slot_b=dst))
         # QSA tails [32, 512] per layer
-        if os.environ.get("QWEN4_TAIL_REMAP_DEV", "0") == "1":
+        if os.environ.get("QWEN4_TAIL_REMAP_DEV", "1") == "1":
             self._remap_tails_dev(remap)
         else:  # host RMW (suspected of corrupting device state: gen_tailfix)
             for L in QL:
