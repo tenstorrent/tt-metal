@@ -1,0 +1,140 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+"""g6_ones ProgramDescriptor (regime R-page, op_design.md "Blocking Model").
+
+Writer-only program: on every active core the writer fills `cb_ones_source`
+(source_pages pages of the one-word) once, then writes its contiguous range
+of output pages from it in blocks of `block_pages`, one write barrier per block.
+No reader, no compute kernel (design: data_movement creation op).
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import ttnn
+
+KERNEL_DIR = Path(__file__).parent / "kernels"
+WRITER_SOURCE = str(KERNEL_DIR / "g6_ones_writer.cpp")
+
+# --- Blocking knobs (single source of truth) --------------------------------
+# Minimum pages any active core gets; num_cores = min(grid, ceil(num_pages / MIN_PAGES_PER_CORE)).
+MIN_PAGES_PER_CORE = 1
+# Pages per block (one write barrier per block). None = the core's whole assignment (Phase 0).
+MAX_BLOCK_PAGES = None
+# Pages of ones resident in cb_ones_source.
+SOURCE_PAGES = 1
+# Work-split traversal order across the grid.
+ROW_WISE = True
+
+# --- CB slots ------------------------------------------------------------------
+CB_ONES_SOURCE = 0
+
+# Stored 4-byte word of 1 per dtype (never derived from a float).
+ONE_WORD = {
+    ttnn.bfloat16: 0x3F803F80,  # two bf16 elements of 1.0
+    ttnn.float32: 0x3F800000,
+    ttnn.uint32: 0x00000001,
+}
+
+# writer RT arg layout: [dst_addr, start_page, block_pages, num_blocks_this_core, last_block_pages]
+RT_DST_ADDR = 0
+
+_DESCRIPTOR_CACHE = {}
+
+
+def _div_up(a, b):
+    return (a + b - 1) // b
+
+
+def _block_plan(core_pages):
+    block_pages = core_pages if MAX_BLOCK_PAGES is None else max(1, min(core_pages, MAX_BLOCK_PAGES))
+    num_blocks = _div_up(core_pages, block_pages)
+    last_block_pages = core_pages - (num_blocks - 1) * block_pages
+    return block_pages, num_blocks, last_block_pages
+
+
+def _work_assignment(grid_size, num_pages):
+    grid_cores = grid_size.x * grid_size.y
+    num_cores = min(grid_cores, _div_up(num_pages, MIN_PAGES_PER_CORE))
+    core_grid = ttnn.num_cores_to_corerangeset(num_cores, grid_size, ROW_WISE)
+    (_, all_cores, core_group_1, core_group_2, pages_g1, pages_g2) = ttnn.split_work_to_cores(
+        core_grid, num_pages, ROW_WISE
+    )
+    assignment = []
+    start = 0
+    for group, per_core in ((core_group_1, pages_g1), (core_group_2, pages_g2)):
+        if per_core == 0:
+            continue
+        for core in ttnn.corerange_to_cores(group, None, ROW_WISE):
+            assignment.append((core, start, per_core))
+            start += per_core
+    assert start == num_pages, f"g6_ones: work split covers {start} of {num_pages} pages"
+    return all_cores, assignment
+
+
+def _build(device, out, grid_size, num_pages, page_size_bytes):
+    source_bytes = _div_up(page_size_bytes, ttnn.get_dram_alignment()) * ttnn.get_dram_alignment()
+    all_cores, assignment = _work_assignment(grid_size, num_pages)
+
+    cb_ones_source = ttnn.CBDescriptor(
+        total_size=SOURCE_PAGES * source_bytes,
+        core_ranges=all_cores,
+        format_descriptors=[
+            ttnn.CBFormatDescriptor(buffer_index=CB_ONES_SOURCE, data_format=out.dtype, page_size=source_bytes)
+        ],
+    )
+
+    writer_ct_args = [CB_ONES_SOURCE, ONE_WORD[out.dtype], page_size_bytes, source_bytes, SOURCE_PAGES]
+    writer_ct_args.extend(ttnn.TensorAccessorArgs(out).get_compile_time_args())
+
+    dst_addr = out.buffer_address()
+    writer_rt_args = ttnn.RuntimeArgs()
+    cores = []
+    for core, start_page, core_pages in assignment:
+        block_pages, num_blocks, last_block_pages = _block_plan(core_pages)
+        writer_rt_args[core.x][core.y] = [dst_addr, start_page, block_pages, num_blocks, last_block_pages]
+        cores.append((core.x, core.y))
+
+    writer_kernel = ttnn.KernelDescriptor(
+        kernel_source=WRITER_SOURCE,
+        core_ranges=all_cores,
+        compile_time_args=writer_ct_args,
+        runtime_args=writer_rt_args,
+        config=ttnn.WriterConfigDescriptor(),
+    )
+    descriptor = ttnn.ProgramDescriptor(kernels=[writer_kernel], semaphores=[], cbs=[cb_ones_source])
+    return descriptor, cores
+
+
+def get_program_descriptor(device, out):
+    """Return the (cached) descriptor for `out`, with dst_addr patched to out's buffer."""
+    grid_size = device.compute_with_storage_grid_size()
+    num_pages = out.buffer_num_pages()
+    page_size_bytes = out.buffer_page_size()
+    key = (
+        id(device),
+        grid_size.x,
+        grid_size.y,
+        num_pages,
+        page_size_bytes,
+        out.dtype,
+        out.layout,
+        MIN_PAGES_PER_CORE,
+        MAX_BLOCK_PAGES,
+        SOURCE_PAGES,
+        ROW_WISE,
+    )
+    entry = _DESCRIPTOR_CACHE.get(key)
+    if entry is None:
+        entry = _build(device, out, grid_size, num_pages, page_size_bytes)
+        _DESCRIPTOR_CACHE[key] = entry
+        return entry[0]
+
+    descriptor, cores = entry
+    dst_addr = out.buffer_address()
+    rt = descriptor.kernels[0].runtime_args
+    for x, y in cores:
+        rt[x][y][RT_DST_ADDR] = dst_addr
+    return descriptor

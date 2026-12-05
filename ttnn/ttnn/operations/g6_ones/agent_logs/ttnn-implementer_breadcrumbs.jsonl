@@ -1,0 +1,1 @@
+{"event":"test_run","status":"pass","test":"tests/ttnn/unit_tests/operations/g6_ones/test_g6_ones.py","detail":"20 passed 4 skipped (dev+non-dev); golden 14 passed 6 xfailed; probe: all 4 TARGET cells bit-exact bypassing validate; profile c1 1538ns/4 cores, c2 11987ns/110 cores","ts":"2026-12-05T02:22:25+01:00"}
