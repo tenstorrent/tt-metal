@@ -374,11 +374,11 @@ def run(args):
                                 tw = ttnn.to_torch(ttnn.get_device_tensors(m_.tbuf)[0]).reshape(len(m_.cores), -1)
                                 from models.autoports.qwen_qwen4_35b_a3b.tt.mk.moe_stage import unpack_topk
 
-                                i0, w0, s0 = unpack_topk(tw[0], B)
+                                i0, w0, sg0 = unpack_topk(tw[0], B)
                                 bad = [r for r in range(B) if not (torch.equal(i0[r], i0[0]) and torch.equal(w0[r], w0[0])
-                                                                    and s0[r].item() == s0[0].item())]  # fmt: skip
+                                                                    and sg0[r].item() == sg0[0].item())]  # fmt: skip
                                 print(f"   router top-8 (leader): rows unlike row 0 {bad}; row 0 ids {i0[0].tolist()}; "
-                                      f"first bad {[(r, i0[r].tolist(), w0[r].tolist(), s0[r].item()) for r in bad[:2]]}",
+                                      f"first bad {[(r, i0[r].tolist(), w0[r].tolist(), sg0[r].item()) for r in bad[:2]]}",
                                       flush=True)  # fmt: skip
                                 if t == 0:
                                     for c_ in m_.cores:
@@ -414,10 +414,8 @@ def run(args):
                             print(f"   {fmt('qkv_proj (xbuf)', metrics(xb[:B, : xref.shape[1]], xref))} rows "
                                   f"{_rowdiff(xb[:B])}", flush=True)  # fmt: skip
                             ob = ttnn.to_torch(ttnn.get_device_tensors(h.obuf)[0]).float().reshape(-1, 1024)[:B]
-                            print(
-                                f"   {fmt('qsa out (obuf)', metrics(ob, rep(gold['qsa.attn_out'])[:, :1024] * torch.sigmoid(rep(gold['qsa.gate'])[:, :1024])))}",
-                                flush=True,
-                            )
+                            oref_ = rep(gold["qsa.attn_out"])[:, :1024] * torch.sigmoid(rep(gold["qsa.gate"])[:, :1024])
+                            print(f"   {fmt('qsa out (obuf)', metrics(ob, oref_))} rows {_rowdiff(ob)}", flush=True)
                     if st is not None and not args.rows_steps:  # (the golden state is after step steps - 1)
                         for c in range(4):
                             _, S_d = st.gdn.read_state(st.rec_t, st.s_t, B, dev=c)
