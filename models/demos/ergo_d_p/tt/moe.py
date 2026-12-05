@@ -12,9 +12,10 @@ tensor, so a captured trace stays right for every chunk. Dispatch, combine and t
 DeepSeek expert-parallel modules GPT-OSS prefill composes (EP=32, 8 experts per chip, one dispatch group per
 mesh column). All local experts run in one ``unified_routed_expert_moe`` launch, bounded by each expert's real
 token count on device: its ungated ReLU^2 activation reads only the up and down weights and computes
-``relu(x @ up)^2``, with no gate projection. Each expert's output RMSNorm then runs in place on its real rows, all
-local experts in one ``routed_expert_rms_norm`` launch; it has to sit between the expert and the weighted sum, so it
-cannot fold into the down projection. The output stays reduce-scattered over TP, the residual stream's layout.
+``relu(x @ up)^2``, with no gate projection. Its weights sit DRAM ND-sharded (DeepSeek's placement), so each core reads
+its N slice in one request per K-row. Each expert's output RMSNorm then runs in place on its real rows, all local
+experts in one ``routed_expert_rms_norm`` launch; it has to sit between the expert and the weighted sum, so it cannot
+fold into the down projection. The output stays reduce-scattered over TP, the residual stream's layout.
 """
 
 
@@ -31,6 +32,7 @@ from models.demos.deepseek_v3_d_p.tt.moe.tt_dispatch import TtDispatchModule
 from models.demos.deepseek_v3_d_p.tt.moe.tt_moe_gate_prefill import padding_config_tensor
 from models.demos.deepseek_v3_d_p.tt.moe.tt_moe_routing_setup import TtMoERoutingSetup
 from models.demos.deepseek_v3_d_p.tt.moe.tt_reduce import TtReduceModule
+from models.demos.deepseek_v3_d_p.tt.moe.tt_routed_expert import routed_expert_weight_memory_config
 from models.demos.gpt_oss_d_p.utils.general_utils import get_cache_file_name
 
 from .mlp import ReluSquaredMLP
@@ -130,17 +132,16 @@ class ErgoMoE:
         for local in range(self.experts_per_chip):
             up_w, down_w = routed[local] if routed else (None, None)
             for tensors, w, name in ((self.up, up_w, "up"), (self.down, down_w, "down")):
-                tensors.append(
-                    ttnn.as_tensor(
-                        w,
-                        device=mesh_device,
-                        dtype=expert_dtype,
-                        layout=ttnn.TILE_LAYOUT,
-                        memory_config=ttnn.DRAM_MEMORY_CONFIG,
-                        mesh_mapper=weights_mapper,
-                        cache_file_name=get_cache_file_name(cache_path, f"expert_{local}_{name}"),
-                    )
+                host = ttnn.as_tensor(
+                    w,
+                    dtype=expert_dtype,
+                    layout=ttnn.TILE_LAYOUT,
+                    mesh_mapper=weights_mapper,
+                    cache_file_name=get_cache_file_name(cache_path, f"expert_{local}_{name}"),
                 )
+                host = ttnn.squeeze(ttnn.squeeze(host, dim=0), dim=0)
+                memory_config = routed_expert_weight_memory_config(mesh_device, host.shape[-1], dram_nd_sharded=True)
+                tensors.append(ttnn.to_device(host, mesh_device, memory_config=memory_config))
             self.expert_norm.append(
                 ttnn.as_tensor(
                     norms[local] if norms else None,
