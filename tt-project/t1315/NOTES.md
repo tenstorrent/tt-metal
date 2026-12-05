@@ -42,12 +42,44 @@ Old Eros card line: 8 steps Euler, shift 12/3: `olderos-card` = q7a e8. Shift is
   `cb/b1/sem-s4x.mp4` (ErosMax) and `soe-s4x.mp4` (old Eros) when they exist.
 - Two time labels in the rule file were wrong (my clock estimate ran about 50 min ahead); a correction line is appended.
 
-## Next step (after the chains end)
+## State at 04:05 PST
 
-1. `cat tt-project/t1315/c1315*.done`; read `out/<label>/renders.jsonl` (warnings, `timed`, `noise_sha256` equal per seed across arms).
-2. Export each clip twice from its `.yuv` through `harness/bin/fasth3-cpu` (raw; with the unsharp), 24 fps,
-   x264 veryfast crf 17 mbtree=0.
-3. Rows: `python3 -I /home/smarton/chat-run/perframe.py` and `bands.py` on every export and on `cb/b1/ttc-s4x.mp4`;
-   luma at frames 8 and 120; flicker in the sign-text and leaves boxes; last-frame match; seconds with the stage split.
-4. Crop sheets, difference videos, page, `/home/smarton/fasth3/private/blur-4step/TABLE-BLUR.txt`, verdicts by the rule.
-5. `ttp obligation receipt o496`, result.json with the 12 cells.
+- Job 725 (v1t) ended: all 24 clips on disk (8 arms x 3 seeds), no error file. Job 726 (q7a) running since 03:59 PST,
+  727 (v1tm) and 730 (q7ah) wait in the line (other projects' 728 and 729 sit between 727 and 730: first in, first out).
+- The refine pass is not dropped by the tree with `MINIMAX_H3_LOWRES_STEPS=0` (r347 record: 5 forwards run, 1 refine).
+- First timing (v1t, seed 42, host load about 70-100): served arm 10.2 s per clip (denoise 7.6 s + decode 1.5 s = 9.1 s,
+  over the 8.0 s target by itself); one refine forward adds about 2.1 s.
+- Arm (d), LightX2V's or HyperFlow's adapter on the Eros files: left out. No line of the card files
+  (`/home/smarton/fasth3/data/t1111/dl-card/`: README and the two Civitai records) names either adapter.
+- CPU post step: `post1315.sh loop` runs detached as `post1315` (log and rc in the run folder of run 4800). Each pass
+  exports new clips (raw and with `unsharp=5:5:0.5:5:5:0`), runs the chat's perframe.py and bands.py on them and on the
+  chat's `cb/b1` clips (ttc, sem, soe, em4, em, oe4), my own rows (`measure1315.py rows`), crop sheets, pairs against
+  the served clip, and `table1315.py` (TABLE-BLUR.txt, page.html). After the four chains end: marker
+  `/home/smarton/fasth3/private/blur-4step/log/rows.done`, then background rows (t990/bgstab.py), VBench
+  (`fasth3-score --list`), marker `log/post.done`.
+- Everything a person reads is under `/home/smarton/fasth3/private/blur-4step/`: RULE-BLUR.txt, TABLE-BLUR.txt,
+  page.html, clips/, pairs/, crops-s<seed>-<model>.jpg, console/, rows.jsonl, pairs.jsonl, bg/, vb/, pf/, bd/, log/.
+
+## State at 04:15 PST
+
+- Jobs 725 (v1t, 24 clips), 726 (q7a, 15 clips, ended 04:04 PST) and 727 (v1tm) have ended: the clips of all 12 cells
+  are on disk. Job 730 (q7ah: extra rows only) waits in the line behind other projects' jobs 728 and 729.
+- Start noise, seed 44: one hash (66c38c4a09d8) in every arm of v1t, v1tm and q7a.
+- Timing from the table script (v1t, 2 timed clips, host load 70-100): served arm 10.04 s per clip, denoise + decode
+  9.02 s = 1.02 s over the 8.0 s target by itself; one refine forward: 11.24 s.
+- The post loop was restarted at 04:14 PST as `post1315b` (log and rc in the run folder of run 4800) with a new order:
+  perframe.py on the chat's clips and the raw exports, then on the sharpened exports, table and one interim `ttp note`
+  with the first rows (marker `log/first-rows.done`), then bands.py on the raw exports, my own rows, crops, pairs.
+  `log/rows.done` is written after the first whole pass once the v1t, q7a and v1tm chains have ended (it no longer
+  waits for q7ah); then background rows and VBench run once (`log/after.started`, `log/post.done`); q7ah's clips get
+  their rows in a later pass. Each tool takes about 10 s a clip under this load.
+
+## Next step
+
+1. When `log/rows.done` exists: `table1315.py --brief` (one line per arm), then TABLE-BLUR.txt sections 2, 4 and 5
+   (narrow reads), one crop sheet per model, the verdict per cell by RULE-BLUR.txt and the one recommendation.
+   If no arm reaches 1.40 at frames 8-120 inside 8.0 s: say so plainly with the nearest arm, its rows on three seeds
+   and its seconds; the sharpen is never the fix.
+2. If `log/table.log` shows a failure, fix `table1315.py` (temp file, rename) and run it once by hand.
+3. Background and VBench rows arrive later (`log/post.done`); "not ready" is said where they are missing.
+4. `ttp obligation receipt o496`, result.json with the 12 cells, `tp-commit` of the notes.
