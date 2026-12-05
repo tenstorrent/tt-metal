@@ -307,6 +307,9 @@ class MochiPipeline(PipelineAPIMixin):
                 evicts=[self._transformer] if self.reload_dit_model else [],
             )
 
+            with self._reshape_vae():
+                self.residency.load(self._vae.decoder)
+
         logger.info("Pipeline allocation run...")
         self(prompts=[""], num_inference_steps=2, guidance_scale=2, traced=False)
 

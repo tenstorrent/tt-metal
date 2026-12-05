@@ -50,7 +50,7 @@ uint32_t get_pf_type(bool output_is_sharded, const Tensor& tensor) {
     auto* device = tensor.device();
     uint32_t max_l1_size =
         (device->l1_size_per_core() / 2) - device->allocator()->get_base_allocator_addr(HalMemType::L1);
-    tt::DataFormat input_cb_data_format = tt::tt_metal::datatype_to_dataformat_converter(tensor.dtype());
+    tt::DataFormat input_cb_data_format = tt::tt_metal::cb_dataformat_for(tensor.dtype());
     uint32_t single_tile_size = tt::tile_size(input_cb_data_format);
     // Determine the max number of tiles that can be in any CB at a given time (1 input CB + 1 output CB = 2 total CBs)
     uint32_t max_tiles_per_cb = max_l1_size / (2 * single_tile_size);
@@ -87,6 +87,9 @@ void UntilizeDeviceOperation::validate_on_program_cache_miss(
     const operation_attributes_t& operation_attributes, const tensor_args_t& tensor_args) {
     using namespace tt::constants;
     const auto& input_tensor_a = tensor_args.input;
+    TT_FATAL(
+        !operation_attributes.sub_core_grids.has_value() || operation_attributes.sub_core_grids->num_cores() > 0,
+        "sub_core_grids must contain at least one core");
 
     uint32_t tensor_width = input_tensor_a.padded_shape()[-1];
     // tensor_width is 0 for a zero-width input; the height is 0 there in any case.
@@ -178,7 +181,8 @@ void UntilizeDeviceOperation::validate_on_program_cache_miss(
         // Use the effective output element size for alignment checks.
         // Untilize converts BFLOAT8_B inputs to BFLOAT16 outputs, so the element size becomes 2 bytes.
         uint32_t output_element_size_in_bytes = input_tensor_a.element_size();
-        if (input_tensor_a.dtype() == tt::tt_metal::DataType::BFLOAT8_B) {
+        if (input_tensor_a.dtype() == tt::tt_metal::DataType::BFLOAT8_B ||
+            tt::tt_metal::is_mx(input_tensor_a.dtype())) {
             output_element_size_in_bytes = 2;
         }
         const uint32_t output_row_size_bytes = output_shard_width * output_element_size_in_bytes;
