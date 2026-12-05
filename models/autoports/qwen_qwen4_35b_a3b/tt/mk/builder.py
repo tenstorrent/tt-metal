@@ -523,11 +523,14 @@ class MkBuilder:
     def _check_l1_overlap(self, tensors):
         """no two different L1 tensors of the program (or of the live programs in extra_tensors) share bytes on a core
         both are on (the same buffer twice, e.g. a shared result buffer, is one span). Arena bases are skipped: their
-        views are the program's tensors."""
-        bases = {id(t.arena.base()) for t in tensors if hasattr(t, "arena") and hasattr(t, "shard_bytes")}
+        views are the program's tensors. Views of an arena not allocated yet (build_programs pass 1: they address a
+        64 B placeholder) have no real bytes: not checked, and the program may not run (MkProgram.run raises)."""
+        views = [t for t in tensors if hasattr(t, "arena") and hasattr(t, "shard_bytes")]
+        bases = {id(t.arena.base()) for t in views}
+        self.arena_placeholder = any(t.arena.t is None for t in views)
         spans, seen = [], set()
         for t in tensors:
-            if id(t) in bases:
+            if id(t) in bases or (hasattr(t, "arena") and hasattr(t, "shard_bytes") and t.arena.t is None):
                 continue
             try:
                 sp = self._l1_span(t)
@@ -765,6 +768,8 @@ class MkProgram:
         self.b, self.mpd, self.io, self.probe_t, self.cores = b, mpd, io, probe_t, cores
 
     def run(self):
+        if getattr(self.b, "arena_placeholder", False):
+            raise RuntimeError("a program built against the L1 arena's placeholder (build_programs pass 1) never runs")
         ttnn.generic_op(self.io, self.mpd)
 
     @staticmethod
