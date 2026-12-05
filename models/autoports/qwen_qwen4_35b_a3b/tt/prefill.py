@@ -1001,18 +1001,24 @@ class Prefill:
         return (S + ROWQ - 1) // ROWQ * ROWQ
 
     def warm(self, slot=0):
-        """compile every bucket's programs (and their CCL semaphores) outside a trace: one prompt per bucket of
-        bucket - 1 tokens (a partial chunk), then a continuation chunk at a nonzero position; the decode state of
-        `slot` is overwritten (QSA pages of positions < max bucket)"""
+        """compile every bucket's programs (and their CCL semaphores) outside a trace: per bucket a prompt of
+        bucket - 1 tokens (a partial chunk) and a continuation chunk of bucket - 1 tokens at position 1; the decode
+        state of `slot` is overwritten (QSA pages of positions < max bucket)"""
         assert self.buckets, "warm() needs buckets"
         g = torch.Generator().manual_seed(0)
         for b in self.buckets:
             ids = torch.randint(0, 1000, (b - 1,), generator=g)
             carry, _ = self.run(ids, chunk=self.buckets[-1], slot=slot)
             carry.release()
-        carry, _ = self.run(torch.randint(0, 1000, (self.buckets[0] + 3,), generator=g), chunk=self.buckets[0],
-                            slot=slot)  # fmt: skip
-        carry.release()
+        if os.environ.get("QWEN4_PF_WARM_CONT", "0") != "1":  # old: one continuation chunk (smallest bucket)
+            carry, _ = self.run(torch.randint(0, 1000, (self.buckets[0] + 3,), generator=g), chunk=self.buckets[0],
+                                slot=slot)  # fmt: skip
+            carry.release()
+            return
+        for b in self.buckets:  # per bucket a chunk at a nonzero position (its own programs): 1 token, then b - 1
+            carry, _ = self.run(torch.randint(0, 1000, (1,), generator=g), chunk=b, slot=slot)
+            carry, _ = self.run(torch.randint(0, 1000, (b - 1,), generator=g), carry=carry, chunk=b, slot=slot)
+            carry.release()
 
     # ---- a prompt (chunk loop)
     def run(self, ids, *, carry: Carry | None = None, chunk=8192, slot=0, rec=None, stream=None, logits=True):
