@@ -132,11 +132,11 @@ class ErgoDecoderLayer:
         kv_cache,
         metadata: ChunkMetadata,
         cache_layer: int,
-        chunk: tuple[int, int],
+        slot_start: tuple[int, int],
     ) -> ttnn.Tensor:
         """One SP chunk of the residual stream [1, 1, chunk/SP, hidden] -> the layer output."""
         h = self._norm(x, self.attention_norm)
-        attn = self.attention(h, rope_mats, transformation_mat, kv_cache, metadata, cache_layer, chunk)
+        attn = self.attention(h, rope_mats, transformation_mat, kv_cache, metadata, cache_layer, slot_start)
         h.deallocate(True)
         x_attn = self._gate(attn, self.post_attention_norm, self.attention_residual, x)
         h = self._norm(x_attn, self.ffn_norm)

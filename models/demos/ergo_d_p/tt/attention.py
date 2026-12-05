@@ -122,7 +122,7 @@ class ErgoAttention:
         kv_cache: GptOssKVCache,
         metadata: ChunkMetadata,
         cache_layer: int,
-        chunk: tuple[int, int],
+        slot_start: tuple[int, int],
     ) -> ttnn.Tensor:
         """One SP chunk ``x`` [1, 1, chunk/SP, hidden] -> attention output, all-reduced over TP."""
         seq_local = x.shape[-2]
@@ -169,7 +169,7 @@ class ErgoAttention:
             cache_chunk.deallocate(True)
         if circular:
             # Circular reads take host ints only.
-            slot, start = chunk
+            slot, start = slot_start
             read = dict(
                 kv_actual=start,
                 logical_n=start + seq_local * sp,

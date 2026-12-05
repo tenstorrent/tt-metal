@@ -76,24 +76,26 @@ def allocate_window_rings(mesh_device, kv: GptOssKVCache, window: int, sp_axis: 
     return WindowRings(k=k, v=v, index=index, mask=mask, window=window)
 
 
-def ring_slab_rows(end: int, sp: int, chunk: int, capacity: int, window: int) -> torch.Tensor:
+def ring_slab_rows(end: int, sp: int, chunk_size: int, capacity: int, window: int) -> torch.Tensor:
     """``[sp, window]``: the slab row holding ring row r's position on SP row c, or -1 where c does not hold it."""
-    local = chunk // sp
+    local = chunk_size // sp
     r = torch.arange(window)
     q = end - 1 - torch.remainder(end - 1 - r, window)
-    owner = torch.where(q >= 0, torch.remainder(q, chunk) // local, -1)
-    row = torch.remainder(q // chunk, capacity // chunk) * local + torch.remainder(q, local)
+    owner = torch.where(q >= 0, torch.remainder(q, chunk_size) // local, -1)
+    row = torch.remainder(q // chunk_size, capacity // chunk_size) * local + torch.remainder(q, local)
     return torch.stack([torch.where(owner == c, row, -1) for c in range(sp)])
 
 
-def export_window_rings(mesh_device, kv: GptOssKVCache, rings: WindowRings, ccl, *, slot: int, end: int, chunk: int):
+def export_window_rings(
+    mesh_device, kv: GptOssKVCache, rings: WindowRings, ccl, *, slot: int, end: int, chunk_size: int
+):
     """Rebuild ``slot``'s local-layer rings from its slabs for positions applied up to ``end``."""
     sp_axis = 0
     sp = mesh_device.shape[sp_axis]
     n_local = kv.k_sliding.shape[0] // kv.num_users
     cap_local = kv.sliding_capacity // sp
     head_dim = kv.k_sliding.shape[-1]
-    rows = ring_slab_rows(end, sp, chunk, kv.sliding_capacity, rings.window)
+    rows = ring_slab_rows(end, sp, chunk_size, kv.sliding_capacity, rings.window)
     index = rows.clamp(min=0)[:, None, :] + (torch.arange(n_local) * cap_local)[None, :, None]
     mask = (rows >= 0).to(torch.bfloat16)[:, None, :, None].expand(sp, 1, rings.window, head_dim)
     shard_dims = [None, None]
@@ -164,7 +166,9 @@ def _blocks(tensor: ttnn.Tensor) -> int:
     return tensor.shape[2] // NUM_CONTIGUOUS_TOKENS_IN_DRAM_BANK
 
 
-def build_kv_chunk_table(mesh_device, kv: GptOssKVCache, rings: WindowRings, *, chunk: int, sp_axis: int = 0):
+def build_window_kv_chunk_table(
+    mesh_device, kv: GptOssKVCache, rings: WindowRings, *, chunk_size: int, sp_axis: int = 0
+):
     """The 32-config table: global layers' full-depth rows, then the local layers' rings, per kv head."""
     disagg = ttnn.experimental.disaggregation
     rows, cols = tuple(mesh_device.shape)
@@ -173,7 +177,7 @@ def build_kv_chunk_table(mesh_device, kv: GptOssKVCache, rings: WindowRings, *, 
     head_dim = kv.k.shape[-1]
     chunk_bytes = head_dim // ttnn.TILE_SIZE * TILE_BYTES
     tokens = NUM_CONTIGUOUS_TOKENS_IN_DRAM_BANK
-    local_blocks = chunk // rows // tokens
+    local_blocks = chunk_size // rows // tokens
     assert local_blocks % banks == 0, f"a chunk's {local_blocks} blocks per chip must fill whole bank sweeps"
     ring_blocks = rings.window // rows // tokens
     global_layers = [(layer, ordinal) for (layer, (sliding, ordinal, _)) in enumerate(kv.layer_map) if not sliding]
@@ -185,12 +189,12 @@ def build_kv_chunk_table(mesh_device, kv: GptOssKVCache, rings: WindowRings, *, 
     configs = {
         name: _config(
             num_layers=kv.num_layers,
-            max_seq_len=rings.window if window else kv.max_seq_len,
+            max_seq_len=rings.window if is_ring else kv.max_seq_len,
             num_users=kv.num_users,
             chunk_bytes=chunk_bytes,
-            tensor_type=disagg.KvChunkTensorType.Snapshot if window else disagg.KvChunkTensorType.Kv,
+            tensor_type=disagg.KvChunkTensorType.Snapshot if is_ring else disagg.KvChunkTensorType.Kv,
         )
-        for name, (_, _, window, _) in zip(names, specs)
+        for name, (_, _, is_ring, _) in zip(names, specs)
     }
     table = disagg.KvChunkAddressTable(configs, {name: disagg.ChunkCompression.STRIDED_ROWS for name in names})
 
@@ -205,11 +209,11 @@ def build_kv_chunk_table(mesh_device, kv: GptOssKVCache, rings: WindowRings, *, 
     def location(base: int, block: int) -> int:
         return ((block % banks) << 32) | (base + block // banks * chunk_bytes)
 
-    for config_id, (_, h, window, tensor) in enumerate(specs):
+    for config_id, (_, h, is_ring, tensor) in enumerate(specs):
         base = tensor.buffer_address()
         blocks = _blocks(tensor)
         for slot in range(kv.num_users):
-            if window:
+            if is_ring:
                 # Ring chunk t: SP row t // ring_blocks.
                 for layer, ordinal in local_layers:
                     first = slot * blocks + ordinal * ring_blocks

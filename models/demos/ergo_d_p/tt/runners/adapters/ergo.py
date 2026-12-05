@@ -37,7 +37,7 @@ class ErgoModelConfig:
 @dataclass
 class ErgoKvCaches(KvCaches):
     caches: list
-    window: WindowRings
+    rings: WindowRings
 
     def __getitem__(self, idx):
         return self.caches[idx]

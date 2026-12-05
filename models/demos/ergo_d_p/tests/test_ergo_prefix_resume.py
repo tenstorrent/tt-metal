@@ -188,7 +188,7 @@ def test_resume_mid_chunk(mesh_device, device_params, resume_at):
     full_positions = blockcyclic_positions(rows, CHUNK_SIZE, max_seq_len)
     keep = full_positions < n
     bounded = window_kv[0]
-    rings = window_kv.window
+    rings = window_kv.rings
     ring_rows = ring_slab_rows(n, rows, CHUNK_SIZE, bounded.sliding_capacity, rings.window)
     ring_positions = n - 1 - torch.remainder(n - 1 - torch.arange(rings.window), rings.window)
     ring_full_rows = torch.argsort(full_positions)[ring_positions]

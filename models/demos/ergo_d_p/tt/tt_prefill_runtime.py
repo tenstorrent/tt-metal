@@ -25,7 +25,7 @@ from models.demos.gpt_oss_d_p.tt.tt_prefill_runtime import TtPrefillRuntime
 from models.demos.gpt_oss_d_p.utils.general_utils import get_default_num_links
 
 from .checkpoint import ErgoCheckpoint
-from .kv_migration import build_kv_chunk_table, export_window_rings
+from .kv_migration import build_window_kv_chunk_table, export_window_rings
 from .model import ErgoModel, allocate_chunk_metadata
 from .rope import build_indexed_rope
 
@@ -141,7 +141,13 @@ class ErgoPrefillRuntime(TtPrefillRuntime):
         )
         if kv.bounded_sliding:
             export_window_rings(
-                self.mesh_device, kv, kv_caches.window, self.model.ccl, slot=slot_id, end=actual_end, chunk=chunk_size
+                self.mesh_device,
+                kv,
+                kv_caches.rings,
+                self.model.ccl,
+                slot=slot_id,
+                end=actual_end,
+                chunk_size=chunk_size,
             )
             if sink is not None:
                 publish(deferred)
@@ -162,10 +168,10 @@ class ErgoPrefillRuntime(TtPrefillRuntime):
     def build_kv_chunk_table(
         self, kv_caches, path: str, *, first_layer_idx: int = 0, num_my_layers=None, stage_layouts=None
     ) -> str:
-        """Serialize the 32-config table (``kv_migration.build_kv_chunk_table``) to ``path``; single rank only."""
+        """Serialize the 32-config table (``kv_migration.build_window_kv_chunk_table``) to ``path``; single rank only."""
         assert stage_layouts is None or all(len(layout) == 1 for layout in stage_layouts), "Ergo prefill is one rank"
         kv = self._resolve_kv(kv_caches)
         assert kv.bounded_sliding, "the Ergo migration table addresses the bounded cache and its rings"
-        table = build_kv_chunk_table(self.mesh_device, kv, kv_caches.window, chunk=self.max_chunk_size)
+        table = build_window_kv_chunk_table(self.mesh_device, kv, kv_caches.rings, chunk_size=self.max_chunk_size)
         ttnn.experimental.disaggregation.export_to_protobuf_file(table, path)
         return path
