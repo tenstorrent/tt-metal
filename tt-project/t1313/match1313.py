@@ -40,8 +40,10 @@ CLIPS = {
 }
 FULL = ["none", "b-off", "b-gain", "b-gainc", "b-ms", "b-gamma", "b-gammac", "a-off", "a-gain", "a-gainc", "a-gamma", "c1", "c2"]
 SOME = ["none", "b-gain", "b-gainc", "b-gammac", "c2"]
-PLAN = {"l44": FULL, "pin": FULL, "cpu158": FULL, "l45": FULL, "m44": SOME, "a45": SOME, "m45": SOME, "a44": ["none"], "cpu124": ["none"]}
-KEEP = {("l44", v) for v in ("none", "b-gain", "b-gainc", "b-gammac", "c1", "c2")} | {("a44", "none")}
+MORE = ["a-gammac", "s-gammac"]  # added after the first rows: the curve toward what serving has (the pictures; frame 0 alone)
+PLAN = {"l44": FULL + MORE, "pin": FULL + MORE, "cpu158": FULL + MORE, "l45": FULL + MORE, "m44": SOME + MORE, "a45": SOME + MORE,
+        "m45": SOME + MORE, "a44": ["none"], "cpu124": ["none"]}
+KEEP = {("l44", v) for v in ("none", "b-gain", "b-gainc", "b-gammac", "c1", "c2", "a-gammac", "s-gammac")} | {("a44", "none"), ("a45", "s-gammac"), ("m45", "s-gammac")}
 WHAT = {
     "none": "as rendered",
     "b-off": "(b) offset only, luma, to the 124-frame clip's mean",
@@ -54,6 +56,8 @@ WHAT = {
     "a-gain": "(a) gain about black (16), luma only, to the two pictures' mean",
     "a-gainc": "(a) the same gain on luma and on chroma (about 128)",
     "a-gamma": "(a) a power curve between black and white, luma only, to the two pictures' mean (not sulphur's)",
+    "a-gammac": "(a) the power curve to the two pictures' mean, and chroma scaled to the pictures' chroma level (not sulphur's)",
+    "s-gammac": "(a) the same curve and chroma gain fitted on frame 0 alone, lift only: what a stream could run (not sulphur's)",
     "c1": "(c) sulphur's ToneHold (182c889d5) with the first reference picture as the start picture",
     "c2": "(c) sulphur's luma match (5d106defd, the one LightX2V start-picture jobs run) with the first reference picture",
 }
@@ -170,6 +174,13 @@ def apply(name, run, me, tgt, pics):
         a, b, raw = fit_luma(pic, run[0, :H:4, ::4], 255)
         run[:, :H] = to_lut((v - b) / a)[run[:, :H]]
         return run, f"fit slope {raw:.3f} clamped to {a:.2f}, offset {b:+.1f}: y' = (y - ({b:.1f})) / {a:.2f}; white 235 from y {235 * a + b:.0f}"
+    if name == "s-gammac":
+        g, lut = gamma_for(run[:1], pics["mean"])
+        cg = max(pics["chroma"] / chroma_level(run[:1]), 1.0)
+        if g < 1:
+            run[:, :H] = lut[run[:, :H]]
+        run[:, H:] = to_lut(128 + cg * (v - 128))[run[:, H:]]
+        return run, f"from frame 0 alone (luma {me['f0']:.1f}): exponent {min(g, 1.0):.3f}, chroma gain {cg:.2f}"
     t = tgt if name[0] == "b" else pics
     kind = name[2:]
     T, m = t["mean"], me["mean"]
@@ -348,12 +359,16 @@ def sheets():
         for n, g in enumerate(groups, 1):
             sheet(f"{OUT}/sheet-{name}-{n}.jpg", [(lab(name, m), list(st(name, m))) for m in g] + [(lab(ref, "none") + " (the 124-frame clip)", list(st(ref, "none")))],
                   (448, 256))
+        if all(os.path.exists(f"{OUT}/stills/{name}-{m}.npy") for m in MORE):
+            sheet(f"{OUT}/sheet-{name}-4.jpg", [(lab(name, m), list(st(name, m))) for m in ["none", "b-gammac"] + MORE]
+                  + [(lab(ref, "none") + " (the 124-frame clip)", list(st(ref, "none")))], (448, 256))
+            sheet(f"{OUT}/detail-{name}-f79-more.jpg", [(f"{name} none | {name} a-gammac | {name} s-gammac", [st(name, m)[2] for m in ["none"] + MORE])], (672, 384))
         det = [("none", "b-gain", "b-gainc"), ("b-gammac", "c2", None)]
         sheet(f"{OUT}/detail-{name}-f79.jpg",
               [(" | ".join((f"{name} {m}" if m else f"{ref} (124 frames)") for m in row), [st(name, m)[2] if m else st(ref, "none")[2] for m in row]) for row in det],
               (672, 384))
     for name in ("m44", "a45", "m45"):
-        sheet(f"{OUT}/sheet-{name}.jpg", [(lab(name, m), list(st(name, m))) for m in SOME] + [(lab("a44", "none") + " (the 124-frame clip)", list(st("a44", "none")))], (448, 256))
+        sheet(f"{OUT}/sheet-{name}.jpg", [(lab(name, m), list(st(name, m))) for m in SOME + MORE if (name, m) in rows] + [(lab("a44", "none") + " (the 124-frame clip)", list(st("a44", "none")))], (448, 256))
     print("SHEETS DONE")
 
 
