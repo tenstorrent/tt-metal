@@ -95,10 +95,10 @@ on:
         type: boolean
         default: false
         description: "Group: ring-joint SDPA perf + high-bandwidth all-gather / sparse KV dispatch perf"
-      moe_gate:
+      e2e_recenter:
         type: boolean
         default: false
-        description: "Cross-model: moe_gate"
+        description: "TEMP: GLM-5.3 / K3 / K3.1 SC1 perf legs for target re-centring"
       platform:
         required: false
         type: choice
