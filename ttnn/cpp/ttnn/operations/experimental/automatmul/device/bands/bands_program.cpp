@@ -152,7 +152,9 @@ BandsProgram build_bands_program(
     const std::vector<uint32_t> widths(wset.begin(), wset.end());
     TT_FATAL(widths.size() <= 2, "automatmul BANDS: {} strip widths", widths.size());
     const bool pair = hw::is_pair(epi.act);
-    const uint32_t otb = hw::out_tile_bytes(th, epi.odt);
+    // (NAT-4: a block-float tile below 32 rows packs into a 64 B-aligned CB slot, as the input's: AMM_OUT_DSTRIDE)
+    const uint32_t otb_raw = hw::out_tile_bytes(th, epi.odt);
+    const uint32_t otb = (otb_raw + 63) / 64 * 64;
     const auto wr = width_rings(widths, D, NB, kb, sh.spill, sh.KCB, Da);
     TT_FATAL(wr.has_value(), "automatmul BANDS: no common weight ring (D={}, NB={})", D, NB);
     const auto& Dw = wr->first;
@@ -525,6 +527,9 @@ BandsProgram build_bands_program(
     }
     if (epi.bias) {
         ak.defines.emplace_back("AMM_BIAS", std::to_string(cb_bias));
+    }
+    if (otb != otb_raw) {
+        ak.defines.emplace_back("AMM_OUT_DSTRIDE", std::to_string(otb));
     }
     if (!gather && act_tb != hw::dt_tile_bytes(epi.idt, th)) {
         // NAT-4 (NAT-5): block-float pages in 16-row tiles: the CB slots are 64 B-aligned pages (AMM_IN_DSTRIDE, the

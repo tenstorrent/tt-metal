@@ -280,8 +280,8 @@ Tensor io_impl(
             }
             rows16 = Bl * ((M + 15) / 16 * 16);
         }
-        const bool tile_ok = tw == 32 && !transpose_a &&
-                             (th == 32 || (th == 8 && M <= 32 && lead1) || (th == 16 && rows16 <= 256));
+        const bool tile_ok = tw == 32 && (th == 32 || (!transpose_a && ((th == 8 && M <= 32 && lead1) ||
+                                                                         (th == 16 && rows16 <= 256))));
         if (!tile_ok) {
             if (!(th == 16 && tw == 32)) {
                 // the device retile goes through untilize, which returns wrong data for 8x32 and 32x16 tiles in this
@@ -420,7 +420,9 @@ Tensor io_impl(
                     bias->dtype() == DataType::BFLOAT4_B || bias->dtype() == DataType::FLOAT32) &&
                    bias->is_allocated() && bias->storage_type() == StorageType::DEVICE;
     }
-    const DataType core_dt = (bfp_out && (th != 32 || (bias.has_value() && !bias_try))) ? DataType::BFLOAT16 : out_dt;
+    // (NAT-4: a block-float output in 16-row tiles is packed by the tiny-tile plans in 64 B-aligned CB slots; 8-row
+    // block-float outputs stay bf16 + typecast)
+    const DataType core_dt = (bfp_out && (th == 8 || (bias.has_value() && !bias_try))) ? DataType::BFLOAT16 : out_dt;
     const bool dt_native = out_dt == core_dt;
     // (with a bias the matmul writes interleaved: the add then runs on interleaved operands, and a sharded result is
     // made by one to_memory_config after it)

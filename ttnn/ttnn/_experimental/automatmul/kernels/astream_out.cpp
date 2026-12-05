@@ -381,7 +381,11 @@ void kernel_main() {
 #else
         const uint32_t oc0 = c0, ow = w;
 #endif
+#ifdef AMM_OUT_DSTRIDE
+        constexpr uint32_t otb = AMM_OUT_DSTRIDE;  // NAT-4: a block-float tile below 32 rows in a 64 B-aligned slot
+#else
         const uint32_t otb = get_tile_size(cb_out);
+#endif
         const uint32_t nt = m_r * ow;
         uint32_t t = 0;
         for (uint32_t m = 0; m < m_r; ++m) {

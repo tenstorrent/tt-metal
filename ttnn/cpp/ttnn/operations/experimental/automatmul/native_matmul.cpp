@@ -434,8 +434,8 @@ Tensor matmul(
     if ((idt == prim::Dt::BF8 || idt == prim::Dt::BF4) && th == 8) {
         refuse("block-float inputs are read in 16x32 / 32x32 tiles only (tt-metal refuses 8x32 too)");
     }
-    if ((odt == prim::Dt::BF8 || odt == prim::Dt::BF4) && th != 32) {
-        refuse("block-float outputs are written in 32x32 tiles only");
+    if ((odt == prim::Dt::BF8 || odt == prim::Dt::BF4) && th == 8) {
+        refuse("block-float outputs are written in 16x32 / 32x32 tiles only");
     }
     if (tile.get_width() != 32) {
         refuse("input tile width " + std::to_string(tile.get_width()) + " unsupported (need [8|16|32, 32])");
