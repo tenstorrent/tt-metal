@@ -95,6 +95,10 @@ SDPA_EXTRA = os.environ.get("MAGI2_SDPA_EXTRA", "1") == "1"
 # a59, with MAGI2_SDPA_EXTRA: K chunk of the one-Q-chunk-per-core config (e.g. 384: q384 / k384 at full size, -3 % op
 # time but RMSE/std 2.5 % vs fp32 on the structured preview sink test, over its 2 % bar; 0, default: q192 / k512)
 SDPA_EXTRA_SINGLE_K = int(os.environ.get("MAGI2_SDPA_EXTRA_K1", "0"))
+# s24 a71: the time embedding's host sources and device tensors kept alive for 8 calls (no host->device write from a
+# temporary torch tensor freed while the write may still be pending; the 10 s device-latents pipeline fails at random,
+# 257731 / 257732). MAGI2_EMB_CACHE=0: as before.
+EMB_CACHE = os.environ.get("MAGI2_EMB_CACHE", "1") == "1"
 # a71: ring SDPA softmax with one constant offset per layer instead of the running row max (SDPAProgramConfig.fixed_max):
 # exp(scale * q.k - c), c = the Cauchy-Schwarz bound of the scaled score from the q / k norm weights (|q| <= sqrt(d) *
 # max|1 + w_q| after the RMSNorm, RoPE keeps norms), so no exp input exceeds 0. No max reduce, max subtraction or
@@ -3625,7 +3629,14 @@ class Magi2PreviewTransformer(Module):
         # text rows).
         emb = sinusoidal_embedding_1d(TIME_CHANNELS, torch.tensor([t / 1000.0, 0.0]))
         emb = torch.nn.functional.pad(emb, (0, HIDDEN * MHC_STREAMS - TIME_CHANNELS)).view(2, 1, 1, 1, -1)
-        e_t, e_0 = self.layout.replicated(emb[0]), self.layout.replicated(emb[1])
+        if EMB_CACHE:  # s24 a71: host sources and device tensors of the last 8 calls kept alive (same values)
+            keep = self.__dict__.setdefault("_emb_keep", [])
+            host = emb.clone().contiguous()
+            e_t, e_0 = self.layout.replicated(host[0]), self.layout.replicated(host[1])
+            keep.append((host, e_t, e_0))
+            del keep[:-8]
+        else:
+            e_t, e_0 = self.layout.replicated(emb[0]), self.layout.replicated(emb[1])
         if a36k.A36["emb"]:  # a36: the elementwise tail below as one op, checked bitwise once per shape
             m = seq.masks
             got = a36k.checked("emb", tuple(v.padded_shape), lambda: a36k.embed_rows(
