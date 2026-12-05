@@ -42,6 +42,22 @@ OperationSchema = _get_parser().OperationSchema
 YAML_SAFE_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
 
 
+LOOP_FACTOR_ENV = "LLK_PERF_LOOP_FACTOR"
+
+
+def resolve_loop_factor(yaml_value: int) -> int:
+    raw = os.environ.get(LOOP_FACTOR_ENV)
+    if raw is None or raw == "":
+        return yaml_value
+    try:
+        value = int(raw)
+    except ValueError:
+        raise ValueError(f"{LOOP_FACTOR_ENV}={raw!r} is not an integer") from None
+    if value < 1:
+        raise ValueError(f"{LOOP_FACTOR_ENV}={raw!r} must be >= 1")
+    return value
+
+
 def _format_loc(loc):
     parts = []
     i = 0
@@ -363,7 +379,7 @@ class FuserConfigSchema(BaseModel):
             global_config=GlobalConfig(
                 dest_acc=self.dest_acc,
                 test_name=f"{test_name}__unpack_to_dest" if routed else test_name,
-                loop_factor=self.loop_factor,
+                loop_factor=resolve_loop_factor(self.loop_factor),
                 quasar_use_dvalid=self.quasar_use_dvalid,
                 skip_for_perf=self.skip_for_perf or unrouted,
                 unpack_routed=routed,
