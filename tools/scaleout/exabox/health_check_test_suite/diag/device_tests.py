@@ -391,26 +391,37 @@ def read_result_summary(path: Path) -> dict | None:
     return summary if isinstance(summary, dict) else None
 
 
-def didt_runner_counts(status_json: Path) -> tuple[int, int, list[str]]:
-    """(passed, failed, failures) over the runner steps that ran. A step PASSes or WARNs, or FAILs or HANGs; steps
-    left out by the config or by the user (SKIP) count as neither."""
+# The reason the runner gives a step whose pytest id does not collect (a test module that does not import, a binary
+# that is not built): the step never ran, so it says nothing about the chips.
+RUNNER_NOT_COLLECTED = "does not collect"
+
+
+def didt_runner_counts(status_json: Path) -> tuple[int, int, list[str], list[str]]:
+    """(passed, failed, failures, not_run) over the runner steps. A step PASSes or WARNs, or FAILs or HANGs; a FAIL
+    whose test does not collect never ran and goes to not_run; steps left out by the config or by the user (SKIP)
+    count as none of these."""
     doc = json.loads(status_json.read_text())
-    passed, failed, failures = 0, 0, []
+    passed, failed, failures, not_run = 0, 0, [], []
     for step in doc.get("steps", []):
         status = step.get("status")
+        line = f"{step.get('key')}: {status} {step.get('reason', '')}".rstrip()
         if status in ("PASS", "WARN"):
             passed += 1
+        elif status == "FAIL" and str(step.get("reason", "")).startswith(RUNNER_NOT_COLLECTED):
+            not_run.append(line)
         elif status in ("FAIL", "HANG", "PENDING", "RUNNING"):
             failed += 1
-            failures.append(f"{step.get('key')}: {status} {step.get('reason', '')}".rstrip())
-    return passed, failed, failures
+            failures.append(line)
+    return passed, failed, failures, not_run
 
 
 def run_didt_runner(
     name: str, spec: dict, tt_metal: Path, env: dict, phase: Phase, dry_run: bool, logs_dir: Path
 ) -> None:
     """Run one DIDT_RUNNERS entry. PASS needs exit code 0, the runner's status.json, and at least one step that
-    passed with none failed: a run that never wrote its status, or ran nothing, is a FAIL."""
+    passed with none failed. A step that failed or hung, or a timeout, is a FAIL. A run that failed no step but
+    never wrote its status, ran nothing, or had a step whose test does not collect is a setup error: not a fault of
+    the unit, and never a PASS."""
     out_dir = logs_dir.parent / name
     # cmd is built exclusively from the DIDT_CONFIGS and DIDT_RUNNERS tables, the DIDT_RUNNER constant, this
     # interpreter and the run's own logs dir (no user-controlled input), and is executed as an argv list (no shell). A
@@ -472,43 +483,42 @@ def run_didt_runner(
         (Path(m.group(1)) for m in map(RUNNER_RUN_DIR_RE.match, log_path.read_text().splitlines()) if m), None
     )
     status_json = run_dir / "status.json" if run_dir else None
-    passed, failed, failures = 0, 0, []
+    passed, failed, failures, not_run = 0, 0, [], []
     note = ""
     if status_json is None or not status_json.is_file():
         note = f" no status.json ({'no run dir in the log' if run_dir is None else status_json})"
     else:
         try:
-            passed, failed, failures = didt_runner_counts(status_json)
+            passed, failed, failures, not_run = didt_runner_counts(status_json)
         except (OSError, ValueError) as e:
             note = f" unreadable status.json: {e}"
+    if not_run:
+        note += f" not run: {'; '.join(not_run)}"
     if timed_out:
         note += f" timeout after {spec['timeout_s']} s"
-    status = PASS if rc == 0 and not note and failed == 0 and passed > 0 else FAIL
+    did_not_run = not timed_out and failed == 0 and bool(note or passed == 0)
+    status = SKIP if did_not_run else PASS if rc == 0 and not note and failed == 0 and passed > 0 else FAIL
     suffix = f"({dt:.1f}s)"
-    if status == FAIL:
+    if status != PASS:
         suffix += f"  passed={passed} failed={failed}{note}"
     emit_result(name, status, suffix=suffix)
     details = (
         f"config={config} rc={rc} dur={dt:.1f}s passed={passed} failed={failed}{note} "
         f"status={status_json} log={log_path}"
     )
-    phase.add(
-        Check(
-            name=name,
-            status=status,
-            details=details,
-            data={
-                "config": config,
-                "command": cmdline,
-                "rc": rc,
-                "duration_s": dt,
-                "log_file": str(log_path),
-                "status_json": str(status_json) if status_json else None,
-                "testcases": {"passed": passed, "failed": failed, "failures": failures},
-            },
-            ip="other",
-        )
-    )
+    data = {
+        "config": config,
+        "command": cmdline,
+        "rc": rc,
+        "duration_s": dt,
+        "log_file": str(log_path),
+        "status_json": str(status_json) if status_json else None,
+        "testcases": {"passed": passed, "failed": failed, "failures": failures, "not_run": not_run},
+    }
+    if did_not_run:
+        phase.add(setup_error(name, f"not every DIDT runner step ran (passed={passed} failed={failed}{note}) log={log_path}", **data))
+        return
+    phase.add(Check(name=name, status=status, details=details, data=data, ip="other"))
 
 
 def run_tests(

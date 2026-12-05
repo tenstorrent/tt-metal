@@ -17,6 +17,7 @@ import tempfile
 import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from dataclasses import asdict
 from pathlib import Path
 from unittest import mock
 
@@ -39,7 +40,9 @@ from diag.device_tests import (  # noqa: E402
     run_tests,
 )
 from diag.galaxy import format_link_end  # noqa: E402
-from diag.model import FAIL, PASS, SKIP, WARN, Phase  # noqa: E402
+from diag.model import FAIL, PASS, SETUP_ERROR, SKIP, WARN, Phase  # noqa: E402
+from diag.verdict import ROWS as VERDICT_ROWS, verdict_lines  # noqa: E402
+from diag_runner import overall_status  # noqa: E402
 
 # gtest's output for a test that calls GTEST_SKIP(), including the summary that
 # lists the skipped test a second time. With no mesh graph descriptor the suite
@@ -312,14 +315,19 @@ if mode == "no_status":
 run_dir = out / "LOG_2026_11_27_10_00_host_abc"
 run_dir.mkdir(parents=True)
 print(f"run dir {run_dir}  (32 chips)", flush=True)
+not_collected = ("nd:minimal", "FAIL", "does not collect: tests/didt/test_minimal_matmul.py::test_minimal_matmul")
 steps = {
     "pass": [("nd:minimal", "PASS"), ("nd:ff1", "WARN")],
     "fail": [("nd:minimal", "PASS"), ("nd:ff1", "HANG")],
+    "numeric": [("nd:minimal", "FAIL", "PCC mismatch on 3 chips")],
+    "not_collected": [not_collected],
+    "some_not_collected": [not_collected, ("nd:ff1", "PASS")],
+    "not_collected_and_fail": [not_collected, ("nd:ff1", "FAIL", "PCC mismatch on 3 chips")],
     "empty": [],
 }[mode]
-doc = {"steps": [{"key": k, "status": st, "reason": "r"} for k, st in steps]}
+doc = {"steps": [{"key": s[0], "status": s[1], "reason": s[2] if len(s) > 2 else "r"} for s in steps]}
 (run_dir / "status.json").write_text(json.dumps(doc))
-sys.exit(1 if mode == "fail" else 0)
+sys.exit(0 if mode in ("pass", "empty") else 1)
 """
 
 
@@ -366,15 +374,55 @@ class TestDidtRunnerGrading(unittest.TestCase):
         self.assertIn("passed=1 failed=1", check.details)
         self.assertEqual(check.data["testcases"]["failures"], ["nd:ff1: HANG r"])
 
-    def test_no_status_json_is_fail(self):
+    def assert_setup_error(self, check):
+        """Not a fault of the unit: SKIP with a setup error, so the verdict names it, has no F19 and is never PASS."""
+        self.assertEqual(check.status, SKIP, check.details)
+        self.assertIn("not every DIDT runner step ran", check.data[SETUP_ERROR])
+        phase = Phase(name="tests")
+        phase.add(check)
+        phase.rollup()
+        report = {"phases": {"tests": asdict(phase)}}
+        self.assertEqual(overall_status(report), WARN)
+        lines = verdict_lines(report)
+        self.assertIn(f"Setup error: {check.name}: {check.data[SETUP_ERROR]}", " ".join(lines))
+        self.assertFalse([l for l in lines if VERDICT_ROWS["F19"].fault in l or "vdd_min" in l], lines)
+        self.assertEqual(lines[-2], "Final verdict: INCOMPLETE (not a fault): 1 stage(s) could not run (setup error)")
+
+    def test_no_status_json_is_a_setup_error(self):
         check, _, _ = self.run_fake("no_status")
-        self.assertEqual(check.status, FAIL)
+        self.assert_setup_error(check)
         self.assertIn("passed=0 failed=0 no status.json", check.details)
 
-    def test_nothing_ran_is_fail(self):
+    def test_nothing_ran_is_a_setup_error(self):
         check, _, _ = self.run_fake("empty")
-        self.assertEqual(check.status, FAIL)
+        self.assert_setup_error(check)
         self.assertIn("passed=0 failed=0", check.details)
+
+    def test_a_step_that_does_not_collect_is_a_setup_error_not_f19(self):
+        check, _, _ = self.run_fake("not_collected")
+        self.assert_setup_error(check)
+        self.assertIn("passed=0 failed=0 not run: nd:minimal: FAIL does not collect", check.details)
+        self.assertEqual(check.data["testcases"]["failures"], [])
+        self.assertEqual(check.data["rc"], 1)
+
+    def test_one_step_that_does_not_collect_keeps_the_run_from_passing(self):
+        check, _, _ = self.run_fake("some_not_collected")
+        self.assert_setup_error(check)
+        self.assertEqual((check.data["testcases"]["passed"], len(check.data["testcases"]["not_run"])), (1, 1))
+
+    def test_a_numeric_mismatch_stays_an_f19_fail(self):
+        for mode, key in (("numeric", "nd:minimal"), ("not_collected_and_fail", "nd:ff1")):
+            with self.subTest(mode):
+                check, _, _ = self.run_fake(mode)
+                self.assertEqual(check.status, FAIL, check.details)
+                self.assertNotIn(SETUP_ERROR, check.data)
+                self.assertEqual(check.data["testcases"]["failures"], [f"{key}: FAIL PCC mismatch on 3 chips"])
+                phase = Phase(name="tests")
+                phase.add(check)
+                phase.rollup()
+                lines = verdict_lines({"phases": {"tests": asdict(phase)}})
+                self.assertTrue([l for l in lines if VERDICT_ROWS["F19"].fault in l], lines)
+                self.assertTrue([l for l in lines if "vdd_min" in l], lines)
 
     def test_skip_reset_skips_the_runner(self):
         with tempfile.TemporaryDirectory() as tmp:
