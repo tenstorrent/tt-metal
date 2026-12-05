@@ -17,7 +17,6 @@
 
 #include <chrono>
 #include <cstdint>
-#include <exception>
 #include <memory>
 #include <string>
 #include <thread>
@@ -31,9 +30,9 @@
 #include <tt-metalium/workload/program.hpp>
 #include <tt-logger/tt-logger.hpp>
 #include <tt-umd/device_events/device_event_reader.hpp>
-#include <tt-umd/tt_device/tt_device.hpp>
 #include <tt_stl/assert.hpp>
 
+#include "device_event_test_utils.hpp"
 #include "device_fixture.hpp"
 #include "distributed/mesh_device_impl.hpp"
 #include "hostdev/device_events.h"
@@ -90,21 +89,16 @@ protected:
             tt::CoreType::ARC, CoordSystem::TRANSLATED);
         // With NOC translation on, ARC has the same coordinates on both NOCs.
         arc_ = tt_cxy_pair(chip_, arc.at(0).x, arc.at(0).y);
-        // Created before any send, since a reader sees only the events that arrive after it.
-        try {
-            events_ = MetalContext::instance().get_cluster().get_driver()->get_tt_device(chip_)->create_event_reader();
-            if (events_ != nullptr && !events_->is_firmware_attached()) {
-                events_.reset();
-            }
-        } catch (const std::exception& e) {
-            events_.reset();
-            log_info(tt::LogTest, "No device events from KMD: {}", e.what());
-        }
-        // ARC firmware forwards tile records only when it publishes events and NOC translation is on.
+        // Created before any send.
+        events_ = create_firmware_event_reader(chip_);
         noc_translation_ =
             MetalContext::instance().get_cluster().get_cluster_desc()->get_noc_translation_table_en().at(chip_);
-        arc_handles_pmm_ = events_ != nullptr && noc_translation_;
-        log_info(tt::LogTest, "ARC firmware {} PMM messages", arc_handles_pmm_ ? "handles" : "does not handle");
+        arc_handles_pmm_ = arc_handles_pmm(chip_);
+        log_info(
+            tt::LogTest,
+            "ARC firmware {} PMM messages; the host {} its events",
+            arc_handles_pmm_ ? "handles" : "does not handle",
+            events_ != nullptr ? "reads" : "does not read");
     }
 
     // After ARC took s's record: finds the event it raised, and checks it and the record left in s's L1.

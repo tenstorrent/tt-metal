@@ -29,9 +29,9 @@
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-logger/tt-logger.hpp>
 #include <tt-umd/device_events/device_event_reader.hpp>
-#include <tt-umd/tt_device/tt_device.hpp>
 
 #include <tt-metalium/vocabulary/hal_types.hpp>
+#include "device_event_test_utils.hpp"
 #include "hostdev/device_events.h"
 #include "hostdev/l1_ecc_halt_constants.h"
 #include "impl/context/metal_context.hpp"
@@ -334,23 +334,13 @@ TEST_F(L1EccHaltTest, WatchdogHaltIsReleasedOnReopen) {
     const uint32_t pmm_clear = arc_pmm_clear_message(x, y);
     ctx.get_cluster().write_reg(&pmm_clear, arc, arc_pmm_message_addr);
 
-    // Created before the halt, since a reader sees only the events that arrive after it. Null when KMD or ARC firmware
-    // does not publish device events.
-    std::unique_ptr<tt::umd::DeviceEventReader> events;
-    try {
-        events = ctx.get_cluster().get_driver()->get_tt_device(test_target_.chip)->create_event_reader();
-        if (events != nullptr && !events->is_firmware_attached()) {
-            events.reset();
-        }
-    } catch (const std::exception& e) {
-        events.reset();
-        log_info(tt::LogTest, "No device events from KMD: {}", e.what());
-    }
-    // Without NOC translation the halt handler does not send, and ARC firmware forwards tile records only when it
-    // publishes events and translation is on.
-    const bool noc_translation =
-        ctx.get_cluster().get_cluster_desc()->get_noc_translation_table_en().at(test_target_.chip);
-    const bool arc_handles_pmm = events != nullptr && noc_translation;
+    const auto chip = static_cast<ChipId>(test_target_.chip);
+    // Created before the halt.
+    const std::unique_ptr<tt::umd::DeviceEventReader> events = create_firmware_event_reader(chip);
+    // Without NOC translation the halt handler does not send.
+    const bool noc_translation = ctx.get_cluster().get_cluster_desc()->get_noc_translation_table_en().at(chip);
+    const bool arc_handles = arc_handles_pmm(chip);
+    const bool host_gets_events = arc_handles && events != nullptr;
 
     auto workload = single_core_workload(hang_kernel, {1});  // raises IRQ 3
     auto& cq = devices_[0]->mesh_command_queue();
@@ -358,7 +348,7 @@ TEST_F(L1EccHaltTest, WatchdogHaltIsReleasedOnReopen) {
     const auto halt_start = std::chrono::steady_clock::now();
     expect_halt_reported_by([&] { distributed::Finish(cq); });
     // The runtime's own listener gets the halt event, which ends the wait early.
-    if (arc_handles_pmm) {
+    if (host_gets_events) {
         EXPECT_LT(std::chrono::steady_clock::now() - halt_start, event_report_deadline);
     }
 
@@ -390,7 +380,7 @@ TEST_F(L1EccHaltTest, WatchdogHaltIsReleasedOnReopen) {
     };
     read_pmm_state();
     const auto ack_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
-    while (arc_handles_pmm && (pmm_word != 0 || magic != 0) && std::chrono::steady_clock::now() < ack_deadline) {
+    while (arc_handles && (pmm_word != 0 || magic != 0) && std::chrono::steady_clock::now() < ack_deadline) {
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
         read_pmm_state();
     }
@@ -398,23 +388,27 @@ TEST_F(L1EccHaltTest, WatchdogHaltIsReleasedOnReopen) {
         arc_pmm_record_message(x, y, static_cast<uint32_t>(halt_record_addr())) & arc_pmm_mailbox_mask;
     log_info(
         tt::LogTest,
-        "Core ({}, {}): PMM mailbox word 0x{:x}, record magic 0x{:x}: NOC translation {}, ARC firmware {} PMM messages",
+        "Core ({}, {}): PMM mailbox word 0x{:x}, record magic 0x{:x}: NOC translation {}, ARC firmware {} PMM "
+        "messages, the host {} its events",
         x,
         y,
         pmm_word,
         magic,
         noc_translation ? "on" : "off",
-        arc_handles_pmm ? "handles" : "does not handle");
+        arc_handles ? "handles" : "does not handle",
+        events != nullptr ? "reads" : "does not read");
     if (!noc_translation) {
         EXPECT_EQ(pmm_word, 0u) << "the halt handler sent a message without NOC translation";
         EXPECT_EQ(magic, tile_event_record_magic) << "record magic changed";
-    } else if (!arc_handles_pmm) {
+    } else if (!arc_handles) {
         EXPECT_EQ(pmm_word, pmm_sent) << "the halt message did not land";
         EXPECT_EQ(magic, tile_event_record_magic) << "record magic changed";
     } else {
         // ARC clears the mailbox word even when it rejects the record, and the magic only when it takes it.
         EXPECT_EQ(pmm_word, 0u) << "ARC did not clear the mailbox word";
         EXPECT_EQ(magic, 0u) << "ARC did not take the record";
+    }
+    if (host_gets_events) {
         // The event carries the record's header and its first 3 data words; the host reads the rest from L1.
         const uint16_t source = device_event_source_tile(test_target_.x, test_target_.y);
         bool found = false;
