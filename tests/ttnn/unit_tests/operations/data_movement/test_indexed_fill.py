@@ -1109,8 +1109,6 @@ def test_indexed_fill_docstring_padded_shape(device, expect_error):
     the padding when sharded the same way, and drops it when interleaved. The ttnn.indexed_fill docstring states
     both."""
     shape_a, shape_b = (4, 1, 32, 33), (2, 1, 32, 33)
-    # Shard rows of 48 BFLOAT16 values are 96 bytes, a multiple of 32, which the one-batch-per-core path needs
-    # (#67722).
     sharded_a = _row_major_height_sharded_padded(shape_a, 4, 48)
     torch_a = full_range_input(shape_a, ttnn.bfloat16, seed=1)
     torch_b = full_range_input(shape_b, ttnn.bfloat16, seed=2)
@@ -1332,3 +1330,187 @@ def test_indexed_fill_docstring_rejects_row_major_sharded(
             dim=dim,
             memory_config=sharded if output_sharded else ttnn.L1_MEMORY_CONFIG,
         )
+
+
+def _packed_rows_config(strategy, shape, shard_width, cores):
+    """L1 ROW_MAJOR WIDTH or BLOCK sharded config with an explicit shard width (and so shard row size)."""
+    height = shape[0] * shape[1] * shape[2]
+    if strategy == ttnn.ShardStrategy.WIDTH:
+        shard_shape = (height, shard_width)
+        layout = ttnn.TensorMemoryLayout.WIDTH_SHARDED
+        core_range = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(cores - 1, 0))})
+    else:
+        shard_shape = (height // cores, shard_width)
+        layout = ttnn.TensorMemoryLayout.BLOCK_SHARDED
+        core_range = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, cores - 1))})
+    spec = ttnn.ShardSpec(core_range, shard_shape, ttnn.ShardOrientation.ROW_MAJOR)
+    return ttnn.MemoryConfig(layout, ttnn.BufferType.L1, spec)
+
+
+@pytest.mark.parametrize("input_b_sharded", [False, True], ids=["b_interleaved", "b_width_sharded"])
+@pytest.mark.parametrize(
+    "shard_width",
+    [24, 40],
+    ids=["48B_rows", "80B_rows"],
+)
+def test_indexed_fill_row_major_width_sharded_packed_shard_rows(device, shard_width, input_b_sharded):
+    """Shard rows that are a multiple of 16 but not 32 bytes: the shard stores rows packed, so the shard-local
+    path must not pad them (#68165)."""
+    cores = 2
+    B, b, H, W = 4, 2, 32, shard_width * cores
+    config_a = _packed_rows_config(ttnn.ShardStrategy.WIDTH, (B, 1, H, W), shard_width, cores)
+    config_b = _packed_rows_config(ttnn.ShardStrategy.WIDTH, (b, 1, H, W), shard_width, cores)
+
+    torch_a = torch.rand((B, 1, H, W), dtype=torch.bfloat16)
+    torch_b = torch.rand((b, 1, H, W), dtype=torch.bfloat16)
+    batch_id = torch.tensor([3, 1])
+    input_a = ttnn.from_torch(
+        torch_a, dtype=ttnn.bfloat16, device=device, layout=ttnn.ROW_MAJOR_LAYOUT, memory_config=config_a
+    )
+    input_b = ttnn.from_torch(
+        torch_b,
+        dtype=ttnn.bfloat16,
+        device=device,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        memory_config=config_b if input_b_sharded else ttnn.L1_MEMORY_CONFIG,
+    )
+    output = ttnn.indexed_fill(_batch_id(device, [3, 1]), input_a, input_b, memory_config=config_a)
+    assert_equal(golden_indexed_fill(torch_a, torch_b, batch_id, dim=0), ttnn.to_torch(output))
+
+
+@pytest.mark.parametrize("shard_width", [24, 40], ids=["48B_rows", "80B_rows"])
+def test_indexed_fill_row_major_block_sharded_packed_shard_rows(device, shard_width):
+    cores = 2
+    B, b, H = 4, 2, 32
+    W = shard_width  # one column of shards, two rows of cores
+    config = _packed_rows_config(ttnn.ShardStrategy.BLOCK, (B, 1, H, W), shard_width, cores)
+    torch_a = torch.rand((B, 1, H, W), dtype=torch.bfloat16)
+    torch_b = torch.rand((b, 1, H, W), dtype=torch.bfloat16)
+    input_a = ttnn.from_torch(
+        torch_a, dtype=ttnn.bfloat16, device=device, layout=ttnn.ROW_MAJOR_LAYOUT, memory_config=config
+    )
+    input_b = ttnn.from_torch(
+        torch_b, dtype=ttnn.bfloat16, device=device, layout=ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.L1_MEMORY_CONFIG
+    )
+    output = ttnn.indexed_fill(_batch_id(device, [3, 1]), input_a, input_b, memory_config=config)
+    assert_equal(golden_indexed_fill(torch_a, torch_b, torch.tensor([3, 1]), dim=0), ttnn.to_torch(output))
+
+
+def test_indexed_fill_row_major_width_sharded_unaligned_shard_rows_rejected(device, expect_error):
+    """A 40-byte shard row is not 16-byte aligned, so it is not eligible for the shard-local path."""
+    cores, shard_width = 2, 20
+    B, b, H, W = 4, 2, 32, shard_width * cores
+    config = _packed_rows_config(ttnn.ShardStrategy.WIDTH, (B, 1, H, W), shard_width, cores)
+    input_a = ttnn.from_torch(
+        torch.ones(B, 1, H, W), dtype=ttnn.bfloat16, device=device, layout=ttnn.ROW_MAJOR_LAYOUT, memory_config=config
+    )
+    input_b = ttnn.from_torch(
+        torch.ones(b, 1, H, W),
+        dtype=ttnn.bfloat16,
+        device=device,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        memory_config=ttnn.L1_MEMORY_CONFIG,
+    )
+    with expect_error(RuntimeError, "not a multiple of the L1 alignment"):
+        ttnn.indexed_fill(_batch_id(device, [3, 1]), input_a, input_b, memory_config=config)
+
+
+@pytest.mark.parametrize("shard_width", [24, 40], ids=["48B_rows", "80B_rows"])
+def test_indexed_fill_row_major_width_sharded_packed_shard_rows_dram_input_b_rejected(
+    device, shard_width, expect_error
+):
+    """A DRAM input_b cannot be read into packed rows that are not a multiple of the DRAM alignment, so the
+    combination is not eligible for the shard-local path (#68165)."""
+    cores = 2
+    B, b, H, W = 4, 2, 32, shard_width * cores
+    config = _packed_rows_config(ttnn.ShardStrategy.WIDTH, (B, 1, H, W), shard_width, cores)
+    input_a = ttnn.from_torch(
+        torch.ones(B, 1, H, W), dtype=ttnn.bfloat16, device=device, layout=ttnn.ROW_MAJOR_LAYOUT, memory_config=config
+    )
+    input_b = ttnn.from_torch(
+        torch.ones(b, 1, H, W),
+        dtype=ttnn.bfloat16,
+        device=device,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+    with expect_error(RuntimeError, "move input_b to L1"):
+        ttnn.indexed_fill(_batch_id(device, [3, 1]), input_a, input_b, memory_config=config)
+
+
+@pytest.mark.parametrize("shard_width", [16, 48], ids=["32B_rows", "96B_rows"])
+def test_indexed_fill_row_major_width_sharded_dram_input_b_dram_aligned_rows(device, shard_width, expect_error):
+    """Shard rows that are a multiple of 32 but not 64 bytes with a DRAM input_b. They run where the DRAM alignment
+    divides them (32 on Wormhole) and are rejected where it doesn't (64 on Blackhole)."""
+    cores = 2
+    B, b, H, W = 4, 2, 32, shard_width * cores
+    config = _packed_rows_config(ttnn.ShardStrategy.WIDTH, (B, 1, H, W), shard_width, cores)
+    torch_a = torch.rand((B, 1, H, W), dtype=torch.bfloat16)
+    torch_b = torch.rand((b, 1, H, W), dtype=torch.bfloat16)
+    input_a = ttnn.from_torch(
+        torch_a, dtype=ttnn.bfloat16, device=device, layout=ttnn.ROW_MAJOR_LAYOUT, memory_config=config
+    )
+    input_b = ttnn.from_torch(
+        torch_b,
+        dtype=ttnn.bfloat16,
+        device=device,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+    if (shard_width * 2) % ttnn.get_dram_alignment() != 0:
+        with expect_error(RuntimeError, "move input_b to L1"):
+            ttnn.indexed_fill(_batch_id(device, [3, 1]), input_a, input_b, memory_config=config)
+        return
+    output = ttnn.indexed_fill(_batch_id(device, [3, 1]), input_a, input_b, memory_config=config)
+    assert_equal(golden_indexed_fill(torch_a, torch_b, torch.tensor([3, 1]), dim=0), ttnn.to_torch(output))
+
+
+@pytest.mark.parametrize("layout", [ttnn.ROW_MAJOR_LAYOUT, ttnn.TILE_LAYOUT], ids=["row_major", "tile"])
+def test_indexed_fill_block_sharded_grid_taller_than_shard_rows(device, layout, expect_error):
+    """A BLOCK_SHARDED grid with more rows than input_a has shard rows (4 grid rows, 2 shard rows) is not eligible
+    for the shard-local path: TILE takes the generic path and ROW_MAJOR, which has no generic path, is rejected."""
+    B, b, H, W = 4, 2, 32, 64
+    grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 3))})
+    config = ttnn.MemoryConfig(
+        ttnn.TensorMemoryLayout.BLOCK_SHARDED,
+        ttnn.BufferType.L1,
+        ttnn.ShardSpec(grid, (B * H // 2, W), ttnn.ShardOrientation.ROW_MAJOR),
+    )
+    torch_a = torch.rand((B, 1, H, W), dtype=torch.bfloat16)
+    torch_b = torch.rand((b, 1, H, W), dtype=torch.bfloat16)
+    input_a = ttnn.from_torch(torch_a, dtype=ttnn.bfloat16, device=device, layout=layout, memory_config=config)
+    input_b = ttnn.from_torch(
+        torch_b, dtype=ttnn.bfloat16, device=device, layout=layout, memory_config=ttnn.L1_MEMORY_CONFIG
+    )
+    if layout == ttnn.ROW_MAJOR_LAYOUT:
+        with expect_error(RuntimeError, "not eligible"):
+            ttnn.indexed_fill(_batch_id(device, [3, 1]), input_a, input_b, memory_config=config)
+        return
+    output = ttnn.indexed_fill(_batch_id(device, [3, 1]), input_a, input_b, memory_config=config)
+    assert_equal(golden_indexed_fill(torch_a, torch_b, torch.tensor([3, 1]), dim=0), ttnn.to_torch(output))
+
+
+@pytest.mark.parametrize(
+    "input_b_memory_config", [ttnn.L1_MEMORY_CONFIG, ttnn.DRAM_MEMORY_CONFIG], ids=["b_l1", "b_dram"]
+)
+@pytest.mark.parametrize("W", [24, 40, 20], ids=["48B_rows", "80B_rows", "40B_rows"])
+def test_indexed_fill_row_major_height_sharded_one_batch_per_core_packed_rows(device, W, input_b_memory_config):
+    """ROW_MAJOR HEIGHT_SHARDED, one batch per core, batch_id in L1: rows that are not a multiple of 32 bytes. The
+    one-batch-per-core path reads them packed when it can, and the generic path takes the rest (#67722)."""
+    B, b, H = 4, 2, 32
+    grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(B - 1, 0))})
+    config = ttnn.MemoryConfig(
+        ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+        ttnn.BufferType.L1,
+        ttnn.ShardSpec(grid, (H, W), ttnn.ShardOrientation.ROW_MAJOR),
+    )
+    torch_a = torch.rand((B, 1, H, W), dtype=torch.bfloat16)
+    torch_b = torch.rand((b, 1, H, W), dtype=torch.bfloat16)
+    input_a = ttnn.from_torch(
+        torch_a, dtype=ttnn.bfloat16, device=device, layout=ttnn.ROW_MAJOR_LAYOUT, memory_config=config
+    )
+    input_b = ttnn.from_torch(
+        torch_b, dtype=ttnn.bfloat16, device=device, layout=ttnn.ROW_MAJOR_LAYOUT, memory_config=input_b_memory_config
+    )
+    output = ttnn.indexed_fill(_batch_id(device, [3, 1]), input_a, input_b, memory_config=config)
+    assert_equal(golden_indexed_fill(torch_a, torch_b, torch.tensor([3, 1]), dim=0), ttnn.to_torch(output))

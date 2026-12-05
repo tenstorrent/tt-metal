@@ -39,9 +39,9 @@ void kernel_main() {
     constexpr bool IS_SHARD_LOCAL = (mode >= 2);
     constexpr bool IS_B_SAME_SHARDED = (mode == 3);
 
-    // NOC addresses require 32B alignment; round up page_size so that shard-local direct
-    // address arithmetic produces aligned base addresses on every core.
-    constexpr uint32_t shard_page_stride = (page_size + 31u) & ~31u;
+    // Shards store pages packed (no per-page padding), so the shard-local stride is page_size.
+    // The host rejects ROW_MAJOR shard rows that are not a multiple of the L1 NoC alignment.
+    constexpr uint32_t shard_page_stride = page_size;
 
     const auto s0 = TensorAccessor(tensor::input_a);
     const auto s1 = TensorAccessor(tensor::input_b);
