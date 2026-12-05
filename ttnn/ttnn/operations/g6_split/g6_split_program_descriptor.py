@@ -33,6 +33,9 @@ KERNEL_DIR = Path(__file__).parent / "kernels"
 # --- Blocking knobs (host constants; the effective values are computed once in _plan) ---
 BLOCK_TILES = 16
 CB_DEPTH_BLOCKS = 2
+BANK_AFFINE = False  # True: walk x pages bank class by bank class (stride = #DRAM banks), coalescing in-bank runs
+READ_TRIDS = 0  # 0 = one drain-all read barrier per block; >= 2 = trid sliding window of that depth
+WRITE_TRIDS = 0  # 0 = one writes-flushed per block; >= 2 = write-trid sliding window of that depth
 
 # --- Mechanism caps ---
 MAX_PIECES = 256  # piece base addresses travel as writer common RT args
@@ -61,12 +64,35 @@ def geometry(shape, split_size, d):
     return {"A": A, "P": P, "outer": outer, "A_d": A_d, "inner": inner, "T": T, "K": K, "lt_last": lt_last}
 
 
-def plan_work(P, grid):
+def effective_cb_depth_blocks():
+    """CB ring depth in blocks: room for the reader's trid window plus the writer's."""
+    if not (READ_TRIDS or WRITE_TRIDS):
+        return CB_DEPTH_BLOCKS
+    return max(CB_DEPTH_BLOCKS, max(READ_TRIDS, 1) + max(WRITE_TRIDS, 1))
+
+
+def walk_start_page(t, P, stride):
+    """Input page at position t of the walk that visits bank class 0, 1, ... (stride S).
+
+    Class b holds pages b, b+S, b+2S, ... < P, i.e. ceil((P - b) / S) pages. S = 1 is the
+    plain contiguous order (page t).
+    """
+    b = 0
+    while True:
+        n_b = (P - b + stride - 1) // stride
+        if t < n_b:
+            return b + t * stride
+        t -= n_b
+        b += 1
+
+
+def plan_work(P, grid, num_dram_banks=1):
     """Work distribution + effective block knobs. Single source of truth for every knob."""
     (num_cores, all_cores, group_1, group_2, pages_g1, pages_g2) = ttnn.split_work_to_cores(grid, P, row_wise=True)
     max_pages_per_core = max(pages_g1, pages_g2)
     block_tiles = max(1, min(BLOCK_TILES, max_pages_per_core))
-    cb_depth_blocks = CB_DEPTH_BLOCKS
+    read_trids = READ_TRIDS
+    cb_depth_blocks = effective_cb_depth_blocks()
     return {
         "num_cores": num_cores,
         "all_cores": all_cores,
@@ -77,6 +103,9 @@ def plan_work(P, grid):
         "max_pages_per_core": max_pages_per_core,
         "block_tiles": block_tiles,
         "cb_depth_blocks": cb_depth_blocks,
+        "read_trids": read_trids,
+        "write_trids": WRITE_TRIDS,
+        "bank_stride": num_dram_banks if BANK_AFFINE else 1,
     }
 
 
@@ -108,7 +137,8 @@ def build_program(input_tensor, pieces, split_size, d) -> CachedProgram:
     device = input_tensor.device()
     geo = geometry(input_tensor.shape, split_size, d)
     grid = device.compute_with_storage_grid_size()
-    work = plan_work(geo["P"], grid)
+    work = plan_work(geo["P"], grid, ttnn.get_memory_view(device, ttnn.BufferType.DRAM).num_banks)
+    bank_stride = work["bank_stride"]
 
     page_size = input_tensor.buffer_page_size()
     for p in pieces:
@@ -137,16 +167,22 @@ def build_program(input_tensor, pieces, split_size, d) -> CachedProgram:
     cores = ttnn.grid_to_cores(num_cores, grid.x, grid.y, True)
     reader_rt = ttnn.RuntimeArgs()
     writer_rt = ttnn.RuntimeArgs()
-    p_begin = 0
-    for idx, core in enumerate(cores):
-        n = work["pages_g1"] if idx < n_g1 else work["pages_g2"]
+    # Chunk j of the walk goes to core order[j]. With bank affinity, consecutive chunks
+    # (same bank class) are dealt to cores bank_stride apart so a bank's readers are
+    # spread over the grid rather than clustered next to each other.
+    order = sorted(range(num_cores), key=lambda c: (c % bank_stride, c // bank_stride))
+    t_begin = 0  # position in the walk order (== page index when bank_stride == 1)
+    for j, idx in enumerate(order):
+        core = cores[idx]
+        n = work["pages_g1"] if j < n_g1 else work["pages_g2"]
+        p_begin = walk_start_page(t_begin, geo["P"], bank_stride)
         reader_rt[core.x][core.y] = [p_begin, n]
         writer_rt[core.x][core.y] = [p_begin, n]
-        p_begin += n
-    assert p_begin == geo["P"], f"work split covers {p_begin} of {geo['P']} pages"
+        t_begin += n
+    assert t_begin == geo["P"], f"work split covers {t_begin} of {geo['P']} pages"
 
     # ---- kernels ----
-    reader_ct = [CB_PAGE_STAGE, block_tiles]
+    reader_ct = [CB_PAGE_STAGE, block_tiles, work["read_trids"], cb_depth_blocks, bank_stride, geo["P"]]
     reader_ct.extend(ttnn.TensorAccessorArgs(input_tensor).get_compile_time_args())
 
     out_ct = ttnn.TensorAccessorArgs(pieces[0]).get_compile_time_args()
@@ -154,7 +190,18 @@ def build_program(input_tensor, pieces, split_size, d) -> CachedProgram:
         assert list(ttnn.TensorAccessorArgs(p).get_compile_time_args()) == list(
             out_ct
         ), "all pieces must share one TensorAccessorArgs CT set"
-    writer_ct = [CB_PAGE_STAGE, block_tiles, geo["A_d"], geo["inner"], geo["T"], geo["K"], geo["lt_last"]]
+    writer_ct = [
+        CB_PAGE_STAGE,
+        block_tiles,
+        geo["A_d"],
+        geo["inner"],
+        geo["T"],
+        geo["K"],
+        geo["lt_last"],
+        bank_stride,
+        geo["P"],
+    ]
+    writer_ct += [work["write_trids"], cb_depth_blocks]
     writer_ct.extend(out_ct)
 
     reader_kernel = ttnn.KernelDescriptor(

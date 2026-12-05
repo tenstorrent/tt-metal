@@ -16,7 +16,7 @@ from ttnn.operations._op_contract import ExcludedCell, UnsupportedAxisValue
 
 from .g6_split_program_descriptor import (
     BLOCK_TILES,
-    CB_DEPTH_BLOCKS,
+    effective_cb_depth_blocks,
     L1_BUDGET_BYTES,
     MAX_PIECES,
     build_program,
@@ -121,7 +121,7 @@ def validate(input_tensor, split_size, dim=0):
 
     # L1 footprint (BB-05). block_tiles <= BLOCK_TILES, so the knob ceiling bounds every
     # shape; checking the bound avoids re-running split_work_to_cores on every call.
-    footprint = l1_footprint_bytes(BLOCK_TILES, CB_DEPTH_BLOCKS, input_tensor.buffer_page_size())
+    footprint = l1_footprint_bytes(BLOCK_TILES, effective_cb_depth_blocks(), input_tensor.buffer_page_size())
     if footprint > L1_BUDGET_BYTES:
         raise ValueError(f"g6_split: L1 footprint {footprint} B exceeds {L1_BUDGET_BYTES} B")
 

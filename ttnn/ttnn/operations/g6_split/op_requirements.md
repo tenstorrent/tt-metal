@@ -27,7 +27,7 @@
 
 **Generality queue: empty.** `TARGET − SUPPORTED = ∅` on every axis (dtype, layout and alignment). `feature_spec.py` deliberately limits TARGET to the production config (BB-22), and `INVALID = []`. No generality refinement exists to file. Under the 2:1 cadence, the remaining phases are therefore perf only, on the flagged case.
 
-### [ ] Refinement 1 — Speed up the perf-flagged production split
+### [x] Refinement 1 — Speed up the perf-flagged production split
 
 **Type**: perf
 
@@ -49,3 +49,13 @@ No SUPPORTED change. The block knobs stay single-source in `plan_work()`.
 **Done when**: one of these holds:
 - **(a)** A lever lands with a device-ns win beyond the 3% noise band on the flagged shape. The flagged case stays bit-exact, the golden suite is green (all 6 loose cases plus the cartesian cell), and the guard set shows no regression. There is one kernel path × TILE × DRAM-interleaved, so the guard set is the flagged shape plus its K = 1 form (`LOOSE_CASES[3]`: `split_size = 248320`), which is the only other > 32-tile cell.
 - **(b)** Every lever named above is measured and reverted, with before/after device-ns recorded in `changelog.md`. That establishes the op is at its practical DRAM bound.
+
+**Outcome**: outcome (b), with no winning lever. The flagged case measured 72.7 µs at HEAD (median of 3 calls) and 73.1–73.4 µs on the new default, which is within the noise band. The K = 1 guard measured 72.7 vs 72.8 µs. Each lever is now a live, correct knob in `g6_split_program_descriptor.py`, defaulted to the old behaviour. On device:
+- `READ_TRIDS` (reader trid ring, depth 2–4, block 4/8/16) measured 72.1–74.1 µs, flat.
+- `WRITE_TRIDS` (writer twin, a per-block write-trid flush window) measured 73.5–75.0 µs, flat or slightly worse, alone or paired with `READ_TRIDS`.
+- Posted writes (throwaway test) measured 72.6 µs, flat, so they were not kept.
+- `BANK_AFFINE` (stride-8 bank-class walk with in-bank coalescing of reads and writes) measured 87–103 µs, a 20–40% regression. Coalescing does not cause it: with coalescing disabled it is still 89 µs. Concentrating each core's stream on one DRAM endpoint loses the NoC path spread that the interleaved walk gets for free.
+
+What binds is the DRAM / NoC-endpoint side. The ablation measured read-only (writes stubbed) at 41 µs, about 388 GB/s, and write-only (reads stubbed) at 52 µs, about 306 GB/s. Combined, the op runs at 72.5 µs, about 438 GB/s, or 86% of the 512 GB/s spec. That sits inside the 82–90% real-workload band, so no kernel-side issue or barrier lever moves it.
+
+Next to try: per-core DRAM endpoint selection, so writes from different cores use different NoC ports of a bank, if the accessor ever exposes one. It was not tried here because the interleaved TensorAccessor fixes one endpoint per bank per NoC, and changing that is outside this op.

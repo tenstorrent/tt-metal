@@ -17,7 +17,11 @@ import ttnn
 from ttnn.operations.g6_split import g6_split
 
 
-@pytest.mark.parametrize("shape,split_size,dim", [((1, 1, 32, 248320), 62080, 3)], ids=["prod"])
+@pytest.mark.parametrize(
+    "shape,split_size,dim",
+    [((1, 1, 32, 248320), 62080, 3), ((1, 1, 32, 248320), 248320, 3)],
+    ids=["prod", "prod_k1"],
+)
 def test_g6_split_perf(device, shape, split_size, dim):
     torch.manual_seed(0)
     x = torch.randn(shape, dtype=torch.float32).to(torch.bfloat16)

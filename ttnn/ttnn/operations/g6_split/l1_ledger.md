@@ -13,7 +13,7 @@ Inventory: 1 CB. There are no intermediates, no scaler and no output CB (the wri
 | Symbol | Bound | Established by |
 |---|---|---|
 | `block_tiles` | `1 ≤ block_tiles ≤ BLOCK_TILES = 16` | `_plan()`: `min(BLOCK_TILES, max_pages_per_core)` |
-| `cb_depth_blocks` | `= CB_DEPTH_BLOCKS = 2` | host constant |
+| `cb_depth_blocks` | `= effective_cb_depth_blocks()`: `CB_DEPTH_BLOCKS = 2` when `READ_TRIDS = WRITE_TRIDS = 0` (default); otherwise `max(CB_DEPTH_BLOCKS, max(READ_TRIDS,1) + max(WRITE_TRIDS,1))` so both trid windows fit the ring (Refinement 1) | host constant + derived |
 | page size | 2048 B (bf16 32×32 tile) | SUPPORTED dtype = bfloat16, layout = TILE |
 
 ## Footprint
