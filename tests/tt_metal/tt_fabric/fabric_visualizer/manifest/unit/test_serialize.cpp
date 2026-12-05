@@ -354,6 +354,19 @@ TEST(ManifestSerialize, WritesATypedFieldAsItsContent) {
     EXPECT_EQ(read_back<StreamReg<uint32_t>>(to_manifest_json(stream)).stream_id, 22);
 }
 
+// A ring buffer is written as its content, and read back only when its type names a packet header type.
+TEST(ManifestSerialize, WritesARingBufferAsItsContent) {
+    const RingBuffer ring_buffer = register_ring_buffer<LowLatencyPacketHeaderT<0>>(0x1000, 4, 0x100);
+    const ManifestJson written = to_manifest_json(ring_buffer);
+    EXPECT_EQ(written, to_manifest_json(static_cast<const content::L1&>(ring_buffer)));
+    EXPECT_EQ(read_back<RingBuffer>(written).num_elements, 4);
+
+    const L1At<uint32_t> words{register_l1_region<uint32_t>(0x1000)};
+    expect_read_fails_with<std::vector<RingBuffer>>(
+        ManifestJson::array({to_manifest_json(words)}).dump(),
+        fmt::format(R"(Test: /0 has type "{}", which isn't a packet header type)", get_manifest_type_name<uint32_t>()));
+}
+
 // A HexU64 is written as 0x and 16 hex digits, and reads back only from that spelling.
 TEST(ManifestSerialize, WritesAndReadsAHexU64) {
     expect_json(to_manifest_json(HexU64{0x1234}), R"("0x0000000000001234")");

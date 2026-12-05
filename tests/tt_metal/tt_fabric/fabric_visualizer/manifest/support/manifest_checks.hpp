@@ -41,8 +41,8 @@ void expect_round_trips(const ManifestFacts& facts);
 
 // Every region for_each_router_region and for_each_arch_area give, in `facts`:
 // - is at its path in the PER_ROUTER JSON, with its address and type;
-// - comes typed, as the model holds it: an L1At<T> or StreamReg<T> whose type is T's name, or for a ring buffer an
-//   untyped content::L1;
+// - comes typed, as the model holds it: an L1At<T> or StreamReg<T> whose type is T's name, or for a ring buffer a
+//   RingBuffer;
 // - has a path whose parts (find_region_path_channel, find_region_path_edge, find_region_path_erisc) name the channel,
 //   edge and ERISC fields the region is a member of in the model.
 void expect_region_paths_hold(const ManifestFacts& facts);

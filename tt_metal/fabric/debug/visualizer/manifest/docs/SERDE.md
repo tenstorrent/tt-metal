@@ -85,6 +85,7 @@ The serializers:
 | `BuildIdentity` | Its members; reading checks each is this build's |
 | `HexU64` | `"0x"` and 16 hex digits (`make_asic_id_text`), such as a local chip's `asic_id` |
 | `L1At<T>`, `StreamReg<T>` | A typed field's region or register, as its `content::L1` or `content::StreamReg`; reading fails on a `type` other than `T`'s registered name |
+| `RingBuffer` | A channel's ring buffer, as its `content::L1`; reading fails on a `type` that isn't a packet header type |
 
 The two refs write and read through `fabric_manifest_paths.hpp`. Reading a string that isn't a path of the right kind
 fails naming it: `/meshes/M0/chips/C7/local/routers/E0/link/peer is "M0/C7", which is not a router path, such as M0/C7/E0`.
