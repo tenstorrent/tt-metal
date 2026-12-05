@@ -39,3 +39,36 @@
 - Tests added:
   - `test_g6_tril.py::test_every_partial_tile_offset`: d ∈ [−34, 34] on 64×64, covering every in-tile offset and face class of the mask.
   - `_op_bench.py` honours `G6_BENCH_CALLS` for median-of-N device timing.
+
+## Refinement 2 — Rebalance c1's work across the two data-movement RISCs and retire reads per tile
+- Date: 2026-12-05
+- What was done:
+  - Reused: the store_route kernels, the `RangeWalk` and class-list split, the `G6TrilPlan` CT-arg path, and the Refinement 1 face mask. The mask was moved into `g6_tril_common.hpp` as `face_offset` / `face_class` / `mask_partial_face`, so both RISCs share it.
+  - Added three single-source plan knobs, each a CT switch:
+    - `READER_ZERO_PCT` (default **50**): the reader writes the tail of each core's zero-list range from its own zero page `cb_reader_zero_tile`. That page is filled by local reads that ride the first read barrier, and the zero writes are issued after that barrier. The writer writes the head of the range.
+    - `MASK_SPLIT` (parked off): a partial tile is written face by face. Zero faces go straight from `MEM_ZEROS_BASE` to DRAM, kept faces from the slot. Partial faces are masked in parallel: even-ordinal faces on the reader, odd-ordinal faces on the writer. The block is pushed on landing.
+    - `READ_TRID` (parked off): every tile is read under its own trid, retired and pushed one at a time. The pushes still total `block_tiles` per block, so the ring stays aligned, and the writer waits per tile, then waits for the nominal total.
+  - The reader now carries the output accessor and a third common RT arg (`out_addr`).
+  - BB-03 holds: the reader ends with `noc_async_write_barrier`, and flushes its own slot writes before it refills a slot.
+- Device time (median of 25 calls, Tracy):
+  - c1 2.57 → 2.56 µs (neutral);
+  - c4 2.61 → 2.59 µs (neutral);
+  - c2 34.4 → 29.5 µs (−14%; the RISCs are now balanced at 29.4 / 28.8 µs).
+- Lever A/B (median, µs, c1 / c4 / c2):
+  - baseline: 2.57 / 2.61 / 34.4;
+  - split: 2.56 / 2.58 / 34.7;
+  - trid: 2.53 / 2.55 / 34.6;
+  - split + trid: 2.52 / 2.56 / 34.7;
+  - zeros 25%: 2.59 / 2.61 / 32.8;
+  - zeros 50%: 2.56 / 2.59 / 29.5;
+  - zeros 50% + trid: 2.57 / 2.61 / 29.8;
+  - split + zeros 50% + trid: 2.60 / 2.69 / 29.7;
+  - zeros 100%: 2.98 / 3.05 / 37.0.
+- c1 ablation (µs): empty 0.18; reads only 1.28; reads + nonzero writes 2.05; no mask 2.49; full 2.57.
+- Accuracy achieved: bit-exact. PCC=1.000000, relative RMS=0, 0 bit mismatches on shapes [64×64 for every d ∈ [−34, 34], (1,1,512,512) d ∈ {0, −1, 5}, (1,1,2048,2048) d=0, (1,1,64,96) d ∈ {5, −40}], under all six knob combinations.
+- Golden test progress: 14/14 passing
+- Issues encountered: none functionally. c1 did not move beyond noise, because it is DRAM-bank-0 bound, not RISC bound.
+  - Interleaved page → bank is tj mod 8, so the lower triangle loads bank 0 with 24 reads + 32 writes, 115 KB.
+  - That gives a per-bank bound ≈ 2.0 µs, against the 1.6 µs even-spread estimate.
+  - The remaining headroom (~0.5 µs) is bank-0 idle time at the read-latency start and at the read → write turn-around. The next lever is a bank-aware issue order: bank-0 reads first, bank-0 zero writes late.
+- Tests added: `test_g6_tril.py::test_cross_risc_knobs`, which runs 6 knob combinations over every partial-tile offset plus c1/c4/c2/rectangular shapes, bit-exact. `_op_bench.py` now takes `G6_KNOBS` overrides for A/B runs.

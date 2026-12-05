@@ -2,3 +2,4 @@
 {"event":"fix_applied","detail":"face NoC zero from MEM_ZEROS_BASE + word-column unrolled stores; nz list reversed over cores; knobs zero_source/core_placement/bank_stagger parked","ts":"2026-12-05T03:32:14+01:00"}
 {"event":"test_run","status":"pass","detail":"unit 12+4 pass (plain + --dev), golden 14/14, c1 4.07->2.62us c4 4.18->2.64 c2 34.3->34.2","ts":"2026-12-05T03:32:14+01:00"}
 {"event":"test_run","status":"pass","test":"test_g6_tril.py","detail":"17 passed incl. 5 knob combos (split, zeros50, trid, split+zeros50+trid, split+zeros100), bit-exact","ts":"2026-12-05T03:38:52+01:00"}
+{"event":"test_run","status":"pass","test":"unit dir 27 + golden 14","detail":"READER_ZERO_PCT=50 default; c2 34.4->29.5us, c1 neutral (bank-0 bound)","ts":"2026-12-05T03:44:38+01:00"}

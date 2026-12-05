@@ -58,7 +58,7 @@ BANK_STAGGER = False
 MASK_SPLIT = False
 # READER_ZERO_PCT: share (%) of each core's zero-list range written by the reader (tail of the range,
 #   after its first read barrier, from its own zero page); 0 = the writer writes every zero tile.
-READER_ZERO_PCT = 0
+READER_ZERO_PCT = 50
 # READ_TRID: per-tile read transaction ids; each tile is pushed to the writer as soon as it lands.
 READ_TRID = False
 

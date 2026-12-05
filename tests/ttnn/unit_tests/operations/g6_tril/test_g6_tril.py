@@ -193,8 +193,8 @@ def plan_knobs(monkeypatch):
 
 @pytest.mark.parametrize(
     "mask_split, reader_zero_pct, read_trid",
-    [(True, 0, False), (False, 50, False), (False, 0, True), (True, 50, True), (True, 100, False)],
-    ids=["split", "zeros50", "trid", "split_zeros50_trid", "split_zeros100"],
+    [(False, 0, False), (True, 0, False), (False, 50, False), (False, 0, True), (True, 50, True), (True, 100, False)],
+    ids=["all_off", "split", "zeros50", "trid", "split_zeros50_trid", "split_zeros100"],
 )
 def test_cross_risc_knobs(device, plan_knobs, mask_split, reader_zero_pct, read_trid):
     """Every partial-tile offset, c1, c4, c2 and a rectangular plane under each knob combination."""
