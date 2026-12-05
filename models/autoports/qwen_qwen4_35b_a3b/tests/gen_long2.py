@@ -16,7 +16,8 @@ import argparse
 import json
 import time
 
-from models.autoports.qwen_qwen4_35b_a3b.tests.test_generator_e2e import SP, Alloc, Req, decode_run, prefill, specs
+from models.autoports.qwen_qwen4_35b_a3b.tests.test_generator_accuracy import Row, prefill_row
+from models.autoports.qwen_qwen4_35b_a3b.tests.test_generator_e2e import SP, Alloc, decode_run, specs
 from models.autoports.qwen_qwen4_35b_a3b.tt import gen_core as GC
 from models.autoports.qwen_qwen4_35b_a3b.tt.generator import Qwen4Generator
 from models.autoports.qwen_qwen4_35b_a3b.tt.mk.mesh import close_mesh, open_mesh
@@ -41,12 +42,10 @@ def main():
         gen.allocate(specs(nvb), lambda e: isinstance(e[0][0], (tuple, list)))
         gen.capture()
         print(f"[gen_long2] generator ready in {time.time() - t0:.0f} s (pool {nvb} blocks)", flush=True)
-        req = Req(ids + [0] * (a.steps + 1), Alloc(nvb), B)
-        cuts = list(range(0, P, GC.VB)) + [P]
+        # as test_generator_accuracy: 1024-token chunks, two GDN state window sets alternating (served)
+        req = Row("long2", ids + [0] * (a.steps + 1), [], P, Alloc(nvb))
         t1 = time.time()
-        lg = None
-        for s0, e in zip(cuts[:-1], cuts[1:]):
-            lg = prefill(gen, B, req, 0, s0, e, final=e == P)
+        lg = prefill_row(gen, B, req, 0, P)
         tp = time.time() - t1
         first = int(lg.float().flatten().argmax())
         print(f"[gen_long2] prefill {P} tokens {tp:.1f} s; first token {first}", flush=True)

@@ -174,12 +174,28 @@ def layout_probe(mesh, rpb: int = 3) -> dict:
     """BEHAVIOURAL fingerprint of the stages' weight layouts: the stages' own setup code on small seeded weights (real
     shapes where the layout depends on them), hash of the blobs they would upload. A stage edit that changes a layout
     changes this; one that does not (kernel args, destinations ...) does not."""
-    from models.autoports.qwen_qwen4_35b_a3b.tt.mk.gr_stage import GrWeights
-
     g = torch.Generator().manual_seed(1234)
     r = lambda *sh: torch.randn(*sh, generator=g)  # noqa: E731
     ctx = _Ctx("capture")
     out = {}
+    # the fingerprint is of the CODE at the default layout: the GR layout switches (gr_x_local: QMK_GR_NOFF / QMK_GR_XL /
+    # QMK_GR_XL_RB) only pick another cached variant (the x_local form is probed at bt 8), so they must not change it
+    # (QMK_GR_NOFF=1 made the bt 1 probe x_local: StaleCache 'pg_down.b1' on a fresh cache, hdbatch_1 2026-12-05)
+    env_keep = {k: os.environ.pop(k) for k in ("QMK_GR_NOFF", "QMK_GR_XL", "QMK_GR_XL_RB") if k in os.environ}
+    try:
+        _probe_records(ctx, mesh, rpb, r)
+    finally:
+        os.environ.update(env_keep)
+    for name, rec in sorted(ctx.records.items()):
+        out[name] = _blob_hash(rec["host"])
+        out[name + ".sig"] = json.dumps(_stage_sig(rec["stage"]), sort_keys=True)
+        out[name + ".mc"] = json.dumps(_mc_json(rec["mc"]), sort_keys=True)
+    return out
+
+
+def _probe_records(ctx, mesh, rpb, r):
+    from models.autoports.qwen_qwen4_35b_a3b.tt.mk.gr_stage import GrWeights
+
     with _patched(ctx):
         capture_matvec(ctx, mesh, rpb, "p_bf8", [r(2048, 3088) for _ in range(4)], "bf8")
         capture_matvec(ctx, mesh, rpb, "p_bf16", r(2048, 257), "bf16")
@@ -192,11 +208,6 @@ def layout_probe(mesh, rpb: int = 3) -> dict:
         for ks in (2, 8):
             capture_experts(ctx, mesh, rpb, f"pe{ks}", [r(3, 2048, 256) for _ in range(4)],
                             [r(3, 128, 2048) for _ in range(4)], "bf8", ks=ks)  # fmt: skip
-    for name, rec in sorted(ctx.records.items()):
-        out[name] = _blob_hash(rec["host"])
-        out[name + ".sig"] = json.dumps(_stage_sig(rec["stage"]), sort_keys=True)
-        out[name + ".mc"] = json.dumps(_mc_json(rec["mc"]), sort_keys=True)
-    return out
 
 
 def stage_file_hashes() -> dict:
