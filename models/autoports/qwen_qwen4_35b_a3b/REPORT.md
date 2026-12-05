@@ -354,6 +354,13 @@ fixed 03:35Z so run_cost.py can attribute items).
   SDPA stays at its softmax / DEST limit (57.5 ms with the cut). So ~-30 ms per QSA layer one-shot, about -0.25 s on
   a 32K prefill in 8192 chunks (QSA 1.41 s profiled), est 8-12 h; queued after the MoE and GR fixes, if time remains.
 
+- GR + inject as one program per GR (prefill; est 8-12 h, bound ~-0.5 s at 32K): per chip ~160 MB per GR + inject (read r
+  and y, write r' and x) vs ~550 MB today (n fp32, n16, u fp32 and the inject's r pass go through DRAM). Needs per-core
+  hidden-column slices and two cross-core reductions per 32-row block (sum of squares [32 x 4]; the partial
+  d = n16 @ W_down [32 x 288] over K = 8192, which spans every core's slice; W_down / W_up do not fit one core's L1); the
+  reduction latency over 64 row blocks per call is the risk. Built instead, in steps: inject folded into the GR head (A,
+  ~-0.15-0.2 s), the W_up matmul with the tail in its epilogue (B, ~-0.16 s); doc/PREFILL.md.
+
 - QSA decode tile-row limit not lifted (estimate 2-3 h). A score core holds at most 256 compressed-key tile rows,
   so a step fits only if the sum over users of ceil(floor(n/4)/32) is at most 256 x the score cores. Over that, the
   guard (038451b113e) writes NaN rows, and the generator refuses to start (f1dd2632f17). Today the KV pools bound
