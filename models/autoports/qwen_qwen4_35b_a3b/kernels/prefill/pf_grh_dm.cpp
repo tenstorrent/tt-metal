@@ -6,7 +6,9 @@
 #include "api/dataflow/dataflow_api.h"
 #include "models/autoports/qwen_qwen4_35b_a3b/kernels/prefill/pf_grh.hpp"
 
+#if defined(PFGH_INJ)
 constexpr uint32_t INJ_G = 4;  // = compute G
+#endif
 
 using namespace pfgh;
 
@@ -107,10 +109,12 @@ void kernel_main() {
     for (uint32_t b = 0; b < 4; b++) {
         na[b] = get_arg_val<uint32_t>(9 + b);
     }
+#if defined(PFGH_INJ)
     uint32_t ra[4];
     for (uint32_t b = 0; b < 4; b++) {
         ra[b] = get_arg_val<uint32_t>(b);
     }
+#endif
     for (uint32_t u = u0; u < u0 + nu; u++) {
         const uint32_t i = u / 4, b = u % 4;
 #if defined(PFGH_INJ)
