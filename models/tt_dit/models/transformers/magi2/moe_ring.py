@@ -93,7 +93,12 @@ MR = {"on": os.environ.get("MAGI2_R2_MRING", "0") == "1", "calls": 0,
       # 257683: units of <= 6 row tiles make the expert kernel weight-read bound (12.2 vs 7.3 ms per call)
       "wcost": int(os.environ.get("MAGI2_MRING_WCOST", "0")),
       # ringx: expert weight read order rotated per core (expert_kernel "rot"); weight blocks buffered (0: default)
-      "rot": int(os.environ.get("MAGI2_MRING_ROT", "0")), "wbuf": int(os.environ.get("MAGI2_MRING_WBUF", "0"))}  # fmt: skip
+      "rot": int(os.environ.get("MAGI2_MRING_ROT", "0")), "wbuf": int(os.environ.get("MAGI2_MRING_WBUF", "0")),
+      # ringx weight-resident experts (separate cores, a deal per hop): expert affinity for the whole call (each
+      # core runs fixed pieces of experts every hop) and the first "ws" blocks of its pieces resident in L1 (read
+      # from DRAM once per call); -1 off. Expert row tiles per unit "emt" (default 6 in this mode: L1)
+      "ws": int(os.environ.get("MAGI2_MRING_WS", "-1"))}  # fmt: skip
+WS_CAP = 32  # whole-call pieces per core at most (reader scratch)
 # ringx bench: per moe_ring call, host-synchronized time of the program, then of each MR["diag"] variant in BENCH["diags"]
 # on the same inputs (outputs discarded) -> BENCH["log"] [(variant, us)]
 BENCH = {"on": 0, "diags": [], "log": []}
@@ -252,13 +257,16 @@ def _moe_ring_once(layout, x_heads: ttnn.Tensor, r2_all: ttnn.Tensor, xri: ttnn.
         c = {**c, "diag": MR["diag"]}
     if MR["wcost"]:
         c = {**c, "wauto": 0, "wcost": MR["wcost"]}
+    if MR["ws"] >= 0:
+        assert not MR["merged"] and (MR["hopg"] & 0xFE) == 0xFE and not MR["stag"], "ws: separate cores, per hop"
+        c = {**c, "wauto": 0, "mt": MR["emt"] or 6}
     if MR["rot"]:
         c = {**c, "rot": MR["rot"]}
     if MR["wbuf"]:
         c = {**c, "wbuf": MR["wbuf"]}
     if MR["stag"]:
         assert not MR["merged"] and (MR["hopg"] & 0xFE) == 0xFE, "stag: separate cores, a deal per hop"
-    key = ("mring", id(mesh), str(linear_fidelity()), MR["stag"], split, MR["merged"], MR["cbuf"], MR["lag"], MR["prow0"], MR["pslow"], MR["crows"], pbuf is not None, MR["rsplit"], MR["mlast"], MR["cfid"], MR["dyn"], cst is not None, MR["hopg"], MR["ne"], MR["slots"], MR["ccols"], rc, MR["bank"], MR["fast"], int(bool(MR["stamp"])), hl, n, d, y_rows, pr, top_k, p_chunks,
+    key = ("mring", id(mesh), str(linear_fidelity()), MR["ws"], MR["stag"], split, MR["merged"], MR["cbuf"], MR["lag"], MR["prow0"], MR["pslow"], MR["crows"], pbuf is not None, MR["rsplit"], MR["mlast"], MR["cfid"], MR["dyn"], cst is not None, MR["hopg"], MR["ne"], MR["slots"], MR["ccols"], rc, MR["bank"], MR["fast"], int(bool(MR["stamp"])), hl, n, d, y_rows, pr, top_k, p_chunks,
            info.shape[-1], tuple(sorted((k, v) for k, v in c.items())), expert_kernel._layouts(io))  # fmt: skip
     hit = _PROGS.get(key)
     if hit is None:
@@ -396,6 +404,8 @@ def _build(layout, io, hl, n, d, r_rows, rf, pr, p_chunks, top_k, pack1, c, cst=
         ("EX_PLAN_BYTES", str(plan_bytes)), ("EX_HOPG", str(hopg)), ("EX_NPLAN", str(nplan)),
         ("EX_WSOFF_CB", str(CB_WSOFF)), ("EX_MRING", "1"), ("EX_YDONE_SEM", str(SEM_YDONE)),
         ("EX_STAG", str(MR["stag"])),
+    ] + ([("EX_WS", "1"), ("EX_WS_RB", str(MR["ws"])), ("EX_WS_MT", "65535"), ("EX_WS_CAP", str(WS_CAP)),
+          ("EX_WS_GUR_CB", "13"), ("EX_WS_DNR_CB", "14")] if MR["ws"] >= 0 else []) + [
     ] + slow_defs  # fmt: skip
 
     def cb(index, pages, dtype, page, cores):
@@ -407,7 +417,7 @@ def _build(layout, io, hl, n, d, r_rows, rf, pr, p_chunks, top_k, pack1, c, cst=
 
     gu_tiles, dn_tiles = dt * 2 * nb, nb * dt
     cnt_w = (groups + 15) // 16 * 16
-    scr_words = cnt_w + groups * 32 + groups
+    scr_words = cnt_w + groups * 32 + groups + (4 * WS_CAP if MR["ws"] >= 0 else 0)
     ec = expert_cores
     cbs = [
         cb(CB_XRM, xrows * dt, ttnn.bfloat16, BF16_TILE, ec),
@@ -424,6 +434,9 @@ def _build(layout, io, hl, n, d, r_rows, rf, pr, p_chunks, top_k, pack1, c, cst=
         cb(CB_YBASE, 1, ttnn.uint32, rounded(info_bytes), ec),
         cb(CB_RSCR, 1, ttnn.uint32, rounded(4 * scr_words), ec),
     ]
+    if MR["ws"] > 0:  # ringx: the resident gate / up (reader) and down (writer) blocks
+        cbs += [cb(13, MR["ws"] * gu_tiles, ttnn.bfloat16, BF16_TILE, ec),
+                cb(14, MR["ws"] * dn_tiles, ttnn.bfloat16, BF16_TILE, ec)]
     acc = lambda t: ttnn.TensorAccessorArgs(t).get_compile_time_args()  # noqa: E731
     ex_reader_ct = [CB_XRM, CB_GU, CB_DN, CB_PLAN, CB_CNT, CB_IDX] + acc(x_local) + acc(xri) + acc(info)
     ex_reader_ct += acc(gu) + acc(dn) + acc(x_all) + acc(soff)

@@ -181,10 +181,48 @@ void kernel_main() {
         cbgu.push_back(GU_TILES);
     };
 #else
-    auto read_block = [&](uint32_t g, uint32_t j) {
+#ifndef EX_WS
+#define EX_WS 0
+#define EX_WS_RB 0
+#endif
+#if EX_WS && EX_WS_RB > 0
+    // ringx EX_WS: resident gate / up blocks (EX_WS_RB per core, read from DRAM once per call, then copied into the
+    // gate / up ring over the core's own NoC port for every unit that uses them)
+    static_assert(EX_DNW, "ws: the writer reads (and keeps) the down blocks");
+    CircularBuffer cbgur(EX_WS_GUR_CB);
+    cbgur.reserve_back(EX_WS_RB * GU_TILES);
+    const uint32_t gur_base = cbgur.get_write_ptr();
+    uint8_t gu_loaded[EX_WS_RB];
+    for (uint32_t i = 0; i < EX_WS_RB; ++i) {
+        gu_loaded[i] = 0;
+    }
+#endif
+    auto read_block = [&](uint32_t g, uint32_t j, uint32_t rslot = 0, uint32_t rn = 0) {
         cbgu.reserve_back(GU_TILES);
 #if !EX_DNW  // EX_DNW: the writer reads the down weights
         cbdn.reserve_back(DN_TILES);
+#endif
+#if EX_WS && EX_WS_RB > 0
+        if (j < rn) {
+            const uint32_t slot = rslot + j;
+            const uint32_t ra = gur_base + slot * GU_TILES * TILE_BYTES;
+            if (!gu_loaded[slot]) {
+                const uint32_t gu_page0 = (g * EX_J + j) * GU_TILES;
+                for (uint32_t i = 0; i < GU_TILES; ++i) {
+                    noc.async_read(gu_acc, CoreLocalMem<uint32_t>(ra + i * TILE_BYTES), TILE_BYTES,
+                                   {.page_id = gu_page0 + i}, {});
+                }
+                noc.async_read_barrier();
+                gu_loaded[slot] = 1;
+            }
+            noc_async_read(get_noc_addr(ra), cbgu.get_write_ptr(), GU_TILES * TILE_BYTES);
+            noc_async_read_barrier();
+            cbgu.push_back(GU_TILES);
+            return;
+        }
+#else
+        (void)rslot;
+        (void)rn;
 #endif
 #ifndef EX_WSKIP
 #define EX_WSKIP 1
@@ -298,6 +336,28 @@ void kernel_main() {
             }
         };
 #endif
+#if EX_WS
+        // ringx EX_WS: expert affinity. One deal of the whole call's rows (all shards) over the expert cores, with no
+        // weight cost: each core's pieces (expert g, rows [a, b) of its list) are fixed for the call, and every hop
+        // the core runs the same fraction [a / cnt, b / cnt) of the hop's rows of g. The first EX_WS_RB blocks of
+        // the core's pieces stay resident (read from DRAM once per call). Same rows, same math per row: bit-identical.
+        static_assert(EX_NPLAN == S && !EX_STAG && !EX_LATE, "ws: a deal per hop");
+        volatile tt_l1_ptr uint32_t* aff = hc + EX_G;  // (scratch after the hop counts, moe_ring.py sizes it)
+        uint32_t naff = 0, aslot[EX_WS_CAP], ares[EX_WS_CAP];
+        {
+            const uint32_t me_ws = get_absolute_logical_x() * EX_GRID_Y + get_absolute_logical_y();
+            if (me_ws < EX_NCORES) {
+                naff = experts_plan::make_plan(cnts, EX_G, EX_N, EX_WS_MT, 0, EX_NCORES, me_ws, aff);
+            }
+            ASSERT(naff <= EX_WS_CAP);
+            uint32_t left = EX_WS_RB;
+            for (uint32_t u = 0; u < naff; ++u) {
+                ares[u] = left < EX_J ? left : EX_J;
+                aslot[u] = EX_WS_RB - left;
+                left -= ares[u];
+            }
+        }
+#endif
         for (uint32_t k = 0; k < EX_NPLAN; ++k) {
             for (uint32_t g = 0; g < EX_G; ++g) {
                 hc[g] = ring_seg::count<NSEG>(soff + g * SOW, emask(g, k));
@@ -331,7 +391,33 @@ void kernel_main() {
                 pme = pme / 2;
             }
 #endif
+#if EX_WS
+            (void)pin;
+            (void)pn;
+            for (uint32_t u = 0; u < naff; ++u) {
+                const uint32_t g = aff[u * 4], a = aff[u * 4 + 1], b = a + aff[u * 4 + 3];
+                uint32_t cnt = cnts[g];
+                cnt = cnt < EX_N ? cnt : EX_N;
+                const uint32_t hrows = hc[g];
+                if (cnt == 0 || hrows == 0) {
+                    continue;
+                }
+                const uint32_t r0 = (uint32_t)(((uint64_t)a * hrows) / cnt);
+                const uint32_t r1 = (uint32_t)(((uint64_t)b * hrows) / cnt);
+                for (uint32_t s0 = r0; s0 < r1; s0 += EX_MTMAX * 32) {
+                    const uint32_t nr = r1 - s0 < EX_MTMAX * 32 ? r1 - s0 : EX_MTMAX * 32;
+                    volatile tt_l1_ptr uint32_t* hu = hp + 1 + hunits * experts_plan::kUnitWords;
+                    hu[0] = g | (aslot[u] << 16) | (ares[u] << 24);
+                    hu[1] = s0;
+                    hu[2] = (nr + 31) / 32;
+                    hu[3] = nr;
+                    ++hunits;
+                }
+            }
+            if (false) {
+#else
             if (pin && pme < pn) {
+#endif
 #if EX_FASTPLAN  // a70: one deal pass per hop, no budget search (EX_FASTPLAN - 1 slack row tiles)
                 hunits = experts_plan::make_plan_fast(hc, EX_G, EX_N, EX_MTMAX, EX_WCOST, pn, pme,
                                                       EX_FASTPLAN - 1, hp + 1);
@@ -353,10 +439,11 @@ void kernel_main() {
             }
             for (uint32_t u = 0; u < hunits; ++u) {
                 volatile tt_l1_ptr uint32_t* unit = hp + 1 + u * experts_plan::kUnitWords;
-                const uint32_t g = unit[0], row0 = unit[1], mt = unit[2], rows = unit[3];
+                const uint32_t g = unit[0] & 0xFFFFu, row0 = unit[1], mt = unit[2], rows = unit[3];
+                const uint32_t rslot = (unit[0] >> 16) & 0xFFu, rn = unit[0] >> 24;  // (EX_WS: resident blocks)
                 const uint32_t hh = g / EX_SLOTSH;  // the expert's head: its token rows hh * N + t
                 const uint32_t lbase = hh * EX_N + r * EX_R - hh * EX_R;  // id - lbase: x_local row
-                read_block(g, 0);
+                read_block(g, 0, rslot, rn);
                 // the unit's row ids: one read per run of list entries (a shard of the deal), each from a 64-byte
                 // aligned start into the staging area after the ids, then packed in order
                 volatile tt_l1_ptr uint32_t* ids = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(idx_l1);
@@ -416,7 +503,7 @@ void kernel_main() {
                     cbx.push_back(EX_DT);
                 }
                 for (uint32_t j = 1; j < EX_J; ++j) {
-                    read_block(g, j);
+                    read_block(g, j, rslot, rn);
                 }
             }
 #if EX_MRW

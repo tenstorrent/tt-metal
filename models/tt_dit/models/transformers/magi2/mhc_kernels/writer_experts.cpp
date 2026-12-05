@@ -106,6 +106,19 @@ void kernel_main() {
     }
     cst[0] = get_timestamp_32b();
 #endif
+#ifndef EX_WS
+#define EX_WS 0
+#define EX_WS_RB 0
+#endif
+#if EX_WS && EX_WS_RB > 0  // ringx: resident down blocks (reader_experts.cpp EX_WS)
+    CircularBuffer cbdnr(EX_WS_DNR_CB);
+    cbdnr.reserve_back(EX_WS_RB * EX_NB * EX_DT);
+    const uint32_t dnr_base = cbdnr.get_write_ptr();
+    uint8_t dn_loaded[EX_WS_RB];
+    for (uint32_t i = 0; i < EX_WS_RB; ++i) {
+        dn_loaded[i] = 0;
+    }
+#endif
 #if EX_MRW  // a70 s23: the combine's writes on the expert cores (deal k - 1's hops after deal k, as the reader)
 #include "mrw_writer.inc"
     auto combine_deal = [&](uint32_t kd) {
@@ -159,7 +172,10 @@ void kernel_main() {
 #endif
     for (uint32_t u = 0; u < units; ++u) {
         volatile tt_l1_ptr uint32_t* unit = plan + 1 + u * 4;
-        const uint32_t g = unit[0], row0 = unit[1], mt = unit[2], rows = unit[3];
+        const uint32_t g = unit[0] & 0xFFFFu, row0 = unit[1], mt = unit[2], rows = unit[3];
+        const uint32_t rslot = (unit[0] >> 16) & 0xFFu, rn = unit[0] >> 24;  // (EX_WS: resident down blocks)
+        (void)rslot;
+        (void)rn;
 #if EX_DNW
         {
 #if EX_JROT
@@ -193,6 +209,25 @@ void kernel_main() {
                     noc_semaphore_wait_min(arr_ptr, blocks);
                 }
 #elif !(EX_DIAG & 1)
+#if EX_WS && EX_WS_RB > 0
+                if (jj < rn) {  // ringx EX_WS: resident down block (read from DRAM once per call)
+                    const uint32_t slot = rslot + jj;
+                    const uint32_t ra = dnr_base + slot * DN_TILES * TILE_BYTES;
+                    if (!dn_loaded[slot]) {
+                        const uint32_t dn_page0 = (g * HT + jj * EX_NB) * EX_DT;
+                        for (uint32_t i = 0; i < DN_TILES; ++i) {
+                            noc.async_read(dn_acc, CoreLocalMem<uint32_t>(ra + i * TILE_BYTES), TILE_BYTES,
+                                           {.page_id = dn_page0 + i}, {});
+                        }
+                        noc.async_read_barrier();
+                        dn_loaded[slot] = 1;
+                    }
+                    noc_async_read(get_noc_addr(ra), cbdn.get_write_ptr(), DN_TILES * TILE_BYTES);
+                    noc_async_read_barrier();
+                    cbdn.push_back(DN_TILES);
+                    continue;
+                }
+#endif
 #ifndef EX_WSKIP
 #define EX_WSKIP 1
 #endif

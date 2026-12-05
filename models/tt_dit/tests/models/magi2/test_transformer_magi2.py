@@ -418,7 +418,8 @@ def test_moe_r2(mesh_device):
             moe_ring.MR["dyn"] = int(rep in (28, 29))  # (28: g170, 29: per hop; items in arrival order, bitwise)
             moe_ring.MR["stag"] = {30: 1, 31: 2, 32: 3, 33: 3}.get(rep, 0)  # (ringx 30-33: stag v1 / v2 / core classes)
             moe_ring.MR["wcost"] = 12 if rep == 33 else 0  # (33: whole-expert units)
-            if rep in (30, 31, 32, 33):
+            moe_ring.MR["ws"] = {34: 0, 35: 2, 36: 3}.get(rep, -1)  # (ringx 34-36: weight-resident experts, 0 / 2 / 3)
+            if rep in (30, 31, 32, 33, 34, 35, 36):
                 moe_ring.MR["merged"], moe_ring.MR["prow0"], moe_ring.MR["pslow"], moe_ring.MR["crows"] = 0, 0, 0, 0
                 moe_ring.MR["hopg"] = 0xFE
             if rep in (28, 29):
@@ -459,7 +460,7 @@ def test_moe_r2(mesh_device):
         moe_ring.MR["hopg"], moe_ring.MR["merged"], moe_ring.MR["lag"] = hopg_mr0, merged_mr0, 1
         moe_ring.MR["prow0"], moe_ring.MR["pslow"], moe_ring.MR["cbuf"], moe_ring.MR["crows"] = 0, 0, 1, 0
         moe_ring.MR["psplit"], moe_ring.MR["rsplit"], moe_ring.MR["mlast"], moe_ring.MR["cfid"] = 0, 0, 0, 4
-        moe_ring.MR["dyn"], moe_ring.MR["stag"], moe_ring.MR["wcost"] = 0, 0, 0
+        moe_ring.MR["dyn"], moe_ring.MR["stag"], moe_ring.MR["wcost"], moe_ring.MR["ws"] = 0, 0, 0, -1
         if os.environ.get("MAGI2_R2_TEST_MRING_ONLY", "0") == "1":
             return
         # a67: x untilized before the all-gather (row-major gather, 1 or 4 rows per page) and the fast scan / combine
