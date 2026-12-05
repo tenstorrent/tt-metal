@@ -121,8 +121,18 @@ class Qwen4TTForCausalLM:
             return max(262144, int(max_model_len or 0))
         from models.autoports.qwen_qwen4_35b_a3b.tt import gen_core as GC
 
-        plan = GC.dram_plan(slots=int(max_num_seqs or 32))
+        seqs = int(max_num_seqs or 32)
+        plan = GC.dram_plan(slots=seqs)
         pool = plan["pool_tokens"]
+        if os.environ.get("QWEN4_POOL_SEQ_BLOCKS", "0") == "1":
+            # the plugin's MambaSpec sizing (_mamba_hybrid_num_blocks) adds blocks the token budget does not count,
+            # each one VB tokens of the same per-layer device pool: per running request one output-reservation block
+            # per attention group (1) and one state block per GDN group (N_GDN / N_QSA = 3), plus the null block.
+            # serve_b16: pool 798720 = 780 blocks, vLLM allocated 845 = 780 + 16 x 4 + 1 (+0.72 GB/chip, DRAM OOM)
+            extra = (seqs * (1 + GC.N_GDN // GC.N_QSA) + 1) * GC.VB
+            plan["seq_blocks_tokens"] = extra
+            pool = max(0, (pool - extra) // GC.VB * GC.VB)
+            plan["pool_tokens"] = pool
         logger.info(f"Qwen4 DRAM plan (per chip): {plan}")
         if max_model_len and pool < int(max_model_len):
             raise ValueError(f"KV pool {pool} tokens < max_model_len {max_model_len} at {max_num_seqs} seqs ({plan})")
