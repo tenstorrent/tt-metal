@@ -118,6 +118,8 @@ EROS_MAX_V1_TURBO_MYSTIC = "2a0104fd67b0cf40d35db8e38a95b32d8bd422463ae265e2424e
 EROS_MAX_V1_TURBO_MYSTIC_025 = "f0e1d2f0ad0c04edc35c446b05d48bc69d5c2859ea0768ccd1c35ec7451e7b70"
 # 10Eros-Max v1 Turbo without the LoRA, the file `v1t`.
 EROS_MAX_V1_TURBO = "3b00e4c4ffc1176d81f07b8ff9e317ed82676bf7adbc36359b99a064c6ea0386"
+# 10Eros-Max 8-step Turbo beta 7 fix 1, the file served as `h3-10eros`.
+EROS_MAX_BETA7_FIX1 = "d17bd72c3ed451da8bbb04b904d70121315efd4c4918e91c4858b1d7ee67c146"
 
 #: File stems whose Sol-Attn default holds only for the weights it was judged on, each with those weights. Mystic is
 #: served as `v1tm` at whatever strength its LoRA was fused in, so a file of that stem with other weights runs dense
@@ -341,6 +343,7 @@ VAE_TILE_OVERLAP_ENV = "H3_VAE_TILE_OVERLAP"
 #: 1344x768 clip failed the head row on one seed.
 VAE_TILE_OVERLAP_32: Mapping[str, tuple[tuple[int, int, int, int], ...]] = {
     EROS_MAX_V1_TURBO: ((10, 1344, 768, 4), (10, 768, 1344, 4), (5, 1344, 768, 4)),
+    EROS_MAX_BETA7_FIX1: ((10, 1344, 768, 4),),
 }
 
 
