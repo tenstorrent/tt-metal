@@ -298,7 +298,12 @@ def add_head(b, stream, mixer: GrWeights, lm_head: torch.Tensor, producer, cores
     hd.nslots = -(-nt_v // hd.nt)
     assert hd.nslots <= 64, f"top-k: {hd.nt} cores -> {hd.nslots} slots per core (<= 64)"
     b.role("hd", hd.cores)
-    hd.lbuf = b.l1_sharded(hd.tk, [tr, hd.nslots * TILE], "fp32", tile_rows=tr)
+    # the host reads the logits every step in host-sampling mode: out of the L1 arena below TR 32 (layer.arena_exempt;
+    # a no-op without the arena); at TR 32 it stays in (the B 32 fit), host reads there go through the slow path
+    from .layer import arena_exempt
+
+    with arena_exempt(b, tr < 32):
+        hd.lbuf = b.l1_sharded(hd.tk, [tr, hd.nslots * TILE], "fp32", tile_rows=tr)
     hd.flags = b.l1_sharded(hd.tk, [1, hd.nslots * 4], "u32")
     hd.nr = topk_riscs
     assert hd.nr in (2, 5)
