@@ -240,6 +240,20 @@ with our kernels.
   flip commit. Board after gpqa198 (~14:30Z).
 - Speed: 32K 4.018 -> 4.263 s (gdn 0.441 -> 0.659 profiled); 4K 0.565 -> 0.582 s. The cost is the plain, non-mcast
   reader and the (dl - 1) I tensor in DRAM: about 1.8 ms per layer-call at 8192.
+Fused port measured (pf_gdnfused16b, 894b79e6c6f; Opts.gdn_fused, still opt-in):
+- Accuracy: 32K S vs fp32 (test_gdn_long, layer 0) fused 0.00397 = phased 0.00396 (stock 0.0300); one 2048-token call
+  fused vs phased o rel 4.2e-4, S 5.1e-4 (not bitwise: different program; gate 1e-2); padded / garbage-pad PASS; layer
+  goldens 0 / 1 / 3 and padded PASS; model 32K state (test_gdn_state_long, 3 layers) L0 / L1 / L2 0.0101 / 0.0115 /
+  0.0105 = the phased path's recorded numbers.
+- Per call (test_gdn_chunk_time, one chip's 8 heads): 8192 tokens 1.593 ms vs phased 2.602 (stock fused 0.781);
+  1024 tokens 0.776 vs 0.642 (fused SLOWER at short calls). So: dispatch fused only at or above the measured crossover
+  (prefix caching makes most served calls short suffixes); crossover + prefill speed at 4K / 32K / 1K suffix pending
+  (pf_gdnspeed18).
+- Gate design lesson: test_gdn_state_long's L0 bound (0.007) fails for the shipped phased path too (0.0101, bf16
+  projections, PRECISION.md), so a new GDN path is gated on equality with the shipped path's numbers (fused vs phased),
+  not on that absolute bound; the bound itself stays unchanged.
+- The first attempt (pf_gdnfused16) failed at its first step on ttnn.CoreType.Worker (no such member): the reason for
+  tools/ttnn_names.py (static name check before any device job).
 Chunk invariance (tests/test_chunk_inv.py, long_B1[:2048], 512 vs 1024): rounding, not a defect.
 - L0 is bitwise equal through blk.y. The first difference is stream_mid after the reduce-scatter (rel 2.6e-4) on
   rows whose chip changes with the chunk size (token-split rows).
@@ -267,7 +281,10 @@ row tile waits for each chunk / bank as it reaches it. The math order is unchang
 (test_prefill_xp: gu_stream_equal).
 Expected (est 1 h): 8K pass 3.21 -> ~2.2 ms (-1.0 ms x 160 calls = -0.16 s at 32K), 4K 2.30 -> ~1.6 (-0.03 s). Bound:
 the DRAM floor (1.68 / 1.05 ms); the next item's GU still waits for the CB (no double buffer: L1).
-Measured: pending (job pf_gdnfused16).
+Measured (pf_gdnfused16b, test_prefill_xp, golden routes): bitwise equal (gu_stream_equal True) but NOT faster:
+4K 2.085 -> 2.131 ms, 8K 3.063 -> 3.156 ms (no-y probe 1.591 -> 1.754 / 2.286 -> 2.551). The default split + wact
+path already overlaps most of the weight reads (no-traffic 1.59 ms of 2.085), and the per-chunk barriers cost more than
+the residual overlap gains. Rejected: Opts.xp_gus stays off (code kept as an option). Est 1 h, actual ~1 h.
 
 ## Roofline per run_spec prefill length (pf_roof, HEAD 345dc451d08, one chunk, device PLE, all defaults)
 FPU floor: tools/roofline.py (busiest chip, 110 cores, 1350 MHz, HiFi2; the Floors table above). Time by part: a
