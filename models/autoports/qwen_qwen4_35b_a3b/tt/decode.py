@@ -278,6 +278,8 @@ class DecodeStack:
             except Exception:  # noqa: BLE001  (block-float: no element size; never small state)
                 sb = 1 << 30
             persist = id(t) in keep_ids or sb <= 4096 or id(t) not in pooled or save_all
+            if os.environ.get("QMK_PARK_OLD"):  # test only: the pre-556291403ab rule (r / mm and <= 4 KB), to show
+                persist = id(t) in keep_ids or sb <= 4096  # the park test catches a lost persistent tensor
             host = ttnn.from_device(t) if save and persist else None
             if save and persist and sb > 4096 and os.environ.get("QMK_PARK_LIST"):
                 print(f"[park] saved {list(t.shape)} {t.dtype} shard {list(shard) if shard else None}"
