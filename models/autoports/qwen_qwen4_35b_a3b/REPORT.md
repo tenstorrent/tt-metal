@@ -95,6 +95,13 @@ KV pool per B (default since f3c8e5e59c0, QWEN4_DRAM_MEASURED: measured headroom
 0.5 GB; the static plan OOMed): B<=8 736256 tokens, B=16 691200 (dram_val: server init + probe ALL PASS at both,
 headroom at that pool 0.510 / 0.506 GB per chip), B=24 646144 and B=32 600064 extrapolated (0.0617 GB per sequence;
 B=32 to be measured once B=32 serves). The checks in the table above ran at a pinned 655360.
+Served prefill per call (QWEN4_PREFILL_PROFILE, B=16): the fixed cost was the GDN state hand-off, a Python loop
+conversion of 1.05 s per call plus 1.07 s per continuation chunk. The batched hand-off (default eb017777ead,
+bitwise equal to the reference) takes it to 7 / 12-15 ms. Per call: 169 tokens 1.75 -> 0.70 s, 2048 tokens 1.85 -> 0.79 s,
+continuation chunk 2.95 -> 0.85 s (estimate 0.75 / 0.80 s). Left per call: restore_l1 0.28 s, prefill program 0.40-0.57 s.
+served_check after it (gdnx_val, B=16): ALL PASS. TTFT of 16 simultaneous prompts 22.4 -> 6.3 s, total 150 -> 399
+tok/s, per user 64.9 tok/s. B=1 TTFT 0.66 s, 73 tok/s. served_check's total_tok_s includes that TTFT; steady aggregate
+at 16 running was 560-660 tok/s in gpqa198, before this fix.
 
 ## 4. Accuracy on the served path vs fp32
 Generator path B=1 teacher-forced, scored against the v1 emulation bounds (doc/PRECISION.md "Generator-path accuracy"):
