@@ -1,0 +1,305 @@
+{
+"t707": [
+"harness/bin/fasth3-score"
+],
+"t890": [
+"t890/NOTES.md",
+"t890/audio890.py",
+"t890/cells890.py",
+"t890/chain890.sh",
+"t890/frames890.py",
+"t890/post890.sh",
+"t890/post890c.sh",
+"t890/run890.sh",
+"t890/score890m.sh",
+"t890/sheet890.py",
+"t890/spec-ab.txt",
+"t890/speech890.py",
+"t890/time890.py",
+"t890/vblist890.py",
+"t890/vbsum890.py"
+],
+"t772": [
+"t890/run890.sh",
+"t923/prep923.sh",
+"t923/run923.sh",
+"t924/run924.sh"
+],
+"t915": [
+"t915/NOTES.md",
+"t915/chain915.sh",
+"t915/probe915.sh",
+"t924/run924.sh"
+],
+"t792": [
+"t915/NOTES.md",
+"t915/chain915.sh",
+"t924/run924.sh"
+],
+"t923": [
+"t923/NOTES.md",
+"t923/chain923.sh",
+"t923/merge923.sh",
+"t923/post923.sh",
+"t923/prep923.sh",
+"t923/run923.sh",
+"t923/sheet923.py",
+"t923/spec-fill.txt",
+"t923/spec-hifi.txt",
+"t923/spec-lofi.txt",
+"t923/vb923.py"
+],
+"t790": [
+"t923/POLICY.md"
+],
+"t924": [
+"t924/chain924.sh",
+"t924/prep924.sh",
+"t924/run924.sh",
+"t924/spec-sol.txt"
+],
+"t857": [
+"t925/LOGTABLE.md"
+],
+"t875": [
+"t925/LOGTABLE.md",
+"t925/prep925.sh"
+],
+"t925": [
+"t925/chain925.sh",
+"t925/prep925.sh",
+"t925/run925.sh",
+"t925/spec-reuse.txt",
+"t925/spec-time.txt"
+],
+"t828": [
+"t925/prep925.sh",
+"t926/clip926.sh"
+],
+"t769": [
+"t925/run925.sh"
+],
+"t775": [
+"t925/NVIDIA.md"
+],
+"t926": [
+"t926/ab926.sh",
+"t926/ab926_table.py",
+"t926/after926.sh",
+"t926/chain926.sh",
+"t926/chainclip926.sh",
+"t926/clip926.sh",
+"t926/clip926_table.sh",
+"t926/spec-ab926.txt",
+"t926/spec-clip926.txt",
+"t926/wait926.sh"
+],
+"t873": [
+"t926/ab926.sh"
+],
+"t1324": [
+"t1324/NOTES.md",
+"t1324/chain1324.sh",
+"t1324/measure1324.py",
+"t1324/pose1324.py",
+"t1324/post1324.sh",
+"t1324/prep1324.sh",
+"t1324/run1324.sh",
+"t1324/spec-a.txt",
+"t1324/spec-b.txt",
+"t1324/spec-c.txt",
+"t1324/step4d.py",
+"t1328/copy1328.sh",
+"t1328/prep1328.sh",
+"t1328/regrid1328.py",
+"t1334/prep1334.sh"
+],
+"t1317": [
+"t1324/prep1324.sh",
+"t1328/post1328x.sh",
+"t1328/table1328.py",
+"t1334/post1334.sh"
+],
+"t1316": [
+"t1321/prep1321.sh",
+"t1324/prep1324.sh",
+"t1327/measure1327.py",
+"t1327/prep1327.sh",
+"t1328/post1328.sh",
+"t1328/post1328x.sh",
+"t1328/postg1328.sh",
+"t1329/prep1329.sh"
+],
+"t1280": [
+"t1321/prep1321.sh",
+"t1324/prep1324.sh"
+],
+"t1106": [
+"t1324/a.log",
+"t1324/b.log",
+"t1324/c.log",
+"t1324/run1324.sh",
+"t1327/a1.log",
+"t1327/a2.log",
+"t1327/d.log",
+"t1327/run1327.sh",
+"t1328/g.log",
+"t1328/handoff1328.py",
+"t1328/run1328.sh",
+"t1329/a.log",
+"t1329/run1329.sh",
+"t1332/hostcheck1332.sh",
+"t1332/run1332.sh",
+"t1334/a.log",
+"t1334/run1334.sh"
+],
+"t1327": [
+"t1327/chain1327.sh",
+"t1327/judge1327.py",
+"t1327/measure1327.py",
+"t1327/post1327.sh",
+"t1327/prep1327.sh",
+"t1327/run1327.sh",
+"t1327/spec-a1.txt",
+"t1327/spec-a2.txt",
+"t1327/spec-b.txt",
+"t1327/spec-d.txt"
+],
+"t1253": [
+"t1327/prep1327.sh"
+],
+"t1329": [
+"t1329/NOTES.md",
+"t1329/chain1329.sh",
+"t1329/prep1329.sh",
+"t1329/run1329.sh",
+"t1329/spec-a.txt"
+],
+"t1124": [
+"t1330/chain1330.sh",
+"t1330/ovl1330.py",
+"t1340/NOTES.md",
+"t1340/chain1340.sh",
+"t1340/devread1340.sh",
+"t1340/extra1340.sh",
+"t1340/extra2-1340.sh",
+"t1342/ref1342.sh"
+],
+"t1320": [
+"t1330/chain1330.sh",
+"t1330/ovl1330.py",
+"t1340/devread1340.sh",
+"t1340/encstill1340.py",
+"t1340/extra2-1340.sh",
+"t1340/pulse1340.py",
+"t1340/verdict1340.py"
+],
+"t1315": [
+"t1328/post1328x.sh",
+"t1332/hostcheck1332.sh",
+"t1332/prep1332.sh",
+"t1345/NOTES.md"
+],
+"t1332": [
+"t1332/NOTES.md",
+"t1332/chain1332.sh",
+"t1332/furtable1332.py",
+"t1332/post1332.sh",
+"t1332/prep1332.sh",
+"t1332/prog1332.sh",
+"t1332/run1332.sh",
+"t1332/spec-c1332q7a.txt",
+"t1332/spec-c1332q7ah.txt"
+],
+"t1340": [
+"t1340/NOTES.md",
+"t1340/chain1340.sh",
+"t1340/devread1340.sh",
+"t1340/extra1340.sh",
+"t1340/extra2-1340.sh",
+"t1340/pulse1340.py"
+],
+"t1205": [
+"t1340/pulse1340.py"
+],
+"t1254": [
+"t1340/pulse1340.py"
+],
+"t1299": [
+"t1321/cpu1321.sh",
+"t1321/prep1321.sh",
+"t1321/same-s44.txt",
+"t1328/table1328.py",
+"t1340/encstill1340.py",
+"t1340/extra2-1340.sh",
+"t1340/verdict1340.py"
+],
+"t1342": [
+"t1342/fetch1342.sh",
+"t1342/ref1342.sh",
+"t1342/refchain1342.sh"
+],
+"t1125": [
+"t1342/ref1342.sh"
+],
+"t1037": [
+"t1342/ref1342.sh"
+],
+"t1345": [
+"t1345/NOTES.md",
+"t1345/export-sharp.log",
+"t1345/export.log"
+],
+"t1321": [
+"t1321/NOTES.md",
+"t1321/after1321.sh",
+"t1321/chain1321.sh",
+"t1321/cpu1321.sh",
+"t1321/mkpage1321.py",
+"t1321/premerge1321.sh",
+"t1321/prep1321.sh",
+"t1321/run1321.sh",
+"t1321/same-s44.txt",
+"t1321/spec-v12.txt",
+"t1321/spec-v12c.txt",
+"t1321/spec-v13.txt",
+"t1321/v12-1321.sh",
+"t1321/v12m-1321.sh"
+],
+"t1267": [
+"t1321/prep1321.sh"
+],
+"t1200": [
+"t1321/run1321.sh"
+],
+"t1328": [
+"t1328/NOTES.md",
+"t1328/chain1328.sh",
+"t1328/copy1328.sh",
+"t1328/h10_1328.sh",
+"t1328/handoff1328.py",
+"t1328/post1328.sh",
+"t1328/post1328x.sh",
+"t1328/postg1328.sh",
+"t1328/prep1328.sh",
+"t1328/run1328.sh",
+"t1328/spec-g.txt"
+],
+"t1302": [
+"t1328/prep1328.sh",
+"t1334/NOTES.md",
+"t1334/post1334.sh",
+"t1334/prep1334.sh",
+"t1334/table1334.py"
+],
+"t1334": [
+"t1334/NOTES.md",
+"t1334/chain1334.sh",
+"t1334/post1334.sh",
+"t1334/prep1334.log",
+"t1334/prep1334.sh",
+"t1334/run1334.sh",
+"t1334/spec-a.txt",
+"t1334/table1334.py"
+]
+}

@@ -1,0 +1,10 @@
+  +174.3 G  data                 now  1274.3 G  at 05:38 1100.0
+   +57.8 G  t1327                now    57.8 G  at 05:38 absent
+   +53.4 G  t1342                now    53.4 G  at 05:38 absent
+   +18.3 G  t1320                now    27.3 G  at 05:38 9.0
+   +14.9 G  t1332                now    14.9 G  at 05:38 absent
+   +10.9 G  t1329                now    10.9 G  at 05:38 absent
+    +5.6 G  t1334                now     5.6 G  at 05:38 absent
+    +4.4 G  t1328                now     4.4 G  at 05:38 absent
+    +3.0 G  t1306                now    87.0 G  at 05:38 84.0
+    +2.3 G  t1324                now     3.3 G  at 05:38 1.0

@@ -1,0 +1,17 @@
+0.58 G	2738 files	t1327/jit/tt-metal-cache13535927564808533182
+0.17 G	9123 files	t1327/tree-91179de6a19a/models
+0.06 G	5740 files	t1327/tree-91179de6a19a/tests
+0.00 G	9 files	t1342/ref/ex4-s44-f22-card
+0.00 G	5 files	t1327/jit/tt-metal-cache
+0.00 G	3 files	t1327/post/vb
+0.00 G	39 files	t1327/tree-91179de6a19a/tt_py_test_utils_common
+0.00 G	1 files	t1342/tree-1f60777b73a1/COMMIT
+0.00 G	1 files	t1342/prep.log
+0.00 G	1 files	t1342/jit/.from-t1316
+0.00 G	1 files	t1327/tree-91179de6a19a/pytest.ini
+0.00 G	1 files	t1327/tree-91179de6a19a/conftest.py
+0.00 G	1 files	t1327/tree-91179de6a19a/COMMIT
+0.00 G	1 files	t1327/tmp/ccWovlHR.cdtor.o
+0.00 G	1 files	t1327/tmp/ccVHLSsC.cdtor.c
+0.00 G	1 files	t1327/tmp/ccShNpWt.res
+0.00 G	15 files	t1327/out/dfl
