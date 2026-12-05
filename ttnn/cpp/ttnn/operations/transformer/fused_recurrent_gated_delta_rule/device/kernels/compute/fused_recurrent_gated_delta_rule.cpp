@@ -1,9 +1,11 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
 //
-// Compute kernel: the sequential-over-token recurrence for one head. Carries the recurrent state
-// S [K,V] on-core across T tokens. Derived from flash-linear-attention
-// `naive_recurrent_gated_delta_rule`; the vLLM `fused_sigmoid_gating_delta_rule_update` is this
+// Compute kernel: the sequential-over-token recurrence for one unit, a V-slice of one head (Vs of the head's V tile
+// columns; the whole head at NV = 1). Carries the unit's slice of the recurrent state S [K, V / NV] on-core across T
+// tokens. A slice's bits are the same columns' bits of the whole head: every V tile column is read, combined with v
+// and updated on its own, and the per-token constants depend only on q, k, g and beta. Derived from
+// flash-linear-attention `naive_recurrent_gated_delta_rule`; the vLLM `fused_sigmoid_gating_delta_rule_update` is this
 // same recurrence over the K+1 speculative tokens.
 //
 // Per token (q, k raw with the in-kernel norm, else L2-normed by the caller; the scale is always folded in here; g is
@@ -15,7 +17,7 @@
 //   u      = beta * (v - e * r_k)        (SFPU, fp32)
 //   o      = e * r_q + c * u             (SFPU)
 //   S_new  = e * S_old + k^T (x) u       (per S tile: exact seed, SFPU decay, FPU rank-1 accumulate)
-// The passes are decode_token<Kt, Vt, true> (fused read + vector pass) in fused_recurrent_gdn_math.hpp; this file is
+// The passes are decode_token<Kt, Vs, true> (fused read + vector pass) in fused_recurrent_gdn_math.hpp; this file is
 // the token loop and the state
 // ring: S_cur is the reader's S at t = 0 and then alternates between s2 and s3 (each a StateCb: a utd id with the flow
 // control and a never-pushed matmul view), and the state goes to state_out for every token (per_token) or the last one.
@@ -33,7 +35,7 @@ namespace cb = gdn_decode_cb;
 
 void kernel_main() {
     constexpr uint32_t Kt = get_compile_time_arg_val(0);
-    constexpr uint32_t Vt = get_compile_time_arg_val(1);
+    constexpr uint32_t Vs = get_compile_time_arg_val(1);  // the unit's V tile columns
     constexpr uint32_t per_token = get_compile_time_arg_val(2);
     constexpr bool norm = get_compile_time_arg_val(3) != 0;       // the in-kernel L2 norm of q and k
     const uint32_t T = get_common_arg_val<uint32_t>(0);           // every runtime argument is common to the cores
@@ -68,7 +70,16 @@ void kernel_main() {
         const bool last = (t == T - 1);
         // decode_token pops the token's inputs and S_cur (pop_inputs = true); S_next is intentionally left in its
         // CB: the next iteration reads it as S_cur. The ring (S, then s2 / s3 alternating) is the CB header's.
-        gdn_decode::decode_token<Kt, Vt, /*FuseReadVector=*/true, norm>(
-            tcb, cb::state_cur(t), cb::state_next(t), per_token || last, scale_bits);
+        // The update pass runs four state tiles per acquire, and one K row per acquire on the last token, so the
+        // writer starts on the final state a row earlier.
+        gdn_decode::decode_token<Kt, Vs, /*FuseReadVector=*/true, norm>(
+            tcb,
+            cb::state_cur(t),
+            cb::state_next(t),
+            per_token || last,
+            scale_bits,
+            /*pop_inputs=*/true,
+            gdn_decode::NoHook{},
+            last ? gdn_decode::update_run_row(Vs) : gdn_decode::kUpdateGroup);
     }
 }
