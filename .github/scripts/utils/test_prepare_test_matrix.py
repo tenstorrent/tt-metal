@@ -584,7 +584,7 @@ def test_llk_merge_gate_allowlist_bh_routes_prio():
         "bh_p150b_civ2_viommu",
     )
     assert concrete_skus(matrix) == {"bh_p150b_civ2_viommu_prio"}
-    assert len(matrix) == 3  # 2 FD shards + 1 SD
+    assert len(matrix) == 6  # 5 FD shards + 1 SD
     assert all(e["logical_sku"] == "bh_p150b_civ2_viommu" for e in matrix)
 
 
@@ -852,4 +852,31 @@ def test_pipeline_reorg_yamls_have_unique_names():
             if key in seen:
                 offenders.append(f"{path.name}:{key[0]}")
             seen.add(key)
+    assert offenders == []
+
+
+def test_pipeline_reorg_gtest_shard_sets_are_complete():
+    """Repo-wide invariant: a gtest shard set of N runs each index 0..N-1 exactly once, so no test is dropped."""
+    total_re = re.compile(r"GTEST_TOTAL_SHARDS=(\d+)")
+    index_re = re.compile(r"GTEST_SHARD_INDEX=(\d+)")
+    offenders = []
+    for path in sorted(PIPELINE.rglob("*.yaml")):
+        entries = yaml.safe_load(path.read_text())
+        if not isinstance(entries, list):
+            continue
+        shard_sets = {}
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            cmd = str(entry.get("cmd", ""))
+            total, index = entry.get("gtest_shard_total"), entry.get("gtest_shard_index")
+            if total is None and total_re.search(cmd) and index_re.search(cmd):
+                total, index = total_re.search(cmd).group(1), index_re.search(cmd).group(1)
+            if total is None:
+                continue
+            key = (index_re.sub("GTEST_SHARD_INDEX=N", cmd), tuple(sorted(entry.get("skus", {}))), int(total))
+            shard_sets.setdefault(key, []).append(int(index))
+        for (cmd, skus, total), indexes in shard_sets.items():
+            if sorted(indexes) != list(range(total)):
+                offenders.append(f"{path.name}: {cmd.splitlines()[0][:60]} {skus} has {sorted(indexes)} of {total}")
     assert offenders == []
