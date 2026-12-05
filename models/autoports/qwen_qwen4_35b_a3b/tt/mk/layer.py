@@ -115,9 +115,10 @@ class ArenaView:
         return self.arena.address() + self.off
 
     def memory_config(self):
-        from .builder import crs
-
-        spec = ttnn.ShardSpec(crs(self.cores), list(self.shard_shape), ttnn.ShardOrientation.ROW_MAJOR)
+        # one range per core in the given order, as MkBuilder.l1_sharded (shard i on cores[i]; merged rectangles
+        # would reorder the shards: the readback put another core's shard first)
+        grid = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(*c), ttnn.CoreCoord(*c)) for c in self.cores])
+        spec = ttnn.ShardSpec(grid, list(self.shard_shape), ttnn.ShardOrientation.ROW_MAJOR)
         return ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, spec)
 
     def is_sharded(self) -> bool:
