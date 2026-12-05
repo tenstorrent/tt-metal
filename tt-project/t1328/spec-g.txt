@@ -1,0 +1,7 @@
+ID=t1328-g
+TASK=t1328
+CONFIG=t1328-srv
+TIMEOUT=600
+WORKDIR=/home/smarton/fasth3/data/t1328
+ENV=/home/smarton/fasth3/tt-metal/tt-project/t636/env636.yaml
+CMD=bash /home/smarton/fasth3/tt-metal/tt-project/t1328/run1328.sh srv 570 ex4fl-10-f4-eu-s44-w,ex4fl-10-f4-ga-s44-w,ex4fl-10-f4-gb-s44-w,ex4fl-10-f4-eu-s44,ex4fl-10-f4-ga-s44,ex4fl-10-f4-gb-s44,ex4fl-10-f4-eu-s42,ex4fl-10-f4-ga-s42,ex4fl-10-f4-gb-s42,ex4fl-10-f4-eu-s43,ex4fl-10-f4-ga-s43,ex4fl-10-f4-gb-s43 -

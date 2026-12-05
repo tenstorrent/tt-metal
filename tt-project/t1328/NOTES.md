@@ -86,3 +86,24 @@ All CPU steps go through fasth3-cpu, so the three post jobs take turns step by s
   runs/4826/result.json: status done, parts 1 and 6 of the message filled from the two tables (a regrid arm that passes D6: its
   keys are load keys MINIMAX_H3_VIDEO_SHIFT / MINIMAX_H3_AUDIO_SHIFT, a per-request grid needs a tree change; nothing to sulphur),
   ttp obligation receipt o497, tp-commit the g.* files, tp-commit --check.
+
+## State of run 4860 (07:52 PST 12-05)
+- Run 4826 ended without a hand-off (context filled). Run 4860: cap every output; state lives here.
+- TABLE-H10.txt rebuilt (background rows in): gate D7 FAILS on fur-window still-pixel flicker (+10.9% raw, +11.0%
+  sharpened; whole frame -10.3% holds); fur detail, brightness hold; background no verdict (still camera); VBench row
+  pending (h10_1328 of run 4826 rebuilds the table when the list ends; cannot change the verdict). No hand-over.
+- regrid-4: blx04 job 761 done (exit 0, 235 s, 12 clips; 9.97-10.24 s a clip in every arm, host load 65-80).
+  postg1328.sh writes R/TABLE-REGRID.txt (marker R/log/done.regrid). Fur rows read by hand: neither grid lifts frame 8.
+- Sheets for seeds 45, 47, 48, 50: sheets1328.sh (detached job sheets1328 of run 4860) -> R/sheets/pose-s<S>.jpg and
+  look-s<S>.jpg. The AI look at them decides part (a) of the 07:25 settlement.
+- data/t1328/eu/*.yuv removed (Euler exports checked). Ledger entries 7378, 7390, 7395 stay open (data until 2026-12-12).
+- Left: R/PROPOSAL.txt, runs/4860/result.json, ttp obligation receipt o497, tp-commit, tp-commit --check.
+
+## Hand-off of run 4860 (08:05 PST 12-05)
+- AI look at the four sheets (R/LOOK.txt): no pose jump that served lacks on seeds 45, 47, 48, 50; the mouth narrows (seed 45:
+  the eyes open) one frame earlier. Part (a) holds, part (b) fails (fur-window flicker), so no hand-over.
+- R/REGRID-VERDICT.txt: neither grid is a candidate by D6; same seconds as served; nothing to sulphur.
+- `python_env/bin/python -I tt-project/t1328/handoff1328.py R tt-project/state/runs/<run>` builds R/PROPOSAL.txt and result.json.
+  Written for run 4860: status done, outcome shelved, one follow-up (cut the fur flicker and head travel of 3 + 1 Euler, re-gate).
+- VBench row (5): 2 of 20 rows at 07:57 PST; h10_1328 of run 4826 rebuilds R/TABLE-H10.txt when the list ends (R/log/done.h10).
+  Nothing else of this task runs. Ledger entries 7378, 7390, 7395 stay open until 2026-12-12.
