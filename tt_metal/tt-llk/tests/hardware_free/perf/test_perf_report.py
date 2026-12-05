@@ -17,6 +17,7 @@ the optional-None and dynamic-param cases static reading can't. Needs the LLK en
 """
 
 import os
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -40,9 +41,12 @@ from helpers.perf.core import (
     _reject_duplicate_keys,
     assert_zones_dont_overlap,
     combine_perf_reports,
+    mark_kernel_with_uninit,
     postprocess_tile_loop,
 )
 from helpers.perf.schema import (
+    KERNEL_MARKER,
+    KERNEL_WITH_UNINIT_MARKER,
     MARKER,
     MEAN,
     STD,
@@ -1301,3 +1305,47 @@ def test_each_code_position_dumps_only_its_own_rows(tmp_path, monkeypatch):
     for position, tile_cnt in (("p0", 4), ("p4", 8)):
         rows = pd.read_csv(tmp_path / position / "perf_x.gw0.csv")
         assert rows["tile_cnt"].tolist() == [tile_cnt] * len(rows)
+
+
+def _kernel_l1_to_l1(with_uninit):
+    events = [(t, KERNEL_MARKER, 9, 90, 1100) for t in _THREADS]
+    events += [(t, "TILE_LOOP", 1, 250, 900) for t in _THREADS]
+    if with_uninit:
+        events += [(t, "UNINIT", 2, 950, 1000) for t in _THREADS]
+    data = ProfilerData(_zones(*events))
+    data.df["run_index"] = 0
+    mark_kernel_with_uninit(data)
+    return _stats_l1_to_l1(data)
+
+
+def test_kernel_zone_holding_an_uninit_zone_gets_its_own_marker():
+    markers = set(_kernel_l1_to_l1(with_uninit=True)[MARKER])
+
+    assert markers == {KERNEL_WITH_UNINIT_MARKER, "TILE_LOOP", "UNINIT"}
+
+
+def test_kernel_zone_without_an_uninit_zone_keeps_its_marker():
+    markers = set(_kernel_l1_to_l1(with_uninit=False)[MARKER])
+
+    assert markers == {KERNEL_MARKER, "TILE_LOOP"}
+
+
+def test_a_kernel_baseline_without_uninit_cannot_match_the_uninit_rows(tmp_path):
+    sys.path.insert(0, str(Path(__file__).parents[3] / "perf"))
+    from regression_compare import compare_runs
+
+    def csv(name, frame):
+        path = tmp_path / name / "perf_x.csv"
+        path.parent.mkdir()
+        frame.to_csv(path, index=False)
+        return str(path)
+
+    column = stat_column(PerfRunType.L1_TO_L1.name, MEAN)
+    baseline = csv("base", _kernel_l1_to_l1(with_uninit=False)[[MARKER, column]])
+    current = csv("head", _kernel_l1_to_l1(with_uninit=True)[[MARKER, column]])
+
+    result = compare_runs([current], [baseline])
+
+    assert {r["marker"] for r in result["records"]} == {"TILE_LOOP"}
+    assert KERNEL_WITH_UNINIT_MARKER in {p["marker"] for p in result["new_points"]}
+    assert KERNEL_MARKER in {p["marker"] for p in result["missing_points"]}
