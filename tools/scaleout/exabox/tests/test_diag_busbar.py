@@ -24,6 +24,7 @@ from unittest import mock
 
 TESTS_DIR = Path(__file__).resolve().parent
 SUITE_DIR = TESTS_DIR.parent / "health_check_test_suite"
+REPO_ROOT = TESTS_DIR.parents[3]
 sys.path.insert(0, str(SUITE_DIR))
 sys.path.insert(0, str(TESTS_DIR))
 
@@ -124,6 +125,26 @@ class TestSteps(unittest.TestCase):
         self.assertEqual(select_stages(TIERS["weekly"], "reset,end").load_mode, "")
         with self.assertRaises(ValueError):
             select_stages(TIERS["weekly"], "end,busbar")
+
+    def test_max_util_runs_under_slow_dispatch_and_ends_before_its_hang_timeout(self):
+        # Fast dispatch refuses the active-ETH kernels the test streams DRAM from, so it runs as the DIDT runner's
+        # maxutil step does (tests/didt/runner_configs/weekly.json).
+        weekly = json.loads((REPO_ROOT / "tests" / "didt" / "runner_configs" / "weekly.json").read_text())
+        (runner_env,) = [st["env"] for st in weekly["steps"] if st["key"] == "maxutil:all-devices"]
+        self.assertEqual(runner_env["TT_METAL_SLOW_DISPATCH_MODE"], "1")
+        # Slowest launch: the runner's whole 4 min over its 2000 iterations, plus 70 ms of compute for 50000 loops
+        # (5000 took about 7 ms under fast dispatch). Fastest: the compute alone.
+        slowest = 240 / int(runner_env["MAX_UTIL_NUM_ITERATIONS"]) + 0.070
+        for s in sorted({st.load_s for sts in BUSBAR_STEPS.values() for st in sts if st.load == "max_util"}):
+            with self.subTest(load_s=s):
+                cmd, env = busbar.LOADS["max_util"](Path("/x"), s)
+                self.assertEqual(env["TT_METAL_SLOW_DISPATCH_MODE"], "1")
+                self.assertEqual(env["MAX_UTIL_NUM_WL_LOOPS"], "50000")
+                n = int(env["MAX_UTIL_NUM_ITERATIONS"])
+                # Ends inside its timeout with half the bring-up allowance to spare, and still loads most of the step.
+                self.assertLessEqual(n * slowest, s + busbar.BRINGUP_S / 2 + busbar.HANG_GRACE_S)
+                self.assertGreaterEqual(n * 0.070, 0.4 * s)
+                self.assertEqual(cmd[0], "/x/build_Release/test/didt/unit_tests_didt_max_util")
 
     def test_only_the_under_voltage_flags_are_not_trips(self):
         # Row F02's repair covers every flag that is not a trip; a new flag needs its own row.

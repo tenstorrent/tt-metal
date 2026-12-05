@@ -24,7 +24,7 @@ from typing import Callable
 from . import sensors
 from .captures import SEL_POWER_RE, _read, capture_events, poll_hsc
 from .common import SUITE_DIR, call_hook, kill_process_group, log, run_group
-from .device_tests import resolve_pytest
+from .device_tests import SLOW_DISPATCH, resolve_pytest
 from .end_open import FAIL_LINE
 from .eth_status import resolve_triage_python, sysfs_chip_bdfs
 from .galaxy import format_bdf
@@ -110,11 +110,15 @@ def _didt(tt_metal: Path, s: int) -> tuple[list[str], dict]:
 
 
 def _max_util(tt_metal: Path, s: int) -> tuple[list[str], dict]:
-    # 92 % FPU and DRAM, no duty cycle, about 145 iterations a second.
+    # 92 % FPU and DRAM, no duty cycle. Slow dispatch, as the DIDT runner's maxutil step runs it: fast dispatch refuses
+    # the active-ETH kernels this test streams DRAM from. A slow-dispatch launch waits on every chip, so each one
+    # carries about 70 ms of compute (50000 loops; 5000 took about 7 ms) to keep the gaps short: about 6 iterations a
+    # second, an estimate from the runner's maxutil step (2000 short iterations in about 4 min) that errs towards
+    # ending early, as an overrun is judged a hang.
     env = {"FPU_UTILIZATION_PCT": 92, "DRAM_UTILIZATION_PCT": 92, "DUTY_CYCLE_PCT": 100, "SUPER_SYNC": 0}
-    env |= {"NUM_WL_LOOPS": 5000, "NUM_ITERATIONS": s * 145}
+    env |= {"NUM_WL_LOOPS": 50000, "NUM_ITERATIONS": s * 6}
     binary = tt_metal / "build_Release" / "test" / "didt" / "unit_tests_didt_max_util"
-    return [str(binary), "--gtest_filter=*MaxUtilWorkload_AllDevices"], {
+    return [str(binary), "--gtest_filter=*MaxUtilWorkload_AllDevices"], SLOW_DISPATCH | {
         f"MAX_UTIL_{k}": str(v) for k, v in env.items()
     }
 
