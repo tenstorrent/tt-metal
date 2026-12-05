@@ -49,6 +49,16 @@ def main():
             rs = getattr(mv, "rs", None) or getattr(mv, "readers", None)
             d[nm] = dict(cls=type(mv).__name__, wt=wt, wt_dtype=str(mv.wt.dtype), wt_shape=list(mv.wt.shape),
                          attrs=plain(mv), readers=plain(rs) if rs is not None and hasattr(rs, "__dict__") else None)  # fmt: skip
+        # what prefill actually gets: DenseFromDecode.fill on the generator's own Prefill (gathered + un-permuted)
+        for tag in ("fresh", "after_capture"):
+            if tag == "after_capture":
+                gen.capture()
+            w = {}
+            tmp = gen.pf.dense.fill(a.L, w)
+            d[f"fill_{tag}"] = {k: [ttnn.to_torch(t).float() for t in ttnn.get_device_tensors(w[k])]
+                                for k in ("gdn_in", "gdn_out") if k in w}  # fmt: skip
+            for t in tmp:
+                ttnn.deallocate(t)
         mf = os.path.join(gen.cache_dir, f"layer_{a.L:02d}", "manifest.json")
         d["manifest_path"] = mf
         d["manifest"] = json.load(open(mf)) if os.path.exists(mf) else None
