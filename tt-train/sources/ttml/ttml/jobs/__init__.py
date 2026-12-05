@@ -30,6 +30,7 @@ from .config import (
 )
 from .datasets import DatasetProvider, InMemoryProvider, build_provider, provider_names, register_provider
 from .job import JobCallback, TrainingJob
+from . import sft_data  # registers the sst2, alpaca and custom providers
 
 __all__ = [
     "CheckpointSettings",

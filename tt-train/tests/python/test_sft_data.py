@@ -1,0 +1,135 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+#
+# SPDX-License-Identifier: Apache-2.0
+
+"""The SFT data of ``ttml.jobs`` (templates, providers) and its command line, with an offline word-level tokenizer."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+import yaml
+
+from ttml.jobs import SFTJobConfig, provider_names
+from ttml.jobs.sft_data import (
+    IGNORED_INDEX,
+    CustomProvider,
+    alpaca_prompt,
+    SST2_LABELS,
+    SST2_PROMPT_TEMPLATE,
+    SST2_RESPONSE_TEMPLATE,
+    tokenize_example,
+)
+
+transformers = pytest.importorskip("transformers")
+tokenizers = pytest.importorskip("tokenizers")
+
+WORDS = "Below is an instruction that describes a task . Write response appropriately completes the request ### : \
+Instruction Input Response add two numbers 1 2 3 sum of"
+
+
+def word_tokenizer():
+    """A whitespace word-level tokenizer of a few dozen words, 128 ids at most: no download."""
+    vocab = {"<unk>": 0, "<pad>": 1, "</s>": 2, "<s>": 3}
+    for word in WORDS.split():
+        vocab.setdefault(word, len(vocab))
+    model = tokenizers.Tokenizer(tokenizers.models.WordLevel(vocab, unk_token="<unk>"))
+    model.pre_tokenizer = tokenizers.pre_tokenizers.Whitespace()
+    return transformers.PreTrainedTokenizerFast(
+        tokenizer_object=model, unk_token="<unk>", pad_token="<pad>", eos_token="</s>", bos_token="<s>"
+    )
+
+
+def test_the_templates_are_the_inference_contract():
+    assert SST2_PROMPT_TEMPLATE.substitute(input="a fine film") == "Review: a fine film\nOutput:"
+    assert SST2_RESPONSE_TEMPLATE.substitute(label=SST2_LABELS[1]) == '{"label": "positive"}'
+    assert alpaca_prompt("Add two numbers", "1 2").endswith("### Input:\n1 2\n\n### Response:\n")
+    assert "### Input" not in alpaca_prompt("Add two numbers", "  ")
+
+
+def test_each_position_is_labelled_with_the_next_response_token():
+    """sft_collate_fn scores labels[t] against position t: the label is the next token, not the token itself."""
+    tokenizer = word_tokenizer()
+    example = tokenize_example(tokenizer, "add two numbers", "3")
+    prompt = tokenizer("add two numbers")["input_ids"]
+    response = tokenizer("3", add_special_tokens=False)["input_ids"] + [tokenizer.eos_token_id]
+    assert example["input_ids"] == prompt + response
+    # The prompt's last position predicts the response's first token; the EOS position predicts nothing.
+    assert example["labels"] == [IGNORED_INDEX] * (len(prompt) - 1) + response + [IGNORED_INDEX]
+    ids, labels = example["input_ids"], example["labels"]
+    assert all(labels[t] in (IGNORED_INDEX, ids[t + 1]) for t in range(len(ids) - 1))
+
+
+def _jsonl(path: Path, rows: list[dict]) -> Path:
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    return path
+
+
+def test_a_custom_file_is_read_through_its_column_mapping(tmp_path, expect_error):
+    rows = [{"q": "add two numbers", "ctx": "1 2", "a": "3"}, {"q": "sum of", "ctx": None, "a": "3"}]
+    train = _jsonl(tmp_path / "train.jsonl", rows)
+    options = {"train_path": str(train), "column_mapping": {"instruction": "q", "input": "ctx", "output": "a"}}
+    provider = CustomProvider(options, word_tokenizer(), max_sequence_length=128)
+    examples = provider.train_examples()
+    assert len(examples) == 2 and provider.validation_examples() is None
+    assert provider.metadata() == {"dataset_loader": "Alpaca"}
+    with expect_error(ValueError, "no dataset columns"):
+        CustomProvider(
+            {**options, "column_mapping": {"instruction": "missing"}}, word_tokenizer(), 128
+        ).train_examples()
+    with expect_error(ValueError, "needs \\['output'\\]"):
+        CustomProvider({**options, "column_mapping": {"instruction": "q"}}, word_tokenizer(), 128).train_examples()
+
+
+def test_examples_longer_than_the_model_takes_are_dropped(tmp_path):
+    rows = [{"instruction": "add two numbers", "output": "3"}]
+    provider = CustomProvider({"train_path": str(_jsonl(tmp_path / "t.jsonl", rows))}, word_tokenizer(), 8)
+    assert provider.train_examples() == []
+
+
+def test_the_providers_are_registered():
+    assert {"sst2", "alpaca", "custom"} <= set(provider_names())
+
+
+def test_the_shipped_recipe_is_a_valid_config():
+    recipe = Path(__file__).resolve().parents[2] / "configs" / "jobs" / "llama_3_2_1b_sst2_lora.yaml"
+    config = SFTJobConfig.model_validate(yaml.safe_load(recipe.read_text()))
+    assert config.model.lora.target_modules == ["q_proj", "k_proj", "v_proj", "o_proj"]
+
+
+@pytest.mark.requires_device
+def test_the_command_line_runs_a_job(tmp_path, release_metal_env, capsys):
+    from test_llama_safetensors_loader import hf_llama
+
+    from ttml.jobs.__main__ import main
+
+    release_metal_env()
+    model_dir = tmp_path / "model"
+    hf_llama(model_dir, tied=False)
+    word_tokenizer().save_pretrained(model_dir)
+    rows = [{"instruction": "add two numbers", "input": f"{i} 2", "output": "3"} for i in (1, 2, 3)] * 4
+    train = _jsonl(tmp_path / "train.jsonl", rows)
+    config = {
+        "model": {
+            "name": str(model_dir),
+            "max_sequence_length": 64,
+            "lora": {"r": 4, "alpha": 8, "target_modules": ["q_proj"]},
+        },
+        "data": {
+            "provider": "custom",
+            "batch_size": 2,
+            "options": {"train_path": str(train), "validation_path": str(train)},
+        },
+        "run": {"max_steps": 3},
+        "checkpoint": {"output_dir": str(tmp_path / "unused"), "format": "peft"},
+    }
+    path = tmp_path / "job.yaml"
+    path.write_text(yaml.safe_dump(config))
+    assert main([str(path), "--max-steps", "2", "--output-dir", str(tmp_path / "out")]) == 0
+    out = capsys.readouterr().out
+    assert "step 2/2" in out and "validation loss" in out
+    checkpoint = tmp_path / "out" / "ckpt-step-2"
+    assert json.loads((checkpoint / "dataset_metadata.json").read_text()) == {"dataset_loader": "Alpaca"}
+    assert (checkpoint / "adapter_model.safetensors").is_file()
