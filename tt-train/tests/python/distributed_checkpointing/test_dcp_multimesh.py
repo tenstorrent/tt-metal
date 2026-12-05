@@ -97,6 +97,11 @@ def test_each_mesh_saves_its_own_stage_and_the_shared_layer_once(two_meshes, exp
     )
     assert scalars_before["steps"] == 1
     path = os.path.join(root, dcp.step_dir_name(1))
+    # A message the ranks' own protocol left outstanding on the world communicator, tag 0, from before the save, which
+    # makes the group's communicator (a duplicate of the world), until after the load: neither touches it.
+    note = b"rank 1's own message"
+    if rank == 1:
+        ttnn.distributed_context_send_bytes(note, 0, 0)
 
     result = dcp.save(path, model=model, optimizer=opt, header={"step": 1})
 
@@ -115,6 +120,8 @@ def test_each_mesh_saves_its_own_stage_and_the_shared_layer_once(two_meshes, exp
     params2 = model2.parameters()
     opt2 = make_adamw(params2)
     loaded = dcp.load(path, model=model2, optimizer=opt2)
+    if rank == 0:
+        assert ttnn.distributed_context_recv_bytes(len(note), 1, 0) == note
     assert loaded.missing == [] and loaded.unexpected == [], "judged over the union of the ranks' keys"
     assert_same_shards(model_shards(params2, local), before, "parameters")
     state_after, scalars_after = optimizer_shards(opt2, local)
