@@ -128,11 +128,12 @@ class ArenaView:
 
         if self.layout == ttnn.TILE_LAYOUT:
             return tile_bytes(self.qdtype, self.tile_rows or TILE)
-        return -(-self.shard_shape[1] * 4 // 16) * 16  # u32 rows
+        return -(-self.shard_shape[1] * {"bf16": 2}.get(self.qdtype, 4) // 16) * 16  # rows (16 B aligned)
 
     def shard_bytes(self) -> int:
-        if self.layout == ttnn.TILE_LAYOUT:
-            return self.page_bytes() * (self.shard_shape[0] // (self.tile_rows or TILE)) * (self.shard_shape[1] // TILE)
+        if self.layout == ttnn.TILE_LAYOUT:  # whole tiles (a shard of fewer rows than the tile is padded to one)
+            tr = self.tile_rows or TILE
+            return self.page_bytes() * -(-self.shard_shape[0] // tr) * -(-self.shard_shape[1] // TILE)
         return self.page_bytes() * self.shard_shape[0]
 
     def materialize(self):
@@ -204,22 +205,12 @@ class L1Arena:
         return int(self.base().buffer_address())
 
     def view(self, cursor: int, cores, shard_shape, dtype, tile_rows, layout):
-        nbytes = {"bf16": 2, "bf8": 1}.get(dtype, 4)
-        for v in shard_shape:
-            nbytes *= int(v)
-        if dtype in ("bf8", "bf4"):  # block-float tiles carry exponents: the tile size
-            from .builder import tile_bytes
-
-            nbytes = (
-                tile_bytes(dtype, tile_rows or TILE)
-                * (int(shard_shape[0]) // (tile_rows or TILE))
-                * (int(shard_shape[1]) // TILE)
-            )
-        end = cursor + -(-nbytes // self.ALIGN) * self.ALIGN
+        v = ArenaView(self, cursor, cores, shard_shape, dtype, tile_rows, layout)
+        end = cursor + -(-v.shard_bytes() // self.ALIGN) * self.ALIGN  # the real tensor's bytes per core (padded)
         if self.t is not None and end > self.size:
             raise ValueError(f"L1 arena: a pass-2 program needs {end} B, the arena is {self.size} B (pass 1 differs)")
         self.size = max(self.size, end)
-        return ArenaView(self, cursor, cores, shard_shape, dtype, tile_rows, layout), end
+        return v, end
 
     def allocate(self):
         """between the passes: the real arena (lowest lockstep L1 tensor: allocated after pass 1's pools)"""
