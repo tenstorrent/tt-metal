@@ -526,9 +526,12 @@ BandsProgram build_bands_program(
     if (epi.bias) {
         ak.defines.emplace_back("AMM_BIAS", std::to_string(cb_bias));
     }
-    if (!gather && io.a_pstride && io.a_pstride != act_tb && io.in_tile_h == th) {
-        // NAT-4 (NAT-5): block-float pages in 16 / 8-row tiles sit at the buffer's aligned page size in each bank
-        ak.defines.emplace_back("AMM_IN_PSTRIDE", std::to_string(io.a_pstride));
+    if (!gather && act_tb != hw::dt_tile_bytes(epi.idt, th)) {
+        // NAT-4 (NAT-5): block-float pages in 16-row tiles: the CB slots are 64 B-aligned pages (AMM_IN_DSTRIDE, the
+        // read size), the source pages sit at the buffer's aligned page size in each bank (AMM_IN_PSTRIDE)
+        ak.defines.emplace_back("AMM_IN_DSTRIDE", std::to_string(act_tb));
+        ak.defines.emplace_back("AMM_IN_PSTRIDE",
+                                std::to_string(io.a_pstride ? io.a_pstride : hw::dt_tile_bytes(epi.idt, th)));
     }
     if (!gather && th == 16 && io.in_tile_h == 32) {  // half_defines: the 16-row view of a 32-row input
         ak.defines.emplace_back("ROWS_HALF", "1");

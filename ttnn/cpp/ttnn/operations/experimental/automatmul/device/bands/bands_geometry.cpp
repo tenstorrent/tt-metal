@@ -309,7 +309,10 @@ std::optional<Shape5> shape5(
         return std::nullopt;
     }
     const uint32_t m_r = ceil_div(Mt, P);
-    const uint32_t act_tb = hw::dt_tile_bytes(epi.idt, t);  // the activation's dtype (NAT)
+    uint32_t act_tb = hw::dt_tile_bytes(epi.idt, t);  // the activation's dtype (NAT)
+    if (act_tb % 64) {  // NAT-4: a block-float tile below 32 rows (544 / 272 B): CB slots at the 64 B-aligned page, as
+        act_tb = (act_tb + 63) / 64 * 64;  // tt-metal's aligned tile size (DRAM reads land 64 B-aligned)
+    }
     const uint32_t Kt = w.Kt / ks;
     uint32_t kb = 0;
     for (auto d : hw::divisors(Kt)) {

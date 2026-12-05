@@ -5045,6 +5045,47 @@ output shard's bytes off the room; test_io_sharded_large_shards).
 **Against tt-metal** (fp_model/nat/cmp, ABBA, P and 10-call, stamped AICLK; tt's best program config on the same I/O):
 SUPPORT_MATRIX.md "NAT: automatmul vs tt-metal" and NAT_HANDOVER §4.
 
+**Round 4 (NAT-4, 2026-12-05; branch `tcheda/automatmul-nat4`, handover NAT_HANDOVER.md §9).** The configurations
+tt-metal accepts on Blackhole that automatmul still converted or refused, re-established on a BH Galaxy chip (exabox
+bh-glx-110-a09u08, 75 W; `fp_model/nat/r4/cmp/cmp4.py`, every tt program-config family on the same I/O, results
+`fp_model/nat/r4/results/glx2/acc`), are now read as they are:
+- **transpose_a: native in 1D / 2D** (tt-metal: native in 1D / 2D / reuse, transposed first in MC / DS). The activation
+  tensor [K, M] is read by the tt in0 sender with its tile strides swapped (along K: MtF, along M: 1, next K block ibw
+  MtF, next M block pcm; start tile m0) and each K block's in0 tiles are transposed into `cb_in0_transposed` (cb 10) by
+  mm2d_compute before the block's matmul (AMM_IN0_TR: tt-metal's transpose_tile_block, 4 tiles per Dst acquire; the
+  packer L1 accumulation it turns off is turned back on for the next partials pack). The planner then offers 1D (also at
+  one row tile: no BANDS / ROWS / GATHER plan reads a transposed input) and 2D with the tt sender only, and prices the
+  pass per block (`cost2d::tra_pass_cycles`: per tile the 59-cycle tile pack the copy-out measured, per block 120 for the
+  reconfigurations [A: the pass is not measured alone; the tra / notra CMP twins bound it]). Native for an interleaved
+  32x32-tile input of one batch with an interleaved output; a sharded, tiny-tile or batched transposed input keeps
+  ttnn.transpose first (tt-metal's MC / DS / BHS do the same). Galaxy, pass a: 14.9 vs tt 16.0 us (M 32), 97.0 vs 107.8
+  (M 1024), 25.1 vs 29.9 (M 128, K 4096).
+- **L1 weights (interleaved, WIDTH or BLOCK_SHARDED) and fp32 weights: read in place tile by tile** (WeightLayout::il,
+  1D / 2D through the weight's TensorAccessor, the read tt-metal's 1D / 2D use). Priced: an L1 weight has no DRAM
+  channel; each request occupies the L1 bank that serves it for noc::T_SVC_L1 plus the response's flits (the NAT-14
+  serving decomposition), the bank of a page from the allocator's L1 bank count (interleaved) or the shard map
+  (`l1_shr` / `l1_shc`; `cost2d::in1_shape_l1`, `cost1d::l1_serve_us`), and its bytes count as NoC, not DRAM, energy in
+  the clock fixed point. A float32 weight is WeightDtype::FP32 (4096 B tiles, Float32 CBs, unpacked to tf32 in SrcA as
+  tt-metal does); its math is priced with the bf16 tables (the fidelity phases are the same), its bytes through w.tb;
+  the SrcA unpack of a 4 KB tile is taken as the bf16 tile's 17 cycles [A: the unpacker is datum-, not byte-bound for 1-2
+  KB tiles (bf8 16, bf16 17); to be measured]. **An L1 HEIGHT_SHARDED weight is refused:** tt-metal refuses it in every
+  program config on BH ("input B in L1 must be WIDTH_SHARDED", matmul_device_operation.cpp:2556; the default, 1D and
+  reuse configs all TT_FATAL in the sweep), and automatmul's tile read of one returned wrong data (BH Galaxy chip,
+  K = N = 2048 bf8 on 64 one-tile-row shards: PCC 0.017, `r4/results/glx2/acc/amm_a.jsonl` wl1hs_m32). An L1
+  BLOCK_SHARDED weight, which tt-metal takes only in minimal_matmul, is read correctly (PCC 0.99997) at 0.82 of it.
+- **bf8 / bf4 activations in 16x32 tiles: native at M <= 32** (NAT-5): the tiny-tile BANDS reader steps its bank
+  offsets by the input buffer's aligned page size (544 / 272 B pages sit 576 / 320 B apart in a DRAM bank;
+  `CallIo::a_pstride`, AMM_IN_PSTRIDE in astream_out), one read per page. 8x32 block-float tiles stay refused (tt-metal
+  refuses them, matmul_device_operation.cpp:213). Block-float 16x32 tiles above M = 32 or with batch dims, and fp32
+  tiny tiles, are not native (see §4 NAT-5).
+- **sub_device_id: native (1D / 2D on the sub-device's worker rectangle).** matmul_io builds a view of the weight layout
+  over the rectangle (`sub_view`: gx / gy its size, co its NoC coordinates, origin ox / oy, `subdev`; cached per
+  layout and rectangle), the planner plans 1D (also at one row tile) / 2D on it, and the program factory translates the
+  built program (kernel / CB / semaphore core ranges, per-core runtime-arg cores, the address slots) by the origin
+  after GRD's check. tt-metal anchors its 1D / 2D grid at the sub-device's start the same way and refuses its default
+  config there. A non-rectangular sub-device is refused (tt-metal's 1D refuses it too).
+- **untilize_out and global_cb** stay converted / refused on tt-metal's own evidence (§4 NAT-7).
+
 ### 2.25 The in-place weight reader: issue cost, door per-response gap, own-piece waits (ISR, 2026-12-04)
 
 (Numbered 2.24 on tcheda/automatmul-isr; renumbered when merged next to NAT's §2.24. "§2.24" in ISR's own entries
@@ -5349,7 +5390,9 @@ Each row gives the measured reason. "Off" means the code is still in the tree be
   (tcheda/automatmul-isr b6957ea735d) measured 0.810 of tt there on a Galaxy: not duplicated here. 1D at one row tile
   (tt-metal's best config for it) was tried as a decode candidate and not enabled (NAT-8: its price does not order it
   against BANDS reliably).
-- **NAT-2: transpose_a** (tt-metal accepts it on BH, round 3). transpose_b on a plain DRAM-interleaved [N, K] weight is read in place (round 2: swapped tile
+- **NAT-2: transpose_a. CLOSED (round 4, §2.24):** read in place by 1D / 2D (swapped tt-sender strides, AMM_IN0_TR);
+  a sharded / tiny-tile / batched transposed input is still transposed first (as tt-metal's MC / DS / BHS). Original
+  note: transpose_a (tt-metal accepts it on BH, round 3). transpose_b on a plain DRAM-interleaved [N, K] weight is read in place (round 2: swapped tile
   strides, AMM_IN1_TR). transpose_a still runs ttnn.transpose per call (tt-metal reads it natively in 1D / 2D /
   reuse: the in0 readers' tile index swap and an in0 tile transpose in compute).
 - **NAT-3: batched weights [B, K, N]: the batched mode (round 3).** A weight [..., B, K, N] (DRAM interleaved, or
@@ -5378,10 +5421,17 @@ Each row gives the measured reason. "Off" means the code is still in the tree be
   s = Nt / pcn > 1 that serving, not DRAM, sets the time (128-head wkv_b2: pcn 1 measured 103 us, pcn 4 30 us).
   The experts shape on this I/O (B 4 padded to 8 banks) stays bank-bound (one 17.6 MB batch per bank, ~670 us);
   tt-metal refuses it.
-- **NAT-4: weights read in place, what is left.** DRAM interleaved with any N and [N, K] are read in place (round 2);
+- **NAT-4: weights read in place, what is left. CLOSED for L1 and fp32 weights (round 4, §2.24):** L1 interleaved /
+  WIDTH / BLOCK_SHARDED and float32 weights are read tile by tile in place; an L1 HEIGHT_SHARDED weight is refused
+  (tt-metal refuses it; automatmul's read of one gave PCC 0.017). Original note: DRAM interleaved with any N and [N, K] are read in place (round 2);
   L1-resident weights (the same TensorAccessor read works; the read is priced only for DRAM banks), fp32 weights (a
   WeightDtype and its unpack / compute cycles) and DRAM height-sharded / ND weights (batched, NAT-3) need prepare_weight.
-- **NAT-5: block-float activations in tiny tiles.** tt-metal accepts bf8 in 16x32 tiles on BH (8x32: refused; bf4
+- **NAT-5: block-float activations in tiny tiles. Round 4: native in 16x32 tiles at M <= 32 (one batch)**, the BANDS
+  tiny-tile reader stepping by the buffer's aligned page size (§2.24). Still not native: block-float 16x32 above M = 32
+  or with batch dims (tt-metal's 2D / 1D / reuse take 16-row in0 tiles; automatmul's 1D / 2D programs are 32-row only),
+  refused rather than typecast (the typecast returns wrong data); bf16 16x32 above M = 32 is converted to 32x32 tiles
+  (to_layout). Native for both: 16-row tiles in the 1D / 2D programs (in0 / out CB tile dims, matmul_block instead of the
+  row loop, the planner's Mt in 16-row tiles). Original note: tt-metal accepts bf8 in 16x32 tiles on BH (8x32: refused; bf4
   16x32: runs at PCC 0.985). automatmul converted them with ttnn::typecast to bf16, which returned wrong data (PCC
   0.02 / NaN on a BH Galaxy chip): refused since round 3 (ValueError). Native needs the tiny-tile BANDS plans to read
   544 / 272 B block-float pages (not 64 B aligned: the readers' bank strides assume aligned tiles).
@@ -5389,7 +5439,9 @@ Each row gives the measured reason. "Off" means the code is still in the tree be
   test_act_selu_softplus_cycles, QB2: tt-metal's forms run the whole tile whatever the rows: selu 1399, softplus 876
   cycles per tile) in ACT_AB (C++ and _pyref).
   fp8_e4m3 / mx formats: not tt-native on BH (no tiled tensor of them: round 3 evidence above).
-- **NAT-7: untilize_out and the prefetcher.** tt-metal's untilize_out returns wrong data on BH (PCC 0.07, round 3),
+- **NAT-7: untilize_out and the prefetcher; sub_device_id native (round 4, §2.24).** sub_device_id plans and runs on
+  the sub-device's rectangle (1D / 2D). untilize_out and global_cb stay as below (evidence re-run in round 4:
+  `fp_model/nat/accept_probe.py`). Original note: tt-metal's untilize_out returns wrong data on BH (PCC 0.07, round 3),
   so automatmul's conversion (to_layout after the call) is the only correct path. global_cb: tt-metal refuses a
   worker-sender global CB; its DRAM-prefetcher path (BH models run use_prefetcher=False) not established. sub_device_id:
   accepted by tt-metal on BH, refused by automatmul (its plans use the whole grid: planning inside a sub-device's core

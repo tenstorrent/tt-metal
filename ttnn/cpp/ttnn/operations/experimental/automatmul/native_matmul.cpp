@@ -708,6 +708,15 @@ std::optional<CallInfo> last_info(const prim::WeightLayout& w) {
         if (e.l1s_choice.native2d && e.l1s_choice.interleaved) {
             ci.t_us = e.l1s_choice.interleaved->t_us;
             ci.chunks = uint32_t(e.l1s_choice.interleaved->chunks.size());
+            if (!e.l1s_choice.interleaved->chunks.empty()) {  // NAT-4: the first chunk's configuration (probes)
+                const auto& c = e.l1s_choice.interleaved->chunks[0].cfg;
+                ci.in0 = c.in0_amm ? "amm" : "tt";
+                ci.ibw = c.ibw;
+                ci.sub = std::make_pair(c.sh, c.sw);
+                ci.pcn = c.pcn;
+                ci.cores = c.grid_x * c.grid_y;
+                ci.place = std::string(c.tr ? "tr" : "") + "pcm" + std::to_string(c.pcm);
+            }
         }
         return ci;
     }
@@ -719,6 +728,15 @@ std::optional<CallInfo> last_info(const prim::WeightLayout& w) {
         bands(bands_cfg(p.P, p.cs, p.ks, p.tile_h, *p.variant));
     } else if (p.mode == "2D") {
         ci.chunks = uint32_t(p.chunks.size());
+        if (!p.chunks.empty()) {  // NAT-4: the first chunk's configuration (pricing probes)
+            const auto& c = p.chunks[0].cfg;
+            ci.in0 = c.in0_amm ? "amm" : "tt";
+            ci.ibw = c.ibw;
+            ci.sub = std::make_pair(c.sh, c.sw);
+            ci.pcn = c.pcn;
+            ci.cores = c.grid_x * c.grid_y;
+            ci.place = std::string(c.tr ? "tr" : "") + "pcm" + std::to_string(c.pcm);
+        }
     } else if (p.mode == "1D" && p.cfg1d) {
         const auto& c = *p.cfg1d;
         ci.in0 = c.in0_amm ? "amm" : "tt";

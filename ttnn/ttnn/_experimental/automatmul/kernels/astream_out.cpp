@@ -104,7 +104,12 @@ void kernel_main() {
     const uint32_t G = get_arg_val<uint32_t>(28);
     const uint32_t boff = get_arg_val<uint32_t>(29);
     const uint32_t blk = m_r * kb;
+#ifdef AMM_IN_DSTRIDE
+    // NAT-4: a block-float tile below 32 rows sits in a 64 B-aligned CB slot (the host's CB page); each read fills it
+    constexpr uint32_t act_tb = AMM_IN_DSTRIDE;
+#else
     const uint32_t act_tb = get_tile_size(cb_in0);
+#endif
 #ifdef AMM_IN_PSTRIDE
     // NAT-4 (NAT-5): a block-float input in 16 / 8-row tiles: its pages (544 / 272 B) sit at the buffer's aligned page
     // size in each bank (DRAM: 64 B aligned), so the bank offsets step by that, one read per page
