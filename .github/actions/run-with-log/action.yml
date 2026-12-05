@@ -54,7 +54,7 @@ runs:
           label=${pass%%:*}; warm=${pass##*:}
           rm -rf ${TT_METAL_CACHE:+"$TT_METAL_CACHE/tt-metal-cache"} "$HOME/.cache/tt-metal-cache" /tmp/tt-metal-cache
           if [ "$warm" = "1" ]; then
-            export PYTEST_ADDOPTS="${base_addopts:+$base_addopts }-p tests.plugins.mock_warm_driver"
+            export PYTEST_ADDOPTS="${base_addopts:+$base_addopts }-p tests.plugins.mock_warm_driver${MOCK_WARM_JOB_TIMEOUT_MIN:+ --mock-warm-job-timeout=$MOCK_WARM_JOB_TIMEOUT_MIN}"
           else
             export PYTEST_ADDOPTS="$base_addopts"
           fi
