@@ -138,5 +138,32 @@ d-4p1-lo, e-s80, f-s88, b-big; each block one warm clip (-w, not timed, not kept
 - 11:36 PST: `t1351/chest1351.sh` queued behind the post job (`ttp detach chest1351`, run 4905): the perframe rows
   on a chest-only window (x 270, y 520, 120x90), shown beside the rule's rows, not judged ->
   tools/chest.txt, tools/chest-rows.txt.
-- Next: pairs and sheets end (t1351/g.done); read tools/fur59.txt, sheets/fur59-s44.jpg, tools/chest-rows.txt;
-  the reply to sulphur; o497 receipt; result.json.
+- 11:49 PST: the post job ended (t1351/g.done): 47 pairs (1280x366, served left and arm right, labelled, with
+  sound; `CTL-<ARM>` = recipe left), sheets fur59-s44.jpg, window-s44.jpg, crops-s44/42/43.jpg, tools/fur59.txt,
+  tools/stale.txt, the table again with the pairs.
+- Fur row at frames 5-9 of seed 44 (RULE-ADD2 B4; rule's window, raw export; detail as x of the start picture):
+  served 0.92/0.94/0.89/0.93/0.95; 3 + 1 Euler 0.97/1.02/1.04/1.05/1.29; a-lo 0.98/1.05/1.05/1.05/1.19;
+  a-hi 1.45/1.51/1.58/1.59/1.86; c-4p1 1.08/1.09/1.09/1.07/1.27; d-4p1-lo 1.08/1.09/1.05/1.05/1.18;
+  e-s80 0.99/1.04/1.06/1.07/1.32; f-s88 1.07/1.14/1.11/1.08/1.38; b-big 1.09/1.07/1.08/1.08/1.25.
+  No arm is under served or under 3 + 1 Euler by more than 0.10 at any of the five frames.
+  Crop check (AI look, sheets/fur59-s44.jpg): at each of frames 5, 6, 7, 8 and 9 the window holds the face, the
+  raised arm, spines, flowers and the shelf: the subject's edge and the background are inside it at every frame.
+- 11:50 PST, chest-only window on 3 seeds (tools/chest-rows.txt; shown, not judged): flicker served 1.353,
+  3 + 1 Euler 1.517 (x1.121 of served), a-lo x0.980 of 3 + 1, a-hi x0.765, c-4p1 x1.015, d-4p1-lo x0.978,
+  e-s80 x1.009, f-s88 x1.002, b-big x0.914. Chest detail 8/24/120: served 0.83/0.86/0.93, 3 + 1 Euler
+  1.00/1.16/1.45, a-hi 0.90/0.87/0.99 (under the recipe by 0.10/0.29/0.46: a-hi smooths the chest; flicker per
+  unit of chest detail is the same 1.26 as the recipe's), b-big 1.01/0.97/1.16. Still shares are small (11-79%).
+- 11:52 PST, the recipe's 10 seeds on both windows (`t1351/chest10-1351.sh`, clips of task 1328's gate, blx04
+  job 738, raw export; tools/chest10-rows.txt). Rule's window recomputed: served 1.078, recipe 1.196 (+10.9%,
+  higher on 7 seeds, lower on 2): the same numbers as TABLE-H10, so the input is the same. Chest-only window:
+  served 1.485, recipe 1.619 (+9.0%, higher on 9 seeds, lower on 1); chest detail 0.94/0.94/1.07 against
+  1.07/1.17/1.51; flicker per unit of detail 1.508 against 1.297. Read (decided before the rows were read: within
+  +3% would have put the miss on the head and background part of the window): the miss holds on the chest fur
+  too. The recipe keeps more fur detail than served and that fur flickers 9% more in absolute terms, 14% less per
+  unit of detail.
+- 11:52 PST, for the 11:50 PST update (order o497, user msg 3288: fur crops at frames 6, 12, 24):
+  sheets/belly-6-12-24-s44/42/43.jpg (belly x 235-420, y 500-630, 2x, every arm). AI look at seed 44: the
+  recipe's fur tufts are as clear as served's at frames 6, 12 and 24; a-hi is softer at frame 24; b-big is like
+  the recipe.
+- 11:53 PST: the rows went to sulphur as note a89e4bd8467332d4 (reply on c48ad649b0568ffd, names f17a7231734021ee).
+- Hand-off: done; no arm through, no 10-seed job; the recipe stays as handed over.
