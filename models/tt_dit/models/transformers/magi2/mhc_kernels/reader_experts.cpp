@@ -292,12 +292,19 @@ void kernel_main() {
             cbplan.reserve_back(1);
             volatile tt_l1_ptr uint32_t* hp = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cbplan.get_write_ptr());
             uint32_t hunits = 0;
-            if (me < EX_NCORES) {
+            // a70 s24 EX_PROW0: grid rows below EX_PROW0 run no experts (merged cores: combine only); the planner's
+            // core index counts the other rows column by column
+#ifndef EX_PROW0
+#define EX_PROW0 0
+#endif
+            const uint32_t prow = get_absolute_logical_y();
+            const uint32_t pme = get_absolute_logical_x() * (EX_GRID_Y - EX_PROW0) + (prow - EX_PROW0);
+            if (prow >= EX_PROW0 && pme < EX_NCORES) {
 #if EX_FASTPLAN  // a70: one deal pass per hop, no budget search (EX_FASTPLAN - 1 slack row tiles)
-                hunits = experts_plan::make_plan_fast(hc, EX_G, EX_N, EX_MTMAX, EX_WCOST, EX_NCORES, me,
+                hunits = experts_plan::make_plan_fast(hc, EX_G, EX_N, EX_MTMAX, EX_WCOST, EX_NCORES, pme,
                                                       EX_FASTPLAN - 1, hp + 1);
 #else
-                hunits = experts_plan::make_plan(hc, EX_G, EX_N, EX_MTMAX, EX_WCOST, EX_NCORES, me, hp + 1);
+                hunits = experts_plan::make_plan(hc, EX_G, EX_N, EX_MTMAX, EX_WCOST, EX_NCORES, pme, hp + 1);
 #endif
             }
             ASSERT(hunits <= EX_PLAN_CAP);

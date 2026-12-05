@@ -67,7 +67,9 @@ MR = {"on": os.environ.get("MAGI2_R2_MRING", "0") == "1", "calls": 0,
       # timeline tests: per-core stamps of the merged work cores into MR["cstamps"] (writer_experts.cpp EX_CSTAMP)
       "cstamp": 0, "cstamps": [],
       # merged cores: the combine of deal k - lag after deal k (a lag of 2 hides the slowest core's deal k - 1)
-      "lag": int(os.environ.get("MAGI2_MRING_LAG", "1"))}  # fmt: skip
+      "lag": int(os.environ.get("MAGI2_MRING_LAG", "1")),
+      # merged cores: grid rows below it run no experts (combine only)
+      "prow0": int(os.environ.get("MAGI2_MRING_PROW0", "0"))}  # fmt: skip
 SEM_X, SEM_AF, SEM_AB, SEM_Y, SEM_YDONE = 0, 1, 2, 3, 4
 CB_WSOFF, CB_RSCR = 12, 11
 CC_XRM, CC_W, CC_META, CC_SCR, CC_X, CC_OUT = 0, 1, 2, 3, 4, 16
@@ -189,7 +191,7 @@ def moe_ring(layout, x_heads: ttnn.Tensor, r2_all: ttnn.Tensor, xri: ttnn.Tensor
         c = {**c, "mt": MR["mt"]}  # (L1: the combine's buffers share the cores)
     if MR["emt"]:
         c = {**c, "mt": MR["emt"]}
-    key = ("mring", id(mesh), str(linear_fidelity()), split, MR["merged"], MR["cbuf"], MR["lag"], cst is not None, MR["hopg"], MR["ne"], MR["slots"], MR["ccols"], rc, MR["bank"], MR["fast"], int(bool(MR["stamp"])), hl, n, d, y_rows, pr, top_k, p_chunks,
+    key = ("mring", id(mesh), str(linear_fidelity()), split, MR["merged"], MR["cbuf"], MR["lag"], MR["prow0"], cst is not None, MR["hopg"], MR["ne"], MR["slots"], MR["ccols"], rc, MR["bank"], MR["fast"], int(bool(MR["stamp"])), hl, n, d, y_rows, pr, top_k, p_chunks,
            info.shape[-1], tuple(sorted((k, v) for k, v in c.items())), expert_kernel._layouts(io))  # fmt: skip
     hit = _PROGS.get(key)
     if hit is None:
@@ -260,6 +262,10 @@ def _build(layout, io, hl, n, d, r_rows, rf, pr, p_chunks, top_k, pack1, c, cst=
 
     assert merged or 0 < ne < last - 1, (ne, last)
     nc = ne if merged else last - ne  # (merged: every work core combines)
+    # a70 s24 (merged): grid rows below prow0 run no experts, only the combine (rows 0 / 1 next to the fabric's
+    # Ethernet row ran ~1.5x slower per expert row in 257541)
+    prow0 = MR["prow0"] if merged else 0
+    n_plan = ne if not prow0 else (gx - 1) * (gy - prow0) + max(0, (gy - nsend - split) - prow0)
     expert_cores = id_ranges(0, ne)
     comb_cores = expert_cores if merged else id_ranges(ne, last)
     senders = [ttnn.CoreCoord(gx - 1, gy - nsend + i) for i in range(nsend)]
@@ -279,7 +285,7 @@ def _build(layout, io, hl, n, d, r_rows, rf, pr, p_chunks, top_k, pack1, c, cst=
     info_bytes = info.shape[-1] * 4
     ex_defines = [
         ("EX_G", str(groups)), ("EX_N", str(n)), ("EX_DT", str(dt)), ("EX_NB", str(nb)), ("EX_J", str(ht // nb)),
-        ("EX_MTMAX", str(mt_max)), ("EX_NCORES", str(ne)), ("EX_GRID_Y", str(gy)),
+        ("EX_MTMAX", str(mt_max)), ("EX_NCORES", str(n_plan)), ("EX_PROW0", str(prow0)), ("EX_GRID_Y", str(gy)),
         ("EX_PLAN_CAP", str(plan_cap)), ("EX_IDX_BYTES", str(groups * n * 4)), ("EX_WCOST", str(wcost)),
         ("EX_IL", "0"), ("EX_NOACT", "0"), ("EX_XN", str(hl * n)), ("EX_XPACK", "1"), ("EX_WTILE", str(BF16_TILE)),
         ("EX_DIAG", "0"), ("EX_ACTFN", str(c["act"])), ("EX_ROWMOP", str(c["rowmop"])), ("EX_STAMP", "0"),
