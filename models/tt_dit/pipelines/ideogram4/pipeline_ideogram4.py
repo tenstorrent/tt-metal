@@ -360,7 +360,12 @@ class _SizeState:
     idx: ttnn.Tensor  # [1, L] uint32 SP-sharded image indicator
     text_index: ttnn.Tensor  # [1, L] uint32 SP-sharded: text slot of each row, MAX_TEXT_TOKENS off the text
     cond_embed: ttnn.Tensor  # [1, L, emb_dim] SP-sharded, rewritten in place by every request
-    uncond_embed: ttnn.Tensor  # [1, L, emb_dim] SP-sharded, prompt-independent
+    # The unconditional net takes no text, so it runs on the image rows alone, padded to uncond_len.
+    uncond_len: int
+    uncond_cos: ttnn.Tensor  # [1, 1, uncond_len, head_dim] SP-sharded
+    uncond_sin: ttnn.Tensor
+    uncond_img_mask: ttnn.Tensor  # [1, uncond_len, 1] SP-sharded
+    uncond_embed: ttnn.Tensor  # [1, uncond_len, emb_dim] SP-sharded, prompt-independent
     uncond_logical_n: ttnn.Tensor
     tracer: Tracer | None = None
 
@@ -694,6 +699,7 @@ class Ideogram4Pipeline(PipelineAPIMixin):
     # ------------------------------------------------------------------------------------------
     # Per-size state. A request's sequence has the constant layout [image | text | pad] of length
     # L = get_padded_vision_seq_len(num_img + MAX_TEXT_TOKENS, sp_factor), the same for any prompt.
+    # The unconditional net's sequence is its first uncond_len rows, the image and its padding.
     # Everything that depends only on the size (positions -> cos/sin, image mask, embedding indices,
     # the unconditional net's conditioning, the unconditional logical_n, the latent buffer) is built
     # once per size; the prompt only changes the conditional net's conditioning and logical_n, which
@@ -705,6 +711,7 @@ class Ideogram4Pipeline(PipelineAPIMixin):
         grid_h, grid_w = height // (self.patch * self.ae), width // (self.patch * self.ae)
         num_img = grid_h * grid_w
         L = get_padded_vision_seq_len(num_img + MAX_TEXT_TOKENS, self.sp_factor)
+        uncond_len = get_padded_vision_seq_len(num_img, self.sp_factor)
 
         pos = torch.zeros(1, L, 3, dtype=torch.long)
         hh = torch.arange(grid_h).repeat_interleave(grid_w)
@@ -729,6 +736,9 @@ class Ideogram4Pipeline(PipelineAPIMixin):
         )  # [1, 1, L, head_dim]
         is_img = torch.arange(L).unsqueeze(0) < num_img  # [1, L]
         idx = self._idx_dev(is_img.to(torch.int32), 1)
+        uncond_idx = self._idx_dev(is_img[:, :uncond_len].to(torch.int32), 1)
+        uncond_embed = self.uncond.embed_image_indicator(uncond_idx)
+        ttnn.deallocate(uncond_idx)
         text_index = torch.full((1, L), MAX_TEXT_TOKENS, dtype=torch.int32)
         text_index[:, num_img : num_img + MAX_TEXT_TOKENS] = torch.arange(MAX_TEXT_TOKENS)
         return _SizeState(
@@ -745,8 +755,11 @@ class Ideogram4Pipeline(PipelineAPIMixin):
             idx=idx,
             text_index=self._idx_dev(text_index, 1),
             cond_embed=self._seq_dev(torch.zeros(1, L, cfg.emb_dim), 1),
-            uncond_embed=self.uncond.embed_image_indicator(idx),
-            # The unconditional sequence is the image alone.
+            uncond_len=uncond_len,
+            uncond_cos=self._seq_dev(cos4[:, :, :uncond_len], 2),
+            uncond_sin=self._seq_dev(sin4[:, :, :uncond_len], 2),
+            uncond_img_mask=self._seq_dev(is_img[:, :uncond_len].float().unsqueeze(-1), 1),
+            uncond_embed=uncond_embed,
             uncond_logical_n=self._logical_n(num_img, on_host=False),
         )
 
@@ -781,36 +794,43 @@ class Ideogram4Pipeline(PipelineAPIMixin):
         self.uncond.prepare_modulation(t_sin)
         self._modulation_times = times
 
-    def _velocity(self, model, st: _SizeState, x_sp, step_index, cond_embed, logical_n) -> ttnn.Tensor:
-        """Transformer forward -> [1, L/sp, in_ch] velocity, sequence-sharded."""
-        return model(
-            x=x_sp,
-            cond_embed=cond_embed,
-            step_index=step_index,
-            cos=st.cos,
-            sin=st.sin,
-            output_image_mask=st.img_mask,
-            spatial_sequence_length=logical_n,
-        )
-
     def _step_fn(self, st: _SizeState):
-        """The whole denoising step of one size, captured as one trace: build x from z on device,
-        both transformer forwards, the CFG blend and its gather, and the Euler update, written back
-        into z in place."""
-        pad_rows = st.padded_len - st.num_img
+        """The whole denoising step of one size, captured as one trace: build each net's input from z
+        on device, both transformer forwards, the gather of their image rows, the CFG blend, and the
+        Euler update, written back into z in place."""
+
+        def sp_input(z_dev, length):
+            # The model masks every non-image row of x to 0, so padding z with zeros and SP-sharding it
+            # on device gives the transformer input.
+            x = ttnn.pad(z_dev, [(0, 0), (0, length - st.num_img), (0, 0)], value=0.0)
+            return ttnn.mesh_partition(x, dim=1, cluster_axis=self.sp_axis)
+
+        def image_rows(v):
+            # The two nets shard sequences of different lengths, so their velocities are gathered
+            # before the blend. Image tokens are at the FRONT [0:num_img].
+            v = self.dit_ccl.all_gather_persistent_buffer(v, dim=1, mesh_axis=self.sp_axis)
+            return ttnn.slice(v, [0, 0, 0], [1, st.num_img, self.model_config.in_channels])
 
         def step_fn(z_dev, step_index, gw, smt):
-            # The model masks every non-image row of x to 0, so padding z with zeros to L and
-            # SP-sharding it on device gives the transformer input; cond and uncond share it.
-            x_sp = ttnn.pad(z_dev, [(0, 0), (0, pad_rows), (0, 0)], value=0.0)
-            x_sp = ttnn.mesh_partition(x_sp, dim=1, cluster_axis=self.sp_axis)  # [1, L/sp, in_ch]
-            v_cond = self._velocity(self.cond, st, x_sp, step_index, st.cond_embed, self._cond_logical_n)
-            v_uncond = self._velocity(self.uncond, st, x_sp, step_index, st.uncond_embed, st.uncond_logical_n)
-            # The blend is per token, so it runs on the sequence shards and only its result is gathered.
-            v = cfg_blend(v_cond, v_uncond, gw)
-            v = self.dit_ccl.all_gather_persistent_buffer(v, dim=1, mesh_axis=self.sp_axis)
-            # Image tokens are at the FRONT [0:num_img].
-            v = ttnn.slice(v, [0, 0, 0], [1, st.num_img, self.model_config.in_channels])
+            v_cond = self.cond(
+                x=sp_input(z_dev, st.padded_len),
+                cond_embed=st.cond_embed,
+                step_index=step_index,
+                cos=st.cos,
+                sin=st.sin,
+                output_image_mask=st.img_mask,
+                spatial_sequence_length=self._cond_logical_n,
+            )
+            v_uncond = self.uncond(
+                x=sp_input(z_dev, st.uncond_len),
+                cond_embed=st.uncond_embed,
+                step_index=step_index,
+                cos=st.uncond_cos,
+                sin=st.uncond_sin,
+                output_image_mask=st.uncond_img_mask,
+                spatial_sequence_length=st.uncond_logical_n,
+            )
+            v = cfg_blend(image_rows(v_cond), image_rows(v_uncond), gw)
             # Euler update z <- z + v * (s - t), as Ideogram4Sampler.step, with the step size a device
             # tensor so one trace serves every step and preset. Not a fused addcmul: its single rounding
             # changes z by an ulp, which the guidance-7 blend amplifies into a different image.
@@ -828,6 +848,9 @@ class Ideogram4Pipeline(PipelineAPIMixin):
             st.idx,
             st.text_index,
             st.cond_embed,
+            st.uncond_cos,
+            st.uncond_sin,
+            st.uncond_img_mask,
             st.uncond_embed,
             st.uncond_logical_n,
         ):
