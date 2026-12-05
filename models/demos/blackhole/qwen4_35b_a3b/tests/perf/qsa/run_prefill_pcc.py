@@ -45,6 +45,9 @@ ap.add_argument("--glue", default="nlp")
 ap.add_argument(
     "--idx_pc", default=""
 )  # indexer_score_dsa program config "q_chunk,k_chunk,head_group" (default: the op's)
+ap.add_argument(
+    "--mask", default="", choices=["", "own", "none"]
+)  # QsaPrefill.write_mask: own = this chip owns the pool (masked write path, must equal the default path bit for bit), none = non-owner (pool must stay all zero)
 a = ap.parse_args()
 torch.set_num_threads(8)
 chunks = [int(c) for c in a.chunks.split(",")]
@@ -165,6 +168,16 @@ pre = QsaPrefill(
     expand=a.expand,
     glue=a.glue,
 )
+if a.mask:
+    f_ = 1.0 if a.mask == "own" else 0.0
+    row_ = lambda v, w: ttnn.from_torch(  # noqa: E731
+        torch.full((1, 1, 1, w), v).bfloat16(),
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        device=dev,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+    pre.write_mask = {w: (row_(f_, w), row_(1.0 - f_, w)) for w in (2 * pre.s.head_dim, pre.s.idx_dim)}
 outP = torch.zeros(total, U, H)
 t0 = time.time()
 pre.tap = ("smask",) if a.sel else ()
@@ -263,6 +276,23 @@ if a.sel and sel_rows:
             vs_decode_chain_rows_below_1=sum(1 for j in jac_a if j < 1.0),
         )
     )
+if (
+    a.mask == "none"
+):  # a non-owner chip: nothing of the pool may have been written (no NaN either: the RS zero-multiply needs finite partials)
+    snP = snapshot(chainP, total)
+    rec(
+        dict(
+            event="pool_untouched",
+            kv_absmax=float(snP["kv"].abs().max()),
+            idx_absmax=float(snP["idx"].abs().max()),
+            ring_absmax=float(snP["ring"].abs().max()),
+            out_finite=bool(torch.isfinite(outP).all()),
+        )
+    )
+    pre.close()
+    chainP.close()
+    ttnn.close_mesh_device(dev)
+    raise SystemExit(0)
 cmp_state("after_prefill", snapA, snapshot(chainP, total))
 inP = StepInputs(shape, row0, cos, sin)
 for k in range(follow):

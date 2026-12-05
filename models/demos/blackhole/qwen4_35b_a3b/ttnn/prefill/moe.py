@@ -142,7 +142,11 @@ class PrefillMoeOpts:
 class PrefillMoe:
     """Router + shared expert + routed experts of one MoE layer on one chip (1x1 mesh)."""
 
-    def __init__(self, mesh, cfg, bw: BlockWeights, expert_w, chip: int, opts: PrefillMoeOpts = PrefillMoeOpts()):
+    def __init__(
+        self, mesh, cfg, bw: BlockWeights, expert_w, chip: int, opts: PrefillMoeOpts = PrefillMoeOpts(), se=None
+    ):
+        """``se``: a prebuilt 128-token ``StockExperts`` (S0 only; the integration passes a view over the decode model's own expert weights, no
+        second copy); ``expert_w`` is then unused (may be None)."""
         self.mesh, self.cfg, self.chip, self.opts = mesh, cfg, chip, opts
         self.mode = opts.mode or moe_mode()
         self.glue = opts.glue or glue_mode()
@@ -166,7 +170,9 @@ class PrefillMoe:
         self.expert_w = expert_w
         self.se = None
         self.unified = None
-        if self.mode == "stock":
+        if self.mode == "stock" and se is not None:
+            self.geo, self.se = se.geo, se
+        elif self.mode == "stock":
             geo = es.Geo.from_config(cfg, ep=4, chip=chip, tokens=CALL)
             self.geo = geo
             self.se = es.StockExperts(

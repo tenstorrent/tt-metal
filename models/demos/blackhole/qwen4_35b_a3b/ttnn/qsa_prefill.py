@@ -52,9 +52,27 @@ def plan_pieces(cache_rows: int, rows: int) -> list[tuple[int, int]]:
     return out
 
 
-def update_rows(cache, slab, start: int):
-    """``update_padded_kv_cache`` of a TILE ``slab`` [1,1,R,D] (R % 32 == 0) at row ``start`` (32-aligned) of the flat cache [1,1,N,D]."""
+def blend_rows(new, old, mask):
+    """``new * own + old * keep`` with the per-device 0/1 row constants ``mask = (own, keep)`` ([1,1,1,D] TILE, own = 1 - keep): a device whose ``own`` is 0
+    gets ``old`` back bit for bit (x * 1 + y * 0 is exact for finite x, y), the others get ``new``."""
+    own, keep = mask
+    a = ttnn.multiply(new, own, memory_config=DRAM)
+    b = ttnn.multiply(old, keep, memory_config=DRAM)
+    out = ttnn.add(a, b, memory_config=DRAM)
+    ttnn.deallocate(a)
+    ttnn.deallocate(b)
+    return out
+
+
+def update_rows(cache, slab, start: int, mask=None):
+    """``update_padded_kv_cache`` of a TILE ``slab`` [1,1,R,D] (R % 32 == 0) at row ``start`` (32-aligned) of the flat cache [1,1,N,D].  ``mask`` (``own, keep``
+    row constants, see ``blend_rows``): devices with own = 0 write back the rows they already hold (the QSA pool of a lane lives on ONE pair of a 1x4 mesh).
+    """
     r = slab.shape[2]
+    if mask is not None:
+        old = ttnn.slice(cache, (0, 0, start, 0), (1, 1, start + r, slab.shape[3]), memory_config=DRAM)
+        slab = blend_rows(slab, old, mask)
+        ttnn.deallocate(old)
     for off, size in plan_pieces(cache.shape[2], r):
         piece = (
             slab
@@ -191,6 +209,7 @@ class QsaPrefill:
             )
         )
         self.ckc_idx = chain.ckc_idx
+        self.write_mask = None  # None (default: every device writes) | {row width: (own, keep)} per-device 0/1 [1,1,1,width] TILE rows: pool writes of devices with own = 0 are no-ops
         self.op_times = None  # dict -> block_mask per-op us (bench only)
         self.tap: tuple = ()  # names copied to host (self.dbg) before they are freed: "smask" (sparse additive mask)
         self.dbg: dict = {}
@@ -441,6 +460,17 @@ class QsaPrefill:
             r = ttnn.to_layout(packed, rm, memory_config=DRAM)
             if tp != t:
                 r = ttnn.slice(r, (0, 0, 0, 0), (1, 1, t, 2 * hd), memory_config=DRAM)
+            if self.write_mask is not None:
+                old = ttnn.slice(ch.kv, (0, user, p0, 0), (1, user + 1, p0 + t, 2 * hd), memory_config=DRAM)
+                new_t = blend_rows(
+                    ttnn.to_layout(r, tile, memory_config=DRAM),
+                    ttnn.to_layout(old, tile, memory_config=DRAM),
+                    self.write_mask[2 * hd],
+                )
+                ttnn.deallocate(old)
+                ttnn.deallocate(r)
+                r = ttnn.to_layout(new_t, rm, memory_config=DRAM)
+                ttnn.deallocate(new_t)
             ttnn.experimental.slice_write(r, ch.kv, [0, user, p0, 0], [1, user + 1, p0 + t, 2 * hd], [1, 1, 1, 1])
             ttnn.deallocate(packed)
             ttnn.deallocate(r)
@@ -677,7 +707,7 @@ class QsaPrefill:
             tile4 = keep(ttnn.concat(rows, dim=2, memory_config=DRAM))
             tile32 = keep(ttnn.pad(tile4, [(0, 0), (0, 0), (0, TILE - s.ratio), (0, 0)], 0.0, memory_config=DRAM))
             tile32 = keep(ttnn.to_layout(tile32, tile, memory_config=DRAM))
-            update_rows(self.ring_flat, tile32, user * TILE)
+            update_rows(self.ring_flat, tile32, user * TILE, self._mask(idm))
             for x in tmp:
                 ttnn.deallocate(x)
             self._free("rk")
@@ -696,6 +726,9 @@ class QsaPrefill:
             ("gate_mul", gate_mul),
             ("out_proj", out_proj),
         ]
+
+    def _mask(self, width: int):
+        return None if self.write_mask is None else self.write_mask[width]
 
     def _write_blocks(self, blk, user, b0, nb):
         """blk [1,1,nbp,128] TILE (rows >= nb are padding): write block rows b0..b0+nb-1 of slot ``user`` of ``idx``. ``update_padded_kv_cache`` needs a
@@ -731,7 +764,7 @@ class QsaPrefill:
                 tmp.append(cat)
             slab = ttnn.to_layout(cat, ttnn.TILE_LAYOUT, memory_config=DRAM)
             tmp.append(slab)
-        update_rows(ch.idx_flat, slab, user * s.block_rows + ba)
+        update_rows(ch.idx_flat, slab, user * s.block_rows + ba, self._mask(s.idx_dim))
         for x in tmp:
             ttnn.deallocate(x)
 
