@@ -38,9 +38,14 @@ def test_perf_[op]_quasar(perf_report, <sweep args>, run_types, loop_factor, is_
   parametrizes on that list plus `_PERF_AXES`. That is the same contract: one
   generator, perf narrowing only inside it through the helpers below.
 - 4-TRISC kernels use `PERF_RUN_TYPES_QUASAR_4_TRISC`, which adds
-  `SFPU_ISOLATE`.
+  `SFPU_ISOLATE`. Their `L1_TO_L1` is the overlap of the FPU and SFPU
+  workloads, so the config also passes `OVERLAPPED_WORKLOAD()` and the CSV
+  carries `overlapped_workload`; do not compare those rows with a standalone
+  test's `L1_TO_L1`.
 - Perf runs `DestSync.Half` only. The comparer still reports the missing
   `DestSync.Full` as a perf subset; that one difference is expected.
+  Exception: `perf_matmul_quasar.py` also sweeps `DestSync.Full` for non-MX
+  formats so it pairs with WH/BH `perf_matmul`.
 - Do not put `approx_mode` on `_PERF_AXES` when a family already constrains
   it: a keyword after `**SWEEP` that the dict already holds raises
   `TypeError`. Copy the sweep and replace the key (see `perf-coverage`).
@@ -117,7 +122,20 @@ from `max_dest_tiles(dest_acc, dest_sync)`, which halves when `dest_acc=Yes`, so
   unpack with unpack-to-dest in `UNPACK_ISOLATE`, math in `MATH_ISOLATE` when
   its path waits on Dest). This handshake setup is the one allowed
   per-run-type difference in `INIT` (see `perf-test`, "INIT").
-- `MATH_ISOLATE` runs math without any Dest hand-over. `UNPACK_ISOLATE`
+- `PACK_ISOLATE` runs production's per-section release,
+  `_llk_pack_dest_semaphore_section_done_` (pack stall, `ZEROACC` of the
+  packed half, `SEMGET` on MATH_PACK, bank flip), with `_llk_pack_dest_init_`
+  before the `INIT` zone, but not the wait for math. With no math producer, pack posts
+  MATH_PACK itself before each section done (a stand-in for math's post), so
+  the `SEMGET` never underflows.
+- `MATH_ISOLATE` runs production's per-section math release,
+  `_llk_math_dest_section_done_` (`SEMPOST` on MATH_PACK, then in `SyncHalf`
+  the Dest bank flip), with `_llk_math_pack_sync_init_` before the `INIT`
+  zone, but not the wait for Dest. With no pack consumer, math gets MATH_PACK itself after
+  each section done (a stand-in for pack's release), so the semaphore never
+  fills up. Unpack-to-dest kernels whose math has no other work run only the
+  section done per section.
+- `MATH_ISOLATE` runs math without any other Dest hand-over. `UNPACK_ISOLATE`
   unpacks to Dest as described below, and `MATH_ISOLATE` must not emit source
   dvalids with no math consumer. When math is compiled out, `MATH_ISOLATE`
   measures an empty run: its metric is missing or is only zone overhead.

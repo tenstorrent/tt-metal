@@ -214,16 +214,16 @@ def test_report_shows_every_outcome(tmp_path):
     report = render([confirmed] + others, "wormhole")
 
     assert report.startswith("## Wormhole stage 2: ❌ 2 slower at every code position")
-    assert "### Confirmed regressions: all 1" in report
+    assert "<summary>Confirmed regressions: all 1</summary>" in report
     assert (
-        "### Slower at every position, loop code unchanged: needs a look: all 1"
+        "<summary>Slower at every position, loop code unchanged: needs a look: all 1</summary>"
         in report
     )
     assert (
-        "### Loop code changed, slower at some positions only: needs a look: all 1"
+        "<summary>Loop code changed, slower at some positions only: needs a look: all 1</summary>"
         in report
     )
-    assert "### Code-placement effects (hardware): all 1" in report
+    assert "<summary>Code-placement effects (hardware): all 1</summary>" in report
     assert "<summary>Not reproduced: all 1</summary>" in report
     assert "+20.0% / +20.0% / +20.0% / +20.0% / +20.0%" in report
 
@@ -235,7 +235,7 @@ def test_placement_only_is_not_a_failure_but_is_reported(tmp_path):
     report = render(_decide(tmp_path, base, cur), "wormhole")
 
     assert "ℹ️ no confirmed regression, code-placement effects only" in report
-    assert "### Code-placement effects (hardware): all 1" in report
+    assert "<summary>Code-placement effects (hardware): all 1</summary>" in report
 
 
 def test_nothing_measured_is_not_called_clean(tmp_path):

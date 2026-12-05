@@ -94,7 +94,7 @@ TEST_F(RouterLayoutMockTest, Vc2BookkeepingAtRouterIndex) {
         EXPECT_EQ(rt_args.at(vc2), config.sender_channels_connection_semaphore_address[vc2])
             << "worker_connection_mode=" << worker_connection_mode;
         EXPECT_EQ(
-            rt_args.at(builder_config::num_max_sender_channels + vc2),
+            rt_args.at(builder_config::get_max_sender_channel_count(false) + vc2),
             config.sender_channels_buffer_index_semaphore_address[vc2])
             << "worker_connection_mode=" << worker_connection_mode;
     }

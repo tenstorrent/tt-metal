@@ -20,6 +20,12 @@ bool should_use_split_reader(
         return false;
     }
 
+    // Quasar: the bilinear split reader (two readers alternating points into two input / scalar DFB pairs) gives
+    // wrong results, so use a single reader, as the Quasar pool copy does.
+    if (input_tensor.device()->arch() == tt::ARCH::QUASAR) {
+        return false;
+    }
+
     // In the case when the grid is not precomputed, majority of processing time goes to computing the coordinates and
     // the weights Processing time is in most cases halved, as both NCRISC and BRISC calculate these weights and
     // coordinates

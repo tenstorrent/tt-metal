@@ -122,7 +122,19 @@ void run_kernel(RUNTIME_PARAMETERS params)
             {
                 for (std::uint32_t block = 0; block < num_blocks; block++)
                 {
-                    if constexpr (unpack_to_dest)
+                    if constexpr (
+                        unpack_to_dest && MATH_TRANSPOSE_FACES && (PERF_RUN_TYPE == PerfRunType::L1_TO_L1 || PERF_RUN_TYPE == PerfRunType::UNPACK_ISOLATE))
+                    {
+                        // transpose_tile: one DEST loan per tile, holding that tile's unpack and dummy SrcB valid.
+                        for (std::uint32_t i = 0; i < tiles_in_block; ++i)
+                        {
+                            _llk_tile_regs_borrow_<DstClient::MATH, DstClient::UNPACK>();
+                            _llk_unpack_unary_operand_to_dest_tile_(block * tiles_in_block + i /*l1_tile_idx*/, i /*dst_tile_idx*/);
+                            _llk_unpack_set_srcB_dummy_valid_();
+                            _llk_tile_regs_return_<DstClient::MATH, DstClient::UNPACK>();
+                        }
+                    }
+                    else if constexpr (unpack_to_dest)
                     {
                         _llk_tile_regs_borrow_<DstClient::MATH, DstClient::UNPACK>();
                         _llk_unpack_unary_operand_to_dest_block_(block * tiles_in_block /*l1_tile_idx*/, 0 /*dst_tile_idx*/, tiles_in_block);
@@ -133,11 +145,15 @@ void run_kernel(RUNTIME_PARAMETERS params)
                         _llk_unpack_unary_operand_<UNPACKER_ENGINE_SEL>(block * tiles_in_block /*l1_tile_idx*/, ckernel::DEFAULT_TENSOR_SHAPE);
                     }
 
-                    // After datacopy consumes SrcA and clears its dvalid, provide
-                    // dummy SrcA+SrcB dvalid so transpose dest can use srcA/B.
-                    for (std::uint32_t i = 0; i < tiles_in_block; ++i)
+                    if constexpr (!(unpack_to_dest && MATH_TRANSPOSE_FACES &&
+                                    (PERF_RUN_TYPE == PerfRunType::L1_TO_L1 || PERF_RUN_TYPE == PerfRunType::UNPACK_ISOLATE)))
                     {
-                        _llk_unpack_set_srcB_dummy_valid_();
+                        // After datacopy consumes SrcA and clears its dvalid, provide
+                        // dummy SrcA+SrcB dvalid so transpose dest can use srcA/B.
+                        for (std::uint32_t i = 0; i < tiles_in_block; ++i)
+                        {
+                            _llk_unpack_set_srcB_dummy_valid_();
+                        }
                     }
                 }
             }
@@ -188,7 +204,7 @@ inline void run_datacopy_transpose_loop(
                     _llk_math_eltwise_unary_datacopy_(dst_index + i);
                 }
             }
-            else if constexpr (sync_dest)
+            else if constexpr (sync_dest && !MATH_TRANSPOSE_FACES)
             {
                 _llk_tile_regs_borrow_<DstClient::MATH, DstClient::UNPACK>();
                 _llk_tile_regs_return_<DstClient::MATH, DstClient::UNPACK>();
@@ -199,12 +215,20 @@ inline void run_datacopy_transpose_loop(
             _llk_math_transpose_dest_init_<MATH_TRANSPOSE_FACES, is_fp32_dest_acc_en>();
             for (std::uint32_t i = 0; i < tiles_in_block; ++i)
             {
+                if constexpr (sync_dest && unpack_to_dest && MATH_TRANSPOSE_FACES)
+                {
+                    // transpose_tile lends DEST to unpack for each tile.
+                    _llk_tile_regs_borrow_<DstClient::MATH, DstClient::UNPACK>();
+                    _llk_tile_regs_return_<DstClient::MATH, DstClient::UNPACK>();
+                }
                 _llk_math_transpose_dest_(dst_index + i);
             }
 
-            if constexpr (sync_dest)
+            _llk_math_dest_section_done_<dest_sync, is_fp32_dest_acc_en>();
+            if constexpr (!sync_dest)
             {
-                _llk_math_dest_section_done_<dest_sync, is_fp32_dest_acc_en>();
+                // Stands in for the idle pack's release, so MATH_PACK never fills up.
+                ckernel::trisc::t6_semaphore_get(ckernel::trisc::semaphore::MATH_PACK);
             }
         }
     }
@@ -227,7 +251,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const std::uint32_t num_blocks     = static_cast<std::uint32_t>(INPUT_NUM_BLOCKS);
     const DataFormat math_format       = static_cast<DataFormat>(formats.math);
     // compute_kernel_hw_startup work: production runs it before the op's init, so it stays out of INIT.
-    if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1 || (PERF_RUN_TYPE == PerfRunType::UNPACK_ISOLATE && unpack_to_dest))
+    if constexpr (
+        PERF_RUN_TYPE == PerfRunType::L1_TO_L1 || PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE ||
+        (PERF_RUN_TYPE == PerfRunType::UNPACK_ISOLATE && unpack_to_dest))
     {
         _llk_math_pack_sync_init_<dest_sync>();
     }
@@ -257,24 +283,40 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 // cannot produce until the preceding SrcB block is consumed.
                 for (std::uint32_t block = 0; block < num_blocks; block++)
                 {
-                    if constexpr (!unpack_to_dest)
+                    if constexpr (unpack_to_dest && MATH_TRANSPOSE_FACES)
                     {
-                        // Match real 32-bit unpack: datacopy consumes and clears
-                        // paired SrcA/SrcB before transpose consumes dummy SrcB.
-                        _perf_math_loop_clear_valid<true /*clear_a*/, is_fp32_dest_acc_en /*clear_b*/>(tiles_in_block);
+                        // transpose_tile: math lends DEST for each tile's unpack, then consumes its dummy SrcB valid.
+                        for (std::uint32_t i = 0; i < tiles_in_block; ++i)
+                        {
+                            _llk_tile_regs_borrow_<DstClient::MATH, DstClient::UNPACK>();
+                            _llk_tile_regs_return_<DstClient::MATH, DstClient::UNPACK>();
+                            _perf_math_loop_clear_valid<false /*clear_a*/, true /*clear_b*/>(1);
+                        }
+                        // The lender moves to the other DEST bank per section; pack is idle, so math takes MATH_PACK back.
+                        _llk_math_dest_section_done_<dest_sync, is_fp32_dest_acc_en>();
+                        ckernel::trisc::t6_semaphore_get(ckernel::trisc::semaphore::MATH_PACK);
                     }
                     else
                     {
-                        // Stand-in lender: unpack takes each section's DEST bank through the loan, as in production.
-                        _llk_tile_regs_borrow_<DstClient::MATH, DstClient::UNPACK>();
-                        _llk_tile_regs_return_<DstClient::MATH, DstClient::UNPACK>();
-                    }
-                    _perf_math_loop_clear_valid<false /*clear_a*/, true /*clear_b*/>(tiles_in_block);
-                    if constexpr (unpack_to_dest)
-                    {
-                        // Pack is idle, so math takes MATH_PACK back.
-                        _llk_math_dest_section_done_<dest_sync, is_fp32_dest_acc_en>();
-                        ckernel::trisc::t6_semaphore_get(ckernel::trisc::semaphore::MATH_PACK);
+                        if constexpr (!unpack_to_dest)
+                        {
+                            // Match real 32-bit unpack: datacopy consumes and clears
+                            // paired SrcA/SrcB before transpose consumes dummy SrcB.
+                            _perf_math_loop_clear_valid<true /*clear_a*/, is_fp32_dest_acc_en /*clear_b*/>(tiles_in_block);
+                        }
+                        else
+                        {
+                            // Stand-in lender: unpack takes each section's DEST bank through the loan, as in production.
+                            _llk_tile_regs_borrow_<DstClient::MATH, DstClient::UNPACK>();
+                            _llk_tile_regs_return_<DstClient::MATH, DstClient::UNPACK>();
+                        }
+                        _perf_math_loop_clear_valid<false /*clear_a*/, true /*clear_b*/>(tiles_in_block);
+                        if constexpr (unpack_to_dest)
+                        {
+                            // Pack is idle, so math takes MATH_PACK back.
+                            _llk_math_dest_section_done_<dest_sync, is_fp32_dest_acc_en>();
+                            ckernel::trisc::t6_semaphore_get(ckernel::trisc::semaphore::MATH_PACK);
+                        }
                     }
                 }
             }
@@ -316,7 +358,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const std::uint32_t output_tiles_in_block = static_cast<std::uint32_t>(OUTPUT_NUM_TILES_IN_BLOCK);
 
     // compute_kernel_hw_startup work: production runs it before the op's init, so it stays out of INIT.
-    if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
+    if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1 || PERF_RUN_TYPE == PerfRunType::PACK_ISOLATE)
     {
         _llk_pack_dest_init_<p_pacr::PACK0, dest_sync>();
     }
@@ -342,12 +384,14 @@ void run_kernel(RUNTIME_PARAMETERS params)
         }
         else if constexpr (PERF_RUN_TYPE == PerfRunType::PACK_ISOLATE)
         {
-            // No dest-dvalid section_done: WH/BH isolate packs without math handshake.
             for (std::uint32_t loop = 0; loop < LOOP_FACTOR; loop++)
             {
                 for (std::uint32_t block = 0; block < output_num_blocks; block++)
                 {
                     _llk_pack_(DST_INDEX, block * output_tiles_in_block /*start_l1_tile_idx*/, ckernel::DEFAULT_TENSOR_SHAPE);
+                    // Stands in for the idle math's post, so the section done's SEMGET never underflows.
+                    ckernel::trisc::t6_semaphore_post(ckernel::trisc::semaphore::MATH_PACK);
+                    _llk_pack_dest_semaphore_section_done_<p_pacr::PACK0, dest_sync, is_fp32_dest_acc_en>();
                 }
             }
         }
