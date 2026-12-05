@@ -109,8 +109,8 @@ jobs:
               for tu in $(cat /tmp/tus.txt); do o=$(grep -F "$(basename $tu).o:" /tmp/objs.txt | head -1 | cut -d: -f1);
               echo "TU $tu -> $o"; CTCACHE_DUMP=1 CTCACHE_DUMP_DIR=/tmp/dump CTCACHE_LOG_LEVEL=DEBUG CTCACHE_DEBUG=1 ninja -C .build/clang-tidy "$o" 2>&1 | tail -5; done
             - ls -la /tmp/dump || true
-            - echo "probe occurrences in dump:"; grep -c ctidy_ab_probe /tmp/dump/ctcache.dump || true
-            - echo "comment-marker occurrences:"; grep -c '^// ' /tmp/dump/ctcache.dump || true
+            - echo "probe occurrences in dump"; grep -c ctidy_ab_probe /tmp/dump/ctcache.dump || true
+            - echo "comment-marker occurrences"; grep -c '^// ' /tmp/dump/ctcache.dump || true
             - grep -n -B2 -A8 ctidy_ab_probe /tmp/dump/ctcache.dump | head -40 || true
             - ninja -C .build/clang-tidy -t commands "$(grep -F 'program.cpp.o:' /tmp/objs.txt | head -1 | cut -d: -f1)" | tail -1 | cut -c1-1500
       - id: cpm-cache-save
