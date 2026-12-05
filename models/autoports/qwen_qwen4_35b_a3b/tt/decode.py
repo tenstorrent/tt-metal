@@ -107,9 +107,9 @@ class DecodeStack:
             for pool in self.pools.values():  # large scratch shared by every program kind (use_l1_pool)
                 pool["__shared__"] = self.shared_pool
         # QMK_ARENA=1: that scratch as byte slices of one L1 arena (layer.L1Arena: max over programs, not the sum over
-        # distinct shapes)
+        # distinct shapes); default on from B 16 (B 16 / 32 fit only with it; B 1 / 16 tie gates PASS, t70)
         self.arena = None
-        if not isinstance(self.pools, _NoPool) and os.environ.get("QMK_ARENA", "0") == "1":
+        if not isinstance(self.pools, _NoPool) and os.environ.get("QMK_ARENA", "1" if B >= 16 else "0") == "1":
             self.arena = L1Arena(mesh)
             for pool in self.pools.values():
                 pool["__arena__"] = self.arena
