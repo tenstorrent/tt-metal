@@ -77,6 +77,7 @@ the first until ARC takes it.
 | The listener falls 256 events behind on a chip | KMD drops the oldest and reports the count. The listener logs it. |
 | A chip without its own PCIe link | It gets no events. Every Blackhole chip tt-metal opens has one. |
 | Coordinate translation off on the core's NoC | ARC forwards no tile records, and the core skips its message. |
+| A BRISC halt while NCRISC writes on the same command buffer (both kernels on one NoC with `SHARED_DISJOINT_TRAFFIC`, NCRISC writing) | The message can be lost, and NCRISC's write misdirected. |
 | KMD older than 2.14.0 | No listener starts. |
 | ARC firmware without device events | The listener runs but receives nothing. |
 
