@@ -908,8 +908,6 @@ jobs:
           digest-mismatch: error
 
       - name: 📂 Extract build files and fetch TTSim
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           tar --zstd -xf work/ttm_any.tar.zst -C work
@@ -917,8 +915,9 @@ jobs:
           mkdir -p work/sim
           TTSIM_TAG=$(tr -d '[:space:]' < work/tt_metal/ttsim-version)
           echo "Downloading libttsim_wh.so (${TTSIM_TAG})"
-          gh release download "$TTSIM_TAG" --repo tenstorrent/ttsim \
-            --pattern libttsim_wh.so --output work/sim/libttsim.so
+          curl -fsSL \
+            "https://github.com/tenstorrent/ttsim/releases/download/${TTSIM_TAG}/libttsim_wh.so" \
+            -o work/sim/libttsim.so
 
       - name: Login to GitHub Container Registry
         uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
