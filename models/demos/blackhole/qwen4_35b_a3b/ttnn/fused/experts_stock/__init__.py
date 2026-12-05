@@ -1,0 +1,451 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
+# SPDX-License-Identifier: Apache-2.0
+
+"""B2-EXPERTS: Qwen4-35B-A3B routed experts on ONE chip with stock ``ttnn.experimental.moe_compute`` (local-output path).
+
+One chip of the EP4 layout: ``geo.local_experts`` of ``geo.global_experts`` experts resident (BFP4 by default), the 32
+decode tokens replicated, ``cluster_axis=0`` on a 1x1 mesh (extent 1: no combine kernels, no fabric), output = the
+weighted full-hidden partial [1,1,32,H] (the sub-block all-reduce is NOT part of this package).  Pattern copied from
+main ``qwen38_flash_next/ttnn/moe.py`` (``_moe_compute``, local combine + ``deepseek_moe_fast_reduce_nc_fused``) and
+the 1x1 explicit-axis case of ``tests/ttnn/nightly/unit_tests/operations/experimental/test_moe_compute_single_card.py``.
+
+Literals below come from qwen4_research/qwen4_model_spec.md (PKG-SKELETON ``config.py`` has not landed): this is the one
+local constants place of this task.
+"""
+
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass
+
+import torch
+
+import ttnn
+from ttnn.experimental.moe_compute_utils import (
+    auto_output_width_shard_dim,
+    get_weight_core_shard_maps,
+    get_weight_mem_configs,
+    prepare_w0_w1_tensor_for_moe_compute,
+    prepare_w2_tensor_for_moe_compute,
+)
+from ttnn.operations.ccl import MoEActivationFunction
+
+HIDDEN = 2048
+TOKENS = 32  # decode batch B
+TOP_K = 8
+GLOBAL_EXPERTS = 256
+TILE = 32
+
+
+@dataclass(frozen=True)
+class Geo:
+    """One chip's expert block: ``local_experts`` experts [local_lo, local_lo + local_experts) of ``global_experts``,
+    each holding ``inter`` intermediate columns."""
+
+    inter: int = 512
+    local_experts: int = 64
+    local_lo: int = 64  # chip 1 of EP4 owns experts 64..127
+    global_experts: int = GLOBAL_EXPERTS
+    hidden: int = HIDDEN
+    tokens: int = TOKENS
+    top_k: int = TOP_K
+
+    @property
+    def expert_bytes_bfp4(self) -> int:
+        return 3 * self.hidden * self.inter // 1024 * 576  # w0, w1, w2 tiles x 576 B
+
+    @property
+    def expected_rows(self) -> int:  # routed (token, local expert) pairs per call under uniform routing
+        return self.tokens * self.top_k * self.local_experts // self.global_experts
+
+    @property
+    def expected_active(self) -> float:  # E[#local experts with >= 1 token] = E (1 - (1 - K/G)^T)
+        return self.local_experts * (1 - (1 - self.top_k / self.global_experts) ** self.tokens)
+
+
+EP4 = Geo()  # whole experts, inter 512, 64 per chip
+EP2TP2 = Geo(inter=256, local_experts=128, local_lo=0)  # a TP2 half of each of 128 experts (EP2 group)
+
+
+# ------------------------------------------------------------------ routing (host)
+
+
+def _scores_from_logits(logits: torch.Tensor, k: int):
+    """softmax over all experts, top-k, renormalise (norm_topk_prob=True)."""
+    probs = torch.softmax(logits.float(), dim=-1)
+    vals, idx = torch.topk(probs, k, dim=-1)
+    return idx.to(torch.int32), (vals / vals.sum(-1, keepdim=True)).to(torch.bfloat16)
+
+
+def route_random(gen: torch.Generator, geo: Geo, hot_bias: dict[int, float] | None = None, spread: float = 0.0):
+    """Router-like draw: random logits (+ optional per-expert bias; ``spread`` adds a persistent popularity skew)."""
+    logits = torch.randn(geo.tokens, geo.global_experts, generator=gen)
+    if spread:
+        logits = logits + spread * torch.randn(1, geo.global_experts, generator=gen)
+    for e, b in (hot_bias or {}).items():
+        logits[:, e] += b
+    return _scores_from_logits(logits, geo.top_k)
+
+
+def route_all_on(geo: Geo, gen: torch.Generator, experts_used: int | None = None):
+    """Edge case: every token selects the same top_k local experts."""
+    n = experts_used or geo.top_k
+    idx = (geo.local_lo + torch.arange(n, dtype=torch.int32)).repeat(geo.tokens, 1)
+    return idx, _scores_from_logits(torch.randn(geo.tokens, n, generator=gen), n)[1]
+
+
+def route_active(gen: torch.Generator, geo: Geo, active: int):
+    """Exactly ``active`` distinct local experts are routed, ``geo.expected_rows`` local (token, expert) pairs in total
+    (each active expert >= 1 row), the remaining slots of each token on distinct non-local experts."""
+    rows = max(geo.expected_rows, active)
+    assert 1 <= active <= geo.local_experts and active <= rows <= geo.tokens * geo.top_k
+    locals_ = geo.local_lo + torch.randperm(geo.local_experts, generator=gen)[:active]
+    counts = torch.ones(active, dtype=torch.long)
+    for _ in range(rows - active):  # spread the extra rows at random, an expert holds at most `tokens` rows
+        while True:
+            j = int(torch.randint(active, (1,), generator=gen))
+            if counts[j] < geo.tokens:
+                counts[j] += 1
+                break
+    per_token = [[] for _ in range(geo.tokens)]
+    for e, c in zip(locals_.tolist(), counts.tolist()):  # place on the tokens with the fewest local picks (random ties)
+        order = sorted(range(geo.tokens), key=lambda t: (len(per_token[t]), float(torch.rand(1, generator=gen))))
+        for t in [t for t in order if len(per_token[t]) < geo.top_k][:c]:
+            per_token[t].append(e)
+    nonlocal_ = torch.tensor(
+        [e for e in range(geo.global_experts) if not geo.local_lo <= e < geo.local_lo + geo.local_experts]
+    )
+    idx = torch.empty(geo.tokens, geo.top_k, dtype=torch.int32)
+    for t in range(geo.tokens):
+        fill = nonlocal_[torch.randperm(len(nonlocal_), generator=gen)[: geo.top_k - len(per_token[t])]].tolist()
+        row = per_token[t] + fill
+        idx[t] = torch.tensor(row)[torch.randperm(geo.top_k, generator=gen)]
+    return idx, _scores_from_logits(torch.randn(geo.tokens, geo.top_k, generator=gen), geo.top_k)[1]
+
+
+def active_local(idx: torch.Tensor, geo: Geo) -> int:
+    local = idx[(idx >= geo.local_lo) & (idx < geo.local_lo + geo.local_experts)]
+    return int(torch.unique(local).numel())
+
+
+def routed_rows(idx: torch.Tensor, geo: Geo) -> int:
+    return int(((idx >= geo.local_lo) & (idx < geo.local_lo + geo.local_experts)).sum())
+
+
+# ------------------------------------------------------------------ reference (host)
+
+
+def make_weights(geo: Geo, seed: int = 0):
+    """Random expert weights of std 1/sqrt(fan_in); torch layout [1, E, K, N] as the moe_compute packers take them."""
+    g = torch.Generator().manual_seed(seed)
+    e, h, n = geo.local_experts, geo.hidden, geo.inter
+    w0 = (torch.randn(1, e, h, n, generator=g) * h**-0.5).to(torch.bfloat16)
+    w1 = (torch.randn(1, e, h, n, generator=g) * h**-0.5).to(torch.bfloat16)
+    w2 = (torch.randn(1, e, n, h, generator=g) * n**-0.5).to(torch.bfloat16)
+    return w0, w1, w2
+
+
+def quantize_like_device(w: torch.Tensor, dtype) -> torch.Tensor:
+    """What the device holds: the host round trip through the tile format (isolates kernel error from format error)."""
+    if dtype == ttnn.bfloat16:
+        return w
+    return ttnn.to_torch(ttnn.from_torch(w, dtype=dtype, layout=ttnn.TILE_LAYOUT)).to(torch.bfloat16)
+
+
+def reference_partial(x, idx, scores, w0, w1, w2, geo: Geo, tp_half: bool = False) -> torch.Tensor:
+    """sum_k score[t,k] * Expert_e(x[t]) over the experts this chip holds, fp32, plain torch. [tokens, hidden]."""
+    out = torch.zeros(geo.tokens, geo.hidden, dtype=torch.float32)
+    local = idx.long() - geo.local_lo
+    xf = x.float()
+    for e in torch.unique(local[(local >= 0) & (local < geo.local_experts)]).tolist():
+        t, k = (local == e).nonzero(as_tuple=True)
+        h = torch.nn.functional.silu(xf[t] @ w0[0, e].float()) * (xf[t] @ w1[0, e].float())
+        out.index_add_(0, t, scores[t, k].float()[:, None] * (h @ w2[0, e].float()))
+    return out
+
+
+def pcc(a: torch.Tensor, b: torch.Tensor) -> float:
+    a, b = a.double().flatten(), b.double().flatten()
+    a, b = a - a.mean(), b - b.mean()
+    return float((a @ b) / (a.norm() * b.norm()).clamp_min(1e-30))
+
+
+# ------------------------------------------------------------------ device block
+
+
+class StockExperts:
+    """Weights + persistent buffers + the traced block of one chip (1x1 mesh)."""
+
+    def __init__(
+        self,
+        mesh,
+        geo: Geo = EP4,
+        wdtype=ttnn.bfloat4_b,
+        seed: int = 0,
+        weights=None,
+        math_fidelity=ttnn.MathFidelity.LoFi,
+        fp32_dest_acc_en: bool = False,
+    ):
+        self.mesh, self.geo, self.wdtype = mesh, geo, wdtype
+        self.math_fidelity, self.fp32_dest_acc_en = math_fidelity, fp32_dest_acc_en
+        rep = ttnn.ReplicateTensorToMesh(mesh)
+        self._rep = rep
+        h, n, e = geo.hidden, geo.inter, geo.local_experts
+        self.w0, self.w1, self.w2 = weights if weights is not None else make_weights(geo, seed)
+        w01_map, w2_map, dram_crs = get_weight_core_shard_maps(mesh, h, n)
+        self.ring = len(w01_map)
+        w01_cfg, w2_cfg, _, _ = get_weight_mem_configs(1, e, h, n, w01_map, w2_map, dram_crs, has_bias=False)
+        p01 = prepare_w0_w1_tensor_for_moe_compute(self.w0, self.w1, 1, e, h, n, w01_map)
+        self.tt_w01 = ttnn.from_torch(
+            p01, dtype=wdtype, device=mesh, layout=ttnn.TILE_LAYOUT, memory_config=w01_cfg, mesh_mapper=rep
+        )
+        del p01
+        p2 = prepare_w2_tensor_for_moe_compute(self.w2, 1, e, n, h, w2_map, w01_map)
+        self.tt_w2 = ttnn.from_torch(
+            p2, dtype=wdtype, device=mesh, layout=ttnn.TILE_LAYOUT, memory_config=w2_cfg, mesh_mapper=rep
+        )
+        del p2
+        # global expert -> owning device (linearised mesh coord 0 = this chip); anything else = "another chip"
+        mapping = torch.ones(1, geo.global_experts, dtype=torch.int32)
+        mapping[0, geo.local_lo : geo.local_lo + e] = 0
+        self.mapping = ttnn.from_torch(
+            mapping,
+            dtype=ttnn.uint16,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=mesh,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mesh_mapper=rep,
+        )
+        drain = ttnn.experimental.get_moe_tilize_drain_core(mesh, 1, auto_output_width_shard_dim(h), h)
+        self.routing_l1 = ttnn.MemoryConfig(
+            ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+            ttnn.BufferType.L1,
+            ttnn.ShardSpec(
+                ttnn.CoreRangeSet({ttnn.CoreRange(drain, drain)}),
+                [geo.tokens, geo.top_k],
+                ttnn.ShardOrientation.ROW_MAJOR,
+            ),
+        )
+        # persistent inputs (DRAM) and the local-combine output
+        t, k = geo.tokens, geo.top_k
+        self.x = self._up(torch.zeros(1, t, h), ttnn.bfloat16)
+        self.idx = self._up(torch.zeros(1, 1, t, k, dtype=torch.int32), ttnn.uint16)
+        self.scores = self._up(
+            torch.zeros(t, 1, 1, k), ttnn.bfloat16
+        )  # [t,1,1,k]: the fast reduce reads dim 0 as tokens
+        self.out = self._up(torch.zeros(k, t, h), ttnn.bfloat16)
+        self.last = None
+
+    def _up(self, torch_tensor, dtype, device=True):
+        return ttnn.from_torch(
+            torch_tensor,
+            dtype=dtype,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=self.mesh if device else None,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG if device else None,
+            mesh_mapper=self._rep,
+        )
+
+    def set_inputs(self, x, idx, scores):
+        """Refresh the persistent input tensors in place (trace-safe: same buffers, new bytes)."""
+        g = self.geo
+        for dst, src, dt in (
+            (self.x, x.reshape(1, g.tokens, g.hidden), ttnn.bfloat16),
+            (self.idx, idx.reshape(1, 1, g.tokens, g.top_k), ttnn.uint16),
+            (self.scores, scores.reshape(g.tokens, 1, 1, g.top_k), ttnn.bfloat16),
+        ):
+            ttnn.copy_host_to_device_tensor(
+                ttnn.from_torch(src, dtype=dt, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=self._rep), dst
+            )
+        self.last = (x, idx, scores)
+
+    # one routed call on the persistent L1 routing shards
+    def _moe_compute(self, idx_l1, scores_l1):
+        g = self.geo
+        outs = ttnn.experimental.moe_compute(
+            self.x,
+            idx_l1,
+            scores_l1,
+            self.mapping,
+            self.tt_w01,
+            self.tt_w2,
+            layer_id=0,
+            output_height_shard_dim=1,
+            intermediate_size=g.inter,
+            has_bias=False,
+            cluster_axis=0,
+            topology=None,
+            num_links=None,
+            mux_core_range_set=None,
+            output_memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            optional_output_tensor=self.out,
+            optional_cross_device_semaphore=None,
+            activation_type=MoEActivationFunction.SILU,
+            compute_only=False,
+            num_shared_experts_per_device=0,
+            math_fidelity=self.math_fidelity,
+            fp32_dest_acc_en=self.fp32_dest_acc_en,
+        )
+        for o in (outs[0], outs[1], outs[2], outs[4]):  # slots 3/4 alias one L1 buffer
+            ttnn.deallocate(o)
+        return outs[5]
+
+    def block(self, with_reduce: bool = True):
+        """fill + routing to L1 + moe_compute (+ weighted reduce): the unit the layer would run.  Returns [1,1,T,H] (or
+        the [k,T,H] combine buffer when ``with_reduce`` is False)."""
+        g = self.geo
+        ttnn.fill(
+            self.out, 0.0, output_tensor=self.out
+        )  # unowned k slots must be finite 0 (0 * NaN poisons the reduce)
+        idx_l1 = ttnn.to_memory_config(ttnn.reshape(self.idx, (1, g.tokens, g.top_k)), self.routing_l1)
+        scores_l1 = ttnn.to_memory_config(ttnn.reshape(self.scores, (1, g.tokens, g.top_k)), self.routing_l1)
+        combine = self._moe_compute(idx_l1, scores_l1)
+        ttnn.deallocate(idx_l1)
+        ttnn.deallocate(scores_l1)
+        if not with_reduce:
+            return combine
+        stack = ttnn.to_layout(
+            ttnn.unsqueeze(combine, dim=1), ttnn.TILE_LAYOUT, memory_config=ttnn.L1_MEMORY_CONFIG, pad_value=0.0
+        )
+        red = ttnn.experimental.deepseek_moe_fast_reduce_nc_fused(
+            stack,
+            self.idx,
+            self.mapping,
+            reduce_dim=0,
+            split_size=g.hidden,
+            cluster_axis=0,
+            output_memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            scores_tensor=self.scores,
+            num_shared_experts=0,
+            shared_expert_scale=1.0,
+            compute_kernel_config=ttnn.init_device_compute_kernel_config(
+                self.mesh.arch(),
+                math_fidelity=ttnn.MathFidelity.HiFi4,
+                math_approx_mode=False,
+                fp32_dest_acc_en=True,
+                packer_l1_acc=False,
+            ),
+        )
+        ttnn.deallocate(stack)
+        return red[0]
+
+    def op_only(self):
+        """moe_compute alone on pre-placed L1 routing (the raw op cost)."""
+        return self._moe_compute(self._idx_l1, self._scores_l1)
+
+    def pin_l1_routing(self):
+        g = self.geo
+        self._idx_l1 = ttnn.to_memory_config(ttnn.reshape(self.idx, (1, g.tokens, g.top_k)), self.routing_l1)
+        self._scores_l1 = ttnn.to_memory_config(ttnn.reshape(self.scores, (1, g.tokens, g.top_k)), self.routing_l1)
+
+    def read(self, t) -> torch.Tensor:
+        return ttnn.to_torch(ttnn.get_device_tensors(t)[0]).float().reshape(-1, self.geo.hidden)[: self.geo.tokens]
+
+
+# ------------------------------------------------------------------ measurement
+
+
+def time_trace(mesh, fn, reps: int = 10, windows: int = 12, inner: int = 5, keep_trace: bool = False):
+    """First (compile) call separate; then one trace of ``reps`` back-to-back calls, ``windows`` windows of ``inner``
+    replays; returns (first_ms, median_us, min_us, max_us) per call.  ``keep_trace`` also returns (trace id, the
+    traced calls' outputs) for a replay-correctness check; the caller releases the trace."""
+    t0 = time.perf_counter()
+    first = fn()
+    ttnn.synchronize_device(mesh)
+    first_ms = (time.perf_counter() - t0) * 1e3
+    ttnn.deallocate(first)
+    tid = ttnn.begin_trace_capture(mesh, cq_id=0)
+    outs = [fn() for _ in range(reps)]
+    ttnn.end_trace_capture(mesh, tid, cq_id=0)
+    ttnn.synchronize_device(mesh)
+    ttnn.execute_trace(mesh, tid, cq_id=0, blocking=True)
+    wins = []
+    for _ in range(windows):
+        t0 = time.perf_counter()
+        for _ in range(inner):
+            ttnn.execute_trace(mesh, tid, cq_id=0, blocking=False)
+        ttnn.synchronize_device(mesh)
+        wins.append((time.perf_counter() - t0) / (inner * reps) * 1e6)
+    wins.sort()
+    stats = (first_ms, wins[len(wins) // 2], wins[0], wins[-1])
+    if keep_trace:
+        return stats, tid, outs
+    ttnn.release_trace(mesh, tid)
+    return stats
+
+
+def routing_cases(geo: Geo, seed: int = 1):
+    """The PCC routings: 4 router-like draws, skewed (3 hot experts; persistent popularity skew), edge (all 32 tokens on
+    8 experts), and the realistic ~41-active draw.  [(name, idx, scores)]"""
+    g = torch.Generator().manual_seed(seed)
+    hot = [geo.local_lo + 3, geo.local_lo + 17, geo.local_lo + 40]
+    cases = [(f"random{i}",) + route_random(g, geo) for i in range(4)]
+    cases.append(("hot3",) + route_random(g, geo, hot_bias={e: 6.0 for e in hot}))
+    cases.append(("skew",) + route_random(g, geo, spread=1.5))
+    cases.append(("all32_on_8",) + route_all_on(geo, g))
+    cases.append(("active_exp",) + route_active(g, geo, round(geo.expected_active)))
+    return cases
+
+
+def run_pcc(se: StockExperts, cases, repeats: int = 2, with_reduce: bool = True):
+    """Eager calls: for every routing, fresh x, ``repeats`` consecutive calls, PCC vs (a) the plain-torch expert MLP on
+    the original bf16 weights and (b) the same MLP on the weights as the device holds them.  Returns rows."""
+    geo = se.geo
+    q = [quantize_like_device(w, se.wdtype) for w in (se.w0, se.w1, se.w2)]
+    g = torch.Generator().manual_seed(7)
+    rows = []
+    for name, idx, scores in cases:
+        x = torch.randn(geo.tokens, geo.hidden, generator=g).to(torch.bfloat16)
+        se.set_inputs(x, idx, scores)
+        ref_full = reference_partial(x, idx, scores, se.w0, se.w1, se.w2, geo)
+        ref_q = reference_partial(x, idx, scores, *q, geo)
+        for r in range(repeats):
+            out = se.block(with_reduce)
+            ttnn.synchronize_device(se.mesh)
+            got = se.read(out)
+            ttnn.deallocate(out)
+            rows.append(
+                dict(
+                    case=name,
+                    call=r,
+                    active=active_local(idx, geo),
+                    rows=routed_rows(idx, geo),
+                    pcc_orig=pcc(got, ref_full),
+                    pcc_dev_weights=pcc(got, ref_q),
+                    finite=bool(torch.isfinite(got).all()),
+                    rel_l2_dev_weights=float((got - ref_q).norm() / ref_q.norm().clamp_min(1e-30)),
+                )
+            )
+    return rows
+
+
+def run_trace_pcc(se: StockExperts, cases):
+    """One captured block, replayed after in-place input updates with DIFFERENT routings: the trace must follow the data."""
+    geo = se.geo
+    q = [quantize_like_device(w, se.wdtype) for w in (se.w0, se.w1, se.w2)]
+    g = torch.Generator().manual_seed(11)
+    first = cases[0]
+    se.set_inputs(torch.randn(geo.tokens, geo.hidden, generator=g).to(torch.bfloat16), first[1], first[2])
+    ttnn.deallocate(se.block())  # compile
+    ttnn.synchronize_device(se.mesh)
+    tid = ttnn.begin_trace_capture(se.mesh, cq_id=0)
+    out = se.block()
+    ttnn.end_trace_capture(se.mesh, tid, cq_id=0)
+    ttnn.synchronize_device(se.mesh)
+    rows = []
+    for name, idx, scores in cases:
+        x = torch.randn(geo.tokens, geo.hidden, generator=g).to(torch.bfloat16)
+        se.set_inputs(x, idx, scores)
+        for r in range(2):
+            ttnn.execute_trace(se.mesh, tid, cq_id=0, blocking=True)
+            got = se.read(out)
+            rows.append(
+                dict(
+                    case=name,
+                    replay=r,
+                    pcc_dev_weights=pcc(got, reference_partial(x, idx, scores, *q, geo)),
+                    finite=bool(torch.isfinite(got).all()),
+                )
+            )
+    ttnn.release_trace(se.mesh, tid)
+    return rows
