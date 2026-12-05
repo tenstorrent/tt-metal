@@ -24,6 +24,13 @@ fork: a new native C++ op). Two programs, one plan each (`ttnn.bringup.ds41.gath
   increment of d's slot counter, so receivers count pages and senders may stop between any two quanta.
 - **signal** (kind 1): one core writes the control word (`gen << 2 | state`, state 0 run / 1 back-off / 2 stop) into
   every engine core of its chip, in queue order on its sub-device (after the compute step before it).
+- **derive** (kind 2, DT.1): one core a chip (one program for the mesh) writes the piece table from a template (the
+  table's static rows, then one descriptor page a piece) and the chunk header (`[n, (slot, actual_start, actual_end,
+  gws) x segments]` at a byte offset of a DRAM page: the engine input's tail) or, without a header, a start value:
+  each derived entry's `[lo, hi)` from its segment's start (`c = start / C`; kind 1 `[0, ((c M) >> sh) mul)`, kind 2
+  `[c M, (c + 1 + (start % C > 0)) M)`), an entry with `hi <= lo` cleared, the piece's `[a, b)` recomputed, the rest
+  of the table (unused pieces, progress pages) copied from the template (zeros). io `[table, template, (header)]`,
+  values `[header byte offset, start]`: runtime args only (one program a header page size).
 
 Every per-call value (mode, generation, ready mask, upto, drained slots, tag, piece count, out-of-band piece; the
 signal's word) is a runtime-arg slot: one program a plan, none a layout.
@@ -52,6 +59,9 @@ launched by the host.
   semaphore (`Engine.ready_bits(bits)`, the model's `rplan`), so a piece becomes ready inside the region it is
   produced in (the model: a source's index keys after that source's decodes). When nothing is selectable the walk
   ends (it does not wait for the word).
+- Table source (DT.1): written by the host (`copy_host_to_device_tensor`) or derived on the device by kind 2 from a
+  template written once a plan shape (the model's GATHER_TABLE_SOURCE; `Engine.template` / `write_table_derived`).
+  The same bytes (tests below).
 - `mesh_program` (call keyword, OP.1; default False = a program a chip, as before; in the program key): True merges the per-chip programs (ENGINE; SIGNAL is one program either way) into as few mesh rectangles as merge (`../common/mesh_program.hpp`, main's `merge_per_device_program_descriptors`): the words that differ by chip (chip index, peers, fabric connection) become per-device runtime args; the same kernels and per-core args. On the 8x4 torus: one program a call. Builds: `ttnn.bringup.ds41.mesh_program_stats()`.
 
 ## Measured
@@ -62,6 +72,7 @@ launched by the host.
 - 8x4 Galaxy, a 1M single request's records (16000 rows of 320 B an owner, the whole mesh, 155 MB a chip received),
   drain alone: unicast 5.05 ms (31 MB/ms a chip), F_MCAST 2.62 ms (60 MB/ms), the serial high_bw_all_gather it
   replaces 1.13 ms (140 MB/ms); outputs bit-identical on every chip (tests/test_single_gather_op.py).
+- DT.1 derive: see results/DT.1_report.md (host ms a chunk, the table's bytes vs the host's on every chip).
 - In the model: results/GE.1_report.md and results/GS.1_report.md of deepseek_v41_flash_d_p (galaxy_8x4-full ledger).
 - GZ.1 (packed, lookahead + ready word + per-consumer deadlines): every deadline drain 0.014 ms at 524k-1M, exposure
   a chunk 2.6 -> 0.7 ms at 1M, walls -1.9 to -2.7 ms at 786k-1M (results/GZ.1_report.md).
@@ -98,8 +109,15 @@ ttnn.bringup.ds41.gather_engine([table], rplan, [((gen & 0xFFFFFF) << 8) | bits]
 ttnn.bringup.ds41.gather_engine([table], splan, [(gen << 2) | 2])  # signal: ST_STOP (0 run, 1 back-off)
 # a deadline: every piece before upto sent, then the slots' arrivals (bit mask) awaited
 ttnn.bringup.ds41.gather_engine([table], plan, [1, gen, 0, upto, slot_mask, tag, n_pieces, 0xFFFFFFFF, 0, P])  # DRAIN
+# DT.1: the table derived on the device (template: [1, 1, P + cores + P, 64] uint32 DRAM, the rows then a
+# descriptor page a piece: [1, (kind | seg << 8 | sh << 16, C, M, mul) x NS]; seg 0xFF: the start value)
+dplan = ttnn.bringup.ds41.gather_engine_plan(2, mesh_rows, mesh_cols, [x, y, 64, P + cores, P, NS, W_SRC, W_A, W_B, hdr_bytes], [], [])
+ttnn.bringup.ds41.gather_engine([table, template, header], dplan, [header_byte_offset, 0])  # packed: the header's starts
+ttnn.bringup.ds41.gather_engine([table, template], dplan, [0, start])  # single: the start value
 ```
-Tests: `tests/unit/test_gather_engine.py`; the model's op tests
+Tests: `tests/unit/test_gather_engine.py`; DT.1's derive: `tests/unit/test_gather_table_derive.py` (the model's
+`tests/test_gather_table_derive.py`: random shapes and headers vs the host table on every chip, 0 builds after warm-up);
+the model's op tests
 `models/demos/deepseek_v41_flash_d_p/tests/packed/test_gather_engine_op.py` (batching branch: bit-identity with the
 owned send) and `models/demos/deepseek_v41_flash_d_p/tests/test_single_gather_op.py` (single-request pieces, unicast
 and F_MCAST; model_bringup's unit test runs this one).

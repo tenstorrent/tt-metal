@@ -22,6 +22,11 @@ void check_counts(const EnginePlan& p, size_t n_io, size_t n_values) {
         case EngineKind::SIGNAL:
             TT_FATAL(n_io == 1 && n_values == 1, "gather_engine signal: io [any tensor on the mesh], values [value]");
             break;
+        case EngineKind::DERIVE:
+            TT_FATAL(
+                (n_io == 2 || n_io == 3) && n_values == 2,
+                "gather_engine derive: io [table, template, (chunk header)], values [header byte offset, start]");
+            break;
     }
 }
 
@@ -58,6 +63,33 @@ void GatherEngineDeviceOperation::validate_on_program_cache_miss(
         TT_FATAL(
             p.consts.at(8) % 64 == 0 && p.consts.at(8) <= 6208, "gather_engine: PAYLOAD a multiple of 64, <= 6208");
         TT_FATAL(p.consts.at(0) <= 64, "gather_engine: at most 64 chips");
+    }
+    if (p.kind == EngineKind::DERIVE) {
+        const uint32_t tw = p.consts.at(2), nrows = p.consts.at(3), maxp = p.consts.at(4);
+        for (size_t i = 0; i < io.size(); ++i) {
+            const auto& mc = io.at(i).memory_config();
+            TT_FATAL(
+                io.at(i).buffer() != nullptr && mc.buffer_type() == BufferType::DRAM &&
+                    mc.memory_layout() == TensorMemoryLayout::INTERLEAVED,
+                "gather_engine derive: io {} allocated, DRAM interleaved",
+                i);
+        }
+        TT_FATAL(
+            io.at(0).buffer()->page_size() == tw * 4 && io.at(1).buffer()->page_size() == tw * 4,
+            "gather_engine derive: table and template pages of {} words",
+            tw);
+        TT_FATAL(
+            io.at(0).buffer()->num_pages() >= nrows && io.at(1).buffer()->num_pages() >= nrows + maxp,
+            "gather_engine derive: table >= {} pages, template >= {} (the rows, then a descriptor page a piece)",
+            nrows,
+            nrows + maxp);
+        if (io.size() == 3) {
+            TT_FATAL(
+                p.consts.at(9) <= io.at(2).buffer()->page_size() && p.consts.at(9) % 4 == 0,
+                "gather_engine derive: {} header bytes in a page of {}",
+                p.consts.at(9),
+                io.at(2).buffer()->page_size());
+        }
     }
 }
 

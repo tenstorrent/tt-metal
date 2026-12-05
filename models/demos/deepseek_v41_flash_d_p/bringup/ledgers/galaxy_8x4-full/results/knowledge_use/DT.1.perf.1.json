@@ -1,0 +1,91 @@
+{
+ "used": [
+  {
+   "id": "DS41-442",
+   "how": "packed _e_init runs at the chunk's start before layer 0 (where the device waits for the host): the table derive targets that host time first",
+   "traced": null,
+   "cited": false
+  },
+  {
+   "id": "DS41-454",
+   "how": "the derive kernel's runtime divide (start / C) is a libgcc call on the data-movement core: kept, at most 8 x 16 divides a chunk on one core",
+   "traced": null,
+   "cited": false
+  },
+  {
+   "id": "DS41-499",
+   "how": "the DERIVE kind is one program for the whole mesh (nothing chip-specific in it), as SIGNAL: one dispatch a chunk, ~0.05 ms host",
+   "traced": false,
+   "cited": false
+  },
+  {
+   "id": "DS41-487",
+   "how": "nothing per-chunk in the derive's program key (piece count, starts, header offset are template rows or runtime args); the header page size is in the key and fixed per load",
+   "traced": true,
+   "cited": false
+  },
+  {
+   "id": "DS41-496",
+   "how": "expected wall effect small on the single path (host ~39 ms ahead at 1M); judged on host ms a chunk, walls reported as noise-level",
+   "traced": null,
+   "cited": false
+  },
+  {
+   "id": "DS41-500",
+   "how": "1x8k / packed walls bimodal: the A/B in tests/perf/test_dt1_table.py runs ABBA-interleaved pairs, medians",
+   "traced": false,
+   "cited": false
+  }
+ ],
+ "contradicted": [],
+ "missing": [
+  "where the chunk header lives on the device for a glued chunk (engine input tail, byte offset W x 4; Derive.hdr) and that SegRun.lane is the header's segment index: had to read packed_device / packed_glued / model.begin_packed",
+  "fork unit tests under ttnn/ttnn/bringup cannot run on the resident runner (only models/**/tests are batch-shareable): a BREADCRUMBS gotcha (OP.1), not a known-issues entry"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "n/a",
+   "evidence": "no padding or inflated work: the derive writes the existing table format (MAXP pieces + progress pages) and the template is that table's own rows plus one descriptor page a piece"
+  }
+ ],
+ "cited_only": [
+  "DS41-501"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "DT.1",
+  "role": "perf",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-05T00:46:40",
+  "head": "7498b237f74",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/hooks.py",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/DT.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/DT.1_report.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/DT.1.perf.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/repo_map.md",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_dt1_table.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/test_gather_table_derive.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/gather_engine.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/gather_hide.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/history_gather.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/settings.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/single_gather.py",
+   "ttnn/ttnn/bringup/INDEX.md",
+   "ttnn/ttnn/bringup/ds41/gather_engine/CHANGELOG.md",
+   "ttnn/ttnn/bringup/ds41/gather_engine/README.md",
+   "ttnn/ttnn/bringup/ds41/gather_engine/device/gather_engine_device_operation.cpp",
+   "ttnn/ttnn/bringup/ds41/gather_engine/device/gather_engine_device_operation_types.hpp",
+   "ttnn/ttnn/bringup/ds41/gather_engine/device/gather_engine_program_factory.cpp",
+   "ttnn/ttnn/bringup/ds41/gather_engine/device/kernels/engine_derive.cpp",
+   "ttnn/ttnn/bringup/ds41/gather_engine/gather_engine.cpp",
+   "ttnn/ttnn/bringup/ds41/gather_engine/gather_engine_nanobind.cpp",
+   "ttnn/ttnn/bringup/ds41/gather_engine/tests/unit/test_gather_table_derive.py"
+  ]
+ }
+}

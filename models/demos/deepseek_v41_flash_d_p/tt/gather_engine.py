@@ -30,9 +30,12 @@ every chip passes before it starts the next chunk's first region).
 Every wait is bounded (SPIN polls: a hang guard, not a result; the bit-identity tests see it). Data movement only:
 every destination row holds the bytes the owned send put there.
 
-Per-chunk values (rule 20): the table (host-built at the chunk's start from runtime data: the pieces' buffers, row
-ranges, destination maps, ready events and deadline slots; one host-to-device write a chunk, owner 2026-12-01) and the
-launch values (mode, generation, ready mask, upto, slot, tag, piece count, out-of-band piece) are runtime args of one
+Per-chunk values (rule 20): the table. GATHER_TABLE_SOURCE=device (DT.1, OWNER 2026-12-04): its static rows (the
+pieces' buffers, strides, pages, quanta, destination maps, ready events and deadline slots) are a device template
+written once a plan shape (``template``), and every per-chunk word (each entry's row range from its segment's
+actual_start in the chunk header on the device, or a single request's start as a launch value) is derived on the
+device by the op's DERIVE kind (``write_table_derived``); host = built in Python at the chunk's start and written in
+one host-to-device copy (``write_table`` / ``write_table_staged``). The launch values (mode, generation, ready mask, upto, slot, tag, piece count, out-of-band piece) are runtime args of one
 program a geometry; no program key holds a per-chunk value."""
 
 from __future__ import annotations
@@ -67,6 +70,13 @@ SEND_BYTES_US = 24e3
 # GS.1: the multicast piece's planning rate (bytes a chip RECEIVES a us; the ring all-gather's link load, ~3x the
 # unicasts' on the 8x4 torus); a quantum's pages from it
 MCAST_BYTES_US = 72e3
+# DT.1: a derived entry's kinds (ds41/gather_engine/device/kernels/engine_derive.cpp): c = start // C;
+# D_RANGE: [0, ((c M) >> sh) mul) (a history, the index keys); D_TAIL: [c M, (c + 1 + (start % C > 0)) M) (the tails)
+D_RANGE, D_TAIL = 1, 2
+SEG_VALUE = 0xFF  # an entry whose start is the launch's value (a single request), not a header segment's
+TEMPLATES_MAX = 64  # DT.1: device templates kept (plan shapes; least recently used freed past this)
+CHECK: list | None = None  # (diagnostic, tests) DT.1: when a list, every derived table is read back from every chip and
+# compared with the host-built one; one (kind, equal, chips, pieces) record a table
 HOST_S: dict = {}  # (diagnostic) host seconds and calls by kind since load: table / region / signal / drain
 
 
@@ -89,6 +99,11 @@ def use(hist: int) -> bool:
     header's): PACKED_GATHER_ENGINE=on and ``hist`` >= GATHER_ENGINE_MIN_HIST (overseer 2026-12-01: short histories
     keep GH.1's plan, where the engine's host calls cost more than its hiding gains)."""
     return on() and int(hist) >= int(settings.get("GATHER_ENGINE_MIN_HIST"))
+
+
+def table_on_device() -> bool:
+    """GATHER_TABLE_SOURCE=device (DT.1, call-time, read per engine chunk)."""
+    return settings.get("GATHER_TABLE_SOURCE") == "device"
 
 
 class force:
@@ -184,6 +199,13 @@ class Engine:
         self.splan = ttnn.bringup.ds41.gather_engine_plan(1, self.R_mesh, self.C, sc, [], [self.sem_addr[0]])
         # GZ.1: the device ready word (GE.1's cursor semaphore): the same signal program on its address
         self.rplan = ttnn.bringup.ds41.gather_engine_plan(1, self.R_mesh, self.C, sc, [], [self.sem_addr[1]])
+        # DT.1: the table derive (one core a chip, the signal core: outside the regions, on the full grid)
+        from .glued_derive import HDR_WORDS
+
+        self.hdr_bytes = 4 * HDR_WORDS
+        dc = [self.signal_core[0], self.signal_core[1], TW, MAXP + PROGP, MAXP, NS, W_SRC, W_A, W_B, self.hdr_bytes]
+        self.dplan = ttnn.bringup.ds41.gather_engine_plan(2, self.R_mesh, self.C, dc, [], [])
+        self._tpl: dict = {}  # DT.1: plan shape -> device template (insertion order = recency)
         self.gen, self.tag, self.np = 0, 0, 0
         self._stage = None  # (GE.2: write_table_staged's host buffer, made on first use)
         self.launches = 0  # (diagnostic, tests)
@@ -304,6 +326,104 @@ class Engine:
         self.np = n
         self.tag = self.tag % 255 + 1
         _host("table", t0)
+
+    # ------------------------------------------------------------------ DT.1: the table derived on the device
+    def dpiece(
+        self,
+        out,
+        R: int,
+        axis: int,
+        page: int,
+        entries: list,
+        dest: list,
+        ready: int,
+        slot: int,
+        quantum_us: float,
+        oob: bool = False,
+        mcast: bool = False,
+    ) -> tuple:
+        """``piece``'s arguments with DERIVED entries: ``entries`` [(record buffer, kind, seg, C, M, sh, mul)]
+        (kind D_RANGE / D_TAIL; seg: the header segment whose actual_start the entry reads, SEG_VALUE: the launch's
+        start). Returns (the static key: buffer addresses and every static word's input, the arguments): no words are
+        built here; ``write_table_derived`` makes a template on a new key only."""
+        ek = tuple(
+            (_addr(t), int(k), int(sg), int(C), int(M), int(sh), int(mul)) for t, k, sg, C, M, sh, mul in entries
+        )
+        key = (_addr(out), int(R), int(axis), int(page), ek, tuple(dest), int(ready), int(slot), float(quantum_us))
+        return key + (bool(oob), bool(mcast)), (out, entries, dest)
+
+    def template(self, dpieces: list):
+        """The device template of a plan shape (made once: the static rows by ``piece``, with every derived entry's
+        range a placeholder, then one descriptor page a piece; ``TEMPLATES_MAX`` kept, least recently used freed)."""
+        key = tuple(k for k, _ in dpieces)
+        t = self._tpl.pop(key, None)
+        if t is None or not t.is_allocated():
+            import torch
+
+            assert len(dpieces) <= min(MAXP, 255), len(dpieces)
+            rows = torch.zeros(1, 1, MAXP + PROGP + MAXP, TW, dtype=torch.int64)
+            for i, (k, (out, entries, dest)) in enumerate(dpieces):
+                R, axis, page, _, _, ready, slot, q_us, oob, mcast = k[1:]
+                ph = [(t_, 0, 1) for t_, *_ in entries]  # (placeholders: every entry's words but its range)
+                w = self.piece(out, R, axis, page, ph, list(dest), ready, slot, q_us, oob=oob, mcast=mcast)
+                d = [0] * TW
+                d[0] = 1
+                for j, (_, kind, sg, C, M, sh, mul) in enumerate(entries):
+                    assert kind in (D_RANGE, D_TAIL) and 0 <= sg <= SEG_VALUE and 0 <= sh < 32, (kind, sg, sh)
+                    assert 0 < C and 0 <= M and 0 < mul, (C, M, mul)
+                    d[1 + 4 * j : 5 + 4 * j] = [kind | (sg << 8) | (sh << 16), C, M, mul]
+                rows[0, 0, i] = torch.tensor(w, dtype=torch.int64)
+                rows[0, 0, MAXP + PROGP + i] = torch.tensor(d, dtype=torch.int64)
+            t = ttnn.from_torch(
+                rows,
+                dtype=ttnn.uint32,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                device=self.mesh,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh),
+            )
+            while len(self._tpl) >= TEMPLATES_MAX:
+                old = self._tpl.pop(next(iter(self._tpl)))
+                if old.is_allocated():
+                    ttnn.deallocate(old)
+            HOST_S.setdefault("templates", [0.0, 0])[1] += 1
+        self._tpl[key] = t
+        return t
+
+    def write_table_derived(self, dpieces: list, hdr=None, start: int = 0, check: list | None = None, kind="") -> None:
+        """DT.1 (GATHER_TABLE_SOURCE=device): the chunk's table derived on the device: the plan shape's template
+        (``template``) and the chunk header ``hdr`` ((tensor, byte offset): tt/glued_derive.Derive.hdr) or, with no
+        header, ``start`` (a single request's) -> the table, every progress page zeroed, by one DERIVE launch (runtime
+        args only: the header's offset, the start); a new tag. ``check`` (diagnostic, CHECK): the host-built pieces of
+        the same chunk, compared with the table read back from every chip."""
+        t0 = time.perf_counter()
+        n = len(dpieces)
+        tpl = self.template(dpieces)
+        io = [self.table, tpl]
+        vals = [0, int(start) & 0xFFFFFFFF]
+        if hdr is not None:
+            io.append(hdr[0])
+            vals[0] = int(hdr[1])
+        ttnn.bringup.ds41.gather_engine(io, self.dplan, vals)
+        self.np = n
+        self.tag = self.tag % 255 + 1
+        _host("table", t0)
+        if check is not None and CHECK is not None:
+            CHECK.append(self._check(check, kind))
+
+    def _check(self, pieces: list, kind: str) -> dict:
+        """(diagnostic) the derived table on every chip vs ``write_table``'s bytes of ``pieces``."""
+        import torch
+
+        want = torch.zeros(MAXP + PROGP, TW, dtype=torch.int64)
+        for i, w in enumerate(pieces):
+            want[i] = torch.tensor(w, dtype=torch.int64)
+        bad = []
+        for i, sh in enumerate(ttnn.get_device_tensors(self.table)):
+            got = ttnn.to_torch(sh).reshape(MAXP + PROGP, TW).to(torch.int64) & 0xFFFFFFFF
+            if not torch.equal(got, want & 0xFFFFFFFF):
+                bad.append(i)
+        return dict(kind=kind, equal=not bad, bad_chips=bad, chips=self.n, pieces=len(pieces))
 
     # ------------------------------------------------------------------ launches
     def region(self, ready: int, oob: int | None = None, look: bool = False, dyn: bool = False) -> int:

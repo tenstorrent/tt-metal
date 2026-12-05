@@ -1145,6 +1145,20 @@ TABLE = {
         "stays v1's). The same table bytes, launches (sub-device load, engine region, packs, STOP, clear, drains), "
         "programs and gathers either way",
     ),
+    "GATHER_TABLE_SOURCE": Setting(
+        "device",
+        ("device", "host"),
+        "DT.1 (OWNER 2026-12-04 serving rule: no host-side per-chunk derivation of tables), read per engine chunk "
+        "(CALL-TIME: a held model takes the run's value through hooks.batch_call_apply): where the gather engine's piece "
+        "table (tt/gather_engine.py) gets its per-chunk words, on the single path (tt/single_gather.SingleEngine) and "
+        "the packed path (tt/gather_hide.Hide._e_init). device = the table's static rows (buffers, strides, pages, "
+        "quanta, destination maps, ready bits, deadline slots) written once a plan shape as a device template "
+        "(Engine.template, a bounded LRU), and every per-chunk word (each entry's row range from its segment's "
+        "actual_start in the chunk header on the device, or the single request's start as a launch value; the piece's "
+        "[a, b); empty entries cleared; the progress pages zeroed) derived by ttnn.bringup.ds41.gather_engine's DERIVE "
+        "kind (one core a chip, one program for the mesh, runtime args only). host = the table built in Python and "
+        "written each chunk (Engine.write_table / write_table_staged: the path before). The same table bytes either way",
+    ),
     "FABRIC_PROGRAMS": Setting(
         "mesh",
         ("mesh", "per_chip"),

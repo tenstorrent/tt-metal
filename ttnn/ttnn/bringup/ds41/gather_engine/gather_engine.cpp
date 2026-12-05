@@ -14,7 +14,7 @@ std::shared_ptr<const EnginePlan> gather_engine_plan(
     const std::vector<uint32_t>& consts,
     const std::vector<std::vector<uint32_t>>& groups,
     const std::vector<uint32_t>& sems) {
-    TT_FATAL(kind <= static_cast<uint32_t>(EngineKind::SIGNAL), "gather_engine_plan: unknown kind {}", kind);
+    TT_FATAL(kind <= static_cast<uint32_t>(EngineKind::DERIVE), "gather_engine_plan: unknown kind {}", kind);
     auto p = std::make_shared<EnginePlan>();
     p->kind = static_cast<EngineKind>(kind);
     p->rows = rows;

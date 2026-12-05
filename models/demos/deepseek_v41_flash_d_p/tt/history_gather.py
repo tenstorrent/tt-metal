@@ -838,8 +838,9 @@ class OwnedGroup:
     """PB.HG: every segment's compressed cache of KV source ``s`` in an owned chunk: one gather item
     (tt/gather_hide.Hide), ``ckvs`` / ``starts`` in segment order, ``dest`` per chip its entry index."""
 
-    def __init__(self, s: int, ckvs: list, starts: list, dest: list):
+    def __init__(self, s: int, ckvs: list, starts: list, dest: list, lanes: list | None = None):
         self.s, self.ckvs, self.starts, self.dest = int(s), list(ckvs), [int(v) for v in starts], list(dest)
+        self.lanes = None if lanes is None else [int(v) for v in lanes]  # DT.1: each entry's chunk-header segment
         c0 = self.ckvs[0]
         self.mesh, self.slab, self.stripe, self.ratio = c0.mesh, c0.slab, c0.stripe, c0.ratio
         self.owners, self.tp_axis, self.history_key = c0.owners, c0.tp_axis, c0.history_key
@@ -857,7 +858,7 @@ def owned_group(s: int) -> "OwnedGroup | None":
     """Source s's group of the chunk (None: no owned cache of s)."""
     if not _OWN:
         return None
-    ckvs, starts, idx = [], [], {}
+    ckvs, starts, lanes, idx = [], [], [], {}
     for r in _OWN["segs"]:
         c = r.state.compress.get(s)
         if c is None or id(c.ckv) not in _OWN["ids"]:
@@ -866,13 +867,14 @@ def owned_group(s: int) -> "OwnedGroup | None":
             idx[id(c.ckv)] = len(ckvs)
             ckvs.append(c.ckv)
             starts.append(int(r.start))
+            lanes.append(int(r.lane))
     if not ckvs:
         return None
     dest = []
     for j in _OWN["chip"]:
         c = _OWN["segs"][j].state.compress.get(s)
         dest.append(idx.get(id(c.ckv)) if c is not None else None)
-    return OwnedGroup(s, ckvs, starts, dest)
+    return OwnedGroup(s, ckvs, starts, dest, lanes)
 
 
 def _owned_axis(ckv) -> int:

@@ -40,8 +40,9 @@ GATHER_ENGINE_HOST=v2 (GE.2): the same table bytes written in place into one sta
 shares it) and copied in one call; the region path without per-call imports or logs (``_phase_v2``). The same launches
 in the same order as v1, so the same programs and gathers.
 
-Per-chunk values (rule 20): the table (host-built at the chunk's start from runtime data: the buffers, h, slots) and
-every launch's values are runtime args of GE.1's one program a plan; which phases launch the engine is a host
+Per-chunk values (rule 20): the table (GATHER_TABLE_SOURCE=device, DT.1: a device template a plan shape, made once,
+and the chunk's h derived on the device from the start, a launch value of the op's DERIVE kind; host: built at the
+chunk's start from runtime data: the buffers, h, slots) and every launch's values are runtime args of GE.1's one program a plan; which phases launch the engine is a host
 decision (est) on runtime data; both region and plain phase programs are warmed at startup
 (runners/adapter.compile under ``force_all``)."""
 
@@ -155,7 +156,9 @@ class SingleEngine:
         want_mc = settings.get("SINGLE_GATHER_MCAST") == "on"
         self.srcs, self.slot, self.bit, self.end, self.plans = [], {}, {}, {}, {}
         self.sim = []  # [est ms left, ready bit] a piece, table order (GATHER_ENGINE_SKIP=est)
-        pieces = []
+        pieces, dps = [], []
+        dev = gather_engine.table_on_device()  # DT.1 (GATHER_TABLE_SOURCE=device): the table derived on the device
+        host = not dev or gather_engine.CHECK is not None  # (CHECK: the host-built table too, to compare)
         est = 0.0
         for k, (s, ckv) in enumerate(srcs):
             buf = history_gather._buffer(ckv.mesh, ckv.history_key)
@@ -169,17 +172,24 @@ class SingleEngine:
             dest = [0] * eng.n
             mc = want_mc and eng.mcast_ok(axis, dest)
             S = history_gather.stride(buf, R)  # (PF.2: the owner slots' stride of this call; R: the local records')
-            pieces.append(eng.piece(buf.tensor, S, axis, page, [(loc.tensor, 0, h)], dest, bit, k, q_us, mcast=mc))
+            if host:
+                pieces.append(eng.piece(buf.tensor, S, axis, page, [(loc.tensor, 0, h)], dest, bit, k, q_us, mcast=mc))
+            if dev:  # DT.1: rows [0, (start // chunk) M) from the launch's start value (M = stripe // ratio)
+                M = ckv.stripe // ckv.ratio
+                ent = [(loc.tensor, gather_engine.D_RANGE, gather_engine.SEG_VALUE, self.chunk, M, 0, 1)]
+                dps.append(eng.dpiece(buf.tensor, S, axis, page, ent, dest, bit, k, q_us, mcast=mc))
             G = eng.n if axis == 0 else eng.R_mesh
             ms = (G - 1) * h * page / (gather_engine.MCAST_BYTES_US * 1e3 if mc else ENGINE_BYTES_MS)
             est += ms
             self.sim.append([ms, bit])
             self.srcs.append(s)
-            self.slot[s], self.bit[s], self.end[s] = k, bit, len(pieces)
+            self.slot[s], self.bit[s], self.end[s] = k, bit, k + 1
             self.plans[s] = (ckv, buf, loc, h)
-        assert len(pieces) <= gather_engine.NSLOT and 1 + len(pieces) <= 32, len(pieces)
+        assert len(srcs) <= gather_engine.NSLOT and 1 + len(srcs) <= 32, len(srcs)
         self.v2 = host_v2()
-        if self.v2:  # GE.2: the same bytes, staged in place and copied in one call
+        if dev:  # DT.1: the template of this shape (made once) + the start -> the table, on the device
+            eng.write_table_derived(dps, None, self.start, check=pieces if host else None, kind="single")
+        elif self.v2:  # GE.2: the same bytes, staged in place and copied in one call
             eng.write_table_staged(pieces)
         else:
             eng.write_table(pieces)

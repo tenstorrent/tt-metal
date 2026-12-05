@@ -28,3 +28,20 @@ Mechanical copy changes (fork_op.py): C++ namespace `ttnn::operations::bringup::
 - Tests: tests/unit/test_*mesh_program.py (the model's byte tests with FABRIC_PROGRAMS=mesh, builds checked merged).
 - Files: ../common/mesh_program.hpp, device/*_device_operation_types.hpp, device/*_device_operation.{hpp,cpp},
   device/*_program_factory.cpp, gather_engine.{hpp,cpp}, gather_engine_nanobind.cpp, tests/unit/.
+
+### DT.1: DERIVE kind (the table derived on the device from a template and the chunk header)
+- What: a third plan kind (`gather_engine_plan(2, ...)`, EngineKind::DERIVE; kernel device/kernels/engine_derive.cpp):
+  one core a chip, one program for the mesh, io `[table, template, (header)]`, values `[header byte offset, start]`.
+  It copies the template's table rows and rewrites each derived entry's `[lo, hi)` from its segment's actual_start in
+  the chunk header (or the start value), clears empty entries and recomputes the piece's `[a, b)`. New behaviour only
+  in the new kind: ENGINE and SIGNAL unchanged (same kernels, args and program keys).
+- Why: OWNER 2026-12-04 serving rule (no host-side per-chunk derivation of tables): the model's table was rebuilt in
+  Python and written every chunk.
+- Needed by: deepseek_v41_flash_d_p DT.1 (GATHER_TABLE_SOURCE=device; tt/gather_engine.Engine.write_table_derived).
+- Tests: tests/unit/test_gather_table_derive.py (the model's tests/test_gather_table_derive.py): 24 random tables
+  (single and header, inline and alone) equal to the host's on 32 chips, 0 builds after warm-up. Regression of the
+  existing kinds (the model's tests/packed/test_gather_engine_op.py with GE_PLACES=col11, tests/test_single_gather_op.py):
+  2 passed, as before (bytes vs the host on every chip).
+- Files: device/kernels/engine_derive.cpp, device/gather_engine_device_operation_types.hpp,
+  device/gather_engine_device_operation.cpp, device/gather_engine_program_factory.cpp, gather_engine.cpp,
+  gather_engine_nanobind.cpp, README.md, tests/unit/test_gather_table_derive.py.

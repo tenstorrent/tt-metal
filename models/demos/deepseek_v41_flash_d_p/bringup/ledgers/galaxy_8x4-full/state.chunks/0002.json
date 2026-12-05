@@ -1450,6 +1450,91 @@
    "DS.Z8#test_stateless": "PASS"
   }
  },
+ "DT.1": {
+  "ab_pending": null,
+  "agent": {
+   "defs": {
+    "models/demos/common/bringup/agents/bringup-engineer.md": {
+     "blob": "bff767bb79b4da3cbb1624d807f46137cd43e525",
+     "dirty": false
+    },
+    "models/demos/common/bringup/briefs/brief.md": {
+     "blob": "a72ff1beb2fa0ffd78ba8438f67599c498d8554b",
+     "dirty": false
+    },
+    "models/demos/common/bringup/briefs/roles.yaml": {
+     "blob": "e6413c1d49e3d144b0349ea968e1ea4d7d941470",
+     "dirty": false
+    }
+   },
+   "model": "claude-opus-5-5",
+   "session_id": "644454e1-077f-4b25-a629-148109df4953"
+  },
+  "attempt": 1,
+  "attempts": 0,
+  "duration_s": 3.3,
+  "history": [
+   {
+    "reused": [
+     "DT.1#test_determinism",
+     "DT.1#test_chunk8192_reference",
+     "DT.1#test_packed_fast_tier",
+     "DT.1#test_packed_deep_sweep",
+     "DT.1#test_no_rebuild",
+     "DT.1#test_packed_walls",
+     "DT.1#test_packed_walls.6.0",
+     "DT.1#test_packed_walls.7.0",
+     "DT.1#test_skip_positions"
+    ],
+    "s": 3.3,
+    "status": "PASS",
+    "t": "2026-12-05T01:04:34"
+   }
+  ],
+  "last_run": "2026-12-05T01:04:30",
+  "log": "/scratch/dnijemcevic/bringup/deepseek_v41_flash_d_p/runs/galaxy_8x4-full/run1/logs/DT.1.log",
+  "rc": 0,
+  "reason": [],
+  "role": "perf",
+  "stamp": {
+   "reused": [
+    "DT.1#test_determinism",
+    "DT.1#test_chunk8192_reference",
+    "DT.1#test_packed_fast_tier",
+    "DT.1#test_packed_deep_sweep",
+    "DT.1#test_no_rebuild",
+    "DT.1#test_packed_walls",
+    "DT.1#test_packed_walls.6.0",
+    "DT.1#test_packed_walls.7.0",
+    "DT.1#test_skip_positions"
+   ],
+   "units": {
+    "DT.1#test_chunk8192_reference": "87ca2ef06580dd13",
+    "DT.1#test_determinism": "5c238c78668dbff6",
+    "DT.1#test_no_rebuild": "7e3192077edf11c1",
+    "DT.1#test_packed_deep_sweep": "167920004b077c74",
+    "DT.1#test_packed_fast_tier": "cc16683067cde263",
+    "DT.1#test_packed_walls": "97231a07b6de15f3",
+    "DT.1#test_packed_walls.6.0": "8c6b153d0895083f",
+    "DT.1#test_packed_walls.7.0": "b794b7a69f2febb1",
+    "DT.1#test_skip_positions": "16b1cb855e39e9fa"
+   }
+  },
+  "started": "2026-12-05T01:04:27",
+  "status": "PASS",
+  "units": {
+   "DT.1#test_chunk8192_reference": "PASS",
+   "DT.1#test_determinism": "PASS",
+   "DT.1#test_no_rebuild": "PASS",
+   "DT.1#test_packed_deep_sweep": "PASS",
+   "DT.1#test_packed_fast_tier": "PASS",
+   "DT.1#test_packed_walls": "PASS",
+   "DT.1#test_packed_walls.6.0": "PASS",
+   "DT.1#test_packed_walls.7.0": "PASS",
+   "DT.1#test_skip_positions": "PASS"
+  },
+  "waiting": null
+ },
  "EG.1": {
   "agent": {
    "defs": {

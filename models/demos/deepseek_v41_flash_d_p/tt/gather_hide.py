@@ -1030,6 +1030,23 @@ class Hide:
         if per * len(srcs) > gather_engine.NSLOT:
             return
         pieces = []
+        # DT.1 (GATHER_TABLE_SOURCE=device): the table's static rows a device template a plan shape, every entry's row
+        # range derived on the device from its segment's actual_start in the chunk header (tt/glued_derive's); the
+        # host keeps only what decides the launches (the h / key rows below: the region estimates, the key finish)
+        dv = getattr(self.oc, "dv", None)
+        hdr = getattr(dv, "hdr", None) if dv is not None else None
+        dev = gather_engine.table_on_device() and hdr is not None
+        host = not dev or gather_engine.CHECK is not None  # (CHECK: the host-built table too, to compare)
+        dps = []
+        npc = [0]  # (pieces in table order)
+
+        def put(host_args, dev_args, **kw) -> None:
+            if host:
+                pieces.append(eng.piece(*host_args(), **kw))
+            if dev:
+                dps.append(eng.dpiece(*dev_args(), **kw))
+            npc[0] += 1
+
         est = 0.0  # (the walk's estimated ms a chip at the engine's rate: when a region is worth a launch)
         self.e_sim = []  # GATHER_ENGINE_SKIP=est: [est ms left, ready bit] a walked piece, table order
         self.packs = {}  # (``_pack``'s: item -> its prefetch plan, once a chunk)
@@ -1051,10 +1068,35 @@ class Hide:
                 ents, tops = kdem[s]
                 ik0 = ents[0][0]
                 tb, band = owned_keys._page(int(ik0.width))
-                kents = [(b_.tensor, 0, t // 32 * band) for (_, b_), t in zip(ents, tops)]
                 out = keys._out(ents)
                 kb = self.e_kbit[s]
-                pieces.append(eng.piece(out, int(ik0.crows) // 32 * band, 1, tb, kents, keys.dest, kb, kslot, q_us))
+                KR = int(ik0.crows) // 32 * band
+                # (DT.1: rows [0, ((start // geo.chunk) (geo.w // ratio) >> 5) band): index_keys._span's, in pages)
+                put(
+                    lambda: (out, KR, 1, tb, [(b_.tensor, 0, t // 32 * band) for (_, b_), t in zip(ents, tops)]),
+                    lambda: (
+                        out,
+                        KR,
+                        1,
+                        tb,
+                        [
+                            (
+                                b_.tensor,
+                                gather_engine.D_RANGE,
+                                int(r_.lane),
+                                ik.geo.chunk,
+                                ik.geo.w // ik.ratio,
+                                5,
+                                band,
+                            )
+                            for (ik, b_), r_ in zip(ents, keys.segs)
+                        ],
+                    ),
+                    dest=keys.dest,
+                    ready=kb,
+                    slot=kslot,
+                    quantum_us=q_us,
+                )
                 self.e_kpred[s] = tops
                 ms_ = (eng.R_mesh - 1) * (max(tops) // 32 * band) * tb / ENGINE_BYTES_MS
                 self.e_sim.append([ms_, kb])
@@ -1063,7 +1105,7 @@ class Hide:
 
             if cons and s in kdem:
                 est += add_keys()
-                self.e_dl.append(("k", s, len(pieces), 1 << kslot))
+                self.e_dl.append(("k", s, npc[0], 1 << kslot))
             g = self.groups.get(s)
             if g is not None:
                 j = next(t for t, it in enumerate(self.items) if it[0] == s)
@@ -1072,9 +1114,27 @@ class Hide:
                 R = history_gather.stride(buf, int(g.slab.rows))
                 axis, page = history_gather._owned_axis(g.ckvs[0]), int(buf.tensor.shape[-1])
                 hs = [(int(st) // chunk) * (ckv.stripe // ckv.ratio) for ckv, st in zip(g.ckvs, g.starts)]
+                Ms = [ckv.stripe // ckv.ratio for ckv in g.ckvs]
                 if max(hs) > 0:
-                    ents = [(loc.tensor, 0, h) for loc, h in zip(self._locs(g, ("item", j)), hs)]
-                    pieces.append(eng.piece(buf.tensor, R, axis, page, ents, g.dest, bit, hslot, q_us))
+                    locs = self._locs(g, ("item", j))
+                    # (DT.1: rows [0, (start // chunk) M) of each entry, its start the header's segment g.lanes[e])
+                    put(
+                        lambda: (buf.tensor, R, axis, page, [(loc.tensor, 0, h) for loc, h in zip(locs, hs)]),
+                        lambda: (
+                            buf.tensor,
+                            R,
+                            axis,
+                            page,
+                            [
+                                (loc.tensor, gather_engine.D_RANGE, ln, chunk, M, 0, 1)
+                                for loc, ln, M in zip(locs, g.lanes, Ms)
+                            ],
+                        ),
+                        dest=g.dest,
+                        ready=bit,
+                        slot=hslot,
+                        quantum_us=q_us,
+                    )
                     self.e_hbit[s], self.e_hj[s] = bit, j
                     G = eng.n if axis == 0 else eng.R_mesh
                     est += (G - 1) * max(hs) * page / ENGINE_BYTES_MS
@@ -1085,16 +1145,39 @@ class Hide:
                 est += add_keys()
             if g is not None:
                 tents = []
-                for ckv, st, loc, h in zip(g.ckvs, g.starts, self._locs(g, ("tail",)), hs):
+                tlocs = self._locs(g, ("tail",))
+                for ckv, st, loc, h in zip(g.ckvs, g.starts, tlocs, hs):
                     nb = -(-(int(st) + chunk) // chunk)
                     tents.append((loc.tensor, h, nb * ckv.stripe // ckv.ratio))
-                self.e_tail[s], self.e_tents[s] = len(pieces), [(h, lr) for _, h, lr in tents]
-                pieces.append(eng.piece(buf.tensor, R, axis, page, tents, g.dest, 0, tslot, q_us, oob=True))
-            self.e_end[s] = len(pieces)
+                self.e_tail[s], self.e_tents[s] = npc[0], [(h, lr) for _, h, lr in tents]
+                if dev:  # (DT.1: the tails' [c M, nb M) is nb stripe // ratio only when the ratio divides the stripe)
+                    assert all(ckv.stripe % ckv.ratio == 0 for ckv in g.ckvs), [(c.stripe, c.ratio) for c in g.ckvs]
+                put(
+                    lambda: (buf.tensor, R, axis, page, tents),
+                    lambda: (
+                        buf.tensor,
+                        R,
+                        axis,
+                        page,
+                        [
+                            (loc.tensor, gather_engine.D_TAIL, ln, chunk, M, 0, 1)
+                            for loc, ln, M in zip(tlocs, g.lanes, Ms)
+                        ],
+                    ),
+                    dest=g.dest,
+                    ready=0,
+                    slot=tslot,
+                    quantum_us=q_us,
+                    oob=True,
+                )
+            self.e_end[s] = npc[0]
             if g is not None or not cons:
-                self.e_dl.append(("h" if cons else "all", s, len(pieces), 1 << hslot))
+                self.e_dl.append(("h" if cons else "all", s, npc[0], 1 << hslot))
         assert bit <= 32, bit
-        eng.write_table(pieces)
+        if dev:  # DT.1: the template of this shape (made once) + the chunk header -> the table, on the device
+            eng.write_table_derived(dps, hdr, 0, check=pieces if host else None, kind="packed")
+        else:
+            eng.write_table(pieces)
         self.eng = eng
         self.e_ready = 1  # (bit 0: always; e_kbit: the keys; then the history packs)
         self.e_kmask = sum(1 << b_ for b_ in self.e_kbit.values())
@@ -1131,7 +1214,7 @@ class Hide:
             deadlines=[(kd, s_, up) for kd, s_, up, _ in self.e_dl],
             order="consumer" if cons else "source",
             piece_est=pinfo,
-            pieces=len(pieces),
+            pieces=npc[0],
             quantum_us=q_us,
             est_ms=round(est, 3),
             cover_dec=round(self.e_cover["dec"], 3),

@@ -31,7 +31,8 @@ void bind_gather_engine(nb::module_& mod) {
         nb::arg("groups"),
         nb::arg("sems"),
         R"doc(The plan of one gather engine instance (deepseek_v41_flash_d_p GE.1), made once: kind 0 the engine (a home
-        core and one port core a fabric direction and link), 1 its signal (one core writes the engine's control word).)doc");
+        core and one port core a fabric direction and link), 1 its signal (one core writes the engine's control word), 2 its
+        table derive (DT.1: one core a chip writes the table from a template and the chunk header).)doc");
 
     mod.def(
         "mesh_program_stats",
@@ -50,9 +51,11 @@ void bind_gather_engine(nb::module_& mod) {
         In place; returns io[0].
 
         Args:
-            io (List[ttnn.Tensor]): ENGINE [table]; SIGNAL [any tensor on the mesh].
+            io (List[ttnn.Tensor]): ENGINE [table]; SIGNAL [any tensor on the mesh]; DERIVE [table, template, (chunk
+                header)].
             plan (ttnn.bringup.ds41.GatherEnginePlan): from gather_engine_plan.
-            values (List[int]): ENGINE [mode, gen, ready mask, upto, drained slots (mask), tag, pieces, oob]; SIGNAL [value].
+            values (List[int]): ENGINE [mode, gen, ready mask, upto, drained slots (mask), tag, pieces, oob]; SIGNAL [value];
+                DERIVE [header byte offset, start].
             mesh_program (bool): OP.1: ENGINE as one program over the mesh, the chips' differing runtime-arg words
                 per-device runtime args (the same kernels and bytes); False (default): a program a chip.
         )doc",

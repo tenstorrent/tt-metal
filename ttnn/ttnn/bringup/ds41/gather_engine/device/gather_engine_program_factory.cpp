@@ -212,6 +212,41 @@ ProgramDescriptor signal(
     return prog;
 }
 
+// ---------------------------------------------------------------------------------------------------------- derive
+// DT.1: one core a chip (the same program on every chip: nothing in it names a chip) writes the table from the template
+// and the chunk header (engine_derive.cpp)
+ProgramDescriptor derive(
+    const EnginePlan& p,
+    const std::vector<Tensor>& io,
+    const std::vector<uint32_t>& values,
+    std::vector<SlotRef>& slots) {
+    const auto& k = p.consts;
+    const CoreCoord dc{k.at(0), k.at(1)};
+    const uint32_t tw = k.at(2), nrows = k.at(3), maxp = k.at(4), ns = k.at(5);
+    const uint32_t w_src = k.at(6), w_a = k.at(7), w_b = k.at(8), hdr_bytes = k.at(9);
+    const bool has_hdr = io.size() == 3;
+    ProgramDescriptor prog;
+    prog.cbs.push_back(byte_cb(((nrows + maxp) * tw * 4) + hdr_bytes + 128, cells({dc})));
+    const uint32_t hpage = has_hdr ? static_cast<uint32_t>(io.at(2).buffer()->page_size()) : 0;
+    std::vector<uint32_t> ct{tw, nrows, maxp, ns, w_src, w_a, w_b, has_hdr ? 1u : 0u, hdr_bytes, hpage};
+    TensorAccessorArgs(*io.at(0).buffer()).append_to(ct);
+    TensorAccessorArgs(*io.at(has_hdr ? 2 : 0).buffer()).append_to(ct);
+    KernelDescriptor kd = dm_kernel("engine_derive.cpp", cells({dc}), ct);
+    Args a{.kernel = 0, .core = dc, .io = io, .values = values, .slots = slots, .a = {}};
+    a.io_addr(0);
+    a.io_addr(1);
+    if (has_hdr) {
+        a.io_addr(2);
+    } else {
+        a.u(0);
+    }
+    a.value(0);
+    a.value(1);
+    a.emit(kd);
+    prog.kernels.push_back(std::move(kd));
+    return prog;
+}
+
 }  // namespace
 
 ProgramDescriptor GatherEngineProgramFactory::create_descriptor(
@@ -224,6 +259,7 @@ ProgramDescriptor GatherEngineProgramFactory::create_descriptor(
     switch (p.kind) {
         case EngineKind::ENGINE: return engine(p, tensor_args.io, attrs.values, q, slots);
         case EngineKind::SIGNAL: return signal(p, tensor_args.io, attrs.values, slots);
+        case EngineKind::DERIVE: return derive(p, tensor_args.io, attrs.values, slots);
     }
     TT_THROW("gather_engine: unknown kind {}", static_cast<uint32_t>(p.kind));
 }
@@ -238,7 +274,8 @@ GatherEngineMeshWorkloadFactory::cached_mesh_workload_t GatherEngineMeshWorkload
     TT_FATAL(tensor_coords.coords().size() == R * C, "gather_engine: io on every chip of the {}x{} mesh", R, C);
     using mesh_program::ChipProgram;
     std::vector<ChipProgram<SlotRef>> chips;
-    if (p.kind == EngineKind::SIGNAL) {
+    const bool mesh_wide = p.kind == EngineKind::SIGNAL || p.kind == EngineKind::DERIVE;
+    if (mesh_wide) {
         // one program for the mesh (its args name no chip): one rectangle, nothing to merge
         ChipProgram<SlotRef> one{.coord = ttnn::MeshCoordinate(0, 0), .descriptor = {}, .slots = {}};
         one.descriptor = GatherEngineProgramFactory::create_descriptor(attrs, tensor_args, one.coord, one.slots);
@@ -253,7 +290,7 @@ GatherEngineMeshWorkloadFactory::cached_mesh_workload_t GatherEngineMeshWorkload
         }
     }
     std::vector<mesh_program::RangeProgram<SlotRef>> programs;
-    if (p.kind == EngineKind::SIGNAL) {
+    if (mesh_wide) {
         programs.push_back(mesh_program::RangeProgram<SlotRef>{
             ttnn::MeshCoordinateRange(ttnn::MeshCoordinate(0, 0), ttnn::MeshCoordinate(R - 1, C - 1)),
             std::move(chips[0].descriptor),

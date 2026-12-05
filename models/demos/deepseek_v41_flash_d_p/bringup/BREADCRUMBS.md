@@ -1035,3 +1035,61 @@
   are OP.1's survey `single|1024000` (GE2.Cell, PACKED=off).
 - Per-chunk values (rule 20): none touched (no model change).
 - Re-run: results/OP.2_report.md "Re-run"; pooling script /scratch/$USER/op2/pool.py.
+
+## DT.1 (perf 1, OWNER 2026-12-04 serving rule): the gather engine's table derived on the device (GATHER_TABLE_SOURCE)
+
+- Expected saving a chunk, written before the change (perf_guide s2/s3; GE.2 / EG.1 numbers):
+  - Single path (>= 917504, table staged in place since GE.2): table 0.14-0.19 ms host -> one derive launch (one
+    program for the mesh, one core: ~0.04 ms, the signal's cost) + the cached template's lookup: host -0.1..-0.2 ms.
+  - Packed path (>= 393216, `Hide._e_init`: v1's torch rows + from_torch replicate, 0.27-0.92 ms, plus ~0.1-0.2 ms of
+    piece words in Python): host -0.3..-0.8 ms. `_e_init` runs at the chunk's start (GluedCall), before layer 0,
+    where the device waits for the host (DS41-442), so part of it can reach the wall.
+  - Device: +~0.01 ms a chunk (one one-core program reads a 12 KB template + the 192 B header and writes the 8 KB table,
+    instead of a host-to-device write of the same bytes). Below the thresholds nothing changes (no engine).
+- Iteration plan (owner rule, smallest piece first): the derive's bytes on random plan shapes and headers need the mesh
+  only (tests/test_gather_table_derive.py, 1.4 s on the resident runner's open mesh: 24 tables, 0 differ on 32 chips,
+  0 builds after each kind's first launch). Needs the full 21-layer load once because the engine's tables only arise
+  from real served chunks at >= 393216 (packed) / >= 917504 (single), and their host cost lands only on the served
+  path: tests/perf/test_dt1_table.py (bytes vs the host table on every chip, ABBA host times, builds) in one load.
+- Built: `GATHER_TABLE_SOURCE` (device default / host), call-time (hooks.batch_call_settings + batch_call_apply).
+  - ttnn.bringup.ds41.gather_engine kind 2 DERIVE (kernel ds41/gather_engine/device/kernels/engine_derive.cpp): one
+    core a chip (the signal core (0, 0), outside every region), one program for the mesh. io [table, template,
+    (header)], values [header byte offset, start]. It copies the template's rows, rewrites each derived entry's
+    [lo, hi) from its segment's actual_start (header word 2 + 4 seg) or the start value, clears empty entries,
+    recomputes [a, b). Program key: plan hash + io page sizes (header page fixed per load); nothing per chunk.
+  - tt/gather_engine.py: `Engine.dpiece` (the static key of a piece, no words built), `Engine.template` (one device
+    template a plan shape, LRU of TEMPLATES_MAX = 64, built by `piece` with placeholder ranges + a descriptor page a
+    piece), `write_table_derived`, `CHECK` (diagnostic: read back every chip, compare with the host pieces).
+  - Single path (tt/single_gather.SingleEngine): entry H = [0, (start // chunk) (stripe // ratio)), start = launch
+    value (the single path has no device header; its other per-chunk values are runtime args too, POS_DYNAMIC).
+  - Packed path (tt/gather_hide.Hide._e_init): K = [0, ((start // geo.chunk) (geo.w // ratio) >> 5) band),
+    H = [0, (start // chunk) M), T = [(start // chunk) M, ceil((start + chunk) / chunk) M), each entry's start the
+    header segment `lane` (OwnedGroup.lanes, new; keys.segs[e].lane). Header = tt/glued_derive.Derive.hdr; without one
+    (non-dynamic packed) the host table as before.
+- Decisions:
+  - What stays on the host: which pieces exist (max(h) > 0, max(top) > 0), the region launch estimates
+    (GATHER_ENGINE_SKIP=est), the key finish's predicted rows (e_kpred) and the tails' (h, local rows): they decide
+    which programs the host enqueues (a device-side decision would need a program per chunk or device-side dispatch).
+    These are a few ints a source from the descriptor the host holds, no table.
+  - GH.1's plan below GATHER_ENGINE_MIN_HIST (host-launched owned-send pieces) is unchanged: its pieces are separate
+    launches whose count and order are the op sequence; their row ranges are already runtime args of each launch.
+  - The template key is the pieces' static inputs (buffer addresses, R, axis, page, dest maps, ready bits, slots,
+    quantum, flags): any new buffer or layout makes a new template (a host write, no program build).
+- Per-chunk values (rule 20) this change touches: each entry's row range (from the header's actual_start on the device;
+  single: the start as a runtime arg of the DERIVE launch); the header's byte offset (runtime arg, fixed per load);
+  piece count / tag (host scalars as before, launch values of the engine). No program key holds any of them; a new
+  layout costs a template write (no build).
+- Gotchas: the resident runner restarts itself on a C++ build or a new kernel source (no manual restart needed);
+  `ChunkDescriptor.packed` 4x2k cells in PK2.Cell are fixed-lane descriptors (use GluedChunk cases: 8x1k, 4x1792s).
+- Re-run: op bytes `resident submit --cmd "scripts/run_safe_pytest.sh --run-all --no-precompile
+  models/demos/deepseek_v41_flash_d_p/tests/test_gather_table_derive.py"`; model bytes + host A/B `resident submit
+  --cmd "<gate env> DS41_PACKED=off scripts/run_safe_pytest.sh --run-all --no-precompile
+  models/demos/deepseek_v41_flash_d_p/tests/perf/test_dt1_table.py"` (DT1_CELLS, DT1_RUNS; /scratch/$USER/dt1/table.json).
+- Measured (tests/perf/test_dt1_table.py, 6 ABBA pairs a cell, medians, host -> device): bytes equal on all 32 chips
+  in 5 of 5 cells, 0 builds. Table ms: single 1M 0.149 -> 0.049, single 917k 0.153 -> 0.051, 8x1k 524k 0.282 -> 0.066,
+  4x1792s 1M 0.279 -> 0.068, 8x1k 393k 0.278 -> 0.069. Engine init (table + plan + first pack): single 0.38-0.42 ->
+  0.20, packed 0.76-0.83 -> 0.36-0.43. Walls within noise (single 1M 113.3 -> 110.7, 917k 115.0 -> 112.7, packed
+  +-0.5 / +2.9 (one 124 ms outlier) ms).
+- Gate: `measure --task DT.1 --part test` rc 0 (no_rebuild, walls 1x8k / 4x2k / 8x1k, skip_positions); `measure --task
+  DT.1` rc 0 (reused); `gate DT.1 --check` PASS (163 metrics, determinism 0). Fork regression (test_gather_engine_op,
+  test_single_gather_op): 2 passed. Report: results/DT.1_report.md.
