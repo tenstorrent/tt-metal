@@ -1,4 +1,4 @@
-STATUS: current item: generator prefill pad-count error (pfpad / pfmean: leak vs rounding variance), then gpqa10_b1 | started at: 2026-12-05T03:35Z | next item: a1 long/code rerun, B=32 tie gate + served B=8/16/32, GDN layer critical path | decode DRAM util @ b1 ctx32768: 0.30 (t77, random keys)
+STATUS: current item: gpqa10_b1 served eval (card sampling, 90 min cap) | started at: 2026-12-05T03:55Z | next item: a1 long-bucket defect (decode-built vs prefill-built 32K state), B=32 tie gate + served B=8/16/32, GDN layer critical path | decode DRAM util @ b1 ctx32768: 0.30 (t77, random keys)
 
 # Qwen4-35B-A3B on QB2 (1x4 Blackhole, TP=4)
 
@@ -52,8 +52,9 @@ recapture included). B=8/16/32 served and speeds during evals: pending.
 Generator path B=1 teacher-forced, scored against the v1 emulation bounds (doc/PRECISION.md "Generator-path accuracy"):
 reasoning KL 0.029 / top-1 96.6%, code 0.013 / 97.9%, agentic 0.170 / 87.6% (model-written tokens 0.014 / 95.8%), all
 short buckets in bounds. Open defects: long bucket (32768-33066) top-1 87.6% vs bound 94.05%, flat over 299 steps
-(points at the 32K prefill state); code user category 82.95% vs 83.73% (one token of 88). Rerun after the prefill
-pad-count question is settled.
+(points at the 32K prefill state); code user category 82.95% vs 83.73% (one token of 88). The generator-prefill P200 last-token KL change
+with padding (0.154 / 0.391 / 0.0225 at Sp 256 / 512 / 1024) is rounding variance at one sensitive position, not a pad
+leak (most-padded case best; per-layer GDN state pcc flat across Sp; QSA rows bit-identical across padding).
 
 ## 5. Evals vs the card
 gpqa10 / swe-short: pending (held until served decode after a prefill was sound; fixed 556291403ab). gpqa198 / swe100:
