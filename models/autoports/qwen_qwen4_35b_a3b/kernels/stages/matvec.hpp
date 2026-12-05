@@ -21,18 +21,6 @@
 #pragma once
 
 #include <cstdint>
-#include <type_traits>
-
-// X_PRE (optional const, Matvec x_pre; default absent = 0): the matvec's x is not an x_land epoch but h =
-// silu(sum_g d_g / 4) (bf16) of the GR W_down partials that land in L1 (CB_D, fp32 [TR, 32] tiles, tile g ND + k):
-// the NCRISC waits for the W_down writers (D_SEM >= D_TGT) and hands CB_D to the compute, which forms the KT x tiles
-// in CB_X (a static per-reader CB) before the matmuls (GR "mid on the W_up readers", tt/mk/gr_stage.py QMK_GR_MIDRD)
-namespace qmk_mv {
-template <class C, class = void>
-struct x_pre : std::false_type {};
-template <class C>
-struct x_pre<C, std::void_t<decltype(C::X_PRE)>> : std::bool_constant<(C::X_PRE != 0)> {};
-}  // namespace qmk_mv
 
 #if defined(COMPILE_FOR_BRISC)
 // ---------------------------------------------------------------------------------------------------------------
@@ -76,11 +64,7 @@ FORCE_INLINE void mv_io() {
     const uint32_t nred = get_arg_val<uint32_t>(C::RT + 6);
     constexpr uint32_t D0 = C::RT + 7;
 
-    if constexpr (qmk_mv::x_pre<C>::value) {  // the W_down partials landed (every writer signals once)
-        qmk::sem_wait_ge(C::D_SEM, C::D_TGT);
-        cb_reserve_back(C::CB_D, C::DN);
-        cb_push_back(C::CB_D, C::DN);
-    } else if constexpr (C::X_WAIT) {
+    if constexpr (C::X_WAIT) {
         qmk::sem_wait_ge(C::X_SEM, C::X_EPOCH);
         cb_reserve_back(C::CB_X, C::XCAP);
         cb_push_back(C::CB_X, C::XCAP);
@@ -176,7 +160,6 @@ FORCE_INLINE void mv_io() {
 #endif
 
 #if defined(COMPILE_FOR_TRISC)
-#include "api/compute/eltwise_unary/binop_with_scalar.h"
 // ---------------------------------------------------------------------------------------------------------------
 // compute. C: CB_X, XCAP, X_POP (1: last stage of the x epoch), CB_W, CAP, CH, NC, KT, FID (MathFidelity value),
 // CB_OUT, CB_PART, CB_OWN, CB_INBOX, RT. runtime args at RT: u0, u1, partials (owner) or 0
@@ -207,37 +190,6 @@ ALWI void mm_block(uint32_t in0, uint32_t in1, uint32_t i0, uint32_t i1, uint32_
     }
 #endif
 }
-// X_PRE: CB_X tile k = bf16(silu((d_0 + .. + d_{DG-1}) / 4)) of CB_D tiles g ND + k (fp32 DST, exact adds in order)
-template <class C>
-ALWI void x_pre_compute() {
-    cb_wait_front(C::CB_D, C::DN);
-    cb_reserve_back(C::CB_X, C::KT);
-    reconfig_full_operand_srca(C::CB_D);
-    pack_reconfig_data_format<true>(C::CB_X);
-    for (uint32_t k = 0; k < C::KT; ++k) {
-        tile_regs_acquire();
-        copy_init(C::CB_D);
-        copy_tile(C::CB_D, k, 0);
-        if constexpr (C::DG > 1) {
-            for (uint32_t g = 1; g < C::DG; ++g) {
-                copy_init(C::CB_D);
-                copy_tile(C::CB_D, g * C::ND + k, 1);
-                add_binary_tile_init();
-                add_binary_tile(0, 1, 0);
-            }
-        }
-        binop_with_scalar_tile_init();
-        mul_unary_tile(0, 0x3E800000u);  // x 0.25
-        silu_tile_init();
-        silu_tile(0);
-        tile_regs_commit();
-        tile_regs_wait();
-        pack_tile(0, C::CB_X);
-        tile_regs_release();
-    }
-    cb_push_back(C::CB_X, C::KT);
-    cb_pop_front(C::CB_D, C::DN);
-}
 }  // namespace qmk_mv
 
 template <class C>
@@ -247,24 +199,6 @@ FORCE_INLINE void mv_compute() {
     const uint32_t u1 = get_arg_val<uint32_t>(C::RT + 1);
     const uint32_t nred = get_arg_val<uint32_t>(C::RT + 2);
 
-    if constexpr (qmk_mv::x_pre<C>::value) {
-        qmk_mv::x_pre_compute<C>();
-        if constexpr (C::REINIT != 0) {  // the same unpack-to-DST + SFPU -> matmul sequence as the owner reduction
-            if constexpr (C::REINIT & 1) {
-                UNPACK((tensix_sync()));
-                UNPACK((llk_unpack_hw_configure<DST_ACCUM_MODE>(C::CB_W, C::CB_X)));
-            }
-            if constexpr (C::REINIT & 2) {
-                MATH((tensix_sync()));
-                MATH((llk_math_hw_configure<DST_ACCUM_MODE>(C::CB_W, C::CB_X)));
-            }
-            if constexpr (C::REINIT & 4) {
-                PACK((tensix_sync()));
-                PACK((llk_pack_hw_configure<DST_ACCUM_MODE>(C::CB_OUT)));
-                PACK((llk_pack_init<PackMode::Default>(C::CB_OUT)));
-            }
-        }
-    }
     reconfig_full_operand<SrcOrder::Reverse>(C::CB_X, C::CB_W);  // + tile geometry (tiny x tiles)
     qmk_mv::mm_init<F>(C::CB_X, C::CB_W, C::NC);
     cb_wait_front(C::CB_X, C::XCAP);

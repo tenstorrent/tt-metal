@@ -514,18 +514,9 @@ def add_gr_read(b, name: str, stream: GrStream, w: GrWeights, *, wdtype: str = "
     # all-reduce of a program uses one schedule: far_mk sets the fabric routes up once per launch)
     rd.ar_sched = "rs" if b.batch >= 8 else "mcast"
     dtiles = (16 if rd.ar_sched == "rs" else 10) if rd.sh else rd.dg * 9
-    # QMK_GR_MIDRD=1 (off by default): "mid on the W_up readers": the W_down partials of the h chunks (tiles 0..7 of
-    # every K group) also land on every reader (the d landing then spans the glue cores and the readers: one address),
-    # and W_up forms its x = silu(sum_g d_g / 4) there (Matvec x_pre), so W_up no longer waits on gr_mid + the h feed.
-    # The glue still computes and feeds h until its GLUE_H = 0 branch exists (the h epoch then has no matvec user)
-    rd.midrd = os.environ.get("QMK_GR_MIDRD", "0") == "1"
-    if rd.midrd:
-        assert not rd.sh, "QMK_GR_MIDRD: replicated GR only"
-        assert tr <= 8, f"QMK_GR_MIDRD: d landing on every reader ({dtiles} fp32 tiles of {tr} rows)"
-    dcores = list(cores) + ([tuple(c) for c in b.readers.cores] if rd.midrd else [])
-    dkey, ukey = ("d", tuple(dcores), dtiles, tr), ("u", tuple(cores), lay.NT, tr)
+    dkey, ukey = ("d", tuple(cores), dtiles, tr), ("u", tuple(cores), lay.NT, tr)
     if dkey not in lands:
-        lands[dkey] = b.l1_sharded(dcores, [tr, dtiles * 32], "fp32", tile_rows=tr)
+        lands[dkey] = b.l1_sharded(cores, [tr, dtiles * 32], "fp32", tile_rows=tr)
     if ukey not in lands:
         lands[ukey] = b.l1_sharded(cores, [tr, lay.NT * 32], "fp32", tile_rows=tr)
     rd.dland, rd.uland = lands[dkey], lands[ukey]
@@ -541,13 +532,11 @@ def add_gr_read(b, name: str, stream: GrStream, w: GrWeights, *, wdtype: str = "
     wd = w.down.float().T
     if rd.inject:
         wd = torch.cat([wd, w.inject.float().T], 1)  # [8192, 260]
-    od = OutL1(list(dcores), rd.dland, f"gr_d_{name}")
+    od = OutL1(list(cores), rd.dland, f"gr_d_{name}")
     nd = wd.shape[1] // 32 + (wd.shape[1] % 32 > 0)  # 9 (8 h chunks + inj) or 8
     # compact OutL1 destinations (n0, n1, absolute): core s < 8: tiles s .. nd-1 (its h chunk s .. the inj tile,
     # contiguous); the others: the last tile (inj; unused without inj); tile n always lands at dland + n tb
     od.dests = [(s, nd, True) for s in range(8)] + [(nd - 1, nd, True)] * (NG - 8)
-    if rd.midrd:  # every reader: the h chunks' tiles 0..7 (of every K group)
-        od.dests += [(0, 8, True)] * (len(dcores) - NG)
     if rd.xl:  # group g's partial of tile n at dland tile g nd + n
         od.dests = [(a, z, True, rd.dg) for a, z, _ in od.dests]  # grouped: tiles [g nd + a, g nd + z) of every g
     rd.d_nt = nd
@@ -579,9 +568,8 @@ def add_gr_read(b, name: str, stream: GrStream, w: GrWeights, *, wdtype: str = "
         wu = w.up.float().T[:, _up_perm(NG, lay.T)]  # [256, 8192] core-major: core s takes tiles s NT .. s NT + NT - 1
     NT = lay.NT
     ou.dests = [(s * NT, s * NT + NT, False) for s in range(NG)]  # core s: its NT tiles at uland
-    xpre = dict(land=rd.dland, out=od, dg=rd.dg, nd=nd) if rd.midrd else None
     rd.mv_up = b.add(Matvec(f"{name}_up", wu, rd.feeds["h"]["feed"], wdtype=wdtype, out_dtype="fp32", out=ou,
-                            fidelity=fidelity, x_pre=xpre))  # fmt: skip
+                            fidelity=fidelity))  # fmt: skip
     rd.sem_u, rd.tgt_u = b.sem(ou.sem_key, cores), ou.targets[cores[0]]
     rd.feeds["x"] = feed("x", H, 0 if rd.sh else NG)
     if rd.sh:
