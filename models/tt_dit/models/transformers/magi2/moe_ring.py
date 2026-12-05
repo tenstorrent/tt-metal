@@ -85,7 +85,9 @@ MR = {"on": os.environ.get("MAGI2_R2_MRING", "0") == "1", "calls": 0,
       # separate combine cores: the two directions' items in arrival order
       "dyn": int(os.environ.get("MAGI2_MRING_DYN", "0")),
       # separate cores: from step join on (> 0), the expert cores join the combine after their last deal
-      "join": int(os.environ.get("MAGI2_MRING_JOIN", "0"))}  # fmt: skip
+      "join": int(os.environ.get("MAGI2_MRING_JOIN", "0")),
+      # join: the expert cores' combine x rows in their gate / up weight CB (frees 112 KB of L1: experts at mt 12)
+      "gush": int(os.environ.get("MAGI2_MRING_GUSH", "0"))}  # fmt: skip
 SEM_X, SEM_AF, SEM_AB, SEM_Y, SEM_YDONE = 0, 1, 2, 3, 4
 CB_WSOFF, CB_RSCR = 12, 11
 CC_XRM, CC_W, CC_META, CC_SCR, CC_X, CC_OUT = 0, 1, 2, 3, 4, 16
@@ -212,7 +214,7 @@ def moe_ring(layout, x_heads: ttnn.Tensor, r2_all: ttnn.Tensor, xri: ttnn.Tensor
         c = {**c, "mt": MR["mt"]}  # (L1: the combine's buffers share the cores)
     if MR["emt"]:
         c = {**c, "mt": MR["emt"]}
-    key = ("mring", id(mesh), str(linear_fidelity()), split, MR["merged"], MR["join"], MR["cbuf"], MR["lag"], MR["prow0"], MR["pslow"], MR["crows"], pbuf is not None, MR["rsplit"], MR["mlast"], MR["cfid"], MR["dyn"], cst is not None, MR["hopg"], MR["ne"], MR["slots"], MR["ccols"], rc, MR["bank"], MR["fast"], int(bool(MR["stamp"])), hl, n, d, y_rows, pr, top_k, p_chunks,
+    key = ("mring", id(mesh), str(linear_fidelity()), split, MR["merged"], MR["join"], MR["gush"], MR["cbuf"], MR["lag"], MR["prow0"], MR["pslow"], MR["crows"], pbuf is not None, MR["rsplit"], MR["mlast"], MR["cfid"], MR["dyn"], cst is not None, MR["hopg"], MR["ne"], MR["slots"], MR["ccols"], rc, MR["bank"], MR["fast"], int(bool(MR["stamp"])), hl, n, d, y_rows, pr, top_k, p_chunks,
            info.shape[-1], tuple(sorted((k, v) for k, v in c.items())), expert_kernel._layouts(io))  # fmt: skip
     hit = _PROGS.get(key)
     if hit is None:
@@ -446,9 +448,12 @@ def _build(layout, io, hl, n, d, r_rows, rf, pr, p_chunks, top_k, pack1, c, cst=
     if join:  # a70 s24: the expert cores' combine of the joined steps (merged-style CBs and fragments on them)
         ec_ = expert_cores
         xs_e = mt_max >= slots_k
-        ce = (17, 18, 19, 20, CB_X if xs_e else 21, 22)
+        # gush: the combine's x rows in the experts' gate / up weight CB (free once the experts are done; L1 for mt 12)
+        gush = bool(MR["gush"]) and c["wbuf"] * dt * 2 * nb >= slots_k * dt
+        ce = (CB_GU if gush else 17, 18, 19, 20, CB_X if xs_e else 21, 22)
+        if not gush:
+            cbs.append(cb(ce[0], slots_k * dt, ttnn.bfloat16, BF16_TILE, ec_))
         cbs += [
-            cb(ce[0], slots_k * dt, ttnn.bfloat16, BF16_TILE, ec_),
             cb(ce[1], slots_k, ttnn.float32, F32_TILE, ec_),
             cb(ce[2], 2, ttnn.uint32, 64, ec_),
             cb(ce[3], 1, ttnn.uint32, rounded(scr), ec_),

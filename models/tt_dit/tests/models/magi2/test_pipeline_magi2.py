@@ -1091,10 +1091,11 @@ def test_moe_r2_step_time(mesh_device):
 
         from models.tt_dit.models.transformers.magi2 import moe_ring as mrmod
 
-        _mm = re.search(r"mring((?:[cpfbsgemtdlrwyqhkzoj]\d+)*)$", name)
+        _mm = re.search(r"mring((?:[cpfbsgemtdlrwyqhkzoju]\d+)*)$", name)
         mrmod.MR["on"] = _mm is not None
         if _mm:
-            _opts = dict((k, int(v)) for k, v in re.findall(r"([cpfbsgemtdlrwyqhkzoj])(\d+)", _mm.group(1)))
+            _opts = dict((k, int(v)) for k, v in re.findall(r"([cpfbsgemtdlrwyqhkzoju])(\d+)", _mm.group(1)))
+            mrmod.MR["gush"] = _opts.get("u", 0)  # a70 s24 u1: join, combine x rows in the experts' weight CB
             mrmod.MR["join"] = _opts.get("j", 0)  # a70 s24 j<k>: expert cores join the combine from step k
             mrmod.MR["dyn"] = _opts.get("o", 0)  # a70 s24 o1: combine items of both directions in arrival order
             mrmod.MR["cfid"] = _opts.get("z", 4)  # a70 s24 z2: combine at HiFi2
