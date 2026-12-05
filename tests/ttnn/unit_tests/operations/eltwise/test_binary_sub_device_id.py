@@ -69,14 +69,14 @@ def test_binary_tensor_tensor_with_sub_device_id(device, op_fn, op_name, sub_dev
         teardown_sub_device(device, sub_device_manager)
 
 
+# 32 tile rows spread a full-grid tilize past the cores of either sub-device; 1000x60 needs padding.
+@pytest.mark.parametrize("shape", [[1, 1, 1024, 64], [1, 1, 1000, 60]])
 @pytest.mark.parametrize("row_major_input", ["a", "b"])
 @pytest.mark.parametrize("sub_device_idx", [0, 1])
 @skip_for_slow_dispatch()
-def test_binary_mixed_layout_with_sub_device_id(device, row_major_input, sub_device_idx):
+def test_binary_mixed_layout_with_sub_device_id(device, shape, row_major_input, sub_device_idx):
     """The ROW_MAJOR input is tilized on the requested sub-device."""
     torch.manual_seed(0)
-    # 32 tile rows spread a full-grid tilize past the cores of either sub-device.
-    shape = [1, 1, 1024, 64]
 
     sub_device_manager = setup_sub_device(device)
     try:
@@ -90,6 +90,38 @@ def test_binary_mixed_layout_with_sub_device_id(device, row_major_input, sub_dev
 
         result = ttnn.add(tt_a, tt_b, sub_device_id=ttnn.SubDeviceId(sub_device_idx))
 
+        assert torch.allclose(torch_a + torch_b, ttnn.to_torch(result), atol=0.1, rtol=0.01)
+    finally:
+        teardown_sub_device(device, sub_device_manager)
+
+
+@pytest.mark.parametrize("sub_device_idx", [0, 1])
+@skip_for_slow_dispatch()
+def test_binary_row_major_sharded_interleaved_output_with_sub_device_id(device, sub_device_idx):
+    """The final untilize of a result two tile rows tall runs on the requested sub-device."""
+    torch.manual_seed(0)
+    shape = [1, 1, 64, 32]
+    memory_config = ttnn.create_sharded_memory_config(
+        shape=(32, 32),
+        core_grid=ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(4, 0), ttnn.CoreCoord(4, 1))}),
+        strategy=ttnn.ShardStrategy.HEIGHT,
+        orientation=ttnn.ShardOrientation.ROW_MAJOR,
+        use_height_and_width_as_shard_shape=True,
+    )
+    sub_device_manager = setup_sub_device(device, local_l1_size=128 * 1024)
+    try:
+        torch_a = torch.randn(shape, dtype=torch.bfloat16)
+        torch_b = torch.randn(shape, dtype=torch.bfloat16)
+        tt_a, tt_b = (
+            ttnn.from_torch(t, layout=ttnn.ROW_MAJOR_LAYOUT, memory_config=memory_config, device=device)
+            for t in (torch_a, torch_b)
+        )
+
+        result = ttnn.add(
+            tt_a, tt_b, memory_config=ttnn.DRAM_MEMORY_CONFIG, sub_device_id=ttnn.SubDeviceId(sub_device_idx)
+        )
+
+        assert result.layout == ttnn.ROW_MAJOR_LAYOUT
         assert torch.allclose(torch_a + torch_b, ttnn.to_torch(result), atol=0.1, rtol=0.01)
     finally:
         teardown_sub_device(device, sub_device_manager)

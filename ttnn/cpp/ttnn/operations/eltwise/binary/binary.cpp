@@ -16,6 +16,7 @@
 #include <tt-metalium/data_formats/tile_constants.hpp>
 #include "ttnn/operations/data_movement/fill_pad/fill_pad.hpp"
 #include "ttnn/operations/data_movement/repeat/repeat.hpp"
+#include "ttnn/operations/data_movement/untilize_with_unpadding/untilize_with_unpadding.hpp"
 #include "ttnn/operations/eltwise/binary/common/binary_op_utils.hpp"
 #include "ttnn/operations/eltwise/binary_ng/device/binary_ng_device_operation.hpp"
 #include "ttnn/operations/eltwise/unary/unary.hpp"
@@ -978,8 +979,9 @@ inline auto invoke_binary_ng_impl(
     // format, so such an input is widened to BFLOAT16 first.
     auto resolved_sub_core_grids = sub_core_grids;
     if (sub_device_id.has_value()) {
-        resolved_sub_core_grids =
-            lhs_eff.device()->worker_cores(tt::tt_metal::HalProgrammableCoreType::TENSIX, *sub_device_id);
+        auto* device = lhs_eff.device();
+        TT_FATAL(device != nullptr, "Operands to binary op need to be allocated in buffers on device!");
+        resolved_sub_core_grids = device->worker_cores(tt::tt_metal::HalProgrammableCoreType::TENSIX, *sub_device_id);
     }
     const auto tiled_a = operations::binary::detail::to_layout(lhs_eff, Layout::TILE, resolved_sub_core_grids);
     const bool is_div = binary_op_type == operations::binary::BinaryOpType::DIV;
@@ -1047,6 +1049,16 @@ inline auto invoke_binary_ng_impl(
     // since there's no consensus here, avoiding the conversion if we have an excuse to is likely the best option
     // since it leads to better perf
     if (input_a_rm and input_b_rm) {
+        // untilize on a sub_core_grids takes one tile row; untilize_with_unpadding spreads any height over the grid.
+        const auto& shape = result.logical_shape();
+        if (resolved_sub_core_grids.has_value() && !result.is_sharded() && shape.rank() >= 2 &&
+            shape == result.padded_shape()) {
+            Shape end(ttsl::SmallVector<uint32_t>(shape.rank(), 0));
+            for (size_t i = 0; i < shape.rank(); ++i) {
+                end[i] = shape[i] - 1;
+            }
+            return ttnn::untilize_with_unpadding(result, end, std::nullopt, true, resolved_sub_core_grids);
+        }
         return operations::binary::detail::to_layout(result, Layout::ROW_MAJOR, resolved_sub_core_grids);
     }
 
