@@ -68,8 +68,14 @@ class StateSpec:
     residual: tuple[Buf, ...]
 
     @classmethod
-    def from_config(cls, cfg: Qwen4Config, *, users: int = 32, context: int = 8192, tp: int = 4) -> "StateSpec":
+    def from_config(
+        cls, cfg: Qwen4Config, *, users: int = 32, context: int = 8192, tp: int = 4, live: int | None = None
+    ) -> "StateSpec":
+        """``live`` = B live users (default ``users``): the GDN state / ring rows are B (the QSA pool, PLE ring and residual stay the 32-row carrier)."""
         pc = cfg.per_chip(tp)
+        live = users if live is None else live
+        if not 1 <= live <= users:
+            raise ValueError(f"live users {live} outside 1..{users}")
         g, q = pc.gdn, pc.qsa
         if users % q.dp:
             raise ValueError(f"users {users} do not split over dp {q.dp}")
@@ -79,8 +85,8 @@ class StateSpec:
         kv_row = 2 * cfg.qsa_head_dim * q.kv_heads_per_chip  # [V|K] of the chip's kv head(s)
         hid, br = cfg.hidden_size, cfg.residual_branches
         gdn = (
-            Buf("gdn_state", (users, *g.state_shape), "fp32", "tile"),
-            *(Buf(f"gdn_ring{i}", (1, 1, users, g.qkv_width), "bf16", "tile") for i in range(GDN_RING_SLOTS)),
+            Buf("gdn_state", (live, *g.state_shape), "fp32", "tile"),
+            *(Buf(f"gdn_ring{i}", (1, 1, live, g.qkv_width), "bf16", "tile") for i in range(GDN_RING_SLOTS)),
         )
         qsa = (
             Buf("qsa_kv", (1, qusers, ctx, kv_row), "bf16", "rm"),

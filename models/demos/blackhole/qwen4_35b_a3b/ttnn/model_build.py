@@ -48,6 +48,15 @@ def layer_impl():
         ) from e
 
 
+def hc_wdtype() -> str:
+    """Precision lever L1 (default ON, b5-model RESULT.md section 8 gate: dNLL +0.0001 CI [-0.0041, +0.0045], KL 0.0265, -0.62 ms/step): the bf16 HC
+    weight files are cast to bfp8 at load (``gr_read`` wdtype); ``QWEN4_HC_WDTYPE=bf16`` keeps them bf16."""
+    value = os.environ.get("QWEN4_HC_WDTYPE", "bf8")
+    if value not in ("bf16", "bf8"):
+        raise ValueError(f"QWEN4_HC_WDTYPE must be bf16 or bf8, got {value!r}")
+    return value
+
+
 # ------------------------------------------------------------------------------------------------ parts
 class _Embedding(eh.TokenEmbedding):
     """``TokenEmbedding`` over a table already on the device (the converter file), no upload."""
@@ -126,7 +135,12 @@ class FileParts:
         self.emb = _Embedding(mesh, ttnn.reshape(table, (cfg.vocab_size, cfg.hidden_size)))
         mixer = HCStock(mesh, mixer_host_weights(g, build.chip), eh.MIXER_P1 if o.mixer == "p1" else eh.MIXER_P0)
         self.head = FileHead(mesh, mixer, ld.load("global", "lm_head"), lm_dtype=o.lm_dtype)
-        self.devices = 4  # chips of the TP4 design: width of the gathered candidate rows is devices * 16
+        self.devices = getattr(
+            o, "ring_devices", 4
+        )  # chips of the ring: width of the gathered candidate rows is devices * 16
+        self.multi = (
+            int(mesh.get_num_devices()) > 1
+        )  # a real multi-device mesh (b5-ringlite): host reads take device 0's copy
         self.consts = gt.ResolveConstants(mesh, cfg, self.devices)
         self.ple = self.ple_host = None
         if with_ple and cfg.ple_layers:
@@ -207,10 +221,14 @@ class FileParts:
     def copy_into(self, src, dst):
         ttnn.copy(src, dst)
 
+    def _t0(self, t) -> torch.Tensor:
+        """Host copy of a (replicated) device tensor; on a multi-device mesh device 0's shard (to_torch needs a composer there)."""
+        return ttnn.to_torch(ttnn.get_device_tensors(t)[0] if self.multi else t)
+
     def read_tokens(self, token_row, cand, chip: int) -> torch.Tensor:
         if self.can_resolve(cand):  # gathered rows of all chips: the resolved global ids
-            return ttnn.to_torch(token_row).float().reshape(-1)[: self.users].long()
-        packed = ttnn.to_torch(cand).float().reshape(self.users, -1)  # slice mode: this chip's candidates only
+            return self._t0(token_row).float().reshape(-1)[: self.users].long()
+        packed = self._t0(cand).float().reshape(self.users, -1)  # slice mode: this chip's candidates only
         return packed[:, 1].long() + chip * self.cfg.per_chip(4).vocab_per_chip
 
     # ---- lagged token read (decode_pipelined): enqueue the D2H after the launches, wait on an event later
@@ -221,6 +239,8 @@ class FileParts:
     def read_tokens_finish(self, pending) -> torch.Tensor:
         host, event = pending
         ttnn.event_synchronize(event)
+        if self.multi:  # first device's copy (replicated)
+            host = ttnn.get_device_tensors(host)[0]
         return ttnn.to_torch(host).float().reshape(-1)[: self.users].long()
 
 
@@ -279,10 +299,15 @@ class ConverterLayer:
         self.L, self.index, self.cfg = L, spec.index, cfg
         unit = L.Unit(spec.index, b.weights_root)
         layout = b.shared.setdefault("gr_layout", L.grr.Layout(mesh))
-        self.hc = {w: L.Hc(mesh, unit, w, layout) for w in ("attn", "mlp")}
+        self.hc = {w: L.Hc(mesh, unit, w, layout, hc_wdtype()) for w in ("attn", "mlp")}
         if self.kind == "gdn":
             aux = ttnn.DRAM_MEMORY_CONFIG if os.environ.get("QWEN4_GDN_RING_DRAM") else ttnn.L1_MEMORY_CONFIG
-            self.mix = L.GdnShard(mesh, unit, chip, aux=aux)
+            n_dram = int(
+                os.environ.get("QWEN4_GDN_RING_DRAM_N", "0")
+            )  # only the first N GDN layers keep their aux in DRAM (L1 headroom for the ring's CCL)
+            if n_dram and sum(cfg.layer_types[i] == "linear_attention" for i in range(spec.index)) < n_dram:
+                aux = ttnn.DRAM_MEMORY_CONFIG
+            self.mix = L.GdnShard(mesh, unit, chip, aux=aux, rows=b.opts.live)
         else:
             self.cos, self.sin = _rope_tables(cfg, b.opts.context + 256)
             self.mix = L.QsaShard(
@@ -292,6 +317,7 @@ class ConverterLayer:
                 chip,
                 ctx=b.opts.context + 128,
                 users=b.opts.users // 2,
+                live_total=b.opts.live,
             )
         self.owns_inputs = True
         if self.kind == "qsa" and b.opts.share_qsa_inputs:
@@ -303,6 +329,34 @@ class ConverterLayer:
         self.moe_shard = L.MoeShard(mesh, unit, cfg, chip)
         share_experts_workspace(b, self.moe_shard.se)
         moe_front_flag.share_outputs(b, self.moe_shard.blk)
+
+    # ---- WP2 (MTP k=1): two rows per user ------------------------------------------------------------------------------------------------
+    def enable_rows2(self, shift, shared):
+        """``shared`` = ``BuildContext.shared`` of the model: the scratch gdn out and the pass-2 QSA inputs are shared across layers."""
+        chip = self.mix.chip
+        if self.kind == "gdn":
+            from models.demos.blackhole.qwen4_35b_a3b import gdn_dims as D
+
+            out2 = shared.get("gdn_out2")
+            if out2 is None:
+                out2 = shared["gdn_out2"] = ttnn.from_torch(
+                    torch.zeros(1, 1, 32, D.VALUE_WIDTH), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
+                    device=self.mix.mesh, memory_config=ttnn.L1_MEMORY_CONFIG,
+                )  # fmt: skip
+            self.mix.enable_rows2(shift, out2)
+        else:
+            self.mix.enable_rows2(shift, shared.setdefault(("qsa_inputs2", chip), {}))
+
+    def mixer2(self, block, ctx):
+        return self.mix.mixer_rows2(block, ctx.gdn_phase) if self.kind == "gdn" else self.mix.mixer_rows2(block)
+
+    def set_position2(self, pos):
+        if self.kind == "qsa" and self.owns_inputs:
+            self.mix.set_pos2(pos, self.cos, self.sin)
+
+    def restore_rows2(self):
+        if self.kind == "gdn":
+            self.mix.restore_rows2()
 
     def hc_read(self, which, R):
         return self.hc[which].read(R)

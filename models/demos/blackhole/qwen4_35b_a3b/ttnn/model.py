@@ -41,6 +41,7 @@ Layers are built by ONE factory (``layer_factory(spec) -> DeviceLayer``; default
 
 from __future__ import annotations
 
+import os
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Generator, Sequence
@@ -53,9 +54,17 @@ USERS = 32  # one tile row of decode users
 
 
 # ------------------------------------------------------------------------------------------------ options, positions, stages
+def _live_default() -> int:
+    """``QWEN4_B``: number of live users B (1..``USERS``); default = every lane live = today's B=32 behaviour."""
+    return int(os.environ.get("QWEN4_B", USERS))
+
+
 @dataclass
 class ModelOptions:
-    users: int = USERS
+    users: int = USERS  # rows of the carrier tile (the residual / every kernel is 32 rows wide)
+    live: int = field(
+        default_factory=_live_default
+    )  # B live users (rows 0..B-1, the rest dead rows fed token 0): GDN state / ring / gdn_step lanes = B, QSA lanes beyond B masked to zero
     context: int = 8192  # QSA KV capacity per user = context + 128 (ttnn/state.py)
     split_trace: bool = True  # A | P | B traces (17 variants) vs one trace per (pos mod 4, pos mod 9) (36)
     use_trace: bool = True
@@ -74,6 +83,33 @@ class ModelOptions:
     ple_advise: bool = (
         True  # pread mode: posix_fadvise(WILLNEED) every row first (cold table; ~0.1 ms when the table is resident)
     )
+    # ---- B5-RINGLITE: devices of the ring the candidate gather spans (4 = the TP4 design; 2 = the pair run, ttnn/mesh_slices.py) --------
+    ring_devices: int = 4
+
+    def __post_init__(self):
+        if not 1 <= self.live <= self.users:
+            raise ValueError(f"live users B must be in 1..{self.users}, got {self.live}")
+
+    @property
+    def bconfig(self):
+        """b2-tinytile's :class:`BConfig` for the live users (``rows_tile`` / ``dead_rows`` / ``stock_mm_tile``); B in {4, 8, 16, 32} only."""
+        from models.demos.blackhole.qwen4_35b_a3b.ttnn.bconfig import BConfig
+
+        return BConfig(users=self.live)
+
+    @classmethod
+    def best(cls, **kw) -> "ModelOptions":
+        """The best known single-slice / ring decode config (b5-hostgap + the final validation): ``device_feed`` + ``early_positions`` + ``ple_mode=mmap``
+        (bit-identical to the plain step; pair with ``SliceGatherHooks`` or ``RingHooks`` and ``generate(pipelined=True)``). Every field stays
+        overridable: by keyword, or by env (``QWEN4_DEVICE_FEED`` / ``QWEN4_EARLY_POSITIONS`` = 0|1, ``QWEN4_PLE_MODE`` = pread|mmap).
+        The class defaults stay OFF (lockstep harness, tests with fakes)."""
+        import os
+
+        env = os.environ.get
+        kw.setdefault("device_feed", env("QWEN4_DEVICE_FEED", "1") == "1")
+        kw.setdefault("early_positions", env("QWEN4_EARLY_POSITIONS", "1") == "1")
+        kw.setdefault("ple_mode", env("QWEN4_PLE_MODE", "mmap"))
+        return cls(**kw)
 
 
 @dataclass(frozen=True)
@@ -194,16 +230,20 @@ class RingHooks(Hooks):
     """Ring mode on a 1x4 ``FABRIC_1D_RING`` mesh (``ttnn.set_fabric_config`` before ``open_mesh_device``): stock all_reduce of the [32,2048] partial
     (15.4 us, b0) and all_gather of the candidate rows on dim 3. WRITTEN, NOT TESTED (chip 1 wedged: no ring)."""
 
-    def __init__(self, cluster_axis: int = 1, topology=None):
+    def __init__(self, cluster_axis: int = 1, topology=None, reduce_memory_config=None):
         import ttnn
 
         self.axis = cluster_axis
         self.topology = ttnn.Topology.Ring if topology is None else topology
+        # output memory config of the all_reduce (None = the input's): the model's L1 is full (the GDN step's static CBs sit right above the
+        # persistent buffers), so the reduced block of the ring (and the reduce's intermediates) go to DRAM (b0: DRAM 16.2 us vs L1 17.3 us)
+        self.reduce_mc = reduce_memory_config
 
     def allreduce(self, partial, seam: Seam):
         import ttnn
 
-        return ttnn.all_reduce(partial, cluster_axis=self.axis, topology=self.topology)
+        kw = {} if self.reduce_mc is None else dict(memory_config=self.reduce_mc)
+        return ttnn.all_reduce(partial, cluster_axis=self.axis, topology=self.topology, **kw)
 
     def candidate_gather(self, candidates, seam: Seam):
         import ttnn
@@ -359,6 +399,9 @@ class Qwen4Model:
             reduced = yield Seam("allreduce", i, "mlp", partial)
             R = layer.hc_write("mlp", reduced, R, coef)
         if st.head:
+            self.R_head = (
+                R  # the 4H residual after the last layer, BEFORE the final mixer (the MTP draft's hidden input)
+            )
             logits = p.head_logits(R)
             cand = p.tail(logits)
             gathered = yield Seam("candidate_gather", -1, "", cand)
@@ -559,8 +602,8 @@ class Qwen4Model:
         advance together, so they share the position (phase aligned). Dead lanes (fewer prompts than users) feed token 0.
         """
         n = len(prompts)
-        if not 0 < n <= self.opts.users:
-            raise ValueError(f"1..{self.opts.users} prompts, got {n}")
+        if not 0 < n <= self.opts.live:
+            raise ValueError(f"1..{self.opts.live} prompts (live users B), got {n}")
         if any(len(p) == 0 for p in prompts):
             raise ValueError("empty prompt")
         longest = max(len(p) for p in prompts)

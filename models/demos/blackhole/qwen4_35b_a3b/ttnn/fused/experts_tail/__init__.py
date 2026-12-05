@@ -30,6 +30,9 @@ STOCK_WRITER = _RED + "deepseek_moe_fast_reduce_nc/device/kernels/deepseek_moe_f
 TILE = 32
 TILE_BYTES = 2048
 ROW_BYTES = 16  # one routing row = top_k (8) u16, the L1-aligned page of the routing shards
+# B5-RINGLITE: ``local_lo`` is a COMPILE-time arg of the reader, so a mesh whose devices hold different expert slices needs one program per
+# device (a MeshProgramDescriptor). ``ttnn/mesh_slices.py`` sets this to the per-device first owned expert (mesh column order); None = SPMD.
+PER_DEVICE_LOCAL_LO: list[int] | None = None
 
 
 def trim_constant(trim: float) -> int:
@@ -109,39 +112,55 @@ class RoutedTail:
                 ]
                 writer_rt[x][y] = [c, c + n, 0, c, self.out.buffer_address()]
                 compute_rt[x][y] = [c]
-        reader_ct = [cb_act, cb_scores, cb_rm, g.tokens, g.top_k, self.wt, g.local_lo, g.local_experts]
-        reader_ct += [trim_constant(self.trim), 1 if self.with_shared else 0, ROW_BYTES]
-        for t in (stack, idx_l1, scores_l1, shared):
-            reader_ct += ttnn.TensorAccessorArgs(t).get_compile_time_args()
+
+        def reader_ct_for(local_lo):
+            ct = [cb_act, cb_scores, cb_rm, g.tokens, g.top_k, self.wt, local_lo, g.local_experts]
+            ct += [trim_constant(self.trim), 1 if self.with_shared else 0, ROW_BYTES]
+            for t in (stack, idx_l1, scores_l1, shared):
+                ct += ttnn.TensorAccessorArgs(t).get_compile_time_args()
+            return ct
+
         writer_ct = [cb_out, TILE_BYTES, n, self.wt, self.wt, 1, TILE_BYTES]
         writer_ct += ttnn.TensorAccessorArgs(self.out).get_compile_time_args()
         compute_ct = [1, kt, kt, cb_act, cb_scores, cb_out, n, self.wt, 1]
         dm = ttnn.DataMovementConfigDescriptor
-        kernels = [
-            ttnn.KernelDescriptor(
-                kernel_source=str(KERNEL_DIR / "xt_reader.cpp"),
-                core_ranges=self.cores,
-                compile_time_args=reader_ct,
-                runtime_args=reader_rt,
-                config=dm(processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_0),
-            ),
-            ttnn.KernelDescriptor(
-                kernel_source=STOCK_WRITER,
-                core_ranges=self.cores,
-                compile_time_args=writer_ct,
-                runtime_args=writer_rt,
-                config=dm(processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_1),
-            ),
-            ttnn.KernelDescriptor(
-                kernel_source=STOCK_COMPUTE,
-                core_ranges=self.cores,
-                compile_time_args=compute_ct,
-                runtime_args=compute_rt,
-                defines=[("FP32_DEST_ACC_EN", "1")],
-                config=ttnn.ComputeConfigDescriptor(
-                    math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False
+
+        def program_for(local_lo):
+            kernels = [
+                ttnn.KernelDescriptor(
+                    kernel_source=str(KERNEL_DIR / "xt_reader.cpp"),
+                    core_ranges=self.cores,
+                    compile_time_args=reader_ct_for(local_lo),
+                    runtime_args=reader_rt,
+                    config=dm(processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_0),
                 ),
-            ),
-        ]
-        program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
-        return ttnn.generic_op([stack, idx_l1, scores_l1, shared, self.out], program)
+                ttnn.KernelDescriptor(
+                    kernel_source=STOCK_WRITER,
+                    core_ranges=self.cores,
+                    compile_time_args=writer_ct,
+                    runtime_args=writer_rt,
+                    config=dm(processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_1),
+                ),
+                ttnn.KernelDescriptor(
+                    kernel_source=STOCK_COMPUTE,
+                    core_ranges=self.cores,
+                    compile_time_args=compute_ct,
+                    runtime_args=compute_rt,
+                    defines=[("FP32_DEST_ACC_EN", "1")],
+                    config=ttnn.ComputeConfigDescriptor(
+                        math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False
+                    ),
+                ),
+            ]
+            return ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
+
+        io = [stack, idx_l1, scores_l1, shared, self.out]
+        if PER_DEVICE_LOCAL_LO is None:
+            return ttnn.generic_op(io, program_for(g.local_lo))
+        mpd = ttnn.MeshProgramDescriptor()
+        for col, lo in enumerate(
+            PER_DEVICE_LOCAL_LO
+        ):  # mesh (1, N): device column col holds the experts [lo, lo + local_experts)
+            m = ttnn.MeshCoordinate(0, col)
+            mpd[ttnn.MeshCoordinateRange(m, m)] = program_for(lo)
+        return ttnn.generic_op(io, mpd)

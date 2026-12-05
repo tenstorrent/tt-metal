@@ -10,10 +10,11 @@ from pathlib import Path
 import pytest
 import torch
 
+ROOT = (
+    "/home/ttuser/ssinghal/qwen4_weights_dev/full_chain_1"  # chain-order QSA store (the older stores are legacy order)
+)
 pytestmark = pytest.mark.skipif(
-    not (
-        Path(os.environ.get("QWEN4_LAYER0_WEIGHTS", "/home/ttuser/ssinghal/qwen4_weights_dev/b4_layer0")) / "layer00"
-    ).is_dir(),
+    not (Path(os.environ.get("QWEN4_LAYER0_WEIGHTS", ROOT)) / "layer00").is_dir(),
     reason="converter output for layer 0 absent",
 )
 
@@ -29,9 +30,9 @@ def world():
     from models.demos.blackhole.qwen4_35b_a3b.checkpoint import Qwen4Checkpoint
     from models.demos.blackhole.qwen4_35b_a3b.convert import store  # noqa: F401  (mock cluster env: host-only ttnn)
     from models.demos.blackhole.qwen4_35b_a3b.ttnn.hcdense_consts import SNAPSHOT
-    from models.demos.blackhole.qwen4_35b_a3b.ttnn.layer import WEIGHTS_DEV, Unit  # noqa: E402
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn.layer import Unit  # noqa: E402
 
-    return Qwen4Checkpoint(SNAPSHOT), Unit(0, Path(os.environ.get("QWEN4_LAYER0_WEIGHTS", WEIGHTS_DEV)))
+    return Qwen4Checkpoint(SNAPSHOT), Unit(0, Path(os.environ.get("QWEN4_LAYER0_WEIGHTS", ROOT)))
 
 
 def test_device_view_shards_sum_to_the_original_layer(world):
