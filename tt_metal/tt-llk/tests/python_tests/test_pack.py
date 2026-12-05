@@ -20,7 +20,7 @@ from helpers.constraints import (
     get_valid_dest_indices,
 )
 from helpers.data_format_inference import infer_data_formats, unpacks_to_dest
-from helpers.format_config import DataFormat
+from helpers.format_config import DataFormat, InputOutputFormat
 from helpers.golden_generators import (
     FACES_PER_TILE,
     TILE_DIMENSIONS,
@@ -470,6 +470,30 @@ def test_pack_block(
 @pytest.mark.llk_sweep  # study sweep: LLK_SWEEP_ALL=1 or LLK_SWEEP_STRIDE=n runs it
 @skip_for_wormhole
 @parametrize(**PACK_BLOCK_SWEEP)
+def test_pack_block_w(
+    formats,
+    dest_acc,
+    input_dimensions,
+    relu_type,
+    dest_sync,
+    dest_index,
+):
+    """The W offset block packs: one output address programmed up front, a call moves it with the packer W counter."""
+    test_pack(
+        formats,
+        dest_acc,
+        input_dimensions,
+        relu_type,
+        dest_sync,
+        dest_index,
+        pack_block=3,
+    )
+
+
+@pytest.mark.nightly
+@pytest.mark.llk_sweep  # study sweep: LLK_SWEEP_ALL=1 or LLK_SWEEP_STRIDE=n runs it
+@skip_for_wormhole
+@parametrize(**PACK_BLOCK_SWEEP)
 def test_pack_block_plain(
     formats,
     dest_acc,
@@ -487,6 +511,71 @@ def test_pack_block_plain(
         dest_sync,
         dest_index,
         pack_block=5,
+    )
+
+
+@skip_for_wormhole
+@parametrize(
+    formats=input_output_formats([DataFormat.Float16_b, DataFormat.Float32]),
+    dest_acc=[DestAccumulation.Yes],
+    input_dimensions=[[32, 2304]],
+    relu_type=[PackerReluType.NoRelu],
+    dest_sync=[DestSync.Half, DestSync.Full],
+    dest_index=[0],
+    block_tiles=[4, 6, 8],
+)
+def test_pack_block_w_far(
+    formats,
+    dest_acc,
+    input_dimensions,
+    relu_type,
+    dest_sync,
+    dest_index,
+    block_tiles,
+):
+    """W offset block packs of 72 tiles: the blocks from output tile 64 on sit 256 KB or more past the base of a 32 bit output, where the channel-1 W offset wraps."""
+    test_pack(
+        formats,
+        dest_acc,
+        input_dimensions,
+        relu_type,
+        dest_sync,
+        dest_index,
+        pack_block=6,
+        block_tiles=block_tiles,
+    )
+
+
+@skip_for_wormhole
+@parametrize(
+    formats=InputOutputFormat(DataFormat.Float16_b, DataFormat.Bfp8_b),
+    dest_acc=get_valid_dest_accumulation_modes,
+    input_dimensions=[[32, 512]],
+    relu_type=[PackerReluType.NoRelu],
+    dest_sync=[DestSync.Half, DestSync.Full],
+    dest_index=[0],
+    block_tiles=[4, 8],
+)
+def test_pack_block_closed_w_far(
+    formats,
+    dest_acc,
+    input_dimensions,
+    relu_type,
+    dest_sync,
+    dest_index,
+    block_tiles,
+):
+    """Closed W offset blocks of Bfp8_b tiles in 20 KB pages: the blocks that reach output tile 13 sit 256 KB or more past the base."""
+    test_pack(
+        formats,
+        dest_acc,
+        input_dimensions,
+        relu_type,
+        dest_sync,
+        dest_index,
+        pack_block=6,
+        block_tiles=block_tiles,
+        res_page_bytes=20480,
     )
 
 
@@ -530,3 +619,6 @@ def _skip_unsupported_conversion(formats, dest_acc):
     # the pack's hw configure asserts on these (is_packer_to_L1_conversion_supported), and the trapped core wedges the card
     if not llk_accepts(configured_pack_src(formats, dest_acc), formats.output_format):
         pytest.skip("The packer does not convert this input to this output format.")
+
+
+_EQUIV_PER_TILE = {}

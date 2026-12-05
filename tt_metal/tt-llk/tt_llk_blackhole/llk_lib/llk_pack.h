@@ -444,14 +444,6 @@ inline void _llk_pack_reconfig_data_format_(
     reconfig_packer_data_format_and_state<is_fp32_dest_acc_en, skip, inl, size>(pack_src_format, pack_dst_format, tile_size, tile_c_dim, num_faces, partial_face);
 }
 
-// Only written through LLK_ASSERT_BLOCK and read inside LLK_ASSERT (see llk_assert_fp32_dest_acc_en): whether the last
-// configured packer output takes _llk_pack_block_ (4 face tiles, not a block float format).
-#ifdef ENABLE_LLK_ASSERT
-inline bool llk_assert_pack_block_ok = true;
-#else
-extern bool llk_assert_pack_block_ok;
-#endif
-
 /**
  * @brief One-time hardware configuration of the packer for a given data format and tile geometry.
  *
@@ -490,8 +482,8 @@ inline void _llk_pack_hw_configure_(
     LLK_ASSERT(num_faces == 1 || num_faces == 2 || num_faces == 4, "num_faces must be 1, 2, or 4");
 
     LLK_ASSERT_BLOCK(llk_assert_fp32_dest_acc_en = is_fp32_dest_acc_en);
-    // A later reconfigure onto a block float format (llk_pack_reconfig_data_format) is not seen here.
-    LLK_ASSERT_BLOCK(llk_assert_pack_block_ok = num_faces == 4 && !IS_BFP_FORMAT(pack_dst_format));
+    LLK_ASSERT_BLOCK(llk_assert_pack_block_faces4 = num_faces == 4);
+    LLK_ASSERT_BLOCK(llk_assert_pack_block_no_bfp = !IS_BFP_FORMAT(pack_dst_format));
     configure_pack<is_fp32_dest_acc_en, pack_mode, size>(pack_src_format, pack_dst_format, tile_size, face_r_dim, tile_c_dim, num_faces, partial_face, relu_config);
 
     // ADDR_MOD_7 is invariant state: zero advance, so it behaves like a NOOP. SFPU ops also run from this thread.
@@ -549,7 +541,7 @@ inline void _llk_pack_init_(
         "which the mutex cannot cover");
 
     LLK_ASSERT(num_faces == 1 || num_faces == 2 || num_faces == 4, "num_faces must be 1, 2, or 4");
-    LLK_ASSERT_BLOCK(llk_assert_pack_block_ok = llk_assert_pack_block_ok && num_faces == 4);
+    LLK_ASSERT_BLOCK(llk_assert_pack_block_faces4 = num_faces == 4);
     const DataFormat src_format = static_cast<DataFormat>(pack_src_format);
     if (src_format == DataFormat::Float32)
     {
@@ -673,7 +665,14 @@ inline void _llk_pack_(const std::uint32_t tile_index, const std::uint32_t addre
 
     set_dst_write_addr<mutex_ADC>(tile_index);
 
-    program_packer_destination(address);
+    if constexpr (w_invalidate)
+    {
+        program_packer_destination(address); // main's call, which a kernel may wrap
+    }
+    else
+    {
+        program_packer_destination_t<true, false>(address);
+    }
 
     ckernel::ckernel_template::run();
 
@@ -718,7 +717,7 @@ inline void _llk_pack_next_(const std::uint32_t tile_index, const std::uint32_t 
  * @param num_tiles: Tiles to pack, from 1 up to the DEST sync region.
  * @note Needs _llk_pack_init_ with the default 4 face MOP and 32x32 tiles, and a non block float output: the single MOP run
  *       closes only its last tile, so block float exponent sections and padded pages need _llk_pack_block_closed_.
- *       (Asserted in builds with ENABLE_LLK_ASSERT, for the format and face count of the last hw configure and init.)
+ *       (Asserted in builds with ENABLE_LLK_ASSERT, for the format and face count of the last hw configure, reconfigure and init.)
  * @note Leaves the packer Z counters at 0 (SETADCZW after the run, or the last PACR's ADDR_MOD for rmw_dest).
  */
 template <DstSync Dst, bool is_fp32_dest_acc_en, PackMode pack_mode = PackMode::Default, bool rmw_dest = false, bool w_invalidate = true>
@@ -730,7 +729,7 @@ inline void _llk_pack_block_(const std::uint32_t start_tile_index, const std::ui
     LLK_ASSERT(
         ((start_tile_index + num_tiles) <= get_dest_max_tiles<Dst, is_fp32_dest_acc_en, DstTileShape::Tile32x32>()),
         "The block exceeds the destination register sync region");
-    LLK_ASSERT(llk_assert_pack_block_ok, "_llk_pack_block_ needs 4 face tiles and a non block float output");
+    LLK_ASSERT(llk_assert_pack_block_faces4 && llk_assert_pack_block_no_bfp, "_llk_pack_block_ needs 4 face tiles and a non block float output");
 
     if constexpr (rmw_dest)
     {
