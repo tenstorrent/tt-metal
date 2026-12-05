@@ -30,7 +30,9 @@ void kernel_main() {
     const uint32_t num_blocks_this_core = get_arg_val<uint32_t>(3);
     const uint32_t last_block_pages = get_arg_val<uint32_t>(4);
 
-    const auto out_accessor = TensorAccessor(out_args, dst_addr, page_size_bytes);
+    // Address with the aligned slot stride (source_bytes): an RM row page may be shorter than its
+    // bank slot, so the logical page size is only the write length, never the stride.
+    const auto out_accessor = TensorAccessor(out_args, dst_addr, source_bytes);
 
     // ---- make_ones_source ----
     const uint32_t src_addr = get_write_ptr(cb_ones_source);

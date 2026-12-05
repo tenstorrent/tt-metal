@@ -48,7 +48,7 @@
 - `test_g6_ones_precision_baseline.py[c3]` passes bit-exact.
 - `verify_supported` shows 0 loud categories.
 
-### [ ] Refinement 2 — ROW_MAJOR layout
+### [x] Refinement 2 — ROW_MAJOR layout
 
 **Goal**:
 - Add `ttnn.ROW_MAJOR_LAYOUT` to `SUPPORTED["layout"]`.

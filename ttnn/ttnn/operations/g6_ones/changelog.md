@@ -17,3 +17,11 @@
 - Golden test progress: 17/20 passing (14 prior + the 3 c3 fp32 cells: cartesian, loose0, loose6). The remaining 3 are c4 uint32 ROW_MAJOR, still xfail on the layout axis until Refinement 2.
 - Issues encountered: None.
 - Tests added: none. The existing precision baseline now runs c3 instead of skipping it.
+
+## Refinement 2 — ROW_MAJOR layout
+- Date: 2026-12-05
+- What was done: Added `ttnn.ROW_MAJOR_LAYOUT` to `SUPPORTED["layout"]`. The op is pure data movement, so RM is native (§3.3 of /memory-layouts): a page is one row of the last dim, and the same writer writes it from the ones source. No tilize or host transform. One correctness fix for RM rows shorter than their bank slot: the writer's `TensorAccessor` now uses the aligned slot stride (`source_bytes`, derived from `out.buffer_aligned_page_size()`) instead of the logical page size. The NoC write length stays the logical `page_size_bytes`, so nothing is written past a row's end. In TILE the two sizes are equal, so the TILE path is unchanged. Reused: the writer kernel, descriptor, work split and CB. Added: one SUPPORTED entry, the stride fix, and a layout-matrix test.
+- Accuracy achieved: bit-exact (0 wrong elements; PCC=1.0, relative RMS=0) on c4 (1,1,1024) uint32 RM and on the layout matrix: 10 shapes including non-aligned (17×47, 48×48, 96×80) × {bf16, fp32, uint32} × {TILE, RM}.
+- Golden test progress: 20/20 passing.
+- Issues encountered: None. c4 is one page and runs on one core, as the design intends.
+- Tests added: `tests/ttnn/unit_tests/operations/g6_ones/test_g6_ones_layout_matrix.py` (60 cases).

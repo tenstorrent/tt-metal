@@ -37,12 +37,12 @@ INPUT_TAGGERS = {
 
 
 # ---------------------------------------------------------------------------
-# 2. SUPPORTED (Phase 0 + Refinement 1: float32, uint32)
+# 2. SUPPORTED (Phase 0 + Refinement 1: float32, uint32 + Refinement 2: ROW_MAJOR)
 # ---------------------------------------------------------------------------
 
 SUPPORTED = {
     "dtype": [ttnn.bfloat16, ttnn.float32, ttnn.uint32],
-    "layout": [ttnn.TILE_LAYOUT],
+    "layout": [ttnn.TILE_LAYOUT, ttnn.ROW_MAJOR_LAYOUT],
 }
 
 

@@ -75,7 +75,10 @@ def _work_assignment(grid_size, num_pages):
 
 
 def _build(device, out, grid_size, num_pages, page_size_bytes):
-    source_bytes = _div_up(page_size_bytes, ttnn.get_dram_alignment()) * ttnn.get_dram_alignment()
+    # Bank-slot stride of one output page: the buffer's aligned page size. In TILE it equals the
+    # tile size; in ROW_MAJOR a page is one row of the last dim and may be shorter than its slot.
+    # The source region is one slot, the NoC write is the logical page_size_bytes.
+    source_bytes = _div_up(out.buffer_aligned_page_size(), ttnn.get_dram_alignment()) * ttnn.get_dram_alignment()
     all_cores, assignment = _work_assignment(grid_size, num_pages)
 
     cb_ones_source = ttnn.CBDescriptor(
