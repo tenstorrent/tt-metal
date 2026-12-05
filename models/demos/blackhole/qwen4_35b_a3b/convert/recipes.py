@@ -52,11 +52,15 @@ class Flags:
     expert_dtype: str = "bfp4"
     moe_split: str = "ep4"  # "ep4" | "ep2tp2" | "both"
     ring: int = 8  # moe_compute matmul ring of this chip type (b2-experts measured 8 on p300c)
-    qg_interleaved: bool = False  # QSA q|gate columns: False = [q heads | gate heads], True = HF per-head [q|gate]
+    qsa_order: str = (
+        "chain"  # qsa_qkvgi columns: "chain" = the QSA chain's merged-projection order, "legacy" = wconv v1 (see qsa)
+    )
 
     def __post_init__(self):
         if self.moe_split not in ("ep4", "ep2tp2", "both"):
             raise ValueError(f"moe_split {self.moe_split!r}")
+        if self.qsa_order not in ("chain", "legacy"):
+            raise ValueError(f"qsa_order {self.qsa_order!r}")
         for field_name in ("dense_dtype", "hc_dtype", "router_dtype", "ple_dtype"):
             if getattr(self, field_name) not in ("bf16", "bfp8", "bfp4"):
                 raise ValueError(f"{field_name}={getattr(self, field_name)!r}")
@@ -238,10 +242,16 @@ def gdn(ctx: Ctx) -> list[Out]:
 QSA_OUTPUTS = ("qsa_qkvgi", "qsa_out", "qsa_q_norm", "qsa_k_norm", "qsa_idx_q_norm", "qsa_idx_k_norm")
 
 
-@recipe("qsa", 1, QSA_OUTPUTS, ("dense_dtype", "qg_interleaved"))
+@recipe("qsa", 2, QSA_OUTPUTS, ("dense_dtype", "qsa_order"))
 def qsa(ctx: Ctx) -> list[Out]:
     """chip = (pair p, kv head h) = (chip // kv_tp, chip % kv_tp): q/gate/k/v/o of kv head h's 8 q heads, the 4-head indexer
-    replicated. ``qsa_qkvgi`` columns = ``[q | gate | k | v | index_q | index_k]`` = 2048+2048+256+256+512+128 = 5248.
+    replicated. ``qsa_qkvgi`` columns (5248 = 512 + 128 + 4096 + 256 + 256), ``qsa_order="chain"`` (default) = the merged
+    projection of ``ttnn/qsa_stock.QsaChipStock`` (its ``steps()`` offsets ``o_iq .. o_v``)::
+
+        index_q 512 | index_k 128 | q+gate 4096 (HF per head h: [q 256 | gate 256]) | k 256 | v 256
+
+    ``"legacy"`` = wconv v1, ``[q heads 2048 | gate heads 2048 | k | v | index_q | index_k]`` (only for the dequantize-and-reorder
+    workarounds ``model_build.qsa_weights_from_files`` / ``layer_oracle``; the chain cannot read it).
     """
 
     cfg, f = ctx.cfg, ctx.flags
@@ -250,28 +260,33 @@ def qsa(ctx: Ctx) -> list[Out]:
     d = cfg.qsa_head_dim
     qkvgi, out = {}, {}
     for c in range(ctx.chips):
-        s = w.chip_shard(geom, c)
-        qg = (
-            s.qg
-            if f.qg_interleaved
-            else (  # per-head [q|gate] rows -> [all q heads ; all gate heads]
+        s = w.chip_shard(geom, c)  # s.qg = per-head [q | gate] rows of this chip's q heads (HF order = the chain's)
+        if f.qsa_order == "chain":
+            rows = [s.index_qk, s.qg, s.k, s.v]
+        else:
+            qg = (
                 s.qg.reshape(geom.q_heads_per_chip, 2, d, -1).permute(1, 0, 2, 3).reshape(2 * geom.q_width_per_chip, -1)
             )
-        )
-        qkvgi[c] = _t(torch.cat([qg, s.k, s.v, s.index_qk]).to(torch.bfloat16))
+            rows = [qg, s.k, s.v, s.index_qk]
+        qkvgi[c] = _t(torch.cat(rows).to(torch.bfloat16))
         out[c] = _t(s.out.to(torch.bfloat16))
     n = lambda *r: _srcs(ctx, *(f"self_attn.{x}" for x in r))  # noqa: E731
     gam = lambda name, rel, meta: Out(
         name, _gamma(ctx.read(f"self_attn.{rel}")), "fp32", "row_major", n(rel), {"gamma": "1 + w", **meta}
     )  # noqa: E731
+    columns = (
+        ["index_q", "index_k", "q_gate_per_head", "k", "v"]
+        if f.qsa_order == "chain"
+        else ["q", "gate", "k", "v", "index_q", "index_k"]
+    )
     return [
         Out(
             "qsa_qkvgi",
             qkvgi,
             f.dense_dtype,
             "tile",
-            n("q_proj.weight", "k_proj.weight", "v_proj.weight", "indexer.index_qk_proj.weight"),
-            {"columns": ["q", "gate", "k", "v", "index_q", "index_k"], "qg_interleaved": f.qg_interleaved},
+            n("indexer.index_qk_proj.weight", "q_proj.weight", "k_proj.weight", "v_proj.weight"),
+            {"columns": columns, "qsa_order": f.qsa_order},
         ),
         Out("qsa_out", out, f.dense_dtype, "tile", n("o_proj.weight")),
         gam("qsa_q_norm", "q_norm.weight", {}),

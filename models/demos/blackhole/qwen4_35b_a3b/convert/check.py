@@ -161,20 +161,24 @@ def check_qsa(ctx: Ctx, load: Load) -> list[Result]:
             )
         )
     heads = {h: qkvgi[h] for h in range(kv_tp)}  # one chip per kv head
+    iw = geom.index_heads_per_chip * cfg.index_head_dim + cfg.index_head_dim  # index_q | index_k
     pieces = lambda lo, hi: torch.cat([heads[h][:, lo:hi] for h in range(kv_tp)], 1)  # noqa: E731
-    qg_ref = r("q_proj.weight").reshape(cfg.qsa_query_heads, 2, d, -1)  # [heads, q|gate, D, H]
-    if f.qg_interleaved:
-        got_qg = pieces(0, 2 * qw)
-        ref_qg = r("q_proj.weight").t()
-        out.append(close("qsa q|gate (per-head interleaved)", got_qg, ref_qg, f.dense_dtype))
-    else:
+    qg_t = r("q_proj.weight").t()  # [H, heads * 2D], per-head [q | gate] columns (HF order)
+    if f.qsa_order == "chain":  # QsaChipStock offsets: index_q | index_k | q+gate (per head) | k | v
+        o_k, o_v = iw + 2 * qw, iw + 2 * qw + kw
+        out.append(close("qsa q|gate (per-head interleaved)", pieces(iw, o_k), qg_t, f.dense_dtype))
+        idx_cols = lambda h: heads[h][:, :iw]  # noqa: E731
+    else:  # wconv v1: q heads | gate heads | k | v | index_q | index_k
+        o_k, o_v = 2 * qw, 2 * qw + kw
+        qg_ref = r("q_proj.weight").reshape(cfg.qsa_query_heads, 2, d, -1)  # [heads, q|gate, D, H]
         out.append(close("qsa q", pieces(0, qw), qg_ref[:, 0].reshape(-1, qg_ref.shape[-1]).t(), f.dense_dtype))
         out.append(close("qsa gate", pieces(qw, 2 * qw), qg_ref[:, 1].reshape(-1, qg_ref.shape[-1]).t(), f.dense_dtype))
-    out.append(close("qsa k", pieces(2 * qw, 2 * qw + kw), r("k_proj.weight").t(), f.dense_dtype))
-    out.append(close("qsa v", pieces(2 * qw + kw, 2 * qw + 2 * kw), r("v_proj.weight").t(), f.dense_dtype))
+        idx_cols = lambda h: heads[h][:, 2 * qw + 2 * kw :]  # noqa: E731
+    out.append(close("qsa k", pieces(o_k, o_k + kw), r("k_proj.weight").t(), f.dense_dtype))
+    out.append(close("qsa v", pieces(o_v, o_v + kw), r("v_proj.weight").t(), f.dense_dtype))
     idx_ref = r("indexer.index_qk_proj.weight").t()
     for h in range(kv_tp):
-        out.append(close(f"qsa index q|k (kv chip {h})", heads[h][:, 2 * qw + 2 * kw :], idx_ref, f.dense_dtype))
+        out.append(close(f"qsa index q|k (kv chip {h})", idx_cols(h), idx_ref, f.dense_dtype))
     out.append(close("qsa_out", torch.cat([qout[h] for h in range(kv_tp)], 0), r("o_proj.weight").t(), f.dense_dtype))
     for name, rel in (
         ("qsa_q_norm", "q_norm.weight"),

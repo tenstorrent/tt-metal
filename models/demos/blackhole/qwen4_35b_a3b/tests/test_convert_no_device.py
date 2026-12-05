@@ -346,12 +346,12 @@ def test_a_recipe_version_bump_rewrites_only_that_recipe(ckpt, tmp_path, monkeyp
 
 def test_flags_invalidate_only_the_recipes_that_use_them(ckpt, tmp_path):
     run.convert(ckpt, tmp_path, "3", Flags(), log=lambda *_: None)
-    rows = run.convert(ckpt, tmp_path, "3", Flags(hc_dtype="bfp8", qg_interleaved=True), log=lambda *_: None)
+    rows = run.convert(ckpt, tmp_path, "3", Flags(hc_dtype="bfp8", qsa_order="legacy"), log=lambda *_: None)
     assert sorted(r["recipe"] for r in rows if not r.get("skipped")) == ["hc_attn", "hc_mlp", "qsa"]
-    results = verify_units(ckpt, tmp_path, "3", Flags(hc_dtype="bfp8", qg_interleaved=True), log=lambda *_: None)
+    results = verify_units(ckpt, tmp_path, "3", Flags(hc_dtype="bfp8", qsa_order="legacy"), log=lambda *_: None)
     assert all(x.ok for _, _, x in results)
     assert store.read_entry(tmp_path / "layer03", "attn_down_inject")["dtype"] == "bfp8"
-    assert store.read_entry(tmp_path / "layer03", "qsa_qkvgi")["meta"]["qg_interleaved"] is True
+    assert store.read_entry(tmp_path / "layer03", "qsa_qkvgi")["meta"]["qsa_order"] == "legacy"
 
 
 def test_a_different_checkpoint_id_is_never_taken_for_converted(ckpt, tmp_path):
