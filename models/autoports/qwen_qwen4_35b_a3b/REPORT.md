@@ -413,6 +413,7 @@ fixed 03:35Z so run_cost.py can attribute items).
   and not done on its behalf by another agent. The job stays queued.
 
 ## What was not done
+- Decode batch buckets {1, max} (design doc/SERVING.md section 11: one DecodeStack per bucket over one DeviceState, park / restore switch with PLE ring conversion, hysteresis; estimate 0.5-1 day of code + 1-2 h of board). Measured cost of not having them: one active user on a B=32 server runs the 32-row trace, 43.5 tok/s (22 ms step) vs 84 tok/s (10.2 ms) on a B=8 server (b32_served / gpqa_cut8 gate, 2026-12-05). Not built in this budget (coordinator: a rewrite of every decode-stack use puts the release path at risk in the last hours).
 - GR glue hops off the B=1 chain (direct per-core x/n feeds, norm exchange by multicast; est 8 h): dropped on its
   traced bound. Ablation QMK_GR_ABL (112b39b1aeb: hop payload skipped, sync kept; 40 layers traced, 4K, us/step):
   B=1 base 6035 -> all hops 5795 (-0.24 ms, under the 0.3 ms bar), feeds n+x 5865, exchange 6009, h feed 5987;
@@ -465,6 +466,7 @@ fixed 03:35Z so run_cost.py can attribute items).
   the pools grow (doc/MK_DESIGN.md QSA).
 
 ## Known limits
+- One decode bucket per server (= max_num_seqs): a B=32 server serves light load at the B=32 step cost (one user 43.5 tok/s vs 84 on a B=8 server). For latency-sensitive single-user serving, launch with max_num_seqs 8 or 16.
 - Served speed vs max_model_len, A/B inconclusive about the swe100-gate slowdown. On HEAD 0685554192a (headchk_ab, 2026-12-05 19:23-19:41Z) max_model_len 172032 and 65536 serve alike: B=1 73.5 / 73.4 tok/s, B=16 64.8 / 64.8 per user, 389 / 395 total, TTFT 6.6 / 6.4 s. The 65536 leg started at load average 13.9 (the 172032 leg at 0.7), so the pair does not test an idle host. The swe100 gate on 69ab8274e74 at 172032 was slower (59.1; 52.6 per user, 180 total, TTFT 17.9 s); between the two runs three defaults flipped (fused GDN prefill, ids-first top-k, QSA ExpApprox) and the host load at that gate was not recorded, so its cause is not isolated. The current release numbers (section 3) are the HEAD rows.
 - Served ceiling max_model_len 172032 (the QSA prefill select scratch in L1 caps the context: 400K fails at init, `select scratch 628736 B per RISC`). The card's 393K is not servable. QSA_PF_LONG (58ba4ed36ca, opt-in) removes the cap; it is not served until its device gates pass. At 172032 the B=16 DRAM headroom is 0.088 GB at pool 655360, so the measured plan cuts the pool to 616448 tokens (B<=8: 656384).
 - Prefill output depends on the call chunk size at rounding level. Exact math is chunk-invariant, but rows are
