@@ -103,6 +103,14 @@ class THROTTLE_LEVEL(TemplateParameter):
 
 
 @dataclass
+class MATMUL_OPERAND_SIZES(TemplateParameter):
+    """Blackhole math matmul test with operands of different formats and tile shapes: unpacker 0 (in1) is configured with TILE_SIZE_UNPACK_A and unpacker 1 (in0) with TILE_SIZE_UNPACK_B."""
+
+    def convert_to_cpp(self) -> str:
+        return "#define MATMUL_OPERAND_SIZES"
+
+
+@dataclass
 class PACK_UNTILIZE_BENCHMARK(TemplateParameter):
     pack_untilize_benchmark: PackUntilizeBenchmark
 
@@ -1263,6 +1271,29 @@ class PACK_API(TemplateParameter):
         if self.api_dst >= 0:
             lines.append(f"#define PACK_API_DST {self.api_dst}")
         if self.api_partial_face:
+            lines.append("#define PACK_API_SHIM_PARTIAL_FACE 1")
+        return "\n".join(lines)
+
+
+@dataclass(repr=False)
+class PACK_API_GEOMETRY(TemplateParameter):
+    """pack_api_shim.h's output tile geometry for a test whose geometry is a run-time parameter: faces, rows per face, partial faces.
+    NUM_FACES and TEST_FACE_DIMS own num_faces and face_r_dim, so the fields carry a shim_ prefix; the repr, which the variant hash
+    reads, keeps the earlier text."""
+
+    shim_num_faces: int = 4
+    shim_face_r_dim: int = 16
+    partial_face: bool = False
+
+    def __repr__(self) -> str:
+        return f"PACK_API_GEOMETRY(num_faces={self.shim_num_faces}, face_r_dim={self.shim_face_r_dim}, partial_face={self.partial_face})"
+
+    def convert_to_cpp(self) -> str:
+        lines = [
+            f"#define PACK_API_SHIM_NUM_FACES {self.shim_num_faces}",
+            f"#define PACK_API_SHIM_FACE_R_DIM {self.shim_face_r_dim}",
+        ]
+        if self.partial_face:
             lines.append("#define PACK_API_SHIM_PARTIAL_FACE 1")
         return "\n".join(lines)
 

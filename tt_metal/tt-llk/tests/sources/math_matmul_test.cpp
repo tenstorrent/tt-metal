@@ -19,9 +19,22 @@ std::uint32_t unp_cfg_context          = 0;
 std::uint32_t pack_sync_tile_dst_ptr   = 0;
 std::uint32_t math_sync_tile_dst_index = 0;
 
+// reuse direction of the block (llk_matmul_forms.h matmul_reuse_dir), chosen by the test's python key from the operand formats
+#ifdef MATMUL_REUSE_DIR
+constexpr std::uint32_t matmul_reuse_dir_k = MATMUL_REUSE_DIR;
+#else
+constexpr std::uint32_t matmul_reuse_dir_k = 0;
+#endif
+
+#ifndef MATMUL_KEY_IN0
+#define MATMUL_KEY_IN0 DataFormat::Invalid
+#define MATMUL_KEY_IN1 DataFormat::Invalid
+#endif
+// main's form: the table key is 0 (an exact main row, or init before every call); the cell then keeps main's pack init and unpack row mask
 #ifdef LLK_TRISC_UNPACK
 
 #include "llk_unpack_AB_matmul.h"
+#line 74
 #include "llk_unpack_common.h"
 
 void run_kernel(RUNTIME_PARAMETERS params)
@@ -65,8 +78,14 @@ void run_kernel(RUNTIME_PARAMETERS params)
             in0_tile_r_dim < FACE_R_DIM ? in0_tile_r_dim : FACE_R_DIM,
             num_faces_B, // in1
             num_faces_A, // in0
+#ifdef MATMUL_OPERAND_SIZES
+            TILE_SIZE_UNPACK_A,
+            TILE_SIZE_UNPACK_B);
+#else
             TILE_SIZE_UNPACK_B,
             TILE_SIZE_UNPACK_A);
+#endif
+#line 114
         _llk_unpack_AB_matmul_init_<>(UNPACK_TRANSPOSE_FACES, CT_DIM, RT_DIM, KT_DIM, in0_tensor_shape, in1_tensor_shape);
         PROFILER_SYNC();
     }
@@ -78,7 +97,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         }
         else if constexpr (PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE)
         {
-            _perf_unpack_matmul_mock<PERF_RUN_TYPE>(LOOP_FACTOR, RT_DIM, KT_DIM, CT_DIM, NUM_BLOCKS);
+            _perf_unpack_matmul_mock<PERF_RUN_TYPE>(LOOP_FACTOR, RT_DIM, KT_DIM, CT_DIM, NUM_BLOCKS, matmul_reuse_dir_k);
             return;
         }
         else
@@ -110,11 +129,45 @@ void run_kernel(RUNTIME_PARAMETERS params)
 }
 
 #endif
+// zone markers of the other threads keep their line numbers
+// Wormhole and Quasar take main's template arguments: the row MOP, in1 order, reuse direction and fold parameters are Blackhole's
+#line 146
 
 #ifdef LLK_TRISC_MATH
 
 #include "llk_math_common.h"
 #include "llk_math_matmul.h"
+#ifndef MATMUL_MAIN_ROW_MOP
+#define MATMUL_MAIN_ROW_MOP 0
+#endif
+#ifdef MATMUL_SFPU_AFTER
+// an SFPU op after the matmul block in one kernel (init once at the start, as Metal's full inits do): a negation of every tile of the block
+#include "ckernel_sfpu.h"
+#include "llk_math_eltwise_unary_sfpu.h"
+#include "llk_math_eltwise_unary_sfpu_params.h"
+
+// negation on the SFPU invariants: loads through ADDR_MOD_7 (zero advance), stores step DEST through ADDR_MOD_6 (dest += 2), so a form that
+// left either slot changed leaves rows unnegated or negates a row twice (the matmul data are mostly positive, so a relu would not show it)
+inline void negate_on_sfpu_invariants(const int iterations)
+{
+    sfpi::l_reg[sfpi::LRegs::LReg0].in_use();
+    for (int d = 0; d < iterations; d++)
+    {
+        TTI_SFPLOAD(p_sfpu::LREG0, InstrModLoadStore::DEFAULT, ADDR_MOD_7, 0);
+        TTI_SFPMOV(0, p_sfpu::LREG0, p_sfpu::LREG0, 1 /* SFPMOV_MOD1_NEGATE */);
+        TTI_SFPSTORE(p_sfpu::LREG0, InstrModLoadStore::DEFAULT, ADDR_MOD_6, 0);
+    }
+}
+#endif
+#ifndef MATMUL_KEY_IN0
+#define MATMUL_KEY_IN0 DataFormat::Invalid
+#define MATMUL_KEY_IN1 DataFormat::Invalid
+#endif
+#if defined(ARCH_BLACKHOLE) && defined(MATMUL_ROW_MOP)
+constexpr bool matmul_row_mop = true;
+#else
+constexpr bool matmul_row_mop = false;
+#endif
 
 void run_kernel(RUNTIME_PARAMETERS params)
 {
@@ -156,7 +209,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         }
         else if constexpr (PERF_RUN_TYPE == PerfRunType::UNPACK_ISOLATE)
         {
-            _perf_math_matmul_mock<PERF_RUN_TYPE>(LOOP_FACTOR, RT_DIM, KT_DIM, CT_DIM, NUM_BLOCKS);
+            _perf_math_matmul_mock<PERF_RUN_TYPE>(LOOP_FACTOR, RT_DIM, KT_DIM, CT_DIM, NUM_BLOCKS, matmul_reuse_dir_k);
         }
         else if constexpr (PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE)
         {
@@ -218,6 +271,121 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #include "llk_lib_pack_wrappers.h"
 #include "llk_pack_common.h"
 
+// The pack is production's, as in matmul_test.cpp: with compile-time formats the compute API's pack_block through
+// pack_api_shim.h over a CB of the result tiles (production's LTO), with run-time formats per tile in both arms. The
+// output geometry is a run-time parameter here: python gives the shim's descriptors the same values (PACK_API_SHIM_NUM_FACES,
+// PACK_API_SHIM_FACE_R_DIM). A partial-face output packs by block once the shim describes it (pack_partial_face from
+// PACK_API_SHIM_PARTIAL_FACE), per tile in both arms until then.
+#if defined(ARCH_BLACKHOLE) && !defined(RUNTIME_FORMATS)
+#if !defined(PACK_API_SHIM_NUM_FACES) || !defined(PACK_API_SHIM_FACE_R_DIM)
+#error "math_matmul_test's shim pack needs the output geometry from python (PACK_API_GEOMETRY)"
+#endif
+#if __has_include("llk_pack_block.h")
+// the API traits of a ttnn matmul kernel (the PR's pack contexts; main has none): a matmul header, and compute_kernel_api.h's pack-thread SFPU init
+#define PACK_API_SHIM_MATMUL
+#define PACK_API_SHIM_SFPU
+#endif
+#include "pack_api_shim.h"
+#define MATMUL_PACK_SHIM 1
+#define MATMUL_PR_LLK    PACK_API_SHIM_PR
+#else
+#define MATMUL_PACK_SHIM 0
+#if defined(ARCH_BLACKHOLE) && __has_include("llk_pack_block.h")
+#define MATMUL_PR_LLK 1
+#else
+#define MATMUL_PR_LLK 0
+#endif
+#endif
+
+#ifndef MATMUL_PACK_FORM
+#define MATMUL_PACK_FORM 0
+#endif
+#line 279
+
+// arm of the shim's pack_block: 0 the form tables (production), 'T', 'B' or 'W' one form
+#ifndef MATMUL_PACK_ARM
+#define MATMUL_PACK_ARM 0
+#endif
+
+#if MATMUL_PACK_SHIM
+constexpr std::uint32_t matmul_pack_out = PACK_API_SHIM_OUT;
+#if defined(MATMUL_PACK_KEYS) && !(defined(MATMUL_PACK_NOK) && MATMUL_PACK_NOK)
+constexpr std::uint32_t matmul_pack_kt = MATMUL_PK_KT;
+#else
+constexpr std::uint32_t matmul_pack_kt = 0;
+#endif
+#if defined(PACK_API_SHIM_PARTIAL_FACE) && PACK_API_SHIM_PARTIAL_FACE
+// the shim sets pack_partial_face when it has the knob
+constexpr bool matmul_pack_by_block = pack_partial_face[PACK_API_SHIM_OUT] != 0;
+#else
+constexpr bool matmul_pack_by_block = true;
+#endif
+
+// The perf CB: the whole blocks that fit the 64 KB PERF_OUTPUT ring, so a block continues the last one's W offset except
+// at the wrap, as in production's output CB. Python gives the pages with constant dims (MATMUL_PERF_CB_PAGES in build.h).
+inline std::uint32_t matmul_ring_pages([[maybe_unused]] const std::uint32_t block_tiles, [[maybe_unused]] const std::uint32_t page_words)
+{
+#ifdef MATMUL_PERF_CB_PAGES
+    return MATMUL_PERF_CB_PAGES;
+#else
+    const std::uint32_t blocks = PERF_RING_TILES * 4096 / 16 / (block_tiles * page_words);
+    return block_tiles * (blocks > 0 ? blocks : 1);
+#endif
+}
+
+// production's pack_block(dst, cb, n) with a run-time count: llk_matmul_pack's per-tile loop
+template <bool is_fp32_dest_acc_en>
+inline void matmul_pack_runtime_count(const std::uint32_t start_tile_index, const std::uint32_t output, const std::uint32_t ntiles)
+{
+#if MATMUL_PR_LLK
+    const std::uint8_t output_id = get_output_id(output);
+    for (std::uint32_t tile_index = start_tile_index; tile_index < start_tile_index + ntiles; tile_index++)
+    {
+        const std::uint32_t pack_tile_addr = get_output_tile_address<false, PackMode::Default>(output_id, 0);
+        llk_pack_tile_of_output<is_fp32_dest_acc_en, PackMode::Default>(tile_index, pack_tile_addr, output_id);
+    }
+#else
+    pack_api_shim::main_pack_block<is_fp32_dest_acc_en>(start_tile_index, output, ntiles);
+#endif
+}
+
+// one DEST block of the output: pack_block<n> (constant count) or pack_block(dst, cb, n)
+template <bool constant_count, std::uint32_t ntiles>
+__attribute__((always_inline)) inline void matmul_pack_block(const std::uint32_t start_tile_index, const std::uint32_t num_tiles)
+{
+#if MATMUL_PR_LLK
+    if constexpr (constant_count && matmul_pack_by_block)
+    {
+        pack_api_shim::pack_block<ntiles, is_fp32_dest_acc_en, matmul_pack_kt, MATMUL_PACK_ARM>(start_tile_index, matmul_pack_out);
+    }
+    else
+#endif
+    {
+        matmul_pack_runtime_count<is_fp32_dest_acc_en>(start_tile_index, matmul_pack_out, num_tiles);
+    }
+}
+#else
+// run-time formats: one tile; the PR arm as llk_pack_tile_of_output, whose Float32-output test reads the run-time format here
+template <bool is_fp32_dest_acc_en>
+__attribute__((always_inline)) inline void matmul_pack_tile_rt(const std::uint32_t tile_index, const std::uint32_t address, [[maybe_unused]] const std::uint32_t pack_dst)
+{
+#if MATMUL_PR_LLK
+    if constexpr (dest_sync == DstSync::SyncFull && !is_fp32_dest_acc_en)
+    {
+        if (pack_dst == static_cast<std::uint32_t>(DataFormat::Float32))
+        {
+            _llk_pack_<dest_sync, is_fp32_dest_acc_en, PackMode::Default, false, false, true>(tile_index, address);
+            return;
+        }
+    }
+    _llk_pack_<dest_sync, is_fp32_dest_acc_en, PackMode::Default, false, dest_sync == DstSync::SyncFull, true>(tile_index, address);
+#else
+    _llk_pack_<dest_sync, is_fp32_dest_acc_en, PackMode::Default>(tile_index, address);
+#endif
+}
+#endif
+
+#line 320
 void run_kernel(RUNTIME_PARAMETERS params)
 {
 #if defined(RUNTIME_FORMATS) && !defined(SPEED_OF_LIGHT)
@@ -231,11 +399,42 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const std::uint32_t TILE_SIZE_PACK     = params.TILE_SIZE_PACK;
     const int num_faces                    = params.num_faces;
     const int DST_INDEX                    = params.DST_INDEX;
-    const std::uint32_t CT_DIM             = params.CT_DIM;
-    const std::uint32_t RT_DIM             = params.RT_DIM;
+#if defined(MATMUL_PACK_CONST)
+#ifndef MATMUL_CONST_DIMS
+#error MATMUL_PACK_CONST needs MATMUL_CONST_DIMS
+#endif
+    // ttnn's matmul kernels pass pack_block a compile-time tile count (out_subblock_num_tiles)
+    [[maybe_unused]] constexpr std::uint32_t CT_DIM = MATMUL_CONST_CT;
+    [[maybe_unused]] constexpr std::uint32_t RT_DIM = MATMUL_CONST_RT;
+#ifdef MATMUL_PACK_KEYS
+    static_assert(CT_DIM == MATMUL_PK_CT && RT_DIM == MATMUL_PK_RT, "pack keys and tile dims disagree");
+#endif
+#else
+    [[maybe_unused]] const std::uint32_t CT_DIM = params.CT_DIM;
+    [[maybe_unused]] const std::uint32_t RT_DIM = params.RT_DIM;
+#endif
+#line 335
     const int NUM_BLOCKS                   = params.NUM_BLOCKS;
+#if defined(MATMUL_PACK_CONST)
+    constexpr std::uint32_t NUM_TILES_IN_BLOCK = MATMUL_CONST_NTB;
+#else
     const std::uint32_t NUM_TILES_IN_BLOCK = params.NUM_TILES_IN_BLOCK;
+#endif
+#line 337
     const Operand& buffer_Res              = params.buffer_Res;
+#endif
+#if defined(MATMUL_PACK_CONST)
+    [[maybe_unused]] constexpr bool matmul_const_count     = true;
+    [[maybe_unused]] constexpr std::uint32_t matmul_ntiles = MATMUL_CONST_NTB;
+#else
+    [[maybe_unused]] constexpr bool matmul_const_count     = false;
+    [[maybe_unused]] constexpr std::uint32_t matmul_ntiles = 0;
+#endif
+#ifdef MATMUL_L1_FUNC
+    // packer L1 accumulate: the blocks of a group pack onto the same result tiles, the first writes and the later ones accumulate (as the ttnn bmm kernels spill partials)
+    constexpr std::uint32_t result_block_stride = 0;
+#else
+    const std::uint32_t result_block_stride = NUM_TILES_IN_BLOCK;
 #endif
 
     {
@@ -250,7 +449,26 @@ void run_kernel(RUNTIME_PARAMETERS params)
             PARTIAL_FACE_PACK);
         _llk_pack_init_wrapper_<PackMode::Default, false /* zero_output */>(
             formats.pack_dst, in0_tile_r_dim < FACE_R_DIM ? in0_tile_r_dim : FACE_R_DIM, TILE_C_DIM, num_faces);
+#if MATMUL_PR_LLK
         _llk_pack_dest_init_<dest_sync, is_fp32_dest_acc_en>();
+#else
+        _llk_pack_dest_init_<dest_sync, is_fp32_dest_acc_en>();
+#endif
+#if MATMUL_PACK_SHIM
+#if MATMUL_PR_LLK
+        // as matmul_block_init marks the pack thread
+        ckernel::packer::llk_pack_math_context(1);
+#endif
+        // the output CB, in the 16 byte words of the metal CB pointers, pages of a result tile: perf runs the PERF_OUTPUT ring (as
+        // matmul_test.cpp), golden runs and L1 accumulation groups the result tiles of the NUM_BLOCKS blocks (one block)
+        {
+            const bool ring           = LOOP_FACTOR > 1 && result_block_stride != 0;
+            const std::uint32_t page  = L1_ADDRESS(buffer_Res[1]) - L1_ADDRESS(buffer_Res[0]);
+            const std::uint32_t base  = ring ? PERF_ADDRESS(PERF_OUTPUT, 0) : L1_ADDRESS(buffer_Res[0]);
+            const std::uint32_t pages = ring ? matmul_ring_pages(NUM_TILES_IN_BLOCK, page) : (result_block_stride == 0 ? NUM_TILES_IN_BLOCK : NUM_TILES_IN_BLOCK * NUM_BLOCKS);
+            pack_api_shim::cb_bind(matmul_pack_out, base + 1, page, pages);
+        }
+#endif
         PROFILER_SYNC();
     }
     {
@@ -259,39 +477,50 @@ void run_kernel(RUNTIME_PARAMETERS params)
         {
             return;
         }
-        else if constexpr (PERF_RUN_TYPE == PerfRunType::PACK_ISOLATE)
-        {
-            for (std::uint32_t loop = 0; loop < LOOP_FACTOR; loop++)
-            {
-                for (int block = 0; block < NUM_BLOCKS; ++block)
-                {
-                    for (std::uint32_t tile = 0; tile < CT_DIM * RT_DIM; tile++)
-                    {
-                        _llk_pack_<dest_sync, is_fp32_dest_acc_en>(DST_INDEX + tile, PERF_ADDRESS(PERF_OUTPUT, tile));
-                    }
-                    // Wormhole: release the dest section as production's tile_regs_release does, so every section starts with drained packers
-                    if constexpr (PERF_PACK_SECTION_RELEASE)
-                    {
-                        _llk_pack_dest_section_done_<dest_sync, is_fp32_dest_acc_en>();
-                    }
-                }
-            }
-        }
         else
         {
             for (std::uint32_t loop = 0; loop < LOOP_FACTOR; loop++)
             {
                 for (int block = 0; block < NUM_BLOCKS; ++block)
                 {
-                    _llk_packer_wait_for_math_done_();
+#if defined(MATMUL_PACK_STATE) && MATMUL_PACK_STATE == 1
+                    // every block the first of its output behind a pack reconfigure: production's reconfigure sets the state
+                    _llk_pack_reconfig_data_format_wrapper_<is_fp32_dest_acc_en>(
+                        formats.pack_src, formats.pack_dst, TILE_SIZE_PACK, in0_tile_r_dim < FACE_R_DIM ? in0_tile_r_dim : FACE_R_DIM, TILE_C_DIM, num_faces, PARTIAL_FACE_PACK);
+#elif defined(MATMUL_PACK_STATE) && MATMUL_PACK_STATE == 2 && MATMUL_PACK_SHIM && MATMUL_PR_LLK
+                    // every block the first of its output behind a pack init: the state a set_packer_strides leaves (one store the harness adds)
+                    ckernel::packer::llk_pack_state_set_half(0);
+#endif
+#line 391
+                    if constexpr (PERF_RUN_TYPE != PerfRunType::PACK_ISOLATE)
+                    {
+                        _llk_packer_wait_for_math_done_();
+                    }
+#ifdef MATMUL_L1_FUNC
+                    reconfigure_packer_l1_acc(block % MATMUL_L1_FUNC == 0 ? 0 : 1);
+#endif
+#if MATMUL_PACK_SHIM
+                    matmul_pack_block<matmul_const_count, matmul_ntiles>(DST_INDEX, NUM_TILES_IN_BLOCK);
+#else
                     for (std::uint32_t tile = 0; tile < NUM_TILES_IN_BLOCK; ++tile)
                     {
-                        const std::uint32_t result_tile = block * NUM_TILES_IN_BLOCK + tile;
-                        _llk_pack_<dest_sync, is_fp32_dest_acc_en, ckernel::PackMode::Default>(DST_INDEX + tile, L1_ADDRESS(buffer_Res[result_tile]));
+                        matmul_pack_tile_rt<is_fp32_dest_acc_en>(DST_INDEX + tile, L1_ADDRESS(buffer_Res[block * result_block_stride + tile]), formats.pack_dst);
                     }
-                    _llk_pack_dest_section_done_<dest_sync, is_fp32_dest_acc_en>();
+#endif
+                    // Wormhole: PACK_ISOLATE releases the dest section too, as production's tile_regs_release does
+                    if constexpr (PERF_RUN_TYPE != PerfRunType::PACK_ISOLATE || PERF_PACK_SECTION_RELEASE)
+                    {
+                        _llk_pack_dest_section_done_<dest_sync, is_fp32_dest_acc_en>();
+                    }
+#if MATMUL_PACK_SHIM
+                    // as a ttnn kernel: tile_regs_release, then cb_push_back
+                    pack_api_shim::cb_push_back(matmul_pack_out, NUM_TILES_IN_BLOCK);
+#endif
                 }
             }
+#ifdef MATMUL_L1_FUNC
+            reconfigure_packer_l1_acc(0);
+#endif
         }
         PROFILER_SYNC();
     }
