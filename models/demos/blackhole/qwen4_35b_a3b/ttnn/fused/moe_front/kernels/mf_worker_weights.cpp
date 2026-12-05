@@ -19,7 +19,7 @@
 // do_topk, spin_limit, shared_delay_cycles. Compile-time args: TensorAccessorArgs(wr), (ws), (wd), (idx dram), (scores
 // dram), (status). Runtime args: 0 wr addr, 1 ws addr, 2 wd addr, 3 c, 4 idx dram addr, 5 scores dram addr, 6 drain noc
 // x, 7 drain noc y, 8 idx l1 addr, 9 scores l1 addr, 10 status addr, 11 wr page, 12 ws page, 13 wr tiles (this worker),
-// 14 ws tiles.
+// 14 ws tiles, 15 rot (the output tile streamed / computed / sent first: kg mod nw).
 
 #include <cstdint>
 
@@ -55,6 +55,7 @@ void kernel_main() {
     constexpr uint32_t shared_delay = get_named_compile_time_arg_val("shared_delay_cycles");
     const uint32_t wr_tiles = get_arg_val<uint32_t>(13);  // router tiles of this worker (16 | 0)
     const uint32_t ws_tiles = get_arg_val<uint32_t>(14);  // shared first-matmul tiles of this worker (16 | 20 | 0)
+    const uint32_t rot = get_arg_val<uint32_t>(15);       // the output tile this worker produces first (kg mod nw)
     constexpr uint32_t wdn_tiles = get_named_compile_time_arg_val("wdn_tiles");
     constexpr uint32_t lg_page = get_named_compile_time_arg_val("lg_page");
     constexpr bool do_shared = get_named_compile_time_arg_val("do_shared") != 0;
@@ -86,16 +87,33 @@ void kernel_main() {
         DataflowBuffer bwdn(cb_wdn);
         const uint32_t wr_bytes = get_tile_size(cb_wr);
         const uint32_t ws_bytes = get_tile_size(cb_ws);
-        NocOptVals trid1, trid2, trid3;
-        trid1.trid = 1;
-        trid2.trid = 2;
-        trid3.trid = 3;
+        // One read per output tile (kt K tiles), all in flight at once, each pushed as it lands: the compute kernel
+        // starts on output tile 0 while the others are still streaming (transaction id 1 + j; 6 = the down tiles).
+        constexpr uint32_t kt = 4;
+        NocOptVals trid;
+        NocOptVals trid_wd;
+        trid_wd.trid = 6;
         if (wr_tiles > 0) {  // the router tiles first and alone
             bwr.reserve_back(wr_tiles);
-            noc.async_read<NocOptions::TXN_ID>(
-                wr, CoreLocalMem<uint32_t>(bwr.get_write_ptr()), wr_tiles * wr_bytes, {.page_id = wr_page}, {}, trid1);
-            noc.async_read_barrier<NocOptions::TXN_ID>(trid1);
-            bwr.push_back(wr_tiles);
+            const uint32_t dst = bwr.get_write_ptr();
+            const uint32_t nj = wr_tiles / kt;
+            uint32_t j = rot;  // rotated: the output tile the compute kernel (and the partial send) starts with
+            for (uint32_t i = 0; i < nj; ++i, j = (j + 1 == nj) ? 0 : j + 1) {
+                trid.trid = 1 + j;
+                noc.async_read<NocOptions::TXN_ID>(
+                    wr,
+                    CoreLocalMem<uint32_t>(dst + j * kt * wr_bytes),
+                    kt * wr_bytes,
+                    {.page_id = wr_page + j * kt},
+                    {},
+                    trid);
+            }
+            j = rot;
+            for (uint32_t i = 0; i < nj; ++i, j = (j + 1 == nj) ? 0 : j + 1) {
+                trid.trid = 1 + j;
+                noc.async_read_barrier<NocOptions::TXN_ID>(trid);
+                bwr.push_back(kt);
+            }
         }
         if (ws_tiles > 0 || do_shared) {
             // The shared weights (and the down tiles) are not on the router critical path: let the router tiles have
@@ -106,8 +124,19 @@ void kernel_main() {
         }
         if (ws_tiles > 0) {
             bws.reserve_back(ws_tiles);
-            noc.async_read<NocOptions::TXN_ID>(
-                ws, CoreLocalMem<uint32_t>(bws.get_write_ptr()), ws_tiles * ws_bytes, {.page_id = ws_page}, {}, trid2);
+            const uint32_t dst = bws.get_write_ptr();
+            const uint32_t nj = ws_tiles / kt;
+            uint32_t j = rot;
+            for (uint32_t i = 0; i < nj; ++i, j = (j + 1 == nj) ? 0 : j + 1) {
+                trid.trid = 1 + j;
+                noc.async_read<NocOptions::TXN_ID>(
+                    ws,
+                    CoreLocalMem<uint32_t>(dst + j * kt * ws_bytes),
+                    kt * ws_bytes,
+                    {.page_id = ws_page + j * kt},
+                    {},
+                    trid);
+            }
         }
         if constexpr (do_shared) {
             bwdn.reserve_back(wdn_tiles);
@@ -117,14 +146,19 @@ void kernel_main() {
                 wdn_tiles * ws_bytes,
                 {.page_id = c * wdn_tiles},
                 {},
-                trid3);
+                trid_wd);
         }
         if (ws_tiles > 0) {
-            noc.async_read_barrier<NocOptions::TXN_ID>(trid2);
-            bws.push_back(ws_tiles);
+            const uint32_t nj = ws_tiles / kt;
+            uint32_t j = rot;
+            for (uint32_t i = 0; i < nj; ++i, j = (j + 1 == nj) ? 0 : j + 1) {
+                trid.trid = 1 + j;
+                noc.async_read_barrier<NocOptions::TXN_ID>(trid);
+                bws.push_back(kt);
+            }
         }
         if constexpr (do_shared) {
-            noc.async_read_barrier<NocOptions::TXN_ID>(trid3);
+            noc.async_read_barrier<NocOptions::TXN_ID>(trid_wd);
             bwdn.push_back(wdn_tiles);
         }
     }

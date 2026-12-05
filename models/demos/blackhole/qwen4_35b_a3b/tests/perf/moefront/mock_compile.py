@@ -42,14 +42,14 @@ def check_plan(plan, layout, opts):
     # (1) names, runtime-arg counts, CB coverage per kernel
     expect_args = {
         "mf_worker_dm": None,  # 8 + 2 nw: nw = the 5th runtime arg
-        "mf_worker_weights": 15,
+        "mf_worker_weights": 16,
         "mf_red_writer": 6,
         "mf_g_writer": 4,
         "mf_rg_writer": 4,
         "mf_red_reader": 2,
         "mf_red_compute": 1,
         "mf_g_compute": 0,
-        "mf_worker_compute": 2,
+        "mf_worker_compute": 3,
     }
     seen_risc = {}
     for k in plan.kernels:

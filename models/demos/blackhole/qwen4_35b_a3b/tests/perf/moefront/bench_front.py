@@ -54,7 +54,8 @@ ap.add_argument(
     "--profile", action="store_true"
 )  # ReadDeviceProfiler after every launch (needs TT_METAL_DEVICE_PROFILER=1)
 ap.add_argument("--spin-limit", type=int, default=2_000_000)  # polls one wait may spend in total (ms, not seconds)
-ap.add_argument("--part-delay-us", type=float, default=4.0)  # worker wait before its first partial send
+ap.add_argument("--part-delay-us", type=float, default=2.5)  # worker wait before its first partial send
+ap.add_argument("--act-approx", action="store_true")  # reducers' silu / sigmoid in approximate mode
 ap.add_argument("--empty", action="store_true")  # debug (with --noop): empty kernel sources
 ap.add_argument("--nocb", action="store_true")  # debug (with --noop): no CBs
 ap.add_argument("--noargs", action="store_true")  # debug (with --noop): no per-core runtime args
@@ -248,7 +249,7 @@ try:
         o = STAGE_OPTS[a.stage]
         fopts = mf.FrontOpts(
             router_dtype=a.router_dtype, shared_dtype=a.shared_dtype, partial_dtype=a.partial_dtype, part_chunk=a.part_chunk,
-            shared_fidelity=a.shared_fidelity, spin_limit=a.spin_limit, part_delay_us=a.part_delay_us, shared_delay_us=a.shared_delay_us, end_delay_us=a.end_delay_us, noop=a.noop, noargs=a.noargs, empty=a.empty, nocb=a.nocb, **o,
+            shared_fidelity=a.shared_fidelity, spin_limit=a.spin_limit, part_delay_us=a.part_delay_us, shared_delay_us=a.shared_delay_us, end_delay_us=a.end_delay_us, noop=a.noop, noargs=a.noargs, empty=a.empty, nocb=a.nocb, act_approx=a.act_approx, **o,
         )  # fmt: skip
         w = mb.BlockWeights.random(cfg, seed=3, router_scale=a.router_scale)
         sh = (a.chip * 128, (a.chip + 1) * 128)

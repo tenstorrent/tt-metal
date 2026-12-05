@@ -134,10 +134,11 @@ class FrontOpts:
     )
     shared_fidelity: str = "HiFi4"  # bf8 weights: HiFi2 / LoFi truncate them (~ -1 % gain, invisible to PCC)
     spin_limit: int = 2_000_000  # TOTAL polls one wait call may spend (a lost flag ends the kernel in ~ms, not seconds)
-    part_delay_us: float = 4.0  # every worker waits this long (from its kernel start) before its first partial send
+    part_delay_us: float = 2.5  # every worker waits this long (from its kernel start) before its first partial send
     shared_delay_us: float = (
         3.0  # the shared / down weight reads start this long after the kernel start (router tiles first)
     )
+    act_approx: bool = False  # silu / sigmoid of the reducers in the SFPU's approximate mode (cheaper)
     empty: bool = False  # debug (with noop): kernel sources replaced by an empty kernel
     nocb: bool = False  # debug (with noop): no CBs
     noargs: bool = False  # debug (with noop): no per-core runtime args at all
@@ -559,10 +560,11 @@ def build_program(opts: FrontOpts, layout: Layout, t: dict) -> tuple[ttnn.Progra
                     else 0,  # N group 2: tiles 0.., group 3: 16..
                     WR_TILES if not shared_worker else 0,
                     nw * KT if shared_worker else 0,
+                    kg % nw if nw else 0,
                 ],
             )
         )
-        c_args.append((cc, [nw, int(shared_worker)]))
+        c_args.append((cc, [nw, int(shared_worker), kg % nw if nw else 0]))
     dm = fp.writer_kernel(
         KERNELS["worker_dm"],
         W,
@@ -611,6 +613,7 @@ def build_program(opts: FrontOpts, layout: Layout, t: dict) -> tuple[ttnn.Progra
         [(c, [act(n)]) for n, c in enumerate(red_cores[:nt])],
         named=named,
         fp32_dest=True,
+        approx=opts.act_approx,
     )
     red_writer = fp.writer_kernel(
         KERNELS["red_writer"],

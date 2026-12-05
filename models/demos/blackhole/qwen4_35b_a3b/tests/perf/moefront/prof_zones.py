@@ -46,3 +46,13 @@ for z, sp in sorted(spans.items(), key=lambda kv: min(s[0] for s in kv[1])):
         f"{z:26s} {len(sp):4d} {us(min(s[0] for s in sp)):11.2f} {us(max(s[0] for s in sp)):10.2f} "
         f"{us(min(s[1] for s in sp)):9.2f} {us(max(s[1] for s in sp)):9.2f} {d[len(d)//2]:8.2f} {d[-1]:8.2f}"
     )
+
+if len(sys.argv) > 3 and sys.argv[3].startswith(
+    "--cores"
+):  # --cores x,y;x,y  (profiler = physical NoC coordinates): every span of those cores
+    for cc in sys.argv[3].split("=", 1)[1].split(";"):
+        cx, cy = cc.split(",")
+        print(f"--- core {cx},{cy}")
+        rowsc = [(s_, e_, z, r_) for z, sp in spans.items() for s_, e_, c_, r_ in sp if c_ == (cx, cy)]
+        for s_, e_, z, r_ in sorted(rowsc):
+            print(f"  {us(s_):7.2f} {us(e_):7.2f} {(e_ - s_) / mhz:6.2f}  {r_:8s} {z}")

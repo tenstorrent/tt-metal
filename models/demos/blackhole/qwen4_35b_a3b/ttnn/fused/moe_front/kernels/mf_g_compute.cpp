@@ -10,7 +10,6 @@
 
 #include "api/debug/kernel_profiler.hpp"
 #include "api/compute/eltwise_binary.h"
-#include "api/compute/eltwise_binary_sfpu.h"
 #include "api/compute/tile_move_copy.h"
 #include "api/compute/compute_kernel_api.h"
 #include "api/dataflow/dataflow_buffer.h"
@@ -33,16 +32,11 @@ void kernel_main() {
     DeviceZoneScopedN("gc_act");
     gout.reserve_back(mid_tiles + 1);
     pack_reconfig_data_format(c_gout);
-    reconfig_data_format_srca(c_gin);
-    copy_init(c_gin);
+    reconfig_data_format(c_gin, c_gin);
+    mul_init(c_gin, c_gin, false);  // dst = A * B (no accumulation)
     tile_regs_acquire();
     for (uint32_t n = 0; n < mid_tiles; ++n) {
-        copy_tile(c_gin, n, n);                          // gate_n -> dest n
-        copy_tile(c_gin, mid_tiles + n, mid_tiles + n);  // up_n -> dest 4 + n
-    }
-    mul_binary_tile_init();
-    for (uint32_t n = 0; n < mid_tiles; ++n) {
-        mul_binary_tile<true>(n, mid_tiles + n, n);
+        mul_tiles(c_gin, c_gin, n, mid_tiles + n, n);  // silu(gate_n) * up_n straight from the CB (FPU, fp32 in dest)
     }
     tile_regs_commit();
     tile_regs_wait();
@@ -50,6 +44,8 @@ void kernel_main() {
         pack_tile(n, c_gout);
     }
     tile_regs_release();
+    reconfig_data_format_srca(c_gin);
+    copy_init(c_gin);
     tile_regs_acquire();
     copy_tile(c_gin, 2 * mid_tiles, 0);  // the sigmoid of the scalar gate
     tile_regs_commit();

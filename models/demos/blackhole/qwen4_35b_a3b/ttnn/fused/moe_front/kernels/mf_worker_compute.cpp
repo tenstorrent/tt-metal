@@ -10,8 +10,8 @@
 //      mid tiles (accumulated in dest), rounded to bf16 as the stock chain does, then multiplied by the gate column.
 // Named compile-time args: cb_x, cb_xu, cb_wr, cb_ws, cb_wdn, cb_q, cb_mid, cb_dn, cb_out, wdn_tiles, do_shared,
 // do_xrm.  Runtime args: 0 nw (the number of partial tiles of this worker, 0 = none), 1 use_ws (the first-matmul
-// weights are in cb_ws, else in cb_wr): one kernel binary for all workers (role = runtime args), so the program has the
-// fewest core ranges to launch.
+// weights are in cb_ws, else in cb_wr), 2 rot (the output tile done first, kg mod nw): one kernel binary for all
+// workers (role = runtime args), so the program has the fewest core ranges to launch.
 
 #include <cstdint>
 
@@ -39,6 +39,7 @@ void kernel_main() {
     constexpr uint32_t c_out = get_named_compile_time_arg_val("cb_out");
     const uint32_t nw = get_arg_val<uint32_t>(0);
     const uint32_t c_w = get_arg_val<uint32_t>(1) ? c_ws : c_wr;
+    const uint32_t rot = get_arg_val<uint32_t>(2);  // the output tile computed (and sent) first: kg mod nw
     constexpr uint32_t wdn_tiles = get_named_compile_time_arg_val("wdn_tiles");
     constexpr bool do_shared = get_named_compile_time_arg_val("do_shared") != 0;
     constexpr bool do_xrm = get_named_compile_time_arg_val("do_xrm") != 0;
@@ -72,24 +73,23 @@ void kernel_main() {
     }
     if (nw > 0) {
         DeviceZoneScopedN("wc_partial");
-        w.wait_front(nw * kt);
         reconfig_data_format(c_w, c_x);
         pack_reconfig_data_format(c_q);
         matmul_block_init(c_x, c_w, 0, 1, 1, 1);
         q.reserve_back(nw);
-        tile_regs_acquire();
-        for (uint32_t j = 0; j < nw; ++j) {
+        uint32_t j = rot;
+        for (uint32_t i = 0; i < nw; ++i, j = (j + 1 == nw) ? 0 : j + 1) {
+            w.wait_front((i + 1) * kt);  // the weight tiles of the i-th streamed output tile j (pushed as they land)
+            tile_regs_acquire();
             for (uint32_t k = 0; k < kt; ++k) {
-                matmul_block(c_x, c_w, k, j * kt + k, j, 0, 1, 1, 1);
+                matmul_block(c_x, c_w, k, j * kt + k, 0, 0, 1, 1, 1);
             }
+            tile_regs_commit();
+            tile_regs_wait();
+            pack_tile(0, c_q);
+            tile_regs_release();
+            q.push_back(1);  // the dm kernel sends the partial page i as soon as it is packed
         }
-        tile_regs_commit();
-        tile_regs_wait();
-        for (uint32_t j = 0; j < nw; ++j) {
-            pack_tile(j, c_q);
-        }
-        tile_regs_release();
-        q.push_back(nw);
         w.pop_front(nw * kt);
     }
     if (nw > 0 || do_xrm) {

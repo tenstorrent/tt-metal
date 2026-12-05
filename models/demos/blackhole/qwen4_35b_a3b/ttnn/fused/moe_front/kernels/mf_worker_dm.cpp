@@ -110,10 +110,6 @@ void kernel_main() {
             while (static_cast<uint32_t>(get_timestamp_32b() - t_start) < part_delay) {
             }
         }
-        {
-            DeviceZoneScopedN("wd_waitq");
-            q.wait_front(nw);
-        }
         DeviceZoneScopedN("wd_part");
         const uint32_t src = q.get_read_ptr();
         uint32_t j = kg;  // first destination of this worker: rotated by kg (kg mod nw, no divide on the RISC)
@@ -121,9 +117,10 @@ void kernel_main() {
             j -= nw;
         }
         for (uint32_t i = 0; i < nw; ++i) {
+            q.wait_front(i + 1);  // partial page i (output tile j) is sent as soon as the compute kernel has packed it
             mf_send(
                 noc,
-                src + j * part_page,
+                src + i * part_page,  // page i = output tile j (packed in the rotated order)
                 part_page,
                 get_arg_val<uint32_t>(8 + 2 * j),
                 get_arg_val<uint32_t>(9 + 2 * j),
