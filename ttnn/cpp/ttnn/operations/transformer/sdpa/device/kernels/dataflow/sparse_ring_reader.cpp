@@ -705,7 +705,8 @@ void kernel_main() {
             }
             if constexpr (plan_rec_base != 0) {
                 for (uint32_t i = 0; i < n_res; ++i) {
-                    plan_rec(i)[kBlockWords + kPW] = do_pooled;
+                    auto rec = plan_rec(i);
+                    rec[kBlockWords + kPW] = do_pooled;
                 }
                 cb_plan.push_back(1);
             } else {
