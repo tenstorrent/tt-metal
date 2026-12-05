@@ -290,6 +290,40 @@ def long_chat(n_prompt, n_resp=300):
     return ids, cats
 
 
+LONG2_RESPONSE = os.path.join(os.path.dirname(__file__), "data", "long2_response.json")
+LONG2_Q = "Please review all of these modules for bugs and design problems."
+
+
+def long2_prompt(n_prompt):
+    """Second long text (disjoint from long_chat's requests tree): the user pastes pydantic then rich modules with the
+    same review request; exactly n_prompt tokens, the tail with the generation prompt kept. Returns (ids, cats)."""
+    import glob as _g
+
+    files = sorted(_g.glob(f"{SITE}/pydantic/*.py")) + sorted(_g.glob(f"{SITE}/rich/*.py"))
+    body = ""
+    for p in files:
+        if len(body) > 6 * n_prompt:
+            break
+        body += ("\n\n" if body else "") + f"### {os.path.relpath(p, SITE)}\n```python\n{_read(p)}\n```"
+    prompt, pcats = encode_chat([{"role": "user", "content": LONG2_Q + "\n\n" + body}], add_generation_prompt=True)
+    assert len(prompt) >= n_prompt, len(prompt)
+    tail = 8  # as long_chat: keep the <|im_end|> ... generation prompt scaffold
+    head = n_prompt - tail
+    return prompt[:head] + prompt[-tail:], pcats[:head] + pcats[-tail:]
+
+
+def long2_chat(n_prompt, n_resp=None):
+    """long2_prompt(n_prompt) + the port's own greedy continuation of it (model-written, category assistant), frozen
+    in reference/data/long2_response.json by tests/gen_long2.py; n_resp None = the whole frozen response"""
+    import json
+
+    ids, cats = long2_prompt(n_prompt)
+    fr = json.load(open(LONG2_RESPONSE))
+    assert fr["prompt_ids"] == ids, "long2 prompt changed since the response was frozen"
+    resp = fr["response_ids"][:n_resp]
+    return ids + resp, cats + [2] * len(resp)
+
+
 ACCURACY_CASES = {
     "reasoning": reasoning_chat,
     "code": code_chat,

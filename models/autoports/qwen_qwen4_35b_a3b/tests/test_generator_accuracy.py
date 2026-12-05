@@ -76,8 +76,8 @@ def load_ref(case, p0_mode="assistant"):
     ids = r["token_ids"].tolist()
     cats = r["categories"]
     pos = r["positions"].tolist()
-    if case == "long":
-        p0 = 32768  # the 32768-token prompt; the 300 response positions are decoded
+    if case in ("long", "long2"):
+        p0 = 32768  # the 32768-token prompt; the response positions (long 300, long2 ~1300) are decoded
     elif p0_mode == "assistant":
         p0 = int((cats == 2).nonzero()[0])  # first model-written token
     else:

@@ -147,6 +147,14 @@ def main():
         "fp32 reference); --n 0 = the whole text",
     )
     ap.add_argument(
+        "--phase",
+        default="all",
+        choices=["all", "prompt", "resume"],
+        help="--text long / long2 (8192-token chunks as make_reference; logits only at the reference's stored "
+        "positions): prompt = run the 32768-token prompt and keep each layer's state per variant in "
+        "<save-logits>/<text>_prompt_state/; resume = extend those states over the rest of the text",
+    )
+    ap.add_argument(
         "--no-fp32",
         action="store_true",
         help="skip the fp32 stream (with --save-logits: score against " "the stored reference instead)",
@@ -158,12 +166,34 @@ def main():
     ckpt = Checkpoint()
     table = ckpt.ngram_table()
     head = M.Head(cfg, ckpt)
-    if a.text == "golden":
+    long_ = a.text in ("long", "long2")
+    assert long_ or a.phase == "all"
+    P0, chunk, keep = 0, 1 << 30, None
+    if long_:
+        from models.autoports.qwen_qwen4_35b_a3b.reference import texts
+        from models.autoports.qwen_qwen4_35b_a3b.reference.accuracy import make_reference as MR
+
+        assert a.save_logits and a.no_fp32, "long texts: --save-logits DIR --no-fp32 (scored vs the stored reference)"
+        sdir = f"{a.save_logits}/{a.text}_prompt_state"
+        chunk = 8192
+        if a.phase == "prompt":
+            P = MR.LONG_PROMPT
+            ids = texts.long2_prompt(P)[0] if a.text == "long2" else texts.long_chat(P, 0)[0]
+            ids = torch.tensor(ids)
+            keep = torch.cat([MR.long_early(), torch.tensor([P - 1])])
+            os.makedirs(sdir, exist_ok=True)
+        else:
+            ids, _, keep, _ = MR.case_tokens(a.text)
+        if a.phase == "resume":
+            pre = torch.load(f"{sdir}/prompt.pt")
+            P0 = len(pre["prompt_ids"])
+            assert torch.equal(ids[:P0], pre["prompt_ids"]) and torch.equal(keep[keep < P0], pre["positions"])
+    elif a.text == "golden":
         ids = golden_text_ids(a.n)
     else:
         ids = torch.load(f"/home/ubuntu/bringup/ref/accuracy/{a.text}.pt", mmap=True)["token_ids"]
         ids = (ids[: a.n] if a.n else ids).long().clone()
-    streams = {n: head.embed_stream(ids) for n in names}
+    streams = {n: head.embed_stream(ids[P0:]) for n in names}
     tables = {
         n: QuantTable(table, VARIANTS[n]["ple_tab"]) if VARIANTS.get(n, {}).get("ple_tab") else table for n in names
     }
@@ -173,7 +203,16 @@ def main():
         W = ckpt.layer(L)
         for n in names:
             Wn = W if n == "fp32" else quant_layer(W, VARIANTS[n])
-            streams[n] = M.run_layer(cfg, L, Wn, streams[n], ids, 0, states[n][L], tables[n])
+            st = torch.load(f"{sdir}/{n}_L{L}.pt") if a.phase == "resume" else states[n][L]
+            outs = []
+            for s in range(P0, len(ids), chunk):
+                e = min(len(ids), s + chunk)
+                outs.append(M.run_layer(cfg, L, Wn, streams[n][s - P0 : e - P0], ids[s:e], s, st, tables[n]))
+            streams[n] = torch.cat(outs)
+            if a.phase == "prompt":
+                torch.save(st, f"{sdir}/{n}_L{L}.pt")
+            if long_:  # the state is on disk (prompt) or no longer needed
+                states[n][L] = None
         print(f"layer {L} {time.time()-t0:.0f}s", flush=True)
     res = {}
     lm = head.lm_head
@@ -186,12 +225,24 @@ def main():
         head.lm_head = (
             lm if hf_ == "fp32" else lm.to(torch.bfloat16).float() if hf_ == "bf16" else quant_linear_weight(lm, hf_)
         )
-        lg = head.logits(streams[n])
+        if keep is None:
+            lg = head.logits(streams[n])
+        else:
+            mine = keep[keep >= P0]
+            lg = torch.cat([head.logits(streams[n][mine[i : i + 512] - P0]) for i in range(0, len(mine), 512)])
         head.lm_head = hw
+        if a.phase == "prompt":
+            torch.save(dict(prompt_ids=ids, positions=keep, **{n: lg}), f"{sdir}/prompt_{n}.pt")
+            if not os.path.exists(f"{sdir}/prompt.pt"):
+                torch.save(dict(prompt_ids=ids, positions=keep), f"{sdir}/prompt.pt")
+            print(f"{n}: prompt state + {len(keep)} prompt-position logits in {sdir}", flush=True)
+            continue
+        if a.phase == "resume":
+            lg = torch.cat([torch.load(f"{sdir}/prompt_{n}.pt")[n], lg])
         if a.save_logits:
             os.makedirs(a.save_logits, exist_ok=True)
-            torch.save(dict(positions=torch.arange(len(ids)), logits=lg.to(torch.float16), token_ids=ids),
-                       f"{a.save_logits}/{a.text}_{n}.pt")  # fmt: skip
+            torch.save(dict(positions=torch.arange(len(ids)) if keep is None else keep, logits=lg.to(torch.float16),
+                            token_ids=ids), f"{a.save_logits}/{a.text}_{n}.pt")  # fmt: skip
         if ref is not None:
             res[n] = kl_stats(ref[16:], lg[16:])
             print(n, res[n], flush=True)

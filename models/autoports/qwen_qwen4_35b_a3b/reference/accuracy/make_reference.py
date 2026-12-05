@@ -12,6 +12,11 @@ Output /home/ubuntu/bringup/ref/accuracy/<case>.pt:
   ref_nll     float32 [M]     fp32 NLL of the target under the reference (sanity)
 Case `long`: 32768-token prompt + 300 model-written tokens; stored positions = the 300 positions predicting the
 response (last positions) plus 256 evenly spaced earlier positions from 2048 up (scored = user text there).
+Case `long2`: the same shape on a second text (texts.long2_chat: pydantic / rich modules + the port's own greedy
+response, frozen in reference/data/long2_response.json); every response position is stored.
+  --phase prompt (before the response exists): run the 32768-token prompt only, keep each layer's state and the
+  logits at the stored prompt positions in <out>/<case>_prompt_state/; --phase resume: extend those states over the
+  response only (no recompute of the prompt) and write <case>.pt as a whole-text run would.
 A TT logits file has the same keys (token_ids, positions, logits; others optional).
 Timings per (layer, chunk) are written to <case>.timing.json for extrapolation to longer contexts.
 """
@@ -30,51 +35,74 @@ from .. import texts  # noqa: E402
 from ..weights import Checkpoint  # noqa: E402
 
 LONG_PROMPT, LONG_RESP, LONG_SAMPLES = 32768, 300, 256
+LONG_CASES = ("long", "long2")
+
+
+def long_early():
+    return torch.linspace(2048, LONG_PROMPT - 2, LONG_SAMPLES).long().unique()
 
 
 def case_tokens(name):
     if name == "long":
         ids, cats = texts.long_chat(LONG_PROMPT, LONG_RESP)
+    elif name == "long2":
+        ids, cats = texts.long2_chat(LONG_PROMPT)
     else:
         ids, cats = texts.ACCURACY_CASES[name]()
     ids, cats = torch.tensor(ids), torch.tensor(cats, dtype=torch.uint8)
     N = len(ids)
     scored_cat = (cats == 0) | (cats == 1) | (cats == 2)
-    if name == "long":
+    if name in LONG_CASES:
         last = torch.arange(LONG_PROMPT - 1, N - 1)
-        early = torch.linspace(2048, LONG_PROMPT - 2, LONG_SAMPLES).long().unique()
-        positions = torch.cat([early, last])
+        positions = torch.cat([long_early(), last])
     else:
         positions = torch.arange(N - 1)
     scored = scored_cat[positions + 1]
-    if name != "long":  # drop positions that never get scored to keep files small
+    if name not in LONG_CASES:  # drop positions that never get scored to keep files small
         keep = scored
         positions, scored = positions[keep], scored[keep]
     return ids, cats, positions, scored
 
 
-def run(name, chunk):
-    ids, cats, positions, scored = case_tokens(name)
+def run(name, chunk, phase="all"):
+    """phase all: the whole text; prompt / resume (long cases): see the module docstring"""
+    sdir = f"{OUT}/accuracy/{name}_prompt_state"
+    P0 = 0  # first position this run computes
+    if phase == "prompt":
+        assert name in LONG_CASES
+        ids, _ = texts.long2_prompt(LONG_PROMPT) if name == "long2" else texts.long_chat(LONG_PROMPT, 0)
+        ids = torch.tensor(ids)
+        positions = torch.cat([long_early(), torch.tensor([LONG_PROMPT - 1])])
+        os.makedirs(sdir, exist_ok=True)
+    else:
+        ids, cats, positions, scored = case_tokens(name)
     N = len(ids)
+    if phase == "resume":
+        pre = torch.load(f"{sdir}/prompt.pt")
+        P0 = len(pre["prompt_ids"])
+        assert torch.equal(ids[:P0], pre["prompt_ids"]), "the prompt changed since --phase prompt"
+        assert torch.equal(positions[positions < P0], pre["positions"])
     ckpt = Checkpoint()
     cfg = M.Cfg()
     table = ckpt.ngram_table()
     head = M.Head(cfg, ckpt)
-    stream = head.embed_stream(ids)
-    timing = {"N": N, "chunk": chunk, "layers": []}
+    stream = head.embed_stream(ids[P0:])
+    timing = {"N": N, "chunk": chunk, "phase": phase, "P0": P0, "layers": []}
     t0 = time.time()
     for L in range(cfg.num_layers):
         tl = time.time()
         W = ckpt.layer(L)
         t_load = time.time() - tl
-        st, outs, chunks = {}, [], []
-        for s in range(0, N, chunk):
+        st, outs, chunks = (torch.load(f"{sdir}/L{L}.pt") if phase == "resume" else {}), [], []
+        for s in range(P0, N, chunk):
             e = min(N, s + chunk)
             tc = time.time()
-            outs.append(M.run_layer(cfg, L, W, stream[s:e], ids[s:e], s, st, table))
+            outs.append(M.run_layer(cfg, L, W, stream[s - P0 : e - P0], ids[s:e], s, st, table))
             chunks.append([s, e, time.time() - tc])
         stream = torch.cat(outs)
-        del outs, W
+        if phase == "prompt":
+            torch.save(st, f"{sdir}/L{L}.pt")
+        del outs, W, st
         timing["layers"].append({"layer": L, "type": cfg.layer_types[L], "load_s": t_load, "chunks": chunks})
         print(
             f"[{name}] layer {L} {cfg.layer_types[L]} {time.time() - tl:.0f}s (total {time.time() - t0:.0f}s)",
@@ -82,12 +110,21 @@ def run(name, chunk):
         )
     th = time.time()
     logits = []
-    for i in range(0, len(positions), 512):
-        x, _ = M.gated_residual(cfg, stream[positions[i : i + 512]], head.W, "", None, inject=False)
+    mine = positions[positions >= P0]
+    for i in range(0, len(mine), 512):
+        x, _ = M.gated_residual(cfg, stream[mine[i : i + 512] - P0], head.W, "", None, inject=False)
         logits.append(torch.nn.functional.linear(x, head.lm_head))
     logits = torch.cat(logits)
     timing["head_s"] = time.time() - th
     timing["total_s"] = time.time() - t0
+    if phase == "prompt":
+        torch.save(dict(prompt_ids=ids, positions=positions, logits=logits, timing=timing), f"{sdir}/prompt.pt")
+        print(f"[{name}] prompt state + {len(positions)} prompt-position logits in {sdir}, {timing['total_s']:.0f}s")
+        assert_no_ttnn()
+        return
+    if phase == "resume":
+        logits = torch.cat([pre["logits"], logits])
+        timing["prompt_total_s"] = pre["timing"]["total_s"]
     nll = -torch.log_softmax(logits.double(), -1)[torch.arange(len(positions)), ids[positions + 1]].float()
     out = dict(
         token_ids=ids,
@@ -113,6 +150,7 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("cases", nargs="+")
     ap.add_argument("--chunk", type=int, default=0, help="prefill chunk (0: 8192 for long, whole text otherwise)")
+    ap.add_argument("--phase", default="all", choices=["all", "prompt", "resume"], help="long cases: see above")
     a = ap.parse_args()
     for c in a.cases:
-        run(c, a.chunk or (8192 if c == "long" else 1 << 20))
+        run(c, a.chunk or (8192 if c in LONG_CASES else 1 << 20), a.phase)
