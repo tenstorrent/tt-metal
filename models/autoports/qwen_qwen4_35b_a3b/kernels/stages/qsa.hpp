@@ -27,6 +27,7 @@ FORCE_INLINE void qsa_nc() {
 #if defined(COMPILE_FOR_TRISC)
 template <class C>
 ALWI void qsa_tr() {
+    qsa::qsa_tc_shift();
     qsa::qsa_trisc_loop();  // hw startup: the builder's TRISC prologue (HW_A / HW_B / HW_OUT)
 }
 #endif

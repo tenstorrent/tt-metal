@@ -702,7 +702,8 @@ ALWI void qsa_trisc_loop() {
     }
 }
 
-ALWI void qsa_trisc() {
+// DIET2 >= 2: CBs at offsets inside their region (once per kernel, before any CB use; the builder entry calls it too)
+ALWI void qsa_tc_shift() {
     if constexpr (QSA_CBOFF_XQK != 0) {
         tc_shift(CB_XQK, QSA_CBOFF_XQK);
     }
@@ -712,6 +713,10 @@ ALWI void qsa_trisc() {
     if constexpr (QSA_CBOFF_ROPE != 0) {
         tc_shift(CB_ROPE, QSA_CBOFF_ROPE);
     }
+}
+
+ALWI void qsa_trisc() {
+    qsa_tc_shift();
     compute_kernel_hw_startup(CB_QA, CB_KV, CB_S);
     qsa_trisc_loop();
 }
