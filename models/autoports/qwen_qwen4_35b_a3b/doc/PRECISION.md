@@ -170,6 +170,14 @@ Every short-text bucket passes. Defects:
   starts inside layer 0's prefill GDN op and is not explained by bf16 rounding of its inputs. Owner: prefill agent.
   The 32768-33066 bucket stays an open defect on the served (prefill-built) path until that op is fixed and a1's long
   case is rescored; the decode-built score (0.0146 / 94.31%) is the device's decode accuracy at 32K.
+- a1 long + code rescored with the prefill fix (2026-12-05, QWEN4_PF_OPTS=gdn_fp32_state=1, snapshot b85a0a1a323,
+  served prefill-built path, B=1, out ref/accuracy_tt/p16_gdnfp32, accuracy_gate vs v1b): long 32768-33066 (n 299) KL
+  mean / p95 / top-1 0.0177 / 0.0564 / 89.30% (stock 0.0576 / 87.63%; decode-built 0.0146 / 94.31%; bound 0.0162 /
+  96.42%): KL -69%, top-1 +1.7 pt, still a DEFECT. code: all rows ok (all 0.0130 / 98.42% vs v1b 0.0107 / 98.21%;
+  0-512 0.0394 / 94.79% vs bound 0.0500 / 93.79%; the earlier user-category row is not in this gate output). The fp32
+  state is a clear gain and neutral on code (default flip: prefill agent); the long top-1 gap to the decode-built
+  context (89.3 vs 94.3%) says something besides the L0-2 GDN prefill state still differs at 32K (QSA prefill or
+  deeper layers): open.
 - 8-16K bucket CLOSED (2026-12-05): scored on every position 8192..16398 (n 8207, all user text) of a decode-built run
   (--record-range 8192 16400, b97c3e7d1c6) against an fp32 reference regenerated for positions < 16400
   (precision_study --save-ref; vs the stored reference on the 120 shared positions KL mean 0.0026, max 0.10) and the
