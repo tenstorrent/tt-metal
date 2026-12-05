@@ -13,6 +13,8 @@
 #include "autograd/auto_context.hpp"
 #include "core/device.hpp"
 #include "core/tt_tensor_utils.hpp"
+#include "ops/matmul_op.hpp"
+#include "utils/memory_utils.hpp"
 
 class MatmulsTest : public ::testing::Test {
 public:
@@ -236,5 +238,83 @@ TEST_F(MatmulsTest, MatMulBackwardTransposeBoth) {
 
     EXPECT_TRUE(xt::allclose(grad_a, expected_grad_a));
     EXPECT_TRUE(xt::allclose(grad_b, expected_grad_b));
+}
+
+TEST_F(MatmulsTest, MatMulBackwardSkipsUnneededGradients) {
+    xt::xarray<float> a = {{1, 2}, {3, 4}};
+    xt::xarray<float> b = {{5, 6}, {7, 8}};
+    xt::xarray<float> out_grad = {{1, 1}, {1, 1}};
+
+    auto* device = &autograd::ctx().get_device();
+    auto t_a = core::from_xtensor(a, device);
+    auto t_b = core::from_xtensor(b, device);
+    auto t_out_grad = core::from_xtensor(out_grad, device);
+
+    for (const bool transpose_a : {false, true}) {
+        for (const bool transpose_b : {false, true}) {
+            const auto [expected_grad_a, expected_grad_b] = ::matmul_backward(a, b, out_grad, transpose_a, transpose_b);
+
+            const auto [a_only_grad_a, a_only_grad_b] =
+                matmul_backward(t_a, t_b, t_out_grad, transpose_a, transpose_b, true, false);
+            EXPECT_TRUE(core::is_tensor_initialized(a_only_grad_a));
+            EXPECT_FALSE(core::is_tensor_initialized(a_only_grad_b));
+            EXPECT_TRUE(xt::allclose(core::to_xtensor(a_only_grad_a), expected_grad_a));
+
+            const auto [b_only_grad_a, b_only_grad_b] =
+                matmul_backward(t_a, t_b, t_out_grad, transpose_a, transpose_b, false, true);
+            EXPECT_FALSE(core::is_tensor_initialized(b_only_grad_a));
+            EXPECT_TRUE(core::is_tensor_initialized(b_only_grad_b));
+            EXPECT_TRUE(xt::allclose(core::to_xtensor(b_only_grad_b), expected_grad_b));
+
+            const auto [none_grad_a, none_grad_b] =
+                matmul_backward(t_a, t_b, t_out_grad, transpose_a, transpose_b, false, false);
+            EXPECT_FALSE(core::is_tensor_initialized(none_grad_a));
+            EXPECT_FALSE(core::is_tensor_initialized(none_grad_b));
+        }
+    }
+}
+
+TEST_F(MatmulsTest, MatMulOpSkipsUnneededGradients) {
+    xt::xarray<float> a_host = {{1, 2}, {3, 4}};
+    xt::xarray<float> b_host = {{5, 6}, {7, 8}};
+    xt::xarray<float> out_grad_host = {{1, 1}, {1, 1}};
+
+    auto* device = &autograd::ctx().get_device();
+    const auto t_a = core::from_xtensor(a_host, device);
+    const auto t_b = core::from_xtensor(b_host, device);
+    const auto t_out_grad = core::from_xtensor(out_grad_host, device);
+    const auto [expected_grad_a, expected_grad_b] = ::matmul_backward(a_host, b_host, out_grad_host, false, true);
+
+    auto measure_allocs = [&](bool a_grad, bool b_grad) {
+        auto a = autograd::create_tensor(t_a, a_grad);
+        auto b = autograd::create_tensor(t_b, b_grad);
+        auto out = ops::matmul_op(a, b, /*transpose_a=*/false, /*transpose_b=*/true);
+        out->set_grad(t_out_grad);
+        utils::MemoryUsageTracker::clear();
+        int64_t allocs = 0;
+        {
+            const auto guard = utils::MemoryUsageTracker::begin_capture();
+            out->backward();
+            utils::MemoryUsageTracker::end_capture("matmul_bw");
+            allocs = utils::MemoryUsageTracker::get_dram_usage("matmul_bw").total_allocations;
+        }
+        EXPECT_EQ(a->is_grad_initialized(), a_grad);
+        EXPECT_EQ(b->is_grad_initialized(), b_grad);
+        if (a_grad) {
+            EXPECT_TRUE(xt::allclose(core::to_xtensor(a->get_grad()), expected_grad_a));
+        }
+        if (b_grad) {
+            EXPECT_TRUE(xt::allclose(core::to_xtensor(b->get_grad()), expected_grad_b));
+        }
+        autograd::ctx().reset_graph();
+        return allocs;
+    };
+
+    // Warm backward programs so one-time kernel-binary allocations do not skew full_allocs.
+    (void)measure_allocs(true, true);
+    const int64_t full_allocs = measure_allocs(true, true);
+    ASSERT_GT(full_allocs, 0);
+    EXPECT_LT(measure_allocs(true, false), full_allocs);
+    EXPECT_LT(measure_allocs(false, true), full_allocs);
 }
 }  // namespace ttml::ttnn_fixed::tests
