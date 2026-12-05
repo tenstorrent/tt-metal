@@ -14,16 +14,21 @@ from ttnn.operations.g6_triu import g6_triu_program_descriptor as pd
 
 
 @pytest.mark.parametrize(
-    "shape,diagonal,block_tiles,depth,min_tiles",
+    "shape,diagonal,block_tiles,depth,min_tiles,assignment",
     [
-        ((1, 1, 512, 512), 1, 1, 2, 1),
-        ((1, 1, 512, 512), 0, 2, 2, 8),  # 32 cores x 8 tiles, 4 blocks of 2
-        ((1, 1, 2048, 2048), 1, 8, 2, 1),  # ragged: 38/37 tiles per core in blocks of 8
-        ((1, 1, 2048, 2048), -40, 5, 1, 64),  # single-buffer, 64 cores
-        ((1, 1, 96, 320), 7, 3, 2, 4),
+        ((1, 1, 512, 512), 1, 1, 2, 1, "contiguous"),
+        ((1, 1, 512, 512), 0, 2, 2, 8, "contiguous"),  # 32 cores x 8 tiles, 4 blocks of 2
+        ((1, 1, 2048, 2048), 1, 8, 2, 1, "contiguous"),  # ragged: 38/37 tiles per core in blocks of 8
+        ((1, 1, 2048, 2048), -40, 5, 1, 64, "contiguous"),  # single-buffer, 64 cores
+        ((1, 1, 96, 320), 7, 3, 2, 4, "contiguous"),
+        # Phase 0 cyclic path, kept live as a knob
+        ((1, 1, 512, 512), 1, 1, 2, 1, "cyclic"),
+        ((1, 1, 2048, 2048), 1, 8, 2, 1, "cyclic"),
+        ((1, 1, 96, 320), 7, 3, 2, 4, "cyclic"),
     ],
 )
-def test_knobs(shape, diagonal, block_tiles, depth, min_tiles, device, monkeypatch):
+def test_knobs(shape, diagonal, block_tiles, depth, min_tiles, assignment, device, monkeypatch):
+    monkeypatch.setattr(pd, "CORE_ASSIGNMENT", assignment)
     monkeypatch.setattr(pd, "BLOCK_TILES_REQUEST", block_tiles)
     monkeypatch.setattr(pd, "CB_DEPTH_BLOCKS", depth)
     monkeypatch.setattr(pd, "MIN_TILES_PER_CORE", min_tiles)

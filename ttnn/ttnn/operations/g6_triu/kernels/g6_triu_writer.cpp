@@ -26,7 +26,7 @@ void kernel_main() {
     constexpr uint32_t block_tiles = get_compile_time_arg_val(2);
     constexpr uint32_t tensor_w_tiles = get_compile_time_arg_val(3);
     constexpr uint32_t tensor_h_tiles = get_compile_time_arg_val(4);
-    constexpr uint32_t num_cores = get_compile_time_arg_val(5);  // cyclic stride
+    constexpr uint32_t tile_stride = get_compile_time_arg_val(5);  // list stride: num_cores (cyclic) or 1 (contiguous)
     constexpr uint32_t page_bytes = get_compile_time_arg_val(6);
     constexpr auto output_args = TensorAccessorArgs<7>();
 
@@ -42,7 +42,7 @@ void kernel_main() {
     cb_wait_front(cb_zero_tile, 1);
     const uint32_t zero_page_addr = get_read_ptr(cb_zero_tile);
 
-    g6_triu::TileCursor cursor = g6_triu::make_cursor<tensor_w_tiles, tensor_h_tiles, num_cores>(first_tile);
+    g6_triu::TileCursor cursor = g6_triu::make_cursor<tensor_w_tiles, tensor_h_tiles, tile_stride>(first_tile);
 
     for (uint32_t m0 = 0; m0 < core_tiles; m0 += block_tiles) {
         const uint32_t n = (core_tiles - m0) < block_tiles ? (core_tiles - m0) : block_tiles;  // ragged in work only
@@ -56,7 +56,7 @@ void kernel_main() {
             } else {
                 any_nonzero = true;
             }
-            g6_triu::advance<tensor_w_tiles, tensor_h_tiles, num_cores>(cursor);
+            g6_triu::advance<tensor_w_tiles, tensor_h_tiles, tile_stride>(cursor);
         }
 
         // store_nonzero_tiles_block
@@ -68,7 +68,7 @@ void kernel_main() {
                 if (g6_triu::classify(c.delta(d)) != g6_triu::TileClass::Zero) {
                     noc_async_write_tile(c.t, output_accessor, block_addr + s * page_bytes);
                 }
-                g6_triu::advance<tensor_w_tiles, tensor_h_tiles, num_cores>(c);
+                g6_triu::advance<tensor_w_tiles, tensor_h_tiles, tile_stride>(c);
             }
             noc_async_writes_flushed();  // slots must be read out before the reader may refill them
         }

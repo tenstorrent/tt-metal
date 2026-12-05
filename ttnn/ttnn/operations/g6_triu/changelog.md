@@ -34,3 +34,33 @@
   test_g6_triu_precision_baseline.py.
 - **Refinement queue**: perf only (TARGET == SUPPORTED). R1 host-knob co-tune, R2 cross-RISC rebalance, R3
   in-flight depth / issue order. All target the flagged c1 profile.
+
+## Refinement 1 — Co-tune the exposed host knobs on the flagged c1 profile
+- Date: 2026-12-05
+- What was done:
+  - Added a host knob `CORE_ASSIGNMENT` ∈ {"cyclic", "contiguous"} in `g6_triu_program_descriptor.py` (single source).
+    The plan carries `core_assignment` and `tile_stride` (num_cores for cyclic, 1 for contiguous), and `core_assignment()`
+    derives each core's `first_tile`. The kernels' cursor stride CT arg was renamed `num_cores` → `tile_stride`; there
+    is no other kernel change.
+  - Swept on device: min_tiles {1, 2, 3, 4, 5, 6, 8} x assignment {cyclic, contiguous} on c1/c4/c2; block {whole, 2,
+    4, 8, 16} x depth {2, 3} on c2 and c1.
+  - New defaults: `MIN_TILES_PER_CORE = 4`, `CORE_ASSIGNMENT = "contiguous"`. `BLOCK_TILES_REQUEST = None` and
+    `CB_DEPTH_BLOCKS = 2` are unchanged, because block and depth moved nothing beyond noise.
+  - Device-ns medians of 3 runs, old → new:
+    - c1: 3825 → 3525 (−7.8%)
+    - c4: 3788 → 3493 (−7.8%)
+    - c2: 36.0 → 33.8 us (−6.0%)
+  - Contiguous beat cyclic on c2 as well, even though the design ranked cyclic first for read balance.
+  - Single runs varied by about ±5% (one c1 run came in at 3292 ns), so the decision was made on repeated medians.
+- Accuracy achieved: bit-exact (PCC=1.0, relative RMS=0) on every swept shape: 512², 2048², 96x320 and 32².
+- Golden test progress: 23/23 passing.
+- Issues encountered:
+  - A tracy-capture crash (exit 3, no trace written) on an 84-op profile run. The tests passed, and the run
+    succeeded at 48 ops.
+  - Finding: c1 stays at ≈2.2x its bandwidth bound (≈1.6 us). Every core-count setting lands at 3.5–4.0 us, which
+    points at fixed per-core latency (the serial read→barrier→write chain) rather than bandwidth. That is R2/R3
+    territory.
+- Tests added:
+  - `test_g6_triu_sweep.py`: an env-driven knob sweep for profiling, bit-exact checked.
+  - `test_g6_triu_debug.py::test_knobs`: now parametrized on assignment, with cyclic cases added and contiguous as
+    the default path.

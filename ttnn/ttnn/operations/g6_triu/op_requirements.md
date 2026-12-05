@@ -48,7 +48,7 @@
   see the harness finding in verification_report.md).
 - **Device ns**: c1 ≈ 4.1 us, c4 ≈ 4.0 us, c2 ≈ 36.3 us, c3 ≈ 3.0 us.
 
-### [ ] Refinement 1 — Co-tune the exposed host knobs on the flagged c1 profile
+### [x] Refinement 1 — Co-tune the exposed host knobs on the flagged c1 profile
 
 **Type**: perf
 
@@ -81,6 +81,8 @@ If a chosen setting makes a new kernel path the default, add a knob case there.
 - measured device-ns on c1 improves beyond noise (>3%);
 - the golden suite is green and bit-exact;
 - c2 and c4 show no regression beyond noise, and c3 passes.
+
+**Outcome**: new defaults `MIN_TILES_PER_CORE=4` (c1/c4 run on 64 cores x 4 tiles) and `CORE_ASSIGNMENT="contiguous"` (new host knob; cyclic kept live). Device-ns medians of 3 runs, old → new: c1 3825 → 3525 (−7.8%), c4 3788 → 3493 (−7.8%), c2 36.0 → 33.8 us (−6.0%); c3 and the golden suite (23/23) are green and bit-exact. Swept: min_tiles {1..6, 8} x {cyclic, contiguous}; block {whole, 2, 4, 8, 16} x depth {2, 3}. Block size and depth sit inside the ~3% noise band on c1 and c2, so `BLOCK_TILES_REQUEST=None` (whole assignment) stays. c1 is still ≈2.2x its bandwidth bound (802816 B ≈ 1.6 us at DRAM peak), and every core-count setting lands at 3.5–4.0 us. That points at fixed per-core latency (launch plus the serial read→barrier→write chain), not bandwidth. Next: R2 (move zero writes onto the idle NCRISC) and R3 (per-tile read retirement). Neither was tried here because both are kernel changes, outside this knob-turn's scope.
 
 ### [ ] Refinement 2 — Rebalance c1's work across the two data-movement RISCs
 

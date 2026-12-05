@@ -54,7 +54,7 @@ void kernel_main() {
     constexpr uint32_t block_tiles = get_compile_time_arg_val(1);
     constexpr uint32_t tensor_w_tiles = get_compile_time_arg_val(2);
     constexpr uint32_t tensor_h_tiles = get_compile_time_arg_val(3);
-    constexpr uint32_t num_cores = get_compile_time_arg_val(4);  // cyclic stride
+    constexpr uint32_t tile_stride = get_compile_time_arg_val(4);  // list stride: num_cores (cyclic) or 1 (contiguous)
     constexpr uint32_t page_bytes = get_compile_time_arg_val(5);
     constexpr auto input_args = TensorAccessorArgs<6>();
     constexpr uint32_t elem_bytes = page_bytes / (g6_triu::TILE_DIM * g6_triu::TILE_DIM);
@@ -67,7 +67,7 @@ void kernel_main() {
 
     const auto input_accessor = TensorAccessor(input_args, input_addr, page_bytes);
 
-    g6_triu::TileCursor cursor = g6_triu::make_cursor<tensor_w_tiles, tensor_h_tiles, num_cores>(first_tile);
+    g6_triu::TileCursor cursor = g6_triu::make_cursor<tensor_w_tiles, tensor_h_tiles, tile_stride>(first_tile);
 
     for (uint32_t m0 = 0; m0 < core_tiles; m0 += block_tiles) {
         const uint32_t n = (core_tiles - m0) < block_tiles ? (core_tiles - m0) : block_tiles;  // ragged in work only
@@ -83,7 +83,7 @@ void kernel_main() {
                 noc_async_read_tile(cursor.t, input_accessor, block_addr + s * page_bytes);
                 any_edge |= (cls == g6_triu::TileClass::Edge);
             }
-            g6_triu::advance<tensor_w_tiles, tensor_h_tiles, num_cores>(cursor);
+            g6_triu::advance<tensor_w_tiles, tensor_h_tiles, tile_stride>(cursor);
         }
         noc_async_read_barrier();
 
@@ -95,7 +95,7 @@ void kernel_main() {
                 if (g6_triu::classify(delta) == g6_triu::TileClass::Edge) {
                     mask_edge_tile<elem_bytes>(block_addr + s * page_bytes, delta);
                 }
-                g6_triu::advance<tensor_w_tiles, tensor_h_tiles, num_cores>(c);
+                g6_triu::advance<tensor_w_tiles, tensor_h_tiles, tile_stride>(c);
             }
         }
 

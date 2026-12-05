@@ -14,8 +14,8 @@ Schema: `.claude/references/l1-footprint-discipline.md`. Block axis: the flat ou
 |--------|-------|----------------|
 | `page_bytes` | 2048 | bfloat16 32x32 tile (SUPPORTED dtype/layout; validate tile shape) |
 | `total_tiles` | `B0*B1*ceil(H/32)*ceil(W/32)`; golden max 4096 | input shape |
-| `num_cores` | `min(gx*gy, ceil(total_tiles / min_tiles_per_core))` | host; `min_tiles_per_core` = 1 in Phase 0 |
-| `core_tiles_max` | `ceil(total_tiles / num_cores)` | cyclic split |
+| `num_cores` | `min(gx*gy, ceil(total_tiles / min_tiles_per_core))` | host; `min_tiles_per_core` = 1 in Phase 0, 4 since R1 (c1/c4 → 64 cores) |
+| `core_tiles_max` | `ceil(total_tiles / num_cores)` | cyclic or contiguous split (`CORE_ASSIGNMENT`, contiguous since R1); same per-core counts |
 | `block_tiles_cap` | `floor((1347776 - page_bytes) / (page_bytes * cb_depth_blocks))` = 328 | BB-05 L1 share, `cb_depth_blocks` = 2 |
 | `block_tiles` | `min(core_tiles_max, block_tiles_cap)` ≤ 328 | always bounded by the cap; no predicate needed |
 | `eff_depth` | `min(cb_depth_blocks, ceil(core_tiles_max / block_tiles))` ∈ {1, 2} | one block per core ⇒ 1 |
@@ -25,7 +25,7 @@ Schema: `.claude/references/l1-footprint-discipline.md`. Block axis: the flat ou
 `L1 = page_bytes * (block_tiles * eff_depth + 1)` — the `block_tiles * eff_depth` term scales with
 the block-extent and depth knobs, the `+1` is constant. Bounded by `2048 * (328*2 + 1) = 1345536 B ≤ 1347776 B`
 for any shape. Golden shapes (one block per core, `eff_depth = 1`): with a 110-core grid, c2 =
-`2048 * (38 + 1) = 79872 B`, c1/c4 = `2048 * (3 + 1) = 8192 B`, c3 = `2048 * 2 = 4096 B`.
+`2048 * (38 + 1) = 79872 B`, c1/c4 = `2048 * (3 + 1) = 8192 B` at Phase 0, `2048 * (4 + 1) = 10240 B` since R1 (64 cores x 4 tiles), c3 = `2048 * 2 = 4096 B`.
 
 ## Data-movement budget
 
@@ -37,4 +37,4 @@ for any shape. Golden shapes (one block per core, `eff_depth = 1`): with a 110-c
 
 Totals (c2): DRAM read 4259840 B, DRAM write 8388608 B, NoC cross-core 0 B. (c1): read 278528 B, write 524288 B, cross-core 0 B.
 
-> Cheapest-traffic split considered: flat tile index, cyclic — at the DRAM minimum (keep+edge tiles read once, every tile written once), 0 cross-core bytes. Implemented: the same split. Every other split (contiguous ranges, row, column, 2-D) moves identical bytes; they differ only in per-core balance, which is a perf lamp, not a traffic delta.
+> Cheapest-traffic split considered: flat tile index, cyclic — at the DRAM minimum (keep+edge tiles read once, every tile written once), 0 cross-core bytes. Implemented: the same split at Phase 0; R1 switched the default to contiguous ranges (`CORE_ASSIGNMENT`, measured faster), with traffic unchanged. Every other split (contiguous ranges, row, column, 2-D) moves identical bytes; they differ only in per-core balance, which is a perf lamp, not a traffic delta.

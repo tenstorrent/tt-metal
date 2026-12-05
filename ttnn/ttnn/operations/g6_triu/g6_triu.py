@@ -120,6 +120,7 @@ def g6_triu_plan(input_tensor) -> G6TriuPlan:
         _pd.CB_DEPTH_BLOCKS,
         _pd.MIN_TILES_PER_CORE,
         _pd.BLOCK_TILES_REQUEST,
+        _pd.CORE_ASSIGNMENT,
     )
 
 

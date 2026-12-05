@@ -24,10 +24,15 @@ TILE_DIM = 32
 # BB-05: L1 the op may use per core.
 L1_BUDGET = 1347776
 
-# Host knobs (Phase 0 values from op_design.md Blocking Model).
+# Host knobs (op_design.md Blocking Model; values co-tuned on device in Refinement 1, see changelog.md).
 CB_DEPTH_BLOCKS = 2  # requested depth of cb_input_tiles in blocks
-MIN_TILES_PER_CORE = 1  # fill the grid
+MIN_TILES_PER_CORE = 4  # R1: c1 runs on 64 cores x 4 tiles (-8% vs 110 cores x 2-3 tiles); c2 still fills the grid
 BLOCK_TILES_REQUEST = None  # None = whole per-core assignment (clamped by the L1 cap)
+# Tile -> core assignment: "cyclic" (core k owns t = k + m*num_cores; balances reads, staggers banks)
+# or "contiguous" (core k owns one consecutive range of flat tile indices, split_work_to_cores style).
+# R1: contiguous measured faster on c1 / c4 (~-8%) and c2 (~-6%), so it is the default.
+CORE_ASSIGNMENT = "contiguous"
+_ASSIGNMENTS = ("cyclic", "contiguous")
 
 # CB slots (semantic names).
 CB_INPUT_TILES = 0
@@ -54,6 +59,8 @@ class G6TriuPlan:
     num_blocks_max: int
     footprint_bytes: int
     grid: tuple
+    core_assignment: str
+    tile_stride: int  # distance between consecutive entries of a core's tile list (kernel CT arg)
 
 
 def _div_up(a, b):
@@ -61,7 +68,11 @@ def _div_up(a, b):
 
 
 @lru_cache(maxsize=None)
-def compute_plan(shape, page_bytes, grid, cb_depth_blocks, min_tiles_per_core, block_tiles_request) -> G6TriuPlan:
+def compute_plan(
+    shape, page_bytes, grid, cb_depth_blocks, min_tiles_per_core, block_tiles_request, core_assignment="cyclic"
+) -> G6TriuPlan:
+    if core_assignment not in _ASSIGNMENTS:
+        raise ValueError(f"g6_triu: core_assignment must be one of {_ASSIGNMENTS}, got {core_assignment!r}")
     H, W = shape[-2], shape[-1]
     batch = 1
     for s in shape[:-2]:
@@ -97,16 +108,26 @@ def compute_plan(shape, page_bytes, grid, cb_depth_blocks, min_tiles_per_core, b
         num_blocks_max=num_blocks_max,
         footprint_bytes=footprint,
         grid=grid,
+        core_assignment=core_assignment,
+        tile_stride=num_cores if core_assignment == "cyclic" else 1,
     )
 
 
 def core_assignment(plan: G6TriuPlan):
-    """Cyclic split: core k owns tiles t = k + m*num_cores; returns [(x, y, first_tile, core_tiles)]."""
+    """Per-core (x, y, first_tile, core_tiles); a core's list is t = first_tile + m * plan.tile_stride.
+
+    cyclic: core k owns t = k + m*num_cores. contiguous: core k owns one consecutive range; the first
+    total % num_cores cores get one extra tile. Either way the per-core counts are identical.
+    """
     cores = ttnn.grid_to_cores(plan.num_cores, plan.grid[0], plan.grid[1], True)
+    base, extra = divmod(plan.total_tiles, plan.num_cores)
     out = []
+    start = 0
     for k, core in enumerate(cores):
-        core_tiles = plan.total_tiles // plan.num_cores + (1 if k < plan.total_tiles % plan.num_cores else 0)
-        out.append((core.x, core.y, k, core_tiles))
+        core_tiles = base + (1 if k < extra else 0)
+        first_tile = k if plan.core_assignment == "cyclic" else start
+        out.append((core.x, core.y, first_tile, core_tiles))
+        start += core_tiles
     return out
 
 
@@ -132,7 +153,7 @@ def _build_program_descriptor(plan: G6TriuPlan, input_tensor, output_tensor) -> 
         _cb(CB_ZERO_TILE, plan.page_bytes, 1, dtype, cores),
     ]
 
-    geometry_ct = [plan.block_tiles, plan.tensor_w_tiles, plan.tensor_h_tiles, plan.num_cores, plan.page_bytes]
+    geometry_ct = [plan.block_tiles, plan.tensor_w_tiles, plan.tensor_h_tiles, plan.tile_stride, plan.page_bytes]
     reader_ct = [CB_INPUT_TILES] + geometry_ct
     reader_ct.extend(ttnn.TensorAccessorArgs(input_tensor).get_compile_time_args())
     writer_ct = [CB_INPUT_TILES, CB_ZERO_TILE] + geometry_ct
