@@ -1091,10 +1091,11 @@ def test_moe_r2_step_time(mesh_device):
 
         from models.tt_dit.models.transformers.magi2 import moe_ring as mrmod
 
-        _mm = re.search(r"mring((?:[cpfbsgemtdlrwyqhkzoauijvn]\d+)*)$", name)
+        _mm = re.search(r"mring((?:[cpfbsgemtdlrwyqhkzoauijvnx]\d+)*)$", name)
         mrmod.MR["on"] = _mm is not None
         if _mm:
-            _opts = dict((k, int(v)) for k, v in re.findall(r"([cpfbsgemtdlrwyqhkzoauijvn])(\d+)", _mm.group(1)))
+            _opts = dict((k, int(v)) for k, v in re.findall(r"([cpfbsgemtdlrwyqhkzoauijvnx])(\d+)", _mm.group(1)))
+            mrmod.MR["wswc"] = _opts.get("x", 24)  # ringx x<k>: ws affinity weight cost per piece (row tiles)
             mrmod.MR["ws"] = _opts.get("n", -1)  # ringx n<k>: weight-resident experts, k resident blocks per core
             mrmod.MR["rot"] = _opts.get("i", 0)  # ringx i1: per-core rotated weight read order
             mrmod.MR["wbuf"] = _opts.get("j", 0)  # ringx j<k>: weight blocks buffered

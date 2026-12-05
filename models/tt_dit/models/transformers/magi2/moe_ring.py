@@ -97,7 +97,9 @@ MR = {"on": os.environ.get("MAGI2_R2_MRING", "0") == "1", "calls": 0,
       # ringx weight-resident experts (separate cores, a deal per hop): expert affinity for the whole call (each
       # core runs fixed pieces of experts every hop) and the first "ws" blocks of its pieces resident in L1 (read
       # from DRAM once per call); -1 off. Expert row tiles per unit "emt" (default 6 in this mode: L1)
-      "ws": int(os.environ.get("MAGI2_MRING_WS", "-1"))}  # fmt: skip
+      "ws": int(os.environ.get("MAGI2_MRING_WS", "-1")),
+      # ws: the affinity deal's cost of a piece's per-hop weight reads, in row tiles per call
+      "wswc": int(os.environ.get("MAGI2_MRING_WSWC", "24"))}  # fmt: skip
 WS_CAP = 16  # whole-call pieces per core at most (reader scratch)
 # ringx bench: per moe_ring call, host-synchronized time of the program, then of each MR["diag"] variant in BENCH["diags"]
 # on the same inputs (outputs discarded) -> BENCH["log"] [(variant, us)]
@@ -199,6 +201,17 @@ def _moe_ring_once(layout, x_heads: ttnn.Tensor, r2_all: ttnn.Tensor, xri: ttnn.
     from . import ring2
 
     mesh = layout.mesh_device
+    if os.environ.get("MAGI2_RINGX_L1DUMP", "0") == "1" and not _STATE.get("l1dump"):  # ringx: who holds top L1
+        _STATE["l1dump"] = True
+        try:
+            from loguru import logger
+
+            bufs = [b for b in ttnn._ttnn.reports.get_buffers(mesh) if "L1" in str(b.buffer_type) and b.device_id == 0]
+            bufs.sort(key=lambda b: -b.address)
+            logger.info("RINGX L1 buffers on device 0 at the moe_ring call (address, bytes per bank, layout, type): "
+                        + "; ".join(f"{b.address} {b.max_size_per_bank} {b.buffer_layout} {b.buffer_type}" for b in bufs[:60]))
+        except Exception as e:  # noqa: BLE001 - diagnostics only
+            print("RINGX L1 dump failed", e)
     s_ring, links = layout.sp, layout.ccl_manager.num_links
     hl, r_rows, d = x_heads.shape[1], x_heads.shape[2], x_heads.shape[3]
     assert n == s_ring * r_rows and r_rows % TILE == 0, (n, s_ring, r_rows)
@@ -266,7 +279,7 @@ def _moe_ring_once(layout, x_heads: ttnn.Tensor, r2_all: ttnn.Tensor, xri: ttnn.
         c = {**c, "wbuf": MR["wbuf"]}
     if MR["stag"]:
         assert not MR["merged"] and (MR["hopg"] & 0xFE) == 0xFE, "stag: separate cores, a deal per hop"
-    key = ("mring", id(mesh), str(linear_fidelity()), MR["ws"], MR["stag"], split, MR["merged"], MR["cbuf"], MR["lag"], MR["prow0"], MR["pslow"], MR["crows"], pbuf is not None, MR["rsplit"], MR["mlast"], MR["cfid"], MR["dyn"], cst is not None, MR["hopg"], MR["ne"], MR["slots"], MR["ccols"], rc, MR["bank"], MR["fast"], int(bool(MR["stamp"])), hl, n, d, y_rows, pr, top_k, p_chunks,
+    key = ("mring", id(mesh), str(linear_fidelity()), MR["ws"], MR["wswc"], MR["stag"], split, MR["merged"], MR["cbuf"], MR["lag"], MR["prow0"], MR["pslow"], MR["crows"], pbuf is not None, MR["rsplit"], MR["mlast"], MR["cfid"], MR["dyn"], cst is not None, MR["hopg"], MR["ne"], MR["slots"], MR["ccols"], rc, MR["bank"], MR["fast"], int(bool(MR["stamp"])), hl, n, d, y_rows, pr, top_k, p_chunks,
            info.shape[-1], tuple(sorted((k, v) for k, v in c.items())), expert_kernel._layouts(io))  # fmt: skip
     hit = _PROGS.get(key)
     if hit is None:
@@ -405,7 +418,7 @@ def _build(layout, io, hl, n, d, r_rows, rf, pr, p_chunks, top_k, pack1, c, cst=
         ("EX_WSOFF_CB", str(CB_WSOFF)), ("EX_MRING", "1"), ("EX_YDONE_SEM", str(SEM_YDONE)),
         ("EX_STAG", str(MR["stag"])),
     ] + ([("EX_WS", "1"), ("EX_WS_RB", str(MR["ws"])), ("EX_WS_MT", "65535"), ("EX_WS_CAP", str(WS_CAP)),
-          ("EX_WS_GUR_CB", "13"), ("EX_WS_DNR_CB", "14")] if MR["ws"] >= 0 else []) + [
+          ("EX_WS_GUR_CB", "13"), ("EX_WS_DNR_CB", "14"), ("EX_WS_WC", str(MR["wswc"]))] if MR["ws"] >= 0 else []) + [
     ] + slow_defs  # fmt: skip
 
     def cb(index, pages, dtype, page, cores):
@@ -417,7 +430,7 @@ def _build(layout, io, hl, n, d, r_rows, rf, pr, p_chunks, top_k, pack1, c, cst=
 
     gu_tiles, dn_tiles = dt * 2 * nb, nb * dt
     cnt_w = (groups + 15) // 16 * 16
-    scr_words = cnt_w + groups * 32 + groups + (4 * WS_CAP + n_plan + 2 * groups if MR["ws"] >= 0 else 0)
+    scr_words = cnt_w + groups * 32 + groups + (4 * WS_CAP + n_plan + 3 * groups if MR["ws"] >= 0 else 0)
     ec = expert_cores
     cbs = [
         cb(CB_XRM, xrows * dt, ttnn.bfloat16, BF16_TILE, ec),
