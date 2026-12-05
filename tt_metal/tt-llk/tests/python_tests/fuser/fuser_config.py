@@ -178,6 +178,8 @@ class FuserConfig(TestConfig):
             )
 
     def generate_variant_hash(self):
+        from .kernel_generator import format_state
+
         NON_COMPILATION_ARGUMENTS = [
             "run_configs",
             "variant_id",
@@ -201,6 +203,8 @@ class FuserConfig(TestConfig):
             for field_name, value in self.__dict__.items()
             if field_name not in NON_COMPILATION_ARGUMENTS
         ]
+        # The generated sources depend on the formatter, so a warm artifacts dir must not reuse the other state's variant.
+        temp_str.append(format_state())
 
         self.variant_id = sha256(str(" | ".join(temp_str)).encode()).hexdigest()
 
@@ -228,9 +232,9 @@ class FuserConfig(TestConfig):
         expanded_source = source.replace(source_include, kernel)
         key = sha256(repr((options, expanded_source)).encode()).hexdigest()
         cache_dir = self.ARTEFACTS_DIR / "fused-kernels" / key
-        # __FILE__ (profiler zone ids) must not carry the build root or the key, which hashes host paths.
+        # __FILE__ (profiler zone ids) and DWARF must not carry the build root or the key, which hashes host paths.
         file_maps = [
-            f"-fmacro-prefix-map={root}/=fused-kernels/"
+            f"-ffile-prefix-map={root}/=fused-kernels/"
             for root in sorted({str(cache_dir), str(cache_dir.resolve())})
         ]
         source_at = options.index("-x")
