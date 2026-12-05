@@ -17,9 +17,9 @@
 #
 # Bytes are measured as the rx_bytes delta of the default-route interface. It is
 # host-wide, so anything else downloading at the same time inflates it; on a
-# dedicated/ephemeral runner it is a good proxy. "on-disk" is the content store
-# size (standard) or the nydus blob cache size (lazy), i.e. what was actually
-# fetched and kept.
+# dedicated/ephemeral runner it is a good proxy. "on-disk" is allocated disk
+# blocks (not apparent size, because nydusd pre-sizes sparse blobcache files)
+# across the content store + snapshotter/cache directories.
 
 set -euo pipefail
 
@@ -44,7 +44,9 @@ rx_bytes() {
   if [ -n "$IFACE" ]; then cat "/sys/class/net/${IFACE}/statistics/rx_bytes"; else echo 0; fi
 }
 now_ms() { date +%s%3N; }
-dir_bytes() { sudo du -sb "$1" 2> /dev/null | awk '{ print $1 }' || echo 0; }
+# Allocated disk blocks (not --apparent-size: nydus blobcache uses sparse files),
+# staying on one filesystem (-x) so mounted FUSE RAFS trees are not traversed.
+dir_bytes() { sudo du -sx --block-size=1 "$@" 2> /dev/null | awk '{ s += $1 } END { print s + 0 }'; }
 human() { numfmt --to=iec-i --suffix=B "${1:-0}" 2> /dev/null || echo "${1:-0}B"; }
 secs() { awk -v ms="${1:-0}" 'BEGIN { printf "%.1f", ms / 1000 }'; }
 
@@ -62,9 +64,10 @@ record() {
     <<< "$RESULTS")
 }
 
-# measure <mode> <snapshotter> <ref> <disk-dir>
+# measure <mode> <snapshotter> <ref> <disk-dir...>
 measure() {
-  local mode="$1" snap="$2" ref="$3" disk_dir="$4"
+  local mode="$1" snap="$2" ref="$3"
+  shift 3
   local rx0 rx1 rx2 t0 t1 t2 rc=0
 
   echo "::group::${mode}: pull ${ref}"
@@ -85,7 +88,7 @@ measure() {
   fi
 
   record "$mode" "$ref" "$((t1 - t0))" "$((rx1 - rx0))" "$((t2 - t1))" "$((rx2 - rx1))" \
-    "$(dir_bytes "$disk_dir")" "$rc"
+    "$(dir_bytes "$@")" "$rc"
   return "$rc"
 }
 
@@ -94,13 +97,16 @@ FAILED=0
 # 1) Standard OCI image through the same private containerd (overlayfs snapshotter):
 #    full download + unpack before the container can start.
 measure "oci-overlayfs" overlayfs "$STD_REF" \
-  "${ROOT}/containerd/io.containerd.content.v1.content" || FAILED=1
+  "${ROOT}/containerd/io.containerd.content.v1.content" \
+  "${ROOT}/containerd/io.containerd.snapshotter.v1.overlayfs" || FAILED=1
 # Free the unpacked copy before the next measurement (runner disk is finite).
 "$NERDCTL" --snapshotter overlayfs rmi -f "$STD_REF" > /dev/null 2>&1 || true
 
 # 2) Nydus image: pull fetches manifest + RAFS bootstrap only; file data is
 #    fetched lazily by nydusd (HTTP range requests) while the smoke command runs.
-measure "nydus-lazy" nydus "$NYDUS_REF" "${ROOT}/nydus/cache" || FAILED=1
+measure "nydus-lazy" nydus "$NYDUS_REF" \
+  "${ROOT}/containerd/io.containerd.content.v1.content" \
+  "${ROOT}/nydus" || FAILED=1
 
 echo "::group::nydusd metrics"
 if [ -n "${NYDUS_BIN_DIR:-}" ] && [ -x "${NYDUS_BIN_DIR}/nydusctl" ]; then

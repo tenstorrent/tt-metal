@@ -27,6 +27,9 @@ CONTAINERD_SHA256="3c04696609939393e9943924009ce39177bdf0718d742b35796cb2b42adcb
 RUNC_VERSION="v1.5.3"
 RUNC_SHA256="50dcc0b257d724fe07f3852c2dda52340223f038227c7572644eec870741223e"
 
-# https://github.com/containerd/nerdctl/releases/tag/v2.4.2 (minimal: nerdctl only)
-NERDCTL_VERSION="2.4.2"
-NERDCTL_SHA256="41a66995888043c0ba05f8061574eaba1b9e06b9b21c2a238215179df2728d3f"
+# https://github.com/containerd/nerdctl/releases/tag/v2.2.2 (minimal: nerdctl only)
+# Pinned to 2.2.x: nerdctl 2.3.0+ switched pull to containerd 2.x's transfer service,
+# which omits the snapshot image-ref label that nydus-snapshotter v0.16.1 requires
+# when mounting RAFS ("failed to find image ref of snapshot").
+NERDCTL_VERSION="2.2.2"
+NERDCTL_SHA256="6f637760fb2875e3454e97c3de7438fd17281b5996908cbd8ee1c872b0653cc8"
