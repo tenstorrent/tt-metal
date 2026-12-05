@@ -38,3 +38,12 @@
 - Golden test progress: 10/10 passing (8 golden + 2 regression).
 - Issues encountered: the first stagger implementation used a per-read wrap branch and cost ~100–150 ns on c2/c3. Rewritten as two straight loops; c2/c3 back within noise.
 - Tests added: knob cases `SUB_BLOCKS` ∈ {2, 4 (with BLOCK_TILE_ROWS=3, READ_TRIDS=2), 8 (k=1, READ_TRIDS=1)} and `STAGGER=False` in test_g6_tilize_with_zero_padding_knobs.py; test_g6_tilize_with_zero_padding_perf.py (env-driven perf-variant harness + opt-in clone bound reference).
+
+## Refinement 2 — Remaining c1 headroom: data-movement RISC issue / both-DM-RISC split
+- Date: 2026-12-05
+- What was done: measurement-only outcome (b) per the verifier notes, no kernel/host change. The baseline c1 is 6.46–6.88 µs; the measured bound, `ttnn.clone` of the same bytes (DRAM→DRAM, 110 cores), is 5.76 µs (RM) / 6.54 µs (TILE). So c1 ≈ 1.05–1.2× the measured bound (< 1.35×). The `noc_estimate` CLI is not built on this checkout, so the clone measurement is the bound of record. Whole-op ablation, each run a separate fresh-cache profile and the kernels restored byte-for-byte afterwards: all NoC payloads stubbed 1.31 µs; reads only 4.53 µs; writes only 4.50 µs; full op 6.46 µs. Reads and writes are balanced (≈ 3.2 µs each over the floor) and only partly overlapped. The read phase is DRAM-aggregate bound (≈ 330 GB/s); NCRISC issue does not bind it: halving the request count (k=1, 1024 B reads, Refinement 1) left the reader finish time at ≈ 3.2 µs. So the split_reader lever (more issue parallelism) has nothing to win. The writer-side levers (stagger, per-piece flush) already landed in Refinement 1.
+- Remaining headroom (finding, not a queue item): each core holds one unit, so its writes start only after all its reads. Next lever is overlapping reads and writes across the grid with full-size requests, e.g. phase-shifted core groups or 2 full-width tile rows per core on 32 cores. This is a scheme change outside this heading.
+- Accuracy achieved: unchanged, bit-exact (PCC=1.0, relative RMS=0) on [(1,1,1000,512)] (perf harness bit-exact assert, baseline run)
+- Golden test progress: 10/10 (unchanged code; last confirmed in Refinement 1)
+- Issues encountered: NPE CLI binary missing (needs `./build_metal.sh --build-tests`); used the measured clone bound instead.
+- Tests added: none
