@@ -462,6 +462,10 @@ public:
     // Values live in compile_time_args_.
     uint32_t get_compile_time_vararg_count() const override { return compile_time_vararg_count_; }
     void set_compile_time_vararg_count(uint32_t count) { compile_time_vararg_count_ = count; }
+    // Metal 2.0: whether the kernel is compiled in LLK debug mode, as resolved from its KernelSpec (set
+    // post-construction, before compile: it is part of the kernel cache key).
+    std::optional<bool> get_llk_debug_enabled() const override { return llk_debug_enabled_; }
+    void set_llk_debug_enabled(bool enabled) { llk_debug_enabled_ = enabled; }
     const std::vector<std::string>& get_runtime_arg_names() const override { return runtime_arg_names_; }
     const std::vector<std::string>& get_common_runtime_arg_names() const override { return common_runtime_arg_names_; }
     // Metal 2.0: array arguments (set post-construction, before compile: they are part of the kernel
@@ -592,6 +596,8 @@ protected:
     std::vector<PrefetcherPipeBindingHandle> prefetcher_pipe_binding_handles_;
     // Metal 2.0: number of user CTA-vararg words at the start of compile_time_args_.
     uint32_t compile_time_vararg_count_{0};
+    // Metal 2.0: resolved LLK debug mode; std::nullopt follows the LLK asserts runtime option.
+    std::optional<bool> llk_debug_enabled_;
     // Metal 2.0: array arguments (set post-construction, like scratchpads).
     KernelArrayArgs array_args_;
     std::vector<std::vector<std::vector<uint32_t>>> core_to_runtime_args_;
