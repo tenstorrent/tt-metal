@@ -1081,7 +1081,7 @@ The detected rev is also recorded at the top of the JSON report as `detected_boa
 | `busbar_<step>` (`qb`, `mix`, `step`, `heavy`, `code`) | The step's program exits 0, prints no `<NAME> FAIL` line, and exits within its planned length plus 300 s | **FAIL** with the first FAIL line, or the exit code or hang and the last line of the log. **SKIP** on a dry run. |
 | `links_pair` | Every linked chip pair passes a 2-chip all-gather, data checked bit for bit | **FAIL** naming the pairs and channels; each link end, by tray, ASIC, port and BDF, in `link_ends`; or when UMD discovery fails. **SKIP** when UMD finds no linked pair (no link was tested). |
 | `links_sweep` | After a pair failure or hang, or a bus-bar hang or CCL failure (also when the `links_pair` discovery failed): a `tt-smi -glx_reset` (none under `--skip-reset`), then the pair test again at 10 s per pair, no new round started after 300 s in total, on the links UMD finds after the reset | **FAIL** as `links_pair`, or when UMD discovery after the reset fails. **SKIP** when the reset failed, when UMD finds no linked pair, or when the cap left pairs not reached (listed in `not_reached`). |
-| `end_fabric` | In the end stage, after the end reset (none under `--skip-reset`): one whole-box fabric open, CCLs, walls and close ([The end open](#the-end-open)) | **FAIL** on a non-zero exit, a FAIL line or a hang |
+| `end_fabric` | In the end stage, after the end reset (none under `--skip-reset`, or `--skip-triage` without `--stage-order`): one whole-box fabric open, CCLs, walls and close ([The end open](#the-end-open)) | **FAIL** on a non-zero exit, a FAIL line or a hang |
 
 ### GDDR
 | Check | Rule | On fail |
