@@ -226,6 +226,8 @@ bool Cluster::needs_d2h_hugepage_fallback() const {
     return !this->hal_->get_supports_64_bit_pcie_addressing() && !this->iommu_enabled_;
 }
 
+bool Cluster::uses_uncached_sysmem() const { return this->uncached_sysmem_; }
+
 bool Cluster::is_read_only_page_pinning_supported() const { return this->read_only_page_pinning_supported_; }
 
 Cluster::Cluster(llrt::RunTimeOptions& rtoptions) : rtoptions_(rtoptions) {
@@ -341,6 +343,7 @@ void Cluster::initialize_device_drivers() {
 
     // Cache IOMMU status (expensive to query repeatedly)
     this->iommu_enabled_ = false;
+    this->uncached_sysmem_ = false;
     this->read_only_page_pinning_supported_ = false;
     if (this->target_type_ == tt::TargetDevice::Silicon) {
         const auto& mmio_ids = this->driver_->get_target_mmio_device_ids();
@@ -351,6 +354,7 @@ void Cluster::initialize_device_drivers() {
             if (auto* allocator = this->driver_->get_chip(mmio_id)->get_system_memory_allocator()) {
                 this->iommu_enabled_ = allocator->is_user_buffer_mapping_supported();
                 this->read_only_page_pinning_supported_ = allocator->is_read_only_page_pinning_supported();
+                this->uncached_sysmem_ = allocator->uses_uncached_memory();
             }
         }
     }
