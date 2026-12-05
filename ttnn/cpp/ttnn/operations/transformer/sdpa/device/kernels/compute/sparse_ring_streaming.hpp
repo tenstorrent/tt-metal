@@ -303,6 +303,8 @@ static __attribute__((noinline, noclone)) void res_s5_flush(
 // Normalizes one slot from the front of the Float32 output and sum slots into cb_out. Per Q tile row the sum tile is
 // first copied to bf16 in cb_recip_scratch (the matmul cannot unpack Float32 into the 16-bit DEST). Unpacker in the
 // intermediate format and packer in cb_recip_scratch's on entry and exit.
+// With `stats` (a side block), each row first pushes two tiles to cb_side_stats for the writer: the slot's stored max
+// (tile max_row0 + row of cb_max_in) and the row sum the output is divided by (column 0 of each).
 template <
     uint32_t Sq_chunk_t,
     uint32_t vDHt,
@@ -310,8 +312,12 @@ template <
     uint32_t cb_recip_scratch,
     uint32_t cb_out,
     uint32_t cb_sum_in,
-    uint32_t cb_prev_out>
-static __attribute__((noinline, noclone)) void res_normalize_slot() {
+    uint32_t cb_prev_out,
+    uint32_t cb_max_in,
+    uint32_t cb_side_stats,
+    bool side_on>
+static __attribute__((noinline, noclone)) void res_normalize_slot(
+    [[maybe_unused]] const bool stats, [[maybe_unused]] const uint32_t max_row0) {
     constexpr uint32_t kDst = compute_kernel_lib::DEST_AUTO_LIMIT;
     constexpr uint32_t batch = vDHt < kDst ? vDHt : kDst;
     CircularBuffer(cb_col_identity).wait_front(1);
@@ -333,9 +339,34 @@ static __attribute__((noinline, noclone)) void res_normalize_slot() {
         CircularBuffer(cb_recip_scratch).push_back(1);
         CircularBuffer(cb_sum_in).pop_front(1);
 
+        if (side_on && stats) {
+            // The stored max (in the intermediate format, as cb_side_stats and cb_recip_scratch).
+            sdpa_maybe_reconfig_data_format<cb_sum_in, cb_max_in, cb_recip_scratch, cb_recip_scratch>();
+            copy_init(cb_max_in);
+            CircularBuffer(cb_side_stats).reserve_back(2);
+            tile_regs_acquire();
+            copy_tile(cb_max_in, max_row0 + s, 0);
+            tile_regs_commit();
+            tile_regs_wait();
+            configure_single_tile_pack(cb_side_stats);
+            pack_tile(0, cb_side_stats);
+            tile_regs_release();
+            sdpa_maybe_reconfig_data_format<cb_max_in, cb_sum_in, cb_recip_scratch, cb_recip_scratch>();
+        }
         sdpa_maybe_reconfig_data_format<cb_sum_in, cb_col_identity, cb_recip_scratch, cb_recip_scratch>();
         matmul_block_init(cb_recip_scratch, cb_col_identity, 0, 1, 1, 1);
         CircularBuffer(cb_recip_scratch).wait_front(1);
+        if (side_on && stats) {
+            // The row sum (column 0) before the reciprocal: the same product as below.
+            tile_regs_acquire();
+            matmul_block(cb_recip_scratch, cb_col_identity, 0, 0, 0, 0, 1, 1, 1);
+            tile_regs_commit();
+            tile_regs_wait();
+            pack_tile(0, cb_side_stats);
+            tile_regs_release();
+            CircularBuffer(cb_side_stats).push_back(2);
+            configure_single_tile_pack(cb_recip_scratch);
+        }
         tile_regs_acquire();
         matmul_block(cb_recip_scratch, cb_col_identity, 0, 0, 0, 0, 1, 1, 1);
         recip_tile_init();
@@ -1184,6 +1215,21 @@ void sdpa_ring_resident(
             return ((global_q_start + i) / num_q_chunks) % NH;
         }
     };
+    // Resident chunk i's Q chunk (side blocks are chunks >= side_first of their head).
+    constexpr bool side_on = get_named_compile_time_arg_val("side_on") == 1;
+    [[maybe_unused]] constexpr uint32_t side_first = get_named_compile_time_arg_val("side_first");
+    [[maybe_unused]] constexpr uint32_t cb_side_stats = get_named_compile_time_arg_val("cb_side_stats");
+    [[maybe_unused]] const auto res_qchunk = [&](uint32_t i) -> uint32_t {
+        if constexpr (gqa_group > 1) {
+            const uint32_t u = global_q_start + i;
+            return side_on ? sparse_balance::gqa_side_spread(u, num_q_chunks, NH, side_first, gqa_group).q_chunk
+                           : (u % (gqa_group * num_q_chunks)) / gqa_group;
+        } else if constexpr (unit_table_on) {
+            return sparse_balance::unit_of(unit_table[global_q_start + i]) % num_q_chunks;
+        } else {
+            return (global_q_start + i) % num_q_chunks;
+        }
+    };
     // The same in every record of the iteration.
     [[maybe_unused]] const uint32_t do_pooled = n_res > 0 ? plan_word(0, kBW + kPW) : 0u;
     // Is piece k in chunk i's head-segment union?
@@ -1530,17 +1576,34 @@ void sdpa_ring_resident(
         // gets zeros, made as x - x from the identity scale tile (finite, fronted for the whole op), so its rows stay
         // finite for the layers that consume them.
         for (uint32_t i = 0; i < n_res; ++i) {
+            const bool side = side_on && res_qchunk(i) >= side_first;
             if (((initialized >> i) & 1u) == 0) {
                 reconfig_data_format(cb_identity_scale_in, cb_identity_scale_in);
                 pack_reconfig_data_format(cb_out);
                 configure_single_tile_pack(cb_out);
                 zero_block(cb_identity_scale_in, cb_out, out_tiles);
+                if (side) {
+                    // A side block that kept nothing: max 0 and sum 0 (no weight in the merge).
+                    pack_reconfig_data_format(cb_side_stats);
+                    configure_single_tile_pack(cb_side_stats);
+                    zero_block(cb_identity_scale_in, cb_side_stats, 2 * Sq_chunk_t);
+                }
                 pack_reconfig_data_format(cb_recip_scratch);  // res_normalize_slot's exit state
                 sdpa_cb_pop_front_out_of_line(cb_sum_in, Sq_chunk_t);
                 sdpa_cb_pop_front_out_of_line(cb_prev_out, out_tiles);
                 continue;
             }
-            res_normalize_slot<Sq_chunk_t, vDHt, cb_col_identity, cb_recip_scratch, cb_out, cb_sum_in, cb_prev_out>();
+            res_normalize_slot<
+                Sq_chunk_t,
+                vDHt,
+                cb_col_identity,
+                cb_recip_scratch,
+                cb_out,
+                cb_sum_in,
+                cb_prev_out,
+                cb_max_in,
+                cb_side_stats,
+                side_on>(side, i * Sq_chunk_t);
         }
         if (n_res < resident_slots) {
             sdpa_cb_pop_front_out_of_line(cb_sum_in, (resident_slots - n_res) * Sq_chunk_t);

@@ -342,11 +342,56 @@ void SparseRingSDPADeviceOperation::validate_on_program_cache_miss(
         n_blocks_pad);
     TT_FATAL(nb_pad >= tt::div_up(N_local_kv, block_size), "mask blocks per shard {} < blocks in the K shard", nb_pad);
     const uint32_t nqb = tt::div_up(N_local_q, block_size);
+    // Side queries (see SparseRingSDPAInputs).
+    const bool side = tensor_args.side_q.has_value();
+    TT_FATAL(side == tensor_args.side_out.has_value(), "side_q and side_out must be passed together");
+    TT_FATAL(side || !tensor_args.side_stats.has_value(), "side_stats needs side_q and side_out");
+    if (side) {
+        const auto& sq = *tensor_args.side_q;
+        const auto& so = *tensor_args.side_out;
+        for (const auto* t : {&sq, &so, tensor_args.side_stats.has_value() ? &*tensor_args.side_stats : &so}) {
+            TT_FATAL(
+                t->layout() == Layout::TILE && t->storage_type() == StorageType::DEVICE && t->buffer() != nullptr &&
+                    t->buffer()->buffer_type() == tt::tt_metal::BufferType::DRAM &&
+                    t->memory_config().memory_layout() == TensorMemoryLayout::INTERLEAVED,
+                "side_q / side_out / side_stats must be tile, interleaved in DRAM");
+        }
+        const auto& s = sq.logical_shape();
+        TT_FATAL(
+            s[0] == 1 && s[1] == NQH && s[3] == DH && s[2] > 0 && s[2] % block_size == 0 &&
+                sq.dtype() == input_tensor_q.dtype() && sq.memory_config() == input_tensor_q.memory_config(),
+            "side_q must be [1, NH, a multiple of block_size, DH] in q's dtype and memory config, got {} {}",
+            s,
+            sq.dtype());
+        const uint32_t stats_cols = 2 * tt::constants::TILE_WIDTH;
+        const uint32_t out_cols = tensor_args.side_stats.has_value() ? DH : DH + stats_cols;
+        const auto& sos = so.logical_shape();
+        TT_FATAL(
+            sos[0] == 1 && sos[1] == NQH && sos[2] == s[2] && sos[3] == out_cols && so.dtype() == DataType::BFLOAT16,
+            "side_out must be bf16 [1, NH, {}, {}] (DH + 64 columns with the stats inline, without side_stats), got {} "
+            "{}",
+            s[2],
+            out_cols,
+            sos,
+            so.dtype());
+        if (tensor_args.side_stats.has_value()) {
+            const auto& ss = *tensor_args.side_stats;
+            TT_FATAL(
+                ss.logical_shape()[0] == 1 && ss.logical_shape()[1] == NQH && ss.logical_shape()[2] == s[2] &&
+                    ss.logical_shape()[3] == stats_cols && ss.dtype() == DataType::BFLOAT16,
+                "side_stats must be bf16 [1, NH, {}, 64], got {} {}",
+                s[2],
+                ss.logical_shape(),
+                ss.dtype());
+        }
+        TT_FATAL(!tensor_args.pooled_route(), "side queries need the kept-blocks-only mode (no pooled K / V)");
+    }
+    const uint32_t n_side = tensor_args.side_blocks(block_size);
     TT_FATAL(
-        mask.logical_shape()[0] == 1 && mask.logical_shape()[1] == NQH && mask.logical_shape()[2] >= nqb &&
+        mask.logical_shape()[0] == 1 && mask.logical_shape()[1] == NQH && mask.logical_shape()[2] >= nqb + n_side &&
             mask.logical_shape()[3] == n_blocks_pad,
         "block_mask must be [1, NH, >= {} q blocks, {} blocks], got {}",
-        nqb,
+        nqb + n_side,
         n_blocks_pad,
         mask.logical_shape());
     const uint32_t nkc_local = tt::div_up(N_local_kv, args.get_k_chunk_size());
@@ -384,7 +429,10 @@ void SparseRingSDPADeviceOperation::validate_on_program_cache_hit(
          {std::pair{&tensor_args.pooled_k, "pooled_k"},
           std::pair{&tensor_args.pooled_v, "pooled_v"},
           std::pair{&tensor_args.block_counts, "block_counts"},
-          std::pair{&tensor_args.logical_n_tensor, "logical_n_tensor"}}) {
+          std::pair{&tensor_args.logical_n_tensor, "logical_n_tensor"},
+          std::pair{&tensor_args.side_q, "side_q"},
+          std::pair{&tensor_args.side_out, "side_out"},
+          std::pair{&tensor_args.side_stats, "side_stats"}}) {
         if (t->has_value()) {
             check_allocated(**t, name);
         }
@@ -449,6 +497,11 @@ ttsl::hash::hash_t SparseRingSDPADeviceOperation::compute_program_hash(
     if (tensor_args.logical_n_tensor.has_value()) {
         input_tensors.push_back(*tensor_args.logical_n_tensor);
     }
+    for (const auto* t : {&tensor_args.side_q, &tensor_args.side_out, &tensor_args.side_stats}) {
+        if (t->has_value()) {
+            input_tensors.push_back(**t);
+        }
+    }
     const std::size_t keyed_logical_n = tensor_args.logical_n_tensor.has_value() ? 0 : args.logical_n;
     // The slots per pass and the K/V CB depth are derived from these inputs plus the live L1 top
     // (lowest_occupied_compute_l1_address), which is not keyed: a cached program keeps the choice of the call that
@@ -469,7 +522,9 @@ ttsl::hash::hash_t SparseRingSDPADeviceOperation::compute_program_hash(
         tensor_args.pooled_k.has_value(),
         tensor_args.pooled_v.has_value(),
         tensor_args.block_counts.has_value(),
-        tensor_args.logical_n_tensor.has_value());
+        tensor_args.logical_n_tensor.has_value(),
+        tensor_args.side_q.has_value(),
+        tensor_args.side_stats.has_value());
 }
 
 tt::tt_metal::operation::OpPerformanceModelGeneral<Tensors> SparseRingSDPADeviceOperation::create_op_performance_model(
@@ -535,7 +590,10 @@ SparseRingSDPAResult sparse_ring_sdpa(
     const std::optional<uint32_t> q_blocks_per_pass,
     const std::optional<ttnn::Tensor>& block_counts,
     const std::optional<ttnn::Tensor>& logical_n_tensor,
-    const bool kv_chains) {
+    const bool kv_chains,
+    const std::optional<ttnn::Tensor>& side_q,
+    const std::optional<ttnn::Tensor>& side_out,
+    const std::optional<ttnn::Tensor>& side_stats) {
     using OperationType = ttnn::prim::SparseRingSDPADeviceOperation;
     // Checked before the launch: a cache hit skips the miss-path validation.
     TT_FATAL(
@@ -612,7 +670,10 @@ SparseRingSDPAResult sparse_ring_sdpa(
         .pooled_k = pooled_k,
         .pooled_v = pooled_v,
         .block_counts = block_counts,
-        .logical_n_tensor = logical_n_tensor};
+        .logical_n_tensor = logical_n_tensor,
+        .side_q = side_q,
+        .side_out = side_out,
+        .side_stats = side_stats};
 
     return ttnn::device_operation::launch<OperationType>(operation_attributes, tensor_args);
 }

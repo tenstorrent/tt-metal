@@ -194,7 +194,10 @@ ttnn::Tensor sparse_ring_sdpa_wrapper(
     std::optional<uint32_t> q_blocks_per_pass,
     const std::optional<ttnn::Tensor>& block_counts,
     const std::optional<ttnn::Tensor>& logical_n_tensor,
-    bool kv_chains) {
+    bool kv_chains,
+    const std::optional<ttnn::Tensor>& side_q,
+    const std::optional<ttnn::Tensor>& side_out,
+    const std::optional<ttnn::Tensor>& side_stats) {
     return ttnn::transformer::sparse_ring_sdpa(
         input_tensor_q,
         input_tensor_k,
@@ -222,7 +225,10 @@ ttnn::Tensor sparse_ring_sdpa_wrapper(
         q_blocks_per_pass,
         block_counts,
         logical_n_tensor,
-        kv_chains);
+        kv_chains,
+        side_q,
+        side_out,
+        side_stats);
 }
 
 std::tuple<ttnn::Tensor, ttnn::Tensor, ttnn::Tensor> exp_ring_joint_scaled_dot_product_attention_wrapper(
@@ -947,6 +953,18 @@ void bind_sdpa(nb::module_& mod) {
                 and forwards it to the group, whose cores stream every live piece in every pass. Off, each core reads
                 only the pieces its own Q blocks keep, from DRAM: faster with many passes or local (windowed) masks.
                 Must be off for GQA. Defaults to True.
+            side_q (ttnn.Tensor, optional): [1, H, Ts, D] TILE in DRAM, q's dtype and memory config, Ts a multiple of
+                block_size: extra "side" Q blocks per head after the local ones; side block j uses mask row nqb + j
+                of its head (block_mask needs >= nqb + Ts / block_size rows). Their attention over their kept blocks
+                goes to side_out (and side_stats) as partials, not to the output, so partials of the same queries
+                over disjoint key sets (e.g. one per device, each over its own shard) merge exactly: split-key
+                attention for queries that attend far more keys than the others. Kept blocks only (no pooled K / V).
+                Pass side_out with it. Defaults to None.
+            side_out (ttnn.Tensor, optional): bf16 TILE in DRAM, written: each side row's normalized partial output,
+                [1, H, Ts, D], or [1, H, Ts, D + 64] with the side_stats columns after it when side_stats is None.
+            side_stats (ttnn.Tensor, optional): [1, H, Ts, 64] bf16 TILE in DRAM, written: per side row its running
+                max m (column 0, raw scores) and the sum l its output was normalized by (column 32). Partials s merge
+                as sum_s w_s O_s / sum_s w_s, w_s = l_s exp(scale (m_s - max_s m_s)). A block keeping nothing: zeros.
 
         Returns:
             ttnn.Tensor: [1, H, N/ring_size, D], same layout as input_tensor_q.
@@ -978,7 +996,10 @@ void bind_sdpa(nb::module_& mod) {
         nb::arg("q_blocks_per_pass") = nb::none(),
         nb::arg("block_counts").noconvert() = nb::none(),
         nb::arg("logical_n_tensor").noconvert() = nb::none(),
-        nb::arg("kv_chains") = true);
+        nb::arg("kv_chains") = true,
+        nb::arg("side_q").noconvert() = nb::none(),
+        nb::arg("side_out").noconvert() = nb::none(),
+        nb::arg("side_stats").noconvert() = nb::none());
 
     const auto* const ring_mla_doc = R"doc(
         Causal Ring MLA attention over a single KV tensor.

@@ -38,7 +38,7 @@ TRACE_REGION_SIZE = 8 * 1024 * 1024
 # On CI (a shared job with a tight time budget) only these cases run, about 2 minutes on a Galaxy: one per feature
 # (dense equivalence, one local head, a short last shard, ragged shards, partial blocks, LoFi block float, block
 # counts, several passes, no block 0, frame masks, per-head masks, load balancing, no K/V chains, many pieces,
-# 128-token blocks, GQA, argument checks). The rest run locally.
+# 128-token blocks, GQA, side queries, argument checks). The rest run locally.
 CI_SUBSET = {
     "test_keep_all_matches_dense[r1024k256]",
     "test_keep_all_matches_dense[r1024k256-one_head]",
@@ -57,6 +57,8 @@ CI_SUBSET = {
     "test_many_pieces[r8192k64-no_chains]",
     "test_block_size_128[r1184ln_off-kept_only]",
     "test_gqa[r1184ln_off-4-128]",
+    "test_side_queries[64-mha-stats]",
+    "test_side_queries[128-gqa-inline]",
 }
 
 
@@ -817,6 +819,108 @@ def test_gqa_passes(runtime):
         q_blocks_per_pass=case.q_blocks_per_pass_for(2),
     )
     _check("gqa passes", r, _density(mask, case.geo, case.S), dense_min=None, ref_min=0.999)
+
+
+def side_mask_rows(geo, S, H, n_side, *, density, seed):
+    """[S, H, n_side, S * nb_pad] side-block mask rows: on device s, side block j keeps random full blocks of shard s
+    only (so the devices' partials cover disjoint keys). Side block 1 keeps nothing on device 0, side block 2 every
+    full block of the shard."""
+    g = torch.Generator().manual_seed(seed)
+    nb_pad = geo.nb_pad()
+    full = (_block_lengths(geo, S) == geo.block).to(torch.int64)  # [S, nb_pad]
+    rows = torch.zeros(S, H, n_side, S * nb_pad, dtype=torch.int64)
+    for s in range(S):
+        own = slice(s * nb_pad, (s + 1) * nb_pad)
+        rows[s, :, :, own] = (torch.rand(H, n_side, nb_pad, generator=g) < density).to(torch.int64) * full[s]
+        rows[s, :, 2, own] = full[s]
+    rows[0, :, 1] = 0
+    return rows
+
+
+def side_reference(xs, k, v, rows, geo, S, scale):
+    """fp64 partials of the side queries xs [1, H, Ts, D] on each device s over the blocks rows[s] keeps: outputs
+    [S, H, Ts, D] (0 where nothing is kept) and log-sum-exp of the scaled scores [S, H, Ts] (-inf there)."""
+    nb_pad = geo.nb_pad()
+    lens = _block_lengths(geo, S).reshape(-1)
+    tok = torch.arange(S * geo.rows)
+    tok_block = (tok // geo.rows) * nb_pad + (tok % geo.rows) // geo.block
+    tok_valid = (tok % geo.rows) % geo.block < lens[tok_block]
+    H, Ts = xs.shape[1], xs.shape[2]
+    out = torch.zeros(S, H, Ts, xs.shape[3], dtype=torch.float64)
+    lse = torch.full((S, H, Ts), float("-inf"), dtype=torch.float64)
+    for s in range(S):
+        for h in range(H):
+            keep = rows[s, h, torch.arange(Ts) // geo.block].bool()[:, tok_block] & tok_valid[None, :]
+            sc = ((xs[0, h].double() @ k[0, h].double().T) * scale).masked_fill(~keep, float("-inf"))
+            lse[s, h] = torch.logsumexp(sc, dim=1)
+            out[s, h] = torch.softmax(sc, dim=1).nan_to_num(0.0) @ v[0, h].double()
+    return out, lse
+
+
+@pytest.mark.parametrize("inline", [False, True], ids=["stats", "inline"])
+@pytest.mark.parametrize(
+    "geom, heads, kv_heads, kv_chains",
+    [("r1024k256", 4, 4, True), ("r1184ln_off", 4, 4, False), ("r1024k256", 8, 2, False)],
+    ids=["mha", "mha_ragged_no_chains", "gqa"],
+)
+@pytest.mark.parametrize("block", [64, 128])
+def test_side_queries(runtime, block, geom, heads, kv_heads, kv_chains, inline):
+    """Side queries: every device computes the same 3 side blocks per head over its own shard's kept blocks; each
+    device's partial (output, max, sum) is checked against its fp64 partial, and the partials merged as documented
+    against attention over all of them. The local queries' output is checked as usual."""
+    geo = replace(GEOMETRIES[geom], block=block)
+    case = Case(runtime, geo, heads_per_device=heads, kv_heads_per_device=kv_heads)
+    S, H, n_side = case.S, case.H, 3
+    Ts = n_side * block
+    mask = make_mask(geo, S, H, density=0.2, seed=40)
+    rows = side_mask_rows(geo, S, H, n_side, density=0.3, seed=41)
+    nqb = geo.nb()
+    mask = torch.nn.functional.pad(mask, (0, 0, 0, max(0, nqb + n_side - mask.shape[2])))
+    mask[:, :, nqb : nqb + n_side] = rows
+    q, k, v = case.inputs(40)
+    xs = torch.randn(1, H, Ts, D, generator=torch.Generator().manual_seed(42)).bfloat16().float()
+    rep = case.dims(None, 1)  # replicated over the ring, heads over TP
+    stats_cols = 2 * 32
+    side_out = case._upload(torch.zeros(1, H, Ts, D + (stats_cols if inline else 0)), rep)
+    side_stats = None if inline else case._upload(torch.zeros(1, H, Ts, stats_cols), rep)
+    r = case.run(
+        q,
+        k,
+        v,
+        mask,
+        want_dense=False,
+        pooled=False,
+        kv_chains=kv_chains,
+        side_q=case._upload(xs, rep),
+        side_out=side_out,
+        side_stats=side_stats,
+    )
+    _check(f"side main rows {geom}", r, _density(mask[:, :, :nqb], geo, S), dense_min=None, ref_min=0.999)
+
+    # Per device: [S, H, Ts, ...] (the ring on dim 0, heads on dim 1).
+    dims = [0, 0]
+    dims[runtime.sp_axis], dims[runtime.tp_axis] = 0, 1
+    composer = ttnn.ConcatMesh2dToTensor(runtime.mesh_device, mesh_shape=tuple(runtime.mesh_device.shape), dims=dims)
+    so = ttnn.to_torch(side_out, mesh_composer=composer).double()
+    ss = so[..., D:] if inline else ttnn.to_torch(side_stats, mesh_composer=composer).double()
+    o_dev, m_dev, l_dev = so[..., :D], ss[..., 0], ss[..., 32]
+    k_full, v_full = (x.repeat_interleave(case.group, dim=1) for x in (k, v))
+    ref_out, ref_lse = side_reference(xs, k_full, v_full, rows, geo, S, case.scale)
+
+    kept = torch.isfinite(ref_lse)
+    assert (o_dev[~kept] == 0).all() and (l_dev[~kept] == 0).all(), "a side block keeping nothing must write zeros"
+    p_part = _pcc(ref_out[kept[..., None].expand_as(ref_out)], o_dev[kept[..., None].expand_as(o_dev)])
+    lse_dev = case.scale * m_dev[kept] + l_dev[kept].log()
+    lse_err = (lse_dev - ref_lse[kept]).abs().max().item()
+    # Merge the devices' partials as documented: w_s = l_s exp(scale (m_s - max_s m_s)).
+    w = l_dev * torch.exp(case.scale * (m_dev - m_dev.max(dim=0, keepdim=True).values))
+    merged = (w[..., None] * o_dev).sum(0) / w.sum(0)[..., None]
+    wr = torch.exp(ref_lse - torch.logsumexp(ref_lse, dim=0, keepdim=True)).nan_to_num(0.0)
+    ref_merged = (wr[..., None] * ref_out).sum(0)
+    p_merged = _pcc(ref_merged, merged)
+    logger.info(f"[side {geom} b{block}] partial pcc {p_part:.5f}, lse max err {lse_err:.4f}, merged pcc {p_merged:.5f}")
+    assert p_part > 0.999 and p_merged > 0.999, f"side partial pcc {p_part:.5f}, merged {p_merged:.5f}"
+    assert lse_err < 0.05, f"side max / sum off: log-sum-exp error {lse_err:.4f}"
 
 
 # Padding inside the sequence (block_counts): a small VSA layout, or ragged / empty blocks at random.
