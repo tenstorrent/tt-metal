@@ -1536,18 +1536,7 @@
   "waiting": null
  },
  "EA.1": {
-  "ab_pending": [
-   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
-   "models/demos/deepseek_v41_flash_d_p/bringup/hooks.py",
-   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
-   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/EA.1.json",
-   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/EA.1_report.md",
-   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/EA.1.perf.1.json",
-   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_ea1_ab.py",
-   "models/demos/deepseek_v41_flash_d_p/tt/gather_engine.py",
-   "models/demos/deepseek_v41_flash_d_p/tt/settings.py",
-   "models/demos/deepseek_v41_flash_d_p/tt/single_gather.py"
-  ],
+  "ab_pending": null,
   "agent": {
    "defs": {
     "models/demos/common/bringup/agents/bringup-engineer.md": {
@@ -1574,10 +1563,17 @@
     "role": "perf",
     "status": "RESUMED",
     "t": "2026-12-05T03:00:04"
+   },
+   {
+    "status": "REJECTED",
+    "t": "2026-12-05T05:57:59"
    }
   ],
+  "reason": [
+   "rejected by the owner on the A/B report /scratch/dnijemcevic/bringup/deepseek_v41_flash_d_p/runs/galaxy_8x4-full/run1/ab/EA.1/table.md; reverted 7 files (old path)"
+  ],
   "role": "perf",
-  "status": "TODO",
+  "status": "REJECTED",
   "waiting": null
  },
  "EG.1": {
@@ -2360,6 +2356,10 @@
   "log": "/scratch/dnijemcevic/bringup/deepseek_v41_flash_d_p/runs/galaxy_8x4-full/run1/logs/FIX.50.log",
   "rc": 0,
   "reason": [],
+  "review": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md: entry \"- **[DS41-504] The engine's table was built before the chunk\" lacks ['Found:']",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md: entry \"- **[DS41-504] The engine's table was built before the chunk\" points at known_issues_detail.md, which has no '## The engine's table was built before the chunk's lanes were bound: every segment's index-key piece read lane 0's key buffer' section"
+  ],
   "role": "overseer",
   "stamp": {
    "reused": [
