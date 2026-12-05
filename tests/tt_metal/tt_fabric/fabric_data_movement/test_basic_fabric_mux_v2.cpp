@@ -28,6 +28,7 @@
 #include "impl/context/metal_context.hpp"
 #include "impl/dispatch/slow_dispatch.hpp"
 #include "tt_metal/fabric/hw/inc/tt_fabric_status.h"
+#include "tt_metal/test_utils/launch_program.hpp"
 
 namespace tt::tt_fabric::fabric_router_tests::fabric_mux_v2_tests {
 

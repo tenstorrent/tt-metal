@@ -20,7 +20,7 @@
 #include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/execution/slow_dispatch.hpp>
-#include "impl/program/program_impl.hpp"
+#include "tt_metal/test_utils/launch_program.hpp"
 
 namespace tt::tt_metal::unit_tests::llk::single_core {
 

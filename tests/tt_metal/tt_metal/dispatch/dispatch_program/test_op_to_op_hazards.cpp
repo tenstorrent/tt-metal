@@ -48,6 +48,7 @@
 #include "device_fixture.hpp"
 #include "distributed/mesh_device_impl.hpp"
 #include "unit_tests_dispatch_utils.hpp"
+#include "tt_metal/test_utils/launch_program.hpp"
 
 namespace tt::tt_metal {
 namespace {

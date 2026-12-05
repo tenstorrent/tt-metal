@@ -18,7 +18,7 @@
 
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/execution/slow_dispatch.hpp>
-#include "impl/program/program_impl.hpp"
+#include "tt_metal/test_utils/launch_program.hpp"
 #include <tt-metalium/memory/buffer/buffer.hpp>
 #include <tt-metalium/vocabulary/shape.hpp>
 #include <tt-metalium/execution/distributed.hpp>

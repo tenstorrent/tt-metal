@@ -14,6 +14,7 @@
 #include "impl/kernels/kernel.hpp"
 #include "impl/program/program_impl.hpp"
 #include "tt_metal/impl/dispatch/slow_dispatch.hpp"
+#include "tt_metal/test_utils/launch_program.hpp"
 #include "metal2_host_api/test_helpers/test_helpers.hpp"
 
 namespace tt::tt_metal::test_helpers {

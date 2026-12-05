@@ -37,7 +37,7 @@
 #include <tt-metalium/data_formats/data_format.hpp>
 #include <impl/context/metal_context.hpp>
 #include <tt-metalium/execution/slow_dispatch.hpp>
-#include "impl/program/program_impl.hpp"
+#include "tt_metal/test_utils/launch_program.hpp"
 #include "tt_metal/test_utils/comparison.hpp"
 #include "tt_metal/test_utils/print_helpers.hpp"
 #include "tt_metal/test_utils/df/float32.hpp"
