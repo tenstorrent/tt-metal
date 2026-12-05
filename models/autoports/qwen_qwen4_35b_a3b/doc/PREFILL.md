@@ -381,7 +381,11 @@ At 4096: experts path 0.255, GR + inject 0.177, QSA 0.129, GDN 0.080, CCL 0.067,
   golden 4K layer 3: attn_out / y pcc): default 1.41e-2, 0.999982 / 0.999972; bf16 DEST 2.49e-2 (1.77x), 0.999819 /
   0.999756 (3.2x); exp approx 2.18e-2 (1.55x), 0.999959 / 0.999943 (1.5x). Opt-in switches QSA_PF_SDPA_FP32ACC=0 /
   QSA_PF_SDPA_EXPAPPROX=1; exp approx (within 2x of the stock error) sent to the a1 whole-model rescore, default only
-  if a1 holds. Open: the random 32K case fails the strict kc check on one value near 0 (kc[6152, 13] 4.768e-7 vs
+  if a1 holds. a1 (gen_acc_qsaexp, p16_qsaexp, with gdn_fp32_state): short texts all within bounds (16-token
+  prefills: barely exercise it); long 32K-64K prefill-built KL mean 0.0177 -> 0.0158, p95 0.0563 -> 0.0594, top-1
+  89.3 -> 94.0 % (bucket noise ~6-10 positions: chunking alone moved it 89.3 -> 93.0). No regression, but long is
+  still flagged (the gate's bound tightened with the assistant-only scored set), so it stays opt-in until the pooled
+  long + long2 rescore settles the bucket. Open: the random 32K case fails the strict kc check on one value near 0 (kc[6152, 13] 4.768e-7 vs
   4.694e-7, 7e-9 abs, all chips and settings alike): RoPE cancellation in the ttnn kc path whose 1/rms is not
   exported (the k path's two-step check is not yet done for kc); the 8K suite passes.
 - Plan (c) HELD (REPORT not done): the custom kernel would meet the same softmax / DEST limit at fp32 accumulation.
