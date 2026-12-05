@@ -523,6 +523,8 @@ inline std::uint32_t llk_pack_context()
 // inits write pack_other_program_seen, so kernels without one fold the test, and without llk_pack_block keep no flag.
 [[maybe_unused]] static bool pack_other_program_seen = false;
 [[maybe_unused]] static bool pack_other_program      = false;
+// A default init with a MOP other than hw_configure's (zero output, more than one tile) wrote it: inits rewrite it from then on.
+[[maybe_unused]] static bool pack_mop_dirty = false;
 // The packer input width (bytes) whose default strides are live, 0 for another program's: read only by the default inits of a
 // kernel whose pack CBs differ in width (llk_pack_width_single), so elsewhere its stores drop.
 [[maybe_unused]] static std::uint8_t pack_strides_width = 0;
@@ -873,6 +875,36 @@ constexpr bool llk_pack_width_single(const S& pack_src_format, const unsigned ch
     return any;
 }
 
+// llk_pack_init_live and every pack CB of one face height and face count, with no other MOP writer linked (pack_init_writer<3>,
+// the contiguous block MOP): hw_configure's default MOP stays live too, so a default init of one tile writes no MOP.
+template <auto dep, DstSync sync, std::size_t n, typename F, typename N, typename S>
+constexpr bool llk_pack_mop_live(const S& pack_src_format, const unsigned char (&pack_dst_format)[n], const F (&face_r_dim)[n], const N (&num_faces)[n])
+{
+    if (!llk_pack_init_live<dep, sync>(pack_src_format, pack_dst_format) || pack_init_writer<3>)
+    {
+        return false;
+    }
+    bool any            = false;
+    std::uint32_t face0 = 0, faces0 = 0;
+    for (std::size_t i = 0; i < n; i++)
+    {
+        if (pack_src_format[i] == to_underlying(DataFormat::Invalid) || pack_dst_format[i] == to_underlying(DataFormat::Invalid))
+        {
+            continue;
+        }
+        if (!any)
+        {
+            any    = true;
+            face0  = face_r_dim[i];
+            faces0 = num_faces[i];
+        }
+        else if (face_r_dim[i] != face0 || num_faces[i] != faces0)
+        {
+            return false;
+        }
+    }
+    return any;
+}
 
 template <bool is_fp32_dest_acc_en>
 inline void set_packer_config(

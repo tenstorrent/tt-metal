@@ -3,7 +3,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Default pack inits through the compute API's path (pack_api_shim.h) between packs of two outputs of different format
-// and width (Blackhole): the address modes, strides and X counter hw_configure left live, and pack_strides_width.
+// and width (Blackhole): the address modes, strides, X counter and MOP hw_configure left live, pack_strides_width and
+// pack_mop_dirty.
 
 #include <algorithm>
 #include <cstdint>
@@ -203,6 +204,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
 // The compute API's default pack inits between packs of two outputs of different widths, after hw_configure kept the
 // default program live: init_mode 'n' none, 'l' the one-tile init, 'c' a counted init of one tile, 's' a counted init that
 // skips the address modes and strides.
+// 'z' a zero-output init then the one-tile init, 'm' a two-tile init then the one-tile init (both leave pack_mop_dirty set).
 #if defined(ARCH_BLACKHOLE) && PACK_API_SHIM_PR
 static inline std::uint32_t alt_page_bytes(const std::uint32_t fmt)
 {
@@ -218,6 +220,16 @@ inline void live_init(const std::uint32_t cb)
     else if constexpr (init_mode == 'c')
     {
         pack_api_shim::pack_init(cb, 1);
+    }
+    else if constexpr (init_mode == 'z')
+    {
+        pack_api_shim::pack_init<PackMode::Default, true>(cb);
+        pack_api_shim::pack_init(cb);
+    }
+    else if constexpr (init_mode == 'm')
+    {
+        pack_api_shim::pack_init(cb, 2);
+        pack_api_shim::pack_init(cb);
     }
     else if constexpr (init_mode == 's')
     {
