@@ -1038,7 +1038,7 @@ def test_sparse_sdpa_production_pcc(device, H, nv_id, cols):
 
 @run_for_blackhole()
 @pytest.mark.parametrize(
-    "T,TOPK", [(1500, 1024), (3 * 2048 + 700, 2048)], ids=["below_one_block", "staged_blocks_and_partial_tail"]
+    "T,TOPK", [(1000, 512), (3 * 2048 + 700, 2048)], ids=["below_one_block", "staged_blocks_and_partial_tail"]
 )
 @pytest.mark.parametrize("nv_id", ["all", "causal"])
 @pytest.mark.parametrize("grid", [None, "reversed_ranges", "four_rects"])
@@ -1047,7 +1047,7 @@ def test_sparse_sdpa_staged_kv_exact(device, T, TOPK, nv_id, grid):
     with picks in staged blocks, in the never-staged partial last block and sentinel tails. reversed_ranges lists the
     grid's right half first, so the op's core 0 (which plans and multicasts) is not the grid's first core in row-major
     order; four_rects is more rectangles than one multicast covers, so staging is skipped."""
-    if grid is not None and T < 2048:
+    if grid is not None and T < 1024:
         pytest.skip("the grid cases need staged blocks")
     H, S, kc = 64, 160, 256
     nv_fn = {"all": lambda s: TOPK, "causal": lambda s: min(TOPK, 1 + s * 13)}[nv_id]
