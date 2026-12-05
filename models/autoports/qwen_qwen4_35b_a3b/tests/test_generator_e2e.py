@@ -349,6 +349,27 @@ def main():
             print(f"[gen_e2e] history: slot {s_} twice {'PASS' if ok else 'FAIL'} {outs_h}")
             if not ok:
                 fails.append("history: same slot twice differs")
+        if "history_tz" in cases and "solo" in res:
+            # bisect for history: zero slot s_'s QSA tail rows (every QSA layer, host RMW) before each cold prefill;
+            # PASS here and FAIL in history = a stale tail from the previous occupant
+            s_ = min(3, B - 1)
+            outs_t = []
+            for _ in range(2):
+                for L in QSA_LAYERS:
+                    tails = gen.state.read_qsa(L, "tail")
+                    new_t = []
+                    for t in tails:
+                        t = t.reshape(32, -1).clone()
+                        t[s_] = 0
+                        new_t.append(t)
+                    gen.state.qsa_stage.write(gen.state.qsa[L], "tail", new_t)
+                rh_, lgh_, _ = cold(s_)
+                o_, _ = decode_run(gen, B, {s_: (rh_, int(lgh_.argmax()), P)}, a.steps)
+                outs_t.append([int(lgh_.argmax())] + o_[s_])
+            ok = outs_t[0] == outs_t[1] == res["solo"]
+            print(f"[gen_e2e] history_tz: slot {s_} tail zeroed {'PASS' if ok else 'FAIL'} {outs_t}")
+            if not ok:
+                fails.append("history_tz: differs with the tail zeroed")
         if "zero" in cases:
             # vLLM's zero_kv_cache_blocks with 1 / 3 / 11 blocks (11 = two table groups): no program compiled after
             # the warm-up, and the zeroed kv / kc pages read back zero
