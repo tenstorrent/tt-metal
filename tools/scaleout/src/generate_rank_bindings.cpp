@@ -750,6 +750,8 @@ int main(int argc, char** argv) {
             gather_mock_cluster_desc_paths(context, mpi_rank_to_cluster_desc_path);
         }
         const std::map<std::string, std::vector<int>> host_cores = gather_host_cores(context, args.cpu_exclude);
+        // Offline, Phase 1 runs on the launch host alone, so the FSD's other hosts report no cores.
+        const bool every_host_reported = !args.offline_fsd.has_value();
 
         // Stage: Load Mesh Graph Descriptor (single MGD: either -m, or -M with one sub-context)
         std::vector<MeshGraphDescriptor> mgds;
@@ -825,7 +827,8 @@ int main(int argc, char** argv) {
                     const std::filesystem::path rank_bindings_file = dir / "rank_bindings.yaml";
                     write_rank_bindings_yaml(rank_bindings, mgd_path_str, rank_bindings_file.string());
                     const std::filesystem::path rankfile_path = dir / "rankfile";
-                    write_rankfile(rank_bindings, rankfile_path.string(), mock_cluster_rankfile, host_cores);
+                    write_rankfile(
+                        rank_bindings, rankfile_path.string(), mock_cluster_rankfile, host_cores, every_host_reported);
                     fsync_path(rank_bindings_file);
                     fsync_path(rankfile_path);
                     if (!mpi_rank_to_cluster_desc_path.empty()) {
@@ -1076,7 +1079,12 @@ int main(int argc, char** argv) {
                 assign_rankfile_slots_in_global_mpi_order(merged_global_rank_bindings);
 
                 std::filesystem::path rankfile_path = output_dir / "rankfile";
-                write_rankfile(merged_global_rank_bindings, rankfile_path.string(), mock_cluster_rankfile, host_cores);
+                write_rankfile(
+                    merged_global_rank_bindings,
+                    rankfile_path.string(),
+                    mock_cluster_rankfile,
+                    host_cores,
+                    every_host_reported);
                 if (global_rank_base == 0) {
                     log_info(tt::LogFabric, "Successfully wrote: {} (empty)", rankfile_path.string());
                 } else {

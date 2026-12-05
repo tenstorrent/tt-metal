@@ -292,12 +292,14 @@ inline std::string format_core_list(const std::vector<int>& cores) {
 // host_cores maps a host, as gethostname() spells it, to its usable cores as hwloc logical indexes. When every host
 // in the rankfile can give each of its ranks kMinCoresPerRank cores, a rank's slot is its own run of cores and Open
 // MPI binds the rank to them. Otherwise every slot is the rank's index on its host, and tt-run leaves the ranks
-// unbound.
+// unbound. every_host_reported is false when Phase 1 ran on the launch host alone (offline), so a rankfile host with
+// no cores is expected there; otherwise one is a bug and throws.
 inline void write_rankfile(
     const std::vector<RankBindingConfig>& rank_bindings,
     const std::string& output_file,
     bool mock_cluster_rankfile,
-    const std::map<std::string, std::vector<int>>& host_cores = {}) {
+    const std::map<std::string, std::vector<int>>& host_cores = {},
+    bool every_host_reported = true) {
     std::ofstream out_file(output_file);
     if (!out_file.is_open()) {
         throw std::runtime_error("Failed to open rankfile for writing: " + output_file);
@@ -326,6 +328,9 @@ inline void write_rankfile(
         const auto& [hostname, ranks] = *host;
         const auto cores = host_cores.find(get_actual_hostname(hostname));
         if (cores == host_cores.end()) {
+            if (every_host_reported) {
+                throw std::runtime_error("No Phase 1 process reported the cores of rankfile host " + hostname);
+            }
             log_warning(
                 tt::LogFabric, "Rankfile leaves ranks unbound: no Phase 1 process reported host {}'s cores", hostname);
             bind = false;
