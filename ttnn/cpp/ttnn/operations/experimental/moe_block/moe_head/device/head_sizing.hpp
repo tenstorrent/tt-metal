@@ -54,7 +54,10 @@ inline constexpr int64_t kArenaMax = 1344 * 1024;  // the arena's largest size a
 // The kernels' args blocks (head_workload.cpp head_args_to_dram): a region past the arena's regions on every arena core
 // - the RISCV_0 kernel's block, the RISCV_1 kernel's, the compute kernel's page. Taken off the arena's cap.
 inline constexpr int64_t kHeadArgsBytes = 12 * 1024;
-inline constexpr uint32_t kDestTiles = 8;  // the compute kernel's DEST tiles
+// The compute kernel's DEST: half-sync, kDestTiles fp32 tiles a half
+inline constexpr uint32_t kDestTiles = 4;
+// A wide pass's output tiles: its K steps through DEST windows, L1-accumulated
+inline constexpr uint32_t kWidePassTiles = 2 * kDestTiles;
 // A flag word's stride: the head's flag / counter words sit 16 B apart (a word each, the rest of its 16 B unused)
 inline constexpr uint32_t kFlagBytes = 16;
 inline constexpr uint32_t kFlagWords = kFlagBytes / 4;  // (in uint32 words: a word-tensor size of N flags is N x 4)
@@ -210,6 +213,10 @@ struct SharedExpertArgs {
     uint32_t router_iterations = 1;  // the router stage over row_chunks / router_iterations row chunks at a time
     int64_t arena_max = kArenaMax;
     WeightDtype w_dtype = WeightDtype::Bf8;
+    // gate / up holds a DEST window over a shard's K, else wide passes (head_plan.hpp HeadShape)
+    bool gate_up_holds_dest = false;
+    // the x family sizes divide half the whole K's steps (owners rotate over the shards), else half a shard's
+    bool whole_k_families = false;
 };
 
 struct SharedExpertSizing {
