@@ -19,6 +19,7 @@ if [ "${1:-}" != inner ]; then
     exit $?
 fi
 rm -f "$D/cpu.want"   # the place is ours now: the chain may queue for it again
+bash "$ROOT/tt-project/t1342/xdec1342.sh" full-card inner || echo "post1342: cross-decode rc $? (3: no latents yet)"
 mkdir -p "$P/clips" || exit 4
 pairs=() looks=()
 if [ -s "$REF/frames/0021.png" ]; then
