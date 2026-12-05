@@ -143,3 +143,10 @@ Looks made so far (AI looks, no person; self-test sheets of seed 44 from task 13
 ## Next step
 
 None: the task ended with run 4869. Data and frames stay until 2026-12-12 (ledger entries 7375 and 7385).
+
+## Hand-off (run 4869, 08:25 PST 12-05)
+- result.json of run 4869: status done, 27-line message for the chat, receipt on o496 recorded. No arm passes; choices listed.
+- Open, not settled here: serving's own old Eros clips read about -1 grey level against the start picture where our render of
+  the served arm reads -4.3 to -4.6 (detail rows agree). Serving's checkout at 53b0d6c93 has a luma match (luma_fit) for test
+  jobs only; cbench.sh does not ask for it. A follow-up (CPU-only read) is in the hand-off.
+- The commit link in the 08:0x PST note does not resolve (feecad0b5b27 is on the local fasth3-opt branch only).
