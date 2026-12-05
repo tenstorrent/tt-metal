@@ -85,6 +85,12 @@ class Opts:
         for k, v in kw.items():
             assert hasattr(self, k), k
             setattr(self, k, v)
+        # bisect overrides: QWEN4_PF_OPTS="route_dev=0,inject_kernel=0" (bools / ints)
+        for kv in filter(None, os.environ.get("QWEN4_PF_OPTS", "").split(",")):
+            k, v = kv.split("=")
+            assert hasattr(self, k), k
+            old = getattr(self, k)
+            setattr(self, k, bool(int(v)) if isinstance(old, bool) else type(old)(v))
 
 
 # ----------------------------------------------------------------------------------------------------- host helpers
