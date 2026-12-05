@@ -8,11 +8,83 @@
 #include <cmath>
 #include <limits>
 #include <algorithm>
+#include <utility>
 
 #include <tt-metalium/data_formats/data_format.hpp>  // tt::DataFormat, tt::tile_size
+#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
+#include <tt-metalium/utils/math.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
 #include <ttnn/tensor/types.hpp>                 // tt::tt_metal::datatype_to_dataformat_converter
 
 namespace ttnn::prim {
+
+void add_group_norm_mean_rstd_cbs(
+    tt::tt_metal::ProgramDescriptor& desc,
+    const tt::tt_metal::CoreRangeSet& cores,
+    tt::DataFormat data_format,
+    uint32_t tile_size,
+    const GroupNormInputs& tensor_args) {
+    for (const auto [stat, cb_index] :
+         {std::pair{&tensor_args.mean, kGroupNormMeanOutCb}, std::pair{&tensor_args.rstd, kGroupNormRstdOutCb}}) {
+        if (stat->has_value()) {
+            desc.cbs.push_back(tt::tt_metal::CBDescriptor{
+                .total_size = tile_size,
+                .core_ranges = cores,
+                .format_descriptors = {{tt::tt_metal::CBFormatDescriptor{
+                    .buffer_index = static_cast<uint8_t>(cb_index),
+                    .data_format = data_format,
+                    .page_size = tile_size}}},
+            });
+        }
+    }
+}
+
+void add_group_norm_mean_rstd_defines(std::map<std::string, std::string>& defines, const GroupNormInputs& tensor_args) {
+    if (tensor_args.mean.has_value()) {
+        defines["MEAN_OUT"] = "1";
+    }
+    if (tensor_args.rstd.has_value()) {
+        defines["RSTD_OUT"] = "1";
+    }
+}
+
+void append_group_norm_mean_rstd_accessor_args(
+    std::vector<uint32_t>& compile_time_args, const GroupNormInputs& tensor_args) {
+    if (tensor_args.mean.has_value() || tensor_args.rstd.has_value()) {
+        for (const auto* stat : {&tensor_args.mean, &tensor_args.rstd}) {
+            tt::tt_metal::TensorAccessorArgs(stat->has_value() ? stat->value().buffer() : nullptr)
+                .append_to(compile_time_args);
+        }
+    }
+}
+
+void append_group_norm_mean_rstd_writer_args(
+    tt::tt_metal::KernelDescriptor::RTArgList& args,
+    const GroupNormInputs& tensor_args,
+    uint32_t out_tile_start_id,
+    uint32_t width_tiles,
+    uint32_t height_tiles_per_batch,
+    uint32_t channels_per_group,
+    uint32_t tile_width) {
+    const auto& [mean, rstd] = std::tie(tensor_args.mean, tensor_args.rstd);
+    if (!mean.has_value() && !rstd.has_value()) {
+        return;
+    }
+    for (const auto* stat : {&mean, &rstd}) {
+        if (stat->has_value()) {
+            args.push_back(stat->value().buffer());
+        } else {
+            args.push_back(0u);
+        }
+    }
+    const uint32_t start_row = out_tile_start_id / width_tiles;
+    args.push_back(static_cast<uint32_t>(start_row % height_tiles_per_batch == 0));       // writes this batch
+    args.push_back(start_row / height_tiles_per_batch);                                   // first batch
+    args.push_back((out_tile_start_id % width_tiles) * tile_width / channels_per_group);  // first group
+    // mean/rstd are [1, 1, N, num_groups] in 32x32 tiles.
+    const uint32_t num_groups = tensor_args.input.padded_shape()[3] / channels_per_group;
+    args.push_back(tt::div_up(num_groups, tt::constants::TILE_WIDTH));
+}
 
 uint32_t GroupNormPadCorrection::scaler_bits(uint32_t reduce_factor_w) const {
     const float sc =

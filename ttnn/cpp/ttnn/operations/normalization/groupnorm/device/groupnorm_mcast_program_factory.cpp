@@ -654,6 +654,7 @@ tt::tt_metal::ProgramDescriptor GroupNormDeviceOperation::GroupNormMcastProgramF
         .append_to(writer_mcast_sender_compile_time_args_group_1);
     tt::tt_metal::TensorAccessorArgs(input_mask.has_value() ? input_mask.value().buffer() : nullptr)
         .append_to(writer_mcast_sender_compile_time_args_group_1);
+    append_group_norm_mean_rstd_accessor_args(writer_mcast_sender_compile_time_args_group_1, tensor_args);
 
     std::string writer_kernel =
         (use_welford ? "ttnn/cpp/ttnn/operations/normalization/groupnorm/device/kernels/dataflow/"
@@ -672,6 +673,7 @@ tt::tt_metal::ProgramDescriptor GroupNormDeviceOperation::GroupNormMcastProgramF
     if (synth_mask) {
         writer_defines["MASK_SYNTHESIZE"] = "1";
     }
+    add_group_norm_mean_rstd_defines(writer_defines, tensor_args);
 
     KernelDescriptor writer_desc;
     writer_desc.kernel_source = writer_kernel;
@@ -698,6 +700,7 @@ tt::tt_metal::ProgramDescriptor GroupNormDeviceOperation::GroupNormMcastProgramF
     if (untilize_out) {
         eltwise_binary_defines["UNTILIZE_OUT"] = "1";
     }
+    add_group_norm_mean_rstd_defines(eltwise_binary_defines, tensor_args);
 
     std::vector<uint32_t> mcast_sender_compute_compile_time_args_group_1 = {};
     std::unordered_map<std::string, uint32_t> mcast_sender_compute_named_compile_time_args = {
@@ -1237,6 +1240,7 @@ tt::tt_metal::ProgramDescriptor GroupNormDeviceOperation::GroupNormMcastProgramF
             .page_size = single_tile_size});
     }
     desc.cbs.push_back(std::move(ex2pe_desc));
+    add_group_norm_mean_rstd_cbs(desc, all_cores, cb_data_format, single_tile_size, tensor_args);
 
     // Runtime Args
     uint32_t eps_u = std::bit_cast<uint32_t>(eps);
@@ -1396,6 +1400,14 @@ tt::tt_metal::ProgramDescriptor GroupNormDeviceOperation::GroupNormMcastProgramF
         writer_mcast_sender_args.push_back(
             synth_mask ? (owns_pad_tile ? pad.rows_in_last_tile : tile_height)
                        : (input_mask_tile_start_id + (owns_pad_tile ? mask_set_tiles : 0)));
+        append_group_norm_mean_rstd_writer_args(
+            writer_mcast_sender_args,
+            tensor_args,
+            out_tile_start_id,
+            Wt,
+            a.padded_shape()[1] * a.padded_shape()[2] / tile_height,
+            num_channels_per_group,
+            tile_width);
         writer_desc.emplace_runtime_args(core, writer_mcast_sender_args);
     }
 
