@@ -1117,7 +1117,7 @@ tt::tt_metal::ProgramDescriptor build_sparse_ring_sdpa_program_descriptor(
         l.prev_out = tile_cb(out_im_tiles * slots, state_tile_size, state_df);
         l.recip_scratch = tile_cb(1, im_tile_size, im_df);  // 1-tile recip scratch for res_normalize_slot
         l.sum_in = tile_cb(statistics_tiles * slots, state_tile_size, state_df);
-        // Plan pages: a header [kept-block words][union piece bits lo, hi][do_pooled], then the Q block's mask row.
+        // Plan pages: a header [kept-block words][union piece words][do_pooled], then the Q block's mask row.
         // Two pages: compute reads one iteration's records while the reader fills the next.
         l.sparse_plan = alloc(plan_header_words * sizeof(uint32_t) + mask_row_bytes, 2, tt::DataFormat::UInt32);
         // Pooled chunks of bias tiles in flight; only with the pooled route.

@@ -651,7 +651,8 @@ void kernel_main() {
             constexpr uint32_t kPlanRec = kBlockWords + kPW + 1;
             const uint32_t plan_page_addr = cb_plan.get_write_ptr();
             [[maybe_unused]] const auto plan_rec = [&](uint32_t i) {
-                return CoreLocalMem<volatile uint32_t>(plan_page_addr + (plan_rec_base + i * kPlanRec) * sizeof(uint32_t));
+                return CoreLocalMem<volatile uint32_t>(
+                    plan_page_addr + (plan_rec_base + i * kPlanRec) * sizeof(uint32_t));
             };
             // A page per chunk (plan_rec_base == 0): the unions on the stack.
             [[maybe_unused]] uint32_t seg_stack[plan_rec_base == 0 ? kResMax * kPW : 1];
