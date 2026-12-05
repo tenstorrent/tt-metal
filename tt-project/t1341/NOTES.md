@@ -1,6 +1,6 @@
 # t1341: ErosMax 768x768 4 s two passes, still-pixel luma mark re-read at the last frame
 
-Done 07:05 PST 2026-12-05. CPU only, nothing rendered, no device job.
+Done 07:03 PST 2026-12-05. CPU only, nothing rendered, no device job.
 
 ## Decision
 ErosMax 768x768 4 s stays on FastH3's two-pass shapes list
