@@ -1395,3 +1395,34 @@ Row table: `scripts/run_safe_pytest.sh --run-all models/demos/deepseek_v41_flash
   Anything beyond configs (LoFi, a grid-wide x multicast for the bank path, DS41-405) is outside this pick's
   "configs only" scope.
 - Per-chunk values (rule 20): none touched. No ATTN_MM_SWEEP Setting was added, since nothing gained.
+
+## HS.2 perf (attempt 1): the chunk's ids readback off the main thread (IDS_READ_ASYNC)
+
+- perf_guide read (section 3: host work off the critical path). Bytes: meant to stay identical (the same ids, tails,
+  history and engram rows; only when the host waits for the ids moves).
+- Expected saving per chunk (written before the first device run): device 0. Host critical path: the ids read's
+  round trip on an idle device, ~0.6 ms (DS41-486: 0.58-0.62 ms after PF.3), on a ladder-style chunk (sync before
+  the entry): layer 0 should start ~0.5 ms earlier on the device clock and the wall drop ~0.3-0.6 ms if layer 1's
+  engram job (now started at the read's completion instead of after it plus the setup) still hides behind layer 0.
+  Back to back (the engine's case, no sync between chunks): the read waits for the previous chunk's device tail, so
+  the whole prologue before layer 0's launches (DS41-507: 2.6-3.4 ms packed) can hide under it: up to ~1-3 ms a chunk
+  where the chunk's start is host-bound. 1M: smaller (host leads the device there, DS41-496).
+- Note: the expectation above was written after the code edits but before any device run.
+- Loads: "needs the full model because the owner's probe is the full-model wall (layers 0-20)". One device open and one
+  model load (the runner had a 40-layer model from HS.1; request 20261205-140143). Three requests on that load: a smoke
+  run (2 cells, 1 round), the off/on probe (16 cells x 10 rounds, 22 min), and the off/on/main probe (5 cells, 10 min).
+- Change: IDS_READ_ASYNC (on / off / main), tt/ids_read.PendingIds (non-blocking reads of column 0 + a host event on
+  CQ 0, `get()` waits on the event and un-shuffles once, thread-safe). Uses: adapter._run (_pending_ids) and
+  prefill_packed (packed_device.pending_ids_from_input). Model: _ids_prep (the worker's first job: wait,
+  note_history), _single_job / _glued_job (tails made on the worker). note_tokens is split into note_history and
+  note_tail. main = resolved on the main thread after the setup, before the engram jobs are built.
+  embed() resolves a PendingIds when no device ids are given.
+- Quick accuracy: 0 of 21 layers differ off/on (and off/main) in every cell, back-to-back stress 0 bad, 0 builds.
+- Probe: no_gain (results/probes/HS.2.json, results/HS.2_report.md). on: L0 starts 0.9-1.3 ms earlier (stamps), but
+  the first engram wait is +2.3..+4.7 ms. Sync walls: 131072 -0.2..-2.7 ms, 1M packed +0.65..+0.98, single 1M
+  -1.7/-2.9. Median -1.40 ms. main: median -0.07 ms. DS41-511 (GIL hand-offs on the worker; inferred).
+- Per-chunk values (rule 20): ids, start, end, segment rows are read on the host as before; no new device data, 0 builds.
+- Core map: unchanged. MoE untouched. Stopped after the probe (OV-127): no gate --check, no measure.
+- Re-run: `python -m models.demos.common.bringup.resident submit --spec $BRINGUP_SPEC --cmd "<the gate's walls env>
+  HS2_SIDES=off,on,main HS2_N=10 scripts/run_safe_pytest.sh --run-all --no-precompile
+  models/demos/deepseek_v41_flash_d_p/tests/perf/test_hs2_ids_async_probe.py"` (~22 min for 16 cells x 2 sides).

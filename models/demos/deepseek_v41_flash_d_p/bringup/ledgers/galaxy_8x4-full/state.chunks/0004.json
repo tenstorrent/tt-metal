@@ -119,6 +119,47 @@
   },
   "waiting": null
  },
+ "HS.2": {
+  "ab_pending": null,
+  "agent": {
+   "defs": {
+    "models/demos/common/bringup/agents/bringup-engineer.md": {
+     "blob": "a109440e517b7b13494e6746f34a4f52f63e3d48",
+     "dirty": false
+    },
+    "models/demos/common/bringup/briefs/brief.md": {
+     "blob": "a72ff1beb2fa0ffd78ba8438f67599c498d8554b",
+     "dirty": false
+    },
+    "models/demos/common/bringup/briefs/roles.yaml": {
+     "blob": "3401935db8de8a7221b9fd396ed8355d3459f018",
+     "dirty": false
+    }
+   },
+   "model": "claude-opus-5-5",
+   "session_id": "a3124d1c-9bae-4c5d-b6dc-0e8cd362e83f"
+  },
+  "attempt": 1,
+  "history": [
+   {
+    "status": "REJECTED",
+    "t": "2026-12-05T14:43:01",
+    "why": "no gain at probe"
+   }
+  ],
+  "probe": {
+   "attempt": 1,
+   "record": "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/probes/HS.2.json",
+   "verdict": "no_gain"
+  },
+  "reason": [
+   "no gain at probe: Full model (layers 0-20, DECODER_SKIP=decode), one load, served entries (prefill_packed; prefill_chunk with prev_token_ids), IDS_READ_ASYNC call-time, 10 rounds a cell in seeded random side order. Bytes identical: 0 of 21 layers differ in all 16 cells (and the 5 main cells), stress (back-to-back chunks, every layer digested) 0 bad, 0 program builds after warm-up. on (the engram worker waits for the ids): layer 0 starts 0.9-1.3 ms earlier on the device clock in every cell, but the first engram layer's wait grows 1.9->4.2, 1.8->5.0, 3.9->6.1, 0.0->3.8, 2.3->7.0 ms (the worker's job starts later: its new Python steps - event wait, to_torch, ids un-shuffle, tails - each need the GIL back while the main thread launches layer 0), so the chunk ends later: sync wall 131072 -0.24..-2.70 ms (every cell slower), 1M packed +0.65..+0.98 (4x2k steady -0.75), single 1M -1.66/-2.86; median over 16 cells -1.40 ms (mean -0.97). Back-to-back pairs: 1M packed +0.7..+6.3, 131072 -3.6..+1.3, single -6.4..-8.8. main (the main thread waits for the ids after the setup, right before the engram jobs; worker job as off): sync wall +0.19 / -0.07 / -1.61 / +0.21 / -0.43 ms (4x2k 131k, 8x1k 131k, single 131k, 8x1k 1M, single 1M; median -0.07), back to back +1.42 / +2.50 / +0.05 / +2.54 / -1.07. Neither reaches the owner's ~0.5 ms median wall gain: no_gain.",
+   "probe record models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/probes/HS.2.json; reverted 6 files, kept 7 (evidence)"
+  ],
+  "role": "perf",
+  "status": "REJECTED",
+  "waiting": null
+ },
  "MP.1": {
   "ab_pending": null,
   "agent": {

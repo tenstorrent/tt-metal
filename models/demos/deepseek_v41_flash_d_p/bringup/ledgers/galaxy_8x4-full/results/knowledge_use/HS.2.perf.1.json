@@ -1,0 +1,78 @@
+{
+ "used": [
+  {
+   "id": "DS41-486",
+   "how": "kept PF.3's column-0 row reads (from_device per SP row); on / main enqueue them all non-blocking with a host event behind them instead of making the last one blocking",
+   "traced": null,
+   "cited": false
+  },
+  {
+   "id": "DS41-507",
+   "how": "targeted the host-bound chunk start (prologue before layer 0) and measured it with device-clock stamps at begin / embed / end",
+   "traced": false,
+   "cited": false
+  },
+  {
+   "id": "DS41-500",
+   "how": "seeded random side order every round (not ABBA), 10 rounds a cell, medians",
+   "traced": false,
+   "cited": true
+  },
+  {
+   "id": "DS41-505",
+   "how": "judged by walls and device-clock stamp spans, not rt device ms",
+   "traced": false,
+   "cited": false
+  },
+  {
+   "id": "DS41-446",
+   "how": "idle segments keep their tails as of run_end through note_tail(run_end) (note_tokens of no ids)",
+   "traced": true,
+   "cited": false
+  }
+ ],
+ "contradicted": [],
+ "missing": [
+  "that a job on the engram worker is delayed by every GIL re-take while the main thread launches (moving host steps onto it can cost more than they save): now DS41-511"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "n/a",
+   "evidence": "no kernel or fork change; nothing padded or inflated"
+  },
+  {
+   "id": "OV-127",
+   "answer": "done",
+   "evidence": "overlap built (IDS_READ_ASYNC on/main), quick accuracy (0/21 layers differ, stress 0 bad), full-model 10-round off/on probe with stamps (16 cells) + off/on/main (5 cells), recorded no_gain in results/probes/HS.2.json; no gate --check or measure run"
+  }
+ ],
+ "cited_only": [
+  "DS41-511"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "HS.2",
+  "role": "perf",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-05T14:42:59",
+  "head": "47ec14ff15a",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/hooks.py",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues_detail.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/HS.2_report.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/HS.2.perf.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/probes/HS.2.json",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_hs2_ids_async_probe.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/ids_read.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/model.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/packed_device.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/runners/adapter.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/settings.py"
+  ]
+ }
+}

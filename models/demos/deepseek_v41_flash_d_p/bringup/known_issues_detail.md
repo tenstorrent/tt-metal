@@ -1927,3 +1927,46 @@ Reachable by a kernel: a faster mix and a shorter root chain, ~15-20 us a call, 
 Untried:
 - a row-aware unit plan (1 unit on the late rows, 3 on the early ones; per box);
 - a row-to-grid-row map, so a row's root finishes early and the attn feed's sends start sooner.
+
+## An engram upload holds CQ 0 for its whole copy; its time lands on whatever the main thread launches meanwhile
+
+Probe: tests/perf/test_hs1_host_setup_probe.py, layers 0-2 only, served entries, HOST_SETUP v1 / v2 and attribution
+variants in one load (raw: /scratch/dnijemcevic/hs1/{smoke2,variants,variants2..5,probe,probe2,probe3}.json).
+
+- The layer-1 job is ~7 ms in the model: hash 0.8, gather + tiling 3.8-4.2, upload 1.8-2.3 (2 pieces of 27 MB). The
+  same host work alone (no device, no main thread: host bench in the probe) is 2.1 ms (24 threads) / 1.7 (32); the
+  in-model gather is ~2x slower from CPU contention with the dispatch threads.
+- Layer 2's entry tracks the job's end + ~2.8 ms (layer 1's launches after the wait) on every side: the job's end is
+  the critical path of the host-bound start of a chunk.
+- Uploads pipelined with the gather (uploader thread) while the main thread launches layer 0: layer 0's launches
+  +1.3..+3 ms; the wait vanishes and the wall does not move (131k) or gets worse (1M +1..+1.9: layer 1's history
+  prefetch is enqueued later, and at 1M that device work is the critical path).
+- Uploads held until the main thread reaches the engram wait (shipped v2): 131k -0.7..-3.4 ms a chunk, 1M single
+  -0.4..-1.3, 1M packed +-0.8 (noise to slightly worse): a piece then copies in 1.4-1.75 ms (vs ~1.0 at job end in v1),
+  the ring waiting on the device's backlog. Uploads ahead of the prefetch (main thread waits for them first): 1M
+  +0.8..+1.1, 131k gains smaller.
+- 4 / 8 pieces: per-piece hash / gather calls and contention cost more than the finer overlap (4x2k 20.6 / 21.5 vs
+  20.2 at 2); 32 / 40 gather threads: faster alone, slower or noisy in the model (single 131k +0.5..+5).
+- Not tried: a second command queue for the uploads (the mesh opens with one CQ: box.device_params), pinned host
+  staging with a non-blocking DMA write (tt-metal's pinned path above 32 MB blocks, DS41-332).
+
+## Host work moved onto the engram worker during layer 0's launches delays its job by GIL hand-offs; an early layer 0 does not move the chunk's end
+
+IDS_READ_ASYNC (tt/ids_read.PendingIds, tt/runners/adapter.py, tt/model.py _ids_prep / _single_job / _glued_job):
+the reads of mesh column 0's rows and a host event (ttnn.record_event, column 0 only) are enqueued with no wait.
+`on`: the engram worker's first job waits on the event (ttnn.event_synchronize: a poll of the completion counter, GIL
+released, no device command), un-shuffles the ids, writes the slots' id history. Each layer's job then makes its tails
+(next_tail) before the hash. `main`: the same enqueue; the main thread resolves the ids after the chunk's setup
+(bookkeeping, PackedChunk bind), right before it builds the engram jobs, which are then the off path's jobs.
+
+Full model, one load, served entries, 10 rounds, medians (tests/perf/test_hs2_ids_async_probe.py; /scratch/$USER/hs2):
+- bytes: 0 of 21 layers differ off / on / main in every cell; back-to-back stress 0 bad; 0 builds.
+- on: layer 0 starts 0.9-1.3 ms earlier on the device clock (begin -> embed stamp), but the first engram layer's wait
+  goes 1.89 -> 4.21 (4x2k 131k), 1.84 -> 5.00 (8x1k), 3.87 -> 6.08 (single), 0.01 -> 3.83 (8x1k 1M), 2.34 -> 7.02 ms
+  (single 1M). Sync walls: 131k -0.24..-2.70 ms, 1M packed +0.65..+0.98 (one -0.75), single 1M -1.66 / -2.86.
+- main: sync +0.19 / -0.07 / -1.61 / +0.21 / -0.43 ms. The read lands during the setup, so only ~0.1-0.15 ms of it is
+  hidden (host to embed 2.69 -> 2.55 ms).
+Why on loses (inferred from the waits, not isolated with a GIL trace): off already ran the read's wait with the device idle (sync before the chunk) and then submitted a job
+that is mostly GIL-free (numba hash, C++ gather). on adds Python steps to the worker (event wait, to_torch, torch
+index ops, next_tail). Each one gives up the GIL and must take it back while the main thread runs layer 0's launches.
+Lesson: a worker job that must not slip should be submitted with every Python step already done on the main thread.
