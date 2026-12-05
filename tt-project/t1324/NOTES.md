@@ -120,3 +120,37 @@ Rule: /home/smarton/fasth3/private/head-dip-rate/RULE-RATE.txt (A1-A6). Result f
 4. card-settings cell: CARD.txt in the private folder (done in run 4823); table-page: index.html + pose.html.
 5. Hand-off: stream pair's per-seed row first (duck and pose jump), then the rates, the verdict, the fix or the
    rule's sentence, seconds and the gap to 8.0 s, what no person has watched; `ttp obligation receipt o497`.
+
+## Run 4854 (07:05-07:50 PST 12-05): the wait for the M-E job set up, the rows (d) script, three more looks
+- State: jobs 738, 740 and 754 are done (3 of 5 used). `table.txt` (made 07:25 PST): part 3 verdict SMALL DUCKS MORE
+  (Euler 3 of 10 against 0 of 10, LCM 5 against 2, pooled 8 of 20 against 2 of 20). Stream pair: 3+1 Euler ducks on
+  4 of 10, served on 4 of 10; pose jump 0 against 1; head-travel row MISS; 7.10 s a clip.
+- Chain c (the M-E arm: 1120x640, Euler, 8 forwards, seeds 42-51, one job, the 4th of 5, about 0.5 G of new data)
+  is refused at the submit by `harness/bin/fasth3-blx04-disk` since 07:25 PST: /home/smarton/fasth3/data held 1304 G
+  at 07:25, 1333 G at 07:36, 1336 G at 07:39 (limit 1300; t1324's own folder holds 14 G). By the 05:12 PST update
+  this task frees nothing and waits on the check; the chain retries every 60 s. No clean-up task was in the running
+  list at 07:39 PST: the coordinator was told (notify, and a follow-up in the hand-off).
+- Detached, model-free: after-b (run 4841, pid 3876935) holds chain c (pid 1874844). `after-c.sh` (this run, started
+  with `ttp detach after1324c`, rc file `state/runs/4854/after1324c.rc`, log beside it) waits for after-b to end, then
+  re-makes the table, the pose rows, the sheets and both pages, and runs `step4d.py` only when the table's candidate
+  line says NAMED AS THE FIX. It writes `after-c.status` (named | not-named | no-clips | no-job) and
+  `after-c.summary.txt`. Deadline 13:36 PST 12-05 (epoch 1796506566): with no job submitted by then it stops after-b
+  and chain c by pid and writes `no-job`.
+- `step4d.py` (rows d: perframe.py and bands.py of the chat with MARGIN=16, the sign-text flicker on the export, the
+  background row with t990/bgstab.py against F-E). `step4d.py test` passed on seed 42 (S-E and F-E; 76 s).
+- Looks added to `looks.json`: v1t seeds 44, 48, 49 (AI, tiles of frames 0-11; no flash or broken frame in any arm).
+  v1t seeds 45, 46, 47, 50, 51 are not looked at. No person has watched any clip.
+- Update of 07:38 PST (order o497 sent again, msg 3227): it touches this task at the stream head row, which is
+  measured and leads the hand-off; no change of plan.
+- The answer so far is in `ANSWER.md` (the hand-off message of run 4854); the last wake adds the M-E lines to it.
+
+## Next step (last wake; about $6 of budget left, so few calls and capped reads)
+1. `cat t1324/after-c.status; cut -c1-420 t1324/after-c.summary.txt; tail -n 6 state/runs/4854/after1324c.log | cut -c1-200`
+2. `named`: `head -n 40 /home/smarton/fasth3/private/head-dip-rate/rows/step4d.txt | cut -c1-300`, then name the fix
+   (the small pass at 1120x640) with M-E's D per seed, its seconds per forward and per clip from the table, the rows
+   (d) against the line 1.25 / 1.37 / 1.27, and the follow-up code task (stream 3+1 with the 5/6 small pass on the
+   device; the default-on change entry). `not-named`: say "no finding on 10 seeds" in the rule's words, with M-E's
+   D per seed and seconds. `no-clips`: quote the job log's last 20 lines and first error line. `no-job`: check the
+   broker's recent jobs for a job of this task, then hand off done with a follow-up for the M-E arm.
+3. `ttp obligation receipt o497 "<evidence>"`, `tp-commit` of what changed, result.json `done` with ANSWER.md plus
+   the M-E lines as `message`.

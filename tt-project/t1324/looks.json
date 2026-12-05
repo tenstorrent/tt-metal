@@ -1,5 +1,5 @@
 {
- "_note": "AI looks at the sheets of frames 0-11 (tiles 320x240), task 1324 run 4841, 06:40-06:50 PST 2026-12-05. No person has watched these sheets.",
+ "_note": "AI looks at the sheets of frames 0-11 (tiles 320x240), task 1324 run 4841, 06:40-06:50 PST 2026-12-05. No person has watched these sheets. Seeds 44, 48 and 49 of the start-picture sheets were added in run 4854, 07:40 PST 2026-12-05.",
  "srv": {
   "42": "All three arms smooth: arms spread out, head rises. Clean (agrees with the measure and with the chat's look).",
   "43": "All three arms smooth. Clean.",
@@ -14,6 +14,9 @@
  },
  "v1t": {
   "42": "F-E smooth: arms out, head rises. S-E: the figure sinks and looks smaller at frames 2-5 with the eyes half shut, arms stay out; back up from frame 6 (measure: POSE JUMP; duck 18 px). S-L smooth.",
-  "43": "F-E smooth. S-E: arms stay out, a slight sink at frames 3-5 (duck 7 px), no arm drop. S-L: the arms drop to the sides and the head sinks at frames 2-8, the arms come back out at frames 9-11: a clear twitch (measure: POSE JUMP; duck 14 px)."
+  "43": "F-E smooth. S-E: arms stay out, a slight sink at frames 3-5 (duck 7 px), no arm drop. S-L: the arms drop to the sides and the head sinks at frames 2-8, the arms come back out at frames 9-11: a clear twitch (measure: POSE JUMP; duck 14 px).",
+  "44": "AI look (run 4854): all four arms start alike (eyes shut, mouth open, arms wide) and no arm shows a flash or a broken frame in frames 0-11. The eyes open at frames 3-4 in F-E, F-L and S-E; S-L keeps them shut to frame 5. The measured ducks of F-L (7 px) and S-L (12 px) are too small to judge on 320x240 tiles.",
+  "48": "AI look (run 4854): no flash or broken frame in any arm. S-E moves differently from frame 3 on (the mouth opens wide into a broad smile while the other arms still open the eyes); F-E, F-L and S-L open the eyes at frames 4-5. The measured ducks of F-L (3 px) and S-L (6 px) are too small to judge on these tiles.",
+  "49": "AI look (run 4854): no flash or broken frame in any arm. S-E (duck 15 px) keeps the eyes shut through frame 5 and opens them at frames 6-8, later than F-E and F-L (frames 4-5); S-L opens them at frame 3. On the tiles S-E's head looks a little lower at frames 3-5 than F-E's; the size is not judged from tiles."
  }
 }
