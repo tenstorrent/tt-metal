@@ -31,6 +31,9 @@ ap.add_argument(
     "--nomask", type=int, default=1
 )  # dead lanes attend to a zero KV row: the out-proj rows are exactly 0 without the row-mask multiply
 ap.add_argument("--kv", default="row")
+ap.add_argument(
+    "--idxtail", type=int, default=0
+)  # fused index_tail program (qsa_q4.index_tail4) instead of split/index_q/ring/pool
 a = ap.parse_args()
 torch.set_num_threads(8)
 w, cfg = qd.load_weights(3)
@@ -51,6 +54,7 @@ chain = QsaChipStock(
     fused=bool(a.fused),
     mask_out=not a.nomask,
     kv_mode=a.kv,
+    idx_tail=bool(a.idxtail),
 )
 cos, sin = qd.rope_table_cfg(ws.dims, hist + 16)
 chain.load_history(
@@ -64,7 +68,7 @@ fo = open(a.out, "a")
 
 def rec(d):
     d["tag"], d["pos"], d["wdtype"], d["chunk"], d["pad"], d["fid"] = a.tag, a.pos, a.wdtype, a.chunk, a.pad, a.fid
-    d["fused"], d["mask"] = a.fused, int(not a.nomask)
+    d["fused"], d["mask"], d["idxtail"] = a.fused, int(not a.nomask), a.idxtail
     print(json.dumps(d), flush=True)
     fo.write(json.dumps(d) + "\n")
     fo.flush()

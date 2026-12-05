@@ -232,6 +232,11 @@ class StepInputs:
             "sin": (sin.expand(1, 1, TILE, -1).contiguous(), bf, ttnn.TILE_LAYOUT),
             "cosb": (cosb, bf, ttnn.TILE_LAYOUT),
             "sinb": (sinb, bf, ttnn.TILE_LAYOUT),
+            # index_tail (qsa_q4.index_tail4): block-start RoPE rows per tile row, and the position P of every tile row (kernels read P from one u32 row;
+            # kv_row_hit = mt_hit is only passed to keep main's argument layout)
+            "cosb32": (cosb.expand(1, 1, TILE, -1).contiguous(), bf, ttnn.TILE_LAYOUT),
+            "sinb32": (sinb.expand(1, 1, TILE, -1).contiguous(), bf, ttnn.TILE_LAYOUT),
+            "it_pos": (_u32(torch.full((1, 1, 1, TILE), pos)), u32, ttnn.ROW_MAJOR_LAYOUT),
             "ring_keep": (col(1 - hit_r), bf, ttnn.TILE_LAYOUT),
             "ring_hit": (col(hit_r), bf, ttnn.TILE_LAYOUT),
             "kv_keep": (col(1 - hit_k), bf, ttnn.TILE_LAYOUT),
@@ -272,6 +277,7 @@ class QsaChipStock:
         idx_chunks=(64, 4),
         kv_mode="row",
         idx_fast=True,
+        idx_tail=False,
     ):
         self.dev, self.s, self.row0, self.chunk, self.idx_gather = dev, s, row0, sdpa_chunk, idx_gather
         # indexer program config (k_chunk, head_group_size): (64, 4) = 40.0 us vs 49-52 us for the default (bench_index sweep); None = default
@@ -290,6 +296,8 @@ class QsaChipStock:
         self.idx_fast = (
             idx_fast  # fused path: iq head split as a view, ring update as one row-copy program (qsa_q4.ring_write)
         )
+        # fused path: main's index_tail (4 query heads + ring / pool / compressed write) as ONE program replaces split, index_q, ring_update, pool_write
+        self.idx_tail = idx_tail and fused
         d = w.dims
         assert (d.query_heads, d.kv_heads) == (s.q_heads, s.kv_heads)
         self.topk_w = s.sel_width
@@ -640,6 +648,26 @@ class QsaChipStock:
                 self._free("iq")
                 ttnn.deallocate(n)
 
+            def f_index_tail():
+                pos = SimpleNamespace(kv_block_start=I["it_pos"], kv_row_hit=I["mt_hit"])
+                T["iqr"] = qsa_q4.index_tail4(
+                    T["y"],
+                    pos,
+                    self.g_iq,
+                    self.g_ik,
+                    I["cos"],
+                    I["sin"],
+                    I["cosb32"],
+                    I["sinb32"],
+                    self.ring,
+                    self.idx,
+                    lanes=range(self.row0, self.row0 + s.users),
+                    heads=ih,
+                    eps=self.eps,
+                    index_q_first=o_iq // TILE,
+                    index_k_first=o_ik // TILE,
+                )
+
             def f_ring_update():
                 qsa_q4.ring_write(
                     T["y"],
@@ -720,12 +748,18 @@ class QsaChipStock:
                     T["out"] = p
                 self._free("flat")
 
+            if self.idx_tail:
+                index_steps = [("index_tail", f_index_tail)]
+            else:
+                index_steps = [
+                    ("split", f_split),
+                    ("index_q", f_index_q if self.idx_fast else index_q),
+                    ("ring_update", f_ring_update if self.idx_fast else ring_update),
+                    ("pool_write", pool_write),
+                ]
             return [
                 ("proj", proj),
-                ("split", f_split),
-                ("index_q", f_index_q if self.idx_fast else index_q),
-                ("ring_update", f_ring_update if self.idx_fast else ring_update),
-                ("pool_write", pool_write),
+                *index_steps,
                 ("score", score),
                 ("gather_diag", f_gather_diag if self.idx_fast else gather_diag),
                 ("mask_topk", mask_topk),
