@@ -42,7 +42,9 @@ def test_ttft(mesh_device, device_params, isl):
             prefill.write_metadata(start, end)
             x = model.embed(prefill.shard_tokens(ids, start))
             last_chunk = i == len(chunks) - 1
-            out = model.prefill_forward(x, prefill.rope, prefill.kv, prefill.metadata, skip_lm_head=not last_chunk)
+            out = model.prefill_forward(
+                x, prefill.rope, prefill.kv, prefill.metadata, prefill.chunk, skip_lm_head=not last_chunk
+            )
             if not last_chunk:
                 out.deallocate(True)
         logits = out

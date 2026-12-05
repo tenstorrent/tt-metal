@@ -9,7 +9,9 @@ k head, then its v head. Sliding layers (window 512) apply interleaved RoPE afte
 use no position embedding and full causal attention. K (after norm and RoPE) and V go into the block-cyclic
 SP cache, and every chunk attends through the cache-backed ring SDPA, which carries the sliding halo across
 chips and chunks. The chunk's cache slot and start position are device scalars (``ChunkMetadata``) that RoPE,
-the cache write and the ring SDPA read on device, so one captured trace replays every chunk of every slot.
+the cache write and the ring SDPA read on device, so one captured trace replays every chunk of every slot. With the
+bounded cache the local layers keep only two chunks in circular slabs, which the ring SDPA reads through the host's
+slot and start, so that cache runs eager.
 """
 
 import torch
@@ -113,9 +115,19 @@ class ErgoAttention:
         )
 
     def __call__(
-        self, x, rope_mats, transformation_mat, kv_cache: GptOssKVCache, metadata: ChunkMetadata, cache_layer: int
+        self,
+        x,
+        rope_mats,
+        transformation_mat,
+        kv_cache: GptOssKVCache,
+        metadata: ChunkMetadata,
+        cache_layer: int,
+        chunk: tuple[int, int],
     ) -> ttnn.Tensor:
-        """One SP chunk ``x`` [1, 1, chunk/SP, hidden] -> attention output, all-reduced over TP."""
+        """One SP chunk ``x`` [1, 1, chunk/SP, hidden] -> attention output, all-reduced over TP.
+
+        ``chunk`` is the chunk's (slot, start) on the host, which the circular sliding cache reads with.
+        """
         seq_local = x.shape[-2]
         sp = self.mesh_config.sp
         axis = self.mesh_config.sp_axis
@@ -139,29 +151,53 @@ class ErgoAttention:
             k.deallocate(True)
             q, k = q_rot, k_rot
 
-        for cache, chunk in ((kv_cache.k, k), (kv_cache.v, v)):
-            cache_chunk = ttnn.typecast(chunk, cache.dtype)
-            chunk.deallocate(True)
+        circular = kv_cache.bounded_sliding and not self.is_global
+        if kv_cache.bounded_sliding:
+            _, layer, num_layers = kv_cache.layer_map[cache_layer]
+        else:
+            layer, num_layers = cache_layer, kv_cache.num_layers
+        cache_k, cache_v = (kv_cache.k_sliding, kv_cache.v_sliding) if circular else (kv_cache.k, kv_cache.v)
+        for cache, part in ((cache_k, k), (cache_v, v)):
+            cache_chunk = ttnn.typecast(part, cache.dtype)
+            part.deallocate(True)
             ttnn.experimental.deepseek_prefill.update_padded_kv_cache(
                 cache,
                 cache_chunk,
                 slot_idx=metadata.slot_id,
                 kv_actual_global=metadata.actual_start,
-                layer_idx=cache_layer,
-                num_layers=kv_cache.num_layers,
+                layer_idx=layer,
+                num_layers=num_layers,
                 cluster_axis=axis,
             )
             cache_chunk.deallocate(True)
-        capacity = kv_cache.max_seq_len
-        assert capacity > seq_local * sp, "the cache-backed ring SDPA needs a cache longer than one chunk"
+        if circular:
+            # The ring SDPA reads circular caches through host ints only.
+            slot, start = chunk
+            read = dict(
+                kv_actual=start,
+                logical_n=start + seq_local * sp,
+                cache_global=kv_cache.sliding_capacity,
+                circular_kv_cache=True,
+                slot_idx=slot * num_layers + layer,
+                layer_idx=0,
+                num_layers=1,
+            )
+        else:
+            capacity = kv_cache.max_seq_len
+            assert capacity > seq_local * sp, "the cache-backed ring SDPA needs a cache longer than one chunk"
+            read = dict(
+                kv_actual=metadata.actual_start,
+                logical_n=capacity,
+                cache_global=capacity,
+                slot_idx=metadata.slot_id,
+                layer_idx=layer,
+                num_layers=num_layers,
+            )
         out = dense_sp_attention(
             q,
-            kv_cache.k,
-            kv_cache.v,
-            kv_actual=metadata.actual_start,
-            logical_n=capacity,
+            cache_k,
+            cache_v,
             n_kv=self.config.num_key_value_heads,
-            cache_global=capacity,
             head_dim=self.config.head_dim,
             mesh_device=self.mesh_device,
             ccl_manager=self.ccl,
@@ -170,9 +206,7 @@ class ErgoAttention:
             scale=self.config.head_dim**-0.5,
             cluster_axis=axis,
             sliding_window_size=self.sliding_window,
-            slot_idx=metadata.slot_id,
-            layer_idx=cache_layer,
-            num_layers=kv_cache.num_layers,
+            **read,
         )
         q.deallocate(True)
         heads = concat_heads(out)

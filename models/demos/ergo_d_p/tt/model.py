@@ -166,15 +166,22 @@ class ErgoModel:
         return full
 
     def prefill_forward(
-        self, x, rope_mats, kv_cache, metadata: ChunkMetadata, skip_lm_head=True, on_layer_complete=None
+        self,
+        x,
+        rope_mats,
+        kv_cache,
+        metadata: ChunkMetadata,
+        chunk: tuple[int, int],
+        skip_lm_head=True,
+        on_layer_complete=None,
     ) -> ttnn.Tensor:
         """One chunk of the residual stream through every built layer, then the head unless skipped.
 
-        ``metadata`` holds the chunk's slot and real-token range on device. ``on_layer_complete(i)`` runs after
-        layer ``i``; the prefill runner hooks per-layer KV migration on it.
+        ``metadata`` holds the chunk's slot and real-token range on device, ``chunk`` its (slot, start) on the host.
+        ``on_layer_complete(i)`` runs after layer ``i``; the prefill runner hooks per-layer KV migration on it.
         """
         for i, layer in enumerate(self.layers):
-            out = layer(x, rope_mats, self.transformation_mat, kv_cache, metadata, i)
+            out = layer(x, rope_mats, self.transformation_mat, kv_cache, metadata, i, chunk)
             x.deallocate(True)
             x = out
             if on_layer_complete is not None:

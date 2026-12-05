@@ -52,7 +52,7 @@ def test_prefill_throughput(mesh_device, device_params):
 
     prefill.write_metadata(0, prefill.chunk_size)
     x = model.embed(prefill.shard_tokens(ids, 0))
-    model.prefill_forward(x, prefill.rope, prefill.kv, prefill.metadata).deallocate(True)
+    model.prefill_forward(x, prefill.rope, prefill.kv, prefill.metadata, prefill.chunk).deallocate(True)
     # Kept alive: every replay writes it.
     trace_id, trace_output = capture_chunk_trace(model, prefill)
     trace_mb = trace_region_mb(mesh_device)

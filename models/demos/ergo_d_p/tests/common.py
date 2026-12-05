@@ -107,6 +107,7 @@ class Prefill:
             head_dim=config.head_dim,
         )
         self.metadata = allocate_chunk_metadata(mesh_device)
+        self.chunk = (0, 0)
         self.tokens = ttnn.to_device(
             self._host_tokens(torch.zeros(0, dtype=torch.int32), 0), mesh_device, memory_config=ttnn.DRAM_MEMORY_CONFIG
         )
@@ -117,6 +118,7 @@ class Prefill:
 
     def write_metadata(self, start: int, end: int, slot: int = 0) -> None:
         """Point the chunk metadata at real tokens ``[start, end)`` of KV slot ``slot``."""
+        self.chunk = (slot, start)
         write_chunk_metadata(
             self.metadata,
             (slot, start, end),
@@ -174,7 +176,7 @@ def capture_chunk_trace(model: ErgoModel, prefill: Prefill) -> tuple[ttnn.MeshTr
     mesh_device = prefill.mesh_device
     programs = mesh_device.num_program_cache_entries()
     trace_id = ttnn.begin_trace_capture(mesh_device, cq_id=0)
-    out = model.prefill_forward(model.embed(prefill.tokens), prefill.rope, prefill.kv, prefill.metadata)
+    out = model.prefill_forward(model.embed(prefill.tokens), prefill.rope, prefill.kv, prefill.metadata, prefill.chunk)
     ttnn.end_trace_capture(mesh_device, trace_id, cq_id=0)
     ttnn.synchronize_device(mesh_device)
     logger.info(

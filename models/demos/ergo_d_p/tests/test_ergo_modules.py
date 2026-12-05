@@ -110,7 +110,9 @@ def test_attention(mesh_device, device_params, layer_idx):
         prefill,
         n,
         x,
-        lambda xs: layer.attention(xs, prefill.rope, model.transformation_mat, prefill.kv, prefill.metadata, 0),
+        lambda xs: layer.attention(
+            xs, prefill.rope, model.transformation_mat, prefill.kv, prefill.metadata, 0, prefill.chunk
+        ),
     )
     k, v = read_layer_kv(mesh_device, prefill.kv, 0, 0, n, prefill.chunk_size)
     scores = [

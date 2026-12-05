@@ -63,7 +63,7 @@ def test_traced_matches_eager(mesh_device, device_params):
     for start, end in chunks:
         prefill.write_metadata(start, end, slot=EAGER_SLOT)
         x = model.embed(prefill.shard_tokens(ids, start))
-        out = model.prefill_forward(x, prefill.rope, prefill.kv, prefill.metadata)
+        out = model.prefill_forward(x, prefill.rope, prefill.kv, prefill.metadata, prefill.chunk)
         eager.append(prefill.gather_rows(out))
         out.deallocate(True)
 

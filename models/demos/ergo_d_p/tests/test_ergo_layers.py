@@ -77,7 +77,7 @@ def run_layer(mesh_device, config, checkpoint, trace_dir, layer_idx):
     for start, end in prefill.chunks(n):
         prefill.write_metadata(start, end)
         x = prefill.shard_rows(ref[layer_input_name(layer_idx)], start)
-        out = model.prefill_forward(x, prefill.rope, prefill.kv, prefill.metadata)
+        out = model.prefill_forward(x, prefill.rope, prefill.kv, prefill.metadata, prefill.chunk)
         outputs.append(prefill.gather_rows(out))
         out.deallocate(True)
     import torch
@@ -171,7 +171,9 @@ def test_layer_halves(mesh_device, device_params, expert_dtype):
             prefill.write_metadata(start, end)
             x = prefill.shard_rows(ref[names[0]], start)
             h = layer._norm(x, layer.attention_norm)
-            a = layer.attention(h, prefill.rope, model.transformation_mat, prefill.kv, prefill.metadata, 0)
+            a = layer.attention(
+                h, prefill.rope, model.transformation_mat, prefill.kv, prefill.metadata, 0, prefill.chunk
+            )
             y = layer._gate(a, layer.post_attention_norm, layer.attention_residual, x)
             attn_out.append(prefill.gather_rows(y))
             if not config.is_dense(layer_idx):

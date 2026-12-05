@@ -59,21 +59,24 @@ class ErgoPrefillAdapter(PrefillModelAdapter):
         return Path(os.environ.get("PREFILL_TTNN_CACHE", self.ttnn_cache_default))
 
     def allocate_kv_cache(self, *, mesh_device, hf_config, params: PrefillRunParams) -> KvCaches:
+        """Global layers at full depth, local layers in two-chunk circular slabs."""
         from models.demos.gpt_oss_d_p.tt.attention import allocate_kv_cache
 
-        return ErgoKvCaches(
-            [
-                allocate_kv_cache(
-                    mesh_device,
-                    num_layers=params.num_layers,
-                    max_seq_len=params.max_seq_len,
-                    sp_axis=params.sp_axis,
-                    num_users=params.num_users,
-                    head_dim=hf_config.head_dim,
-                    bank_aligned=True,
-                )
-            ]
+        first = params.first_layer_idx
+        kv = allocate_kv_cache(
+            mesh_device,
+            num_layers=params.num_layers,
+            max_seq_len=params.max_seq_len,
+            sp_axis=params.sp_axis,
+            num_users=params.num_users,
+            head_dim=hf_config.head_dim,
+            layer_types=hf_config.layer_types[first : first + params.num_layers],
+            bounded_sliding_kv_cache=True,
+            chunk_sizes=[params.chunk_size],
+            sliding_window=hf_config.sliding_window,
+            bank_aligned=True,
         )
+        return ErgoKvCaches([kv])
 
     def build_runtime(self, *, mesh_device, hf_config, params: PrefillRunParams):
         import ttnn

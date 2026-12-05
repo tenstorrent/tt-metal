@@ -8,6 +8,8 @@ cache layout Ergo shares (one kv head per TP column, block-cyclic over the SP ro
 runtime and swaps in the Ergo model, its RoPE table and its embedding. ``prefill_chunk`` writes the chunk's
 slot and real-token range into persistent device scalars the forward reads, so pad rows route to no expert.
 One chunk size per runtime: the MoE's router bias and dispatch buffers are built for it.
+
+With the bounded cache the local layers hold two chunks in circular slabs, so a resume must keep its window in them.
 """
 
 from typing import Optional
@@ -48,6 +50,7 @@ class ErgoPrefillRuntime(TtPrefillRuntime):
             expert_dtype=c.expert_weight_dtype,
         )
         self.metadata = allocate_chunk_metadata(self.mesh_device)
+        self.slab_end = {}
         self.model_built = True
 
     def _build_indexed_rope(self) -> None:
@@ -89,6 +92,14 @@ class ErgoPrefillRuntime(TtPrefillRuntime):
         assert actual_start < actual_end <= actual_start + chunk_size <= self.config.max_seq_len
         kv = self._resolve_kv(kv_caches)
         assert 0 <= slot_id < kv.num_users, f"slot_id {slot_id} out of range [0, {kv.num_users})"
+        if kv.bounded_sliding:
+            # The slabs hold the last padded write's sliding_capacity tokens; the window must still be there.
+            end = self.slab_end.get(slot_id)
+            window = self.hf_config.sliding_window
+            assert actual_start == 0 or (
+                end is not None and end - kv.sliding_capacity + window - 1 <= actual_start <= end
+            ), f"slot {slot_id} resumes at {actual_start} but its slabs end at {end} ({kv.sliding_capacity} tokens)"
+            self.slab_end[slot_id] = actual_start + chunk_size
         write_chunk_metadata(
             self.metadata,
             (slot_id, actual_start, actual_end),
@@ -116,6 +127,7 @@ class ErgoPrefillRuntime(TtPrefillRuntime):
             self.rope_indexed[chunk_size],
             kv,
             self.metadata,
+            (slot_id, actual_start),
             skip_lm_head=skip_lm_head or not self.config.is_last_rank,
             on_layer_complete=on_layer_complete,
         )

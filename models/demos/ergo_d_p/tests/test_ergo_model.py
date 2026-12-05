@@ -54,7 +54,7 @@ def test_full_model_teacher_forced(mesh_device, device_params):
     for start, end in prefill.chunks(n):
         prefill.write_metadata(start, end)
         x = model.embed(prefill.shard_tokens(ref["input_ids"], start))
-        y = model.prefill_forward(x, prefill.rope, prefill.kv, prefill.metadata, skip_lm_head=False)
+        y = model.prefill_forward(x, prefill.rope, prefill.kv, prefill.metadata, prefill.chunk, skip_lm_head=False)
         logits.append(prefill.gather_rows(y, tp_sharded=True))
         y.deallocate(True)
     logits = torch.cat(logits)[:n, : config.vocab_size]
