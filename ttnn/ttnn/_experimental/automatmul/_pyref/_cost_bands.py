@@ -2211,8 +2211,11 @@ def simulate(w, pl, f, c=C, fid=None):
 
 
 def _activity(w, det, T):
-    """G busy core-cycle equivalents per second: compute + DRAM bytes + NoC bytes (MEAS_cp s3)."""
-    return (det["busy_cyc"] + C.DRAM_CYC_PER_B * det["dram_bytes"] + C.NOC_CYC_PER_B * det["noc_bytes"]) / (T * 1e3)
+    """G busy core-cycle equivalents per second: compute + DRAM bytes + NoC bytes (MEAS_cp s3). ISR-7: a caller's bf16 Dst
+    (w.dst_fp32 False, a bf16 output) draws DST16_POWER per compute busy cycle (_cost2d)."""
+    from ._hw import dst_fp32
+    k = 1.0 if dst_fp32(w, getattr(w, "odt", "bf16")) else _c2.C["DST16_POWER"]
+    return (k * det["busy_cyc"] + C.DRAM_CYC_PER_B * det["dram_bytes"] + C.NOC_CYC_PER_B * det["noc_bytes"]) / (T * 1e3)
 
 
 def xchg_cycles(nw=32, hops=10, tile_bytes=2048, chunk_bytes=16384, H_mc=10, dests=100, spread=True, ahead_chunks=1):
@@ -2332,7 +2335,9 @@ def lower_bound(w, pl, c=C):
     noc_b = 0.0
     for g in pl["agroups"]:
         noc_b += len(g["rects"]) * NB * m_r * kb * pl["act_tb"]
-    act = busy + c.DRAM_CYC_PER_B * dram_b + c.NOC_CYC_PER_B * noc_b
+    from ._hw import dst_fp32
+    k16 = 1.0 if dst_fp32(w, getattr(w, "odt", "bf16")) else _c2.C["DST16_POWER"]  # ISR-7 (as _activity)
+    act = k16 * busy + c.DRAM_CYC_PER_B * dram_b + c.NOC_CYC_PER_B * noc_b
     wdt = dtype_name(w)
     h = lambda T: max(disp, base + max(l_dram + t_bank, comp_max / (_c2.clock(wdt, w.fidelity, act / (T * 1e3)) * 1e3)))
     hi = h(T0)

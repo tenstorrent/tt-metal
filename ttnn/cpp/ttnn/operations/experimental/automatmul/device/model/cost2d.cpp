@@ -24,6 +24,7 @@
 #include "clock.hpp"
 #include "cost2d_internal.hpp"
 #include "noc.hpp"
+#include "../amm_hw.hpp"
 
 namespace ttnn::experimental::prim::automatmul::cost2d {
 
@@ -793,6 +794,9 @@ std::pair<double, Terms> simulate(
     }
     const double rho_new = std::min(1.0, rd_busy0 / std::max(1e-9, stream0v));
     double busy = double(nob) * kernel_busy(dtype, fid, sh, sw, pcm, pcn, Kt, nb, cyc, rl_cyc, cores);
+    if (cfg.dst16) {  // ISR-7: a bf16 Dst (DST16_POWER)
+        busy *= hw::DST16_POWER;
+    }
     const double A_bytes = double(nobw * Mt * Kt * 2048), W_bytes = double(nobm * Kt * Nt * w_tb);
     const double O_bytes = double(Mt * Nt * 2048) * osc;
     const double dram_bytes = W_bytes + (din ? A_bytes : 0.0) + (dout ? O_bytes : 0.0);
@@ -961,6 +965,9 @@ std::pair<double, double> lower_bound(
         return {T0, 0.0};
     }
     double busy = double(nob) * kernel_busy(dtype, fid, sh, sw, pcm, pcn, Kt, nb, cyc, rl_cyc, cores);
+    if (cfg.dst16) {  // ISR-7: a bf16 Dst (DST16_POWER)
+        busy *= hw::DST16_POWER;
+    }
     const double A_b = double(nobw * Mt * Kt * 2048), W_b = double(nobm * Kt * Nt * w_tb),
                  O_b = double(Mt * Nt * 2048) * osc;
     busy += C::DRAM_CYC_PER_B * (W_b + (din ? A_b : 0.0) + (dout ? O_b : 0.0));
@@ -1135,6 +1142,7 @@ std::vector<std::pair<double, Cfg>> bounded_candidates(
         c.nt0 = nt0;
         c.out_px = kw.out_px;
         c.out_perm = kw.out_px.empty() ? 0 : kw.out_perm;
+        c.dst16 = kw.dst16;
         r.emplace_back(lower_bound(Mt, Kt, Nt, fid, c, io, w_tb, dtype, false).first, c);
     }
     std::stable_sort(r.begin(), r.end(), [](const auto& a, const auto& b) { return a.first < b.first; });

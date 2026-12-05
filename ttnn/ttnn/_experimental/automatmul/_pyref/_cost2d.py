@@ -251,6 +251,11 @@ CONST = {
     "WR_DOOR_CYC": (45.8, "ISR-7: AICLK cycles per 2 KB write page a DRAM door (and every link of a backed-up write path) "
                           "passes [M] CLK / N14 W1 (one door alone 45.6-46.0 at 1.35 GHz, a NoC-side pace in cycles): "
                           "_mode1d.WR_DOOR_CYC / _cost_bands WR_DOOR_CYC, the same measurement"),
+    "DST16_POWER": (0.956, "ISR-7: TDP activity per compute busy cycle with a bf16 Dst and bf16 partials (a caller's "
+                           "fp32_dest_acc_en=False) relative to the fp32 Dst [M] exabox 257778 bh-glx-110-a07u08 (75 W): "
+                           "Llama-70B wo shape on 32 cores (M 512, N 1536, K 1024, bf8 HiFi2, the planner's plan) 0.900 / "
+                           "0.903 GHz fp32 vs 0.940 / 0.943 bf16 at the same cap; tt-metal's own matmul 1.261 vs 1.297 at "
+                           "32 cores, 0.94 vs 0.99 at 88 (fp32_dest_acc_en on / off)"),
     "OUT_LINKS": (int(os.environ.get("AMM_2D_OUT_LINKS", "1")), "ISR-7: a DRAM output's write phase priced on its routes "
                   "(out_write_pages x WR_DOOR_CYC from the first packed subblock; the writer's own round trip per "
                   "subblock) where the plan knows the die's columns (cfg out_px); 0 = the writer table (W_TAB)"),
@@ -1390,6 +1395,8 @@ def simulate(Mt, Kt, Nt, w_tb, fid, cfg, io, f, dtype=None, rho=1.0, act_cyc=0.0
 
     # ---- activity for the TDP: compute busy cycles + DRAM bytes + NoC-only bytes
     busy = nob * kernel_busy(dtype, fid, sh, sw, pcm, pcn, Kt, nb, cyc, rl_cyc, cores)
+    if cfg.get("dst16"):  # ISR-7: a bf16 Dst draws less per busy cycle (DST16_POWER)
+        busy *= C["DST16_POWER"]
     # the activation's SFPU cycles are not TDP activity: the contour is of matmul (FPU) busy cycles and the SFPU draws far
     # less. [M] Counted at matmul weight they dropped the modelled clock and doubled the activation's price (2560 x 4096
     # M=512 bf8 HiFi2: +32 / +58 us silu / gelu against +17 / +33 measured; left out: +15 / +32).
@@ -1624,6 +1631,8 @@ def lower_bound(Mt, Kt, Nt, fid, cfg, io, w_tb, dtype=None, clocked=True, with_c
     if not clocked:
         return T0
     busy = nob * kernel_busy(dtype, fid, sh, sw, pcm, pcn, Kt, nb, cyc, rl_cyc, cores)
+    if cfg.get("dst16"):  # ISR-7 (as simulate)
+        busy *= C["DST16_POWER"]
     A_b, W_b, O_b = nobw * Mt * Kt * 2048, nobm * Kt * Nt * w_tb, Mt * Nt * 2048 * osc
     busy += C["DRAM_CYC_PER_B"] * (W_b + (A_b if din else 0) + (O_b if dout else 0))
     busy += C["NOC_CYC_PER_B"] * ((A_b if nbx > 1 else 0) + (W_b if nby > 1 else 0) + (0 if din else A_b) + (0 if dout else O_b))
@@ -1782,14 +1791,15 @@ def _pref(c, fid):
 
 
 _BC = {}
-OUT_KW = ("out_px", "out_perm")
+OUT_KW = ("out_px", "out_perm", "dst16")
 
 
 def _split_kw(cand_kw):
     """(candidates() filters, ISR-7 output keys set on every cfg: out_px = the die's physical column of each logical
     grid column, out_perm = the in-place interleaved weight's output column permutation)"""
     return ({k: v for k, v in cand_kw.items() if k not in OUT_KW},
-            {k: (tuple(v) if k == "out_px" else int(v)) for k, v in cand_kw.items() if k in OUT_KW and v})
+            {k: (tuple(v) if k == "out_px" else (bool(v) if k == "dst16" else int(v))) for k, v in cand_kw.items()
+             if k in OUT_KW and v})
 
 
 def bounded_candidates(Mt, Kt, Nt, dtype, fid, io, grid, budget, w_tb, Nt_full, nt0, **cand_kw):

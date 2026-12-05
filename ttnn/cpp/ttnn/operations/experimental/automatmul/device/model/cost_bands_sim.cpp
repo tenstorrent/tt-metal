@@ -1317,8 +1317,8 @@ std::tuple<double, double, Detail> Sim::run() {
     return {end, busy, det};
 }
 
-double activity(const Detail& det, double T) {
-    return (det.busy_cyc + C::DRAM_CYC_PER_B * det.dram_bytes + C::NOC_CYC_PER_B * det.noc_bytes) / (T * 1e3);
+double activity(const Detail& det, double T, double k16) {  // ISR-7: k16 = hw::dst_power (_cost_bands._activity)
+    return (k16 * det.busy_cyc + C::DRAM_CYC_PER_B * det.dram_bytes + C::NOC_CYC_PER_B * det.noc_bytes) / (T * 1e3);
 }
 
 }  // namespace
@@ -1450,7 +1450,8 @@ double lower_bound(const WeightLayout& w, const CostEpi& epi, const Plan& pl) {
     for (const auto& g : pl.agroups) {
         noc_b += double(int64_t(g.rects.size()) * NB * m_r * kb * pl.act_tb);
     }
-    const double act = busy + C::DRAM_CYC_PER_B * dram_b + C::NOC_CYC_PER_B * noc_b;
+    const double act = hw::dst_power(w.dst_fp32, epi.fp32_out) * busy + C::DRAM_CYC_PER_B * dram_b +
+                       C::NOC_CYC_PER_B * noc_b;  // ISR-7: a bf16 Dst's activity
     const std::string wdt = dtype_name(w), fid = fid_name(w.fidelity);
     auto h = [&](double T) {
         return std::max(
@@ -1493,7 +1494,8 @@ std::pair<double, Detail> estimate_plan(const WeightLayout& w, const CostEpi& ep
         auto [end, busy, det] = simulate(w, epi, pl, f);
         return std::make_pair(fixed_us(f) + end, det);
     };
-    auto act = [&](double T, const Detail& det, double) { return clk::clock(wdt, fid, activity(det, T)); };
+    const double k16 = hw::dst_power(w.dst_fp32, epi.fp32_out);
+    auto act = [&](double T, const Detail& det, double) { return clk::clock(wdt, fid, activity(det, T, k16)); };
     auto r = clk::solve_clock<Detail>(run, act, C::F_MAX, 1e-3);
     const double disp = launch_floor(pl);
     r.state.clk = r.f;

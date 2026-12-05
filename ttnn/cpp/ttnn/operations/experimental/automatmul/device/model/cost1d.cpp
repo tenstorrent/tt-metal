@@ -830,6 +830,7 @@ std::vector<Cfg> candidates(int64_t Mt, int64_t Kt, int64_t Nt, const std::strin
                                 c.place = place;
                                 c.w_interleaved = kw.w_interleaved;
                                 c.geo = kw.geo;
+                                c.dst16 = kw.dst16;
                                 if (kw.oscale != 1.0) {
                                     c.oscale = kw.oscale;
                                 }
@@ -1052,6 +1053,9 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
     double busy = double(n) * (double(Mt * pcn * Kt) * cyc + double(nb) * (c2::c_blk(sh * sw, 0, false) + C::C_NOCW) +
                                rl_cyc);
     busy *= power_ratio(dtype, fid, sh, sw);
+    if (cfg.dst16) {  // ISR-7: a bf16 Dst (_cost2d DST16_POWER)
+        busy *= hw::DST16_POWER;
+    }
     const int64_t A_b = Mt * Kt * 2048, W_b = Kt * Nt * w_tb;
     const double O_b = double(Mt * Nt * 2048) * osc;
     busy += C::DRAM_CYC_PER_B * (double(W_b + (din ? A_b : 0)) + (dout ? O_b : 0.0));
@@ -1271,6 +1275,7 @@ std::optional<Choice> plan(const WeightLayout& w, const cost::CostEpi& epi, std:
     kw.geo = Geo{cost::east_anchor_of(w), int(w.gx), int(w.gy), g.phys_x};
     // an in-place DRAM-interleaved weight on one die is read tile by tile (layout_kind "interleaved")
     kw.w_interleaved = w_interleaved || (w.out_perm != 0 && w.num_devices == 1);
+    kw.dst16 = !hw::dst_fp32(w.dst_fp32, epi.fp32_out);  // ISR-7: a caller's bf16 Dst (priced activity)
     const double osc = hw::out_scale(epi.act, epi.fp32_out);
     if (hw::is_pair(epi.act) || osc != 1.0) {
         kw.pair = hw::is_pair(epi.act);

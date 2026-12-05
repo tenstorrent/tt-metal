@@ -59,6 +59,9 @@ uint32_t out_tile_bytes(uint32_t th, bool fp32_out);
 // compute_kernel_config) and the output is bf16 (an fp32 output keeps the fp32 accumulator); the partials CBs follow
 inline bool dst_fp32(bool w_dst_fp32, bool fp32_out) { return w_dst_fp32 || fp32_out; }
 inline uint32_t part_tile_bytes(uint32_t th, bool dst32) { return th * 32 * (dst32 ? 4 : 2); }
+// _cost2d C["DST16_POWER"]: TDP activity per compute busy cycle with a bf16 Dst vs the fp32 one [M] (exabox 257778)
+inline constexpr double DST16_POWER = 0.956;
+inline double dst_power(bool w_dst_fp32, bool fp32_out) { return dst_fp32(w_dst_fp32, fp32_out) ? 1.0 : DST16_POWER; }
 
 // all logical cores of the bounding box of `cores`, y-major (bbox_cores)
 std::vector<Core> bbox_cores(const std::vector<Core>& cores);

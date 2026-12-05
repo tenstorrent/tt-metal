@@ -66,6 +66,7 @@ std::optional<PlanC> Planner::plan2d(uint32_t M, bool in_l1, bool out_l1, std::o
             const auto g = cost::geometry(w_);
             kw.out_px.assign(g.phys_x.begin(), g.phys_x.begin() + std::min<size_t>(g.phys_x.size(), w_.gx));
             kw.out_perm = w_.out_perm;
+            kw.dst16 = !hw::dst_fp32(w_.dst_fp32, epi_.fp32_out);
         }
         const double osc = hw::out_scale(epi_.act, epi_.fp32_out);  // AutoMatmulWeight.epi_kw
         if (hw::is_pair(epi_.act) || osc != 1.0) {

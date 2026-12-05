@@ -826,7 +826,9 @@ class AutoMatmulWeight:
         Mt = math.ceil(M / 32)
         # ISR-7: the DRAM output's write routes need the die's columns and the output column permutation
         from ._cost_bands import geometry
-        okw = dict(out_px=tuple(geometry(self).phys_x[:self.g.x]), out_perm=int(getattr(self, "out_perm", 0) or 0))
+        from ._hw import dst_fp32
+        okw = dict(out_px=tuple(geometry(self).phys_x[:self.g.x]), out_perm=int(getattr(self, "out_perm", 0) or 0),
+                   dst16=not dst_fp32(self, self.odt))
         r = plan_2d(Mt, self.Kt, self.Nt, self.fidelity, self.tb, grid=(self.g.x, self.g.y),
                     budget=self.cb_budget2d(), io=io, bound=bound, act_cyc=act_cycles(self.act), **self.epi_kw(), **okw)
         if r is None and bound is not None:
