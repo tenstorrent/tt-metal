@@ -1,1 +1,1 @@
-r2x8,r2mringg170,r2mringg170j7,r2mringg170j6,r2mringg170j5,r2x8,r2mringg170,r2mringg170j7,r2mringg170j6,r2mringg170j5,r2x8,r2mringg170,r2mringg170j7,r2mringg170j6,r2mringg170j5
+r2x8,r2mringg170,r2mringg170j6,r2mringg170j6t10,r2mringg170j7t10,r2x8,r2mringg170,r2mringg170j6,r2mringg170j6t10,r2mringg170j7t10,r2x8,r2mringg170,r2mringg170j6,r2mringg170j6t10,r2mringg170j7t10,r2mringg170j6t12
