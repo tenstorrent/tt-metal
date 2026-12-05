@@ -26,7 +26,7 @@
 - **Golden baseline**: 14 / 14 passing (12 supported_pass + 2 regression tests; 0 loud)
 - **Device baseline**: c1 ≈ 4.1 µs, c4 ≈ 4.1 µs, c2 ≈ 34.2 µs
 
-### [ ] Refinement 1 — Shorten c1's per-core latency chain (placement, zero source, bank order)
+### [x] Refinement 1 — Shorten c1's per-core latency chain (placement, zero source, bank order)
 
 **Type**: perf
 
@@ -44,6 +44,8 @@ Several T1/T2 knobs belong in this one phase. No SUPPORTED change.
 **Verifier notes**: these are knob and placement levers. Each must stay a single-source parameter in the plan or a CT switch, so it can be flipped per shape. The design's descriptor-cache key is the plan: any new knob belongs in `G6TrilPlan`, and `d` must stay a runtime arg (rule 4). Do not trade away rule 1 (never read a zero tile) or bit-exactness for speed.
 
 **Done when**: device-ns on c1 improves beyond noise (> 3%) and moves toward the ≈ 2.1 µs goal. The c1 golden cells stay bit-exact, the full golden suite is green, and there is no regression across the guard set. The guard set is c4 (`d = −1`), c2 (`2048²`, many tiles per core), and c3 is correctness-only (< 32 tiles, per `perf_rules.txt`). It is one representative per tile-count regime on the single kernel path × TILE × DRAM-interleaved placement.
+
+**Outcome**: c1 4.07 → 2.62 µs device kernel time (median of 15 calls; −36%, 1.56×); c4 4.18 → 2.64 µs; c2 34.3 → 34.2 µs (neutral). Bit-exact; golden 14/14. Per-RISC zones showed the critical link was the reader's RISC-store mask of the cut (diagonal) tile: ~2.0 µs per tile, while the writer just waited on it. Three levers won and are on by default. (1) The mask zeroes whole-zero faces with one NoC write from `MEM_ZEROS_BASE` and stores only the partial faces, by word column through a fall-through switch (2.0 → ~0.7 µs per tile). (2) `NZ_REVERSE_CORES` splits the nonzero list in reverse core order, so the ±1 extras of the two class lists land on disjoint cores (−8%). (3) The face NoC zero is a CT switch, and switching it off costs 14%. Three levers are measured but parked at byte-identical defaults as live plan knobs. `ZERO_SOURCE="mem_zeros"` (no fill + barrier) lost 3–5%: zero writes start ~200 ns earlier and contend with the critical reads. `CORE_PLACEMENT="diagonal"` lost 3–9% with the zero page and tied with mem_zeros. `BANK_STAGGER` lost 5%. The bottleneck now: on a cut-tile core the chain is a DRAM-contended read (~0.9–1.1 µs, against ~0.4 µs uncontended, because the zero writes share the bandwidth), then the ~0.7 µs face mask, then a ~0.35 µs write and barrier. Next lever: Refinement 2's split of the mask (and/or the zero writes) across both DM RISCs. Running the two partial faces in parallel on NCRISC and BRISC would cut ~0.3 µs, and moving zero writes behind the reader's barrier would cut the read contention. Not done here because it is a cross-RISC restructure, which is Refinement 2's scope.
 
 ### [ ] Refinement 2 — Rebalance c1's work across the two data-movement RISCs and retire reads per tile
 

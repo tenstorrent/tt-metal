@@ -8,6 +8,8 @@ calls each; read DEVICE KERNEL DURATION [ns] from the per-op CSV. Measurement on
 lives in test_g6_tril.py.
 """
 
+import os
+
 import pytest
 import torch
 import ttnn
@@ -27,7 +29,7 @@ def test_bench(device, case):
     x = ttnn.from_torch(
         torch.randn(shape).to(torch.bfloat16), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
     )
-    for _ in range(3):
+    for _ in range(int(os.environ.get("G6_BENCH_CALLS", "3"))):  # median over more calls on noisy shapes
         g6_tril(x, d)
     ttnn.synchronize_device(device)
     plan = g6_tril_plan(x, d)

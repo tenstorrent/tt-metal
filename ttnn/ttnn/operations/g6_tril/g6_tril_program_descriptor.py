@@ -29,6 +29,28 @@ L1_BUDGET_BYTES = 1347776
 MIN_TILES_PER_CORE = 1
 INPUT_DEPTH = 2
 
+# Refinement 1 latency-chain knobs (single source; carried in G6TrilPlan, compiled as CT switches).
+# MASK_FACE_NOC_ZERO: the all-zero faces of a partial tile are zeroed by one NoC write from the
+#   firmware-zeroed MEM_ZEROS_BASE instead of RISC stores (the mask was the critical link of c1).
+# ZERO_SOURCE: "mem_zeros" writes every zero output tile straight from MEM_ZEROS_BASE (MEM_ZEROS_SIZE
+#   chunks); "zero_page" fills one resident zero page first (prepare_zero_tile + barrier).
+MASK_FACE_NOC_ZERO = True
+ZERO_SOURCE_MEM_ZEROS = "mem_zeros"
+ZERO_SOURCE_ZERO_PAGE = "zero_page"
+ZERO_SOURCE = ZERO_SOURCE_ZERO_PAGE
+# NZ_REVERSE_CORES: split the nonzero list over the cores in reverse order, so the +1 extras of the two
+#   class lists land on disjoint cores (balanced per-core write count, and most cut tiles of a lower
+#   triangle sit on single-nonzero-tile cores).
+NZ_REVERSE_CORES = True
+# CORE_PLACEMENT: how core index c maps onto the grid (noc_placement): "row" enumerates row by row;
+#   "diagonal" walks the anti-diagonals x + y = const, so consecutive list ranks (consecutive DRAM
+#   banks) are spread over both grid axes.
+PLACEMENT_ROW = "row"
+PLACEMENT_DIAGONAL = "diagonal"
+CORE_PLACEMENT = PLACEMENT_ROW
+# BANK_STAGGER: each core walks its nonzero and zero ranges from offset (core % count), wrapping.
+BANK_STAGGER = False
+
 # CB slots (semantic names).
 CB_INPUT_TILES = 0  # nonzero input tiles, reader -> writer, masked in place
 CB_ZERO_TILE = 1  # one resident 0x0000 page: source of every zero-tile write
@@ -53,6 +75,11 @@ class G6TrilPlan:
     input_depth: int
     tile_bytes: int
     footprint_bytes: int
+    mask_face_noc_zero: bool
+    zero_source: str
+    nz_reverse_cores: bool
+    core_placement: str
+    bank_stagger: bool
 
 
 @lru_cache(maxsize=None)
@@ -68,7 +95,8 @@ def compute_plan(H: int, W: int, grid: tuple, tile_bytes: int) -> G6TrilPlan:
     block_tiles = max(1, min(per_core, block_tiles_cap(tile_bytes)))
     max_blocks_per_core = -(-per_core // block_tiles)
     input_depth = max(1, min(INPUT_DEPTH, max_blocks_per_core))
-    footprint = tile_bytes * (block_tiles * input_depth + 1)
+    zero_pages = 1 if ZERO_SOURCE == ZERO_SOURCE_ZERO_PAGE else 0
+    footprint = tile_bytes * (block_tiles * input_depth + zero_pages)
     if footprint > L1_BUDGET_BYTES:
         raise ValueError(f"g6_tril: L1 footprint {footprint} B exceeds the bound {L1_BUDGET_BYTES} B")
     return G6TrilPlan(
@@ -84,17 +112,30 @@ def compute_plan(H: int, W: int, grid: tuple, tile_bytes: int) -> G6TrilPlan:
         input_depth=input_depth,
         tile_bytes=tile_bytes,
         footprint_bytes=footprint,
+        mask_face_noc_zero=MASK_FACE_NOC_ZERO,
+        zero_source=ZERO_SOURCE,
+        nz_reverse_cores=NZ_REVERSE_CORES,
+        core_placement=CORE_PLACEMENT,
+        bank_stagger=BANK_STAGGER,
     )
 
 
 def _core_coords(plan: G6TrilPlan):
-    """Core index c -> (x, y), enumerated row-wise over the grid (noc_placement)."""
-    gx = plan.grid[0]
-    return [(c % gx, c // gx) for c in range(plan.num_cores)]
+    """Core index c -> (x, y) under the plan's placement (noc_placement)."""
+    gx, gy = plan.grid
+    if plan.core_placement == PLACEMENT_DIAGONAL:
+        order = sorted(((x, y) for y in range(gy) for x in range(gx)), key=lambda xy: (xy[0] + xy[1], xy[1]))
+    else:
+        order = [(c % gx, c // gx) for c in range(gx * gy)]
+    return order[: plan.num_cores]
 
 
 def _core_range_set(plan: G6TrilPlan) -> ttnn.CoreRangeSet:
     gx = plan.grid[0]
+    if plan.core_placement != PLACEMENT_ROW and plan.num_cores < gx * plan.grid[1]:
+        return ttnn.CoreRangeSet(
+            [ttnn.CoreRange(ttnn.CoreCoord(x, y), ttnn.CoreCoord(x, y)) for x, y in _core_coords(plan)]
+        )
     full_rows, tail = divmod(plan.num_cores, gx)
     ranges = []
     if full_rows:
@@ -124,10 +165,9 @@ _NUM_COMMON_ARGS = 2
 
 def _build_program_descriptor(plan: G6TrilPlan, x, out) -> ttnn.ProgramDescriptor:
     cores = _core_range_set(plan)
-    cbs = [
-        _cb(CB_INPUT_TILES, plan.tile_bytes, plan.block_tiles * plan.input_depth, x.dtype, cores),
-        _cb(CB_ZERO_TILE, plan.tile_bytes, 1, x.dtype, cores),
-    ]
+    cbs = [_cb(CB_INPUT_TILES, plan.tile_bytes, plan.block_tiles * plan.input_depth, x.dtype, cores)]
+    if plan.zero_source == ZERO_SOURCE_ZERO_PAGE:
+        cbs.append(_cb(CB_ZERO_TILE, plan.tile_bytes, 1, x.dtype, cores))
     common_ct = [
         plan.tensor_h_tiles,
         plan.tensor_w_tiles,
@@ -136,6 +176,10 @@ def _build_program_descriptor(plan: G6TrilPlan, x, out) -> ttnn.ProgramDescripto
         CB_INPUT_TILES,
         CB_ZERO_TILE,
         plan.tile_bytes,
+        int(plan.mask_face_noc_zero),
+        int(plan.zero_source == ZERO_SOURCE_MEM_ZEROS),
+        int(plan.nz_reverse_cores),
+        int(plan.bank_stagger),
     ]
     reader_ct = common_ct + list(ttnn.TensorAccessorArgs(x).get_compile_time_args())
     writer_ct = common_ct + list(ttnn.TensorAccessorArgs(out).get_compile_time_args())

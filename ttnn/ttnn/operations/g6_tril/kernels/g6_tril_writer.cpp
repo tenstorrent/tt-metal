@@ -2,8 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // g6_tril writer (BRISC, NoC1). Regime store_route (op_design.md):
-//   make_zero_page   : prepare_zero_tile (kernel_lib) into cb_zero_tile, once
-//   store_zero_range : the core's whole zero-list range from the one resident zero page, issued
+//   make_zero_page   : prepare_zero_tile (kernel_lib) into cb_zero_tile, once -- only when the plan's
+//                      zero source is "zero_page"; with "mem_zeros" every zero tile is written as
+//                      MEM_ZEROS_SIZE chunks straight from the firmware-zeroed MEM_ZEROS_BASE
+//   store_zero_range : the core's whole zero-list range from the zero source, issued
 //                      first (stall shadow: no dependency on the reader)
 //   store_block      : per block one cb_wait_front(block_tiles), the block's writes, one
 //                      writes-flushed, one cb_pop_front(block_tiles)
@@ -27,18 +29,28 @@ void kernel_main() {
 
     const Classification cl = classify(d_eff);
     const uint32_t n_nz = total_nz(cl);
-    const Range nz = core_range(n_nz, core);
+    const Range nz = nz_core_range(n_nz, core);
     const Range zr = core_range(tensor_h_tiles * tensor_w_tiles - n_nz, core);
 
-    // make_zero_page + store_zero_range
+    // [make_zero_page +] store_zero_range
     if (zr.count > 0) {
-        dataflow_kernel_lib::prepare_zero_tile<cb_zero_tile>();
-        cb_wait_front(cb_zero_tile, 1);
-        const uint32_t zero_addr = get_read_ptr(cb_zero_tile);
-        Walk<true> zw(cl, zr.begin);
-        for (uint32_t i = 0; i < zr.count; ++i) {
-            noc_async_write_page(zw.page_id(), out_acc, zero_addr);
-            if (i + 1 < zr.count) {
+        RangeWalk<true> zw(cl, zr, core);
+        if constexpr (zero_from_mem_zeros) {
+            // Firmware-zeroed MEM_ZEROS_BASE is the source: no fill + barrier ahead of the first write.
+            static_assert(tile_bytes % MEM_ZEROS_SIZE == 0, "a zero page is whole MEM_ZEROS_SIZE chunks");
+            for (uint32_t i = 0; i < zr.count; ++i) {
+                const uint32_t page = zw.page_id();
+                for (uint32_t off = 0; off < tile_bytes; off += MEM_ZEROS_SIZE) {
+                    noc_async_write(MEM_ZEROS_BASE, out_acc.get_noc_addr(page, off), MEM_ZEROS_SIZE);
+                }
+                zw.next();
+            }
+        } else {
+            dataflow_kernel_lib::prepare_zero_tile<cb_zero_tile>();
+            cb_wait_front(cb_zero_tile, 1);
+            const uint32_t zero_addr = get_read_ptr(cb_zero_tile);
+            for (uint32_t i = 0; i < zr.count; ++i) {
+                noc_async_write_page(zw.page_id(), out_acc, zero_addr);
                 zw.next();
             }
         }
@@ -46,7 +58,7 @@ void kernel_main() {
 
     // store_block
     if (nz.count > 0) {
-        Walk<false> walk(cl, nz.begin);
+        RangeWalk<false> walk(cl, nz, core);
         uint32_t remaining = nz.count;
         while (remaining > 0) {
             const uint32_t extent = remaining < block_tiles ? remaining : block_tiles;
@@ -54,9 +66,7 @@ void kernel_main() {
             const uint32_t base = get_read_ptr(cb_input_tiles);
             for (uint32_t s = 0; s < extent; ++s) {
                 noc_async_write_page(walk.page_id(), out_acc, base + s * tile_bytes);
-                if (s + 1 < remaining) {
-                    walk.next();
-                }
+                walk.next();
             }
             noc_async_writes_flushed();
             cb_pop_front(cb_input_tiles, block_tiles);

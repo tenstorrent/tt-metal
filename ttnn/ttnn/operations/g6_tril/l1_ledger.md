@@ -7,7 +7,7 @@ Schema: `.claude/references/l1-footprint-discipline.md`. Blocking axes (from `op
 | CB | Capacity (pages) | Live set | Axis accounting | Page format | Producer | Consumer | Lifetime | Shares with / why not |
 |----|------------------|----------|-----------------|-------------|----------|----------|----------|-----------------------|
 | `cb_input_tiles` | `block_tiles · input_depth`, `input_depth = min(INPUT_DEPTH, max_blocks_per_core)` | `block_tiles · input_depth` (a whole block is reserved, filled by async reads, masked, then pushed; with depth 2 the next block is being filled while the previous is drained) | `{batch: streams → 1, nz_rank: spans → block_tiles, z_rank: streams → 0 (never enters), tile_rc: spans → whole page}` | Float16_b (dataflow-only payload; never through DEST — no compute kernel) | reader | writer | whole kernel | cannot share with `cb_zero_tile`: concurrent lifetime (zero page is read by the writer for the whole kernel while blocks stream). The ragged last block keeps nominal pages; unused slots are the price of the CB ring-wrap invariant (mechanism reason) |
-| `cb_zero_tile` | `1` (constant) | 1 | `{batch: streams → 1, nz_rank: streams → 0, z_rank: streams → 1 (every zero write reuses the same page), tile_rc: spans → whole page}` | Float16_b (raw 0x0000 bytes) | writer | writer (NoC write source; same thread) | whole kernel | cannot alias `cb_input_tiles`: concurrent lifetime (see above); cannot be dropped: a DRAM write needs an L1 source, and one page serves every zero tile of the core |
+| `cb_zero_tile` | `1` (constant; allocated only when `plan.zero_source == "zero_page"`, the default — with `"mem_zeros"` the writer sources zero tiles from the firmware-zeroed `MEM_ZEROS_BASE` and this CB is not allocated) | 1 | `{batch: streams → 1, nz_rank: streams → 0, z_rank: streams → 1 (every zero write reuses the same page), tile_rc: spans → whole page}` | Float16_b (raw 0x0000 bytes) | writer | writer (NoC write source; same thread) | whole kernel | cannot alias `cb_input_tiles`: concurrent lifetime (see above); cannot be dropped: a DRAM write needs an L1 source, and one page serves every zero tile of the core |
 
 Capacity vs live set (verifier audit): `block_tiles` is sized to the d-independent worst case
 `ceil(total_tiles / num_cores)` (every tile nonzero, `d_eff = W−1`), while a call's live set is
@@ -15,6 +15,11 @@ Capacity vs live set (verifier audit): `block_tiles` is sized to the d-independe
 The over-capacity is deliberate: `d_eff` is a common RT arg so one cached program serves every
 diagonal (rule 4, BB-07); a d-dependent capacity would put `d` into the cache key and rebuild per
 diagonal. The excess is ≤ 38 pages (77,824 B) on every INPUTS shape, far inside BB-05.
+
+Refinement 1: the partial-tile mask now zeroes whole-zero faces with a NoC write from the
+firmware-zeroed `MEM_ZEROS_BASE` (512 B = one face) into the `cb_input_tiles` slot — no new buffer.
+`L1(core) = tile_bytes · (block_tiles · input_depth + zero_pages)`, `zero_pages = 1` for the default
+`zero_page` source and `0` for `mem_zeros`; the default footprint is unchanged.
 
 Inventory check (Rule 1/3): no mask buffer (masking is in place in `cb_input_tiles`, pattern 2 — the
 reader owns the reserved pages, so there is no concurrent consumer); no output CB (pattern 1 — the

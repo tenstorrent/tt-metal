@@ -1,0 +1,3 @@
+{"event":"hypothesis","detail":"zones: R_mask ~2.0us on cut-tile cores is the critical link; writer waits on it","ts":"2026-12-05T03:32:14+01:00"}
+{"event":"fix_applied","detail":"face NoC zero from MEM_ZEROS_BASE + word-column unrolled stores; nz list reversed over cores; knobs zero_source/core_placement/bank_stagger parked","ts":"2026-12-05T03:32:14+01:00"}
+{"event":"test_run","status":"pass","detail":"unit 12+4 pass (plain + --dev), golden 14/14, c1 4.07->2.62us c4 4.18->2.64 c2 34.3->34.2","ts":"2026-12-05T03:32:14+01:00"}

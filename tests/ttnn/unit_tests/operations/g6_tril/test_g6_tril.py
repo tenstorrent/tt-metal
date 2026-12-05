@@ -137,6 +137,15 @@ def test_off_tile_and_extreme_diagonals(device):
         check_call(x, x_dev, d, f"d={d}")
 
 
+def test_every_partial_tile_offset(device):
+    """Refinement 1: every in-tile offset t in [-31, 31] crosses each face class (kept / NoC-zeroed /
+    RISC-masked) and each face-class boundary of the mask; a 64x64 plane puts d in both cut tiles."""
+    x = make_input((1, 1, 64, 64))
+    x_dev = to_device(x, device)
+    for d in range(-34, 35):
+        check_call(x, x_dev, d, f"d={d}")
+
+
 # --- Shape handling: rectangular plane, H and W kept apart ------------------
 
 
