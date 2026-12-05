@@ -391,6 +391,8 @@ served suffix most: the host plan is ~13% of a 2K suffix at 4K context), bound b
 | MoE fix 1b: moe_dev_plan (PfPlan kernel, host mock == host tables / items bitwise) | 4-5 | ~1.5 CPU so far (device gate pf_moeovl21 pending) |
 | MoE fix 1c (experts kernel efficiency): bounded on paper, not built (DRAM-bound: ~820 MB / chip / 8192-token call) | 0.3 | 0.3 |
 | warm bucket cap (test_generator_accuracy max_seq_len 4096) | 0.3 | 0.3 |
+| GR fix 2 step A: gr_inj (inject folded into the GR head, PFGH_INJ) | 2 | ~0.8 CPU so far (device gate pf_grinj22 pending) |
+| op-level profile marks (gr.* / gdn.*) + profile job | 0.3 | 0.2 (job pf_prof23 pending) |
 
 ## QSA prefill attention (owner: QSA prefill agent; tt/qsa_prefill.py, tt/qsa_prefill_weights.py, kernels/prefill/qsa_pf_*, tests/test_qsa_prefill.py)
 - Call: `QsaPrefill(mesh, state)(L, x, slot=, pos0=, S=)` (or `qsa_prefill(L, x, slot=, pos0=, S=, state=, weights=)`),
