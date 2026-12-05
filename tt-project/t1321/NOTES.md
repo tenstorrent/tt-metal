@@ -1,4 +1,4 @@
-# Task 1321 notes (state at 06:05 PST 12-05, run 4819)
+# Task 1321 notes (state at 06:50 PST 12-05, run 4838)
 
 ## Done
 - RULE-PIN.txt (sha256 87d39df8551d...), written before any clip. Never rewrite.
@@ -14,22 +14,37 @@
 - Run 4807's records: no path under /home/smarton/chat-run or /home/smarton/models was created or changed (read only).
 - For user order o497 (message id 3193): the v1.2 arm went ahead with no folder stop line and nothing freed first.
 
-## Running: adapter v1.2 arm (label lxh12)
-- Detached wrapper `v12arm` runs v12-1321.sh: log tt-project/state/runs/4819/v12arm.log, rc .../v12arm.rc.
-  1. chain v12c: blx04 job 739 (submitted 05:51 PST) converts the v1.2 weights and writes the leaf (about 63 G) to
-     /home/smarton/fasth3/data/t1321/dit_cache/minimax-h3/transformer_resident_adaln_minimax_h3_fl2v_turbo_4step_v1.2_768p_bf16_c3d4a2cf618e_x1.0/TP4_0_SP8_1_mesh4x8_bf16
-  2. chain v12: one or two render jobs (seeds 44, 42, 43) into /home/smarton/fasth3/data/t1321/out/lxh12/.
-  3. after1321.sh: v12 exports and rows, tables3.txt, decide3.txt, pages with a 'raw v1.2' column.
-- rc 0: all done. rc 21: no leaf after the convert job. rc 22: the renders did not finish.
+## Adapter v1.2 arm (label lxh12): what happened and what runs now
+- blx04 job 739 (chain v12c, 05:51 PST) ended exit 7, cut by the clock (pytest timeout 553 s of the 600 s job), not a
+  crash; no error or Traceback line in /home/smarton/fasth3/data/t1321/out/lxh12/run.log. Its split: 56 s from script
+  start to "Cache does not exist. Loading PyTorch state dict.", 201 s host read and adapter merge (312 targets),
+  153 s convert, then the leaf write reached 32 of about 63 G in about 140 s. Convert plus write needs about 730 s:
+  no v1.2 leaf can be made in one 600 s job. The 32 G `.staging-*` folder (ours) was removed at 06:27 PST.
+- Restructure (run 4838; "host work off the device", never a longer job):
+  1. premerge1321.sh / premerge1321.py: base H3 + adapter v1.2 merged on the CPU by the tree's own reader
+     (`MiniMaxH3TurboPipeline._read_transformer_state`, seeded rounding, so the same state the job would build), kept
+     as safetensors shards under /home/smarton/fasth3/data/t1321/merged-v12 (about 62 G, ledger entry 7382), each
+     shard read back and compared bit for bit. Detached job `premerge1321` of run 4838 (4 threads through fasth3-cpu).
+  2. drive_t1321.py (made by mkdrive1321.py, edit 4): with T1321_MERGED the transformer is converted from that state
+     with create_cache=False, so no leaf is written. run1321.sh sets it for lxh12 when no leaf exists; its
+     T1205_COLLECT=2 mode runs the driver's reader on the CPU.
+  3. v12m-1321.sh (detached job `v12m` of run 4838): waits for merged.json, host check (inputs, collect, reader),
+     chain v12 (at most 2 jobs of 600 s; seeds 44, 42, 43 into /home/smarton/fasth3/data/t1321/out/lxh12/), then
+     after1321.sh (v12 exports and rows, tables3.txt, decide3.txt, pages with a 'raw v1.2' column).
+     Exit 0: all done. 21: no merged state. 23: host check failed, no job submitted. 22: clips missing after the jobs.
+- Expected job time from script start: 56 s to the miss line, about 153 s convert, 41 s other loads, 156 s first clip,
+  12.4 s each for clips 2 and 3: about 435 s; a clip may start until 530 s. Job cap of the task: 4, used 2 (733, 739).
 
 ## Next step
-- rc 0: read the v12 rows in decide3.txt (decisions 2 and 3), look at page3/s*/ (the v1.2 column and crops), VBench
-  through fasth3-score only if v1.2 reads 'sharper'; write V12.md, remake ANSWER.md, remove the 63 G leaf (look
-  first), final result.json with `message` = ANSWER.md and all 13 cells.
-- rc 21: read /home/smarton/fasth3/data/t1321/out/lxh12/run.log and setup.jsonl, look for a
-  `.TP4_0_SP8_1_mesh4x8_bf16.staging-*` directory beside the leaf (ours; remove after looking). The convert job has
-  600 s; never a longer job. If the conversion with its write cannot fit, name the v12 cells unrunnable with the
-  log lines and answer decisions 2 and 3 for v1.3 only (the rule's last line).
-- rc 22: read tt-project/t1321/v12.log and the job's run.log; the render resumes from renders.jsonl.
+- v12m rc 0: read the v12 rows in decide3.txt (decisions 2 and 3), look at page3/s*/ (the v1.2 column and crops),
+  VBench through fasth3-score only if v1.2 reads 'sharper'; write V12.md (point 6, with the seconds per clip from
+  out/lxh12/renders.jsonl), remake ANSWER.md, remove /home/smarton/fasth3/data/t1321/merged-v12 (look first; close
+  ledger entry 7382), final result.json with `message` = ANSWER.md and all 13 cells.
+- rc 22: read tt-project/t1321/v12.log, v12.results and the job's run.log (last 20 lines, first error line). If the two
+  jobs could not keep three clips, name the missing v12 cells unrunnable with the log lines and answer decisions 2
+  and 3 from the seeds that exist, or for v1.3 only (the rule's last line). Never a longer job.
+- rc 21 or 23: read the detached logs (state/runs/4838/premerge1321.log, v12m.log); fix on the CPU, relaunch v12m.
 - Then remove own temp files (/home/smarton/fasth3/data/t1321/tmp/chk.jsonl, du-all*.txt, edit12.py, edit12b.py,
-  ANSWER.new) after looking, `tp-commit`, `ttp obligation receipt o496`.
+  edit_mk.py, ANSWER.new, premerge-home) after looking, `tp-commit`, `ttp obligation receipt o496`.
+- For the coordinator update of 06:30 PST (order o496, message id 3206): nothing in this task's plan conflicts with
+  it; the task keeps its Console benchmark part and the v1.2 arm was restructured rather than dropped.

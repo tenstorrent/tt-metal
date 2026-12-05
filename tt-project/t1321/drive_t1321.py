@@ -93,6 +93,28 @@ KEEP = ("packed sequence", "adaLN tables", "program cache misses", "denoise brea
         "turbo adapter", "step cache", "skipped")
 
 
+def _merged_state(folder):
+    """Task 1321: the transformer state premerge1321.py merged on the CPU (base H3 + adapter), in the reader's key order."""
+    from safetensors.torch import load_file
+
+    meta = json.loads((Path(folder) / "merged.json").read_text())
+    assert meta["adapter_sha256"].startswith(os.environ["T1205_DIGEST"]) and meta["strength"] == 1.0, meta["adapter_sha256"]
+    t1, read = time.time(), {}
+    for name in sorted(f["name"] for f in meta["files"]):
+        read.update(load_file(str(Path(folder) / name)))
+    assert len(read) == meta["keys"] == len(meta["order"]), (len(read), meta["keys"])
+    state = {key: read[key] for key in meta["order"]}
+    dtypes = {}
+    for tensor in state.values():
+        dtypes[str(tensor.dtype)] = dtypes.get(str(tensor.dtype), 0) + 1
+    assert dtypes == meta["dtypes"], (dtypes, meta["dtypes"])
+    logger.info(
+        f"T1321 merged state: {len(state)} tensors from {len(meta['files'])} files in {time.time() - t1:.1f} s, "
+        f"{meta['merged']} adapter targets, adapter {meta['adapter_sha256'][:12]}"
+    )
+    return state, meta
+
+
 def _term(signum, frame):
     raise KeyboardInterrupt("SIGTERM")
 
@@ -381,6 +403,23 @@ def test_t1205(mesh_device):
         if not sub.startswith("transformer") or get0 is None or tt_model.is_loaded():
             return load0(tt_model, **kw)
         entry = {"subfolder": sub, "cache": "read"}
+        merged = os.environ.get("T1321_MERGED")
+        if merged:  # task 1321: base + adapter merged on the CPU beforehand; converted from it, no leaf written
+            def get_merged():
+                state, meta = _merged_state(merged)
+                own = getattr(get0, "__self__", None)
+                if own is not None:
+                    own.merged_targets, own.merged_dense, own.merged_sets = meta["merged"], meta["dense"], meta["sets"]
+                return state
+
+            kw["get_torch_state_dict"], kw["create_cache"] = get_merged, False
+            t1 = time.time()
+            out = load0(tt_model, **kw)
+            entry.update(cache="converted from the CPU-merged state, no leaf written", load_s=round(time.time() - t1, 1))
+            cached.append(entry)
+            _append("setup.jsonl", {"kind": "transformer converted from merged state", **entry})
+            logger.info("T1205 transformer weights " + json.dumps(entry))
+            return out
         if os.environ.get("T1205_CONVERT") == "1":  # task 1321: our own leaf, converted and written when it is missing
             t1 = time.time()
             out = load0(tt_model, **kw)
