@@ -148,6 +148,9 @@ fixed 03:35Z so run_cost.py can attribute items).
 
 - 04:39Z serve_b16 died at startup: DRAM OOM in the 8K prefill warm-up (needed 68 MB/bank set, 8.9 MB free). gen_core.dram_plan underestimated GDN state (+0.9 GB) and prefill (+0.2 GB) per chip at B=16. Requeued with QWEN4_KV_POOL_TOKENS=655360 (10 full 64K requests); dram_plan to be recalibrated from measured peaks. While cancelling a duplicate, the generator agent killed a devjob wrapper just after it took the board, then stopped its own orphaned server by hand (no tt-smi reset; the next job ran normally). Rule added: check a job has not started before cancelling it.
 
+- tools/serve_run.sh reset PYTHONPATH to the live tree, so every served run before ce330c5b102 (gpqa10_b1 included) imported the live model code (HEAD plus any uncommitted edits at that moment) instead of devjob's frozen snapshot. Fixed in ce330c5b102 (snapshot first; serve_run logs the code path). gpqa10_b1 stands as a served-path check, with that caveat.
+- 05:22Z serve_b16 stopped at build by the new L1-overlap check (fb86d0a23f3): two L1 spans overlap on 32 cores in the B=16 GDN layer. Being diagnosed (real alias vs check error); B=16 serving waits, B=8 served meanwhile.
+
 ## Denied actions (recorded, not retried)
 - `git commit --no-verify` (to stop pre-commit stashes wiping other agents' edits): denied as undermining oversight.
   Hooks kept; agents commit only their own paths with explicit `git add <files>`.
