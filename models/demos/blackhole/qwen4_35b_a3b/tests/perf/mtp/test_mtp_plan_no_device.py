@@ -1,0 +1,39 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
+# SPDX-License-Identifier: Apache-2.0
+"""CPU checks for the b6 scripts: index alignment of the acceptance statistics and cost-model invariants.
+
+env -u TT_VISIBLE_DEVICES python -m pytest --noconftest -q test_mtp_plan_no_device.py
+"""
+
+import sys
+from pathlib import Path
+
+import torch
+
+sys.path.insert(0, str(Path(__file__).parent))
+import mtp_cost_model as cm  # noqa: E402
+import mtp_acc_stats as st  # noqa: E402
+
+
+def test_hit_and_fed_alignment():
+    U, S = 2, 20
+    tok = torch.randint(0, 50, (U, S))
+    main = torch.randint(0, 50, (U, S, 5))
+    mtp = torch.randint(0, 50, (U, S - 1, 5))
+    i = 10  # slot i drafts for x[i+2]; the verifier is the main top-1 at position i+1; the fed token is x[i+1]
+    mtp[:, i, 0] = main[:, i + 1, 0]
+    main[:, i, 0] = tok[:, i + 1]
+    u = st.per_user(dict(tokens=tok, main_ids=main, mtp_ids_stream=mtp))
+    col = i - st.FIRST
+    assert u["hit"][:, col].all() and u["fed"][:, col].all()
+    mtp[:, i, 0] = (main[:, i + 1, 0] + 1) % 50
+    assert not st.per_user(dict(tokens=tok, main_ids=main, mtp_ids_stream=mtp))["hit"][:, col].any()
+
+
+def test_cost_model_orders_and_anchor():
+    plain = cm.ANCHOR + cm.N_AR * cm.AR + cm.HOST
+    assert abs(1e6 / plain - 57.0) < 0.2  # the brief's ~57 tok/s/u
+    s = {o: cm.step(16, 2, o) for o in ("naive", "serial", "wy")}
+    assert s["naive"] > s["serial"] > s["wy"]
+    assert cm.step(32, 2, "serial") > cm.step(16, 2, "serial")  # 64 rows cost more than 32
+    assert abs(cm.gdn_delta(16, 1, None) + cm.GDN_ITEM) < 1e-6  # fewer lanes -> one item less on the critical core
