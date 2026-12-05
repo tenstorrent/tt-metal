@@ -128,7 +128,7 @@ const std::map<Core, std::map<noc::Link, double>>& out_l1_links(
     }
     const auto& og = *pl.out_geo;
     const bool pair = hw::is_pair(epi.act);
-    const double out_tb = double(pl.th * 64) * hw::out_scale(epi.act, epi.fp32_out);
+    const double out_tb = double(pl.th * 64) * hw::out_scale(epi.act, epi.odt);
     const uint32_t perm = w.out_perm;
     std::map<Core, std::map<noc::Link, double>> ol;
     for (const auto& [m, gb] : pl.member_of) {

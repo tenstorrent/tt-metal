@@ -327,30 +327,37 @@ struct In1Shape {
     double tot, occ;
 };
 
+// NAT-11 (il / trb): a weight read tile by tile, one request per tile; each bank's occupancy from the page map over
+// one K block (all column senders read the same block at once): row-major [K, N] page k Nt + n, [N, K] page n Kt + k
+// (a block of ibw < 8 rows sits in ibw banks when Kt % 8 == 0). Its own function: the 2D cycle model's strip shape
+// (in1_shape) calls it for il weights only.
+In1Shape in1_shape_il(int64_t pcn, int64_t nbx, int64_t nt0, int64_t Nt, int64_t Nt_full, int64_t ibw, int64_t w_tb,
+                      bool trb, int64_t Kt) {
+    std::array<double, 8> occ{};
+    int64_t nreq_max = 0, tot = 0, link = 0;
+    for (int64_t x = 0; x < nbx; ++x) {
+        const int64_t n0 = nt0 + x * pcn, n1 = nt0 + std::min(Nt, (x + 1) * pcn);
+        int64_t nreq = 0, b = 0;
+        for (int64_t n = n0; n < n1; ++n) {
+            for (int64_t k = 0; k < ibw; ++k) {
+                occ[(trb ? n * Kt + k : k * Nt_full + n) % 8] += (C::REQ_A_NS + double(w_tb) / C::CH0_GBPS) * 1e-3;
+                nreq += 1;
+                b += w_tb;
+            }
+        }
+        nreq_max = std::max(nreq_max, nreq);
+        tot += b;
+        link = std::max(link, b);
+    }
+    return {double(link), nreq_max, double(tot), *std::max_element(occ.begin(), occ.end())};
+}
+
 In1Shape in1_shape(int64_t pcn, int64_t nbx, int64_t nt0, int64_t Nt, int64_t Nt_full, int64_t ibw, int64_t w_tb,
                    bool il = false, bool trb = false, int64_t Kt = 0) {
-    std::array<double, 8> occ{};
     if (il) {
-        // NAT: one request per tile; each bank's occupancy from the page map over one K block (all column senders read
-        // the same block at once): row-major [K, N] page k Nt + n, [N, K] page n Kt + k (a block of ibw < 8 rows sits in
-        // ibw banks when Kt % 8 == 0)
-        int64_t nreq_max = 0, tot = 0, link = 0;
-        for (int64_t x = 0; x < nbx; ++x) {
-            const int64_t n0 = nt0 + x * pcn, n1 = nt0 + std::min(Nt, (x + 1) * pcn);
-            int64_t nreq = 0, b = 0;
-            for (int64_t n = n0; n < n1; ++n) {
-                for (int64_t k = 0; k < ibw; ++k) {
-                    occ[(trb ? n * Kt + k : k * Nt_full + n) % 8] += (C::REQ_A_NS + double(w_tb) / C::CH0_GBPS) * 1e-3;
-                    nreq += 1;
-                    b += w_tb;
-                }
-            }
-            nreq_max = std::max(nreq_max, nreq);
-            tot += b;
-            link = std::max(link, b);
-        }
-        return {double(link), nreq_max, double(tot), *std::max_element(occ.begin(), occ.end())};
+        return in1_shape_il(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, trb, Kt);
     }
+    std::array<double, 8> occ{};
     const auto segs = strip_segments(Nt_full);
     int64_t nreq_max = 0, tot = 0, link = 0;
     for (int64_t x = 0; x < nbx; ++x) {
