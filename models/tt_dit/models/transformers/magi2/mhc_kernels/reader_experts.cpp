@@ -347,7 +347,64 @@ void kernel_main() {
         {
             const uint32_t me_ws = get_absolute_logical_x() * EX_GRID_Y + get_absolute_logical_y();
             if (me_ws < EX_NCORES) {
-                naff = experts_plan::make_plan(cnts, EX_G, EX_N, EX_WS_MT, 0, EX_NCORES, me_ws, aff);
+                // largest-first deal of whole experts: an expert above the per-core share T (row tiles) is cut into
+                // ceil(tiles / T) equal row ranges; parts go, largest first, to the least loaded core (lowest
+                // index on ties). Every core computes the same deal and keeps its own parts.
+                uint32_t total = 0;
+                for (uint32_t g = 0; g < EX_G; ++g) {
+                    const uint32_t c = cnts[g] < EX_N ? cnts[g] : EX_N;
+                    total += (c + 31) / 32;
+                }
+                const uint32_t T = (total + EX_NCORES - 1) / EX_NCORES;
+                // (L1 scratch after the pieces: per-core loads, parts per expert, parts dealt)
+                volatile tt_l1_ptr uint32_t* load = aff + EX_WS_CAP * 4;
+                volatile tt_l1_ptr uint32_t* nparts = load + EX_NCORES;
+                volatile tt_l1_ptr uint32_t* done_parts = nparts + EX_G;
+                for (uint32_t i = 0; i < EX_NCORES; ++i) {
+                    load[i] = 0;
+                }
+                for (uint32_t g = 0; g < EX_G; ++g) {
+                    const uint32_t c = cnts[g] < EX_N ? cnts[g] : EX_N;
+                    const uint32_t t = (c + 31) / 32;
+                    nparts[g] = t == 0 ? 0 : (t + T - 1) / T;
+                    done_parts[g] = 0;
+                }
+                while (true) {
+                    // the largest remaining part (rows; ties: lowest g)
+                    uint32_t best = 0xFFFFFFFFu, best_rows = 0;
+                    for (uint32_t g = 0; g < EX_G; ++g) {
+                        if (done_parts[g] >= nparts[g]) {
+                            continue;
+                        }
+                        const uint32_t c = cnts[g] < EX_N ? cnts[g] : EX_N;
+                        const uint32_t i = done_parts[g], p = nparts[g];
+                        const uint32_t rows = (i + 1) * c / p - i * c / p;
+                        if (best == 0xFFFFFFFFu || rows > best_rows) {
+                            best = g;
+                            best_rows = rows;
+                        }
+                    }
+                    if (best == 0xFFFFFFFFu) {
+                        break;
+                    }
+                    uint32_t core = 0;
+                    for (uint32_t i = 1; i < EX_NCORES; ++i) {
+                        if (load[i] < load[core]) {
+                            core = i;
+                        }
+                    }
+                    load[core] += (best_rows + 31) / 32;
+                    const uint32_t c = cnts[best] < EX_N ? cnts[best] : EX_N;
+                    const uint32_t i = done_parts[best], p = nparts[best];
+                    if (core == me_ws && naff < EX_WS_CAP) {
+                        aff[naff * 4] = best;
+                        aff[naff * 4 + 1] = i * c / p;
+                        aff[naff * 4 + 2] = 0;
+                        aff[naff * 4 + 3] = (i + 1) * c / p - i * c / p;
+                        ++naff;
+                    }
+                    done_parts[best] = i + 1;
+                }
             }
             ASSERT(naff <= EX_WS_CAP);
             uint32_t left = EX_WS_RB;

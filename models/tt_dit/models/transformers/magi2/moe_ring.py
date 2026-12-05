@@ -98,7 +98,7 @@ MR = {"on": os.environ.get("MAGI2_R2_MRING", "0") == "1", "calls": 0,
       # core runs fixed pieces of experts every hop) and the first "ws" blocks of its pieces resident in L1 (read
       # from DRAM once per call); -1 off. Expert row tiles per unit "emt" (default 6 in this mode: L1)
       "ws": int(os.environ.get("MAGI2_MRING_WS", "-1"))}  # fmt: skip
-WS_CAP = 32  # whole-call pieces per core at most (reader scratch)
+WS_CAP = 16  # whole-call pieces per core at most (reader scratch)
 # ringx bench: per moe_ring call, host-synchronized time of the program, then of each MR["diag"] variant in BENCH["diags"]
 # on the same inputs (outputs discarded) -> BENCH["log"] [(variant, us)]
 BENCH = {"on": 0, "diags": [], "log": []}
@@ -385,7 +385,7 @@ def _build(layout, io, hl, n, d, r_rows, rf, pr, p_chunks, top_k, pack1, c, cst=
     # ---- expert cores (ring_x.py's program with EX_MRING)
     hopg = MR["hopg"] & ((1 << s_ring) - 1) & ~1
     nplan = 1 + bin(hopg).count("1")
-    plan_cap = groups + 64
+    plan_cap = 32 if MR["ws"] >= 0 else groups + 64  # (ringx ws: a few units per hop)
     plan_bytes = (4 * (1 + 4 * plan_cap + 2) + 63) // 64 * 64
     info_bytes = info.shape[-1] * 4
     ex_defines = [
@@ -417,7 +417,7 @@ def _build(layout, io, hl, n, d, r_rows, rf, pr, p_chunks, top_k, pack1, c, cst=
 
     gu_tiles, dn_tiles = dt * 2 * nb, nb * dt
     cnt_w = (groups + 15) // 16 * 16
-    scr_words = cnt_w + groups * 32 + groups + (4 * WS_CAP if MR["ws"] >= 0 else 0)
+    scr_words = cnt_w + groups * 32 + groups + (4 * WS_CAP + n_plan + 2 * groups if MR["ws"] >= 0 else 0)
     ec = expert_cores
     cbs = [
         cb(CB_XRM, xrows * dt, ttnn.bfloat16, BF16_TILE, ec),
