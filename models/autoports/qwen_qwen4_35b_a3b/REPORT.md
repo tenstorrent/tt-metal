@@ -35,10 +35,15 @@ STATUS: item=served B1 smoke PASS on the real backend (152 tok/s/user, TTFT 1.70
   (2) that 1/rms must be within 8x2^-23 of float64 (the fp32 reduction error bound for the row). The old end-to-end
   max ulp is still printed.
 - INTERIM: prefill keeps its own GDN in_proj copy (QWEN4_PREFILL_DENSE_SKIP=mv_in, the generator's default) instead of
-  gathering it from the decode stack's copy. On the served stack the gathered in_proj is wrong: P3000 last-token
-  top-1 283 vs golden 248044, KL 0.93. With the own copy, top-1 is correct (KL 0.35); p3k_dense dropped one part at
-  a time, and only in_proj changes the result. Cost: the in_proj prefill copy in DRAM. The gather's tile_src /
-  weight-blob mismatch is being root-caused with the prefill agent; drop this when it is fixed.
+  gathering it from the decode stack's copy.
+  - The gather itself is correct (dump_mv / dump_fill). The weights prefill receives are within bf8 rounding of fp32
+    (0.7-1.0% per segment), the same as its own copy, but they carry a different bf8 rounding: the decode copy is
+    quantized column-permuted.
+  - At P3000 the last-token logits are this sensitive to that rounding (golden p(top-1) 0.77 vs 0.05 for the
+    runner-up): decode-copy rounding gives KL 0.93 and a flipped top-1; the own copy gives KL 0.35 and a correct
+    top-1. The v1 CPU emulation also gives KL 0.93.
+  - The multi-position accuracy run (a1) decides between the two. If they are statistically equal, revert to the
+    decode copy, which saves the prefill in_proj copy's DRAM.
 
 ## Incidents
 - ~17:30Z the builder subagent ran `pkill -f "until ! pgrep -f"`, which may have killed other agents' idle shell wait
