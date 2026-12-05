@@ -32,11 +32,12 @@ def main():
     ap.add_argument("--chunk", type=int, default=8192)
     ap.add_argument("--layers", type=int, default=3)
     ap.add_argument("--out", default="")
+    ap.add_argument("--ref", default=REF, help="fp32 reference states for this --len (ref_gdn_long.py output)")
     ap.add_argument("--qsa", default="device", choices=["torch", "device"])
     ap.add_argument("--dump", default="", help="save chip-0 states per layer (GDN S, conv hist) + last logits")
     a = ap.parse_args()
     ids = torch.tensor(torch.load(PROMPT, map_location="cpu", weights_only=False)["token_ids"][: a.len])
-    ref = torch.load(REF, map_location="cpu")
+    ref = torch.load(a.ref, map_location="cpu")
     mesh = open_mesh()
     res = dict(len=a.len, chunk=a.chunk, opts=__import__("os").environ.get("QWEN4_PF_OPTS", ""))
     try:
@@ -60,7 +61,7 @@ def main():
         ok = True
         for L in sorted(carry.gdn):
             S = ttnn.to_torch(ttnn.get_device_tensors(carry.gdn[L]["S"])[0]).float().reshape(8, 128, 128)
-            if L not in ref or a.len != 32768:
+            if L not in ref or (a.ref == REF and a.len != 32768):
                 continue
             r = ref[L]["S"][:8].float()
             e, eT = rel(S, r), rel(S, r.transpose(-1, -2))
