@@ -25,7 +25,7 @@
 - **Golden baseline**: 14 / 20 cells passing. The remaining 6 are `xfail_expected`: c3 fp32 TILE ×3, c4 uint32 RM ×3.
 - **Perf baseline (device kernel ns)**: c2 12 073 ns; c3 5 059 ns, measured with `validate()` bypassed (`tests/ttnn/unit_tests/operations/g6_ones/_op_bench.py`).
 
-### [ ] Refinement 1 — Numerical formats: float32 + uint32
+### [x] Refinement 1 — Numerical formats: float32 + uint32
 
 **Goal**:
 - Add `ttnn.float32` and `ttnn.uint32` to `SUPPORTED["dtype"]`.
