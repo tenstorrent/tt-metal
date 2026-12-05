@@ -1,5 +1,7 @@
 # L1 Ledger: g6_squeeze
 
+> **Perf 1:** plan "view" launches no program, so the op uses **0 B of L1** on every core. The ledger below describes the retired copy program.
+
 Regime: R-copy-bank (the only built regime; `op_design.md` → Regimes). One CB per core.
 
 | CB | Capacity (pages) | Live set | Axis accounting | Page format | Producer | Consumer | Lifetime | Shares with / why not |

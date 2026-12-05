@@ -3,10 +3,12 @@
 
 """g6_squeeze(input_tensor, dim) — torch.squeeze(x, dim) for one size-1 dim, bit-exact.
 
-Regime R-copy-bank (op_design.md → Regimes): one device program, a reader and a
-writer per core, no compute kernel. Under the storage condition the output's pages
-are the input's pages in the same order, so the program is a page-for-page DRAM copy
-walked in bank-major order and coalesced into bank-local contiguous blocks.
+Plan "view" (Perf 1): under the storage condition (the output's pages are the input's pages in
+the same order, eval/prompts/g6_squeeze.txt "## Programs and storage") the call launches NO
+device program. validate() gates the call, then the output is the input's own device buffer under
+the squeezed shape (tt::tt_metal::view via ttnn._ttnn.tensor.experimental_tensor_view): metadata
+only, no allocation, no value moved or read, the input stays valid and unchanged. validate()
+refuses every call outside the storage condition, so this is the op's one path.
 """
 
 from __future__ import annotations
@@ -15,10 +17,21 @@ import ttnn
 
 from ttnn.operations._op_contract import ExcludedCell, UnsupportedAxisValue
 
-from .g6_squeeze_program_descriptor import STAGE_BUDGET_BYTES, STAGE_DEPTH, create_program_descriptor
-
 # BB-08: the plan is constant (one built regime).
-PLAN = "copy_bank"
+PLAN = "view"
+
+# Kept refusal (from the retired copy program, BB-05): a page must fit STAGE_DEPTH-deep in
+# STAGE_BUDGET_BYTES of L1. The view path stages nothing; the refusal is kept so the op refuses
+# exactly what it refused before.
+STAGE_BUDGET_BYTES = 1 << 20
+STAGE_DEPTH = 2
+_MAX_ALIGNED_PAGE = STAGE_BUDGET_BYTES // STAGE_DEPTH
+
+_DEVICE = ttnn.StorageType.DEVICE
+_DRAM = ttnn.BufferType.DRAM
+_INTERLEAVED = ttnn.TensorMemoryLayout.INTERLEAVED
+_TILE = ttnn.TILE_LAYOUT
+_view = ttnn._ttnn.tensor.experimental_tensor_view
 
 
 # ---------------------------------------------------------------------------
@@ -121,19 +134,11 @@ def validate(input_tensor, dim) -> int:
 
 def g6_squeeze(input_tensor: ttnn.Tensor, dim: int) -> ttnn.Tensor:
     d = validate(input_tensor, dim)
-
     shape = list(input_tensor.shape)
-    out_shape = shape[:d] + shape[d + 1 :]
-
-    # CRITICAL: allocate_tensor_on_device takes positional args.
-    output_tensor = ttnn.allocate_tensor_on_device(
-        ttnn.Shape(out_shape),
-        input_tensor.dtype,
-        input_tensor.layout,
-        input_tensor.device(),
-        input_tensor.memory_config(),
-    )
-
-    program_descriptor = create_program_descriptor(input_tensor, output_tensor)
-    # Output tensor last.
-    return ttnn.generic_op([input_tensor, output_tensor], program_descriptor)
+    out = shape[:d] + shape[d + 1 :]
+    # Padded shape: TILE = last two dims rounded up to whole tiles; ROW_MAJOR = logical.
+    if input_tensor.layout == ttnn.TILE_LAYOUT:
+        padded = out[:-2] + [-(-out[-2] // 32) * 32, -(-out[-1] // 32) * 32]
+    else:
+        padded = out
+    return _view(input_tensor, ttnn.Shape(out), ttnn.Shape(padded))

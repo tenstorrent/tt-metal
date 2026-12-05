@@ -1,5 +1,12 @@
 # Operation Design: g6_squeeze
 
+> **Perf 1 (2026-12-05): the copy program below is RETIRED.** The op now takes the spec's
+> no-program outcome ("## Programs and storage"): validate(), then the output is the input's own
+> device buffer under shape e (`ttnn._ttnn.tensor.experimental_tensor_view`, plan `"view"`): no
+> program, no allocation, no value moved. The Blocking Model, kernels, CB and work split described
+> below are kept as the history of Phase 0 through Refinement 3; the code was deleted (see changelog.md "## Perf 1").
+
+
 ## Overview
 
 | Field | Value |
