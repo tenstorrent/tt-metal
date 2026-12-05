@@ -1372,7 +1372,7 @@ def test_tilize_empty_keeps_logical_shape(device, shape, requested, pad_shape_ty
     assert tuple(zero_padded.shape) == shape
     assert list(zero_padded.padded_shape) == expected_padded
 
-    val_padded = ttnn.tilize_with_val_padding(tensor, pad_shape_type(requested), 0.0)
+    val_padded = ttnn.tilize_with_val_padding(tensor, pad_shape_type(list(requested)), 0.0)
     assert tuple(val_padded.shape) == shape
     assert list(val_padded.padded_shape) == _empty_tilize_padded(shape, requested)
 
@@ -1394,3 +1394,11 @@ def test_tilize_empty_fp8_defaults_to_float32(device):
     ):
         assert tiled.dtype == ttnn.float32
         assert tuple(tiled.shape) == shape
+
+
+@pytest.mark.parametrize("pad_shape_type", [list, ttnn.Shape], ids=["list", "ttnn_shape"])
+def test_tilize_empty_rejects_padded_shape_smaller_than_logical(device, pad_shape_type, expect_error):
+    """An empty tensor's requested padded shape must cover its logical shape, as for non-empty inputs."""
+    tensor = ttnn.from_torch(torch.zeros((2, 0, 3)), dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+    with expect_error(RuntimeError, "must be greater than or equal to input shape"):
+        ttnn.tilize_with_val_padding(tensor, pad_shape_type([2, 32, 2]), 0.0)
