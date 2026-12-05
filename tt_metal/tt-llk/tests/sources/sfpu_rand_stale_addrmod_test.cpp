@@ -70,8 +70,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
     _llk_math_eltwise_unary_datacopy_init_wrapper_<DataCopyType::A2D, is_fp32_dest_acc_en, BroadcastType::NONE, false /*is_int_fpu_en*/, PackMode::Default>(
         ckernel::DEFAULT_TENSOR_SHAPE, formats.math);
-    // The row mapping the test checks holds only with Dest address remapping off; an earlier pack_untilize
-    // test on the same core leaves it on (Blackhole; a no-op on Wormhole).
+    // Clears the Dest address remap and swizzle_32b that an earlier pack_untilize test on the same core
+    // leaves on (Blackhole; a no-op on Wormhole).
     _llk_math_reconfig_remap_wrapper_(false /*remap_enable*/);
 
     // Seed once, as a host-set seed's kernel does; no rand init follows after this point.
@@ -87,8 +87,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     // row only if it did. square_init loads the constants square's bf16 rounding reads.
     _llk_math_eltwise_unary_sfpu_init_<SfpuType::square>();
     ckernel::sfpu::square_init();
-    _llk_math_eltwise_unary_sfpu_params_(
-        ckernel::sfpu::calculate_square<APPROX_MODE, is_fp32_dest_acc_en, 32 /* ITERATIONS */>, dst_index, VECTOR_MODE);
+    _llk_math_eltwise_unary_sfpu_params_(ckernel::sfpu::calculate_square<APPROX_MODE, is_fp32_dest_acc_en, 32 /* ITERATIONS */>, dst_index, VECTOR_MODE);
 
     // The draw. rand must overwrite the whole tile regardless of what slot 6 held.
     _llk_math_eltwise_unary_sfpu_params_(ckernel::sfpu::rand<APPROX_MODE>, dst_index, VECTOR_MODE, RAND_FROM_BITS, RAND_SCALE_BITS);
