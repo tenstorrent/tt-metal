@@ -71,3 +71,18 @@ All CPU steps go through fasth3-cpu, so the three post jobs take turns step by s
   (MINIMAX_H3_VIDEO_SHIFT / MINIMAX_H3_AUDIO_SHIFT, read at pipeline build), not request keys: a per-request grid
   needs a tree change. Rule: line D6 of RULE-SHARP2P.txt (hash RULE-SHARP2P.sha256.d6). Sound not judged.
 - Plan: one job, label srv, untimed clip per arm then eu/ga/gb interleaved for seeds 44, 42, 43 (108 AdaLN rows).
+
+## State at the hand-off of run 4826 (07:33 PST 12-05)
+- 07:05 decision: the gate is rule line D7 (five rows) on task 1324's 10 seeds. The fur-window flicker row FAILS (+11%), so no
+  hand-over: the proposal is /home/smarton/fasth3/private/stream-2pass/PROPOSAL.txt (= the message of runs/4826/result.json). Sharpen rows sent to sulphur
+  (/home/smarton/fasth3/private/stream-2pass/NOTE-SULPHUR.txt; receipt in /home/smarton/fasth3/private/stream-2pass/log/sent.sulphur-sharp). Do not send it again.
+- Detached, both from run 4826: h10_1328 (the rest of the gate: h10_1328.sh, then h10table1328.py writes /home/smarton/fasth3/private/stream-2pass/TABLE-H10.txt and
+  h10.json; markers /home/smarton/fasth3/private/stream-2pass/log/done.h10 / failed.h10) and regrid1328 (chain g, blx04 job 761; postg1328.sh writes
+  /home/smarton/fasth3/private/stream-2pass/TABLE-REGRID.txt; markers /home/smarton/fasth3/private/stream-2pass/log/done.regrid / failed.regrid; its log tt-project/t1328/g.post.log).
+- The wake has about 4 dollars: at most 3 calls, every output capped. (1) grep -E "^\(|^GATE|^failed|^pending" /home/smarton/fasth3/private/stream-2pass/TABLE-H10.txt;
+  head -c 4500 /home/smarton/fasth3/private/stream-2pass/TABLE-REGRID.txt; tail -3 tt-project/t1328/g.log. No TABLE-H10 rows: python_env/bin/python -I
+  tt-project/t1328/h10table1328.py /home/smarton/fasth3/private/stream-2pass. Chain ended without done.regrid or failed.regrid: run
+  harness/bin/fasth3-cpu bash tt-project/t1328/postg1328.sh srv (detached). (2) Write the new result.json from
+  runs/4826/result.json: status done, parts 1 and 6 of the message filled from the two tables (a regrid arm that passes D6: its
+  keys are load keys MINIMAX_H3_VIDEO_SHIFT / MINIMAX_H3_AUDIO_SHIFT, a per-request grid needs a tree change; nothing to sulphur),
+  ttp obligation receipt o497, tp-commit the g.* files, tp-commit --check.
