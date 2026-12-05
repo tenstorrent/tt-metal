@@ -113,6 +113,7 @@ __all__ = ["Ideogram4DecodeStage", "Ideogram4Sampler", "cfg_blend", "interleave_
 import gc as _gc
 import hashlib
 from collections.abc import Sequence
+from contextlib import ExitStack
 from dataclasses import dataclass
 
 import transformers as _tf
@@ -960,76 +961,83 @@ class Ideogram4Pipeline(PipelineAPIMixin):
                 f"Call warmup(sizes=[...]) with every size to serve before the first request."
             )
         temporary = st is None
+        # An eager request at an unwarmed size caches CCL buffer pairs keyed on its sequence length;
+        # free the ones it adds. Warmed sizes keep theirs, which their traces replay.
+        ccl_scope = ExitStack()
         if temporary:
-            st = self._build_size_state(width, height)
-            sb = self._build_seq_buffers(st.padded_len)
-        else:
-            sb = self._seq_buffers[st.padded_len]
-
-        sampler = self._make_sampler(preset, height=height, width=width)
-        if num_inference_steps is not None and num_inference_steps != sampler.num_steps:
-            _dq_log.warning(
-                f"num_inference_steps={num_inference_steps} ignored; preset {preset} fixes "
-                f"{sampler.num_steps} steps (distilled guidance schedule)"
-            )
-        if guidance_scale is not None:
-            _dq_log.warning(
-                f"guidance_scale={guidance_scale} OVERRIDES preset {preset}'s distilled per-step "
-                f"guidance schedule at every step (the model was distilled for that schedule; a "
-                f"constant override may degrade quality)"
-            )
-        # Initial noise: caller-supplied latents (e.g. one CPU-drawn tensor shared across runs, so
-        # only the prompt varies), else drawn from the per-call seed via an explicit generator so z
-        # is reproducible regardless of any other RNG use between here and now.
-        if latents is not None:
-            expected = (1, st.num_img, cfg.in_channels)
-            if tuple(latents.shape) != expected:
-                raise ValueError(f"latents shape {tuple(latents.shape)} != {expected} for {height}x{width}")
-            z = latents.detach().to(device="cpu", dtype=torch.float32).clone()
-        else:
-            z = torch.randn(
-                1, st.num_img, cfg.in_channels, dtype=torch.float32, generator=torch.Generator().manual_seed(seed)
-            )
-
-        on_event(SectionStart("total"))
-        on_event(SectionStart("encoder"))
-        llm_real, n_text = self._encode(prompt)
-        self._write_prompt(st, sb, llm_real, n_text)
-        ttnn.synchronize_device(dev)
-        on_event(SectionEnd("encoder"))
-
-        # The latent stays resident in st.z for the whole loop: written once here, then updated in
-        # place by every step (step_fn ends with copy(z_next -> z)), and read once for decode.
-        ttnn.copy_host_to_device_tensor(self._host_repl(z), st.z)
-        step_fn = None if traced else self._step_fn(st, sb)
-        self.step_trace = []
-        _verbose = getattr(self, "_verbose_steps", False)
-        on_event(SectionStart("denoising"))
-        for n, i in enumerate(reversed(range(sampler.num_steps))):
-            on_event(SectionStart(f"denoising_step_{n}"))
-            t_val, s_val = sampler.times_for_step(i)
-            gw = sampler.guidance_weight(i) if guidance_scale is None else guidance_scale
-            args = self._step_inputs(st.z, t_val, gw, s_val - t_val)
-            if traced:
-                st.tracer(*args)
+            ccl_scope.enter_context(self.dit_ccl.transient_ping_pong_buffers())
+            ccl_scope.enter_context(self.ccl.transient_ping_pong_buffers())
+        with ccl_scope:
+            if temporary:
+                st = self._build_size_state(width, height)
+                sb = self._build_seq_buffers(st.padded_len)
             else:
-                step_fn(*(a if a is st.z else a.to(dev) for a in args))
+                sb = self._seq_buffers[st.padded_len]
 
-            z_std = float(tensor.to_torch(st.z, mesh_axes=[None, None, None]).float().std()) if _verbose else 0.0
-            self.step_trace.append((t_val, s_val, gw, 0.0, z_std, 0.0))
-            if _verbose:
-                _dq_log.info(
-                    f"  step {n + 1}/{sampler.num_steps}: t={t_val:.4f} s={s_val:.4f} gw={gw:.0f} z_std={z_std:.4f}"
+            sampler = self._make_sampler(preset, height=height, width=width)
+            if num_inference_steps is not None and num_inference_steps != sampler.num_steps:
+                _dq_log.warning(
+                    f"num_inference_steps={num_inference_steps} ignored; preset {preset} fixes "
+                    f"{sampler.num_steps} steps (distilled guidance schedule)"
                 )
-            on_event(DenoiseStep(step=n, total=sampler.num_steps, sigma=t_val))
-            on_event(SectionEnd(f"denoising_step_{n}"))
-        ttnn.synchronize_device(dev)
-        on_event(SectionEnd("denoising"))
+            if guidance_scale is not None:
+                _dq_log.warning(
+                    f"guidance_scale={guidance_scale} OVERRIDES preset {preset}'s distilled per-step "
+                    f"guidance schedule at every step (the model was distilled for that schedule; a "
+                    f"constant override may degrade quality)"
+                )
+            # Initial noise: caller-supplied latents (e.g. one CPU-drawn tensor shared across runs, so
+            # only the prompt varies), else drawn from the per-call seed via an explicit generator so z
+            # is reproducible regardless of any other RNG use between here and now.
+            if latents is not None:
+                expected = (1, st.num_img, cfg.in_channels)
+                if tuple(latents.shape) != expected:
+                    raise ValueError(f"latents shape {tuple(latents.shape)} != {expected} for {height}x{width}")
+                z = latents.detach().to(device="cpu", dtype=torch.float32).clone()
+            else:
+                z = torch.randn(
+                    1, st.num_img, cfg.in_channels, dtype=torch.float32, generator=torch.Generator().manual_seed(seed)
+                )
 
-        on_event(SectionStart("vae"))
-        decoded = self.decode_stage.decode(st.z, grid_h=st.grid_h, grid_w=st.grid_w)
-        if temporary:
-            self._free_size_state(st, sb)
+            on_event(SectionStart("total"))
+            on_event(SectionStart("encoder"))
+            llm_real, n_text = self._encode(prompt)
+            self._write_prompt(st, sb, llm_real, n_text)
+            ttnn.synchronize_device(dev)
+            on_event(SectionEnd("encoder"))
+
+            # The latent stays resident in st.z for the whole loop: written once here, then updated in
+            # place by every step (step_fn ends with copy(z_next -> z)), and read once for decode.
+            ttnn.copy_host_to_device_tensor(self._host_repl(z), st.z)
+            step_fn = None if traced else self._step_fn(st, sb)
+            self.step_trace = []
+            _verbose = getattr(self, "_verbose_steps", False)
+            on_event(SectionStart("denoising"))
+            for n, i in enumerate(reversed(range(sampler.num_steps))):
+                on_event(SectionStart(f"denoising_step_{n}"))
+                t_val, s_val = sampler.times_for_step(i)
+                gw = sampler.guidance_weight(i) if guidance_scale is None else guidance_scale
+                args = self._step_inputs(st.z, t_val, gw, s_val - t_val)
+                if traced:
+                    st.tracer(*args)
+                else:
+                    step_fn(*(a if a is st.z else a.to(dev) for a in args))
+
+                z_std = float(tensor.to_torch(st.z, mesh_axes=[None, None, None]).float().std()) if _verbose else 0.0
+                self.step_trace.append((t_val, s_val, gw, 0.0, z_std, 0.0))
+                if _verbose:
+                    _dq_log.info(
+                        f"  step {n + 1}/{sampler.num_steps}: t={t_val:.4f} s={s_val:.4f} gw={gw:.0f} z_std={z_std:.4f}"
+                    )
+                on_event(DenoiseStep(step=n, total=sampler.num_steps, sigma=t_val))
+                on_event(SectionEnd(f"denoising_step_{n}"))
+            ttnn.synchronize_device(dev)
+            on_event(SectionEnd("denoising"))
+
+            on_event(SectionStart("vae"))
+            decoded = self.decode_stage.decode(st.z, grid_h=st.grid_h, grid_w=st.grid_w)
+            if temporary:
+                self._free_size_state(st, sb)
         # [-1,1] float [B,3,H,W] -> list[PIL.Image] (VaeImageProcessor denorm+clamp), matching
         # the Flux1/QwenImage pipelines' return contract.
         images = self._image_processor.postprocess(decoded.float(), output_type="pil")

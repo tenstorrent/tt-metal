@@ -440,7 +440,7 @@ class Conv2d(Module):
         self.ccl_manager = ccl_manager
         self.use_barrier = use_barrier
 
-        # (batch, height, width, num_slices) -> device (weight, bias) prepared for that input.
+        # (batch, height, width, num_slices, padding) -> device (weight, bias) prepared for that input.
         self._prepared: dict[tuple, tuple[ttnn.Tensor, ttnn.Tensor | None]] = {}
 
     @classmethod
@@ -549,10 +549,11 @@ class Conv2d(Module):
             config_tensors_in_dram=self.config_tensors_in_dram,
         )
 
-        # The prepared layout depends on the input size and the slice config. The input memory config,
-        # layout and dtype also reach prepare_conv_weights but are not in the key: this assumes each
-        # Conv2d instance always gets inputs with the same memory config, layout and dtype.
-        prepared_key = (b, h, w, num_slices)
+        # The prepared layout depends on the input size, the slice config and the padding, which a caller
+        # may change between calls. The input memory config, layout and dtype also reach
+        # prepare_conv_weights but are not in the key: this assumes each Conv2d instance always gets
+        # inputs with the same memory config, layout and dtype.
+        prepared_key = (b, h, w, num_slices, self.padding)
         prepared_weight, prepared_bias = self._prepared.get(prepared_key, (None, None))
         if prepared_weight is None:
             base_kwargs = {

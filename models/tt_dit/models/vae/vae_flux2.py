@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import itertools
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 import ttnn
@@ -36,6 +37,14 @@ if TYPE_CHECKING:
 
 # https://github.com/black-forest-labs/flux2/blob/6bb103559da75b67d75bf77cebba0027ba412ebc/src/flux2/autoencoder.py#L271
 class Flux2VaeDecoder(Module):
+    """The FLUX.2 VAE decoder.
+
+    Its blocks share one ``VaeContext``. ``tall_context`` is the spatial sharding of
+    ``parallel_config`` and ``wide_context`` the same with H and W swapped; ``use_context`` copies
+    the spatial fields of either into the shared context, and every block reads them at call time.
+    The caller picks one per decode, e.g. to shard whichever side of the image divides evenly.
+    """
+
     _PATCH_SIZE = 2
 
     def __init__(
@@ -109,6 +118,14 @@ class Flux2VaeDecoder(Module):
         self.bn_eps = 1e-4
 
         self._ctx = ctx
+        self.tall_context = replace(ctx)
+        self.wide_context = replace(
+            ctx,
+            h_mesh_axis=ctx.w_mesh_axis,
+            h_factor=ctx.w_factor,
+            w_mesh_axis=ctx.h_mesh_axis,
+            w_factor=ctx.h_factor,
+        )
 
         # The pipeline traces the decoder at every image size, and each keeps its own conv config
         # tensors, which would not fit in L1_SMALL.
@@ -129,6 +146,17 @@ class Flux2VaeDecoder(Module):
         state.pop("bn.num_batches_tracked", None)
 
         rename_substate(state, "decoder", "")
+
+    def use_context(self, preset: VaeContext) -> None:
+        """Make ``preset`` (``tall_context`` or ``wide_context``) the spatial sharding of later calls.
+
+        Eager only: a trace captured under one context must not be replayed under the other.
+        """
+        assert not self._ctx.use_conv3d, "the conv3d path fixes its padding at construction"
+        self._ctx.h_mesh_axis = preset.h_mesh_axis
+        self._ctx.h_factor = preset.h_factor
+        self._ctx.w_mesh_axis = preset.w_mesh_axis
+        self._ctx.w_factor = preset.w_factor
 
     def _inv_normalize(self, z: ttnn.Tensor) -> ttnn.Tensor:
         s = ttnn.sqrt(self.bn_running_var.data + self.bn_eps)

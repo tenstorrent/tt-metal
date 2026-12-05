@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from types import MappingProxyType
@@ -15,7 +16,13 @@ from models.common.utility_functions import is_blackhole
 from models.tt_dit.layers.conv2d import Conv2d
 from models.tt_dit.layers.linear import ColParallelLinear, RowParallelLinear, _apply_activation_fn
 from models.tt_dit.layers.module import Module, ModuleList, Parameter
-from models.tt_dit.layers.normalization import DistributedGroupNorm, DistributedRMSNorm, GroupNorm, RMSNorm
+from models.tt_dit.layers.normalization import (
+    DistributedGroupNorm,
+    DistributedRMSNorm,
+    GroupNorm,
+    RMSNorm,
+    dram_group_norm_core_grid,
+)
 from models.tt_dit.parallel.manager import CCLManager
 from models.tt_dit.utils import tensor
 from models.tt_dit.utils.conv3d import aligned_channels, get_conv3d_config
@@ -23,7 +30,7 @@ from models.tt_dit.utils.substate import rename_substate
 from models.tt_dit.utils.tensor import local_device_to_torch
 
 
-@dataclass(frozen=True)
+@dataclass
 class VaeContext:
     """Runtime context for VAE blocks.
 
@@ -33,6 +40,9 @@ class VaeContext:
       * ``w_factor > 1`` shards W across ``w_mesh_axis``.
     Both default to ``factor=1`` (disabled) so existing TP-only callers are unchanged.
     The H/W mesh axes must differ from ``tp_axis``.
+
+    Not frozen: a model may switch the spatial fields of the context its blocks share between calls
+    (see ``Flux2VaeDecoder.use_context``), so blocks read them at call time.
     """
 
     device: ttnn.MeshDevice
@@ -43,7 +53,7 @@ class VaeContext:
     w_mesh_axis: int | None = None
     w_factor: int = 1
     use_conv3d: bool = False
-    # VaeAttention computes only each device's own query rows (its H partition, split over tp_axis where even).
+    # VaeAttention computes only each device's own query rows (its H/W partition, split over tp_axis where even).
     local_query_attention: bool = False
     group_norm_max_block_rows: int | None = None
 
@@ -315,22 +325,9 @@ class VaeConv2d(Module):
         # minimize memory requirements.
         out_is_greater = out_channels > in_channels
 
-        top, bottom, left, right = (padding,) * 4 if isinstance(padding, int) else padding
-
-        # SP halo: on a sharded axis the conv's own padding becomes 0 and a neighbor_pad halo
-        # exchange supplies the missing rows/cols from adjacent devices, and zeros at the edges of
-        # the image. Channel TP (in_mesh_axis / out_mesh_axis) is orthogonal — runs on a different
-        # mesh axis.
-        self._h_sharded = ctx.h_factor > 1 and (top > 0 or bottom > 0)
-        self._w_sharded = ctx.w_factor > 1 and (left > 0 or right > 0)
-        self._needs_neighbor_pad = self._h_sharded or self._w_sharded
-
-        if self._h_sharded:
-            self._h_halo = (top, bottom)
-            top = bottom = 0
-        if self._w_sharded:
-            self._w_halo = (left, right)
-            left = right = 0
+        self._padding = (padding,) * 4 if isinstance(padding, int) else tuple(padding)
+        self._ctx = ctx
+        conv_padding, _, _ = self._spatial_padding()
 
         # Use conv3d when requested and no TP is in play for this conv.
         no_tp = ctx.tp_axis is None or not tensor_parallel
@@ -342,7 +339,7 @@ class VaeConv2d(Module):
                 out_channels,
                 kernel_size=kernel_size,
                 stride=stride,
-                padding=(top, bottom, left, right),
+                padding=conv_padding,
                 ctx=ctx,
             )
         else:
@@ -351,19 +348,38 @@ class VaeConv2d(Module):
                 out_channels,
                 kernel_size=kernel_size,
                 stride=stride,
-                padding=(top, bottom, left, right),
+                padding=conv_padding,
                 mesh_device=ctx.device,
                 in_mesh_axis=ctx.tp_axis if tensor_parallel and not out_is_greater else None,
                 out_mesh_axis=ctx.tp_axis if tensor_parallel and out_is_greater else None,
                 ccl_manager=ctx.ccl_manager,
             )
-        self._ctx = ctx
 
     def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
         rename_substate(state, "", "inner")
 
+    def _spatial_padding(
+        self,
+    ) -> tuple[tuple[int, int, int, int], tuple[int, int] | None, tuple[int, int] | None]:
+        """The conv's own padding and the H and W halos under the active context.
+
+        SP halo: on a sharded axis the conv's own padding becomes 0 and a neighbor_pad halo exchange
+        supplies the missing rows/cols from adjacent devices, and zeros at the edges of the image.
+        Channel TP (in_mesh_axis / out_mesh_axis) is orthogonal — runs on a different mesh axis.
+        """
+        top, bottom, left, right = self._padding
+        h_halo = w_halo = None
+        if self._ctx.h_factor > 1 and (top > 0 or bottom > 0):
+            h_halo = (top, bottom)
+            top = bottom = 0
+        if self._ctx.w_factor > 1 and (left > 0 or right > 0):
+            w_halo = (left, right)
+            left = right = 0
+        return (top, bottom, left, right), h_halo, w_halo
+
     def forward(self, x: ttnn.Tensor) -> ttnn.Tensor:
-        if self._needs_neighbor_pad:
+        conv_padding, h_halo, w_halo = self._spatial_padding()
+        if h_halo is not None or w_halo is not None:
             ccl = self._ctx.ccl_manager
             assert ccl is not None
             # neighbor_pad_async requires ROW_MAJOR; conv handles either layout.
@@ -373,17 +389,17 @@ class VaeConv2d(Module):
             # shift up by 1.
             x = ttnn.unsqueeze(x, 0)  # [1, N, H_local, W_local, C]
             dims, pad_left, pad_right, axes, sems, links = [], [], [], [], [], []
-            if self._h_sharded:
+            if h_halo is not None:
                 dims.append(2)
-                pad_left.append(self._h_halo[0])
-                pad_right.append(self._h_halo[1])
+                pad_left.append(h_halo[0])
+                pad_right.append(h_halo[1])
                 axes.append(self._ctx.h_mesh_axis)
                 sems.append(ccl.get_np_ping_pong_semaphore(self._ctx.h_mesh_axis))
                 links.append(_get_neighbor_pad_num_links(ccl, x, 2))
-            if self._w_sharded:
+            if w_halo is not None:
                 dims.append(3)
-                pad_left.append(self._w_halo[0])
-                pad_right.append(self._w_halo[1])
+                pad_left.append(w_halo[0])
+                pad_right.append(w_halo[1])
                 axes.append(self._ctx.w_mesh_axis)
                 sems.append(ccl.get_np_ping_pong_semaphore(self._ctx.w_mesh_axis))
                 links.append(_get_neighbor_pad_num_links(ccl, x, 3))
@@ -401,6 +417,7 @@ class VaeConv2d(Module):
 
         if self._use_conv3d:
             return self.inner.forward(x)
+        self.inner.padding = conv_padding
         return self.inner.forward(x, use_persistent_buffer=False)
 
 
@@ -604,16 +621,17 @@ class VaeAttention(Module):
 
         program_config = self._sdpa_program_config
         h_local = h // self._ctx.h_factor
-        tp_split = self._tp_factor > 1 and h_local % self._tp_factor == 0 and h_local // self._tp_factor * w % 32 == 0
-        local = (
-            self._ctx.local_query_attention
-            and self._ctx.w_factor == 1
-            and (tp_split or (self._ctx.h_factor > 1 and h_local * w % 32 == 0))
-        )
+        w_local = w // self._ctx.w_factor
+        local_rows = h_local * w_local
+        spatially_sharded = self._ctx.h_factor > 1 or self._ctx.w_factor > 1
+        tp_split = self._tp_factor > 1 and local_rows % self._tp_factor == 0 and local_rows // self._tp_factor % 32 == 0
+        local = self._ctx.local_query_attention and (tp_split or (spatially_sharded and local_rows % 32 == 0))
         if local:
             q = ttnn.to_layout(q, ttnn.ROW_MAJOR_LAYOUT)
-            if self._ctx.h_factor > 1:
-                q = ttnn.mesh_partition(q, dim=2, cluster_axis=self._ctx.h_mesh_axis, memory_config=q.memory_config())
+            if spatially_sharded:
+                # On the 4-D tensor: a contiguous part of the flattened sequence is an H band, never a W band.
+                q = _partition_hw(self._ctx, q.reshape([n, h, w, -1]))
+                q = q.reshape([n, 1, local_rows, -1])
             if tp_split:
                 q = ttnn.mesh_partition(q, dim=2, cluster_axis=self._tp_axis, memory_config=q.memory_config())
             q = ttnn.to_layout(q, ttnn.TILE_LAYOUT)
@@ -639,7 +657,7 @@ class VaeAttention(Module):
             if tp_split:
                 x = self._ccl_manager.all_gather(x, dim=2, mesh_axis=self._tp_axis, use_hyperparams=True)
             x = self.to_out.forward(x, compute_kernel_config=self._mm_compute_kernel_config)
-            return x.reshape([n, h_local, w, -1]) + identity
+            return x.reshape([n, h_local, w_local, -1]) + identity
 
         x = self.to_out.forward(x, compute_kernel_config=self._mm_compute_kernel_config)
 
@@ -796,6 +814,8 @@ class _VaeSpatialGroupNorm(Module):
         cluster_axis = ctx.h_mesh_axis if h_sp else ctx.w_mesh_axis
         # 2-D SP: gather the non-cluster spatial dim of the activations, not both.
         self._gather_w = h_sp and w_sp
+        # Both fixed at construction: a context switch must keep the set of sharded mesh axes, as
+        # swapping H and W sharding on one axis does.
         self.inner = DistributedGroupNorm(
             num_groups=num_groups,
             num_channels=num_channels,
@@ -807,6 +827,7 @@ class _VaeSpatialGroupNorm(Module):
             activation_fn=activation_fn,
         )
         self._ctx = ctx
+        self._gathered_core_grids: dict[tuple[int, int], ttnn.CoreGrid] = {}
         self._compute_kernel_config = ttnn.init_device_compute_kernel_config(
             ctx.device.arch(),
             math_fidelity=ttnn.MathFidelity.HiFi4,
@@ -826,7 +847,10 @@ class _VaeSpatialGroupNorm(Module):
             assert self._ctx.ccl_manager is not None
             x = self._ctx.ccl_manager.all_gather(x, dim=2, mesh_axis=self._ctx.w_mesh_axis, use_hyperparams=True)
 
-        x = self.inner.forward(x, compute_kernel_config=self._compute_kernel_config)
+        if x.shape[1] * x.shape[2] % ttnn.TILE_SIZE == 0:
+            x = self.inner.forward(x, compute_kernel_config=self._compute_kernel_config)
+        else:
+            x = self._forward_gathered(x)
 
         if self._gather_w:
             original_layout = x.layout
@@ -837,6 +861,47 @@ class _VaeSpatialGroupNorm(Module):
                 x = ttnn.to_layout(x, original_layout)
 
         return x
+
+    def _forward_gathered(self, x: ttnn.Tensor) -> ttnn.Tensor:
+        """The fused distributed GroupNorm has no row mask and rejects non-tile-aligned per-chip rows, so those shapes
+        gather the sharded spatial axis and run the plain masked ``ttnn.group_norm``; remove this branch when the
+        fused op accepts such rows."""
+        inner = self.inner
+        dim = 1 if self._ctx.h_factor > 1 else 2
+        x = self._ctx.ccl_manager.all_gather(x, dim=dim, mesh_axis=inner.cluster_axis, use_hyperparams=True)
+
+        n, h, w, c = x.shape
+        core_grid = self._gathered_core_grids.get((n, h * w))
+        if core_grid is None:
+            core_grid = dram_group_norm_core_grid(
+                inner.core_grid,
+                num_channels=inner.num_padded_channels,
+                num_groups=inner.num_padded_groups,
+                num_virtual_cols=ttnn.operations.normalization.dram_group_norm_virtual_columns(
+                    inner.core_grid, inner.num_padded_channels, inner.num_padded_groups
+                ),
+                nhw=n * math.ceil(h * w / ttnn.TILE_SIZE) * ttnn.TILE_SIZE,
+                num_batches=n,
+            )
+            self._gathered_core_grids[(n, h * w)] = core_grid
+
+        x = ttnn.group_norm(
+            x.reshape([n, 1, h * w, c]),
+            num_groups=inner.num_padded_groups,
+            weight=inner.weight.data,
+            bias=inner.bias.data,
+            epsilon=inner.eps,
+            core_grid=core_grid,
+            inplace=False,
+            num_out_blocks=-1,
+            output_layout=ttnn.TILE_LAYOUT,
+            compute_kernel_config=self._compute_kernel_config,
+        )
+        x = _apply_activation_fn(x.reshape([n, h, w, c]), inner.fused_activation or inner.activation_fn)
+
+        x = ttnn.to_layout(x, ttnn.ROW_MAJOR_LAYOUT)
+        x = ttnn.mesh_partition(x, dim=dim, cluster_axis=inner.cluster_axis, memory_config=x.memory_config())
+        return ttnn.to_layout(x, ttnn.TILE_LAYOUT)
 
 
 def _norm(
