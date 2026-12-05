@@ -461,7 +461,9 @@ served suffix most: the host plan is ~13% of a 2K suffix at 4K context), bound b
   prefills: barely exercise it); long 32K-64K prefill-built KL mean 0.0177 -> 0.0158, p95 0.0563 -> 0.0594, top-1
   89.3 -> 94.0 % (bucket noise ~6-10 positions: chunking alone moved it 89.3 -> 93.0). No regression, but long is
   still flagged (the gate's bound tightened with the assistant-only scored set), so it stays opt-in until the pooled
-  long + long2 rescore settles the bucket. Open: the random 32K case fails the strict kc check on one value near 0 (kc[6152, 13] 4.768e-7 vs
+  long + long2 rescore settles the bucket. Settled: default "1" since 2f7ba3aa5cf (coordinator-approved; strict A/B
+  reasoning / agentic pass; long2 prefill-built 0.0066 / 96.77 % vs bound 0.0273 / 95.57 %; long + long2 pooled
+  0.0083 / 96.25 % vs 0.0137 / 96.04 % ok; long alone 93.98 % stays flagged, n 299); =0 restores. Open: the random 32K case fails the strict kc check on one value near 0 (kc[6152, 13] 4.768e-7 vs
   4.694e-7, 7e-9 abs, all chips and settings alike): RoPE cancellation in the ttnn kc path whose 1/rms is not
   exported (the k path's two-step check is not yet done for kc); the 8K suite passes.
 - Plan (c) HELD (REPORT not done): the custom kernel would meet the same softmax / DEST limit at fp32 accumulation.
