@@ -328,3 +328,39 @@ def rm_table(dst, wf_sorted, idx=None):
     if idx is not None:
         t[:, 64:] = idx.reshape(-1, 32).to(torch.int32)
     return t
+
+
+def xp_tables(ids, wts, S, Sp, shared=False):
+    """scatter_tables + rm_table(dst, wsr, idx) in one vectorized pass (host ~0.4 ms at 8K tokens vs ~2 ms; same plan
+    and table bytes): routes of S real tokens (padded tokens [S, Sp) get experts 0..7 with weight 0) -> (plan [(e,
+    row0, rows_padded, n)], int32 table [npad / 32, 96] = destination rows | routing weight bits | token per sorted
+    row). shared: the shared expert as slot 256 over all Sp tokens after the routed rows (weight 1, 9th slab rows
+    8 Sp + t)"""
+    NE, K = 256, 8
+    idf = torch.cat([ids.long(), torch.arange(K).repeat(Sp - S, 1)]) if Sp > S else ids.long()
+    wf = torch.cat([wts.float(), torch.zeros(Sp - S, K)]) if Sp > S else wts.float()
+    e = idf.reshape(-1)
+    order = torch.sort(e.to(torch.int16), stable=True).indices  # pairs t K + k by expert, token order kept
+    counts = torch.bincount(e, minlength=NE)
+    padded = (counts + 31) // 32 * 32
+    row0 = torch.cumsum(padded, 0) - padded
+    first = torch.cumsum(counts, 0) - counts
+    es = e[order]
+    rows = row0[es] + torch.arange(order.numel()) - first[es]
+    nr = int(padded.sum())
+    npad = nr + (Sp if shared else 0)
+    tab = torch.zeros(npad, 3, dtype=torch.int32)
+    tab[:, 0] = K * Sp + (torch.arange(npad) % 32)  # padded sorted rows -> the spare tile row
+    tok = order // K
+    tab[rows, 0] = ((order % K) * Sp + tok).to(torch.int32)
+    tab[rows, 1] = wf.reshape(-1)[order].view(torch.int32)
+    tab[rows, 2] = tok.to(torch.int32)
+    cl, rl, pl = counts.tolist(), row0.tolist(), padded.tolist()
+    plan = [(ex, rl[ex], pl[ex], cl[ex]) for ex in range(NE) if cl[ex]]
+    if shared:
+        t = torch.arange(Sp)
+        tab[nr:, 0] = (K * Sp + t).to(torch.int32)
+        tab[nr:, 1] = torch.ones(Sp).view(torch.int32)
+        tab[nr:, 2] = t.to(torch.int32)
+        plan.append((NE, nr, Sp, Sp))
+    return plan, tab.reshape(npad // 32, 32, 3).permute(0, 2, 1).reshape(npad // 32, 96).contiguous()

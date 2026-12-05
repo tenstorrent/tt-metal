@@ -30,6 +30,7 @@ from models.autoports.qwen_qwen4_35b_a3b.tt.prefill_xp import (  # noqa: E402
     bank_tensor,
     rm_table,
     scatter_tables,
+    xp_tables,
 )
 
 E, H, I = 256, 2048, 128
@@ -131,6 +132,11 @@ def main():
         Sp = (S + 127) // 128 * 128
         ids, wts = routes(S, g), torch.rand(S, 8, generator=g)
         idf, plan, idx, dst, wk, wsr = scatter_tables(ids, wts, S, Sp)
+        plan_f, tab_f = xp_tables(ids, wts, S, Sp)  # the pipeline's one-pass tables: same plan and bytes
+        same = plan_f == plan and torch.equal(tab_f, rm_table(dst, wsr, idx))
+        res["xp_tables_equal"] = same
+        print(f"xp_tables == scatter_tables + rm_table: {same}")
+        ok &= same
         xa = torch.randn(Sp, H, generator=g).bfloat16()
         ysh = torch.randn(Sp, H, generator=g) * 0.1
 

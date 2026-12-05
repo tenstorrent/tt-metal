@@ -542,14 +542,13 @@ class Prefill:
             # padded tokens get weight-0 routes so every slab row is written; experts kernel scatters rows to the
             # token-major slabs, the combine kernel sums them (fp32) onto the shared expert's output
             self.mark("moe.xslice")
-            idf, plan, idx, dst, wk, wsr = scatter_tables(ids, wts, S, Sp)
-            npad = idx.numel()
-            xrm = ttnn.to_layout(ttnn.reshape(xa, (Sp, H)), ttnn.ROW_MAJOR_LAYOUT)
+            xrm = ttnn.to_layout(ttnn.reshape(xa, (Sp, H)), ttnn.ROW_MAJOR_LAYOUT)  # enqueued before the host tables
             self.mark("moe.xrm")
             if self.o.xp_rm and self.o.xp_xrm:  # x rows read in the kernel: no gathered copy
-                from models.autoports.qwen_qwen4_35b_a3b.tt.prefill_xp import rm_table
+                from models.autoports.qwen_qwen4_35b_a3b.tt.prefill_xp import xp_tables
 
-                tab_t = up_rep(self.mesh, rm_table(dst, wsr, idx), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
+                plan, tab = xp_tables(ids, wts, S, Sp)
+                tab_t = up_rep(self.mesh, tab, ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
                 slabs = ttnn.empty([1, 1, 8 * Sp + 32, H], ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, self.mesh, DRAM)
                 self.mark("moe.tables")
                 pl = plan
@@ -564,6 +563,8 @@ class Prefill:
                 for t in (xrm, tab_t, slabs, ysh):
                     ttnn.deallocate(t)
                 return out
+            idf, plan, idx, dst, wk, wsr = scatter_tables(ids, wts, S, Sp)
+            npad = idx.numel()
             idx_t = up_rep(self.mesh, idx.reshape(1, npad).to(torch.int32), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
             xg = ttnn.reshape(ttnn.embedding(idx_t, xrm, layout=ttnn.TILE_LAYOUT, memory_config=DRAM), (1, 1, npad, H))
             ttnn.deallocate(xrm)
