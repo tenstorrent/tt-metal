@@ -32,3 +32,14 @@ See the dated lines below; the newest is last.
   `ttp detach both1367 --idle-ok "waits on the blx04 broker" -- bash tt-project/t1367/both1367.sh` and
   `ttp detach post1367 --idle-ok "waits on the blx04 job and on scoring" -- bash tt-project/t1367/post1367.sh loop`;
   the wait probe is `bash tt-project/t1367/wait1367.sh`. Nothing has run on the device yet.
+- 14:18 PST 12-05 (run 4933): prep ended clean (`T1367_PREP ok`), `run1367.sh q7a check` passed for the g16 plan (tree
+  f08d45a1ebf1, build e73131f2687c), the collect check passed (1 test), one `post1367.sh pass` seeded grid10b with served's
+  kept parts (30 exports, 30 scoring logs, 20 head rows). Launched from run 4933 at 14:17 PST:
+  `ttp detach both1367` (pid 644075: chain c1367g16, then c1367g24) and `ttp detach post1367` (pid 646593: the post loop).
+  No job is submitted yet: blx04's broker was in its own recovery after another project's job 047 (post-job gate: eth-core
+  heartbeat frozen; its reset and fabric check were running), with quad's job 052 and sulphur's 053 queued ahead. The chain
+  waits for `fasth3-box-health blx04` (up to 8 h), then submits and sends the `LINE:` note; the job id lands in
+  `c1367g16.state`. Wait probe: `bash tt-project/t1367/wait1367.sh` (exit 0 once `grid10b/log/post.done` exists).
+  The next wake reads, in this order: `rows/noise-<arm>.json` (same on 10 of 10 seeds before any row is read),
+  `TABLE-<arm>.txt` and `verdict-<arm>.json`, `MOTION-<arm>.txt`, `CHEST-<arm>.txt`, `rows/bgstab-<arm>.jsonl`, then makes
+  the pairs and the AI look, runs the tables again, sends the `ROWS` note and applies outcome (i), (ii) or (iii).
