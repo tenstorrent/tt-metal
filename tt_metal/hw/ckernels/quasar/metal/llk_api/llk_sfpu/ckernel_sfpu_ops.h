@@ -25,4 +25,7 @@ struct Square {};
 template <DstRoundingMode ROUNDING = DstRoundingMode::Default>
 struct Add {};
 
+/** @brief cond != 0 ? true_val : false_val, float layouts. SrcS example only, not for production: use Dest. */
+struct Where {};
+
 }  // namespace ckernel::op

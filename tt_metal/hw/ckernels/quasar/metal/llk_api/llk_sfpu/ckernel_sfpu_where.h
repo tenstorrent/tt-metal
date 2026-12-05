@@ -15,6 +15,17 @@
 namespace ckernel {
 namespace sfpu {
 
+/** @brief Where (select) math policy, shared by Dest and SrcS: cond != 0 ? true_val : false_val. */
+struct WhereMath {
+    using value_type = sfpi::vFloat;
+    sfpi_inline static sfpi::vFloat apply(sfpi::vFloat cond, sfpi::vFloat true_val, sfpi::vFloat false_val) {
+        sfpi::vFloat result = false_val;
+        v_if(cond != 0) { result = true_val; }
+        v_endif;
+        return result;
+    }
+};
+
 /** @brief output = condition != 0 ? true_input : false_input. */
 template <int ITERATIONS, typename Condition, typename TrueInput, typename FalseInput, typename Output>
 sfpi_inline void calculate_where_operands(
@@ -26,17 +37,7 @@ sfpi_inline void calculate_where_operands(
             std::is_same_v<typename FalseInput::value_type, sfpi::vFloat> &&
             std::is_same_v<typename Output::value_type, sfpi::vFloat>,
         "WHERE requires floating-point operands");
-#pragma GCC unroll 8
-    for (int d = 0; d < ITERATIONS; d++) {
-        sfpi::vFloat cond = condition.load(d);
-        sfpi::vFloat true_val = true_input.load(d);
-        sfpi::vFloat result = false_input.load(d);
-
-        v_if(cond != 0) { result = true_val; }
-        v_endif;
-
-        output.store(d, result);
-    }
+    calculate_operands<WhereMath, ITERATIONS>(output, condition, true_input, false_input);
 }
 
 /**
@@ -94,6 +95,12 @@ inline void calculate_where(
         sfpi::dst_reg++;
     }
 }
+
+// Math of op::Where. SrcS where is an example only, not for production: use Dest (calculate_where).
+template <sfpi::DataLayout LAYOUT>
+struct math_for<op::Where, LAYOUT> {
+    using type = WhereMath;
+};
 
 }  // namespace sfpu
 }  // namespace ckernel

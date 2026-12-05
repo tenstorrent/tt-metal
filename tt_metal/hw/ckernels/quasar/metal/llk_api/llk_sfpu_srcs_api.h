@@ -19,6 +19,9 @@
 // SrcS index convention: inputs in the first slice (SFPU_SRCS_BASE_ADDR) and, for binary ops, the
 // second (SFPU_SRCS_BASE_ADDR + YDIM); result in the third (SFPU_SRCS_BASE_ADDR + 2 * YDIM). A
 // 32x32 tile spans slice_count(mode) slices, each YDIM >> 1 SFPU rows (SFP_ROWS == 2).
+// Ternary ops (experimental) unpack their third input into the result slice; see
+// SfpuSrcsOpBase<Op, 3>::run for why that path runs one slice at a time.
+// Not recommended for production: ~2x slower than Dest where. Use Dest for ternary ops.
 //
 // Unary drives UNP_S from the auto-loop: one UNPACR2 per tile, replayed in HW. Issuing one per
 // slice instead deadlocks the instruction buffer at 16 slices (32-bit SrcS). Binary has to issue
@@ -62,6 +65,24 @@ inline void llk_sfpu_srcs_binary_configure(const DataFormat srcs_format) {
     _llk_unpack_srcs_config_<1 /*INSTRN_COUNT*/, 1 /*INSTRN_LOOP_COUNT*/>();
     _llk_unpack_srcs_binary_mop_config_(ckernel::trisc::BFD_ID_UNP2_SLICE0, ckernel::trisc::BFD_ID_UNP2_SLICE1);
     _llk_pack_srcs_config_for_tile_<1 /*INSTRN_COUNT*/>(srcs_32bit_mode);
+    _llk_math_eltwise_sfpu_init_();
+}
+
+/**
+ * @brief Configure the ternary SrcS SFPU pipeline: unpack (UNP_S), pack (PACK1) and SFPU. No auto-loops: the run
+ *        drives UNP_S and PACK1 one slice at a time.
+ *
+ * Not recommended for production: ~2x slower than Dest where. Use Dest for ternary ops.
+ *
+ * @param srcs_format: SrcS register format (unpack destination and pack source); selects 32-bit SrcS mode.
+ */
+inline void llk_sfpu_srcs_ternary_configure(const DataFormat srcs_format) {
+    _llk_unpack_configure_unary_<p_unpacr::UNP_S>(srcs_format);
+    _llk_pack_hw_configure_<p_pacr::PACK1, false>(srcs_format, ckernel::ReluConfig::none());
+    _llk_unpack_srcs_config_<1 /*INSTRN_COUNT*/, 1 /*INSTRN_LOOP_COUNT*/>();
+    _llk_unpack_srcs_ternary_mop_config_(
+        ckernel::trisc::BFD_ID_UNP2_SLICE0, ckernel::trisc::BFD_ID_UNP2_SLICE1, ckernel::trisc::BFD_ID_UNP2_SLICE2);
+    _llk_pack_srcs_config_<1 /*INSTRN_COUNT*/, 1 /*INSTRN_LOOP_COUNT*/>();
     _llk_math_eltwise_sfpu_init_();
 }
 
@@ -174,6 +195,65 @@ inline void SfpuSrcsDestOp<MATH, LAYOUT, DEST_LAYOUT>::run(const std::uint32_t d
         calculate(dest_tile + slice * Layout::ops);
         _llk_math_eltwise_sfpu_srcs_clear_vlds_<true /*SRCS_RD_DONE*/, true /*SRCS_WR_DONE*/>();
     }
+}
+
+template <typename Op>
+inline void SfpuSrcsOpBase<Op, 3>::init() {
+    llk_sfpu_srcs_ternary_configure(Op::Layout::format);
+    Op::init_op();
+}
+
+template <typename Op>
+inline void SfpuSrcsOpBase<Op, 3>::init(
+    const std::uint32_t l1_in0_addr_16B,
+    const std::uint32_t l1_in1_addr_16B,
+    const std::uint32_t l1_in2_addr_16B,
+    const DataFormat l1_in_format,
+    const std::uint32_t l1_out_addr_16B,
+    const DataFormat l1_out_format) {
+    init();
+    unpack(l1_in0_addr_16B, l1_in1_addr_16B, l1_in2_addr_16B, l1_in_format);
+    Op::pack(l1_out_addr_16B, l1_out_format);
+}
+
+template <typename Op>
+inline void SfpuSrcsOpBase<Op, 3>::unpack(
+    const std::uint32_t l1_in0_addr_16B,
+    const std::uint32_t l1_in1_addr_16B,
+    const std::uint32_t l1_in2_addr_16B,
+    const DataFormat l1_format) {
+    llk_sfpu_srcs_set_l1<trisc::BFD_ID_UNP2_SLICE0>(Op::Layout::format, l1_in0_addr_16B, l1_format);
+    llk_sfpu_srcs_set_l1<trisc::BFD_ID_UNP2_SLICE1>(Op::Layout::format, l1_in1_addr_16B, l1_format);
+    llk_sfpu_srcs_set_l1<trisc::BFD_ID_UNP2_SLICE2>(Op::Layout::format, l1_in2_addr_16B, l1_format);
+}
+
+// Experimental. The third input is unpacked into slice 2, the slice the SFPU writes and PACK1 reads. The unpacker
+// refills a bank on the SFPU's read-done and is not gated on PACK1, so a refill before PACK1 drained slice 2 would
+// overwrite that slice's result. So one slice at a time: unpack, stall the next unpack on PACK1, pack, SFPU, clear the
+// valids.
+template <typename Op>
+inline void SfpuSrcsOpBase<Op, 3>::run(const std::uint32_t num_tiles) {
+    for (std::uint32_t tile = 0; tile < num_tiles; ++tile) {
+        const std::uint32_t l1_tile_idx = tile * Op::Layout::slices;
+        TT_SET_SRC_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, p_unpacr::UNP_S, l1_tile_idx);
+
+        for (int slice = 0; slice < Op::Layout::slices; slice++) {
+            _llk_unpack_srcs_ternary_();  // dvalid for SFPU to read
+
+            // An in-stream stall, not a RISC poll, so a PACR1 still queued cannot be mistaken for an idle packer.
+            TTI_STALLWAIT(p_stall::STALL_UNPACK, p_stall::NOTHING, p_stall::NOTHING, p_stall::PACK1);
+
+            // Pack before SFPU: the SFPU loop clogs the instruction buffer and hangs if pack comes after.
+            _llk_pack_srcs_<1 /*INSTRN_COUNT*/>(trisc::BFD_ID_PACK1, l1_tile_idx + slice);  // dvalid for SFPU to write
+
+            Op::calculate();
+            if constexpr (!Op::hw_clears_valids) {
+                _llk_math_eltwise_sfpu_srcs_clear_vlds_<true /*SRCS_RD_DONE*/, true /*SRCS_WR_DONE*/>();
+            }
+        }
+    }
+    // Drain the last PACR1 before any later unpack on this thread.
+    TTI_STALLWAIT(p_stall::STALL_UNPACK, p_stall::NOTHING, p_stall::NOTHING, p_stall::PACK1);
 }
 
 }  // namespace ckernel::sfpu
