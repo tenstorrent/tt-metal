@@ -99,24 +99,26 @@ public:
         uint64_t noc_addr;
         uint8_t x, y;
         uint32_t l1;
+        // Translated into locals: the descriptor is packed, so its fields cannot bind to translate's reference.
+        uint64_t dest_bar = 0;
         if (cursor.sub_op == 1) {
             // Fused atomic: the destination's final descriptor.
             noc_addr = header_->command_fields.unicast_seminc_fused.semaphore_noc_address;
             fill_data_in_desc(d, header_->command_fields.unicast_seminc_fused.val);
             decode(noc_addr, x, y, l1);
-            ok = translate(table, cluster_of_noc, dest_module, x, y, l1, true, d.dest_addr);
+            ok = translate(table, cluster_of_noc, dest_module, x, y, l1, true, dest_bar);
             last = true;
         } else if (type == NOC_UNICAST_ATOMIC_INC) {
             noc_addr = header_->command_fields.unicast_seminc.noc_address;
             fill_data_in_desc(d, header_->command_fields.unicast_seminc.val);
             decode(noc_addr, x, y, l1);
-            ok = translate(table, cluster_of_noc, dest_module, x, y, l1, true, d.dest_addr);
+            ok = translate(table, cluster_of_noc, dest_module, x, y, l1, true, dest_bar);
             last = true;
         } else if (type == NOC_UNICAST_INLINE_WRITE) {
             noc_addr = header_->command_fields.unicast_inline_write.noc_address;
             fill_data_in_desc(d, header_->command_fields.unicast_inline_write.value);
             decode(noc_addr, x, y, l1);
-            ok = translate(table, cluster_of_noc, dest_module, x, y, l1, false, d.dest_addr);
+            ok = translate(table, cluster_of_noc, dest_module, x, y, l1, false, dest_bar);
             last = true;
         } else {
             // Payload write chunk: locate chunk `cursor.chunk` within the segment list.
@@ -141,7 +143,8 @@ public:
             d.transfer_size = chunk_bytes;
             noc_addr = segment_noc_address(seg_index);
             decode(noc_addr, x, y, l1);
-            ok = translate(table, cluster_of_noc, dest_module, x, y, l1 + seg_pos, false, d.dest_addr) &&
+            uint64_t src_bar = 0;
+            ok = translate(table, cluster_of_noc, dest_module, x, y, l1 + seg_pos, false, dest_bar) &&
                  translate(
                      table,
                      cluster_of_noc,
@@ -150,9 +153,11 @@ public:
                      header_->src_noc_y,
                      header_->src_l1_address + src_offset,
                      false,
-                     d.src_addr);
+                     src_bar);
+            d.src_addr = src_bar;
             last = !fused && cursor.chunk + 1u == num_writes;
         }
+        d.dest_addr = dest_bar;
         if (!ok) {
             status_ = RouterStatus::BadPeerMask;
             pending_nodes_ = 0;
