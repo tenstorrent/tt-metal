@@ -78,18 +78,23 @@ def run_compare(a):
     head_orig = base.tensor(LM_HEAD_NAME).float()
     parts = {}
     for b in json.loads(a.batches):
-        tk, hd = load(b["defaults"])
         pairs = {}
+        hd = hb = None
+        if b.get("defaults"):
+            tk, hd = load(b["defaults"])
         if b.get("base"):
             tb, hb = load(b["base"])
-            assert torch.equal(tk, tb)
-            pairs["defaults_vs_base"] = (hb, head_dev, hd)
+            if hd is not None:
+                assert torch.equal(tk, tb), "defaults and baseline runs used different tokens"
+                pairs["defaults_vs_base"] = (hb, head_dev, hd)
+            tk = tb
         if b.get("chains"):
             ch = torch.load(b["chains"])
             assert torch.equal(tk, ch["tokens"])
-            pairs["defaults_vs_dev_oracle"] = (ch["dev"], head_dev, hd)
-            pairs["defaults_vs_orig_oracle"] = (ch["orig"], head_orig, hd)
-            if b.get("base"):
+            if hd is not None:
+                pairs["defaults_vs_dev_oracle"] = (ch["dev"], head_dev, hd)
+                pairs["defaults_vs_orig_oracle"] = (ch["orig"], head_orig, hd)
+            if hb is not None:
                 pairs["base_vs_dev_oracle"] = (ch["dev"], head_dev, hb)
                 pairs["base_vs_orig_oracle"] = (ch["orig"], head_orig, hb)
         for name, (hbase, hbase_head, hlever) in pairs.items():

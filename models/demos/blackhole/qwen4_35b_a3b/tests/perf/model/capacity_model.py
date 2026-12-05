@@ -75,6 +75,7 @@ def main():
         cur[0] = now
 
     # wrap the piece constructors of ConverterLayer so every family's allocator delta is attributed
+    MB.gdn_p3.configure()  # the p3 preset must be selected before the layer module imports gdn_step
     L = MB.layer_impl()
     wrapped = {}
     for cls_name in ("Hc", "GdnShard", "QsaShard", "MoeShard"):
