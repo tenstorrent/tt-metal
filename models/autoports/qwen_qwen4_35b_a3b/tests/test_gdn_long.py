@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 
 import torch
 
@@ -30,7 +31,15 @@ def main():
     ap.add_argument("--inp", default=INP)
     ap.add_argument("--variants", nargs="*", default=[])
     ap.add_argument("--out", default="")
+    ap.add_argument(
+        "--kroot",
+        default="",
+        help="cwd for the run: a tree with modified GDN op kernels at their ttnn "
+        "relative paths (resolved before TT_METAL_HOME); pair with a private TT_METAL_CACHE",
+    )
     a = ap.parse_args()
+    if a.kroot:
+        os.chdir(a.kroot)
     d = torch.load(a.inp)
     N = d["q"].shape[0]
     ck = sorted(d["S_ref"])
