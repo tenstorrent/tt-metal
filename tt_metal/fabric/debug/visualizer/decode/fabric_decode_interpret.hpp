@@ -26,7 +26,7 @@
 #include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_enum_names.hpp"
 #include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_packet_header.hpp"
 #include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_packet_path.hpp"
-#include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_route_view.hpp"
+#include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_mesh_geometry.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_model.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_names.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_type_registry.hpp"
@@ -35,43 +35,33 @@ namespace tt::tt_fabric::decode {
 
 using json = nlohmann::ordered_json;
 
-// What interpreting one value can need beyond the value: manifest facts, never another captured value.
-struct InterpretContext {
-    // The architecture's facts: heartbeat_protocol, fabric_telemetry_version, the core registers' reset masks.
-    const manifest::Arch& arch;
-    // The run's fabric: is_2d_routing and routing_1d_extension_words pick and size routing_l1_info_t's union member.
-    const manifest::FabricInfo& fabric;
+// What every value of a rank can be interpreted against: the manifest's facts, and the mesh geometry a packet's path
+// is walked through. Built once per rank.
+struct RankContext {
+    const manifest::ManifestFacts& facts;
+    const MeshGeometry& geometry;
+};
+
+// Where one value is: its rank, its router and the router's mesh, its region's path, and which element of the region
+// it is. Built by the walk, so building one looks nothing up. An interpreter that needs more than its value reads it
+// from here; one that needs nothing ignores it.
+struct ValueContext {
+    const RankContext& rank;
     // The router's mesh: its shape gives how many intra-mesh direction entries are its chips.
     const manifest::Mesh& mesh;
     // The router the value is from, for its fields, such as each ERISC's telemetry_enabled and telemetry_stats_mask.
     const manifest::Router& router;
     // Where the router is: its chip and its key there. A packet's path starts from it.
     manifest::RouterRef router_ref;
-    // The rank's meshes and routers, which a packet's path is walked through.
-    const RouteView& routes;
-    // The region's path below the router's node, such as "fields/erisc0/edm_status" or "l1_areas/fabric_telemetry".
+    // The region's path below the router's node, such as "fields/erisc0/code_profiling" or
+    // "channels/senders/vc0/ch1/ring_buffer". The manifest's path accessors read its ERISC and its channel.
     std::string_view path;
     // Which element of the region the value is: CodeProfilingTimerResult element i is timer bit i.
     uint32_t element_index = 0;
-    // The ERISC whose fields name the region, such as 0 for "fields/erisc0/code_profiling" or
-    // "channels/senders/vc0/ch1/fields/erisc0/free_slots". Null for a region no ERISC's fields name: a ring buffer, the
-    // credit counters, leftover L1, an arch area.
-    std::optional<uint32_t> erisc;
 };
 
-// The ERISC in a field region's path: N for ".../fields/erisc<N>/<key>", as for_each_router_region spells a field
-// region's path. Null for any other path.
-std::optional<uint32_t> find_path_erisc(std::string_view path);
-
-// The context for the region at `path` of the router `ref` names, its ERISC from the path (find_path_erisc), at
-// element 0. The router's mesh is found in `facts` by `ref`; `router` must be from `facts`, and `routes` built from
-// them.
-InterpretContext make_interpret_context(
-    const manifest::ManifestFacts& facts,
-    const RouteView& routes,
-    const manifest::RouterRef& ref,
-    const manifest::Router& router,
-    std::string_view path);
+// The mesh `ref`'s router is on, in `facts`. Fails when the manifest has none, which its reader would have refused.
+const manifest::Mesh& get_router_mesh(const manifest::ManifestFacts& facts, const manifest::RouterRef& ref);
 
 // -- Named functions: meaning analysis needs as well, as typed results. The interpreters call them, and so does
 // analysis, which never reads JSON. Each takes its meaning from where the kernel does.
@@ -119,9 +109,9 @@ bool writes_telemetry_statistic(const manifest::Router& router, uint32_t erisc, 
 // How a registered type is shown. Each registered type specializes it with one of:
 //
 //   // One element of a region.
-//   static json make_json(const T& value, const InterpretContext& context);
+//   static json make_json(const T& value, const ValueContext& context);
 //   // The whole region at once, for a type that means nothing one element at a time (std::byte).
-//   static json make_region_json(std::span<const T> elements, const InterpretContext& context);
+//   static json make_region_json(std::span<const T> elements, const ValueContext& context);
 //
 // Each struct's interpreter names the members it shows, so a member added to the struct is left out until it's added
 // there, and one renamed or removed fails to build.
@@ -134,69 +124,69 @@ json summarize_bytes(std::span<const std::byte> bytes);
 
 template <>
 struct Interpreter<uint32_t> {
-    static json make_json(uint32_t value, const InterpretContext& context);
+    static json make_json(uint32_t value, const ValueContext& context);
 };
 
 template <>
 struct Interpreter<std::byte> {
-    static json make_region_json(std::span<const std::byte> elements, const InterpretContext& context);
+    static json make_region_json(std::span<const std::byte> elements, const ValueContext& context);
 };
 
 template <>
 struct Interpreter<EDMStatus> {
-    static json make_json(EDMStatus value, const InterpretContext& context);
+    static json make_json(EDMStatus value, const ValueContext& context);
 };
 
 template <>
 struct Interpreter<TerminationSignal> {
-    static json make_json(TerminationSignal value, const InterpretContext& context);
+    static json make_json(TerminationSignal value, const ValueContext& context);
 };
 
 template <>
 struct Interpreter<connection_interface::ConnectionValue> {
-    static json make_json(connection_interface::ConnectionValue value, const InterpretContext& context);
+    static json make_json(connection_interface::ConnectionValue value, const ValueContext& context);
 };
 
 template <>
 struct Interpreter<CoordinatedEriscContextSwitchState> {
-    static json make_json(CoordinatedEriscContextSwitchState value, const InterpretContext& context);
+    static json make_json(CoordinatedEriscContextSwitchState value, const ValueContext& context);
 };
 
 template <>
 struct Interpreter<erisc::datamover::handshake::handshake_info_t> {
-    static json make_json(const erisc::datamover::handshake::handshake_info_t& value, const InterpretContext& context);
+    static json make_json(const erisc::datamover::handshake::handshake_info_t& value, const ValueContext& context);
 };
 
 template <>
 struct Interpreter<SenderChannelProducerCursor> {
-    static json make_json(const SenderChannelProducerCursor& value, const InterpretContext& context);
+    static json make_json(const SenderChannelProducerCursor& value, const ValueContext& context);
 };
 
 template <>
 struct Interpreter<EDMChannelWorkerLocationInfo> {
-    static json make_json(const EDMChannelWorkerLocationInfo& value, const InterpretContext& context);
+    static json make_json(const EDMChannelWorkerLocationInfo& value, const ValueContext& context);
 };
 
 template <>
 struct Interpreter<ChannelTrimmingOverrides> {
-    static json make_json(const ChannelTrimmingOverrides& value, const InterpretContext& context);
+    static json make_json(const ChannelTrimmingOverrides& value, const ValueContext& context);
 };
 
 template <>
 struct Interpreter<CodeProfilingTimerResult> {
-    static json make_json(const CodeProfilingTimerResult& value, const InterpretContext& context);
+    static json make_json(const CodeProfilingTimerResult& value, const ValueContext& context);
 };
 
 template <>
 struct Interpreter<FabricTelemetry> {
-    static json make_json(const FabricTelemetry& value, const InterpretContext& context);
+    static json make_json(const FabricTelemetry& value, const ValueContext& context);
 };
 
 // The router's own part of the routing table, its state_manager: the router's state and the host's command. The rest
 // is the chip's, written once per chip by make_chip_routing_table_json (fabric_decode_routing_table.hpp).
 template <>
 struct Interpreter<routing_l1_info_t> {
-    static json make_json(const routing_l1_info_t& value, const InterpretContext& context);
+    static json make_json(const routing_l1_info_t& value, const ValueContext& context);
 };
 
 namespace detail {
@@ -212,7 +202,7 @@ bool is_all_zero(const T& value) {
 // One ring buffer slot's header, the members every header type shares and its command. The command fields are copied
 // out first: a 2D header is packed, and its members aren't bound to by reference.
 template <typename Header>
-json make_slot_json(const Header& header, const InterpretContext& context) {
+json make_slot_json(const Header& header, const ValueContext& context) {
     const NocCommandFields command_fields = header.command_fields;
     json out = make_packet_header_json(header.payload_size_bytes, header.noc_send_type, header.src_ch_id);
     out["command"] = make_noc_command_json(command_fields, header.noc_send_type, context);
@@ -225,7 +215,7 @@ json make_slot_json(const Header& header, const InterpretContext& context) {
 // command, its route (make_1d_route_json) and its path (make_1d_path_json).
 template <uint32_t ExtensionWords>
 struct Interpreter<LowLatencyPacketHeaderT<ExtensionWords>> {
-    static json make_json(const LowLatencyPacketHeaderT<ExtensionWords>& value, const InterpretContext& context) {
+    static json make_json(const LowLatencyPacketHeaderT<ExtensionWords>& value, const ValueContext& context) {
         if (detail::is_all_zero(value)) {
             return json(nullptr);
         }
@@ -247,7 +237,7 @@ struct Interpreter<LowLatencyPacketHeaderT<ExtensionWords>> {
 // command, its route (make_2d_route_json) and its path (make_2d_path_json).
 template <int RouteBufferSize>
 struct Interpreter<HybridMeshPacketHeaderT<RouteBufferSize>> {
-    static json make_json(const HybridMeshPacketHeaderT<RouteBufferSize>& value, const InterpretContext& context) {
+    static json make_json(const HybridMeshPacketHeaderT<RouteBufferSize>& value, const ValueContext& context) {
         if (detail::is_all_zero(value)) {
             return json(nullptr);
         }
@@ -277,9 +267,9 @@ struct Interpreter<HybridMeshPacketHeaderT<RouteBufferSize>> {
 
 // Whether T has an interpreter: a make_json for one element, or a make_region_json for the whole region.
 template <typename T>
-concept Interpretable = requires(const T& value, const InterpretContext& context) {
+concept Interpretable = requires(const T& value, const ValueContext& context) {
     { Interpreter<T>::make_json(value, context) } -> std::same_as<json>;
-} || requires(std::span<const T> elements, const InterpretContext& context) {
+} || requires(std::span<const T> elements, const ValueContext& context) {
     { Interpreter<T>::make_region_json(elements, context) } -> std::same_as<json>;
 };
 
