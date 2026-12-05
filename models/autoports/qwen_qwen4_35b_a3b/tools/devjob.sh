@@ -23,9 +23,14 @@ while true; do
     if [ "${PRIO:-0}" != 1 ] && [ $AGED = 0 ] && [ $(( $(date +%s) - W0 )) -gt ${AGE_S:-3600} ]; then AGED=1; echo $$ > $PD/$$; echo "[devjob] aged into priority ($NAME)" >&2; fi
     continue
   fi
-  [ "${PRIO:-0}" = 1 ] && break
-  if [ $AGED = 0 ] && [ $(( $(date +%s) - W0 )) -gt ${AGE_S:-3600} ]; then AGED=1; echo $$ > $PD/$$; echo "[devjob] aged into priority ($NAME)" >&2; fi
-  [ $AGED = 1 ] && break
+  # priority waiters go oldest-registered first (flock alone is not FIFO): yield to an older live priority file
+  if [ "${PRIO:-0}" = 1 ] || [ $AGED = 1 ]; then
+    older=0; for f in $PD/*; do [ -e "$f" ] || continue; p=$(basename $f); [ "$p" = $$ ] && continue
+      kill -0 "$p" 2>/dev/null || { rm -f "$f"; continue; }; [ "$f" -ot "$PD/$$" ] && older=1; done
+    [ $older = 0 ] && break
+    flock -u 9; sleep 3; continue
+  fi
+  if [ $AGED = 0 ] && [ $(( $(date +%s) - W0 )) -gt ${AGE_S:-3600} ]; then AGED=1; echo $$ > $PD/$$; echo "[devjob] aged into priority ($NAME)" >&2; flock -u 9; continue; fi
   live=0; for f in $PD/*; do [ -e "$f" ] || continue; kill -0 "$(basename $f)" 2>/dev/null && live=1 || rm -f "$f"; done
   [ $live = 0 ] && break
   flock -u 9; sleep 3
