@@ -171,6 +171,16 @@ def cross(args, mesh, st, ds, B):
     last line). Checks: the device positions advance as tracked, the head's logits stay finite."""
     VB = 1024
     dpv = VB // 128  # device blocks per vLLM block
+    from models.autoports.qwen_qwen4_35b_a3b.tt.mk import far_stage as FS
+    from models.autoports.qwen_qwen4_35b_a3b.tt.mk.fabric_ar import read_words
+
+    def ar_gen():  # all-reduce iterations so far: the persistent GEN words (7 / 8 / 9) of every lane sync block
+        g = set()
+        for t in FS._SYNC.values():
+            for w in read_words(t, FS.MK_SYNC_WORDS):
+                g |= {int(w[l, k]) for l in range(w.shape[0]) for k in (7, 8, 9)}
+        return sorted(g)
+
     pos0 = [int(v) for v in args.cross_pos.split(",")]
     na = len(pos0)
     assert na <= B, f"--cross-pos has {na} rows > B {B}"
@@ -195,8 +205,10 @@ def cross(args, mesh, st, ds, B):
     ttnn.synchronize_device(mesh)
     dev = st.decode.get(0)
     cur = [int(dev[u, HS.S_POS]) for u in range(na)]
+    g0 = ar_gen()
     print(f"[cross] B {B}, active rows {na} at {pos0} -> after run + capture {cur}; vLLM blocks visible "
-          f"{[have[u] for u in range(na)]}", flush=True)  # fmt: skip
+          f"{[have[u] for u in range(na)]}; all-reduce GEN {g0}", flush=True)  # fmt: skip
+    gprev, sprev = max(g0), 0
     ok, reloads, t0 = True, 0, time.time()
     for s in range(args.cross_steps):
         new = [u for u in range(na) if cur[u] // VB + 1 > have[u]]  # this step writes position cur[u]
@@ -219,8 +231,12 @@ def cross(args, mesh, st, ds, B):
             fin = bool(torch.isfinite(out).all()) if out is not None else True
             good = got == cur and all(v == 0xFFFFFFFF for v in idle) and fin
             ok &= good
+            gs = ar_gen()
+            per = (max(gs) - gprev) / max(1, s + 1 - sprev)
+            gprev, sprev = max(gs), s + 1
             print(f"[cross] step {s + 1}: {time.time() - t0:.1f} s, device pos {got} (expected {cur}), idle rows "
-                  f"{'-1' if all(v == 0xFFFFFFFF for v in idle) else idle}, logits finite {fin}{'' if good else '  BAD'}",
+                  f"{'-1' if all(v == 0xFFFFFFFF for v in idle) else idle}, logits finite {fin}, all-reduce GEN {gs} "
+                  f"({per:.2f} per step, {max(gs) / 2**23:.4f} x 2^23){'' if good else '  BAD'}",
                   flush=True)  # fmt: skip
     ds.release()
     print(f"[cross] {'PASS' if ok else 'FAIL'}: {args.cross_steps} steps, {reloads} page-table reloads, "

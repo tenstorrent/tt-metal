@@ -197,6 +197,54 @@ def run_b(mesh, B, args):
     return ok, dict(sched=ar.sched, crit_us=crit, phases=med, pass_=ok)
 
 
+def soak(mesh, B, args):
+    """--soak N: N all-reduce iterations back to back (trace replays of --soak-per-trace launches, no sync between),
+    to look for a counter / fabric wrap (e.g. 2^23 iterations: the served decode hang after ~102.3K steps x 82
+    all-reduces). Every --soak-every iterations: sync, the result vs the reference partials (x unchanged: the same sum
+    every launch) and the persistent GEN words vs the iteration count; a stall shows as the last progress line."""
+    import time
+
+    torch.manual_seed(B)
+    ws = [torch.randn(K, N) / K**0.5 for _ in range(4)]
+    tr = tiny_rows_for(B) if args.tiny else (16 if B <= 16 else 32)
+    x = torch.randn(B, K).bfloat16().float()
+    xt = x_tensor(mesh, x, tr)
+    prog_ref, mv_ref, prog, ar, mv, sink, res = build(mesh, B, ws, xt, sched=args.sched, probe=False, tiny=args.tiny)
+    prog_ref.run()
+    parts = [mv_ref.result(c, B) for c in range(4)]
+    prog.run()
+    ttnn.synchronize_device(mesh)
+    ok = check("soak: first launch", results(ar, res, B), parts)
+    n = 1
+    tid = ttnn.begin_trace_capture(mesh, cq_id=0)
+    try:
+        for _ in range(args.soak_per_trace):
+            prog.run()
+    finally:
+        ttnn.end_trace_capture(mesh, tid, cq_id=0)
+    every = max(args.soak_every // args.soak_per_trace, 1) * args.soak_per_trace
+    print(f"[soak] B={B}: {args.soak} iterations, {args.soak_per_trace} per replay, check every {every}", flush=True)
+    t0 = time.time()
+    while n < args.soak:
+        for _ in range(every // args.soak_per_trace):
+            ttnn.execute_trace(mesh, tid, cq_id=0, blocking=False)
+        n += every
+        ttnn.synchronize_device(mesh)
+        good = check(f"soak at {n}", results(ar, res, B), parts)
+        w = lane_words(ar)
+        gens = sorted({int(t[l, k]) for t in w for l in range(ar.L) for k in (7, 8, 9)})
+        exp = (n + args.gen0) & 0xFFFFFFFF
+        good &= gens == [exp]
+        ok &= good
+        print(f"[soak] {n} iterations ({n / 2**23:.3f} x 2^23), {time.time() - t0:.1f} s, "
+              f"{(time.time() - t0) / n * 1e6:.2f} us/iteration, GEN {gens} expected [{exp}]"
+              f"{'' if good else '  BAD'}", flush=True)  # fmt: skip
+    ttnn.release_trace(mesh, tid)
+    args.gen0 += n
+    print(f"[soak] B={B}: {'PASS' if ok else 'FAIL'} after {n} all-reduce iterations", flush=True)
+    return ok, dict(soak=n, pass_=ok)
+
+
 def chain(mesh, B, R, use_ar, sched, launches, mhz):
     """R x (matvec 2048x2048 bf4 -> [all-reduce | local hand-off] -> x broadcast of the result) in one program; the
     steady-state period per link of the chain, from the readers' matvec-end marks (one chip clock: no cross-chip
@@ -260,12 +308,21 @@ def main():
     ap.add_argument("--ar-first", action="store_true")
     ap.add_argument("--tiny", action="store_true", help="tiny [TR, 32] activation tiles (TR = B rounded up to 2^k)")
     ap.add_argument("--chain", type=int, default=0, help="R > 2: chain timing (period with / without all-reduce)")
+    ap.add_argument("--soak", type=int, default=0, help="N all-reduce iterations back to back (wrap / fabric soak)")
+    ap.add_argument("--soak-every", type=int, default=500000)
+    ap.add_argument("--soak-per-trace", type=int, default=500)
+    ap.add_argument("--trace-mb", type=int, default=1)
     args = ap.parse_args()
     args.gen0 = 0
-    mesh = open_mesh("torus", trace_region_size=1 << 20)
+    mesh = open_mesh("torus", trace_region_size=args.trace_mb << 20)
     allok, out = True, {}
     try:
         for B in [int(v) for v in args.bs.split(",")]:
+            if args.soak:
+                ok, r = soak(mesh, B, args)
+                allok &= ok
+                out[B] = r
+                continue
             if args.chain:
                 if args.ar_first:
                     chain(mesh, B, args.chain, True, args.sched, 1, args.mhz)

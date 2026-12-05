@@ -1,6 +1,6 @@
 #!/bin/bash
-# Decode-hang repro for the served gpqa_cut8_172k stop (B=8, 3 active rows, ~102.4K, page-table reloads): the
-# vLLM-block crossing cases first (test_decode_stack --cross-pos), then fixed-position traced timing at long context.
+# Decode-hang repro for the served gpqa_cut8_172k stop (B=8, 3 active rows, ~102.4K, page-table reloads): a 9.5M
+# all-reduce iteration soak (2^23 lead) first, then the vLLM-block crossing cases (test_decode_stack --cross-pos), then fixed-position traced timing at long context.
 # A stall monitor runs live tt-triage once per case when the case prints nothing for STALL_S (default 120 s, under
 # devjob's HANG_S 300), so the dump shows which RISC waits on what before the watchdog kills the job.
 # Run from the repo root under devjob:
@@ -48,6 +48,11 @@ run_case() {  # name, command...: the case's output goes to the job log (devjob'
   return $rc
 }
 
+# all-reduce iteration count, not position: the served stop came at ~82 all-reduces/step x 102.3K steps = 2^23. One
+# fabric all-reduce program (test_mk_far, B 8 tiny) STEP_AR_N (default 9.5M) times back to back, progress + result /
+# GEN check every 0.5M; ~2-5 min
+STEP_AR_N=${STEP_AR_N:-9500000}
+run_case STEP_AR python -m $M.test_mk_far --bs 8 --tiny --soak "$STEP_AR_N" --soak-every 500000 --soak-per-trace 500 --trace-mb 64
 run_case CROSS_B8 $CROSS --B 8; c8=$?
 run_case CROSS_B3 $CROSS --B 3; c3=$?
 run_case HANG_B8_100000 $FIXED --B 8 --time-pos 100000
