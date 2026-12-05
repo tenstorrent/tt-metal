@@ -808,8 +808,11 @@ earlier in the same program); NCRISC waits, then releases the TRISC through a 1-
   Audit of the default configs (tools/mv_owner_audit.py, paper): rpb 3 at B 1 / 8 / 16 / 32, GDN and QSA layers and
   the head (mix GR + lm_head): NO reader has owner -> complete-only -> format change. Where it would bite: any rpb
   (or matvec shape) that makes the GR W_up complete-only on a reader that owned in W_down: rpb 4 at every B (GDN /
-  QSA: every attn and mlp read; head at B 1); also any new matvec inserted after an owner-producing one. Not
-  modelled: PLE program, branch-sharded GR. Prefill does not use matvec.hpp (ttnn.matmul).
+  QSA: every attn and mlp read; head at B 1); also any new matvec inserted after an owner-producing one. Also
+  modelled, clean at rpb 3 for every B: the PLE program (pl_gather [512, 2048], pl_key [2048, 8192], pl_val [2048,
+  2048], all bf8) and the head's hd_xchg; the branch-sharded GR (W_down [2048, 260] / W_up [256, 2048] per chip; not
+  the stack default: decode.py builds GrStream(mesh, B, cores), sharded=False) is clean at rpb 3 and exposed at rpb 4
+  like the replicated one. Prefill does not use matvec.hpp (ttnn.matmul).
 - All-reduce latency in the layer (tests/time_ring_sweep.py QMK_PERCHIP=1: per chip, aligned on each chip's ar_attn
   end; layers 0 and 2, PASS). "moe_ar 7.6 vs ar_attn 3.0 µs" is a measurement artifact: in test_mk_layer chip c+1
   launches ~160 µs after chip c (chips 1-3 end out_proj 161 / 318 / 475 µs before their ar_attn result), so ar_attn

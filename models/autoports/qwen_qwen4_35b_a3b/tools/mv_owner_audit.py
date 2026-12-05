@@ -3,8 +3,8 @@
 """Paper audit (no device) for the matvec owner-state hazard (doc/MK_DESIGN.md, rpb 4): per reader of each layer /
 head program, an owner add followed by >= 1 complete-only matvec and then a matvec of another weight / output
 format. Mirrors Matvec._split (nc from 4/2/1 dividing nt, first without split) and the owner rule; models the
-replicated GR (x_local at B >= 8), in_proj / qkv_proj / out_proj / router, mix GR + lm_head. Not modelled: PLE,
-branch-sharded GR. Usage: python tools/mv_owner_audit.py"""
+replicated GR (x_local at B >= 8), in_proj / qkv_proj / out_proj / router, mix GR + lm_head. The PLE program and the
+branch-sharded GR (GrStream(sharded=True), not the stack default) are modelled too. Usage: python tools/mv_owner_audit.py"""
 
 
 def split(K, N, R, xg_nt=None):
@@ -29,7 +29,9 @@ def split(K, N, R, xg_nt=None):
     return cls
 
 
-def gr(xl, inject=True):
+def gr(xl, inject=True, sh=False):
+    if sh:  # branch-sharded GR (GrStream(sharded=True)): chip c W_down rows of branch c [2048, 260], W_up its 2048 cols
+        return [("down", 2048, 260 if inject else 256, None, "bf16", "fp32"), ("up", 256, 2048, None, "bf16", "fp32")]
     nd = 9 if inject else 8
     down = (2048, 4 * nd * 32, nd) if xl else (8192, nd * 32 - (0 if inject else 0), None)
     if not xl and inject:
@@ -39,19 +41,30 @@ def gr(xl, inject=True):
     return [("down", *down, "bf16", "fp32"), ("up", 256, 8192, None, "bf16", "fp32")]
 
 
-def layer(kind, xl):
-    p = [("attn_" + n, *a) for n, *a in gr(xl)]
+def layer(kind, xl, sh=False):
+    p = [("attn_" + n, *a) for n, *a in gr(xl, sh=sh)]
     p.append(
         ("in_proj", 2048, 3088, None, "bf8", "bf16") if kind == "gdn" else ("qkv_proj", 2048, 2464, None, "bf8", "fp32")
     )
     p.append(("out_proj", 1024, 2048, None, "bf8", "bf16"))
-    p += [("mlp_" + n, *a) for n, *a in gr(xl)]
+    p += [("mlp_" + n, *a) for n, *a in gr(xl, sh=sh)]
     p.append(("router", 2048, 257, None, "bf16", "fp32"))
     return p
 
 
-def head(xl):
-    return [("mix_" + n, *a) for n, *a in gr(xl, inject=False)] + [("lm_head", 2048, 62080, None, "bf8", "bf16")]
+def head(xl, sh=False):
+    return [("mix_" + n, *a) for n, *a in gr(xl, inject=False, sh=sh)] + [
+        ("lm_head", 2048, 62080, None, "bf8", "bf16"),
+        ("hd_xchg", 512, 2048, None, "bf8", "bf16"),
+    ]
+
+
+def ple():  # the PLE program (add_ple, glue "sfpu" default): gather (FarMatvec [512, 2048]), key [2048, 8192], value
+    return [
+        ("pl_gather", 512, 2048, None, "bf8", "bf16"),
+        ("pl_key", 2048, 8192, None, "bf8", "fp32"),
+        ("pl_val", 2048, 2048, None, "bf8", "fp32"),
+    ]
 
 
 def audit(prog, R):
@@ -86,9 +99,18 @@ def audit(prog, R):
 
 for R, tag in ((24, "rpb3"), (32, "rpb4")):
     for B, xl in ((1, False), (8, True), (16, True), (32, True)):
-        for name, prog in (("gdn", layer("gdn", xl)), ("qsa", layer("qsa", xl)), ("head", head(xl))):
+        progs = [
+            ("gdn", layer("gdn", xl)),
+            ("qsa", layer("qsa", xl)),
+            ("head", head(xl)),
+            ("ple", ple()),
+            ("gdn sh", layer("gdn", False, True)),
+            ("qsa sh", layer("qsa", False, True)),
+            ("head sh", head(False, True)),
+        ]
+        for name, prog in progs:
             h = audit(prog, R)
             print(
-                f"{tag} B={B} {name:4s} x_local={int(xl)}: {len(h)} readers at risk"
+                f"{tag} B={B} {name:7s} x_local={int(xl)}: {len(h)} readers at risk"
                 + (f": {sorted({x[0] for x in h})} e.g. {h[0][1]} -> {h[0][2]} -> {h[0][3]}" if h else "")
             )
