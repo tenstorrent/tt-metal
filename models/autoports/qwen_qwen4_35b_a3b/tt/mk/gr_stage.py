@@ -89,7 +89,13 @@ def _mat_to_stream(m: torch.Tensor) -> torch.Tensor:
 def gr_x_local(lay) -> bool:
     """the default W_down form of a (replicated) GR layout: x_local (x_land 2048 wide, 4 K-group partials) at HV 2 and
     from RB >= QMK_GR_XL_RB (8: B 5..16; x_land 8192 wide at TR 8 was 128 KB of the stack's lockstep L1). The weight
-    cache keys its W_down variants on it (weight_cache._layout_key)"""
+    cache keys its W_down variants on it (weight_cache._layout_key), so every override lives here: QMK_GR_XL = 0 / 1
+    forces it; QMK_GR_NOFF (the norm off the critical path) needs it at every RB"""
+    xl_env = os.environ.get("QMK_GR_XL")
+    if xl_env is not None:
+        return xl_env == "1"
+    if os.environ.get("QMK_GR_NOFF", "0") != "0":
+        return True
     return lay.HV == 2 or lay.RB >= int(os.environ.get("QMK_GR_XL_RB", 8))
 
 
@@ -429,8 +435,7 @@ def add_gr_read(b, name: str, stream: GrStream, w: GrWeights, *, wdtype: str = "
     # x_local W_down (matvec kgroups = 4, x_local): every reader computes one K group (2048 columns of n) and finds it
     # at x landing tile 0 -> x_land 2048 wide instead of 8192 (TR 32: 128 KB, not 512); the 4 partials are summed in
     # gr_mid. Default: gr_x_local (HV 2, RB >= 8); QMK_GR_XL = 0 / 1 overrides (RB 1: tiny tiles only)
-    xl_env = os.environ.get("QMK_GR_XL")
-    rd.xl = (gr_x_local(lay) and not rd.sh) if xl_env is None else (xl_env == "1")
+    rd.xl = gr_x_local(lay) and (not rd.sh or os.environ.get("QMK_GR_XL") == "1")  # the weight cache's key too
     assert not (rd.xl and rd.sh), "x_local is for the replicated GR (sharded: W_down has K 2048)"
     # RB 1: gr2_gsum / gr2_gsum_s fold the lane groups (gr_sfpu gr_gsum_rb1); tiny tiles (TR 1) only
     assert not rd.xl or RB >= 2 or tr == 1, "GR x_local at RB 1 needs tiny tiles (TR 1)"
