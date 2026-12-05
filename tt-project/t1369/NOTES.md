@@ -1,6 +1,6 @@
 # Task 1369: head-dip hold in the full-size forwards only (arm A), device rows
 
-State 2026-12-05 15:10 PST.
+State 2026-12-05 15:25 PST.
 
 ## Done
 - Branch `ttp/t1369-continue-head-dip-hold-that-keeps-motion`, head 9c0abb1b68b5 = ltx-rt 5a0f0eada81f + c483a076c3e5
@@ -15,15 +15,23 @@ State 2026-12-05 15:10 PST.
 
 ## How results arrive
 - After each job chain1369.sh runs post1369.sh v1t: measure1369.py post (raw export, head rows into
-  /home/smarton/fasth3/private/head-dip-rate/hold-A/rows) and rows1369.py euler|lcm (R1-R7 into
-  hold-A/rows-<block>.txt and .json; first-<block>.txt once both arms have the five seeds, sent as the FIRST note).
+  /home/smarton/fasth3/private/head-dip-rate/hold-A/rows), rows1369.py euler|lcm (R1-R7, the noise check, bgkept, chest
+  fur, the seconds split, into hold-A/rows-<block>.txt and .json; first-<block>.txt once both arms have the five seeds,
+  sent as the FIRST note; marker first-note.<block>.sent here), then pairs1369.sh <block> (pairs, 2x slow head window,
+  difference clip and opening sheet per seed under /home/smarton/fasth3/private/head-dip-rate/pairs-A/).
+  The chain's rc file appears only after these post steps.
+- dynamic_degree: `ttp detach score1369e` / `score1369l` run score1369.sh <block> dynamic_degree: each waits for
+  first-<block>.txt, then scores both arms' raw exports through harness/bin/fasth3-score --list and writes
+  hold-A/vb-<block>-dynamic_degree.txt (rc files score1369e.rc / score1369l.rc in run folder 4937).
+- rows1369.py and pairs1369.sh were dry-tested on task 1356's 2h against 2e clips (seeds 42, 44):
+  /home/smarton/fasth3/data/t1369/tmp/rowstest/ (the seconds split reconciles there: 13.36 of 13.36 s).
 - By hand: `harness/bin/fasth3-cpu bash tt-project/t1369/post1369.sh v1t`.
 
 ## Next step
-1. Read hold-A/rows-lcm.txt and rows-euler.txt. End condition (coordinator, 12:45 PST): A still ducks by R1 or loses
+1. Read hold-A/rows-lcm.txt, rows-euler.txt and vb-<block>-dynamic_degree.txt; look at the pairs (an AI look). End condition (coordinator, 12:45 PST): A still ducks by R1 or loses
    motion by R7 on 5 seeds -> no 10-seed job; pairs under /home/smarton/fasth3/private/head-dip-rate/pairs-A/ and the
    closing answer.
 2. R1 and R7 hold on the LCM block: `T1369_CAP=8 ttp detach chain1369ten --idle-ok "waits on the blx04 broker" -- bash
-   tt-project/t1369/both1369.sh ten`, then rows on 10 seeds, VBench through harness/bin/fasth3-score --list, default
+   tt-project/t1369/both1369.sh ten`, then rows on 10 seeds, VBench (`score1369.sh <block> - 42 43 44 45 46 47 48 49 50 51`), default
    for the one cell, landing.
 3. Reply once to sulphur's note fc39e85e0e4c5a23 with the rows; `ttp obligation receipt o497` when the answer exists.
