@@ -596,9 +596,10 @@ def _finish_layer(b: MkBuilder, h: LayerHandle, lw, stream: GrStream, rd_a, xo, 
     brows = b.batch if b.batch <= 16 else 32
     vbytes = 64 * brows if brows < 32 else 2048
     h.ybuf_a = b.l1_sharded(stream.cores, [1, 64 * vbytes // 4], "u32")
-    # each glue core reads only its own T column tiles of the result (gr_write_br): QMK_AR_SLICE=1 sends it only those
-    # (opt-in until validated; default: all 64 tiles to every glue core, B 32: 32 x 128 KB of lane writes per AR)
-    sl = stream.lay.T if not stream.sharded and os.environ.get("QMK_AR_SLICE", "0") == "1" else 0
+    # each glue core reads only its own T column tiles of the result (gr_write_br), so the lanes send it only those
+    # (B 32 layer 505 -> 426 us, B 8 211 -> 205 us; tie gate B 8 / 16 identical). QMK_AR_SLICE=0: all 64 tiles to every
+    # glue core (B 32: 32 x 128 KB of lane writes per AR)
+    sl = stream.lay.T if not stream.sharded and os.environ.get("QMK_AR_SLICE", "1") == "1" else 0
     h.ar_a = FabricAllReduceStage("ar_attn", ArOut(list(stream.cores), h.ybuf_a, sem_key="gr_y", slice_t=sl))
     h.mv_out = b.add(FarMatvec("out_proj", lw.w_out, xo, h.ar_a, wdtype=wdtype, fidelity=PROJ_FID))
     b.add(h.ar_a)
