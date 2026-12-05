@@ -62,6 +62,8 @@ near-tie flips, 0 rejected, KL mean 6.3e-4) and at B=16 (19 accepted, 0 rejected
 Versions: Claude Code 2.1.336, claude-opus-5-5, bringup-kit-v3.2, tt-metal base cc489da40e5, host qb2-120-p06t04,
 firmware 19.15.0.0. Run spec: run_spec.json (copy of bringup/run_spec.json).
 
+Served decode past 100K (ctx168k_20261205T1325, rev ac41f6bfec8, max_model_len 172032, one 120000-token prompt alone, 256 tokens decoded): 65.3 tok/s at B=8 and 58.2 tok/s at B=16 (server bucket B, one active row; TTFT 128 / 134 s for the 120K prefill). Served checks ALL PASS at both B in the same runs.
+
 Not yet measured: ctx 1048576 (KV pool holds ~822K tokens per chip set at 1 slot: the largest that fits replaces it); B=32 re-time after its fix; (B>1 with distinct tokens: measured above).
 Gap by part, B=1 4K (per program, measured | floor): GDN layer 123-129 | 42 us (x30: ~2.5 ms over), QSA layer 205 | 43
 us (x10: ~1.6 ms over), PLE 60 | 11 us (replicated projections; design floor 47; K-split not built: ~35 us/step for ~5 h),
@@ -292,6 +294,7 @@ fixed 03:35Z so run_cost.py can attribute items).
   the pools grow (doc/MK_DESIGN.md QSA).
 
 ## Known limits
+- Served ceiling max_model_len 172032 (the QSA prefill select scratch in L1 caps the context: 400K fails at init, `select scratch 628736 B per RISC`). The card's 393K is not servable. QSA_PF_LONG (58ba4ed36ca, opt-in) removes the cap; it is not served until its device gates pass. At 172032 the B=16 DRAM headroom is 0.088 GB at pool 655360, so the measured plan cuts the pool to 616448 tokens (B<=8: 656384).
 - Prefill output depends on the call chunk size at rounding level. Exact math is chunk-invariant, but rows are
   split across chips by chunk size, which changes the fp32 summation order of the reduce-scatter (first difference:
   L0 stream_mid, rel 2.6e-4). MoE top-k near-ties then flip and amplify it (40-layer last-token logits pcc 0.957 at
