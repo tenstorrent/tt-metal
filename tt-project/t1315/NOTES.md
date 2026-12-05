@@ -108,3 +108,11 @@ Old Eros card line: 8 steps Euler, shift 12/3: `olderos-card` = q7a e8. Shift is
 - Still running without a model run: `post1315b` (pid 3972144): VBench on 48 clips (`vb/list.txt`, none scored at
   05:15 PST), then the table, `log/post.done`, then one more pass that adds the q7ah rows by the chat's tool, and
   "loop done" in its log. Data folder limit for any further job: under 1145 G (05:08 PST update); none is planned.
+
+## Hand-off at 05:25 PST (run 4820)
+
+- result.json: status done, 13 cells (the 12 of the spec, `rawy-rows` as the two-clip agreement check of TABLE-BLUR.txt lines 176-177, plus `olderos-hifi`).
+- Obligation o496: progress and a milestone receipt (`rows-and-recommendation`) filed; it stays open for the VBench addendum.
+- VBench: `fasth3-score --list` sent the 48 clips to exabox CPUs at 05:10 PST (45 min limit inside the post loop); no row at 05:22 PST.
+- Follow-ups handed over: the addendum (VBench rows, chat-tool rows of job 730, closing receipt) and the note to sulphur with the two-pass
+  stream recipe once the split is settled (4+3 here against task 1316's 3+1).
