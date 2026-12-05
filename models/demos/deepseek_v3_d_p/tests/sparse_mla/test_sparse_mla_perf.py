@@ -68,24 +68,24 @@ MODES = ("untraced", "traced")
 # process per model). Each value is the mean over runs of that run's measurement: the fastest untraced sample, the
 # traced replay. Galaxy 4x4: the tray-half stage on the Galaxy CI hosts; K3.1 runs there in CI, GLM-5.3 has no CI leg.
 # Galaxy 4x4 subtorus: GLM-5.3 on the GLM chunked perf leg's 14 kW CI hosts; K3.1 has no CI leg, measured on a
-# subtorus-cabled Galaxy. GLM-5.3 Galaxy and Galaxy 4x4 subtorus entries: mean of three GLM chunked perf legs (dispatch
-# runs 46690757306, 46725684886, 46732415244; sparse KV dispatch). Then every entry re-centred for sparse SDPA KV
-# staging: scaled by (staging / main) measured on one Galaxy; LoudBox by the Galaxy 8x4 ratios.
+# subtorus-cabled Galaxy. GLM-5.3 Galaxy and Galaxy 4x4 subtorus, and K3.1 Galaxy and Galaxy 4x4: mean of CI runs on
+# the SC1 high-power legs. GLM-5.3 Galaxy 4x4, K3.1 Galaxy 4x4 subtorus and LoudBox: estimates scaled from one Galaxy;
+# LoudBox by the Galaxy 8x4 ratios.
 _TARGETS_MS = {
     "Galaxy": {
-        "kimi_k3_1": (2.32, 1.92, 5.85, 5.55),
-        "glm_5_3": (2.67, 1.87, 5.88, 5.36),
-        "glm_5_3-no_indexer": (1.56, 1.26, 1.66, 1.23),
+        "kimi_k3_1": (2.19, 1.82, 5.78, 5.47),
+        "glm_5_3": (2.37, 1.79, 5.98, 5.52),
+        "glm_5_3-no_indexer": (1.52, 1.16, 1.52, 1.16),
     },
     "Galaxy 4x4": {
-        "kimi_k3_1": (2.54, 2.32, 6.55, 6.26),
+        "kimi_k3_1": (2.27, 2.07, 6.26, 5.96),
         "glm_5_3": (2.49, 2.16, 6.41, 5.99),
         "glm_5_3-no_indexer": (1.93, 1.47, 1.72, 1.49),
     },
     "Galaxy 4x4 subtorus": {
         "kimi_k3_1": (2.42, 2.24, 6.04, 5.86),
-        "glm_5_3": (2.15, 1.83, 5.76, 5.36),
-        "glm_5_3-no_indexer": (1.45, 1.25, 1.49, 1.23),
+        "glm_5_3": (2.16, 1.83, 6.08, 5.71),
+        "glm_5_3-no_indexer": (1.32, 1.10, 1.35, 1.14),
     },
     "LoudBox": {
         # Mean across three runs with a populated, seeded synthetic prefix.
@@ -96,25 +96,26 @@ _TARGETS_MS = {
 }
 # Cases whose run-to-run spread on CI exceeds MARGIN[mode]: (case, box, scenario, mode) -> margin. GLM-5.3 shared layer,
 # subtorus long, untraced: the fastest of 10 measured 1.901 and 2.138 ms in two runs of the same commit's chunked perf leg.
-MARGIN_OVERRIDES = {("glm_5_3-no_indexer", "Galaxy 4x4 subtorus", "long", "untraced"): 0.10}
+# GLM-5.3 full layer, subtorus: CI hosts differ by more than MARGIN (up to ~13% apart); its targets are the mean across
+# hosts.
+MARGIN_OVERRIDES = {("glm_5_3-no_indexer", "Galaxy 4x4 subtorus", "long", "untraced"): 0.10} | {
+    ("glm_5_3", "Galaxy 4x4 subtorus", scenario, mode): 0.08 for scenario in ("warm", "long") for mode in MODES
+}
 # Real-data cases, gated on Galaxy 8x4 (the subtorus only reports), per case and layer: (untraced, traced) at 64k and
-# 512k; 128k and 256k only report. GLM-5.3: mean of the GLM chunked perf legs of dispatch runs 46690757306 and
-# 46732415244 (sparse KV dispatch), re-centred for sparse SDPA KV staging like _TARGETS_MS.
+# 512k; 128k and 256k only report. Mean of CI runs, as for the Galaxy entries of _TARGETS_MS.
 REAL_GATED = ("64k", "512k")
 _REAL_TARGETS_MS = {
     "glm_5_3": {
-        "L58-median": (2.61, 2.17, 6.30, 5.88),
-        "L42-max": (2.71, 2.21, 6.96, 6.53),
+        "L58-median": (2.51, 2.01, 6.27, 5.80),
+        "L42-max": (2.51, 2.02, 6.98, 6.52),
     },
     "glm_5_3-no_indexer": {
-        "L58-median": (1.79, 1.35, 1.85, 1.41),
-        "L42-max": (1.82, 1.41, 2.55, 2.18),
+        "L58-median": (1.58, 1.19, 1.69, 1.23),
+        "L42-max": (1.65, 1.23, 2.34, 1.95),
     },
-    # Measured on a Galaxy 8x4 (bh-glx-120-b07u02), scaled per scenario (warm -> 64k, long -> 512k) by the K3.1 synthetic
-    # gate's CI target / its time on that host; not yet on CI.
     "kimi_k3_1": {
-        "L31-median": (2.54, 2.23, 6.19, 5.89),
-        "L11-max": (2.65, 2.33, 6.28, 5.93),
+        "L31-median": (2.30, 2.00, 6.05, 5.70),
+        "L11-max": (2.42, 2.11, 6.10, 5.81),
     },
 }
 PERF_TARGETS_MS = {
