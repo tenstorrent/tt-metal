@@ -1,0 +1,81 @@
+{
+ "used": [
+  {
+   "id": "DS41-405",
+   "how": "G = 1 bank clusters each read all of x: predicted and then confirmed that extra clusters (fill) cost more than the columns a core they save",
+   "traced": true,
+   "cited": true
+  },
+  {
+   "id": "DS41-191",
+   "how": "wo_b / q_a stock configs already swept on the 11 x 10 grid: probed only configs above 88 cores instead of a full re-sweep",
+   "traced": false,
+   "cited": true
+  },
+  {
+   "id": "DS41-306",
+   "how": "DRAM-sharded wo_b / wq_b already measured slower: not re-probed",
+   "traced": null,
+   "cited": true
+  },
+  {
+   "id": "DS41-175",
+   "how": "no single-card sweep on the Galaxy: the probe runs on the resident runner's mesh",
+   "traced": false,
+   "cited": true
+  },
+  {
+   "id": "DS41-390",
+   "how": "fill keeps block_w (the K order), so the probe checked bit-identity vs shipped per config (all 0)",
+   "traced": false,
+   "cited": true
+  },
+  {
+   "id": "DS41-505",
+   "how": "recorded a queued wall a call next to rt device us; it exposed that q_a's walls are host dispatch, not device",
+   "traced": false,
+   "cited": true
+  },
+  {
+   "id": "DS41-382",
+   "how": "layouts planned on the matmul-capped grid (grid=max_grid)",
+   "traced": true,
+   "cited": true
+  }
+ ],
+ "contradicted": [],
+ "missing": [
+  "WD.1's '53-70 % of the DRAM floor, 80-88 cores of 110' framing for the attention matmuls: the 80-88 cores come from the bank layouts' geometry (one grid row / 2-row band a bank on an 11-wide grid), and FIX.42's no-weight floor (0.77x) already said a config cannot win the gap; an entry tying the core counts to the layout geometry would have saved this pick (now DS41-510)"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "done",
+   "evidence": "no padding or inflated work: gmm_bank.plan(fill=True) splits the real column tiles unevenly (column_split) over the extra cores, every tile once (CPU check of regions(): every tile placed once); probe tests/perf/test_as1_attn_mm_probe.py"
+  }
+ ],
+ "cited_only": [
+  "DS41-510"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "AS.1",
+  "role": "perf",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-05T09:54:07",
+  "head": "8e75b6c0420",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/pending/hp1.py",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/pending/mp2.py",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/AS.1.perf.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/probes/AS.1.json",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_as1_attn_mm_probe.py",
+   "ttnn/ttnn/bringup/ds41/grouped_matmul/CHANGELOG.md",
+   "ttnn/ttnn/bringup/ds41/host/gmm_bank.py"
+  ]
+ }
+}

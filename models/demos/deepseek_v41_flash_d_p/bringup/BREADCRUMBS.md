@@ -1332,3 +1332,66 @@ variants with clear_program_cache in one process. Run one env variant a process.
 MHCP_SITES=ffn,attn MHCP_FAST=v2 MHCP_PORTS=beyond MHCP_T=256 MHCP_CALLS=4 scripts/run_safe_pytest.sh --run-all models/demos/deepseek_v41_flash_d_p/tests/perf/test_mhc_post_probe.py
 ```
 Row table: `scripts/run_safe_pytest.sh --run-all models/demos/deepseek_v41_flash_d_p/tests/perf/test_mp1_mhc_post_probe.py`.
+
+## AS.1 perf (attempt 1): attention matmuls re-swept on the Galaxy up to 110 matmul cores (ATTN_MM_SWEEP)
+
+- perf_guide read. Expected saving per chunk, written before any device run: device -0.3..-0.8 ms (wq_b -15..-25 us a
+  call x 20 from the bank path on 110 instead of 88 cores, columns a core 12 -> 10; wo_a -0..-10 us x 20; wo_b and q_a
+  ~0: DS41-191 / DS41-306 / PB.MM256 already swept their stock configs on the 11 x 10 grid, and their 80-88 cores come
+  from Mt = 8 / Nt = 160 / 56 tile geometry, not from a missed config); host 0 (configs and layouts are fixed at load).
+  Below the brief's -1.5..-2.5 ms: FIX.42's stub numbers say wq_b's no-weight floor is 0.77x of the stock call, so
+  "53-70 % of the DRAM floor" does not mean that 30-47 % can be won back with configs.
+- Why 80-88 cores today: the bank layouts (gmm_bank.plan) put one grid row (row / rect, <= 11 wide) or one 2-row band
+  (<= 10 a bank on the 11-wide grid) under each of the 8 DRAM banks, so 8 x 11 = 88 is the most they can use; rows
+  8-9 of the 11 x 10 matmul grid stay idle. New: plan(fill=True) hands those free rows to the banks as extra one-row
+  clusters (own rectangle, own x sender), up to MAX_WORKER_CORES (110). A bank's columns are spread over all its
+  cores; the K order (block_w) and tiles stay the same, so outputs should stay bit-identical.
+- Probe first (F340): tests/perf/test_as1_attn_mm_probe.py (mesh only, no model): shipped vs fill (wq_b, wo_a) and
+  >88-core stock configs (wo_b, q_a) at 256 / 160 rows; rt device us, queued wall a call, diff vs shipped, repeat.
+- Loads: none ("needs no model: an op probe on the resident runner's held mesh, fixed-seed bfp8 tensors of the real
+  shapes"). 1 device open (the runner was down), 0 model loads, 1 probe run of 2 min.
+- Probe (8x4, rt slowest chip, min of 2 x 20 calls; queued wall over 50 calls; us; every candidate repeat 0, and
+  diff vs shipped 0, i.e. bit-identical):
+
+  | site, rows | shipped dev / wall | best candidate (dev) | dev x |
+  |---|---|---|---|
+  | wq_b 256 | 203.5 / 220.9 (bank rect 11, 88 cores) | fill_rect bw4 d3 wi2 203.4 (110 cores; wall 224.1) | 1.00 |
+  | wq_b 160 | 152.8 / 161.9 (bank row 11) | fill_rect bw4 d4 wi1 175.1 | 1.15 |
+  | wo_a 256 | 130.3 / 143.7 (bank band 10, 80 cores) | fill_row d2 wi1 185.1 | 1.42 |
+  | wo_a 160 | 111.2 / 119.1 | fill_rect d4 wi2 148.4 | 1.34 |
+  | wo_b 256 | 156.9 / 175.7 (1D, 80 cores) | minimal M1 K8 N8 226.9 (110 cores) | 1.45 |
+  | wo_b 160 | 137.2 / 150.7 | minimal M1 K8 N8 227.0 | 1.65 |
+  | q_a 256 | 50.2 / 91.4 (2D 10x8) | 2d 7x8 pn8 63.7 | 1.27 |
+  | q_a 160 | 44.3 / 89.6 (1D) | 2d 7x5 pn8 62.1 | 1.40 |
+
+  q_a's queued walls (~86-91 us for a 44-75 us op) are host dispatch on 32 chips, so device time decides there. The
+  probe's 2D wo_b rows were refused (my out subblock 1x5 > 4 DEST tiles at fp32); P.81 measured wo_b's 2D variants
+  slower before (0.168 vs 0.142 ms), so I did not re-run them.
+- Verdict no_gain (results/probes/AS.1.json): 110 cores add clusters whose senders each read all of x, and far
+  clusters read across the chip; 80-88 cores is the optimum of these layouts (DS41-510; DS41-405 / DS41-191 /
+  DS41-306 hold). No ATTN_MM_SWEEP Setting was added and no model code changed (nothing to switch on). No model-level
+  cells were run: no candidate is faster at op level, so the on side would equal the off side. No accuracy run and no
+  gate --check (F340: no_gain stops the pick).
+- Tree: ttnn/ttnn/bringup/ds41/host/gmm_bank.py plan(fill=True) (default False; the orchestrator reverts it),
+  the grouped_matmul CHANGELOG entry, the probe test (it runs without `fill` too: _fill_plan).
+- Per-chunk values (rule 20): none touched; a bank layout is a load-time constant of the rows a chip.
+- Core map (rule 18) of the probed layouts: fill = 110 cores, all matmul (8 bank rows x 11 + 22 cores of rows 8-9);
+  shipped 88 (wq_b) / 80 (wo_a, wo_b, q_a).
+- Re-run: `python -m models.demos.common.bringup.resident submit --spec $BRINGUP_SPEC --cmd "scripts/run_safe_pytest.sh
+  --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/perf/test_as1_attn_mm_probe.py"` (~2 min;
+  AS1_SITES / AS1_ROWS narrow it).
+
+## AS.1 perf (attempt 2): no_gain re-recorded, no new device run
+
+- Attempt 1 was refused only for `ledgers/galaxy_8x4-full/pending/hp1.py` and `mp2.py`. Those are ledger patches the
+  overseer queued at 09:53 (HP.1 / MP.2 tasks, "apply when no orchestrator runs"), not written by the agent.
+  Attempt 2 did not touch them. They were gone from the tree by the end of attempt 2 (removed outside this agent; no command of this attempt deletes files).
+- Code is unchanged since attempt 1's probe run: HEAD is 8e75b6c0420, and gmm_bank.py was last edited at 09:47, before
+  the run. Rule 22 / F31 say not to run it twice, so attempt 1's op numbers (table above) were re-recorded as
+  results/probes/AS.1.json with verdict no_gain (attempt 2). Loads: none. Device runs: none.
+- Bandwidth check, the bfp8 weight bytes against the measured call times: wo_b 44.6 MB in 157 us (~284 GB/s), wo_a
+  35.7 MB in 130 us, and wq_b at 160 rows 44.6 MB in 153 us are already at the chip's DRAM peak. Only wq_b at 256 rows
+  (203.5 us) has ~40 us a call of headroom, about 0.8 ms a chunk, and 110 cores did not close it (fill 203.4 us).
+  Anything beyond configs (LoFi, a grid-wide x multicast for the bank path, DS41-405) is outside this pick's
+  "configs only" scope.
+- Per-chunk values (rule 20): none touched. No ATTN_MM_SWEEP Setting was added, since nothing gained.

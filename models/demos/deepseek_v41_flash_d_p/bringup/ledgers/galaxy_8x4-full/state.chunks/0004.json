@@ -1,4 +1,45 @@
 {
+ "AS.1": {
+  "ab_pending": null,
+  "agent": {
+   "defs": {
+    "models/demos/common/bringup/agents/bringup-engineer.md": {
+     "blob": "9a7ec507652afc0b129fe364cbae8eb9c667bea5",
+     "dirty": false
+    },
+    "models/demos/common/bringup/briefs/brief.md": {
+     "blob": "a72ff1beb2fa0ffd78ba8438f67599c498d8554b",
+     "dirty": false
+    },
+    "models/demos/common/bringup/briefs/roles.yaml": {
+     "blob": "45ffec23dea69c2d74406d3237b3af755059a512",
+     "dirty": false
+    }
+   },
+   "model": "claude-opus-5-5",
+   "session_id": "d3e8dd4d-b1d6-4fcb-b7ef-dcf788f77a80"
+  },
+  "attempt": 2,
+  "history": [
+   {
+    "status": "REJECTED",
+    "t": "2026-12-05T09:56:50",
+    "why": "no gain at probe"
+   }
+  ],
+  "probe": {
+   "attempt": 2,
+   "record": "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/probes/AS.1.json",
+   "verdict": "no_gain"
+  },
+  "reason": [
+   "no gain at probe: Attempt 2 re-records attempt 1's op probe (same HEAD 8e75b6c0420, same gmm_bank.py and probe code; attempt 1 was refused only for two overseer ledger patches under pending/, not for its result; rule 22: not re-measured). 8x4, resident runner, mesh only, 0 model loads; rt profiler slowest chip, min of 2 x 20 calls, queued wall over 50 calls; every candidate bit-identical to shipped and repeat 0. No config at the model's real shapes beats the shipped one at 256 or 160 rows a chip: wq_b / wo_a on 110 cores (gmm_bank.plan fill: grid rows 8-9 as extra one-row clusters) are equal or slower (wq_b 256 203.5 -> 203.4, 160 152.8 -> 175.1; wo_a 130.3 -> 185.1 / 111.2 -> 148.4) because every extra cluster's sender reads all of x across the chip (DS41-405, DS41-510); wo_b minimal_matmul on 110 cores 1.45-1.65x slower; q_a 2D alternatives 1.27-1.40x slower. Against the bfp8 weight bytes, wo_b (44.6 MB in 157 us, ~284 GB/s), wo_a (35.7 MB in 130 us) and wq_b at 160 rows (152.8 us) already run at the chip's DRAM peak; the only gap left is wq_b at 256 rows (~40 us a call), which 110 cores do not close. Expected saving 0, so no model-level cells were run (there is nothing to switch on).",
+   "probe record models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/probes/AS.1.json; reverted 2 files, kept 6 (evidence)"
+  ],
+  "role": "perf",
+  "status": "REJECTED",
+  "waiting": null
+ },
  "MP.1": {
   "ab_pending": null,
   "agent": {

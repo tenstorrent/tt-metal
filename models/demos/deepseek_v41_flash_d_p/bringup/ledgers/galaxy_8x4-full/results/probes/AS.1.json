@@ -1,0 +1,54 @@
+{
+ "task": "AS.1",
+ "attempt": 2,
+ "key": "f5a070709207c410",
+ "verdict": "no_gain",
+ "evidence": "Attempt 2 re-records attempt 1's op probe (same HEAD 8e75b6c0420, same gmm_bank.py and probe code; attempt 1 was refused only for two overseer ledger patches under pending/, not for its result; rule 22: not re-measured). 8x4, resident runner, mesh only, 0 model loads; rt profiler slowest chip, min of 2 x 20 calls, queued wall over 50 calls; every candidate bit-identical to shipped and repeat 0. No config at the model's real shapes beats the shipped one at 256 or 160 rows a chip: wq_b / wo_a on 110 cores (gmm_bank.plan fill: grid rows 8-9 as extra one-row clusters) are equal or slower (wq_b 256 203.5 -> 203.4, 160 152.8 -> 175.1; wo_a 130.3 -> 185.1 / 111.2 -> 148.4) because every extra cluster's sender reads all of x across the chip (DS41-405, DS41-510); wo_b minimal_matmul on 110 cores 1.45-1.65x slower; q_a 2D alternatives 1.27-1.40x slower. Against the bfp8 weight bytes, wo_b (44.6 MB in 157 us, ~284 GB/s), wo_a (35.7 MB in 130 us) and wq_b at 160 rows (152.8 us) already run at the chip's DRAM peak; the only gap left is wq_b at 256 rows (~40 us a call), which 110 cores do not close. Expected saving 0, so no model-level cells were run (there is nothing to switch on).",
+ "op": [
+  {
+   "case": "wq_b 256 rows (bank fill_rect bw4 d3 wi2, 110 cores)",
+   "off_ms": 0.20354,
+   "on_ms": 0.2034
+  },
+  {
+   "case": "wq_b 160 rows (bank fill_rect bw4 d4 wi1)",
+   "off_ms": 0.15279,
+   "on_ms": 0.17514
+  },
+  {
+   "case": "wo_a 256 rows (bank fill_row d2 wi1)",
+   "off_ms": 0.13033,
+   "on_ms": 0.18506
+  },
+  {
+   "case": "wo_a 160 rows (bank fill_rect d4 wi2)",
+   "off_ms": 0.11117,
+   "on_ms": 0.14838
+  },
+  {
+   "case": "wo_b 256 rows (minimal M1 K8 N8, 110 cores)",
+   "off_ms": 0.15688,
+   "on_ms": 0.22693
+  },
+  {
+   "case": "wo_b 160 rows (minimal M1 K8 N8)",
+   "off_ms": 0.13724,
+   "on_ms": 0.22703
+  },
+  {
+   "case": "q_a 256 rows (2d 7x8 pn8)",
+   "off_ms": 0.05015,
+   "on_ms": 0.06367
+  },
+  {
+   "case": "q_a 160 rows (2d 7x5 pn8)",
+   "off_ms": 0.04431,
+   "on_ms": 0.06213
+  }
+ ],
+ "model": [],
+ "tests": [
+  "models/demos/deepseek_v41_flash_d_p/tests/perf/test_as1_attn_mm_probe.py"
+ ],
+ "written": "2026-12-05T09:55:30"
+}

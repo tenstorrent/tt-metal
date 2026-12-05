@@ -1,0 +1,55 @@
+{
+ "used": [
+  {
+   "id": "DS41-510",
+   "how": "attempt 1's 110-core fill result: no re-sweep of the bank layouts, the no_gain verdict re-recorded",
+   "traced": null,
+   "cited": true
+  },
+  {
+   "id": "DS41-405",
+   "how": "explains why extra clusters do not pay (each sender reads all of x); the only remaining gap (wq_b 256) needs a grid-wide x multicast, out of a configs-only pick",
+   "traced": false,
+   "cited": true
+  },
+  {
+   "id": "DS41-191",
+   "how": "wo_b / q_a stock configs already at their optimum under the cap: no further config sweep",
+   "traced": true,
+   "cited": false
+  },
+  {
+   "id": "DS41-306",
+   "how": "DRAM-sharded weights already measured slower: not re-probed",
+   "traced": null,
+   "cited": false
+  }
+ ],
+ "contradicted": [],
+ "missing": [
+  "an orchestrator note that overseer-queued ledger patches (ledgers/<box>/pending/*.py) written during an agent's attempt are attributed to the agent's diff (attempt 1 failed on hp1.py / mp2.py it did not write)"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "done",
+   "evidence": "no padding or inflated work: the probed fill layouts split the real column tiles over the extra cores, every tile once (attempt 1); attempt 2 adds no code"
+  }
+ ],
+ "cited_only": [],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "AS.1",
+  "role": "perf",
+  "attempt": 2,
+  "agent": "bringup-engineer",
+  "t": "2026-12-05T09:56:49",
+  "head": "8e75b6c0420",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/AS.1.perf.2.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/probes/AS.1.json"
+  ]
+ }
+}
