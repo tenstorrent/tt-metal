@@ -833,13 +833,14 @@ class Ideogram4Pipeline(PipelineAPIMixin):
 
         return step_fn
 
-    def _free_size_state(self, st: _SizeState, sb: _SeqBuffers | None) -> None:
+    def _free_size_state(self, st: _SizeState) -> None:
         for t in (st.z, st.cos, st.sin, st.img_mask, st.idx, st.uncond_logical_n):
             ttnn.deallocate(t)
-        if sb is not None:
-            for t in (sb.llm, sb.cond_llm_mask, sb.uncond_llm_mask, sb.token_bias):
-                if t is not None:
-                    ttnn.deallocate(t)
+
+    def _free_seq_buffers(self, sb: _SeqBuffers) -> None:
+        for t in (sb.llm, sb.cond_llm_mask, sb.uncond_llm_mask, sb.token_bias):
+            if t is not None:
+                ttnn.deallocate(t)
 
     def _check_size(self, width: int, height: int) -> None:
         # The latent grid is (height, width) // (patch*ae); a non-divisible size would silently
@@ -970,7 +971,9 @@ class Ideogram4Pipeline(PipelineAPIMixin):
         with ccl_scope:
             if temporary:
                 st = self._build_size_state(width, height)
+                ccl_scope.callback(self._free_size_state, st)
                 sb = self._build_seq_buffers(st.padded_len)
+                ccl_scope.callback(self._free_seq_buffers, sb)
             else:
                 sb = self._seq_buffers[st.padded_len]
 
@@ -1036,8 +1039,6 @@ class Ideogram4Pipeline(PipelineAPIMixin):
 
             on_event(SectionStart("vae"))
             decoded = self.decode_stage.decode(st.z, grid_h=st.grid_h, grid_w=st.grid_w)
-            if temporary:
-                self._free_size_state(st, sb)
         # [-1,1] float [B,3,H,W] -> list[PIL.Image] (VaeImageProcessor denorm+clamp), matching
         # the Flux1/QwenImage pipelines' return contract.
         images = self._image_processor.postprocess(decoded.float(), output_type="pil")
