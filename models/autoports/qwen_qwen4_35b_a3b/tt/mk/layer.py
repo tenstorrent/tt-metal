@@ -262,6 +262,25 @@ def _to_torch(t, *a, **kw):
 ttnn.get_device_tensors, ttnn.to_torch = _get_device_tensors, _to_torch  # readback of an ArenaView (debug / tests)
 
 
+class arena_exempt:
+    """with arena_exempt(b[, on]): b.l1_sharded(...) -- that tensor stays out of the L1 arena (signature-keyed pool
+    instead), e.g. one the host reads every step (ArenaView readback is a slow per-core copy). Costs its bytes on
+    every core on top of the arena (lockstep)."""
+
+    def __init__(self, b: MkBuilder, on: bool = True):
+        self.b, self.on = b, on
+
+    def __enter__(self):
+        if self.on:
+            self.b.state["arena_off"] = self.b.state.get("arena_off", 0) + 1
+        return self
+
+    def __exit__(self, *exc):
+        if self.on:
+            self.b.state["arena_off"] -= 1
+        return False
+
+
 def use_l1_pool(b: MkBuilder, pool: dict | None, extra=None):
     """layer programs run back to back, so their L1 scratch tensors (lockstep allocations: each would take its bytes on
     every core) can be shared: the n-th b.l1_sharded of this builder reuses pool[(n, signature)] when a program of the
@@ -308,7 +327,7 @@ def use_l1_pool(b: MkBuilder, pool: dict | None, extra=None):
         nbytes = {"bf16": 2, "bf8": 1}.get(dtype, 4)
         for v in shard_shape:
             nbytes *= int(v)
-        if arena is not None and nbytes >= arena.min_bytes:
+        if arena is not None and nbytes >= arena.min_bytes and not b.state.get("arena_off"):
             t, end = arena.view(cursor[0], cores, shard_shape, dtype, tile_rows, layout)
             arena.progs.setdefault(id(b), []).append((cursor[0], end - cursor[0], len(cores), list(shard_shape), dtype))
             cursor[0] = end
