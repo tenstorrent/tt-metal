@@ -272,9 +272,18 @@ At 4096: experts path 0.255, GR + inject 0.177, QSA 0.129, GDN 0.080, CCL 0.067,
   selected tokens per 128-query block 10.9K (vs 16K causal on average, 2.8M tokens / layer), per 32-query block 7.8K.
   Bounds per chip (1 kv head, K+V 1 KB / token, 512 GB/s): block-sparse 32x32 SDPA ~0.79 x 65.8 = ~52 ms; per-query
   gather 69 GB = 134 ms DRAM floor (rejected); per-128-query-block union gather 2.9 GB = 5.6 ms + 4.7 ms FPU ideal.
-  Today's no-mask full SDPA (79.5 ms) is K/V re-read bound (34 GB with q chunks of 128 per head). Pick: a fused causal
-  flash kernel with the selection bits applied in-kernel (no mask tiles), one K/V read per 4 q heads and 256-row q
-  chunks (~2 GB K/V, 7 ms FPU ideal; expected SDPA + mask 78-98 -> ~15-20 ms), then the union gather on top of it.
+  The stock SDPA already reads K/V once per KV head (non-causal calls always use the K/V forwarding chains, keyed by
+  KV head), so folding the 4 q heads into the sequence gains nothing; its no-mask full run (79.5 ms, ~55 TFLOP/s) is
+  compute / chain lock-step limited, and the lock-step chains are why the block map is ignored.
+- Stock SDPA knobs at 32K (qsa_pf_sdpa, SDPA ms, base 65.6): q / k chunks (256,256), (128,512), (256,512), (512,256),
+  (64,512), (512,512) do not fit (the op's static CBs need 1.7-4.2 MB of 1.57 MB L1 with d = 256 and a provided mask);
+  query rows per call 4096: 79.1, 2048: 73.9; opt-in QSA_PF_KSLICE (K / V / mask cut to the chunk's last key): 57.4
+  (layer 143.8 -> 136.3 ms; not default: the cut width depends on pos0, warm does not cover it).
+- Plan (c), chosen by bound (est 8-12 h): a fused causal flash kernel, the selection bits (the split's gathered bit
+  rows, 1 KB / row) applied in-kernel instead of mask tiles, one K/V read serving the chip's 4 q heads, L1 sized for
+  d = 256 without a mask CB. Expected SDPA + mask 57-66 + 16 ms -> ~15-20 ms per layer at 32K (7 ms FPU ideal at
+  35-45 % of peak: an assumption). (b2) on top of it: skip unselected 4-token groups of each 128-query block's union
+  (2.8M tokens / layer, 0.68 of causal): expected another ~30 % of (c)'s FPU time.
 - Range: tested to 32K. The scores / mask are per query chunk, selt's L1 scratch holds 2 x gmax x 4 B keys / candidates
   (gmax = groups < 64K), so ~200K context fits the selection; the dense SDPA is O(T^2). 1M is NOT supported by this path:
   it needs per-query-block gathers of the selected groups into L1 slabs + a sparse flash kernel, and an SFPU-prefiltered
