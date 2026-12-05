@@ -252,3 +252,14 @@ fixed 03:35Z so run_cost.py can attribute items).
   L0 stream_mid, rel 2.6e-4). MoE top-k near-ties then flip and amplify it (40-layer last-token logits pcc 0.957 at
   3000 tokens, 512 vs 1024 chunks; same top-1). Every chunking is equally far from fp32 (layers 0..2 S at 2048).
   Single-position KL is therefore noisy (P3000: 0.055 vs 0.304 by chunking alone). doc/PREFILL.md, tests/test_chunk_inv.py.
+- The long bucket (32768-33066, n=299) moves by as much as the prefill-built vs decode-built gap under a
+  rounding-level change alone. Same code (snapshot b3752d1a2bb), gdn_fp32_state, served 1024-token calls:
+  | run | KL | top-1 |
+  |---|---|---|
+  | prefilled as 1024-row chunks | 0.0177 | 267 (89.3 %) |
+  | prefilled as 512-row chunks | 0.0159 | 278 (93.0 %) |
+  | decode-built | 0.0146 | 282 (94.3 %) |
+  512 vs 1024 differ on 15 vs 4 positions (McNemar p 0.019), as much as 1024 vs decode-built (20 vs 5, p 0.004).
+  512 vs decode-built: 8 vs 4 (p 0.39). The discordant positions are fp32 near-ties (top-1 / top-2 log-prob margin
+  < 0.5, median 1.47 overall). GDN state and QSA caches of the two builds are equally far from fp32 at every layer
+  (doc/PREFILL.md), so the long gap is recorded as rounding sensitivity at n=299, not a defect.

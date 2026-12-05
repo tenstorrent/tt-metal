@@ -197,6 +197,13 @@ Model-folder copy, measured (job7, job8, job11):
   stock 3-25x); conv state vs decode-built goes from 0.08-0.36 to 0.02-0.13. No GDN layer is clearly farther from
   fp32 than decode-built. The remaining long gap is in the QSA caches (the QSA prefill agent's diff, against its
   fp32 cache reference) or in state the dumps do not hold (PLE context / conv).
+- QSA (QSA prefill agent, d56912c08ab): prefill-built caches are as close to fp32 as decode-built at every layer.
+- What a1 long scores: 298 of its 299 positions are decode steps over the built cache (only 32767 is prefill
+  logits). Paired, vs fp32: 1024-chunk prefill-built vs decode-built differ on 20 vs 5 positions (p 0.004), 18 of the
+  20 near-ties. Noise control on the same code, prefill as 512-row chunks (scratchpad run_c512.py, prefill_chunk
+  512): KL 0.0159, top-1 278 / 299 (93.0 %); 512 vs 1024 differ on 15 vs 4 (p 0.019); 512 vs decode-built on
+  8 vs 4 (p 0.39). The gap is rounding sensitivity at n=299 (REPORT known limits). Closed.
+  Hours: ~2 (dumps, references, paired analysis).
 - Speed: 32K 4.018 -> 4.263 s (gdn 0.441 -> 0.659 profiled); 4K 0.565 -> 0.582 s. The cost is the plain, non-mcast
   reader and the (dl - 1) I tensor in DRAM: about 1.8 ms per layer-call at 8192.
 Chunk invariance (tests/test_chunk_inv.py, long_B1[:2048], 512 vs 1024): rounding, not a defect.
