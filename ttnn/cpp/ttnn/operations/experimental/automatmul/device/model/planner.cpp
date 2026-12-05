@@ -101,6 +101,8 @@ std::optional<PlanC> Planner::plan2d_kw(uint32_t M, bool in_l1, bool out_l1, std
         kw.trb = w_.trb;  // NAT: [N, K]: transposed tiles (matmul_block, no row loop)
         kw.bpb = w_.bpb;  // NAT-14
         kw.l1b = w_.l1_banks;  // NAT-4: an L1 weight (its banks' serving)
+        kw.l1shr = w_.l1_shr;
+        kw.l1shc = w_.l1_shc;
         kw.tra = epi_.tra;     // NAT-4: transpose_a (tt sender, the in0 transpose pass)
         const uint32_t budget = cb_room_ ? std::min(L1_CB_BUDGET_2D, *cb_room_) : L1_CB_BUDGET_2D;
         const std::string dt = dtype_name(w_), fid = fid_name(w_.fidelity);

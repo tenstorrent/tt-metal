@@ -334,8 +334,16 @@ struct In1Shape {
 // NAT-4: the same read from an L1 weight: page p is served by L1 bank p % l1b (interleaved; a sharded weight's
 // pages taken as spread over its l1b shard cores the same way), one target service (noc::T_SVC_L1) and the
 // response's flits per request at the bank's core, at AICLK f; no DRAM channel
+// (a sharded weight: the stored tensor's tile (r, c) in shard (r / shr) ceil(C / shc) + c / shc, one core each)
+int64_t l1_bank(int64_t r, int64_t c, int64_t C, uint32_t l1b, uint32_t shr, uint32_t shc) {
+    if (!shr || !shc) {
+        return (r * C + c) % int64_t(l1b);
+    }
+    return ((r / shr) * cdiv(C, int64_t(shc)) + c / shc) % int64_t(l1b);
+}
+
 In1Shape in1_shape_l1(int64_t pcn, int64_t nbx, int64_t nt0, int64_t Nt, int64_t Nt_full, int64_t ibw, int64_t w_tb,
-                      bool trb, int64_t Kt, uint32_t l1b, double f) {
+                      bool trb, int64_t Kt, uint32_t l1b, double f, uint32_t shr = 0, uint32_t shc = 0) {
     std::vector<double> occ(l1b, 0.0);
     int64_t nreq_max = 0, tot = 0, link = 0;
     const double svc = (double(noc::T_SVC_L1) + double(noc::flits(double(w_tb)))) / (f * 1e3);
@@ -344,7 +352,7 @@ In1Shape in1_shape_l1(int64_t pcn, int64_t nbx, int64_t nt0, int64_t Nt, int64_t
         int64_t nreq = 0, b = 0;
         for (int64_t n = n0; n < n1; ++n) {
             for (int64_t k = 0; k < ibw; ++k) {
-                occ[(trb ? n * Kt + k : k * Nt_full + n) % l1b] += svc;
+                occ[trb ? l1_bank(n, k, Kt, l1b, shr, shc) : l1_bank(k, n, Nt_full, l1b, shr, shc)] += svc;
                 nreq += 1;
                 b += w_tb;
             }
@@ -378,9 +386,10 @@ In1Shape in1_shape_il(int64_t pcn, int64_t nbx, int64_t nt0, int64_t Nt, int64_t
 }
 
 In1Shape in1_shape(int64_t pcn, int64_t nbx, int64_t nt0, int64_t Nt, int64_t Nt_full, int64_t ibw, int64_t w_tb,
-                   bool il = false, bool trb = false, int64_t Kt = 0, uint32_t l1b = 0, double f = 1.0) {
+                   bool il = false, bool trb = false, int64_t Kt = 0, uint32_t l1b = 0, double f = 1.0,
+                   uint32_t shr = 0, uint32_t shc = 0) {
     if (il && l1b) {
-        return in1_shape_l1(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, trb, Kt, l1b, f);
+        return in1_shape_l1(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, trb, Kt, l1b, f, shr, shc);
     }
     if (il) {
         return in1_shape_il(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, trb, Kt);
@@ -409,8 +418,8 @@ In1Shape in1_shape(int64_t pcn, int64_t nbx, int64_t nt0, int64_t Nt, int64_t Nt
 
 double in1_block_us(int64_t pcn, int64_t nbx, int64_t nt0, int64_t Nt, int64_t Nt_full, int64_t ibw, int64_t w_tb,
                     double f, double req_us, bool tr, bool il = false, bool trb = false, int64_t Kt = 0,
-                    uint32_t l1b = 0) {
-    const auto s = in1_shape(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, il, trb, Kt, l1b, f);
+                    uint32_t l1b = 0, uint32_t shr = 0, uint32_t shc = 0) {
+    const auto s = in1_shape(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, il, trb, Kt, l1b, f, shr, shc);
     double agg, per;
     if (!tr) {  // IN1_R0AGG
         agg = r0_bclk(nbx) * f;
@@ -567,8 +576,9 @@ std::pair<double, Terms> simulate(
         in0_gbps = std::min(agg, double(n0s * nby) * B0 / (tb_ * 1e3));
     }
     const double req1 = in1_req_us(f, in0_gbps, atb);
-    const double rd1 = in1_block_us(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, f, req1, tr, cfg.il, cfg.trb, Kt, cfg.l1b);
-    const auto shp = in1_shape(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, cfg.il, cfg.trb, Kt, cfg.l1b, f);
+    const double rd1 =
+        in1_block_us(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, f, req1, tr, cfg.il, cfg.trb, Kt, cfg.l1b, cfg.l1shr, cfg.l1shc);
+    const auto shp = in1_shape(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, cfg.il, cfg.trb, Kt, cfg.l1b, f, cfg.l1shr, cfg.l1shc);
     // PF4 (N16-1): one reader's own floor for a block (its column link, its request issue)
     const double rd1_own = std::max(double(shp.link) / (C::LINK_B_CLK * f * 1e3), double(shp.nreq_max) * req1);
     const int64_t nreq1 = shp.nreq_max;
@@ -1020,7 +1030,8 @@ std::pair<double, double> lower_bound(
             s0 = std::max(s0, L0 + double(nby * nbt) * B0 / (agg * 1e3));
         }
         const double rd1 =
-            in1_block_us(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, f, in1_req_us(f, 0.0, atb), tr, cfg.il, cfg.trb, Kt, cfg.l1b);
+            in1_block_us(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, f, in1_req_us(f, 0.0, atb), tr, cfg.il, cfg.trb, Kt, cfg.l1b,
+                         cfg.l1shr, cfg.l1shc);
         const double mc1 = tr ? mcast_us(B1, nby - 1, C::H_WRONG, f) : mcast_col_us(B1, nby - 1, f);
         const double L1b = C::L_RD_IN1;
         double s1 = nslot1 > 2 ? L1b + double(nbt) * rd1 : double(nbt) * (L1b + rd1 + mc1);
@@ -1198,6 +1209,8 @@ std::vector<Cfg> candidates_one(
                                 c.il = kw.il;
                                 c.trb = kw.trb;
                                 c.l1b = kw.l1b;
+                                c.l1shr = kw.l1shr;
+                                c.l1shc = kw.l1shc;
                                 c.tra = kw.tra;
                                 c.bias_tb = kw.bias_tb;
                                 c.rem = rw;

@@ -475,9 +475,13 @@ double ch_time_us(const Cfg& cfg, int64_t ibw, int64_t w_tb, const Segs& segs, d
 // -> the busiest bank's serving time per block (us)
 double l1_serve_us(const Cfg& cfg, int64_t Nt, int64_t ibw, int64_t w_tb, double f) {
     std::vector<int64_t> cnt(cfg.l1b, 0);
+    const int64_t shr = cfg.l1shr, shc = cfg.l1shc;
+    auto bank = [&](int64_t r, int64_t c, int64_t C) {  // (a sharded weight: shard (r / shr) ceil(C / shc) + c / shc)
+        return (shr && shc) ? ((r / shr) * cdiv(C, shc) + c / shc) % int64_t(cfg.l1b) : (r * C + c) % int64_t(cfg.l1b);
+    };
     for (int64_t c = 0; c < Nt; ++c) {
         for (int64_t k = 0; k < ibw; ++k) {
-            cnt[(cfg.trb ? c * int64_t(cfg.kt) + k : k * Nt + c) % cfg.l1b] += 1;
+            cnt[cfg.trb ? bank(c, k, int64_t(cfg.kt)) : bank(k, c, Nt)] += 1;
         }
     }
     const double svc = double(noc::T_SVC_L1) + double(noc::flits(double(w_tb)));
@@ -888,6 +892,8 @@ std::vector<Cfg> candidates(int64_t Mt, int64_t Kt, int64_t Nt, const std::strin
                                 c.kt = uint32_t(Kt);
                                 c.tra = kw.tra;
                                 c.l1b = kw.l1b;
+                                c.l1shr = kw.l1shr;
+                                c.l1shc = kw.l1shc;
                                 c.geo = kw.geo;
                                 if (kw.oscale != 1.0) {
                                     c.oscale = kw.oscale;
@@ -1345,6 +1351,8 @@ std::optional<Choice> plan(const WeightLayout& w, const cost::CostEpi& epi, std:
     kw.trb = w.trb;
     kw.tra = epi.tra;        // NAT-4
     kw.l1b = w.l1_banks;     // NAT-4
+    kw.l1shr = w.l1_shr;
+    kw.l1shc = w.l1_shc;
     if (kw.tra) {
         kw.in0s = {false};
     }

@@ -270,6 +270,10 @@ LayoutPtr wrap_weight(const Tensor& t, prim::Fidelity fid, bool transposed) {
             w->l1_banks = mc.memory_layout() == TensorMemoryLayout::INTERLEAVED
                               ? t.device()->allocator()->get_num_banks(BufferType::L1)
                               : (mc.shard_spec().has_value() ? mc.shard_spec()->grid.num_cores() : 1u);
+            if (mc.memory_layout() != TensorMemoryLayout::INTERLEAVED && mc.shard_spec().has_value()) {
+                w->l1_shr = (mc.shard_spec()->shape[0] + 31) / 32;  // the shard's tile rows / columns (bank map)
+                w->l1_shc = (mc.shard_spec()->shape[1] + 31) / 32;
+            }
         }
         probe_geometry(t.device(), *w);
         return w;

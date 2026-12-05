@@ -60,6 +60,7 @@ struct WeightLayout {
     // L1 banks its interleaved pages rotate over (the planner prices their serving instead of the DRAM channels);
     // 0: in DRAM
     uint32_t l1_banks = 0;
+    uint32_t l1_shr = 0, l1_shc = 0;  // NAT-4: an L1-sharded weight's shard [rows, cols] in tiles (0: interleaved)
     // NAT-4: sub_device_id: plans and programs on the sub-device's worker rectangle; logical core (x, y) of a program is
     // die core (x + ox, y + oy). gx / gy are then the rectangle's size and co the rectangle's NoC coordinates.
     uint32_t ox = 0, oy = 0;

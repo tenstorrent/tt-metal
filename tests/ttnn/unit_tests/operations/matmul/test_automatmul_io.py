@@ -393,13 +393,33 @@ def test_io_bias_out(device, odt, omc):
 
 
 # ---------------------------------------------------------------------------------------------- transposes
-@pytest.mark.parametrize("M", [32, 256])
-def test_io_transpose_a(device, M):
-    w_t, w = weight(device, K0, N0)
-    a, a_q = act(device, (1, 1, K0, M))
-    y = amm.matmul(a, w, transpose_a=True)
-    assert any("transpose_a" in s for s in w.last_info["io"])
-    check(f"transpose_a:M{M}", w, y, a_q.transpose(-1, -2) @ w_t, shape=[1, 1, M, N0])
+@pytest.mark.parametrize("M", [32, 256, 1024])
+@pytest.mark.parametrize("src", ["dram_i", "l1_i", "bf8", "raw_il", "sharded"])
+def test_io_transpose_a(device, M, src):
+    """NAT-4: transpose_a read in place by 1D / 2D (the tt in0 sender's swapped strides, the tiles transposed in
+    compute) for an interleaved [K, M] input; a sharded one is transposed first."""
+    if src == "raw_il":  # a plain DRAM-interleaved ttnn weight read tile by tile (N 1100: not a multiple of 8 tiles)
+        torch.manual_seed(0)
+        w_t = torch.randn(K0, 1100) / math.sqrt(K0)
+        w = ttnn.from_torch(w_t, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, device=device)
+        N = 1100
+    else:
+        w_t, w = weight(device, K0, N0)
+        N = N0
+    mc = {"l1_i": ttnn.L1_MEMORY_CONFIG,
+          "sharded": smc(TM.WIDTH_SHARDED, BT.L1, crs(0, 0, 7, 0), (K0, M // 8 if M >= 256 else M))}.get(src)
+    if src == "sharded" and M < 256:
+        pytest.skip("a width shard narrower than a tile")
+    a, a_q = act(device, (1, 1, K0, M), dtype=ttnn.bfloat8_b if src == "bf8" else ttnn.bfloat16, mc=mc)
+    y = amm.matmul(a, w, transpose_a=True, math_fidelity="HiFi2" if src == "raw_il" else None)
+    wl = amm._raw_weight(w, "HiFi2") if src == "raw_il" else w
+    io = wl.last_info["io"]
+    if src == "sharded":
+        assert any("transpose_a" in s for s in io), io
+    else:
+        assert not io, io
+        assert wl.last_info["mode"] in ("1D", "2D"), wl.last_info
+    check(f"transpose_a:{src}:M{M}", wl, y, a_q.transpose(-1, -2) @ w_t, shape=[1, 1, M, N])
 
 
 @pytest.mark.parametrize("src", ["torch", "ttnn_dram", "ttnn_l1"])
@@ -566,7 +586,7 @@ def test_io_weight_kinds(device, kind):
         dt = ttnn.float32
     t = ttnn.from_torch(w_t, dtype=dt, layout=layout, device=device, memory_config=mc)
     a, a_q = act(device, (1, 1, 32, K))
-    in_place = kind in ("dram_i_n256", "dram_ws", "dram_i_n1100")
+    in_place = kind in ("dram_i_n256", "dram_ws", "dram_i_n1100", "l1_i", "fp32")  # (NAT-4: L1 and fp32 weights)
     if in_place:
         y = amm.linear(a, t)
         p = pcc(ttnn.to_torch(y).float(), a_q @ w_t)
@@ -624,14 +644,85 @@ def test_io_act_selu_softplus(device, act_name, M):
 
 
 @pytest.mark.parametrize("dt", [ttnn.bfloat8_b, ttnn.bfloat4_b])
-@pytest.mark.parametrize("th", [16, 8])
-def test_io_bfp_tiny_tiles_refused(device, dt, th):
-    """NAT round 3: block-float activations in 16x32 / 8x32 tiles are refused (ttnn's typecast of them to bf16 returned
-    wrong data on Blackhole, so the old conversion silently gave wrong results; DESIGN NAT-5)."""
+def test_io_bfp_tiny_tiles_refused(device, dt):
+    """block-float activations in 8x32 tiles are refused (tt-metal refuses them too, and ttnn's typecast of them to bf16
+    returns wrong data on Blackhole; DESIGN NAT-5)."""
     w_t, w = weight(device, K0, N0)
-    a, _ = act(device, (1, 1, th, K0), dtype=dt, tile=(th, 32))
-    with pytest.raises(ValueError, match="tiles is not supported"):
+    a, _ = act(device, (1, 1, 8, K0), dtype=dt, tile=(8, 32))
+    with pytest.raises(ValueError, match="8x32 tiles is not supported"):
         amm.matmul(a, w)
+
+
+@pytest.mark.parametrize("dt", ["bf8", "bf4"])
+@pytest.mark.parametrize("M", [16, 32])
+@pytest.mark.parametrize("mc", ["dram_i", "l1_i"])
+@pytest.mark.parametrize("w_kind", ["prepared", "raw_strips"])
+def test_io_bfp_tiny_tiles(device, dt, M, mc, w_kind):
+    """NAT-4 (NAT-5): block-float activations in 16x32 tiles read as they are by the tiny-tile plans (the pages at the
+    buffer's aligned page size, 576 / 320 B in DRAM), bf16 output."""
+    if w_kind == "raw_strips":
+        torch.manual_seed(0)
+        w_t = torch.randn(K0, N0) / math.sqrt(K0)
+        w = ttnn.from_torch(w_t, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, device=device)
+    else:
+        w_t, w = weight(device, K0, N0)
+    a, a_q = act(device, (1, 1, M, K0), dtype=DT[dt], tile=(16, 32),
+                 mc=ttnn.L1_MEMORY_CONFIG if mc == "l1_i" else None)
+    y = amm.matmul(a, w, dtype=ttnn.bfloat16, math_fidelity="HiFi2" if w_kind == "raw_strips" else None)
+    wl = amm._raw_weight(w, "HiFi2") if w_kind == "raw_strips" else w
+    assert not wl.last_info["io"], wl.last_info["io"]
+    check(f"tiny_bfp:{dt}:{mc}:{w_kind}:M{M}", wl, y, a_q.reshape(M, K0) @ w_t)
+
+
+@pytest.mark.parametrize("kind", ["l1_ws", "l1_hs", "l1_bs", "l1_i_n1100", "fp32_n1100", "fp32_ws", "fp32_l1"])
+@pytest.mark.parametrize("M", [32, 512])
+def test_io_weight_l1_fp32(device, kind, M):
+    """NAT-4: L1 weights (interleaved or sharded) and float32 weights read in place tile by tile (1D / 2D)."""
+    K, N = K0, 1100 if kind.endswith("n1100") else N0
+    torch.manual_seed(0)
+    w_t = torch.randn(K, N) / math.sqrt(K)
+    dt = ttnn.float32 if kind.startswith("fp32") else ttnn.bfloat8_b
+    mc = {"l1_ws": smc(TM.WIDTH_SHARDED, BT.L1, crs(0, 0, 7, 3), (K, N // 32)),
+          "l1_hs": smc(TM.HEIGHT_SHARDED, BT.L1, crs(0, 0, 7, 3), (K // 32, N)),
+          "l1_bs": smc(TM.BLOCK_SHARDED, BT.L1, crs(0, 0, 3, 3), (K // 4, N // 4)),
+          "l1_i_n1100": ttnn.L1_MEMORY_CONFIG, "fp32_l1": ttnn.L1_MEMORY_CONFIG,
+          "fp32_ws": smc(TM.WIDTH_SHARDED, BT.DRAM, crs(0, 0, 7, 0), (K, N // 8))}.get(kind, ttnn.DRAM_MEMORY_CONFIG)
+    t = ttnn.from_torch(w_t, dtype=dt, layout=ttnn.TILE_LAYOUT, device=device, memory_config=mc)
+    a, a_q = act(device, (1, 1, M, K))
+    y = amm.linear(a, t, math_fidelity="HiFi4" if dt == ttnn.float32 else "HiFi2")
+    w = amm._raw_weight(t, "HiFi4" if dt == ttnn.float32 else "HiFi2")
+    assert not w.last_info["io"], w.last_info["io"]
+    assert w.last_info["mode"] in ("1D", "2D"), w.last_info
+    check(f"weight:{kind}:M{M}", w, y, a_q @ ttnn.to_torch(t).float().reshape(K, N), shape=[1, 1, M, N])
+
+
+@pytest.mark.parametrize("rect", [(0, 0, 7, 3), (2, 2, 9, 7)])
+@pytest.mark.parametrize("M", [32, 512])
+@pytest.mark.parametrize("w_kind", ["prepared", "raw_il"])
+def test_io_sub_device(device, rect, M, w_kind):
+    """NAT-4: sub_device_id: planned and run on the sub-device's worker rectangle (1D / 2D programs translated to it);
+    a program core outside the loaded sub-device would fail at launch."""
+    if w_kind == "raw_il":
+        torch.manual_seed(0)
+        w_t = torch.randn(K0, 1100) / math.sqrt(K0)
+        w = ttnn.from_torch(w_t, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, device=device)
+        N = 1100
+    else:
+        w_t, w = weight(device, K0, N0)
+        N = N0
+    a, a_q = act(device, (1, 1, M, K0))
+    sd = ttnn.SubDevice([crs(*rect)])
+    mgr = device.create_sub_device_manager([sd], 0)
+    device.load_sub_device_manager(mgr)
+    try:
+        y = amm.matmul(a, w, sub_device_id=ttnn.SubDeviceId(0), math_fidelity="HiFi2" if w_kind == "raw_il" else None)
+        wl = amm._raw_weight(w, "HiFi2") if w_kind == "raw_il" else w
+        assert not wl.last_info["io"], wl.last_info["io"]
+        assert wl.last_info["mode"] in ("1D", "2D"), wl.last_info
+        check(f"sub_device:{rect}:{w_kind}:M{M}", wl, y, a_q.reshape(M, K0) @ w_t, shape=[1, 1, M, N])
+    finally:
+        device.clear_loaded_sub_device_manager()
+        device.remove_sub_device_manager(mgr)
 
 
 @pytest.mark.parametrize("B, M, K, N, trb", [(16, 32, 128, 512, False), (16, 32, 512, 128, False),
@@ -688,7 +779,6 @@ def test_io_refusals(device):
     a, _ = act(device, (1, 1, 32, K0))
     cases = {
         "global_cb": (dict(global_cb=object()), "global_cb"),
-        "sub_device_id": (dict(sub_device_id=object()), "sub_device_id"),
         "int output dtype": (dict(dtype=ttnn.uint32), "output dtype"),
         "height-sharded output without spec": (dict(memory_config=ttnn.L1_HEIGHT_SHARDED_MEMORY_CONFIG), "shard spec"),
         "block-sharded output without spec": (dict(memory_config=ttnn.L1_BLOCK_SHARDED_MEMORY_CONFIG), "shard spec"),

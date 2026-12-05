@@ -88,6 +88,7 @@ struct Cfg {
     bool bias = false;  // NAT: a fused bias (the bias / scratch CBs, the last block's bias pass)
     bool tra = false;   // NAT-4: transpose_a (the in0 transpose pass per K block; tt sender)
     uint32_t l1b = 0;   // NAT-4: an L1 weight's banks (0: DRAM)
+    uint32_t l1shr = 0, l1shc = 0;  // NAT-4: an L1-sharded weight's shard in tiles (0: interleaved)
 };
 
 struct Terms {
@@ -117,6 +118,7 @@ struct CandKw {
     uint32_t bias_tb = 2048;  // NAT: its tile bytes (dtype)
     bool tra = false;         // NAT-4: transpose_a
     uint32_t l1b = 0;         // NAT-4: an L1 weight's banks
+    uint32_t l1shr = 0, l1shc = 0;
     Geo geo;
     std::optional<Segs> segs;
 };
