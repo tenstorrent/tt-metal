@@ -11,6 +11,7 @@
 #include "ttnn/tensor/tensor_ops.hpp"
 
 #include <tt-metalium/experimental/mesh_device_properties.hpp>
+#include <tt-metalium/experimental/tensor_layout_apis_with_custom_alignment.hpp>
 
 using namespace tt::tt_metal;
 
@@ -103,12 +104,15 @@ ttnn::Tensor tilize_with_val_padding(
     // Handle empty tensors - no tiling needed for tensors with no data
     if (input_tensor.physical_volume() == 0) {
         // Create output tensor with same properties
+        const auto& logical_shape = input_tensor.logical_shape();
         tt::tt_metal::TensorSpec spec(
-            output_padded_shape,
-            TensorLayout(
+            logical_shape,
+            tt::tt_metal::experimental::tensor_layout_from_padded_shape(
                 output_dtype.value_or(input_tensor.dtype()),
                 PageConfig(Layout::TILE),
-                memory_config.value_or(input_tensor.memory_config())));
+                memory_config.value_or(input_tensor.memory_config()),
+                logical_shape,
+                output_padded_shape));
         return create_device_tensor(spec, input_tensor.device());
     }
 
@@ -198,12 +202,15 @@ ttnn::Tensor tilize_with_val_padding(
     if (input_tensor.physical_volume() == 0) {
         operations::data_movement::validate_input_on_device(input_tensor);
         // Create output tensor with same properties
+        const auto& logical_shape = input_tensor.logical_shape();
         tt::tt_metal::TensorSpec spec(
-            ttnn::Shape{output_padded_shape},
-            TensorLayout(
+            logical_shape,
+            tt::tt_metal::experimental::tensor_layout_from_padded_shape(
                 output_dtype.value_or(input_tensor.dtype()),
                 PageConfig(Layout::TILE),
-                memory_config.value_or(input_tensor.memory_config())));
+                memory_config.value_or(input_tensor.memory_config()),
+                logical_shape,
+                ttnn::Shape{output_padded_shape}));
         return create_device_tensor(spec, input_tensor.device());
     }
 
@@ -238,12 +245,15 @@ ttnn::Tensor tilize_with_zero_padding(
     if (input_tensor.physical_volume() == 0) {
         operations::data_movement::validate_input_on_device(input_tensor);
         // Create output tensor with same properties
+        const auto& logical_shape = input_tensor.logical_shape();
         tt::tt_metal::TensorSpec spec(
-            padded_shape,
-            TensorLayout(
+            logical_shape,
+            tt::tt_metal::experimental::tensor_layout_from_padded_shape(
                 output_dtype.value_or(input_tensor.dtype()),
                 PageConfig(Layout::TILE),
-                memory_config.value_or(input_tensor.memory_config())));
+                memory_config.value_or(input_tensor.memory_config()),
+                logical_shape,
+                padded_shape));
         return create_device_tensor(spec, input_tensor.device());
     }
 

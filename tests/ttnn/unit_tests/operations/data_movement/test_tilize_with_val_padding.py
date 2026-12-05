@@ -1335,3 +1335,25 @@ def test_tilize_with_val_padding_returns_host_tile_input(module_name, entry):
     assert output.storage_type() == ttnn.StorageType.HOST
     assert output.layout == ttnn.TILE_LAYOUT
     assert torch.equal(ttnn.to_torch(output), torch_input)
+
+
+@pytest.mark.parametrize("shape", [(2, 0, 3), (0, 5), (0, 32, 32), (1, 2, 0, 33)])
+def test_tilize_empty_keeps_logical_shape(device, shape):
+    """Tilizing an empty ROW_MAJOR tensor preserves its logical shape on every entry point."""
+    tensor = ttnn.from_torch(torch.zeros(shape), dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+
+    tiled = ttnn.to_layout(tensor, ttnn.TILE_LAYOUT)
+    assert tuple(tiled.shape) == shape
+    assert tiled.padded_shape[-1] % 32 == 0
+    assert tuple(ttnn.to_layout(tiled, ttnn.ROW_MAJOR_LAYOUT).shape) == shape
+
+    zero_padded = ttnn.tilize_with_zero_padding(tensor)
+    assert tuple(zero_padded.shape) == shape
+    assert zero_padded.padded_shape[-1] % 32 == 0
+
+    padded_shape = list(shape)
+    padded_shape[-2] = (padded_shape[-2] + 31) // 32 * 32 + 32
+    padded_shape[-1] = (padded_shape[-1] + 31) // 32 * 32
+    val_padded = ttnn.tilize_with_val_padding(tensor, padded_shape, 0.0)
+    assert tuple(val_padded.shape) == shape
+    assert list(val_padded.padded_shape) == padded_shape
