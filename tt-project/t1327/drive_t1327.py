@@ -241,6 +241,7 @@ def test_t1327(mesh_device):
     assert LABEL == "dfl" or built == (64, False), f"the VAE was built with overlap and packing {built}, not (64, False)"
 
     req, held, clock = {}, {}, {"t0": 0.0}
+    warm32 = []
     build0, draw0 = pipeline._build_schedulers, pm.draw_request_latents
     decode0, capture0 = pipeline._decode_video, ttnn.begin_trace_capture
 
@@ -408,6 +409,19 @@ def test_t1327(mesh_device):
                 try:
                     render(c)
                     ran.append(c["name"])
+                    if LABEL == "dfl" and c["name"].endswith("-w") and not warm32:
+                        # the default-path run: the load-time warm decode of the listed job at 32 px, once, on the
+                        # device (this process loads with warmup=False, so the pipeline's warm-up does not call it)
+                        warm32.append({"kind": "warm32", "error": None})
+                        w0 = time.perf_counter()
+                        try:
+                            pipeline._warm_vae_decode_overlap_32()
+                        except Exception as e:  # noqa: BLE001
+                            warm32[0]["error"] = f"{type(e).__name__}: {e}"[:300]
+                        warm32[0].update(s=round(time.perf_counter() - w0, 3),
+                                         vae_after=[int(vae.decode_tile_overlap), bool(vae.pack_spare_columns)])
+                        _append("setup.jsonl", warm32[0])
+                        logger.info("T1327 warm32 " + json.dumps(warm32[0]))
                 except Exception as e:  # noqa: BLE001
                     errors.append(f"{c['name']}: {type(e).__name__}: {e}"[:400])
                     logger.error(f"T1327 clip {c['name']} failed: {type(e).__name__}: {e}")
