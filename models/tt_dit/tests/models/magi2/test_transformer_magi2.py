@@ -392,7 +392,7 @@ def test_moe_r2(mesh_device):
         split_mr0 = moe_ring.MR["split"]
         hopg_mr0 = moe_ring.MR["hopg"]
         merged_mr0 = moe_ring.MR["merged"]
-        reps = [int(v) for v in os.environ.get("MAGI2_MRING_TEST_REPS", "0,1,2,3,4,5,6,7,8,9").split(",")]
+        reps = [int(v) for v in os.environ.get("MAGI2_MRING_TEST_REPS", "0+1+2+3+4+5+6+7+8+9").replace(",", "+").split("+")]
         for rep in reps:  # (3, 4: split senders; 5-7: deal groups 0xAA, 0x54, 0x24; 8, 9: merged work cores)
             moe_ring.MR["on"], moe_ring.MR["fast"] = True, (3 if rep == 2 else 0)
             moe_ring.MR["split"] = int(rep in (3, 4))
