@@ -342,6 +342,15 @@ At 4096: experts path 0.255, GR + inject 0.177, QSA 0.129, GDN 0.080, CCL 0.067,
   selection (RISC radix alone ~4.7 s / layer at 1M). Estimate with those unbuilt kernels: 2-3 s per QSA layer at 1M vs a
   0.145 s QSA floor.
 
+- 32K QSA caches, prefill-built vs decode-built vs fp32 (long_B1 prompt, all 10 QSA layers; fp32 reference caches
+  ref/qsa_cache_ref_32768.pt from tests/qsa_block_occupancy.py --save-caches; tests/qsa_cache_diff.py; logs
+  qdiff_stock / qdiff_fp32 in the QSA agent's scratchpad). Mean per-token rel error of k vs fp32 (KV head 0):
+  decode-built L3 0.012 (flat over 0-32K), L19 0.096, L39 0.187; stock prefill-built (GDN stock) L3 0.017 in the first
+  4K -> 0.183 in the last, L39 0.316; prefill-built with gdn_fp32_state L3 0.012, L19 0.096, L39 0.186, flat over
+  position, v and kc alike, both KV heads; the first 32 tokens of each 2K / 8K chunk no worse than the mean. So with
+  the GDN fix the prefill-built QSA caches are as close to fp32 as the decode-built ones at every layer and position:
+  the remaining long-bucket gap is not in the QSA cache state.
+
 ### Tests (tests/test_qsa_prefill.py, one board job)
 - Golden prefill_S4096 layer 3, one-shot (slot 0): y (sum of the 4 partials) and attn_out (pre-gate) vs the goldens;
   q16 vs the oracle norm / RoPE on the device's own projections (<= 1 bf16 ulp); the mask vs the device's selection
