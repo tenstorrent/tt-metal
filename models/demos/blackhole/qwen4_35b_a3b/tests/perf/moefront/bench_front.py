@@ -100,16 +100,25 @@ try:
     geo = es.Geo.from_config(es.load_config(), ep=4, chip=a.chip)
     cfg = geo.cfg
     if a.stage == "probe":
-        noc = mf.noc_map(mesh)
-        rows = {f"{x},{y}": v for (x, y), v in noc.items()}
+        # rung 1: the device's own answer (every core writes its my_x / my_y) must equal the host API map the program uses
+        api = mf.api_noc_map(mesh)
+        grid = mesh.compute_with_storage_grid_size()
+        mf.check_layout_against(mf.Layout(api, (10, 9)), api, (grid.x, grid.y))  # host-only, before any program
+        probed = mf.probe_noc_map(mesh)
+        diff = {f"{k[0]},{k[1]}": (api[k], probed.get(k)) for k in api if probed.get(k) != api[k]}
         if a.noc_json:
-            json.dump(rows, open(a.noc_json, "w"))
-        rec(ev="noc", cores=len(noc), origin=noc[(0, 0)], x6y9=noc[(6, 9)], x7y0=noc[(7, 0)], x10y9=noc[(10, 9)])
-        try:
-            mf.Layout(noc, (10, 9))
-            rec(ev="layout", ok=True)
-        except Exception as e:  # noqa: BLE001
-            rec(ev="layout", ok=False, error=str(e))
+            json.dump({f"{k[0]},{k[1]}": v for k, v in probed.items()}, open(a.noc_json, "w"))
+        rec(
+            ev="noc",
+            cores=len(api),
+            mismatches=len(diff),
+            first=list(diff.items())[:5],
+            origin=api[(0, 0)],
+            x6y9=api[(6, 9)],
+            x10y9=api[(10, 9)],
+        )
+        if diff:
+            raise SystemExit("NoC map mismatch between the host API and the cores themselves: do NOT run moe_front")
     elif a.stage in ("block", "perf"):
         w = mb.BlockWeights.random(cfg, seed=3, router_scale=a.router_scale)
         se = es.StockExperts(
@@ -214,14 +223,9 @@ try:
             w.sh_down[:, sh[0] : sh[1]],
             fopts,
         )
-        layout = None
-        if a.noc_json and os.path.exists(a.noc_json):
-            noc = {tuple(int(v) for v in k.split(",")): tuple(v) for k, v in json.load(open(a.noc_json)).items()}
-            grid = mesh.compute_with_storage_grid_size()
-            routing_l1 = mf.routing_l1_config(mesh)
-            drain = routing_l1.shard_spec.grid.ranges()[0].start
-            layout = mf.Layout(noc, (drain.x, drain.y), (grid.x, grid.y))
-        front = mf.MoeFront(mesh, weights, mf.routing_l1_config(mesh), fopts, layout=layout)
+        front = mf.MoeFront(
+            mesh, weights, mf.routing_l1_config(mesh), fopts
+        )  # checks every NoC coordinate before a launch
         rec(ev="built", opts=fopts, layout_rect=front.layout.rect, drain=front.layout.drain)
         tot = dict(tokens=0, exact=0, tie=0, real=0)
         for d in range(a.batches):

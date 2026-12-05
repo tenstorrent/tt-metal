@@ -134,10 +134,14 @@ def main(argv):
             else (int(v) if k == "part_chunk" else bool(int(v)))
         )
     opts = mf.FrontOpts(**kw)
-    dev = ttnn.open_device(device_id=0)
+    dev = ttnn.open_device(device_id=int(os.environ.get("MF_MOCK_CHIP", "0")))
     try:
         g = dev.compute_with_storage_grid_size()
-        noc = {(x, y): ((x + 1) if x <= 6 else (x + 3), y + 2) for x in range(g.x) for y in range(g.y)}
+        noc = mf.api_noc_map(dev)  # the device's own worker grid for the mock cluster descriptor
+        expected_rule = {(x, y): ((x + 1) if x <= 6 else (x + 3), y + 2) for x in range(g.x) for y in range(g.y)}
+        if noc != expected_rule:
+            print("PLAN PROBLEM: device NoC map differs from the translated Blackhole layout", flush=True)
+            os._exit(1)
         drain = (10, 9)
         shard = ttnn.MemoryConfig(
             ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
@@ -159,6 +163,8 @@ def main(argv):
             opts,
         )
         layout = mf.Layout(noc, drain, (g.x, g.y))
+        n = mf.check_layout_against(layout, mf.api_noc_map(dev), (g.x, g.y))
+        print(f"NOC OK ({n} coordinates checked against the device grid {g.x} x {g.y})", flush=True)
         front = mf.MoeFront(dev, w, shard, opts, layout=layout)
         x = ttnn.from_torch(torch.randn(1, 1, 32, 2048), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev)
         t = dict(

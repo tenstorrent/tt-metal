@@ -208,27 +208,78 @@ def upload_weights(mesh, router, sh_gate, sh_up, sh_sg, sh_down, opts: FrontOpts
 _NOC_MAPS: dict[int, dict[tuple[int, int], tuple[int, int]]] = {}
 
 
+def api_noc_map(mesh) -> dict[tuple[int, int], tuple[int, int]]:
+    """Logical compute core -> NoC-0 (translated) coordinates from the host API ``worker_core_from_logical_core``: no device
+    program.  On a mock device this is the answer for the cluster descriptor in ``TT_METAL_MOCK_CLUSTER_DESC_PATH``."""
+    grid = mesh.compute_with_storage_grid_size()
+    out = {}
+    for x in range(grid.x):
+        for y in range(grid.y):
+            c = mesh.worker_core_from_logical_core(ttnn.CoreCoord(x, y))
+            out[(x, y)] = (int(c.x), int(c.y))
+    return out
+
+
+def probe_noc_map(mesh) -> dict[tuple[int, int], tuple[int, int]]:
+    """The same map as the cores themselves report it (``my_x[0]``, ``my_y[0]``) via a one-kernel probe program: the independent
+    cross-check of ``api_noc_map`` (first rung of the smoke ladder: ``bench_front.py --stage probe``)."""
+    grid = mesh.compute_with_storage_grid_size()
+    cores = [ttnn.CoreCoord(x, y) for x in range(grid.x) for y in range(grid.y)]
+    out = fp.allocate((1, 1, TILE, TILE * len(cores)), ttnn.uint32, ttnn.TILE_LAYOUT, mesh)
+    core_set = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in cores])
+    probe = fp.writer_kernel(
+        NOC_PROBE, core_set, fp.accessor_args(out), [(c, [out.buffer_address(), i]) for i, c in enumerate(cores)]
+    )
+    fp.run_program(
+        [out, out],
+        fp.program_descriptor([probe], cbs=[fp.cb_descriptor(0, ttnn.uint32, fp.TILE_BYTES[ttnn.uint32], 1, core_set)]),
+    )
+    words = ttnn.to_torch(out).reshape(TILE, len(cores), TILE)[0]
+    ttnn.deallocate(out)
+    return {(c.x, c.y): (int(words[i, 0]), int(words[i, 1])) for i, c in enumerate(cores)}
+
+
 def noc_map(mesh) -> dict[tuple[int, int], tuple[int, int]]:
-    """Logical compute core -> NoC-0 coordinates, read once per mesh by a probe program (Python has no such binding)."""
+    """The logical -> NoC map every destination coordinate of the program is taken from (host API, cached per mesh)."""
     key = id(mesh)
     if key not in _NOC_MAPS:
-        grid = mesh.compute_with_storage_grid_size()
-        cores = [ttnn.CoreCoord(x, y) for x in range(grid.x) for y in range(grid.y)]
-        out = fp.allocate((1, 1, TILE, TILE * len(cores)), ttnn.uint32, ttnn.TILE_LAYOUT, mesh)
-        core_set = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in cores])
-        probe = fp.writer_kernel(
-            NOC_PROBE, core_set, fp.accessor_args(out), [(c, [out.buffer_address(), i]) for i, c in enumerate(cores)]
-        )
-        fp.run_program(
-            [out, out],
-            fp.program_descriptor(
-                [probe], cbs=[fp.cb_descriptor(0, ttnn.uint32, fp.TILE_BYTES[ttnn.uint32], 1, core_set)]
-            ),
-        )
-        words = ttnn.to_torch(out).reshape(TILE, len(cores), TILE)[0]
-        _NOC_MAPS[key] = {(c.x, c.y): (int(words[i, 0]), int(words[i, 1])) for i, c in enumerate(cores)}
-        ttnn.deallocate(out)
+        _NOC_MAPS[key] = api_noc_map(mesh)
     return _NOC_MAPS[key]
+
+
+def check_layout_against(layout: "Layout", expected: dict, grid: tuple[int, int]) -> int:
+    """Host-side assertion, run before ANY launch: every coordinate a kernel will address (workers, reducers, gather core,
+    drain core, the multicast rectangle) must be the NoC coordinate ``expected`` (the device's own worker grid) gives for that
+    logical core, and a worker core of the grid.  A write to a non-existent NoC node never acks and wedges the chip.  Returns
+    the number of coordinates checked; raises ``RuntimeError`` listing every mismatch."""
+    bad, n = [], 0
+    valid_noc = set(expected.values())
+    roles = {
+        **{("worker", i): c for i, c in enumerate(layout.workers)},
+        **{("reducer", i): c for i, c in enumerate(layout.reducers)},
+        ("gather", 0): layout.gather,
+        ("drain", 0): layout.drain,
+    }
+    for (role, i), c in roles.items():
+        n += 1
+        if not (0 <= c[0] < grid[0] and 0 <= c[1] < grid[1]):
+            bad.append(f"{role} {i} {c}: not a core of the {grid[0]} x {grid[1]} worker grid")
+        elif layout.noc.get(c) != expected.get(c):
+            bad.append(f"{role} {i} {c}: layout NoC {layout.noc.get(c)} != device {expected.get(c)}")
+        elif expected[c] not in valid_noc:  # pragma: no cover  (an expected map is its own valid set)
+            bad.append(f"{role} {i} {c}: {expected[c]} is not a worker NoC node")
+    for corner, c in (("rect low", (0, 0)), ("rect high", (6, 9))):
+        n += 1
+        got = tuple(layout.rect[:2] if corner == "rect low" else layout.rect[2:])
+        if got != expected[c]:
+            bad.append(f"{corner}: {got} vs device {expected[c]}")
+    xs = sorted({expected[c][0] for c in ((x, y) for x in range(7) for y in range(10))})
+    ys = sorted({expected[c][1] for c in ((x, y) for x in range(7) for y in range(10))})
+    if xs != list(range(layout.rect[0], layout.rect[2] + 1)) or ys != list(range(layout.rect[1], layout.rect[3] + 1)):
+        bad.append(f"multicast rectangle {layout.rect} is not dense in the device's NoC columns {xs} / rows {ys}")
+    if bad:
+        raise RuntimeError("NoC coordinate check failed:\n  " + "\n  ".join(bad))
+    return n
 
 
 def _cores(*ranges) -> "ttnn.CoreRangeSet":
@@ -459,6 +510,7 @@ class MoeFront:
         drain = drain or (shard_core.x, shard_core.y)
         grid = mesh.compute_with_storage_grid_size()
         self.layout = layout or Layout(noc_map(mesh), drain, (grid.x, grid.y))
+        check_layout_against(self.layout, api_noc_map(mesh), (grid.x, grid.y))  # before any program is launched
         a = lambda shape, dt, lay=ttnn.ROW_MAJOR_LAYOUT, mc=ttnn.DRAM_MEMORY_CONFIG: fp.allocate(
             shape, dt, lay, mesh, mc
         )  # noqa: E731

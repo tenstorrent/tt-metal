@@ -323,18 +323,55 @@ import os  # noqa: E402
 import sys  # noqa: E402
 
 MOCK_SCRIPT = Path(__file__).resolve().parent / "perf" / "moefront" / "mock_compile.py"
-MOCK_DESC = Path(
-    "/home/ttuser/ssinghal/main/tt-metal/tt_metal/third_party/umd/descriptors/cluster_descriptor_examples/blackhole_P150.yaml"
-)
+MOCK_DIR = Path("/home/ttuser/ssinghal/main/tt-metal/tt_metal/third_party/umd/descriptors/cluster_descriptor_examples")
+MOCK_DESC = MOCK_DIR / "blackhole_P150.yaml"
 
 
 @pytest.mark.skipif(not MOCK_DESC.is_file(), reason="mock cluster descriptor not available")
-@pytest.mark.parametrize("flags", [[], ["do_shared=0", "do_xrm=0"], ["do_topk=0", "do_dbg=1"], ["partial_dtype=fp32"]])
-def test_kernels_compile_and_plan_is_consistent_on_the_mock_device(flags):
-    """All kernels JIT-compile and link; kernel / CB / runtime-arg / role consistency (mock_compile.check_plan).  No hardware."""
+@pytest.mark.parametrize(
+    "flags,desc,chip",
+    [
+        ([], "blackhole_P150.yaml", "0"),
+        (["do_shared=0", "do_xrm=0"], "blackhole_P150.yaml", "0"),
+        (["do_topk=0", "do_dbg=1"], "blackhole_P150.yaml", "0"),
+        (["partial_dtype=fp32"], "blackhole_P150.yaml", "0"),
+        ([], "blackhole_P300_both_mmio.yaml", "0"),  # the box's cards: P300 (both chips, different harvest masks)
+        ([], "blackhole_P300_both_mmio.yaml", "1"),
+    ],
+)
+def test_kernels_compile_and_plan_is_consistent_on_the_mock_device(flags, desc, chip):
+    """All kernels JIT-compile and link; kernel / CB / runtime-arg / role consistency (mock_compile.check_plan); every NoC
+    coordinate of the layout equals the mock device's worker grid for that cluster descriptor.  No hardware."""
     env = {k: v for k, v in os.environ.items() if k != "TT_VISIBLE_DEVICES"}
+    env["MF_MOCK_DESC"] = str(MOCK_DIR / desc)
+    env["MF_MOCK_CHIP"] = chip
     env["PYTHONPATH"] = str(Path(__file__).resolve().parents[5]) + os.pathsep + env.get("PYTHONPATH", "")
     r = subprocess.run([sys.executable, str(MOCK_SCRIPT), *flags], env=env, capture_output=True, text=True, timeout=900)
     out = r.stdout + r.stderr
     assert "PLAN PROBLEM" not in out, [ln for ln in out.splitlines() if "PLAN PROBLEM" in ln]
-    assert "COMPILED" in out, out[-3000:]
+    assert "NOC OK" in out and "COMPILED" in out, out[-3000:]
+
+
+def test_check_layout_against_catches_wrong_coordinates():
+    """The pre-launch assertion: every coordinate the program addresses must be the device's own NoC coordinate."""
+    expected = _noc()
+    lay = mf.Layout(expected, (10, 9))
+    assert mf.check_layout_against(lay, expected, (11, 10)) == 64 + 17 + 1 + 1 + 2
+    for core in (lay.workers[5], lay.reducers[3], lay.gather, lay.drain):  # one wrong coordinate at a time
+        wrong = dict(expected)
+        wrong[core] = (expected[core][0], expected[core][1] + 1)
+        lay2 = mf.Layout.__new__(mf.Layout)
+        lay2.__dict__.update(lay.__dict__)
+        lay2.noc = wrong
+        with pytest.raises(RuntimeError, match="NoC coordinate check failed"):  # allow-pytest.raises: --noconftest
+            mf.check_layout_against(lay2, expected, (11, 10))
+    lay3 = mf.Layout.__new__(mf.Layout)
+    lay3.__dict__.update(lay.__dict__)
+    lay3.reducers = [(7, 0)] * 16 + [(11, 3)]  # a core outside the 11 x 10 grid
+    with pytest.raises(RuntimeError, match="not a core"):  # allow-pytest.raises: --noconftest
+        mf.check_layout_against(lay3, expected, (11, 10))
+    lay4 = mf.Layout.__new__(mf.Layout)
+    lay4.__dict__.update(lay.__dict__)
+    lay4.rect = (1, 2, 8, 11)  # a rectangle that spans the NoC gap
+    with pytest.raises(RuntimeError, match="rect high|dense"):  # allow-pytest.raises: --noconftest
+        mf.check_layout_against(lay4, expected, (11, 10))
