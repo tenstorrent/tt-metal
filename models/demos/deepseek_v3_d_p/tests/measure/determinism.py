@@ -56,6 +56,17 @@ def marker_chips(marker):
     return [chip for chip, shard in enumerate(shards) if float(ttnn.to_torch(shard).item())]
 
 
+def device_ids(mesh_device, chips):
+    """ " (device ids [...])" for mesh positions `chips` (marker_chips order, the mesh's row-major device order), or ""
+    when the mesh cannot say. Mesh positions are not chips a person can find; device ids are what the DIDT runner
+    joins to PCI addresses."""
+    try:
+        ids = list(mesh_device.get_device_ids())
+        return f" (device ids {[ids[c] for c in chips]})"
+    except Exception:
+        return ""
+
+
 def device_mismatch_marker_is_set(marker):
     return bool(marker_chips(marker))
 
@@ -78,13 +89,16 @@ def mismatch_report(names, references, outputs):
     return "\n".join(lines) or "the marker was set but the last outputs match their references"
 
 
-def check_determinism(mesh_device, step, traced):
-    """RUNS eager calls back to back, RUNS replays of `traced()` (a fresh TracedStep over the same step) each
-    copied into a buffer allocated before the capture, and the first replay against the first eager run, all compared
-    on device. Returns failure text, or None."""
+def check_determinism(mesh_device, step, traced, runs=RUNS):
+    """`runs` eager calls back to back (a soak raises it; the marker folds as it goes, so memory does not grow), RUNS
+    replays of `traced()` (a fresh TracedStep over the same step) each copied into a buffer allocated before the
+    capture, and the first replay against the first eager run, all compared on device. Returns failure text, or
+    None."""
+    if runs < 2:
+        raise ValueError(f"runs must be at least 2 (the first is the reference), got {runs}")
     reference, last, copies, markers = tensors(step()), None, [], {}
     try:
-        for _ in range(1, RUNS):
+        for _ in range(1, runs):
             out = tensors(step())
             markers["eager runs"] = fold_mismatches(markers.get("eager runs"), reference, out)
             free(last)  # safe: later work reusing it runs after the queued compare (one CQ)
@@ -110,7 +124,9 @@ def check_determinism(mesh_device, step, traced):
             )
         except Exception as e:
             detail = f"(diagnostics failed: {e})"
-        return "; ".join(f"{name} differ on chips {chips}" for name, chips in failed.items()) + f"\n{detail}"
+        return "; ".join(
+            f"{name} differ on chips {chips}{device_ids(mesh_device, chips)}" for name, chips in failed.items()
+        ) + (f"\n{detail}")
     finally:
         drain(mesh_device)
         free([reference, last, copies, list(markers.values())])
