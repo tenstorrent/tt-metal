@@ -50,6 +50,7 @@ ttnn::Tensor tilize(
     bool use_low_perf,
     tt::tt_metal::Tile tile,
     const std::optional<CoreRangeSet>& sub_core_grids) {
+    operations::data_movement::validate_sub_core_grids_not_empty(sub_core_grids);
     // input_tensor.device() is null for a deallocated tensor, and both the zero-volume branch below and the
     // buffer sizing after it read it before the device op validates its inputs. Check first, with the
     // device op's message.

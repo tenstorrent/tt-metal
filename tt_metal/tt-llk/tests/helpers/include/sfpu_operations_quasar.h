@@ -168,9 +168,8 @@ inline constexpr bool unhandled_op = false;
 template <sfpi::DataLayout L>
 using layout_c = std::integral_constant<sfpi::DataLayout, L>;
 
-// Calls fn(layout_c<L>{}) with the explicit SFPLOAD/SFPSTORE layout of a float Dest. A 32-bit Dest is F32 whatever
-// the family; a 16-bit Dest follows the family's exponent width: F16a for Float16 and MxFp4_2x_A (5-bit), F16b for
-// Float16_b and MxFp4_2x_B (8-bit). Any other family has no explicit layout: HW-implied.
+// Calls fn(layout_c<L>{}) with the explicit SFPLOAD/SFPSTORE layout of a float Dest: F32 on a 32-bit Dest, else F16a or
+// F16b by the family's exponent width. A family with no explicit layout gets Default (HW-implied).
 template <bool EN_32BIT_DEST, typename Fn>
 inline void dispatch_dest_float_layout(const DataFormat family, Fn&& fn)
 {
@@ -197,9 +196,8 @@ inline void dispatch_dest_float_layout(const DataFormat family, Fn&& fn)
     }
 }
 
-// SFPU_COMPUTE_API_KERNELS (set by the test) sends exp and float ADD through calculate_exponential /
-// calculate_sfpu_binary, the kernels exp_tile / add_binary_tile call, which take the HW-implied (Default) Dest
-// format. Without it they go through the op types with an explicit layout.
+// SFPU_COMPUTE_API_KERNELS (set by the test) sends exp and float ADD through calculate_exponential / calculate_sfpu_binary,
+// the kernels exp_tile / add_binary_tile call (HW-implied Dest format). Without it they go through the op types.
 #ifdef SFPU_COMPUTE_API_KERNELS
 inline constexpr bool kComputeApiKernels = true;
 #else
@@ -879,8 +877,8 @@ void call_unary_sfpu_operation_quasar(
                 sfpu_format,
                 [&](auto l)
                 {
-                    ckernel::sfpu::ExpDest<APPROX, is_fp32_dest_acc_en, decltype(l)::value, ITERATIONS>::
-                        template run<DST_SYNC, is_fp32_dest_acc_en, TILE_SHAPE>(dst_index, vector_mode);
+                    ckernel::sfpu::dest_op_t<ckernel::op::Exp<APPROX>, decltype(l)::value, ITERATIONS, TILE_SHAPE>::template run<DST_SYNC, is_fp32_dest_acc_en>(
+                        dst_index, vector_mode);
                 });
         }
     }
@@ -1010,7 +1008,10 @@ void call_unary_sfpu_operation_quasar(
         dispatch_dest_float_layout<is_fp32_dest_acc_en>(
             sfpu_format,
             [&](auto l)
-            { ckernel::sfpu::SquareDest<decltype(l)::value, ITERATIONS>::template run<DST_SYNC, is_fp32_dest_acc_en, TILE_SHAPE>(dst_index, vector_mode); });
+            {
+                ckernel::sfpu::dest_op_t<ckernel::op::Square, decltype(l)::value, ITERATIONS, TILE_SHAPE>::template run<DST_SYNC, is_fp32_dest_acc_en>(
+                    dst_index, vector_mode);
+            });
     }
     else if constexpr (is_trig_op(OPERATION))
     {
@@ -1866,6 +1867,58 @@ void init_binary_sfpu_operation_quasar([[maybe_unused]] std::uint32_t zero_point
         // One op-templated quant kernel; DEQUANT's caller passes bits of -zero_point.
         quant_family_init<quant_variant_of<OP>(), SIGN_MAGNITUDE_FORMAT>(zero_point);
     }
+    // The 8-bit quantization.h entry points, through the *_tile_init wrappers' init macro. The function
+    // reference drops requant_init's default arguments, so out_zero_point is passed explicitly.
+    else if constexpr (OP == BinaryOp::QUANT_UINT8)
+    {
+        SFPU_BINARY_INIT_FN_ARGS(quant_int32, sfpu::quant_init, (APPROXIMATION_MODE, SIGN_MAGNITUDE_FORMAT, DataFormat::UInt8), zero_point);
+    }
+    else if constexpr (OP == BinaryOp::QUANT_INT8)
+    {
+        SFPU_BINARY_INIT_FN_ARGS(quant_int32, sfpu::quant_init, (APPROXIMATION_MODE, SIGN_MAGNITUDE_FORMAT, DataFormat::Int8), zero_point);
+    }
+    else if constexpr (OP == BinaryOp::REQUANT_UINT8)
+    {
+        SFPU_BINARY_INIT_FN_ARGS(
+            requant_int32, sfpu::requant_init, (APPROXIMATION_MODE, SIGN_MAGNITUDE_FORMAT, DataFormat::UInt8), zero_point, 0u /*out_zero_point*/);
+    }
+    else if constexpr (OP == BinaryOp::REQUANT_INT8)
+    {
+        SFPU_BINARY_INIT_FN_ARGS(
+            requant_int32, sfpu::requant_init, (APPROXIMATION_MODE, SIGN_MAGNITUDE_FORMAT, DataFormat::Int8), zero_point, 0u /*out_zero_point*/);
+    }
+    else if constexpr (OP == BinaryOp::REQUANT_INT8_IN)
+    {
+        SFPU_BINARY_INIT_FN_ARGS(
+            requant_int32,
+            sfpu::requant_init,
+            (APPROXIMATION_MODE, SIGN_MAGNITUDE_FORMAT, DataFormat::Int32, true /*INT8_INPUT*/),
+            zero_point,
+            0u /*out_zero_point*/);
+    }
+    else if constexpr (OP == BinaryOp::REQUANT_INT8_IN_UINT8_OUT)
+    {
+        SFPU_BINARY_INIT_FN_ARGS(
+            requant_int32,
+            sfpu::requant_init,
+            (APPROXIMATION_MODE, SIGN_MAGNITUDE_FORMAT, DataFormat::UInt8, true /*INT8_INPUT*/),
+            zero_point,
+            0u /*out_zero_point*/);
+    }
+    else if constexpr (OP == BinaryOp::REQUANT_INT8_IN_INT8_OUT)
+    {
+        SFPU_BINARY_INIT_FN_ARGS(
+            requant_int32,
+            sfpu::requant_init,
+            (APPROXIMATION_MODE, SIGN_MAGNITUDE_FORMAT, DataFormat::Int8, true /*INT8_INPUT*/),
+            zero_point,
+            0u /*out_zero_point*/);
+    }
+    else if constexpr (OP == BinaryOp::DEQUANT_INT8)
+    {
+        // dequant_int8_tile_init: the caller passes the bits of -(zero_point + 128).
+        SFPU_BINARY_INIT_FN_ARGS(dequant_int32, sfpu::dequant_init, (APPROXIMATION_MODE, SIGN_MAGNITUDE_FORMAT, true /*INT8_INPUT*/), zero_point);
+    }
     else if constexpr (OP == BinaryOp::ATAN2)
     {
         // Programs the Newton-Raphson reciprocal constant. is_fp32_dest_acc_en must be the
@@ -2032,8 +2085,8 @@ void call_binary_sfpu_operation_quasar(std::uint32_t src0_tile, std::uint32_t sr
     {
         if (math_format == DataFormat::Int32)
         {
-            ckernel::sfpu::AddIntDest<SIGN_MAGNITUDE_FORMAT, ITERATIONS, TILE_SHAPE>::template run<DST_SYNC, is_fp32_dest_acc_en, TILE_SHAPE>(
-                src0_tile, src1_tile, dst_tile, vector_mode);
+            ckernel::sfpu::dest_op_t<ckernel::op::Add<>, SIGN_MAGNITUDE_FORMAT ? sfpi::DataLayout::SM32 : sfpi::DataLayout::I32, ITERATIONS, TILE_SHAPE>::
+                template run<DST_SYNC, is_fp32_dest_acc_en>(src0_tile, src1_tile, dst_tile, vector_mode);
         }
         else if constexpr (kComputeApiKernels)
         {
@@ -2054,8 +2107,15 @@ void call_binary_sfpu_operation_quasar(std::uint32_t src0_tile, std::uint32_t sr
                 math_format,
                 [&](auto l)
                 {
-                    ckernel::sfpu::AddDest<is_fp32_dest_acc_en, dst_rounding_mode, decltype(l)::value, ITERATIONS, TILE_SHAPE>::
-                        template run<DST_SYNC, is_fp32_dest_acc_en, TILE_SHAPE>(src0_tile, src1_tile, dst_tile, vector_mode);
+                    constexpr sfpi::DataLayout layout = decltype(l)::value;
+                    // The op tag picks the math from an explicit layout. The HW-implied layout names no register width, so
+                    // its bf16 rounding is spelled out here.
+                    using Math = std::conditional_t<
+                        layout == sfpi::DataLayout::Default,
+                        ckernel::sfpu::AddFloatMath<!is_fp32_dest_acc_en && dst_rounding_mode == ckernel::DstRoundingMode::NearestEven>,
+                        ckernel::sfpu::math_for_t<ckernel::op::Add<dst_rounding_mode>, layout>>;
+                    ckernel::sfpu::SfpuDestOp<Math, layout, ITERATIONS, TILE_SHAPE>::template run<DST_SYNC, is_fp32_dest_acc_en>(
+                        src0_tile, src1_tile, dst_tile, vector_mode);
                 });
         }
     }
@@ -2358,6 +2418,78 @@ void call_binary_sfpu_operation_quasar(std::uint32_t src0_tile, std::uint32_t sr
             src1_tile,
             dst_tile,
             vector_mode);
+    }
+    // The 8-bit quantization.h entry points, as each *_tile wrapper calls them. UInt8 output shares
+    // the Int32 kernels; OUTPUT_FORMAT only changes the init.
+    else if constexpr (OP == BinaryOp::QUANT_UINT8)
+    {
+        SFPU_BINARY_CALL(
+            DST_SYNC,
+            is_fp32_dest_acc_en,
+            calculate_quant_int32,
+            (APPROXIMATION_MODE, ITERATIONS, SIGN_MAGNITUDE_FORMAT),
+            src0_tile,
+            src1_tile,
+            dst_tile,
+            VectorMode::RC);
+    }
+    else if constexpr (OP == BinaryOp::QUANT_INT8)
+    {
+        SFPU_BINARY_CALL(
+            DST_SYNC, is_fp32_dest_acc_en, calculate_quant_int32_int8_pack, (APPROXIMATION_MODE, ITERATIONS), src0_tile, src1_tile, dst_tile, VectorMode::RC);
+    }
+    else if constexpr (OP == BinaryOp::REQUANT_UINT8)
+    {
+        SFPU_BINARY_CALL(
+            DST_SYNC,
+            is_fp32_dest_acc_en,
+            calculate_requant_int32,
+            (APPROXIMATION_MODE, ITERATIONS, SIGN_MAGNITUDE_FORMAT),
+            src0_tile,
+            src1_tile,
+            dst_tile,
+            VectorMode::RC);
+    }
+    else if constexpr (OP == BinaryOp::REQUANT_INT8)
+    {
+        SFPU_BINARY_CALL(
+            DST_SYNC, is_fp32_dest_acc_en, calculate_requant_int32_int8_pack, (APPROXIMATION_MODE, ITERATIONS), src0_tile, src1_tile, dst_tile, VectorMode::RC);
+    }
+    else if constexpr (OP == BinaryOp::REQUANT_INT8_IN || OP == BinaryOp::REQUANT_INT8_IN_UINT8_OUT)
+    {
+        SFPU_BINARY_CALL(
+            DST_SYNC,
+            is_fp32_dest_acc_en,
+            calculate_requant_int32,
+            (APPROXIMATION_MODE, ITERATIONS, SIGN_MAGNITUDE_FORMAT, true /*INT8_INPUT*/),
+            src0_tile,
+            src1_tile,
+            dst_tile,
+            VectorMode::RC);
+    }
+    else if constexpr (OP == BinaryOp::REQUANT_INT8_IN_INT8_OUT)
+    {
+        SFPU_BINARY_CALL(
+            DST_SYNC,
+            is_fp32_dest_acc_en,
+            calculate_requant_int32_int8_pack,
+            (APPROXIMATION_MODE, ITERATIONS, true /*INT8_INPUT*/),
+            src0_tile,
+            src1_tile,
+            dst_tile,
+            VectorMode::RC);
+    }
+    else if constexpr (OP == BinaryOp::DEQUANT_INT8)
+    {
+        SFPU_BINARY_CALL(
+            DST_SYNC,
+            is_fp32_dest_acc_en,
+            calculate_dequant_int32,
+            (APPROXIMATION_MODE, ITERATIONS, SIGN_MAGNITUDE_FORMAT, true /*INT8_INPUT*/),
+            src0_tile,
+            src1_tile,
+            dst_tile,
+            VectorMode::RC);
     }
     else if constexpr (OP == BinaryOp::FMOD)
     {

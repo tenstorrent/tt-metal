@@ -32,3 +32,4 @@ dashboards:
       - job: check-symlinks-valid
       - job: check-sweeps-workflow
       - job: check-interleaved-addr-gen-usage
+      - job: check-docker-bake-ci

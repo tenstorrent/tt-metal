@@ -464,7 +464,11 @@ protected:
             rto.set_enable_fabric_telemetry(true);
         }
 
-        SetFabricConfig(FabricConfig::FABRIC_2D);
+        // TT_INTER_DOMAIN_FABRIC: FABRIC_2D by default, or a torus
+        const char* fabric_env = std::getenv("TT_INTER_DOMAIN_FABRIC");
+        const auto fabric = enchantum::cast<FabricConfig>(fabric_env ? fabric_env : "FABRIC_2D");
+        ASSERT_TRUE(fabric.has_value()) << "unknown TT_INTER_DOMAIN_FABRIC " << (fabric_env ? fabric_env : "");
+        SetFabricConfig(*fabric);
         mesh_ = distributed::MeshDevice::create(
             distributed::MeshDeviceConfig(distributed::SystemMesh::instance().shape()));
         my_mesh_ = *mesh_->get_fabric_node_id(distributed::MeshCoordinate(0, 0)).mesh_id;
