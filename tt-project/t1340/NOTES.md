@@ -131,3 +131,22 @@ and the tables' folder, as data for its export work.
 - `chain1340` (run 4845) is alive: own-text at 16 of 28 tiles at 08:13 PST, 155-180 s a tile: own-text ends about
   08:50 PST, `rows-ramp-text.json` likely about 10:15 PST (conservative 10:45 PST). No new row since 07:50 PST.
 - The next step is unchanged: 'Next step (the wake)' above.
+
+## Wake of 08:18 PST (run 4875): the last steps are now a script in the wait
+
+No result yet: at 08:18 PST the own-text decode was at 20 of 28 tiles (140-180 s a tile), so `rows-own-text.json`
+comes about 08:40 PST and `rows-ramp-text.json` about 09:50 PST (conservative 10:30 PST).
+
+The task's budget is nearly spent, so the wake's steps are in `tt-project/t1340/finalize1340.py`, the hand-off's
+`on_pass_cmd` (model-free, safe to run twice). Once `rows-ramp-text.json` is there it:
+1. waits up to 2 min for the extras' stored-Y reads (`extras1340c.rc`), then runs `verdict1340.py`;
+2. if the verdict is "not complete" or "no pulse to split", prints why and exits 1 (a model run wakes: do the
+   "Next step (the wake)" list above by hand);
+3. else writes `ANSWER.txt` in the private folder (the chat message and the verdict script's print), files the
+   receipt for o497 and writes the `done` hand-off (message, cells, follow-ups) to `$TTP_RESULT`. The daemon then
+   stops chain1340 (the leaves decodes) with the task.
+
+Tested at 08:27 PST with `finalize1340.py --test DIR` on three made-up verdicts (VAE's share 0.8, 0.5, 0.1): 16
+message lines each, the fix candidate and its bound follow the share (0.67 or more: VAE side, bound 0.072 plus what
+the plain frames share; between: both, VAE side share x 0.072; 0.33 or less: latents side, two passes 0.575 to
+0.380). Extras without their stored-Y rows are given from the float-Y files and named as not finished.
