@@ -555,6 +555,12 @@
    "test": null,
    "why": "explanation text under a LOAD line when a chunk's box kW is under 12 (power-limit ceiling or stall); it judges no chip, and the bus-bar stage sets CHUNK_KW_TARGET=0 (kW is not its target)"
   },
+  "tools/scaleout/exabox/health_check_test_suite/test_infrastructure/analyze_health_check_results.py::links_fabric": {
+   "by": "end_fabric",
+   "kind": "relocated",
+   "test": "test_the_detail_of_a_stage_check_is_kept_past_the_default_cut",
+   "why": "the whole-box fabric open runs in the end stage now; its check is end_fabric"
+  },
   "tools/scaleout/exabox/health_check_test_suite/tiers.py::galaxy_load": {
    "by": "parts_plan",
    "kind": "relocated",

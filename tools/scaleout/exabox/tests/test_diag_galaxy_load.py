@@ -610,6 +610,8 @@ class TestLinks(unittest.TestCase):
         ), mock.patch.object(
             diag_runner, "run_triage"
         ), mock.patch.object(
+            diag_runner, "run_end_open"  # a live-AER run opens no device
+        ), mock.patch.object(
             diag_runner, "AerWindow", FakeWindow
         ), contextlib.redirect_stdout(
             io.StringIO()

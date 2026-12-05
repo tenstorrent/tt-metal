@@ -867,13 +867,17 @@ def run_diag(
     # Phase 4: post-test reset. Its job is to hand phase 5 a freshly reset unit
     # and to guarantee the triage probes, which open every chip read-write,
     # never run concurrently with the tests.
+    # --skip-reset, or --skip-triage without --stage-order, drops the reset only: the end open still runs.
     post_test_plan = () if skip_reset or (skip_triage and stage_order is None) else plan.post_test_resets
-    if post_test_plan:
+    if plan.post_test_resets:
         post_reset_phase = Phase(name="post_test_reset")
         t0 = time.time()
         _start("end")
-        aer_reset(lambda: run_post_test_reset(tt_smi_path, post_test_plan, post_reset_phase, dry_run, reset_gate, hook))
-        end_delay(cfg, dry_run)
+        if post_test_plan:
+            aer_reset(
+                lambda: run_post_test_reset(tt_smi_path, post_test_plan, post_reset_phase, dry_run, reset_gate, hook)
+            )
+            end_delay(cfg, dry_run)
         _guarded(
             post_reset_phase,
             END_FABRIC,

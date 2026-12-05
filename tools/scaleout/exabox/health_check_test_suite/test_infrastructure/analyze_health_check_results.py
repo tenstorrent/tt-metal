@@ -59,7 +59,7 @@ CHECK_CATEGORY = {
     "didt_runner_weekly": "stress_test",
     "links_pair": "eth",
     "links_sweep": "eth",
-    "links_fabric": "eth",
+    "end_fabric": "eth",
     "hsc_input_status": "board",
     "pcie_enum_count_after_tests": "pcie",
 }
@@ -117,7 +117,7 @@ DETAIL_RICH = {
     "pcie_enum_count",
     "pcie_aer_diff",
     "asic_thermal_precheck",
-    "links_fabric",
+    "end_fabric",
     "hsc_input_status",
     "pcie_enum_count_after_tests",
     "pcie_aer_delta",

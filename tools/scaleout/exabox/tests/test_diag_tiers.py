@@ -742,6 +742,31 @@ class TestStageOrder(unittest.TestCase):
         # A reset phase that only skipped stays SKIP (all_skip_stays_skip), not PASS.
         self.assertEqual([report["phases"][p]["status"] for p in ("reset_loop", "post_test_reset")], ["SKIP", "SKIP"])
 
+    def test_the_end_open_runs_without_the_end_reset_under_skip_reset_or_skip_triage(self):
+        import diag_runner
+
+        from diag.end_open import END_FABRIC
+        from diag.model import Check
+
+        def opened(_tt_metal, _cfg, phase, *_a, **_kw):
+            phase.add(Check(name=END_FABRIC, status="PASS", ip="eth"))
+
+        for label, kw, resets in (
+            ("default", {}, 1),
+            ("--skip-reset", {"skip_reset": True}, 0),
+            ("--skip-triage", {"skip_triage": True}, 0),
+            ("--skip-triage --stage-order end", {"skip_triage": True, "stage_order": "end"}, 1),
+        ):
+            with self.subTest(label), mock.patch.object(diag_runner, "run_post_test_reset") as post, mock.patch.object(
+                diag_runner, "run_end_open", side_effect=opened
+            ) as end, mock.patch.object(diag_runner, "call_hook") as hook:
+                _rc, report = run_weekly(
+                    tt_smi_path="/usr/bin/true", skip_qsfp_tests=True, skip_sys_triage=True, hook="H", **kw
+                )
+                self.assertEqual((post.call_count, end.call_count), (resets, 1))
+                self.assertIn(END_FABRIC, [c["name"] for c in report["phases"]["post_test_reset"]["checks"]])
+                self.assertIn(("H", "stage-start", "end"), [c.args[:3] for c in hook.call_args_list])
+
     def test_reset_only(self):
         t = select_stages(TIERS["weekly"], "reset")
         self.assertEqual(

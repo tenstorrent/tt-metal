@@ -124,7 +124,7 @@ def run_end_open(
     opener: Callable[[list[str], dict, float], tuple[int, str, bool]] = run_open,
 ) -> None:
     """Add END_FABRIC and END_AER to *phase*, the end reset's phase: SKIP when that reset did not pass or chips are
-    missing, else the open; a FAIL gets one more glx_reset and recount (END_RESET)."""
+    missing, else the open; a FAIL gets one more glx_reset and recount (END_RESET), only when the end reset ran."""
     reset = next((c for c in phase.checks if c.name == POST_TEST_RESET_OK), None)
     missing = [] if dry_run else recount_chips(sys_root)[1]
     why = "(dry) no device is opened" if dry_run else ""
@@ -143,7 +143,7 @@ def run_end_open(
     check = judge_open(rc, out, hung, bound_s, sys_root)
     phase.add(check)
     check_aer(phase, before, read_aer(sys_root), name=END_AER, window="the end open")
-    if check.status == FAIL:
+    if check.status == FAIL and reset:
         reset_loop(
             resolve_tt_smi(tt_smi_path),
             ("-glx_reset",),

@@ -173,7 +173,7 @@ Examples:
   # Weekly tier with the QSFP phase, results in a named directory
   $(basename "$0") weekly --output-dir /data/hc-run-1 --gh-token "\$GH_TOKEN"
 
-  # Snapshot-only smoke: no resets, tests, triage or QSFP
+  # Snapshot smoke: no resets, tests, triage or QSFP; the end fabric open still runs
   $(basename "$0") daily --skip-reset --skip-tests --skip-triage --skip-qsfp-tests
 EOF
 }

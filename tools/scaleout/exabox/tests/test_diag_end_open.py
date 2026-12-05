@@ -163,6 +163,12 @@ class TestRunEndOpen(unittest.TestCase):
         self.assertEqual(self.resets, [["tt-smi", "-glx_reset"]])
         self.assertEqual(got[END_RESET].status, PASS)
 
+    def test_with_no_end_reset_the_open_still_runs_and_a_failure_gets_no_reset(self):
+        got = self._run(Phase(name="post_test_reset"), rc=1, out="MESH 4x8 close_mesh_device: RuntimeError: x\n")
+        self.assertEqual(got[END_FABRIC].status, FAIL)
+        self.assertEqual((len(self.opened), self.resets), (1, []))
+        self.assertNotIn(END_RESET, got)
+
     def test_a_chip_lost_in_the_end_glx_reset_reaches_the_verdict(self):
         phase = self._phase()
         self._run(

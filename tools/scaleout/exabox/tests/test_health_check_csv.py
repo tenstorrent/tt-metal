@@ -53,6 +53,7 @@ class TestTestsPhaseRows(unittest.TestCase):
         phases = {
             "busbar": Check(name="busbar_qb", status=FAIL, ip="asic", details=long),
             "links": Check(name="links_pair", status=FAIL, ip="eth", details=long),
+            "post_test_reset": Check(name="end_fabric", status=FAIL, ip="eth", details=long),
             "tray_power": Check(name="tray_power", status=WARN, ip="board", details=long),
             "snapshot": Check(name="pcie_enum_count", status=FAIL, ip="pcie", details=long),
         }

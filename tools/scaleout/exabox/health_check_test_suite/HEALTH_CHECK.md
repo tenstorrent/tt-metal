@@ -25,7 +25,7 @@ cd $TT_METAL_HOME
 # Daily tier (2 resets + GDDR fast + eth link_up/bandwidth + triage + QSFP tests)
 ./tools/scaleout/exabox/health_check_test_suite/run_diag.sh daily
 
-# Snapshot-only smoke (fastest iteration)
+# Snapshot smoke: no resets, tests, triage or QSFP; the end fabric open still runs
 ./tools/scaleout/exabox/health_check_test_suite/run_diag.sh daily --skip-reset --skip-tests --skip-triage --skip-qsfp-tests
 
 # Offline / dev iteration against a stored snapshot
@@ -184,8 +184,9 @@ this count it is one reset: the errors while it runs are left out.
   since the reset is what can bring the chips back. Under `--skip-reset` the
   sweep runs with no reset first, on the unit as it is. Each pair program sees
   only its two chips and runs without `TT_MESH_GRAPH_DESC_PATH`, so its 2-chip
-  topology is discovered, not taken from a whole-box descriptor. Then one
-  whole-box fabric open and close (`links_fabric`).
+  topology is discovered, not taken from a whole-box descriptor. The
+  whole-box fabric open and close runs later, in the end stage (`end_fabric`,
+  [The end open](#the-end-open)).
 
 The [Bus-bar stage](#bus-bar-stage), [Links stage](#links-stage) and
 [Stage config and hook events](#stage-config-and-hook-events) sections below give
@@ -492,7 +493,8 @@ then the DRAM and NOC pattern walls and the per-core NOC walk (`end_dbi_wall_s`,
 `<WORD> FAIL` line, with the chips named by BDF, tray and
 ASIC; its log is `end_fabric.log`. It is SKIP when the end reset did not pass, chips are missing, or on a dry run.
 `end_aer` reads the AER counters across the open. A failed open gets one more `tt-smi -glx_reset` and recount
-(`reset_end`), so the unit is not left in the state that broke it.
+(`reset_end`), so the unit is not left in the state that broke it. Under `--skip-reset`, or `--skip-triage` without
+`--stage-order`, there is no end reset: the open runs on the unit as it is, with no reset after a failed open.
 
 ### The interface
 
@@ -1005,10 +1007,10 @@ per core) and `erisc_debug.log` (command, exit code and stderr), so
 | `--heavy-s N`, `--heavy-ops OPS`, `--heavy-x-s N`, `--heavy-x-ops OPS` | the tier's plan | [Galaxy load](#the-galaxy-load) (`daily`, `weekly`, `full`): the heavy step's seconds, DIDT ops, seconds of extra ops at its end, and extra ops (op names: letters, digits and `_`). |
 | `--heavy-n N`, `--burst-gap-ms N`, `--trays LIST`, `--mm-throttle 1-5` | the tier's plan | Galaxy load: heavy ops per launch (mix, heavy), pause after each burst, load only these trays (mix, heavy), matmul di/dt throttle (`TT_MM_THROTTLE_PERF`). |
 | `--dry-run` | off | Print intended subprocess calls; skip destructive steps |
-| `--skip-reset` | off | Skip every reset, and so the retest: the reset loop, the post-test reset and the `tt-smi -glx_reset` before the links sweep. The sweep itself still runs on a link fault, on the unit as it is. The DIDT runner, which resets the galaxy before every attempt, is SKIP. |
+| `--skip-reset` | off | Skip every reset, and so the retest: the reset loop, the post-test reset and the `tt-smi -glx_reset` before the links sweep. The sweep itself and the end open (`end_fabric`) still run, on the unit as it is. The DIDT runner, which resets the galaxy before every attempt, is SKIP. |
 | `--tests LIST` | the tier's tests | Run only these tests of the tier, comma-separated: a test name (`links`, `busbar`, a gtest, pytest or DIDT runner) or one bus-bar step (`busbar_qb`, `busbar_mix`, `busbar_step`, `busbar_heavy`, `busbar_code`). The retest keeps only the tests picked. A name the tier does not run is an error. E.g. `daily --tests busbar_heavy --heavy-s 60`, `daily --tests links --skip-reset`. `run_health_check.py --tests` passes it on. |
 | `--skip-tests` | off | Skip the tests (the gtests, the pytests and the galaxy load) and the retest |
-| `--skip-triage` | off | Skip the post-test reset and the triage phase entirely. `--skip-reset` also suppresses the post-test reset. |
+| `--skip-triage` | off | Skip the post-test reset and the triage phase entirely; the end open (`end_fabric`) still runs. `--skip-reset` also suppresses the post-test reset. |
 | `--triage-dir PATH` | `$HC_TRIAGE_DIR`, else `<repo>/tools/scaleout/kmd_triage` | Directory holding the triage scripts. Override only to run a working copy against a deployed checkout. |
 | `--triage-gating` | off | Let triage FAILs gate the run. Off holds them at WARN (noted in `details`); findings are recorded either way. |
 | `--skip-eth-status` | off | Skip the ETH status read entirely |
@@ -1079,7 +1081,7 @@ The detected rev is also recorded at the top of the JSON report as `detected_boa
 | `busbar_<step>` (`qb`, `mix`, `step`, `heavy`, `code`) | The step's program exits 0, prints no `<NAME> FAIL` line, and exits within its planned length plus 300 s | **FAIL** with the first FAIL line, or the exit code or hang and the last line of the log. **SKIP** on a dry run. |
 | `links_pair` | Every linked chip pair passes a 2-chip all-gather, data checked bit for bit | **FAIL** naming the pairs and channels; each link end, by tray, ASIC, port and BDF, in `link_ends`; or when UMD discovery fails. **SKIP** when UMD finds no linked pair (no link was tested). |
 | `links_sweep` | After a pair failure or hang, or a bus-bar hang or CCL failure (also when the `links_pair` discovery failed): a `tt-smi -glx_reset` (none under `--skip-reset`), then the pair test again at 10 s per pair, no new round started after 300 s in total, on the links UMD finds after the reset | **FAIL** as `links_pair`, or when UMD discovery after the reset fails. **SKIP** when the reset failed, when UMD finds no linked pair, or when the cap left pairs not reached (listed in `not_reached`). |
-| `links_fabric` | One whole-box fabric open and close | **FAIL** on a non-zero exit, a FAIL line or a hang |
+| `end_fabric` | In the end stage, after the end reset (none under `--skip-reset`): one whole-box fabric open, CCLs, walls and close ([The end open](#the-end-open)) | **FAIL** on a non-zero exit, a FAIL line or a hang |
 
 ### GDDR
 | Check | Rule | On fail |
