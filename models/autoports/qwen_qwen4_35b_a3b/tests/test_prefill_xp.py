@@ -33,6 +33,7 @@ from models.autoports.qwen_qwen4_35b_a3b.tt.prefill_xp import (  # noqa: E402
 )
 
 E, H, I = 256, 2048, 128
+GOLD = "/home/ubuntu/bringup/ref/goldens/prefill_S4096"
 
 
 def q8(w):
@@ -63,6 +64,9 @@ def main():
     ap.add_argument("--fid", default="hifi4")
     ap.add_argument("--chips", type=int, default=4, help="chips checked against the reference")
     ap.add_argument("--out", default="")
+    ap.add_argument("--golden-routes", type=int, default=None, help="timing: routes of this golden layer (repeated)")
+    ap.add_argument("--variants", nargs="*", default=[], help="timing: only these variants (default all)")
+    ap.add_argument("--no-host-trace", action="store_true", help="timing: skip the host / traced-replay split")
     a = ap.parse_args()
     g = torch.Generator().manual_seed(0)
     gus = [(torch.randn(E, H, 2 * I, generator=g) * 0.03).bfloat16() for _ in range(4)]
@@ -193,11 +197,46 @@ def main():
         res["xrm_equal"] = same
         print(f"x rows read in-kernel (row-major) == gathered x: {same}")
         ok &= same
-        for t in (xg, dst_t, wt_t, ysh_t, slabs, out, tab_t, slr, out2, slr2, out3, items, xa_t, tab3, slr3, out4):
+        # weight reads on RISC0, x rows + output rows on RISC1 (PFXP_SPLIT) == the default roles, bitwise
+        xps = PfExperts(mesh, wt, mb=a.mb, fid=a.fid, items_dram=True, split=True)
+        slr4 = ttnn.empty([1, 1, 8 * Sp + 32, H], ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG)
+        xps.run(xa_t, plan, y=slr4, dst=tab3, rm=True, xrm=True, items=items)
+        out5 = combr.run(slr4, ysh_t)
+        same = all(torch.equal(ttnn.to_torch(t).reshape(Sp, H), od2[c])
+                   for c, t in enumerate(ttnn.get_device_tensors(out5)))  # fmt: skip
+        res["split_equal"] = same
+        print(f"split roles (weights RISC0, x + y RISC1) == default roles: {same}")
+        ok &= same
+        for t in (
+            xg,
+            dst_t,
+            wt_t,
+            ysh_t,
+            slabs,
+            out,
+            tab_t,
+            slr,
+            out2,
+            slr2,
+            out3,
+            items,
+            xa_t,
+            tab3,
+            slr3,
+            out4,
+            slr4,
+            out5,
+        ):
             ttnn.deallocate(t)
         for S in a.time_S:
             Sp = S
-            idf, plan, idx, dst, wk, wsr = scatter_tables(routes(S, g), torch.rand(S, 8, generator=g), S, Sp)
+            if a.golden_routes is not None:  # real routes: a golden layer's top-8 of 4096 tokens, repeated to S
+                gd = torch.load(f"{GOLD}/layer_{a.golden_routes:02d}.pt", mmap=True)
+                rep_ = -(-S // 4096)
+                rids, rw = torch.cat([gd["moe.topk_ids"]] * rep_)[:S], torch.cat([gd["moe.topk_w"]] * rep_)[:S].float()
+            else:
+                rids, rw = routes(S, g), torch.rand(S, 8, generator=g)
+            idf, plan, idx, dst, wk, wsr = scatter_tables(rids, rw, S, Sp)
             npad = idx.numel()
             xg = ttnn.full([1, 1, npad, H], 0.01, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh,
                            memory_config=ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
@@ -252,60 +291,84 @@ def main():
 
             idx_t = rep(idx.reshape(1, npad).to(torch.int32), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
 
+            def f_split():
+                xps.run(xa_t, plan, y=slr, dst=tab3, rm=True, xrm=True)
+
+            def probe_s(defs):
+                def f():
+                    os.environ["PFXP_PROBE"] = defs
+                    try:
+                        xps.run(xa_t, plan, y=slr, dst=tab3, rm=True, xrm=True)
+                    finally:
+                        os.environ.pop("PFXP_PROBE", None)
+
+                return f
+
+            xps = PfExperts(mesh, wt, mb=a.mb, fid=a.fid, split=True)
             tm = {}
-            for nm, fn in (("sorted", f_sorted), ("scatter", f_scatter), ("combine", f_comb), ("rm", f_rm),
-                           ("combine_rm", f_combr), ("rm_xrm", f_xrm), ("x_gather", f_gather),
-                           ("xrm_no_w", probe("PFXP_PROBE_NOW")), ("xrm_no_y", probe("PFXP_PROBE_NOY")),
-                           ("xrm_no_w_y", probe("PFXP_PROBE_NOW,PFXP_PROBE_NOY"))):  # fmt: skip
+            vs = (("sorted", f_sorted), ("scatter", f_scatter), ("combine", f_comb), ("rm", f_rm),
+                  ("combine_rm", f_combr), ("rm_xrm", f_xrm), ("x_gather", f_gather),
+                  ("xrm_no_w", probe("PFXP_PROBE_NOW")), ("xrm_no_y", probe("PFXP_PROBE_NOY")),
+                  ("xrm_no_w_y", probe("PFXP_PROBE_NOW,PFXP_PROBE_NOY")), ("split", f_split),
+                  ("split_no_w", probe_s("PFXP_PROBE_NOW")), ("split_no_y", probe_s("PFXP_PROBE_NOY")),
+                  ("split_no_w_y", probe_s("PFXP_PROBE_NOW,PFXP_PROBE_NOY")))  # fmt: skip
+            for nm, fn in vs:
+                if a.variants and nm not in a.variants:
+                    continue
                 fn.mesh = mesh
                 tm[nm] = timed(fn, a.reps) * 1e3
-            # host vs device: enqueue-only time of the eager call (python plan + program dispatch), the host item
-            # schedule alone, and the device time of a traced replay (items from DRAM, written before the replay)
-            t0 = time.time()
-            for _ in range(a.reps):
-                f_xrm()
-            enq = (time.time() - t0) / a.reps * 1e3
-            ttnn.synchronize_device(mesh)
-            t0 = time.time()
-            for _ in range(a.reps):
-                xp.items(plan)
-            tm["host_items"] = (time.time() - t0) / a.reps * 1e3
-            tm["enqueue"] = enq
-            itb = xpd.items_buffer()
-            for nm, defs in (("trace", ""), ("trace_no_w_y", "PFXP_PROBE_NOW,PFXP_PROBE_NOY")):
-                os.environ["PFXP_PROBE"] = defs
-                try:
-                    xpd.write_items(plan, itb)
-                    xpd.run(xa_t, None, y=slr, dst=tab3, rm=True, xrm=True, items=itb)  # compile
-                    ttnn.synchronize_device(mesh)
-                    tid = ttnn.begin_trace_capture(mesh, cq_id=0)
-                    xpd.run(xa_t, None, y=slr, dst=tab3, rm=True, xrm=True, items=itb)
-                    ttnn.end_trace_capture(mesh, tid, cq_id=0)
-                    ttnn.execute_trace(mesh, tid, cq_id=0, blocking=True)
-                    t0 = time.time()
-                    for _ in range(a.reps):
-                        ttnn.execute_trace(mesh, tid, cq_id=0, blocking=False)
-                    ttnn.synchronize_device(mesh)
-                    tm[nm] = (time.time() - t0) / a.reps * 1e3
-                    ttnn.release_trace(mesh, tid)
-                finally:
-                    os.environ.pop("PFXP_PROBE", None)
-            ttnn.deallocate(itb)
-            print(
-                f"S {S}: rm_xrm eager {tm['rm_xrm']:.3f} ms = enqueue {enq:.3f} (host item schedule "
-                f"{tm['host_items']:.3f}); traced replay (device) {tm['trace']:.3f}, no_w_y {tm['trace_no_w_y']:.3f}"
-            )
+            print(f"S {S}: " + ", ".join(f"{k} {v:.3f}" for k, v in tm.items()))
+            if not a.no_host_trace:
+                # host vs device: enqueue-only time of the eager call (python plan + program dispatch), the host item
+                # schedule alone, and the device time of a traced replay (items from DRAM, written before the replay)
+                t0 = time.time()
+                for _ in range(a.reps):
+                    f_xrm()
+                enq = (time.time() - t0) / a.reps * 1e3
+                ttnn.synchronize_device(mesh)
+                t0 = time.time()
+                for _ in range(a.reps):
+                    xp.items(plan)
+                tm["host_items"] = (time.time() - t0) / a.reps * 1e3
+                tm["enqueue"] = enq
+                itb = xpd.items_buffer()
+                for nm, defs in (("trace", ""), ("trace_no_w_y", "PFXP_PROBE_NOW,PFXP_PROBE_NOY")):
+                    os.environ["PFXP_PROBE"] = defs
+                    try:
+                        xpd.write_items(plan, itb)
+                        xpd.run(xa_t, None, y=slr, dst=tab3, rm=True, xrm=True, items=itb)  # compile
+                        ttnn.synchronize_device(mesh)
+                        tid = ttnn.begin_trace_capture(mesh, cq_id=0)
+                        xpd.run(xa_t, None, y=slr, dst=tab3, rm=True, xrm=True, items=itb)
+                        ttnn.end_trace_capture(mesh, tid, cq_id=0)
+                        ttnn.execute_trace(mesh, tid, cq_id=0, blocking=True)
+                        t0 = time.time()
+                        for _ in range(a.reps):
+                            ttnn.execute_trace(mesh, tid, cq_id=0, blocking=False)
+                        ttnn.synchronize_device(mesh)
+                        tm[nm] = (time.time() - t0) / a.reps * 1e3
+                        ttnn.release_trace(mesh, tid)
+                    finally:
+                        os.environ.pop("PFXP_PROBE", None)
+                ttnn.deallocate(itb)
+                print(
+                    f"S {S}: rm_xrm eager {tm['rm_xrm']:.3f} ms = enqueue {enq:.3f} (host item schedule "
+                    f"{tm['host_items']:.3f}); traced replay (device) {tm['trace']:.3f}, no_w_y {tm['trace_no_w_y']:.3f}"
+                )
             rt = npad // 32
             cyc = {"lofi": 16, "hifi2": 32, "hifi3": 48, "hifi4": 64}[a.fid]
             fpu = rt * (64 * 8 + 4 * 64) * cyc / (110 * 1350e6) * 1e3
-            nmax = max(len(p) for p in xp.last_items)
-            # DRAM bytes of the scatter design: x rows (bf16) + weights per item + y rows (fp32) write; combine reads
-            items = sum(len(p) for p in xp.last_items)
-            byt = npad * H * 2 + items * 768 * 1088 + npad * H * 4
+            per_ = xp.items(plan)
+            nmax = max(len(p) for p in per_)
+            # DRAM bytes of the default (rm) design: x rows (bf16) + weights per item + bf16 y rows; combine reads
+            items = sum(len(p) for p in per_)
+            byt = npad * H * 2 + items * 768 * 1088 + npad * H * 2  # x bf16, weights, bf16 rm slabs
             res[f"t{S}"] = dict(tm, fpu_ms=fpu, dram_ms=byt / 512e9 * 1e3, rows=npad, items=items, max_items=nmax)
-            print(f"S {S}: rows {npad}, items {items} (max/core {nmax}); ms/layer: sorted {tm['sorted']:.3f}, scatter "
-                  f"{tm['scatter']:.3f}, combine {tm['combine']:.3f}, rm {tm['rm']:.3f}, combine_rm {tm['combine_rm']:.3f}, rm_xrm {tm['rm_xrm']:.3f}, x_gather {tm['x_gather']:.3f}, probes no_w {tm['xrm_no_w']:.3f} no_y {tm['xrm_no_y']:.3f} no_w_y {tm['xrm_no_w_y']:.3f}; FPU floor ({a.fid}) {fpu:.3f}, kernel DRAM bytes "
-                  f"{byt / 1e9:.2f} GB = {byt / 512e9 * 1e3:.3f} ms")  # fmt: skip
+            print(
+                f"S {S}: rows {npad}, items {items} (max/core {nmax}); ms/layer: "
+                + ", ".join(f"{k} {v:.3f}" for k, v in tm.items())
+                + f"; FPU floor ({a.fid}) {fpu:.3f}, kernel DRAM bytes {byt / 1e9:.2f} GB = {byt / 512e9 * 1e3:.3f} ms"
+            )
             for t in (xg, y, dst_t, wt_t, ysh_t, slabs, out, tab_t, slr, xa_t, tab3, idx_t):
                 ttnn.deallocate(t)
     finally:

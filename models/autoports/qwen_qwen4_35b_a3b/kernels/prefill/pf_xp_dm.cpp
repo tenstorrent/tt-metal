@@ -12,7 +12,7 @@ namespace {
 FORCE_INLINE uint64_t page(uint32_t addr, uint32_t pg_bytes, uint32_t p) {
     return get_noc_addr_from_bank_id<true>(p % NUM_DRAM_BANKS, addr + (p / NUM_DRAM_BANKS) * pg_bytes);
 }
-#if defined(PFXP_READER) && defined(PFXP_XRM)
+#if defined(PFXP_XRM) && (defined(PFXP_READER) != defined(PFXP_SPLIT))
 // row tile rt's 32 token rows (indices: words 64..95 of its table page) from the ROW_MAJOR activations, K chunk by
 // chunk
 FORCE_INLINE void x_row(uint32_t x_addr, uint32_t rt, uint32_t tab_addr, uint32_t tok_l1) {
@@ -90,10 +90,12 @@ void kernel_main() {
         }
         noc_async_read_barrier();
         cb_push_back(CB_W, KT * 8);
+#if !defined(PFXP_SPLIT)
 #if defined(PFXP_XRM)
         x_row(x_addr, rt0, dst_addr, get_write_ptr(CB_TOK));
 #else
         x_row(x_addr, rt0);
+#endif
 #endif
         // D: bank b tiles 64 + (nh, k, n4) -> L1 [k][n 64], n = 8b + 4nh + n4 (4 contiguous tiles per (nh, k))
         cb_reserve_back(CB_DW, 4 * NT);
@@ -114,10 +116,17 @@ void kernel_main() {
         // row weight tiles (fp32, the row's weight in all 32 columns), MB per item (fixed push size)
         cb_reserve_back(CB_WT, MB);
         const uint32_t wt = get_write_ptr(CB_WT);
+#if defined(PFXP_SPLIT)
+        for (uint32_t r = 0; r < mb; r++) {  // all rows' weights staged at their tile ends, one barrier
+            noc_async_read(page(dst_addr, TABW * 4, rt0 + r) + 128, wt + r * Y_TB + Y_TB - 128, 128);
+        }
+        noc_async_read_barrier();
+#endif
         for (uint32_t r = 0; r < mb; r++) {
-            const uint32_t stage = wt + r * Y_TB + Y_TB - 128;
-            noc_async_read(page(dst_addr, TABW * 4, rt0 + r) + 128, stage, 128);
+#if !defined(PFXP_SPLIT)
+            noc_async_read(page(dst_addr, TABW * 4, rt0 + r) + 128, wt + r * Y_TB + Y_TB - 128, 128);
             noc_async_read_barrier();
+#endif
             volatile tt_l1_ptr uint32_t* t = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(wt + r * Y_TB);
             uint32_t v[32];
             for (uint32_t i = 0; i < 32; i++) {
@@ -133,6 +142,7 @@ void kernel_main() {
         }
         cb_push_back(CB_WT, MB);
 #endif
+#if !defined(PFXP_SPLIT)
         for (uint32_t r = 1; r < mb; r++) {
 #if defined(PFXP_XRM)
             x_row(x_addr, rt0 + r, dst_addr, get_write_ptr(CB_TOK));
@@ -140,7 +150,13 @@ void kernel_main() {
             x_row(x_addr, rt0 + r);
 #endif
         }
+#endif
 #else
+#if defined(PFXP_SPLIT)  // the x rows of this item (GU phase), then its outputs (D phase)
+        for (uint32_t r = 0; r < mb; r++) {
+            x_row(x_addr, rt0 + r, dst_addr, get_write_ptr(CB_TOK));
+        }
+#endif
         for (uint32_t r = 0; r < mb; r++) {
 #if defined(PFXP_SCATTER)
             // destination rows of this row tile's 32 sorted rows
