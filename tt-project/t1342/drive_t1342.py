@@ -27,6 +27,7 @@ from loguru import logger
 from PIL import Image
 
 import ttnn  # noqa: F401
+from models.tt_dit.models.vae.minimax_h3 import latent_upscaler_minimax_h3 as lu
 from models.tt_dit.pipelines.minimax_h3 import pipeline_minimax_h3 as pm
 from models.tt_dit.pipelines.minimax_h3 import policy
 from models.tt_dit.pipelines.minimax_h3.pipeline_minimax_h3 import MiniMaxH3Pipeline
@@ -191,6 +192,7 @@ def test_t1342(mesh_device):
     capture0, sampler0, kf0 = ttnn.begin_trace_capture, pm.sampler, pipeline._encode_keyframes
     canvas0, enc0, refine0 = pipeline._resolve_explicit_canvas, pipeline._encode_request_prompt, pipeline._refine_schedulers
     lowres0, handoff0, lcm0 = pm.lowres_noise_rows, pm.lowres_handoff_rows, pm.MiniMaxH3Scheduler.lcm_step
+    shapes0, pad0 = lu.chip_shapes, lu.pad_frames
     pipeline._resolve_explicit_canvas = lambda height, width: (height, width)
     # The tree serves 107 frames and more and refuses the rest before any device work. The reference clip is 22 frames,
     # the length a CPU run of ComfyUI fits: that one length is let through here.
@@ -263,6 +265,22 @@ def test_t1342(mesh_device):
             return out
         return swap(out, REF / "p1-noise-video.npy", "video", geo["patch"], note, "video")
 
+    # The learned upscaler's 5-frame conv takes 2 frames from the neighbour chip, so a chip must hold 2: the tree
+    # pads 7 latent frames to 8 (1 a chip) and raises (job 993). Here the clip is padded to 2 frames a chip with the
+    # module's own keep mask, which zeroes the added frames before every conv over frames, as it does for the
+    # frames the module adds itself (a 4 s clip runs this very layout: 13 frames as 16).
+    def wide_shapes(frames, height, width, size, mesh_shape):
+        return shapes0(max(frames, 2 * mesh_shape[1]), height, width, size, mesh_shape)
+
+    def wide_pad(latent, cols):
+        frames = latent.shape[lu.FRAME_AXIS]
+        if frames >= 2 * cols:
+            return pad0(latent, cols)
+        pad = 2 * cols - frames
+        req["upscaler_frames"] = {"clip": int(frames), "run": int(frames + pad), "why": "2 frames a chip for the conv over frames; the added ones masked"}
+        padded = torch.cat([latent, latent[:, :, -1:].expand(-1, -1, pad, -1, -1)], dim=lu.FRAME_AXIS)
+        return padded, torch.arange(frames + pad) < frames
+
     def handoff(lowres_rows, *args, **kw):
         out = handoff0(lowres_rows, *args, **kw)
         held["p1"], held["up"] = lowres_rows.detach().float().cpu().clone(), out.detach().float().cpu().clone()
@@ -316,6 +334,7 @@ def test_t1342(mesh_device):
     ttnn.begin_trace_capture, pm.sampler, pipeline._encode_keyframes = capture, chosen, encode_kf
     pipeline._refine_schedulers = refine_schedulers
     pm.lowres_noise_rows, pm.lowres_handoff_rows, pm.MiniMaxH3Scheduler.lcm_step = lowres_noise, handoff, lcm
+    lu.chip_shapes, lu.pad_frames = wide_shapes, wide_pad
 
     def out_of_time(name, need):
         if time.time() + need > DEADLINE:
@@ -459,6 +478,7 @@ def test_t1342(mesh_device):
         ttnn.begin_trace_capture, pm.sampler, pipeline._encode_keyframes = capture0, sampler0, kf0
         pipeline._refine_schedulers, pipeline._resolve_explicit_canvas = refine0, canvas0
         pm.lowres_noise_rows, pm.lowres_handoff_rows, pm.MiniMaxH3Scheduler.lcm_step = lowres0, handoff0, lcm0
+        lu.chip_shapes, lu.pad_frames = shapes0, pad0
         policy.validate_num_frames = frames0
     missing = [f"{LABEL}-{t}" for t in PLAN if not (ROOT / f"{LABEL}-{t}.json").exists()]
     if missing:
