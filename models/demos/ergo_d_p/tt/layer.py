@@ -6,7 +6,8 @@
 HF computes ``s * (post_norm(branch) ) + c * residual`` with ``s = sigmoid(w)`` and
 ``c = sqrt(1 + s) * exp(-softplus(w) / 2)`` (so ``s^2 + c^2 = 1``) per hidden channel. Here ``s`` is folded
 into the post-norm gamma once at load, so each gate is one RMSNorm, one channel multiply and one add. The
-residual stream stays bf16 on device (HF keeps it fp32).
+residual stream stays bf16 on device (HF keeps it fp32) and TP-sharded on hidden: the norms and gates run on each
+chip's hidden slice, and only the normed inputs of attention and the FFN are all-gathered to the full hidden.
 """
 
 import torch
@@ -19,6 +20,7 @@ from models.demos.gpt_oss_d_p.utils.general_utils import get_cache_file_name
 from .attention import ErgoAttention
 from .mlp import ReluSquaredMLP
 from .moe import ErgoMoE
+from .norm import load_tp_row, tp_rms_norm
 
 
 def residual_gate(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -43,7 +45,8 @@ class ErgoDecoderLayer:
     ):
         self.config = config
         self.layer_idx = layer_idx
-        replicate = ttnn.ReplicateTensorToMesh(mesh_device)
+        self.ccl = ccl_manager
+        self.mesh_config = mesh_config
 
         norms = {}
         if state_dict:
@@ -60,15 +63,7 @@ class ErgoDecoderLayer:
             norms = {k: v.float().reshape(1, 1, 1, -1) for k, v in norms.items()}
 
         def load(name):
-            return ttnn.as_tensor(
-                norms.get(name),
-                device=mesh_device,
-                dtype=ttnn.bfloat16,
-                layout=ttnn.TILE_LAYOUT,
-                memory_config=ttnn.DRAM_MEMORY_CONFIG,
-                mesh_mapper=replicate,
-                cache_file_name=get_cache_file_name(cache_path, name),
-            )
+            return load_tp_row(norms.get(name), mesh_device, mesh_config, get_cache_file_name(cache_path, name))
 
         self.attention_norm = load("attention_norm")
         self.post_attention_norm = load("post_attention_norm")
@@ -110,9 +105,14 @@ class ErgoDecoderLayer:
         )
 
     def _norm(self, x, weight):
-        return ttnn.rms_norm(
-            x, weight=weight, epsilon=self.config.rms_norm_eps, compute_kernel_config=self.norm_compute
-        )
+        return tp_rms_norm(x, weight, self.mesh_config, self.ccl, self.config.rms_norm_eps, self.norm_compute)
+
+    def _gathered_norm(self, x, weight):
+        """The norm of ``x`` with its full hidden on every chip: the input of attention and of the FFN."""
+        normed = self._norm(x, weight)
+        full = self.mesh_config.allgather(normed, self.ccl, axis=self.mesh_config.tp_axis, dim=3)
+        normed.deallocate(True)
+        return full
 
     def _gate(self, branch, post_norm, residual_scale, residual):
         """``post_norm(branch) + c * residual``; ``post_norm`` carries the branch gate in its gamma."""
@@ -132,12 +132,12 @@ class ErgoDecoderLayer:
         cache_layer: int,
         slot_start: tuple[int, int],
     ) -> ttnn.Tensor:
-        """One SP chunk of the residual stream [1, 1, chunk/SP, hidden] -> the layer output."""
-        h = self._norm(x, self.attention_norm)
+        """One SP chunk of the TP-sharded residual stream [1, 1, chunk/SP, hidden/TP] -> the layer output."""
+        h = self._gathered_norm(x, self.attention_norm)
         attn = self.attention(h, rope_mats, transformation_mat, kv_cache, metadata, cache_layer, slot_start)
         h.deallocate(True)
         x_attn = self._gate(attn, self.post_attention_norm, self.attention_residual, x)
-        h = self._norm(x_attn, self.ffn_norm)
+        h = self._gathered_norm(x_attn, self.ffn_norm)
         if self.config.is_dense(self.layer_idx):
             ffn = self.ffn(h)
         else:

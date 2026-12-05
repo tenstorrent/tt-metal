@@ -14,7 +14,7 @@ mesh column). All local experts run in one ``unified_routed_expert_moe`` launch,
 token count on device: its ungated ReLU^2 activation reads only the up and down weights and computes
 ``relu(x @ up)^2``, with no gate projection. Each expert's output RMSNorm then runs in place on its real rows, all
 local experts in one ``routed_expert_rms_norm`` launch; it has to sit between the expert and the weighted sum, so it
-cannot fold into the down projection.
+cannot fold into the down projection. The output stays reduce-scattered over TP, the residual stream's layout.
 """
 
 
@@ -34,6 +34,7 @@ from models.demos.deepseek_v3_d_p.tt.moe.tt_reduce import TtReduceModule
 from models.demos.gpt_oss_d_p.utils.general_utils import get_cache_file_name
 
 from .mlp import ReluSquaredMLP
+from .norm import load_tp_row, tp_rms_norm
 
 DISPATCH_CAPACITY_FACTOR = 2
 
@@ -154,14 +155,8 @@ class ErgoMoE:
         self.shared = ReluSquaredMLP(
             mesh_device, shared_up, shared_down, ccl_manager, mesh_config, get_cache_file_name(cache_path, "shared")
         )
-        self.shared_norm = ttnn.as_tensor(
-            shared_norm,
-            device=mesh_device,
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            mesh_mapper=replicate,
-            cache_file_name=get_cache_file_name(cache_path, "shared_norm"),
+        self.shared_norm = load_tp_row(
+            shared_norm, mesh_device, mesh_config, get_cache_file_name(cache_path, "shared_norm")
         )
 
         dispatch_table = ExpertMapping.create_dispatch_table(
@@ -292,7 +287,7 @@ class ErgoMoE:
         return weights, indices
 
     def __call__(self, x, metadata: ChunkMetadata) -> ttnn.Tensor:
-        """``x`` [1, 1, chunk/SP, hidden], full hidden on every chip -> routed + shared expert output."""
+        """``x`` [1, 1, chunk/SP, hidden], full hidden on every chip -> routed + shared expert output, TP-sharded."""
         seq_local, hidden = x.shape[-2], x.shape[-1]
         weights, indices = self.route(x, metadata)
         offsets, counts, region_offsets, _, _ = self.routing_setup(
@@ -326,15 +321,13 @@ class ErgoMoE:
         ttnn.deallocate(expert_out)
         routed = self.reduce(combined, weights=weights, indices=indices, expert_dispatch_table=self.dispatch_table)
         routed = ttnn.reshape(routed, (1, 1, seq_local, routed.shape[-1]))
-        routed_full = self.mesh_config.allgather(routed, self.ccl, axis=self.mesh_config.tp_axis, dim=3)
-        routed.deallocate(True)
 
         shared = self.shared(x)
-        shared_normed = ttnn.rms_norm(
-            shared, weight=self.shared_norm, epsilon=self.config.rms_norm_eps, compute_kernel_config=self.norm_compute
+        shared_normed = tp_rms_norm(
+            shared, self.shared_norm, self.mesh_config, self.ccl, self.config.rms_norm_eps, self.norm_compute
         )
         shared.deallocate(True)
-        out = ttnn.add(routed_full, shared_normed, dtype=ttnn.bfloat16)
-        routed_full.deallocate(True)
+        out = ttnn.add(routed, shared_normed, dtype=ttnn.bfloat16)
+        routed.deallocate(True)
         shared_normed.deallocate(True)
         return out

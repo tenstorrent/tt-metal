@@ -4,7 +4,8 @@
 """Ergo's ungated ReLU^2 MLP, tensor-parallel over the TP columns.
 
 ``down(relu(up(x))^2)``: the dense MLP of layer 0 (8192 -> 32768) and the shared expert of every MoE layer
-(8192 -> 8192). ``up`` is column-parallel, ``down`` row-parallel, and the partial sums are all-reduced.
+(8192 -> 8192). ``up`` is column-parallel, ``down`` row-parallel, and the partial sums are reduce-scattered
+over TP into the hidden slice of the sharded residual stream.
 """
 
 import ttnn
@@ -45,4 +46,4 @@ class ReluSquaredMLP:
         h.deallocate(True)
         partial = ttnn.linear(h2, self.down, dtype=ttnn.bfloat16, compute_kernel_config=self.compute)
         h2.deallocate(True)
-        return self.mesh_config.allreduce(partial, self.ccl, axis=self.mesh_config.tp_axis)
+        return self.mesh_config.reduce_scatter(partial, self.ccl, axis=self.mesh_config.tp_axis)

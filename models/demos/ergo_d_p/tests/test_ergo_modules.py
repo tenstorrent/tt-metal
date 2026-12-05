@@ -12,7 +12,6 @@ production-size chunks, so the 512 sliding window crosses chips and chunks.
 import pytest
 import torch
 
-import ttnn
 from models.demos.ergo_d_p.tests import reference
 from models.demos.ergo_d_p.tests.common import (
     CACHE_ROOT,
@@ -32,6 +31,7 @@ from models.demos.ergo_d_p.tt.checkpoint import ErgoCheckpoint
 from models.demos.ergo_d_p.tt.config import ErgoConfig
 from models.demos.ergo_d_p.tt.kv_export import read_layer_kv
 from models.demos.ergo_d_p.tt.model import ErgoModel
+from models.demos.ergo_d_p.tt.norm import tp_rms_norm
 
 pytestmark = [
     pytest.mark.parametrize("mesh_device", [MESH_SHAPE], indirect=True),
@@ -64,13 +64,13 @@ def _attention_state(checkpoint, layer_idx):
     return {k.split(".", 2)[2]: v for k, v in state.items()}
 
 
-def _run_chunks(prefill, n, x_host, fn, tp_sharded=False):
-    """Apply ``fn(device_chunk)`` chunk by chunk, the chunk metadata written first, and gather the outputs."""
+def _run_chunks(prefill, n, x_host, fn, tp_sharded_input=False):
+    """Apply ``fn(device_chunk)`` chunk by chunk, the chunk metadata written first; gather its TP-sharded outputs."""
     outs = []
     for start, end in prefill.chunks(n):
         prefill.write_metadata(start, end)
-        y = fn(prefill.shard_rows(x_host, start))
-        outs.append(prefill.gather_rows(y, tp_sharded=tp_sharded))
+        y = fn(prefill.shard_rows(x_host, start, tp_sharded=tp_sharded_input))
+        outs.append(prefill.gather_rows(y, tp_sharded=True))
         y.deallocate(True)
     return torch.cat(outs)[:n]
 
@@ -81,7 +81,7 @@ def test_embedding(mesh_device, device_params):
     outs = []
     for start, _ in prefill.chunks(n):
         y = model.embed(prefill.shard_tokens(ref["input_ids"], start))
-        outs.append(prefill.gather_rows(y))
+        outs.append(prefill.gather_rows(y, tp_sharded=True))
     out = torch.cat(outs)[:n]
     assert pcc("embedding", ref["decoder_input_layer_0"], out) >= PCC_GATE
 
@@ -89,7 +89,7 @@ def test_embedding(mesh_device, device_params):
 def test_final_norm_lm_head(mesh_device, device_params):
     config, _, n, prefill, model = _setup(mesh_device, TRACE_DIR, with_head=True)
     ref = trace_streams(TRACE_DIR, ["decoder_output_layer_63", "logits"])
-    logits = _run_chunks(prefill, n, ref["decoder_output_layer_63"], model.head, tp_sharded=True)
+    logits = _run_chunks(prefill, n, ref["decoder_output_layer_63"], model.head, tp_sharded_input=True)
     logits = logits[:, : config.vocab_size]
     top1 = (logits.argmax(-1) == ref["logits"].argmax(-1)).float().mean().item()
     value = pcc(f"final norm + lm head (top-1 {top1:.4f})", ref["logits"], logits)
@@ -163,7 +163,7 @@ def test_moe(mesh_device, device_params, layer_idx):
 
     def shared(xs):
         y = moe.shared(xs)
-        return ttnn.rms_norm(y, weight=moe.shared_norm, epsilon=config.rms_norm_eps)
+        return tp_rms_norm(y, moe.shared_norm, moe.mesh_config, moe.ccl, config.rms_norm_eps, moe.norm_compute)
 
     shared_out = _run_chunks(prefill, n, x, shared)
     scores = [
@@ -194,11 +194,11 @@ def test_residual_gate(mesh_device, device_params):
     outs = []
     for start, _ in prefill.chunks(n):
         y = layer._gate(
-            prefill.shard_rows(branch, start),
+            prefill.shard_rows(branch, start, tp_sharded=True),
             layer.post_attention_norm,
             layer.attention_residual,
-            prefill.shard_rows(ref[names[0]], start),
+            prefill.shard_rows(ref[names[0]], start, tp_sharded=True),
         )
-        outs.append(prefill.gather_rows(y))
+        outs.append(prefill.gather_rows(y, tp_sharded=True))
     out = torch.cat(outs)[:n]
     assert pcc("residual gate L1 (attention)", ref[names[1]], out) >= PCC_GATE

@@ -126,7 +126,7 @@ class ErgoAttention:
         cache_layer: int,
         slot_start: tuple[int, int],
     ) -> ttnn.Tensor:
-        """One SP chunk ``x`` [1, 1, chunk/SP, hidden] -> attention output, all-reduced over TP."""
+        """One SP chunk ``x`` [1, 1, chunk/SP, hidden] -> attention output, reduce-scattered over TP."""
         seq_local = x.shape[-2]
         sp = self.mesh_config.sp
         axis = self.mesh_config.sp_axis
@@ -212,4 +212,4 @@ class ErgoAttention:
         out.deallocate(True)
         partial = ttnn.matmul(heads, self.wo, dtype=ttnn.bfloat16, compute_kernel_config=self.wo_compute)
         heads.deallocate(True)
-        return self.mesh_config.allreduce(partial, self.ccl, axis=self.mesh_config.tp_axis)
+        return self.mesh_config.reduce_scatter(partial, self.ccl, axis=self.mesh_config.tp_axis)

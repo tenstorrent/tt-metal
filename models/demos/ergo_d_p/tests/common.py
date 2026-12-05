@@ -127,8 +127,9 @@ class Prefill:
             chunk_size_global=self.chunk_size,
         )
 
-    def shard_rows(self, x: torch.Tensor, start: int) -> ttnn.Tensor:
-        """Rows ``[start, start + chunk)`` of ``x`` [T, H] (zero-padded) split over the SP rows, on every column."""
+    def shard_rows(self, x: torch.Tensor, start: int, tp_sharded: bool = False) -> ttnn.Tensor:
+        """Rows ``[start, start + chunk)`` of ``x`` [T, H] (zero-padded) split over the SP rows, and its columns over
+        the TP columns if ``tp_sharded`` (the residual stream's layout), else whole on every column."""
         chunk = torch.zeros(self.chunk_size, x.shape[-1])
         rows = x[start : start + self.chunk_size]
         chunk[: rows.shape[0]] = rows.float()
@@ -138,7 +139,9 @@ class Prefill:
             dtype=ttnn.bfloat16,
             layout=ttnn.TILE_LAYOUT,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            mesh_mapper=ttnn.ShardTensor2dMesh(self.mesh_device, mesh_shape=(self.rows, self.cols), dims=(0, None)),
+            mesh_mapper=ttnn.ShardTensor2dMesh(
+                self.mesh_device, mesh_shape=(self.rows, self.cols), dims=(0, 3 if tp_sharded else None)
+            ),
         )
 
     def _host_tokens(self, ids: torch.Tensor, start: int) -> ttnn.Tensor:

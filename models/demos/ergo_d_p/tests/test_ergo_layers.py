@@ -76,9 +76,9 @@ def run_layer(mesh_device, config, checkpoint, trace_dir, layer_idx):
     outputs = []
     for start, end in prefill.chunks(n):
         prefill.write_metadata(start, end)
-        x = prefill.shard_rows(ref[layer_input_name(layer_idx)], start)
+        x = prefill.shard_rows(ref[layer_input_name(layer_idx)], start, tp_sharded=True)
         out = model.prefill_forward(x, prefill.rope, prefill.kv, prefill.metadata, prefill.slot_start)
-        outputs.append(prefill.gather_rows(out))
+        outputs.append(prefill.gather_rows(out, tp_sharded=True))
         out.deallocate(True)
     import torch
 
@@ -169,24 +169,24 @@ def test_layer_halves(mesh_device, device_params, expert_dtype):
         attn_out, ffn_out, ids_hf_input, ids_dev_input = [], [], [], []
         for start, end in prefill.chunks(n):
             prefill.write_metadata(start, end)
-            x = prefill.shard_rows(ref[names[0]], start)
-            h = layer._norm(x, layer.attention_norm)
+            x = prefill.shard_rows(ref[names[0]], start, tp_sharded=True)
+            h = layer._gathered_norm(x, layer.attention_norm)
             a = layer.attention(
                 h, prefill.rope, model.transformation_mat, prefill.kv, prefill.metadata, 0, prefill.slot_start
             )
             y = layer._gate(a, layer.post_attention_norm, layer.attention_residual, x)
-            attn_out.append(prefill.gather_rows(y))
+            attn_out.append(prefill.gather_rows(y, tp_sharded=True))
             if not config.is_dense(layer_idx):
-                _, ids = layer.ffn.route(layer._norm(y, layer.ffn_norm), prefill.metadata)
+                _, ids = layer.ffn.route(layer._gathered_norm(y, layer.ffn_norm), prefill.metadata)
                 ids_dev_input.append(prefill.gather_rows(ids))
-            r = prefill.shard_rows(ref[names[1]], start)
-            h = layer._norm(r, layer.ffn_norm)
+            r = prefill.shard_rows(ref[names[1]], start, tp_sharded=True)
+            h = layer._gathered_norm(r, layer.ffn_norm)
             if not config.is_dense(layer_idx):
                 _, ids = layer.ffn.route(h, prefill.metadata)
                 ids_hf_input.append(prefill.gather_rows(ids))
             f = layer.ffn(h) if config.is_dense(layer_idx) else layer.ffn(h, prefill.metadata)
             z = layer._gate(f, layer.post_ffn_norm, layer.ffn_residual, r)
-            ffn_out.append(prefill.gather_rows(z))
+            ffn_out.append(prefill.gather_rows(z, tp_sharded=True))
         for half, out, ref_name in (("attention", attn_out, names[1]), ("ffn", ffn_out, names[2])):
             per_position = position_pccs(
                 f"halves {expert_dtype.name} L{layer_idx} {half}", ref[ref_name], torch.cat(out)[:n]

@@ -3,11 +3,11 @@
 
 """Ergo prefill model on one Blackhole galaxy: embedding -> 64 decoder layers -> final norm -> LM head.
 
-The 4x8 mesh runs TP=8 on the columns, SP=4 on the rows and EP=32 for the routed experts. A prompt is
-prefilled in chunks; each chunk is split evenly over the SP rows, every layer writes its K/V into the
-block-cyclic SP cache, and the chunk attends to the cached prefix through the ring SDPA. The chunk's slot and
-real-token range live in persistent device scalars (``ChunkMetadata``) the forward reads on device, so the
-same forward runs eagerly or as one captured trace replayed for every chunk.
+The 4x8 mesh runs TP=8 on the columns, SP=4 on the rows and EP=32 for the routed experts; the residual stream
+is sharded on hidden over TP. A prompt is prefilled in chunks; each chunk is split evenly over the SP rows, every
+layer writes its K/V into the block-cyclic SP cache, and the chunk attends to the cached prefix through the ring
+SDPA. The chunk's slot and real-token range live in persistent device scalars (``ChunkMetadata``) the forward reads
+on device, so the same forward runs eagerly or as one captured trace replayed for every chunk.
 
 Weights convert once into a tensor cache keyed on the checkpoint fingerprint, the mesh, the expert dtype
 and ``CACHE_VERSION``; a layer whose cache is complete is built from the cache alone, without reading the
@@ -158,12 +158,9 @@ class ErgoModel:
         (self.cache_dir / name / COMPLETE_MARKER).touch()
 
     def embed(self, tokens):
-        """SP-sharded uint32 tokens [1, 1, chunk/SP] -> the bf16 residual stream [1, 1, chunk/SP, hidden]."""
+        """SP-sharded uint32 tokens [1, 1, chunk/SP] -> the bf16 residual stream [1, 1, chunk/SP, hidden/TP]."""
         x = ttnn.embedding(tokens, self.embedding, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16)
-        x = ttnn.unsqueeze_to_4D(x)
-        full = self.mesh_config.allgather(x, self.ccl, axis=self.mesh_config.tp_axis, dim=3)
-        x.deallocate(True)
-        return full
+        return ttnn.unsqueeze_to_4D(x)
 
     def prefill_forward(
         self,
@@ -189,10 +186,12 @@ class ErgoModel:
         return logits
 
     def head(self, x):
-        """Final norm + LM head: [1, 1, chunk/SP, hidden] -> logits [1, 1, chunk/SP, vocab/TP]."""
+        """Final norm + LM head: [1, 1, chunk/SP, hidden/TP] -> logits [1, 1, chunk/SP, vocab/TP]."""
+        full = self.mesh_config.allgather(x, self.ccl, axis=self.mesh_config.tp_axis, dim=3)
         normed = ttnn.rms_norm(
-            x, weight=self.final_norm, epsilon=self.config.rms_norm_eps, compute_kernel_config=self.head_compute
+            full, weight=self.final_norm, epsilon=self.config.rms_norm_eps, compute_kernel_config=self.head_compute
         )
+        full.deallocate(True)
         logits = ttnn.matmul(normed, self.lm_head, dtype=ttnn.bfloat16, compute_kernel_config=self.head_compute)
         normed.deallocate(True)
         return logits
