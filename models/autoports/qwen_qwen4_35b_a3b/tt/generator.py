@@ -87,6 +87,66 @@ def _alloc_bytes(mesh) -> tuple:
     return tuple(out)
 
 
+class PrefillProf:
+    """QWEN4_PREFILL_PROFILE=1 (measurement only): host timestamps of every step of one served prefill call, each
+    step closed by a device sync so device time lands in the step that queued it. Inside Prefill.run the embed, every
+    layer (GDN / QSA / PLE kinds summed) and the logits are wrapped the same way. One line per call:
+    QWEN4_PREFILL_PROF {...} (ms per step, program-cache entries before / after)."""
+
+    def __init__(self, gen):
+        self.gen, self.mesh = gen, gen.mesh
+        self.spans, self.t = {}, None
+        self._wrap_pf(gen.pf)
+
+    def start(self):
+        ttnn.synchronize_device(self.mesh)
+        self.spans, self.t0 = {}, time.time()
+        self.pc0 = self.mesh.num_program_cache_entries()
+        self.t = time.time()
+
+    def mark(self, name):
+        ttnn.synchronize_device(self.mesh)
+        now = time.time()
+        self.spans[name] = self.spans.get(name, 0.0) + (now - self.t) * 1e3
+        self.t = now
+
+    def done(self, **kw):
+        import json
+
+        ttnn.synchronize_device(self.mesh)
+        total = (time.time() - self.t0) * 1e3
+        r = {k: round(v, 2) for k, v in self.spans.items()}
+        r.update(total_ms=round(total, 2), unaccounted_ms=round(total - sum(self.spans.values()), 2),
+                 pc_before=self.pc0, pc_after=self.mesh.num_program_cache_entries(), **kw)  # fmt: skip
+        logger.info("QWEN4_PREFILL_PROF " + json.dumps(r))
+
+    def _wrap_pf(self, pf):
+        prof = self
+
+        def wrap(obj, name, label):
+            fn = getattr(obj, name)
+
+            def w(*a, **k):
+                if prof.t is None:
+                    return fn(*a, **k)
+                prof.mark("pf_gap")  # host work in Prefill.run between the wrapped calls
+                out = fn(*a, **k)
+                lab = label(*a, **k) if callable(label) else label
+                prof.mark(lab)
+                return out
+
+            setattr(obj, name, w)
+
+        def layer_label(L, *a, **k):
+            return "pf_qsa" if L in QSA_LAYERS else ("pf_ple_gdn" if L == PLE_LAYER else "pf_gdn")
+
+        wrap(pf, "embed", "pf_embed")
+        wrap(pf, "layer", layer_label)
+        wrap(pf, "logits_last", "pf_logits")
+        if getattr(pf, "qsa_ext", None) is not None and hasattr(pf.qsa_ext, "release"):
+            wrap(pf.qsa_ext, "release", "pf_qsa_release")
+
+
 class DramPeak:
     """QWEN4_DRAM_PEAK=1 (measurement only): a thread polls the DRAM allocator (mutex-guarded stats) and keeps the
     highest bytes allocated and the lowest largest-contiguous-free per chip from the warm-up on, so dram_plan can size
@@ -288,6 +348,7 @@ class Qwen4Generator:
         self.copier = PageCopier(mesh)
         self.state = self.ds = self.pf = None
         self.dram_peak = None  # QWEN4_DRAM_PEAK=1: DramPeak from allocate() on
+        self.prof = None  # QWEN4_PREFILL_PROFILE=1: PrefillProf (after allocate)
         self.book = GC.SamplingBook(32)
         self.pos = [-1] * 32  # host mirror of each slot's current position (advanced per replayed step)
         self.fresh = {}  # slot -> (end, (ctx0, ctx1)) of a final prefill not yet reloaded into a decode row
@@ -395,6 +456,7 @@ class Qwen4Generator:
                                                  mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh)))  # fmt: skip
         self.out_tbl = self.copier.table(None, torch.tensor([[r, 0, r, 0] for r in range(32)]))
         logger.info(f"Qwen4 DRAM allocated per chip (GB) after each part: {self.dram_gb}")
+        self.prof = PrefillProf(self) if os.environ.get("QWEN4_PREFILL_PROFILE", "0") == "1" else None
         logger.info(f"Qwen4 generator: DeviceState {t1 - t0:.1f}s ({nvb} vLLM blocks = {GC.DEV_PER_VB * nvb} device "
                     f"blocks), decode stack {t2 - t1:.1f}s, prefill {t3 - t2:.1f}s")  # fmt: skip
         return self
@@ -555,8 +617,13 @@ class Qwen4Generator:
         # the decode stack's L1 tensors are parked for the prefill (the prefill kernels' static CBs overlap them);
         # QWEN4_PARK_L1=0 (with QWEN4_PREFILL_XP=loop) keeps them, for plumbing tests only
         park = os.environ.get("QWEN4_PARK_L1", "1") == "1"
+        prof = self.prof
+        if prof is not None:
+            prof.start()
         if park:
             self.timing["park_s"] = self.timing.get("park_s", 0.0) + self.ds.park_l1()
+        if prof is not None:
+            prof.mark("park")
         try:
             self._prefill_rows(tokens, starts, ends, page_table, slots, groups, ckpt_pos, sampling, intermediate,
                                out, admits)  # fmt: skip
@@ -572,9 +639,21 @@ class Qwen4Generator:
                         print("[generator] get_memory_view failed:", ex)
                     raise
                 self.timing["restore_s"] = self.timing.get("restore_s", 0.0) + time.time() - t0
+        if prof is not None:
+            prof.mark("restore")
         for a in admits:  # the PLE ring rows live in the decode stack's L1: after the restore
             self._admit(*a)
+        if prof is not None:
+            prof.mark("admit_ring")
         self._after_prefill()
+        if prof is not None:
+            prof.mark("after_prefill_check")
+            prof.done(
+                rows=len(starts),
+                lens=[int(e) - int(s0) for s0, e in zip(starts, ends)],
+                starts=[int(x) for x in starts],
+            )
+            prof.t = None
         return out
 
     def _after_prefill(self):
@@ -630,9 +709,11 @@ class Qwen4Generator:
     def _prefill_rows(self, tokens, starts, ends, page_table, slots, groups, ckpt_pos, sampling, intermediate, out,
                       admits):  # fmt: skip
         PF = self.PF
+        mk = self.prof.mark if self.prof is not None else (lambda name: None)
         for i, (s0, e, slot) in enumerate(zip(starts, ends, slots)):
             t0 = time.time()
             self._set_bt_rows({slot: page_table[i]})
+            mk("set_bt_rows")
             carry = PF.Carry()
             carry.pos = s0
             if s0 > 0:
@@ -646,7 +727,9 @@ class Qwen4Generator:
                             raise RuntimeError(f"prefill row {i}: no PLE state kept for start block {sb}")
                         ctx, conv = self.ple_store[sb]
                         carry.ple_ctx, carry.ple_conv = ctx.clone(), conv.clone()
+                mk("gdn_xfer_in")
                 self.pf.import_gdn_state(self.state, slot, carry)
+                mk("import_gdn_state")
             ids = torch.as_tensor(tokens[i]).reshape(-1)[:e].to(torch.int64)
             cuts = [s0]
             p = int(ckpt_pos[i, 0]) if ckpt_pos is not None else 0
@@ -658,6 +741,7 @@ class Qwen4Generator:
             for a, b in zip(cuts[:-1], cuts[1:]):
                 carry, lg = self.pf.run(ids[a:b], carry=carry, slot=slot, chunk=self.prefill_chunk,
                                         logits=final and b == e)  # fmt: skip
+                mk("pf_run_tail")
                 if b < e:  # prefill checkpoint at token count b
                     self.pf.write_gdn_state(self.state, slot, carry)
                     for layers, grp in groups:
@@ -667,6 +751,7 @@ class Qwen4Generator:
                             if PLE_LAYER in layers:
                                 self._keep_ple(cb, carry)
             self.pf.write_gdn_state(self.state, slot, carry)
+            mk("write_gdn_state")
             for layers, grp in groups:
                 wb = int(grp.windows[i, 0])
                 if wb == 0:
@@ -674,6 +759,7 @@ class Qwen4Generator:
                 self._gdn_xfer(layers, slot, wb, to_block=True)
                 if PLE_LAYER in layers:
                     self._keep_ple(wb, carry)
+            mk("gdn_xfer_out_keep_ple")
             carry.release()  # the carry's device GDN tensors: the state now lives in the slot rows / blocks
             if final:
                 admits.append((slot, e, ids, carry))
@@ -684,6 +770,7 @@ class Qwen4Generator:
                                                self.book.top_p[slot], self.book.seed[slot], e - 1)  # fmt: skip
                 else:
                     self.book.admit(slot, 0.0, 1, 1.0, None)
+            mk("sample")
             out.append(lg)
             self.timing["prefill_rows"] += 1
             self.timing["prefill_s"] += time.time() - t0
