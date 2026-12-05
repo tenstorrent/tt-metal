@@ -1,0 +1,62 @@
+# Operation Requirements: g6_arange
+
+## Definition
+- **Formula**: `N = ceil((end - start) / step)`; `out[i] = round_dtype(start + i*step)` for `0 <= i < N`
+  (float32: one round-to-nearest-even of the exact integer, +0.0 for zero; uint32: the integer itself, in `[0, 2**32)`).
+  TILE: element `i` at row 0 of tile `i // 32` (face geometry); ROW_MAJOR: one page of N words.
+- **PyTorch Reference**:
+  ```python
+  def ref(start, end, step, dtype):
+      if dtype == ttnn.float32:
+          return torch.arange(start, end, step, dtype=torch.float32)
+      return torch.arange(start, end, step, dtype=torch.int64).to(torch.uint32)
+  ```
+- **Import Path**: `from ttnn.operations.g6_arange import g6_arange`
+- **Function Signature**:
+  `g6_arange(start: int, end: int, step: int = 1, *, dtype: ttnn.DataType, layout: ttnn.Layout = ttnn.ROW_MAJOR_LAYOUT, device: ttnn.MeshDevice) -> ttnn.Tensor`
+  (shape `(N,)`, DRAM interleaved, on every device of `device`).
+
+## Phases
+
+> **Non-regression rule**: Every refinement must pass all tests from prior phases.
+> **Drift signal**: XPASS-strict failures mean the implementer added support but forgot to update SUPPORTED. The implementer fixes by updating SUPPORTED.
+> **Checkbox protocol**: Implementer marks `[x]` when the refinement is complete and all tests pass, `[~]` when real work landed but at least one named axis value is deferred (treated as completed by the queue, surfaced as partial), `[ ]` only when nothing usable was produced.
+> **Refinement ID + follow-up naming (mandatory — the runner parses this)**: Primary refinements are `Refinement N` (e.g. `Refinement 1`, `Refinement 2`). When you ship `[~]` partial and file the sharper follow-up the partial-tick protocol requires, name it by appending a lowercase letter to the parent's number: `Refinement 1b`, `Refinement 1c`, … (never `Refinement 1.5`, `Refinement 1 (follow-up)`, or a fresh number). Order follow-ups immediately after their parent so the queue runs them before later refinements — a partial's remaining-blocker follow-up must be picked next, not leapfrogged. The runner's parser matches exactly `Refinement \d+[a-z]?`; any other shape is invisible to the queue and silently skipped.
+
+### [x] Phase 0 — Core Implementation
+
+- **SUPPORTED dtype**: [float32]
+- **SUPPORTED layout**: [TILE_LAYOUT]
+- **SUPPORTED shape-derived axes**: none (no size/length/value/rank axis by contract)
+- **SUPPORTED op-specific axes**: none (start/end/step are runtime scalars, not axes)
+- **Cores**: multi-core along `elem`: column units dealt by `split_work_to_cores(row_wise=True)`, `cores_used = min(grid, ceil(tensor_units / MIN_UNITS_PER_CORE))` (c1: 2 cores × 1 tile)
+- **Compute config**: none (no compute kernel, no engine arithmetic)
+- **Golden baseline**: 5 supported_pass, 7 xfail_expected (uint32 RM), 0 loud. Full suite with `EVAL_CAPTURE_L1=0`: 14 passed / 8 xfailed / 0 failed. The 5 regression failures under the default runner are L1-profiler instrumentation artifacts (see `verification_report.md`).
+
+### [ ] Refinement 1 — uint32 values in the ROW_MAJOR layout (production cases c2–c4)
+
+**Goal**: add `ttnn.uint32` to `SUPPORTED["dtype"]` and `ttnn.ROW_MAJOR_LAYOUT` to `SUPPORTED["layout"]` together (the prompt pairs them), so the three production uint32 ROW_MAJOR calls `arange(3, 32, 32)`, `arange(24, 32, 32)` and `arange(14, 32, 32)` pass bit-exact. This moves all 7 `xfail_expected` registry cells (3 golden + 4 loose, including the RM dirty destination) and `test_regression.py::test_cache_order_uint32` to passing. The RM output must be written natively by the kernel: the R-RM regime, one contiguous run per block into page 0, tail trimmed to N·4 B. The entry point must not call `ttnn.to_layout` or any other host-side transform. uint32 is the low 32 bits of the int64 ramp, never a float pattern.
+
+**Implementation skill**: /memory-layouts
+
+**Verifier notes**:
+- Blocking-model class: **knob-turn ×2** (`value_encoding` and `store_mapping` CT flags on the same scheme and the same staged unit image), so the two axis values stand together as one refinement.
+- The kernel already carries both branches (`ENCODE_UINT32` in `make_values_block`, the RM run store in `store_block`), and the host already sets both flags. The implementer's Phase-0 probe showed both bit-exact. Expect the work to be mostly widening SUPPORTED, plus review and verification of:
+  - the RM cache-order sequence c2 → c3 → c4 → c2 (they differ in `start` alone, so the cached program must take the call's scalars; it already does, via common RT args);
+  - the RM dirty-destination case (a freed 1-element RM range poisoned with 0x7F7F7F7F);
+  - multi-device writes.
+- No numeric-format skill applies: there is no compute kernel and no `compute_kernel_config`, and the prompt forbids a cast.
+- Do not add a tagger, an EXCLUSIONS entry, or a length axis.
+- Perf-1 anchor: the perf-flagged case (c1, float32 TILE) is already fully in SUPPORTED, so nothing has to be unlocked for it.
+
+**Done when**: `SUPPORTED = {dtype: [float32, uint32], layout: [TILE_LAYOUT, ROW_MAJOR_LAYOUT]}`, `verify_supported` reports 12 supported_pass with 0 xfail_expected, 0 supported_fail, 0 xpass_drift and 0 xfail_wrong_mode, `test_regression.py::test_cache_order_uint32` passes, and the acceptance suite has no xfails.
+
+<!--
+No further entries:
+- TARGET − SUPPORTED after Refinement 1 is empty. dtype and layout are the only TARGET axes, and INVALID = [].
+- No measured perf refinement is filed on the 2:1 cadence. Every golden cell, including the
+  perf-flagged LOOSE_CASE c1 (64 elements = 2 tiles), is below the 32-tile measurement floor of
+  eval/prompts/perf_rules.txt, which overrides any instruction to measure or target smaller cells.
+  A device-ns-gated Done-when is therefore unmeetable. The candidate levers for a host/traced-time
+  pass are listed in verification_report.md § Recommendations.
+-->

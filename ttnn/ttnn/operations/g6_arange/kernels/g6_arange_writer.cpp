@@ -58,9 +58,12 @@ void kernel_main() {
     constexpr uint32_t store_mapping = get_compile_time_arg_val(4);
     constexpr uint32_t value_encoding = get_compile_time_arg_val(5);
     constexpr uint32_t face_bytes = get_compile_time_arg_val(6);
-    constexpr auto out_args = TensorAccessorArgs<7>();
+    constexpr uint32_t elem_bytes = get_compile_time_arg_val(7);
+    constexpr auto out_args = TensorAccessorArgs<8>();
+    static_assert(elem_bytes == sizeof(uint32_t), "staging words are 32-bit");
 
-    constexpr uint32_t unit_bytes = unit_elems * sizeof(uint32_t);
+    constexpr uint32_t faces_per_tile = 4;  // 32x32 tile = four 16x16 faces
+    constexpr uint32_t unit_bytes = unit_elems * elem_bytes;
     constexpr uint32_t half_unit_bytes = unit_bytes / 2;  // one face row (16 elements)
     constexpr uint32_t slot_bytes = block_units * unit_bytes;
 
@@ -73,7 +76,7 @@ void kernel_main() {
     const uint32_t units_this_core = get_arg_val<uint32_t>(1);
 
     // Output page size: TILE = one tile; RM = the whole row (one page).
-    const uint32_t page_bytes = store_mapping == STORE_TILE ? face_bytes * 4 : num_elems * sizeof(uint32_t);
+    const uint32_t page_bytes = store_mapping == STORE_TILE ? face_bytes * faces_per_tile : num_elems * elem_bytes;
     const auto out = TensorAccessor(out_args, out_addr, page_bytes);
 
     const uint32_t staging_base = get_write_ptr(cb_value_staging);
@@ -115,7 +118,7 @@ void kernel_main() {
         } else {
             const uint32_t elems_left = num_elems - unit0 * unit_elems;
             const uint32_t run_elems = block_elems < elems_left ? block_elems : elems_left;
-            noc_async_write(slot_addr, out.get_noc_addr(0, unit0 * unit_bytes), run_elems * sizeof(uint32_t));
+            noc_async_write(slot_addr, out.get_noc_addr(0, unit0 * unit_bytes), run_elems * elem_bytes);
         }
         unit0 += this_units;
     }

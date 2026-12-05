@@ -137,6 +137,7 @@ def _build(output_tensor, tensor_units, grid):
         STORE_TILE if is_tile else STORE_ROW_MAJOR,
         ENCODE_FLOAT32 if output_tensor.dtype == ttnn.float32 else ENCODE_UINT32,
         FACE_BYTES,
+        ELEM_BYTES,
     ]
     ct.extend(ttnn.TensorAccessorArgs(output_tensor).get_compile_time_args())
 
