@@ -18,3 +18,20 @@ for f in "$O"/*.yuv; do
   case "$f" in *.f0-12.yuv) n=$((n + 1)) ;; *) w=$((w + 1)) ;; esac
 done
 echo "POST1324 ok $L: $n clips with frames 0-12 kept, $w whole dumps left"
+# The harness reads one result per finished post step (order o497 stays on time while results come).
+T=${T1324_X:-/home/smarton/fasth3/private/head-dip-rate}
+ttp progress report result --key "post-$L-$n" "task 1324 post step $L: $n clips measured, table $T/table.txt" > /dev/null 2>&1 || true
+# The stream pair's rows go out as the ROWS: note once, when both arms have their 10 seeds.
+if [ "$L" = srv ] && [ ! -e "$D/rows-note.sent" ]; then
+  a=$(ls "$T"/rows/srv-ex4fl-10-f4-eu-s*.json 2>/dev/null | grep -c . || true)
+  b=$(ls "$T"/rows/srv-ex4fl-10-f3r1-2e-s*.json 2>/dev/null | grep -c . || true)
+  if [ "$a" -ge 10 ] && [ "$b" -ge 10 ]; then
+    body=$(awk '/^STREAM PAIR/{p=1} /^D PER SEED/{p=0} p' "$T/table.txt" | head -c 3300)
+    if [ -n "$body" ] && ttp note "ROWS: [task #1324](https://github.com/tenstorrent/tt-metal/tree/fasth3-opt/tt-project/t1324) stream pair on 10 seeds (hedgehog ex4, first + last picture, 10 s 1344x768, ErosMax v1t, blx04, tree f08d45a1ebf1), measured by the post step, not yet read by the worker; table $T/table.txt
+$body"; then
+      date -u +%FT%TZ > "$D/rows-note.sent"
+      echo "POST1324 ROWS note sent"
+    fi
+  fi
+fi
+exit 0
