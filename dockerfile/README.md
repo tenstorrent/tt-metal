@@ -93,8 +93,12 @@ flowchart TD
         Preflight -->|platform-data| Build2404
         BuildTools -->|tool-tags| Build2204
         BuildTools -->|tool-tags| Build2404
+        NydusConvert["Nydus variants<br/>convert-docker-images-nydus.yaml"]
+
         Build2204 --> PrewarmCache
         Build2404 --> PrewarmCache
+        Build2204 -.->|enable-nydus| NydusConvert
+        Build2404 -.->|enable-nydus| NydusConvert
     end
 
     subgraph DockerArtifact [build-docker-artifact.yaml]
@@ -186,6 +190,130 @@ Tool image tags are passed between workflows as a single JSON bundle instead of 
 }
 ```
 
+## Nydus (lazy-pull) images
+
+**Status: experimental.** Opt-in on the consumer side; nothing in the test
+pipelines pulls Nydus images by default.
+
+### What
+
+[Nydus](https://nydus.dev) stores an image as RAFS v6: a small metadata
+"bootstrap" layer plus chunked data blobs. With the
+[nydus-snapshotter](https://github.com/containerd/nydus-snapshotter) a container
+starts after fetching only the bootstrap; file data is fetched on first read
+with HTTP range requests and cached locally. A job that touches 20% of a 2 GB
+image should download roughly 20% of it instead of the whole image plus a full
+unpack.
+
+### How images are converted
+
+`build-all-docker-images.yaml` has an `enable-nydus` input (default `true` for
+manual runs, `false` for `workflow_call` so merge-gate does not wait on it).
+When set, the `nydus-convert` job calls `convert-docker-images-nydus.yaml`,
+which:
+
+1. Takes every runtime image tag the workflow outputs: `ci-build-light`,
+   `ci-build`, `ci-test-light`, `ci-test`, `dev-light`, `dev`, `basic-dev`,
+   `basic-ttnn-runtime` for Ubuntu 22.04 and 24.04, plus `manylinux` and the
+   LLK CI image.
+2. Skips any image whose `-nydus` tag already exists (tags are content
+   addressed, so it is up to date) unless `force-rebuild` is set.
+3. Runs `nydusify convert --fs-version 6 --compressor zstd --platform linux/amd64`
+   on one runner per image (`.github/scripts/nydus/convert-images.sh`) and pushes
+   the result. The step summary lists source/Nydus sizes and pull/convert/push times.
+
+Tool and Python venv images are **not** converted: they are `FROM scratch`
+artifact images consumed only as bake contexts (`COPY --from`), never run as
+containers, and BuildKit cannot use a Nydus image as a build context.
+`release` / `release-models` are not built by this workflow and are not
+converted either.
+
+Conversion is **fail-soft**: the plan and convert jobs use `continue-on-error`,
+so a Nydus failure never fails the build or its consumers. The original zstd
+OCI tags are never touched.
+
+Conversion can also be run on its own (`workflow_dispatch` of
+`convert-docker-images-nydus.yaml` with a space-separated list of
+`ghcr.io/<repo>/...:<tag>` refs), or locally:
+
+```bash
+.github/scripts/nydus/install.sh /tmp/nydus convert
+NYDUS_BIN_DIR=/tmp/nydus/bin .github/scripts/nydus/convert-images.sh \
+  ghcr.io/tenstorrent/tt-metal/tt-metalium/ubuntu-22.04-ci-test-amd64:<hash>
+```
+
+Pinned versions (nydus, nydus-snapshotter, containerd, runc, nerdctl) and their
+SHA256s live in `.github/scripts/nydus/versions.sh`.
+
+### Tags
+
+The Nydus variant is the original tag plus `-nydus`, in the same repository:
+
+```
+ghcr.io/tenstorrent/tt-metal/tt-metalium/ubuntu-22.04-ci-test-amd64:<hash>        # zstd OCI (unchanged)
+ghcr.io/tenstorrent/tt-metal/tt-metalium/ubuntu-22.04-ci-test-amd64:<hash>-nydus  # Nydus RAFS v6
+```
+
+`latest` tags are not converted.
+
+### How to consume
+
+Docker (`docker run`, a job-level `container:`) cannot run a Nydus image as-is:
+it needs the containerd image store with the nydus snapshotter configured on
+the host ahead of time. CI runners do not have that, and a `container:` job is
+started before any step could install it. So the supported path is a private
+containerd + nydus-snapshotter started by a step, driven with `nerdctl`:
+
+```yaml
+- uses: ./.github/actions/setup-nydus-snapshotter   # needs sudo + /dev/fuse
+- run: |
+    "$NYDUS_NERDCTL" --snapshotter nydus pull <image>:<hash>-nydus
+    "$NYDUS_NERDCTL" --snapshotter nydus run --rm --net host <image>:<hash>-nydus <cmd>
+- if: always()
+  run: .github/scripts/nydus/snapshotter-down.sh
+```
+
+The action installs the pinned tool chain under `$RUNNER_TEMP`, runs containerd
+with its own root/state/socket and never touches the runner's Docker daemon or
+`/etc`, so it is safe on long-lived self-hosted runners. `snapshotter-down.sh`
+unmounts and removes everything.
+
+`sanity-tests.yaml` uses this in the opt-in `nydus-pull-comparison` job
+(`use-nydus: true`). For the `ci-test` and `dev` images it measures, on the
+same runner: a full OCI pull + run (overlayfs), a lazy Nydus pull + run, and a
+plain `docker pull` (what `container:` does today). It reports wall time and
+bytes received for the pull and for a smoke run (Python + `import torch` +
+`cmake --version`) in the step summary and the `nydus-pull-*` artifacts. The
+regular test legs still use the standard images.
+
+Inputs: `nydus-pull-source` (`ghcr` or `harbor`), `nydus-runs-on` (default
+`ubuntu-latest`; Harbor is only reachable from Tenstorrent runners).
+
+Locally, with containerd + nydus-snapshotter already set up:
+
+```bash
+nerdctl --snapshotter nydus run --rm -it ghcr.io/tenstorrent/tt-metal/tt-metalium/ubuntu-22.04-dev-amd64:<hash>-nydus
+```
+
+### Known caveats
+
+- **Harbor pull-through.** Lazy pulling issues HTTP range requests per chunk. A
+  Harbor proxy-cache project may not honour `Range` on blobs it has not cached
+  yet (it may stream the full blob or fail), which would remove the benefit or
+  break the pull. Compare `nydus-pull-source: ghcr` and `harbor` before relying
+  on Harbor. Prewarming `-nydus` tags into Harbor is not done.
+- **Runtime dependency on the registry.** A Nydus container keeps reading from
+  the registry while it runs. A registry or network blip mid-test surfaces as an
+  I/O error inside the container rather than as a pull failure.
+- **Size.** Nydus blobs use zstd at the default level, so the `-nydus` image is
+  larger than the zstd-22 OCI original (~20% in local tests: dev 1.9 GB to
+  2.3 GB). Lazy pulling only pays for what is read.
+- **Requirements on the runner:** passwordless sudo, `/dev/fuse` and overlayfs.
+  The state root must not itself be on overlayfs (runner inside a container).
+- **No prefetch list yet.** Images are converted without `--prefetch-patterns`;
+  the first read of each file pays a round trip.
+- **amd64 only**, matching the rest of the image pipeline.
+
 ## When to Use CI vs Local Builds
 
 - **CI (GitHub Actions)**: The `build-docker-artifact.yaml` workflow builds tool images, Python venv images, and main images automatically using manual `docker buildx bake` with GHCR context overrides. Used by merge-gate, pr-gate, and build-artifact.
@@ -263,6 +391,7 @@ docker buildx bake -f dockerfile/docker-bake.hcl --no-cache dev
 | `build-docker-python-venvs.yaml` | Builds Python venv images |
 | `build-evaluation-image.yaml` | Builds the evaluation image with explicit tool layer build-contexts |
 | `check-harbor.yaml` | Checks Harbor registry availability, outputs `harbor-prefix` |
+| `convert-docker-images-nydus.yaml` | Publishes `<tag>-nydus` lazy-pull variants of already-pushed images (see [Nydus](#nydus-lazy-pull-images)) |
 
 ## Utility Scripts And Actions
 
@@ -277,6 +406,8 @@ These utilities are part of the build architecture even though they are not Dock
 | `.github/actions/manual-docker-bake` | Shared wrapper that runs `docker buildx bake` via CLI with retries, env setup, and post-build validation | CI intentionally uses manual Bake instead of `docker/bake-action`, so this action centralizes the reliable invocation pattern in one place |
 | `.github/scripts/get-target-tools.sh` | Queries `docker buildx bake --print <target>` and returns space-separated tool names by extracting `-layer` context keys. For groups (e.g. `tools`), returns the group's targets array. Used by workflows to derive tool lists without hardcoding them | Centralizes the bake `--print` query pattern so all callers (`build-docker-artifact.yaml`, `build-docker-tools.yaml`, `validate-docker-bake-ci.py`) get tool lists from the same source |
 | `.github/actions/prewarm-images` | Pulls images through Harbor or GHCR to warm caches after builds | `tool-tags` is consumed as structured JSON outside the build steps themselves, so adding a new `"<tool>-tag"` key may require updating explicit key lists in callers such as `build-all-docker-images.yaml` |
+| `.github/scripts/nydus/` | `versions.sh` (pinned versions + SHA256), `install.sh`, `convert-images.sh`, `snapshotter-up.sh` / `snapshotter-down.sh`, `pull-compare.sh` | Nydus is experimental and opt-in; keeping it in one directory keeps it out of the main build path and easy to remove |
+| `.github/actions/setup-nydus-snapshotter` | Installs the pinned runtime tool chain and starts an isolated containerd + nydus-snapshotter; exports `NYDUS_NERDCTL` | Consumers that want to run `-nydus` images; see [Nydus](#nydus-lazy-pull-images) |
 
 ### Why both `compute-tool-tags` and `compute-tool-data` exist
 

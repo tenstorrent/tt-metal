@@ -108,6 +108,26 @@ on:
         type: boolean
         default: true
         description: "Publish the AI run summary. A caller that invokes this workflow more than once per run must pass false on all but one invocation, or the reports collide on the artifact name."
+      use-nydus:
+        required: false
+        type: boolean
+        default: false
+        description: "Also run the Nydus lazy-pull comparison job (needs <tag>-nydus images from build-all-docker-images)"
+      nydus-pull-source:
+        required: false
+        type: string
+        default: "ghcr"
+        description: "Where the Nydus comparison pulls from: 'ghcr' (direct) or 'harbor' (pull-through prefix)"
+      nydus-runs-on:
+        required: false
+        type: string
+        default: "ubuntu-latest"
+        description: "Runner label for the Nydus comparison (needs passwordless sudo + /dev/fuse; Harbor needs a tt runner)"
+      nydus-prefetch-all:
+        required: false
+        type: boolean
+        default: false
+        description: "Enable nydusd fs_prefetch.prefetch_all=true for Nydus jobs"
   workflow_dispatch:
     inputs:
       with-retries:
@@ -217,6 +237,29 @@ on:
         type: string
         default: ""
         description: "Commit SHA to test (default: HEAD)"
+      use-nydus:
+        required: false
+        default: false
+        type: boolean
+        description: "Also run the Nydus lazy-pull comparison job (needs <tag>-nydus images from build-all-docker-images)"
+      nydus-pull-source:
+        required: false
+        default: "ghcr"
+        type: choice
+        options:
+          - "ghcr"
+          - "harbor"
+        description: "Nydus comparison pull source: direct GHCR or Harbor pull-through"
+      nydus-runs-on:
+        required: false
+        default: "ubuntu-latest"
+        type: string
+        description: "Runner label for the Nydus comparison (passwordless sudo + /dev/fuse; Harbor needs a tt runner)"
+      nydus-prefetch-all:
+        required: false
+        default: false
+        type: boolean
+        description: "Enable nydusd fs_prefetch.prefetch_all=true for Nydus jobs"
   push:
     # Every push to main runs the simulator legs only (see generate-sku-matrix), so a
     # sim-visible break goes red on the commit that caused it. Silicon stays on the cron.
@@ -346,6 +389,9 @@ jobs:
       use-system-sfpi: true
       ref: ${{ needs.resolve-ref.outputs.sha }}
       checkout-filter: tree:0
+      use-nydus: ${{ inputs.use-nydus || false }}
+      nydus-pull-source: ${{ inputs.nydus-pull-source || 'ghcr' }}
+      nydus-prefetch-all: ${{ inputs.nydus-prefetch-all || false }}
 
   resolve-docker-pull-refs:
     needs: [check-harbor, build-artifact]
@@ -689,6 +735,292 @@ jobs:
     with:
       docker-image: ${{ needs.resolve-docker-pull-refs.outputs.llk-ci-docker-image }}
       ref: ${{ needs.resolve-ref.outputs.sha }}
+
+  # ── Nydus lazy-pull comparison (opt-in: use-nydus) ─────────────────
+  # The suites above run in a job-level `container:`, which the runner starts
+  # through the Docker daemon before any step executes. That path cannot use
+  # Nydus: it would need Docker's containerd image store plus the nydus
+  # snapshotter configured on every runner ahead of time. So the test legs keep
+  # using the standard images, and this separate job measures what Nydus would
+  # change: it starts an isolated containerd + nydus-snapshotter on the runner
+  # (no change to the runner's Docker), then for the ci-test and dev images
+  # compares a full OCI pull+run, a lazy Nydus pull+run, and a plain `docker pull`.
+  # Results land in the step summary and the nydus-pull-* artifacts. Not part of
+  # ai-run-summary: it uploads no per-leg ai_summary artifacts.
+  nydus-pull-comparison:
+    name: "Nydus pull comparison (${{ matrix.image.name }})"
+    needs: [check-harbor, build-artifact]
+    if: ${{ !cancelled() && needs.build-artifact.result == 'success' && toJSON(inputs.use-nydus) == 'true' }}
+    runs-on: ${{ inputs.nydus-runs-on || 'ubuntu-latest' }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: read
+    strategy:
+      fail-fast: false
+      matrix:
+        image:
+          - name: ci-test
+            ref: ${{ needs.build-artifact.outputs.ci-test-docker-image }}
+          - name: dev
+            ref: ${{ needs.build-artifact.outputs.dev-docker-image }}
+    steps:
+      - name: ⬇️ Checkout Nydus scripts
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2 cachew: keep
+        timeout-minutes: 20
+        with:
+          # The scripts belong to this workflow definition, not to the commit under test.
+          fetch-depth: 1
+          sparse-checkout: |
+            .github/scripts/nydus
+            .github/actions/setup-nydus-snapshotter
+          sparse-checkout-cone-mode: false
+
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        with:
+          registry: https://ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Resolve pull refs
+        id: refs
+        env:
+          IMAGE: ${{ matrix.image.ref }}
+          SOURCE: ${{ inputs.nydus-pull-source || 'ghcr' }}
+          HARBOR_PREFIX: ${{ needs.check-harbor.outputs.harbor-prefix }}
+        run: |
+          set -euo pipefail
+          if [ -z "$IMAGE" ]; then
+            echo "::error::build-artifact did not output a ${{ matrix.image.name }} image tag"
+            exit 1
+          fi
+          # Fail early with a clear message instead of a confusing pull error.
+          if ! docker manifest inspect "${IMAGE}-nydus" > /dev/null 2>&1; then
+            echo "::error::${IMAGE}-nydus does not exist. Run build-all-docker-images.yaml (enable-nydus) on the same commit first."
+            exit 1
+          fi
+          PREFIX=""
+          case "$SOURCE" in
+            ghcr) ;;
+            harbor)
+              if [ -n "$HARBOR_PREFIX" ]; then
+                PREFIX="$HARBOR_PREFIX"
+              else
+                echo "::warning::nydus-pull-source=harbor but Harbor is unavailable (empty prefix); pulling from GHCR"
+                SOURCE="ghcr (harbor unavailable)"
+              fi
+              ;;
+            *)
+              echo "::error::unknown nydus-pull-source '${SOURCE}' (expected ghcr or harbor)"
+              exit 1
+              ;;
+          esac
+          {
+            echo "standard=${PREFIX}${IMAGE}"
+            echo "nydus=${PREFIX}${IMAGE}-nydus"
+            echo "source=${SOURCE}"
+          } >> "$GITHUB_OUTPUT"
+          # GitHub-hosted runners have far more free space on /mnt than on /.
+          if [ "${RUNNER_ENVIRONMENT:-}" = "github-hosted" ] && [ -d /mnt ]; then
+            echo "root=/mnt/nydus-ci" >> "$GITHUB_OUTPUT"
+          else
+            echo "root=/var/lib/nydus-ci" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up containerd + nydus-snapshotter
+        id: nydus
+        uses: ./.github/actions/setup-nydus-snapshotter
+        with:
+          root: ${{ steps.refs.outputs.root }}
+          prefetch-all: ${{ inputs.nydus-prefetch-all && 'true' || 'false' }}
+
+      - name: Compare standard vs Nydus pull
+        env:
+          STANDARD_REF: ${{ steps.refs.outputs.standard }}
+          NYDUS_REF: ${{ steps.refs.outputs.nydus }}
+          NYDUS_PREFETCH_ALL: ${{ inputs.nydus-prefetch-all && 'true' || 'false' }}
+          RESULT_LABEL: "${{ matrix.image.name }} via ${{ steps.refs.outputs.source }} on ${{ runner.name }}"
+          RESULTS_JSON: ${{ runner.temp }}/nydus-results/results.json
+          DOCKER_BASELINE: "true"
+          # Representative of a test leg's first touch: Python + torch import from
+          # the venv (hundreds of MB of .so files) and a native tool.
+          SMOKE_CMD: >-
+            set -e; python3 --version;
+            python3 -c "import numpy, torch; print('numpy', numpy.__version__, 'torch', torch.__version__)";
+            cmake --version | head -1
+        run: |
+          set -euo pipefail
+          mkdir -p "$(dirname "$RESULTS_JSON")"
+          .github/scripts/nydus/pull-compare.sh "$STANDARD_REF" "$NYDUS_REF" "$SMOKE_CMD"
+
+      - name: Stop nydus-snapshotter and clean up
+        if: ${{ always() }}
+        env:
+          NYDUS_ROOT: ${{ steps.refs.outputs.root }}
+          NYDUS_LOG_DIR: ${{ runner.temp }}/nydus-results/logs
+        run: .github/scripts/nydus/snapshotter-down.sh
+
+      - name: Upload Nydus comparison results
+        if: ${{ always() }}
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: nydus-pull-${{ matrix.image.name }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/nydus-results
+          if-no-files-found: ignore
+
+  # Runs real TTSim C++ sanity unit tests (from runtime_sim_cpp_unit_tests) inside
+  # both standard OCI (overlayfs) and Nydus lazy-pull containers so we can measure
+  # end-to-end pull + JIT kernel compilation + test execution delta.
+  nydus-real-test-comparison:
+    name: "Nydus real test comparison (ci-test / runtime_sim)"
+    needs: [check-harbor, build-artifact, resolve-ref]
+    if: ${{ !cancelled() && needs.build-artifact.result == 'success' && toJSON(inputs.use-nydus) == 'true' }}
+    runs-on: ${{ inputs.nydus-runs-on || 'ubuntu-latest' }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - name: ⬇️ Checkout Nydus scripts
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2 cachew: keep
+        timeout-minutes: 20
+        with:
+          fetch-depth: 1
+          sparse-checkout: |
+            .github/scripts/nydus
+            .github/actions/setup-nydus-snapshotter
+          sparse-checkout-cone-mode: false
+
+      - name: 🧬 Checkout repo for tests
+        uses: tenstorrent/tt-metal/.github/actions/cachew-checkout@7586e1e528b173057dbaa828c9ae1fa945fd2a9f # cachew checkout
+        timeout-minutes: 20
+        with:
+          submodules: recursive
+          path: work
+          ref: ${{ needs.resolve-ref.outputs.sha }}
+
+      - name: 📦 Download and extract build artifact
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: ${{ needs.build-artifact.outputs.build-artifact-name }}
+          path: work
+          digest-mismatch: error
+
+      - name: 📂 Extract build files and fetch TTSim
+        run: |
+          set -euo pipefail
+          tar --zstd -xf work/ttm_any.tar.zst -C work
+          rm -f work/ttm_any.tar.zst
+          mkdir -p work/sim
+          TTSIM_TAG=$(tr -d '[:space:]' < work/tt_metal/ttsim-version)
+          echo "Downloading libttsim_wh.so (${TTSIM_TAG})"
+          curl -fsSL \
+            "https://github.com/tenstorrent/ttsim/releases/download/${TTSIM_TAG}/libttsim_wh.so" \
+            -o work/sim/libttsim.so
+
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        with:
+          registry: https://ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Resolve pull refs
+        id: refs
+        env:
+          IMAGE: ${{ needs.build-artifact.outputs.ci-test-docker-image }}
+          SOURCE: ${{ inputs.nydus-pull-source || 'ghcr' }}
+          HARBOR_PREFIX: ${{ needs.check-harbor.outputs.harbor-prefix }}
+        run: |
+          set -euo pipefail
+          if [ -z "$IMAGE" ]; then
+            echo "::error::build-artifact did not output a ci-test image tag"
+            exit 1
+          fi
+          if ! docker manifest inspect "${IMAGE}-nydus" > /dev/null 2>&1; then
+            echo "::error::${IMAGE}-nydus does not exist. Run build-all-docker-images.yaml (enable-nydus) on the same commit first."
+            exit 1
+          fi
+          PREFIX=""
+          case "$SOURCE" in
+            ghcr) ;;
+            harbor)
+              if [ -n "$HARBOR_PREFIX" ]; then
+                PREFIX="$HARBOR_PREFIX"
+              else
+                echo "::warning::nydus-pull-source=harbor but Harbor is unavailable (empty prefix); pulling from GHCR"
+                SOURCE="ghcr (harbor unavailable)"
+              fi
+              ;;
+            *)
+              echo "::error::unknown nydus-pull-source '${SOURCE}' (expected ghcr or harbor)"
+              exit 1
+              ;;
+          esac
+          {
+            echo "standard=${PREFIX}${IMAGE}"
+            echo "nydus=${PREFIX}${IMAGE}-nydus"
+            echo "source=${SOURCE}"
+          } >> "$GITHUB_OUTPUT"
+          if [ "${RUNNER_ENVIRONMENT:-}" = "github-hosted" ] && [ -d /mnt ]; then
+            echo "root=/mnt/nydus-ci" >> "$GITHUB_OUTPUT"
+          else
+            echo "root=/var/lib/nydus-ci" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up containerd + nydus-snapshotter
+        id: nydus
+        uses: ./.github/actions/setup-nydus-snapshotter
+        with:
+          root: ${{ steps.refs.outputs.root }}
+          prefetch-all: ${{ inputs.nydus-prefetch-all && 'true' || 'false' }}
+
+      - name: Compare standard vs Nydus on real TTSim unit tests
+        env:
+          STANDARD_REF: ${{ steps.refs.outputs.standard }}
+          NYDUS_REF: ${{ steps.refs.outputs.nydus }}
+          NYDUS_PREFETCH_ALL: ${{ inputs.nydus-prefetch-all && 'true' || 'false' }}
+          RESULT_LABEL: "ci-test real TTSim unit tests via ${{ steps.refs.outputs.source }} on ${{ runner.name }}"
+          RESULTS_JSON: ${{ runner.temp }}/nydus-real-test/results.json
+          DOCKER_BASELINE: "false"
+          NERDCTL_RUN_ARGS: >-
+            -v ${{ github.workspace }}/work:/work
+            -w /work
+            -e TT_METAL_HOME=/work
+            -e ARCH_NAME=wormhole_b0
+            -e LD_LIBRARY_PATH=/work/build/lib
+            -e TT_METAL_SIMULATOR_HOME=/work/sim
+            -e TT_METAL_SIMULATOR=/work/sim/libttsim.so
+            -e TT_METAL_SLOW_DISPATCH_MODE=1
+            -e TT_METAL_DISABLE_SFPLOADMACRO=1
+            -e LOGURU_LEVEL=INFO
+          # Subset of runtime_sim_cpp_unit_tests: exercises SFPI/RISC-V kernel JIT
+          # compilation + C++ runtime + TTSim execution inside the container.
+          TEST_CMD: >-
+            set -e;
+            rm -rf /work/generated/jit_build;
+            ./build/test/tt_metal/unit_tests_api --gtest_filter='*DRAMLoopbackSingleCore*:*TestSimpleL1*:*CompileProgram*';
+            ./build/test/tt_metal/unit_tests_eth
+        run: |
+          set -euo pipefail
+          mkdir -p "$(dirname "$RESULTS_JSON")"
+          .github/scripts/nydus/pull-compare.sh "$STANDARD_REF" "$NYDUS_REF" "$TEST_CMD"
+
+      - name: Stop nydus-snapshotter and clean up
+        if: ${{ always() }}
+        env:
+          NYDUS_ROOT: ${{ steps.refs.outputs.root }}
+          NYDUS_LOG_DIR: ${{ runner.temp }}/nydus-real-test/logs
+        run: .github/scripts/nydus/snapshotter-down.sh
+
+      - name: Upload Nydus real-test results
+        if: ${{ always() }}
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: nydus-real-test-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/nydus-real-test
+          if-no-files-found: ignore
 
   # ── AI run summary ────────────────────────────────────────────────
   # Aggregates the per-leg ai-job-summary artifacts from the sanity impls this

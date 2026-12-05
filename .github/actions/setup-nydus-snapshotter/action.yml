@@ -1,0 +1,55 @@
+name: "Set up Nydus snapshotter"
+description: >-
+  Install a pinned containerd + runc + nerdctl + nydus-snapshotter + nydusd tool chain
+  into a private prefix and start an isolated containerd with the nydus proxy
+  snapshotter. The runner's own Docker daemon is not touched: Nydus images must be
+  run with the nerdctl wrapper this action exports (NYDUS_NERDCTL), not with
+  `docker run` or a job-level `container:`. Requires passwordless sudo and /dev/fuse.
+  Stop it with .github/scripts/nydus/snapshotter-down.sh (run it under `if: always()`).
+
+inputs:
+  root:
+    description: "State root for containerd + snapshotter (needs room for image data)"
+    required: false
+    default: "/var/lib/nydus-ci"
+  prefetch-all:
+    description: >-
+      "true" makes nydusd prefetch the whole image in the background after mount.
+      Keep "false" when measuring how many bytes a workload really needs.
+    required: false
+    default: "false"
+
+outputs:
+  nerdctl:
+    description: "Path of the nerdctl wrapper bound to the private containerd"
+    value: ${{ steps.up.outputs.nerdctl }}
+  containerd-address:
+    description: "Socket of the private containerd"
+    value: ${{ steps.up.outputs.containerd-address }}
+  bin-dir:
+    description: "Directory with the installed binaries (also exported as NYDUS_BIN_DIR)"
+    value: ${{ steps.install.outputs.bin-dir }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Install pinned Nydus runtime tool chain
+      id: install
+      shell: bash
+      run: |
+        set -euo pipefail
+        PREFIX="${RUNNER_TEMP}/nydus-runtime"
+        "${GITHUB_ACTION_PATH}/../../scripts/nydus/install.sh" "$PREFIX" runtime
+        echo "bin-dir=${PREFIX}/bin" >> "$GITHUB_OUTPUT"
+        echo "NYDUS_BIN_DIR=${PREFIX}/bin" >> "$GITHUB_ENV"
+
+    - name: Start isolated containerd + nydus-snapshotter
+      id: up
+      shell: bash
+      env:
+        NYDUS_BIN_DIR: ${{ steps.install.outputs.bin-dir }}
+        NYDUS_ROOT: ${{ inputs.root }}
+        NYDUS_PREFETCH_ALL: ${{ inputs.prefetch-all == 'true' && 'true' || 'false' }}
+      run: |
+        set -euo pipefail
+        "${GITHUB_ACTION_PATH}/../../scripts/nydus/snapshotter-up.sh"
