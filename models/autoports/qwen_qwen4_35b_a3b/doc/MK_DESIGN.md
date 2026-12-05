@@ -376,7 +376,9 @@ earlier in the same program); NCRISC waits, then releases the TRISC through a 1-
   identical; L11 B 32 QMK_LAYER_DBG 8 + 40 rows steps: rows and chips bitwise identical through t = 47 (fix off,
   20261205T103502_l11b32.log: rows differ from t = 11, max 4.8e-4 .. 2.7e-3, chips differ at t = 11 / 17 / 41).
   Cost: none measurable (L0 B 32 416.9 us, L3 B 32 422.5 us). IDDEAL 0 / 1 same snapshot, L3 B 8: 232.5 / 240.0 us
-  (both rows identical). Hours: est 1 (fix) + 1 (validation), actual ~2.5 (including the B 32 race localisation).
+  (both rows identical). Hours: est 1 (fix) + 1 (validation), actual ~2.5 (including the B 32 race localisation). B 32 tie gate
+  (integration, HEAD 7592e9065b6, fix + slicing): 0 / 320 (layer, step) row diffs, 19 accepted flips, KL 4.7e-4; the
+  L11 rows 3 / 7 / 11 / 15 signature is gone (20261205T133207_tie32_grfix.log).
 
 ## Fabric all-reduce stage (tt/mk/far_stage.py; kernels stages/fabric_ar.hpp + far_mk.hpp + far_mv.hpp)
 - Mesh: open with `tt/mk/mesh.py open_mesh()` (default "torus": FABRIC_2D_TORUS_X + tools/qb2_1x4_ring_mgd.textproto,
