@@ -105,16 +105,21 @@ def flicker(y, lo, hi):
     return out
 
 
+M16 = 16  # the border the chat's perframe.py leaves out by default since 05:09 PST 12-05 (its MARGIN)
+
+
 def detail(yf, ref):
     """yf: one float32 luma frame; ref: the picture's figures. D, the four band shares and the level offset."""
     hf, hw, ef, ew = bands(yf)
-    return {"D": r(lap(yf) / ref["lap"]), "Hfur": r(hf / ref["hf"]), "Hall": r(hw / ref["hw"]),
+    return {"D": r(lap(yf) / ref["lap"]), "D16": r(lap(yf[M16:-M16, M16:-M16]) / ref["lap16"]),
+            "Hfur": r(hf / ref["hf"]), "Hall": r(hw / ref["hw"]),
             "Efur": r(ef / ref["ef"]), "Eall": r(ew / ref["ew"]), "L": r(float(yf.mean()) - ref["mean"], 2)}
 
 
 def pic_ref(yp):
     hf, hw, ef, ew = bands(yp)
-    return {"lap": lap(yp), "hf": hf, "hw": hw, "ef": ef, "ew": ew, "mean": float(yp.mean())}
+    return {"lap": lap(yp), "lap16": lap(yp[M16:-M16, M16:-M16]), "hf": hf, "hw": hw, "ef": ef, "ew": ew,
+            "mean": float(yp.mean())}
 
 
 def row(label, clip, pre, yp, ref):
@@ -200,6 +205,12 @@ def cmd_table(src, labels):
         e = j["export"]
         print(f"{k:22s} " + " ".join(f"{e[f]['D']:.2f}" for f in fr) + f" | {j['S']['D']:.2f} | {e['0']['L']:+.2f} "
               f"{j['P']['pcc']:.4f} {j['P']['psnr']:.2f}")
+    if all("D16" in rows[k]["export"]["0"] for k in labels):
+        print("D16 (D with a 16-pixel border left out of frame and picture, perframe.py's default since 05:09 PST 12-05; "
+              "export) at frames " + " ".join(fr) + " | D16 at 8 over 0")
+        for k in labels:
+            e = rows[k]["export"]
+            print(f"{k:22s} " + " ".join(f"{e[f]['D16']:.2f}" for f in fr) + f" | {e['8']['D16'] / e['0']['D16']:.2f}")
     for key, words in (("Hfur", "hair scale, fur window"), ("Hall", "hair scale, whole frame"), ("Efur", "edge scale, fur window"),
                        ("Eall", "edge scale, whole frame")):
         print(f"{key} ({words}; export, then before x264 where there is one) at frames " + " ".join(fr))

@@ -62,6 +62,10 @@ for ad in ("v13", "v12"):
         sf = rows.get(f"{ad}-s{s}-raw23sf")
         extra = f"; Console-header recipe {sf['export']['0']['D']:.2f} ({100 * (sf['export']['0']['D'] / dc - 1):+.1f}%)" if sf else ""
         print(f"  {ad} seed {s}: raw23 {dr:.2f} against Console {dc:.2f} ({100 * (dr / dc - 1):+.1f}%): within 10% {yn(ok)}{extra}")
+        if "D16" in rows[k]["export"]["0"] and "D16" in rows[c]["export"]["0"]:
+            er, ec = rows[k]["export"]["0"]["D16"], rows[c]["export"]["0"]["D16"]
+            print(f"      beside the rule, with the 16-pixel border left out (D16): raw23 {er:.2f} against Console {ec:.2f} "
+                  f"({100 * (er / ec - 1):+.1f}%): within 10% {yn(abs(er / ec - 1) <= 0.10)}")
     if seen:
         print(f"  {ad}: within 10% on {n} of {seen} seeds")
     else:

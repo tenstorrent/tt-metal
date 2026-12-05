@@ -29,6 +29,8 @@ done
     echo "  first.py $(sha256sum < $CT/first.py | cut -c1-64)"
     echo "  bands.py $(sha256sum < $CT/bands.py | cut -c1-64)"
     echo "All figures here are in true units (read after 02:50 PST 12-05)."
+    echo "D is the rule's whole-frame read (perframe.py with MARGIN=0). D16 leaves a 16-pixel border out of frame and picture:"
+    echo "perframe.py's default since its change at 05:09 PST 12-05. A whole-frame figure never sits beside a D16 one unnamed."
     for s in $have; do
         echo; echo "=== seed $s ==="
         $PY $T/lx1321.py table $ROWS v13-s$s-pin v13-s$s-nopin v13-s$s-raw v13-s$s-raw23 v13-s$s-raw23sf console-s$s served-s$s
@@ -38,7 +40,12 @@ mv $T/tables3.txt.tmp $T/tables3.txt
 # The chat's fixed perframe.py beside our D on a new clip of each seed (the pin export) and Console's clip.
 {
     echo "check-perframe3.txt  the chat's perframe.py ($(sha256sum < $CT/perframe.py | cut -c1-16)) as it is now, $(TZ=America/Los_Angeles date '+%H:%M PST %Y-%m-%d')"
-    for s in $have; do $PY $CT/perframe.py $PIC $X/v13-s$s-pin.mp4 $X/v13-s$s-raw.mp4 $C/ttc-s$s.mp4; done
+    for s in $have; do
+        echo "--- seed $s, MARGIN=0 (whole frame, the rule's D)"
+        MARGIN=0 $PY $CT/perframe.py $PIC $X/v13-s$s-pin.mp4 $X/v13-s$s-raw.mp4 $C/ttc-s$s.mp4
+        echo "--- seed $s, perframe.py's default (16-pixel border left out, our D16)"
+        $PY $CT/perframe.py $PIC $X/v13-s$s-pin.mp4 $X/v13-s$s-raw.mp4 $C/ttc-s$s.mp4
+    done
 } > $T/check-perframe3.txt.tmp 2>&1 || echo "CPU1321 perframe.py failed (see check-perframe3.txt)"
 mv $T/check-perframe3.txt.tmp $T/check-perframe3.txt
 # Same noise, same clip: this job's seed 44 against job 707's frames (task 1299).
