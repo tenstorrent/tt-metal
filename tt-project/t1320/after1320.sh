@@ -38,7 +38,7 @@ for k in 6 2p 4; do
   [ -s "$new" ] || { echo "AFTER: arm $k has no clip from the job"; status=3; continue; }
   name=$(basename "$new" .yuv)
   echo "AFTER: arm $k clip $new"
-  python3 -I -c "
+  $PY -c "
 import json, sys, numpy as np
 r = json.load(open(sys.argv[1] + '.json'))
 z = np.load(sys.argv[1] + '.rows.npy', mmap_mode='r')

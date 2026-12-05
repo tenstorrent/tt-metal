@@ -81,7 +81,7 @@ def join(out_dir, name, nframes=None):
     def load(e):
         if e is None:
             return None
-        assert e["dtype"] == "float32", e
+        assert e["dtype"] in ("float32", "torch.float32"), e  # the driver records str(tensor.dtype)
         m = np.memmap(blob, dtype=np.float32, mode="r", offset=int(e["offset"]), shape=tuple(e["shape"]))
         return m[0] if m.ndim == 5 else m  # (3, T, H, W)
 
