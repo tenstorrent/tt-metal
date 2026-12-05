@@ -69,8 +69,12 @@ STATUS: item=served decode breaks down after a device prefill (prefill-state pre
   weights as fp32 while the device stores bf8. Fixed in bc68aa0131e; v1 vs in_proj-bf16 rerun and the bounds are
   regenerated before any device accuracy number is scored.
 - ~01:20Z served decode breaks down 5-20 tokens after a device prefill (digit loops); decode on golden P3000 caches is
-  sound over 8 steps (t70), so the generator's prefill->decode path is at fault. Being bisected (recapture on/off,
-  per-step S_TOK/S_POS/S_CTX). gpqa10 held.
+  sound over 8 steps (t70), so the generator's prefill->decode path is at fault. Cause: DecodeStack.park_l1 saved
+  only L1 tensors <= 4 KB per shard; larger persistent L1 tensors (B=1 PLE glue weights in L1, fabric AR lane
+  buffers, ...) came back as zeros after every prefill, including the warm-up prefill in capture(). The park test had
+  only junk-filled <= 4 KB. Fixed in 556291403ab (every non-pooled L1 tensor saved at any size; park test now runs a
+  real prefill between capture and replay). Generator decode on golden P200 state: KL 0.034/0.010/0.000/0.002,
+  top-1 4/4 (was 1.30, wrong). Also ruled out on the way: recapture, tile_src, the in_proj gather (rounding variant).
 
 ## Denied actions (recorded, not retried)
 - `git commit --no-verify` (to stop pre-commit stashes wiping other agents' edits): denied as undermining oversight.
