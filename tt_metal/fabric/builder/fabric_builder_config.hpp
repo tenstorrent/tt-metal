@@ -103,8 +103,9 @@ static constexpr std::size_t num_downstream_edms_2d_vc1_wide =
 static constexpr std::size_t num_downstream_edms_1d = num_downstream_edms_vc0;
 static constexpr std::size_t num_downstream_edms_2d = num_downstream_edms_2d_vc0 + num_downstream_edms_2d_vc1;
 static constexpr std::size_t max_downstream_edms_without_vc2_forwarding = 8;
-// VC0, VC1 and a forwarding VC2, three each
-static constexpr std::size_t max_downstream_edms = 9;
+// VC0 and VC1 four each (3 mesh + Z: an inter-domain Z perimeter router is a boundary router), and a forwarding VC2's
+// four domain directions
+static constexpr std::size_t max_downstream_edms = 12;
 
 // 2D mesh directions (N, E, S, W)
 static constexpr uint32_t num_mesh_directions_2d = 4;
