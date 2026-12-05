@@ -174,8 +174,8 @@ def test_exits_zero_on_stdin_eof_without_simulator_child(sim_dir):
     proc = _start(fake_pkg, simulator)
     try:
         # a host that exits right after READY must not pass as a clean stdin-EOF exit
-        with pytest.raises(subprocess.TimeoutExpired):
-            proc.wait(timeout=_ALIVE_CHECK_S)
+        time.sleep(_ALIVE_CHECK_S)
+        assert proc.poll() is None
         proc.stdin.close()
         returncode = _wait_exit(proc)
         assert returncode == 0
