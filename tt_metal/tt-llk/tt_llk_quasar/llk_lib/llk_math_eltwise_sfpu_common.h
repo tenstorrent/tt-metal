@@ -124,6 +124,70 @@ inline __attribute__((always_inline)) void _llk_math_eltwise_sfpu_apply_vector_m
 }
 
 /**
+ * @brief Replays a recorded SFPU row body over the faces selected by @p vector_mode, for a kernel that records its
+ *        body once per call and advances Dest with an ADDR_MOD auto-increment of 2 rows per replay.
+ *
+ * A face is 16 Dest rows, so with ITERATIONS == 8 consecutive faces are consecutive replays and RC (all 4 faces) or
+ * R (faces 0-1) is one run of replays with no face advance. C (faces 0 and 2) and any other ITERATIONS advance per
+ * face with the same carriage-return SETRWC as @ref _llk_math_eltwise_sfpu_apply_vector_mode_. Any other mode
+ * replays one face.
+ *
+ * @note The caller's init must program the ADDR_MOD that the recorded SFPSTORE uses with an auto-increment of
+ *       SFP_ROWS (2) Dest rows. This helper cannot check it, and a kernel with a different stride mis-addresses every
+ *       face after face 0.
+ *
+ * @tparam ITERATIONS: Replays (2-row groups) per face.
+ * @tparam REPLAY_START: Replay buffer slot of the recorded body.
+ * @tparam REPLAY_LEN: Length of the recorded body.
+ * @param vector_mode: Faces to process, as for @ref _llk_math_eltwise_sfpu_apply_vector_mode_.
+ */
+template <int ITERATIONS, std::uint32_t REPLAY_START, std::uint32_t REPLAY_LEN>
+inline __attribute__((always_inline)) void _llk_math_eltwise_sfpu_replay_faces_(const VectorMode vector_mode)
+{
+    static_assert(ITERATIONS > 0, "at least one replay per face");
+    constexpr bool faces_contiguous = (ITERATIONS * SFP_ROWS == FACE_R_DIM);
+    const auto replay_face          = [](const int replays)
+    {
+#pragma GCC unroll 8
+        for (int d = 0; d < replays; d++)
+        {
+            TTI_REPLAY(REPLAY_START, REPLAY_LEN, 0 /*last*/, 0 /*set_mutex*/, 0 /*execute_while_loading*/, 0 /*load_mode*/);
+        }
+    };
+    if (vector_mode == VectorMode::RC || vector_mode == VectorMode::R)
+    {
+        const int faces = (vector_mode == VectorMode::RC) ? 4 : 2;
+        if constexpr (faces_contiguous)
+        {
+            replay_face(faces * ITERATIONS);
+        }
+        else
+        {
+#pragma GCC unroll 0
+            for (int face = 0; face < faces; face++)
+            {
+                replay_face(ITERATIONS);
+                _llk_math_eltwise_sfpu_inc_dst_face_addr_();
+            }
+        }
+    }
+    else if (vector_mode == VectorMode::C)
+    {
+#pragma GCC unroll 0
+        for (int face = 0; face < 2; face++)
+        {
+            replay_face(ITERATIONS);
+            _llk_math_eltwise_sfpu_inc_dst_face_addr_();
+            _llk_math_eltwise_sfpu_inc_dst_face_addr_();
+        }
+    }
+    else
+    {
+        replay_face(ITERATIONS);
+    }
+}
+
+/**
  * @brief Determine the stochastic-rounding conversion mode for a source -> cast format pair.
  *
  * @tparam SRC_FMT: Source data format
