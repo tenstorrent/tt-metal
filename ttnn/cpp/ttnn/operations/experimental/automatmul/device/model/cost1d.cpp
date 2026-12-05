@@ -931,7 +931,7 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
     // ---- compute
     const double cyc = c2::pair_cycles(dtype, sh, sw, fid, w_tb, ibw);
     const double t_blk = (double(Mt * pcn * ibw) * cyc + c2::c_blk(sh * sw, 0, false) + C::C_NOCW) / fk;
-    const double rl_cyc = nb >= 2 ? c2::reload_cycles(Mt * pcn) : 0.0;
+    const double rl_cyc = nb >= 2 ? c2::reload_cycles(Mt * pcn, cfg.dst16) : 0.0;
     const double reload = rl_cyc / fk;
     const int64_t nsub = (Mt / sh) * (pcn / sw);
 
@@ -1101,7 +1101,7 @@ double lower_bound(int64_t Mt, int64_t Kt, int64_t Nt, const std::string& fid, c
     const double fk = f * 1e3;
     const double cyc = c2::pair_cycles(dtype, sh, sw, fid, w_tb, ibw);
     const double blk = (double(Mt * pcn * ibw) * cyc + c2::c_blk(sh * sw, 0, false) + C::C_NOCW) / fk;
-    const double comp = double(nb) * blk + (nb >= 2 ? c2::reload_cycles(Mt * pcn) / fk : 0.0);
+    const double comp = double(nb) * blk + (nb >= 2 ? c2::reload_cycles(Mt * pcn, cfg.dst16) / fk : 0.0);
     const int64_t B0 = Mt * ibw * 2048;
     double r0, L0;
     if (din) {

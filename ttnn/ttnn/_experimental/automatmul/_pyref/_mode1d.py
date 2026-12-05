@@ -763,7 +763,7 @@ def simulate(Mt, Kt, Nt, w_tb, fid, cfg, io, f, dtype, segs, act_cyc=0.0, tl=Non
     # ---- compute (mm2d_compute.cpp without AMM_FASTBLK)
     cyc = C2.pair_cycles(dtype, sh, sw, fid, w_tb, ibw)
     t_blk = (Mt * pcn * ibw * cyc + C2.c_blk(sh * sw) + C["C_NOCW"]) / fk
-    rl_cyc = C2.reload_cycles(Mt * pcn) if nb >= 2 else 0.0
+    rl_cyc = C2.reload_cycles(Mt * pcn, bool(cfg.get("dst16"))) if nb >= 2 else 0.0
     reload = rl_cyc / fk
     nsub = (Mt // sh) * (pcn // sw)
 
@@ -990,7 +990,7 @@ def lower_bound(Mt, Kt, Nt, fid, cfg, io, w_tb, dtype, segs):
     fk = f * 1e3
     cyc = C2.pair_cycles(dtype, sh, sw, fid, w_tb, ibw)
     blk = (Mt * pcn * ibw * cyc + C2.c_blk(sh * sw) + C["C_NOCW"]) / fk
-    comp = nb * blk + (C2.reload_cycles(Mt * pcn) / fk if nb >= 2 else 0.0)
+    comp = nb * blk + (C2.reload_cycles(Mt * pcn, bool(cfg.get("dst16"))) / fk if nb >= 2 else 0.0)
     B0 = Mt * ibw * 2048
     if din:
         r0 = min(2048 * f / in0_page_cyc(cfg), 8 * C["CH_PG_GBPS"] * C2.in0_bank_balance(Mt, Kt, ibw, nb))

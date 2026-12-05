@@ -46,6 +46,7 @@ constexpr double C_BLK_FB_4 = 75.0, C_NOCW = 100.0, C_REM_SWITCH = 60.0;
 constexpr uint32_t IN0_PFCAP = 32, IN0_PFMIN = 48;
 constexpr double DRAM_CYC_PER_B = 0.022, NOC_CYC_PER_B = 0.011, MC_COL_RX = 18.0;
 constexpr double RTT_W_DRAM_CYC = 389.0, C_WPG = 48.0, WR_DOOR_CYC = 45.8;  // ISR-7 (_cost2d C)
+constexpr double RELOAD_D16_SAVE = 113.0;                                  // ISR-7 (_cost2d C)
 // AMM_2D_OUT_LINKS (_cost2d C["OUT_LINKS"], default 1; 0 = the writer table, an A/B hook read once)
 inline bool out_links() {
     static const bool v = [] {
@@ -80,7 +81,10 @@ int phases(const std::string& fid) {
     return fid == "LoFi" ? 1 : (fid == "HiFi2" ? 2 : (fid == "HiFi3" ? 3 : 4));
 }
 
-double reload_cycles(int64_t tiles) {
+double reload_cycles(int64_t tiles, bool dst16) {
+    if (dst16) {  // ISR-7 (_cost2d RELOAD_D16_SAVE): bf16 partials reload 113 cycles per tile faster [M] exabox 257781
+        return std::max(0.0, reload_cycles(tiles, false) - C::RELOAD_D16_SAVE * double(tiles));
+    }
     if (tiles >= 32) {
         return 4725.0 + 148.0 * double(tiles - 32);
     }
@@ -516,7 +520,7 @@ std::pair<double, Terms> simulate(
     const double blk_cyc = double(pcm * pcn * ibw) * cyc + c_blk(sh * sw, nb) + (cores > 1 ? C::C_NOCW : 0.0);
     const double t_blk = blk_cyc / fk;
     const int64_t nsub = n_subblocks(cfg);
-    const double rl_cyc = nb >= 2 ? reload_cycles(pcm * pcn) : 0.0;
+    const double rl_cyc = nb >= 2 ? reload_cycles(pcm * pcn, cfg.dst16) : 0.0;
     const double reload = rl_cyc / fk;
     const int64_t nbt = nob * nb;
     const double tiles = double(sh * sw);
@@ -902,7 +906,7 @@ std::pair<double, double> lower_bound(
     const bool din = io.din, dout = io.dout;
     const double cyc = cfg_pair_cycles(dtype, cfg, fid, w_tb, ibw);
     const double blk_cyc = double(pcm * pcn * ibw) * cyc + c_blk(sh * sw, nb) + (cores > 1 ? C::C_NOCW : 0.0);
-    const double rl_cyc = nb >= 2 ? reload_cycles(pcm * pcn) : 0.0;
+    const double rl_cyc = nb >= 2 ? reload_cycles(pcm * pcn, cfg.dst16) : 0.0;
     const double comp_cyc = double(nob) * (double(nb) * blk_cyc + rl_cyc);
     const double B0 = double(pcm * ibw * 2048);
     const double bal = din ? in0_bank_balance(Mt, Kt, ibw, nb) : 1.0;

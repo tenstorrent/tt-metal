@@ -251,6 +251,13 @@ CONST = {
     "WR_DOOR_CYC": (45.8, "ISR-7: AICLK cycles per 2 KB write page a DRAM door (and every link of a backed-up write path) "
                           "passes [M] CLK / N14 W1 (one door alone 45.6-46.0 at 1.35 GHz, a NoC-side pace in cycles): "
                           "_mode1d.WR_DOOR_CYC / _cost_bands WR_DOOR_CYC, the same measurement"),
+    "RELOAD_D16_SAVE": (113.0, "ISR-7: cycles per reloaded partials tile the last K block saves with a bf16 Dst and bf16 "
+                               "partials (copy_block from 2 KB bf16 tiles) instead of the fp32 ones (4 KB tiles, "
+                               "UnpackToDestFp32) [M] exabox 257781 bh-glx-110-a09u08, per-block compute stamps, fp32 vs bf16 "
+                               "of the same plans: every other K block equal in cycles, the last one 2.72 k (Llama-70B wo, 24 "
+                               "tiles) / 7.93 k (ff1, 70) / 8.49 k (ff2, 78) cycles shorter = 113 / 113 / 109 per tile; the "
+                               "calibrate_clock probe's cycles per pair (32 tiles reloaded per 2048 pairs) 1.72-1.91 lower = "
+                               "110-122 per tile"),
     "OUT_LINKS": (int(os.environ.get("AMM_2D_OUT_LINKS", "1")), "ISR-7: a DRAM output's write phase priced on its routes "
                   "(out_write_pages x WR_DOOR_CYC from the first packed subblock; the writer's own round trip per "
                   "subblock) where the plan knows the die's columns (cfg out_px); 0 = the writer table (W_TAB)"),
@@ -406,7 +413,11 @@ def solve_clock(run, act, f_max=None, tol=5e-4, iters=10, f_lo=None):
 
 
 # ----------------------------------------------------------------------------------------------- compute cycles / pair
-def reload_cycles(tiles):
+def reload_cycles(tiles, dst16=False):
+    """the last K block's reload of the fp32 partials (RELOAD_PTS); ISR-7 dst16: bf16 partials, RELOAD_D16_SAVE less
+    per tile (not below 0)"""
+    if dst16:
+        return max(0.0, reload_cycles(tiles) - C["RELOAD_D16_SAVE"] * tiles)
     if tiles >= 32:
         return 4725.0 + 148.0 * (tiles - 32)
     for (t0, r0), (t1, r1) in zip(RELOAD_PTS, RELOAD_PTS[1:]):
@@ -1081,7 +1092,7 @@ def simulate(Mt, Kt, Nt, w_tb, fid, cfg, io, f, dtype=None, rho=1.0, act_cyc=0.0
     blk_cyc = pcm * pcn * ibw * cyc + c_blk(sh * sw, nb) + (C["C_NOCW"] if cores > 1 else 0.0)
     t_blk = blk_cyc / fk
     nsub = n_subblocks(cfg)
-    rl_cyc = reload_cycles(pcm * pcn) if nb >= 2 else 0.0
+    rl_cyc = reload_cycles(pcm * pcn, bool(cfg.get("dst16"))) if nb >= 2 else 0.0
     reload = rl_cyc / fk
     # cfg["first_split"] = s (W4b item 2, a candidate needing kernel work in every 2D kernel): the first K block runs as
     # s blocks of ibw / s, so compute starts after a fraction of the first block's reads and multicasts
@@ -1561,7 +1572,7 @@ def lower_bound(Mt, Kt, Nt, fid, cfg, io, w_tb, dtype=None, clocked=True, with_c
     din, dout = _io(io)
     cyc = cfg_pair_cycles(dtype, cfg, fid, w_tb, ibw)
     blk_cyc = pcm * pcn * ibw * cyc + c_blk(sh * sw, nb) + (C["C_NOCW"] if cores > 1 else 0.0)
-    rl_cyc = reload_cycles(pcm * pcn) if nb >= 2 else 0.0
+    rl_cyc = reload_cycles(pcm * pcn, bool(cfg.get("dst16"))) if nb >= 2 else 0.0
     comp_cyc = nob * (nb * blk_cyc + rl_cyc)
     B0 = pcm * ibw * 2048
     nrho = max(1.0, nby / 16.0 + 15.0 / 16.0)
