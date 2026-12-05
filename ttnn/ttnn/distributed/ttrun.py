@@ -846,6 +846,8 @@ class LaunchedJob:
                     self._guard.wait()
             if self._report_reader is not None:
                 self._report_reader.join(timeout=KILL_GRACE_S)  # every report is in before run_launcher reads them
+            if self._guard is not None and self._guard.stdout is not None:
+                self._guard.stdout.close()
 
     def _relay(self, signum, frame) -> None:
         # Only record it: the first stop signal makes wait() send SIGTERM to every rank, a second one makes it force.
@@ -2586,6 +2588,12 @@ class Transport:
         if choice == "tcp":
             logger.info(f"{TT_RUN_PREFIX} MPI transport: tcp (--transport tcp)")
             return TcpTransport()
+        if has_mca_param(mpi_args or [], "pml") or has_mca_param(mpi_args or [], "btl"):
+            # The job picks its own PML or BTL (--mpi-args wins): tt-run neither switches to RoCE nor reruns it.
+            logger.info(
+                f"{TT_RUN_PREFIX} MPI transport: as --mpi-args sets it (its pml/btl); --transport {choice} not applied"
+            )
+            return TcpTransport()
         roce = RoceTransport(roce_home)
         problems = roce.problems(mpi_args, this_host=choice == "auto")
         if problems and choice == "roce":
@@ -3258,7 +3266,6 @@ def get_rank_environment(
             "TT_RUN_RANK": str(binding.rank),
         }
     )
-    env.update(TRANSPORT.rank_env(env["LD_LIBRARY_PATH"]))
 
     # Pass critical shell/user environment variables.
     # HOME and USER are required by OpenMPI for process management and state files.
@@ -3297,6 +3304,9 @@ def get_rank_environment(
     # Rank-specific overrides last (higher precedence). TT_METAL_CLUSTER_ID arrives here from the
     # phase-1 rank binding; a value exported in the parent environment is on ENV_BLOCKLIST.
     env.update({k: os.path.expandvars(v) for k, v in binding.env_overrides.items()})
+    # The transport's own settings last: every rank of the job must run the same one (an override of UCX_TLS on one
+    # rank would skip its RoCE check while the others wait for it), and --roce-home's libraries stay first.
+    env.update(TRANSPORT.rank_env(env.get("LD_LIBRARY_PATH", "")))
 
     if extra_env:
         env.update(extra_env)

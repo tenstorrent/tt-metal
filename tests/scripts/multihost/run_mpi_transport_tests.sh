@@ -153,7 +153,7 @@ run_case tt_metal_tcp --require "$OB1" --reject "$UCX" "${TTRUN[@]}" --transport
 WHY_NOT=""
 if [ "$DRY_RUN" -eq 0 ]; then
   [ "$UCX_PML" -eq 1 ] || WHY_NOT="$ROCE_MPIRUN has no UCX PML (TT_RUN_ROCE_HOME names one that has)"
-  NO_RDMA=$(hosts_without_rdma) || WHY_NOT="$NO_RDMA"
+  NO_RDMA=$(hosts_without_rdma) || WHY_NOT="${WHY_NOT:+$WHY_NOT; }$NO_RDMA"
   [ -n "$WHY_NOT" ] || [ -z "$NO_RDMA" ] || WHY_NOT="no ACTIVE RDMA port with its verbs device on $NO_RDMA"
 fi
 if [ -n "$WHY_NOT" ] && [ "$NUM_HOSTS" -eq 0 ]; then

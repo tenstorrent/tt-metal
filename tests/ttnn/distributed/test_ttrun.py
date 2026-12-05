@@ -3207,6 +3207,16 @@ class TestRoceTransport:
             t, warned = self._warned(lambda: m.Transport.resolve("roce"))
         assert t == m.TcpTransport() and "on-peer-exit notify" in warned, warned
 
+    @pytest.mark.parametrize("choice", ["auto", "roce"])
+    @pytest.mark.parametrize("mca", [["--mca", "pml", "ucx"], ["--mca", "btl", "self,tcp"]], ids=["pml", "btl"])
+    def test_a_pml_or_btl_in_mpi_args_keeps_tt_run_off_roce(self, choice, mca):
+        """The job chose its own MPI transport: tt-run neither picks RoCE nor reruns it over TCP."""
+        from ttnn.distributed import ttrun as m
+
+        a, b = self._rdma(m)
+        with a, b:
+            assert m.Transport.resolve(choice, None, mca) == m.TcpTransport()
+
     def test_without_a_port_here_auto_takes_tcp_and_roce_leaves_it_to_the_ranks(self):
         from ttnn.distributed import ttrun as m
 

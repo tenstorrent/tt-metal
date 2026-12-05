@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include <string>
+
 #include <nlohmann/json.hpp>
 #include <tt-metalium/mesh/multihost/rank_report.hpp>
 

@@ -976,12 +976,26 @@ int cross_check(const RankReport& mine) {
     std::vector<RankReport> all{mine};
     std::vector<char> heard{1};
     size_t me = 0;
+    if (!g_job.tool && g_job.checks.size() > 1) {
+        // No PMIx connection: this rank cannot learn the others' checks, so it must not start alone (another rank's
+        // failure would rerun the job, and this program's work with it).
+        const RankReport alone{RankReportCode::RANK_NEVER_CHECKED, host_name(), "no PMIx connection to cross-check"};
+        report(describe(alone), 1, 0, ::getpid(), alone);
+        return 1;
+    }
     if (g_job.tool && g_job.me >= 0 && static_cast<size_t>(g_job.me) < g_job.checks.size()) {
-        exchange(mine);
+        const bool complete = exchange(mine);
         std::lock_guard<std::mutex> lock(g_job.mu);
         all = g_job.checks;
         heard = g_job.heard;
         me = static_cast<size_t>(g_job.me);
+        if (!complete && std::find(heard.begin(), heard.end(), 0) == heard.end()) {
+            // Every rank's checks came in but not every rank confirmed it had them all: a rank that times out stops
+            // the job, so none may start. The ranks that never confirmed count as silent.
+            for (size_t r = 0; r < heard.size(); ++r) {
+                heard[r] = g_job.have_all[r];
+            }
+        }
     }
     std::string failed, silent;
     size_t healthy = all.size();  // the lowest rank whose checks passed
