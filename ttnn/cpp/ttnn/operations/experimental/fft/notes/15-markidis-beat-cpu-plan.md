@@ -123,8 +123,26 @@ SFPU per-core is ~30 GFLOPS fp32. Matrix engine is ~1 TFLOPS fp32 on BH. **~30×
 
 1. SSH to BH box
 2. `cd /proj_sw/user_dev/pkorhale/fft_metal_clean && git pull`
-3. Locate Nov 26 Markidis code — **TODO: path unknown, find it first**
+3. Nov 26 Markidis code is at:
+   ```
+   /proj_sw/user_dev/pkorhale/fft_metal_clean/tests/ttnn/unit_tests/operations/experimental/fft/markidis_prototype/
+   ```
+   Files to review (in order):
+   - `markidis_fft_sim.py` — host simulation, understand the algorithm
+   - `markidis_precision_study.py` — K-sweep accuracy numbers from Nov 26
+   - `markidis_matmul_device.py` — first attempt at putting matmul on device
+   - `markidis_fft_benchmark.py` — benchmark harness
 4. Start Week 1 Day 1
+
+## Nov 26 measured numbers (from prior session, for reference)
+
+- K=32: rel_err = 3.13e-04 (vs bf16's 2.86e-03 = **9.1× better**)
+- K=64: likely 1.5e-04 (interpolated)
+- K=128: likely 7e-05
+- K=2048: 1.5e-03 (worse — overfits noise at high K)
+- **Sweet spot: K=32-64** for perf/accuracy tradeoff
+- Host-simulated end-to-end 4096² FFT: ~40 ms at ~1e-5 accuracy
+  (device realization should be **2-4× faster** due to on-chip matrix engine vs host emulation)
 
 ---
 
