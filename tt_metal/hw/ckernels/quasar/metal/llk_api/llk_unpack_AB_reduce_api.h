@@ -30,7 +30,7 @@
  * has one fixed BFD id (see ckernel_buf_desc.h), so re-init before re-execute whenever the operand
  * changes.
  *
- * @note A column SUM/AVG with both operands MxFp4 unpacks them as MxFp4_2x_B; undo it with
+ * @note On base Quasar a column SUM/AVG with both operands MxFp4 unpacks them as MxFp4_2x_B; undo it with
  * @ref llk_unpack_AB_reduce_uninit.
  *
  */
@@ -46,7 +46,9 @@ inline void llk_unpack_AB_reduce_init(const std::uint32_t operandA, const std::u
     constexpr std::uint8_t bfd_b = ckernel::trisc::BFD_ID_UNP1;
 
     // Only column SUM and AVG with MxFp4 data and scaler run on MxFp4_2x_B, like matmul.
-    const bool src_2x = pool_type != PoolType::MAX && reduce_dim == ReduceDim::REDUCE_COL &&
+    // The 4-row variant has no MxFp4_2x formats: its source registers do not pack FP4.
+    const bool src_2x = ckernel::trisc::HAS_MXFP4_2X_SRC_FORMAT && pool_type != PoolType::MAX &&
+                        reduce_dim == ReduceDim::REDUCE_COL &&
                         get_operand_src_format(operandA_id) == static_cast<std::uint32_t>(DataFormat::MxFp4) &&
                         get_operand_src_format(operandB_id) == static_cast<std::uint32_t>(DataFormat::MxFp4);
 
@@ -69,12 +71,14 @@ inline void llk_unpack_AB_reduce_init(const std::uint32_t operandA, const std::u
  * Both reduce operands of an MxFp4 reduce use operandA's table format, so both unpackers are restored from it.
  */
 inline void llk_unpack_AB_reduce_uninit(const std::uint32_t operandA) {
-    const std::uint32_t operandA_id = get_operand_id(operandA);
-    if (static_cast<DataFormat>(get_operand_src_format(operandA_id)) == DataFormat::MxFp4) {
-        _llk_unpack_reconfig_data_format_src_<p_unpacr::UNP_A, false /*EN_32BIT_DEST*/>(
-            get_operand_src_format(operandA_id), unpack_dst_format[operandA_id]);
-        _llk_unpack_reconfig_data_format_src_<p_unpacr::UNP_B, false /*EN_32BIT_DEST*/>(
-            get_operand_src_format(operandA_id), unpack_dst_format[operandA_id]);
+    if constexpr (ckernel::trisc::HAS_MXFP4_2X_SRC_FORMAT) {
+        const std::uint32_t operandA_id = get_operand_id(operandA);
+        if (static_cast<DataFormat>(get_operand_src_format(operandA_id)) == DataFormat::MxFp4) {
+            _llk_unpack_reconfig_data_format_src_<p_unpacr::UNP_A, false /*EN_32BIT_DEST*/>(
+                get_operand_src_format(operandA_id), unpack_dst_format[operandA_id]);
+            _llk_unpack_reconfig_data_format_src_<p_unpacr::UNP_B, false /*EN_32BIT_DEST*/>(
+                get_operand_src_format(operandA_id), unpack_dst_format[operandA_id]);
+        }
     }
 }
 
