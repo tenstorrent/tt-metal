@@ -48,6 +48,23 @@ Under tt-run the same options are `tt-run --on-peer-exit notify` and `TT_RUN_STO
 
 ## Behaviour
 
+Once its program runs, the wrapper prints two lines, which tt-run reads:
+
+```
+[rank 1] up (on host1, pid 41212)
+[rank 1] mpi: Open MPI v5.0.7rc2, PMIx OpenPMIx 5.0.5 (on host1)
+```
+
+tt-run relays program startup and MPI initialization checkpoints to the guard. One `--launch-timeout` budget
+(120 seconds by default, `0` disables it) begins at launch and covers both starting every rank program and
+finishing any pending TT-Metal `MPI_Init_thread` call. If startup exceeds that budget, the guard reports the
+affected ranks and tt-run stops the job with exit code 242. The job can keep running after startup completes.
+
+The second line names the host's own libmpi and PMIx. When `TT_RUN_LAUNCH_MPI` (the launch host's Open
+MPI version, set by tt-run) differs from the wrapper's version, a third line warns that the mixed install is
+unsupported. The job goes on. A failed exec produces a rank failure with exit code 127, such as
+`cannot run PROGRAM: No such file or directory`.
+
 When a rank fails, its wrapper prints one line, which tt-run reads:
 
 ```
@@ -55,7 +72,10 @@ When a rank fails, its wrapper prints one line, which tt-run reads:
 ```
 
 Then every other rank gets SIGTERM, closes and exits (with whatever code it exits on SIGTERM, 143 by default); the job
-returns 137.
+returns 137. The host in every line is the kernel's hostname, or `RUNNER_NAME` when that is a generic container name
+(`localhost`, `mpirun-host`), so a CI annotation names the runner. Under GitHub Actions tt-run also prints its verdict
+as a workflow annotation (`::error title=tt-run: job failed (rank failure, rank 1 on host1)::...`, a `::warning` for
+a stop or a mixed MPI install), so the failing rank, its host and the cause show on the run's summary page.
 
 - **A failure** is a rank that dies (a signal: 128 + the signal), exits non-zero without a stop having reached it, or
   writes `failed <code> <reason>` to `TT_RUN_RANK_FD` (reported at once, before the rank has closed).
@@ -78,9 +98,9 @@ returns 137.
   and the job exits 1. The failed rank prints `[rank R] E101 ROCE_NO_RDMA_PORT: <message> [<detail>] (on HOST, pid P);
   stopping the job (exit 1)`, and the lowest healthy rank one line naming every failed rank. A rank never heard is
   reported as E601. Without a PMIx connection a rank checks only its own host.
-- **Report codes**: `tt_metal/api/tt-metalium/mesh/multihost/rank_report.hpp` lists every code a rank reports; the hundreds digit is the category (1
-  RoCE, 2 TCP, 3 system, 4 dependency, 5 program, 6 launch). Each report also goes, as a JSON object, to the guard,
-  which writes it on its stdout for tt-run (`ttrun.py RankReport`); tt-run acts on the code, never on the text.
+- **Report codes**: [`rank_report.hpp`](../../tt_metal/api/tt-metalium/mesh/multihost/rank_report.hpp) defines the
+  shared C++ report structure and codes. The hundreds digit identifies the category (1 RoCE, 2 TCP, 3 system,
+  4 dependency, 5 program, 6 launch, 7 checkpoint). The guard writes reports as JSON lines for tt-run.
 - **A UCX rank gets its locked-memory limit**: with `UCX_TLS` set (tt-run `--transport roce`), the rank's soft
   `RLIMIT_MEMLOCK` is raised to the hard one, since RDMA buffers are registered in locked memory and Slurm hands ranks
   the submitting shell's soft limit (often 8 MB).
@@ -92,6 +112,7 @@ returns 137.
 ```
 tt-run-rank [--stop-grace <s>] [--on-peer-exit stop|notify] -- <program> [args...]
 tt-run-rank --guard <launcher pid> [<signal tool>] [--stop-grace <s>]
+              [--launch-timeout <s> --expected-ranks <count>]
 tt-run-rank --uri <prterun PMIx server URI> --signal <N>
 ```
 
@@ -105,7 +126,7 @@ tt-run-rank --uri <prterun PMIx server URI> --signal <N>
 
 | Variable | Set by | Meaning |
 |---|---|---|
-| `TT_RUN_RANK_FD` | the wrapper, for the rank | Write `failed <code> <reason>` here to report a failure before the rank closes. |
+| `TT_RUN_RANK_FD` | the wrapper, for the rank | One versioned JSON report per line. Checkpoints carry a code, a state and optional detail. The wrapper supplies rank and host. The original `failed <code> <reason>` form is also supported. |
 | `TT_RUN_RANK_EVENTS_FD` | the wrapper, for the rank | Read `exit <rank> <code> <signal> <reason>` lines here when another rank failed. |
 
 The wrapper talks to its PMIx server as a tool (one connection per rank). Without PMIx in the build, or when it cannot

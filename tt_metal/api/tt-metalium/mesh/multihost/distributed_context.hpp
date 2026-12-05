@@ -4,10 +4,12 @@
 
 #pragma once
 
+#include <chrono>
 #include <exception>
 #include <memory>
 #include <optional>
 #include <string>
+#include <vector>
 #include <tt_stl/strong_type.hpp>
 #include <tt_stl/span.hpp>
 #include <cstddef>
@@ -123,18 +125,39 @@ public:
     ~DistributedException() override = default;
 };
 
+/// Thrown by a context wait when another rank exited and the job goes on (tt-run-rank --on-peer-exit notify).
+class PeerExitError : public DistributedException {
+public:
+    PeerExitError(Rank rank, int peer_rank, int peer_code, std::string msg) :
+        rank_(rank), peer_rank_(peer_rank), peer_code_(peer_code), message_(std::move(msg)) {}
+    Rank rank() const noexcept override { return rank_; }
+    int error_code() const noexcept override { return peer_code_; }
+    const std::string& message() const noexcept override { return message_; }
+    const std::string& error_string() const noexcept override { return message_; }
+    int peer_rank() const noexcept { return peer_rank_; }
+
+private:
+    Rank rank_;
+    int peer_rank_;
+    int peer_code_;
+    std::string message_;
+};
+
 struct Status {
     Rank source = Rank(0);
     Tag tag = Tag(0);
     int count = 0;
 };
 
+/// Per-call limit for a blocking context operation. std::nullopt waits indefinitely, with signal and peer-exit checks.
+using OperationTimeout = std::optional<std::chrono::duration<double>>;
+
 class Request {
 public:
     virtual ~Request() = default;
 
-    /// Block until the operation completes, then return its Status.
-    [[nodiscard]] virtual Status wait() = 0;
+    /// Wait for completion, a peer exit, SIGTERM, or the supplied timeout, then return the Status on success.
+    [[nodiscard]] virtual Status wait(OperationTimeout timeout = std::nullopt) = 0;
 
     /// Poll for completion. If done, return Status; otherwise return std::nullopt.
     [[nodiscard]] virtual std::optional<Status> test() = 0;
@@ -157,6 +180,37 @@ public:
     static void create(int argc, char** argv);
     /// Returns the sub-context communicator (after an optional MPI_Comm_split via TT_RUN_SUBCONTEXT_ID).
     static const ContextPtr& get_current_world();
+
+    /// A rank that is ending on a signal (the launcher's SIGTERM, a Ctrl-C at tt-run) is marked terminating: every
+    /// context wait polls the flag and throws. Sticky for the life of the process.
+    static void mark_terminating();
+    static bool is_terminating();
+    /// Installs the SIGTERM handler of a launched rank: it marks the process terminating and chains to the handler
+    /// that was there (Python's). The default disposition is not re-raised: the context's waits watch the flag and
+    /// throw. Re-installs over a handler set after it; a no-op under a simulator.
+    static void install_termination_handler();
+    /// This rank failed: marks it terminating, so every later wait throws, and tells its tt-run-rank wrapper why
+    /// ("failed <code> <reason>" on TT_RUN_RANK_FD). The wrapper reports the failure, stops the job and holds the
+    /// exits; the rank itself never signals its peers. Only the first call acts; returns false after that.
+    static bool fail_rank(int exit_code, const std::string& reason);
+    /// The one place a rank goes to leave a job that is stopping (a SIGTERM reached it). For now it only says so on
+    /// stderr and exits through leave_job; closing the devices and the grace come later.
+    [[noreturn]] static void teardown(const std::string& reason);
+    /// The exit of a launched rank that is not clean: ends the process with the rank's code (its failure's, else
+    /// 128 + SIGTERM). MPI_Finalize is skipped: it is collective and the peers are not all in it.
+    [[noreturn]] static void leave_job();
+    /// Another rank of the job exited and the job goes on (tt-run-rank --on-peer-exit notify): the wrapper wrote an
+    /// "exit <rank> <code> <signal> <reason>" line on TT_RUN_RANK_EVENTS_FD and sent SIGUSR1. The handler only sets
+    /// a flag; every context wait then throws PeerExitError, and peer_exits() lists every exit seen so far.
+    struct PeerExit {
+        int rank = -1;
+        int exit_code = 0;
+        int signal = 0;
+        std::string reason;
+        std::string describe() const;
+    };
+    static bool peer_exited();
+    static std::vector<PeerExit> peer_exits();
     /// Returns the unsplit world communicator (MPI_COMM_WORLD). rank() and size() on this handle
     /// are global launcher ranks. Identical to get_current_world() when MPI is disabled or no split occurred.
     static ContextPtr get_world_context();
@@ -185,14 +239,17 @@ public:
     [[nodiscard]] virtual Rank local_to_world_rank(SubcontextId subcontext_id, Rank local_rank) const;
 
     //--- Synchronization ----------------------------------------------------
-    virtual void barrier() const = 0;
+    virtual void barrier(OperationTimeout timeout = std::nullopt) const = 0;
 
     //--- Point-to-point (blocking) -----------------------------------------
-    virtual void send(ttsl::Span<std::byte> buffer, Rank dest, Tag tag) const = 0;
+    virtual void send(
+        ttsl::Span<std::byte> buffer, Rank dest, Tag tag, OperationTimeout timeout = std::nullopt) const = 0;
 
-    virtual void ssend(ttsl::Span<std::byte> buffer, Rank dest, Tag tag) const = 0;
+    virtual void ssend(
+        ttsl::Span<std::byte> buffer, Rank dest, Tag tag, OperationTimeout timeout = std::nullopt) const = 0;
 
-    virtual void recv(ttsl::Span<std::byte> buffer, Rank source, Tag tag) const = 0;
+    virtual void recv(
+        ttsl::Span<std::byte> buffer, Rank source, Tag tag, OperationTimeout timeout = std::nullopt) const = 0;
 
     //--- Point-to-point (non-blocking) -------------------------------------
     [[nodiscard]] virtual RequestPtr isend(ttsl::Span<std::byte> buffer, Rank dest, Tag tag) const = 0;
@@ -200,59 +257,92 @@ public:
     [[nodiscard]] virtual RequestPtr irecv(ttsl::Span<std::byte> buffer, Rank source, Tag tag) const = 0;
 
     //--- Collective operations ---------------------------------------------
-    virtual void broadcast(ttsl::Span<std::byte> buffer, Rank root) const = 0;
+    virtual void broadcast(ttsl::Span<std::byte> buffer, Rank root, OperationTimeout timeout = std::nullopt) const = 0;
 
-    virtual void gather(ttsl::Span<std::byte> send_buf, ttsl::Span<std::byte> recv_buf, Rank root) const = 0;
+    virtual void gather(
+        ttsl::Span<std::byte> send_buf,
+        ttsl::Span<std::byte> recv_buf,
+        Rank root,
+        OperationTimeout timeout = std::nullopt) const = 0;
 
-    virtual void scatter(ttsl::Span<std::byte> send_buf, ttsl::Span<std::byte> recv_buf, Rank root) const = 0;
+    virtual void scatter(
+        ttsl::Span<std::byte> send_buf,
+        ttsl::Span<std::byte> recv_buf,
+        Rank root,
+        OperationTimeout timeout = std::nullopt) const = 0;
 
-    virtual void all_gather(ttsl::Span<std::byte> send_buf, ttsl::Span<std::byte> recv_buf) const = 0;
+    virtual void all_gather(
+        ttsl::Span<std::byte> send_buf,
+        ttsl::Span<std::byte> recv_buf,
+        OperationTimeout timeout = std::nullopt) const = 0;
 
-    virtual void all_to_all(ttsl::Span<std::byte> send_buf, ttsl::Span<std::byte> recv_buf) const = 0;
+    virtual void all_to_all(
+        ttsl::Span<std::byte> send_buf,
+        ttsl::Span<std::byte> recv_buf,
+        OperationTimeout timeout = std::nullopt) const = 0;
 
     /// --- Reduce functions ------------------------------------------------
     virtual void all_reduce(
-        ttsl::Span<std::byte> send_buf, ttsl::Span<std::byte> recv_buf, ReduceOp op, DType dtype) const = 0;
+        ttsl::Span<std::byte> send_buf,
+        ttsl::Span<std::byte> recv_buf,
+        ReduceOp op,
+        DType dtype,
+        OperationTimeout timeout = std::nullopt) const = 0;
 
     virtual void reduce(
         ttsl::Span<std::byte> send_buf,
         ttsl::Span<std::byte> recv_buf,
         ReduceOp op,
         DType dtype,
-        Rank root) const = 0;
+        Rank root,
+        OperationTimeout timeout = std::nullopt) const = 0;
 
     virtual void reduce_scatter(
-        ttsl::Span<std::byte> send_buf, ttsl::Span<std::byte> recv_buf, ReduceOp op, DType dtype) const = 0;
+        ttsl::Span<std::byte> send_buf,
+        ttsl::Span<std::byte> recv_buf,
+        ReduceOp op,
+        DType dtype,
+        OperationTimeout timeout = std::nullopt) const = 0;
 
     virtual void scan(
-        ttsl::Span<std::byte> send_buf, ttsl::Span<std::byte> recv_buf, ReduceOp op, DType dtype) const = 0;
+        ttsl::Span<std::byte> send_buf,
+        ttsl::Span<std::byte> recv_buf,
+        ReduceOp op,
+        DType dtype,
+        OperationTimeout timeout = std::nullopt) const = 0;
 
     // --- Reduce functions with type deduction -------------------------------
     template <class T>
         requires is_supported_dtype_v<T>
-    void all_reduce(ttsl::Span<T> send_buf, ttsl::Span<T> recv_buf, ReduceOp op) const {
-        all_reduce(as_writable_bytes(send_buf), as_writable_bytes(recv_buf), op, dtype_of_v<T>);
+    void all_reduce(
+        ttsl::Span<T> send_buf, ttsl::Span<T> recv_buf, ReduceOp op, OperationTimeout timeout = std::nullopt) const {
+        all_reduce(as_writable_bytes(send_buf), as_writable_bytes(recv_buf), op, dtype_of_v<T>, timeout);
     }
     template <class T>
         requires is_supported_dtype_v<T>
-    void reduce(ttsl::Span<T> send_buf, ttsl::Span<T> recv_buf, ReduceOp op, Rank root) const {
-        reduce(as_writable_bytes(send_buf), as_writable_bytes(recv_buf), op, dtype_of_v<T>, root);
+    void reduce(
+        ttsl::Span<T> send_buf, ttsl::Span<T> recv_buf, ReduceOp op, Rank root, OperationTimeout timeout = std::nullopt)
+        const {
+        reduce(as_writable_bytes(send_buf), as_writable_bytes(recv_buf), op, dtype_of_v<T>, root, timeout);
     }
     template <class T>
         requires is_supported_dtype_v<T>
-    void scan(ttsl::Span<T> send_buf, ttsl::Span<T> recv_buf, ReduceOp op) const {
-        scan(as_writable_bytes(send_buf), as_writable_bytes(recv_buf), op, dtype_of_v<T>);
+    void scan(
+        ttsl::Span<T> send_buf, ttsl::Span<T> recv_buf, ReduceOp op, OperationTimeout timeout = std::nullopt) const {
+        scan(as_writable_bytes(send_buf), as_writable_bytes(recv_buf), op, dtype_of_v<T>, timeout);
     }
     template <class T>
         requires is_supported_dtype_v<T>
-    void reduce_scatter(ttsl::Span<T> send_buf, ttsl::Span<T> recv_buf, ReduceOp op) const {
-        reduce_scatter(as_writable_bytes(send_buf), as_writable_bytes(recv_buf), op, dtype_of_v<T>);
+    void reduce_scatter(
+        ttsl::Span<T> send_buf, ttsl::Span<T> recv_buf, ReduceOp op, OperationTimeout timeout = std::nullopt) const {
+        reduce_scatter(as_writable_bytes(send_buf), as_writable_bytes(recv_buf), op, dtype_of_v<T>, timeout);
     }
 
     //--- Communicator management -------------------------------------------
-    [[nodiscard]] virtual ContextPtr duplicate() const = 0;
-    [[nodiscard]] virtual ContextPtr split(Color color, Key key) const = 0;
-    [[nodiscard]] virtual ContextPtr create_sub_context(ttsl::Span<int> ranks) const = 0;
+    [[nodiscard]] virtual ContextPtr duplicate(OperationTimeout timeout = std::nullopt) const = 0;
+    [[nodiscard]] virtual ContextPtr split(Color color, Key key, OperationTimeout timeout = std::nullopt) const = 0;
+    [[nodiscard]] virtual ContextPtr create_sub_context(
+        ttsl::Span<int> ranks, OperationTimeout timeout = std::nullopt) const = 0;
     virtual void translate_ranks_to_other_ctx(
         ttsl::Span<int> ranks, const ContextPtr& other_ctx, ttsl::Span<int> translated_ranks) const = 0;
     //--- Error handling -----------------------------------------------------
@@ -263,7 +353,8 @@ public:
 
     //--- Message snooping -----------------------------------------------
     // Probe for an incoming message from 'source' with 'tag'. Return the size of the message in bytes
-    virtual std::size_t snoop_incoming_msg_size(Rank source, Tag tag) const = 0;
+    virtual std::size_t snoop_incoming_msg_size(
+        Rank source, Tag tag, OperationTimeout timeout = std::nullopt) const = 0;
 
     virtual ~DistributedContext() = default;
 

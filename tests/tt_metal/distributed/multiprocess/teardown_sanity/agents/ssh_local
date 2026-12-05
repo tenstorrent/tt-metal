@@ -1,0 +1,5 @@
+#!/bin/bash
+# A launch agent standing in for ssh that runs the remote command here (the control: the "remote" host is fine).
+# ssh gets the remote command as one string for the remote shell.
+host="$1"; shift
+exec bash -c "$*"

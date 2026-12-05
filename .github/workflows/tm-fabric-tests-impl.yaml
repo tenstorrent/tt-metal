@@ -58,6 +58,42 @@ jobs:
       build-artifact-name: ${{ inputs.build-artifact-name }}
       wheel-artifact-name: ${{ inputs.wheel-artifact-name }}
 
+  mpi-roce-interface:
+    name: MPI data transfer over a RoCE interface (one host)
+    if: ${{ inputs.run-fabric-cpu-only-unit-tests && vars.TM_FABRIC_ROCE_RUNNER != '' }}
+    runs-on: ${{ vars.TM_FABRIC_ROCE_RUNNER }}
+    timeout-minutes: 15
+    container:
+      image: ${{ inputs.docker-image }}
+      options: --device /dev/infiniband --ulimit memlock=-1:-1
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: ${{ inputs.build-artifact-name }}
+          digest-mismatch: error
+      - name: Run the MPI transport tests through Ethernet verbs
+        shell: bash
+        run: |
+          ports=()
+          for port in /sys/class/infiniband/*/ports/*; do
+            [[ -r "$port/link_layer" && $(<"$port/link_layer") == Ethernet ]] || continue
+            grep -qw ACTIVE "$port/state" || continue
+            nic=${port%/ports/*}
+            ports+=("${nic##*/}:${port##*/}")
+          done
+          if (( ${#ports[@]} == 0 )); then
+            echo '::error::No active Ethernet RDMA port is visible inside the job container.'
+            exit 1
+          fi
+          UCX_NET_DEVICES=$(IFS=,; echo "${ports[*]}")
+          export UCX_NET_DEVICES
+          echo "Exercising RoCE on $UCX_NET_DEVICES using $OMPI_PREFIX/bin/mpirun"
+          test_bin=build/test/tt_metal/multihost/mpi_transport_raw_tests
+          tar --zstd -xf ttm_any.tar.zst "$test_bin"
+          "$OMPI_PREFIX/bin/mpirun" --allow-run-as-root --oversubscribe -np 2 \
+            --mca pml ucx --mca pml_ucx_tls any --mca pml_ucx_devices any \
+            -x UCX_NET_DEVICES -x UCX_TLS=rc,self "./$test_bin"
+
   load-test-matrix:
     if: ${{ inputs.run-fabric-hw-tests }}
     runs-on: ubuntu-slim

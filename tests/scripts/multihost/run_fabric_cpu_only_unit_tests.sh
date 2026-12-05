@@ -1251,11 +1251,17 @@ TT_FABRIC_TEST_TIMEOUT=300s run_test python3 -m pytest tests/ttnn/distributed/te
 fi # teardown-sanity-mpi
 
 ######################################
-# Teardown sanity, tt-metal (#56902): how a job of tt-metal ranks stops when one rank raises
+# Teardown sanity, tt-metal (#56902): how a tt-metal rank leaves a job that stops, in two levels (the context alone,
+# a mock mesh), each from C++ and from Python. tests/tt_metal/distributed/multiprocess/teardown_sanity/README.md.
 ######################################
 if run_group "teardown-sanity-ttmetal"; then
 
-TT_FABRIC_TEST_TIMEOUT=540s run_test python3 -m pytest tests/ttnn/distributed/teardown_sanity/test_teardown_sanity.py -v -p no:cacheprovider -p no:benchmark
+# Native context and mock mesh teardown.
+TT_FABRIC_TEST_TIMEOUT=900s run_test python3 -m pytest tests/tt_metal/distributed/multiprocess/teardown_sanity/test_context_cpp.py -v -p no:cacheprovider -p no:benchmark
+TT_FABRIC_TEST_TIMEOUT=900s run_test python3 -m pytest tests/tt_metal/distributed/multiprocess/teardown_sanity/test_mesh_cpp.py -v -p no:cacheprovider -p no:benchmark
+
+# ttnn Python API, recovery and interpreter shutdown.
+TT_FABRIC_TEST_TIMEOUT=1500s run_test python3 -m pytest tests/ttnn/distributed/teardown_sanity/test_teardown_sanity.py -v -p no:cacheprovider -p no:benchmark
 
 fi # teardown-sanity-ttmetal
 

@@ -10,6 +10,7 @@ import contextlib
 import hashlib
 import importlib.util
 import json
+import functools
 import math
 import os
 import re
@@ -56,6 +57,8 @@ MPI_VERSION_PROBE_TIMEOUT_S = 10.0
 
 # --- exit codes ------------------------------------------------------------------------------------------------------
 PRTE_TIMEOUT_EXIT_CODE = 241  # a job stopped at tt-run's --job-timeout, or by PRRTE's own --timeout (its code)
+LAUNCH_TIMEOUT_EXIT_CODE = 242  # a rank did not start its program or finish its reported MPI initialization
+LAUNCH_TIMEOUT_S = 120.0
 
 # --- signals ---------------------------------------------------------------------------------------------------------
 # Signals at tt-run passed on to every rank unchanged (the job goes on); SIGTSTP also pauses tt-run. A stop (SIGINT,
@@ -82,6 +85,9 @@ DEFAULT_TRACY_BASE_PORT = 8087
 
 # Set before MPI_Init so it adds nothing to the environment: adding races Tracy's getenv threads (tt-metal #64717).
 MPI_INIT_PRESET_ENV = {"PMIX_MCA_psec": "native", "IPATH_NO_BACKTRACE": "1", "HFI_NO_BACKTRACE": "1"}
+# The launch host's Open MPI version (its token, e.g. 5.0.7rc2), forwarded to every rank as TT_RUN_LAUNCH_MPI:
+# tt-run-rank compares it with its own host's libmpi and warns on a mismatch (a mixed install is unsupported).
+LAUNCH_MPI_VERSION_ENV = "TT_RUN_LAUNCH_MPI"
 
 # Open MPI aborts a job that sees both a TCP include and exclude list (exit 14); the launch line's wins over the env's.
 _TCP_IF_PAIR = (("btl_tcp_if_include", "btl_tcp_if_exclude"), ("btl_tcp_if_exclude", "btl_tcp_if_include"))
@@ -164,7 +170,7 @@ _STOP_LINE = re.compile(
 
 
 class Category(IntEnum):
-    """A report code's hundreds digit (tt-metalium/mesh/multihost/rank_report.hpp)."""
+    """A rank report code's hundreds digit."""
 
     ROCE = 1
     TCP = 2
@@ -172,16 +178,28 @@ class Category(IntEnum):
     DEPENDENCY = 4
     PROGRAM = 5
     LAUNCH = 6
+    CHECKPOINT = 7
 
 
 class ReportCode(IntEnum):
-    """What a rank's tt-run-rank reports; mirrors rank_report.hpp (test_ttrun.py checks)."""
+    """What tt-run-rank reports. Mirrors rank_report.hpp."""
 
     ROCE_NO_RDMA_PORT = 101
     ROCE_NO_UCX = 102
     PROGRAM_FAILED = 501
     PROGRAM_SIGNALED = 502
     RANK_NEVER_CHECKED = 601
+    LAUNCH_TIMEOUT = 602
+    MPI_INIT_TIMEOUT = 603
+    PROGRAM_STARTED = 701
+    MPI_INITIALIZATION = 702
+    APPLICATION_CHECKPOINT = 703
+
+
+class CheckpointState(IntEnum):
+    REACHED = 0
+    ENTERED = 1
+    COMPLETED = 2
 
 
 @dataclass(frozen=True)
@@ -195,6 +213,7 @@ class RankReport:
     signal: int = 0
     detail: str = ""
     message: str = ""
+    checkpoint_state: Optional[CheckpointState] = None
 
     @property
     def category(self) -> Optional[Category]:
@@ -204,14 +223,18 @@ class RankReport:
     def from_json(cls, line: str) -> Optional["RankReport"]:
         try:
             d = json.loads(line)
+            if not isinstance(d, dict) or d.get("version", 1) != 1:
+                return None
+            code = int(d["code"])
             return cls(
-                int(d["code"]),
+                code,
                 int(d["rank"]),
                 str(d["host"]),
                 int(d.get("exit_code", 1)),
                 int(d.get("signal", 0)),
                 str(d.get("detail", "")),
                 str(d.get("message", "")),
+                CheckpointState(d["checkpoint_state"]) if code // 100 == Category.CHECKPOINT else None,
             )
         except (ValueError, KeyError, TypeError):
             return None
@@ -229,6 +252,56 @@ _MPI_ABORT_BANNER = "MPI_ABORT was invoked"
 
 # prterun's banner when a host's daemon died: prterun still exits 0, so tt-run fails the job itself.
 _DAEMON_LOST_BANNER = "PRTE has lost communication with a remote daemon"
+
+# prted's own line when it cannot start on a host (a library or the binary missing there): shown instead of the
+# generic daemon-lost text, since no rank ever ran.
+# Startup progress from the wrapper, relayed to the guard.
+_UP_LINE = re.compile(r"\[rank (\d+)\] up \(on (\S+), pid \d+\)")
+_RANK_REPORT_PREFIX = "[tt-run-rank] report "
+# tt-run-rank's hard warning when its host's Open MPI differs from the launch host's (TT_RUN_LAUNCH_MPI).
+_MPI_MISMATCH = "WARNING: this host runs Open MPI v"
+# prterun's banner when a daemon came up but could not run the program there (the checkout, the environment or the
+# build is missing on that host).
+_EXEC_FAILED = re.compile(
+    r"unable to launch the specified application as it (lacked permissions to execute|could not access or execute)"
+    r" an executable: Executable: (\S+) Node: (\S+) while attempting to start process rank (\d+)"
+)
+_DAEMON_START_ERRORS = (
+    "error while loading shared libraries",
+    "command not found",
+    "No such file or directory",
+    "Permission denied",
+)
+
+
+def _pidfd_open(pid: int) -> int:
+    """os.pidfd_open, or the raw syscall when this Python was built without the wrapper (the kernel has it)."""
+    if hasattr(os, "pidfd_open"):
+        return os.pidfd_open(pid)
+    import ctypes
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    fd = libc.syscall(434, ctypes.c_int(pid), ctypes.c_uint(0))  # SYS_pidfd_open, x86-64 and aarch64
+    if fd < 0:
+        errno = ctypes.get_errno()
+        raise (ProcessLookupError if errno == 3 else OSError)(errno, os.strerror(errno))
+    return fd
+
+
+def _pidfd_send_signal(pidfd: int, sig: int) -> None:
+    """signal.pidfd_send_signal, or the raw syscall when this Python has no wrapper for it."""
+    if hasattr(signal, "pidfd_send_signal"):
+        signal.pidfd_send_signal(pidfd, sig)
+        return
+    import ctypes
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    if (
+        libc.syscall(424, ctypes.c_int(pidfd), ctypes.c_int(int(sig)), None, ctypes.c_uint(0)) < 0
+    ):  # SYS_pidfd_send_signal
+        errno = ctypes.get_errno()
+        raise (ProcessLookupError if errno == 3 else OSError)(errno, os.strerror(errno))
+
 
 _KILLED_OTHERS = (
     "the launcher then killed the other ranks (SIGTERM, then SIGKILL 250 ms later), so devices may be left unhealthy"
@@ -389,11 +462,20 @@ class LaunchedJob:
         return None
 
     @staticmethod
+    def preset_env(cmd: List[str]) -> Dict[str, str]:
+        """MPI_INIT_PRESET_ENV plus the launch host's MPI version (LAUNCH_MPI_VERSION_ENV) when the launcher says it."""
+        env = dict(MPI_INIT_PRESET_ENV)
+        version = _get_openmpi_version_token(cmd[0])
+        if version:
+            env[LAUNCH_MPI_VERSION_ENV] = version
+        return env
+
+    @staticmethod
     def with_mpi_init_preset_env(cmd: List[str]) -> List[str]:
-        """The launch line with MPI_INIT_PRESET_ENV forwarded to every rank (-x, before the first app context, so every
+        """The launch line with preset_env forwarded to every rank (-x, before the first app context, so every
         context and every host gets it), unless the line already sets it."""
         extra = []
-        for key, value in MPI_INIT_PRESET_ENV.items():
+        for key, value in LaunchedJob.preset_env(cmd).items():
             if not any(a == key or a.startswith(f"{key}=") for a in cmd):
                 extra += ["-x", f"{key}={value}"]
         return cmd[:1] + extra + cmd[1:] if extra else cmd
@@ -403,7 +485,7 @@ class LaunchedJob:
         """The environment for the launcher: os.environ with MPI_INIT_PRESET_ENV preset, minus an OMPI_MCA_ TCP-interface
         variable that contradicts the one the launch line sets (the command line wins). Says so when it drops one."""
         env = dict(os.environ if base is None else base)
-        for key, value in MPI_INIT_PRESET_ENV.items():  # with -x on the line: both are needed (tt-metal #64717)
+        for key, value in LaunchedJob.preset_env(cmd).items():  # with -x on the line: both are needed (tt-metal #64717)
             env.setdefault(key, value)
         env["LD_LIBRARY_PATH"] = TRANSPORT.library_path(env.get("LD_LIBRARY_PATH", ""))  # --roce-home's, for mpirun
         for key in ("pml", "btl"):  # tt-run's --transport puts them on the line; the environment does not override it
@@ -438,10 +520,34 @@ class LaunchedJob:
         if _DAEMON_LOST_BANNER in t:
             h = re.search(r"Remote daemon: \S+ on node (\S+)", t)
             where = h.group(1) if h else "a remote host"
+            start_error = next(
+                (
+                    line.strip()
+                    for line in launcher_stderr.splitlines()
+                    if any(e in line for e in _DAEMON_START_ERRORS) and "[tt-run]" not in line
+                ),
+                None,
+            )
+            if start_error:
+                return (
+                    f"host {where} cannot take part: its MPI daemon could not start ({start_error!r}). No rank ran. "
+                    f"Install Open MPI and PMIx on {where} at the same version as the launch host, or fix PATH and "
+                    f"LD_LIBRARY_PATH for ssh logins there. tt-run returns {rc}.",
+                    f"daemon on {where}",
+                )
             return (
                 f"the launcher lost its daemon on {where} and ended the job (the ranks there were stopped by their "
                 f"wrappers); {tail}",
                 f"daemon on {where}",
+            )
+        x = _EXEC_FAILED.search(t)
+        if x:
+            why, exe, node, rank = x.groups()
+            return (
+                f"host {node} cannot take part: the program could not be started there ({exe}: {why}) while starting "
+                f"rank {rank}. No rank ran there and the launcher stopped the job. Sync the checkout, the build "
+                f"(tt-run-rank) and the Python environment on {node}. tt-run returns {rc}.",
+                f"rank {rank} on {node}",
             )
         m = re.search(r"MPI_ABORT was invoked on rank (\d+) .*?Errorcode: (-?\d+)", t)
         if m:
@@ -551,7 +657,7 @@ class LaunchedJob:
         for pid in pids:
             if pid not in self._pidfds and pid not in self._unwatchable:
                 try:
-                    self._pidfds[pid] = os.pidfd_open(pid)
+                    self._pidfds[pid] = _pidfd_open(pid)
                 except ProcessLookupError:
                     # Already exited and reaped: the kernel opens no pidfd (ESRCH), so it is skipped quietly. No
                     # liveness check is made first, since the open is that check, atomically; a zombie never gets here
@@ -588,9 +694,16 @@ class LaunchedJob:
         job_timeout: Optional[float] = None,
         env: Optional[Dict[str, str]] = None,
         direct: bool = False,
+        launch_timeout: Optional[float] = None,
+        expected_ranks: Optional[int] = None,
     ):
         self.cmd = cmd
         self.cwd = cwd
+        # The guard uses one deadline for program startup and any pending MPI initialization.
+        self.launch_timeout = launch_timeout
+        self.expected_ranks = expected_ranks
+        self.launch_report: Optional[RankReport] = None
+        self._mismatch_said: set = set()
         self.env = env  # the launcher's environment (default tt-run's own)
         # One process run without MPI (the offline Phase 1): tt-run signals it itself, not through PRRTE job control.
         self.direct = direct
@@ -604,6 +717,7 @@ class LaunchedJob:
         self._hangups_said = 0
         self._guard: Optional[subprocess.Popen] = None  # tt-run-rank --guard: stops the job if tt-run is killed
         self._guard_fd: Optional[int] = None  # the write end of the guard's stdin
+        self._guard_lock = threading.Lock()
         self.ended: List[int] = []  # ranks the teardown had to end itself (the launcher should have)
         self._pidfds: Dict[int, int] = {}  # leftovers' pidfds: every wait and signal goes through them (no pid reuse)
         self._unwatchable: set = set()  # leftovers whose pidfd could not be opened: left alone
@@ -661,8 +775,6 @@ class LaunchedJob:
         finally:
             if previous_mask is not None:
                 signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
-        self._pump = threading.Thread(target=self._pump_stderr, daemon=True)
-        self._pump.start()
         # Register the teardown NOW, right after Popen, so even if the setup below raises (a Ctrl-C before the handlers
         # exist, os.getsid, signal.signal) the job is still ended: on failure the launcher is handed to the guard (or
         # forced) and the stack closed before re-raising; __exit__ does the same on the normal path. ExitStack runs
@@ -672,6 +784,8 @@ class LaunchedJob:
         try:
             self._teardown.callback(self._release_guard)  # last: the job is over, whatever the teardown had to do
             self._start_guard()
+            self._pump = threading.Thread(target=self._pump_stderr, daemon=True)
+            self._pump.start()  # any startup reports must reach the guard
             self._teardown.callback(self.remove_stale_launcher_leftovers)
             self._teardown.callback(self._restore_handlers)  # before the sweep, after the survivors are ended
             self._teardown.callback(self._end_survivors)
@@ -705,8 +819,7 @@ class LaunchedJob:
                 f"{TT_RUN_PREFIX} tt-run failed ({exc_type.__name__}) with the job still running; its guard stops the "
                 f"job: SIGTERM to every rank, then the force after {self.grace:g} s"
             )
-            os.close(self._guard_fd)
-            self._guard_fd = None
+            self._close_guard_input()
             self._handed_over = True
             return
         logger.warning(f"{TT_RUN_PREFIX} the launcher (pid {self.proc.pid}) is still running at teardown; forcing it")
@@ -740,6 +853,11 @@ class LaunchedJob:
                     pass  # tt-run's own stderr is gone (a closed terminal): keep draining the launcher's
                 self._stderr_tail.append(line)
                 del self._stderr_tail[:-400]
+                if _RANK_REPORT_PREFIX in line:
+                    frame = line.partition(_RANK_REPORT_PREFIX)[2]
+                    if (report := RankReport.from_json(frame)) is not None and report.category == Category.CHECKPOINT:
+                        self._write_guard_report(frame)
+                        continue
                 if _MPI_ABORT_BANNER in line:
                     self._abort_seen = True
                     self._wake()
@@ -748,6 +866,29 @@ class LaunchedJob:
                     if m:
                         self._rank_stopped(m)
                         self._wake()
+                    if self.launch_timeout and self.expected_ranks and (up := _UP_LINE.search(line)):
+                        self._write_guard_report(
+                            json.dumps(
+                                {
+                                    "version": 1,
+                                    "code": ReportCode.PROGRAM_STARTED,
+                                    "rank": int(up[1]),
+                                    "host": up[2],
+                                    "exit_code": 0,
+                                    "checkpoint_state": CheckpointState.REACHED,
+                                }
+                            )
+                        )
+                    if _MPI_MISMATCH in line:
+                        h = re.search(r"\(on (\S+)\)", line)
+                        host = h.group(1) if h else "a host"
+                        if host not in self._mismatch_said:
+                            self._mismatch_said.add(host)
+                            logger.warning(
+                                f"{TT_RUN_PREFIX} MPI versions differ across the job's hosts ({host}: see the line above): "
+                                "a mixed Open MPI install is unsupported; the job goes on"
+                            )
+                            github_annotation("warning", f"tt-run: mixed Open MPI install on {host}", line.strip())
         except OSError:
             pass
 
@@ -787,19 +928,27 @@ class LaunchedJob:
         """Start tt-run-rank --guard next to a prterun launcher, in its own session: it stops the job if tt-run dies."""
         if not (self.direct or os.path.basename(self.cmd[0]).startswith(("mpirun", "prterun", "mpiexec"))):
             return
+        check_startup = bool(self.launch_timeout and self.expected_ranks)
         wrapper = find_tt_run_rank_executable()
         if wrapper is None:
-            logger.debug(f"{TT_RUN_PREFIX} no tt-run-rank: the job is not guarded against tt-run being killed")
+            if check_startup:
+                logger.warning(f"{TT_RUN_PREFIX} --launch-timeout requires a built tt-run-rank guard")
+            else:
+                logger.debug(f"{TT_RUN_PREFIX} no tt-run-rank: the job is not guarded against tt-run being killed")
             return
+        args = [wrapper, "--guard", str(self.proc.pid)]
+        if self._helper and not self.direct:
+            args.append(self._helper)
+        args.extend(["--stop-grace", f"{self.grace:g}"])
+        if check_startup:
+            args.extend(["--launch-timeout", str(self.launch_timeout), "--expected-ranks", str(self.expected_ranks)])
         read_fd, write_fd = os.pipe()
         # The guard also holds the launcher's stderr (its read end), and drains it once tt-run is gone: with no reader
         # left prterun aborts the job on SIGPIPE, which would turn the guard's graceful stop into a SIGKILL of every rank.
         drain = self.proc.stderr.fileno()
         try:
             self._guard = subprocess.Popen(
-                [wrapper, "--guard", str(self.proc.pid)]
-                + ([self._helper] if self._helper and not self.direct else [])
-                + ["--stop-grace", f"{self.grace:g}"],
+                args,
                 stdin=read_fd,
                 stdout=subprocess.PIPE,  # the ranks' reports, one JSON line each (RankReport)
                 start_new_session=True,
@@ -819,8 +968,21 @@ class LaunchedJob:
     def _read_reports(self, stream) -> None:
         for line in stream:
             report = RankReport.from_json(line)
-            if report is not None:
+            if report is None:
+                continue
+            if report.code in (ReportCode.LAUNCH_TIMEOUT, ReportCode.MPI_INIT_TIMEOUT):
+                self.launch_report = report
+                self._wake()
+            elif report.category != Category.CHECKPOINT:
                 self._reports.append(report)
+
+    def _write_guard_report(self, line: str) -> None:
+        with self._guard_lock:
+            if self._guard_fd is not None:
+                try:
+                    os.write(self._guard_fd, (line.rstrip("\n") + "\n").encode())
+                except OSError:
+                    pass  # the guard has exited
 
     @property
     def reports(self) -> List[RankReport]:
@@ -829,15 +991,21 @@ class LaunchedJob:
             return list(self._reports)
         return [RankReport.from_stop_line(self.rank_stop)] if self.rank_stop is not None else []
 
+    def _close_guard_input(self, *, done: bool = False) -> None:
+        with self._guard_lock:
+            if self._guard_fd is not None:
+                if done:
+                    try:
+                        os.write(self._guard_fd, b"done\n")
+                    except OSError:
+                        pass
+                os.close(self._guard_fd)
+                self._guard_fd = None
+
     def _release_guard(self) -> None:
         """Teardown step, the last: tell the guard the job is over, so it exits without acting."""
         if self._guard_fd is not None:
-            try:
-                os.write(self._guard_fd, b"done\n")
-            except OSError:
-                pass
-            os.close(self._guard_fd)
-            self._guard_fd = None
+            self._close_guard_input(done=True)
             if self._guard is not None:
                 try:
                     self._guard.wait(timeout=KILL_GRACE_S)  # it exits as soon as it reads "done"
@@ -910,7 +1078,7 @@ class LaunchedJob:
             send = signal.SIGSTOP if signum == signal.SIGTSTP else signum
             for pid in pids:
                 try:
-                    signal.pidfd_send_signal(leftovers[pid], send)
+                    _pidfd_send_signal(leftovers[pid], send)
                 except ProcessLookupError:
                     pass
             if pids:
@@ -1042,6 +1210,8 @@ class LaunchedJob:
                     f"{TT_RUN_PREFIX} SIGHUP received (the terminal closed?): the job keeps running under tt-run "
                     f"(pid {os.getpid()}); stop it with kill -INT {os.getpid()}"
                 )
+            if self.launch_report is not None and self.stop_t0 is None:
+                self._begin_stop("launch", self.launch_report.message, ", then forcing")
             if self.job_timeout is not None and self.stop_t0 is None and now - self.t0 >= self.job_timeout:
                 self._begin_stop(
                     "timeout", f"the job reached its --job-timeout of {self.job_timeout:g} s", ", then forcing"
@@ -1179,7 +1349,7 @@ class LaunchedJob:
         for sig in (signal.SIGTERM, signal.SIGKILL):
             for fd in survivors.values():
                 try:
-                    signal.pidfd_send_signal(fd, sig)  # this process, never another that reuses its pid
+                    _pidfd_send_signal(fd, sig)  # this process, never another that reuses its pid
                 except ProcessLookupError:
                     pass
             self._wait_gone(list(survivors.values()), KILL_GRACE_S)
@@ -1214,23 +1384,44 @@ def run_launcher(
     prrte_timeout: bool = False,
     env: Optional[Dict[str, str]] = None,
     direct: bool = False,
+    launch_timeout: Optional[float] = None,
+    expected_ranks: Optional[int] = None,
 ) -> int:
     """Run the launcher until the job is gone and return its code: the failing rank's, 128 + a signal at tt-run,
     241 at a timeout, never 0 with a rank left alive. Logs one `job end:` line. prrte_timeout: --mpi-args set PRRTE's
     own --timeout (its 241 is then that timeout, not a rank's code). env: the launcher's environment (default tt-run's
     own). direct: cmd is one process, not an MPI launcher (the offline Phase 1); it is stopped and signalled directly.
     """
-    with LaunchedJob(cmd, cwd, job_timeout, env, direct) as job:
+    with LaunchedJob(cmd, cwd, job_timeout, env, direct, launch_timeout, expected_ranks) as job:
         rc = job.wait()
     # __exit__ has torn the job down (handlers restored, leftover ranks ended, shm swept). Classify the result,
     # say it once, and end with one summary line every run has.
-    elapsed, origin = time.monotonic() - job.t0, ""
+    elapsed, origin, message = time.monotonic() - job.t0, "", ""
     launcher_stderr = job.launcher_stderr()  # drained first: a rank's stop line may be the last thing it wrote
     roce = [r for r in job.reports if r.category is Category.ROCE]
-    # run_flow backs out to TCP; never after a stop at tt-run or at its --job-timeout, which keep their code
-    if roce and not job.forwarded and job.stop_reason != "timeout" and isinstance(TRANSPORT, RoceTransport):
+    # A stop at tt-run or a launch/job deadline takes priority over the RoCE fallback.
+    if (
+        roce
+        and not job.forwarded
+        and job.stop_reason not in ("launch", "timeout")
+        and isinstance(TRANSPORT, RoceTransport)
+    ):
         raise RoceTransport.Unusable("; ".join(sorted({f"{r.host}: {r.message}" for r in roce})))
-    if job.stop_reason == "timeout":  # tt-run stopped the job at its --job-timeout
+    if job.stop_reason == "launch":
+        rc, cause = LAUNCH_TIMEOUT_EXIT_CODE, "launch-timeout"
+        outcome = "forced" if job.forced_why else "stopped"
+        if job.launch_report.code == ReportCode.MPI_INIT_TIMEOUT:
+            logger.error(f"{TT_RUN_PREFIX} {job.launch_report.message}. tt-run returns {rc}.")
+        else:
+            hosts = re.search(r"(?:--host|-host|-H)\s+(\S+)", " ".join(cmd))
+            logger.error(
+                f"{TT_RUN_PREFIX} the launch did not complete: ranks {job.launch_report.detail} never started "
+                f"(hosts of the job: {hosts.group(1) if hosts else 'the rankfile'}). A host's MPI daemon came up but "
+                f"never finished launching, or the program could not be started there. Check that host's ssh login, "
+                f"its Open MPI/PMIx install and version, and the checkout and Python environment there. "
+                f"tt-run returns {rc}."
+            )
+    elif job.stop_reason == "timeout":  # tt-run stopped the job at its --job-timeout
         rc, cause = PRTE_TIMEOUT_EXIT_CODE, "--timeout"
         outcome = "forced" if job.forced_why else "stopped"
         if not job.forced_why:
@@ -1248,7 +1439,8 @@ def run_launcher(
             outcome, others = "failed", "the other ranks went on (--on-peer-exit notify)"
         else:
             outcome, others = "failed", "the other ranks were sent SIGTERM and exited"
-        logger.error(f"{TT_RUN_PREFIX} rank {r} on {host} (pid {pid}): {reason}; {others}. tt-run returns {rc}.")
+        message = f"rank {r} on {host} (pid {pid}): {reason}; {others}. tt-run returns {rc}."
+        logger.error(f"{TT_RUN_PREFIX} {message}")
     elif job.forwarded:  # stopped at tt-run: the code is the stop's, whatever the ranks died of
         rc = 128 + job.forwarded[0]
         cause = signal.Signals(job.forwarded[0]).name
@@ -1272,7 +1464,23 @@ def run_launcher(
     line = f"{TT_RUN_PREFIX} job end: outcome={outcome} exit={rc} cause={cause} elapsed={elapsed:.1f}s"
     line += f" origin={origin}" if origin else ""
     {"clean": logger.info, "stopped": logger.warning}.get(outcome, logger.error)(line)
+    if outcome != "clean":
+        github_annotation(
+            "error" if outcome in ("failed", "forced") else "warning",
+            f"tt-run: job {outcome} ({cause}" + (f", {origin}" if origin else "") + ")",
+            line[len(TT_RUN_PREFIX) + 1 :] + (f": {message}" if message else ""),
+        )
     return rc
+
+
+def github_annotation(level: str, title: str, message: str) -> None:
+    """Under GitHub Actions, promote tt-run's verdict to a workflow annotation (`::error` / `::warning`) on stdout, so
+    the failing rank, its host and the cause show on the run's summary page without opening the log."""
+    if not os.environ.get("GITHUB_ACTIONS"):
+        return
+    esc = lambda s: s.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+    title = esc(title).replace(":", "%3A").replace(",", "%2C")
+    print(f"::{level} title={title}::{esc(message)}", flush=True)
 
 
 # How to extend Phase 2 failure messages (see legacy_flow phase2_failure_hint).
@@ -1485,6 +1693,19 @@ def _parse_hosts_option(ctx: click.Context, param: click.Parameter, value: Optio
                 f"Invalid hostname in --hosts (spaces not allowed inside a host; use commas between hosts): {h!r}"
             )
     return hosts
+
+
+@functools.lru_cache(maxsize=None)
+def _get_openmpi_version_token(mpi_launcher: str) -> str:
+    """The launcher's Open MPI version as printed (e.g. ``5.0.7rc2``), "" if unknown; what tt-run-rank compares with."""
+    try:
+        proc = subprocess.run(
+            [mpi_launcher, "--version"], capture_output=True, text=True, timeout=MPI_VERSION_PROBE_TIMEOUT_S
+        )
+    except (FileNotFoundError, OSError, subprocess.TimeoutExpired):
+        return ""
+    m = re.search(r"\(Open MPI\)\s+v?(\S+)", proc.stdout or "")
+    return m.group(1) if m else ""
 
 
 def _get_openmpi_runtime_version(mpi_launcher: str, _subprocess_run=subprocess.run) -> Optional[tuple[int, int]]:
@@ -2330,6 +2551,8 @@ def run_generate_rank_bindings(
     prrte_timeout: bool = False,
     env: Optional[Dict[str, str]] = None,
     direct: bool = False,
+    launch_timeout: Optional[float] = None,
+    expected_ranks: Optional[int] = None,
 ) -> int:
     """Run the Phase 1 generate_rank_bindings command.
 
@@ -2346,7 +2569,16 @@ def run_generate_rank_bindings(
         Exit code from the subprocess
     """
     if subprocess_run is None:
-        return run_launcher(cmd, cwd=cwd, job_timeout=job_timeout, prrte_timeout=prrte_timeout, env=env, direct=direct)
+        return run_launcher(
+            cmd,
+            cwd=cwd,
+            job_timeout=job_timeout,
+            prrte_timeout=prrte_timeout,
+            env=env,
+            direct=direct,
+            launch_timeout=launch_timeout,
+            expected_ranks=expected_ranks,
+        )
     result = subprocess_run(cmd, cwd=cwd, env=env)
     return result.returncode if hasattr(result, "returncode") else result
 
@@ -2398,6 +2630,7 @@ def run_phase1_generate_rank_bindings(
     factory_system_descriptor: Optional[Path] = None,
     offline: bool = False,
     job_timeout: Optional[float] = None,
+    launch_timeout: Optional[float] = None,
 ) -> tuple[Path, Path]:
     """Run Phase 1: generate_rank_bindings for rank_bindings (or overlay mapping), rankfile, and mocks.
 
@@ -2467,6 +2700,8 @@ def run_phase1_generate_rank_bindings(
         prrte_timeout=mpi_args_timeout(mpi_args) is not None,
         env=env,
         direct=offline,
+        launch_timeout=None if offline else launch_timeout,
+        expected_ranks=None if offline else len(mock_rank_to_desc or hosts or []),
     )
 
     if exit_code != 0:
@@ -3814,6 +4049,7 @@ def legacy_flow(
     tracy_args: Optional[str] = None,
     factory_system_descriptor: Optional[Path] = None,
     job_timeout: Optional[float] = None,
+    launch_timeout: Optional[float] = LAUNCH_TIMEOUT_S,
 ) -> None:
     """tt-run - MPI process launcher for TT-Metal and TTNN distributed applications
 
@@ -4196,7 +4432,12 @@ def legacy_flow(
 
     try:
         rc = run_launcher(  # clears stale /dev/shm first
-            mpi_cmd, cwd=ORIGINAL_CWD, job_timeout=job_timeout, prrte_timeout=prrte_timeout is not None
+            mpi_cmd,
+            cwd=ORIGINAL_CWD,
+            job_timeout=job_timeout,
+            prrte_timeout=prrte_timeout is not None,
+            launch_timeout=launch_timeout,
+            expected_ranks=len(config.rank_bindings),
         )
         if rc != 0:
             log_phase2_exit_reason(rc, effective_mpi_args, phase2_failure_hint, launcher_reported=True)
@@ -4282,6 +4523,7 @@ def new_mode_flow(
     factory_system_descriptor: Optional[Path] = None,
     offline: bool = False,
     job_timeout: Optional[float] = None,
+    launch_timeout: Optional[float] = LAUNCH_TIMEOUT_S,
 ) -> None:
     """New mode flow for ttrun using mesh graph descriptor(s).
 
@@ -4492,6 +4734,7 @@ def new_mode_flow(
                 factory_system_descriptor=resolved_fsd,
                 offline=offline,
                 job_timeout=job_timeout,
+                launch_timeout=launch_timeout,
             )
         except Phase1Failed as e:
             # tt-run has said how Phase 1 ended (its job end line); return the same code as Phase 2 would: 128 + a
@@ -4552,6 +4795,7 @@ def new_mode_flow(
         factory_system_descriptor=resolved_fsd,  # Propagate FSD to Phase 2 workload
         # what is left of the --job-timeout after Phase 1 (at least 1 s: Phase 1 stops itself at the budget)
         job_timeout=None if job_timeout is None else max(1.0, job_timeout - (time.monotonic() - flow_t0)),
+        launch_timeout=launch_timeout,
     )
 
 
@@ -4717,6 +4961,15 @@ def run_flow(flow: Callable[[], None], transport: Transport) -> None:
     "force (exit 241). No clock by default. A --timeout in --mpi-args is PRRTE's own and kills every rank at once.",
 )
 @click.option(
+    "--launch-timeout",
+    "launch_timeout",
+    type=click.FloatRange(min=0),
+    default=LAUNCH_TIMEOUT_S,
+    show_default=True,
+    help="Seconds from launch for all ranks to start their programs and for reported TT-Metal MPI initialization "
+    "to finish. On expiry tt-run stops the job and exits 242. 0 disables the startup deadline.",
+)
+@click.option(
     "--on-peer-exit",
     type=click.Choice(["stop", "notify"]),
     default="stop",
@@ -4764,6 +5017,7 @@ def main(
     force_rediscovery: bool,
     tracy_args: Optional[str],
     job_timeout: Optional[float],
+    launch_timeout: float,
     on_peer_exit: str,
 ) -> None:
     """tt-run - MPI process launcher for TT-Metal and TTNN distributed applications
@@ -4874,6 +5128,7 @@ def main(
                 tracy_args=tracy_args,
                 factory_system_descriptor=factory_system_descriptor,
                 job_timeout=job_timeout,
+                launch_timeout=launch_timeout or None,
             ),
             chosen,
         )
@@ -4914,6 +5169,7 @@ def main(
                 factory_system_descriptor=factory_system_descriptor,
                 offline=offline,
                 job_timeout=job_timeout,
+                launch_timeout=launch_timeout or None,
             ),
             chosen,
         )

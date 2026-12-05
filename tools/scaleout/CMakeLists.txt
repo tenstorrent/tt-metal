@@ -375,7 +375,7 @@ if(ENABLE_DISTRIBUTED)
             Threads::Threads
             ${CMAKE_DL_LIBS}
             nlohmann_json::nlohmann_json
-    ) # the guard's stderr drain; UCX check
+    ) # the guard's stderr drain; dlopen of libmpi and UCX
     set_target_properties(
         tt-run-rank
         PROPERTIES
