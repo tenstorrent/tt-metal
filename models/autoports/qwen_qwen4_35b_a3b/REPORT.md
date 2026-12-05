@@ -73,12 +73,15 @@ Critical path at B=1 (one layer = one serial chain): GDN layer L2 122.4 us vs ~6
 ## 2. Prefill: seconds and FPU utilization (doc/PREFILL.md)
 | length | s | tok/s | FPU floor s | FPU util |
 |---|---|---|---|---|
-| 4096 | 0.635 | 6447 | 0.0204 | 0.032 |
-| 32768 | 4.745 | 6906 | 0.166 | 0.035 |
+| 4096 | 0.604 | 6777 | 0.0204 | 0.034 |
+| 32768 | 4.235 | 7738 | 0.166 | 0.039 |
+| 1024 suffix at 8192 context | 0.449 | 2281 | 0.0050 | 0.011 |
 | 1048576 | not run | | 6.45 | |
-Gap by part at 32768 (profiled s | floor s): QSA 1.76 | 0.025 (70x; selection split 4a690bd1592 expected -0.48 s, being
-validated), MoE 1.46 | 0.054 (27x; experts kernel no-traffic floor 2.0 ms/pass vs FPU 0.72), GR 0.92 | 0.019 (48x; GR
-head kernel validated), GDN 0.49 | 0.060, CCL 0.44, router + shared 0.39 | 0.008, PLE 0.07.
+(pf_gdnspeed18, 2026-12-05, defaults; Opts.gdn_fused with min 3072, flip after swe100: 32K 4.107 s, 4K 0.581 s.)
+Gap by stage at 32768 (profiled s | FPU floor; doc/PREFILL.md "32K FPU-util breakdown"): QSA 1.41 | 0.025 (56x), MoE
+experts path 1.14 | 0.054 (21x; host plan 0.33), GR + inject 0.94 | 0.019 (49x), GDN 0.66 | 0.060 (11x; core 0.31 vs
+0.005), CCL 0.48, router + shared 0.25 | 0.008, PLE 0.08. Being built: MoE on-device plan + per-expert grouping +
+folded combine (bound -0.6 s, est 5-7 h), then GR + inject as one program (bound -0.6 s, est 5-6 h).
 
 ## 3. Served speed (vLLM)
 B=1 (serve_q4r_b1, before the park_l1 fix): 152 tok/s per user, TTFT 1.70 s (35-token prompt, park / restore and
@@ -346,6 +349,10 @@ fixed 03:35Z so run_cost.py can attribute items).
   fp32 reference's 32K selections (tests/qsa_block_occupancy.py): 79 % of the causal 32x32 blocks non-empty
   (block-sparse SDPA ~52 ms), per-query gather 134 ms DRAM floor; not built. The precision trades are opt-in
   switches (QSA_PF_SDPA_FP32ACC=0, QSA_PF_SDPA_EXPAPPROX=1), default only if the whole-model rescore holds.
+  Bound at today's defaults (2026-12-05 32K breakdown, fix 3 there): a kernel reading the selection bits removes the
+  mask build (16.4 ms / layer one-shot 32K) and, with paged K/V reads, the gathers and the kc pooling ops (9.7 + ~6 ms);
+  SDPA stays at its softmax / DEST limit (57.5 ms with the cut). So ~-30 ms per QSA layer one-shot, about -0.25 s on
+  a 32K prefill in 8192 chunks (QSA 1.41 s profiled), est 8-12 h; queued after the MoE and GR fixes, if time remains.
 
 - QSA decode tile-row limit not lifted (estimate 2-3 h). A score core holds at most 256 compressed-key tile rows,
   so a step fits only if the sum over users of ceil(floor(n/4)/32) is at most 256 x the score cores. Over that, the

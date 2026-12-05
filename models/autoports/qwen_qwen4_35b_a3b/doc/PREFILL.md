@@ -336,10 +336,10 @@ Top fixes (bound = the stage at ~2-3x its floor, unprofiled seconds at 32K; hour
 | 0 | gdn_fused + min 3072 (built, gated; flip after swe100) | -0.13 (measured) | 0.2 |
 | 1 | MoE: device routing plan (tables / items built on device from the device top-8, no host round trip) + experts kernel items grouped per expert so each expert's weights stream once per chunk (32K: ~7.6 ms of bytes) + combine folded into the kernel's write-back | -0.6 (tables + items 0.33, kernel 0.557 -> ~0.2, combine 0.22 -> ~0.05) | 5-7 |
 | 2 | GR + inject as one program per GR (norms, both matmuls, tail, inject; x stays in L1 per row block) | -0.6 (0.94 -> ~0.15-0.3; floor 19 ms) | 5-6 (new fused kernel ~2.5-3 + gates) |
-| 3 | QSA: flash-style SDPA reading the selection bits directly (no dense mask, no mask build) + a pooling / paged K-V read in place of the gathers | -0.5 to -0.7 (SDPA + mask + gathers ~1.0 s of the 1.41 -> ~0.3) | 8-12 (designed earlier, est 8-12) |
+| 3 | QSA: flash-style SDPA reading the selection bits directly (no dense mask, no mask build) + a pooling / paged K-V read in place of the gathers | ~-0.25 (mask build + gathers + kc pooling ~30 ms / layer one-shot; SDPA itself stays at its softmax / DEST limit, REPORT not-done) | 8-12 (designed earlier, est 8-12) |
 Also: CCL overlapped with the GR / GDN projections (own fabric kernels; bound -0.4, ~4-8 h); the opt-in SDPA
 fp32acc / exp-approx switches (32K SDPA 57.5 -> 36 ms/layer, ~-0.15 s) are accuracy-for-speed and need KL first.
-With 0-3: ~4.2 -> ~2.3 s at 32K, FPU util ~7%. Past ~10% needs every stage within ~3x of its floor, i.e. the
+With 0-3: ~4.2 -> ~2.6 s at 32K, FPU util ~6%. Past ~10% needs every stage within ~3x of its floor, i.e. the
 prefill layer as one fused program per layer type (the decode MK design), not per-stage kernels.
 To refine after swe100 (one ~10 min job): op-level split inside GR and the GDN projections (--prof stages are coarse).
 
