@@ -168,6 +168,11 @@ on:
         type: boolean
         default: false
         description: "Also run a parallel Nydus lazy-pull build job using <ci-build-tag>-nydus to compare build times and disk/network usage"
+      nydus-pull-source:
+        required: false
+        type: string
+        default: "ghcr"
+        description: "Registry source for build-artifact-nydus (ghcr or harbor)"
     outputs:
       ci-build-docker-image:
         description: >-
@@ -322,6 +327,11 @@ on:
         type: boolean
         default: false
         description: "Also run a parallel Nydus lazy-pull build job using <ci-build-tag>-nydus to compare build times and disk/network usage"
+      nydus-pull-source:
+        required: false
+        type: string
+        default: "ghcr"
+        description: "Registry source for build-artifact-nydus (ghcr or harbor)"
 
 jobs:
   # =============================================================================
@@ -981,6 +991,7 @@ jobs:
   # compared directly against the standard Docker `build-artifact` job.
   build-artifact-nydus:
     if: ${{ always() && !failure() && !cancelled() && toJSON(inputs.use-nydus) == 'true' && inputs.use-artifacts-from-run == '' }}
+    continue-on-error: true
     name: >-
       🛠️ Build Nydus ${{ inputs.build-type }}
       ${{ needs.parse-platform.outputs.distro }}
@@ -1036,7 +1047,7 @@ jobs:
               inputs.ci-build-docker-image != '' && inputs.ci-build-docker-image ||
               needs.build-docker-image.outputs.ci-build-tag
             }}
-          HARBOR_PREFIX: ${{ inputs.harbor-prefix }}
+          HARBOR_PREFIX: ${{ inputs.nydus-pull-source == 'harbor' && inputs.harbor-prefix || '' }}
         run: |
           set -euo pipefail
           if [ -z "$RAW_IMAGE" ]; then

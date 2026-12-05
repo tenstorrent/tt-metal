@@ -81,7 +81,7 @@ sudo tee "${CONF_DIR}/nydusd-config.fusedev.json" > /dev/null << EOF
     "backend": {
       "type": "registry",
       "config": {
-        "timeout": 10,
+        "timeout": 60,
         "connect_timeout": 10,
         "retry_limit": 3
       }
