@@ -8,7 +8,8 @@ The op normalizes, in place, the ceil_tile(count) rows of each local expert's re
 output buffer, with that expert's gamma. Each region is checked against a torch RMSNorm of the bfp8 input and
 against ttnn.rms_norm on the extracted region (the extract -> rms_norm -> insert path the op replaces); every
 row outside the local regions, including other experts' regions and the gaps between regions, must come back
-bit-exact.
+bit-exact. Regions running past the end of y, as an overflowing dispatch leaves them, stop at y's last row: a
+tensor allocated right after y must come back bit-exact too.
 """
 
 import pytest
@@ -70,12 +71,15 @@ def _layout(local_counts):
     return counts, offsets, row
 
 
-def _run_and_check(device, local_counts, hidden_dim, seed):
-    """Check the op's regions and untouched rows; return the program cache entries it added."""
+def _run_and_check(device, local_counts, hidden_dim, seed, y_rows=None):
+    """Check the op's regions, untouched rows and the tensor after y; return the program cache entries it added."""
     torch.manual_seed(seed)
     counts, offsets, rows = _layout(local_counts)
+    rows = rows if y_rows is None else y_rows
     y = _tile(device, torch.randn(rows, hidden_dim), ttnn.bfloat8_b)
+    after_y = _tile(device, torch.randn(rows, hidden_dim), ttnn.bfloat8_b)
     y_q = ttnn.to_torch(y).float()
+    after_y_q = ttnn.to_torch(after_y).float()
     gammas_torch = [torch.randn(1, 1, 1, hidden_dim).to(torch.bfloat16) for _ in LOCAL_TO_GLOBAL]
     gammas = [_tile(device, gamma, ttnn.bfloat16) for gamma in gammas_torch]
     config = _norm_config(device)
@@ -96,9 +100,9 @@ def _run_and_check(device, local_counts, hidden_dim, seed):
 
     touched = torch.zeros(rows, dtype=torch.bool)
     for local, global_id in enumerate(LOCAL_TO_GLOBAL):
-        region = slice(offsets[global_id], offsets[global_id] + _ceil_to_tile(counts[global_id]))
+        region = slice(offsets[global_id], min(offsets[global_id] + _ceil_to_tile(counts[global_id]), rows))
         touched[region] = True
-        if counts[global_id] == 0:
+        if region.start >= region.stop:
             continue
         x = y_q[region]
         golden = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + EPSILON) * gammas_torch[local].float().reshape(-1)
@@ -108,6 +112,7 @@ def _run_and_check(device, local_counts, hidden_dim, seed):
         )
         assert_with_pcc(ttnn.to_torch(reference).float(), out_torch[region], pcc=PCC)
     assert torch.equal(out_torch[~touched], y_q[~touched]), "rows outside the local regions changed"
+    assert torch.equal(ttnn.to_torch(after_y).float(), after_y_q), "the tensor after y changed"
     return entries_added
 
 
@@ -122,6 +127,13 @@ def _run_and_check(device, local_counts, hidden_dim, seed):
 )
 def test_routed_expert_rms_norm(device, local_counts, hidden_dim):
     _run_and_check(device, local_counts, hidden_dim, seed=0)
+
+
+def test_routed_expert_rms_norm_stops_at_y_end(device):
+    local_counts = [64] * len(LOCAL_TO_GLOBAL)
+    _, offsets, _ = _layout(local_counts)
+    # y ends a tile into global expert 12's region; expert 15's lies wholly past it.
+    _run_and_check(device, local_counts, 1024, seed=0, y_rows=offsets[12] + TILE)
 
 
 def test_routed_expert_rms_norm_program_cache_hit(device):

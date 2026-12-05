@@ -95,7 +95,7 @@ void kernel_main() {
     };
 
     for (uint32_t e = 0; e < Split::num_experts; ++e) {
-        const auto rows = Split::core_rows(counts_ptr, idx_ptr, e);
+        const auto rows = Split::core_rows(counts_ptr, offsets_ptr, idx_ptr, e);
         if (rows.count == 0) {
             continue;
         }

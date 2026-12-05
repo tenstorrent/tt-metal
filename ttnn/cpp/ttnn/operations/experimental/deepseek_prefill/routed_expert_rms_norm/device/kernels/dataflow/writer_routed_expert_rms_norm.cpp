@@ -47,7 +47,7 @@ void kernel_main() {
     const volatile tt_l1_ptr uint32_t* idx_ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(idx.get_read_ptr());
 
     for (uint32_t e = 0; e < Split::num_experts; ++e) {
-        const auto rows = Split::core_rows(counts_ptr, idx_ptr, e);
+        const auto rows = Split::core_rows(counts_ptr, offsets_ptr, idx_ptr, e);
         const uint32_t first_tile_row = offsets_ptr[idx_ptr[e]] / tt::constants::TILE_HEIGHT + rows.first;
         for (uint32_t r = 0; r < rows.count; ++r) {
             const uint32_t first_page = (first_tile_row + r) * Wt;
