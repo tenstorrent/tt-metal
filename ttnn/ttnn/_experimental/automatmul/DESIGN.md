@@ -5100,9 +5100,19 @@ bh-glx-110-a09u08, 75 W; `fp_model/nat/r4/cmp/cmp4.py`, every tt program-config 
   east then south: 80 B/clk demanded at pcn 1, over-subscribed) and, while it is over-subscribed, the box's NoC1
   landings (the in0 multicast and the in0 pages into the sender) slowed to LINK_B / 2 inside the slices' in1 windows
   (§2.18 N6 / P5g: slowed multicasts landed at 26.6-30.8 B/clk; the sender-tile page landing assumed the same NIU path
-  [A]); and the L1 weight's bytes as NoC, not DRAM, activity in the clock fixed point. The pick moves to pcn 2 / ibw 16
-  / the amm sender, the sweep's measured best (9.30 us, 0.70 of tt-metal; `r4/results/glx4/price.jsonl` l1w). Not
+  [A]); and the L1 weight's bytes as NoC, not DRAM, activity in the clock fixed point. The pick moves to pcn 2 (first
+  ibw 16 / the amm sender, the sweep's measured best 9.30 us, `r4/results/glx4`; on the final tree ibw 32 / the tt
+  sender, sustained 9.92 against the sweep's best 9.72, `r4/results/glx5`): interleaved ABBA against tt-metal's best
+  (1D 12 x 2, ibw 8, pcn 3, 13.28 us) 0.7517 [0.7511, 0.7523]. Not
   fully derived: pcn 1 / ibw 32 is still priced 10.2 against 12.3-13.5 measured (§4 NAT-16).
+- **Sub-device 1D pricing (NAT-17).** On a sub-device the DRAM-interleaved weight's tile-by-tile reads from the 8 DRAM
+  doors all cross into one rectangle: the 1D price now applies the L1W pair to them (`cost1d::resp_link_priced`: an L1
+  weight, or a DRAM-interleaved weight on a sub-device). The door of a slice's tile (k, c) is EP_NOC0[(k Nt + c) % 8]
+  (the interleaved page rotation), averaged over the 8 k phases; the busiest NoC0 response link into the rectangle
+  (east then south from the door, the rectangle's die rows from the view's origin: Geo `oy`) bounds the block's read
+  (`in1_block_us` = max(channel, link)), and the box's NoC1 landings are contended while that link is over-subscribed.
+  The pick moves from pcn 2 / ibw 8 (32 slices) to
+  pcn 4 / ibw 16 (16 slices), within 1 % of the sweep's best; ABBA 1.0082 -> 0.9691 of tt-metal (§4 NAT-17).
 
 ### 2.25 The in-place weight reader: issue cost, door per-response gap, own-piece waits (ISR, 2026-12-04)
 
@@ -5546,10 +5556,12 @@ Each row gives the measured reason. "Off" means the code is still in the tree be
   is still priced 10.2 against 12.3-13.5 measured (the same plan 12.3 and 13.5 in one session), and the pcn 1 amm rows
   are priced 1.6-1.9 us over. Measurement: stamps of the per-block read barrier, credit wait, multicast flush and flag
   of the tt chain from (11, 5) into the 12 x 6 box with and without the slices' 32-tile L1 reads, and at 12 x 3.
-- **NAT-17: sub_device_id decode is a near tie with tt-metal** (round 4, ABBA on the Galaxy: sub84_m32, 8 x 4
-  sub-device at (0, 0), M 32, K = N = 2048 bf8: automatmul 1D 32 slices 17.86 us vs tt-metal's 1D 8 x 2 / pcn 4 17.74,
-  1.005 [1.0045, 1.0063]). On a sub-device only 1D / 2D run (BANDS places by bank anchors); the 1D price there is 17 %
-  under its measurement (14.8 priced). Forced-config sweep: `price_probe.py` sub (§ NAT_HANDOVER §9).
+- **NAT-17: sub_device_id decode near tie.** CLOSED (round 4, §2.24 round 4 sub-device 1D price). Before: sub84_m32 (8 x 4
+  sub-device at (0, 0), M 32, K = N = 2048 bf8) picked 1D pcn 2 / ibw 8 / tt on 32 slices, priced 14.8 against 17.86
+  measured, interleaved ABBA 1.0082 [1.0063, 1.0101] of tt-metal's 1D 8 x 2 / pcn 4 (17.74). After (1b081c938ad): the
+  pick is pcn 4 / ibw 16 / tt on 16 slices, 17.24-17.26 us against the sweep's best 17.10 (pcn 4 / ibw 8; 1 %), ABBA
+  **0.9691 [0.9690, 0.9693]**; the CMP sub-device cells 0.91-0.97 (`r4/results/glx6`). What is left: the 1D price on a
+  sub-device is still 8-12 % under its measurement, flat across the plans (the pick does not depend on it).
 - **IO-5: in-place reads of any interleaved weight.** CLOSED (NAT round 2, §2.24): a DRAM-interleaved weight with
   ceil(N/32) % 8 != 0 (Qwen3.8 GDN N = 4120 / 4160, the 62080-column head) and a plain [N, K] weight with transpose_b
   (DeepSeek) are read in place tile by tile through the weight's TensorAccessor (1D / 2D: tt-metal's own read).

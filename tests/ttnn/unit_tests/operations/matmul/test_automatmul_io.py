@@ -684,11 +684,14 @@ def test_io_bfp_tiny_out(device, odt, M):
     check(f"tiny_bfp_out:{odt}:M{M}", w, y, a_q.reshape(M, K0) @ w_t, out_dt=odt)
 
 
-@pytest.mark.parametrize("kind", ["l1_ws", "l1_hs", "l1_bs", "l1_i_n1100", "fp32_n1100", "fp32_ws", "fp32_l1"])
+@pytest.mark.parametrize("kind", ["l1_ws", "l1_hs", "l1_bs", "l1_i_n1100", "fp32_n1100", "fp32_ws", "fp32_l1", "fp32_i",
+                                  "fp32_ws3"])
 @pytest.mark.parametrize("M", [32, 512])
 def test_io_weight_l1_fp32(device, kind, M):
-    """NAT-4: L1 weights (interleaved or sharded) and float32 weights read in place tile by tile (1D / 2D)."""
-    K, N = K0, 1100 if kind.endswith("n1100") else N0
+    """NAT-4: L1 weights (interleaved or sharded) and float32 weights read in place: tile by tile (1D / 2D), a float32
+    weight in DRAM as strips where its layout is one (interleaved with ceil(N/32) % 8 == 0: fp32_i; tt-metal's
+    DRAM-sharded layout: fp32_ws, fp32_ws3 with a partial last shard), any mode."""
+    K, N = K0, 1100 if kind.endswith("n1100") else (1200 if kind == "fp32_ws3" else N0)  # ws3: 38 tiles, shards 7 x 5 + 3
     torch.manual_seed(0)
     w_t = torch.randn(K, N) / math.sqrt(K)
     dt = ttnn.float32 if kind.startswith("fp32") else ttnn.bfloat8_b
@@ -696,7 +699,8 @@ def test_io_weight_l1_fp32(device, kind, M):
           "l1_hs": smc(TM.HEIGHT_SHARDED, BT.L1, crs(0, 0, 7, 3), (K // 32, N)),
           "l1_bs": smc(TM.BLOCK_SHARDED, BT.L1, crs(0, 0, 3, 3), (K // 4, N // 4)),
           "l1_i_n1100": ttnn.L1_MEMORY_CONFIG, "fp32_l1": ttnn.L1_MEMORY_CONFIG,
-          "fp32_ws": smc(TM.WIDTH_SHARDED, BT.DRAM, crs(0, 0, 7, 0), (K, N // 8))}.get(kind, ttnn.DRAM_MEMORY_CONFIG)
+          "fp32_ws": smc(TM.WIDTH_SHARDED, BT.DRAM, crs(0, 0, 7, 0), (K, N // 8)),
+          "fp32_ws3": smc(TM.WIDTH_SHARDED, BT.DRAM, crs(0, 0, 7, 0), (K, 160))}.get(kind, ttnn.DRAM_MEMORY_CONFIG)
     t = ttnn.from_torch(w_t, dtype=dt, layout=ttnn.TILE_LAYOUT, device=device, memory_config=mc)
     a, a_q = act(device, (1, 1, M, K))
     if kind == "l1_hs":  # tt-metal refuses an L1 height-sharded weight in every config: refused here too
@@ -706,7 +710,8 @@ def test_io_weight_l1_fp32(device, kind, M):
     y = amm.linear(a, t, math_fidelity="HiFi4" if dt == ttnn.float32 else "HiFi2")
     w = amm._raw_weight(t, "HiFi4" if dt == ttnn.float32 else "HiFi2")
     assert not w.last_info["io"], w.last_info["io"]
-    assert w.last_info["mode"] in ("1D", "2D"), w.last_info
+    if kind not in ("fp32_i", "fp32_ws", "fp32_ws3"):
+        assert w.last_info["mode"] in ("1D", "2D"), w.last_info
     check(f"weight:{kind}:M{M}", w, y, a_q @ ttnn.to_torch(t).float().reshape(K, N), shape=[1, 1, M, N])
 
 

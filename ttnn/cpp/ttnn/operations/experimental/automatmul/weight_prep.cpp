@@ -251,7 +251,24 @@ LayoutPtr wrap_weight(const Tensor& t, prim::Fidelity fid, bool transposed) {
     w->wdtype = wdt(t.dtype());
     w->fidelity = fid;
     w->tb = prim::hw::tile_bytes(w->wdtype);
-    if (batch == 1 && (in_l1 || w->wdtype == prim::WeightDtype::FP32)) {
+    // NAT-4 (round 4b): a float32 weight in DRAM is read like any DRAM weight (strips where its layout is one: interleaved
+    // with ceil(N/32) % 8 == 0, or tt-metal's own DRAM-sharded layout, which tt-metal's DRAM-sharded program reads at
+    // 0.83 of automatmul's tile-by-tile time on BH Galaxy, w32ds_m32); any other float32 layout tile by tile
+    const bool fp32 = w->wdtype == prim::WeightDtype::FP32;
+    bool fp32_tiles = false;
+    if (fp32 && !in_l1 && batch == 1 && mc.memory_layout() != TensorMemoryLayout::INTERLEAVED) {
+        fp32_tiles = true;
+        if (mc.memory_layout() == TensorMemoryLayout::WIDTH_SHARDED && mc.shard_spec().has_value() && !transposed) {
+            const auto& ss = *mc.shard_spec();
+            const auto bb = ss.grid.bounding_box();
+            const uint32_t sw = ss.shape[1];
+            fp32_tiles = !(ss.grid.num_cores() == NB && ss.orientation == ShardOrientation::ROW_MAJOR &&
+                           bb.start_coord.x == 0 && bb.start_coord.y == 0 && bb.end_coord.x == NB - 1 &&
+                           bb.end_coord.y == 0 && sw % 32 == 0 && ss.shape[0] == K && sw * NB >= Np &&
+                           ps[-2] % 32 == 0 && ps[-1] % 32 == 0);
+        }
+    }
+    if (batch == 1 && (in_l1 || fp32_tiles)) {
         // NAT-4: an L1 weight (interleaved or sharded) and a float32 weight are read tile by tile through the weight's
         // TensorAccessor (1D / 2D; [N, K] with transpose_b as the DRAM-interleaved one), as tt-metal's 1D / 2D read
         // them. An interleaved L1 weight's pages rotate over the L1 banks (their serving is priced, l1_banks).
@@ -354,6 +371,15 @@ LayoutPtr wrap_weight(const Tensor& t, prim::Fidelity fid, bool transposed) {
             if (st.w) {
                 widths.insert(st.w);
             }
+        }
+        if (widths.size() > 2 && fp32) {  // NAT-4: a float32 weight with three strip widths: tile by tile instead
+            w->strips.clear();
+            w->Nt = Np / 32;
+            w->il = true;
+            w->trb = false;
+            w->out_perm = 0;
+            probe_geometry(t.device(), *w);
+            return w;
         }
         if (widths.size() > 2) {
             refuse("this DRAM-sharded weight's partial last shard (" + std::to_string(Np / 32 - (NB - 1) * (shard_w / 32)) +
