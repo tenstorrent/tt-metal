@@ -51,14 +51,26 @@ CORE_PLACEMENT = PLACEMENT_ROW
 # BANK_STAGGER: each core walks its nonzero and zero ranges from offset (core % count), wrapping.
 BANK_STAGGER = False
 
+# Refinement 2 cross-RISC knobs (single source; carried in G6TrilPlan, compiled as CT switches).
+# MASK_SPLIT: a partial tile is written face by face; zero faces straight from MEM_ZEROS_BASE, and its
+#   partial faces are masked in parallel on both DM RISCs (reader: even-ordinal, writer: odd-ordinal).
+#   The reader pushes a block as soon as it lands.
+MASK_SPLIT = False
+# READER_ZERO_PCT: share (%) of each core's zero-list range written by the reader (tail of the range,
+#   after its first read barrier, from its own zero page); 0 = the writer writes every zero tile.
+READER_ZERO_PCT = 0
+# READ_TRID: per-tile read transaction ids; each tile is pushed to the writer as soon as it lands.
+READ_TRID = False
+
 # CB slots (semantic names).
 CB_INPUT_TILES = 0  # nonzero input tiles, reader -> writer, masked in place
-CB_ZERO_TILE = 1  # one resident 0x0000 page: source of every zero-tile write
+CB_ZERO_TILE = 1  # one resident 0x0000 page: source of the writer's zero-tile writes
+CB_READER_ZERO_TILE = 2  # the reader's own 0x0000 page (READER_ZERO_PCT > 0): source of its zero writes
 
 
 def block_tiles_cap(tile_bytes: int) -> int:
-    """Largest block whose depth-INPUT_DEPTH ring plus the zero page fits the L1 bound."""
-    return (L1_BUDGET_BYTES - tile_bytes) // (INPUT_DEPTH * tile_bytes)
+    """Largest block whose depth-INPUT_DEPTH ring plus the two zero pages fits the L1 bound."""
+    return (L1_BUDGET_BYTES - 2 * tile_bytes) // (INPUT_DEPTH * tile_bytes)
 
 
 @dataclass(frozen=True)
@@ -80,6 +92,9 @@ class G6TrilPlan:
     nz_reverse_cores: bool
     core_placement: str
     bank_stagger: bool
+    mask_split: bool
+    reader_zero_pct: int
+    read_trid: bool
 
 
 @lru_cache(maxsize=None)
@@ -95,7 +110,9 @@ def compute_plan(H: int, W: int, grid: tuple, tile_bytes: int) -> G6TrilPlan:
     block_tiles = max(1, min(per_core, block_tiles_cap(tile_bytes)))
     max_blocks_per_core = -(-per_core // block_tiles)
     input_depth = max(1, min(INPUT_DEPTH, max_blocks_per_core))
-    zero_pages = 1 if ZERO_SOURCE == ZERO_SOURCE_ZERO_PAGE else 0
+    if not 0 <= READER_ZERO_PCT <= 100:
+        raise ValueError("g6_tril: READER_ZERO_PCT must be a percentage")
+    zero_pages = (1 if ZERO_SOURCE == ZERO_SOURCE_ZERO_PAGE else 0) + (1 if READER_ZERO_PCT > 0 else 0)
     footprint = tile_bytes * (block_tiles * input_depth + zero_pages)
     if footprint > L1_BUDGET_BYTES:
         raise ValueError(f"g6_tril: L1 footprint {footprint} B exceeds the bound {L1_BUDGET_BYTES} B")
@@ -117,6 +134,9 @@ def compute_plan(H: int, W: int, grid: tuple, tile_bytes: int) -> G6TrilPlan:
         nz_reverse_cores=NZ_REVERSE_CORES,
         core_placement=CORE_PLACEMENT,
         bank_stagger=BANK_STAGGER,
+        mask_split=MASK_SPLIT,
+        reader_zero_pct=READER_ZERO_PCT,
+        read_trid=READ_TRID,
     )
 
 
@@ -160,7 +180,8 @@ _DESCRIPTOR_CACHE = {}
 # Common RT arg slots; mirror COMMON_ARG_ADDR / COMMON_ARG_D_EFF in kernels/g6_tril_common.hpp.
 _COMMON_ARG_ADDR = 0
 _COMMON_ARG_D_EFF = 1
-_NUM_COMMON_ARGS = 2
+_COMMON_ARG_OUT_ADDR = 2
+_NUM_COMMON_ARGS = 3
 
 
 def _build_program_descriptor(plan: G6TrilPlan, x, out) -> ttnn.ProgramDescriptor:
@@ -168,6 +189,8 @@ def _build_program_descriptor(plan: G6TrilPlan, x, out) -> ttnn.ProgramDescripto
     cbs = [_cb(CB_INPUT_TILES, plan.tile_bytes, plan.block_tiles * plan.input_depth, x.dtype, cores)]
     if plan.zero_source == ZERO_SOURCE_ZERO_PAGE:
         cbs.append(_cb(CB_ZERO_TILE, plan.tile_bytes, 1, x.dtype, cores))
+    if plan.reader_zero_pct > 0:
+        cbs.append(_cb(CB_READER_ZERO_TILE, plan.tile_bytes, 1, x.dtype, cores))
     common_ct = [
         plan.tensor_h_tiles,
         plan.tensor_w_tiles,
@@ -180,8 +203,17 @@ def _build_program_descriptor(plan: G6TrilPlan, x, out) -> ttnn.ProgramDescripto
         int(plan.zero_source == ZERO_SOURCE_MEM_ZEROS),
         int(plan.nz_reverse_cores),
         int(plan.bank_stagger),
+        int(plan.mask_split),
+        plan.reader_zero_pct,
+        CB_READER_ZERO_TILE,
+        int(plan.read_trid),
     ]
-    reader_ct = common_ct + list(ttnn.TensorAccessorArgs(x).get_compile_time_args())
+    # The reader also carries the output accessor (mask_split face writes, reader zero writes).
+    reader_ct = (
+        common_ct
+        + list(ttnn.TensorAccessorArgs(x).get_compile_time_args())
+        + list(ttnn.TensorAccessorArgs(out).get_compile_time_args())
+    )
     writer_ct = common_ct + list(ttnn.TensorAccessorArgs(out).get_compile_time_args())
 
     reader_rt = ttnn.RuntimeArgs()
@@ -222,5 +254,6 @@ def create_program_descriptor(plan: G6TrilPlan, x, out, d_eff: int) -> ttnn.Prog
         args = [0] * _NUM_COMMON_ARGS
         args[_COMMON_ARG_ADDR] = addr
         args[_COMMON_ARG_D_EFF] = d_word
+        args[_COMMON_ARG_OUT_ADDR] = out.buffer_address()
         kernel.common_runtime_args = args
     return pd

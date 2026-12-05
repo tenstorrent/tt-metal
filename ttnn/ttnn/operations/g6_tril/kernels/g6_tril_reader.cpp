@@ -7,6 +7,11 @@
 //                        NoC write from MEM_ZEROS_BASE (CT switch mask_face_noc_zero), partial faces
 //                        by RISC stores over each face row's dropped tail
 //   push               : one cb_push_back(block_tiles) per block (nominal; ring-wrap invariant)
+// Refinement 2 CT switches (g6_tril_common.hpp): mask_split pushes the block as soon as it lands and
+// masks + writes only its own (even-ordinal) partial faces, the writer doing the rest in parallel;
+// read_trid retires and pushes tile by tile (the block still totals block_tiles pushed);
+// reader_zero_pct writes the tail of the core's zero range after the first read barrier.
+// BB-03: every write this RISC issues is barriered before it returns.
 // Zero tiles are never read (rule 1). Raw dataflow for the page reads: no kernel_lib helper wraps
 // an interleaved-page block read (op_design.md "Helpers considered and rejected").
 
@@ -16,33 +21,6 @@
 
 using namespace g6tril;
 
-// Zero word column j (bf16 columns 2j, 2j+1) of rows [0, n) of one face: straight-line u32 stores at
-// a 32 B row stride, entered by a fall-through switch (RISC L1 stores are ~1.6 cycles each unrolled,
-// ~3.3 in a counted loop, so one dispatch per word column instead of one per row or per store).
-FORCE_INLINE void zero_face_word_column(volatile tt_l1_ptr uint32_t* col, uint32_t n) {
-    static_assert(FACE_DIM == 16, "one face is sixteen rows of eight u32 words");
-    constexpr uint32_t S = FACE_DIM / 2;  // u32 words per face row
-    switch (n) {
-        case 16: col[15 * S] = 0; [[fallthrough]];
-        case 15: col[14 * S] = 0; [[fallthrough]];
-        case 14: col[13 * S] = 0; [[fallthrough]];
-        case 13: col[12 * S] = 0; [[fallthrough]];
-        case 12: col[11 * S] = 0; [[fallthrough]];
-        case 11: col[10 * S] = 0; [[fallthrough]];
-        case 10: col[9 * S] = 0; [[fallthrough]];
-        case 9: col[8 * S] = 0; [[fallthrough]];
-        case 8: col[7 * S] = 0; [[fallthrough]];
-        case 7: col[6 * S] = 0; [[fallthrough]];
-        case 6: col[5 * S] = 0; [[fallthrough]];
-        case 5: col[4 * S] = 0; [[fallthrough]];
-        case 4: col[3 * S] = 0; [[fallthrough]];
-        case 3: col[2 * S] = 0; [[fallthrough]];
-        case 2: col[1 * S] = 0; [[fallthrough]];
-        case 1: col[0] = 0; [[fallthrough]];
-        default: break;
-    }
-}
-
 // Zero the positions (r, c) with c - r > t of one bf16 tile (face order), per face:
 //   kept whole  (every c - r <= t)  : untouched;
 //   zero whole  (every c - r >  t)  : one NoC write of MEM_ZEROS_BASE over the face (no RISC stores;
@@ -51,88 +29,170 @@ FORCE_INLINE void zero_face_word_column(volatile tt_l1_ptr uint32_t* col, uint32
 // Returns whether a NoC write was issued.
 template <bool face_noc_zero>
 FORCE_INLINE bool mask_partial_tile(uint32_t tile_addr, int32_t t) {
-    constexpr int32_t F = static_cast<int32_t>(FACE_DIM);
-    constexpr uint32_t FACE_BYTES = FACE_ELEMS * ELEM_BYTES;
     bool issued = false;
-    for (uint32_t f = 0; f < 4; ++f) {
-        const int32_t fr = static_cast<int32_t>(f >> 1);
-        const int32_t fc = static_cast<int32_t>(f & 1u);
-        // Face-local offset: kept iff (cl - rl) <= tf, with cl, rl in [0, 16).
-        const int32_t tf = t - fc * F + fr * F;
-        if (tf >= F - 1) {
+    for (uint32_t f = 0; f < FACES_PER_TILE; ++f) {
+        const int32_t tf = face_offset(t, f);
+        const FaceClass c = face_class(tf);
+        if (c == FaceClass::Kept) {
             continue;
         }
         const uint32_t face_addr = tile_addr + f * FACE_BYTES;
-        if (face_noc_zero && tf < -(F - 1)) {
+        if (face_noc_zero && c == FaceClass::Zero) {
             noc_async_write(MEM_ZEROS_BASE, get_noc_addr(face_addr), FACE_BYTES);
             issued = true;
             continue;
         }
-        // Partial face, by word column j (columns 2j, 2j+1): column c of row rl is dropped iff
-        // rl < c - tf, so rows [0, 2j - tf) drop the whole word and row 2j - tf drops column 2j + 1 only.
-        volatile tt_l1_ptr uint32_t* words = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(face_addr);
-        volatile tt_l1_ptr uint16_t* elems = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(face_addr);
-        for (int32_t j = 0; j < F / 2; ++j) {
-            const int32_t n = 2 * j - tf;  // whole-word rows [0, n); row n has only column 2j+1 dropped
-            if (n <= 0) {
-                if (n == 0) {
-                    elems[2 * j + 1] = 0;
-                }
-                continue;
-            }
-            zero_face_word_column(words + j, n < F ? static_cast<uint32_t>(n) : FACE_DIM);
-            if (n < F) {
-                elems[static_cast<uint32_t>(n) * FACE_DIM + 2 * j + 1] = 0;
-            }
-        }
+        mask_partial_face(face_addr, tf);
     }
     return issued;
+}
+
+// read_trid: tile s of a block reads under trid 1 + s % (ZERO_FILL_TRID - 1) (tiles that share an id are
+// retired together, which is only conservative); the reader's zero-page fill has its own id.
+constexpr uint32_t ZERO_FILL_TRID = 0xF;
+FORCE_INLINE uint32_t trid_of(uint32_t s) { return 1 + s % (ZERO_FILL_TRID - 1); }
+
+// The reader's share of the core's zero-list range (reader_zero_pct), from its own zero page.
+template <typename Accessor>
+FORCE_INLINE void store_reader_zero_range(
+    const Classification& cl, const Range& zr, uint32_t core, uint32_t zero_addr, const Accessor& out_acc) {
+    if (zr.count == 0) {
+        return;
+    }
+    if constexpr (read_trid) {
+        noc_async_read_barrier_with_trid(ZERO_FILL_TRID);
+    } else {
+        noc_async_read_barrier();  // the zero-page fill (already retired if a block barrier ran)
+    }
+    RangeWalk<true> zw(cl, zr, core);
+    for (uint32_t i = 0; i < zr.count; ++i) {
+        noc_async_write_page(zw.page_id(), out_acc, zero_addr);
+        zw.next();
+    }
 }
 
 void kernel_main() {
     const uint32_t in_addr = get_common_arg_val<uint32_t>(COMMON_ARG_ADDR);
     const int32_t d_eff = get_common_arg_val<int32_t>(COMMON_ARG_D_EFF);
+    const uint32_t out_addr = get_common_arg_val<uint32_t>(COMMON_ARG_OUT_ADDR);
     const uint32_t core = get_arg_val<uint32_t>(ARG_CORE_INDEX);
 
     constexpr auto in_args = TensorAccessorArgs<num_common_ct_args>();
+    [[maybe_unused]] constexpr auto out_args = TensorAccessorArgs<in_args.next_compile_time_args_offset()>();
     const auto in_acc = TensorAccessor(in_args, in_addr, tile_bytes);
+    [[maybe_unused]] const auto out_acc = TensorAccessor(out_args, out_addr, tile_bytes);
 
     const Classification cl = classify(d_eff);
-    const Range nz = nz_core_range(total_nz(cl), core);
-    if (nz.count == 0) {
-        return;
-    }
+    const uint32_t n_nz = total_nz(cl);
+    const Range nz = nz_core_range(n_nz, core);
 
-    RangeWalk<false> walk(cl, nz, core);
-    uint32_t remaining = nz.count;
-    while (remaining > 0) {
-        const uint32_t extent = remaining < block_tiles ? remaining : block_tiles;
-
-        // load_block
-        cb_reserve_back(cb_input_tiles, block_tiles);
-        const uint32_t base = get_write_ptr(cb_input_tiles);
-        const RangeWalk<false> block_start = walk;
-        for (uint32_t s = 0; s < extent; ++s) {
-            noc_async_read_page(walk.page_id(), in_acc, base + s * tile_bytes);
-            walk.next();
+    // The reader's zero share: its zero page is filled by local reads that ride the first block's read
+    // barrier, and its zero writes are issued only after that barrier (they never contend with this
+    // core's critical reads).
+    constexpr bool reader_zeros = reader_zero_pct > 0;
+    const Range rzr =
+        reader_zeros ? reader_zero_part(core_range(tensor_h_tiles * tensor_w_tiles - n_nz, core)) : Range{0, 0};
+    uint32_t zero_addr = 0;
+    if (reader_zeros && rzr.count > 0) {
+        zero_addr = get_write_ptr(cb_reader_zero_tile);
+        const uint64_t zeros_noc = get_noc_addr(MEM_ZEROS_BASE);
+        if constexpr (read_trid) {
+            noc_async_read_set_trid(ZERO_FILL_TRID);
         }
-        noc_async_read_barrier();
+        for (uint32_t off = 0; off < tile_bytes; off += MEM_ZEROS_SIZE) {
+            noc_async_read(zeros_noc, zero_addr + off, MEM_ZEROS_SIZE);
+        }
+        if constexpr (read_trid) {
+            noc_async_read_set_trid(0);
+        }
+    }
+    bool zeros_issued = !(reader_zeros && rzr.count > 0);
 
-        // mask_partial_block
-        RangeWalk<false> mw = block_start;
-        bool zero_writes = false;
-        for (uint32_t s = 0; s < extent; ++s) {
-            const int32_t k = mw.k();
-            if (k > cl.k_full_max) {
-                zero_writes |= mask_partial_tile<mask_face_noc_zero>(base + s * tile_bytes, cl.d - TILE_DIM_I * k);
+    if (nz.count > 0) {
+        RangeWalk<false> walk(cl, nz, core);
+        uint32_t remaining = nz.count;
+        while (remaining > 0) {
+            const uint32_t extent = remaining < block_tiles ? remaining : block_tiles;
+            if constexpr (mask_split) {
+                noc_async_writes_flushed();  // this RISC's face writes out of a slot leave before it is refilled
             }
-            mw.next();
-        }
 
-        if (zero_writes) {
-            noc_async_write_barrier();  // face zeros landed in the slots before the writer sees them
+            // load_block
+            cb_reserve_back(cb_input_tiles, block_tiles);
+            const uint32_t base = get_write_ptr(cb_input_tiles);
+            const RangeWalk<false> block_start = walk;
+            for (uint32_t s = 0; s < extent; ++s) {
+                if constexpr (read_trid) {
+                    noc_async_read_set_trid(trid_of(s));
+                }
+                noc_async_read_page(walk.page_id(), in_acc, base + s * tile_bytes);
+                walk.next();
+            }
+            if constexpr (read_trid) {
+                noc_async_read_set_trid(0);
+            } else {
+                noc_async_read_barrier();
+            }
+
+            RangeWalk<false> mw = block_start;
+            bool zero_writes = false;
+            for (uint32_t s = 0; s < extent; ++s) {
+                if constexpr (read_trid) {
+                    noc_async_read_barrier_with_trid(trid_of(s));
+                }
+                const int32_t k = mw.k();
+                const bool partial = k > cl.k_full_max;
+                const uint32_t slot = base + s * tile_bytes;
+                if constexpr (mask_split) {
+                    // push as soon as the tile landed; the writer's faces are masked in parallel with ours
+                    if constexpr (read_trid) {
+                        cb_push_back(cb_input_tiles, 1);
+                    } else if (s == 0) {
+                        cb_push_back(cb_input_tiles, block_tiles);
+                    }
+                    if (!zeros_issued) {
+                        store_reader_zero_range(cl, rzr, core, zero_addr, out_acc);
+                        zeros_issued = true;
+                    }
+                    if (partial) {
+                        write_partial_tile_share<0>(out_acc, mw.page_id(), slot, cl.d - TILE_DIM_I * k);
+                    }
+                } else {
+                    // mask_partial_block
+                    if (partial) {
+                        zero_writes |= mask_partial_tile<mask_face_noc_zero>(slot, cl.d - TILE_DIM_I * k);
+                    }
+                    if constexpr (read_trid) {
+                        if (zero_writes) {
+                            noc_async_write_barrier();
+                            zero_writes = false;
+                        }
+                        cb_push_back(cb_input_tiles, 1);
+                    }
+                }
+                mw.next();
+            }
+
+            if constexpr (!mask_split) {
+                if (zero_writes) {
+                    noc_async_write_barrier();  // face zeros landed in the slots before the writer sees them
+                }
+            }
+            if constexpr (read_trid) {
+                cb_push_back(cb_input_tiles, block_tiles - extent);  // nominal block total (ring wrap)
+            } else if constexpr (!mask_split) {
+                cb_push_back(cb_input_tiles, block_tiles);
+            }
+            if (!zeros_issued) {
+                store_reader_zero_range(cl, rzr, core, zero_addr, out_acc);
+                zeros_issued = true;
+            }
+            remaining -= extent;
         }
-        cb_push_back(cb_input_tiles, block_tiles);
-        remaining -= extent;
     }
+
+    if (!zeros_issued) {
+        store_reader_zero_range(cl, rzr, core, zero_addr, out_acc);
+    }
+    noc_async_write_barrier();  // BB-03: every write this RISC issued has landed
 }

@@ -172,3 +172,39 @@ def test_refusals(device, expect_error):
     for name, call in bad_calls.items():
         with expect_error((ValueError, RuntimeError), ""):
             call()
+
+
+# --- Refinement 2: cross-RISC knobs (mask split, reader zero share, per-tile read trids) -----
+
+
+@pytest.fixture
+def plan_knobs(monkeypatch):
+    """Set G6TrilPlan knobs for one test (the plan cache is cleared so the knobs take effect)."""
+    import ttnn.operations.g6_tril.g6_tril_program_descriptor as pd
+
+    def apply(**knobs):
+        for name, value in knobs.items():
+            monkeypatch.setattr(pd, name, value)
+        pd.compute_plan.cache_clear()
+
+    yield apply
+    pd.compute_plan.cache_clear()
+
+
+@pytest.mark.parametrize(
+    "mask_split, reader_zero_pct, read_trid",
+    [(True, 0, False), (False, 50, False), (False, 0, True), (True, 50, True), (True, 100, False)],
+    ids=["split", "zeros50", "trid", "split_zeros50_trid", "split_zeros100"],
+)
+def test_cross_risc_knobs(device, plan_knobs, mask_split, reader_zero_pct, read_trid):
+    """Every partial-tile offset, c1, c4, c2 and a rectangular plane under each knob combination."""
+    plan_knobs(MASK_SPLIT=mask_split, READER_ZERO_PCT=reader_zero_pct, READ_TRID=read_trid)
+    x = make_input((1, 1, 64, 64))
+    x_dev = to_device(x, device)
+    for d in range(-34, 35):
+        check_call(x, x_dev, d, f"64x64 d={d}")
+    for shape, ds in [((1, 1, 512, 512), [0, -1, 5]), ((1, 1, 2048, 2048), [0]), ((1, 1, 64, 96), [5, -40])]:
+        x = make_input(shape)
+        x_dev = to_device(x, device)
+        for d in ds:
+            check_call(x, x_dev, d, f"{shape} d={d}")

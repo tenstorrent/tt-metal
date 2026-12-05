@@ -9,6 +9,9 @@
 //                      first (stall shadow: no dependency on the reader)
 //   store_block      : per block one cb_wait_front(block_tiles), the block's writes, one
 //                      writes-flushed, one cb_pop_front(block_tiles)
+// mask_split: a partial tile goes out face by face (write_partial_tile_share<1>: kept faces from the
+// slot, zero faces from MEM_ZEROS_BASE, the odd-ordinal partial faces masked here). read_trid: waits
+// tile by tile, then the block's nominal total. reader_zero_pct: only the head of the zero range.
 // Ends with one noc_async_write_barrier (BB-03). Raw dataflow for the page writes: no kernel_lib
 // helper wraps an interleaved-page block write (op_design.md "Helpers considered and rejected").
 
@@ -30,7 +33,7 @@ void kernel_main() {
     const Classification cl = classify(d_eff);
     const uint32_t n_nz = total_nz(cl);
     const Range nz = nz_core_range(n_nz, core);
-    const Range zr = core_range(tensor_h_tiles * tensor_w_tiles - n_nz, core);
+    const Range zr = writer_zero_part(core_range(tensor_h_tiles * tensor_w_tiles - n_nz, core));
 
     // [make_zero_page +] store_zero_range
     if (zr.count > 0) {
@@ -62,11 +65,25 @@ void kernel_main() {
         uint32_t remaining = nz.count;
         while (remaining > 0) {
             const uint32_t extent = remaining < block_tiles ? remaining : block_tiles;
-            cb_wait_front(cb_input_tiles, block_tiles);
             const uint32_t base = get_read_ptr(cb_input_tiles);
+            if constexpr (!read_trid) {
+                cb_wait_front(cb_input_tiles, block_tiles);
+            }
             for (uint32_t s = 0; s < extent; ++s) {
-                noc_async_write_page(walk.page_id(), out_acc, base + s * tile_bytes);
+                if constexpr (read_trid) {
+                    cb_wait_front(cb_input_tiles, s + 1);  // the reader pushes tile by tile
+                }
+                const uint32_t slot = base + s * tile_bytes;
+                const int32_t k = walk.k();
+                if (mask_split && k > cl.k_full_max) {
+                    write_partial_tile_share<1>(out_acc, walk.page_id(), slot, cl.d - TILE_DIM_I * k);
+                } else {
+                    noc_async_write_page(walk.page_id(), out_acc, slot);
+                }
                 walk.next();
+            }
+            if constexpr (read_trid) {
+                cb_wait_front(cb_input_tiles, block_tiles);  // the nominal tail of a short block
             }
             noc_async_writes_flushed();
             cb_pop_front(cb_input_tiles, block_tiles);

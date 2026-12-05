@@ -31,12 +31,26 @@ constexpr bool nz_reverse_cores = get_compile_time_arg_val(9) != 0;
 // bank_stagger: each core walks its range starting at offset (core % count) and wraps, so the grid's
 // concurrent first transfers start on different list ranks (different DRAM banks).
 constexpr bool bank_stagger = get_compile_time_arg_val(10) != 0;
-constexpr uint32_t num_common_ct_args = 11;
+// Refinement 2 knobs (G6TrilPlan):
+// mask_split: a partial tile is written to the output face by face. Zero faces go straight from
+//   MEM_ZEROS_BASE to DRAM, kept faces from the CB slot, and the partial faces are masked in parallel:
+//   the reader masks + writes the even-ordinal ones, the writer the odd-ordinal ones. The reader pushes
+//   a block as soon as it lands (before masking).
+constexpr bool mask_split = get_compile_time_arg_val(11) != 0;
+// reader_zero_pct: percentage of the core's zero-list range the reader writes (the tail of the range,
+//   issued after its first read barrier, from its own zero page); the writer writes the head.
+constexpr uint32_t reader_zero_pct = get_compile_time_arg_val(12);
+constexpr uint32_t cb_reader_zero_tile = get_compile_time_arg_val(13);
+// read_trid: each tile of a block is read under its own transaction id and handed to the writer as soon
+//   as it lands (per-tile push; the block still totals block_tiles pushed, so the ring stays aligned).
+constexpr bool read_trid = get_compile_time_arg_val(14) != 0;
+constexpr uint32_t num_common_ct_args = 15;
 
 // ---- RT args ----
-// common: [buffer_address, d_eff]; per-core: [core_index]
+// common: [buffer_address, d_eff, output_address]; per-core: [core_index]
 constexpr uint32_t COMMON_ARG_ADDR = 0;
 constexpr uint32_t COMMON_ARG_D_EFF = 1;
+constexpr uint32_t COMMON_ARG_OUT_ADDR = 2;  // the reader's face / zero writes (mask_split, reader_zero_pct)
 constexpr uint32_t ARG_CORE_INDEX = 0;
 
 constexpr uint32_t TILE_DIM = 32;
@@ -46,6 +60,9 @@ constexpr uint32_t ELEM_BYTES = 2;  // bfloat16
 
 static_assert(TILE_DIM == 32, "floor_div_tile shifts by log2(TILE_DIM) = 5");
 constexpr int32_t TILE_DIM_I = static_cast<int32_t>(TILE_DIM);
+
+constexpr uint32_t FACE_BYTES = FACE_ELEMS * ELEM_BYTES;
+constexpr uint32_t FACES_PER_TILE = 4;
 
 // Floor division by TILE_DIM on int32 (C++ '/' truncates toward zero; an arithmetic shift floors).
 FORCE_INLINE int32_t floor_div_tile(int32_t a) { return a >> 5; }
@@ -170,5 +187,110 @@ struct RangeWalk {
         }
     }
 };
+
+// The core's zero-list range split between the writer (head) and the reader (tail, reader_zero_pct).
+FORCE_INLINE Range reader_zero_part(const Range& zr) {
+    const uint32_t n = zr.count * reader_zero_pct / 100;
+    return Range{zr.begin + zr.count - n, n};
+}
+FORCE_INLINE Range writer_zero_part(const Range& zr) { return Range{zr.begin, zr.count - reader_zero_part(zr).count}; }
+
+// ---- partial-tile mask (face granular) ----
+enum class FaceClass : uint32_t { Kept, Zero, Partial };
+
+// Face-local diagonal offset of face f of a tile whose tile-local offset is t: element (rl, cl) of the
+// face is kept iff cl - rl <= tf.
+FORCE_INLINE int32_t face_offset(int32_t t, uint32_t f) {
+    constexpr int32_t F = static_cast<int32_t>(FACE_DIM);
+    return t - static_cast<int32_t>(f & 1u) * F + static_cast<int32_t>(f >> 1) * F;
+}
+
+FORCE_INLINE FaceClass face_class(int32_t tf) {
+    constexpr int32_t F = static_cast<int32_t>(FACE_DIM);
+    if (tf >= F - 1) {
+        return FaceClass::Kept;
+    }
+    return tf < -(F - 1) ? FaceClass::Zero : FaceClass::Partial;
+}
+
+// Zero word column j (bf16 columns 2j, 2j+1) of rows [0, n) of one face: straight-line u32 stores at
+// a 32 B row stride, entered by a fall-through switch (RISC L1 stores are ~1.6 cycles each unrolled,
+// ~3.3 in a counted loop, so one dispatch per word column instead of one per row or per store).
+FORCE_INLINE void zero_face_word_column(volatile tt_l1_ptr uint32_t* col, uint32_t n) {
+    static_assert(FACE_DIM == 16, "one face is sixteen rows of eight u32 words");
+    constexpr uint32_t S = FACE_DIM / 2;  // u32 words per face row
+    switch (n) {
+        case 16: col[15 * S] = 0; [[fallthrough]];
+        case 15: col[14 * S] = 0; [[fallthrough]];
+        case 14: col[13 * S] = 0; [[fallthrough]];
+        case 13: col[12 * S] = 0; [[fallthrough]];
+        case 12: col[11 * S] = 0; [[fallthrough]];
+        case 11: col[10 * S] = 0; [[fallthrough]];
+        case 10: col[9 * S] = 0; [[fallthrough]];
+        case 9: col[8 * S] = 0; [[fallthrough]];
+        case 8: col[7 * S] = 0; [[fallthrough]];
+        case 7: col[6 * S] = 0; [[fallthrough]];
+        case 6: col[5 * S] = 0; [[fallthrough]];
+        case 5: col[4 * S] = 0; [[fallthrough]];
+        case 4: col[3 * S] = 0; [[fallthrough]];
+        case 3: col[2 * S] = 0; [[fallthrough]];
+        case 2: col[1 * S] = 0; [[fallthrough]];
+        case 1: col[0] = 0; [[fallthrough]];
+        default: break;
+    }
+}
+
+// Zero the dropped positions (cl - rl > tf) of one partial face in L1, by word column j (columns 2j,
+// 2j+1): rows [0, 2j - tf) drop the whole word and row 2j - tf drops column 2j + 1 only.
+FORCE_INLINE void mask_partial_face(uint32_t face_addr, int32_t tf) {
+    constexpr int32_t F = static_cast<int32_t>(FACE_DIM);
+    volatile tt_l1_ptr uint32_t* words = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(face_addr);
+    volatile tt_l1_ptr uint16_t* elems = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(face_addr);
+    for (int32_t j = 0; j < F / 2; ++j) {
+        const int32_t n = 2 * j - tf;  // whole-word rows [0, n); row n has only column 2j+1 dropped
+        if (n <= 0) {
+            if (n == 0) {
+                elems[2 * j + 1] = 0;
+            }
+            continue;
+        }
+        zero_face_word_column(words + j, n < F ? static_cast<uint32_t>(n) : FACE_DIM);
+        if (n < F) {
+            elems[static_cast<uint32_t>(n) * FACE_DIM + 2 * j + 1] = 0;
+        }
+    }
+}
+
+// mask_split: write one partial tile's share to the output, face by face. The reader owns the
+// even-ordinal partial faces (mine_parity = 0), the writer the odd ones (1); the writer also owns every
+// kept face (from the slot) and zero face (from MEM_ZEROS_BASE, MEM_ZEROS_SIZE == FACE_BYTES), issued
+// before it masks its own partial faces. The caller's write barrier covers every write issued here.
+template <uint32_t mine_parity, typename Accessor>
+FORCE_INLINE void write_partial_tile_share(const Accessor& out_acc, uint32_t page, uint32_t tile_addr, int32_t t) {
+    static_assert(MEM_ZEROS_SIZE == FACE_BYTES, "a zero face is one MEM_ZEROS_BASE write");
+    constexpr bool is_writer = mine_parity == 1;
+    if constexpr (is_writer) {
+        for (uint32_t f = 0; f < FACES_PER_TILE; ++f) {
+            const FaceClass c = face_class(face_offset(t, f));
+            if (c == FaceClass::Kept) {
+                noc_async_write(tile_addr + f * FACE_BYTES, out_acc.get_noc_addr(page, f * FACE_BYTES), FACE_BYTES);
+            } else if (c == FaceClass::Zero) {
+                noc_async_write(MEM_ZEROS_BASE, out_acc.get_noc_addr(page, f * FACE_BYTES), FACE_BYTES);
+            }
+        }
+    }
+    uint32_t ordinal = 0;
+    for (uint32_t f = 0; f < FACES_PER_TILE; ++f) {
+        const int32_t tf = face_offset(t, f);
+        if (face_class(tf) != FaceClass::Partial) {
+            continue;
+        }
+        if ((ordinal++ & 1u) == mine_parity) {
+            const uint32_t face_addr = tile_addr + f * FACE_BYTES;
+            mask_partial_face(face_addr, tf);
+            noc_async_write(face_addr, out_acc.get_noc_addr(page, f * FACE_BYTES), FACE_BYTES);
+        }
+    }
+}
 
 }  // namespace g6tril

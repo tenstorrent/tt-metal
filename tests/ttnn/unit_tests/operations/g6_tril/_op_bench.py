@@ -23,8 +23,20 @@ CASES = {
 }
 
 
+def _apply_knobs():
+    """G6_KNOBS="MASK_SPLIT=1,READER_ZERO_PCT=50": plan-knob overrides for A/B runs (ints / bools)."""
+    import ttnn.operations.g6_tril.g6_tril_program_descriptor as pd
+
+    for item in filter(None, os.environ.get("G6_KNOBS", "").split(",")):
+        name, value = item.split("=")
+        old = getattr(pd, name)
+        setattr(pd, name, type(old)(int(value)) if isinstance(old, (bool, int)) else value)
+    pd.compute_plan.cache_clear()
+
+
 @pytest.mark.parametrize("case", list(CASES))
 def test_bench(device, case):
+    _apply_knobs()
     shape, d = CASES[case]
     x = ttnn.from_torch(
         torch.randn(shape).to(torch.bfloat16), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
