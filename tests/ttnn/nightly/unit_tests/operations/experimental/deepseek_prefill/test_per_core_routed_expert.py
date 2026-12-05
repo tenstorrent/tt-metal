@@ -123,7 +123,7 @@ def run_case(
         weight(w_up),
         weight(w_down),
         cap,
-        compute_kernel_config=ttnn.BlackholeComputeKernelConfig(
+        compute_kernel_config=ttnn.WormholeComputeKernelConfig(
             math_fidelity=ttnn.MathFidelity.HiFi2, fp32_dest_acc_en=True, math_approx_mode=False
         ),
         activation=activation,

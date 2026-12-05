@@ -95,7 +95,7 @@ def setup(mesh_device, zipf, seed=3):
 
 
 def per_core_call(t, fidelity):
-    cfg = ttnn.BlackholeComputeKernelConfig(math_fidelity=fidelity, fp32_dest_acc_en=True, math_approx_mode=False)
+    cfg = ttnn.WormholeComputeKernelConfig(math_fidelity=fidelity, fp32_dest_acc_en=True, math_approx_mode=False)
     return lambda: ttnn.experimental.deepseek_prefill.per_core_routed_expert_moe(
         t["x"], t["offsets"], t["counts"], t["table"], *t["w"], TOKENS_PER_GROUP,
         compute_kernel_config=cfg, activation=ttnn.RoutedExpertActivation.SwiGluOai,
@@ -104,7 +104,7 @@ def per_core_call(t, fidelity):
 
 
 def unified_call(t):
-    cfg = ttnn.BlackholeComputeKernelConfig(
+    cfg = ttnn.WormholeComputeKernelConfig(
         math_fidelity=ttnn.MathFidelity.LoFi, fp32_dest_acc_en=False, math_approx_mode=False
     )
     return lambda: ttnn.experimental.deepseek_prefill.unified_routed_expert_moe(
