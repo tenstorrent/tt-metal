@@ -307,7 +307,7 @@ class ConverterLayer:
             )  # only the first N GDN layers keep their aux in DRAM (L1 headroom for the ring's CCL)
             if n_dram and sum(cfg.layer_types[i] == "linear_attention" for i in range(spec.index)) < n_dram:
                 aux = ttnn.DRAM_MEMORY_CONFIG
-            self.mix = L.GdnShard(mesh, unit, chip, aux=aux)
+            self.mix = L.GdnShard(mesh, unit, chip, aux=aux, rows=b.opts.live)
         else:
             self.cos, self.sin = _rope_tables(cfg, b.opts.context + 256)
             self.mix = L.QsaShard(
@@ -317,6 +317,7 @@ class ConverterLayer:
                 chip,
                 ctx=b.opts.context + 128,
                 users=b.opts.users // 2,
+                live_total=b.opts.live,
             )
         self.owns_inputs = True
         if self.kind == "qsa" and b.opts.share_qsa_inputs:

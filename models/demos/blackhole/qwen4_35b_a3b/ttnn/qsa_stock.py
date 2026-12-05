@@ -171,12 +171,18 @@ def block_offsets_host(s: QsaShape, row0: int) -> torch.Tensor:
 class StepInputs:
     """Host builders of every position-dependent / per-step device tensor (all users at position ``pos``; this chip's users = rows row0..row0+U-1)."""
 
-    def __init__(self, s: QsaShape, row0: int, cos_tab: torch.Tensor, sin_tab: torch.Tensor):
+    def __init__(self, s: QsaShape, row0: int, cos_tab: torch.Tensor, sin_tab: torch.Tensor, live: int | None = None):
+        """``live`` = how many of this chip's ``s.users`` lanes (rows row0..) hold a real user (default all). The other lanes of the program
+        are dead like the rows outside it: they attend to the one all-zero KV row, so their attention / gated / out-proj rows are exactly 0
+        (their KV / ring writes land in their own private pool slots, which no live user reads)."""
         self.s, self.row0, self.cos, self.sin = s, row0, cos_tab, sin_tab
+        self.live = s.users if live is None else live
+        if not 0 <= self.live <= s.users:
+            raise ValueError(f"live lanes {self.live} outside 0..{s.users}")
 
     def host(self, pos: int) -> dict[str, tuple[torch.Tensor, object, object]]:
         """name -> (torch tensor, ttnn dtype, layout). ``pos`` = position of the token being decoded (context length pos+1)."""
-        s, r0, u = self.s, self.row0, self.s.users
+        s, r0, u, live = self.s, self.row0, self.s.users, self.live
         length = pos + 1
         cb = length // s.ratio  # complete blocks
         sel_blocks = min(cb, s.topk)
@@ -199,13 +205,13 @@ class StepInputs:
         neg[..., cb:] = NEG
         keep = torch.zeros(TILE, s.sel_width, dtype=torch.int64)
         fill = torch.full((TILE, s.sel_width), SENT, dtype=torch.int64)
-        for lane in range(u):
+        for lane in range(live):
             r = r0 + lane
             keep[r, :done_tok] = SENT
             fill[r, :done_tok] = 0
             fill[r, done_tok:valid] = torch.arange(length - tail_start) + tail_start + lane * s.ctx
         for r in list(range(r0)) + list(
-            range(r0 + u, TILE)
+            range(r0 + live, TILE)
         ):  # dead lanes attend to ONE all-zero KV row: V = 0 -> attention, gated output and out-proj rows are exactly 0
             fill[r, 0] = (
                 s.ctx - 1
@@ -213,7 +219,7 @@ class StepInputs:
         ring_slot = torch.zeros(TILE, dtype=torch.int64)
         ring_slot[r0 : r0 + u] = pos % s.ratio
         rowmask = torch.zeros(TILE)
-        rowmask[r0 : r0 + u] = 1
+        rowmask[r0 : r0 + live] = 1
         # main's main_tail kernels (fused path): lane r = tile row r. kv_block_start[r] = absolute cache row of lane r's 32-row slab (main_tail is
         # called with lane_rows=0, so the kernel's lane*lane_rows term vanishes and this vector carries the whole address); the dead lanes (rows
         # outside row0..row0+U-1) write their garbage slab into the last 32 rows of user 0's region, which no index ever reaches (ctx >= pos + 33).
