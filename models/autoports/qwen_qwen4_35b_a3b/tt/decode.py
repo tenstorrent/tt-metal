@@ -462,7 +462,9 @@ class DecodeStack:
         """swap the references of each parked tensor at the places the last full walk found them. Used only when every
         place still holds that tensor and the tensor has no other reference than at the last walk (refcount), else a
         full walk (which records the places for the next restore): a rebuilt program, a new bucket or any new holder
-        changes the refcount. Returns 1 if a full walk ran, else 0"""
+        changes the refcount. Not caught: between two restores one recorded holder dropped and a new one added (same
+        refcount): that holder keeps the freed tensor. QWEN4_RESTORE_FAST_CHECK=1 catches it (served checks run with it
+        once). Returns 1 if a full walk ran, else 0"""
         import sys
 
         # the refcount of r["old"] here: the rec dict, getrefcount's argument, the places (self._parked is cleared by
