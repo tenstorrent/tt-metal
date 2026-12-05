@@ -40,4 +40,14 @@ was re-run by hand (`python -I t1334/table1334.py > TABLE.txt.new && mv`).
 
 VBench: the list (`vb/list.txt`, 12 clips) ran through `fasth3-score --list` under a 45 min limit; blx04's four
 places were held by other tasks and its exabox job (258305) waited in Slurm's queue. Rows scored are the `VB`
-lines of `vb/*.log`; the list resumes where it stopped if started again. No verdict uses VBench.
+lines of `vb/*.log`; the list resumes where it stopped if started again. No verdict uses VBench. 3 of 12 were
+scored at the hand-off (07:55 PST); `vbtable1334.sh` (detached) rewrites `TABLE.txt` when the list ends.
+
+Data on blx04: the kernel cache `/home/smarton/fasth3/data/t1334/jit` (hard links to task 1324's cache files
+plus job 750's new kernels) was deleted at 07:50 PST (ledger #7403); the folder is 5.6 G, the kept lossless
+frames (ledger #7379, to 2026-12-12). A later job of this task's scripts links its cache again: delete
+`/home/smarton/fasth3/data/t1334/jit.linked` first so `prep1334.sh` does it.
+
+For order o497 (07:38 PST Update): only the first+last 4+3 arm touches it. Its measured split and the gap to
+8.0 s are in the hand-off (11.77 s a clip; steps 9.53, decode 1.29, picture encode 0.37, sound 0.36). No job
+was added for it.
