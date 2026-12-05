@@ -1085,6 +1085,8 @@ class Prefill:
                 lg = self.logits_last(r, S)
             ttnn.synchronize_device(self.mesh)
             self.timing.setdefault("chunks", []).append((S, time.time() - t0))
+            if os.environ.get("QWEN4_PF_PROGRESS"):  # long runs: a line per chunk (job hang watchdogs)
+                print(f"[prefill] chunk at {carry.pos} rows {S}: {time.time() - t0:.3f} s", flush=True)
             for t in r:
                 ttnn.deallocate(t)
             if self.qsa_ext is not None and hasattr(self.qsa_ext, "release"):

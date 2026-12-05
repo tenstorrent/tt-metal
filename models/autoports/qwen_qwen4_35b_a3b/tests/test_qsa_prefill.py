@@ -580,7 +580,7 @@ def run_rand(ttnn, mesh, args):
     ok = True
     raw = [[] for _ in range(4)]
     checks = []
-    for n in chunks:
+    for ci, n in enumerate(chunks):
         Sp = (n + 31) // 32 * 32
         xc = torch.zeros(Sp, 2048)
         xc[:n] = x[p0 : p0 + n]
@@ -591,9 +591,12 @@ def run_rand(ttnn, mesh, args):
         for c, t in enumerate(xw_rk(ttnn, qp, n)):
             raw[c].append(t)
         rows = sorted(set([0, n - 1, n // 2] + torch.randint(0, n, (13,), generator=g).tolist()))
-        dsel = dev_selection(ttnn, qp, n)
-        att = [torch.cat([chips(ttnn, o)[c].float().reshape(4, -1, 256) for o in qp.dbg["attn"]], 1) for c in range(4)]
-        checks.append((p0, rows, [dsel[i] for i in rows], [a[:, rows].permute(1, 0, 2) for a in att]))
+        if not args.rand_check_last or ci >= len(chunks) - args.rand_check_last:  # (long contexts: the last chunks)
+            dsel = dev_selection(ttnn, qp, n)
+            att = [torch.cat([chips(ttnn, o)[c].float().reshape(4, -1, 256) for o in qp.dbg["attn"]], 1)
+                   for c in range(4)]  # fmt: skip
+            checks.append((p0, rows, [dsel[i] for i in rows], [a[:, rows].permute(1, 0, 2) for a in att]))
+        print(f"rand chunk {ci} at {p0} (n {n}) done", flush=True)
         p0 += n
     raw = [torch.cat(r) for r in raw]
     worst_p, worst_r, n_sel, n_self, n_eq, bad = 1.0, 0.0, 0, 0, 0, 0
@@ -822,6 +825,7 @@ def main():
         "--long-cmp", type=int, default=0, help="QSA_PF_LONG == in-L1 select / mask bitwise up to this context"
     )
     ap.add_argument("--long-chunk", type=int, default=8192, help="--long-cmp chunk rows")
+    ap.add_argument("--rand-check-last", type=int, default=0, help="--rand: check only the last N chunks (0 = all)")
     ap.add_argument("--padded", action="store_true", help="golden: bucketed lengths (N=1000 in 1024, 3000 in 4096)")
     ap.add_argument("--tie", action="store_true", help="random case with exact score ties")
     ap.add_argument("--kpaths", nargs="*", default=["11"],
