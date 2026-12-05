@@ -337,24 +337,30 @@ def main():
     part = lambda f: {a: float(np.mean([f(sec[a][s]) for s in ws])) if ws else float("nan") for a in (CAND, OFF)}
     sm, fu = part(lambda q: sum(q["step_s"][:8])), part(lambda q: sum(q["step_s"][8:]))
     up, res = part(lambda q: q.get("upscaler_s") or 0.0), part(lambda q: q.get("residue_s") or 0.0)
+    # the upscaler runs inside the first full forward's step time; the denoise section holds a little beyond its steps
+    dn = part(lambda q: q["sections_s"]["denoising"] - sum(q["step_s"]))
+    steady = part(lambda q: float(np.mean(q["step_s"][9:])))
+    setup = part(lambda q: q["step_s"][8] - float(np.mean(q["step_s"][9:])) - (q.get("upscaler_s") or 0.0))
     st = {k: part(lambda q, k=k: q["sections_s"][k]) for k in ("encoder", "vae_encode", "audio", "vae")}
     tot = part(lambda q: q["render_s"])
     load = both(lambda a, s: rec(a, s).get("host", {}).get("load1", float("nan")))
     r6 = bool(ws) and all(S[CAND][s] - S[OFF][s] <= 0.20 for s in ws)
     T["rows"]["R6"] = {"render_s": S, "warm_seeds": ws, "small_forwards_s": sm, "full_forwards_s": fu, "upscaler_s": up, "stages_s": st,
-                       "residue_s": res, "mean_render_s": tot, "load1": load}  # fmt: skip
+                       "residue_s": res, "denoise_rest_s": dn, "steady_full_forward_s": steady, "full_setup_s": setup, "mean_render_s": tot, "load1": load}  # fmt: skip
     T["holds"]["R6"] = r6
     L.append(f"R6 seconds a clip (render_s, this job's own; warm clips: seeds {ws}): {CAND} {tot[CAND]:.2f} | {OFF} {tot[OFF]:.2f}, "
              f"{tot[CAND] - tot[OFF]:+.2f} s in the mean; per seed {CAND} {fmt(S[CAND])} | {OFF} {fmt(S[OFF])}; largest rise on a warm seed "
              f"{max([S[CAND][s] - S[OFF][s] for s in ws], default=float('nan')):+.2f} s -> {word(r6)} (at most 0.20 s above off on every warm seed)")  # fmt: skip
     for a in (CAND, OFF):
         stages = sum(st[k][a] for k in st)
-        L.append(f"  {a} clip split, mean of the warm clips: 8 small forwards {sm[a]:.2f} + upscaler {up[a]:.2f} + 3 full forwards {fu[a]:.2f} "
+        L.append(f"  {a} clip split, mean of the warm clips: 8 small forwards {sm[a]:.2f} + 3 full forwards {fu[a]:.2f} (3 x {steady[a]:.3f} "
+                 f"+ upscaler {up[a]:.2f} + set-up {setup[a]:.2f}, both in the first one) + rest of the denoise loop {dn[a]:.2f} "
                  f"+ stages {stages:.2f} (text {st['encoder'][a]:.2f}, picture encode {st['vae_encode'][a]:.2f}, sound {st['audio'][a]:.2f}, "
-                 f"decode {st['vae'][a]:.2f}) + not assigned {res[a]:.2f} = {sm[a] + up[a] + fu[a] + stages + res[a]:.2f} of {tot[a]:.2f} s; "
+                 f"decode {st['vae'][a]:.2f}) + not assigned {res[a]:.2f} = {sm[a] + fu[a] + dn[a] + stages + res[a]:.2f} of {tot[a]:.2f} s; "
                  f"host load {fmt(load[a], 0)}")  # fmt: skip
-    L.append(f"  what the held rows cost: the 3 full forwards {fu[CAND] - fu[OFF]:+.2f} s, the 8 small forwards {sm[CAND] - sm[OFF]:+.2f} s "
-             f"(as served in both arms)")  # fmt: skip
+    L.append(f"  what the held rows cost: a steady full forward {steady[CAND] - steady[OFF]:+.3f} s (x 3 = {3 * (steady[CAND] - steady[OFF]):+.2f} s), "
+             f"the first full forward's set-up {setup[CAND] - setup[OFF]:+.2f} s, the upscaler {up[CAND] - up[OFF]:+.2f} s, "
+             f"the 8 small forwards {sm[CAND] - sm[OFF]:+.2f} s (as served in both arms: timing noise)")  # fmt: skip
 
     T["line"] = "HOLD" if all(T["holds"].values()) else "DO NOT HOLD"
     L.append(f"the seven rows {T['line']} on seeds {seeds} ({', '.join(k + (' ok' if v else ' fails') for k, v in sorted(T['holds'].items()))})")
