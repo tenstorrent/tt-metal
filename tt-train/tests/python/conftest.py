@@ -193,6 +193,29 @@ def _fresh_device_mesh(
         _restore_mgd_path(previous_mgd)
 
 
+@contextlib.contextmanager
+def _fresh_metal_env(shape: Sequence[int], *, what: str) -> Iterator[None]:
+    """A new ``MetalEnv`` for code that opens a ``shape`` mesh itself (a training job, say), set up as
+    ``_fresh_device_mesh`` sets it up (skipped on too small a host, pointed at the bundled mesh graph descriptor for
+    ``shape``) but with no mesh opened; released on exit, after the code under test closed its mesh."""
+    _skip_if_host_too_small(shape, what)
+    previous_mgd = os.environ.get(_MGD_ENV)
+    mgd = _bundled_mgd(_detect_arch(), shape)
+    if mgd and not previous_mgd:
+        os.environ[_MGD_ENV] = mgd
+    try:
+        # A MetalEnv reads TT_MESH_GRAPH_DESC_PATH only when it is created.
+        _release_metal_env()
+        try:
+            yield
+        except BaseException:
+            _release_metal_env_quietly()
+            raise
+        _release_metal_env()
+    finally:
+        _restore_mgd_path(previous_mgd)
+
+
 @pytest.fixture(scope="session")
 def skip_if_host_too_small():
     """``skip_if_host_too_small(shape, what)`` -- see ``_skip_if_host_too_small``."""
@@ -222,6 +245,15 @@ def fresh_device_mesh():
     Session-scoped so fixtures of any scope can request it.
     """
     return _fresh_device_mesh
+
+
+@pytest.fixture(scope="session")
+def fresh_metal_env():
+    """``with fresh_metal_env(shape, what=...):`` -- see ``_fresh_metal_env``.
+
+    Session-scoped so fixtures of any scope can request it.
+    """
+    return _fresh_metal_env
 
 
 # ---------------------------------------------------------------------------
