@@ -63,7 +63,7 @@ Both API versions run the same test cases but use different underlying implement
 | NOC API Latency             | 700-706                         | Measures latency (cycles) of NOC API calls using dataflow 2.0 API.         |
 | NOC Estimator               | 800-817                         | Comprehensive bandwidth sweeps for NOC estimation across all patterns and mechanisms.    |
 | Quasar Addrgen              | 900-909                         | Quasar-only: example kernels exercising the hardware address generator (1D/2D/face/interleaved). |
-| Quasar IDMA                 | 910-911                         | Quasar-only: example kernels exercising the IDMA engine (basic linear copy and 1D strided). |
+| Quasar IDMA                 | 911                             | Quasar-only: example kernel exercising the IDMA engine (1D strided copy).                |
 | Quasar Narrow-Row Untilize  | 918                             | Quasar-only: narrow-row pack-untilize the HW packer cannot express — stock whole-tile untilize followed by an iDMA gather that compacts each row. Verified against the NOC-read-per-row workaround it replaces. |
 
 
