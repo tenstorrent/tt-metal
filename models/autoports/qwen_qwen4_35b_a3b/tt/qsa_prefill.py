@@ -159,9 +159,14 @@ class QsaPrefill:
         self.ck_mm = ttnn.init_device_compute_kernel_config(mesh.arch(), math_fidelity=ttnn.MathFidelity.HiFi4,
                                                             math_approx_mode=False, fp32_dest_acc_en=True,
                                                             packer_l1_acc=True)  # fmt: skip
-        self.ck_sdpa = ttnn.init_device_compute_kernel_config(mesh.arch(), math_fidelity=ttnn.MathFidelity.HiFi2,
-                                                              math_approx_mode=False, fp32_dest_acc_en=True,
-                                                              packer_l1_acc=False)  # fmt: skip
+        # SDPA accuracy-for-speed switches (opt-in; 32K bounds qsa_pf_sdpa2: SDPA 57.5 ms -> 36.4 with a bf16 DEST,
+        # 36.7 with exp approx; the fp32 DEST runs the op's legacy compute-bound kernel):
+        #   QSA_PF_SDPA_FP32ACC=0    bf16 DEST (the op's streaming kernel)
+        #   QSA_PF_SDPA_EXPAPPROX=1  approximate exp in the softmax
+        self.sdpa_exp_approx = os.environ.get("QSA_PF_SDPA_EXPAPPROX", "0") == "1"
+        self.ck_sdpa = ttnn.init_device_compute_kernel_config(
+            mesh.arch(), math_fidelity=ttnn.MathFidelity.HiFi2, math_approx_mode=False,
+            fp32_dest_acc_en=os.environ.get("QSA_PF_SDPA_FP32ACC", "1") == "1", packer_l1_acc=False)  # fmt: skip
         self._plan_key = None
         # allocated here (before any decode trace capture), not lazily inside a call: persistent tensors only
         self._dummy_t = self._rep(torch.zeros(1, 16, dtype=torch.int32), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
@@ -761,7 +766,8 @@ class QsaPrefill:
                 bm[0, 0, i, : pm // kc_ + 1] = 1
             pc = ttnn.SDPAProgramConfig(compute_with_storage_grid_size=ttnn.CoreCoord(self.gx, self.gy),
                                         q_chunk_size=qc, k_chunk_size=kc_,
-                                        exp_approx_mode=bool(self.bound.get("sdpa_exp_approx")))  # fmt: skip
+                                        exp_approx_mode=self.sdpa_exp_approx
+                                        or bool(self.bound.get("sdpa_exp_approx")))  # fmt: skip
             qq = ttnn.slice(q16, (0, 0, c0, 0), (1, 4, c0 + n, 256))
             if self.bound.get("sdpa") in ("causal", "nomask_full"):  # timing bounds only
                 o = ttnn.transformer.scaled_dot_product_attention(

@@ -679,6 +679,11 @@ def run_time(ttnn, mesh, args):
                 ("BOUND SDPA K/V cut, bf16 DEST (no fp32 acc)", dict(kslice=True, sdpa_ck=("HiFi2", False))),
                 ("BOUND SDPA K/V cut, LoFi + bf16 DEST", dict(kslice=True, sdpa_ck=("LoFi", False))),
                 ("BOUND SDPA K/V cut, exp approx", dict(kslice=True, bound={"sdpa_exp_approx": True})),
+                (
+                    "BOUND SDPA K/V cut, bf16 DEST + exp approx",
+                    dict(kslice=True, sdpa_ck=("HiFi2", False), bound={"sdpa_exp_approx": True}),
+                ),
+                ("BOUND SDPA, bf16 DEST (no K/V cut)", dict(sdpa_ck=("HiFi2", False))),
             ]
         if args.bounds:  # timing bounds (outputs wrong): which part of select + mask / SDPA costs what
             variants += [("BOUND selt: no selection (mask tiles only)", dict(bound={"selt_phase": 1})),
