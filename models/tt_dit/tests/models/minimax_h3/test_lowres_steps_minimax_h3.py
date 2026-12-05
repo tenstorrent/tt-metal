@@ -140,7 +140,8 @@ def _run_lowres(
     pipeline, scheduler, audio_scheduler, layout=None, width=WIDTH, frames=FRAMES, height=HEIGHT, condition=None, **job
 ):
     """`_denoise_lowres` on a request's noise, behind the full-size `condition` rows of a frame job; `job` is what
-    only such a job passes."""
+    only such a job passes. With what it returns, whether `_first_pass` said the stage the request asked for does
+    not run."""
     layout = layout or _layout(height, width, frames=frames)
     noise = torch.randn(
         (frames * (height // 2) * (width // 2), CHANNELS * 4), generator=torch.Generator().manual_seed(2)
@@ -148,6 +149,8 @@ def _run_lowres(
     if condition is not None:
         noise = torch.cat([condition, noise])
     audio = torch.zeros((AUDIO_LATENTS * MINIMAX_H3_AUDIO_CHANNELS, 3))
+    steps = scheduler.num_inference_steps
+    stage = pipeline._first_pass(layout, steps, frames, height, width, job.get("lowres_condition_rows"))
     result = pipeline._denoise_lowres(
         "transformer",
         layout,
@@ -162,8 +165,9 @@ def _run_lowres(
         AUDIO_LATENTS,
         None,
         **job,
+        stage=stage,
     )
-    return layout, noise, audio, result
+    return layout, noise, audio, (*result, isinstance(stage, str))
 
 
 def _condition_rows(anchors, seed=3):
@@ -473,6 +477,18 @@ def test_the_refine_noise_is_drawn_on_the_host_while_the_first_pass_runs(monkeyp
     assert torch.equal(made[0][0], patchify_video_latents(noise, PATCH))
 
 
+def _refine_draws(monkeypatch) -> list:
+    """The refine-noise draws of the requests that follow: the latent shape each one asked for."""
+    draws, draw = [], MiniMaxH3Pipeline._refine_noise
+
+    def refine_noise(self, seed, *shape):
+        draws.append(shape)
+        return draw(self, seed, *shape)
+
+    monkeypatch.setattr(MiniMaxH3Pipeline, "_refine_noise", refine_noise)
+    return draws
+
+
 RECIPE = {LOWRES_SCALE_ENV: "2/3", LOWRES_UPSCALE_ENV: "learned", REFINE_STEPS_ENV: "3"}  # and its forwards
 NOT_ON_GRID = "2/3 of this size is not a smaller one on the patch grid"
 NO_SPLIT = "the target's 42 latent rows do not split over the mesh's 4 rows"
@@ -495,11 +511,11 @@ def test_the_recipe_runs_at_every_length_of_a_web_size_or_says_why_not(monkeypat
 
 @pytest.mark.parametrize(("size", "reason"), [((1536, 672), NO_SPLIT), ((1024, 768), NOT_ON_GRID)])
 def test_a_recipe_request_at_a_shape_the_recipe_cannot_run_renders_one_pass(monkeypatch, size, reason):
-    lines = []
+    lines, refine_draws = [], _refine_draws(monkeypatch)
     asked = RECIPE | {LOWRES_STEPS_ENV: "4"}
     encoded, stages, _draws = _frame_request(monkeypatch, asked, size=size, seconds=5, log=lines)
 
-    assert encoded == [[size]]  # one encode, at the canvas size
+    assert encoded == [[size]] and not refine_draws  # one encode, at the canvas size, and no noise for a second pass
     ((_layout, _video, kwargs),) = stages  # one denoise: the request's forwards at full size, and no refine pass
     assert kwargs["forwards"] == 4 and not kwargs["after_lowres"] and not kwargs["keep_prompt"]
     (line,) = (line for line in lines if "low-res" in line or "upscale" in line or "refine" in line)
@@ -511,11 +527,12 @@ def test_a_request_for_the_refine_pass_alone_gets_it_unless_a_default_stage_did_
     """With no first stage asked, the request's forwards and then the refine pass. Where `LOWRES_DEFAULTS` gives the
     request a stage, which a frame job does not run, the log line's one pass is what renders."""
     monkeypatch.setattr(ttnn, "deallocate", lambda tensor: None)  # the prompt is a stand-in
-    lines = []
+    lines, refine_draws = [], _refine_draws(monkeypatch)
     _encoded, stages, _draws = _frame_request(monkeypatch, {REFINE_STEPS_ENV: "3"}, weights=weights, log=lines)
 
     assert [kwargs["forwards"] for _layout, _video, kwargs in stages] == forwards
     assert sum("one pass at full size" in line for line in lines) == (weights is not None)
+    assert len(refine_draws) == len(forwards) - 1  # the pass's noise is drawn only where the pass runs
 
 
 def test_lowres_stage_pdd_heads(monkeypatch):

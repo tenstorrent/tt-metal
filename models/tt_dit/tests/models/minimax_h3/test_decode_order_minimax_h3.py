@@ -159,20 +159,20 @@ def test_a_listed_job_asked_as_grid_points_decodes_at_32(monkeypatch):
     VAE's own. So does the listed job once a low-res stage or a refine pass runs beside its forwards."""
     monkeypatch.setattr(ttnn, "deallocate", lambda tensor: None)  # the refine case frees its stand-in prompt
 
-    def lowres(pipeline, left=lambda scheduler: SimpleNamespace(num_inference_steps=2)):
+    def lowres(pipeline, left=lambda scheduler: SimpleNamespace(num_inference_steps=2), stage=(2, 32, 56)):
         # a low-res stage ran: the schedule that is left is a new one
+        pipeline._first_pass = lambda *request: stage
         pipeline._denoise_lowres = (
-            lambda transformer, layout, embeds, video, audio, scheduler, audio_scheduler, *rest: (
+            lambda transformer, layout, embeds, video, audio, scheduler, audio_scheduler, *rest, stage: (
                 video,
                 audio,
                 left(scheduler),
                 audio_scheduler,
-                False,
             )
         )
 
     def refine(pipeline):  # no low-res stage, so the whole schedule runs, and a refine pass after it
-        lowres(pipeline, left=lambda scheduler: scheduler)
+        lowres(pipeline, left=lambda scheduler: scheduler, stage=None)
         pipeline._refine_schedulers = lambda: ("video schedule", "audio schedule")
         pipeline._refine_noise = lambda *shape: None
         pipeline._denoise_refine = lambda transformer, layout, embeds, video, *rest, **kwargs: video

@@ -3125,8 +3125,18 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         with self._track_cache_misses(on_event, "denoising"):
             whole_schedule = scheduler
             refine = self._refine_schedulers()
-            if refine is not None and self._warming:
-                refine = None  # warm-up runs no refine pass: its forwards are a job's dense ones
+            first_pass = self._first_pass(
+                layout,
+                scheduler.num_inference_steps,
+                num_latent_frames,
+                latent_height,
+                latent_width,
+                lowres_condition_rows,
+            )
+            if refine is not None and (self._warming or isinstance(first_pass, str)):
+                # Warm-up runs no refine pass: its forwards are a job's dense ones. Nor does a request whose first
+                # pass does not run (`_denoise_lowres` logs why): it is one pass, and no noise is drawn for a second.
+                refine = None
             if refine is not None:
                 # The pass's noise hangs on the seed alone: a host thread draws it while the passes before it run.
                 beside = ThreadPoolExecutor(1, "h3_refine_noise")
@@ -3134,7 +3144,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                     self._refine_noise, seed, num_latent_frames, latent_height, latent_width, num_audio_latents
                 )
                 beside.shutdown(wait=False)  # the thread ends with the draw
-            video_rows, audio_rows, scheduler, audio_scheduler, no_lowres = self._denoise_lowres(
+            video_rows, audio_rows, scheduler, audio_scheduler = self._denoise_lowres(
                 transformer,
                 layout,
                 prompt_embeds,
@@ -3150,9 +3160,8 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                 sampler_noise,
                 keyframe_anchors,
                 lowres_condition_rows,
+                stage=first_pass,
             )
-            if no_lowres:
-                refine = None  # the first pass the request asked for did not run (its log line says why): one pass
             video_rows, audio_rows = self._denoise(
                 transformer,
                 layout,
@@ -4223,6 +4232,21 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                 reason = str(error)
         return reason or (steps, int(lowres_height), int(lowres_width))
 
+    def _first_pass(
+        self,
+        layout: MiniMaxH3PackedSequence,
+        total: int,
+        num_latent_frames: int,
+        latent_height: int,
+        latent_width: int,
+        lowres_condition_rows: torch.Tensor | None,
+    ) -> tuple[int, int, int] | str | None:
+        """`_lowres_stage` for this request's rows: a stage does not run on condition rows that have no low-res form
+        (`ref2va`, a frame job that did not ask for the stage itself), and that is its reason then."""
+        stage = self._lowres_stage(total, num_latent_frames, latent_height, latent_width)
+        no_form = layout.num_condition_audio_rows or (layout.num_condition_video_rows and lowres_condition_rows is None)
+        return "its reference rows have no low-res form" if isinstance(stage, tuple) and no_form else stage
+
     @staticmethod
     def _no_lowres(num_latent_frames: int, latent_height: int, latent_width: int, reason: str) -> str:
         """The one log line of a request whose low-res first stage does not run."""
@@ -4246,10 +4270,11 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         sampler_noise: torch.Generator | None = None,
         keyframe_anchors: Sequence[str] = (),
         lowres_condition_rows: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor, MiniMaxH3Scheduler, MiniMaxH3Scheduler, bool]:
-        """The first forwards at the low resolution `_lowres_stage` gives for this request, then the hand-off to
-        full resolution. Returns the rows, the schedules for the steps that are left, and whether the request asked
-        for a stage that did not run.
+        *,
+        stage: tuple[int, int, int] | str | None,
+    ) -> tuple[torch.Tensor, torch.Tensor, MiniMaxH3Scheduler, MiniMaxH3Scheduler]:
+        """The first forwards at the low resolution of `stage`, which is what `_first_pass` gives for this request,
+        then the hand-off to full resolution. Returns the rows and the schedules for the steps that are left.
 
         The video's last low-res step lands on its clean estimate, which is upscaled and re-noised to the sigma of
         the next step; the audio rows keep stepping through their own schedule, whatever the video's resolution.
@@ -4258,17 +4283,11 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         (`ref2va`, a frame job that did not ask for the stage itself) is returned as it came, with the log line
         of a stage that does not run.
         """
-        total = scheduler.num_inference_steps
-        stage = self._lowres_stage(total, num_latent_frames, latent_height, latent_width)
-        if stage is None:
-            return video_rows, audio_rows, scheduler, audio_scheduler, False
-        num_cond = layout.num_condition_video_rows
-        no_form = layout.num_condition_audio_rows or (num_cond and lowres_condition_rows is None)
-        if isinstance(stage, tuple) and no_form:
-            stage = "its reference rows have no low-res form"
         if isinstance(stage, str):
             self._log(self._no_lowres(num_latent_frames, latent_height, latent_width, stage))
-            return video_rows, audio_rows, scheduler, audio_scheduler, True
+        if not isinstance(stage, tuple):
+            return video_rows, audio_rows, scheduler, audio_scheduler
+        total, num_cond = scheduler.num_inference_steps, layout.num_condition_video_rows
         steps, *lowres_size = stage
         patch_size = self.patch_size
         self._log(f"low-res first stage: {steps} of {total} forwards at latent {lowres_size[0]}x{lowres_size[1]}")
@@ -4326,7 +4345,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             upscaler=self._learned_upscale,
         )
         video_rows = torch.cat([video_rows[:num_cond], handoff])
-        return video_rows, audio_rows, scheduler.window(steps, total), audio_scheduler.window(steps, total), False
+        return video_rows, audio_rows, scheduler.window(steps, total), audio_scheduler.window(steps, total)
 
     def _step_cache_serves(self) -> bool:
         """Whether the cache serves this pipeline's denoise: bucketed, untraced, on one host. The cache decides each
