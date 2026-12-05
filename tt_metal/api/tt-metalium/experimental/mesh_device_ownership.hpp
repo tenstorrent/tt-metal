@@ -23,8 +23,7 @@ namespace experimental {
 /// Throws if `coord` has the wrong number of dimensions or lies outside the mesh shape.
 ///
 /// In a job that is not split into sub-contexts, the rank can be used as is in the current communicator
-/// (DistributedContext::get_current_world()); in a split job (TT_RUN_SUBCONTEXT_ID) it is not translated to that
-/// communicator's ranks (see the TODO in MeshDeviceImpl::coowner_context).
+/// (DistributedContext::get_current_world()). Throws in a job split into sub-contexts (TT_RUN_SUBCONTEXT_ID).
 distributed::multihost::Rank get_owner_rank(
     const distributed::MeshDevice& mesh_device, const distributed::MeshCoordinate& coord);
 

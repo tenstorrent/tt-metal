@@ -1745,8 +1745,8 @@ void py_module(nb::module_& mod) {
             call it together.
 
             In a job that is not split into sub-contexts, the rank can be used as is in the
-            current communicator (the one ``distributed_context_get_rank`` reports on); in a
-            split job (``TT_RUN_SUBCONTEXT_ID``) it is not translated to that communicator's ranks.
+            current communicator (the one ``distributed_context_get_rank`` reports on). Throws
+            in a job split into sub-contexts (``TT_RUN_SUBCONTEXT_ID``).
 
             Experimental API; may change.
 
@@ -1759,7 +1759,7 @@ void py_module(nb::module_& mod) {
 
             Raises:
                 RuntimeError: If ``mesh_coord`` has the wrong number of dimensions or is outside
-                    the mesh's shape.
+                    the mesh's shape, or if the job is split into sub-contexts.
         )doc");
     ttnn::pipeline_module::bind_blitz_decode_pipeline(m_experimental);
     ttnn::pipeline_module::bind_pipeline_builder(m_experimental);
