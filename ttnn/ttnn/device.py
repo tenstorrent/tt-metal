@@ -240,6 +240,47 @@ def get_memory_view(device, buffer_type):
     return ttnn._ttnn.device.GetMemoryView(device, buffer_type)
 
 
+@contextlib.contextmanager
+def experimental_memory_owner(owner: str):
+    """Experimental: attribute device buffers allocated on this thread inside the block to ``owner``.
+
+    Use it to tell apart the memory of several models (or other workloads) that share one device in one process.
+    Scopes nest; the innermost owner wins. Attribution is recorded when a buffer is allocated, including buffers that
+    operations allocate internally, and dropped when it is freed. Query with
+    :func:`experimental_get_memory_usage_by_owner`.
+
+    The owner belongs to the thread, not to an asyncio task. Do not ``await`` (or otherwise let other code on the same
+    thread run) inside the block: another task that opens its own scope meanwhile would take over the owner, and the
+    scopes would close out of order. Closing out of order raises ``RuntimeError`` and closes both scopes.
+
+    Example:
+        >>> with ttnn.experimental_memory_owner("llama"):
+        ...     model = load_model(device)
+    """
+    scope_id = ttnn._ttnn.device.push_memory_owner(owner)
+    try:
+        yield
+    finally:
+        ttnn._ttnn.device.pop_memory_owner(scope_id)
+
+
+def experimental_current_memory_owner() -> str:
+    """Experimental: the owner set on this thread by :func:`experimental_memory_owner`, or ``""`` when none is set."""
+    return ttnn._ttnn.device.current_memory_owner()
+
+
+def experimental_get_memory_usage_by_owner(device):
+    """Experimental: the live device buffers of ``device`` grouped by owner and buffer type.
+
+    Each entry has ``owner`` (``""`` for buffers allocated with no owner set), ``buffer_type``, ``num_buffers``,
+    ``total_bytes`` (summed over all banks) and ``bytes_per_bank`` (the owner's largest footprint in any one bank:
+    per core for L1, per channel for DRAM). Buffers from the global allocator, the active sub-device manager's
+    allocators and each chip's own allocator (per-core L1 buffers) are included. A buffer on a multi-chip mesh counts
+    once, with its size on one chip.
+    """
+    return ttnn._ttnn.device.get_memory_usage_by_owner(device)
+
+
 def get_allocator_base_address(device, buffer_type):
     """Return the lowest address (bytes) of the given allocator region.
 
