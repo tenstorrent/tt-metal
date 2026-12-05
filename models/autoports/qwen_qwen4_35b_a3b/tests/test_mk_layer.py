@@ -220,6 +220,16 @@ def run(args):
                     stream = GrStream(mesh, B, glue[: Layout(B).NG])
                     if qsa:
                         qst, qt, geo, npos = qsa_tensors(mesh, lw, cache, B, args.steps + args.rows_steps)
+                        if args.stale_tail:  # a slot's previous occupant: garbage in the tail rows past the count
+                            g_ = torch.Generator().manual_seed(77)
+                            tls = []
+                            for c_ in range(4):
+                                tl_ = qst.read(qt, "tail")[c_].float().reshape(32, 4, 128)
+                                tl_[:, npos % 4 :] = torch.randn(32, 4 - npos % 4, 128, generator=g_) * 3
+                                tls.append(tl_.reshape(32, 512))
+                            qst.write(qt, "tail", tls)
+                            print(f"stale tail: rows {npos % 4}..3 of every slot's tail = garbage (n = {npos})",
+                                  flush=True)  # fmt: skip
                         h = build_qsa_layer(mesh, lw, B, stream, qt, **geo, wdtype=args.wdtype,
                                             xp_wdtype=args.xp_wdtype, moe_ids=ids, tiny=args.tiny)  # fmt: skip
                         st = None
@@ -510,6 +520,7 @@ def main():
     p.add_argument("--B", type=int, nargs="+", default=[1, 8])
     p.add_argument("--steps", type=int, default=8)
     p.add_argument("--rows-steps", type=int, default=0, help="extra steps after the golden ones: identical-rows check")
+    p.add_argument("--stale-tail", action="store_true", help="QSA: tail rows past the count hold garbage (slot reuse)")
     p.add_argument("--neighbors", action="store_true", help="rows 1.. active with random contents; only row 0 checked")
     p.add_argument("--row0-out", default=None, help="save row 0's stream rows per step (torch file, keyed by case)")
     p.add_argument("--row0-ref", default=None, help="compare row 0 bitwise with a --row0-out file of another run")
