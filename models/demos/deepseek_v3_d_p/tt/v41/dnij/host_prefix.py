@@ -36,6 +36,13 @@ ENV_DEVCACHE = "DNIJ_RESTORE_DEVCACHE_MIB"
 # chunks: issue 129 ms, sync 0 in serving). DNIJ_CAPTURE_DEFER=1: the tap keeps an on-device clone and the reads happen after the whole
 # chunk is issued. The bytes captured are the same rows (a device copy, then the same read). 0 = as before.
 ENV_CAPDEFER = "DNIJ_CAPTURE_DEFER"
+# DS41F-0178 (12-05) batched capture read-back (needs DNIJ_CAPTURE_DEFER=1): the deferred capture still read its 8 clones one
+# blocking to_torch at a time, then each window layer's ring owners one blocking to_torch per chip (py-spy on the serving
+# runner: 44 + 9 ms a captured chunk, each read a command-queue round trip). DNIJ_CAPTURE_BATCH=1: every one of those reads is
+# ENQUEUED (non-blocking cpu_shards of the same shards: the clones' first device, each ring's owner chips), the mesh is
+# synchronized ONCE, and the same host rows are assembled from them. 0 = as before. DNIJ_CAPTURE_BATCH_CHECK=1 (device tests):
+# each batched piece is compared with the old path's read of the same device tensor, and a mismatch raises.
+ENV_CAPBATCH, ENV_CAPBATCH_CHECK = "DNIJ_CAPTURE_BATCH", "DNIJ_CAPTURE_BATCH_CHECK"
 ENV_PROFILE = (
     "DNIJ_RESTORE_PROFILE"  # 1: fenced per-stage restore timings, one log line a restore (diagnosis only: adds syncs)
 )
@@ -259,6 +266,10 @@ class HostPrefix:
         self.pending = {}  # slot -> the last restored chunk's deferred window work (ENV_DEFER)
         self.deferred = {"dropped": 0, "materialized": 0}
         self._capdefer = _flag(ENV_CAPDEFER, "0")
+        self._capbatch = _flag(ENV_CAPBATCH, "0")
+        if self._capbatch and not self._capdefer:
+            raise ValueError(f"{ENV_CAPBATCH}=1 batches the deferred capture's reads: it needs {ENV_CAPDEFER}=1")
+        self._capbatch_check = _flag(ENV_CAPBATCH_CHECK, "0")
         self.capture_dev = {}
         mib = int(os.environ.get(ENV_DEVCACHE, "0"))
         self.devcache = _DevCache(mib << 20) if mib > 0 else None
@@ -398,6 +409,13 @@ class HostPrefix:
                 self.capture = {} if entry is None and self.store.no_chunks is None else None
                 self.flush(slot)
                 rt._compute(inp, kv, slot, start, end, last, burst_last)
+                if self.capture is not None and self._capbatch:
+                    parts = self._capture_batched(kv, slot, end)
+                    if parts is None:
+                        return False  # cannot vouch for a complete private carry
+                    self.store.put(h, parent, start, end, ids, parts, stamp)
+                    self.chain[slot] = (end, h, stamp)
+                    return hit
                 if self.capture_dev:
                     self._drain_capture()
                 if self.capture is not None:
@@ -416,6 +434,38 @@ class HostPrefix:
             if self.capture_dev:
                 self._drain_capture(keep=False)
             self.capture = None
+
+    def _capture_batched(self, kv, slot, end):
+        """ENV_CAPBATCH: the record's pieces, in ``run``'s order (each source's ckv and key rows, then each window layer's
+        last 192 ring rows in natural order), from enqueued reads and ONE mesh synchronize. None if a window layer cannot
+        vouch for its private carry (nothing read; run's finally frees the clones)."""
+        rt = self.rt
+        st = rt.inner.state(kv.their, slot)
+        wins = []
+        for i in rt.layer_ids:
+            if i not in rt.decoder_set:
+                c = st.window[i]
+                if c.snap_missing is not None or not c.ring.holds(end - 192, end):
+                    return None
+                wins.append(c)
+        pend = {}
+        for key, t in self.capture_dev.items():
+            (pend[key],) = t.cpu_shards([t.device_coords()[0]], blocking=False)  # (get_device_tensors(t)[0]'s shard)
+        fins = [c._ring_natural_start(end - 192, end) for c in wins]
+        ttnn.synchronize_device(rt.mesh_device)  # (every read above is complete after this)
+        for key, hst in pend.items():
+            self.capture[key] = ttnn.to_torch(hst).clone()
+        rings = [f() for f in fins]
+        if self._capbatch_check:
+            for key, t in self.capture_dev.items():
+                if not torch.equal(ttnn.to_torch(ttnn.get_device_tensors(t)[0]), self.capture[key]):
+                    raise RuntimeError(f"host prefix batched capture: piece {key} differs from the blocking read")
+            for n, (c, r) in enumerate(zip(wins, rings)):
+                if not torch.equal(c._ring_natural(end - 192, end), r):
+                    raise RuntimeError(
+                        f"host prefix batched capture: window layer #{n}'s ring differs from the blocking read"
+                    )
+        return [self.capture[i, k] for i in rt.sources for k in ("ckv", "key")] + rings
 
     def _upload_one(self, part):
         """The old path's upload of one piece: its own replicated from_torch."""
