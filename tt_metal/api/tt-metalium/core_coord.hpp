@@ -13,3 +13,11 @@
 #endif
 
 #include <tt-metalium/vocabulary/core_coord.hpp>  // IWYU pragma: export
+
+inline int ctidy_ab_probe(int x) {
+    if (x) {
+        return 1;
+    } else {
+        return 2;
+    }
+}
