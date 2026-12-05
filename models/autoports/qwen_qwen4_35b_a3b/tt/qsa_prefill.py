@@ -165,11 +165,12 @@ class QsaPrefill:
         self.ck_mm = ttnn.init_device_compute_kernel_config(mesh.arch(), math_fidelity=ttnn.MathFidelity.HiFi4,
                                                             math_approx_mode=False, fp32_dest_acc_en=True,
                                                             packer_l1_acc=True)  # fmt: skip
-        # SDPA accuracy-for-speed switches (opt-in; 32K bounds qsa_pf_sdpa2: SDPA 57.5 ms -> 36.4 with a bf16 DEST,
+        # SDPA accuracy-for-speed switches (32K bounds qsa_pf_sdpa2: SDPA 57.5 ms -> 36.4 with a bf16 DEST,
         # 36.7 with exp approx; the fp32 DEST runs the op's legacy compute-bound kernel):
-        #   QSA_PF_SDPA_FP32ACC=0    bf16 DEST (the op's streaming kernel)
-        #   QSA_PF_SDPA_EXPAPPROX=1  approximate exp in the softmax
-        self.sdpa_exp_approx = os.environ.get("QSA_PF_SDPA_EXPAPPROX", "0") == "1"
+        #   QSA_PF_SDPA_FP32ACC=0    bf16 DEST (the op's streaming kernel; opt-in)
+        #   QSA_PF_SDPA_EXPAPPROX    approximate exp in the softmax; default 1 (strict A/B reasoning + agentic and
+        #                            prefill-built long2 at v1, long + long2 pooled within the long rule); 0 restores
+        self.sdpa_exp_approx = os.environ.get("QSA_PF_SDPA_EXPAPPROX", "1") == "1"
         self.ck_sdpa = ttnn.init_device_compute_kernel_config(
             mesh.arch(), math_fidelity=ttnn.MathFidelity.HiFi2, math_approx_mode=False,
             fp32_dest_acc_en=os.environ.get("QSA_PF_SDPA_FP32ACC", "1") == "1", packer_l1_acc=False)  # fmt: skip
