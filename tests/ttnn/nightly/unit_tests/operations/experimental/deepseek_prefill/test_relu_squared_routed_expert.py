@@ -14,7 +14,9 @@ each with bfp8 and bf16 intermediates. Each expert's rows are compared with a to
 own bfp4 weights, so the check isolates the op from weight quantization. On the same inputs, bf16 intermediates must
 land closer to that fp32 reference than bfp8 ones; that comparison runs at HiFi3 because LoFi and HiFi2 multiply only
 the top 7 mantissa bits of the activation operand, which a bfp8 tile already fits and a bf16 one exceeds by a bit.
-A last test checks that the gate list must match the activation.
+Dispatch drops the tokens past its buffer but keeps the routed counts, so one test cuts the buffer two tiles into the
+last expert's region: the rows that fit must match and the tensor allocated right after the op's output must not
+change. A last test checks that the gate list must match the activation.
 """
 
 import pytest
@@ -84,8 +86,8 @@ def _expert_compute(mesh_device, math_fidelity):
     )
 
 
-def _ergo_experts(mesh_device, x_layout, x_dtype):
-    """Ergo-sized experts laid out ``max_tokens`` apart in one dispatch buffer, and each expert's reference rows."""
+def _ergo_experts(mesh_device, x_layout, x_dtype, rows=None):
+    """Ergo-sized experts laid out ``max_tokens`` apart in a dispatch buffer of ``rows``, and their reference rows."""
     torch.manual_seed(0)
     num_experts = len(COUNTS)
     max_tokens = -(-max(COUNTS) // ttnn.TILE_SIZE) * ttnn.TILE_SIZE
@@ -102,7 +104,7 @@ def _ergo_experts(mesh_device, x_layout, x_dtype):
         expected.append(torch.relu(x_e @ up_ref).square() @ down_ref)
 
     dispatched = ttnn.from_torch(
-        buf,
+        buf[:rows],
         mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
         layout=x_layout,
         device=mesh_device,
@@ -152,6 +154,49 @@ def test_relu_squared_routed_expert(mesh_device, device_params, x_layout, x_dtyp
         passing, pcc = comp_pcc(expected[e], region, PCC)
         logger.info(f"relu^2 expert {e} ({count} tokens): PCC {pcc}")
         assert passing, f"expert {e} ({count} tokens): PCC {pcc} < {PCC}"
+
+
+@pytest.mark.skipif(not is_blackhole(), reason="unified_routed_expert op is Blackhole-only")
+@pytest.mark.parametrize("x_layout, x_dtype", X_LAYOUTS)
+@pytest.mark.parametrize(
+    "mesh_device, device_params", SINGLE_CHIP_MESH_PARAMS, indirect=["mesh_device", "device_params"]
+)
+def test_relu_squared_routed_expert_stops_at_buffer_end(mesh_device, device_params, x_layout, x_dtype):
+    """With the buffer ending two tiles into the last expert's region, the rows that fit match and nothing past the
+    output is written."""
+    last = len(COUNTS) - 1
+    max_tokens = -(-max(COUNTS) // ttnn.TILE_SIZE) * ttnn.TILE_SIZE
+    rows = last * max_tokens + 2 * ttnn.TILE_SIZE
+    dispatched, ups, downs, offsets, max_tokens, expected = _ergo_experts(mesh_device, x_layout, x_dtype, rows)
+    # Row-major x gets a new output, which reuses this placeholder's slot.
+    placeholder = (
+        ttnn.empty([rows, EMB], ttnn.bfloat8_b, ttnn.TILE_LAYOUT, mesh_device, ttnn.DRAM_MEMORY_CONFIG)
+        if x_layout == ttnn.ROW_MAJOR_LAYOUT
+        else None
+    )
+    after_out = ttnn.from_torch(
+        torch.randn(COUNTS[last], EMB),
+        mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
+        layout=ttnn.TILE_LAYOUT,
+        device=mesh_device,
+        dtype=ttnn.bfloat16,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+    after_out_before = _to_torch(mesh_device, after_out)
+    if placeholder is not None:
+        ttnn.deallocate(placeholder)
+    out_torch = _relu_squared_moe(
+        mesh_device, dispatched, ups, downs, offsets, max_tokens, ttnn.MathFidelity.LoFi, ttnn.bfloat8_b
+    )
+
+    assert torch.equal(_to_torch(mesh_device, after_out), after_out_before), "the tensor after the output changed"
+    for e, count in enumerate(COUNTS):
+        fit = min(count, rows - offsets[e])
+        if fit == 0:
+            continue
+        passing, pcc = comp_pcc(expected[e][:fit], out_torch[offsets[e] : offsets[e] + fit], PCC)
+        logger.info(f"relu^2 expert {e} ({fit} of {count} tokens in the buffer): PCC {pcc}")
+        assert passing, f"expert {e} ({fit} of {count} tokens): PCC {pcc} < {PCC}"
 
 
 @pytest.mark.skipif(not is_blackhole(), reason="unified_routed_expert op is Blackhole-only")
