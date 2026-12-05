@@ -272,7 +272,7 @@ manifest::RouterStructure describe_shape(const RouterDescribeContext& router_ctx
 
 // An array of T filling `size` bytes at `address`.
 template <typename T>
-manifest::content::L1 describe_l1_array(size_t address, size_t size) {
+manifest::L1At<T> describe_l1_array(size_t address, size_t size) {
     TT_FATAL(
         size % sizeof(T) == 0,
         "Fabric manifest: array at {:#x} is {} bytes, not a whole number of {}-byte elements",
@@ -306,7 +306,7 @@ manifest::L1CreditCounters describe_credit_counters(const RouterDescribeContext&
     const bool active = uses_credit_counters(router_ctx.args);
     manifest::L1CreditCounters counters;
     const auto set_array = [&](manifest::CreditCounterArray array, size_t base) {
-        manifest::content::L1& region = counters.get(array);
+        manifest::L1At<uint32_t>& region = counters.get(array);
         region = describe_l1_array<uint32_t>(base, size);
         region.active = active;
     };
@@ -324,14 +324,16 @@ std::optional<manifest::content::L1> describe_ring_buffer(
     if (num_slots == 0) {
         return std::nullopt;
     }
-    return visit_packet_header_type(packet_header_config, [&]<typename Header>(std::type_identity<Header>) {
+    // The header type is the run's, known only at run time, so the region is held untyped.
+    return visit_packet_header_type(
+        packet_header_config, [&]<typename Header>(std::type_identity<Header>) -> manifest::content::L1 {
         return manifest::register_l1_region<Header>(
             static_cast<uint32_t>(address), static_cast<uint32_t>(num_slots), static_cast<uint32_t>(slot_size));
     });
 }
 
 // The L1 from the end of what the router places to max_l1_loading_size, the end of the L1 the router may load into.
-std::optional<manifest::content::L1> describe_leftover_l1(const RouterDescribeContext& router_ctx) {
+std::optional<manifest::L1At<std::byte>> describe_leftover_l1(const RouterDescribeContext& router_ctx) {
     const size_t start = router_ctx.router.get_erisc_builder().get_allocated_l1_end_address();
     const size_t end = router_ctx.router.get_erisc_builder().config.max_l1_loading_size;
     if (start == end) {

@@ -125,7 +125,6 @@ A few facts the writer, reader and validators all need are tables in the model h
 | Table | Says |
 | --- | --- |
 | `credit_counter_indexed_by` | Whether each credit counter array's elements are indexed by this router's sender channels or the peer's. `L1CreditCounters` is a `ByEnum` of regions over `CreditCounterArray` |
-| `ArchArea`, through `ByEnum` | Every L1 area the architecture fixes on a router core. `Arch::l1_areas` holds one optional region per area |
 | `k_vocabulary_lists` | Every label key's list of names, such as `channel_status`. The writer writes the `vocabulary` block from it |
 | `get_stream_register_read_mask`, `get_scratch_stream_id` | The bits a stream register's role reads, and the stream a scratch role is pinned to |
 

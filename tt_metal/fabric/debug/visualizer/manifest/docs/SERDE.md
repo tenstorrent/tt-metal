@@ -49,8 +49,8 @@ So a member added to the model is written and read with no serde edit, as long a
 type no rule covers fails the build rather than being written wrongly.
 
 **A `ManifestSerializer`** gives one type a shape the generic rules don't. Every member of that type then gets the
-shape, and the walker never names the struct that holds it. `ByEnum<E, T>`, which `Arch::l1_areas` and a router's
-`credit_counters` use, holds a `T` per enumerator of `E` in an array, which rule 5 would write as an array. Its
+shape, and the walker never names the struct that holds it. `ByEnum<E, T>`, which a router's `credit_counters`
+uses, holds a `T` per enumerator of `E` in an array, which rule 5 would write as an array. Its
 serializer keys each entry by its enumerator's name instead:
 
 ```cpp
@@ -68,7 +68,7 @@ struct ManifestSerializer<ByEnum<E, T>> {
 ```
 
 ```json
-"l1_areas": { "heartbeat": { ... }, "fabric_telemetry": { ... }, "routing_table": { ... }, ... }
+"credit_counters": { "to_sender_ack": { ... }, "to_sender_completion": { ... }, ... }
 ```
 
 The serializers:

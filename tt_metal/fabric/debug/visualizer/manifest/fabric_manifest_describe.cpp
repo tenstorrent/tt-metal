@@ -14,7 +14,7 @@
 #include <type_traits>
 #include <vector>
 
-#include <enchantum/enchantum.hpp>
+#include <reflect>
 #include <tt-metalium/mesh/multihost/distributed_context.hpp>
 #include <tt-metalium/experimental/fabric/control_plane.hpp>
 #include <tt-metalium/experimental/fabric/physical_system_descriptor.hpp>
@@ -68,7 +68,7 @@ EthCoreL1 describe_eth_core_l1(const tt::tt_metal::Hal& hal) {
 
 // A HAL L1 area holding a whole number of Ts, as many as the HAL's size holds.
 template <typename T>
-content::L1 describe_hal_l1_area(const tt::tt_metal::Hal& hal, HalL1MemAddrType area_id) {
+L1At<T> describe_hal_l1_area(const tt::tt_metal::Hal& hal, HalL1MemAddrType area_id) {
     const uint32_t area_size = get_hal_l1_size(hal, area_id);
     TT_FATAL(
         area_size >= sizeof(T) && area_size % sizeof(T) == 0,
@@ -81,13 +81,14 @@ content::L1 describe_hal_l1_area(const tt::tt_metal::Hal& hal, HalL1MemAddrType 
 }
 
 // `region`, marked for capture to read in every round as well as in its full read.
-content::L1 mark_multi_sampled(content::L1 region, MultiSampleRole role) {
+template <typename T>
+L1At<T> mark_multi_sampled(L1At<T> region, MultiSampleRole role) {
     region.multi_sampled = role;
     return region;
 }
 
 // A base firmware word, whose address the HAL keeps among its Ethernet firmware mailbox values; null when it is 0.
-std::optional<content::L1> describe_base_fw_word(const tt::tt_metal::Hal& hal, tt::tt_metal::FWMailboxMsg word) {
+std::optional<L1At<uint32_t>> describe_base_fw_word(const tt::tt_metal::Hal& hal, tt::tt_metal::FWMailboxMsg word) {
     const uint32_t address = hal.get_eth_fw_mailbox_val(word);
     if (address == 0) {
         return std::nullopt;
@@ -96,7 +97,7 @@ std::optional<content::L1> describe_base_fw_word(const tt::tt_metal::Hal& hal, t
 }
 
 // The kernel picks its heartbeat word's address by architecture: Blackhole's, or else Wormhole's.
-content::L1 describe_heartbeat_word(tt::ARCH arch) {
+L1At<uint32_t> describe_heartbeat_word(tt::ARCH arch) {
     return register_l1_region<uint32_t>(
         arch == tt::ARCH::BLACKHOLE ? FABRIC_KERNEL_HEARTBEAT_ADDR_BLACKHOLE : FABRIC_KERNEL_HEARTBEAT_ADDR_WORMHOLE);
 }
@@ -110,41 +111,30 @@ HeartbeatProtocol describe_heartbeat_protocol() {
     };
 }
 
-// The region `area` is on every router core of the HAL's architecture, or null when the architecture doesn't have it.
-std::optional<content::L1> describe_arch_area(const tt::tt_metal::Hal& hal, ArchArea area) {
-    switch (area) {
+// Every L1 area on the router cores of the HAL's architecture. An optional area is null when the architecture
+// doesn't have it.
+ArchAreas describe_arch_areas(const tt::tt_metal::Hal& hal) {
+    // A new member of ArchAreas needs an initializer here; the build warns of a missing designated initializer only
+    // with -Wextra, so the count is checked instead.
+    static_assert(reflect::size<ArchAreas>() == 9, "describe_arch_areas: describe every member of ArchAreas");
+    return ArchAreas{
         // The word moves every period_iters passes of the router's loop, stuck or not.
-        case ArchArea::HEARTBEAT:
-            return mark_multi_sampled(describe_heartbeat_word(hal.get_arch()), MultiSampleRole::LOOP_HEARTBEAT);
+        .heartbeat = mark_multi_sampled(describe_heartbeat_word(hal.get_arch()), MultiSampleRole::LOOP_HEARTBEAT),
         // Multi-sampled whole: every ERISC's heartbeats and router state, and the bandwidth counts, whatever each
         // ERISC's telemetry options say it writes.
-        case ArchArea::FABRIC_TELEMETRY:
-            return mark_multi_sampled(
-                describe_hal_l1_area<FabricTelemetry>(hal, HalL1MemAddrType::FABRIC_TELEMETRY),
-                MultiSampleRole::FABRIC_TELEMETRY);
-        case ArchArea::ROUTING_TABLE:
-            return describe_hal_l1_area<routing_l1_info_t>(hal, HalL1MemAddrType::ROUTING_TABLE);
-        case ArchArea::ETH_FW_MAILBOX:
-            if (!hal.get_supports_eth_fw_mailbox()) {
-                return std::nullopt;
-            }
-            return describe_hal_l1_area<uint32_t>(hal, HalL1MemAddrType::ETH_FW_MAILBOX);
-        case ArchArea::BASE_FW_PORT_STATUS: return describe_base_fw_word(hal, FWMailboxMsg::PORT_STATUS);
-        case ArchArea::BASE_FW_TRAIN_STATUS: return describe_base_fw_word(hal, FWMailboxMsg::TRAIN_STATUS);
-        case ArchArea::BASE_FW_RETRAIN_COUNT: return describe_base_fw_word(hal, FWMailboxMsg::RETRAIN_COUNT);
-        case ArchArea::BASE_FW_RX_LINK_UP: return describe_base_fw_word(hal, FWMailboxMsg::RX_LINK_UP);
-        case ArchArea::BASE_FW_POSTCODE: return describe_base_fw_word(hal, FWMailboxMsg::POSTCODE);
-    }
-    TT_THROW("Fabric manifest: unknown arch area {}", static_cast<int>(area));
-}
-
-// Every ArchArea's region on the HAL's architecture.
-ArchAreas describe_arch_areas(const tt::tt_metal::Hal& hal) {
-    ArchAreas areas;
-    for (const ArchArea area : enchantum::values<ArchArea>) {
-        areas.get(area) = describe_arch_area(hal, area);
-    }
-    return areas;
+        .fabric_telemetry = mark_multi_sampled(
+            describe_hal_l1_area<FabricTelemetry>(hal, HalL1MemAddrType::FABRIC_TELEMETRY),
+            MultiSampleRole::FABRIC_TELEMETRY),
+        .routing_table = describe_hal_l1_area<routing_l1_info_t>(hal, HalL1MemAddrType::ROUTING_TABLE),
+        .eth_fw_mailbox = hal.get_supports_eth_fw_mailbox()
+                              ? std::optional(describe_hal_l1_area<uint32_t>(hal, HalL1MemAddrType::ETH_FW_MAILBOX))
+                              : std::nullopt,
+        .base_fw_port_status = describe_base_fw_word(hal, FWMailboxMsg::PORT_STATUS),
+        .base_fw_train_status = describe_base_fw_word(hal, FWMailboxMsg::TRAIN_STATUS),
+        .base_fw_retrain_count = describe_base_fw_word(hal, FWMailboxMsg::RETRAIN_COUNT),
+        .base_fw_rx_link_up = describe_base_fw_word(hal, FWMailboxMsg::RX_LINK_UP),
+        .base_fw_postcode = describe_base_fw_word(hal, FWMailboxMsg::POSTCODE),
+    };
 }
 
 CoreRegisters describe_core_registers(const tt::tt_metal::Hal& hal) {
