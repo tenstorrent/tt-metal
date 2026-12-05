@@ -923,8 +923,11 @@ TEST(FabricGraphPerimeter, DeadLinkRecorded) {
         kP150,
         {unused(0, 8, 7, /*in_domain=*/false, /*trained=*/false), unused(0, 9, 7)});
     ASSERT_EQ(p.size(), 2u);
-    EXPECT_FALSE(p[0].link_trained);
-    EXPECT_TRUE(p[1].link_trained);
+    // the live link takes plane 0, the dead one the plane after it
+    EXPECT_TRUE(p[0].link_trained);
+    EXPECT_EQ(p[0].eth_chan, 9);
+    EXPECT_FALSE(p[1].link_trained);
+    EXPECT_EQ(p[1].eth_chan, 8);
 }
 
 TEST(FabricGraphPerimeter, UntrainedFsdLinkKeepsTheCount) {
@@ -932,11 +935,13 @@ TEST(FabricGraphPerimeter, UntrainedFsdLinkKeepsTheCount) {
         unused(0, 9, 7), unused(0, 11, 7), unused(0, 10, 7, /*in_domain=*/false, /*trained=*/false)};
     const auto p = perimeter("p150_mesh_graph_descriptor.textproto", kP150, links);
     ASSERT_EQ(p.size(), 3u);
+    // the untrained link still counts, after the live ones: chans 9, 11, then 10
+    const std::vector<chan_id_t> chans = {9, 11, 10};
     for (uint32_t i = 0; i < 3; ++i) {
         EXPECT_EQ(p[i].direction, PortDirection{RoutingDirection::N});
         EXPECT_EQ(p[i].plane, i);
-        EXPECT_EQ(p[i].eth_chan, 9 + i);
-        EXPECT_EQ(p[i].link_trained, i != 1);
+        EXPECT_EQ(p[i].eth_chan, chans[i]);
+        EXPECT_EQ(p[i].link_trained, i != 2);
     }
 }
 
@@ -1042,10 +1047,35 @@ std::map<RelayKey, uint32_t> relays_of(const std::vector<bool>& up) {
         perimeter_ports(chip0_north(up), ports_from_mesh_graph(mesh_graph, {}), mesh_graph, Topology::Mesh));
 }
 
+TEST(FabricGraphRelay, LiveLinksTakeTheLowestPlanes) {
+    MeshGraph mesh_graph(kP300, metal_mgd("p300_mesh_graph_descriptor.textproto").string());
+    // chans 8..11 with 8 and 10 down: live 9, 11 take planes 0, 1; down 8, 10 take 2, 3
+    const auto perimeter = perimeter_ports(
+        chip0_north({false, true, false, true}), ports_from_mesh_graph(mesh_graph, {}), mesh_graph, Topology::Mesh);
+    ASSERT_EQ(perimeter.size(), 4u);
+    const std::vector<std::pair<chan_id_t, bool>> expected = {{9, true}, {11, true}, {8, false}, {10, false}};
+    for (uint32_t plane = 0; plane < perimeter.size(); ++plane) {
+        EXPECT_EQ(perimeter[plane].plane, plane);
+        EXPECT_EQ(perimeter[plane].eth_chan, expected[plane].first) << "plane " << plane;
+        EXPECT_EQ(perimeter[plane].link_trained, expected[plane].second) << "plane " << plane;
+    }
+
+    // a link taken down later moves past the live ones
+    auto taken_down = perimeter_ports(
+        chip0_north({true, true, true, true}), ports_from_mesh_graph(mesh_graph, {}), mesh_graph, Topology::Mesh);
+    taken_down[0].link_trained = false;
+    number_live_planes_first(taken_down);
+    EXPECT_EQ(taken_down.back().eth_chan, 8);
+    EXPECT_EQ(taken_down.back().plane, 3u);
+    EXPECT_EQ(taken_down.front().eth_chan, 9);
+    EXPECT_EQ(taken_down.front().plane, 0u);
+}
+
 TEST(FabricGraphRelay, DownPlanesRelayIntoLiveOnesInOrder) {
+    // live links take the lowest planes, whichever channels are down
     EXPECT_EQ(relays_of({true, false}), (std::map<RelayKey, uint32_t>{{chip0_n(1), 0}}));
-    EXPECT_EQ(relays_of({false, true}), (std::map<RelayKey, uint32_t>{{chip0_n(0), 1}}));
-    EXPECT_EQ(relays_of({false, true, false, true}), (std::map<RelayKey, uint32_t>{{chip0_n(0), 1}, {chip0_n(2), 3}}));
+    EXPECT_EQ(relays_of({false, true}), (std::map<RelayKey, uint32_t>{{chip0_n(1), 0}}));
+    EXPECT_EQ(relays_of({false, true, false, true}), (std::map<RelayKey, uint32_t>{{chip0_n(2), 0}, {chip0_n(3), 1}}));
     EXPECT_TRUE(relays_of({true, true, true, true}).empty());
 }
 
@@ -1056,7 +1086,7 @@ TEST(FabricGraphRelay, MoreDownPlanesThanLiveChainToALiveOne) {
         (std::map<RelayKey, uint32_t>{{chip0_n(1), 0}, {chip0_n(2), 1}, {chip0_n(3), 2}}));
     EXPECT_EQ(
         relays_of({false, false, true, false}),
-        (std::map<RelayKey, uint32_t>{{chip0_n(0), 2}, {chip0_n(1), 0}, {chip0_n(3), 1}}));
+        (std::map<RelayKey, uint32_t>{{chip0_n(1), 0}, {chip0_n(2), 1}, {chip0_n(3), 2}}));
 }
 
 TEST(FabricGraphRelay, SideWithNoLiveLinkHasNoRouters) {

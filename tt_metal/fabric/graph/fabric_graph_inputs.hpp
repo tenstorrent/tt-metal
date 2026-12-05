@@ -50,6 +50,11 @@ std::vector<PerimeterPort> perimeter_ports(
     const MeshGraph& mesh_graph,
     Topology topology);
 
+// Renumbers each side's perimeter planes: its live links first, in channel order, then its down ones. An inter-domain
+// link's plane isn't fixed by the hardware, so a down link never holds a plane below a live one. The result is sorted by
+// (node, direction, plane).
+void number_live_planes_first(std::vector<PerimeterPort>& perimeter);
+
 // Each down perimeter link's relay plane, (node, direction, plane) -> plane: on each side, the down planes in order
 // relay into the live ones in order, and once each live one takes a relay, into the down ones that relay before them
 // (a chain that ends at a live link). A side with no live link has none.
