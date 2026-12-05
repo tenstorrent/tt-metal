@@ -1375,3 +1375,22 @@ def test_tilize_empty_keeps_logical_shape(device, shape, requested, pad_shape_ty
     val_padded = ttnn.tilize_with_val_padding(tensor, pad_shape_type(requested), 0.0)
     assert tuple(val_padded.shape) == shape
     assert list(val_padded.padded_shape) == _empty_tilize_padded(shape, requested)
+
+
+@pytest.mark.skipif(
+    not is_blackhole() or bool(os.environ.get("TT_METAL_SIMULATOR")),
+    reason="FP8_E4M3 tilize runs only on Blackhole hardware (not implemented in the simulator)",
+)
+def test_tilize_empty_fp8_defaults_to_float32(device):
+    """An empty FP8_E4M3 input tilizes to FLOAT32 on every entry point, as the non-empty path does."""
+    shape = (2, 0, 3)
+    tensor = ttnn.from_torch(torch.zeros(shape), dtype=ttnn.fp8_e4m3, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+
+    for tiled in (
+        ttnn.to_layout(tensor, ttnn.TILE_LAYOUT),
+        ttnn.tilize_with_zero_padding(tensor),
+        ttnn.tilize_with_val_padding(tensor, [2, 32, 32], 0.0),
+        ttnn.tilize_with_val_padding(tensor, ttnn.Shape([2, 32, 32]), 0.0),
+    ):
+        assert tiled.dtype == ttnn.float32
+        assert tuple(tiled.shape) == shape
