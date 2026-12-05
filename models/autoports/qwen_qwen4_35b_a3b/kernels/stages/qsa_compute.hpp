@@ -43,7 +43,7 @@
 
 // QSA_OS (env QSA_OS, bit 1: TRISC): the stage's code optimized for size (kernel text / config window; the
 // GDN -> QSA program boundary waits for the config) instead of the kernel's default level
-#if defined(QSA_OS) && (QSA_OS & 1)
+#if defined(QSA_OS) && (QSA_OS & 1) && defined(TRISC_PACK)  // (math: LLK immediates need -O3; unpack grew)
 #pragma GCC push_options
 #pragma GCC optimize("Os")
 // the op bodies as real functions defined here (ALWI would inline them into kernel_main, outside this region)
@@ -742,6 +742,6 @@ ALWI void qsa_trisc() {
 }
 
 }  // namespace qsa
-#if defined(QSA_OS) && (QSA_OS & 1)
+#if defined(QSA_OS) && (QSA_OS & 1) && defined(TRISC_PACK)
 #pragma GCC pop_options
 #endif
