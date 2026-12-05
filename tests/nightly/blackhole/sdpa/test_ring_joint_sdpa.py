@@ -7880,6 +7880,90 @@ def test_ring_joint_attention_non_causal_sink_and_bf8_kv_accuracy(
         close_ring_joint_sdpa_runtime(runtime)
 
 
+def score_bound(q, k):
+    """scale * max|q| * max|k| over the bf16 rows: no scaled score q.k * scale exceeds it (Cauchy-Schwarz)."""
+    norms = [t.bfloat16().float().norm(dim=-1).amax().item() for t in (q, k)]
+    return norms[0] * norms[1] * q.shape[-1] ** -0.5
+
+
+@pytest.mark.parametrize("local_seq, pad_rows, q_chunk_size, k_chunk_size", NON_CAUSAL_SHAPES, ids=["aligned", "padded"])
+@pytest.mark.parametrize(
+    "kv_dtype, use_attention_sink",
+    [(ttnn.bfloat16, False), (ttnn.bfloat16, True), (ttnn.bfloat8_b, True)],
+    ids=["bf16", "bf16_sink", "bf8_kv_sink"],
+)
+@pytest.mark.parametrize("slack", [0.0, 30.0], ids=["tight", "loose"])
+def test_ring_joint_attention_fixed_max_accuracy(
+    local_seq, pad_rows, q_chunk_size, k_chunk_size, kv_dtype, use_attention_sink, slack
+):
+    """program_config.fixed_max: softmax with a constant offset c (the inputs' score bound, or that plus slack) instead
+    of the running max matches the CPU reference; an offset out of range is rejected."""
+    nh, sq = 4 * MESH_CONFIG.tp_size, local_seq * MESH_CONFIG.sp_size
+    torch.manual_seed(1234)
+    # Gaussian inputs: the bound is ~2x the largest score (fa_rand's outlier rows would push it past the range).
+    inputs = tuple(torch.randn(1, nh, sq, 128) for _ in range(3))
+    c = math.ceil(score_bound(*inputs[:2]) + slack)
+    runtime = open_ring_joint_sdpa_runtime(MESH_CONFIG)
+    try:
+        case = dict(
+            heads_per_chip=4,
+            local_seq=local_seq,
+            pad_rows=pad_rows,
+            q_chunk_size=q_chunk_size,
+            k_chunk_size=k_chunk_size,
+            kv_dtype=kv_dtype,
+            use_attention_sink=use_attention_sink,
+            inputs=inputs,
+        )
+        run_ring_joint_non_causal(runtime, MESH_CONFIG, program_config_kwargs={"fixed_max": float(c)}, **case)
+        with pytest.raises(RuntimeError, match="out of range"):
+            run_ring_joint_non_causal(runtime, MESH_CONFIG, program_config_kwargs={"fixed_max": 100.0}, **case)
+    finally:
+        close_ring_joint_sdpa_runtime(runtime)
+
+
+@pytest.mark.skipif(os.environ.get("CI") == "true", reason="Performance test - skip on CI")
+@pytest.mark.parametrize(
+    "heads_per_chip, local_seq, pad_rows, q_chunk_size, k_chunk_size",
+    [(6, 7232, 244, 192, 512), (10, 9472, 0, 256, 512)],
+    ids=["h6_n7232", "h10_n9472"],
+)
+@pytest.mark.parametrize("kv_dtype", [ttnn.bfloat16, ttnn.bfloat8_b], ids=["kv_bf16", "kv_bf8"])
+def test_ring_joint_attention_fixed_max_perf(
+    heads_per_chip, local_seq, pad_rows, q_chunk_size, k_chunk_size, kv_dtype
+):
+    """Time per call of the online softmax and fixed_max, alternated, same inputs (with an attention sink)."""
+    runtime = open_ring_joint_sdpa_runtime(MESH_CONFIG)
+    try:
+        nh, sq = heads_per_chip * MESH_CONFIG.tp_size, local_seq * MESH_CONFIG.sp_size
+        torch.manual_seed(1234)
+        inputs = tuple(torch.randn(1, nh, sq, 128) for _ in range(3))
+        c = float(math.ceil(score_bound(*inputs[:2])))
+        variants = {"online": None, f"fixed_max {c:g}": {"fixed_max": c}}
+        times = {name: [] for name in variants}
+        for _ in range(2):
+            for name, kwargs in variants.items():
+                _, ms = run_ring_joint_non_causal(
+                    runtime,
+                    MESH_CONFIG,
+                    heads_per_chip=heads_per_chip,
+                    local_seq=local_seq,
+                    pad_rows=pad_rows,
+                    q_chunk_size=q_chunk_size,
+                    k_chunk_size=k_chunk_size,
+                    kv_dtype=kv_dtype,
+                    use_attention_sink=True,
+                    program_config_kwargs=kwargs,
+                    inputs=inputs,
+                    check_rows=256,
+                    timed_iterations=10,
+                )
+                times[name].append(round(ms, 3))
+        logger.info(f"fixed_max perf {nh} heads x {sq - pad_rows} rows kv {kv_dtype}: ms per call {times}")
+    finally:
+        close_ring_joint_sdpa_runtime(runtime)
+
+
 @pytest.mark.timeout(1200)
 @pytest.mark.parametrize("v_tiles", [16, 17], ids=["v512", "v544_tail"])
 def test_ring_mla_split_accumulation_cancellation(v_tiles):
