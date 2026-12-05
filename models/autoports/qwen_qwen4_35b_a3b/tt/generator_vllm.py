@@ -122,7 +122,7 @@ class Qwen4TTForCausalLM:
         from models.autoports.qwen_qwen4_35b_a3b.tt import gen_core as GC
 
         seqs = int(max_num_seqs or 32)
-        if os.environ.get("QWEN4_DRAM_MEASURED", "0") == "1":
+        if os.environ.get("QWEN4_DRAM_MEASURED", "1") == "1":
             # measured headroom (QWEN4_DRAM_PEAK=1 served init, tools/dram_measured.json): the warm-up's prefill
             # workspace (qsa_prefill.warm ~250 MB buffers) is in the measurement, not a guessed reserve
             m = GC.dram_plan_measured(seqs)  # raises when there is no measurement: never the static plan (OOMs)
