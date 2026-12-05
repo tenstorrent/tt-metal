@@ -1744,9 +1744,10 @@ void py_module(nb::module_& mod) {
             of, from this process's control plane and without communicating, so ranks need not
             call it together.
 
-            In a job that is not split into sub-contexts, the rank can be used as is in the
-            current communicator (the one ``distributed_context_get_rank`` reports on). Throws
-            in a job split into sub-contexts (``TT_RUN_SUBCONTEXT_ID``).
+            The rank is relative to the mesh's communicator: the one its environment retained
+            when it was created, which was the current world then. Installing another current
+            world afterwards does not change the answer. Throws in a job split into
+            sub-contexts (``TT_RUN_SUBCONTEXT_ID``).
 
             Experimental API; may change.
 

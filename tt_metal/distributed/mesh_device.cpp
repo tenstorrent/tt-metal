@@ -1568,20 +1568,22 @@ int MeshDeviceImpl::owner_rank(const MeshCoordinate& coord) const {
         shape(),
         shape().dims());
     const auto fabric_node_id = get_fabric_node_id(coord);
-    const auto& world = distributed::multihost::DistributedContext::get_current_world();
-    // A split job's current world is its sub-context's communicator, and nothing here translates ranks into it (see
-    // the TODO in coowner_context). That includes the shortcut below, which a sub-context of one rank would also take.
+    // The communicator this mesh's environment retained when it was created. The current world would not do: callers
+    // can install another one with set_current_world() while the mesh and its owners stay the same.
+    const auto& world = metal_env().full_world_distributed_context();
+    // A split job's communicator is its sub-context's, and nothing here translates ranks into it (see the TODO in
+    // coowner_context). That includes the shortcut below, which a sub-context of one rank would also take.
     TT_FATAL(
-        !world->subcontext_id().has_value(),
+        !world.subcontext_id().has_value(),
         "Cannot determine the rank owning chip {} of mesh {}: owner ranks are not translated into a job split into "
         "sub-contexts (TT_RUN_SUBCONTEXT_ID), and this process runs in sub-context {}.",
         fabric_node_id.chip_id,
         *fabric_node_id.mesh_id,
-        **world->subcontext_id());
+        **world.subcontext_id());
     // A single-process world, where this process drives every chip. The control plane binds no MPI ranks then, and
     // the topology mapper numbers them by host rank rather than by communicator.
-    if (*world->size() == 1) {
-        return *world->rank();
+    if (*world.size() == 1) {
+        return *world.rank();
     }
     return owner_rank_of_chip(metal_env().get_control_plane(), fabric_node_id);
 }
