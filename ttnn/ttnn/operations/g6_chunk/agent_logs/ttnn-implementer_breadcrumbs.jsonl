@@ -1,0 +1,2 @@
+{"event":"test_run","status":"pass","tests":"test_g6_chunk.py 13/13 plain+dev; golden 11/11","ts":"2026-12-05T03:02:14+01:00"}
+{"event":"perf","c1_ns":87090,"c2_ns":338841,"c3_ns":1343,"cores":"110/110/80","ts":"2026-12-05T03:02:14+01:00"}
