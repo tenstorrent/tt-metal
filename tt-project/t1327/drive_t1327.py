@@ -53,7 +53,7 @@ PLAN = [t for t in os.environ.get("T1327_PLAN", "").split(",") if t]
 LOAD_KEYS = tuple(os.environ.get("T1327_LOAD_KEYS", "").split())
 BUILD = os.environ.get("T1327_BUILD") == "1"
 # the transformer file's header sha256: ErosMax from policy; old Eros as task 1203's record of the same file has it
-MODEL = {"v1t": "v1t", "v1l": "v1t", "dfl": "v1t", "erd": "erd"}.get(LABEL)
+MODEL = {"v1t": "v1t", "v1l": "v1t", "dfl": "v1t", "sw": "v1t", "erd": "erd"}.get(LABEL)
 WEIGHTS = {"v1t": policy.EROS_MAX_V1_TURBO, "erd": "d17bd72c3ed451da8bbb04b904d70121315efd4c4918e91c4858b1d7ee67c146"}
 TREE_4X8 = (18944, 20224, 21760, 23296, 25088, 26880, 28928, 31232, 33536, 36096, 38912, 41984, 45312, 48896, 52736,
             56832, 61184, 66048)  # fmt: skip
@@ -122,16 +122,16 @@ def _numbers(profile):
 
 
 def clip_of(token):
-    m = re.fullmatch(r"ex4fl-(5|10|15)-(\d+)x(\d+)-f4-o(64|32|D)-s(\d+)(-w)?", token)
+    m = re.fullmatch(r"ex4fl-(5|10|15)-(\d+)x(\d+)-f(4|6)-o(64|32|D)-s(\d+)(-w)?", token)
     assert m, f"bad plan token {token}"
-    dur, width, height, seed = (int(m.group(i)) for i in (1, 2, 3, 5))
-    overlap = None if m.group(4) == "D" else int(m.group(4))
+    dur, width, height, seed = (int(m.group(i)) for i in (1, 2, 3, 6))
+    overlap = None if m.group(5) == "D" else int(m.group(5))
     assert (dur, width, height) in SHAPES, f"{token}: not a cell of this task"
     fr = os.environ["T1327_FRAMES"]
     files = {"image": f"{fr}/ex4-first-{width}x{height}.png", "last_image": f"{fr}/ex4-last-{width}x{height}.png"}
     return {"name": f"{LABEL}-{token}", "token": token, "case": "ex4", "dur": dur, "width": width, "height": height,
-            "cell": f"{dur}-{width}x{height}", "kind": "first+last", "frames": policy.get_num_frames(dur), "forwards": 4,
-            "overlap": overlap, "seed": seed, "files": files, "warmup": bool(m.group(6))}  # fmt: skip
+            "cell": f"{dur}-{width}x{height}", "kind": "first+last", "frames": policy.get_num_frames(dur), "forwards": int(m.group(4)),
+            "overlap": overlap, "seed": seed, "files": files, "warmup": bool(m.group(7))}  # fmt: skip
 
 
 def need_of(c, shapes_run, arms_run, first):
@@ -238,7 +238,7 @@ def test_t1327(mesh_device):
     if BUILD:
         (ROOT / "leaf-built").write_text(f"{JOB} {load_s}\n")
     assert weights == WEIGHTS[MODEL], weights
-    assert LABEL == "dfl" or built == (64, False), f"the VAE was built with overlap and packing {built}, not (64, False)"
+    assert LABEL in ("dfl", "sw") or built == (64, False), f"the VAE was built with overlap and packing {built}, not (64, False)"
 
     req, held, clock = {}, {}, {"t0": 0.0}
     warm32 = []

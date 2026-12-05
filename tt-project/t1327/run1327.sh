@@ -51,7 +51,7 @@ export MINIMAX_H3_MODEL_PATH=/home/smarton/models/minimax-h3 MINIMAX_H3_DYNAMIC_
   MINIMAX_H3_WARMUP_SKIP_DECODE_WARM=1 TT_DIT_CACHE_DIR=$R/dit_cache H3_TRANSFORMER_LAYOUT=comfy_pruned
 UP=
 case $LABEL in
-v1t | v1l | dfl)
+v1t | v1l | dfl | sw)
   export H3_TRANSFORMER_FILE=/home/sulphur/models/v1/v1t.safetensors H3_SOL_ATTN=0
   export MINIMAX_H3_QKV_MM_FIDELITY=hifi2 MINIMAX_H3_AGMM_MODE=balanced MINIMAX_H3_FF_UP_MM_FIDELITY=lofi MINIMAX_H3_SDPA_MM_FIDELITY=lofi
   export MINIMAX_H3_LOWRES_UPSCALER=/home/smarton/fasth3/data/t1106/ref/upscaler.safetensors; UP=$MINIMAX_H3_LOWRES_UPSCALER
