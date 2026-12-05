@@ -30,7 +30,7 @@ CB_COUNT = (
     64  # NUM_CIRCULAR_BUFFERS, the maximum over architectures; the JIT wants unpack_to_dest_mode at least that long
 )
 REPO_ROOT = Path(__file__).resolve().parents[6]
-KERNEL_ROOT = "models/demos/blackhole/qwen38_flash_next/ttnn/fused"
+KERNEL_ROOT = "models/demos/blackhole/qwen4_35b_a3b/ttnn/fused"  # Qwen4 copy: the only edit vs main qwen38_flash_next/ttnn/fused/program.py (coordinator merge of qwen4-qsa)
 ELEMENT_BYTES = {ttnn.bfloat16: 2, ttnn.uint16: 2, ttnn.float32: 4, ttnn.uint32: 4, ttnn.int32: 4}
 TILE_BYTES = {
     ttnn.bfloat16: 2048,

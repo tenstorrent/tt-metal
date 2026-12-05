@@ -1,0 +1,141 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
+# SPDX-License-Identifier: Apache-2.0
+"""B5-MODEL: per-chip decode STATE of the TP4 design (shapes, bytes, allocation), from ``Qwen4Config`` only.
+
+One chip's slice (the same on every chip of the 1x4 mesh, so the capacity of one chip == the capacity per chip of the ring):
+  GDN layer   fp32 recurrent state ``[users, 8, 128, 128]`` (DRAM, updated in place) + 4 conv-ring slots ``[1,1,users,2048]`` bf16
+              (b2-gdn puts the ring in L1; ``ring_mem`` selects; the capacity count puts it in DRAM = the conservative side)
+  QSA layer   KV pool ``[1, qusers, ctx, 2*head_dim]`` bf16 row-major ([V|K] of the chip's single kv head), compressed index keys
+              ``[qusers, 1, ctx/4 + 32, 128]`` bf16 TILE, raw-key ring ``[1, qusers, 32, 128]``, KV staging ``[1,32,32,512]``
+              (b2-qsa ``QsaChipStock`` state; ``qusers`` = users / dp = 16, ``ctx`` = context + 128 decode window)
+  PLE         9 ring slots ``[1,4,32,2048]`` bf16 (b2-embhead ``PleDevice(ring=True)``)
+  residual    ``[1,4,32,2048]`` bf16 (+ scratch copies)
+Byte counts here are the TILE/row-major payload; the allocator view (``ttnn.get_memory_view``) is the truth (bank padding, alignment).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import ttnn
+from models.demos.blackhole.qwen4_35b_a3b.config import LINEAR, TILE, Qwen4Config
+
+DECODE_WINDOW = (
+    128  # rows past the context a QSA pool keeps (b2-qsa: ctx = context + 128; row ctx-1 of user 0 is the all-zero row)
+)
+GDN_RING_SLOTS = 4  # conv kernel 4: 3 older slots + the slot the token is written into
+PLE_SLOTS = 9  # (conv kernel - 1) * dilation
+
+
+def _pad(n: int, to: int = TILE) -> int:
+    return -(-n // to) * to
+
+
+@dataclass(frozen=True)
+class Buf:
+    """One state tensor: logical ``shape``, dtype name ('bf16' | 'fp32'), layout ('tile' | 'rm'), payload bytes."""
+
+    name: str
+    shape: tuple[int, ...]
+    dtype: str
+    layout: str
+
+    @property
+    def bytes(self) -> int:
+        item = {"bf16": 2, "fp32": 4}[self.dtype]
+        dims = list(self.shape)
+        if self.layout == "tile":
+            dims[-2], dims[-1] = _pad(dims[-2]), _pad(dims[-1])
+        n = 1
+        for d in dims:
+            n *= d
+        return n * item
+
+
+@dataclass(frozen=True)
+class StateSpec:
+    """Everything one chip allocates besides weights for a decode step of ``users`` users at ``context`` tokens."""
+
+    users: int
+    context: int
+    qsa_users: int  # users whose KV this chip holds (users / dp)
+    ctx: int  # allocated rows per QSA user = context + DECODE_WINDOW (multiple of 128)
+    gdn_layers: int
+    qsa_layers: int
+    gdn: tuple[Buf, ...]  # per GDN layer
+    qsa: tuple[Buf, ...]  # per QSA layer
+    ple: tuple[Buf, ...]
+    residual: tuple[Buf, ...]
+
+    @classmethod
+    def from_config(cls, cfg: Qwen4Config, *, users: int = 32, context: int = 8192, tp: int = 4) -> "StateSpec":
+        pc = cfg.per_chip(tp)
+        g, q = pc.gdn, pc.qsa
+        if users % q.dp:
+            raise ValueError(f"users {users} do not split over dp {q.dp}")
+        qusers = users // q.dp
+        ctx = _pad(context + DECODE_WINDOW, 128)
+        block_rows = ctx // cfg.index_compress_ratio + TILE
+        kv_row = 2 * cfg.qsa_head_dim * q.kv_heads_per_chip  # [V|K] of the chip's kv head(s)
+        hid, br = cfg.hidden_size, cfg.residual_branches
+        gdn = (
+            Buf("gdn_state", (users, *g.state_shape), "fp32", "tile"),
+            *(Buf(f"gdn_ring{i}", (1, 1, users, g.qkv_width), "bf16", "tile") for i in range(GDN_RING_SLOTS)),
+        )
+        qsa = (
+            Buf("qsa_kv", (1, qusers, ctx, kv_row), "bf16", "rm"),
+            Buf("qsa_idx", (qusers, 1, block_rows, cfg.index_head_dim), "bf16", "tile"),
+            Buf("qsa_idx_ring", (1, qusers, TILE, cfg.index_head_dim), "bf16", "tile"),
+            Buf("qsa_staging", (1, TILE, TILE, kv_row), "bf16", "tile"),
+        )
+        ple = tuple(Buf(f"ple_slot{i}", (1, br, users, hid), "bf16", "tile") for i in range(PLE_SLOTS))
+        res = tuple(Buf(f"residual{i}", (1, br, users, hid), "bf16", "tile") for i in range(3))  # in / out / scratch
+        return cls(users, context, qusers, ctx, len(cfg.gdn_layers), len(cfg.qsa_layers), gdn, qsa, ple, res)
+
+    # ---- bytes ---------------------------------------------------------------------------------------------------------
+    @staticmethod
+    def _sum(bufs) -> int:
+        return sum(b.bytes for b in bufs)
+
+    @property
+    def gdn_layer_bytes(self) -> int:
+        return self._sum(self.gdn)
+
+    @property
+    def qsa_layer_bytes(self) -> int:
+        return self._sum(self.qsa)
+
+    @property
+    def total_bytes(self) -> int:
+        return (
+            self.gdn_layers * self.gdn_layer_bytes
+            + self.qsa_layers * self.qsa_layer_bytes
+            + self._sum(self.ple)
+            + self._sum(self.residual)
+        )
+
+    def kv_bytes_per_user_token(self) -> float:
+        """DRAM per (QSA user x context token) per QSA layer: the KV row + the compressed index row share (+ ring/staging excluded)."""
+        kv = self.qsa[0].bytes / (self.qsa_users * self.ctx)
+        idx = self.qsa[1].bytes / (self.qsa_users * self.ctx)
+        return kv + idx
+
+
+def allocate(mesh, buf: Buf, memory_config=None, *, zero: bool = False):
+    """One state tensor on the chip. ``zero=False`` = allocation only (no write, no kernel: the capacity test);
+    ``zero=True`` copies a host zero tensor in (a plain H2D write, still no kernel)."""
+    import torch
+
+    memory_config = memory_config or ttnn.DRAM_MEMORY_CONFIG
+    dt = {"bf16": ttnn.bfloat16, "fp32": ttnn.float32}[buf.dtype]
+    ly = ttnn.TILE_LAYOUT if buf.layout == "tile" else ttnn.ROW_MAJOR_LAYOUT
+    dev = ttnn.allocate_tensor_on_device(ttnn.Shape(buf.shape), dt, ly, mesh, memory_config)
+    if zero:
+        tdt = {"bf16": torch.bfloat16, "fp32": torch.float32}[buf.dtype]
+        host = ttnn.from_torch(torch.zeros(buf.shape, dtype=tdt), dtype=dt, layout=ly)
+        ttnn.copy_host_to_device_tensor(host, dev)
+    return dev
+
+
+def is_linear(cfg: Qwen4Config, layer: int) -> bool:
+    return cfg.layer_types[layer] == LINEAR

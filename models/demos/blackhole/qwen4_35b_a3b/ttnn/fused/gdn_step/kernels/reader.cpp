@@ -20,7 +20,8 @@
 #include "trace.h"
 
 namespace {
-constexpr uint32_t cb_p = 0, cb_s = 1, cb_t = 2, cb_z = 3, cb_ab = 4, cb_dtna = 5, cb_w = 6, cb_state = 7;
+constexpr uint32_t cb_p = 0, cb_s = 1, cb_t = 2, cb_z = 3, cb_ab = 4, cb_dtna = 5, cb_w = 6, cb_state = 7,
+                   cb_stateb = 20;
 constexpr uint32_t cb_mask = 8, cb_scaler = 9;
 constexpr uint32_t cb_beta = 18, cb_decay = 19, cb_gall = 29;
 #if !defined(GDN_VALUE_HEADS) || !defined(GDN_QK_HEADS)
@@ -39,6 +40,29 @@ constexpr uint32_t gqa = value_heads / qk_heads;
 #ifndef GDN_STATE_IN_WRITER
 #define GDN_STATE_IN_WRITER 0
 #endif
+#ifndef GDN_CONV_ONE_ROUND
+#define GDN_CONV_ONE_ROUND 0
+#endif
+// 1: this kernel (NCRISC, the other NoC) writes the new state back after its item loop instead of the writer kernel
+// (BRISC); then the state reads (writer, NoC 0) and writes (NoC 1) travel on different NoCs.
+#ifndef GDN_STATE_WRITE_IN_READER
+#define GDN_STATE_WRITE_IN_READER 0
+#endif
+// the last GDN_STATE_SPLIT_TILES tiles of every item's state: read here (NoC 1) into cb_stateb (see writer.cpp)
+#ifndef GDN_STATE_SPLIT_TILES
+#define GDN_STATE_SPLIT_TILES 0
+#endif
+#ifndef GDN_STATE_CHUNK
+#define GDN_STATE_CHUNK 0
+#endif
+#ifndef GDN_STATE_HEAD_MAJOR
+#define GDN_STATE_HEAD_MAJOR 0
+#endif
+// 1: read only row 0 of each tap tile (the conv broadcasts row 0 of its tap operand): two 32 B reads per tile instead
+// of 2 KB.  2: the same, and the tap CB is first filled with NaNs (a check that no other row is consumed).
+#ifndef GDN_TAPS_ROW
+#define GDN_TAPS_ROW 0
+#endif
 // 1: the writer kernel (other RISC, other NOC) streams the state in at kernel start, ahead of the compute (writer.cpp)
 constexpr bool state_in_writer = GDN_STATE_IN_WRITER;
 constexpr bool skip_taps = GDN_ABLATE & 1, skip_slots = GDN_ABLATE & 2, skip_state_read = GDN_ABLATE & 4,
@@ -47,6 +71,19 @@ constexpr uint32_t k_tile0 = qk_heads * head_tiles, v_tile0 = 2 * k_tile0, z_til
                    a_tile = z_tile0 + value_heads * head_tiles, b_tile = a_tile + 1;
 constexpr uint32_t bf16_tile_bytes = 2048, fp32_tile_bytes = 4096, face_elements = 256, face_bytes = 512,
                    half_row_bytes = 32;
+
+constexpr uint32_t state_chunk = GDN_STATE_CHUNK;
+constexpr bool state_head_major = GDN_STATE_HEAD_MAJOR;
+constexpr uint32_t cb_outs = 25, cb_outsb = 33;
+// the last GDN_OUT_SPLIT_TILES tiles of every item's new state are written here (NoC 1), see writer.cpp
+#ifndef GDN_OUT_SPLIT_TILES
+#define GDN_OUT_SPLIT_TILES 0
+#endif
+constexpr bool skip_state_write = GDN_ABLATE & 16;
+// the state item's index in the state tensor (see writer.cpp)
+constexpr uint32_t item_page(uint32_t lane, uint32_t head, uint32_t rows) {
+    return state_head_major ? head * rows + lane : lane * value_heads + head;
+}
 
 constexpr uint32_t face_element(uint32_t row, uint32_t col) {
     return ((row >> 4) * 2 + (col >> 4)) * face_elements + (row & 15) * 16 + (col & 15);
@@ -78,6 +115,18 @@ struct ConvInputs {
     uint32_t taps;       // cb_t: four taps per tile, tile-major
 };
 
+// GDN_CONV_AHEAD = N >= 1: the conv input groups carry transaction ids and N of them are in flight (the compute gets
+// group t as soon as its own reads landed, instead of after a barrier on every outstanding read) GDN_L2_EARLY: the
+// reduce scalers are pushed while the first conv input groups are in flight (the compute runs the q/k l2 norms before
+// the v conv, see compute.cpp)
+#ifndef GDN_L2_EARLY
+#define GDN_L2_EARLY 0
+#endif
+#ifndef GDN_CONV_AHEAD
+#define GDN_CONV_AHEAD 0
+#endif
+constexpr NocOptions conv_opts = GDN_CONV_AHEAD ? NocOptions::TXN_ID : NocOptions::DEFAULT;
+
 // Issues (without a barrier) tile `tile`'s conv input group: page `page` of the projection, of the three older ring
 // slots and of the four taps.
 template <
@@ -100,62 +149,90 @@ void read_conv_group(
     const Tap0& tap0,
     const Tap1& tap1,
     const Tap2& tap2,
-    const Tap3& tap3) {
+    const Tap3& tap3,
+    uint32_t trid = 0) {
     const Noc noc;
     const CoreLocalMem<uint32_t> projected_l1(conv_l1.projected), slots_l1(conv_l1.slots), taps_l1(conv_l1.taps);
     if constexpr (!skip_proj) {
-        noc.async_read(
+        noc.async_read<conv_opts>(
             projected,
             projected_l1,
             projected.get_aligned_page_size(),
             {.page_id = page},
-            {.offset_bytes = tile * bf16_tile_bytes});
+            {.offset_bytes = tile * bf16_tile_bytes},
+            {.trid = trid});
     }
     if constexpr (!skip_slots) {
-        noc.async_read(
+        noc.async_read<conv_opts>(
             slot0,
             slots_l1,
             slot0.get_aligned_page_size(),
             {.page_id = page},
-            {.offset_bytes = (3 * tile + 0) * bf16_tile_bytes});
-        noc.async_read(
+            {.offset_bytes = (3 * tile + 0) * bf16_tile_bytes},
+            {.trid = trid});
+        noc.async_read<conv_opts>(
             slot1,
             slots_l1,
             slot1.get_aligned_page_size(),
             {.page_id = page},
-            {.offset_bytes = (3 * tile + 1) * bf16_tile_bytes});
-        noc.async_read(
+            {.offset_bytes = (3 * tile + 1) * bf16_tile_bytes},
+            {.trid = trid});
+        noc.async_read<conv_opts>(
             slot2,
             slots_l1,
             slot2.get_aligned_page_size(),
             {.page_id = page},
-            {.offset_bytes = (3 * tile + 2) * bf16_tile_bytes});
+            {.offset_bytes = (3 * tile + 2) * bf16_tile_bytes},
+            {.trid = trid});
     }
     if constexpr (!skip_taps) {
-        noc.async_read(
-            tap0,
-            taps_l1,
-            tap0.get_aligned_page_size(),
-            {.page_id = page},
-            {.offset_bytes = (4 * tile + 0) * bf16_tile_bytes});
-        noc.async_read(
-            tap1,
-            taps_l1,
-            tap1.get_aligned_page_size(),
-            {.page_id = page},
-            {.offset_bytes = (4 * tile + 1) * bf16_tile_bytes});
-        noc.async_read(
-            tap2,
-            taps_l1,
-            tap2.get_aligned_page_size(),
-            {.page_id = page},
-            {.offset_bytes = (4 * tile + 2) * bf16_tile_bytes});
-        noc.async_read(
-            tap3,
-            taps_l1,
-            tap3.get_aligned_page_size(),
-            {.page_id = page},
-            {.offset_bytes = (4 * tile + 3) * bf16_tile_bytes});
+        if constexpr (GDN_TAPS_ROW) {
+            // row 0 of face 0 (columns 0-15) and of face 1 (columns 16-31)
+            const auto issue_row = [&](const auto& tap, uint32_t index) {
+                for (uint32_t face = 0; face < 2; ++face) {
+                    noc.async_read<conv_opts>(
+                        tap,
+                        taps_l1,
+                        half_row_bytes,
+                        {.page_id = page, .offset_bytes = face * face_bytes},
+                        {.offset_bytes = (4 * tile + index) * bf16_tile_bytes + face * face_bytes},
+                        {.trid = trid});
+                }
+            };
+            issue_row(tap0, 0);
+            issue_row(tap1, 1);
+            issue_row(tap2, 2);
+            issue_row(tap3, 3);
+        } else {
+            noc.async_read<conv_opts>(
+                tap0,
+                taps_l1,
+                tap0.get_aligned_page_size(),
+                {.page_id = page},
+                {.offset_bytes = (4 * tile + 0) * bf16_tile_bytes},
+                {.trid = trid});
+            noc.async_read<conv_opts>(
+                tap1,
+                taps_l1,
+                tap1.get_aligned_page_size(),
+                {.page_id = page},
+                {.offset_bytes = (4 * tile + 1) * bf16_tile_bytes},
+                {.trid = trid});
+            noc.async_read<conv_opts>(
+                tap2,
+                taps_l1,
+                tap2.get_aligned_page_size(),
+                {.page_id = page},
+                {.offset_bytes = (4 * tile + 2) * bf16_tile_bytes},
+                {.trid = trid});
+            noc.async_read<conv_opts>(
+                tap3,
+                taps_l1,
+                tap3.get_aligned_page_size(),
+                {.page_id = page},
+                {.offset_bytes = (4 * tile + 3) * bf16_tile_bytes},
+                {.trid = trid});
+        }
     }
 }
 }  // namespace
@@ -210,14 +287,17 @@ void kernel_main() {
     GDN_STAMP(1);
 
     // after the conv inputs (the compute starts with the conv): the reduce scalers, then a/b and dt_bias / -exp(A)
+    auto push_scalers = [&]() {
+        // reduce scalers (fp32, whole tiles): 1.0 for sums, 1/128 for means
+        CircularBuffer(cb_scaler).reserve_back(2);
+        const uint32_t scaler_l1 = CircularBuffer(cb_scaler).get_write_ptr();
+        fill_words(scaler_l1, fp32_tile_bytes / 4, 0x3F800000u);
+        fill_words(scaler_l1 + fp32_tile_bytes, fp32_tile_bytes / 4, 0x3C000000u);
+        CircularBuffer(cb_scaler).push_back(2);
+    };
     auto read_gate_inputs = [&]() {
-        {
-            // reduce scalers (fp32, whole tiles): 1.0 for sums, 1/128 for means
-            CircularBuffer(cb_scaler).reserve_back(2);
-            const uint32_t scaler_l1 = CircularBuffer(cb_scaler).get_write_ptr();
-            fill_words(scaler_l1, fp32_tile_bytes / 4, 0x3F800000u);
-            fill_words(scaler_l1 + fp32_tile_bytes, fp32_tile_bytes / 4, 0x3C000000u);
-            CircularBuffer(cb_scaler).push_back(2);
+        if constexpr (!GDN_L2_EARLY) {
+            push_scalers();
         }
 
         // a/b of every lane and the head's dt_bias / -exp(A) tiles, once per core: the compute turns them into the
@@ -275,14 +355,54 @@ void kernel_main() {
                 .projected = CircularBuffer(cb_p).get_write_ptr(),
                 .slots = CircularBuffer(cb_s).get_write_ptr(),
                 .taps = CircularBuffer(cb_t).get_write_ptr()};
-            read_conv_group(qkv_pages[0], 0, conv_l1, projected, slot0, slot1, slot2, tap0, tap1, tap2, tap3);
-            for (uint32_t t = 0; t < qkv_tiles; ++t) {
-                if (t + 1 < qkv_tiles) {
+            if constexpr (GDN_TAPS_ROW == 2) {
+                fill_words(conv_l1.taps, 4 * qkv_tiles * bf16_tile_bytes / 4, 0x7FC07FC0u);  // bf16 NaN pairs
+            }
+            if constexpr (GDN_CONV_AHEAD) {
+                for (uint32_t g = 0; g < GDN_CONV_AHEAD; ++g) {
                     read_conv_group(
-                        qkv_pages[t + 1], t + 1, conv_l1, projected, slot0, slot1, slot2, tap0, tap1, tap2, tap3);
+                        qkv_pages[g], g, conv_l1, projected, slot0, slot1, slot2, tap0, tap1, tap2, tap3, 1 + g);
                 }
-                noc.async_read_barrier();  // groups <= t + 1 landed; group t goes to the compute, P[t] to the newest
-                                           // slot
+            } else if constexpr (GDN_CONV_ONE_ROUND) {
+                // all 12 groups in flight at once and one barrier: the 13-26 cores that read the same pages are served
+                // by different source L1s in parallel instead of paying a barrier round trip per group
+                for (uint32_t t = 0; t < qkv_tiles; ++t) {
+                    read_conv_group(qkv_pages[t], t, conv_l1, projected, slot0, slot1, slot2, tap0, tap1, tap2, tap3);
+                }
+                noc.async_read_barrier();
+            } else {
+                read_conv_group(qkv_pages[0], 0, conv_l1, projected, slot0, slot1, slot2, tap0, tap1, tap2, tap3);
+            }
+            if constexpr (GDN_L2_EARLY) {
+                push_scalers();  // while the first groups are in flight
+            }
+            for (uint32_t t = 0; t < qkv_tiles; ++t) {
+                if constexpr (GDN_CONV_AHEAD) {
+                    // group t's reads (trid 1 + t % AHEAD) landed; its trid is free for group t + AHEAD
+                    noc.async_read_barrier<NocOptions::TXN_ID>({.trid = 1 + t % GDN_CONV_AHEAD});
+                    if (t + GDN_CONV_AHEAD < qkv_tiles) {
+                        read_conv_group(
+                            qkv_pages[t + GDN_CONV_AHEAD],
+                            t + GDN_CONV_AHEAD,
+                            conv_l1,
+                            projected,
+                            slot0,
+                            slot1,
+                            slot2,
+                            tap0,
+                            tap1,
+                            tap2,
+                            tap3,
+                            1 + t % GDN_CONV_AHEAD);
+                    }
+                } else if constexpr (!GDN_CONV_ONE_ROUND) {
+                    if (t + 1 < qkv_tiles) {
+                        read_conv_group(
+                            qkv_pages[t + 1], t + 1, conv_l1, projected, slot0, slot1, slot2, tap0, tap1, tap2, tap3);
+                    }
+                    noc.async_read_barrier();  // groups <= t + 1 landed; group t goes to the compute, P[t] to the
+                                               // newest slot
+                }
                 if constexpr (!skip_newest) {
                     if (write_flags & (t < 2 * head_tiles ? 2u : 1u)) {
                         noc.async_write(
@@ -297,9 +417,37 @@ void kernel_main() {
                 CircularBuffer(cb_s).push_back(3);
                 CircularBuffer(cb_t).push_back(4);
             }
+            if constexpr (GDN_CONV_AHEAD) {
+                noc_async_read_set_trid(0, noc_index);  // the tag is sticky: later reads are untagged again
+            }
             GDN_STAMP(3);
             read_gate_inputs();
             GDN_STAMP(2);
+#if GDN_STATE_SPLIT_TILES
+            {
+                // every item's split tiles at once (they all fit: items <= DEPTH_IN, nothing else waits on them), so
+                // the compute finds them next to the writer RISC's part
+                constexpr uint32_t rows = get_compile_time_arg_val(0);
+                constexpr uint32_t split_tiles = GDN_STATE_SPLIT_TILES, first = head_state_tiles - split_tiles;
+                const uint32_t base = CircularBuffer(cb_stateb).get_write_ptr();
+                CircularBuffer(cb_stateb).reserve_back(items * split_tiles);
+                for (uint32_t i = 0; i < items; ++i) {
+                    const uint32_t item_lane = get_arg_val<uint32_t>(arg_items0 + 2 * i);
+                    const uint32_t item_head = get_arg_val<uint32_t>(arg_items0 + 2 * i + 1);
+                    for (uint32_t c = 0; c < split_tiles * fp32_tile_bytes / state_chunk; ++c) {
+                        noc.async_read(
+                            state,
+                            CoreLocalMem<uint32_t>(base + i * split_tiles * fp32_tile_bytes),
+                            state_chunk,
+                            {.page_id = item_page(item_lane, item_head, rows) * head_state_tiles + first +
+                                        c * (state_chunk / fp32_tile_bytes)},
+                            {.offset_bytes = c * state_chunk});
+                    }
+                }
+                noc.async_read_barrier();
+                CircularBuffer(cb_stateb).push_back(items * split_tiles);
+            }
+#endif
         }
 
         // Order = the order the compute frees the buffers (the state and mask after the recurrence, z after the gated
@@ -383,6 +531,65 @@ void kernel_main() {
             noc.async_read_barrier();
             CircularBuffer(cb_z).push_back(head_tiles);
             CircularBuffer(cb_w).push_back(head_tiles);
+        }
+    }
+#if GDN_OUT_SPLIT_TILES
+    {
+        // the last GDN_OUT_SPLIT_TILES tiles of every item's new state, in item order as the compute hands them over
+        // (cb_outsb); the writer RISC (NoC 0) writes the others
+        constexpr uint32_t rows = get_compile_time_arg_val(0);
+        constexpr uint32_t split_tiles = GDN_OUT_SPLIT_TILES, first = head_state_tiles - split_tiles;
+        static_assert(
+            state_chunk && (split_tiles * fp32_tile_bytes) % state_chunk == 0,
+            "GDN_OUT_SPLIT_TILES needs chunked state");
+        for (uint32_t item = 0; item < items; ++item) {
+            const uint32_t lane = get_arg_val<uint32_t>(arg_items0 + 2 * item);
+            const uint32_t head = get_arg_val<uint32_t>(arg_items0 + 2 * item + 1);
+            CircularBuffer outsb(cb_outsb);
+            outsb.wait_front(split_tiles);
+            for (uint32_t c = 0; c < (skip_state_write ? 0 : split_tiles * fp32_tile_bytes / state_chunk); ++c) {
+                noc.async_write(
+                    outsb,
+                    state,
+                    state_chunk,
+                    {.offset_bytes = c * state_chunk},
+                    {.page_id =
+                         item_page(lane, head, rows) * head_state_tiles + first + c * (state_chunk / fp32_tile_bytes)});
+            }
+            noc.async_write_barrier();
+            outsb.pop_front(split_tiles);
+        }
+    }
+#endif
+    if constexpr (GDN_STATE_WRITE_IN_READER) {
+        // the new state of every item, in item order, as the compute hands it over (cb_outs)
+        constexpr uint32_t rows = get_compile_time_arg_val(0);
+        for (uint32_t item = 0; item < items; ++item) {
+            const uint32_t lane = get_arg_val<uint32_t>(arg_items0 + 2 * item);
+            const uint32_t head = get_arg_val<uint32_t>(arg_items0 + 2 * item + 1);
+            CircularBuffer(cb_outs).wait_front(head_state_tiles);
+            if constexpr (state_chunk) {
+                for (uint32_t c = 0; c < head_state_tiles * fp32_tile_bytes / state_chunk; ++c) {
+                    noc.async_write(
+                        CircularBuffer(cb_outs),
+                        state,
+                        state_chunk,
+                        {.offset_bytes = c * state_chunk},
+                        {.page_id =
+                             item_page(lane, head, rows) * head_state_tiles + c * (state_chunk / fp32_tile_bytes)});
+                }
+            } else {
+                for (uint32_t t = 0; t < head_state_tiles; ++t) {
+                    noc.async_write(
+                        CircularBuffer(cb_outs),
+                        state,
+                        state.get_aligned_page_size(),
+                        {.offset_bytes = t * fp32_tile_bytes},
+                        {.page_id = item_page(lane, head, rows) * head_state_tiles + t});
+                }
+            }
+            noc.async_write_barrier();
+            CircularBuffer(cb_outs).pop_front(head_state_tiles);
         }
     }
     noc.async_write_barrier();
