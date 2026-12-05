@@ -106,10 +106,14 @@ std::vector<PerimeterPort> fabric_perimeter(const FabricContext& fabric_context,
         fabric_context.get_fabric_topology());
     const auto& down_planes = rtoptions.get_fabric_inter_domain_down_planes();
     for (auto& p : perimeter) {
-        if (down_planes.contains(p.plane)) {
+        if (p.link_trained && down_planes.contains(p.plane)) {
+            log_warning(
+                tt::LogFabric, "fabric graph: perimeter link {} chan {} plane {} taken down", p.node, p.eth_chan, p.plane);
             p.link_trained = false;
         }
     }
+    // the links taken down move past the live ones
+    number_live_planes_first(perimeter);
     return perimeter;
 }
 
@@ -154,16 +158,6 @@ GraphFabricBuildSession::GraphFabricBuildSession(FabricContext& fabric_context) 
             }
         }
         perimeter_ = fabric_perimeter(fabric_context, vc2_forwards);
-        for (const auto& p : perimeter_) {
-            if (p.link_trained && rtoptions.get_fabric_inter_domain_down_planes().contains(p.plane)) {
-                log_warning(
-                    tt::LogFabric,
-                    "fabric graph: perimeter link {} chan {} plane {} taken down",
-                    p.node,
-                    p.eth_chan,
-                    p.plane);
-            }
-        }
         const auto down =
             std::count_if(perimeter_.begin(), perimeter_.end(), [](const auto& p) { return !p.link_trained; });
         log_info(

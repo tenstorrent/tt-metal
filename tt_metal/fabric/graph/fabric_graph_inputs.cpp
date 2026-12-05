@@ -233,10 +233,20 @@ std::vector<PerimeterPort> perimeter_ports(
             .peer_asic = l.peer_asic,
             .peer_chan = l.peer_chan});
     }
-    std::sort(out.begin(), out.end(), [](const PerimeterPort& a, const PerimeterPort& b) {
-        return std::tie(a.node, a.direction, a.plane) < std::tie(b.node, b.direction, b.plane);
-    });
+    number_live_planes_first(out);
     return out;
+}
+
+void number_live_planes_first(std::vector<PerimeterPort>& perimeter) {
+    // per side: live before down, each in channel order
+    std::sort(perimeter.begin(), perimeter.end(), [](const PerimeterPort& a, const PerimeterPort& b) {
+        return std::make_tuple(a.node, a.direction, !a.link_trained, a.eth_chan) <
+               std::make_tuple(b.node, b.direction, !b.link_trained, b.eth_chan);
+    });
+    std::map<std::pair<FabricNodeId, RoutingDirection>, uint32_t> next_plane;
+    for (auto& p : perimeter) {
+        p.plane = next_plane[{p.node, *p.direction}]++;
+    }
 }
 
 std::map<std::tuple<FabricNodeId, RoutingDirection, uint32_t>, uint32_t> relay_planes(
