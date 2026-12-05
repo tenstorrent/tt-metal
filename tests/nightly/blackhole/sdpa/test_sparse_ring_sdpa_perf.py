@@ -395,15 +395,22 @@ LOCAL_ROWS = 16384
 LOCAL_HEADS, LOCAL_KV_HEADS = 8, 2
 WINDOW_TOKENS = 1024
 GLOBAL_TOKENS = 256
-# id: (block_size, GQA, kv_chains, k_chunk, global queries as side queries)
+# id: (block_size, GQA, kv_chains, k_chunk, global queries: "rows" (ordinary rows on the last device), "side" (side
+# queries on every device) or "none" (window only))
 LOCAL_VARIANTS = {
-    "mha_b64_chains_k256": (64, False, True, 256, False),
-    "mha_b64_k256": (64, False, False, 256, False),
-    "mha_b128_k256": (128, False, False, 256, False),
-    "gqa_b128_k256": (128, True, False, 256, False),
-    "gqa_b128_k128": (128, True, False, 128, False),
-    "gqa_b128_k256_side": (128, True, False, 256, True),
-    "gqa_b128_k128_side": (128, True, False, 128, True),
+    "mha_b64_chains_k256": (64, False, True, 256, "rows"),
+    "mha_b64_k256": (64, False, False, 256, "rows"),
+    "mha_b128_k256": (128, False, False, 256, "rows"),
+    "gqa_b128_k256": (128, True, False, 256, "rows"),
+    "gqa_b128_k128": (128, True, False, 128, "rows"),
+    "mha_b64_k256_side": (64, False, False, 256, "side"),
+    "gqa_b64_k256_side": (64, True, False, 256, "side"),
+    "gqa_b128_k256_side": (128, True, False, 256, "side"),
+    "gqa_b128_k128_side": (128, True, False, 128, "side"),
+    "window_mha_b64_chains_k256": (64, False, True, 256, "none"),
+    "window_mha_b64_k256": (64, False, False, 256, "none"),
+    "window_gqa_b64_k256": (64, True, False, 256, "none"),
+    "window_gqa_b128_k256": (128, True, False, 256, "none"),
 }
 
 
@@ -427,8 +434,9 @@ class LocalBench:
         self.kv_mha = tuple(case._upload(x.repeat_interleave(case.group, dim=1), case.seq_dims) for x in (k, v))
         self.side_q = case._upload(q[:, :, n - GLOBAL_TOKENS :], case.dims(None, 1))
 
-    def mask(self, block, side):
-        """[S, H, rows, S * nb_pad] window mask (+ the side rows' own-shard blocks with side)."""
+    def mask(self, block, glob):
+        """[S, H, rows, S * nb_pad] window mask with the global queries as `glob` says (see LOCAL_VARIANTS)."""
+        side = glob == "side"
         geo, S, H = self.geo[block], MESH_CONFIG.sp_size, self.case.H
         nb, nb_pad = geo.nb(), geo.nb_pad()
         w = WINDOW_TOKENS // block
@@ -443,16 +451,17 @@ class LocalBench:
         if side:  # side block j of every device keeps its own shard's blocks
             for s in range(S):
                 mask[s, nb : nb + n_glob, s * nb_pad : s * nb_pad + nb] = 1
-        else:  # the last device's last blocks keep every block
+        elif glob == "rows":  # the last device's last blocks keep every block
             mask[S - 1, nb - n_glob : nb] = live_k.to(torch.int32)
         return mask[:, None].expand(S, H, rows, S * nb_pad).contiguous()
 
     def call(self, variant):
         rt, case = self.rt, self.case
-        block, gqa, kv_chains, k_chunk, side = LOCAL_VARIANTS[variant]
+        block, gqa, kv_chains, k_chunk, glob = LOCAL_VARIANTS[variant]
+        side = glob == "side"
         k, v = self.kv_gqa if gqa else self.kv_mha
         bufs = case if gqa else self.mha_case
-        t_mask = case._upload(self.mask(block, side), case.dims(0, 1), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT)
+        t_mask = case._upload(self.mask(block, glob), case.dims(0, 1), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT)
         config = ttnn.SDPAProgramConfig(
             compute_with_storage_grid_size=rt.sdpa_compute_grid,
             q_chunk_size=block,
