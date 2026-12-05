@@ -15,7 +15,9 @@ ENV, ENV_FID = "QWEN4_QSA_FAST", "QWEN4_QSA_SDPA_FID"
 
 def chain_options() -> dict:
     opts = {}
-    if os.environ.get(ENV, "0") == "1":
+    if (
+        os.environ.get(ENV, "1") == "1"
+    ):  # coordinator: FAST set default ON (D-26, bit-identical, no new sync); QWEN4_QSA_FAST=0 = old chain
         opts.update(idx_tail=True, sel_pipe=True, post_tiles=2, seg_mask=True, mt_live=True)
     if os.environ.get(ENV_FID):
         opts["fid_sdpa"] = os.environ[ENV_FID]
