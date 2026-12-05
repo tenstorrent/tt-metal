@@ -8416,6 +8416,34 @@
    "VX.1#test_determinism": "PASS"
   }
  },
+ "VX.1P": {
+  "attempts": 0,
+  "duration_s": 341.3,
+  "history": [
+   {
+    "s": 341.3,
+    "status": "PASS",
+    "t": "2026-12-05T06:17:21"
+   }
+  ],
+  "last_run": "2026-12-05T06:17:18",
+  "log": "/scratch/dnijemcevic/bringup/deepseek_v41_flash_d_p/runs/galaxy_8x4-full/run1/logs/VX.1P.log",
+  "rc": 0,
+  "reason": [],
+  "stamp": {
+   "reused": [],
+   "units": {
+    "VX.1P": "dea8ff9d4570924e",
+    "VX.1P#test_determinism": "96737caef00695d5"
+   }
+  },
+  "started": "2026-12-05T06:11:36",
+  "status": "PASS",
+  "units": {
+   "VX.1P": "PASS",
+   "VX.1P#test_determinism": "PASS"
+  }
+ },
  "WA.0": {
   "attempts": 0,
   "duration_s": 35.5,

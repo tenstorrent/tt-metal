@@ -2689,5 +2689,10 @@
   "cross_branch_compared_5120": 91,
   "cross_branch_mismatch_5120": 0,
   "cross_branch_repeat_mismatch_5120": 0
+ },
+ "VX.1P": {
+  "cross_branch_compared_8192": 91,
+  "cross_branch_mismatch_8192": 0,
+  "cross_branch_repeat_mismatch_8192": 0
  }
 }
