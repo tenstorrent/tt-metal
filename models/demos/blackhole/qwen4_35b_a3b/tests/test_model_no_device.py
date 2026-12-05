@@ -386,6 +386,100 @@ def test_generate_teacher_forcing_and_dead_lanes():
         model.generate([[1]], 10**6)
 
 
+# ------------------------------------------------------------------------------------------------ b5-hostgap levers
+def test_early_positions_written_once_behind_the_previous_step():
+    model, log = make(split=True, trace=True, early_positions=True)
+    zeros = torch.zeros(32, dtype=torch.long)
+    model.step(zeros, 0)
+    i_read = log.index(("read",))
+    sp = [(i, e[2]) for i, e in enumerate(log) if e[0] == "set_position" and e[1] == 0]
+    assert [p for _, p in sp] == [0, 1]  # this step's inputs, then the NEXT step's inputs ...
+    assert sp[0][0] < min(i for i, e in enumerate(log) if e[0] in ("embed", "capture"))
+    assert sp[1][0] < i_read  # ... queued before the blocking token read, behind the step's own launches
+    n = len(log)
+    model.step(zeros, 1)  # position 1 is already on the device: not written again
+    assert [e[2] for e in log[n:] if e[0] == "set_position" and e[1] == 0] == [2]
+    model.step(zeros, 7)  # a jump (new batch / seek): the early write is stale and is redone
+    assert [e[2] for e in log[n:] if e[0] == "set_position" and e[1] == 0][-2:] == [7, 8]
+    off, log_off = make(split=True, trace=True)
+    off.step(zeros, 0)
+    assert [e[2] for e in log_off if e[0] == "set_position" and e[1] == 0] == [0]  # default: unchanged
+
+
+class FakeDeviceFedParts(FakeParts):
+    """device_feed parts: the token row is the embedding input; the lagged read returns a token that encodes its step."""
+
+    def __init__(self, log, with_ple=True):
+        super().__init__(log, with_ple)
+        self.k = 0
+
+    def upload_token_row(self, tokens, buf):
+        buf.v = self.ids = tokens.clone()
+        self.log.append(("upload_token_row", tuple(tokens.tolist())[:1]))
+
+    def residual_from_token_row(self, token_row):
+        self.log.append(("embed_row",))
+        return Box(0)
+
+    def read_tokens_async(self, token_row):
+        self.k += 1
+        self.log.append(("read_async", self.k))
+        return self.k
+
+    def read_tokens_finish(self, pending):
+        self.log.append(("read_finish", pending))
+        return torch.full((32,), 1000 + pending)
+
+
+def test_decode_pipelined_launches_next_a_before_reading_the_token():
+    log = []
+    model = M.Qwen4Model(
+        None, CFG, None,
+        layer_factory=lambda spec: FakeLayer(spec.index, "gdn" if spec.kind == LINEAR else "qsa", log),
+        parts_factory=lambda build: FakeDeviceFedParts(log),
+        hooks=RecordingHooks(log),
+        options=M.ModelOptions(device_feed=True),
+        driver=FakeDriver(log),
+    )  # fmt: skip
+    zeros = torch.zeros(32, dtype=torch.long)
+    assert not model.can_pipeline(0, 4)  # nothing captured yet
+    for pos in range(36):
+        model.step(zeros, pos)
+    assert model.can_pipeline(36, 100)
+    assert ("upload_token_row", (0,)) in log and not any(e[0] == "upload_ids" for e in log)
+    stage = {entry[0]: key[0] for key, entry in model._traces.items()}
+    log.clear()
+    res = model.decode_pipelined(torch.full((32,), 7), 36, 4)
+    assert [r.pos for r in res] == [36, 37, 38, 39] and [int(r.tokens[0]) for r in res] == [1001, 1002, 1003, 1004]
+    seq = [
+        ("replay", stage[e[1]]) if e[0] == "replay" else (e[0], e[1] if len(e) > 1 else None)
+        for e in log
+        if e[0] in ("replay", "read_async", "read_finish", "ple_host", "set_position", "upload_token_row")
+        and not (e[0] == "set_position" and e[1] != 0)
+    ]
+    assert seq[:3] == [("upload_token_row", (7,)), ("set_position", 0), ("replay", "A")]
+    # step 0: lookup of the host token 7, P, B, then token read enqueued, positions of step 1, A of step 1, and only then the wait
+    assert seq[3] == ("ple_host", (7,) * 32) and seq[4:8] == [
+        ("replay", "P"),
+        ("replay", "B"),
+        ("read_async", 1),
+        ("set_position", 0),
+    ]
+    assert seq[8:10] == [("replay", "A"), ("read_finish", 1)]
+    assert seq[10] == ("ple_host", (1001,) * 32)  # the next step's PLE lookup uses the token that was read late
+    assert [e for e in seq if e[0] == "upload_token_row"] == [
+        ("upload_token_row", (7,))
+    ]  # later tokens never touch the host
+    assert (
+        sum(e == ("replay", "A") for e in seq) == 4 and sum(e == ("replay", "B") for e in seq) == 4
+    )  # no A after the last step
+    assert model.pos == 40
+    plain, _ = make(split=True, trace=True)  # device_feed off: the pipelined path is refused
+    with pytest.raises(RuntimeError):  # allow-pytest.raises: run with --noconftest, the fixture is in the root conftest
+        plain.decode_pipelined(zeros, 0, 4)
+    model.close()
+
+
 # ------------------------------------------------------------------------------------------------ lockstep harness
 class FakeSlice(FakeLayer):
     """Layer whose partial carries (slice id, layer, block): the host-sum fake adds the slice ids."""

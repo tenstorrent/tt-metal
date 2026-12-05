@@ -30,7 +30,9 @@ ap.add_argument("--kv", default="row")
 ap.add_argument(
     "--idxtail", type=int, default=0
 )  # fused index_tail program (qsa_q4.index_tail4) instead of split/index_q/ring/pool
+ap.add_argument("--x", default="")  # extra QsaChipStock switches, "sel_pipe=1,post_tiles=2" (ints)
 a = ap.parse_args()
+xo = {k: int(v) for k, v in (kv.split("=") for kv in a.x.split(",") if kv)}
 torch.set_num_threads(8)
 w, cfg = qd.load_weights(3)
 geom = cfg.per_chip(4).qsa
@@ -50,6 +52,7 @@ chain = QsaChipStock(
     mask_out=not a.nomask,
     kv_mode=a.kv,
     idx_tail=bool(a.idxtail),
+    **xo,
 )
 cos, sin = qd.rope_table_cfg(ws.dims, hist + 16)
 chain.load_history(

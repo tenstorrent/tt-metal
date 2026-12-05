@@ -75,3 +75,14 @@ def test_dram_footprint_per_chip():
         assert mb(s.kv_bytes) == pytest.approx(kv_mb, abs=1.0)
         assert mb(s.index_bytes) == pytest.approx(idx_mb, abs=0.6)
         assert 10 * (s.kv_bytes + s.index_bytes) < 8 * 2**30  # < 8 GiB of the 32 GB per chip at 32K
+
+
+def test_length_mask_add_is_a_select():
+    """segment_rows_masked.cpp writes bf16 0xFF7F into the masked columns instead of adding neg_mask: x + NEG == NEG for every finite score."""
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn.qsa_stock import NEG
+
+    neg = torch.tensor(NEG).bfloat16()
+    assert int(neg.view(torch.int16).item()) & 0xFFFF == 0xFF7F
+    x = (torch.randn(8192) * 1e4).bfloat16()
+    assert torch.equal(x + neg, neg.expand_as(x))
+    assert torch.equal(x + torch.zeros_like(x), x)
