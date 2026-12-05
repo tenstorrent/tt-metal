@@ -80,6 +80,19 @@ def test_hifi_full_ab(mesh_device):
         return round(time.time() - t0, 4), [tuple(t.clone().float() for t in o) for o in out]
 
     names = {True: "hifi4", False: "hifi2"}
+    only = [k for k, env in (("experts_hifi4", "MAGI2_AB_EXPERTS_ONLY"), ("split_hifi4", "MAGI2_AB_SPLIT_ONLY"))
+            if os.environ.get(env, "0") == "1"]  # fmt: skip
+    if only:  # session 24: "hifi4" = only the routed experts and / or the MoE split linear on HiFi4
+
+        def set_fid(m, hi):
+            for k in only:
+                lm.LIN_FID[k] = hi
+            lm.set_linear_fidelity_orig(m, False)
+
+        if not hasattr(lm, "set_linear_fidelity_orig"):
+            lm.set_linear_fidelity_orig = lm.set_linear_fidelity
+        lm.set_linear_fidelity = set_fid
+        logger.info(f"HIFI AB: only {only} switched (other linears HiFi2 on both sides)")
     res = {"tokens": [s.n for s in seqs], "hifi4": {"untraced": [], "traced": []},
            "hifi2": {"untraced": [], "traced": []}}  # fmt: skip
     outs, first = {}, {}

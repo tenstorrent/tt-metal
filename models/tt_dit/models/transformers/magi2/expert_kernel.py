@@ -152,9 +152,9 @@ def routed_experts(x_rm: ttnn.Tensor, x_row_index: ttnn.Tensor, counts: ttnn.Ten
         c = {**c, "stamp": 0, "duo": 0}
     nb, mt_max, xrows, wcost, il = gu.shape[-1] // (2 * TILE), c["mt"], c["xrows"], c["wcost"], c["il"]
     if fidelity is None:  # a74: the lossless linear fidelity (HiFi2; MAGI2_HIFI4=1: HiFi4)
-        from .layers_magi2 import linear_fidelity
+        from .layers_magi2 import expert_fidelity
 
-        fidelity = linear_fidelity()
+        fidelity = expert_fidelity()
     assert x_rm.dtype == ttnn.bfloat16 and (x_rm.layout == ttnn.ROW_MAJOR_LAYOUT or rm4), (x_rm.dtype, x_rm.layout)
     assert gu.dtype == dn.dtype and gu.dtype in (ttnn.bfloat16, ttnn.bfloat8_b, ttnn.bfloat4_b), (gu.dtype, dn.dtype)
     assert d % TILE == 0 and inter % (TILE * nb) == 0
