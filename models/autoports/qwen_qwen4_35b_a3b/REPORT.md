@@ -131,7 +131,25 @@ Long-bucket defect localised: the same 32K context built by teacher-forced decod
   `dim` keyword the 2 FAIL_TO_PASS tests (test_integrate[True/False]) call; PASS_TO_PASS 2398/2398. The first hard
   attempt was killed by devjob's hang watchdog (no output for 600 s during agent calls, a launcher error, not a
   defect; kept in swe_hard_b8_killed_hang600); serve_run now prints a progress heartbeat (3d8184e32bf).
-- gpqa198 / swe100: after hour 24.
+- **gpqa198, B=16 served: 172/198 = 86.9% (CI95 81.5-90.9), card 86.9.** Snapshot 6642691d607, release defaults, no
+  launcher env: IDDEAL, QSA tail remap on device, measured KV pool 691200, gdn_fp32_state, AR round-2 streaming,
+  QMK_QSA_MIN_CORES 64. The served_check gate passed at launch (all four checks, B=16 150.1 tok/s total, 59.6 per user).
+  max-model-len 65536, concurrency 16, sampling and reasoning as gpqa10 (flags.json identical except tasks /
+  concurrency / out).
+  - By level: easy undergraduate 48/52 (92.3%), hard undergraduate 56/62 (90.3%), hard graduate 67/82 (81.7%),
+    post-graduate 0/1, unrated 1/1.
+  - By domain: physics 80/86 (93.0%), chemistry 79/93 (84.9%), biology 13/19 (68.4%).
+  - 190 stop, **8 cut at the 65536-token context (finish length, counted wrong)**. Each was still reasoning coherently,
+    not looping (swe_scan: cut_at_cap only). The card allows 393216 new tokens, so these 8 are a context-length
+    deviation from the card's setup, not model errors. 0 errors.
+  - Completion tokens 1.43M (median 1336, max 64536). Per-request decode median 39.5 tok/s, aggregate about 560-660
+    tok/s (heartbeat at 16 running). TTFT median 1.77 s.
+  - Eval wall 2789 s (46.5 min) vs my pre-launch estimate of about 2.6 h. That estimate used served_check's
+    total_tok_s (150), which counts the TTFT of 16 simultaneous prompts. The steady aggregate was about 4x higher,
+    and replies were shorter than facts.md (median 1.3K vs 9-16K).
+  - The early partial score (61/64) was survivorship (short, easy replies finish first). It was checked during the
+    run: same setup as gpqa10, shuffled options, balanced gold and predicted letters, reasoning present.
+- swe100: planned at B=16, start no later than 19:00Z.
 
 ## Hours and cost (bringup/run_cost.py)
 At 08:35Z 12-05: $995 API-equivalent over 20.8 h (opus $980, sonnet $15; 11622 model calls). Largest per agent: integration/AR $168, head+PLE $129, generator $122, builder $105, GDN decode $83, QSA decode $77, QSA prefill $69, prefill pipeline $63, coordinator $59 (full table: python3 bringup/run_cost.py). Per item: from the status line (format
