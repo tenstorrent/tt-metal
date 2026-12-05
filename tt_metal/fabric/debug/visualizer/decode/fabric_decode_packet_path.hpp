@@ -26,19 +26,18 @@
 #include <cstdint>
 #include <optional>
 #include <span>
-#include <string_view>
 
 #include <hostdevcommon/fabric_common.h>
 #include <nlohmann/json.hpp>
 
 #include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_packet_header.hpp"
-#include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_route_view.hpp"
+#include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_mesh_geometry.hpp"
 
 namespace tt::tt_fabric::decode {
 
 using json = nlohmann::ordered_json;
 
-struct InterpretContext;
+struct ValueContext;
 
 // Why a branch of a path ends. A stop is a node that reads nothing (its action is null): the visualizer still draws
 // the arrow toward it.
@@ -60,17 +59,6 @@ enum class PathEnd : uint8_t {
 // Which map of a 2D route a hop's action byte comes from.
 enum class RouteMap : uint8_t { Y, X };
 
-// The ring buffer channel a slot is in.
-struct SlotChannel {
-    bool is_receiver = false;
-    uint32_t vc = 0;
-    uint32_t channel = 0;
-};
-
-// The channel of a ring buffer region's path, "channels/<senders|receivers>/vc<v>/ch<c>/ring_buffer" as
-// for_each_router_region spells it. Null for any other path.
-std::optional<SlotChannel> find_slot_channel(std::string_view path);
-
 // The action byte a 2D router on `coord` facing `facing` reads, and the map it's from, as the router's codec picks it:
 // an intermesh ingress receiver reads Y first (Routing2DCodec::decode_action_y_first); otherwise an E/W-facing router,
 // or a Z-facing one on a mesh whose express axis is X, reads X, and any other reads Y first
@@ -89,14 +77,15 @@ Action2DRead read_2d_action(
 // The side a 1D forward leaves `chip` by, arriving with `facing`: straight through, out the side opposite. On a mesh
 // that wraps around, a chip with exactly two neighbors has its two routers wired together, so a forward arriving from
 // one leaves toward the other (FabricBuilder::get_router_connection_pairs).
-eth_chan_directions find_1d_exit_direction(const RouteView& routes, FabricNodeId chip, eth_chan_directions facing);
+eth_chan_directions find_1d_exit_direction(
+    const MeshGeometry& geometry, FabricNodeId chip, eth_chan_directions facing);
 
 // A 1D slot's path: a chain, node i reading actions[i], each forward leaving by find_1d_exit_direction. Null when
-// context.path isn't a ring buffer or the slot's router isn't in context.routes.
+// context.path isn't in a channel.
 json make_1d_path_json(
-    std::span<const RoutingFieldsConstants::LowLatency::HopAction> actions, const InterpretContext& context);
+    std::span<const RoutingFieldsConstants::LowLatency::HopAction> actions, const ValueContext& context);
 
 // A 2D slot's path: breadth first, each direction in a hop's byte, lowest first, a child. Null as in 1D.
-json make_2d_path_json(const Route2DMaps& maps, const InterpretContext& context);
+json make_2d_path_json(const Route2DMaps& maps, const ValueContext& context);
 
 }  // namespace tt::tt_fabric::decode

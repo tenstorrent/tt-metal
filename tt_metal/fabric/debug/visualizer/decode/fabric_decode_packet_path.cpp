@@ -5,9 +5,7 @@
 #include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_packet_path.hpp"
 
 #include <bit>
-#include <charconv>
 #include <set>
-#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -27,7 +25,9 @@ struct PathNode {
     std::optional<FabricNodeId> chip;
     // The side the packet arrives on: the facing of the router that reads the hop.
     eth_chan_directions facing = eth_chan_directions::EAST;
-    const RouteRouter* router = nullptr;
+    // The router that reads the hop, when it's on this rank: where it is, and its manifest entry.
+    std::optional<manifest::RouterRef> router_ref;
+    const manifest::Router* router = nullptr;
     std::optional<uint32_t> vc;
     std::optional<uint32_t> parent;
     std::optional<eth_chan_directions> via;
@@ -40,39 +40,69 @@ struct PathNode {
 
 PathNode make_stop(std::optional<FabricNodeId> chip, PathEnd end) { return PathNode{.chip = chip, .end = end}; }
 
+// A hop on `chip`, arriving with `facing`, read by the router `router_ref` names when it's on this rank.
+PathNode make_hop(
+    const manifest::ManifestFacts& facts,
+    FabricNodeId chip,
+    eth_chan_directions facing,
+    const std::optional<manifest::RouterRef>& router_ref,
+    std::optional<uint32_t> vc) {
+    return PathNode{
+        .chip = chip,
+        .facing = facing,
+        .router_ref = router_ref,
+        .router = router_ref.has_value() ? manifest::find_router(facts, *router_ref) : nullptr,
+        .vc = vc};
+}
+
+// The ERISC whose fields give a receiver channel's values: the first that runs it, since validate_manifest checks that
+// every ERISC that runs it agrees. Null when none does.
+std::optional<uint32_t> find_receiver_erisc(const manifest::ReceiverChannel& receiver) {
+    return receiver.serviced_by_eriscs.empty() ? std::nullopt : std::optional(receiver.serviced_by_eriscs.front());
+}
+
+// The receiver channel `channel` on VC `vc` of `router`. Null when the router has none there.
+const manifest::ReceiverChannel* find_receiver(const manifest::Router& router, uint32_t vc, uint32_t channel) {
+    const auto& receivers = router.channels.receivers;
+    return vc < receivers.size() && channel < receivers[vc].size() ? &receivers[vc][channel] : nullptr;
+}
+
+// Whether a receiver channel's packets arrive from another mesh, so the router reads their map Y first: its
+// intermesh_ingress field, fed only on 2D fabric. False when it isn't fed, or no ERISC runs the channel.
+bool is_intermesh_ingress(const manifest::ReceiverChannel& receiver) {
+    const std::optional<uint32_t> erisc = find_receiver_erisc(receiver);
+    return erisc.has_value() && receiver.fields.at(*erisc).intermesh_ingress.value_or(false);
+}
+
 // The node a packet sent `direction` from `chip` reaches, received on VC `vc`: a hop onto the chip one coordinate step
 // that way, arriving with the opposite facing, read by that chip's router on `routing_plane` when it's on this rank.
 // For Z, the far end of the chip's Z link. A stop when there's no such chip, or the link leaves the mesh.
 PathNode follow_link(
-    const RouteView& routes,
+    const RankContext& rank,
     FabricNodeId chip,
     eth_chan_directions direction,
     routing_plane_id_t routing_plane,
     std::optional<uint32_t> vc) {
     if (direction == eth_chan_directions::Z) {
-        const RouteRouter* z_router = routes.find_receiving_router(chip, routing_plane, eth_chan_directions::Z);
-        if (z_router == nullptr || !z_router->peer.has_value()) {
+        const std::optional<manifest::RouterRef> z_ref =
+            rank.geometry.find_receiving_router(chip, routing_plane, eth_chan_directions::Z);
+        const manifest::Router* z_router = z_ref.has_value() ? manifest::find_router(rank.facts, *z_ref) : nullptr;
+        if (z_router == nullptr || !z_router->link.peer.has_value()) {
             return make_stop(std::nullopt, PathEnd::UNKNOWN_CHIP);
         }
-        if (z_router->is_intermesh) {
-            return make_stop(z_router->peer->node, PathEnd::LEAVES_MESH);
+        const manifest::RouterRef& peer = *z_router->link.peer;
+        if (z_router->link.edge_capability == EdgeCapability::INTERMESH) {
+            return make_stop(peer.node, PathEnd::LEAVES_MESH);
         }
-        return PathNode{
-            .chip = z_router->peer->node,
-            .facing = eth_chan_directions::Z,
-            .router = routes.find_router(*z_router->peer),
-            .vc = vc};
+        return make_hop(rank.facts, peer.node, eth_chan_directions::Z, peer, vc);
     }
-    const std::optional<FabricNodeId> next_chip = routes.find_next_chip(chip, direction);
+    const std::optional<FabricNodeId> next_chip = rank.geometry.find_next_chip(chip, direction);
     if (!next_chip.has_value()) {
         return make_stop(std::nullopt, PathEnd::OFF_MESH);
     }
     const eth_chan_directions facing = get_opposite_direction(direction);
-    return PathNode{
-        .chip = next_chip,
-        .facing = facing,
-        .router = routes.find_receiving_router(*next_chip, routing_plane, facing),
-        .vc = vc};
+    return make_hop(
+        rank.facts, *next_chip, facing, rank.geometry.find_receiving_router(*next_chip, routing_plane, facing), vc);
 }
 
 // The first node, and what reading it needs beyond the node: its receiver channel, and whether that's an intermesh
@@ -86,28 +116,28 @@ struct FirstNode {
 // Who reads the slot's route next. A receiver slot: its own router, on the slot's VC. A sender slot: the receiver at
 // the far end of its router's link, on the same VC; a stop when the link leaves the mesh (its far side rewrites the
 // map) or goes nowhere decode can place.
-std::optional<FirstNode> find_first_node(const InterpretContext& context) {
-    const std::optional<SlotChannel> slot = find_slot_channel(context.path);
-    const RouteRouter* router = context.routes.find_router(context.router_ref);
-    if (!slot.has_value() || router == nullptr) {
+std::optional<FirstNode> find_first_node(const ValueContext& context) {
+    // The interpreters that call this are a ring buffer's, so the path is the slot's channel's ring buffer.
+    const std::optional<manifest::RegionPathChannel> slot = manifest::find_region_path_channel(context.path);
+    if (!slot.has_value()) {
         return std::nullopt;
     }
+    const manifest::Router& router = context.router;
     const FabricNodeId chip = context.router_ref.node;
+    const eth_chan_directions facing = find_router_facing(router);
     if (slot->is_receiver) {
-        const bool has_receiver =
-            slot->vc < router->receivers.size() && slot->channel < router->receivers[slot->vc].size();
+        const manifest::ReceiverChannel* receiver = find_receiver(router, slot->vc, slot->channel);
         return FirstNode{
-            .node = PathNode{.chip = chip, .facing = router->facing, .router = router, .vc = slot->vc},
+            .node = make_hop(context.rank.facts, chip, facing, context.router_ref, slot->vc),
             .receiver_channel = slot->channel,
-            .intermesh_ingress = has_receiver && router->receivers[slot->vc][slot->channel].intermesh_ingress};
+            .intermesh_ingress = receiver != nullptr && is_intermesh_ingress(*receiver)};
     }
-    if (router->is_intermesh) {
+    if (router.link.edge_capability == EdgeCapability::INTERMESH) {
         const std::optional<FabricNodeId> peer_chip =
-            router->peer.has_value() ? std::optional(router->peer->node) : std::nullopt;
+            router.link.peer.has_value() ? std::optional(router.link.peer->node) : std::nullopt;
         return FirstNode{.node = make_stop(peer_chip, PathEnd::LEAVES_MESH)};
     }
-    return FirstNode{
-        .node = follow_link(context.routes, chip, router->facing, context.router_ref.key.routing_plane, slot->vc)};
+    return FirstNode{.node = follow_link(context.rank, chip, facing, context.router_ref.key.routing_plane, slot->vc)};
 }
 
 // The VC a hop's receiver forwards on, which its children are received on. Each VC has one receiver channel, so a
@@ -116,37 +146,15 @@ std::optional<uint32_t> find_forwarding_vc(const PathNode& node, uint32_t receiv
     if (node.router == nullptr || !node.vc.has_value()) {
         return std::nullopt;
     }
-    const std::vector<std::vector<RouteReceiver>>& receivers = node.router->receivers;
-    if (*node.vc >= receivers.size() || receiver_channel >= receivers[*node.vc].size()) {
-        return std::nullopt;
-    }
-    return receivers[*node.vc][receiver_channel].forwards_on;
-}
-
-// Reads the next number of `text`, and moves past it. Null when `text` doesn't start with one.
-std::optional<uint32_t> consume_number(std::string_view& text) {
-    uint32_t number = 0;
-    const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), number);
-    if (error != std::errc{} || end == text.data()) {
-        return std::nullopt;
-    }
-    text.remove_prefix(static_cast<size_t>(end - text.data()));
-    return number;
-}
-
-// Moves past `prefix` when `text` starts with it.
-bool consume_prefix(std::string_view& text, std::string_view prefix) {
-    if (!text.starts_with(prefix)) {
-        return false;
-    }
-    text.remove_prefix(prefix.size());
-    return true;
+    const manifest::ReceiverChannel* receiver = find_receiver(*node.router, *node.vc, receiver_channel);
+    const std::optional<uint32_t> erisc = receiver != nullptr ? find_receiver_erisc(*receiver) : std::nullopt;
+    return erisc.has_value() ? receiver->forwards_on_vc.at(*erisc) : std::nullopt;
 }
 
 json make_node_json(const PathNode& node) {
     json out;
     out["chip"] = node.chip.has_value() ? json(manifest::chip_path(*node.chip)) : json(nullptr);
-    out["router"] = node.router != nullptr ? json(manifest::router_path(node.router->ref)) : json(nullptr);
+    out["router"] = node.router_ref.has_value() ? json(manifest::router_path(*node.router_ref)) : json(nullptr);
     out["vc"] = node.vc.has_value() ? json(*node.vc) : json(nullptr);
     out["parent"] = node.parent.has_value() ? json(*node.parent) : json(nullptr);
     out["via"] = node.via.has_value() ? json(manifest::lower_enum_name(*node.via)) : json(nullptr);
@@ -167,29 +175,6 @@ json make_nodes_json(const std::vector<PathNode>& nodes) {
 
 }  // namespace
 
-std::optional<SlotChannel> find_slot_channel(std::string_view path) {
-    SlotChannel slot;
-    if (!consume_prefix(path, "channels/")) {
-        return std::nullopt;
-    }
-    if (consume_prefix(path, "receivers/vc")) {
-        slot.is_receiver = true;
-    } else if (!consume_prefix(path, "senders/vc")) {
-        return std::nullopt;
-    }
-    const std::optional<uint32_t> vc = consume_number(path);
-    if (!vc.has_value() || !consume_prefix(path, "/ch")) {
-        return std::nullopt;
-    }
-    const std::optional<uint32_t> channel = consume_number(path);
-    if (!channel.has_value() || path != "/ring_buffer") {
-        return std::nullopt;
-    }
-    slot.vc = *vc;
-    slot.channel = *channel;
-    return slot;
-}
-
 Action2DRead read_2d_action(
     const Route2DMaps& maps,
     MeshCoord coord,
@@ -207,9 +192,10 @@ Action2DRead read_2d_action(
     return Action2DRead{.action = y_action, .map = RouteMap::Y};
 }
 
-eth_chan_directions find_1d_exit_direction(const RouteView& routes, FabricNodeId chip, eth_chan_directions facing) {
-    const RouteMesh* mesh = routes.find_mesh(chip.mesh_id);
-    const uint8_t neighbors = routes.find_neighbor_directions(chip);
+eth_chan_directions find_1d_exit_direction(
+    const MeshGeometry& geometry, FabricNodeId chip, eth_chan_directions facing) {
+    const MeshGrid* mesh = geometry.find_mesh(chip.mesh_id);
+    const uint8_t neighbors = geometry.find_neighbor_directions(chip);
     const uint8_t facing_bit = facing < eth_chan_directions::COUNT ? Routing2DCodec::action_bit(facing) : 0;
     if (mesh != nullptr && mesh->wraps_around && std::popcount(neighbors) == 2 && (neighbors & facing_bit) != 0) {
         return static_cast<eth_chan_directions>(std::countr_zero(static_cast<uint8_t>(neighbors & ~facing_bit)));
@@ -217,7 +203,7 @@ eth_chan_directions find_1d_exit_direction(const RouteView& routes, FabricNodeId
     return get_opposite_direction(facing);
 }
 
-json make_1d_path_json(std::span<const HopAction> actions, const InterpretContext& context) {
+json make_1d_path_json(std::span<const HopAction> actions, const ValueContext& context) {
     const std::optional<FirstNode> first = find_first_node(context);
     if (!first.has_value()) {
         return json(nullptr);
@@ -235,9 +221,9 @@ json make_1d_path_json(std::span<const HopAction> actions, const InterpretContex
             node.end = node.delivers ? PathEnd::DELIVERED : PathEnd::NO_ACTION;
             break;
         }
-        const eth_chan_directions exit = find_1d_exit_direction(context.routes, *node.chip, node.facing);
+        const eth_chan_directions exit = find_1d_exit_direction(context.rank.geometry, *node.chip, node.facing);
         PathNode next = follow_link(
-            context.routes,
+            context.rank,
             *node.chip,
             exit,
             routing_plane,
@@ -249,12 +235,12 @@ json make_1d_path_json(std::span<const HopAction> actions, const InterpretContex
     return make_nodes_json(nodes);
 }
 
-json make_2d_path_json(const Route2DMaps& maps, const InterpretContext& context) {
+json make_2d_path_json(const Route2DMaps& maps, const ValueContext& context) {
     const std::optional<FirstNode> first = find_first_node(context);
     if (!first.has_value()) {
         return json(nullptr);
     }
-    const RouteView& routes = context.routes;
+    const MeshGeometry& geometry = context.rank.geometry;
     const routing_plane_id_t routing_plane = context.router_ref.key.routing_plane;
     std::vector<PathNode> nodes{first->node};
     // Each chip and side a hop reached. Finite, so the walk ends: a hop reaching one again is a loops stop.
@@ -268,8 +254,8 @@ json make_2d_path_json(const Route2DMaps& maps, const InterpretContext& context)
             continue;
         }
         const FabricNodeId chip = *nodes[index].chip;
-        const RouteMesh* mesh = routes.find_mesh(chip.mesh_id);
-        const std::optional<MeshCoord> coord = routes.find_chip_coord(chip);
+        const MeshGrid* mesh = geometry.find_mesh(chip.mesh_id);
+        const std::optional<MeshCoord> coord = geometry.find_chip_coord(chip);
         const bool intermesh_ingress = index == 0 && first->intermesh_ingress;
         const Action2DRead read =
             coord.has_value() && mesh != nullptr
@@ -290,7 +276,7 @@ json make_2d_path_json(const Route2DMaps& maps, const InterpretContext& context)
                 continue;
             }
             const auto direction = static_cast<eth_chan_directions>(bit);
-            PathNode child = follow_link(routes, chip, direction, routing_plane, forwarding_vc);
+            PathNode child = follow_link(context.rank, chip, direction, routing_plane, forwarding_vc);
             if (!child.end.has_value() && !reached.emplace(*child.chip, child.facing).second) {
                 child = make_stop(child.chip, PathEnd::LOOPS);
             }

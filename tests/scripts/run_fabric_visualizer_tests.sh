@@ -10,7 +10,7 @@
 # Run from the repository root with a built tree: tests/scripts/run_fabric_visualizer_tests.sh
 #   BUILD_DIR   the tree (default ./build)
 #   COMPONENT   run only one component's tests: its unit binary, its fixture checks and its after-run checks. One of
-#               common, manifest, capture; unset runs every component.
+#               common, manifest, capture, decode; unset runs every component.
 # Each fixture run writes under generated/fabric_visualizer_tests/<config>.
 set -euo pipefail
 
@@ -54,8 +54,8 @@ fixture_check_prefix() {
     case $1 in
         manifest) echo Manifest ;;
         capture) echo Capture ;;
-        common) echo "" ;;
-        *) echo "Unknown COMPONENT '$1': expected common, manifest or capture" >&2; exit 1 ;;
+        common | decode) echo "" ;;
+        *) echo "Unknown COMPONENT '$1': expected common, manifest, capture or decode" >&2; exit 1 ;;
     esac
 }
 
@@ -127,6 +127,9 @@ if runs_component manifest; then
 fi
 if runs_component capture; then
     "$BIN_DIR/fabric_capture_unit_tests"
+fi
+if runs_component decode; then
+    "$BIN_DIR/fabric_decode_unit_tests"
 fi
 
 # ---------------------------------------------------------------------------

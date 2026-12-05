@@ -7,10 +7,8 @@
 #include <algorithm>
 #include <array>
 #include <bit>
-#include <charconv>
 #include <cstddef>
 #include <iterator>
-#include <system_error>
 #include <type_traits>
 #include <variant>
 #include <vector>
@@ -19,6 +17,7 @@
 #include <tt_stl/assert.hpp>
 
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_fields.hpp"
+#include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_paths.hpp"
 
 namespace tt::tt_fabric::decode {
 
@@ -145,40 +144,10 @@ json make_code_profiling_timer_json(uint32_t index) {
 
 }  // namespace
 
-std::optional<uint32_t> find_path_erisc(std::string_view path) {
-    // for_each_router_region spells a field region's path "<fields path>/erisc<N>/<key>", where the fields path is
-    // "fields" or ends in "/fields".
-    constexpr std::string_view k_erisc_marker = "fields/erisc";
-    const size_t marker = path.find(k_erisc_marker);
-    if (marker == std::string_view::npos || (marker != 0 && path[marker - 1] != '/')) {
-        return std::nullopt;
-    }
-    const std::string_view rest = path.substr(marker + k_erisc_marker.size());
-    uint32_t erisc = 0;
-    const auto [end, error] = std::from_chars(rest.data(), rest.data() + rest.size(), erisc);
-    if (error != std::errc{} || end == rest.data() || end == rest.data() + rest.size() || *end != '/') {
-        return std::nullopt;
-    }
-    return erisc;
-}
-
-InterpretContext make_interpret_context(
-    const manifest::ManifestFacts& facts,
-    const RouteView& routes,
-    const manifest::RouterRef& ref,
-    const manifest::Router& router,
-    std::string_view path) {
+const manifest::Mesh& get_router_mesh(const manifest::ManifestFacts& facts, const manifest::RouterRef& ref) {
     const manifest::Mesh* mesh = manifest::find_mesh(facts, ref.node.mesh_id);
-    TT_FATAL(mesh != nullptr, "Fabric decode: the manifest has no mesh {} for router {}", *ref.node.mesh_id, path);
-    return InterpretContext{
-        .arch = facts.arch,
-        .fabric = facts.fabric,
-        .mesh = *mesh,
-        .router = router,
-        .router_ref = ref,
-        .routes = routes,
-        .path = path,
-        .erisc = find_path_erisc(path)};
+    TT_FATAL(mesh != nullptr, "Fabric decode: the manifest has no mesh {} for a router", *ref.node.mesh_id);
+    return *mesh;
 }
 
 bool is_handshake_complete(const erisc::datamover::handshake::handshake_info_t& info) {
@@ -201,33 +170,33 @@ json summarize_bytes(std::span<const std::byte> bytes) {
     return out;
 }
 
-json Interpreter<uint32_t>::make_json(uint32_t value, const InterpretContext& /*context*/) { return json(value); }
+json Interpreter<uint32_t>::make_json(uint32_t value, const ValueContext& /*context*/) { return json(value); }
 
 json Interpreter<std::byte>::make_region_json(
-    std::span<const std::byte> elements, const InterpretContext& /*context*/) {
+    std::span<const std::byte> elements, const ValueContext& /*context*/) {
     return summarize_bytes(elements);
 }
 
-json Interpreter<EDMStatus>::make_json(EDMStatus value, const InterpretContext& /*context*/) {
+json Interpreter<EDMStatus>::make_json(EDMStatus value, const ValueContext& /*context*/) {
     return detail::make_enum_json(value);
 }
 
-json Interpreter<TerminationSignal>::make_json(TerminationSignal value, const InterpretContext& /*context*/) {
+json Interpreter<TerminationSignal>::make_json(TerminationSignal value, const ValueContext& /*context*/) {
     return detail::make_enum_json(value);
 }
 
 json Interpreter<connection_interface::ConnectionValue>::make_json(
-    connection_interface::ConnectionValue value, const InterpretContext& /*context*/) {
+    connection_interface::ConnectionValue value, const ValueContext& /*context*/) {
     return detail::make_enum_json(value);
 }
 
 json Interpreter<CoordinatedEriscContextSwitchState>::make_json(
-    CoordinatedEriscContextSwitchState value, const InterpretContext& /*context*/) {
+    CoordinatedEriscContextSwitchState value, const ValueContext& /*context*/) {
     return detail::make_enum_json(value);
 }
 
 json Interpreter<erisc::datamover::handshake::handshake_info_t>::make_json(
-    const erisc::datamover::handshake::handshake_info_t& value, const InterpretContext& /*context*/) {
+    const erisc::datamover::handshake::handshake_info_t& value, const ValueContext& /*context*/) {
     json out;
     out["local_value"] = value.local_value;
     out["complete"] = is_handshake_complete(value);
@@ -238,7 +207,7 @@ json Interpreter<erisc::datamover::handshake::handshake_info_t>::make_json(
 }
 
 json Interpreter<SenderChannelProducerCursor>::make_json(
-    const SenderChannelProducerCursor& value, const InterpretContext& /*context*/) {
+    const SenderChannelProducerCursor& value, const ValueContext& /*context*/) {
     json out;
     out["write_counter"] = value.write_counter;
     out["write_index"] = value.write_index;
@@ -246,7 +215,7 @@ json Interpreter<SenderChannelProducerCursor>::make_json(
 }
 
 json Interpreter<EDMChannelWorkerLocationInfo>::make_json(
-    const EDMChannelWorkerLocationInfo& value, const InterpretContext& /*context*/) {
+    const EDMChannelWorkerLocationInfo& value, const ValueContext& /*context*/) {
     json out;
     out["worker_semaphore_address"] = value.worker_semaphore_address;
     out["worker_teardown_semaphore_address"] = value.worker_teardown_semaphore_address;
@@ -256,7 +225,7 @@ json Interpreter<EDMChannelWorkerLocationInfo>::make_json(
 }
 
 json Interpreter<ChannelTrimmingOverrides>::make_json(
-    const ChannelTrimmingOverrides& value, const InterpretContext& /*context*/) {
+    const ChannelTrimmingOverrides& value, const ValueContext& /*context*/) {
     json out;
     out["sender_channel_min_packet_size_seen_bytes_by_vc"] = value.sender_channel_min_packet_size_seen_bytes_by_vc;
     out["sender_channel_max_packet_size_seen_bytes_by_vc"] = value.sender_channel_max_packet_size_seen_bytes_by_vc;
@@ -270,11 +239,12 @@ json Interpreter<ChannelTrimmingOverrides>::make_json(
 // Element i of the region is timer bit i. Whether that timer is enabled is its bit in the ERISC's
 // code_profiling_timers field, written only when the context names the ERISC.
 json Interpreter<CodeProfilingTimerResult>::make_json(
-    const CodeProfilingTimerResult& value, const InterpretContext& context) {
+    const CodeProfilingTimerResult& value, const ValueContext& context) {
     json out;
     out["timer"] = make_code_profiling_timer_json(context.element_index);
-    if (context.erisc.has_value() && context.element_index < sizeof(uint32_t) * 8) {
-        if (const manifest::RouterFields* fields = find_erisc_router_fields(context.router, *context.erisc)) {
+    const std::optional<uint32_t> erisc = manifest::find_region_path_erisc(context.path);
+    if (erisc.has_value() && context.element_index < sizeof(uint32_t) * 8) {
+        if (const manifest::RouterFields* fields = find_erisc_router_fields(context.router, *erisc)) {
             out["enabled"] = (fields->code_profiling_timers & (uint32_t{1} << context.element_index)) != 0;
         }
     }
@@ -283,9 +253,9 @@ json Interpreter<CodeProfilingTimerResult>::make_json(
     return out;
 }
 
-json Interpreter<FabricTelemetry>::make_json(const FabricTelemetry& value, const InterpretContext& context) {
+json Interpreter<FabricTelemetry>::make_json(const FabricTelemetry& value, const ValueContext& context) {
     // Another version is another layout, so none of its members can be read by this build's names.
-    if (value.static_info.version != context.arch.fabric_telemetry_version) {
+    if (value.static_info.version != context.rank.facts.arch.fabric_telemetry_version) {
         return make_raw_telemetry_json(value);
     }
     json out;
@@ -296,7 +266,7 @@ json Interpreter<FabricTelemetry>::make_json(const FabricTelemetry& value, const
 }
 
 // Only what is the router core's own: the rest of the table is the chip's, written by make_chip_routing_table_json.
-json Interpreter<routing_l1_info_t>::make_json(const routing_l1_info_t& value, const InterpretContext& /*context*/) {
+json Interpreter<routing_l1_info_t>::make_json(const routing_l1_info_t& value, const ValueContext& /*context*/) {
     json out;
     out["state"] = detail::make_enum_json(value.state_manager.state);
     out["command"] = detail::make_enum_json(value.state_manager.command);

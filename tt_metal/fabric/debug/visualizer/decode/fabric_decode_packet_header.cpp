@@ -152,8 +152,8 @@ json make_noc_address_json(uint64_t noc_address, const manifest::NocAddressLayou
 }
 
 json make_noc_command_json(
-    const NocCommandFields& command_fields, NocSendType noc_send_type, const InterpretContext& context) {
-    const manifest::NocAddressLayout& layout = context.arch.noc_address;
+    const NocCommandFields& command_fields, NocSendType noc_send_type, const ValueContext& context) {
+    const manifest::NocAddressLayout& layout = context.rank.facts.arch.noc_address;
     switch (noc_send_type) {
         case NOC_UNICAST_WRITE: return make_unicast_json(command_fields.unicast_write, layout);
         case NOC_UNICAST_READ: return make_unicast_json(command_fields.unicast_read, layout);

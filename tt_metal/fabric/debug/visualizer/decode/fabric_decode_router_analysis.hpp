@@ -14,8 +14,7 @@
 #include <vector>
 
 #include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_interpret.hpp"
-#include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_snapshot.hpp"
-#include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_values.hpp"
+#include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_capture.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_model.hpp"
 
 namespace tt::tt_fabric::decode {
@@ -30,8 +29,6 @@ struct CaptureCoverage {
     size_t num_inactive = 0;
     size_t num_unread = 0;
 };
-
-CaptureCoverage summarize_capture(const RouterValues& values);
 
 // The router's analysis.capture.
 json make_capture_json(const CaptureCoverage& coverage);

@@ -198,11 +198,11 @@ json make_1d_path_entry_actions_json(const uint8_t* entry, uint32_t num_words) {
 // The 1D path table: each nonzero entry's index (its position in the table, which is the distance to its destination),
 // hop count (how many actions it holds, at most what the entry's words fit) and actions, and how many entries are zero.
 // Null when the manifest has no 1D stride.
-json make_1d_path_table_json(const routing_l1_info_t& table, const InterpretContext& context) {
-    if (!context.fabric.routing_1d_extension_words.has_value()) {
+json make_1d_path_table_json(const routing_l1_info_t& table, const ValueContext& context) {
+    if (!context.rank.facts.fabric.routing_1d_extension_words.has_value()) {
         return json(nullptr);
     }
-    const uint32_t num_words = 1 + *context.fabric.routing_1d_extension_words;
+    const uint32_t num_words = 1 + *context.rank.facts.fabric.routing_1d_extension_words;
     const uint32_t stride_bytes = num_words * sizeof(uint32_t);
     const uint32_t num_entries = std::min<uint32_t>(
         MAX_CHIPS_LOWLAT_1D, sizeof(table.routing_path_table_1d.paths) / std::max<uint32_t>(stride_bytes, 1));
@@ -225,12 +225,12 @@ json make_1d_path_table_json(const routing_l1_info_t& table, const InterpretCont
 
 }  // namespace
 
-json make_chip_routing_table_json(const routing_l1_info_t& table, const InterpretContext& context) {
+json make_chip_routing_table_json(const routing_l1_info_t& table, const ValueContext& context) {
     json out;
     out["identity"] = make_chip_identity_json(table);
     out["intra_mesh_directions"] = make_intra_mesh_direction_table_json(table, context.mesh);
     out["inter_mesh_directions"] = make_inter_mesh_direction_table_json(table);
-    const bool is_2d = context.fabric.is_2d_routing;
+    const bool is_2d = context.rank.facts.fabric.is_2d_routing;
     out["exit_nodes"] = is_2d ? make_2d_exit_node_table_json(table) : json(nullptr);
     out["action_vectors"] = is_2d ? make_2d_action_vectors_json(table) : json(nullptr);
     out["multicast_trees"] = is_2d ? make_2d_mcast_trees_json(table) : json(nullptr);

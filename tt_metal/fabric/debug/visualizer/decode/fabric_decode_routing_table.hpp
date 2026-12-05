@@ -17,8 +17,8 @@
 namespace tt::tt_fabric::decode {
 
 // Every member of the routing table but state_manager, which is the router's own. Which of the 1D and 2D members it
-// writes comes from context.fabric (the others are null).
-json make_chip_routing_table_json(const routing_l1_info_t& table, const InterpretContext& context);
+// writes comes from context.rank.facts.fabric (the others are null).
+json make_chip_routing_table_json(const routing_l1_info_t& table, const ValueContext& context);
 
 // Every name make_chip_routing_table_json writes, for analysis.vocabulary: a direction-table entry's (the directions'
 // names, then the two eth_chan_magic_values'), a 2D action-vector or multicast-tree code's ("stop", then the

@@ -7,11 +7,14 @@
 #include <algorithm>
 #include <cstddef>
 #include <iterator>
+#include <span>
 #include <utility>
+#include <variant>
 
 #include <fmt/format.h>
 #include <fmt/ranges.h>
 
+#include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_read.hpp"
 #include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_routing_table.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_paths.hpp"
 #include "tt_metal/fabric/routing_2d_table_builder.hpp"
@@ -165,35 +168,41 @@ void add_mesh_member_findings(const RoutingAnalysis& analysis, bool is_2d, std::
 
 }  // namespace
 
-std::optional<RoutingTableRead> find_routing_table_read(const RouterValues& values) {
-    const RegionRead<routing_l1_info_t>* read =
-        values.find_read<routing_l1_info_t>(make_arch_area_path("routing_table"), std::nullopt);
-    if (read == nullptr || read->elements.empty()) {
+std::optional<RoutingTableRead> find_routing_table_read(const RouterCapture& capture, const manifest::Arch& arch) {
+    const RegionValues<routing_l1_info_t> values = read_region(capture, arch.l1_areas.routing_table);
+    const RegionRead<routing_l1_info_t>* full_read = find_full_read(values);
+    if (full_read == nullptr || full_read->elements.empty()) {
         return std::nullopt;
     }
-    return RoutingTableRead{.table = read->elements.front(), .at = read->bin_offset};
+    return RoutingTableRead{.table = full_read->elements.front(), .at = full_read->bin_offset};
 }
 
 RoutingAnalysis analyze_routing_tables(
-    std::span<const RouterRoutingTable> tables, const manifest::ManifestFacts& facts, std::vector<Finding>& findings) {
+    const RankCapture& rank_capture, const manifest::ManifestFacts& facts, std::vector<Finding>& findings) {
     RoutingAnalysis analysis;
-    for (const RouterRoutingTable& entry : tables) {
-        auto chip = std::ranges::find(analysis.chips, entry.ref.node, &ChipRouting::chip);
+    for (const RouterCapture& capture : rank_capture.routers) {
+        std::optional<RoutingTableRead> read = find_routing_table_read(capture, facts.arch);
+        if (!read.has_value()) {
+            continue;
+        }
+        const manifest::RouterRef& ref = capture.get_ref();
+        auto chip = std::ranges::find(analysis.chips, ref.node, &ChipRouting::chip);
         if (chip == analysis.chips.end()) {
-            analysis.chips.push_back(ChipRouting{.chip = entry.ref.node});
+            analysis.chips.push_back(ChipRouting{.chip = ref.node});
             chip = std::prev(analysis.chips.end());
         }
-        const std::span<const std::byte> bytes = get_common_routing_table_bytes(entry.read.table);
+        const std::span<const std::byte> bytes = get_common_routing_table_bytes(read->table);
         auto copy = std::ranges::find_if(chip->copies, [&](const RoutingTableCopy& other) {
             return std::ranges::equal(get_common_routing_table_bytes(other.read.table), bytes);
         });
         if (copy == chip->copies.end()) {
             chip->copies.push_back(RoutingTableCopy{
-                .read = entry.read, .read_router_ref = entry.ref, .read_manifest_router = entry.router});
+                .read = std::move(*read), .read_router_ref = ref, .read_manifest_router = &capture.get_router()});
             copy = std::prev(chip->copies.end());
         }
-        copy->routers.push_back(entry.path);
-        analysis.copy_by_router[entry.path] = static_cast<uint32_t>(std::distance(chip->copies.begin(), copy));
+        copy->routers.push_back(capture.get_path());
+        analysis.copy_by_router[capture.get_path()] =
+            static_cast<uint32_t>(std::distance(chip->copies.begin(), copy));
     }
     for (const ChipRouting& chip : analysis.chips) {
         add_chip_findings(chip, facts, findings);
@@ -202,11 +211,16 @@ RoutingAnalysis analyze_routing_tables(
     return analysis;
 }
 
-json make_chip_routing_json(const ChipRouting& routing, const manifest::ManifestFacts& facts, const RouteView& routes) {
+json make_chip_routing_json(const ChipRouting& routing, const RankContext& rank) {
     json copies = json::array();
+    const std::string routing_table_path = make_arch_area_path("routing_table");
     for (const RoutingTableCopy& copy : routing.copies) {
-        const InterpretContext context = make_interpret_context(
-            facts, routes, copy.read_router_ref, *copy.read_manifest_router, copy.routers.front());
+        const ValueContext context{
+            .rank = rank,
+            .mesh = get_router_mesh(rank.facts, copy.read_router_ref),
+            .router = *copy.read_manifest_router,
+            .router_ref = copy.read_router_ref,
+            .path = routing_table_path};
         json entry;
         entry["routers"] = copy.routers;
         entry["read_router"] = copy.routers.front();

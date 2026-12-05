@@ -41,31 +41,4 @@ struct DecodeInputs {
 //   the one the capture mentions.
 DecodeInputs load_decode_inputs(const DecodeRequest& request);
 
-// A router in the manifest, with what capture read of it. The pointers are into the DecodeInputs the router was paired
-// from.
-struct CapturedRouter {
-    manifest::RouterRef ref;
-    // The router's path, such as "M0/C7/E0", which pairs it with its record entry.
-    std::string path;
-    const manifest::Chip* chip = nullptr;
-    const manifest::Router* router = nullptr;
-    // The record's entry for the router's chip. Null when the record has no entry for the chip.
-    const capture::ChipRecord* chip_record = nullptr;
-    // The record's entry for the router. Null when the record has no entry for it, so nothing of it was read.
-    const capture::RouterRecord* record = nullptr;
-};
-
-// Every manifest router, each paired with its record entry, and the record entries no manifest router pairs with.
-struct RouterPairing {
-    // In the manifest's order. Only local chips have routers, so remote chips have none here.
-    std::vector<CapturedRouter> routers;
-    // The paths of the record's routers that the manifest has no router for, in the record's order. Decode skips
-    // them. Capture records only the chips the manifest says are local, and the manifest gives remote chips no
-    // routers, so this is empty unless the record and manifest disagree.
-    std::vector<std::string> record_routers_not_in_manifest;
-};
-
-// Pairs each manifest router with the record's entry for it. Fails on a record that names a router twice.
-RouterPairing pair_routers_with_record(const DecodeInputs& inputs);
-
 }  // namespace tt::tt_fabric::decode

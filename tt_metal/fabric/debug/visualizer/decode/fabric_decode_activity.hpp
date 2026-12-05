@@ -3,8 +3,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Activity: whether a router was moving during the capture, and if its loop ran, whether it made progress. It's judged
-// from the regions the manifest marks multi_sampled, by their role, across every read of them: each round's, then the
-// full read's. The router's analysis.activity lists every read's value, then the verdict.
+// from two arch areas, the loop heartbeat word and the fabric telemetry, across every read of them: each round's, then
+// the full read's. The router's analysis.activity lists every read's value, then the verdict.
 
 #pragma once
 
@@ -15,7 +15,7 @@
 #include <vector>
 
 #include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_interpret.hpp"
-#include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_values.hpp"
+#include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_capture.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_model.hpp"
 
 namespace tt::tt_fabric::decode {
@@ -50,9 +50,9 @@ struct HeartbeatRead {
     uint64_t value = 0;
 };
 
-// The region the manifest marks LOOP_HEARTBEAT, across its reads.
+// The loop heartbeat word (arch.l1_areas.heartbeat), across its reads.
 struct LoopHeartbeat {
-    // The region's path below the router's node, such as "l1_areas/heartbeat". Empty when the manifest marks none.
+    // The word's path below the router's node, "l1_areas/heartbeat".
     std::string path;
     // Every read of it, the full read last.
     std::vector<HeartbeatRead> reads;
@@ -60,7 +60,7 @@ struct LoopHeartbeat {
     std::optional<bool> moved;
 };
 
-// One side of one ERISC's heartbeats in the region the manifest marks FABRIC_TELEMETRY.
+// One side of one ERISC's heartbeats in the fabric telemetry (arch.l1_areas.fabric_telemetry).
 struct TelemetryHeartbeat {
     uint32_t erisc = 0;
     HeartbeatSide side = HeartbeatSide::TX;
@@ -89,10 +89,8 @@ bool is_router_heartbeat(uint32_t word, const manifest::HeartbeatProtocol& proto
 // The iteration count in a router's loop heartbeat word: its bits outside magic_mask.
 uint32_t get_heartbeat_count(uint32_t word, const manifest::HeartbeatProtocol& protocol);
 
-// The router's activity, from its regions the manifest marks multi_sampled, found by role (LOOP_HEARTBEAT,
-// FABRIC_TELEMETRY), so a heartbeat the manifest marks later on the router counts with no change here. Fails when the
-// manifest marks more than one region with either role, which this reading doesn't combine.
-RouterActivityVerdict judge_router_activity(const RouterValues& values, const manifest::Arch& arch);
+// The router's activity, from its capture's reads of the loop heartbeat word and the fabric telemetry.
+RouterActivityVerdict judge_router_activity(const RouterCapture& capture, const manifest::Arch& arch);
 
 // The router's analysis.activity: each heartbeat's reads and whether it moved, then the verdict.
 json make_activity_json(const RouterActivityVerdict& activity, const manifest::HeartbeatProtocol& protocol);

@@ -9,7 +9,7 @@
 #include <hostdevcommon/fabric_common.h>
 #include <tt_stl/assert.hpp>
 
-#include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_route_view.hpp"
+#include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_mesh_geometry.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_names.hpp"
 
 namespace tt::tt_fabric::decode {
@@ -43,17 +43,6 @@ json make_direction_names_json(uint8_t bits) {
 }
 
 }  // namespace
-
-CaptureCoverage summarize_capture(const RouterValues& values) {
-    const RouterSnapshot& snapshot = values.get_snapshot();
-    return CaptureCoverage{
-        .status = snapshot.get_read_status(),
-        .reason = snapshot.get_unread_reason(),
-        .num_decoded = values.get_num_read(),
-        .num_inactive = values.get_num_inactive(),
-        .num_unread = values.get_num_unread(),
-    };
-}
 
 json make_capture_json(const CaptureCoverage& coverage) {
     json out;
