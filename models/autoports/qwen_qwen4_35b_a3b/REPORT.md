@@ -1,4 +1,4 @@
-STATUS: current item: gpqa10_b1 served eval (card sampling, 90 min cap) | started at: 2026-12-05T03:55Z | next item: a1 long-bucket defect (decode-built vs prefill-built 32K state), B=32 tie gate + served B=8/16/32, GDN layer critical path | decode DRAM util @ b1 ctx32768: 0.30 (t77, random keys)
+STATUS: current item: served B=16 (served_check + gpqa10 B16) and swe-short, sizing the long evals | started at: 2026-12-05T04:22Z | next item: long evals gpqa198 / swe100 at hour 24; a1 long-bucket defect; B=32 QSA row variance; GDN layer critical path | decode DRAM util @ b1 ctx32768: 0.30 (t77, random keys)
 
 # Qwen4-35B-A3B on QB2 (1x4 Blackhole, TP=4)
 
