@@ -47,7 +47,17 @@ head kernel validated), GDN 0.49 | 0.060, CCL 0.44, router + shared 0.39 | 0.008
 
 ## 3. Served speed (vLLM)
 B=1 (serve_q4r_b1, before the park_l1 fix): 152 tok/s per user, TTFT 1.70 s (35-token prompt, park / restore and
-recapture included). B=8/16/32 served and speeds during evals: pending.
+recapture included). Release config (MoE id dealing IDDEAL 08b0a65801c for B > 1, QSA tail remap on device QWEN4_TAIL_REMAP_DEV default on
+2f34297fab2, prefix caching on, max-model-len 65536, KV pool 655360 tokens, decode traced, strict no-recapture check),
+tools/served_check.py, prompts of 35 tokens, 256 output tokens:
+| B | snapshot | per user tok/s | total tok/s | TTFT | batched==solo | solo repeat | reuse==cold | seeded | probe |
+|---|---|---|---|---|---|---|---|---|---|
+| 1 | a32d473299a (serve_chk_b8) | 81.8 | 81.8 | 1.63 s | - | - | - | - | PASS |
+| 8 | a32d473299a (serve_chk_b8) | 74.5 | 137.9 | 11.4 s (8 at once) | PASS | PASS | PASS | PASS | PASS |
+| 16 | f84441ff252 (serve_chk_b16) | 58.3 | 153.1 | 22.4 s (16 at once) | PASS | PASS | PASS | PASS | PASS |
+The B=16 gate failures of gpqa10_b16 (batched != solo, repeat, seeded) are fixed by IDDEAL: MoE sums no longer depend on
+which rows share the batch. B=1 81.8 tok/s here vs 152 above: the earlier number predates the strict check and the
+park_l1 fix; to recheck against the generator's own B=1 step. Speeds during evals: in section 5.
 
 ## 4. Accuracy on the served path vs fp32
 Generator path B=1 teacher-forced, scored against the v1 emulation bounds (doc/PRECISION.md "Generator-path accuracy"):
@@ -74,6 +84,8 @@ Long-bucket defect localised: the same 32K context built by teacher-forced decod
   differ after ~20 tokens), solo_repeat_equal and seeded_deterministic (PASS: reuse == cold, seeds vary, probe); speed
   B=1 67 tok/s TTFT 1.7 s, B=16 per-user 60.3 / total 153.8 tok/s, TTFT 22.4 s for 16 simultaneous prompts. Output at
   B=16 depends on batch content or history; under investigation (gen_slots16), so this score is a served-path check only.
+  Resolved: the cause was MoE batch-content summation order (IDDEAL fix 08b0a65801c); served_check at B=8 and B=16
+  now ALL PASS (section 3). This gpqa10_b16 score was taken before the fix and is not re-run.
 - swe-short: pending. gpqa198 / swe100: after hour 24.
 
 ## Hours and cost (bringup/run_cost.py)
