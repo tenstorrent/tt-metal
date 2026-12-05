@@ -8,8 +8,16 @@ Layout: a ring of 4 Blackhole chips along mesh axis 1 (`(1, 4)` mesh, 2 links, `
 on a LoudBox (2x4) the tests use the first row. Patches are put in window order (each 2x2 merge
 window's four patches consecutive), padded to 67,584 rows and split along the ring, so the merger is a
 reshape on each chip. Attention is ring attention with the padding masked; everything else is
-sequence parallel. Weights are bf16 and replicated. Activations are currently bf16 in DRAM, except the encoder's
-residual stream, which is fp32 (`tt/vision_block.py`). Matmuls are currently HiFi4 with fp32 accumulation.
+sequence parallel. Weights are bf16 and replicated. Activations are bf16, except the encoder's residual
+stream, which is fp32 (`tt/vision_block.py`). Activations are in DRAM, except in the encoder blocks: the
+norm outputs, the wo and fc1 outputs and the RoPE tables for each layer's RoPE calls are in L1, and none
+is allocated while a ring attention runs. All matmuls accumulate in fp32. The encoder's
+linears (wqkv, wo, fc0, fc1) are HiFi3 with packer L1 accumulation, and ring attention is HiFi3 with
+the approximate exp (`tt/model_config.py`); the norms, patch embed and projector are HiFi4.
+The linears run `ttnn.experimental.minimal_matmul`, except patch embed, which runs `ttnn.linear`
+with a 2D program config (`tt/linear.py`), with per-layer block sizes in `tt/model_config.py`. The
+encoder norms, which cast the fp32 residual stream to bf16, and the final norm run
+`ttnn.experimental.dit_fused_distributed_rmsnorm` without a cluster axis (`tt/rms_norm.py`).
 
 ## Structure
 
@@ -26,18 +34,19 @@ the weights with `reference/checkpoint.py` (`torch` and `safetensors`) and build
 | `reference/checkpoint.py` | Reads `vision_tower.*` and `mm_projector.*` from a Kimi-K3 HF checkpoint |
 | `reference/config.json`, `LICENSE-Kimi-K3` | The K3 `vision_config` and the upstream license |
 | `reference/media_utils.py`, `reference/kimi_k3_vision_processing.py`, `reference/preprocessor_config.json` | Upstream's image processor and its config; the golden for `tt/image_prep.py` |
-| `tt/image_prep.py` | PIL image to `(pixel_values, grid_thws)`, matching the HF processor: `resize_image` (resize, black padding to a multiple of 28 px; uint8), then `pixels_to_patches` (normalize, patchify; float32). `image_to_patches` runs both |
-| `tt/host_prep.py` | Device inputs built on the host: patch rows, position embeddings, RoPE cos/sin, window order, padding to `max_patches` rows |
+| `tt/image_prep.py` | PIL image to `(pixel_values, grid_thws)`, matching the HF processor: `resize_image` (resize, black padding to a multiple of 28 px; uint8), then `pixels_to_patches` (normalize, patchify; float32). `image_to_patches` runs both. `resize_array` is `resize_image` for a uint8 array, skipping PIL when no resize is needed |
+| `tt/host_prep.py` | Device inputs built on the host: patch rows, position embeddings, RoPE cos/sin, window order, padding to `max_patches` rows. The readable form, checked against the reference |
+| `tt/host_fill.py` | The same inputs, bit for bit, built fast and only for the image's rows: patches from uint8 pixels through a table of the 256 normalized values, the position table interpolated as a batch of channel chunks, RoPE tables as sums of per-axis tables |
 | `tt/model_config.py` | `MoonViTConfig`, the grid check, `VisionParallel`, the compute kernel config |
 | `tt/module.py` | `Module`, `ModuleList`, `Parameter`, state-dict loading, `save`/`load`, `load_cached` |
 | `tt/linear.py`, `tt/rms_norm.py` | The leaf layers |
-| `tt/ccl.py` | `ParallelFactor` and `TT_CCL` (links, topology, ring-attention semaphores and buffers), and the ring's fabric config and link count |
-| `tt/device_input.py` | `DeviceInput`: a per-image input allocated once and rewritten in place, so a trace can replay it |
+| `tt/ccl.py` | `ParallelFactor` and `TT_CCL` (links, topology, ring-attention semaphores and buffers), and the ring's fabric config, fabric packet size and link count |
+| `tt/device_input.py` | `DeviceInput`: a per-image input allocated once and rewritten in place, so a trace can replay it. Its host side is a staging buffer in the device's byte layout that a host tensor borrows; a write fills only the new rows, clears the rows the last write left, and copies with no ttnn conversion |
 | `tt/patch_embed.py`, `rope.py`, `vision_attention.py`, `vision_mlp.py`, `vision_block.py` | One TT module per encoder part |
 | `tt/patch_merger.py`, `tt/projector.py` | `TT_Patch_Merger` (no weights) and `TT_Projector` |
-| `tt/vision_model.py` | `TT_MoonViT_Vision_Tower` (patch embed, encoder, merger) and `TT_MoonViT_Vision_Model` (tower, projector) |
+| `tt/vision_model.py` | `TT_MoonViT_Vision_Tower` (patch embed, encoder, merger) and `TT_MoonViT_Vision_Model` (tower, projector). `prepare_inputs` / `prepare_image` write an image's inputs; the position embeddings, RoPE tables and `logical_n` only when the grid changes. `read_output` reads only the chips with real rows |
 | `tt/trace.py` | `Trace`: captures one forward and replays it |
-| `service/media.py` | `KimiK3Media`, the module the encoder service loads: `prepare` (`resize_image`: the item holds uint8 pixels, and `encode` makes the patches), `expansion` (the image's prompt as HF's processor writes it, `<\|media_begin\|>image WxH<\|media_content\|>`, `n_tokens` = h*w/4 `<\|media_pad\|>`, `<\|media_end\|>`; W and H are the size before the resize; tokenized with Kimi's tokenizer, which the constructor loads once per process from the checkpoint folder in `$KIMI_K3_HF_MODEL` if set, else from the `moonshotai/Kimi-K3` repo), `stored_nbytes`, and `load` / `encode` / `close`, which run the model on the ring through one trace that serves every image size and copy each chip's rows straight into the slot. The option `stub_embeddings` writes seeded rows with no chip |
+| `service/media.py` | `KimiK3Media`, the module the encoder service loads: `prepare` (`resize_array`: the item holds uint8 pixels, and `encode` makes the patches, straight into the device inputs), `expansion` (the image's prompt as HF's processor writes it, `<\|media_begin\|>image WxH<\|media_content\|>`, `n_tokens` = h*w/4 `<\|media_pad\|>`, `<\|media_end\|>`; W and H are the size before the resize; tokenized with Kimi's tokenizer, which the constructor loads once per process from the checkpoint folder in `$KIMI_K3_HF_MODEL` if set, else from the `moonshotai/Kimi-K3` repo), `stored_nbytes`, and `load` / `encode` / `close`, which run the model on the ring through one trace that serves every image size and copy each chip's rows straight into the slot. The option `stub_embeddings` writes seeded rows with no chip |
 | `service/format.py` | The stored value: a 16-byte `Header` with the media kind, then `n_tokens` x 7168 bf16 rows |
 | `tests/` | Shared helpers (`common.py`, `conftest.py`), CPU tests, one device test file per part, the full-size tests, and `goldens.py` (their saved reference outputs) |
 
@@ -126,7 +135,12 @@ pytest models/experimental/kimi_k3_moonvit_v2/tests -m simulator
 ```
 
 Ring tests (`ring1x4`) run on row 0 of any system mesh 4 chips wide (LoudBox 2x4, Galaxy 8x4) and skip
-elsewhere. CI (Blaze models prefill, `kimi_k3_moonvit`) runs `-m synthetic -k real_rows_from_each_chip` on a Galaxy.
+elsewhere. CI (Blaze models prefill, `kimi_k3_moonvit`) runs `-m real -k "real_rows_from_each_chip or
+model_trace_perf or small_image"` on a Galaxy, with the MXFP4 checkpoint on Weka (`KIMI_K3_HF_MODEL`, set in the job);
+`test_vision_model_small_image` runs the full model on a 48x48-patch
+image against an fp32 CPU reference computed in the test; `test_full_size_model_trace_perf` (random or real weights) asserts the traced model's
+time on the largest processor grid is within the system mesh's `MODEL_TRACE_LIMIT_MS` (lower and upper) and checks no output.
+CI runs it on `bh_sc1`, the 8 kW (power-capped) Galaxy pool.
 Row-wise tests run on one P150 (`p150`) standing in for one ring chip: it runs that chip's 16,896-row
 quarter of the padded sequence (`MeshRows`).
 

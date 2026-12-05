@@ -36,6 +36,10 @@ RING_ATTENTION_SEMAPHORES = 2
 # `FABRIC_1D_RING`, because a 1D ring cannot route the wraparound link of a LoudBox or Galaxy row.
 RING_FABRIC_CONFIG = ttnn.FabricConfig.FABRIC_2D_TORUS_X
 RING_NUM_LINKS = 2
+# Fabric packets of up to 15232 bytes, the Blackhole maximum (14 Bfp8_b tiles), instead of the default 4352. The ring
+# attention's K/V all-gather moves each chip's whole padded K and V on every call; in a sweep on a LoudBox ring the op
+# was faster with the larger packets, most of all at small images, and its outputs were unchanged.
+RING_MAX_PACKET_PAYLOAD_BYTES = 15232
 # Slots for the encoder's layers: alternating 0, 1, and the last layer on 2 when the count is odd.
 CCL_SLOTS = 3
 
@@ -49,6 +53,14 @@ def ccl_slot_for_layer(layer: int, num_layers: int) -> int:
     if num_layers % 2 == 1 and num_layers > 1 and layer == num_layers - 1:
         return 2
     return layer % 2
+
+
+def ring_fabric_router_config() -> ttnn.FabricRouterConfig:
+    """The fabric router config to open the ring's mesh with (`ttnn.set_fabric_config(..., router_config=...)`):
+    packets of up to `RING_MAX_PACKET_PAYLOAD_BYTES`."""
+    config = ttnn.FabricRouterConfig()
+    config.max_packet_payload_size_bytes = RING_MAX_PACKET_PAYLOAD_BYTES
+    return config
 
 
 class ParallelFactor(NamedTuple):

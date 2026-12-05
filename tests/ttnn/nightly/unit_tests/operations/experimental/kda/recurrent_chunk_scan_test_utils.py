@@ -9,10 +9,7 @@ from collections.abc import Callable, Collection, Sequence
 import torch
 
 import ttnn
-from tests.ttnn.unit_tests.operations.experimental.kda.kda_test_utils import (
-    assert_accurate,
-    assert_bit_identical,
-)
+from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_accurate, assert_equal
 
 CHUNK_SIZE = 32
 PROTOCOL_NAMES = ("v_beta", "kd", "q_decay", "intra", "k_dec_t", "final_decay", "t_inv")
@@ -252,9 +249,9 @@ def assert_runtime_contract(
         assert_accurate(
             golden.float(), actual.float(), name=name, pcc_threshold=pcc_threshold, nrmse_threshold=nrmse_threshold
         )
-        assert_bit_identical(actual, ttnn.to_torch(traced_tt), name=f"{name} trace replay")
+        assert_equal(actual, ttnn.to_torch(traced_tt), name=f"{name} trace replay", bitwise=True)
     for index, (snapshot, tensor) in enumerate(zip(snapshots, inputs, strict=True)):
-        assert_bit_identical(snapshot, ttnn.to_torch(tensor), name=f"input {index} immutability")
+        assert_equal(snapshot, ttnn.to_torch(tensor), name=f"input {index} immutability", bitwise=True)
     ttnn.release_trace(device, trace_id)
     return first
 
