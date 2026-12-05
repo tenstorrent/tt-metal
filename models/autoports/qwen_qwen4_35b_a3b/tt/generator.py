@@ -848,7 +848,7 @@ class Qwen4Generator:
         """= Prefill.write_gdn_state (the reference), batched: S by device copy as there; the conv hist of every layer
         read in one go, records built by an index gather (conv_to_records_fast), one upload per layer.
         QWEN4_GDN_XFER_FAST=0: the reference; QWEN4_GDN_XFER_CHECK=1: both, slot rows compared bitwise"""
-        if os.environ.get("QWEN4_GDN_XFER_FAST", "0") != "1":
+        if os.environ.get("QWEN4_GDN_XFER_FAST", "1") != "1":
             return self.pf.write_gdn_state(self.state, slot, carry)
         from models.autoports.qwen_qwen4_35b_a3b.tt.prefill import NCHIP, up_shard
 
@@ -874,7 +874,7 @@ class Qwen4Generator:
         """= Prefill.import_gdn_state (the reference), batched: S cloned on device as there; the slot's conv records of
         every layer read in one go, conv by an index gather (records_to_conv_fast, duplicate check kept), one hist upload
         per layer"""
-        if os.environ.get("QWEN4_GDN_XFER_FAST", "0") != "1":
+        if os.environ.get("QWEN4_GDN_XFER_FAST", "1") != "1":
             return self.pf.import_gdn_state(self.state, slot, carry)
         from models.autoports.qwen_qwen4_35b_a3b.tt.prefill import DRAM, NCHIP, up_shard
 
