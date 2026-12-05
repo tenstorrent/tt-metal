@@ -604,6 +604,8 @@ def _finish_layer(b: MkBuilder, h: LayerHandle, lw, stream: GrStream, rd_a, xo, 
     # ---- MoE half
     rd_m = add_gr_read(b, "mlp", stream, lw.gr_mlp, fidelity=PROJ_FID)
     rcores = router_cores if router_cores is not None else free_cores(b, [PRODUCER] + lanes)[:n_router]
+    if len(rcores) < n_router and os.environ.get("QMK_VERBOSE", "1") != "0":
+        print(f"[layer] B={b.batch}: MoE router on {len(rcores)} cores (asked {n_router})", flush=True)
     # the MoE all-reduce result lands in the attention one's buffer (QMK_SPLIT_YBUF=1: its own): the lanes write the
     # REDUCED result, which needs this chip's own MoE partial, so it cannot land before this chip's attention GR write
     # has read ybuf_a (the same reuse as layer L+1's attention result over layer L's, via the L1 pool); B 32: -128 KB
@@ -673,20 +675,25 @@ def build_qsa_layer(mesh, lw: QsaLayerWeights, B: int, stream: GrStream, qsa_t: 
     lanes = [tuple(l) for l in DEFAULT_LANES]
     rd_a = add_gr_read(b, "attn", stream, lw.gr_attn, fidelity=PROJ_FID)
     avail = free_cores(b, [PRODUCER] + lanes)
-    n = qsa_cores if qsa_cores is not None else min(64, len(avail) - n_router)
+    n = qsa_cores if qsa_cores is not None else max(0, min(64, len(avail) - n_router))
     cores = avail[:n]
+    # the MoE router's cores chosen here, before QsaMk takes the reader rectangles' idle cores (B <= 16: the same cores
+    # as the free tail _finish_layer took). B 32 (~7 free cores): n went negative (avail[:-1]), the QSA took all but one
+    # free core and the router ran on what was left: 2 cores / 4 workers for 32 rows -> moe y inf / rows differ (t79)
+    rcores = avail[n : n + n_router]
     # B 32: the NG 32 glue leaves ~7 free cores; QsaMk then also takes the reader rectangles' idle cores (as GDN does;
     # the QSA owner's layer-cfg ran on 23 + 36 of them, same speed, PASS) up to QMK_QSA_MIN_CORES (23)
     nmin = max(B, int(os.environ.get("QMK_QSA_MIN_CORES", 23)))  # QsaMk: at least one core per batch row
     if qsa_cores is None and len(cores) < nmin:
-        cores = cores + b.rect_idle_cores([PRODUCER] + lanes + cores)[: nmin - len(cores)]
+        cores = cores + b.rect_idle_cores([PRODUCER] + lanes + cores + rcores)[: nmin - len(cores)]
     # x split (XL1 ncores): the fp32 x [tr, 3200] over the first K QSA cores (100 tiles / K each, same address); the
     # lockstep L1 of x is 1/K (TR 32: 400 -> 20 KB per core)
     K = int(os.environ.get("QMK_QSA_XSPLIT", 0)) or (1 if tr <= 4 else 10 if tr <= 16 else 20)
     assert 100 % K == 0 and K <= len(cores), (K, len(cores))
     tpc = 100 // K
     if os.environ.get("QMK_VERBOSE", "1") != "0":
-        print(f"[qsa layer] B={B} TR={tr}: {len(cores)} QSA cores, x split K={K}", flush=True)
+        print(f"[qsa layer] B={B} TR={tr}: {len(cores)} QSA cores, x split K={K}, router cores {len(rcores)}",
+              flush=True)  # fmt: skip
     xbuf = b.l1_sharded(cores[:K], [tr, Q.XW // K], "fp32", tile_rows=tr)
     obuf = b.l1_sharded([PRODUCER], [tr, 1024], "bf16", tile_rows=tr)
     o_in = OutL1(cores[:K], xbuf, "qsa_x", dests=[(k * tpc, (k + 1) * tpc, False) for k in range(K)])
@@ -699,5 +706,6 @@ def build_qsa_layer(mesh, lw: QsaLayerWeights, B: int, stream: GrStream, qsa_t: 
                         kc_pages=int(os.environ["QMK_QSA_KC"]) if os.environ.get("QMK_QSA_KC") else None))  # fmt: skip
     xo = b.add(XFeed("o", PRODUCER, 1024, buf=obuf, in_key="qsa_out", in_target=h.qsa.out_target))
     h.xbuf, h.obuf = xbuf, obuf
-    _finish_layer(b, h, lw, stream, rd_a, xo, wdtype=wdtype, xp_wdtype=xp_wdtype, moe_ids=moe_ids, n_router=n_router)
+    _finish_layer(b, h, lw, stream, rd_a, xo, wdtype=wdtype, xp_wdtype=xp_wdtype, moe_ids=moe_ids, n_router=n_router,
+                  router_cores=rcores)  # fmt: skip
     return h
