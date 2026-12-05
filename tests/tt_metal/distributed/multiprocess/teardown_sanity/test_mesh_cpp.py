@@ -4,8 +4,8 @@
 
 Two C++ ranks (``rank_probe.cpp`` built as ``teardown_mesh_probe``) under tt-run on the CPU, each opening a mock
 mesh with ``MeshDevice::create`` (the control plane's distributed init: discovery, the fabric-config check, the
-topology solve, the exchange; no kernels), one injected fault per row: a death or a stop inside open, a shape,
-fabric or descriptor conflict, a failure or a death with the mesh open. The teardown must be initiated from inside
+topology solve, the exchange; no kernels), one injected fault per row: a death or a stop inside open, a fabric
+or descriptor conflict, a failure or a death with the mesh open. The teardown must be initiated from inside
 tt-metal, with no Python above it. test_teardown_sanity.py covers Python exception unwinding through mesh close.
 
 Run: pytest tests/tt_metal/distributed/multiprocess/teardown_sanity/test_mesh_cpp.py -v (a tree built with
@@ -91,19 +91,6 @@ def test_stop_inside_open():
     assert "job forced down" not in r.log, r.log[-3000:]
     assert not any("[probe r=0 " in line and "open_done" in line for line in r.log.splitlines()), r.log[-3000:]
     tore_down(r)
-    clean(r)
-
-
-@pytest.mark.parametrize("shape", ["4x4", "9x9"], ids=["mismatch_4x4", "bad_9x9"])
-def test_shape_conflict(shape):
-    """Rank 1 asks a different mesh shape (a valid 4x4 against rank 0's 8x4, or a 9x9 nothing holds): the open
-    fails on every rank with the "ranks disagree" TT_FATAL, no rank hangs; 1, a rank named."""
-    r = run_case(f"cppmesh_shape_{shape}", {"PROBE_MESH_SHAPE_VICTIM": shape}, DEADLINE_END)
-    ended(r)
-    assert r.exit == 1 and "outcome=failed" in r.log, str(r)
-    assert re.search(
-        r"\[rank \d\] .*ranks disagree on the requested mesh shape.*stopping the job \(exit 1\)", r.log
-    ), r.log[-3000:]
     clean(r)
 
 

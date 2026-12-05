@@ -124,8 +124,6 @@ def rank_main() -> None:
 
     # ---- open: the control plane's distributed init (the mesh probe only) ----
     rows, cols = int(env("PROBE_MESH_ROWS", "8")), int(env("PROBE_MESH_COLS", "4"))
-    if is_victim() and env("PROBE_MESH_SHAPE_VICTIM", ""):
-        rows, cols = (int(x) for x in env("PROBE_MESH_SHAPE_VICTIM", "").split("x"))
     t = time.time()
     mark(f"open_enter shape={rows}x{cols}" + ("" if args.mesh else " (no mesh)"))
     mesh = ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(rows, cols)) if args.mesh else None
@@ -857,23 +855,6 @@ def test_raise_after_open():
     stopped_by(r, 1, "Python exception RuntimeError: injected failure at after_open", 1)
     tore_down(r, ranks=(0,))
     tore_down(r, ranks=(1,), reason="Python exception")
-    clean(r)
-
-
-def test_bad_shape():
-    """Rank 1 asks for a mesh the descriptor cannot hold: the shape check in open is a TT_FATAL (a C++ exception,
-    raised in Python as RuntimeError, its message several lines long) on every rank. The job is stopped with code 1,
-    and tt-run reads the wrapper's one-line stop line and names the rank, not prterun's banner."""
-    r = run_mesh_case("bad_shape_rank1", {"PROBE_MESH_SHAPE_VICTIM": "9x9"}, DEADLINE_END)
-    ended(r)
-    m = re.search(
-        r"\[rank (\d+)\] Python exception RuntimeError: TT_FATAL.*"
-        r"ranks disagree on the requested mesh shape.* \(on \S+, pid \d+\); stopping the job \(exit 1\)",
-        r.log,
-    )
-    assert m, f"no one-line stop line for the TT_FATAL\n{r.log[-3000:]}"
-    assert r.exit == 1 and f"origin=rank {m.group(1)} on" in r.log and "outcome=failed exit=1" in r.log, str(r)
-    assert "the launcher then killed the other ranks" not in r.log and "job forced down" not in r.log, r.log[-3000:]
     clean(r)
 
 

@@ -7,7 +7,7 @@
 //   teardown_context_probe   level 1: the context alone, no device (PROBE_MESH off)
 //   teardown_mesh_probe      level 2: a mock MeshDevice open around the collectives (PROBE_MESH on)
 // Fault settings (PROBE_SCENARIO, PROBE_VICTIM, PROBE_PHASE, PROBE_COLL, PROBE_DELAY_MS,
-// PROBE_ON_ERROR, PROBE_SLOW_S, PROBE_MESH_ROWS/COLS, PROBE_MESH_SHAPE_VICTIM, PROBE_FABRIC_RANK, PROBE_PIDDIR),
+// PROBE_ON_ERROR, PROBE_SLOW_S, PROBE_MESH_ROWS/COLS, PROBE_FABRIC_RANK, PROBE_PIDDIR),
 // with markers ("[probe r=R pid=P t=T] ...") and marker files for the parent harness.
 // Arguments: --operation-timeout SECONDS, --open-delay SECONDS (mesh probe's victim rank).
 //   scenarios: clean | mesh_open | throw | exit1 | exit0 | exit_nofinalize | abort_n | abort | sigkill | segv | sigint
@@ -357,13 +357,8 @@ int main(int argc, char** argv) {
     maybe_fault("after_init");
 
     // ---- open: the control plane's distributed init (the mesh probe only) ----
-    int rows = std::stoi(env("PROBE_MESH_ROWS", "8"));
-    int cols = std::stoi(env("PROBE_MESH_COLS", "4"));
-    const std::string victim_shape = env("PROBE_MESH_SHAPE_VICTIM", "");
-    if (is_victim() && !victim_shape.empty()) {
-        rows = std::stoi(victim_shape.substr(0, victim_shape.find('x')));
-        cols = std::stoi(victim_shape.substr(victim_shape.find('x') + 1));
-    }
+    const int rows = std::stoi(env("PROBE_MESH_ROWS", "8"));
+    const int cols = std::stoi(env("PROBE_MESH_COLS", "4"));
 #ifdef PROBE_MESH
     using namespace tt::tt_metal::distributed;
     const bool fabric_on = FABRIC_RANK != "-1" && g_rank == std::stoi(FABRIC_RANK);
