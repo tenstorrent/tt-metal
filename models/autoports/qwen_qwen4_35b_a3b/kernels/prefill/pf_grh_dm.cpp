@@ -37,11 +37,11 @@ void kernel_main() {
         }
     }
     noc_async_read_barrier();
-    // zero both scale-tile slots once (only row 0 is rewritten per use; the other rows are ignored but kept finite)
+    // zero all 8 scale-tile slots once (only row 0 is rewritten per use; the other rows are ignored but kept finite)
     {
-        cb_reserve_back(CB_W, 2);
+        cb_reserve_back(CB_W, 8);
         volatile tt_l1_ptr uint32_t* z = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(CB_W));
-        for (uint32_t k = 0; k < 2 * TB / 4; k++) {
+        for (uint32_t k = 0; k < 8 * TB / 4; k++) {
             z[k] = 0;
         }
     }

@@ -157,7 +157,7 @@ class PfGrHead:
                 kd("pf_grh_compute.cpp", cc),
             ],
             semaphores=[],
-            cbs=[cb(0, f32, 4096, 128), cb(1, f32, 4096, 2), cb(2, f32, 4096, 1), cb(3, f32, 4096, 8),
+            cbs=[cb(0, f32, 4096, 128), cb(1, f32, 4096, 8), cb(2, f32, 4096, 1), cb(3, f32, 4096, 8),
                  cb(4, ttnn.bfloat16, 2048, 8), cb(5, ttnn.uint32, 4 * 64 * 128, 1)],
         )  # fmt: skip
         ttnn.generic_op(list(r) + list(w) + [n16] + ns, prog)
