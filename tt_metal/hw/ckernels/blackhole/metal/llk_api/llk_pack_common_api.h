@@ -229,6 +229,72 @@ inline void llk_pack_dest_init([[maybe_unused]] const std::uint32_t pack_output)
     _llk_pack_dest_init_<DST_SYNC_MODE, is_fp32_dest_acc_en>();
 }
 
+// Where the immediate reconfigure is allowed and no SKIP_ALL applies: it gates the one-tile wait form and the joint_sdpa
+// full-reconfigure branch; any other run-time output keeps the masked reconfigure.
+template <bool is_fp32_dest_acc_en, bool gate = true>
+constexpr bool llk_pack_reconfig_table_ok() {
+    constexpr ckernel::packer::llk_pack_reconfig_imm_t imm =
+        ckernel::packer::llk_pack_reconfig_imm<is_fp32_dest_acc_en, DST_SYNC_MODE, sizeof(pack_dst_format), gate>(
+            pack_src_format, pack_dst_format, pack_tile_num_faces, pack_partial_face);
+    constexpr bool skip_all =
+        (ckernel::packer::llk_pack_reconfig_skip_all<is_fp32_dest_acc_en, DST_SYNC_MODE, sizeof(pack_dst_format), gate>(
+             pack_src_format, pack_dst_format, pack_tile_num_faces, pack_partial_face) &
+         ckernel::packer::LLK_PACK_RECONFIG_SKIP_ALL) != 0;
+    constexpr ckernel::packer::llk_pack_reconfig_profiles_t prof =
+        ckernel::packer::llk_pack_reconfig_profiles(pack_src_format, pack_dst_format, pack_tile_num_faces);
+    return !LLK_SIZE_MODE && imm.ok && !skip_all && prof.n >= 1 && prof.n <= 8;
+}
+
+template <bool is_fp32_dest_acc_en, std::uint32_t k, bool gate = true>
+__attribute__((always_inline)) inline bool llk_pack_reconfig_table_case(
+    const std::uint32_t src, const std::uint32_t dst, const std::uint32_t faces) {
+    constexpr ckernel::packer::llk_pack_reconfig_profiles_t prof =
+        ckernel::packer::llk_pack_reconfig_profiles(pack_src_format, pack_dst_format, pack_tile_num_faces);
+    if constexpr (k >= prof.n) {
+        return false;
+    } else {
+        if (src == prof.src[k] && dst == prof.dst[k] && faces == prof.faces[k]) {
+            constexpr ckernel::packer::llk_pack_reconfig_imm_t imm = ckernel::packer::
+                llk_pack_reconfig_imm<is_fp32_dest_acc_en, DST_SYNC_MODE, sizeof(pack_dst_format), gate>(
+                    pack_src_format, pack_dst_format, pack_tile_num_faces, pack_partial_face);
+            ckernel::packer::reconfig_packer_data_format_imm_and_state<
+                is_fp32_dest_acc_en,
+                imm.strides_full,
+                imm.format,
+                imm.section,
+                imm.lf8,
+                imm.threshold,
+                imm.dstacc,
+                imm.ystride,
+                imm.zwstride,
+                prof.src[k],
+                prof.dst[k],
+                prof.faces[k]>();
+            return true;
+        }
+        return llk_pack_reconfig_table_case<is_fp32_dest_acc_en, k + 1, gate>(src, dst, faces);
+    }
+}
+
+// The one-tile wait form's reconfigure: the output's (input, output, face count) picks its profile's immediates;
+// a kernel without a one-tile block drops it with its branch.
+template <bool is_fp32_dest_acc_en>
+__attribute__((always_inline)) inline void llk_pack_reconfig_data_format_table_inl(const std::uint32_t output_id) {
+    if (!llk_pack_reconfig_table_case<is_fp32_dest_acc_en, 0, false>(
+            pack_src_format[output_id], pack_dst_format[output_id], pack_tile_num_faces[output_id])) {
+        constexpr std::uint32_t skip = ckernel::packer::
+            llk_pack_reconfig_skip_all<is_fp32_dest_acc_en, DST_SYNC_MODE, sizeof(pack_dst_format), false>(
+                pack_src_format, pack_dst_format, pack_tile_num_faces, pack_partial_face);
+        _llk_pack_reconfig_data_format_<is_fp32_dest_acc_en, skip, true>(
+            pack_src_format[output_id],
+            pack_dst_format[output_id],
+            get_local_cb_interface(output_id).fifo_page_size,
+            get_output_tile_c_dim(output_id),
+            get_output_num_faces(output_id),
+            false /* partial_face */);
+    }
+}
+
 /**
  * Reconfigure the packer for a new output operand's data format.
  *
@@ -238,6 +304,8 @@ inline void llk_pack_dest_init([[maybe_unused]] const std::uint32_t pack_output)
  * @tparam is_fp32_dest_acc_en Enable FP32 accumulation in the destination register.
  * @param  new_output          New output circular buffer / operand index to configure for.
  */
+// gate: the u2d reconfigure gate (llk_pack_reconfig_u2d_half); without it the pack waits for the unpacker instead.
+// inl: no out-of-line copy (the one-tile wait form, which a kernel without a one-tile block drops with its branch).
 template <bool is_fp32_dest_acc_en, bool gate, bool inl = false>
 __attribute__((always_inline)) inline void llk_pack_reconfig_data_format_body_inl(const std::uint32_t new_output) {
     const std::uint32_t output_id = get_output_id(new_output);
@@ -256,7 +324,26 @@ __attribute__((always_inline)) inline void llk_pack_reconfig_data_format_body_in
     if constexpr (!gate) {
         TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::UNPACK0);
     }
-    {
+    [[maybe_unused]] constexpr std::uint32_t full_skip = ckernel::packer::
+        llk_pack_reconfig_skip_all<is_fp32_dest_acc_en, DST_SYNC_MODE, sizeof(pack_dst_format), gate>(
+            pack_src_format, pack_dst_format, pack_tile_num_faces, pack_partial_face);
+    // joint_sdpa: the full reconfigure, whose GPR writes overlap the packer drain, without the mask CB or after a push of 8+
+    // tiles; otherwise as any other output.
+    if constexpr (llk_pack_reconfig_table_ok<is_fp32_dest_acc_en, gate>() && ckernel::packer::llk_pack_sdpa_joint<gate * 0 + 1>()) {
+        if (ckernel::packer::llk_pack_sdpa_joint_unmasked<gate * 0 + 1>() || ckernel::packer::pack_sdpa_long_push) {
+            _llk_pack_reconfig_data_format_<is_fp32_dest_acc_en, full_skip, inl, LLK_SIZE_MODE>(
+                pack_src_format[output_id],
+                pack_dst_format[output_id],
+                get_local_cb_interface(output_id).fifo_page_size,
+                tile_c_dim,
+                num_faces,
+                false /* partial_face */);
+            return;
+        }
+    }
+    if constexpr (llk_pack_reconfig_table_ok<is_fp32_dest_acc_en, gate>() && inl) {
+        llk_pack_reconfig_data_format_table_inl<is_fp32_dest_acc_en>(output_id);
+    } else {
         constexpr std::uint32_t skip = ckernel::packer::
             llk_pack_reconfig_skip_all<is_fp32_dest_acc_en, DST_SYNC_MODE, sizeof(pack_dst_format), gate>(
                 pack_src_format, pack_dst_format, pack_tile_num_faces, pack_partial_face);
@@ -286,16 +373,105 @@ __attribute__((always_inline)) inline void llk_pack_reconfig_data_format_body(co
 }
 
 template <bool is_fp32_dest_acc_en>
-inline void llk_pack_reconfig_data_format_sized(const std::uint32_t new_output) {
+__attribute__((always_inline)) inline void llk_pack_reconfig_data_format(const std::uint32_t new_output) {
+    if constexpr (ckernel::packer::llk_pack_reconfig_u2d_half<is_fp32_dest_acc_en, DST_SYNC_MODE>()) {
+        // A 32-bit output keeps the gated full reconfigure, where a wait for the unpacker costs its longer packs; after
+        // a one-tile block it waits instead.
+        constexpr int kind = ckernel::packer::llk_pack_out32_kind(pack_dst_format);
+        if constexpr (kind == 0) {
+            llk_pack_reconfig_data_format_body<is_fp32_dest_acc_en, false>(new_output);
+            return;
+        } else if constexpr (kind == 2) {
+            if (!ckernel::packer::llk_pack_out32(pack_dst_format[get_output_id(new_output)])) {
+                llk_pack_reconfig_data_format_body<is_fp32_dest_acc_en, false>(new_output);
+                return;
+            }
+        }
+        if (ckernel::packer::pack_short_block) {
+            llk_pack_reconfig_data_format_body<is_fp32_dest_acc_en, false, true>(new_output);
+            return;
+        }
+    }
     llk_pack_reconfig_data_format_body<is_fp32_dest_acc_en, true>(new_output);
 }
 
-template <bool is_fp32_dest_acc_en>
-__attribute__((always_inline)) inline void llk_pack_reconfig_data_format(const std::uint32_t new_output) {
-    if constexpr (LLK_SIZE_MODE) {
-        llk_pack_reconfig_data_format_sized<is_fp32_dest_acc_en>(new_output);
+/**
+ * llk_pack_reconfig_data_format for an output known at compile time (pack_reconfig_data_format's constant call sites):
+ * where the kernel allows it (llk_pack_reconfig_imm), only the config bits its pack formats change, as immediates.
+ *
+ * @tparam is_fp32_dest_acc_en Enable FP32 accumulation in the destination register.
+ * @tparam new_output          New output circular buffer / operand index to configure for.
+ */
+template <bool is_fp32_dest_acc_en, std::uint32_t new_output, bool gate, bool inl = false, bool wait = !gate>
+__attribute__((always_inline)) inline void llk_pack_reconfig_data_format_ct_gate() {
+    constexpr ckernel::packer::llk_pack_reconfig_imm_t imm =
+        ckernel::packer::llk_pack_reconfig_imm<is_fp32_dest_acc_en, DST_SYNC_MODE, sizeof(pack_dst_format), gate>(
+            pack_src_format, pack_dst_format, pack_tile_num_faces, pack_partial_face);
+    // get_output_id is the identity.
+    constexpr std::uint32_t output_id = new_output;
+    // A SKIP_ALL kernel keeps the no-op reconfigure.
+    constexpr bool skip_all =
+        (ckernel::packer::llk_pack_reconfig_skip_all<is_fp32_dest_acc_en, DST_SYNC_MODE, sizeof(pack_dst_format), gate>(
+             pack_src_format, pack_dst_format, pack_tile_num_faces, pack_partial_face) &
+         ckernel::packer::LLK_PACK_RECONFIG_SKIP_ALL) != 0;
+    if constexpr (
+        !imm.ok || skip_all || output_id >= sizeof(pack_dst_format) ||
+        pack_src_format[output_id] == static_cast<unsigned char>(DataFormat::Invalid) ||
+        pack_dst_format[output_id] == static_cast<unsigned char>(DataFormat::Invalid)) {
+        llk_pack_reconfig_data_format_body<is_fp32_dest_acc_en, gate, inl>(new_output);
     } else {
-        llk_pack_reconfig_data_format_body<is_fp32_dest_acc_en, true>(new_output);
+        SAN_HOOK(reconfigure(
+            StateVal<Operand<Exu::Pack>::DestWidth32>(is_fp32_dest_acc_en),
+            StateVal<Operand<Exu::Pack>::InputFormat>(pack_src_format[output_id]),
+            StateVal<Operand<Exu::Pack>::OutputFormat>(pack_dst_format[output_id]),
+            StateVal<Operand<Exu::Pack>::TileWidth>(get_output_tile_c_dim(output_id)),
+            StateVal<Operand<Exu::Pack>::NumFaces>(get_output_num_faces(output_id)),
+            StateVal<Operand<Exu::Pack>::PartialFace>(false),
+            StateDiscard<std::uint32_t>(get_local_cb_interface(output_id).fifo_page_size)));
+        LLK_ASSERT_FP32_DEST_ACC_EN_MATCHES(is_fp32_dest_acc_en);
+        if constexpr (wait) {
+            TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::UNPACK0);
+        }
+        ckernel::packer::reconfig_packer_data_format_imm_and_state<
+            is_fp32_dest_acc_en,
+            imm.strides_full,
+            imm.format,
+            imm.section,
+            imm.lf8,
+            imm.threshold,
+            imm.dstacc,
+            imm.ystride,
+            imm.zwstride,
+            pack_src_format[output_id],
+            pack_dst_format[output_id],
+            pack_tile_num_faces[output_id]>();
+    }
+}
+
+template <bool is_fp32_dest_acc_en, std::uint32_t new_output>
+__attribute__((always_inline)) inline void llk_pack_reconfig_data_format_ct() {
+    if constexpr (!LLK_SIZE_MODE && ckernel::packer::llk_pack_sdpa_joint<new_output * 0 + 1>()) {
+        if (ckernel::packer::llk_pack_sdpa_joint_unmasked<new_output * 0 + 1>() || ckernel::packer::pack_sdpa_long_push) {
+            llk_pack_reconfig_data_format<is_fp32_dest_acc_en>(new_output);
+            return;
+        }
+    }
+    if constexpr (LLK_SIZE_MODE) {
+        llk_pack_reconfig_data_format<is_fp32_dest_acc_en>(new_output);
+    } else if constexpr (
+        ckernel::packer::llk_pack_reconfig_u2d_half<is_fp32_dest_acc_en, DST_SYNC_MODE>() &&
+        new_output < sizeof(pack_dst_format)) {
+        if constexpr (ckernel::packer::llk_pack_out32(pack_dst_format[new_output])) {
+            if (ckernel::packer::pack_short_block) {
+                llk_pack_reconfig_data_format_ct_gate<is_fp32_dest_acc_en, new_output, false, true>();
+            } else {
+                llk_pack_reconfig_data_format_ct_gate<is_fp32_dest_acc_en, new_output, true>();
+            }
+        } else {
+            llk_pack_reconfig_data_format_ct_gate<is_fp32_dest_acc_en, new_output, false>();
+        }
+    } else {
+        llk_pack_reconfig_data_format_ct_gate<is_fp32_dest_acc_en, new_output, true>();
     }
 }
 
@@ -317,6 +493,35 @@ inline void llk_pack_reconfig_data_format(const std::uint32_t old_output, const 
         (pack_dst_format[old_output_id] != (uint)DataFormat::Invalid) &&
         (pack_dst_format[new_output_id] != (uint)DataFormat::Invalid)) {
         llk_pack_reconfig_data_format<is_fp32_dest_acc_en>(new_output);
+    }
+}
+
+/**
+ * llk_pack_reconfig_data_format(old_output, new_output) for a new output known at compile time: the same output-format
+ * check, then llk_pack_reconfig_data_format_ct. The first form takes old_output at run time, the second at compile time.
+ */
+template <bool is_fp32_dest_acc_en, std::uint32_t new_output>
+__attribute__((always_inline)) inline void llk_pack_reconfig_data_format_ct2(const std::uint32_t old_output) {
+    if constexpr (new_output >= sizeof(pack_dst_format)) {
+        llk_pack_reconfig_data_format<is_fp32_dest_acc_en>(old_output, new_output);
+    } else if constexpr (pack_dst_format[new_output] != static_cast<unsigned char>(DataFormat::Invalid)) {
+        const std::uint32_t old_output_id = get_output_id(old_output);
+        if ((pack_dst_format[old_output_id] != pack_dst_format[new_output]) &&
+            (pack_dst_format[old_output_id] != (uint)DataFormat::Invalid)) {
+            llk_pack_reconfig_data_format_ct<is_fp32_dest_acc_en, new_output>();
+        }
+    }
+}
+
+template <bool is_fp32_dest_acc_en, std::uint32_t old_output, std::uint32_t new_output>
+__attribute__((always_inline)) inline void llk_pack_reconfig_data_format_ct2() {
+    if constexpr (old_output >= sizeof(pack_dst_format) || new_output >= sizeof(pack_dst_format)) {
+        llk_pack_reconfig_data_format<is_fp32_dest_acc_en>(old_output, new_output);
+    } else if constexpr (
+        (pack_dst_format[old_output] != pack_dst_format[new_output]) &&
+        (pack_dst_format[old_output] != static_cast<unsigned char>(DataFormat::Invalid)) &&
+        (pack_dst_format[new_output] != static_cast<unsigned char>(DataFormat::Invalid))) {
+        llk_pack_reconfig_data_format_ct<is_fp32_dest_acc_en, new_output>();
     }
 }
 
