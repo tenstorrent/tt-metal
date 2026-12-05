@@ -18,7 +18,8 @@ const auto cw_buf = TensorAccessor(cw_buf_args, get_common_arg_val<uint32_t>(MRW
 const uint32_t cw_done = get_common_arg_val<uint32_t>(MRW_CA + 1 + 4 * CW_L);
 const uint32_t cw_r = get_common_arg_val<uint32_t>(5);
 const uint32_t cw_core = get_absolute_logical_x() * RC_GRID_Y + get_absolute_logical_y();
-uint32_t cw_idx[2] = {0, 0};
+// (joined expert core: its first part is step RC_JOIN_K's, the senders' done word RC_JOIN_K RC of each direction)
+uint32_t cw_idx[2] = {RC_JOIN_K * RC_C, RC_JOIN_K * RC_C};
 CircularBuffer cw_cbo(cw_out);
 auto cw_combine_hop = [&](uint32_t hop) {
 #if RC_JOIN_K
