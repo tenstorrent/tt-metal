@@ -1,0 +1,8 @@
+A /home/smarton/fasth3/data/t1321/out/lxh/lxh-ex4s-n243-f4-a-s44.yuv
+B /home/smarton/fasth3/data/t1299/out/lxh/lxh-ex4s-n243-f4-a-s44.yuv
+equal bytes 100.0000%  mean |A-B| 0.00000  largest 0
+frame   0: Y mean |A-B| 0.0000  PSNR inf dB
+frame   8: Y mean |A-B| 0.0000  PSNR inf dB
+frame  24: Y mean |A-B| 0.0000  PSNR inf dB
+frame 120: Y mean |A-B| 0.0000  PSNR inf dB
+frame 242: Y mean |A-B| 0.0000  PSNR inf dB

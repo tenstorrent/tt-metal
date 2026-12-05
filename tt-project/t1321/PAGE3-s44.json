@@ -1,0 +1,44 @@
+{
+ "title": "LightX2V frame 0, seed 44: pinned, level match only, raw, and TT Console (task 1321)",
+ "facts": [
+  "Hedgehog case ex4, start picture, seed 44, 10 s 1344x768 (243 frames). Ours: base H3 + LightX2V adapter v1.3, 4 forwards, shift 6/3, as serving renders h3-fast (Sol attention off, no low-res steps).",
+  "Our frames were rendered 2026-12-05 05:14 PST on blx04 (broker job 733 of task 1321), tree ltx-rt 1f60777b73a1, and kept lossless before any pin or level match. The three seeds are one job and one model load.",
+  "pin, nopin and raw are exports of those same frames, made on CPU with a copy of serving's functions (ltx-server main aca13af825f1): x264 veryfast crf 17, mbtree=0. pin = level match, then the picture as frame 0 with the 8-frame hand-off (as served). nopin = level match only. raw = neither (as Console).",
+  "'raw Console export' is the raw frames at x264 superfast, film tune, crf 23, which is what the header of Console's file reads.",
+  "Console = TT Console's LightX2V clip of seed 44 as the chat saved it (ttc-s44.mp4; adapter v1.2 on tt-metal main; rendered by TT Console, not by this task). Its frame 0 matches a plain stretch of the whole 1920x1088 picture to 1344x768; ours uses serving's crop, so the two are not pixel-aligned.",
+  "Under each colour video is its difference video: |frame minus the frame before| on the stored luma, times 8; black = no change. A flash or a jump shows as one bright frame.",
+  "Every video here is one re-encode of the decoded clip (x264 veryfast crf 14). Page built 2026-12-05 05:31 PST on blx04 by task 1321 (an AI). The look named in the answer is an AI's; no person has looked yet."
+ ],
+ "tools": [
+  "Detail D is the chat's measure (Laplacian variance of the stored Y plane over the picture's), read after the chat's tools were fixed at 02:50 PST 12-05 (true units). sha256 of the chat's tools as used: perframe.py 918e87ffbc6dfebf0e0e12c6210bcc08dbd6f1497b6674bff5be6ce87ca755ec, first.py c743bdcf3acccc86d1cab40ae5e9ca2c4ad0267e5f4d373be06b69635b870c8f, bands.py e0f68d664f084f1ac152c6ec87a55cfef510ddb2a1d1e14d0500ca61a86fa4b1.",
+  "Rule written before any clip was read: RULE-PIN.txt beside this folder (sha256 87d39df8551df5963482696a38d3e175626a8738d9dcdfcb771a83b3270a375a)."
+ ],
+ "columns": [
+  [
+   "pin",
+   "/home/smarton/fasth3/private/lx-frame0-pin/exports3/v13-s44-pin.mp4",
+   "as served: level match, picture as frame 0, hand-off over frames 1-7"
+  ],
+  [
+   "nopin",
+   "/home/smarton/fasth3/private/lx-frame0-pin/exports3/v13-s44-nopin.mp4",
+   "level match only"
+  ],
+  [
+   "raw",
+   "/home/smarton/fasth3/private/lx-frame0-pin/exports3/v13-s44-raw.mp4",
+   "no pin, no level match, crf 17"
+  ],
+  [
+   "raw Console export",
+   "/home/smarton/fasth3/private/lx-frame0-pin/exports3/v13-s44-raw23sf.mp4",
+   "raw frames at superfast, film tune, crf 23"
+  ],
+  [
+   "Console",
+   "/home/smarton/chat-run/cb/b1/ttc-s44.mp4",
+   "TT Console's clip, adapter v1.2"
+  ]
+ ],
+ "tables": "D (the chat's detail, export) at frames 0 1 4 8 24 120 | S = D8/D0 | frame 0: L, PCC, PSNR\nv13-s44-pin            1.04 1.22 1.30 1.51 1.67 1.98 | 1.45 | +0.02 0.9998 49.47\nv13-s44-nopin          1.21 1.23 1.36 1.51 1.67 1.97 | 1.25 | -0.38 0.9974 37.82\nv13-s44-raw            1.21 1.23 1.36 1.51 1.67 1.97 | 1.25 | -1.38 0.9974 37.16\nv13-s44-raw23          1.27 1.34 1.51 1.67 1.87 2.19 | 1.31 | -1.39 0.9973 37.00\nv13-s44-raw23sf        1.27 1.28 1.35 1.46 1.62 1.97 | 1.15 | -1.36 0.9972 36.99\nconsole-s44            1.34 1.31 1.34 1.46 1.46 1.39 | 1.09 | -1.65 0.9360 24.11\nserved-s44             1.05 1.19 1.23 1.38 1.54 1.79 | 1.32 | -0.65 0.9998 47.13\nD16 (D with a 16-pixel border left out of frame and picture, perframe.py's default since 05:09 PST 12-05; export) at frames 0 1 4 8 24 120 | D16 at 8 over 0\nv13-s44-pin            1.04 1.22 1.31 1.52 1.68 1.99 | 1.45\nv13-s44-nopin          1.21 1.23 1.36 1.52 1.68 1.98 | 1.25\nv13-s44-raw            1.21 1.23 1.36 1.52 1.68 1.98 | 1.25\nv13-s44-raw23          1.27 1.34 1.51 1.67 1.87 2.20 | 1.32\nv13-s44-raw23sf        1.26 1.28 1.35 1.46 1.63 1.98 | 1.15\nconsole-s44            1.22 1.19 1.22 1.35 1.34 1.28 | 1.11\nserved-s44             1.04 1.19 1.24 1.38 1.54 1.80 | 1.32\nHfur (hair scale, fur window; export, then before x264 where there is one) at frames 0 1 4 8 24 120\nv13-s44-pin            1.08 1.56 2.06 1.99 2.01 3.44 | 1.03 2.03 2.12 2.02 2.13 3.37\nv13-s44-nopin          1.14 1.11 1.86 1.94 1.99 3.49 | 1.14 1.10 1.85 2.02 2.13 3.37\nv13-s44-raw            1.14 1.11 1.86 1.94 1.99 3.49 | 1.14 1.10 1.85 2.02 2.13 3.37\nv13-s44-raw23          1.30 1.49 2.41 2.69 3.05 4.29\nv13-s44-raw23sf        1.22 1.19 1.58 1.83 1.86 3.39\nconsole-s44            1.09 1.09 1.24 2.38 2.17 1.65\nserved-s44             1.08 1.49 1.96 1.64 1.79 2.48\nHall (hair scale, whole frame; export, then before x264 where there is one) at frames 0 1 4 8 24 120\nv13-s44-pin            1.01 1.14 1.23 1.42 1.56 1.80 | 1.01 1.29 1.27 1.46 1.59 1.80\nv13-s44-nopin          1.12 1.15 1.27 1.42 1.56 1.80 | 1.12 1.20 1.33 1.46 1.59 1.80\nv13-s44-raw            1.12 1.15 1.27 1.42 1.56 1.80 | 1.12 1.20 1.33 1.46 1.59 1.80\nv13-s44-raw23          1.16 1.21 1.36 1.51 1.66 1.90\nv13-s44-raw23sf        1.15 1.17 1.25 1.36 1.51 1.79\nconsole-s44            1.22 1.21 1.23 1.34 1.35 1.32\nserved-s44             1.01 1.11 1.16 1.30 1.44 1.63\nEfur (edge scale, fur window; export, then before x264 where there is one) at frames 0 1 4 8 24 120\nv13-s44-pin            0.99 1.18 1.35 1.64 1.63 2.39 | 1.00 1.24 1.39 1.67 1.65 2.39\nv13-s44-nopin          1.00 1.11 1.32 1.64 1.62 2.40 | 1.01 1.15 1.36 1.67 1.65 2.39\nv13-s44-raw            1.00 1.11 1.32 1.64 1.62 2.40 | 1.01 1.15 1.36 1.67 1.65 2.39\nv13-s44-raw23          0.97 1.08 1.31 1.65 1.62 2.40\nv13-s44-raw23sf        0.98 1.10 1.25 1.56 1.56 2.37\nconsole-s44            0.94 1.05 1.06 2.08 1.81 1.31\nserved-s44             0.99 1.12 1.20 1.44 1.53 1.83\nEall (edge scale, whole frame; export, then before x264 where there is one) at frames 0 1 4 8 24 120\nv13-s44-pin            0.99 1.05 1.13 1.23 1.30 1.41 | 1.00 1.09 1.16 1.25 1.31 1.41\nv13-s44-nopin          1.03 1.06 1.14 1.22 1.29 1.41 | 1.04 1.11 1.18 1.25 1.31 1.41\nv13-s44-raw            1.03 1.06 1.14 1.22 1.29 1.41 | 1.04 1.11 1.18 1.25 1.31 1.41\nv13-s44-raw23          1.02 1.05 1.14 1.22 1.29 1.41\nv13-s44-raw23sf        1.03 1.05 1.11 1.18 1.26 1.40\nconsole-s44            1.02 1.03 1.03 1.10 1.13 1.14\nserved-s44             0.99 1.03 1.09 1.17 1.23 1.34\nL (level offset against the picture, grey levels of 16-235; export) at frames 0 1 4 8 24 120\nv13-s44-pin            +0.02 +0.64 +1.14 +1.10 +0.44 -1.20\nv13-s44-nopin          -0.38 +0.27 +0.89 +1.09 +0.44 -1.20\nv13-s44-raw            -1.38 -0.73 -0.11 +0.09 -0.56 -2.20\nv13-s44-raw23          -1.39 -1.34 -0.34 -0.01 -0.60 -2.24\nv13-s44-raw23sf        -1.36 -1.21 -0.27 -0.01 -0.51 -2.11\nconsole-s44            -1.65 -1.67 -1.10 -0.40 -1.90 -4.07\nserved-s44             -0.65 -0.62 -0.12 +0.06 -0.68 -2.06\nF (still-area flicker, first.py's formula and decode): text 0-24, leaves 0-24 | text all, leaves all | text 24-end, leaves 24-end\nv13-s44-pin            0.45 0.62 | 0.24 0.21 | 0.22 0.16\nv13-s44-nopin          0.29 0.48 | 0.22 0.19 | 0.22 0.16\nv13-s44-raw            0.28 0.48 | 0.22 0.19 | 0.21 0.16\nv13-s44-raw23          0.28 0.46 | 0.20 0.16 | 0.19 0.13\nv13-s44-raw23sf        0.21 0.44 | 0.13 0.14 | 0.12 0.10\nconsole-s44            0.17 0.64 | 0.18 0.21 | 0.18 0.16\nserved-s44             0.40 0.54 | 0.23 0.20 | 0.21 0.16\nS with hair scale in the fur window (H at frame 8 over frame 0), mean of frames 8, 24, 120 of D and H(fur), kbit/s\nv13-s44-pin            1.83 | 1.72 2.48 | 3471\nv13-s44-nopin          1.71 | 1.72 2.47 | 3407\nv13-s44-raw            1.71 | 1.72 2.47 | 3406\nv13-s44-raw23          2.06 | 1.91 3.34 | 2670\nv13-s44-raw23sf        1.50 | 1.68 2.36 | 1357\nconsole-s44            2.19 | 1.44 2.06 | 1407\nserved-s44             1.52 | 1.57 1.97 | 3397"
+}
