@@ -32,7 +32,8 @@ void ValidateResourceSpecs(
     const ValidationContext& ctx,
     tt::ARCH arch,
     uint32_t l1_alignment,
-    const NumBanksFromBufferType& num_banks_from_buffer_type);
+    const NumBanksFromBufferType& num_banks_from_buffer_type,
+    bool fabric_uses_flat_addressing);
 
 // Rules that need every kernel's bindings: shared use, endpoints, aliasing, unused declarations.
 void ValidateResourceUsage(const ValidationContext& ctx, tt::ARCH arch);
@@ -93,8 +94,9 @@ void ValidateGlobalSemaphoreBindings(const KernelSpec& kernel);
 void ValidateGlobalSemaphoreParametersUsed(const ValidationContext& ctx);
 
 // fabric_connection.cpp
-void ValidateFabricConnectionsSpec(const experimental::FabricConnectionsSpec& connection);
-void ValidateFabricConnectionBindings(const KernelSpec& kernel, tt::ARCH arch);
+void ValidateFabricConnectionsSpec(
+    const experimental::FabricConnectionsSpec& connection, tt::ARCH arch, bool fabric_uses_flat_addressing);
+void ValidateFabricConnectionBindings(const KernelSpec& kernel);
 void ValidateFabricConnectionsUsed(const ValidationContext& ctx);
 
 // tensor.cpp

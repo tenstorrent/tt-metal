@@ -113,7 +113,13 @@ public:
         mgr.finish_open<build_mode, WORKER_HANDSHAKE_NOC>();
 
 #if defined(FABRIC_2D)
+#if defined(ARCH_QUASAR) && defined(IP_VARIANT_HORIZON)
+        // Horizon's fabric has flat addressing: ROUTING_TABLE_BASE holds the flat routing table.
+        const auto* routing_table =
+            reinterpret_cast<const tt_l1_ptr fabric_flat_address_routing_l1_info_t*>(ROUTING_TABLE_BASE);
+#else
         const auto* routing_table = reinterpret_cast<tt_l1_ptr routing_l1_info_t*>(ROUTING_TABLE_BASE);
+#endif
         mgr.my_chip_id = routing_table->my_device_id;
         mgr.my_mesh_id = routing_table->my_mesh_id;
 #endif

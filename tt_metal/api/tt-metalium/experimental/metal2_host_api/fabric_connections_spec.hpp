@@ -49,6 +49,17 @@ namespace tt::tt_metal::experimental {
 //   the first device's, they are per-device runtime args, so the Program's range must support
 //   them (see ArePerDeviceRuntimeArgsSupported).
 //
+// FLAT ADDRESSING: On a fabric with flat addressing (Horizon), the kernel writes to a peer
+// through the device's flat routing table, and the fabric has no routers.
+//   - The spec takes Fabric2DTargets on a 2D fabric. A peer target resolves to the peer's entry
+//     in the routing table; it has no direction.
+//   - `links` names the nodes that open the connections. The link index of each node is accepted
+//     and ignored: a node has no link to choose.
+//   - The connections use no semaphores.
+//   - The kernel builds a RoutingPlaneConnectionManager from the binding token, and gives it to
+//     the mesh fabric API: RoutingPlaneConnectionManager::build_from_binding(fabric::<accessor_name>)
+//   On 2nd-gen architectures, flat addressing is the only fabric that supports fabric connections.
+//
 // KERNEL ACCESS: A data-movement kernel binds the spec via KernelAdvancedOptions::fabric_connection_bindings.
 //   The binding token holds one connection slot for each target, in the order of `targets`.
 //   Each node of a kernel that binds the spec must be in `links`: a kernel whose nodes do not all
@@ -87,7 +98,7 @@ struct FabricConnectionsSpec {
     FabricTargets targets;
 
     // For each node whose kernel instance opens these connections:
-    // the link that the node uses in every resolved direction.
+    // the link that the node uses in every resolved direction (ignored with flat addressing).
     Table<NodeCoord, uint32_t> links;
 };
 

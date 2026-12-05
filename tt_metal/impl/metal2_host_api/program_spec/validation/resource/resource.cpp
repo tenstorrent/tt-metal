@@ -12,7 +12,7 @@ void ValidateResourceBindings(const KernelSpec& kernel, const ValidationContext&
     ValidateScratchpadBindings(kernel);
     ValidateTensorBindings(kernel);
     ValidateGlobalSemaphoreBindings(kernel);
-    ValidateFabricConnectionBindings(kernel, arch);
+    ValidateFabricConnectionBindings(kernel);
     ValidatePrefetcherPipeBindings(kernel);
 }
 
@@ -20,7 +20,8 @@ void ValidateResourceSpecs(
     const ValidationContext& ctx,
     tt::ARCH arch,
     uint32_t l1_alignment,
-    const NumBanksFromBufferType& num_banks_from_buffer_type) {
+    const NumBanksFromBufferType& num_banks_from_buffer_type,
+    bool fabric_uses_flat_addressing) {
     const ProgramSpec& spec = ctx.spec;
     const CollectedSpecData& collected = ctx.collected;
     for (const auto& parameter : spec.advanced_options.sram_arena_parameters) {
@@ -39,7 +40,7 @@ void ValidateResourceSpecs(
         ValidatePrefetcherPipeParameter(pipe, l1_alignment);
     }
     for (const auto& connection : spec.advanced_options.fabric_connections) {
-        ValidateFabricConnectionsSpec(connection);
+        ValidateFabricConnectionsSpec(connection, arch, fabric_uses_flat_addressing);
     }
 }
 

@@ -5,6 +5,7 @@
 #include "impl/metal2_host_api/program_spec/validation/validate_spec.hpp"
 
 #include <tt_stl/assert.hpp>
+#include <tt-metalium/experimental/fabric/control_plane.hpp>
 
 #include "llrt/core_descriptor.hpp"
 #include "impl/metal2_host_api/helpers.hpp"
@@ -73,7 +74,11 @@ void ValidateProgramSpec(
     for (const auto& kernel : spec.kernels) {
         ValidateKernelSpec(kernel, ctx, arch);
     }
-    ValidateResourceSpecs(ctx, arch, get_l1_alignment(hal), make_num_banks_from_buffer_type_fun(allocator));
+    // Only a Program with fabric connections asks the control plane about the fabric.
+    const bool fabric_uses_flat_addressing = !spec.advanced_options.fabric_connections.empty() &&
+                                             metal_ctx.get_control_plane().fabric_uses_flat_addressing();
+    ValidateResourceSpecs(
+        ctx, arch, get_l1_alignment(hal), make_num_banks_from_buffer_type_fun(allocator), fabric_uses_flat_addressing);
     ValidateResourceUsage(ctx, arch);
     ValidateNodeCapacity(ctx, arch, max_slots_per_core);
 
