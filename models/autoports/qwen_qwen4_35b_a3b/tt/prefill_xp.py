@@ -372,3 +372,65 @@ def xp_tables(ids, wts, S, Sp, shared=False):
         tab[nr:, 2] = t.to(torch.int32)
         plan.append((NE, nr, Sp, Sp))
     return plan, tab.reshape(npad // 32, 32, 3).permute(0, 2, 1).reshape(npad // 32, 96).contiguous()
+
+
+class PfPlan:
+    """the experts kernel's sorted-row table (PFXP_XRM layout) and item table (PFXP_ITEMS_DRAM) built on device from
+    the all-gathered top-8 ids (kernels/prefill/pf_plan_dm.cpp): bit-identical to xp_tables + PfExperts.items /
+    item_table (host mock check: same bytes). ids: TILE [1, 1, Sp, 8] uint32 or uint16 (every chip all tokens), w:
+    fp32 ROW_MAJOR [8, Sp] (w[k, t] = token t's k-th routing weight, 0 past S)."""
+
+    NC = 64  # plan cores (a power of two)
+
+    def __init__(self, mesh, xpk: PfExperts):
+        self.mesh, self.xpk = mesh, xpk
+        g = mesh.compute_with_storage_grid_size()
+        cores = [ttnn.CoreCoord(x, y) for y in range(int(g.y)) for x in range(int(g.x))]
+        assert len(cores) >= self.NC
+        self.cores = cores[: self.NC]
+        self.crs = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in self.cores])
+
+    @staticmethod
+    def rows_max(Sp, shared=True):
+        """table pages to allocate: every expert adds at most one partial tile-row"""
+        return Sp * 8 // 32 + 256 + (Sp // 32 if shared else 0)
+
+    def scratch(self, Sp, idb):
+        al = lambda a: (a + 63) // 64 * 64  # noqa: E731
+        own = -(-256 // self.NC)
+        ni = self.rows_max(Sp)  # items: at least one row tile each
+        ncx = len(self.xpk.cores)
+        a = al(16 * 2 * 256 * idb) + 256 * 8 + al(own * 4) + own * Sp * 4
+        a = al(a) + 8 * Sp * 4
+        a = al(a) + 8 * 96 * 4
+        a = al(a) + 4 * (4 * ni + ncx + ni)
+        return al(a) + self.xpk.IW * 4 + 64
+
+    def run(self, ids, w, tab, items, S, Sp, shared=True):
+        assert Sp % 32 == 0 and Sp <= 8192, Sp  # pair indices / item counts sized for <= 8192 tokens per pass
+        id16 = ids.dtype == ttnn.uint16
+        assert id16 or ids.dtype == ttnn.uint32, ids.dtype
+        ncx = len(self.xpk.cores)
+        rt = ttnn.RuntimeArgs()
+        for i, c in enumerate(self.cores):
+            rt[c.x][c.y] = [ids.buffer_address(), w.buffer_address(), tab.buffer_address(), items.buffer_address(),
+                            S, Sp, i, self.NC, ncx]  # fmt: skip
+        sz = self.scratch(Sp, 2 if id16 else 4)
+        cbs = [ttnn.CBDescriptor(total_size=sz, core_ranges=self.crs, format_descriptors=[
+            ttnn.CBFormatDescriptor(buffer_index=0, data_format=ttnn.uint32, page_size=sz)])]  # fmt: skip
+        defs = [("PFPLAN_MB", str(self.xpk.mb)), ("PFPLAN_IW", str(self.xpk.IW))]
+        defs += ([("PFPLAN_SHARED", "1")] if shared else []) + ([("PFPLAN_ID16", "1")] if id16 else [])
+        prog = ttnn.ProgramDescriptor(
+            kernels=[
+                ttnn.KernelDescriptor(
+                    kernel_source=inline_source(os.path.join(KDIR, "pf_plan_dm.cpp")),
+                    source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE, core_ranges=self.crs,
+                    compile_time_args=[], runtime_args=rt, defines=defs,
+                    config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_0,
+                                                             noc=ttnn.NOC.RISCV_0_default))
+            ],
+            semaphores=[],
+            cbs=cbs,
+        )  # fmt: skip
+        ttnn.generic_op([ids, w, tab, items], prog)
+        return tab, items

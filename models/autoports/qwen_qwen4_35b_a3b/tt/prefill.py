@@ -131,6 +131,10 @@ class Opts:
         # the shared gate and the row-major x are queued before the host waits for it, so the device runs them while
         # the host routes and builds the expert tables (same numbers; opt-in until timed)
         self.moe_overlap = False
+        # MoE routing plan on device (kernels/prefill/pf_plan_dm.cpp, PfPlan): the top-8 ids all-gathered on device, the
+        # experts table and item lists built there (bit-identical to the host's); the host only reads back the 8 top
+        # values for the routing weights (softmax, as before) and uploads them; implies moe_overlap (opt-in)
+        self.moe_dev_plan = False
         self.topology = ttnn.Topology.Linear
         for k, v in kw.items():
             assert hasattr(self, k), k
@@ -341,6 +345,10 @@ class Prefill:
             self.xpk = PfExperts(mesh, None, mb=self.o.xp_mb, fid=self.o.dense_fid, items_dram=self.o.xp_items_dram,
                                  split=self.o.xp_split, wact=self.o.xp_wact, gu_stream=self.o.xp_gus)  # fmt: skip
             self.xp_items = self.xpk.items_buffer() if self.o.xp_items_dram else None
+            if self.o.moe_dev_plan:
+                from models.autoports.qwen_qwen4_35b_a3b.tt.prefill_xp import PfPlan
+
+                self.xpp = PfPlan(mesh, self.xpk)
             self.comb = PfCombine(mesh)
             self.combr = PfCombineRM(mesh)
         # LM head from the decode copy (dense_src[39]["lm_head"] = the head stage's HeadMatvec): no prefill copy
@@ -596,9 +604,16 @@ class Prefill:
         xr = x if self.o.router_fp32_x else x16
         logits = ttnn.matmul(xr, w["router"], dtype=ttnn.float32, compute_kernel_config=cfg[self.o.router_fid],
                              memory_config=DRAM)  # fmt: skip
-        ovl = self.o.moe_overlap and self.o.route_dev and rec is None and not self.prof
+        mc = max(128, self.o.moe_chunk // 128 * 128)
+        o = self.o
+        dplan = (o.moe_dev_plan and o.route_dev and rec is None and Sp <= mc and o.xp == "kernel" and o.xp_rm
+                 and o.xp_xrm and o.xp_items_dram)  # fmt: skip
+        ovl = (o.moe_overlap or dplan) and o.route_dev and rec is None and not self.prof
+        ids_g = None
         if ovl:  # read the top-8 back while the device runs the gather / shared gate / row-major x below
             rh = route_dev_start(self.mesh, logits)
+            if dplan:  # every chip gets all tokens' ids for the device plan
+                ids_g = ttnn.all_gather(rh[1], 2, cluster_axis=1, topology=o.topology, memory_config=DRAM)
         elif self.o.route_dev:
             ids, wts = route_dev(logits, S)
             lg = rows_of(logits, S) if rec is not None else None
@@ -619,7 +634,6 @@ class Prefill:
         else:
             y = self._shared(w, xa, Sp, f, cfg)
         self.mark("moe.shared")
-        mc = max(128, self.o.moe_chunk // 128 * 128)
         xrm0 = None
         if ovl and Sp <= mc and self.o.xp == "kernel":  # the one sub-pass's row-major x, also before the wait
             xrm0 = ttnn.to_layout(ttnn.reshape(xa, (Sp, H)), ttnn.ROW_MAJOR_LAYOUT)
@@ -628,8 +642,13 @@ class Prefill:
             ttnn.deallocate(logits)
         # routed experts in token sub-passes of <= moe_chunk tokens (bounds the gathered rows: 8 per token); each
         # returns shared + routed for its tokens
+        dev = None
+        if ids_g is not None:  # device plan: the host weights as fp32 [8, Sp] (0 past S)
+            wf = torch.zeros(TOPK, Sp)
+            wf[:, :S] = wts.t()
+            dev = (ids_g, up_rep(self.mesh, wf, ttnn.float32, ttnn.ROW_MAJOR_LAYOUT))
         if Sp <= mc:
-            y = self._routed(w, xa, ids, wts, S, Sp, f, y, xrm=xrm0)
+            y = self._routed(w, xa, ids, wts, S, Sp, f, y, xrm=xrm0, dev=dev)
         else:
             parts = []
             for t0 in range(0, Sp, mc):
@@ -662,7 +681,7 @@ class Prefill:
             ttnn.deallocate(t)
         return y
 
-    def _routed(self, w, xa, ids, wts, S, Sp, f, ysh, xrm=None):
+    def _routed(self, w, xa, ids, wts, S, Sp, f, ysh, xrm=None, dev=None):
         """ysh (fp32 [1, 1, Sp, 2048], consumed) + the routed-expert output (this chip's partial) of the rows xa [1, 1,
         Sp, 2048] bf16 with routes ids / wts [S, 8] (S <= Sp real tokens)"""
         if self.o.xp == "kernel":
@@ -680,13 +699,24 @@ class Prefill:
                 from models.autoports.qwen_qwen4_35b_a3b.tt.prefill_xp import xp_tables
 
                 sh = self.o.xp_shared  # ysh is then the shared gate; the shared expert is slot 256 (9th slab)
-                plan, tab = xp_tables(ids, wts, S, Sp, shared=sh)
-                tab_t = up_rep(self.mesh, tab, ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
+                if dev is not None:  # tables + item lists on device (PfPlan), from the gathered ids + host weights
+                    ids_g, w_t = dev
+                    tab_t = ttnn.empty([self.xpp.rows_max(Sp, sh), 96], ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, self.mesh,
+                                       DRAM)  # fmt: skip
+                    self.xpp.run(ids_g, w_t, tab_t, self.xp_items, S, Sp, shared=sh)
+                    for t in (ids_g, w_t):
+                        ttnn.deallocate(t)
+                    plan = None
+                else:
+                    plan, tab = xp_tables(ids, wts, S, Sp, shared=sh)
+                    tab_t = up_rep(self.mesh, tab, ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
                 slabs = ttnn.empty([1, 1, (9 if sh else 8) * Sp + 32, H], ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT,
                                    self.mesh, DRAM)  # fmt: skip
                 self.mark("moe.tables")
                 pl = plan
-                if self.prof and self.o.xp_items_dram:  # the item schedule + table write alone (host), then the kernel
+                if (
+                    self.prof and self.o.xp_items_dram and plan is not None
+                ):  # the item schedule + table write alone (host), then the kernel
                     self.xpk.write_items(plan, self.xp_items)
                     self.mark("moe.items")
                     pl = None
