@@ -36,7 +36,11 @@ import ttnn
 from . import _cost2d
 from ._hw import KDIR, num_devices
 
-PRECISIONS = (("bf8", "LoFi"), ("bf8", "HiFi2"), ("bf8", "HiFi4"), ("bf16", "HiFi2"), ("bf16", "HiFi4"), ("bf4", "LoFi"))
+PRECISIONS_FP32 = (("bf8", "LoFi"), ("bf8", "HiFi2"), ("bf8", "HiFi4"), ("bf16", "HiFi2"), ("bf16", "HiFi4"), ("bf4", "LoFi"))
+# ISR-7: the same probe with a bf16 Dst and bf16 partials (a caller's fp32_dest_acc_en=False), key "dtype|fid|d16":
+# its own contour points (_cost2d.clock(..., dst16=True) reads them; without them the fp32 points)
+PRECISIONS_D16 = tuple((d, f + "|d16") for d, f in PRECISIONS_FP32)
+PRECISIONS = PRECISIONS_FP32 + PRECISIONS_D16
 # 66 / 77 (ISR item 4, 2026-12-05): a 75 W Galaxy chip reaches the clamp between 55 and 88 cores.
 CORES = (16, 32, 55, 66, 77, 88, 99, 110, 120)  # 99 (CLK): a die whose 110-core point sits on the 0.800 GHz clamp still has a
 # measured point between 88 cores and the clamp (_cost2d.censor turns the clamped one into a bound). 16 and 120 (GLX,
@@ -98,7 +102,7 @@ def contour_from_record(rec):
     """A cache record or a plain {"dtype|fid": [[f, G], ...]} -> {(dtype, fid): ((f, G), ...)}. A record with measured
     points is converted afresh (so a later duty_k change applies to old caches)."""
     if "points" in rec:
-        pts = {tuple(k.split("|")): tuple(tuple(p) for p in v) for k, v in rec["points"].items() if v}
+        pts = {tuple(k.split("|", 1)): tuple(tuple(p) for p in v) for k, v in rec["points"].items() if v}
         return _cost2d.contour_from_mb1a(pts)
     src = rec.get("contour", rec)
     out = {}
@@ -107,7 +111,7 @@ def contour_from_record(rec):
             continue
         pts = tuple(sorted((tuple(map(float, p)) for p in v), key=lambda p: p[1]))
         if all(len(p) == 2 and 0.2 < p[0] < 3.0 and p[1] > 0 for p in pts):
-            out[tuple(k.split("|"))] = _cost2d.censor(pts)  # points on the 0.800 GHz clamp are bounds (CLK)
+            out[tuple(k.split("|", 1))] = _cost2d.censor(pts)  # points on the 0.800 GHz clamp are bounds (CLK)
     return out
 
 
@@ -373,12 +377,13 @@ class _Probe:
         return self.ops[key]
 
     def program(self, cores, wdt, fid, npass, stride):
+        fid, d16 = fid.split("|")[0], fid.endswith("|d16")  # ISR-7: "fid|d16" = the bf16-Dst probe
         pcm, pcn, ibw, nb, sh, sw = self.pcm, self.pcn, self.ibw, self.nb, self.sh, self.sw
         Kt, ablk, wblk, nout, ns = ibw * nb, pcm * ibw, ibw * pcn, pcm * pcn, 2
         a, w = self.operands(wdt, ns * ablk, ns * wblk, Kt * 32)
         ct = [ibw, pcm // sh, pcm * ibw, sh * ibw, pcn // sw, pcn * ibw, pcn, nb, 1, 1, sh, sw, sh * sw, 1, pcm * pcn,
               0, 0, 0]
-        defs = [("FP32_DEST_ACC_EN", "1"), ("AMM_FAST_MM", "1"), ("PACKER_L1_ACC", "1")]
+        defs = ([] if d16 else [("FP32_DEST_ACC_EN", "1")]) + [("AMM_FAST_MM", "1"), ("PACKER_L1_ACC", "1")]
         crs = _crs(cores)
         feed, drain, comp = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
         for i, (x, y) in enumerate(cores):
@@ -390,9 +395,10 @@ class _Probe:
         R0, R1 = ttnn.DataMovementProcessor.RISCV_0, ttnn.DataMovementProcessor.RISCV_1
         cc = ttnn.ComputeConfigDescriptor()
         cc.math_fidelity = getattr(ttnn.MathFidelity, fid)
-        cc.fp32_dest_acc_en, cc.dst_full_sync_en, cc.math_approx_mode = True, False, False
+        cc.fp32_dest_acc_en, cc.dst_full_sync_en, cc.math_approx_mode = not d16, False, False
         modes = [ttnn.UnpackToDestMode.Default] * 64
-        modes[5] = ttnn.UnpackToDestMode.UnpackToDestFp32
+        if not d16:
+            modes[5] = ttnn.UnpackToDestMode.UnpackToDestFp32
         cc.unpack_to_dest_mode = modes
         named = [("cb_in0", 0), ("cb_in1", 1), ("cb_bias", 3), ("cb_out", 4), ("cb_intermed0", 5),
                  ("cb_in0_transposed", 10), ("bias_ntiles", 1)]
@@ -413,7 +419,8 @@ class _Probe:
             ttnn.CBDescriptor(total_size=ablk * ns * 2048, core_ranges=crs, format_descriptors=[fmt(0, ttnn.bfloat16, 2048)]),
             ttnn.CBDescriptor(total_size=wblk * ns * _TB[wdt], core_ranges=crs, format_descriptors=[fmt(1, wdf, _TB[wdt])]),
             ttnn.CBDescriptor(total_size=nout * 2048, core_ranges=crs, format_descriptors=[fmt(4, ttnn.bfloat16, 2048)]),
-            ttnn.CBDescriptor(total_size=nout * 4096, core_ranges=crs, format_descriptors=[fmt(5, ttnn.float32, 4096)]),
+            ttnn.CBDescriptor(total_size=nout * (2048 if d16 else 4096), core_ranges=crs,
+                              format_descriptors=[fmt(5, ttnn.bfloat16 if d16 else ttnn.float32, 2048 if d16 else 4096)]),
             ttnn.CBDescriptor(total_size=2048, core_ranges=crs, format_descriptors=[fmt(6, ttnn.uint32, 2048)]),
         ]
         sems = [ttnn.SemaphoreDescriptor(id=0, core_ranges=crs, initial_value=0)]

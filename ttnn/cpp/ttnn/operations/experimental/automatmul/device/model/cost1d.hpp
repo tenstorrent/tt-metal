@@ -72,7 +72,7 @@ struct Cfg {
     std::optional<Geo> geo;  // absent: tt_cfg (tt-metal's own program)
     std::optional<double> oscale;  // epilogue keys, present only when not the default
     std::optional<uint32_t> ocb;
-    bool dst16 = false;  // ISR-7: a caller's bf16 Dst (cfg "dst16": hw::DST16_POWER on the compute activity)
+    bool dst16 = false;  // ISR-7: a caller's bf16 Dst (cfg "dst16": the bf16-Dst contour, clk::clock dst16)
     double osc() const { return oscale.value_or(1.0); }
 };
 

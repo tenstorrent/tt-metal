@@ -40,7 +40,7 @@ struct Cfg {
     // grid column (empty: the writer table) and the in-place interleaved weight's output column permutation
     std::vector<int> out_px;
     uint32_t out_perm = 0;
-    bool dst16 = false;  // ISR-7: a caller's bf16 Dst (cfg "dst16": hw::DST16_POWER on the compute activity)
+    bool dst16 = false;  // ISR-7: a caller's bf16 Dst (cfg "dst16": the bf16-Dst contour, clk::clock dst16)
     double osc() const { return oscale.value_or(1.0); }
     uint32_t ocbv() const { return ocb.value_or(2048); }
 };

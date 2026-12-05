@@ -882,8 +882,6 @@ def simulate(Mt, Kt, Nt, w_tb, fid, cfg, io, f, dtype, segs, act_cyc=0.0, tl=Non
     # ---- TDP activity: compute busy cycles + DRAM bytes + NoC-only bytes
     busy = n * (Mt * pcn * Kt * cyc + nb * (C2.c_blk(sh * sw) + C["C_NOCW"]) + rl_cyc)
     busy *= C2.power_ratio(dtype, fid, sh, sw)
-    if cfg.get("dst16"):  # ISR-7: a bf16 Dst (_cost2d DST16_POWER)
-        busy *= C["DST16_POWER"]
     A_b, W_b, O_b = Mt * Kt * 2048, Kt * Nt * w_tb, Mt * Nt * 2048 * osc
     busy += C["DRAM_CYC_PER_B"] * (W_b + (A_b if din else 0) + (O_b if dout else 0))
     busy += C["NOC_CYC_PER_B"] * (A_b + (0 if din else A_b) + (0 if dout else O_b))
@@ -973,7 +971,8 @@ def estimate(Mt, Kt, Nt, dtype, fid, cfg, io="dram", w_tb=None, segs=None, f_lo=
         tm.update(dispatch_terms(cfg, Nt, w_tb, segs, f))
         return max(C2.period(span, tm["cores"]), tm.get("disp", 0.0)), tm
 
-    f, T, tm = C2.solve_clock(run, lambda T, tm, f: C2.clock(dtype, fid, tm["busy"] / (T * 1e3)), f_lo=f_lo)
+    d16 = bool(cfg.get("dst16"))  # ISR-7: a bf16 Dst's own contour (_cost2d.clock)
+    f, T, tm = C2.solve_clock(run, lambda T, tm, f: C2.clock(dtype, fid, tm["busy"] / (T * 1e3), d16), f_lo=f_lo)
     return T, tm
 
 

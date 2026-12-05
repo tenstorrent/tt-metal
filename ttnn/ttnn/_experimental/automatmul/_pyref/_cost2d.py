@@ -251,11 +251,6 @@ CONST = {
     "WR_DOOR_CYC": (45.8, "ISR-7: AICLK cycles per 2 KB write page a DRAM door (and every link of a backed-up write path) "
                           "passes [M] CLK / N14 W1 (one door alone 45.6-46.0 at 1.35 GHz, a NoC-side pace in cycles): "
                           "_mode1d.WR_DOOR_CYC / _cost_bands WR_DOOR_CYC, the same measurement"),
-    "DST16_POWER": (0.956, "ISR-7: TDP activity per compute busy cycle with a bf16 Dst and bf16 partials (a caller's "
-                           "fp32_dest_acc_en=False) relative to the fp32 Dst [M] exabox 257778 bh-glx-110-a07u08 (75 W): "
-                           "Llama-70B wo shape on 32 cores (M 512, N 1536, K 1024, bf8 HiFi2, the planner's plan) 0.900 / "
-                           "0.903 GHz fp32 vs 0.940 / 0.943 bf16 at the same cap; tt-metal's own matmul 1.261 vs 1.297 at "
-                           "32 cores, 0.94 vs 0.99 at 88 (fp32_dest_acc_en on / off)"),
     "OUT_LINKS": (int(os.environ.get("AMM_2D_OUT_LINKS", "1")), "ISR-7: a DRAM output's write phase priced on its routes "
                   "(out_write_pages x WR_DOOR_CYC from the first packed subblock; the writer's own round trip per "
                   "subblock) where the plan knows the die's columns (cfg out_px); 0 = the writer table (W_TAB)"),
@@ -329,7 +324,8 @@ def contour_from_mb1a(points):
     clock() reads (the probe kernel's power per cycle relative to the contour's reference)."""
     out = {}
     for (dt, fid), pts in points.items():
-        g = [(f, n * f * duty_k(dt, fid, 16 * PHASES[fid] / cyc)) for n, f, cyc in pts]
+        fb = fid.split("|")[0]  # ISR-7: "fid|d16" (the bf16-Dst probe): its fidelity's phases and duty table
+        g = [(f, n * f * duty_k(dt, fb, 16 * PHASES[fb] / cyc)) for n, f, cyc in pts]
         out[(dt, fid)] = censor(g)
     return out
 
@@ -357,11 +353,13 @@ def use_contour(tdp):
     _BC.clear()
 
 
-def clock(dtype, fid, gcyc):
+def clock(dtype, fid, gcyc, dst16=False):
     """AICLK (GHz) at gcyc G busy core-cycles per second (busy-cycle model on the per-precision contour, MEAS_cp s2:
     automatmul's kernel draws the probe kernel's power per busy cycle, 1.00 +- 0.03). Never below F_MIN: the firmware
     holds AICLK at asic_fmin when the load is still above TDP there (CLK)."""
-    pts = TDP.get((dtype, fid)) or TDP.get(("bf8", fid)) or TDP[("bf8", "HiFi2")]
+    # ISR-7: a bf16 Dst reads its own contour (calibrate_clock's "fid|d16" points); without them the fp32 one
+    pts = ((TDP.get((dtype, fid + "|d16")) or TDP.get(("bf8", fid + "|d16"))) if dst16 else None) or \
+        TDP.get((dtype, fid)) or TDP.get(("bf8", fid)) or TDP[("bf8", "HiFi2")]
     f0, g0 = pts[0]
     if gcyc <= g0:  # 1.35 below half the 32-core activity, linear to the 32-core point
         return C["F_MAX"] if gcyc <= g0 / 2 else C["F_MAX"] + (f0 - C["F_MAX"]) * (gcyc - g0 / 2) / (g0 / 2)
@@ -1395,8 +1393,6 @@ def simulate(Mt, Kt, Nt, w_tb, fid, cfg, io, f, dtype=None, rho=1.0, act_cyc=0.0
 
     # ---- activity for the TDP: compute busy cycles + DRAM bytes + NoC-only bytes
     busy = nob * kernel_busy(dtype, fid, sh, sw, pcm, pcn, Kt, nb, cyc, rl_cyc, cores)
-    if cfg.get("dst16"):  # ISR-7: a bf16 Dst draws less per busy cycle (DST16_POWER)
-        busy *= C["DST16_POWER"]
     # the activation's SFPU cycles are not TDP activity: the contour is of matmul (FPU) busy cycles and the SFPU draws far
     # less. [M] Counted at matmul weight they dropped the modelled clock and doubled the activation's price (2560 x 4096
     # M=512 bf8 HiFi2: +32 / +58 us silu / gelu against +17 / +33 measured; left out: +15 / +32).
@@ -1541,7 +1537,8 @@ def estimate(Mt, Kt, Nt, dtype, fid, cfg, io="dram", w_tb=None, f_lo=None, act_c
         T, tm = run(f_at)
         tm.update(dispatch_terms_2d(Mt, Nt, cfg, f_at))  # TRC: reported, not priced (model-like context)
         return T, tm
-    f, T, tm = solve_clock(run, lambda T, tm, f: clock(dtype, fid, tm["busy"] / (T * 1e3)), f_lo=f_lo)
+    d16 = bool(cfg.get("dst16"))  # ISR-7: a bf16 Dst's own contour
+    f, T, tm = solve_clock(run, lambda T, tm, f: clock(dtype, fid, tm["busy"] / (T * 1e3), d16), f_lo=f_lo)
     tm.update(dispatch_terms_2d(Mt, Nt, cfg, f))  # TRC: reported, not priced (model-like context)
     return T, tm
 
@@ -1631,12 +1628,11 @@ def lower_bound(Mt, Kt, Nt, fid, cfg, io, w_tb, dtype=None, clocked=True, with_c
     if not clocked:
         return T0
     busy = nob * kernel_busy(dtype, fid, sh, sw, pcm, pcn, Kt, nb, cyc, rl_cyc, cores)
-    if cfg.get("dst16"):  # ISR-7 (as simulate)
-        busy *= C["DST16_POWER"]
     A_b, W_b, O_b = nobw * Mt * Kt * 2048, nobm * Kt * Nt * w_tb, Mt * Nt * 2048 * osc
     busy += C["DRAM_CYC_PER_B"] * (W_b + (A_b if din else 0) + (O_b if dout else 0))
     busy += C["NOC_CYC_PER_B"] * ((A_b if nbx > 1 else 0) + (W_b if nby > 1 else 0) + (0 if din else A_b) + (0 if dout else O_b))
-    h = lambda T: period(span_at(clock(dtype, fid, busy / (T * 1e3))), cores)
+    d16 = bool(cfg.get("dst16"))
+    h = lambda T: period(span_at(clock(dtype, fid, busy / (T * 1e3), d16)), cores)
     hi = h(T0)
     lo = T0
     if hi > T0:
@@ -1647,7 +1643,7 @@ def lower_bound(Mt, Kt, Nt, fid, cfg, io, w_tb, dtype=None, clocked=True, with_c
             else:
                 hi = mid
     # with_clock: also the clock at the bound's activity, a lower bracket of the estimate's clock (T >= lo)
-    return (lo, clock(dtype, fid, busy / (lo * 1e3))) if with_clock else lo
+    return (lo, clock(dtype, fid, busy / (lo * 1e3), d16)) if with_clock else lo
 
 
 # ------------------------------------------------------------------------------------------------------------ chooser

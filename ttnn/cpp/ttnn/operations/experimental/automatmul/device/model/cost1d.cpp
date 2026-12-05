@@ -1053,9 +1053,6 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
     double busy = double(n) * (double(Mt * pcn * Kt) * cyc + double(nb) * (c2::c_blk(sh * sw, 0, false) + C::C_NOCW) +
                                rl_cyc);
     busy *= power_ratio(dtype, fid, sh, sw);
-    if (cfg.dst16) {  // ISR-7: a bf16 Dst (_cost2d DST16_POWER)
-        busy *= hw::DST16_POWER;
-    }
     const int64_t A_b = Mt * Kt * 2048, W_b = Kt * Nt * w_tb;
     const double O_b = double(Mt * Nt * 2048) * osc;
     busy += C::DRAM_CYC_PER_B * (double(W_b + (din ? A_b : 0)) + (dout ? O_b : 0.0));
@@ -1088,7 +1085,7 @@ std::pair<double, Terms> estimate(int64_t Mt, int64_t Kt, int64_t Nt, const std:
         const double per = cost2d::period(span, tm.cores), d = tm.disp ? tm.disp->disp : 0.0;
         return std::make_pair(d > per ? d : per, tm);
     };
-    auto act = [&](double T, const Terms& tm, double) { return clk::clock(dtype, fid, tm.busy / (T * 1e3)); };
+    auto act = [&](double T, const Terms& tm, double) { return clk::clock(dtype, fid, tm.busy / (T * 1e3), cfg.dst16); };
     const auto r = clk::solve_clock<Terms>(run, act, C::F_MAX, 5e-4, 10, f_lo);
     return {r.T, r.state};
 }

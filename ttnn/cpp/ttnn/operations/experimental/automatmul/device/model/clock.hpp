@@ -38,7 +38,8 @@ void use_contour(const Contour& c);
 void reset_contour();  // back to tdp_p03t08()
 std::vector<Point> censor(std::vector<Point> pts);
 
-double clock(const std::string& dtype, const std::string& fid, double gcyc);
+// ISR-7 dst16: a bf16 Dst reads the "fid|d16" contour (calibrate_clock's bf16-Dst probe) when present
+double clock(const std::string& dtype, const std::string& fid, double gcyc, bool dst16 = false);
 
 // ---- per-die contour (port of _clockcal's cache logic; the die identity comes from the caller)
 // power per busy cycle by FPU duty (_cost2d.duty_k)

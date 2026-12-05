@@ -794,9 +794,6 @@ std::pair<double, Terms> simulate(
     }
     const double rho_new = std::min(1.0, rd_busy0 / std::max(1e-9, stream0v));
     double busy = double(nob) * kernel_busy(dtype, fid, sh, sw, pcm, pcn, Kt, nb, cyc, rl_cyc, cores);
-    if (cfg.dst16) {  // ISR-7: a bf16 Dst (DST16_POWER)
-        busy *= hw::DST16_POWER;
-    }
     const double A_bytes = double(nobw * Mt * Kt * 2048), W_bytes = double(nobm * Kt * Nt * w_tb);
     const double O_bytes = double(Mt * Nt * 2048) * osc;
     const double dram_bytes = W_bytes + (din ? A_bytes : 0.0) + (dout ? O_bytes : 0.0);
@@ -869,7 +866,7 @@ std::pair<double, Terms> estimate(
         r.second.disp = dispatch_terms_2d(Mt, Nt, cfg, *f_at);  // TRC: reported, not priced
         return r;
     }
-    auto act = [&](double T, const Terms& tm, double) { return clk::clock(dtype, fid, tm.busy / (T * 1e3)); };
+    auto act = [&](double T, const Terms& tm, double) { return clk::clock(dtype, fid, tm.busy / (T * 1e3), cfg.dst16); };
     auto r = clk::solve_clock<Terms>(run, act, C::F_MAX, 5e-4, 10, f_lo);
     r.state.disp = dispatch_terms_2d(Mt, Nt, cfg, r.f);  // TRC: reported, not priced
     return {r.T, r.state};
@@ -965,14 +962,11 @@ std::pair<double, double> lower_bound(
         return {T0, 0.0};
     }
     double busy = double(nob) * kernel_busy(dtype, fid, sh, sw, pcm, pcn, Kt, nb, cyc, rl_cyc, cores);
-    if (cfg.dst16) {  // ISR-7: a bf16 Dst (DST16_POWER)
-        busy *= hw::DST16_POWER;
-    }
     const double A_b = double(nobw * Mt * Kt * 2048), W_b = double(nobm * Kt * Nt * w_tb),
                  O_b = double(Mt * Nt * 2048) * osc;
     busy += C::DRAM_CYC_PER_B * (W_b + (din ? A_b : 0.0) + (dout ? O_b : 0.0));
     busy += C::NOC_CYC_PER_B * ((nbx > 1 ? A_b : 0.0) + (nby > 1 ? W_b : 0.0) + (din ? 0.0 : A_b) + (dout ? 0.0 : O_b));
-    auto h = [&](double T) { return period(span_at(clk::clock(dtype, fid, busy / (T * 1e3))), cores); };
+    auto h = [&](double T) { return period(span_at(clk::clock(dtype, fid, busy / (T * 1e3), cfg.dst16)), cores); };
     double hi = h(T0);
     double lo = T0;
     if (hi > T0) {
@@ -985,7 +979,7 @@ std::pair<double, double> lower_bound(
             }
         }
     }
-    return {lo, clk::clock(dtype, fid, busy / (lo * 1e3))};
+    return {lo, clk::clock(dtype, fid, busy / (lo * 1e3), cfg.dst16)};
 }
 
 // ---------------------------------------------------------------------------------------------------- chooser

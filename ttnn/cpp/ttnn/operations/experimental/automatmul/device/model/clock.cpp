@@ -92,9 +92,18 @@ std::vector<Point> censor(std::vector<Point> pts) {
     return out;
 }
 
-double clock(const std::string& dtype, const std::string& fid, double gcyc) {
+double clock(const std::string& dtype, const std::string& fid, double gcyc, bool dst16) {
     const auto& T = tdp();
-    auto it = T.find({dtype, fid});
+    auto it = T.end();
+    if (dst16) {  // ISR-7 (_cost2d.clock): the bf16-Dst contour first
+        it = T.find({dtype, fid + "|d16"});
+        if (it == T.end() || it->second.empty()) {
+            it = T.find({"bf8", fid + "|d16"});
+        }
+    }
+    if (it == T.end() || it->second.empty()) {
+        it = T.find({dtype, fid});
+    }
     if (it == T.end() || it->second.empty()) {
         it = T.find({"bf8", fid});
     }
@@ -163,7 +172,8 @@ Contour contour_from_mb1a(const std::map<Key, std::vector<std::array<double, 3>>
     for (const auto& [k, pts] : points) {
         std::vector<Point> g;
         for (const auto& [n, f, cyc] : pts) {
-            g.emplace_back(f, n * f * duty_k(k.first, k.second, 16 * phases(k.second) / cyc));
+            const std::string fb = k.second.substr(0, k.second.find('|'));  // ISR-7: "fid|d16" -> its fidelity
+            g.emplace_back(f, n * f * duty_k(k.first, fb, 16 * phases(fb) / cyc));
         }
         out[k] = censor(g);
     }
