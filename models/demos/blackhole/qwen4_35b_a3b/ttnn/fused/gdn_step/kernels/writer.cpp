@@ -11,8 +11,13 @@
 #include "api/dataflow/circular_buffer.h"
 #include "api/tensor/noc_traits.h"
 
+#ifndef GDN_STATE_IN_WRITER
+#define GDN_STATE_IN_WRITER 0
+#endif
+
 namespace {
-constexpr uint32_t cb_outs = 25, cb_outg = 26;
+constexpr uint32_t cb_state = 7, cb_outs = 25, cb_outg = 26;
+constexpr bool state_in_writer = GDN_STATE_IN_WRITER;
 #ifndef GDN_VALUE_HEADS
 #error "gdn_step writer needs -DGDN_VALUE_HEADS"
 #endif
@@ -20,7 +25,8 @@ constexpr uint32_t value_heads = GDN_VALUE_HEADS, head_tiles = 4, head_state_til
 #ifndef GDN_ABLATE
 #define GDN_ABLATE 0
 #endif
-constexpr bool skip_state_write = GDN_ABLATE & 16;  // perf ablation only, see reader.cpp
+constexpr bool skip_state_read = GDN_ABLATE & 4,
+               skip_state_write = GDN_ABLATE & 16;  // perf ablation only, see reader.cpp
 constexpr uint32_t bf16_tile_bytes = 2048, fp32_tile_bytes = 4096, face_bytes = 512, half_row_bytes = 32;
 }  // namespace
 
@@ -35,6 +41,27 @@ void kernel_main() {
     const auto state = TensorAccessor(state_args, state_addr);
     const auto out = TensorAccessor(out_args, out_addr);
     const Noc noc;
+
+    if constexpr (state_in_writer) {
+        // Stream every item's state in right away (the compute pops them in order): the DRAM reads overlap the conv and
+        // the earlier items' recurrence instead of waiting for them.
+        for (uint32_t item = 0; item < items; ++item) {
+            const uint32_t lane = get_arg_val<uint32_t>(arg + 2 * item);
+            const uint32_t head = get_arg_val<uint32_t>(arg + 2 * item + 1);
+            CircularBuffer cb(cb_state);
+            cb.reserve_back(head_state_tiles);
+            for (uint32_t t = 0; t < (skip_state_read ? 0 : head_state_tiles); ++t) {
+                noc.async_read(
+                    state,
+                    cb,
+                    state.get_aligned_page_size(),
+                    {.page_id = (lane * value_heads + head) * head_state_tiles + t},
+                    {.offset_bytes = t * fp32_tile_bytes});
+            }
+            noc.async_read_barrier();
+            cb.push_back(head_state_tiles);
+        }
+    }
 
     for (uint32_t item = 0; item < items; ++item) {
         const uint32_t lane = get_arg_val<uint32_t>(arg++);

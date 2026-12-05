@@ -128,7 +128,11 @@ class CustomShard:
         dt = up(self.dt_bias.reshape(1, 1, 1, -1), ttnn.float32)
         na = up(self.neg_exp_a.reshape(1, 1, 1, -1), ttnn.float32)
         self.constants = gs.constant_tiles(mesh, dt, na)
-        self.norm_dev = up(self.norm.reshape(1, 1, 1, -1), ttnn.bfloat16)
+        self.norm_dev = up(
+            self.norm.reshape(1, 1, 1, -1),
+            ttnn.bfloat16,
+            ttnn.L1_MEMORY_CONFIG if os.environ.get("QWEN4_GDN_CONST_MEM") == "l1" else ttnn.DRAM_MEMORY_CONFIG,
+        )
         self.state = up(torch.zeros(D.USERS, D.HEADS, D.HEAD_DIM, D.HEAD_DIM), ttnn.float32)
         self.out = fp.allocate((1, 1, D.USERS, D.VALUE_WIDTH), ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh, MEM[args.out_mem])
         self.projected = up(

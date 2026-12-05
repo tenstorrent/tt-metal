@@ -55,7 +55,8 @@ B_COLUMN = A_COLUMN + fp.TILE
 PROJECTION_WIDTH = B_COLUMN + fp.TILE
 STATE_TILES = 16
 # items of state buffered ahead of the compute (read side) and behind it (write side); env-gated, default as main
-DEPTH_IN = int(os.environ.get("QWEN4_GDN_DEPTH_IN", "1"))
+STATE_IN_WRITER = int(os.environ.get("QWEN4_GDN_STATE_IN_WRITER", "0"))  # the writer RISC prefetches every item's state
+DEPTH_IN = int(os.environ.get("QWEN4_GDN_DEPTH_IN", "3" if STATE_IN_WRITER else "1"))
 DEPTH_OUT = int(os.environ.get("QWEN4_GDN_DEPTH_OUT", "1"))
 EPS = 1.0e-6
 
@@ -69,7 +70,6 @@ CBS = (
     (4, BF16, 2),
     (5, FP32, 2),
     (6, BF16, 4),
-    (7, FP32, 16 * DEPTH_IN),
     (8, BF16, 1),
     (9, FP32, 2),
     (10, BF16, 4),
@@ -82,16 +82,15 @@ CBS = (
     (17, FP32, 4),
     (18, FP32, 1),
     (19, FP32, 1),
-    (20, FP32, 16),
-    (21, FP32, 16),
     (22, FP32, 4),
     (23, FP32, 4),
     (26, BF16, 4),
     (27, FP32, 1),
 )
 CB_SNEW, CB_OUTS = 24, 25
+CB_STATE, CB_SMM = 7, 28  # one allocation: copy-only view (exact fp32 unpack) and matmul-operand view
 # fp32 CBs consumed only by copy_tile (exact unpack to DST); matmul, reduce and broadcast operands stay Default
-FP32_COPY_CBS = (5, 7, 18, 19, 21, 22)
+FP32_COPY_CBS = (5, 7, 18, 19, 22)
 
 
 def constant_tiles(mesh, dt_bias, neg_exp_A):
@@ -120,7 +119,9 @@ def constant_tiles(mesh, dt_bias, neg_exp_A):
         dtype=FP32,
         layout=ttnn.TILE_LAYOUT,
         device=mesh,
-        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        memory_config=ttnn.L1_MEMORY_CONFIG
+        if os.environ.get("QWEN4_GDN_CONST_MEM") == "l1"
+        else ttnn.DRAM_MEMORY_CONFIG,
         mesh_mapper=ttnn.ShardTensor2dMesh(mesh, mesh_shape=tuple(mesh.shape), dims=(None, 0)),
     )
 
@@ -184,9 +185,26 @@ def run(projected, older, newest, taps, constants, norm, recurrent, out):
     # head counts for the reader/writer (value heads, q/k heads); the compute body is per item and needs neither
     defines = [("INP_FLOAT32", "1")]
     head_defines = [("GDN_VALUE_HEADS", str(HEADS)), ("GDN_QK_HEADS", str(QK_HEADS))]
+    if STATE_IN_WRITER:
+        # the writer blocks on the CB space while it prefetches: every item must fit, or it would wait on a state write
+        assert (
+            max(w.count for w in work) <= DEPTH_IN
+        ), f"QWEN4_GDN_STATE_IN_WRITER needs DEPTH_IN >= {max(w.count for w in work)}"
+        head_defines.append(("GDN_STATE_IN_WRITER", "1"))
     if int(os.environ.get("QWEN4_GDN_ABLATE", "0")):  # perf ablation bitmask, see kernels/reader.cpp
         head_defines.append(("GDN_ABLATE", os.environ["QWEN4_GDN_ABLATE"]))
     cbs = [fp.cb_descriptor(index, dtype, fp.TILE_BYTES[dtype], pages, cores) for index, dtype, pages in CBS]
+    # the state read by the reader: copy_tile consumes it exact (CB_STATE), the k read-out matmul sees the same tiles (CB_SMM)
+    cbs.append(
+        ttnn.CBDescriptor(
+            total_size=STATE_TILES * DEPTH_IN * fp.TILE_BYTES[FP32],
+            core_ranges=cores,
+            format_descriptors=[
+                ttnn.CBFormatDescriptor(buffer_index=CB_STATE, data_format=FP32, page_size=fp.TILE_BYTES[FP32]),
+                ttnn.CBFormatDescriptor(buffer_index=CB_SMM, data_format=FP32, page_size=fp.TILE_BYTES[FP32]),
+            ],
+        )
+    )
     # the new state is read back by the compute (CB_SNEW) and drained by the writer (CB_OUTS): one allocation
     cbs.append(
         ttnn.CBDescriptor(

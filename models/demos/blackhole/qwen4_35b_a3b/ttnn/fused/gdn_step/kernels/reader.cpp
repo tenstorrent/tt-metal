@@ -33,6 +33,11 @@ constexpr uint32_t gqa = value_heads / qk_heads;
 #ifndef GDN_ABLATE
 #define GDN_ABLATE 0
 #endif
+#ifndef GDN_STATE_IN_WRITER
+#define GDN_STATE_IN_WRITER 0
+#endif
+// 1: the writer kernel (other RISC, other NOC) streams the state in at kernel start, ahead of the compute (writer.cpp)
+constexpr bool state_in_writer = GDN_STATE_IN_WRITER;
 constexpr bool skip_taps = GDN_ABLATE & 1, skip_slots = GDN_ABLATE & 2, skip_state_read = GDN_ABLATE & 4,
                skip_newest = GDN_ABLATE & 8;
 constexpr uint32_t k_tile0 = qk_heads * head_tiles, v_tile0 = 2 * k_tile0, z_tile0 = v_tile0 + value_heads * head_tiles,
@@ -268,9 +273,11 @@ void kernel_main() {
         for (uint32_t t = 0; t < head_state_tiles; ++t) {
             state_pages[t] = (lane * value_heads + head) * head_state_tiles + t;
         }
-        read_pages(cb_state, state, state_pages, skip_state_read ? 0 : head_state_tiles, fp32_tile_bytes);
-        if constexpr (skip_state_read) {
-            CircularBuffer(cb_state).reserve_back(head_state_tiles);
+        if constexpr (!state_in_writer) {
+            read_pages(cb_state, state, state_pages, skip_state_read ? 0 : head_state_tiles, fp32_tile_bytes);
+            if constexpr (skip_state_read) {
+                CircularBuffer(cb_state).reserve_back(head_state_tiles);
+            }
         }
         noc.async_read_barrier();
         {
@@ -284,7 +291,9 @@ void kernel_main() {
         }
         CircularBuffer(cb_ab).push_back(2);
         CircularBuffer(cb_dtna).push_back(2);
-        CircularBuffer(cb_state).push_back(head_state_tiles);
+        if constexpr (!state_in_writer) {
+            CircularBuffer(cb_state).push_back(head_state_tiles);
+        }
 
         CircularBuffer(cb_mask).reserve_back(1);
         {
