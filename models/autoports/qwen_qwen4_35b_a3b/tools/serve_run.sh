@@ -166,9 +166,16 @@ heartbeat() {   # one line per HEARTBEAT_S while the server makes progress (gene
     run=$(awk '/^vllm:num_requests_running[{ ]/{s+=$NF} END{printf "%d", s}' <<<"$m")
     gen=$(awk '/^vllm:generation_tokens_total[{ ]/{s+=$NF} END{printf "%d", s}' <<<"$m")
     fin=$(awk '/^vllm:request_success_total[{ ]/{s+=$NF} END{printf "%d", s}' <<<"$m")
+    # KV pool pressure: waiting requests, preemptions, prompt tokens (all / served from the prefix cache / prefilled)
+    local wait pre ptok pcach pcomp
+    wait=$(awk '/^vllm:num_requests_waiting[{ ]/{s+=$NF} END{printf "%d", s}' <<<"$m")
+    pre=$(awk '/^vllm:num_preemptions_total[{ ]/{s+=$NF} END{printf "%d", s}' <<<"$m")
+    ptok=$(awk '/^vllm:prompt_tokens_total[{ ]/{s+=$NF} END{printf "%d", s}' <<<"$m")
+    pcach=$(awk '/^vllm:prompt_tokens_cached_total[{ ]/{s+=$NF} END{printf "%d", s}' <<<"$m")
+    pcomp=$(awk '/^vllm:request_prefill_kv_computed_tokens_sum[{ ]/{s+=$NF} END{printf "%d", s}' <<<"$m")
     now=$(date +%s)
     if [ "$gen" != "$p_gen" ] || [ "$fin" != "$p_fin" ]; then
-      [ $p_gen -ge 0 ] && echo "[heartbeat] $(date -u +%H:%M:%S) running $run finished $fin generated $gen tok ($(( (gen - p_gen) / (now - p_t > 0 ? now - p_t : 1) )) tok/s)"
+      [ $p_gen -ge 0 ] && echo "[heartbeat] $(date -u +%H:%M:%S) running $run finished $fin generated $gen tok ($(( (gen - p_gen) / (now - p_t > 0 ? now - p_t : 1) )) tok/s) waiting $wait preemptions $pre prompt_tok $ptok cached $pcach prefilled $pcomp"
       p_gen=$gen; p_fin=$fin; p_t=$now
     fi
   done
