@@ -4,7 +4,8 @@
 
 """Phase 3: the device tests — deployment gtests and pytest stress tests.
 
-TESTS, PYTESTS and DIDT_RUNNERS define the steps a tier can list under ``tests`` in tiers.py.
+TESTS, PYTESTS and DIDT_RUNNERS define the steps a tier can list under ``tests`` in tiers.py,
+ahead of the galaxy load (LOAD_TESTS in diag/busbar.py).
 """
 from __future__ import annotations
 
@@ -63,6 +64,26 @@ GTEST_ENV_KEYS = tuple(dict.fromkeys(k for spec in TESTS.values() for k in spec.
 # set for that run only ("{logs_dir}" in a value becomes the check's log
 # directory), recorded in the check as env_overrides like a gtest's.
 PYTESTS = {
+    # fabric_all_gather_matmul_galaxy: all-gather fused with a matmul on the full
+    # (8, 4) mesh, each call checked on every device, along each axis in turn:
+    # the TP line of 4 and the SP line of 8. The traffic is the fabric under
+    # compute load, which the gtest link tests (slow dispatch, idle compute) do
+    # not give. Only the plain 2D mesh fabric cases run: they need no wrap-around
+    # cables (a torus case fails fabric init on a box without the torus cables).
+    # Torus-cabled units need TT_MESH_GRAPH_DESC_PATH set to the matching
+    # descriptor (HEALTH_CHECK.md). --timeout 1200 overrides pytest.ini's
+    # repo-wide 300 s pytest-timeout while still bounding a wedged standalone run.
+    "fabric_all_gather_matmul_galaxy": {
+        "target": "tests/ttnn/unit_tests/operations/ccl/blackhole_CI/galaxy/galaxy_nightly/"
+        "test_all_gather_minimal_matmul_fabric2d_bh.py",
+        "args": [
+            "-k",
+            "SP8xTP4-mesh and ((linear_tp and kda_input_projection) or linear_sp)",
+            "-s",
+            "--timeout",
+            "1200",
+        ],
+    },
     # SDPA K-read mimic: ctrl 3, then all 8 ctrls, 300 s each (~10.3 min). Catches the 64 MB alias
     # (bit 26) DramDeployment misses. A hit skips the remaining passes. Timeout is a marker on the test.
     "gddr_act_c3": {

@@ -21,13 +21,15 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
+import signal
 import socket
 import sys
 import time
 from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Sequence
 
 # Run as a script this directory is already sys.path[0], but run_diag() is also a
 # programmatic entry point, and a caller that loads this file by path need not
@@ -37,10 +39,14 @@ if _SUITE_DIR not in sys.path:
     sys.path.insert(0, _SUITE_DIR)
 
 from diag.common import default_tt_metal_path, log, print_phase_line, print_phase_summary  # noqa: E402
-from diag.device_tests import run_tests  # noqa: E402
+from diag.aer import AerWindow  # noqa: E402
+from diag.device_tests import DIDT_RUNNERS, run_tests  # noqa: E402
 from diag.erisc_debug import DEFAULT_ERISC_ELF_DIR, run_erisc_debug  # noqa: E402
+from diag.busbar import LOAD_TESTS, OVERRIDES, STEPS, link_fault, plan as busbar_plan, run_busbar  # noqa: E402
 from diag.eth_status import run_eth_status  # noqa: E402
+from diag.links import name_chips, run_links  # noqa: E402
 from diag.eth_summary import SUMMARY_FILE, render_eth_summary  # noqa: E402
+from diag.hsc import judge_hsc, read_hsc_status  # noqa: E402
 from diag.model import FAIL, PASS, SKIP, WARN, Check, Phase  # noqa: E402
 from diag.qsfp import QSFP_TOOL_BIN, run_qsfp_tests  # noqa: E402
 from diag.resets import fold_post_reset_snapshots, reset_loop, run_post_test_reset  # noqa: E402
@@ -52,10 +58,10 @@ from diag.snapshot import (  # noqa: E402
     resolve_tt_smi,
     take_snapshot,
 )
-from diag.snapshot_checks import validate_snapshot  # noqa: E402
+from diag.snapshot_checks import pcie_enum_check, validate_snapshot  # noqa: E402
 from diag.sys_triage import SYS_TRIAGE_BIN, run_sys_triage  # noqa: E402
 from diag.triage import TRIAGE_DIR_ENV, TRIAGE_SUBDIR, default_triage_dir, run_triage  # noqa: E402
-from tiers import DEPRECATED_TIER_ALIASES, TIERS  # noqa: E402
+from tiers import DEPRECATED_TIER_ALIASES, TIERS, select_tests  # noqa: E402
 
 
 def build_diag_arg_parser() -> argparse.ArgumentParser:
@@ -64,8 +70,26 @@ def build_diag_arg_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description="SYS-4365 diag tool")
     ap.add_argument("--tier", choices=[*TIERS, *DEPRECATED_TIER_ALIASES], required=True)
     ap.add_argument("--dry-run", action="store_true", help="Print intended subprocess calls; skip destructive steps.")
-    ap.add_argument("--skip-reset", action="store_true", help="Skip every reset, and so the retest.")
-    ap.add_argument("--skip-tests", action="store_true", help="Skip the tests and the retest.")
+    ap.add_argument(
+        "--skip-reset",
+        action="store_true",
+        help=(
+            "Skip every reset, and so the retest: the reset loop, the post-test reset and the glx_reset before the "
+            "links sweep. The sweep itself still runs on a link fault, on the unit as it is."
+        ),
+    )
+    ap.add_argument(
+        "--tests",
+        metavar="LIST",
+        help=(
+            "Run only these of the tier's tests, comma-separated, in the tier's order; a bus-bar step by its check "
+            "name (busbar_qb, busbar_mix, busbar_step, busbar_heavy, busbar_code), busbar for all of them. "
+            "The other phases run as usual (their --skip-* flags skip them). Default: all of the tier's tests."
+        ),
+    )
+    ap.add_argument(
+        "--skip-tests", action="store_true", help="Skip the tests (gtests, pytests and the galaxy load) and the retest."
+    )
     ap.add_argument(
         "--skip-triage",
         action="store_true",
@@ -164,6 +188,10 @@ def build_diag_arg_parser() -> argparse.ArgumentParser:
         default=default_tt_metal_path(),
         help="tt-metal repo root (contains build/test/tt_metal/unit_tests_deployment).",
     )
+    for key, (flag, typ, what) in OVERRIDES.items():
+        ap.add_argument(
+            flag, dest=key, type=typ, default=None, help=f"Galaxy load: {what}. Not given: the tier's plan."
+        )
     ap.add_argument("--output", type=Path, default=Path("diag_report.json"))
     ap.add_argument("--snapshot-out", type=Path, default=Path("/tmp/diag_snapshot.json"))
     return ap
@@ -182,6 +210,48 @@ def _guarded(phase: Phase, error_check: str, error_status: str, body: Callable[[
     except Exception as e:
         phase.error = repr(e)
         phase.add(Check(name=error_check, status=error_status, details=repr(e), ip="other"))
+
+
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+_TRACE_LINE_RE = re.compile(r"^(\d+\.\s|Location:)")
+
+
+def _short_error(e: Exception, lines: int = 2) -> str:
+    """An error's first message lines on one line, without colour codes or the stack trace under them."""
+    text = [" ".join(ln.split()) for ln in _ANSI_RE.sub("", str(e)).splitlines()]
+    return "; ".join([ln for ln in text if ln and not _TRACE_LINE_RE.match(ln)][:lines])
+
+
+def recount_after_tests(snapshot: Callable[[], dict]) -> Check:
+    """The chip count from a fresh snapshot after the tests. A snapshot that
+    cannot be taken (tt-smi cannot read a chip, or is gone) is a FAIL with its reason."""
+    name = "pcie_enum_count_after_tests"
+    try:
+        snap = snapshot()
+    except Exception as e:
+        return Check(name=name, status=FAIL, details=f"no snapshot after the tests: {_short_error(e)}", ip="other")
+    return pcie_enum_check(snap.get("device_info") or [], name)
+
+
+def _run_galaxy_load(
+    tests: Sequence[str],
+    phase: Phase,
+    out: Path,
+    mode: str,
+    overrides: dict,
+    dry_run: bool,
+    sweep_reset: Callable[[], str],
+    steps: Sequence[str] = STEPS,
+) -> None:
+    """The LOAD_TESTS among *tests* into *phase* at *mode*'s length: the bus-bar *steps*, then the links test, which
+    sweeps after a hang or CCL failure in either (busbar.link_fault; never a numeric fault alone). One that raises is
+    its own FAIL and does not stop the other."""
+    held = len(phase.checks)
+    if "busbar" in tests:
+        _guarded(phase, "busbar", FAIL, lambda: run_busbar(phase, out, mode, dry_run, tuple(steps), **overrides))
+    fault = any(link_fault(c) for c in phase.checks[held:] if c.name != "busbar")
+    if "links" in tests:
+        _guarded(phase, "links", FAIL, lambda: run_links(phase, out, fault, sweep_reset, dry_run))
 
 
 def _finish(report: dict, phase: Phase, t0: float, *, summary: bool, all_skip_stays_skip: bool = False) -> None:
@@ -276,9 +346,11 @@ def run_diag(
     erisc_elf_dir: Path = DEFAULT_ERISC_ELF_DIR,
     output: Path = Path("diag_report.json"),
     snapshot_out: Path = Path("/tmp/diag_snapshot.json"),
+    overrides: dict | None = None,
+    tests: str | None = None,
 ) -> tuple[int, dict]:
-    """Run the full pipeline (snapshot → resets → gtests → retest → triage → ETH status → QSFP tests → sys-triage
-    → ERISC debug).
+    """Run the full pipeline (snapshot → resets → tests → retest → triage → ETH status → QSFP tests → sys-triage
+    → ERISC debug → AER).
 
     Programmatic entry point equivalent to the CLI: writes the JSON report to
     *output* (gtest logs to ``<output_dir>/logs/``) and returns
@@ -290,7 +362,10 @@ def run_diag(
         tier = DEPRECATED_TIER_ALIASES[tier]
     if tier not in TIERS:
         raise ValueError(f"unknown tier {tier!r}; expected one of: {', '.join(TIERS)}")
-    plan = TIERS[tier]
+    plan, steps = TIERS[tier], STEPS
+    if tests is not None:
+        plan, steps = select_tests(plan, tests)
+        log(f"--tests: running {', '.join(plan.tests) or 'no tests'}")
     if tt_metal_path is None:
         tt_metal_path = default_tt_metal_path()
 
@@ -365,20 +440,79 @@ def run_diag(
     _finish(report, reset_phase, t0, summary=False)
     fold_post_reset_snapshots(report, post_reset_phases)
 
-    # Phase 3: gtest
+    # The AER errors over the run (pcie_aer_delta): counted from here, after the resets above, to the end of the
+    # run. Every reset below goes through aer_reset(), which counts up to it and from what it left.
+    aer = AerWindow() if plan.aer_diff and not dry_run else None
+
+    def aer_reset(reset: Callable[[], bool]) -> bool:
+        if aer:
+            aer.mark()
+        try:
+            return reset()
+        finally:
+            if aer:
+                aer.rebase()
+
+    # Phase 3: the tests, in the tier's order: gtests and pytests, the DIDT
+    # runner, then the galaxy load (the bus-bar steps, then the pair link test,
+    # its sweep on a fault and the fabric open/close) at the tier's load_mode.
+    # Inside the AER window.
     test_phase = Phase(name="tests")
+
+    def sweep_reset() -> str:
+        """The links sweep's tt-smi -glx_reset: "" when it ran clean or --skip-reset skips it (the sweep then runs on the
+        unit as it is), else why the sweep is skipped."""
+        if skip_reset:
+            log("links sweep: no glx_reset first (--skip-reset)")
+            return ""
+        ok = aer_reset(lambda: run_post_test_reset(tt_smi_path, ("-glx_reset",), test_phase, dry_run))
+        return "" if ok else "reset failed"
+
     t0 = time.time()
     if skip_tests:
         test_phase.add(Check(name="tests", status=SKIP, details="--skip-tests"))
     elif not plan.tests:
         test_phase.add(Check(name="tests", status=SKIP, details=f"no tests for tier '{tier}'", ip="other"))
     else:
-        _guarded(
-            test_phase,
-            "tests",
-            FAIL,
-            lambda: run_tests(tt_metal_path, plan.tests, test_phase, dry_run, logs_dir, skip_reset=skip_reset),
-        )
+        # Around the load: the tray HSCs' input-voltage flags are read before and
+        # after, and the chips are recounted after, with a fresh snapshot that
+        # runs even under --skip-reset (a weak bus bar often drops a chip or
+        # latches a flag without failing the test that sagged it). Not on an
+        # input snapshot or a dry run: no live hardware to read.
+        live = not (input_snapshot or dry_run)
+        hsc_before = read_hsc_status() if live else None
+        device_tests = [t for t in plan.tests if t not in LOAD_TESTS and t not in DIDT_RUNNERS]
+        didt = [t for t in plan.tests if t in DIDT_RUNNERS]
+        if device_tests:  # none when --tests picks only the DIDT runner or the galaxy load
+            _guarded(
+                test_phase,
+                "tests",
+                FAIL,
+                lambda: run_tests(tt_metal_path, device_tests, test_phase, dry_run, logs_dir),
+            )
+        if didt:
+            # The runner resets the galaxy before each of its attempts: aer_reset() keeps those resets, and the AER
+            # errors they cause, out of the window. --skip-reset skips the runner, so no reset runs.
+            def run_didt() -> None:
+                run_tests(tt_metal_path, didt, test_phase, dry_run, logs_dir, skip_reset=skip_reset)
+
+            _guarded(test_phase, "tests", FAIL, run_didt if skip_reset else lambda: aer_reset(run_didt))
+        if plan.galaxy_load:
+            _run_galaxy_load(
+                plan.tests,
+                test_phase,
+                logs_dir / "galaxy",
+                plan.load_mode,
+                overrides or {},
+                dry_run,
+                sweep_reset,
+                steps,
+            )
+        if live:
+            _guarded(test_phase, "hsc_input_status", WARN, lambda: judge_hsc(hsc_before, read_hsc_status(), test_phase))
+
+            after_out = snapshot_out.with_name(f"{snapshot_out.stem}_after_tests.json")
+            test_phase.add(recount_after_tests(lambda: take_snapshot(resolve_tt_smi(tt_smi_path), after_out)))
     # tests phase prints its own per-test lines as they run — no inline summary.
     _finish(report, test_phase, t0, summary=False)
 
@@ -404,6 +538,7 @@ def run_diag(
                     logs_dir,
                     snap_out_for_resets,
                     boots=dict(plan.retest_boots),
+                    around_reset=aer_reset,
                 )
                 # In round order: normalize_health_report() judges the run on the last.
                 for snap_phase in snap_phases:
@@ -419,7 +554,7 @@ def run_diag(
     if post_test_plan:
         post_reset_phase = Phase(name="post_test_reset")
         t0 = time.time()
-        run_post_test_reset(tt_smi_path, post_test_plan, post_reset_phase, dry_run)
+        aer_reset(lambda: run_post_test_reset(tt_smi_path, post_test_plan, post_reset_phase, dry_run))
         _finish(report, post_reset_phase, t0, summary=False)
 
     # Phase 5: triage tools, from tools/scaleout/kmd_triage in this repo.
@@ -528,9 +663,10 @@ def run_diag(
         )
     _finish(report, sys_triage_phase, t0, summary=True, all_skip_stays_skip=True)
 
-    # Phase 9: the ERISC debug dump. Last, because it opens every chip and
-    # because what it records is the state everything above left, failed tests
-    # included. It reads and never halts the cores. Forensics, so it never votes.
+    # Phase 9: the ERISC debug dump. After every phase that drives the unit,
+    # because it opens every chip and because what it records is the state
+    # everything above left, failed tests included. It reads and never halts the
+    # cores. Forensics, so it never votes.
     erisc_phase = Phase(name="erisc_debug", gates=False)
     t0 = time.time()
     if skip_erisc_debug:
@@ -547,6 +683,15 @@ def run_diag(
             lambda: run_erisc_debug(tt_metal_path, erisc_phase, dry_run, logs_dir, erisc_elf_dir),
         )
     _finish(report, erisc_phase, t0, summary=True, all_skip_stays_skip=True)
+
+    # Phase 10: the AER errors over the run, on a tier with aer_diff. Last, so the window spans every phase that
+    # opens the chips, the ERISC debug dump included, and whatever was skipped. It reads only host sysfs. Left out
+    # of the report when there is no window (dry run).
+    if aer:
+        aer_phase = Phase(name="pcie_aer")
+        t0 = time.time()
+        _guarded(aer_phase, "pcie_aer_delta", WARN, lambda: aer_phase.add(aer.check()))
+        _finish(report, aer_phase, t0, summary=True, all_skip_stays_skip=True)
 
     ended = datetime.now(timezone.utc)
     report["ended_utc"] = ended.isoformat()
@@ -566,6 +711,7 @@ def run_diag(
     # Only the phases that write logs create this directory, and any of them can
     # be skipped — don't lose a completed run's report to a missing parent dir.
     output.parent.mkdir(parents=True, exist_ok=True)
+    name_chips(report)
     output.write_text(json.dumps(report, indent=2))
     log(f"wrote report: {output} (overall={report['overall_status']})")
 
@@ -576,8 +722,34 @@ def run_diag(
     return (0 if report["overall_status"] != FAIL else 1), report
 
 
+def _exit_on_sigterm(signum, frame) -> None:
+    """SIGTERM (the whole-run timeout, docker stop) as an exit, so the galaxy load stops the process groups of its
+    programs on the way out: they are out of reach of a signal to this process's group."""
+    raise SystemExit(128 + signum)
+
+
 def main() -> int:
-    args = build_diag_arg_parser().parse_args()
+    signal.signal(signal.SIGTERM, _exit_on_sigterm)
+    ap = build_diag_arg_parser()
+    args = ap.parse_args()
+    overrides = {k: getattr(args, k) for k in OVERRIDES}
+    tier = TIERS[DEPRECATED_TIER_ALIASES.get(args.tier, args.tier)]
+    if args.tests is not None:
+        try:
+            tier = select_tests(tier, args.tests)[0]
+        except ValueError as e:
+            ap.error(str(e))
+    if any(v is not None for v in overrides.values()) and "busbar" not in tier.tests:
+        loaded = ", ".join(n for n, t in TIERS.items() if t.galaxy_load)
+        ap.error(
+            f"the bus-bar overrides set the galaxy load's bus-bar steps, which tier {args.tier}"
+            f"{' with --tests ' + args.tests if args.tests is not None else ''} does not run (tiers: {loaded})"
+        )
+    if tier.galaxy_load:
+        try:
+            busbar_plan(tier.load_mode, **overrides)
+        except ValueError as e:
+            ap.error(str(e))
     rc, _report = run_diag(
         tier=args.tier,
         dry_run=args.dry_run,
@@ -603,6 +775,8 @@ def main() -> int:
         erisc_elf_dir=args.erisc_elf_dir,
         output=args.output,
         snapshot_out=args.snapshot_out,
+        overrides=overrides,
+        tests=args.tests,
     )
     return rc
 
