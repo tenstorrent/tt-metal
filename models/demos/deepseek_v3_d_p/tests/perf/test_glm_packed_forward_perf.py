@@ -35,6 +35,7 @@ from models.demos.deepseek_v3_d_p.tests.fabric_profiles import (
 from models.demos.deepseek_v3_d_p.tests.glm_synthetic_weights import glm_random_transformer_state_dict
 from models.demos.deepseek_v3_d_p.tt.mla.indexer import full_indexer_rank
 from models.demos.deepseek_v3_d_p.tt.moe.tt_moe_gate_prefill import GateComputeMode
+from models.demos.deepseek_v3_d_p.tt.moe_impl import moe_block_fabric_payload_size
 from models.demos.deepseek_v3_d_p.tt.runners.adapters.glm_5_3 import GLM53Adapter
 from models.demos.deepseek_v3_d_p.tt.runners.kv_caches import MlaKvCaches
 from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology
@@ -44,6 +45,8 @@ from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCacheFormat, 
 
 _REPLAYS = int(os.environ.get("GLM_PACKED_PERF_REPLAYS", "5"))
 _TRACE_REGION_SIZE = 512 * 1024 * 1024
+# GLM-5.3's MoE is the MoE block (the runtime's default, tt/moe_impl.py): the payload the runner opens with.
+_GLM_FABRIC_PAYLOAD = moe_block_fabric_payload_size(GLM53Config, moe_fabric_payload(GLM53Config))
 _DEPTH_CHUNKS = 1  # KV prefix each timed chunk attends to, in chunks
 # Profile only: the prefix each profiled chunk attends to, in tokens (default one chunk). Timing does not depend
 # on the prefix's values, so it is left unwritten: 40960 profiles the workload test's depth without 20 fills.
@@ -73,7 +76,7 @@ def _metadata_msg(mesh_device, words):
         pytest.param(
             (2, 4),
             fabric2d_device_params(
-                fabric_payload_size=moe_fabric_payload(GLM53Config),
+                fabric_payload_size=_GLM_FABRIC_PAYLOAD,
                 l1_small_size=GLM53Adapter.l1_small_size,
                 trace_region_size=_TRACE_REGION_SIZE,
             ),
@@ -201,18 +204,14 @@ def test_glm_packed_forward_perf(
     [
         pytest.param(
             (2, 4),
-            fabric2d_device_params(
-                fabric_payload_size=moe_fabric_payload(GLM53Config), l1_small_size=GLM53Adapter.l1_small_size
-            ),
+            fabric2d_device_params(fabric_payload_size=_GLM_FABRIC_PAYLOAD, l1_small_size=GLM53Adapter.l1_small_size),
             1,
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(2, 4), topology="mesh-2x4"),
             id="loudbox-fabric2d-2x4",
         ),
         pytest.param(
             (8, 4),
-            torus_xy_device_params(
-                fabric_payload_size=moe_fabric_payload(GLM53Config), l1_small_size=GLM53Adapter.l1_small_size
-            ),
+            torus_xy_device_params(fabric_payload_size=_GLM_FABRIC_PAYLOAD, l1_small_size=GLM53Adapter.l1_small_size),
             2,
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(8, 4), topology="mesh-8x4"),
             id="galaxy-8x4",

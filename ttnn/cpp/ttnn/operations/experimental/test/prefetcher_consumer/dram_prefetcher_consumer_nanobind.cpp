@@ -138,9 +138,10 @@ void bind_test_dram_prefetcher_consumer(nb::module_& mod) {
                 rotation (List[int]): per-receiver streaming rotation indexed by global ring
                     position (must match the rotation queued to the prefetcher). Empty == identity
                     (lead_block = ring_pos), the natural topology order. Defaults to empty.
-                groups (List[int]): for a grouped weight (dim -3 counts its groups, at most 32), the
-                    groups the prefetcher delivers, ascending, as its group selector picks them.
-                    Empty == every group. Defaults to empty.
+                groups (List[int]): for a grouped weight (dim -3 counts its groups), the groups the
+                    prefetcher delivers, in delivery order, as its group selector picks them: ascending
+                    for a mask, the list's own order (repeats included) for an INDEX_LIST selector. At
+                    most 256 entries. Empty == every group, ascending. Defaults to empty.
                 compare_word_stride (int): compare every Nth word of each block, from its first; 1
                     compares them all. Defaults to 1.
         )doc",

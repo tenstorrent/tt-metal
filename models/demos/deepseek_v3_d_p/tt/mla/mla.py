@@ -2127,8 +2127,10 @@ class ttMLA:
         wkv_b2: it acts in v_head_dim space, and g*(attn @ W_b2) != (g*attn) @ W_b2.
         """
         # o_proj reads it right away (after K3's gate): L1 when small (GLM-5.3 640 rows, bf8: 2.6 MB; K3.1: 3.9 MB;
-        # sized as bf16, an upper bound).
-        v_out_mem = l1_if_fits(attn_out.shape, 2, 8 << 20)
+        # sized as bf16, an upper bound). Only for an o_proj with a fixed program: an auto-configured matmul runs an
+        # L1 input on far fewer cores.
+        o_proj_tuned = self.tp_factor > 1 or self._resolve_mm_cfg("o_proj", seq_len_local) is not None
+        v_out_mem = l1_if_fits(attn_out.shape, 2, 8 << 20) if o_proj_tuned else ttnn.DRAM_MEMORY_CONFIG
         v_out = ttnn.experimental.nlp_concat_heads(attn_out, memory_config=v_out_mem)
         if self._use_gate:
             assert hidden_states is not None, "gated MLA needs hidden_states to compute g_proj"
@@ -3113,8 +3115,11 @@ class ttMLA:
             f"indexer indices carry {idx.shape[2]} query rows but q has {q_rm.shape[2]}; "
             "the indexer's output_tp_sequence_sharded must match this layer's reshard decision"
         )
-        # k_chunk_size must be a multiple of 32 that divides TOPK (prod TOPK=2048 → 128).
-        k_chunk = next((c for c in (128, 64, 32) if idx.shape[-1] % c == 0), 32)
+        # k_chunk_size must be a multiple of 32 that divides TOPK. Each chunk ends in a flash rescale, so scaled-FP8
+        # KV (staged in L1, see kv_stage in sparse_sdpa_common.hpp) takes 256-key chunks: 3-7% faster than 128 on
+        # GLM-5.3.
+        chunks = (256, 128, 64, 32) if kvpe.format == MlaKvCacheFormat.SCALED_FP8 else (128, 64, 32)
+        k_chunk = next((c for c in chunks if idx.shape[-1] % c == 0), 32)
         # A compact buffer is addressed by slot directly, with no block-cyclic remap.
         block_cyclic = (
             {}

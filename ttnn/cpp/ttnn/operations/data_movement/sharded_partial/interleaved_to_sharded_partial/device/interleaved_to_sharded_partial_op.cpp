@@ -39,6 +39,18 @@ void InterleavedToShardedPartialDeviceOperation::validate_on_program_cache_miss(
     TT_FATAL(
         (input_tensor.physical_volume() / input_tensor.padded_shape()[-1]) % num_slices == 0,
         "Total height of a tensor must be divisible by num_slices!");
+    // Slices start at multiples of their row count, so a slice of partial tile rows would start mid-tile and
+    // copy the wrong rows.
+    {
+        const uint32_t total_rows = input_tensor.physical_volume() / input_tensor.padded_shape()[-1];
+        TT_FATAL(
+            (total_rows / num_slices) % tt::constants::TILE_HEIGHT == 0,
+            "Each slice must have a multiple of {} rows, but {} rows in {} slices give {} rows per slice",
+            tt::constants::TILE_HEIGHT,
+            total_rows,
+            num_slices,
+            total_rows / num_slices);
+    }
 
     TT_FATAL(input_tensor.storage_type() == StorageType::DEVICE, "Operands to shard need to be on device!");
     TT_FATAL(input_tensor.is_allocated(), "Operands to shard need to be allocated in buffers on device!");
@@ -105,6 +117,11 @@ ttsl::hash::hash_t InterleavedToShardedPartialDeviceOperation::compute_program_h
     // under match_padded_shape_only + relax_tensor_layout_alignment, which covers both: its padded shape
     // and the rest of its TensorLayout (dtype, page config, memory config) (#59915). Its logical shape and
     // Alignment are left out: the factory works only from the padded shape.
+    // The output is keyed on its padded shape and TensorLayout, as Metal 2.0 matches it under
+    // match_padded_shape_only. Its width is the input's logical width, which the input term above
+    // leaves free, so inputs with the same padded shape can produce outputs with different padded
+    // shapes: a plain 64-wide input gives a 64-wide output, logical width 32 stored 64 wide gives a
+    // 32-wide one. A cache hit must not cross that boundary (#59915).
     return tt::tt_metal::operation::hash_operation<InterleavedToShardedPartialDeviceOperation>(
         operation_attributes.grid_size,
         operation_attributes.shard_spec,
@@ -112,7 +129,9 @@ ttsl::hash::hash_t InterleavedToShardedPartialDeviceOperation::compute_program_h
         operation_attributes.output_mem_config,
         operation_attributes.output_dtype,
         tt::tt_metal::hash_tensorspec_with_relaxation(
-            input_tensor.tensor_spec(), {.match_padded_shape_only = true, .relax_tensor_layout_alignment = true}));
+            input_tensor.tensor_spec(), {.match_padded_shape_only = true, .relax_tensor_layout_alignment = true}),
+        tt::tt_metal::hash_tensorspec_with_relaxation(
+            compute_output_specs(operation_attributes, input_tensor), {.match_padded_shape_only = true}));
 }
 
 Tensor interleaved_to_sharded_partial(

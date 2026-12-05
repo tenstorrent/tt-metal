@@ -65,17 +65,12 @@ sc4_rr_layout() {
   PP_RANKS=12
   [ -n "${SP_AXIS_KNOB}" ] || SP_AXIS_KNOB=1
   RUNNER_ENV+=" export PREFILL_STAGE_HOSTS=1,2,1,2,1,2,1,2; export PREFILL_FABRIC_MODE=2d_torus_xy;"
+  GATE_STAGE_HOSTS=1,2,1,2,1,2,1,2
   RUNNER_ENV+=" export TT_METAL_FABRIC_DISABLE_INTERMESH_VC=${PREFILL_RR_RELAY:-0};"
   # Both hosts of a seam stage build matching row-block D2D sockets (see mesh_socket.cpp).
   RUNNER_ENV+=" export TT_METAL_SOCKET_COOWNERS_MIRROR=1;"
-  # The D2H layer-ack service cannot run on a mesh two hosts share; acks go through the completion router.
-  # Packed traced forwards report through D2H layer acks (each stage's leader host, on its own chips); one chunk
-  # per forward reports through the completion router.
-  if [ "${VARIANT%_packed*}" != "${VARIANT}" ]; then
-    RUNNER_ENV+=" export PREFILL_LAYER_ACK_D2H=1;"
-  else
-    RUNNER_ENV+=" export PREFILL_LAYER_ACK_D2H=0;"
-  fi
+  # Layer acks take the manifest's transport (D2H), as on sc1 and sc4: a seam stage's leader host reports its layers
+  # and the other host mirrors the D2H records and discards them, packed or one chunk per forward.
   # dit_fused_distributed_rmsnorm resolves every chip of the mesh, which a seam host cannot; use the unfused norm.
   # The adapter's L1_SMALL, sized for the MoE block's words slab, also covers its extra all-gather semaphores.
   RUNNER_ENV+=" export PREFILL_FUSED_RMSNORM=0;"
@@ -136,6 +131,8 @@ REQUIRE_TPS="${PREFILL_REQUIRE_TPS:-0}"
 # The perf_baselines.json key under the model when a gated variant sets its own (below); else CONFIG.
 PERF_CONFIG=""
 RUNNER_ENV=""
+# Hosts per stage ("1,2,1,..."; empty: one each) for the PCC gate: the MTP caches must be on the last stage's ranks.
+GATE_STAGE_HOSTS=""
 PRODUCER_ENV=""
 PRODUCER_USERS="${PREFILL_PRODUCER_NUM_USERS:-1}"
 TCP_INTERFACE="${PREFILL_TCP_INTERFACE:-ens5f0np0}"
@@ -308,9 +305,9 @@ case "${MODEL}" in
     export PIPELINE_DIR="${PREFILL_SUMMARIES/prefill_summaries/kimi_k3_1_prefill_runner_kv}"
     MANIFEST="${MANIFEST_DIR}/kimi_k3_1.json"
     if [ "${VARIANT}" = _packed ]; then
-      # Four 2,560-token chunks per forward (kimi_k3_1_packed.json), the production shape, traced with D2H acks; one
-      # slot fewer than kimi_k3_1.json, for the traced packed forward's scratch slot. Same golden and PCC gate. 4x4
-      # only: on the 8x4 layout's 5,120-token chunks the budget would pack two, not the four production runs.
+      # Four 2,560-token chunks per forward (kimi_k3_1_packed.json), the production shape, traced with D2H acks; 90
+      # slots, sized by stage 6. Same golden and PCC gate. 4x4 only: on the 8x4 layout's 5,120-token chunks the
+      # budget would pack two, not the four production runs.
       case "${CONFIG}" in
         sc1|sc4|sc4_rr) ;;
         *) echo "${MODEL} --variant packed runs the 4x4 configs (sc1, sc4, sc4_rr) only" >&2; exit 2 ;;
@@ -417,6 +414,21 @@ fi
 # tt-run does not forward PREFILL_*: pass a cache-format override to every rank.
 if [ -n "${PREFILL_SCALED_FP8_KV_CACHE:-}" ]; then
   RUNNER_OVERRIDES="${RUNNER_OVERRIDES} export PREFILL_SCALED_FP8_KV_CACHE=${PREFILL_SCALED_FP8_KV_CACHE};"
+fi
+# Stage balancing: a stage split (PREFILL_PP_LAYER_COUNTS, one TRUNK count per stage, e.g. 8,10,10,10,10,10,10,10 for
+# GLM-5.3's 8 stages) and an eager run of a traced config (PREFILL_USE_TRACE=0). Every other setting stays the
+# config's; only the runner reads either knob (the producer takes the split from the runner's published layout).
+# Exported after the model's RUNNER_ENV, which may set tracing itself, so the caller's value wins.
+MEASURE_OVERRIDES=""
+if [ -n "${PREFILL_PP_LAYER_COUNTS:-}" ]; then
+  [[ "${PREFILL_PP_LAYER_COUNTS}" =~ ^[1-9][0-9]*(,[1-9][0-9]*)*$ ]] ||
+    { echo "PREFILL_PP_LAYER_COUNTS must be comma-separated positive layer counts, got '${PREFILL_PP_LAYER_COUNTS}'" >&2; exit 2; }
+  MEASURE_OVERRIDES+=" export PREFILL_PP_LAYER_COUNTS=${PREFILL_PP_LAYER_COUNTS};"
+fi
+if [ -n "${PREFILL_USE_TRACE:-}" ]; then
+  [[ "${PREFILL_USE_TRACE}" =~ ^[01]$ ]] ||
+    { echo "PREFILL_USE_TRACE must be 0 or 1, got '${PREFILL_USE_TRACE}'" >&2; exit 2; }
+  MEASURE_OVERRIDES+=" export PREFILL_USE_TRACE=${PREFILL_USE_TRACE};"
 fi
 
 # Capacity probes replace the config's request with one of their own, e.g. a full context at a probed
@@ -651,6 +663,7 @@ setsid python3 "${TTRUN_PY}" \
     ${NUM_LAYERS_ENV} \
     export LOGURU_LEVEL=INFO; \
     ${RUNNER_ENV} \
+    ${MEASURE_OVERRIDES} \
     exec python3 -m models.demos.common.prefill.runners.prefill_runner" &
 RUNNER_PID=$!
 cd "${TT_METAL_HOME}"
@@ -906,12 +919,14 @@ if [ "${REQUIRE_TPS}" = 1 ] || [ -n "${EXPECTED_TPS}" ] || [ -f "${PERF_BASELINE
 fi
 
 PCC_GATE_RC=0
-python3 - "${PCC_DIR}" "${EXPECTED_RANKS}" "${PCC_THRESHOLD}" "${PRODUCER_USERS}" "${MTP_PCC_THRESHOLD}" <<'PY' 2>&1 | tee -a "${GATE_LOG}" || PCC_GATE_RC=$?
+python3 - "${PCC_DIR}" "${EXPECTED_RANKS}" "${PCC_THRESHOLD}" "${PRODUCER_USERS}" "${MTP_PCC_THRESHOLD}" "${GATE_STAGE_HOSTS}" <<'PY' 2>&1 | tee -a "${GATE_LOG}" || PCC_GATE_RC=$?
 import glob, json, math, os, sys
 
 pcc_dir, expected, threshold = sys.argv[1], int(sys.argv[2]), float(sys.argv[3])
 expected_slots = int(sys.argv[4])
 mtp_threshold = float(sys.argv[5]) if sys.argv[5] else None
+# Hosts per stage (PREFILL_STAGE_HOSTS's form); one each when empty. Its last entry is how many ranks run the last stage.
+stage_hosts = [int(h) for h in sys.argv[6].split(",")] if len(sys.argv) > 6 and sys.argv[6] else [1] * expected
 
 
 def floor(cache):
@@ -960,9 +975,19 @@ for f in files:
     )
     if reason is not None:
         bad += 1
-if mtp_threshold is not None and len(mtp_ranks) != 1:
-    print(f"PCC GATE FAIL: expected exactly one rank with mtp caches, found {mtp_ranks}", file=sys.stderr)
-    bad += 1
+# The MTP level runs on the last stage: every one of its ranks (two on a [RING,RING] seam stage) and no other must report
+# mtp caches, so a missing host or a level on the wrong stage fails.
+if mtp_threshold is not None:
+    if sum(stage_hosts) != expected:
+        print(f"PCC GATE FAIL: stage hosts {stage_hosts} describe {sum(stage_hosts)} ranks, the run has {expected}",
+              file=sys.stderr)
+        bad += 1
+    else:
+        last_stage = [f"rank{r}.json" for r in range(expected - stage_hosts[-1], expected)]
+        if sorted(mtp_ranks) != sorted(last_stage):
+            print(f"PCC GATE FAIL: expected mtp caches on exactly the last stage's ranks {last_stage}, found {mtp_ranks}",
+                  file=sys.stderr)
+            bad += 1
 if bad:
     print(f"PCC GATE FAIL: {bad}/{len(files)} rank(s) below threshold or unvalidated", file=sys.stderr)
     sys.exit(1)

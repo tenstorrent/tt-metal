@@ -9,8 +9,8 @@
 
 namespace ttnn::prim {
 
-// Sparse matmul with in1 delivered over the Tensor prefetcher's PrefetcherPipes (mask mode): the dense
-// Metal 2.0 mcast_in0 body over pipes plus its SPARSITY paths. Selected when prefetcher_pipes is set;
+// Sparse matmul with in1 delivered over the Tensor prefetcher's PrefetcherPipes (mask or indexed mode): the
+// dense Metal 2.0 mcast_in0 body over pipes plus its SPARSITY paths. Selected when prefetcher_pipes is set;
 // the ProgramDescriptor factory keeps every other sparse configuration.
 //
 // A lone create_program_artifacts is what ProgramSpecFactoryConcept matches: everything that differs
