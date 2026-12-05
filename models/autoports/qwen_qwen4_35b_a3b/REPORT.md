@@ -105,6 +105,8 @@ Speed changes, predicted vs measured (traced 40 layers + head, us/step):
 | change | predicted | measured | note |
 |---|---|---|---|
 | all-reduce sliced delivery by direct index (QMK_AR_SLICE_IDX, default since b741c9d2fcd) | B=16: -1.4 ms/step (from test_mk_layer L0: layer 294 -> 258 us) | B=16 4K 12939 -> 12773 (-0.17 ms), 32K 14831 -> 14666; B=8 -0.07; B=1 -0.02 | miss ~8x: the single-layer probe test overstated the in-stack gain; cause unverified (the probe build differs only by the timestamp stores of qmk::mark, so not extra barriers / DPRINT). Gains are bounded in the traced stack from now on |
+| QSA round-1 key pass in blocks of 8 keys (QSA_UNROLL, 1cd6a8fb0b3; code removed) | B=16 32K: -0.2..-0.28 ms/step (probe-build estimate: round-1 pass ~24 cycles/key, assumed load-latency bound) | B=8 4K / 32K +0 / +0.07; B=16 4K / 32K +0.03..+0.33 / -0.12..+0.16 (qsa_ur, 2 runs) | miss: no gain; the probe-build top-k end did not move either (285.1 -> 285.4 us), so the pass is not load-latency bound. Gates PASS. Not kept |
+| QSA per-user attention start, no barrier 2 at B>1 (QSA_EARLYATT, 83399fe5900; code removed) | B=16 32K: -0.2..-0.4 ms/step (probe-build estimate: owner part 2 + barrier 2 off the gather start) | B=8 4K / 32K -0.03 / -0.06; B=16 4K / 32K +0.28 / +0.1..+0.24 (qsa_ur, 2 runs) | miss: the attention cores still wait on the last users; signalling and polling cost more than barrier 2 at B=16. Gates and poisoned steps PASS. Not kept |
 
 ## 2. Prefill: seconds and FPU utilization (doc/PREFILL.md)
 | length | s | tok/s | FPU floor s | FPU util |

@@ -45,7 +45,6 @@ constexpr uint32_t SCR_SELST = 10368;    // contributor: its final page ids (+ 1
 constexpr uint32_t SCR_BTS = 12544;      // score: page-table entries of this core's tile rows (MAXTR words)
 constexpr uint32_t SCR_BTT = 13632;      // score: page-table read staging (MAXTR words + 64 B)
 constexpr uint32_t SCR_SELL = 14784;     // attention: the partial's slice of the owner's selection (8 CHMAX words)
-constexpr uint32_t SCR_URDY = 15040;     // QSA_EARLYATT: per user (BMAX words) the count of its ready signals
 constexpr uint32_t SCR_QRDY = 15296;     // W4: word 0 set (by the q core, after its part 2) when its Q is final;
                                          // word 4: the q core's staging of the value 1
 constexpr uint32_t SCR_HIST = 15360;     // contributor histogram: 2048 fine + 64 coarse words
@@ -782,39 +781,12 @@ __attribute__((noinline)) void poison_step(const Ctx& x, bool own) {
             w[i] = v;
         }
     };
-    fill(x.scr + SCR_URDY, 4 * BMAX, 0xFFFFFFFFu);
     fill(x.scr + SCR_SEL, SCR_SELST - SCR_SEL, 0);
-    fill(x.scr + SCR_SELL, SCR_URDY - SCR_SELL, 0);
+    fill(x.scr + SCR_SELL, SCR_QRDY - SCR_SELL, 0);
     if (own) {  // (OST / MST alias the score's KC / SR: this precedes the KC prefetch and the score)
         fill(cb_base(CB_OST), 8 * MAXSTACK * 4096, 0x7F7F7F7Fu);
         fill(cb_base(CB_MST), MAXSTACK * 4096, 0x7F7F7F7Fu);
     }
-}
-#endif
-
-#if QSA_EARLYATT
-// (in place of barrier 2) this core's top-k and prologue work is done: for the user it owns and the user whose
-// prologue part 2 it ran, one increment of that user's ready word on every core holding a partial of it. A user is
-// ready at 1 + hlp increments (owner; + the q core; + the gates core): its selection, Q, cache rows and the owner's
-// stacks are final.
-__attribute__((noinline)) void signal_ready(const Ctx& x, bool own) {
-    const Plan& p = *x.pl;
-    uint32_t mm;
-    const uint32_t a = own ? x.a.me : p.B, b = p.p2_user(x.a.me, mm);
-    for (uint32_t r = 0; r < 2; ++r) {
-        const uint32_t v = r == 0 ? a : b;
-        if (v >= p.B || (r == 1 && v == a)) {
-            continue;
-        }
-        const UserPlan& up = p.u[v];
-        for (uint32_t c = 0; c < p.NC; ++c) {
-            const uint32_t lo = p.ch_lo(c), hi = p.ch_lo(c + 1);
-            if (lo < up.ch0 + up.nch && hi > up.ch0) {
-                sem_inc(x.core(c, x.scr + SCR_URDY + 4 * v), 1);
-            }
-        }
-    }
-    noc_async_atomic_barrier();
 }
 #endif
 
@@ -849,14 +821,6 @@ __attribute__((noinline)) void br_attend(Ctx& x) {
         const bool keepq = QSA_KEEPQ && k1 < up.nch && up.ch0 + k1 < hi;
         const bool newq = !QSA_KEEPQ || u != x.q_u;
         x.q_u = keepq ? u : 0xFFFFFFFF;
-#if QSA_EARLYATT
-        if (p.any_sparse && !p.w4()) {  // user u's selection, Q, cache rows and stacks are final
-            volatile tt_l1_ptr uint32_t* rdy = w32(x.scr + SCR_URDY + 4 * u);
-            while (rdy[0] < 1 + p.hlp) {
-                invalidate_l1_cache();
-            }
-        }
-#endif
         push_cmd(OP_ATT, nch, (masked ? 1 : 0) | (keepq ? 2 : 0));
         if (x.qpre) {  // W4: Q read before barrier 2 (its barrier below)
             x.qpre = 0;
@@ -973,9 +937,9 @@ FORCE_INLINE void qsa_brisc(const DmArgs& args) {
         uint32_t m2;
         const bool p2 = p.p2_user(x.a.me, m2) < p.B;  // this core runs (parts m2 of) a user's prologue part 2
 #if QSA_POISON
-        // test only: garbage in what barrier 2 used to order, before this step's writers: the ready words (the clear
-        // below must win), the owner's selection list and the attention slice (page 0: wrong rows), and the owner's
-        // full stacks (fp32 3.4e38). A read before its writer, or a lost partial, shows in the outputs
+        // test only: garbage in what barrier 2 orders, before this step's writers: the owner's selection list and the
+        // attention slice (page 0: wrong rows), and the owner's full stacks (fp32 3.4e38). A read before its writer,
+        // or a lost partial, shows in the outputs
         poison_step(x, own);
 #endif
         if (own) {
@@ -987,11 +951,6 @@ FORCE_INLINE void qsa_brisc(const DmArgs& args) {
         if (p.w4()) {  // cleared before barrier 1; the q core sets it after barrier 1
             w32(x.scr + SCR_QRDY)[0] = 0;
         }
-#if QSA_EARLYATT
-        for (uint32_t i = 0; i < BMAX; ++i) {  // (cleared before barrier 1: the signals come after it)
-            w32(x.scr + SCR_URDY)[i] = 0;
-        }
-#endif
         if (p.any_sparse) {
             br_prefetch(x);
         }
@@ -1046,12 +1005,7 @@ FORCE_INLINE void qsa_brisc(const DmArgs& args) {
                 br_read_q(x, p.qcore(0));  // overlaps barrier 2 (Q is read only once the q core says it is final)
                 x.qpre = 1;
             }
-#if QSA_EARLYATT
-            if (!p.w4()) {  // no barrier 2: each user's attention starts once its owner / q / gates cores are here
-                signal_ready(x, own);
-            } else
-#endif
-                global_barrier(x, ++x.nbar);
+            global_barrier(x, ++x.nbar);
             sem_inc_local(SEM_BR);
             ts_mark(6);
         }
@@ -1371,8 +1325,6 @@ QSA_HOT void bk_prefix(uint32_t* h, uint16_t* bo) {
 }
 #endif
 
-FORCE_INLINE uint32_t umax(uint32_t a, uint32_t b) { return a > b ? a : b; }
-
 QSA_HOT void nc_score(Ctx& x) {
     const Plan& p = *x.pl;
     const uint32_t lo = p.tr_lo(x.a.me), hi = p.tr_lo(x.a.me + 1);
@@ -1500,20 +1452,6 @@ QSA_HOT void nc_score(Ctx& x) {
                 uint16_t* cp = cand + s.koff;
                 uint32_t ns = s.nsel;
                 for (uint32_t j = 0; j < n; ++j) {
-#if QSA_UNROLL
-                    // at each aligned block of 8 keys: the 8 loads back to back (their L1 latency overlaps), one test
-                    // of the masked maximum; a block with a key at or above the digit goes key by key
-                    if ((j & 7) == 0 && j + 8 <= n) {
-                        const uint32_t* q = kp + j;
-                        const uint32_t a0 = q[0], a1 = q[1], a2 = q[2], a3 = q[3];
-                        const uint32_t a4 = q[4], a5 = q[5], a6 = q[6], a7 = q[7];
-                        const uint32_t m = umax(umax(umax(a0, a1), umax(a2, a3)), umax(umax(a4, a5), umax(a6, a7)));
-                        if ((m & 0x7FFFFFFFu) < klo && m >> 31 == 0) {  // (bit 31 set: tested key by key)
-                            j += 7;
-                            continue;
-                        }
-                    }
-#endif
                     const uint32_t kk = kp[j] & 0x7FFFFFFFu;
                     if (kk < klo) {
                         continue;
