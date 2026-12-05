@@ -158,14 +158,15 @@ class Bench:
     ``slots`` slots at ``max_seq``, the host ack sink, ``runtime.compile`` (the engine's warm-up), DECODER_SKIP=decode
     for the bench's life (``close`` restores)."""
 
-    def __init__(self, mesh, spec, max_seq: int, slots: int):
+    def __init__(self, mesh, spec, max_seq: int, slots: int, layers=None):
         from models.demos.common.prefill.adapter import PrefillRunParams, get_adapter
         from models.demos.deepseek_v41_flash_d_p.tests.bringup.contract import caches as C
 
         self.mesh, self.spec = mesh, spec
         sp, tp = tuple(mesh.shape)
         chunk = int(spec.data["target"]["chunk"])
-        layers = list(spec.layers())
+        # (``layers``: an executed-layers test's batch.run_layers subset, IT.2; None: every layer of the spec)
+        layers = list(spec.layers()) if layers is None else list(layers)
         assert layers == list(range(len(layers))), f"the served layers must be 0..n-1: {layers}"
         self.adapter = get_adapter(C.adapter_name())
         hf = self.adapter.load_hf_config()

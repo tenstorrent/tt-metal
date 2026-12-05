@@ -1678,6 +1678,9 @@
  "IT.1": {
   "determinism_max_abs_diff": 0.0
  },
+ "IT.2": {
+  "determinism_max_abs_diff": 0.0
+ },
  "MX.1": {
   "err_final_hidden_c8192_from0": 0.138747,
   "err_final_hidden_c8192_from0_limit": 0.258611,

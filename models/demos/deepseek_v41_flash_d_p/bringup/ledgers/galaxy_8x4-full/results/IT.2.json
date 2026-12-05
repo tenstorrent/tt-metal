@@ -1,0 +1,217 @@
+{
+ "metrics": {
+  "determinism_chunk_max_abs_diff_code": {
+   "t": "2026-12-05T23:41:54",
+   "value": [
+    0.0,
+    0.0,
+    0.0,
+    0.0
+   ]
+  },
+  "determinism_chunk_max_abs_diff_novel": {
+   "t": "2026-12-05T23:41:54",
+   "value": [
+    0.0,
+    0.0,
+    0.0,
+    0.0
+   ]
+  },
+  "determinism_chunks": {
+   "t": "2026-12-05T23:41:54",
+   "value": 4
+  },
+  "determinism_elements_differ": {
+   "t": "2026-12-05T23:41:54",
+   "value": 0
+  },
+  "determinism_max_abs_diff": {
+   "t": "2026-12-05T23:41:54",
+   "value": 0.0
+  },
+  "determinism_max_abs_diff_code": {
+   "t": "2026-12-05T23:41:54",
+   "value": 0.0
+  },
+  "determinism_max_abs_diff_novel": {
+   "t": "2026-12-05T23:41:54",
+   "value": 0.0
+  },
+  "determinism_rows_code": {
+   "t": "2026-12-05T23:41:54",
+   "value": [
+    0,
+    0,
+    0,
+    0
+   ]
+  },
+  "determinism_rows_novel": {
+   "t": "2026-12-05T23:41:54",
+   "value": [
+    0,
+    0,
+    0,
+    0
+   ]
+  },
+  "determinism_runs": {
+   "t": "2026-12-05T23:41:54",
+   "value": 3
+  },
+  "determinism_s": {
+   "t": "2026-12-05T23:41:54",
+   "value": 92.3
+  },
+  "determinism_state_max_abs_diff": {
+   "t": "2026-12-05T23:41:54",
+   "value": 0.0
+  },
+  "gate_model_loads": {
+   "t": "2026-12-05T23:42:06",
+   "value": 2
+  },
+  "model_loads": {
+   "by": "",
+   "ns": 1796514021408173904,
+   "pid": 1383833,
+   "t": "2026-12-05T23:40:21",
+   "total": 1,
+   "value": 1
+  },
+  "model_loads_tagentic_cc": {
+   "by": "IT.2.0",
+   "ns": 1796513557906253719,
+   "pid": 1355118,
+   "t": "2026-12-05T23:32:37",
+   "total": 1,
+   "value": 1
+  },
+  "model_shared_tagentic_cc": {
+   "t": "2026-12-05T23:32:37",
+   "value": 0
+  },
+  "served_iso_compile_s_tagentic_cc": {
+   "t": "2026-12-05T23:36:53",
+   "value": 101.9
+  },
+  "served_iso_layers_tagentic_cc": {
+   "t": "2026-12-05T23:36:53",
+   "value": "0-20"
+  },
+  "served_iso_off_ack_mismatches_tagentic_cc": {
+   "t": "2026-12-05T23:36:53",
+   "value": 0
+  },
+  "served_iso_off_b2b_output_mismatches_tagentic_cc": {
+   "t": "2026-12-05T23:36:53",
+   "value": 0
+  },
+  "served_iso_off_b2b_served_mismatches_tagentic_cc": {
+   "t": "2026-12-05T23:36:53",
+   "value": 0
+  },
+  "served_iso_off_bystander_mismatches_tagentic_cc": {
+   "t": "2026-12-05T23:36:53",
+   "value": 0
+  },
+  "served_iso_off_chains_started_tagentic_cc": {
+   "t": "2026-12-05T23:36:53",
+   "value": 0
+  },
+  "served_iso_off_fallback_chunks_tagentic_cc": {
+   "t": "2026-12-05T23:36:53",
+   "value": 0
+  },
+  "served_iso_off_output_max_abs_diff_tagentic_cc": {
+   "t": "2026-12-05T23:36:53",
+   "value": 0.0
+  },
+  "served_iso_off_output_mismatches_tagentic_cc": {
+   "t": "2026-12-05T23:36:53",
+   "value": 0
+  },
+  "served_iso_off_pending_ids_tagentic_cc": {
+   "t": "2026-12-05T23:36:53",
+   "value": 0
+  },
+  "served_iso_off_segments_tagentic_cc": {
+   "t": "2026-12-05T23:36:53",
+   "value": 26
+  },
+  "served_iso_off_served_mismatches_tagentic_cc": {
+   "t": "2026-12-05T23:36:53",
+   "value": 0
+  },
+  "served_iso_off_serving_calls_tagentic_cc": {
+   "t": "2026-12-05T23:36:53",
+   "value": 27
+  },
+  "served_iso_on_ack_mismatches_tagentic_cc": {
+   "t": "2026-12-05T23:36:53",
+   "value": 0
+  },
+  "served_iso_on_b2b_output_mismatches_tagentic_cc": {
+   "t": "2026-12-05T23:36:53",
+   "value": 0
+  },
+  "served_iso_on_b2b_served_mismatches_tagentic_cc": {
+   "t": "2026-12-05T23:36:53",
+   "value": 0
+  },
+  "served_iso_on_bystander_mismatches_tagentic_cc": {
+   "t": "2026-12-05T23:36:53",
+   "value": 0
+  },
+  "served_iso_on_chains_started_tagentic_cc": {
+   "t": "2026-12-05T23:36:53",
+   "value": 27
+  },
+  "served_iso_on_fallback_chunks_tagentic_cc": {
+   "t": "2026-12-05T23:36:53",
+   "value": 0
+  },
+  "served_iso_on_output_max_abs_diff_tagentic_cc": {
+   "t": "2026-12-05T23:36:53",
+   "value": 0.0
+  },
+  "served_iso_on_output_mismatches_tagentic_cc": {
+   "t": "2026-12-05T23:36:53",
+   "value": 0
+  },
+  "served_iso_on_pending_ids_tagentic_cc": {
+   "t": "2026-12-05T23:36:53",
+   "value": 27
+  },
+  "served_iso_on_segments_tagentic_cc": {
+   "t": "2026-12-05T23:36:53",
+   "value": 26
+  },
+  "served_iso_on_served_mismatches_tagentic_cc": {
+   "t": "2026-12-05T23:36:53",
+   "value": 0
+  },
+  "served_iso_on_serving_calls_tagentic_cc": {
+   "t": "2026-12-05T23:36:53",
+   "value": 27
+  },
+  "served_iso_program_builds_after_warmup_tagentic_cc": {
+   "t": "2026-12-05T23:36:53",
+   "value": 0
+  },
+  "served_iso_s_tagentic_cc": {
+   "t": "2026-12-05T23:36:53",
+   "value": 364.2
+  },
+  "served_iso_serving_calls_tagentic_cc": {
+   "t": "2026-12-05T23:36:53",
+   "value": 54
+  },
+  "served_iso_sides_alone_mismatches_tagentic_cc": {
+   "t": "2026-12-05T23:36:53",
+   "value": 0
+  }
+ },
+ "task": "IT.2"
+}

@@ -1,0 +1,55 @@
+{
+ "used": [
+  {
+   "id": "DS41-245",
+   "how": "ENGRAM_TABLE unset reads mmap under pytest: the test asserts resident (the gate sets it) instead of assuming the default",
+   "traced": null,
+   "cited": true
+  },
+  {
+   "id": "DS41-325",
+   "how": "the gate cmd, not the test, sets DS41_ENGRAM_TABLE=resident (no load-time env in a single test, OV-61)",
+   "traced": null,
+   "cited": false
+  },
+  {
+   "id": "DS41-314",
+   "how": "Side sets only snap['IDS_READ_ASYNC'] (plus the env) on the held model, never settings.refresh()",
+   "traced": null,
+   "cited": true
+  },
+  {
+   "id": "DS41-513",
+   "how": "kept wait_engram() before reading tails / id history on both sides",
+   "traced": null,
+   "cited": false
+  }
+ ],
+ "contradicted": [],
+ "missing": [],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "n/a",
+   "evidence": "test-only change; no kernel, padding or work inflation"
+  }
+ ],
+ "cited_only": [],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "IT.2",
+  "role": "fix",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-05T23:42:28",
+  "head": "c8f0f75e605",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/IT.2.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/IT.2.fix.1.json",
+   "models/demos/deepseek_v41_flash_d_p/tests/packed/isolation_common.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/packed/test_served_isolation.py"
+  ]
+ }
+}

@@ -2,8 +2,13 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 """IT.1 (overseer 2026-12-05, HS.3 gate, F339): SLOT ISOLATION / PROMPT LEAKAGE THROUGH BOTH SERVED ENTRIES with the
-engine's device input and HS.3's ids readback on (IDS_READ_ASYNC=on, the shipped default: the ids read enqueued
-without a wait, the slots' id history, engram tails and the first engram layer's rows made by the C++ chain).
+engine's device input and HS.3's ids readback, on BOTH IDS_READ_ASYNC sides (IT.2): on (the shipped default: the ids
+read enqueued without a wait, the slots' id history, engram tails and the first engram layer's rows made by the C++
+chain) and off (the blocking fallbacks: packed_device.ids_from_input, adapter._host_ids, note_tokens), call-time, one
+load. IT.2: an executed-layers test (BATCH_LAYERS = "executed": layers 0-20 under DECODER_SKIP=decode) run with
+DS41_ENGRAM_TABLE=resident, where HS.3's staged chain (model._chain_job, TtEngramRows.chain_stage / upload) runs.
+Each side runs the three worlds below against its own alone references; the alone references of the two sides must
+also be equal (the same ids, history, tails and rows either way).
 
 The entries: ``runtime.prefill_packed`` (packed chunks of several requests; the engine input of the run layout,
 runtime.make_packed_input) and ``runtime.prefill_chunk`` with ``prev_token_ids`` (one request; tt-d-gen's
@@ -30,13 +35,15 @@ Worlds (the same seven calls, the requests' chunks in the same order):
     call 5  single  F[0,800)                                                    (padded, cap 768)
     call 6  single  E[1920,3072) global_write_start 2048                        (resumed: the window replayed)
 
-Slots: the mixed requests take slots 0-5 (the engine's warm-up, runtime.compile, filled them with junk); b2b reuses
-them; the alone references take 6-11; a canary slot nothing uses (12) is byte-identical (whole slabs) from before the
-synced world to after b2b. Path checks: IDS_READ_ASYNC=on and the runtime took it (one tt/ids_read.PendingIds a call,
-its chain started), every packed chunk ran the one call (packed_device.STATS fallback 0). Builds: program-cache
-entries added inside every serving call after runtime.compile (the test's device clones excluded) == 0.
+Slots: the mixed requests take slots 0-5 (the engine's warm-up, runtime.compile, filled them with junk); b2b and the
+second side reuse them; the alone references take 6-11 (the second side's reused); a canary slot nothing uses (12) is
+byte-identical (whole slabs) from before the first side to after each side's b2b. Path checks: on: the runtime took
+it (one tt/ids_read.PendingIds a call, its chain started); off: none made; every packed chunk ran the one call
+(packed_device.STATS fallback 0). Builds: program-cache entries added inside every serving call of both sides after
+runtime.compile (the test's device clones excluded) == 0.
 
-    BRINGUP_CHUNK=8192 DS41_PACKED=on ... (the gate's IT.1 switches) scripts/run_safe_pytest.sh --run-all \\
+    BRINGUP_CHUNK=8192 DS41_PACKED=on ... DS41_ENGRAM_TABLE=resident DS41_DECODER_SKIP=decode (the gate's IT.2
+    switches) scripts/run_safe_pytest.sh --run-all \\
         --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_served_isolation.py
 """
 
@@ -69,6 +76,9 @@ _ic = _fresh(_ic)
 S = spec()
 pytestmark = device_timeout(S)
 BATCH_SHARED = True  # (the gate's load, shared with its neighbours)
+# IT.2: the layers a decode chunk executes (0-20 under DECODER_SKIP=decode, batch.run_layers), as test_packed_walls /
+# test_no_rebuild: a full 40-layer model plus the ~189 GiB resident engram table does not fit host RAM
+BATCH_LAYERS = "executed"
 ISOLATION_TEST = True  # F339: slot isolation through the served entries; reaches HS.3's adapter / model / chain code
 CHUNK = 8192
 MAX_SEQ = 147456  # (runtime.compile's warm-up kinds need it: test_packed_fast_tier's MAX_SEQ)
@@ -76,6 +86,7 @@ BATCH_MAX_SEQ = 147456
 PAD_ID = 0xFFFFFFFF
 WINDOW = 3  # tt-d-gen's prefill_token_window
 CANARY = 12
+SIDES = ("on", "off")  # IT.2: IDS_READ_ASYNC, call-time, one load (on: HS.3's chain; off: the blocking fallbacks)
 SLOTS = 13
 REQS = {  # name: (text offset, mixed slot, alone slot)
     "A": (0, 0, 6),
@@ -286,132 +297,218 @@ def _items(kind, item):
     return [item] if kind == "single" else list(item)
 
 
+class Side:
+    """One IDS_READ_ASYNC side (IT.2): the call-time switch set for the side's calls (the environment and, when the
+    load froze the settings, only this switch in the snapshot: DS41-314), restored after."""
+
+    def __init__(self, value: str, monkeypatch):
+        from models.demos.deepseek_v41_flash_d_p.tt.settings import settings
+
+        self.value, self.mp, self.settings = value, monkeypatch, settings
+
+    def __enter__(self):
+        st = self.settings
+        self.env0 = st.get("IDS_READ_ASYNC")
+        self.mp.setenv(st.env_name("IDS_READ_ASYNC"), self.value)
+        if st.snap is not None:
+            st.snap["IDS_READ_ASYNC"] = self.value
+        assert st.get("IDS_READ_ASYNC") == self.value
+        return self
+
+    def __exit__(self, *exc):
+        st = self.settings
+        self.mp.setenv(st.env_name("IDS_READ_ASYNC"), str(self.env0))
+        if st.snap is not None:
+            st.snap["IDS_READ_ASYNC"] = self.env0
+        return False
+
+
+def _worlds(bench, srv, side: str, canary0: dict) -> dict:
+    """The three worlds (module docstring) with IDS_READ_ASYNC=``side``: alone references, the synced mixed world and
+    the back-to-back world, each mixed segment against its request alone (this side's references), the canary after
+    the series. -> {"ref", "sync", "b2b", "calls", "made", "started", "fallback"}."""
+    from models.demos.deepseek_v41_flash_d_p.tt import packed_device as PD
+
+    v_sync, v_b2b = _ic.Verdict(), _ic.Verdict()
+    calls0 = srv.calls
+    fb0 = int(PD.STATS["fallback"])
+    count = Count().__enter__()
+    try:
+        assert bench.runtime._ids_async() == (side == "on"), f"IDS_READ_ASYNC={side}: the runtime's _ids_async"
+        # ---------------------------------------------------------------- alone (references)
+        t0 = time.time()
+        ref = {}  # (name, start) -> SegRec
+        last = {}  # name -> start of its last chunk
+        for kind, item in CALLS:
+            for x in _items(kind, item):
+                one = x if kind == "single" else [x]
+                segs, call, inp, desc = srv.prepare(kind, one, alone=True)
+                held, n0 = srv.run(kind, segs, call, desc, sync=True, on_device=False)
+                rec = srv.records(kind, segs, desc, held, n0)[0]
+                rec.served = srv.served(kind, segs[0])
+                ref[(x[0], int(x[1]))] = rec
+                last[x[0]] = int(x[1])
+                ttnn.deallocate(inp)
+        print(f"SERVED-ISO [{side}] alone world: {srv.calls - calls0} calls in {time.time() - t0:.1f} s", flush=True)
+        _ic.live_check(ref, ("A", 0), ("B", 0))
+        _ic.live_check(ref, ("E", 0), ("F", 0))
+
+        # ---------------------------------------------------------------- synced mixed world
+        t0 = time.time()
+        for ci, (kind, item) in enumerate(CALLS):
+            segs, call, inp, desc = srv.prepare(kind, item, alone=False)
+            held, n0 = srv.run(kind, segs, call, desc, sync=True, on_device=False)
+            recs = srv.records(kind, segs, desc, held, n0)
+            for x, seg, rec in zip(_items(kind, item), segs, recs):
+                rec.served = srv.served(kind, seg)
+                want = ref[(x[0], int(x[1]))]
+                tag = f"[{side}] synced call {ci} {kind} {x} slot {seg.slot}"
+                v_sync.compare(tag, rec, want, REQS[x[0]][2], seg.slot)
+                bad = {i: rec.smp[i] for i in rec.out if rec.out.get(i) != want.out.get(i)}
+                if bad or set(rec.out) != set(want.out):
+                    v_sync.out_diff_of(bad, want)
+            ttnn.deallocate(inp)
+        print(f"SERVED-ISO [{side}] synced world: {len(CALLS)} calls in {time.time() - t0:.1f} s", flush=True)
+
+        # ---------------------------------------------------------------- back-to-back world (reused slots)
+        prepared = [(kind, item, *srv.prepare(kind, item, alone=False)) for kind, item in CALLS]
+        bench.model.wait_engram()
+        bench.model.sync()
+        bench.runtime.set_layer_completion_sink(None)  # (no ack sink: no per-layer device sync, as D2H acks)
+        t0 = time.time()
+        outs = []
+        try:
+            for kind, item, segs, call, inp, desc in prepared:
+                outs.append(srv.run(kind, segs, call, desc, sync=False, on_device=True))
+            bench.model.sync()
+            bench.model.wait_engram()
+        finally:
+            bench.runtime.set_layer_completion_sink(bench.sink)
+        b2b_s = time.time() - t0
+        for ci, ((kind, item, segs, _, inp, desc), (held, n0)) in enumerate(zip(prepared, outs)):
+            recs = srv.records(kind, segs, desc, held, n0)
+            for x, seg, rec in zip(_items(kind, item), segs, recs):
+                want = ref[(x[0], int(x[1]))]
+                rec.acks = want.acks  # (no ack sink in this world: the synced world checks the acks)
+                if last[x[0]] == int(x[1]):  # (the slot's records after the series: its last chunk's)
+                    rec.served = srv.served(kind, seg)
+                else:
+                    rec.served = want.served
+                tag = f"[{side}] b2b call {ci} {kind} {x} slot {seg.slot}"
+                v_b2b.compare(tag, rec, want, REQS[x[0]][2], seg.slot)
+                bad = {i: rec.smp[i] for i in rec.out if rec.out.get(i) != want.out.get(i)}
+                if bad or set(rec.out) != set(want.out):
+                    v_b2b.out_diff_of(bad, want)
+            ttnn.deallocate(inp)
+        print(f"SERVED-ISO [{side}] b2b world: {len(CALLS)} calls back to back in {b2b_s:.1f} s", flush=True)
+        v_b2b.bystander(f"[{side}] canary slot {CANARY}", canary0, bench.slab_digest(CANARY))
+    finally:
+        count.__exit__(None, None, None)
+    return {
+        "ref": ref,
+        "sync": v_sync,
+        "b2b": v_b2b,
+        "calls": srv.calls - calls0,
+        "made": count.made,
+        "started": count.started,
+        "fallback": int(PD.STATS["fallback"]) - fb0,
+    }
+
+
 @mesh_parametrize(timeout_s=1800)
-def test_served_isolation(mesh_device):
+def test_served_isolation(mesh_device, monkeypatch):
     if mesh_device is None:
         pytest.skip("device test")
-    from models.demos.deepseek_v41_flash_d_p.tt import packed_device as PD
+    from models.demos.common.bringup.testing import batch
     from models.demos.deepseek_v41_flash_d_p.tt.settings import settings
 
     t_start = time.time()
     assert int(S.data["target"]["chunk"]) == CHUNK, "run with BRINGUP_CHUNK=8192 (the gate's packed load)"
-    for k in ("PACKED", "PACKED_GLUED", "PACKED_GLUED_DYNAMIC", "POS_DYNAMIC", "IDS_READ_ASYNC"):
+    for k in ("PACKED", "PACKED_GLUED", "PACKED_GLUED_DYNAMIC", "POS_DYNAMIC"):
         assert settings.get(k) == "on", f"{k}={settings.get(k)}: the shipped served path needs it on"
+    assert settings.get("DECODER_SKIP") == "decode", "run with DS41_DECODER_SKIP=decode (layers 0-20 executed)"
+    # IT.2: HS.3's staged C++ chain (_chain_job, chain_stage, upload) runs only with the resident table; the gate sets
+    # it (DS41-245 / DS41-325: unset, a test process reads F222's test value mmap). Not set here (OV-61: a load switch).
+    assert settings.get("ENGRAM_TABLE") == "resident", "run with DS41_ENGRAM_TABLE=resident (HS.3's chain)"
+    layers = batch.run_layers(S, list(S.layers()), last_chunk=False)
     text = Golden.for_rung(S, "s56320").tokens().reshape(-1).long()
-    bench = _ic.Bench(mesh_device, S, MAX_SEQ, SLOTS)
-    v_sync, v_b2b = _ic.Verdict(), _ic.Verdict()
+    bench = _ic.Bench(mesh_device, S, MAX_SEQ, SLOTS, layers=layers)
     srv = Served(bench, text)
+    res = {}
+    cross = _ic.Verdict()  # the alone references of the two sides (the same ids, history, tails and rows either way)
     try:
-        assert bench.runtime._ids_async(), "IDS_READ_ASYNC=on but the runtime does not take it (no engram pool?)"
+        assert bench.runtime.layer_ids == list(layers), (bench.runtime.layer_ids, list(layers))
+        assert bench.model._engram_pool is not None, "no engram pool: IDS_READ_ASYNC=on would not take the chain"
         bench.hold(range(SLOTS))
-        fb0 = int(PD.STATS["fallback"])
-        count = Count().__enter__()
-        try:
-            # ---------------------------------------------------------------- alone (references)
-            t0 = time.time()
-            ref = {}  # (name, start) -> SegRec
-            last = {}  # name -> start of its last chunk
-            for kind, item in CALLS:
-                for x in _items(kind, item):
-                    one = x if kind == "single" else [x]
-                    segs, call, inp, desc = srv.prepare(kind, one, alone=True)
-                    held, n0 = srv.run(kind, segs, call, desc, sync=True, on_device=False)
-                    rec = srv.records(kind, segs, desc, held, n0)[0]
-                    rec.served = srv.served(kind, segs[0])
-                    ref[(x[0], int(x[1]))] = rec
-                    last[x[0]] = int(x[1])
-                    ttnn.deallocate(inp)
-            alone_calls = srv.calls
-            print(f"SERVED-ISO alone world: {alone_calls} calls in {time.time() - t0:.1f} s", flush=True)
-            _ic.live_check(ref, ("A", 0), ("B", 0))
-            _ic.live_check(ref, ("E", 0), ("F", 0))
-            canary0 = bench.slab_digest(CANARY)
-
-            # ---------------------------------------------------------------- synced mixed world
-            t0 = time.time()
-            for ci, (kind, item) in enumerate(CALLS):
-                segs, call, inp, desc = srv.prepare(kind, item, alone=False)
-                held, n0 = srv.run(kind, segs, call, desc, sync=True, on_device=False)
-                recs = srv.records(kind, segs, desc, held, n0)
-                for x, seg, rec in zip(_items(kind, item), segs, recs):
-                    rec.served = srv.served(kind, seg)
-                    want = ref[(x[0], int(x[1]))]
-                    v_sync.compare(f"synced call {ci} {kind} {x} slot {seg.slot}", rec, want, REQS[x[0]][2], seg.slot)
-                    bad = {i: rec.smp[i] for i in rec.out if rec.out.get(i) != want.out.get(i)}
-                    if bad or set(rec.out) != set(want.out):
-                        v_sync.out_diff_of(bad, want)
-                ttnn.deallocate(inp)
-            print(f"SERVED-ISO synced world: {len(CALLS)} calls in {time.time() - t0:.1f} s", flush=True)
-
-            # ---------------------------------------------------------------- back-to-back world (reused slots)
-            prepared = [(kind, item, *srv.prepare(kind, item, alone=False)) for kind, item in CALLS]
-            bench.model.wait_engram()
-            bench.model.sync()
-            bench.runtime.set_layer_completion_sink(None)  # (no ack sink: no per-layer device sync, as D2H acks)
-            t0 = time.time()
-            outs = []
-            try:
-                for kind, item, segs, call, inp, desc in prepared:
-                    outs.append(srv.run(kind, segs, call, desc, sync=False, on_device=True))
-                bench.model.sync()
-                bench.model.wait_engram()
-            finally:
-                bench.runtime.set_layer_completion_sink(bench.sink)
-            b2b_s = time.time() - t0
-            for ci, ((kind, item, segs, _, inp, desc), (held, n0)) in enumerate(zip(prepared, outs)):
-                recs = srv.records(kind, segs, desc, held, n0)
-                for x, seg, rec in zip(_items(kind, item), segs, recs):
-                    want = ref[(x[0], int(x[1]))]
-                    rec.acks = want.acks  # (no ack sink in this world: the synced world checks the acks)
-                    if last[x[0]] == int(x[1]):  # (the slot's records after the series: its last chunk's)
-                        rec.served = srv.served(kind, seg)
-                    else:
-                        rec.served = want.served
-                    v_b2b.compare(f"b2b call {ci} {kind} {x} slot {seg.slot}", rec, want, REQS[x[0]][2], seg.slot)
-                    bad = {i: rec.smp[i] for i in rec.out if rec.out.get(i) != want.out.get(i)}
-                    if bad or set(rec.out) != set(want.out):
-                        v_b2b.out_diff_of(bad, want)
-                ttnn.deallocate(inp)
-            print(f"SERVED-ISO b2b world: {len(CALLS)} calls back to back in {b2b_s:.1f} s", flush=True)
-            v_b2b.bystander(f"canary slot {CANARY}", canary0, bench.slab_digest(CANARY))
-        finally:
-            count.__exit__(None, None, None)
-        fallback = int(PD.STATS["fallback"]) - fb0
+        canary0 = bench.slab_digest(CANARY)
+        for side in SIDES:  # (on first: the shipped default runtime.compile warmed; then the blocking fallbacks)
+            with Side(side, monkeypatch):
+                res[side] = _worlds(bench, srv, side, canary0)
+        a, b = res[SIDES[0]]["ref"], res[SIDES[1]]["ref"]
+        assert set(a) == set(b)
+        for key in sorted(a):
+            name = key[0]
+            cross.compare(f"alone {key} {SIDES[1]} vs {SIDES[0]}", b[key], a[key], REQS[name][2], REQS[name][2])
+            bad = {i: b[key].smp[i] for i in b[key].out if b[key].out.get(i) != a[key].out.get(i)}
+            if bad:
+                cross.out_diff_of(bad, a[key])
     finally:
         bench.close()
     wall = time.time() - t_start
-    out_mm, served_mm = v_sync.out_mm + v_b2b.out_mm, v_sync.served_mm + v_b2b.served_mm
-    diff = max(v_sync.out_diff, v_b2b.out_diff)
-    metrics.record("served_iso_output_mismatches", int(out_mm))
-    metrics.record("served_iso_output_max_abs_diff", float(diff))
-    metrics.record("served_iso_served_mismatches", int(served_mm))
-    metrics.record("served_iso_ack_mismatches", int(v_sync.ack_mm + v_b2b.ack_mm))
-    metrics.record("served_iso_bystander_mismatches", int(v_sync.bystander_mm + v_b2b.bystander_mm))
-    metrics.record("served_iso_b2b_output_mismatches", int(v_b2b.out_mm))
-    metrics.record("served_iso_b2b_served_mismatches", int(v_b2b.served_mm))
-    metrics.record("served_iso_fallback_chunks", int(fallback))
+    notes = list(cross.notes)
+    for side in SIDES:
+        r = res[side]
+        v_sync, v_b2b = r["sync"], r["b2b"]
+        out_mm, served_mm = v_sync.out_mm + v_b2b.out_mm, v_sync.served_mm + v_b2b.served_mm
+        diff = max(v_sync.out_diff, v_b2b.out_diff)
+        metrics.record(f"served_iso_{side}_output_mismatches", int(out_mm))
+        metrics.record(f"served_iso_{side}_output_max_abs_diff", float(diff))
+        metrics.record(f"served_iso_{side}_served_mismatches", int(served_mm))
+        metrics.record(f"served_iso_{side}_ack_mismatches", int(v_sync.ack_mm + v_b2b.ack_mm))
+        metrics.record(f"served_iso_{side}_bystander_mismatches", int(v_sync.bystander_mm + v_b2b.bystander_mm))
+        metrics.record(f"served_iso_{side}_b2b_output_mismatches", int(v_b2b.out_mm))
+        metrics.record(f"served_iso_{side}_b2b_served_mismatches", int(v_b2b.served_mm))
+        metrics.record(f"served_iso_{side}_fallback_chunks", int(r["fallback"]))
+        metrics.record(f"served_iso_{side}_serving_calls", int(r["calls"]))
+        metrics.record(f"served_iso_{side}_pending_ids", int(r["made"]))
+        metrics.record(f"served_iso_{side}_chains_started", int(r["started"]))
+        metrics.record(f"served_iso_{side}_segments", int(v_sync.segments + v_b2b.segments))
+        print(
+            f"SERVED-ISO [IDS_READ_ASYNC={side}]: synced {v_sync.segments} segments: outputs {v_sync.out_mm} (max "
+            f"|diff| {v_sync.out_diff}), served {v_sync.served_mm}, acks {v_sync.ack_mm}; b2b {v_b2b.segments} "
+            f"segments: outputs {v_b2b.out_mm} (max |diff| {v_b2b.out_diff}), served {v_b2b.served_mm}, canary "
+            f"{v_b2b.bystander_mm}; PendingIds {r['made']} / chains {r['started']} in {r['calls']} serving calls; "
+            f"fallback {r['fallback']}",
+            flush=True,
+        )
+        notes += v_sync.notes + v_b2b.notes
+    metrics.record("served_iso_sides_alone_mismatches", int(cross.out_mm + cross.served_mm + cross.ack_mm))
     metrics.record("served_iso_program_builds_after_warmup", int(srv.builds))
     metrics.record("served_iso_serving_calls", int(srv.calls))
-    metrics.record("served_iso_pending_ids", int(count.made))
-    metrics.record("served_iso_chains_started", int(count.started))
-    metrics.record("served_iso_segments", int(v_sync.segments + v_b2b.segments))
+    metrics.record("served_iso_layers", f"{layers[0]}-{layers[-1]}")
     metrics.record("served_iso_compile_s", round(bench.compile_s, 1))
     metrics.record("served_iso_s", round(wall, 1))
     print(
-        f"SERVED-ISO: synced {v_sync.segments} segments: outputs {v_sync.out_mm} (max |diff| {v_sync.out_diff}), "
-        f"served {v_sync.served_mm}, acks {v_sync.ack_mm}; b2b {v_b2b.segments} segments: outputs {v_b2b.out_mm} "
-        f"(max |diff| {v_b2b.out_diff}), served {v_b2b.served_mm}, canary {v_b2b.bystander_mm}; PendingIds "
-        f"{count.made} / chains {count.started} in {srv.calls} serving calls; fallback {fallback}; builds after "
-        f"warm-up {srv.builds}; wall {wall:.1f} s (compile {bench.compile_s:.1f} s)",
+        f"SERVED-ISO: layers {layers[0]}-{layers[-1]}, ENGRAM_TABLE={settings.get('ENGRAM_TABLE')}; alone references "
+        f"on vs off: outputs {cross.out_mm} (max |diff| {cross.out_diff}), served {cross.served_mm}, acks "
+        f"{cross.ack_mm}; builds after warm-up {srv.builds} in {srv.calls} calls; wall {wall:.1f} s (compile "
+        f"{bench.compile_s:.1f} s)",
         flush=True,
     )
-    for n in (v_sync.notes + v_b2b.notes + srv.notes)[:40]:
+    for n in (notes + srv.notes)[:40]:
         print("  " + n)
-    assert count.made == srv.calls, f"IDS_READ_ASYNC=on: {count.made} PendingIds in {srv.calls} serving calls"
-    assert count.started == srv.calls, f"IDS_READ_ASYNC=on: {count.started} chains started in {srv.calls} calls"
-    assert out_mm == 0 and served_mm == 0, "slot isolation broken through the served entries"
-    assert v_sync.ack_mm == 0 and v_b2b.ack_mm == 0, "acks differ"
-    assert v_b2b.bystander_mm == 0, "the canary slot changed"
-    assert diff == 0, diff
-    assert fallback == 0, f"{fallback} packed chunks did not run the one call"
+    for side in SIDES:
+        r = res[side]
+        v_sync, v_b2b = r["sync"], r["b2b"]
+        want = r["calls"] if side == "on" else 0
+        assert r["made"] == want, f"IDS_READ_ASYNC={side}: {r['made']} PendingIds in {r['calls']} serving calls"
+        assert r["started"] == want, f"IDS_READ_ASYNC={side}: {r['started']} chains started in {r['calls']} calls"
+        assert (
+            v_sync.out_mm + v_b2b.out_mm == 0 and v_sync.served_mm + v_b2b.served_mm == 0
+        ), f"IDS_READ_ASYNC={side}: slot isolation broken through the served entries"
+        assert v_sync.ack_mm == 0 and v_b2b.ack_mm == 0, f"IDS_READ_ASYNC={side}: acks differ"
+        assert v_b2b.bystander_mm == 0, f"IDS_READ_ASYNC={side}: the canary slot changed"
+        assert max(v_sync.out_diff, v_b2b.out_diff) == 0, (side, v_sync.out_diff, v_b2b.out_diff)
+        assert r["fallback"] == 0, f"IDS_READ_ASYNC={side}: {r['fallback']} packed chunks did not run the one call"
+    assert cross.out_mm + cross.served_mm + cross.ack_mm == 0, "the alone references differ between the two sides"
     assert srv.builds == 0, f"{srv.builds} programs built after runtime.compile"

@@ -1502,3 +1502,23 @@ Row table: `scripts/run_safe_pytest.sh --run-all models/demos/deepseek_v41_flash
 - Per-chunk values: none changed (test only).
 - Re-run: `PYTHONPATH=$PWD python -m models.demos.common.bringup gate IT.1 --spec
   models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/spec.yaml --check`.
+
+## IT.2 (fix 1): served isolation on layers 0-20, resident engram table, IDS_READ_ASYNC on and off
+
+- Load check: needs the executed-layers load (0-20) with the resident table because HS.3's staged chain
+  (_chain_job, chain_stage, upload) runs only with ENGRAM_TABLE=resident (DS41-245 / DS41-325: a test process
+  unset reads mmap); a full 40-layer load plus the ~189 GiB table does not fit host RAM.
+- `tests/packed/test_served_isolation.py`: `BATCH_LAYERS = "executed"` (batch.run_layers), asserts
+  ENGRAM_TABLE=resident and DECODER_SKIP=decode (the gate sets both; not set in the test, OV-61). The IT.1 worlds
+  (alone, synced, b2b) now run once per side, `SIDES = ("on", "off")`, under `Side` (call-time switch: the env and,
+  when the load froze the settings, only `snap["IDS_READ_ASYNC"]`, DS41-314). On: one PendingIds and one chain a call;
+  off: none. Each side vs its own alone references; the two sides' alone references compared too (outputs, served,
+  acks). Canary digest taken before the first side, checked after each side's b2b. Builds counted over both sides.
+- `isolation_common.Bench(..., layers=None)`: the executed-layers subset (default: every spec layer, as before).
+- Per-chunk values: none changed (test only).
+- Gate: PASS IT.2 (697 s with determinism, determinism_max_abs_diff 0). Test: layers 0-20, ENGRAM_TABLE=resident,
+  wall 364 s (compile 102 s); per side alone 13 calls ~31 s, synced 7 calls ~22 s, b2b 7 calls ~1 s. Both sides: 26
+  segments, outputs / served / acks / canary 0, max |diff| 0, fallback 0; on: PendingIds 27 / chains 27, off: 0 / 0;
+  alone references on vs off identical; builds after warm-up 0 in 54 calls. No HS.3 mismatch.
+- Re-run: `PYTHONPATH=$PWD python -m models.demos.common.bringup gate IT.2 --spec
+  models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/spec.yaml --check`.
