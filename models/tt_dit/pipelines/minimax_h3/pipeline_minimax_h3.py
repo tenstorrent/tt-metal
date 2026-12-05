@@ -242,6 +242,11 @@ _PROMPT_REUSE_KEPT = 4
 _REFINE_SEED_OFFSET = 1000
 
 
+def _refine_seed(seed: int) -> int:
+    """The seed a refine pass draws from: the request's plus `_REFINE_SEED_OFFSET`, in `manual_seed`'s range."""
+    return (seed + _REFINE_SEED_OFFSET) % 2**64
+
+
 def prompt_reuse_key(flavor: str, prompt: str, keyframes: Sequence[Image.Image]) -> tuple[str, ...]:
     """What a request's prompt encode depends on: its task, the prompt text and each fitted keyframe's size and pixels."""
     return (
@@ -4116,7 +4121,6 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         Returns the video rows. The sound stays the first pass's: the pass steps a copy of the audio rows. `job` is
         what `_denoise` takes of the job.
         """
-        refine_seed = (seed + _REFINE_SEED_OFFSET) % 2**64
         video_noise, audio_noise = noise
         audio_rows = audio_rows.clone()
         for rows, first, schedule, noise in (
@@ -4136,7 +4140,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             # for what it gives a stage: every forward dense, no step cache default, the prompt left in place
             first_stage=True,
             num_latent_frames=num_latent_frames,
-            sampler_noise=MiniMaxH3Scheduler.lcm_noise_generator(refine_seed),
+            sampler_noise=MiniMaxH3Scheduler.lcm_noise_generator(_refine_seed(seed)),
             **job,
         )
         return video_rows
@@ -4146,7 +4150,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """The fresh noise of a refine pass, as video and audio rows: a request's draw at the seed plus 1000."""
         _, video_noise, audio_noise = draw_request_latents(
-            torch.Generator().manual_seed((seed + _REFINE_SEED_OFFSET) % 2**64),
+            torch.Generator().manual_seed(_refine_seed(seed)),
             condition_latent_shapes=(),
             latent_channels=self.vae_config.latent_channels,
             num_latent_frames=num_latent_frames,
