@@ -443,6 +443,7 @@ class MkBuilder:
 
     # ---- build ----------------------------------------------------------------------------------------------------
     def build(self) -> "MkProgram":
+        self.kstats = dict(kernels=0, ranges=0, rt_words=0, rt_max_core=0, src_kb=0.0)  # _kernels fills it (chip 0)
         for s in self.stages:
             s.finalize(self)
         for fn in self.state.get("pre_build", []):
@@ -747,6 +748,13 @@ class MkBuilder:
             out.append(ttnn.KernelDescriptor(kernel_source=src, source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
                                              core_ranges=crs(gc), compile_time_args=ct_all, runtime_args=rta,
                                              config=cfg))  # fmt: skip
+        if chip == 0:  # dispatch payload per program (tests/test_decode_stack --gaps prints it next to the gap)
+            ks = self.kstats
+            ks["kernels"] += len(groups)
+            ks["ranges"] += sum(len(rects_of(gc)) for gc, _ in groups)
+            ks["rt_words"] += sum(len(per_core[c]) for gc, _ in groups for c in gc)
+            ks["rt_max_core"] = max([ks["rt_max_core"]] + [len(per_core[c]) for gc, _ in groups for c in gc])
+            ks["src_kb"] += len(src) / 1024
         return out
 
 

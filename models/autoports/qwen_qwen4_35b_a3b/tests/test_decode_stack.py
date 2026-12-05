@@ -194,6 +194,12 @@ def gaps(args, mesh, st, ds, B):
             continue
         rows.append((f"{kind}{'' if L is None else L}", se[0][0], se[0][1]))
         per_chip.append(se)
+        ks = getattr(prog.b, "kstats", None)
+        if ks:
+            ncb = len(getattr(prog.b, "cb_reqs", {}))
+            print(f"  {rows[-1][0]:8s} dispatch: {ks['kernels']} kernels, {ks['ranges']} kernel x core ranges, runtime "
+                  f"args {ks['rt_words'] * 4 / 1024:.1f} KB (max {ks['rt_max_core']} words / core), {ncb} CBs, "
+                  f"generated source {ks['src_kb']:.0f} KB", flush=True)  # fmt: skip
     W, f = 1 << 32, 1350.0  # 32-bit wall clock at AICLK MHz
     # per chip (own clock): gap = next program's first kernel start - this program's last mark on that chip
     for i in range(len(per_chip) - 1):
