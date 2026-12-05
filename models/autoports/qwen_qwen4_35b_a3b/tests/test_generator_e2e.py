@@ -307,6 +307,41 @@ def main():
             print(f"[gen_e2e] seeds: {outs} {'PASS' if ok else 'FAIL'}")
             if not ok:
                 fails.append("seeded determinism")
+        if "cont" in cases:
+            # chunked prefill at 512-row chunks (a full bucket at a nonzero position: 512 at 512 / 1024 / 1536, then
+            # a 164-row tail) and a 512 chunk at a deep position (4096); with the strict check on, a program missing
+            # from the warm-up raises here. Runs last on a fresh block allocator (earlier requests are done).
+            ac = Alloc(a.nvb)
+            n1 = min(1700, P)
+            rc = Req(ids[:n1], ac, B)
+            cs = list(range(0, n1, 512)) + [n1]
+            t0 = time.time()
+            try:
+                for s0, e in zip(cs[:-1], cs[1:]):
+                    lgc = prefill(gen, B, rc, 0, s0, e, final=e == n1)
+                rr = Req(ids[:n1], ac, B)  # the same prompt in 1024-token chunks
+                cr = list(range(0, n1, GC.VB)) + [n1]
+                for s0, e in zip(cr[:-1], cr[1:]):
+                    lgr = prefill(gen, B, rr, 0, s0, e, final=e == n1)
+                p_ = pcc(lgc, lgr)
+                ok = p_ > 0.99
+                print(f"[gen_e2e] cont: {n1} tokens in 512 chunks vs 1024 chunks: logits pcc {p_:.5f}, top-1 "
+                      f"{int(lgc.argmax())} vs {int(lgr.argmax())} ({time.time() - t0:.1f} s): {'PASS' if ok else 'FAIL'}")  # fmt: skip
+                if not ok:
+                    fails.append("cont: 512-chunk logits differ from 1024-chunk logits")
+                g_ = torch.Generator().manual_seed(7)
+                deep = ids + torch.randint(0, 1000, (4096 + 512 - P,), generator=g_).tolist() if P < 4096 else ids
+                rd = Req(deep[: 4096 + 512], ac, B)
+                cd = list(range(0, 4096, GC.VB)) + [4096, 4096 + 512]
+                for s0, e in zip(cd[:-1], cd[1:]):
+                    lgd = prefill(gen, B, rd, 0, s0, e, final=e == 4096 + 512)
+                ok = bool(torch.isfinite(lgd).all())
+                print(f"[gen_e2e] cont: 512 rows at position 4096: finite logits {ok}: {'PASS' if ok else 'FAIL'}")
+                if not ok:
+                    fails.append("cont: deep 512 chunk logits not finite")
+            except RuntimeError as e:
+                print(f"[gen_e2e] cont: FAIL {e}")
+                fails.append(f"cont: {str(e)[:120]}")
         print(f"[gen_e2e] timing {gen.timing}")
     finally:
         try:
