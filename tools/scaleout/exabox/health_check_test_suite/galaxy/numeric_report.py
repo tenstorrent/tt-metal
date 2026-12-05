@@ -129,9 +129,7 @@ def skip_warns(paths, chips=None):
 def lines(paths):
     tries, chips, errors = collect(paths)
     if not tries:
-        return [
-            "NUMERIC: not checked (no try wrote a numeric result: TRAY_NUMERIC=0, or no burst ended)"
-        ]
+        return ["NUMERIC: not checked (no try wrote a numeric result: TRAY_NUMERIC=0, or no burst ended)"]
     out = []
     fails = sorted(
         (c for c in chips.values() if c["mismatched"]), key=lambda c: (c["ubb"] is None, c["ubb"], c["pci"] or "")

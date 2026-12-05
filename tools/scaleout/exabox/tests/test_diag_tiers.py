@@ -134,6 +134,7 @@ class TestShellWrappersAgree(unittest.TestCase):
             if new in load:
                 self.assertEqual(timeouts[old], timeouts[new], old)
 
+
 class TestDiagRunnerCli(unittest.TestCase):
     def test_deprecated_alias_reports_new_name(self):
         from diag_runner import run_diag

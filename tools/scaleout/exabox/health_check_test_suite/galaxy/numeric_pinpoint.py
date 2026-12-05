@@ -177,9 +177,7 @@ def main(argv=None):
     cq = dict(why=None if la.cqs > 1 else "one command queue")
 
     def open_mesh():
-        if (
-            la.cqs > 1 and cq["why"] is None
-        ):  # the load's PCIe write on cq 1, beside the checks on cq 0 (chunk_load.py)
+        if la.cqs > 1 and cq["why"] is None:  # the load's PCIe write on cq 1, beside the checks on cq 0 (chunk_load.py)
             try:
                 st["mesh"] = ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(r, c), num_command_queues=la.cqs)
                 return st["mesh"]

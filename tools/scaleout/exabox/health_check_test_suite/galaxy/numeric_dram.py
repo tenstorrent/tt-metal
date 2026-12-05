@@ -148,4 +148,3 @@ def rw_check(ttnn, torch, mesh, chips, burst_s, wall_s, per_check=8, check_s=3.0
 
     got = rw_burst(ttnn, torch, mesh, on_check, burst_s, wall_s, per_check, check_s=check_s)
     return dict(got, banks=nb, chips={str(i): dict(chips.get(i, {}), **s) for i, s in st.items()})
-

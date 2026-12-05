@@ -1610,6 +1610,7 @@ try:
 
     rw_rows = []
     try:
+
         def chunk_row(**kw):  # each chunk's start row sets the --heavy-x window's end; quiets have none
             ev = kw.get("event")
             if ev == "start":

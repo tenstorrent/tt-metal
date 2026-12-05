@@ -230,4 +230,3 @@ class RunRecord(BaseModel):
     @classmethod
     def _pre(cls, values):
         return _blanks_to_none(values)
-

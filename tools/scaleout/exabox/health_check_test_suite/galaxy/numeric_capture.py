@@ -184,4 +184,3 @@ def line(ev, bdf, tray, op_name="heavy"):
     if ev.get("error"):
         s += f", capture error: {ev['error']}"
     return s
-

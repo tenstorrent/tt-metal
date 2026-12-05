@@ -803,8 +803,7 @@ class Run:
             f"loss class {cls}: whole trays lost {basis['whole_trays_lost'] or 'none'}, MMIO timeout "
             f"{basis['mmio_timeout']}, root ports {sorted(set(filter(None, ports.values())))} AER up "
             f"{aer_up or 'none'} (at loss {'+'.join(rise_at_loss) or 'unread'}, after settle "
-            f"{'+'.join(rise_after) or 'unread'})"
-            + (f"; DROP on {basis['drop_evidence']}" if cls == "DROP" else "")
+            f"{'+'.join(rise_after) or 'unread'})" + (f"; DROP on {basis['drop_evidence']}" if cls == "DROP" else "")
         )
         mark(fail_line(lost, len(self.ids), trays, cls, [self.ids.get(c) for c in lost]))
         self.printed = True
@@ -1812,11 +1811,7 @@ def traffic_plan(a):
         if a.burst_gap_ms > 0 and a.burst_steps > 0
         else "back to back, one synchronize at the end"
     )
-    ccl = (
-        "all_gather on in-box links in each step"
-        if "all_gather" in HEAVY_EXTRAS.get(a.heavy, ())
-        else "NO CCL op"
-    )
+    ccl = "all_gather on in-box links in each step" if "all_gather" in HEAVY_EXTRAS.get(a.heavy, ()) else "NO CCL op"
     return f"{fab}; burst {a.burst_s}s on all chips of the {a.mesh} mesh: --heavy {a.heavy} {gap}, {ccl}"
 
 
@@ -1962,7 +1957,9 @@ def body(run):
     def mm(xx=None):
         return ttnn.matmul(x if xx is None else xx, w)
 
-    hv, hflops, hdesc = heavy_op(a, ttnn, torch, mesh, x, w, cq1=cq1, cq_why=cq_why)  # the full-load op (lofi_all by default)
+    hv, hflops, hdesc = heavy_op(
+        a, ttnn, torch, mesh, x, w, cq1=cq1, cq_why=cq_why
+    )  # the full-load op (lofi_all by default)
     ttnn.synchronize_device(mesh)
     mark(f"heavy op: {hdesc}; inputs uploaded, no compute yet")
 

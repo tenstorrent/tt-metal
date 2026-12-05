@@ -87,7 +87,9 @@ class Load:
                 n=32,
                 topo="none",
             )
-            op, _, d = ub.heavy_op(ns, ttnn, self.torch, mesh, None, None, cq1=self.cq1, fabric=False, cq_why=self.cq_why)
+            op, _, d = ub.heavy_op(
+                ns, ttnn, self.torch, mesh, None, None, cq1=self.cq1, fabric=False, cq_why=self.cq_why
+            )
             self.held += list(getattr(op, "tensors", ()))
             fb = [
                 v
