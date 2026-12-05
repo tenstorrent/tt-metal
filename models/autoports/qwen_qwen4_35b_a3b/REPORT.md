@@ -77,6 +77,10 @@ tools/served_check.py, prompts of 35 tokens, 256 output tokens:
 The B=16 gate failures of gpqa10_b16 (batched != solo, repeat, seeded) are fixed by IDDEAL: MoE sums no longer depend on
 which rows share the batch. B=1 81.8 tok/s here vs 152 above: the earlier number predates the strict check and the
 park_l1 fix; to recheck against the generator's own B=1 step. Speeds during evals: in section 5.
+KV pool per B (default since f3c8e5e59c0, QWEN4_DRAM_MEASURED: measured headroom, tools/dram_measured.json, margin
+0.5 GB; the static plan OOMed): B<=8 736256 tokens, B=16 691200 (dram_val: server init + probe ALL PASS at both,
+headroom at that pool 0.510 / 0.506 GB per chip), B=24 646144 and B=32 600064 extrapolated (0.0617 GB per sequence;
+B=32 to be measured once B=32 serves). The checks in the table above ran at a pinned 655360.
 
 ## 4. Accuracy on the served path vs fp32
 Generator path B=1 teacher-forced, scored against the v1 emulation bounds (doc/PRECISION.md "Generator-path accuracy"):
@@ -202,9 +206,10 @@ fixed 03:35Z so run_cost.py can attribute items).
 - Served B=8/16 determinism (batched==solo, solo repeat, seeded, cached==cold) fails while B=1 passes. Not a race and not stale slot state: the MoE experts stage deals the batch's expert union to its 3 reader groups by union position, so which fp32 group sums which of a row's experts depends on the other rows' choices; the fp32 grouping changes rounding and occasionally one bf16 ulp of y, flipping greedy near-ties (race16: SAME vs SAME bitwise over 108 steps, NEIGHBORS differ only in y). Fix 636575f5cef (expert e -> group e % 3, all groups always reduce): validation running.
 
 - swe_short_b8 first launch (07:55Z): DRAM OOM at server init (qsa_prefill.warm, 249 MB buffer, 28 MB free): the
-  static dram_plan pool at B=8 (812032 tokens) left less than the warm-up's 1.22 GB transient. Served evals pin
-  QWEN4_KV_POOL_TOKENS=655360 (the value every served check ran at) until the measured plan (QWEN4_DRAM_MEASURED,
-  tools/dram_measured.json: headroom 1.390 GB at B=8, 0.896 GB at B=16) is validated and default.
+  static dram_plan pool at B=8 (812032 tokens) left less than the warm-up's 1.22 GB transient. swe-short ran with
+  QWEN4_KV_POOL_TOKENS=655360 pinned (the value every served check ran at). Fixed: the pool is sized from measured
+  headroom (QWEN4_DRAM_MEASURED, default since f3c8e5e59c0; headroom 1.390 GB at B=8, 0.896 GB at B=16 at 655360);
+  no launcher env from then on.
 
 ## Denied actions (recorded, not retried)
 - ~07:00Z the prefill agent's `kill` of its own obsolete devjob waiter (pf_xp_grh, queued 01:23Z, inline command so it cannot be made a no-op) was denied. Not retried by anyone; it will run ~30 min of obsolete timing when it wins the lock.
