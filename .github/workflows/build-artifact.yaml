@@ -1075,9 +1075,10 @@ jobs:
       - name: 📦 Compute CPM cache key
         id: cpm-key
         run: |
-          echo "key=cpm-${{ hashFiles(
-            'work/cmake/dependencies.cmake',
+          variant="tracy-${{ inputs.tracy && 'on' || 'off' }}-tttrain-${{ inputs.skip-tt-train && 'off' || 'on' }}"
+          echo "key=cpm-z9l-${variant}-${{ hashFiles(
             'work/cmake/CPM.cmake',
+            'work/third_party/CMakeLists.txt',
             'work/third_party/*.patch',
             'work/tt_metal/third_party/CMakeLists.txt',
             'work/tt_metal/third_party/tracy/cmake/CPM.cmake',
