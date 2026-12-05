@@ -236,3 +236,10 @@ fixed 03:35Z so run_cost.py can attribute items).
   accumulation. The patch against the op is not applied to the live tree (its op-test job was denied). This model
   ships the same fix in its own kernel copy (kernels/gdn_chunk, tt/gdn_chunk.py, Opts.gdn_fp32_state); details
   in doc/PREFILL.md.
+
+## Known limits
+- Prefill output depends on the call chunk size at rounding level. Exact math is chunk-invariant, but rows are
+  split across chips by chunk size, which changes the fp32 summation order of the reduce-scatter (first difference:
+  L0 stream_mid, rel 2.6e-4). MoE top-k near-ties then flip and amplify it (40-layer last-token logits pcc 0.957 at
+  3000 tokens, 512 vs 1024 chunks; same top-1). Every chunking is equally far from fp32 (layers 0..2 S at 2048).
+  Single-position KL is therefore noisy (P3000: 0.055 vs 0.304 by chunking alone). doc/PREFILL.md, tests/test_chunk_inv.py.

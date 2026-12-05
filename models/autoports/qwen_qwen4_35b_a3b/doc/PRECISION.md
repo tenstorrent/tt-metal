@@ -177,3 +177,15 @@ Every short-text bucket passes. Defects:
   83.81%: in bounds. The n 68 miss (2 tokens) was sampling noise on hard user-text positions. At position 11685 the
   decode-built state misses and the prefill-built one hits (KL 4.82 vs 2.85, v1 2.52); the generator agent's all-layer
   GDN check at 11685 finds the decode-built state closer to fp32 at every layer: a hard position, not a defect.
+
+## Prefill-built GDN state after 32K tokens vs fp32 (tests/test_gdn_state_long.py, chip 0)
+| path | L0 | L1 | L2 |
+|---|---|---|---|
+| bound (decode-built state's error) | 0.007 | 0.023 | 0.021 |
+| prefill, stock chunk_gated_delta_rule (TF32 state decay) | 0.032 | 0.119 | 0.196 |
+| prefill, Opts.gdn_fp32_state (state in fp32, kernels/gdn_chunk) | 0.010 | 0.011 | 0.010 |
+L0 stays above its bound with the fp32 state. The remaining error is from the bf16 projections and conv that feed
+the rule (q / k / v bf16, in_proj bf8 weights): at 2048 tokens, where TF32 drift is negligible, stock L0 is already
+0.0158 vs fp32 for every chunking. The op fed the fp32 reference q / k / v / g / beta gives 0.0027 at 1K
+(tests/test_gdn_long), so the rule itself is not the limit. Not fixed: it would take fp32 GDN projections
+(in_proj bf16 or wider, conv output fp32).
