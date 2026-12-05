@@ -1874,3 +1874,56 @@ with 32 FPU eltwise bcast-col multiplies into DEST. The FPU form packs bf16 relu
 width) but needs 32 full tile matmuls with diagonal gate tiles (srcB) for the sum: ~1.4 us a score tile more
 (about 2k cycles), and the halved pack/unpack bytes save almost nothing. No dense matmul form exists: the gate
 depends on (token, head) and relu(q.k) on (head, token, key), so the token is a batch index of both operands.
+
+## mhc_post at the packed 8192 chunk: the DRAM read order over the grid rows (MP.1)
+
+Probe: op level on the 8x4 (FABRIC_2D_TORUS_XY), device profiler, slowest chip, median of 4 calls.
+
+Setup:
+- Shape: [256, 5120] bf16 a chip, fast + v2, collapse_pre + norm, ports beyond the cap.
+- Plan: B = 6, 27 blocks x 8 row tiles = 216 units on 110 cores, so 2 units a core and 1 on the four row-11 cores.
+- Tests: `tests/perf/test_mhc_post_probe.py` (MHCP_FAST=v2 MHCP_PORTS=beyond MHCP_T=256) and
+  `tests/perf/test_mp1_mhc_post_probe.py` (the latest partial by grid row).
+
+Per call:
+- ffn: span 156.1 us.
+- attn: span 210.3 us; the feed's sends end ~55 us after the last y write (DS41-355).
+
+Latest unit partial by NoC row y, ffn call:
+
+| y | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| partial end (us) | 125 | 135 | 119 | 111 | 103 | 94 | 83 | 84 | 78 | 78 |
+
+The pattern is the same on every column. A core's first unit's reads (6 columns of F + 4 X bf16 tiles, 2 columns in
+flight, transaction ids):
+- rows 11: ~10 us;
+- rows 2: ~75 us, after which their second unit's reads take 3 us.
+
+All reads have landed by ~92 us. The slowest cores then run a whole unit's SFPU mix (~23 us), c_mm (3.5 us) and the
+partial, so the units end at ~131 us.
+
+The root chain after that is ~24 us:
+1. rd_rootwait;
+2. c_root 7-11 us;
+3. c_hc (Sinkhorn) 6.6 us;
+4. rstd send and layout ~4 us;
+5. c_norm 1.5 us;
+6. y write.
+
+Levers that did not move it:
+
+| change | ffn (us) | attn (us) | effect |
+|---|---|---|---|
+| reads on NoC 1 (reader RISCV_1 on NOC_1, writer RISCV_0 on NOC_0) | 173.9 | 238.4 | the slow cores became the right-hand columns |
+| columns in flight by row (5 / 3 / 1 for rows 2-5 / 6-8 / 9-11) | 156.5 | 210.8 | the same row pattern |
+| uniform columns in flight 1 / 3 / 6 | - | - | bit-identical outputs, timings lost to a profiler readback abort at the close (several env variants with clear_program_cache in one process) |
+
+The order in which the DRAM and NoC serve the cores is not set by the read depth. WD.1's 64 us floor (26 MB at
+410 GB/s) is not reachable through the units' kernel alone.
+
+Reachable by a kernel: a faster mix and a shorter root chain, ~15-20 us a call, ~0.6-0.8 ms a chunk over 40 calls.
+
+Untried:
+- a row-aware unit plan (1 unit on the late rows, 3 on the early ones; per box);
+- a row-to-grid-row map, so a row's root finishes early and the attn feed's sends start sooner.

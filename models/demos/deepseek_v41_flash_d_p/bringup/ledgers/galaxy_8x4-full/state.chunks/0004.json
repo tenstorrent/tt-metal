@@ -1,4 +1,48 @@
 {
+ "MP.1": {
+  "ab_pending": null,
+  "agent": {
+   "defs": {
+    "models/demos/common/bringup/agents/bringup-engineer.md": {
+     "blob": "9a7ec507652afc0b129fe364cbae8eb9c667bea5",
+     "dirty": false
+    },
+    "models/demos/common/bringup/briefs/brief.md": {
+     "blob": "a72ff1beb2fa0ffd78ba8438f67599c498d8554b",
+     "dirty": false
+    },
+    "models/demos/common/bringup/briefs/roles.yaml": {
+     "blob": "45ffec23dea69c2d74406d3237b3af755059a512",
+     "dirty": false
+    }
+   },
+   "model": "claude-opus-5-5",
+   "session_id": "6006efc5-3142-4e37-9fe2-18fdb21485e2"
+  },
+  "attempt": 1,
+  "history": [
+   {
+    "status": "REJECTED",
+    "t": "2026-12-05T09:38:59",
+    "why": "no gain at probe"
+   }
+  ],
+  "probe": {
+   "attempt": 1,
+   "record": "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/probes/MP.1.json",
+   "verdict": "no_gain"
+  },
+  "reason": [
+   "no gain at probe: Op-level zone probe, 8x4, [256, 5120] bf16 a chip (packed 8192), fast + v2, ports beyond, device profiler, slowest chip, median of 4: ffn call 156.1 us, attn call 210.3 us. What bounds them: (1) the units' DRAM phase: every core has 2 units, but the read service order follows the NoC grid row (row y=11 cores get their first unit's 6 columns in ~10 us, row y=2 cores in ~75 us); all reads land by ~92 us, then the last unit's SFPU mix (~23 us) runs; units end 77 us (row 11) .. 131 us (rows 2-3); (2) a ~24 us serial root tail (partials wait, c_root 7-11, Sinkhorn c_hc 6.6, rstd send / layout, norm, y write); (3) attn only: the feed's fabric sends end ~55 us after the last y write (DS41-355). Not the fp32 stats (c_mm 3.5 us a unit), not the core grid (110 cores, 2 units each), not the writer. Levers tried as temporary diagnostics: stats reader on NoC 1 / writer on NoC 0: ffn 156.1 -> 173.9, attn 210.3 -> 238.4 us (slow cores move to the right-hand columns); columns in flight by grid row (5/3/1 for rows 2-5/6-8/9-11): ffn 156.5, attn 210.8 (unchanged, same row pattern); uniform windows 1/3/6: bit-identical outputs, timings lost (profiler readback aborted). Realistic kernel gain (a faster SFPU mix and a shorter root tail, the DRAM order unchanged): ~15-20 us a call x 40 calls = ~0.6-0.8 ms a chunk, below OV-125's 1 ms; WD.1's in-model ffn call is 140 us, smaller still. No change built; no model-level cells run (nothing to switch).",
+   "probe record models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/probes/MP.1.json; reverted 0 files, kept 7 (evidence)"
+  ],
+  "review": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md: entry '- **[DS41-509] mhc_post at [256, 5120] is bound by the DRAM ' points at known_issues_detail.md, which has no '## mhc_post at [256, 5120] is bound by the DRAM read order over the grid rows, not its fp32 stats' section"
+  ],
+  "role": "perf",
+  "status": "REJECTED",
+  "waiting": null
+ },
  "WD.1": {
   "agent": {
    "defs": {

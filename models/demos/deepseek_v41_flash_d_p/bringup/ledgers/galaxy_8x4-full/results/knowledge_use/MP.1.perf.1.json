@@ -1,0 +1,67 @@
+{
+ "used": [
+  {
+   "id": "DS41-355",
+   "how": "explained the attn call's extra ~55 us after the last y write as the feed's fabric sends, outside the DRAM-floor kernel work; excluded from the reachable saving",
+   "traced": true,
+   "cited": true
+  },
+  {
+   "id": "DS41-319",
+   "how": "COL_WINDOW 2 was the starting point; probed per-row windows (5/3/1) instead of a uniform one: no change",
+   "traced": true,
+   "cited": false
+  },
+  {
+   "id": "DS41-463",
+   "how": "probed with feed_ports_beyond=True (the model's setting), so the 216 units really get 110 cores",
+   "traced": true,
+   "cited": false
+  },
+  {
+   "id": "DS41-474",
+   "how": "the new probe test loads test_mhc_post_probe.py by path (importlib), not as a package import",
+   "traced": true,
+   "cited": false
+  }
+ ],
+ "contradicted": [],
+ "missing": [
+  "mhc_post at [256, 5120]: the units' phase is bound by the DRAM read service order over the NoC grid rows (row 2 cores get their first data ~65 us after row 11's); now DS41-509",
+  "several env-selected program variants with clear_program_cache in one profiled process abort the profiler readback at the close (marker mismatch)"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "n/a",
+   "evidence": "no padding or inflated work; no kernel built (stopped at the probe)"
+  },
+  {
+   "id": "OV-125",
+   "answer": "done",
+   "evidence": "op-level zone probe per call (results/MP.1_report.md): ffn 156.1 us = units' DRAM phase (row-ordered read service, reads land by ~92 us, last mix ~23 us) + ~24 us root chain; attn 210.3 us = the same + ~55 us of feed sends (DS41-355). The plan was not the limit with ports beyond (DS41-463); the stats were not either (c_mm 3.5 us a unit). Reachable ~0.6-0.8 ms a chunk < 1 ms: stopped, probe verdict no_gain (results/probes/MP.1.json)"
+  }
+ ],
+ "cited_only": [
+  "DS41-509"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "MP.1",
+  "role": "perf",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-05T09:38:57",
+  "head": "49ce88ddc9b",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues_detail.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/MP.1_report.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/MP.1.perf.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/probes/MP.1.json",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_mp1_mhc_post_probe.py"
+  ]
+ }
+}

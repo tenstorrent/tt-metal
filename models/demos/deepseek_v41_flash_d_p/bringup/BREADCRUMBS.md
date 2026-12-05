@@ -1285,3 +1285,50 @@
   Report: ledgers/galaxy_8x4-full/results/IS.1_report.md (numbers, why it is slower, what bounds the op). Fixed the
   DS41-508 entry (Found:, detail heading). The code stays behind INDEXER_HEAD_REDUCE (fpu default, sfpu = before)
   for the owner's decision.
+
+## MP.1 (perf, WD.1 pick 5): mhc_post to its DRAM floor. Stopped at the probe (no gain, OV-125)
+
+### Before the probe
+- Expected saving, written before any change: WD.1's -2..-3.5 ms a chunk (attn 210 / ffn 140 us a call against a
+  64 us floor). OV-125 asked to first probe what bounds each call and to stop below ~1 ms realistic.
+- Bytes: no change was built, so nothing changed.
+- Full load: not needed. An op-level probe at the model's shape answers the question; no model load.
+
+### Probe (op level, 4 fresh opens through the safe runner)
+- Why the safe runner: the device profiler must be on at the open, which the resident runner cannot do.
+- Tests: tests/perf/test_mhc_post_probe.py and the new tests/perf/test_mp1_mhc_post_probe.py.
+- Shape: [256, 5120] bf16 a chip, fast + v2, ports beyond the cap.
+- ffn call: 156.1 us. attn call: 210.3 us.
+- Units' phase: 2 units on every core. The DRAM read order follows the NoC grid row: row 11's first unit lands in
+  ~10 us, row 2's in ~75 us. All reads land by ~92 us, then the last unit's mix (~23 us). Units end 78 .. 131 us.
+- Root chain after the units: ~24 us.
+- attn only: the feed's sends end ~55 us after the last y write (DS41-355).
+- Not the bound: the fp32 stats (c_mm 3.5 us a unit), the core grid, the writer.
+- New entry: DS41-509; detail in known_issues_detail.md.
+
+### Diagnostics tried (temporary fork env knobs, reverted with `git checkout`, rebuilt)
+
+| variant | ffn (us) | attn (us) |
+|---|---|---|
+| base | 156.1 | 210.3 |
+| reads on NoC 1 | 173.9 | 238.4 |
+| columns in flight by row (5 / 3 / 1) | 156.5 | 210.8 |
+| uniform windows 1 / 3 / 6 | lost | lost |
+
+The uniform windows gave bit-identical outputs, but the profiler readback aborted at the close: several env
+variants with clear_program_cache in one process. Run one env variant a process.
+
+### Decision
+- Reachable: ~15-20 us a call (a faster mix, a shorter root chain) x 40 calls = ~0.6-0.8 ms a chunk, below the
+  1 ms bar.
+- Probe record: verdict no_gain.
+- Report: results/MP.1_report.md (with the next levers: feed sends, a row-aware plan).
+- No model code, no setting, no fork change left in the tree. The new probe test stays.
+- Per-chunk values (rule 20): none touched.
+- Core map: unchanged.
+
+### Re-run
+```
+MHCP_SITES=ffn,attn MHCP_FAST=v2 MHCP_PORTS=beyond MHCP_T=256 MHCP_CALLS=4 scripts/run_safe_pytest.sh --run-all models/demos/deepseek_v41_flash_d_p/tests/perf/test_mhc_post_probe.py
+```
+Row table: `scripts/run_safe_pytest.sh --run-all models/demos/deepseek_v41_flash_d_p/tests/perf/test_mp1_mhc_post_probe.py`.
