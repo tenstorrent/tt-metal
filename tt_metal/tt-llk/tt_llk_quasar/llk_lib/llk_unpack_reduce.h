@@ -25,7 +25,7 @@ using namespace ckernel;
  *        stored in the buffer descriptor table, values = 0 - 16
  * @param tensor_shape: Contains all the information of the tile shape: num faces, face row/col dim, etc.
  * @param num_tiles: Number of tiles to unpack at a time for SrcA; SrcB will only have its first face unpacked.
- * @param clear_data_src: Clear the data source bank before every face, values = <true/false>
+ * @param clear_data_src: Clear the data source bank before every face, and for SUM/AVG the next scaler bank after every tile, values = <true/false>
  */
 template <PoolType POOL_TYPE, ReduceDim REDUCE_DIMENSION>
 inline void _llk_unpack_reduce_mop_config_(
@@ -35,9 +35,10 @@ inline void _llk_unpack_reduce_mop_config_(
     const std::uint32_t num_tiles,
     const bool clear_data_src)
 {
-    constexpr bool swap_operands          = reduce_swaps_operands<POOL_TYPE, REDUCE_DIMENSION>();
-    constexpr std::uint32_t data_unpacker = swap_operands ? p_unpacr::UNP_B : p_unpacr::UNP_A;
-    constexpr std::uint32_t clr_mode      = (POOL_TYPE == PoolType::MAX) ? p_unpacr::UNP_CLRSRC_NEGINF : p_unpacr::UNP_CLRSRC_ZERO;
+    constexpr bool swap_operands            = reduce_swaps_operands<POOL_TYPE, REDUCE_DIMENSION>();
+    constexpr std::uint32_t data_unpacker   = swap_operands ? p_unpacr::UNP_B : p_unpacr::UNP_A;
+    constexpr std::uint32_t scaler_unpacker = swap_operands ? p_unpacr::UNP_A : p_unpacr::UNP_B;
+    constexpr std::uint32_t clr_mode        = (POOL_TYPE == PoolType::MAX) ? p_unpacr::UNP_CLRSRC_NEGINF : p_unpacr::UNP_CLRSRC_ZERO;
 
     const std::uint32_t num_faces = tensor_shape.total_num_faces();
 
@@ -72,6 +73,12 @@ inline void _llk_unpack_reduce_mop_config_(
         ckernel_template temp(num_tiles, num_faces, clear_data_bank, unpack_data_face);
         temp.set_start_op(unpack_scaler);
         temp.set_last_inner_loop_instr(unpack_data_face_last);
+        if (clear_data_src && POOL_TYPE != PoolType::MAX)
+        {
+            // A 2x scaler write leaves the other half of each datum, which GAPOOL multiplies: zero the scaler's next bank.
+            temp.set_end_op(
+                TT_OP_UNPACR_NOP(scaler_unpacker, 0, p_unpacr::UNP_STALL_UNP_WR, 0 /* clear curr bank */, p_unpacr::UNP_CLRSRC_ZERO, p_unpacr::UNP_CLRSRC));
+        }
         temp.program_bank0_sw_cntl(instrn_buffer);
     }
     else
@@ -97,8 +104,9 @@ inline void _llk_unpack_reduce_mop_config_(
  *        stored in the buffer descriptor table, values = 0 - 16
  * @param tensor_shape: Contains all the information of the tile shape: num faces, face row/col dim, etc.
  * @param num_tiles: Number of tiles to unpack at a time for SrcA; SrcB will only have its first face unpacked.
- * @param clear_data_src: Clear the data source bank before every face. Set it when the data unpacks to MxFp4_2x_A or
- *        MxFp4_2x_B, which do not write every source register bit, so a previous op can leave values that read as NaN.
+ * @param clear_data_src: Clear the data source bank before every face, and for SUM/AVG the scaler bank before every tile.
+ *        Set it when the data unpacks to MxFp4_2x_A or MxFp4_2x_B, which do not write every source register bit, so a
+ *        previous op can leave values that read as NaN.
  * @note On the math thread, pair with @ref _llk_math_reduce_init_ (T1); on the pack thread, pair with @ref _llk_pack_reduce_mask_config_ (T2).
  * @note @ref _llk_unpack_reduce_ is the matching execute call on this thread.
  */
@@ -120,6 +128,12 @@ inline void _llk_unpack_reduce_init_(
     cfg_rmw(THCON_UNPACKER0_REG0_TRANSPOSE_RMW, (REDUCE_DIMENSION == ReduceDim::REDUCE_ROW));
     cfg_rmw(THCON_UNPACKER1_REG0_TRANSPOSE_RMW, 0);
     _llk_unpack_reduce_mop_config_<POOL_TYPE, REDUCE_DIMENSION>(buf_desc_id_0, buf_desc_id_1, tensor_shape, num_tiles, clear_data_src);
+    if (clear_data_src && POOL_TYPE != PoolType::MAX)
+    {
+        // The first tile's scaler bank; the MOP end op clears each later one.
+        constexpr std::uint32_t scaler_unpacker = reduce_swaps_operands<POOL_TYPE, REDUCE_DIMENSION>() ? p_unpacr::UNP_A : p_unpacr::UNP_B;
+        TTI_UNPACR_NOP(scaler_unpacker, 0, p_unpacr::UNP_STALL_UNP_WR, 0 /* clear curr bank */, p_unpacr::UNP_CLRSRC_ZERO, p_unpacr::UNP_CLRSRC);
+    }
 }
 
 /**
