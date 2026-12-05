@@ -194,6 +194,8 @@ SOL_DEFAULT_ON_T2VA = {
 #: `MINIMAX_H3_FIRST_LATENT_HOLD=1` makes a request with a start image anchor latent 1 (frames 1-4) on it too: the
 #: same encoded image again, under the start block's noise, at latent 1's rotary time (anchor `first_hold`).
 #: With only frame 0 conditioned, few-step turbo clips can hold the start image briefly and then jump; holding latent 1 to the start image smooths that hand-off.
+#: `=full` holds it in the full-size forwards only: a low-res first stage runs without the block, as it does unheld
+#: (`lowres_keyframe_anchors`); a request with no such stage is held as with `1`.
 #: Read per request; any other value, or unset, keeps the single frame-0 anchor. A request whose anchors would overflow
 #: `condition_video_rows` (a first and a last image at 1344x768) keeps its anchors without the hold.
 FIRST_LATENT_HOLD_ENV = "MINIMAX_H3_FIRST_LATENT_HOLD"
@@ -205,7 +207,7 @@ def image_keyframe_anchors(
     """The conditioning anchors of an image job, in packed order: `first` and/or `last`, plus `first_hold` after
     `first` when `MINIMAX_H3_FIRST_LATENT_HOLD=1` and the blocks (`block_rows` each) fit in `cap_rows`."""
     anchors = tuple(a for a, given in (("first", has_first), ("last", has_last)) if given)
-    if has_first and env.get(FIRST_LATENT_HOLD_ENV) == "1":
+    if has_first and env.get(FIRST_LATENT_HOLD_ENV) in ("1", "full"):
         held = ("first", "first_hold") + anchors[1:]
         if cap_rows is None or len(held) * block_rows <= cap_rows:
             return held
@@ -216,6 +218,13 @@ def policy_anchors(keyframe_anchors: Sequence[str]) -> tuple[str, ...]:
     """`keyframe_anchors` as the job-kind tables read them: a `first_hold` block conditions the same start image as
     `first`, so a held start-frame job is the `image` kind it was without the hold."""
     return tuple(a for a in keyframe_anchors if a != "first_hold")
+
+
+def lowres_keyframe_anchors(keyframe_anchors: Sequence[str], env: Mapping[str, str]) -> tuple[str, ...]:
+    """The anchors of a low-res first stage: the job's own, without `first_hold` when
+    `MINIMAX_H3_FIRST_LATENT_HOLD=full`, which holds the start image in the full-size forwards only."""
+    full_only = env.get(FIRST_LATENT_HOLD_ENV) == "full"
+    return policy_anchors(keyframe_anchors) if full_only else tuple(keyframe_anchors)
 
 
 def sol_ref_job_kind(reference_kinds: Sequence[str] | None, keyframe_anchors: Sequence[str]) -> str:

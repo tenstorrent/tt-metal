@@ -665,6 +665,27 @@ def test_first_latent_hold_is_per_request_and_off_by_default():
     assert policy.image_keyframe_anchors(False, False, on) == ()
 
 
+def test_first_latent_hold_full_leaves_the_low_res_stage_unheld():
+    """`MINIMAX_H3_FIRST_LATENT_HOLD=full` holds the start image in the full-size forwards only: the job's anchors
+    carry `first_hold` as with `1`, the low-res first stage's do not, so its rows and noise are the unheld job's."""
+    from ....pipelines.minimax_h3.pipeline_minimax_h3 import hold_first_keyframe
+
+    full, on = {policy.FIRST_LATENT_HOLD_ENV: "full"}, {policy.FIRST_LATENT_HOLD_ENV: "1"}
+    for args in ((True, False, full, 1008, 2112), (True, True, full, 704, 2112), (True, True, full, 1008, 2112)):
+        assert policy.image_keyframe_anchors(*args) == policy.image_keyframe_anchors(*args[:2], on, *args[3:])
+    assert policy.image_keyframe_anchors(False, True, full, 1008, 2112) == ("last",)
+    held = ("first", "first_hold", "last")
+    assert policy.lowres_keyframe_anchors(held, full) == ("first", "last")
+    assert policy.lowres_keyframe_anchors(held[:2], full) == ("first",)
+    assert policy.lowres_keyframe_anchors(("last",), full) == ("last",)
+    for env in (on, {}):
+        assert policy.lowres_keyframe_anchors(held, env) == held
+    # The low-res stage's encoded rows and noise, laid out on its anchors: one block per image, none repeated.
+    rows = torch.arange(8.0).reshape(4, 2)
+    assert torch.equal(hold_first_keyframe(rows, policy.lowres_keyframe_anchors(held, full)), rows)
+    assert hold_first_keyframe(rows, policy.lowres_keyframe_anchors(held, on)).shape[0] == 6
+
+
 def test_first_hold_keeps_the_image_job_kind():
     """A held start frame is the `image` job kind, so its Sol-Attn, step-cache and sampler defaults stay."""
     assert policy.sol_ref_job_kind(None, ("first", "first_hold")) == "image"

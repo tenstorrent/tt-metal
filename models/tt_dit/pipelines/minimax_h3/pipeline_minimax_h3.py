@@ -178,6 +178,7 @@ from .policy import (
     decodable_canvases,
     get_num_frames,
     image_keyframe_anchors,
+    lowres_keyframe_anchors,
     refine_denoise,
     refine_steps,
     sampler,
@@ -2731,9 +2732,10 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         num_audio_latents = audio_latent_num_frames(num_frames)
         num_latent_frames = video_latent_num_frames(num_frames)
         # One conditioning block per anchor; `MINIMAX_H3_FIRST_LATENT_HOLD=1` adds the start image again at
-        # latent 1 (`first_hold`), where the blocks fit the arena (`policy.FIRST_LATENT_HOLD_ENV`).
+        # latent 1 (`first_hold`), where the blocks fit the arena (`policy.FIRST_LATENT_HOLD_ENV`); `=full` adds it
+        # in the full-size forwards only, so a low-res first stage runs on `lowres_anchors`.
         _, patch_h, patch_w = self.patch_size
-        held = os.environ.get(FIRST_LATENT_HOLD_ENV) == "1"
+        held = os.environ.get(FIRST_LATENT_HOLD_ENV) in ("1", "full")
         keyframe_anchors = image_keyframe_anchors(
             image is not None,
             last_image is not None,
@@ -2741,6 +2743,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             (latent_height // patch_h) * (latent_width // patch_w),
             self.arena_caps.condition_video_rows if held else None,
         )
+        lowres_anchors = lowres_keyframe_anchors(keyframe_anchors, os.environ)
         # Maps the clip assembly's host buffer while this request denoises, so the decode skips the
         # page faults of fresh memory (0.2-1.9 s for the first clips after a load or length switch).
         if self.vae_output_type == "yuv420":
@@ -2787,6 +2790,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         if condition_noise is not None:
             # A held start image reuses its first block's noise: no extra draw, so the seed's video and audio
             # latents are the ones it draws without the hold.
+            lowres_noise = hold_first_keyframe(condition_noise, lowres_anchors)
             condition_noise = hold_first_keyframe(condition_noise, keyframe_anchors)
 
         # 3. Keyframe VAE encode, then noise-augment to t = 0.999. The reference's `vae_encoder` block,
@@ -2815,11 +2819,11 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                 condition_rows = scheduler.scale_noise(condition_rows, MINIMAX_H3_KEYFRAME_NOISE_AUG, condition_noise)
                 if small:
                     lowres_condition_rows = scheduler.scale_noise(
-                        hold_first_keyframe(rows[canvas:], keyframe_anchors),
+                        hold_first_keyframe(rows[canvas:], lowres_anchors),
                         MINIMAX_H3_KEYFRAME_NOISE_AUG,
                         lowres_noise_rows(
-                            condition_noise,
-                            len(keyframe_anchors),
+                            lowres_noise,
+                            len(lowres_anchors),
                             latent_height,
                             latent_width,
                             self.vae_config.latent_channels,
@@ -3150,7 +3154,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                 num_audio_latents,
                 on_event,
                 sampler_noise,
-                keyframe_anchors,
+                lowres_keyframe_anchors(keyframe_anchors, os.environ),
                 lowres_condition_rows,
             )
             if no_lowres:

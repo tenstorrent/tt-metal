@@ -426,6 +426,23 @@ def test_a_frame_request_that_asks_for_the_stage_encodes_its_frames_at_the_low_s
     assert full[0].num_condition_video_rows == num_cond and torch.equal(full[1][:num_cond], plain[:num_cond])
 
 
+def test_a_start_image_held_in_the_full_size_forwards_only_leaves_the_low_res_stage_unheld(monkeypatch):
+    """`MINIMAX_H3_FIRST_LATENT_HOLD=full`: the low-res first stage gets the unheld request's layout and rows, bit
+    for bit, and the full-size stage the held request's. No noise beyond the request's own draws."""
+    asked = {LOWRES_STEPS_ENV: "2", LOWRES_SCALE_ENV: "2/3"}
+    caps = SimpleNamespace(condition_video_rows=2 * 24 * 42)  # room for the start image and its repeat
+    monkeypatch.setattr(MiniMaxH3Pipeline, "arena_caps", caps, raising=False)
+    _encoded, (plain_low, _plain_full), plain_draws = _frame_request(monkeypatch, asked)
+    _encoded, (held_low, held_full), _draws = _frame_request(monkeypatch, asked | {"MINIMAX_H3_FIRST_LATENT_HOLD": "1"})
+    _encoded, (lowres, full), draws = _frame_request(monkeypatch, asked | {"MINIMAX_H3_FIRST_LATENT_HOLD": "full"})
+
+    assert draws == plain_draws
+    assert lowres[2]["keyframe_anchors"] == ("first",) and full[2]["keyframe_anchors"] == ("first", "first_hold")
+    assert held_low[0].num_condition_video_rows == 2 * lowres[0].num_condition_video_rows == 2 * 16 * 28
+    assert lowres[0].digest() == plain_low[0].digest() and torch.equal(lowres[1], plain_low[1])
+    assert full[0].digest() == held_full[0].digest() and torch.equal(full[1], held_full[1])
+
+
 @pytest.mark.parametrize("last_frame", [False, True])
 def test_a_frame_request_runs_the_two_pass_recipe_as_one_request(monkeypatch, last_frame):
     monkeypatch.setattr(ttnn, "deallocate", lambda tensor: None)  # the prompt is a stand-in
