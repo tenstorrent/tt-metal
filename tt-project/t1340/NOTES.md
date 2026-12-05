@@ -74,6 +74,27 @@ starts 1.199, plain 0.650, P 0.549, R 1.84; leaves 1.048 / 0.459 / 0.589 / 2.28)
 decode's row gives the leaves' base). Stop a job that is no longer needed with
 `ttp detach --stop <name> --why "<text>"`, never by name or pattern.
 
+## Wake of 07:48 PST (run 4865): a tool fix, the extras' reads queued again, the still row
+
+- `extra1340` and `extra2-1340` (run 4845) ended rc 1 at their reads: `wobble1320.py read` divided by zero on the
+  leaves window of a clip decoded for the text window only (the window is constant there). The same error would
+  have stopped `chain1340` at its own-text read, before ramp-text. Fixed in `tt-project/t1320/wobble1320.py`
+  (commit e291d84b2e5a: a window with no change gets `{"F": 0.0, "empty": true}`); the chain starts a fresh python
+  for each read, so it picks the fix up with no relaunch.
+- The extras' reads are queued again as `extras1340b` (run 4865: log and rc in `tt-project/state/runs/4865/`;
+  `NAMES=text bash extra1340.sh && bash extra2-1340.sh`): the yuv files exist, so only the reads run, about 10 s
+  each once the task's CPU place is free (after the own-text decode). The leaves part of extra 1 was not run
+  and is left out on purpose (an hour of decode for a row no verdict line needs): name it as not run.
+- A read takes about 10 s, not 3 min (the 3 min seen earlier was the wait for the CPU place).
+- Still row (the rule's STILL clip, stored Y, frames after 24, `rows-still.json`), sign-text window: latent starts
+  3.714, plain 3.106, chunk starts 5.905, P +0.608, R 1.20: under the rule's 1.3, so STILL does not count toward
+  S_vae. Leaves window: 2.853 / 2.471, P +0.382, R 1.15. A latent held constant is not a still picture to this
+  VAE: its decode changes 3.1 a frame on plain frames (the clip's device decode: 0.650). `verdict1340.py` at
+  07:50 PST: "not complete: no text row for own, ramp".
+- Times: the cores are slower now, 180 s a tile. own-text began 07:31:40 PST (28 tiles: about 08:56 PST), then
+  ramp-text (28 tiles): `rows-ramp-text.json` likely about 10:20 PST, conservative 10:45 PST. The chat was told
+  about 09:30 PST: the answer slips by about an hour.
+
 ## Next step (the wake)
 
 1. `/home/smarton/fasth3/data/t1124/venv-ref/bin/python -I -B tt-project/t1340/verdict1340.py | cut -c1-230`
@@ -83,6 +104,8 @@ decode's row gives the leaves' base). Stop a job that is no longer needed with
    (`ttp detach --step none --cores 4 --mem-gb 40 --resumable <name> -- bash tt-project/t1340/<script>`).
 2. If ramp-leaves or own-leaves are not done: give the verdict from the text rows, name them as not finished and
    stop the chain (`ttp detach --stop chain1340 --why "text rows are in"`), rather than spend another wake.
+   If `rows-enc-still-text.json` or `rows-enc-still-lx-text.json` is missing, read the last 20 lines of
+   `tt-project/state/runs/4865/extras1340b.log`; give the extras from the float-Y json files and say so.
 3. Write `ANSWER.txt` in the private folder: the verdict word by the rule with its figures; the extras as
    "outside the rule" with the lines their plans fix; the fix candidate with its bound in the 0.329 sum
    (task 1320, `tt-project/t1320/ANSWER.txt`: by frame phase on the served one-pass export, plain 0.209, latent
