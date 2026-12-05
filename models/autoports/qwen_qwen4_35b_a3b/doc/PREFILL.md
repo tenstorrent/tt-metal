@@ -235,6 +235,15 @@ At 4096: experts path 0.255, GR + inject 0.177, QSA 0.129, GDN 0.080, CCL 0.067,
   (golden 4K, layers 3 / 19 / 39) 513 at B = 1, ~690 at 4, ~775 at 8, ~850 at 16, ~905 at 32 of ~1000 groups. A
   gather per query block reads most of K / V anyway and a per-query gather is bandwidth-bound far above the floor.
   The dense causal FLOPs at 32K (~7 ms ideal per layer) are ~8x the sparse floor (0.88 ms); that is the price of v1.
+- 32K block occupancy (fp32 reference selections on the real 32K long_chat prompt, all 10 QSA layers;
+  tests/qsa_block_occupancy.py -> ref/qsa_block_occupancy_32768.json): non-empty fraction of the causal (q x k)
+  blocks 32x32 0.73-0.84 (mean 0.79), 64x64 0.94, 128x128 0.993 (why SDPA's block map gains nothing); union of
+  selected tokens per 128-query block 10.9K (vs 16K causal on average, 2.8M tokens / layer), per 32-query block 7.8K.
+  Bounds per chip (1 kv head, K+V 1 KB / token, 512 GB/s): block-sparse 32x32 SDPA ~0.79 x 65.8 = ~52 ms; per-query
+  gather 69 GB = 134 ms DRAM floor (rejected); per-128-query-block union gather 2.9 GB = 5.6 ms + 4.7 ms FPU ideal.
+  Today's no-mask full SDPA (79.5 ms) is K/V re-read bound (34 GB with q chunks of 128 per head). Pick: a fused causal
+  flash kernel with the selection bits applied in-kernel (no mask tiles), one K/V read per 4 q heads and 256-row q
+  chunks (~2 GB K/V, 7 ms FPU ideal; expected SDPA + mask 78-98 -> ~15-20 ms), then the union gather on top of it.
 - Range: tested to 32K. The scores / mask are per query chunk, selt's L1 scratch holds 2 x gmax x 4 B keys / candidates
   (gmax = groups < 64K), so ~200K context fits the selection; the dense SDPA is O(T^2). 1M is NOT supported by this path:
   it needs per-query-block gathers of the selected groups into L1 slabs + a sparse flash kernel, and an SFPU-prefiltered
