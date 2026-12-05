@@ -526,7 +526,7 @@ class Case:
         )
         sparse = ttnn.to_torch(out, mesh_composer=self.composer).float()
         # The references see one K / V head per query head.
-        k, v = (x.repeat_interleave(self.group, dim=1) for x in (k, v))
+        k, v, pooled_k, pooled_v = (x.repeat_interleave(self.group, dim=1) for x in (k, v, pooled_k, pooled_v))
         dense = None
         if want_dense:
             tt_dense = call_sdpa(
@@ -910,7 +910,8 @@ def test_side_queries(runtime, block, geom, heads, kv_heads, kv_chains, inline):
     kept = torch.isfinite(ref_lse)
     assert (o_dev[~kept] == 0).all() and (l_dev[~kept] == 0).all(), "a side block keeping nothing must write zeros"
     p_part = _pcc(ref_out[kept[..., None].expand_as(ref_out)], o_dev[kept[..., None].expand_as(o_dev)])
-    lse_dev = case.scale * m_dev[kept] + l_dev[kept].log()
+    # The stored sum is 2^-28 times the true one (the kernel's exp headroom).
+    lse_dev = case.scale * m_dev[kept] + l_dev[kept].log() + 28 * math.log(2)
     lse_err = (lse_dev - ref_lse[kept]).abs().max().item()
     # Merge the devices' partials as documented: w_s = l_s exp(scale (m_s - max_s m_s)).
     w = l_dev * torch.exp(case.scale * (m_dev - m_dev.max(dim=0, keepdim=True).values))

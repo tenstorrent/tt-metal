@@ -115,7 +115,8 @@ struct SparseRingSDPAParams {
 //                 after the local ones (mask rows nqb .. nqb + n_side - 1 of each head). Their attention over their kept
 //                 blocks is not written to the output: side_out gets each row's softmax-normalized partial output and
 //                 side_stats ([1, NH, Ts, 64] bf16) its running max (column 0, raw score units) and the sum it was
-//                 normalized by (column 32). Without side_stats, side_out is [1, NH, Ts, DH + 64] with the two stats
+//                 normalized by (column 32; 2^-28 times the true sum, the exp headroom, the same in every partial).
+//                 Without side_stats, side_out is [1, NH, Ts, DH + 64] with the two stats
 //                 tiles after the output columns. Partials over disjoint key sets merge exactly as
 //                 O = sum_s w_s O_s / sum_s w_s, w_s = l_s exp(scale (m_s - max_s m_s)). A block that keeps nothing
 //                 writes zeros (l = 0).
