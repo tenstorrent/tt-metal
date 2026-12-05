@@ -255,6 +255,12 @@ def main():
     ap.add_argument(
         "--ring-devices", type=int, default=0, help="override ModelOptions.ring_devices (default: number of chips)"
     )
+    ap.add_argument(
+        "--hooks",
+        default="ring",
+        choices=["ring", "identity"],
+        help="mesh: identity = no CCL (timing baseline of the 4 slices running concurrently; numbers meaningless)",
+    )
     ap.add_argument("--dump-l1-on-error", action="store_true")
     ap.add_argument(
         "--reduce-out", default="dram", choices=["dram", "input"], help="mesh: memory config of the all_reduce output"
@@ -329,7 +335,7 @@ def run_mesh(a, chips, layer_ids, tokens, rec):
                     mesh, CFG, a.root, chip=chips[0], layer_ids=layer_ids,
                     layer_factory=msl.layer_factory(ms, mbd.default_layer_factory),
                     parts_factory=msl.parts_factory(ms, mbd.default_parts_factory),
-                    hooks=(SeamTap(M.RingHooks(cluster_axis=1, topology=topo, reduce_memory_config=rmc), seams)
+                    hooks=(M.Hooks() if a.hooks == "identity" else SeamTap(M.RingHooks(cluster_axis=1, topology=topo, reduce_memory_config=rmc), seams)
                            if a.tap_seams and mode == "eager" else M.RingHooks(cluster_axis=1, topology=topo, reduce_memory_config=rmc)),
                     options=options(a, chips, mode == "traced"),
                     log=lambda s: print("  " + s, flush=True),

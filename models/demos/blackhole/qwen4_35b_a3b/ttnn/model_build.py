@@ -293,6 +293,11 @@ class ConverterLayer:
         self.hc = {w: L.Hc(mesh, unit, w, layout) for w in ("attn", "mlp")}
         if self.kind == "gdn":
             aux = ttnn.DRAM_MEMORY_CONFIG if os.environ.get("QWEN4_GDN_RING_DRAM") else ttnn.L1_MEMORY_CONFIG
+            n_dram = int(
+                os.environ.get("QWEN4_GDN_RING_DRAM_N", "0")
+            )  # only the first N GDN layers keep their aux in DRAM (L1 headroom for the ring's CCL)
+            if n_dram and sum(cfg.layer_types[i] == "linear_attention" for i in range(spec.index)) < n_dram:
+                aux = ttnn.DRAM_MEMORY_CONFIG
             self.mix = L.GdnShard(mesh, unit, chip, aux=aux)
         else:
             self.cos, self.sin = _rope_tables(cfg, b.opts.context + 256)
