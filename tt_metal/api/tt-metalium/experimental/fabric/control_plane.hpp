@@ -145,8 +145,6 @@ public:
     ChipId get_physical_chip_id_from_fabric_node_id(const FabricNodeId& fabric_node_id) const;
     // Non-fatal variant for optional remote-node metadata.
     std::optional<ChipId> try_get_physical_chip_id_from_fabric_node_id(const FabricNodeId& fabric_node_id) const;
-    // Return fabric node id from ASIC id
-    FabricNodeId get_fabric_node_id_from_asic_id(uint64_t asic_id) const;
     // Return user physical mesh ids
     std::vector<MeshId> get_user_physical_mesh_ids() const;
 
@@ -316,9 +314,6 @@ public:
     std::map<std::string, std::string> get_fabric_kernel_defines() const;
 
     void clear_fabric_context();
-
-    // Check if the provided chip and channel is a cross-host eth link
-    bool is_cross_host_eth_link(ChipId chip_id, chan_id_t chan_id) const;
 
     // Returns set of logical active ethernet coordinates on chip
     // If skip_reserved_cores is true, will return cores that dispatch is not using,
@@ -562,6 +557,14 @@ private:
     // the mesh lands.
     const tt::tt_metal::PhysicalSystemDescriptor& descriptor_to_map_on() const;
 
+    // Joins between placed fabric nodes and physical_system_descriptor_, by address. The AsicID here is
+    // that descriptor's own label: only ever pass it back to the descriptor, never compare it with a
+    // UMD chip unique id.
+    tt::tt_metal::AsicID get_descriptor_asic_id(const FabricNodeId& fabric_node_id) const;
+    // Empty when the descriptor has no such ASIC or the mesh graph solve did not place it.
+    std::optional<FabricNodeId> find_fabric_node_id_from_descriptor_asic_id(tt::tt_metal::AsicID asic_id) const;
+    FabricNodeId get_fabric_node_id_from_descriptor_asic_id(tt::tt_metal::AsicID asic_id) const;
+
     // Build link_health_. Runs after intermesh connectivity, so intra-mesh directions and the mesh graph
     // are settled and every record can be given its logical view.
     void construct_link_health_after_intermesh();
@@ -678,7 +681,7 @@ private:
         MeshId my_mesh_id,
         MeshId neighbor_mesh_id,
         const RequestedIntermeshPorts& requested_intermesh_ports,
-        const std::vector<uint64_t>& src_exit_node_chips) const;
+        const std::vector<FabricNodeId>& src_exit_nodes) const;
 
     // Multi-Host Intermesh Connectivity Helper Function:
     // Have each host send their port descriptors to the controller host, for intermesh connectivity generation.
@@ -715,11 +718,6 @@ private:
         distributed_contexts_;
 
     std::shared_ptr<tt::tt_metal::distributed::multihost::DistributedContext> host_local_context_;
-
-    // Performance caches for frequently accessed data
-    // Cache for faster asic_id to fabric_node_id lookup
-    // Valid for the lifetime of the physical_system_descriptor_; cleared when fabric context is reset
-    mutable std::unordered_map<uint64_t, FabricNodeId> asic_id_to_fabric_node_cache_;
 
     // This method performs validation through assertions and exceptions.
     void validate_torus_setup(tt::tt_fabric::FabricConfig fabric_config) const;

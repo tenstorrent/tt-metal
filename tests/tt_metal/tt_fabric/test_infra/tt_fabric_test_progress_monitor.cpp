@@ -36,9 +36,7 @@ namespace {
 // configured destination chip — it's whichever chip the wire physically reaches.
 //
 // Neighbor chip identity is derived only from PSD asic descriptors (host/tray/
-// asic_location); we deliberately avoid ControlPlane::get_fabric_node_id_from_asic_id
-// because it is local-host only and TT_FATALs (with noisy critical logs) on
-// cross-host asic ids.
+// asic_location).
 class PortLabelResolver {
 public:
     explicit PortLabelResolver(const tt::tt_metal::PhysicalSystemDescriptor& psd) : psd_(psd) {}

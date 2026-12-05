@@ -143,13 +143,12 @@ std::vector<UnusedLink> unused_links(
                 .trained = cluster.is_ethernet_link_up(chip, core)});
         }
 
-        const auto asic = control_plane.get_asic_id_from_fabric_node_id(node);
+        const auto address = mapper.get_physical_node_id_from_fabric_node_id(node);
         std::map<chan_id_t, uint64_t> live;
-        for (const auto& [peer, c] : psd.get_eth_links(asic, /*outside_job=*/true)) {
+        for (const auto& [peer, c] : psd.get_eth_links(psd.get_asic_id(address), /*outside_job=*/true)) {
             live.emplace(c.src_chan, *peer);
         }
-        const auto address = psd.find_physical_node_id(asic);
-        const auto fsd_asic = fsd && address ? fsd->find_asic_id(*address) : std::nullopt;
+        const auto fsd_asic = fsd ? fsd->find_asic_id(address) : std::nullopt;
         if (!fsd_asic) {
             continue;
         }
