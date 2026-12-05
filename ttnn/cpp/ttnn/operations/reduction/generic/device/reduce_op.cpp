@@ -310,7 +310,9 @@ Tensor reduce(
         // Keep the W intermediate in FP32 (only H packs the final dtype) to preserve accumulation
         // precision. Applies to SUM and AVG (mean), which both accumulate:
         // - FP32 input after an earlier NC-stage reduction with a BF16 or BF8_B final pack (chain path), or
-        // - BF16 input on a pure H+W reduction (e.g. dim=[-2,-1] on 8D tensors).
+        // - BF16 input on a pure H+W reduction (e.g. dim=[-2,-1] on 8D tensors), or
+        // - BF8_B / BF4_B input on a pure H+W reduction: packing the per-row W sums back to block float rounds each
+        //   row to its tile's shared exponent before H adds them, so cancelling rows lose (330 - 320 sums to 384).
         // MAX/MIN must not use this path: the MIN still lowered to -MAX(-x) (bfloat8_b, fast-mode
         // fp32) produces wrong results with an FP32 intermediate on the fused-negate W step (issue
         // #40854). They also gain no precision from FP32 since they select, not
@@ -322,7 +324,9 @@ Tensor reduce(
               (out_final_dtype == tt::tt_metal::DataType::BFLOAT16 ||
                out_final_dtype == tt::tt_metal::DataType::BFLOAT8_B) &&
               prepared_input.dtype() == tt::tt_metal::DataType::FLOAT32) ||
-             (prepared_input.dtype() == tt::tt_metal::DataType::BFLOAT16 && config.fp32_dest_acc_en));
+             (prepared_input.dtype() == tt::tt_metal::DataType::BFLOAT16 && config.fp32_dest_acc_en) ||
+             prepared_input.dtype() == tt::tt_metal::DataType::BFLOAT8_B ||
+             prepared_input.dtype() == tt::tt_metal::DataType::BFLOAT4_B);
         const auto out_w_dtype = keep_w_fp32 ? tt::tt_metal::DataType::FLOAT32 : out_final_dtype;
 
         // The H step reads the W intermediate. An FP32 intermediate loses its extra precision in FPU since it
