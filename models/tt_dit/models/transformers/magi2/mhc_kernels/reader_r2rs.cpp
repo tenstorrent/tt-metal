@@ -434,7 +434,11 @@ void kernel_main() {
         // a70 s23 MoE ring: the hop's y rows are written by the expert cores of this program: wait until the gate has
         // seen every expert core's y of hop k (RC_YREADY_SEM counts hops)
         {
+#if defined(RC_MLAST) && RC_MLAST  // step k combines the experts' hop k + 1 (the last step: hop 0)
+            const uint32_t hop = (i / (2 * RC_C) + 1) % S;
+#else
             const uint32_t hop = i / (2 * RC_C);
+#endif
             if (ywaited < hop + 1) {
                 volatile tt_l1_ptr uint32_t* yready =
                     reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(RC_YREADY_SEM));

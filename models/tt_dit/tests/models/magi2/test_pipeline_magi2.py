@@ -1091,10 +1091,11 @@ def test_moe_r2_step_time(mesh_device):
 
         from models.tt_dit.models.transformers.magi2 import moe_ring as mrmod
 
-        _mm = re.search(r"mring((?:[cpfbsgemtdlrwyqh]\d+)*)$", name)
+        _mm = re.search(r"mring((?:[cpfbsgemtdlrwyqhk]\d+)*)$", name)
         mrmod.MR["on"] = _mm is not None
         if _mm:
-            _opts = dict((k, int(v)) for k, v in re.findall(r"([cpfbsgemtdlrwyqh])(\d+)", _mm.group(1)))
+            _opts = dict((k, int(v)) for k, v in re.findall(r"([cpfbsgemtdlrwyqhk])(\d+)", _mm.group(1)))
+            mrmod.MR["mlast"] = _opts.get("k", 0)  # a70 s24 k1: accumulators end at their owner (no final hop)
             mrmod.MR["rsplit"] = _opts.get("h", 0)  # a70 s24 h1: combine y reads split over both RISCs
             mrmod.MR["psplit"] = _opts.get("q", 0)  # a70 s24 q1: split combine (P per hop, then P + sum)
             mrmod.MR["crows"] = _opts.get("y", 0)  # a70 s24 y<k>: separate cores, combine on grid rows below k

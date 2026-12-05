@@ -38,7 +38,13 @@ FORCE_INLINE Item item(uint32_t r, uint32_t i) {
         constexpr uint32_t TSF = (TS + 1) / 2, TSB = TS - TSF;
         const bool fwd = it.p < RC;
         const uint32_t pp = fwd ? it.p : it.p - RC;
+#if defined(RC_MLAST) && RC_MLAST
+        // a70 s24 (RC_MLAST): the accumulator of shard s starts at s + 1 (forward) and ends at its owner s, so step k
+        // holds shard r - 1 - k (the experts' hop k + 1; the own shard, hop 0, last) and the final sum stays local
+        it.s = fwd ? (r + 2 * S - 1 - it.k) % S : (r + 1 + it.k) % S;
+#else
         it.s = fwd ? (r + S - it.k) % S : (r + it.k) % S;
+#endif
         if (fwd) {
             it.t0 = pp * TSF / RC;
             it.len = (pp + 1) * TSF / RC - it.t0;

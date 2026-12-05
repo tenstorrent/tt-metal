@@ -63,7 +63,11 @@ void kernel_main() {
     constexpr uint32_t AP = 32 * ROW;  // accumulator page: a token tile's 32 rows (16 KB)
     constexpr uint32_t QS = R / PR, QF = RF / PR, NP = S * R / PR;
     constexpr uint32_t XK = BANK / XP, AK = BANK / AP;  // pages per batch
-    constexpr uint32_t NX = S - 1, NA = S * RC;  // items per stream
+#ifndef RC_MLAST
+#define RC_MLAST 0
+#endif
+    // items per stream (RC_MLAST: the last step's sums stay on the device, S - 1 steps are sent)
+    constexpr uint32_t NX = S - 1, NA = (S - (RC_MLAST ? 1 : 0)) * RC;
     constexpr uint32_t XW = 2 * S * L;  // the A slots follow the X slots
     constexpr uint32_t TB = 32 * 32 * 2;  // a bf16 tile (last hop: the page holds DT tiles)
     static_assert(XK >= 1 && AK >= 1 && AP % CH == 0, "bank sizes");

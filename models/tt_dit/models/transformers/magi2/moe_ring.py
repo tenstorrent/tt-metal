@@ -77,7 +77,9 @@ MR = {"on": os.environ.get("MAGI2_R2_MRING", "0") == "1", "calls": 0,
       # separate cores: split combine (P = W @ Y per hop as soon as its y is written, then A = P + the arrived sum)
       "psplit": int(os.environ.get("MAGI2_MRING_PSPLIT", "0")),
       # separate cores: the combine's y row reads split over the reader and writer RISCs (both NoCs)
-      "rsplit": int(os.environ.get("MAGI2_MRING_RSPLIT", "0"))}  # fmt: skip
+      "rsplit": int(os.environ.get("MAGI2_MRING_RSPLIT", "0")),
+      # separate cores: the accumulator of shard s starts at s + 1 and ends at s (own shard combined last, locally)
+      "mlast": int(os.environ.get("MAGI2_MRING_MLAST", "0"))}  # fmt: skip
 SEM_X, SEM_AF, SEM_AB, SEM_Y, SEM_YDONE = 0, 1, 2, 3, 4
 CB_WSOFF, CB_RSCR = 12, 11
 CC_XRM, CC_W, CC_META, CC_SCR, CC_X, CC_OUT = 0, 1, 2, 3, 4, 16
@@ -203,7 +205,7 @@ def moe_ring(layout, x_heads: ttnn.Tensor, r2_all: ttnn.Tensor, xri: ttnn.Tensor
         c = {**c, "mt": MR["mt"]}  # (L1: the combine's buffers share the cores)
     if MR["emt"]:
         c = {**c, "mt": MR["emt"]}
-    key = ("mring", id(mesh), str(linear_fidelity()), split, MR["merged"], MR["cbuf"], MR["lag"], MR["prow0"], MR["pslow"], MR["crows"], pbuf is not None, MR["rsplit"], cst is not None, MR["hopg"], MR["ne"], MR["slots"], MR["ccols"], rc, MR["bank"], MR["fast"], int(bool(MR["stamp"])), hl, n, d, y_rows, pr, top_k, p_chunks,
+    key = ("mring", id(mesh), str(linear_fidelity()), split, MR["merged"], MR["cbuf"], MR["lag"], MR["prow0"], MR["pslow"], MR["crows"], pbuf is not None, MR["rsplit"], MR["mlast"], cst is not None, MR["hopg"], MR["ne"], MR["slots"], MR["ccols"], rc, MR["bank"], MR["fast"], int(bool(MR["stamp"])), hl, n, d, y_rows, pr, top_k, p_chunks,
            info.shape[-1], tuple(sorted((k, v) for k, v in c.items())), expert_kernel._layouts(io))  # fmt: skip
     hit = _PROGS.get(key)
     if hit is None:
@@ -296,6 +298,8 @@ def _build(layout, io, hl, n, d, r_rows, rf, pr, p_chunks, top_k, pack1, c, cst=
     comb_cores = expert_cores if merged else id_ranges(ne, last)
     crows = 0 if merged else MR["crows"]
     rsplit = bool(MR["rsplit"]) and not merged and pbuf is None
+    # a70 s24: each accumulator ends at its owner (own shard combined last): no final hop transfer
+    mlast = bool(MR["mlast"]) and not merged and pbuf is None
     if crows:  # a70 s24: the combine on the grid rows below crows (next to the fabric), the experts on the others
         ylast = gy - nsend - split  # (the last column's work cores are its rows below the gate / senders)
         assert 0 < crows < ylast, (crows, ylast)
@@ -392,7 +396,8 @@ def _build(layout, io, hl, n, d, r_rows, rf, pr, p_chunks, top_k, pack1, c, cst=
         ("RC_MRING", "1"), ("RC_CBASE", str(0 if merged else ne)), ("RC_YREADY_SEM", str(SEM_Y))] + (
         [("RC_CROWS", str(crows))] if crows else []) + (
         [("RC_PSPLIT", "1"), ("RC_WMETA_CB", "5"), ("RC_PDONE_SEM", "6")] if pbuf is not None else []) + (
-        [("RC_RSPLIT", "1"), ("RC_RS_REQ", "7"), ("RC_RS_DONE", "8"), ("RC_RS_MB", "9")] if rsplit else [])  # fmt: skip
+        [("RC_RSPLIT", "1"), ("RC_RS_REQ", "7"), ("RC_RS_DONE", "8"), ("RC_RS_MB", "9")] if rsplit else []) + (
+        [("RC_MLAST", "1")] if mlast else [])  # fmt: skip
     words = ring2.layout(hl)["words"]
     scr = 2 * (BF16_TILE + 512) + max(d * 2, F32_TILE) + 3 * 32 * top_k * 4 + hl * p_chunks * 512 + words * 4
     scr += maxt * 4 + 128
@@ -443,7 +448,7 @@ def _build(layout, io, hl, n, d, r_rows, rf, pr, p_chunks, top_k, pack1, c, cst=
     send_ct = acc(x_local) + acc(x_all) + acc(buf) + acc(out)
     gate_defines = [("MR_S", str(s_ring)), ("MR_L", str(links)), ("MR_RC", str(rc)), ("MR_NE", str(ne)),
                     ("MR_READY_X", str(SEM_X)), ("MR_READY_A", str(SEM_AF)), ("MR_YREADY", str(SEM_Y)),
-                    ("MR_YDONE", str(SEM_YDONE)), ("MR_STAMP", str(stamp))]  # fmt: skip
+                    ("MR_YDONE", str(SEM_YDONE)), ("MR_STAMP", str(stamp)), ("MR_MLAST", str(int(mlast)))]  # fmt: skip
     if stamp:
         cbs.append(cb(2, 1, ttnn.uint32, 512, gate_cores))
     gate_noc = mesh.worker_core_from_logical_core(gate)

@@ -138,7 +138,11 @@ void kernel_main() {
         uint32_t m0, m1;
         ring_rs::core_range(it.m, core_i, RC_NC, &m0, &m1);
         // (a70 s23 MoE ring: every hop's sums go to the ring buffer; the senders take the last hop's to the owner)
-        const bool last = !RC_MRING && it.k == S - 1;
+#ifndef RC_MLAST
+#define RC_MLAST 0
+#endif
+        // (RC_MLAST: the last step is the own shard's final sum: straight to the output tiles)
+        const bool last = (!RC_MRING || RC_MLAST) && it.k == S - 1;
         for (uint32_t m = m0; m < m1; ++m) {
 #if RC_RSPLIT
             while (!cbo.pages_available_at_front(DT)) {

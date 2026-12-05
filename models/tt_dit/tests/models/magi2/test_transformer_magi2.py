@@ -413,6 +413,10 @@ def test_moe_r2(mesh_device):
             moe_ring.MR["crows"] = 2 if rep in (18, 20) else 0
             moe_ring.MR["psplit"] = int(rep in (19, 20, 21))  # (19: g170, 20: g170 + combine rows, 21: per hop; split)
             moe_ring.MR["rsplit"] = int(rep in (22, 23))  # (22: g170, 23: g170 + combine rows; y reads on both RISCs)
+            moe_ring.MR["mlast"] = int(rep in (24, 25))  # (24: g170, 25: per hop; accumulators end at the owner)
+            if rep in (24, 25):
+                moe_ring.MR["merged"], moe_ring.MR["prow0"], moe_ring.MR["pslow"], moe_ring.MR["crows"] = 0, 0, 0, 0
+                moe_ring.MR["hopg"] = 0xAA if rep == 24 else 0xFE
             if rep in (22, 23):
                 moe_ring.MR["merged"], moe_ring.MR["prow0"], moe_ring.MR["pslow"], moe_ring.MR["hopg"] = 0, 0, 0, 0xAA
                 moe_ring.MR["crows"] = 2 if rep == 23 else 0
@@ -434,14 +438,14 @@ def test_moe_r2(mesh_device):
                         f"|mring - r2| {float((a - b).abs().max())}, PCC {pcc:.7f}, RMSE/std {rel:.5f}")  # fmt: skip
             check("moe_r2_mring", out_mr, given, pcc=BF16_PCC, rmse=BF16_RMSE, tokens=tok.n)
             assert pcc >= 0.9999 and rel <= 0.01, (pcc, rel)
-            if not moe_ring.MR["psplit"]:  # (split combine: another bf16 rounding order, not bitwise equal)
+            if not (moe_ring.MR["psplit"] or moe_ring.MR["mlast"]):  # (another bf16 sum order: not bitwise equal)
                 outs_mr.append(out_mr)
         logger.info(f"a70 moe_ring calls bitwise equal: {[torch.equal(o, outs_mr[0]) for o in outs_mr[1:]]}")
         assert all(torch.equal(o, outs_mr[0]) for o in outs_mr[1:]), "moe_ring calls differ"
         moe_ring.MR["parts"], moe_ring.MR["fast"], moe_ring.MR["split"] = parts_mr0, fast_mr0, split_mr0
         moe_ring.MR["hopg"], moe_ring.MR["merged"], moe_ring.MR["lag"] = hopg_mr0, merged_mr0, 1
         moe_ring.MR["prow0"], moe_ring.MR["pslow"], moe_ring.MR["cbuf"], moe_ring.MR["crows"] = 0, 0, 1, 0
-        moe_ring.MR["psplit"], moe_ring.MR["rsplit"] = 0, 0
+        moe_ring.MR["psplit"], moe_ring.MR["rsplit"], moe_ring.MR["mlast"] = 0, 0, 0
         if os.environ.get("MAGI2_R2_TEST_MRING_ONLY", "0") == "1":
             return
         # a67: x untilized before the all-gather (row-major gather, 1 or 4 rows per page) and the fast scan / combine

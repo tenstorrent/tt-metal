@@ -26,7 +26,11 @@ void kernel_main() {
     constexpr uint32_t NC_ = get_compile_time_arg_val(2);  // third rectangle (split senders: the sender cores)
     constexpr uint32_t S = MR_S, L = MR_L, RC = MR_RC, NE = MR_NE;
     constexpr uint32_t XW = 2 * S * L;
-    constexpr uint32_t NAP = S * RC;  // parts per direction
+#ifndef MR_MLAST
+#define MR_MLAST 0
+#endif
+    constexpr uint32_t NAPS = S * RC;                         // parts per direction (slot stride)
+    constexpr uint32_t NAP = (S - (MR_MLAST ? 1 : 0)) * RC;  // (MR_MLAST: the last step is not sent)
     const uint32_t slot_base = get_common_arg_val<uint32_t>(0);
     volatile tt_l1_ptr uint32_t* slots = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(slot_base);
     // per-hop y counters after the A slots (sized for 32 parts per direction): one increment per expert core and hop
@@ -98,7 +102,7 @@ void kernel_main() {
         }
         for (uint32_t d = 0; d < 2; ++d) {
             if (ka[d] < NAP) {
-                const uint32_t b = XW + (d * NAP + ka[d]) * L;
+                const uint32_t b = XW + (d * NAPS + ka[d]) * L;
                 if (all_set(b)) {
                     MR_ST(16 + 32 * d + ka[d]);
                     clear(b);
