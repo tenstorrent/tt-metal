@@ -70,6 +70,10 @@ shape of `fp_model/vstt/*.jsonl`, so `vstt_an.py` / `cmp67.py` read them; `vs_re
    ratio as before, and the P ratio from the same plan timed as a 10- and a 40-call trace (P = (40 u40 - 10 u10) / 30);
    on the 125 release pairs of TRC's run the geomean moves 0.836 -> 0.847 and no verdict changes. Adding the 40-call
    timing to `vs_strong.py` is MAIN's (§4 TRC-4).
+   ISR-7 (2026-12-05, Galaxy 75 W, the Llama-70B wo shape at the 1.35 GHz cap, E per 10-call replay): automatmul BANDS
+   2.8-3.3 us, 2D 4.8-5.6, 1D 7.3; tt-metal 2D 10.2, default linear 11.6-12.0; amm 2D at the 0.80 GHz floor 10.6 k
+   cycles (own-clock ring stamps; `dispatch_terms_2d` 13.7 us vs 13.1 measured). Above the floor a TDP-limited op's split
+   reads a smaller E (its 10-call trace's idle gaps raise its clock): tt-metal's l70_wo_p1k at 75 W reads E ~0. §2.24.
 
 ## 1. Hardware constraints (hard rules)
 
@@ -4976,6 +4980,105 @@ measured bank stream fell with the request size (576 B 19 GB/s, 1-2 KB 37, 2.3 K
   95.83 -> 99.21; 2 or 4 blocks in flight: 27.32 / 27.18, but l8_o c1 +2 %, q27_lmh c3 +2-4 %. Choosing per plan needs
   the request head-of-line priced (§4 BSM-3, BSM2-1, ISR-1).
 
+- **ISR-7 (round 5, 2026-12-05): the 2D output writes on two VCs and priced on their routes; a caller's bf16 Dst.**
+  Data `qwen38-mm-bw/fp_model/isr7/` (`isr7_probe.py`: per-core L1 stamps per K block (in0 / in1 / compute UNPACK
+  start, PACK end) and per output subblock (ready, written), per-launch ring stamps, kernel variants wvc / selfw /
+  nofast; `out/a1` exabox 257713, `out/b1` 257759, `out/d1` 257778, `out/e1` 257781; all Galaxy 75 W, fw 19.17.1.0).
+  - **The output phase (l70_ff1_p2k).** One-VC 2D NoC1 writers: a page waiting for one door of a door row blocks the
+    other door's pages behind it on the row's westbound links (wormhole head-of-line, N15 / BSM2's mechanism, which the
+    1D writer (`amm_out_r1.h`) and BANDS (`astream_out.cpp` AMM_OUT_WVC) already avoid; the 2D writers did not). Stamps
+    (120-core chunk pcm 7 / pcn 10 / ibw 16, a07u08): the east writers (physical x 11-13) end last, 160 us vs 130 for
+    the west ones; N15's flit model (`n15/wsim.py` with ack per subblock and the subblocks paced over the last K block,
+    `isr7/wsim3.py`) gives the same order, 58.8 k cycles from the last block's start on one VC vs ~61 k stamped, 49.8 k
+    with banks 4-7 on VC 3 vs 48.7 k stamped. **Kernel (landed):** `tt_mm2d_in1_receiver_writer.cpp`,
+    `mm2d_in1_receiver_writer.cpp`, `mm2d_in1_sender_writer.cpp` write a DRAM output's pages of banks 4-7 on static
+    VC 3 where they write on NoC1 (AMM_2D_OWRITE, host define AMM_OUT_WVC for a DRAM output, C++ `mm2d_program.cpp` /
+    `_mm2d.program_2d`); one tile per NoC per bank as before. Measured (P, same plans): single chunk 162.1 -> 152.9 us,
+    the two M chunks 169.6 -> 156.5, the round-4 pick 171.5 -> 163.0; Llama-70B wo neutral (51.15 / 51.25).
+  - **The K loop is priced right.** Round 4's "first output write" stamp sat at the in1 receiver's last K block, not at
+    a write. Compute stamps (UNPACK start / PACK end per block): fill 20.5 / 9.7 / 13.1 us measured vs 22.4 / 9.8 / 13.6
+    priced, regular blocks 22.6 / 9.6 / 12.8 vs 23.4 / 10.2 / 13.6, the last block (reload) 39.5 / 17.3 / 22.9 vs 36.2 /
+    15.7 / 21.0, compute end 129.0 / 56.7 / 75.4 vs 128.8 / 56.3 / 75.3 (single chunk / pcm 3 / pcm 4 chunks). The
+    regular blocks are 3-4 % over and the reload 8-10 % under (RELOAD_PTS above 32 tiles is extrapolated); they cancel.
+  - **Price (landed, C++ `cost2d::out_write_pages` = `_cost2d.out_write_pages`):** a DRAM output with the die's
+    columns (CandKw / cfg `out_px`, from the weight's geometry; `out_perm` for an in-place interleaved weight) prices
+    the write phase on its routes: every page from its core (untransposed: row 0 and column 0 on NoC0, the interior on
+    NoC1; transposed: all NoC1) to its bank's door, busiest link or door pages x WR_DOOR_CYC (45.8) from the first
+    packed subblock (the N15 / BSM2 link rule), and the writer's own issue + ack round trip per subblock (389 + 48 per
+    page; the AMM_OUT_PERM_WB writer flushes: issue only). Without columns (fused collectives) the writer table stays.
+    Against the flit model (VC split, ack, paced): +0..+9 % (ff1 single chunk 53.0 vs 48.9 k cycles, pcm 3 / 4 chunks
+    +9 / +4 %, wo 0 %); the flit model's busiest link runs 42-44 cycles per page where it feeds two doors on two VCs.
+    The planner now picks the 120-core chunk for l70_ff1_p2k (priced 161.1, measured 152.0-152.9 us).
+  - **Picks moved** (offline, the sig shapes x M 128-4096 DRAM, old vs new 2D pricing): Galaxy 33, QB2 36 structural
+    changes. Galaxy A/B (a09u08, forced old vs new config, both orders, prepared weights, wvc kernels): new faster
+    ff1_70b_tp8 M=256 -2.5 %, ff2_70b_tp8 M=1024 -3.1 %, mlp_2560 M=2048 -1.3 %; new slower gdn_inproj bf16 HiFi2 M=1024
+    +5.3 % (ibw 10 -> 16: the link rule over-prices ibw 10's output phase by 4 us vs the flit model, 1.4 us for ibw 16),
+    k512 M=256 +2.8 % (2D -> 1D), bf16_hifi2 M=1024 +0.8 %, k512 M=4096 +0.7 %; lmh_odd M=2048 tie. The six cases
+    whose old config is transposed (probe fixed to pass tr; exabox 258115, a08u02): new gdn_out M=2048 -3.6 % (129.9 vs
+    134.8 us); new slower gdn_inproj bf16 HiFi4 M=1024 +7.0 % (309.8 vs 289.6: ibw 10 -> 16, both transposed), lm_head
+    M=1024 +2.2 % (341.1 vs 333.9; the old one ran at 0.818 GHz, the new at 0.800), tiny M=1024 +1.8 %, gdn_out M=1024
+    +0.8 %, qsa_merged M=1024 +0.5 % (old transposed, new untransposed). Priced / measured: the transposed old configs
+    1.02-1.08 (out_tail 7-53 us), the new ones 0.98-1.02 except gdn_out M=2048 (1.09 / 1.08 both). §4 ISR-7a.
+  - **Llama-70B wo at 75 W (round-4 item 4): density, the fp32 Dst, and the replay boundary.** On 32 cores (same
+    per-core block, clock above the floor) amm runs 1.235-1.250 GHz / 29.5-30.9 us, tt-metal 1.261 (fp32 Dst) /
+    1.293-1.300 (bf16 Dst) at 30.2-31.7 us: per op amm uses less energy (faster at the same cap) but draws more per
+    cycle (the same work in 6-10 % fewer cycles); subblock shape and unpack volume move the clock < 0.5 %; matmul_block
+    (FAST off) draws slightly less per cycle and takes 4-5 % more cycles: no lower-power variant at equal cycles. On 88
+    cores amm sits on the 0.800 GHz floor (40.4 k cycles), tt at 0.89 (44.5 k cycles). tt's model config has
+    fp32_dest_acc_en=False: honoured (below), the same config gives 47.7-48.1 us P / 47.85-48.50 10-call vs tt's 50.16
+    (0.956-0.967), PCC 0.999901 = tt's.
+  - **The replay boundary E (TRC's mechanism, §0.1 item 8, §2.18 TRC; no pricing change).** Per-launch ring stamps
+    (own clock, l70_wo_p1k, a07u08): in-replay step 41.0 k cycles, the replay-boundary step 51.6 k: E = 10.6 k cycles =
+    13.1 us at 0.807 GHz (`_cost2d.dispatch_terms_2d` replay10: 13.7 us). Per mode, the wo shape at the 1.35 GHz cap
+    (no clock bias in the 10- / 40-call split), E per 10-call replay:
+
+    | program | E (us) |
+    |---|---|
+    | automatmul BANDS | 2.8-3.3 |
+    | automatmul 2D | 4.8-5.6 |
+    | automatmul 1D | 7.3 |
+    | tt-metal 2D / default linear | 10.2 / 11.6-12.0 |
+
+    At 75 W tt-metal's split reads E ~0 because tt runs above the floor and its 10-call trace (idle replay gaps) runs at
+    a higher clock than its 40-call trace; automatmul on the floor gains nothing from the gaps. The planner keeps pricing
+    P (TRC); fewer kernel ranges would save ~536 cycles per range per replay.
+  - **A caller's fp32_dest_acc_en=False is honoured (landed, C++ + _pyref).** `matmul(..., compute_kernel_config=)`:
+    its math_fidelity (a plain weight; a prepared one must match) and fp32_dest_acc_en; without a config the Dst stays
+    fp32, and an fp32 output keeps it. False: `WeightLayout::dst_fp32` = false on a copy of the weight's layout (its own
+    plans and program-cache key; `AutoMatmulWeight.with_dst`), every builder (2D, 1D, BANDS, L1S gather, ROWS) builds a
+    bf16 Dst (fp32_dest_acc_en false, FP32_DEST_ACC_EN only with fp32) with bf16 partials CBs (2D / 1D cb 5, BANDS / L1S
+    / ROWS cb_part / cb_recv, no UnpackToDestFp32); the CB budgets keep the fp32 partials' size. Test
+    `test_raw_bf16_dst` (every mode, PCC >= 0.995 vs fp32). Galaxy 75 W, the model's config vs default: l70_wo_p1k 48.10
+    vs 50.23 us P, l70_ff2_p4k 400.4 vs 411.2, l70_ff1_p2k 153.0 vs 152.0 (within the run spread: 152.4 vs 153.1 in
+    257781), l8_down_p1k 131.3 vs 137.9, l8_qkv_p1k 68.2 vs 70.2; PCC 0.999901 / 0.999851 / 0.993733 / 0.999798 vs
+    0.999967 / 0.999967 / 0.993809 / 0.999876.
+  - **Its price: the clock from its own contour, the cycles from its reload.** calibrate_clock measures the probe
+    with a bf16 Dst too (`_clockcal.PRECISIONS_D16`, keys "dtype|fid|d16"); `clock(..., dst16)` reads those points (no
+    points: the fp32 ones). Galaxy 75 W a09u08 (same session, fp32 / d16), bf8 HiFi2 32 / 55 / 66 cores 1.196 / 0.949 /
+    0.817 vs 1.203 / 0.987 / 0.859 GHz. Cycles: per-block compute stamps of the same plans fp32 vs bf16 (257781) show
+    every K block equal in cycles except the last one, which reloads the partials: 2.72 k (wo, 24 tiles) / 7.93 k (ff1,
+    70) / 8.49 k (ff2, 78) cycles shorter, 113 / 113 / 109 per tile (fp32 tiles of 4 KB through UnpackToDestFp32 vs bf16
+    tiles of 2 KB); the probe's cycles per pair (32 tiles reloaded per 2048 pairs) are 1.72-1.91 lower = 110-122 per
+    tile. Priced: `reload_cycles(tiles, dst16)` = the fp32 reload - RELOAD_D16_SAVE (113) per tile, not below 0 (2D, 1D;
+    cfg / Cfg `dst16`). l70_ff1_p2k: the saving moves the compute end (119.6 vs 129.3 us) but not the end: its writes
+    are door-paced from the first output (writer end 149.7 vs 151.6): the model gives the same (the link rule's span).
+    The Galaxy default record (`_clockcal.GLX_DEFAULT` = C++ `glx_default`, 75 W) carries the "fid|d16" points of the
+    GLX_DEFAULT chip (bh-glx-110-a08u02 chip 0, exabox 257942, fw 19.17.1.0): bf8 HiFi2 32 / 55 / 66 cores 1.188 /
+    0.916 / 0.800 GHz (fp32 record 1.163 / 0.864 / 0.799), bf16 HiFi2 1.138 / 0.819 / 0.800, the probe's cycles per pair
+    34.33 vs 36.16 (bf8 HiFi2). The QB2 default (p03t08) has no d16 points: there a bf16 Dst is priced on the fp32
+    contour (conservative) until the die is calibrated (calibrate_clock measures both). Model vs measured (Galaxy 75 W,
+    same plans, fp32 -> bf16 Dst): l70_wo_p1k 51.28 -> 48.99 priced (clock 0.800 -> 0.834 on 88 cores) vs 50.23 -> 48.10
+    measured; l70_ff1_p2k 161.1 -> 160.9 vs 152.0 -> 153.0 (noise; door-paced); l70_ff2_p4k 431.5 -> 430.6 vs 411.2 ->
+    400.4: the model hides ff2's reload saving behind the output link rule's span (out_tail 14.1 -> 17.6 us), the same
+    over-price as ISR-7a (+5 % on this case): §4 ISR-7a. No pick changes under a bf16 Dst for these shapes.
+  - **Validation (3b763fb + the GLX d16 record).** Parity: cost 25662 / 0, og 3438, call path 540 / 350 / 24 on the QB2
+    and Galaxy grids GREEN; with every weight's Dst bf16 (AMM_PARITY_DST16): cost 25660 / 0, og 3438, call path GREEN,
+    and the Galaxy grid with the d16 contour points GREEN. Galaxy suite (exabox 257941, a08u20, 75 W, one process per
+    file): 989 passed / 5 skipped (automatmul 164, 1d 82, act 127, act_fast 241, epi 118, guard 22, l1room 11, l1s 81,
+    mlp 17, raw 126 incl. `test_raw_bf16_dst`), ccl 49 / 49, trace C++ vs Python 54 / 54 equal (median 1.0004),
+    glxmesh one process per case 142 / 142. QB2 (suite, prefill CMP, moved-pick A/B, contour): not run (no free bh_qb2
+    node; queued as exabox 257756).
+
 ## 3. Rejected or removed: do not retry
 
 Each row gives the measured reason. "Off" means the code is still in the tree behind a switch.
@@ -5839,18 +5942,23 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   66.7 (bank 2's: 62.9-67.3): no VC map removes it. Reading: column 9's door backlogs back bank 6's requests up into row
   9, which bank 2's row requests share; a request-network congestion chain, not a single-VC head-of-line. The 4-reader-
   per-input request model (REQ_TREE) and REQ_HOL with door_vcs both fail to reproduce it (offline, not landed). Open.
-- **ISR-7 (open, round 4): the 2D model's K-loop / output-phase split (l70_ff1_p2k at 75 W).** Galaxy a07u08 / a08u02
-  (75 W, fw 19.17.1.0, all on the 0.800 GHz floor): the planner's two M chunks (pcm 3 / 4, pcn 10, ibw 16, 96 / 120
-  cores) 171.2-173.6 us, one 120-core chunk (pcm 7) 161.2-162.3, tt 166.1-166.6: the pick loses to tt by 2.9-4.4 %.
-  Per-core L1 stamps on every core (`fp_model/isr/isr_2dstamp.py`: in0 kernels, in1 writers, the first output write;
-  `out/exa75_2dstamp2_a07u08.jsonl`): the output phase (first output write -> last writer end) is ~half the program:
-  one chunk 89 us for 14.7 MB, the two chunks 31 + 52 us for 5.5 + 9.2 MB, i.e. 165-180 GB/s = ~210-220 B/AICLK, the
-  all-cores DRAM write cap MEAS_dm s1 measured (BW_W_DRAM_BCLK 236). The model prices that phase from the writer table's
-  per-NoC caps (NoC0 and NoC1 writers each at their own column's aggregate): 71.8 / 24.6 + 41.5 us, 20-25 % short, and
-  the K loop long (one chunk: fill + 3 blocks 92 us priced, first write at ~71 measured). A floor of the output phase at
-  the last block's bytes / (8 banks x one page per WR_DOOR_CYC) was tried and is too fast (357 B/clk); at
-  BW_W_DRAM_BCLK it would rank the 120-core chunk first (priced 171.8 vs 174.4) but the K-loop term is still ~25 % high
-  for pcm 7 x pcn 10 x ibw 16 (bf4 LoFi, 1 x 2 subblocks): both terms need fixing together, against these stamps.
+- **ISR-7 (closed round 5, §2.24 ISR-7): the 2D output writes' door-row head-of-line on one VC (kernel: banks 4-7 on
+  VC 3) and their price on the routes; the K loop was priced right (round 4's write stamp sat at the in1 receive).**
+- **ISR-7a: the 2D link rule vs the flit model.** The busiest link or door x WR_DOOR_CYC is +0..+9 % over N15's flit
+  model (VC split, ack per subblock, pacing); where a link feeds two doors on two VCs the flit model passes ~42-44 cycles
+  per page, and the remaining time is column head-of-line between door rows and the far writers' ack round trips. The
+  over-price is larger for short last blocks, which mis-ranks ibw at gdn_inproj bf16 HiFi2 M=1024 (ibw 16 picked, 5.3 %
+  slower than ibw 10) and k512 M=256 (1D picked, 2.8 % slower than 2D). It also hides compute savings behind the output
+  span: l70_ff2_p4k priced 431.5 us vs 411.2 measured, and its bf16-Dst reload saving priced 0.9 us vs 10.8 measured
+  (§2.24 ISR-7). The transposed A/B (§2.24 ISR-7) shows the same: an all-NoC1 (transposed) output is priced 2-8 % over,
+  so the planner leaves transposed plans that measure faster (gdn_inproj bf16 HiFi4 M=1024 +7.0 %, lm_head / tiny /
+  gdn_out / qsa_merged +0.5..+2.2 %). In every config here the busiest resource is a link (1.5-1.7 x the busiest door's
+  pages), priced at the door's 45.8 cycles per page; the flit model passes 42-44 there. A closed form of the flit
+  model (link and door rates per VC side, the subblock pacing) is open; these regressions vs the old pricing are ISR-7a.
+- **ISR-7b: the reload's own price.** In situ the fp32 reload costs 5.2 k / 13.7 k / 13.4 k cycles at 24 / 70 / 78
+  tiles vs RELOAD_PTS' 3.2 k / 10.4 k / 11.6 k (lab points, MEAS_cp s4; above 32 tiles extrapolated), and the regular
+  blocks are 3-4 % over; the bf16 reload is priced as fp32 - 113 per tile, so both formats carry the same absolute
+  error.
 - **ISR-4: the swap variant with small strided pieces.** kv512_bf4 k2 swap (weights on NoC1) measures 10.89 vs 9.05
   unswapped and the model priced it 8.14 with REQ_A_RD on NoC1; NoC1 reads keep REQ_A_CYC 5 (no NoC1 measurement).
 
