@@ -18,6 +18,7 @@ import json
 
 import torch
 
+import ttnn
 from models.autoports.qwen_qwen4_35b_a3b.tests.test_generator_e2e import GROOT, Alloc, Req, prefill, specs
 from models.autoports.qwen_qwen4_35b_a3b.tt import gen_core as GC
 from models.autoports.qwen_qwen4_35b_a3b.tt.generator import Qwen4Generator
@@ -28,6 +29,50 @@ def kl_top1(lg, gold):
     lg, gold = lg.float()[: gold.numel()], gold.float()
     lp, lq = torch.log_softmax(gold, -1), torch.log_softmax(lg, -1)
     return float((lp.exp() * (lp - lq)).sum()), int(lg.argmax()), int(gold.argmax())
+
+
+def snapshot(gen, max_elems=1 << 23):
+    """checksums (sum, abs sum per chip, fp64) of every decode-program io tensor except the per-step state (GDN / QSA
+    caches, decode rows, stream, PLE ring / step); tensors over max_elems per chip are skipped (counted)"""
+    st, ds = gen.state, gen.ds
+    skip = {id(st.decode.t), id(ds.stream.r)}
+    if getattr(ds.stream, "mm", None) is not None:
+        skip.add(id(ds.stream.mm))
+    for v in st.gdn.values():
+        skip |= {id(x) for x in v}
+    for v in st.qsa.values():
+        skip |= {id(x) for x in v.values() if hasattr(x, "memory_config")}
+    for nm in ("ring", "step"):
+        if hasattr(gen.ple, nm):
+            skip.add(id(getattr(gen.ple, nm)))
+    out, seen, big = {}, set(), 0
+    for i, p in enumerate(ds.programs):
+        for j, t in enumerate(p.io):
+            if id(t) in seen or id(t) in skip or not hasattr(t, "memory_config"):
+                continue
+            seen.add(id(t))
+            try:
+                dts = ttnn.get_device_tensors(t)
+                # large tensors (expert banks, PLE table, LM head): only in the first 3 / last 2 programs (PosSync, layer 0,
+                # PLE / layer 1 ... head), up to 32x the limit
+                n_p = len(ds.programs)
+                cap = max_elems * 32 if (i < 3 or i >= n_p - 2) else max_elems
+                if int(dts[0].volume()) > cap:
+                    big += 1
+                    continue
+                cs = []
+                for d in dts:
+                    x = ttnn.to_torch(d).double()
+                    cs.append((float(x.sum()), float(x.abs().sum())))
+                bt = "L1" if t.memory_config().buffer_type == ttnn.BufferType.L1 else "DRAM"
+                out[id(t)] = (i, j, bt, tuple(t.shape), str(t.dtype), cs)
+            except Exception as e:  # noqa: BLE001
+                out[id(t)] = (i, j, "?", (), str(e)[:60], None)
+    return out, big
+
+
+def changed(a, b):
+    return {k for k in a if k in b and a[k][5] != b[k][5]}
 
 
 def main():
@@ -74,13 +119,26 @@ def main():
             ds.set_input = orig_set_input
             print(f"[gengold] {mode}: " + " | ".join(out))
 
+        S0, big = snapshot(gen)
+        print(f"[gengold] probe: {len(S0)} decode io tensors checksummed ({big} larger ones skipped)")
         # the golden state's pages: the request's page table (slot 0) as the device block table
         gen._set_bt_rows({0: pt[0]})
         run("A no prefill, embed stream ", False)
         run("B no prefill, golden stream", True)
+        S1, _ = snapshot(gen)
         cuts = list(range(0, P, GC.VB)) + [P]
         for s, e in zip(cuts[:-1], cuts[1:]):
             lg = prefill(gen, 1, r, 0, s, e, final=e == P)
+        S2, _ = snapshot(gen)
+        dec, pf = changed(S0, S1), changed(S1, S2)
+        print(f"[gengold] probe: changed by decode steps (S0->S1) {len(dec)}, by one prefill (S1->S2) {len(pf)}, "
+              f"by the prefill only {len(pf - dec)}")  # fmt: skip
+        for k in sorted(pf - dec, key=lambda k: S2[k][:2]):
+            i, j, bt, shp, dt, cs = S2[k]
+            print(f"[gengold]   prefill-only change: program {i} io {j} {bt} {shp} {dt} sum {S1[k][5][0]} -> {cs[0]}")
+        for k in sorted(pf & dec, key=lambda k: S2[k][:2]):
+            i, j, bt, shp, dt, _ = S2[k]
+            print(f"[gengold]   changed by both: program {i} io {j} {bt} {shp} {dt}")
         kl, t1, g1 = kl_top1(lg.flatten(), fin["logits"][0])
         print(f"[gengold] prefill logits at {P - 1}: KL {kl:.4f} top-1 {t1}/{g1}")
         run("C after prefill, embed stream ", False)
