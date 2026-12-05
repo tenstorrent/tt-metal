@@ -6,8 +6,14 @@
 
 The service loads the class by import path (`models.experimental.kimi_k3_moonvit_v2.service.media:KimiK3Media`),
 builds it with the checkpoint's config.json and calls only the members below. The media key, the store, request
-limits, image decoding and batching belong to the service; this module enforces only the model's own rules, in
-`prepare`.
+limits, image and video decoding and batching belong to the service; this module enforces only the model's own rules,
+in `prepare`.
+
+Two kinds of media: an image (`K3Image`), resized to `in_patch_limit` patches, and a video (`K3Video`), whose
+decoded frames are sampled, resized to `in_patch_limit_each_frame` patches each and grouped in chunks of up to 4 frames
+(`tt/video_prep.py`). The kind decides the resize: a frame is resized to a quarter of an image's patches, so the item
+carries its kind as its type, not as the shape of its pixels. A video is one item: one prompt, one slot, every chunk's
+tokens back to back.
 
 The encoder runs on a (1, 4) ring of Blackhole chips, since attention is ring attention. Every image is padded to
 `max_patches` (73,728) patch rows and `logical_n` is a device tensor, so one encoder trace captured in `load` (patch
@@ -22,7 +28,7 @@ ttnn is imported only where the chips are used, in `device_params` and `load`: `
 seeded stand-in embeddings and use no chip, so the service and the prefill side can be tested without a ring.
 
 The constructor loads Kimi's own tokenizer (`tokenizer_source`; it needs `transformers` and `tiktoken`), which
-`expansion` uses to tokenize each image's prompt. Each source is loaded once per process.
+`expansion` uses to tokenize each item's prompt. Each source is loaded once per process.
 
 The service must not call `load`, `encode` or `close` from several threads at once: they share the device inputs and
 the captured traces.
@@ -45,6 +51,7 @@ from models.experimental.kimi_k3_moonvit_v2.reference.checkpoint import CHECKPOI
 from models.experimental.kimi_k3_moonvit_v2.service import format as media_format
 from models.experimental.kimi_k3_moonvit_v2.tt.image_prep import resize_array
 from models.experimental.kimi_k3_moonvit_v2.tt.model_config import RING_SIZE, MoonViTConfig
+from models.experimental.kimi_k3_moonvit_v2.tt.video_prep import video_chunks
 
 if TYPE_CHECKING:
     from models.experimental.kimi_k3_moonvit_v2.tt.trace import ModelTraces
@@ -76,9 +83,7 @@ def load_tokenizer(source: str):
 class K3Image:
     pixels: np.ndarray
     """Resized and padded RGB image, uint8 [height, width, 3]; height and width are multiples of 28. encode
-    normalizes it and cuts it into patches straight into the device inputs (`TT_MoonViT_Vision_Model.prepare_image`).
-    encode also takes a video chunk of t such frames, uint8 [t, height, width, 3], whose t frames are averaged into
-    one token per 28x28 px; prepare makes images only."""
+    normalizes it and cuts it into patches straight into the device inputs (`TT_MoonViT_Vision_Model.prepare_image`)."""
     grid_h: int
     """Image-token rows: height / 28 (14x14 patches merged 2x2)."""
     grid_w: int
@@ -91,6 +96,48 @@ class K3Image:
     @property
     def n_tokens(self) -> int:
         return self.grid_h * self.grid_w
+
+    @property
+    def grids(self) -> tuple[np.ndarray, ...]:
+        """The pixels of each grid encode runs: the image alone."""
+        return (self.pixels,)
+
+
+@dataclass(frozen=True)
+class K3Video:
+    chunks: tuple[np.ndarray, ...]
+    """The video's chunks (`tt/video_prep.py:video_chunks`), each the resized and padded RGB frames of one grid,
+    uint8 [t, height, width, 3] with t from 1 to 4 (only the last chunk may have fewer than 4), all of one size, height
+    and width multiples of 28. encode runs each chunk as one grid; its t frames are averaged into one token per
+    28x28 px."""
+    timestamps: tuple[str, ...]
+    """Each chunk's start time, `hh:mm:ss.fff`, which the prompt puts before the chunk's tokens (expansion)."""
+    grid_h: int
+    """Token rows of each chunk: a frame's height / 28."""
+    grid_w: int
+    """Token columns of each chunk: a frame's width / 28."""
+    width: int
+    """Width in pixels of the frames given to prepare, before the resize. The prompt states it (expansion)."""
+    height: int
+    """Height in pixels of the frames given to prepare, before the resize."""
+
+    @property
+    def chunk_tokens(self) -> int:
+        return self.grid_h * self.grid_w
+
+    @property
+    def n_tokens(self) -> int:
+        return len(self.chunks) * self.chunk_tokens
+
+    @property
+    def grids(self) -> tuple[np.ndarray, ...]:
+        """The pixels of each grid encode runs: one per chunk, whose rows follow each other in the slot."""
+        return self.chunks
+
+
+K3Item = K3Image | K3Video
+# The stored value's kind of each item type (`service/format.py`).
+KIND_OF = {K3Image: "image", K3Video: "video"}
 
 
 def _clear_frames(error: BaseException) -> None:
@@ -108,10 +155,12 @@ def _clear_frames(error: BaseException) -> None:
         pending += [error.__cause__, error.__context__]
 
 
-def _stub_rows(item: K3Image, hidden: int) -> np.ndarray:
+def _stub_rows(item: K3Item, hidden: int) -> np.ndarray:
     """Stand-in embeddings for item, seeded by its pixels: bf16 bits as uint16, [n_tokens, hidden]."""
-    digest = hashlib.sha256(np.asarray(item.pixels.shape).tobytes() + item.pixels.tobytes()).digest()
-    seed = int.from_bytes(digest[:8], "little")
+    digest = hashlib.sha256()
+    for grid in item.grids:
+        digest.update(np.asarray(grid.shape).tobytes() + grid.tobytes())
+    seed = int.from_bytes(digest.digest()[:8], "little")
     rows = torch.randn(item.n_tokens, hidden, generator=torch.Generator().manual_seed(seed)) * 0.02
     return rows.to(torch.bfloat16).view(torch.uint16).numpy()
 
@@ -150,9 +199,10 @@ class KimiK3Media:
         # Raises for a vision_config that is not MoonViT-V2.
         self.config = MoonViTConfig.from_hf_config(hf_config)
         self.hidden = self.config.text_hidden_size
-        # <|media_pad|>: the frontend renders the chat with one <|media_pad|> per image as its image_prompts, so each
-        # image arrives as this one token. expansion replaces it with the image's whole prompt.
-        self.placeholder_token_ids = {"image": hf_config["media_placeholder_token_id"]}
+        # <|media_pad|>: the frontend renders the chat with one <|media_pad|> per image or video as its media prompts,
+        # so each item arrives as this one token. expansion replaces it with the item's whole prompt.
+        pad = hf_config["media_placeholder_token_id"]
+        self.placeholder_token_ids = {"image": pad, "video": pad}
         # Loaded here, not in load: the service also calls expansion in processes that never load the encoder.
         source = tokenizer_source()
         self.tokenizer = load_tokenizer(source)
@@ -167,15 +217,30 @@ class KimiK3Media:
         self._traces: ModelTraces | None = None
         self._stub = False
 
-    def prepare(self, kind: str, media: np.ndarray) -> K3Image:
-        """Resize and pad one image on the CPU as HF's processor does, bit for bit (`tt/image_prep.py:resize_array`).
-        encode does the rest of HF's processing (normalize, patchify), so the item stays uint8 and pickles small.
+    def prepare(self, kind: str, media: np.ndarray, fps: float | None = None) -> K3Item:
+        """Resize and pad one image or one video's frames on the CPU; encode does the rest (normalize, patchify), so
+        the item stays uint8 and pickles small.
 
-        media: non-empty uint8 RGB [height, width, 3], any size: the largest grid HF's resize makes (67,320
-        patches) fits the device's 73,728 rows.
+        kind "image": media is non-empty uint8 RGB [height, width, 3], any size, resized as HF's processor does, bit
+        for bit (`tt/image_prep.py:resize_array`): the largest grid it makes (67,320 patches) fits the device's 73,728
+        rows. fps must be None.
+
+        kind "video": media is the video's decoded frames, non-empty uint8 RGB [N, height, width, 3], and fps their
+        frame rate. The frames are sampled at up to 8 a second, each resized to 16,384 patches (fewer frames if the
+        video is over 655,360 patches) and grouped in chunks of up to 4 (`tt/video_prep.py:video_chunks`); each chunk
+        fits the device's rows as one grid.
         """
         if kind not in self.placeholder_token_ids:
             raise ValueError(f"Kimi-K3 does not accept {kind}")
+        if kind == "video":
+            if fps is None:
+                raise ValueError("a video needs its frame rate, fps")
+            chunks, timestamps, plan = video_chunks(media, fps, self.config)
+            height, width = media.shape[1:3]
+            grid_h, grid_w = plan.frame.grid_h // 2, plan.frame.grid_w // 2
+            return K3Video(tuple(chunks), tuple(timestamps), grid_h, grid_w, width, height)
+        if fps is not None:
+            raise ValueError(f"fps is for a video, got fps={fps} for an image")
         # TODO(#66023): Kimi-K3's reference handles non-RGB images (alpha onto a chessboard, after the resize), which
         # an RGB array can't reproduce. Either the service does it, or this interface takes alpha or the original image.
         pixels = resize_array(media, self.config)  # raises for anything but a non-empty uint8 RGB array
@@ -183,11 +248,19 @@ class KimiK3Media:
         height, width = media.shape[:2]
         return K3Image(pixels, pixels.shape[0] // fh, pixels.shape[1] // fw, width, height)
 
-    def expansion(self, item: K3Image) -> list[tuple[int, int]]:
-        """The tokens that replace the image's one <|media_pad|>: the prompt HF's processor gives the image
-        (`reference/kimi_k3_vision_processing.py:make_image_prompt`, with the size before the resize), tokenized by
-        Kimi's tokenizer, with its one <|media_pad|> repeated once per embedding, as the model widens it
-        (`_merge_input_ids_with_image_features`). Only the pads get embeddings."""
+    def expansion(self, item: K3Item) -> list[tuple[int, int]]:
+        """The tokens that replace the item's one <|media_pad|>; only the pads get embeddings.
+
+        An image: the prompt HF's processor gives it (`reference/kimi_k3_vision_processing.py:make_image_prompt`, with
+        the size before the resize), tokenized by Kimi's tokenizer, with its one <|media_pad|> repeated once per
+        embedding, as the model widens it (`_merge_input_ids_with_image_features`).
+
+        A video: `<|media_begin|>video WxH<|media_content|>` (the size before the resize), then for each chunk its
+        start time and one <|media_pad|> per embedding, then `<|media_end|>`, each piece tokenized on its own: the
+        layout SGLang matches to Moonshot's hosted K3 (`_k3_video_prompt_ids`). Moonshot has published no K3 video
+        prompt of its own."""
+        if isinstance(item, K3Video):
+            return self._video_expansion(item)
         from models.experimental.kimi_k3_moonvit_v2.reference.kimi_k3_vision_processing import KimiK3VisionProcessor
 
         pad = self.placeholder_token_ids["image"]
@@ -197,7 +270,21 @@ class KimiK3Media:
         at = ids.index(pad)
         return [*((t, 1) for t in ids[:at]), (pad, item.n_tokens), *((t, 1) for t in ids[at + 1 :])]
 
-    def stored_nbytes(self, item: K3Image) -> int:
+    def _video_expansion(self, item: K3Video) -> list[tuple[int, int]]:
+        pad = self.placeholder_token_ids["video"]
+
+        def tokens(text: str) -> list[tuple[int, int]]:
+            ids = self.tokenizer.encode(text)
+            if pad in ids:
+                raise ValueError(f"{text!r} tokenizes to a <|media_pad|>: {ids}")
+            return [(t, 1) for t in ids]
+
+        out = tokens(f"<|media_begin|>video {item.width}x{item.height}<|media_content|>")
+        for timestamp in item.timestamps:
+            out += [*tokens(timestamp), (pad, item.chunk_tokens)]
+        return out + tokens("<|media_end|>")
+
+    def stored_nbytes(self, item: K3Item) -> int:
         return media_format.stored_nbytes(item.n_tokens, self.hidden)
 
     def load(self, mesh_device, weights_path: str, kind: str, options: dict) -> None:
@@ -212,9 +299,10 @@ class KimiK3Media:
         - `stub_embeddings` (optional, bool): encode writes seeded stand-in embeddings; mesh_device and weights_path
           are not used.
 
-        Raises ValueError before ttnn is imported for another kind, bad options, a weights_path that is not a folder or
-        a mesh_device of None; RuntimeError for a second load before close. A failed load frees what it put on the
-        chips before it raises.
+        One load serves both kinds: kind is "image" or "video", and encode then takes items of either. Raises
+        ValueError before ttnn is imported for another kind, bad options, a weights_path that is not a folder or a
+        mesh_device of None; RuntimeError for a second load before close. A failed load frees what it put on the chips
+        before it raises.
         """
         if kind not in self.placeholder_token_ids:
             raise ValueError(f"Kimi-K3 does not accept {kind}")
@@ -255,17 +343,18 @@ class KimiK3Media:
             gc.collect()
             raise
 
-    def encode(self, items: list[K3Image], out: list[memoryview]) -> None:
-        """Write each item's stored value into its slot in out: format.Header("image"), then its bf16 embeddings.
+    def encode(self, items: list[K3Item], out: list[memoryview]) -> None:
+        """Write each item's stored value into its slot in out: a format.Header of its kind ("image" or "video"),
+        then its bf16 embeddings, a video's chunk after chunk.
 
         out holds one slot per item: a writable, C-contiguous memoryview of `stored_nbytes(item)` bytes, in any format.
-        Every slot is checked (writable, C-contiguous, the right size) before anything is written. encode normalizes
-        and patchifies each image on the CPU straight into the device inputs (`TT_MoonViT_Vision_Model.prepare_image`;
-        the position embeddings and RoPE tables are rebuilt and copied only when the grid differs from the previous
-        image's), replays the encoder trace and the merge-and-project trace of the item's frame count, then the rows of
-        the chips that hold them are copied straight into the slot (`TT_MoonViT_Vision_Model.read_output`); the waits
-        on the chips release the GIL. A video chunk item gets the same header as an image for now: the stored format has
-        no video kind yet. If encode raises, the caller must not use the slots of that call.
+        Every slot is checked (writable, C-contiguous, the right size) before anything is written. For each grid (an
+        image, or each chunk of a video), encode normalizes and patchifies it on the CPU straight into the device
+        inputs (`TT_MoonViT_Vision_Model.prepare_image`; the position embeddings and RoPE tables are rebuilt and copied
+        only when the grid differs from the previous one), replays the encoder trace and the merge-and-project trace of
+        the grid's frame count, then the rows of the chips that hold them are copied straight into the grid's rows of
+        the slot (`TT_MoonViT_Vision_Model.read_output`); the waits on the chips release the GIL. If encode raises, the
+        caller must not use the slots of that call.
 
         Raises ValueError for a slot that is read-only, not C-contiguous or of the wrong size, and RuntimeError before
         load or after close.
@@ -280,22 +369,24 @@ class KimiK3Media:
             size = self.stored_nbytes(item)
             if buf.nbytes != size:
                 raise ValueError(
-                    f"a slot of {buf.nbytes} B for an image of {item.n_tokens} tokens, which needs {size} B"
+                    f"a slot of {buf.nbytes} B for an {KIND_OF[type(item)]} of {item.n_tokens} tokens, which needs"
+                    f" {size} B"
                 )
         if not self._stub and self._traces is None:
             raise RuntimeError("encode before load, or after close")
         for item, buf in zip(items, out):
             buf = buf.cast("B")  # the header and the rows are at byte offsets, whatever the slot's format
-            # TODO: write a video header for a video chunk item (pixels [t, H, W, 3]) once the stored format has a video
-            # kind (`service/format.py`, KINDS); until then a chunk's value is stored as an image's.
-            media_format.Header("image").write(buf)
+            media_format.Header(KIND_OF[type(item)]).write(buf)
             rows = media_format.embeddings(buf, self.hidden)
             if self._stub:
                 rows[:] = _stub_rows(item, self.hidden)
                 continue
             try:
-                frames = self._model.prepare_image(item.pixels)["frames"]
-                self._model.read_output(self._traces.replay(frames), rows)
+                # Every grid of an item has the same token count: each fills the next rows.
+                n = item.n_tokens // len(item.grids)
+                for i, grid in enumerate(item.grids):
+                    frames = self._model.prepare_image(grid)["frames"]
+                    self._model.read_output(self._traces.replay(frames), rows[i * n : (i + 1) * n])
             except BaseException as error:
                 _clear_frames(error)  # so that close, while the caller holds the error, frees the device tensors
                 raise

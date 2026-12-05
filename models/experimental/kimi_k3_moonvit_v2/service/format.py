@@ -13,7 +13,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-KINDS = ("image",)
+KINDS = ("image", "video")
 _HEADER = struct.Struct("<B15x")  # kind, padded so the rows stay 16-byte aligned
 _BF16_BYTES = 2
 
@@ -40,8 +40,9 @@ def stored_nbytes(n_tokens: int, hidden: int) -> int:
 
 
 def embeddings(buf: memoryview, hidden: int) -> np.ndarray:
-    """[n_tokens, hidden] view of the rows after the header as bf16 bit patterns (uint16). Row i is the i-th image
-    token's. `buf` must be a byte memoryview (format "B"): `len` counts elements."""
+    """[n_tokens, hidden] view of the rows after the header as bf16 bit patterns (uint16). Row i is the i-th media
+    token's: an image's, or a video's, its chunks one after another. `buf` must be a byte memoryview (format "B"):
+    `len` counts elements."""
     rows = buf[_HEADER.size :]
     if not len(rows) or len(rows) % (hidden * _BF16_BYTES):
         raise ValueError(f"stored value of {len(buf)} B is not a header and whole bf16 rows of width {hidden}")

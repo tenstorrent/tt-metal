@@ -1,0 +1,114 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+
+# SPDX-License-Identifier: Apache-2.0
+
+"""CPU: `tt.video_prep` (a video's decoded frames -> sampled, resized chunks and their start times) against the plan
+SGLang checks against Moonshot's hosted K3 estimator, and its frame resize against `image_prep`'s."""
+
+from __future__ import annotations
+
+import math
+
+import numpy as np
+import pytest
+
+from models.experimental.kimi_k3_moonvit_v2.tt import image_prep, video_prep
+
+
+# Clips whose token counts Moonshot's hosted K3 estimator gave (SGLang's test_kimi_k3_video_plan_matches_hosted_api):
+# (width, height, source frames, fps) -> (frames sampled, tokens per chunk).
+HOSTED = {
+    (448, 448, 120, 30.0): (32, 256),  # 8 frames a second, not the source's 30
+    (1920, 1088, 1800, 30.0): (60, 2691),  # over in_patch_limit_video: full-size frames, fewer of them
+}
+
+
+@pytest.mark.parametrize("clip", HOSTED, ids=[f"{w}x{h}_{n}f_{fps:g}fps" for w, h, n, fps in HOSTED])
+def test_plan_matches_hosted_api(config, clip):
+    width, height, num_frames, fps = clip
+    frames, chunk_tokens = HOSTED[clip]
+    plan = video_prep.plan_video(num_frames, fps, width, height, config)
+    assert len(plan.indices) == frames
+    assert (plan.indices[0], plan.indices[-1]) == (0, num_frames - 1)
+    assert plan.chunk_tokens == chunk_tokens
+    assert [len(c) for c in plan.chunks] == [4] * (frames // 4) + ([frames % 4] if frames % 4 else [])
+
+
+def test_plan_samples_every_frame_under_the_sample_rate(config):
+    """A source slower than 8 fps keeps every frame."""
+    plan = video_prep.plan_video(10, 4.0, 56, 84, config)
+    assert plan.indices == tuple(range(10))
+    assert [len(c) for c in plan.chunks] == [4, 4, 2]
+
+
+def test_plan_budget_keeps_the_frame_size(config):
+    """Over in_patch_limit_video, the frames keep their size and fewer are sampled, within the budget."""
+    plan = video_prep.plan_video(3000, 30.0, 3840, 2160, config)
+    p = config.patch_size
+    frame_patches = math.ceil(plan.frame.new_w / p) * math.ceil(plan.frame.new_h / p)
+    assert plan.frame == image_prep.resize_plan(3840, 2160, video_prep.frame_config(config))
+    assert len(plan.indices) == 655360 // frame_patches
+    assert len(plan.indices) * frame_patches <= 655360
+
+
+@pytest.mark.parametrize(
+    "frame,fps,expected",
+    [
+        (0, 30.0, "00:00:00.000"),
+        (4, 8.0, "00:00:00.500"),
+        (1, 30.0, "00:00:00.033"),  # 33,333 us, rounded down to the ms
+        (2, 3.0, "00:00:00.666"),
+        (3600 * 30 + 15, 30.0, "01:00:00.500"),
+        (61 * 25, 25.0, "00:01:01.000"),
+    ],
+)
+def test_format_timestamp(frame, fps, expected):
+    assert video_prep.format_timestamp(frame, fps) == expected
+
+
+def test_video_chunks_resize_each_frame_as_an_image_at_the_frame_limit(config):
+    """Each chunk is its frames, each resized and padded as image_prep resizes an image at the per-frame limit, bit for
+    bit; each chunk's start time is its first frame's."""
+    frames = np.random.default_rng(0).integers(0, 256, (10, 200, 300, 3), dtype=np.uint8)
+    chunks, timestamps, plan = video_prep.video_chunks(frames, 10.0, config)
+    assert plan.indices == (0, 1, 3, 4, 5, 6, 8, 9)  # 8 of 10 frames at 8 fps
+    assert [c.shape[0] for c in chunks] == [4, 4]
+    assert timestamps == ["00:00:00.000", "00:00:00.500"]
+    resize = video_prep.frame_config(config)
+    for chunk, indices in zip(chunks, plan.chunks):
+        for frame, i in zip(chunk, indices):
+            assert np.array_equal(frame, image_prep.resize_array(frames[i], resize))
+    assert chunks[0].shape[1:] == (plan.frame.grid_h * 14, plan.frame.grid_w * 14, 3)
+
+
+def test_video_chunks_last_chunk_is_shorter(config):
+    frames = np.zeros((7, 56, 84, 3), np.uint8)
+    chunks, timestamps, _ = video_prep.video_chunks(frames, 8.0, config)
+    assert [c.shape[0] for c in chunks] == [4, 3]
+    assert timestamps == ["00:00:00.000", "00:00:00.500"]
+
+
+def test_frames_resize_to_a_quarter_of_an_image(config):
+    """The same 4K picture: as an image it keeps 156x276 patches, as a video frame it shrinks to 98x172."""
+    picture = np.zeros((2160, 3840, 3), np.uint8)
+    chunks, _, plan = video_prep.video_chunks(picture[None], 30.0, config)
+    assert (plan.frame.grid_h, plan.frame.grid_w) == (98, 172)
+    assert chunks[0].shape == (1, 98 * 14, 172 * 14, 3)
+    image = image_prep.resize_plan(3840, 2160, config)
+    assert (image.grid_h, image.grid_w) == (156, 276)
+
+
+@pytest.mark.parametrize(
+    "frames,fps,message",
+    [
+        (np.zeros((0, 28, 28, 3), np.uint8), 8.0, "non-empty"),
+        (np.zeros((28, 28, 3), np.uint8), 8.0, r"\[N, height, width, 3\]"),
+        (np.zeros((2, 28, 28, 3), np.float32), 8.0, "uint8"),
+        (np.zeros((2, 28, 28, 4), np.uint8), 8.0, "RGB"),
+        (np.zeros((2, 28, 28, 3), np.uint8), 0.0, "positive frame rate"),
+        (np.zeros((2, 28, 28, 3), np.uint8), float("nan"), "positive frame rate"),
+    ],
+)
+def test_video_chunks_rejects(config, expect_error, frames, fps, message):
+    with expect_error(ValueError, message):
+        video_prep.video_chunks(frames, fps, config)

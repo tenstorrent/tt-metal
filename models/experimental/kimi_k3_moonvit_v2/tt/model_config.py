@@ -39,6 +39,12 @@ MAX_PROCESSOR_PATCHES = 67320
 # larger than the largest image.
 IN_PATCH_LIMIT_EACH_FRAME = 16384
 TEMPORAL_MERGE_KERNEL_SIZE = 4
+# The rest of the processor's video keys (`preprocessor_config.json`; `tt/video_prep.py`): a video's patch budget,
+# the rate frames are sampled at, the frame cap (none) and how each chunk's start time is written.
+IN_PATCH_LIMIT_VIDEO = 655360
+SAMPLE_FPS = 8.0
+MAX_NUM_FRAMES_EACH_VIDEO = None
+TIMESTAMP_MODE = "hh:mm:ss.fff"
 MAX_FRAME_PATCHES = 17856
 MAX_CHUNK_PATCHES = TEMPORAL_MERGE_KERNEL_SIZE * MAX_FRAME_PATCHES  # 71,424
 # The layout the model targets: the padded sequence, RING_MAX_PATCHES rows, split over a ring of

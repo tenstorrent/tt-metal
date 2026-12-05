@@ -22,6 +22,10 @@ from models.experimental.kimi_k3_moonvit_v2.tt import host_prep, image_prep
 from models.experimental.kimi_k3_moonvit_v2.tt.model_config import (
     IN_PATCH_LIMIT,
     IN_PATCH_LIMIT_EACH_FRAME,
+    IN_PATCH_LIMIT_VIDEO,
+    MAX_NUM_FRAMES_EACH_VIDEO,
+    SAMPLE_FPS,
+    TIMESTAMP_MODE,
     MAX_CHUNK_PATCHES,
     MAX_FRAME_PATCHES,
     MAX_PROCESSOR_PATCHES,
@@ -275,6 +279,10 @@ def test_preprocessor_defaults(config, media_proc_cfg):
     assert config.in_patch_limit == media_proc_cfg["in_patch_limit"]
     assert IN_PATCH_LIMIT_EACH_FRAME == media_proc_cfg["in_patch_limit_each_frame"]
     assert TEMPORAL_MERGE_KERNEL_SIZE == media_proc_cfg["temporal_merge_kernel_size"]
+    assert IN_PATCH_LIMIT_VIDEO == media_proc_cfg["in_patch_limit_video"]
+    assert SAMPLE_FPS == media_proc_cfg["sample_fps"]
+    assert MAX_NUM_FRAMES_EACH_VIDEO == media_proc_cfg["max_num_frames_each_video"]
+    assert TIMESTAMP_MODE == media_proc_cfg["timestamp_mode"]
     assert config.patch_size == media_proc_cfg["patch_size"]
     assert config.max_side_patches == media_proc_cfg["patch_limit_on_one_side"]
     m = media_proc_cfg["merge_kernel_size"]

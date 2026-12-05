@@ -4,9 +4,9 @@
 
 """Device: the Kimi-K3 media module's load, encode and close on the ring, as the encoder service calls them, against
 the fp32 reference. Images of different sizes go through the one encoder trace and the merge-and-project trace of one
-frame, video chunks of 2 to 4 frames through the same encoder trace and the merge-and-project trace of their frame
-count, and encode's read (untilized on the chips, each chip's rows copied into the slot) matches the untraced forward
-gathered on the host bit for bit."""
+frame; videos are chunked, and each chunk of 2 to 4 frames goes through the same encoder trace and the
+merge-and-project trace of its frame count into its rows of the video's slot. encode's read (untilized on the chips,
+each chip's rows copied into the slot) matches the untraced forward gathered on the host bit for bit."""
 
 from __future__ import annotations
 
@@ -21,7 +21,7 @@ import ttnn
 
 from models.experimental.kimi_k3_moonvit_v2.reference.checkpoint import checkpoint_path
 from models.experimental.kimi_k3_moonvit_v2.service import format as media_format
-from models.experimental.kimi_k3_moonvit_v2.service.media import K3Image, KimiK3Media
+from models.experimental.kimi_k3_moonvit_v2.service.media import KIND_OF, KimiK3Media
 from models.experimental.kimi_k3_moonvit_v2.tests.common import (
     MEDIA_CONFIG,
     REAL,
@@ -31,6 +31,7 @@ from models.experimental.kimi_k3_moonvit_v2.tests.common import (
     SYNTHETIC,
     assert_quality,
     assert_same_as_untraced,
+    quality,
     random_array,
 )
 from models.experimental.kimi_k3_moonvit_v2.tests.goldens import to_fp32
@@ -40,11 +41,26 @@ SHARD = "model-00001-of-00001.safetensors"
 # (height, width) in pixels: 4 x 6 and 10 x 4 patches after the padding, so the second image has a grid the trace
 # was not captured with; then the first again, which must not keep any of the second's rows.
 IMAGES = [(56, 84), (130, 50), (56, 84)]
-# Video chunks, (t, height, width) in pixels (multiples of 28: chunks are built resized), after the image IMAGES[1]:
-# every frame count, two of them on that image's 10 x 4 grid, so only the frame count changes, and one on a grid of its
-# own. Not 4 x 6 patches: on two frames of noise that small, the fp32 reference is so sensitive that the bf16 reference
-# is 40% off it (the device 13%); every other grid tried was within 0.6-4.4%.
-CHUNKS = [(2, 140, 56), (4, 112, 84), (3, 140, 56)]
+# Videos, (frames, height, width) in pixels at 8 fps, so every frame is sampled, after the image IMAGES[1]: 7 frames on
+# that image's 10 x 4 grid, so only the frame count changes (chunks of 4 and 3), then 6 on a grid of their own (4 and
+# 2).
+VIDEOS = [(7, 140, 56), (6, 112, 84)]
+VIDEO_FPS = 8.0
+# Relative RMSE of a video chunk against the fp32 reference, or the bf16 reference's own if that is larger. On a few
+# small chunks of noise frames the fp32 reference is so sensitive that the bf16 reference is 27-40% off it (the device
+# 9-13%, and within 0.6% on the chunks around them); the device is then held to the bf16 reference's error.
+VIDEO_RELATIVE_RMSE = 0.07
+
+
+def check_chunk_rows(media, reference, golden_model, chunk: np.ndarray, rows: torch.Tensor, label: str) -> None:
+    """A chunk's rows of the slot against the fp32 reference on that chunk, within VIDEO_RELATIVE_RMSE or the bf16
+    reference's own relative RMSE there."""
+    pixel_values, grid_thws = pixels_to_patches(chunk, media.config)
+    with torch.no_grad():
+        (golden,) = golden_model(pixel_values, grid_thws)
+        (bf16,) = reference(pixel_values.bfloat16(), grid_thws)
+    bound = max(VIDEO_RELATIVE_RMSE, quality(golden, bf16)["relative_rmse"])
+    assert_quality(golden, rows, relative_rmse=bound, label=label)
 
 
 def write_checkpoint(reference, directory) -> str:
@@ -55,28 +71,23 @@ def write_checkpoint(reference, directory) -> str:
     return str(directory)
 
 
-def chunk_item(t: int, height: int, width: int, seed: int) -> K3Image:
-    """A video chunk item of t random frames, as encode takes it (prepare makes images only)."""
-    frames = np.stack([random_array(height, width, seed=seed * 10 + f) for f in range(t)])
-    return K3Image(frames, height // 28, width // 28, width, height)
-
-
-def encode(media: KimiK3Media, array: np.ndarray | K3Image):
-    item = array if isinstance(array, K3Image) else media.prepare("image", array)
+def encode(media: KimiK3Media, media_or_item):
+    """Encode an image array (prepared here) or a prepared item; returns the item, its stored value and its rows."""
+    item = media.prepare("image", media_or_item) if isinstance(media_or_item, np.ndarray) else media_or_item
     buf = memoryview(bytearray(media.stored_nbytes(item)))
     media.encode([item], [buf])
-    assert media_format.Header.read(buf).kind == "image"
+    assert media_format.Header.read(buf).kind == KIND_OF[type(item)]
     rows = torch.from_numpy(media_format.embeddings(buf, media.hidden).copy()).view(torch.bfloat16)
     return item, bytes(buf), rows
 
 
-def untraced_gather(media: KimiK3Media, item) -> torch.Tensor:
-    """The untraced forward, gathered on the host with `gather_output`: what encode's traced replay and
-    `read_output` must match."""
+def untraced_gather(media: KimiK3Media, pixels: np.ndarray, n_tokens: int) -> torch.Tensor:
+    """The untraced forward on one grid (an image, or a video chunk), gathered on the host with `gather_output`:
+    what encode's traced replay and `read_output` must match."""
     model = media._model
-    out = model(**model.prepare_inputs(*pixels_to_patches(item.pixels, model.config)))
+    out = model(**model.prepare_inputs(*pixels_to_patches(pixels, model.config)))
     try:
-        return model.gather_output(out, logical_n=item.n_tokens).to(torch.bfloat16)
+        return model.gather_output(out, logical_n=n_tokens).to(torch.bfloat16)
     finally:
         ttnn.deallocate(out)
 
@@ -94,7 +105,8 @@ def test_load_encode_close(mesh_device, sp_axis, num_links, weights, reference, 
         values = []
         for hw in IMAGES:
             array = random_array(*hw)
-            old = untraced_gather(media, media.prepare("image", array))
+            prepared = media.prepare("image", array)
+            old = untraced_gather(media, prepared.pixels, prepared.n_tokens)
             item, value, rows = encode(media, array)
             values.append(value)
             assert rows.shape == (item.n_tokens, media.hidden)
@@ -122,9 +134,10 @@ def test_load_encode_close(mesh_device, sp_axis, num_links, weights, reference, 
 @RING_TRACE
 @SYNTHETIC
 @REAL
-def test_encode_video_chunks(mesh_device, sp_axis, num_links, weights, reference, tmp_path):
-    """Video chunks of every frame count between images, through the split traces: each matches the untraced forward
-    bit for bit and the fp32 reference, and an image after the chunks gives the value it gave before them."""
+def test_encode_video(mesh_device, sp_axis, num_links, weights, reference, tmp_path):
+    """Videos between images, as the service sends them (prepare("video"), then encode): each chunk's rows of the slot
+    match the untraced forward on that chunk bit for bit and the fp32 reference, chunks of every frame count, and an
+    image after the videos gives the value it gave before them."""
     weights_path = str(checkpoint_path()) if weights == REAL_MARK else write_checkpoint(reference, tmp_path)
     golden_model = to_fp32(copy.deepcopy(reference))
     media = KimiK3Media(MEDIA_CONFIG)
@@ -133,17 +146,21 @@ def test_encode_video_chunks(mesh_device, sp_axis, num_links, weights, reference
     try:
         image = random_array(*IMAGES[1])
         _, before, _ = encode(media, image)
-        for seed, (t, height, width) in enumerate(CHUNKS):
-            item = chunk_item(t, height, width, seed)
-            old = untraced_gather(media, item)
+        frame_counts = []
+        for seed, (num_frames, height, width) in enumerate(VIDEOS):
+            frames = np.stack([random_array(height, width, seed=seed * 10 + f) for f in range(num_frames)])
+            item = media.prepare("video", frames, fps=VIDEO_FPS)
             _, _, rows = encode(media, item)
             assert rows.shape == (item.n_tokens, media.hidden)
-            assert_same_as_untraced(old, rows, f"encode {t}x{height}x{width}")
-            with torch.no_grad():
-                (golden,) = golden_model(*pixels_to_patches(item.pixels, media.config))
-            assert_quality(golden, rows, relative_rmse=0.07)
+            n = item.chunk_tokens
+            for i, chunk in enumerate(item.chunks):
+                label = f"video {seed} chunk {i} ({chunk.shape[0]}x{height}x{width})"
+                frame_counts.append(chunk.shape[0])
+                assert_same_as_untraced(untraced_gather(media, chunk, n), rows[i * n : (i + 1) * n], label)
+                check_chunk_rows(media, reference, golden_model, chunk, rows[i * n : (i + 1) * n], label)
+        assert sorted(set(frame_counts)) == [2, 3, 4]
         _, after, _ = encode(media, image)
-        assert after == before, "an image after video chunks gave a different value"
+        assert after == before, "an image after videos gave a different value"
     finally:
         media.close()
 
