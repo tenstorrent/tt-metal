@@ -67,7 +67,8 @@ def main():
         print(line("STILL (latent 21 repeated)", still, base))
         print(line("RAMP (straight line 6..36)", ramp, base))
         if window == "leaves" and own is None and dev is not None:
-            print("   (leaves shares are against the device decode's frames 0..118: the CPU OWN leaves clip is not there)")
+            print("   (leaves shares are against the device decode's frames 0..118:"
+                  " the CPU OWN leaves clip is not there)")
 
     t = out["text"]
     missing = [k for k in ("own", "still", "ramp") if t[k] is None]
@@ -138,7 +139,41 @@ def main():
         out["bands_agree"] = same
         print(f"bands: S_vae {band(out['S_vae'])}, S_enc {band(et['S_enc'])}:",
               "they agree" if same else "they differ: the size of the VAE's share is not settled by this task")
+
+    # the second extra test, outside the rule (EXTRA-2-LX-STILL.txt)
+    names = {"still_lx": "enc-still-lx-text", "clip_lx": "clip-lx", "clip_eros": "clip-eros"}
+    x = {k: row_of("rows-enc-still-lx-text.json", n, "text") for k, n in names.items()}
+    x["still_eros"] = row_of("rows-enc-still-text.json", "enc-still-text", "text")
+    if all(x.values()):
+        for k in ("still_eros", "still_lx", "clip_eros", "clip_lx"):
+            print(line(k.replace("_", " ") + " (text)", x[k]))
+        rec = {"rows": x, "sharpness": sharpness()}
+        for tag, key in (("X_plain", "plain"), ("X_latent", "L_latent")):
+            den = x["clip_eros"][key] - x["clip_lx"][key]
+            rec[tag] = (x["still_eros"][key] - x["still_lx"][key]) / den if den >= 0.05 else None
+            print(f"{tag}: still {x['still_eros'][key]:.3f} - {x['still_lx'][key]:.3f} over clip "
+                  f"{x['clip_eros'][key]:.3f} - {x['clip_lx'][key]:.3f} =",
+                  "not given (clip difference under 0.05)" if rec[tag] is None else f"{rec[tag]:.2f}, {band(rec[tag])}")
+        print("mean |Laplacian| of Y on the window of each source frame:",
+              {k: round(v, 2) for k, v in rec["sharpness"].items()})
+        out["enc_still_lx"] = rec
+    else:
+        print("enc-still-lx: not there:", ", ".join(k for k, v in x.items() if not v))
     json.dump(out, open(os.path.join(PRIV, "verdict.json"), "w"), indent=1)
+
+
+def sharpness():
+    """Mean absolute Laplacian of stored Y on the sign-text window of frame 70 of the two lossless clips."""
+    import numpy as np
+    w, h, frame, (x0, y0, size) = 1344, 768, 70, (1150, 300, 192)
+    res = {}
+    for k, path in (("eros", "/home/smarton/fasth3/data/t1320/out/v1t/v1t-ex4s-10-f6-eu-s44.yuv"),
+                    ("lx", "/home/smarton/fasth3/data/t1299/out/lxh/lxh-ex4s-n243-f4-a-s44.yuv")):
+        with open(path, "rb") as f:
+            f.seek(frame * w * h * 3 // 2)
+            y = np.frombuffer(f.read(w * h), np.uint8).reshape(h, w)[y0:y0 + size, x0:x0 + size].astype(np.float32)
+        res[k] = float(np.abs(4 * y[1:-1, 1:-1] - y[:-2, 1:-1] - y[2:, 1:-1] - y[1:-1, :-2] - y[1:-1, 2:]).mean())
+    return res
 
 
 if __name__ == "__main__":
