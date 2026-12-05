@@ -71,3 +71,6 @@ Bucket reads (records: task 1249 job 474 rows-v1ts.txt, task 1316 job 720):
   state/pushes/t1329-20261205-152917-2034780.json.
 - fasth3-gap-row not run: the gap table (t879) is the 8-forward text clip against 3.73 s and has no row for the stream
   clip's host side; any existing key would replace another task's measured saving.
+- Landed 07:36 PST 12-05: origin/ltx-rt a7d5d4bbed62..c03c0c2ef67d (ab1329921b92 keyframes in one encoder pass,
+  c03c0c2ef67d refine noise beside the first pass). Landed note posted; notes to sulphur 75a7fd9e39477be2 (ab1329921b92,
+  with the question on the traced sound decode) and 2fda3972184af264 (c03c0c2ef67d). Left: result.json of the run, receipt o497.
