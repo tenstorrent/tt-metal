@@ -5961,6 +5961,20 @@ Each gap gives the suspected mechanism and the probe that would settle it.
     more requests per bank at ~0.7 cycles each beyond REQ_A_RD), last-block-to-last-write tail c1 1.05 / c2 0.88 us
     (priced 1.35 / 0.97), launch / period gap c1 ~0.34 / c2 ~0.68 us (110 vs 120 cores; fixed_us has no core term). Not
     priced this round.
+  - Repricing round (coordinator), own-clock analysis of the M32 strips stamps (the die's per-tile wall clocks differ by up
+    to ~600 cycles, so spans are taken in each core's own clock, BSM's rule): c1 / c2 slowest own span 39.06-39.13 /
+    39.48 us (+0.38), weight stream own span 37.99-38.11 / 38.59 (+0.54), tail (act-kernel end after its own stream end)
+    1.12-1.14 / 0.92-1.00 (priced 1.35 / 0.97). The earlier "launch gap 0.34 / 0.68 us" was a cross-core clock artefact:
+    no core-count term. The dispatcher mechanism agrees: the go signal is one multicast and each worker's completion is
+    one atomic increment at the dispatcher (ATOM_TGT 10.3 cycles each), +10 cores = ~100 cycles (0.08 us), and BSM measured
+    the launch gap 0.67-0.68 us flat over 20-110 cores (T_LAUNCH_CYC). Per-request cost: ttsim's per-access ceil of
+    16 x bytes / 759 AICLK cycles predicts the request-size probe (4 KB vs 16 KB pieces +0.21 us vs +0.24 measured) and
+    0.36 of c2's +0.54 us, but it cannot be the mechanism: every tile-multiple request is a whole number of 64 B channel
+    beats in the DRAM's own clock, and in-situ 1088 B rows lose ~0.9 cycles per request (44.7-45.5 of 46.9 B / clk)
+    where the ceil gives 0.06. The response header (one flit per response through the door's single response stream)
+    would add 1 cycle per response: fits c2 (+0.46 us) but over-predicts the probe (+0.53 vs +0.24). Neither is landed.
+    Needs: per-request cost vs request size x readers per bank x issue loop, stamped in own clocks (one bank's readers
+    alone), and the c1 tail per writer, before a price change.
 - **ISR-4: the swap variant with small strided pieces.** kv512_bf4 k2 swap (weights on NoC1) measures 10.89 vs 9.05
   unswapped and the model priced it 8.14 with REQ_A_RD on NoC1; NoC1 reads keep REQ_A_CYC 5 (no NoC1 measurement).
 
