@@ -74,10 +74,14 @@ void AttnMatmulDeviceOperation::validate_on_program_cache_miss(
         "attn_matmul: compute_with_storage_grid_size must be non-zero, got ({}, {})",
         args.compute_with_storage_grid_size.x,
         args.compute_with_storage_grid_size.y);
-    TT_ASSERT(
+    TT_FATAL(
         (args.compute_with_storage_grid_size.x <= device_compute_with_storage_grid_size.x &&
          args.compute_with_storage_grid_size.y <= device_compute_with_storage_grid_size.y),
-        "Unsupported grid shape");
+        "compute_with_storage_grid_size ({}, {}) should fit in the device grid ({}, {}) but doesn't",
+        args.compute_with_storage_grid_size.x,
+        args.compute_with_storage_grid_size.y,
+        device_compute_with_storage_grid_size.x,
+        device_compute_with_storage_grid_size.y);
 }
 
 AttnMatmulDeviceOperation::spec_return_value_t AttnMatmulDeviceOperation::compute_output_specs(
