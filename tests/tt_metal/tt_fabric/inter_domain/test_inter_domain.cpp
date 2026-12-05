@@ -916,7 +916,11 @@ TEST(InterDomain, RelayingPlanes) {
         step("connected");
 
         // per port: slot 2i from a worker on its chip, slot 2i+1 from another chip of the domain on its plane
-        std::map<uint64_t, Program> programs;
+        // A router's worker channel takes one worker at a time: a stream goes in the first wave its channel is free in,
+        // keyed (chip, port chan) for a perimeter router's own channel and (chip, direction, plane) for a domain
+        // router's. The waves run one after another.
+        std::map<std::pair<uint32_t, uint64_t>, Program> programs;  // (wave, asic)
+        std::map<std::tuple<uint64_t, uint32_t, uint32_t>, uint32_t> channel_uses;
         std::vector<Stream> streams;
         for (size_t i = 0; i < ports.size(); ++i) {
             const auto port = ports[i];
@@ -926,7 +930,8 @@ TEST(InterDomain, RelayingPlanes) {
             const uint64_t exit_asic = mine_routed[i].asic;
             const auto exit = node_of.at(exit_asic);
             const auto& to = peer_rx.at(port.peer_asic);
-            auto add = [&](uint64_t asic,
+            auto add = [&](std::tuple<uint64_t, uint32_t, uint32_t> channel,
+                           uint64_t asic,
                            uint32_t slot,
                            std::optional<FabricNodeId> behind,  // over VC0 to this exit chip first, then out the cable
                            uint32_t out_cable,
@@ -942,7 +947,7 @@ TEST(InterDomain, RelayingPlanes) {
                     data[w] = relay_pattern(*domain, slot, round, w);
                 }
                 tt::tt_metal::detail::WriteToDeviceL1(dev, core, base + kRelaySrcOffset, data);
-                auto& program = programs.try_emplace(asic, CreateProgram()).first->second;
+                auto& program = programs.try_emplace({channel_uses[channel]++, asic}, CreateProgram()).first->second;
                 const auto kernel = CreateKernel(
                     program,
                     "tests/tt_metal/tt_fabric/inter_domain/kernels/inter_domain_sender.cpp",
@@ -979,7 +984,8 @@ TEST(InterDomain, RelayingPlanes) {
                     port.plane,
                     port.link_trained ? "live" : "relaying");
             };
-            add(exit_asic,
+            add({exit_asic, port.eth_chan, ~0u},
+                exit_asic,
                 2 * i,
                 std::nullopt,
                 0,
@@ -989,10 +995,13 @@ TEST(InterDomain, RelayingPlanes) {
             for (const auto& [asic, dev] : device_of) {
                 const auto from = node_of.at(asic);
                 const auto out = control_plane.get_forwarding_direction(from, exit);
-                if (asic == exit_asic || !out || control_plane.get_chip_neighbors(from, *out).empty()) {
+                // (on a plane its first hop has: a down link's plane can be above the domain's)
+                if (asic == exit_asic || !out || control_plane.get_chip_neighbors(from, *out).empty() ||
+                    control_plane.get_active_fabric_eth_routing_planes_in_direction(from, *out).size() <= port.plane) {
                     continue;
                 }
-                add(asic,
+                add({asic, static_cast<uint32_t>(*out), port.plane},
+                    asic,
                     2 * i + 1,
                     exit,
                     1u << control_plane.routing_direction_to_eth_direction(port.direction),
@@ -1010,9 +1019,9 @@ TEST(InterDomain, RelayingPlanes) {
             }
             write_file(mine(std::to_string(round) + ".relay.streams"), o.str());
         }
-        for (auto& [asic, program] : programs) {
+        for (auto& [wave_asic, program] : programs) {
             distributed::MeshWorkload workload;
-            workload.add_program(distributed::MeshCoordinateRange(coord_of.at(asic)), std::move(program));
+            workload.add_program(distributed::MeshCoordinateRange(coord_of.at(wave_asic.second)), std::move(program));
             distributed::EnqueueMeshWorkload(mesh->mesh_command_queue(), workload, true);
         }
         step("sent");
