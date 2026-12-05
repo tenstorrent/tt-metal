@@ -1,4 +1,4 @@
-STATUS: item=served B1 smoke PASS on the real backend (152 tok/s/user, TTFT 1.70 s @35-token prompt, probe + served_check ALL PASS) -> gpqa10 at B1; B=8 batch-variance defect (bisect); B=32 L1 fit; generator-path accuracy | started=2026-12-04T23:20Z | next=gpqa10 result, B=8 served, accuracy a1, swe-short | decode DRAM util @ b1 ctx32768: 0.28 (7.09 ms/step, all-tie worst case; random-key re-time pending); 4K util 0.32
+STATUS: item=served decode breaks down after a device prefill (prefill-state precision vs hand-off: state-swap test) + B=32 MoE rows 16-31 defect + QSA KC ring overflow fix (B>=16 at 32K) | started=2026-12-05T02:20Z | next=served B1 coherent -> gpqa10, accuracy a1 vs fp32, B=16/32 served | decode DRAM util @ b1 ctx32768: 0.28 (all-tie worst case; re-time pending). Traced 40 layers + head, ctx ~200: B1 5.87 ms (170 tok/s), B8 9.84, B16 12.76 (1254 tok/s), B32 24.05 ms (1331 tok/s, numerics not yet valid)
 
 # Qwen4-35B-A3B on QB2 (1x4 Blackhole, TP=4)
 
