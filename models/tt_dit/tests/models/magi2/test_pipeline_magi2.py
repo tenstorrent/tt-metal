@@ -1181,6 +1181,30 @@ def test_moe_r2_step_time(mesh_device):
         res.setdefault(f"{name}_engaged", tmod.R2["calls"] > calls)
         outs.setdefault(name, [tuple(t.clone() for t in o) for o in out])
         logger.info(f"R2 AB {name}: {res[name][-n_steps:]}")
+        # ringx bench (MAGI2_RINGX_BENCH=1, once per config): one more step with host-synchronized op times: the
+        # expert kernel and the combine on the r2 path; moe_ring's program and its diagnostic variants
+        # (MAGI2_RINGX_DIAGS, moe_ring.MR["diag"] bits: 1 no weight reads, 2 no matmuls, 4 no x-arrival wait)
+        if os.environ.get("MAGI2_RINGX_BENCH", "0") == "1" and f"bench_{name}" not in res:
+            from models.tt_dit.models.transformers.magi2 import moe_ring as _mrb
+
+            tmod.R2["time_ex"], tmod.R2["ex_log"] = True, []
+            _mrb.BENCH["on"], _mrb.BENCH["log"] = int(_mrb.MR["on"]), []
+            _mrb.BENCH["diags"] = [int(v) for v in os.environ.get("MAGI2_RINGX_DIAGS", "1,2,3,4").split(",") if v]
+            try:
+                step()
+                bl = {}
+                for k_, us in tmod.R2["ex_log"]:
+                    bl.setdefault(k_, []).append(us)
+                for dg, us in _mrb.BENCH["log"]:
+                    bl.setdefault(f"mring_diag{dg}", []).append(us)
+                summ = {k_: {"n": len(v), "median_us": round(float(torch.tensor(v).median()), 1),
+                             "mean_us": round(float(torch.tensor(v).mean()), 1)} for k_, v in bl.items()}
+                res[f"bench_{name}"] = summ
+                logger.info(f"RINGX BENCH {name} {json.dumps(summ)}")
+            except Exception as e:  # noqa: BLE001 - diagnostics only
+                res[f"bench_{name}"] = f"{type(e).__name__}: {str(e)[:300]}"
+                logger.warning(f"RINGX BENCH {name} failed: {res[f'bench_{name}']}")
+            tmod.R2["time_ex"], _mrb.BENCH["on"] = False, 0
     # a70 s23: the moe_ring hop timeline: one more step of the last mring config with the gate's event stamps (per MoE
     # call and device: X hop k arrived, hop k's y written, accumulator parts arrived, end; us at 1.35 GHz from the
     # gate's start), medians / max over devices and MoE layers

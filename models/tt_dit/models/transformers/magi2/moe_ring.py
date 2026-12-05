@@ -83,7 +83,13 @@ MR = {"on": os.environ.get("MAGI2_R2_MRING", "0") == "1", "calls": 0,
       # separate combine cores' math fidelity (2: HiFi2, 3: HiFi3, else HiFi4)
       "cfid": int(os.environ.get("MAGI2_MRING_CFID", "4")),
       # separate combine cores: the two directions' items in arrival order
-      "dyn": int(os.environ.get("MAGI2_MRING_DYN", "0"))}  # fmt: skip
+      "dyn": int(os.environ.get("MAGI2_MRING_DYN", "0")),
+      # ringx diagnostics on the expert cores (wrong results; bench re-runs only): bit 1 no weight reads, 2 no
+      # matmuls / activation, 4 no wait for the x arrivals
+      "diag": 0}  # fmt: skip
+# ringx bench: per moe_ring call, host-synchronized time of the program, then of each MR["diag"] variant in BENCH["diags"]
+# on the same inputs (outputs discarded) -> BENCH["log"] [(variant, us)]
+BENCH = {"on": 0, "diags": [], "log": []}
 SEM_X, SEM_AF, SEM_AB, SEM_Y, SEM_YDONE = 0, 1, 2, 3, 4
 CB_WSOFF, CB_RSCR = 12, 11
 CC_XRM, CC_W, CC_META, CC_SCR, CC_X, CC_OUT = 0, 1, 2, 3, 4, 16
@@ -148,8 +154,34 @@ def _items(s: int, rc: int, ts: int, hl: int) -> list[int]:
     return out
 
 
-def moe_ring(layout, x_heads: ttnn.Tensor, r2_all: ttnn.Tensor, xri: ttnn.Tensor, info: ttnn.Tensor, tables,
-             gu: ttnn.Tensor, dn: ttnn.Tensor, n: int, y_rows: int, top_k: int) -> ttnn.Tensor:  # fmt: skip
+def moe_ring(layout, x_heads, r2_all, xri, info, tables, gu, dn, n: int, y_rows: int, top_k: int) -> ttnn.Tensor:
+    if not BENCH["on"]:
+        return _moe_ring_once(layout, x_heads, r2_all, xri, info, tables, gu, dn, n, y_rows, top_k)
+    import time
+
+    mesh = layout.mesh_device
+    args = (layout, x_heads, r2_all, xri, info, tables, gu, dn, n, y_rows, top_k)
+    ttnn.synchronize_device(mesh)
+    t0 = time.perf_counter()
+    out = _moe_ring_once(*args)
+    ttnn.synchronize_device(mesh)
+    BENCH["log"].append((0, (time.perf_counter() - t0) * 1e6))
+    d0, st0, cst0 = MR["diag"], MR["stamp"], MR["cstamp"]
+    MR["stamp"], MR["cstamp"] = 0, 0
+    for dg in BENCH["diags"]:
+        MR["diag"] = dg
+        ttnn.synchronize_device(mesh)
+        t0 = time.perf_counter()
+        o2 = _moe_ring_once(*args)
+        ttnn.synchronize_device(mesh)
+        BENCH["log"].append((dg, (time.perf_counter() - t0) * 1e6))
+        ttnn.deallocate(o2)
+    MR["diag"], MR["stamp"], MR["cstamp"] = d0, st0, cst0
+    return out
+
+
+def _moe_ring_once(layout, x_heads: ttnn.Tensor, r2_all: ttnn.Tensor, xri: ttnn.Tensor, info: ttnn.Tensor, tables,
+                   gu: ttnn.Tensor, dn: ttnn.Tensor, n: int, y_rows: int, top_k: int) -> ttnn.Tensor:  # fmt: skip
     """x_heads [1, hl, R, d] bf16 TILE; r2_all, xri, info, tables = ring2.ring2_index(..., soff=2) -> [1, hl, R, d]
     bf16 TILE: this device's rows of the MoE output summed over SP (the reduce-scatter's result)."""
     from . import ring2
@@ -209,6 +241,8 @@ def moe_ring(layout, x_heads: ttnn.Tensor, r2_all: ttnn.Tensor, xri: ttnn.Tensor
         c = {**c, "mt": MR["mt"]}  # (L1: the combine's buffers share the cores)
     if MR["emt"]:
         c = {**c, "mt": MR["emt"]}
+    if MR["diag"]:
+        c = {**c, "diag": MR["diag"]}
     key = ("mring", id(mesh), str(linear_fidelity()), split, MR["merged"], MR["cbuf"], MR["lag"], MR["prow0"], MR["pslow"], MR["crows"], pbuf is not None, MR["rsplit"], MR["mlast"], MR["cfid"], MR["dyn"], cst is not None, MR["hopg"], MR["ne"], MR["slots"], MR["ccols"], rc, MR["bank"], MR["fast"], int(bool(MR["stamp"])), hl, n, d, y_rows, pr, top_k, p_chunks,
            info.shape[-1], tuple(sorted((k, v) for k, v in c.items())), expert_kernel._layouts(io))  # fmt: skip
     hit = _PROGS.get(key)
@@ -336,7 +370,7 @@ def _build(layout, io, hl, n, d, r_rows, rf, pr, p_chunks, top_k, pack1, c, cst=
         ("EX_MTMAX", str(mt_max)), ("EX_NCORES", str(n_plan)), ("EX_PROW0", str(prow0)), ("EX_GRID_Y", str(gy)),
         ("EX_PLAN_CAP", str(plan_cap)), ("EX_IDX_BYTES", str(groups * n * 4)), ("EX_WCOST", str(wcost)),
         ("EX_IL", "0"), ("EX_NOACT", "0"), ("EX_XN", str(hl * n)), ("EX_XPACK", "1"), ("EX_WTILE", str(BF16_TILE)),
-        ("EX_DIAG", "0"), ("EX_ACTFN", str(c["act"])), ("EX_ROWMOP", str(c["rowmop"])), ("EX_STAMP", "0"),
+        ("EX_DIAG", str(c["diag"] & 3)), ("EX_NOWAIT", str((c["diag"] >> 2) & 1)), ("EX_ACTFN", str(c["act"])), ("EX_ROWMOP", str(c["rowmop"])), ("EX_STAMP", "0"),
         ("EX_ROT", str(c["rot"])), ("EX_JROT", "0"), ("EX_DNW", str(c["dnw"])), ("EX_ACTMATH", str(c["actmath"])),
         ("EX_WAUTO", str(c["wauto"])), ("EX_GALLOP", str(c["gallop"])), ("EX_INVAL", str(c["inval"])),
         ("EX_FENCE", str(c["fence"])), ("EX_DZERO", str(c["dzero"])), ("EX_DUO", "0"), ("EX_SCATTER", "0"),

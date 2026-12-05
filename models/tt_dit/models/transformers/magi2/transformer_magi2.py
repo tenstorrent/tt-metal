@@ -1166,14 +1166,27 @@ class CoreMultiHeadMoE(Module):
             x_rm = ttnn.to_layout(ttnn.reshape(x_all, [hl * n, d]), ttnn.ROW_MAJOR_LAYOUT)
             ttnn.deallocate(x_all)
         gu, dn = self._r2_weights()
+        tex = R2.get("time_ex")  # ringx bench: host-synchronized times of the expert kernel and of the combine path
+        if tex:
+            import time as _time
+
+            ttnn.synchronize_device(lay.mesh_device)
+            _t0 = _time.perf_counter()
         y = expert_kernel.routed_experts(x_rm, xri, info, gu, dn, n, hl * ring2.SLOTS, info=info,
                                          y_rows=ring2.y_rows(hl, n, self.top_k), fidelity=self.lp_expk_fidelity,
                                          act=self.lp_expk_act, xpack=4 if xrm in (4, 8) else 1)  # fmt: skip
+        if tex:
+            ttnn.synchronize_device(lay.mesh_device)
+            _t1 = _time.perf_counter()
+            R2.setdefault("ex_log", []).append(("experts", (_t1 - _t0) * 1e6))
         if sec:
             sec.mark("fused_experts")
         for t in (xri, x_rm):
             ttnn.deallocate(t)
         combined = self._r2_combine(y, r2_all, tables, info, n)
+        if tex:
+            ttnn.synchronize_device(lay.mesh_device)
+            R2.setdefault("ex_log", []).append(("combine", (_time.perf_counter() - _t1) * 1e6))
         if R2.get("debug"):  # tests: per device (tp, sp) the pairs it ran and its own group's pairs (host read)
             g2, lw = hl * ring2.SLOTS, ring2.layout(hl)
             iv = tensor.to_torch(info, mesh_axes=[lay.tp_axis, lay.sp_axis]).to(torch.int64).reshape(lay.tp, lay.sp, -1)

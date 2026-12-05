@@ -220,7 +220,7 @@ void kernel_main() {
     // gate's count of arrived shards); this device's own shard (hop 0) from x_local ([HL * R, d] row-major), the
     // others from x_all (EX_PR rows per page, row id h * N + t as in x_row_index).
     {
-        static_assert(!EX_DUO && !EX_STAMP && !EX_DIAG, "ring: no DUO / stamps / diagnostics");
+        static_assert(!EX_DUO && !EX_STAMP && !(EX_DIAG & ~3), "ring: no DUO / stamps / plan diagnostics");
         constexpr uint32_t S = EX_RING;
         constexpr auto xa_args = TensorAccessorArgs<dn_args.next_compile_time_args_offset()>();
         constexpr auto so_args = TensorAccessorArgs<xa_args.next_compile_time_args_offset()>();
@@ -318,7 +318,10 @@ void kernel_main() {
             hp[0] = hunits;  // (unit rows: local rows of the deal's shards, ring_seg::Cursor)
             EX_STORE_FENCE();
             cbplan.push_back(1);
-            if (glast[k] > 0 && hunits > 0) {  // (a first deal over hops 0 and 1 waits for hop 1 as well)
+#ifndef EX_NOWAIT
+#define EX_NOWAIT 0
+#endif
+            if (!EX_NOWAIT && glast[k] > 0 && hunits > 0) {  // (a first deal over hops 0 and 1 waits for hop 1 as well)
                 do {
                     invalidate_l1_cache();
                 } while (*ready < glast[k]);
