@@ -1014,7 +1014,8 @@ def _check_group_split_decode(
     tt_attn, hf_attn, mesh_config, hf_text_config, layer_idx, prompt, page_table, max_seq_len, parts, mp
 ):
     """One decode step at the prompt's length over ``tt_attn``'s prefilled paged cache, on a copy of the layer built
-    with GEMMA4_SDPA_GROUP_SPLIT=1 (the group copies), with the knob on and off: the two outputs at PCC >= 0.999, the
+    with GEMMA4_SDPA_GROUP_SPLIT=1 (the group copies) and GEMMA4_SDPA_K_FROM_V=1 (the group view takes K from V, as
+    the 12B / 26B-A4B Galaxy engines do), with the knob on and off: the two outputs at PCC >= 0.999, the
     group split no further from HF (the prompt and the token through ``hf_attn``) than the 4-head path (1e-3), and the
     on step must have run the group-split ``sdpa_decode_lse`` (a refused call falls back to the stock op silently).
 
@@ -1024,7 +1025,8 @@ def _check_group_split_decode(
     and the two paths from each other to 0.990 (12B (1, 4), 2026-11-18; with the copy's weight: 0.99944 / 0.99954 vs
     HF and 0.99964 between them)."""
     from models.demos.gemma4.custom_ops.sdpa_decode_lse import SdpaDecodeLse
-    from models.demos.gemma4.tt.sdpa_pair_split import GROUP_SPLIT_ENV
+    from models.demos.gemma4.tt.mesh_orientation import SDPA_K_FROM_V_ENV
+    from models.demos.gemma4.tt.sdpa_pair_split import GROUP_SPLIT_ENV, k_from_v_tiles
 
     mesh_device, config = tt_attn.mesh_device, tt_attn.config
     pos = int(prompt.shape[-2])
@@ -1032,6 +1034,7 @@ def _check_group_split_decode(
         hf_attn.q_norm.weight.mul_(float(config.head_dim) ** -0.5)
     state_dict = {k: v.clone() for k, v in hf_attn.state_dict().items() if not k.startswith("v_norm")}
     mp.setenv(GROUP_SPLIT_ENV, "1")  # the group copies are built with the layer when the knob is on
+    mp.setenv(SDPA_K_FROM_V_ENV, "1")  # and take K from V (the group view's K tiles + q scale, weights build)
     tt_dec = Gemma4Attention(
         mesh_device=mesh_device,
         config=config,
@@ -1045,6 +1048,9 @@ def _check_group_split_decode(
     )
     tt_dec.kv_cache = tt_attn.kv_cache
     assert tt_dec.weights.group is not None, "GEMMA4_SDPA_GROUP_SPLIT=1 at build: the layer has no group copies"
+    want_tiles = k_from_v_tiles(config.head_dim, float(config.partial_rotary_factor))
+    assert want_tiles is not None and tt_dec.weights.group.k_tiles == want_tiles, tt_dec.weights.group.k_tiles
+    assert tt_dec.weights.group.k_from_v_q_scale is not None, "GEMMA4_SDPA_K_FROM_V=1 at build: no group q scale"
     rep = ttnn.ReplicateTensorToMesh(mesh_device)
     x = torch.randn(1, 1, 1, config.hidden_size, dtype=torch.bfloat16)
     with torch.no_grad():
