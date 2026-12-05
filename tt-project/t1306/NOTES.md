@@ -91,20 +91,58 @@ no_push: notes, drivers and measurement only. Base H3 + LightX2V reference adapt
 - CPU chain `cpu1306` (run 4751): alive, still waits for auto1296's end (auto1296's log line at 14:20 PST: 158
   frames, clip written; it still runs). Item 1 below is done; items 2-4 are left, at standard tier.
 
+## Run 4824 (standard wake, 2026-12-05, 05:10 to 05:55 PST): step 0, the reader's T row, the wait for the final table
+
+- Step 0 (a), from task 1296's files (`/home/smarton/fasth3/private/lx-ref-dark/cpu/TABLE-CPU.txt`, rule RULE-CPU.txt):
+  the authors' code on CPU, fp32, 158 frames, crf-17 export: L 84.0 (lossless 83.9), median 72.4, H 160.8, C 11.3,
+  five frames 118.0 74.9 75.5 75.7 75.6; device set like main (job 574) L 79.8, as served (job 477) 78.7; line L 103.
+  Task 1296's rule reads 'DIM TOO (as dim as the device)'; its 124-frame CPU control holds (110.3). So the darkness at
+  158 frames is not a device fault; it was said first in the note of 05:42 PST. Its latent rows, CPU against job 574:
+  forward 1 PCC 0.773 / rel L2 0.666, forward 4 0.796 / 0.634.
+- Step 0 (b): skipped, nothing rendered. A 124-frame CPU state is on disk
+  (`/home/smarton/fasth3/data/t1296/ref/ex4-124-s44/forward00.pt`); every device forward-1 save on disk is 158 frames
+  (t1292 `pin-fp-d-s44`, t1305 `pin-twin-s44`, `pin-cpu-text-s44`, `pin-cpu-both-s44`).
+- CPU forward 1 (step 3) is kept: E, B00..B49 and the inputs in `/home/smarton/fasth3/data/t1306/cpu/blocks`. The
+  chain's reader before the forced test (05:07 PST, `/home/smarton/fasth3/data/t1306/cpu/read/TABLE-BLOCKS.txt`, a
+  first table, the final one replaces it): E agrees in every class (video 0.005 / 1.0000, text 0.013 / 0.9999), P
+  0.000; video rows B00 0.032, B01-B17 0.014-0.020, B24 0.041, B30 0.107 (last AGREES), B31 0.138 (first 'close, not
+  equal'), B37 0.292 / 0.957, B38 0.334 / 0.944 (first PARTS, k* 38, rise from B37 +0.043), B48 0.749 / 0.710, B49
+  0.602 / 0.818; picture and audio rows never read PARTS (B49 0.274 and 0.161). Verdict 2b: 'not one block: the
+  difference grows over blocks 31..38', a miss on naming one block.
+- The reader's T row read 'not compared: IndexError' in that first table: the CPU's `arg_1` and the device's
+  `adaln_idx` are modulation-row indices, not rows of the timestep tables (2 rows on the CPU, 4 on the device).
+  `read1306.py` now pairs the tables' rows by timestep value (commit df25efedb38d, renamed over the file at 05:40 PST,
+  before the chain's final reader run). Alone on the saved tables: T rel L2 0.006, PCC 1.0000, AGREES (t = 0 row
+  0.014, t = 0.999 row 0.003; the device's t = 1 row has no CPU twin). RULE-BLOCKS.txt is untouched.
+- Forced test (the authors' fp32 block k on the device's own input): F00 05:16, F24 05:27, F37 05:38, F38 05:46 PST;
+  F49 and the final reader were still to come at 05:50 PST.
+- Device settings of job 675 (run1306.sh, arm main): QKV, FF up and SDPA matmuls at HiFi2 (main's values), dense
+  attention (H3_SOL_ATTN=0), no low-res steps, no step cache, no AdaLN precompute. What is left against the CPU is
+  bf16 against fp32: the stream between blocks is bf16 (`MiniMaxH3TransformerBlock.forward`,
+  `models/tt_dit/models/transformers/minimax_h3/transformer_block_minimax_h3.py`: the gated residuals are written by
+  the to_out and ff2 matmul epilogues), bf16 weights with the adapter folded in, the SDPA kernel config with
+  fp32_dest_acc_en off (`attention_minimax_h3.py` line 324). None of these is shown to be the cause yet.
+- Extra read, OUTSIDE the rule (it never moves the verdict): `extra1306.py` (per channel: the rule's rel L2 beside the
+  bulk channels without the 54 with the most CPU energy, the centred figure, per-channel medians, per latent frame;
+  and the same for the forced rows with u). Why: the CPU's video-row norm goes 34520 (E), 70852 (B00), 3.14e6 (B01),
+  1.24e8 (B49), so a few giant channels may carry the rule's figure. Detached as `extra1306` (run folder 4824,
+  `extra1306.sh`): it waits for `cpu1306.rc`, then one read through fasth3-cpu, table
+  `/home/smarton/fasth3/data/t1306/cpu/read/EXTRA-BLOCKS.txt` (copied to the private blocks folder).
+
 ## Next step
 
-1. (done, see above) When run folder 4758's `chain1306b.rc` is there: read `chain1306b.results`, `chain1306b.done`,
-   `/home/smarton/fasth3/data/t1306/post/post1306.json`, `note.txt`, `DEVICE-ONLY.txt` and
-   `blocks/dev/meta-job<id>.json`; check the `LINE:` note went out within 5 minutes of the submit; report the
-   bit-equal check against job 643 (state after forward 1); send the device-only rows in a `ttp note` marked as not
-   a comparison if the post step has not. If the job ended without the block outputs: no further job; the cause,
-   its first error line and at most the last 40 lines of its log go back.
-2. When `cpu1306.rc` (run folder 4751) is there: read `cpu1306.log`'s last lines, the `READ1306` line and the state
-   check; read task #1296's final level row (step 0a) from `/home/smarton/fasth3/data/t1296/ref/ex4-158-s44/` and
-   its notes.
-3. With both sides on disk: rerun `read1306.py` with `--cpu /home/smarton/fasth3/data/t1306/cpu/blocks --dev
-   /home/smarton/fasth3/data/t1306/blocks/dev --table /home/smarton/fasth3/private/lx-ref-dark/blocks/TABLE-BLOCKS.txt
-   --bit-equal <post1306.json's check>` (through fasth3-cpu, `python -I`), name the first parting point and the fix.
-4. Else report 'not placed by the rule: a miss' with the CPU-alone rows and the state check.
+1. When `tt-project/state/runs/4824/extra1306.rc` is there (the chain `cpu1306` ended before it): read narrowly
+   `/home/smarton/fasth3/private/lx-ref-dark/blocks/TABLE-BLOCKS.txt` (VERDICT lines, FORCED TEST line, forced rows
+   f and u for blocks 0, 24, 37, 38, 49, the T row, the state check against task 1296's forward00.pt, the bit-equal
+   flag), the `READ1306` line of `/home/smarton/fasth3/data/t1306/cpu/read.log`, and `EXTRA-BLOCKS.txt`.
+2. If the chain's reader failed or left no table: rerun `read1306.py` by hand through fasth3-cpu, `python -I`,
+   `--cpu /home/smarton/fasth3/data/t1306/cpu/blocks --dev /home/smarton/fasth3/data/t1306/blocks/dev --out
+   /home/smarton/fasth3/data/t1306/cpu/read --state-mine /home/smarton/fasth3/data/t1306/cpu/forward00.pt --state-ref
+   /home/smarton/fasth3/data/t1296/ref/ex4-158-s44/forward00.pt --bit-equal yes --table <the private table>`.
+3. Name the fix (file and function on the device side) and the smallest check from the verdict and the forced test;
+   make none. With 'not told apart' or 'a common part': the smallest check is a bf16 host run of forward 1 (the
+   authors' code with the stream in bf16), read by the same rule; no device job is left to this task.
+4. Final hand-off in the run folder of that wake: BL-R, BL-D, BL-C, BL-F, BL-L, BL-X first, `message` for the chat,
+   cells step0-files, rule-blocks, device-blocks, cpu-blocks, read-blocks, `no_push`. No time figure anywhere.
 
 Machine change #7277 covers `/home/smarton/fasth3/data/t1306` (undo `rm -rf` of it, ends 2026-12-11).
