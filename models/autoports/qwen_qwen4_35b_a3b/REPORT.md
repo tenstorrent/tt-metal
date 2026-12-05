@@ -105,7 +105,15 @@ Long-bucket defect localised: the same 32K context built by teacher-forced decod
   B=16 depends on batch content or history; under investigation (gen_slots16), so this score is a served-path check only.
   Resolved: the cause was MoE batch-content summation order (IDDEAL fix 08b0a65801c); served_check at B=8 and B=16
   now ALL PASS (section 3). This gpqa10_b16 score was taken before the fix and is not re-run.
-- swe-short: pending. gpqa198 / swe100: after hour 24.
+- swe-short, B=8 served (release defaults, snapshot 042de415a62; launcher env QWEN4_KV_POOL_TOKENS=655360, since the static
+  pool 812032 OOMs at warm-up, see Incidents; mini-SWE-agent, open network, step limit 250; served_check ALL PASS
+  gate before each task): smoke psf__requests-1142 RESOLVED (raw 1/1, audited 1/1; 11 calls, 1966 completion tokens,
+  0 cut at cap, scan clean). Hard pydata__xarray-3993 UNRESOLVED (submitted after 15 calls, 4512 completion tokens,
+  259 s, scan clean): coherent patch renaming DataArray.integrate's `dim` to `coord`, but without the deprecated
+  `dim` keyword the 2 FAIL_TO_PASS tests (test_integrate[True/False]) call; PASS_TO_PASS 2398/2398. The first hard
+  attempt was killed by devjob's hang watchdog (no output for 600 s during agent calls, a launcher error, not a
+  defect; kept in swe_hard_b8_killed_hang600); serve_run now prints a progress heartbeat (3d8184e32bf).
+- gpqa198 / swe100: after hour 24.
 
 ## Hours and cost (bringup/run_cost.py)
 At 08:35Z 12-05: $995 API-equivalent over 20.8 h (opus $980, sonnet $15; 11622 model calls). Largest per agent: integration/AR $168, head+PLE $129, generator $122, builder $105, GDN decode $83, QSA decode $77, QSA prefill $69, prefill pipeline $63, coordinator $59 (full table: python3 bringup/run_cost.py). Per item: from the status line (format
@@ -192,6 +200,11 @@ fixed 03:35Z so run_cost.py can attribute items).
 - 05:22Z serve_b16 stopped at build by the new L1-overlap check (fb86d0a23f3): two L1 spans overlap on 32 cores in the B=16 GDN layer. Being diagnosed (real alias vs check error); B=16 serving waits, B=8 served meanwhile.
 
 - Served B=8/16 determinism (batched==solo, solo repeat, seeded, cached==cold) fails while B=1 passes. Not a race and not stale slot state: the MoE experts stage deals the batch's expert union to its 3 reader groups by union position, so which fp32 group sums which of a row's experts depends on the other rows' choices; the fp32 grouping changes rounding and occasionally one bf16 ulp of y, flipping greedy near-ties (race16: SAME vs SAME bitwise over 108 steps, NEIGHBORS differ only in y). Fix 636575f5cef (expert e -> group e % 3, all groups always reduce): validation running.
+
+- swe_short_b8 first launch (07:55Z): DRAM OOM at server init (qsa_prefill.warm, 249 MB buffer, 28 MB free): the
+  static dram_plan pool at B=8 (812032 tokens) left less than the warm-up's 1.22 GB transient. Served evals pin
+  QWEN4_KV_POOL_TOKENS=655360 (the value every served check ran at) until the measured plan (QWEN4_DRAM_MEASURED,
+  tools/dram_measured.json: headroom 1.390 GB at B=8, 0.896 GB at B=16) is validated and default.
 
 ## Denied actions (recorded, not retried)
 - ~07:00Z the prefill agent's `kill` of its own obsolete devjob waiter (pf_xp_grh, queued 01:23Z, inline command so it cannot be made a no-op) was denied. Not retried by anyone; it will run ~30 min of obsolete timing when it wins the lock.
