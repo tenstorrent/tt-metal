@@ -1,4 +1,4 @@
-STATUS: item=served B1 after the park_l1 fix: device prefill -> own-token decode (handoff4), then gpqa10_b1; B=32 MoE rows 16-31 defect; a1 accuracy rerun | started=2026-12-05T02:32Z | next=served B1 coherent -> gpqa10, accuracy a1 vs fp32, B=16/32 served | decode DRAM util @ b1 ctx32768: 0.28 (all-tie worst case; re-time pending). Traced 40 layers + head, ctx ~200: B1 5.87 ms (170 tok/s), B8 9.84, B16 12.76 (1254 tok/s), B32 24.05 ms (1331 tok/s, numerics not yet valid)
+STATUS: item=served B1 after the park_l1 fix: device prefill -> own-token decode (handoff4), then gpqa10_b1; generator prefill bucket padding leaks into real rows (pfpad bisect); a1 rerun; B=32 tie gate | started=2026-12-05T02:32Z | next=served B1 coherent -> gpqa10, accuracy a1 vs fp32, B=16/32 served | decode DRAM util @ b1 ctx32768: 0.28 (all-tie worst case; re-time pending). Traced 40 layers + head, ctx ~200: B1 5.87 ms (170 tok/s), B8 9.84, B16 12.76 (1254 tok/s), B32 24.05 ms (1331 tok/s, numerics not yet valid)
 
 # Qwen4-35B-A3B on QB2 (1x4 Blackhole, TP=4)
 
@@ -63,7 +63,7 @@ STATUS: item=served B1 after the park_l1 fix: device prefill -> own-token decode
 - ~23:55Z long-prompt path defect at B=1 (gen_e2e_b1, f33f20b767e): P3000 first token after prefill wrong (283 vs
   golden 86170), 0/8 continuation tokens match; P2600 falls into a repeat. Earlier today device prefill P3000 had
   top-1 correct, so a regression in prefill or the prefill->decode hand-off. Served B1 smoke text was weak for the
-  same reason. gpqa10 held until fixed; bisect in progress. Also at B=32 (layer-0 test): MoE rows 16-31 wrong.
+  same reason. gpqa10 held until fixed; bisect in progress. Also at B=32 (layer-0 test): MoE rows 16-31 wrong. Cause: at B>16 the all-reduce delivers native [32,32] tiles (rows 16-31 in faces 2/3) but gr_write_br read them in the B<=16 packing; the GR unit test's y stub used the same wrong packing, so it passed. Wrong rows 16-31 of r -> wrong MLP input -> different routing. Fixed in 9d229f88566 (stub now native too); layer 0 B=32 pcc 0.999986, 32 identical rows equal.
 - ~01:40Z the CPU precision emulation (tools/precision_study.py) never quantized the GDN in_proj_{qkv,z,a,b}
   (key-name match on '_proj.weight'), so the v1 precision choice and the accuracy bounds derived from it treated those
   weights as fp32 while the device stores bf8. Fixed in bc68aa0131e; v1 vs in_proj-bf16 rerun and the bounds are
