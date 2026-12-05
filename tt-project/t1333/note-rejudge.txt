@@ -1,0 +1,19 @@
+REJUDGE: the arms of task #1315 on the blur line of 05:40 PST 12-05 (Console LightX2V with a 16-pixel border left out reads 1.25 / 1.37 / 1.27 at frames 8 / 24 / 120; pass at 1.20 / 1.32 / 1.22, inside 8.0 s, flicker not 3% over the served arm). Every clip re-read with the chat's perframe.py at MARGIN=16; three-seed means, raw export: detail at frames 8 / 24 / 120, flicker against the served arm, denoise + decode. No person has watched these clips.
+Old Eros: no arm passes. Every arm misses all three frames and is outside 8.0 s.
+- as served (4 Euler): 0.90 / 0.95 / 0.83, flicker 1.137, 8.83 s
+- + 1 forward from sigma 0.279 (p31): 1.02 / 1.08 / 0.92, flicker -5.3%, 10.98 s
+- + 1 forward from 0.444 (p30): 1.00 / 1.05 / 0.90, -2.1%, 11.08 s
+- + 1 forward from 0.631 (p28): 0.95 / 1.00 / 0.87, +1.4%, 12.17 s
+- the card's 8 Euler: 1.02 / 1.04 / 0.89, +8.8% (over), 16.63 s
+- higher-fidelity matmuls, served: 0.92 / 0.94 / 0.88, -3.5%, 11.57 s
+- higher-fidelity matmuls, p30: 1.13 / 1.16 / 1.02, +0.5%, 14.35 s (best old Eros arm, 0.07 to 0.20 under the line)
+- higher-fidelity matmuls, 8 Euler: 1.05 / 1.08 / 0.93, +12.3% (over), 21.78 s
+- with serving's sharpen (a measure, never the fix): served 1.44 / 1.51 / 1.31, p31 1.67 / 1.76 / 1.47; the numbers clear the line, flicker goes 8% up, still outside 8.0 s.
+ErosMax: no arm passes on the raw export.
+- as served (4 Euler): 0.85 / 0.83 / 0.82, flicker 1.023, 9.02 s
+- two passes, 4 small + 3 full: 1.10 / 1.19 / 1.20, flicker -17.9%, 11.06 s (closest: 0.02 to 0.13 under)
+- served + the card's second pass, 3 forwards: 1.08 / 1.10 / 1.04, +7.5% (over), 14.84 s
+- + 1 forward from 0.347: 0.98 / 0.96 / 0.91, -6.2%, 11.24 s; with the tree's own matmuls 1.07 / 1.09 / 1.05, 14.37 s
+- 8 Euler 0.95 / 0.92 / 0.89 (16.55 s); 8 LCM 0.89 / 0.87 / 0.87 (17.31 s); 4 LCM 0.82 / 0.82 / 0.82 (9.31 s); + 1 forward from 0.533 0.95 / 0.93 / 0.89 (11.04 s)
+Console both ways: whole frame 1.37 / 1.48 / 1.41 (flicker 0.773), border left out 1.25 / 1.37 / 1.27 (0.817). Our cropped exports read the same either way within 0.01. Flicker reads about 6% higher with the border left out, so the table's q7ah flicker (border rows set against whole-frame served rows) was overstated: on equal footing old Eros with the matmuls is 3.5% under served, not 2% over.
+Table: /home/smarton/fasth3/private/blur-4step/REJUDGE.txt. The ErosMax sharpen rows, VBench and the lossless q7ah rows follow in the hand-off.
