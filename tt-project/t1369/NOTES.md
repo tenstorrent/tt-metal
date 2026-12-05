@@ -1,6 +1,6 @@
 # Task 1369: head-dip hold in the full-size forwards only (arm A), device rows
 
-State 2026-12-05 15:25 PST.
+State 2026-12-05 15:19 PST.
 
 ## Done
 - Branch `ttp/t1369-continue-head-dip-hold-that-keeps-motion`, head 9c0abb1b68b5 = ltx-rt 5a0f0eada81f + c483a076c3e5
