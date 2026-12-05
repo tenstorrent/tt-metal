@@ -393,9 +393,32 @@ class DecodeStack:
         for t in new.values():
             acknowledge_corruptible(t)
         t4 = _t.time()
-        _swap_refs(self, new)
+        # QWEN4_RESTORE_FAST=1: swap only the references found by the last full walk (each checked by identity and by
+        # refcount, else a full walk) and rebuild the CB descriptors once per program, only for programs with a CB bound
+        # to a restored tensor. QWEN4_RESTORE_FAST_CHECK=1: then also run the full walk and the full rebind check
+        fast = os.environ.get("QWEN4_RESTORE_FAST", "0") == "1"
+        if fast:
+            self._parked = None  # not a place: the next park's recs are new dicts
+            pt["ref_walk"] = self._swap_refs_fast(recs, new)
+        else:
+            _swap_refs(self, new)
         t5 = _t.time()
-        self._rebind_cbs()
+        if fast:
+            pt["rebound"] = self._rebind_cbs(only=new)
+        else:
+            self._rebind_cbs()
+        if fast and os.environ.get("QWEN4_RESTORE_FAST_CHECK", "0") == "1":
+            left = _swap_refs(self, new, record=True)
+            assert (
+                not left
+            ), f"restore_l1 fast: {len(left)} references to parked tensors left by the ref map: {left[:4]}"
+            nid = {id(t) for t in new.values()}
+            for p in self.programs:
+                if not getattr(p, "_rebound", False):
+                    bad = [k for k, r in p.b.cb_reqs.items() if r["tensor"] is not None
+                           and not isinstance(r["tensor"], str) and id(r["tensor"]) in nid]  # fmt: skip
+                    assert not bad, f"restore_l1 fast: program skipped by rebind has CBs on restored tensors: {bad}"
+            pt["fast_check"] = "ok"
         t6 = _t.time()
         self._parked = None
         ttnn.synchronize_device(self.mesh)
@@ -408,20 +431,65 @@ class DecodeStack:
                                              for k, v in pt.items()), flush=True)  # fmt: skip
         return self.restore_s
 
-    def _rebind_cbs(self):
+    def _rebind_cbs(self, only=None):
         """the CBs bound to sharded tensors (ttnn.cb_descriptor_from_sharded_tensor) hold the tensor's buffer: after a
         park the descriptors point at the freed buffers; rebuild every program's CB descriptors from its builder (whose
-        cb_reqs now hold the restored tensors, same addresses) into a fresh MeshProgramDescriptor"""
+        cb_reqs now hold the restored tensors, same addresses) into a fresh MeshProgramDescriptor.
+        only (dict old id -> restored tensor): rebuild only the programs with a CB (any role: every cb_reqs entry)
+        bound to a restored tensor, the descriptors built once per program; returns the number rebuilt"""
+        nid = {id(t) for t in only.values()} if only is not None else None
+        n = 0
         for p in self.programs:
             b = p.b
+            if nid is not None:
+                p._rebound = any(r["tensor"] is not None and not isinstance(r["tensor"], str) and id(r["tensor"]) in nid
+                                 for r in b.cb_reqs.values())  # fmt: skip
+                if not p._rebound:
+                    continue
+            cbs = b._cb_descriptors() if nid is not None else None
             mpd = ttnn.MeshProgramDescriptor()
             for chip in range(b.chips):
                 m = ttnn.MeshCoordinate(chip // int(b.mesh.shape[1]), chip % int(b.mesh.shape[1]))
                 rng = ttnn.MeshCoordinateRange(m, m)
                 pd = p.mpd[rng]
-                pd.cbs = b._cb_descriptors()
+                pd.cbs = cbs if cbs is not None else b._cb_descriptors()
                 mpd[rng] = pd
             p.mpd = mpd
+            n += 1
+        return n
+
+    def _swap_refs_fast(self, recs, new):
+        """swap the references of each parked tensor at the places the last full walk found them. Used only when every
+        place still holds that tensor and the tensor has no other reference than at the last walk (refcount), else a
+        full walk (which records the places for the next restore): a rebuilt program, a new bucket or any new holder
+        changes the refcount. Returns 1 if a full walk ran, else 0"""
+        import sys
+
+        # the refcount of r["old"] here: the rec dict, getrefcount's argument, the places (self._parked is cleared by
+        # the caller first, so the recs are not a place); other = the rest, which must not change between restores
+        assert getattr(self, "_parked", None) is None
+        rmap = getattr(self, "_ref_map", None)
+        ok = rmap is not None and len(rmap) == len(recs)
+        if ok:
+            for r, (locs, other) in zip(recs, rmap):
+                if sys.getrefcount(r["old"]) - len(locs) != other or not all(
+                    _ref_get(c, k) is r["old"] for c, k in locs
+                ):
+                    ok = False
+                    break
+        if ok:
+            for r, (locs, _) in zip(recs, rmap):
+                t = new[id(r["old"])]
+                for c, k in locs:
+                    _ref_set(c, k, t)
+            return 0
+        before = [sys.getrefcount(r["old"]) for r in recs]
+        found = _swap_refs(self, new, record=True)
+        by = {}
+        for c, k, oid in found:
+            by.setdefault(oid, []).append((c, k))
+        self._ref_map = [(by.get(id(r["old"]), []), rc - len(by.get(id(r["old"]), []))) for r, rc in zip(recs, before)]
+        return 1
 
     def run(self):
         """every layer program once (host dispatch, no sync)"""
@@ -450,9 +518,26 @@ class DecodeStack:
 _ZERO_HOST = {}  # QWEN4_RESTORE_ZERO_CACHE: host zero tensors of parked scratch, by (shape, dtype, layout, tile)
 
 
-def _swap_refs(root, new: dict):
+def _ref_get(c, k):
+    return getattr(c, k) if isinstance(k, _Attr) else c[k]
+
+
+def _ref_set(c, k, v):
+    if isinstance(k, _Attr):
+        setattr(c, k, v)
+    else:
+        c[k] = v
+
+
+class _Attr(str):
+    """an attribute name in a ref map (vs a dict key)"""
+
+
+def _swap_refs(root, new: dict, record: bool = False):
     """replace every reference to an old tensor (by id) with its new one, in the objects reachable from root: lists,
-    dicts and the attributes of this package's objects (programs, builders, stages, handles, the stream)"""
+    dicts and the attributes of this package's objects (programs, builders, stages, handles, the stream).
+    record: return the places replaced, [(container, key, old id)]"""
+    found = []
     seen = set()
     stack = [root]
     while stack:
@@ -463,12 +548,14 @@ def _swap_refs(root, new: dict):
         if isinstance(o, list):
             for i, v in enumerate(o):
                 if id(v) in new:
+                    found.append((o, i, id(v)))
                     o[i] = new[id(v)]
                 else:
                     stack.append(v)
         elif isinstance(o, dict):
             for k, v in list(o.items()):
                 if id(v) in new:
+                    found.append((o, k, id(v)))
                     o[k] = new[id(v)]
                 else:
                     stack.append(v)
@@ -479,6 +566,8 @@ def _swap_refs(root, new: dict):
         ):
             for k, v in list(vars(o).items()):
                 if id(v) in new:
+                    found.append((o, _Attr(k), id(v)))
                     setattr(o, k, new[id(v)])
                 else:
                     stack.append(v)
+    return found if record else None

@@ -125,15 +125,17 @@ def park_test(args, mesh, st, ds, gdir, B):
         reset()
         rec = []
         for t in range(args.steps):
-            if parked and pf is not None and t == 0:  # prefill between capture and replay, then the golden state
-                times["park_s"] = ds.park_l1()
-                between()
-                times["restore_s"] = ds.restore_l1()
-                reset()
-            if parked and pf is None and t == args.steps // 2:
-                times["park_s"] = ds.park_l1()
-                between()
-                times["restore_s"] = ds.restore_l1()
+            # QMK_PARK_CYCLES=n: n park / restore cycles at that point (restore_l1's ref map is used from the 2nd on)
+            for _ in range(int(os.environ.get("QMK_PARK_CYCLES", "1"))):
+                if parked and pf is not None and t == 0:  # prefill between capture and replay, then the golden state
+                    times["park_s"] = ds.park_l1()
+                    between()
+                    times["restore_s"] = ds.restore_l1()
+                    reset()
+                if parked and pf is None and t == args.steps // 2:
+                    times["park_s"] = ds.park_l1()
+                    between()
+                    times["restore_s"] = ds.restore_l1()
             ds.replay(blocking=True)
             lg = torch.cat([HS.read_logits(ds.head.hd, B, c) for c in range(HS.NCHIP)], 1)
             rec.append((lg, st.decode.get(0)[:B].clone()))
