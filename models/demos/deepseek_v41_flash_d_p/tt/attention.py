@@ -772,6 +772,16 @@ class WindowRing:
             return [ttnn.to_torch(t).reshape(RING, self.width) for t in dts]
         return {int(c): ttnn.to_torch(dts[int(c)]).reshape(RING, self.width) for c in sorted(set(chips))}
 
+    def host_rows_start(self, chips) -> dict:
+        """DS41F-0178 batched capture (DNIJ_CAPTURE_BATCH): ``host_rows(chips)``'s reads ENQUEUED, not waited for -- one
+        non-blocking ``cpu_shards`` of the owner chips (chip-linear c = the c-th of ``device_coords()``, the order of
+        ``get_device_tensors``). {chip: host shard tensor}, valid only after the caller synchronizes the mesh."""
+        cs = sorted({int(c) for c in chips})
+        if not cs:
+            return {}
+        coords = self.t.device_coords()
+        return dict(zip(cs, self.t.cpu_shards([coords[c] for c in cs], blocking=False)))
+
     def free(self) -> None:
         if self.t is not None and self.t.is_allocated():
             dealloc(self.t)
@@ -1452,6 +1462,32 @@ class TtWindowCache:
                 src = shards[ring.own[j] or 0]
                 out[lo - p0 : hi - p0] = src[q % RING + lo - q : q % RING + hi - q]
         return out
+
+    def _ring_natural_start(self, p0: int, p1: int):
+        """``_ring_natural(p0, p1)`` in two halves (DS41F-0178 batched capture): the owner reads are enqueued now
+        (``WindowRing.host_rows_start``) and the returned callable, called AFTER the caller synchronizes the mesh, builds
+        the same rows from them. The block bookkeeping is taken now."""
+        out = torch.zeros(max(0, p1 - p0), self.WIDTH, dtype=torch.bfloat16)
+        ring = self.ring
+        if p1 <= p0 or ring.writer is not self and self.keep == "none" or not self.history:
+            return lambda: out
+        plan = [
+            (ring.pos[j], ring.vend[j], ring.own[j] or 0)
+            for j in range(ring.BLOCKS)
+            if ring.pos[j] is not None and max(ring.pos[j], p0) < min(ring.vend[j], p1)
+        ]
+        pend = ring.host_rows_start({c for _, _, c in plan})
+        width = ring.width
+
+        def finish():
+            shards = {c: ttnn.to_torch(h).reshape(RING, width) for c, h in pend.items()}
+            for q, vend, c in plan:
+                lo, hi = max(q, p0), min(vend, p1)
+                if lo < hi:
+                    out[lo - p0 : hi - p0] = shards[c][q % RING + lo - q : q % RING + hi - q]
+            return out
+
+        return finish
 
     def _gather_all(self, t: ttnn.Tensor) -> ttnn.Tensor:
         """[1, 1, n, 512] TILE per chip -> [1, 1, N n, 512] on every chip, chip-linear order r TP + c."""
