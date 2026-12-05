@@ -57,6 +57,7 @@ class ServiceCoreManagerImpl;
 
 namespace program_cache::detail {
 struct ProgramCache;
+struct CachedProgramFactory;
 }  // namespace program_cache::detail
 
 }  // namespace tt::tt_metal
@@ -200,6 +201,12 @@ private:
     std::shared_ptr<ThreadPool> dispatch_thread_pool_;
     std::shared_ptr<ThreadPool> reader_thread_pool_;
     std::unique_ptr<program_cache::detail::ProgramCache> program_cache_;
+    // The workloads the command queues still held when this mesh closed. Like the program cache's entries, they
+    // outlive close_impl() and are destroyed with this object.
+    std::vector<program_cache::detail::CachedProgramFactory> closed_held_workloads_;
+    // Before a sub-device manager switch or a quiesce, with the API lock held: waits for the workloads every command
+    // queue holds (MeshCommandQueueBase::hold_until_complete) and releases them.
+    void drain_held_workloads_nolock();
 
     // Owns the real-time profiler subsystem (per-device sockets, receiver thread, Tracy
     // handler). Constructed by init_realtime_profiler_socket() and torn down in close_impl()

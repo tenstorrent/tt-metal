@@ -5,9 +5,12 @@
 #include <tt_stl/fmt.hpp>
 #include "mesh_command_queue_base.hpp"
 
+#include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/execution/mesh_event.hpp>
+#include <tt-metalium/utils/program_cache.hpp>
 #include <api/tt-metalium/experimental/pinned_memory.hpp>
 #include <algorithm>
+#include <array>
 #include <optional>
 #include <tt-logger/tt-logger.hpp>
 #include <utility>
@@ -48,6 +51,14 @@ std::optional<MeshCoordinateRange> shard_device_range(const std::vector<ShardDat
 
 }  // namespace
 
+struct MeshCommandQueueBase::HeldWorkload {
+    SubDeviceId sub_device_id;
+    // A host-notify event on sub_device_id, recorded right before this queue enqueued its next workload on that
+    // sub-device.
+    std::optional<MeshEvent> completion;
+    program_cache::detail::CachedProgramFactory workload;
+};
+
 MeshCommandQueueBase::MeshCommandQueueBase(
     MeshDevice* mesh_device,
     uint32_t id,
@@ -57,6 +68,8 @@ MeshCommandQueueBase::MeshCommandQueueBase(
     dispatch_thread_pool_(std::move(dispatch_thread_pool)),
     lock_api_function_(std::move(lock_api_function)),
     host_transfer_stats_(&mesh_device->impl().metal_context().host_transfer_stats()) {}
+
+MeshCommandQueueBase::~MeshCommandQueueBase() = default;
 
 MeshCommandQueueBase::ScopedTransferStats::ScopedTransferStats(
     MeshCommandQueueBase& cq,
@@ -118,6 +131,75 @@ uint64_t MeshCommandQueueBase::host_bytes_written(
         }
     }
     return pages * shard_view.page_size();
+}
+
+bool MeshCommandQueueBase::event_completed(const MeshEvent& event) { return EventQuery(event); }
+
+void MeshCommandQueueBase::hold_until_complete(
+    SubDeviceId sub_device_id, program_cache::detail::CachedProgramFactory&& workload) {
+    auto lock = lock_api_function_();
+    held_workloads_.push_back(HeldWorkload{.sub_device_id = sub_device_id, .workload = std::move(workload)});
+}
+
+void MeshCommandQueueBase::release_completed_workloads() {
+    auto lock = lock_api_function_();
+    release_held_workloads_nolock();
+}
+
+std::size_t MeshCommandQueueBase::num_held_workloads() {
+    auto lock = lock_api_function_();
+    return held_workloads_.size();
+}
+
+void MeshCommandQueueBase::drain_held_workloads_nolock() {
+    if (held_workloads_.empty()) {
+        return;
+    }
+    wait_for_held_workloads_nolock();
+    held_workloads_.clear();
+}
+
+void MeshCommandQueueBase::take_held_workloads_nolock(std::vector<program_cache::detail::CachedProgramFactory>& into) {
+    for (auto& h : held_workloads_) {
+        into.push_back(std::move(h.workload));
+    }
+    held_workloads_.clear();
+}
+
+void MeshCommandQueueBase::release_all_held_workloads_nolock() { held_workloads_.clear(); }
+
+void MeshCommandQueueBase::wait_for_held_workloads_nolock() { this->finish_nolock(); }
+
+void MeshCommandQueueBase::record_held_completions_nolock(SubDeviceId sub_device_id) {
+    // On a mesh that spans hosts, only finish() and the drains release, and they need no event.
+    if (spans_hosts()) {
+        return;
+    }
+    const auto unrecorded = [&](const HeldWorkload& h) {
+        return h.sub_device_id == sub_device_id && !h.completion.has_value();
+    };
+    if (std::none_of(held_workloads_.begin(), held_workloads_.end(), unrecorded)) {
+        return;
+    }
+    const std::array sub_device_ids{sub_device_id};
+    const MeshEvent completion = this->enqueue_record_event_to_host_nolock(sub_device_ids);
+    for (auto& h : held_workloads_) {
+        if (unrecorded(h)) {
+            h.completion = completion;
+        }
+    }
+}
+
+void MeshCommandQueueBase::release_held_workloads_nolock(ttsl::Span<const SubDeviceId> finished_sub_device_ids) {
+    // Releasing on completion would free, and so let later allocations reuse, at different points on different hosts.
+    const bool release_on_completion = !spans_hosts();
+    std::erase_if(held_workloads_, [&](const HeldWorkload& h) {
+        if (std::find(finished_sub_device_ids.begin(), finished_sub_device_ids.end(), h.sub_device_id) !=
+            finished_sub_device_ids.end()) {
+            return true;
+        }
+        return release_on_completion && h.completion.has_value() && this->event_completed(*h.completion);
+    });
 }
 
 bool MeshCommandQueueBase::should_pin_write(

@@ -422,6 +422,7 @@ void FDMeshCommandQueue::enqueue_mesh_workload(MeshWorkload& mesh_workload, bool
         auto& sub_device_cq_owner = cq_shared_state_->sub_device_cq_owner;
         auto& sub_device = sub_device_cq_owner[*sub_device_id];
         sub_device.take_ownership(sub_device_id, this->id_);
+        this->record_held_completions_nolock(sub_device_id);
     }
 
     TT_FATAL(
@@ -903,7 +904,18 @@ void FDMeshCommandQueue::finish(ttsl::Span<const SubDeviceId> sub_device_ids) {
 
     // Barrier across all active hosts of the mesh
     active_distributed_context_->barrier();
+
+    this->release_held_workloads_nolock(buffer_dispatch::select_sub_device_ids(mesh_device_, sub_device_ids));
 }
+
+void FDMeshCommandQueue::wait_for_held_workloads_nolock() {
+    this->finish_nolock(mesh_device_->get_sub_device_ids());
+    if (spans_hosts()) {
+        active_distributed_context_->barrier();
+    }
+}
+
+bool FDMeshCommandQueue::spans_hosts() const { return *active_distributed_context_->size() > 1; }
 
 bool FDMeshCommandQueue::write_shard_to_device(
     const MeshBuffer& buffer,
