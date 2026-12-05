@@ -7,7 +7,8 @@
 // kernels read. Then per unit (local expert e, output rows first ... first + rows - 1): the first gate / up block, the
 // unit's x rows (one tile-row of 32 rows per push; row r of the unit is x row x_row_index[first + r], or x row
 // first + r), then the other gate / up blocks of the hidden slice. A gate / up block is block_tiles hidden tiles: per k
-// tile [gate h0, up h0, gate h1, up h1, ...], read from gate_proj / up_proj [E, d, H]. The down blocks are the writer's.
+// tile [gate h0, up h0, gate h1, up h1, ...], read from gate_proj / up_proj ([E, d, H] or blocked
+// [E, H / B, d, B]). The down blocks are the writer's.
 
 #include <cstdint>
 
@@ -30,6 +31,7 @@ void kernel_main() {
     constexpr uint32_t d_tiles = get_named_compile_time_arg_val("d_tiles");
     constexpr uint32_t hidden_tiles = get_named_compile_time_arg_val("hidden_tiles");
     constexpr uint32_t block_tiles = get_named_compile_time_arg_val("block_tiles");
+    constexpr bool blocked_gate_up = get_named_compile_time_arg_val("blocked_gate_up") != 0;
     constexpr uint32_t unit_tiles = get_named_compile_time_arg_val("unit_tiles");
     constexpr uint32_t num_cores = get_named_compile_time_arg_val("num_cores");
     constexpr uint32_t grid_y = get_named_compile_time_arg_val("grid_y");
@@ -107,7 +109,9 @@ void kernel_main() {
     const auto read_gate_up = [&](uint32_t e, uint32_t j) {
         cbgu.reserve_back(GU_TILES);
         for (uint32_t k = 0; k < d_tiles; ++k) {
-            const uint32_t page = (e * d_tiles + k) * hidden_tiles + j * block_tiles;
+            // [E, d, H]: a block's k rows are hidden_tiles apart; blocked [E, H / B, d, B]: the block is contiguous
+            const uint32_t page = blocked_gate_up ? ((e * (hidden_tiles / block_tiles) + j) * d_tiles + k) * block_tiles
+                                                  : (e * d_tiles + k) * hidden_tiles + j * block_tiles;
             for (uint32_t h = 0; h < block_tiles; ++h) {
                 const uint32_t slot = (k * GU_WIDTH + 2 * h) * weight_tile_bytes;
                 noc.async_read(gate_acc, cbgu, weight_tile_bytes, {.page_id = page + h}, {.offset_bytes = slot});

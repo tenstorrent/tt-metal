@@ -66,9 +66,10 @@ tt::tt_metal::ProgramDescriptor PerCoreRoutedExpertFfnProgramFactory::create_des
     auto* device = t.x.device();
 
     const auto& gate_shape = t.gate_proj.padded_shape();
-    const uint32_t num_experts = gate_shape[-3];
+    const bool blocked = gate_shape.rank() == 4;
+    const uint32_t num_experts = gate_shape[0];
     const uint32_t d = gate_shape[-2];
-    const uint32_t hidden = gate_shape[-1];
+    const uint32_t hidden = t.down_proj.padded_shape()[1];
     const uint32_t d_tiles = d / TILE;
     const uint32_t hidden_tiles = hidden / TILE;
     const uint32_t num_global_experts = t.counts.logical_shape()[-1];
@@ -79,7 +80,8 @@ tt::tt_metal::ProgramDescriptor PerCoreRoutedExpertFfnProgramFactory::create_des
     // tiles at a time), 4 where it divides. Down output tiles per dest acquire: up to 4 (fp32 dest, half sync).
     const uint32_t offset_tiles = op.hidden_offset / TILE;
     const uint32_t slice_tiles = op.hidden_size / TILE;
-    const uint32_t block_tiles = slice_tiles % 4 == 0 && offset_tiles % 4 == 0 ? 4 : 2;
+    const uint32_t block_tiles =
+        blocked ? gate_shape[3] / TILE : (slice_tiles % 4 == 0 && offset_tiles % 4 == 0 ? 4 : 2);
     const uint32_t down_pack_tiles = d_tiles % 4 == 0 ? 4 : (d_tiles % 2 == 0 ? 2 : 1);
 
     const tt::DataFormat weight_format = tt::tt_metal::datatype_to_dataformat_converter(t.gate_proj.dtype());
@@ -157,6 +159,7 @@ tt::tt_metal::ProgramDescriptor PerCoreRoutedExpertFfnProgramFactory::create_des
         {"d_tiles", d_tiles},
         {"hidden_tiles", hidden_tiles},
         {"block_tiles", block_tiles},
+        {"blocked_gate_up", blocked ? 1u : 0u},
         {"first_block", offset_tiles / block_tiles},
         {"num_blocks", slice_tiles / block_tiles},
         {"unit_tiles", unit_tiles},

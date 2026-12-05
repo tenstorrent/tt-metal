@@ -51,6 +51,8 @@ def test_compare(mesh_device, device_params, zipf):
     for rep in range(2):
         res[f"model_generic_op_hifi2_ms[{rep}]"] = traced_ms(mesh_device, model_call)
         res[f"per_core_hifi2_ms[{rep}]"] = traced_ms(mesh_device, per_core_call(t, ttnn.MathFidelity.HiFi2))
+        res[f"per_core_hifi2_unblocked_ms[{rep}]"] = traced_ms(
+            mesh_device, per_core_call(t, ttnn.MathFidelity.HiFi2, False))
     res["per_core_lofi_ms"] = traced_ms(mesh_device, per_core_call(t, ttnn.MathFidelity.LoFi))
     res["unified_lofi_ms"] = traced_ms(mesh_device, unified_call(t))
     logger.info(f"COMPARE zipf {zipf}: {res}")

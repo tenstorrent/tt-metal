@@ -23,7 +23,10 @@ namespace ttnn::operations::experimental::deepseek_prefill::per_core_routed_expe
 //
 // Same arguments as unified_routed_expert_moe where they mean the same, except the weights: one stacked tensor per
 // projection (gate_proj / up_proj [E, d, H], down_proj [E, H, d], TILE, bf16 / bf8_b / bf4_b), read through a
-// TensorAccessor, so they may live in DRAM or (sharded) in L1.
+// TensorAccessor, so they may live in DRAM or (sharded) in L1. gate_proj / up_proj may also be blocked,
+// [E, H / B, d, B] (B a multiple of 64, e.g. 128: permute(reshape(w, [E, d, H / B, B]), (0, 2, 1, 3))): each hidden
+// block of an expert is then one contiguous run of pages, which spreads its reads over all DRAM banks (in [E, d, H]
+// a block's rows can fall on a few banks) and is the unit a caller can keep resident per core.
 //
 // The op does not move tokens between devices: x holds the rows as the caller's transport left them, and the expert
 // outputs go to the output rows the region offsets name. Local expert e is global expert

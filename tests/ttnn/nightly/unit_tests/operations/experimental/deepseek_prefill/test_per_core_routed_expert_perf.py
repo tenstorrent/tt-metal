@@ -7,7 +7,8 @@
 Shapes: many small experts, the case the per-core path is for: 96 local experts (3 groups of 32, each group's tokens
 routed top-6 over 256 experts, of which the chip holds 32), d 256, hidden 1280, 14848 tokens per group, Zipf-skewed
 or uniform expert popularity. Time per call: calls captured in a trace and replayed (no host dispatch in the time).
-unified_routed_expert_moe runs at LoFi (its only setting), per_core_routed_expert_moe at HiFi2 and at LoFi.
+unified_routed_expert_moe runs at LoFi (its only setting), per_core_routed_expert_moe at HiFi2 and at LoFi, with
+blocked gate / up weights (and at HiFi2 with [E, d, H] ones).
 """
 
 import time
@@ -88,16 +89,22 @@ def setup(mesh_device, zipf, seed=3):
         "table": row(list(range(EXPERTS))),
         "x_row_index": row(row_index.tolist()),
         "w": [dev(w, ttnn.bfloat16, ttnn.TILE_LAYOUT) for w in (w_gate, w_up, w_down)],
+        # gate / up blocked [E, H / 128, d, 128]: each 4-tile hidden block contiguous
+        "w_blocked": [
+            dev(w.reshape(EXPERTS, D, HIDDEN // 128, 128).permute(0, 2, 1, 3).contiguous(), ttnn.bfloat16, ttnn.TILE_LAYOUT)
+            for w in (w_gate, w_up)
+        ],
         "w_lists": [[dev(w[e], ttnn.bfloat16, ttnn.TILE_LAYOUT) for e in range(EXPERTS)] for w in (w_gate, w_up, w_down)],
         "output": dev(torch.zeros(EXPERTS * n, D).bfloat16(), ttnn.bfloat16),
     }
     return inputs, row_index, counts
 
 
-def per_core_call(t, fidelity):
+def per_core_call(t, fidelity, blocked=True):
+    weights = [*t["w_blocked"], t["w"][2]] if blocked else t["w"]
     cfg = ttnn.WormholeComputeKernelConfig(math_fidelity=fidelity, fp32_dest_acc_en=True, math_approx_mode=False)
     return lambda: ttnn.experimental.deepseek_prefill.per_core_routed_expert_moe(
-        t["x"], t["offsets"], t["counts"], t["table"], *t["w"], TOKENS_PER_GROUP,
+        t["x"], t["offsets"], t["counts"], t["table"], *weights, TOKENS_PER_GROUP,
         compute_kernel_config=cfg, activation=ttnn.RoutedExpertActivation.SwiGluOai,
         x_row_index=t["x_row_index"], output=t["output"],
     )  # fmt: skip
@@ -122,6 +129,7 @@ def test_per_core_routed_expert_perf(mesh_device, device_params, zipf):
     res = {"rows": sum(counts), "max_rows": max(counts), "row_tiles": sum((c + 31) // 32 for c in counts)}
     res["per_core_hifi2_ms"] = traced_ms(mesh_device, per_core_call(t, ttnn.MathFidelity.HiFi2))
     res["per_core_lofi_ms"] = traced_ms(mesh_device, per_core_call(t, ttnn.MathFidelity.LoFi))
+    res["per_core_hifi2_unblocked_ms"] = traced_ms(mesh_device, per_core_call(t, ttnn.MathFidelity.HiFi2, False))
     res["unified_lofi_ms"] = traced_ms(mesh_device, unified_call(t))
     logger.info(f"PER-CORE EXPERTS zipf {zipf}: {res}")
     assert res["per_core_lofi_ms"] < res["unified_lofi_ms"], res

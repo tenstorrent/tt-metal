@@ -37,7 +37,9 @@ void bind_per_core_routed_expert_ffn(::nanobind::module_& mod) {
             expert_region_offsets (ttnn.Tensor): UINT32 ROW_MAJOR, one row: per global expert, its first output row.
             expert_token_counts (ttnn.Tensor): UINT32 ROW_MAJOR, one row: per global expert, its rows.
             global_expert_idx_table (ttnn.Tensor): UINT32 ROW_MAJOR, one row: local expert -> global expert.
-            gate_proj (ttnn.Tensor): TILE (experts, d, hidden), bf16 / bf8_b / bf4_b, any memory config.
+            gate_proj (ttnn.Tensor): TILE (experts, d, hidden), bf16 / bf8_b / bf4_b, any memory config; or blocked
+                (experts, hidden / B, d, B), B a multiple of 64: each B-column hidden block contiguous, which
+                spreads a block's reads over all DRAM banks (faster).
             up_proj (ttnn.Tensor): TILE (experts, d, hidden), as gate_proj.
             down_proj (ttnn.Tensor): TILE (experts, hidden, d), as gate_proj.
             max_dispatched_tokens_per_expert (int): rows of one expert read at most.

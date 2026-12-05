@@ -61,7 +61,7 @@ ttnn::Tensor per_core_routed_expert_moe(
         activation,
         math_fidelity,
         hidden_offset,
-        hidden_size != 0 ? hidden_size : static_cast<uint32_t>(gate_proj.logical_shape()[-1]) - hidden_offset);
+        hidden_size != 0 ? hidden_size : static_cast<uint32_t>(down_proj.logical_shape()[-2]) - hidden_offset);
 }
 
 }  // namespace ttnn::operations::experimental::deepseek_prefill::per_core_routed_expert_ffn

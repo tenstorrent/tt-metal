@@ -48,19 +48,33 @@ void PerCoreRoutedExpertFfnDeviceOperation::validate_on_program_cache_miss(
         t.x.dtype());
 
     const auto& gate_shape = t.gate_proj.padded_shape();
-    TT_FATAL(gate_shape.rank() == 3, "gate_proj must be [experts, d, hidden], got {}", t.gate_proj.logical_shape());
-    const uint32_t num_experts = gate_shape[0], d = gate_shape[1], hidden = gate_shape[2];
+    // [E, d, H], or blocked [E, H / B, d, B]: each B-column hidden block of an expert contiguous (B a multiple of 64)
+    TT_FATAL(
+        gate_shape.rank() == 3 || gate_shape.rank() == 4,
+        "gate_proj must be [experts, d, hidden] or [experts, hidden / block, d, block], got {}",
+        t.gate_proj.logical_shape());
+    const bool blocked = gate_shape.rank() == 4;
+    const uint32_t num_experts = gate_shape[0];
+    const uint32_t d = gate_shape[-2];
+    const uint32_t hidden = blocked ? gate_shape[1] * gate_shape[3] : gate_shape[2];
+    // the hidden granularity: a block of the blocked layout, else two tiles
+    const uint32_t granule = blocked ? gate_shape[3] : 2 * tt::constants::TILE_WIDTH;
     TT_FATAL(t.x.logical_shape()[-1] == d, "x's last dim {} must equal gate_proj's d {}", t.x.logical_shape()[-1], d);
     TT_FATAL(d % tt::constants::TILE_WIDTH == 0, "d ({}) must be a multiple of {}", d, tt::constants::TILE_WIDTH);
-    TT_FATAL(hidden % (2 * tt::constants::TILE_WIDTH) == 0, "hidden ({}) must be a multiple of {}", hidden, 2 * tt::constants::TILE_WIDTH);
     TT_FATAL(
-        op.hidden_size > 0 && op.hidden_offset % (2 * tt::constants::TILE_WIDTH) == 0 &&
-            op.hidden_size % (2 * tt::constants::TILE_WIDTH) == 0 && op.hidden_offset + op.hidden_size <= hidden,
+        granule % (2 * tt::constants::TILE_WIDTH) == 0 && hidden % granule == 0,
+        "hidden ({}) and the hidden block ({}) must be multiples of {}",
+        hidden,
+        granule,
+        2 * tt::constants::TILE_WIDTH);
+    TT_FATAL(
+        op.hidden_size > 0 && op.hidden_offset % granule == 0 && op.hidden_size % granule == 0 &&
+            op.hidden_offset + op.hidden_size <= hidden,
         "hidden slice [{}, {}) must lie in [0, {}) with offset and size multiples of {}",
         op.hidden_offset,
         op.hidden_offset + op.hidden_size,
         hidden,
-        2 * tt::constants::TILE_WIDTH);
+        granule);
     TT_FATAL(
         t.up_proj.padded_shape() == gate_shape,
         "up_proj {} must match gate_proj {}",

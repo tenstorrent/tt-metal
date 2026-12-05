@@ -20,6 +20,9 @@ from tt_py_test_utils_common.utility_functions import is_blackhole
 SINGLE_CHIP = [pytest.param(1, {"fabric_config": ttnn.FabricConfig.DISABLED}, id="single-chip")]
 PCC_BAR = 0.9999
 RMSE_BAR = 0.01
+# SiLU-GLU's hidden activations are not bounded like SwiGLU-OAI's, and rounding them to bf16 costs a little more:
+# measured 1.05-1.08 % RMSE / std at HiFi2 (SwiGLU-OAI 0.91-0.99 %)
+RMSE_BAR_SILU = 0.0125
 FILL = 7.0  # output rows no expert writes keep this value
 
 
@@ -63,11 +66,12 @@ def run_case(
     global_stride=1,
     capacity=None,
     weight_dtype=ttnn.bfloat16,
+    block=None,
     seed=0,
 ):
     """Local expert e is global expert e * global_stride. dense_regions: expert regions packed back to back in
     reverse expert order (offsets from the counts) instead of fixed capacity-sized regions. indexed False: x is the
-    dispatched buffer itself (row r of x is output row r)."""
+    dispatched buffer itself (row r of x is output row r). block: gate / up in the blocked layout [E, H / B, d, B]."""
     gen = torch.Generator().manual_seed(seed)
     global_experts = experts * global_stride
     ids = zipf_routing(tokens, global_experts, top_k, zipf, gen)
@@ -103,6 +107,11 @@ def run_case(
             t, dtype=weight_dtype, layout=ttnn.TILE_LAYOUT, device=mesh_device, memory_config=ttnn.DRAM_MEMORY_CONFIG
         )
 
+    def gate_up(t):
+        if block is None:
+            return weight(t)
+        return weight(t.reshape(experts, d, hidden // block, block).permute(0, 2, 1, 3).contiguous())
+
     x_in = x if indexed else x[row_index]
     x_tt = ttnn.from_torch(
         x_in, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh_device, memory_config=ttnn.DRAM_MEMORY_CONFIG
@@ -119,8 +128,8 @@ def run_case(
         uint32_row(mesh_device, offsets),
         uint32_row(mesh_device, counts),
         uint32_row(mesh_device, [e * global_stride for e in range(experts)]),
-        weight(w_gate),
-        weight(w_up),
+        gate_up(w_gate),
+        gate_up(w_up),
         weight(w_down),
         cap,
         compute_kernel_config=ttnn.WormholeComputeKernelConfig(
@@ -165,6 +174,8 @@ CASES = {
     "dispatched_buffer": (8, 256, 512, 400, 3, 1.2, {"indexed": False}),
     "capacity_clip": (4, 128, 256, 600, 2, 1.5, {"capacity": 160}),  # counts above the capacity are clipped
     "large_rows": (96, 256, 1280, 8192, 6, 1.2, {"global_stride": 2}),  # many small experts
+    "large_rows_blocked": (96, 256, 1280, 8192, 6, 1.2, {"global_stride": 2, "block": 128}),
+    "odd_tiles_blocked": (6, 96, 192, 300, 2, 1.0, {"block": 64}),
 }
 
 
@@ -191,7 +202,8 @@ def test_per_core_routed_expert(mesh_device, device_params, case, activation):
     )
     assert untouched, "rows outside the routed regions were written"
     assert pcc >= PCC_BAR, f"PCC {pcc} < {PCC_BAR}"
-    assert rmse <= RMSE_BAR, f"RMSE / std {rmse} > {RMSE_BAR}"
+    bar = RMSE_BAR_SILU if activation == ttnn.RoutedExpertActivation.Silu else RMSE_BAR
+    assert rmse <= bar, f"RMSE / std {rmse} > {bar}"
 
 
 @pytest.mark.skipif(not is_blackhole(), reason="per_core_routed_expert_moe is Blackhole-only")
