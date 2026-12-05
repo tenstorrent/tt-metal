@@ -20,7 +20,9 @@ kernels. The cases walk both sides of each limit, counted in output tiles per co
   - 100: more full batches and a short one.
 
 Further cases cut the tensor away from the origin in the channel dim, end the slice in the middle of a tile,
-use the 32-bit and 8-bit data types, and keep the tensors in L1.
+use the 32-bit and 8-bit data types, and keep the tensors in L1. The last case runs the same slice first with L1
+free, which builds the batched program, and then with too little L1 left for its 64 KB ring, which must build the
+tile-at-a-time program and not reuse the cached one.
 
 Output shapes follow the device grid, so every case gives the cores the stated number of tiles on the
 2-cluster CI grid (TT_METAL_CORE_GRID_OVERRIDE_TODEPRECATE="3,2") and on a full grid alike.
@@ -70,6 +72,19 @@ def _check_slice(device, shape, begins, ends, dtype, memory_config):
     got = ttnn.to_torch(out)
     assert tuple(got.shape) == tuple(golden.shape)
     assert torch.equal(got.to(golden.dtype), golden)
+
+
+def _fill_l1_leaving(device, bytes_per_core):
+    """Allocate an L1 tensor that leaves about `bytes_per_core` free for program buffers on every core."""
+    view = ttnn.get_memory_view(device, ttnn.BufferType.L1)
+    free = view.largest_contiguous_bytes_free_per_bank
+    if free <= bytes_per_core:
+        pytest.skip(f"only {free} bytes of L1 are free per core, the case needs to leave {bytes_per_core}")
+    bf16_tile_bytes = TILE * TILE * 2
+    tiles = (free - bytes_per_core) // bf16_tile_bytes * view.num_banks
+    return ttnn.allocate_tensor_on_device(
+        ttnn.Shape((1, 1, TILE, tiles * TILE)), ttnn.bfloat16, ttnn.TILE_LAYOUT, device, L1_INTERLEAVED
+    )
 
 
 def _num_cores(device):
@@ -148,3 +163,15 @@ def test_quasar_slice_tile_other_dtypes(device, tiles_per_core, dtype):
 )
 def test_quasar_slice_tile_l1(device, tiles_per_core):
     _run_even_split(device, tiles_per_core, ttnn.bfloat16, L1_INTERLEAVED)
+
+
+def test_quasar_slice_tile_batches_need_free_l1(device):
+    _run_even_split(device, 64, ttnn.bfloat16, ttnn.DRAM_MEMORY_CONFIG)
+    programs_with_l1_free = device.num_program_cache_entries()
+    filler = _fill_l1_leaving(device, 32 * 1024)
+    try:
+        _run_even_split(device, 64, ttnn.bfloat16, ttnn.DRAM_MEMORY_CONFIG)
+        if programs_with_l1_free:
+            assert device.num_program_cache_entries() > programs_with_l1_free
+    finally:
+        ttnn.deallocate(filler)
