@@ -186,6 +186,33 @@ FORCE_INLINE void put_x(uint32_t src, uint32_t tile0, uint32_t n_chunks, uint32_
         }
     }
 }
+// experiment (QMK_GR_XCHG_MC): the glue cores' rectangles as compile-time words GLR<i> / GLN<i> (gr_stage.py)
+template <class C, class F>
+FORCE_INLINE void xchg_mc_each(F&& f) {
+    static_assert(C::GL_NRECT <= 8, "XCHG_MC: at most 8 glue rectangles");
+#define GR_GLR(I)                                                                        \
+    if constexpr (I < C::GL_NRECT) {                                                     \
+        constexpr uint32_t P = C::GLR##I;                                                \
+        f(P & 0xFFu, (P >> 8) & 0xFFu, (P >> 16) & 0xFFu, P >> 24, (uint32_t)C::GLN##I); \
+    }
+    GR_GLR(0) GR_GLR(1) GR_GLR(2) GR_GLR(3) GR_GLR(4) GR_GLR(5) GR_GLR(6) GR_GLR(7)
+#undef GR_GLR
+}
+// experiment (QMK_GR_XDIRECT): [src, src + bytes) -> x landing + off on EVERY reader rectangle from this RISC (both
+// directions on its own NoC)
+template <class C>
+FORCE_INLINE void mcast_land_all(uint32_t src, uint32_t off, uint32_t bytes) {
+    constexpr uint32_t R0 = 4;
+    for (uint32_t r = 0; r < C::NRECT; r++) {
+        const uint64_t dst = qmk::mcast_addr(
+            arg<C>(R0 + 6 * r),
+            arg<C>(R0 + 6 * r + 1),
+            arg<C>(R0 + 6 * r + 2),
+            arg<C>(R0 + 6 * r + 3),
+            C::X_LAND + off);
+        noc_async_write_multicast(src, dst, bytes, arg<C>(R0 + 6 * r + 4));
+    }
+}
 template <class C>
 FORCE_INLINE void epoch_set(uint32_t val_sem, uint32_t epoch);
 // leader, round r of nr: wait for the round's gather, gather buffer tiles [0, ntiles) -> x landing tiles r ntiles ..
@@ -312,12 +339,44 @@ FORCE_INLINE void gr_norm_nc() {
             qmk::mark(24);
             const uint32_t src = get_read_ptr(C::CB_PT);
             const uint32_t inb = cb_base(C::CB_INB) + v * C::NI * P32 + s * 256;
-            for (uint32_t i = 0; i < C::NG; i++) {
-                noc_async_write(src, core_addr<C>(i, inb), 256);
-            }
-            noc_async_write_barrier();
-            for (uint32_t i = 0; i < C::NG; i++) {
-                noc_semaphore_inc(core_addr<C>(i, get_semaphore(C::SEM_P)), 1);
+            if constexpr (C::XCHG_MC) {
+                // experiment (QMK_GR_XCHG_MC): one multicast + one multicast semaphore inc per glue rectangle
+                // (GLR<i>: NoC x0 | y0 << 8 | x1 << 16 | y1 << 24, GLN<i>: cores) that does not hold this core; the
+                // cores of the rectangle holding it get unicasts (a multicast sender cannot be a destination)
+                const uint32_t mx = my_x[0], my = my_y[0];  // NoC 0 coordinates, as the GLR words
+                xchg_mc_each<C>([&](uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1, uint32_t n) {
+                    if (mx >= x0 && mx <= x1 && my >= y0 && my <= y1) {
+                        for (uint32_t i = 0; i < C::NG; i++) {
+                            const uint32_t cx = arg<C>(4 + 6 * C::NRECT + 2 * i), cy = arg<C>(5 + 6 * C::NRECT + 2 * i);
+                            if (cx >= x0 && cx <= x1 && cy >= y0 && cy <= y1) {
+                                noc_async_write(src, get_noc_addr(cx, cy, inb), 256);
+                            }
+                        }
+                    } else {
+                        noc_async_write_multicast(src, qmk::mcast_addr(x0, y0, x1, y1, inb), 256, n);
+                    }
+                });
+                noc_async_write_barrier();
+                xchg_mc_each<C>([&](uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1, uint32_t n) {
+                    if (mx >= x0 && mx <= x1 && my >= y0 && my <= y1) {
+                        for (uint32_t i = 0; i < C::NG; i++) {
+                            const uint32_t cx = arg<C>(4 + 6 * C::NRECT + 2 * i), cy = arg<C>(5 + 6 * C::NRECT + 2 * i);
+                            if (cx >= x0 && cx <= x1 && cy >= y0 && cy <= y1) {
+                                noc_semaphore_inc(get_noc_addr(cx, cy, get_semaphore(C::SEM_P)), 1);
+                            }
+                        }
+                    } else {
+                        noc_semaphore_inc_multicast(qmk::mcast_addr(x0, y0, x1, y1, get_semaphore(C::SEM_P)), 1, n);
+                    }
+                });
+            } else {
+                for (uint32_t i = 0; i < C::NG; i++) {
+                    noc_async_write(src, core_addr<C>(i, inb), 256);
+                }
+                noc_async_write_barrier();
+                for (uint32_t i = 0; i < C::NG; i++) {
+                    noc_semaphore_inc(core_addr<C>(i, get_semaphore(C::SEM_P)), 1);
+                }
             }
             cb_pop_front(C::CB_PT, 1);
         }
@@ -415,15 +474,20 @@ FORCE_INLINE void gr_x_nc() {
         for (uint32_t v = 0; v < C::HV; v++) {
             cb_wait_front(C::CB_XB, 1);
             qmk::mark(29);
-            gather<C>(get_read_ptr(C::CB_XB), s * C::T, C::T, v);
+            if constexpr (C::XDIRECT) {  // experiment: this core's x tiles straight into every reader rectangle
+                static_assert(C::TRB == C::RB && C::HV == 1, "XDIRECT: tiny tiles, one half");
+                mcast_land_all<C>(get_read_ptr(C::CB_XB), s * C::T * ltb<C, 2>(), C::T * ltb<C, 2>());
+            } else {
+                gather<C>(get_read_ptr(C::CB_XB), s * C::T, C::T, v);
+            }
             noc_async_write_barrier();
             cb_pop_front(C::CB_XB, 1);
         }
-        gather_done<C>();
+        gather_done<C>();  // XDIRECT: the leader only counts the writers, then sets the epoch
     }
     qmk::mark(30);
     if (s == 0) {
-        leader_bcast<C>(C::SH ? 0 : 64, C::VAL_SEM);
+        leader_bcast<C>(C::SH || C::XDIRECT ? 0 : 64, C::VAL_SEM);
         qmk::mark(28);
     }
     qmk::mark(C::MARK);
@@ -445,7 +509,7 @@ FORCE_INLINE void gr_feed_br() {
                 }
             }
         } else {
-            leader_bcast<C>(C::FEED_KIND == 1 ? 8 : (C::SH ? 0 : 64), C::VAL_SEM_BR);
+            leader_bcast<C>(C::FEED_KIND == 1 ? 8 : (C::SH || C::XDIRECT ? 0 : 64), C::VAL_SEM_BR);
         }
         qmk::mark(20 + C::FEED_KIND);  // 20 n, 21 h, 22 x: east half + epoch done
     }
