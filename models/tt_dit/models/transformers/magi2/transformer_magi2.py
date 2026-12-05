@@ -97,8 +97,8 @@ SDPA_EXTRA = os.environ.get("MAGI2_SDPA_EXTRA", "1") == "1"
 SDPA_EXTRA_SINGLE_K = int(os.environ.get("MAGI2_SDPA_EXTRA_K1", "0"))
 # s24 a71: the time embedding's host sources and device tensors kept alive for 8 calls (no host->device write from a
 # temporary torch tensor freed while the write may still be pending; the 10 s device-latents pipeline fails at random,
-# 257731 / 257732). MAGI2_EMB_CACHE=0: as before.
-EMB_CACHE = os.environ.get("MAGI2_EMB_CACHE", "1") == "1"
+# 257731 / 257732). Tested: does NOT fix it (257771 lossless fox 33.30, 257774 LP fox 32.50 with it): default off.
+EMB_CACHE = os.environ.get("MAGI2_EMB_CACHE", "0") == "1"
 # a71: ring SDPA softmax with one constant offset per layer instead of the running row max (SDPAProgramConfig.fixed_max):
 # exp(scale * q.k - c), c = the Cauchy-Schwarz bound of the scaled score from the q / k norm weights (|q| <= sqrt(d) *
 # max|1 + w_q| after the RMSNorm, RoPE keeps norms), so no exp input exceeds 0. No max reduce, max subtraction or
@@ -3760,10 +3760,11 @@ class Magi2PreviewTransformer(Module):
                     expk_act=int(get("EXPK_ACT", "2")) or None,  # (253108: LP 0.357-0.360 -> 0.3534-0.3537 s)
                     sdpa_approx=get("SDPA_APPROX", "0") == "1",  # a64: approximate exp in the ring SDPA
                     bf4_linears=[s for s in get("BF4", "").split("/") if s],  # a64: bfloat4_b weights
-                    # a71: preview ring SDPA K / V in bfloat8_b (-72..-85 ms at 160 W, 257455 / 257542; test-size LP
-                    # pipelines pass, 257429) but the FULL-size LP pipeline fails with it (fox CLIP 18.10, gray frames,
-                    # 257589 / 257623): default off
-                    sdpa_kv8=get("SDPA_KV8", "0") == "1",
+                    # a71: preview ring SDPA K / V in bfloat8_b (-72..-85 ms at 160 W, 257455 / 257542). LP default since
+                    # s24: test-size LP pipelines pass (257429); 10 s host loop LP+kv8 fox 35.56 / apple 32.31 vs
+                    # lossless 34.97 / 32.35, frames clean (257763). (The 10 s failures in 257589 / 257623 were the
+                    # device-latents race, which hits lossless too: 257731.)
+                    sdpa_kv8=get("SDPA_KV8", "1") == "1",
                     # a72: bf8 MoE transfers (LP8 above)
                     xag8=get("XAG8", "0") == "1", rs8=get("RS8", "0") == "1", tprs8=get("TPRS8", "0") == "1",
                     s8=int(get("S8", "0") or 0),
