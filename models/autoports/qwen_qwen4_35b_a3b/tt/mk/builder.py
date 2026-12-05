@@ -331,7 +331,8 @@ class MkBuilder:
             return r["idx"]
         idx = self._free_index(self.cb_reqs, cores, MAX_CB, "CB")
         self.cb_reqs[key] = dict(idx=idx, cores=cores, dtype=dtype, rows=tile_rows, pages=pages, tensor=None,
-                                 fp32_dest=fp32_dest, page_bytes=page_bytes, alias=alias)  # fmt: skip
+                                 fp32_dest=fp32_dest, page_bytes=page_bytes, alias=alias,
+                                 stage=getattr(self, "_cur_stage", None))  # fmt: skip
         return idx
 
     def _alias_groups(self):
@@ -395,7 +396,7 @@ class MkBuilder:
                 raise ValueError(f"semaphore {key}: cores grow after the id was assigned")
             return r["idx"]
         idx = self._free_index(self.sem_reqs, cores, MAX_SEM, "semaphore")
-        self.sem_reqs[key] = dict(idx=idx, cores=cores)
+        self.sem_reqs[key] = dict(idx=idx, cores=cores, stage=getattr(self, "_cur_stage", None))
         return idx
 
     def sem_add(self, key, core, n: int = 1) -> int:
@@ -408,7 +409,11 @@ class MkBuilder:
             raise RuntimeError("add after build")
         stage.index = len(self.stages)
         self.stages.append(stage)
-        stage.setup(self)
+        self._cur_stage = getattr(stage, "name", type(stage).__name__)
+        try:
+            stage.setup(self)
+        finally:
+            self._cur_stage = None
         return stage
 
     # ---- shared buffers -----------------------------------------------------------------------------------------
@@ -490,9 +495,71 @@ class MkBuilder:
             if id(t) not in seen:
                 seen.add(id(t))
                 io.append(t)
+        self._calls = calls
+        self._check_l1_overlap(io + [t for t in self.extra_tensors if id(t) not in seen])
         self.built = True
         self.sources = {k: self._source(k[0], k[1], v, probe_t) for k, v in by.items()}
         return MkProgram(self, mpd, io, probe_t, all_cores)
+
+    # ---- per-core L1 / role audit ---------------------------------------------------------------------------------
+    @staticmethod
+    def _l1_span(t):
+        """(cores, address, bytes per shard) of a sharded L1 tensor (or an arena view), else None"""
+        if hasattr(t, "shard_bytes") and hasattr(t, "arena"):  # layer.ArenaView
+            return frozenset(t.cores), int(t.buffer_address()), int(t.shard_bytes())
+        mc = t.memory_config()
+        if mc.buffer_type != ttnn.BufferType.L1 or mc.shard_spec is None:
+            return None
+        cores = frozenset((x, y) for r in mc.shard_spec.grid.ranges() for x in range(r.start.x, r.end.x + 1)
+                          for y in range(r.start.y, r.end.y + 1))  # fmt: skip
+        h, w = (int(v) for v in mc.shard_spec.shape)
+        if t.layout == ttnn.TILE_LAYOUT:
+            th, tw = (int(v) for v in t.tile.tile_shape)
+            nb = -(-h // th) * -(-w // tw) * int(t.tile.get_tile_size(t.dtype))
+        else:
+            nb = h * w * int(t.element_size())
+        return cores, int(t.buffer_address()), nb
+
+    def _check_l1_overlap(self, tensors):
+        """no two different L1 tensors of the program (or of the live programs in extra_tensors) share bytes on a core
+        both are on (the same buffer twice, e.g. a shared result buffer, is one span). Arena bases are skipped: their
+        views are the program's tensors."""
+        bases = {id(t.arena.base()) for t in tensors if hasattr(t, "arena") and hasattr(t, "shard_bytes")}
+        spans, seen = [], set()
+        for t in tensors:
+            if id(t) in bases:
+                continue
+            try:
+                sp = self._l1_span(t)
+            except Exception:  # noqa: BLE001  (a tensor without a readable spec: not checked)
+                continue
+            if sp is None or sp in seen:
+                continue
+            seen.add(sp)
+            spans.append(sp)
+        spans.sort(key=lambda s: s[1])
+        for i, (ca, a, na) in enumerate(spans):
+            for cb_, b_, nb_ in spans[i + 1 :]:
+                if b_ >= a + na:
+                    break
+                both = ca & cb_
+                if both:
+                    raise ValueError(f"L1 tensors overlap on {len(both)} cores (e.g. {sorted(both)[:4]}): "
+                                     f"[{a}, {a + na}) and [{b_}, {b_ + nb_})")  # fmt: skip
+        self.l1_spans = spans
+
+    def core_report(self, core) -> str:
+        """what a core holds in this program: roles, the stage calls per RISC, static CBs, semaphores, L1 tensors"""
+        core = tuple(core)
+        roles = [n for n, cs in self.roles.items() if core in cs]
+        calls = sorted({(c.risc, getattr(c.stage, "name", "?"), c.guest or "") for c in getattr(self, "_calls", [])
+                        if c.role in roles or (c.guest and core in self.roles.get(c.guest, ()))})  # fmt: skip
+        cbs = [(k, r["idx"], r.get("stage"), self._cb_page(r) * r["pages"] if r["tensor"] is None else "tensor")
+               for k, r in self.cb_reqs.items() if core in r["cores"]]  # fmt: skip
+        sems = [(k, r["idx"], r.get("stage")) for k, r in self.sem_reqs.items() if core in r["cores"]]
+        l1 = [(a, n) for cs, a, n in getattr(self, "l1_spans", []) if core in cs]
+        return (f"core {core}: roles {roles}; calls {calls}; CBs {cbs} ({self.cb_bytes(core)} B static); "
+                f"sems {sems}; L1 tensors (addr, bytes) {sorted(l1)}")  # fmt: skip
 
     def _l1_base(self) -> int:
         try:
