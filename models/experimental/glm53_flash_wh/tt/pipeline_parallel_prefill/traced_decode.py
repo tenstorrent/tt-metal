@@ -40,6 +40,7 @@ the session's own states are no longer advanced.
 
 from __future__ import annotations
 
+import os
 from typing import Optional
 
 import torch
@@ -58,6 +59,11 @@ H2D_FIFO_PAGES = 64
 D2H_CORE = ttnn.CoreCoord(0, 3)
 D2H_FIFO_BYTES = 4032  # one pinned 4 KB host page minus the trailing bytes_acked counter
 PCIE_ALIGNMENT = 64
+# 1: the last stage picks the greedy token on device (ttnn.argmax over the gathered logits) and streams one 64 B page
+# (the token id) instead of the fp32 logits (vocab x 4 B over 4 KB socket pages); read_logits() then returns a
+# one-hot stand-in whose argmax is that token. Greedy decode only.
+DEVICE_ARGMAX = os.environ.get("GLM_PP_DEVICE_ARGMAX", "0") not in ("0", "", "false")
+ARGMAX_PAGE = PCIE_ALIGNMENT // 4  # uint32 ids per D2H page
 
 
 def d2h_page_plan(numel: int, elem_bytes: int, page_cap: int = D2H_FIFO_BYTES, align: int = PCIE_ALIGNMENT):
@@ -108,7 +114,7 @@ class _StageTrace:
             )
             self.h2d.set_page_size(PACKET_WIDTH * 4)
         if stage.last:
-            self.out_plan = d2h_page_plan(stage.vocab, 4)
+            self.out_plan = (1, ARGMAX_PAGE) if DEVICE_ARGMAX else d2h_page_plan(stage.vocab, 4)
             self.d2h = ttnn.D2HSocket(
                 ctx.device, ttnn.MeshCoreCoord(ttnn.MeshCoordinate(0, 0), D2H_CORE), D2H_FIFO_BYTES
             )
@@ -142,6 +148,11 @@ class _StageTrace:
         if stage.last:
             lg = stage.logits_device_packed(streams)  # [1, 1, 1, V / tp] fp32
             lg = ttnn.all_gather(lg, dim=3, cluster_axis=1, topology=ttnn.Topology.Linear)
+            if DEVICE_ARGMAX:
+                idx = ttnn.argmax(ttnn.to_layout(lg, RM), dim=-1, keepdim=True)  # uint32 RM [1, 1, 1, 1]
+                page = ttnn.concat([idx] * ARGMAX_PAGE, dim=-1)
+                ttnn.experimental.send_async_d2h(ttnn.reshape(page, (1, ARGMAX_PAGE)), self.d2h)
+                return
             rows, cols = self.out_plan
             out = ttnn.to_layout(ttnn.reshape(lg, (1, 1, rows, cols)), RM, memory_config=L1)
             ttnn.experimental.send_async_d2h(ttnn.reshape(out, (rows, cols)), self.d2h)
@@ -174,6 +185,12 @@ class _StageTrace:
     def read_logits(self) -> torch.Tensor:
         """Last stage: block until this step's logits are off the D2H socket -> fp32 [vocab]."""
         rows, cols = self.out_plan
+        if DEVICE_ARGMAX:
+            ids = torch.empty(rows, cols, dtype=torch.int32)
+            self.d2h.read_tensor(ids)
+            onehot = torch.zeros(self.stage.vocab, dtype=torch.float32)
+            onehot[int(ids[0, 0])] = 1.0
+            return onehot
         out = torch.empty(rows, cols, dtype=torch.float32)
         self.d2h.read_tensor(out)
         return out.reshape(-1)
