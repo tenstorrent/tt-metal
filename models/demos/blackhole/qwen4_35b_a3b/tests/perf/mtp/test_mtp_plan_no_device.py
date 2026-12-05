@@ -11,8 +11,8 @@ from pathlib import Path
 import torch
 
 sys.path.insert(0, str(Path(__file__).parent))
-import mtp_cost_model as cm  # noqa: E402
 import mtp_acc_stats as st  # noqa: E402
+import mtp_cost_model as cm  # noqa: E402
 
 
 def test_hit_and_fed_alignment():
@@ -37,3 +37,15 @@ def test_cost_model_orders_and_anchor():
     assert s["naive"] > s["serial"] > s["wy"]
     assert cm.step(32, 2, "serial") > cm.step(16, 2, "serial")  # 64 rows cost more than 32
     assert abs(cm.gdn_delta(16, 1, None) + cm.GDN_ITEM) < 1e-6  # fewer lanes -> one item less on the critical core
+
+
+def test_batch_model_anchor_and_ordering():
+    import mtp_batch_model as bm
+
+    assert abs(bm.step(32, 1) - 17.53e3) < 30  # plain B=32 = anchor + 80 AR + host
+    plain = [bm.step(b, 1) for b in (4, 8, 16, 32)]
+    assert plain == sorted(plain)  # smaller B is never slower
+    for b in (4, 8, 16, 32):
+        assert bm.step(b, 2, "wy") < bm.step(b, 2, "serial") < bm.step(b, 2, "naive")
+        assert bm.step(b, 2, "serial", "dup", tuple(bm.LEVERS)) < bm.step(b, 2, "serial")
+    assert 8.2e3 < 1.726e6 / 200 < 8.8e3  # 200 tok/s/u at k=1, alpha 0.726 needs ~8.6 ms

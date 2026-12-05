@@ -142,5 +142,56 @@ def main():
             print(k, v)
 
 
-if __name__ == "__main__":
+if __name__ == "__main__" and "--chain" not in sys.argv:
     main()
+
+
+def chain_stats(var="stream", n=4000):
+    """k = 2: P(2nd draft hit | decode-loop state).  Loop state at slot i = fed_i (x[i+1] is main's own pick) AND hit1_i (draft 1 accepted)
+    AND fed_{i+1} (x[i+2] == draft 1, so the teacher-forced token the chained pass was fed IS the draft); 2nd draft hit = draft2(slot i)
+    == main top-1 at i+2.  Pass 2 keeps the KV of slots <= i from pass 1 (main R) and chains only the new slot (exact for the loop).
+    """
+    files = [f for f in sorted(OUT.glob("acc_dev_chain_*.pt"))]
+    rows = []
+    for f in files:
+        d = torch.load(f)
+        tok, mi = d["tokens"], d["main_ids"][..., 0]
+        S = tok.shape[1]
+        i = torch.arange(FIRST, S - 3)
+        d1 = d[f"mtp_ids_{var}"][..., 0][:, i]
+        d2 = d[f"mtp2_ids_{var}"][..., 0][:, i]
+        fed0, fed1 = mi[:, i] == tok[:, i + 1], mi[:, i + 1] == tok[:, i + 2]
+        hit1, hit2 = d1 == mi[:, i + 1], d2 == mi[:, i + 2]
+        rows.append(torch.stack([fed0, fed1, hit1, hit2], -1).float())
+    x = torch.cat(rows)  # [U, P, 4]
+    fed0, fed1, hit1, hit2 = x.unbind(-1)
+    c = fed0 * hit1 * fed1
+
+    def stat(w, h):
+        return (w * h).sum() / w.sum()
+
+    out = {
+        "users": x.shape[0],
+        "a1_loop": stat(fed0, hit1).item(),
+        "a2_given_a1_loop": stat(c, hit2).item(),
+        "n_cond": int(c.sum()),
+    }
+    out["a2_given_hit1_only"] = stat(hit1 * fed1, hit2).item()
+    g = torch.Generator().manual_seed(0)
+    bs = []
+    for _ in range(n):
+        idx = torch.randint(0, x.shape[0], (x.shape[0],), generator=g)
+        f0, f1, h1, h2 = fed0[idx], fed1[idx], hit1[idx], hit2[idx]
+        bs.append(torch.stack([stat(f0, h1), stat(f0 * h1 * f1, h2)]))
+    bs = torch.stack(bs)
+    out["a1_loop_ci"] = [bs[:, 0].quantile(0.025).item(), bs[:, 0].quantile(0.975).item()]
+    out["a2_ci"] = [bs[:, 1].quantile(0.025).item(), bs[:, 1].quantile(0.975).item()]
+    out["tokens_per_round_k2"] = 1 + out["a1_loop"] + out["a1_loop"] * out["a2_given_a1_loop"]
+    return out
+
+
+if __name__ == "__main__" and "--chain" in sys.argv:
+    r = chain_stats()
+    (OUT.parent / "mtp_chain.json").write_text(json.dumps(r, indent=1))
+    print(json.dumps(r, indent=1))
+    sys.exit(0)

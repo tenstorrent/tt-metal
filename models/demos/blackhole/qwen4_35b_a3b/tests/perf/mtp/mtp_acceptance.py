@@ -85,6 +85,9 @@ def main():
         default="",
         help="comma list of K: also the draft top-1 restricted to token ids < K (draft-vocab lever)",
     )
+    ap.add_argument(
+        "--chain", action="store_true", help="also the CHAINED 2nd draft (k=2): slot s fed (MTP out of s-1, emb x[s+1])"
+    )
     a = ap.parse_args()
     torch.set_num_threads(min(a.threads, 24))
     OUT.mkdir(parents=True, exist_ok=True)
@@ -120,9 +123,28 @@ def main():
         res = dict(tokens=tokens, main_ids=main_ids, main_lp=main_lp, weights=a.weights, pcc_mixer=pcc)
         for var in a.variants.split(","):
             t1 = time.time()
-            _, mixed_mtp, _ = mtp.forward(
+            out1, mixed_mtp, st1 = mtp.forward(
                 emb, R[:, : S - 1], hidden_norm=var, position_embeddings=pos, attention_mask=mask
             )
+            if (
+                a.chain
+            ):  # query q = slot s = q+1: input (chained 4H out of slot q, emb x[q+2]); KV of slots <= q from pass 1 (main R), own KV chained
+                S1, n2 = S - 1, S - 2
+                cos, sin = pos
+                pos2 = (torch.cat([cos[:, :S1], cos[:, 1:S1]], 1), torch.cat([sin[:, :S1], sin[:, 1:S1]], 1))
+                q = torch.arange(n2).view(-1, 1)
+                vis = torch.cat([torch.arange(S1).view(1, -1) <= q, torch.eye(n2, dtype=torch.bool)], 1)
+                mask2 = vis.view(1, 1, n2, S1 + n2).expand(U, -1, -1, -1)
+                _, mixed2, _ = mtp.forward(
+                    emb[:, 1:S1],
+                    out1[:, :n2],
+                    hidden_norm=var,
+                    states=st1,
+                    position_embeddings=pos2,
+                    attention_mask=mask2,
+                )
+                ids2, lp2, _ = topk_chunks(mixed2.reshape(-1, mixed2.shape[-1]), head)
+                res[f"mtp2_ids_{var}"] = ids2.view(U, n2, 5)
             ids, lp, lim = topk_chunks(mixed_mtp.reshape(-1, mixed_mtp.shape[-1]), head, limits=limits)
             res[f"mtp_ids_{var}"], res[f"mtp_lp_{var}"] = ids.view(U, S - 1, 5), lp.view(U, S - 1, 5)
             for K, v in lim.items():
