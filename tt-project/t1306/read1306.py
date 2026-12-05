@@ -52,6 +52,11 @@ def real(x):  # the device's bf16 bit patterns (int16) as fp32, exactly; anythin
     return x.astype(np.float32, copy=False)
 
 
+def flat_f(path):  # a small table of values, flat, as fp64 (the timestep values of each side)
+    x = load(path)
+    return None if x is None else x.reshape(-1).astype(np.float64)
+
+
 def flat(path):
     x = load(path)
     return None if x is None else x.reshape(-1).astype(np.int64)
@@ -180,6 +185,19 @@ try:
         if ct.shape == dt.shape:
             m = measure(iter([ct]), iter([dt]))
             extra["T"] = dict(m, reading=reading(m, "E"), how=f"whole tables {list(ct.shape)}")
+        elif ct.shape[-1] == dt.shape[-1] and flat_f(CPU / "in_timestep.npy") is not None and flat_f(DEV / "timestep.npy") is not None \
+                and len(flat_f(CPU / "in_timestep.npy")) == len(ct) and len(flat_f(DEV / "timestep.npy")) == len(dt):
+            # run 4824: the CPU's arg_1 and the device's adaln_idx are modulation-row indices, not rows of these tables
+            # (IndexError in the run before the forced test); the tables' rows are paired by their timestep value instead
+            cv, dv = flat_f(CPU / "in_timestep.npy"), flat_f(DEV / "timestep.npy")
+            pairs = [(i, j) for i in range(len(cv)) for j in range(len(dv)) if abs(float(cv[i]) - float(dv[j])) < 1e-6]
+            lone = [f"{float(dv[j]):g}" for j in range(len(dv)) if j not in {p[1] for p in pairs}]
+            if pairs and {p[0] for p in pairs} == set(range(len(cv))):
+                m = measure(iter([ct[[p[0] for p in pairs]]]), iter([dt[[p[1] for p in pairs]]]))
+                extra["T"] = dict(m, reading=reading(m, "E"), how=f"rows paired by timestep value {[f'{float(x):g}' for x in cv]}, pairs (CPU row, device row) "
+                                  f"{pairs}; device rows with no CPU twin, timestep {lone or 'none'}; which row each token reads is not in the saves")
+            else:
+                extra["T"] = {"reading": "not compared", "why": f"timestep values do not pair: CPU {cv.tolist()}, device {dv.tolist()}"}
         elif ct.shape[-1] == dt.shape[-1] and ca is not None and da is not None and all(compared.values()):
             # the row each paired token reads on each side: the pairs (CPU row, device row) the tokens use
             pairs = sorted({(int(x), int(y)) for k in CLASSES for x, y in zip(ca[C[k]][::97], da[D[k]][::97])})
