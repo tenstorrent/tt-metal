@@ -10,6 +10,7 @@ reads its expert's 768 weight tiles once)."""
 
 from __future__ import annotations
 
+import functools
 import heapq
 import os
 import types
@@ -17,7 +18,10 @@ import types
 import torch
 
 import ttnn
-from models.autoports.qwen_qwen4_35b_a3b.tt.mk.ksrc import MODEL_DIR, inline_source  # noqa: E402
+from models.autoports.qwen_qwen4_35b_a3b.tt.mk.ksrc import MODEL_DIR
+from models.autoports.qwen_qwen4_35b_a3b.tt.mk.ksrc import inline_source as _inline_source  # noqa: E402
+
+inline_source = functools.lru_cache(maxsize=None)(_inline_source)  # once per process (~0.1 ms per kernel per call)
 
 KDIR = os.path.join(MODEL_DIR, "kernels", "prefill")  # sources inlined: snapshot-safe
 H = 2048

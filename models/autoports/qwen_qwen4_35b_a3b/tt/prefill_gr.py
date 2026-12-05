@@ -5,10 +5,14 @@ output u [Sl, 8192] and the 4 normalized branches n_b [Sl, 2048] (tt/prefill.py 
 
 from __future__ import annotations
 
+import functools
 import os
 
 import ttnn
-from models.autoports.qwen_qwen4_35b_a3b.tt.mk.ksrc import MODEL_DIR, inline_source
+from models.autoports.qwen_qwen4_35b_a3b.tt.mk.ksrc import MODEL_DIR
+from models.autoports.qwen_qwen4_35b_a3b.tt.mk.ksrc import inline_source as _inline_source
+
+inline_source = functools.lru_cache(maxsize=None)(_inline_source)  # once per process (~0.1 ms per kernel per call)
 
 KDIR = os.path.join(MODEL_DIR, "kernels", "prefill")
 H = 2048

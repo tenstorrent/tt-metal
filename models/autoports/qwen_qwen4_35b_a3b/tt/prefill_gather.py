@@ -9,13 +9,17 @@ on device; a call costs one read + one write of the tiles.
 
 from __future__ import annotations
 
+import functools
 import os
 
 import numpy as np
 import torch
 
 import ttnn
-from models.autoports.qwen_qwen4_35b_a3b.tt.mk.ksrc import MODEL_DIR, inline_source  # noqa: E402
+from models.autoports.qwen_qwen4_35b_a3b.tt.mk.ksrc import MODEL_DIR
+from models.autoports.qwen_qwen4_35b_a3b.tt.mk.ksrc import inline_source as _inline_source  # noqa: E402
+
+inline_source = functools.lru_cache(maxsize=None)(_inline_source)  # once per process (~0.1 ms per kernel per call)
 
 KDIR = os.path.join(MODEL_DIR, "kernels", "prefill")  # sources inlined: snapshot-safe
 NBANKS = 8
