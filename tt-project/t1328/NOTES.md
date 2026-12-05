@@ -32,3 +32,19 @@ All CPU steps go through fasth3-cpu, so the three post jobs take turns step by s
 4. Step C only after B clears: one blx04 job, second first+last-frame scene with camera motion, seeds 44 and 42,
    served 4 against 3+1 with overlap 32, no old Eros arm.
 5. When the Euler exports are checked: remove data/t1328/eu/*.yuv and close ledger entry 7378's undo.
+
+## State 06:22 PST 12-05 (run 4826)
+
+- blx04: chip 13 (0000:46:00.0) fell off the bus at 06:17:28 PST; the broker's notice
+  `/run/tt-device-broker/power-cycle-pending.json` says a power cycle of the host is possible. A reboot kills
+  the detached jobs `web1328` and `eu1328` (not resumable by the daemon); both resume by hand, they skip what
+  is done: `ttp detach web1328b -- tt-project/t1328/post1328x.sh web`, `ttp detach eu1328b -- tt-project/t1328/post1328x.sh eu`.
+  `vbeu1328` (VBench of the four Euler st.sharp clips, list `R/vb/list-eu.txt`) was started `--resumable`.
+- Step A, LCM set: in, PASS (first `ROWS:` note 06:12 PST). Euler set and both web shapes: measuring.
+- Coordinator update 06:17 PST: the note to sulphur carries the sharpen rows of step A and both web shapes, and
+  per shape whether it reaches the line on the raw export, with the sharpen only, or not at all.
+- Step B: task 1324's post step has written the 3+1 Euler rows of all 10 seeds (3+1 ducks, D >= 3 px, on seeds
+  45, 46, 47, 48); the served arm's rows (`f4-eu`) come last. Re-count with
+  `python3 -I tt-project/t1328/head1328.py` (read only); the verdict that decides is task 1324's own table
+  (`/home/smarton/fasth3/private/head-dip-rate/table.txt`) and its `HEAD10:` note.
+- Step C: nothing prepared or submitted (waits on step B clearing; and on blx04's device after the chip fault).
