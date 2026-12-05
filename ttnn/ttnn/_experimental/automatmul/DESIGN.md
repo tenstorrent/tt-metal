@@ -5975,6 +5975,17 @@ Each gap gives the suspected mechanism and the probe that would settle it.
     would add 1 cycle per response: fits c2 (+0.46 us) but over-predicts the probe (+0.53 vs +0.24). Neither is landed.
     Needs: per-request cost vs request size x readers per bank x issue loop, stamped in own clocks (one bank's readers
     alone), and the c1 tail per writer, before a price change.
+  - Campaign (coordinator option b; Galaxy a08u20, job 258167, `fp_model/isr6/exa/258167`, `fp_model/isr6/camp.py`): one
+    bank's readers alone (bank 2; every other reader skips its reads), the bank's slowest reader span in its own clock,
+    2 passes, M32 bf16 HiFi4 (2.36 MB per bank; at the channel rate 37.27 us). Request size, 4 readers, generic loop
+    (prepared strips c1, pieces capped): 16 / 8 / 4 KB 38.39 / 38.38 / 38.42 us (144 / 288 / 576 requests: no per-request
+    cost beyond the channel within 0.05 us; 2 KB 41.38 is the generic loop's issue bound, priced). Readers per bank, fast
+    row loop: prepared strips c1 / c2 / c3 (4 / 8 / 12 readers) 38.39 / 38.57 / 38.47; in place (6 KB / 2-4 KB / 2 KB rows)
+    37.82 / 38.29 / 38.71. So a bank on its own loses at most 0.2-0.9 us with 8-12 readers and nothing to request size;
+    the full program's c2 - c1 stream difference (+0.54 us, all banks reading) is an inter-bank effect on the request /
+    response network, the ISR-6 / ISR-8 family (the cycle model with ttsim's rules has c2 +1.3 us over c1, all of it
+    after the channels finish: responses still in flight), not a per-request channel cost. Nothing to land from it
+    without the queue dynamics (ISR-8); recorded, stopped (coordinator).
 - **ISR-4: the swap variant with small strided pieces.** kv512_bf4 k2 swap (weights on NoC1) measures 10.89 vs 9.05
   unswapped and the model priced it 8.14 with REQ_A_RD on NoC1; NoC1 reads keep REQ_A_CYC 5 (no NoC1 measurement).
 
