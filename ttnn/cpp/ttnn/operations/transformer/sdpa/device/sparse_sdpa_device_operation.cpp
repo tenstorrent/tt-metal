@@ -276,7 +276,7 @@ ttsl::hash::hash_t SparseSDPAOperation::compute_program_hash(const SparseSDPAPar
         // kv.logical_shape() when sharded (see above) OR block-cyclic: the block-cyclic remap bakes its
         // T-dependent stride gap as a compile-time argument, so the cache length T must be in the hash (a
         // different cache size is a distinct program). A plain interleaved kv keeps T out of the hash by using
-        // a sentinel shape, so changing only T does not recompile.
+        // a sentinel shape, so changing only T does not recompile (unless it changes the plan below).
         (t.kv.memory_config().is_sharded() || attrs.has_block_cyclic()) ? t.kv.logical_shape() : tt::tt_metal::Shape{},
         // Only whether kv is indexed (not which slot): cache_batch_idx's VALUE is re-applied per dispatch
         // (see override_runtime_arguments), so indexing into a different slot reuses the same program.
@@ -292,11 +292,12 @@ ttsl::hash::hash_t SparseSDPAOperation::compute_program_hash(const SparseSDPAPar
         attrs.worker_core_grid,
         // The writer's output accessor differs between DRAM and L1.
         attrs.output_mem_config,
-        // The plan depends on the free L1 (live L1 tensors), which the fields above do not pin.
+        // The plan depends on the free L1 (live L1 tensors) and on T, which the fields above do not pin.
         plan.split_k,
         plan.num_used,
         plan.k_slabs,
-        plan.stage_pages);
+        plan.stage_pages,
+        plan.block_shift);
 }
 
 Tensor sparse_sdpa(

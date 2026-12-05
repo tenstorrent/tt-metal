@@ -14,12 +14,29 @@
 
 namespace tt::block_cyclic {
 
+// x / D for a compile-time D without divu (-mcpu=tt-bh emits it for constant divisors): a multiply-high, an add and
+// two shifts, exact for every 32-bit x (Hacker's Delight 10-8, the 33-bit magic number).
+template <uint32_t D>
+FORCE_INLINE uint32_t div_by(uint32_t x) {
+    static_assert(D > 0);
+    if constexpr ((D & (D - 1)) == 0) {
+        return x / D;
+    } else if constexpr (D > (1u << 31)) {
+        return x >= D ? 1u : 0u;  // the magic below would need a 2^64 shift
+    } else {
+        constexpr uint32_t L = 32 - __builtin_clz(D - 1);  // ceil(log2(D)) >= 2
+        constexpr uint32_t M = static_cast<uint32_t>((uint64_t{1} << (32 + L)) / D - (uint64_t{1} << 32) + 1);
+        const uint32_t t = static_cast<uint32_t>((static_cast<uint64_t>(x) * M) >> 32);
+        return (t + ((x - t) >> 1)) >> (L - 1);
+    }
+}
+
 // invP of the (slab, shard) transpose (see file header). The divisors are template (compile-time) args, so
-// this folds to one divide (mul+shift) + shift/mask.
+// each divide is a shift or div_by's multiply-high.
 template <uint32_t ChunkLocal, uint32_t Sp, uint32_t ShardStrideGap, uint32_t SlabStrideGap>
 FORCE_INLINE uint32_t logical_to_chunked_physical(uint32_t n) {
-    const uint32_t block_idx = n / ChunkLocal;  // = slab*Sp + shard
-    const uint32_t slab = block_idx / Sp;
+    const uint32_t block_idx = div_by<ChunkLocal>(n);  // = slab*Sp + shard
+    const uint32_t slab = div_by<Sp>(block_idx);
     const uint32_t shard = block_idx - slab * Sp;
     return n + shard * ShardStrideGap - slab * SlabStrideGap;
 }
