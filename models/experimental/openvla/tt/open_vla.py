@@ -176,6 +176,26 @@ class PerfCheckpoints:
 CHECKPOINTS = PerfCheckpoints()
 
 
+def reverse_permute(tensor, n_heads, dim1, dim2):
+    """Convert HF Q/K weights to Meta format for Llama's NeoX-style RoPE.
+
+    HF format: [n_heads * head_dim, ...] with head_dim split as [real_half, imag_half]
+    Meta format: [n_heads * head_dim, ...] with head_dim interleaved as [r0, i0, r1, i1, ...]
+    """
+    return tensor.view(n_heads, 2, dim1 // n_heads // 2, dim2).transpose(1, 2).reshape(dim1, dim2)
+
+
+def reverse_permute_1d(tensor):
+    """Convert 1D tensor (bias/norm) from separate real/imag to interleaved RoPE format."""
+    shape = tensor.shape
+    dim = shape[-1]
+    assert dim % 2 == 0, "Last dimension must be even"
+    reals = tensor[..., : dim // 2]
+    imags = tensor[..., dim // 2 :]
+    interleaved = torch.stack((reals, imags), dim=-1).flatten(start_dim=len(shape) - 1)
+    return interleaved
+
+
 def map_openvla_hf_to_meta_keys(loaded_weights):
     hf_to_meta = {
         # Top level mappings
@@ -224,18 +244,41 @@ def map_openvla_hf_to_meta_keys(loaded_weights):
         "language_model.model.layers.{layer}.mlp.down_proj.weight": "layers.{layer}.feed_forward.w2.weight",
     }
 
+    # Head dimension for Llama-2-7B (4096 / 32 = 128)
+    HEAD_DIM = 128
+
     meta_state_dict = {}
     for key, tensor in loaded_weights.items():
         if key in hf_to_meta:
             # Direct match for top-level keys
-            meta_state_dict[hf_to_meta[key]] = tensor
+            new_key = hf_to_meta[key]
+            # Apply Q/K permutation for RoPE compatibility
+            if "q_proj.weight" in key or "k_proj.weight" in key:
+                n_heads = tensor.shape[0] // HEAD_DIM
+                tensor = reverse_permute(tensor, n_heads, tensor.shape[0], tensor.shape[1])
+            elif "q_proj.bias" in key or "k_proj.bias" in key:
+                n_heads = tensor.shape[0] // HEAD_DIM
+                tensor = reverse_permute(tensor, n_heads, tensor.shape[0], 1).squeeze(-1)
+            elif "q_norm.weight" in key or "k_norm.weight" in key:
+                tensor = reverse_permute_1d(tensor)
+            meta_state_dict[new_key] = tensor
         elif "language_model.model.layers." in key:
             # Extract layer number and form a template key
             parts = key.split(".")
             layer_num = parts[3]
             template_key = "language_model.model.layers.{layer}." + ".".join(parts[4:])
             if template_key in hf_to_meta:
-                meta_state_dict[hf_to_meta[template_key].format(layer=layer_num)] = tensor
+                new_key = hf_to_meta[template_key].format(layer=layer_num)
+                # Apply Q/K permutation for RoPE compatibility
+                if "q_proj.weight" in key or "k_proj.weight" in key:
+                    n_heads = tensor.shape[0] // HEAD_DIM
+                    tensor = reverse_permute(tensor, n_heads, tensor.shape[0], tensor.shape[1])
+                elif "q_proj.bias" in key or "k_proj.bias" in key:
+                    n_heads = tensor.shape[0] // HEAD_DIM
+                    tensor = reverse_permute(tensor, n_heads, tensor.shape[0], 1).squeeze(-1)
+                elif "q_norm.weight" in key or "k_norm.weight" in key:
+                    tensor = reverse_permute_1d(tensor)
+                meta_state_dict[new_key] = tensor
 
     return meta_state_dict
 
@@ -1536,7 +1579,8 @@ class PrismaticForConditionalGeneration(PrismaticPreTrainedModel):
 
 def get_final_action(generated_ids, action_dims, bin_centers, vocab_size, action_norm_stats):
     # Extract predicted action tokens and translate into (normalized) continuous actions
-    predicted_action_token_ids = generated_ids[0, -action_dims:].cpu().numpy()
+    # Off-by-one fix: skip first generated token (not an action token), take next action_dims tokens
+    predicted_action_token_ids = generated_ids[0, -(action_dims + 1):-1].cpu().numpy()
     discretized_actions = vocab_size - predicted_action_token_ids
     discretized_actions = np.clip(discretized_actions - 1, a_min=0, a_max=bin_centers.shape[0] - 1)
     normalized_actions = bin_centers[discretized_actions]
@@ -1640,18 +1684,23 @@ class TTOpenVLAForActionPrediction(PrismaticForConditionalGeneration, Generation
             )
 
         # Run VLA inference
+        # Generate action_dim + 1 tokens and skip the first generated token (off-by-one fix)
+        # The first generated token after the prompt is not an action token (e.g., newline/start token)
         action_dim = self.get_action_dim(unnorm_key)
         if self.ttnn_device is not None:
             self.language_model.num_actions = action_dim
             # Use TTNN generator directly to get correct action token sequence including prefill token
-            generated_ids = self._generate_ttnn_action(input_ids, action_dim, **kwargs)
+            generated_ids = self._generate_ttnn_action(input_ids, action_dim + 1, **kwargs)
         else:
-            generated_ids = self.generate(input_ids, max_new_tokens=action_dim, **kwargs)
+            generated_ids = self.generate(input_ids, max_new_tokens=action_dim + 1, **kwargs)
 
-        # Extract action tokens (last N tokens where N = action_dim)
-        action_token_ids = (
-            generated_ids[0, -action_dim:].tolist() if generated_ids.dim() > 1 else generated_ids[-action_dim:].tolist()
-        )
+        # Extract action tokens: skip first generated token, take next action_dim tokens
+        # generated_ids contains [input_tokens, generated_token_0, generated_token_1, ..., generated_token_action_dim]
+        # We want generated_token_1 through generated_token_action_dim (indices -(action_dim+1) to -1)
+        if generated_ids.dim() > 1:
+            action_token_ids = generated_ids[0, -(action_dim + 1):-1].tolist()
+        else:
+            action_token_ids = generated_ids[-(action_dim + 1):-1].tolist()
 
         # get final actions
         actions = get_final_action(
