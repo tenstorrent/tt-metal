@@ -234,7 +234,7 @@ Both modes support:
 
 - `--dry-run` – Print the MPI command without executing
 - `--verbose` / `-v` – Show path resolution and diagnostics
-- `--mpi-args` – Extra MPI arguments (e.g., `--bind-to core`)
+- `--mpi-args` – Extra MPI arguments (e.g., `--mca btl self,tcp`)
 - `--tcp-interface` – NIC for MPI TCP (e.g., `cnx1`)
 - `--bare` – Disable default multi-host MPI settings
 - `--mock-cluster-rank-binding` – Mock cluster descriptor mapping file (rank → descriptor path). When used with auto allocation mode, `--hosts` is not required; processes run locally with one rank per mapping entry, each rank getting its corresponding descriptor via `TT_METAL_MOCK_CLUSTER_DESC_PATH`.
@@ -267,15 +267,19 @@ rank 1=host-a slot=8-15
 A host with one rank gets all its cores. Slots are hwloc logical core indexes (`lstopo -l`), the numbering Open MPI
 rankfiles use.
 
-Binding is the default (`--rank-cpu-binding cores`), and a run that cannot bind every rank fails before any rank
-starts, saying why:
+tt-run cannot bind every rank when:
 - a host has fewer than two usable cores per rank (the Phase 1 log names the host), as in mock runs that put many
   ranks on one machine;
-- `--oversubscribe` in `--mpi-args`, which turns Open MPI's binding off;
-- a `--bind-to` in `--mpi-args`, which replaces it;
+- `--mpi-args` overrides the binding: `--bind-to`, `--oversubscribe` (which turns it off), `--map-by`, `--rankfile`,
+  `--cpu-set`, or the same as MCA settings, also through `OMPI_MCA_*` / `PRTE_MCA_*` in the environment;
 - `TT_METAL_NUMA_BASED_AFFINITY=1`, which binds device worker threads across every host CPU.
 
-Pass `--rank-cpu-binding none` to run such jobs with the ranks unbound.
+`--rank-cpu-binding` decides what happens then:
+- `auto` (default): warn, saying why, and run the ranks unbound.
+- `cores`: fail before any rank starts.
+- `none`: always run the ranks unbound.
+
+Phase 1 itself always runs unbound, whatever `--mpi-args` binds Phase 2 to, so it sees every core of its host.
 
 - `--rank-cpu-exclude 1,2` leaves the listed CPUs and the rest of their cores out of every rank's share on every
   host, for example cores a storage client keeps busy. Takes a Linux CPU list (`1,2`, `0-3`). Naming a CPU a host

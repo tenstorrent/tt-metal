@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// A rank program for tests/ttnn/distributed/test_rank_cpu_affinity.py, launched through tt-run. It prints one line:
+// A rank program for test_rank_cpu_affinity.py, launched through tt-run. It prints one line:
 // the CPUs this process may run on, whether threads it starts may run on the same CPUs, and the CPUs those threads
 // actually ran on while they kept busy.
 
