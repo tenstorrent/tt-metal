@@ -44,7 +44,7 @@ exhausted generality list leaves perf-only phases. The queue below is one perf r
 perf-flagged loose case. The verifier's measurement shows that after it the op sits on the
 launch floor, so no further device-side headroom exists to queue.
 
-### [ ] Refinement 1 — Speed up the perf-flagged production move (overlap from above, d = +4352)
+### [x] Refinement 1 — Speed up the perf-flagged production move (overlap from above, d = +4352)
 
 **Type**: perf
 
@@ -101,3 +101,4 @@ launch floor, so no further device-side headroom exists to queue.
   programs).
 - The golden suite is 9/9 and the unit suite (acceptance + kernel regimes + precision) is green.
 - If the secondary lever measures within noise, it is left out and recorded in the changelog.
+**Outcome**: Bench medians (Blackhole, 5 reps, same session A/B) Phase 0 → now: up_half (flagged, d=+4352) 847–868 → 809–817 ns (≈ −5 %, golden L0 825 ns vs 859–903 before); down_half 905 → 826–843; up_full 782 → 768–769; up_tile 1208 → 1156–1201; d = 0 still zero programs; bit-exact. The win is the *secondary* lever, `NUM_MOVERS = 2` (default): mover 1 on BRISC/NoC1 takes half the bytes — halves when disjoint, residue-mod-|d| segments when ordered, so every hazard chain stays on one RISC with no cross-RISC sync. The *primary* lever, trid pipelining (`INFLIGHT_DEPTH` m), is correct (60-case pinned test m∈{1,2,4} × R∈{1,2}, inverted-order mutation fails 42/60) but slower at every m > 1 (up_half m=2: +60 ns, m=4: +300 ns; up_tile m=8: 5.1 µs), so it is parked at m = 1 (untagged, Phase 0 schedule). Ablation: the chain is RISC-issue-bound, not NoC-latency-bound — each extra read costs ~25 ns to issue, set_read_trid ~15–20 ns, each trid wait ~25 ns, more than the round trip it hides (tagged-but-unwaited and untagged-unwaited stubs both stay above the per-read cost). Remaining: ~80 ns above the ~730 ns 64-core launch floor on the flagged case, of which ~40 ns is the disjoint copy itself and ~40 ns the one remaining per-mover barrier round trip. Next would be removing that barrier by proving NoC self-read request ordering (request j+1 served after request j's source reads), not done because the contract forbids relying on unproven ordering.

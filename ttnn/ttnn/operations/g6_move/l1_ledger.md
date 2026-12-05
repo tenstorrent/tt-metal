@@ -23,13 +23,15 @@ Non-CB L1 the call touches (for BB-05 accounting, not op-owned scratch):
 | `S` (`shard_bytes`) | `(shard_h/32)·(shard_w/32)·page_size`; 8704 B in production | shard spec (validated: shard dims multiples of 32); `page_size` = 1088 B (bfloat8_b, SUPPORTED) |
 | `MAX_CHUNK_BYTES` | `16 ≤ MAX_CHUNK_BYTES ≤ S`, multiple of 16; Phase 0 = `S` | host constant |
 | `d` | any multiple of 16 (allocator alignment) | runtime; never sizes L1 |
-| `chunk_bytes` | `≤ min(MAX_CHUNK_BYTES, abs(d), S)` | kernel clamp; in-flight NoC bytes only |
+| `NUM_MOVERS` (R) | 1 or 2; default 2 (Refinement 1) | host constant → kernel count + CT arg; mover 0 NCRISC/NoC0, mover 1 BRISC/NoC1. Partitions bytes (halves when disjoint, residue mod `abs(d)` when ordered); adds no L1 |
+| `INFLIGHT_DEPTH` (m) | `1 ≤ m ≤ 15`; default 1 (Refinement 1) | host constant → CT arg; ordered sub-chunks under trids, in-flight NoC bytes only; adds no L1 |
+| `chunk_bytes` | `≤ min(MAX_CHUNK_BYTES, mover segment ≤ abs(d), S)`, further `/ m` when m > 1 | kernel clamp; in-flight NoC bytes only |
 
 ## Total per-core footprint
 
 `L1_op = 0` bytes of CB/scratch, for every shape and every `d`. The output's `S` bytes replace the
-input's released `S` bytes. Nothing scales with any knob: `MAX_CHUNK_BYTES` and `d` change the
-NoC transaction count, not L1. BB-05 (1347776 B) holds for every golden INPUT; no host refusal is
+input's released `S` bytes. Nothing scales with any knob: `MAX_CHUNK_BYTES`, `INFLIGHT_DEPTH`,
+`NUM_MOVERS` and `d` change the NoC transaction count / which RISC issues it, not L1. BB-05 (1347776 B) holds for every golden INPUT; no host refusal is
 needed.
 
 ## Data-movement budget (chosen split: each core moves its own shard in its own L1)
@@ -40,7 +42,8 @@ needed.
 | out | 0 (written once, `S` per core, same L1); 0 writes when `d = 0` | each output byte is the image of exactly one input byte | none |
 
 Totals per tier (production, `d ≠ 0`): DRAM 0 B; cross-core NoC 0 B; core-local L1 557056 B read +
-557056 B written (8704 B + 8704 B per core × 64). `d = 0`: 0 B everywhere, no program.
+557056 B written (8704 B + 8704 B per core × 64). With `NUM_MOVERS = 2` the same bytes are split
+over NoC0 (NCRISC) and NoC1 (BRISC), each byte still read once and written once. `d = 0`: 0 B everywhere, no program.
 
 > Cheapest-traffic split considered: each core moves its own shard in place — minimum (one local
 > read + one local write per byte, 0 DRAM, 0 cross-core). Implemented: the same split. The

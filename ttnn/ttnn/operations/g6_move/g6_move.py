@@ -114,6 +114,8 @@ def _cache_key(input_tensor):
         str(input_tensor.memory_config()),
         input_tensor.buffer_page_size(),
         _pd.MAX_CHUNK_BYTES,  # block-extent knob: a CT arg, so it must key the Python cache too
+        _pd.INFLIGHT_DEPTH,  # hazard-chain depth knob: a CT arg too
+        _pd.NUM_MOVERS,  # mover-count knob: kernel count + CT arg
     )
 
 

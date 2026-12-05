@@ -1,1 +1,2 @@
 {"event":"test_run","status":"pass","tests":"test_g6_move.py (8, plain+dev), golden (9), MAX_CHUNK_BYTES in {S,3264,16}","perf_ns":{"above_half":433,"above_full":367},"ts":"2026-12-05T03:32:16+01:00"}
+{"event":"test_run","status":"pass","tests":"unit dir 171 passed, golden 9/9","perf":"up_half 847-868 -> 809-817 ns with NUM_MOVERS=2; trid m>1 slower (issue-bound), parked m=1","ts":"2026-12-05T04:01:57+01:00"}
