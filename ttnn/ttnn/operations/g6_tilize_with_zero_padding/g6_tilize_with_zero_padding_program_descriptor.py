@@ -232,6 +232,8 @@ def get_program_descriptor(device, input_tensor, out):
         grid_size.y,
         tuple(input_tensor.shape),
         input_tensor.dtype,
+        input_tensor.layout,
+        input_tensor.memory_config(),  # output memory config = input's (BB-07: complete key)
         BLOCK_TILE_ROWS,
         MIN_BLOCK_WIDTH_TILES,
         FORCE_NUM_COL_BLOCKS,

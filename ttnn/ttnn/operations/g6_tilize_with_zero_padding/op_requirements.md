@@ -1,0 +1,59 @@
+# Operation Requirements: g6_tilize_with_zero_padding
+
+## Definition
+- **Formula**: `y[n,h,w] = x[n,h,w]` for `h < H, w < W`; `y[n,h,w] = +0.0 (0x0000)` for `H ≤ h < Hp` or `W ≤ w < Wp`; `Hp = 32·ceil(H/32)`, `Wp = 32·ceil(W/32)`; `n` = folded `d0·d1`. Output is TILE layout.
+- **PyTorch Reference**:
+  ```python
+  def ref(x):
+      *lead, h, w = x.shape
+      out = torch.zeros(tuple(lead) + (-(-h // 32) * 32, -(-w // 32) * 32), dtype=x.dtype)
+      out[..., :h, :w] = x
+      return out
+  ```
+- **Import Path**: `from ttnn.operations.g6_tilize_with_zero_padding import g6_tilize_with_zero_padding`
+- **Function Signature**: `g6_tilize_with_zero_padding(input_tensor: ttnn.Tensor) -> ttnn.Tensor` — bf16 ROW_MAJOR DRAM-interleaved `(d0,d1,H,W)` in, bf16 TILE DRAM-interleaved `(d0,d1,Hp,Wp)` out. Graded bit-exact.
+
+## Phases
+
+> **Non-regression rule**: Every refinement must pass all tests from prior phases.
+> **Drift signal**: XPASS-strict failures mean the implementer added support but forgot to update SUPPORTED. The implementer fixes by updating SUPPORTED.
+> **Checkbox protocol**: Implementer marks `[x]` when the refinement is complete and all tests pass, `[~]` when real work landed but at least one named axis value is deferred (treated as completed by the queue, surfaced as partial), `[ ]` only when nothing usable was produced.
+> **Refinement ID + follow-up naming (mandatory — the runner parses this)**: Primary refinements are `Refinement N` (e.g. `Refinement 1`, `Refinement 2`). When you ship `[~]` partial and file the sharper follow-up the partial-tick protocol requires, name it by appending a lowercase letter to the parent's number: `Refinement 1b`, `Refinement 1c`, … (never `Refinement 1.5`, `Refinement 1 (follow-up)`, or a fresh number). Order follow-ups immediately after their parent so the queue runs them before later refinements — a partial's remaining-blocker follow-up must be picked next, not leapfrogged. The runner's parser matches exactly `Refinement \d+[a-z]?`; any other shape is invisible to the queue and silently skipped.
+
+> **Queue shape**: `TARGET − SUPPORTED` is empty (Phase 0 = TARGET; `tile_aligned` / `w_non_aligned` are refused by the spec and not planned). Generality is exhausted, so every remaining phase is a measured **perf** refinement on the perf-flagged case (`LOOSE_CASES[0]`, c1). Per `eval/prompts/perf_rules.txt` only cells > 32 tiles are measured — that is c1 alone; c2/c3 only stay green. A device-ns difference within ~2–3 % is noise.
+
+### [x] Phase 0 — Core Implementation
+
+- **SUPPORTED dtype**: [bfloat16]
+- **SUPPORTED layout**: [ROW_MAJOR_LAYOUT] (input; output always TILE)
+- **SUPPORTED shape-derived axes**: alignment = h_non_aligned (= TARGET)
+- **SUPPORTED op-specific axes**: none (no kwargs)
+- **Cores**: full grid via cost-function split of (tile_row × column-block) units — c1 64 cores (k=2, 8-tile blocks), c2 8, c3 2
+- **Compute config**: default (no arithmetic; UInt16 CBs, standard tilize, `fp32_dest_acc_en=False`)
+- **Golden baseline**: 8 / 8 axis-tagged cells passing + 2 / 2 regression tests (per verifier CLI)
+- **Device time (30-run median)**: c1 7310 ns (stock 16877 ns), c2 2528 ns (stock 10173), c3 2185 ns (stock 3491)
+
+### [ ] Refinement 1 — Overlap read / tilize / write inside each core on the perf-flagged profile
+
+**Type**: perf
+
+**Goal**: `feature_spec.LOOSE_CASES[0]` flags **(1, 1, 1000, 512) bf16 ROW_MAJOR DRAM → (1, 1, 1024, 512) bf16 TILE DRAM**, bit-exact gate, as the mandatory perf target; the lead's goal is ≤ 1.35× the hardware bound (nominal p150 DRAM ≈ 512 GB/s → 2 072 576 B ≈ 4.05 µs; measure the achievable bound yourself, e.g. a plain DRAM-copy of the same bytes on the same grid). Today c1 is 7.31 µs on 64 cores, ≈ 1.8× nominal. Evidence it is **per-core latency/serialization, not bandwidth**: each core owns one unit, so read (32 × 512 B row chunks + barrier) → tilize (8 tiles) → write (8 × 2 KB) run strictly back-to-back and the depth-2 CBs buy nothing; and forcing k=4 (110 cores, 18 owning two 4-tile units) went 6.9 → 10.7 µs — a second unit costs ~3.8 µs, far more than its bytes. Levers from `ttnn/ttnn/operations/examples/master.md`, all ⭐⭐ T2 and co-tunable on the existing knob surface:
+- **sub-block pipelining** (op_design perf lamp L3): push each core's block in ≥ 2 pieces (e.g. per tile-column-group of the row chunk, or by turning `BLOCK_TILE_ROWS`/`FORCE_NUM_COL_BLOCKS`/depth so a core owns ≥ 2 units) so tilize of piece i overlaps the reads of piece i+1 and the writes of piece i−1 — `double_buffer`;
+- once per-unit cost is overlapped, **re-evaluate grid occupancy** (k=4 on all 110 cores, or the `MIN_BLOCK_WIDTH_TILES` floor, lamp L2) — `width_split`;
+- **bank stagger** of each core's row issue order (lamp L4) — `bank_stagger` (`stagger_rows`, measured 1.05× at one height-block per core on BH);
+- barrier granularity on the read stream if the block can't widen — `trid_double_issue`.
+No SUPPORTED change. Keep every knob a single-source parameter (a sub-block factor is a new knob: one host constant → CT arg, CB pages derived from it).
+
+**Verifier notes**: the L1 ledger's "capacity 2 blocks vs live set 1 block (second slot unused at one unit/core)" finding is folded here — whatever sub-block / depth scheme lands, update `l1_ledger.md` rows (capacity, live set, axis accounting) and the plan report (`plan()`, BB-08) to match. Bit-exactness is the gate — the zero-fill must still land (barrier) before the push of whichever piece holds the tail rows, and no piece may be pushed with stale rows. The cache key must include any new knob.
+
+**Done when**: measured device-ns on c1 improves beyond noise (> ~3 %) moving it toward ≤ 1.35× the measured bound; golden suite green (bit-exact, incl. stale-buffer / special-bits loose cases) and acceptance + knob tests green; no regression on the guard set (one representative per distinct kernel path × layout × placement — here the single R-grid path: c1, plus c2/c3 staying green).
+
+### [ ] Refinement 2 — Remaining c1 headroom: data-movement RISC issue / both-DM-RISC split
+
+**Type**: perf
+
+**Goal**: after Refinement 1, if c1 is still > 1.35× the measured DRAM bound (check with `/perf-ceiling-dm` first), find the remaining critical path on the flagged shape (1, 1, 1000, 512) and attack it with the next relevant catalog levers in `ttnn/ttnn/operations/examples/master.md`: if the reader RISC is issue-bound (32+ row-chunk reads per block per core), split the disjoint row reads across NCRISC and BRISC (`split_reader`, ⭐⭐ T2 — first confirm the reader is the critical RISC); if the writer half is critical, batch/stagger its tile writes (`noc_placement`, `bank_stagger` write side); if per-core launch/fixed cost dominates, re-tune the cost function's core count vs. block size with the overlap from Refinement 1 in place (lamp L1). No SUPPORTED change.
+
+**Verifier notes**: conditional on headroom — if Refinement 1 already lands c1 within ~1.35× of the measured bound, or `/perf-ceiling-dm` reports no DM headroom, mark this `[x]` with the measurement as the record (no code change) rather than forcing a lever. Do not move work across the op boundary (BB-09) and keep one program per call (BB-01).
+
+**Done when**: either (a) measured device-ns on c1 improves beyond noise with the golden suite green and no regression on the guard set (c1; c2/c3 green), or (b) a recorded measurement shows c1 within 1.35× of the measured bound / no DM headroom, with that evidence in the changelog.
