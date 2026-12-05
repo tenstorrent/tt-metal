@@ -66,6 +66,19 @@ Between the two snapshots the decode path changed by AR sliced delivery (its sin
 switches. B=8 moves by about the run-to-run noise (1.1-1.5%). B=16 is faster by about 1.3 ms (about 33 us per layer),
 consistent with AR slicing growing with B; not bisected.
 
+B=32 (b32_retime, snapshot e46aa28c46c, same flags; after the B=32 tie gate passed: tie32_grfix, 0 of 320 rows
+unlike row 0; 32 QSA cores, MIN_CORES 64 does not apply at B 32), traced, one run each:
+
+| B  | ctx   | ms/step | tok/s | util vs real-union floor (extrapolated) |
+|----|-------|---------|-------|------------------------------------------|
+| 32 | 4096  | 30.019  | 1066  | 0.33 (floor ~9.9 ms)                     |
+| 32 | 32000 | 35.944  | 890   | 0.28 (floor ~10.2 ms)                    |
+
+The B=32 floor is extrapolated, not measured: the B 8 -> 16 real-union floors are linear in the expert union (0.088
+ms per expert), and B=32's union is 101.8. Throughput is +15% (4096) and +10% (32000) over B=16 for 2x the rows;
+per layer 750 / 899 us. Per-part gaps at B=32 are not measured yet: --gaps with QMK_NO_POOL=1 (each layer program its
+own L1 scratch) runs out of L1 at B=32 (GR W_down shard, 147456 B per bank); requeued after swe100 with the pool on.
+
 IDDEAL (MoE expert-id dealing, 08b0a65801c) is the cost of batch invariance at B > 1. It deals each expert's partial
 to the reader group `id % 3` (a fixed summation order per row) instead of by union position. That makes groups
 unbalanced, and a group can be empty. The cost is 0.45-0.77 ms/step (2-5%; 9-17 us per layer program in the single-layer
@@ -79,7 +92,7 @@ firmware 19.15.0.0. Run spec: run_spec.json (copy of bringup/run_spec.json).
 
 Served decode past 100K (ctx168k_20261205T1325, rev ac41f6bfec8, max_model_len 172032, one 120000-token prompt alone, 256 tokens decoded): 65.3 tok/s at B=8 and 58.2 tok/s at B=16 (server bucket B, one active row; TTFT 128 / 134 s for the 120K prefill). Served checks ALL PASS at both B in the same runs.
 
-Not yet measured: ctx 1048576 (KV pool holds ~822K tokens per chip set at 1 slot: the largest that fits replaces it); B=32 re-time after its fix; (B>1 with distinct tokens: measured above).
+Not yet measured: ctx 1048576 (KV pool holds ~822K tokens per chip set at 1 slot: the largest that fits replaces it); B=32 per-part gaps; (B>1 with distinct tokens: measured above).
 Gap by part, B=1 4K (per program, measured | floor): GDN layer 123-129 | 42 us (x30: ~2.5 ms over), QSA layer 205 | 43
 us (x10: ~1.6 ms over), PLE 60 | 11 us (replicated projections; design floor 47; K-split not built: ~35 us/step for ~5 h),
 head 310 | 268 us. Program boundaries ~0.2 us each (200 KB config window).
