@@ -428,6 +428,14 @@ an op request's approval and the op-gen launch (section 5), and evidence that th
 needing a shared file, a wider allowed path, a framework fix, a rerun, a retry after a stop) you decide, do, log in
 supervision.md, and report in one line.
 
+A perf-only change that breaks correctness exposes a bug: investigate, never just reject (owner, 2026-12-05,
+DeepSeek-V4.1 EA.1: the gather engine forced on at every history made the packed fast tier's slot-isolation check find
+12 mismatching outputs). When a change meant to move only timing changes any output (isolation / prompt leakage, served
+caches, bit identity, determinism), keep the change in the tree as the reproducer, do not decide the pick, and queue an
+investigation first: locate the differing segment / layer / tensor, check whether the shipped path can reach the same
+code (e.g. a mixed chunk where a short segment rides a path the threshold seems to exclude), fix the root cause with a
+permanent test, then measure the pick again. Report it to the owner at once.
+
 Order the queue by expected value (owner, 2026-12-04: "put more promising stuff earlier"): the pick or investigation
 with the largest expected saving a chunk on the owner's cases runs first; re-sort whenever a report adds items. The
 ladder and the pages come after the last pick that could change them.

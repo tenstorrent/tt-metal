@@ -295,3 +295,8 @@ Plan the work so the iteration loop uses the smallest piece that exercises the c
 development and hang debugging on the piece (seconds); the full size only once, for the final measurement. Write the
 check in one line in BREADCRUMBS before any full load ("needs the full X because ..."). A full load that a piece
 would have answered is a wasted iteration and counts against the step.
+
+- A change meant to move only timing that changes any output (slot isolation / prompt leakage, served caches, bit
+  identity, determinism) has exposed a bug. Do not revert it to make the gate pass and do not call it "a rejected pick":
+  stop, report the differing segment / layer / tensor and whether the shipped path can reach the same code, and leave
+  the change in the tree for the investigation (owner, 2026-12-05).
