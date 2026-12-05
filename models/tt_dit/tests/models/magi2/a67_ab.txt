@@ -1,1 +1,1 @@
-r2x8,r2mring,r2mringn0,r2mringn2,r2mringn2x12,r2mringn2x48,r2x8,r2mring,r2mringn0,r2mringn2,r2mringn2x12,r2mringn2x48
+r2x8,r2mring,r2mringg170u12,r2x8,r2mring,r2mringg170u12,r2x8,r2mring,r2mringg170u12

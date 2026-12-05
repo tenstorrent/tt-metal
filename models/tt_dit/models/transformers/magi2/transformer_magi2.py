@@ -1258,6 +1258,7 @@ class CoreMultiHeadMoE(Module):
             sec.mark("all_gather")
         xri, info, tables = ring2.ring2_index(r2_all, self._r2_dev, self.top_k, lay.sp, balance=R2["balance"],
                                               soff=2)  # fmt: skip
+        moe_ring.LP_ARGS["fidelity"], moe_ring.LP_ARGS["act"] = self.lp_expk_fidelity, self.lp_expk_act
         out = moe_ring.moe_ring(lay, x_heads, r2_all, xri, info, tables, gu, dn, n, ring2.y_rows(hl, n, self.top_k),
                                 self.top_k)  # fmt: skip
         if sec:

@@ -1123,6 +1123,15 @@ def test_moe_r2_step_time(mesh_device):
             mrmod.MR["bank"] = _opts.get("b", 32) * 1024
         return _mm is not None
 
+    if os.environ.get("MAGI2_RINGX_LP", "0") == "1":  # ringx: the whole A/B list in the low-precision configuration
+        from models.tt_dit.models.transformers.magi2 import moe_ring as _mrlp
+
+        model.set_low_precision(**model.low_precision_env())
+        _mrlp.MR["lp"] = 1
+        for m in model.moes():
+            m._drop_fused()
+        model.prepare_expert_weights()
+        res["lp"] = True
     for name in ab.split(","):
         # ringx: "<config>_mt<k>" = the config with the expert kernel's row tiles per unit k (expert_kernel.CFG["mt"])
         import re as _re0

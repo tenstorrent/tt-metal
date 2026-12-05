@@ -36,7 +36,7 @@ import torch
 import ttnn
 
 from . import expert_kernel
-from .expert_kernel import BF16_TILE, CB_CNT, CB_DN, CB_GU, CB_H, CB_IDX, CB_OUT, CB_PART, CB_PLAN, CB_X, CB_XRM, CB_YBASE, F32_TILE, TILE
+from .expert_kernel import BF8_TILE, BF16_TILE, CB_CNT, CB_DN, CB_GU, CB_H, CB_IDX, CB_OUT, CB_PART, CB_PLAN, CB_X, CB_XRM, CB_YBASE, F32_TILE, TILE
 from .mhc_mix import KERNEL_DIR
 
 MR = {"on": os.environ.get("MAGI2_R2_MRING", "0") == "1", "calls": 0,
@@ -99,7 +99,10 @@ MR = {"on": os.environ.get("MAGI2_R2_MRING", "0") == "1", "calls": 0,
       # from DRAM once per call); -1 off. Expert row tiles per unit "emt" (default 6 in this mode: L1)
       "ws": int(os.environ.get("MAGI2_MRING_WS", "-1")),
       # ws: the affinity deal's cost of a piece's per-hop weight reads, in row tiles per call
-      "wswc": int(os.environ.get("MAGI2_MRING_WSWC", "24"))}  # fmt: skip
+      "wswc": int(os.environ.get("MAGI2_MRING_WSWC", "24")),
+      # ringx: allow the low-precision expert path (bfloat8_b weights, the LP fidelity / activation)
+      "lp": int(os.environ.get("MAGI2_MRING_LP", "0"))}  # fmt: skip
+LP_ARGS: dict = {"fidelity": None, "act": None}  # the caller's expert fidelity / activation (set per call)
 WS_CAP = 16  # whole-call pieces per core at most (reader scratch)
 # ringx bench: per moe_ring call, host-synchronized time of the program, then of each MR["diag"] variant in BENCH["diags"]
 # on the same inputs (outputs discarded) -> BENCH["log"] [(variant, us)]
@@ -118,9 +121,12 @@ def supported(layout, x_heads: ttnn.Tensor, gu: ttnn.Tensor, fidelity, n: int, p
     c = expert_kernel.cfg()
     if layout.sp < 2 or layout.ccl_manager.topology != ttnn.Topology.Ring or not pack1:
         return False
-    if c["duo"] or c["jrot"] or c["stamp"] or c["diag"] or c["il"] or fidelity is not None:
+    if c["duo"] or c["jrot"] or c["stamp"] or c["diag"] or c["il"]:
         return False
-    if gu.dtype != ttnn.bfloat16 or x_heads.shape[-1] * 2 != ROW_BYTES:
+    # ringx: the low-precision expert path too (bfloat8_b weights, its fidelity / activation), opt-in (MR["lp"])
+    if fidelity is not None and not MR["lp"]:
+        return False
+    if gu.dtype not in ((ttnn.bfloat16, ttnn.bfloat8_b) if MR["lp"] else (ttnn.bfloat16,)) or x_heads.shape[-1] * 2 != ROW_BYTES:
         return False
     r = n // layout.sp
     if r % TILE or (r // TILE) < 2 * MR["parts"] or MR["parts"] * layout.sp > 32:
@@ -270,6 +276,8 @@ def _moe_ring_once(layout, x_heads: ttnn.Tensor, r2_all: ttnn.Tensor, xri: ttnn.
         c = {**c, "diag": MR["diag"]}
     if MR["wcost"]:
         c = {**c, "wauto": 0, "wcost": MR["wcost"]}
+    if LP_ARGS["act"] is not None:
+        c = {**c, "act": LP_ARGS["act"]}
     if MR["ws"] >= 0:
         assert not MR["merged"] and (MR["hopg"] & 0xFE) == 0xFE and not MR["stag"], "ws: separate cores, per hop"
         c = {**c, "wauto": 0, "mt": MR["emt"] or 6}
@@ -279,7 +287,7 @@ def _moe_ring_once(layout, x_heads: ttnn.Tensor, r2_all: ttnn.Tensor, xri: ttnn.
         c = {**c, "wbuf": MR["wbuf"]}
     if MR["stag"]:
         assert not MR["merged"] and (MR["hopg"] & 0xFE) == 0xFE, "stag: separate cores, a deal per hop"
-    key = ("mring", id(mesh), str(linear_fidelity()), MR["ws"], MR["wswc"], MR["stag"], split, MR["merged"], MR["cbuf"], MR["lag"], MR["prow0"], MR["pslow"], MR["crows"], pbuf is not None, MR["rsplit"], MR["mlast"], MR["cfid"], MR["dyn"], cst is not None, MR["hopg"], MR["ne"], MR["slots"], MR["ccols"], rc, MR["bank"], MR["fast"], int(bool(MR["stamp"])), hl, n, d, y_rows, pr, top_k, p_chunks,
+    key = ("mring", id(mesh), str(linear_fidelity()), str(LP_ARGS["fidelity"]), str(gu.dtype), MR["ws"], MR["wswc"], MR["stag"], split, MR["merged"], MR["cbuf"], MR["lag"], MR["prow0"], MR["pslow"], MR["crows"], pbuf is not None, MR["rsplit"], MR["mlast"], MR["cfid"], MR["dyn"], cst is not None, MR["hopg"], MR["ne"], MR["slots"], MR["ccols"], rc, MR["bank"], MR["fast"], int(bool(MR["stamp"])), hl, n, d, y_rows, pr, top_k, p_chunks,
            info.shape[-1], tuple(sorted((k, v) for k, v in c.items())), expert_kernel._layouts(io))  # fmt: skip
     hit = _PROGS.get(key)
     if hit is None:
@@ -396,6 +404,8 @@ def _build(layout, io, hl, n, d, r_rows, rf, pr, p_chunks, top_k, pack1, c, cst=
     rc = MR["parts"]
 
     # ---- expert cores (ring_x.py's program with EX_MRING)
+    wdt = gu.dtype  # (ringx LP: bfloat8_b weights)
+    w_tile = BF8_TILE if wdt == ttnn.bfloat8_b else BF16_TILE
     hopg = MR["hopg"] & ((1 << s_ring) - 1) & ~1
     nplan = 1 + bin(hopg).count("1")
     plan_cap = 32 if MR["ws"] >= 0 else groups + 64  # (ringx ws: a few units per hop)
@@ -405,7 +415,7 @@ def _build(layout, io, hl, n, d, r_rows, rf, pr, p_chunks, top_k, pack1, c, cst=
         ("EX_G", str(groups)), ("EX_N", str(n)), ("EX_DT", str(dt)), ("EX_NB", str(nb)), ("EX_J", str(ht // nb)),
         ("EX_MTMAX", str(mt_max)), ("EX_NCORES", str(n_plan)), ("EX_PROW0", str(prow0)), ("EX_GRID_Y", str(gy)),
         ("EX_PLAN_CAP", str(plan_cap)), ("EX_IDX_BYTES", str(groups * n * 4)), ("EX_WCOST", str(wcost)),
-        ("EX_IL", "0"), ("EX_NOACT", "0"), ("EX_XN", str(hl * n)), ("EX_XPACK", "1"), ("EX_WTILE", str(BF16_TILE)),
+        ("EX_IL", "0"), ("EX_NOACT", "0"), ("EX_XN", str(hl * n)), ("EX_XPACK", "1"), ("EX_WTILE", str(w_tile)),
         ("EX_DIAG", str(c["diag"] & 3)), ("EX_NOWAIT", str((c["diag"] >> 2) & 1)), ("EX_WSKIP", str(4 if c["diag"] & 16 else 2 if c["diag"] & 8 else 1)), ("EX_ACTFN", str(c["act"])), ("EX_ROWMOP", str(c["rowmop"])), ("EX_STAMP", "0"),
         ("EX_ROT", str(c["rot"])), ("EX_JROT", "0"), ("EX_DNW", str(c["dnw"])), ("EX_ACTMATH", str(c["actmath"])),
         ("EX_WAUTO", str(c["wauto"])), ("EX_GALLOP", str(c["gallop"])), ("EX_INVAL", str(c["inval"])),
@@ -434,8 +444,8 @@ def _build(layout, io, hl, n, d, r_rows, rf, pr, p_chunks, top_k, pack1, c, cst=
     ec = expert_cores
     cbs = [
         cb(CB_XRM, xrows * dt, ttnn.bfloat16, BF16_TILE, ec),
-        cb(CB_GU, c["wbuf"] * gu_tiles, ttnn.bfloat16, BF16_TILE, ec),
-        cb(CB_DN, c["wbuf"] * dn_tiles, ttnn.bfloat16, BF16_TILE, ec),
+        cb(CB_GU, c["wbuf"] * gu_tiles, wdt, w_tile, ec),
+        cb(CB_DN, c["wbuf"] * dn_tiles, wdt, w_tile, ec),
         cb(CB_X, mt_max * dt, ttnn.bfloat16, BF16_TILE, ec),
         cb(CB_H, mt_max * nb, ttnn.bfloat16, BF16_TILE, ec),
         cb(CB_PART, mt_max * dt, ttnn.float32, F32_TILE, ec),
@@ -457,7 +467,7 @@ def _build(layout, io, hl, n, d, r_rows, rf, pr, p_chunks, top_k, pack1, c, cst=
     ex_compute_ct = [CB_XRM, CB_GU, CB_DN, CB_X, CB_H, CB_PART, CB_OUT, CB_PLAN]
     from .layers_magi2 import linear_fidelity  # a74: the experts' lossless fidelity (HiFi2; MAGI2_HIFI4=1 HiFi4)
 
-    ex_cfg = ttnn.ComputeConfigDescriptor(math_fidelity=linear_fidelity(), fp32_dest_acc_en=True)
+    ex_cfg = ttnn.ComputeConfigDescriptor(math_fidelity=LP_ARGS["fidelity"] or linear_fidelity(), fp32_dest_acc_en=True)
     modes = [ttnn.UnpackToDestMode.Default] * 64
     modes[CB_PART] = ttnn.UnpackToDestMode.UnpackToDestFp32
     ex_cfg.unpack_to_dest_mode = modes
