@@ -86,6 +86,7 @@ void kernel_main() {
         auto reader_select_prev = [&]() {
             if constexpr (reader_selects) {
                 if (prev_rows != 0) {
+                    invalidate_l1_cache();
                     compiler_fence();
                     select_slots(prev_x_l1, prev_idx_l1, prev_rows, 0, reader_select_slots);
                     compiler_fence();
@@ -156,6 +157,12 @@ void kernel_main() {
             noc_async_read_barrier();
             cb_push_back(cb_x, 1);
             cb_push_back(cb_index, 1);
+            if constexpr (trisc_select_slots > 0) {
+                // A counter, not a FIFO: the select TRISCs poll its received count (never pop), and
+                // the page budget is enforced by cb_x / cb_index (the writer frees a page only after
+                // every TRISC reported that group done), so no reserve is needed.
+                cb_push_back(cb_select_go, 1);
+            }
             prev_x_l1 = x_page;
             prev_idx_l1 = idx_page;
             prev_row = row;

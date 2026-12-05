@@ -46,12 +46,18 @@ MAX_ROWS_PER_GROUP = 8
 FIRST_GROUP_ROWS = 32
 # Regime B select split (Refinement 3): share of each group's select slots ((tile, face column)
 # pieces, or whole tiles at R = 32) the reader (NCRISC) selects and stores itself, right after
-# issuing the next group's reads; the writer (BRISC) does the rest. 0 = the writer selects all.
-READER_SELECT_SHARE = 0.5
+# issuing the next group's reads; each of the NUM_SELECT_TRISCS select TRISCs (UNPACK, PACK) takes
+# TRISC_SELECT_SHARE; the writer (BRISC) does the rest. Both 0 = the writer selects all (Phase 0).
+READER_SELECT_SHARE = 0.25
+TRISC_SELECT_SHARE = 0.25
+NUM_SELECT_TRISCS = 2  # must match g6_gather_common.hpp
 
 # CB slots (semantic names; one regime's pair exists per program).
 CB_INDEX = 0  # A: cb_index_seg, B: cb_index_rows
 CB_X = 1  # A: cb_x_windows, B: cb_x_rows
+CB_SELECT_GO = 2  # B with TRISC select: reader -> TRISCs group-landed counter (no data)
+CB_SELECT_DONE = 3  # B with TRISC select: TRISC t -> writer counter at CB_SELECT_DONE + t (no data)
+SYNC_PAGE_BYTES = 16
 
 
 @dataclass(frozen=True)
@@ -65,6 +71,7 @@ class G6GatherPlan:
     row_quantum: int  # B: Q (work-split unit rows, Q | R)
     first_group_rows: int  # B: F, cap on a core's first group (Q <= F <= R; F = R disables)
     reader_select_slots: int  # B: select slots per group the reader owns (writer owns the rest)
+    trisc_select_slots: int  # B: select slots per group each select TRISC owns
     index_depth: int
     window_depth: int
     x_rows_depth: int
@@ -129,9 +136,10 @@ def compute_plan(
     row_quantum=None,
     first_group_rows=None,
     reader_select_slots=None,
+    trisc_select_slots=None,
 ) -> G6GatherPlan:
     """The frozen plan. `rows_per_group` / `row_quantum` / `first_group_rows` / `reader_select_slots`
-    force regime B's R / Q / F / reader select share (tuning and bench knobs); None = auto."""
+    force regime B's R / Q / F / reader / TRISC select share (tuning and bench knobs); None = auto."""
     N, C, H, W = x_shape
     K = idx_shape[-1]
     assert window_bytes % 64 == 0, f"g6_gather: DRAM read window {window_bytes} must be a multiple of 64"
@@ -158,6 +166,7 @@ def compute_plan(
         Q = 0
         F = 0
         reader_slots = 0
+        trisc_slots = 0
     else:
         S = 0
         spb = 0
@@ -198,11 +207,15 @@ def compute_plan(
         x_rows_depth = _effective_depth(X_ROWS_DEPTH, max_groups)
         window_depth = 0
         num_slots = Kt if R == TILE_DIM else 2 * Kt
-        if reader_select_slots is None:
-            reader_slots = int(round(num_slots * READER_SELECT_SHARE))
-        else:
-            reader_slots = reader_select_slots
-        assert 0 <= reader_slots <= num_slots, f"g6_gather: reader_select_slots {reader_slots} not in [0, {num_slots}]"
+        reader_slots = (
+            int(round(num_slots * READER_SELECT_SHARE)) if reader_select_slots is None else reader_select_slots
+        )
+        trisc_slots = int(round(num_slots * TRISC_SELECT_SHARE)) if trisc_select_slots is None else trisc_select_slots
+        assert (
+            reader_slots >= 0 and trisc_slots >= 0 and reader_slots + NUM_SELECT_TRISCS * trisc_slots <= num_slots
+        ), f"g6_gather: select split reader {reader_slots} + {NUM_SELECT_TRISCS} x TRISC {trisc_slots} > {num_slots} slots"
+        # The TRISCs locate group g's pages as g % depth of both CBs.
+        assert index_depth == x_rows_depth
         footprint = _footprint_b(R, W, K, e, index_depth, x_rows_depth)
 
     if footprint > L1_BUDGET:
@@ -218,6 +231,7 @@ def compute_plan(
         row_quantum=Q,
         first_group_rows=F,
         reader_select_slots=reader_slots,
+        trisc_select_slots=trisc_slots,
         index_depth=index_depth,
         window_depth=window_depth,
         x_rows_depth=x_rows_depth,
@@ -268,6 +282,9 @@ def _build_program_descriptor(plan: G6GatherPlan, x, index, out) -> ttnn.Program
             _cb(CB_INDEX, R * plan.K * INDEX_ELEM_BYTES, plan.index_depth, ttnn.uint32, all_cores),
             _cb(CB_X, R * plan.W * e, plan.x_rows_depth, x.dtype, all_cores),
         ]
+        if plan.trisc_select_slots > 0:
+            for cb_id in [CB_SELECT_GO] + [CB_SELECT_DONE + t for t in range(NUM_SELECT_TRISCS)]:
+                cbs.append(_cb(cb_id, SYNC_PAGE_BYTES, plan.x_rows_depth, ttnn.uint32, all_cores))
 
     common_ct = [
         _REGIME_CT[plan.regime],
@@ -285,6 +302,9 @@ def _build_program_descriptor(plan: G6GatherPlan, x, index, out) -> ttnn.Program
         plan.first_group_rows,
         plan.reader_select_slots,
         plan.x_rows_depth,
+        plan.trisc_select_slots,
+        CB_SELECT_GO,
+        CB_SELECT_DONE,
     ]
     reader_ct = list(common_ct)
     reader_ct.extend(ttnn.TensorAccessorArgs(x).get_compile_time_args())
@@ -295,9 +315,11 @@ def _build_program_descriptor(plan: G6GatherPlan, x, index, out) -> ttnn.Program
 
     reader_rt = ttnn.RuntimeArgs()
     writer_rt = ttnn.RuntimeArgs()
+    select_rt = ttnn.RuntimeArgs()
     for cx, cy, start, count in assignment:
         reader_rt[cx][cy] = [0, 0, start, count, 0]  # addresses patched per call
         writer_rt[cx][cy] = [0, start, count]
+        select_rt[cx][cy] = [start, count]
 
     reader = ttnn.KernelDescriptor(
         kernel_source=str(KERNEL_DIR / "g6_gather_reader.cpp"),
@@ -313,7 +335,19 @@ def _build_program_descriptor(plan: G6GatherPlan, x, index, out) -> ttnn.Program
         runtime_args=writer_rt,
         config=ttnn.WriterConfigDescriptor(),
     )
-    return ttnn.ProgramDescriptor(kernels=[reader, writer], semaphores=[], cbs=cbs)
+    kernels = [reader, writer]
+    if plan.trisc_select_slots > 0:
+        # Integer select on the UNPACK/PACK TRISCs; no FPU/unpacker/packer use (no compute config).
+        kernels.append(
+            ttnn.KernelDescriptor(
+                kernel_source=str(KERNEL_DIR / "g6_gather_select_trisc.cpp"),
+                core_ranges=all_cores,
+                compile_time_args=list(common_ct),
+                runtime_args=select_rt,
+                config=ttnn.ComputeConfigDescriptor(),
+            )
+        )
+    return ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
 
 
 def create_program_descriptor(plan: G6GatherPlan, x, index, out) -> ttnn.ProgramDescriptor:

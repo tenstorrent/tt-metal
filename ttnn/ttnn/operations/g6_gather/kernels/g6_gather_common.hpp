@@ -36,7 +36,10 @@ constexpr uint32_t row_quantum = get_compile_time_arg_val(11);  // B: q, rows pe
 constexpr uint32_t first_group_rows = get_compile_time_arg_val(12);  // B: Q <= F <= R
 constexpr uint32_t reader_select_slots = get_compile_time_arg_val(13);  // B: slots the reader selects
 constexpr uint32_t x_rows_depth = get_compile_time_arg_val(14);         // B: CB pages (groups in flight)
-constexpr uint32_t num_common_ct_args = 15;
+constexpr uint32_t trisc_select_slots = get_compile_time_arg_val(15);   // B: slots per select TRISC
+constexpr uint32_t cb_select_go = get_compile_time_arg_val(16);         // B: reader -> TRISCs, group landed
+constexpr uint32_t cb_select_done = get_compile_time_arg_val(17);       // B: TRISC t -> writer at +t
+constexpr uint32_t num_common_ct_args = 18;
 
 static_assert(elem_bytes == 2 || elem_bytes == 4, "g6_gather: element size must be 2 or 4 bytes");
 using elem_t = std::conditional_t<elem_bytes == 2, uint16_t, uint32_t>;
@@ -98,7 +101,14 @@ FORCE_INLINE uint32_t piece_elem_off(uint32_t fh, uint32_t fc, uint32_t rr0) {
 // two RISC-Vs never touch each other's idx words and can select their slot ranges concurrently.
 constexpr uint32_t num_select_slots = R == TILE_DIM ? tensor_k_tiles : 2 * tensor_k_tiles;
 constexpr uint32_t idx_slot_stride_bytes = R == TILE_DIM ? TILE_ELEMS * INDEX_BYTES : R * FACE_DIM * INDEX_BYTES;
-static_assert(reader_select_slots <= num_select_slots, "g6_gather: reader_select_slots exceeds the group's slots");
+// Select slot ranges per RISC-V: reader [0, a), select TRISC t [a + t*b, a + (t+1)*b), writer the rest.
+// The select TRISCs are UNPACK (t = 0) and PACK (t = 1): the two TRISCs whose firmware sets up CB
+// interfaces (which is how they find the cb_x / cb_index pages).
+constexpr uint32_t NUM_SELECT_TRISCS = 2;
+constexpr uint32_t writer_select_first = reader_select_slots + NUM_SELECT_TRISCS * trisc_select_slots;
+static_assert(writer_select_first <= num_select_slots, "g6_gather: reader + TRISC select slots exceed the group's");
+constexpr uint32_t x_page_bytes = R * width * elem_bytes;
+constexpr uint32_t idx_page_bytes = R * tensor_k_tiles * TILE_DIM * INDEX_BYTES;
 
 // Compiler-only memory fence: no load/store is moved across it.
 FORCE_INLINE void compiler_fence() { asm volatile("" ::: "memory"); }
@@ -165,6 +175,7 @@ FORCE_INLINE void select_slots(uint32_t x_l1, uint32_t idx_l1, uint32_t rows, ui
     }
 }
 
+#if !defined(COMPILE_FOR_TRISC)
 // store_row_group over slots [s0, s1): one write per slot of the group's rows (from idx slot starts).
 template <typename Accessor>
 FORCE_INLINE void store_slots(
@@ -184,5 +195,6 @@ FORCE_INLINE void store_slots(
         }
     }
 }
+#endif
 
 }  // namespace g6

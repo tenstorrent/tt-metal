@@ -66,3 +66,34 @@ def test_bench_row_group(device, case, rows_per_group, first_group_rows):
     print(
         f"PLAN {case}: R={plan.rows_per_group} Q={plan.row_quantum} F={plan.first_group_rows} units={plan.total_units} depth={plan.x_rows_depth}"
     )
+
+
+SPLITS = [(0, 0), (8, 0), (4, 4), (3, 4), (2, 4), (3, 3), (4, 3), (2, 5), (3, 5), (1, 5)]
+
+
+@pytest.mark.parametrize("split", SPLITS, ids=[f"rd{a}_tr{b}" for a, b in SPLITS])
+@pytest.mark.parametrize("rows_per_group", [4, 8, 16])
+@pytest.mark.parametrize("case", ["c3shape_bf16", "c3_fp32"])
+def test_bench_select_split(device, case, rows_per_group, split):
+    """Regime B select split (Refinement 3): (reader slots, per-TRISC slots) x block extent sweep
+    (16 slots/group at R <= 16; the writer takes the rest)."""
+    reader_select_slots, trisc_select_slots = split
+    (xs, ks), dt, tdt = CASES[case]
+    x = ttnn.from_torch(torch.randn(xs).to(tdt), dtype=dt, layout=ttnn.TILE_LAYOUT, device=device)
+    idx = ttnn.from_torch(
+        torch.randint(0, xs[-1], ks, dtype=torch.int32), dtype=ttnn.uint32, layout=ttnn.TILE_LAYOUT, device=device
+    )
+    auto = g6_gather_plan(x, 3, idx)
+    plan = compute_plan(
+        xs,
+        ks,
+        auto.elem_bytes,
+        auto.grid,
+        auto.window_bytes,
+        rows_per_group=rows_per_group,
+        reader_select_slots=reader_select_slots,
+        trisc_select_slots=trisc_select_slots,
+    )
+    out = ttnn.allocate_tensor_on_device(ttnn.Shape(list(ks)), dt, ttnn.TILE_LAYOUT, device, x.memory_config())
+    ttnn.generic_op([x, idx, out], create_program_descriptor(plan, x, idx, out))
+    ttnn.synchronize_device(device)

@@ -68,12 +68,28 @@ void kernel_main() {
             const uint32_t rows = group_rows(row, row_end, row_first);
             cb_wait_front(cb_x, 1);
             cb_wait_front(cb_index, 1);
+            invalidate_l1_cache();
             compiler_fence();  // the NoC-landed rows are read through plain pointers from here on
             const uint32_t idx_l1 = get_read_ptr(cb_index);
-            select_slots(get_read_ptr(cb_x), idx_l1, rows, reader_select_slots, num_select_slots);
+            select_slots(get_read_ptr(cb_x), idx_l1, rows, writer_select_first, num_select_slots);
             compiler_fence();  // every out[j] store is issued before the NoC reads the page
-            store_slots(out_acc, idx_l1, row, rows, reader_select_slots, num_select_slots);
+            store_slots(out_acc, idx_l1, row, rows, writer_select_first, num_select_slots);
+            if constexpr (trisc_select_slots > 0) {
+                // The select TRISCs' slots: store each once its TRISC reports the group done.
+                for (uint32_t t = 0; t < NUM_SELECT_TRISCS; ++t) {
+                    cb_wait_front(cb_select_done + t, 1);
+                    const uint32_t s0 = reader_select_slots + t * trisc_select_slots;
+                    store_slots(out_acc, idx_l1, row, rows, s0, s0 + trisc_select_slots);
+                }
+            }
             noc_async_writes_flushed();
+            if constexpr (trisc_select_slots > 0) {
+                for (uint32_t t = 0; t < NUM_SELECT_TRISCS; ++t) {
+                    cb_pop_front(cb_select_done + t, 1);
+                }
+            }
+            // Popping frees the page for the reader: the reader's own slots are done before it
+            // refills it, and every TRISC's slots are done (waited above).
             cb_pop_front(cb_x, 1);
             cb_pop_front(cb_index, 1);
             row += rows;
