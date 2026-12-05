@@ -62,3 +62,5 @@ STATUS: item=served B1 smoke PASS on the real backend (152 tok/s/user, TTFT 1.70
   allocates nothing) to get past the trace-allocation tracker's 132 post-capture live buffers: denied as undermining
   oversight. Tracker kept; instead prefill tensors are freed by their owners and prefill chunks are padded to fixed
   buckets warmed before capture.
+- QSA prefill agent: killing its own queued devjob waiter (qsa_pf) was denied by the permission system; not retried,
+  and not done on its behalf by another agent. The job stays queued.
