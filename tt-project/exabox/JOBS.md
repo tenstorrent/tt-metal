@@ -273,3 +273,7 @@ bh-glx-120-a07u08 first while it is idle or runs a job of ours: it takes our CPU
 | 258318 | bh-glx-110-a02u14 | bh_sc36_6 | cpu | 12-05 10:13:45 PST | 12-05 10:13:51 PST | COMPLETED rc=0 | t1327 scoring 20 clips |
 | 258505 | bh-glx-110-a02u14 | bh_sc36_6 | cpu | 12-05 10:14:08 PST | 12-05 10:18:00 PST | COMPLETED rc=0 | t1351 scoring 18 clips |
 | 258599 | bh-glx-110-a02u14 | bh_sc36_6 | cpu | 12-05 10:57:51 PST | 12-05 11:02:26 PST | COMPLETED rc=0 | t1352 scoring 16 clips |
+| 258642 | bh-glx-110-a02u14 | bh_sc36_6 | cpu | 12-05 11:19:45 PST | 12-05 11:49:04 PST | FAILED rc=75 | t1357 scoring 42 clips |
+| 258643 | bh-glx-110-a02u14 | bh_sc36_6 | cpu | 12-05 11:49:17 PST | 12-05 12:12:36 PST | FAILED rc=75 | t1357 scoring 16 clips |
+| 258665 | bh-glx-110-a02u14 | bh_sc36_6 | cpu | 12-05 12:12:55 PST | 12-05 12:36:34 PST | COMPLETED rc=0 | t1357 scoring 4 clips |
+| 258686 | bh-glx-110-a02u14 | bh_sc36_6 | cpu | 12-05 12:37:01 PST | 12-05 13:04:11 PST | COMPLETED rc=0 | t1357 scoring 14 clips |
