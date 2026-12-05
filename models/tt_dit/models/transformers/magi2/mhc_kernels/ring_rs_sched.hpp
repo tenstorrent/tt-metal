@@ -23,6 +23,15 @@ struct Item {
 #ifndef RC_MRING
 #define RC_MRING 0
 #endif
+// a70 s24 (moe_ring join): from step RC_JOIN_K on, an item's tiles are dealt over the RC_NC combine cores (indices
+// 0 .. RC_NC - 1) and the RC_NJ expert cores (RC_NC + expert core id), which take their share once their experts are done
+#ifndef RC_JOIN_K
+#define RC_JOIN_K 0
+#endif
+#ifndef RC_NJ
+#define RC_NJ 0
+#endif
+#define RC_ITEM_NC(k) ((RC_JOIN_K && (k) >= RC_JOIN_K) ? RC_NC + RC_NJ : RC_NC)
 
 template <uint32_t S, uint32_t RC, uint32_t TS, uint32_t HL>
 FORCE_INLINE Item item(uint32_t r, uint32_t i) {

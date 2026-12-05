@@ -99,7 +99,7 @@ void kernel_main() {
     for (uint32_t i = 0; i < ITEMS; ++i) {
         const ring_rs::Item it = ring_rs::item<S, RC_C, RC_TS, RC_HL>(r, i);
         uint32_t m0, m1;
-        ring_rs::core_range(it.m, core_i, RC_NC, &m0, &m1);
+        ring_rs::core_range(it.m, core_i, RC_ITEM_NC(it.k), &m0, &m1);
         for (uint32_t m = m0; m < m1; ++m) {
             list[count++] = ring_rs::token_tile<IX_T, RC_TS>(it, m) | (i << 20);
         }

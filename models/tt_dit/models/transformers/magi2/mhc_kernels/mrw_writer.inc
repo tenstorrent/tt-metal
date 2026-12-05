@@ -21,10 +21,19 @@ const uint32_t cw_core = get_absolute_logical_x() * RC_GRID_Y + get_absolute_log
 uint32_t cw_idx[2] = {0, 0};
 CircularBuffer cw_cbo(cw_out);
 auto cw_combine_hop = [&](uint32_t hop) {
+#if RC_JOIN_K
+    if (hop < RC_JOIN_K) {  // (joined expert core: the combine cores alone own these steps; no done counts)
+        return;
+    }
+#endif
     for (uint32_t p = 0; p < 2 * RC_C; ++p) {
         const ring_rs::Item it = ring_rs::item<RC_S, RC_C, RC_TS, RC_HL>(cw_r, hop * 2 * RC_C + p);
         uint32_t m0, m1;
+#if RC_JOIN_K
+        ring_rs::core_range(it.m, RC_NC + cw_core, RC_ITEM_NC(it.k), &m0, &m1);
+#else
         ring_rs::core_range(it.m, cw_core, RC_NC, &m0, &m1);
+#endif
         for (uint32_t m = m0; m < m1; ++m) {
             cw_cbo.wait_front(CW_DT);
             const uint32_t tt = ring_rs::token_tile<IX_T, RC_TS>(it, m);

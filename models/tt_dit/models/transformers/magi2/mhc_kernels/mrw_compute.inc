@@ -26,10 +26,19 @@ const uint32_t cc_core = get_absolute_logical_x() * RC_GRID_Y + get_absolute_log
 CircularBuffer cc_cbxrm(cc_xrm), cc_cbw(cc_w), cc_cbm(cc_meta), cc_cbx(cc_x), cc_cbo(cc_out);
 auto cc_combine_hop = [&](uint32_t hop) {
     uint32_t count = 0;
+#if RC_JOIN_K
+    if (hop < RC_JOIN_K) {
+        return;
+    }
+#endif
     for (uint32_t p = 0; p < 2 * RC_C; ++p) {
         const ring_rs::Item it = ring_rs::item<RC_S, RC_C, RC_TS, RC_HL>(0, hop * 2 * RC_C + p);
         uint32_t m0, m1;
+#if RC_JOIN_K
+        ring_rs::core_range(it.m, RC_NC + cc_core, RC_ITEM_NC(it.k), &m0, &m1);
+#else
         ring_rs::core_range(it.m, cc_core, RC_NC, &m0, &m1);
+#endif
         count += m1 - m0;
     }
     for (uint32_t t = 0; t < count; ++t) {

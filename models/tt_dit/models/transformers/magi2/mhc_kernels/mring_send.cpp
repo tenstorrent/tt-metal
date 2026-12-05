@@ -116,7 +116,7 @@ void kernel_main() {
         if (ai < NA) {
             if (!a_open) {
                 invalidate_l1_cache();
-                if (done[ai] >= RC_NC) {
+                if (done[ai] >= RC_ITEM_NC(ai / RC)) {  // (every core that has tiles of the part: RC_NC, joined more)
                     done[ai] = 0;
                     a_open = true;
                     aj = 0;

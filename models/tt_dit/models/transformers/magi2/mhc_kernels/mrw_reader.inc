@@ -63,7 +63,14 @@ uint32_t cr_count = 0;
 for (uint32_t i = 0; i < CR_ITEMS; ++i) {
     const ring_rs::Item it = ring_rs::item<RC_S, RC_C, RC_TS, RC_HL>(r, i);
     uint32_t m0, m1;
+#if RC_JOIN_K  // (joined expert core: only the steps from RC_JOIN_K, index after the combine cores)
+    if (it.k < RC_JOIN_K) {
+        continue;
+    }
+    ring_rs::core_range(it.m, RC_NC + me, RC_ITEM_NC(it.k), &m0, &m1);
+#else
     ring_rs::core_range(it.m, me, RC_NC, &m0, &m1);
+#endif
     for (uint32_t m = m0; m < m1; ++m) {
         cr_list[cr_count++] = ring_rs::token_tile<IX_T, RC_TS>(it, m) | (i << 20);
     }

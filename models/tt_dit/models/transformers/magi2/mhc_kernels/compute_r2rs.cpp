@@ -45,7 +45,7 @@ void kernel_main() {
     for (uint32_t i = 0; i < RC_S * 2 * RC_C; ++i) {
         const ring_rs::Item it = ring_rs::item<RC_S, RC_C, RC_TS, RC_HL>(0, i);
         uint32_t m0, m1;
-        ring_rs::core_range(it.m, core_i, RC_NC, &m0, &m1);
+        ring_rs::core_range(it.m, core_i, RC_ITEM_NC(it.k), &m0, &m1);
         count += m1 - m0;
 #if defined(RC_PSPLIT) && RC_PSPLIT
         if (i >= 2 * RC_C) {  // (a70 s24 split combine: from hop 1 on a P and an A op per tile)
