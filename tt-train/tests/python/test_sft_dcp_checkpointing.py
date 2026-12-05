@@ -61,18 +61,24 @@ def _model(seed: int, lora: bool = False, tp_strategy: TPStrategy = TPStrategy.N
 
 
 def _trainer(
-    model, checkpoint_dir, io: DcpCheckpointing | None, save_interval: int = 0, callbacks=None, max_steps: int = STEPS
+    model,
+    checkpoint_dir,
+    io: DcpCheckpointing | None,
+    save_interval: int = 0,
+    callbacks=None,
+    max_steps: int = STEPS,
+    eval_interval: int = 0,
 ):
-    loader = InMemoryDataloader(
-        _dataset(), partial(causal_lm_collate_fn, seq_len=SEQ), batch_size=BATCH, shuffle=True, seed=1
-    )
+    collate = partial(causal_lm_collate_fn, seq_len=SEQ)
+    loader = InMemoryDataloader(_dataset(), collate, batch_size=BATCH, shuffle=True, seed=1)
+    evals = InMemoryDataloader(_dataset(4), collate, batch_size=BATCH, shuffle=False) if eval_interval else None
     return SFTTrainer(
         model,
         loader,
-        None,
+        evals,
         SFTConfig(
             max_steps=max_steps,
-            eval_interval=0,
+            eval_interval=eval_interval,
             save_interval=save_interval,
             checkpoint_dir=str(checkpoint_dir),
             disable_progress_bar=True,
@@ -160,6 +166,53 @@ def test_on_save_reports_the_path_a_saver_returns(tmp_path):
         _model(seed=0), tmp_path, SimpleNamespace(saver=saver, loader=None), save_interval=2, callbacks=[Saves()]
     ).train()
     assert saves == [str(tmp_path / "elsewhere-2"), str(tmp_path / "elsewhere-4")]
+
+
+class _Losses(TrainerCallback):
+    def __init__(self) -> None:
+        self.train: dict[int, float] = {}
+        self.val: dict[int, float] = {}
+
+    def on_step_end(self, trainer, step, loss, lr):
+        self.train[step] = loss
+
+    def on_eval_end(self, trainer, step, eval_loss):
+        self.val[step] = eval_loss
+
+
+def test_the_header_records_the_trainer_metrics(tmp_path):
+    losses = _Losses()
+    _trainer(_model(seed=0), tmp_path, DcpCheckpointing(), save_interval=1, callbacks=[losses], eval_interval=2).train()
+    assert sorted(losses.val) == [2, 4]
+    for step in range(1, STEPS + 1):
+        metrics = dcp.read_header(str(tmp_path / dcp.step_dir_name(step)))["metrics"]
+        validated = max((s for s in losses.val if s <= step), default=None)
+        expected = {"train_loss": losses.train[step]}
+        if validated is not None:  # the last validation so far, with the step it measured
+            expected.update(val_loss=losses.val[validated], val_step=validated)
+        assert metrics == expected, step
+
+
+def test_keep_best_ranks_the_validation_loss_only_where_it_was_measured(tmp_path):
+    losses = _Losses()
+    io = DcpCheckpointing(keep_best=1)
+    _trainer(_model(seed=0), tmp_path, io, save_interval=1, callbacks=[losses], eval_interval=2).train()
+    best = min(losses.val, key=losses.val.get)
+    # Steps 1 and 3 hold no validation of their own (3 carries step 2's), so they never rank.
+    assert sorted(os.listdir(tmp_path)) == sorted({dcp.step_dir_name(best), dcp.step_dir_name(STEPS)})
+
+
+def test_keep_best_ranks_by_a_metric_a_callback_sets(tmp_path):
+    scores = {1: 5.0, 2: 9.0, 3: 1.0, 4: 2.0}
+
+    class Score(TrainerCallback):
+        def on_step_end(self, trainer, step, loss, lr):
+            trainer.metrics["score"] = np.float32(scores[step])  # a numpy scalar is recorded as a number
+
+    io = DcpCheckpointing(keep_last=1, keep_best=1, best_metric="score", best_mode="max")
+    _trainer(_model(seed=0), tmp_path, io, save_interval=1, callbacks=[Score()]).train()
+    assert sorted(os.listdir(tmp_path)) == ["step_0000002", "step_0000004"]
+    assert dcp.read_header(str(tmp_path / "step_0000002"))["metrics"]["score"] == 9.0
 
 
 def test_the_pickle_default_is_deprecated(tmp_path):

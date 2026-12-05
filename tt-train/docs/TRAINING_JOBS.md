@@ -52,7 +52,10 @@ checkpoint:
   format: peft                      # peft (LoRA runs), hf (full fine-tunes) or tt (the dcp state alone)
   every: 10                         # and the last step (save_last)
   resume_state: false               # also save the dcp state a run resumes from (a tt checkpoint is that state)
-  keep_last: null
+  keep_last: null                   # keep the newest N
+  keep_best: null                   # and the N best by best_metric, measured at their own step
+  best_metric: val_loss             # or a metric a callback sets in trainer.metrics
+  best_mode: min                    # max when higher is better
 ```
 
 Models: Llama and Qwen3 (`config.json`'s `model_type`). LoRA targets are HF projection names. A fused ttml layer
@@ -108,11 +111,12 @@ given the run's `model.lora.target_modules` and `alpha` and the base model's lay
 |---|---|
 | `adapter_config.json`, `adapter_model.safetensors` | `peft`: the adapter. |
 | `model.safetensors` (or shards + index), `config.json`, tokenizer files | `hf`: the model, with the config and tokenizer files of `model.name`. |
-| `state/` | `tt`, or `peft`/`hf` with `resume_state`: the dcp state a run resumes from. |
-| `trainer_state.json` | The step, epoch, train loss, the step's validation loss, the format, the tt-metal build. |
+| `state/` | `tt`, or `peft`/`hf` with `resume_state`: the dcp state a run resumes from; its header holds the same `metrics`. |
+| `trainer_state.json` | The step, epoch, train loss, the step's validation loss (null when the step wasn't validated), the trainer's `metrics`, the format, the tt-metal build. |
 | `dataset_metadata.json` | `{"dataset_loader": "SST2" \| "Alpaca"}`: the prompt template the data was rendered with, which a server applies at inference. |
 
-A run whose `output_dir` holds a checkpoint with `state/` resumes from the newest one.
+A run whose `output_dir` holds a checkpoint with `state/` resumes from the newest one. `keep_last` and `keep_best`
+rotate the checkpoints after each save; the newest is always kept, so a run can resume.
 
 ## Callbacks
 
