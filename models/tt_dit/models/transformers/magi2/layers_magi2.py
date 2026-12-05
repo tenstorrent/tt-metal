@@ -383,6 +383,9 @@ LIN_FID = {"hifi4": os.environ.get("MAGI2_HIFI4", "0") == "1"}
 # Session 24: MAGI2_EXPERT_HIFI4=1 puts only the routed experts back on HiFi4 (the MoE layer tests' RMSE/std is 1.40 %
 # at HiFi2 against the 1 % bar, 257421; 0.58 % at HiFi4).
 LIN_FID["experts_hifi4"] = os.environ.get("MAGI2_EXPERT_HIFI4", "0") == "1"
+# Session 24: the MoE split linear's output is the exact fp32 router's input: at HiFi2 the MoE layer test's top-6
+# agreement with the CPU reference fell from 0.9918 to 0.9697 (257464). MAGI2_SPLIT_HIFI4=1 keeps that linear on HiFi4.
+LIN_FID["split_hifi4"] = os.environ.get("MAGI2_SPLIT_HIFI4", "0") == "1"
 
 
 def linear_fidelity() -> ttnn.MathFidelity:
@@ -395,11 +398,16 @@ def expert_fidelity() -> ttnn.MathFidelity:
     return ttnn.MathFidelity.HiFi4 if LIN_FID["experts_hifi4"] else linear_fidelity()
 
 
-def linear_compute(device, experts: bool = False) -> ttnn.DeviceComputeKernelConfig:
-    """hifi4's config at linear_fidelity() (expert_fidelity() with `experts`) (fp32 dest, packer L1 accumulation)."""
+def linear_compute(device, experts: bool = False, router_input: bool = False) -> ttnn.DeviceComputeKernelConfig:
+    """hifi4's config at linear_fidelity() (expert_fidelity() with `experts`; HiFi4 for the router's input linear with
+    MAGI2_SPLIT_HIFI4=1) (fp32 dest, packer L1 accumulation)."""
+    if router_input and LIN_FID["split_hifi4"]:
+        fid = ttnn.MathFidelity.HiFi4
+    else:
+        fid = expert_fidelity() if experts else linear_fidelity()
     return ttnn.init_device_compute_kernel_config(
         device.arch(),
-        math_fidelity=expert_fidelity() if experts else linear_fidelity(),
+        math_fidelity=fid,
         math_approx_mode=False,
         fp32_dest_acc_en=True,
         packer_l1_acc=True,
@@ -416,7 +424,7 @@ def set_linear_fidelity(root, hifi4: bool) -> None:
     cfg = linear_compute(root.layout.mesh_device)
     for mod in root._all_modules():
         if isinstance(mod, MagiLinear) and mod.weight.dtype == ttnn.bfloat16:
-            mod.compute = cfg
+            mod.compute = linear_compute(root.layout.mesh_device, router_input=True) if mod.router_input else cfg
         elif hasattr(mod, "expert_compute") and hasattr(mod, "fused_precise"):  # CoreMultiHeadMoE
             if getattr(mod, "lp_expk_fidelity", None) is None and getattr(mod, "fused_compute", None) is None \
                     and not getattr(mod, "bf8_experts", False):  # fmt: skip
@@ -1008,6 +1016,13 @@ class MagiLinear(Module):
         )
         # a74: bf16 weights at the lossless linear fidelity (HiFi2, MAGI2_HIFI4=1: HiFi4); fp32 (adapters) HiFi4
         self.compute = linear_compute(layout.mesh_device) if dtype == ttnn.bfloat16 else hifi4(layout.mesh_device)
+        self.router_input = False  # the MoE split linear (feeds the router): set_router_input()
+
+    def set_router_input(self) -> None:
+        """Mark this linear as the exact router's input (HiFi4 with MAGI2_SPLIT_HIFI4=1, else the linear fidelity)."""
+        self.router_input = True
+        if self.weight.dtype == ttnn.bfloat16:
+            self.compute = linear_compute(self.layout.mesh_device, router_input=True)
 
     def _arrange_out(self, w: torch.Tensor) -> torch.Tensor:
         """[M * out, ...] -> per-device blocks [tp, M, local_out, ...] flattened to [tp * M * local_out, ...]."""

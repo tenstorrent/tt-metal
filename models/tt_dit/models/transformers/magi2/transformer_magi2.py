@@ -2189,6 +2189,7 @@ class MultiHeadMoELayer(Module):
         dev = layout.mesh_device
         self.pre_norm = MultiModalityRMSNorm(HIDDEN, num_modality=3, mesh_device=dev)
         self.split_linear = MagiLinear(HIDDEN, HIDDEN, layout=layout, mode="col")
+        self.split_linear.set_router_input()  # session 24: HiFi4 with MAGI2_SPLIT_HIFI4=1 (the router's input)
         self.merge_linear = MagiLinear(HIDDEN, HIDDEN, layout=layout, mode="row")
         self.moe_mlp = CoreMultiHeadMoE(layout, **moe_kwargs)
         kw = dict(layout=layout, mode="col", segments=[shared] * 2, out_perm=deinterleave_perm(2 * shared))
