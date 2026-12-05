@@ -247,8 +247,14 @@ Fused port measured (pf_gdnfused16b, 894b79e6c6f; Opts.gdn_fused, still opt-in):
   0.0105 = the phased path's recorded numbers.
 - Per call (test_gdn_chunk_time, one chip's 8 heads): 8192 tokens 1.593 ms vs phased 2.602 (stock fused 0.781);
   1024 tokens 0.776 vs 0.642 (fused SLOWER at short calls). So: dispatch fused only at or above the measured crossover
-  (prefix caching makes most served calls short suffixes); crossover + prefill speed at 4K / 32K / 1K suffix pending
-  (pf_gdnspeed18).
+  (prefix caching makes most served calls short suffixes).
+- Crossover (pf_gdnspeed18, test_gdn_chunk_time, ms phased / fused): 512 0.459 / 0.570, 1024 0.525 / 0.716,
+  2048 0.764 / 0.812, 3072 1.026 / 0.952, 4096 1.359 / 1.098, 8192 2.587 / 1.564. Fused wins from 3072:
+  gdn_fused_min = 3072.
+- Prefill speed (pf_gdnspeed18, test_prefill_speed, all calls fused vs phased): 32K (chunk 8192) 4.235 -> 4.107 s
+  (7738 -> 7978 tok/s, FPU util 3.92% -> 4.05%; expected -0.23 s, got -0.13 s); 4K 0.604 -> 0.581 s (expected
+  -0.04, got -0.023); 1K suffix at ctx 8192 0.449 -> 0.493 s (slower, as the crossover says; with min 3072 that call
+  stays phased). Flip (gdn_fused True + min 3072) in its own commit after swe100 launches.
 - Gate design lesson: test_gdn_state_long's L0 bound (0.007) fails for the shipped phased path too (0.0101, bf16
   projections, PRECISION.md), so a new GDN path is gated on equality with the shipped path's numbers (fused vs phased),
   not on that absolute bound; the bound itself stays unchanged.
@@ -342,8 +348,8 @@ At 4096: experts path 0.255, GR + inject 0.177, QSA 0.129, GDN 0.080, CCL 0.067,
 | validation jobs, pad-count question, test fixes (bucket head=True, layer --bucket) | 0.5 | 1 |
 | GR head batching (G=4), per-option attribution, defaults flip, warm continuation probe | 1 | 1.5 |
 | GDN 32K state defect: references, emulation, op kernel fix, device validation, model-folder copy, chunk invariance | 3-4 | ~6.5 (open) |
-| GDN fused port (gdn_fused: stock fused structure with our kernels, dl - 1 in prep) | 3-4 | ~2 CPU so far (device gate pending) |
-| experts GU / D stream (xp_gus) | 1 | ~0.5 CPU so far (device gate pending) |
+| GDN fused port (gdn_fused: stock fused structure with our kernels, dl - 1 in prep) | 3-4 | ~3 (2 CPU + 2 device jobs, one lost to a bad enum name) |
+| experts GU / D stream (xp_gus) | 1 | ~1 (rejected: bitwise equal, not faster) |
 
 ## QSA prefill attention (owner: QSA prefill agent; tt/qsa_prefill.py, tt/qsa_prefill_weights.py, kernels/prefill/qsa_pf_*, tests/test_qsa_prefill.py)
 - Call: `QsaPrefill(mesh, state)(L, x, slot=, pos0=, S=)` (or `qsa_prefill(L, x, slot=, pos0=, S=, state=, weights=)`),
