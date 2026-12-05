@@ -226,3 +226,16 @@ Neither (b) nor (c) helps: the layer's own op adds <= 0.0094, set by the x bf16 
 decode, against a pf-vs-dec gap of ~0.07 in quadrature (0.128 vs 0.105). The extra distance arrives with L21's input
 stream, i.e. from upstream prefill stages (GR / inject / MoE / QSA / earlier GDN outputs), not from the GDN prefill op.
 Not changed. Scripts: scratchpad cap_l21.py / emu_l21.py (inputs /home/ubuntu/bringup/ref/gdn_l21/).
+
+Stream probe (stream_probe, fa9230565c8, 22:10Z; tests/stream_probe.py / _ref / _cmp): the residual stream at the last
+16 prompt positions of `long` vs fp32, every layer. Layer output (pf = prefill-built, every stage; dec = decode-built,
+per layer program, = the reference's stream_out):
+| layer | L0-L20 | L21 | L22 | L23 | L24-L39 |
+|---|---|---|---|---|---|
+| pf / dec distance ratio | 0.90-1.06 | 1.08 | 1.08 | 1.15 | 1.12-1.16 (flat) |
+| pf rel (dec rel) | <= 0.114 (0.110) | 0.142 (0.131) | 0.158 (0.147) | 0.218 (0.191) | 0.19-0.23 (0.16-0.22) |
+Per-token stages of pf, fp32 ops applied to the device's own stage inputs (scratchpad pf_ops.py): attn / mlp GR x
+<= 0.0011 rel at every layer; MoE-half update ~0.01 (bf8 experts), single positions' expert-choice flips to 0.04-0.08 at
+L1 / 10 / 11 / 15 / 17 / 20 / 27 / 37 (not where the builds separate). So the builds separate in the sequence-mixing
+blocks of L21 (GDN), L22 (GDN), L23 (QSA), then the gap is carried, not grown. Not the GR / inject / MoE stages; not
+the L21 GDN prefill op on fp32 inputs (above, <= 0.0094).
