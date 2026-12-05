@@ -256,34 +256,6 @@ def decode_matvecs(ttnn, mesh, hw, wdtype="bf8"):
     proj = hw["proj"].float()  # [4, 2048, 3200]: q heads | gates | k | v | indexer
     w_in = []
     for c in range(4):
-        cols = [proj[c, :, 256 * h : 256 * h + 256] for h in range(4)]
-        cols = sum(([proj[c, :, 256 * h : 256 * h + 256], proj[c, :, 1024 + 256 * h : 1280 + 256 * h]]
-                    for h in range(4)), [])  # fmt: skip
-        w_in.append(torch.cat(cols + [proj[c, :, 2048:]], 1))
-    w_out = [hw["o"][c].float() for c in range(4)]
-    out = {}
-    for name, w in (("qsa_in", w_in), ("qsa_out", w_out)):
-        b = MkBuilder(mesh, batch=1, rpb=3)
-        K = w[0].shape[0]
-        xd = ttnn.from_torch(torch.zeros(1, 1, b.tr, K), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
-                             tile=ttnn.Tile([b.tr, TILE]), device=mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG,
-                             mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))  # fmt: skip
-        xf = b.add(XFeed("x", (4, 4), K, x_dram=xd))
-        out[name] = b.add(Matvec(name, w, xf, wdtype=wdtype, out_dtype="bf16"))
-        b.build()
-        out[name + "_builder"] = b  # keeps the program's tensors alive
-    return out
-
-
-def decode_matvecs(ttnn, mesh, hw, wdtype="bf8"):
-    """decode Matvecs (tt/mk/matvec.py, MkBuilder) of a QSA layer's qkv / o_proj as the decode layer builds them
-    (layer.py QsaLayerWeights: per chip columns per head q | gate, then k, v, indexer) -> dense_src entry"""
-    from models.autoports.qwen_qwen4_35b_a3b.tt.mk.builder import TILE, MkBuilder
-    from models.autoports.qwen_qwen4_35b_a3b.tt.mk.matvec import Matvec, XFeed
-
-    proj = hw["proj"].float()  # [4, 2048, 3200]: q heads | gates | k | v | indexer
-    w_in = []
-    for c in range(4):
         cols = sum(([proj[c, :, 256 * h : 256 * h + 256], proj[c, :, 1024 + 256 * h : 1280 + 256 * h]]
                     for h in range(4)), [])  # fmt: skip
         w_in.append(torch.cat(cols + [proj[c, :, 2048:]], 1))
@@ -470,6 +442,20 @@ def run_padded(ttnn, mesh, args, L, hw, w, x, dsrc):
         print(f"padded N={N} in {B}: y rows < N pcc vs unpadded {p_y:.7f} max|d| {(ys[0] - ys[1]).abs().max().item():.3g}; "
               f"selection rows differing {dsel}; caches (kv, kc, tail) of tokens < N equal {same}")  # fmt: skip
         ok &= same and dsel == 0 and p_y > 0.99999
+    # real-row output vs pad count: S = 200 at Sp = 256 / 512 / 1024 (pad rows zero, as the generator's input)
+    N = 200
+    ys = []
+    for Sp in (256, 512, 1024):
+        xc = torch.zeros(Sp, 2048)
+        xc[:N] = x[:N]
+        xd = ttnn.from_torch(xc.reshape(1, 1, Sp, 2048), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh,
+                             mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))  # fmt: skip
+        y = qp(L, xd, slot=0, pos0=0, S=N)
+        ys.append(sum(t.float().reshape(Sp, 2048) for t in chips(ttnn, y))[:N])
+    for Sp, yv in zip((512, 1024), ys[1:]):
+        d = (yv - ys[0]).abs().max().item()
+        print(f"pad count: S={N} at Sp={Sp} vs Sp=256: real rows max|d| {d:.3g} (pcc {pcc(yv, ys[0]):.7f})")
+        ok &= d == 0.0
     # the generator's shape: 3000 tokens as 1024-row bucket chunks 1024 / 1024 / 952 (the last padded; context buckets
     # 1024, 2048, 4096) into slot 1 vs one unpadded 3000-token call into slot 0
     N, chunks = 3000, (1024, 1024, 952)
@@ -682,8 +668,7 @@ def run_time(ttnn, mesh, args):
                          ("BOUND SDPA full, no mask", dict(bound={"sdpa": "nomask_full"}))]  # fmt: skip
         if args.decode_w:
             variants += [("all kernels, own bf8 weights", dict(wdtype="bf8")),
-                         ("all kernels, weights gathered from the decode bf8 Matvecs",
-                          dict(dense_src={3: decode_matvecs(ttnn, mesh, hw)}))]  # fmt: skip
+                         ("all kernels, weights gathered from the decode bf8 Matvecs", dict(decode_w=True))]  # fmt: skip
         if S > 8192:  # the row-major-mask path takes > 1 s there; bf16 tile mask measured (201-203 ms at 32K)
             variants = [v for v in variants if "RM mask" not in v[0] and "bf16 tile mask" not in v[0]]
         if args.bounds_only:
@@ -693,6 +678,14 @@ def run_time(ttnn, mesh, args):
             try:
                 kw = dict(kw)
                 nosplit, split = kw.pop("nosplit", False), kw.pop("split", False)
+                if kw.pop("decode_w", False):
+                    # built only for this variant: the decode builders hold L1 buffers (parked during prefill in the
+                    # generator) that clash with the 32K selection CB; the gather cost does not depend on S
+                    if S > 8192:
+                        print(f"S={S} [{name}]: skipped (decode L1 not parked in this test; gather cost is per layer, "
+                              f"see S <= 8192)")  # fmt: skip
+                        continue
+                    kw["dense_src"] = {3: decode_matvecs(ttnn, mesh, hw)}
                 qp = QsaPrefill(mesh, st, layers=[3], host_w={3: hw}, **kw)
                 qp.split = (qp.split or split) and not nosplit
                 qp(3, xd, slot=0, pos0=0, S=S)  # compile / L1 fit check
