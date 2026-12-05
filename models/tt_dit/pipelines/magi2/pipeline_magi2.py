@@ -423,11 +423,12 @@ class Magi2Pipeline:
         v_sched, a_sched = flow_unipc_scheduler(c.shift), flow_unipc_scheduler(c.shift)
         set_flow_timesteps(v_sched, num_inference_steps, c.shift)
         set_flow_timesteps(a_sched, num_inference_steps, c.shift)
-        # a57 MAGI2_DEVICE_LATENTS (default on; 0 = host loop): latents, CFG combine and UniPC update on device (CFG in
-        # one pass, untraced). Lossless: model outputs bit-identical, update within fp32 rounding (255153); 10 s clip at
-        # 160 W ~40 ms per step faster (255144)
+        # a57 MAGI2_DEVICE_LATENTS (1 = on; default off since session 24): latents, CFG combine and UniPC update on
+        # device (CFG in one pass, untraced). 10 s clip at 160 W ~40 ms per step faster (255144), but at 10 s its output
+        # differs run to run and some runs break (gray or corrupt frames, lossless and LP alike: stage 4 session 24,
+        # a71 257731 / 257771 / 257623 / 257685); the host loop is deterministic across nodes (257740 / 257754).
         on_device = (self.batch_cfg and not model.trace and not DIAG
-                     and os.environ.get("MAGI2_DEVICE_LATENTS", "1") == "1")  # fmt: skip
+                     and os.environ.get("MAGI2_DEVICE_LATENTS", "0") == "1")  # fmt: skip
         self.step_times = []
         t0 = time.time()
         if on_device:
