@@ -25,7 +25,8 @@
 namespace tt::tt_fabric::manifest {
 namespace {
 
-content::L1 multi_sampled_as(content::L1 region, MultiSampleRole role) {
+template <typename T>
+L1At<T> multi_sampled_as(L1At<T> region, MultiSampleRole role) {
     region.multi_sampled = role;
     return region;
 }
@@ -34,7 +35,7 @@ content::L1 multi_sampled_as(content::L1 region, MultiSampleRole role) {
 L1CreditCounters make_credit_counters(uint32_t address, bool active) {
     L1CreditCounters counters;
     for (const CreditCounterArray array : enchantum::values<CreditCounterArray>) {
-        content::L1& region = counters.get(array);
+        L1At<uint32_t>& region = counters.get(array);
         region = register_l1_region<uint32_t>(address + 0x8 * static_cast<uint32_t>(array), 2);
         region.active = active;
     }
@@ -43,12 +44,12 @@ L1CreditCounters make_credit_counters(uint32_t address, bool active) {
 
 // The areas every architecture has, marked as describe marks them; the rest are null, as on Wormhole.
 ArchAreas make_arch_areas() {
-    ArchAreas areas;
-    areas.get(ArchArea::HEARTBEAT) = multi_sampled_as(word_at(0x1f80), MultiSampleRole::LOOP_HEARTBEAT);
-    areas.get(ArchArea::FABRIC_TELEMETRY) =
-        multi_sampled_as(register_l1_region<FabricTelemetry>(0x3000), MultiSampleRole::FABRIC_TELEMETRY);
-    areas.get(ArchArea::ROUTING_TABLE) = word_at(0x4000);
-    return areas;
+    return ArchAreas{
+        .heartbeat = multi_sampled_as(word_at(0x1f80), MultiSampleRole::LOOP_HEARTBEAT),
+        .fabric_telemetry =
+            multi_sampled_as(register_l1_region<FabricTelemetry>(0x3000), MultiSampleRole::FABRIC_TELEMETRY),
+        .routing_table = register_l1_region<routing_l1_info_t>(0x4000),
+    };
 }
 
 // C0's Z router, Z0: an intermesh link to M1, in mux mode, with a trimmed receiver, no live downstreams (null) and no
@@ -89,7 +90,7 @@ Router make_intermesh_router(FabricNodeId peer_node) {
 
 }  // namespace
 
-content::L1 word_at(uint32_t address) { return register_l1_region<uint32_t>(address); }
+L1At<uint32_t> word_at(uint32_t address) { return register_l1_region<uint32_t>(address); }
 
 content::L1 ring_buffer_at(uint32_t address, uint32_t num_slots) {
     return register_l1_region<LowLatencyPacketHeaderT<0>>(address, num_slots, 0x1000);
@@ -199,12 +200,13 @@ ManifestFacts make_facts_with_every_part() {
 
     facts.arch.name = tt::ARCH::BLACKHOLE;
     facts.arch.core_registers.soft_reset.reset_masks.push_back(0x1000);
-    facts.arch.l1_areas.get(ArchArea::ETH_FW_MAILBOX) = word_at(0x7d000);
-    facts.arch.l1_areas.get(ArchArea::BASE_FW_PORT_STATUS) = word_at(0x7d010);
-    facts.arch.l1_areas.get(ArchArea::BASE_FW_TRAIN_STATUS) = word_at(0x7d014);
-    facts.arch.l1_areas.get(ArchArea::BASE_FW_RETRAIN_COUNT) = word_at(0x7d018);
-    facts.arch.l1_areas.get(ArchArea::BASE_FW_RX_LINK_UP) = word_at(0x7d01c);
-    facts.arch.l1_areas.get(ArchArea::BASE_FW_POSTCODE) = word_at(0x7d020);
+    ArchAreas& areas = facts.arch.l1_areas;
+    areas.eth_fw_mailbox = word_at(0x7d000);
+    areas.base_fw_port_status = word_at(0x7d010);
+    areas.base_fw_train_status = word_at(0x7d014);
+    areas.base_fw_retrain_count = word_at(0x7d018);
+    areas.base_fw_rx_link_up = word_at(0x7d01c);
+    areas.base_fw_postcode = word_at(0x7d020);
 
     auto& mesh = facts.meshes.at(0);
     mesh.torus = MeshTorus{.y = true, .x = true};
@@ -222,7 +224,7 @@ ManifestFacts make_facts_with_every_part() {
 
     auto& router = get_router(facts, e0);
     // VC1 takes its credits through the counters, so the router writes them.
-    for (content::L1& counters : router.credit_counters.entries) {
+    for (L1At<uint32_t>& counters : router.credit_counters.entries) {
         counters.active = true;
     }
     router.shape = {.num_active_eriscs = 1};
@@ -294,7 +296,7 @@ ManifestFacts make_facts_with_every_part() {
     add_sibling_edge(facts, e0, {.router = z0, .vc = 0, .channel = 1}, 1, /*through_tensix_mux=*/true).fields.at(0) =
         DownstreamEdgeFields{
             .free_slots = StreamReg<uint32_t>{stream_reg_at(22, 0xffb58000, StreamRole::DOWNSTREAM_FREE_SLOTS)},
-            .teardown_sem = L1At<uint32_t>{word_at(0x9200)},
+            .teardown_sem = word_at(0x9200),
         };
     router.live_downstreams = LiveDownstreams{{{
         {eth_chan_directions::WEST, eth_chan_directions::NORTH, eth_chan_directions::SOUTH, eth_chan_directions::Z},

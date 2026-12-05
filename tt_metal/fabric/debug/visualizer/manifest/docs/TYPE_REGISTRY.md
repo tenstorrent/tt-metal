@@ -189,7 +189,7 @@ register_l1_region<Header>(address, num_slots, slot_size);
 ### 3. Describe, from the architecture
 
 Regions the architecture fixes on every router core are registered once per manifest, in `arch.l1_areas`, one per
-`ArchArea`. `describe_arch_area` picks the function for each:
+member of `ArchAreas`. `describe_arch_areas` picks the function for each:
 
 | Function | Region | Location |
 | --- | --- | --- |
@@ -208,9 +208,10 @@ register_l1_region<T>(get_hal_l1_address(hal, area_id), area_size / sizeof(T));
   member and its source table entry ([FIELD_TABLES.md](FIELD_TABLES.md)). `describe_router` fills in the location, and the field shows up in FIELDS.md.
 - **The builder knows where it is, but no single argument says so:** register it in a `describe_router` helper
   function, with the location from the builder ([DESCRIBE_ROUTER.md](DESCRIBE_ROUTER.md)).
-- **The architecture fixes it on every router core:** add an `ArchArea` enumerator, and its case in describe's
-  `describe_arch_area`, with the location from the HAL ([DESCRIBE.md](DESCRIBE.md)). The build fails until the case is
-  there; the writer, the reader and `for_each_arch_area` pick the area up from the enum.
+- **The architecture fixes it on every router core:** add an `L1At<T>` member to `ArchAreas` (optional when some
+  architectures don't have it), and its initializer in describe's `describe_arch_areas`, with the location from the HAL
+  ([DESCRIBE.md](DESCRIBE.md)). The build fails until the member count in its `static_assert` is updated; the writer,
+  the reader and `for_each_arch_area` pick the area up from the struct.
 
 In every case, add the region's type to `RegisteredTypes` first if it isn't there; the build fails until you do.
 

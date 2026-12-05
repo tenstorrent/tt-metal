@@ -27,6 +27,7 @@
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_fields.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_names.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_paths.hpp"
+#include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_regions.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_serialize.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_type_registry.hpp"
 
@@ -181,7 +182,8 @@ void check_serviced_by_eriscs(
 }
 
 // A region the model may leave null keeps a region's rules when it's there.
-void check_optional_l1(const std::optional<content::L1>& region, const std::string& path, Violations& violations) {
+template <typename Region>
+void check_optional_l1(const std::optional<Region>& region, const std::string& path, Violations& violations) {
     if (region.has_value()) {
         check_l1(*region, path, violations);
     }
@@ -462,13 +464,9 @@ void check_host_clears(const ManifestFacts& facts, Violations& violations) {
 
 // Each arch area keeps a region's rules.
 void check_arch_areas(const Arch& arch, Violations& violations) {
-    for (const ArchArea area : enchantum::values<ArchArea>) {
-        const auto& region = arch.l1_areas.get(area);
-        if (!region.has_value()) {
-            continue;
-        }
-        check_l1(*region, "/arch/l1_areas/" + lower_enum_name(area), violations);
-    }
+    for_each_arch_area(arch, [&](std::string_view name, const content::L1& region) {
+        check_l1(region, fmt::format("/arch/l1_areas/{}", name), violations);
+    });
 }
 
 }  // namespace
