@@ -123,9 +123,9 @@ class QsaPrefill:
         #                     tile-rows). The mask from the bits stays qsa_pf_selt.cpp mode 2 (selt2's key-tile quarters
         #                     measured 32.1 vs 30.1 ms)
         self.fine = os.environ.get("QSA_PF_FINE", "1") == "1"
-        #   QSA_PF_FASTMASK=1 (opt-in until device-validated) the split's mask from bits with the bf8 fast paths
-        #                     (qsa_pf_selt2.cpp mode 2)
-        self.fastmask = os.environ.get("QSA_PF_FASTMASK", "0") == "1"
+        #   QSA_PF_FASTMASK   (default 1, validated qsa_pf_fm) the split's mask from bits with the bf8 fast paths
+        #                     (qsa_pf_selt2.cpp mode 2); 0: selt mode 2
+        self.fastmask = os.environ.get("QSA_PF_FASTMASK", "1") == "1"
         #   QSA_PF_KSLICE=1   (opt-in, timing: warm does not cover every pos0 yet) SDPA's K / V / mask columns cut to
         #                     the chunk's last key rounded up to a context bucket (keys past it are all masked)
         self.kslice = os.environ.get("QSA_PF_KSLICE", "0") == "1"
