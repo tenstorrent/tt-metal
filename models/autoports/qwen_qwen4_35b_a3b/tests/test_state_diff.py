@@ -8,6 +8,7 @@ context). Prints relative error / pcc per layer and field; the first bad one is 
   tools/devjob.sh sdiff 1800 python -m models.autoports.qwen_qwen4_35b_a3b.tests.test_state_diff
 """
 
+import argparse
 import json
 import os
 
@@ -29,7 +30,11 @@ def rel(a, b):
 
 
 def main():
-    gd = f"{GROOT}/decode_P3000_T8"
+    ap = argparse.ArgumentParser()
+    ap.add_argument(
+        "--gold", default="decode_P3000_T8", help="golden dir under GROOT (decode_P3000_T8, decode_P200_T8)"
+    )
+    gd = f"{GROOT}/{ap.parse_args().gold}"
     idx = json.load(open(f"{gd}/index.json"))
     P, ids = int(idx["P"]), idx["token_ids"]
     mesh = open_mesh("torus", trace_region_size=256 << 20)
