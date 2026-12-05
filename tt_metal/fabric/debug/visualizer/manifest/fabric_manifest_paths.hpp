@@ -4,7 +4,9 @@
 
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -29,5 +31,42 @@ SenderChannelRef parse_sender_channel_path(std::string_view path);
 // "/meshes/M0/chips/C7" and "/meshes/M0/chips/C7/local/routers/E0". Validation errors name their location with these.
 std::string chip_node_pointer(FabricNodeId node);
 std::string router_node_pointer(const RouterRef& router);
+
+// Region paths: where for_each_router_region (fabric_manifest_regions.hpp) puts each region of a router, below the
+// router's node in a PER_ROUTER manifest and without a leading slash, e.g. "channels/senders/vc0/ch1/ring_buffer" or
+// "fields/erisc0/edm_status". Each format_ function writes one part of a region path, and the find_ function beside it
+// reads that part back from a whole region path, or gives null when the path has no such part.
+
+// A sender or receiver channel of a router, as its region paths name it.
+struct RegionPathChannel {
+    bool is_receiver = false;
+    uint32_t vc = 0;
+    uint32_t channel = 0;
+
+    bool operator==(const RegionPathChannel&) const = default;
+};
+
+// "channels/senders/vc<v>/ch<c>" or "channels/receivers/vc<v>/ch<c>", which starts the path of each region in the
+// channel.
+std::string format_channel_region_path(const RegionPathChannel& channel);
+std::optional<RegionPathChannel> find_region_path_channel(std::string_view path);
+
+// An intra-chip downstream edge of a router, as its region paths name it: its VC and the kernel's EDGE_<n>.
+struct RegionPathEdge {
+    uint32_t vc = 0;
+    uint32_t number = 0;
+
+    bool operator==(const RegionPathEdge&) const = default;
+};
+
+// "intra_chip_downstream_edges/vc<v>/edge<n>", which starts the path of each region in the edge.
+std::string format_edge_region_path(const RegionPathEdge& edge);
+std::optional<RegionPathEdge> find_region_path_edge(std::string_view path);
+
+// A member of one ERISC's typed fields: "<owner_path>/fields/erisc<N>/<member>", where `owner_path` is the channel's or
+// edge's path, or empty for the router's own fields, which gives "fields/erisc<N>/<member>". find_region_path_erisc
+// gives back the ERISC.
+std::string format_fields_member_region_path(std::string_view owner_path, size_t erisc, std::string_view member);
+std::optional<uint32_t> find_region_path_erisc(std::string_view path);
 
 }  // namespace tt::tt_fabric::manifest

@@ -39,6 +39,14 @@ void expect_valid(const ManifestFacts& facts);
 // reads into the same facts.
 void expect_round_trips(const ManifestFacts& facts);
 
+// Every region for_each_router_region and for_each_arch_area give, in `facts`:
+// - is at its path in the PER_ROUTER JSON, with its address and type;
+// - comes typed, as the model holds it: an L1At<T> or StreamReg<T> whose type is T's name, or for a ring buffer an
+//   untyped content::L1;
+// - has a path whose parts (find_region_path_channel, find_region_path_edge, find_region_path_erisc) name the channel,
+//   edge and ERISC fields the region is a member of in the model.
+void expect_region_paths_hold(const ManifestFacts& facts);
+
 // The device-free checks, for a fixture to run on what it wrote.
 std::span<const ManifestCheck> device_free_manifest_checks();
 

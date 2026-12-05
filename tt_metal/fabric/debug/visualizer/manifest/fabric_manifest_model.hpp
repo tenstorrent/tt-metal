@@ -160,9 +160,9 @@ inline constexpr bool is_stream_reg_v = false;
 template <typename T>
 inline constexpr bool is_stream_reg_v<StreamReg<T>> = true;
 
-// Calls on_region(member_name, const content::L1&) for each L1At member of `fields` that holds a region, and
-// on_region(member_name, const content::StreamReg&) for each StreamReg member that holds a register, in declaration
-// order. A typed fields struct holds each as a std::optional, null when the builder allocated none.
+// Calls on_region(member_name, region) for each L1At<T> member of `fields` that holds a region and each StreamReg<T>
+// member that holds a register, in declaration order, with the member as its type. A typed fields struct holds each as
+// a std::optional, null when the builder allocated none.
 template <typename Fields, typename OnRegion>
 void for_each_region_member(const Fields& fields, OnRegion&& on_region) {
     reflect::for_each(
@@ -177,12 +177,12 @@ void for_each_region_member(const Fields& fields, OnRegion&& on_region) {
                 if constexpr (is_l1_at_v<Value>) {
                     // L1 region is allocated
                     if (member.has_value()) {
-                        on_region(reflect::member_name<index>(fields), static_cast<const content::L1&>(*member));
+                        on_region(reflect::member_name<index>(fields), *member);
                     }
                 } else if constexpr (is_stream_reg_v<Value>) {
                     // Stream reg is allocated
                     if (member.has_value()) {
-                        on_region(reflect::member_name<index>(fields), static_cast<const content::StreamReg&>(*member));
+                        on_region(reflect::member_name<index>(fields), *member);
                     }
                 }
             }
