@@ -15,6 +15,7 @@ import torch
 import transformers
 from PIL import Image
 
+from ....models.vae.minimax_h3.vae_minimax_h3 import DEFAULT_TILE_OVERLAP, DEFAULT_TILE_SIZE, MiniMaxH3Vae
 from ....pipelines.minimax_h3 import conditioning as c
 from ....pipelines.minimax_h3.packing import (
     MINIMAX_H3_KEYFRAME_NOISE_AUG,
@@ -116,6 +117,56 @@ def test_encode_keyframes_is_one_encode_per_image():
     assert all(shape[2] == 1 for shape in seen)
     rows_per_frame = (544 // 16 // 2) * (960 // 16 // 2)
     assert rows.shape == (len(images) * rows_per_frame, LATENT_CHANNELS * 4)
+
+
+def test_encode_keyframes_with_one_encode_for_all_images_gives_the_rows_of_one_each():
+    def moments(pixels):
+        return torch.nn.functional.avg_pool2d(pixels[:, :, 0].float(), 16).repeat(1, 2 * LATENT_CHANNELS // 3, 1, 1)[
+            :, :, None
+        ]
+
+    calls = []
+    images = [_image(seed=1), _image(seed=2), _image(seed=3).resize((480, 288))]
+    each = c.encode_keyframes(images, moments, LATENTS_MEAN, LATENTS_STD, PATCH)
+    together = c.encode_keyframes(
+        images,
+        None,
+        LATENTS_MEAN,
+        LATENTS_STD,
+        PATCH,
+        encode_clips=lambda pixels: calls.append(len(pixels)) or [moments(p) for p in pixels],
+    )
+
+    assert calls == [len(images)]
+    assert torch.equal(together, each)
+
+
+def test_the_vae_encodes_every_keyframe_in_one_pass_and_each_as_it_does_alone():
+    """`encode_clips` hands the mesh the tiles of all the keyframes in one call, whatever their sizes, and gives
+    each keyframe the moments `encode_clip` gives it alone."""
+    vae = MiniMaxH3Vae.__new__(MiniMaxH3Vae)
+    vae.config = SimpleNamespace(spatial_compression_ratio=16)
+    vae.tile_size, vae.tile_overlap = DEFAULT_TILE_SIZE, DEFAULT_TILE_OVERLAP
+    vae.image_encoder, vae.weight_loader = None, lambda encoder: None
+    vae._profile = MiniMaxH3Vae._empty_profile()
+    passes = []
+
+    def run(units):
+        passes.append(len(units))
+        return [torch.nn.functional.avg_pool2d(unit[:, :, 0], 16)[:, :, None] for unit in units]
+
+    vae._run_encoder_units = run
+    generator = torch.Generator().manual_seed(0)
+    sizes = ((768, 1344), (768, 1344), (512, 896), (512, 896))  # a first and a last frame, and their low-res copies
+    clips = [torch.rand((1, 3, 1, height, width), generator=generator) for height, width in sizes]
+
+    alone = [vae.encode_clip(clip) for clip in clips]
+    tiles, passes[:] = list(passes), []
+    together = vae.encode_clips(clips)
+
+    assert tiles[:2] == [28, 28] and passes == [sum(tiles)]
+    assert [tuple(m.shape[-2:]) for m in together] == [(height // 16, width // 16) for height, width in sizes]
+    assert all(torch.equal(one, other) for one, other in zip(alone, together))
 
 
 def test_condition_noise_is_deterministic_per_seed():

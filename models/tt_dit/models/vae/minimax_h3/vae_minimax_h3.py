@@ -735,17 +735,32 @@ class MiniMaxH3Vae:
         A keyframe goes through here rather than :meth:`encode`, because a single frame
         must not be put through the temporal chunking.
         """
-        assert (
-            x_BCTHW.shape[2] == 1
-        ), f"encode_clip is the keyframe path (T=1); got T={x_BCTHW.shape[2]}, use encode() for video"
+        return self.encode_clips([x_BCTHW])[0]
+
+    def encode_clips(self, clips: Sequence[torch.Tensor]) -> list[torch.Tensor]:
+        """Encode several keyframes in one pass over the mesh: each result is :meth:`encode_clip` of that keyframe.
+
+        Every tile is an independent work unit, as in :meth:`encode`, so the tiles of all the keyframes are
+        handed to the mesh together. One call per keyframe drains the mesh between them: a first and a last
+        frame at 768P are 28 tiles each, two waves either way, but here the second wave is dispatched before
+        the first is read. The keyframes may differ in size (a low-res stage's copies); their tiles do not.
+        """
+        for x_BCTHW in clips:
+            assert (
+                x_BCTHW.shape[2] == 1
+            ), f"encode_clip is the keyframe path (T=1); got T={x_BCTHW.shape[2]}, use encode() for video"
         self.weight_loader(self.image_encoder)
 
         mark = time.perf_counter()
-        units = self._clip_tiles(x_BCTHW)
+        per_clip = [self._clip_tiles(x_BCTHW) for x_BCTHW in clips]
         self._profile["tiling"] += time.perf_counter() - mark
-        encoded = self._run_encoder_units(units)
+        encoded = self._run_encoder_units([unit for units in per_clip for unit in units])
         mark = time.perf_counter()
-        stitched = self._stitch_clip(encoded, x_BCTHW.shape[-2], x_BCTHW.shape[-1])
+        stitched, first = [], 0
+        for x_BCTHW, units in zip(clips, per_clip):
+            tiles = encoded[first : first + len(units)]
+            stitched.append(self._stitch_clip(tiles, x_BCTHW.shape[-2], x_BCTHW.shape[-1]))
+            first += len(units)
         self._profile["stitch"] += time.perf_counter() - mark
         return stitched
 

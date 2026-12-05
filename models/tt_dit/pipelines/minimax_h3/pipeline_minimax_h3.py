@@ -2469,15 +2469,17 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         """Prepared keyframes to packed conditioning rows, via the device VAE encoder.
 
         `encode_keyframes` takes the encoder as an injected callable, so the device VAE plugs straight
-        in. `encode_clip` is the keyframe entry point (T=1, taps=1).
+        in. `encode_clips` is the keyframe entry point (T=1, taps=1): all the keyframes' tiles in one
+        pass over the mesh, whatever the keyframes' sizes.
         """
         return encode_keyframes(
             keyframes,
-            vae.encode_clip,
+            None,
             self.vae_config.latents_mean,
             self.vae_config.latents_std,
             self.patch_size,
             raw_pixels=True,
+            encode_clips=vae.encode_clips,
         )
 
     def _prepare_host_vae(self, *, want_encoder: bool = False, want_decoder: bool = False):
@@ -2785,19 +2787,24 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             # lengths unless one tile already covers the axis, and at 1344x768 neither does. So one
             # `(1, 256, 256)` encoder serves all 28 tiles, which is one wave on a 32-device mesh.
             with self._track_cache_misses(on_event, "vae_encode"):
-                condition_rows = hold_first_keyframe(self._encode_keyframes(self._vae, keyframes), keyframe_anchors)
-                condition_rows = scheduler.scale_noise(condition_rows, MINIMAX_H3_KEYFRAME_NOISE_AUG, condition_noise)
                 # A low-res first stage runs on a frame job only when the request names it (`LOWRES_DEFAULTS`
                 # are text cells). Its forwards see the canvas frames shrunk to their own size and encoded
                 # there, under the low frequencies of the same conditioning noise: no further draw.
                 lowres = LOWRES_STEPS_ENV in os.environ and self._lowres_stage(
                     scheduler.num_inference_steps, num_latent_frames, latent_height, latent_width
                 )
+                small = []
                 if isinstance(lowres, tuple):
                     size = lowres[1:]
                     small = [prepare_keyframe_image(k, size[0] * ratio, size[1] * ratio, True) for k in keyframes]
+                # One encode for the canvas keyframes and their low-res copies: the canvas rows come first.
+                rows = self._encode_keyframes(self._vae, keyframes + small)
+                canvas = len(keyframes) * (latent_height // patch_h) * (latent_width // patch_w)
+                condition_rows = hold_first_keyframe(rows[:canvas], keyframe_anchors)
+                condition_rows = scheduler.scale_noise(condition_rows, MINIMAX_H3_KEYFRAME_NOISE_AUG, condition_noise)
+                if small:
                     lowres_condition_rows = scheduler.scale_noise(
-                        hold_first_keyframe(self._encode_keyframes(self._vae, small), keyframe_anchors),
+                        hold_first_keyframe(rows[canvas:], keyframe_anchors),
                         MINIMAX_H3_KEYFRAME_NOISE_AUG,
                         lowres_noise_rows(
                             condition_noise,

@@ -334,10 +334,10 @@ def _frame_request(monkeypatch, env, last_frame=False, seed=5, weights=None, siz
         pipeline._latent_upscaler, pipeline.mesh_device.shape = True, (4, 8)
     encoded, stages, draws = [], [], []
 
-    def encode(vae, keyframes):
+    def encode(vae, keyframes):  # each keyframe's rows say how far it was shrunk: 1.0 at the canvas size
         encoded.append([k.size for k in keyframes])
-        rows = sum(k.height * k.width for k in keyframes) // 32**2
-        return torch.full((rows, CHANNELS * 4), float(len(encoded)))
+        blocks = [torch.full((k.height * k.width // 32**2, CHANNELS * 4), size[0] / k.width) for k in keyframes]
+        return torch.cat(blocks)
 
     def denoise(transformer, layout, prompt, video, audio, *schedules, **kwargs):
         stages.append((layout, video.clone(), kwargs | {"forwards": schedules[0].num_inference_steps}))
@@ -392,7 +392,7 @@ def test_a_frame_request_that_asks_for_the_stage_encodes_its_frames_at_the_low_s
     frames = 1 + last_frame
     anchors = ("first", "last")[:frames]
 
-    assert encoded == [[(1344, 768)] * frames, [(896, 512)] * frames]
+    assert encoded == [[(1344, 768)] * frames + [(896, 512)] * frames]  # one encode: the canvas frames, then the small
     assert lowres[2]["first_stage"] is True and full[2]["after_lowres"] is True
     assert lowres[2]["keyframe_anchors"] == full[2]["keyframe_anchors"] == anchors
     assert lowres[0].num_condition_video_rows == frames * 16 * 28
@@ -413,7 +413,7 @@ def test_a_frame_request_that_asks_for_the_stage_encodes_its_frames_at_the_low_s
         patch_size=PATCH,
     )
     lowres_noise = lowres_noise_rows(condition_noise, frames, 48, 84, CHANNELS, PATCH, 32, 56)
-    expected = scheduler.scale_noise(torch.full_like(lowres_noise, 2.0), MINIMAX_H3_KEYFRAME_NOISE_AUG, lowres_noise)
+    expected = scheduler.scale_noise(torch.full_like(lowres_noise, 1.5), MINIMAX_H3_KEYFRAME_NOISE_AUG, lowres_noise)
     assert torch.equal(lowres[1][: frames * 16 * 28], expected)
     # The full-resolution stage: the condition rows of a request without the stage, bit for bit.
     num_cond = frames * 24 * 42
@@ -427,7 +427,7 @@ def test_a_frame_request_runs_the_two_pass_recipe_as_one_request(monkeypatch, la
     encoded, (lowres, full, refine), _draws = _frame_request(monkeypatch, asked, last_frame)
     frames = 1 + last_frame
 
-    assert encoded == [[(1344, 768)] * frames, [(896, 512)] * frames]  # the frames at each pass's size
+    assert encoded == [[(1344, 768)] * frames + [(896, 512)] * frames]  # one encode of the frames at each pass's size
     # The first pass: every forward of the request at the low size, none left at full size.
     assert lowres[2]["first_stage"] is True and lowres[0].num_condition_video_rows == frames * 16 * 28
     assert [stage[2]["forwards"] for stage in (lowres, full, refine)] == [4, 0, 3]
