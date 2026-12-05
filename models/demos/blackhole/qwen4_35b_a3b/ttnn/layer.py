@@ -404,6 +404,11 @@ class QsaShard:
     config and the projection weight (dequantized converter file); the out-projection is the converter file itself (``Dense`` -> ``FileDense``).
     B live users (``live`` rows 0..B-1 of the tile): pair p serves the live ones among its rows (``live_lanes``: 16 / 16 at B=32, B / 0 at B <= 16);
     its other lanes are dead (exactly 0 out). The chain is flat in the lane count up to 16 live lanes, so the packing needs no balance.
+    MTP k=1 (``rows_per_user=2``, b2-qsa WP3): lane = (user, row); ``users`` is then the users PER PAIR (8 = 16 lanes), user u of pair p owns the adjacent tile rows
+    ``16 p + 2 u`` (row 0, position n) and ``16 p + 2 u + 1`` (row 1, position n + 1), ``live_total`` = B users (pair 0 first) or ``live_users`` per pair
+    (balanced), per-lane positions via ``set_lane_pos`` (or ``set_pos(n, ...)`` = every user at n, n + 1). Rollback = the caller simply does not advance a
+    user's position. Chain cost (layer 3, 8K, FAST set): 268.5 us at 8 users x 2 lanes (16 lanes/pair), 243.9 at 4 x 2, 241.1 at 2 x 2; the plain chain 262.6 at
+    16 lanes, 240.5 at 8, 237.7 at 4: lanes, not users, set the sdpa time (dead lanes are free), so balance the users over the two pairs.
     """
 
     @staticmethod
@@ -411,16 +416,24 @@ class QsaShard:
         """Live lanes of ``pair`` (rows ``users * pair ..``) when rows 0..``live_total``-1 hold the live users."""
         return max(0, min(users, live_total - users * pair))
 
-    def __init__(self, mesh, ws, unit: Unit | None, chip: int, *, ctx=8320, users=16, chunk=96, pad=2112, kv_mode="row", files_chip: int | None = None, live_total: int | None = None,):  # fmt: skip
-        """``files_chip``: take the projection files of ANOTHER chip (mutation sanity: swapped slices). ``live_total``: B (default all rows)."""
+    def __init__(self, mesh, ws, unit: Unit | None, chip: int, *, ctx=8320, users=16, chunk=96, pad=2112, kv_mode="row", files_chip: int | None = None, live_total: int | None = None, rows_per_user: int = 1, live_users: int | None = None,):  # fmt: skip
+        """``files_chip``: take the projection files of ANOTHER chip (mutation sanity: swapped slices). ``live_total``: B (default all rows).
+        ``rows_per_user``: 1 plain, 2 MTP k=1 (``users`` = users per pair, so ``users * rows_per_user`` = the 16 lanes of a pair).
+        ``live_users``: live USERS of THIS pair (their lanes are the first ``live_users * rows_per_user`` tile rows of the pair's block), overrides ``live_total``
+        (a balanced split, e.g. B / 2 per pair, needs it: ``live_total`` packs pair 0 first)."""
         fc = chip if files_chip is None else files_chip
-        self.chip, self.pair, self.head, self.row0 = chip, chip // 2, chip % 2, users * (chip // 2)
+        self.rpu = rows_per_user
+        lanes = users * rows_per_user  # tile rows of one pair
+        self.chip, self.pair, self.head, self.row0 = chip, chip // 2, chip % 2, lanes * (chip // 2)
+        self.global_row0 = (
+            self.row0
+        )  # first tile row of this pair's lanes in the full tile (row0 is 0 after the canonical-rows permutation)
         self.perm_in = self.perm_out = None
         if QSA_CANONICAL_ROWS:
             # row0 is baked into the chain's ops / kernel args, which a mesh runs SPMD: every device runs the row0 = 0 chain on a ROW-PERMUTED block
             # (this pair's users to rows 0..U-1), and its partial is permuted back.  P is a 0/1 permutation: the HiFi4 / fp32-acc matmul is exact.
-            order = list(range(self.row0, self.row0 + users)) + [
-                r for r in range(ROWS) if not self.row0 <= r < self.row0 + users
+            order = list(range(self.row0, self.row0 + lanes)) + [
+                r for r in range(ROWS) if not self.row0 <= r < self.row0 + lanes
             ]
             perm = torch.zeros(ROWS, ROWS)
             perm[torch.arange(ROWS), torch.tensor(order)] = 1
@@ -441,6 +454,10 @@ class QsaShard:
             )
             self.row0 = 0
         self.live = users if live_total is None else self.live_lanes(self.pair, users, live_total)
+        if live_users is not None:
+            if not 0 <= live_users <= users:
+                raise ValueError(f"live_users {live_users} outside 0..{users}")
+            self.live = live_users
         if QSA_CANONICAL_ROWS and self.live != users:
             # the 1x4 mesh runs ONE program on every chip: pairs with different live-lane counts (B < 32 packs pair 0 first) are untested there
             raise NotImplementedError(
@@ -449,7 +466,7 @@ class QsaShard:
         self.shape = qs.QsaShape.from_dims(ws.dims, users=users, ctx=ctx, pad_to=pad)
         self.chain = qs.QsaChipStock(
             mesh, ws, self.shape, self.row0, wdtype="bf8", sdpa_chunk=chunk, fused=True, mask_out=False, kv_mode=kv_mode,
-            **qsa_flag.chain_options(),
+            rows_per_user=rows_per_user, **qsa_flag.chain_options(),
         )  # fmt: skip
         if unit is not None:
             # qsa_out (file layout [in, out] = the chain's) is consumed from the converter file.  qsa_qkvgi is NOT usable as is: its columns are
@@ -462,8 +479,17 @@ class QsaShard:
         self.chain.load_history(keys, values, blocks)
 
     def set_pos(self, pos: int, cos, sin):
-        """Refresh the position-dependent device inputs in place (outside a trace)."""
-        self.chain.set_inputs(qs.StepInputs(self.shape, self.row0, cos, sin, self.live).host(pos))
+        """Refresh the position-dependent device inputs in place (outside a trace). Every user at ``pos`` (MTP: row 0 at ``pos``, row 1 at ``pos + 1``)."""
+        self.chain.set_inputs(qs.StepInputs(self.shape, self.row0, cos, sin, self.live, self.rpu).host(pos))
+
+    def set_lane_pos(self, lane_pos, cos, sin):
+        """Per-lane positions (MTP k=1 and diverging users): ``lane_pos[row]`` = position of tile row ``row`` of the FULL tile (>= ``16 * pair + live lanes``
+        entries; this pair's live lanes are rows ``16 p + 2 u + r`` of user u row r; entries of other pairs are ignored, so all chips may get the same list).
+        ``cos`` / ``sin``: the rope tables [positions, 64]. In place, outside a trace, same device tensors as ``set_pos``.
+        """
+        n = self.live * self.rpu
+        lp = [int(x) for x in lane_pos][self.global_row0 : self.global_row0 + n]
+        self.chain.set_inputs(qs.StepInputs(self.shape, self.row0, cos, sin, self.live, self.rpu).host_lanes(lp))
 
     def mixer(self, block):
         """block [1,1,32,2048] bf16 TILE (the HC-attn read output) -> this chip's PARTIAL [1,1,32,2048] bf16 DRAM."""
