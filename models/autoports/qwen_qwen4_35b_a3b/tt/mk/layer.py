@@ -687,7 +687,8 @@ def build_qsa_layer(mesh, lw: QsaLayerWeights, B: int, stream: GrStream, qsa_t: 
         rcores, cores = avail[:n_router], avail[n_router : n_router + n]
     # B 32: the NG 32 glue leaves ~7 free cores; QsaMk then also takes the reader rectangles' idle cores (as GDN does;
     # the QSA owner's layer-cfg ran on 23 + 36 of them, same speed, PASS) up to QMK_QSA_MIN_CORES (23)
-    nmin = max(B, int(os.environ.get("QMK_QSA_MIN_CORES", 23)))  # QsaMk: at least one core per batch row
+    # default 64 at 8 <= B <= 16 (mc64 / mc64_gate: rows bitwise, tie gate PASS, -6..-12% ms/step), 23 otherwise
+    nmin = max(B, int(os.environ.get("QMK_QSA_MIN_CORES", 64 if 8 <= B <= 16 else 23)))  # QsaMk: >= 1 core per row
     if qsa_cores is None and len(cores) < nmin:
         cores = cores + b.rect_idle_cores([PRODUCER] + lanes + cores + rcores)[: nmin - len(cores)]
     # the hard minimum: QsaMk's one core per batch row (QMK_QSA_MIN_CORES is a wish: 64 = every core there is)
