@@ -125,13 +125,11 @@ class Qwen4TTForCausalLM:
         if os.environ.get("QWEN4_DRAM_MEASURED", "0") == "1":
             # measured headroom (QWEN4_DRAM_PEAK=1 served init, tools/dram_measured.json): the warm-up's prefill
             # workspace (qsa_prefill.warm ~250 MB buffers) is in the measurement, not a guessed reserve
-            m = GC.dram_plan_measured(seqs)
-            if m is not None:
-                logger.info(f"Qwen4 DRAM plan (measured, per chip): {m}")
-                if max_model_len and m["pool_tokens"] < int(max_model_len):
-                    raise ValueError(f"KV pool {m['pool_tokens']} tokens < max_model_len {max_model_len} ({m})")
-                return m["pool_tokens"]
-            logger.warning(f"Qwen4 DRAM plan: no measurement for {seqs} seqs in {GC.DRAM_MEASURED_JSON}; static plan")
+            m = GC.dram_plan_measured(seqs)  # raises when there is no measurement: never the static plan (OOMs)
+            logger.info(f"Qwen4 DRAM plan (measured, per chip): {m}")
+            if max_model_len and m["pool_tokens"] < int(max_model_len):
+                raise ValueError(f"KV pool {m['pool_tokens']} tokens < max_model_len {max_model_len} ({m})")
+            return m["pool_tokens"]
         plan = GC.dram_plan(slots=seqs)
         pool = plan["pool_tokens"]
         if os.environ.get("QWEN4_POOL_SEQ_BLOCKS", "0") == "1":

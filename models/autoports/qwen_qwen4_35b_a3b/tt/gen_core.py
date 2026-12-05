@@ -298,28 +298,49 @@ DRAM_MEASURED_JSON = os.path.join(
 )
 
 
-def dram_plan_measured(slots: int, margin_gb: float | None = None, path: str | None = None) -> dict | None:
+def seq_steady_bytes() -> int:
+    """steady DRAM per chip one more running sequence costs: its GDN slot rows (N_GDN layers) and the plugin's MambaSpec
+    blocks (one output-reservation block per attention group + one state block per GDN group, VB tokens each).
+    dram_meas B=8 -> 16: model 0.491 GB, measured steady +0.494 GB, headroom -0.494 GB"""
+    return N_GDN * GDN_SLOT_BYTES + (1 + N_GDN // N_QSA) * VB * N_QSA * KV_BYTES_PER_TOKEN_LAYER
+
+
+def dram_plan_measured(slots: int, margin_gb: float | None = None, path: str | None = None) -> dict:
     """KV pool from a measured served init (QWEN4_DRAM_PEAK=1, tools/dram_measured.json): at pool P0 the warm-up and
     the probe left at least H bytes free per chip (lowest largest-contiguous free seen, every bank), so the pool can
     grow by (H - margin) / KV bytes per token (or must shrink, H < margin). The margin covers buffers the poller cannot
     see (alive only inside one op). Uses the measurement for the smallest measured slot count >= slots (GDN slot rows
-    grow with slots: a larger-slot measurement is conservative); None when there is none."""
+    grow with slots: a larger-slot measurement is conservative); above every measured count, the largest measurement's
+    headroom less the per-sequence steady growth (the larger of seq_steady_bytes() and the slope between the two
+    largest measurements) for each extra sequence. No measurement at all: raises (the static plan is known to OOM)."""
     import json
 
     path = path or os.environ.get("QWEN4_DRAM_JSON") or DRAM_MEASURED_JSON
     if not os.path.exists(path):
-        return None
+        raise RuntimeError(f"no DRAM measurement {path}: run tools/dram_measure.py on a QWEN4_DRAM_PEAK=1 served init "
+                           f"(or QWEN4_KV_POOL_TOKENS / QWEN4_DRAM_MEASURED=0)")  # fmt: skip
     meas = {int(k): v for k, v in json.load(open(path)).items()}
+    if not meas:
+        raise RuntimeError(f"{path} holds no measurement")
+    head_of = lambda m: min(int(m["min_largest_free_bytes"]), int(m["min_free_bytes"]))  # noqa: E731
     keys = sorted(k for k in meas if k >= slots)
-    if not keys:
-        return None
-    m = meas[keys[0]]
+    if keys:
+        ref, extra_seqs, per_seq = keys[0], 0, 0
+    else:
+        ks = sorted(meas)
+        ref, extra_seqs = ks[-1], slots - ks[-1]
+        per_seq = seq_steady_bytes()
+        if len(ks) >= 2:
+            a, b = ks[-2], ks[-1]
+            per_seq = max(per_seq, (head_of(meas[a]) - head_of(meas[b])) / (b - a))
+    m = meas[ref]
     margin = float(os.environ.get("QWEN4_DRAM_MARGIN_GB", "0.5") if margin_gb is None else margin_gb) * 1e9
-    head = min(int(m["min_largest_free_bytes"]), int(m["min_free_bytes"]))
+    head = head_of(m) - extra_seqs * per_seq
     per_tok = int(m["kv_bytes_per_token"])
     grow = int((head - margin) // per_tok)
     tokens = max(0, (int(m["pool_tokens"]) + grow) // VB * VB)
-    return dict(measured_slots=keys[0], measured_pool_tokens=int(m["pool_tokens"]), headroom_gb=round(head / 1e9, 3),
+    return dict(measured_slots=ref, extrapolated_seqs=extra_seqs, per_seq_gb=round(per_seq / 1e9, 4),
+                measured_pool_tokens=int(m["pool_tokens"]), headroom_gb=round(head / 1e9, 3),
                 margin_gb=round(margin / 1e9, 3), kv_bytes_per_token=per_tok, pool_tokens=tokens,
                 source=m.get("source", ""))  # fmt: skip
 
