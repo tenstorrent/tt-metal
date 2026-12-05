@@ -49,7 +49,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const std::uint32_t section_tiles = tiles_per_dest_section<dest_sync, is_fp32_dest_acc_en>(TILE_CNT * DST_TILE_STRIDE) / DST_TILE_STRIDE;
     const std::uint32_t num_sections  = dest_section_count(TILE_CNT, section_tiles);
     const ckernel::TensorShape tensor_shape = ckernel::tensor_shape_from_num_faces(TEST_FACE_R_DIM, num_faces);
-    constexpr bool sfpu_pass = !test_utils::is_unary_sfpu_no_op(SFPU_UNARY_OPERATION, TYPECAST_IN_FORMAT, TYPECAST_OUT_FORMAT);
 
     // compute_kernel_hw_startup work: production runs it before the op's init, so it stays out of INIT.
     // It configures both unpackers; copy_init then inits a one-tile unpack.
@@ -338,7 +337,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #endif
     const std::uint32_t section_tiles = tiles_per_dest_section<dest_sync, is_fp32_dest_acc_en>(TILE_CNT * DST_TILE_STRIDE) / DST_TILE_STRIDE;
     const std::uint32_t num_sections  = dest_section_count(TILE_CNT, section_tiles);
-    constexpr bool sfpu_pass = !test_utils::is_unary_sfpu_no_op(SFPU_UNARY_OPERATION, TYPECAST_IN_FORMAT, TYPECAST_OUT_FORMAT);
 
     // compute_kernel_hw_startup work: production runs it before the op's init, so it stays out of INIT.
     if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1 || PERF_RUN_TYPE == PerfRunType::PACK_ISOLATE)
