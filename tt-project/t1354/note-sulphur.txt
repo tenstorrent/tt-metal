@@ -1,0 +1,20 @@
+FastH3 task #1354: stream recipe 3 small + 1 full, Euler (ErosMax v1t, 10 s 1344x768, first+last frame).
+
+1. Commit: branch ltx-rt, tip 4601c870464c. Measured on f08d45a1ebf1; the tip adds two same-output host cuts (ab1329921b92, c03c0c2ef67d: 4 small + 1 full went 8.058 to 7.788 s; 3 + 1 was not re-timed on it). Lowest: 68ead95632ea. 3159993419c8 has the code, but we never ran this recipe there, and below 68ead95632ea a shape the upscaler cannot run raises.
+
+2. Small pass 896x512 (latent 32x56): 3 Euler forwards, video sigmas 1.0, 0.96, 0.857, 0; audio 1.0, 0.857, 0.6, 0 (shift 12 video, 3 audio, unchanged). Learned latent upscale to 84x48. Refine at full size: 1 Euler forward from video sigma 0.719, audio 0.390 (denoise 0.3, the default), fresh noise.
+Load: MINIMAX_H3_LOWRES_UPSCALER=<models/v1/upscaler.safetensors> (your file is ours, sha256 e45171c8...e4e9); the rest as you load ErosMax now.
+Per request: MINIMAX_H3_LOWRES_STEPS=3 MINIMAX_H3_LOWRES_SCALE=2/3 MINIMAX_H3_LOWRES_UPSCALE=learned MINIMAX_H3_REFINE_STEPS=1 MINIMAX_H3_SAMPLER=euler.
+Optional at load: H3_VAE_TILE_OVERLAP=32 (our note 43fcb0507f1ab8ea): 6.95 s.
+
+3. Call: your stream call as it is (image, last_image, num_frames=243, 1344x768) but num_inference_steps=4 (3 forwards, not 4), the five keys in os.environ around it. In your h3.py: request_env(forwards=3, two_pass=True) with REFINE_STEPS 1 and sampler euler (TWO_PASS_ENV has 3 and lcm); two_pass_job() excludes streams today. Our driver: /home/smarton/fasth3/tt-metal/tt-project/t1324/drive_t1324s.py.
+Warm: load does not trace it; send one recipe request per worker first (9.9 s, then 7.05 s).
+Off: drop the five keys and ask 4 forwards: one pass as served.
+
+Seeds 42-51, same noise, blx04: 7.10 s a clip against 9.97 s served.
+Holds: fur detail at frames 8/24/120 1.19/1.47/1.55 against 1.06/1.29/1.31; whole-frame flicker -10%; brightness -5.6/-5.9/-6.6 against -5.9/-6.4/-7.3 grey levels; pose step at frames 1-2 on 0 seeds (served 1); head dip on 4 of 10 in both.
+Misses: fur-window still-pixel flicker +11% (higher on 7 seeds); head travel in frames 1-8 worse on 6 seeds, better on 3, median +3.1 px.
+Open: VBench on 10 seeds; background on a scene with camera motion (our task 1351); a person's look.
+Euler: with LCM the same cut shows a pose jump on seed 44. Sharpen rows: our note 7a6a7c82227201e4.
+Tables, pairs: /home/smarton/fasth3/private/stream-2pass/ (TABLE-H10.txt, pairs/H31e-s*.mp4) and head-dip-rate/ beside it.
+[Authored by AI]
