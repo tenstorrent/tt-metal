@@ -1,0 +1,625 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
+# SPDX-License-Identifier: Apache-2.0
+"""B5-MODEL: the Qwen4-35B-A3B decode model of the TP4 design, assembled from merged parts (no kernels, no sync code of its own).
+
+    step(token_ids, positions) =
+        embedding -> [ per layer:  HC-attn read -> (norm inside) -> mixer (GDN | QSA) -> ALLREDUCE -> HC-attn write
+                                   HC-mlp read  -> MoE (router + shared + routed)     -> ALLREDUCE -> HC-mlp write ]
+                  (+ PLE injection before layer ``cfg.ple_layers`` = 1)  -> final mixer -> LM head shard -> greedy tail
+                  -> CANDIDATE GATHER -> resolve (global token ids)
+
+THE ONLY RING-DEPENDENT SEAMS are ``Hooks.allreduce`` (80 per step) and ``Hooks.candidate_gather`` (1 per step); everything else is per-chip.
+  * ``Hooks()``           single-chip slice mode: identity (the partial stays this chip's partial).
+  * ``RingHooks(axis)``   ring mode: ``ttnn.all_reduce`` / ``ttnn.all_gather`` on a 1x4 FABRIC_1D_RING mesh (written, NOT TESTED: chip 1 is wedged).
+  * ``lockstep_step``     host-summation harness: K slice models (chip slices 0..K-1 of the converter files) on ONE chip advance
+                          together; at every seam the K partials are summed on the host (bf16, like the reduced tensor) and handed back,
+                          candidates are concatenated (the all_gather). Eager only (a host sum cannot be traced).
+
+The step body is a generator that yields a ``Seam`` at each hook point, so the traced/ring path (the hook is a device op inside the trace) and
+the lockstep path (the hook is a host barrier across K models) share one body.
+
+Trace plan (``ModelOptions.split_trace``): the host PLE lookup needs the token of THIS step, so the step is cut at the PLE layer into
+    A = embedding + layers [0, ple)        trace variants by GDN conv-ring phase  pos mod 4   (all 32 lanes must share the position)
+    P = PLE injection                      variants by PLE ring phase             pos mod 9
+    B = layers [ple, N) + final mixer + head + tail   variants by pos mod 4
+= 4 + 9 + 4 = 17 traces; the host n-gram lookup (0.3-0.5 ms) runs while A executes. ``split_trace=False``: ONE trace per (pos mod 4, pos mod 9)
+= 36 variants, rows uploaded before the replay. Each variant is run eagerly once (compile; that call is a real step), then captured, then replayed.
+RULE: every persistent buffer is allocated before the first capture (no persistent allocation between a capture and its replays).
+
+Layers are built by ONE factory (``layer_factory(spec) -> DeviceLayer``; default ``model_build.default_layer_factory``, b4-layer0's pieces). The
+``DeviceLayer`` contract (methods only, so a fake layer tests the model on the host):
+
+    kind: 'gdn' | 'qsa'
+    hc_read(which, R) -> (block, coef)          which = 'attn' | 'mlp'; R [1,4,32,2048] bf16 TILE
+    mixer(block, ctx) -> partial                GDN/QSA body incl. its projections; partial [1,1,32,2048] bf16 (pre all-reduce)
+    moe(block, ctx) -> partial                  router + shared + routed experts; partial [1,1,32,2048] bf16 (pre all-reduce)
+    hc_write(which, reduced, R, coef) -> R'     R' [1,4,32,2048]
+    set_position(pos)                           per-step host inputs written in place BEFORE the replay (QSA rows / masks; GDN: no-op)
+    reset()                                     zero this layer's state (new batch)
+``ctx`` = ``StepCtx(pos, gdn_phase = pos mod 4, ple_phase = pos mod 9, layer)``.
+"""
+
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass, field
+from typing import Any, Callable, Generator, Sequence
+
+import torch
+
+from models.demos.blackhole.qwen4_35b_a3b.config import LINEAR, Qwen4Config
+
+USERS = 32  # one tile row of decode users
+
+
+# ------------------------------------------------------------------------------------------------ options, positions, stages
+@dataclass
+class ModelOptions:
+    users: int = USERS
+    context: int = 8192  # QSA KV capacity per user = context + 128 (ttnn/state.py)
+    split_trace: bool = True  # A | P | B traces (17 variants) vs one trace per (pos mod 4, pos mod 9) (36)
+    use_trace: bool = True
+    warm_calls: int = 1  # eager calls of a variant before it is captured (the first one is a real step)
+    mixer: str = "p1"  # final mixer variant of embedding_head (MIXER_P0 | MIXER_P1)
+    ple_wdtype: str = "bf16"
+    lm_dtype: str = "bf8"
+    trace_blocking_replay: bool = False
+    share_qsa_inputs: bool = (
+        True  # the 10 QSA layers of a chip alias ONE set of position-dependent step inputs (written once per step)
+    )
+
+
+@dataclass(frozen=True)
+class StepCtx:
+    pos: int
+    gdn_phase: int  # conv-ring rotation of every GDN layer (pos mod conv kernel)
+    ple_phase: int  # PLE ring slot (pos mod 9)
+    layer: int = -1
+
+
+def phases(cfg: Qwen4Config, pos: int) -> StepCtx:
+    """The static (per trace variant) phases of position ``pos``: all 32 lanes share ``pos``."""
+    if pos < 0:
+        raise ValueError(f"negative position {pos}")
+    return StepCtx(pos=pos, gdn_phase=pos % cfg.gdn_conv_kernel, ple_phase=pos % cfg.ple_conv_state_len)
+
+
+def check_positions(positions, users: int, default: int | None = None) -> int:
+    """One shared position for the 32 lanes (the GDN conv ring and the PLE ring phase are static per trace)."""
+    if positions is None:
+        if default is None:
+            raise ValueError("positions required")
+        return default
+    if isinstance(positions, int):
+        return positions
+    positions = [int(p) for p in positions]
+    if len(positions) != users:
+        raise ValueError(f"expected {users} positions, got {len(positions)}")
+    if len(set(positions)) != 1:
+        raise PhaseMisaligned(
+            f"lanes at different positions {sorted(set(positions))}: the GDN conv ring (pos mod 4) and the PLE ring (pos mod 9) are static per trace, so all lanes must share the position"
+        )
+    return positions[0]
+
+
+class PhaseMisaligned(ValueError):
+    pass
+
+
+@dataclass(frozen=True)
+class Stage:
+    name: str  # 'A' | 'P' | 'B' | 'ALL'
+    layers: tuple[int, ...]  # backbone layer indices run here
+    embed: bool
+    ple: bool  # PLE injection runs in this stage (as the whole stage 'P', or inline before its layer in 'ALL')
+    head: bool
+    gdn: bool  # contains a GDN layer (-> ring phase in the variant key)
+
+    def key(self, ctx: StepCtx) -> tuple:
+        return (self.name, ctx.gdn_phase if self.gdn else None, ctx.ple_phase if self.ple else None)
+
+
+def plan_stages(cfg: Qwen4Config, layer_ids: Sequence[int], *, split: bool, has_ple: bool = True) -> list[Stage]:
+    """Cut the step at the PLE layer (``split``) or keep one stage. ``layer_ids`` = backbone layers actually built, in order."""
+    ids = tuple(layer_ids)
+    is_gdn = lambda i: cfg.layer_types[i] == LINEAR  # noqa: E731
+    ple_at = [j for j, i in enumerate(ids) if i in cfg.ple_layers] if has_ple else []
+    if len(ple_at) > 1:
+        raise NotImplementedError("one PLE layer per model (the qwen4 config has one)")
+    if not ple_at:
+        return [Stage("ALL", ids, True, False, True, any(map(is_gdn, ids)))]
+    j = ple_at[0]
+    if not split:
+        return [Stage("ALL", ids, True, True, True, any(map(is_gdn, ids)))]
+    pre, post = ids[:j], ids[j:]
+    return [
+        Stage("A", pre, True, False, False, any(map(is_gdn, pre))),
+        Stage("P", (), False, True, False, False),
+        Stage("B", post, False, False, True, any(map(is_gdn, post))),
+    ]
+
+
+# ------------------------------------------------------------------------------------------------ hooks
+@dataclass(frozen=True)
+class Seam:
+    kind: str  # 'allreduce' | 'candidate_gather'
+    layer: int  # backbone layer (-1 for the gather)
+    block: str  # 'attn' | 'mlp' | ''
+    payload: Any
+
+
+class Hooks:
+    """Single-chip slice mode: both seams are identity (the partial is this chip's partial; candidates are the local ones)."""
+
+    def allreduce(self, partial, seam: Seam):
+        return partial
+
+    def candidate_gather(self, candidates, seam: Seam):
+        return candidates
+
+
+class RingHooks(Hooks):
+    """Ring mode on a 1x4 ``FABRIC_1D_RING`` mesh (``ttnn.set_fabric_config`` before ``open_mesh_device``): stock all_reduce of the [32,2048] partial
+    (15.4 us, b0) and all_gather of the candidate rows on dim 3. WRITTEN, NOT TESTED (chip 1 wedged: no ring)."""
+
+    def __init__(self, cluster_axis: int = 1, topology=None):
+        import ttnn
+
+        self.axis = cluster_axis
+        self.topology = ttnn.Topology.Ring if topology is None else topology
+
+    def allreduce(self, partial, seam: Seam):
+        import ttnn
+
+        return ttnn.all_reduce(partial, cluster_axis=self.axis, topology=self.topology)
+
+    def candidate_gather(self, candidates, seam: Seam):
+        import ttnn
+
+        return ttnn.all_gather(candidates, dim=3, cluster_axis=self.axis, topology=self.topology)
+
+
+# ------------------------------------------------------------------------------------------------ trace driver
+class TraceDriver:
+    """begin/end capture + replay on ``mesh`` (``cq_id`` 0). Tests substitute a fake with the same four methods."""
+
+    def __init__(self, mesh):
+        self.mesh = mesh
+
+    def capture(self, fn: Callable[[], Any]):
+        import ttnn
+
+        tid = ttnn.begin_trace_capture(self.mesh, cq_id=0)
+        try:
+            out = fn()
+        finally:
+            ttnn.end_trace_capture(self.mesh, tid, cq_id=0)
+        return tid, out  # the outputs must outlive the capture (their buffers are read after every replay)
+
+    def replay(self, handle, blocking: bool = False):
+        import ttnn
+
+        ttnn.execute_trace(self.mesh, handle, cq_id=0, blocking=blocking)
+
+    def sync(self):
+        import ttnn
+
+        ttnn.synchronize_device(self.mesh)
+
+    def release(self, handle):
+        import ttnn
+
+        ttnn.release_trace(self.mesh, handle)
+
+
+# ------------------------------------------------------------------------------------------------ result
+@dataclass
+class StepResult:
+    tokens: (
+        torch.Tensor
+    )  # int64 [users] (resolve: global ids; slice mode: ids inside this chip's vocab shard, offset by the chip)
+    pos: int
+    wall_s: float
+    host_s: float = 0.0  # PLE lookup + uploads + D2H as seen by the host (not the device time)
+    traced: bool = False
+    variants: tuple = ()
+
+
+# ------------------------------------------------------------------------------------------------ the model
+class Qwen4Model:
+    """``Qwen4Model(mesh, cfg, weights_root, chip=k)``: chip slice ``k`` of the converter files on ``mesh`` (a 1x1 mesh = slice mode).
+
+    ``layer_factory(spec)`` and ``parts_factory(build)`` default to ``model_build.default_layer_factory`` / ``default_parts_factory``; the host
+    tests inject fakes (``mesh=None``)."""
+
+    def __init__(
+        self,
+        mesh,
+        cfg: Qwen4Config,
+        weights_root=None,
+        *,
+        chip: int = 0,
+        layer_ids: Sequence[int] | None = None,
+        layer_factory: Callable | None = None,
+        parts_factory: Callable | None = None,
+        hooks: Hooks | None = None,
+        options: ModelOptions | None = None,
+        driver=None,
+        log: Callable[[str], None] | None = None,
+        shared: dict | None = None,
+    ):
+        self.mesh, self.cfg, self.chip = mesh, cfg, chip
+        self.opts = options or ModelOptions()
+        self.hooks = hooks or Hooks()
+        self.layer_ids = tuple(range(cfg.num_hidden_layers) if layer_ids is None else layer_ids)
+        self.log = log or (lambda s: None)
+        self.driver = driver if driver is not None else (TraceDriver(mesh) if mesh is not None else None)
+        if layer_factory is None or parts_factory is None:
+            from models.demos.blackhole.qwen4_35b_a3b.ttnn import model_build as mbd
+        layer_factory = layer_factory or mbd.default_layer_factory
+        parts_factory = parts_factory or mbd.default_parts_factory
+        # ``shared``: resources every layer of every model on this mesh may alias (HC layout, routed-expert L1 workspace). Slice models of the
+        # lockstep harness pass ONE dict: their workspaces are used one after the other, K of them would not fit the L1.
+        build = BuildContext(
+            mesh, cfg, weights_root, chip, self.opts, loader=None, shared={} if shared is None else shared
+        )
+        if weights_root is not None and mesh is not None:
+            from models.demos.blackhole.qwen4_35b_a3b.ttnn.weights import WeightLoader
+
+            build.loader = WeightLoader(mesh, cfg, weights_root, chip=chip)
+        self.build = build
+        t0 = time.perf_counter()
+        self.parts = parts_factory(build)
+        self.layers: list = []
+        for i in self.layer_ids:
+            t1 = time.perf_counter()
+            self.layers.append(layer_factory(LayerSpec(i, cfg.layer_types[i], build)))
+            self.log(f"layer {i} ({cfg.layer_types[i]}) built in {time.perf_counter() - t1:.2f}s")
+        self.build_s = time.perf_counter() - t0
+        self.stages = plan_stages(cfg, self.layer_ids, split=self.opts.split_trace, has_ple=self.parts.ple is not None)
+        # persistent buffers (before any capture)
+        self.uses_ple = any(st.ple for st in self.stages)  # the PLE layer is among the built layers
+        self.ids4 = self.parts.alloc_ids()
+        self.ple_rows = self.parts.alloc_ple_rows() if self.uses_ple else None
+        self.R_buf = self.parts.alloc_residual()
+        self.token_row = self.parts.alloc_token_row()
+        self.pos = 0
+        self._traces: dict[tuple, Any] = {}  # variant key -> (trace handle, kept outputs)
+        self._eager_calls: dict[tuple, int] = {}
+        self._cand = None
+        self.last_tokens: torch.Tensor | None = None
+        self.stats = dict(steps=0, captures=0, replays=0, eager=0)
+
+    # ---- state ------------------------------------------------------------------------------------------------------------
+    def reset_state(self):
+        """New batch: zero every layer's state, the PLE ring and the host n-gram contexts; position back to 0."""
+        for layer in self.layers:
+            layer.reset()
+        if self.uses_ple:
+            self.parts.reset_ple(torch.zeros(self.opts.users))
+            self.parts.ple_host.reset()
+        self.pos = 0
+
+    # ---- one stage ---------------------------------------------------------------------------------------------------------
+    def _stage_body(self, st: Stage, ctx: StepCtx) -> Generator[Seam, Any, None]:
+        """Eager body of one stage; yields a seam at every all-reduce / candidate gather and receives the hook's result."""
+        p = self.parts
+        if st.embed:
+            R = p.residual(self.ids4)
+        else:
+            R = self.R_buf
+        if st.name == "P":
+            R, _ = p.ple.step(self.ple_rows, R, phase=ctx.ple_phase)
+        ids = st.layers
+        for i in ids:
+            if st.name == "ALL" and st.ple and i in self.cfg.ple_layers:
+                R, _ = p.ple.step(self.ple_rows, R, phase=ctx.ple_phase)
+            layer = self.layers[self.layer_ids.index(i)]
+            lc = StepCtx(ctx.pos, ctx.gdn_phase, ctx.ple_phase, i)
+            block, coef = layer.hc_read("attn", R)
+            partial = layer.mixer(block, lc)
+            reduced = yield Seam("allreduce", i, "attn", partial)
+            R = layer.hc_write("attn", reduced, R, coef)
+            block, coef = layer.hc_read("mlp", R)
+            partial = layer.moe(block, lc)
+            reduced = yield Seam("allreduce", i, "mlp", partial)
+            R = layer.hc_write("mlp", reduced, R, coef)
+        if st.head:
+            logits = p.head_logits(R)
+            cand = p.tail(logits)
+            gathered = yield Seam("candidate_gather", -1, "", cand)
+            self._cand = gathered
+            if p.can_resolve(gathered):
+                p.resolve(gathered, into=self.token_row)
+            return
+        p.copy_into(R, self.R_buf)  # stage output persists for the next stage
+
+    def _hook(self, seam: Seam):
+        if seam.kind == "allreduce":
+            return self.hooks.allreduce(seam.payload, seam)
+        return self.hooks.candidate_gather(seam.payload, seam)
+
+    def _drive(self, gen):
+        try:
+            seam = next(gen)
+            while True:
+                seam = gen.send(self._hook(seam))
+        except StopIteration as stop:
+            return stop.value
+
+    # ---- host feeds ---------------------------------------------------------------------------------------------------------
+    def _feed_tokens(self, tokens: torch.Tensor):
+        self.parts.upload_ids(tokens, self.ids4)
+
+    def _feed_positions(self, pos: int):
+        for layer in self.layers:
+            layer.set_position(pos)
+
+    def _feed_ple(self, tokens: torch.Tensor):
+        staging = self.parts.ple_host.step([int(t) for t in tokens])
+        self.parts.upload_ple_rows(staging, self.ple_rows)
+
+    @staticmethod
+    def _timed(fn, *a) -> float:
+        t = time.perf_counter()
+        fn(*a)
+        return time.perf_counter() - t
+
+    # ---- running a stage (eager | capture | replay) -------------------------------------------------------------------------------
+    def _run_stage(self, st: Stage, ctx: StepCtx):
+        key = st.key(ctx)
+        entry = self._traces.get(key)
+        if entry is not None:
+            self.driver.replay(entry[0], blocking=self.opts.trace_blocking_replay)
+            self.stats["replays"] += 1
+            if st.head:
+                self._cand = entry[1]  # the tensor the trace writes (kept alive by the entry)
+            return key, True
+        self._drive(self._stage_body(st, ctx))  # eager: compile + a real step
+        self.stats["eager"] += 1
+        if self.opts.use_trace and self.driver is not None:
+            n = self._eager_calls[key] = self._eager_calls.get(key, 0) + 1
+            if n >= max(1, self.opts.warm_calls):
+                self.driver.sync()
+                eager_cand = (
+                    self._cand
+                )  # a capture only records: its output tensor is not computed until the first replay
+                handle, _ = self.driver.capture(lambda: self._drive(self._stage_body(st, ctx)))
+                self._traces[key] = (handle, self._cand if st.head else None)
+                self._cand = eager_cand  # this step's result is the eager one
+                self.stats["captures"] += 1
+        return key, False
+
+    def step(self, token_ids, positions=None) -> StepResult:
+        """One decode step for the 32 lanes at the shared position (``positions`` None = the model's own counter)."""
+        t0 = time.perf_counter()
+        pos = check_positions(positions, self.opts.users, self.pos)
+        tokens = torch.as_tensor(token_ids, dtype=torch.int64).reshape(-1)
+        if tokens.numel() != self.opts.users:
+            raise ValueError(f"expected {self.opts.users} token ids, got {tokens.numel()}")
+        ctx = phases(self.cfg, pos)
+        th = time.perf_counter()
+        self._feed_tokens(tokens)
+        self._feed_positions(pos)
+        host_s = time.perf_counter() - th
+        keys, flags = [], []
+        need_ple = self.uses_ple
+        for st in self.stages:
+            if need_ple and st.name == "ALL":  # fused trace: the rows must be on the device before the replay
+                host_s += self._timed(self._feed_ple, tokens)
+                need_ple = False
+            k, replayed = self._run_stage(st, ctx)
+            keys.append(k)
+            flags.append(replayed)
+            if need_ple and st.name == "A":  # split trace: the host lookup runs while stage A executes on the device
+                host_s += self._timed(self._feed_ple, tokens)
+                need_ple = False
+        th = time.perf_counter()
+        out = self.parts.read_tokens(self.token_row, self._cand, self.chip)
+        host_s += time.perf_counter() - th
+        self.pos = pos + 1
+        self.stats["steps"] += 1
+        self.last_tokens = out
+        return StepResult(
+            out, pos, time.perf_counter() - t0, host_s, all(flags), tuple(keys)
+        )  # traced = every stage replayed
+
+    # ---- generation ---------------------------------------------------------------------------------------------------------
+    def generate(self, prompts: Sequence[Sequence[int]], new_tokens: int, *, on_step=None, warmup: int = 3):
+        """Greedy decode of up to ``users`` prompts, ONE token per step for everyone: a prompt is fed token by token (teacher
+        forcing, 'prefill by decode'; a real prefill is a later tier), then each lane generates ``new_tokens`` tokens. All lanes
+        advance together, so they share the position (phase aligned). Dead lanes (fewer prompts than users) feed token 0.
+        """
+        n = len(prompts)
+        if not 0 < n <= self.opts.users:
+            raise ValueError(f"1..{self.opts.users} prompts, got {n}")
+        if any(len(p) == 0 for p in prompts):
+            raise ValueError("empty prompt")
+        longest = max(len(p) for p in prompts)
+        total = longest + new_tokens - 1
+        if total > self.opts.context:
+            raise ValueError(f"{total} positions exceed the allocated context {self.opts.context}")
+        self.reset_state()
+        cur = torch.zeros(self.opts.users, dtype=torch.int64)
+        for u, p in enumerate(prompts):
+            cur[u] = int(p[0])
+        out = [[] for _ in range(n)]
+        steps = []
+        for pos in range(total):
+            r = self.step(cur, pos)
+            steps.append(r)
+            for u in range(n):
+                if pos + 1 < len(prompts[u]):
+                    cur[u] = int(prompts[u][pos + 1])  # still inside the prompt
+                else:
+                    if len(out[u]) < new_tokens:
+                        out[u].append(int(r.tokens[u]))
+                    cur[u] = int(r.tokens[u])
+            if on_step is not None:
+                on_step(pos, r)
+            if all(len(o) >= new_tokens for o in out):
+                break
+        return GenerateResult(out, steps, warmup)
+
+    # ---- device-only figure --------------------------------------------------------------------------------------------------
+    def replay_only_us(self, pos: int, reps: int = 20, windows: int = 5) -> dict:
+        """Wall time of ``reps`` back-to-back replays of every stage of position ``pos`` (no host feeds): us per full step
+        (median / min over windows). Needs every variant of ``pos`` captured (run steps at positions with these phases first).
+        """
+        ctx = phases(self.cfg, pos)
+        handles = []
+        for st in self.stages:
+            entry = self._traces.get(st.key(ctx))
+            if entry is None:
+                raise KeyError(f"variant {st.key(ctx)} not captured yet")
+            handles.append(entry[0])
+        wins = []
+        for _ in range(windows):
+            self.driver.sync()
+            t0 = time.perf_counter()
+            for _ in range(reps):
+                for h in handles:
+                    self.driver.replay(h, blocking=False)
+            self.driver.sync()
+            wins.append((time.perf_counter() - t0) / reps * 1e6)
+        wins.sort()
+        return dict(
+            median_us=round(wins[len(wins) // 2], 2),
+            min_us=round(wins[0], 2),
+            windows=windows,
+            reps=reps,
+            stages=len(handles),
+        )
+
+    def variant_count(self) -> int:
+        """Traces a full run needs (split: 4 + 9 + 4 = 17; fused: lcm(4, 9) = 36)."""
+        ctxs = [phases(self.cfg, p) for p in range(36)]
+        return len({st.key(c) for st in self.stages for c in ctxs})
+
+    def close(self):
+        if self.driver is not None:
+            for handle, _ in self._traces.values():
+                self.driver.release(handle)
+        self._traces.clear()
+
+
+@dataclass
+class GenerateResult:
+    tokens: list  # per prompt: generated token ids
+    steps: list  # StepResult per step
+    warmup: int = 3
+
+    def timings(self) -> dict:
+        """Wall per step: first calls (compile / capture of up to 17 variants) separated from the steady state (replayed steps only)."""
+        steady = sorted(s.wall_s for s in self.steps if s.traced)
+        host = sorted(s.host_s for s in self.steps if s.traced)
+        first = [s.wall_s for s in self.steps if not s.traced]
+        out = dict(steps=len(self.steps), eager_or_capture_steps=len(first), eager_total_s=round(sum(first), 3))
+        if steady:
+            med = steady[len(steady) // 2]
+            out.update(steady_steps=len(steady), steady_median_ms=round(med * 1e3, 3), steady_min_ms=round(steady[0] * 1e3, 3),
+                       steady_host_median_ms=round(host[len(host) // 2] * 1e3, 3),
+                       tok_s_user_wall=round(1.0 / med, 2))  # fmt: skip
+        return out
+
+
+# ------------------------------------------------------------------------------------------------ build context / specs
+@dataclass
+class BuildContext:
+    mesh: Any
+    cfg: Qwen4Config
+    weights_root: Any
+    chip: int
+    opts: ModelOptions
+    loader: Any = None
+    shared: dict = field(
+        default_factory=dict
+    )  # resources shared by every layer (HC layout, experts workspace, QSA step inputs)
+
+
+@dataclass(frozen=True)
+class LayerSpec:
+    index: int
+    kind: str  # LINEAR | FULL (config.layer_types)
+    build: BuildContext
+
+    @property
+    def unit(self) -> str:
+        return f"layer{self.index:02d}"
+
+
+# ------------------------------------------------------------------------------------------------ lockstep host-sum harness
+def host_sum_reduce(payloads: Sequence[Any], seam: Seam):
+    """K partials ``[1,1,32,2048]`` (same device) -> the bf16 host sum uploaded back with each partial's own memory config."""
+    import ttnn
+
+    total = sum(ttnn.to_torch(p).float() for p in payloads)
+    tt = total.bfloat16()
+    outs = []
+    for p in payloads:
+        outs.append(
+            ttnn.from_torch(
+                tt, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=p.device(), memory_config=p.memory_config()
+            )
+        )
+    return outs
+
+
+def host_gather(payloads: Sequence[Any], seam: Seam):
+    """K candidate rows fp32 RM ``[1,1,32,16]`` -> the concatenated ``[1,1,32,16K]`` on every model (the all_gather of dim 3)."""
+    import ttnn
+
+    cat = torch.cat([ttnn.to_torch(p).float() for p in payloads], dim=3)
+    return [
+        ttnn.from_torch(
+            cat,
+            dtype=ttnn.float32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=p.device(),
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+        for p in payloads
+    ]
+
+
+def lockstep_step(
+    models: Sequence[Qwen4Model], token_ids, pos: int, reduce=host_sum_reduce, gather=host_gather
+) -> list[StepResult]:
+    """Advance K slice models one decode step together (eager). Each model's ``_stage_body`` is driven in parallel; at every seam the K
+    payloads go through ``reduce`` / ``gather`` and each model gets its own result back."""
+    t0 = time.perf_counter()
+    tokens = torch.as_tensor(token_ids, dtype=torch.int64).reshape(-1)
+    ctxs = [phases(m.cfg, pos) for m in models]
+    for m in models:
+        m._feed_tokens(tokens)
+        m._feed_positions(pos)
+        if m.uses_ple:
+            m._feed_ple(tokens)
+    for st_i in range(len(models[0].stages)):
+        gens = [m._stage_body(m.stages[st_i], c) for m, c in zip(models, ctxs)]
+        vals = [None] * len(gens)
+        while True:
+            seams = []
+            for g, v in zip(gens, vals):
+                try:
+                    seams.append(g.send(v))
+                except StopIteration:
+                    seams.append(None)
+            done = [s is None for s in seams]
+            if all(done):
+                break
+            if any(done):
+                raise RuntimeError(
+                    f"slice models diverged: {sum(done)} of {len(done)} stages ended while the others hit a seam"
+                )
+            kinds = {(s.kind, s.layer, s.block) for s in seams}
+            if len(kinds) != 1:
+                raise RuntimeError(f"slice models diverged at a seam: {kinds}")
+            vals = (reduce if seams[0].kind == "allreduce" else gather)([s.payload for s in seams], seams[0])
+    results = []
+    for m in models:
+        out = m.parts.read_tokens(m.token_row, m._cand, m.chip)
+        m.pos = pos + 1
+        m.last_tokens = out
+        results.append(StepResult(out, pos, time.perf_counter() - t0))
+    return results
