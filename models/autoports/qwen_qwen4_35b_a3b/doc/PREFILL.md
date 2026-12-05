@@ -283,20 +283,27 @@ At 4096: experts path 0.255, GR + inject 0.177, QSA 0.129, GDN 0.080, CCL 0.067,
 - Buckets (qsa_pf_bk3): after QsaPrefill.warm (19 calls, 0.5 s with a warm JIT cache) 18 chunks across bucket edges
   compile 0 programs.
 - Chunked vs one-shot with bf8 decode-copy weights: the raw projections differ by 1 ulp (ttnn.linear's program config
-  depends on M), so the kv caches are not bitwise equal (y pcc 0.9999943). Opt-in QSA_PF_FIXED_MM=1 uses one
-  row-count-independent matmul config (validation queued).
-- Time per QSA layer (busiest chip, synchronized sections, 2nd run): 4K 16.7-17.6 ms, 32K 193-196 ms (bf8 mask; bf16
-  mask 201-203 ms; ttnn-only path 23.4 ms at 4K, the RM-mask path 1.26 s at 32K). Floor ~0.32 ms / ~3.2 ms: ~52x / ~60x
-  off.
+  depends on M), so the kv caches are not bitwise equal (y pcc 0.9999943). QSA_PF_FIXED_MM (default on since
+  298a2269202, validated qsa_pf_split2) uses one row-count-independent matmul config (MultiCast, in0_block_w 2):
+  chunked caches bitwise equal to one-shot, and the 32K projection 8.3 -> 6.9 ms.
+- Chip split (QSA_PF_SPLIT, default on since 298a2269202; fine row units QSA_PF_FINE default since 1a16acd41bf):
+  chip c scores and selects the tile-rows k = c mod 4 (one row per work unit), the u32 bit rows are all-gathered
+  (ttnn.all_gather, cluster axis 1), every chip builds the full mask from the bits. Validated in qsa_pf_split2 /
+  qsa_pf_fine: every check above passes with the split (selection exact, mask exact, chunked / padded bitwise).
+  Off: QSA_PF_SPLIT=0 / QSA_PF_FIXED_MM=0 / QSA_PF_FINE=0. Opt-in QSA_PF_FASTMASK=1 (validation queued): the
+  mask-from-bits with bf8 fast paths (whole 32-key segments from the bits).
+- Time per QSA layer (busiest chip, synchronized sections, 2nd run; qsa_pf_fine): 4K 14.2-15.0 ms, 32K 154.4 ms with
+  the split (193.8 ms without it; before: 4K 16.7-17.6, 32K 193-196; bf16 mask 201-203 ms; ttnn-only path 23.4 ms at
+  4K, the RM-mask path 1.26 s at 32K). Floor ~0.32 ms / ~3.2 ms: ~45x / ~48x off.
 
 ### Op table (per QSA layer, busiest chip)
 | op | 4K ms | 32K ms | floor 4K / 32K ms | why not fused / next |
 |---|---|---|---|---|
-| x @ W [2048, 3200] + qsa_pf_pro (norms, RoPE, casts) | 1.2 | 8.2 | 0.18 / 1.42 | ttnn.linear then one prologue program; fusing the prologue into the matmul epilogue saves the fp32 [Sp, 3200] round trip (~2 ms at 32K) |
+| x @ W [2048, 3200] + qsa_pf_pro (norms, RoPE, casts) | 1.1 | 6.9 | 0.18 / 1.42 | ttnn.linear then one prologue program; fusing the prologue into the matmul epilogue saves the fp32 [Sp, 3200] round trip (~2 ms at 32K) |
 | cache writes (kv, tail, kc pooling via ttnn) | 3.0 | 6.5 | ~0.01 / 0.1 (bytes) | ~15 small ttnn ops for the kc pooling: launch-bound; a pooling kernel would make it ~0.2 ms |
 | K / V gather to dense | 1.3 | 9.7 | 0.01 / 0.06 (bytes) | list copy + to_layout tilize: SDPA reading the paged cache directly (paged SDPA + mask) removes it |
-| indexer scores (qsa_pf_score) | 1.0 | 11.7 | 0.007 / 0.45 | RISC writer of 64-B row segments and one barrier per K tile; fp32 HiFi4; ~25x off |
-| top-512 select + mask (qsa_pf_selt) | 7.7 | 83 | (RISC work, no FPU floor) | bounds (qsa_pf_bnd2, 32K): selection 56 ms (expected 7-20: RISC L1 access slower than assumed), mask tiles 22 (expected 14-19), launch + score reads 2.7. The selection ran on all 4 chips (replicated indexer): opt-in QSA_PF_SPLIT=1 splits scores + selection by tile-row across the chips, all-gathers the bit rows, every chip builds the mask; expected 56 -> ~14 + ~5 gather, scores 11.7 -> ~3 |
+| indexer scores (qsa_pf_score) | 1.5 | 8.8 | 0.007 / 0.45 | split by chip: 11.7 -> 8.8 ms (expected ~3: the per-chip share is 1/4, but the RISC writer of 64-B row segments and one barrier per K tile stay the limit); fp32 HiFi4; ~20x off |
+| top-512 select + mask (qsa_pf_selt, qsa_pf_selt2) | 3.5 | 48 | (RISC work, no FPU floor) | bounds (qsa_pf_bnd2, 32K, unsplit 83 ms): selection 56 ms (expected 7-20: RISC L1 access slower than assumed), mask tiles 22 (expected 14-19), launch + score reads 2.7. Split across chips (default): own rows 15.4 (expected ~14; tile-row units first gave 41.6, row units fix the balance) + bit all-gather 0.63 (expected ~5) + mask from bits 32.1 (expected ~22: every chip builds the full mask and reads the bits per row). Next: QSA_PF_FASTMASK, expected 32 -> ~12 ms |
 | SDPA dense masked (ttnn) | 2.3 | 65.8 | 0.084 / 0.88 (sparse) | bound: the same SDPA without a mask over the full context takes 79.5 ms, so the block map already skips masked blocks. Causal without a mask is not possible for Sq != Sk (ttnn). Dense causal FLOPs ~7 ms at 32K; sparse gather loses (union study above) |
 | sigmoid gate + o_proj | 0.6 | 5.1 | 0.06 / 0.44 | ttnn eltwise + linear |
 
@@ -314,4 +321,6 @@ At 4096: experts path 0.255, GR + inject 0.177, QSA 0.129, GDN 0.080, CCL 0.067,
 | decode-copy weights (prefill_gather, column remap) | 1.5 | 1.5 |
 | context bucketing + warm + no-new-program test | 3.5 | 3 |
 | P3000 bisect support (switches, generator-shape padded case) | - | 1 |
-| speed: timing bounds, chip split of scores / selection | 3 | 2.5 (validation queued) |
+| speed: timing bounds, chip split of scores / selection | 3 | 2.5 |
+| speed: fixed matmul config, fine selection units, split / fine validation and defaults | 1.5 | 2 |
+| speed: mask fast path (QSA_PF_FASTMASK) | 1 | 0.5 (validation queued) |
