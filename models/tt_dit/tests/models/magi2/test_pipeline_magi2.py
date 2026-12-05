@@ -1091,10 +1091,11 @@ def test_moe_r2_step_time(mesh_device):
 
         from models.tt_dit.models.transformers.magi2 import moe_ring as mrmod
 
-        _mm = re.search(r"mring((?:[cpfbsgemtdlrwyqhkzoa]\d+)*)$", name)
+        _mm = re.search(r"mring((?:[cpfbsgemtdlrwyqhkzoau]\d+)*)$", name)
         mrmod.MR["on"] = _mm is not None
         if _mm:
-            _opts = dict((k, int(v)) for k, v in re.findall(r"([cpfbsgemtdlrwyqhkzoa])(\d+)", _mm.group(1)))
+            _opts = dict((k, int(v)) for k, v in re.findall(r"([cpfbsgemtdlrwyqhkzoau])(\d+)", _mm.group(1)))
+            mrmod.MR["wcost"] = _opts.get("u", 0)  # ringx u<k>: whole-expert deals (planner weight cost k, no wauto)
             mrmod.MR["stag"] = _opts.get("a", 0)  # ringx a1: staggered two-hop windows per expert class
             mrmod.MR["dyn"] = _opts.get("o", 0)  # a70 s24 o1: combine items of both directions in arrival order
             mrmod.MR["cfid"] = _opts.get("z", 4)  # a70 s24 z2: combine at HiFi2
