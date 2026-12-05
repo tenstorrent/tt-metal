@@ -13,6 +13,7 @@
 #include "llk_outputs.h"
 #include "llk_pack.h"
 #include "llk_pack_common.h"
+#include "llk_io_pack.h"
 #include "llk_size_mode.h"
 #include "llk_pack_block_tile.h"
 #include "llk_copy_kernel.h"
@@ -252,13 +253,21 @@ __attribute__((always_inline)) inline void llk_pack_reconfig_data_format_body_in
         StateVal<Operand<Exu::Pack>::PartialFace>(false),
         StateDiscard<std::uint32_t>(get_local_cb_interface(output_id).fifo_page_size)));
     LLK_ASSERT_FP32_DEST_ACC_EN_MATCHES(is_fp32_dest_acc_en);
-    _llk_pack_reconfig_data_format_<is_fp32_dest_acc_en, 0, inl, LLK_SIZE_MODE>(
+    if constexpr (!gate) {
+        TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::UNPACK0);
+    }
+    {
+        constexpr std::uint32_t skip = ckernel::packer::
+            llk_pack_reconfig_skip_all<is_fp32_dest_acc_en, DST_SYNC_MODE, sizeof(pack_dst_format), gate>(
+                pack_src_format, pack_dst_format, pack_tile_num_faces, pack_partial_face);
+        _llk_pack_reconfig_data_format_<is_fp32_dest_acc_en, skip, inl, LLK_SIZE_MODE>(
             pack_src_format[output_id],
             pack_dst_format[output_id],
             get_local_cb_interface(output_id).fifo_page_size,
             tile_c_dim,
             num_faces,
             false /* partial_face */);
+    }
 }
 
 // A kernel bound by the kernel config buffer (LLK_SIZE_MODE) keeps the body as one out-of-line unit.
