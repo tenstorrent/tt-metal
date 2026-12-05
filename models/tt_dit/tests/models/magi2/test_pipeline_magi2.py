@@ -1091,10 +1091,10 @@ def test_moe_r2_step_time(mesh_device):
 
         from models.tt_dit.models.transformers.magi2 import moe_ring as mrmod
 
-        _mm = re.search(r"mring((?:[cpfbsgemtdlrwyqhkzoauij]\d+)*)$", name)
+        _mm = re.search(r"mring((?:[cpfbsgemtdlrwyqhkzoauijv]\d+)*)$", name)
         mrmod.MR["on"] = _mm is not None
         if _mm:
-            _opts = dict((k, int(v)) for k, v in re.findall(r"([cpfbsgemtdlrwyqhkzoauij])(\d+)", _mm.group(1)))
+            _opts = dict((k, int(v)) for k, v in re.findall(r"([cpfbsgemtdlrwyqhkzoauijv])(\d+)", _mm.group(1)))
             mrmod.MR["rot"] = _opts.get("i", 0)  # ringx i1: per-core rotated weight read order
             mrmod.MR["wbuf"] = _opts.get("j", 0)  # ringx j<k>: weight blocks buffered
             mrmod.MR["wcost"] = _opts.get("u", 0)  # ringx u<k>: whole-expert deals (planner weight cost k, no wauto)
@@ -1227,6 +1227,10 @@ def test_moe_r2_step_time(mesh_device):
 
         _mr_apply(mr_name)
         mrst.MR["on"], mrst.MR["stamp"], mrst.MR["stamps"] = True, 1, []
+        import re as _re2
+
+        _mv = _re2.search(r"mring\w*?v(\d+)", mr_name)  # ringx v<k>: the stamped step only with MR["diag"] = k
+        mrst.MR["diag"] = int(_mv.group(1)) if _mv else 0
         mrst.MR["cstamp"], mrst.MR["cstamps"] = 1, []
         try:
             step()
@@ -1314,7 +1318,7 @@ def test_moe_r2_step_time(mesh_device):
         except Exception as e:  # noqa: BLE001 - diagnostics only
             res[f"mring_timeline_error_{mr_name}"] = f"{type(e).__name__}: {e}"
             logger.warning(f"mring timeline failed: {res[f'mring_timeline_error_{mr_name}']}")
-        mrst.MR["stamp"], mrst.MR["stamps"], mrst.MR["on"] = 0, [], False
+        mrst.MR["stamp"], mrst.MR["stamps"], mrst.MR["on"], mrst.MR["diag"] = 0, [], False, 0
         mrst.MR["cstamp"], mrst.MR["cstamps"] = 0, []
     # one untimed step each with ring2's per-device pairs read back: busiest / mean device per MoE layer
     from models.tt_dit.models.transformers.magi2 import ring_rs as rsmod2, ring_x as rxmod2
