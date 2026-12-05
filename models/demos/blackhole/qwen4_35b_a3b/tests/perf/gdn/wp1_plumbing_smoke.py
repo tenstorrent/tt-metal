@@ -129,6 +129,18 @@ def commit_exact():
 
 check("commit_step_exact", commit_exact)
 
+
+def commit_normalises():
+    """audit 2 C-B: an accept word of 2 (non-zero, low bit clear) must act as 1 in BOTH the sel flip and the ring mask (never run before)."""
+    sel4 = g2.alloc_sel(mesh, values=sel_host)
+    ring4 = [to_dev(r, ttnn.bfloat16, ttnn.TILE_LAYOUT) for r in ring_host]
+    g2.commit_step(sel4, ring4, sa, sb, g2.alloc_sel(mesh, values=accept * 2), ROWS)
+    sel_ok = torch.equal(ttnn.to_torch(sel4).reshape(-1)[:ROWS].int(), (sel_host ^ accept).int())
+    return sel_ok and all(torch.equal(ttnn.to_torch(r), x) for r, x in zip(ring4, want_ring))
+
+
+check("commit_step_normalises_accept", commit_normalises)
+
 # 4. the same ops in a trace, replayed twice (xor twice = identity on sel; the ring advances twice)
 sel2 = g2.alloc_sel(mesh, values=sel_host)
 acc2 = g2.alloc_sel(mesh, values=accept)

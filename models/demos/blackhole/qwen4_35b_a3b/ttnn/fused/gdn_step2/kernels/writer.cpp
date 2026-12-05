@@ -85,6 +85,9 @@ void kernel_main() {
     const uint32_t out_b_addr = get_arg_val<uint32_t>(arg++);
     const uint32_t sel_addr = get_arg_val<uint32_t>(arg++);
     const uint32_t items = get_arg_val<uint32_t>(arg++);
+    // the (lane, head) pairs start here; the item loops read them by index, never through the moving `arg` (audit 2,
+    // W1)
+    const uint32_t items_arg0 = arg;
     const auto state = TensorAccessor(state_args, state_addr);
     const auto out_a = TensorAccessor(out_a_args, out_a_addr);
     const auto out_b = TensorAccessor(out_b_args, out_b_addr);
@@ -112,8 +115,8 @@ void kernel_main() {
     // and the earlier items' recurrence instead of waiting for them.  Slot = sel[lane].  In footprint mode only
     // GDN_DEPTH_IN items fit (the rest follow from the item loop below).
     auto prefetch_state = [&](uint32_t item) {
-        const uint32_t lane = get_arg_val<uint32_t>(arg + 2 * item);
-        const uint32_t head = get_arg_val<uint32_t>(arg + 2 * item + 1);
+        const uint32_t lane = get_arg_val<uint32_t>(items_arg0 + 2 * item);
+        const uint32_t head = get_arg_val<uint32_t>(items_arg0 + 2 * item + 1);
         const uint32_t slot =
             sel_words[lane] & 1u;  // the slot domain is {0, 1}: an unmasked word would address another head's pages
         CircularBuffer cb(cb_state);
@@ -141,11 +144,10 @@ void kernel_main() {
     om.reserve_back(head_tiles);
     om2.reserve_back(head_tiles);
     const uint32_t om_l1 = om.get_write_ptr(), om2_l1 = om2.get_write_ptr();
-    const uint32_t items_arg0 = arg;
 
     for (uint32_t item = 0; item < items; ++item) {
-        const uint32_t lane = get_arg_val<uint32_t>(arg++);
-        const uint32_t head = get_arg_val<uint32_t>(arg++);
+        const uint32_t lane = get_arg_val<uint32_t>(items_arg0 + 2 * item);
+        const uint32_t head = get_arg_val<uint32_t>(items_arg0 + 2 * item + 1);
         const uint32_t slot =
             sel_words[lane] & 1u;  // the slot domain is {0, 1}: an unmasked word would address another head's pages
 

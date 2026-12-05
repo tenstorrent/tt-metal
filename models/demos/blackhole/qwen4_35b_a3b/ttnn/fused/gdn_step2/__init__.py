@@ -28,6 +28,12 @@ Input contract (``run2`` asserts what can be checked on the host):
 * ``write_state2`` replaces slot 0 of EVERY lane and zeroes slot 1: a lane with ``sel = 1`` would then select the zeroed slot, so the caller
   passes every lane's committed state (``committed_from_slots``) and resets ``sel`` for all lanes.
 
+UNRUN ON A DEVICE (audits/gdn_step2_audit_2.md, coordinator hold): ``footprint="model"`` (QWEN4_GDN2_FOOTPRINT=model: the loop prefetch, the
+shared ``cb_outg``, S2 over S0) and ``ring_commit`` with more than one layer have never executed on a chip; only ``footprint="full"``, rows 16 / 32
+and one layer were smoked.  Both raise unless ``QWEN4_GDN2_UNRUN_OK=1`` (set it only for the audited smoke ladder, section 7 of the audit: one
+chip, one job, op timeout 30 s).  ``run2(footprint="model")`` also needs ``l1_budget=`` (a missing L1 check is a "clash with L1 buffers" at trace
+capture).  ``commit_step`` XORs ``sel`` on EVERY call: exactly one call per step, after the LAST layer.
+
 ``run2`` is the program; the host model of its contract (and the mutation checks) is ``tests/gdn_two_row_model.py``.
 """
 
@@ -92,6 +98,17 @@ FOOTPRINT = os.environ.get("QWEN4_GDN2_FOOTPRINT", "full")
 # kernel built at: O3 85.7 / 95 KB (does not fit), O2 62 / 73.6 KB (fits without the watcher), Os 48 KB; the 1-row P3 gdn_step is 68 KB at O3.
 # A compiler flag, no CB protocol change.  Watcher runs need QWEN4_GDN2_OPT=Os.  In situ at 32 lanes: Os 279 us, O1 247, O2 223 (RESULT.md).
 COMPUTE_OPT = os.environ.get("QWEN4_GDN2_OPT", "O2") or None
+# footprint="model" and a multi-layer ring_commit never ran on a device (audit 2): refuse unless explicitly opted in for the audited smoke ladder
+UNRUN_OK = os.environ.get("QWEN4_GDN2_UNRUN_OK", "0") == "1"
+
+
+def require_unrun_ok(what):
+    if not UNRUN_OK:
+        raise RuntimeError(
+            f"gdn_step2: {what} has NEVER run on a device (audits/gdn_step2_audit_2.md, section 7 ladder). Set QWEN4_GDN2_UNRUN_OK=1 only for the "
+            "audited first smoke: one chip, one job, TT_METAL_OPERATION_TIMEOUT_SECONDS=30, nothing else on the box."
+        )
+
 
 # CB ids 0..33 as in gdn_step (the P3 table: tiles per CB), 34.. new; indices must match the three kernels
 CB_SNEW, CB_OUTS = 24, 25
@@ -208,6 +225,8 @@ def ring_commit(ring, stage_a, stage_b, mask):
     the lane accepted): accept ``[R2, A, B]``, reject ``[R1, R2, A]`` (bit-exact selects).  ``ring`` = ``[R0, R1, R2]`` (replaced in place).
     """
     r0, r1, r2 = ring
+    if r0.shape[0] > 1:  # T-A: ttnn.where with outer-dim + column broadcast, never run
+        require_unrun_ok(f"ring_commit over {r0.shape[0]} stacked layers")
     new = (
         ttnn.where(mask, r2, r1),
         ttnn.where(mask, stage_a, r2),
@@ -335,11 +354,16 @@ def accept_mask(accept, rows):
 
 
 def commit_step(sel, ring, stage_a, stage_b, accept, rows):
-    """After the verify, once per step and layer set (inside the trace): ``sel ^= accept`` and the ring fix-up from the same ``accept``."""
+    """After the verify, ONCE per step (``sel`` is XORed on every call), after the LAST layer, inside the trace: ``sel ^= accept`` and the ring
+    fix-up from the same ``accept``.  ``accept`` is normalised first (``!= 0`` -> 1; UNRUN: ``ttnn.ne`` on uint32 row-major has not executed on a
+    device, the next plumbing smoke checks it with a word of 2), so the sel flip (low bit) and the ring mask (non-zero) cannot disagree.
+    """
+    accept = ttnn.ne(accept, 0)
     mask = accept_mask(accept, rows)
     commit_sel(sel, accept)
     ring_commit(ring, stage_a, stage_b, mask)
     ttnn.deallocate(mask)
+    ttnn.deallocate(accept)
 
 
 def describe(rows, mesh, **tensors):
@@ -376,8 +400,15 @@ def run2(
     columns of the two projections); ``taps`` 4 x [1,1,1,2048]; ``constants`` from ``constant_tiles``; ``norm`` [1,1,1,128];
     ``state`` ``[HEADS, 2 * rows, 128, 128]`` fp32 (``alloc_state2``); ``sel`` ``alloc_sel`` uint32 row-major DRAM; ``out_*`` [1,1,rows,1024]
     bf16.  ``l1_budget`` (bytes, e.g. ``MODEL_L1_BUDGET``) makes an over-budget CB footprint a RuntimeError before the launch.
-    Returns (out_a, out_b)."""
+    Returns (out_a, out_b).  ``footprint="model"`` is UNRUN on a device: it needs ``QWEN4_GDN2_UNRUN_OK=1`` and an ``l1_budget``.
+    """
 
+    if FOOTPRINT == "model":
+        require_unrun_ok("run2 with footprint=model")
+        if l1_budget is None:
+            raise ValueError(
+                "gdn_step2 footprint=model needs l1_budget= (MODEL_L1_BUDGET or the in-situ budget): the L1 check is not optional"
+            )
     rows = fp.rows_of(projected_a)
     if fp.rows_of(projected_b) != rows or fp.tile_width_of(projected_a) != PROJECTION_WIDTH:
         raise ValueError(f"gdn_step2 needs two [1, 1, {rows}, {PROJECTION_WIDTH}] projections")

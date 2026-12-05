@@ -51,6 +51,11 @@ ap.add_argument("--lane", type=int, default=0, help="parity: the lane of the tar
 ap.add_argument(
     "--trace", action="store_true", help="time mode: also time the whole chunk as a replayed trace (full chunks only)"
 )
+ap.add_argument(
+    "--cpu-ref",
+    action="store_true",
+    help="parity: also the exact fp32 serial gated delta rule (reference.py) on the device projection: which of prefill / decode is closer",
+)
 ap.add_argument("--store", default="/home/ttuser/ssinghal/qwen4_weights_dev/full_chain_1")
 args = ap.parse_args()
 CHUNKS = [int(c) for c in args.chunks.split(",")]
@@ -223,6 +228,92 @@ try:
         res["passed"] = bool(
             res["out_pcc"] >= 0.999 and res["state_pcc"] >= 0.9999 and res["ring_pcc"] >= 0.9999 and res["finite"]
         )
+        if args.cpu_ref:
+            from models.demos.blackhole.qwen4_35b_a3b.reference import gated_delta_recurrent
+
+            xd = ttnn.from_torch(x_all[:T].reshape(1, T, D.HIDDEN), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh,
+                                 memory_config=ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
+            proj = (
+                ttnn.to_torch(ttnn.linear(xd, core.w_in, dtype=ttnn.bfloat16, compute_kernel_config=core.ckc))
+                .reshape(T, -1)
+                .bfloat16()
+            )
+            taps = unit.torch("gdn_conv_taps", args.shard).bfloat16().reshape(4, D.QKV_WIDTH)
+            raw = torch.cat([torch.zeros(3, D.QKV_WIDTH, dtype=torch.bfloat16), proj[:, : D.QKV_WIDTH]])
+            conv = torch.nn.functional.silu(
+                sum(raw[j : j + T].float() * taps[j].float() for j in range(4)).to(torch.bfloat16)
+            )
+            rep_ = D.HEADS // D.QK_HEADS
+            q = conv[:, : D.QK_WIDTH].reshape(1, T, D.QK_HEADS, D.HEAD_DIM).repeat_interleave(rep_, dim=2)
+            k = (
+                conv[:, D.QK_WIDTH : 2 * D.QK_WIDTH]
+                .reshape(1, T, D.QK_HEADS, D.HEAD_DIM)
+                .repeat_interleave(rep_, dim=2)
+            )
+            v = conv[:, 2 * D.QK_WIDTH :].reshape(1, T, D.HEADS, D.HEAD_DIM)
+            a_col, b_col = 3072, 3104  # gdn_prefill.A_COL / B_COL
+            beta = proj[:, b_col : b_col + D.HEADS].reshape(1, T, D.HEADS).sigmoid()
+            neg_exp_a, dt_bias = unit.torch("gdn_neg_exp_A", args.shard).float().reshape(-1), unit.torch(
+                "gdn_dt_bias", args.shard
+            ).float().reshape(-1)
+            log_decay = neg_exp_a * torch.nn.functional.softplus(
+                proj[:, a_col : a_col + D.HEADS].float().reshape(1, T, D.HEADS) + dt_bias
+            )
+            truths = {}  # decode rounds beta to bf16 (reference_step), the prefill gates keep it fp32
+            for name, bt in (
+                ("beta_bf16", beta),
+                ("beta_fp32", proj[:, b_col : b_col + D.HEADS].float().reshape(1, T, D.HEADS).sigmoid()),
+            ):
+                truths[name] = gated_delta_recurrent(q, k, v, log_decay, bt, None, l2_normalize_qk=True)[1].reshape(
+                    D.HEADS, D.HEAD_DIM, D.HEAD_DIM
+                )
+            rec(ev="cpu_ref", **{f"{who}_vs_{name}": dict(pcc=pcc(st, tr), rel_max=float((st - tr).abs().max() / tr.abs().max()))
+                                 for name, tr in truths.items() for who, st in (("prefill", pre_state), ("oracle", ref_state))})  # fmt: skip
+        if args.cpu_ref:  # where does the prefill state error come from: the device gates or the scan itself
+            pd = ttnn.linear(xd, core.w_in, dtype=ttnn.bfloat16, compute_kernel_config=core.ckc)
+            g_dev, b_dev = core.gates(pd, T)
+            gh, bh = ttnn.to_torch(g_dev).reshape(T, D.HEADS).float(), ttnn.to_torch(b_dev).reshape(T, D.HEADS).float()
+            g_cpu, b_cpu = log_decay.reshape(T, D.HEADS), proj[:, b_col : b_col + D.HEADS].float().sigmoid()
+            rec(ev="diag_gates", g_rel_max=float((gh - g_cpu).abs().max() / g_cpu.abs().max()), g_pcc=pcc(gh, g_cpu),
+                beta_abs_max=float((bh - b_cpu).abs().max()), beta_pcc=pcc(bh, b_cpu))  # fmt: skip
+            carry0 = core.new_carry()
+            qd, kd, vd = ttnn.experimental.kda.qkv_causal_conv1d_silu(
+                pd, carry0.history, *core.taps, D.QK_WIDTH, D.QK_WIDTH, D.VALUE_WIDTH, program_config=core.conv_pc,
+                actual_start=core.actual_start, predecessor_carry=carry0.history,
+            )  # fmt: skip
+            from models.demos.blackhole.qwen4_35b_a3b.reference import _l2_norm
+
+            # hypothesis: the scan op casts the L2-normalised k to bf16 before the recurrence (the state depends on k, v, g, beta only)
+            truths["k_norm_bf16"] = gated_delta_recurrent(
+                q, _l2_norm(k.float()).bfloat16(), v, log_decay, proj[:, b_col : b_col + D.HEADS].float().reshape(1, T, D.HEADS).sigmoid(), None,
+                l2_normalize_qk=False,
+            )[1].reshape(D.HEADS, D.HEAD_DIM, D.HEAD_DIM)  # fmt: skip
+            rec(ev="diag_knorm", prefill_vs_k_norm_bf16=pcc(pre_state, truths["k_norm_bf16"]), prefill_vs_exact=pcc(pre_state, truths["beta_fp32"]),
+                exact_vs_k_norm_bf16=pcc(truths["beta_fp32"], truths["k_norm_bf16"]))  # fmt: skip
+            qh, kh, vh = (ttnn.to_torch(t).reshape(T, -1).bfloat16() for t in (qd, kd, vd))
+            ref_qkv = (conv[:, : D.QK_WIDTH], conv[:, D.QK_WIDTH : 2 * D.QK_WIDTH], conv[:, 2 * D.QK_WIDTH :])
+            rec(ev="diag_conv", **{n: dict(pcc=pcc(a, b), max_abs=float((a.float() - b.float()).abs().max()), ref_max=float(b.float().abs().max()),
+                                           frac_unequal=float((a != b).float().mean())) for n, a, b in zip("qkv", (qh, kh, vh), ref_qkv)})  # fmt: skip
+            qd_t = qh.reshape(1, T, D.QK_HEADS, D.HEAD_DIM).repeat_interleave(rep_, dim=2)
+            kd_t = kh.reshape(1, T, D.QK_HEADS, D.HEAD_DIM).repeat_interleave(rep_, dim=2)
+            truths["conv_op_inputs"] = gated_delta_recurrent(qd_t, kd_t, vh.reshape(1, T, D.HEADS, D.HEAD_DIM), log_decay,
+                                                             proj[:, b_col : b_col + D.HEADS].float().reshape(1, T, D.HEADS).sigmoid(), None,
+                                                             l2_normalize_qk=True)[1].reshape(D.HEADS, D.HEAD_DIM, D.HEAD_DIM)  # fmt: skip
+            up32 = lambda t: ttnn.from_torch(
+                t.reshape(1, T, D.HEADS).float().contiguous(),
+                dtype=ttnn.float32,
+                layout=ttnn.TILE_LAYOUT,
+                device=mesh,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )  # noqa: E731, fmt: skip
+            for name, (gg, bb) in dict(dev_gates=(g_dev, b_dev), cpu_gates=(up32(g_cpu), up32(b_cpu))).items():
+                _, st = ttnn.transformer.chunk_gated_delta_rule(
+                    qd, kd, vd, gg, bb, initial_state=core.new_carry().state, output_final_state=True, output_head_major=True,
+                    chunk_size=32, eye=core.consts[0], tril=core.consts[1], ones=core.consts[2], masks=core.consts[3], num_key_heads=D.QK_HEADS,
+                )  # fmt: skip
+                st = ttnn.to_torch(st).float().reshape(D.HEADS, D.HEAD_DIM, D.HEAD_DIM)
+                for tn in ("beta_fp32", "conv_op_inputs"):
+                    rec(ev="diag_scan", gates=name, truth=tn, pcc_vs_truth=pcc(st, truths[tn]), rel_max=float((st - truths[tn]).abs().max() / truths[tn].abs().max()))  # fmt: skip
         rec(**res)
         rc = 0 if res["passed"] else 3
         # ---- hand-off + continuation: the oracle continues, a fresh shard gets the prefill state

@@ -155,7 +155,11 @@ class GdnPrefill:
         # the next halo: the last three RAW qkv rows of the valid tokens (the decode ring holds raw rows)
         tail_begin = t_valid - HALO
         if tail_begin >= 0:
-            raw = ttnn.slice(proj, [0, tail_begin, 0], [1, t_valid, D.QKV_WIDTH])
+            # an unaligned row slice of the whole [T, 3136] tile tensor costs O(T): cut the (at most two) tile rows around the tail first
+            lo = tail_begin // TILE * TILE
+            blk = ttnn.slice(proj, [0, lo, 0], [1, min(tp, lo + 2 * TILE), D.QKV_WIDTH])
+            raw = ttnn.slice(blk, [0, tail_begin - lo, 0], [1, t_valid - lo, D.QKV_WIDTH])
+            ttnn.deallocate(blk)
             raw = ttnn.to_layout(raw, ttnn.ROW_MAJOR_LAYOUT)
         else:  # fewer than three valid tokens: part of the old halo survives
             old = ttnn.slice(carry.history, [0, t_valid, 0], [1, HALO, D.QKV_WIDTH])
