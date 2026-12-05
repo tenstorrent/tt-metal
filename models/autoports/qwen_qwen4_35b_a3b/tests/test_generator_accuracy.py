@@ -100,7 +100,7 @@ def prefill_row(gen, B, row, slot, end):
     return lg
 
 
-def run_batch(gen, B, rows, build_p0=None, dump=None, dump_only=False):
+def run_batch(gen, B, rows, build_p0=None, dump=None, dump_only=False, stop=None):
     """rows: {slot: Row} -> teacher-forced decode until every row reaches its text end.
     build_p0 (--build decode): prefill only the first build_p0 tokens, then build the context up to p0 by teacher-forced
     decode with device sampling (no logits read) except at the reference positions (host logits, recorded); from
@@ -127,7 +127,7 @@ def run_batch(gen, B, rows, build_p0=None, dump=None, dump_only=False):
     cur = {s: (build_p0 if build_p0 else r.p0) for s, r in rows.items()}  # position of the token fed next
     steps, t1 = 0, time.time()
     while True:
-        live = {s: p for s, p in cur.items() if p < len(rows[s].ids) - 1}
+        live = {s: p for s, p in cur.items() if p < len(rows[s].ids) - 1 and (stop is None or p <= stop)}
         if not live:
             break
         tok = torch.zeros(B, 1, dtype=torch.int64)
@@ -191,12 +191,16 @@ def main():
                     "(B 1; the long-context discriminator: decode-built vs prefill-built state)")  # fmt: skip
     ap.add_argument("--build-p0", type=int, default=16)
     ap.add_argument("--dump-only", action="store_true", help="stop each case after its --dump-state (no scoring)")
+    ap.add_argument("--dump-at", type=int, default=None, help="long case: prompt p0 = P (state after tokens 0 .. P - 1 "
+                    "with --dump-state), and stop after the decode step at P (its logits recorded = position P)")  # fmt: skip
     ap.add_argument("--dump-state", default=None, help="a .pt of the device state after tokens 0 .. p0 - 1 (B 1, slot 0): GDN "
                     "conv / S per layer (chip 0), QSA tensors per layer (every chip) + the page table")  # fmt: skip
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
     cases = a.cases.split(",")
     refs = {c: load_ref(c, a.p0) for c in cases}
+    if a.dump_at is not None and "long" in refs:
+        refs["long"] = refs["long"][:2] + (a.dump_at,)
     maxlen = max(len(v[0]) for v in refs.values())
     B = a.B
     if B == 1:
@@ -230,6 +234,7 @@ def main():
                 build_p0=a.build_p0 if a.build == "decode" else None,
                 dump=f"{a.dump_state}_{bcases[0]}.pt" if a.dump_state else None,
                 dump_only=a.dump_only,
+                stop=a.dump_at,
             )
             if a.dump_only:
                 continue
