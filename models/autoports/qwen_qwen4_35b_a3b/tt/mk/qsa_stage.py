@@ -89,6 +89,12 @@ KVR = int(os.environ.get("QSA_KVR", "2"))
 # dual-NoC reads (qsa_common.hpp QSA_DUAL): gather pages j < DUAL of 8, score tiles d < DUAL / 2 of 4 on the NCRISC's NoC
 DUAL = int(os.environ.get("QSA_DUAL", "0"))
 assert 0 <= DUAL <= 8 and DUAL % 2 == 0, DUAL
+# top-k histogram lists (qsa_common.hpp QSA_HLIST): a contributor's round with >= HLIST touched bins goes to the owner
+# as one bulk list write instead of per-bin NoC atomics (0: off)
+HLIST = int(os.environ.get("QSA_HLIST", "0"))
+# prologue part 2's v / gate inputs read while the owner waits on the top-k rounds (qsa_dm.hpp QSA_VGEARLY; DIET2
+# without helpers: else after the top-k)
+VGEARLY = int(os.environ.get("QSA_VGEARLY", "0"))
 SELORD = int(os.environ.get("QSA_SELORD", "1"))
 assert 1 <= KVR <= CHMAX, KVR
 W2 = int(os.environ.get("QSA_W2", "0"))
@@ -351,6 +357,8 @@ class QsaStage:
                 ("QSA_W4", str(W4)),
                 ("QSA_KVR", str(KVR)),
                 ("QSA_DUAL", str(DUAL)),
+                ("QSA_HLIST", str(HLIST)),
+                ("QSA_VGEARLY", str(VGEARLY)),
                 ("QSA_SELORD", str(SELORD)),
                 ("QSA_DIET2", str(DIET2)),
             ]
@@ -644,6 +652,8 @@ def _make_qsa_mk():
             lines.append(f"#define QSA_W4 {W4}")
             lines.append(f"#define QSA_KVR {KVR}")
             lines.append(f"#define QSA_DUAL {DUAL}")
+            lines.append(f"#define QSA_HLIST {HLIST}")
+            lines.append(f"#define QSA_VGEARLY {VGEARLY}")
             lines.append(f"#define QSA_SELORD {SELORD}")
             lines.append(f"#define QSA_DIET2 {DIET2}")
             lines += [f"#define QSA_CBOFF_{k} {v}" for k, v in CB_OFF.items()]

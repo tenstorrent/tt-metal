@@ -20,12 +20,12 @@ namespace qsa {
 
 constexpr uint32_t BMAX = 32;
 constexpr uint32_t GROUP = 4;
-constexpr uint32_t TOPK_G = 512;            // groups selected (2048 tokens)
-constexpr uint32_t BLOCK_TOK = 128;         // KV block (vLLM block_size): 128 tokens
-constexpr uint32_t PAGES_PER_BLOCK = 32;    // KV pages (one group of 4 tokens, 4 KiB) per block
-constexpr uint32_t KV_PAGE = 4096;          // 4 tokens x (k 256 | v 256) bf16
-constexpr uint32_t ROW = 1024;              // one token row
-constexpr uint32_t KC_TILES = 4;            // compressed-key tiles per tile row (128 dims)
+constexpr uint32_t TOPK_G = 512;          // groups selected (2048 tokens)
+constexpr uint32_t BLOCK_TOK = 128;       // KV block (vLLM block_size): 128 tokens
+constexpr uint32_t PAGES_PER_BLOCK = 32;  // KV pages (one group of 4 tokens, 4 KiB) per block
+constexpr uint32_t KV_PAGE = 4096;        // 4 tokens x (k 256 | v 256) bf16
+constexpr uint32_t ROW = 1024;            // one token row
+constexpr uint32_t KC_TILES = 4;          // compressed-key tiles per tile row (128 dims)
 #ifndef QSA_DIET2
 #define QSA_DIET2 0
 #endif
@@ -51,13 +51,13 @@ constexpr uint32_t KC_TILES = 4;            // compressed-key tiles per tile row
 #define QSA_CBSZ_ROPE 0
 #endif
 constexpr uint32_t CHMAX = QSA_DIET2 ? 3 : 4;  // chunks (32 tokens) per partial (max)
-constexpr uint32_t MINCH = 3;               // min chunks per partial (bounds partials per user)
-constexpr uint32_t MAXPART = 24;            // partials per user (3 stacks of 8; the plan keeps nparts <= it)
-constexpr uint32_t MAXSTACK = MAXPART / 8;  // 8 partials x 4 heads = 32 rows per stack tile
-constexpr uint32_t MAXTR = 256;             // compressed-key tile rows one core may score
-constexpr uint32_t MAXK = MAXTR * 32;       // keys one core may hold
-constexpr uint32_t T32 = 4096, T16 = 2048;  // fp32 / bf16 tile bytes
-constexpr uint32_t XW_TILES = 100;          // input row tiles (3200 fp32)
+constexpr uint32_t MINCH = 3;                  // min chunks per partial (bounds partials per user)
+constexpr uint32_t MAXPART = 24;               // partials per user (3 stacks of 8; the plan keeps nparts <= it)
+constexpr uint32_t MAXSTACK = MAXPART / 8;     // 8 partials x 4 heads = 32 rows per stack tile
+constexpr uint32_t MAXTR = 256;                // compressed-key tile rows one core may score
+constexpr uint32_t MAXK = MAXTR * 32;          // keys one core may hold
+constexpr uint32_t T32 = 4096, T16 = 2048;     // fp32 / bf16 tile bytes
+constexpr uint32_t XW_TILES = 100;             // input row tiles (3200 fp32)
 // input column tiles (x [32, 3200] fp32, users as rows)
 constexpr uint32_t X_Q = 0;    // q head h dim tile d: h * 16 + d
 constexpr uint32_t X_G = 8;    // gate head h dim tile d: h * 16 + 8 + d
@@ -134,6 +134,18 @@ constexpr bool QSA_RED_ON = QSA_RED_MODE != 0;
 // buffer (score after barrier 1, gathers after barrier 2) and re-syncs its read counter after each window.
 #ifndef QSA_DUAL
 #define QSA_DUAL 0
+#endif
+// histogram lists (env QSA_HLIST, default 0 = off): a contributor whose round touched >= QSA_HLIST fine bins sends them
+// to its owner as one bulk write of (bin << 21 | count) words into its slot of the owner's list region, instead of one
+// NoC atomic per bin (B >= 8: ~1000 atomics per user per round, serialized at the contributor); the owner adds the
+// lists into its histograms before the pick. Below the threshold, or when the list does not fit the slot: atomics.
+#ifndef QSA_HLIST
+#define QSA_HLIST 0
+#endif
+// early v / gates (env QSA_VGEARLY, default 0): DIET2 without helpers reads prologue part 2's v / gate inputs after
+// the top-k (they reuse the q / k input regions); with the flag the owner reads them while it waits on the rounds
+#ifndef QSA_VGEARLY
+#define QSA_VGEARLY 0
 #endif
 // contributor mailbox: per (user, round 0..3) 16 B {a, b, c, tag}
 constexpr uint32_t MB_BYTES = BMAX * 4 * 16;

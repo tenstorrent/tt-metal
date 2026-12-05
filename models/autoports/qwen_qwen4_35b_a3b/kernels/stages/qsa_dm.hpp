@@ -68,6 +68,16 @@ constexpr uint32_t KV_RED = KV_OWN + OWN_WORDS * 4;  // owner: the reducers' pul
 #endif
 static_assert(QSA_KV_PAGES >= 16 * CHMAX, "CB_KV");
 static_assert((QSA_RED_ON ? KV_RED + NRED * 4 * (H1C + 32) : KV_RED) <= QSA_KV_PAGES * 2048, "KV scratch");
+// QSA_HLIST: the owner's receive region (one slot of HLR_WORDS / nc words per contributor: count, then entries) and
+// the contributor's staging (HLS_WORDS per write, larger lists in pieces), in the KV scratch past the reducer bins
+constexpr uint32_t KV_HL = QSA_RED_ON ? KV_RED + NRED * 4 * (H1C + 32) : KV_RED;
+constexpr uint32_t HLS_WORDS = 512;
+constexpr uint32_t KV_HLS = KV_HL;
+constexpr uint32_t KV_HLR = KV_HLS + HLS_WORDS * 4;
+constexpr uint32_t HLR_WORDS = QSA_KV_PAGES * 2048 > KV_HLR ? (QSA_KV_PAGES * 2048 - KV_HLR) / 4 : 0;
+static_assert(!QSA_HLIST || HLR_WORDS >= 1024, "KV scratch: histogram lists");
+static_assert(KV_HLR % 16 == 0, "16-B aligned list slots");
+FORCE_INLINE uint32_t hl_slot_words(uint32_t nc) { return (HLR_WORDS / nc) & ~3u; }  // 16-B aligned slots
 
 struct DmArgs {
     uint32_t me, NC, B;
@@ -201,7 +211,8 @@ struct Ctx {
     DmArgs a;
     Plan* pl;
     uint32_t scr, zero, kvb, kc_wr = 0, nbar = 0, nsig = 0, R_own = 0, npre = 0, qpre = 0;
-    uint32_t q_u = 0xFFFFFFFF;  // QSA_KEEPQ: the user whose Q CB_QA holds for the next partial
+    uint32_t q_u = 0xFFFFFFFF;   // QSA_KEEPQ: the user whose Q CB_QA holds for the next partial
+    uint32_t vg_u = 0xFFFFFFFF;  // QSA_VGEARLY: the user whose v / gate inputs the owner still has to read
     Acc x, kv, kc, tail, bt, posa, rope, cst, out;
 
     void init(const DmArgs& args) {
@@ -637,6 +648,28 @@ QSA_HOT void red_pull_all(const Ctx& x, uint32_t krem) {
 }
 #endif
 
+#if QSA_VGEARLY
+// owner, DIET2 without helpers: while waiting on SEM_OWN, read prologue part 2's v / gate inputs (user vg_u) as soon as
+// the TRISC has popped the q / k inputs whose regions they reuse (else they waited for the whole top-k)
+__attribute__((noinline)) void own_wait(Ctx& x, uint32_t v) {
+    volatile tt_l1_ptr uint32_t* sm = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem(SEM_OWN));
+    while (true) {
+        invalidate_l1_cache();
+        if (sm[0] >= v) {
+            break;
+        }
+        if (x.vg_u != 0xFFFFFFFF && cb_pages_reservable_at_back(CB_XQK, 8) && cb_pages_reservable_at_back(CB_WQK, 8)) {
+            in2(x, x.vg_u, false, 2);
+            x.vg_u = 0xFFFFFFFF;
+        }
+    }
+    invalidate_l1_cache();
+}
+#define OWN_WAIT(v) own_wait(x, v)
+#else
+#define OWN_WAIT(v) sem_wait_ge(SEM_OWN, v)
+#endif
+
 __attribute__((noinline)) void br_coordinate(Ctx& x, uint32_t u) {
     const Plan& p = *x.pl;
     uint32_t first, nc;
@@ -662,7 +695,7 @@ __attribute__((noinline)) void br_coordinate(Ctx& x, uint32_t u) {
     // digit rounds; FINAL (fin = 1) when the threshold bin is needed whole (v == krem: no ties to break) or after the
     // last digit: the contributors then select digit > b, keep digit == b as tie candidates and report
     uint32_t cnt = (QSA_RED_MODE == 3 && p.red()) ? NRED : nc;  // (push mode: round 1 counts the reducers)
-    sem_wait_ge(SEM_OWN, cnt);
+    OWN_WAIT(cnt);
     for (uint32_t r = 0; r < 3; ++r) {
         ts_mark(8 + r);
         const uint32_t hf = r == 0 ? H1F : (r == 1 ? H2F : H3F), hcw = r == 0 ? H1C : (r == 1 ? H2C : H3C);
@@ -678,11 +711,26 @@ __attribute__((noinline)) void br_coordinate(Ctx& x, uint32_t u) {
             red_pull(x, hf + 32 * cb, 32);
 #endif
         }
+#if QSA_HLIST
+        if (!(p.red() && r == 0)) {  // the contributors' lists (count 0: that one sent atomics)
+            invalidate_l1_cache();
+            const uint32_t slotw = hl_slot_words(nc);
+            for (uint32_t k = 0; k < nc; ++k) {
+                const uint32_t* sl = reinterpret_cast<const uint32_t*>(x.kvb + KV_HLR + 4 * slotw * k);
+                const uint32_t n = sl[0];
+                for (uint32_t i = 1; i <= n; ++i) {
+                    const uint32_t w = sl[i], d = w >> 21, c = w & 0x1FFFFFu;
+                    own[hf + d] += c;
+                    own[hcw + (d >> 5)] += c;
+                }
+            }
+        }
+#endif
         const uint32_t b = radix_pick(own + hf, own + hcw, r == 2 ? 64 : 32, krem);
         const uint32_t fin = (r == 2 || own[hf + b] == krem) ? 1 : 0;
         bcast(r, b, krem, fin);
         cnt += nc;
-        sem_wait_ge(SEM_OWN, cnt);
+        OWN_WAIT(cnt);
         if (fin) {
             break;
         }
@@ -703,7 +751,7 @@ __attribute__((noinline)) void br_coordinate(Ctx& x, uint32_t u) {
         wr(x.scr + SCR_MSG + 16 * k, x.core(first + k, x.scr + SCR_MBOX + (u * 4 + 3) * 16), 16);
     }
     noc_async_write_barrier();
-    sem_wait_ge(SEM_OWN, cnt + nc);
+    OWN_WAIT(cnt + nc);
     ts_mark(12);
 #if defined(QSA_DEBUG_SEL)
     if (x.a.sel_addr != 0) {
@@ -897,14 +945,24 @@ FORCE_INLINE void qsa_brisc(const DmArgs& args) {
                 in2(x, p.p2_user(x.a.me, m2), false, vg_late ? 1 : m2);
             }
             ts_mark(4);
+#if QSA_VGEARLY
+            x.vg_u = vg_late ? p.p2_user(x.a.me, m2) : 0xFFFFFFFF;
+#endif
             if (own && p.u[x.a.me].sparse()) {
                 br_coordinate(x, x.a.me);
             }
+#if QSA_VGEARLY
+            if (vg_late && x.vg_u != 0xFFFFFFFF) {  // (not read during the rounds)
+                in2_vg(x, x.vg_u);
+            }
+            x.vg_u = 0xFFFFFFFF;
+#else
             if (vg_late) {
                 in2_vg(x, p.p2_user(x.a.me, m2));
             }
+#endif
             ts_mark(5);
-            sem_wait_ge(SEM_NC, ++nnc);  // (this core's score and prologue TRISC work is done: CB_QA is free)
+            sem_wait_ge(SEM_NC, ++nnc);            // (this core's score and prologue TRISC work is done: CB_QA is free)
             if (p.w4() && x.a.me == p.qcore(0)) {  // Q (prologue part 2, overlapping the score) is final: tell
                 volatile tt_l1_ptr uint32_t* one = w32(x.scr + SCR_QRDY + 16);  // the attention cores
                 one[0] = 1;
@@ -1116,6 +1174,38 @@ QSA_HOT void send_hist(const Ctx& x, uint32_t owner, uint32_t fine_w, uint32_t c
     uint32_t* hc = h + 2048;
     const uint16_t* tl = reinterpret_cast<const uint16_t*>(x.scr + SCR_TL);
     const uint32_t own = x.kvb + KV_OWN;
+#if QSA_HLIST
+    if (dst == owner) {  // the list path (or, below the threshold / too long for the slot, count 0 + the atomics)
+        uint32_t first, nc;
+        x.pl->contributors(owner, first, nc);  // (the owner of user u is core u)
+        const uint32_t slotw = hl_slot_words(nc);
+        const uint32_t slot = x.kvb + KV_HLR + 4 * slotw * (x.a.me - first);
+        const bool lst = nt >= QSA_HLIST && nt + 1 <= slotw;
+        uint32_t* st = reinterpret_cast<uint32_t*>(x.kvb + KV_HLS);
+        st[0] = lst ? nt : 0;
+        uint32_t n = 1, off = 0;  // n: staged words; off: the slot word of st[0]
+        for (uint32_t i = 0; lst && i < nt; ++i) {
+            const uint32_t d = tl[i];
+            st[n++] = d << 21 | h[d];
+            h[d] = 0;
+            hc[d >> 5] = 0;
+            if (n == HLS_WORDS) {
+                wr(x.kvb + KV_HLS, x.core(dst, slot + 4 * off), 4 * n);
+                noc_async_writes_flushed();
+                off += n;
+                n = 0;
+            }
+        }
+        if (n > 0) {
+            wr(x.kvb + KV_HLS, x.core(dst, slot + 4 * off), 4 * n);
+        }
+        noc_async_write_barrier();
+        if (lst) {
+            sem_inc(x.core(owner, get_semaphore(SEM_OWN)), 1);
+            return;
+        }
+    }
+#endif
     for (uint32_t i = 0; i < nt; ++i) {
         const uint32_t d = tl[i];
         sem_inc(x.core(dst, own + 4 * (fine_w + d)), h[d]);
