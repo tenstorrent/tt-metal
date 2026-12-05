@@ -101,9 +101,9 @@ protected:
             log_info(tt::LogTest, "No device events from KMD: {}", e.what());
         }
         // ARC firmware forwards tile records only when it publishes events and NOC translation is on.
-        arc_handles_pmm_ =
-            events_ != nullptr &&
+        noc_translation_ =
             MetalContext::instance().get_cluster().get_cluster_desc()->get_noc_translation_table_en().at(chip_);
+        arc_handles_pmm_ = events_ != nullptr && noc_translation_;
         log_info(tt::LogTest, "ARC firmware {} PMM messages", arc_handles_pmm_ ? "handles" : "does not handle");
     }
 
@@ -422,6 +422,7 @@ protected:
         }
         const uint32_t local_addr = hal.get_dev_addr(core_type, HalL1MemAddrType::UNRESERVED);
         std::vector<Sender> senders;
+        senders.reserve(cores.size());
         for (const CoreCoord& core : cores) {
             senders.push_back(Sender{
                 std::string(config.eth_mode == Eth::IDLE ? "idle" : "active") + " ERISC (" + std::to_string(core.x) +
@@ -467,17 +468,12 @@ protected:
         return senders;
     }
 
-    void skip_without_driscs() {
-        if (!MetalContext::instance().hal().has_programmable_core_type(HalProgrammableCoreType::DRAM)) {
-            GTEST_SKIP() << "DRAM programmable cores not enabled";
-        }
-    }
-
     distributed::MeshDevice* mesh_device_{};
     ChipId chip_{};
-    tt_cxy_pair arc_{};
+    tt_cxy_pair arc_;
     // Null when KMD or ARC firmware does not publish device events.
     std::unique_ptr<tt::umd::DeviceEventReader> events_;
+    bool noc_translation_ = false;
     bool arc_handles_pmm_ = false;
 };
 
@@ -485,11 +481,14 @@ protected:
 // and translated coordinates differ, so ARC must convert them to read the record: sends from the first such core too.
 TEST_F(ArcPmmCoreTypeTest, TensixPhysicalCoordsLand) {
     expect_physical_coords_land(tensix_sender());
-    // The halt handler sends on its kernel's NOC, so a message over NOC1 must reach ARC too.
-    Sender noc1 = tensix_sender();
-    noc1.name += " on NOC1";
-    noc1.config = DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::NOC_1};
-    expect_physical_coords_land(noc1);
+    // The halt handler sends on its kernel's NOC, so a message over NOC1 must reach ARC too. Without translation ARC is
+    // not at arc_ on NOC1, and the handler does not send.
+    if (noc_translation_) {
+        Sender noc1 = tensix_sender();
+        noc1.name += " on NOC1";
+        noc1.config = DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::NOC_1};
+        expect_physical_coords_land(noc1);
+    }
     const CoreCoord grid = mesh_device_->compute_with_storage_grid_size();
     for (uint32_t x = 1; x < grid.x; x++) {
         const Sender s = tensix_sender(CoreCoord{x, 0});
@@ -512,7 +511,9 @@ TEST_F(ArcPmmCoreTypeTest, EthPhysicalCoordsLand) {
 }
 
 TEST_F(ArcPmmCoreTypeTest, DriscPhysicalCoordsLand) {
-    skip_without_driscs();
+    if (!MetalContext::instance().hal().has_programmable_core_type(HalProgrammableCoreType::DRAM)) {
+        GTEST_SKIP() << "DRAM programmable cores not enabled";
+    }
     for (const Sender& s : drisc_senders()) {
         expect_physical_coords_land(s);
     }
@@ -527,7 +528,9 @@ TEST_F(ArcPmmCoreTypeTest, EthTranslatedCoordsChangeNoMailboxWord) {
 }
 
 TEST_F(ArcPmmCoreTypeTest, DriscTranslatedCoordsChangeNoMailboxWord) {
-    skip_without_driscs();
+    if (!MetalContext::instance().hal().has_programmable_core_type(HalProgrammableCoreType::DRAM)) {
+        GTEST_SKIP() << "DRAM programmable cores not enabled";
+    }
     expect_translated_coords_change_nothing(drisc_senders().front());
 }
 

@@ -229,9 +229,10 @@ inline __attribute__((always_inline)) void clear_l1_ecc_error() {
     *ecc_ctrl = l1_ecc_ctrl_armed;
 }
 
-// Announces the halt record to ARC with one PMM message on BRISC_WR_CMD_BUF, which NCRISC uses only when both
-// kernels share one NOC. The interrupted code may have changed the MID registers and source coordinate, so they are
-// reprogrammed.
+// Announces the halt record to ARC with one PMM message on BRISC_WR_CMD_BUF. NCRISC uses that buffer only when both
+// kernels share one NOC (SHARED_DISJOINT_TRAFFIC) and NCRISC writes; a halt during one of its writes can then lose the
+// message or misdirect the write, and the waits' halt-record scan still finds the halt. The interrupted code may have
+// changed the MID registers and source coordinate, so they are reprogrammed.
 inline __attribute__((always_inline)) void send_pmm_message(tt_l1_ptr l1_ecc_halt_slot_t* slot) {
     const uint32_t noc = noc_index;
     constexpr uint32_t cmd_buf = BRISC_WR_CMD_BUF;

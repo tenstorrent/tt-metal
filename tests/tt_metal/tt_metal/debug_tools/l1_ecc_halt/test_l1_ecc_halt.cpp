@@ -346,9 +346,11 @@ TEST_F(L1EccHaltTest, WatchdogHaltIsReleasedOnReopen) {
         events.reset();
         log_info(tt::LogTest, "No device events from KMD: {}", e.what());
     }
-    // ARC firmware forwards tile records only when it publishes events and NOC translation is on.
-    const bool arc_handles_pmm =
-        events != nullptr && ctx.get_cluster().get_cluster_desc()->get_noc_translation_table_en().at(test_target_.chip);
+    // Without NOC translation the halt handler does not send, and ARC firmware forwards tile records only when it
+    // publishes events and translation is on.
+    const bool noc_translation =
+        ctx.get_cluster().get_cluster_desc()->get_noc_translation_table_en().at(test_target_.chip);
+    const bool arc_handles_pmm = events != nullptr && noc_translation;
 
     auto workload = single_core_workload(hang_kernel, {1});  // raises IRQ 3
     auto& cq = devices_[0]->mesh_command_queue();
@@ -377,21 +379,36 @@ TEST_F(L1EccHaltTest, WatchdogHaltIsReleasedOnReopen) {
     EXPECT_EQ(record_.view().type(), DEVICE_EVENT_L1_ECC_HALT);
 
     // BRISC announced the record to ARC through the PMM. ARC firmware that handles the message clears the mailbox word
-    // and the record's magic; without such firmware, both keep what BRISC wrote.
+    // and then the record's magic, after it publishes the event the wait above may already have seen; without such
+    // firmware, both keep what BRISC wrote.
     uint32_t pmm_word = 0;
-    ctx.get_cluster().read_reg(&pmm_word, arc, arc_pmm_mailbox_addr + sizeof(uint32_t) * (arc_pmm_grid_x * y + x));
+    uint32_t magic = 0;
+    const auto read_pmm_state = [&] {
+        ctx.get_cluster().read_reg(&pmm_word, arc, arc_pmm_mailbox_addr + sizeof(uint32_t) * (arc_pmm_grid_x * y + x));
+        ctx.get_cluster().read_core(record_.data(), record_.size(), test_target_, halt_record_addr());
+        magic = record_.view().magic();
+    };
+    read_pmm_state();
+    const auto ack_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    while (arc_handles_pmm && (pmm_word != 0 || magic != 0) && std::chrono::steady_clock::now() < ack_deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        read_pmm_state();
+    }
     const uint32_t pmm_sent =
         arc_pmm_record_message(x, y, static_cast<uint32_t>(halt_record_addr())) & arc_pmm_mailbox_mask;
-    const uint32_t magic = record_.view().magic();
     log_info(
         tt::LogTest,
-        "Core ({}, {}): PMM mailbox word 0x{:x}, record magic 0x{:x}: ARC firmware {} PMM messages",
+        "Core ({}, {}): PMM mailbox word 0x{:x}, record magic 0x{:x}: NOC translation {}, ARC firmware {} PMM messages",
         x,
         y,
         pmm_word,
         magic,
+        noc_translation ? "on" : "off",
         arc_handles_pmm ? "handles" : "does not handle");
-    if (!arc_handles_pmm) {
+    if (!noc_translation) {
+        EXPECT_EQ(pmm_word, 0u) << "the halt handler sent a message without NOC translation";
+        EXPECT_EQ(magic, tile_event_record_magic) << "record magic changed";
+    } else if (!arc_handles_pmm) {
         EXPECT_EQ(pmm_word, pmm_sent) << "the halt message did not land";
         EXPECT_EQ(magic, tile_event_record_magic) << "record magic changed";
     } else {
