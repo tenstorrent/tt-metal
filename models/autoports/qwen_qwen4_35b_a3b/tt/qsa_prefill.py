@@ -110,10 +110,10 @@ class QsaPrefill:
         if os.environ.get("QSA_PF_OWN_W", "0") == "1":
             dense_src = None
         self.nobucket = os.environ.get("QSA_PF_NOBUCKET", "0") == "1"
-        #   QSA_PF_NOSPLIT=1  every chip scores and selects every row (the indexer is replicated: 4x the work); default:
-        #                     each chip its quarter of the tile-rows, the selection bits all-gathered, every chip the
-        #                     whole mask from them
-        self.split = os.environ.get("QSA_PF_NOSPLIT", "0") != "1"
+        #   QSA_PF_SPLIT=1    (opt-in until device-validated) each chip scores / selects its quarter of the tile-rows,
+        #                     the selection bits all-gathered, every chip the whole mask from them; default: every chip
+        #                     scores and selects every row (the indexer is replicated: 4x the work)
+        self.split = os.environ.get("QSA_PF_SPLIT", "0") == "1"
         # timing bounds only (wrong outputs): {"selt_phase": bit 0 no selection, bit 1 no mask tiles; "sdpa": "causal"
         # (is_causal, no mask) | "nomask_full" (no mask, not causal)}
         self.bound = bound or {}
