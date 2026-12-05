@@ -235,6 +235,11 @@ You start with no memory of earlier steps. Everything you need is in the brief a
 22. Never re-run correctness measurements of the committed default path (owner 2026-12-03). They are recorded:
    results/*.json, `gate --status`, the reference records. An A/B's 'off' side measures timing only. Correctness is
    judged once, on the change. Before any device run, check whether a recorded result already answers the question.
+23. Isolation tests reach your change (owner 2026-12-05): a gate's isolation / prompt-leakage tests must reach the
+   code a change touches; a gate whose isolation tests cannot exercise the changed path fails (F339). A test file
+   declares itself with `ISOLATION_TEST = True` (or a tuple of its test names). If the gate says a changed function
+   was not reached, make an isolation test run that path (e.g. force the path at the test's sizes, as FIX.50's
+   `*_engine` tests do); never move the change out of sight of the check.
 
 ## Roles
 

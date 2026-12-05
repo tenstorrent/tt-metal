@@ -84,6 +84,7 @@ def _fresh(mod):
 S = spec()
 pytestmark = device_timeout(S)
 BATCH_SHARED = True  # (the gate's one model load: testing/batch.device_model through adapter.load_model)
+ISOLATION_TEST = ("test_stateless",)  # F339: another request's carries never leak into a request (prompt leakage)
 # the engine cache's slot capacity: runtime.compile's packed warm-up (tt/packed_device.warm_glued_chunks) needs
 # >= 139712 positions (test_packed_fast_tier MAX_SEQ); a literal, the gate's batch plan reads it (DS41-450)
 BATCH_MAX_SEQ = 147456

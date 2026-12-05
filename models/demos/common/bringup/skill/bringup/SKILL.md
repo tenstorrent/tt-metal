@@ -515,6 +515,12 @@ Standing owner decisions (moved here from private memory, 2026-10-30):
   op (tt_ops_code_gen native_migrate, ~/repos/tt_ops_code_gen/native_migrate; hand port only where the tool cannot),
   never a new ttnn.bringup.prepare_program / run_prepared ("prepared programs" were a stopgap; no time on them). Say so
   in every perf / fix brief. DeepSeek-V4.1's port rules: models/demos/deepseek_v41_flash_d_p/bringup/NATIVE_PORT_RULES.md.
+- Isolation tests reach the change (owner, 2026-12-05; F339): a gate's isolation / prompt-leakage tests must reach the
+  code a change touches; a gate whose isolation tests cannot exercise the changed path fails. A test file declares
+  itself with `ISOLATION_TEST = True` (or a tuple of its test names); the gate traces the task's changed Python under
+  tt/ and the model's fork folder and fails on a changed function no isolation unit ran, or on no isolation unit; a
+  native change needs the task's `isolation_reach: [<module>:<function>]`. Waivers: spec `tests.isolation_waivers`,
+  owner only (DeepSeek-V4.1 FIX.50: the gather engine leaked keys for 4 days behind isolation tests that never ran it).
 - DeepSeek-V4.1 galaxy_8x4 (branch dnijemcevic/model_bringup; owner, 2026-10-28): work autonomously; push after each
   milestone (a gate PASS such as Paris, a published profile, an accepted pick or fix job) with a hand-off-quality
   supervision.md entry (/scratch is node-local: only what is pushed survives a move). Other branches still need the

@@ -1548,6 +1548,12 @@ def run_gate(
     env.update(cpu_task_env(task))  # F301
     env.update(extra_env or {})
     env[M.RESULTS_ENV] = str(results_dir)  # F172
+    iso = None
+    if record or check:  # F339: the isolation units trace the task's changed model code
+        from models.demos.common.bringup.core import isolation
+
+        iso = isolation.plan(spec, task)
+        env.update(isolation.env(spec, iso) if iso else {})
     cmd = gate_command(task, tasks)
     t0 = time.time()
     reused, sids = [], {}
@@ -1572,9 +1578,11 @@ def run_gate(
         live = (
             _live_gate(spec, ledger, tid, log, on_unit, "gate check" if check else "gate") if record or check else None
         )
+        # F339: an isolation unit runs again unless this task kept it with hits of every file to trace
+        again = set(rerun or ()) | (isolation.rerun(spec, iso, gate_units(task, tasks), delta) if iso else set())
         try:
             rc, reused, sids = run_units(
-                spec, task, env, log, results_dir, store, fresh, tasks, delta, None, frozenset(rerun or ()),
+                spec, task, env, log, results_dir, store, fresh, tasks, delta, None, frozenset(again),
                 live.note if live else on_unit, pre_run,
             )  # fmt: skip
         finally:
@@ -1590,6 +1598,10 @@ def run_gate(
     missing = [a for a in task.get("artifacts", []) if not (spec.repo / a).exists()]
     hang = rc == SAFE_HANG_RC and _uses_safe_runner(task["gate"]["cmd"])
     verdict = "PASS" if (rc == 0 and m_ok and not missing) else ("HANG" if hang else "FAIL")
+    if iso and verdict == "PASS":  # F339: every changed function reached by an isolation unit
+        iso_ok, iso_lines = isolation.judge(spec, task, iso, got, gate_units(task, tasks))
+        lines = lines + iso_lines
+        verdict = "PASS" if iso_ok else "FAIL"
     head = [f"  cmd rc={rc} ({dur:.0f}s), log: {log}"]
     if reused:
         head.append(f"  reused: same code, not run (F150): {', '.join(reused)}")
@@ -1720,6 +1732,9 @@ def run_units_only(spec: Spec, ledger: Ledger, tid: str, names: list[str]) -> Ga
         return GateResult(tid, "FAIL", lines=[f"  no unit {bad} in {tid}'s gate; units: {', '.join(known)}"])
     log = log_dir(spec, ledger) / f"{tid}.units.log"
     env = gate_env(spec, ledger, tid)
+    from models.demos.common.bringup.core import isolation  # F339: traced as in the gate, so the gate keeps them
+
+    env.update(isolation.env(spec, isolation.plan(spec, task) or {}))
     store = stamps.Store(spec.run_dir(run_name(ledger)))
     delta = stamps.Delta(spec.run_dir(run_name(ledger)), tid)
     t0 = time.time()

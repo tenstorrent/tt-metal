@@ -64,6 +64,7 @@ _ft = _fresh(_ft)
 S = spec()
 pytestmark = device_timeout(S)
 BATCH_SHARED = True  # (the gate's accuracy load: every layer, with the determinism check, OV-61)
+ISOLATION_TEST = True  # F339: slot isolation; the gate checks these tests reach the task's changed model code
 MAX_SEQ = _ft.MAX_SEQ
 # (the load covers the slots' capacity: test_packed_fast_tier MAX_SEQ). FIX.46: a literal, because the gate's batch plan
 # reads it from the file text (core/batch.SEQ_MARK); an expression left the plan at the determinism load's seq

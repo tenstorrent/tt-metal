@@ -94,10 +94,16 @@ def prerun(spec, ledger, tids: list[str], echo=print) -> dict[str, dict]:
         mk = {batch.model_key({**env, **r["env"]}, names) for r in parsed[(tid, u)]}
         key = mk.pop() if len(mk) == 1 else f"own:{tid}:{u}"
         groups.setdefault(key, []).append((tid, u, cmd, form))
+    # F339: the isolation units trace every member task's changed model code (each gate judges its own files)
+    from models.demos.common.bringup.core import isolation
+
+    tasks = ledger.tasks()
+    trace = sorted({f for tid in tids for f in ((isolation.plan(spec, tasks[tid]) or {}).get("trace") or [])})
+    iso_env = isolation.env(spec, {"trace": trace})
     results: dict[tuple, dict] = {}
     total_loads = 0
     for gi, (key, members) in enumerate(groups.items()):
-        r, loads = _run(spec, ledger, members, d / f"group{gi}", echo)
+        r, loads = _run(spec, ledger, members, d / f"group{gi}", echo, iso_env)
         for v in r.values():
             v["proc"], v["proc_loads"] = gi, loads
         results.update(r)
@@ -128,7 +134,7 @@ def prerun(spec, ledger, tids: list[str], echo=print) -> dict[str, dict]:
     return out
 
 
-def _run(spec, ledger, members: list, d: Path, echo) -> tuple[dict, int]:
+def _run(spec, ledger, members: list, d: Path, echo, iso_env: dict | None = None) -> tuple[dict, int]:
     """One batch process over ``members`` [(tid, unit, cmd, form)]: each unit runs as its own task records it (its
     BRINGUP_TASK / BRINGUP_RECORD_TASK / results dir), the plan runs past a failure. ({(tid, unit): result}, loads)."""
     d.mkdir(parents=True, exist_ok=True)
@@ -159,7 +165,7 @@ def _run(spec, ledger, members: list, d: Path, echo) -> tuple[dict, int]:
         bf.write(f"$ {cmd}\n")
         bf.flush()
         mem = gate.hostmem_env(blog, [c for _, c in group])
-    penv = dict(base, **uenv[group[0][0]], **hint, **mem)
+    penv = dict(base, **uenv[group[0][0]], **hint, **mem, **(iso_env or {}))
 
     def proc(c, k):  # F269: a run needing another model goes to a fresh process (k > 0), its output appended
         with open(blog, "a") as bf:

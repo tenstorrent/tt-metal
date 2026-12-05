@@ -73,6 +73,7 @@ _pc = _fresh(_pc)
 S = spec()
 pytestmark = device_timeout(S)
 BATCH_SHARED = True  # (the gate's accuracy load: every layer, with the determinism check, OV-61)
+ISOLATION_TEST = True  # F339: slot isolation; the gate checks these tests reach the task's changed model code
 CHUNK = 8192
 # the slots' capacity: the engine's warm-up (runtime.compile -> tt/packed_device.warm_glued_chunks) needs >= ~112k for
 # its continued 6-segment kinds and its "far" kinds (below it the far kinds raise on a negative start, DS41-372); PK8.1

@@ -3288,3 +3288,36 @@ folder, and every op it forks, copies to extend or copies to use as-is is create
   the re-reservation every A/B run was refused ("the resident runner is busy", F286) and the A/B reported rc 1 without
   measuring. `resident.info` now reports a live phase (ready / busy / starting / restarting) written by a process that
   no longer exists, with no live supervisor, as "dead". Selftest: `test_resident.py::test_a_live_phase_of_a_gone_process_is_dead`.
+
+## F339: isolation tests must reach the change (owner 2026-12-05, DeepSeek-V4.1 FIX.50)
+- Owner: "A gate's isolation / prompt-leakage tests must reach the code a change touches; a gate whose isolation tests
+  cannot exercise the changed path fails." FIX.50: the gather engine (tt/gather_engine.py, histories >= 393216) leaked
+  index keys between requests for 4 days; the isolation tests (packed fast tier / deep sweep, histories <= 40960) never
+  ran it, and three perf picks touching it passed their gates.
+- A test file declares itself (module level, no spec edit): `ISOLATION_TEST = True` (every test) or a tuple of test
+  names. DeepSeek-V4.1: tests/packed/test_packed_fast_tier.py and test_packed_deep_sweep.py (their *_engine tests
+  included), tests/test_stateless.py (test_stateless).
+- core/isolation.py: the task's change is what its gate commits (modified / untracked under its paths); its model
+  code is the model's tt/ and ttnn/ttnn/bringup/<ns>/. Once the model has an isolation test, run_gate (gate, --check,
+  accept) sets BRINGUP_ISOLATION_TRACE (the changed Python files) and PYTEST_PLUGINS (testing/isolation_trace.py) in
+  the gate env; multigate's pre-run sets the union of its tasks' files. The plugin traces (coverage, limited to those
+  files; sys.settrace without it) around each marked item only and records `isolation_reach_<test stem>` (hits per
+  file) in the unit's results. A plain process reads both variables at its start; a batch process and the resident
+  runner run each plan entry as its own pytest.main in the request's / process's environment (testing/batch.run_plan,
+  testing/resident.run_env), which reads them again.
+- The gate fails when a changed function of a hunk has no hit (a hunk's executable lines grouped per function; a hunk
+  with none, e.g. a deletion, a signature or a `raise` only, needs its enclosing function; comments, docstrings and
+  module / class level lines are not judged), when it runs no isolation unit, or for a native change (C++) unless the
+  task names `isolation_reach: [<module>:<function>]` and one is hit. An isolation unit runs again unless this task kept
+  it with hits of every traced file (a pass from before the rule or from another task traced nothing).
+  Waivers: spec `tests.isolation_waivers: {<task>: {why, items: [<file:function glob>]}}`, reported. Tasks without a
+  model-code change (gate-only checks, ladders, docs) and passed tasks are not judged.
+- Stamps: core/isolation.py and testing/isolation_trace.py are NO_MEASURE (they record and judge; no number changes),
+  BRINGUP_ISOLATION_TRACE is ENV_IGNORED, the gate.py change is inside run_gate (BOOKKEEPING), the waivers are out of
+  the spec's key, and the code / under-test keys hash a marked test without its ISOLATION_TEST line
+  (stamps._without_marker, semantic_py_hash): DeepSeek-V4.1's code key a65a3108 and under-test key 4001938c are the
+  same before and after this change, so no passed unit runs again. Cost: coverage slows host Python in a traced item
+  (about 2x on call-heavy code); a thread pool started before the item (the resident runner's) is not traced.
+- Selftests: test_isolation_reach.py (a reached change passes, an unreached one fails, a raise-only hunk needs its
+  function, the owner waiver, no isolation unit fails, gate-only / docs tasks and a model without isolation tests are
+  not judged, a native change needs its Python entry, the resident runner records the hits, the marker changes no key).

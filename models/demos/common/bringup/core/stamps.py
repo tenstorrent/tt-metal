@@ -43,6 +43,8 @@ NO_MEASURE = tuple(
         "core/hostmem.py",  # FIX.31: the host-memory pre-flight and its records decide whether a run starts, not what
         "core/runrec.py",  # FIX.31: files a safe-runner run's result in the stamp store
         "core/multigate.py",  # FIX.31: runs several tasks' pending units in one process (launch, not measurement)
+        "core/isolation.py",  # F339: judges which changed lines the isolation units ran (after the runs)
+        "testing/isolation_trace.py",  # F339: records which lines ran (coverage); no test reads it, no number changes
         "testing/settings_lint.py",  # F234: checks an agent's diff; no test or measurement reads it
         "testing/ops_lint.py",
         "overseer.py",
@@ -112,6 +114,7 @@ ENV_IGNORED = {  # where a gate files its results, not what it measures
     "BRINGUP_ONE_LOAD",  # F283: a second model load fails instead of a fresh process (launch policy)
     "BRINGUP_RESIDENT",  # F281: whether a resident runner may take the run, and the runner's own state dir
     "BRINGUP_RESIDENT_DIR",
+    "BRINGUP_ISOLATION_TRACE",  # F339: which files the isolation tracer records (testing/isolation_trace.py)
 }
 ENV_IGNORED_PREFIXES = (
     "TT_METAL_JIT_SERVER",  # F170: where kernels compile (a JIT server or locally), not the result
@@ -158,6 +161,7 @@ def spec_text(spec) -> str:
     d = copy.deepcopy(spec.data)
     (d.get("tests") or {}).pop("waivers", None)
     (d.get("tests") or {}).pop("unit_waivers", None)  # F225: stamped per unit, like the step waivers
+    (d.get("tests") or {}).pop("isolation_waivers", None)  # F339: judged after the runs; no unit reads it
     if d.get("tests") == {}:  # a spec whose tests section held only waivers reads as one without it
         d.pop("tests")
     return yaml.safe_dump(d, sort_keys=True)
@@ -212,6 +216,34 @@ def _file_map(repo: Path, keep) -> dict:
             # F319 (2026-12-02, DeepSeek-V4.1 CL.1): a deleted file is the same tree as an absent one; recording it as
             # "-" made a later commit of the deletion change the key, and CL.1's six passed units looked stale
             files.pop(p, None)
+    return _without_marker(repo, files)
+
+
+# F339: a model test's ``ISOLATION_TEST = ...`` line says which tests the gate traces (core/isolation.py); it changes no
+# measurement, so the keys hash such a file without that line (marking a test re-runs nothing)
+ISO_MARK = re.compile(rb"^ISOLATION_TEST[ \t]*=[^\n]*(\n|$)", re.M)
+ISO_SPEC = "models/*test_*.py"
+
+
+def _without_marker(repo: Path, files: dict, rev: str | None = None) -> dict:
+    """``files`` with every marked test file's hash taken without its ISOLATION_TEST line (the git blob hash of the
+    rest: the file's hash before it was marked). ``rev``: a commit's tree, else the working tree."""
+    where = ([], [rev]) if rev else (["--untracked"], [])
+    pattern = ["-E", "^ISOLATION_TEST[[:space:]]*="]
+    cmd = ["git", "grep", "-l", *where[0], *pattern, *where[1], "--", ISO_SPEC]
+    r = subprocess.run(cmd, cwd=repo, capture_output=True)
+    if r.returncode not in (0, 1):
+        raise GitError(f"git grep failed in {repo} (rc {r.returncode}): {r.stderr.decode(errors='replace')[:300]}")
+    for p in r.stdout.decode(errors="replace").splitlines():
+        p = p[len(rev) + 1 :] if rev and p.startswith(rev + ":") else p
+        if p not in files:
+            continue
+        if rev:
+            data = subprocess.run(["git", "show", f"{rev}:{p}"], cwd=repo, capture_output=True, check=True).stdout
+        else:
+            data = (Path(repo) / p).read_bytes()
+        data = ISO_MARK.sub(b"", data)
+        files[p] = hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
     return files
 
 
@@ -406,7 +438,7 @@ def _file_map_at(repo: Path, rev: str, keep) -> dict:
             meta, path = entry.split("\t", 1)
             if keep(path):
                 files[path] = meta.split()[2]
-    return files
+    return _without_marker(repo, files, rev)
 
 
 def keys_at(repo: Path, rev: str, spec=None) -> tuple[str, str]:
@@ -511,6 +543,7 @@ def semantic_py_hash(text: str) -> str:
     hashed as text (never a false reuse)."""
     import ast
 
+    text = re.sub(ISO_MARK.pattern.decode(), "", text, flags=re.M)  # F339: the marker is no behaviour
     try:
         tree = ast.parse(text)
     except SyntaxError:
@@ -708,6 +741,7 @@ _LEGACY_ENV_IGNORED = {
     "BRINGUP_AGENT_CMD",
     "TT_DEVICE_TIMING_LOG",
     "BRINGUP_CPU_THREADS",
+    "BRINGUP_ISOLATION_TRACE",  # F339 (never measured: a key without it is the same environment)
 }
 
 
