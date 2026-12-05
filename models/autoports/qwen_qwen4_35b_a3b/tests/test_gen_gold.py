@@ -129,6 +129,21 @@ def main():
                 lg = prefill(gen, 1, r, 0, s, e, final=e == P)
             kl, t1, g1 = kl_top1(lg.flatten(), fin["logits"][0])
             print(f"[gengold] PREFILL-ONLY P={P}: KL {kl:.4f} top-1 {t1}/{g1}")
+            if a.T > 0:  # decode on the prefilled state, teacher-forced, vs the golden step logits
+                pt = torch.zeros(1, 64, dtype=torch.int32)
+                pt[0] = r.pt[0]
+                kls, hits = [kl], [int(t1 == g1)]
+                for t in range(min(a.T, fin["logits"].shape[0] - 1)):
+                    h = gen.decode(torch.tensor([[ids[P + t]]]), torch.tensor([P + t]), pt, None, reload_inputs=True,
+                                   reload_page_table=t == 0, reload_sampling_params=False,
+                                   reset_sampling_state=False)  # fmt: skip
+                    d = torch.as_tensor(h["logits"]).float().reshape(1, -1)[0]
+                    k_, t_, g_ = kl_top1(d, fin["logits"][1 + t])
+                    kls.append(k_)
+                    hits.append(int(t_ == g_))
+                print(f"[gengold] P={P} positions {P - 1}..{P - 1 + len(kls) - 1}: KL "
+                      f"{' '.join(f'{v:.3f}' for v in kls)}; mean KL {sum(kls) / len(kls):.4f} top-1 "
+                      f"{sum(hits)}/{len(hits)}")  # fmt: skip
             return
         S0, big = snapshot(gen)
         print(f"[gengold] probe: {len(S0)} decode io tensors checksummed ({big} larger ones skipped)")
