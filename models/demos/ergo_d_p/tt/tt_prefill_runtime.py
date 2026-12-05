@@ -84,7 +84,6 @@ class ErgoPrefillRuntime(TtPrefillRuntime):
         assert d2h_service is None, "Ergo prefill acks layers through the host callback (PREFILL_LAYER_ACK_D2H=0)"
         chunk_size = chunk_size or self.config.default_chunk_size
         assert chunk_size == self.max_chunk_size, f"chunk_size {chunk_size} != the runtime's {self.max_chunk_size}"
-        assert actual_start % chunk_size == 0, "Ergo prefill chunks start on a chunk boundary"
         assert actual_start < actual_end <= actual_start + chunk_size <= self.config.max_seq_len
         kv = self._resolve_kv(kv_caches)
         x = self._embed_tokens(input_tensor) if self.config.is_first_rank else input_tensor
