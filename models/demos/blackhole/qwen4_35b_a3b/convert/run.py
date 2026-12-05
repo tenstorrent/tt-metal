@@ -168,7 +168,7 @@ def main(argv=None) -> int:
     p.add_argument("--hc-dtype", default="bf16", choices=("bf16", "bfp8"))
     p.add_argument("--layout", default="p0")
     p.add_argument("--ring", type=int, default=8)
-    p.add_argument("--qg-interleaved", action="store_true")
+    p.add_argument("--qsa-order", choices=("chain", "legacy"), default="chain")
     p.add_argument("--verify", action="store_true", help="re-hash existing files when deciding what to skip")
     p.add_argument("--no-roundtrip", action="store_true", help="skip the load-back bit-exact check after each write")
     p.add_argument("--list", action="store_true", help="print the plan and exit")
@@ -196,7 +196,7 @@ def main(argv=None) -> int:
         hc_dtype=args.hc_dtype,
         moe_split=args.moe_split,
         ring=args.ring,
-        qg_interleaved=args.qg_interleaved,
+        qsa_order=args.qsa_order,
     )
     root = Path(args.root) if args.root else WEIGHTS / ckpt.ckpt_id
     if args.list:
