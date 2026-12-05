@@ -267,3 +267,4 @@ bh-glx-120-a07u08 first while it is idle or runs a job of ours: it takes our CPU
 | 258214 | bh-glx-110-a08u14 | bh_110a_sc16 | cpu | 12-05 04:28:18 PST | 12-05 04:32:08 PST | COMPLETED rc=0 | t1316 scoring 10 clips |
 | 258235 | bh-glx-110-a08u14 | bh_110a_sc16 | cpu | 12-05 04:32:09 PST | 12-05 04:36:04 PST | COMPLETED rc=0 | t1316 scoring 12 clips |
 | 258265 | bh-glx-110-a08u14 | bh_110a_sc16 | cpu | 12-05 05:20:48 PST | 12-05 05:32:53 PST | COMPLETED rc=0 | t1315 scoring 48 clips |
+| 258274 | bh-glx-110-a08u14 | bh_110a_sc16 | cpu | 12-05 05:55:00 PST | 12-05 05:58:36 PST | COMPLETED rc=0 | t1328 scoring 6 clips |
