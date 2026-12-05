@@ -6,7 +6,7 @@
 #include <gtest/gtest.h>
 #include <tt_stl/reflection.hpp>
 #include <cstdint>
-#include <tt-metalium/experimental/fabric/control_plane.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
 #include "hostdevcommon/fabric_common.h"
 #include <tt_metal/fabric/erisc_datamover_builder.hpp>
 #include <array>

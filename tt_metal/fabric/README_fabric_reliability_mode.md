@@ -99,7 +99,7 @@ Pod cable chip 5 chan 9 ↔ chip 29 chan 9, FSD 16, PSD 15:
 
 ## Control plane
 
-`tt_metal/api/tt-metalium/experimental/fabric/control_plane.hpp`
+`tt_metal/fabric/control_plane.hpp`
 
 ### `get_fabric_reliability_mode()`
 
