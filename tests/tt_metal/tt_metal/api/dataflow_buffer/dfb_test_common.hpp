@@ -30,8 +30,12 @@
 #include "device_fixture.hpp"
 #include "tt_metal/impl/dispatch/slow_dispatch.hpp"
 #include "tt_metal/test_utils/stimulus.hpp"
+#include "tt_metal/test_utils/comparison.hpp"
+#include "tt_metal/test_utils/float8_utils.hpp"
+#include "tt_metal/test_utils/matmul_expected.hpp"
 #include "tt_metal/hw/inc/internal/tt-2xx/dataflow_buffer/dataflow_buffer_config.h"
 #include "impl/dataflow_buffer/dataflow_buffer.hpp"
+#include "impl/dataflow_buffer/dataflow_buffer_impl.hpp"
 #include "impl/program/program_impl.hpp"
 #include <tt-metalium/memory/tensor/mesh_tensor.hpp>
 #include <tt-metalium/experimental/distributed_tensor/topology/tensor_topology.hpp>
@@ -108,9 +112,20 @@ inline TensorSpec make_flat_dram_tensor_spec(
     return TensorSpec(Shape{num_pages, elements_per_page}, tensor_layout);
 }
 
-// DRAM tensor for one DM side of a DFB. An implicit-sync BLOCKED DM side moves a whole block in one NoC
-// transaction from one address, but consecutive pages of an interleaved tensor sit in different DRAM banks,
-// so that side gets one page per block (block_pages). The flat host data is the same either way.
+// UINT32 L1 tensor: one height shard on shard_core, or interleaved without one.
+inline TensorSpec make_l1_tensor_spec(
+    uint32_t page_size_bytes, uint32_t num_pages, std::optional<CoreCoord> shard_core) {
+    const std::array<uint32_t, 2> shape{num_pages, page_size_bytes / 4};
+    auto memory_config =
+        shard_core
+            ? MemoryConfig{TensorMemoryLayout::HEIGHT_SHARDED, BufferType::L1, ShardSpec(CoreRangeSet(CoreRange(*shard_core, *shard_core)), shape)}
+            : MemoryConfig{TensorMemoryLayout::INTERLEAVED, BufferType::L1};
+    auto tensor_layout = TensorLayout(DataType::UINT32, PageConfig(Layout::ROW_MAJOR), memory_config);
+    return TensorSpec(Shape{shape[0], shape[1]}, tensor_layout);
+}
+
+// DRAM tensor for one DM side of a DFB: one page per entry, or one page per block (block_pages). The flat host data
+// is the same either way.
 inline TensorSpec make_dfb_side_tensor_spec(
     uint32_t entry_size, uint32_t num_entries, bool block_pages, uint32_t block_size, DataType dtype) {
     if (!block_pages) {
@@ -258,6 +273,19 @@ struct M2SingleDFBParams {
     DFBAccessPattern pap = DFBAccessPattern::STRIDED;
     DFBAccessPattern cap = DFBAccessPattern::STRIDED;
     bool implicit_sync = false;
+    // Implicit sync for the DM consumer, when it differs from the producer's.
+    std::optional<bool> consumer_implicit_sync = std::nullopt;
+    // Where the in and out tensors live, and whether an L1 tensor is one shard on tensor_shard_core.
+    BufferType tensor_buffer_type = BufferType::DRAM;
+    bool tensor_sharded = false;
+    CoreCoord tensor_shard_core = CoreCoord(0, 0);
+    // The out tensor's own buffer type and sharding, when they differ from the in tensor's.
+    std::optional<BufferType> out_tensor_buffer_type = std::nullopt;
+    std::optional<bool> out_tensor_sharded = std::nullopt;
+    // Set either one when the host must keep the ring in page order although the DM sides have one page per entry.
+    // The value says whether that side must move one entry per NoC transaction.
+    std::optional<bool> producer_entry_transfers = std::nullopt;
+    std::optional<bool> consumer_entry_transfers = std::nullopt;
     uint32_t entry_size = 1024;
     uint32_t num_entries = 16;
     std::optional<uint32_t> num_entries_in_buffer = std::nullopt;  // override for ring pressure
@@ -269,6 +297,13 @@ struct M2SingleDFBParams {
     // Quasar only: run the Tensix producer / consumer side on trisc3 instead of trisc2 / trisc0.
     bool producer_on_trisc3 = false;
     bool consumer_on_trisc3 = false;
+    // An implicit-sync BLOCKED DM side's tensor holds one block per page even on a ring that could be bank-major.
+    bool block_pages = false;
+    // The DM producer also binds the out tensor, which it never uses.
+    bool producer_binds_out_tensor = false;
+    // Picks what the BLOCKED DM producer's implicit-sync read goes through: a PageView (DFB_TEST_PAGE_VIEW), the
+    // type-erased wrapper (DFB_TEST_ACCESSOR_WRAPPER), or the tensor accessor itself (empty).
+    std::string producer_endpoint_define;
 };
 
 inline uint32_t default_num_entries(uint32_t num_p, uint32_t num_c) {
@@ -403,21 +438,40 @@ inline void run_single_dfb_program_2_0(distributed::MeshDevice& mesh_device, con
     const TensorParamName IN_TENSOR{"in_tensor"};
     const TensorParamName OUT_TENSOR{"out_tensor"};
 
+    // Implicit-sync BLOCKED DM sides get one page per entry, so the ring should be bank-major unless an entry_transfers
+    // field is set. With block_pages or an end on trisc3, they get one page per block and the ring keeps page order.
+    const bool consumer_implicit = p.consumer_implicit_sync.value_or(p.implicit_sync);
+    const bool page_order = p.producer_entry_transfers.has_value() || p.consumer_entry_transfers.has_value();
+    const bool bank_major = p.implicit_sync && p.block_size > 1 && !p.block_pages && !page_order &&
+                            ((producer_blocked && p.producer_type == M2PorCType::DM) ||
+                             (consumer_blocked && p.consumer_type == M2PorCType::DM)) &&
+                            !p.producer_on_trisc3 && !p.consumer_on_trisc3;
+    const bool producer_block_pages = producer_blocked && p.implicit_sync && !bank_major && !page_order;
+    const bool consumer_block_pages = consumer_blocked && consumer_implicit && !bank_major && !page_order;
+    const auto side_tensor_spec = [&](BufferType buffer_type, bool sharded, bool block_pages) {
+        return buffer_type == BufferType::L1
+                   ? make_l1_tensor_spec(
+                         p.entry_size,
+                         entries_per_core,
+                         sharded ? std::optional<CoreCoord>(p.tensor_shard_core) : std::nullopt)
+                   : make_dfb_side_tensor_spec(
+                         p.entry_size, entries_per_core, block_pages, p.block_size, DataType::UINT32);
+    };
     // Only allocate (and bind) a DRAM tensor on the side that has a DM kernel.
     // Tensix producer reads from host-prefilled L1; Tensix consumer doesn't write DRAM.
     std::optional<MeshTensor> in_tensor;
     std::optional<MeshTensor> out_tensor;
     if (p.producer_type == M2PorCType::DM) {
         in_tensor = MeshTensor::allocate_on_device(
-            mesh_device,
-            make_dfb_side_tensor_spec(
-                p.entry_size, entries_per_core, producer_blocked && p.implicit_sync, p.block_size, DataType::UINT32));
+            mesh_device, side_tensor_spec(p.tensor_buffer_type, p.tensor_sharded, producer_block_pages));
     }
     if (p.consumer_type == M2PorCType::DM) {
         out_tensor = MeshTensor::allocate_on_device(
             mesh_device,
-            make_dfb_side_tensor_spec(
-                p.entry_size, entries_per_core, consumer_blocked && p.implicit_sync, p.block_size, DataType::UINT32));
+            side_tensor_spec(
+                p.out_tensor_buffer_type.value_or(p.tensor_buffer_type),
+                p.out_tensor_sharded.value_or(p.tensor_sharded),
+                consumer_block_pages));
     }
 
     DataflowBufferSpec dfb_spec{
@@ -442,7 +496,13 @@ inline void run_single_dfb_program_2_0(distributed::MeshDevice& mesh_device, con
         if (p.use_temporaries) {
             producer.compiler_options = {.defines = {{"DFB_TEST_TEMPORARIES", "1"}}};
         }
+        if (!p.producer_endpoint_define.empty()) {
+            producer.compiler_options = {.defines = {{p.producer_endpoint_define, "1"}}};
+        }
         producer.tensor_bindings = {{.tensor_parameter_name = IN_TENSOR, .accessor_name = "src_tensor"}};
+        if (p.producer_binds_out_tensor) {
+            producer.tensor_bindings.push_back({.tensor_parameter_name = OUT_TENSOR, .accessor_name = "unused_tensor"});
+        }
         producer.runtime_arg_schema = {.runtime_arg_names = {"chunk_offset", "entries_per_core"}};
     } else {
         // Tensix producer: num_threads must match num_producers so total credits
@@ -469,6 +529,7 @@ inline void run_single_dfb_program_2_0(distributed::MeshDevice& mesh_device, con
         producer.compile_time_args = {
             {"num_entries_per_producer", num_entries_per_producer},
             {"block_size", p.block_size},
+            {"entries_per_page", producer_block_pages ? p.block_size : 1u},
             {"implicit_sync", p.implicit_sync ? 1u : 0u}};
     } else {
         producer.compile_time_args = {
@@ -496,12 +557,13 @@ inline void run_single_dfb_program_2_0(distributed::MeshDevice& mesh_device, con
             consumer.compile_time_args = {
                 {"num_entries_per_consumer", num_entries_per_consumer},
                 {"block_size", p.block_size},
-                {"implicit_sync", p.implicit_sync ? 1u : 0u}};
+                {"entries_per_page", consumer_block_pages ? p.block_size : 1u},
+                {"implicit_sync", consumer_implicit ? 1u : 0u}};
         } else {
             consumer.compile_time_args = {
                 {"num_entries_per_consumer", num_entries_per_consumer},
                 {"blocked_consumer", is_all ? 1u : 0u},
-                {"implicit_sync", p.implicit_sync ? 1u : 0u}};
+                {"implicit_sync", consumer_implicit ? 1u : 0u}};
         }
         consumer.runtime_arg_schema = {.runtime_arg_names = {"chunk_offset", "entries_per_core"}};
     } else {  // Tensix consumer
@@ -539,7 +601,7 @@ inline void run_single_dfb_program_2_0(distributed::MeshDevice& mesh_device, con
             maybe_disable_implicit_sync(producer, p.implicit_sync, DFB);
         }
         if (p.consumer_type == M2PorCType::DM) {
-            maybe_disable_implicit_sync(consumer, p.implicit_sync, DFB);
+            maybe_disable_implicit_sync(consumer, consumer_implicit, DFB);
         }
     } else {
         // WH/BH: config_1xx pins (WH/BH has no implicit sync, so no disable knob needed).
@@ -639,6 +701,13 @@ inline void run_single_dfb_program_2_0(distributed::MeshDevice& mesh_device, con
         m2_writeshard_barrier_uint32(mesh_device, *in_tensor, input);
     }
 
+    // Checks the host's choice: block_banks is the DRAM bank count if the ring should be bank-major, else 1, and a side
+    // moves one entry per NoC transaction only if its entry_transfers field says so.
+    const auto dfb_impl = program.impl().get_dataflow_buffer(program.impl().get_dfb_handle(DFB.get()));
+    ASSERT_EQ(dfb_impl->block_banks, bank_major ? mesh_device.num_dram_channels() : 1);
+    EXPECT_EQ(dfb_impl->producer_entry_transfers, p.producer_entry_transfers.value_or(false));
+    EXPECT_EQ(dfb_impl->consumer_entry_transfers, p.consumer_entry_transfers.value_or(false));
+
     // For Tensix producer: host-prefill the DFB L1 ring with the input data so the
     // producer kernel (which only posts credits) has something for the consumer to read.
     //
@@ -653,12 +722,14 @@ inline void run_single_dfb_program_2_0(distributed::MeshDevice& mesh_device, con
     //            linear copy only works for a single producer; with P>1 it drains a P-way
     //            transpose of the input.
     //   BLOCKED: linear page order as well, so the ALL transpose is skipped for a BLOCKED producer.
+    //            In a bank-major ring each page then goes to the slot the ring keeps for it.
     if (p.producer_type == M2PorCType::TENSIX) {
         const uint32_t dfb_l1_addr =
             static_cast<uint32_t>(mesh_device.allocator()->get_base_allocator_addr(HalMemType::L1));
         const uint32_t wpe = p.entry_size / sizeof(uint32_t);
         const uint32_t ring_words = p.num_entries * wpe;
         std::vector<uint32_t> slice(ring_words, 0u);
+        const uint32_t block = std::max<uint32_t>(p.block_size, 1u);
         for (uint32_t prod = 0; prod < p.num_producers; ++prod) {
             for (uint32_t e = 0; e < num_entries_per_producer; ++e) {
                 const uint32_t page_id = e * p.num_producers + prod;
@@ -672,8 +743,9 @@ inline void run_single_dfb_program_2_0(distributed::MeshDevice& mesh_device, con
                 if (dst_slot >= p.num_entries) {
                     break;
                 }
+                const uint32_t ring_pos = ::dfb::bank_major_entry(block, dfb_impl->block_banks, dst_slot);
                 std::copy(
-                    input.begin() + page_id * wpe, input.begin() + (page_id + 1) * wpe, slice.begin() + dst_slot * wpe);
+                    input.begin() + page_id * wpe, input.begin() + (page_id + 1) * wpe, slice.begin() + ring_pos * wpe);
             }
         }
         slow_dispatch::WriteToL1(mesh_device, CoreCoord(0, 0), dfb_l1_addr, slice);
@@ -865,16 +937,18 @@ inline void run_a1_blocked_pipeline(
     uint32_t P,
     uint32_t block_size,
     uint32_t num_entries,
-    bool implicit = false) {
+    bool implicit = false,
+    bool block_pages = true) {
     if (mesh_device.arch() != ARCH::QUASAR) {
         GTEST_SKIP() << "M2 path is Quasar-only (Gen2Config)";
     }
     constexpr uint32_t entry_size = 2 * 32 * 32;  // bf16 tile = 2048 B
     const NodeCoord node{0, 0};
+    block_pages = block_pages && implicit;
 
     const auto tensor_spec = make_flat_dram_tensor_spec(entry_size, num_entries, DataType::BFLOAT16);
     auto in_tensor = MeshTensor::allocate_on_device(
-        mesh_device, make_dfb_side_tensor_spec(entry_size, num_entries, implicit, block_size, DataType::BFLOAT16));
+        mesh_device, make_dfb_side_tensor_spec(entry_size, num_entries, block_pages, block_size, DataType::BFLOAT16));
     auto out_tensor = MeshTensor::allocate_on_device(mesh_device, tensor_spec);
 
     const DFBSpecName DFB_IN{"dfb_in"};
@@ -911,6 +985,7 @@ inline void run_a1_blocked_pipeline(
     producer.compile_time_args = {
         {"num_entries_per_producer", num_entries / P},
         {"block_size", block_size},
+        {"entries_per_page", block_pages ? block_size : 1u},
         {"implicit_sync", implicit ? 1u : 0u}};
     producer.runtime_arg_schema = {.runtime_arg_names = {"chunk_offset", "entries_per_core"}};
 
@@ -960,6 +1035,10 @@ inline void run_a1_blocked_pipeline(
         .work_units = {wu},
     };
     Program program(mesh_device, spec);
+    // One DRAM page per tile on the implicit-sync BLOCKED producer makes the input ring bank-major.
+    const auto dfb_in_impl = program.impl().get_dataflow_buffer(program.impl().get_dfb_handle("dfb_in"));
+    EXPECT_EQ(dfb_in_impl->block_banks, implicit && !block_pages ? mesh_device.num_dram_channels() : 1);
+    EXPECT_FALSE(dfb_in_impl->producer_entry_transfers);
 
     ProgramRunArgs params;
     params.kernel_run_args = {
@@ -997,15 +1076,269 @@ inline void run_a1_blocked_pipeline(
     EXPECT_EQ(input, output) << label << " data mismatch (P=" << P << ")";
 }
 
+// Two DM BLOCKED readers, one per DRAM-interleaved operand -> Tensix matmul_block -> DM writer. With implicit sync and
+// more than one DRAM bank, a block with more tiles than banks is out of page order, so the matmul looks each tile up.
+inline void run_matmul_block_pipeline(
+    distributed::MeshDevice& mesh_device,
+    uint32_t rt,
+    uint32_t ct,
+    uint32_t kt,
+    uint32_t num_blocks,
+    bool implicit,
+    bool transpose = false,
+    uint32_t in0_tile_h = tt::constants::TILE_HEIGHT,
+    uint32_t in1_tile_w = tt::constants::TILE_WIDTH) {
+    if (mesh_device.arch() != ARCH::QUASAR) {
+        GTEST_SKIP() << "M2 path is Quasar-only (Gen2Config)";
+    }
+    // bf16 tiles: in0 is in0_tile_h x 32, in1 is 32 x in1_tile_w (tiny tiles when below 32), out is the product.
+    const Tile in0_tile({in0_tile_h, tt::constants::TILE_WIDTH});
+    const Tile in1_tile({tt::constants::TILE_HEIGHT, in1_tile_w});
+    const Tile out_tile({in0_tile_h, in1_tile_w});
+    const uint32_t in0_entry = 2 * in0_tile.get_tile_hw();
+    const uint32_t in1_entry = 2 * in1_tile.get_tile_hw();
+    const uint32_t out_entry = 2 * out_tile.get_tile_hw();
+    const NodeCoord node{0, 0};
+    const uint32_t in0_block = rt * kt;
+    const uint32_t in1_block = kt * ct;
+    const uint32_t out_block = rt * ct;
+    const uint32_t in0_tiles = num_blocks * in0_block;
+    const uint32_t in1_tiles = num_blocks * in1_block;
+    const uint32_t out_tiles = num_blocks * out_block;
+    const uint32_t banks = static_cast<uint32_t>(mesh_device.num_dram_channels());
+
+    auto in0_tensor = MeshTensor::allocate_on_device(
+        mesh_device, make_flat_dram_tensor_spec(in0_entry, in0_tiles, DataType::BFLOAT16));
+    auto in1_tensor = MeshTensor::allocate_on_device(
+        mesh_device, make_flat_dram_tensor_spec(in1_entry, in1_tiles, DataType::BFLOAT16));
+    auto out_tensor = MeshTensor::allocate_on_device(
+        mesh_device, make_flat_dram_tensor_spec(out_entry, out_tiles, DataType::BFLOAT16));
+
+    const DFBSpecName DFB_IN0{"dfb_in0"};
+    const DFBSpecName DFB_IN1{"dfb_in1"};
+    const DFBSpecName DFB_OUT{"dfb_out"};
+    const KernelSpecName READER0{"reader0"};
+    const KernelSpecName READER1{"reader1"};
+    const KernelSpecName WRITER{"writer"};
+    const KernelSpecName COMPUTE{"compute"};
+    const TensorParamName IN0_TENSOR{"in0_tensor"};
+    const TensorParamName IN1_TENSOR{"in1_tensor"};
+    const TensorParamName OUT_TENSOR{"out_tensor"};
+
+    // Each ring holds the whole stream.
+    DataflowBufferSpec dfb_in0{
+        .unique_id = DFB_IN0,
+        .entry_size = in0_entry,
+        .num_entries = in0_tiles,
+        .data_format_metadata = tt::DataFormat::Float16_b,
+        .tile_format_metadata = in0_tile,
+    };
+    DataflowBufferSpec dfb_in1{
+        .unique_id = DFB_IN1,
+        .entry_size = in1_entry,
+        .num_entries = in1_tiles,
+        .data_format_metadata = tt::DataFormat::Float16_b,
+        .tile_format_metadata = in1_tile,
+    };
+    DataflowBufferSpec dfb_out{
+        .unique_id = DFB_OUT,
+        .entry_size = out_entry,
+        .num_entries = out_tiles,
+        .data_format_metadata = tt::DataFormat::Float16_b,
+        .tile_format_metadata = out_tile,
+    };
+
+    // One reader per operand, so each reader binds only the tensor its DFB is filled from.
+    const auto make_reader = [&](const KernelSpecName& name,
+                                 const DFBSpecName& dfb,
+                                 const TensorParamName& tensor,
+                                 uint32_t block,
+                                 uint32_t tiles) {
+        auto reader = make_dm_kernel(name, "tests/tt_metal/tt_metal/test_kernels/dataflow/dfb_blocked_producer.cpp");
+        reader.dfb_bindings = {
+            {.dfb_spec_name = dfb,
+             .accessor_name = "out",
+             .endpoint_type = DFBEndpointType::PRODUCER,
+             .access_pattern = DFBAccessPattern::BLOCKED,
+             .block_size = block}};
+        reader.tensor_bindings = {{.tensor_parameter_name = tensor, .accessor_name = "src_tensor"}};
+        reader.compile_time_args = {
+            {"num_entries_per_producer", tiles},
+            {"block_size", block},
+            {"entries_per_page", 1u},
+            {"implicit_sync", implicit ? 1u : 0u}};
+        reader.runtime_arg_schema = {.runtime_arg_names = {"chunk_offset", "entries_per_core"}};
+        return reader;
+    };
+    auto reader0 = make_reader(READER0, DFB_IN0, IN0_TENSOR, in0_block, in0_tiles);
+    auto reader1 = make_reader(READER1, DFB_IN1, IN1_TENSOR, in1_block, in1_tiles);
+
+    auto compute =
+        make_compute_kernel(COMPUTE, "tests/tt_metal/tt_metal/test_kernels/compute/dfb_matmul_block_2_0.cpp");
+    compute.dfb_bindings = {
+        {.dfb_spec_name = DFB_IN0,
+         .accessor_name = "in0",
+         .endpoint_type = DFBEndpointType::CONSUMER,
+         .access_pattern = DFBAccessPattern::BLOCKED,
+         .block_size = in0_block},
+        {.dfb_spec_name = DFB_IN1,
+         .accessor_name = "in1",
+         .endpoint_type = DFBEndpointType::CONSUMER,
+         .access_pattern = DFBAccessPattern::BLOCKED,
+         .block_size = in1_block},
+        {.dfb_spec_name = DFB_OUT,
+         .accessor_name = "out",
+         .endpoint_type = DFBEndpointType::PRODUCER,
+         .access_pattern = DFBAccessPattern::STRIDED},
+    };
+    compute.compile_time_args = {
+        {"rt_dim", rt}, {"ct_dim", ct}, {"kt_dim", kt}, {"num_blocks", num_blocks}, {"transpose", transpose ? 1u : 0u}};
+
+    auto writer = make_dm_kernel(WRITER, "tests/tt_metal/tt_metal/test_kernels/dataflow/dfb_consumer_2_0.cpp");
+    writer.dfb_bindings = {
+        {.dfb_spec_name = DFB_OUT,
+         .accessor_name = "in",
+         .endpoint_type = DFBEndpointType::CONSUMER,
+         .access_pattern = DFBAccessPattern::STRIDED}};
+    writer.tensor_bindings = {{.tensor_parameter_name = OUT_TENSOR, .accessor_name = "dst_tensor"}};
+    writer.compile_time_args = {
+        {"num_entries_per_consumer", out_tiles}, {"blocked_consumer", 0u}, {"implicit_sync", implicit ? 1u : 0u}};
+    writer.runtime_arg_schema = {.runtime_arg_names = {"chunk_offset", "entries_per_core"}};
+
+    if (!implicit) {
+        disable_implicit_sync_for(reader0, DFB_IN0);
+        disable_implicit_sync_for(reader1, DFB_IN1);
+        disable_implicit_sync_for(writer, DFB_OUT);
+    }
+
+    WorkUnitSpec wu{.name = "wu", .kernels = {READER0, READER1, WRITER, COMPUTE}, .target_nodes = node};
+    ProgramSpec spec{
+        .name = "matmul_block_2_0",
+        .kernels = {reader0, reader1, writer, compute},
+        .dataflow_buffers = {dfb_in0, dfb_in1, dfb_out},
+        .tensor_parameters =
+            {
+                {.unique_id = IN0_TENSOR, .spec = in0_tensor.tensor_spec()},
+                {.unique_id = IN1_TENSOR, .spec = in1_tensor.tensor_spec()},
+                {.unique_id = OUT_TENSOR, .spec = out_tensor.tensor_spec()},
+            },
+        .work_units = {wu},
+    };
+    Program program(mesh_device, spec);
+
+    // The host's layout choice: with implicit sync each operand ring is bank-major and its block moves in one
+    // transaction per DRAM bank; with explicit sync both keep page order.
+    program.impl().finalize_dataflow_buffer_configs();
+    const auto in0_impl = program.impl().get_dataflow_buffer(program.impl().get_dfb_handle("dfb_in0"));
+    const auto in1_impl = program.impl().get_dataflow_buffer(program.impl().get_dfb_handle("dfb_in1"));
+    EXPECT_EQ(in0_impl->block_banks, implicit ? banks : 1u);
+    EXPECT_EQ(in1_impl->block_banks, implicit ? banks : 1u);
+    const bool in0_permuted = implicit && banks > 1 && in0_block > banks;
+    const bool in1_permuted = implicit && banks > 1 && in1_block > banks;
+
+    ProgramRunArgs params;
+    params.kernel_run_args = {
+        ProgramRunArgs::KernelRunArgs{
+            .kernel = READER0,
+            .runtime_arg_values =
+                MakeRuntimeArgsForSingleNode(node, {{"chunk_offset", 0u}, {"entries_per_core", in0_tiles}}),
+        },
+        ProgramRunArgs::KernelRunArgs{
+            .kernel = READER1,
+            .runtime_arg_values =
+                MakeRuntimeArgsForSingleNode(node, {{"chunk_offset", 0u}, {"entries_per_core", in1_tiles}}),
+        },
+        ProgramRunArgs::KernelRunArgs{
+            .kernel = WRITER,
+            .runtime_arg_values =
+                MakeRuntimeArgsForSingleNode(node, {{"chunk_offset", 0u}, {"entries_per_core", out_tiles}}),
+        },
+        ProgramRunArgs::KernelRunArgs{.kernel = COMPUTE},
+    };
+    params.tensor_args = {
+        {IN0_TENSOR, std::cref(in0_tensor)}, {IN1_TENSOR, std::cref(in1_tensor)}, {OUT_TENSOR, std::cref(out_tensor)}};
+    program.set_program_run_args(params);
+
+    // Inputs in [-1, 1] in face-major tile order, the order the device reads; the expected output uses the bf16 values.
+    const auto packed0 = tt::test_utils::generate_packed_uniform_random_vector<uint32_t, bfloat16>(
+        bfloat16(-1.0f), bfloat16(1.0f), in0_tiles * in0_tile.get_tile_hw(), /*seed=*/0);
+    const auto packed1 = tt::test_utils::generate_packed_uniform_random_vector<uint32_t, bfloat16>(
+        bfloat16(-1.0f), bfloat16(1.0f), in1_tiles * in1_tile.get_tile_hw(), /*seed=*/1);
+    const std::vector<float> in0_floats = tt::test_utils::bf16_to_floats(packed0);
+    const std::vector<float> in1_floats = tt::test_utils::bf16_to_floats(packed1);
+    slow_dispatch::WriteToBuffer(in0_tensor.mesh_buffer(), packed0);
+    m2_writeshard_barrier_uint32(mesh_device, in0_tensor, packed0);
+    slow_dispatch::WriteToBuffer(in1_tensor.mesh_buffer(), packed1);
+    m2_writeshard_barrier_uint32(mesh_device, in1_tensor, packed1);
+
+    LaunchProgram(mesh_device, std::move(program));
+
+    std::vector<uint32_t> output;
+    slow_dispatch::ReadFromBuffer(out_tensor.mesh_buffer(), output);
+    const std::vector<float> out_floats = tt::test_utils::bf16_to_floats(output);
+
+    // The matmul's transpose flag transposes each in1 tile, so the expected output uses in1 with every tile transposed.
+    std::vector<float> in1_expected = in1_floats;
+    if (transpose) {
+        ASSERT_EQ(in1_tile_w, tt::constants::TILE_WIDTH) << "matmul transposes only a full in1 tile";
+        for (uint32_t tile = 0; tile < in1_tiles; ++tile) {
+            const size_t off = tile * tt::constants::TILE_HW;
+            for (uint32_t row = 0; row < tt::constants::TILE_HEIGHT; ++row) {
+                for (uint32_t col = 0; col < tt::constants::TILE_WIDTH; ++col) {
+                    in1_expected[off + tt::test_utils::byte_tile_face_major_index(col, row)] =
+                        in1_floats[off + tt::test_utils::byte_tile_face_major_index(row, col)];
+                }
+            }
+        }
+    }
+    std::vector<float> expected;
+    expected.reserve(out_tiles * out_tile.get_tile_hw());
+    for (uint32_t b = 0; b < num_blocks; ++b) {
+        const std::vector<float> a(
+            in0_floats.begin() + b * in0_block * in0_tile.get_tile_hw(),
+            in0_floats.begin() + (b + 1) * in0_block * in0_tile.get_tile_hw());
+        const std::vector<float> bb(
+            in1_expected.begin() + b * in1_block * in1_tile.get_tile_hw(),
+            in1_expected.begin() + (b + 1) * in1_block * in1_tile.get_tile_hw());
+        const std::vector<float> e = tt::test_utils::make_expected_matmul(a, bb, rt, kt, ct, in0_tile_h, in1_tile_w);
+        expected.insert(expected.end(), e.begin(), e.end());
+    }
+    ASSERT_EQ(out_floats.size(), expected.size());
+    const std::string label = fmt::format(
+        "matmul_block rt={} ct={} kt={} blocks={} {}{} (in0 {}, in1 {})",
+        rt,
+        ct,
+        kt,
+        num_blocks,
+        implicit ? "implicit" : "explicit",
+        transpose ? " transposed" : "",
+        in0_permuted ? "bank-major" : "page order",
+        in1_permuted ? "bank-major" : "page order");
+    int argfail = -1;
+    const bool close = tt::test_utils::is_close_vectors<float>(
+        out_floats, expected, [](float a, float b) { return tt::test_utils::is_close(a, b, 0.05f, 0.2f); }, &argfail);
+    EXPECT_TRUE(close) << label << ": first mismatch at element " << argfail << " (tile "
+                       << argfail / static_cast<int>(out_tile.get_tile_hw()) << "): got "
+                       << out_floats[std::max(argfail, 0)] << " expected " << expected[std::max(argfail, 0)];
+    EXPECT_TRUE(tt::test_utils::check_pcc(out_floats, expected, 0.99)) << label << ": PCC below 0.99";
+}
+
 // 1 DM STRIDED producer -> P Tensix copy threads -> BLOCKED output ring -> C DM ALL consumers.
 // Thread p copies input tiles p, p+P, ... into whole output blocks, so output block g is the
 // (g / P)-th block packed by thread g % P. Every ALL consumer writes back the whole ring.
 inline void run_tensix_blocked_out_pipeline(
-    distributed::MeshDevice& mesh_device, uint32_t P, uint32_t C, uint32_t block_size, uint32_t num_entries) {
+    distributed::MeshDevice& mesh_device,
+    uint32_t P,
+    uint32_t C,
+    uint32_t block_size,
+    uint32_t num_entries,
+    bool implicit = false) {
     if (mesh_device.arch() != ARCH::QUASAR) {
         GTEST_SKIP() << "M2 path is Quasar-only (Gen2Config)";
     }
     TT_FATAL(num_entries % (P * block_size) == 0, "num_entries must be a whole number of blocks per producer");
+    TT_FATAL(
+        !implicit || num_entries % (C * block_size) == 0, "num_entries must be a whole number of blocks per consumer");
     constexpr uint32_t entry_size = 2 * 32 * 32;  // bf16 tile = 2048 B
     const NodeCoord node{0, 0};
 
@@ -1060,22 +1393,37 @@ inline void run_tensix_blocked_out_pipeline(
     };
     compute.compile_time_args = {{"per_core_tile_cnt", num_entries / P}};
 
-    // C DM ALL consumers: each drains every entry and writes every page.
+    // With explicit sync, C DM ALL consumers each write every page. With implicit sync, C DM BLOCKED consumers split
+    // the blocks (consumer c writes blocks c, c+C, ...), and the output is the same.
     auto consumer = make_dm_kernel(
-        CONSUMER, "tests/tt_metal/tt_metal/test_kernels/dataflow/dfb_consumer_2_0.cpp", static_cast<uint8_t>(C));
+        CONSUMER,
+        implicit ? "tests/tt_metal/tt_metal/test_kernels/dataflow/dfb_blocked_consumer.cpp"
+                 : "tests/tt_metal/tt_metal/test_kernels/dataflow/dfb_consumer_2_0.cpp",
+        static_cast<uint8_t>(C));
     consumer.dfb_bindings = {
         {.dfb_spec_name = DFB_OUT,
          .accessor_name = "in",
          .endpoint_type = DFBEndpointType::CONSUMER,
-         .access_pattern = DFBAccessPattern::ALL}};
+         .access_pattern = implicit ? DFBAccessPattern::BLOCKED : DFBAccessPattern::ALL,
+         .block_size = implicit ? block_size : 0u}};
     consumer.tensor_bindings = {{.tensor_parameter_name = OUT_TENSOR, .accessor_name = "dst_tensor"}};
-    // blocked_consumer is the ALL-pattern flag, not BLOCKED.
-    consumer.compile_time_args = {
-        {"num_entries_per_consumer", num_entries}, {"blocked_consumer", 1u}, {"implicit_sync", 0u}};
+    if (implicit) {
+        consumer.compile_time_args = {
+            {"num_entries_per_consumer", num_entries / C},
+            {"block_size", block_size},
+            {"entries_per_page", 1u},
+            {"implicit_sync", 1u}};
+    } else {
+        // blocked_consumer is the ALL-pattern flag, not BLOCKED.
+        consumer.compile_time_args = {
+            {"num_entries_per_consumer", num_entries}, {"blocked_consumer", 1u}, {"implicit_sync", 0u}};
+    }
     consumer.runtime_arg_schema = {.runtime_arg_names = {"chunk_offset", "entries_per_core"}};
 
     disable_implicit_sync_for(producer, DFB_IN);
-    disable_implicit_sync_for(consumer, DFB_OUT);
+    if (!implicit) {
+        disable_implicit_sync_for(consumer, DFB_OUT);
+    }
 
     WorkUnitSpec wu{.name = "wu", .kernels = {PRODUCER, CONSUMER, COMPUTE}, .target_nodes = node};
     ProgramSpec spec{
@@ -1088,6 +1436,10 @@ inline void run_tensix_blocked_out_pipeline(
         .work_units = {wu},
     };
     Program program(mesh_device, spec);
+    // The implicit-sync BLOCKED DM consumers write one DRAM page per tile, so the output ring is bank-major.
+    const auto dfb_out_impl = program.impl().get_dataflow_buffer(program.impl().get_dfb_handle("dfb_out"));
+    EXPECT_EQ(dfb_out_impl->block_banks, implicit ? mesh_device.num_dram_channels() : 1);
+    EXPECT_FALSE(dfb_out_impl->consumer_entry_transfers);
 
     ProgramRunArgs params;
     params.kernel_run_args = {
@@ -1138,10 +1490,12 @@ inline void run_a1_fanout_blocked_pipeline(
     uint32_t num_entries,
     bool implicit = false,
     DFBAccessPattern cap_in = DFBAccessPattern::BLOCKED,
-    DFBAccessPattern pap_in = DFBAccessPattern::BLOCKED) {
+    DFBAccessPattern pap_in = DFBAccessPattern::BLOCKED,
+    bool block_pages = true) {
     if (mesh_device.arch() != ARCH::QUASAR) {
         GTEST_SKIP() << "M2 path is Quasar-only (Gen2Config)";
     }
+    block_pages = block_pages && implicit && pap_in == DFBAccessPattern::BLOCKED;
     // RUN WITH TT_METAL_WATCHER=1: without watcher polling, C>1 Tensix consumers hit a multi-thread coherence race.
     if (!MetalContext::instance().rtoptions().get_watcher_enabled()) {
         GTEST_SKIP() << "A1 fan-out needs the watcher (TT_METAL_WATCHER=1): multi-thread coherence race";
@@ -1151,9 +1505,7 @@ inline void run_a1_fanout_blocked_pipeline(
 
     const auto tensor_spec = make_flat_dram_tensor_spec(entry_size, num_entries, DataType::BFLOAT16);
     auto in_tensor = MeshTensor::allocate_on_device(
-        mesh_device,
-        make_dfb_side_tensor_spec(
-            entry_size, num_entries, implicit && pap_in == DFBAccessPattern::BLOCKED, block_size, DataType::BFLOAT16));
+        mesh_device, make_dfb_side_tensor_spec(entry_size, num_entries, block_pages, block_size, DataType::BFLOAT16));
     auto out_tensor = MeshTensor::allocate_on_device(mesh_device, tensor_spec);
 
     const DFBSpecName DFB_IN{"dfb_in"};
@@ -1192,6 +1544,7 @@ inline void run_a1_fanout_blocked_pipeline(
         producer.compile_time_args = {
             {"num_entries_per_producer", num_entries},
             {"block_size", block_size},
+            {"entries_per_page", block_pages ? block_size : 1u},
             {"implicit_sync", implicit ? 1u : 0u}};
     } else {
         producer.compile_time_args = {{"num_entries_per_producer", num_entries}, {"implicit_sync", implicit ? 1u : 0u}};
@@ -1241,6 +1594,11 @@ inline void run_a1_fanout_blocked_pipeline(
         .work_units = {wu},
     };
     Program program(mesh_device, spec);
+    // One DRAM page per tile on an implicit-sync BLOCKED producer makes the input ring bank-major.
+    const auto dfb_in_impl = program.impl().get_dataflow_buffer(program.impl().get_dfb_handle("dfb_in"));
+    const bool bank_major = implicit && pap_in == DFBAccessPattern::BLOCKED && !block_pages;
+    EXPECT_EQ(dfb_in_impl->block_banks, bank_major ? mesh_device.num_dram_channels() : 1);
+    EXPECT_FALSE(dfb_in_impl->producer_entry_transfers);
 
     ProgramRunArgs params;
     params.kernel_run_args = {
