@@ -4950,6 +4950,14 @@ measured bank stream fell with the request size (576 B 19 GB/s, 1-2 KB 37, 2.3 K
   single 120-core chunk (pcm 7, pcn 10) 115.15, (pcm 8, pcn 10, 1 x 4) 115.58; an earlier run read 117.35 / 114.71 for
   the pick / the 120-core chunk. The 120-core chunk runs at 1.145 GHz against 1.20-1.23 for the 96-core ones; the
   differences are within the ±1-2 % run-to-run spread on this die, so the 2D planner is unchanged.
+- **The 75 W Galaxy contour, re-measured (round 4, item 4).** l70_wo_p1k: our 88-core 2D plan was priced at 0.859 GHz
+  and ran at 0.801 (Galaxy d05u08 and a08u02); tt's at 0.836-0.890. The cycle count was right (40.4 k priced, 40.5 k
+  measured): the clock was wrong. The 75 W record (a08u08, fw 19.16) had no point between 55 cores (0.900 GHz) and the
+  clamped 88-core one, and the contour interpolated across the gap. calibrate_clock on exabox bh-glx-110-a08u02 chip 0
+  (75 W, fw 19.17.1.0, job 257468) with 66 and 77 cores added: the probe sits on the 0.800 GHz clamp from 66 cores in
+  every precision (bf8 HiFi2 55 / 66 / 77 / 88: 0.864 / 0.799 / 0.799 / 0.800; bf16 HiFi2 from 55). GLX_DEFAULT and
+  die_contour.cpp carry the new record (clamped points stay measured points); calibrate_clock measures 66 / 77 from now on.
+  l70_wo_p1k is now priced at 0.800 GHz, 50.39 us (measured 50.42; tt on the same chip 52.95-53.15, so a win there).
 - **q27_gateup_p4k vs b87056f (round 3, item 5): no difference; the round-2 +3.5 % was the 10-call window locking.**
   The two trees run the same 2D program (prefill, interleaved weight). Interleaved A B B A over 8 passes, one fresh process
   per run (`fp_model/isr/isr_abba.sh`, `abba_stats.py`, data `fp_model/isr/out/abba/abba_gateup`, QB2 p04t01): 40-call
@@ -5820,6 +5828,17 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   the row input; once the column input empties the starved few cannot keep the door busy. port_phases shares a door
   input equally among its readers and caps a reader only by its issue loop (~54 B/cycle at 1728 B pieces): price
   per-router shares along each input's request tree and a reader cap bound by bytes in flight / round trip.
+  Round 4 (exabox Galaxies a08u02 / a07u*, 75 W; decode at 1.35 GHz; `fp_model/isr/out/c3*_exa75*`): the same on every
+  Galaxy die (q27_gateup c3 63.3-66.7 us vs c2 54.6). Per-reader progress stamps (the time each eighth of a reader's blocks
+  lands): bank 2's door-row readers get almost nothing for the first 24-44 us, in route order; bank 7's two off-row
+  readers on the same rows likewise until ~46 us. Only some banks' readers reading DRAM (the others skip their reads):
+  bank 2 alone 54.7, every bank but 2 55.0, {2, 6} 54.9, {2, 4 / 5 / 7} 54.8-54.9, {2, 6, 4 / 5 / 7} 54.8-55.6, {2, 4,
+  5, 7} 55.0, {2, 4, 5, 6, 7} 65.6: bank 2 slows only when bank 6 AND at least two of banks 4 / 5 / 7 stream. Bank 6's
+  door-row-9 readers' requests run east along row 9 (with bank 2's door-row requests, through bank 2's door router) and
+  then south down column 9 through doors 4 / 5 / 7. Bank 6's request VC forced to 0 / 1 / 2 / 3: 81.2 / 63.7 / 67.4 /
+  66.7 (bank 2's: 62.9-67.3): no VC map removes it. Reading: column 9's door backlogs back bank 6's requests up into row
+  9, which bank 2's row requests share; a request-network congestion chain, not a single-VC head-of-line. The 4-reader-
+  per-input request model (REQ_TREE) and REQ_HOL with door_vcs both fail to reproduce it (offline, not landed). Open.
 - **ISR-4: the swap variant with small strided pieces.** kv512_bf4 k2 swap (weights on NoC1) measures 10.89 vs 9.05
   unswapped and the model priced it 8.14 with REQ_A_RD on NoC1; NoC1 reads keep REQ_A_CYC 5 (no NoC1 measurement).
 
