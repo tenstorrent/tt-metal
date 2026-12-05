@@ -1255,3 +1255,38 @@ earlier in the same program); NCRISC waits, then releases the TRISC through a 1-
     than the scatter. The scatter (one pass over every key, plus the 1024-bin prefix per segment) therefore sits on
     the critical path in place of the plain pass and costs more than it. Stays off. Not explained: why B=16 32K pays
     +41 when B=16 4K pays +10.
+- QSA stage floor breakdown at 32K (paper; measured = qsa_bk flag-off phases, layer core list, latest core, µs from
+  kernel start; per chip, 512 GB/s DRAM, AICLK 1.35 GHz):
+
+  | part | B=8 (59 cores, NS 51) measured / floor | B=16 (43 cores, NS 43) measured / floor |
+  |---|---|---|
+  | prologue to barrier 1 (includes the wait for the qkv matvec's x) | 74 / - | 70 / - |
+  | compressed-key reads + score (barrier 1 -> score issued) | 35 / 32.8 | 99 / 65.5 |
+  | score FPU (4 tile matmuls per KC tile row at HiFi4, ~64 cycles each) | hidden / ~9 | hidden / ~18 |
+  | top-k (score issued -> selection in) | 62 / ~15 | 107 / ~30 |
+  | owner prologue part 2 (v / gates, hlp 0 at B=16) + barrier 2 | 5 / 0 | 24 / 0 |
+  | sparse attention gathers (2051 rows x 1 KB per user) | 48 / 32.8 | 122 / 65.6 |
+  | combine + output | 25 / ~3 | 26 / ~3 |
+  | stage | 251 / 66 | 448 / 131 |
+
+  - Compressed keys: cg = 8192 groups x 128 x bf16 = 2 MiB per user. At B=16 that is 33.5 MB, 780 KB per core, read
+    at an aggregate ~340 GB/s; at B=8 it is 16.8 MB at ~480 GB/s.
+  - Top-k: the owner's h1 -> h2 (the contributors' round-1 key pass and its histogram) is 25 µs at B=8 and 53 at
+    B=16. That is in proportion to keys per score core (1285 vs 3048): ~17.5 ns, ~24 cycles per key on the NCRISC.
+    The common path of that loop is ~6 instructions (load, mask, compare, branch), so the pass is load-latency
+    bound. Rounds 2 / 3 and the tie report are 4 + 4 µs; the selection lists 20.
+  - CPU proxy for the round-1 threshold bin (real 32K compressed keys of layers 3-39, qsa_cache_ref_32768.pt;
+    queries drawn as keys or random): 280-2100 keys of 8192 (median ~550, 7 %); after round 2, 1-6 keys. Round 3
+    and an approximate pre-filter have little left to save. The cost is the one full pass.
+  - Fix 1 (bound -20..-28 µs per layer at B=16 32K, -10..-12 at B=8 32K, i.e. -0.2..-0.28 ms/step at B=16; 1-2 h):
+    unroll the round-1 pass (and the extraction loop) 4-8 keys with the loads issued first, so the L1 load latency
+    overlaps. Target ~8-10 cycles per key. Exact, no protocol change. Then, if still pass-bound, split each
+    segment's keys between the NCRISC and the non-owner BRISC (two histograms merged by their touched lists;
+    another -10..-15 at B=16, 4-6 h).
+  - Fix 2 (bound -20..-40 µs per layer at B=16 32K; 6-8 h): start each user's gathers when its selection lands
+    (W4's selection-to-attention-core path, today B=1 only, for B>1). This takes the owner part 2 (22 µs) and
+    barrier 2 off the gather start. The gathers themselves run at ~275 GB/s against 512 (122 vs 66): with a
+    deeper KVR ring, a further -20..-30 at most.
+  - Not chosen: more score cores at B=16 (43 is every core the layer has free; 64 would cut the pass and the
+    reads by 1/3 but needs the GR / router placement to give up cores); a fused score + threshold pass (the
+    threshold needs every user's histogram first: it is the round trip it would remove, ~5 µs).
