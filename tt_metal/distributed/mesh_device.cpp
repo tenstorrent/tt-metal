@@ -167,43 +167,23 @@ MeshCoordinate compute_system_mesh_offset(const MeshDeviceView& view, const Syst
     TT_THROW("Failed to find offset for mesh device view");
 }
 
-// (mesh id, host rank) -> MPI rank, inverted from the control plane's global bindings.
-using RankOfBinding = std::map<std::pair<uint32_t, uint32_t>, int>;
-
-RankOfBinding invert_global_logical_bindings(const tt_fabric::ControlPlane& control_plane) {
-    RankOfBinding rank_of_binding;
-    for (const auto& [rank, binding] : control_plane.get_global_logical_bindings()) {
-        rank_of_binding[{*binding.first, *binding.second}] = *rank;
-    }
-    return rank_of_binding;
-}
-
-int owner_rank_of_chip(
-    const tt_fabric::ControlPlane& control_plane,
-    const RankOfBinding& rank_of_binding,
-    const tt_fabric::FabricNodeId& fabric_node_id) {
-    // Resolve through the topology mapper, the same source get_global_logical_bindings() is
-    // keyed against, so the two views cannot disagree about who owns a chip.
+int owner_rank_of_chip(const tt_fabric::ControlPlane& control_plane, const tt_fabric::FabricNodeId& fabric_node_id) {
+    // Resolve through the topology mapper, whose (mesh id, host rank) -> MPI rank lookup is what the control plane
+    // fills get_global_logical_bindings() from, so the two views cannot disagree about who owns a chip. That lookup
+    // throws for a host rank it cannot place.
     //
     // Note the chip id, not a coordinate: get_host_rank_for_chip converts to a parent-mesh
     // coordinate internally, while a caller's coordinate may be submesh-local. Callers resolve
     // their coordinate through their own mesh's get_fabric_node_id first, which is what makes the
     // lookup valid.
-    const auto host_rank =
-        control_plane.get_topology_mapper().get_host_rank_for_chip(fabric_node_id.mesh_id, fabric_node_id.chip_id);
+    const auto& topology_mapper = control_plane.get_topology_mapper();
+    const auto host_rank = topology_mapper.get_host_rank_for_chip(fabric_node_id.mesh_id, fabric_node_id.chip_id);
     TT_FATAL(
         host_rank.has_value(),
         "Cannot determine the rank owning chip {} of mesh {}: it has no host rank.",
         fabric_node_id.chip_id,
         *fabric_node_id.mesh_id);
-    auto it = rank_of_binding.find({*fabric_node_id.mesh_id, **host_rank});
-    TT_FATAL(
-        it != rank_of_binding.end(),
-        "Cannot determine the rank owning chip {} of mesh {}: host rank {} is not bound to any MPI rank.",
-        fabric_node_id.chip_id,
-        *fabric_node_id.mesh_id,
-        **host_rank);
-    return it->second;
+    return topology_mapper.get_mpi_rank_for_mesh_host_rank(fabric_node_id.mesh_id, *host_rank);
 }
 
 }  // namespace
@@ -1547,7 +1527,6 @@ const std::vector<int>& MeshDeviceImpl::coowner_ranks() const {
     }
 
     const auto& control_plane = metal_env().get_control_plane();
-    const auto rank_of_binding = invert_global_logical_bindings(control_plane);
 
     std::set<int> ranks;
     std::optional<uint32_t> fabric_mesh_id;
@@ -1571,7 +1550,7 @@ const std::vector<int>& MeshDeviceImpl::coowner_ranks() const {
             fabric_node_id.chip_id,
             coord_mesh_id);
 
-        ranks.insert(owner_rank_of_chip(control_plane, rank_of_binding, fabric_node_id));
+        ranks.insert(owner_rank_of_chip(control_plane, fabric_node_id));
     }
 
     coowner_ranks_ = ranks.size() <= 1 ? std::vector<int>{} : std::vector<int>(ranks.begin(), ranks.end());
@@ -1589,13 +1568,13 @@ int MeshDeviceImpl::owner_rank(const MeshCoordinate& coord) const {
         shape(),
         shape().dims());
     const auto fabric_node_id = get_fabric_node_id(coord);
-    const auto& control_plane = metal_env().get_control_plane();
-    const auto rank_of_binding = invert_global_logical_bindings(control_plane);
-    // The control plane binds no ranks in a single-process world, where this process drives every chip.
-    if (rank_of_binding.empty()) {
-        return *distributed::multihost::DistributedContext::get_current_world()->rank();
+    // A single-process world, where this process drives every chip. The control plane binds no MPI ranks then, and
+    // the topology mapper numbers them by host rank rather than by communicator.
+    const auto& world = distributed::multihost::DistributedContext::get_current_world();
+    if (*world->size() == 1) {
+        return *world->rank();
     }
-    return owner_rank_of_chip(control_plane, rank_of_binding, fabric_node_id);
+    return owner_rank_of_chip(metal_env().get_control_plane(), fabric_node_id);
 }
 
 const std::shared_ptr<distributed::multihost::DistributedContext>& MeshDeviceImpl::coowner_context() const {

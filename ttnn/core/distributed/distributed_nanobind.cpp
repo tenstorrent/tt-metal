@@ -1744,10 +1744,9 @@ void py_module(nb::module_& mod) {
             of, from this process's control plane and without communicating, so ranks need not
             call it together.
 
-            Ranks are numbered as in the current world (``distributed_context_get_rank``); in a
-            single-process job the answer is this process's rank. Split jobs
-            (``TT_RUN_SUBCONTEXT_ID``) are not translated: the answer comes from the control
-            plane's global bindings, which can number ranks differently there.
+            In a job that is not split into sub-contexts, the rank can be used as is in the
+            current communicator (the one ``distributed_context_get_rank`` reports on); in a
+            split job (``TT_RUN_SUBCONTEXT_ID``) it is not translated to that communicator's ranks.
 
             Experimental API; may change.
 
@@ -1759,7 +1758,8 @@ void py_module(nb::module_& mod) {
                 Rank: The owning rank.
 
             Raises:
-                RuntimeError: If ``mesh_coord`` is outside the mesh's shape.
+                RuntimeError: If ``mesh_coord`` has the wrong number of dimensions or is outside
+                    the mesh's shape.
         )doc");
     ttnn::pipeline_module::bind_blitz_decode_pipeline(m_experimental);
     ttnn::pipeline_module::bind_pipeline_builder(m_experimental);
