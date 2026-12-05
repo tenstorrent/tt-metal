@@ -127,9 +127,11 @@ sfpi_inline sfpi::vFloat u23_to_fp32(sfpi::vUInt x) {
     return sfpi::convert<sfpi::vFloat>(sfpi::as<sfpi::vMag>(x), sfpi::RoundMode::Nearest);
 }
 
+constexpr std::uint32_t MUL_INT32_CHUNK_MASK = 0x7ff;
+
 template <bool APPROXIMATION_MODE>
 inline void mul_int32_unary_init() {
-    sfpi::vConstIntPrgm0 = 0x7ff;
+    sfpi::vConstIntPrgm0 = MUL_INT32_CHUNK_MASK;
     sfpi::vConstFloatPrgm2 = 8388608.0f;  // 2**23
 }
 
@@ -143,8 +145,8 @@ inline void mul_int32_unary_init() {
 // Each partial sum is below 2^23, so adding 2^23 and taking the mantissa recovers it exactly.
 template <bool APPROXIMATION_MODE, int ITERATIONS>
 void calculate_mul_int32(std::uint32_t scalar) {
-    const sfpi::vFloat s0 = u23_to_fp32(scalar & 0x7ff);
-    const sfpi::vFloat s1 = u23_to_fp32((scalar >> 11) & 0x7ff);
+    const sfpi::vFloat s0 = u23_to_fp32(scalar & MUL_INT32_CHUNK_MASK);
+    const sfpi::vFloat s1 = u23_to_fp32((scalar >> 11) & MUL_INT32_CHUNK_MASK);
     const sfpi::vFloat s2 = u23_to_fp32(scalar >> 22);
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
@@ -160,9 +162,10 @@ void calculate_mul_int32(std::uint32_t scalar) {
         mid = x1 * s0 + mid;
         sfpi::vFloat low = x0 * s0 + sfpi::vConstFloatPrgm2;
 
+        // The shifts push the sign and exponent bits of mid and top past bit 31, so only low needs exman.
         sfpi::vUInt result = sfpi::exman(low);
-        result += sfpi::vUInt(sfpi::exman(mid)) << 11;
-        result += sfpi::vUInt(sfpi::exman(top)) << 22;
+        result += sfpi::as<sfpi::vUInt>(mid) << 11;
+        result += sfpi::as<sfpi::vUInt>(top) << 22;
         sfpi::dst_reg[0].mode<sfpi::DataLayout::U32>() = result;
         sfpi::dst_reg++;
     }
