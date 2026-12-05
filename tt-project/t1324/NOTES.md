@@ -83,3 +83,40 @@ Rule: /home/smarton/fasth3/private/head-dip-rate/RULE-RATE.txt (A1-A6). Result f
   2. `awk '/^D PER SEED/{p=1} /^STREAM PAIR/{p=0} p' table.txt | cut -c1-220 | head -n 60` and part 3's verdict line;
   3. ALIKE or FULL DUCKS MORE: `mid-euler-10` in `cells_unrunnable` (stop condition), hand off done with the
   message (stream row first, per seed, from this section); SMALL DUCKS MORE: chain c (command in Run 4823, later).
+
+## Run 4841 (06:32-07:00 PST 12-05): update of 06:25 PST (pose jump, sheets), chain b restarted, wait set up
+
+- Job 740 (b.1) ended exit 7 by plan after 506 s: "T1324 v1t: the test passed but the plan is not all kept
+  (v1t-ex4s-10-f8-lc-s42: 36 s needed, 29 s left): resumable"; post-job health gate all OK. It kept S-E, F-E and S-L
+  on 10 seeds. The chain then stopped itself falsely ("device fault after our job 740"): its fault grep matched a
+  pre-start HELD line (chip 13, a reset that had failed before our script ran). Fixed in `chain1324.sh`:
+  `device_fault_after` counts only log lines after "[Started at". The false stop file is kept as
+  `b.safety_stop.false-740`. Broker logs: use the `2026-12-05_*_<id>.log` glob (an old job shares id 740).
+- Chain b restarted detached (`state/runs/4841/chain1324b.{log,rc}`): b.2 = blx04 job 754 (F-L, 10 seeds),
+  submitted 06:35 PST, place 5 at 06:47 PST behind 741 (running), 750, 751-753; expected start about 07:35 PST.
+- D per seed 42..51 (export): S-E 18,7,0,0,1,0,0,15,0,2 = 3 of 10 (42,43,49); F-E all 0 = 0 of 10;
+  S-L 0,14,12,2,4,0,6,0,0,9 = 5 of 10 (43,44,46,48,51); F-L pending. Euler reads MORE OFTEN exactly at the line (+3).
+  With F-L <= 4 ducks: SMALL DUCKS MORE (pooled); F-L = 5: SMALL DUCKS MORE (weak, Euler alone); F-L >= 6: ALIKE.
+- Pose jump (update (a)): `pose1324.py` (commands pose, sheets, page, one, frame; run through `fasth3-cpu` with
+  `python_env/bin/python -I`). Rule additions A9 (first line, failed its own check) and A10 (detour measure X, Q;
+  jump at Q >= 0.40 and X >= 3.0) in RULE-RATE.txt, dated 06:39 and 06:40 PST, before any count. Check passed:
+  seed 44 of 3+1 LCM = JUMP (Q 0.73), seed 42 clean. Counts: served 1 of 10 (45, Q 0.55); 3+1 Euler 0 of 10
+  (45 near, Q 0.38): CLEAN; 3+1 LCM 1 of 10 (44): NOT CLEAN; F-E 0; S-E 1 (42): NOT CLEAN; S-L 1 (43): NOT CLEAN.
+  The chat's twitch clip is the LCM-step 3+1 (task 1316's recipe), not my rule's judged arm (Euler step).
+- Sheets (update (b)): `sheets/srv-s42..51.jpg`, `sheets/v1t-s42..51.jpg` in the private folder; AI looks in
+  `looks.json` (all 10 stream sheets; v1t seeds 42 and 43), shown on `pose.html` (linked from `index.html`).
+- HEAD10 note re-sent 06:50 PST with both counts per seed.
+- Wait: `after-b.sh` runs detached (`state/runs/4841/after1324b.{log,rc}`): after chain b's rc it re-makes table,
+  pose rows, sheets and pages, sends a `RATE:` note with the rate lines and the verdict, and starts chain c (M-E,
+  plan-c.txt, one job) only on SMALL DUCKS MORE with no device stop and under 5 jobs. Logs: `after-b.*.log`.
+
+### Next steps (next run)
+1. `tail -n 12 state/runs/4841/after1324b.log`; `grep -n "verdict of part 3" -B2 <private>/table.txt`.
+2. ALIKE or FULL DUCKS MORE: `mid-euler-10` goes to `cells_unrunnable` (stop condition); state the rule's sentence.
+   SMALL DUCKS MORE: read M-E's rate against S-E's (fix named at 3 seeds or more of 10 lower), its seconds per
+   clip and the step 4d rows; chain c state in `c.state`, its job id in `c.ran`.
+   OPEN (F-L incomplete): one more chain b job if the cap allows (jobs so far in `*.ran`), else say what is missing.
+3. Look at the v1t sheets with F-L (and M-E) for the flagged seeds, add the looks to `looks.json`, `pose1324.py page`.
+4. card-settings cell: CARD.txt in the private folder (done in run 4823); table-page: index.html + pose.html.
+5. Hand-off: stream pair's per-seed row first (duck and pose jump), then the rates, the verdict, the fix or the
+   rule's sentence, seconds and the gap to 8.0 s, what no person has watched; `ttp obligation receipt o497`.

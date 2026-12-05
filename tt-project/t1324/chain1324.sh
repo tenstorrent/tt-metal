@@ -39,8 +39,10 @@ ran_all() { cat $D/*.ran 2>/dev/null | sort -u | grep -c . || true; }
 device_fault_after() {
   local id=$1 L; sleep ${2:-20}
   L=$(ls -t /var/log/tt-device-broker/*_"$id".log 2>/dev/null | head -1)
-  if [ -n "$L" ] && grep -aqE 'fell off the PCIe bus|did NOT come back|did NOT verify healthy|power.cycl' "$L"; then
-    grep -aE 'fell off the PCIe bus|did NOT come back|did NOT verify healthy|power.cycl' "$L" | head -3; return 0; fi
+  # Only lines after the job started count: a hold before the start is another job's fault (job 740, 12-05:
+  # chip 13 left the bus in the broker's own fabric check while 740 waited; the chain stopped on that line).
+  if [ -n "$L" ] && awk '/^\[Started at/ { s = 1; next } s' "$L" | grep -aqE "$FAULTS"; then
+    awk '/^\[Started at/ { s = 1; next } s' "$L" | grep -aE "$FAULTS" | head -3; return 0; fi
   return 1
 }
 running_id() { tt-device-mcp status 2>/dev/null | awk '/^RUNNING/ { r = 1; next } /^QUEUED/ { r = 0 } r && $1 ~ /^[0-9]+$/ { print $1; exit }'; }

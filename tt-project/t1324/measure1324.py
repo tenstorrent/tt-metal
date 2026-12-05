@@ -449,6 +449,9 @@ def do_page():
            f"<p>Box blx04, tree {TREE}, device-side renders of the driver (no ToneHold, no export sharpen). "
            "Exports: x264 veryfast crf 17 mbtree=0 from the lossless frames. Rule: <a href=RULE-RATE.txt>RULE-RATE.txt</a>; "
            "table: <a href=table.txt>table.txt</a>, <a href=table.json>table.json</a>.</p>"]
+    if (X / "pose.html").exists():
+        out.append("<p><b>Pose jump at frames 1-2</b> (count per seed, one sheet per seed of frames 0-11 with an AI look): "
+                   "<a href=pose.html>pose.html</a>, <a href=pose.txt>pose.txt</a>.</p>")
     if (X / "table.txt").exists():
         out.append("<pre>" + html.escape((X / "table.txt").read_text()) + "</pre>")
 

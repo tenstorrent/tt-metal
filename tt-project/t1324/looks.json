@@ -1,0 +1,19 @@
+{
+ "_note": "AI looks at the sheets of frames 0-11 (tiles 320x240), task 1324 run 4841, 06:40-06:50 PST 2026-12-05. No person has watched these sheets.",
+ "srv": {
+  "42": "All three arms smooth: arms spread out, head rises. Clean (agrees with the measure and with the chat's look).",
+  "43": "All three arms smooth. Clean.",
+  "44": "Served and 3+1 Euler keep the arms out, smooth. 3+1 LCM drops the arms to the sides and the head sinks at frames 2-7; both come back at frames 8-11: the twitch the chat saw, on the LCM-step arm only (measure: Q 0.73, POSE JUMP).",
+  "45": "Served: the head sinks at frames 3-6 and the mouth closes, back up at frames 7-8, arms stay out (measure: POSE JUMP, Q 0.55; duck 14 px). 3+1 Euler: a milder version of the same (near the line, Q 0.38; duck 10 px). 3+1 LCM: smooth.",
+  "46": "All three arms smooth with the arms out; no twitch visible.",
+  "47": "All three arms smooth with the arms out; no twitch visible.",
+  "48": "All three arms smooth with the arms out; no twitch visible.",
+  "49": "All three arms smooth with the arms out; no twitch visible.",
+  "50": "All smooth; 3+1 LCM closes the mouth at frames 6-9 and reopens it at frame 10 (expression only).",
+  "51": "Served and 3+1 Euler smooth. 3+1 LCM keeps the eyes closed through frame 4 with the arms slightly lower at frames 2-4 (near the line, Q 0.38; duck 12 px by the rule); no arm drop visible at tile size."
+ },
+ "v1t": {
+  "42": "F-E smooth: arms out, head rises. S-E: the figure sinks and looks smaller at frames 2-5 with the eyes half shut, arms stay out; back up from frame 6 (measure: POSE JUMP; duck 18 px). S-L smooth.",
+  "43": "F-E smooth. S-E: arms stay out, a slight sink at frames 3-5 (duck 7 px), no arm drop. S-L: the arms drop to the sides and the head sinks at frames 2-8, the arms come back out at frames 9-11: a clear twitch (measure: POSE JUMP; duck 14 px)."
+ }
+}
