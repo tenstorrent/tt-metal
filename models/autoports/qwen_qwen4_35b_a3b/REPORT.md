@@ -161,6 +161,7 @@ fixed 03:35Z so run_cost.py can attribute items).
 - 05:22Z serve_b16 stopped at build by the new L1-overlap check (fb86d0a23f3): two L1 spans overlap on 32 cores in the B=16 GDN layer. Being diagnosed (real alias vs check error); B=16 serving waits, B=8 served meanwhile.
 
 ## Denied actions (recorded, not retried)
+- ~07:00Z the prefill agent's `kill` of its own obsolete devjob waiter (pf_xp_grh, queued 01:23Z, inline command so it cannot be made a no-op) was denied. Not retried by anyone; it will run ~30 min of obsolete timing when it wins the lock.
 - ~06:50Z the prefill agent's device job gdn_optests (ttnn chunk_gated_delta_rule unit tests, stock vs the TF32 state fix, run from the repo tree without a snapshot, PRIO=1) was denied by the permission system. Not retried. Consequence: the fix is not applied to the live ttnn tree; it is scoped to this model's own kernel copy instead.
 - `git commit --no-verify` (to stop pre-commit stashes wiping other agents' edits): denied as undermining oversight.
   Hooks kept; agents commit only their own paths with explicit `git add <files>`.
