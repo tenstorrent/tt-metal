@@ -86,3 +86,50 @@ Full lines: `/home/smarton/fasth3/private/lx-ref-dark/cpu/FWD1-CHECK.txt`. Numbe
   tt-project/t1296/chk1296.py` (own lock name: the task's fasth3-cpu lock is held by the running job).
 - auto1296 untouched; at 06:27 PST it was in forward 3 of 4. The "Next wake" steps above still hold; add to the final
   read: the latent rows against the device compare runs whose inputs differ (this section).
+
+## State at 19:30 PST 12-04 (run 4777): the 158-frame CPU clip is read, the 124-frame control still runs
+
+- auto1296 chose form a at 8 threads (FEASIBILITY.txt: a 27.3 h, b 15.7 h, c 3.5 h at 8 threads; a 51.0 h at 4 threads is over
+  the cap; each 187 GB). The 158-frame clip ended 13:31 PST 12-04 (exit 0), post1296.py wrote TABLE-CPU.txt, table-cpu.json,
+  index.html and frames/. The 124-frame control started 13:42 PST; at 19:23 PST it was in forward 3 of 4, block 26 of 50.
+  Expected end about 00:40 PST 12-05 (forwards about 23:15 PST, then decode and the read); the cap ends about 11:14 PST 12-05.
+- Rows (crf-17 exports; L, H, C; the five frames): CPU 158: 84.0, 160.8, 11.3; 118.0 / 74.9 / 75.5 / 75.7 / 75.6; all-frames
+  mean 78.8 (lossless frames: 83.9, 160.8, 11.3). Device job 574: 79.8, 170.8, 10.2; 76.6 / 81.4 / 80.0 / 80.4 / 80.5. Job 477:
+  78.7, 168.0, 9.9. Device 124 frames (job 561): 110.2, 193.8, 17.2; 114.8 / 115.4 / 110.3 / 106.8 / 103.6.
+- By RULE-CPU.txt (sha256 unchanged, checked): the 158-frame CPU clip is DIM TOO (L inside 71.8-87.8), highlights and colour
+  down. The rule reads length only once the 124-frame CPU control is at 103 or more: not yet run to its end.
+- Outside the rule (observation; `curve1296.py` writes CURVE-CPU.txt and curve-cpu.json in the cpu folder, every frame's mean
+  luma): the CPU clip starts at 118.0 (the pictures: 125.05), is under 103 from frame 8, 89.7 at frame 16, 77.2 at frame 24 and
+  flat at 74.6-75.8 from frame 32 to the end (frames 124-157: 75.5). The device clip of job 574 is 76.6 at frame 0 and 79.8-82.0
+  after; job 477 the same shape. The device's 124-frame clip (job 561) goes 114.8 to 103.6, a slow fall, never under 103.
+  So the settled level agrees (75.5 CPU, 80.4 device), but the CPU clip fades into it over about the first 24 frames while
+  the device is there from frame 0, and the CPU's dim part covers frames 24-157, not only the frames past 124.
+- Stills (an AI looked, no person): CPU frame 0 is bright and close to the first reference picture; frames 40-157 are a dark
+  store scene. The scene differs from the device clip on the right side (CPU: a sign panel with garbled text; device: plant
+  shelves), in line with the latent rows (forwards 1-4 DIFFERENT, PCC 0.773 / 0.766 / 0.787 / 0.796, rel L2 0.666 / 0.681 /
+  0.648 / 0.634) and with the inputs that differ (section above). Thumbnail luma agrees with the table (trust the numbers).
+- Card facts (copies saved 14:38 PST 12-03 under /home/smarton/fasth3/data/t1275/card-lightx2v-gh, -hf, -hf-api; pages
+  https://github.com/ModelTC/Minimax-H3-Turbo and https://huggingface.co/lightx2v/Minimax-h3-Turbo):
+  - README adapter table: the only Ref2VA row is "Ref2VA Turbo 4-step v0.1": 544p mixed aspect ratio, shift 12 / 3, 4 steps,
+    4 NFE. No row for the v1.0 768p ref2v file we run: it is only in the HF file list (ref2v_turbo_4step_v1.0_768p_bf16, also
+    8step v1.0 and v1.1 768p), commit "Release updated FL2V and REF2V BF16 and ComfyUI LoRAs" of 2026-10-20; no settings given.
+  - Workflow file video_minimax_h3_ref2v_lightx2v_turbo.json: v0.1 ComfyUI adapter at strength 1, MiniMaxH3SigmaShift 12 / 3,
+    BasicScheduler simple 4 steps, euler, three reference pictures, resize `match`, size from the selector at 16:9 and 1
+    megapixel (1344x768; the README's workflow table says 960x544, 0.5 megapixel). Length: the reference node's stored value
+    is 124, but its length input is linked to the formula max(5, round(a*24)) + (5 - ... % 17) % 17 fed by the "Float
+    (Duration)" box, which holds 10: 243 frames. The ComfyUI guide (l.54-56): duration defaults to 5 s, 24 FPS, frames
+    17n+5, so 5 s is 124 frames. Read from the file only; ComfyUI was not run. So "the workflow's 124 frames" is the guide's
+    default, not a limit the card states; no card row or workflow gives 158 frames (158 = 17*9+5 is a valid count).
+  - No second pass, upscaler or sparsity named for the Ref2VA adapter. No vendor claim on quality or speed is used here.
+  - What we run beside it: v1.0 768p bf16 (Diffusers form) at strength 1, shifts 12 / 3, 4 forwards, Euler, 1344x768, 124 and
+    158 frames, two reference pictures already 1344x768, our prompt, seed 44, official Diffusers pipeline on CPU in fp32.
+    Differences and reasons: v1.0 768p, not v0.1 (it is the file serving runs; the card has no row for it); 158 frames (the
+    length of the clip in question); Diffusers, not ComfyUI (the spec's authors' code); two pictures, not three (our case).
+- Final wake (auto1296 ended): `cat tt-project/state/runs/4710/auto1296.rc`, tail of auto1296.log; exit codes as in "Next
+  wake" above. Then: TABLE-CPU.txt's cpu124 rows and its control line; rerun curve1296.py (command in its header) for the
+  cpu124 curve; look at cpu124-f*.jpg in frames/; write the hand-off `done` with CR-V, CR-F, CR-R, CR-L, CR-P, CR-X inside
+  the first 1200 characters, `conclusion:`, cells rule, feasibility, cpu-run, read, `no_push`, `message` = the full answer.
+  Wording by the rule: control at 103 or more and 158 DIM TOO: the authors' code dims at 158 frames too (the rule's row for
+  that); control under 103: no reading about length, say both CPU clips are dim and that the rule stops there. Either way
+  add the curve observation, the latent rows as unexplained with inputs that differ, one seed, one case, an AI looked.
+  The blx04 job that would place the difference was named in run 4742's hand-off: do not file it again.
