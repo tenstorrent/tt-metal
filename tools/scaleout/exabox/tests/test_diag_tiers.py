@@ -262,24 +262,19 @@ class TestStageConfig(unittest.TestCase):
             '{"busbar_steps": [{"name": "p", "quiet_s": 0, "load": "part", "load_s": 5, "argv": ["chunk_load.py", "-x"]}]}'
         )
         self.assertEqual(cfg["busbar_steps"], (Step("p", 0, "part", 5, argv=("chunk_load.py", "-x")),))
-        # the shape knob needs galaxy/drop_shapes.py, which ships beside chunk_load.py
-        shaped = stage_config('{"busbar_parts": {"mode": "plain", "shape": "h3-replay", "trays": "2"}}')
-        self.assertIn("--shape", [a for st in shaped["busbar_steps"] for a in st.argv])
 
     def test_galaxy_dir_names_the_part_programs(self):
         with tempfile.TemporaryDirectory() as tmp:
             with self.assertRaises(ValueError):  # its programs are not there
                 stage_config(f'{{"galaxy_dir": "{tmp}", "busbar_parts": "plain"}}')
-            for f in ("ub0_repro.py", "chunk_load.py", "exalens_probe.py", "drop_shapes.py"):
+            for f in ("ub0_repro.py", "chunk_load.py", "exalens_probe.py"):
                 (Path(tmp) / f).write_text("")
             with self.assertRaises(ValueError):  # no readback programs
                 stage_config(f'{{"galaxy_dir": "{tmp}"}}')
             for f in ("chunk_sched.py", "numeric_report.py"):
                 (Path(tmp) / f).write_text("")
-            parts = '{"mode": "plain", "shape": "h3-replay", "trays": "2"}'
-            cfg = stage_config(f'{{"galaxy_dir": "{tmp}", "busbar_parts": {parts}}}')
+            cfg = stage_config(f'{{"galaxy_dir": "{tmp}", "busbar_parts": "plain"}}')
             self.assertEqual(cfg["galaxy_dir"], str(Path(tmp).resolve()))
-            self.assertIn("--shape", cfg["busbar_steps"][0].argv + cfg["busbar_steps"][1].argv)
             cwd = os.getcwd()
             try:  # a relative dir is made absolute: the parts run from tt_metal, not from here
                 os.chdir(Path(tmp).parent)
@@ -316,7 +311,6 @@ class TestStageConfig(unittest.TestCase):
             {"order": "qb,qb"},
             {"order": "a-b"},
             {"trays": "5"},
-            {"shape": "h3-replay"},
             {"order": "pv", "hook_s": {"PV": 240}},  # a typo would make pv a 0 s step
             {"hook_s": {"pv": 240}},
         ):

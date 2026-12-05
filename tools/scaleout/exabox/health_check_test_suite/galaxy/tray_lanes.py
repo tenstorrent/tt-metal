@@ -17,7 +17,7 @@ import contextlib
 import types
 
 TRAYS = (1, 2, 3, 4)
-# tray-drop shapes: with only(lanes) a part runs on some lanes. An op on an off lane runs nothing and
+# with only(lanes) a part runs on some lanes. An op on an off lane runs nothing and
 # keeps its first Lane argument's object (acc = add(acc, d) keeps that lane's counter); these return None there
 # instead, and an op whose Lane argument is None on a lane (an event recorded while it was off) skips that lane.
 OFF_NONE = {"record_event", "deallocate", "synchronize_device", "event_synchronize", "wait_for_event"}

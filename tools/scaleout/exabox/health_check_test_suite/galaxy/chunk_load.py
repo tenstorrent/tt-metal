@@ -291,14 +291,6 @@ ap.add_argument(
     "kernels; default every chip (FLEET_LOAD_TRAYS)",
 )
 ap.add_argument(
-    "--shape",
-    default=None,
-    help="tray-drop shape (drop_shapes.py: h3-replay, h3-cadence, "
-    "imbalance, weights, cold-full): per launch, each part runs only on the trays whose hi/lo state lists it",
-)
-ap.add_argument("--shape-tray", type=int, default=2, help="the tray the shape aims at (the repro BDF's tray, 1-4)")
-ap.add_argument("--shape-seed", type=int, default=3290, help="the shape's random phase seed (logged in its shape row)")
-ap.add_argument(
     "--variant",
     default=os.environ.get("FLEET_LOAD_VARIANT", ""),
     help=f"dev load variant (load_variant.py): comma list of {', '.join(lv.VARIANTS + tuple(lv.ALIASES))}; a WARNING on every chunk",
@@ -321,18 +313,6 @@ try:
     TRAYS = tl.parse_trays(a.trays)  # None: every chip, the one 4x8 mesh as before
 except ValueError as e:
     ap.error(str(e))
-SH = None  # the tray-drop shape, its part overrides applied before any tensor is made
-if a.shape:
-    import drop_shapes as ds
-
-    try:
-        SH = ds.Shape(a.shape, TRAYS or tl.TRAYS, a.shape_tray, a.shape_seed)
-    except ValueError as e:
-        ap.error(str(e))
-    if SH.per_tray() and not TRAYS:
-        ap.error(f"--shape {a.shape} runs parts on some trays only: it needs --trays (one submesh per tray)")
-    for k, v in ds.SHAPES[a.shape]["args"].items():
-        setattr(a, k, v)
 lead = a.lead_s
 chunks_s, _ = cs.schedule({"FLEET_CHUNK_MIN": a.chunk_min, "FLEET_GAP_S": str(a.gap_s)})
 parts = [p for p in a.parts.split(",") if p]
@@ -853,13 +833,8 @@ try:
     fell = {}
     FN = {"heavy": p_heavy, "h3": p_h3, "mm": p_mm, "sfpu": p_sfpu, "dram": p_dram, "pcie": p_pcie}
     ref, acc = {}, {}
-    # the in-run capture (numeric_capture.py); off under --trays and per-tray shapes (lanes, not one mesh) and
-    # without heavy
-    CAP = (
-        [nc.Ring(a.capture_ring)]
-        if a.capture_ring > 0 and "heavy" in parts and not TRAYS and not (SH and SH.per_tray())
-        else []
-    )
+    # the in-run capture (numeric_capture.py); off under --trays (lanes, not one mesh) and without heavy
+    CAP = [nc.Ring(a.capture_ring)] if a.capture_ring > 0 and "heavy" in parts and not TRAYS else []
     cap_prev, cap_n = {}, [0]  # (op, chip) -> counter at the last poll; events captured by this load (at most 4)
 
     def zeros_like(t):
@@ -1147,31 +1122,15 @@ try:
 
     nlaunch = [0]
 
-    sh_t0, sh_n = [None], {}  # --shape: the load's start (first launch), per tray launches at hi
-
     def launch():
         nb = 0
         nlaunch[0] += 1
         if SV["on"]:
             SV["rot"] = nlaunch[0] % len(nck.SFPU_OPS)  # one SFPU op per launch, in turn
-        on = None
-        if SH is not None:  # this launch's parts per tray, from the shape's state at this moment
-            sh_t0[0] = sh_t0[0] or time.time()
-            ts = time.time() - sh_t0[0]
-            for tr, x in SH.state(ts).items():
-                if x == "hi":
-                    sh_n[tr] = sh_n.get(tr, 0) + 1
-            on = SH.parts(ts, parts)
         for p in parts:
             if p == "pcie" and nlaunch[0] % max(a.pcie_every, 1):
                 continue  # --pcie-every: this launch has no PCIe write
-            if on is None:
-                check(p, FN[p]())
-            elif p in on:  # None: every loaded tray; else these trays' lanes only (lane order = TRAYS order)
-                with tl.only(None if on[p] is None else [TRAYS.index(t) for t in on[p]]):
-                    check(p, FN[p]())
-            else:
-                continue
+            check(p, FN[p]())
             nb += a.blocks if p == "h3" else 0
         return nb
 
@@ -1697,17 +1656,6 @@ try:
             row(event="rf", k=k, start=round(t4, 3), end=round(time.time(), 3), **gr)
 
     rw_rows = []
-    if SH is not None:
-        row(
-            event="shape",
-            shape=a.shape,
-            what=ds.SHAPES[a.shape]["what"],
-            why=ds.SHAPES[a.shape]["why"],
-            trays=list(SH.trays),
-            target_tray=a.shape_tray,
-            seed=a.shape_seed,
-            parts=parts,
-        )
     FP = (
         cs.FastPoll(
             os.path.join(os.path.dirname(a.rows) or ".", "fastpoll.txt"),
@@ -1769,13 +1717,6 @@ try:
         1 for r in rw_rows for c in r["chips"].values() if c.get("bad_checks") or c.get("bad_passes")
     )  # G3, G3b, N1, N2, N7: exit 4 too
     bad = nbad + nrw + LD
-    if SH is not None:
-        row(
-            event="shape_end",
-            shape=a.shape,
-            hi_launches={str(t): sh_n.get(t, 0) for t in SH.trays},
-            load_s=round(time.time() - (sh_t0[0] or time.time()), 1),
-        )
     row(
         event="end",
         launches=total,

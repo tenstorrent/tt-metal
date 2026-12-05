@@ -44,7 +44,7 @@ from pathlib import Path
 from dataclasses import dataclass, replace
 from typing import NamedTuple
 
-from diag.busbar import GALAXY_DIR, LOADS, READBACKS, hook_load, part_ok
+from diag.busbar import LOADS, READBACKS, hook_load, part_ok
 from diag.device_tests import BENCHES, DIDT_RUNNERS, PYTESTS, TESTS
 from diag.links import CABLE_PORTS, FAMILY_PORTS
 from diag.resets import RESET_FLAGS
@@ -185,8 +185,6 @@ PART_KNOBS = {
     "chunks": (str, "mix: chunk minutes, comma-separated (full: the last one is full's long chunk)"),
     "long_min": (int, "mix: minutes of full's last chunk (25)"),
     "qb_n": (int, "qb: clock-checked quiet + burst cycles (2)"),
-    "shape": (str, "mix: a tray-drop load shape (galaxy/drop_shapes.py); needs trays"),
-    "shape_tray": (int, "mix: the tray shape aims at (2)"),
     "hook_s": (dict, "each hook:<name> step's length in seconds, by name (0 if unset)"),
 }
 _NAME = re.compile(r"[A-Za-z0-9_]+")
@@ -212,15 +210,11 @@ def _knobs(over: dict) -> dict:
             raise ValueError(f"{k}: at least {lo} (got {ov[k]})")
     if ov.get("mm_throttle", 1) not in range(1, 6):
         raise ValueError(f"mm_throttle: 1-5 (got {ov['mm_throttle']})")
-    if ov.get("shape_tray", 2) not in range(1, 5):
-        raise ValueError(f"shape_tray: 1-4 (got {ov['shape_tray']})")
     for k in ("ops", "x_ops", "trays", "order", "chunks"):
         if k in ov:
             ov[k] = ov[k].replace(" ", "").strip(",")
             if not ov[k] and k != "x_ops":
                 raise ValueError(f"{k}: empty")
-    if "shape" in ov and "trays" not in ov:
-        raise ValueError("shape runs parts on some trays only: it needs trays")
     if "trays" in ov and not all(t in ("1", "2", "3", "4") for t in ov["trays"].split(",")):
         raise ValueError(f"trays: tray numbers 1-4, comma-separated (got {ov['trays']!r})")
     for k in ("ops", "x_ops"):
@@ -277,7 +271,6 @@ def parts_plan(mode: str, **over) -> tuple[Step, ...]:
     )
     env = {"TT_MM_THROTTLE_PERF": str(ov["mm_throttle"])} if "mm_throttle" in ov else None
     on_trays = ("--trays", ov["trays"]) if "trays" in ov else ()
-    shape = ("--shape", ov["shape"], "--shape-tray", str(ov.get("shape_tray", 2))) if "shape" in ov else ()
     burst = (
         "--heavy",
         "lofi_all",
@@ -302,7 +295,7 @@ def parts_plan(mode: str, **over) -> tuple[Step, ...]:
         return ("ub0_repro.py", "--load", "ub0", *burst, *extra, *quiet, *out)
 
     mins = ",".join(f"{c / 60:g}" for c in chunks)
-    mix = ("chunk_load.py", "--chunk-min", mins, *load("heavy,h3,mm,sfpu,dram,pcie"), *on_trays, *shape)
+    mix = ("chunk_load.py", "--chunk-min", mins, *load("heavy,h3,mm,sfpu,dram,pcie"), *on_trays)
     mix += ("--heavy-check-each", "1", "--heavy-cols-rotate", "512,511", "--rw-after", "1", "--rw-s", str(s(15)))
     mix += ("--rw-wall-s", str(rw), "--dbi-wall-s", str(dbi), "--l1-wall-s", str(l1), *(("--l1-full",) if full else ()))
     mix += ("--noc-wall-s", str(noc), "--rf-wall-s", str(rf), *rows)
@@ -658,10 +651,6 @@ def stage_config(text: str) -> dict:
                     for st in steps
                     if not part_ok(st.argv, gdir)
                 ]
-                if "shape" in knobs and not (Path(gdir or GALAXY_DIR) / "drop_shapes.py").is_file():
-                    bad.append(
-                        "busbar_parts shape (a galaxy_dir whose chunk_load.py runs --shape, with drop_shapes.py)"
-                    )
             except ValueError as e:
                 bad.append(f"busbar_parts {e}")
     bad += [] if cfg.get("known_dropped_tray") in (None, 1, 2, 3, 4) else ["known_dropped_tray (1-4)"]
