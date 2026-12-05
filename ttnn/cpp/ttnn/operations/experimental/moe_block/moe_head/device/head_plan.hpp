@@ -85,6 +85,14 @@ struct HeadShape {
     bool operator==(const HeadShape&) const = default;
 };
 
+// The x gather's and the reduce-scatter's port packet group (a port stages and flushes this many packets at a time):
+// what the port sender's fabric packet headers leave - kPacketHeadersPerRisc less the blocking, routing-exchange and
+// logits headers and, with a latent, a header a latent destination and the latent's "started" header - at most
+// kMaxPortGroup. Small packets want the larger group: at GLM-5.3's 6 KB payload 8 over 4 is -2% moe_head (4x4 carve
+// 10k), at 12 KB nothing.
+inline constexpr uint32_t kMaxPortGroup = 8;
+uint32_t port_group(const HeadShape& shape);
+
 // A layout of the head; ordered field by field (the planner's tie order).
 struct HeadLayout {
     uint32_t engine_rows = 0;
