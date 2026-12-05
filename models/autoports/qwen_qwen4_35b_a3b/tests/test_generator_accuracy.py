@@ -13,7 +13,9 @@ step (reload_inputs each step: the text token, not the sampled one) and the step
 
 --build decode (B 1, the long-context discriminator): prefill only --build-p0 tokens, build the rest of the prompt by
 teacher-forced decode (device sampling, no logits read, except at the reference positions), then score as above;
---dump-state PREFIX: the device state after the run (GDN conv / S per layer, QSA tensors, page table).
+--dump-state PREFIX: the device state after tokens 0 .. p0 - 1 (prefill-built: right after the prefill; decode-built:
+after the step at p0 - 1), before the scored decode steps (GDN conv / S per layer, QSA tensors, page table);
+--dump-only stops there.
 
 --B 1: one row per case, cases one after another (slot 0). --B > 1 (mixed lengths): row i runs case
 cases[i % len(cases)] with its prompt extended by 37 * (i // len(cases)) text tokens, all rows decoded together;
@@ -98,7 +100,7 @@ def prefill_row(gen, B, row, slot, end):
     return lg
 
 
-def run_batch(gen, B, rows, build_p0=None):
+def run_batch(gen, B, rows, build_p0=None, dump=None, dump_only=False):
     """rows: {slot: Row} -> teacher-forced decode until every row reaches its text end.
     build_p0 (--build decode): prefill only the first build_p0 tokens, then build the context up to p0 by teacher-forced
     decode with device sampling (no logits read) except at the reference positions (host logits, recorded); from
@@ -111,6 +113,10 @@ def run_batch(gen, B, rows, build_p0=None):
         else:
             lg = prefill_row(gen, B, r, s, r.p0)
             r.record(r.p0 - 1, lg.float().reshape(-1))
+    if dump and not build_p0:  # prefill-built: the state after tokens 0 .. p0 - 1, before any decode step
+        dump_state(gen, rows, dump)
+        if dump_only:
+            return
     tp = time.time() - t0
     pt = torch.zeros(B, MAXB, dtype=torch.int32)
     for s, r in rows.items():
@@ -136,6 +142,11 @@ def run_batch(gen, B, rows, build_p0=None):
             if lg is not None:
                 rows[s].record(p, lg[s].float())
             cur[s] = p + 1
+        if dump and build_p0 and all(cur[s] == rows[s].p0 for s in live):  # decode-built: after tokens 0 .. p0 - 1
+            dump_state(gen, rows, dump)
+            dump = None
+            if dump_only:
+                return
         if steps < 3:  # teacher forcing relies on the head shifting the FED token into the n-gram context
             dev = gen.state.decode.get(0)
             for s, p in live.items():
@@ -179,7 +190,8 @@ def main():
                     help="decode: the prompt context is built by teacher-forced decode after a --build-p0 prefill "
                     "(B 1; the long-context discriminator: decode-built vs prefill-built state)")  # fmt: skip
     ap.add_argument("--build-p0", type=int, default=16)
-    ap.add_argument("--dump-state", default=None, help="after the run: .pt of the device state (B 1, slot 0): GDN "
+    ap.add_argument("--dump-only", action="store_true", help="stop each case after its --dump-state (no scoring)")
+    ap.add_argument("--dump-state", default=None, help="a .pt of the device state after tokens 0 .. p0 - 1 (B 1, slot 0): GDN "
                     "conv / S per layer (chip 0), QSA tensors per layer (every chip) + the page table")  # fmt: skip
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
@@ -211,9 +223,16 @@ def main():
                 ext = (i // len(cases)) * a.stride if B > 1 else 0
                 # host RAM: the first row of a case records every position, the others every 16th (+ their prefill's)
                 rows[i] = Row(c, ids, pos, min(p0 + ext, len(ids) - 2), alloc, sub=1 if i < len(cases) else 16)
-            run_batch(gen, B, rows, build_p0=a.build_p0 if a.build == "decode" else None)
-            if a.dump_state:
-                dump_state(gen, rows, f"{a.dump_state}_{bcases[0]}.pt")
+            run_batch(
+                gen,
+                B,
+                rows,
+                build_p0=a.build_p0 if a.build == "decode" else None,
+                dump=f"{a.dump_state}_{bcases[0]}.pt" if a.dump_state else None,
+                dump_only=a.dump_only,
+            )
+            if a.dump_only:
+                continue
             for c in dict.fromkeys(bcases):
                 rs = [r for r in rows.values() if r.case == c]
                 seen, P, L = set(), [], []
