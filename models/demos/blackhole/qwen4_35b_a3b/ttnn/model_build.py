@@ -214,9 +214,14 @@ def qsa_weights_from_files(cfg: Qwen4Config, unit: Unit, chip: int):
     d = QsaDims.from_config(cfg)
     qh, kvh = d.query_heads // 2, d.kv_heads // 2
     qw, kvw, iw = qh * d.head_dim, kvh * d.head_dim, (d.index_query_heads + 1) * d.index_head_dim
-    m = unit.torch("qsa_qkvgi", chip).float().reshape(d.hidden_size, -1).t()  # [5248, 2048] rows [q|gate|k|v|iq|ik]
-    q, g, k, v, ix = m.split([qw, qw, kvw, kvw, iw])
-    qg = torch.stack([q.reshape(qh, d.head_dim, -1), g.reshape(qh, d.head_dim, -1)], 1).reshape(2 * qw, -1)
+    if (
+        unit.entry("qsa_qkvgi")["meta"]["qsa_order"] != "chain"
+    ):  # wconv2: the file IS the chain's merged-projection order
+        raise ValueError("qsa_qkvgi must be converted with qsa_order='chain' (recipe qsa v2)")
+    m = (
+        unit.torch("qsa_qkvgi", chip).float().reshape(d.hidden_size, -1).t()
+    )  # [5248, 2048] rows [iq|ik|q+gate per head|k|v]
+    ix, qg, k, v = m.split([iw, 2 * qw, kvw, kvw])
     gam = lambda n: unit.torch(n, chip).float().reshape(-1) - 1.0  # noqa: E731
     bf = lambda t: t.contiguous().bfloat16()
     return QsaWeights(
