@@ -114,6 +114,10 @@ class QsaPrefill:
         #                     the selection bits all-gathered, every chip the whole mask from them; default: every chip
         #                     scores and selects every row (the indexer is replicated: 4x the work)
         self.split = os.environ.get("QSA_PF_SPLIT", "0") == "1"
+        #   QSA_PF_FIXED_MM=1 (opt-in until device-validated) the projection / o_proj matmuls with one program config
+        #                     whose K blocking does not depend on the row count: every row's result is the same for any
+        #                     chunking / bucket (ttnn.linear's own choice depends on M: chunked != one-shot by 1 ulp)
+        self.fixed_mm = os.environ.get("QSA_PF_FIXED_MM", "0") == "1"
         # timing bounds only (wrong outputs): {"selt_phase": bit 0 no selection, bit 1 no mask tiles; "sdpa": "causal"
         # (is_causal, no mask) | "nomask_full" (no mask, not causal)}
         self.bound = bound or {}
@@ -151,6 +155,19 @@ class QsaPrefill:
         # allocated here (before any decode trace capture), not lazily inside a call: persistent tensors only
         self._dummy_t = self._rep(torch.zeros(1, 16, dtype=torch.int32), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
         self.prof = None  # {} -> per-section device time (synchronizes between sections: timing runs only)
+
+    def _mm_cfg(self, M, N):
+        """matmul program config with a row-count independent K order (in0_block_w 2 tiles, l1 accumulation)"""
+        Mt, Nt = M // 32, N // 32
+        pcn = -(-Nt // self.gx)
+        pcm = -(-Mt // self.gy)
+        obh = max(d for d in (1, 2, 4) if pcm % d == 0) if pcm < 4 else 4
+        pcm = rup(pcm, obh)
+        sbw = max(d for d in (1, 2, 3, 4) if pcn % d == 0)
+        return ttnn.MatmulMultiCoreReuseMultiCastProgramConfig(
+            compute_with_storage_grid_size=ttnn.CoreCoord(self.gx, self.gy), in0_block_w=2, out_subblock_h=1,
+            out_subblock_w=sbw, out_block_h=obh, out_block_w=pcn, per_core_M=pcm, per_core_N=pcn,
+            transpose_mcast=False, fused_activation=None)  # fmt: skip
 
     def _mark(self, name):
         if self.prof is None:
@@ -591,7 +608,13 @@ class QsaPrefill:
         w_proj, w_o = self._fill_from_decode(L) if L in self.dsrc else (W["proj"], W["o"])
         if L in self.dsrc:
             self._mark("weight gather (decode copy)")
-        xw = ttnn.linear(x, w_proj, dtype=FP32, compute_kernel_config=self.ck_mm)  # [1, 1, Sp, 3200]
+        xw = ttnn.linear(
+            x,
+            w_proj,
+            dtype=FP32,
+            compute_kernel_config=self.ck_mm,
+            program_config=self._mm_cfg(Sp, C_END) if self.fixed_mm else None,
+        )  # [1, 1, Sp, 3200]
         if dbg is not None:
             dbg["xw"] = xw
         ik = ttnn.slice(xw, (0, 0, 0, C_IK), (1, 1, Sp, C_END))
@@ -729,7 +752,15 @@ class QsaPrefill:
             o = ttnn.mul(ttnn.typecast(o, FP32), ttnn.slice(gate, (0, 0, c0, 0), (1, 4, c0 + n, 256)))
             o = ttnn.typecast(o, BF16)
             o = ttnn.concat([ttnn.slice(o, (0, h, 0, 0), (1, h + 1, n, 256)) for h in range(4)], dim=3)  # [1,1,n,1024]
-            outs.append(ttnn.linear(o, w_o, dtype=BF16, compute_kernel_config=self.ck_mm))
+            outs.append(
+                ttnn.linear(
+                    o,
+                    w_o,
+                    dtype=BF16,
+                    compute_kernel_config=self.ck_mm,
+                    program_config=self._mm_cfg(n, 2048) if self.fixed_mm else None,
+                )
+            )
             self._mark("gate + o_proj")
         return outs[0] if len(outs) == 1 else ttnn.concat(outs, dim=2)
 

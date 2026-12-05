@@ -658,7 +658,9 @@ def run_time(ttnn, mesh, args):
                     ("all kernels, bf16 tile mask", dict(mask_bf8=False)),
                     ("all kernels (prologue, score, bf8 tile mask)", dict()),
                     ("all kernels, rows NOT split across chips", dict(nosplit=True)),
-                    ("all kernels, rows split across chips (QSA_PF_SPLIT)", dict(split=True))]  # fmt: skip
+                    ("all kernels, rows split across chips (QSA_PF_SPLIT)", dict(split=True)),
+                    ("all kernels, fixed matmul config (QSA_PF_FIXED_MM)", dict(fixed_mm=True)),
+                    ("all kernels, split + fixed matmul config", dict(split=True, fixed_mm=True))]  # fmt: skip
         variants += [(f"all kernels, SDPA chunks {qk}", dict(sdpa_chunks=qk)) for qk in args.sdpa_chunks]
         if args.bounds:  # timing bounds (outputs wrong): which part of select + mask / SDPA costs what
             variants += [("BOUND selt: no selection (mask tiles only)", dict(bound={"selt_phase": 1})),
@@ -673,11 +675,12 @@ def run_time(ttnn, mesh, args):
             variants = [v for v in variants if "RM mask" not in v[0] and "bf16 tile mask" not in v[0]]
         if args.bounds_only:
             variants = [v for v in variants if v[0].startswith("BOUND") or v[0].startswith("all kernels (")
-                        or "split across" in v[0]]  # fmt: skip
+                        or "split" in v[0] or "fixed matmul" in v[0]]  # fmt: skip
         for name, kw in variants:
             try:
                 kw = dict(kw)
                 nosplit, split = kw.pop("nosplit", False), kw.pop("split", False)
+                fixed_mm = kw.pop("fixed_mm", False)
                 if kw.pop("decode_w", False):
                     # built only for this variant: the decode builders hold L1 buffers (parked during prefill in the
                     # generator) that clash with the 32K selection CB; the gather cost does not depend on S
@@ -688,6 +691,7 @@ def run_time(ttnn, mesh, args):
                     kw["dense_src"] = {3: decode_matvecs(ttnn, mesh, hw)}
                 qp = QsaPrefill(mesh, st, layers=[3], host_w={3: hw}, **kw)
                 qp.split = (qp.split or split) and not nosplit
+                qp.fixed_mm = qp.fixed_mm or fixed_mm
                 qp(3, xd, slot=0, pos0=0, S=S)  # compile / L1 fit check
             except Exception as e:  # noqa: BLE001  (a variant that does not fit is reported, the others still run)
                 print(f"S={S} [{name}]: FAILED to run: {str(e).splitlines()[0][:200]}")
