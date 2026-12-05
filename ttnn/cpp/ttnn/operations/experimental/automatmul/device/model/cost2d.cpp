@@ -46,7 +46,7 @@ constexpr double C_BLK_FB_4 = 75.0, C_NOCW = 100.0, C_REM_SWITCH = 60.0;
 constexpr uint32_t IN0_PFCAP = 32, IN0_PFMIN = 48;
 constexpr double DRAM_CYC_PER_B = 0.022, NOC_CYC_PER_B = 0.011, MC_COL_RX = 18.0;
 constexpr double RTT_W_DRAM_CYC = 389.0, C_WPG = 48.0, WR_DOOR_CYC = 45.8;  // ISR-7 (_cost2d C)
-constexpr double WR_LINK_CYC = 41.0;  // ISR-7a (_cost2d C): the busiest output link, cycles per 2 KB page
+constexpr double WR_FLIT_CYC = 2048.0 / 64.0 + 1.0;  // ISR-7d (_cost2d C): a 2 KB page passing through a link
 constexpr double RELOAD_D16_SAVE = 113.0;                                  // ISR-7 (_cost2d C)
 // AMM_2D_OUT_LINKS (_cost2d C["OUT_LINKS"], default 1; 0 = the writer table, an A/B hook read once)
 inline bool out_links() {
@@ -794,7 +794,7 @@ std::pair<double, Terms> simulate(
         wr = std::max(wr, avail) + w;
     }
     double span = std::max({wr, C_end.back(), avail});
-    if (out_door > 0.0) {  // ISR-7: the busiest door at WR_DOOR_CYC, the busiest link at WR_LINK_CYC per page (ISR-7a)
+    if (out_door > 0.0) {  // ISR-7: the busiest door or link paces the writes (out_write_cycles, ISR-7d)
         span = std::max(span, last_start + per_sub + p_act + out_door);
     }
     const double rho_new = std::min(1.0, rd_busy0 / std::max(1e-9, stream0v));
@@ -1150,11 +1150,13 @@ std::vector<std::pair<double, Cfg>> bounded_candidates(
 
 }  // namespace
 
-std::pair<int64_t, int64_t> out_write_loads(
+// ISR-7d (_cost2d.out_write_loads): (busiest door's pages, (eject, pass-through) pages of every NoC link)
+const std::pair<int64_t, std::vector<std::pair<int64_t, int64_t>>>& out_write_loads(
     uint32_t Mt, uint32_t Nt, uint32_t pcm, uint32_t pcn, bool tr, uint32_t nt0, uint32_t Nt_out, uint32_t perm,
     const std::vector<int>& phys_x) {
     using Key = std::tuple<uint32_t, uint32_t, uint32_t, uint32_t, bool, uint32_t, uint32_t, uint32_t, std::vector<int>>;
-    static std::map<Key, std::pair<int64_t, int64_t>> cache;
+    using Val = std::pair<int64_t, std::vector<std::pair<int64_t, int64_t>>>;
+    static std::map<Key, Val> cache;
     static std::mutex mu;
     const Key key{Mt, Nt, pcm, pcn, tr, nt0, Nt_out, perm, phys_x};
     {
@@ -1163,7 +1165,7 @@ std::pair<int64_t, int64_t> out_write_loads(
             return it->second;
         }
     }
-    std::map<noc::Link, int64_t> load;
+    std::map<noc::Link, int64_t> door, ej, ps;
     const uint32_t nbx = uint32_t(cdiv(Nt, pcn)), nby = uint32_t(cdiv(Mt, pcm));
     for (uint32_t by = 0; by < nby; ++by) {
         for (uint32_t bx = 0; bx < nbx; ++bx) {
@@ -1182,37 +1184,56 @@ std::pair<int64_t, int64_t> out_write_loads(
                     continue;
                 }
                 const noc::XY d = EP[b];
-                load[noc::Link::ej(nc, d)] += hist[b];  // the door
+                door[noc::Link::ej(nc, d)] += hist[b];
                 for (const auto& l : noc::route(nc, src, d)) {
                     if (l.kind == noc::Link::Hop && l.noc == nc) {
-                        load[l] += hist[b];
+                        (l.b == d ? ej : ps)[l] += hist[b];  // the link ends at the page's door node: an eject page
                     }
                 }
             }
         }
     }
-    std::pair<int64_t, int64_t> mx{0, 0};  // (busiest door, busiest link)
-    for (const auto& [l, v] : load) {
-        auto& m = l.kind == noc::Link::Hop ? mx.second : mx.first;
-        m = std::max(m, v);
+    Val v{0, {}};
+    for (const auto& [l, n] : door) {
+        v.first = std::max(v.first, n);
+    }
+    std::map<noc::Link, std::pair<int64_t, int64_t>> lk_;
+    for (const auto& [l, n] : ej) {
+        lk_[l].first = n;
+    }
+    for (const auto& [l, n] : ps) {
+        lk_[l].second = n;
+    }
+    for (const auto& [l, p] : lk_) {
+        v.second.push_back(p);
     }
     std::lock_guard<std::mutex> lk(mu);
-    cache.emplace(key, mx);
-    return mx;
+    return cache.emplace(key, std::move(v)).first->second;
 }
 
 int64_t out_write_pages(
     uint32_t Mt, uint32_t Nt, uint32_t pcm, uint32_t pcn, bool tr, uint32_t nt0, uint32_t Nt_out, uint32_t perm,
     const std::vector<int>& phys_x) {
-    const auto [d, l] = out_write_loads(Mt, Nt, pcm, pcn, tr, nt0, Nt_out, perm, phys_x);
-    return std::max(d, l);
+    const auto& [d, links] = out_write_loads(Mt, Nt, pcm, pcn, tr, nt0, Nt_out, perm, phys_x);
+    int64_t mx = d;
+    for (const auto& [e, p] : links) {
+        mx = std::max(mx, e + p);
+    }
+    return mx;
 }
 
 double out_write_cycles(
     uint32_t Mt, uint32_t Nt, uint32_t pcm, uint32_t pcn, bool tr, uint32_t nt0, uint32_t Nt_out, uint32_t perm,
     const std::vector<int>& phys_x) {
-    const auto [d, l] = out_write_loads(Mt, Nt, pcm, pcn, tr, nt0, Nt_out, perm, phys_x);
-    return std::max(double(d) * C::WR_DOOR_CYC, double(l) * C::WR_LINK_CYC);
+    const auto& [d, links] = out_write_loads(Mt, Nt, pcm, pcn, tr, nt0, Nt_out, perm, phys_x);
+    // the write barrier per subblock serializes a door-ended link's pass-through pages behind its eject pages; the
+    // flush-only writer (perm > 0, AMM_OUT_PERM_WB) shares the link across both VCs (_cost2d.out_write_cycles)
+    const double dc = C::WR_DOOR_CYC, fc = C::WR_FLIT_CYC;
+    double mx = double(d) * dc;
+    for (const auto& [e, p] : links) {
+        mx = std::max(mx, perm ? std::max(double(e) * dc, double(e + p) * fc) : double(e) * dc + double(p) * fc);
+    }
+    return mx;
 }
 
 std::vector<Cfg> candidates(

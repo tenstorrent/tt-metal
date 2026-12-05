@@ -72,9 +72,10 @@ struct CandKw {
 int64_t out_write_pages(
     uint32_t Mt, uint32_t Nt, uint32_t pcm, uint32_t pcn, bool tr, uint32_t nt0, uint32_t Nt_out, uint32_t perm,
     const std::vector<int>& phys_x);
-// ISR-7a (_cost2d.out_write_loads / out_write_cycles): (busiest door, busiest link) pages; the write phase's pacing
-// cycles = max(door x WR_DOOR_CYC, link x WR_LINK_CYC)
-std::pair<int64_t, int64_t> out_write_loads(
+// ISR-7d (_cost2d.out_write_loads / out_write_cycles): the busiest door's pages and every link's (eject, pass-through)
+// pages; the write phase's pacing cycles = max(door x WR_DOOR_CYC, max over links of eject x WR_DOOR_CYC + pass x
+// WR_FLIT_CYC)
+const std::pair<int64_t, std::vector<std::pair<int64_t, int64_t>>>& out_write_loads(
     uint32_t Mt, uint32_t Nt, uint32_t pcm, uint32_t pcn, bool tr, uint32_t nt0, uint32_t Nt_out, uint32_t perm,
     const std::vector<int>& phys_x);
 double out_write_cycles(
