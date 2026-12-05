@@ -30,10 +30,15 @@ struct SparseRingSDPAParams {
     experimental::prim::RingAttentionAllGatherAsyncParams all_gather_operation_attributes;
     experimental::prim::RingAttentionAllGatherAsyncInputs all_gather_tensor_args;
     CoreCoord ccl_core_grid_offset;
-    // Square mask block in tokens (one mask row per Q block, one column per K block). Only 64 is supported.
+    // Square mask block in tokens (one mask row per Q block, one column per K block): 64 or 128.
     uint32_t block_size = 64;
     // Q blocks per core per pass. nullopt: the largest count whose CBs fit L1.
     std::optional<uint32_t> q_blocks_per_pass = std::nullopt;
+    // Head-group K/V chains: one core per head group reads each live piece of a shard and passes it to the group's
+    // other cores, which then stream every live piece of every shard in every Q pass. Without them each core reads
+    // only the pieces its own resident Q blocks keep, from DRAM: fewer bytes when there are many passes or sparse,
+    // local masks. GQA needs them off.
+    bool kv_chains = true;
 
     // We need a constructor, because all_gather_struct is not default initializable.
     SparseRingSDPAParams(
@@ -47,7 +52,8 @@ struct SparseRingSDPAParams {
         experimental::prim::RingAttentionAllGatherAsyncInputs all_gather_tensor_args,
         CoreCoord ccl_core_grid_offset,
         uint32_t block_size,
-        std::optional<uint32_t> q_blocks_per_pass) :
+        std::optional<uint32_t> q_blocks_per_pass,
+        bool kv_chains) :
         scale(scale),
         logical_n(logical_n),
         ring_size(ring_size),
@@ -58,7 +64,8 @@ struct SparseRingSDPAParams {
         all_gather_tensor_args(std::move(all_gather_tensor_args)),
         ccl_core_grid_offset(ccl_core_grid_offset),
         block_size(block_size),
-        q_blocks_per_pass(q_blocks_per_pass) {}
+        q_blocks_per_pass(q_blocks_per_pass),
+        kv_chains(kv_chains) {}
 
     std::uint32_t get_q_chunk_size() const { return program_config.q_chunk_size; }
 
@@ -76,7 +83,8 @@ struct SparseRingSDPAParams {
         "all_gather_operation_attributes",
         "all_gather_tensor_args",
         "block_size",
-        "q_blocks_per_pass");
+        "q_blocks_per_pass",
+        "kv_chains");
     auto attribute_values() const {
         return std::make_tuple(
             std::cref(scale),
@@ -88,7 +96,8 @@ struct SparseRingSDPAParams {
             std::cref(all_gather_operation_attributes),
             std::cref(all_gather_tensor_args),
             std::cref(block_size),
-            std::cref(q_blocks_per_pass));
+            std::cref(q_blocks_per_pass),
+            std::cref(kv_chains));
     }
 };
 
