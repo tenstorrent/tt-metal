@@ -310,14 +310,14 @@ class ConverterLayer:
             self.mix = L.GdnShard(mesh, unit, chip, aux=aux, rows=b.opts.live)
         else:
             self.cos, self.sin = _rope_tables(cfg, b.opts.context + 256)
+            pu = b.opts.mtp_pair_users
+            lanes = (
+                dict(users=b.opts.users // 4, rows_per_user=2, live_users=pu or b.opts.live // 2)
+                if b.opts.mtp_lanes
+                else dict(users=b.opts.users // 2, live_total=pu or b.opts.live)
+            )
             self.mix = L.QsaShard(
-                mesh,
-                qsa_weights_from_files(cfg, unit, chip),
-                unit,
-                chip,
-                ctx=b.opts.context + 128,
-                users=b.opts.users // 2,
-                live_total=b.opts.live,
+                mesh, qsa_weights_from_files(cfg, unit, chip), unit, chip, ctx=b.opts.context + 128, **lanes
             )
         self.owns_inputs = True
         if self.kind == "qsa" and b.opts.share_qsa_inputs:
@@ -357,6 +357,26 @@ class ConverterLayer:
     def restore_rows2(self):
         if self.kind == "gdn":
             self.mix.restore_rows2()
+
+    # ---- WP2b (MTP k=1, per-user advance) ------------------------------------------------------------------------------------------------
+    def enable_v2(self, v2):
+        """``v2`` = ``mtp_v2.V2Ctx`` (row shift, accept masks, lane permutations, shared scratch): GDN gets the role-keyed ring + commit, QSA the
+        compact <-> (user, row) lane permutations around its lanes chain."""
+        if self.kind == "gdn":
+            self.mix.enable_v2(v2)
+        else:
+            self.mix.enable_lanes(*v2.lane_perms(self.mix.pair))
+
+    def mixer_v2(self, block, ctx):
+        return self.mix.mixer_v2(block) if self.kind == "gdn" else self.mix.mixer_lanes(block)
+
+    def commit_v2(self):
+        if self.kind == "gdn":
+            self.mix.commit()
+
+    def set_lane_pos(self, lane_pos):
+        if self.kind == "qsa" and self.owns_inputs:
+            self.mix.set_lane_pos(lane_pos, self.cos, self.sin)
 
     def hc_read(self, which, R):
         return self.hc[which].read(R)
