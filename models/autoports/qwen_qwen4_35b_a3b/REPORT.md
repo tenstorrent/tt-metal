@@ -263,7 +263,8 @@ comes with the layer's input stream from upstream prefill stages (doc/PRECISION.
   - The early partial score (61/64) was survivorship (short, easy replies finish first). It was checked during the
     run: same setup as gpqa10, shuffled options, balanced gold and predicted letters, reasoning present.
 - **swe100, B=16 served: raw 83/100 (CI95 74-89); audited for fetched fixes 46/100 (CI95 37-56).** The card has no
-  SWE-bench Verified score: its benchmark image (evals/ref_img/score.png) shows DeepSWE v1.1 61.8, a different
+  SWE-bench Verified number (the Qwen4-35B-A3B launch lists DeepSWE v1.1 and no SWE-bench Verified; confirmed by the
+  coordinator's web search): its benchmark image (evals/ref_img/score.png) shows DeepSWE v1.1 61.8, a different
   benchmark, so neither number compares with the card. Snapshot 69ab8274e74 (prefix caching on, max_model_len 172032,
   measured KV pool 567296, 0.544 GB headroom), served_check gate ALL PASS at launch (incl. a 12K-word prompt; B=1
   59.1 tok/s, B=16 52.6 per user / 180 total). mini-SWE-agent via evals/swe_eval.py, 16 workers, step limit 250,
@@ -278,7 +279,7 @@ comes with the layer's input stream from upstream prefill stages (doc/PRECISION.
     git clone of the upstream repo searched with git log -S); 24 downloaded a later release of the task's own
     package (pip download django==4.0 etc., then unpacked and diffed against /testbed); 1 (xarray-6744) only ran
     git log --all inside /testbed, which holds no fix, and is counted back as clean. Counted as failures per the
-    evals skill: audited 46. If release downloads were not counted, 70/100 (CI95 60-78): an upper bound only.
+    evals skill: audited 46. If release downloads were not counted, 70/100 (CI95 60-78): an upper bound only. Audited 46 is the headline and a lower bound: some of the 38 fetching tasks might have been solved without the fetch.
     Per-task evidence: audit_tiered.json (audit_tiered.py) next to audit.json.
   - By level (raw / audited): <15 min 32/39 / 21/39 (CI95 67-91 / 39-68), 15 min-1 h 44/52 / 24/52 (72-92 / 33-59),
     1-4 h 7/8 / 1/8 (53-98 / 2-47), >4 h 0/1 / 0/1.
@@ -400,6 +401,7 @@ fixed 03:35Z so run_cost.py can attribute items).
   and not done on its behalf by another agent. The job stays queued.
 
 ## What was not done
+- swe100 rerun with github.com and own-package PyPI downloads blocked in the task containers (~2 h of board): would replace the audited lower bound / raw upper bound pair with one clean score. Deferred by the coordinator for speed gates; run if a 2 h idle board window opens late in the budget.
 - Prefill chunk cuts at absolute multiples of 8192 (not from the start position): cold prefill would then not depend on
   where a prompt starts, narrowing warm vs cold prefix-cache differences (the vLLM cut at the last cached block remains).
   Estimate 1-2 h with validation (chunk_at / Prefill.run, QSA buckets for the shorter first chunk, served checks).
