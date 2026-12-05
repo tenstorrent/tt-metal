@@ -57,8 +57,14 @@ with padding (0.154 / 0.391 / 0.0225 at Sp 256 / 512 / 1024) is rounding varianc
 leak (most-padded case best; per-layer GDN state pcc flat across Sp; QSA rows bit-identical across padding).
 
 ## 5. Evals vs the card
-gpqa10 / swe-short: pending (held until served decode after a prefill was sound; fixed 556291403ab). gpqa198 / swe100:
-after hour 24.
+- gpqa10, B=1 served (gpqa10_b1_park556; snapshot 38ad2d1d47f: park_l1 fix 556291403ab, prefill buckets on, interim
+  re-capture on; max-model-len 65536, concurrency 10, launcher sampling temp 1.0 / top_p 0.95 / top_k 20, reasoning
+  high): 8/10 = 80% (CI95 49-94; easy undergrad 3/3, hard undergrad 3/3, hard graduate 2/4). 10/10 finish stop, 0
+  errors, 0 answers not extracted, swe_scan --gpqa flagged 0 (no degenerate repeats). Completion tokens 73.5K (median
+  3.2K, max 38K); decode 148 tok/s per request; wall 530 s (8.8 min) vs the README estimate 30-60 min (replies shorter
+  than assumed; at B=1 the 10 requests run serially: 73.5K / 148 tok/s = 497 s). TTFT median 338 s (queueing at
+  B=1). The job waited 32.5 min for the board (queued 03:35:17Z, started 04:07:45Z).
+- swe-short: pending. gpqa198 / swe100: after hour 24.
 
 ## Hours and cost (bringup/run_cost.py)
 At 03:30Z 12-05: $769 API-equivalent over 15.7 h (opus $755, sonnet $14). Per item: from the status line (format
