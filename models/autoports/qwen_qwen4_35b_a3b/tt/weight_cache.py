@@ -364,11 +364,11 @@ def _check_item(ctx, stage, it, mc):
 # ---------------------------------------------------------------------------------------------------------------------
 # capture harness (real stage setup on the real mesh)
 # ---------------------------------------------------------------------------------------------------------------------
-def _builder(mesh, rpb, batch=1, chunk_bytes=16384):
+def _builder(mesh, rpb, batch=1, chunk_bytes=16384, tiny=False):
     from models.autoports.qwen_qwen4_35b_a3b.tt.mk.builder import MkBuilder
     from models.autoports.qwen_qwen4_35b_a3b.tt.mk.matvec import XFeed
 
-    b = MkBuilder(mesh, batch=batch, rpb=rpb, chunk_bytes=chunk_bytes)
+    b = MkBuilder(mesh, batch=batch, rpb=rpb, chunk_bytes=chunk_bytes, tiny=tiny)
     return b, XFeed
 
 
@@ -404,10 +404,13 @@ def _free_cores(b, n):
 
 def capture_gr(ctx, mesh, rpb, name, w, wdtype, batch):
     """GR read of `name` at a batch (NG = 16 for batch <= 8, 32 for <= 16): the real add_gr_read"""
-    from models.autoports.qwen_qwen4_35b_a3b.tt.mk.gr_stage import GrStream, Layout, add_gr_read
+    from models.autoports.qwen_qwen4_35b_a3b.tt.mk.gr_stage import GrStream, Layout, add_gr_read, gr_x_local
 
-    b, _ = _builder(mesh, rpb, batch=batch)
-    ng = Layout(batch).NG
+    lay = Layout(batch)
+    # x_local at RB 1 (QMK_GR_NOFF / QMK_GR_XL at B 1..4) builds only with tiny tiles, as the decode stack runs it; the
+    # captured weights do not depend on the tile rows (tests/check_gr_xl_cache.py: bitwise equal to the ng16x variant)
+    b, _ = _builder(mesh, rpb, batch=batch, tiny=bool(gr_x_local(lay) and lay.RB == 1))
+    ng = lay.NG
     stream = GrStream(mesh, batch, _free_cores(b, ng))
     add_gr_read(b, name, stream, w, wdtype=wdtype)
     del stream, b

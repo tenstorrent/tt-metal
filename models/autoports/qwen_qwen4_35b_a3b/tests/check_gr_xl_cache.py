@@ -32,7 +32,7 @@ def main():
     from models.autoports.qwen_qwen4_35b_a3b.tt.mk.mesh import close_mesh, open_mesh
 
     def tiny_builder(
-        mesh, rpb, batch=1, chunk_bytes=16384
+        mesh, rpb, batch=1, chunk_bytes=16384, tiny=True
     ):  # the decode stack's tiny tiles (x_local at RB 1 needs TR 1)
         return MkBuilder(mesh, batch=batch, rpb=rpb, chunk_bytes=chunk_bytes, tiny=True), XFeed
 
