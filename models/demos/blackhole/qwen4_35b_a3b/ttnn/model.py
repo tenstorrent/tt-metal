@@ -196,16 +196,20 @@ class RingHooks(Hooks):
     """Ring mode on a 1x4 ``FABRIC_1D_RING`` mesh (``ttnn.set_fabric_config`` before ``open_mesh_device``): stock all_reduce of the [32,2048] partial
     (15.4 us, b0) and all_gather of the candidate rows on dim 3. WRITTEN, NOT TESTED (chip 1 wedged: no ring)."""
 
-    def __init__(self, cluster_axis: int = 1, topology=None):
+    def __init__(self, cluster_axis: int = 1, topology=None, reduce_memory_config=None):
         import ttnn
 
         self.axis = cluster_axis
         self.topology = ttnn.Topology.Ring if topology is None else topology
+        # output memory config of the all_reduce (None = the input's): the model's L1 is full (the GDN step's static CBs sit right above the
+        # persistent buffers), so the reduced block of the ring (and the reduce's intermediates) go to DRAM (b0: DRAM 16.2 us vs L1 17.3 us)
+        self.reduce_mc = reduce_memory_config
 
     def allreduce(self, partial, seam: Seam):
         import ttnn
 
-        return ttnn.all_reduce(partial, cluster_axis=self.axis, topology=self.topology)
+        kw = {} if self.reduce_mc is None else dict(memory_config=self.reduce_mc)
+        return ttnn.all_reduce(partial, cluster_axis=self.axis, topology=self.topology, **kw)
 
     def candidate_gather(self, candidates, seam: Seam):
         import ttnn

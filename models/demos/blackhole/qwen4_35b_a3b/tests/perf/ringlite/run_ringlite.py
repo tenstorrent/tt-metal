@@ -132,13 +132,15 @@ def round_dev_bf16(x: torch.Tensor) -> torch.Tensor:
     return ((bits + 0x9000) & ~0xFFFF).view(torch.float32)
 
 
-def make_host_reduce(kind: str):
+def make_host_reduce(kind: str, layers=None):
     """``lockstep_step`` reduce: ``rne`` = M.host_sum_reduce (fp32 sum, one RNE rounding); ``half_away`` = the device's tie rule; ``chain_half_away`` =
     the ring order ((p0 + p1) + p2) + p3, each add rounded half-away to bf16 (a model of the 1x4 ring's reduce-scatter, to be validated).
     """
     if kind == "rne":
         return M.host_sum_reduce
-    tape = iter(torch.load(OUT / f"{kind[5:]}.pt")["seams"]) if kind.startswith("tape:") else None
+    tape = None
+    if kind.startswith("tape:"):  # a segment replays only the seams of its own layers
+        tape = iter([t for t in torch.load(OUT / f"{kind[5:]}.pt")["seams"] if layers is None or t["layer"] in layers])
 
     def reduce(payloads, seam):
         xs = [ttnn.to_torch(p).float() for p in payloads]
@@ -183,7 +185,9 @@ def make_host_reduce(kind: str):
 
 def make_tokens(a):
     g = torch.Generator().manual_seed(a.seed)
-    return torch.randint(0, CFG.vocab_size, (32, a.steps), generator=g)
+    return torch.randint(0, CFG.vocab_size, (32, 256), generator=g)[
+        :, : a.steps
+    ]  # a prefix of one fixed table: runs of different lengths agree
 
 
 def run_steps(model, taps, tokens, steps, rec, tag, mesh=None, gather_dev0=True):
@@ -239,6 +243,28 @@ def main():
     ap.add_argument(
         "--tap-seams", action="store_true", help="eager: every all-reduce's per-device partials and reduced result"
     )
+    ap.add_argument(
+        "--seg", default=None, help="lockstep: only layers A:B (4 slice models of all 40 layers do not fit one chip)"
+    )
+    ap.add_argument(
+        "--rin",
+        default=None,
+        help="lockstep --seg A:B (A > 0): the mesh dump (label) whose layers[A-1] tap is the segment's input residual",
+    )
+    ap.add_argument("--l1-small", type=int, default=4096, help="mesh: l1_small_size (CCL semaphores)")
+    ap.add_argument(
+        "--ring-devices", type=int, default=0, help="override ModelOptions.ring_devices (default: number of chips)"
+    )
+    ap.add_argument("--dump-l1-on-error", action="store_true")
+    ap.add_argument(
+        "--reduce-out", default="dram", choices=["dram", "input"], help="mesh: memory config of the all_reduce output"
+    )
+    ap.add_argument(
+        "--fabric",
+        default="1d",
+        choices=["1d", "ring"],
+        help="mesh: 1d = FABRIC_1D + Linear (pair), ring = FABRIC_1D_RING + Ring (1x4)",
+    )
     ap.add_argument("--fused-trace", action="store_true")
     ap.add_argument("--replay-reps", type=int, default=20)
     ap.add_argument("--seam-rows", type=int, default=12)
@@ -261,6 +287,8 @@ def main():
     rec(ev="args", **vars(a), visible=os.environ.get("TT_VISIBLE_DEVICES"))
     chips = [int(c) for c in a.chips.split(",")]
     layer_ids = list(range(CFG.num_hidden_layers)) if a.layer_ids == "all" else [int(x) for x in a.layer_ids.split(",")]
+    if a.seg:
+        layer_ids = list(range(*map(int, a.seg.split(":"))))
     tokens = make_tokens(a)
     if a.mode == "mesh":
         run_mesh(a, chips, layer_ids, tokens, rec)
@@ -270,13 +298,24 @@ def main():
 
 def options(a, chips, traced):
     return M.ModelOptions(
-        split_trace=not a.fused_trace, use_trace=traced, ring_devices=len(chips), warm_calls=1, share_qsa_inputs=True
+        split_trace=not a.fused_trace,
+        use_trace=traced,
+        ring_devices=a.ring_devices or len(chips),
+        warm_calls=1,
+        share_qsa_inputs=True,
     )
 
 
 def run_mesh(a, chips, layer_ids, tokens, rec):
-    ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D)
-    mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, len(chips)), trace_region_size=a.trace_mb << 20)
+    ring = a.fabric == "ring"  # the 1x4 ring: FABRIC_1D_RING + Topology.Ring (the pair: FABRIC_1D + Linear)
+    topo = ttnn.Topology.Ring if ring else ttnn.Topology.Linear
+    rmc = ttnn.DRAM_MEMORY_CONFIG if a.reduce_out == "dram" else None
+    ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING if ring else ttnn.FabricConfig.FABRIC_1D)
+    # CCL global semaphores are L1 buffers: without an L1_SMALL region they land mid-L1 and split the heap (the 40-layer model then dies in an op whose
+    # static CB region meets the semaphore: "dataflow buffers clash with L1 buffers"); with l1_small_size they sit in L1_SMALL (probe: s3_l1_probe.py)
+    mesh = ttnn.open_mesh_device(
+        ttnn.MeshShape(1, len(chips)), trace_region_size=a.trace_mb << 20, l1_small_size=a.l1_small
+    )
     try:
         rec(ev="mesh", shape=list(mesh.shape), ids=list(mesh.get_device_ids()), chips=chips, layer_ids=layer_ids)
         modes = ([] if a.no_eager else ["eager"]) + (["traced"] if a.traced else [])
@@ -290,8 +329,8 @@ def run_mesh(a, chips, layer_ids, tokens, rec):
                     mesh, CFG, a.root, chip=chips[0], layer_ids=layer_ids,
                     layer_factory=msl.layer_factory(ms, mbd.default_layer_factory),
                     parts_factory=msl.parts_factory(ms, mbd.default_parts_factory),
-                    hooks=(SeamTap(M.RingHooks(cluster_axis=1, topology=ttnn.Topology.Linear), seams)
-                           if a.tap_seams and mode == "eager" else M.RingHooks(cluster_axis=1, topology=ttnn.Topology.Linear)),
+                    hooks=(SeamTap(M.RingHooks(cluster_axis=1, topology=topo, reduce_memory_config=rmc), seams)
+                           if a.tap_seams and mode == "eager" else M.RingHooks(cluster_axis=1, topology=topo, reduce_memory_config=rmc)),
                     options=options(a, chips, mode == "traced"),
                     log=lambda s: print("  " + s, flush=True),
                 )  # fmt: skip
@@ -306,7 +345,15 @@ def run_mesh(a, chips, layer_ids, tokens, rec):
                 **l1_view(mesh),
             )
             taps = Taps(model, mesh, per_layer=a.tap_layers and mode == "eager")
-            d = run_steps(model, taps, tokens, a.steps, rec, mode)
+            try:
+                d = run_steps(model, taps, tokens, a.steps, rec, mode)
+            except (
+                RuntimeError
+            ) as e:  # a host-side validation error (e.g. L1 clash): show what lives in L1 (device 0), then re-raise
+                rec(ev="run_error", err=str(e).replace("\n", " ")[:400])
+                if a.dump_l1_on_error:
+                    ttnn.dump_device_memory_state(mesh, str(OUT / f"{rec_label(a)}_l1_"))
+                raise
             rec(ev="run", mode=mode, stats=model.stats, same_on_devices=d["same_on_devices"])
             if mode == "traced":
                 for pos in range(a.steps - 1, -1, -1):
@@ -351,6 +398,21 @@ def run_lockstep(a, chips, layer_ids, tokens, rec, label):
             for c in chips
         ]  # fmt: skip
         rec(ev="built", secs=round(time.time() - t0, 1), **l1_view(mesh))
+        seg_a = seg_b = None
+        r_in = None
+        if (
+            a.seg
+        ):  # one stage "ALL" over this segment (as tests/perf/accuracy/run_acc_device.py): input residual from the mesh dump
+            seg_a, seg_b = map(int, a.seg.split(":"))
+            stage = M.Stage(
+                "ALL", tuple(layer_ids), embed=(seg_a == 0), ple=(1 in layer_ids), head=(seg_b == CFG.num_hidden_layers),
+                gdn=any(CFG.layer_types[i] == "linear_attention" for i in layer_ids),
+            )  # fmt: skip
+            for m in models:
+                m.stages = [stage]
+            if seg_a > 0:
+                r_in = torch.load(OUT / f"{a.rin}.pt")["layers"][seg_a - 1]
+            a.tap_layers = True
         buf = {}
         orig = models[0].parts.head.head
 
@@ -375,7 +437,7 @@ def run_lockstep(a, chips, layer_ids, tokens, rec, label):
             m.reset_state()
         seams: list = []
 
-        host_reduce = make_host_reduce(a.host_reduce)
+        host_reduce = make_host_reduce(a.host_reduce, layers=set(layer_ids))
 
         def red(payloads, seam):
             parts = [ttnn.to_torch(p).float().reshape(32, -1) for p in payloads]
@@ -394,16 +456,35 @@ def run_lockstep(a, chips, layer_ids, tokens, rec, label):
         d = dict(hidden=[], tokens=[], cand=[], wall_ms=[])
         for pos in range(a.steps):
             t1 = time.time()
-            res = M.lockstep_step(models, tokens[:, pos], pos, reduce=red)
-            d["hidden"].append(buf["h"])
-            d["tokens"].append(res[0].tokens.clone())
-            d["cand"].append(ttnn.to_torch(models[0]._cand).float().reshape(32, -1).clone())
+            if not a.seg:
+                res = M.lockstep_step(models, tokens[:, pos], pos, reduce=red)
+            else:
+                tok = tokens[:, pos]
+                ctxs = [M.phases(m.cfg, pos) for m in models]
+                for m in models:
+                    m._feed_tokens(tok)
+                    m._feed_positions(pos)
+                    if m.uses_ple:
+                        m._feed_ple(tok)
+                    if r_in is not None:
+                        host_r = ttnn.from_torch(
+                            r_in[pos].reshape(1, 4, 32, -1).bfloat16(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT
+                        )
+                        ttnn.copy_host_to_device_tensor(host_r, m.R_buf)
+                M.lockstep_stage(models, 0, ctxs, reduce=red)
+                res = []
+                if seg_b == CFG.num_hidden_layers:
+                    res = [M.StepResult(m.parts.read_tokens(m.token_row, m._cand, m.chip), pos, 0.0) for m in models]
+            final = not a.seg or seg_b == CFG.num_hidden_layers
+            d["hidden"].append(buf["h"] if final else None)
+            d["tokens"].append(res[0].tokens.clone() if final else None)
+            d["cand"].append(ttnn.to_torch(models[0]._cand).float().reshape(32, -1).clone() if final else None)
             d["wall_ms"].append(round((time.time() - t1) * 1e3, 1))
             rec(
                 ev="step",
                 pos=pos,
                 secs=round(time.time() - t1, 2),
-                tokens_equal_slices=all(torch.equal(res[0].tokens, r.tokens) for r in res),
+                tokens_equal_slices=all(torch.equal(res[0].tokens, r.tokens) for r in res) if final else None,
             )
         d["layers"] = {i: torch.stack(v) for i, v in layer_taps.items()}
         d["same_on_devices"] = True
@@ -419,6 +500,8 @@ def compare(a, rec):
     steps = len(x["hidden"])
     rows = []
     for p in range(steps):
+        if x["hidden"][p] is None or y["hidden"][p] is None:  # a non-final segment: only the layer taps are comparable
+            continue
         hp = pcc(x["hidden"][p], y["hidden"][p])
         cm = pcc(x["cand"][p], y["cand"][p])
         rows.append(dict(pos=p, hidden_pcc=round(hp, 6), hidden_max_abs=float((x["hidden"][p] - y["hidden"][p]).abs().max()),
@@ -440,9 +523,10 @@ def compare(a, rec):
                 part_maxabs=[round(float((p - q).abs().max()), 4) for p, q in zip(u["parts"], v["parts"])],
                 part_norm=[round(float(q.norm()), 2) for q in v["parts"]],
                 reduced_pcc=round(pcc(u["reduced"][0], v["reduced"][0]), 6))  # fmt: skip
-    rec(ev="summary", a=a.a, b=a.b, steps=steps, min_hidden_pcc=min(r["hidden_pcc"] for r in rows),
-        median_hidden_pcc=statistics.median(r["hidden_pcc"] for r in rows),
-        tokens_equal_frac=sum(r["tokens_equal"] for r in rows) / (32 * steps),
+    lmin = min((v for vals in lay.values() for v in vals), default=None)
+    rec(ev="summary", a=a.a, b=a.b, steps=steps, min_hidden_pcc=min((r["hidden_pcc"] for r in rows), default=None),
+        median_hidden_pcc=statistics.median(r["hidden_pcc"] for r in rows) if rows else None, min_layer_pcc=lmin,
+        tokens_equal_frac=sum(r["tokens_equal"] for r in rows) / (32 * len(rows)) if rows else None,
         a_same_on_devices=x.get("same_on_devices"), b_same_on_devices=y.get("same_on_devices"))  # fmt: skip
 
 

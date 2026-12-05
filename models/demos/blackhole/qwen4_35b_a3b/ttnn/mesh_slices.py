@@ -16,8 +16,8 @@ Uploads that are not plain replicated ones (a mapper other than ``ReplicateTenso
 stacks per-device values) pass through unchanged: they are derived from the (now per-device) tensors, so they come out right.
 
 Programs that carry a chip-dependent COMPILE arg need one program per device: only ``experts_tail`` (``local_lo``); ``install`` sets
-``experts_tail.PER_DEVICE_LOCAL_LO``.  QSA ``row0`` = 16 * (slice // 2) is identical for slices {0, 1} (both of pair 0), which is why the pair run holds
-slices 0 and 1: for other slice pairs the QSA step inputs would need per-device values as well (see RESULT.md).
+``experts_tail.PER_DEVICE_LOCAL_LO``.  QSA ``row0`` = 16 * (slice // 2) is identical for slices {0, 1} (both of pair 0): a pair mesh needs nothing; a mesh holding slices of both pairs
+(1x4) runs the row0 = 0 chain on row-permuted blocks (``layer.QSA_CANONICAL_ROWS``, ``QsaShard``).
 
 For the 1x4 ring: ``chips = (0, 1, 2, 3)``, mesh shape (1, 4), ``ModelOptions.ring_devices = 4`` and the per-device QSA step inputs.
 """
@@ -97,6 +97,9 @@ class MeshSlices:
                 return m
 
             layer_impl().EXPERT_MAPPING = expert_mapping
+            layer_impl().QSA_CANONICAL_ROWS = (
+                len({c // 2 for c in self.chips}) > 1
+            )  # QsaShard: row0 differs between the pairs
             # gr_read.noc_map reads its probe with a plain to_torch (no composer: fails on a mesh); qsa_gr_read.noc_map is the same probe with a
             # per-device read and a cross-device equality check: the maps are identical (S1b), reuse it.
             gr_read._NOC_MAPS[id(self.mesh)] = qsa_gr_read.noc_map(self.mesh)
@@ -114,6 +117,7 @@ class MeshSlices:
 
         et.PER_DEVICE_LOCAL_LO = None
         layer_impl().EXPERT_MAPPING = None
+        layer_impl().QSA_CANONICAL_ROWS = False
 
     def __enter__(self):
         return self.install()
