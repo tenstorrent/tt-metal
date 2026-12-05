@@ -40,8 +40,7 @@ from models.demos.blackhole.qwen4_35b_a3b.ttnn import model as M  # noqa: E402
 from models.demos.blackhole.qwen4_35b_a3b.ttnn import model_build as mbd  # noqa: E402
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.hcdense_consts import CFG  # noqa: E402
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.prefill import contract as ct  # noqa: E402
-from models.demos.blackhole.qwen4_35b_a3b.ttnn.prefill import driver as drv  # noqa: E402
-from models.demos.blackhole.qwen4_35b_a3b.ttnn.prefill import sp4, sp4_dev  # noqa: E402
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.prefill import sp4_dev  # noqa: E402
 
 ROOT = "/home/ttuser/ssinghal/qwen4_weights_dev/full_chain_1"
 LANE_USERS = 32
@@ -175,15 +174,7 @@ def main():
         io = sp4_dev.MeshIO(mesh, chips, ms.topology, topo)
         holder["io"] = io
         rec(ev="built", secs=round(time.time() - t0, 1), uploads=ms.stats)
-        ops = sp4_dev.Sp4Ops(model, io, getattr(model.parts, "ple_pf", None))
-        seams = sp4_dev.MeshSeams(io, model)
-        backend = sp4.Sp4Backend([ops], devices=k, resolve_mesh=seams)
-        ple = sp4_dev.PleRowsAdapter(model.parts.ple_host.table) if ops.ple is not None else None
-        eos = int(model.parts.ple_host.table.eos) if model.parts.ple_host is not None else 0
-        ltypes = [CFG.layer_types[i] if i in layer_ids else "skip" for i in range(CFG.num_hidden_layers)]
-        driver = drv.PrefillDriver(
-            backend, drv.SlotTable(LANE_USERS, 8192, 2), layer_types=ltypes, chunk=a.chunk, ple=ple, eos_token_id=eos
-        )
+        driver, ops, seams = sp4_dev.build_driver(model, io, a.chunk, lanes=LANE_USERS)
         ns = [int(x) for x in str(a.n).split(",")]
         nmax = max(ns)
         assert not a.tap_resid or len(ns) == 1, "--tap-resid needs a single --n"

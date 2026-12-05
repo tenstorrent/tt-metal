@@ -341,6 +341,8 @@ class Sp4Backend:
         for v in self.views:
             st = ChunkState([L.new_carry() for L in v.layers], v.ple.zero_state() if v.ple is not None else None)
             self.states.append(st)
+            if hasattr(v, "begin_request"):  # model-level per-request host state (the n-gram tail)
+                v.begin_request(binding)
         self._n = 0
 
     def run_chunk(self, binding: Binding, inputs: ChunkInputs) -> None:

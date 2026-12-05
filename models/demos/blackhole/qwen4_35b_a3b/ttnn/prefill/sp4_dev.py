@@ -32,6 +32,7 @@ from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import experts_stock as es
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused.moe_block import BlockWeights
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.gdn_prefill import HALO as GDN_HALO
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.gdn_prefill import GdnPrefill
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.prefill import driver as drv
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.prefill import hc as hcm
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.prefill import head as headm
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.prefill import ple as plem
@@ -420,10 +421,13 @@ class Sp4Ops:
         self.layers = [layer.pf for layer in model.layers]
         self.ple = PleView(ple_pf, model, io) if ple_pf is not None and model.uses_ple else None
         self.ple_layer = model.cfg.ple_layers[0] if self.ple is not None else None
-        self._tail = np.full(
-            2, model.parts.ple_host.table.eos if model.parts.ple_host is not None else 0, dtype=np.int64
-        )
+        self._eos = int(model.parts.ple_host.table.eos) if model.parts.ple_host is not None else 0
+        self._tail = np.full(2, self._eos, dtype=np.int64)
         self.t_stage = 0.0
+
+    def begin_request(self, binding):
+        """A fresh request starts with the empty n-gram history (a 1-token prompt must not see the previous request's last tokens)."""
+        self._tail = np.full(2, self._eos, dtype=np.int64)
 
     # ---- inputs
     def stage(self, plan: sp4.ShardPlan, ci):
@@ -539,3 +543,24 @@ class PleRowsAdapter:
 
     def close(self):
         self.pre.close()
+
+
+def build_driver(model, io: MeshIO, chunk: int = 4096, *, lanes: int = 32, max_ctx: int = 8192, ple_threads: int = 8):
+    """The SP4 ``PrefillDriver`` of a decode ``Qwen4Model`` that was built inside a ``MeshSlices`` with ``sp4_layer_factory`` / ``sp4_parts_factory``
+    (``io`` = its ``MeshIO``): ``driver.prefill_forward(tokens, request_id, user=lane)`` fills the lane's decode state and returns the first token.
+    Returns (driver, ops, seams)."""
+    ops = Sp4Ops(model, io, getattr(model.parts, "ple_pf", None))
+    seams = MeshSeams(io, model)
+    backend = sp4.Sp4Backend([ops], devices=io.k, resolve_mesh=seams)
+    host = model.parts.ple_host
+    ple = PleRowsAdapter(host.table, ple_threads) if ops.ple is not None else None
+    ltypes = [model.cfg.layer_types[i] if i in model.layer_ids else "skip" for i in range(model.cfg.num_hidden_layers)]
+    driver = drv.PrefillDriver(
+        backend,
+        drv.SlotTable(lanes, max_ctx, 2),
+        layer_types=ltypes,
+        chunk=chunk,
+        ple=ple,
+        eos_token_id=int(host.table.eos) if host is not None else 0,
+    )
+    return driver, ops, seams

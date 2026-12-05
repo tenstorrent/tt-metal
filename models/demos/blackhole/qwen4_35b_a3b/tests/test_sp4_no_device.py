@@ -365,3 +365,20 @@ def test_qsa_own_flags():
     assert qsa_own_flags("1,0", (0, 1), 0) == [1.0, 0.0]
     with pytest.raises(AssertionError):  # allow-pytest.raises: --noconftest
         qsa_own_flags("1,0,1", (0, 1), 0)
+
+
+def test_backend_calls_begin_request_once_per_request():
+    m, calls, store = Model(), [], {}
+
+    class Ops(ToyOps):
+        def begin_request(self, binding):
+            calls.append((self.k, binding.user))
+
+    views = [Ops(m, k, store) for k in range(K)]
+    be = sp4.Sp4Backend(views, devices=K, resolve_lockstep=host_seams())
+    drv = d.PrefillDriver(be, d.SlotTable(4, 1024, 2), layer_types=[LINEAR] * LAYERS, chunk=128, eos_token_id=0)
+    ids = np.random.default_rng(3).integers(1, V, 200)  # two chunks: still ONE begin per request
+    drv.prefill_forward(ids.tolist(), "r0", user=1)
+    drv.release("r0")
+    drv.prefill_forward(ids.tolist(), "r1", user=2)
+    assert calls == [(k, 1) for k in range(K)] + [(k, 2) for k in range(K)]
