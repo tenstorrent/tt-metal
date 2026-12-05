@@ -1,0 +1,71 @@
+RULE-DIP: where the head dip of the served two-pass recipe (8 small + 3 full forwards) enters on ErosMax
+Task 1317, order of user message ids 3131 and 3135 (ask 3020). Written 02:58 PST 2026-12-05, before any clip of this
+job exists or is opened. This file is not rewritten after the result.
+
+0. What is rendered
+  Model ErosMax (v1t.safetensors). Start-picture job, hedgehog ex4 first picture at 1344x768, 10 s (243 frames), the
+  prompt of task 1280's ex4 case. Tree: ltx-rt commit f08d45a1ebf1 (our last landing; task 1280 rendered on
+  51a4e808fa4c, whose pipeline file differs, so its tree is not used). Load switches and upscaler file as served
+  (two-pass-recipe/RECIPE.txt). One blx04 job, one model load.
+  Noise: the request's own draw for the seed, as in task 1280's clips. The driver records the hash of each draw; it
+  must equal task 1280's (seed 42 video 8373e3a614, audio 349daab088; seed 44 video 3cf73970d8, audio 2661cf4b2d).
+  Task 1280's readings on 51a4e808fa4c, head down-shift D over frames 1-8 in px, LCM | Euler: seed 44 13 | 0,
+  seed 42 0 | 18.
+  Arms (8 small forwards at 896x512 in each):
+   C  control: 8 small + learned upscaler + 3 full, Euler step. Task 1280's Euler arm; shows the dip on this tree.
+   A  cell two-pass-euler-bicubic-s42: as C with MINIMAX_H3_LOWRES_UPSCALE=bicubic.
+   B  cell small-pass-euler-s42: one pass of 8 Euler forwards at 896x512, given what the small pass of C gets: the
+      request draws its noise at 1344x768 and crops it with the pipeline's own lowres_noise_rows (video rows and the
+      start picture's noise rows), the prompt is encoded with the 1344x768 picture, the start picture is resized to
+      896x512 by the pipeline as the small pass does. No upscaler, no refine; the clip is 896x512.
+   U  as C with MINIMAX_H3_REFINE_STEPS=0: the small pass through the learned upscaler, before any refine forward.
+  Clips in this order; the first three are required, the rest run while the job's clock allows:
+   seed 42: C, A, B.  seed 44: A, B (Euler), B with the LCM step.  seed 42: U.
+   seed 44: C with the LCM step (as served; 13 px in task 1280), U with the LCM step, A with the LCM step.
+  Check of B: each two-pass clip saves the clean latent its small pass hands to the upscaler; B saves its final latent.
+  B stands for the small pass when the two are byte-equal or their PCC is 0.999 or more (all values, and the first 4
+  latent frames alone). Under that, B is reported as a one-pass 896x512 clip from the small pass's noise, not as the
+  small pass, and a placing that rests on B alone says so.
+
+1. Figures (task 1280's RULE-8P3.txt, unchanged)
+  Shift: best whole-pixel match of frame 0's head window in frame t, search +-24 px (measure1260.shift); dx, dy in px,
+  dy > 0 is down. Head window (x, y, w, h): (240, 328, 224, 208).
+  Down-shift D = the largest dy over frames 1..8, 0 when no frame is lower than frame 0.
+  A DUCK is D of 3 px or more (task 1280's line H).
+  Also reported: sink (largest dy over frames 1..6) and pulse (largest move in frames 1..6 minus the smallest move in
+  frames 7..12, move = hypot(dx, dy)).
+  The 896x512 clips (B) are resized to 1344x768 (bicubic) first; window, search and the 3 px line are then the same.
+  Texture: hair-scale detail = mean (Y - gauss 0.8)^2, edge-scale = mean (gauss 0.8 - gauss 3.0)^2, at native size,
+  as a share of the start picture's in the fur window (256, 464, 176, 176), the picture as the job gets it, TV-range
+  Y. Frames 6, 12, 24 (the line) and 0, 8, 120 (reported). For B: for information only, on the resized frames.
+  Brightness: luma offset = mean Y of the frame minus mean (0.859 x picture Y + 16), whole frame, grey levels, at
+  frames 0, 6, 8, 12, 24, 120. For B against the picture at 896x512.
+  Frames measured: the export (x264 veryfast, crf 17, mbtree=0, no sharpen, from the lossless frames), decoded with
+  accurate chroma. D is also measured on the lossless frames, as task 1280 did; if the two fall on different sides
+  of 3 px for a clip, that clip is UNDECIDED.
+
+2. Readings (seed 42, Euler; the two of the task first)
+  R0. C does not duck: the dip of task 1280's clip is not on this tree. The job places nothing; the hand-off names
+      the one next job.
+  R1. B ducks: the dip enters in the small pass.
+  R2. B does not duck and the two-pass clips duck (C, and A): the dip enters after the small pass, in the refine.
+  R3. B does not duck, C ducks, A does not: the dip comes with the learned upscaler's hand-off (the upscaler or the
+      refine's answer to its output). U splits the two: U ducks = the upscaler itself; U does not = the refine on the
+      learned upscaler's output. U also splits R2 the same way (U ducks = already before the refine).
+  If U is not rendered the split is left open and said so. Seed 44's arms are read the same way for the LCM step
+  (control = C with LCM): they say whether LCM's dip enters at the same place; they do not change seed 42's reading.
+
+3. A fix by keys (only when an arm removes the dip)
+  An arm REMOVES the dip when C ducks and the arm's D and pulse are both under 3 px. It is named as the fix to make
+  only with, against C from the same noise:
+  T. Texture kept: over frames 6, 12, 24 the arm's share divided by C's is 0.90 or more as the mean, for hair scale
+     and for edge scale, no single frame under 0.80, AND the 2x crops (start picture | C | arm, one PNG per frame)
+     show no smear in the arm's panel that C's does not have. Numbers and crops must agree, else UNDECIDED.
+  B. Brightness kept: over frames 0, 6, 8, 12, 24, 120 the mean of |arm's offset| is not more than the mean of
+     |C's offset| + 2.0 grey levels, and at no frame more than 4.0 over.
+  And the arm must not duck on seed 44 where it was rendered. One scene and two seeds: the keys go out as the fix to
+  test (three seeds, a second scene) in the follow-up task, not as a key for serving. No key goes to serving from
+  this job. If no arm removes the dip, the fix is named as file, function and change from where the dip enters.
+  For information only: sign-text (1150, 300, 192) and leaves (0, 270, 192) still-pixel flicker (frames 24 to the
+  end), the job's own seconds per clip. No VBench rows in this job (a search job; the follow-up fix task scores).
+  No person has watched these clips when the hand-off is written; the crops are read by the worker.

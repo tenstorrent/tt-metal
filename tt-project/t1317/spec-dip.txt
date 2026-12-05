@@ -1,0 +1,7 @@
+ID=t1317-dip
+TASK=t1317
+CONFIG=t1317-v1t
+TIMEOUT=600
+WORKDIR=/home/smarton/fasth3/data/t1317
+ENV=/home/smarton/fasth3/tt-metal/tt-project/t636/env636.yaml
+CMD=bash /home/smarton/fasth3/tt-metal/tt-project/t1317/run1317.sh v1t 570 ex4s-10-f8-2e-s42,ex4s-10-f8-2b-s42,ex4s-10-f8-se-s42 ex4s-10-f8-2b-s44,ex4s-10-f8-se-s44,ex4s-10-f8-sl-s44,ex4s-10-f8-2p-s44,ex4s-10-f8-2q-s44
