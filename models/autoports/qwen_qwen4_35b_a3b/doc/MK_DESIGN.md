@@ -379,6 +379,14 @@ earlier in the same program); NCRISC waits, then releases the TRISC through a 1-
   (both rows identical). Hours: est 1 (fix) + 1 (validation), actual ~2.5 (including the B 32 race localisation). B 32 tie gate
   (integration, HEAD 7592e9065b6, fix + slicing): 0 / 320 (layer, step) row diffs, 19 accepted flips, KL 4.7e-4; the
   L11 rows 3 / 7 / 11 / 15 signature is gone (20261205T133207_tie32_grfix.log).
+- Timing ablation QMK_GR_ABL (measurement tool, default 0; output is WRONG when set, timing only): a bit mask that
+  skips a glue hop's payload but keeps all of its synchronisation (gathers, semaphore incs, epochs), so the traced
+  40-layer step time bounds what removing that hop's data movement could gain. Bits: 1 x feed (gather + leader
+  multicast), 2 n feed (gather + leader rounds / x_local multicasts), 4 norm partials exchange (256 B writes; SEM_P
+  incs kept), 8 h feed. Compile-time (C::ABL), so a flag change rebuilds the glue kernels. Measured (traced
+  test_decode_stack 40 layers, 4K, us/step; REPORT "not done"): B 1 base 6034, ABL 15 5795, 3 5865, 4 6009, 8 5987;
+  B 8 base 9700, 15 9565, 8 9653. The direct-x-multicast (XDIRECT, 8391) and multicast exchange (XCHG_MC, 9241)
+  experiments were slower and are removed (b93493c68b4 has the code).
 
 ## Fabric all-reduce stage (tt/mk/far_stage.py; kernels stages/fabric_ar.hpp + far_mk.hpp + far_mv.hpp)
 - Mesh: open with `tt/mk/mesh.py open_mesh()` (default "torus": FABRIC_2D_TORUS_X + tools/qb2_1x4_ring_mgd.textproto,
