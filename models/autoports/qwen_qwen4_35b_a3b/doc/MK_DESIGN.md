@@ -1061,3 +1061,23 @@ earlier in the same program); NCRISC waits, then releases the TRISC through a 1-
   3-13 µs); QSA 50.3 / 70.8 µs; after QSA 70.5 µs (out_proj, ar_attn, gr_norm_mlp, mlp_down, gr_mid_mlp, mlp_up,
   gr_x_mlp, router, sel, topk, moe_xp 22 µs, moe_ar 7.5). About 110 µs of the layer is outside QSA and is mostly
   chained small hops, not DRAM. That is the larger B=1 lever; it belongs to the GR/MoE stages.
+- QSA core count in the layer (devlog 20261205T062247_qsa_ncore). build_qsa_layer gives QSA 23 cores at B <= 16 and
+  32 at B = 32 (free cores less the 8 router cores, then rect-idle cores up to max(B, QMK_QSA_MIN_CORES = 23)). The
+  QSA wants more.
+  - Layer core list (test_mk_qsa --layer-cfg --lcfg-layer --lcfg-n N, debug-ts single launch, µs; the most cores
+    available is 43 at B = 16/32 and 59 at B = 8):
+
+    | B, ctx | 23 cores | 32 | 40 | 43-48 | 59 |
+    |---|---|---|---|---|---|
+    | B=8 4K | 279 | 230 | 212 | 197 (48) | 181 |
+    | B=8 32K | 413 | 370 | 321 | 281 (48) | 251 |
+    | B=16 4K | 398 | 325 | 297 | 293 (43) | - |
+    | B=16 32K | 677 | 533 | 460 | 447 (43) | - |
+    | B=32 4K | - | 508 | 452 | 438 (43) | - |
+    | B=32 32K | - | 909 | 781 | 741 (43) | - |
+
+  - Standalone rectangles agree (B=16 32K: 8x3 604, 8x4 465, 8x5 402, 8x6 367, 8x8 365 µs).
+  - B=1 does not gain (8x8 61 vs 8x3 54-57 µs at 4K).
+  - Proposal: QMK_QSA_MIN_CORES = 64 (every available core) for B >= 8, 23 for B = 1. B = 2/4 are not measured.
+    Expected per step (10 QSA layers): B=16 32K about -2.3 ms, B=16 4K -1.0, B=8 32K -1.6, B=32 32K -1.7.
+  - The flag is build_qsa_layer's (integration). It goes default only after the traced tie gate at B = 8/16.
