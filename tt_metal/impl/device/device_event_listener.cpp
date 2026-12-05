@@ -24,6 +24,8 @@ namespace tt::tt_metal::internal {
 
 namespace {
 
+// Records taken per chip per read. Any count from 1 to 256 (KMD's queue) works, since KMD keeps unread records for the
+// next read; a small one keeps a busy chip from delaying the other chips' events.
 constexpr size_t events_per_read = 16;
 // TENSTORRENT_EVENT_TYPE_FW_EVENTS_LOST in tt-kmd ioctl.h: ARC dropped records before KMD read them; data[0] counts
 // them.
