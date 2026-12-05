@@ -6039,11 +6039,22 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   the 80-core plan 54.93-55.37 at 0.88-0.90 (the pick is right on the die it is priced on); CMP there q27_o_p512 52.41
   vs b87056f 55.39 (0.946), l70_wo_p1k 49.94 vs tt 53.11 (0.940, default fp32 Dst) / b87056f 50.58 (0.987),
   l8_qkv_p1k 71.15 vs 71.02 (1.002).
-- **ISR-7e (open, round 6): the grid rows' drift in the 2D K loop.** The rows' in0 DRAM reads run at different rates
-  (l70_ff2_p4k in place, a09u08: last block start 326 us on row 9 .. 348 on rows 6-7); the model has one timeline (the
-  slowest row's) and starts every output write at its last block, so a link-bound output phase is priced later than
-  the hardware, whose early rows write during the late rows' K loop (ff2's bf16-Dst saving hidden: §2.24 ISR-7d). A
-  per-row in0 timeline (rows' read windows and their door shares) would price it.
+- **ISR-7e (open, rounds 6-7): the grid rows' drift in the 2D K loop.** In situ the column-0 in0 senders of a 10-row
+  grid read at different rates per row: l70_ff2_p4k in place (a09u08, 182 pages per block) physical row 11 6.3 k
+  cycles per block (a partial row: 154 pages), rows 2-4 10.5 k, rows 5-10 14.5-16 k; l70_ff1_p2k (a07u08) rows 2-4
+  5.7-9.0 k vs 5-10 9.8-11.3 k; gdn_out M=2048 (a08u02) 8.0-8.3 k vs 10.1-10.3 k; 8-row grids equal within 3 %. The
+  model has one timeline (the slowest row's), so a link-bound output phase is priced later than the hardware, whose
+  early rows write during the late rows' K loop (ff2's bf16-Dst saving hidden: §2.24 ISR-7d). Round 7 probe (exabox
+  258371, a08u02, `isr7/lab/rowdrift.py` on fp/dm_lab's dm_read.cpp; 10 column-0 NoC1 readers with ff2's 182-page
+  blocks, all reading at once): every row reads at 104-114 cycles per page, alone (in0_full) and with each added
+  traffic of the K loop: the in1 strip readers prepared or in place, on logical row 0 (a NoC0 DRAM-endpoint row) or
+  moved to row 5 (none), and the in1 column multicasts. None reproduces the in-situ 1.4-1.5x split between rows 2-4
+  and 5-10. Two static effects are real: physical row 11 reads at 90 cycles per page (-18 %) with a full block (not
+  only from its partial block), and the partial last row reads fewer pages. The 2-4 / 5-10 split is therefore not a
+  door-share rule of the traffic mix; it appears only with the K loop's timing (the rows' reads in situ overlap
+  partially, by the slot coupling with compute and the in1 multicast), and it is not explained from first principles
+  yet. Not priced. Next probe: the rows' read windows in situ (per-block start / end stamps of every row's reads
+  against the others'), to see whether the groups are set by which rows' windows overlap.
 - **ISR-7b: the reload's own price.** In situ the fp32 reload costs 5.2 k / 13.7 k / 13.4 k cycles at 24 / 70 / 78
   tiles vs RELOAD_PTS' 3.2 k / 10.4 k / 11.6 k (lab points, MEAS_cp s4; above 32 tiles extrapolated), and the regular
   blocks are 3-4 % over; the bf16 reload is priced as fp32 - 113 per tile, so both formats carry the same absolute
