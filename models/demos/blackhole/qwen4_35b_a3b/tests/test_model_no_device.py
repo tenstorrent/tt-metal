@@ -5,7 +5,7 @@
 Run (never without --noconftest: the root conftest opens every chip):
     env -u TT_VISIBLE_DEVICES python -m pytest --noconftest models/demos/blackhole/qwen4_35b_a3b/tests/test_model_no_device.py
 The loader tests use the MOCK cluster descriptor (no /dev/tenstorrent open) and the converter output ``QWEN4_WEIGHTS_ROOT`` (default
-/home/ttuser/ssinghal/qwen4_weights_dev/b5-model); they skip when it is absent.
+/home/ttuser/ssinghal/qwen4_weights_dev/full_chain_1); they skip when it is absent.
 """
 
 import os
@@ -28,7 +28,7 @@ from models.demos.blackhole.qwen4_35b_a3b.ttnn import model as M
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.hcdense_consts import CFG
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.state import StateSpec
 
-ROOT = Path(os.environ.get("QWEN4_WEIGHTS_ROOT", "/home/ttuser/ssinghal/qwen4_weights_dev/b5-model"))
+ROOT = Path(os.environ.get("QWEN4_WEIGHTS_ROOT", "/home/ttuser/ssinghal/qwen4_weights_dev/full_chain_1"))
 MIB = 1 << 20
 
 
@@ -581,3 +581,15 @@ def test_file_parts_host_weight_views():
     q = mb.qsa_weights_from_files(CFG, Unit(3, ROOT), 3)
     assert q.dims.query_heads == 8 and q.dims.kv_heads == 1 and q.qg.shape == (4096, 2048) and q.k.shape == (256, 2048)
     assert q.index_qk.shape == (640, 2048) and q.out.shape == (2048, 2048)
+
+
+def test_hc_wdtype_lever_default_off_and_validated(monkeypatch):
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn import model_build as mb
+
+    monkeypatch.delenv("QWEN4_HC_WDTYPE", raising=False)
+    assert mb.hc_wdtype() == "bf16"
+    monkeypatch.setenv("QWEN4_HC_WDTYPE", "bf8")
+    assert mb.hc_wdtype() == "bf8"
+    monkeypatch.setenv("QWEN4_HC_WDTYPE", "bf4")
+    with pytest.raises(ValueError):  # allow-pytest.raises: only bf16 and bf8 are lever values
+        mb.hc_wdtype()

@@ -41,7 +41,7 @@ import ttnn  # noqa: E402
 from models.demos.blackhole.qwen4_35b_a3b.ttnn import model as M  # noqa: E402
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.hcdense_consts import CFG  # noqa: E402
 
-ROOT = "/home/ttuser/ssinghal/qwen4_weights_dev/b5-model"
+ROOT = "/home/ttuser/ssinghal/qwen4_weights_dev/full_chain_1"
 
 
 def ring_bf16_sum(parts):

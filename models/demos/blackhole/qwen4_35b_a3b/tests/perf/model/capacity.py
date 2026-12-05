@@ -40,7 +40,7 @@ GIB = 1 << 30
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--root", default="/home/ttuser/ssinghal/qwen4_weights_dev/b5-model")
+    ap.add_argument("--root", default="/home/ttuser/ssinghal/qwen4_weights_dev/full_chain_1")
     ap.add_argument("--chip", type=int, default=3, help="converter slice (mesh position) whose files are loaded")
     ap.add_argument("--trace-mb", type=int, default=0, help="trace region reserved at open (DRAM)")
     ap.add_argument("--contexts", default="8192,16384,32768")

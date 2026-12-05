@@ -17,17 +17,12 @@ first-call phase (eager + capture of up to 17 trace variants) separately.
 
 import argparse
 import json
-import os
 import statistics
 import sys
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[5]
 sys.path.insert(0, str(REPO))
-# until the layer implementation of b4-layer0 is in the base branch, the default layer factory loads it from this file
-os.environ.setdefault(
-    "QWEN4_LAYER_IMPL", "/home/ttuser/ssinghal/wt/qwen4_layer0/models/demos/blackhole/qwen4_35b_a3b/ttnn/layer.py"
-)
 
 import torch  # noqa: E402
 
@@ -35,7 +30,7 @@ import ttnn  # noqa: E402
 from models.demos.blackhole.qwen4_35b_a3b.ttnn import model as M  # noqa: E402
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.hcdense_consts import CFG, SNAPSHOT  # noqa: E402
 
-ROOT = "/home/ttuser/ssinghal/qwen4_weights_dev/b5-model"  # converter output (<root>/<unit>/<tensor>/{manifest.json, chipK.tensorbin})
+ROOT = "/home/ttuser/ssinghal/qwen4_weights_dev/full_chain_1"  # converter output (<root>/<unit>/<tensor>/{manifest.json, chipK.tensorbin})
 
 
 def load_prompts(a):

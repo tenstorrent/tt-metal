@@ -21,7 +21,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[7]
 os.chdir(REPO)
 sys.path.insert(0, str(REPO))
-ROOT = "/home/ttuser/ssinghal/qwen4_weights_dev/b5-model"
+ROOT = "/home/ttuser/ssinghal/qwen4_weights_dev/full_chain_1"
 
 
 def _term(*_):
