@@ -1,0 +1,116 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Ergo single-rank chunked-prefill runtime for the common prefill runner.
+
+The KV cache, chunk inputs, compile warm-up, migration table and slot readback are GPT-OSS prefill's, whose
+cache layout Ergo shares (one kv head per TP column, block-cyclic over the SP rows), so this subclasses its
+runtime and swaps in the Ergo model, its RoPE table and its embedding. ``prefill_chunk`` also hands the MoE
+the chunk's real length, so pad rows route to no expert. One chunk size per runtime: the MoE's router bias
+and dispatch buffers are built for it.
+"""
+
+from typing import Optional
+
+from loguru import logger
+
+import ttnn
+from models.demos.gpt_oss_d_p.tt.ccl import CCLManager
+from models.demos.gpt_oss_d_p.tt.tt_prefill_runtime import TtPrefillRuntime
+from models.demos.gpt_oss_d_p.utils.general_utils import get_default_num_links
+
+from .checkpoint import ErgoCheckpoint
+from .model import ErgoModel
+from .rope import build_indexed_rope
+
+
+class ErgoPrefillRuntime(TtPrefillRuntime):
+    def _build_model(self, state_dict: dict) -> None:
+        assert not state_dict, "Ergo builds from its checkpoint and tensor cache, not a state dict"
+        assert len(self.chunk_sizes) == 1, f"one chunk size per Ergo runtime, got {self.chunk_sizes}"
+        c = self.config
+        logger.info(
+            f"Building Ergo prefill runtime: layers [{c.first_layer_idx}, {c.first_layer_idx + c.num_layers}) "
+            f"max_seq_len={c.max_seq_len} chunk={self.max_chunk_size} num_users={c.num_users} mesh={c.mesh_shape}"
+        )
+        ccl = CCLManager(self.mesh_device, num_links=get_default_num_links(self.mesh_device), topology=c.topology)
+        self.model = ErgoModel(
+            self.mesh_device,
+            self.hf_config,
+            ErgoCheckpoint(self.hf_config.model_dir),
+            ccl,
+            self.max_chunk_size,
+            c.weight_cache_path,
+            layer_ids=range(c.first_layer_idx, c.first_layer_idx + c.num_layers),
+            with_embedding=c.is_first_rank,
+            with_head=c.is_last_rank,
+            expert_dtype=c.expert_weight_dtype,
+        )
+        self.model_built = True
+
+    def _build_indexed_rope(self) -> None:
+        self.rope_indexed = {
+            cs: build_indexed_rope(
+                self.mesh_device,
+                head_dim=self.hf_config.head_dim,
+                theta=self.hf_config.rope_theta,
+                max_seq_len=self.config.max_seq_len,
+                chunk_size=cs,
+                sp_axis=self.config.sp_axis,
+            )
+            for cs in self.chunk_sizes
+        }
+
+    def _embed_tokens(self, tokens: ttnn.Tensor) -> ttnn.Tensor:
+        return self.model.embed(tokens)
+
+    def prefill_chunk(
+        self,
+        input_tensor: ttnn.Tensor,
+        kv_caches=None,
+        *,
+        slot_id: int,
+        actual_start: int,
+        actual_end: int,
+        skip_lm_head: bool = True,
+        get_last_token: int = -1,
+        chunk_size: Optional[int] = None,
+        request_id: int = -1,
+        d2h_service=None,
+        metadata_msg=None,
+        record_dev=None,
+    ) -> Optional[ttnn.Tensor]:
+        """Prefill one chunk of ``slot_id`` covering real tokens ``[actual_start, actual_end)``; see the base."""
+        assert d2h_service is None, "Ergo prefill acks layers through the host callback (PREFILL_LAYER_ACK_D2H=0)"
+        chunk_size = chunk_size or self.config.default_chunk_size
+        assert chunk_size == self.max_chunk_size, f"chunk_size {chunk_size} != the runtime's {self.max_chunk_size}"
+        assert actual_start < actual_end <= actual_start + chunk_size <= self.config.max_seq_len
+        kv = self._resolve_kv(kv_caches)
+        x = self._embed_tokens(input_tensor) if self.config.is_first_rank else input_tensor
+        if self.config.is_first_rank:
+            ttnn.deallocate(input_tensor)
+
+        on_layer_complete = None
+        if self._layer_completion_sink is not None:
+            sink = self._layer_completion_sink
+
+            def on_layer_complete(layer_idx: int) -> None:
+                # Migration reads KV outside this command queue; publish only device-complete layers.
+                ttnn.synchronize_device(self.mesh_device)
+                global_layer = self.config.first_layer_idx + layer_idx
+                sink.layers_completed(global_layer, global_layer + 1, slot_id, actual_start, actual_end)
+
+        out = self.model.prefill_forward(
+            x,
+            self.rope_indexed[chunk_size],
+            kv,
+            slot_id,
+            actual_start,
+            actual_end,
+            skip_lm_head=skip_lm_head or not self.config.is_last_rank,
+            on_layer_complete=on_layer_complete,
+        )
+        if skip_lm_head and self.config.is_last_rank:
+            out.deallocate(True)
+            return None
+        return out
