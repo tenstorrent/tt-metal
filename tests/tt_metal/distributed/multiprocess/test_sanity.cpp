@@ -5,6 +5,8 @@
 #include <fmt/base.h>
 #include <numeric>
 #include <optional>
+#include <set>
+#include <vector>
 #include <gtest/gtest.h>
 #include <gmock/gmock.h>
 
@@ -16,6 +18,7 @@
 #include <tt-metalium/memory/buffer/distributed_host_buffer.hpp>
 #include <tt-metalium/experimental/fabric/fabric_types.hpp>
 #include <tt-metalium/experimental/device.hpp>
+#include <tt-metalium/experimental/mesh_device_ownership.hpp>
 #include <tt-metalium/memory/buffer/host_buffer.hpp>
 #include <tt-metalium/memory/buffer/mesh_buffer.hpp>
 #include <tt-metalium/execution/distributed.hpp>
@@ -238,6 +241,53 @@ TEST_F(BigMeshDualRankTest2x4, WorkerCoreFromLogicalCoreRejectsCoordinatesOwnedB
     // The rejection is the point of this test: a binding that gives one rank the whole mesh would
     // pass every assertion above without exercising it.
     EXPECT_GT(remote_coordinates, 0);
+}
+
+// Each rank answers for every chip without communicating. At every coordinate the answer must be the rank that drives
+// that chip, which the ranks learn here by pooling their local chips.
+TEST_F(BigMeshDualRankTest2x4, OwnerRankOfEveryCoordinate) {
+    const auto& world = multihost::DistributedContext::get_current_world();
+    struct Case {
+        std::shared_ptr<MeshDevice> mesh;
+        size_t num_owners;
+    };
+    const std::vector<Case> cases = {
+        {mesh_device_, 2},
+        // Off the origin and across both ranks' chips: coordinates are the submesh's own.
+        {mesh_device_->create_submesh(MeshShape(2, 2), MeshCoordinate(0, 1)), 2},
+        // One rank's chips only: the other rank drives none of this mesh and still gets an answer.
+        {mesh_device_->create_submesh(MeshShape(2, 2), MeshCoordinate(0, 0)), 1},
+    };
+    // Every case is pooled before any query, so a rank whose query throws cannot leave the other in a collective.
+    std::vector<std::vector<int>> owner_by_case;
+    for (const auto& c : cases) {
+        std::vector<int> local_owner;
+        for (const auto& coord : MeshCoordinateRange(c.mesh->shape())) {
+            local_owner.push_back(c.mesh->impl().is_local(coord) ? *world->rank() : -1);
+        }
+        auto& owner = owner_by_case.emplace_back(local_owner.size());
+        world->all_reduce(ttsl::Span<int>(local_owner), ttsl::Span<int>(owner), multihost::ReduceOp::MAX);
+    }
+
+    for (size_t i = 0; i < cases.size(); ++i) {
+        const auto& [mesh, num_owners] = cases[i];
+        const auto& owner = owner_by_case[i];
+        std::vector<int> answers;
+        for (const auto& coord : MeshCoordinateRange(mesh->shape())) {
+            answers.push_back(*experimental::get_owner_rank(*mesh, coord));
+        }
+        EXPECT_EQ(answers, owner) << mesh->shape();
+
+        // The owners pooled must cover the case: a binding that gave one rank everything would pass the line above.
+        const std::set<int> owners(owner.begin(), owner.end());
+        EXPECT_EQ(owners.size(), num_owners) << mesh->shape();
+        EXPECT_FALSE(owners.contains(-1)) << mesh->shape();
+
+        // coowner_ranks() shares the per-chip lookup; it lists the owners only when there are several.
+        const auto expected_coowners =
+            num_owners > 1 ? std::vector<int>(owners.begin(), owners.end()) : std::vector<int>{};
+        EXPECT_EQ(mesh->impl().coowner_ranks(), expected_coowners) << mesh->shape();
+    }
 }
 
 TEST_F(BigMeshDualRankTest2x4, SubmeshCreationSingleSubmesh) {

@@ -30,6 +30,7 @@
 #include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/experimental/device.hpp>
 #include <tt-metalium/experimental/dispatch_context.hpp>
+#include <tt-metalium/experimental/mesh_device_ownership.hpp>
 #include <tt-metalium/discovery/hal.hpp>
 #include <tt-metalium/vocabulary/mesh_coord.hpp>
 #include <tt-metalium/mesh/mesh_device_view.hpp>
@@ -1730,6 +1731,35 @@ void py_module(nb::module_& mod) {
             Raises:
                 RuntimeError: If ``mesh_coord`` is outside the mesh's shape, or names a device this
                     rank does not drive.
+        )doc");
+    m_experimental.def(
+        "get_owner_rank",
+        &tt::tt_metal::experimental::get_owner_rank,
+        nb::arg("mesh_device"),
+        nb::arg("mesh_coord"),
+        R"doc(
+            MPI rank that drives the device at ``mesh_coord``.
+
+            Answers for devices other ranks drive too, and on meshes this rank drives no device
+            of, from this process's control plane and without communicating, so ranks need not
+            call it together.
+
+            Ranks are numbered as in the current world (``distributed_context_get_rank``); in a
+            single-process job the answer is this process's rank. Split jobs
+            (``TT_RUN_SUBCONTEXT_ID``) are not translated: the answer comes from the control
+            plane's global bindings, which can number ranks differently there.
+
+            Experimental API; may change.
+
+            Args:
+                mesh_device (MeshDevice): Mesh device.
+                mesh_coord (MeshCoordinate): Coordinate of the chip, local to ``mesh_device``.
+
+            Returns:
+                Rank: The owning rank.
+
+            Raises:
+                RuntimeError: If ``mesh_coord`` is outside the mesh's shape.
         )doc");
     ttnn::pipeline_module::bind_blitz_decode_pipeline(m_experimental);
     ttnn::pipeline_module::bind_pipeline_builder(m_experimental);
