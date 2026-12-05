@@ -55,6 +55,25 @@ struct TensorShape2D {
     }
 };
 
+// Page of the program's tile (d0, d1) of in1 or of the output: with GATHER_IN1, tile (d1, d0) of the tensor.
+FORCE_INLINE uint32_t tile_page(const TensorShape2D& shape, uint32_t d0, uint32_t d1) {
+#ifdef GATHER_IN1
+    return d1 * shape.logical_d0 + d0;
+#else
+    return d0 * shape.logical_d1 + d1;
+#endif
+}
+
+// Page of the program's tile (d0, k) of this device's own shard. With GATHER_IN1 and no TRANSPOSE_B the shard is in1
+// as stored, [K / n, N]: tile (k, d0) of it.
+FORCE_INLINE uint32_t in0_shard_page(const TensorShape2D& shape, uint32_t d0, uint32_t k, uint32_t shard_Wt) {
+#if defined(GATHER_IN1) && !defined(TRANSPOSE_B)
+    return k * shape.logical_d0 + d0;
+#else
+    return d0 * shard_Wt + k;
+#endif
+}
+
 /**
  * Read a block of in0 from a potentially padded tensor.
  * Since this is for matmul, no need to read when M >= logical_M
@@ -104,7 +123,7 @@ void read_in0_block_sync(
 #ifdef READ_FROM_LOCAL_INPUT
                 if (local_k_start <= j && j <= local_k_end) {
                     // read from self_tensor_accessor
-                    uint32_t tile_id = i * input_tensor_Wt + (j - local_k_start);
+                    uint32_t tile_id = in0_shard_page(shape, i, j - local_k_start, input_tensor_Wt);
                     noc_async_read_page(tile_id, in3_accessor, write_ptr);
                 } else {
 #endif
@@ -157,7 +176,7 @@ void read_in1_block_sync(
                 continue;
             }
             if (i < shape.logical_d0) {
-                uint32_t tile_id = i * shape.logical_d1 + j;
+                uint32_t tile_id = tile_page(shape, i, j);
                 noc_async_read_page(tile_id, tensor_accessor, write_ptr);
             } else {
                 fill_zeros_async(noc, cb, tile_size_bytes, write_ptr - cb_base_write_ptr);
@@ -197,7 +216,7 @@ void write_block_sync(
                 read_ptr += tile_size_bytes;
                 continue;
             }
-            uint32_t tile_id = i * shape.logical_d1 + j;
+            uint32_t tile_id = tile_page(shape, i, j);
             noc_async_write_page(tile_id, tensor_accessor, read_ptr);
             read_ptr += tile_size_bytes;
         }
@@ -329,7 +348,7 @@ void write_block_sync_granular(
                 if (n_tile_id >= shape.logical_d1) {
                     break;
                 }
-                uint32_t tile_id = m_tile * shape.logical_d1 + n_tile_id;
+                uint32_t tile_id = tile_page(shape, m_tile, n_tile_id);
                 noc_async_write_page(tile_id, tensor_accessor, out_read_ptr);
                 out_read_ptr += tile_size_bytes;
             }
@@ -373,7 +392,7 @@ void write_block_sync_granular_interleaved(
                 if (n_tile_id >= shape.logical_d1) {
                     break;
                 }
-                uint32_t tile_id = m_tile * shape.logical_d1 + n_tile_id;
+                uint32_t tile_id = tile_page(shape, m_tile, n_tile_id);
                 noc_async_write_page(tile_id, tensor_accessor, out_read_ptr);
                 out_read_ptr += tile_size_bytes;
             }
