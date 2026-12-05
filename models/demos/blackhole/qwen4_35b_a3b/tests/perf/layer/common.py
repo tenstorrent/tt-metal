@@ -12,7 +12,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[7]
 os.chdir(REPO)
 sys.path.insert(0, str(REPO))
-OUTDIR = Path("/home/ttuser/ssinghal/qwen4_program/b4/b4-layer0")
+OUTDIR = Path(os.environ.get("QWEN4_LAYER_OUT", "/home/ttuser/ssinghal/qwen4_program/b4/b4-layer0"))
 
 STOP = {"flag": False}
 

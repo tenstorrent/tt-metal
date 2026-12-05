@@ -29,6 +29,7 @@ import torch
 
 import ttnn
 from models.demos.blackhole.qwen4_35b_a3b import gdn_dims as D
+from models.demos.blackhole.qwen4_35b_a3b.ttnn import gdn_p3
 from models.demos.blackhole.qwen4_35b_a3b.ttnn import qsa_stock as qs
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import experts_stock as es
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import gdn_step as gs
@@ -180,16 +181,29 @@ class GdnShard:
         self.norm = up(unit.torch("gdn_norm", chip).bfloat16().reshape(1, 1, 1, -1), ttnn.bfloat16)
         self.ring = [up(torch.zeros(1, 1, ROWS, D.QKV_WIDTH), ttnn.bfloat16, aux) for _ in range(4)]
         state = torch.zeros(ROWS, D.HEADS, D.HEAD_DIM, D.HEAD_DIM) if init_state is None else init_state
-        self.state = up(state, ttnn.float32)
+        self.state = gdn_p3.alloc_state(mesh, ROWS, init_state) if gdn_p3.enabled() else up(state, ttnn.float32)
         self.out_mc = self.w_out.act_mc if out_direct else out_mem
         self.out = fp.allocate((1, 1, ROWS, D.VALUE_WIDTH), ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh, self.out_mc)
 
     def reset(self, init_state: torch.Tensor | None = None):
         state = torch.zeros(ROWS, D.HEADS, D.HEAD_DIM, D.HEAD_DIM) if init_state is None else init_state
-        ttnn.copy_host_to_device_tensor(ttnn.from_torch(state, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT), self.state)
+        if gdn_p3.enabled():
+            gdn_p3.write_state(self.state, ROWS, init_state)
+        else:
+            ttnn.copy_host_to_device_tensor(
+                ttnn.from_torch(state, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT), self.state
+            )
         zero = ttnn.from_torch(torch.zeros(1, 1, ROWS, D.QKV_WIDTH), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)
         for slot in self.ring:
             ttnn.copy_host_to_device_tensor(zero, slot)
+
+    def state_host(self) -> torch.Tensor:
+        """The recurrent state on the host, lane-major ``[rows, 8, 128, 128]`` fp32 (either layout)."""
+        return (
+            gdn_p3.read_state(self.state)
+            if gdn_p3.enabled()
+            else download(self.state, (ROWS, D.HEADS, D.HEAD_DIM, D.HEAD_DIM))
+        )
 
     def project(self, block, block_is_act: bool = False):
         """in-projection: ``block`` [1,1,32,2048] bf16 TILE -> the fused row [1,1,32,3136] (q|k|v|z|a|b) bf16, L1."""
