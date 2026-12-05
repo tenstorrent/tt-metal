@@ -58,7 +58,7 @@ n = mesh.get_num_devices()
 rec(ev="mesh", ids=list(mesh.get_device_ids()), case=case)
 try:
     if case == "ar_pack":
-        for W in (256, 512, 1024, 2048):
+        for W in (256, 512, 1024, 2048, 4096):
             part = ttnn.from_torch(
                 torch.randn(n, 1, 32, W),
                 dtype=ttnn.bfloat16,
@@ -72,6 +72,29 @@ try:
                 rec(ev="time", op="all_reduce_t32", W=W, tiles=W // 32, kb=W * 32 * 2 // 1024, median_us=med, min_us=mn)
             except Exception as e:  # noqa: BLE001
                 rec(ev="fail", op="all_reduce_t32", W=W, err=str(e).strip().splitlines()[0][:240])
+    elif case == "ar_rows":
+        # the model's layout today: a [rows, 2048] partial in 32x32 tiles (rows < 32 is padded to a full tile row): stock all_reduce
+        for rows in (4, 8, 16, 32, 64):
+            part = ttnn.from_torch(
+                torch.randn(n, 1, rows, 2048),
+                dtype=ttnn.bfloat16,
+                layout=ttnn.TILE_LAYOUT,
+                device=mesh,
+                mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=0),
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
+            try:
+                med, mn = trace_us(mesh, lambda: ttnn.all_reduce(part, cluster_axis=1, topology=ttnn.Topology.Linear))
+                rec(
+                    ev="time",
+                    op="all_reduce_rows",
+                    rows=rows,
+                    tiles=part.padded_shape[-2] // 32 * 64,
+                    median_us=med,
+                    min_us=mn,
+                )
+            except Exception as e:  # noqa: BLE001
+                rec(ev="fail", op="all_reduce_rows", rows=rows, err=str(e).strip().splitlines()[0][:240])
     elif case == "ag_tiny":
         for h in (32, 16, 8, 4):
             shard = ttnn.from_torch(

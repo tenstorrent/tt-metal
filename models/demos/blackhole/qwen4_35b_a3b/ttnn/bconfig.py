@@ -24,6 +24,10 @@ TILE = 32
 TILE_HEIGHTS = (4, 8, 16, 32)
 STOCK_MM_HEIGHTS = (16, 32)  # DRAM-sharded decode matmul (matmul_device_operation.cpp:1681-1690)
 CUSTOM_MM_HEIGHTS = (1, 2, 4, 8)  # tt_metal/hw/inc/api/compute/experimental/custom_mm.h
+# T1 (b2-tinytile, chip 2, stock sparse_sdpa, sink 40 + ones column merge, PCC 0.99974): sdpa us by live users per chip U and K virtual tokens per user.
+# U=2: K1 94.7 / K4 62.6 / K8 44.6 / K16 36.9 / K32 35.3; U=4: K1 95.7 / K8 51.5 / K16 49.3; U=8: K1 98.8 / K4 78.9 / K8 70.5; U=16: K1 123.0 (K4 116.7, K8 127.7).
+# Stock-op merge of the K partials costs 27-32 us (matmul + 2 slices + reciprocal + multiply), so the net gain needs the merge folded into a custom tail.
+SDPA_SPLIT_K = {2: 16, 4: 8, 8: 8}  # live users per chip -> K (absent = 1: no split)
 
 
 @dataclass(frozen=True)
@@ -75,6 +79,23 @@ class BConfig:
     @property
     def stock_mm_tile(self) -> int:
         return next(h for h in STOCK_MM_HEIGHTS if h >= self.rows_tile)
+
+    @property
+    def pipeline_mm_tile(self) -> int:
+        """Tile height of the activation of the fast DRAM-sharded decode matmul: ALWAYS 32. ``use_dram_sharded_multicore`` (matmul_utilities.cpp:598-616)
+        needs full 32x32 in0/in1 tiles; a 16-row in0 falls back to the legacy program, 1.9-2.2x slower on every model shape (T1 mm_dsh).
+        """
+        return TILE
+
+    @property
+    def sdpa_split_k(self) -> int:
+        """K virtual query tokens per user for stock sparse_sdpa at this B (1 = off); see SDPA_SPLIT_K for the measurements."""
+        return SDPA_SPLIT_K.get(self.qsa_users_per_pair, 1)
+
+    @property
+    def idx_tail4_ok(self) -> bool:
+        """qsa_q4.index_tail4 needs index heads (4) <= live users per chip (qsa_q4/__init__.py:318): B >= 8; B=4 (2 users per chip) falls back to the stock tail."""
+        return self.qsa_users_per_pair >= 4
 
     @property
     def eltwise_tile(self) -> int:

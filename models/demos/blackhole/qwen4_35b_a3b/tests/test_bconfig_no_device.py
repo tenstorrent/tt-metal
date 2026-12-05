@@ -45,3 +45,10 @@ def test_rejects():
     for bad in ((3, 1), (2, 1), (64, 1), (32, 3)):
         with pytest.raises(ValueError):  # allow-pytest.raises: --noconftest, no fixture
             bc.BConfig(*bad)
+
+
+def test_t1_properties():
+    c = {b: bc.BConfig(b) for b in (4, 8, 16, 32)}
+    assert [c[b].pipeline_mm_tile for b in c] == [32, 32, 32, 32]
+    assert [c[b].sdpa_split_k for b in c] == [16, 8, 8, 1]
+    assert [c[b].idx_tail4_ok for b in c] == [False, True, True, True]

@@ -17,6 +17,7 @@ then trace_time (>= 8 windows x 5 replays of 10 back-to-back units): median/min 
 """
 import json
 import math
+import os
 import sys
 import time
 import traceback
@@ -31,8 +32,18 @@ from models.demos.blackhole.qwen4_35b_a3b.ttnn.hc_stock import DTYPES, dm
 MM_CASES = [
     ("gdn_in", 2048, 3136, "bf8", 32, 2, None),
     ("gdn_out", 1024, 2048, "bf8", 16, 2, None),
+    (
+        "gdn_in_pad",
+        2048,
+        3584,
+        "bf8",
+        32,
+        2,
+        None,
+    ),  # N padded to the 2-reader bank layout (14 tiles per bank) like the converter files
+    ("qsa_proj_pad", 2048, 5632, "bf8", 32, 2, None),
     ("qsa_proj", 2048, 5248, "bf8", 32, 2, None),
-    ("qsa_out", 2048, 2048, "bf8", 2, 32, None),
+    ("qsa_out", 2048, 2048, "bf8", 32, 2, None),
     ("hc_down", 8192, 288, "bf16", 32, 1, None),
     ("hc_up", 256, 8192, "bf16", 8, 1, None),
     ("shared_gu", 2048, 288, "bf8", 32, 1, None),
@@ -43,7 +54,9 @@ MM_CASES = [
 
 
 def ckc_for(dev, dtype_name):
-    fid = dm.dense_math_fidelity_name(DTYPES[dtype_name])
+    fid = os.environ.get("TINYTILE_FID") or dm.dense_math_fidelity_name(
+        DTYPES[dtype_name]
+    )  # TINYTILE_FID = fidelity probe
     return fid, ttnn.init_device_compute_kernel_config(
         dev.arch(),
         math_fidelity=getattr(ttnn.MathFidelity, fid),
@@ -82,7 +95,7 @@ def storage_grid(nc):
 
 
 # ------------------------------------------------------------------------------------------------ mm_dsh
-def build_mm_dsh(dev, h, K, N, dtype_name, nc, readers, ibw):
+def build_mm_dsh(dev, h, K, N, dtype_name, nc, readers, ibw, out_mc=None):
     host, deq = weight(dev, K, N, dtype_name)
     w = ttnn.to_device(host, dev, memory_config=dm.dram_sharded_weight_memory_config(dev, K, N))
     _, pc0 = dm.dram_sharded_matmul_configs(dev, K, N, num_cores=nc)
@@ -113,7 +126,7 @@ def build_mm_dsh(dev, h, K, N, dtype_name, nc, readers, ibw):
             x,
             w,
             program_config=pc,
-            memory_config=ttnn.L1_WIDTH_SHARDED_MEMORY_CONFIG,
+            memory_config=out_mc or ttnn.L1_WIDTH_SHARDED_MEMORY_CONFIG,
             dtype=ttnn.bfloat16,
             compute_kernel_config=ckc,
         )
@@ -135,13 +148,14 @@ def build_mm_reuse(dev, h, K, N, dtype_name, nc, readers, ibw):
         device=dev,
         memory_config=ttnn.DRAM_MEMORY_CONFIG,
     )
-    g = dev.compute_with_storage_grid_size()
+    # the non-mcast reuse config computes a whole [per_core_M, N] block per core (N == per_core_N): ONE core for M = 1 tile row,
+    # so this isolates the per-weight-tile compute cost vs the tile height (one core, interleaved DRAM weights)
     Kt, Nt = K // 32, math.ceil(N / 32)
-    per_core_n = math.ceil(Nt / (g.x * g.y))
+    per_core_n = Nt
     ibw_ = max(d for d in range(1, 9) if Kt % d == 0)
-    osw = max(d for d in range(1, min(per_core_n, 2) + 1) if per_core_n % d == 0)
+    osw = max(d for d in range(1, min(per_core_n, 4) + 1) if per_core_n % d == 0)
     pc = ttnn.MatmulMultiCoreReuseProgramConfig(
-        compute_with_storage_grid_size=(g.x, g.y),
+        compute_with_storage_grid_size=(1, 1),
         in0_block_w=ibw_,
         out_subblock_h=1,
         out_subblock_w=osw,
@@ -180,7 +194,7 @@ def run_mm(dev, fo, which, heights, cases, builder):
                 rec["out_tile"] = list(out.tile.tile_shape)
                 ttnn.deallocate(out)
                 t = trace_time(dev, fn)
-                rec.update(t, status="ok", **meta)
+                rec.update(t, status="ok", fid=ckc_for(dev, dt)[0], **meta)
                 ref_us.setdefault(name, {})[h] = t["median_us"]
                 if 32 in ref_us[name]:
                     rec["vs_h32"] = round(t["median_us"] / ref_us[name][32], 3)
@@ -193,11 +207,52 @@ def run_mm(dev, fo, which, heights, cases, builder):
 def run_retile(dev, fo, heights, cases):
     W = 2048
     for h in heights:
-        for src in ("rm_to_h", "h_to_32", "t32_to_h"):
+        for src in ("rm_to_h", "h_to_32", "t32_to_h", "il32_to_sh32", "il32_to_sh32_retile_h", "sh_h_to_il"):
             rec = dict(fam="retile", case=src, h=h, W=W)
             try:
                 x_t = act(h, W)
-                if src == "rm_to_h":
+                if src in ("il32_to_sh32", "il32_to_sh32_retile_h", "sh_h_to_il"):
+                    # the real chain glue at K=2048, nc=32 (gdn_in): L1 interleaved tile-32 block -> sharded act shard (+ retile to tile h);
+                    # sh_h_to_il = the matmul output (tile h, L1 width-sharded) back to L1 interleaved (stock s2i rejects tiny tiles)
+                    if src != "sh_h_to_il" and h == 32 and src.endswith("retile_h"):
+                        continue
+
+                    def shard_mc(rows, width):
+                        return ttnn.create_sharded_memory_config(
+                            (rows, width // 32),
+                            storage_grid(32),
+                            ttnn.ShardStrategy.WIDTH,
+                            ttnn.ShardOrientation.ROW_MAJOR,
+                            use_height_and_width_as_shard_shape=True,
+                        )
+
+                    if src == "sh_h_to_il":
+                        x = ttnn.from_torch(
+                            x_t.reshape(1, 1, h, W),
+                            dtype=ttnn.bfloat16,
+                            layout=ttnn.TILE_LAYOUT,
+                            tile=ttnn.Tile((h, 32)),
+                            device=dev,
+                            memory_config=shard_mc(h, W),
+                        )
+                        fn = lambda: ttnn.to_memory_config(x, ttnn.L1_MEMORY_CONFIG)
+                    else:
+                        x32 = ttnn.from_torch(
+                            torch.cat([x_t, torch.zeros(32 - h, W).bfloat16()]).reshape(1, 1, 32, W),
+                            dtype=ttnn.bfloat16,
+                            layout=ttnn.TILE_LAYOUT,
+                            device=dev,
+                            memory_config=ttnn.L1_MEMORY_CONFIG,
+                        )
+                        if src == "il32_to_sh32":
+                            fn = lambda: ttnn.to_memory_config(x32, shard_mc(32, W))
+                        else:
+                            fn = lambda: ttnn.tilize(
+                                ttnn.to_memory_config(x32, shard_mc(32, W)),
+                                tile=ttnn.Tile((h, 32)),
+                                memory_config=shard_mc(h, W),
+                            )
+                elif src == "rm_to_h":
                     x = ttnn.from_torch(
                         x_t.reshape(1, 1, h, W),
                         dtype=ttnn.bfloat16,
@@ -230,6 +285,63 @@ def run_retile(dev, fo, heights, cases):
                 o = ttnn.to_torch(out).reshape(-1, W)[:h].float()
                 rec["pcc"] = round(pcc(o, x_t.float()), 6)
                 rec["out_tile"] = list(out.tile.tile_shape)
+                ttnn.deallocate(out)
+                rec.update(trace_time(dev, fn), status="ok")
+            except Exception as e:  # noqa: BLE001
+                rec.update(status="reject_or_error", msg=first_line(e))
+            emit(fo, **rec)
+
+
+# ------------------------------------------------------------------------------------------------ outglue
+def run_outglue(dev, fo, heights, cases):
+    """Way back from a tile-h L1 width-sharded matmul output [1,1,h,N] to the tile-32 world (stock ops only). N=2048, nc=32."""
+    N, nc = 2048, 32
+    for h in heights:
+        x_t = act(h, N)
+        smc = ttnn.create_sharded_memory_config(
+            (h, N // nc),
+            storage_grid(nc),
+            ttnn.ShardStrategy.WIDTH,
+            ttnn.ShardOrientation.ROW_MAJOR,
+            use_height_and_width_as_shard_shape=True,
+        )
+        x = ttnn.from_torch(
+            x_t.reshape(1, 1, h, N),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            tile=ttnn.Tile((h, 32)),
+            device=dev,
+            memory_config=smc,
+        )
+        smc32 = ttnn.create_sharded_memory_config(
+            (32, N // nc),
+            storage_grid(nc),
+            ttnn.ShardStrategy.WIDTH,
+            ttnn.ShardOrientation.ROW_MAJOR,
+            use_height_and_width_as_shard_shape=True,
+        )
+        ops = {
+            "s2i": lambda: ttnn.sharded_to_interleaved(x, ttnn.L1_MEMORY_CONFIG),
+            "tilize_up_to_il": lambda: ttnn.tilize(x, tile=ttnn.Tile((32, 32)), memory_config=ttnn.L1_MEMORY_CONFIG),
+            "tilize_up_to_sh32": lambda: ttnn.tilize(x, tile=ttnn.Tile((32, 32)), memory_config=smc32),
+            "tilize_same_to_il": lambda: ttnn.tilize(x, tile=ttnn.Tile((h, 32)), memory_config=ttnn.L1_MEMORY_CONFIG),
+            "to_layout_rm": lambda: ttnn.to_layout(x, ttnn.ROW_MAJOR_LAYOUT),
+            "typecast_fp32": lambda: ttnn.typecast(x, ttnn.float32),
+            "reshard_sh32": lambda: ttnn.to_memory_config(x, smc32),
+            "typecast_fp32_il": lambda: ttnn.typecast(x, ttnn.float32, memory_config=ttnn.L1_MEMORY_CONFIG),
+            "typecast_fp32_sh32": lambda: ttnn.typecast(x, ttnn.float32, memory_config=smc32),
+            "typecast_u32_il": lambda: ttnn.typecast(x, ttnn.uint32, memory_config=ttnn.L1_MEMORY_CONFIG),
+        }
+        for name, fn in ops.items():
+            if cases and name not in cases:
+                continue
+            rec = dict(fam="outglue", case=name, h=h, N=N)
+            try:
+                out = fn()
+                ttnn.synchronize_device(dev)
+                o = ttnn.to_torch(out).reshape(-1, N)[:h].float()
+                rec["pcc"] = round(pcc(o, x_t.float()), 6)
+                rec["out_tile"] = list(out.tile.tile_shape) if out.layout == ttnn.TILE_LAYOUT else "RM"
                 ttnn.deallocate(out)
                 rec.update(trace_time(dev, fn), status="ok")
             except Exception as e:  # noqa: BLE001
@@ -282,11 +394,15 @@ def run_eltwise(dev, fo, heights, cases):
                 ttnn.synchronize_device(dev)
                 o = ttnn.to_torch(out).reshape(-1, W)[:h].float()
                 rec.update(
-                    status="ok_UNEXPECTED_launched",
+                    status="ok" if h == 32 else "ok_UNEXPECTED_launched",
                     out_tile=list(out.tile.tile_shape),
                     finite=bool(torch.isfinite(o).all()),
                 )
+                if name == "typecast_fp32":
+                    rec["pcc"] = round(pcc(o, x_t.float()), 6)
+                    rec["max_abs"] = float((o - x_t.float()).abs().max())
                 ttnn.deallocate(out)
+                rec.update(trace_time(dev, fn))
             except Exception as e:  # noqa: BLE001
                 rec.update(status="reject", msg=first_line(e))
             emit(fo, **rec)
@@ -354,6 +470,22 @@ def main():
                 run_mm(dev, fo, fam, heights, cases, build_mm_reuse)
             elif fam == "retile":
                 run_retile(dev, fo, heights, cases)
+            elif fam == "outglue":
+                run_outglue(dev, fo, heights, cases)
+            elif fam == "mm_dsh1":
+                # ONE reader per bank, no pipeline flag: the legacy DRAM-sharded program that a 16-row in0 tile falls back to
+                # (use_dram_sharded_multicore() requires full 32x32 in0/in1 tiles, matmul_utilities.cpp:598-616); h=32 here = same program
+                run_mm(
+                    dev,
+                    fo,
+                    fam,
+                    heights,
+                    cases,
+                    lambda d, h, K, N, dt, nc, rd, ibw: build_mm_dsh(d, h, K, N, dt, nc, 1, ibw),
+                )
+            elif fam == "mm_dsh_il":
+                # DRAM-sharded program with an INTERLEAVED L1 output request (can the matmul skip the s2i glue?)
+                run_mm(dev, fo, fam, heights, cases, lambda *a: build_mm_dsh(*a, out_mc=ttnn.L1_MEMORY_CONFIG))
             elif fam == "eltwise":
                 run_eltwise(dev, fo, heights, cases)
             elif fam == "emb":
