@@ -1,4 +1,4 @@
-STATUS: current item: post-swe100 device window: headchk_ab (served_check + gpqa10 on HEAD with fused-GDN / ids-first / ExpApprox flips, 65536 vs 172032 A/B; board 19:23Z) | started at: 2026-12-05T19:23Z | next item: ar_gates -> AR slice-idx flip, stream_probe (long defect), pf_qsalong20, qsa_ur, mv_reinit/rpb4, gaps_b1/b32, gpqa198 cut-answer rerun at 172032, decode buckets | decode DRAM util @ b1 ctx32768: 0.30 (t77, random keys)
+STATUS: current item: post-swe100 device window: qsa_ur (QSA_UNROLL / EARLYATT gates + traced 40-layer A/B; board 20:26Z); done: headchk_ab ALL PASS at 172032/65536, AR slice-idx flipped (b741c9d2fcd, -0.17 ms/step B=16 traced), pf_qsalong20 128K PASS | started at: 2026-12-05T20:26Z | next item: stream_probe (long defect), grx_abl (glue traced bound), mv_relay (rpb4), pf_prof23, restore_park3 + b32_served (RESTORE_FAST), gpqa198 cut-answer rerun at 172032, abl_b32/gaps_b32/gaps_b1 | decode DRAM util @ b1 ctx32768: 0.30 (t77, random keys)
 
 # Qwen4-35B-A3B on QB2 (1x4 Blackhole, TP=4)
 
