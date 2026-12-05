@@ -199,23 +199,24 @@ inline void gr2_c() {
 // group), then lane groups 2, 3 folded onto 0, 1 by two 4 x 4 (vector, lane group) transposes.
 template <int BASE, bool SC, int SS>
 sfpi_inline void gr_gsum_rb1() {
-    sfpi::vFloat sa = 1.0f, sb = 1.0f;
+    // with SC: the lane-group scales sA, sB go to spare planes SS 32 + 8, 9 of the S tile (the transposes take all 8
+    // lregs, so nothing may stay live across them)
     if constexpr (SC) {
         sfpi::vFloat a0 = sfpi::dst_reg[SS * 32 + 0], a1 = sfpi::dst_reg[SS * 32 + 0];
         sfpi::vFloat a2 = sfpi::dst_reg[SS * 32 + 1], a3 = sfpi::dst_reg[SS * 32 + 1];
         gr_transp(a0, a1, a2, a3);  // a0 group j = in_j group 0: (s0, s0, s1, s1) (S is uniform over lanes at RB 1)
+        sfpi::dst_reg[SS * 32 + 8] = a0;
         sfpi::vFloat b0 = sfpi::dst_reg[SS * 32 + 2], b1 = sfpi::dst_reg[SS * 32 + 2];
         sfpi::vFloat b2 = sfpi::dst_reg[SS * 32 + 3], b3 = sfpi::dst_reg[SS * 32 + 3];
         gr_transp(b0, b1, b2, b3);
-        sa = a0;
-        sb = b0;
+        sfpi::dst_reg[SS * 32 + 9] = b0;
     }
 #pragma GCC unroll 2
     for (int e = 0; e < 2; e++) {
         sfpi::vFloat t = sfpi::dst_reg[BASE + e];
         sfpi::vFloat u = sfpi::dst_reg[BASE + 2 + e];
         if constexpr (SC) {
-            t = t * sa + u * sb;
+            t = t * sfpi::dst_reg[SS * 32 + 8] + u * sfpi::dst_reg[SS * 32 + 9];
         } else {
             t = t + u;
         }
