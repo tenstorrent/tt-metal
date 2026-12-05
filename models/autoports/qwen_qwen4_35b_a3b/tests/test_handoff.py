@@ -34,6 +34,13 @@ def main():
     ap.add_argument("--P", type=int, default=1000)
     ap.add_argument("--T", type=int, default=6)
     ap.add_argument("--B", type=int, default=1)
+    ap.add_argument(
+        "--reload",
+        choices=("every", "first"),
+        default="every",
+        help="every: teacher-forced, rows reloaded each step; first: reload at step 0 only, the device's "
+        "own greedy tokens feed the next steps (reference prefills use those tokens)",
+    )
     a = ap.parse_args()
     ids = json.load(open(f"{GROOT}/decode_P3000_T8/index.json"))["token_ids"]
     B, P, T = a.B, a.P, a.T
@@ -49,16 +56,23 @@ def main():
         pos = torch.full((B,), -1, dtype=torch.int64)
         pt = torch.zeros(B, 64, dtype=torch.int32)
         pt[0] = r.pt[0]
+        seq = list(ids[:P])
         for j in range(T):
-            tok[0, 0], pos[0] = ids[P + j], P + j
-            h = gen.decode(tok, pos, pt, None, reload_inputs=True, reload_page_table=j == 0,
+            every = a.reload == "every" or j == 0
+            nxt = ids[P + j] if a.reload == "every" else (int(lgP.argmax()) if j == 0 else own)
+            seq.append(nxt)
+            tok[0, 0], pos[0] = nxt, P + j
+            h = gen.decode(tok, pos, pt, None, reload_inputs=every, reload_page_table=j == 0,
                            reload_sampling_params=False, reset_sampling_state=False)  # fmt: skip
             lg = h["logits"] if isinstance(h, dict) else h
             dec.append(torch.as_tensor(lg).float().reshape(B, -1)[0].clone())
-        print(f"[handoff] P={P}: prefill top-1 {int(lgP.argmax())} (text next {ids[P]})")
+            own = int(gen.read_tokens(h)[0])
+            if j < 3:
+                print(f"[handoff] step {j}: device token {own}, host logits argmax {int(dec[-1].argmax())}")
+        print(f"[handoff] P={P} reload={a.reload}: prefill top-1 {int(lgP.argmax())} (text next {ids[P]})")
         for j in range(T):
             alloc = Alloc(64)
-            _, ref = cold(gen, B, ids[: P + j + 1], alloc)
+            _, ref = cold(gen, B, seq[: P + j + 1], alloc)
             d = dec[j][: ref.numel()]
             print(f"[handoff] step {j} pos {P + j}: decode vs prefill({P + j + 1}) pcc {pcc(d, ref):.5f} "
                   f"top-1 {int(d.argmax())} vs {int(ref.argmax())}")  # fmt: skip
