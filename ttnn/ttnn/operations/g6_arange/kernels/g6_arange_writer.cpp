@@ -92,37 +92,48 @@ void kernel_main() {
                                         : block_units;
         const uint32_t slot_addr = staging_base + (block % staging_depth) * slot_bytes;
 
+        const uint32_t block_elems = this_units * unit_elems;
+
         // ---- make_values_block ----
         if (block >= staging_depth) {
+            DeviceZoneScopedN("slot_flush_wait");
             noc_async_writes_flushed();  // slot's previous writes have left L1
         }
-        volatile tt_l1_ptr uint32_t* words = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(slot_addr);
-        const uint32_t block_elems = this_units * unit_elems;
-        for (uint32_t k = 0; k < block_elems; ++k) {
-            if constexpr (value_encoding == ENCODE_FLOAT32) {
-                words[k] = encode_float32((int64_t)v);
-            } else {
-                words[k] = (uint32_t)v;
+        {
+            DeviceZoneScopedN("make_values");
+            volatile tt_l1_ptr uint32_t* words = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(slot_addr);
+            for (uint32_t k = 0; k < block_elems; ++k) {
+                if constexpr (value_encoding == ENCODE_FLOAT32) {
+                    words[k] = encode_float32((int64_t)v);
+                } else {
+                    words[k] = (uint32_t)v;
+                }
+                v += step;
             }
-            v += step;
         }
 
         // ---- store_block ----
-        if constexpr (store_mapping == STORE_TILE) {
-            for (uint32_t j = 0; j < this_units; ++j) {
-                const uint32_t src = slot_addr + j * unit_bytes;
-                const uint32_t page = unit0 + j;
-                noc_async_write(src, out.get_noc_addr(page, 0), half_unit_bytes);
-                noc_async_write(src + half_unit_bytes, out.get_noc_addr(page, face_bytes), half_unit_bytes);
+        {
+            DeviceZoneScopedN("store_issue");
+            if constexpr (store_mapping == STORE_TILE) {
+                for (uint32_t j = 0; j < this_units; ++j) {
+                    const uint32_t src = slot_addr + j * unit_bytes;
+                    const uint32_t page = unit0 + j;
+                    noc_async_write(src, out.get_noc_addr(page, 0), half_unit_bytes);
+                    noc_async_write(src + half_unit_bytes, out.get_noc_addr(page, face_bytes), half_unit_bytes);
+                }
+            } else {
+                const uint32_t elems_left = num_elems - unit0 * unit_elems;
+                const uint32_t run_elems = block_elems < elems_left ? block_elems : elems_left;
+                noc_async_write(slot_addr, out.get_noc_addr(0, unit0 * unit_bytes), run_elems * elem_bytes);
             }
-        } else {
-            const uint32_t elems_left = num_elems - unit0 * unit_elems;
-            const uint32_t run_elems = block_elems < elems_left ? block_elems : elems_left;
-            noc_async_write(slot_addr, out.get_noc_addr(0, unit0 * unit_bytes), run_elems * elem_bytes);
         }
         unit0 += this_units;
     }
 
     // ---- drain_writes ----
-    noc_async_write_barrier();
+    {
+        DeviceZoneScopedN("drain_writes");
+        noc_async_write_barrier();
+    }
 }
