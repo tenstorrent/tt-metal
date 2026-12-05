@@ -108,6 +108,20 @@ struct ProgramAdvancedOptions {
 
 using FabricConnectionAdvancedOptions = ProgramAdvancedOptions::FabricConnectionAdvancedOptions;
 
+// Whether a kernel is compiled in LLK debug mode.
+//
+// In LLK debug mode, the kernel is compiled with LLK asserts on (ENABLE_LLK_ASSERT), and the device checks that the
+// kernel does not touch an L1 page of a LocalTensorAccessor that holds no tensor data (padding, or pages past the
+// node's share), through element access or through an LLK operand. A failed check is reported by the Watcher when it
+// is on, and stops the core otherwise.
+//
+// LLK debug mode costs code size, and one more runtime argument per L1 tensor binding on each node.
+enum class LLKDebugMode {
+    DEFAULT,  // Follow the LLK asserts runtime option (TT_METAL_LLK_ASSERTS).
+    ENABLE,   // Always compile the kernel in LLK debug mode.
+    DISABLE,  // Never compile the kernel in LLK debug mode, e.g. for a kernel that touches padding on purpose.
+};
+
 struct KernelAdvancedOptions {
     ////////////////////////////////////////////////////////////////////////////////
     // Varargs
@@ -283,6 +297,13 @@ struct KernelAdvancedOptions {
         std::string accessor_name;  // fabric connection accessor name (used in the kernel source code)
     };
     Group<FabricConnectionBinding> fabric_connection_bindings;
+
+    ////////////////////////////////////////////////////////////////////////////////
+    // LLK debug mode
+    ////////////////////////////////////////////////////////////////////////////////
+
+    // See LLKDebugMode.
+    LLKDebugMode llk_debug_mode = LLKDebugMode::DEFAULT;
 };
 
 // Describes a resource allocation within a program's SRAM arena parameter.
