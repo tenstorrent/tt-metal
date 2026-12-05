@@ -9,10 +9,34 @@
 #include "internal/llk_metadata.h"
 #include "api/tensor/tensor_accessor_args.h"
 
+// Forward declared from dataflow_api.h / compute/common.h
+template <typename T>
+T get_arg_val(int arg_idx);
+
+// Forward declaration only: the tokens grant LocalTensorAccessor<T> access to their bank index offset.
+// Defined in api/tensor/local_tensor_accessor.h.
+template <typename T>
+class LocalTensorAccessor;
+
 namespace tensor_accessor {
 
 // The bank index read_bank_index returns when the kernel has no bank index for a binding.
 inline constexpr uint32_t kNoBankIndex = 0xFFFFFFFFu;
+
+// The bank index offset a tensor binding token carries when the kernel has no bank index for the binding.
+inline constexpr uint32_t kNoBankIndexRtaOffset = 0xFFFFFFFFu;
+
+template <uint32_t CTA_OFFSET, uint32_t ADDR_CRTA_OFFSET>
+struct TensorBindingToken;
+template <uint32_t CTA_OFFSET, uint32_t ADDR_RTA_OFFSET>
+struct PerNodeTensorBindingToken;
+
+namespace detail {
+template <uint32_t Cta, uint32_t Addr>
+uint32_t read_bank_index(const TensorBindingToken<Cta, Addr>& token);
+template <uint32_t Cta, uint32_t Addr>
+uint32_t read_bank_index(const PerNodeTensorBindingToken<Cta, Addr>& token);
+}  // namespace detail
 
 // TensorBindingToken:
 //
@@ -33,7 +57,7 @@ inline constexpr uint32_t kNoBankIndex = 0xFFFFFFFFu;
 // == How does it work? ==
 // For each kernel tensor binding, headergen emits the following into kernel_bindings_generated.h:
 //   - A type alias:  using my_TA_name_t = TensorBindingToken<CTA_OFFSET, ADDR_CRTA_OFFSET>;
-//   - A token value: constexpr my_TA_name_t my_TA_name{LLKMetadata{.format = ..., .face_r_dim = ...}};
+//   - A token value: constexpr my_TA_name_t my_TA_name{LLKMetadata{...}, bank_index_rta_offset};
 //
 // This indirection gives us ultimate future-proofing flexibility over what actually goes into the
 // TensorBindingToken. We can change TensorBindingToken at any time, or add a wrapper-type indirection,
@@ -49,10 +73,13 @@ struct TensorBindingToken {
     static constexpr args_t args{};
     static constexpr uint32_t addr_crta_offset = ADDR_CRTA_OFFSET;  // in bytes
 
-    // Construct a TensorBindingToken with LLK metadata.
+    // Construct a TensorBindingToken with LLK metadata, and the byte offset of the node's bank index in the
+    // per-node runtime args (kNoBankIndexRtaOffset when the kernel has no bank index for the binding).
     // Read these metadata with get_dataformat(token) / get_face_r_dim(token) / ...,
     // or construct an operand with LLKOperandFrom<token>.
-    explicit constexpr TensorBindingToken(binding_details::LLKMetadata llk) noexcept : llk_metadata_(llk) {}
+    explicit constexpr TensorBindingToken(
+        binding_details::LLKMetadata llk, uint32_t bank_index_rta_offset) noexcept :
+        llk_metadata_(llk), bank_index_rta_offset_(bank_index_rta_offset) {}
 
 private:
     template <uint32_t Cta, uint32_t Addr>
@@ -66,7 +93,13 @@ private:
     template <uint32_t Cta, uint32_t Addr>
     friend constexpr uint8_t get_num_faces_c_dim(const TensorBindingToken<Cta, Addr>& token);
 
+    template <typename T>
+    friend class ::LocalTensorAccessor;
+    template <uint32_t Cta, uint32_t Addr>
+    friend uint32_t detail::read_bank_index(const TensorBindingToken<Cta, Addr>& token);
+
     binding_details::LLKMetadata llk_metadata_;
+    uint32_t bank_index_rta_offset_;
 };
 
 /**
@@ -133,7 +166,10 @@ struct PerNodeTensorBindingToken {
     static constexpr args_t args{};
     static constexpr uint32_t addr_rta_offset = ADDR_RTA_OFFSET;  // in bytes
 
-    explicit constexpr PerNodeTensorBindingToken(binding_details::LLKMetadata llk) noexcept : llk_metadata_(llk) {}
+    // Construct a PerNodeTensorBindingToken, as TensorBindingToken above.
+    explicit constexpr PerNodeTensorBindingToken(
+        binding_details::LLKMetadata llk, uint32_t bank_index_rta_offset) noexcept :
+        llk_metadata_(llk), bank_index_rta_offset_(bank_index_rta_offset) {}
 
 private:
     template <uint32_t Cta, uint32_t Addr>
@@ -147,7 +183,13 @@ private:
     template <uint32_t Cta, uint32_t Addr>
     friend constexpr uint8_t get_num_faces_c_dim(const PerNodeTensorBindingToken<Cta, Addr>& token);
 
+    template <typename T>
+    friend class ::LocalTensorAccessor;
+    template <uint32_t Cta, uint32_t Addr>
+    friend uint32_t detail::read_bank_index(const PerNodeTensorBindingToken<Cta, Addr>& token);
+
     binding_details::LLKMetadata llk_metadata_;
+    uint32_t bank_index_rta_offset_;
 };
 
 // LLK metadata getters for PerNodeTensorBindingToken, as for TensorBindingToken above.
@@ -203,15 +245,20 @@ struct NullTensorBindingToken {
 
 namespace detail {
 
+// Returns the runtime arg word at byte offset `rta_offset`, or kNoBankIndex when the offset is kNoBankIndexRtaOffset.
+inline uint32_t read_bank_index_at(uint32_t rta_offset) {
+    return rta_offset == kNoBankIndexRtaOffset ? kNoBankIndex : get_arg_val<uint32_t>(rta_offset / sizeof(uint32_t));
+}
+
 // Returns this node's bank index for the tensor bound to `token`, or kNoBankIndex when the kernel has none.
 // A kernel compiled in LLK debug mode has a bank index for each of its L1 tensor bindings.
 template <uint32_t Cta, uint32_t Addr>
-uint32_t read_bank_index(const TensorBindingToken<Cta, Addr>& /*token*/) {
-    return kNoBankIndex;
+uint32_t read_bank_index(const TensorBindingToken<Cta, Addr>& token) {
+    return read_bank_index_at(token.bank_index_rta_offset_);
 }
 template <uint32_t Cta, uint32_t Addr>
-uint32_t read_bank_index(const PerNodeTensorBindingToken<Cta, Addr>& /*token*/) {
-    return kNoBankIndex;
+uint32_t read_bank_index(const PerNodeTensorBindingToken<Cta, Addr>& token) {
+    return read_bank_index_at(token.bank_index_rta_offset_);
 }
 
 }  // namespace detail

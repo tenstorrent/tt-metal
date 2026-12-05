@@ -414,7 +414,8 @@ public:
                                             bool is_per_node,
                                             uint32_t addr_offset,
                                             uint32_t num_runtime_field_crta_words,
-                                            const LLKMetadata&)>&) const override;
+                                            const LLKMetadata&,
+                                            std::optional<uint32_t> bank_index_rta_offset)>&) const override;
     const std::vector<TensorBindingHandle>& tensor_binding_handles() const { return tensor_binding_handles_; }
     void process_scratchpad_binding_handles(const std::function<void(
                                                 const std::string& accessor_name,
