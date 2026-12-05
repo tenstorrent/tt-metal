@@ -337,6 +337,16 @@ def main():
             print(f"[gen_e2e] mix: slot 0 with 15 other requests {'PASS' if ok else 'FAIL'} {got}")
             if not ok:
                 fails.append("mix: slot 0 output depends on the other 15 requests")
+        if "history0" in cases and "solo" in res:
+            # after mix: slot 0 (its previous occupant was this same request) alone, the other 15 slots idle but
+            # holding mix's requests: FAIL here = the active row depends on idle rows' stale content
+            rz, lgz, _ = cold(0)
+            o_, _ = decode_run(gen, B, {0: (rz, int(lgz.argmax()), P)}, a.steps)
+            got = [int(lgz.argmax())] + o_[0]
+            ok = got == res["solo"]
+            print(f"[gen_e2e] history0: slot 0 alone, idle rows stale {'PASS' if ok else 'FAIL'} {got}")
+            if not ok:
+                fails.append("history0: slot 0 depends on idle rows' stale state")
         if "history" in cases and "solo" in res:
             # the same request twice in a row in the same slot (state left by the previous occupant)
             s_ = min(3, B - 1)
