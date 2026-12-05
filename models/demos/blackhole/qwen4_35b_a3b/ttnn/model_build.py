@@ -1,0 +1,313 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
+# SPDX-License-Identifier: Apache-2.0
+"""B5-MODEL: the default factories of ``ttnn/model.py`` = the glue from converter files and merged parts to a ``Qwen4Model``.
+
+``default_parts_factory``  embedding table, final mixer + LM-head shard, greedy tail, resolve, PLE device block + host lookup (b2-embhead / b2-ple).
+``default_layer_factory``  one decoder layer from b4-layer0's pieces (``ttnn/layer.py``: ``Hc``, ``GdnShard``, ``QsaShard``, ``MoeShard``).
+
+b4-layer0's ``ttnn/layer.py`` is not in the base branch yet: set ``QWEN4_LAYER_IMPL=<path to its layer.py>`` to load it from its worktree (read-only), else
+``models.demos.blackhole.qwen4_35b_a3b.ttnn.layer`` is imported. Both resolve their own imports against the current worktree.
+Resource sharing the per-layer classes do NOT do themselves (each ``MoeShard`` owns an L1 ``out`` of 128 KB on 8 cores: 40 layers = 5 MB per core, over
+the L1): ``share_experts_workspace`` aliases the persistent workspace of every layer onto the first one.
+"""
+
+from __future__ import annotations
+
+import importlib
+import importlib.util
+import os
+from types import SimpleNamespace
+
+import torch
+
+import ttnn
+from models.demos.blackhole.qwen4_35b_a3b.config import LINEAR, Qwen4Config
+from models.demos.blackhole.qwen4_35b_a3b.ttnn import embedding_head as eh
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.hc_stock import HCStock
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.hcdense_consts import SNAPSHOT
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.weights import Unit
+
+DRAM = ttnn.DRAM_MEMORY_CONFIG
+RESOLVE_STRIDE = 16  # packed candidate row (fp32 [max | local id | 14 zeros])
+
+
+def layer_impl():
+    """b4-layer0's module (see the module docstring)."""
+    path = os.environ.get("QWEN4_LAYER_IMPL")
+    if path:
+        spec = importlib.util.spec_from_file_location("qwen4_layer_impl", path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+    try:
+        return importlib.import_module("models.demos.blackhole.qwen4_35b_a3b.ttnn.layer")
+    except ModuleNotFoundError as e:
+        raise RuntimeError(
+            "ttnn/layer.py (b4-layer0) is not in this tree yet: set QWEN4_LAYER_IMPL=<path to its layer.py> or pass layer_factory="
+        ) from e
+
+
+# ------------------------------------------------------------------------------------------------ parts
+class _Embedding(eh.TokenEmbedding):
+    """``TokenEmbedding`` over a table already on the device (the converter file), no upload."""
+
+    def __init__(self, dev, table_dev):
+        self.dev, self.table = dev, table_dev
+
+
+class FileHead(eh.FinalHead):
+    """``FinalHead`` whose LM-head shard is the converter file (``dram_sharded_weight`` bfp8, already on the device)."""
+
+    def __init__(self, dev, mixer: HCStock, w_dev, *, lm_dtype="bf8", lm_readers=3, lm_nc=32, out_l1=True):
+        k, n = int(w_dev.shape[-2]), int(w_dev.shape[-1])
+        if (k, n) != (eh.HIDDEN, eh.VOCAB_PER_CHIP):
+            raise ValueError(f"LM head shard must be ({eh.HIDDEN}, {eh.VOCAB_PER_CHIP}), got {(k, n)}")
+        self.dev, self.lm_dtype, self.out_l1, self.mixer, self.w = dev, lm_dtype, out_l1, mixer, w_dev
+        fid = eh.dm.dense_math_fidelity_name(eh.DTYPES[lm_dtype])
+        self.ckc = ttnn.init_device_compute_kernel_config(
+            dev.arch(),
+            math_fidelity=getattr(ttnn.MathFidelity, fid),
+            math_approx_mode=False,
+            fp32_dest_acc_en=True,
+            packer_l1_acc=False,
+        )
+        self.act_mc, pc = eh.dm.dram_sharded_matmul_configs(dev, k, n, num_cores=lm_nc)
+        self.pc = ttnn.MatmulMultiCoreReuseMultiCastDRAMShardedProgramConfig(
+            in0_block_w=pc.in0_block_w, per_core_M=1, per_core_N=pc.per_core_N, fused_activation=None,
+            num_workers_per_dram_bank=lm_readers, use_multicore_pipeline=True,
+        )  # fmt: skip
+        self.out_mc = ttnn.L1_WIDTH_SHARDED_MEMORY_CONFIG if out_l1 else DRAM
+        self.fid = fid
+
+
+def mixer_host_weights(unit: Unit, chip: int = 0) -> dict:
+    """``HCStock`` host dict of the FINAL mixer from the converter files (fp32; norm_scale is already (1+w)/4)."""
+    f = lambda n: unit.torch(n, chip).float()  # noqa: E731
+    down, up = f("mixer_down"), f("mixer_up")
+    return {
+        "norm_scale": f("mixer_norm_scale").reshape(1, 1, 1, -1),
+        "down_inject": down.reshape(1, 1, *down.shape[-2:]),
+        "up": up.reshape(1, 1, *up.shape[-2:]),
+    }
+
+
+def ple_host_weights(cfg: Qwen4Config, unit: Unit, chip: int = 0):
+    """``PleDevice`` weights (``tt/ple.py::PleWeights`` fields) from layer01's converter files. Gammas are stored as ``1 + w`` fp32: raw w = file - 1."""
+    f = lambda n: unit.torch(n, chip).float()  # noqa: E731
+    kv = f("ple_kv").reshape(cfg.hidden_size, -1)  # [2048, 8192 + 2048] = [Wk^T | Wv^T]
+    width = cfg.residual_width
+    return SimpleNamespace(
+        hidden_size=cfg.hidden_size,
+        branches=cfg.residual_branches,
+        conv_kernel=cfg.ple_conv_kernel,
+        conv_dilation=cfg.ple_conv_dilation,
+        eps=cfg.rms_norm_eps,
+        key=kv[:, :width].t().contiguous(),
+        value=kv[:, width:].t().contiguous(),
+        norm_key=f("ple_norm_key").reshape(-1) - 1.0,
+        norm_query=f("ple_norm_query").reshape(-1) - 1.0,
+        norm_conv=f("ple_norm_conv").reshape(-1) - 1.0,
+        conv=f("ple_conv_taps").reshape(width, 1, cfg.ple_conv_kernel),
+    )
+
+
+class FileParts:
+    """Embedding, final mixer, LM head, tail, resolve, PLE: the non-layer parts of one chip slice, from converter files."""
+
+    def __init__(self, build, *, with_ple: bool = True, with_ple_host: bool = True):
+        from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import greedy_tail as gt
+
+        self.gt = gt
+        mesh, cfg, ld, o = build.mesh, build.cfg, build.loader, build.opts
+        self.mesh, self.cfg, self.users = mesh, cfg, o.users
+        g = Unit("global", ld.root)
+        table = ld.load("global", "embedding")  # [1,1,V,H] RM bf16 (loader views to 4-D)
+        self.emb = _Embedding(mesh, ttnn.reshape(table, (cfg.vocab_size, cfg.hidden_size)))
+        mixer = HCStock(mesh, mixer_host_weights(g, build.chip), eh.MIXER_P1 if o.mixer == "p1" else eh.MIXER_P0)
+        self.head = FileHead(mesh, mixer, ld.load("global", "lm_head"), lm_dtype=o.lm_dtype)
+        self.devices = 4  # chips of the TP4 design: width of the gathered candidate rows is devices * 16
+        self.consts = gt.ResolveConstants(mesh, cfg, self.devices)
+        self.ple = self.ple_host = None
+        if with_ple and cfg.ple_layers:
+            from models.demos.blackhole.qwen4_35b_a3b.ttnn import ple_device as pd
+
+            w = ple_host_weights(cfg, Unit(f"layer{cfg.ple_layers[0]:02d}", ld.root), build.chip)
+            self.ple = pd.PleDevice(
+                mesh, w, wdtype=o.ple_wdtype, readers=3, mid=ttnn.L1_MEMORY_CONFIG, ring=True, lean=True
+            )
+            if with_ple_host:
+                from models.demos.blackhole.qwen4_35b_a3b.ttnn.ple_host import PleHostLookup, PleTable
+
+                self.ple_host = PleHostLookup(PleTable.open(SNAPSHOT), lanes=o.users)
+        self._resolved = False
+
+    # ---- persistent buffers (before any capture)
+    def alloc_ids(self):
+        return self.emb.alloc_ids()
+
+    def alloc_ple_rows(self):
+        return self.ple.alloc_rows()
+
+    def alloc_residual(self):
+        return ttnn.from_torch(
+            torch.zeros(1, self.cfg.residual_branches, self.users, self.cfg.hidden_size),
+            dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.mesh, memory_config=DRAM,
+        )  # fmt: skip
+
+    def alloc_token_row(self):
+        return ttnn.from_torch(
+            torch.zeros(1, 1, 1, 32), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=self.mesh, memory_config=DRAM
+        )
+
+    # ---- host -> device (in place)
+    def upload_ids(self, tokens: torch.Tensor, buf):
+        ttnn.copy_host_to_device_tensor(self.emb.host_ids(tokens.to(torch.int32)), buf)
+
+    def upload_ple_rows(self, staging: torch.Tensor, buf):
+        ttnn.copy_host_to_device_tensor(self.ple.host_rows(staging), buf)
+
+    def reset_ple(self, keep: torch.Tensor):
+        self.ple.reset_lanes(keep)
+
+    # ---- device ops
+    def residual(self, ids4):
+        return self.emb.residual(ids4)
+
+    def head_logits(self, R):
+        r = ttnn.to_memory_config(
+            R, self.head.mixer.r_mc
+        )  # the sharded-norm mixer wants R in its own layout (no-op when equal)
+        return self.head.logits(r)
+
+    def tail(self, logits):
+        return self.gt.greedy_candidates_transposed(logits)
+
+    def can_resolve(self, gathered) -> bool:
+        return int(gathered.shape[3]) == self.devices * RESOLVE_STRIDE
+
+    def resolve(self, gathered, into):
+        self._resolved = True
+        return self.gt.resolve(gathered, self.consts.tie_break, self.consts.vocab_starts, into=into)
+
+    def copy_into(self, src, dst):
+        ttnn.copy(src, dst)
+
+    def read_tokens(self, token_row, cand, chip: int) -> torch.Tensor:
+        if self.can_resolve(cand):  # gathered rows of all chips: the resolved global ids
+            return ttnn.to_torch(token_row).float().reshape(-1)[: self.users].long()
+        packed = ttnn.to_torch(cand).float().reshape(self.users, -1)  # slice mode: this chip's candidates only
+        return packed[:, 1].long() + chip * self.cfg.per_chip(4).vocab_per_chip
+
+
+def default_parts_factory(build) -> FileParts:
+    return FileParts(build)
+
+
+# ------------------------------------------------------------------------------------------------ layers
+def qsa_weights_from_files(cfg: Qwen4Config, unit: Unit, chip: int):
+    """``QsaWeights`` of the chip's shard as the device holds them (dequantized converter files, gammas ``(1+w) - 1``), the form
+    ``QsaChipStock`` takes (b4-layer0's ``layer_oracle.qsa_shard_weights_from_files``)."""
+    from dataclasses import replace
+
+    from models.demos.blackhole.qwen4_35b_a3b.tt.qsa import QsaDims, QsaWeights
+
+    d = QsaDims.from_config(cfg)
+    qh, kvh = d.query_heads // 2, d.kv_heads // 2
+    qw, kvw, iw = qh * d.head_dim, kvh * d.head_dim, (d.index_query_heads + 1) * d.index_head_dim
+    m = unit.torch("qsa_qkvgi", chip).float().reshape(d.hidden_size, -1).t()  # [5248, 2048] rows [q|gate|k|v|iq|ik]
+    q, g, k, v, ix = m.split([qw, qw, kvw, kvw, iw])
+    qg = torch.stack([q.reshape(qh, d.head_dim, -1), g.reshape(qh, d.head_dim, -1)], 1).reshape(2 * qw, -1)
+    gam = lambda n: unit.torch(n, chip).float().reshape(-1) - 1.0  # noqa: E731
+    bf = lambda t: t.contiguous().bfloat16()
+    return QsaWeights(
+        dims=replace(d, query_heads=qh, kv_heads=kvh), eps=cfg.rms_norm_eps, qg=bf(qg), k=bf(k), v=bf(v), index_qk=bf(ix),
+        out=bf(unit.torch("qsa_out", chip).float().reshape(qw, d.hidden_size).t()),
+        q_norm=bf(gam("qsa_q_norm")), k_norm=bf(gam("qsa_k_norm")),
+        index_q_norm=bf(gam("qsa_idx_q_norm")), index_k_norm=bf(gam("qsa_idx_k_norm")),
+    )  # fmt: skip
+
+
+def share_experts_workspace(build, se) -> None:
+    """Alias the persistent routed-expert workspace (input rows, routing, scores, L1 output) of ``se`` onto the first layer's."""
+    names = ("x", "idx", "scores", "out")
+    ws = build.shared.get("experts_ws")
+    if ws is None:
+        build.shared["experts_ws"] = {n: getattr(se, n) for n in names}
+        return
+    for n in names:
+        ttnn.deallocate(getattr(se, n))
+        setattr(se, n, ws[n])
+
+
+class ConverterLayer:
+    """``DeviceLayer`` (see ``ttnn/model.py``) from b4-layer0's pieces for chip slice ``build.chip``."""
+
+    def __init__(self, spec, L):
+        b, cfg = spec.build, spec.build.cfg
+        mesh, chip = b.mesh, b.chip
+        self.kind = "gdn" if spec.kind == LINEAR else "qsa"
+        self.L, self.index, self.cfg = L, spec.index, cfg
+        unit = L.Unit(spec.index, b.weights_root)
+        layout = b.shared.setdefault("gr_layout", L.grr.Layout(mesh))
+        self.hc = {w: L.Hc(mesh, unit, w, layout) for w in ("attn", "mlp")}
+        if self.kind == "gdn":
+            aux = ttnn.DRAM_MEMORY_CONFIG if os.environ.get("QWEN4_GDN_RING_DRAM") else ttnn.L1_MEMORY_CONFIG
+            self.mix = L.GdnShard(mesh, unit, chip, aux=aux)
+        else:
+            self.cos, self.sin = _rope_tables(cfg, b.opts.context + 256)
+            self.mix = L.QsaShard(
+                mesh,
+                qsa_weights_from_files(cfg, unit, chip),
+                unit,
+                chip,
+                ctx=b.opts.context + 128,
+                users=b.opts.users // 2,
+            )
+        self.owns_inputs = True
+        if self.kind == "qsa" and b.opts.share_qsa_inputs:
+            # the step inputs (rope rows, masks, selection indices ...) depend on the position only: the first QSA layer of this chip owns
+            # one dict of device tensors (created by its first ``set_pos``), the others alias it, so a step writes them once, not 10 times.
+            inp = b.shared.setdefault(("qsa_inputs", chip), self.mix.chain.inp)
+            self.owns_inputs = inp is self.mix.chain.inp
+            self.mix.chain.inp = inp
+        self.moe_shard = L.MoeShard(mesh, unit, cfg, chip)
+        share_experts_workspace(b, self.moe_shard.se)
+
+    def hc_read(self, which, R):
+        return self.hc[which].read(R)
+
+    def mixer(self, block, ctx):
+        return self.mix.mixer(block, ctx.gdn_phase) if self.kind == "gdn" else self.mix.mixer(block)
+
+    def moe(self, block, ctx):
+        return self.moe_shard.partial(block)
+
+    def hc_write(self, which, reduced, R, coef):
+        return self.hc[which].write(reduced, R, coef, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+
+    def set_position(self, pos):
+        if self.kind == "qsa" and self.owns_inputs:
+            self.mix.set_pos(pos, self.cos, self.sin)
+
+    def reset(self):
+        if self.kind == "gdn":
+            self.mix.reset()
+        else:
+            ch = self.mix.chain
+            for t, dt in ((ch.kv, ttnn.bfloat16), (ch.idx, ttnn.bfloat16), (ch.ring, ttnn.bfloat16)):
+                z = ttnn.from_torch(torch.zeros(tuple(t.shape)), dtype=dt, layout=t.layout)
+                ttnn.copy_host_to_device_tensor(z, t)
+
+
+def _rope_tables(cfg: Qwen4Config, length: int):
+    from models.demos.blackhole.qwen4_35b_a3b.reference import rope_cos_sin
+
+    pos = torch.arange(length).reshape(1, -1)
+    cos, sin = rope_cos_sin(
+        pos, cfg.qsa_rope_dim, cfg.rope_theta, mrope_section=cfg.mrope_section, dtype=torch.bfloat16
+    )
+    return cos[0], sin[0]
+
+
+def default_layer_factory(spec) -> ConverterLayer:
+    return ConverterLayer(spec, layer_impl())
