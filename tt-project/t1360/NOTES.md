@@ -92,3 +92,28 @@ Next step (run after the chain ends):
 3. TABLE.txt sections T, B, S and X: f12-2p, f8d20-2p (and f8d40-2p, f8r4-2p, f8-2e if rendered) against f8-2p of the
    same job, seeds 42-44, the rule's four lines and the softness guard.
 4. ANSWER.txt in /home/smarton/fasth3/private/erosmax-wobble-seeds/, result.json `message`, `ttp obligation receipt o497`.
+
+## State at 11:55 PST 12-05 (run 4910): the answer is written, the task is done
+
+Job 024 (blx04, 11:19-11:27 PST): broker status failed, exit 7 = the driver's own "plan not all kept" code. Last log
+lines: "T1360 v1t: the test passed but the plan is not all kept (v1t-ex4fl-10-f8d20-2p-s42: 20 s needed, 18 s left):
+resumable" / "STATUS: failed" / "EXIT CODE: 7" / "RUNTIME: 516.7s". First error-level line: log line 1850, an op log
+line of the warm-up clip ("mesh_partition of tensor dim 3 along mesh axis 0 ..."); the driver's error list is empty,
+device healthy after it. 10 of 12 planned clips kept; refine start 0.2 at seeds 42 and 43 not rendered. The cap of
+one job is used: no further device job in this task.
+
+Rows (TABLE.txt, 465 rows, written 11:30 PST by post1360.sh; ANSWER.txt has them with the reconcile):
+- General: yes. Streams one pass 4: 10 of 10 seeds (kept mp4s, R 2.38-2.60), 5 of 5 lossless (R 1.95); no counted
+  ErosMax row under R 1.5 on lossless frames (lowest on any export 1.38); scenes ex1s R 1.81-2.39, ex2fl R 1.51-1.68;
+  Mystic streams R 1.69; LightX2V R 1.45.
+- Arms: none better than two passes 8+3 by the rule. 12+3: P 0.387 against 0.391 on 3 seeds, +2.95 s a clip
+  (17.87 against 14.92 s). Refine start 0.2 (MINIMAX_H3_REFINE_DENOISE=0.2), seed 44 only: P 0.358 against 0.391
+  (-8.4%, miss), plain -3.2% (miss), F -4.7% text, -8.9% leaves, detail +4%: "no lead on 1 seed".
+- Seconds, seed 42: 8+3 14.70 = 5.97 small + 6.59 full (0.31 upscale in it) + 0.36 + 0.02 + 0.38 + 1.29 decode + 0.09
+  not assigned; 12+3 17.76 = 9.06 + 6.56 + 0.39 + 0.02 + 0.40 + 1.28 + 0.05. Host load 94-103 during the job.
+- Answer: cause known as to where (latent-frame starts, in the latents plus a decoder floor: task 1340), not why; no
+  fix in hand; serving keeps 8+3 LCM on start pictures and one pass 4 on streams; proposal to rest the sampler side.
+
+Files: /home/smarton/fasth3/private/erosmax-wobble-seeds/ANSWER.txt, TABLE.txt, RULE-SEEDS.txt, pairs/ (6 same-noise
+pairs made by pairs1360.sh through fasth3-cpu). Clips: /home/smarton/fasth3/data/t1360/out/v1t/.
+Nothing is left to run. Not pushed: reads, clips and notes only.
