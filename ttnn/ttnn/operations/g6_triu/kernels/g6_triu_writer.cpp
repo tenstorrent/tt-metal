@@ -45,6 +45,7 @@ void kernel_main() {
     const int32_t d = static_cast<int32_t>(get_common_arg_val<uint32_t>(1));
     const uint32_t first_tile = get_arg_val<uint32_t>(0);
     const uint32_t core_tiles = get_arg_val<uint32_t>(1);
+    const uint32_t walk_rot = get_arg_val<uint32_t>(2);  // R3 bank-stagger start (host: BANK_STAGGER)
 
     const auto output_accessor = TensorAccessor(output_args, output_addr, page_bytes);
 
@@ -56,13 +57,14 @@ void kernel_main() {
         zero_page_addr = get_read_ptr(cb_zero_tile);
     }
 
-    g6_triu::TileCursor cursor = g6_triu::make_cursor<tensor_w_tiles, tensor_h_tiles, tile_stride>(first_tile);
+    g6_triu::Walk cursor =
+        g6_triu::make_walk<tensor_w_tiles, tensor_h_tiles, tile_stride>(first_tile, walk_rot, core_tiles);
     uint32_t zero_idx = 0;  // per-class ownership counters (same walk as the reader)
     uint32_t nz_idx = 0;
 
     for (uint32_t m0 = 0; m0 < core_tiles; m0 += block_tiles) {
         const uint32_t n = (core_tiles - m0) < block_tiles ? (core_tiles - m0) : block_tiles;  // ragged in work only
-        const g6_triu::TileCursor block_start = cursor;
+        const g6_triu::Walk block_start = cursor;
 
         // store_zero_tiles_block (independent of the reader: source is the core-local zero page)
         bool any_nonzero = false;
@@ -84,7 +86,7 @@ void kernel_main() {
         if constexpr (writes_nz) {
             if (any_nonzero) {
                 const uint32_t block_addr = get_read_ptr(cb_input_tiles);
-                g6_triu::TileCursor c = block_start;
+                g6_triu::Walk c = block_start;
                 for (uint32_t s = 0; s < n; ++s) {
                     const int32_t delta = c.delta(d);
                     const g6_triu::TileClass cls = g6_triu::classify(delta);

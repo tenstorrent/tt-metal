@@ -3,3 +3,4 @@
 {"event":"test_run","status":"pass","test":"test_g6_triu_sweep.py","params":"c1,c4,c2,c3 x RZ{0,2,4} x RNZ{0,2,4} x EM{reader,owner}, 72 bit-exact","ts":"2026-12-05T04:17:45+01:00"}
 {"event":"test_run","status":"pass","detail":"split edge store bit-exact 144 combos; c1 3607->2870 (split), 2810 (split+nz2/4)","ts":"2026-12-05T04:22:53+01:00"}
 {"event":"test_run","status":"pass","detail":"R2 final: unit dir 45 pass, golden test_golden 11/11, c1 3570->2799, c4 3493->2693, c2 34.4->31.0us","ts":"2026-12-05T04:24:49+01:00"}
+{"event":"test_run","refinement":3,"status":"pass","tests":"unit dir 49 + golden test_golden 11/11","perf":"c1 2810->2809 flat, c4 -3.5%, c2 -2%, all-zero -12.6%; trid per-tile null on memcpy floor","ts":"2026-12-05T04:34:56+01:00"}

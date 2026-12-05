@@ -56,6 +56,7 @@ void kernel_main() {
     const uint32_t output_addr = get_common_arg_val<uint32_t>(2);
     const uint32_t first_tile = get_arg_val<uint32_t>(0);
     const uint32_t core_tiles = get_arg_val<uint32_t>(1);
+    const uint32_t walk_rot = get_arg_val<uint32_t>(2);  // R3 bank-stagger start (host: BANK_STAGGER)
 
     const auto input_accessor = TensorAccessor(input_args, input_addr, page_bytes);
     [[maybe_unused]] const auto output_accessor = TensorAccessor(output_args, output_addr, page_bytes);
@@ -69,7 +70,8 @@ void kernel_main() {
         zero_page_addr = get_read_ptr(cb_zero_tile_reader);
     }
 
-    g6_triu::TileCursor cursor = g6_triu::make_cursor<tensor_w_tiles, tensor_h_tiles, tile_stride>(first_tile);
+    g6_triu::Walk cursor =
+        g6_triu::make_walk<tensor_w_tiles, tensor_h_tiles, tile_stride>(first_tile, walk_rot, core_tiles);
     uint32_t zero_idx = 0;  // per-class ownership counters (same walk as the writer)
     uint32_t nz_idx = 0;
 
@@ -84,7 +86,7 @@ void kernel_main() {
         const uint32_t block_addr = get_write_ptr(cb_input_tiles);
 
         // load_nonzero_tiles_block
-        const g6_triu::TileCursor block_start = cursor;
+        const g6_triu::Walk block_start = cursor;
         const uint32_t block_nz_idx = nz_idx;
         bool any_edge = false;
         for (uint32_t s = 0; s < n; ++s) {
@@ -98,7 +100,7 @@ void kernel_main() {
 
         // store_zero_tiles_block (reader share), issued while the reads are in flight
         if constexpr (writes_zero) {
-            g6_triu::TileCursor c = block_start;
+            g6_triu::Walk c = block_start;
             for (uint32_t s = 0; s < n; ++s) {
                 if (g6_triu::classify(c.delta(d)) == g6_triu::TileClass::Zero) {
                     if (g6_triu::reader_owns<reader_zero_num, share_den>(zero_idx++)) {
@@ -113,7 +115,7 @@ void kernel_main() {
         // mask_edge_tiles_block (Reader placement: every edge tile, before the writer sees the block)
         if constexpr (edge_mask == g6_triu::EdgeMask::Reader) {
             if (any_edge) {
-                g6_triu::TileCursor c = block_start;
+                g6_triu::Walk c = block_start;
                 for (uint32_t s = 0; s < n; ++s) {
                     const int32_t delta = c.delta(d);
                     if (g6_triu::classify(delta) == g6_triu::TileClass::Edge) {
@@ -128,7 +130,7 @@ void kernel_main() {
 
         // store_nonzero_tiles_block (reader share): the writer skips these slots
         if constexpr (writes_nz) {
-            g6_triu::TileCursor c = block_start;
+            g6_triu::Walk c = block_start;
             uint32_t i = block_nz_idx;
             for (uint32_t s = 0; s < n; ++s) {
                 const int32_t delta = c.delta(d);

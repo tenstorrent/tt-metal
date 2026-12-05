@@ -108,3 +108,51 @@
   - `test_g6_triu_debug.py::test_rebalance_knobs`: 7 cases covering multi-block, single-buffer refill after the
     reader's own writes, ragged blocks, cyclic assignment, and two edge deltas per row.
   - `test_g6_triu_sweep.py`: now also sweeps `G6_RZ` / `G6_RNZ` / `G6_EM`, plus a c3 case.
+
+## Refinement 3 — Keep more bytes in flight on c1 (barrier granularity + issue order)
+- Date: 2026-12-05
+- What was done:
+  - Headroom gate first. Added `tests/.../g6_triu/test_g6_triu_ablation.py` + `ablation_kernels/`, which swap the op's
+    kernels for floor kernels on the real plan/descriptor (same 64-core grid, CBs, args). c1 medians of 12:
+    - empty: 0.2–0.34 us
+    - read-only (4 tiles per core): 1.78 us
+    - write-only (4 zero tiles per core): 2.52 us
+    - memcpy chain (read 4 → barrier → write 4): 3.02 us
+    c1's critical cores are the row-0 all-keep cores, which are exactly the memcpy chain. triu runs at 2.70–2.81 us,
+    already at or below that floor.
+  - Lever 1, per-tile / trid read retirement: measured on the floor kernels, null. Per-tile trid hand-off 3029 vs
+    block barrier 3020 ns; reader writing each tile as its trid lands 4565 vs 4558 ns. The 4 x 2 KB reads land
+    within noise of each other, so it was not ported into the op kernels.
+  - Lever 2, bank-staggered issue order, landed. New host knob `BANK_STAGGER` (default True) with
+    `plan.dram_banks` from `device.dram_grid_size()`. Each core's walk starts at list position
+    `walk_rot = (first_tile // dram_banks) % core_tiles` (new RT arg 2 for both kernels, computed once in
+    `core_assignment`) and wraps. Kernel side: a shared `g6_triu::Walk` cursor (`make_walk` / `advance` with one
+    wrap) in `g6_triu_tile_class.hpp`, replacing `TileCursor` in both kernels, so the reader and writer still
+    agree on slot order and ownership counters. False (or rot 0) = byte-identical R2 schedule.
+  - Reused: the cursor/advance machinery, the per-core RT arg path and the plan cache key. Added: `Walk`, one RT
+    arg, one knob.
+  - Device-ns, stagger off → on:
+    | case | reps | off | on | change |
+    |---|---|---|---|---|
+    | write-only floor | 12 | 2522 | 2218 | −12% |
+    | memcpy floor | 12 | 3063 | 2851 | −7% |
+    | c1 | 8 / 15 | 2810 / 2796 | 2809 / 2777 | flat |
+    | c4 | 8 | 2818 | 2720 | −3.5% |
+    | c2 | 8 | 31.35 us | 30.73 us | −2% |
+    | all-zero 512² (d=512) | 12 | 2610 | 2282 | −12.6% |
+    | all-keep 512² (d=−512) | 12 | 3106 | 3170 | +2%, noise band |
+  - Also re-checked `MIN_TILES_PER_CORE` 2/4/8 x cyclic/contiguous with the stagger. MT2 (110 cores) was ≈ −3% on
+    c1 in one 15-rep run, inside the noise band, so the R1 default was kept.
+- Accuracy achieved: bit-exact (PCC=1.0, relative RMS=0) on 512² (d 1, 0, 512, −512), 2048² (d 1, 17, −40), 96x320 (d 7)
+  and 32², including rotated walks across ragged multi-block, single-buffer and cyclic cases.
+- Golden test progress: test_golden.py 11/11 passing (regression rows not touched; the harness re-runs all).
+- Issues encountered:
+  - Run-to-run noise on c1 is ±5%, so 3-rep medians flipped sign. Every decision was made on 8–15 rep medians.
+  - Finding: c1 is now bound by the fixed DRAM read → write round trip on its all-keep cores (≈ the memcpy-chain
+    floor), not by NoC occupancy, bank pressure or barrier granularity. Next lever: a cost-weighted core assignment
+    (keep/edge tile = read + write, zero tile = write) so keep-heavy cores take fewer tiles. That is a
+    work-distribution scheme change, out of this refinement's scope.
+- Tests added:
+  - `test_g6_triu_debug.py::test_bank_stagger` (4 cases).
+  - `test_g6_triu_ablation.py` + `ablation_kernels/` (floor modes 0–9, profiling only).
+  - `test_g6_triu_sweep.py`: new `G6_BS` axis and z512 / k512 shapes.

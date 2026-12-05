@@ -44,6 +44,10 @@ READER_NZ_SHARE = 2  # keep (and non-split edge) tiles from their CB slots after
 # "split" = each edge tile is halved: the reader clears + writes rows 0-15 (NoC0), the writer rows 16-31 (NoC1).
 EDGE_MASK_RISC = "split"  # R2: c1 / c4 -20% (the RISC-V edge clear was the critical stage on diagonal cores)
 _EDGE_MASK = {"reader": 0, "owner": 1, "split": 2}  # kernel CT encoding (g6_triu::EdgeMask)
+# R3 issue order: rotate each core's walk to start at list position (first_tile // dram_banks) % core_tiles, so
+# the grid's concurrent first requests spread over every DRAM bank instead of piling onto the few banks the
+# contiguous per-core runs open on (c1: 4-tile runs on 8 banks -> 2 banks). False = R2 order (rot 0 everywhere).
+BANK_STAGGER = True
 
 # CB slots (semantic names).
 CB_INPUT_TILES = 0
@@ -78,6 +82,7 @@ class G6TriuPlan:
     reader_zero_share: int = 0
     reader_nz_share: int = 0
     edge_mask: str = "reader"
+    dram_banks: int = 0  # R3 bank stagger: DRAM bank count of the interleaved buffers; 0 = off (no rotation)
 
 
 def _div_up(a, b):
@@ -97,6 +102,7 @@ def compute_plan(
     reader_nz_share=0,
     edge_mask="reader",
     share_den=SHARE_DEN,
+    dram_banks=0,
 ) -> G6TriuPlan:
     if core_assignment not in _ASSIGNMENTS:
         raise ValueError(f"g6_triu: core_assignment must be one of {_ASSIGNMENTS}, got {core_assignment!r}")
@@ -150,14 +156,16 @@ def compute_plan(
         reader_zero_share=reader_zero_share,
         reader_nz_share=reader_nz_share,
         edge_mask=edge_mask,
+        dram_banks=dram_banks,
     )
 
 
 def core_assignment(plan: G6TriuPlan):
-    """Per-core (x, y, first_tile, core_tiles); a core's list is t = first_tile + m * plan.tile_stride.
+    """Per-core (x, y, first_tile, core_tiles, walk_rot); a core's list is t = first_tile + m * plan.tile_stride.
 
     cyclic: core k owns t = k + m*num_cores. contiguous: core k owns one consecutive range; the first
     total % num_cores cores get one extra tile. Either way the per-core counts are identical.
+    walk_rot (R3): the list position the core's walk starts at (then wraps); 0 when plan.dram_banks == 0.
     """
     cores = ttnn.grid_to_cores(plan.num_cores, plan.grid[0], plan.grid[1], True)
     base, extra = divmod(plan.total_tiles, plan.num_cores)
@@ -166,13 +174,14 @@ def core_assignment(plan: G6TriuPlan):
     for k, core in enumerate(cores):
         core_tiles = base + (1 if k < extra else 0)
         first_tile = k if plan.core_assignment == "cyclic" else start
-        out.append((core.x, core.y, first_tile, core_tiles))
+        walk_rot = (first_tile // plan.dram_banks) % core_tiles if plan.dram_banks else 0
+        out.append((core.x, core.y, first_tile, core_tiles, walk_rot))
         start += core_tiles
     return out
 
 
 def _core_range_set(assignment):
-    return ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(x, y), ttnn.CoreCoord(x, y)) for x, y, _, _ in assignment])
+    return ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(x, y), ttnn.CoreCoord(x, y)) for x, y, *_ in assignment])
 
 
 def _cb(index, page_size, num_pages, dtype, cores):
@@ -205,9 +214,9 @@ def _build_program_descriptor(plan: G6TriuPlan, input_tensor, output_tensor) -> 
 
     reader_rt = ttnn.RuntimeArgs()
     writer_rt = ttnn.RuntimeArgs()
-    for x, y, first_tile, core_tiles in assignment:
-        reader_rt[x][y] = [first_tile, core_tiles]
-        writer_rt[x][y] = [first_tile, core_tiles]
+    for x, y, first_tile, core_tiles, walk_rot in assignment:
+        reader_rt[x][y] = [first_tile, core_tiles, walk_rot]
+        writer_rt[x][y] = [first_tile, core_tiles, walk_rot]
 
     reader = ttnn.KernelDescriptor(
         kernel_source=str(KERNEL_DIR / "g6_triu_reader.cpp"),

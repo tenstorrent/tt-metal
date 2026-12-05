@@ -69,6 +69,31 @@ FORCE_INLINE void advance(TileCursor& c) {
     }
 }
 
+// R3 bank-staggered walk. A core visits its list positions m = rot, rot+1, ..., core_tiles-1, 0, ..., rot-1
+// (rot is a per-core runtime arg computed once on the host, 0 = the plain R2 order). With a contiguous
+// assignment whose per-core run divides the DRAM bank count (c1: 4 tiles, 8 banks) every core would otherwise
+// open its walk on the same couple of banks; rotating each core's start spreads the grid's concurrent
+// requests over all banks. Both kernels walk with the same Walk, so their ownership counters still agree.
+struct Walk : TileCursor {
+    uint32_t to_wrap;  // steps left before the walk jumps back to list position 0
+    uint32_t first;    // flat tile index of list position 0
+};
+
+template <uint32_t Wt, uint32_t Ht, uint32_t stride>
+FORCE_INLINE Walk make_walk(uint32_t first_tile, uint32_t rot, uint32_t core_tiles) {
+    return Walk{make_cursor<Wt, Ht, stride>(first_tile + rot * stride), core_tiles - rot, first_tile};
+}
+
+template <uint32_t Wt, uint32_t Ht, uint32_t stride>
+FORCE_INLINE void advance(Walk& w) {
+    if (--w.to_wrap == 0) {
+        static_cast<TileCursor&>(w) = make_cursor<Wt, Ht, stride>(w.first);
+        w.to_wrap = 0xFFFFFFFFu;  // at most one wrap per walk
+    } else {
+        advance<Wt, Ht, stride>(static_cast<TileCursor&>(w));
+    }
+}
+
 // R2 cross-RISC write ownership. Within each class stream (zero tiles, keep/edge tiles) of a core's
 // list, the i-th tile of that class is written by the reader iff reader_owns<num, den>(i); both kernels walk
 // the same list in the same order and keep the same per-class counters, so they agree on every owner.

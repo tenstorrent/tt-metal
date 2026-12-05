@@ -41,3 +41,5 @@ for any shape. Golden shapes (one block per core, `eff_depth = 1`): with a 110-c
 Totals (c2): DRAM read 4259840 B, DRAM write 8388608 B, NoC cross-core 0 B. (c1): read 278528 B, write 524288 B, cross-core 0 B.
 
 > Cheapest-traffic split considered: flat tile index, cyclic — at the DRAM minimum (keep+edge tiles read once, every tile written once), 0 cross-core bytes. Implemented: the same split at Phase 0; R1 switched the default to contiguous ranges (`CORE_ASSIGNMENT`, measured faster), with traffic unchanged. Every other split (contiguous ranges, row, column, 2-D) moves identical bytes; they differ only in per-core balance, which is a perf lamp, not a traffic delta.
+
+> R3 (bank-staggered walk): no CB added, resized or removed, and DRAM crossings per tensor are unchanged. Only the per-core visit order changed (walk_rot RT arg).

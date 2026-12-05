@@ -73,3 +73,33 @@ def test_rebalance_knobs(
     assert (plan.reader_zero_share, plan.reader_nz_share, plan.edge_mask) == (rz, rnz, edge_mask)
     out = ttnn.to_torch(g6_triu(x_dev, diagonal))
     assert torch.equal(out.view(torch.int16), torch.triu(x, diagonal).view(torch.int16))
+
+
+# R3 bank-staggered walk: every core with walk_rot > 0 starts mid-list and wraps. Pin the wrap across
+# block boundaries (ragged blocks, single-buffer refill), cyclic stride, and the reader/writer ownership
+# counters walking the rotated order — all bit-exact against torch.
+@pytest.mark.parametrize(
+    "shape, diagonal, block_tiles, depth, min_tiles, assignment, rnz, edge_mask",
+    [
+        ((1, 1, 512, 512), 1, None, 2, 4, "contiguous", 2, "split"),  # c1 defaults
+        ((1, 1, 2048, 2048), 17, 5, 2, 1, "contiguous", 2, "split"),  # wrap inside a ragged multi-block walk
+        ((1, 1, 2048, 2048), -40, 3, 1, 1, "cyclic", 1, "owner"),  # cyclic stride + single-buffer refill
+        ((1, 1, 96, 320), 7, 2, 2, 3, "contiguous", 3, "reader"),
+    ],
+)
+def test_bank_stagger(shape, diagonal, block_tiles, depth, min_tiles, assignment, rnz, edge_mask, device, monkeypatch):
+    monkeypatch.setattr(pd, "BANK_STAGGER", True)
+    monkeypatch.setattr(pd, "CORE_ASSIGNMENT", assignment)
+    monkeypatch.setattr(pd, "BLOCK_TILES_REQUEST", block_tiles)
+    monkeypatch.setattr(pd, "CB_DEPTH_BLOCKS", depth)
+    monkeypatch.setattr(pd, "MIN_TILES_PER_CORE", min_tiles)
+    monkeypatch.setattr(pd, "READER_NZ_SHARE", rnz)
+    monkeypatch.setattr(pd, "EDGE_MASK_RISC", edge_mask)
+    torch.manual_seed(0)
+    x = torch.randn(shape, dtype=torch.float32).to(torch.bfloat16)
+    x_dev = ttnn.from_torch(x, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    plan = g6_triu_plan(x_dev)
+    assert plan.dram_banks > 0
+    assert any(rot for *_, rot in pd.core_assignment(plan)), "case must exercise a rotated walk"
+    out = ttnn.to_torch(g6_triu(x_dev, diagonal))
+    assert torch.equal(out.view(torch.int16), torch.triu(x, diagonal).view(torch.int16))

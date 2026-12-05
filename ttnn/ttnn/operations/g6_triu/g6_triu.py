@@ -125,7 +125,13 @@ def g6_triu_plan(input_tensor) -> G6TriuPlan:
         _pd.READER_NZ_SHARE,
         _pd.EDGE_MASK_RISC,
         _pd.SHARE_DEN,
+        _dram_banks(input_tensor) if _pd.BANK_STAGGER else 0,
     )
+
+
+def _dram_banks(input_tensor) -> int:
+    g = input_tensor.device().dram_grid_size()
+    return int(g.x) * int(g.y)
 
 
 # ---------------------------------------------------------------------------
