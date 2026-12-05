@@ -1,0 +1,200 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
+# SPDX-License-Identifier: Apache-2.0
+"""Hand-off contract checker: every decode state after SP4 prefill vs after prefill-by-decode of the SAME prompt (host side, no device import).
+
+``snapshot(model, lane, n, read)`` pulls, for ONE user lane at prompt length ``n``, exactly the items of ``driver.HANDOFF_ITEMS`` out of a
+decode ``Qwen4Model`` (any mesh: ``read(tensor, device) -> torch`` returns one device's copy; the per-device keys carry ``@d``):
+
+    gdn_state[i]@d       fp32 [8,128,128]  recurrent state of the lane after token n-1
+    gdn_conv_ring[i]@d   bf16 [3,2048]     raw qkv rows of tokens n-3..n-1 (ring slot t % 4: rotation-agnostic; the slot decode writes next is stale)
+    qsa_kv_rows[i]@d     bf16 [n,2hd]      pool rows [0,n) of the user's slot            (chips of the user's pair only)
+    qsa_index_keys[i]@d  bf16 [n//4,128]   compressed index keys of the complete blocks
+    qsa_index_ring[i]@d  bf16 [32,128]     raw-key ring of the user's slot
+    ple_ring@d           bf16 [9,4,2048]   normalized conv rows of tokens n-9..n-1 (slot t % 9)
+    r_head_tap@d         bf16 [4,2048]     residual after the last layer of token n-1 (before the final mixer)
+    first_token / ple_host_tail / position   host values
+
+``compare(a, b)`` applies the per-item tolerance of ``TOLERANCES`` (C1 / C2 measured parity: GDN state PCC 0.99995, ring and pool bit-equal, outputs 0.9999)
+and returns a report; ``ok(report)`` is the gate.  The tolerance table is the only place a documented deviation is allowed.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Callable
+
+import torch
+
+INDEX_RATIO = 4  # tokens per compressed index key (cfg.index_compress_ratio)
+GDN_RING = 4
+PLE_SLOTS = 9
+CONV_HALO = 3
+
+
+@dataclass(frozen=True)
+class Tol:
+    pcc: float  # minimum PCC (1.0 = bit-equal required)
+    gain: tuple = (0.99, 1.01)  # <a,b>/<b,b> window (catches a scale error PCC does not see)
+
+
+TOLERANCES = {
+    "gdn_state": Tol(0.9999),
+    "gdn_conv_ring": Tol(1.0, (1.0, 1.0)),
+    "qsa_kv_rows": Tol(0.9999),
+    "qsa_index_keys": Tol(0.999),
+    "qsa_index_ring": Tol(0.9999),
+    "ple_ring": Tol(0.999),
+    "r_head_tap": Tol(0.999),
+}
+
+
+def pcc(a: torch.Tensor, b: torch.Tensor) -> float:
+    a, b = a.double().flatten(), b.double().flatten()
+    if torch.equal(a, b):
+        return 1.0
+    a, b = a - a.mean(), b - b.mean()
+    d = a.norm() * b.norm()
+    return float((a @ b) / d) if d > 0 else 0.0
+
+
+def gain(a: torch.Tensor, b: torch.Tensor) -> float:
+    a, b = a.double().flatten(), b.double().flatten()
+    d = float(b @ b)
+    return float(a @ b) / d if d > 0 else 1.0
+
+
+# ---------------------------------------------------------------------------------------------------------------- extraction
+def _lane(t: torch.Tensor, rows_axis: int, lane: int) -> torch.Tensor:
+    return t.select(rows_axis, lane)
+
+
+def ring_rows(slots: list[torch.Tensor], n: int, lane: int, ring: int, count: int) -> torch.Tensor:
+    """Rows of tokens n-count..n-1 from ``ring`` slots ``[.., rows, W]`` (slot t % ring holds token t); tokens < 0 are the zero row of a fresh sequence."""
+    out = []
+    for t in range(n - count, n):
+        if t < 0:
+            out.append(torch.zeros_like(slots[0].reshape(-1, slots[0].shape[-1])[lane]))
+        else:
+            out.append(slots[t % ring].reshape(-1, slots[t % ring].shape[-1])[lane])
+    return torch.stack(out).float()
+
+
+def snapshot(model, lane: int, n: int, read: Callable, devices: int = 4, qusers: int = 16, p3: bool = True) -> dict:
+    """The checklist items of ONE lane of a decode ``Qwen4Model`` (see the module docstring).  ``model.layers[i]`` are ``ConverterLayer``s
+    (``.kind``, ``.mix``), ``model.parts.ple`` the PLE block (ring mode), ``model.R_head`` the tap, ``model.parts.ple_host`` the host contexts.
+    """
+    snap: dict = {}
+    pair, qslot = lane // qusers, lane % qusers
+    for li, layer in zip(model.layer_ids, model.layers):
+        for d in range(devices):
+            if layer.kind == "gdn":
+                s = layer.mix
+                raw = read(
+                    s.state, d
+                ).float()  # p3: head-major [8, rows, 128, 128]; otherwise lane-major [rows, 8, 128, 128]
+                snap[f"gdn_state[{li}]@{d}"] = (
+                    raw.reshape(8, -1, 128, 128)[:, lane] if p3 else raw.reshape(-1, 8, 128, 128)[lane]
+                ).clone()
+                snap[f"gdn_conv_ring[{li}]@{d}"] = ring_rows([read(x, d) for x in s.ring], n, lane, GDN_RING, CONV_HALO)
+            else:
+                if d // 2 != pair:  # this chip serves the other pair's users
+                    continue
+                ch = layer.mix.chain
+                kv = read(ch.kv, d)  # [1, qusers, ctx, 2hd]
+                snap[f"qsa_kv_rows[{li}]@{d}"] = kv.reshape(qusers, -1, kv.shape[-1])[qslot, :n].float()
+                idx = read(ch.idx, d)  # [qusers, 1, blocks, 128]
+                snap[f"qsa_index_keys[{li}]@{d}"] = idx.reshape(qusers, -1, idx.shape[-1])[
+                    qslot, : n // INDEX_RATIO
+                ].float()
+                ring = read(ch.ring, d)  # [1, qusers, 32, 128]
+                snap[f"qsa_index_ring[{li}]@{d}"] = ring.reshape(qusers, -1, ring.shape[-1])[qslot].float()
+    ple = getattr(model.parts, "ple", None)
+    for d in range(devices):
+        if ple is not None and getattr(ple, "slots", None):
+            slots = [read(x, d) for x in ple.slots]  # each [1,4,32,2048]
+            rows = [
+                torch.zeros(4, 2048) if t < 0 else slots[t % PLE_SLOTS].reshape(4, -1, 2048)[:, lane].float()
+                for t in range(n - PLE_SLOTS, n)
+            ]
+            snap[f"ple_ring@{d}"] = torch.stack(rows)
+        tap = getattr(model, "R_head", None)
+        if tap is not None:
+            snap[f"r_head_tap@{d}"] = read(tap, d).float().reshape(4, -1, 2048)[:, lane]
+    host = getattr(model.parts, "ple_host", None)
+    if host is not None:
+        snap["ple_host_tail"] = host.contexts[lane].copy()
+    snap["position"] = int(model.pos)
+    return snap
+
+
+# ---------------------------------------------------------------------------------------------------------------- comparison
+def _item(key: str) -> str:
+    return key.split("[")[0].split("@")[0]
+
+
+def compare(prefill: dict, oracle: dict, tolerances: dict | None = None) -> dict:
+    """Per-key report ``{key: dict(pcc, gain, max_abs, ok, tol)}`` plus ``missing`` / ``extra`` key lists and the host-value checks."""
+    tol = TOLERANCES if tolerances is None else tolerances
+    rep, miss = {}, sorted(set(oracle) - set(prefill))
+    for k in sorted(set(prefill) & set(oracle)):
+        a, b = prefill[k], oracle[k]
+        item = _item(k)
+        if item in ("ple_host_tail", "position", "first_token"):
+            eq = bool((a == b).all()) if hasattr(a, "all") else a == b
+            rep[k] = dict(ok=eq, equal=eq)
+            continue
+        t = tol.get(item)
+        if t is None:
+            raise KeyError(f"no tolerance for {item}")
+        if a.shape != b.shape:
+            rep[k] = dict(ok=False, shape=(tuple(a.shape), tuple(b.shape)))
+            continue
+        p, g = pcc(a, b), gain(a, b)
+        rep[k] = dict(
+            pcc=p,
+            gain=g,
+            max_abs=float((a.float() - b.float()).abs().max()),
+            ok=bool(p >= t.pcc and t.gain[0] <= g <= t.gain[1] and torch.isfinite(a.float()).all()),
+            tol=t.pcc,
+        )
+    return dict(items=rep, missing=miss, extra=sorted(set(prefill) - set(oracle)))
+
+
+def ok(report: dict) -> bool:
+    return not report["missing"] and all(v["ok"] for v in report["items"].values())
+
+
+def summary(report: dict) -> dict:
+    """Worst PCC / gain deviation per item kind, the failing keys, and the missing keys (one JSON line)."""
+    kinds: dict = {}
+    for k, v in report["items"].items():
+        s = kinds.setdefault(_item(k), dict(n=0, min_pcc=1.0, worst_gain=1.0, fail=[]))
+        s["n"] += 1
+        if "pcc" in v:
+            s["min_pcc"] = min(s["min_pcc"], v["pcc"])
+            if abs(v["gain"] - 1) > abs(s["worst_gain"] - 1):
+                s["worst_gain"] = v["gain"]
+        if not v["ok"]:
+            s["fail"].append(k)
+    return dict(ok=ok(report), kinds=kinds, missing=report["missing"])
+
+
+def expected_keys(
+    layer_types, layer_ids, devices: int, lane: int, qusers: int = 16, with_ple: bool = True, with_tap: bool = True
+) -> set[str]:
+    """The keys a complete snapshot must have (the checklist as keys): CPU-testable completeness of ``snapshot``."""
+    from models.demos.blackhole.qwen4_35b_a3b.config import LINEAR
+
+    keys = {"position", "ple_host_tail"} if with_ple else {"position"}
+    for li in layer_ids:
+        for d in range(devices):
+            if layer_types[li] == LINEAR:
+                keys |= {f"gdn_state[{li}]@{d}", f"gdn_conv_ring[{li}]@{d}"}
+            elif d // 2 == lane // qusers:
+                keys |= {f"qsa_kv_rows[{li}]@{d}", f"qsa_index_keys[{li}]@{d}", f"qsa_index_ring[{li}]@{d}"}
+    for d in range(devices):
+        if with_ple:
+            keys.add(f"ple_ring@{d}")
+        if with_tap:
+            keys.add(f"r_head_tap@{d}")
+    return keys
