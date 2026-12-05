@@ -1,1 +1,2 @@
 {"event":"test_run","status":"pass","tests":"test_g6_split.py 22/22 (dev+non-dev), golden 10/10","ts":"2026-12-05T02:23:15+01:00"}
+{"event":"perf_measure","shape":"(1,1,32,248320) s=62080 d=3","device_kernel_ns":{"bt16_d2":72949,"bt8_d2":72162,"bt32_d2":73240,"bt16_d3":74107,"bt64_d1":74176},"finding":"flat across block/depth knobs; 31.8MB DRAM traffic in ~73us = ~436 GB/s, near BH DRAM peak (~62us floor) -> DRAM-bound, defaults kept","ts":"2026-12-05T02:24:34+01:00"}
