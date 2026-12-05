@@ -29,7 +29,11 @@ while [ $# -gt 0 ]; do case $1 in
 
 export HF_HOME=${HF_HOME:-$BRINGUP/hf}
 export HF_HUB_OFFLINE=${HF_HUB_OFFLINE:-1}
-export TT_METAL_HOME PYTHONPATH="$TT_METAL_HOME:$TT_METAL_HOME/ttnn:$TT_METAL_HOME/tools"
+# devjob SNAPSHOT=1 puts the frozen model folder first on PYTHONPATH: keep it first, so the server (and its EngineCore)
+# import the snapshot's model code, not the live tree (which other agents edit while the server runs)
+SNAP_PP=""; case "${PYTHONPATH:-}" in "$BRINGUP"/snapshots/*) SNAP_PP="${PYTHONPATH%%:*}:";; esac
+export TT_METAL_HOME PYTHONPATH="$SNAP_PP$TT_METAL_HOME:$TT_METAL_HOME/ttnn:$TT_METAL_HOME/tools"
+[ -n "$SNAP_PP" ] && echo "[serve_run] model code from snapshot ${SNAP_PP%:}"
 export MESH_DEVICE=${MESH_DEVICE:-P300x2}
 export TT_METAL_TRACE_ALLOC_TRACKING=1            # before ttnn is imported (ttnn-traps)
 export VLLM_SERVER_DEV_MODE=${VLLM_SERVER_DEV_MODE:-1}   # POST /reset_prefix_cache
