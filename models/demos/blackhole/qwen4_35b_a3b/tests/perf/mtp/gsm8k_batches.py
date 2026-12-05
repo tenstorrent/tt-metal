@@ -22,11 +22,8 @@ from tokenizers import Tokenizer
 OUT = Path("/home/ttuser/ssinghal/qwen4_program/b6/gsm8k")
 
 
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--steps", type=int, default=192)
-    ap.add_argument("--batches", type=int, default=3)
-    a = ap.parse_args()
+def load_rows(steps, batches):
+    """first 32 * batches selected examples in dataset order: (prompt, reference answer, annotation-stripped answer, prompt tokens, tokenizer)."""
     arrow = glob.glob(str(Path.home() / ".cache/huggingface/datasets/openai___gsm8k/main/0.0.0/*/gsm8k-test.arrow"))[0]
     with open(arrow, "rb") as f:
         table = pa.ipc.open_stream(f).read_all()
@@ -38,17 +35,26 @@ def main():
             )
         )[0]
     )
-    OUT.mkdir(parents=True, exist_ok=True)
     rows = []
     for q, ans in zip(table.column("question").to_pylist(), table.column("answer").to_pylist()):
         prompt = f"Question: {q}\nAnswer:"
         clean = re.sub(r"<<[^>]*>>", "", ans)
         n_prompt = len(tk.encode(prompt).ids)
         ids_c = tk.encode(prompt + " " + clean).ids
-        if n_prompt <= 90 and len(ids_c) >= a.steps + 1:
+        if n_prompt <= 90 and len(ids_c) >= steps + 1:
             rows.append((prompt, ans, clean, n_prompt))
-    rows = rows[: 32 * a.batches]
-    assert len(rows) == 32 * a.batches, len(rows)
+    rows = rows[: 32 * batches]
+    assert len(rows) == 32 * batches, len(rows)
+    return rows, tk
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--steps", type=int, default=192)
+    ap.add_argument("--batches", type=int, default=3)
+    a = ap.parse_args()
+    OUT.mkdir(parents=True, exist_ok=True)
+    rows, tk = load_rows(a.steps, a.batches)
     for variant, col in (("gsm8k", 1), ("gsm8kclean", 2)):
         for b in range(a.batches):
             toks, plen = [], []
