@@ -247,6 +247,65 @@ def test_rfft2d_perf_cryoem(device, B, N1, N2):
 
 
 # ─────────────────────────────────────────────────────────────────────
+# Batched cryo-EM — the real MotionCor3 workload is 40 frames per movie.
+# This exercises whether our per-FFT amortized throughput beats CPU
+# serial processing of the batch.  Key comparison: for CPU, we SERIALIZE
+# the batch (torch.fft.rfft2 is single-call-per-tensor but the CPU
+# processes each (N1,N2) slice sequentially inside — we also compare a
+# serial-loop variant to be fully fair).  For ttnn, batching is native.
+#
+# This is the number that actually matters for the customer:
+#   "does ttnn.fft beat CPU torch on a 40-frame movie of 4096² FFTs?"
+# ─────────────────────────────────────────────────────────────────────
+@pytest.mark.parametrize("N1,N2", [(4096, 4096)])
+@pytest.mark.parametrize("B", [8, 16, 40])
+def test_rfft2d_perf_cryoem_batched(device, B, N1, N2):
+    """Batched 2D rfft — the real MotionCor3 workload."""
+    import os
+    n_iter = max(5, 30 // B)  # fewer iters for larger B to keep wall time bounded
+    torch.manual_seed(0)
+    x = torch.randn(B, N1, N2, dtype=torch.float32)
+
+    # ── 1. torch CPU reference (batched, uses threading) ──
+    for _ in range(2):
+        torch.fft.rfft2(x, dim=(-2, -1))
+    t0 = time.perf_counter()
+    for _ in range(n_iter):
+        torch.fft.rfft2(x, dim=(-2, -1))
+    torch_batched_ms = (time.perf_counter() - t0) / n_iter * 1e3
+
+    # ── 2. torch CPU serial (frame-by-frame — what MotionCor3 likely does) ──
+    x_single = x[0:1].contiguous()
+    for _ in range(2):
+        for _ in range(B):
+            torch.fft.rfft2(x_single, dim=(-2, -1))
+    t0 = time.perf_counter()
+    for _ in range(n_iter):
+        for _ in range(B):
+            torch.fft.rfft2(x_single, dim=(-2, -1))
+    torch_serial_ms = (time.perf_counter() - t0) / n_iter * 1e3
+
+    # ── 3. ttnn rfft2d_proto (batched) ──
+    tx = ttnn.from_torch(x, dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+    for _ in range(2):
+        rfft2d_proto_device(tx)
+    ttnn.synchronize_device(device)
+    t0 = time.perf_counter()
+    for _ in range(n_iter):
+        rfft2d_proto_device(tx)
+    ttnn.synchronize_device(device)
+    ttnn_ms = (time.perf_counter() - t0) / n_iter * 1e3
+
+    npts = B * N1 * N2
+    print(f"\n── Batched cryo-EM perf  B={B}  {N1}x{N2}  ({n_iter} iters) ──")
+    print(f"  torch batched rfft2 (CPU, threaded)       {torch_batched_ms:9.2f} ms  ({torch_batched_ms/B:6.2f} ms/frame)")
+    print(f"  torch serial rfft2 (CPU, frame-by-frame)  {torch_serial_ms:9.2f} ms  ({torch_serial_ms/B:6.2f} ms/frame)")
+    print(f"  ttnn rfft2d_proto (batched)               {ttnn_ms:9.2f} ms  ({ttnn_ms/B:6.2f} ms/frame)")
+    print(f"  vs torch batched : {torch_batched_ms/ttnn_ms:5.2f}x  ({'US FASTER' if ttnn_ms < torch_batched_ms else 'CPU faster'})")
+    print(f"  vs torch serial  : {torch_serial_ms/ttnn_ms:5.2f}x  ({'US FASTER' if ttnn_ms < torch_serial_ms else 'CPU faster'})")
+
+
+# ─────────────────────────────────────────────────────────────────────
 # Per-step profile — breaks rfft2d_proto_device into its 8 components
 # so we can see where the ~86 ms actually goes.  Each step is bracketed
 # by synchronize_device() to attribute GPU time correctly; the
