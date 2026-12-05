@@ -60,3 +60,14 @@ All CPU steps go through fasth3-cpu, so the three post jobs take turns step by s
 - Pairs of task 1324's 10 seeds: pairs10_1328.py -> $R/pairs/H31e-s42..51.mp4, H31l-s42..51.mp4.
 - Left: fur rows of task 1324's 10 seeds (perframe.fur.h10.*), the fur section in the table, PROPOSAL.txt, the rows note to sulphur,
   2Pe VBench (vbeu1328), ledger entry 7378, result.json.
+
+## regrid-4 grids (06:54 PST 2026-12-05, written before the device job)
+- Served one-pass grid (task 1324's record srv-ex4fl-10-f4-eu-s44.json): video 1.0, 0.97297, 0.92308, 0.8, 0.0
+  (shift 12 on u = 1, .75, .5, .25, 0); audio 1.0, 0.9, 0.75, 0.5, 0.0 (shift 3). Its last forward starts at 0.8.
+- Grid A (arm ga): video shift 1.6154 -> 1.0, 0.829, 0.6176, 0.35, 0.0; audio = video under shift 0.25 (the tree's
+  refine pairing audio_shift / video_shift) -> 1.0, 0.548, 0.288, 0.1186, 0.0.
+- Grid B (arm gb): video shift 1.1667 -> 1.0, 0.7778, 0.5385, 0.28, 0.0; audio 1.0, 0.4667, 0.2258, 0.0886, 0.0.
+- Set in the driver's scheduler wrapper with set_timesteps(sigmas=...) (used verbatim). The shifts are load keys
+  (MINIMAX_H3_VIDEO_SHIFT / MINIMAX_H3_AUDIO_SHIFT, read at pipeline build), not request keys: a per-request grid
+  needs a tree change. Rule: line D6 of RULE-SHARP2P.txt (hash RULE-SHARP2P.sha256.d6). Sound not judged.
+- Plan: one job, label srv, untimed clip per arm then eu/ga/gb interleaved for seeds 44, 42, 43 (108 AdaLN rows).
