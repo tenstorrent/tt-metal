@@ -86,6 +86,9 @@ KV_PAGES = 16 * CHMAX + (16 if RED_MODE else 0)  # CB_KV (qsa_dm.hpp QSA_KV_PAGE
 W4 = int(os.environ.get("QSA_W4", "1"))
 # CB_KVRM ring in chunks (qsa_common.hpp QSA_KVR): gathers double-buffered against the TRISC tilize
 KVR = int(os.environ.get("QSA_KVR", "2"))
+# dual-NoC reads (qsa_common.hpp QSA_DUAL): gather pages j < DUAL of 8, score tiles d < DUAL / 2 of 4 on the NCRISC's NoC
+DUAL = int(os.environ.get("QSA_DUAL", "0"))
+assert 0 <= DUAL <= 8 and DUAL % 2 == 0, DUAL
 SELORD = int(os.environ.get("QSA_SELORD", "1"))
 assert 1 <= KVR <= CHMAX, KVR
 W2 = int(os.environ.get("QSA_W2", "0"))
@@ -345,6 +348,7 @@ class QsaStage:
                 ("QSA_KV_PAGES", str(KV_PAGES)),
                 ("QSA_W4", str(W4)),
                 ("QSA_KVR", str(KVR)),
+                ("QSA_DUAL", str(DUAL)),
                 ("QSA_SELORD", str(SELORD)),
                 ("QSA_DIET2", str(DIET2)),
             ]
@@ -628,6 +632,7 @@ def _make_qsa_mk():
             lines.append(f"#define QSA_KV_PAGES {KV_PAGES}")
             lines.append(f"#define QSA_W4 {W4}")
             lines.append(f"#define QSA_KVR {KVR}")
+            lines.append(f"#define QSA_DUAL {DUAL}")
             lines.append(f"#define QSA_SELORD {SELORD}")
             lines.append(f"#define QSA_DIET2 {DIET2}")
             lines += [f"#define QSA_CBOFF_{k} {v}" for k, v in CB_OFF.items()]

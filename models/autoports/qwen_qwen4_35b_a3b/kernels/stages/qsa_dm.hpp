@@ -127,6 +127,15 @@ FORCE_INLINE DmArgs read_args(uint32_t a0) {
 // out-of-line NoC read / write issue (kernel text budget: one copy of the command-buffer code per RISC)
 __attribute__((noinline)) void rd(uint64_t src, uint32_t dst, uint32_t n) { noc_async_read(src, dst, n); }
 __attribute__((noinline)) void wr(uint32_t src, uint64_t dst, uint32_t n) { noc_async_write(src, dst, n); }
+#if QSA_DUAL
+constexpr uint8_t ONOC = 1 - noc_index;
+constexpr uint32_t TRID_KC = 15;  // QSA_DUAL score reads on the other NoC
+__attribute__((noinline)) void rdo(uint64_t src, uint32_t dst, uint32_t n) { noc_async_read(src, dst, n, ONOC); }
+// NCRISC: its read counter after the BRISC's reads on this NoC (none of its own outstanding)
+FORCE_INLINE void resync_reads() {
+    noc_reads_num_issued[noc_index] = NOC_STATUS_READ_REG(noc_index, NIU_MST_RD_RESP_RECEIVED);
+}
+#endif
 
 // out-of-line CB calls (kernel text budget)
 __attribute__((noinline)) void ocb_reserve_back(uint32_t cb, uint32_t n) { cb_reserve_back(cb, n); }
@@ -141,6 +150,11 @@ struct Acc {
     uint64_t get_noc_addr(uint32_t p, uint32_t off = 0) const {
         return get_noc_addr_from_bank_id<true>(p % NUM_DRAM_BANKS, addr + (p / NUM_DRAM_BANKS) * page + off);
     }
+#if QSA_DUAL
+    uint64_t get_noc_addr_o(uint32_t p) const {  // the other NoC's coordinates (QSA_DUAL)
+        return get_noc_addr_from_bank_id<true>(p % NUM_DRAM_BANKS, addr + (p / NUM_DRAM_BANKS) * page, 1 - noc_index);
+    }
+#endif
 };
 FORCE_INLINE Acc dram(uint32_t addr, uint32_t page) {
     Acc a;
@@ -536,12 +550,28 @@ __attribute__((noinline)) void br_score(Ctx& x) {
             }
             ocb_reserve_back(CB_KC, 4 * nb);
             const uint32_t w = get_write_ptr(CB_KC);
+#if QSA_DUAL
+            noc_async_read_set_trid(TRID_KC, ONOC);
+            for (uint32_t j = 0; j < nb; ++j) {
+                const uint32_t R = bts[trl + i + j];
+                for (uint32_t d = 0; d < 4; ++d) {
+                    if (d < QSA_DUAL / 2) {
+                        rdo(x.kc.get_noc_addr_o(R * 4 + d), w + (4 * j + d) * T16, T16);
+                    } else {
+                        rd(x.kc.get_noc_addr(R * 4 + d), w + (4 * j + d) * T16, T16);
+                    }
+                }
+            }
+            noc_async_read_set_trid(0, ONOC);
+            noc_async_read_barrier_with_trid(TRID_KC, ONOC);
+#else
             for (uint32_t j = 0; j < nb; ++j) {
                 const uint32_t R = bts[trl + i + j];
                 for (uint32_t d = 0; d < 4; ++d) {
                     rd(x.kc.get_noc_addr(R * 4 + d), w + (4 * j + d) * T16, T16);
                 }
             }
+#endif
             noc_async_read_barrier();
             ocb_push_back(CB_KC, 4 * nb);
             x.kc_wr = (x.kc_wr + 4 * nb) % KC_PAGES;
@@ -757,11 +787,20 @@ __attribute__((noinline)) void br_attend(Ctx& x) {
                 continue;  // timing experiment only: the chunks are pushed with whatever L1 holds
 #endif
                 noc_async_read_set_trid(1 + kk - k0);
+#if QSA_DUAL
+                noc_async_read_set_trid(1 + kk - k0, ONOC);
+#endif
                 const uint32_t w = kvb + (kvo + (kk - k0) * 16 * T16) % (16 * QSA_KVR * T16);
                 uint32_t v = 32;
                 if (up.sparse() && kk < 64) {
                     volatile tt_l1_ptr uint32_t* sl = w32(x.scr + SCR_SELL);
                     for (uint32_t j = 0; j < 8; ++j) {
+#if QSA_DUAL
+                        if (j < QSA_DUAL) {
+                            rdo(x.kv.get_noc_addr_o(sl[8 * (kk - k0) + j]), w + j * KV_PAGE, KV_PAGE);
+                            continue;
+                        }
+#endif
                         rd(x.kv.get_noc_addr(sl[8 * (kk - k0) + j]), w + j * KV_PAGE, KV_PAGE);
                     }
                 } else {
@@ -774,6 +813,12 @@ __attribute__((noinline)) void br_attend(Ctx& x) {
                         const uint32_t vj = v > 4 * j ? (v - 4 * j < 4 ? v - 4 * j : 4) : 0;
                         if (vj == 4) {
                             const uint32_t pg = bt_of(u, tj / BLOCK_TOK) * PAGES_PER_BLOCK + (tj % BLOCK_TOK) / 4;
+#if QSA_DUAL
+                            if (j < QSA_DUAL) {
+                                rdo(x.kv.get_noc_addr_o(pg), w + j * KV_PAGE, KV_PAGE);
+                                continue;
+                            }
+#endif
                             rd(x.kv.get_noc_addr(pg), w + j * KV_PAGE, KV_PAGE);
                         } else {
                             uint32_t pg = 0;
@@ -793,10 +838,16 @@ __attribute__((noinline)) void br_attend(Ctx& x) {
                 }
             }
             noc_async_read_set_trid(0);
+#if QSA_DUAL
+            noc_async_read_set_trid(0, ONOC);
+#endif
             if (jp == nch) {
                 break;
             }
             noc_async_read_barrier_with_trid(1 + jp);
+#if QSA_DUAL
+            noc_async_read_barrier_with_trid(1 + jp, ONOC);
+#endif
             ocb_push_back(CB_KVRM, 16);
         }
         if (masked) {
@@ -1503,11 +1554,17 @@ FORCE_INLINE void qsa_ncrisc(const DmArgs& args) {
             noc_async_read_barrier();  // dense: the stacks initialized before the attention partials arrive
         }
         ts_mark(2);
+#if QSA_DUAL
+        noc_async_read_barrier();  // none of this RISC's reads in flight while the BRISC reads on this NoC
+#endif
         sem_inc_local(SEM_NC);
         sem_wait_ge(SEM_BR, ++nbr);
         ts_mark(3);
         if (p.any_sparse) {
             nc_score(x);
+#if QSA_DUAL
+            resync_reads();  // the BRISC's score reads all landed (their scores are consumed)
+#endif
             ts_mark(4);
             if (p2) {
                 nc_pro2(x, u2, m2);
@@ -1516,11 +1573,17 @@ FORCE_INLINE void qsa_ncrisc(const DmArgs& args) {
                 init_stacks(x, nst, p.nparts(x.a.me));
                 noc_async_read_barrier();
             }
+#if QSA_DUAL
+            noc_async_read_barrier();
+#endif
             sem_inc_local(SEM_NC);
             sem_wait_ge(SEM_BR, ++nbr);
         }
         ts_mark(5);
         nc_attend(x);
+#if QSA_DUAL
+        resync_reads();  // the BRISC's gathers all landed (their partials are written)
+#endif
         ts_mark(6);
         if (own) {
             nc_combine(x, x.a.me);

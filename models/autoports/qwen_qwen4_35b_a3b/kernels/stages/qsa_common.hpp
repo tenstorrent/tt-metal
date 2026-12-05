@@ -128,6 +128,13 @@ constexpr bool QSA_RED_ON = QSA_RED_MODE != 0;
 #ifndef QSA_KEEPQ
 #define QSA_KEEPQ 0
 #endif
+// dual-NoC reads (env QSA_DUAL, default 0 = off): the BRISC issues gather pages j < QSA_DUAL (of 8 per chunk) and score
+// KC tiles d < QSA_DUAL / 2 (of 4 per tile row) on the other NoC (the NCRISC's), on read command buffer 1 with
+// transaction ids (outstanding counts per id: no shared counter). The NCRISC issues no reads while the BRISC owns that
+// buffer (score after barrier 1, gathers after barrier 2) and re-syncs its read counter after each window.
+#ifndef QSA_DUAL
+#define QSA_DUAL 0
+#endif
 // contributor mailbox: per (user, round 0..3) 16 B {a, b, c, tag}
 constexpr uint32_t MB_BYTES = BMAX * 4 * 16;
 constexpr float NEG_BIG = -1.0e30f;
