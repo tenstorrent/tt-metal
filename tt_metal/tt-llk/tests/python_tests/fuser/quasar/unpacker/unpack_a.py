@@ -56,9 +56,11 @@ class UnpackerA(Unpacker):
         if compute_unit.reuse_dest != EltwiseBinaryReuseDestType.NONE:
             num_faces = compute_unit.src_a.tile_shape.total_num_faces()
             return "true", "true", num_faces
+        # One valid per tile the real call unpacks: one with a single-tile init, else the block's columns.
+        count = 1 if self.single_tile_init else block.block_cols
         if config.dest_acc == DestAccumulation.Yes:
-            return "true", "true", block.block_cols
-        return "true", "false", block.block_cols
+            return "true", "true", count
+        return "true", "false", count
 
     def perf_set_valid(
         self,
