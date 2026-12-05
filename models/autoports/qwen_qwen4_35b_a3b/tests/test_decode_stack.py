@@ -101,6 +101,15 @@ def park_test(args, mesh, st, ds, gdir, B):
         pf.run(torch.randint(0, 1000, (args.park_prefill - 1,)), slot=0, chunk=args.park_prefill, logits=False)
         ttnn.synchronize_device(mesh)
 
+    # never parked: host-dispatched steps before any park (the traced runs below all follow the first park, so a
+    # tensor the park loses would be lost in the control too; this baseline catches that)
+    reset()
+    base = []
+    for t in range(args.steps):
+        ds.run()
+        ttnn.synchronize_device(mesh)
+        base.append((torch.cat([HS.read_logits(ds.head.hd, B, c) for c in range(HS.NCHIP)], 1),
+                     st.decode.get(0)[:B].clone()))  # fmt: skip
     # the generator's order: park (warmup prefill) BEFORE the stack's first run / capture
     ds.park_l1()
     between()
@@ -135,8 +144,16 @@ def park_test(args, mesh, st, ds, gdir, B):
             if not (torch.equal(a[0], b[0]) and torch.equal(a[1], b[1])):
                 print(f"  {name} step {t}: logits max|diff| {float((a[0] - b[0]).abs().nan_to_num(1e30).max()):.4g}, "
                       f"rows equal {torch.equal(a[1], b[1])}", flush=True)  # fmt: skip
+    never = all(torch.equal(a[0], b[0]) and torch.equal(a[1], b[1]) for a, b in zip(base, outs[0]))
+    if not never:
+        for t, (a, b) in enumerate(zip(base, outs[0])):
+            print(f"  never-parked vs traced step {t}: logits max|diff| "
+                  f"{float((a[0] - b[0]).abs().nan_to_num(1e30).max()):.4g}, rows equal {torch.equal(a[1], b[1])}",
+                  flush=True)  # fmt: skip
+    print(f"park test: never-parked host-dispatch baseline vs the traced runs (all after the first park): "
+          f"{'BITWISE IDENTICAL' if never else 'DIFFERS'}", flush=True)  # fmt: skip
     det = all(torch.equal(a[0], b[0]) and torch.equal(a[1], b[1]) for a, b in zip(outs[0], outs[1]))
-    same = det and all(torch.equal(a[0], b[0]) and torch.equal(a[1], b[1]) for a, b in zip(outs[0], outs[2]))
+    same = never and det and all(torch.equal(a[0], b[0]) and torch.equal(a[1], b[1]) for a, b in zip(outs[0], outs[2]))
     print(f"park test: {args.steps} steps, park after {args.steps // 2}: park {times['park_s'] * 1e3:.0f} ms, restore "
           f"{times['restore_s'] * 1e3:.0f} ms, {len(ds.l1_tensors())} L1 tensors; parked run "
           f"{'BITWISE IDENTICAL' if same else 'DIFFERS'} to the uninterrupted run (control rerun identical: {det})", flush=True)  # fmt: skip
