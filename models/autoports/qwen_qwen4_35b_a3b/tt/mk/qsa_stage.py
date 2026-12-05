@@ -376,14 +376,7 @@ class QsaStage:
                 ("QSA_KEEPQ", str(KEEPQ)),
             ]
         )
-        if (
-            os.environ.get("QSA_DBG_NOGATHER") == "1"
-        ):  # timing experiment: attention without its KV reads (wrong output)
-            defines.append(("QSA_DBG_NOGATHER", "1"))
-        if os.environ.get("QSA_DBG_NOCOMPUTE") == "1":  # timing experiment: gathers only (wrong output)
-            defines.append(("QSA_DBG_NOCOMPUTE", "1"))
-        if os.environ.get("QSA_DBG_NOKC") == "1":  # timing ablation: no compressed-key reads (wrong output)
-            defines.append(("QSA_DBG_NOKC", "1"))
+        defines += [(d, "1") for d in qsa_ablations()]
         if "ts" in t:
             defines.append(("QSA_DEBUG_TS", "1"))
             if os.environ.get("QSA_TRISC_TS") == "1":
@@ -474,6 +467,25 @@ def paged_caches(users: list, bt: torch.Tensor, num_blocks: int, stale: float = 
         if not stale:
             tail[u] = uc.tail
     return kv.reshape(-1, 2048), kc, tail.reshape(32, 512)
+
+
+# timing ablations (wrong output; payload / math skipped, every sync kept): QMK_ABL_QSA=<bitmask> (the shared
+# QMK_ABL_<STAGE> scheme) or the old names. Bit 1: QSA_DBG_NOKC (no compressed-key reads), 2: QSA_DBG_NOGATHER (no
+# attention KV reads), 4: QSA_DBG_NOCOMPUTE (attention gathers only, no math)
+ABL_BITS = {1: "QSA_DBG_NOKC", 2: "QSA_DBG_NOGATHER", 4: "QSA_DBG_NOCOMPUTE"}
+_abl_said = set()
+
+
+def qsa_ablations() -> list:
+    """The ablation defines this build gets (prints one [abl] line per distinct set)."""
+    mask = int(os.environ.get("QMK_ABL_QSA", "0"), 0)
+    for bit, name in ABL_BITS.items():
+        mask |= bit if os.environ.get(name) == "1" else 0
+    names = [n for b, n in ABL_BITS.items() if mask & b]
+    if names and mask not in _abl_said:
+        _abl_said.add(mask)
+        print(f"[abl] qsa mask {mask:#x}: {' '.join(names)} (timing only, output invalid)", flush=True)
+    return names
 
 
 def qsa_score_cores(Bh: int, B: int, NC: int) -> int:
@@ -702,9 +714,7 @@ def _make_qsa_mk():
             lines.append(f"#define QSA_W2 {W2}")
             lines.append(f"#define QSA_KEEPQ {KEEPQ}")
             lines.append("#define QSA_ONE_STEP 1")
-            for dbg in ("QSA_DBG_NOKC", "QSA_DBG_NOGATHER"):  # timing ablations (wrong output): the layer build too
-                if os.environ.get(dbg) == "1":
-                    lines.append(f"#define {dbg} 1")
+            lines += [f"#define {d} 1" for d in qsa_ablations()]  # timing ablations (wrong output)
             if "sel" in self.t:  # the selection dump (tests): QsaStage.alloc(debug_sel=True)
                 lines.append("#define QSA_DEBUG_SEL 1")
             if "ts" in self.t:  # phase timestamps (QsaStage.alloc(debug_ts=True); read back: phase_report)
