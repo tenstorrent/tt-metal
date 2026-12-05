@@ -19,7 +19,9 @@ walk the pair count and the deal, counted in output tiles per core:
   - half of the cores hold 2 tiles and the other half 1: two pairs, and on the cores with 1 tile the second
     pair exits empty.
 
-Further cases use the 32-bit data types and keep the tensors in L1.
+Further cases use the 32-bit data types and keep the tensors in L1. The last case runs the same reshape first
+with L1 free, which builds three pairs, and then with too little L1 left for their buffers, which must build the
+single pair and not reuse the cached program.
 
 Every case folds a tensor a few tile rows high into one tile row, which changes the last dimension, so the
 reshape cannot be a view. Shapes follow the device grid, so every case gives the cores the stated number of tiles
@@ -54,6 +56,19 @@ def _random_input(shape, dtype):
     if dtype == ttnn.float32:
         return torch.randn(shape, dtype=torch.float32)
     return torch.randn(shape).to(torch.bfloat16)
+
+
+def _fill_l1_leaving(device, bytes_per_core):
+    """Allocate an L1 tensor that leaves about `bytes_per_core` free for program buffers on every core."""
+    view = ttnn.get_memory_view(device, ttnn.BufferType.L1)
+    free = view.largest_contiguous_bytes_free_per_bank
+    if free <= bytes_per_core:
+        pytest.skip(f"only {free} bytes of L1 are free per core, the case needs to leave {bytes_per_core}")
+    bf16_tile_bytes = TILE * TILE * 2
+    tiles = (free - bytes_per_core) // bf16_tile_bytes * view.num_banks
+    return ttnn.allocate_tensor_on_device(
+        ttnn.Shape((1, 1, TILE, tiles * TILE)), ttnn.bfloat16, ttnn.TILE_LAYOUT, device, L1_INTERLEAVED
+    )
 
 
 def _run_reshape(device, input_tile_rows, output_tiles_times_two_per_core, dtype, memory_config):
@@ -116,3 +131,15 @@ def test_quasar_reshape_tiled_32bit(device, input_tile_rows, output_tiles_times_
 )
 def test_quasar_reshape_tiled_l1(device, input_tile_rows, output_tiles_times_two_per_core):
     _run_reshape(device, input_tile_rows, output_tiles_times_two_per_core, ttnn.bfloat16, L1_INTERLEAVED)
+
+
+def test_quasar_reshape_tiled_pairs_need_free_l1(device):
+    _run_reshape(device, 2, 14, ttnn.bfloat16, ttnn.DRAM_MEMORY_CONFIG)
+    programs_with_l1_free = device.num_program_cache_entries()
+    filler = _fill_l1_leaving(device, 10 * 1024)
+    try:
+        _run_reshape(device, 2, 14, ttnn.bfloat16, ttnn.DRAM_MEMORY_CONFIG)
+        if programs_with_l1_free:
+            assert device.num_program_cache_entries() > programs_with_l1_free
+    finally:
+        ttnn.deallocate(filler)
