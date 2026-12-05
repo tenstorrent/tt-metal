@@ -829,6 +829,31 @@ earlier in the same program); NCRISC waits, then releases the TRISC through a 1-
     ~23 µs, i.e. -15..-25 µs/layer at B=1 (-0.6..-1.0 ms/step; B=8 similar, the unpack cost per tile does not
     depend on B with tiny tiles). Est 12-16 h. Risks: L1 on the QSA cores (808 KB in use on up to 64 cores), the
     x multicast to more cores, more owner reductions per group.
+  - Fix 1b design (qmk agent, 2026-12-05, paper; build only if rpb 4 lands by ~01:00Z 12-06, else REPORT not-done).
+    Two forms, the cheaper first:
+    (i) More readers: rpb 5 / 6 (40 / 48 readers inside the 80 reader-rectangle cores, 10 per bank). No new data
+    path: the stream-K split, rings and owners are as at rpb 4 (so it waits on the rpb 4 owner fix), the ring per
+    reader shrinks so the total stays ~9.6 MB (400 -> 240 / 200 KB). Cost: DRAM rate past the ~24-33-reader optimum,
+    which does not bind at B=1 (DRAM ~42 of 121 µs) but does at B=32 (keep rpb 3 / 4 there: a per-B rpb). Bound at
+    B=1: rpb 3 -> 4 measured -7.4 µs/layer for +33% readers (~60% of linear); 24 -> 48 readers at the same
+    efficiency: -12..-18 µs/layer in total (rpb 4 included). Est 3-5 h after rpb 4 (lanes / role placement, the
+    owner audit (tools/mv_owner_audit.py) at the new R, gates).
+    (ii) Forwarding helpers: the readers stay at 24-32 and forward each helper's tiles from their ring into a CB on
+    an idle core before x lands; x is multicast to the helpers; the helpers join the stream-K ranges. New mover code
+    on the reader NCRISC and a helper role; est 12-16 h; bound as (i) plus whatever (i) loses to DRAM contention.
+    L1 budget for the cores either form takes (1.46 MB per core; L1 tensors are lockstep over all cores, CBs per
+    core):
+    - Readers are not QSA cores: QSA takes the free cores less 8 router cores, then rectangle idle cores up to
+      max(B, 23). At rpb 6 the rectangle idle pool is 80 - 48 = 32 cores: enough for B <= 23 and exactly B = 32, so
+      rpb 6 at B=32 would leave QSA no slack (another reason for rpb 3 / 4 at B=32). GDN guests use the same idle
+      pool, but in a different phase.
+    - A form-(ii) helper on a QSA core: QSA CBs 808 KB + helper staging CB (its share of the largest matvec:
+      in_proj / qkv 6.7-7.0 MB over 24 readers + H helpers, e.g. H = 48: ~95 KB) + the lockstep tensors (x_land:
+      ~32 KB at B=1 tiny, up to 512 KB at B=32 for K = 8192) -> ~0.95 MB at B=1 (fits), ~1.45 MB at B=32 (does not
+      fit with any other stage CB): helpers on QSA cores only at B <= 8.
+    - A reader at rpb 6 that also hosts a GDN guest: ring 200 KB + matvec CBs + GDN guest CBs; to be checked with the
+      builder's L1-overlap check before the first device run.
+    Est vs actual for this design note: est 1 h, actual ~0.6 h.
   - Fix 2 (owners: the GR glue split, all-reduce agent glue side / head agent reader side; listed, not taken
     here): take the glue hops off the chain. gr_mid and gr_x (2.2 + 2.8 per read, 10 µs/layer) are hops between
     two matvecs; the W_down owners can apply mid and multicast straight to the W_up readers, and the W_up owners
