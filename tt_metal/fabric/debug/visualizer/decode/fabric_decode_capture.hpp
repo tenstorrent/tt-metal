@@ -2,6 +2,9 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+// What capture has of one rank: each manifest router paired with its entries in the capture record, how much of it
+// capture read, and where its bytes are in the .bin. Typed read (fabric_decode_read.hpp) reads regions out of it.
+
 #pragma once
 
 #include <cstddef>
@@ -9,8 +12,11 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
+
+#include <fmt/format.h>
 
 #include "tt_metal/fabric/debug/visualizer/capture/fabric_capture_load.hpp"
 #include "tt_metal/fabric/debug/visualizer/capture/fabric_capture_record.hpp"
@@ -82,17 +88,37 @@ struct RoundRead {
     std::span<const std::byte> bytes;
 };
 
-// One router's capture: how much of it was read, and the bytes that were. It keeps only what the record doesn't
-// have, which is the read status and the bytes from the .bin. Its getters look everything else up in the record. The
-// pointers and spans it returns are into the record and the mapped .bin, and are valid while the DecodeInputs are.
-class RouterSnapshot {
+// A manifest router, and its entries in the capture record. The pointers are into the DecodeInputs it was paired from.
+struct PairedRouter {
+    manifest::RouterRef ref;
+    // The router's path, such as "M0/C7/E0", which pairs it with its record entry.
+    std::string path;
+    const manifest::Router* router = nullptr;
+    // The record's entry for the router's chip. Null when the record has no entry for the chip.
+    const capture::ChipRecord* chip_record = nullptr;
+    // The record's entry for the router. Null when the record has no entry for it, so nothing of it was read.
+    const capture::RouterRecord* record = nullptr;
+};
+
+// One router's capture: the router, how much of it capture read, and the bytes it read. It keeps only what the record
+// doesn't have, which is the read status and where the bytes are in the .bin. Its getters look everything else up in
+// the record. The pointers and spans it returns are into the manifest, the record and the mapped .bin, and are valid
+// while the DecodeInputs are.
+class RouterCapture {
 public:
     // Works out the router's read status from its full read, and finds its bytes in the .bin, its rounds' and its full
     // read's. `l1` is the manifest's Ethernet core L1, which the full read's L1 read covers. Copies no bytes.
-    RouterSnapshot(const CapturedRouter& router, const capture::LoadedCapture& capture, const manifest::EthCoreL1& l1);
+    RouterCapture(PairedRouter paired, const capture::LoadedCapture& capture, const manifest::EthCoreL1& l1);
 
-    // The router, its manifest entry, and its record entry, which has its rounds and where its core was found.
-    const CapturedRouter& get_router() const { return router_; }
+    const manifest::RouterRef& get_ref() const { return paired_.ref; }
+    // Such as "M0/C7/E0".
+    const std::string& get_path() const { return paired_.path; }
+    // The router's manifest entry.
+    const manifest::Router& get_router() const { return *paired_.router; }
+    // The record's entries for the router's chip and for the router. Null where the record has none.
+    const capture::ChipRecord* find_chip_record() const { return paired_.chip_record; }
+    const capture::RouterRecord* find_record() const { return paired_.record; }
+
     RouterReadStatus get_read_status() const { return status_; }
     // Why the router is NOT_READ or PARTIAL. Null when it's COMPLETE.
     const std::optional<Unread>& get_unread_reason() const { return unread_reason_; }
@@ -109,7 +135,7 @@ public:
     std::span<const RoundRead> find_round_reads(uint64_t address) const;
 
 private:
-    CapturedRouter router_;
+    PairedRouter paired_;
     RouterReadStatus status_ = RouterReadStatus::NOT_READ;
     std::optional<Unread> unread_reason_;
     const capture::ReadRecord* l1_read_ = nullptr;
@@ -120,8 +146,25 @@ private:
     std::unordered_map<uint64_t, std::vector<RoundRead>> round_reads_;
 };
 
-// One snapshot per paired router, in the pairing's order. `l1` is the manifest's Ethernet core L1.
-std::vector<RouterSnapshot> make_router_snapshots(
-    const RouterPairing& pairing, const capture::LoadedCapture& capture, const manifest::EthCoreL1& l1);
+// Every manifest router's capture, and the record entries no manifest router pairs with.
+struct RankCapture {
+    // In the manifest's order. Only local chips have routers, so remote chips have none here.
+    std::vector<RouterCapture> routers;
+    // The paths of the record's routers that the manifest has no router for, in the record's order. Decode skips
+    // them. Capture records only the chips the manifest says are local, and the manifest gives remote chips no
+    // routers, so this is empty unless the record and manifest disagree.
+    std::vector<std::string> record_routers_not_in_manifest;
+
+    // The capture of the router `ref` names. Null when the manifest has no router of this rank there.
+    const RouterCapture* find_router(const manifest::RouterRef& ref) const;
+};
+
+// The path of the arch area `name` (for_each_arch_area's name) below a router's node in the decoded file, where each
+// router core's own copy of it is: "l1_areas/<name>", such as "l1_areas/heartbeat".
+inline std::string make_arch_area_path(std::string_view name) { return fmt::format("l1_areas/{}", name); }
+
+// Pairs each manifest router with the record's entries for it, and makes its RouterCapture. Fails on a record that
+// names a chip or router twice.
+RankCapture index_rank_capture(const DecodeInputs& inputs);
 
 }  // namespace tt::tt_fabric::decode

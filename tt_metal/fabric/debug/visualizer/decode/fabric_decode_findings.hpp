@@ -7,16 +7,21 @@
 
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
-#include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_inputs.hpp"
+#include <fmt/format.h>
+
+#include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_capture.hpp"
 #include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_interpret.hpp"
 #include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_router_analysis.hpp"
 #include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_stream_registers.hpp"
-#include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_values.hpp"
+#include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_read.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_model.hpp"
 
 namespace tt::tt_fabric::decode {
@@ -102,17 +107,51 @@ struct Finding {
 FindingSeverity get_finding_severity(FindingCode code);
 FindingOrigin get_finding_origin(FindingCode code);
 
-// Everything decode finds about one router: what capture recorded of it, its unread regions, enum regions that name
-// no enumerator, stream counts out of range against `register_facts`, and its directions' differences.
-std::vector<Finding> find_router_findings(
-    const RouterValues& values,
-    const manifest::Arch& arch,
-    const StreamRegisterFactsByRegister& register_facts,
-    const std::optional<std::vector<VcDirections>>& directions);
+// What capture recorded of the router: why it isn't read in full, its rounds' failed reads, and a core mismatch.
+std::vector<Finding> find_capture_findings(const RouterCapture& capture);
+
+// The finding for a region at `region_path` (its router's path, then the region's) that's unread for a reason of its
+// own. Null when it's unread only because its router is, which the router's own finding says once.
+std::optional<Finding> find_region_unread_finding(std::string region_path, const Unread& unread);
+
+// The finding for an enum region whose reads hold a value no enumerator names, with the first such value. Null when
+// every value is named, or T isn't an enum. Enums inside structs are shown by their struct's interpreter instead.
+template <typename T>
+std::optional<Finding> find_unknown_enumerator_finding(std::string region_path, const RegionReads<T>& reads);
+
+// The finding for a count register whose count, in any read, is above its channel's `depth` slots. Null when every
+// count is in range, or the depth isn't known.
+std::optional<Finding> find_stream_count_finding(
+    std::string region_path, const RegionReads<uint32_t>& reads, std::optional<uint32_t> depth);
+
+// Each VC's connected-but-not-live and live-but-not-connected directions.
+std::vector<Finding> find_direction_findings(
+    const std::string& router_path, const std::optional<std::vector<VcDirections>>& directions);
 
 // The record's routers the manifest doesn't have.
-std::vector<Finding> find_pairing_findings(const RouterPairing& pairing);
+std::vector<Finding> find_pairing_findings(const RankCapture& rank_capture);
 
 json make_finding_json(const Finding& finding);
+
+template <typename T>
+std::optional<Finding> find_unknown_enumerator_finding(std::string region_path, const RegionReads<T>& reads) {
+    // enchantum cannot reflect std::byte, so it has no enumerators to name.
+    if constexpr (std::is_enum_v<T> && !std::is_same_v<T, std::byte>) {
+        for (const RegionRead<T>& read : reads) {
+            for (const T value : read.elements) {
+                if (!find_enum_name(value).has_value()) {
+                    return Finding{
+                        .code = FindingCode::UNKNOWN_ENUMERATOR,
+                        .paths = {std::move(region_path)},
+                        .message = fmt::format(
+                            "{:#x} names no {}",
+                            static_cast<std::underlying_type_t<T>>(value),
+                            manifest::get_manifest_type_name<T>())};
+                }
+            }
+        }
+    }
+    return std::nullopt;
+}
 
 }  // namespace tt::tt_fabric::decode

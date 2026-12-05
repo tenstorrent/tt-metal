@@ -23,7 +23,7 @@ namespace tt::tt_fabric::decode {
 
 using json = nlohmann::ordered_json;
 
-struct InterpretContext;
+struct ValueContext;
 
 // The members every header type shares, from PacketHeaderBase.
 json make_packet_header_json(uint16_t payload_size_bytes, NocSendType noc_send_type, uint8_t src_ch_id);
@@ -33,9 +33,9 @@ json make_packet_header_json(uint16_t payload_size_bytes, NocSendType noc_send_t
 json make_noc_address_json(uint64_t noc_address, const manifest::NocAddressLayout& layout);
 
 // What the packet does where it delivers: the NocCommandFields member the router reads for `noc_send_type`, with its
-// NOC addresses split by context.arch.noc_address. Null for a send type with no member.
+// NOC addresses split by context.rank.facts.arch.noc_address. Null for a send type with no member.
 json make_noc_command_json(
-    const NocCommandFields& command_fields, NocSendType noc_send_type, const InterpretContext& context);
+    const NocCommandFields& command_fields, NocSendType noc_send_type, const ValueContext& context);
 
 // A 1D route's hop actions in the order the routers read them, up to and including the first that doesn't forward.
 // Each router reads the low field of the routing word and shifts it out before forwarding; when that empties the word,

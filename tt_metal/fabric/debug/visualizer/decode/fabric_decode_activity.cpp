@@ -6,54 +6,18 @@
 
 #include <algorithm>
 #include <array>
-#include <string_view>
 #include <type_traits>
+#include <variant>
 
 #include <enchantum/enchantum.hpp>
 #include <tt_stl/assert.hpp>
 
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_names.hpp"
-#include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_regions.hpp"
+#include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_read.hpp"
 
 namespace tt::tt_fabric::decode {
 
 namespace {
-
-// The paths of the regions the manifest marks with each role, arch areas first.
-struct MultiSampledPaths {
-    std::vector<std::string> loop_heartbeat;
-    std::vector<std::string> fabric_telemetry;
-};
-
-MultiSampledPaths find_multi_sampled_paths(const manifest::Router& router, const manifest::Arch& arch) {
-    MultiSampledPaths paths;
-    const auto add = [&](std::string path, const std::optional<manifest::MultiSampleRole>& role) {
-        if (!role.has_value()) {
-            return;
-        }
-        switch (*role) {
-            case manifest::MultiSampleRole::LOOP_HEARTBEAT: paths.loop_heartbeat.push_back(std::move(path)); return;
-            case manifest::MultiSampleRole::FABRIC_TELEMETRY: paths.fabric_telemetry.push_back(std::move(path)); return;
-        }
-        TT_THROW("Fabric decode: unknown multi-sample role {}", static_cast<int>(*role));
-    };
-    manifest::for_each_arch_area(arch, [&](std::string_view name, const manifest::content::L1& area) {
-        add(make_arch_area_path(name), area.multi_sampled);
-    });
-    manifest::for_each_router_region(
-        router, [&](std::string_view path, const auto& region) { add(std::string(path), region.multi_sampled); });
-    return paths;
-}
-
-// The one path with `role`, or null when the manifest marks none.
-std::optional<std::string> find_single_path(const std::vector<std::string>& paths, manifest::MultiSampleRole role) {
-    TT_FATAL(
-        paths.size() <= 1,
-        "Fabric decode: the manifest marks {} regions {}, but activity reads only one",
-        paths.size(),
-        manifest::lower_enum_name(role));
-    return paths.empty() ? std::nullopt : std::optional(paths.front());
-}
 
 // Whether any two values differ. Null with fewer than two.
 std::optional<bool> find_whether_moved(const std::vector<uint64_t>& values) {
@@ -63,14 +27,9 @@ std::optional<bool> find_whether_moved(const std::vector<uint64_t>& values) {
     return std::ranges::any_of(values, [&](uint64_t value) { return value != values.front(); });
 }
 
-LoopHeartbeat read_loop_heartbeat(
-    const RouterValues& values, const std::optional<std::string>& path, const manifest::HeartbeatProtocol& protocol) {
-    LoopHeartbeat heartbeat;
-    if (!path.has_value()) {
-        return heartbeat;
-    }
-    heartbeat.path = *path;
-    const RegionReads<uint32_t>* reads = values.find_reads<uint32_t>(*path);
+LoopHeartbeat read_loop_heartbeat(const RegionValues<uint32_t>& values, const manifest::HeartbeatProtocol& protocol) {
+    LoopHeartbeat heartbeat{.path = make_arch_area_path("heartbeat")};
+    const RegionReads<uint32_t>* reads = std::get_if<RegionReads<uint32_t>>(&values);
     if (reads == nullptr) {
         return heartbeat;
     }
@@ -99,11 +58,8 @@ DynamicStatistics get_heartbeat_statistic(HeartbeatSide side) {
 
 // Each side of each of the router's ERISCs, from the telemetry area's reads.
 std::vector<TelemetryHeartbeat> read_telemetry_heartbeats(
-    const RouterValues& values,
-    const std::optional<std::string>& path,
-    const manifest::Router& router,
-    const manifest::Arch& arch) {
-    const RegionReads<FabricTelemetry>* reads = path.has_value() ? values.find_reads<FabricTelemetry>(*path) : nullptr;
+    const RegionValues<FabricTelemetry>& values, const manifest::Router& router, const manifest::Arch& arch) {
+    const RegionReads<FabricTelemetry>* reads = std::get_if<RegionReads<FabricTelemetry>>(&values);
     // A read of another layout can't be read by this build's members.
     const auto is_this_layout = [&](const RegionRead<FabricTelemetry>& read) {
         return read.elements.front().static_info.version == arch.fabric_telemetry_version;
@@ -178,7 +134,7 @@ json make_round_json(const std::optional<uint32_t>& round) { return round.has_va
 
 json make_loop_heartbeat_json(const LoopHeartbeat& heartbeat, const manifest::HeartbeatProtocol& protocol) {
     json out;
-    out["path"] = heartbeat.path.empty() ? json(nullptr) : json(heartbeat.path);
+    out["path"] = heartbeat.path;
     json reads = json::array();
     for (const HeartbeatRead& read : heartbeat.reads) {
         const auto word = static_cast<uint32_t>(read.value);
@@ -228,16 +184,12 @@ uint32_t get_heartbeat_count(uint32_t word, const manifest::HeartbeatProtocol& p
     return word & ~protocol.magic_mask;
 }
 
-RouterActivityVerdict judge_router_activity(const RouterValues& values, const manifest::Arch& arch) {
-    const manifest::Router& router = *values.get_snapshot().get_router().router;
-    const MultiSampledPaths paths = find_multi_sampled_paths(router, arch);
+RouterActivityVerdict judge_router_activity(const RouterCapture& capture, const manifest::Arch& arch) {
     RouterActivityVerdict activity;
-    activity.loop_heartbeat = read_loop_heartbeat(
-        values,
-        find_single_path(paths.loop_heartbeat, manifest::MultiSampleRole::LOOP_HEARTBEAT),
-        arch.heartbeat_protocol);
+    activity.loop_heartbeat =
+        read_loop_heartbeat(read_region(capture, arch.l1_areas.heartbeat), arch.heartbeat_protocol);
     activity.telemetry_heartbeats = read_telemetry_heartbeats(
-        values, find_single_path(paths.fabric_telemetry, manifest::MultiSampleRole::FABRIC_TELEMETRY), router, arch);
+        read_region(capture, arch.l1_areas.fabric_telemetry), capture.get_router(), arch);
     decide_verdict(activity, arch.heartbeat_protocol);
     return activity;
 }

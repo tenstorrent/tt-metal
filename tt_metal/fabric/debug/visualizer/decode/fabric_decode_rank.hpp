@@ -15,13 +15,11 @@
 #include <vector>
 
 #include "tt_metal/fabric/debug/visualizer/capture/fabric_capture_record.hpp"
-#include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_activity.hpp"
 #include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_findings.hpp"
 #include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_inputs.hpp"
-#include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_interpret.hpp"
-#include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_router_analysis.hpp"
-#include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_stream_registers.hpp"
+#include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_router.hpp"
 #include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_routing.hpp"
+#include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_uncredited_at_peer.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_model.hpp"
 
 namespace tt::tt_fabric::decode {
@@ -56,53 +54,16 @@ struct DecodeProvenance {
     DecodeIdentity decode;
 };
 
-// One region's `decoded` (make_decoded_region_json), and where it goes below its router's node.
-struct DecodedRegion {
-    // for_each_router_region's path, such as "fields/erisc0/edm_status".
-    std::string path;
-    json decoded;
-};
-
-// One arch area's `decoded` on one router core. The decoded file gives each router an l1_areas node, at the arch
-// block's keys, for it.
-struct DecodedArchArea {
-    // for_each_arch_area's name, such as "heartbeat".
-    std::string name;
-    json decoded;
-};
-
-// One router, decoded.
-struct DecodedRouter {
-    manifest::RouterRef ref;
-    // Such as "M0/C7/E0".
-    std::string path;
-    // The router's manifest entry, in the facts the rank was decoded from.
-    const manifest::Router* router = nullptr;
-    // In for_each_router_region's order.
-    std::vector<DecodedRegion> regions;
-    // In for_each_arch_area's order.
-    std::vector<DecodedArchArea> arch_areas;
-    CaptureCoverage capture;
-    // Null when capture read nothing of the router. A router whose full read failed has one from its rounds.
-    std::optional<RouterActivityVerdict> activity;
-    // Null in 1D.
-    std::optional<std::vector<VcDirections>> directions;
-    // The index of the copy of its chip's routing table (in DecodedRank::routing) that holds its own. Null when capture
-    // has no full read of the router's routing table.
-    std::optional<uint32_t> routing_table_copy;
-    // Its count registers' full reads, for analysis across the chip's routers.
-    StreamCountReads count_reads;
-    // Each sender channel's uncredited_at_peer, indexed [vc][channel] as the manifest's senders are. Null where the
-    // channel isn't fed by a sibling, or its or the sibling's register has no full read in range.
-    std::vector<std::vector<std::optional<UncreditedAtPeer>>> uncredited_at_peer;
-};
-
 struct DecodedRank {
     DecodeProvenance provenance;
     // In the manifest's order.
     std::vector<DecodedRouter> routers;
-    // Each chip's routing table copies, in the order the chips' first routers appear.
-    std::vector<ChipRouting> routing;
+    // The rank analyses, each a function of the facts and the rank's capture (decode_rank runs them after the
+    // routers). Each chip's routing table copies, and which copy holds each router's table.
+    RoutingAnalysis routing;
+    // Every sender channel's uncredited_at_peer.
+    std::vector<SenderChannelUncredited> uncredited_at_peer;
+    // The pairing's findings, then each router's, then the rank analyses'.
     std::vector<Finding> findings;
 
     // Whether every router was read in full, every region decoded, and nothing found that's an error: the tool's

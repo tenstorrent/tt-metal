@@ -8,17 +8,13 @@
 
 #pragma once
 
-#include <cstddef>
 #include <cstdint>
-#include <map>
 #include <optional>
-#include <string>
 #include <string_view>
 
 #include <hostdevcommon/fabric_common.h>
 #include <nlohmann/json.hpp>
 
-#include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_values.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_model.hpp"
 
 namespace tt::tt_fabric::decode {
@@ -37,14 +33,12 @@ struct StreamRegisterFacts {
     std::optional<bool> first_level_ack;
 };
 
-// Every stream register a router names, keyed by its content in the manifest's model: the reference
-// for_each_router_region hands over. A stream register named by several fields comes once per field.
-using StreamRegisterFactsByRegister = std::map<const manifest::content::StreamReg*, StreamRegisterFacts>;
-
-// The facts for every stream register `router` names. An edge's landing channel is found in `facts` by the reference
-// the edge holds.
-StreamRegisterFactsByRegister collect_stream_register_facts(
-    const manifest::ManifestFacts& facts, const manifest::Router& router);
+// The facts the stream register at `path` (for_each_router_region's path, below `router`'s node) is read against,
+// from the channel or edge its path names: a channel's depth and, for a receiver's, its ERISC's first-level ack; or
+// for an edge, the depth of the sibling's sender channel it lands on, found in `facts`. Empty for a register of the
+// router's own fields.
+StreamRegisterFacts describe_stream_register_facts(
+    const manifest::ManifestFacts& facts, const manifest::Router& router, std::string_view path);
 
 // -- Counts (every StreamRole).
 
@@ -70,52 +64,6 @@ struct EriscSyncState {
 // The step and phase the ERISC sync's value says, as the router writes it (sync_erisc, make_erisc_sync_value).
 EriscSyncState read_erisc_sync(uint32_t value);
 
-// -- One value from two routers' registers.
-
-// A count register's full read, kept past its router's decode for analysis that needs another router's registers.
-struct StreamCountRead {
-    // The register's path below its router's node (for_each_router_region's).
-    std::string path;
-    // The count the router reads, under the register's read mask.
-    uint32_t count = 0;
-    // When capture read it, on capture's clock.
-    uint64_t t_ns = 0;
-};
-
-// Each active count register's full read, keyed by its content in the manifest's model, as StreamRegisterFacts are.
-using StreamCountReads = std::map<const manifest::content::StreamReg*, StreamCountRead>;
-
-// The full read of every active count register (any StreamRole) `values` has one of.
-StreamCountReads collect_stream_count_reads(const RouterValues& values);
-
-// A router with its count registers' full reads.
-struct RouterCountReads {
-    const manifest::Router& router;
-    // Such as "M0/C7/E0".
-    std::string_view path;
-    const StreamCountReads& reads;
-};
-
-// A sibling-fed sender channel's packets sent over Ethernet whose credits haven't come back to the producer yet: in
-// the peer's receiver, or their credits still on the wire. The producer's uncredited slots in the channel, from its
-// edge into it, less the channel's packets not sent yet, from its own free slots. Capture reads the two registers at
-// different times, so on routers that are moving it can be off, even negative.
-struct UncreditedAtPeer {
-    int32_t value = 0;
-    // The producer's edge register: its router's path, then the register's path below the router.
-    std::string producer_edge;
-    uint32_t producer_uncredited = 0;
-    uint32_t unsent = 0;
-    // How far apart capture read the two registers.
-    uint64_t read_apart_ns = 0;
-};
-
-// uncredited_at_peer for sender channel `channel` on VC `vc` of `consumer`, whose producer is the sibling `producer`.
-// Null when `producer` has no edge on the VC landing on the channel (or it lands on the tensix mux), the channel has
-// no slots, or either register has no full read with a count in range.
-std::optional<UncreditedAtPeer> find_uncredited_at_peer(
-    const RouterCountReads& consumer, size_t vc, size_t channel, const RouterCountReads& producer);
-
 // -- Shown.
 
 // A count's read, for a register whose role is `role`: `count`, its `depth`, and by role `unsent`
@@ -126,8 +74,5 @@ nlohmann::ordered_json make_stream_count_json(
 
 // The ERISC sync's read: its `value`, and the `phase` and `step` it says (read_erisc_sync).
 nlohmann::ordered_json make_erisc_sync_json(uint32_t value);
-
-// A sender channel's analysis.uncredited_at_peer: null, or its value and what it's made from.
-nlohmann::ordered_json make_uncredited_at_peer_json(const std::optional<UncreditedAtPeer>& uncredited_at_peer);
 
 }  // namespace tt::tt_fabric::decode

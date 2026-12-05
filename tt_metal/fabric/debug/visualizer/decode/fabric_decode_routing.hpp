@@ -11,7 +11,6 @@
 #include <cstdint>
 #include <map>
 #include <optional>
-#include <span>
 #include <string>
 #include <vector>
 
@@ -19,7 +18,7 @@
 
 #include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_findings.hpp"
 #include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_interpret.hpp"
-#include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_values.hpp"
+#include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_capture.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_model.hpp"
 
 namespace tt::tt_fabric::decode {
@@ -32,18 +31,9 @@ struct RoutingTableRead {
     uint64_t at = 0;
 };
 
-// The router's routing table as its full read has it. Null when the router has no full read of it: it wasn't read, or
-// the area wasn't.
-std::optional<RoutingTableRead> find_routing_table_read(const RouterValues& values);
-
-// One router's table, with what analysis needs to place it.
-struct RouterRoutingTable {
-    manifest::RouterRef ref;
-    // Such as "M0/C7/E0".
-    std::string path;
-    const manifest::Router* router = nullptr;
-    RoutingTableRead read;
-};
+// The router's routing table (arch.l1_areas.routing_table) as its full read has it. Null when the router has no full
+// read of it: it wasn't read, or the area wasn't.
+std::optional<RoutingTableRead> find_routing_table_read(const RouterCapture& capture, const manifest::Arch& arch);
 
 // One group of a chip's routers whose tables are the same apart from state_manager, the router's own.
 struct RoutingTableCopy {
@@ -71,13 +61,14 @@ struct RoutingAnalysis {
     std::map<std::string, uint32_t, std::less<>> copy_by_router;
 };
 
-// Groups each chip's routers' tables, and adds the findings to `findings`.
+// Reads each router's routing table from its capture, groups each chip's routers' tables, and adds the findings to
+// `findings`. A router with no full read of its table is in no copy.
 RoutingAnalysis analyze_routing_tables(
-    std::span<const RouterRoutingTable> tables, const manifest::ManifestFacts& facts, std::vector<Finding>& findings);
+    const RankCapture& rank_capture, const manifest::ManifestFacts& facts, std::vector<Finding>& findings);
 
 // A chip's analysis.routing: `{ "copies": [{ "routers", "read_router", "at", "table" }] }`, each `table` written by
 // make_chip_routing_table_json.
-json make_chip_routing_json(const ChipRouting& routing, const manifest::ManifestFacts& facts, const RouteView& routes);
+json make_chip_routing_json(const ChipRouting& routing, const RankContext& rank);
 
 // A router's analysis.routing_table: `{ "copy": n }`, the index of its chip's copy that holds its table. Null when
 // the router has none.

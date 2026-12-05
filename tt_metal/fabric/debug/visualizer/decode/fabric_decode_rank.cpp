@@ -20,18 +20,12 @@
 
 #include "tt_metal/fabric/debug/visualizer/capture/fabric_capture_utils.hpp"
 #include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_files.hpp"
-#include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_packet_header.hpp"
-#include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_packet_path.hpp"
-#include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_region_json.hpp"
 #include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_routing.hpp"
 #include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_routing_table.hpp"
-#include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_snapshot.hpp"
-#include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_stream_registers.hpp"
-#include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_values.hpp"
+#include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_capture.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_names.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_paths.hpp"
-#include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_regions.hpp"
 
 namespace tt::tt_fabric::decode {
 
@@ -66,51 +60,6 @@ DecodeProvenance make_provenance(const DecodeRequest& request, const DecodeInput
         .discovery_skipped_cores = record.discovery_skipped_cores,
         .decode = std::move(identity),
     };
-}
-
-// One router, from its snapshot: every region's and arch area's `decoded`, its analysis, and its findings.
-// Its routing table's full read, when it has one, is added to `routing_tables`, for analyze_routers_routing_tables.
-DecodedRouter decode_router(
-    const RouterSnapshot& snapshot,
-    const manifest::ManifestFacts& facts,
-    const RouteView& routes,
-    std::vector<Finding>& findings,
-    std::vector<RouterRoutingTable>& routing_tables) {
-    const manifest::Arch& arch = facts.arch;
-    const RouterValues values(snapshot, arch);
-    const CapturedRouter& captured = snapshot.get_router();
-    const manifest::Router& router = *captured.router;
-    DecodedRouter decoded{.ref = captured.ref, .path = captured.path, .router = captured.router};
-    const StreamRegisterFactsByRegister register_facts = collect_stream_register_facts(facts, router);
-    manifest::for_each_router_region(router, [&](std::string_view path, const auto& region) {
-        const InterpretContext context = make_interpret_context(facts, routes, captured.ref, router, path);
-        json region_decoded;
-        if constexpr (std::is_same_v<std::decay_t<decltype(region)>, manifest::content::StreamReg>) {
-            region_decoded = make_decoded_region_json(values, region, register_facts.at(&region), context);
-        } else {
-            region_decoded = make_decoded_region_json(values, region, context);
-        }
-        decoded.regions.push_back(DecodedRegion{.path = std::string(path), .decoded = std::move(region_decoded)});
-    });
-    manifest::for_each_arch_area(arch, [&](std::string_view name, const manifest::content::L1& area) {
-        const std::string path = make_arch_area_path(name);
-        const InterpretContext context = make_interpret_context(facts, routes, captured.ref, router, path);
-        decoded.arch_areas.push_back(
-            DecodedArchArea{.name = std::string(name), .decoded = make_decoded_region_json(values, area, context)});
-    });
-    decoded.capture = summarize_capture(values);
-    if (decoded.capture.status != RouterReadStatus::NOT_READ) {
-        decoded.activity = judge_router_activity(values, arch);
-    }
-    decoded.directions = find_router_directions(router);
-    decoded.count_reads = collect_stream_count_reads(values);
-    if (std::optional<RoutingTableRead> read = find_routing_table_read(values)) {
-        routing_tables.push_back(
-            RouterRoutingTable{.ref = captured.ref, .path = captured.path, .router = captured.router, .read = *read});
-    }
-    std::ranges::move(
-        find_router_findings(values, arch, register_facts, decoded.directions), std::back_inserter(findings));
-    return decoded;
 }
 
 // Every value of an enum the decoded file writes, by lower_enum_name, for analysis.vocabulary.
@@ -185,9 +134,11 @@ json make_coverage_json(const DecodedRank& rank) {
     return out;
 }
 
-// Puts the router's `decoded` values, its l1_areas and its analysis on its node.
+// Puts the router's `decoded` values, its l1_areas and its analysis on its node. Its analysis.routing_table is from
+// the rank's `routing`.
 void place_router(
     const DecodedRouter& router,
+    const RoutingAnalysis& routing,
     const manifest::HeartbeatProtocol& protocol,
     const json& arch_areas,
     json& manifest_json) {
@@ -213,24 +164,31 @@ void place_router(
         l1_areas[area.name] = std::move(area_json);
     }
     node["l1_areas"] = std::move(l1_areas);
-    for (size_t vc = 0; vc < router.uncredited_at_peer.size(); ++vc) {
-        for (size_t channel = 0; channel < router.uncredited_at_peer[vc].size(); ++channel) {
-            const json::json_pointer channel_pointer(fmt::format("/channels/senders/vc{}/ch{}", vc, channel));
-            TT_FATAL(
-                node.contains(channel_pointer),
-                "Fabric decode: {} has no sender channel node at {}",
-                router.path,
-                channel_pointer.to_string());
-            node[channel_pointer]["analysis"]["uncredited_at_peer"] =
-                make_uncredited_at_peer_json(router.uncredited_at_peer[vc][channel]);
-        }
-    }
     json analysis;
     analysis["capture"] = make_capture_json(router.capture);
     analysis["activity"] = router.activity.has_value() ? make_activity_json(*router.activity, protocol) : json(nullptr);
     analysis["directions"] = make_directions_json(router.directions);
-    analysis["routing_table"] = make_router_routing_table_json(router.routing_table_copy);
+    const auto copy = routing.copy_by_router.find(router.path);
+    analysis["routing_table"] =
+        make_router_routing_table_json(copy != routing.copy_by_router.end() ? std::optional(copy->second) : std::nullopt);
     node["analysis"] = std::move(analysis);
+}
+
+// Puts each sender channel's uncredited_at_peer on its channel's node, as its analysis.uncredited_at_peer.
+void place_uncredited_at_peer(std::span<const SenderChannelUncredited> channels, json& manifest_json) {
+    for (const SenderChannelUncredited& entry : channels) {
+        const json::json_pointer channel_pointer(fmt::format(
+            "{}/{}",
+            manifest::router_node_pointer(entry.channel.router),
+            manifest::format_channel_region_path(
+                {.is_receiver = false, .vc = entry.channel.vc, .channel = entry.channel.channel})));
+        TT_FATAL(
+            manifest_json.contains(channel_pointer),
+            "Fabric decode: the manifest's JSON has no sender channel node at {}",
+            channel_pointer.to_string());
+        manifest_json[channel_pointer]["analysis"]["uncredited_at_peer"] =
+            make_uncredited_at_peer_json(entry.uncredited_at_peer);
+    }
 }
 
 json make_analysis_json(const DecodedRank& rank) {
@@ -256,74 +214,6 @@ json make_analysis_json(const DecodedRank& rank) {
     return out;
 }
 
-// Groups each chip's routers' routing tables into the rank's routing, and tells each router which copy holds its own.
-void analyze_routers_routing_tables(
-    DecodedRank& rank, std::span<const RouterRoutingTable> routing_tables, const manifest::ManifestFacts& facts) {
-    RoutingAnalysis analysis = analyze_routing_tables(routing_tables, facts, rank.findings);
-    rank.routing = std::move(analysis.chips);
-    for (DecodedRouter& router : rank.routers) {
-        if (const auto copy = analysis.copy_by_router.find(router.path); copy != analysis.copy_by_router.end()) {
-            router.routing_table_copy = copy->second;
-        }
-    }
-}
-
-// The decoded router on `ref`, or null when the rank didn't decode one there.
-const DecodedRouter* find_decoded_router(const DecodedRank& rank, const manifest::RouterRef& ref) {
-    const auto router = std::ranges::find_if(rank.routers, [&](const DecodedRouter& decoded) {
-        return decoded.ref.node == ref.node && decoded.ref.key.direction == ref.key.direction &&
-               decoded.ref.key.routing_plane == ref.key.routing_plane;
-    });
-    return router == rank.routers.end() ? nullptr : &*router;
-}
-
-// Each router's sender channels' uncredited_at_peer, from each channel's free slots and its producer's edge into it,
-// and a finding for each that's negative. A sibling is on the same chip, so the rank has its reads whenever capture
-// read it.
-void analyze_uncredited_at_peer(DecodedRank& rank) {
-    for (DecodedRouter& consumer : rank.routers) {
-        const auto& senders = consumer.router->channels.senders;
-        consumer.uncredited_at_peer.resize(senders.size());
-        for (size_t vc = 0; vc < senders.size(); ++vc) {
-            consumer.uncredited_at_peer[vc].resize(senders[vc].size());
-            for (size_t channel = 0; channel < senders[vc].size(); ++channel) {
-                const std::optional<manifest::SenderChannelProducer>& producer = senders[vc][channel].producer;
-                const auto* sibling =
-                    producer.has_value() ? std::get_if<manifest::SiblingRouter>(&*producer) : nullptr;
-                if (sibling == nullptr) {
-                    continue;
-                }
-                const DecodedRouter* producer_router = find_decoded_router(rank, sibling->router);
-                if (producer_router == nullptr) {
-                    continue;
-                }
-                std::optional<UncreditedAtPeer> value = find_uncredited_at_peer(
-                    {.router = *consumer.router, .path = consumer.path, .reads = consumer.count_reads},
-                    vc,
-                    channel,
-                    {.router = *producer_router->router,
-                     .path = producer_router->path,
-                     .reads = producer_router->count_reads});
-                if (value.has_value() && value->value < 0) {
-                    rank.findings.push_back(Finding{
-                        .code = FindingCode::UNCREDITED_AT_PEER_NEGATIVE,
-                        .paths =
-                            {fmt::format("{}/channels/senders/vc{}/ch{}", consumer.path, vc, channel),
-                             value->producer_edge},
-                        .message = fmt::format(
-                            "{} uncredited at the producer, less {} unsent, is {}: the two registers were read {} ns "
-                            "apart while the routers moved",
-                            value->producer_uncredited,
-                            value->unsent,
-                            value->value,
-                            value->read_apart_ns)});
-                }
-                consumer.uncredited_at_peer[vc][channel] = std::move(value);
-            }
-        }
-    }
-}
-
 }  // namespace
 
 bool DecodedRank::is_complete() const {
@@ -337,35 +227,37 @@ bool DecodedRank::is_complete() const {
 
 DecodedRank decode_rank(const DecodeRequest& request, const DecodeInputs& inputs, DecodeIdentity identity) {
     DecodedRank rank{.provenance = make_provenance(request, inputs, std::move(identity))};
-    const manifest::Arch& arch = inputs.manifest.facts.arch;
-    const RouterPairing pairing = pair_routers_with_record(inputs);
-    rank.findings = find_pairing_findings(pairing);
-    const std::vector<RouterSnapshot> snapshots = make_router_snapshots(pairing, inputs.capture, arch.l1);
-    rank.routers.reserve(snapshots.size());
-    std::vector<RouterRoutingTable> routing_tables;
-    const RouteView routes(inputs.manifest.facts);
-    for (const RouterSnapshot& snapshot : snapshots) {
-        rank.routers.push_back(decode_router(snapshot, inputs.manifest.facts, routes, rank.findings, routing_tables));
+    const RankCapture rank_capture = index_rank_capture(inputs);
+    rank.findings = find_pairing_findings(rank_capture);
+    rank.routers.reserve(rank_capture.routers.size());
+    const MeshGeometry geometry(inputs.manifest.facts);
+    const RankContext rank_context{.facts = inputs.manifest.facts, .geometry = geometry};
+    for (const RouterCapture& capture : rank_capture.routers) {
+        DecodedRouter& router = rank.routers.emplace_back(decode_router(capture, rank_context));
+        std::ranges::move(router.findings, std::back_inserter(rank.findings));
+        router.findings.clear();
     }
-    analyze_routers_routing_tables(rank, routing_tables, inputs.manifest.facts);
-    analyze_uncredited_at_peer(rank);
+    rank.routing = analyze_routing_tables(rank_capture, inputs.manifest.facts, rank.findings);
+    rank.uncredited_at_peer = analyze_uncredited_at_peer(rank_capture, rank.findings);
     return rank;
 }
 
 json make_decoded_json(const DecodedRank& rank, const manifest::ManifestFacts& facts) {
     json manifest_json = make_manifest_json(facts, FieldsLayout::PER_ROUTER);
     const json arch_areas = manifest_json.at("arch").at("l1_areas");
-    const RouteView routes(facts);
+    const MeshGeometry geometry(facts);
+    const RankContext rank_context{.facts = facts, .geometry = geometry};
     for (const DecodedRouter& router : rank.routers) {
-        place_router(router, facts.arch.heartbeat_protocol, arch_areas, manifest_json);
+        place_router(router, rank.routing, facts.arch.heartbeat_protocol, arch_areas, manifest_json);
     }
-    for (const ChipRouting& routing : rank.routing) {
+    place_uncredited_at_peer(rank.uncredited_at_peer, manifest_json);
+    for (const ChipRouting& routing : rank.routing.chips) {
         const json::json_pointer chip_pointer(manifest::chip_node_pointer(routing.chip));
         TT_FATAL(
             manifest_json.contains(chip_pointer),
             "Fabric decode: the manifest's JSON has no node for {}",
             manifest::chip_path(routing.chip));
-        manifest_json[chip_pointer]["analysis"]["routing"] = make_chip_routing_json(routing, facts, routes);
+        manifest_json[chip_pointer]["analysis"]["routing"] = make_chip_routing_json(routing, rank_context);
     }
 
     json out;
