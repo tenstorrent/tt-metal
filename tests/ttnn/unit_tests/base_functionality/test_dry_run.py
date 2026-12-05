@@ -44,3 +44,21 @@ def test_dry_run_queues_kernel_builds(device):
     assert after["listed"] == 0
     assert (after["built"] + after["present"]) - (before["built"] + before["present"]) == listed
     assert (after["failed"], after["dropped"]) == (before["failed"], before["dropped"])
+
+
+@pytest.mark.parametrize("dtype", [ttnn.bfloat16, ttnn.bfloat8_b])
+@pytest.mark.parametrize("shard", [False, True])
+def test_from_torch_in_a_dry_run(mesh_device, dtype, shard):
+    """In a dry run on a mock, from_torch skips converting the data; the tensor it makes has the spec and topology it
+    has outside one. On a board a dry run does nothing."""
+    mapper = ttnn.ShardTensorToMesh(mesh_device, dim=3) if shard else None
+    torch_tensor = torch.rand(1, 2, 64, 32 * mesh_device.get_num_devices())
+
+    def make():
+        tensor = ttnn.from_torch(
+            torch_tensor, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=mesh_device, mesh_mapper=mapper
+        )
+        on_device = ttnn.is_tensor_storage_on_device(tensor)
+        return tensor.shape, tensor.padded_shape, tensor.dtype, tensor.layout, repr(tensor.tensor_topology()), on_device
+
+    assert _dry(make) == make()
