@@ -163,6 +163,70 @@ def park_test(args, mesh, st, ds, gdir, B):
     return same, times
 
 
+def cross(args, mesh, st, ds, B):
+    """served-path repro of decoding across vLLM block boundaries (1024 tokens = 8 device blocks of 128): active rows at
+    --cross-pos (the other rows idle, pos -1), the block table holding only the blocks up to each row's current one, and
+    a page-table reload (as generator._set_bt_rows: one host write, traces in flight) at the step a row enters its next
+    vLLM block; --cross-steps traced replays, non-blocking, a sync + progress line every 25 steps (a hang shows as the
+    last line). Checks: the device positions advance as tracked, the head's logits stay finite."""
+    VB = 1024
+    dpv = VB // 128  # device blocks per vLLM block
+    pos0 = [int(v) for v in args.cross_pos.split(",")]
+    na = len(pos0)
+    assert na <= B, f"--cross-pos has {na} rows > B {B}"
+    full = st.bt.clone()
+    have = {}  # row -> vLLM blocks [0, have) visible in the table
+
+    def table():
+        bt = torch.zeros_like(full)
+        for u, nv in have.items():
+            bt[u, : nv * dpv] = full[u, : nv * dpv]
+        return bt
+
+    for u in range(na):
+        have[u] = pos0[u] // VB + 1
+    st.set_block_table(table())
+    pos = pos0 + [-1] * (32 - na)
+    st.decode.set(HS.DecodeState.rows([1] * 32, [p & 0xFFFFFFFF for p in pos], [(1, 1)] * 32, list(range(32)),
+                                      [0.0] * 32, [32] * 32, [1.0] * 32))  # fmt: skip
+    ds.run()
+    ttnn.synchronize_device(mesh)
+    ds.capture()
+    ttnn.synchronize_device(mesh)
+    dev = st.decode.get(0)
+    cur = [int(dev[u, HS.S_POS]) for u in range(na)]
+    print(f"[cross] B {B}, active rows {na} at {pos0} -> after run + capture {cur}; vLLM blocks visible "
+          f"{[have[u] for u in range(na)]}", flush=True)  # fmt: skip
+    ok, reloads, t0 = True, 0, time.time()
+    for s in range(args.cross_steps):
+        new = [u for u in range(na) if cur[u] // VB + 1 > have[u]]  # this step writes position cur[u]
+        if new:
+            for u in new:
+                have[u] = cur[u] // VB + 1
+            st.set_block_table(table())  # as the served reload: host write between non-blocking replays
+            reloads += 1
+            print(f"[cross] step {s}: rows {new} enter vLLM block {[cur[u] // VB for u in new]} (pos "
+                  f"{[cur[u] for u in new]}): page-table reload", flush=True)  # fmt: skip
+        ds.replay(blocking=False)
+        cur = [c + 1 for c in cur]
+        if (s + 1) % 25 == 0 or s + 1 == args.cross_steps:
+            ttnn.synchronize_device(mesh)
+            dev = st.decode.get(0)
+            got = [int(dev[u, HS.S_POS]) for u in range(na)]
+            idle = [int(dev[u, HS.S_POS]) for u in range(na, B)]
+            out = torch.cat([HS.read_logits(ds.head.hd, B, c) for c in range(HS.NCHIP)], 1)[:na] if ds.head else None
+            fin = bool(torch.isfinite(out).all()) if out is not None else True
+            good = got == cur and all(v == 0xFFFFFFFF for v in idle) and fin
+            ok &= good
+            print(f"[cross] step {s + 1}: {time.time() - t0:.1f} s, device pos {got} (expected {cur}), idle rows "
+                  f"{'-1' if all(v == 0xFFFFFFFF for v in idle) else idle}, logits finite {fin}{'' if good else '  BAD'}",
+                  flush=True)  # fmt: skip
+    ds.release()
+    print(f"[cross] {'PASS' if ok else 'FAIL'}: {args.cross_steps} steps, {reloads} page-table reloads, "
+          f"{(time.time() - t0) / max(1, args.cross_steps) * 1e3:.2f} ms/step incl. syncs", flush=True)  # fmt: skip
+    return ok
+
+
 def gaps(args, mesh, st, ds, B):
     """device timeline of one traced step (probes on; QMK_NO_POOL so every program has its own probe array): per
     program the first kernel start, the last mark, and the gap to the next program's first kernel start (chip 0).
@@ -383,6 +447,9 @@ def run(args):
         if args.gaps:
             gaps(args, mesh, st, ds, B)
             raise _Done
+        if args.cross_pos:
+            ok = cross(args, mesh, st, ds, B)
+            raise _Done
         if args.per_layer:
             per_layer(args, mesh, st, ds, gdir, layers, P, ids, B)
             raise _Done
@@ -529,6 +596,10 @@ def main():
     p.add_argument("--gaps", action="store_true", help="device timeline per program (run with QMK_NO_POOL=1)")
     p.add_argument("--fill", action="store_true", help="--time-pos: random QSA caches up to it (timing only)")
     p.add_argument("--time-pos", type=int, default=None, help="timing with the decode rows at this position")
+    p.add_argument("--cross-pos", default=None,
+                   help="served repro: active rows' positions (comma list; other rows idle), page-table growth across "
+                   "vLLM 1024-token blocks (fill: --time-pos >= the largest, with --fill)")  # fmt: skip
+    p.add_argument("--cross-steps", type=int, default=600)
     p.add_argument("--per-layer", action="store_true", help="diagnostic: stream pcc after every layer (host dispatch)")
     p.add_argument("--forced", action="store_true", help="--per-layer: each layer's input = its golden stream_in")
     ok = run(p.parse_args())
