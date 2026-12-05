@@ -1,0 +1,87 @@
+{
+ "new-vs-old.lossless": {
+  "a": "/home/smarton/fasth3/data/t1316/out/srv/srv-ex4fl-10-f4-eu-s44.yuv",
+  "b": "/home/smarton/fasth3/data/t1280/out/v1te/v1te-ex4fl-10-f4-eu-s44-c1.yuv",
+  "frames": 243,
+  "all": {
+   "mse": 0.03683756542311712,
+   "psnr": 62.46789440706949,
+   "pcc": 0.9999904955156739,
+   "max_abs": 1
+  },
+  "from24": {
+   "mse": 0.03723600182557803,
+   "psnr": 62.42117317943864,
+   "pcc": 0.9999903754938505,
+   "max_abs": 1
+  }
+ },
+ "new-vs-old.raw": {
+  "a": "/home/smarton/fasth3/data/t1320/export/sn.raw.mp4",
+  "b": "/home/smarton/fasth3/data/t1320/export/so.raw.mp4",
+  "frames": 243,
+  "all": {
+   "mse": 1.4639535313747734,
+   "psnr": 46.47553069246498,
+   "pcc": 0.9996222447360685,
+   "max_abs": 17
+  },
+  "from24": {
+   "mse": 1.599176771685534,
+   "psnr": 46.091838879132155,
+   "pcc": 0.9995866549938439,
+   "max_abs": 17
+  }
+ },
+ "new-vs-old.sharp": {
+  "a": "/home/smarton/fasth3/data/t1320/export/sn.sharp.mp4",
+  "b": "/home/smarton/fasth3/data/t1320/export/so.sharp.mp4",
+  "frames": 243,
+  "all": {
+   "mse": 1.847007161904864,
+   "psnr": 45.466117814159034,
+   "pcc": 0.9995310651323966,
+   "max_abs": 24
+  },
+  "from24": {
+   "mse": 2.0130860445559384,
+   "psnr": 45.09218022701952,
+   "pcc": 0.9994880339213227,
+   "max_abs": 24
+  }
+ },
+ "raw-vs-lossless.new": {
+  "a": "/home/smarton/fasth3/data/t1320/export/sn.raw.mp4",
+  "b": "/home/smarton/fasth3/data/t1316/out/srv/srv-ex4fl-10-f4-eu-s44.yuv",
+  "frames": 243,
+  "all": {
+   "mse": 1.5448900078627665,
+   "psnr": 46.24182796640213,
+   "pcc": 0.9996014000131235,
+   "max_abs": 18
+  },
+  "from24": {
+   "mse": 1.5534738705297686,
+   "psnr": 46.21776408059777,
+   "pcc": 0.9995984761756712,
+   "max_abs": 18
+  }
+ },
+ "sharp-vs-lossless.new": {
+  "a": "/home/smarton/fasth3/data/t1320/export/sn.sharp.mp4",
+  "b": "/home/smarton/fasth3/data/t1316/out/srv/srv-ex4fl-10-f4-eu-s44.yuv",
+  "frames": 243,
+  "all": {
+   "mse": 3.034921925075221,
+   "psnr": 43.3093283776146,
+   "pcc": 0.9992626943985968,
+   "max_abs": 28
+  },
+  "from24": {
+   "mse": 3.0447569248027766,
+   "psnr": 43.295277339911735,
+   "pcc": 0.9992594985282747,
+   "max_abs": 27
+  }
+ }
+}

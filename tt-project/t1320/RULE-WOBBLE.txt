@@ -105,3 +105,29 @@ changed (its sha256 is in RULE-WOBBLE.sha256), and no verdict line moves.
      at a time; (c) for each cell, which user gets it (stream clip: one pass, 4 Euler forwards, sharpen 0.5;
      a job outside a stream at 10 s 1344x768 on f301 or f302: two passes, 8 small + 3 full LCM forwards, no
      sharpen).
+
+Addition 03:57 PST 12-05. Written after the rows of the saved start-picture clips (cells above) were read and
+after the data folder read 1092 G (over the spec's 1080 G line: no device job in this run); before any frame of
+the clips named here was read. Nothing above changes.
+  8. A pair found on disk, same latents, old join and new join, for the shape a stream user gets: hedgehog ex4
+     first+last-frame clip, seed 44, 10 s, 1344x768, ErosMax (v1t), one pass, 4 Euler forwards.
+       old join: /home/smarton/fasth3/data/t1280/out/v1te/v1te-ex4fl-10-f4-eu-s44-c1.yuv (tree 51a4e808fa4c, 12-03)
+       new join: /home/smarton/fasth3/data/t1316/out/srv/srv-ex4fl-10-f4-eu-s44.yuv (blx04 job 720, tree
+                 1f60777b73a1, 12-05)
+     Both records: noise sha 66c38c4a09d805db, weights 3b00e4c4ffc1..., latent sha256 aaceb484c11d1c71.
+     The pair is used only if every frame outside phases 0..4 (the five fade frames 17k..17k+4) is byte-equal
+     in the two files; then the join is the only difference. If not, it is given as "not a clean pair" and
+     used for no line.
+     Its lines are the ones of "the fix changes it" above, unchanged: dF = F(old) - F(new) over F(old), sign-text
+     window, on lossless frames, on the raw export and on the sharp export (the sharp export is what the stream
+     user gets). It is its own cell ("stream shape, old join against new join"), the measured answer to
+     "does the fix change it" on ErosMax. The judged start-picture cell (one pass 6) keeps its bound; its own
+     old/new/float decode still needs the device job.
+     The window: an AI looks at stills of frames 24, 121 and 242 of the stream clip; if the sign text has left
+     the sign-text window, the row is still given and named so.
+  9. Float join, LightX2V only (no ErosMax latents or chunk decodes are on disk): task 1254's first 73 frames of
+     LightX2V job 366 joined on CPU three ways from the same chunk decodes: /home/smarton/fasth3/data/t1254/L/join.yuv
+     (old join), /home/smarton/fasth3/data/t1299/L/join-new.yuv (new join), /home/smarton/fasth3/data/t1254/L/cpu.yuv
+     (float join). Read on frames 25..72 with the same windows, lossless, raw and sharp export. The floor line
+     above (F(new) - F(float) under 3% of F(new) = nothing left to gain) is read on it and named "LightX2V, 73
+     frames"; it is given beside and settles nothing for ErosMax.

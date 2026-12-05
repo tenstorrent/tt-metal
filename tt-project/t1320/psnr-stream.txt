@@ -1,0 +1,5 @@
+new-vs-old.lossless    PSNR 62.47 dB PCC 0.999990 max |d| 1  (frames 24 on: 62.42 dB, 0.999990)
+new-vs-old.raw         PSNR 46.48 dB PCC 0.999622 max |d| 17  (frames 24 on: 46.09 dB, 0.999587)
+new-vs-old.sharp       PSNR 45.47 dB PCC 0.999531 max |d| 24  (frames 24 on: 45.09 dB, 0.999488)
+raw-vs-lossless.new    PSNR 46.24 dB PCC 0.999601 max |d| 18  (frames 24 on: 46.22 dB, 0.999598)
+sharp-vs-lossless.new  PSNR 43.31 dB PCC 0.999263 max |d| 28  (frames 24 on: 43.30 dB, 0.999259)
