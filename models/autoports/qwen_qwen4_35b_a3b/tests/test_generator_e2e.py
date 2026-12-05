@@ -160,7 +160,11 @@ def main():
     gold = f"{GROOT}/decode_P3000_T8"
     idx = json.load(open(f"{gold}/index.json"))
     ids = idx["token_ids"][: a.prompt_len]
-    gold_next = idx["token_ids"][a.prompt_len] if a.prompt_len == int(idx["P"]) else None
+    # the golden's own top-1 at the last prompt token (final.pt logits row 0, position P-1); token_ids[P:] are the
+    # teacher-forced TEXT tokens, not the model's predictions
+    gold_next = None
+    if a.prompt_len == int(idx["P"]):
+        gold_next = int(torch.load(f"{gold}/final.pt")["logits"][0].argmax())
     tok = None
     try:
         from transformers import AutoTokenizer
@@ -248,10 +252,6 @@ def main():
         if "solo" in cases or "batched" in cases:
             out, step_s = decode_run(gen, B, {0: (r0, first, P)}, a.steps)
             res["solo"] = [first] + out[0]
-            if gold_next is not None:  # the golden's continuation (fp32 reference, teacher-forced T tokens)
-                g = idx["token_ids"][a.prompt_len : a.prompt_len + int(idx["T"])]
-                m = next((i for i, (u, v) in enumerate(zip(res["solo"], g)) if u != v), min(len(g), len(res["solo"])))
-                print(f"[gen_e2e] solo vs golden continuation: first {m} of {len(g)} tokens match; golden {g}")
             print(f"[gen_e2e] solo: {res['solo']} ({1e3 * step_s:.1f} ms/step at B={B})")
             if tok is not None:
                 print(f"[gen_e2e] solo text: {tok.decode(res['solo'])!r}")
