@@ -37,6 +37,15 @@
 #include "../../kernels/source_reciprocal.h"
 #include "api/compute/eltwise_unary/binop_with_scalar.h"
 
+// footprint mode (b2-gdn/WP1_DESIGN.md section 8): GDN_S2_IN_S0 = S2 is packed over the item's S0 pages (the S0 pages
+// are popped after the last read of S2); GDN_OUTG_SHARED = one gated-output CB for both tokens
+#ifndef GDN_S2_IN_S0
+#define GDN_S2_IN_S0 0
+#endif
+#ifndef GDN_OUTG_SHARED
+#define GDN_OUTG_SHARED 0
+#endif
+
 #ifndef GDN_SILU_ROWS
 #define GDN_SILU_ROWS 0
 #endif
@@ -85,7 +94,8 @@ constexpr uint32_t cb_s1c = 34, cb_s1cb = 35;
 constexpr uint32_t cb_snew2 = 36, cb_outs2 = 37, cb_snew2b = 38, cb_outs2b = 39;
 // row B
 constexpr uint32_t cb_p2 = 40, cb_qkv2 = 41, cb_qrow2 = 42, cb_krow2 = 43, cb_kcol2 = 44, cb_z2 = 45, cb_ab2 = 46,
-                   cb_gall2 = 47, cb_decay2 = 48, cb_beta2 = 49, cb_osend2 = 50, cb_om2 = 51, cb_outg2 = 52;
+                   cb_gall2 = 47, cb_decay2 = 48, cb_beta2 = 49, cb_osend2 = 50, cb_om2 = 51;
+constexpr uint32_t cb_outg2 = GDN_OUTG_SHARED ? cb_outg : 52;
 // The gated norm reuses recurrence buffers of the same format and depth.
 constexpr uint32_t cb_nrmw = cb_sq, cb_nrm = cb_unit, cb_sig = cb_vread, cb_sqo = cb_deltab;
 
@@ -640,7 +650,9 @@ ALWI void recurrence(bool first, bool last) {
     update_state<0>(cb_decay, cb_kcol);
     new_state_push(0);  // S1 visible to the compute's matmul views and to the writers
     CircularBuffer(cb_deltab).pop_front(head_tiles);
-    state_pop();  // S0's pages are free: the writer RISC prefetches the next item's state into them
+    if constexpr (!GDN_S2_IN_S0) {
+        state_pop();  // S0's pages are free: the writer RISC prefetches the next item's state into them
+    }
     CircularBuffer(cb_decay).pop_front(1);
     CircularBuffer(cb_beta).pop_front(1);
 
@@ -668,6 +680,9 @@ ALWI void recurrence(bool first, bool last) {
     new_state_wait(1);
     read_out<1>(cb_qrow2, cb_osend2);
     new_state_pop(1);
+    if constexpr (GDN_S2_IN_S0) {
+        state_pop();  // S0's pages (now S2's too) are free: the writer prefetches the item GDN_DEPTH_IN ahead into them
+    }
 
     if (last) {
         CircularBuffer(cb_krow).pop_front(head_tiles);

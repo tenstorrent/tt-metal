@@ -109,6 +109,26 @@ check(
     )[1],
 )
 
+# 3b. ONE accept tensor feeds both the ring mask (device-built column) and sel: accept_mask / commit_step
+for rws in sorted({ROWS, 4}):
+    acc3 = g2.alloc_sel(mesh, values=accept)
+    check(
+        f"accept_mask_{rws}",
+        lambda: torch.equal(ttnn.to_torch(g2.accept_mask(acc3, rws)).reshape(-1)[:rws].float(), accept[:rws].float()),
+    )
+sel3 = g2.alloc_sel(mesh, values=sel_host)
+ring3 = [to_dev(r, ttnn.bfloat16, ttnn.TILE_LAYOUT) for r in ring_host]
+acc3 = g2.alloc_sel(mesh, values=accept)
+
+
+def commit_exact():
+    g2.commit_step(sel3, ring3, sa, sb, acc3, ROWS)
+    sel_ok = torch.equal(ttnn.to_torch(sel3).reshape(-1)[:ROWS].int(), (sel_host ^ accept).int())
+    return sel_ok and all(torch.equal(ttnn.to_torch(r), x) for r, x in zip(ring3, want_ring))
+
+
+check("commit_step_exact", commit_exact)
+
 # 4. the same ops in a trace, replayed twice (xor twice = identity on sel; the ring advances twice)
 sel2 = g2.alloc_sel(mesh, values=sel_host)
 acc2 = g2.alloc_sel(mesh, values=accept)

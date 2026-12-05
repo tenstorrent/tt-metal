@@ -42,6 +42,8 @@ class CB:
     popped: int = 0
     group: "Group | None" = None
     producer: bool = False
+    kind: str = ""  # the data (producer) this view reads / produces
+    may_overwrite: tuple = ()  # kinds whose data this producer may overwrite once their consumers are `done` with it
 
     @property
     def occ(self):
@@ -50,20 +52,25 @@ class CB:
 
 @dataclass
 class Group:
-    """One allocation viewed by several CBs: ``depth`` slots of ``unit`` pages."""
+    """One allocation viewed by several CBs: ``depth`` slots of ``unit`` pages.  A slot can hold several KINDS of data over time (footprint
+    mode: S0 and then S2 in the same pages); each kind has its own consumer views."""
 
     name: str
     unit: int
     depth: int
     views: list = field(default_factory=list)
-    tag: dict = field(default_factory=dict)  # slot -> item index it holds
-    live: dict = field(default_factory=dict)  # slot -> views that still have to pop it
+    tag: dict = field(default_factory=dict)  # (slot, kind) -> item index it holds
+    live: dict = field(default_factory=dict)  # slot -> {view name: kind} that still have to pop it
+    used: dict = field(default_factory=dict)  # slot -> views that declared their last read of the data (`done`)
 
     def slot(self, pages):
         return (pages // self.unit) % self.depth
 
+    def consumers(self, kind):
+        return [v.name for v in self.views if v.kind == kind]
 
-def make_cbs(items, split, out_split, depth_in, depth_s1, depth_s2):
+
+def make_cbs(items, split, out_split, depth_in, depth_s1, depth_s2, s2_in_s0=False, outg_shared=False, qkv_cap=12):
     cbs = {}
 
     def plain(name, cap):
@@ -72,27 +79,39 @@ def make_cbs(items, split, out_split, depth_in, depth_s1, depth_s2):
     # reader -> compute front end (whole-kernel buffers), row A and row B
     for name, cap in (("p", 12), ("s", 36), ("t", 48), ("p2", 12), ("scaler", 2), ("ab", 2), ("ab2", 2), ("dtna", 2), ("z", 4), ("z2", 4),
                       ("w", 4), ("gall", 2), ("gall2", 2), ("decay", 2), ("beta", 2), ("decay2", 2), ("beta2", 2), ("mask", 2),
-                      ("qkv", 12), ("qkv2", 12), ("convsum", 4), ("qrow", 4), ("krow", 4), ("kcol", 4), ("qrow2", 4), ("krow2", 4),
-                      ("kcol2", 4), ("vread", 4), ("deltab", 4), ("osend", 4), ("osend2", 4), ("om", 4), ("om2", 4), ("outg", 4),
-                      ("outg2", 4)):  # fmt: skip
+                      ("qkv", qkv_cap), ("qkv2", qkv_cap), ("convsum", 4), ("qrow", 4), ("krow", 4), ("kcol", 4), ("qrow2", 4),
+                      ("krow2", 4), ("kcol2", 4), ("vread", 4), ("deltab", 4), ("osend", 4), ("osend2", 4), ("om", 4), ("om2", 4),
+                      ("outg", 4)):  # fmt: skip
         plain(name, cap)
+    if not outg_shared:
+        plain("outg2", 4)
 
     def alias(group_name, unit, depth, views):
-        """views: (name, is_producer)."""
+        """views: (name, kind, is_producer, may_overwrite)."""
         g = Group(group_name, unit, depth)
-        for name, producer in views:
-            cbs[name] = CB(name, unit * depth, group=g, producer=producer)
+        for name, kind, producer, overwrite in views:
+            cbs[name] = CB(name, unit * depth, group=g, producer=producer, kind=kind, may_overwrite=overwrite)
             g.views.append(cbs[name])
 
     a, b = STATE_TILES - split, STATE_TILES - out_split
-    alias("S0", a, depth_in, (("state", True), ("smm", False)))
-    alias("S1", b, depth_s1, (("snew", True), ("outs", False), ("s1c", False)))
-    alias("S2", b, depth_s2, (("snew2", True), ("outs2", False)))
+    if s2_in_s0:
+        assert not split and not out_split and depth_s2 == depth_in
+        alias("S0", a, depth_in, (("state", "S0", True, ()), ("smm", "S0", False, ()), ("snew2", "S2", True, ("S0",)),
+                                  ("outs2", "S2", False, ())))  # fmt: skip
+    else:
+        alias("S0", a, depth_in, (("state", "S0", True, ()), ("smm", "S0", False, ())))
+        alias("S2", b, depth_s2, (("snew2", "S2", True, ()), ("outs2", "S2", False, ())))
+    alias("S1", b, depth_s1, (("snew", "S1", True, ()), ("outs", "S1", False, ()), ("s1c", "S1", False, ())))
     if split:
-        alias("S0b", split, depth_in, (("stateb", True), ("smmb", False)))
+        alias("S0b", split, depth_in, (("stateb", "S0", True, ()), ("smmb", "S0", False, ())))
     if out_split:
-        alias("S1b", out_split, depth_s1, (("snewb", True), ("outsb", False), ("s1cb", False)))
-        alias("S2b", out_split, depth_s2, (("snew2b", True), ("outs2b", False)))
+        alias(
+            "S1b",
+            out_split,
+            depth_s1,
+            (("snewb", "S1", True, ()), ("outsb", "S1", False, ()), ("s1cb", "S1", False, ())),
+        )
+        alias("S2b", out_split, depth_s2, (("snew2b", "S2", True, ()), ("outs2b", "S2", False, ())))
     return cbs
 
 
@@ -113,46 +132,53 @@ class Sim:
         return True
 
     def do(self, op):
-        kind, name, n = op[:3]
+        kind_op, name, n = op[:3]
         cb = self.cbs[name]
         g = cb.group
         if (
-            kind == "reserve" and g and cb.producer
-        ):  # new data will be written here: the slots must be dead in every view
+            kind_op == "reserve" and g and cb.producer
+        ):  # new data will be written here: the slots must be dead (or used up and overwritable)
             for k in range(n // g.unit):
                 slot = g.slot(cb.pushed + k * g.unit)
-                if g.live.get(slot):
-                    raise Corruption(
-                        f"CORRUPTION: {name} reserves {g.name} slot {slot} still held by {sorted(g.live[slot])}"
-                    )
-        elif kind == "push":
+                for view, kind in g.live.get(slot, {}).items():
+                    if not (view in g.used.get(slot, ()) and kind in cb.may_overwrite):
+                        raise Corruption(
+                            f"CORRUPTION: {name} reserves {g.name} slot {slot} still held by {view} ({kind})"
+                        )
+        elif kind_op == "push":
             if g and cb.producer:
                 for k in range(n // g.unit):
                     item = cb.pushed // g.unit + k
                     slot = g.slot(cb.pushed + k * g.unit)
-                    g.tag[slot] = item
-                    g.live[slot] = {v.name for v in g.views}
+                    g.tag[(slot, cb.kind)] = item
+                    g.live[slot] = {v: cb.kind for v in g.consumers(cb.kind)}  # whatever it overwrote is gone
+                    g.used[slot] = set()
             cb.pushed += n
             if cb.pushed - cb.popped > cb.cap:
                 raise Corruption(f"CORRUPTION: {name} overfull")
-        elif kind in ("wait", "use") and g:
+        elif kind_op in ("wait", "use") and g:
             for k in range(n // g.unit):
                 item = cb.popped // g.unit + k
                 slot = g.slot(cb.popped + k * g.unit)
-                if g.tag.get(slot) != item or name not in g.live.get(slot, ()):
+                if g.tag.get((slot, cb.kind)) != item or g.live.get(slot, {}).get(name) != cb.kind:
                     raise Corruption(
-                        f"CORRUPTION: {name} {kind} expects item {item} in {g.name} slot {slot}, holds {g.tag.get(slot)} "
-                        f"(live for {sorted(g.live.get(slot, ()))})"
+                        f"CORRUPTION: {name} {kind_op} expects {cb.kind} item {item} in {g.name} slot {slot}, holds "
+                        f"{g.tag.get((slot, cb.kind))} (live for {sorted(g.live.get(slot, {}))})"
                     )
-        elif kind == "pop":
+        elif (
+            kind_op == "done" and g
+        ):  # the last read of the front item's data through this view is finished (its pop may come later)
+            g.used.setdefault(g.slot(cb.popped), set()).add(name)
+        elif kind_op == "pop":
             if cb.occ < n:
                 raise Corruption(f"CORRUPTION: pop of {n} from {name} with {cb.occ} pages")
             if g:
                 for k in range(n // g.unit):
                     slot = g.slot(cb.popped + k * g.unit)
-                    g.live[slot].discard(name)
+                    g.live[slot].pop(name, None)
+                    g.used.get(slot, set()).discard(name)
             cb.popped += n
-        if kind == "use" and cb.occ < n:
+        if kind_op == "use" and cb.occ < n:
             raise Corruption(f"CORRUPTION: use of {name} before {n} pages are visible")
 
     def run(self, procs, never_popped=(), seed=None):
@@ -233,15 +259,24 @@ def reader(items, split, out_split, mutant=None):
     yield from drain(items - 1)
 
 
-def writer(items, split, out_split, mutant=None):
+def writer(items, split, out_split, mutant=None, s2_in_s0=False, outg_shared=False, depth_in=3):
     R, W, P, Pk = "reserve", "wait", "push", "pop"
     a, b = STATE_TILES - split, STATE_TILES - out_split
-    for _ in range(items):  # the head tiles of every item's S0, at once
+
+    def prefetch():
         yield (R, "state", a)
         yield (P, "state", a)
+
+    ahead = (
+        min(items, depth_in) if s2_in_s0 else items
+    )  # the head tiles of the items' S0, at once (footprint mode: what fits)
+    for _ in range(ahead):
+        yield from prefetch()
     yield (R, "om", 4)
     yield (R, "om2", 4)
     for item in range(items):
+        if s2_in_s0 and item + depth_in < items and mutant == "prefetch_before_s2_drain":
+            yield from prefetch()  # the bug: the slot still holds this item's S2 (not yet written out)
         for outs, osend in (("outs", "osend"), ("outs2", "osend2")):
             yield (W, outs, b)
             yield ("use", outs, b)
@@ -251,12 +286,14 @@ def writer(items, split, out_split, mutant=None):
         if item + 1 == items:
             yield (P, "om", 4)
             yield (P, "om2", 4)
-    for outg in ("outg", "outg2"):
+        if s2_in_s0 and item + depth_in < items and mutant != "prefetch_before_s2_drain":
+            yield from prefetch()  # the item's S2 is written out and popped above; the compute pops its S0 pages after the last S2 read
+    for outg in ("outg", "outg" if outg_shared else "outg2"):
         yield (W, outg, 4)
         yield (Pk, outg, 4)
 
 
-def compute(items, split, out_split, mutant=None):
+def compute(items, split, out_split, mutant=None, s2_in_s0=False, outg_shared=False):
     R, W, P, Pk, U = "reserve", "wait", "push", "pop", "use"
     a, b = STATE_TILES - split, STATE_TILES - out_split
 
@@ -359,13 +396,19 @@ def compute(items, split, out_split, mutant=None):
         yield (U, "state", a)  # update_state<0> copies S0 from the copy view
         if split:
             yield (U, "stateb", split)
+        if s2_in_s0:
+            yield (
+                "done",
+                "state",
+                0,
+            )  # the last read of S0 (read_k's matmul view was done before): S2 may overwrite the pages
         yield (P, snew, b)
         yield (P, outs, b)
         if out_split:
             yield (P, snew_b, out_split)
             yield (P, outs_b, out_split)
         yield (Pk, "deltab", 4)
-        if mutant != "state_pop_early":
+        if mutant != "state_pop_early" and not s2_in_s0:
             yield (Pk, "state", a)
         if split:
             yield (Pk, "stateb", split)
@@ -430,10 +473,19 @@ def compute(items, split, out_split, mutant=None):
         yield (Pk, snew2, b)
         if out_split:
             yield (Pk, snew2_b, out_split)
+        if s2_in_s0:
+            yield (
+                Pk,
+                "state",
+                a,
+            )  # the S0 pages (S2's too) are free: the writer prefetches the item depth_in ahead into them
         if last:
             for cb in ("krow", "qrow", "qkv", "kcol", "krow2", "qrow2", "qkv2", "kcol2"):
                 yield (Pk, cb, 4)
-            for obf, z, outg in (("om", "z", "outg"), ("om2", "z2", "outg2")):  # the gated norms
+            for obf, z, outg in (
+                ("om", "z", "outg"),
+                ("om2", "z2", "outg" if outg_shared else "outg2"),
+            ):  # the gated norms
                 yield (W, obf, 4)
                 yield (W, "w", 4)
                 yield (W, z, 4)
@@ -446,12 +498,28 @@ def compute(items, split, out_split, mutant=None):
 NEVER_POPPED = ("scaler", "w")
 
 
-def simulate(items, split=0, out_split=0, depth_in=3, depth_s1=1, depth_s2=1, mutant=None, seed=None):
-    sim = Sim(make_cbs(items, split, out_split, depth_in, depth_s1, depth_s2))
+def simulate(
+    items,
+    split=0,
+    out_split=0,
+    depth_in=3,
+    depth_s1=1,
+    depth_s2=1,
+    mutant=None,
+    seed=None,
+    footprint=False,
+    qkv_cap=None,
+):
+    """footprint=True: the model-footprint variant (S2 packed over the item's S0 pages, one shared gated-output CB, qkv CBs of 8 pages)."""
+    if footprint:
+        depth_s2 = depth_in
+        qkv_cap = 8 if qkv_cap is None else qkv_cap
+    sim = Sim(make_cbs(items, split, out_split, depth_in, depth_s1, depth_s2, s2_in_s0=footprint, outg_shared=footprint,
+                       qkv_cap=12 if qkv_cap is None else qkv_cap))  # fmt: skip
     # fixed priority order: a process runs while it can; the scheduler loops until nobody can
     procs = {
         "reader": reader(items, split, out_split, mutant),
-        "writer": writer(items, split, out_split, mutant),
-        "compute": compute(items, split, out_split, mutant),
+        "writer": writer(items, split, out_split, mutant, s2_in_s0=footprint, outg_shared=footprint, depth_in=depth_in),
+        "compute": compute(items, split, out_split, mutant, s2_in_s0=footprint, outg_shared=footprint),
     }
     return sim.run(procs, never_popped=NEVER_POPPED, seed=seed)
