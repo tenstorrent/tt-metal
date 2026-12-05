@@ -254,7 +254,7 @@ private:
     static ContextId create_default_instance_implicit_locked();
 
     // Register handlers -- caller already holds the instance lock
-    static void register_handlers_locked();
+    static void register_handlers_locked(bool silicon_cluster_open);
 
     // Reinitialize dispatch managers when transitioning dispatch modes (SD<->FD)
     // This updates cached dispatch/compute core allocations to match current dispatch mode
