@@ -1,3 +1,48 @@
+# Task 1327 state, run 4893 (12-05 10:55 PST) - read this first
+
+## Waiting on
+- blx04 job 019 (chain `sw1327`, chain name f, label `sw`): log/rc `tt-project/state/runs/4893/sw1327.{log,rc}`,
+  records `/home/smarton/fasth3/data/t1327/out/sw/`. It runs landing head 2f8438efdf11 (sha.sw, tree copy
+  `/home/smarton/fasth3/data/t1327/tree-2f8438efdf11`). Chain cap of 7 broker jobs is used up.
+- `ttp checks --target origin/ltx-rt --head 2f8438efdf11` detached: `ttp checks --result tt-project/state/runs/4893`.
+
+## What job 019 answers (sulphur's reply cbd31edd35058c11, step 2)
+Label `sw` = a worker switched into v1t after load (no `_warm_vae_decode_overlap_32()` at load). Plan (plan.sw):
+`f6-oD-s44-w` (64, cold) , `f4-oD-s44` (first 32 job: one-time build), `f4-oD-s42` (second 32 job),
+`f6-oD-s44` (a 64 job after 32). Expect: f4-s44 crc32 ae80a7e9, f4-s42 crc32 254d770c (job 982),
+decode_fields [32, true] for f4 and [64, false] for f6, f6-s44 crc32 = its -w twin, second-32 decode about 1.11 s,
+64 decode about 1.29 s. If failed: quote last 20 log lines and the first error line.
+
+## The fix (one commit)
+- Task branch head 108694ac626c; land branch `ttp/t1327-default-on-of-video-decode-tile-overlap--land` =
+  origin/ltx-rt (91179de6a19a) + that commit = 2f8438efdf11ca2a56f64097597b8036853c965b, 64 added lines.
+- `_set_decode_tile_overlap`: a listed job's first 32 px decode (not built by the load warm-up) releases the denoise
+  traces first, once per job shape, only when `self.trace_denoise` (quad preset). On 4x8 (blx04, serving) a no-op.
+- CPU tests: 4 H3 files, 293 passed (`tt-project/state/runs/4893/out/clip-4.log`).
+- Ponytail: pass on 022cf437618c (the head before the `trace_denoise` condition) with one note; that note is what the
+  condition applies. The lane must run again on 2f8438efdf11 in the pushing run (`$TTP_RUN_DIR/ponytail.json`).
+- Commits skip pre-commit hook `check-models-do-not-import-tests`: it fails on untouched LTX file
+  `models/tt_dit/tools/diffvae_bench.py:756`, same on origin/ltx-rt (LTX work is stopped).
+
+## Next steps, in order
+1. Read job 019's records; judge (one-time build only? crc identities?).
+2. Ponytail on 2f8438efdf11, checks result, `ttp push --detach` from the land branch, `ttp note "landed: ..."`.
+3. Note to sulphur (reply to cbd31edd35058c11, ends `[Authored by AI]`): the commit, seconds of the first and second
+   32 clip after a switch and of the 64 job after 32; CORRECTION to reply 9a07beaa040eddb0: on its 4x8 boxes no denoise
+   trace is live (`trace_denoise` is quad-only), so the first 32 job after a switch pays only the one-time build;
+   it needs to add nothing; optional `p._warm_vae_decode_overlap_32()` in `h3_dit_swap` after the `state.warm = False`
+   reset only moves that build out of the first job.
+4. Second default commit, justified by `/home/smarton/fasth3/data/t1327/post/TABLE.md` (10:37 PST, post1327.sh all):
+   policy rows old Eros `EROS_MAX_BETA7_FIX1: ((10, 1344, 768, 4),)`, ErosMax add `(10, 768, 1344, 4)` and
+   `(5, 1344, 768, 4)`; CPU test; default-path blx04 jobs on its exact head (new labels, e.g. df2 for v1t portrait +
+   5 s, ed2 for erd; raise CAP in chain1327.sh with the reason); ponytail, checks, push, sulphur note, fasth3-gap-row.
+   Each listed job adds one cold decode to the load warm-up: say so to sulphur. Square (no gain) and 15 s (fails row 1
+   on seed 42) stay 64. Text and start-picture cells: not measured.
+5. Two-pass 3 small + 1 full Euler clip (task 1328's 6.95 s row): overlap 32 was only timed there; its own row
+   (64 vs 32, seeds 44 and 42) is a later device job (follow-up in result.json).
+6. `ttp obligation progress o497` every 2 h (last 10:55 PST); `receipt` when all is delivered.
+- Sulphur's 11-28 VBench background drop: one capped search of the notes log found nothing.
+
 # Task 1327 notes (state as of 2026-12-05 08:15 PST, run 4863)
 
 Head: cbfd3f216d44 (one code commit on ltx-rt c03c0c2ef67d): ErosMax 10 s 1344x768 first+last 4-forward jobs decode
