@@ -1,0 +1,21 @@
+# generated/profiler/.logs/profile_log_device.csv
+# ARCH blackhole  CHIP_FREQ 1350 MHz (1 cycle = 0.7407 ns)  programs: 1 of 12
+== program 6: run_id=7168 (op 7, device 0)
+   cores used: 1   lanes: 2 (BRISC 1, NCRISC 1)
+   kernel span, first start to last end over all cores: 1,040 cyc (770 ns)
+   firmware span (DEVICE FW DURATION): 1,736 cyc (1,286 ns); first FW start to first kernel start: 530 cyc (393 ns)
+   per-core kernel span: min 1,040  median 1,040  max 1,040 cyc (770 / 770 / 770 ns)   balance max/median = 1.00
+   cores above 1.2 x median: 0   cores below 0.8 x median: 0   (of 1)
+   kernel start spread (launch stagger): 8 cyc (6 ns) over all lanes = 0.8% of the kernel span, 0 cyc (0 ns) over cores (first start per core); end spread over cores 0 cyc (0 ns)
+   timer bases: 1
+   marker rows per lane: max 10 of 254; lanes at the cap: 0
+   RISC     lanes   kernel min       median          max cyc    median ns max/median  span over cores cyc
+   BRISC        1        1,012        1,012        1,012              750       1.00            1,012
+   NCRISC       1        1,032        1,032        1,032              764       1.00            1,032
+   RISC     zone                     kind    lanes    exec exec/lane   mean cyc   mean ns   max cyc lane total min     median        max
+   BRISC    writer_barrier           zone        1       1         1      311.0     230.4       311            311        311        311
+   BRISC    writer_fill              zone        1       1         1      235.0     174.1       235            235        235        235
+   BRISC    writer_write             zone        1       1         1      641.0     474.8       641            641        641        641
+   NCRISC   writer_barrier           zone        1       1         1      313.0     231.9       313            313        313        313
+   NCRISC   writer_fill              zone        1       1         1      238.0     176.3       238            238        238        238
+   NCRISC   writer_write             zone        1       1         1      676.0     500.7       676            676        676        676

@@ -1,0 +1,21 @@
+# generated/profiler/.logs/profile_log_device.csv
+# ARCH blackhole  CHIP_FREQ 1350 MHz (1 cycle = 0.7407 ns)  programs: 1 of 12
+== program 6: run_id=7168 (op 7, device 0)
+   cores used: 110   lanes: 220 (BRISC 110, NCRISC 110)
+   kernel span, first start to last end over all cores: 3,399 cyc (2,518 ns)
+   firmware span (DEVICE FW DURATION): 4,160 cyc (3,081 ns); first FW start to first kernel start: 612 cyc (453 ns)
+   per-core kernel span: min 1,123  median 2,568  max 3,355 cyc (832 / 1,902 / 2,485 ns)   balance max/median = 1.31
+   cores above 1.2 x median: 12   cores below 0.8 x median: 29   (of 110)
+   kernel start spread (launch stagger): 221 cyc (164 ns) over all lanes = 6.5% of the kernel span, 217 cyc (161 ns) over cores (first start per core); end spread over cores 2,211 cyc (1,638 ns)
+   timer bases: 1
+   marker rows per lane: max 10 of 254; lanes at the cap: 0
+   RISC     lanes   kernel min       median          max cyc    median ns max/median  span over cores cyc
+   BRISC      110          902        2,244        3,304            1,662       1.47            3,387
+   NCRISC     110        1,054        1,761        3,099            1,304       1.76            3,215
+   RISC     zone                     kind    lanes    exec exec/lane   mean cyc   mean ns   max cyc lane total min     median        max
+   BRISC    writer_barrier           zone      110     110         1    1,003.4     743.2     2,616            214        634      2,616
+   BRISC    writer_fill              zone      110     110         1      237.7     176.1       246            231        238        246
+   BRISC    writer_write             zone      110     110         1    1,755.4   1,300.3     2,938            540      1,880      2,938
+   NCRISC   writer_barrier           zone      110     110         1      672.4     498.0     1,911            213        618      1,911
+   NCRISC   writer_fill              zone      110     110         1      240.7     178.3       250            234        240        250
+   NCRISC   writer_write             zone      110     110         1    1,550.0   1,148.1     2,735            696      1,402      2,735

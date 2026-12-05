@@ -1,0 +1,21 @@
+# generated/profiler/.logs/profile_log_device.csv
+# ARCH blackhole  CHIP_FREQ 1350 MHz (1 cycle = 0.7407 ns)  programs: 1 of 12
+== program 6: run_id=7168 (op 7, device 0)
+   cores used: 8   lanes: 16 (BRISC 8, NCRISC 8)
+   kernel span, first start to last end over all cores: 879 cyc (651 ns)
+   firmware span (DEVICE FW DURATION): 1,500 cyc (1,111 ns); first FW start to first kernel start: 459 cyc (340 ns)
+   per-core kernel span: min 766  median 778  max 794 cyc (567 / 577 / 588 ns)   balance max/median = 1.02
+   cores above 1.2 x median: 0   cores below 0.8 x median: 0   (of 8)
+   kernel start spread (launch stagger): 131 cyc (97 ns) over all lanes = 14.9% of the kernel span, 88 cyc (65 ns) over cores (first start per core); end spread over cores 104 cyc (77 ns)
+   timer bases: 1
+   marker rows per lane: max 10 of 254; lanes at the cap: 0
+   RISC     lanes   kernel min       median          max cyc    median ns max/median  span over cores cyc
+   BRISC        8          418          423          432              313       1.02              490
+   NCRISC       8          766          778          794              577       1.02              879
+   RISC     zone                     kind    lanes    exec exec/lane   mean cyc   mean ns   max cyc lane total min     median        max
+   BRISC    writer_barrier           zone        8       8         1       42.1      31.2        49             38         42         49
+   BRISC    writer_fill              zone        8       8         1      232.9     172.5       236            228        233        236
+   BRISC    writer_write             zone        8       8         1       94.1      69.7       100             87         94        100
+   NCRISC   writer_barrier           zone        8       8         1      318.1     235.6       321            315        318        321
+   NCRISC   writer_fill              zone        8       8         1      238.0     176.3       242            235        237        242
+   NCRISC   writer_write             zone        8       8         1      433.6     321.2       445            424        432        445

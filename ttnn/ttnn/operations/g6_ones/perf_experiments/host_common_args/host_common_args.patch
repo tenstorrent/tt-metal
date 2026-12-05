@@ -1,0 +1,168 @@
+--- g6_ones_program_descriptor.py	2026-12-05 16:59:56.360836586 +0100
++++ g6_ones_program_descriptor.py	2026-12-05 17:08:00.460673694 +0100
+@@ -58,8 +58,7 @@
+     ttnn.uint32: 0x00000001,
+ }
+ 
+-# writer RT arg layout: [dst_addr, start_page, block_pages, num_blocks_this_core, last_block_pages, core_idx]
+-RT_DST_ADDR = 0
++# writer common RT arg layout: [dst_addr]. No per-core RT args (work split derived in-kernel).
+ 
+ _DESCRIPTOR_CACHE = {}
+ 
+@@ -68,13 +67,6 @@
+     return (a + b - 1) // b
+ 
+ 
+-def _block_plan(core_pages):
+-    block_pages = core_pages if MAX_BLOCK_PAGES is None else max(1, min(core_pages, MAX_BLOCK_PAGES))
+-    num_blocks = _div_up(core_pages, block_pages)
+-    last_block_pages = core_pages - (num_blocks - 1) * block_pages
+-    return block_pages, num_blocks, last_block_pages
+-
+-
+ def _work_assignment(grid_size, num_pages):
+     grid_cores = grid_size.x * grid_size.y
+     num_cores = min(grid_cores, _div_up(num_pages, MIN_PAGES_PER_CORE))
+@@ -91,7 +83,14 @@
+             assignment.append((core, start, per_core))
+             start += per_core
+     assert start == num_pages, f"g6_ones: work split covers {start} of {num_pages} pages"
+-    return all_cores, assignment
++    # In-kernel derivation constants: the first n_g1 cores in row-major order (index y * grid_x + x)
++    # own pages_g1 pages each, the rest pages_g2; a core's range follows its predecessors'.
++    n_g1 = core_group_1.num_cores() if pages_g1 > 0 else 0
++    if pages_g2 == 0:
++        pages_g2 = pages_g1
++    for idx, (core, _, _) in enumerate(assignment):
++        assert idx == core.y * grid_size.x + core.x, "g6_ones: work split is not row-major from (0, 0)"
++    return all_cores, assignment, n_g1, pages_g1, pages_g2
+ 
+ 
+ def _build(device, out, grid_size, num_pages, page_size_bytes):
+@@ -99,7 +98,7 @@
+     # tile size; in ROW_MAJOR a page is one row of the last dim and may be shorter than its slot.
+     # The source region is one slot, the NoC write is the logical page_size_bytes.
+     source_bytes = _div_up(out.buffer_aligned_page_size(), ttnn.get_dram_alignment()) * ttnn.get_dram_alignment()
+-    all_cores, assignment = _work_assignment(grid_size, num_pages)
++    all_cores, assignment, n_g1, pages_g1, pages_g2 = _work_assignment(grid_size, num_pages)
+     # Write chunk: whole DRAM-alignment units (keeps NoC src/dst alignment), clamped to one slot.
+     align = ttnn.get_dram_alignment()
+     max_core_pages = max(core_pages for _, _, core_pages in assignment)
+@@ -132,32 +131,34 @@
+             num_pages,
+             writer_id,
+             NUM_WRITERS,
++            grid_size.x,
++            n_g1,
++            pages_g1,
++            pages_g2,
++            0 if MAX_BLOCK_PAGES is None else MAX_BLOCK_PAGES,
+         ]
+         args.extend(ttnn.TensorAccessorArgs(out).get_compile_time_args())
+         return args
+ 
+     dst_addr = out.buffer_address()
+-    writer_rt_args = ttnn.RuntimeArgs()
+-    cores = []
+-    for core_idx, (core, start_page, core_pages) in enumerate(assignment):
+-        block_pages, num_blocks, last_block_pages = _block_plan(core_pages)
+-        writer_rt_args[core.x][core.y] = [dst_addr, start_page, block_pages, num_blocks, last_block_pages, core_idx]
+-        cores.append((core.x, core.y))
+ 
+-    # Writer 0 on BRISC/NoC1, writer 1 on NCRISC/NoC0; same source, same per-core RT args.
++    # Writer 0 on BRISC/NoC1, writer 1 on NCRISC/NoC0; same source. dst_addr (the only per-call
++    # value) is the one COMMON runtime arg; there are no per-core runtime args: each core derives its
++    # page range from its logical (x, y) and the split constants above. On a program-cache hit
++    # ttnn.generic_op then re-applies one word per kernel instead of 2 x num_cores vectors.
+     configs = [ttnn.WriterConfigDescriptor(), ttnn.ReaderConfigDescriptor()][:NUM_WRITERS]
+     kernels = [
+         ttnn.KernelDescriptor(
+             kernel_source=WRITER_SOURCE,
+             core_ranges=all_cores,
+             compile_time_args=writer_ct_args(writer_id),
+-            runtime_args=writer_rt_args,
++            common_runtime_args=[dst_addr],
+             config=config,
+         )
+         for writer_id, config in enumerate(configs)
+     ]
+     descriptor = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=[cb_ones_source])
+-    return descriptor, cores
++    return descriptor, list(descriptor.kernels)
+ 
+ 
+ def get_program_descriptor(device, out):
+@@ -190,10 +191,10 @@
+         _DESCRIPTOR_CACHE[key] = entry
+         return entry[0]
+ 
+-    descriptor, cores = entry
+-    dst_addr = out.buffer_address()
+-    for kernel in descriptor.kernels:
+-        rt = kernel.runtime_args
+-        for x, y in cores:
+-            rt[x][y][RT_DST_ADDR] = dst_addr
++    # Cache hit: patch the one per-call value (nanobind returns a copy of common_runtime_args, so
++    # assign the list; `kernels` are references into the cached descriptor's kernel vector).
++    descriptor, kernels = entry
++    dst = [out.buffer_address()]
++    for kernel in kernels:
++        kernel.common_runtime_args = dst
+     return descriptor
+--- kernels/g6_ones_writer.cpp	2026-12-05 16:59:56.360836586 +0100
++++ kernels/g6_ones_writer.cpp	2026-12-05 17:07:46.824790953 +0100
+@@ -80,7 +80,14 @@
+     constexpr uint32_t num_pages_total = get_compile_time_arg_val(9);
+     constexpr uint32_t writer_id = get_compile_time_arg_val(10);
+     constexpr uint32_t num_writers = get_compile_time_arg_val(11);
+-    constexpr auto out_args = TensorAccessorArgs<12>();
++    // Work split (no per-core runtime args): every core derives its page range from its logical
++    // coordinates and these constants of ttnn.split_work_to_cores(row_wise=True).
++    constexpr uint32_t grid_x = get_compile_time_arg_val(12);
++    constexpr uint32_t n_g1 = get_compile_time_arg_val(13);      // first n_g1 row-major cores own pages_g1
++    constexpr uint32_t pages_g1 = get_compile_time_arg_val(14);
++    constexpr uint32_t pages_g2 = get_compile_time_arg_val(15);  // the remaining cores own pages_g2
++    constexpr uint32_t max_block_pages = get_compile_time_arg_val(16);  // 0 = whole core range
++    constexpr auto out_args = TensorAccessorArgs<17>();
+ 
+     constexpr uint32_t units_per_page = (page_size_bytes + unit_bytes - 1) / unit_bytes;
+     // Pages of the walk may merge into one write only if a page fills its whole bank slot.
+@@ -88,12 +95,23 @@
+     static_assert(fill_bytes % 32 == 0, "fill must be whole 32 B groups (DRAM-aligned slot/chunk)");
+     static_assert(fill_bytes >= unit_bytes, "source must hold one write unit");
+ 
+-    const uint32_t dst_addr = get_arg_val<uint32_t>(0);
+-    const uint32_t start_page = get_arg_val<uint32_t>(1);
+-    const uint32_t block_pages = get_arg_val<uint32_t>(2);
+-    const uint32_t num_blocks_this_core = get_arg_val<uint32_t>(3);
+-    const uint32_t last_block_pages = get_arg_val<uint32_t>(4);
+-    const uint32_t core_idx = get_arg_val<uint32_t>(5);
++    // dst_addr is the only per-call value: one common runtime arg shared by every core.
++    const uint32_t dst_addr = get_common_arg_val<uint32_t>(0);
++    // Same split as ttnn.split_work_to_cores(num_cores_to_corerangeset(n, grid, row_wise=True)):
++    // core index = row-major position from (0, 0); the first n_g1 cores take pages_g1 pages each.
++    const uint32_t core_idx = static_cast<uint32_t>(get_relative_logical_y()) * grid_x + get_relative_logical_x();
++    uint32_t start_page, core_pages;
++    if (core_idx < n_g1) {
++        core_pages = pages_g1;
++        start_page = core_idx * pages_g1;
++    } else {
++        core_pages = pages_g2;
++        start_page = n_g1 * pages_g1 + (core_idx - n_g1) * pages_g2;
++    }
++    uint32_t block_pages = core_pages;
++    if constexpr (max_block_pages != 0) {
++        block_pages = max_block_pages > core_pages ? core_pages : max_block_pages;
++    }
+ 
+     // Address with the aligned slot stride (source_bytes): an RM row page may be shorter than its
+     // bank slot, so the logical page size is only the write length, never the stride.
+@@ -114,7 +132,6 @@
+ 
+     // ---- store_block over this writer's unit range ----
+     DeviceZoneScopedN("writer_write");
+-    const uint32_t core_pages = (num_blocks_this_core - 1) * block_pages + last_block_pages;
+     const uint32_t rotation = (bank_stagger && !bank_major) ? (core_idx % core_pages) : 0;
+     auto page_of = [&](uint32_t w) -> uint32_t {
+         if constexpr (bank_major) {

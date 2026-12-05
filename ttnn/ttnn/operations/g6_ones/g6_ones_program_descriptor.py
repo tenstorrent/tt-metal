@@ -58,21 +58,13 @@ ONE_WORD = {
     ttnn.uint32: 0x00000001,
 }
 
-# writer RT arg layout: [dst_addr, start_page, block_pages, num_blocks_this_core, last_block_pages, core_idx]
-RT_DST_ADDR = 0
+# writer common RT arg layout: [dst_addr]. No per-core RT args (work split derived in-kernel).
 
 _DESCRIPTOR_CACHE = {}
 
 
 def _div_up(a, b):
     return (a + b - 1) // b
-
-
-def _block_plan(core_pages):
-    block_pages = core_pages if MAX_BLOCK_PAGES is None else max(1, min(core_pages, MAX_BLOCK_PAGES))
-    num_blocks = _div_up(core_pages, block_pages)
-    last_block_pages = core_pages - (num_blocks - 1) * block_pages
-    return block_pages, num_blocks, last_block_pages
 
 
 def _work_assignment(grid_size, num_pages):
@@ -91,7 +83,14 @@ def _work_assignment(grid_size, num_pages):
             assignment.append((core, start, per_core))
             start += per_core
     assert start == num_pages, f"g6_ones: work split covers {start} of {num_pages} pages"
-    return all_cores, assignment
+    # In-kernel derivation constants: the first n_g1 cores in row-major order (index y * grid_x + x)
+    # own pages_g1 pages each, the rest pages_g2; a core's range follows its predecessors'.
+    n_g1 = core_group_1.num_cores() if pages_g1 > 0 else 0
+    if pages_g2 == 0:
+        pages_g2 = pages_g1
+    for idx, (core, _, _) in enumerate(assignment):
+        assert idx == core.y * grid_size.x + core.x, "g6_ones: work split is not row-major from (0, 0)"
+    return all_cores, assignment, n_g1, pages_g1, pages_g2
 
 
 def _build(device, out, grid_size, num_pages, page_size_bytes):
@@ -99,7 +98,7 @@ def _build(device, out, grid_size, num_pages, page_size_bytes):
     # tile size; in ROW_MAJOR a page is one row of the last dim and may be shorter than its slot.
     # The source region is one slot, the NoC write is the logical page_size_bytes.
     source_bytes = _div_up(out.buffer_aligned_page_size(), ttnn.get_dram_alignment()) * ttnn.get_dram_alignment()
-    all_cores, assignment = _work_assignment(grid_size, num_pages)
+    all_cores, assignment, n_g1, pages_g1, pages_g2 = _work_assignment(grid_size, num_pages)
     # Write chunk: whole DRAM-alignment units (keeps NoC src/dst alignment), clamped to one slot.
     align = ttnn.get_dram_alignment()
     max_core_pages = max(core_pages for _, _, core_pages in assignment)
@@ -132,32 +131,34 @@ def _build(device, out, grid_size, num_pages, page_size_bytes):
             num_pages,
             writer_id,
             NUM_WRITERS,
+            grid_size.x,
+            n_g1,
+            pages_g1,
+            pages_g2,
+            0 if MAX_BLOCK_PAGES is None else MAX_BLOCK_PAGES,
         ]
         args.extend(ttnn.TensorAccessorArgs(out).get_compile_time_args())
         return args
 
     dst_addr = out.buffer_address()
-    writer_rt_args = ttnn.RuntimeArgs()
-    cores = []
-    for core_idx, (core, start_page, core_pages) in enumerate(assignment):
-        block_pages, num_blocks, last_block_pages = _block_plan(core_pages)
-        writer_rt_args[core.x][core.y] = [dst_addr, start_page, block_pages, num_blocks, last_block_pages, core_idx]
-        cores.append((core.x, core.y))
 
-    # Writer 0 on BRISC/NoC1, writer 1 on NCRISC/NoC0; same source, same per-core RT args.
+    # Writer 0 on BRISC/NoC1, writer 1 on NCRISC/NoC0; same source. dst_addr (the only per-call
+    # value) is the one COMMON runtime arg; there are no per-core runtime args: each core derives its
+    # page range from its logical (x, y) and the split constants above. On a program-cache hit
+    # ttnn.generic_op then re-applies one word per kernel instead of 2 x num_cores vectors.
     configs = [ttnn.WriterConfigDescriptor(), ttnn.ReaderConfigDescriptor()][:NUM_WRITERS]
     kernels = [
         ttnn.KernelDescriptor(
             kernel_source=WRITER_SOURCE,
             core_ranges=all_cores,
             compile_time_args=writer_ct_args(writer_id),
-            runtime_args=writer_rt_args,
+            common_runtime_args=[dst_addr],
             config=config,
         )
         for writer_id, config in enumerate(configs)
     ]
     descriptor = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=[cb_ones_source])
-    return descriptor, cores
+    return descriptor, list(descriptor.kernels)
 
 
 def get_program_descriptor(device, out):
@@ -190,10 +191,10 @@ def get_program_descriptor(device, out):
         _DESCRIPTOR_CACHE[key] = entry
         return entry[0]
 
-    descriptor, cores = entry
-    dst_addr = out.buffer_address()
-    for kernel in descriptor.kernels:
-        rt = kernel.runtime_args
-        for x, y in cores:
-            rt[x][y][RT_DST_ADDR] = dst_addr
+    # Cache hit: patch the one per-call value (nanobind returns a copy of common_runtime_args, so
+    # assign the list; `kernels` are references into the cached descriptor's kernel vector).
+    descriptor, kernels = entry
+    dst = [out.buffer_address()]
+    for kernel in kernels:
+        kernel.common_runtime_args = dst
     return descriptor

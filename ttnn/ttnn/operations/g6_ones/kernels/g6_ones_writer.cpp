@@ -80,7 +80,14 @@ void kernel_main() {
     constexpr uint32_t num_pages_total = get_compile_time_arg_val(9);
     constexpr uint32_t writer_id = get_compile_time_arg_val(10);
     constexpr uint32_t num_writers = get_compile_time_arg_val(11);
-    constexpr auto out_args = TensorAccessorArgs<12>();
+    // Work split (no per-core runtime args): every core derives its page range from its logical
+    // coordinates and these constants of ttnn.split_work_to_cores(row_wise=True).
+    constexpr uint32_t grid_x = get_compile_time_arg_val(12);
+    constexpr uint32_t n_g1 = get_compile_time_arg_val(13);  // first n_g1 row-major cores own pages_g1
+    constexpr uint32_t pages_g1 = get_compile_time_arg_val(14);
+    constexpr uint32_t pages_g2 = get_compile_time_arg_val(15);         // the remaining cores own pages_g2
+    constexpr uint32_t max_block_pages = get_compile_time_arg_val(16);  // 0 = whole core range
+    constexpr auto out_args = TensorAccessorArgs<17>();
 
     constexpr uint32_t units_per_page = (page_size_bytes + unit_bytes - 1) / unit_bytes;
     // Pages of the walk may merge into one write only if a page fills its whole bank slot.
@@ -88,12 +95,23 @@ void kernel_main() {
     static_assert(fill_bytes % 32 == 0, "fill must be whole 32 B groups (DRAM-aligned slot/chunk)");
     static_assert(fill_bytes >= unit_bytes, "source must hold one write unit");
 
-    const uint32_t dst_addr = get_arg_val<uint32_t>(0);
-    const uint32_t start_page = get_arg_val<uint32_t>(1);
-    const uint32_t block_pages = get_arg_val<uint32_t>(2);
-    const uint32_t num_blocks_this_core = get_arg_val<uint32_t>(3);
-    const uint32_t last_block_pages = get_arg_val<uint32_t>(4);
-    const uint32_t core_idx = get_arg_val<uint32_t>(5);
+    // dst_addr is the only per-call value: one common runtime arg shared by every core.
+    const uint32_t dst_addr = get_common_arg_val<uint32_t>(0);
+    // Same split as ttnn.split_work_to_cores(num_cores_to_corerangeset(n, grid, row_wise=True)):
+    // core index = row-major position from (0, 0); the first n_g1 cores take pages_g1 pages each.
+    const uint32_t core_idx = static_cast<uint32_t>(get_relative_logical_y()) * grid_x + get_relative_logical_x();
+    uint32_t start_page, core_pages;
+    if (core_idx < n_g1) {
+        core_pages = pages_g1;
+        start_page = core_idx * pages_g1;
+    } else {
+        core_pages = pages_g2;
+        start_page = n_g1 * pages_g1 + (core_idx - n_g1) * pages_g2;
+    }
+    uint32_t block_pages = core_pages;
+    if constexpr (max_block_pages != 0) {
+        block_pages = max_block_pages > core_pages ? core_pages : max_block_pages;
+    }
 
     // Address with the aligned slot stride (source_bytes): an RM row page may be shorter than its
     // bank slot, so the logical page size is only the write length, never the stride.
@@ -114,7 +132,6 @@ void kernel_main() {
 
     // ---- store_block over this writer's unit range ----
     DeviceZoneScopedN("writer_write");
-    const uint32_t core_pages = (num_blocks_this_core - 1) * block_pages + last_block_pages;
     const uint32_t rotation = (bank_stagger && !bank_major) ? (core_idx % core_pages) : 0;
     auto page_of = [&](uint32_t w) -> uint32_t {
         if constexpr (bank_major) {

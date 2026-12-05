@@ -1,0 +1,21 @@
+# generated/profiler/.logs/profile_log_device.csv
+# ARCH blackhole  CHIP_FREQ 1350 MHz (1 cycle = 0.7407 ns)  programs: 1 of 12
+== program 6: run_id=7168 (op 7, device 0)
+   cores used: 4   lanes: 8 (BRISC 4, NCRISC 4)
+   kernel span, first start to last end over all cores: 944 cyc (699 ns)
+   firmware span (DEVICE FW DURATION): 1,640 cyc (1,215 ns); first FW start to first kernel start: 540 cyc (400 ns)
+   per-core kernel span: min 916  median 926  max 942 cyc (679 / 686 / 698 ns)   balance max/median = 1.02
+   cores above 1.2 x median: 0   cores below 0.8 x median: 0   (of 4)
+   kernel start spread (launch stagger): 36 cyc (27 ns) over all lanes = 3.8% of the kernel span, 17 cyc (13 ns) over cores (first start per core); end spread over cores 15 cyc (11 ns)
+   timer bases: 1
+   marker rows per lane: max 10 of 254; lanes at the cap: 0
+   RISC     lanes   kernel min       median          max cyc    median ns max/median  span over cores cyc
+   BRISC        4          891          901          916              667       1.02              927
+   NCRISC       4          821          914          924              677       1.01              933
+   RISC     zone                     kind    lanes    exec exec/lane   mean cyc   mean ns   max cyc lane total min     median        max
+   BRISC    writer_barrier           zone        4       4         1      307.0     227.4       309            304        308        309
+   BRISC    writer_fill              zone        4       4         1      240.2     178.0       244            235        241        244
+   BRISC    writer_write             zone        4       4         1      528.0     391.1       532            522        529        532
+   NCRISC   writer_barrier           zone        4       4         1      284.2     210.6       313            206        309        313
+   NCRISC   writer_fill              zone        4       4         1      238.2     176.5       239            237        238        239
+   NCRISC   writer_write             zone        4       4         1      539.5     399.6       568            461        564        568

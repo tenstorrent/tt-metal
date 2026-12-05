@@ -1,0 +1,21 @@
+# generated/profiler/.logs/profile_log_device.csv
+# ARCH blackhole  CHIP_FREQ 1350 MHz (1 cycle = 0.7407 ns)  programs: 1 of 12
+== program 6: run_id=7168 (op 7, device 0)
+   cores used: 16   lanes: 32 (BRISC 16, NCRISC 16)
+   kernel span, first start to last end over all cores: 936 cyc (693 ns)
+   firmware span (DEVICE FW DURATION): 1,832 cyc (1,357 ns); first FW start to first kernel start: 735 cyc (544 ns)
+   per-core kernel span: min 685  median 788  max 829 cyc (507 / 584 / 614 ns)   balance max/median = 1.05
+   cores above 1.2 x median: 0   cores below 0.8 x median: 0   (of 16)
+   kernel start spread (launch stagger): 208 cyc (154 ns) over all lanes = 22.2% of the kernel span, 136 cyc (101 ns) over cores (first start per core); end spread over cores 220 cyc (163 ns)
+   timer bases: 1
+   marker rows per lane: max 10 of 254; lanes at the cap: 0
+   RISC     lanes   kernel min       median          max cyc    median ns max/median  span over cores cyc
+   BRISC       16          419          434          445              321       1.03              618
+   NCRISC      16          685          786          815              583       1.04              936
+   RISC     zone                     kind    lanes    exec exec/lane   mean cyc   mean ns   max cyc lane total min     median        max
+   BRISC    writer_barrier           zone       16      16         1       44.6      33.1        51             39         46         51
+   BRISC    writer_fill              zone       16      16         1      237.1     175.6       248            231        236        248
+   BRISC    writer_write             zone       16      16         1       94.9      70.3       102             88         96        102
+   NCRISC   writer_barrier           zone       16      16         1      294.9     218.5       335            208        320        335
+   NCRISC   writer_fill              zone       16      16         1      239.8     177.6       251            233        239        251
+   NCRISC   writer_write             zone       16      16         1      414.4     307.0       454            332        438        454
