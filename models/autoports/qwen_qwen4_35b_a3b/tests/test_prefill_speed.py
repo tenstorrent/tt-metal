@@ -37,6 +37,8 @@ def main():
     ap.add_argument("--ctx", type=int, default=0)
     ap.add_argument("--layers", type=int, default=40)
     ap.add_argument("--prof", action="store_true")
+    ap.add_argument("--cmp-opt", default="", help="k=v: after timing, rerun with this Opts change; last-token logits "
+                    "must be bitwise equal (prints PASS / FAIL)")  # fmt: skip
     ap.add_argument("--reps", type=int, default=1)
     ap.add_argument("--out", default="")
     ap.add_argument("--qsa", default="device", choices=["torch", "device"])
@@ -109,6 +111,20 @@ def main():
         res["tok_s"] = a.len / dt
         print(f"len {a.len} ctx {a.ctx} chunk {a.chunk}: {dt:.3f} s, {a.len / dt:.0f} tok/s, floor {fl:.4f} s, "
               f"FPU util {fl / dt:.4f}")  # fmt: skip
+        if a.cmp_opt:
+            k, v = a.cmp_opt.split("=")
+            old = getattr(pf.o, k)
+            setattr(pf.o, k, bool(int(v)) if isinstance(old, bool) else type(old)(v))
+            carry2 = None
+            if a.ctx:
+                carry2, _ = pf.run(ids[: a.ctx], chunk=a.chunk, logits=False)
+            carry2, lg2 = pf.run(ids[a.ctx :], carry=carry2, chunk=a.chunk)
+            setattr(pf.o, k, old)
+            same = torch.equal(lg.float(), lg2.float())
+            res["cmp_opt"] = dict(opt=a.cmp_opt, equal=same)
+            print(f"cmp-opt {a.cmp_opt} vs {k}={old}: last-token logits bitwise equal {same} "
+                  f"(max |d| {(lg.float() - lg2.float()).abs().max().item():.3g})")  # fmt: skip
+            print("PASS" if same else "FAIL", flush=True)
         if a.prof:
             pf.prof = True
             pf.prof_t = {}

@@ -127,6 +127,10 @@ class Opts:
         # experts kernel: GU pushed per K chunk, D per bank, so the math overlaps the weight reads (PFXP_GU_STREAM,
         # bitwise equal); opt-in until gated
         self.xp_gus = False
+        # MoE: the device top-8 is read back non-blocking (cpu(blocking=False) + record_event) and the all-gather of x,
+        # the shared gate and the row-major x are queued before the host waits for it, so the device runs them while
+        # the host routes and builds the expert tables (same numbers; opt-in until timed)
+        self.moe_overlap = False
         self.topology = ttnn.Topology.Linear
         for k, v in kw.items():
             assert hasattr(self, k), k
@@ -193,6 +197,25 @@ def route_dev(logits, S, top_k=TOPK):
     ttnn.deallocate(v)
     ttnn.deallocate(i)
     return ih, torch.softmax(vh, dim=-1)
+
+
+def route_dev_start(mesh, logits, top_k=TOPK):
+    """route_dev, first half: the device top-k and a non-blocking read of it; returns a handle for route_dev_finish
+    (the read completes in queue order: work enqueued after this call runs on device while the host waits)"""
+    v, i = ttnn.topk(logits, top_k, dim=-1, largest=True, sorted=True, stable=True)
+    vh, ih = v.cpu(blocking=False), i.cpu(blocking=False)
+    return v, i, vh, ih, ttnn.record_event(mesh, 0)
+
+
+def route_dev_finish(h, S, top_k=TOPK):
+    """route_dev, second half: wait for the read of route_dev_start, then the same host ids / weights as route_dev"""
+    v, i, vh, ih, ev = h
+    ttnn.event_synchronize(ev)
+    vv = torch.cat([ttnn.to_torch(x).float().reshape(-1, x.shape[-1]) for x in ttnn.get_device_tensors(vh)])[:S]
+    ii = torch.cat([ttnn.to_torch(x).reshape(-1, x.shape[-1])[:, :top_k].long() for x in ttnn.get_device_tensors(ih)])
+    ttnn.deallocate(v)
+    ttnn.deallocate(i)
+    return ii[:S], torch.softmax(vv[:, :top_k], dim=-1)
 
 
 def expert_plan(ids, S, Sp):
@@ -573,14 +596,18 @@ class Prefill:
         xr = x if self.o.router_fp32_x else x16
         logits = ttnn.matmul(xr, w["router"], dtype=ttnn.float32, compute_kernel_config=cfg[self.o.router_fid],
                              memory_config=DRAM)  # fmt: skip
-        if self.o.route_dev:
+        ovl = self.o.moe_overlap and self.o.route_dev and rec is None and not self.prof
+        if ovl:  # read the top-8 back while the device runs the gather / shared gate / row-major x below
+            rh = route_dev_start(self.mesh, logits)
+        elif self.o.route_dev:
             ids, wts = route_dev(logits, S)
             lg = rows_of(logits, S) if rec is not None else None
         else:
             lg = rows_of(logits, S)
             ids, wts = route_host(lg)
-        ttnn.deallocate(logits)
-        self.mark("moe.route")
+        if not ovl:
+            ttnn.deallocate(logits)
+            self.mark("moe.route")
         xa = self.gather(x16)  # [1,1,Sp,2048] bf16 replicated
         ttnn.deallocate(x16)
         f = cfg[self.o.dense_fid]
@@ -592,11 +619,17 @@ class Prefill:
         else:
             y = self._shared(w, xa, Sp, f, cfg)
         self.mark("moe.shared")
+        mc = max(128, self.o.moe_chunk // 128 * 128)
+        xrm0 = None
+        if ovl and Sp <= mc and self.o.xp == "kernel":  # the one sub-pass's row-major x, also before the wait
+            xrm0 = ttnn.to_layout(ttnn.reshape(xa, (Sp, H)), ttnn.ROW_MAJOR_LAYOUT)
+        if ovl:
+            ids, wts = route_dev_finish(rh, S)
+            ttnn.deallocate(logits)
         # routed experts in token sub-passes of <= moe_chunk tokens (bounds the gathered rows: 8 per token); each
         # returns shared + routed for its tokens
-        mc = max(128, self.o.moe_chunk // 128 * 128)
         if Sp <= mc:
-            y = self._routed(w, xa, ids, wts, S, Sp, f, y)
+            y = self._routed(w, xa, ids, wts, S, Sp, f, y, xrm=xrm0)
         else:
             parts = []
             for t0 in range(0, Sp, mc):
@@ -629,7 +662,7 @@ class Prefill:
             ttnn.deallocate(t)
         return y
 
-    def _routed(self, w, xa, ids, wts, S, Sp, f, ysh):
+    def _routed(self, w, xa, ids, wts, S, Sp, f, ysh, xrm=None):
         """ysh (fp32 [1, 1, Sp, 2048], consumed) + the routed-expert output (this chip's partial) of the rows xa [1, 1,
         Sp, 2048] bf16 with routes ids / wts [S, 8] (S <= Sp real tokens)"""
         if self.o.xp == "kernel":
@@ -638,7 +671,10 @@ class Prefill:
             # padded tokens get weight-0 routes so every slab row is written; experts kernel scatters rows to the
             # token-major slabs, the combine kernel sums them (fp32) onto the shared expert's output
             self.mark("moe.xslice")
-            xrm = ttnn.to_layout(ttnn.reshape(xa, (Sp, H)), ttnn.ROW_MAJOR_LAYOUT)  # enqueued before the host tables
+            if xrm is None:  # (moe_overlap: already made before the route wait)
+                xrm = ttnn.to_layout(
+                    ttnn.reshape(xa, (Sp, H)), ttnn.ROW_MAJOR_LAYOUT
+                )  # enqueued before the host tables
             self.mark("moe.xrm")
             if self.o.xp_rm and self.o.xp_xrm:  # x rows read in the kernel: no gathered copy
                 from models.autoports.qwen_qwen4_35b_a3b.tt.prefill_xp import xp_tables
