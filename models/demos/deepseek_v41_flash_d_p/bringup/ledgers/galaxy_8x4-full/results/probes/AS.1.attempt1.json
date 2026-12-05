@@ -1,0 +1,54 @@
+{
+ "task": "AS.1",
+ "attempt": 1,
+ "key": "f5a070709207c410",
+ "verdict": "no_gain",
+ "evidence": "Op probe on the 8x4 (resident runner, mesh only, 0 model loads; rt profiler slowest chip, 20 calls, min of 2 sections; queued wall 50 calls). No config at the model's real shapes beats the shipped one on device time at 256 or 160 rows a chip. wq_b / wo_a: the bank path on 110 cores (gmm_bank.plan fill: the free grid rows 8-9 as extra one-row clusters, columns a core 12 -> 10 / 4 -> 3) is bit-identical but slower: wq_b 256 203.5 -> 203.4..260 us (best +0 dev, +1 % wall), wq_b 160 152.8 -> 175.1 (+15 %), wo_a 256 130.3 -> 185.1 (+42 %), wo_a 160 111.2 -> 148.4 (+34 %): every extra cluster's sender reads all of x and the far clusters' reads cross the chip (DS41-405 again). wo_b: minimal_matmul on 110 cores 1.45-2.5x slower (2D variants already slower in P.81). q_a: minimal / 2D alternatives 1.27-2.8x slower on device (their lower queued walls are host dispatch: a 50 us op queues at ~90 us a call). The 80-88 cores of today are the optimum of these layouts, not a missed config; expected saving 0, so no model-level cells were run (nothing to switch on).",
+ "op": [
+  {
+   "case": "wq_b 256 rows (bank fill_rect bw4 d3 wi2, 110 cores)",
+   "off_ms": 0.20354,
+   "on_ms": 0.2034
+  },
+  {
+   "case": "wq_b 160 rows (bank fill_rect bw4 d4 wi1)",
+   "off_ms": 0.15279,
+   "on_ms": 0.17514
+  },
+  {
+   "case": "wo_a 256 rows (bank fill_row d2 wi1)",
+   "off_ms": 0.13033,
+   "on_ms": 0.18506
+  },
+  {
+   "case": "wo_a 160 rows (bank fill_rect d4 wi2)",
+   "off_ms": 0.11117,
+   "on_ms": 0.14838
+  },
+  {
+   "case": "wo_b 256 rows (minimal M1 K8 N8, 110 cores)",
+   "off_ms": 0.15688,
+   "on_ms": 0.22693
+  },
+  {
+   "case": "wo_b 160 rows (minimal M1 K8 N8)",
+   "off_ms": 0.13724,
+   "on_ms": 0.22703
+  },
+  {
+   "case": "q_a 256 rows (2d 7x8 pn8)",
+   "off_ms": 0.05015,
+   "on_ms": 0.06367
+  },
+  {
+   "case": "q_a 160 rows (2d 7x5 pn8)",
+   "off_ms": 0.04431,
+   "on_ms": 0.06213
+  }
+ ],
+ "model": [],
+ "tests": [
+  "models/demos/deepseek_v41_flash_d_p/tests/perf/test_as1_attn_mm_probe.py"
+ ],
+ "written": "2026-12-05T09:51:56"
+}

@@ -3363,3 +3363,6 @@ folder, and every op it forks, copies to extend or copies to use as-is is create
   without a new agent; pays -> the normal flow and the brief's text; no_gain -> reverted, evidence kept and committed,
   REJECTED, no A/B, dependents run, the watch line; the IS.1 resolution; an earlier attempt's or brief's record does not
   hold; the format checks and the waiver; non-pick tasks untouched; probe.py measures nothing).
+- F340 addendum (owner 2026-12-05): the probe's model-level part loads the fewest layers that run the changed code
+  (layers 0-2 for the chunk setup / engram; BATCH_LAYERS = "executed" + the model's layer-subset switch), never the full
+  model (briefs/roles.yaml perf text).
