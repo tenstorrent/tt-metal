@@ -49,3 +49,17 @@ def test_batch_model_anchor_and_ordering():
         assert bm.step(b, 2, "wy") < bm.step(b, 2, "serial") < bm.step(b, 2, "naive")
         assert bm.step(b, 2, "serial", "dup", tuple(bm.LEVERS)) < bm.step(b, 2, "serial")
     assert 8.2e3 < 1.726e6 / 200 < 8.8e3  # 200 tok/s/u at k=1, alpha 0.726 needs ~8.6 ms
+
+
+def test_tree_shapes_and_deep_model():
+    import mtp_deep_model as dm
+    import mtp_deep_stats as ds
+
+    ds.NBOOT = 5
+    assert ds.nodes([4, 2, 1, 1]) == 28 and ds.nodes([2, 2, 2]) == 14
+    rk = torch.randint(1, 7, (4, 10, 7))
+    t = ds.tree_stats(rk, torch.ones(4, 10, 7, dtype=torch.bool))
+    assert t["[4]"]["E"] >= t["[2]"]["E"] >= t["chain1"]["E"] and t["[2,2]"]["E"] >= t["[2]"]["E"]
+    assert dm.shape_info("", [4, 2, 1, 1])["N"] == 28 and dm.shape_info("", (2, 4))["P"] == 2
+    # a deeper chain always costs more step time at the same B (serial GDN rows + one more draft pass)
+    assert dm.step(4, [1] * 3)[0] > dm.step(4, [1] * 2)[0] > dm.step(4, [1])[0]

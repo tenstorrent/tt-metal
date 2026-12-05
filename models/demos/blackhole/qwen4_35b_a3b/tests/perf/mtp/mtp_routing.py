@@ -31,8 +31,12 @@ def main():
     extra independent token (dead rows that all repeat one token route identically, so they add one token's experts)."""
     cases = {}
     for u in (1, 2, 4, 8, 16, 32):
-        for r in (1, 2, 3):
+        for r in {4: range(1, 9), 8: range(1, 5), 16: range(1, 3)}.get(
+            u, (1, 2, 3)
+        ):  # rows per user up to 32 / u (one tile)
             cases[f"B{u}_r{r}"] = (u, r, 0)
+    for u in (3, 5, 6, 10, 12, 20, 24, 28):  # independent tokens (tree siblings / extra rows of different users)
+        cases[f"B{u}_r1"] = (u, 1, 0)
         if u < 32:
             cases[f"B{u}_r1_deadtok"] = (u + 1, 1, 0)
             cases[f"B{u}_r2_deadtok"] = (u + 1, 1, 0)  # placeholder key, replaced below
