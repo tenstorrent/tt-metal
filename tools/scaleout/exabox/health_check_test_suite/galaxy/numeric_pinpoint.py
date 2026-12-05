@@ -15,11 +15,11 @@ the C4n-size x/w/y-in-DRAM matmul under a PINPOINT_RW_S 60 s burst, numeric_dram
 and SFPU), clock (capped AICLK, once). The passes repeat until every failing chip is isolated (pinpoint_verdict.isolated) or the time budget is spent
 (one pass once ended after 9.5 s of 300 s, 'not isolated', on a chip the heavy op hits 187/187).
 pinpoint_verdict.py holds the split descriptions and turns --result into the NUMERIC-PINPOINT lines.
-Every check runs under run.sh's max-load stage load on the whole mesh (pinpoint_load.py; --load-args off: solo),
+Every check runs under run.sh's max-load stage load on the whole mesh (pinpoint_load.py),
 with each chip's W, pre-fault temperature and the box kW per launch in <result>.load.jsonl and res['load'].
 
   numeric_pinpoint.py --numeric <numeric.txt> [--c7 <report.txt>] --result <json> [--budget-s 270] [--heavy-s 90]
-                     [--heavy-op <run.sh's --heavy>] [--load-args "<fl_load_args heavy>"|off]
+                     [--heavy-op <run.sh's --heavy>] [--load-args "<fl_load_args heavy>"]
 
 --result is rewritten after every split (a timeout keeps what ran). Exit 0 (mismatches never fail it), 1 an error.
 """
@@ -118,7 +118,7 @@ def main(argv=None):
         "--load-args",
         default="",
         help="the max-load stage's chunk_load flags (lib/fleet.sh fl_load_args "
-        "heavy): every check runs under that load on the whole mesh; '' the ub0_repro defaults, 'off' none",
+        "heavy): every check runs under that load on the whole mesh; '' the ub0_repro defaults",
     )
     ap.add_argument("--mesh", default="4x8")
     a = ap.parse_args(argv)
@@ -174,11 +174,11 @@ def main(argv=None):
     r, c = (int(v) for v in a.mesh.split("x"))
     st = dict(mesh=None, pass_=0, checks=0, clock_done=False, split="")
     la = pl.parse(a.load_args, a.heavy_op or os.environ.get("TRAY_HEAVY"), ub)
-    cq = dict(why=None if la and la.cqs > 1 else "one command queue")
+    cq = dict(why=None if la.cqs > 1 else "one command queue")
 
     def open_mesh():
         if (
-            la and la.cqs > 1 and cq["why"] is None
+            la.cqs > 1 and cq["why"] is None
         ):  # the load's PCIe write on cq 1, beside the checks on cq 0 (chunk_load.py)
             try:
                 st["mesh"] = ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(r, c), num_command_queues=la.cqs)
@@ -230,16 +230,13 @@ def main(argv=None):
             """(row, col) -> the compute core that wrote that word of an HxW matmul output on the gx x gy grid."""
             return (lambda r, c: cs.core_of(r, c, H, W, [gx, gy])) if gx and gy else None
 
-        if la is not None:
-            cq1 = None if cq["why"] else (ttnn.QueueId(1) if hasattr(ttnn, "QueueId") else 1)
-            L = pl.Load(la, ttnn, torch, log, time.sleep, cq1=cq1, cq_why=cq["why"])
-            T = pl.Tele(res["chips"], tg, a.result + ".load.jsonl", log)
-            log(
-                f"load: run.sh's max-load stage op ({la.heavy}) on all {r * c} chips around every check; "
-                f"per-launch W, C and box kW to {a.result}.load.jsonl"
-            )
-        else:
-            log("load: off (--load-args off); the checks run solo")
+        cq1 = None if cq["why"] else (ttnn.QueueId(1) if hasattr(ttnn, "QueueId") else 1)
+        L = pl.Load(la, ttnn, torch, log, time.sleep, cq1=cq1, cq_why=cq["why"])
+        T = pl.Tele(res["chips"], tg, a.result + ".load.jsonl", log)
+        log(
+            f"load: run.sh's max-load stage op ({la.heavy}) on all {r * c} chips around every check; "
+            f"per-launch W, C and box kW to {a.result}.load.jsonl"
+        )
 
         def up(t, mc, dtype=None):
             return ttnn.from_torch(

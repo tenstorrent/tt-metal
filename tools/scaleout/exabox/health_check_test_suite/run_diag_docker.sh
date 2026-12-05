@@ -127,9 +127,6 @@ Forwarded to run_diag.sh (see its --help, and diag_runner.py --help, for detail)
                              runs without its glx_reset)
       --skip-tests           Skip the tests (gtests, pytests, DIDT runner and the
                              galaxy load) and the retest
-      --tests LIST           Run only these tests of the tier, comma-separated
-                             (e.g. eth_bandwidth or busbar_burst1); passed to the diag
-                             suite as its --tests
       --skip-triage          Skip the post-test reset and the triage phase
       --triage-gating        Let triage FAILs gate the run (default: held at WARN)
       --triage-dir PATH      Host triage scripts dir; mounted read-only
@@ -150,7 +147,7 @@ Forwarded to run_diag.sh (see its --help, and diag_runner.py --help, for detail)
                              (default: <output-dir>/diag_snapshot.json)
 
   Anything after \`--\` is passed to run_diag.sh untouched: the galaxy load's
-  overrides, for one (\`weekly -- --heavy-s 40\`).
+  overrides, for one (\`weekly -- --trays 1,2\`).
 
   --output is not forwardable: it is the bind mount this script manages. Note
   that it also wants a *file* path, not a directory — \`--output output/\` is
@@ -238,7 +235,7 @@ while (( $# )); do
             FORWARD+=("$1"); shift ;;
 
         # Forwarded, in-container value.
-        --tt-smi-path|--qsfp-tool-path|--sys-triage-path|--snapshot-out|--tests)
+        --tt-smi-path|--qsfp-tool-path|--sys-triage-path|--snapshot-out)
             require_value "$1" "${2:-}"; FORWARD+=("$1" "$2"); shift 2 ;;
 
         # Forwarded, host value that needs mounting.

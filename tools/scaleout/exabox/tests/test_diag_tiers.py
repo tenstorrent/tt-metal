@@ -36,12 +36,10 @@ from tiers import (
     BUSBAR_STEPS,
     default_steps,
     DEPRECATED_TIER_ALIASES,
-    STEPS,
     TIERS,
     Step,
     parts_plan,
     select_stages,
-    select_tests,
     smoke_cut,
     stage_config,
 )  # noqa: E402
@@ -81,30 +79,6 @@ class TestShellWrappersAgree(unittest.TestCase):
         arms = tier_arms("run_diag.sh")
         self.assertEqual(len(arms), 1, arms)
         self.assertEqual(arms[0], ACCEPTED)
-
-    def test_docker_forwards_tests_to_the_container(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            docker = Path(tmp) / "docker"
-            docker.write_text("#!/bin/sh\nexit 0\n")
-            docker.chmod(0o755)
-            env = {**os.environ, "PATH": f"{tmp}:{os.environ['PATH']}"}
-            run = subprocess.run(
-                [
-                    "bash",
-                    str(SUITE_DIR / "run_diag_docker.sh"),
-                    "daily",
-                    "--tests",
-                    "eth_bandwidth",
-                    "--dry-run",
-                    "-o",
-                    tmp,
-                ],
-                env=env,
-                capture_output=True,
-                text=True,
-            )
-        self.assertEqual(run.returncode, 0, run.stderr)
-        self.assertIn("forwarded:  --tests eth_bandwidth --dry-run", run.stderr + run.stdout)
 
     def test_docker_sys_triage_tiers(self):
         # run_diag_docker.sh adds the journal mounts and the BMC credentials
@@ -159,28 +133,6 @@ class TestShellWrappersAgree(unittest.TestCase):
         for old, new in DEPRECATED_TIER_ALIASES.items():
             if new in load:
                 self.assertEqual(timeouts[old], timeouts[new], old)
-
-    def test_run_health_check_passes_tests_on(self):
-        # --tests picks the tests in diag_runner; the entry point only forwards it.
-        tree = ast.parse((SUITE_DIR / "test_infrastructure" / "run_health_check.py").read_text())
-        flags = {
-            n.args[0].value
-            for n in ast.walk(tree)
-            if isinstance(n, ast.Call) and n.args and isinstance(n.args[0], ast.Constant)
-        }
-        self.assertIn("--tests", flags)
-        (call,) = [
-            n for n in ast.walk(tree) if isinstance(n, ast.Call) and getattr(n.func, "id", "") == "run_diag_subprocess"
-        ]
-        extra = [kw.value for kw in call.keywords if kw.arg == "extra_args"]
-        self.assertEqual(len(extra), 1)
-        self.assertIn(
-            '"--tests", args.tests',
-            ast.get_source_segment(
-                (SUITE_DIR / "test_infrastructure" / "run_health_check.py").read_text(), extra[0]
-            ).replace("'", '"'),
-        )
-
 
 class TestDiagRunnerCli(unittest.TestCase):
     def test_deprecated_alias_reports_new_name(self):
@@ -745,10 +697,7 @@ class TestFirmwareReads(unittest.TestCase):
     def test_every_tier_from_daily_up_reads_the_firmware_once(self):
         self.assertEqual([n for n, t in TIERS.items() if t.firmware_reads], ["daily", "weekly", "full"])
 
-    def test_tests_and_stage_order_can_name_it(self):
-        cut, _ = select_tests(TIERS["daily"], "firmware_reads")
-        self.assertEqual((cut.firmware_reads, cut.tests), (True, ()))
-        self.assertFalse(select_tests(TIERS["daily"], "gddr_fast")[0].firmware_reads)
+    def test_stage_order_can_name_it(self):
         self.assertTrue(select_stages(TIERS["daily"], "reset,firmware_reads,end").firmware_reads)
         self.assertFalse(select_stages(TIERS["daily"], "reset,end").firmware_reads)
 
@@ -776,30 +725,7 @@ class TestFirmwareReads(unittest.TestCase):
         self.assertEqual([c["name"] for c in report["phases"]["tests"]["checks"]], ["firmware_reads"])
 
 
-class TestSelectTests(unittest.TestCase):
-    def test_picks_a_named_test_and_named_bus_bar_steps(self):
-        cut, picked = select_tests(TIERS["full"], "busbar_burst1,busbar_chunk1m,gddr_full")
-        self.assertEqual(picked, ("burst1", "chunk1m"))
-        self.assertEqual(cut.tests, ("gddr_full",))
-        self.assertEqual(cut.load_mode, "full")
-
-    def test_no_bus_bar_name_turns_the_bus_bar_stage_off(self):
-        cut, picked = select_tests(TIERS["weekly"], "gddr_full")
-        self.assertEqual(picked, ())
-        self.assertEqual(cut.load_mode, "")
-
-    def test_unknown_name_is_a_value_error_listing_the_tier(self):
-        with self.assertRaises(ValueError) as cm:
-            select_tests(TIERS["full"], "not_a_test")
-        self.assertIn("not in this tier", str(cm.exception))
-
-    def test_another_modes_bus_bar_step_is_refused(self):
-        cross = next(s for s in STEPS if s not in [x.name for x in default_steps("smoke")])
-        with self.assertRaises(ValueError) as cm:
-            select_tests(TIERS["daily"], f"busbar_{cross}")
-        self.assertIn("not in this tier", str(cm.exception))
-        self.assertNotIn(f"busbar_{cross}", str(cm.exception).split("it runs:")[1])
-
+class TestBusbarParts(unittest.TestCase):
     def test_every_loaded_tier_runs_the_galaxy_parts_by_default(self):
         from tiers import PARTS, parts_plan
 
@@ -810,8 +736,6 @@ class TestSelectTests(unittest.TestCase):
             self.assertEqual(steps[: len(BUSBAR_STEPS[tier.load_mode])], BUSBAR_STEPS[tier.load_mode])
             self.assertEqual([s.name for s in steps[-len(PARTS) :]], [f"part_{p}" for p in PARTS], name)
             self.assertEqual([s.argv for s in steps[-len(PARTS) :]], [s.argv for s in parts_plan(tier.load_mode)])
-            _, picked = select_tests(tier, "busbar_part_mix")
-            self.assertEqual([s for s in picked], ["part_mix"])
 
 
 if __name__ == "__main__":

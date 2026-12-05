@@ -34,9 +34,7 @@ UNREAD_C = 200.0  # the unread rule: a temperature at or over 200 C (all ones, 6
 
 def parse(s, heavy, ub):
     """--load-args: the max-load stage's chunk_load flags (fl_load_args heavy; the rest are ignored, '' the ub0_repro
-    defaults). 'off': None, no load."""
-    if (s or "").strip() == "off":
-        return None
+    defaults)."""
     p = argparse.ArgumentParser(add_help=False)
     p.add_argument("--heavy", default=heavy or ub.HEAVY_DEFAULT)
     p.add_argument("--burst-steps", type=int, default=ub.BURST_STEPS)
@@ -46,7 +44,6 @@ def parse(s, heavy, ub):
     p.add_argument("--sfpu-act", default=ub.SFPU_ACT)
     p.add_argument("--cqs", type=int, default=2)
     p.add_argument("--heavy-cols", type=int, default=None)  # the heavy matmul's output tile columns
-    p.add_argument("--variant", default="")  # only no-gap runs here (its 0 ms gap); named in the load line
     a, _ = p.parse_known_args(s.split())
     a.burst_steps = max(1, a.burst_steps)
     return a
@@ -80,21 +77,6 @@ class Load:
 
         la, ttnn = self.la, self.ttnn
         try:
-            x = w = None
-            if ub.HEAVY.get(la.heavy, 0) is None:  # the plain matmul load (tests): its own small x and w
-                rep, D = ttnn.ReplicateTensorToMesh(mesh), ttnn.DRAM_MEMORY_CONFIG
-                x, w = (
-                    ttnn.from_torch(
-                        self.torch.randn(*s, dtype=self.torch.bfloat16),
-                        dtype=ttnn.bfloat16,
-                        layout=ttnn.TILE_LAYOUT,
-                        device=mesh,
-                        memory_config=D,
-                        mesh_mapper=rep,
-                    )
-                    for s in ((1, 1, 32, k), (1, 1, k, 32))
-                )
-                self.held += [x, w]
             ns = argparse.Namespace(
                 heavy=la.heavy,
                 heavy_act=la.sfpu_act if la.sfpu_par else None,
@@ -105,7 +87,7 @@ class Load:
                 n=32,
                 topo="none",
             )
-            op, _, d = ub.heavy_op(ns, ttnn, self.torch, mesh, x, w, cq1=self.cq1, fabric=False, cq_why=self.cq_why)
+            op, _, d = ub.heavy_op(ns, ttnn, self.torch, mesh, None, None, cq1=self.cq1, fabric=False, cq_why=self.cq_why)
             self.held += list(getattr(op, "tensors", ()))
             fb = [
                 v
@@ -116,15 +98,7 @@ class Load:
             self.desc = f"{la.heavy}: {d}; bursts of {la.burst_steps} with {la.burst_gap_ms:g} ms gaps, whole mesh" + (
                 f" ({'; '.join(fb)})" if fb else ""
             )
-            self.log(
-                f"load: {self.desc}"
-                + (
-                    f"; WARNING: dev load variant {self.la.variant}: only no-gap runs in pinpoint "
-                    f"(dram-mm and host-stress do not)"
-                    if getattr(self.la, "variant", "")
-                    else ""
-                )
-            )
+            self.log(f"load: {self.desc}")
         except Exception as e:  # the load cannot run here: the checks go on solo, and the report says so
             self.off = f"{type(e).__name__}: {str(e)[:160]}"
             self.log(f"load off: {self.off}; the checks run without it")

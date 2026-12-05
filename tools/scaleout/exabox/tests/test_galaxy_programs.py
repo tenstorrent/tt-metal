@@ -85,14 +85,6 @@ class GalaxyPrograms(unittest.TestCase):
         self.assertEqual(nc.classify([first, [((0, 1), 2.5), ((3, 4), 7.0)], list(first)]), "transient")
         self.assertEqual(nc.classify([first, [], []]), "read-path")
 
-    def test_probe_target_bdf_keeps_the_bus(self):
-        import exalens_probe as ep
-
-        self.assertTrue(ep.same_bdf("0000:41:00.0", "41:00.0"))
-        self.assertTrue(ep.same_bdf("0000:C1:00.0", "c1:00.0"))
-        self.assertFalse(ep.same_bdf("0000:02:00.0", "41:00.0"))  # both end in 00.0
-        self.assertFalse(ep.same_bdf(None, "0000:02:00.0"))
-
     def _arc_send(self, body, cids, timeout_s=10):
         """quiet_clock.arc_send with *body* as the sender program; returns its record and the sender's pid."""
         import quiet_clock as qc

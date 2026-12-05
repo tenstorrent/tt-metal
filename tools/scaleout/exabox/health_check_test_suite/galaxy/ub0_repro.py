@@ -55,7 +55,6 @@ TEARDOWN_MAX_S = int(os.environ.get("UB0_TEARDOWN_MAX_S") or 60)  # clean-exit t
 LOST_AICLK = 100000  # tt_aiclk reads 0xFFFFFFFF (or fails) once a chip is gone
 IDLE_MHZ = 800  # cold idle AICLK; > 800 means the device ran recently
 COLD_S = 1800  # 30 min with no process on the device
-MSG_SET_ASIC_HOST_FMAX = 0x23  # arg0 = MHz ceiling, arg1 bit0 = restore fw default
 # no args; at a normal exit tt-metal's atexit ~Cluster -> UMD LocalChip::close_device -> BlackholeDeviceFirmware::
 MSG_AICLK_GO_LONG_IDLE = 0x54  # set_clock_state(IDLE) sends it
 # --load ub0's settings: the 4x8 mesh, the 2048x8192 @ 8192x16384 bf16 matmul; its fabric is FABRIC
@@ -1034,32 +1033,6 @@ def write_result(path, r):
         os.replace(tmp, path)
     except OSError as e:
         mark(f"cannot write result json {path}: {e}")
-
-
-def set_fmax(mhz):
-    """ARC 0x23 on every local chip (mhz <= 0 restores the default). Lives in fw RAM until a chip reset."""
-    import tt_umd
-
-    ok = 0
-    for i in chips():
-        dev = tt_umd.TTDevice.create(i)
-        dev.init_tt_device()
-        rc = dev.arc_msg(MSG_SET_ASIC_HOST_FMAX, True, [max(mhz, 0), 1 if mhz <= 0 else 0], 1000)
-        ok += rc[0] == 0
-        del dev
-    time.sleep(2)  # telemetry lags the message by 1-2 s
-    per = {}  # AICLK_ARB_MAX per chip (None: not readable), for load_test.sh's per-chip cap check
-    for i in chips():
-        dev = tt_umd.TTDevice.create(i)
-        dev.init_tt_device()
-        tel = dev.get_arc_telemetry_reader()
-        per[i] = (
-            tel.read_entry(tt_umd.TelemetryTag.AICLK_ARB_MAX) & 0xFFFF
-            if tel.is_entry_available(tt_umd.TelemetryTag.AICLK_ARB_MAX)
-            else None
-        )
-        del tel, dev
-    return ok, sorted({v for v in per.values() if v is not None}), per
 
 
 class Parser(argparse.ArgumentParser):

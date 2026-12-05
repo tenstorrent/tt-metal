@@ -69,7 +69,6 @@ def _build_slurm_command(
     report_path: Path,
     tt_metal_path: Path | None,
     diag_runner: Path | None,
-    extra_args: list[str] | None,
 ) -> tuple[list[str] | None, str]:
     """Bare-Slurm: invoke diag_runner.py directly with the current interpreter."""
     runner = Path(diag_runner) if diag_runner else default_diag_runner()
@@ -78,8 +77,6 @@ def _build_slurm_command(
     cmd = [sys.executable, str(runner), "--tier", tier, "--output", str(report_path)]
     if tt_metal_path is not None:
         cmd += ["--tt-metal-path", str(tt_metal_path)]
-    if extra_args:
-        cmd += list(extra_args)
     return cmd, ""
 
 
@@ -87,7 +84,6 @@ def _build_orchestration_command(
     tier: str,
     report_path: Path,
     tt_metal_path: Path | None,
-    extra_args: list[str] | None,
 ) -> tuple[list[str] | None, str]:
     """Orchestration (k8s): invoke the sibling run_diag.sh bash wrapper.
 
@@ -102,8 +98,6 @@ def _build_orchestration_command(
     cmd = ["bash", str(script), tier, "--output", str(report_path)]
     if tt_metal_path is not None:
         cmd += ["--tt-metal-path", str(tt_metal_path)]
-    if extra_args:
-        cmd += list(extra_args)
     return cmd, ""
 
 
@@ -163,7 +157,6 @@ def run_diag_subprocess(
     launch_mode: str = "slurm",
     diag_runner: Path | None = None,
     tt_metal_path: Path | None = None,
-    extra_args: list[str] | None = None,
 ) -> tuple[int, str, Path | None]:
     """Run the diag suite, writing its JSON report + per-test logs into results_dir.
 
@@ -178,9 +171,9 @@ def run_diag_subprocess(
     report_path.unlink(missing_ok=True)
 
     if launch_mode == "orchestration":
-        cmd, err = _build_orchestration_command(tier, report_path, tt_metal_path, extra_args)
+        cmd, err = _build_orchestration_command(tier, report_path, tt_metal_path)
     else:
-        cmd, err = _build_slurm_command(tier, report_path, tt_metal_path, diag_runner, extra_args)
+        cmd, err = _build_slurm_command(tier, report_path, tt_metal_path, diag_runner)
 
     if cmd is None:
         log.error("%s", err)

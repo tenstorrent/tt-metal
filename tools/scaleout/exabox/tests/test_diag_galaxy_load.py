@@ -206,36 +206,6 @@ class TestPlan(unittest.TestCase):
             self.assertEqual(r.returncode, 2, tier)
             self.assertIn("does not run the bus-bar stage (tiers: daily, weekly, full)", r.stderr, tier)
 
-    def test_cli_tests_filter_names_only_what_the_tier_runs(self):
-        for tier, args, parts in (
-            ("weekly", ("--tests", "nope"), None),
-            ("flash", ("--tests", "busbar_heavy"), None),  # no bus-bar test in the tier, so no step names either
-            ("weekly", ("--tests", "busbar_x"), None),
-            ("weekly", ("--tests", ","), None),
-            ("weekly", ("--tests", "links"), {"heavy_s": 40}),  # an override without the bus-bar steps
-        ):
-            r = self._cli(tier, *args, parts=parts)
-            self.assertEqual(r.returncode, 2, (tier, args))
-            self.assertIn("--tests", r.stderr, (tier, args))
-        self.assertIn("it runs: ", self._cli("weekly", "--tests", "nope").stderr)
-
-    def test_select_tests(self):
-        weekly, parts = tiers.TIERS["weekly"], tiers.parts_plan("plain")
-        t, steps = tiers.select_tests(weekly, "links,busbar_mix", parts)
-        self.assertEqual((t.tests, steps), ((), ("mix",)))
-        self.assertEqual((t.links, t.load_mode), (True, weekly.load_mode))
-        t, steps = tiers.select_tests(weekly, weekly.tests[0], parts)
-        self.assertEqual((t.tests, steps, t.load_mode, t.links), ((weekly.tests[0],), (), "", False))
-        with self.assertRaisesRegex(ValueError, "busbar_heavy not in this tier"):
-            tiers.select_tests(tiers.TIERS["flash"], "busbar_heavy", parts)
-
-    def test_select_tests_keeps_only_the_picked_retests(self):
-        weekly = tiers.TIERS["weekly"]
-        t, _ = tiers.select_tests(weekly, "busbar")
-        self.assertEqual((t.retest, t.retest_boots), ((), ()))
-        t, _ = tiers.select_tests(weekly, "gddr_retention,links")
-        self.assertEqual((t.retest, t.retest_boots), (("gddr_retention",), (("gddr_retention", 5),)))
-
     def test_cli_has_no_mode_plan_or_steps(self):
         for args in (("--mode", "plain"), ("--plan",), ("--steps", "qb")):
             r = self._cli("full", *args)
@@ -346,11 +316,10 @@ class TestRunStep(_tb.PartCase):
             by = self.run_stage(steps("hang"))[1]
         self.assertEqual(by[busbar.BUSBAR_HANG].status, FAIL)
 
-    # covered by: tiers.select_tests (the steps named) and diag_runner.run_diag (it runs only those)
+    # covered by: diag/busbar.run_busbar (it runs only the steps it is given)
     def test_run_busbar_runs_only_the_steps_named(self):
         parts = tiers.parts_plan("smoke")
-        _, picked = tiers.select_tests(tiers.TIERS["daily"], "busbar_heavy", parts)
-        phase = self._dry(tuple(s for s in parts if s.name in picked))
+        phase = self._dry(tuple(s for s in parts if s.name == "heavy"))
         self.assertEqual([c.name for c in phase.checks], ["busbar_heavy"])
 
 
@@ -521,7 +490,6 @@ class TestLinks(unittest.TestCase):
         skip_tests=False,
         skip_triage=True,
         live_aer=False,
-        tests=None,
         busbar_stub=None,
     ):
         """run_diag on *tier* with its device tests, bus-bar and links stages stubbed: ``order`` is what ran, in
@@ -631,7 +599,6 @@ class TestLinks(unittest.TestCase):
                 output=d / "report.json",
                 snapshot_out=d / "snapshot.json",
                 skip_reset=skip_reset,
-                tests=tests,
             )
         return got
 
@@ -994,25 +961,6 @@ class TestLinks(unittest.TestCase):
             fault(["h3"], later=(["heavy"],))
         )  # the same chip's h3 in one chunk, its own fault in the next
         self.assertTrue(fault(["h3"], later=(["h3-ref"],)))
-
-    # covered by: tiers.select_tests (bus-bar steps are named by the tier's own: busbar_<step>, busbar for all)
-    def test_tests_filter_runs_only_the_named_tests(self):
-        names = lambda mode: tuple(s.name for s in tiers.default_steps(mode))  # noqa: E731
-        got = self._run_load("weekly", tests="links")
-        self.assertEqual(got["order"], ["links"])
-        got = self._run_load("weekly", tests="busbar_burst1")
-        self.assertEqual((got["order"], got["steps"]), (["busbar"], ("burst1",)))
-        got = self._run_load(
-            "full", tests="busbar_chunk25m, busbar_burst1,links"
-        )  # spaces allowed, the tier's order kept
-        self.assertEqual((got["order"], got["steps"]), (["busbar", "links"], ("burst1", "chunk25m")))
-        self.assertEqual(got["mode"], "full")  # the load length is still the tier's
-        got = self._run_load("daily", tests="busbar")
-        self.assertEqual((got["order"], got["steps"]), (["busbar"], names("smoke")))
-        device = next(t for t in tiers.TIERS["weekly"].tests if t not in DIDT_RUNNERS)
-        got = self._run_load("weekly", tests=device)
-        self.assertEqual((got["order"], got["device"]), (["device"], [device]))
-        self.assertEqual(self._run_load("weekly")["steps"], names("plain"))  # no filter: every step
 
 
 class TestTierAndAer(unittest.TestCase):

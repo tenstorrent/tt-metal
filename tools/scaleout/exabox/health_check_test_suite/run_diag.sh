@@ -111,22 +111,12 @@ Forwarded options (see diag_runner.py --help for details):
   --skip-reset           Skip every reset, and so the retest; the links sweep still runs on a
                          link fault, with no glx_reset first
   --skip-tests           Skip the tests and the retest
-  --tests LIST           Run only these tests of the tier, comma-separated
-                         (e.g. eth_bandwidth or busbar_burst1): a test name (links, busbar,
-                         a gtest), a bus-bar step as busbar_<step> (busbar_qb, busbar_mix,
-                         busbar_step, busbar_heavy, busbar_code), or 'busbar' for all of them,
-                         e.g. --tests busbar_heavy --heavy-s 60 or --tests links --skip-reset
   --input-snapshot PATH  Use pre-captured tt-smi snapshot JSON (skip live tt-smi call)
   --tt-smi-path PATH     Override tt-smi binary location
   --tt-metal-path PATH   Override tt-metal repo root (for unit_tests_deployment binary)
   --output PATH          Write JSON report to PATH (default: ./diag_report.json)
   --triage-dir PATH      Triage scripts dir (default: \$HC_TRIAGE_DIR, else tools/scaleout/kmd_triage)
-  --heavy-s N, --heavy-ops OPS, --heavy-x-s N, --heavy-x-ops OPS
-                         Galaxy load (daily, weekly, full): the heavy step's seconds, DIDT ops, seconds
-                         of extra ops and extra ops
-  --heavy-n N, --burst-gap-ms N, --trays LIST, --mm-throttle 1-5
-                         Galaxy load: heavy ops per launch, pause after each burst, load only these trays,
-                         matmul di/dt throttle. Not given: the tier's plan
+  --trays LIST           Galaxy load (daily, weekly, full): load only these trays. Not given: every tray
   --stage-config FILE    The galaxy load's knobs (heavy seconds and ops, trays, throttle) as
                          a JSON object; HEALTH_CHECK.md "Stage config" lists them
   --skip-triage          Skip the post-test reset and the triage phase

@@ -34,7 +34,6 @@ tensor sizes (not hardware counters). Beat protocol as h3shape_repro.py ("launch
 Each chunk row carries "load" (heavy op, run-ahead, checks queued, smaller heavy blocks, fallbacks);
 chunk_sched.report() makes one LOAD line per chunk from it. Exit 0 clean, 4 numeric failure, 1 error (a chunk-end readback that raised too)."""
 import argparse
-import atexit
 import glob
 import json
 import os
@@ -79,7 +78,6 @@ ap.add_argument(
     "--chunk-min", default=",".join(cs.mins(c) for c in SCHED), help="chunk lengths, minutes, comma-separated"
 )
 ap.add_argument("--gap-s", type=float, default=GAP, help="forced quiet after each chunk")
-ap.add_argument("--lead-s", type=float, default=0.0, help="quiet before chunk 0")
 ap.add_argument("--mm", type=int, default=3)
 ap.add_argument("--blocks", type=int, default=4)
 ap.add_argument("--sp-h", type=int, default=896)
@@ -185,13 +183,6 @@ ap.add_argument(
 )
 ap.add_argument("--burst-steps", type=int, default=BURST_STEPS, help="heavy ops per burst")
 ap.add_argument(
-    "--fmax",
-    type=int,
-    default=0,
-    help="AICLK cap in MHz for this load only (ub0_repro.set_fmax: ARC message 0x23 on every chip, firmware RAM until a "
-    "chip reset, nothing stored); stock restored at exit; 0: stock, no message",
-)
-ap.add_argument(
     "--capture-ring",
     type=int,
     default=int(os.environ.get("FLEET_CAPTURE_RING") or 4),
@@ -294,7 +285,6 @@ try:
     TRAYS = tl.parse_trays(a.trays)  # None: every chip, the one 4x8 mesh as before
 except ValueError as e:
     ap.error(str(e))
-lead = a.lead_s
 chunks_s, _ = cs.schedule({"FLEET_CHUNK_MIN": a.chunk_min, "FLEET_GAP_S": str(a.gap_s)})
 parts = [p for p in a.parts.split(",") if p]
 HEAVY_OPS = a.heavy.split(",")  # --heavy's ops, run back to back in each launch
@@ -374,22 +364,6 @@ import ttnn  # noqa: E402
 
 ss.install("LOAD")  # TERM/INT: the finally below closes the mesh
 beat("open")
-if a.fmax:  # before the mesh opens; restored at exit, after the mesh close
-    from ub0_repro import set_fmax  # noqa: E402
-
-    def fmax_restore():
-        try:
-            ok, arb, _ = set_fmax(0)
-            print(f"AICLK cap: stock restored on {ok} chip(s); arb_max {arb}", flush=True)
-        except Exception as e:  # noqa: BLE001
-            print(
-                f"AICLK cap: restore failed ({type(e).__name__}: {str(e)[:200]}); the end glx_reset clears it",
-                flush=True,
-            )
-
-    atexit.register(fmax_restore)
-    ok, arb, _ = set_fmax(a.fmax)
-    row(event="fmax", mhz=a.fmax, chips_ok=ok, arb_max=arb)
 MM_ENV = {k: v for k, v in sorted(os.environ.items()) if k.startswith("TT_MM_")}
 # tt-metal's matmul di/dt controls this process runs with (TT_MM_THROTTLE_PERF)
 if MM_ENV:
@@ -1034,7 +1008,6 @@ try:
         cqs=(2 if CQ1 is not None else 1),
         chunks=chunks_s,
         gap_s=a.gap_s,
-        lead_s=lead,
         dram_shape=[dram_h, W],
         pcie_shape=[pcie_h, W],
         heavy=(hv[2] if hv and "heavy" in parts else None),
@@ -1654,7 +1627,6 @@ try:
             verify,
             chunk_row,
             beat=beat,
-            lead_s=lead,
             gate=gate,
             util=util,
             extra=load,

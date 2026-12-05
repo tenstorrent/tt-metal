@@ -44,13 +44,12 @@ class TestTargets(unittest.TestCase):
 
 
 class TestLoadArgs(unittest.TestCase):
-    def test_parse_off_means_no_load(self):
+    def test_parse_empty_means_the_defaults(self):
         class UB:  # the ub0_repro constants the parser reads
             HEAVY_DEFAULT, BURST_STEPS, BURST_GAP_MS, HEAVY_PCIE_MB, SFPU_ACT = "lofi_all", 8, 50.0, 16, "gelu:1"
 
-        self.assertIsNone(pl.parse("off", None, UB))
         a = pl.parse("", None, UB)
-        self.assertEqual((a.heavy, a.burst_steps, a.variant), ("lofi_all", 8, ""))
+        self.assertEqual((a.heavy, a.burst_steps), ("lofi_all", 8))
 
     def test_plaus_bounds(self):
         self.assertEqual(pl.plaus(100.0, 1000.0), 100.0)

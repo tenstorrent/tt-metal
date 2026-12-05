@@ -7,7 +7,7 @@
 # exalens and judge it without a reference copy. Only code is judged, never data, bss, stack, counters or mailboxes
 # (a NOC transaction counter at 0x8514 and kernel runtime args read as CODE FAIL on healthy boxes).
 # Tensix firmware: the executable sections (SHF_EXECINSTR) of the BRISC/NCRISC/TRISC0-2 firmware ELFs, from their
-# section headers: --elf-dir, else the installed ttnn's pre-compiled firmware and TT_METAL_CACHE's firmware. A layout
+# section headers: the installed ttnn's pre-compiled firmware and TT_METAL_CACHE's firmware. A layout
 # counts only when its first code words match what the chips hold (another arch's or ttnn version's ELF never sets a
 # window). Kernels: tt-metal relocates kernel code into the kernel config buffer at load time, so a kernel ELF's
 # addresses are not its L1 addresses; the executable sections of TT_METAL_CACHE's Tensix kernel ELFs are found by content
@@ -28,16 +28,15 @@
 # kernel-window word that differs from the majority is a CODE FAIL, however many bits and on however many cores of the chip
 # (only the two variant rules above make it INFO). CODE FAIL lines print after the walk (a killed walk prints none).
 # A word with no strong majority is INFO; a word that changes on re-read is volatile (INFO); a read that
-# times out skips that chip (WARN), never a FAIL. With --elf-dir, the executable sections of <risc>.elf are compared
-# word by word too. --region replaces the derived windows (raw, for tests and manual reads). Reads only: nothing is
-# written to any chip.
+# times out skips that chip (WARN), never a FAIL. run(regions=...) replaces the derived windows (raw, for tests).
+# Reads only: nothing is written to any chip.
 #
 # Core-major and budgeted: one core (its regions in turn, all chips per region) at a time; the budget is checked
 # before every region, so one slow core overruns it by one region at most. The cursor file carries the next core
 # and region into the next run, so plain runs rotate over the whole box.
 # Every chip line names the BDF and tray 1-4 (goals 5 and 47); a chip with no known BDF reads 'chip<id> tray ?'.
 # Output lines:
-#   CODE FAIL <bdf> tray <n> core x,y <RISC> <region> addr 0x.. words k (got 0x.., majority 0x..|elf 0x..)
+#   CODE FAIL <bdf> tray <n> core x,y <RISC> <region> addr 0x.. words k (got 0x.., majority 0x..)
 #   CODE WARN <bdf> tray <n> ...      CODE INFO ...      CODE SUMMARY ...
 
 import glob
@@ -77,7 +76,6 @@ PROBE_WORDS = 4  # first code words of BRISC firmware read to tell which ELF lay
 ETH_TEXT_END = [((18, 6), None), ((18, 10), 0x78000), ((19, 7), 0x7A000), (None, 0x7B000)]
 ETH_TEXT_END_LOW = 0x78000
 ETH_REGIONS = [("ERISC", "basefw", 0x70000, 0xB000)]  # run() without fw_of: 19.7 and later
-ETH_SKIP = {0x7CC70, 0x7CC74}  # base-FW and metal heartbeats count by design (only an explicit --region reaches them)
 SMOKE_CORES = {"tensix": 2, "eth": 1}
 
 
@@ -98,14 +96,6 @@ def timed(sec, fn):
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
         signal.signal(signal.SIGALRM, old)
-
-
-def parse_region(s):
-    """'RISC:name:start:size' (start and size decimal or 0x..) -> tuple; kind tensix unless RISC is ERISC*."""
-    p = s.split(":")
-    if len(p) != 4:
-        raise ValueError(f"--region wants RISC:name:start:size, got {s!r}")
-    return (p[0], p[1], int(p[2], 0), int(p[3], 0))
 
 
 def core_xy(loc):
@@ -153,31 +143,11 @@ def elf_exec_sections(path):
     return out
 
 
-def elf_words(path):
-    """{address: word} for every executable section (elf_exec_sections) of a 32-bit LE ELF."""
-    out = {}
-    for addr, data in elf_exec_sections(path):
-        for j in range(0, len(data) - 3, 4):
-            (out[addr + j],) = struct.unpack_from("<I", data, j)
-    return out
-
-
 def risc_elf(d, risc):
     """<d>/<risc>*.elf or <d>/<risc>/*.elf (first by name), or None."""
     r = risc.lower()
     hits = sorted(glob.glob(os.path.join(d, r + "*.elf")) + glob.glob(os.path.join(d, r, "*.elf")))
     return hits[0] if hits else None
-
-
-def load_elfs(elf_dir, riscs):
-    got = {}
-    if not elf_dir:
-        return got
-    for r in riscs:
-        h = risc_elf(elf_dir, r)
-        if h:
-            got[r] = elf_words(h)
-    return got
 
 
 def elf_roots():
@@ -199,7 +169,7 @@ def elf_roots():
 
 
 def fw_sets(roots):
-    """Firmware set dirs under the roots: a dir holding brisc*.elf or brisc/*.elf itself (--elf-dir), pre-compiled/<hash>/,
+    """Firmware set dirs under the roots: a dir holding brisc*.elf or brisc/*.elf itself, pre-compiled/<hash>/,
     and TT_METAL_CACHE's [<build>/]firmware/<hash>/."""
     out = []
     for root in roots:
@@ -302,25 +272,13 @@ def tray_of(bdf):
         return "?"
 
 
-def _umd():
-    import numeric_check
-
-    return numeric_check
-
-
-def bdf_from_umd(text, sys_root="/sys"):
-    """{logical chip id: bdf} from UMD's open line (numeric_check.umd_map_from_text) and sysfs."""
-    try:
-        m = _umd().umd_map_from_text(text)
-    except Exception:
-        return {}
-    return bdf_from_map(m, sys_root)
-
-
 def bdf_from_stdout(sys_root="/sys"):
-    """The same from this process's own stdout file, where exalens's UMD prints its open line."""
+    """{logical chip id: bdf} from UMD's open line in this process's own stdout file (exalens's UMD prints it there)
+    and sysfs."""
     try:
-        m = _umd().umd_map_from_stdout()
+        import numeric_check
+
+        m = numeric_check.umd_map_from_stdout()
     except Exception:
         return {}
     return bdf_from_map(m, sys_root)
@@ -418,10 +376,10 @@ def not_judged(out, what, why):
     out(f"CODE INFO code readback not judged: {what}: {why}")
 
 
-def tensix_regions(devices, rd, elf_dir, fw_roots, kernel_roots, out):
+def tensix_regions(devices, rd, fw_roots, kernel_roots, out):
     """(Tensix regions, kernel code sections or None) from the ELFs (header comment); 'not judged' INFO lines for what
     has no readable or matching ELF."""
-    roots = [elf_dir] if elf_dir else list(fw_roots if fw_roots is not None else elf_roots()[0])
+    roots = list(fw_roots if fw_roots is not None else elf_roots()[0])
     lay, errs, sets = fw_layouts(roots)
     for e in errs[:3]:
         out(f"CODE INFO firmware ELF unreadable: {e}")
@@ -504,7 +462,6 @@ def run(
     budget_s=5.0,
     cursor_file=None,
     scope="plain",
-    elf_dir=None,
     regions=None,
     read_timeout_s=2.0,
     read_word=None,
@@ -526,8 +483,7 @@ def run(
         if fw_of is not None:  # the ERISC code end of the firmware each chip runs (ETH_TEXT_END)
             e_regions, line = eth_regions({int(d.id): fw_of.get(int(d.id)) for d in devices})
             out(line)
-        t_regions, kcode = tensix_regions(devices, rd, elf_dir, fw_roots, kernel_roots, out)
-    elfs = load_elfs(elf_dir, sorted({r[0] for r in t_regions + e_regions}))
+        t_regions, kcode = tensix_regions(devices, rd, fw_roots, kernel_roots, out)
     bdf = {int(d.id): (bdf_of.get(int(d.id)) or "").replace("0000:", "", 1) for d in devices}
     name = {c: f"{b or f'chip{c}'} tray {tray_of(b)}" for c, b in bdf.items()}
     for c in sorted(c for c, b in bdf.items() if not b):
@@ -644,7 +600,6 @@ def run(
                 continue
             nw = min(len(w) for w in reads.values())
             dev_words = {}  # cid -> [(addr, got, expected, how)]
-            elf = elfs.get(risc, {})
             code = None  # the kernel window's word indexes inside a kernel code section found in the majority read
             if kind == "kernel" and kcode is not None:
                 code = locate([vote({c: w[j] for c, w in reads.items()})[0] for j in range(nw)], kcode)
@@ -652,20 +607,15 @@ def run(
                     res["info"]["kernel window without known kernel code"] += 1
             for j in range(nw):
                 addr = base + 4 * j
-                if kind == "eth" and addr in ETH_SKIP:
-                    continue
                 if code is not None and j not in code:
                     continue
                 res["words"] += 1
                 vals = {c: w[j] for c, w in reads.items()}
                 maj, _need = vote(vals)
-                want = elf.get(addr)
                 for c, v in vals.items():
-                    if want is not None and v != want:
-                        dev_words.setdefault(c, []).append((addr, v, want, "elf"))
-                    elif maj is not None and v != maj:
+                    if maj is not None and v != maj:
                         dev_words.setdefault(c, []).append((addr, v, maj, "majority"))
-                if maj is None and want is None:
+                if maj is None:
                     res["info"]["no consensus"] += 1
             if kind == "kernel":  # the same other value on 2+ chips: another program's word or config, not corruption
                 shared = Counter((a, g) for bad in dev_words.values() for a, g, _e, how in bad if how == "majority")
@@ -773,8 +723,7 @@ def run(
     )
     out(
         f"CODE SUMMARY scope {scope} cores {done} of {T} (from {start}){part} regions {rdone} chips {len(devices)} "
-        f"words {res['words']} fail {len(res['fail'])} warn {len(res['warn'])} info: {info} elf {','.join(sorted(elfs)) or 'none'} "
-        f"in {res['seconds']} s"
+        f"words {res['words']} fail {len(res['fail'])} warn {len(res['warn'])} info: {info} in {res['seconds']} s"
     )
     res["info"] = dict(res["info"])
     return res

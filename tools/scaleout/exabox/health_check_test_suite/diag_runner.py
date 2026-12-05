@@ -91,43 +91,21 @@ from tiers import (  # noqa: E402
     default_steps,
     DEPRECATED_TIER_ALIASES,
     SMOKE_S,
-    STEPS,
     TIERS,
     select_stages,
-    select_tests,
     smoke_cut,
     stage_config,
 )
 
 
-# The bus-bar parts' knobs as options (the former galaxy-load options): option, busbar_parts knob, type, what it sets.
-BUSBAR_CLI_KNOBS = (
-    ("--heavy-s", "heavy_s", int, "seconds of DIDT ops"),
-    ("--heavy-n", "heavy_n", int, "heavy ops per launch"),
-    ("--heavy-x-s", "x_s", int, "seconds at the end that also run the extra DIDT ops"),
-    ("--burst-gap-ms", "gap_ms", int, "pause after each burst of heavy ops, ms"),
-    ("--trays", "trays", str, "load only these trays, 1-4 comma-separated"),
-    ("--heavy-ops", "ops", str, "the DIDT ops of the heavy part, comma-separated"),
-    ("--heavy-x-ops", "x_ops", str, "the extra DIDT ops of the heavy part's last seconds, comma-separated"),
-    ("--mm-throttle", "mm_throttle", int, "matmul di/dt throttle, TT_MM_THROTTLE_PERF 1-5"),
-)
-
-
-def _cli_knobs(args) -> dict:
-    return {k: getattr(args, k) for _, k, _, _ in BUSBAR_CLI_KNOBS if getattr(args, k, None) is not None}
-
-
-def _with_cli_knobs(args, chosen) -> str:
-    """The stage config text with the bus-bar knob options applied: to the caller's busbar_parts when it names one,
-    else to the parts inside the tier's own bus-bar steps. They need a tier with a bus-bar load and no busbar_steps
-    of the caller's."""
+def _with_trays(args, chosen) -> str:
+    """The stage config text with --trays applied: to the caller's busbar_parts when it names one, else to the parts
+    inside the tier's own bus-bar steps. It needs a tier with a bus-bar load and no busbar_steps of the caller's."""
     cfg = json.loads(args.stage_config.read_text()) if args.stage_config else {}
-    knobs = _cli_knobs(args)
-    if knobs:
+    if args.trays is not None:
+        knobs = {"trays": args.trays}
         if not chosen.load_mode or "busbar_steps" in cfg:
-            raise ValueError(
-                f"{', '.join(o for o, k, _, _ in BUSBAR_CLI_KNOBS if k in knobs)}: need a tier with a bus-bar load and no busbar_steps"
-            )
+            raise ValueError("--trays: need a tier with a bus-bar load and no busbar_steps")
         if bp := cfg.get("busbar_parts"):
             cfg["busbar_parts"] = {**({"mode": bp} if isinstance(bp, str) else bp), **knobs}
         else:
@@ -261,12 +239,6 @@ def build_diag_arg_parser() -> argparse.ArgumentParser:
         "CLEAR_FAULTS, none when any HSC reads OFF (default: report them and keep them as found).",
     )
     ap.add_argument(
-        "--tests",
-        help="Run only the named tests of the tier (comma-separated): a test name, or a bus-bar step as busbar_<step> "
-        f"(e.g. busbar_burst1, busbar_chunk1m; busbar_{STEPS[0]}, busbar_{STEPS[-1]}), or 'busbar' for all of them. "
-        "Like --stage-order, but by test name; the tier's own stage order still runs.",
-    )
-    ap.add_argument(
         "--stage-order",
         help="Run only these stages, named in run order: reset, the tier's tests by name, busbar, links, end (the "
         "post-test reset), eth.",
@@ -286,10 +258,11 @@ def build_diag_arg_parser() -> argparse.ArgumentParser:
         metavar="FILE",
         help="A JSON object of the caller's knobs, each optional (HEALTH_CHECK.md, Stage config).",
     )
-    for opt, knob, typ, what in BUSBAR_CLI_KNOBS:
-        ap.add_argument(
-            opt, dest=knob, type=typ, metavar="V", help=f"The bus-bar parts' {what} (busbar_parts knob {knob})."
-        )
+    ap.add_argument(
+        "--trays",
+        metavar="V",
+        help="The bus-bar parts' load only these trays, 1-4 comma-separated (busbar_parts knob trays).",
+    )
     ap.add_argument("--output", type=Path, default=Path("diag_report.json"))
     ap.add_argument("--snapshot-out", type=Path, default=Path("/tmp/diag_snapshot.json"))
     return ap
@@ -486,7 +459,6 @@ def run_diag(
     bmc_password: str | None = None,
     hsc_clear: bool = False,
     stage_order: str | None = None,
-    tests: str | None = None,
     reset_gate: str | None = None,
     hook: str | None = None,
     stage_config: dict | None = None,
@@ -509,14 +481,6 @@ def run_diag(
     if tier not in TIERS:
         raise ValueError(f"unknown tier {tier!r}; expected one of: {', '.join(TIERS)}")
     plan = TIERS[tier]
-    busbar_steps: tuple | None = None  # --tests: the bus-bar steps to run, None keeps the mode's own
-    if tests is not None:
-        own = (stage_config or {}).get("busbar_steps")
-        plan, picked = select_tests(plan, tests, own)
-        if picked:
-            full = own or default_steps(plan.load_mode)
-            busbar_steps = tuple(s for s in full if s.name in picked)
-        log(f"--tests: running {', '.join(plan.tests) or 'no tests'}")
     if stage_order is not None:
         plan = select_stages(plan, stage_order)
         log(f"--stage-order: running {stage_order}")
@@ -706,7 +670,7 @@ def run_diag(
         hsc_before = read_hsc_status() if live else None
         device_tests = [t for t in plan.tests if t not in DIDT_RUNNERS]
         didt = [t for t in plan.tests if t in DIDT_RUNNERS]
-        if device_tests:  # none when --tests picks only the DIDT runner
+        if device_tests:  # none when --stage-order picks only the DIDT runner
             _guarded(
                 test_phase,
                 "tests",
@@ -771,9 +735,7 @@ def run_diag(
             busbar_phase.add(Check(name="busbar", status=SKIP, details="--skip-tests"))
         else:
             _start("busbar")
-            steps = (
-                busbar_steps if busbar_steps is not None else cfg.get("busbar_steps") or default_steps(plan.load_mode)
-            )
+            steps = cfg.get("busbar_steps") or default_steps(plan.load_mode)
             _guarded(
                 busbar_phase,
                 "busbar",
@@ -1094,7 +1056,7 @@ def main() -> int:
     args = ap.parse_args()
     chosen = TIERS[DEPRECATED_TIER_ALIASES.get(args.tier, args.tier)]
     try:
-        cfg = stage_config(_with_cli_knobs(args, chosen)) if args.stage_config or _cli_knobs(args) else None
+        cfg = stage_config(_with_trays(args, chosen)) if args.stage_config or args.trays is not None else None
     except (OSError, ValueError) as e:
         ap.error(str(e))
     if args.stage_order is not None:
@@ -1102,18 +1064,10 @@ def main() -> int:
             chosen = select_stages(chosen, args.stage_order)
         except ValueError as e:
             ap.error(str(e))
-    if args.tests is not None:
-        if args.stage_order is not None:
-            ap.error("--tests and --stage-order both pick the tests: give one")
-        try:
-            chosen, _ = select_tests(chosen, args.tests, (cfg or {}).get("busbar_steps"))
-        except ValueError as e:
-            ap.error(str(e))
     if cfg and "busbar_steps" in cfg and not chosen.load_mode:  # a load that would silently not run
         loaded = ", ".join(n for n, t in TIERS.items() if t.load_mode)
         ap.error(
             f"--stage-config busbar_steps/busbar_parts: tier {args.tier}"
-            f"{' with --tests ' + args.tests if args.tests is not None else ''}"
             f"{' with --stage-order ' + args.stage_order if args.stage_order is not None else ''} "
             f"does not run the bus-bar stage (tiers: {loaded})"
         )
@@ -1140,7 +1094,6 @@ def main() -> int:
         bmc_password=args.bmc_password,
         hsc_clear=args.hsc_clear,
         stage_order=args.stage_order,
-        tests=args.tests,
         reset_gate=args.reset_gate,
         hook=args.hook,
         stage_config=cfg,

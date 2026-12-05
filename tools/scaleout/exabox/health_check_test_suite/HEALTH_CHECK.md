@@ -85,7 +85,7 @@ BMC_IP=... BMC_USER=... BMC_PASSWORD=... \
   Host paths (`--input-snapshot`, `--qsfp-descriptor`, `--triage-dir`) supplied
   before the separator are mounted read-only for you. The galaxy load's
   overrides go after the separator too, e.g.
-  `run_diag_docker.sh weekly -- --heavy-s 40`.
+  `run_diag_docker.sh weekly -- --trays 1,2`.
 - The exit code is the suite's own: `1` on FAIL, `0` on PASS/WARN.
 
 ## Tiers
@@ -403,7 +403,7 @@ the run before any stage (`tiers.stage_config`):
   link fault (`busbar_link_fault`, F12) when its `rows.jsonl` chunk-end verify names CCL parts (`h3`, `h3-ref`) alone,
   every chunk's bad parts joined per chip, or a CCL or hang error is in the part's own last 40 log lines (before the
   readbacks); a chip that fails a chip-local part is not one, and a part that fails otherwise keeps `busbar_<name>`.
-- `busbar_parts`: `smoke`, `plain` or `full` (the tier's own mode when `--heavy-s`, `--heavy-n`, `--heavy-x-s`, `--burst-gap-ms` or `--trays` set its knobs from the command line), instead of `busbar_steps`: the tier's steps become the five parts of
+- `busbar_parts`: `smoke`, `plain` or `full` (the tier's own mode when `--trays` sets its knob from the command line), instead of `busbar_steps`: the tier's steps become the five parts of
   `tiers.parts_plan` for that mode (`qb`, `mix`, `step`, `heavy`, `code`); or an object of that `mode` and
   `tiers.PART_KNOBS` (lengths, ops, trays, order with the hook steps' bare names and their `hook_s` seconds). Each part step writes
   `busbar_<name>.json` (`ok`, `hung`, `link_fault`, `fails`) before its `after` hook call.
@@ -998,11 +998,9 @@ per core) and `erisc_debug.log` (command, exit code and stderr), so
 | Flag | Default | Purpose |
 |---|---|---|
 | `--tier {flash,daily,weekly,full,pre_bmc_reboot,post_bmc_reboot}` | required | Selects reset cadence + gtest matrix |
-| `--heavy-s N`, `--heavy-ops OPS`, `--heavy-x-s N`, `--heavy-x-ops OPS` | the tier's plan | [Galaxy load](#the-galaxy-load) (`daily`, `weekly`, `full`): the heavy step's seconds, DIDT ops, seconds of extra ops at its end, and extra ops (op names: letters, digits and `_`). |
-| `--heavy-n N`, `--burst-gap-ms N`, `--trays LIST`, `--mm-throttle 1-5` | the tier's plan | Galaxy load: heavy ops per launch (mix, heavy), pause after each burst, load only these trays (mix, heavy), matmul di/dt throttle (`TT_MM_THROTTLE_PERF`). |
+| `--trays LIST` | every tray | [Galaxy load](#the-galaxy-load) (`daily`, `weekly`, `full`): load only these trays (mix, heavy). |
 | `--dry-run` | off | Print intended subprocess calls; skip destructive steps |
 | `--skip-reset` | off | Skip every reset, and so the retest: the reset loop, the post-test reset and the `tt-smi -glx_reset` before the links sweep. The sweep itself and the end open (`end_fabric`) still run, on the unit as it is. The DIDT runner, which resets the galaxy before every attempt, is SKIP. |
-| `--tests LIST` | the tier's tests | Run only these tests of the tier, comma-separated: a test name (`links`, `busbar`, a gtest, pytest or DIDT runner) or one bus-bar step (`busbar_qb`, `busbar_mix`, `busbar_step`, `busbar_heavy`, `busbar_code`). The retest keeps only the tests picked. A name the tier does not run is an error. E.g. `daily --tests busbar_heavy --heavy-s 60`, `daily --tests links --skip-reset`. `run_health_check.py --tests` passes it on. |
 | `--skip-tests` | off | Skip the tests (the gtests, the pytests and the galaxy load) and the retest |
 | `--skip-triage` | off | Skip the post-test reset and the triage phase entirely; the end open (`end_fabric`) still runs. `--skip-reset` also suppresses the post-test reset. |
 | `--triage-dir PATH` | `$HC_TRIAGE_DIR`, else `<repo>/tools/scaleout/kmd_triage` | Directory holding the triage scripts. Override only to run a working copy against a deployed checkout. |

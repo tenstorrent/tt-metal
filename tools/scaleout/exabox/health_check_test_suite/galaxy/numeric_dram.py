@@ -3,60 +3,23 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
-"""numeric_dram.py: C4d, the early numeric readback with the known failing DRAM shape.
+"""numeric_dram.py: the x/w/y-in-DRAM numeric readback, a module (no command line).
 
 The C4n heavy matmul with x, w and y all in DRAM (x 2048x8192, w 8192x16384, y 2048x16384, 512 tile columns), back
-to back on all 32 chips of the 4x8 mesh (no fabric, no ETH link), with a readback of the last output every --per-check
-matmuls. Each chip's output is compared bit for bit with the output most chips agree on (all chips get the same inputs).
-One chip was bad in this shape in every check, first hit 7 s into load, where C4n's own check catches it only
-21-22 min in. The numeric pinpoint's rw split still uses rw_burst().
-
-  numeric_dram.py --out <numeric.txt> [--burst-s 15] [--wall-s 150] [--per-check 8] [--check-s 1.5]
-
---out gets one line per mismatched chip, in numeric_report.py's form so pinpoint_verdict.py and the report step read it:
-  NUMERIC FAIL <BDF> (tray N) chip D: C4d x/w/y-in-DRAM matmul k/N checks mismatched, first at T s of load, W words,
-                                       banks [...], Inf I NaN M
-and one 'C4d numeric:' summary line. Exit 0 (mismatches never fail it), 1 an error. rw_burst() is also the numeric
-pinpoint's rw split. rw_check() runs the same burst on an open mesh: G3, the
+to back on every chip of an open mesh (no fabric, no ETH link), with a readback of the last output every few matmuls.
+Each chip's output is compared bit for bit with the output most chips agree on (all chips get the same inputs).
+rw_burst() is the numeric pinpoint's rw split. rw_check() runs the same burst on an open mesh: G3, the
 readback after load chunk 1 (chunk_load.py --rw-after).
 """
-import argparse
 import os
-import re
 import sys
 
 # the sibling programs, also when run or imported through a link
 sys.path.append(os.path.dirname(os.path.realpath(__file__)))
 import time
 
-import stop_signal as ss  # noqa: E402
-
 M, K, N = 2048, 8192, 16384  # the C4n shape (the pinpoint's 'heavy')
 FLOP = 2 * M * K * N
-
-
-def log(msg):
-    print(f"{time.strftime('%F %T')} C4D {msg}", flush=True)
-
-
-def mesh_chips(mesh, metal_n):
-    """mesh index -> dict(bdf, dev, tray, metal): the UMD map from this process's log, else the identity."""
-    from numeric_check import umd_map_from_stdout
-    from ub0_repro import chips, tray_of
-
-    try:
-        metal = [int(v) for v in mesh.get_device_ids()]
-    except Exception:
-        metal = list(range(metal_n))
-    umd, ids = umd_map_from_stdout(), chips()
-    out = {}
-    for i, m in enumerate(metal):
-        dev = umd.get(m, m) if umd else m
-        p = ids.get(dev)
-        out[i] = dict(
-            bdf=re.sub(r"^[0-9a-f]{4}:", "", p) if p else f"metal{m}", dev=dev, metal=m, tray=tray_of(p) if p else None
-        )
-    return out, ("umd_log" if umd else "assumed_identity")
 
 
 def majority(torch, got):
@@ -186,98 +149,3 @@ def rw_check(ttnn, torch, mesh, chips, burst_s, wall_s, per_check=8, check_s=3.0
     got = rw_burst(ttnn, torch, mesh, on_check, burst_s, wall_s, per_check, check_s=check_s)
     return dict(got, banks=nb, chips={str(i): dict(chips.get(i, {}), **s) for i, s in st.items()})
 
-
-def main(argv=None):
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--out", required=True)
-    ap.add_argument("--burst-s", type=float, default=float("15"))
-    ap.add_argument("--wall-s", type=float, default=float("150"))
-    ap.add_argument("--per-check", type=int, default=int("8"))
-    ap.add_argument("--check-s", type=float, default=float("1.5"))
-    ap.add_argument("--mesh", default="4x8")
-    a = ap.parse_args(argv)
-    import torch
-    import ttnn
-
-    r, c = (int(v) for v in a.mesh.split("x"))
-    t0 = time.monotonic()
-    ss.install("C4D")  # TERM/INT: the finally below closes the mesh
-    mesh = ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(r, c))
-    lines = []
-    try:
-        ss.arm()
-        log(f"mesh open {tuple(mesh.shape)} in {time.monotonic() - t0:.0f} s")
-        mc, src = mesh_chips(mesh, r * c)
-        nb = 8
-        try:
-            nb = int(mesh.get_devices()[0].num_dram_channels()) or 8
-        except Exception:
-            pass
-        bank_of, lane_of = bank_lane(torch, nb)
-        st = {
-            i: dict(checks=0, bad_checks=0, bad=0, first=None, per_bank=[0] * nb, per_lane=[0, 0], inf=0, nan=0)
-            for i in mc
-        }
-
-        def on_check(got, gold, t_load):
-            e = gold.reshape(-1)
-            for i, gt in enumerate(got):
-                s = st[i]
-                s["checks"] += 1
-                gf = gt.reshape(-1)
-                bad = torch.nonzero(gf != e).flatten()
-                if not bad.numel():
-                    continue
-                s["bad_checks"] += 1
-                s["bad"] += int(bad.numel())
-                s["first"] = s["first"] if s["first"] is not None else round(t_load, 1)
-                f = gf[bad].view(torch.bfloat16).float()
-                s["inf"] += int(torch.isinf(f).sum())
-                s["nan"] += int(torch.isnan(f).sum())
-                s["per_bank"] = [
-                    u + v for u, v in zip(s["per_bank"], torch.bincount(bank_of[bad], minlength=nb).tolist())
-                ]
-                s["per_lane"] = [
-                    u + v for u, v in zip(s["per_lane"], torch.bincount(lane_of[bad], minlength=2).tolist())
-                ]
-                log(
-                    f"BAD mesh{i} {mc[i]['bdf']} tray {mc[i]['tray']}: {int(bad.numel())} words at {t_load:.0f} s of load"
-                )
-
-        log(
-            f"x/w/y-in-DRAM matmul {M}x{K}x{N} on {len(mc)} chips: {a.burst_s:g} s of load, a readback every "
-            f"{a.check_s:g} s of load (batches of {a.per_check} matmuls), wall cap {a.wall_s:g} s, banks {nb}, map {src}"
-        )
-        got = rw_burst(ttnn, torch, mesh, on_check, a.burst_s, a.wall_s, a.per_check, check_s=a.check_s)
-        for i, s in sorted(st.items(), key=lambda kv: (mc[kv[0]]["tray"] or 9, mc[kv[0]]["bdf"])):
-            if s["bad_checks"]:
-                lines.append(
-                    f"NUMERIC FAIL {mc[i]['bdf']} (tray {mc[i]['tray'] or '?'}) chip {mc[i]['dev']}: C4d x/w/y-in-DRAM "
-                    f"matmul {s['bad_checks']}/{s['checks']} checks mismatched, first at {s['first']:g} s of load, "
-                    f"{s['bad']} words, banks {s['per_bank']}, lanes even/odd {s['per_lane'][0]}/{s['per_lane'][1]}, "
-                    f"Inf {s['inf']} NaN {s['nan']}"
-                )
-        nbad = sum(1 for s in st.values() if s["bad_checks"])
-        lines.append(
-            f"C4d numeric: {got['checks']} checks on {len(mc)} chips, {got['load_s']:g} s of load in "
-            f"{got['wall_s']:g} s, {got['matmuls']} matmuls, {got['tflops']:g} TFLOP/s per chip; "
-            + (f"{nbad} chip(s) mismatched" if nbad else "every chip matched")
-        )
-    finally:
-        ttnn.close_mesh_device(mesh)
-        with open(a.out + ".tmp", "w") as f:
-            f.write("".join(ln + "\n" for ln in lines))
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(a.out + ".tmp", a.out)
-    for ln in lines:
-        log(ln)
-    return 0
-
-
-if __name__ == "__main__":
-    try:
-        sys.exit(main())
-    except Exception as e:
-        log(f"error: {type(e).__name__}: {str(e)[:300]}")
-        sys.exit(1)

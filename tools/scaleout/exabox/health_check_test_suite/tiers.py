@@ -438,46 +438,6 @@ DEPRECATED_TIER_ALIASES: dict[str, str] = {
     "pre_reboot": "pre_bmc_reboot",
 }
 
-# every bus-bar step name the tiers can run (the union of BUSBAR_STEPS' Step names)
-STEPS = tuple(dict.fromkeys(s.name for m in BUSBAR_STEPS for s in default_steps(m)))
-
-
-def select_tests(tier: Tier, only: str, steps: tuple[Step, ...] | None = None) -> tuple[Tier, tuple[str, ...]]:
-    """*tier* cut down to the tests named in *only* (comma-separated; --tests), and the bus-bar steps to run.
-
-    A name is one of the tier's tests, "links" (its links stage) or, when the tier loads the chips (load_mode), one
-    bus-bar step as its check is named (busbar_<step>, e.g. busbar_burst1, or busbar_heavy of a stage config's parts); "busbar" is every step. The
-    steps are the tier's own unless the caller's *steps* (stage config busbar_steps) replace them. A name the tier does
-    not run is a ValueError that lists what it does run. Naming no bus-bar step turns the bus-bar stage off (load_mode
-    ""). The retest keeps only the picked tests' runs."""
-    names = [n for n in only.replace(" ", "").split(",") if n]
-    own = tuple(s.name for s in (steps or default_steps(tier.load_mode))) if tier.load_mode else ()
-    named = ("busbar", *(f"busbar_{s}" for s in own)) if own else ()
-    fw = ("firmware_reads",) if tier.firmware_reads else ()
-    pairs = ("links",) if tier.links else ()
-    bad = [n for n in names if n not in tier.tests and n not in named and n not in fw and n not in pairs]
-    if bad or not names:
-        raise ValueError(
-            f"--tests {only!r}: {', '.join(bad) or 'no test named'} not in this tier; "
-            f"it runs: {', '.join((*fw, *tier.tests, *named, *pairs)) or 'no tests'}"
-        )
-    picked = tuple(s for s in own if "busbar" in names or f"busbar_{s}" in names)
-    tests = tuple(t for t in tier.tests if t in names)
-    retest = tuple(t for t in tier.retest if t in tests)
-    return (
-        replace(
-            tier,
-            tests=tests,
-            retest=retest,
-            retest_boots=tuple((t, n) for t, n in tier.retest_boots if t in retest),
-            load_mode=tier.load_mode if picked else "",
-            links=tier.links and "links" in names,
-            firmware_reads="firmware_reads" in names,
-        ),
-        picked,
-    )
-
-
 STAGES = ("reset", "busbar", "links", "end", "eth")
 
 

@@ -308,28 +308,3 @@ def sfpu_vote(torch, outs, gx):
         d = d.reshape(-1, d.shape[-1])
         bad[i] = dict(elems=int(d.sum()), cores=cores_from_rows(torch.nonzero(d)[:, 0].tolist(), gx))
     return bad
-
-
-def sfpu_cores_text(sf):
-    """', SFPU vote core x,y X,Y (op, k elems)...' for a chip's {'<op>': {'x,y': n}}; '' when none.
-    Test helper for the CPU vote model."""
-    items = [(n, op, xy) for op, cs in (sf or {}).items() for xy, n in cs.items()]
-    if not items:
-        return ""
-    items.sort(key=lambda t: (-t[0], t[1], t[2]))
-    return ", SFPU vote " + "; ".join(f"core x,y {xy} ({op}, {n} elems)" for n, op, xy in items[:8])
-
-
-def sfpu_lines(bad, ids, tray_of, umd_map, metal_ids, op):
-    """'NUMERIC FAIL <BDF> (tray N) chip D [sfpu:<op>]: ...core x,y X,Y' per chip of a sfpu_vote() result.
-    Kept for the PR 66874 superset (no caller here; the CPU vote model's line format)."""
-    out = []
-    for i, b in sorted(bad.items()):
-        metal = metal_ids[i] if i < len(metal_ids) else i
-        dev = umd_map.get(metal, metal) if umd_map else metal
-        pci = ids.get(dev)
-        out.append(
-            f"NUMERIC FAIL {pci or '?'} (tray {(tray_of(pci) if pci else None) or '?'}) chip {dev} [sfpu:{op}]: "
-            f"{b['elems']} elements off the cross-chip majority" + sfpu_cores_text({op: b["cores"]})
-        )
-    return out

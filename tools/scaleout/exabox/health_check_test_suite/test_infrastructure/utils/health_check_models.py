@@ -9,7 +9,7 @@ Pydantic models for the fabric system health-check result schema.
 from datetime import date as Date
 from datetime import datetime
 from enum import Enum
-from typing import Annotated, List, Optional
+from typing import Annotated, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -231,22 +231,3 @@ class RunRecord(BaseModel):
     def _pre(cls, values):
         return _blanks_to_none(values)
 
-
-class RunResult(BaseModel):
-    """Logical unit for one run: the rollup plus its checks. Convenience container
-    for producers that validate a full run before writing the two CSVs; the CSVs
-    themselves are flat (this is not serialized as-is)."""
-
-    run: RunRecord
-    checks: List[CheckRecord] = []
-
-    @model_validator(mode="after")
-    def _checks_belong_to_run(self):
-        for c in self.checks:
-            if c.run_id != self.run.run_id:
-                raise ValueError(f"check run_id {c.run_id!r} != run {self.run.run_id!r}")
-        # (run_id, check_name, phase) is the checks upsert key — must be unique.
-        keys = [(c.run_id, c.check_name, c.phase) for c in self.checks]
-        if len(keys) != len(set(keys)):
-            raise ValueError("duplicate (run_id, check_name, phase) in checks")
-        return self

@@ -15,7 +15,7 @@ step. Every window's epochs go to rows.jsonl (k counts chunks from 0; lines for 
   {"event": "start", "k": K, "start": E, "chunk_s": S}                    written as chunk K starts
   {"event": "chunk", "k": K, "start": E, "end": E, "chunk_s": S, "launches": N, "blocks": B, "util": {...}}
   {"event": "verify", "k": K, "start": E, "end": E, "chips": {...}}       chunk-end per-chip numeric readback
-  {"event": "quiet", "k": K, "start": E, "end": E}                       K = the chunk it follows (-1: a lead quiet)
+  {"event": "quiet", "k": K, "start": E, "end": E}                       K = the chunk it follows
 
   chunk_sched.py report <rows.jsonl>   the stage's lines (CHUNK, LOAD, QUIET, NUMERIC FAIL/PASS)
 """
@@ -63,15 +63,11 @@ def mins(seconds):
     return f"{seconds / 60:g}"
 
 
-def plan(chunks_s, gap_s, lead_s=0.0):
-    """The nominal timeline from t=0: [(kind, k, start, end)]: an optional lead quiet (k -1), then each chunk k and the
-    quiet k after it."""
-    if not chunks_s or any(c <= 0 for c in chunks_s) or gap_s < 0 or lead_s < 0:
-        raise ValueError(f"bad schedule: chunks {list(chunks_s)} s, gap {gap_s} s, lead {lead_s} s")
+def plan(chunks_s, gap_s):
+    """The nominal timeline from t=0: [(kind, k, start, end)]: each chunk k and the quiet k after it."""
+    if not chunks_s or any(c <= 0 for c in chunks_s) or gap_s < 0:
+        raise ValueError(f"bad schedule: chunks {list(chunks_s)} s, gap {gap_s} s")
     out, t = [], 0.0
-    if lead_s:
-        out.append(("quiet", -1, t, t + lead_s))
-        t += lead_s
     for k, c in enumerate(chunks_s):
         out.append(("chunk", k, t, t + c))
         t += c
@@ -147,7 +143,6 @@ def run(
     verify,
     row,
     beat=lambda s: None,
-    lead_s=0.0,
     clock=time.time,
     sleep=time.sleep,
     gate=None,
@@ -168,11 +163,7 @@ def run(
     """
     gate = gate or Gate()
     i = 1
-    if lead_s:
-        beat(f"done {i - 1} quiet -1")
-        s, e = hold_quiet(gate, sync, lead_s, clock, sleep, qc, "sustained lead quiet")
-        row(event="quiet", k=-1, start=round(s, 3), end=round(e, 3), lead=True, **quiet_row(qc))
-    quieted = bool(lead_s)
+    quieted = False
     for k, chunk_s in enumerate(chunks_s):
         aic = {"aiclk": qc.busy(f"chunk {k + 1}")} if qc is not None and quieted else {}
         start = clock()

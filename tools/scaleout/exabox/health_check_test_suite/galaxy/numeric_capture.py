@@ -20,18 +20,10 @@ chip's counter rose, capture() runs on the held outputs while they are still in 
   3. recompute: the op once more on the whole mesh; the wrong chip and the control chip compared with their references
   4. the wrong-word map: tile rows and columns and owning cores (chunk_sched.core_of); a DRAM bank only where the
      output's tile columns are decoupled from the banks (pinpoint_verdict.bank_comp)
-The event goes to the chunk's rows (event "capture"), chunk_sched.report() prints it as a NUMERIC-CAPTURE line and
-pinpoint_verdict.py merges it into the run's pinpoint.json ("captures"). Pure logic over an adapter (see capture());
-the unit tests drive it with fake chips that inject faults.
+The event goes to the chunk's rows (event "capture") and chunk_sched.report() prints it as a NUMERIC-CAPTURE line.
+Pure logic over an adapter (see capture()); the unit tests drive it with fake chips that inject faults.
 """
-import re
-
 BANKS = 8  # Blackhole DRAM channels: interleaved pages go round robin over them
-CAP_RE = re.compile(
-    r"^NUMERIC-CAPTURE (?:[0-9a-fA-F]{4}:)?(\S+) tray (\S+): (written-wrong|read-path|transient|not-held)\b.*?"
-    r"recompute (ok|fail)"
-)
-MAP_RE = re.compile(r", map (held|counter)\b")
 
 
 class Ring:
@@ -193,47 +185,3 @@ def line(ev, bdf, tray, op_name="heavy"):
         s += f", capture error: {ev['error']}"
     return s
 
-
-def parse(lines):
-    """NUMERIC-CAPTURE lines -> {bdf: [dict(cls, recompute, map, line)]}, bdf without its domain (pinpoint_verdict's);
-    map: held (a held output read back wrong), counter (only the device counter mapped it) or None (not in the line)."""
-    out = {}
-    for ln in lines:
-        m = CAP_RE.match(ln.strip())
-        if m:
-            mp = MAP_RE.search(ln)
-            out.setdefault(m.group(1).lower(), []).append(
-                dict(cls=m.group(3), recompute=m.group(4), map=mp.group(1) if mp else None, line=ln.strip())
-            )
-    return out
-
-
-def attributed(c):
-    """A capture that attributed the fault at the first wrong word: a held output read back wrong (written-wrong;
-    transient and read-path only when their map came from the held output). not-held and a counter-mapped transient or
-    read-path did not."""
-    return c["cls"] == "written-wrong" or (c["cls"] in ("transient", "read-path") and c.get("map") == "held")
-
-
-def counter_transient(c):
-    """A transient whose map came from the device counter: the held reads disagreed, but no first wrong word was held."""
-    return c["cls"] == "transient" and c.get("map") == "counter"
-
-
-def retrigger(fail_bdfs, caps):
-    """Step 3: the post-run pinpoint after a capture. 'skip' when every failing chip has an attributed capture (see
-    attributed()) and none recomputed wrong (the capture is the attribution; a fault that does not come back would only
-    spend the pinpoint's budget), 'norepeat' when every failing chip has one (or only counter-mapped transients) and
-    some reproduce (the splits still run, the repeat split is the capture's recompute), 'transient' when the failing
-    chips not attributed have only counter-mapped transients and none recomputed wrong (the dram and rw splits: where
-    words change after the write), '' otherwise (the pinpoint as before): a chip with other
-    unattributed captures keeps the full pinpoint, its only attribution path."""
-    fail_bdfs = {b.lower() for b in fail_bdfs}
-    caps = {b: caps.get(b) or [] for b in fail_bdfs}
-    att = {b: [c for c in caps[b] if attributed(c)] for b in fail_bdfs}
-    rest = [b for b in fail_bdfs if not att[b]]
-    if not fail_bdfs or not all(caps[b] and all(counter_transient(c) for c in caps[b]) for b in rest):
-        return ""
-    if any(c["recompute"] == "fail" for b in fail_bdfs for c in att[b] or caps[b]):
-        return "norepeat"
-    return "transient" if rest else "skip"

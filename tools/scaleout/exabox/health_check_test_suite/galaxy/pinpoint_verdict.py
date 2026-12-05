@@ -9,12 +9,7 @@ The pinpoint runs only after a NUMERIC FAIL: a separate step opens the mesh agai
 splits that tell the failing chip's parts apart and writes a result JSON; this file turns that JSON into the lines. Never changes a
 run's result: exit 0 always.
 
-  pinpoint_verdict.py targets <numeric.txt> [<c7 report.txt>]       one line per failing chip: <bdf> <tray> <c4> <parts>
   pinpoint_verdict.py report <numeric.txt> <c7 report> <result.json> [<why not complete>]
-  pinpoint_verdict.py capture <numeric.txt> <c7 report> [<result.json>]   the in-run captures (NUMERIC-CAPTURE
-      lines of the chunk reports) merged into result.json ("captures"); prints the pinpoint's re-trigger: skip (every
-      failing chip captured, none recomputed wrong), norepeat (all captured, some reproduce: no repeat split), transient
-      (the chips not attributed only counter-mapped transients: the dram and rw splits) or nothing
 
 Lines (no 'NUMERIC FAIL' and no UBB number, so numeric_report.py's readers, fl_report and host-numeric-count skip them):
   NUMERIC-PINPOINT <BDF> tray N component=<compute core (X,Y) of the GXxGY grid, element (R,C) ... | dram ch X bank X |
@@ -64,7 +59,6 @@ import sys
 # the sibling programs, also when run or imported through a link
 sys.path.append(os.path.dirname(os.path.realpath(__file__)))
 
-import numeric_capture as nc  # standard library only too
 from chunk_sched import tray_of  # noqa: E402  the one tray_of, bus & 0xF0 -> tray 1-4
 
 BDF = r"(?:[0-9a-f]{4}:)?([0-9a-f]{2}:[0-9a-f]{2}\.[0-7])"
@@ -561,8 +555,7 @@ def report(numeric_lines, c7_lines, res, why=""):
     tg = targets(numeric_lines, c7_lines)
     res = res if isinstance(res, dict) else {}
     chips = res.get("chips") or {}
-    caps = nc.parse(sum((v for v in (res.get("captures") or {}).values()), []))
-    out = [c["line"] for b in sorted(caps) for c in caps[b]]
+    out = []
     for bdf in sorted(set(tg) | set(chips), key=lambda b: (tray_of(b) or 9, b)):
         ch = chips.get(bdf) or {}
         tray = (tg.get(bdf) or {}).get("tray") or ch.get("tray") or tray_of(bdf) or "?"
@@ -578,12 +571,6 @@ def report(numeric_lines, c7_lines, res, why=""):
             v = f"{label(comp, detail, ch)} ({split} {k})"
             if comp.startswith(CONC_PFX):
                 v += f"; {wx_note(ch)}"
-        elif caps.get(bdf):
-            c = caps[bdf][0]
-            v = (
-                f"captured in-run: {c['cls']}, recompute {c['recompute']} ({len(caps[bdf])} capture(s); "
-                "NUMERIC-CAPTURE lines)"
-            )
         elif not ch:
             v = "not run" + (f" ({why})" if why else " (no result for this chip)")
         else:
@@ -628,24 +615,7 @@ def main(argv):
         print(__doc__.strip())
         return 0
     try:
-        if argv[0] == "targets":
-            for bdf, t in sorted(targets(read_lines(argv[1]), read_lines(argv[2]) if len(argv) > 2 else []).items()):
-                print(bdf, t["tray"] or "?", int(t["c4"]), ",".join(sorted(t["parts"])) or "-")
-        elif argv[0] == "capture":
-            tg, caps = targets(read_lines(argv[1]), read_lines(argv[2])), nc.parse(read_lines(argv[2]))
-            if len(argv) > 3 and caps:
-                try:
-                    with open(argv[3]) as f:
-                        res = json.load(f)
-                except (OSError, ValueError):
-                    res = {}
-                res = res if isinstance(res, dict) else {}
-                res["captures"] = {b: [c["line"] for c in v] for b, v in caps.items()}
-                with open(argv[3] + ".tmp", "w") as f:
-                    json.dump(res, f, indent=1)
-                os.replace(argv[3] + ".tmp", argv[3])
-            print(nc.retrigger(tg, caps), flush=True)
-        elif argv[0] == "report":
+        if argv[0] == "report":
             try:
                 with open(argv[3]) as f:
                     res = json.load(f)
