@@ -49,6 +49,7 @@ import os
 import sys
 import time
 from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field, fields
 from fractions import Fraction
@@ -3118,6 +3119,13 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             refine = self._refine_schedulers()
             if refine is not None and self._warming:
                 refine = None  # warm-up runs no refine pass: its forwards are a job's dense ones
+            if refine is not None:
+                # The pass's noise hangs on the seed alone: a host thread draws it while the passes before it run.
+                beside = ThreadPoolExecutor(1, "h3_refine_noise")
+                refine_noise = beside.submit(
+                    self._refine_noise, seed, num_latent_frames, latent_height, latent_width, num_audio_latents
+                )
+                beside.shutdown(wait=False)  # the thread ends with the draw
             video_rows, audio_rows, scheduler, audio_scheduler, no_lowres = self._denoise_lowres(
                 transformer,
                 layout,
@@ -3168,9 +3176,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                     *refine,
                     seed,
                     num_latent_frames,
-                    latent_height,
-                    latent_width,
-                    num_audio_latents,
+                    refine_noise.result(),
                     condition_spec=condition_spec,
                     reference_kinds=reference_kinds,
                     keyframe_anchors=keyframe_anchors,
@@ -4102,27 +4108,16 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         audio_scheduler: MiniMaxH3Scheduler,
         seed: int,
         num_latent_frames: int,
-        latent_height: int,
-        latent_width: int,
-        num_audio_latents: int,
+        noise: tuple[torch.Tensor, torch.Tensor],
         **job,
     ) -> torch.Tensor:
         """The refine pass of `MINIMAX_H3_REFINE_STEPS` on its two schedules: the target rows go back to the grid's
-        first sigma under fresh noise and are denoised from there, at this size. Returns the video rows. The sound
-        stays the first pass's: the pass steps a copy of the audio rows. `job` is what `_denoise` takes of the job.
+        first sigma under fresh noise (`_refine_noise` of this `seed`) and are denoised from there, at this size.
+        Returns the video rows. The sound stays the first pass's: the pass steps a copy of the audio rows. `job` is
+        what `_denoise` takes of the job.
         """
         refine_seed = (seed + _REFINE_SEED_OFFSET) % 2**64
-        _, video_noise, audio_noise = draw_request_latents(
-            torch.Generator().manual_seed(refine_seed),
-            condition_latent_shapes=(),
-            latent_channels=self.vae_config.latent_channels,
-            num_latent_frames=num_latent_frames,
-            latent_height=latent_height,
-            latent_width=latent_width,
-            num_audio_latents=num_audio_latents,
-            audio_latent_channels=self.audio_config["latent_channels"],
-            patch_size=self.patch_size,
-        )
+        video_noise, audio_noise = noise
         audio_rows = audio_rows.clone()
         for rows, first, schedule, noise in (
             (video_rows, layout.num_condition_video_rows, scheduler, video_noise),
@@ -4145,6 +4140,23 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             **job,
         )
         return video_rows
+
+    def _refine_noise(
+        self, seed: int, num_latent_frames: int, latent_height: int, latent_width: int, num_audio_latents: int
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """The fresh noise of a refine pass, as video and audio rows: a request's draw at the seed plus 1000."""
+        _, video_noise, audio_noise = draw_request_latents(
+            torch.Generator().manual_seed((seed + _REFINE_SEED_OFFSET) % 2**64),
+            condition_latent_shapes=(),
+            latent_channels=self.vae_config.latent_channels,
+            num_latent_frames=num_latent_frames,
+            latent_height=latent_height,
+            latent_width=latent_width,
+            num_audio_latents=num_audio_latents,
+            audio_latent_channels=self.audio_config["latent_channels"],
+            patch_size=self.patch_size,
+        )
+        return video_noise, audio_noise
 
     def _learned_upscale(self, latents: torch.Tensor, size: tuple[int, int]) -> torch.Tensor:
         """`latents` at `size` (latent height, width) from the learned upscaler, which works on normalised latents."""

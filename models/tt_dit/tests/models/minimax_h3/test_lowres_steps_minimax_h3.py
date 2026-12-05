@@ -9,6 +9,7 @@ requests run them by default, and where the full-resolution stage then starts th
 
 import dataclasses
 import hashlib
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -307,11 +308,14 @@ def test_a_frame_job_runs_the_stage_on_its_lowres_condition_rows(monkeypatch, an
     assert result[2].num_inference_steps == scheduler.num_inference_steps - 2
 
 
-def _frame_request(monkeypatch, env, last_frame=False, seed=5, weights=None, size=(1344, 768), seconds=10, log=None):
+def _frame_request(
+    monkeypatch, env, last_frame=False, seed=5, weights=None, size=(1344, 768), seconds=10, log=None, in_stage=None
+):
     """A 10 s 4-forward 1344x768 request with a start frame (and a last one) through `__call__` on a stand-in model:
     the sizes each encode was given, the layout, rows and keyword arguments of each `_denoise` stage, and the
-    number of noise draws. `log` takes the pipeline's log lines. A request for the learned upscale runs in a process
-    that loaded the upscaler, on the 4x8 mesh."""
+    number of noise draws. `log` takes the pipeline's log lines, and `in_stage` is called in each stage with the
+    number of stages before it. A request for the learned upscale runs in a process that loaded the upscaler, on
+    the 4x8 mesh."""
     monkeypatch.setattr(ttnn, "using_distributed_env", lambda: False)
     for name in (LOWRES_STEPS_ENV, LOWRES_SCALE_ENV):
         monkeypatch.delenv(name, raising=False)
@@ -340,6 +344,8 @@ def _frame_request(monkeypatch, env, last_frame=False, seed=5, weights=None, siz
         return torch.cat(blocks)
 
     def denoise(transformer, layout, prompt, video, audio, *schedules, **kwargs):
+        if in_stage is not None:
+            in_stage(len(stages))
         stages.append((layout, video.clone(), kwargs | {"forwards": schedules[0].num_inference_steps}))
         return video, audio
 
@@ -434,6 +440,37 @@ def test_a_frame_request_runs_the_two_pass_recipe_as_one_request(monkeypatch, la
     # The second pass: the full-size layout and frames, on the upscaled latent.
     assert refine[2]["first_stage"] is True and refine[0].num_condition_video_rows == frames * 24 * 42
     assert refine[1].shape[0] == (frames + 72) * 24 * 42
+
+
+def test_the_refine_noise_is_drawn_on_the_host_while_the_first_pass_runs(monkeypatch):
+    """The refine pass's noise hangs on the seed alone. Its draw does not wait for the passes before it: a host
+    thread makes it while they hold the mesh, and the pass gets the rows the draw at the seed plus 1000 gives."""
+    monkeypatch.setattr(ttnn, "deallocate", lambda tensor: None)  # the prompt is a stand-in
+    drawn, threads, made, waited, passed = threading.Event(), [], [], [], []
+    draw, refine_pass = MiniMaxH3Pipeline._refine_noise, MiniMaxH3Pipeline._denoise_refine
+
+    def refine_noise(self, *args):
+        threads.append(threading.current_thread())
+        made.append(draw(self, *args))
+        drawn.set()
+        return made[0]
+
+    def denoise_refine(self, *args, **job):
+        passed.append(args[-1])
+        return refine_pass(self, *args, **job)
+
+    monkeypatch.setattr(MiniMaxH3Pipeline, "_refine_noise", refine_noise)
+    monkeypatch.setattr(MiniMaxH3Pipeline, "_denoise_refine", denoise_refine)
+    asked = {LOWRES_STEPS_ENV: "4", LOWRES_SCALE_ENV: "2/3", REFINE_STEPS_ENV: "3"}
+    # The first pass (stage 0) waits for the draw: one made only after it, on this thread, never comes.
+    in_stage = lambda before: before or waited.append(drawn.wait(60))
+    _encoded, stages, _draws = _frame_request(monkeypatch, asked, seed=5, in_stage=in_stage)
+
+    assert waited == [True] and len(stages) == 3
+    assert len(threads) == 1 and threads[0] is not threading.current_thread()
+    assert passed == made
+    noise = torch.randn((1, CHANNELS, 72, 48, 84), generator=torch.Generator().manual_seed(1005))
+    assert torch.equal(made[0][0], patchify_video_latents(noise, PATCH))
 
 
 RECIPE = {LOWRES_SCALE_ENV: "2/3", LOWRES_UPSCALE_ENV: "learned", REFINE_STEPS_ENV: "3"}  # and its forwards
@@ -578,9 +615,8 @@ def test_the_refine_pass_renoises_the_target_rows_and_leaves_the_sound_alone(mon
     video = torch.ones((first + FRAMES * (HEIGHT // 2) * (WIDTH // 2), CHANNELS * 4))
     audio = torch.zeros((AUDIO_LATENTS * MINIMAX_H3_AUDIO_CHANNELS, 3))
     refine = pipeline._refine_schedulers()
-    result = pipeline._denoise_refine(
-        "transformer", layout, "prompt", video, audio, *refine, 42, FRAMES, HEIGHT, WIDTH, AUDIO_LATENTS
-    )
+    noise = pipeline._refine_noise(42, FRAMES, HEIGHT, WIDTH, AUDIO_LATENTS)
+    result = pipeline._denoise_refine("transformer", layout, "prompt", video, audio, *refine, 42, FRAMES, noise)
 
     _layout_, prompt, start, scheduler, audio_scheduler, _pdd, kwargs = calls[0]
     assert len(calls) == 1 and kwargs["first_stage"] is True and prompt == "prompt"
