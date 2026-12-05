@@ -50,8 +50,8 @@ def main():
         qls = [L for L in range(a.layers) if L in PF.QSA_LAYERS]
         st = DeviceState(mesh, B=2, max_ctx=4096, layers=qls)
         qsa = QsaPrefill(mesh, st, layers=qls) if qls else None
-        pf = PF.Prefill(mesh, layers=range(a.layers), head=False, qsa=qsa)
-        pfb = PF.Prefill(mesh, layers=range(a.layers), head=False, qsa=qsa, buckets=(128, 512, 2048))
+        pf = PF.Prefill(mesh, layers=range(a.layers), head=True, qsa=qsa)  # embedding (no stream) + warm()'s logits
+        pfb = PF.Prefill(mesh, layers=range(a.layers), head=True, qsa=qsa, buckets=(128, 512, 2048))
         ids = ids_all[: a.N]
         # (1) padded to the 2048 bucket == ROWQ padding (1024 rows)
         ra, rb = {}, {}
