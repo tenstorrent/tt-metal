@@ -92,8 +92,8 @@ Router make_intermesh_router(FabricNodeId peer_node) {
 
 L1At<uint32_t> word_at(uint32_t address) { return register_l1_region<uint32_t>(address); }
 
-content::L1 ring_buffer_at(uint32_t address, uint32_t num_slots) {
-    return register_l1_region<LowLatencyPacketHeaderT<0>>(address, num_slots, 0x1000);
+RingBuffer ring_buffer_at(uint32_t address, uint32_t num_slots) {
+    return register_ring_buffer<LowLatencyPacketHeaderT<0>>(address, num_slots, 0x1000);
 }
 
 content::StreamReg stream_reg_at(uint32_t stream_id, uint32_t address, StreamRegisterRole role) {

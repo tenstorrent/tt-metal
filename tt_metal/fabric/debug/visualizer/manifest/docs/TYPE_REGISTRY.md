@@ -183,7 +183,7 @@ or from several arguments, and registers them with it:
 ```cpp
 // describe_ring_buffer: the channel's allocation entry's address and slot count, and the slot size, typed as the header
 // visit_packet_header_type picks for the run.
-register_l1_region<Header>(address, num_slots, slot_size);
+register_ring_buffer<Header>(address, num_slots, slot_size);
 ```
 
 ### 3. Describe, from the architecture
@@ -244,8 +244,8 @@ bool visit_registered_type(std::string_view name, OnType&& on_type);
 The regions to read come from `fabric_manifest_regions.hpp`. `for_each_router_region` calls its function for every L1
 region and stream register a router names, with the region's path below the router's node in a `PER_ROUTER` manifest,
 such as `fields/erisc0/edm_status` or `channels/senders/vc0/ch1/ring_buffer`. Each region comes as the model holds it:
-an `L1At<T>` or `StreamReg<T>`, so a reader knows `T` when it compiles, or a `content::L1` for a ring buffer, whose
-header type the run picks. `for_each_arch_area` does the same for the areas in `arch.l1_areas`, which every router core
+an `L1At<T>` or `StreamReg<T>`, so a reader knows `T` when it compiles, or a `RingBuffer` for a ring buffer, whose
+header type the run picks and whose `type` names it. `for_each_arch_area` does the same for the areas in `arch.l1_areas`, which every router core
 has its own copy of. Capture collects each router's stream registers through `for_each_router_region` too, so capture
 and decode agree on which regions a router has.
 

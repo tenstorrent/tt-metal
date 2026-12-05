@@ -25,7 +25,7 @@ namespace tt::tt_fabric::manifest {
 L1At<uint32_t> word_at(uint32_t address);
 
 // A channel's ring buffer of `num_slots` slots, each starting with the run's packet header.
-content::L1 ring_buffer_at(uint32_t address, uint32_t num_slots);
+RingBuffer ring_buffer_at(uint32_t address, uint32_t num_slots);
 
 // A uint32_t stream register with `role`, as the stream assignment gives a channel's or edge's.
 content::StreamReg stream_reg_at(uint32_t stream_id, uint32_t address, StreamRegisterRole role);

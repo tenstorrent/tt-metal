@@ -319,15 +319,15 @@ manifest::L1CreditCounters describe_credit_counters(const RouterDescribeContext&
 
 // A channel's packet slots, each `slot_size` bytes, or none when it has no slots. Each slot starts with the run's
 // packet header, and the payload after it is left as raw bytes.
-std::optional<manifest::content::L1> describe_ring_buffer(
+std::optional<manifest::RingBuffer> describe_ring_buffer(
     const PacketHeaderConfig& packet_header_config, size_t address, size_t num_slots, size_t slot_size) {
     if (num_slots == 0) {
         return std::nullopt;
     }
-    // The header type is the run's, known only at run time, so the region is held untyped.
+    // The header type is the run's, known only at run time, so the model holds it as a RingBuffer.
     return visit_packet_header_type(
-        packet_header_config, [&]<typename Header>(std::type_identity<Header>) -> manifest::content::L1 {
-        return manifest::register_l1_region<Header>(
+        packet_header_config, [&]<typename Header>(std::type_identity<Header>) -> manifest::RingBuffer {
+        return manifest::register_ring_buffer<Header>(
             static_cast<uint32_t>(address), static_cast<uint32_t>(num_slots), static_cast<uint32_t>(slot_size));
     });
 }
