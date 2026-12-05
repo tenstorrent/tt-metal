@@ -76,6 +76,8 @@ def rows(win, pooled=True):
     n = len(s) - (T0 + 1)
     t = np.arange(T0 + 1, len(s))
     f = float(s[T0 + 1:].mean())
+    if f == 0:      # a window with no change at all (a clip decoded for the other window only): no ratios to take
+        return {"frames": int(len(s)), "F": 0.0, "empty": True}
     w32 = win[T0:].astype(np.float32)
     d = w32[1:] - w32[:-1]
     first = float(np.abs(d - d.mean((1, 2), keepdims=True)).mean())     # first.py's own line
