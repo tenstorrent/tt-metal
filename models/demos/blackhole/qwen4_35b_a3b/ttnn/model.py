@@ -582,11 +582,37 @@ def host_gather(payloads: Sequence[Any], seam: Seam):
     ]
 
 
+def lockstep_stage(
+    models: Sequence[Qwen4Model], stage_index: int, ctxs, reduce=host_sum_reduce, gather=host_gather
+) -> None:
+    """Drive stage ``stage_index`` of K slice models in parallel; at every seam the K payloads go through ``reduce`` / ``gather`` and each
+    model gets its own result back."""
+    gens = [m._stage_body(m.stages[stage_index], c) for m, c in zip(models, ctxs)]
+    vals = [None] * len(gens)
+    while True:
+        seams = []
+        for g, v in zip(gens, vals):
+            try:
+                seams.append(g.send(v))
+            except StopIteration:
+                seams.append(None)
+        done = [s is None for s in seams]
+        if all(done):
+            return
+        if any(done):
+            raise RuntimeError(
+                f"slice models diverged: {sum(done)} of {len(done)} stages ended while the others hit a seam"
+            )
+        kinds = {(s.kind, s.layer, s.block) for s in seams}
+        if len(kinds) != 1:
+            raise RuntimeError(f"slice models diverged at a seam: {kinds}")
+        vals = (reduce if seams[0].kind == "allreduce" else gather)([s.payload for s in seams], seams[0])
+
+
 def lockstep_step(
     models: Sequence[Qwen4Model], token_ids, pos: int, reduce=host_sum_reduce, gather=host_gather
 ) -> list[StepResult]:
-    """Advance K slice models one decode step together (eager). Each model's ``_stage_body`` is driven in parallel; at every seam the K
-    payloads go through ``reduce`` / ``gather`` and each model gets its own result back."""
+    """Advance K slice models one decode step together (eager) through ``lockstep_stage`` for every stage."""
     t0 = time.perf_counter()
     tokens = torch.as_tensor(token_ids, dtype=torch.int64).reshape(-1)
     ctxs = [phases(m.cfg, pos) for m in models]
@@ -596,26 +622,7 @@ def lockstep_step(
         if m.uses_ple:
             m._feed_ple(tokens)
     for st_i in range(len(models[0].stages)):
-        gens = [m._stage_body(m.stages[st_i], c) for m, c in zip(models, ctxs)]
-        vals = [None] * len(gens)
-        while True:
-            seams = []
-            for g, v in zip(gens, vals):
-                try:
-                    seams.append(g.send(v))
-                except StopIteration:
-                    seams.append(None)
-            done = [s is None for s in seams]
-            if all(done):
-                break
-            if any(done):
-                raise RuntimeError(
-                    f"slice models diverged: {sum(done)} of {len(done)} stages ended while the others hit a seam"
-                )
-            kinds = {(s.kind, s.layer, s.block) for s in seams}
-            if len(kinds) != 1:
-                raise RuntimeError(f"slice models diverged at a seam: {kinds}")
-            vals = (reduce if seams[0].kind == "allreduce" else gather)([s.payload for s in seams], seams[0])
+        lockstep_stage(models, st_i, ctxs, reduce, gather)
     results = []
     for m in models:
         out = m.parts.read_tokens(m.token_row, m._cand, m.chip)
