@@ -1,0 +1,121 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
+# SPDX-License-Identifier: Apache-2.0
+
+"""No-device consistency of the ``gdn_step2`` host wrapper with its three kernels (WP1, b2-gdn/WP1_DESIGN.md): the CB id tables, the
+reader / writer argument orders and the L1 budget.  The kernels cannot run before the sync audit, so these catch the transcription
+errors a device run would otherwise find as a hang."""
+
+import re
+from pathlib import Path
+
+import pytest
+
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import gdn_step2 as g
+
+KERNELS = Path(g.__file__).parent / "kernels"
+SOURCES = {name: (KERNELS / f"{name}.cpp").read_text() for name in ("reader", "writer", "compute")}
+
+
+def numeric_cb_ids(text):
+    """name -> id of every ``cb_xxx = N`` of the kernel's constexpr declarations."""
+    return {m.group(1): int(m.group(2)) for m in re.finditer(r"\b(cb_\w+)\s*=\s*(\d+)\b", text)}
+
+
+def python_ids():
+    """CB id -> (dtype, tiles per push unit) the host allocates (alias views and the split ids included)."""
+    ids = {i: d for i, d, _ in (*g.ROW_CBS, *g.ROW_B_CBS)}
+    ids.update({g.CB_SEL_R: g.UINT32, g.CB_SEL_W: g.UINT32})
+    for view in (g.CB_STATE, g.CB_SMM, g.CB_STATE_B, g.CB_SMM_B, g.CB_SNEW, g.CB_OUTS, g.CB_SNEW_B, g.CB_OUTS_B, g.CB_S1C, g.CB_S1C_B,
+                 g.CB_SNEW2, g.CB_OUTS2, g.CB_SNEW2_B, g.CB_OUTS2_B):  # fmt: skip
+        ids[view] = g.FP32
+    return ids
+
+
+def test_same_name_same_id_in_all_kernels():
+    seen = {}
+    for kernel, text in SOURCES.items():
+        for name, number in numeric_cb_ids(text).items():
+            assert seen.setdefault(name, number) == number, f"{kernel}: {name} = {number}, elsewhere {seen[name]}"
+
+
+def test_every_kernel_cb_is_allocated_and_ids_are_unique():
+    allocated = python_ids()
+    by_id = {}
+    for kernel, text in SOURCES.items():
+        for name, number in numeric_cb_ids(text).items():
+            assert number in allocated, f"{kernel}: {name} = {number} is not allocated by the host"
+            by_id.setdefault(number, set()).add(name)
+    assert all(len(names) == 1 for names in by_id.values()), by_id
+    assert max(allocated) < 64
+
+
+def test_compute_cb_roles_match_the_host_names():
+    compute = numeric_cb_ids(SOURCES["compute"])
+    host = {
+        "cb_state": g.CB_STATE, "cb_smm": g.CB_SMM, "cb_stateb": g.CB_STATE_B, "cb_smmb": g.CB_SMM_B, "cb_snew": g.CB_SNEW,
+        "cb_outs": g.CB_OUTS, "cb_snewb": g.CB_SNEW_B, "cb_outsb": g.CB_OUTS_B, "cb_s1c": g.CB_S1C, "cb_s1cb": g.CB_S1C_B,
+        "cb_snew2": g.CB_SNEW2, "cb_outs2": g.CB_OUTS2, "cb_snew2b": g.CB_SNEW2_B, "cb_outs2b": g.CB_OUTS2_B,
+    }  # fmt: skip
+    for name, number in host.items():
+        assert compute[name] == number, name
+    assert numeric_cb_ids(SOURCES["reader"])["cb_selr"] == g.CB_SEL_R
+    assert numeric_cb_ids(SOURCES["writer"])["cb_selw"] == g.CB_SEL_W
+
+
+def test_row_b_tables_mirror_row_a():
+    """Every row-B CB has its row-A twin of the same dtype (the kernels run the same ops on them) and pages >= the twin's use."""
+    twin = {40: 0, 41: 11, 42: 15, 43: 16, 44: 17, 45: 3, 46: 4, 47: 29, 48: 19, 49: 18, 50: 30, 51: 31, 52: 26}
+    row_a = {i: (d, p) for i, d, p in g.ROW_CBS}
+    for index, dtype, pages in g.ROW_B_CBS:
+        assert row_a[twin[index]][0] == dtype, index
+        assert pages == row_a[twin[index]][1], index
+
+
+def kernel_arg_names(text):
+    return re.findall(r"const uint32_t (\w+) = get_arg_val<uint32_t>\(arg\+\+\);", text)
+
+
+def kernel_accessors(text):
+    return re.findall(r"constexpr auto (\w+)_args = TensorAccessorArgs<", text)
+
+
+@pytest.mark.parametrize(
+    "kernel,tensors,scalars",
+    [("reader", g.READER_TENSOR_ARGS, g.READER_SCALAR_ARGS), ("writer", g.WRITER_TENSOR_ARGS, g.WRITER_SCALAR_ARGS)],
+)
+def test_argument_order(kernel, tensors, scalars):
+    text = SOURCES[kernel]
+    expected = [f"{t}_addr" for t in tensors] + list(scalars)
+    names = kernel_arg_names(text)
+    assert names[: len(expected)] == expected
+    assert names[len(expected) :] == ["lane", "head"]  # then the (lane, head) pairs, read in the item loop
+    assert kernel_accessors(text) == list(tensors)
+
+
+def test_compute_runtime_args():
+    text = SOURCES["compute"]
+    assert re.findall(r"get_arg_val<uint32_t>\((\d)\)", text) == ["0", "1", "2"]
+
+
+def test_defines_cover_the_kernels_requirements():
+    needed = set()
+    for text in SOURCES.values():
+        needed |= set(re.findall(r"#error \"[^\"]*?-D(GDN_\w+)", text))
+        needed |= set(re.findall(r"-D(GDN_\w+)", "".join(re.findall(r"#error \"[^\"]*\"", text))))
+    assert {"GDN_STATE_CHUNK", "GDN_VALUE_HEADS", "GDN_QK_HEADS", "GDN_CONV_AHEAD"} <= needed
+    provided = {"GDN_VALUE_HEADS", "GDN_QK_HEADS", "GDN_STATE_CHUNK", "GDN_CONV_AHEAD"}
+    assert needed <= provided
+
+
+def test_fp32_copy_cbs_are_fp32_cbs_of_the_kernel():
+    ids = python_ids()
+    assert all(ids[i] == g.FP32 for i in g.FP32_COPY_CBS)
+    assert (
+        g.CB_S1C in g.FP32_COPY_CBS and 48 in g.FP32_COPY_CBS and 49 in g.FP32_COPY_CBS
+    )  # S1 copy view, decay2 / beta2
+
+
+def test_l1_budget():
+    """The configuration as written fits one core standalone; the 40-layer model needs the trim of WP1_DESIGN.md section 8 first."""
+    assert g.l1_bytes() < 1_000_000
+    assert g.l1_bytes() > g.MODEL_L1_BUDGET, "update WP1_DESIGN.md section 8: the as-written config now fits the model"
