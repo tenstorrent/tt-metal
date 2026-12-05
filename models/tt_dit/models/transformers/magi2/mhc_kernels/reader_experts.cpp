@@ -319,12 +319,24 @@ void kernel_main() {
                 pin = true;
             }
 #endif
-            if (pin && pme < EX_NCORES) {
+            uint32_t pn = EX_NCORES;
+#if EX_STAG == 3
+            // ringx stag 3: core classes too. Deal k (odd: class-A experts' windows) is planned over the odd cores,
+            // even deals (class-B experts) over the even cores, the last deal over all: each core class has two hop
+            // times per window, so its units hold ~2 hops of an expert's rows (half the weight reads per row)
+            if (k != EX_NPLAN - 1) {
+                const uint32_t cls = k & 1;
+                pin = pin && (pme & 1) == cls;
+                pn = (EX_NCORES + 1 - cls) / 2;
+                pme = pme / 2;
+            }
+#endif
+            if (pin && pme < pn) {
 #if EX_FASTPLAN  // a70: one deal pass per hop, no budget search (EX_FASTPLAN - 1 slack row tiles)
-                hunits = experts_plan::make_plan_fast(hc, EX_G, EX_N, EX_MTMAX, EX_WCOST, EX_NCORES, pme,
+                hunits = experts_plan::make_plan_fast(hc, EX_G, EX_N, EX_MTMAX, EX_WCOST, pn, pme,
                                                       EX_FASTPLAN - 1, hp + 1);
 #else
-                hunits = experts_plan::make_plan(hc, EX_G, EX_N, EX_MTMAX, EX_WCOST, EX_NCORES, pme, hp + 1);
+                hunits = experts_plan::make_plan(hc, EX_G, EX_N, EX_MTMAX, EX_WCOST, pn, pme, hp + 1);
 #endif
             }
             ASSERT(hunits <= EX_PLAN_CAP);

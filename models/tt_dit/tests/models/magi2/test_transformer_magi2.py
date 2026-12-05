@@ -416,8 +416,9 @@ def test_moe_r2(mesh_device):
             moe_ring.MR["mlast"] = int(rep in (24, 25, 27))  # (24: g170, 25: per hop; accumulators end at the owner)
             moe_ring.MR["cfid"] = 2 if rep in (26, 27) else 4  # (26: g170, 27: g170 + k1; combine at HiFi2)
             moe_ring.MR["dyn"] = int(rep in (28, 29))  # (28: g170, 29: per hop; items in arrival order, bitwise)
-            moe_ring.MR["stag"] = {30: 1, 31: 2}.get(rep, 0)  # (ringx 30 / 31: separate cores, staggered windows v1 / v2)
-            if rep in (30, 31):
+            moe_ring.MR["stag"] = {30: 1, 31: 2, 32: 3, 33: 3}.get(rep, 0)  # (ringx 30-33: stag v1 / v2 / core classes)
+            moe_ring.MR["wcost"] = 12 if rep == 33 else 0  # (33: whole-expert units)
+            if rep in (30, 31, 32, 33):
                 moe_ring.MR["merged"], moe_ring.MR["prow0"], moe_ring.MR["pslow"], moe_ring.MR["crows"] = 0, 0, 0, 0
                 moe_ring.MR["hopg"] = 0xFE
             if rep in (28, 29):
@@ -448,7 +449,7 @@ def test_moe_r2(mesh_device):
             rel = float(((a - b).pow(2).mean().sqrt() / b.std()).item())
             logger.info(f"a70 moe_ring call {rep} (parts {moe_ring.MR['parts']}, fast {moe_ring.MR['fast']}, split {moe_ring.MR['split']}, hopg {moe_ring.MR['hopg']:#x}, merged {moe_ring.MR['merged']}): max "
                         f"|mring - r2| {float((a - b).abs().max())}, PCC {pcc:.7f}, RMSE/std {rel:.5f}")  # fmt: skip
-            check("moe_r2_mring", out_mr, given, pcc=BF16_PCC, rmse=BF16_RMSE, tokens=tok.n)
+            check("moe_r2_mring", out_mr, given, pcc=BF16_PCC, rmse=MOE_RMSE, tokens=tok.n)  # (ringx: r2's bar)
             assert pcc >= 0.9999 and rel <= 0.01, (pcc, rel)
             if not (moe_ring.MR["psplit"] or moe_ring.MR["mlast"] or moe_ring.MR["cfid"] != 4):  # (not bitwise)
                 outs_mr.append(out_mr)
@@ -458,7 +459,7 @@ def test_moe_r2(mesh_device):
         moe_ring.MR["hopg"], moe_ring.MR["merged"], moe_ring.MR["lag"] = hopg_mr0, merged_mr0, 1
         moe_ring.MR["prow0"], moe_ring.MR["pslow"], moe_ring.MR["cbuf"], moe_ring.MR["crows"] = 0, 0, 1, 0
         moe_ring.MR["psplit"], moe_ring.MR["rsplit"], moe_ring.MR["mlast"], moe_ring.MR["cfid"] = 0, 0, 0, 4
-        moe_ring.MR["dyn"], moe_ring.MR["stag"] = 0, 0
+        moe_ring.MR["dyn"], moe_ring.MR["stag"], moe_ring.MR["wcost"] = 0, 0, 0
         if os.environ.get("MAGI2_R2_TEST_MRING_ONLY", "0") == "1":
             return
         # a67: x untilized before the all-gather (row-major gather, 1 or 4 rows per page) and the fast scan / combine
