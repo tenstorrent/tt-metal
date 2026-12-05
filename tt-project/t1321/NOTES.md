@@ -1,4 +1,4 @@
-# Task 1321 notes (state at 06:50 PST 12-05, run 4838)
+# Task 1321 notes (state at 07:58 PST 12-05, run 4864: finished)
 
 ## Done
 - RULE-PIN.txt (sha256 87d39df8551d...), written before any clip. Never rewrite.
@@ -35,16 +35,23 @@
 - Expected job time from script start: 56 s to the miss line, about 153 s convert, 41 s other loads, 156 s first clip,
   12.4 s each for clips 2 and 3: about 435 s; a clip may start until 530 s. Job cap of the task: 4, used 2 (733, 739).
 
+## Finished (run 4864, 07:58 PST 12-05)
+- blx04 job 757 (v1.2 from the CPU-merged state, no leaf written): completed, exit 0, 06:44-07:30 PST; three clips
+  from the same start noise as v1.3 (noise sha256 equal on seeds 44, 42, 43). Warm clip 11.5 / 11.1 s, first clip
+  30.1 s, load 191 s. Job cap of the task: 4, used 3 (733, 739, 757).
+- Verdicts by RULE-PIN.txt on three seeds (decide3.txt): 1 the pin stays (0 of 3 votes, part b fails); 2 'a rendered
+  frame 0, which we replace by the picture' (within 10% on 3 of 3); 3 v1.2 is softer on 3 of 3 (detail -19% / -23% /
+  -32%, fur -20% / -23% / -38%), v1.3 stays. VBench not run (the rule asks for it only on 'sharper').
+- v1.2 on our stack reads like Console (mean detail of frames 8, 24, 120 at Console's recipe 1.41 / 1.26 / 1.29
+  against 1.44 / 1.43 / 1.40): the adapter file separates ours from Console after the first frames.
+- AI look at the 2x fur crops of all three seeds with the v1.2 row. No person has looked.
+- V12.md (prose of point 6), mkanswer1321.py (figures of point 6 from the rows), ANSWER.md (the chat answer, final).
+- Removed: /home/smarton/fasth3/data/t1321/merged-v12 (62 G; its merged.json kept as merged-v12.json here; ledger
+  entry 7382 closed) and the temp files under /home/smarton/fasth3/data/t1321/tmp. Ledger entry 7365 (the data
+  folder: tree copy, frames, clips) stays open until 12-12.
+- Step 0 was answered by run 4837 (update of 06:50 PST); one line in the answer.
+- Order o497 (message id 3231, 'fix everything'): nothing changed in this task for it; it measures and reports only.
+
 ## Next step
-- v12m rc 0: read the v12 rows in decide3.txt (decisions 2 and 3), look at page3/s*/ (the v1.2 column and crops),
-  VBench through fasth3-score only if v1.2 reads 'sharper'; write V12.md (point 6, with the seconds per clip from
-  out/lxh12/renders.jsonl), remake ANSWER.md, remove /home/smarton/fasth3/data/t1321/merged-v12 (look first; close
-  ledger entry 7382), final result.json with `message` = ANSWER.md and all 13 cells.
-- rc 22: read tt-project/t1321/v12.log, v12.results and the job's run.log (last 20 lines, first error line). If the two
-  jobs could not keep three clips, name the missing v12 cells unrunnable with the log lines and answer decisions 2
-  and 3 from the seeds that exist, or for v1.3 only (the rule's last line). Never a longer job.
-- rc 21 or 23: read the detached logs (state/runs/4838/premerge1321.log, v12m.log); fix on the CPU, relaunch v12m.
-- Then remove own temp files (/home/smarton/fasth3/data/t1321/tmp/chk.jsonl, du-all*.txt, edit12.py, edit12b.py,
-  edit_mk.py, ANSWER.new, premerge-home) after looking, `tp-commit`, `ttp obligation receipt o496`.
-- For the coordinator update of 06:30 PST (order o496, message id 3206): nothing in this task's plan conflicts with
-  it; the task keeps its Console benchmark part and the v1.2 arm was restructured rather than dropped.
+- None. Open for others: the still mouth outline over frames 1-4 from the pin's 8-frame hand-off (a shorter hand-off
+  is sulphur's change; a follow-up in the hand-off of run 4864).

@@ -32,12 +32,12 @@ def line(name, label, k="D"):
     ds = " ".join(f"{r['export'][f][k]:.2f}" for f in FR)
     s = r["export"]["8"][k] / r["export"]["0"][k]
     if k != "D":
-        return f"{name:<26}{ds} | {s:.2f} |"
+        return f"{name:<28}{ds} | {s:.2f} |"
     p = r.get("P") or {}
     f0 = f"{r['export']['0']['L']:+.2f} {p.get('pcc', float('nan')):.4f} {p.get('psnr', float('nan')):5.2f}"
     fl = r["F"]
     m = r["mean_8_24_120"]
-    return (f"{name:<26}{ds} | {s:.2f} | {f0} | {fl['0-24']['text']:.2f} {fl['0-24']['leaves']:.2f} | "
+    return (f"{name:<28}{ds} | {s:.2f} | {f0} | {fl['0-24']['text']:.2f} {fl['0-24']['leaves']:.2f} | "
             f"{fl['all']['text']:.2f} {fl['all']['leaves']:.2f} | {m['D']:.2f} {m['Hfur']:.2f}")
 
 
@@ -76,18 +76,42 @@ w(f"4. Against the complaint that ours is blurrier than Console: on this scene i
   f"{three(lambda s: format(m16(f'console-s{s}'), '.2f'))}. Console reads higher only at the start, where ours shows the picture and the hand-off: with the "
   f"margin out at frame 0 only ({three(lambda s: format(d(f'console-s{s}', '0', 'D16'), '.2f'))} against "
   f"{three(lambda s: format(d(f'served-s{s}', '0', 'D16'), '.2f'))}); whole frame also at frame 1, and up to frame 8 on "
-  f"seed 44. One scene, three seeds.")
+  f"seed 44. My Console rows at MARGIN=16 average over the seeds to the chat's blur line ("
+  f"{' / '.join(format(sum(d(f'console-s{s}', f, 'D16') for s in SEEDS) / len(SEEDS), '.2f') for f in ('8', '24', '120'))} "
+  f"at frames 8 / 24 / 120); ours as served is above it at each of these frames on every seed (lowest "
+  f"{' / '.join(format(min(d(f'served-s{s}', f, 'D16') for s in SEEDS), '.2f') for f in ('8', '24', '120'))}). "
+  f"One scene, three seeds.")
 w("5. Speed: 11.3-11.5 s on the device per warm clip (blx04 job 733: 4 forwards 9.3-9.5 s, VAE decode 1.3 s, audio 0.4 s; "
   "no export or upload in it), 155.6 s for a process's first clip with its set-up, 127.4 s model load. Console: 22 s from "
   "submit to done (the figure I was given; a wider span than ours).")
-if V12:
-    w("6. Adapter v1.2 against v1.3: " + V12)
+if HAS12:
+    def mm(label, k="D"):
+        return rows[label]["mean_8_24_120"][k]
+
+    def below(k):
+        return three(lambda s: format(100 * (mm(f"v12-s{s}-raw", k) / mm(f"v13-s{s}-raw", k) - 1), "+.0f") + "%")
+
+    def fl(label):
+        return three(lambda s: format(rows[label.format(s=s)]["F"]["all"]["text"], ".2f"))
+
+    w(f"6. Adapter v1.2 (Console's file) against v1.3, on our stack from the same start noise: v1.3 stays. By the rule v1.2 is "
+      f"softer on 3 of 3 seeds. Mean detail of frames 8, 24, 120: {three(lambda s: format(mm(f'v12-s{s}-raw'), '.2f'))} "
+      f"against v1.3's {three(lambda s: format(mm(f'v13-s{s}-raw'), '.2f'))} ({below('D')}); hair-scale detail in the fur "
+      f"window {three(lambda s: format(mm(f'v12-s{s}-raw', 'Hfur'), '.2f'))} against "
+      f"{three(lambda s: format(mm(f'v13-s{s}-raw', 'Hfur'), '.2f'))} ({below('Hfur')}). Raw exports, MARGIN=0; detail reads "
+      f"the same within 0.02 at MARGIN=16. With v1.2 our stack reads like Console: at Console's export recipe "
+      f"{three(lambda s: format(mm(f'v12-s{s}-raw23sf'), '.2f'))} against Console's "
+      f"{three(lambda s: format(mm(f'console-s{s}'), '.2f'))} at MARGIN=0, and "
+      f"{three(lambda s: format(m16(f'v12-s{s}-raw23sf'), '.2f'))} against "
+      f"{three(lambda s: format(m16(f'console-s{s}'), '.2f'))} at MARGIN=16. Its flicker is near Console's too, most clearly on seed 43 "
+      f"(text window, whole clip: v1.2 {fl('v12-s{s}-raw')}, Console {fl('console-s{s}')}, v1.3 {fl('v13-s{s}-raw')}). So the "
+      f"adapter file is what separates our clips from Console's after the first frames, and v1.3 is the sharper of the two. "
+      + (V12 or ""))
 else:
-    w("6. Adapter v1.2 (Console's file) against v1.3 on our stack: not rendered yet. Its weights must first be converted for "
-      "the device (blx04 job 739, in line), then one render job follows; the rows and the answer come with it.")
+    w("6. Adapter v1.2 (Console's file) against v1.3 on our stack: not rendered yet.")
 w("")
 w("**Who looked:** an AI (this task's worker), at the page's 2x fur crops of frames 0, 1, 2, 4, 8 and 0, 8, 24, 120 on all "
-  "three seeds. No person has looked.")
+  "three seeds, the v1.2 row with them. No person has looked.")
 w("")
 w("**Rows**")
 w("Columns: detail at frames 0 1 4 8 24 120 | frame 8 over frame 0 | frame 0: level offset (grey levels), PCC, PSNR dB | "
@@ -124,15 +148,18 @@ w("**The rule** (RULE-PIN.txt, written 03:30 PST 12-05 before any clip, sha256 8
   "is within 10% of Console's on 2 of 3 seeds: "
   f"{three(lambda s: format(100 * (d(f'v13-s{s}-raw23') / d(f'console-s{s}') - 1), '+.1f') + '%')}, 3 of 3. "
   "v1.2 is 'sharper' if mean detail and fur detail of frames 8, 24, 120 are each 10% above v1.3's on 2 of 3 seeds, and "
-  "'the better file to serve' only if flicker, level and VBench hold and a look finds no new artifact.")
+  "'the better file to serve' only if flicker, level and VBench hold and a look finds no new artifact; 'softer' if each "
+  "is 10% below. Result: softer on 3 of 3 seeds, v1.3 stays.")
 w("")
-w("**Files** (blx04): page `/home/smarton/fasth3/private/lx-frame0-pin/index.html` (per seed: pin, no pin, raw, raw at "
-  "Console's recipe, Console; the difference video under each colour video; 2x fur crops). Beside it `tables3.txt` (all "
-  "tables: detail whole frame and margin out, hair and edge scale in the fur window and on the whole frame, level, flicker), "
-  "`decide3.txt`, `check-perframe3.txt` (my detail column against the fixed perframe.py on seed 44: equal within 0.01), "
-  "`RULE-PIN.txt`. Rendered 05:14-05:15 PST 12-05 on blx04, tree "
-  "[1f60777b73a1](https://github.com/tenstorrent/tt-metal/commit/1f60777b73a1718de9c4b0f5ce8f29cd6f610751) (on ltx-rt), "
-  "adapter v1.3 (sha256 97b775707bb5...). Tools: the chat's perframe.py 918e87ffbc6d..., bands.py e0f68d664f08..., "
-  "first.py c743bdcf3acc... as they were at 05:29 PST 12-05; every figure here was read after 02:50 PST 12-05. Nothing "
-  "changed on a serving box.")
+w("**Files** (blx04): page `/home/smarton/fasth3/private/lx-frame0-pin/index.html` (per seed: pin, no pin, raw, raw v1.2, "
+  "raw at Console's recipe, Console; the difference video under each colour video; 2x fur crops). Beside it `tables3.txt` "
+  "(all tables: detail whole frame and margin out, hair and edge scale in the fur window and on the whole frame, level, "
+  "flicker), `decide3.txt`, `check-perframe3.txt` (my detail column against the chat's perframe.py on seed 44: equal within "
+  "0.01), `RULE-PIN.txt`. Rendered on blx04, tree "
+  "[1f60777b73a1](https://github.com/tenstorrent/tt-metal/commit/1f60777b73a1718de9c4b0f5ce8f29cd6f610751) (on ltx-rt): "
+  "adapter v1.3 (sha256 97b775707bb5...) 05:14-05:15 PST 12-05 in job 733, adapter v1.2 07:29-07:30 PST in job 757. Tools: "
+  "the chat's perframe.py 21c036a2dd36... (it changed once more at 05:58 PST; the re-check on seed 44 at 07:34 PST gives the "
+  "same figures as at 05:29 PST), bands.py e0f68d664f08..., first.py c743bdcf3acc...; every figure here was read after "
+  "05:15 PST 12-05. Nothing changed on a serving box. Step 0 (the file list of run 4807) is answered: run 4837 rebuilt the "
+  "list, 32 names, and no file that is not ours was a write target.")
 print("\n".join(out))
