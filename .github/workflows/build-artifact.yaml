@@ -1178,10 +1178,18 @@ jobs:
             ARGS_FIXME="--build-all"
           fi
 
+          PROXY_ARGS=()
+          for var in HTTP_PROXY HTTPS_PROXY NO_PROXY http_proxy https_proxy no_proxy; do
+            if [ -n "${!var:-}" ]; then
+              PROXY_ARGS+=(-e "${var}=${!var}")
+            fi
+          done
+
           "$NYDUS_NERDCTL" --snapshotter nydus run --rm --net host --pull never \
             --tmpfs /tmp \
             -v "${{ github.workspace }}/work:/work" \
             -w /work \
+            "${PROXY_ARGS[@]}" \
             -e CCACHE_REMOTE_ONLY=true \
             -e CCACHE_TEMPDIR=/tmp/ccache \
             -e CCACHE_COMPRESS=true \
