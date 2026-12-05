@@ -68,16 +68,31 @@ def build(mesh, a, lanes: bool, **opt_kw):
     return m
 
 
+GSM = Path("/home/ttuser/ssinghal/qwen4_program/b6/gsm8k")
+
+
+def gsm_group(variant: str, g: int, B: int):
+    """WP4: the GSM8K QUESTIONS as prompts.  The 96 examples of the b6 batches ordered by question length; group ``g`` = the ``B`` users ``[g B, (g + 1) B)`` of that order (a narrow
+    length window), every prompt cut to the group's longest question (the shorter ones carry the first tokens of their reference solution as a forced prefix, <= ~10 tokens).
+    Returns [B, L] token lists."""
+    toks = torch.cat([torch.load(GSM / f"tokens_{variant}{i}.pt") for i in range(3)])
+    plen = torch.cat([torch.as_tensor(torch.load(GSM / f"meta_{variant}{i}.pt")) for i in range(3)])
+    order = torch.argsort(plen, stable=True)[g * B : (g + 1) * B]
+    return toks[order, : int(plen[order].max())].tolist()
+
+
 def batch_prompts(a, batch):
     if batch == "random":
         g = torch.Generator().manual_seed(a.seed)
         return torch.randint(0, CFG.vocab_size, (a.live, a.prompt_len), generator=g).tolist()
+    if batch.startswith("gsm"):  # gsm0 / gsm1 / gsm2: group index of the clean variant (gsm8kclean)
+        return gsm_group("gsm8kclean", int(batch[3:]), a.live)
     f = ACC / ("tokens.pt" if batch == "main" else f"tokens_{batch}.pt")
     return torch.load(f)[: a.live, : a.prompt_len].tolist()
 
 
-def run_plain(mesh, a):
-    m = build(mesh, a, lanes=False, use_trace=False)
+def run_plain(mesh, a, builder=None):
+    m = builder(False) if builder else build(mesh, a, lanes=False, use_trace=False)
     out = {}
     for batch in a.batches.split(","):
         t0 = time.time()
@@ -104,10 +119,10 @@ def spreads(rounds, B):
     return dict(max_spread=max(sp), rounds_divergent=sum(s > 0 for s in sp), gdn_phase_mixed=div(lambda p: p % 4), ple_phase_mixed=div(lambda p: p % 9), qsa_block_mixed=div(lambda p: p // 4))  # fmt: skip
 
 
-def run_g1(mesh, a):
+def run_g1(mesh, a, builder=None):
     B = a.live
     ref_all = json.load(open(a.ref))
-    m = build(mesh, a, lanes=True, use_trace=a.trace)
+    m = builder(True) if builder else build(mesh, a, lanes=True, use_trace=a.trace)
     if a.mutate == "ple":
         m.ple_lane.slot_offset = 1
     elif a.mutate == "qsa":

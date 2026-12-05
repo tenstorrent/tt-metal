@@ -65,6 +65,7 @@ class MtpDraft:
         )  # fp32 [1,1,1,32]: x_{t+1} of every lane (host upload or the verify's own resolve)
         self.draft_row = parts.alloc_token_row()  # fp32 [1,1,1,32]: the draft id of every lane (resolve output)
         self.cand = None
+        self.moe_hook = None  # WP4 diagnostics: ``f(layer_index, layer)`` after the MTP layer's MoE (eager only; ``mtp_v2.ExpertLog``)
 
     # ---- the input fusion --------------------------------------------------------------------------------------------------
     def fuse(self, R, ids):
@@ -110,6 +111,8 @@ class MtpDraft:
         R = layer.hc_write("attn", reduced, R, coef)
         block, coef = layer.hc_read("mlp", R)
         partial = layer.moe(block, lc)
+        if self.moe_hook is not None:
+            self.moe_hook(MTP_LAYER_INDEX, layer)
         reduced = yield _seam("allreduce", MTP_LAYER_INDEX, "mlp", partial)
         R = layer.hc_write("mlp", reduced, R, coef)
         r = ttnn.to_memory_config(R, self.head.mixer.r_mc)

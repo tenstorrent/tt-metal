@@ -1,0 +1,314 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
+# SPDX-License-Identifier: Apache-2.0
+"""WP4 (ttnn/mtp_v2.py ``MtpV2Model`` on the REAL 1x4 ring: FABRIC_1D_RING, ``RingHooks`` = 82 all-reduces + the candidate gather per round, device d = converter chip d).
+
+Needs ALL FOUR chips (``chips.sh run b5-model -- python run_mtp_ring.py <mode> ...`` with the window granted).
+
+  probe    no model: per-device upload / in-place feed / read-back (``mesh_slices.PerDevice``), all_reduce of per-device rows (2 min, run FIRST).
+  smoke    a few layers: plain ring tokens vs V2 ring tokens (forced + own drafts, eager, then traced), the chip-identity assertion on every round.
+  plain    plain greedy tokens of the same build on the ring (B live users; pair 1's lanes are dead rows) -> ``--out`` json (the reference of g1).
+  g1       G1' on the ring: ``generate_mtp`` vs the plain ring tokens for EVERY user (forced patterns x3 + own drafts), per batch;
+           ``--mutate {gdn,ple,qsa,pairpos}`` (pairpos: every device is fed pair 0's lane positions) must FAIL the gate.
+  loop     the real decode loop (own drafts, traced): loop acceptance, tokens / round / user, wall per round, replay-only A|P|B and commit time.
+           batches: main / docs0 / docs1 (the 32-token prompts of the accuracy batches) and gsm0 / gsm1 / gsm2 (GSM8K questions, ``run_mtp_v2.gsm_group``).
+  experts  eager rounds with the router ids of every layer read on every device: active experts per chip range (mean per layer) -> the slice-0 +2 ms question.
+
+    chips.sh run b5-model -- python run_mtp_ring.py probe
+    chips.sh run b5-model -- python run_mtp_ring.py smoke --layers 4 --live 4
+    chips.sh run b5-model -- python run_mtp_ring.py plain --live 4 --layers 40 --batches main,docs0,docs1 --out ref.json
+    chips.sh run b5-model -- python run_mtp_ring.py g1 --live 4 --layers 40 --batches main,docs0,docs1 --ref ref.json
+"""
+
+import argparse
+import json
+import os
+import statistics
+import sys
+import time
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[7]
+os.chdir(REPO)
+sys.path.insert(0, str(REPO))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import numpy as np  # noqa: E402
+import run_mtp_v2 as H  # noqa: E402  (single-chip WP2b harness: batch_prompts, spreads, run_plain, run_g1; SIGTERM -> exit 143)
+import torch  # noqa: E402
+
+import ttnn  # noqa: E402
+from models.demos.blackhole.qwen4_35b_a3b.ttnn import mesh_slices as msl  # noqa: E402
+from models.demos.blackhole.qwen4_35b_a3b.ttnn import model as M  # noqa: E402
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.hcdense_consts import CFG  # noqa: E402
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.mtp_v2 import ExpertLog, MtpV2Model  # noqa: E402
+
+CHIPS = (0, 1, 2, 3)
+emit = H.emit
+
+
+# ------------------------------------------------------------------------------------------------ mesh + model
+def open_ring(a):
+    ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
+    return ttnn.open_mesh_device(
+        ttnn.MeshShape(1, len(CHIPS)), trace_region_size=a.trace_mb << 20, l1_small_size=a.l1_small
+    )
+
+
+def close_ring(mesh):
+    msl.MeshSlices.reset_programs()
+    ttnn.close_mesh_device(mesh)
+    ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)
+
+
+def make_builder(mesh, a, use_trace=None):
+    """``builder(lanes) -> model``: the plain (``lanes=False``) or V2 (``lanes=True``) model on the ring, every layer / part / draft with per-device slice weights."""
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn import gdn_p3
+
+    def builder(lanes: bool):
+        gdn_p3.configure()
+        ids = [int(i) for i in a.layer_ids.split(",") if i != ""] if a.layer_ids is not None else list(range(a.layers))
+        opts = M.ModelOptions(
+            context=a.context, live=a.live, split_trace=True, ple_mode="mmap", mtp_lanes=lanes, ring_devices=len(CHIPS),
+            mesh_chips=CHIPS, warm_calls=1, use_trace=(a.trace if use_trace is None else use_trace) if lanes else False,
+        )  # fmt: skip
+        ms = msl.MeshSlices(mesh, CHIPS)
+        ms.install()
+        t0 = time.time()
+        try:
+            cls = MtpV2Model if lanes else M.Qwen4Model
+            m = cls(
+                mesh, CFG, a.root, chip=CHIPS[0], layer_ids=ids, options=opts,
+                hooks=M.RingHooks(cluster_axis=1, topology=ttnn.Topology.Ring, reduce_memory_config=ttnn.DRAM_MEMORY_CONFIG),
+                **msl.ring_factories(ms, draft=lanes),
+            )  # fmt: skip
+        finally:
+            ms.uninstall()
+        emit(ev="built", lanes=lanes, layers=len(ids), live=a.live, secs=round(time.time() - t0, 1), uploads=ms.stats,
+             check_chips=getattr(m, "check_chips", None))  # fmt: skip
+        if lanes and a.mutate == "pairpos":
+            m.feed_pairs = [0] * len(CHIPS)  # mutation sanity: every device gets pair 0's lane positions
+        return m
+
+    return builder
+
+
+# ------------------------------------------------------------------------------------------------ probe
+def run_probe(mesh, a):
+    """PerDevice upload / feed / read + an all_reduce of per-device data (what the pair-dependent V2 data relies on)."""
+    pd = msl.PerDevice(mesh)
+    n = pd.n
+    val = lambda base: [torch.full((1, 1, 32, 32), float(base + d)) for d in range(n)]  # noqa: E731
+    dev = pd.upload(val(10), ttnn.bfloat16, ttnn.TILE_LAYOUT, ttnn.DRAM_MEMORY_CONFIG)
+    got = ttnn.to_torch(dev, mesh_composer=ttnn.ConcatMeshToTensor(mesh, dim=0)).reshape(n, -1)
+    emit(
+        ev="probe_upload",
+        per_device=[float(got[d, 0]) for d in range(n)],
+        ok=all(float(got[d].min()) == float(got[d].max()) == 10 + d for d in range(n)),
+    )
+    pd.feed(pd.hosts(val(20), ttnn.bfloat16, ttnn.TILE_LAYOUT), dev)
+    got = ttnn.to_torch(dev, mesh_composer=ttnn.ConcatMeshToTensor(mesh, dim=0)).reshape(n, -1)
+    emit(
+        ev="probe_feed",
+        per_device=[float(got[d, 0]) for d in range(n)],
+        ok=all(float(got[d].min()) == float(got[d].max()) == 20 + d for d in range(n)),
+    )
+    red = ttnn.all_reduce(dev, cluster_axis=1, topology=ttnn.Topology.Ring, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    got = ttnn.to_torch(red, mesh_composer=ttnn.ConcatMeshToTensor(mesh, dim=0)).reshape(n, -1)
+    want = float(sum(20 + d for d in range(n)))
+    emit(
+        ev="probe_allreduce",
+        per_device=[float(got[d, 0]) for d in range(n)],
+        want=want,
+        ok=all(float(got[d].min()) == float(got[d].max()) == want for d in range(n)),
+    )
+    ids = torch.arange(n * 32, dtype=torch.float32).reshape(n, 1, 1, 32)
+    row = ttnn.from_torch(
+        ids[0:1],
+        dtype=ttnn.float32,
+        layout=ttnn.TILE_LAYOUT,
+        device=mesh,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
+    )
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn.model_build import FileParts
+
+    class _P:  # the two read helpers of FileParts on a bare mesh
+        multi, users = True, 32
+        read_all = FileParts.read_all
+        read_tokens_all = FileParts.read_tokens_all
+
+    _P.mesh = mesh
+    r = _P().read_tokens_all(row)
+    emit(ev="probe_read_all", shape=list(r.shape), identical=bool((r == r[0]).all()))
+
+
+# ------------------------------------------------------------------------------------------------ smoke
+def run_smoke(mesh, a):
+    builder = make_builder(mesh, a)
+    B = a.live
+    prompts = H.batch_prompts(a, "main")
+    m = builder(False)
+    ref = m.generate(prompts, a.new_tokens + a.margin).tokens
+    emit(ev="smoke_plain", tokens=[r[:8] for r in ref[:2]])
+    m.close()
+    del m
+    ttnn.synchronize_device(mesh)
+    m = builder(True)
+    ok = {}
+    for name, p_ok in (("forced", 0.6), ("own", None)):
+        rng = np.random.default_rng(a.seed + len(name))
+
+        def hook(rnd, emitted, d, rng=rng, p_ok=p_ok):
+            out = d.clone()
+            for u in range(B):
+                nxt = ref[u][len(emitted[u])] if len(emitted[u]) < len(ref[u]) else 0
+                out[u] = nxt if rng.random() < p_ok else (nxt + 1) % CFG.vocab_size
+            return out
+
+        m.opts.use_trace = False
+        t0 = time.time()
+        res = m.generate_mtp(prompts, a.new_tokens, draft_hook=None if p_ok is None else hook)
+        same = [res.tokens[u] == ref[u][: a.new_tokens] for u in range(B)]
+        acc = np.array([r["acc"] for r in res.rounds])
+        ok[name] = all(same)
+        emit(
+            ev="smoke_v2_eager",
+            drafts=name,
+            equal=all(same),
+            per_user_equal=same,
+            rounds=len(res.rounds),
+            tokens_per_round=round(float(1 + acc.mean()), 3),
+            secs=round(time.time() - t0, 1),
+        )
+    m.opts.use_trace = True
+    for i in range(2):  # traced: the first pass captures A | P | B + commit, the second replays
+        t0 = time.time()
+        res = m.generate_mtp(prompts, a.new_tokens)
+        same = [res.tokens[u] == ref[u][: a.new_tokens] for u in range(B)]
+        emit(
+            ev="smoke_v2_traced",
+            pass_=i,
+            equal=all(same),
+            per_user_equal=same,
+            rounds=len(res.rounds),
+            variants=len(m._traces),
+            commit_traced=m._cm is not None,
+            secs=round(time.time() - t0, 1),
+        )
+        ok[f"traced{i}"] = all(same)
+    rnd, com = m.round_us(reps=a.reps, windows=a.windows)
+    emit(ev="smoke_round_us", round_us=round(rnd, 1), commit_us=round(com, 1))
+    emit(ev="smoke_done", ok=all(ok.values()), detail=ok)
+    m.close()
+
+
+# ------------------------------------------------------------------------------------------------ loop
+def run_loop(mesh, a):
+    B = a.live
+    m = make_builder(mesh, a, use_trace=True)(True)
+    out = []
+    warm = H.batch_prompts(a, a.batches.split(",")[0])
+    m.generate_mtp(warm, 8)  # eager rounds + capture of A | P | B + commit
+    emit(ev="loop_warm", variants=len(m._traces), commit_traced=m._cm is not None)
+    for batch in a.batches.split(","):
+        prompts = H.batch_prompts(a, batch)
+        stamps, walls = [], []
+        res = m.generate_mtp(
+            prompts, a.new_tokens, on_round=lambda r, ro: (stamps.append(time.perf_counter()), walls.append(ro.wall_s))
+        )
+        acc = np.array([r["acc"] for r in res.rounds])
+        alpha_u = acc.mean(0)
+        tpr = float(1 + acc.mean())
+        steady = [b - x for x, b in zip(stamps, stamps[1:])][4:]
+        med = statistics.median(steady) if steady else float("nan")
+        row = dict(ev="loop", batch=batch, live=B, layers=a.layers, prompt_len=len(prompts[0]), new_tokens=a.new_tokens, rounds=len(res.rounds),
+                   loop_acceptance=round(float(acc.mean()), 4), alpha_per_user=[round(float(x), 3) for x in alpha_u],
+                   tokens_per_round_per_user=round(tpr, 3), wall_per_round_ms_median=round(med * 1e3, 3),
+                   round_wall_ms_median=round(statistics.median(walls[4:]) * 1e3, 3) if len(walls) > 4 else None,
+                   tok_s_user_wall=round(tpr / med, 2), prefill_s=round(res.prefill_s, 1), **H.spreads(res.rounds, B))  # fmt: skip
+        out.append(row)
+        emit(**row)
+    rnd, com = m.round_us(reps=a.reps, windows=a.windows)
+    tot = (rnd + com) / 1e3
+    emit(ev="loop_replay_only", live=B, layers=a.layers, round_us=round(rnd, 1), commit_us=round(com, 1), total_ms=round(tot, 3),
+         tok_s_user_at_batch_acceptance={r["batch"]: round(r["tokens_per_round_per_user"] / tot * 1e3, 2) for r in out})  # fmt: skip
+    m.close()
+
+
+# ------------------------------------------------------------------------------------------------ experts
+def run_experts(mesh, a):
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import experts_stock as es
+
+    B = a.live
+    m = make_builder(mesh, a, use_trace=False)(True)
+    ranges = [
+        (es.Geo.from_config(CFG, ep=4, chip=c).local_lo, es.Geo.from_config(CFG, ep=4, chip=c).local_lo + 64)
+        for c in CHIPS
+    ]
+    for batch in a.batches.split(","):
+        prompts = H.batch_prompts(a, batch)
+        log = ExpertLog(m.parts, ranges, 2 * B)
+        n = {"rounds": 0}
+
+        def hook(rnd, emitted, d):
+            if rnd == 0:
+                m.set_expert_log(log)  # the decode rounds only (the prefill rounds carry forced prompt tokens)
+            n["rounds"] = rnd + 1
+            return d
+
+        m.generate_mtp(prompts, a.new_tokens, draft_hook=hook)
+        m.set_expert_log(None)
+        s = log.summary()
+        per_layer = {k: v for k, v in s.items() if not k.startswith("per_layer")}
+        emit(ev="experts", batch=batch, live=B, layers=a.layers, decode_rounds=n["rounds"], **per_layer)
+        json.dump(s, open(Path(a.out).with_suffix(f".{batch}.json"), "w"))
+    m.close()
+
+
+# ------------------------------------------------------------------------------------------------ main
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("mode", choices=["probe", "smoke", "plain", "g1", "loop", "experts"])
+    ap.add_argument("--layers", type=int, default=4)
+    ap.add_argument("--layer-ids", default=None)
+    ap.add_argument("--live", type=int, default=4)
+    ap.add_argument("--context", type=int, default=8192)
+    ap.add_argument("--prompt-len", type=int, default=32)
+    ap.add_argument("--new-tokens", type=int, default=48)
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--root", default=H.ROOT)
+    ap.add_argument("--batches", default="main")
+    ap.add_argument("--out", default="ref.json")
+    ap.add_argument("--ref", default="ref.json")
+    ap.add_argument("--p-correct", type=float, default=0.6)
+    ap.add_argument("--margin", type=int, default=48)
+    ap.add_argument("--mutate", choices=["none", "gdn", "ple", "qsa", "pairpos"], default="none")
+    ap.add_argument("--qsa-offset", type=int, default=1)
+    ap.add_argument("--trace", action="store_true", help="g1: traced rounds")
+    ap.add_argument("--trace-mb", type=int, default=1024)
+    ap.add_argument("--l1-small", type=int, default=4096)
+    ap.add_argument("--reps", type=int, default=20)
+    ap.add_argument("--windows", type=int, default=5)
+    a = ap.parse_args()
+    a.chip, a.pair_users = 0, 0
+    torch.set_num_threads(1)
+    mesh = open_ring(a)
+    try:
+        if a.mode == "probe":
+            run_probe(mesh, a)
+        elif a.mode == "smoke":
+            run_smoke(mesh, a)
+        elif a.mode == "plain":
+            H.run_plain(mesh, a, builder=make_builder(mesh, a))
+        elif a.mode == "g1":
+            H.run_g1(mesh, a, builder=make_builder(mesh, a))
+        elif a.mode == "loop":
+            run_loop(mesh, a)
+        else:
+            run_experts(mesh, a)
+    finally:
+        close_ring(mesh)
+
+
+if __name__ == "__main__":
+    main()

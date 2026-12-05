@@ -15,6 +15,11 @@ together (1 + alpha^B tokens per round).  Here every user has its own position a
        the two normalized rows are stashed and written to slot n % 9 (always) / (n + 1) % 9 (accepted) by the commit.
   Host per-user positions, accept flags, n-gram contexts, x / d tokens.  The trace variants are A | P | B + ONE commit trace (nothing depends on a position).
 
+WP4 (the real 1x4 ring): the same round over ``Hooks`` = ``RingHooks`` (82 all-reduces + the candidate gather per round).  Every device runs the SAME program: the canonical-rows QSA chain
+(``QsaShard`` under ``QSA_CANONICAL_ROWS``) with EQUAL live lanes per pair (balanced packing, B / 2 users x 2 rows each), the lane <-> compact permutations are per-device COMPOSITES (device d =
+pair d // 2), the per-lane QSA step inputs are per-device host feeds (``mesh_slices.PerDevice``); GDN / PLE / masks are replicated.  The verdict / draft token rows come from the gathered head: every
+round asserts they are IDENTICAL on all devices (``ChipMismatch``).
+
 Prefill = forced-accept rounds over the prompt pairs (x = p[t], d = p[t+1], the MTP token row overridden by the true tokens so the draft KV is filled), one forced-reject round for an odd tail.
 """
 
@@ -53,17 +58,17 @@ def users_of_pair(pair: int, B: int, h: int) -> list[int]:
     return list(range(pair * h, min((pair + 1) * h, B)))
 
 
-def lane_row(pair: int, k: int, r: int) -> int:
-    """Tile row of (user k of the pair, row r) in the lanes layout."""
-    return 16 * pair + 2 * k + r
+def lane_row(pair: int, k: int, r: int, canonical: bool = False) -> int:
+    """Tile row of (user k of the pair, row r) in the lanes layout; ``canonical`` = the row0 = 0 chain of a mesh (``QSA_CANONICAL_ROWS``): rows ``2 k + r`` whatever the pair."""
+    return 2 * k + r if canonical else 16 * pair + 2 * k + r
 
 
-def lane_perm_matrix(B: int, h: int, pair: int) -> torch.Tensor:
+def lane_perm_matrix(B: int, h: int, pair: int, canonical: bool = False) -> torch.Tensor:
     """0/1 [32, 32]: ``(P @ x)[lane row] = x[compact row]`` with compact = user (x row) / B + user (d row); every other row zero."""
     P = torch.zeros(ROWS, ROWS)
     for k, u in enumerate(users_of_pair(pair, B, h)):
         for r in range(2):
-            P[lane_row(pair, k, r), u + r * B] = 1
+            P[lane_row(pair, k, r, canonical), u + r * B] = 1
     return P
 
 
@@ -77,12 +82,23 @@ def lane_positions(pos, B: int, h: int) -> list[int]:
     return lp
 
 
+class ChipMismatch(RuntimeError):
+    """The devices of the ring disagree on a value that must be identical (the gathered head's verdict / draft rows): the accept decision would diverge."""
+
+
 class V2Ctx:
     """Resources shared by every layer of one V2 model: the row shift, the per-lane accept masks (device, rewritten every round), the QSA lane permutations and the
-    scratch GDN output."""
+    scratch GDN output.  ``pairs`` (1x4 mesh, canonical rows): the QSA pair of every device; the lane permutations are then per-device composites.
+    """
 
-    def __init__(self, mesh, B: int, h: int, shared: dict):
+    def __init__(self, mesh, B: int, h: int, shared: dict, pairs=None):
         self.mesh, self.B, self.h = mesh, B, h
+        self.pairs = None if pairs is None else [int(p) for p in pairs]
+        self.pd = None
+        if self.pairs is not None:
+            from models.demos.blackhole.qwen4_35b_a3b.ttnn.mesh_slices import PerDevice
+
+            self.pd = PerDevice(mesh)
         self.shift = RowShift(mesh, B)
         out2 = shared.get("gdn_out2")
         if out2 is None:
@@ -103,11 +119,23 @@ class V2Ctx:
         self._perms: dict = {}
         self.mutate_ring = False
 
-    def lane_perms(self, pair: int):
-        if pair not in self._perms:
-            P = lane_perm_matrix(self.B, self.h, pair).reshape(1, 1, ROWS, ROWS)
-            self._perms[pair] = (_dev(self.mesh, P), _dev(self.mesh, P.transpose(-1, -2)), self.ckc)
-        return self._perms[pair]
+    def lane_perms(self, pair: int, canonical: bool = False):
+        key = "canonical" if canonical else pair
+        if key not in self._perms:
+            if (
+                canonical
+            ):  # one composite per device: compact rows of ITS pair's users -> canonical lane rows (and back)
+                if self.pd is None:
+                    raise ValueError("canonical lane permutations need the per-device pairs (V2Ctx(pairs=...))")
+                Ps = [lane_perm_matrix(self.B, self.h, p, canonical=True).reshape(1, 1, ROWS, ROWS) for p in self.pairs]
+                up = lambda ts: self.pd.upload(  # noqa: E731
+                    [t.bfloat16().contiguous() for t in ts], ttnn.bfloat16, ttnn.TILE_LAYOUT, DRAM
+                )
+                self._perms[key] = (up(Ps), up([P.transpose(-1, -2) for P in Ps]), self.ckc)
+            else:
+                P = lane_perm_matrix(self.B, self.h, pair).reshape(1, 1, ROWS, ROWS)
+                self._perms[key] = (_dev(self.mesh, P), _dev(self.mesh, P.transpose(-1, -2)), self.ckc)
+        return self._perms[key]
 
     def set_accept(self, acc: np.ndarray):
         a = torch.as_tensor(acc, dtype=torch.float32)
@@ -184,6 +212,49 @@ def ple_two_v2(ple, hook: PleLaneRing, rows1, rows2, h, shift: RowShift):
     return out
 
 
+class ExpertLog:
+    """Per-layer router decisions of EAGER rounds, as per-device-range counts (the slice-0 +2 ms question: is the MoE cost the expert-id range or the hardware?).
+
+    ``record(layer_index, layer)`` reads the persistent routed ids of the layer's fused MoE front on EVERY device (they must be identical: the router is replicated) right after the
+    layer's MoE; ``ranges`` = the expert-id range ``[lo, lo + 64)`` of every device's experts.  An expert is ACTIVE on a device when at least one row routes to it (the kernel works on all
+    32 rows, dead rows included); ``live_rows`` = the rows of real tokens (V2: 2 B, plain: B).  ``summary()`` -> per device: mean active experts per layer over all rows / live rows.
+    """
+
+    def __init__(self, parts, ranges, live_rows: int):
+        self.parts, self.ranges, self.live_rows = parts, [(int(a), int(b)) for a, b in ranges], int(live_rows)
+        self.rows: list = []  # (layer, ids [rows, 8] int64)
+
+    def record(self, layer_index: int, layer) -> None:
+        idx = layer.moe_shard.blk.front.idx
+        t = self.parts.read_all(idx)  # [devices, ...]
+        n = t.shape[0]
+        ids = t.reshape(n, -1, 8).to(torch.int64)
+        if not bool((ids == ids[0]).all()):
+            raise ChipMismatch(f"layer {layer_index}: the router ids differ between the devices")
+        self.rows.append((int(layer_index), ids[0].numpy()))
+
+    @staticmethod
+    def active(ids: np.ndarray, lo: int, hi: int) -> int:
+        u = np.unique(ids)
+        return int(((u >= lo) & (u < hi)).sum())
+
+    def summary(self) -> dict:
+        per = {}
+        for layer, ids in self.rows:
+            per.setdefault(layer, []).append(ids)
+        out = dict(ranges=self.ranges, layers=len(per), calls=len(self.rows), live_rows=self.live_rows)
+        for tag, sl in (("all_rows", slice(None)), ("live_rows", slice(0, self.live_rows))):
+            mean = [
+                [float(np.mean([self.active(i[sl], lo, hi) for i in v])) for lo, hi in self.ranges]
+                for _, v in sorted(per.items())
+            ]
+            out[f"mean_active_per_layer_{tag}"] = [
+                round(float(np.mean([m[d] for m in mean])), 3) for d in range(len(self.ranges))
+            ]
+            out[f"per_layer_{tag}"] = {int(k): [round(x, 2) for x in m] for (k, _), m in zip(sorted(per.items()), mean)}
+        return out
+
+
 @dataclass
 class V2Result:
     tokens: list  # per user: the generated ids (new_tokens of them)
@@ -196,7 +267,8 @@ class MtpV2Model(Qwen4Model):
     """``Qwen4Model`` whose step is the V2 round (needs ``opts.mtp_lanes``, ``B = opts.live <= 16`` real users).  Plain stepping is NOT available (use a plain model of the
     same options minus ``mtp_lanes`` for the reference: G1')."""
 
-    def __init__(self, *a, **kw):
+    def __init__(self, *a, draft_factory=None, **kw):
+        """``draft_factory(build, parts) -> MtpDraft`` (default ``MtpDraft``; a mesh passes ``mesh_slices.draft_factory(ms)`` so the draft layer has per-device slice weights)."""
         super().__init__(*a, **kw)
         o = self.opts
         if not o.mtp_lanes:
@@ -205,11 +277,27 @@ class MtpV2Model(Qwen4Model):
             raise ValueError("the MTP round feeds its ids from the host (device_feed / early_positions off)")
         B = o.live
         self.B, self.h = B, o.mtp_pair_users or B // 2
-        self.v2 = V2Ctx(self.mesh, B, self.h, self.build.shared)
+        pairs = None
+        if getattr(
+            self.parts, "multi", False
+        ):  # a real multi-device mesh: device d = converter chip mesh_chips[d]; both QSA pairs on it = canonical rows, per-device pair data
+            if o.mesh_chips is None or len(o.mesh_chips) != int(self.mesh.get_num_devices()):
+                raise ValueError("a multi-device mesh needs ModelOptions(mesh_chips=<converter chip of every device>)")
+            pairs = [int(c) // 2 for c in o.mesh_chips]
+            pairs = pairs if len(set(pairs)) > 1 else None
+        self.pairs = pairs
+        self.feed_pairs = (
+            None  # mutation sanity: the pairs whose lane positions the devices are FED (a wrong pair-to-device map)
+        )
+        self.check_chips = bool(
+            getattr(self.parts, "multi", False)
+        )  # every round: the verdict / draft rows must be identical on all devices
+        self.v2 = V2Ctx(self.mesh, B, self.h, self.build.shared, pairs=pairs)
         for layer in self.layers:
             layer.enable_v2(self.v2)
-        self.draft = MtpDraft(self.build, self.parts)
+        self.draft = (draft_factory or MtpDraft)(self.build, self.parts)
         self.draft.layer.enable_v2(self.v2)
+        self.expert_log = None  # ``ExpertLog`` (eager rounds only)
         self.ple_rows2 = self.ple_lane = None
         if self.uses_ple:
             self.ple_rows2 = self.parts.alloc_ple_rows()
@@ -218,6 +306,10 @@ class MtpV2Model(Qwen4Model):
         self._cm = None  # the commit trace
         self._override = None  # prefill rounds (eager): (lane u tokens, lane B + u tokens | None) for the MTP token row
         self.lane_mutation = 0  # mutation sanity: QSA lane positions of user 1 off by this much
+
+    def set_expert_log(self, log) -> None:
+        self.expert_log = log
+        self.draft.moe_hook = None if log is None else log.record
 
     def reset_state(self):
         super().reset_state()
@@ -245,6 +337,8 @@ class MtpV2Model(Qwen4Model):
             R = layer.hc_write("attn", reduced, R, coef)
             block, coef = layer.hc_read("mlp", R)
             partial = layer.moe(block, lc)
+            if self.expert_log is not None:
+                self.expert_log.record(i, layer)
             reduced = yield Seam("allreduce", i, "mlp", partial)
             R = layer.hc_write("mlp", reduced, R, coef)
         if st.head:
@@ -275,9 +369,10 @@ class MtpV2Model(Qwen4Model):
         if self.lane_mutation:
             lp[lane_row(0, 1, 0)] += self.lane_mutation
             lp[lane_row(0, 1, 1)] += self.lane_mutation
+        pd, pairs = self.v2.pd, self.feed_pairs or self.pairs
         for layer in self.layers:
-            layer.set_lane_pos(lp)
-        self.draft.layer.set_lane_pos(lp)
+            layer.set_lane_pos(lp, pd, pairs)
+        self.draft.layer.set_lane_pos(lp, pd, pairs)
 
     def _feed_ple_round(self, x: torch.Tensor, d: torch.Tensor) -> np.ndarray:
         """As ``MtpModel._feed_ple_round``: host rows of the x tokens (lane u) and the d tokens (lane u of the second call); returns the contexts after 0 / 1 / 2 tokens."""
@@ -310,10 +405,29 @@ class MtpV2Model(Qwen4Model):
             self.ple_lane.set_taps(pos)
         ctx = StepCtx(0, 0, 0)  # no variant depends on a position
         flags = [self._run_stage(st, ctx)[1] for st in self.stages]
-        y = self.parts.read_tokens(self.token_row, self._cand, self.chip)
-        dd = self.parts.read_tokens(self.draft.draft_row, self.draft.cand, self.chip)
+        if self.check_chips:
+            y, dd = self._read_rows_checked()
+        else:
+            y = self.parts.read_tokens(self.token_row, self._cand, self.chip)
+            dd = self.parts.read_tokens(self.draft.draft_row, self.draft.cand, self.chip)
         self.stats["steps"] += 1
         return RoundOut(y[:B], y[B : 2 * B], dd[:B], dd[B : 2 * B], time.perf_counter() - t0, all(flags)), ctx_after
+
+    def _read_rows_checked(self):
+        """The verdict (``token_row``) and draft (``draft_row``) rows of every device: they come from the gathered head, so all devices must hold the same ids, else
+        the host's accept flags (read from device 0) would not describe the other devices' state.  Fails loudly."""
+        out = []
+        for name, row in (("verdict", self.token_row), ("draft", self.draft.draft_row)):
+            a = self.parts.read_tokens_all(row)  # [devices, users]
+            bad = (a != a[0]).any(dim=1).nonzero().flatten().tolist()
+            if bad:
+                raise ChipMismatch(
+                    f"{name} row differs on device(s) {bad} vs device 0 (round {self.stats['steps']}): "
+                    f"d0 {a[0][: 2 * self.B].tolist()} vs {[a[d][: 2 * self.B].tolist() for d in bad]}"
+                )
+            out.append(a[0])
+        y, dd = out
+        return y, dd
 
     # ---- commit ---------------------------------------------------------------------------------------------------------------------------
     def _commit_body(self):

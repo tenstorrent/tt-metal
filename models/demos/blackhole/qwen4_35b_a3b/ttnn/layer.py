@@ -474,6 +474,14 @@ class MoeShard:
 
 
 # ------------------------------------------------------------------------------------------------ QSA mixer (one TP4 shard)
+def canonical_row_perm(row0: int, lanes: int) -> torch.Tensor:
+    """0/1 [32, 32] with ``(P @ x)[i] = x[order[i]]``: the pair's ``lanes`` tile rows ``row0 ..`` to rows ``0 .. lanes - 1`` (the other rows after them); ``P^T = P^-1``."""
+    order = list(range(row0, row0 + lanes)) + [r for r in range(ROWS) if not row0 <= r < row0 + lanes]
+    perm = torch.zeros(ROWS, ROWS)
+    perm[torch.arange(ROWS), torch.tensor(order)] = 1
+    return perm
+
+
 class FileDense(qs.Dense):
     """``qsa_stock.Dense`` call path (to-shard, linear, to-DRAM) on a converter-file weight instead of a torch tensor."""
 
@@ -497,6 +505,18 @@ class QsaShard:
     """
 
     @staticmethod
+    def check_equal_live(users: int, live_total: int | None, live_users: int | None) -> None:
+        """The 1x4 mesh runs ONE program on every chip, so every pair needs the SAME live-lane count (WP4): ``live_users`` states it directly (both pairs of a mesh build get the
+        same options); ``live_total`` packs pair 0 first (B <= 16: pair 1 idle), which the mesh cannot run; neither = every lane live.
+        """
+        if live_users is None and live_total is not None:
+            per_pair = [QsaShard.live_lanes(p, users, live_total) for p in (0, 1)]
+            if per_pair[0] != per_pair[1]:
+                raise NotImplementedError(
+                    f"QSA_CANONICAL_ROWS (1x4 mesh) needs equal live lanes on every pair (pass live_users); B={live_total} gives {per_pair} of {users}"
+                )
+
+    @staticmethod
     def live_lanes(pair: int, users: int, live_total: int) -> int:
         """Live lanes of ``pair`` (rows ``users * pair ..``) when rows 0..``live_total``-1 hold the live users."""
         return max(0, min(users, live_total - users * pair))
@@ -508,7 +528,7 @@ class QsaShard:
         (a balanced split, e.g. B / 2 per pair, needs it: ``live_total`` packs pair 0 first)."""
         fc = chip if files_chip is None else files_chip
         self.rpu = rows_per_user
-        lanes = users * rows_per_user  # tile rows of one pair
+        lanes = self.lanes = users * rows_per_user  # tile rows of one pair
         self.chip, self.pair, self.head, self.row0 = chip, chip // 2, chip % 2, lanes * (chip // 2)
         self.global_row0 = (
             self.row0
@@ -517,11 +537,7 @@ class QsaShard:
         if QSA_CANONICAL_ROWS:
             # row0 is baked into the chain's ops / kernel args, which a mesh runs SPMD: every device runs the row0 = 0 chain on a ROW-PERMUTED block
             # (this pair's users to rows 0..U-1), and its partial is permuted back.  P is a 0/1 permutation: the HiFi4 / fp32-acc matmul is exact.
-            order = list(range(self.row0, self.row0 + lanes)) + [
-                r for r in range(ROWS) if not self.row0 <= r < self.row0 + lanes
-            ]
-            perm = torch.zeros(ROWS, ROWS)
-            perm[torch.arange(ROWS), torch.tensor(order)] = 1
+            perm = canonical_row_perm(self.row0, lanes)
             up = lambda t: ttnn.from_torch(  # noqa: E731
                 t.reshape(1, 1, ROWS, ROWS).bfloat16().contiguous(),
                 dtype=ttnn.bfloat16,
@@ -543,11 +559,8 @@ class QsaShard:
             if not 0 <= live_users <= users:
                 raise ValueError(f"live_users {live_users} outside 0..{users}")
             self.live = live_users
-        if QSA_CANONICAL_ROWS and self.live != users:
-            # the 1x4 mesh runs ONE program on every chip: pairs with different live-lane counts (B < 32 packs pair 0 first) are untested there
-            raise NotImplementedError(
-                f"QSA_CANONICAL_ROWS (1x4 mesh) needs the same live lanes on every pair; B={live_total} gives {self.live}/{users}"
-            )
+        if QSA_CANONICAL_ROWS:
+            self.check_equal_live(users, live_total, live_users)
         self.shape = qs.QsaShape.from_dims(ws.dims, users=users, ctx=ctx, pad_to=pad)
         self.chain = qs.QsaChipStock(
             mesh, ws, self.shape, self.row0, wdtype="bf8", sdpa_chunk=chunk, fused=True, mask_out=False, kv_mode=kv_mode,
@@ -602,10 +615,12 @@ class QsaShard:
         self.lane_perm = (p_in, p_out, ckc)
 
     def mixer_lanes(self, block):
+        """Canonical rows (1x4 mesh, WP4): ``p_in`` / ``p_out`` are the per-device COMPOSITES compact <-> canonical lane rows (``mtp_v2.lane_perm_matrix(canonical=True)``), so the chain
+        runs on them directly (no second permutation pair)."""
         p_in, p_out, ckc = self.lane_perm
         mc = block.memory_config()
         lanes = ttnn.matmul(p_in, block, memory_config=mc, dtype=ttnn.bfloat16, compute_kernel_config=ckc)
-        out = self.mixer(lanes)
+        out = self.mixer(lanes, permute=self.perm_in is None)
         ttnn.deallocate(lanes)
         res = ttnn.matmul(p_out, out, memory_config=out.memory_config(), dtype=ttnn.bfloat16, compute_kernel_config=ckc)
         ttnn.deallocate(out)
@@ -615,18 +630,41 @@ class QsaShard:
         """Refresh the position-dependent device inputs in place (outside a trace). Every user at ``pos`` (MTP: row 0 at ``pos``, row 1 at ``pos + 1``)."""
         self.chain.set_inputs(qs.StepInputs(self.shape, self.row0, cos, sin, self.live, self.rpu).host(pos))
 
-    def set_lane_pos(self, lane_pos, cos, sin):
+    def set_lane_pos(self, lane_pos, cos, sin, pd=None, pairs=None):
         """Per-lane positions (MTP k=1 and diverging users): ``lane_pos[row]`` = position of tile row ``row`` of the FULL tile (>= ``16 * pair + live lanes``
         entries; this pair's live lanes are rows ``16 p + 2 u + r`` of user u row r; entries of other pairs are ignored, so all chips may get the same list).
         ``cos`` / ``sin``: the rope tables [positions, 64]. In place, outside a trace, same device tensors as ``set_pos``.
+        1x4 mesh (``pd`` = ``mesh_slices.PerDevice``, ``pairs`` = the QSA pair of every device): the two pairs hold different positions, so device d gets the inputs of ITS pair
+        (``host_lanes`` on the canonical row0 = 0 chain), fed as one host multi-device tensor per input.
         """
         n = self.live * self.rpu
-        lp = [int(x) for x in lane_pos][self.global_row0 : self.global_row0 + n]
-        self.chain.set_inputs(qs.StepInputs(self.shape, self.row0, cos, sin, self.live, self.rpu).host_lanes(lp))
+        lane_pos = [int(x) for x in lane_pos]
+        if pd is None:
+            lp = lane_pos[self.global_row0 : self.global_row0 + n]
+            self.chain.set_inputs(qs.StepInputs(self.shape, self.row0, cos, sin, self.live, self.rpu).host_lanes(lp))
+            return
+        if self.perm_in is None:
+            raise ValueError("per-device lane positions need the canonical-rows chain (row0 = 0 on every device)")
+        si = qs.StepInputs(self.shape, self.row0, cos, sin, self.live, self.rpu)
+        by_pair = {p: si.host_lanes(lane_pos[self.lanes * p : self.lanes * p + n]) for p in set(pairs)}
+        self._feed_devices([by_pair[p] for p in pairs], pd)
 
-    def mixer(self, block):
-        """block [1,1,32,2048] bf16 TILE (the HC-attn read output) -> this chip's PARTIAL [1,1,32,2048] bf16 DRAM."""
-        if self.perm_in is not None:
+    def _feed_devices(self, hosts, pd):
+        """``hosts[d]`` = ``StepInputs`` dict of device d (name -> (torch, dtype, layout)): in place (created on the first call, like ``QsaChipStock.set_inputs``)."""
+        inp = self.chain.inp
+        for name in hosts[0]:
+            items = [h[name] for h in hosts]
+            dt, lay = items[0][1], items[0][2]
+            if name in inp:
+                pd.feed(pd.hosts([t for t, _, _ in items], dt, lay), inp[name])
+            else:
+                inp[name] = pd.upload([t for t, _, _ in items], dt, lay, DRAM)
+
+    def mixer(self, block, permute: bool = True):
+        """block [1,1,32,2048] bf16 TILE (the HC-attn read output) -> this chip's PARTIAL [1,1,32,2048] bf16 DRAM.
+        ``permute=False``: the block already sits on the canonical rows (``mixer_lanes``' composite permutation)."""
+        permute = permute and self.perm_in is not None
+        if permute:
             block = ttnn.matmul(
                 self.perm_in,
                 block,
@@ -636,7 +674,7 @@ class QsaShard:
             )
         self.chain.hidden = block
         out = self.chain.run()
-        if self.perm_out is not None:
+        if permute:
             out = ttnn.matmul(
                 self.perm_out,
                 out,

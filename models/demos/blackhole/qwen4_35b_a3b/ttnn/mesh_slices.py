@@ -213,6 +213,48 @@ class MeshSlices:
         return unit
 
 
+class PerDevice:
+    """WP4: host -> device with DIFFERENT bytes per device of the mesh, for data built AFTER the layers (the pair-dependent step inputs / permutations of the MTP round).
+    ``upload`` makes a persistent device tensor, ``feed`` rewrites one in place (``copy_host_to_device_tensor`` of a host multi-device tensor).
+    """
+
+    def __init__(self, mesh):
+        self.mesh = mesh
+        self.n = int(mesh.get_num_devices())
+        self._topology = None
+
+    def _topo(self):
+        if self._topology is None:  # the label a replicated upload carries (as ``MeshSlices.topology``)
+            probe = ttnn.from_torch(
+                torch.zeros(1, 1, 32, 32), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.mesh,
+                mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh),
+            )  # fmt: skip
+            self._topology = probe.tensor_topology()
+            del probe
+        return self._topology
+
+    def hosts(self, tensors, dtype, layout):
+        """One host ttnn tensor per device from per-device torch tensors (an equal torch object is converted once)."""
+        if len(tensors) != self.n:
+            raise ValueError(f"{len(tensors)} per-device tensors for a mesh of {self.n}")
+        made: dict[int, object] = {}
+        for t in tensors:
+            if id(t) not in made:
+                made[id(t)] = ttnn.from_torch(t, dtype=dtype, layout=layout)
+        return [made[id(t)] for t in tensors]
+
+    def shards(self, hosts):
+        return ttnn.from_host_shards(list(hosts), self.mesh.shape)
+
+    def upload(self, tensors, dtype, layout, memory_config):
+        dev = ttnn.to_device(self.shards(self.hosts(tensors, dtype, layout)), self.mesh, memory_config=memory_config)
+        dev.update_tensor_topology(self._topo())
+        return dev
+
+    def feed(self, hosts, dev) -> None:
+        ttnn.copy_host_to_device_tensor(self.shards(hosts), dev)
+
+
 def _build_for(spec_or_build, chip: int):
     """A LayerSpec / BuildContext for ``chip`` with its own loader and shared dict (nothing of the throw-away build leaks into the real one)."""
     from models.demos.blackhole.qwen4_35b_a3b.ttnn.model import BuildContext, LayerSpec
@@ -235,3 +277,25 @@ def layer_factory(ms: MeshSlices, base_factory: Callable) -> Callable:
 def parts_factory(ms: MeshSlices, base_factory: Callable) -> Callable:
     """``Qwen4Model(parts_factory=...)``: embedding / final mixer / LM head / PLE / tail constants likewise."""
     return lambda build: ms.built_unit(base_factory, build, _build_for)
+
+
+def draft_factory(ms: MeshSlices) -> Callable:
+    """``MtpV2Model(draft_factory=...)`` (WP4): the MTP draft (its own decoder layer ``mtp0``, fc projections, terminal mixer) with per-device slice weights.  Called as
+    ``f(build, parts)``; the collect passes build the draft of slice k on a throw-away copy of ``build`` (``parts`` is the real one: only its head weight / token-row
+    allocator are used, and those uploads replay identically)."""
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn.mtp import MtpDraft
+
+    return lambda build, parts: ms.built_unit(lambda b: MtpDraft(b, parts), build, _build_for)
+
+
+def ring_factories(ms: MeshSlices, draft: bool = False) -> dict:
+    """The keyword arguments of ``Qwen4Model`` (``draft=True``: ``MtpV2Model``) that build every layer / part (/ draft) with per-device slice weights."""
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn import model_build as mbd
+
+    kw = dict(
+        layer_factory=layer_factory(ms, mbd.default_layer_factory),
+        parts_factory=parts_factory(ms, mbd.default_parts_factory),
+    )
+    if draft:
+        kw["draft_factory"] = draft_factory(ms)
+    return kw
