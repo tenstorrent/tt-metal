@@ -9,9 +9,12 @@ Single-chip PCC test for the ungated ReLU^2 activation of ``unified_routed_exper
 down weights and computes ``relu(x @ up)^2 @ down`` per expert, with no gate reads, gate matmul or gate circular
 buffers. Several experts run on one chip at Ergo's expert dims with token counts that cover a small ragged expert, an
 empty one, one past 256 rows and one spanning several M chunks, laid out ``max_tokens`` apart like the real dispatch
-buffer. Both dispatch layouts run: ROW_MAJOR bf16 (tilized in the op, Ergo's path) and TILE bf8 (written in place).
-Each expert's rows are compared with a torch reference built from the device's own bfp4 weights, so the check
-isolates the op from weight quantization. A last test checks that the gate list must match the activation.
+buffer. Both dispatch layouts run: ROW_MAJOR bf16 (tilized in the op, Ergo's path) and TILE bf8 (written in place),
+each with bfp8 and bf16 intermediates. Each expert's rows are compared with a torch reference built from the device's
+own bfp4 weights, so the check isolates the op from weight quantization. On the same inputs, bf16 intermediates must
+land closer to that fp32 reference than bfp8 ones; that comparison runs at HiFi3 because LoFi and HiFi2 multiply only
+the top 7 mantissa bits of the activation operand, which a bfp8 tile already fits and a bf16 one exceeds by a bit.
+A last test checks that the gate list must match the activation.
 """
 
 import pytest
@@ -39,6 +42,11 @@ COUNTS = [37, 0, 300, 2100]
 X_LAYOUTS = [
     pytest.param(ttnn.ROW_MAJOR_LAYOUT, ttnn.bfloat16, id="rm"),
     pytest.param(ttnn.TILE_LAYOUT, ttnn.bfloat8_b, id="tile"),
+]
+
+INTERMEDIATE_DTYPES = [
+    pytest.param(ttnn.bfloat8_b, id="bfp8"),
+    pytest.param(ttnn.bfloat16, id="bf16"),
 ]
 
 
@@ -76,14 +84,8 @@ def _expert_compute(mesh_device, math_fidelity):
     )
 
 
-@pytest.mark.skipif(not is_blackhole(), reason="unified_routed_expert op is Blackhole-only")
-@pytest.mark.parametrize("x_layout, x_dtype", X_LAYOUTS)
-@pytest.mark.parametrize("math_fidelity", [ttnn.MathFidelity.LoFi, ttnn.MathFidelity.HiFi2], ids=["lofi", "hifi2"])
-@pytest.mark.parametrize(
-    "mesh_device, device_params", SINGLE_CHIP_MESH_PARAMS, indirect=["mesh_device", "device_params"]
-)
-def test_relu_squared_routed_expert(mesh_device, device_params, x_layout, x_dtype, math_fidelity):
-    """Every expert's rows match relu(x @ up)^2 @ down, with no gate weights passed."""
+def _ergo_experts(mesh_device, x_layout, x_dtype):
+    """Ergo-sized experts laid out ``max_tokens`` apart in one dispatch buffer, and each expert's reference rows."""
     torch.manual_seed(0)
     num_experts = len(COUNTS)
     max_tokens = -(-max(COUNTS) // ttnn.TILE_SIZE) * ttnn.TILE_SIZE
@@ -107,19 +109,40 @@ def test_relu_squared_routed_expert(mesh_device, device_params, x_layout, x_dtyp
         dtype=x_dtype,
         memory_config=ttnn.DRAM_MEMORY_CONFIG,
     )
+    return dispatched, ups, downs, offsets, max_tokens, expected
+
+
+def _relu_squared_moe(mesh_device, dispatched, ups, downs, offsets, max_tokens, math_fidelity, intermediate_dtype):
+    """The op's output on host for the given experts, with no gate weights passed."""
     out = ttnn.experimental.deepseek_prefill.unified_routed_expert_moe(
         dispatched,
         _uint32(mesh_device, offsets),
         _uint32(mesh_device, COUNTS),
-        _uint32(mesh_device, list(range(num_experts))),
+        _uint32(mesh_device, list(range(len(COUNTS)))),
         [],
         ups,
         downs,
         max_dispatched_tokens_per_expert=max_tokens,
         compute_kernel_config=_expert_compute(mesh_device, math_fidelity),
         activation=ttnn.RoutedExpertActivation.ReluSquared,
+        intermediate_dtype=intermediate_dtype,
     )
-    out_torch = _to_torch(mesh_device, out)
+    return _to_torch(mesh_device, out)
+
+
+@pytest.mark.skipif(not is_blackhole(), reason="unified_routed_expert op is Blackhole-only")
+@pytest.mark.parametrize("x_layout, x_dtype", X_LAYOUTS)
+@pytest.mark.parametrize("math_fidelity", [ttnn.MathFidelity.LoFi, ttnn.MathFidelity.HiFi2], ids=["lofi", "hifi2"])
+@pytest.mark.parametrize("intermediate_dtype", INTERMEDIATE_DTYPES)
+@pytest.mark.parametrize(
+    "mesh_device, device_params", SINGLE_CHIP_MESH_PARAMS, indirect=["mesh_device", "device_params"]
+)
+def test_relu_squared_routed_expert(mesh_device, device_params, x_layout, x_dtype, math_fidelity, intermediate_dtype):
+    """Every expert's rows match relu(x @ up)^2 @ down, with no gate weights passed."""
+    dispatched, ups, downs, offsets, max_tokens, expected = _ergo_experts(mesh_device, x_layout, x_dtype)
+    out_torch = _relu_squared_moe(
+        mesh_device, dispatched, ups, downs, offsets, max_tokens, math_fidelity, intermediate_dtype
+    )
 
     for e, count in enumerate(COUNTS):
         if count == 0:
@@ -129,6 +152,30 @@ def test_relu_squared_routed_expert(mesh_device, device_params, x_layout, x_dtyp
         passing, pcc = comp_pcc(expected[e], region, PCC)
         logger.info(f"relu^2 expert {e} ({count} tokens): PCC {pcc}")
         assert passing, f"expert {e} ({count} tokens): PCC {pcc} < {PCC}"
+
+
+@pytest.mark.skipif(not is_blackhole(), reason="unified_routed_expert op is Blackhole-only")
+@pytest.mark.parametrize("x_layout, x_dtype", X_LAYOUTS)
+@pytest.mark.parametrize(
+    "mesh_device, device_params", SINGLE_CHIP_MESH_PARAMS, indirect=["mesh_device", "device_params"]
+)
+def test_bf16_intermediates_closer_to_reference(mesh_device, device_params, x_layout, x_dtype):
+    """On the same inputs at HiFi3, every expert's bf16-intermediate rows have a lower error than its bfp8 ones."""
+    errors = {}
+    for intermediate_dtype in (ttnn.bfloat8_b, ttnn.bfloat16):
+        # TILE x is written in place: rebuild it.
+        dispatched, ups, downs, offsets, max_tokens, expected = _ergo_experts(mesh_device, x_layout, x_dtype)
+        out_torch = _relu_squared_moe(
+            mesh_device, dispatched, ups, downs, offsets, max_tokens, ttnn.MathFidelity.HiFi3, intermediate_dtype
+        )
+        errors[intermediate_dtype] = [
+            ((out_torch[offsets[e] : offsets[e] + count] - expected[e]).norm() / expected[e].norm()).item()
+            for e, count in enumerate(COUNTS)
+            if count > 0
+        ]
+    logger.info(f"relative error per expert: bfp8 {errors[ttnn.bfloat8_b]}, bf16 {errors[ttnn.bfloat16]}")
+    for bfp8_error, bf16_error in zip(errors[ttnn.bfloat8_b], errors[ttnn.bfloat16]):
+        assert bf16_error < bfp8_error, f"bf16 intermediates error {bf16_error} >= bfp8 {bfp8_error}"
 
 
 @pytest.mark.skipif(not is_blackhole(), reason="unified_routed_expert op is Blackhole-only")
