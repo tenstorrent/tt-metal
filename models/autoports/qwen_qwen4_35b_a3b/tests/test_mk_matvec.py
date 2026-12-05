@@ -256,6 +256,67 @@ def test_matvec_owner_chain(mesh, rpb):
     assert all(not bad for _, _, bad, _ in rep), [(mv.name, bad[:8]) for mv, _, bad, _ in rep]
 
 
+RELAY_CHAINS = {
+    # the layer's GR read at B=1 (attn_down 8192 x 260 -> 9 groups of kt 256, owners floor(32 g / 9) at rpb 4; attn_up
+    # complete-only nc 4 at rpb 4) -> a bf8 matvec; each x relayed through the producer (an x epoch per matvec)
+    "gr": [(8192, 288, "bf16"), (288, 8192, "bf16"), (8192, 3088, "bf8")],
+    "gr2048": [(8192, 288, "bf16"), (288, 2048, "bf16"), (2048, 3088, "bf8")],
+    "nogr": [(8192, 256, "bf16"), (256, 8192, "bf16"), (8192, 3088, "bf8")],  # control: A complete-only (8 groups)
+}
+
+
+def build_relay_chain(mesh, B, rpb, shapes, *, seed=3, tiny=True):
+    """matvec i's bf16 output lands on the producer, which feeds it as matvec i+1's x (its own x epoch), as the layer's
+    glue does; the last one goes to DRAM (fp32)"""
+    torch.manual_seed(seed)
+    b = MkBuilder(mesh, batch=B, rpb=rpb, tiny=tiny)
+    x = torch.randn(B, shapes[0][0]).bfloat16().float()
+    xf = b.add(XFeed("x0", PRODUCER, shapes[0][0], x_dram=x_tensor(mesh, x, b.tr)))
+    mvs = []
+    for i, (K, N, wd) in enumerate(shapes):
+        w = [torch.randn(K, N) / K**0.5 for _ in range(b.chips)]
+        if i < len(shapes) - 1:
+            assert shapes[i + 1][0] == N
+            buf = b.l1_sharded([PRODUCER], [b.tr, N], "bf16", tile_rows=b.tr)
+            out = OutL1([PRODUCER], buf, ("rc", i))
+            mvs.append(b.add(Matvec(f"rc{i}", w, xf, wdtype=wd, out=out)))
+            xf = b.add(XFeed(f"x{i + 1}", PRODUCER, N, buf=buf, in_key=("rc", i), in_target=out.targets[PRODUCER]))
+        else:
+            mvs.append(b.add(Matvec(f"rc{i}", w, xf, wdtype=wd, out_dtype="fp32")))
+    return b, x, mvs
+
+
+def relay_chain_check(mesh, B, rpb, name):
+    b, x, mvs = build_relay_chain(mesh, B, rpb, RELAY_CHAINS[name])
+    b.build().run()
+    # each matvec against its reference on the DEVICE's own input (the previous matvec's bf16 output)
+    h, rep = x, []
+    for i, mv in enumerate(mvs):
+        if i < len(mvs) - 1:
+            y = ttnn.to_torch(ttnn.get_device_tensors(mv.out.addr)[0]).float().reshape(b.tr, mv.N)[:B]
+        else:
+            y = mv.result(0, B).float()
+        ref = mv.reference(h, 0).float()[:, : mv.N]
+        ce = (y - ref).abs().nan_to_num(1e30).amax(0) / (ref.abs().amax() + 1e-6)
+        ce = torch.nn.functional.pad(ce, (0, (-ce.numel()) % 32)).reshape(-1, 32).amax(1)
+        bad = [t for t, v in enumerate(ce.tolist()) if not v < 0.02]
+        rdr = sorted({r for n in bad for r, (u0, u1) in enumerate(mv.ranges)
+                      if u0 < (n // mv.nc + 1) * mv.kt and u1 > (n // mv.nc) * mv.kt})  # fmt: skip
+        rep.append((mv, ce.max().item(), bad, rdr))
+        print(f"RELAY_CHAIN {name} rpb={rpb} B={B} reinit={os.environ.get('QMK_MV_REINIT', '0')} {mv.name} "
+              f"{mv.K}x{mv.N}: nc {mv.nc} split {mv.split} owners {sorted(mv.owner)[:12]} max rel "
+              f"{ce.max().item():.3g} bad tiles {bad[:16]} (n {len(bad)}) readers {rdr[:16]}", flush=True)  # fmt: skip
+        h = y.bfloat16().float()
+    return rep
+
+
+@pytest.mark.parametrize("name", list(RELAY_CHAINS))
+@pytest.mark.parametrize("rpb", [3, 4])
+def test_matvec_relay_chain(mesh, rpb, name):
+    rep = relay_chain_check(mesh, 1, rpb, name)
+    assert all(not bad for _, _, bad, _ in rep), [(mv.name, bad[:8]) for mv, _, bad, _ in rep]
+
+
 # ---------------------------------------------------------------------------------------------------------------------
 # speed
 # ---------------------------------------------------------------------------------------------------------------------
