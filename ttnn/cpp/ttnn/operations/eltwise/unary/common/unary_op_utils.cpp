@@ -554,6 +554,17 @@ std::pair<std::string, std::string> get_op_init_and_func_parameterized(
                 fmt::format("add_unary_tile({}, {});", idst, scalar(std::bit_cast<uint32_t>(param0)))};
 
         case UnaryOpType::MUL_UNARY_SFPU:
+            if (input_dtype == DataType::INT32) {
+                return {
+                    "mul_unary_int32_tile_init();",
+                    fmt::format("mul_unary_tile_int32({}, {});", idst, scalar(int32_scalar_word(param0_raw, op_type)))};
+            }
+            if (input_dtype == DataType::UINT32) {
+                return {
+                    "mul_unary_int32_tile_init();",
+                    fmt::format(
+                        "mul_unary_tile_uint32({}, {});", idst, scalar(uint32_scalar_word(op_type, param0_raw)))};
+            }
             return {
                 "binop_with_scalar_tile_init();",
                 fmt::format("mul_unary_tile({}, {});", idst, scalar(std::bit_cast<uint32_t>(param0)))};

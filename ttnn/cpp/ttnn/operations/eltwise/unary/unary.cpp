@@ -728,32 +728,26 @@ Tensor add_sfpu(
 
 Tensor mul_sfpu(
     const Tensor& input_tensor,
-    float param,
+    operations::unary::ScalarVariant param,
     const std::optional<MemoryConfig>& memory_config,
     const std::optional<Tensor>& optional_output_tensor,
     const std::optional<CoreRangeSet>& sub_core_grids) {
-    using namespace operations::unary;
-    return operations::unary::detail::unary_impl(
+    return unary_with_scalar_variant(
+        operations::unary::UnaryOpType::MUL_UNARY_SFPU,
         input_tensor,
-        {EltwiseUnaryWithParam(UnaryOpType::MUL_UNARY_SFPU, param)},
+        param,
         memory_config,
         optional_output_tensor,
         sub_core_grids);
 }
 
 Tensor mul_sfpu(
-    float param,
+    operations::unary::ScalarVariant param,
     const Tensor& input_tensor,
     const std::optional<MemoryConfig>& memory_config,
     const std::optional<Tensor>& optional_output_tensor,
     const std::optional<CoreRangeSet>& sub_core_grids) {
-    using namespace operations::unary;
-    return operations::unary::detail::unary_impl(
-        input_tensor,
-        {EltwiseUnaryWithParam(UnaryOpType::MUL_UNARY_SFPU, param)},
-        memory_config,
-        optional_output_tensor,
-        sub_core_grids);
+    return mul_sfpu(input_tensor, param, memory_config, optional_output_tensor, sub_core_grids);
 }
 
 Tensor sub_sfpu(

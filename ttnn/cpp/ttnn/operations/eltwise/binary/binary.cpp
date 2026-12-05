@@ -1361,6 +1361,11 @@ Tensor binary_operation_addalpha(
     float alpha,
     const std::optional<MemoryConfig>& memory_config,
     const std::optional<Tensor>& output) {
+    TT_FATAL(
+        tt::tt_metal::is_floating_point(lhs.dtype()) && tt::tt_metal::is_floating_point(rhs.dtype()),
+        "addalpha requires floating-point inputs, got {} and {}",
+        lhs.dtype(),
+        rhs.dtype());
     ttsl::SmallVector<unary::EltwiseUnaryWithParam> rhs_activations{{unary::UnaryOpType::MUL_UNARY_SFPU, alpha}};
     return ttnn::detail::invoke_binary_ng(
         lhs,
@@ -1384,6 +1389,11 @@ Tensor binary_operation_subalpha(
     float alpha,
     const std::optional<MemoryConfig>& memory_config,
     const std::optional<Tensor>& output) {
+    TT_FATAL(
+        tt::tt_metal::is_floating_point(lhs.dtype()) && tt::tt_metal::is_floating_point(rhs.dtype()),
+        "subalpha requires floating-point inputs, got {} and {}",
+        lhs.dtype(),
+        rhs.dtype());
     ttsl::SmallVector<unary::EltwiseUnaryWithParam> rhs_activations{{unary::UnaryOpType::MUL_UNARY_SFPU, alpha}};
     return ttnn::detail::invoke_binary_ng(
         lhs,
