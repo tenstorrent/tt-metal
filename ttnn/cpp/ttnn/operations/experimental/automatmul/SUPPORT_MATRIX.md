@@ -92,12 +92,17 @@ automatmul: **native** (its kernels read / write it as given), **converted** (on
 
 ## Validation
 
+* QB2 single-die suite on the ISR round-3 merge (1345214d13b + 2cb2b85916f's cost fix), one pytest process per file, reset first [op sources of 1345214d13b synced over the sandbox checkout; 'tree' is the checkout's HEAD] (qb2-120-p04t03, tree afd3aaab95b): io 516 passed; l1s 81 passed, 2 skipped; raw 114 passed, 1 skipped; epi 118 passed; act 127 passed; act_fast 242 passed; 1d 82 passed; l1room 11 passed; mlp 17 passed; test_automatmul 170 passed, 2 skipped; guard 22 passed
+* QB2 test_automatmul_ccl in one process, on the merge [op sources of 1345214d13b synced over the sandbox checkout; 'tree' is the checkout's HEAD] (qb2-120-p04t03, tree afd3aaab95b): ccl 49 passed
 * QB2 single-die suite incl. test_automatmul_guard (round 3; one pytest process per file, reset first) (qb2-120-p04t03, tree b90d9692f5a): io 4 failed, 510 passed; l1s 81 passed, 2 skipped; raw 110 passed, 1 skipped; epi 118 passed; act 127 passed; act_fast 242 passed; 1d 82 passed; l1room 11 passed; mlp 17 passed; test_automatmul 170 passed, 2 skipped; guard 22 passed
 * QB2 the round-3 test subset after the tiny-tile test fix (bfp refusal, selu / softplus, batched, tile-by-tile, transpose_b) (qb2-120-p04t03, tree afd3aaab95b): io 34 passed, 480 deselected
+* QB2 after NAT-13/14/15 (batched readers one block ahead, batched DRAM-sharded I/O): io, test_automatmul, guard (qb2-120-p04t03, tree afd3aaab95b): io 516 passed; test_automatmul 170 passed, 2 skipped; guard 22 passed
+* QB2 batched / tile-by-tile / transpose_b subset and guard on the NAT-15 kernel (qb2-120-p03t08, tree afd3aaab95b): io 26 passed, 488 deselected; guard 22 passed
 * QB2 test_automatmul_ccl in one process (qb2-120-p04t03, tree b90d9692f5a): ccl 49 passed
 * QB2 test_automatmul_ccl one process per case (round 1) (qb2-120-p03t08, tree 22e6a087e08): ccl 49 / 49 cases passed, one process each
 * BH Galaxy chip 0 single-chip suite incl. guard (round 3) (bh-glx-120-d09u02, tree b90d9692f5a): io 4 failed, 510 passed; l1s 81 passed, 2 skipped; raw 110 passed, 1 skipped; epi 118 passed; act 127 passed; act_fast 242 passed; 1d 82 passed; l1room 11 passed; mlp 17 passed; test_automatmul 169 passed, 2 skipped, 1 deselected; guard 22 passed
 * BH Galaxy test_automatmul_glxmesh in one process (round 3) (bh-glx-120-d09u02, tree afd3aaab95b): glxmesh 142 passed
+* BH Galaxy single-chip test subset (bfp refusal, selu / softplus, batched, tile-by-tile, transpose_b; round 3, before NAT-15) (bh-glx-120-d09u02, tree afd3aaab95b): io 34 passed, 480 deselected
 
 ## NAT: automatmul vs tt-metal on the same I/O (2026-12-04)
 
@@ -123,11 +128,11 @@ Cells where tt-metal's best beats automatmul (in place or strips): GLX l70_qkv (
 
 | shape (B, M, K, N) | where | amm us | tt same I/O us (config) | ratio | amm, batched-DS I/O | tt batched-DS | ratio |
 |---|---|---|---|---|---|---|---|
-| wkv_b1_tp8 (16, 32, 128, 512) | QB2 (final kernel) | 9.434 | 10.487 (reuse pcn16 ibw4) | 0.90 | 7.919 | 8.741 | 0.91 |
-| wkv_b2_tp8 (16, 32, 512, 128) | QB2 (final kernel) | 7.574 | 8.453 (reuse pcn4 ibw4) | 0.90 | 7.982 | 8.096 | 0.99 |
-| wkv_b2_all (128, 32, 512, 128) | QB2 (final kernel) | 38.027 | 41.81 (reuse pcn4 ibw4) | 0.91 | 33.828 | 55.741 | 0.61 |
-| experts4_gu (4, 32, 2880, 5760) | QB2 (final kernel) | 194.524 | 246.833 (default) | 0.79 | 669.759 | refused | - |
-| experts4_dn_p128 (4, 128, 2880, 2880) | QB2 (final kernel) | 161.024 | 291.629 (default) | 0.55 | - | refused | - |
+| wkv_b1_tp8 (16, 32, 128, 512) | QB2 (merged tree) | 9.449 | 10.44 (reuse pcn16 ibw4) | 0.91 | 7.939 | 8.756 | 0.91 |
+| wkv_b2_tp8 (16, 32, 512, 128) | QB2 (merged tree) | 7.601 | 8.49 (reuse pcn4 ibw4) | 0.90 | 7.998 | 8.126 | 0.98 |
+| wkv_b2_all (128, 32, 512, 128) | QB2 (merged tree) | 38.082 | 41.761 (reuse pcn4 ibw4) | 0.91 | 33.953 | 55.724 | 0.61 |
+| experts4_gu (4, 32, 2880, 5760) | QB2 (merged tree) | 195.118 | 246.797 (default) | 0.79 | 665.924 | refused | - |
+| experts4_dn_p128 (4, 128, 2880, 2880) | QB2 (merged tree) | 161.281 | 291.414 (default) | 0.55 | - | refused | - |
 | wkv_b1_tp8 (16, 32, 128, 512) | GLX (pre-pipelining kernel, re-run owed) | 9.739 | 10.448 (reuse pcn16 ibw4) | 0.93 | 10.768 | 8.806 | 1.22 |
 | wkv_b2_tp8 (16, 32, 512, 128) | GLX (pre-pipelining kernel, re-run owed) | 8.818 | 8.462 (reuse pcn4 ibw4) | 1.04 | 10.561 | 8.176 | 1.29 |
 | wkv_b2_all (128, 32, 512, 128) | GLX (pre-pipelining kernel, re-run owed) | 43.197 | 42.031 (reuse pcn4 ibw4) | 1.03 | 50.199 | 55.833 | 0.90 |
