@@ -19,7 +19,7 @@ from typing import Optional
 from loguru import logger
 
 import ttnn
-from models.demos.common.prefill.runners.migration import serialize_prebuilt_kv_chunk_table
+from models.demos.common.prefill.runners.migration import KvCacheStage, serialize_prebuilt_kv_chunk_table
 from models.demos.deepseek_v3_d_p.tt.mla.rope import write_chunk_metadata
 from models.demos.gpt_oss_d_p.tt.ccl import CCLManager
 from models.demos.gpt_oss_d_p.tt.tt_prefill_runtime import TtPrefillRuntime
@@ -29,6 +29,7 @@ from .checkpoint import ErgoCheckpoint
 from .kv_migration import build_window_kv_chunk_table, export_window_rings
 from .model import ErgoModel, allocate_chunk_metadata
 from .rope import build_indexed_rope
+from .runners.adapters.ergo import ErgoKvCaches
 
 
 class ErgoPrefillRuntime(TtPrefillRuntime):
@@ -156,17 +157,23 @@ class ErgoPrefillRuntime(TtPrefillRuntime):
             return None
         return out
 
-    def kv_migration_stages(self, kv_caches, first_layer_idx=None, num_my_layers=None):
+    def kv_migration_stages(
+        self, kv_caches: ErgoKvCaches, first_layer_idx: Optional[int] = None, num_my_layers: Optional[int] = None
+    ) -> list[KvCacheStage]:
         """One ``KvCacheStage`` anchored on the global layers' K, for the runner's stage-layout gather."""
-        from models.demos.common.prefill.runners.migration import KvCacheStage
-
         kv = self._resolve_kv(kv_caches)
         first_layer_idx = self.config.first_layer_idx if first_layer_idx is None else int(first_layer_idx)
         num_my_layers = self.config.num_layers if num_my_layers is None else int(num_my_layers)
         return [KvCacheStage(int(kv.k.buffer_address()), first_layer_idx, num_my_layers)]
 
     def build_kv_chunk_table(
-        self, kv_caches, path: str, *, first_layer_idx: int = 0, num_my_layers=None, stage_layouts=None
+        self,
+        kv_caches: ErgoKvCaches,
+        path: str,
+        *,
+        first_layer_idx: int = 0,
+        num_my_layers: Optional[int] = None,
+        stage_layouts: Optional[list[list[dict]]] = None,
     ) -> str:
         """Serialize the 32-config table (``kv_migration.build_window_kv_chunk_table``) to ``path``; single rank only."""
         assert stage_layouts is None or all(len(layout) == 1 for layout in stage_layouts), "Ergo prefill is one rank"

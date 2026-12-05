@@ -25,6 +25,7 @@ from loguru import logger
 import ttnn
 from models.demos.common.prefill.runners.migration import _host_tag_int, get_num_dram_banks
 from models.demos.gpt_oss_d_p.tt.attention.kv_cache import NUM_CONTIGUOUS_TOKENS_IN_DRAM_BANK, GptOssKVCache
+from models.demos.gpt_oss_d_p.tt.ccl import CCLManager
 from models.demos.gpt_oss_d_p.tt.runners.kv_chunk_table import _chunk_size_bytes, _make_config, _stable_config_name
 
 SP_AXIS = 0
@@ -41,7 +42,7 @@ class WindowRings:
     window: int
 
 
-def allocate_window_rings(mesh_device, kv: GptOssKVCache, window: int) -> WindowRings:
+def allocate_window_rings(mesh_device: ttnn.MeshDevice, kv: GptOssKVCache, window: int) -> WindowRings:
     """Zeroed rings for every user's local layers in the slabs' memory layout, and the lookup buffers."""
     sp = mesh_device.shape[SP_AXIS]
     n_local = kv.k_sliding.shape[0] // kv.num_users
@@ -91,8 +92,15 @@ def ring_slab_rows(end: int, sp: int, chunk_size: int, capacity: int, window: in
 
 
 def export_window_rings(
-    mesh_device, kv: GptOssKVCache, rings: WindowRings, ccl, *, slot: int, end: int, chunk_size: int
-):
+    mesh_device: ttnn.MeshDevice,
+    kv: GptOssKVCache,
+    rings: WindowRings,
+    ccl: CCLManager,
+    *,
+    slot: int,
+    end: int,
+    chunk_size: int,
+) -> None:
     """Rebuild ``slot``'s local-layer rings from its slabs for positions applied up to ``end``."""
     sp = mesh_device.shape[SP_AXIS]
     n_local = kv.k_sliding.shape[0] // kv.num_users
@@ -153,7 +161,9 @@ def export_window_rings(
         packed.deallocate(True)
 
 
-def build_window_kv_chunk_table(mesh_device, kv: GptOssKVCache, rings: WindowRings, *, chunk_size: int):
+def build_window_kv_chunk_table(
+    mesh_device: ttnn.MeshDevice, kv: GptOssKVCache, rings: WindowRings, *, chunk_size: int
+) -> ttnn.experimental.disaggregation.KvChunkAddressTable:
     """The 32-config table: global layers' full-depth rows, then the local layers' rings, per kv head."""
     disagg = ttnn.experimental.disaggregation
     rows, cols = tuple(mesh_device.shape)
