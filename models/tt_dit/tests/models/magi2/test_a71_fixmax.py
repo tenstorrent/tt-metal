@@ -99,6 +99,11 @@ def test_ring_sdpa_fixmax(mesh_device):
             pck = sdpa_setup(mesh_device, q_chunk=qa, k_chunk=kc, reserve="row", worker=(wa, g.y - 1) if wa else None,
                              extra=True, ccl_cores=2 * NUM_LINKS)[0]  # fmt: skip
             variants.append((f"fix_k{kc}", sdpa_with_fixed_max(pck, c_tight), sink_fixed(c_tight), "0"))
+        kv8 = None
+        if os.environ.get("A71_KV8") == "1":  # bf8 K / V (LP SDPA_KV8), online and fixed offset
+            kv8 = (ttnn.typecast(k, ttnn.bfloat8_b), ttnn.typecast(v, ttnn.bfloat8_b))
+            variants += [("off_kv8", pc, sink, None),
+                         ("fix_kv8", sdpa_with_fixed_max(pc, c_tight), sink_fixed(c_tight), "0")]  # fmt: skip
         entry = {"c_tight": c_tight, "max_score_bound": round(qn * kn * scale, 3)}
         first = {}
         for rnd in range(rounds):
@@ -106,8 +111,10 @@ def test_ring_sdpa_fixmax(mesh_device):
                 if il is not None:
                     os.environ["TT_SDPA_FIXMAX_IL"] = il
 
+                kk, vv = kv8 if name.endswith("_kv8") else (k, v)
+
                 def call():
-                    return ops.ring_attention_with_sink(q, k, v, snk, ccl_manager=ccl, sp_axis=SP_AXIS,
+                    return ops.ring_attention_with_sink(q, kk, vv, snk, ccl_manager=ccl, sp_axis=SP_AXIS,
                                                         logical_n=tokens, scale=scale, program_config=cfg,
                                                         compute_kernel_config=compute, ccl_core_grid_offset=off)  # fmt: skip
 
