@@ -434,10 +434,13 @@ def add_gr_read(b, name: str, stream: GrStream, w: GrWeights, *, wdtype: str = "
     assert not (rd.xl and rd.sh), "x_local is for the replicated GR (sharded: W_down has K 2048)"
     assert not rd.xl or RB >= 2, "GR x_local needs RB >= 2"
     rd.dg = 4 if rd.xl else 1
-    # QMK_GR_NOFF=1 (off by default): the norm off the critical path. The n feed is r (1 + w) without the norm scale S
+    # QMK_GR_NOFF=1 / 2 (off by default): the norm off the critical path. The n feed is r (1 + w) without the norm scale S
     # (sent before the cross-core r^2 reduction); gr_mid scales the 4 x_local K-group partials (group g = branch g) by
     # S_g per batch row (gr_sfpu gr2_gsum_s). Needs x_local (RB >= 2), one glue half and one n-feed round.
-    rd.noff = os.environ.get("QMK_GR_NOFF", "0") == "1"
+    # 1: every read but the program's first (whose W_down waits on the readers' cold weight stream at program start:
+    # B 2 -0.4 us, B 8 +8 us from a reader whose weight reads end later); 2: every read
+    noff = os.environ.get("QMK_GR_NOFF", "0")
+    rd.noff = noff == "2" or (noff == "1" and not rd.first)
     if rd.noff:
         assert rd.xl and HV == 1 and not rd.sh, "QMK_GR_NOFF needs x_local W_down (QMK_GR_XL=1, RB >= 2) and HV 1"
     rd.nd = -(-(12 if rd.xl else 9) * 32 * RB // 1024)  # d: 9 chunks (x_local: h partials at 0..3, inj at 8..11)
@@ -481,7 +484,7 @@ def add_gr_read(b, name: str, stream: GrStream, w: GrWeights, *, wdtype: str = "
     rd.cbs = cbs
     # semaphores
     rd.sem_p = b.sem("gr_p", cores)
-    rd.tgt_p = b.sem_add("gr_p", cores[0], HV * NG)  # per half NG incs (the kernel waits tgt - (HV - 1 - v) NG)
+    rd.tgt_p = b.sem_add("gr_p", cores[0], HV * NG)  # per half NG incs (the kernel waits for all HV NG)
     for c in cores[1:]:
         b.sem_add("gr_p", c, HV * NG)
     leader = cores[0]
