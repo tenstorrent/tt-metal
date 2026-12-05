@@ -40,7 +40,6 @@ struct FabricEriscDatamoverOptions {
     eth_chan_directions direction = eth_chan_directions::EAST;  // only used by 2D to get the correct router direction
     tt::ARCH arch = tt::ARCH::Invalid;                          // selects the per-arch buffer slot tables
     bool vc2_forwards = false;                                  // VC2's senders forward, none is a worker
-    bool inter_domain = false;                                  // VC1 rides the domain torus
 };
 
 namespace builder_config {
@@ -146,11 +145,9 @@ constexpr uint32_t bubble_flow_control_injection_min_free_slots(uint32_t far_rec
     return std::max(arch_floor, beyond_cap);
 }
 
-// VC0, plus VC1 where it rides a domain torus. Injection flags and the protected-slot check share this.
-// Other fabrics leave VC1 unguarded (#68432).
-constexpr bool bubble_flow_control_enabled_on_vc(uint32_t vc, bool inter_domain) {
-    return vc == 0 || (inter_domain && vc == 1);
-}
+// The VCs that route over ring/torus wraps: VC0, and VC1, which carries landed inter-mesh traffic across the
+// destination mesh. Injection flags and the protected-slot check share this.
+constexpr bool bubble_flow_control_enabled_on_vc(uint32_t vc) { return vc <= 1; }
 
 uint32_t get_sender_channel_count(bool is_2D_routing);
 

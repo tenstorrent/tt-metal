@@ -1341,12 +1341,10 @@ FabricEriscDatamoverBuilder::CompileTimeArgs FabricEriscDatamoverBuilder::get_co
 
     // Bubble flow control, per VC: each VC's injection threshold comes from its own far receiver.
     std::array<uint32_t, builder_config::MAX_NUM_VCS> bubble_flow_control_injection_min_free_slots{};
-    const bool inter_domain_fabric = fabric_context.get_builder_context().get_intermesh_vc_config().inter_domain;
     if (final_enable_deadlock_avoidance) {
         constexpr size_t k_receiver_channel = 0;
         for (size_t vc = 0; vc < builder_config::MAX_NUM_VCS; ++vc) {
-            if (!builder_config::bubble_flow_control_enabled_on_vc(vc, inter_domain_fabric) ||
-                peer_layout.receivers[vc].empty()) {
+            if (!builder_config::bubble_flow_control_enabled_on_vc(vc) || peer_layout.receivers[vc].empty()) {
                 continue;
             }
             const size_t remote_slots = peer_layout.receivers[vc].at(k_receiver_channel).num_slots;
