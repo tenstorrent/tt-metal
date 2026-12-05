@@ -57,6 +57,23 @@ done
 
 sudo mkdir -p "$CONF_DIR" "${ROOT}/logs" "${STATE}/containerd" "${STATE}/nydus"
 
+# ── Sanitize /etc/resolv.conf for nydusd (hickory-dns) ───────────────────────
+# nydusd v2.4.x uses Rust's hickory-dns, which fails DNS resolution with
+# "directive at line N is not recognized" if /etc/resolv.conf contains any
+# non-standard directive (observed on self-hosted k8s runners). Back up the
+# original and filter unrecognized directives; snapshotter-down.sh restores it.
+if [ -r /etc/resolv.conf ]; then
+  BAD_RESOLV=$(grep -nEv '^[[:space:]]*($|[#;]|(nameserver|domain|search|sortlist|options)([[:space:]]|$))' /etc/resolv.conf || true)
+  if [ -n "$BAD_RESOLV" ]; then
+    echo "::warning::Sanitizing /etc/resolv.conf for nydusd (hickory-dns); unrecognized lines: ${BAD_RESOLV}"
+    if ! sudo test -f "${ROOT}/resolv.conf.orig"; then
+      sudo cp -a /etc/resolv.conf "${ROOT}/resolv.conf.orig"
+    fi
+    grep -E '^[[:space:]]*($|[#;]|(nameserver|domain|search|sortlist|options)([[:space:]]|$))' "${ROOT}/resolv.conf.orig" \
+      | sudo tee /etc/resolv.conf > /dev/null
+  fi
+fi
+
 # ── nydusd config (one dedicated nydusd per image, FUSE driver, registry backend) ──
 sudo tee "${CONF_DIR}/nydusd-config.fusedev.json" > /dev/null << EOF
 {

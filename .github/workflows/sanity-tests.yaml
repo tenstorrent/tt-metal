@@ -379,6 +379,7 @@ jobs:
       use-system-sfpi: true
       ref: ${{ needs.resolve-ref.outputs.sha }}
       checkout-filter: tree:0
+      use-nydus: ${{ inputs.use-nydus || false }}
 
   resolve-docker-pull-refs:
     needs: [check-harbor, build-artifact]

@@ -56,6 +56,11 @@ sudo awk -v root="$ROOT" -v state="$STATE" \
       sudo umount -l "$mnt" 2> /dev/null || true
     done
 
+if sudo test -f "${ROOT}/resolv.conf.orig"; then
+  sudo cp -a "${ROOT}/resolv.conf.orig" /etc/resolv.conf 2> /dev/null || true
+  echo "Restored /etc/resolv.conf from ${ROOT}/resolv.conf.orig"
+fi
+
 if [ "$KEEP" != "true" ]; then
   sudo rm -rf "$ROOT" "$STATE"
   echo "Removed ${ROOT} and ${STATE}"
