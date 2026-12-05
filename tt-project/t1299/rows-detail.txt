@@ -1,0 +1,13 @@
+Detail and luma against the start picture, on the served export (x264 veryfast crf 17, no sharpen), frames 0, 8, 24, 120. For information, not a line.
+hair = detail at hair scale, edge = at edge scale, each as a share of the start picture's (1.00 = as much);
+fur = the hedgehog's fur window (256, 464, 176, 176); luma = mean TV-range Y minus the picture's, grey levels.
+  this clip (the fix)  whole frame hair  f0 1.12  f8 1.41  f24 1.55  f120 1.79
+  this clip (the fix)  whole frame edge  f0 1.03  f8 1.21  f24 1.29  f120 1.41
+  this clip (the fix)  fur window hair   f0 1.15  f8 2.07  f24 2.17  f120 3.43
+  this clip (the fix)  fur window edge   f0 0.99  f8 1.62  f24 1.61  f120 2.39
+  this clip (the fix)  luma offset       f0 -1.40  f8 +0.05  f24 -0.60  f120 -2.15
+  job 366 (before)     whole frame hair  f0 1.12  f8 1.41  f24 1.55  f120 1.79
+  job 366 (before)     whole frame edge  f0 1.03  f8 1.21  f24 1.29  f120 1.41
+  job 366 (before)     fur window hair   f0 1.15  f8 2.07  f24 2.15  f120 3.42
+  job 366 (before)     fur window edge   f0 0.99  f8 1.62  f24 1.60  f120 2.39
+  job 366 (before)     luma offset       f0 -1.40  f8 +0.05  f24 -0.60  f120 -2.14

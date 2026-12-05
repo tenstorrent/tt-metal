@@ -1,0 +1,26 @@
+Device clip /home/smarton/fasth3/data/t1299/out/lxh/lxh-ex4s-n243-f4-a-s44.yuv, frames 0-68
+B. lossless: D.new (this task's device clip) against the float join (L.cpu):
+  leaves  phase 3 1.035 against 0.997 (+0.038) holds 0.07   R17 1.734 against 1.731 (+0.003) holds 0.05
+  grid    phase 3 1.046 against 1.002 (+0.044) holds 0.07   R17 1.964 against 2.034 (-0.070) holds 0.05
+  text    phase 3 0.981 against 0.965 (+0.016) holds 0.07   R17 1.562 against 1.555 (+0.007) holds 0.05   (given, not judged)
+  lines B1 and B2: PASS
+
+before: L.dev (job 366's frames) against the float join (L.cpu):
+  leaves  phase 3 1.264 against 0.997 (+0.267) OVER 0.07   R17 1.702 against 1.731 (-0.029) holds 0.05
+  grid    phase 3 1.307 against 1.002 (+0.305) OVER 0.07   R17 1.925 against 2.034 (-0.109) holds 0.05
+  text    phase 3 1.091 against 0.965 (+0.126) OVER 0.07   R17 1.547 against 1.555 (-0.008) holds 0.05   (given, not judged)
+
+export (given, not a pass line): D.new against the float join (L.cpu):
+  leaves  phase 3 1.817 against 1.850 (-0.033) holds 0.07   R17 1.178 against 1.085 (+0.093) OVER 0.05
+  grid    phase 3 1.902 against 1.984 (-0.082) OVER 0.07   R17 2.095 against 1.955 (+0.140) OVER 0.05
+  text    phase 3 2.223 against 2.203 (+0.020) holds 0.07   R17 2.008 against 1.792 (+0.216) OVER 0.05   (given, not judged)
+
+export, before: L.dev against the float join (L.cpu):
+  leaves  phase 3 1.939 against 1.850 (+0.089) OVER 0.07   R17 1.085 against 1.085 (+0.000) holds 0.05
+  grid    phase 3 2.182 against 1.984 (+0.198) OVER 0.07   R17 2.040 against 1.955 (+0.085) OVER 0.05
+  text    phase 3 2.441 against 2.203 (+0.238) OVER 0.07   R17 1.917 against 1.792 (+0.125) OVER 0.05   (given, not judged)
+
+s by frame around the joins (leaves window; frames 16-22, 33-39, 50-56):
+  L.cpu 0.606 1.039 1.192 0.532 0.784 0.990 1.148 | 0.485 0.897 1.074 0.527 0.483 0.502 0.876 | 0.464 0.877 1.041 0.473 0.460 0.499 0.785
+  L.dev 0.631 1.091 1.236 0.572 0.989 1.026 1.196 | 0.503 0.947 1.095 0.583 0.670 0.540 0.927 | 0.483 0.936 1.077 0.525 0.666 0.547 0.852
+  D.new 0.631 1.091 1.266 0.596 0.841 1.040 1.228 | 0.503 0.947 1.126 0.599 0.532 0.563 0.968 | 0.483 0.936 1.107 0.544 0.517 0.564 0.891
