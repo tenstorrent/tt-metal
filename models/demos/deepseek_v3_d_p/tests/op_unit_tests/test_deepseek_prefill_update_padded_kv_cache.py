@@ -635,14 +635,21 @@ def test_update_padded_kv_cache_single_iteration_prefill(
     ],
     indirect=["mesh_device", "device_params"],
 )
+@pytest.mark.parametrize("cores", ["all", "sub_core_grids"])
 @pytest.mark.timeout(0)
-def test_update_padded_kv_cache_tp_deduped_round_trip(mesh_device, device_params, sp_axis):
+def test_update_padded_kv_cache_tp_deduped_round_trip(mesh_device, device_params, sp_axis, cores):
     """KV dedup round trip: write consecutive chunks of known tokens into a TP-deduped cache with
     update_padded_kv_cache(tp_axis=...), read it back through striped_cache_to_host, undo the block-cyclic
     layout, and require every written row at its natural position, bit-exact. Writer and host reader then
     agree on the stripe order; test_mla_chunked_prefill's tp_sharded rows check
-    ring_mla's split-KV reads against the same writer."""
+    ring_mla's split-KV reads against the same writer. Also on a given set of cores (sub_core_grids: an offset
+    set of two ranges)."""
     tp_axis = 1 - sp_axis
+    sub_core_grids = (
+        ttnn.CoreRangeSet([ttnn.CoreRange((1, 0), (3, 1)), ttnn.CoreRange((5, 5), (6, 5))])
+        if cores == "sub_core_grids"
+        else None
+    )
     sp, tp = mesh_device.shape[sp_axis], mesh_device.shape[tp_axis]
     num_users, num_layers, num_chunks = 2, 2, 3
     # Each SP chip takes chunk_local tokens of a chunk and keeps 1/tp of them, so a stripe's run is
@@ -690,6 +697,7 @@ def test_update_padded_kv_cache_tp_deduped_round_trip(mesh_device, device_params
                     kv_actual_global=c * chunk_global,
                     cluster_axis=sp_axis,
                     tp_axis=tp_axis,
+                    sub_core_grids=sub_core_grids,
                 )
                 ttnn.deallocate(tt_input)
             expected[(u, l)] = torch.cat(written, dim=0)
@@ -2020,3 +2028,132 @@ def test_update_padded_kv_cache_split_rejects_transposed_tiles(mesh_device, scal
     if not scaled_fp8:
         with expect_error(RuntimeError, "ordinary face order"):
             ttnn.experimental.deepseek_prefill.update_padded_kv_cache(cache, upload(512, True), rope=rope, **kwargs)
+
+
+def _cache_bytes(cache, mesh_device, sp_axis, tp_axis):
+    """Raw cache bytes in stripe order (a TP-deduped cache) or concatenated over SP (TP-replicated)."""
+    if tp_axis is not None:
+        host = striped_cache_to_host(cache, mesh_device, sp_axis)
+    else:
+        host = ttnn.to_torch(cache, mesh_composer=ttnn.ConcatMeshToTensor(mesh_device, dim=2))
+    return host.contiguous().view(torch.uint8)
+
+
+@pytest.mark.parametrize(
+    "mesh_device, sp_axis, tp_axis",
+    [
+        pytest.param(
+            (1, 1),
+            0,
+            None,
+            marks=pytest.mark.requires_mesh_topology(mesh_shape=(1, 1), topology="mesh-1x1"),
+            id="1x1",
+        ),
+        pytest.param(
+            (2, 4),
+            0,
+            1,
+            marks=pytest.mark.requires_mesh_topology(mesh_shape=(2, 4), topology="mesh-2x4"),
+            id="2x4-tp1",
+        ),
+    ],
+    indirect=["mesh_device"],
+)
+# c10240 puts several units on a core, some starting a tile row (RoPE) mid-core; its inputs live in DRAM.
+@pytest.mark.parametrize("chunk_local", [128, 640, 10240], ids=["c128", "c640", "c10240"])
+@pytest.mark.parametrize("path", ["scalar", "metadata"])
+@pytest.mark.parametrize("clamp", [False, True], ids=["full", "clamped"])
+@pytest.mark.timeout(0)
+def test_update_padded_kv_cache_quantizing_write_matches_cast(mesh_device, sp_axis, tp_axis, chunk_local, path, clamp):
+    """A BF16 latent written into a scaled-FP8 cache is quantized by the op itself. Its cache rows must equal,
+    byte for byte, per_token_cast_to_fp8(round_scale_to_power_of_two=True) followed by the scaled split write,
+    over consecutive chunks at aligned and unaligned starts, on the scalar and metadata paths, with and
+    without a valid_global clamp."""
+    if not is_blackhole():
+        pytest.skip("FP8_E4M3 is Blackhole-only")
+    input_memory_config = ttnn.DRAM_MEMORY_CONFIG if chunk_local > 640 else ttnn.L1_MEMORY_CONFIG
+    sp = mesh_device.shape[sp_axis]
+    tp = 1 if tp_axis is None else mesh_device.shape[tp_axis]
+    num_users, num_layers = 2, 2
+    chunk_global = sp * chunk_local
+    starts = [0, chunk_global, chunk_global + 3 * ttnn.TILE_SIZE]
+    cache_tokens_per_chip = 4 * chunk_global // (sp * tp)
+
+    def make_cache():
+        return init_mla_kv_cache(
+            cache_format=MlaKvCacheFormat.SCALED_FP8,
+            hf_config=SimpleNamespace(kv_lora_rank=512, qk_rope_head_dim=64),
+            mesh_device=mesh_device,
+            seq_len=cache_tokens_per_chip * sp * tp,
+            mesh_shape=list(mesh_device.shape),
+            sp_axis=sp_axis,
+            num_kvpe_cache_layers=num_users * num_layers,
+            tp_axis=tp_axis,
+        ).storage
+
+    reference_cache, fused_cache = make_cache(), make_cache()
+    shard_dims = [None, None]
+    shard_dims[sp_axis] = 2  # the chunk split over SP, replicated over TP, as MLA's KV stem output is
+    mapper = ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=tuple(mesh_device.shape), dims=shard_dims)
+
+    def to_device(t):
+        return ttnn.from_torch(
+            t,
+            device=mesh_device,
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            memory_config=input_memory_config,
+            mesh_mapper=mapper,
+        )
+
+    def scalar_tensor(value):
+        return ttnn.from_torch(
+            torch.tensor([value], dtype=torch.int32),
+            device=mesh_device,
+            dtype=ttnn.uint32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
+        )
+
+    torch.manual_seed(23)
+    for user in range(num_users):
+        for layer in range(num_layers):
+            for start in starts:
+                # Per-token magnitudes spanning several binades exercise the power-of-two scales.
+                magnitude = torch.exp2(torch.randint(-12, 8, (1, 1, chunk_global, 1)).float())
+                latent = (torch.randn(1, 1, chunk_global, 512) * magnitude).to(torch.bfloat16)
+                latent[..., :7, :128] = 0  # all-zero blocks take the clamped scale
+                rope = torch.randn(1, 1, chunk_global, 64, dtype=torch.bfloat16)
+                tt_latent, tt_rope = to_device(latent), to_device(rope)
+                valid = start + chunk_global * 3 // 4 - 3 if clamp else None
+                if path == "metadata":
+                    meta = [scalar_tensor(user), scalar_tensor(start)]
+                    position = dict(valid_global=scalar_tensor(valid) if clamp else None)
+                else:
+                    meta = []
+                    position = dict(slot_idx=user, kv_actual_global=start, valid_global=valid)
+                common = dict(layer_idx=layer, num_layers=num_layers, cluster_axis=sp_axis, tp_axis=tp_axis)
+
+                latent_fp8, scales = ttnn.experimental.deepseek_prefill.per_token_cast_to_fp8(
+                    tt_latent, round_scale_to_power_of_two=True
+                )
+                ttnn.experimental.deepseek_prefill.update_padded_kv_cache(
+                    reference_cache, latent_fp8, *meta, **position, **common, rope=tt_rope, scales=scales
+                )
+                ttnn.experimental.deepseek_prefill.update_padded_kv_cache(
+                    fused_cache, tt_latent, *meta, **position, **common, rope=tt_rope
+                )
+                for t in (latent_fp8, scales, tt_latent, tt_rope):
+                    ttnn.deallocate(t)
+    ttnn.synchronize_device(mesh_device)
+
+    expected = _cache_bytes(reference_cache, mesh_device, sp_axis, tp_axis)
+    got = _cache_bytes(fused_cache, mesh_device, sp_axis, tp_axis)
+    assert torch.count_nonzero(expected) > 0
+    mismatched_rows = (got != expected).any(dim=-1).nonzero()
+    assert mismatched_rows.numel() == 0, (
+        f"{mismatched_rows.shape[0]} cache rows differ from the cast + scaled write; first at "
+        f"(slot, row) {mismatched_rows[0].tolist()}, byte columns "
+        f"{(got != expected)[tuple(mismatched_rows[0].tolist())].nonzero().flatten()[:16].tolist()}"
+    )

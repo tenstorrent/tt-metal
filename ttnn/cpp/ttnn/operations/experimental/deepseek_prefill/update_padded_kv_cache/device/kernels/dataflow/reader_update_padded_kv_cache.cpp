@@ -11,6 +11,7 @@
 #include "api/dataflow/circular_buffer.h"
 #include "ttnn/cpp/ttnn/operations/experimental/deepseek_prefill/update_padded_kv_cache/device/kernels/dataflow/cache_dataflow_helpers.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/deepseek_prefill/pack_scaled_fp8_kv_cache/shared_with_host/packed_kv_layout.hpp"
+#include "ttnn/cpp/ttnn/operations/experimental/deepseek_prefill/per_token_cast_to_fp8/device/kernels/dataflow/fp8_block_quant_dataflow.hpp"
 
 namespace packed = ttnn::operations::experimental::deepseek_prefill::pack_scaled_fp8_kv_cache;
 
@@ -47,7 +48,7 @@ inline void read_pages(
 // Templated on HasMeta so `if constexpr` DISCARDS the unused branch: kernel_main is not a template, so
 // an `if constexpr` there would still instantiate the metadata TensorAccessor and fail to compile the
 // scalar program, which carries no metadata accessor args.
-template <bool HasMeta, bool HasRope, bool HasScaled, bool TiledRope>
+template <bool HasMeta, bool HasRope, bool HasScaled, bool TiledRope, bool Quantize>
 static void run_reader() {
     // Index 8 follows the eight common args in update_padded_kv_cache_device_operation.cpp,
     // where reader_kernel.emplace_common_runtime_args({src_buffer}) appends the source binding.
@@ -92,9 +93,9 @@ static void run_reader() {
         // Gate the offset on HasMeta so this is a *dependent* template-id -- the scalar program has no
         // metadata accessor and must not name a fixed out-of-range compile-arg offset here.
         constexpr uint32_t kMetaArgsOffset = [] {
-            if constexpr (HasRope || HasScaled) {
+            if constexpr (HasRope || HasScaled || Quantize) {
                 constexpr auto rope_args = TensorAccessorArgs<
-                    (HasRope || HasScaled) ? decltype(src_args)::next_compile_time_args_offset() : 0>();
+                    (HasRope || HasScaled || Quantize) ? decltype(src_args)::next_compile_time_args_offset() : 0>();
                 if constexpr (HasScaled) {
                     constexpr auto scale_args =
                         TensorAccessorArgs<HasScaled ? rope_args.next_compile_time_args_offset() : 0>();
@@ -135,6 +136,38 @@ static void run_reader() {
     // CB page size, NOT get_tile_size(): in ROW_MAJOR a page is one token row, and a tile-size read
     // overruns the CB into the writer's metadata scratch. The writer derives its page bytes the same way.
     const uint32_t src_page_bytes = get_local_cb_interface(cb_id_in0).fifo_page_size;
+
+    if constexpr (Quantize) {
+        // num_pages counts (tile row, 128-wide latent block) units; unit u covers tile row u / blocks_per_row.
+        constexpr uint32_t blocks_per_row = get_named_compile_time_arg_val("quantize_blocks_per_row");
+        constexpr uint32_t latent_wt = get_compile_time_arg_val(4);
+        constexpr uint32_t block_wt = latent_wt / blocks_per_row;
+        constexpr uint32_t rope_cb_id = get_named_compile_time_arg_val("quantize_rope_cb");
+        constexpr uint32_t rope_wt = get_compile_time_arg_val(5);
+        constexpr auto rope_args = TensorAccessorArgs<Quantize ? src_args.next_compile_time_args_offset() : 0>();
+        const auto rope = TensorAccessor(rope_args, get_common_arg_val<uint32_t>(9));
+        CircularBuffer rope_cb(rope_cb_id);
+        CircularBuffer scaler_cb(get_named_compile_time_arg_val("quantize_scaler_cb"));
+        fp8_block_quant::fill_reduce_max_scaler(noc, scaler_cb);
+        const uint32_t first_unit = core_blocks_written;
+        for (uint32_t unit = first_unit; unit < first_unit + num_pages; ++unit) {
+            const uint32_t j = unit / blocks_per_row;
+            const uint32_t column_block = unit % blocks_per_row;
+            const uint32_t source_row = base + j + (j + start_in_stripe >= chunk_local_t ? jump : 0);
+            cb_in0.reserve_back(block_wt);
+            read_pages(noc, s, cb_in0, source_row * latent_wt + column_block * block_wt, block_wt, src_page_bytes);
+            if (column_block == 0) {
+                rope_cb.reserve_back(rope_wt);
+                read_pages(noc, rope, rope_cb, source_row * rope_wt, rope_wt, get_tile_size(rope_cb_id));
+                noc.async_read_barrier();
+                rope_cb.push_back(rope_wt);
+            } else {
+                noc.async_read_barrier();
+            }
+            cb_in0.push_back(block_wt);
+        }
+        return;
+    }
 
     const uint32_t num_blocks = HasRope ? num_pages : num_pages / Wt;
     for (uint32_t block = 0; block < num_blocks; ++block) {
@@ -216,6 +249,7 @@ void kernel_main() {
     constexpr bool has_metadata = get_compile_time_arg_val(1) != 0;
     constexpr bool has_rope = get_compile_time_arg_val(3) != 0;
     constexpr bool has_scaled = get_compile_time_arg_val(6) != 0;
+    constexpr bool quantize = get_named_compile_time_arg_val("quantize_latent") != 0;
     constexpr bool tiled_rope = get_compile_time_arg_val(7) != 0;
-    run_reader<has_metadata, has_rope, has_scaled, tiled_rope>();
+    run_reader<has_metadata, has_rope, has_scaled, tiled_rope, quantize>();
 }

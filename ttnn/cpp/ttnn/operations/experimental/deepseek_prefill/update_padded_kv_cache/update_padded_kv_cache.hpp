@@ -46,6 +46,9 @@ namespace ttnn::operations::experimental::deepseek_prefill::update_padded_kv_cac
 // kv_actual_global + chunk_global, and a chunk padding past the cache end is legal. The 32-token block
 // holding the last real token IS written (zero_padded_kv_cache clears its pad cells).
 //
+// `sub_core_grids` (optional, both forms): keeps the program on those cores (every worker core by default),
+// e.g. one sub-device's.
+//
 // (1) Scalar form (original): per-call `slot_idx`/`kv_actual_global` are host values, passed as
 //     common runtime args and patched on cache hits.
 ttnn::Tensor update_padded_kv_cache(
@@ -59,7 +62,8 @@ ttnn::Tensor update_padded_kv_cache(
     std::optional<uint32_t> valid_global = std::nullopt,
     std::optional<uint32_t> tp_axis = std::nullopt,
     const std::optional<ttnn::Tensor>& rope = std::nullopt,
-    const std::optional<ttnn::Tensor>& scales = std::nullopt);
+    const std::optional<ttnn::Tensor>& scales = std::nullopt,
+    const std::optional<CoreRangeSet>& sub_core_grids = std::nullopt);
 
 // (2) Per-element-tensor form (traceable): `slot_idx`/`kv_actual_global` are read on-device by the
 //     writer kernel from two 1-element uint32 DRAM tensors ([1,1,1,1], ROW_MAJOR, replicated across
@@ -80,7 +84,8 @@ ttnn::Tensor update_padded_kv_cache(
     const std::optional<ttnn::Tensor>& rope = std::nullopt,
     const std::optional<ttnn::Tensor>& scales = std::nullopt,
     uint32_t input_row_offset = 0,
-    std::optional<uint32_t> input_rows = std::nullopt);
+    std::optional<uint32_t> input_rows = std::nullopt,
+    const std::optional<CoreRangeSet>& sub_core_grids = std::nullopt);
 
 }  // namespace ttnn::operations::experimental::deepseek_prefill::update_padded_kv_cache
 

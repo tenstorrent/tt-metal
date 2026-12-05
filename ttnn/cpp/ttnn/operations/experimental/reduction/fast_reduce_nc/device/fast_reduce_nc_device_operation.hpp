@@ -48,6 +48,7 @@ std::vector<Tensor> fast_reduce_nc_split(
     int32_t dim,
     uint32_t split_output_width,
     const MemoryConfig& output_mem_config,
-    const DeviceComputeKernelConfig& compute_kernel_config);
+    const DeviceComputeKernelConfig& compute_kernel_config,
+    const std::optional<CoreRangeSet>& sub_core_grids = std::nullopt);
 
 }  // namespace ttnn::prim

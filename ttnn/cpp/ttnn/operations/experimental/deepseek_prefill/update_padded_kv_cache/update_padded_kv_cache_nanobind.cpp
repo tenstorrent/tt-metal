@@ -83,6 +83,10 @@ void bind_update_padded_kv_cache(nb::module_& mod) {
                     input is TILE BF16 latent and cache is ROW_MAJOR BF16, with width equal to
                     the sum of the two input widths. Packing and untilization are fused into
                     the cache write; both inputs must be interleaved, single-batch, single-head.
+                    With a scaled-FP8 cache (ROW_MAJOR FP8_E4M3, 656-byte rows) and no ``scales``,
+                    the op quantizes the TILE BF16 latent (512 values) itself, per token and
+                    128-value block with power-of-two scales, as
+                    ``per_token_cast_to_fp8(round_scale_to_power_of_two=True)`` does.
                 scales (ttnn.Tensor, optional): Select scaled-FP8 packing. Input is ROW_MAJOR
                     FP8_E4M3 latent (512 values), scales is ROW_MAJOR FP32 (4 values), and rope
                     is BF16 (64 values), ROW_MAJOR or TILE. Tiled RoPE is untilized inside this
@@ -92,6 +96,8 @@ void bind_update_padded_kv_cache(nb::module_& mod) {
                     to write; with ``input_rows``, write rows ``[input_row_offset, input_row_offset +
                     input_rows)`` of every head as if that slice were the input. Plain page copy only.
                 input_rows (int, optional, tensor form): rows in the window (multiple of 32).
+                sub_core_grids (ttnn.CoreRangeSet, optional): the cores the program may run on, e.g. one sub-device's
+                    (default: every worker core).
 
             Returns:
                 ttnn.Tensor: handle to `cache` with the new slab written in place.
@@ -109,7 +115,8 @@ void bind_update_padded_kv_cache(nb::module_& mod) {
                 std::optional<uint32_t>,
                 std::optional<uint32_t>,
                 const std::optional<Tensor>&,
-                const std::optional<Tensor>&>(&update_padded_kv_cache),
+                const std::optional<Tensor>&,
+                const std::optional<CoreRangeSet>&>(&update_padded_kv_cache),
             nb::arg("cache").noconvert(),
             nb::arg("input").noconvert(),
             nb::arg("slot_idx"),
@@ -120,7 +127,8 @@ void bind_update_padded_kv_cache(nb::module_& mod) {
             nb::arg("valid_global") = nb::none(),
             nb::arg("tp_axis") = nb::none(),
             nb::arg("rope").noconvert() = nb::none(),
-            nb::arg("scales").noconvert() = nb::none()),
+            nb::arg("scales").noconvert() = nb::none(),
+            nb::arg("sub_core_grids") = nb::none()),
         // Per-element-tensor form (traceable).
         ttnn::overload_t(
             nb::overload_cast<
@@ -136,7 +144,8 @@ void bind_update_padded_kv_cache(nb::module_& mod) {
                 const std::optional<Tensor>&,
                 const std::optional<Tensor>&,
                 uint32_t,
-                std::optional<uint32_t>>(&update_padded_kv_cache),
+                std::optional<uint32_t>,
+                const std::optional<CoreRangeSet>&>(&update_padded_kv_cache),
             nb::arg("cache").noconvert(),
             nb::arg("input").noconvert(),
             nb::arg("slot_idx").noconvert(),
@@ -149,7 +158,8 @@ void bind_update_padded_kv_cache(nb::module_& mod) {
             nb::arg("rope").noconvert() = nb::none(),
             nb::arg("scales").noconvert() = nb::none(),
             nb::arg("input_row_offset") = 0,
-            nb::arg("input_rows") = nb::none()));
+            nb::arg("input_rows") = nb::none(),
+            nb::arg("sub_core_grids") = nb::none()));
 }
 
 void bind_read_padded_kv_cache(nb::module_& mod) {
