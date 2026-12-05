@@ -21,7 +21,7 @@ f32_word(uint32_t r, uint32_t c, uint32_t tr) {  // word of element (r, c) of an
 }
 }  // namespace qmk_moe
 
-// C: LG_SEM, LG_TARGET, TR, LTB (fp32 [TR, 32] tile bytes), BATCH, STEP, P, OWN_SEM, DONE_SEM, DBG (marks 20-23).
+// C: LG_SEM, LG_TARGET, TR, LTB (fp32 [TR, 32] tile bytes), BATCH, STEP, P, OWN_SEM, DONE_SEM, DBG (marks 20-24).
 // runtime args at RT: LBUF address, TBUF address, row, leader noc (x, y), part, row owner noc (x, y), owner PART sem.
 //   P == 1: rows row, row + STEP, ... (whole rows per worker).
 //   P > 1:  one task per worker: (row, part) scans logits [256 part / P, 256 (part + 1) / P); parts > 0 send their
@@ -48,6 +48,9 @@ FORCE_INLINE void moe_route() {
         noc_async_write(tbuf + 4 * w, get_noc_addr(lx, ly, tbuf + 4 * w), bytes);
     };
     auto finish = [&](uint32_t r, const qmk_moe::Top8& t) {  // ids + weights of row r -> the leader
+        if constexpr (C::DBG) {
+            qmk::mark(24);  // the row's top-8 known (P > 1: merged), before the weights
+        }
         uint32_t wts[qmk_moe::TOPK];
         t.weights(wts);
         for (uint32_t k = 0; k < qmk_moe::TOPK; ++k) {
