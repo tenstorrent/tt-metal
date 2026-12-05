@@ -773,3 +773,10 @@ def test_state_spec_gdn_rows_follow_live_users():
     assert b4.gdn_layer_bytes < full.gdn_layer_bytes and b4.qsa_layer_bytes == full.qsa_layer_bytes
     assert b4.gdn[1].shape == (1, 1, 4, CFG.per_chip(4).gdn.qkv_width)
     assert StateSpec.from_config(CFG, users=32, live=32).total_bytes == full.total_bytes
+
+
+def test_live_users_bconfig_rows_tile_and_dead_rows():
+    for b, tile, dead in ((4, 4, 0), (8, 8, 0), (16, 16, 0), (32, 32, 0)):
+        c = M.ModelOptions(live=b).bconfig
+        assert (c.users, c.rows, c.rows_tile, c.dead_rows) == (b, b, tile, dead)
+    assert M.ModelOptions(live=4).bconfig.stock_mm_tile == 16  # stock DRAM-sharded matmul minimum
