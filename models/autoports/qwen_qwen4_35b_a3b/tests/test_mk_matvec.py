@@ -210,6 +210,52 @@ def test_matvec_chain(mesh, dependent, tiny):
         check(f"chain dep={dependent} {i}", mv.result(0, 4), ref)
 
 
+OWNER_CHAIN = [(2048, 288, "bf16", "fp32"), (2048, 1024, "bf16", "fp32"), (2048, 3088, "bf8", "fp32")]
+
+
+def build_owner_chain(mesh, B, rpb, *, seed=2, tiny=True, shapes=OWNER_CHAIN):
+    """rpb 4 regression (owner state): one shared x, A = a stream-K split with owners (2048 x 288: 9 groups of kt 64,
+    owners floor(64 g / 18) at rpb 4, the layer's attn_down owner set), B = complete-only on every reader (bf16), C =
+    the in_proj shape in bf8 (its own split). The layer's failure: C (and later stages) garbage on A's owners."""
+    torch.manual_seed(seed)
+    b = MkBuilder(mesh, batch=B, rpb=rpb, tiny=tiny)
+    x = torch.randn(B, shapes[0][0]).bfloat16().float()
+    xf = b.add(XFeed("x", PRODUCER, shapes[0][0], x_dram=x_tensor(mesh, x, b.tr)))
+    mvs = []
+    for i, (K, N, wd, od) in enumerate(shapes):
+        assert K == shapes[0][0]
+        w = [torch.randn(K, N) / K**0.5 for _ in range(b.chips)]
+        mvs.append(b.add(Matvec(f"oc{i}", w, xf, wdtype=wd, out_dtype=od)))
+    return b, x, mvs
+
+
+def owner_chain_report(x, mvs, B):
+    """per matvec: max rel err per column tile, the bad tiles and the readers whose stream-K units touch them"""
+    out = []
+    for mv in mvs:
+        y, ref = mv.result(0, B).float(), mv.reference(x, 0).float()
+        ce = (y - ref).abs().nan_to_num(1e30).amax(0) / (ref.abs().amax() + 1e-6)
+        ce = torch.nn.functional.pad(ce, (0, (-ce.numel()) % 32)).reshape(-1, 32).amax(1)
+        bad = [i for i, v in enumerate(ce.tolist()) if not v < 0.02]
+        rdr = sorted({r for n in bad for r, (u0, u1) in enumerate(mv.ranges)
+                      if u0 < (n // mv.nc + 1) * mv.kt and u1 > (n // mv.nc) * mv.kt})  # fmt: skip
+        out.append((mv, ce.max().item(), bad, rdr))
+    return out
+
+
+@pytest.mark.parametrize("rpb", [3, 4])
+def test_matvec_owner_chain(mesh, rpb):
+    b, x, mvs = build_owner_chain(mesh, 1, rpb)
+    assert mvs[0].split and mvs[0].owner, "A must have stream-K owners"
+    b.build().run()
+    rep = owner_chain_report(x, mvs, 1)
+    for mv, err, bad, rdr in rep:
+        print(f"OWNER_CHAIN rpb={rpb} reinit={os.environ.get('QMK_MV_REINIT', '0')} {mv.name} {mv.K}x{mv.N}: "
+              f"nc {mv.nc} split {mv.split} owners {sorted(mv.owner)[:12]} max rel {err:.3g} bad tiles {bad[:16]} "
+              f"(n {len(bad)}) readers {rdr[:16]}", flush=True)  # fmt: skip
+    assert all(not bad for _, _, bad, _ in rep), [(mv.name, bad[:8]) for mv, _, bad, _ in rep]
+
+
 # ---------------------------------------------------------------------------------------------------------------------
 # speed
 # ---------------------------------------------------------------------------------------------------------------------

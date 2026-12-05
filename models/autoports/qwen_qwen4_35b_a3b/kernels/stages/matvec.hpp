@@ -204,6 +204,7 @@ FORCE_INLINE void mv_compute() {
     cb_wait_front(C::CB_X, C::XCAP);
     uint32_t u = u0, k0 = 0;
     bool open = false;
+    [[maybe_unused]] bool owned = false;  // REINIT: this core ran the owner reduction
     while (u < u1) {
         const uint32_t n = (u1 - u) * C::NC < C::CH ? (u1 - u) * C::NC : C::CH;
         uint32_t slot;
@@ -267,10 +268,31 @@ FORCE_INLINE void mv_compute() {
                     cb_push_back(C::CB_OUT, 1);
                     cb_pop_front(C::CB_INBOX, nred);
                     cb_pop_front(C::CB_OWN, 1);
+                    owned = true;
                 }
             }
         }
         cb_pop_front(C::CB_W, n);
+    }
+    if constexpr (C::REINIT != 0) {
+        // rpb 4 bisect (QMK_MV_REINIT): after the owner reduction (unpack-to-dest copies + SFPU adds) re-run the
+        // hardware configure of the selected units, as at kernel start (srcA = CB_W, srcB = CB_X: SrcOrder::Reverse).
+        // Each thread first drains its own Tensix instructions (the configure writes are MMIO / cfg RMW).
+        if (owned) {
+            if constexpr (C::REINIT & 1) {
+                UNPACK((tensix_sync()));
+                UNPACK((llk_unpack_hw_configure<DST_ACCUM_MODE>(C::CB_W, C::CB_X)));
+            }
+            if constexpr (C::REINIT & 2) {
+                MATH((tensix_sync()));
+                MATH((llk_math_hw_configure<DST_ACCUM_MODE>(C::CB_W, C::CB_X)));
+            }
+            if constexpr (C::REINIT & 4) {
+                PACK((tensix_sync()));
+                PACK((llk_pack_hw_configure<DST_ACCUM_MODE>(C::CB_OUT)));
+                PACK((llk_pack_init<PackMode::Default>(C::CB_OUT)));
+            }
+        }
     }
     if constexpr (C::X_POP) {
         cb_pop_front(C::CB_X, C::XCAP);
