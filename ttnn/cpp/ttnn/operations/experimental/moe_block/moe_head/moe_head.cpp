@@ -49,6 +49,8 @@ HeadShape head_shape_of(
     const auto& topology = resources.topology();
     const auto& first_hops = resources.first_hops();
     const auto grid = resources.mesh_device().compute_with_storage_grid_size();
+    // (the port senders' packet-header budget is Blackhole's, kPacketHeadersPerRisc: Wormhole has 8 a RISC)
+    TT_FATAL(resources.mesh_device().arch() == tt::ARCH::BLACKHOLE, "moe_head: Blackhole only (fabric packet headers)");
     HeadShape shape;
     shape.rows = config.split_tokens() / topology.R / row_blocks;
     shape.row_blocks = row_blocks;

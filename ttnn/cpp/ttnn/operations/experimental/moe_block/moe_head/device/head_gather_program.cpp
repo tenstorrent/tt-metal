@@ -135,7 +135,7 @@ Args ChipProgram::latent_block(XDirection direction, uint32_t link) const {
     }
     TT_FATAL(
         peer_positions.size() <= moe_head_port_headers::kMaxLatentDestinations &&
-            model.group + 1 + peer_positions.size() <= kPacketHeadersPerRisc,
+            model.group + 4 + peer_positions.size() <= kPacketHeadersPerRisc,  // (head_plan.hpp port_group)
         "moe_head: packet headers: {} a RISC",
         kPacketHeadersPerRisc);
     Args out = {u32(peer_positions.size())};
