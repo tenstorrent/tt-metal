@@ -162,6 +162,10 @@ constexpr bool QSA_RED_ON = QSA_RED_MODE != 0;
 // per-user attention start (env QSA_EARLYATT, default 0; B > 1, not W4): no barrier 2; a core starts a user's
 // partial once that user's owner (and q / gates helpers) have finished their top-k and prologue work, instead of once
 // every core has
+// test only (env QSA_POISON): poison_step at the start of every step (qsa_dm.hpp)
+#ifndef QSA_POISON
+#define QSA_POISON 0
+#endif
 #ifndef QSA_EARLYATT
 #define QSA_EARLYATT 0
 #endif

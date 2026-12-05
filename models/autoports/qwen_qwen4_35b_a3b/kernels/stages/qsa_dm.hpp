@@ -774,6 +774,24 @@ __attribute__((noinline)) void br_read_q(const Ctx& x, uint32_t qc) {
 }
 
 // attention gathers of this core's chunks; one OP_ATT per partial
+#if QSA_POISON
+__attribute__((noinline)) void poison_step(const Ctx& x, bool own) {
+    auto fill = [](uint32_t addr, uint32_t bytes, uint32_t v) {
+        volatile tt_l1_ptr uint32_t* w = w32(addr);
+        for (uint32_t i = 0; i < bytes / 4; ++i) {
+            w[i] = v;
+        }
+    };
+    fill(x.scr + SCR_URDY, 4 * BMAX, 0xFFFFFFFFu);
+    fill(x.scr + SCR_SEL, SCR_SELST - SCR_SEL, 0);
+    fill(x.scr + SCR_SELL, SCR_URDY - SCR_SELL, 0);
+    if (own) {  // (OST / MST alias the score's KC / SR: this precedes the KC prefetch and the score)
+        fill(cb_base(CB_OST), 8 * MAXSTACK * 4096, 0x7F7F7F7Fu);
+        fill(cb_base(CB_MST), MAXSTACK * 4096, 0x7F7F7F7Fu);
+    }
+}
+#endif
+
 #if QSA_EARLYATT
 // (in place of barrier 2) this core's top-k and prologue work is done: for the user it owns and the user whose
 // prologue part 2 it ran, one increment of that user's ready word on every core holding a partial of it. A user is
@@ -954,6 +972,12 @@ FORCE_INLINE void qsa_brisc(const DmArgs& args) {
         const bool own = x.a.me < p.B && p.u[x.a.me].active();
         uint32_t m2;
         const bool p2 = p.p2_user(x.a.me, m2) < p.B;  // this core runs (parts m2 of) a user's prologue part 2
+#if QSA_POISON
+        // test only: garbage in what barrier 2 used to order, before this step's writers: the ready words (the clear
+        // below must win), the owner's selection list and the attention slice (page 0: wrong rows), and the owner's
+        // full stacks (fp32 3.4e38). A read before its writer, or a lost partial, shows in the outputs
+        poison_step(x, own);
+#endif
         if (own) {
             push_cmd(OP_PIX, (p.u[x.a.me].n - 1) % 4 == 3 ? 1 : 0, p.hlp);
         }

@@ -102,6 +102,7 @@ BUCKET = int(os.environ.get("QSA_BUCKET", "0"))
 UNROLL = int(os.environ.get("QSA_UNROLL", "0"))
 # per-user attention start instead of barrier 2 (qsa_dm.hpp QSA_EARLYATT)
 EARLYATT = int(os.environ.get("QSA_EARLYATT", "0"))
+POISON = int(os.environ.get("QSA_POISON", "0"))  # test only: qsa_dm.hpp poison_step every step
 assert not (BUCKET and HLIST), "QSA_BUCKET with QSA_HLIST"
 SELORD = int(os.environ.get("QSA_SELORD", "1"))
 assert 1 <= KVR <= CHMAX, KVR
@@ -370,6 +371,7 @@ class QsaStage:
                 ("QSA_BUCKET", str(BUCKET)),
                 ("QSA_UNROLL", str(UNROLL)),
                 ("QSA_EARLYATT", str(EARLYATT)),
+                ("QSA_POISON", str(POISON)),
                 ("QSA_SELORD", str(SELORD)),
                 ("QSA_DIET2", str(DIET2)),
             ]
@@ -698,6 +700,7 @@ def _make_qsa_mk():
             lines.append(f"#define QSA_BUCKET {BUCKET}")
             lines.append(f"#define QSA_UNROLL {UNROLL}")
             lines.append(f"#define QSA_EARLYATT {EARLYATT}")
+            lines.append(f"#define QSA_POISON {POISON}")
             lines.append(f"#define QSA_SELORD {SELORD}")
             lines.append(f"#define QSA_DIET2 {DIET2}")
             lines += [f"#define QSA_CBOFF_{k} {v}" for k, v in CB_OFF.items()]
