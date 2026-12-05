@@ -25,6 +25,7 @@ ap.add_argument("--wdtype", default="bf8")
 ap.add_argument("--seed", type=int, default=1)
 ap.add_argument("--cap", type=int, default=8320)
 ap.add_argument("--chunk", type=int, default=32)
+ap.add_argument("--pad", type=int, default=0)
 ap.add_argument("--full", type=int, default=1)
 ap.add_argument("--fused", type=int, default=0)
 ap.add_argument(
@@ -46,7 +47,7 @@ partial_sum = {}  # step -> sum over heads of the live rows
 for h in [int(x) for x in a.heads.split(",")]:
     chip = p * geom.kv_tp + h
     ws = w.chip_shard(geom, chip)
-    shape = QsaShape.from_dims(ws.dims, users=U, ctx=a.cap)
+    shape = QsaShape.from_dims(ws.dims, users=U, ctx=a.cap, pad_to=a.pad)
     orc = qd.Oracle(ws, qd.shard_case(case, w, slice(0, U), h), U, a.hist, a.steps)
     cos, sin = orc.cos, orc.sin
     t0 = time.time()

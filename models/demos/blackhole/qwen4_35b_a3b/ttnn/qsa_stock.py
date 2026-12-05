@@ -336,7 +336,11 @@ class QsaChipStock:
         diag = _u32(torch.tensor([r * s.users + (r - row0 if row0 <= r < row0 + s.users else 0) for r in range(TILE)]))
         self.diag_idx = ttnn.from_torch(diag.reshape(1, TILE), dtype=u32, layout=rm, device=dev, memory_config=DRAM)
         self.sentinel_pad1 = ttnn.from_torch(  # selection_row's [1,1,1,32] sentinel columns
-            _u32(torch.full((1, 1, 1, 2080 - s.budget), SENT)), dtype=u32, layout=rm, device=dev, memory_config=DRAM
+            _u32(torch.full((1, 1, 1, self.topk_w - s.budget), SENT)),
+            dtype=u32,
+            layout=rm,
+            device=dev,
+            memory_config=DRAM,
         )
         self.slot_zero = ttnn.from_torch(
             _u32(torch.zeros(1, 1, 1, 1)), dtype=u32, layout=rm, device=dev, memory_config=DRAM
@@ -624,6 +628,11 @@ class QsaChipStock:
                     first_tile=o_ik // TILE,
                 )
 
+            def f_gather_diag():  # row r's own-user segment of the wide score row (live row r -> user r - row0; dead rows: segment 0)
+                segs = [r - self.row0 if self.row0 <= r < self.row0 + s.users else 0 for r in range(TILE)]
+                T["sel"] = qsa_q4.segment_rows(T["scores"], segs, s.block_rows)
+                self._free("scores")
+
             def f_select_row():
                 T["sparse"] = qsa_q4.selection_row(
                     T["ids"],
@@ -697,7 +706,7 @@ class QsaChipStock:
                 ("ring_update", f_ring_update if self.idx_fast else ring_update),
                 ("pool_write", pool_write),
                 ("score", score),
-                ("gather_diag", gather_diag),
+                ("gather_diag", f_gather_diag if self.idx_fast else gather_diag),
                 ("mask_topk", mask_topk),
                 ("select_row", f_select_row),
                 ("main_tail", f_main_tail),

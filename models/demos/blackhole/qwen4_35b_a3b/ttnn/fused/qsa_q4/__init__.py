@@ -42,20 +42,23 @@ def selection_row(block_ids, sentinel_pad, block_offsets, row_keep_bits, row_fil
         or block_ids.layout != ttnn.ROW_MAJOR_LAYOUT
     ):
         raise ValueError(f"block ids must be uint32 ROW_MAJOR [1, 1, rows, {qb.BLOCK_IDS}], got {shape}")
+    sentinels = tuple(sentinel_pad.shape)[3]
     if (
-        tuple(sentinel_pad.shape) != (1, 1, 1, qb.SELECTION_WIDTH - qb.EXPANDED_WIDTH)
+        sentinels not in (32, 64)
+        or tuple(sentinel_pad.shape) != (1, 1, 1, sentinels)
         or sentinel_pad.dtype != ttnn.uint32
     ):
-        raise ValueError("sentinel_pad must be uint32 [1, 1, 1, 32]")
+        raise ValueError("sentinel_pad must be uint32 [1, 1, 1, 32 or 64] (selection width 2080 or 2112)")
+    width = qb.EXPANDED_WIDTH + sentinels
     qb._rows_at_least(block_offsets, 1, qb.EXPANDED_WIDTH, "block_offsets")
     offset_rows = tuple(block_offsets.shape)[2]
     if offset_rows != 1 and offset_rows < rows:
         raise ValueError(f"block_offsets must hold one row or >= {rows} rows, got {offset_rows}")
-    qb._rows_at_least(row_keep_bits, rows, qb.SELECTION_WIDTH, "row_keep_bits")
-    qb._rows_at_least(row_fill, rows, qb.SELECTION_WIDTH, "row_fill")
+    qb._rows_at_least(row_keep_bits, rows, width, "row_keep_bits")
+    qb._rows_at_least(row_fill, rows, width, "row_fill")
     lo, hi = (0, rows) if live is None else live
     mesh = block_ids.device()
-    out = fp.allocate((1, 1, rows, qb.SELECTION_WIDTH), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, mesh)
+    out = fp.allocate((1, 1, rows, width), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, mesh)
     groups = min(rows, SELECTION_GROUPS)
     nx = mesh.compute_with_storage_grid_size().x
     cores_of = [ttnn.CoreCoord(n % nx, n // nx) for n in range(qb.SELECTION_SLICES * groups)]
@@ -69,7 +72,10 @@ def selection_row(block_ids, sentinel_pad, block_offsets, row_keep_bits, row_fil
             core_set,
             compile_args,
             [
-                (cores_of[g * qb.SELECTION_SLICES + i], [*addresses, rows, i, offset_rows, g, groups, lo, hi, half])
+                (
+                    cores_of[g * qb.SELECTION_SLICES + i],
+                    [*addresses, rows, i, offset_rows, g, groups, lo, hi, half, sentinels],
+                )
                 for g in range(groups)
                 for i in range(qb.SELECTION_SLICES)
             ],
@@ -82,6 +88,7 @@ def selection_row(block_ids, sentinel_pad, block_offsets, row_keep_bits, row_fil
 
 KV_ROW_WRITER = fp.kernel_source("qsa_q4", "kv_row_writer.cpp")
 RING_ROW_WRITER = fp.kernel_source("qsa_q4", "ring_row_writer.cpp")
+SEGMENT_ROWS = fp.kernel_source("qsa_q4", "segment_rows.cpp")
 POST_ATTENTION_READER = fp.kernel_source("qsa_q4", "post_attention_reader.cpp")
 POST_ATTENTION_COMPUTE = fp.kernel_source("qsa_q4", "post_attention_compute.cpp")
 
@@ -175,3 +182,37 @@ def ring_write(projection, slot, ring, *, lanes, first_tile: int):
     )
     cbs = [fp.cb_descriptor(0, qb.BF16, qb.TILE_BF16, 5, core_set)]
     return fp.run_program([projection, slot, ring], fp.program_descriptor([kernel], cbs=cbs))
+
+
+def segment_rows(scores, segments, width: int):
+    """Row r of the result [1, 1, len(segments), width] = columns ``segments[r] * width`` .. ``+ width`` of row r of ``scores`` ([1, 1, >= rows, k * width]
+    bf16 ROW_MAJOR): the wide indexer's own-user score segment of every row, one core and one 4 KB row copy per row (replaces ttnn.embedding).
+    """
+
+    ttnn = qb.ttnn
+    rows = len(segments)
+    shape = tuple(scores.shape)
+    if (
+        len(shape) != 4
+        or shape[2] < rows
+        or shape[3] % width
+        or scores.dtype != qb.BF16
+        or scores.layout != ttnn.ROW_MAJOR_LAYOUT
+    ):
+        raise ValueError(f"scores must be ROW_MAJOR bf16 [1, 1, >= {rows}, k * {width}], got {shape}")
+    mesh = scores.device()
+    out = fp.allocate((1, 1, rows, width), qb.BF16, ttnn.ROW_MAJOR_LAYOUT, mesh)
+    cores = qb._lane_cores(rows, 0)
+    core_set = qb._core_rows(cores)
+    acc = fp.accessor_args
+    kernel = fp.reader_kernel(
+        SEGMENT_ROWS,
+        core_set,
+        [*acc(scores), *acc(out)],
+        [
+            (core, [scores.buffer_address(), out.buffer_address(), r, int(seg) * width * 2, width * 2])
+            for r, (core, seg) in enumerate(zip(cores, segments))
+        ],
+    )
+    cbs = [fp.cb_descriptor(0, qb.BF16, width * 2, 1, core_set)]
+    return fp.run_program([scores, out], fp.program_descriptor([kernel], cbs=cbs))

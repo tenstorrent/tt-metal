@@ -9,7 +9,8 @@
 //   back);
 //   * the slice's 256 columns are split over the core's two data-movement RISCs (runtime arg 13 = half: 0 = reader, 1 =
 //   writer kernel, 128 columns
-//     each; the 32 sentinel columns of the last slice go to half 1), each with its own 4 KB half of the 8 KB scratch;
+//     each; the sentinel columns (32 or 64) of the last slice go to half 1), each with its own 4 KB half of the 8 KB
+//     scratch;
 //   * runtime args 11, 12 = live_lo, live_hi.
 // selection_row (data movement only, one core per 256-column slice; the last slice also takes the 32 sentinel columns):
 // sparse[i] =
@@ -41,8 +42,8 @@ void kernel_main() {
     const uint32_t live_lo = get_arg_val<uint32_t>(11);
     const uint32_t live_hi = get_arg_val<uint32_t>(12);
     const uint32_t half = get_arg_val<uint32_t>(13);
-    constexpr uint32_t slice_columns = 128, slice_ids = slice_columns / 4, sentinel_columns = 32, last_slice = 7,
-                       expanded_columns = 2048;
+    const uint32_t sentinel_columns = get_arg_val<uint32_t>(14);  // 32 (width 2080) or 64 (width 2112), <= 64
+    constexpr uint32_t slice_columns = 128, slice_ids = slice_columns / 4, last_slice = 7, expanded_columns = 2048;
     constexpr uint32_t cb_scratch = 0;
     constexpr auto ids_args = TensorAccessorArgs<0>();
     constexpr auto offsets_args = TensorAccessorArgs<ids_args.next_compile_time_args_offset()>();
@@ -65,12 +66,12 @@ void kernel_main() {
     // cb_scratch is reserved once and never pushed: the rows' inputs and the output row at fixed offsets
     const uint32_t scratch_l1 = CircularBuffer(cb_scratch).get_write_ptr() + half * 4096;
     const CoreLocalMem<volatile uint32_t> ids_l1(scratch_l1);
-    const CoreLocalMem<volatile uint32_t> offsets_l1(
-        scratch_l1 + 128);  // layout: ids 128 B | offsets 512 | sentinel 128 | keep 640 | fill 640 | out 640
+    // layout: ids 128 B | offsets 512 | sentinel 256 | keep 768 | fill 768 | out 768 (< 4096)
+    const CoreLocalMem<volatile uint32_t> offsets_l1(scratch_l1 + 128);
     const CoreLocalMem<volatile uint32_t> sentinel_l1(scratch_l1 + 640);
-    const CoreLocalMem<volatile uint32_t> keep_l1(scratch_l1 + 768);
-    const CoreLocalMem<volatile uint32_t> fill_l1(scratch_l1 + 1408);
-    const CoreLocalMem<volatile uint32_t> out_l1(scratch_l1 + 2048);
+    const CoreLocalMem<volatile uint32_t> keep_l1(scratch_l1 + 896);
+    const CoreLocalMem<volatile uint32_t> fill_l1(scratch_l1 + 1664);
+    const CoreLocalMem<volatile uint32_t> out_l1(scratch_l1 + 2432);
 
     if (offset_rows == 1) {
         noc.async_read(offsets, offsets_l1, slice_columns * 4, {.page_id = 0, .offset_bytes = first_column * 4}, {});
