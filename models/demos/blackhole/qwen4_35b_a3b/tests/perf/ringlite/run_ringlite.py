@@ -63,7 +63,7 @@ class Taps:
     """Final hidden (input of the LM head) of every step through a persistent copy made inside the step (so traced runs read it too), and
     optionally the residual after each layer's mlp write (eager only)."""
 
-    def __init__(self, model, mesh, per_layer: bool):
+    def __init__(self, model, mesh, per_layer: bool, tap_dram: bool = True):
         self.mesh, self.buf = mesh, None
         self.layers: dict[int, list] = {}
         self.same_on_devices = True
@@ -72,7 +72,10 @@ class Taps:
 
         def tap(hidden):
             if self.buf is None:
-                self.buf = fp.allocate(tuple(hidden.shape), hidden.dtype, hidden.layout, mesh, hidden.memory_config())
+                # DRAM: this persistent buffer is allocated lazily, at the peak of the first step's L1 use, so in L1 it lands 24 KB below the
+                # persistent stack and later overlaps the gdn_step's static CBs (S3 root cause of the "L1 clash" with the L1 GDN aux)
+                mc = ttnn.DRAM_MEMORY_CONFIG if tap_dram else hidden.memory_config()
+                self.buf = fp.allocate(tuple(hidden.shape), hidden.dtype, hidden.layout, mesh, mc)
             ttnn.copy(hidden, self.buf)
             return orig(hidden)
 
@@ -261,6 +264,12 @@ def main():
         choices=["ring", "identity"],
         help="mesh: identity = no CCL (timing baseline of the 4 slices running concurrently; numbers meaningless)",
     )
+    ap.add_argument(
+        "--tap-mc",
+        default="dram",
+        choices=["dram", "hidden"],
+        help="mesh: memory config of the persistent final-hidden tap buffer",
+    )
     ap.add_argument("--dump-l1-on-error", action="store_true")
     ap.add_argument(
         "--reduce-out", default="dram", choices=["dram", "input"], help="mesh: memory config of the all_reduce output"
@@ -316,7 +325,8 @@ def run_mesh(a, chips, layer_ids, tokens, rec):
     ring = a.fabric == "ring"  # the 1x4 ring: FABRIC_1D_RING + Topology.Ring (the pair: FABRIC_1D + Linear)
     topo = ttnn.Topology.Ring if ring else ttnn.Topology.Linear
     rmc = ttnn.DRAM_MEMORY_CONFIG if a.reduce_out == "dram" else None
-    ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING if ring else ttnn.FabricConfig.FABRIC_1D)
+    if len(chips) > 1:  # one chip (the 1x1 control of the same build): no fabric
+        ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING if ring else ttnn.FabricConfig.FABRIC_1D)
     # CCL global semaphores are L1 buffers: without an L1_SMALL region they land mid-L1 and split the heap (the 40-layer model then dies in an op whose
     # static CB region meets the semaphore: "dataflow buffers clash with L1 buffers"); with l1_small_size they sit in L1_SMALL (probe: s3_l1_probe.py)
     mesh = ttnn.open_mesh_device(
@@ -350,7 +360,7 @@ def run_mesh(a, chips, layer_ids, tokens, rec):
                 variants=model.variant_count(),
                 **l1_view(mesh),
             )
-            taps = Taps(model, mesh, per_layer=a.tap_layers and mode == "eager")
+            taps = Taps(model, mesh, per_layer=a.tap_layers and mode == "eager", tap_dram=a.tap_mc == "dram")
             try:
                 d = run_steps(model, taps, tokens, a.steps, rec, mode)
             except (
