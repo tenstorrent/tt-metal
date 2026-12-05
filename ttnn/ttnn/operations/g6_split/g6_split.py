@@ -15,6 +15,8 @@ import ttnn
 from ttnn.operations._op_contract import ExcludedCell, UnsupportedAxisValue
 
 from .g6_split_program_descriptor import (
+    BLOCK_TILES,
+    CB_DEPTH_BLOCKS,
     L1_BUDGET_BYTES,
     MAX_PIECES,
     build_program,
@@ -117,10 +119,9 @@ def validate(input_tensor, split_size, dim=0):
         if all(axes.get(k) == v for k, v in exc.items()):
             raise ExcludedCell(f"g6_split: unsupported combination (refinement candidate): {exc}")
 
-    # L1 footprint (shape-independent for tile_aligned; never trips in practice).
-    geo = geometry(shape, split_size, d)
-    work = plan_work(geo["P"], input_tensor.device().compute_with_storage_grid_size())
-    footprint = l1_footprint_bytes(work["block_tiles"], work["cb_depth_blocks"], input_tensor.buffer_page_size())
+    # L1 footprint (BB-05). block_tiles <= BLOCK_TILES, so the knob ceiling bounds every
+    # shape; checking the bound avoids re-running split_work_to_cores on every call.
+    footprint = l1_footprint_bytes(BLOCK_TILES, CB_DEPTH_BLOCKS, input_tensor.buffer_page_size())
     if footprint > L1_BUDGET_BYTES:
         raise ValueError(f"g6_split: L1 footprint {footprint} B exceeds {L1_BUDGET_BYTES} B")
 
