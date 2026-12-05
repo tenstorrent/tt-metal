@@ -46,8 +46,9 @@ IP_TO_CATEGORY = {
     "board": "board",
     "eth": "eth",
 }
-# eth deployment tests live in the "tests" phase with ip="other". Route them to
-# the eth category by name so they don't land in stress_test.
+# The eth deployment tests, the galaxy load's links test and the checks read
+# around the tests live in the "tests" phase. Route them by name so they don't
+# land in stress_test.
 CHECK_CATEGORY = {
     "post_reset_state_stable": "reset",
     "eth_bandwidth": "eth",
@@ -56,8 +57,25 @@ CHECK_CATEGORY = {
     # DIDT screens are stress tests; Category has no didt value, and adding one changes the dashboard schema.
     "didt_runner_daily": "stress_test",
     "didt_runner_weekly": "stress_test",
+    "links_pair": "eth",
+    "links_sweep": "eth",
+    "end_fabric": "eth",
+    "hsc_input_status": "board",
+    "pcie_enum_count_after_tests": "pcie",
 }
 STRESS_PHASES = {"tests", "retest"}
+# A stress test that ran no test cases tested nothing (executed=0). The galaxy
+# load's bus-bar steps count none: each runs one program, so a PASS or FAIL ran.
+BUSBAR_STEP_PREFIX = "busbar_"
+
+# Cause class of a WARN/FAIL row, by category. A lost chip is UNKNOWN unless the run set the row's own cause from the
+# tray's power reads (diag/sensors.py).
+CAUSE_BY_CATEGORY = {
+    **dict.fromkeys(("pcie", "eth"), "PCIE/LINK"),
+    **dict.fromkeys(("gddr", "asic", "firmware", "thermal", "board"), "CHIP/BOARD"),
+}
+CHIP_LOST_CHECKS = {"pcie_enum_count", "asic_location_per_ubb"}
+TRAY_RE = re.compile(r"\((UBB\d)/U\d\)")
 
 # Benign fleet-wide WARNs: tracked but kept out of the actionable rollups.
 ACKNOWLEDGED_CHECKS = {"cpld_fw_old"}
@@ -93,8 +111,23 @@ DETAIL_RICH = {
     "eth_status_cable_lanes",
     "eth_status_cable_trays_alike",
     "eth_status_cabling",
+    "links_pair",
+    "links_sweep",
+    "tray_power",
+    "pcie_enum_count",
+    "pcie_aer_diff",
+    "asic_thermal_precheck",
+    "end_fabric",
+    "hsc_input_status",
+    "pcie_enum_count_after_tests",
+    "pcie_aer_delta",
+    "c8_telemetry",
     "erisc_debug",
 }
+
+# every bus-bar check (diag/busbar.py BUSBAR: a step's own check, its hang/numeric/link faults) names its chips
+# or step; a prefix, since the step names come from the tier's BUSBAR_STEPS or busbar_parts.
+BUSBAR_PREFIX = "busbar_"
 
 # numeric forensic checks: dropped from checks_fact, folded into runs rollups.
 GDDR_INFO_PREFIX = "gddr_info_"
@@ -173,6 +206,8 @@ CHECKS_COLS = [
     "testcases_failed",
     "executed",
     "details_short",
+    "cause",
+    "part",
 ]
 
 
@@ -210,6 +245,19 @@ def category_for(phase: str, check: dict) -> str:
     return IP_TO_CATEGORY.get(check.get("ip", ""), "other")
 
 
+def cause_for(category: str, check_name: str) -> str:
+    if check_name in CHIP_LOST_CHECKS or category == "reset":
+        return "UNKNOWN"
+    return CAUSE_BY_CATEGORY.get(category, "UNKNOWN")
+
+
+def part_cell(parts: list) -> str:
+    """The check's chips, '; '-joined; a tray with all 8 chips listed is named once."""
+    trays = [m.group(1) if m else None for m in map(TRAY_RE.search, parts)]
+    whole = {t for t in trays if t and trays.count(t) == 8}
+    return "; ".join(dict.fromkeys(f"{t} (all 8 chips)" if t in whole else p for p, t in zip(parts, trays)))
+
+
 def iter_checks(report: dict, primary_only: bool = True):
     for pname, ph in report.get("phases", {}).items():
         if primary_only and phase_kind(pname) != "primary":
@@ -238,12 +286,9 @@ def _hexint(v):
 
 
 def _max_asic_temp(report: dict):
-    c = _find_check(report, "asic_thermal_precheck")
-    if not c:
-        return ""
-    temps = (c.get("data", {}) or {}).get("all_temps_c", {}) or {}
-    vals = [float(v) for v in temps.values() if v not in ("", None)]
-    return round(max(vals), 1) if vals else ""
+    c = _find_check(report, "asic_thermal_precheck") or {}
+    t = (c.get("data", {}) or {}).get("hottest_temp_c")
+    return round(float(t), 1) if t not in ("", None) else ""
 
 
 def _gddr_temp_and_uncorr(report: dict):
@@ -350,8 +395,8 @@ def checks_rows(report: dict, meta: dict):
         cat = category_for(pname, c)
         tp, tf = _testcases(c)
         ran = isinstance(tp, int) and (tp + tf) > 0
-        executed = 0 if (cat == "stress_test" and not ran) else 1
-        cap = 400 if name in DETAIL_RICH else 140
+        executed = 0 if (cat == "stress_test" and not ran and not name.startswith(BUSBAR_STEP_PREFIX)) else 1
+        cap = 400 if name in DETAIL_RICH or name.startswith(BUSBAR_PREFIX) else 140
         rows.append(
             {
                 "schema_version": meta["schema_version"],
@@ -375,6 +420,8 @@ def checks_rows(report: dict, meta: dict):
                 "testcases_failed": tf,
                 "executed": executed,
                 "details_short": (c.get("details", "") or "").replace("\n", " | ")[:cap],
+                "cause": (c.get("cause") or cause_for(cat, name)) if st in ("WARN", "FAIL") else "",
+                "part": part_cell(c.get("parts") or []) if st in ("WARN", "FAIL") else "",
             }
         )
     return rows
