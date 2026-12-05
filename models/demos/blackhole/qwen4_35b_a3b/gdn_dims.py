@@ -43,7 +43,8 @@ STATE_BYTES_PER_LAYER = USERS * HEADS * HEAD_DIM * HEAD_DIM * 4  # fp32 [32, 8, 
 # DRAM peaks for the bound (GB/s per chip). The bound is state read + write = 2 x STATE_BYTES_PER_LAYER.
 # coordinator correction 2026-12-05: B1-PEAKS measured DRAM-sharded streaming 452-460 GB/s (b1/stock_sweep.jsonl,
 # pipe3 variants) vs 352-391 for interleaved ttnn.matmul; the state tensor's layout decides which one applies.
-PEAK_GBPS = {"sharded_stream": 455.0, "interleaved_matmul": 360.0, "custom_stream_cited": 490.0}
+# b1/hw.json (B1-PEAKS): custom bank-local stream 511.5 GB/s measured; stock DRAM-sharded pipelined matmul 455-474; stock interleaved matmul 360.5
+PEAK_GBPS = {"sharded_stream": 455.0, "interleaved_matmul": 360.0, "custom_stream_measured": 511.5}
 
 
 def bound_us(peak_gbps: float = PEAK_GBPS["sharded_stream"], extra_bytes: int = 0) -> float:
