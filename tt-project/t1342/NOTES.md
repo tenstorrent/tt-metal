@@ -1,30 +1,43 @@
 # Task 1342 notes (state; re-read only this after a compaction)
 
-State at 11:35 PST 12-05, written by run 4908 (a standard wake; it handed off `waiting` for a deep wake). The next
-run's hand-off goes to ITS OWN $TTP_RUN_DIR/result.json.
-Rules that bite: cap every output; no 1200; jobs only through t1342/blx04-submit.sh (chain1342.sh does it); CPU only
-through harness/bin/fasth3-cpu; never write chat-run, chat-int, sulphur, served trees; times in PST; no_push.
+State at 13:10 PST 12-05, written by run 4926 (a deep wake for the spec's updates of 12:15 and 12:45 PST; it handed
+off `waiting` for a deep wake). The next run's hand-off goes to ITS OWN $TTP_RUN_DIR/result.json.
+Rules that bite: cap every output; no 1200; no device job is needed any more; CPU only through harness/bin/fasth3-cpu;
+never write chat-run, chat-int, sulphur, served trees, other tasks' data; times in PST; no_push; a rule written first
+is never rewritten (dated additions only).
 numpy work: /home/smarton/fasth3/tt-metal/python_env/bin/python -I (system python3 has no numpy).
+P = /home/smarton/fasth3/private/blur-cardref, REF = /home/smarton/fasth3/data/t1342/ref/ex4-s44-f22-card.
 
 ## Live jobs
 - CPU card clip (cell cpu-card): refchain1342.sh, detached under run 4849, rc tt-project/state/runs/4849/refchain1342.rc
-  (0 clip whole, 75 memory, other = a piece failed twice), out /home/smarton/fasth3/data/t1342/ref/ex4-s44-f22-card/
-  (pieces.log: one line a piece = one forward; pieces 1-5 took 2322, 1701, 2561, 1741, 1441 s; piece 6 started
-  11:20 PST after the chain gave its place to post1342 from 10:29 to 11:20 PST). 8 forwards in pass 1, the upscale,
-  3 forwards at full size (2.25 times the rows), the decode to frames/NNNN.png. Pass 1 ends about 13:00-13:30 PST,
-  the clip about 17:00-18:30 PST, 21:00 PST at worst. It yields its fasth3-cpu place between pieces while
-  /home/smarton/fasth3/data/t1342/cpu.want exists (never leave that file behind).
-- p1cmp1342 (detached under run 4908, rc tt-project/state/runs/4908/p1cmp1342.rc, model-free): waits for
-  p1-done.json, then writes /home/smarton/fasth3/private/blur-cardref/p1-compare.txt (p1cmp1342.py: the CPU pass-1
-  latents against full-card.p1.npy and srv-card.p1.npy, PCC, per-channel PCC, mean abs difference, PCC by latent
-  frame) and sends one P1: note with the numbers, no reading. Yardstick: device all off against as served PCC 0.9958,
-  mean abs difference 0.049, std 1.04. Layout used and checked (start-noise PCC 0.088 at sigma 0.923, as expected;
-  other orders 0.003): device rows.reshape(F, H/2, W/2, C, 2, 2).transpose(3, 0, 1, 4, 2, 5) = ComfyUI's (C, F, H, W).
-- Device chains: both done. Jobs: 986 full.1 exit 7 (cold kernel builds), 988 srv.1 exit 7 (same), 993 full.2 exit 6
-  (learned upscaler raised at 7 latent frames; first error line and tail in
-  /home/smarton/fasth3/data/t1342/out/full/job993-tail.txt), 999 srv.2 exit 7 with srv-card kept, 1005 full.3 done
-  rc 0 at 10:10 PST, 1009 srv.3 done rc 0 at 10:25 PST. Task cap 12 jobs, 6 used. Tree 1f60777b73a1, build
-  e73131f2687c. Driver fix bb68635b105d (clip padded to 16 frames under the upscaler's keep mask).
+  (0 clip whole, 75 memory, other = a piece failed twice), out REF (pieces.log: one line a piece = one forward, 'rc 7'
+  = more pieces to go; pieces 1-8 = pass 1 took 2322, 1701, 2561, 1741, 1441, 4923 (with a yield), 1580, 1521 s).
+  Pass 1 and the upscale are done (p1-done.json, p2-up-video.npy, upscale.json, p2-sigmas.npy = 0.813, 0.618, 0.347,
+  0 = the device's refine sigmas). Pass 2: forward 1 of 3 started 12:44 PST (full size, about 2.25 times the rows of a
+  pass-1 forward: 3400-5700 s each), then the decode to frames/NNNN.png, p2-latent-video.npy, done.json. It yields its
+  fasth3-cpu place between pieces while /home/smarton/fasth3/data/t1342/cpu.want exists (never leave that file behind).
+- fin1342 (detached under run 4926, model-free; rc tt-project/state/runs/4926/fin1342.rc, log beside it; one line a
+  stage in P/fin.status, stage A's exit code in P/fin.a): A = extras1342.sh on the device clips (it waits for the
+  chain's current forward to end, about 13:40-14:20 PST), then one `CHEST:` note with the chest rows (no reading) and
+  an obligation progress line; B = waits for refchain1342.rc; C = rc 0: post1342.sh (exports and measures cpu-card
+  with the rest: rows.jsonl, table.txt, crops-fur-f8-f16-f21.jpg), then extras1342.sh again with cpu-card; another
+  rc: the last 20 lines of run.log go to fin.status. It exits 0 either way.
+  extras1342.sh writes in P: rows-chest.jsonl, table-chest.txt (head window and chest fur rows), console-3seeds.txt,
+  table-console.txt (Console's 10 s clips, seeds 44 42 43, both windows, 8 / 24 / 120), crops-chest-f8-f16-f21.jpg,
+  crops-chest-console-f8-f24-f120.jpg, look-head-f{8,21}-{console-cpu,cpu-alloff,served-stream4}.jpg, pulse.jsonl,
+  table-pulse.txt, p2-compare.txt (upscaled and final latents CPU against the twins, the sigmas).
+- Device chains: both done (jobs and rows under Done). Task cap 12 jobs, 6 used. Tree 1f60777b73a1, build e73131f2687c.
+
+## Done by run 4926
+- p1-compare.txt (12:42 PST): pass-1 latents, CPU card run against device all off PCC 0.9981 (per-channel 0.9962,
+  mean abs difference 0.030); against as served 0.9959 (0.9919, 0.051); yardstick all off against as served 0.9958
+  (0.9916, 0.049). So up to the end of pass 1 the CPU run and the all-off twin agree more closely than the two
+  device twins do. No reading by the rule yet: that needs the decoded CPU clip and the crops.
+- Scripts (commit 7f528cb3dd29): pulse1342.py (the first-22 pulse read, selftest ok), latcmp1342.py, chest1342.py,
+  extras1342.sh, fin1342.sh.
+- RULE-CARDREF.txt: dated addition of 13:05 PST, points (5) chest fur and (6) the pulse read with its yes / no /
+  cannot-be-decided line, written before any chest or pulse row existed. Do not rewrite it.
+- Ledger: the data folder is entry #7394 of blx04's change ledger (expires 2026-12-12).
 
 ## Done
 - Rule file /home/smarton/fasth3/private/blur-cardref/RULE-CARDREF.txt (read-only; additions of 08:52 and 09:26 PST).
@@ -54,21 +67,30 @@ numpy work: /home/smarton/fasth3/tt-metal/python_env/bin/python -I (system pytho
   removed, df2b9067156e), ref1342.sh/.py, refchain1342.sh.
 - Device clips: /home/smarton/fasth3/data/t1342/out/<label>/<label>-<plan>.{yuv,json,lat.npy,p1.npy,up.npy,kf.npy}.
 
-## Next (the deep wake, when runs/4849/refchain1342.rc exists)
-1. rc 0: start post1342.sh detached (it exports and measures cpu-card with the rest; if it would take over 5 min in
-   the session, hand off waiting on its rc at deep tier). rc not 0: tail run.log (capped), first error line, decide.
-2. Read p1-compare.txt; compare the final latents and the pass-2 sigmas CPU against device ([0.813, 0.618, 0.347, 0.0]).
-3. Look at the crops sheet once (an AI look; no person's look is claimed).
-4. Apply RULE-CARDREF.txt: cpu-card within 0.3 of the device twin with the same settings (dev-card-alloff; the served
-   row beside it) at every measured frame and no single strands = model's own; more than 0.3 above at frame 8 or the
-   last frame with strands the twin lacks = ours, then name the first differing stage; else mixed with the rows.
-   cpu-served-grid (about 3.5 h) only on an 'ours' reading (coordinator, 07:25 PST); otherwise say it was skipped.
-5. Answer in result.json `message` (plain words for the chat): the reading; the table with Console's row, BOX and
-   MARGIN named; the crops sheet path; the card's settings beside ours; CPU hours (sum of pieces.log seconds, 4
-   threads); what was not run. `ttp obligation receipt o496 "<evidence>"`. no_push.
-6. Hand-off must also name: cells (cpu-card, cpu-served-grid, dev-card-alloff, dev-card-served, dev-stream4), the
+## Next (the deep wake, when runs/4926/fin1342.rc exists)
+1. Read P/fin.status (tail, capped). Stage C 'chain rc not 0': read its tail lines, name the first error, decide
+   (a rerun of the failed piece resumes from the pieces on disk: refchain1342.sh).
+2. Read table.txt (the cpu-card rows beside dev-card-alloff), table-chest.txt, table-console.txt, table-pulse.txt,
+   p1-compare.txt and p2-compare.txt, each capped.
+3. Look once (an AI look; no person's look is claimed) at look-head-f8-cpu-alloff.jpg, look-head-f21-cpu-alloff.jpg,
+   look-head-f8-console-cpu.jpg, and at crops-chest-f8-f16-f21.jpg and crops-chest-console-f8-f24-f120.jpg: does the
+   chest fur fill the chest window at each frame? If not, move the window with the subject for that clip (BOX=... env
+   of measure1342.py rows / perframe.py, through fasth3-cpu) and say so in the row.
+4. Apply RULE-CARDREF.txt on the head window: cpu-card within 0.3 of dev-card-alloff at frames 8, 16 and 21 and no
+   single strands in its crop = model's own; more than 0.3 above at frame 8 or 21 with strands the twin lacks = ours,
+   then name the first differing stage (p1-compare, p2-compare, dev-alloff-latents-ref-vae say where) and start
+   cpu-served-grid (about 3.5 h, coordinator 07:25 PST: only on 'ours'); else mixed with the rows.
+5. Pulse line by the rule file's point (6), on the card clip's lossless rows: yes / no / cannot be decided; say that
+   22 frames hold 3 latent-frame starts (5, 9, 13) and what the check clips show (R22 beside Rrule).
+6. Answer in result.json `message` (plain words for the chat, no AI tag): the reading; the table (clip, settings,
+   head-window row frame by frame raw and sharpened, flicker, luma) with Console's row, BOX and MARGIN named; the
+   chest-fur rows beside it and Console's three-seed rows on both windows; the pulse rows and line; the crops sheet
+   paths; the card's settings beside ours (RULE-CARDREF.txt, first 40 lines); CPU hours (sum of pieces.log seconds
+   at 4 threads); what was not run (cpu-served-grid unless 'ours'; the workflow's quantized files, RTX Video Super
+   Resolution and film grain; the workflow file's 0.3 MP first pass; one seed, 22 frames).
+   `ttp obligation receipt o496 "<evidence>"`. no_push.
+7. Hand-off must also name: cells (cpu-card, cpu-served-grid, dev-card-alloff, dev-card-served, dev-stream4), the
    missing-entry fix (device-tag check, df2b9067156e), the cap raise 4 to 12 (6 used), run 4849 ending without a
-   hand-off, my stale .git/index.lock of 09:31 PST (removed 09:33 PST), the data folder in blx04's change ledger
-   (check `ttp machines change` first), and the follow-up: the tree's learned upscaler raises instead of falling
-   back to one pass under 9 latent frames (job 993).
-7. ttp obligation progress o496 every 2 h (last 11:25 PST) while the task is live.
+   hand-off, my stale .git/index.lock of 09:31 PST (removed 09:33 PST), ledger entry #7394, and the follow-up: the
+   tree's learned upscaler raises instead of falling back to one pass under 9 latent frames (job 993).
+8. ttp obligation progress o496 every 2 h (last 13:05 PST by run 4926; fin1342 records one after stage A).
