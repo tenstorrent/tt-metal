@@ -7,6 +7,9 @@
 //   PACK reads Dest[DST_TILE_IDX] (one tile).
 // For max/min the convention is in0=Dest[0], in1=Dest[1], out=Dest[2].
 //
+// With operand B in its own L1 format (unpack_to_dest only), buffer_A holds one src0 tile and
+// buffer_B one src1 tile per block, each unpacked with its own format (UInt8 bytes beside fp32 scales).
+//
 // Two execution paths, selected by `unpack_to_dest`:
 //   * unpack_to_dest=true  — UNPACK writes Dest directly (32-bit Dest formats,
 //                            and all integer/float mul/div variants).
@@ -42,6 +45,14 @@ inline std::uint32_t binary_sfpu_tiles_per_block(const std::uint32_t src0_tile_i
 #include "llk_unpack_unary_operand_to_dest.h"
 #include "params.h"
 
+// Unpacks L1 tile l1_tile_idx of the buffer behind bfd_id to DEST tile dst_tile_idx (one 4-face tile).
+inline void unpack_split_operand_to_dest(const std::uint32_t bfd_id, const std::uint32_t l1_tile_idx, const std::uint32_t dst_tile_idx)
+{
+    TT_SET_SRC_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, p_unpacr::UNP_A, l1_tile_idx);
+    TT_SET_DST_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, p_unpacr::UNP_A, _llk_unpack_to_dest_dst_tile_counter_(ckernel::DEFAULT_TENSOR_SHAPE, dst_tile_idx));
+    TT_UNPACR_DEST_TILE_INC(1 /*Dst_Tile_Idx_Inc*/, 1 /*Src_Tile_Idx_Inc*/, bfd_id, 0 /*SetDatValid*/);
+}
+
 void run_kernel(RUNTIME_PARAMETERS params)
 {
 #if defined(RUNTIME_FORMATS) && !defined(SPEED_OF_LIGHT)
@@ -53,6 +64,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const std::uint32_t TEST_FACE_R_DIM = params.TEST_FACE_R_DIM;
     const std::uint32_t num_faces       = params.num_faces;
     const Operand& buffer_A             = params.buffer_A;
+    const Operand& buffer_B             = params.buffer_B;
     const std::uint32_t SRC0_TILE_IDX   = params.SRC0_TILE_IDX;
     const std::uint32_t SRC1_TILE_IDX   = params.SRC1_TILE_IDX;
     const std::uint32_t DST_TILE_IDX    = params.DST_TILE_IDX;
@@ -60,6 +72,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const std::uint32_t tiles_per_block = binary_sfpu_tiles_per_block(SRC0_TILE_IDX, SRC1_TILE_IDX, DST_TILE_IDX);
     const std::uint32_t num_blocks      = dest_section_count(TILE_CNT, tiles_per_block);
     const std::uint32_t num_passes      = LOOP_FACTOR * num_blocks;
+    // Unpack-to-dest only: operands in different L1 formats come from separate buffers (runtime, for RUNTIME_FORMATS).
+    const bool split_operands = formats.unpack_B_src != formats.unpack_A_src;
 
     {
         START_PERF_MEASURE("INIT")
@@ -72,6 +86,14 @@ void run_kernel(RUNTIME_PARAMETERS params)
         ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_UNP0>(
             ckernel::tensor_shape_from_num_faces(TEST_FACE_R_DIM, num_faces), L1_ADDRESS(buffer_A[0]), formats.unpack_A_src);
         constexpr std::uint8_t bfd_unpack = ckernel::trisc::BFD_ID_UNP0;
+        if constexpr (unpack_to_dest)
+        {
+            if (split_operands)
+            {
+                ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_UNP1>(
+                    ckernel::tensor_shape_from_num_faces(TEST_FACE_R_DIM, num_faces), L1_ADDRESS(buffer_B[0]), formats.unpack_B_src);
+            }
+        }
 
         if constexpr (is_fp32_dest_acc_en && !unpack_to_dest)
         {
@@ -119,7 +141,19 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 }
                 if constexpr (unpack_to_dest)
                 {
-                    _llk_unpack_unary_operand_to_dest_block_(l1_tile_idx, 0 /*dst_tile_idx*/, tiles_per_block);
+                    if (split_operands)
+                    {
+                        // One tile from each buffer, each with its own output format and descriptor.
+                        const std::uint32_t block = pass % num_blocks;
+                        _llk_unpack_hw_configure_<p_unpacr::UNP_DEST>(static_cast<DataFormat>(formats.unpack_A_dst));
+                        unpack_split_operand_to_dest(ckernel::trisc::BFD_ID_UNP0, block, SRC0_TILE_IDX);
+                        _llk_unpack_hw_configure_<p_unpacr::UNP_DEST>(static_cast<DataFormat>(formats.unpack_B_dst));
+                        unpack_split_operand_to_dest(ckernel::trisc::BFD_ID_UNP1, block, SRC1_TILE_IDX);
+                    }
+                    else
+                    {
+                        _llk_unpack_unary_operand_to_dest_block_(l1_tile_idx, 0 /*dst_tile_idx*/, tiles_per_block);
+                    }
                 }
                 else
                 {
@@ -181,7 +215,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const DataFormat math_format = static_cast<DataFormat>(formats.math);
 
     // compute_kernel_hw_startup work: production runs it before the op's init, so it stays out of INIT.
-    if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
+    if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1 || PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE)
     {
         _llk_math_pack_sync_init_<dest_sync>();
     }
@@ -206,7 +240,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         // ADDR_MOD_0/1 or bank-0 programming, so both initializers can remain in
         // the INIT zone before the measured TILE_LOOP.
         _llk_math_eltwise_sfpu_init_();
-        test_utils::init_binary_sfpu_operation_quasar<SFPU_BINARY_OP, is_fp32_dest_acc_en, SFPU_SIGN_MAGNITUDE, APPROX_MODE, BROADCAST_TYPE>(ZERO_POINT);
+        test_utils::init_binary_sfpu_operation_quasar<SFPU_BINARY_OPERATION, is_fp32_dest_acc_en, SFPU_SIGN_MAGNITUDE, APPROX_MODE, BROADCAST_TYPE>(ZERO_POINT);
         PROFILER_SYNC();
     }
     {
@@ -239,7 +273,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     _llk_tile_regs_return_<DstClient::MATH, DstClient::UNPACK>();
                 }
                 test_utils::call_binary_sfpu_operation_quasar<
-                    SFPU_BINARY_OP,
+                    SFPU_BINARY_OPERATION,
                     dest_sync,
                     is_fp32_dest_acc_en,
                     SFPU_DST_ROUNDING_MODE,
@@ -247,9 +281,14 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     SFPU_SIGN_MAGNITUDE,
                     APPROX_MODE,
                     BROADCAST_TYPE>(SRC0_TILE_IDX, SRC1_TILE_IDX, DST_TILE_IDX, math_format);
-                if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
+                if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1 || PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE)
                 {
                     _llk_math_dest_section_done_<dest_sync, is_fp32_dest_acc_en>();
+                }
+                if constexpr (PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE)
+                {
+                    // Stands in for the idle pack's release, so MATH_PACK never fills up.
+                    ckernel::trisc::t6_semaphore_get(ckernel::trisc::semaphore::MATH_PACK);
                 }
             }
             // Drain SFPU, FPU, and MOP queues before PACK takes over.
@@ -289,7 +328,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const std::uint32_t num_blocks = dest_section_count(TILE_CNT, binary_sfpu_tiles_per_block(SRC0_TILE_IDX, SRC1_TILE_IDX, DST_TILE_IDX));
 
     // compute_kernel_hw_startup work: production runs it before the op's init, so it stays out of INIT.
-    if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
+    if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1 || PERF_RUN_TYPE == PerfRunType::PACK_ISOLATE)
     {
         _llk_pack_dest_init_<p_pacr::PACK0, dest_sync>();
     }
@@ -321,7 +360,12 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     _llk_packer_wait_for_math_done_();
                 }
                 _llk_pack_(DST_TILE_IDX, pass % num_blocks /*tile index*/, ckernel::DEFAULT_TENSOR_SHAPE);
-                if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
+                if constexpr (PERF_RUN_TYPE == PerfRunType::PACK_ISOLATE)
+                {
+                    // Stands in for the idle math's post, so the section done's SEMGET never underflows.
+                    ckernel::trisc::t6_semaphore_post(ckernel::trisc::semaphore::MATH_PACK);
+                }
+                if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1 || PERF_RUN_TYPE == PerfRunType::PACK_ISOLATE)
                 {
                     _llk_pack_dest_semaphore_section_done_<p_pacr::PACK0, dest_sync, is_fp32_dest_acc_en>();
                 }

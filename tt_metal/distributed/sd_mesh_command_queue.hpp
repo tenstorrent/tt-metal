@@ -8,6 +8,10 @@
 
 #include "mesh_command_queue_base.hpp"
 
+namespace tt::tt_metal::experimental {
+class KernelConfigBufferImpl;
+}  // namespace tt::tt_metal::experimental
+
 namespace tt::tt_metal::distributed {
 
 struct PerDeviceRuntimeArgs;
@@ -34,6 +38,7 @@ protected:
         const std::optional<BufferRegion>& region,
         std::unordered_map<IDevice*, uint32_t>& num_txns_per_device,
         ttsl::Span<const SubDeviceId> sub_device_ids = {}) override;
+    void prepare_shard_reads() override;
     void submit_memcpy_request(
         std::unordered_map<IDevice*, uint32_t>& num_txns_per_device,
         bool blocking,
@@ -52,10 +57,14 @@ public:
         std::shared_ptr<distributed::multihost::DistributedContext> distributed_context);
     ~SDMeshCommandQueue() override;
 
+    bool should_pin_write(const MeshBuffer& buffer, size_t local_bytes, size_t max_shard_bytes) const override;
+
     std::optional<MeshTraceId> trace_id() const override;
 
     WorkerConfigBufferMgr& get_config_buffer_mgr(uint32_t index) override;
     void enqueue_mesh_workload(MeshWorkload& mesh_workload, bool blocking) override;
+    void enqueue_mesh_workload(
+        MeshWorkload& mesh_workload, const experimental::KernelConfigBufferImpl& kernel_config_buffer, bool blocking);
 
     MeshEvent enqueue_record_event(
         ttsl::Span<const SubDeviceId> sub_device_ids = {},
@@ -91,6 +100,8 @@ public:
 
 private:
     void wait_for_cores_idle();
+    void enqueue_mesh_workload_impl(
+        MeshWorkload& mesh_workload, bool blocking, const experimental::KernelConfigBufferImpl* kernel_config_buffer);
 
     std::unordered_map<ChipId, std::vector<std::vector<CoreCoord>>> logical_cores_for_previous_workload_;
 
@@ -104,7 +115,8 @@ private:
         const MeshCoordinateRange& coord_range,
         Program& program,
         bool blocking,
-        const PerDeviceRuntimeArgs* per_device_runtime_args = nullptr);
+        const PerDeviceRuntimeArgs* per_device_runtime_args = nullptr,
+        const experimental::KernelConfigBufferImpl* kernel_config_buffer = nullptr);
     std::mutex logical_cores_mutex_;
 };
 
