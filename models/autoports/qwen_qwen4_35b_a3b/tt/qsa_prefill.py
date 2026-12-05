@@ -547,6 +547,10 @@ class QsaPrefill:
         P["rope"] = self._rep(torch.cat([c, s], -1).reshape(1, 1, Sp, 64), FP32)
         # kv writes: chunk row i (token pos0 + i) -> page bt[t // 128] * 32 + (t % 128) // 4, offset (t % 4) * 1024
         t = torch.arange(pos0, T)
+        assert T <= bt.numel() * BLOCK_TOK, (
+            f"QSA prefill: context {T} (pos0 {pos0} + S {S}) beyond slot {slot}'s block table "
+            f"({bt.numel()} blocks = {bt.numel() * BLOCK_TOK} tokens: the state's max_ctx / max_seq_len)"
+        )
         kvpage = bt[t // BLOCK_TOK] * 32 + (t % BLOCK_TOK) // 4
         P["kv_w"] = self._table(torch.stack([torch.arange(S), torch.zeros(S, dtype=torch.long), kvpage,
                                              (t % 4) * 1024], 1))  # fmt: skip
