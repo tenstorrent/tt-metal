@@ -1,0 +1,203 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
+# SPDX-License-Identifier: Apache-2.0
+"""B5-RINGLITE: run the per-chip SLICE model on a real multi-device mesh (device d holds slice ``chips[d]`` of the converter files).
+
+The layer / parts classes (b4-layer0, b2-*) were written for a 1x1 mesh: every upload is ``ttnn.from_torch(..., device=mesh)`` or
+``ttnn.to_device(host, mesh)`` of ONE chip's data, replicated by ttnn to every device of the mesh. Instead of threading a "chip list" through ~120
+upload sites, the upload is REPLAYED once per slice (``MeshSlices``):
+
+    for k in 1 .. K-1:   collect(k):  build the unit with chip = chips[k]; every upload (host form) is recorded (and really executed, replicated,
+                                      then freed with the throw-away unit)
+    build():                          build the unit with chip = chips[0]; upload j = ``from_host_shards([host_0, host_1 .. host_K-1])`` -> to_device
+                                      = device d gets slice d's bytes of upload j.  The call sequences of the K builds must match (shape / dtype /
+                                      layout / memory config per call: ``UploadMismatch`` otherwise).
+
+Uploads that are not plain replicated ones (a mapper other than ``ReplicateTensorToMesh`` / none, e.g. ``gdn_step.constant_tiles`` which already
+stacks per-device values) pass through unchanged: they are derived from the (now per-device) tensors, so they come out right.
+
+Programs that carry a chip-dependent COMPILE arg need one program per device: only ``experts_tail`` (``local_lo``); ``install`` sets
+``experts_tail.PER_DEVICE_LOCAL_LO``.  QSA ``row0`` = 16 * (slice // 2) is identical for slices {0, 1} (both of pair 0), which is why the pair run holds
+slices 0 and 1: for other slice pairs the QSA step inputs would need per-device values as well (see RESULT.md).
+
+For the 1x4 ring: ``chips = (0, 1, 2, 3)``, mesh shape (1, 4), ``ModelOptions.ring_devices = 4`` and the per-device QSA step inputs.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import dataclasses
+import gc
+from typing import Callable, Sequence
+
+import ttnn
+
+
+class UploadMismatch(RuntimeError):
+    pass
+
+
+def _sig(host, mc) -> tuple:
+    return (tuple(host.shape), str(host.dtype), str(host.layout), repr(mc))
+
+
+class MeshSlices:
+    """Record / replay of the host -> device uploads of per-slice builds on one mesh (see the module docstring)."""
+
+    def __init__(self, mesh, chips: Sequence[int]):
+        self.mesh, self.chips = mesh, tuple(int(c) for c in chips)
+        if len(self.chips) != int(mesh.get_num_devices()):
+            raise ValueError(f"{len(self.chips)} slices for a mesh of {mesh.get_num_devices()} devices")
+        self.mode: str | None = None
+        self.k = 0
+        self.pos = 0
+        self.rec: dict[int, list] = {}
+        self.stats = dict(uploads=0, passthrough=0)
+        self._o_from_torch = self._o_to_device = None
+        # the topology label a replicated upload carries (so the sharded uploads are indistinguishable for the stamping helpers)
+        probe = ttnn.from_torch(
+            __import__("torch").zeros(1, 1, 32, 32), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh,
+            mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
+        )  # fmt: skip
+        self.topology = probe.tensor_topology()
+        del probe
+
+    # ---- patching ---------------------------------------------------------------------------------------------------------
+    def install(self):
+        from models.demos.blackhole.qwen4_35b_a3b.config import Qwen4Config  # noqa: F401  (import check only)
+        from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import experts_stock as es
+        from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import experts_tail as et
+        from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import gr_read, qsa_gr_read
+        from models.demos.blackhole.qwen4_35b_a3b.ttnn.hcdense_consts import CFG
+
+        self._o_from_torch, self._o_to_device = ttnn.from_torch, ttnn.to_device
+        ttnn.from_torch, ttnn.to_device = self._from_torch, self._to_device
+        if len(self.chips) > 1:
+            et.PER_DEVICE_LOCAL_LO = [es.Geo.from_config(CFG, ep=4, chip=c).local_lo for c in self.chips]
+            # gr_read.noc_map reads its probe with a plain to_torch (no composer: fails on a mesh); qsa_gr_read.noc_map is the same probe with a
+            # per-device read and a cross-device equality check: the maps are identical (S1b), reuse it.
+            gr_read._NOC_MAPS[id(self.mesh)] = qsa_gr_read.noc_map(self.mesh)
+        return self
+
+    def uninstall(self):
+        from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import experts_tail as et
+
+        if self._o_from_torch is not None:
+            ttnn.from_torch, ttnn.to_device = self._o_from_torch, self._o_to_device
+            self._o_from_torch = self._o_to_device = None
+        et.PER_DEVICE_LOCAL_LO = None
+
+    def __enter__(self):
+        return self.install()
+
+    def __exit__(self, *exc):
+        self.uninstall()
+
+    # ---- the two patched entry points ---------------------------------------------------------------------------------------
+    @staticmethod
+    def _replicated(mapper) -> bool:
+        return mapper is None or isinstance(mapper, ttnn.ReplicateTensorToMeshWrapper)
+
+    def _from_torch(self, tensor, dtype=None, **kw):
+        if (
+            self.mode is None
+            or kw.get("device") is not self.mesh
+            or not self._replicated(kw.get("mesh_mapper"))
+            or tensor is None
+            or kw.get("spec") is not None
+        ):
+            self.stats["passthrough"] += 1
+            return self._o_from_torch(tensor, dtype, **kw)
+        mc = kw.get("memory_config")
+        host_kw = {k: v for k, v in kw.items() if k not in ("device", "mesh_mapper", "cq_id")}
+        host = self._o_from_torch(tensor, dtype, **host_kw)
+        return self._upload(host, mc)
+
+    def _to_device(self, tensor, device=None, **kw):
+        if self.mode is None or device is not self.mesh or ttnn.is_tensor_storage_on_device(tensor):
+            self.stats["passthrough"] += 1
+            return self._o_to_device(tensor, device, **kw)
+        return self._upload(tensor, kw.get("memory_config"))
+
+    def _upload(self, host, mc):
+        sig = _sig(host, mc)
+        kw = {} if mc is None else dict(memory_config=mc)
+        self.stats["uploads"] += 1
+        if self.mode == "collect":
+            self.rec[self.k].append((sig, host))
+            return self._o_to_device(
+                host, self.mesh, **kw
+            )  # replicated, real: the throw-away unit keeps building on it
+        shards = [host]
+        for k in range(1, len(self.chips)):
+            if self.pos >= len(self.rec[k]):
+                raise UploadMismatch(
+                    f"upload #{self.pos}: slice {self.chips[k]}'s build made only {len(self.rec[k])} uploads"
+                )
+            sk, hk = self.rec[k][self.pos]
+            if sk != sig:
+                raise UploadMismatch(f"upload #{self.pos}: slice {self.chips[0]} {sig} != slice {self.chips[k]} {sk}")
+            shards.append(hk)
+        self.pos += 1
+        dev = self._o_to_device(ttnn.from_host_shards(shards, self.mesh.shape), self.mesh, **kw)
+        dev.update_tensor_topology(self.topology)
+        return dev
+
+    # ---- the passes ---------------------------------------------------------------------------------------------------------
+    @contextlib.contextmanager
+    def collect(self, k: int):
+        assert self.mode is None and 1 <= k < len(self.chips)
+        self.mode, self.k, self.rec[k] = "collect", k, []
+        try:
+            yield
+        finally:
+            self.mode = None
+
+    @contextlib.contextmanager
+    def build(self):
+        assert self.mode is None
+        self.mode, self.pos = "build", 0
+        try:
+            yield
+            counts = {self.chips[k]: len(r) for k, r in self.rec.items()}
+            if any(c != self.pos for c in counts.values()):
+                raise UploadMismatch(f"slice {self.chips[0]} made {self.pos} uploads, the other slices {counts}")
+        finally:
+            self.mode = None
+            self.rec.clear()
+
+    def built_unit(self, base_factory: Callable, spec, make_build: Callable):
+        """One unit (layer / parts) on the mesh: the collect passes of slices 1.. on throw-away builds, then the real build."""
+        for k in range(1, len(self.chips)):
+            with self.collect(k):
+                tmp = base_factory(make_build(spec, self.chips[k]))
+            del tmp
+            gc.collect()
+        ttnn.synchronize_device(self.mesh)
+        with self.build():
+            unit = base_factory(spec)
+        gc.collect()
+        return unit
+
+
+def _build_for(spec_or_build, chip: int):
+    """A LayerSpec / BuildContext for ``chip`` with its own loader and shared dict (nothing of the throw-away build leaks into the real one)."""
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn.model import BuildContext, LayerSpec
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn.weights import WeightLoader
+
+    def fresh(b: BuildContext) -> BuildContext:
+        ld = None if b.loader is None else WeightLoader(b.mesh, b.cfg, b.weights_root, chip=chip)
+        return dataclasses.replace(b, chip=chip, loader=ld, shared={})
+
+    if isinstance(spec_or_build, LayerSpec):
+        return dataclasses.replace(spec_or_build, build=fresh(spec_or_build.build))
+    return fresh(spec_or_build)
+
+
+def layer_factory(ms: MeshSlices, base_factory: Callable) -> Callable:
+    """``Qwen4Model(layer_factory=...)``: every layer built on the mesh with per-device slice weights."""
+    return lambda spec: ms.built_unit(base_factory, spec, _build_for)
+
+
+def parts_factory(ms: MeshSlices, base_factory: Callable) -> Callable:
+    """``Qwen4Model(parts_factory=...)``: embedding / final mixer / LM head / PLE / tail constants likewise."""
+    return lambda build: ms.built_unit(base_factory, build, _build_for)

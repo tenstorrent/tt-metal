@@ -74,6 +74,8 @@ class ModelOptions:
     ple_advise: bool = (
         True  # pread mode: posix_fadvise(WILLNEED) every row first (cold table; ~0.1 ms when the table is resident)
     )
+    # ---- B5-RINGLITE: devices of the ring the candidate gather spans (4 = the TP4 design; 2 = the pair run, ttnn/mesh_slices.py) --------
+    ring_devices: int = 4
 
 
 @dataclass(frozen=True)
