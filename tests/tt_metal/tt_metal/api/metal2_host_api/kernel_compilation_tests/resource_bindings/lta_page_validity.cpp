@@ -1,0 +1,139 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+//
+// SPDX-License-Identifier: Apache-2.0
+
+// JIT-compile tests for tensor_accessor::is_local_page_valid, the device rule for which pages of a node's L1 region
+// hold sharded tensor data. Each kernel checks the rule with static_assert, so a wrong answer fails the compile
+// (mock Wormhole).
+
+#include <gtest/gtest.h>
+#include <vector>
+
+#include <tt-metalium/workload/mesh_workload.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
+
+#include "impl/program/program_impl.hpp"
+#include "distributed/mesh_device_impl.hpp"
+#include "metal2_host_api/test_helpers/test_helpers.hpp"
+#include "metal2_host_api/test_helpers/mock_device_fixtures.hpp"
+
+namespace tt::tt_metal::experimental {
+namespace {
+
+using test_helpers::MakeMinimalGen1DMKernel;
+using test_helpers::MakeMinimalWorkUnit;
+using test_helpers::ProgramSpecTestGen1;
+
+// Test helper (not a public API): a ProgramSpec with one DM kernel of source `source` on node (0, 0).
+ProgramSpec MakeOneDMKernelProgramSpec(const char* source) {
+    KernelSpec kernel = MakeMinimalGen1DMKernel("dm");
+    kernel.source = KernelSpec::SourceCode{source};
+    return ProgramSpec{
+        .name = "lta_page_validity",
+        .kernels = {kernel},
+        .work_units = {MakeMinimalWorkUnit("work_unit", NodeCoord{0, 0}, {"dm"})},
+    };
+}
+
+// 3 x 1 pages in shards of 2 x 1 pages on 2 banks: bank 1 holds pages {2, padding}.
+constexpr const char* kPartial1DShardSource = R"(
+#include "internal/tensor/lta_layout.h"
+using tensor_accessor::is_local_page_valid;
+constexpr tensor_accessor::LtaLayout kLayout{
+    .rank = 2, .num_banks = 2, .bank_index = 1, .tensor_shape_in_pages = {3, 1}, .shard_shape_in_pages = {2, 1}};
+static_assert(is_local_page_valid(kLayout, 0));
+static_assert(!is_local_page_valid(kLayout, 1));
+void kernel_main() {}
+)";
+
+TEST_F(ProgramSpecTestGen1, CPU_PaddingPageOfAPartial1DShardIsNotValid) {
+    // The last page of a partial 1D shard is padding; the pages before it hold data.
+    Program program(*mesh_device_, MakeOneDMKernelProgramSpec(kPartial1DShardSource));
+
+    EXPECT_NO_THROW(program.impl().compile(mesh_device_->impl().get_devices()[0]));
+}
+
+// 3 x 3 pages in shards of 2 x 2 pages on 4 banks: bank 1 holds shard (0, 1), whose second column is padding, so its
+// valid pages {0, 2} have a gap.
+constexpr const char* kPartial2DShardSource = R"(
+#include "internal/tensor/lta_layout.h"
+using tensor_accessor::is_local_page_valid;
+constexpr tensor_accessor::LtaLayout kLayout{
+    .rank = 2, .num_banks = 4, .bank_index = 1, .tensor_shape_in_pages = {3, 3}, .shard_shape_in_pages = {2, 2}};
+static_assert(is_local_page_valid(kLayout, 0));
+static_assert(!is_local_page_valid(kLayout, 1));
+static_assert(is_local_page_valid(kLayout, 2));
+static_assert(!is_local_page_valid(kLayout, 3));
+void kernel_main() {}
+)";
+
+TEST_F(ProgramSpecTestGen1, CPU_ValidPagesOfAPartial2DShardCanHaveGaps) {
+    // In a 2D shard that is partial in its last dim, valid and padding pages alternate.
+    Program program(*mesh_device_, MakeOneDMKernelProgramSpec(kPartial2DShardSource));
+
+    EXPECT_NO_THROW(program.impl().compile(mesh_device_->impl().get_devices()[0]));
+}
+
+// 5 x 1 pages in shards of 1 x 1 page on 2 banks, round-robin: bank 1 holds shards {1, 3} in slots 0 and 1, and its
+// slot 2 would hold shard 5, which does not exist.
+constexpr const char* kSlotPastTheLastShardSource = R"(
+#include "internal/tensor/lta_layout.h"
+using tensor_accessor::is_local_page_valid;
+constexpr tensor_accessor::LtaLayout kLayout{
+    .rank = 2, .num_banks = 2, .bank_index = 1, .tensor_shape_in_pages = {5, 1}, .shard_shape_in_pages = {1, 1}};
+static_assert(is_local_page_valid(kLayout, 0));
+static_assert(is_local_page_valid(kLayout, 1));
+static_assert(!is_local_page_valid(kLayout, 2));
+void kernel_main() {}
+)";
+
+TEST_F(ProgramSpecTestGen1, CPU_SlotPastTheLastShardOfABankIsNotValid) {
+    // A bank that holds one shard fewer than the others has an empty last slot.
+    Program program(*mesh_device_, MakeOneDMKernelProgramSpec(kSlotPastTheLastShardSource));
+
+    EXPECT_NO_THROW(program.impl().compile(mesh_device_->impl().get_devices()[0]));
+}
+
+// 2 x 3 pages in shards of 1 x 2 pages on 2 banks: shards 1 and 3 are partial (their second page is padding).
+// Round-robin, bank 0 holds shards {0, 2}; contiguous, bank 0 holds shards {0, 1}.
+constexpr const char* kContiguousVersusRoundRobinSource = R"(
+#include "internal/tensor/lta_layout.h"
+using tensor_accessor::is_local_page_valid;
+constexpr tensor_accessor::LtaLayout kRoundRobin{
+    .rank = 2, .num_banks = 2, .bank_index = 0, .tensor_shape_in_pages = {2, 3}, .shard_shape_in_pages = {1, 2}};
+constexpr tensor_accessor::LtaLayout kContiguous{
+    .rank = 2, .num_banks = 2, .bank_index = 0, .is_shard_contiguous = true,
+    .tensor_shape_in_pages = {2, 3}, .shard_shape_in_pages = {1, 2}};
+static_assert(is_local_page_valid(kRoundRobin, 3));
+static_assert(!is_local_page_valid(kContiguous, 3));
+void kernel_main() {}
+)";
+
+TEST_F(ProgramSpecTestGen1, CPU_PageValidityFollowsTheShardDistributionStrategy) {
+    // The same local page holds data under round-robin distribution and is padding under contiguous distribution.
+    Program program(*mesh_device_, MakeOneDMKernelProgramSpec(kContiguousVersusRoundRobinSource));
+
+    EXPECT_NO_THROW(program.impl().compile(mesh_device_->impl().get_devices()[0]));
+}
+
+// A node that holds no bank of the tensor has no valid page.
+constexpr const char* kNoBankSource = R"(
+#include "internal/tensor/lta_layout.h"
+#include "api/tensor/tensor_binding_token.h"
+using tensor_accessor::is_local_page_valid;
+constexpr tensor_accessor::LtaLayout kLayout{
+    .rank = 2, .num_banks = 2, .bank_index = tensor_accessor::kNoBankIndex,
+    .tensor_shape_in_pages = {2, 1}, .shard_shape_in_pages = {1, 1}};
+static_assert(!is_local_page_valid(kLayout, 0));
+void kernel_main() {}
+)";
+
+TEST_F(ProgramSpecTestGen1, CPU_NoPageIsValidOnANodeWithoutABank) {
+    // A node outside the tensor's shard grid holds no tensor data.
+    Program program(*mesh_device_, MakeOneDMKernelProgramSpec(kNoBankSource));
+
+    EXPECT_NO_THROW(program.impl().compile(mesh_device_->impl().get_devices()[0]));
+}
+
+}  // namespace
+}  // namespace tt::tt_metal::experimental
