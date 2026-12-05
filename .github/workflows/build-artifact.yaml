@@ -526,6 +526,18 @@ jobs:
         working-directory: /work # https://github.com/actions/runner/issues/878
 
     steps:
+      - name: Record disk usage before build
+        run: |
+          df_summary() { df -h "$1" 2> /dev/null | awk 'NR==2 { printf "%s used / %s avail (%s)", $3, $4, $5 }'; }
+          DF_ROOT_BEFORE=$(df_summary /)
+          DF_WORK_BEFORE=$(df_summary /work)
+          echo "df -h before (/): ${DF_ROOT_BEFORE}"
+          echo "df -h before (/work): ${DF_WORK_BEFORE}"
+          {
+            echo "DF_ROOT_BEFORE=${DF_ROOT_BEFORE}"
+            echo "DF_WORK_BEFORE=${DF_WORK_BEFORE}"
+          } >> "$GITHUB_ENV"
+
       - name: Configure S3 ccache storage
         # Failing internal jobs draws attention immediately so we can fix them and make them fast.
         # Forks will never have secrets; don't fail the job for them, they'll just run slower
@@ -847,6 +859,23 @@ jobs:
             echo '' >> $GITHUB_STEP_SUMMARY
             echo '</details>' >> $GITHUB_STEP_SUMMARY
           fi
+
+      - name: Record disk usage after build
+        run: |
+          df_summary() { df -h "$1" 2> /dev/null | awk 'NR==2 { printf "%s used / %s avail (%s)", $3, $4, $5 }'; }
+          DF_ROOT_AFTER=$(df_summary /)
+          DF_WORK_AFTER=$(df_summary /work)
+          echo "df -h after (/): ${DF_ROOT_AFTER}"
+          echo "df -h after (/work): ${DF_WORK_AFTER}"
+          {
+            echo "### Default build disk usage (${DISTRO} ${VERSION} ${{ inputs.build-type }})"
+            echo ""
+            echo "| Mount | df -h before | df -h after |"
+            echo "|---|---|---|"
+            echo "| \`/\` (container rootfs) | ${DF_ROOT_BEFORE:-n/a} | ${DF_ROOT_AFTER} |"
+            echo "| \`/work\` (workspace) | ${DF_WORK_BEFORE:-n/a} | ${DF_WORK_AFTER} |"
+            echo ""
+          } | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}"
 
       - name: ☁️ Upload packages
         if: ${{ inputs.publish-package }}
