@@ -9,6 +9,10 @@ device program. validate() gates the call, then the output is the input's own de
 the squeezed shape (tt::tt_metal::view via ttnn._ttnn.tensor.experimental_tensor_view): metadata
 only, no allocation, no value moved or read, the input stays valid and unchanged. validate()
 refuses every call outside the storage condition, so this is the op's one path.
+
+The host path is the whole cost of the call, so it avoids the slow pybind accessors measured in
+Perf 1 (iterating a ttnn.Shape: ~2 us; the view binding itself: ~3 us): shapes are indexed and
+re-ranked with Shape.to_rank, never converted to Python sequences on the hot path.
 """
 
 from __future__ import annotations
@@ -80,51 +84,75 @@ def _canonical_dim(input_tensor, dim) -> int:
     return dim + n if dim < 0 else dim
 
 
-def validate(input_tensor, dim) -> int:
-    """Gate the call; return the canonical dim."""
-    d = _canonical_dim(input_tensor, dim)
-
-    if input_tensor.storage_type() != ttnn.StorageType.DEVICE:
-        raise ValueError("g6_squeeze: input_tensor must be on device")
-    mem = input_tensor.memory_config()
-    if mem.buffer_type != ttnn.BufferType.DRAM or mem.memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED:
+def _refuse_memory(mem):
+    if mem.buffer_type != _DRAM or mem.memory_layout != _INTERLEAVED:
         raise ValueError(f"g6_squeeze: input_tensor must be DRAM interleaved, got {mem}")
 
-    shape = tuple(input_tensor.shape)
+
+def _validate(input_tensor, dim, _DEVICE=_DEVICE, _DRAM_MC=ttnn.DRAM_MEMORY_CONFIG, _TILE=_TILE):
+    """Gate the call; return (canonical dim, input logical shape, rank, layout).
+
+    Hot path: every check below is one pybind accessor and a compare (Perf 1 host budget)."""
+    shape = input_tensor.shape
     n = len(shape)
-    if n not in (3, 4, 5):
+    if type(dim) is int and -n <= dim < n:
+        d = dim + n if dim < 0 else dim
+    else:
+        d = _canonical_dim(input_tensor, dim)  # raises on a bad dim; accepts int subclasses
+
+    if input_tensor.storage_type() != _DEVICE:
+        raise ValueError("g6_squeeze: input_tensor must be on device")
+    mem = input_tensor.memory_config()
+    if mem != _DRAM_MC:  # one compare on the hot path; the field check decides otherwise
+        _refuse_memory(mem)
+
+    if n < 3 or n > 5:
         raise ValueError(f"g6_squeeze: rank must be 3..5, got {n}")
     if shape[d] != 1:
         raise ValueError(f"g6_squeeze: dim {dim} has size {shape[d]}, not 1")
 
     layout = input_tensor.layout
     # Storage condition: the output's pages are the input's pages in the same order.
-    plane_dims = 2 if layout == ttnn.TILE_LAYOUT else 1
-    if d >= n - plane_dims:
+    if d >= n - (2 if layout == _TILE else 1):
         raise ValueError(
             f"g6_squeeze: squeezing dim {d} of a rank-{n} {layout} tensor changes its page layout "
             "(storage condition fails)"
         )
 
-    axes = {"dtype": input_tensor.dtype}
-    scenario = ({"input_shape": shape, "dim": dim, "layout": layout},)
-    for axis_name, tagger in INPUT_TAGGERS.items():
-        axes[axis_name] = tagger(scenario, axes)
+    # Registry gate. Equivalent to projecting INPUT_TAGGERS over the scenario: tag_layout is the
+    # scenario's layout, and EXCLUSIONS is matched on the same (dtype, layout) axes.
+    dtype = input_tensor.dtype
+    if dtype not in SUPPORTED["dtype"]:
+        raise UnsupportedAxisValue(f"g6_squeeze: dtype={dtype!r} not in SUPPORTED {SUPPORTED['dtype']}")
+    if layout not in SUPPORTED["layout"]:
+        raise UnsupportedAxisValue(f"g6_squeeze: layout={layout!r} not in SUPPORTED {SUPPORTED['layout']}")
+    if EXCLUSIONS:
+        axes = {"dtype": dtype, "layout": layout}
+        for exc in EXCLUSIONS:
+            if all(axes.get(k) == v for k, v in exc.items()):
+                raise ExcludedCell(f"g6_squeeze: unsupported combination (refinement candidate): {exc}")
 
-    for axis, allowed in SUPPORTED.items():
-        if axes[axis] not in allowed:
-            raise UnsupportedAxisValue(f"g6_squeeze: {axis}={axes[axis]!r} not in SUPPORTED {allowed}")
-    for exc in EXCLUSIONS:
-        if all(axes.get(k) == v for k, v in exc.items()):
-            raise ExcludedCell(f"g6_squeeze: unsupported combination (refinement candidate): {exc}")
-
-    # BB-05: one page must be double-buffered inside the op's L1 stage budget.
-    aligned_page = input_tensor.buffer_aligned_page_size()
-    if STAGE_DEPTH * aligned_page > STAGE_BUDGET_BYTES:
+    if input_tensor.buffer_aligned_page_size() > _MAX_ALIGNED_PAGE:
         raise ValueError(
-            f"g6_squeeze: page of {aligned_page} B cannot be staged {STAGE_DEPTH}-deep in {STAGE_BUDGET_BYTES} B of L1"
+            f"g6_squeeze: page of {input_tensor.buffer_aligned_page_size()} B cannot be staged "
+            f"{STAGE_DEPTH}-deep in {STAGE_BUDGET_BYTES} B of L1"
         )
-    return d
+    return d, shape, n, layout
+
+
+def validate(input_tensor, dim) -> int:
+    """Gate the call; return the canonical dim."""
+    return _validate(input_tensor, dim)[0]
+
+
+def _drop_dim(shape, n, d):
+    """`shape` without its size-1 dim d, as a ttnn.Shape (no Python iteration of the Shape)."""
+    if d:
+        for i in range(d):
+            if shape[i] != 1:
+                return ttnn.Shape([shape[i] for i in range(n) if i != d])
+    # Every dim up to and including d is 1: dropping d == dropping one leading 1.
+    return shape.to_rank(n - 1)
 
 
 # ---------------------------------------------------------------------------
@@ -133,12 +161,13 @@ def validate(input_tensor, dim) -> int:
 
 
 def g6_squeeze(input_tensor: ttnn.Tensor, dim: int) -> ttnn.Tensor:
-    d = validate(input_tensor, dim)
-    shape = list(input_tensor.shape)
-    out = shape[:d] + shape[d + 1 :]
-    # Padded shape: TILE = last two dims rounded up to whole tiles; ROW_MAJOR = logical.
-    if input_tensor.layout == ttnn.TILE_LAYOUT:
-        padded = out[:-2] + [-(-out[-2] // 32) * 32, -(-out[-1] // 32) * 32]
+    d, shape, n, layout = _validate(input_tensor, dim)
+    # Logical: dim d dropped. Padded: ROW_MAJOR = logical; TILE = the input's padded shape without
+    # dim d (last two dims rounded up to whole tiles; d lies outside them by the storage condition).
+    if d == 0:  # every production case but one: dropping a leading 1
+        logical = shape.to_rank(n - 1)
+        padded = input_tensor.padded_shape.to_rank(n - 1) if layout == _TILE else logical
     else:
-        padded = out
-    return _view(input_tensor, ttnn.Shape(out), ttnn.Shape(padded))
+        logical = _drop_dim(shape, n, d)
+        padded = _drop_dim(input_tensor.padded_shape, n, d) if layout == _TILE else logical
+    return _view(input_tensor, logical, padded)

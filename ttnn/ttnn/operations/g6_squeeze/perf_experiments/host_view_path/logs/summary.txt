@@ -1,0 +1,15 @@
+c1 g6 plain=17.0 prof=14.4 progs=0 ok=1
+ugrep: warning: ttnn/ttnn/operations/g6_squeeze/perf_experiments/host_view_path/logs/c1_stock_plain.log: No such file or directory
+c1 stock plain= prof=8.4 progs=0 ok=1
+c6 g6 plain=15.5 prof=14.3 progs=0 ok=1
+c6 stock plain=9.3 prof=8.0 progs=0 ok=1
+c17 g6 plain=16.5 prof=15.2 progs=0 ok=1
+c17 stock plain=10.0 prof=8.0 progs=0 ok=1
+c18 g6 plain=15.7 prof=14.4 progs=0 ok=1
+c18 stock plain=9.1 prof=8.1 progs=0 ok=1
+c19 g6 plain=15.6 prof=14.7 progs=0 ok=1
+c19 stock plain=9.0 prof=7.8 progs=0 ok=1
+c22 g6 plain=16.4 prof=15.9 progs=0 ok=1
+c22 stock plain=9.6 prof=9.1 progs=0 ok=1
+c28 g6 plain=15.7 prof=15.6 progs=0 ok=1
+c28 stock plain=9.0 prof=9.0 progs=0 ok=1

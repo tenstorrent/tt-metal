@@ -1,0 +1,6 @@
+{"event":"breakdown","round":1,"focus":"c1 (1,1,2048,3072) bf16 TILE DRAM dim0","before":{"programs":1,"device_us":58.5,"host_us_bench_plain":"143-209","note":"copy program; the no-program view outcome moves 0 B, so host time is the whole breakdown"},"host_tight_us":{"stock":4.4,"view_binding":3.06,"tuple_shape":2.1,"old_validate":4.7},"ts":"2026-12-05T17:28:19+01:00"}
+{"event":"idea","ideas":["A: no-program view (operator cand 1)","B: host path below stock (operator cand 2): trim validate/shape build","C: fused C++ validate+view binding"],"ts":"2026-12-05T17:28:19+01:00"}
+{"event":"verdict","idea":"A","verdict":"WIN","programs":"1->0","device_us_c1":"58.5->0","golden":"35/35 plain; inline-precompile harness breaks any aliasing output incl. stock","ts":"2026-12-05T17:28:19+01:00"}
+{"event":"verdict","idea":"B","verdict":"PARTIAL","validate_us":"4.7->1.3","op_tight_us":"5.2-5.5 vs stock 4.4-4.5","reason":"binding floor 3.06us + kept refusals ~1.2us","ts":"2026-12-05T17:28:19+01:00"}
+{"event":"verdict","idea":"C","verdict":"BLOCKED","reason":"binding source not in tree; needs _ttnn.so rebuild","ts":"2026-12-05T17:28:19+01:00"}
+{"event":"graduation","idea":"A+B","domain":"every supported cell, one path; copy program, kernels, descriptor deleted; no carve-out","ts":"2026-12-05T17:28:20+01:00"}
