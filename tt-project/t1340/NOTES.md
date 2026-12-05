@@ -146,7 +146,7 @@ The task's budget is nearly spent, so the wake's steps are in `tt-project/t1340/
    receipt for o497 and writes the `done` hand-off (message, cells, follow-ups) to `$TTP_RESULT`. The daemon then
    stops chain1340 (the leaves decodes) with the task.
 
-Tested at 08:27 PST with `finalize1340.py --test DIR` on three made-up verdicts (VAE's share 0.8, 0.5, 0.1): 16
+Tested at 08:24 PST with `finalize1340.py --test DIR` on three made-up verdicts (VAE's share 0.8, 0.5, 0.1): 16
 message lines each, the fix candidate and its bound follow the share (0.67 or more: VAE side, bound 0.072 plus what
 the plain frames share; between: both, VAE side share x 0.072; 0.33 or less: latents side, two passes 0.575 to
 0.380). Extras without their stored-Y rows are given from the float-Y files and named as not finished.
