@@ -1,1 +1,1 @@
-r2x8,r2mringg170,r2mringm1r2w60,r2mringm1r2w75,r2mringm1g170r2w60,r2x8,r2mringg170,r2mringm1r2w60,r2mringm1r2w75,r2mringm1g170r2w60,r2x8,r2mringg170,r2mringm1r2w60,r2mringm1r2w75,r2mringm1g170r2w60
+r2x8,r2mringg170,r2mringm1r2w60,r2x8,r2mringg170,r2mringm1r2w60,r2x8,r2mringg170,r2mringm1r2w60
