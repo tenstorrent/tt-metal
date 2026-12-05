@@ -1,0 +1,652 @@
+#!/usr/bin/env python3
+"""Task #1357 (order o496): the rows of RULE-GRID10.txt for old Eros (q7a) at 4 forwards, the new step grid g31
+(nodes 0 12 24 31 32) against served (sv, nodes 0 8 16 24 32), ex4 first+last frame, 10 s, 1344x768, seeds 42-51.
+CPU only; run through harness/bin/fasth3-cpu with python -I. Every command skips what is done, so a rerun resumes.
+
+  measure1357.py noise                 the records' start-noise hashes, per seed across the two arms
+  measure1357.py pf fur|whole CLIP...  the chat's perframe.py (read only) on each clip: fur window BOX 100,330,320,240
+                                       or the whole frame, MARGIN=16; its text is kept in pf/<view>/<clip>.txt
+  measure1357.py head CLIP...          task 1324's head reading on frames 0-12 of an export (.mp4) or of the lossless
+                                       frames (.yuv)
+  measure1357.py pose YUV...           task 1324's pose-jump measure on the lossless frames 0-12
+  measure1357.py first CLIP...         the chat's first.py (read only): still-pixel flicker of the text and leaves windows
+  measure1357.py pair SEED...          PSNR and PCC of g31 against served on the raw export (task 1332's way) and the
+                                       labelled side-by-side clips (served left), raw and as served
+  measure1357.py sheets SEED...        per seed: 2x fur crops at frames 8, 24, 120 (served, g31, Console's where it
+                                       has the seed), frames 0-11 (served on top) and stills of the pair
+  measure1357.py table                 TABLE.txt and verdict.json: every line of the rule with its rows
+
+Exports come from task 1345's measure1345.py (raw, as8 = serving's tone lift, pin and 8-frame fade, raw-sharp).
+Writes only under the result folder (machine change #7410)."""
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+import numpy as np
+
+HERE = Path(__file__).resolve().parent
+G = Path(os.environ.get("T1357_G") or "/home/smarton/fasth3/private/blur-olderos/grid10")
+OUT = Path(os.environ.get("T1357_OUT") or "/home/smarton/fasth3/data/t1357/out/q7a")
+RULE = Path("/home/smarton/fasth3/private/blur-olderos/RULE-GRID10.txt")
+CHAT = Path("/home/smarton/chat-run")
+PIC = CHAT / "chili/ex4-first.jpg"
+SEEDS = list(range(42, 52))
+ARMS = ("sv", "g31")
+LONG = {"sv": "served (nodes 0 8 16 24 32)", "g31": "new grid (nodes 0 12 24 31 32)"}
+W, H = 1344, 768
+FUR_BOX = "100,330,320,240"
+FR = (8, 24, 120)
+CONSOLE = {s: CHAT / f"cb/b1/ttc-s{s}.mp4" for s in (44, 42, 43)}
+JOB759 = {44: ("66c38c4a09d805db", "71125d391cae036e"), 42: ("86f4a49fd5b0211e", "0373310fab9b8f55"),
+          43: ("bf2f6280ec4b7960", "a3d9e75b37fc40c2")}
+ENC = ("-c:v libx264 -preset veryfast -crf 17 -pix_fmt yuv420p -x264-params "
+       "colorprim=bt709:transfer=bt709:colormatrix=smpte170m:range=tv:bframes=0:mbtree=0 -r 24").split()
+FONT = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
+VB_FAST = ("subject_consistency", "background_consistency", "imaging_quality")
+VB_ALL = VB_FAST + ("motion_smoothness", "dynamic_degree")
+
+
+def stem(arm, seed):
+    return f"q7a-ex4fl-10-{arm}-s{seed}"
+
+
+def clip(arm, seed, exp="raw"):
+    return G / "clips" / f"{stem(arm, seed)}-{exp}.mp4"
+
+
+def rows(name):
+    p = G / "rows" / name
+    return [json.loads(x) for x in p.read_text().splitlines() if x.strip()] if p.exists() else []
+
+
+def append(name, row):
+    p = G / "rows" / name
+    p.parent.mkdir(parents=True, exist_ok=True)
+    with p.open("a") as f:
+        f.write(json.dumps(row) + "\n")
+
+
+def sha(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def ff(*args, capture=False):
+    return subprocess.run(["ffmpeg", "-v", "error", "-y", "-threads", "4", *map(str, args)], capture_output=capture,
+                          check=True)
+
+
+def tool(script, args, env=None):
+    e = {k: v for k, v in os.environ.items() if k not in ("PASS", "BOX", "MARGIN")}
+    e.update(env or {})
+    return subprocess.run([sys.executable, "-I", str(script), *map(str, args)], capture_output=True, text=True, env=e,
+                          check=True).stdout
+
+
+# ---- noise ----------------------------------------------------------------------------------------------------------
+def record(arm, seed):
+    p = OUT / f"{stem(arm, seed)}.json"
+    return json.loads(p.read_text()) if p.exists() else None
+
+
+def cmd_noise():
+    out = {}
+    for s in SEEDS:
+        r = {a: record(a, s) for a in ARMS}
+        n = {a: (r[a]["noise_sha256"][0] if r[a] else None) for a in ARMS}
+        row = {"seed": s, **{a: n[a] for a in ARMS}, "same": bool(n["sv"]) and n["sv"] == n["g31"],
+               "nodes": {a: (r[a].get("main_pdd_nodes") if r[a] else None) for a in ARMS}}
+        if s in JOB759 and n["sv"]:
+            row["job759"] = (n["sv"]["video"], n["sv"]["audio"]) == JOB759[s]
+        out[str(s)] = row
+        print("noise", row, flush=True)
+    (G / "rows").mkdir(parents=True, exist_ok=True)
+    (G / "rows" / "noise.json").write_text(json.dumps(out, indent=1) + "\n")
+
+
+# ---- perframe -------------------------------------------------------------------------------------------------------
+def cmd_pf(view, clips):
+    d = G / "pf" / view
+    d.mkdir(parents=True, exist_ok=True)
+    for c in clips:
+        dst = d / (Path(c).stem + ".txt")
+        if dst.exists() or not Path(c).exists():
+            continue
+        text = tool(CHAT / "perframe.py", [PIC, c], {"MARGIN": "16", "BOX": FUR_BOX if view == "fur" else ""})
+        tmp = dst.with_suffix(".tmp")
+        tmp.write_text(text)
+        tmp.rename(dst)
+        print("pf", view, text.splitlines()[0] if text else "(empty)", flush=True)
+
+
+def pf(view, name):
+    """{'flicker', 'still', 'frames', 'detail': {frame: v}, 'luma': {frame: v}} of one kept perframe text, or None."""
+    p = G / "pf" / view / (name + ".txt")
+    if not p.exists():
+        return None
+    t = p.read_text().splitlines()
+    m = re.match(r"^(\S+) frames (\d+) still (\d+)% flicker ([\d.]+)", t[0])
+    if not m:
+        return None
+    got = {"frames": int(m.group(2)), "still": int(m.group(3)), "flicker": float(m.group(4))}
+    cols = {}
+    for line in t[1:4]:
+        k, v = line.split(":", 1)
+        cols[k.strip()] = v.split()
+    fr = [int(x) for x in cols["frame"]]
+    got["detail"] = dict(zip(fr, map(float, cols["detail"])))
+    got["luma"] = dict(zip(fr, map(float, cols["luma"])))
+    return got
+
+
+# ---- head and pose --------------------------------------------------------------------------------------------------
+def cmd_head(paths):
+    sys.path.insert(0, str(HERE.parent / "t1324"))
+    import measure1324 as m
+
+    done = {r["name"] for r in rows("head.jsonl")}
+    for p in map(Path, paths):
+        name = p.stem + ("-lossless" if p.suffix == ".yuv" else "")
+        if name in done or not p.exists():
+            continue
+        if p.suffix == ".yuv":
+            with p.open("rb") as f:
+                raw = f.read(m.KEEP * W * H * 3 // 2)
+        else:
+            raw = subprocess.run(["ffmpeg", "-v", "error", "-threads", "4", "-i", str(p), "-map", "0:v:0", "-frames:v",
+                                  str(m.KEEP), "-vf", f"scale=flags={m.ACC}", "-f", "rawvideo", "-pix_fmt", "yuv420p",
+                                  "-"], capture_output=True, check=True).stdout
+        r = m.reading(m.planes(raw, W, H))
+        append("head.jsonl", {"name": name, **r})
+        print("head", name, "D", r["r24"]["D"], "T", r["r48"]["T"], "edge", r["r24"]["edge"], r["r48"]["edge"],
+              flush=True)
+
+
+POSE = re.compile(r"^(\S+) X ([\d.]+) at (\S+) d08 ([\d.]+) Q ([\d.]+) (JUMP|clean)")
+
+
+def cmd_pose(paths):
+    done = {r["name"] for r in rows("pose.jsonl")}
+    for p in map(Path, paths):
+        if p.stem in done or not p.exists():
+            continue
+        text = tool(HERE.parent / "t1324" / "pose1324.py", ["one", p])
+        m = next((POSE.match(x) for x in text.splitlines() if POSE.match(x)), None)
+        if not m:
+            print("pose: no row for", p, text[-300:], flush=True)
+            continue
+        append("pose.jsonl", {"name": p.stem, "X": float(m.group(2)), "at": m.group(3), "d08": float(m.group(4)),
+                              "Q": float(m.group(5)), "jump": m.group(6) == "JUMP", "line": m.group(0)})
+        print("pose", m.group(0), flush=True)
+
+
+FIRST = re.compile(r"^(\S+)\s+\d+x\d+ \d+f \|.*static text ([\d.]+) leaves ([\d.]+)")
+
+
+def cmd_first(clips):
+    done = {r["name"] for r in rows("first.jsonl")}
+    for c in map(Path, clips):
+        if c.stem in done or not c.exists():
+            continue
+        text = tool(CHAT / "first.py", [c])
+        m = next((FIRST.match(x) for x in text.splitlines() if FIRST.match(x)), None)
+        if not m:
+            print("first: no row for", c, text[-300:], flush=True)
+            continue
+        append("first.jsonl", {"name": c.stem, "text": float(m.group(2)), "leaves": float(m.group(3)),
+                               "line": m.group(0)})
+        print("first", m.group(0), flush=True)
+
+
+# ---- pairs ----------------------------------------------------------------------------------------------------------
+def read_y(path):
+    raw = ff("-i", path, "-f", "rawvideo", "-pix_fmt", "yuv420p", "-", capture=True).stdout
+    a = np.frombuffer(raw, np.uint8).reshape(-1, H * 3 // 2, W)
+    return np.ascontiguousarray(a[:, :H])
+
+
+def label(text):
+    return (f"drawtext=fontfile={FONT}:text='{text}':x=8:y=8:fontsize=17:fontcolor=white:box=1:"
+            "boxcolor=black@0.65:boxborderw=4")
+
+
+def cmd_pair(seeds):
+    done = {r["seed"] for r in rows("pairs.jsonl")}
+    (G / "pairs").mkdir(parents=True, exist_ok=True)
+    for s in map(int, seeds):
+        a_, b_ = clip("sv", s), clip("g31", s)
+        if not (a_.exists() and b_.exists()):
+            continue
+        if s not in done:
+            a, b = read_y(a_), read_y(b_)
+            n = min(len(a), len(b))
+            se = 0.0
+            for t in range(n):
+                se += float(np.mean((a[t].astype(np.float32) - b[t].astype(np.float32)) ** 2))
+            idx = list(range(0, n, 8))
+            pcc = float(np.corrcoef(a[idx].reshape(-1).astype(np.float32), b[idx].reshape(-1).astype(np.float32))[0, 1])
+            row = {"seed": s, "frames": n, "psnr": round(10 * float(np.log10(255.0 ** 2 / max(se / n, 1e-9))), 2),
+                   "pcc": round(pcc, 5)}
+            del a, b
+            append("pairs.jsonl", row)
+            print("pair", row, flush=True)
+        for exp, what in (("raw", "raw export"), ("as8", "as served")):
+            x, y = clip("sv", s, exp), clip("g31", s, exp)
+            dst = G / "pairs" / f"q7a-ex4fl-10-s{s}-served-left-g31-right-{exp}.mp4"
+            if dst.exists() or not (x.exists() and y.exists()):
+                continue
+            tmp = dst.with_name("." + dst.name)
+            ff("-i", x, "-i", y, "-filter_complex",
+               f"[0:v]scale=640:366,{label(f'served 0 8 16 24 32  seed {s}  {what}')}[a];"
+               f"[1:v]scale=640:366,{label(f'new grid 0 12 24 31 32  seed {s}  {what}')}[b];[a][b]hstack=inputs=2",
+               "-an", *ENC, "-f", "mp4", tmp)
+            tmp.rename(dst)
+            print("pair clip", dst, flush=True)
+
+
+# ---- sheets ---------------------------------------------------------------------------------------------------------
+def cmd_sheets(seeds):
+    sys.path.insert(0, str(HERE.parent / "t1332"))
+    import sheet1332 as sh
+    from PIL import Image, ImageDraw
+
+    for d in ("crops", "first", "stills"):
+        (G / d).mkdir(parents=True, exist_ok=True)
+    for s in map(int, seeds):
+        if not (clip("sv", s).exists() and clip("g31", s).exists()):
+            continue
+        dst = G / "crops" / f"q7a-s{s}-fur-2x.jpg"
+        if not dst.exists():
+            cols = [("served", clip("sv", s)), ("new grid", clip("g31", s))]
+            if s in CONSOLE:
+                cols.append(("TT Console", CONSOLE[s]))
+            cell, pad = (sh.FUR[2] * 2, sh.FUR[3] * 2), 4
+            sheet = Image.new("RGB", (len(cols) * (cell[0] + pad), len(FR) * (cell[1] + pad)), "white")
+            d = ImageDraw.Draw(sheet)
+            for i, (name, c) in enumerate(cols):
+                for j, im in enumerate(sh.frames(c, sh.FUR, FR)):
+                    at = (i * (cell[0] + pad), j * (cell[1] + pad))
+                    sheet.paste(im.resize(cell, Image.NEAREST), at)
+                    sh.tag(d, (at[0] + 6, at[1] + 6), f"{name}  seed {s}  frame {FR[j]}  2x  raw export")
+            sheet.save(dst, quality=93)
+            print("fur sheet", dst, sheet.size, flush=True)
+        dst = G / "first" / f"q7a-s{s}-frames0-11.jpg"
+        if not dst.exists():
+            sh.cmd_first(dst, clip("sv", s), clip("g31", s))
+        pair = G / "pairs" / f"q7a-ex4fl-10-s{s}-served-left-g31-right-raw.mp4"
+        dst = G / "stills" / f"q7a-s{s}-pair-stills.jpg"
+        if pair.exists() and not dst.exists():
+            pick = (2, 48, 120, 200, 240)
+            ims = sh.frames(pair, (0, 0, 1344, 768), pick)
+            w, h = ims[0].size
+            sheet = Image.new("RGB", (w, len(ims) * (h + 4)), "white")
+            d = ImageDraw.Draw(sheet)
+            for j, im in enumerate(ims):
+                sheet.paste(im, (0, j * (h + 4)))
+                sh.tag(d, (w // 2 - 40, j * (h + 4) + h - 20), f"frame {pick[j]}")
+            sheet.save(dst, quality=90)
+            print("stills", dst, sheet.size, flush=True)
+
+
+# ---- table ----------------------------------------------------------------------------------------------------------
+def mean(v):
+    v = [x for x in v if x is not None]
+    return sum(v) / len(v) if v else None
+
+
+def fmt(v, spec="%.2f"):
+    return "  n/a" if v is None else spec % v
+
+
+def word(holds):
+    """A rule line's state: None = rows still missing (open), never printed as a miss."""
+    return "OPEN (rows missing)" if holds is None else ("HOLDS" if holds else "MISSES")
+
+
+def vb_rows():
+    """{clip stem: {dimension: score}} from the scoring logs under vb/."""
+    got = {}
+    for p in sorted((G / "vb").glob("*.log")) if (G / "vb").exists() else []:
+        for line in p.read_text(errors="replace").splitlines():
+            if line.startswith("VB "):
+                r = json.loads(line[3:])
+                got.setdefault(r["tag"], {}).update({k: v for k, v in r.items() if k != "tag"})
+    return got
+
+
+def seconds(arm):
+    """Mean stage split over the arm's timed clips: forwards x per-forward + set-up + text + picture + sound + decode
+    + residue = clip."""
+    recs = [r for r in (record(arm, s) for s in SEEDS) if r and r.get("timed")]
+    if not recs:
+        return None
+    t = {"n": len(recs), "fwd": len(recs[0]["step_s"])}
+    for k, f in (("clip", lambda r: r["render_s"]), ("forwards", lambda r: sum(r["step_s"])),
+                 ("denoise", lambda r: r["sections_s"]["denoising"]), ("text", lambda r: r["sections_s"]["encoder"]),
+                 ("picture", lambda r: r["sections_s"]["vae_encode"]), ("sound", lambda r: r["sections_s"]["audio"]),
+                 ("decode", lambda r: r["sections_s"]["vae"]), ("to_denoise", lambda r: r.get("to_denoise_s") or 0.0),
+                 ("dec_device", lambda r: (r.get("decode_profile") or {}).get("device") or 0.0),
+                 ("load1", lambda r: (r.get("host") or {}).get("load1") or 0.0)):
+        t[k] = mean([f(r) for r in recs])
+    t["setup"] = t["denoise"] - t["forwards"]
+    t["residue"] = t["clip"] - (t["denoise"] + t["text"] + t["picture"] + t["sound"] + t["decode"])
+    t["dn_dec"] = t["denoise"] + t["decode"]
+    t["clips"] = {r["seed"]: r["render_s"] for r in recs}
+    return t
+
+
+def cmd_table():
+    out, verdict = [], {}
+    w = out.append
+    seeds_ok = []
+    noise = json.loads((G / "rows" / "noise.json").read_text()) if (G / "rows" / "noise.json").exists() else {}
+    for s in SEEDS:
+        if noise.get(str(s), {}).get("same"):
+            seeds_ok.append(s)
+    w("Task 1357 (order o496): old Eros (h3-10eros, file q7a) at 4 forwards, the new step grid against served.")
+    w("Hedgehog ex4, first+last frame, 10 s (243 frames), 1344x768, seeds 42-51, one blx04 job, one model load.")
+    w("sv = served, nodes 0 8 16 24 32 (video sigma 0.999 0.972 0.922 0.799 0); g31 = nodes 0 12 24 31 32 (0.999 0.951")
+    w("0.799 0.279 0). 4 Euler forwards and 1 noise draw in both. This is an improvement at no cost in seconds, never a")
+    w("pass of the blur rule: g31 stays under TT Console's line on the raw export.")
+    w(f"Rule: {RULE} sha256 {sha(RULE)[:16]} (written before any clip of this job was opened).")
+    w(f"perframe.py sha256 {sha(CHAT / 'perframe.py')}  (BOX={FUR_BOX} MARGIN=16 for the fur window)")
+    w(f"first.py    sha256 {sha(CHAT / 'first.py')}")
+    w("Exports (task 1345's measure1345.py, x264 veryfast crf 17 mbtree=0 from the lossless frames): raw; as8 = as")
+    w("served (serving's tone lift, pinned first frame, 8-frame fade); sharp = raw with unsharp=5:5:0.5:5:5:0.")
+    w("")
+    w("Start noise (records' noise_sha256, video/audio), served against g31:")
+    for s in SEEDS:
+        n = noise.get(str(s))
+        if not n or not n.get("sv") or not n.get("g31"):
+            w(f"  seed {s}: a clip is missing; the seed is not judged")
+            continue
+        w(f"  seed {s}: {n['sv']['video']}/{n['sv']['audio']}  {'same in both arms' if n['same'] else 'DIFFERS: not judged'}"
+          + ("" if "job759" not in n else ("; as job 759" if n["job759"] else "; NOT job 759's")))
+    w(f"Judged seeds: {len(seeds_ok)} of {len(SEEDS)}: {' '.join(map(str, seeds_ok))}")
+    w("")
+
+    def col(view, arm, exp, key, fr=None, seeds=None):
+        got = []
+        for s in (seeds or seeds_ok):
+            r = pf(view, f"{stem(arm, s)}-{exp}")
+            got.append(None if r is None else (r[key] if fr is None else r[key].get(fr)))
+        return got
+
+    con = {s: pf("fur", f"ttc-s{s}") for s in CONSOLE}
+    conw = {s: pf("whole", f"ttc-s{s}") for s in CONSOLE}
+    cmean = [mean([con[s]["detail"][f] for s in con if con[s]]) for f in FR]
+    cflick = mean([con[s]["flicker"] for s in con if con[s]])
+
+    # (d) fur detail
+    w("(d) Fur detail (perframe 'detail', fur window, against the start picture = 1.00 scale of the tool), frames 8 / 24 / 120")
+    w("  seed   served raw         g31 raw            g31 - served")
+    for s in seeds_ok:
+        a = [col("fur", "sv", "raw", "detail", f, [s])[0] for f in FR]
+        b = [col("fur", "g31", "raw", "detail", f, [s])[0] for f in FR]
+        w("  %-5d  %s   %s   %s" % (s, " / ".join(fmt(x) for x in a), " / ".join(fmt(x) for x in b),
+                                  " / ".join(fmt(None if None in (x, y) else y - x, "%+.2f") for x, y in zip(a, b))))
+        if s in con and con[s]:
+            w("         TT Console seed %d: %s" % (s, " / ".join(fmt(con[s]["detail"][f]) for f in FR)))
+    fur = {(a, e): [mean(col("fur", a, e, "detail", f)) for f in FR] for a in ARMS for e in ("raw", "as8", "raw-sharp")}
+    for a in ARMS:
+        w("  mean %-4s raw    %s" % (a, " / ".join(fmt(x) for x in fur[a, "raw"])))
+        w("       %-4s as8    %s   (as served)" % (a, " / ".join(fmt(x) for x in fur[a, "as8"])))
+        w("       %-4s sharp  %s   (raw with the sharpen; printed, the sharpen is not the fix)" % (
+            a, " / ".join(fmt(x) for x in fur[a, "raw-sharp"])))
+    w("  TT Console (its own clips, seeds 44 42 43): %s; blur line (Console - 0.30): %s" % (
+        " / ".join(fmt(x) for x in cmean), " / ".join(fmt(None if x is None else x - 0.30) for x in cmean)))
+    full = bool(seeds_ok) and all(None not in col("fur", a, "raw", "detail", f) for a in ARMS for f in FR)
+    ok = all(y >= x for x, y in zip(fur["sv", "raw"], fur["g31", "raw"])) if full else None
+    verdict["d"] = {"holds": ok, "served": fur["sv", "raw"], "g31": fur["g31", "raw"], "console": cmean}
+    below = [None if None in (x, c) else x - (c - 0.30) for x, c in zip(fur["g31", "raw"], cmean)]
+    w("  (d) %s: g31 mean >= served mean at each frame. Against Console's line g31 is %s: the blur rule is NOT passed." % (
+        word(ok), " / ".join(fmt(x, "%+.2f") for x in below)))
+    w("")
+
+    # (c) flicker
+    ff_ = {(v, a): mean(col(v, a, "raw", "flicker")) for v in ("fur", "whole") for a in ARMS}
+    w("(c) Flicker (perframe 'flicker', raw export), 10-seed means")
+    w("  seed   fur served  fur g31   whole served  whole g31")
+    for s in seeds_ok:
+        w("  %-5d  %s        %s      %s          %s" % (s, fmt(col("fur", "sv", "raw", "flicker", None, [s])[0]),
+                                                      fmt(col("fur", "g31", "raw", "flicker", None, [s])[0]),
+                                                      fmt(col("whole", "sv", "raw", "flicker", None, [s])[0]),
+                                                      fmt(col("whole", "g31", "raw", "flicker", None, [s])[0])))
+    for v, k in (("fur", "c1"), ("whole", "c2")):
+        a, b = ff_[v, "sv"], ff_[v, "g31"]
+        r = None if not a or b is None else b / a
+        full = bool(seeds_ok) and r is not None and None not in col(v, "sv", "raw", "flicker") + col(v, "g31", "raw", "flicker")
+        verdict[k] = {"holds": r < 1.03 if full else None, "served": a, "g31": b, "ratio": r}
+        w("  %s %s window: served %s, g31 %s, ratio %s (rule: under 1.03): %s" % (
+            k, v, fmt(a, "%.3f"), fmt(b, "%.3f"), fmt(r, "%.3f"), word(verdict[k]["holds"])))
+    for a in ARMS:
+        w("     as8 %-4s: fur %s, whole %s" % (a, fmt(mean(col("fur", a, "as8", "flicker")), "%.3f"),
+                                              fmt(mean(col("whole", a, "as8", "flicker")), "%.3f")))
+    w("  TT Console: fur %s, whole %s (seeds 44 42 43)" % (
+        fmt(cflick, "%.3f"), fmt(mean([conw[s]["flicker"] for s in conw if conw[s]]), "%.3f")))
+    w("  second view (not judged), fur flicker / mean fur detail at frames 8, 24, 120: " + ", ".join(
+        "%s %s" % (a, fmt(None if not ff_["fur", a] or None in fur[a, "raw"] else ff_["fur", a] / mean(fur[a, "raw"]), "%.3f"))
+        for a in ARMS) + ", Console %s" % fmt(None if not cflick or None in cmean else cflick / mean(cmean), "%.3f"))
+    w("")
+
+    # (e) brightness
+    w("(e) Brightness (perframe 'luma', whole frame, grey levels against the start picture), frames 8 / 24 / 120, means")
+    lum = {(a, e): [mean(col("whole", a, e, "luma", f)) for f in FR] for a in ARMS for e in ("raw", "as8")}
+    for e in ("raw", "as8"):
+        for a in ARMS:
+            w("  %-4s %-3s  %s" % (a, e, " / ".join(fmt(x, "%+.1f") for x in lum[a, e])))
+    w("  TT Console: %s (seeds 44 42 43)" % " / ".join(
+        fmt(mean([conw[s]["luma"][f] for s in conw if conw[s]]), "%+.1f") for f in FR))
+    for e in ("raw", "as8"):
+        full = bool(seeds_ok) and all(None not in col("whole", a, e, "luma", f) for a in ARMS for f in FR)
+        e1 = all(abs(y) <= abs(x) + 1.0 for x, y in zip(lum["sv", e], lum["g31", e])) if full else None
+        e2 = all(abs(y - x) <= 1.0 for x, y in zip(lum["sv", e], lum["g31", e])) if full else None
+        verdict[f"e1_{e}"] = {"holds": e1, "served": lum["sv", e], "g31": lum["g31", e]}
+        verdict[f"e2_{e}"] = {"holds": e2, "diff": [None if None in (x, y) else y - x for x, y in zip(lum["sv", e], lum["g31", e])]}
+        w("  e1 %s (judged: |g31| <= |served| + 1.0): %s;  e2 %s (printed: |g31 - served| <= 1.0): %s, g31 - served %s" % (
+            e, word(e1), e, word(e2).lower(),
+            " / ".join(fmt(x, "%+.1f") for x in verdict[f"e2_{e}"]["diff"])))
+    w("  per seed, raw, g31 - served: " + "; ".join("%d %s" % (s, "/".join(
+        fmt(None if None in (x, y) else y - x, "%+.1f") for x, y in zip(
+            [col("whole", "sv", "raw", "luma", f, [s])[0] for f in FR],
+            [col("whole", "g31", "raw", "luma", f, [s])[0] for f in FR]))) for s in seeds_ok))
+    w("")
+
+    # (a) head
+    head = {r["name"]: r for r in rows("head.jsonl")}
+    w("(a) Head, frames 0-12 (task 1324's reading; D = largest down-shift over frames 1-8 in the 24 px search, T = largest")
+    w("    travel over frames 1-8 in the 48 px search; * = the search hit its edge). Judged on the raw export.")
+    w("  seed   export: D sv  D g31   T sv   T g31  further |  lossless: D sv  D g31   T sv   T g31")
+    cnt = {"sv": 0, "g31": 0}
+    further, missing = [], 0
+    for s in seeds_ok:
+        e = {a: head.get(f"{stem(a, s)}-raw") for a in ARMS}
+        ll = {a: head.get(f"{stem(a, s)}-lossless") for a in ARMS}
+        if not (e["sv"] and e["g31"]):
+            missing += 1
+            w(f"  {s}: no head reading")
+            continue
+        for a in ARMS:
+            cnt[a] += e[a]["r24"]["D"] >= 3
+        far = e["g31"]["r48"]["T"] - e["sv"]["r48"]["T"] > 1.0
+        if far:
+            further.append(s)
+
+        def cell(r, k, kk):
+            return "  n/a " if not r else "%5.1f%s" % (r[k][kk], "*" if r[k]["edge"] else " ")
+        w("  %-5d  %s %s  %s %s  %-7s |  %s %s  %s %s" % (
+            s, cell(e["sv"], "r24", "D"), cell(e["g31"], "r24", "D"), cell(e["sv"], "r48", "T"), cell(e["g31"], "r48", "T"),
+            "further" if far else "-", cell(ll["sv"], "r24", "D"), cell(ll["g31"], "r24", "D"), cell(ll["sv"], "r48", "T"),
+            cell(ll["g31"], "r48", "T")))
+    full = bool(seeds_ok) and missing == 0
+    verdict["a1"] = {"holds": cnt["g31"] <= cnt["sv"] if full else None, "ducks_served": cnt["sv"], "ducks_g31": cnt["g31"]}
+    verdict["a2"] = {"holds": len(further) <= 5 if full or len(further) > 5 else None, "further": further}
+    w("  a1 seeds ducking (D >= 3 px): served %d, g31 %d of %d (rule: g31 <= served): %s" % (
+        cnt["sv"], cnt["g31"], len(seeds_ok), word(verdict["a1"]["holds"])))
+    w("  a2 seeds where g31 travels more than 1.0 px further: %d (%s) (rule: at most 5): %s" % (
+        len(further), " ".join(map(str, further)) or "none", word(verdict["a2"]["holds"])))
+    w("")
+
+    # (b) pose
+    pose = {r["name"]: r for r in rows("pose.jsonl")}
+    w("(b) Pose jump, lossless frames 0-12 (task 1324's pose1324.py: jump when Q >= 0.40 and X >= 3.0)")
+    j = {"sv": [], "g31": []}
+    miss_b = 0
+    for s in seeds_ok:
+        p = {a: pose.get(stem(a, s)) for a in ARMS}
+        if not (p["sv"] and p["g31"]):
+            miss_b += 1
+            continue
+        for a in ARMS:
+            if p[a]["jump"]:
+                j[a].append(s)
+        w("  %-5d served X %5.2f Q %.2f %-5s | g31 X %5.2f Q %.2f %-5s" % (
+            s, p["sv"]["X"], p["sv"]["Q"], "JUMP" if p["sv"]["jump"] else "clean", p["g31"]["X"], p["g31"]["Q"],
+            "JUMP" if p["g31"]["jump"] else "clean"))
+    look = json.loads((G / "look.json").read_text()) if (G / "look.json").exists() else {}
+    seen = look.get("pose_seen", [])
+    if not seeds_ok or miss_b:
+        hb = None
+    elif len(j["g31"]) > len(j["sv"]):
+        hb = False  # the measure alone misses; the sheets cannot undo it
+    else:
+        hb = len(set(j["g31"]) | set(seen)) <= len(j["sv"]) if look else None  # open until the sheets are read
+    verdict["b"] = {"holds": hb, "served": j["sv"], "g31": j["g31"], "seen_on_sheets": seen}
+    w("  seeds jumping: served %d (%s), g31 %d (%s); seen on the frames 0-11 sheets and missed by the measure: %s: %s" % (
+        len(j["sv"]), " ".join(map(str, j["sv"])) or "none", len(j["g31"]), " ".join(map(str, j["g31"])) or "none",
+        " ".join(map(str, seen)) or ("none" if look else "sheets not read yet"), word(verdict["b"]["holds"])))
+    w("")
+
+    # (f) background
+    first = {r["name"]: r for r in rows("first.jsonl")}
+    w("(f) Background (first.py still-pixel flicker, raw export), 10-seed means")
+    bg = {(a, k): mean([first.get(f"{stem(a, s)}-raw", {}).get(k) for s in seeds_ok]) for a in ARMS for k in ("leaves", "text")}
+    nf = sum(1 for s in seeds_ok for a in ARMS if f"{stem(a, s)}-raw" in first)
+    r = None if not bg["sv", "leaves"] or bg["g31", "leaves"] is None else bg["g31", "leaves"] / bg["sv", "leaves"]
+    full = bool(seeds_ok) and nf == 2 * len(seeds_ok) and r is not None
+    verdict["f"] = {"holds": r < 1.03 if full else None, "served": bg["sv", "leaves"],
+                    "g31": bg["g31", "leaves"], "ratio": r}
+    w("  per seed leaves served/g31: " + "; ".join("%d %s/%s" % (
+        s, fmt(first.get(f"{stem('sv', s)}-raw", {}).get("leaves")), fmt(first.get(f"{stem('g31', s)}-raw", {}).get("leaves")))
+        for s in seeds_ok))
+    w("  leaves: served %s, g31 %s, ratio %s (rule: under 1.03): %s" % (
+        fmt(bg["sv", "leaves"], "%.3f"), fmt(bg["g31", "leaves"], "%.3f"), fmt(r, "%.3f"), word(verdict["f"]["holds"])))
+    rt = None if not bg["sv", "text"] or bg["g31", "text"] is None else bg["g31", "text"] / bg["sv", "text"]
+    w("  text window (printed): served %s, g31 %s, ratio %s" % (fmt(bg["sv", "text"], "%.3f"), fmt(bg["g31", "text"], "%.3f"),
+                                                             fmt(rt, "%.3f")))
+    w("")
+
+    # (g) VBench
+    vb = vb_rows()
+    w("(g) VBench (fasth3-score, raw exports, clips an arm in brackets)")
+    g_ok, g_done = True, True
+    verdict["g"] = {"dims": {}}
+    for d in VB_ALL:
+        m = {}
+        for a in ARMS:
+            v = [vb.get(f"{stem(a, s)}-raw", {}).get(d) for s in seeds_ok]
+            m[a] = (mean(v), sum(x is not None for x in v))
+        if m["sv"][1] < len(seeds_ok) or m["g31"][1] < len(seeds_ok) or not seeds_ok:
+            g_done = False
+        lim = 0.10 if d == "dynamic_degree" else (1.0 if (m["sv"][0] or 0) > 1.5 else 0.01)
+        diff = None if None in (m["sv"][0], m["g31"][0]) else m["g31"][0] - m["sv"][0]
+        ok = diff is not None and diff >= -lim
+        g_ok = g_ok and ok
+        verdict["g"]["dims"][d] = {"served": m["sv"][0], "g31": m["g31"][0], "diff": diff, "limit": -lim, "holds": ok}
+        w("  %-24s served %s [%d]  g31 %s [%d]  g31 - served %s (rule: not under %+.2f): %s" % (
+            d, fmt(m["sv"][0], "%.4f"), m["sv"][1], fmt(m["g31"][0], "%.4f"), m["g31"][1], fmt(diff, "%+.4f"), -lim,
+            "holds" if ok else ("misses" if diff is not None else "not scored yet")))
+    verdict["g"]["holds"] = g_ok if g_done else None  # a mean over part of the clips is not judged
+    verdict["g"]["complete"] = g_done
+    w("  (g) %s" % ("OPEN: scores not all in (a mean over part of the clips is not judged)" if not g_done else word(g_ok)))
+    w("")
+
+    # (h) look
+    verdict["h"] = {"holds": look.get("h"), "notes": look.get("notes", [])}
+    w("(h) Look (an AI look at the 2x fur crops, the frames 0-11 sheets and stills of the pairs; not a person's): %s" % (
+        "not read yet" if "h" not in look else ("HOLDS" if look["h"] else "MISSES")))
+    for n in look.get("notes", []):
+        w("  - " + n)
+    w("")
+
+    # first pass
+    pr = {r["seed"]: r for r in rows("pairs.jsonl")}
+    w("First pass (reported, not judged): g31 against served on the raw export, PSNR >= 30 dB and PCC >= 0.99")
+    w("  " + "; ".join("%d %.1f dB %.3f" % (s, pr[s]["psnr"], pr[s]["pcc"]) for s in seeds_ok if s in pr))
+    ps, pc = [pr[s]["psnr"] for s in seeds_ok if s in pr], [pr[s]["pcc"] for s in seeds_ok if s in pr]
+    if ps:
+        fp = min(ps) >= 30 and min(pc) >= 0.99
+        verdict["first_pass"] = {"pass": fp, "psnr_min": min(ps), "psnr_mean": mean(ps), "pcc_min": min(pc), "pcc_mean": mean(pc)}
+        w("  mean %.1f dB (lowest %.1f), PCC mean %.3f (lowest %.3f): %s" % (
+            mean(ps), min(ps), mean(pc), min(pc),
+            "pass" if fp else "a first-pass MISS, as expected of another step grid (two different samples from one noise); "
+                              "reported, not a drop"))
+    w("")
+
+    # seconds
+    w("Seconds per 10 s clip on the device (this job's timed clips; the first clip of each arm in the process is left out)")
+    w("  forwards x per-forward + set-up + text + picture + sound + decode + residue = clip; dn+dec = denoise stage + decode")
+    sec = {a: seconds(a) for a in ARMS}
+    for a in ARMS:
+        t = sec[a]
+        if not t:
+            w(f"  {a}: no timed clip")
+            continue
+        parts = t["forwards"] + t["setup"] + t["text"] + t["picture"] + t["sound"] + t["decode"] + t["residue"]
+        w("  %-4s n=%d  %d x %.3f = %.2f + %.2f + %.2f + %.2f + %.2f + %.2f + %.2f = %.2f (clip %.2f); dn+dec %.2f, gap to 8.0 s %+.2f"
+          % (a, t["n"], t["fwd"], t["forwards"] / t["fwd"], t["forwards"], t["setup"], t["text"], t["picture"], t["sound"],
+             t["decode"], t["residue"], parts, t["clip"], t["dn_dec"], t["dn_dec"] - 8.0))
+        w("       decode device part %.2f s; host load (1 min) mean %.0f; to-denoise %.2f s (inside text + picture + residue)" % (
+            t["dec_device"], t["load1"], t["to_denoise"]))
+    if sec["sv"] and sec["g31"]:
+        dd = sec["g31"]["denoise"] - sec["sv"]["denoise"]
+        verdict["seconds"] = {a: {k: (round(v, 3) if isinstance(v, float) else v) for k, v in sec[a].items() if k != "clips"}
+                              for a in ARMS}
+        verdict["seconds"]["denoise_diff"] = round(dd, 3)
+        w("  denoise stage g31 - served: %+.3f s%s" % (dd, " (MORE than 0.10 s above served)" if dd > 0.10 else
+                                                      " (no cost: within 0.10 s)"))
+    w("")
+    lines = ["a1", "a2", "b", "c1", "c2", "d", "e1_raw", "e1_as8", "f", "g", "h"]
+    state = {k: verdict[k]["holds"] for k in lines}
+    verdict["judged_seeds"] = seeds_ok
+    verdict["all_hold"] = len(seeds_ok) == len(SEEDS) and all(v is True for v in state.values())
+    verdict["open"] = [k for k, v in state.items() if v is None]
+    w("Rule lines: " + ", ".join("%s %s" % (k, "holds" if v is True else ("open" if k in verdict["open"] else "MISSES"))
+                                 for k, v in state.items()))
+    w("Outcome: " + ("every line holds: the step list goes to sulphur (an improvement at no cost, not a pass of the blur rule)"
+                     if verdict["all_hold"] else ("open lines: " + " ".join(verdict["open"]) if verdict["open"] and all(
+                         v is not False for v in state.values()) else "a line misses: no note to sulphur; rows, pairs and a proposal")))
+    (G / "TABLE.txt").write_text("\n".join(out) + "\n")
+    (G / "verdict.json").write_text(json.dumps(verdict, indent=1, default=str) + "\n")
+    print("\n".join(out))
+
+
+def main(a):
+    if not a:
+        sys.exit(__doc__)
+    cmd, rest = a[0], a[1:]
+    if cmd == "noise":
+        cmd_noise()
+    elif cmd == "pf":
+        cmd_pf(rest[0], rest[1:])
+    elif cmd == "head":
+        cmd_head(rest)
+    elif cmd == "pose":
+        cmd_pose(rest)
+    elif cmd == "first":
+        cmd_first(rest)
+    elif cmd == "pair":
+        cmd_pair(rest)
+    elif cmd == "sheets":
+        cmd_sheets(rest)
+    elif cmd == "table":
+        cmd_table()
+    else:
+        sys.exit(__doc__)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])
