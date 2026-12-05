@@ -33,7 +33,7 @@
 - **Compute config**: none (no compute kernel, no engine arithmetic)
 - **Golden baseline**: 5 supported_pass, 7 xfail_expected (uint32 RM), 0 loud. Full suite with `EVAL_CAPTURE_L1=0`: 14 passed / 8 xfailed / 0 failed. The 5 regression failures under the default runner are L1-profiler instrumentation artifacts (see `verification_report.md`).
 
-### [ ] Refinement 1 — uint32 values in the ROW_MAJOR layout (production cases c2–c4)
+### [x] Refinement 1 — uint32 values in the ROW_MAJOR layout (production cases c2–c4)
 
 **Goal**: add `ttnn.uint32` to `SUPPORTED["dtype"]` and `ttnn.ROW_MAJOR_LAYOUT` to `SUPPORTED["layout"]` together (the prompt pairs them), so the three production uint32 ROW_MAJOR calls `arange(3, 32, 32)`, `arange(24, 32, 32)` and `arange(14, 32, 32)` pass bit-exact. This moves all 7 `xfail_expected` registry cells (3 golden + 4 loose, including the RM dirty destination) and `test_regression.py::test_cache_order_uint32` to passing. The RM output must be written natively by the kernel: the R-RM regime, one contiguous run per block into page 0, tail trimmed to N·4 B. The entry point must not call `ttnn.to_layout` or any other host-side transform. uint32 is the low 32 bits of the int64 ramp, never a float pattern.
 

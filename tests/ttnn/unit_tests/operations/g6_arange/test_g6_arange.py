@@ -106,6 +106,11 @@ PRODUCTION = [
 SCALARS = [
     pytest.param(5, 133, 2, F32, TILE, id="f32_tile_5_133_2"),  # 64 elements, two tiles
     pytest.param(-7, 121, 4, F32, TILE, id="f32_tile_m7_121_4"),  # 32 elements, negatives, one tile
+    # Refinement 1: R-RM and uint32 beyond the 1-element production calls
+    pytest.param(5, 133, 2, F32, RM, id="f32_rm_5_133_2"),  # 64 elements, two RM runs on two cores
+    pytest.param(0, 100, 3, U32, TILE, id="u32_tile_0_100_3"),  # 34 elements, ragged second tile
+    pytest.param(7, 300007, 1, U32, RM, id="u32_rm_7_300007_multicore_ragged"),  # 9375 units over the grid, ragged tail
+    pytest.param(-50, 70001, 7, F32, RM, id="f32_rm_m50_70001_7_ragged"),
 ]
 
 

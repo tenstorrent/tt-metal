@@ -41,12 +41,12 @@ INPUT_TAGGERS = {
 
 
 # ---------------------------------------------------------------------------
-# 2. SUPPORTED (Phase 0: R-TILE float32 only; uint32 / ROW_MAJOR are refinements)
+# 2. SUPPORTED (Phase 0: R-TILE float32; Refinement 1: uint32 + R-RM)
 # ---------------------------------------------------------------------------
 
 SUPPORTED = {
-    "dtype": [ttnn.float32],
-    "layout": [ttnn.TILE_LAYOUT],
+    "dtype": [ttnn.float32, ttnn.uint32],
+    "layout": [ttnn.TILE_LAYOUT, ttnn.ROW_MAJOR_LAYOUT],
 }
 
 
