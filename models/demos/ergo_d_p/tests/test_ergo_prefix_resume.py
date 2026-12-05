@@ -5,12 +5,15 @@
 
 Multi-turn prefix reuse keeps whole 64-token KV blocks, so a follow-up turn's first chunk starts inside a chunk.
 A full-depth cache's slot 0 prefills the prompt ``[0, N)`` in one request; slot 1 of the adapter's window-only cache
-(local layers in two-chunk circular slabs) prefills ``[0, P)`` and then resumes at ``P``. Both go through the
-runtime's ``prefill_chunk``, the tokens of each chunk rotated by its start as the H2D connector sends them. Every
-layer's output, the global layers' K/V over all ``N`` positions and the local layers' exported rings (the newest
-``window`` positions, decode's format) are graded against slot 0; each ring must also equal its slab rows exactly.
-Slot 1's teacher-forced top-1 / top-5 on the continuation must be at least slot 0's. The prompt is a prefix of the
-TTFT document; the two slots run interleaved so only the not-yet-compared rows of each layer stay on host.
+(local layers in two-chunk circular slabs) resumes it at ``P``. Its state at ``P`` is either its own (it prefilled
+``[0, P)``) or loaded: slot 0 of the window-only cache prefills ``[0, P)`` while slot 1 serves another session past
+``P``, then slot 0's global KV and rings are copied into slot 1 as a KV-manager load does, so the resume must rebuild
+the local slabs from the rings and see none of the other session's KV. Every chunk goes through the runtime's
+``prefill_chunk``, its tokens rotated by its start as the H2D connector sends them. Every layer's output, the global
+layers' K/V over all ``N`` positions and the local layers' exported rings (the newest ``window`` positions, decode's
+format) must equal slot 0's bit for bit; each ring must also equal its slab rows exactly, and the teacher-forced
+argmax on the continuation must agree everywhere. The prompt is a prefix of the TTFT document and the other session
+reads the document further on; the cache slots run interleaved so only the not-yet-compared rows stay on host.
 """
 
 import json
@@ -33,15 +36,15 @@ from models.demos.ergo_d_p.tests.common import (
     TTFT_DOC,
 )
 from models.demos.ergo_d_p.tt.config import ErgoConfig
-from models.demos.ergo_d_p.tt.kv_migration import ring_slab_rows
+from models.demos.ergo_d_p.tt.kv_migration import SP_AXIS, ring_slab_rows
 from models.demos.ergo_d_p.tt.tt_prefill_runtime import ErgoPrefillRuntime
 from models.demos.gpt_oss_d_p.tt.tt_prefill_runtime import TtPrefillRuntimeConfig
 
 # 26, 113 and 1026 KV blocks: inside chunk 0, chunk 1 and chunk 12, on SP rows 1, 1 and 3.
 RESUME_STARTS = [1664, 7232, 65664]
 CONTINUATION = 6000
-PCC_GATE = 0.999
 FULL, RESUMED = 0, 1
+DONOR = 0
 
 
 def _host_rows(mesh_device, t: ttnn.Tensor, tp_sharded: bool = False) -> torch.Tensor:
@@ -75,13 +78,15 @@ def _pcc(stats: torch.Tensor) -> float:
 @pytest.mark.parametrize("mesh_device", [MESH_SHAPE], indirect=True)
 @pytest.mark.parametrize("device_params", [DEVICE_PARAMS], indirect=True)
 @pytest.mark.parametrize("resume_at", RESUME_STARTS, ids=[f"resume-{p}" for p in RESUME_STARTS])
+@pytest.mark.parametrize("loaded", [True, False], ids=["loaded-over-other-session", "own-state"])
 @pytest.mark.timeout(3600)
-def test_resume_mid_chunk(mesh_device, device_params, resume_at):
+def test_resume_mid_chunk(mesh_device, device_params, resume_at, loaded):
     config = ErgoConfig.from_model_dir(MODEL_DIR)
     rows, cols = tuple(mesh_device.shape)
     n = resume_at + CONTINUATION
-    ids = json.loads(TTFT_DOC.read_text())["ids"][:n]
-    assert len(ids) == n, f"document has only {len(ids)} tokens"
+    document = json.loads(TTFT_DOC.read_text())["ids"]
+    ids, other = document[:n], document[n : n + resume_at + 2 * CHUNK_SIZE]
+    assert len(other) == resume_at + 2 * CHUNK_SIZE, f"document has only {len(document)} tokens"
     max_seq_len = (-(-n // CHUNK_SIZE) + 2) * CHUNK_SIZE
     padded = ids + [0] * (max_seq_len - n)
     runtime = ErgoPrefillRuntime(
@@ -133,16 +138,20 @@ def test_resume_mid_chunk(mesh_device, device_params, resume_at):
     def chunks(begin, end):
         return [(a, min(a + CHUNK_SIZE, end)) for a in range(begin, end, CHUNK_SIZE)]
 
-    plans = {FULL: chunks(0, n), RESUMED: chunks(0, resume_at) + chunks(resume_at, n)}
+    prefix_slot = DONOR if loaded else RESUMED
+    plans = {
+        FULL: [(FULL, *c) for c in chunks(0, n)],
+        RESUMED: [(prefix_slot, *c) for c in chunks(0, resume_at)] + [(RESUMED, *c) for c in chunks(resume_at, n)],
+    }
     pending = {slot: [(torch.empty(0, dtype=torch.long), None)] * num_layers for slot in plans}
     hidden_stats = torch.zeros(num_layers, 7, dtype=torch.float64)
     top5 = {slot: torch.full((n - 1 - resume_at, 5), -1, dtype=torch.long) for slot in plans}
 
-    def step(slot, start, end):
+    def step(slot, slot_id, start, end):
         window = padded[start : start + CHUNK_SIZE]
         inp = runtime.make_chunk_input(rotate_chunk_tokens(window, start, rows))
         logits = runtime.prefill_chunk(
-            inp, caches[slot], slot_id=slot, actual_start=start, actual_end=end, skip_lm_head=end <= resume_at
+            inp, caches[slot], slot_id=slot_id, actual_start=start, actual_end=end, skip_lm_head=end <= resume_at
         )
         positions = torch.tensor(rotated_chunk_positions(start, rows, CHUNK_SIZE // rows)).flatten()
         real = positions < end
@@ -174,11 +183,49 @@ def test_resume_mid_chunk(mesh_device, device_params, resume_at):
             pending[FULL][layer] = (full_pos[~in_resumed], full[~in_resumed])
             pending[RESUMED][layer] = (resumed_pos[~in_full], resumed[~in_full])
 
+    bounded = window_kv[0]
+    rings = window_kv.rings
+
+    def load(source, target):
+        """Copy slot ``source``'s global KV and rings over slot ``target``'s, as a KV-manager load does."""
+        n_global = bounded.k.shape[0] // bounded.num_users
+        for cache, per_slot in ((bounded.k, n_global), (bounded.v, n_global), (rings.k, 1), (rings.v, 1)):
+            for i in range(per_slot):
+                src = source * per_slot + i
+                piece = ttnn.slice(
+                    cache, [src, 0, 0, 0], [src + 1, *list(cache.shape)[1:]], memory_config=ttnn.DRAM_MEMORY_CONFIG
+                )
+                ttnn.experimental.deepseek_prefill.update_padded_kv_cache(
+                    cache,
+                    piece,
+                    slot_idx=target * per_slot + i,
+                    layer_idx=0,
+                    num_layers=1,
+                    kv_actual_global=0,
+                    cluster_axis=SP_AXIS,
+                )
+                piece.deallocate(True)
+
+    if loaded:
+        other_padded = other + [0] * CHUNK_SIZE
+        for start, end in chunks(0, len(other)):
+            window = other_padded[start : start + CHUNK_SIZE]
+            runtime.prefill_chunk(
+                runtime.make_chunk_input(rotate_chunk_tokens(window, start, rows)),
+                window_kv,
+                slot_id=RESUMED,
+                actual_start=start,
+                actual_end=end,
+            )
+            captured.clear()
+
     covered = {slot: 0 for slot in plans}
     while plans[FULL] or plans[RESUMED]:
         slot = min((s for s in plans if plans[s]), key=lambda s: (covered[s], s))
-        start, end = plans[slot].pop(0)
-        step(slot, start, end)
+        slot_id, start, end = plans[slot].pop(0)
+        if loaded and slot == RESUMED and start == resume_at:
+            load(DONOR, RESUMED)
+        step(slot, slot_id, start, end)
         covered[slot] = end
         compare_ready()
     ttnn.synchronize_device(mesh_device)
@@ -187,8 +234,6 @@ def test_resume_mid_chunk(mesh_device, device_params, resume_at):
     kv_stats = {name: torch.zeros(num_layers, 7, dtype=torch.float64) for name in ("k", "v")}
     full_positions = blockcyclic_positions(rows, CHUNK_SIZE, max_seq_len)
     keep = full_positions < n
-    bounded = window_kv[0]
-    rings = window_kv.rings
     ring_rows = ring_slab_rows(n, rows, CHUNK_SIZE, bounded.sliding_capacity, rings.window)
     ring_positions = n - 1 - torch.remainder(n - 1 - torch.arange(rings.window), rings.window)
     ring_full_rows = torch.argsort(full_positions)[ring_positions]
@@ -229,23 +274,24 @@ def test_resume_mid_chunk(mesh_device, device_params, resume_at):
     failed = []
     for layer in range(num_layers):
         scores = [_pcc(hidden_stats[layer]), _pcc(kv_stats["k"][layer]), _pcc(kv_stats["v"][layer])]
+        errors = [hidden_stats[layer, 6].item(), kv_stats["k"][layer, 6].item(), kv_stats["v"][layer, 6].item()]
         logger.info(
-            f"[ergo-pf] resume@{resume_at} L{layer} window-only vs full-depth recompute over {n} positions: "
-            f"output pcc={scores[0]:.6f} k pcc={scores[1]:.6f} v pcc={scores[2]:.6f} "
-            f"max_abs_err={hidden_stats[layer, 6]:.4g}/{kv_stats['k'][layer, 6]:.4g}/{kv_stats['v'][layer, 6]:.4g}"
+            f"[ergo-pf] resume@{resume_at} loaded={loaded} L{layer} window-only vs full-depth recompute over {n} "
+            f"positions: output pcc={scores[0]:.6f} k pcc={scores[1]:.6f} v pcc={scores[2]:.6f} "
+            f"max_abs_err={errors[0]:.4g}/{errors[1]:.4g}/{errors[2]:.4g}"
         )
-        if min(scores) < PCC_GATE:
-            failed.append((layer, scores))
+        if max(errors) > 0:
+            failed.append((layer, errors))
 
     target = torch.tensor(ids[resume_at + 1 : n])
     top1 = {slot: (top5[slot][:, 0] == target).float().mean().item() for slot in plans}
     top5_hit = {slot: (top5[slot] == target[:, None]).any(-1).float().mean().item() for slot in plans}
     agree = (top5[FULL][:, 0] == top5[RESUMED][:, 0]).float().mean().item()
     logger.info(
-        f"[ergo-pf] resume@{resume_at} teacher-forced on [{resume_at}, {n - 1}): "
+        f"[ergo-pf] resume@{resume_at} loaded={loaded} teacher-forced on [{resume_at}, {n - 1}): "
         f"full top1={top1[FULL]:.4f} top5={top5_hit[FULL]:.4f} | resumed top1={top1[RESUMED]:.4f} "
         f"top5={top5_hit[RESUMED]:.4f} | argmax agreement={agree:.4f}"
     )
     assert all((top5[slot] >= 0).all() for slot in plans), "a continuation position was not scored"
-    assert not failed, f"layers below PCC {PCC_GATE} (output, K, V): {failed}"
-    assert top1[RESUMED] >= top1[FULL] and top5_hit[RESUMED] >= top5_hit[FULL]
+    assert not failed, f"layers differing from the recompute (output, K, V max abs err): {failed}"
+    assert agree == 1.0 and torch.equal(top5[FULL], top5[RESUMED])
