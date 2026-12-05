@@ -779,9 +779,22 @@ earlier in the same program); NCRISC waits, then releases the TRISC through a 1-
   (tests/time_ring_sweep.py --rpb 4 --lanes auto, snapshot 2c29d1bf13c): B=1 attn_down 14.8 -> 14.8, in_proj
   39.1 -> 35.5, mlp_down 71.7 -> 65.5, layer 122.8 -> 115.4 (-7.4 µs/layer, ~0.3 ms/step), AR lanes moved to
   (6,8),(6,9) (DEFAULT_LANES (10,8),(10,9) fall inside the reader rects). Output NaN at B 1 and 8, gdn read_state
-  asserts ('duplicated q/k record', 1, 1, 1), so the timing is not validated. Suspects: (1) GDN worker/holder
-  choice runs short or wraps with only 13 free cores; (2) the moved lanes collide with a GDN or glue role, or not
-  every AR (ar_attn, moe_ar, GR ar1/ar2 when sharded) gets the same lanes.
+  asserts ('duplicated q/k record', 1, 1, 1), so the timing is not validated.
+  PARKED (2026-12-05, est 2.5-3 h, actual ~2.5 h, cause not found). Evidence (QMK_LAYER_DBG, tiny, B 1):
+  the first projection after the attention GR read is garbage (~1e37-1e38) in BOTH layer kinds (L2 in_proj, L3
+  qkv_proj); everything downstream NaN. The bad output comes from 9 of 32 readers, the SAME set in both layers:
+  ranks 0, 3, 7, 10, 14, 17, 21, 24, 28 = cores (0,9) (3,9) (3,0) (2,7) (2,3) (8,9) (8,1) (7,6) (7,4) (every
+  3.5 ranks: the pattern of empty stream-K ranges of a 23-unit matvec over 32 readers, or another per-rank
+  property); every tile those readers own is bad, including complete tiles (no partial reduction), so their x or
+  weights are wrong when they compute. Ruled out: the auto-lane hack (explicit QMK_LANES 6,8;6,9 identical), the
+  GDN holders (QMK_GDN_HOLDERS 0 / 3 / 8 bit-identical garbage), the rect-idle cores (QSA on free cores only,
+  QMK_QSA_MIN_CORES=1: still bad), the weight ring size (ring_kb 800: same reader set), the builder's tensor
+  overlap check (silent). Each piece passes alone at rpb 4: the matvec 2048x3088 / 3200 bf8 fp32 out to DRAM and
+  to L1 (scratchpad mv_rpb4*.py), test_mk_gr (B 1 / 8 PASS, GR read 21.5 vs 24.4 us at rpb 3) with the x landing
+  identical on all 80 rect cores. Control: rpb 3, same lanes, PASS. Next: which earlier stage leaves those readers'
+  x_land CB pointer / contents (or ring) different (a per-reader mark of the in_proj X_WAIT and a dump of x_land
+  per reader right before in_proj, e.g. a program cut after gr_x_attn); test_mk_layer prints the bad column tiles
+  and their readers (25c4a5f4147).
 - All-reduce latency in the layer (tests/time_ring_sweep.py QMK_PERCHIP=1: per chip, aligned on each chip's ar_attn
   end; layers 0 and 2, PASS). "moe_ar 7.6 vs ar_attn 3.0 µs" is a measurement artifact: in test_mk_layer chip c+1
   launches ~160 µs after chip c (chips 1-3 end out_proj 161 / 318 / 475 µs before their ar_attn result), so ar_attn
