@@ -1,0 +1,298 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
+# SPDX-License-Identifier: Apache-2.0
+
+"""moe_front device bench: ONE variant per process (new-kernel rule: a lone smoke run first).  Run ONLY as
+  chips.sh run b2-moeblock -- timeout -s TERM 120 env PYTHONPATH=<worktree> python bench_front.py --stage <s> --out <jsonl>
+stages (each enables only what it checks; every stage with a device program launches it EAGERLY, once or a few times):
+  probe  NoC map of the logical cores (no moe_front program)
+  s1     router matmul + 64-way reduction only: the 8 logit tiles from the debug tensor vs x @ Wr^T (bf16)
+  s2     s1 + router top-8 / softmax on the token workers: idx / scores (DRAM + drain L1 shards) vs the oracle router
+  s3     router + shared expert: gate / up / scalar-gate tiles (debug) and the shared partial vs the oracle
+  s4     x rows only (the RM activation of moe_compute)
+  full   everything on: idx / scores / x_rows / shared all checked, plus the L1 shards
+  block  fused MoeBlock vs the stock MoeBlock and the oracle (PCC, output gain, top-8 agreement)   [needs the experts: heavy]
+  perf   trace-replay time of the front alone and of the block overhead (experts skipped), stock vs fused
+One JSON line per record into --out."""
+
+import argparse
+import json
+import os
+import subprocess
+
+import torch
+
+import ttnn
+from models.demos.blackhole.qwen4_35b_a3b.tests.perf.hcdense.bench_util import open_dev
+from models.demos.blackhole.qwen4_35b_a3b.tests.perf.hcdense.bench_util import pcc as _pcc
+from models.demos.blackhole.qwen4_35b_a3b.tests.perf.hcdense.bench_util import trace_time
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import experts_stock as es
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import moe_block as mb
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import moe_front as mf
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused.moe_front import reference as ref
+
+ap = argparse.ArgumentParser()
+ap.add_argument("--stage", required=True, choices=["probe", "s1", "s2", "s3", "s4", "full", "block", "perf"])
+ap.add_argument("--out", required=True)
+ap.add_argument("--tag", default="")
+ap.add_argument("--chip", type=int, default=1)  # the chip role of the EP4 / TP4 layout (selects the shared slice)
+ap.add_argument("--router-dtype", default="bf16")
+ap.add_argument("--shared-dtype", default="bf8")
+ap.add_argument("--partial-dtype", default="bf16")
+ap.add_argument("--part-chunk", type=int, default=8)
+ap.add_argument("--shared-fidelity", default="HiFi4")
+ap.add_argument("--batches", type=int, default=2)  # x draws (s2 / full / block: 32 tokens each)
+ap.add_argument("--calls", type=int, default=2)  # eager launches per draw (the second one runs on warm caches)
+ap.add_argument("--router-scale", type=float, default=1.0)
+ap.add_argument(
+    "--noc-json", default=""
+)  # probe: dump the logical -> NoC map here; s1..full: load it instead of probing
+a = ap.parse_args()
+
+fo = open(a.out, "a")
+commit = subprocess.run(
+    ["git", "rev-parse", "--short", "HEAD"], capture_output=True, text=True, cwd=os.path.dirname(__file__)
+).stdout.strip()
+META = dict(commit=commit, chips=os.environ.get("TT_VISIBLE_DEVICES"), stage=a.stage, tag=a.tag, args=vars(a))
+
+
+def rec(**k):
+    s = json.dumps({**META, **k}, default=str)
+    print(s, flush=True)
+    fo.write(s + "\n")
+    fo.flush()
+
+
+STAGE_OPTS = dict(
+    s1=dict(do_xrm=False, do_shared=False, do_topk=False, do_dbg=True),
+    s2=dict(do_xrm=False, do_shared=False, do_topk=True, do_dbg=True),
+    s3=dict(do_xrm=False, do_shared=True, do_topk=False, do_dbg=True),
+    s4=dict(do_xrm=True, do_shared=False, do_topk=False, do_dbg=False),
+    full=dict(do_xrm=True, do_shared=True, do_topk=True, do_dbg=True),
+)
+
+
+def pcc(a, b):
+    """bench_util.pcc returns 1.0 when a vector is all zeros: an unwritten (all-zero) device output must not look perfect."""
+    return -1.0 if float(a.abs().max()) == 0.0 and float(b.abs().max()) != 0.0 else _pcc(a, b)
+
+
+def upload_x(mesh, x):
+    return ttnn.from_torch(
+        x.reshape(1, 1, *x.shape),
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        device=mesh,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+
+
+def host(t):
+    return ttnn.to_torch(ttnn.get_device_tensors(t)[0]).float()
+
+
+def bf(t):
+    return t.to(torch.bfloat16).float()
+
+
+mesh = open_dev(96)
+rec(ev="open", cluster=str(ttnn.cluster.get_cluster_type()))
+try:
+    geo = es.Geo.from_config(es.load_config(), ep=4, chip=a.chip)
+    cfg = geo.cfg
+    if a.stage == "probe":
+        noc = mf.noc_map(mesh)
+        rows = {f"{x},{y}": v for (x, y), v in noc.items()}
+        if a.noc_json:
+            json.dump(rows, open(a.noc_json, "w"))
+        rec(ev="noc", cores=len(noc), origin=noc[(0, 0)], x6y9=noc[(6, 9)], x7y0=noc[(7, 0)], x10y9=noc[(10, 9)])
+        try:
+            mf.Layout(noc, (10, 9))
+            rec(ev="layout", ok=True)
+        except Exception as e:  # noqa: BLE001
+            rec(ev="layout", ok=False, error=str(e))
+    elif a.stage in ("block", "perf"):
+        w = mb.BlockWeights.random(cfg, seed=3, router_scale=a.router_scale)
+        se = es.StockExperts(
+            mesh, geo, tail="lean", route="pinned", sharded_out=True, ohsd=8, fp32_dest_acc_en=True,
+            math_fidelity=ttnn.MathFidelity.HiFi4,
+        )  # fmt: skip
+        common = dict(
+            router_dtype=a.router_dtype,
+            shared_dtype=a.shared_dtype,
+            shared_fidelity=a.shared_fidelity,
+            front_partial=a.partial_dtype,
+        )
+        blk = mb.MoeBlock(mesh, se, w, a.chip, mb.BlockOpts(fused_front=True, **common))
+        xt = upload_x(mesh, torch.zeros(32, 2048).bfloat16())
+
+        def set_x(x):
+            ttnn.copy_host_to_device_tensor(
+                ttnn.from_torch(x.reshape(1, 1, *x.shape), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT), xt
+            )
+
+        if a.stage == "block":
+            wq = w.device_view(
+                ttnn.bfloat8_b if a.shared_dtype == "bf8" else ttnn.bfloat16,
+                ttnn.bfloat16 if a.router_dtype == "bf16" else ttnn.bfloat8_b,
+            )
+            q = [es.quantize_like_device(t, ttnn.bfloat4_b) for t in (se.w0, se.w1, se.w2)]
+            tot = dict(tokens=0, exact_fused=0, tie_fused=0, real_fused=0, exact_stock=0, tie_stock=0, real_stock=0)
+            for d in range(a.batches):
+                x = torch.randn(32, 2048, generator=torch.Generator().manual_seed(40 + d)).bfloat16()
+                set_x(x)
+                outs = {}
+                for mode in ("stock", "fused"):
+                    blk.use_front = mode == "fused"
+                    for _ in range(a.calls):
+                        o = blk.block(xt, keep_routing=True)
+                        ttnn.synchronize_device(mesh)
+                        got = host(o).reshape(-1, 2048)[:32]
+                        ttnn.deallocate(o)
+                    outs[mode] = (got, blk.last_routing)
+                lg16, sc16, i16 = mb.oracle_routing(x, w.router, 8, True)
+                for mode in ("stock", "fused"):
+                    got, (idx_d, sc_d) = outs[mode]
+                    ref_q, _ = mb.oracle_partial(x, wq, geo, a.chip, *q, routing=mb.MoeRouting(None, sc_d, idx_d))
+                    m = mb.match_top8(idx_d, lg16, i16)
+                    for k, v in zip(("exact", "tie", "real"), m):
+                        tot[f"{k}_{mode}"] += v
+                    rec(
+                        ev="block",
+                        draw=d,
+                        mode=mode,
+                        pcc_vs_oracle_same_routing=pcc(got, ref_q),
+                        gain=float((got * ref_q).sum() / (ref_q * ref_q).sum().clamp_min(1e-30)),
+                        top8_exact=m[0],
+                        top8_tie=m[1],
+                        top8_real=m[2],
+                        finite=bool(torch.isfinite(got).all()),
+                    )
+                rec(
+                    ev="block_pair",
+                    draw=d,
+                    pcc_fused_vs_stock=pcc(outs["fused"][0], outs["stock"][0]),
+                    gain_fused_vs_stock=float(
+                        (outs["fused"][0] * outs["stock"][0]).sum() / (outs["stock"][0] ** 2).sum().clamp_min(1e-30)
+                    ),
+                )
+                tot["tokens"] += 32
+            rec(ev="block_total", **tot)
+        else:  # perf
+            x = torch.randn(32, 2048, generator=torch.Generator().manual_seed(7)).bfloat16()
+            set_x(x)
+            blk.use_front = True
+            ttnn.deallocate(blk.block(xt))  # warm: compile
+            red = blk.block(xt)  # a persistent routed partial stand-in (same shape / layout as the experts' output)
+            ttnn.synchronize_device(mesh)
+            for mode in ("stock", "fused"):
+                blk.use_front = mode == "fused"
+                rec(
+                    ev="overhead",
+                    mode=mode,
+                    **trace_time(mesh, lambda: blk.block(xt, red=red), secs=1.0, min_windows=8),
+                )
+            blk.use_front = True
+            rec(ev="front_alone", **trace_time(mesh, lambda: blk.front(xt), secs=1.0, min_windows=8))
+    else:
+        o = STAGE_OPTS[a.stage]
+        fopts = mf.FrontOpts(
+            router_dtype=a.router_dtype, shared_dtype=a.shared_dtype, partial_dtype=a.partial_dtype, part_chunk=a.part_chunk,
+            shared_fidelity=a.shared_fidelity, **o,
+        )  # fmt: skip
+        w = mb.BlockWeights.random(cfg, seed=3, router_scale=a.router_scale)
+        sh = (a.chip * 128, (a.chip + 1) * 128)
+        wq = w.device_view(
+            ttnn.bfloat8_b if a.shared_dtype == "bf8" else ttnn.bfloat16,
+            ttnn.bfloat16 if a.router_dtype == "bf16" else ttnn.bfloat8_b,
+        )
+        weights = mf.upload_weights(
+            mesh,
+            w.router,
+            w.sh_gate[sh[0] : sh[1]],
+            w.sh_up[sh[0] : sh[1]],
+            w.sh_sg,
+            w.sh_down[:, sh[0] : sh[1]],
+            fopts,
+        )
+        layout = None
+        if a.noc_json and os.path.exists(a.noc_json):
+            noc = {tuple(int(v) for v in k.split(",")): tuple(v) for k, v in json.load(open(a.noc_json)).items()}
+            grid = mesh.compute_with_storage_grid_size()
+            routing_l1 = mf.routing_l1_config(mesh)
+            drain = routing_l1.shard_spec.grid.ranges()[0].start
+            layout = mf.Layout(noc, (drain.x, drain.y), (grid.x, grid.y))
+        front = mf.MoeFront(mesh, weights, mf.routing_l1_config(mesh), fopts, layout=layout)
+        rec(ev="built", opts=fopts, layout_rect=front.layout.rect, drain=front.layout.drain)
+        tot = dict(tokens=0, exact=0, tie=0, real=0)
+        for d in range(a.batches):
+            x = torch.randn(32, 2048, generator=torch.Generator().manual_seed(40 + d)).bfloat16()
+            xt = upload_x(mesh, x)
+            for call in range(a.calls):
+                res = front(xt)
+                ttnn.synchronize_device(mesh)
+            xf = x.float()
+            lg_ref = bf(xf @ wq.router.float().T)  # the router matmul on the device-format weights, bf16 logits
+            r = dict(stage=a.stage, draw=d)
+            if a.stage in ("s1", "s2", "s3", "full"):
+                dbg = host(res["dbg"]).reshape(32, -1)
+                lg_dev = dbg[:, : mf.NR * 32]
+                r.update(
+                    logits_pcc=pcc(lg_dev, lg_ref),
+                    logits_maxabs=float((lg_dev - lg_ref).abs().max()),
+                    logits_gain=float((lg_dev * lg_ref).sum() / (lg_ref * lg_ref).sum()),
+                    finite=bool(torch.isfinite(lg_dev).all()),
+                )
+                if o["do_shared"]:
+                    g_ref, u_ref = bf(xf @ wq.sh_gate[sh[0] : sh[1]].float().T), bf(
+                        xf @ wq.sh_up[sh[0] : sh[1]].float().T
+                    )
+                    s_ref = bf(xf @ wq.sh_sg.float().T)
+                    base = mf.NR * 32
+                    r.update(
+                        gate_pcc=pcc(dbg[:, base : base + 128], g_ref),
+                        up_pcc=pcc(dbg[:, base + 128 : base + 256], u_ref),
+                        sg_pcc=pcc(dbg[:, base + 256 : base + 257], s_ref),
+                    )
+            if a.stage in ("s2", "full"):
+                idx_d = host(res["idx"]).reshape(32, 8).to(torch.int64)
+                sc_d = host(res["scores"]).reshape(32, 8)
+                lg16, sc16, i16 = mb.oracle_routing(x, wq.router, 8, True)
+                m = mb.match_top8(idx_d, lg16, i16)
+                for k, v in zip(("exact", "tie", "real"), m):
+                    tot[k] += v
+                tot["tokens"] += 32
+                # the exact reference of the device arithmetic on the DEVICE logits: ids must match it bit for bit
+                dev_ids, dev_sc = ref.router_top8(lg_dev.to(torch.bfloat16))
+                r.update(
+                    top8_exact=m[0], top8_tie=m[1], top8_real=m[2],
+                    ids_vs_device_logits_exact=int((torch.sort(idx_d, -1).values == torch.sort(dev_ids, -1).values).all(-1).sum()),
+                    ids_in_order_vs_device_logits=int((idx_d == dev_ids).all(-1).sum()),
+                    score_maxabs_vs_device_logits=float((sc_d - dev_sc.float()).abs().max()),
+                    scores_sum_min=float(sc_d.sum(-1).min()),
+                    scores_sum_max=float(sc_d.sum(-1).max()),
+                )  # fmt: skip
+                if a.stage == "full":
+                    il1 = host(res["idx_l1"]).reshape(32, 8).to(torch.int64)
+                    sl1 = host(res["scores_l1"]).reshape(32, 8)
+                    r.update(l1_idx_equal=bool((il1 == idx_d).all()), l1_scores_equal=bool((sl1 == sc_d).all()))
+            if a.stage in ("s3", "full"):
+                gate_ref = torch.sigmoid(bf(xf @ wq.sh_sg.float().T))
+                mid = bf(
+                    torch.nn.functional.silu(bf(xf @ wq.sh_gate[sh[0] : sh[1]].float().T))
+                    * bf(xf @ wq.sh_up[sh[0] : sh[1]].float().T)
+                )
+                sh_ref = bf(mid @ wq.sh_down[:, sh[0] : sh[1]].float().T) * gate_ref
+                sh_dev = host(res["shared"]).reshape(-1, 2048)[:32]
+                r.update(
+                    shared_pcc=pcc(sh_dev, sh_ref),
+                    shared_gain=float((sh_dev * sh_ref).sum() / (sh_ref * sh_ref).sum()),
+                    shared_finite=bool(torch.isfinite(sh_dev).all()),
+                )
+            if a.stage in ("s4", "full"):
+                xr = host(res["x_rows"]).reshape(32, 2048)
+                r.update(x_rows_equal=bool((xr == x.float()).all()), x_rows_maxabs=float((xr - x.float()).abs().max()))
+            rec(ev="check", **r)
+        if tot["tokens"]:
+            rec(ev="top8_total", **tot, exact_pct=100 * tot["exact"] / tot["tokens"])
+finally:
+    ttnn.close_mesh_device(mesh)

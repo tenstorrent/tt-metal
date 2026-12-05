@@ -432,6 +432,22 @@ def build_program(opts: FrontOpts, layout: Layout, t: dict) -> tuple[ttnn.Progra
 # ------------------------------------------------------------------ module
 
 
+def routing_l1_config(
+    mesh, ohsd: int = 8, tokens: int = TOKENS, top_k: int = 8, hidden: int = HIDDEN
+) -> "ttnn.MemoryConfig":
+    """The drain-core L1 shard ``moe_compute`` reads idx / scores from (same construction as ``StockExperts.routing_l1``)."""
+    from ttnn.experimental.moe_compute_utils import auto_output_width_shard_dim
+
+    drain = ttnn.experimental.get_moe_tilize_drain_core(mesh, ohsd, auto_output_width_shard_dim(hidden), hidden)
+    return ttnn.MemoryConfig(
+        ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+        ttnn.BufferType.L1,
+        ttnn.ShardSpec(
+            ttnn.CoreRangeSet({ttnn.CoreRange(drain, drain)}), [tokens, top_k], ttnn.ShardOrientation.ROW_MAJOR
+        ),
+    )
+
+
 class MoeFront:
     """Resident state + the launch.  ``routing_l1`` = the ``MemoryConfig`` of the drain-core shards (``StockExperts.routing_l1``)."""
 
