@@ -1,0 +1,61 @@
+# Operation Requirements: g6_tril
+
+## Definition
+- **Formula**: `y[0,0,i,j] = x[0,0,i,j] if j - i <= d else +0.0` (a selection: kept elements bit-exact, dropped elements `0x0000`)
+- **PyTorch Reference**: `torch.tril(x, diagonal)` (select form: `torch.where((j - i) <= d, x, 0)`)
+- **Import Path**: `from ttnn.operations.g6_tril import g6_tril`
+- **Function Signature**: `g6_tril(input_tensor: ttnn.Tensor, diagonal: int = 0) -> ttnn.Tensor`
+
+## Phases
+
+> **Non-regression rule**: Every refinement must pass all tests from prior phases.
+> **Drift signal**: XPASS-strict failures mean the implementer added support but forgot to update SUPPORTED. The implementer fixes by updating SUPPORTED.
+> **Checkbox protocol**: Implementer marks `[x]` when the refinement is complete and all tests pass, `[~]` when real work landed but at least one named axis value is deferred (treated as completed by the queue, surfaced as partial), `[ ]` only when nothing usable was produced.
+> **Refinement ID + follow-up naming (mandatory — the runner parses this)**: Primary refinements are `Refinement N` (e.g. `Refinement 1`, `Refinement 2`). When you ship `[~]` partial and file the sharper follow-up the partial-tick protocol requires, name it by appending a lowercase letter to the parent's number: `Refinement 1b`, `Refinement 1c`, … (never `Refinement 1.5`, `Refinement 1 (follow-up)`, or a fresh number). Order follow-ups immediately after their parent so the queue runs them before later refinements — a partial's remaining-blocker follow-up must be picked next, not leapfrogged. The runner's parser matches exactly `Refinement \d+[a-z]?`; any other shape is invisible to the queue and silently skipped.
+
+> **Queue shape**: TARGET == SUPPORTED (`feature_spec.py` TARGET and Phase 0 both hold dtype `[bfloat16]`, layout `[TILE]`, alignment `["tile_aligned"]`), so there are **no generality refinements**. With generality exhausted, every slot is perf. `LOOSE_CASES[0]` (c1, `(1,1,512,512)`, `d = 0`, bfloat16, TILE, DRAM interleaved, exact gate) is the `attention: PERF FOCUS` case, so every perf refinement targets it. That config is fully supported today, so nothing needs to be unlocked first.
+
+### [x] Phase 0 — Core Implementation
+
+- **SUPPORTED dtype**: [bfloat16]
+- **SUPPORTED layout**: [TILE]
+- **SUPPORTED shape-derived axes**: alignment = tile_aligned only
+- **SUPPORTED op-specific axes**: none (`diagonal` is not an axis; every int takes the same path)
+- **Cores**: full grid (110 on Blackhole), class-list split (nonzero and zero lists each ±1 balanced)
+- **Regime**: store_route (reader masks partial tiles in L1, writer streams zero tiles from one resident page); no compute kernel
+- **Golden baseline**: 14 / 14 passing (12 supported_pass + 2 regression tests; 0 loud)
+- **Device baseline**: c1 ≈ 4.1 µs, c4 ≈ 4.1 µs, c2 ≈ 34.2 µs
+
+### [ ] Refinement 1 — Shorten c1's per-core latency chain (placement, zero source, bank order)
+
+**Type**: perf
+
+**Goal**: `feature_spec.LOOSE_CASES[0]` flags c1 (`(1,1,512,512)`, `d = 0`, bfloat16 TILE DRAM-interleaved, gate `exact`) as the mandatory perf target. The lead's goal is ≤ 1.35× the hardware bound. The bound is ≈ 1.6 µs at Blackhole's nominal 512 GB/s for 802,816 B; confirm it with `/perf-ceiling-dm`. The goal is therefore ≈ 2.1 µs, against ≈ 4.1 µs measured today.
+
+The verifier's probe ruled out grid occupancy: fewer cores is strictly slower (110 → 4.0 µs, 64 → 5.6, 32 → 5.9, 16 → 8.0), so keep `MIN_TILES_PER_CORE = 1`. Each core does about 1.2 reads and 2.3 writes, so the time is a per-core latency chain: launch → `prepare_zero_tile` self-write + barrier → zero writes, and in parallel the read round trip → mask → push → nonzero write → final write barrier.
+
+First add per-RISC zones to find which RISC ends last. Then try the cheap levers from `ttnn/ttnn/operations/examples/master.md`:
+- core placement order: row vs diagonal on Blackhole's asymmetric grid (`noc_placement`);
+- per-core start rotation over DRAM banks (`bank_stagger`); every core's tiny range starts at an arbitrary rank;
+- a zero-tile source that does not put a local zero fill + barrier ahead of the first DRAM write.
+
+Several T1/T2 knobs belong in this one phase. No SUPPORTED change.
+
+**Verifier notes**: these are knob and placement levers. Each must stay a single-source parameter in the plan or a CT switch, so it can be flipped per shape. The design's descriptor-cache key is the plan: any new knob belongs in `G6TrilPlan`, and `d` must stay a runtime arg (rule 4). Do not trade away rule 1 (never read a zero tile) or bit-exactness for speed.
+
+**Done when**: device-ns on c1 improves beyond noise (> 3%) and moves toward the ≈ 2.1 µs goal. The c1 golden cells stay bit-exact, the full golden suite is green, and there is no regression across the guard set. The guard set is c4 (`d = −1`), c2 (`2048²`, many tiles per core), and c3 is correctness-only (< 32 tiles, per `perf_rules.txt`). It is one representative per tile-count regime on the single kernel path × TILE × DRAM-interleaved placement.
+
+### [ ] Refinement 2 — Rebalance c1's work across the two data-movement RISCs and retire reads per tile
+
+**Type**: perf
+
+**Goal**: continue on the same flagged c1 shape and goal (≈ 2.1 µs, ≤ 1.35× the DRAM bound), using what Refinement 1's zones showed about the critical RISC. Two kernel-level levers in `ttnn/ttnn/operations/examples/master.md` match this op's profile, where the writer issues about 2× the reader's transactions:
+
+- `split_reader`: move the core's zero-tile writes, or part of them, onto the reader RISC after its reads. Keep reads on NoC0 and writes on NoC1, or measure the alternative.
+- `trid_double_issue`: give each read its own transaction id, so the first nonzero tile is masked, pushed and written as soon as it lands instead of after the whole block's barrier. Keep the CB ring-wrap invariant, which means nominal `block_tiles` reserve and push, or redesign it consciously.
+
+This is one T2-heavy kernel-restructure phase. No SUPPORTED change.
+
+**Verifier notes**: depends on Refinement 1's zones and measured result. If Refinement 1 already brings c1 within 1.35× of the confirmed bound, close this as `[x]`, record the measurement showing no remaining headroom, and make no kernel change. Moving zero writes onto the reader must keep BB-03: every NoC transaction the reader issues must be barriered before it returns. The writer's `cb_input_tiles` wait/pop pairing must stay symmetric with the reader's pushes on a core with `nz_count = 0`.
+
+**Done when**: device-ns on c1 improves beyond noise over Refinement 1's result. The c1 golden cells stay bit-exact, the golden suite is green, and there is no regression on the guard set (c4, c2; c3 correctness only). Otherwise, it is closed with the measured no-headroom evidence described in Verifier notes.

@@ -116,8 +116,10 @@ def _cb(index, page_size, num_pages, dtype, cores):
 # fixes dtype/layout/placement. On a hit only the common RT args (address, d_eff) are rewritten.
 _DESCRIPTOR_CACHE = {}
 
+# Common RT arg slots; mirror COMMON_ARG_ADDR / COMMON_ARG_D_EFF in kernels/g6_tril_common.hpp.
 _COMMON_ARG_ADDR = 0
 _COMMON_ARG_D_EFF = 1
+_NUM_COMMON_ARGS = 2
 
 
 def _build_program_descriptor(plan: G6TrilPlan, x, out) -> ttnn.ProgramDescriptor:
@@ -149,7 +151,7 @@ def _build_program_descriptor(plan: G6TrilPlan, x, out) -> ttnn.ProgramDescripto
         core_ranges=cores,
         compile_time_args=reader_ct,
         runtime_args=reader_rt,
-        common_runtime_args=[0, 0],
+        common_runtime_args=[0] * _NUM_COMMON_ARGS,
         config=ttnn.ReaderConfigDescriptor(),
     )
     writer = ttnn.KernelDescriptor(
@@ -157,7 +159,7 @@ def _build_program_descriptor(plan: G6TrilPlan, x, out) -> ttnn.ProgramDescripto
         core_ranges=cores,
         compile_time_args=writer_ct,
         runtime_args=writer_rt,
-        common_runtime_args=[0, 0],
+        common_runtime_args=[0] * _NUM_COMMON_ARGS,
         config=ttnn.WriterConfigDescriptor(),
     )
     return ttnn.ProgramDescriptor(kernels=[reader, writer], semaphores=[], cbs=cbs)
@@ -171,7 +173,10 @@ def create_program_descriptor(plan: G6TrilPlan, x, out, d_eff: int) -> ttnn.Prog
         pd = _build_program_descriptor(plan, x, out)
         _DESCRIPTOR_CACHE[key] = pd
     d_word = d_eff & 0xFFFFFFFF
-    kernels = pd.kernels
-    kernels[0].common_runtime_args = [x.buffer_address(), d_word]
-    kernels[1].common_runtime_args = [out.buffer_address(), d_word]
+    reader, writer = pd.kernels
+    for kernel, addr in ((reader, x.buffer_address()), (writer, out.buffer_address())):
+        args = [0] * _NUM_COMMON_ARGS
+        args[_COMMON_ARG_ADDR] = addr
+        args[_COMMON_ARG_D_EFF] = d_word
+        kernel.common_runtime_args = args
     return pd

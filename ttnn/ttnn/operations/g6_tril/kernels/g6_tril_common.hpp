@@ -34,8 +34,11 @@ constexpr uint32_t FACE_DIM = 16;
 constexpr uint32_t FACE_ELEMS = FACE_DIM * FACE_DIM;
 constexpr uint32_t ELEM_BYTES = 2;  // bfloat16
 
-// Floor division by 32 on int32 (C++ '/' truncates toward zero; an arithmetic shift floors).
-FORCE_INLINE int32_t floor_div32(int32_t a) { return a >> 5; }
+static_assert(TILE_DIM == 32, "floor_div_tile shifts by log2(TILE_DIM) = 5");
+constexpr int32_t TILE_DIM_I = static_cast<int32_t>(TILE_DIM);
+
+// Floor division by TILE_DIM on int32 (C++ '/' truncates toward zero; an arithmetic shift floors).
+FORCE_INLINE int32_t floor_div_tile(int32_t a) { return a >> 5; }
 
 struct Classification {
     int32_t d;           // d_eff, clamped on the host to [-H, W-1]
@@ -43,7 +46,9 @@ struct Classification {
     int32_t k_full_max;  // tiles with k <= k_full_max are kept whole
 };
 
-FORCE_INLINE Classification classify(int32_t d) { return Classification{d, floor_div32(d + 31), floor_div32(d - 31)}; }
+FORCE_INLINE Classification classify(int32_t d) {
+    return Classification{d, floor_div_tile(d + (TILE_DIM_I - 1)), floor_div_tile(d - (TILE_DIM_I - 1))};
+}
 
 // Number of nonzero tiles (prefix tj in [0, nz)) of tile row ti.
 FORCE_INLINE uint32_t row_nz(const Classification& cl, uint32_t ti) {

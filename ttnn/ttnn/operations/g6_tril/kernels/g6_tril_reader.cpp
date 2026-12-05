@@ -72,7 +72,7 @@ void kernel_main() {
         for (uint32_t s = 0; s < extent; ++s) {
             const int32_t k = static_cast<int32_t>(mw.tj) - static_cast<int32_t>(mw.ti);
             if (k > cl.k_full_max) {
-                mask_partial_tile(base + s * tile_bytes, cl.d - 32 * k);
+                mask_partial_tile(base + s * tile_bytes, cl.d - TILE_DIM_I * k);
             }
             if (s + 1 < extent) {
                 mw.next();
