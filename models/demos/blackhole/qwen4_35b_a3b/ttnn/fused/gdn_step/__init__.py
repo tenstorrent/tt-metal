@@ -399,6 +399,7 @@ def run(projected, older, newest, taps, constants, norm, recurrent, out):
         fidelity=getattr(ttnn.MathFidelity, os.environ.get("QWEN4_GDN_FIDELITY", "HiFi4")),
         fp32_dest=True,
         unpack_to_dest_fp32=FP32_COPY_CBS,
+        opt_level=os.environ.get("QWEN4_GDN_OPT") or None,  # bench knob (b2-gdn WP1): default = the JIT default (O3)
     )
     io = [projected, *older, *taps, constants, norm, recurrent, newest]
     fp.run_program([*io, out], fp.program_descriptor([reader, writer, compute], cbs))

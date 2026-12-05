@@ -8,6 +8,15 @@
   R0 [pre, post]  R1 [pre, call, post]  R2 [pre, call, commit, post]   the layer's own Lin / to_memory_config neighbours (M = 32 padded)
                                    -> in situ t = R1 - R0, with the commit = R2 - R0
 
+  vs the NAIVE two-row path of b5-model's WP2 (``GdnShard.mixer_rows2``), same neighbours, ``--rows`` = lanes = users B (the kernels' lane count):
+  RN [pre, up, gdn_step A, snapshot copy, gdn_step B, down, add, post]       the accept path of a round
+  RB [snap -> state copy]                                                  the reject path's extra (host-triggered rollback trace)
+  RS [pre, up, gdn_step2, down, add, commit_step, post]                    both outcomes (sel ^= accept + ring fix-up always run)
+  RSn [RS without commit_step]
+  up / down = the 0/1 row-shift matmuls (x rows 0..B-1 | d rows B..2B-1 -> two B-lane projections, outputs merged back), common to both paths;
+  per layer per round: naive = RN - R0 (+ RB on a reject), step2 = RS - R0.   env for the naive build: QWEN4_GDN_PRESET=p3 QWEN4_GDN_DEPTH_OUT=2
+  (what ``gdn_p3.configure`` sets in the model), QWEN4_GDN_OPT=O2 for the naive kernel at the step2 opt level.
+
   chips.sh run b2-gdn -- python .../wp1_bench.py --label X --rows 32      (one variant per process, SIGTERM only)
 """
 
@@ -114,6 +123,71 @@ class Shard:
         self.out32 = fp.allocate((1, 1, 32, D.VALUE_WIDTH), ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh, L1)
         self.sep_a = up(torch.zeros(1, 1, 32, 32), ttnn.bfloat16, L1)
         self.sep_b = up(torch.zeros(1, 1, 32, 32), ttnn.bfloat16, L1)
+        # ---- naive path + the shared row machinery (RowShift of mtp_rows.py: exact 0/1 matmuls)
+        shift_up, shift_dn = torch.zeros(32, 32), torch.zeros(32, 32)
+        for i in range(min(ROWS, 32 - ROWS)):  # B <= 16 users (rows 32: timing only, no shift)
+            shift_up[i, ROWS + i] = 1
+            shift_dn[ROWS + i, i] = 1
+        self.p_up, self.p_dn = (up(m.reshape(1, 1, 32, 32), ttnn.bfloat16, DRAM) for m in (shift_up, shift_dn))
+        self.ckc = ttnn.init_device_compute_kernel_config(
+            mesh.arch(),
+            math_fidelity=ttnn.MathFidelity.HiFi4,
+            math_approx_mode=False,
+            fp32_dest_acc_en=True,
+            packer_l1_acc=False,
+        )
+        self.ring4 = [up(torch.zeros(1, 1, ROWS, D.QKV_WIDTH), ttnn.bfloat16, L1) for _ in range(4)]
+        zeros = torch.zeros(D.HEADS, ROWS, D.HEAD_DIM, D.HEAD_DIM)
+        self.mc = gs.state_memory_config(ROWS, mesh)
+        self.state_n, self.snap = up(zeros, ttnn.float32, self.mc), up(zeros, ttnn.float32, self.mc)
+        zero_out = lambda: up(torch.zeros(1, 1, 32, D.VALUE_WIDTH), ttnn.bfloat16, L1)  # noqa: E731
+        self.out_n, self.out_n2, self.out_a32, self.out_b32 = zero_out(), zero_out(), zero_out(), zero_out()
+        self.proj32 = up(torch.zeros(1, 1, 32, H.PROJECTION_WIDTH), ttnn.bfloat16, L1)
+
+    def mm(self, p, x):
+        return ttnn.matmul(p, x, memory_config=x.memory_config(), dtype=ttnn.bfloat16, compute_kernel_config=self.ckc)
+
+    def view(self, t):  # the B live lanes of a 32-row tile (layer.py ``step``: a zero-copy reshape view)
+        w = t.shape[-1]
+        return t if ROWS == 32 else ttnn.reshape(t, ttnn.Shape([1, 1, ROWS, w]), ttnn.Shape([1, 1, 32, w]))
+
+    def merge(self, out_a, out_b):
+        lo = self.mm(self.p_dn, out_b)
+        both = ttnn.add(out_a, lo, memory_config=L1)
+        ttnn.deallocate(lo)
+        ttnn.deallocate(both)
+
+    def naive(self):
+        r = self.ring4
+        proj2 = self.mm(self.p_up, self.proj32)
+        gs.run(
+            self.view(self.proj32),
+            [r[1], r[2], r[3]],
+            r[0],
+            self.taps,
+            self.constants,
+            self.norm,
+            self.state_n,
+            self.out_n,
+        )
+        ttnn.copy(self.state_n, self.snap)
+        gs.run(
+            self.view(proj2), [r[2], r[3], r[0]], r[1], self.taps, self.constants, self.norm, self.state_n, self.out_n2
+        )
+        ttnn.deallocate(proj2)
+        self.merge(self.out_n, self.out_n2)
+
+    def rollback(self):
+        ttnn.copy(self.snap, self.state_n)
+
+    def step2(self, commit):
+        proj2 = self.mm(self.p_up, self.proj32)
+        g2.run2(self.view(self.proj32), self.view(proj2), self.ring[:3], self.ring[3], self.ring[4], self.taps, self.constants,
+                self.norm, self.state, self.sel, self.out_a32, self.out_b32)  # fmt: skip
+        ttnn.deallocate(proj2)
+        self.merge(self.out_a32, self.out_b32)
+        if commit:
+            self.commit()
 
     def call(self):
         g2.run2(self.proj[0], self.proj[1], self.ring[:3], self.ring[3], self.ring[4], self.taps, self.constants, self.norm,
@@ -121,6 +195,16 @@ class Shard:
 
     def commit(self):
         g2.commit_step(self.sel, self.ring[:3], self.ring[3], self.ring[4], self.accept, ROWS)
+
+    def commit_sel_only(self):
+        mask = g2.accept_mask(self.accept, ROWS)
+        g2.commit_sel(self.sel, self.accept)
+        ttnn.deallocate(mask)
+
+    def commit_ring_only(self):
+        mask = g2.accept_mask(self.accept, ROWS)
+        g2.ring_commit(self.ring[:3], self.ring[3], self.ring[4], mask)
+        ttnn.deallocate(mask)
 
     def sep(self):
         ttnn.copy(self.sep_a, self.sep_b)
@@ -149,6 +233,12 @@ UNITS = {
     "R0": lambda s: (s.pre(), s.post()),
     "R1": lambda s: (s.pre(), s.call(), s.post()),
     "R2": lambda s: (s.pre(), s.call(), s.commit(), s.post()),
+    "RN": lambda s: (s.pre(), s.naive(), s.post()),
+    "RB": lambda s: (s.rollback(),),
+    "K1": lambda s: (s.commit_sel_only(),),  # accept mask + sel ^= accept: once per round, shared by every layer
+    "K2": lambda s: (s.commit_ring_only(),),  # the ring fix-up of ONE layer (batchable over layers)
+    "RS": lambda s: (s.pre(), s.step2(True), s.post()),
+    "RSn": lambda s: (s.pre(), s.step2(False), s.post()),
 }
 
 
@@ -213,6 +303,12 @@ try:
         summary["t_situ_with_commit_us"] = round(res["R2"]["median_us"] - res["R0"]["median_us"], 2)
     if "K" in res:
         summary["commit_us"] = res["K"]["median_us"]
+    if {"R0", "RN"} <= set(res):
+        summary["naive_layer_us"] = round(res["RN"]["median_us"] - res["R0"]["median_us"], 2)
+    if {"R0", "RS"} <= set(res):
+        summary["step2_layer_us"] = round(res["RS"]["median_us"] - res["R0"]["median_us"], 2)
+    if "RB" in res:
+        summary["rollback_us"] = res["RB"]["median_us"]
     rec(**summary)
 finally:
     ttnn.close_mesh_device(mesh)
