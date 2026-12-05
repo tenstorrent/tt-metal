@@ -304,7 +304,8 @@ class _Glue(Stage):
                       CB_DBG=cb.get("DBG", 0), CB_G=cb["G"], XL=int(rd.xl), XL_G=rd.dg, XL_NRECT=0, D_G=rd.dg,
                       D_NT=rd.d_nt, NBR=lay.nbr, SH=int(rd.sh), NOFF=int(rd.noff),
                       XDIRECT=int(os.environ.get("QMK_GR_XDIRECT", "0") == "1" and not rd.sh),
-                      XCHG_MC=int(os.environ.get("QMK_GR_XCHG_MC", "0") == "1"), GL_NRECT=0)  # fmt: skip
+                      XCHG_MC=int(os.environ.get("QMK_GR_XCHG_MC", "0") == "1"), GL_NRECT=0,
+                      ABL=int(os.environ.get("QMK_GR_ABL", "0")))  # fmt: skip
         if common["XCHG_MC"]:  # experiment: the glue cores' rectangles (gr.hpp xchg_mc_each)
             glr = rects_of(st.cores)
             assert len(glr) <= 8, glr

@@ -258,16 +258,18 @@ FORCE_INLINE void xl_each(uint32_t g, F&& f) {
 template <class C>
 FORCE_INLINE void leader_round_n(uint32_t r, uint32_t nr, uint32_t val_sem) {
     if constexpr (!C::XL) {
-        leader_round<C>(r, nr, 64 * C::NBR / nr, val_sem);
+        leader_round<C>(r, nr, (C::ABL & 2) ? 0 : 64 * C::NBR / nr, val_sem);
     } else {
         constexpr uint32_t TB = 32 * C::TRB * 2, GT = 256 / C::XL_G;
         qmk::sem_wait_ge(C::SEM_F, C::TGT_F - (nr - 1 - r) * (C::TGT_F_STEP));
         const uint32_t gpr = C::XL_G / nr;
         for (uint32_t g = r * gpr; g < (r + 1) * gpr; g++) {
             const uint32_t src = cb_base(C::CB_G) + (g - r * gpr) * GT * TB;
-            xl_each<C>(g, [&](uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1, uint32_t n) {
-                noc_async_write_multicast(src, qmk::mcast_addr(x0, y0, x1, y1, C::X_LAND), GT * TB, n);
-            });
+            if constexpr (!(C::ABL & 2)) {
+                xl_each<C>(g, [&](uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1, uint32_t n) {
+                    noc_async_write_multicast(src, qmk::mcast_addr(x0, y0, x1, y1, C::X_LAND), GT * TB, n);
+                });
+            }
         }
         noc_async_write_barrier();
         *qmk::sem_ptr(val_sem) = C::EPOCH;
@@ -370,7 +372,7 @@ FORCE_INLINE void gr_norm_nc() {
                     }
                 });
             } else {
-                for (uint32_t i = 0; i < C::NG; i++) {
+                for (uint32_t i = 0; i < C::NG && !(C::ABL & 4); i++) {  // ABL 4: exchange payload skipped
                     noc_async_write(src, core_addr<C>(i, inb), 256);
                 }
                 noc_async_write_barrier();
@@ -404,7 +406,10 @@ FORCE_INLINE void gr_norm_nc() {
             }
             for (uint32_t v = 0; v < C::HV; v++) {
                 for (uint32_t b = r * BPR; b < (r + 1) * BPR; b++) {
-                    gather<C>(nb + v * C::NQ * P16 + b * C::T * 32 * C::RB * 2, b * 64 + s * C::T - r * GT, C::T, v);
+                    if constexpr (!(C::ABL & 2)) {  // timing ablation: n feed payload skipped (sync kept)
+                        gather<C>(
+                            nb + v * C::NQ * P16 + b * C::T * 32 * C::RB * 2, b * 64 + s * C::T - r * GT, C::T, v);
+                    }
                 }
             }
             noc_async_write_barrier();
@@ -443,14 +448,16 @@ FORCE_INLINE void gr_mid_nc() {
     if (arg<C>(1)) {
         for (uint32_t v = 0; v < C::HV; v++) {
             cb_wait_front(C::CB_HB, C::NH);
-            gather<C>(get_read_ptr(C::CB_HB), arg<C>(0), 1, v);
+            if constexpr (!(C::ABL & 8)) {  // timing ablation: h feed payload skipped
+                gather<C>(get_read_ptr(C::CB_HB), arg<C>(0), 1, v);
+            }
             noc_async_write_barrier();
             cb_pop_front(C::CB_HB, C::NH);
         }
         gather_done<C>();
     }
     if (arg<C>(0) == 0) {
-        leader_bcast<C>(8, C::VAL_SEM);
+        leader_bcast<C>((C::ABL & 8) ? 0 : 8, C::VAL_SEM);
     }
     qmk::mark(C::MARK);
 }
@@ -478,7 +485,9 @@ FORCE_INLINE void gr_x_nc() {
                 static_assert(C::TRB == C::RB && C::HV == 1, "XDIRECT: tiny tiles, one half");
                 mcast_land_all<C>(get_read_ptr(C::CB_XB), s * C::T * ltb<C, 2>(), C::T * ltb<C, 2>());
             } else {
-                gather<C>(get_read_ptr(C::CB_XB), s * C::T, C::T, v);
+                if constexpr (!(C::ABL & 1)) {  // timing ablation: x feed payload skipped
+                    gather<C>(get_read_ptr(C::CB_XB), s * C::T, C::T, v);
+                }
             }
             noc_async_write_barrier();
             cb_pop_front(C::CB_XB, 1);
@@ -487,7 +496,7 @@ FORCE_INLINE void gr_x_nc() {
     }
     qmk::mark(30);
     if (s == 0) {
-        leader_bcast<C>(C::SH || C::XDIRECT ? 0 : 64, C::VAL_SEM);
+        leader_bcast<C>(C::SH || C::XDIRECT || (C::ABL & 1) ? 0 : 64, C::VAL_SEM);
         qmk::mark(28);
     }
     qmk::mark(C::MARK);
@@ -509,7 +518,9 @@ FORCE_INLINE void gr_feed_br() {
                 }
             }
         } else {
-            leader_bcast<C>(C::FEED_KIND == 1 ? 8 : (C::SH || C::XDIRECT ? 0 : 64), C::VAL_SEM_BR);
+            leader_bcast<C>(
+                C::FEED_KIND == 1 ? ((C::ABL & 8) ? 0 : 8) : (C::SH || C::XDIRECT || (C::ABL & 1) ? 0 : 64),
+                C::VAL_SEM_BR);
         }
         qmk::mark(20 + C::FEED_KIND);  // 20 n, 21 h, 22 x: east half + epoch done
     }
