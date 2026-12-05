@@ -440,6 +440,155 @@ class PipelineResetForShape(unittest.TestCase):
         self.assertEqual(p.release_shape_buffers(), 4)  # an int: ltx-server reads it as ccl_freed
 
 
+class FakeWeights:
+    def __init__(self, log, name, loaded=True):
+        self.log, self.name, self.loaded = log, name, loaded
+        self.coresident_exclusions, self._coresident_peers = {"stale"}, ["stale"]
+
+    def is_loaded(self):
+        return self.loaded
+
+    def deallocate_weights(self):
+        self.loaded = False
+        self.log.append(f"evict {self.name}")
+
+
+class SetDynamicLoad(unittest.TestCase):
+    """cs04's ltx 1080p (DiT paged per gen) <-> 720p (DiT resident) size change keeps its worker (task #8782)."""
+
+    def _pipeline(self, log, dynamic):
+        ns = _lift(
+            "pipelines/ltx/pipeline_ltx.py",
+            ["set_dynamic_load"],
+            {"os": __import__("os"), "logger": SimpleNamespace(info=lambda *_: None)},
+            cls="LTXPipeline",
+        )
+        pair = SimpleNamespace(
+            dynamic_load=dynamic,
+            _encoder_trace=not dynamic,
+            gemma_encoder=FakeWeights(log, "gemma"),
+            feature_extractor=FakeWeights(log, "fe", loaded=False),
+            video_connector=None,
+            audio_connector=FakeWeights(log, "ac"),
+        )
+        pair._register_exclusions = lambda m: log.append(("pair_wire", m.name, pair.dynamic_load))
+        p = SimpleNamespace(dynamic_load=dynamic, gemma_encoder_pair=pair, transformer="dit")
+        p.transformer_states = [SimpleNamespace(model=FakeWeights(log, "dit"))]
+        p.vae_decoder, p.vae_encoder = FakeWeights(log, "vaed"), FakeWeights(log, "vaee", loaded=False)
+        p.vae_ref_encoder_s1, p.vae_ref_encoder_full, p.upsampler = None, None, FakeWeights(log, "ups")
+        p._dit_weight_addresses = {"dit": (1,)}
+        p._trace_euler_tail = p._device_prompt_handoff = False
+        p._register_coresident_exclusions = lambda: log.append(("wire", p.dynamic_load))
+        p.set_dynamic_load = ns["set_dynamic_load"].__get__(p)
+        return p
+
+    def test_to_resident_drops_every_paged_module_and_wires_no_exclusions(self):
+        log = []
+        p = self._pipeline(log, dynamic=True)
+        mods = [p.transformer_states[0].model, p.vae_decoder, p.vae_encoder, p.upsampler,
+                p.gemma_encoder_pair.gemma_encoder, p.gemma_encoder_pair.feature_extractor,
+                p.gemma_encoder_pair.audio_connector]
+        self.assertTrue(p.set_dynamic_load(False))
+        self.assertEqual(sorted(e for e in log if isinstance(e, str)),
+                         ["evict ac", "evict dit", "evict gemma", "evict ups", "evict vaed"])
+        self.assertTrue(all(not m.is_loaded() for m in mods))
+        self.assertTrue(all(m.coresident_exclusions is None and m._coresident_peers == [] for m in mods))
+        self.assertEqual((p.dynamic_load, p.gemma_encoder_pair.dynamic_load, p.gemma_encoder_pair._encoder_trace),
+                         (False, False, True))
+        self.assertIsNone(p.transformer)
+        self.assertEqual(p._dit_weight_addresses, {})
+        # The policy flips before the exclusions are wired, so static wires none and the pair's no-op stays one.
+        self.assertIn(("wire", False), log)
+        self.assertEqual([e for e in log if e[0] == "pair_wire"],
+                         [("pair_wire", "gemma", False), ("pair_wire", "fe", False), ("pair_wire", "ac", False)])
+
+    def test_to_paged_rewires_the_built_encoder_modules(self):
+        log = []
+        p = self._pipeline(log, dynamic=False)
+        self.assertTrue(p.set_dynamic_load(True))
+        self.assertEqual((p.dynamic_load, p.gemma_encoder_pair._encoder_trace), (True, False))
+        self.assertIn(("wire", True), log)
+        self.assertIn(("pair_wire", "gemma", True), log)
+
+    def test_same_policy_is_a_no_op(self):
+        log = []
+        p = self._pipeline(log, dynamic=True)
+        self.assertFalse(p.set_dynamic_load(True))
+        self.assertEqual(log, [])
+        self.assertTrue(p.vae_decoder.is_loaded())
+
+
+class ResetForShapeSwitchesPolicy(unittest.TestCase):
+    def test_policy_switches_after_every_trace_is_released_and_reloads_before_the_warmup(self):
+        log = []
+        names = ["_ccl_managers", "_shape_state_tensors", "_release_ccl", "release_shape_buffers",
+                 "_drop_shape_slots", "reset_for_shape"]
+        ns = _lift(
+            "pipelines/ltx/pipeline_ltx.py",
+            names,
+            {
+                "ttnn": SimpleNamespace(synchronize_device=lambda m: log.append("sync")),
+                "time": __import__("time"),
+                "CCLManager": object,
+                "StateTensor": FakeState,
+                "logger": SimpleNamespace(info=lambda *_: None),
+                "format_dram_row": lambda label, row: label,
+                "release_traced_functions": lambda c: log.append("traced") or 0,
+                "live_tracers": lambda: [],
+            },
+            cls="LTXPipeline",
+        )
+
+        class P:
+            _shape_slots = None
+            _shape_suffix = ""
+
+        for k in names:
+            setattr(P, k, ns[k])
+        p = P()
+        mgr = SimpleNamespace(release_shape_buffers=lambda: log.append("ccl") or (0, 0))
+        p.ccl_manager = p.vae_ccl_manager = p.audio_ccl_manager = mgr
+        p.mesh_device, p._trace_state, p._t12_io, p._cached_trans_mat = None, {}, None, None
+        p._prompt_v, p._prompt_a = FakeState(log, "pv"), FakeState(log, "pa")
+        p.transformer_states = []
+        gemma = type("Gemma", (), {"_trace_gate_open": True})()
+        gemma.forget_trace = lambda: log.append("forget")
+        gemma.defer_trace_capture = lambda: log.append(("defer", p.dynamic_load))
+        p._traced, p.dynamic_load, p.DEFERS_ENCODE_TRACE = True, True, True
+        p.gemma_encoder_pair, p.vae_decoder, p.vae_encoder, p.upsampler = gemma, None, None, None
+
+        def flip(on):
+            log.append(("flip", on))
+            changed, p.dynamic_load = p.dynamic_load != on, on
+            return changed
+
+        p.set_dynamic_load = flip
+        p.release_traces = lambda: log.append("release_traces")
+        p._ensure_vae_decoder_frames = lambda n: log.append("vae_nf")
+        p._ensure_upsampler_frames = lambda n: log.append("ups_nf")
+        p._prime_caches = lambda: log.append("prime")
+        p.dram_by_category = lambda: {}
+        p.warmup_buffers = lambda **kw: log.append(("warmup", p.dynamic_load))
+
+        stats = p.reset_for_shape(145, 720, 1280, dynamic_load=False)
+
+        order = [e if isinstance(e, str) else e[0] for e in log]
+        self.assertLess(order.index("release_traces"), order.index("flip"))
+        self.assertLess(order.index("forget"), order.index("flip"))
+        # Now resident and traced: the encode trace is held back to be captured last, as on a fresh load.
+        self.assertIn(("defer", False), log)
+        self.assertLess(order.index("ups_nf"), order.index("prime"))
+        self.assertLess(order.index("prime"), order.index("ccl"))
+        self.assertEqual(log[-1], ("warmup", False))
+        self.assertEqual((stats["dynamic_load"], stats["dynamic_load_switched"]), (False, True))
+
+        log.clear()
+        stats = p.reset_for_shape(145, 720, 1280)  # no policy given: kept, nothing reloaded
+        self.assertNotIn("prime", log)
+        self.assertFalse(any(e[0] == "flip" for e in log if isinstance(e, tuple)))
+        self.assertFalse(stats["dynamic_load_switched"])
+
+
 class ShapeSlots(unittest.TestCase):
     """select_shape swaps the frame-baked modules, stage-transition I/O and trace-key suffix by pointer;
     _drop_shape_slots frees every parked slot and ends slot mode."""
