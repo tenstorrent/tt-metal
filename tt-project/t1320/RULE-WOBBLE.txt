@@ -1,0 +1,107 @@
+RULE-WOBBLE: does the ErosMax sign-text wobble sit at the VAE chunk joins, and does the join fix change it
+FastH3 task 1320 (order o497, message id 3131). Written 2026-12-05 03:27 PST on blx04, by an AI worker.
+Written before any clip of this task was read. Read so far: records, notes and scripts of tasks 1236,
+1250, 1254, 1278, 1284, 1289, 1299 and file names and sizes under /home/smarton/fasth3/data. No frame of
+any ErosMax clip has been opened, measured or looked at. This file is never rewritten after a result;
+anything added later goes below a dated line at the end.
+
+THE CLIP
+  Hedgehog ex4 start picture, seed 44, 10 s (243 frames), 1344x768, ErosMax (v1t).
+  Judged cell: one pass, 6 forwards (as served), sign-text window. Beside it, not judged: one pass at 4
+  and 8 forwards, two passes (8 small + 3 full, arm 2p), and the leaves window.
+  The user's 0.46 and 0.27 are task 1236's rows on mp4s: 0.455 (6 forwards), 0.464 (4), 0.273 (two passes).
+
+THE MEASURE
+  Windows (x, y, size): sign text 1150,300,192; leaves 0,270,192. Luma (Y) of each frame, 8 bit.
+  s[t], t = 1..242: d = Y[t] - Y[t-1] inside the window; d = d - mean(d); s[t] = mean |d|, in grey levels.
+  F = mean of s[t] over t = 25..242. This is the "static" number of /home/smarton/chat-run/first.py.
+  Check of my code: on the same mp4, F must equal first.py's printed static to 0.001.
+  Frames come from lossless .yuv, or from an export decoded back by ffmpeg.
+
+FRAME CLASSES (p = t mod 17; the decode works in 17-frame chunks, seams at frames 17k)
+  step   p in {0, 1}     the 17-frame step. The authors' VAE makes it inside each decode (run 4634).
+  fade   p = 3           the fade frame where the old 8-bit join moved every one-level pixel at once.
+  latent p in {5, 9, 13} first output frame of each latent frame; also the VAE's own (run 4634).
+  plain  the other 11 phases.
+  JOIN FRAMES (judged) = step + fade = p in {0, 1, 3}. OTHER FRAMES = the other 14 phases.
+  Wide join frames (given, not judged) = p in 0..5, every change the join's five fade frames touch.
+
+NUMBERS PER CLIP AND WINDOW
+  L(class) = mean s[t] over that class, t = 25..242. Rest = L(other frames).
+  R = L(join frames) / Rest. R17 = L(step) / L(all but step). R3 = L(fade) / L(plain).
+  Join part A = F - Rest: what F would lose if the join frames read like the other frames.
+    A splits into the step part and the fade part: (frames in class / 218) x (L(class) - Rest).
+  Excess E = F - Fref. Fref = F of the LightX2V base-H3 clip of the same picture and seed, measured the
+    same way on the same kind of frames (lossless: blx04 job 707's clip under /home/smarton/fasth3/data/t1299;
+    exports: that clip exported the same way). If that clip cannot be read: Fref = 0.155 (records say 0.14-0.17).
+  Join share = A / E. Also given: A / F, the 17-phase profile, control periods 13, 15 and 19 read the
+  same way (a period that is not the chunk's must read near 1.0), and the change over 8 frames against
+  the change over 1 frame (slow drift of the letters against frame-to-frame flicker).
+
+"THE WOBBLE SITS AT THE JOINS" (judged cell, lossless frames)
+  Join share A/E >= 0.50            : sits at the joins.
+  0.20 <= A/E < 0.50                : partly at the joins.
+  A/E < 0.20                        : does not sit at the joins. It is in the frames between them too.
+  E < 0.03                          : no excess to place; say so, no verdict.
+  Whatever the line, the step part is the VAE's own and no join code can remove it; only the fade part
+  belongs to the join code. Both parts are named in the answer.
+
+"THE FIX CHANGES IT" (old join = file at d38be857ad21, new join = ltx-rt 1f60777b73a1, same chunk decodes)
+  dF = F(old join) - F(new join), judged cell, on lossless frames, on the raw export and on the sharp export.
+  dF >= 10% of F(old)               : the fix changes it.
+  3% <= dF < 10%                    : changes it a little.
+  -3% < dF < 3%                     : does not change it.
+  dF <= -3%                         : makes it worse.
+  Float join (blend the chunk decodes in float, round once) is the floor a join can reach:
+  F(new) - F(float) under 3% of F(new) means nothing is left to gain in the join.
+  Without a device job only a bound can be given, and it is called a bound: the fix moves only changes
+  into frames 17k..17k+5, so it cannot lower F by more than the wide join part, F - L(phases 6..16).
+  A device job (old, new and float join from the same latents) runs unless that bound is under 3% of F
+  in the judged cell and in the two-pass cell, lossless and on both exports.
+
+EXPORTS (CPU, from the same lossless frames)
+  raw   : x264 veryfast crf 17, mbtree=0, yuv420p, 24 fps.
+  sharp : the same plus -vf unsharp=5:5:0.5:5:5:0 (what serving does to one-pass clips).
+
+CAUSE (the answer's words). Terms of the served number, judged cell:
+  model and VAE between the joins : Rest(lossless) - Rest(LightX2V lossless)
+  join frames                     : A(lossless), step part and fade part
+  encoder                         : F(raw export) - F(lossless)
+  sharpen                         : F(sharp export) - F(raw export)
+  Each term is given in grey levels and as a share of E(sharp export). The largest names the cause; a term
+  under 10% of that excess is called not a cause. The same table is given for two passes (served unsharpened:
+  its last term is left out).
+
+WHO LOOKS
+  An AI reads the numbers and looks at stills and difference stills (frame minus the one before, absolute,
+  times 8). No person has looked unless the answer says so. A look can add a remark; it cannot move a line.
+
+ADDED 2026-12-05 03:36 PST, before any number of any clip was read (only file names and sizes were seen). Nothing
+above this line was changed; its sha256 as first written is in RULE-WOBBLE.sha256.
+  1. Grey: every clip, the lossless .yuv files too, is turned to grey by ffmpeg (-pix_fmt gray) exactly as
+     /home/smarton/chat-run/first.py does, so all numbers are on the scale of the user's 0.46 and 0.27.
+  2. Exports use serving's own arguments (its main aca13af825f1, ltx_server/h3.py): libx264 veryfast crf 17
+     yuv420p, x264-params colorprim=bt709:transfer=bt709:colormatrix=smpte170m:range=tv:bframes=0:mbtree=0,
+     24 fps; the sharp one adds -vf unsharp=5:5:0.5:5:5:0 in the same encode.
+  3. Saved clips read on CPU (all old join, tree 51a4e808fa4c, task 1236's blx04 jobs of 12-03): one pass at 6
+     (judged), 4 and 8 forwards and two passes (arm 2p, 8 + 3). No ErosMax latents were kept, so the new join
+     and the float join of ErosMax cannot be made on CPU from saved data: from them only the bound is given.
+  4. Reference clips for the excess E: LightX2V base H3, same picture and seed, job 707 (new join) and beside
+     it job 366 (old join). E is taken against job 707's clip, as written above.
+  5. Two passes are served unsharpened; its sharp export is made and given beside, not judged.
+
+ADDED 2026-12-05 03:46 PST, AFTER the saved-read numbers on first.py's scale were read. Nothing above this line was
+changed (its sha256 is in RULE-WOBBLE.sha256), and no verdict line moves.
+  6. Scale (coordinator's update of 03:38 PST, message id 3172): first.py's grey decode stretches the stored Y plane
+     (measured on the judged clip and on its export: grey = 1.1645 x Y - 18.65, that is 255/219), so its grey
+     levels read 1.164 times high. Every row is given twice: on first.py's scale and on the Y plane as stored
+     (true units), each with the tool, the sha256 of the file read and the scale. The verdict lines are ratios
+     (A/E, dF/F(old), bound/F) and are the same on both scales; the two absolute lines (E under 0.03, and the
+     fallback Fref 0.155) stay on first.py's scale. The order's 0.46 and 0.27 are recomputed with this task's
+     tool on task 1236's own mp4s, on both scales, not quoted.
+  7. Given beside, used for no verdict line: (a) each row after a 4x4 mean over the window (what is left when
+     fine grain is averaged out); (b) the judged clip, the two-pass clip and the LightX2V clip exported with task
+     1236's x264 arguments (as serving's, without bframes=0 and mbtree=0) and with one of those two switches
+     at a time; (c) for each cell, which user gets it (stream clip: one pass, 4 Euler forwards, sharpen 0.5;
+     a job outside a stream at 10 s 1344x768 on f301 or f302: two passes, 8 small + 3 full LCM forwards, no
+     sharpen).
