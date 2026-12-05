@@ -53,7 +53,7 @@ PLAN = [t for t in os.environ.get("T1327_PLAN", "").split(",") if t]
 LOAD_KEYS = tuple(os.environ.get("T1327_LOAD_KEYS", "").split())
 BUILD = os.environ.get("T1327_BUILD") == "1"
 # the transformer file's header sha256: ErosMax from policy; old Eros as task 1203's record of the same file has it
-MODEL = {"v1t": "v1t", "v1l": "v1t", "dfl": "v1t", "sw": "v1t", "erd": "erd"}.get(LABEL)
+MODEL = {"v1t": "v1t", "v1l": "v1t", "dfl": "v1t", "sw": "v1t", "df2": "v1t", "erd": "erd", "ed2": "erd"}.get(LABEL)
 WEIGHTS = {"v1t": policy.EROS_MAX_V1_TURBO, "erd": "d17bd72c3ed451da8bbb04b904d70121315efd4c4918e91c4858b1d7ee67c146"}
 TREE_4X8 = (18944, 20224, 21760, 23296, 25088, 26880, 28928, 31232, 33536, 36096, 38912, 41984, 45312, 48896, 52736,
             56832, 61184, 66048)  # fmt: skip
@@ -238,7 +238,7 @@ def test_t1327(mesh_device):
     if BUILD:
         (ROOT / "leaf-built").write_text(f"{JOB} {load_s}\n")
     assert weights == WEIGHTS[MODEL], weights
-    assert LABEL in ("dfl", "sw") or built == (64, False), f"the VAE was built with overlap and packing {built}, not (64, False)"
+    assert LABEL in ("dfl", "sw", "df2", "ed2") or built == (64, False), f"the VAE was built with overlap and packing {built}, not (64, False)"
 
     req, held, clock = {}, {}, {"t0": 0.0}
     warm32 = []
@@ -409,7 +409,7 @@ def test_t1327(mesh_device):
                 try:
                     render(c)
                     ran.append(c["name"])
-                    if LABEL == "dfl" and c["name"].endswith("-w") and not warm32:
+                    if LABEL in ("dfl", "df2", "ed2") and c["name"].endswith("-w") and not warm32:
                         # the default-path run: the load-time warm decode of the listed job at 32 px, once, on the
                         # device (this process loads with warmup=False, so the pipeline's warm-up does not call it)
                         warm32.append({"kind": "warm32", "error": None})

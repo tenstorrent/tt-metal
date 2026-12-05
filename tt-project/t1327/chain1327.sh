@@ -21,8 +21,10 @@ if [ -n "$other" ] && [ "$other" != $$ ] && tr '\0' ' ' < /proc/$other/cmdline 2
   exit 0
 fi
 echo $$ > $PIDF
-CAP=7  # the task's cap over every chain's .ran file: 3 jobs planned (ErosMax cells, its 15 s cell, old Eros), the
-# default-path run, and one more each where the clock or the old Eros weights build cuts a job
+CAP=11  # the task's cap over every chain's .ran file: 3 jobs planned (ErosMax cells, its 15 s cell, old Eros), the
+# default-path run, and one more each where the clock or the old Eros weights build cuts a job (7, all used by the
+# after-switch case); then the default-path runs of the second default's head (labels df2 and ed2), one more each
+# where the clock cuts a job
 SHA=$(cat $D/sha.$LABEL 2>/dev/null || echo a7d5d4bbed6274cb676e48094b4731f289cbc369); RUN=run1327.sh; TREE="ltx-rt commit"
 export FH_URGENT_TASK=t1327
 source $P/harness/templates/chain/chainlib.sh

@@ -51,12 +51,12 @@ export MINIMAX_H3_MODEL_PATH=/home/smarton/models/minimax-h3 MINIMAX_H3_DYNAMIC_
   MINIMAX_H3_WARMUP_SKIP_DECODE_WARM=1 TT_DIT_CACHE_DIR=$R/dit_cache H3_TRANSFORMER_LAYOUT=comfy_pruned
 UP=
 case $LABEL in
-v1t | v1l | dfl | sw)
+v1t | v1l | dfl | sw | df2)
   export H3_TRANSFORMER_FILE=/home/sulphur/models/v1/v1t.safetensors H3_SOL_ATTN=0
   export MINIMAX_H3_QKV_MM_FIDELITY=hifi2 MINIMAX_H3_AGMM_MODE=balanced MINIMAX_H3_FF_UP_MM_FIDELITY=lofi MINIMAX_H3_SDPA_MM_FIDELITY=lofi
   export MINIMAX_H3_LOWRES_UPSCALER=/home/smarton/fasth3/data/t1106/ref/upscaler.safetensors; UP=$MINIMAX_H3_LOWRES_UPSCALER
   export T1327_LOAD_KEYS="H3_SOL_ATTN MINIMAX_H3_QKV_MM_FIDELITY MINIMAX_H3_AGMM_MODE MINIMAX_H3_FF_UP_MM_FIDELITY MINIMAX_H3_SDPA_MM_FIDELITY MINIMAX_H3_LOWRES_UPSCALER" ;;
-erd)
+erd | ed2)
   export H3_TRANSFORMER_FILE=/home/smarton/models/10eros-max/10Eros_Max_h3_8stepTURBO_beta7_fix1.safetensors
   export T1327_LOAD_KEYS="MINIMAX_H3_DYNAMIC_LENGTH H3_TRANSFORMER_LAYOUT" ;;
 *) echo "T1327_INPUT unknown label $LABEL"; exit 2 ;;
