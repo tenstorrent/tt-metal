@@ -788,7 +788,13 @@ earlier in the same program); NCRISC waits, then releases the TRISC through a 1-
   the n feed is r (1 + w) before the r^2 reduction, gr_mid scales the 4 K-group partials by S (gr2_gsum_s). Gate PASS
   (L0/L2 B 2/8, goldens, router ties, identical rows; pcc equal to the flag-off run). B=2 (NOFF=2, x_local forced):
   x -> top-k -3.5 us/layer (mlp read -3.4, first read -0.4); B=8: mlp read -4.6, first read +8 (straggler above).
-  Open: RB=1 (B=1) gsum; the W_down x_local weight-cache variant at B=1/2 (integration) before traced numbers.
+  QMK_GR_NOFF=1 (every read but the program's first; same-snapshot A/B, L0 / L2, steps 8, rows-steps 2, all PASS,
+  router flips accepted near-ties only, pcc 0.9999757 -> 0.9999756 / 0.9999922 -> 0.9999921), layer program per layer:
+  B 1 123.2 / 123.0 -> 119.7 / 119.5 (-3.5); B 2 -3.3; B 8 -4.3 / -5.5; B 16 -5.1 / -5.7 (x -> top-k B 16 -7.3 / -6.2).
+  B 1 uses x_local at RB 1 (gr_gsum_rb1: the K-group chunks' lane groups folded by two 4 x 4 transposes; QMK_GR_XL=1
+  alone at B 1: PASS, layer 122.9 / 122.7). gr_x_local is the single source of the weight cache's key (QMK_GR_XL /
+  QMK_GR_NOFF folded in): B 1 / 2 load the existing ng16x W_down variant (integration: no capture, no extra disk).
+  Open before a default flip: traced steps at B 1 / 8 / 16 (+ the cache-vs-checkpoint check of ng16x at RB 1 / 2).
 - Experts after top-k (a), B=1: weight stream ends 14.8 µs after top-k (floor 14.7, at floor), then a 7.7 µs serial
   chain. Bound ~-2 µs/layer: shared expert streamed during the router window (DRAM idle ~11.5 µs; -1.6) + HiFi3
   (-0.5, needs the KL check). Not started: (b) bounds larger.
