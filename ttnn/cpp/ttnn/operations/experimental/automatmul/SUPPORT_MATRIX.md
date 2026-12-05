@@ -38,16 +38,16 @@ automatmul: **native** (its kernels read / write it as given), **converted** (on
 | DRAM width / height-sharded | refused: every factory binds a sharded in0 as an L1 buffer (2D / 1D / reuse: "not L1-resident", dfb.cpp:63; DRAMSharded: LocalTensorAccessor static assert at kernel build) [M] | converted (to DRAM interleaved; beyond tt) |
 | DRAM block-sharded | creatable only on the 1 x 8 bank row (2-D DRAM grids fail at allocation, buffer.cpp:266 [M]); matmul refused as DRAM width-sharded [M] | converted (as DRAM width-sharded) |
 | bf16 | native | **native** |
-| bf8_b, bf4_b | native (bf4: tile height >= 4) | **native** in 32x32 tiles (NAT); tiny tiles: typecast to bf16 |
+| bf8_b, bf4_b | native (bf4: tile height >= 4) | **native** in 32x32 tiles (NAT) and in 16x32 tiles up to 256 rows (NAT-4); 8x32: refused (as tt-metal) |
 | fp32 | native (unpacked as tf32) | **native** (NAT, unpacked as tf32) |
 | fp8_e4m3, mxfp8 / 6 / 4, mxint8 / 4 / 2 | not on BH: fp8_e4m3 has no TILE tensor (ROW_MAJOR only, tensor_spec.cpp:172), mxfp4 / mxint8 / 4 / 2 no tensor (unsupported data format), mxfp8 / 6 no ttnn dtype [M round 3] | refused |
 | int / uint | refused | refused |
 | ROW_MAJOR layout | refused ("Inputs to matmul must be tilized") | converted (to_layout; beyond tt) |
 | tiles 32x32 | native | **native** |
-| tiles 16x32 / 8x32 | native in reuse; 2D / 1D only when the weight is not block-float below 16 rows; DS refuses < 16 rows; on BH [M round 3]: bf8 in 16x32 accepted, bf4 16x32 runs (PCC 0.985), bf8 / bf4 8x32 refused | bf16: native at M <= 32 (BANDS tiny-tile plans), 16x32 above: converted (to 32x32), 8x32 above: refused; bf8 / bf4 in tiny tiles: refused (round 3: the old typecast returned wrong data; NAT-5) |
+| tiles 16x32 / 8x32 | native in reuse; 2D / 1D only when the weight is not block-float below 16 rows; DS refuses < 16 rows; on BH [M round 3]: bf8 in 16x32 accepted, bf4 16x32 runs (PCC 0.985), bf8 / bf4 8x32 refused | 16x32 (bf16 / bf8 / bf4) up to 256 rows, batches folded: **native** (one BANDS band; block-float pages in 64 B-aligned CB slots, NAT-4); 8x32 bf16 at M <= 32: native; bf16 16x32 above 256 rows: converted (to 32x32); block-float 16x32 above 256 rows: refused (its retile typecast returns wrong data; NAT-5); block-float 8x32: refused as by tt-metal |
 | tile width != 32 | refused | refused |
 | leading dims (batch) against one weight | native (fuse_batch) | **native** (folded into M as a view) |
-| transpose_a | native in 1D / 2D / reuse (tile-transpose flag); MC / DS / BHS: ttnn transposes first [M round 3: accepted on BH] | converted (ttnn.transpose) |
+| transpose_a | native in 1D / 2D / reuse (tile-transpose flag); MC / DS / BHS: ttnn transposes first [M round 3 / NAT-4: accepted on BH; tt's default config 38.8 us vs its best 1D 16.0 at M 32, K = N = 2048] | **native** for an interleaved 32x32-tile input of one batch, interleaved output: 1D / 2D read it with swapped tile strides and transpose the tiles in compute (NAT-4; Galaxy 0.93 / 0.90 / 0.84 of tt's best at M 32 / 1024 / 128); sharded, tiny-tile or batched: converted (ttnn.transpose, as tt's MC / DS / BHS) |
 
 ### Weight (in1)
 
@@ -56,9 +56,9 @@ automatmul: **native** (its kernels read / write it as given), **converted** (on
 | DRAM interleaved, any N | native | **native**: ceil(N / 32) % 8 == 0 through strips (BANDS / GATHER / 2D / 1D); any other N tile by tile through the TensorAccessor (1D / 2D; NAT round 2) |
 | DRAM width-sharded (8 banks) | native (DS, 2D with IN1_DRAM_WIDTH_SHARDED, 1D gather) | **native** (incl. the uneven last shard) |
 | DRAM height-sharded (batched) / ND DRAM | native (2D batched, BHS / 2D) | **native** read in place by the batched mode (round 3), its banks priced (NAT-14); ND DRAM: refused |
-| L1 interleaved / L1 width / height / block-sharded | native (various) [M round 3: L1 interleaved accepted on BH] | refused (prepare_weight converts once) |
+| L1 interleaved / L1 width / height / block-sharded | L1 interleaved: native (1D / 2D / default); L1 WIDTH_SHARDED: 1D / default (per_core_N = shard width); L1 BLOCK_SHARDED: only minimal_matmul; L1 HEIGHT_SHARDED: refused by every config (matmul_device_operation.cpp:2556) [M NAT-4, BH Galaxy] | interleaved / WIDTH / BLOCK_SHARDED: **native**, read in place tile by tile (1D / 2D, L1 bank serving priced; NAT-4); HEIGHT_SHARDED: refused (as tt-metal; automatmul's read of one gave PCC 0.017) |
 | bf16 / bf8_b / bf4_b | native | **native** |
-| fp32 weight | native [M round 3: accepted on BH] | refused (prepare_weight converts once) |
+| fp32 weight | native [M round 3: accepted on BH] | **native**: in DRAM read as strips where its layout is one (interleaved with ceil(N/32) % 8 == 0, tt-metal's DS layout: BANDS / 1D / 2D, 0.75-0.97 of tt-metal's best on the same tensor), any other layout tile by tile (1D / 2D); Float32 CBs, tf32 unpack as tt-metal (NAT-4) |
 | transpose_b | native in 1D / 2D / reuse | **native** on a DRAM-interleaved [N, K] weight: read in place tile by tile, tile indices swapped, each tile transposed in the unpacker (1D / 2D; NAT round 2); a prepare_weight(transpose_b=True) copy reads as strips |
 | batched weight [B, K, N], B > 1 | native (reuse, MC, 2D non-fused-batch, BHS) | **native** (round 3): the batched mode, every core its own in0 / in1 sender over a slice of batches and columns, both one block ahead (NAT-15); DRAM interleaved or height-sharded by batch; an L1-sharded activation read in place (NAT-13) |
 
@@ -72,7 +72,7 @@ automatmul: **native** (its kernels read / write it as given), **converted** (on
 | L1 block-sharded ROW_MAJOR / COL_MAJOR | native (2D; COL_MAJOR iff transpose_mcast) | **native** (NAT) |
 | DRAM-sharded (any) | refused (the output buffer is bound as L1 [M]) | converted (written DRAM interleaved, then to_memory_config; beyond tt) |
 | bf16 / fp32 | native | **native** |
-| bf8_b / bf4_b | native | **native** in 32x32 tiles (NAT); tiny tiles: packed bf16, typecast |
+| bf8_b / bf4_b | native | **native** in 32x32 tiles (NAT) and 16x32 tiles (64 B-aligned CB slots, NAT-4); 8x32 tiles: packed bf16, typecast |
 | dtype=None | the input's dtype | the input's dtype |
 | ROW_MAJOR (untilize_out) | accepted in 1D (ttnn.matmul only) but **wrong on BH** (PCC 0.07) [M round 3] | converted (to_layout after the call; the only correct path on BH) |
 | output_tensor of the call's own spec | native | **native** |
@@ -88,10 +88,15 @@ automatmul: **native** (its kernels read / write it as given), **converted** (on
 | SwiGLU pair | not a matmul option | native (automatmul only) |
 | compute_kernel_config | honoured | fidelity honoured; fp32 accumulation always; the rest planner's |
 | program_config / core_grid | honoured | accepted, ignored (planned) except fused_activation / untilize_out |
-| global_cb / sub_device_id (prefetcher) | sub_device_id: accepted on BH [M round 3]; global_cb: a worker-sender global CB refused (matmul_device_operation.cpp:1283, the sender must be a DRAM core); the DRAM-prefetcher path not established | refused (sub_device_id: plans use the whole grid; NAT-7) |
+| global_cb / sub_device_id (prefetcher) | sub_device_id: accepted on BH (1D / 2D anchored at the sub-device's start; the default config TT_FATALs on a sub-device) [M NAT-4]; global_cb: a worker-sender global CB refused (matmul_device_operation.cpp:1283, the sender must be a DRAM core); the DRAM-prefetcher path not established | sub_device_id: **native** (1D / 2D planned on and translated to the sub-device's rectangle; NAT-4); global_cb: refused |
 
 ## Validation
 
+* Round 4 Galaxy: the sub-device tests on the NAT-17 price (bh-glx-110-a08u02, tree 1b081c938ad): io_sub_device 22 passed, 564 deselected
+* Round 4 Galaxy: float32 DRAM weights as strips: the fp32 weight tests, test_automatmul_io (full file), test_automatmul_raw (bh-glx-110-a08u02, tree 771ebed044b): io_fp32_weights 25 passed, 565 deselected; io 589 passed, 1 skipped; raw 114 passed, 1 skipped
+* Round 4 Galaxy single-chip suite (75 W, chip 0), one pytest process per file, reset first; test_automatmul_ccl and test_automatmul_glxmesh one process per case [io 3 / raw 1 failures: test expectations and the block-float 16x32 output at M 16, fixed and re-run below] (bh-glx-110-a09u08, tree 08f9b1c4185): test_automatmul 169 passed, 2 skipped, 1 deselected; 1d 82 passed; act 127 passed; act_fast 242 passed; epi 118 passed; guard 22 passed; io 3 failed, 582 passed, 1 skipped; l1room 11 passed; l1s 81 passed, 2 skipped; mlp 17 passed; raw 1 failed, 113 passed, 1 skipped; ccl 49 / 49 cases passed, one process each; glxmesh 142 / 142 cases passed, one process each
+* Round 4 Galaxy re-run of io (full file) and raw on the fix, plus the TOUT=raw diagnosis (bh-glx-110-a08u02, tree 9fe0a5f2a3d): io 585 passed, 1 skipped; raw 114 passed, 1 skipped; io_bfp_tiny_out_with_TOUT=raw 4 passed, 582 deselected
+* Round 4 device-free (TTOP sandbox; parity on f55b0753aa9 and again on 1b081c938ad): parity: programs 1340 identical / 0 failing, call path same on the QB2 and Galaxy grids, cost replay 25662 calls / 0 failing (all GREEN); test_automatmul_kargs 7 / 7 passed
 * QB2 single-die suite on the ISR round-3 merge (1345214d13b + 2cb2b85916f's cost fix), one pytest process per file, reset first [op sources of 1345214d13b synced over the sandbox checkout; 'tree' is the checkout's HEAD] (qb2-120-p04t03, tree afd3aaab95b): io 516 passed; l1s 81 passed, 2 skipped; raw 114 passed, 1 skipped; epi 118 passed; act 127 passed; act_fast 242 passed; 1d 82 passed; l1room 11 passed; mlp 17 passed; test_automatmul 170 passed, 2 skipped; guard 22 passed
 * QB2 test_automatmul_ccl in one process, on the merge [op sources of 1345214d13b synced over the sandbox checkout; 'tree' is the checkout's HEAD] (qb2-120-p04t03, tree afd3aaab95b): ccl 49 passed
 * QB2 single-die suite incl. test_automatmul_guard (round 3; one pytest process per file, reset first) (qb2-120-p04t03, tree b90d9692f5a): io 4 failed, 510 passed; l1s 81 passed, 2 skipped; raw 110 passed, 1 skipped; epi 118 passed; act 127 passed; act_fast 242 passed; 1d 82 passed; l1room 11 passed; mlp 17 passed; test_automatmul 170 passed, 2 skipped; guard 22 passed
@@ -104,23 +109,28 @@ automatmul: **native** (its kernels read / write it as given), **converted** (on
 * BH Galaxy test_automatmul_glxmesh in one process (round 3) (bh-glx-120-d09u02, tree afd3aaab95b): glxmesh 142 passed
 * BH Galaxy single-chip test subset (bfp refusal, selu / softplus, batched, tile-by-tile, transpose_b; round 3, before NAT-15) (bh-glx-120-d09u02, tree afd3aaab95b): io 34 passed, 480 deselected
 
-## NAT: automatmul vs tt-metal on the same I/O (2026-12-04)
+## NAT: automatmul vs tt-metal on the same I/O (2026-12-05)
 
-CMP protocol (ABBA processes, sustained 10-call and P, stamped AICLK; harness `qwen38-mm-bw/fp_model/nat/cmp/`): tt-metal main 21a3626's best program config over every family on the same input / weight / output placement and dtypes, against automatmul on the model's weight in place and on prepare_weight strips. Ratio = amm / tt (sustained us); generated from the CMP data by `fp_model/nat/make_support_matrix.py` (per-cell numbers: `qwen38-mm-bw/fp_model/NAT_HANDOVER.md` §4). QB2 qb2-120-p04t03 die 0, BH Galaxy bh-glx-120-d06u02 / d09u02 chip 0; trees 7384e842ffa (I/O cells), 8a333705693 (bias), ed7b0c420f2 / 75bf58e1c54 / 2733e66d1db / 45b9eb39408 (tile-by-tile weights, decode re-check).
+CMP protocol (ABBA processes, sustained 10-call and P, stamped AICLK; harness `qwen38-mm-bw/fp_model/nat/cmp/`): tt-metal main 21a3626's best program config over every family on the same input / weight / output placement and dtypes, against automatmul on the model's weight in place and on prepare_weight strips. Ratio = amm / tt (sustained us); generated from the CMP data by `fp_model/nat/make_support_matrix.py` (per-cell numbers: `qwen38-mm-bw/fp_model/NAT_HANDOVER.md` §4). QB2 qb2-120-p04t03 die 0, BH Galaxy bh-glx-120-d06u02 / d09u02 chip 0; trees 7384e842ffa (I/O cells), 8a333705693 (bias), ed7b0c420f2 / 75bf58e1c54 / 2733e66d1db / 45b9eb39408 (tile-by-tile weights, decode re-check). Round 4: BH Galaxy bh-glx-110-a08u02 chip 0 (75 W), tree 9fe0a5f2a3d, every native cell again (`r4/results/glx_cmp`), the sub-device cells on the NAT-17 price (1b081c938ad, `r4/results/glx6`), the float32 / transpose_b cells on 771ebed044b (`r4/results/glx8`); the QB2 round-4 CMP is owed (bh_qb2 job 257975 never started).
 
 | family (cells per machine) | QB2 in place: geomean (range) | QB2 best amm | GLX in place | GLX best amm |
 |---|---|---|---|---|
-| dtype pairs bf16 / bf8 / bf4 / fp32 in x out, decode M 32, DRAM io (14) | 0.874 (0.77-0.98) | 0.796 | 0.830 (0.76-0.92) | 0.751 |
-| the same, prefill M 1024 (14) | 0.903 (0.87-0.95) | 0.888 | 0.912 (0.88-0.96) | 0.906 |
-| L1 block-sharded in and out, ROW_MAJOR / COL_MAJOR, M 256 / 1024 (4) | 0.500 (0.33-0.66) | 0.492 | 0.476 (0.31-0.64) | 0.466 |
-| L1 width-sharded in and out (1) | 0.425 (0.42-0.42) | 0.365 | 0.412 (0.41-0.41) | 0.341 |
-| Llama 70B Galaxy shapes, decode bf8 and prefill (6) | 0.918 (0.83-1.15) | 0.776 | 0.898 (0.80-1.15) | 0.759 |
-| plain interleaved weights read tile by tile (ceil(N/32) % 8 != 0) (4) | 0.959 (0.88-1.01) | 0.836 | 0.967 (0.92-1.00) | 0.840 |
-| [N, K] weights with transpose_b, read in place (3) | 0.960 (0.88-1.02) | 0.819 | 0.991 (0.93-1.04) | 0.839 |
-| fused bias (ttnn.linear bias=[N]) (3) | 0.811 (0.79-0.83) | 0.807 | 0.780 (0.74-0.80) | 0.779 |
-| all (49) | 0.843 | 0.780 | 0.827 | 0.764 |
+| dtype pairs bf16 / bf8 / bf4 / fp32 in x out, decode M 32, DRAM io (14) | 0.874 (0.77-0.98) | 0.796 | 0.750 (0.73-0.77) | 0.750 |
+| the same, prefill M 1024 (14) | 0.903 (0.87-0.95) | 0.888 | 0.856 (0.80-0.96) | 0.834 |
+| L1 block-sharded in and out, ROW_MAJOR / COL_MAJOR, M 256 / 1024 (4) | 0.500 (0.33-0.66) | 0.492 | 0.612 (0.45-0.80) | 0.597 |
+| L1 width-sharded in and out (1) | 0.425 (0.42-0.42) | 0.365 | 0.518 (0.52-0.52) | 0.460 |
+| Llama 70B Galaxy shapes, decode bf8 and prefill (6) | 0.918 (0.83-1.15) | 0.776 | 0.745 (0.66-0.89) | 0.745 |
+| plain interleaved weights read tile by tile (ceil(N/32) % 8 != 0) (4) | 0.959 (0.88-1.01) | 0.836 | 0.938 (0.83-0.98) | 0.802 |
+| [N, K] weights with transpose_b, read in place (5) | 0.960 (0.88-1.02) | 0.819 | 0.920 (0.82-1.06) | 0.830 |
+| fused bias (ttnn.linear bias=[N]) (3) | 0.811 (0.79-0.83) | 0.807 | 0.751 (0.71-0.78) | 0.751 |
+| round 4: transpose_a (tra_) and its transpose_b-free twins (notra_) (6) | - | - | 0.804 (0.71-0.93) | 0.794 |
+| round 4: weights in L1 (interleaved, WIDTH / BLOCK_SHARDED) (4) | - | - | 0.814 (0.75-0.85) | 0.798 |
+| round 4: float32 weights (DRAM interleaved; w32ds_: tt-metal's DS layout) (4) | - | - | 0.864 (0.74-0.97) | 0.864 |
+| round 4: activations in 16x32 tiles (bf16 / bf8 / bf4; th16_bf8o_: bf8 16x32 output) (4) | - | - | 0.696 (0.69-0.70) | 0.694 |
+| round 4: sub_device_id (8 x 4 at the origin, 8 x 6 at (2, 2)) (4) | - | - | 0.938 (0.91-0.97) | 0.898 |
+| all (73) | 0.843 | 0.780 | 0.797 | 0.775 |
 
-Cells where tt-metal's best beats automatmul (in place or strips): GLX l70_qkv (M 32, K 2048, N 1280): in place 13.26 / strips 8.06 us vs tt 11.53 (1d_in0 g12x4 ibw8 pcn1); GLX trb_m32 (M 32, K 7168, N 1536): in place 33.01 / strips 26.46 us vs tt 31.77 (ds r3 ci56 ibw16 acc1); QB2 l70_qkv (M 32, K 2048, N 1280): in place 13.24 / strips 8.04 us vs tt 11.55 (1d_in0 g11x4 ibw8 pcn1); QB2 trb_n2k_m32 (M 32, K 2048, N 7168): in place 42.92 / strips 34.10 us vs tt 42.18 (ds r2 ci64 ibw4 acc1). l70_qkv in place: the in-place read of 5 tile columns per bank runs 64 % slower than priced (DESIGN §4 NAT-9; ISR's reader fixes it). trb_m32 / trb_n2k_m32 in place: tt-metal's best there is DRAMSharded on its own re-laid-out [K, N] copy of the weight; against tt-metal on the same [N, K] weight automatmul is 0.85-0.89 (trb_m32) and 0.97 (QB2) / 1.04 (GLX) (trb_n2k_m32: the [N, K] matmul_block path, NAT-11), and its own re-layout (strips) 0.76-0.84.
+Cells where tt-metal's best beats automatmul (in place or strips): GLX trb_m32 (M 32, K 7168, N 1536): in place 34.01 / strips 26.50 us vs tt 31.98 (ds r3 ci56 ibw16 acc1); QB2 l70_qkv (M 32, K 2048, N 1280): in place 13.24 / strips 8.04 us vs tt 11.55 (1d_in0 g11x4 ibw8 pcn1); QB2 trb_n2k_m32 (M 32, K 2048, N 7168): in place 42.92 / strips 34.10 us vs tt 42.18 (ds r2 ci64 ibw4 acc1). l70_qkv in place: the in-place read of 5 tile columns per bank runs 64 % slower than priced (DESIGN §4 NAT-9; ISR's reader fixes it). trb_m32 / trb_n2k_m32 in place: tt-metal's best there is DRAMSharded on its own re-laid-out [K, N] copy of the weight; against tt-metal on the same [N, K] weight automatmul is 0.85-0.89 (trb_m32) and 0.97 (QB2) / 1.04 (GLX) (trb_n2k_m32: the [N, K] matmul_block path, NAT-11), and its own re-layout (strips) 0.76-0.84. Round 4 (Galaxy): trb_m32 / trb_n2k_m32 in place are 1.06 / 1.01 only against tt-metal's DS program on its own re-laid-out [K, N] copy; on that same copy automatmul is 0.83 / 0.82 (trbds_*), on the same [N, K] weight 0.92 / 0.89.
 
 ### Batched weights (round 3): automatmul's batched mode against tt-metal
 
@@ -157,7 +167,7 @@ Cells where tt-metal's best beats automatmul (in place or strips): GLX l70_qkv (
 | input dtype float32 | 4 | refused | NAT: native (unpacked as tf32, as tt-metal) |
 | untilize_out (row-major output) | 2 | ignored | converted (to_layout); tt-metal's untilize_out returns wrong data on BH |
 | batched weight (per head / per expert) | ~14 | refused | NAT round 3: native (batched mode); QB2 vs tt on the same I/O: experts 0.55-0.79, DeepSeek wkv_b 0.90-0.91 interleaved, 0.61-0.99 on tt's batched DRAM-sharded I/O (Galaxy re-run owed) |
-| global_cb / sub_device_id (prefetcher) | ~12 | refused | refused; sub_device_id is tt-native on BH (NAT-7) |
+| global_cb / sub_device_id (prefetcher) | ~12 | refused | sub_device_id: native (NAT-4); global_cb: refused (tt-metal refuses a worker sender on BH) |
 | fused collective matmuls (all_gather_matmul, matmul_reduce_scatter, llama_rs_matmul) | ~10 | other entry points | GCL agent (cells below) |
 
 Every static-weight configuration the surveyed models pass to ttnn.linear / ttnn.matmul is now accepted with no
@@ -191,8 +201,8 @@ tuning, except batched second operands, the prefetcher (global_cb / sub_device_i
 | TILE | **native** | read in place | any | - | native | 124 | `test_automatmul_io.py::test_io_placement` |
 | ROW_MAJOR | **converted** | to_layout -> TILE (sharded: to interleaved first) | any | QB2 M=32 2560x4096: +15.87; QB2 M=32 4096x2048: +16.49; QB2 M=512 2560x4096: +47.9; QB2 M=128 2048x3072: +27.72; GLX M=32 2560x4096: +15.72; GLX M=32 4096x2048: +16.28; GLX M=512 2560x4096: +48.94; GLX M=128 2048x3072: +28.2 | refused (ValueError) | - | `test_automatmul_io.py::test_io_row_major_input` |
 | 32x32 tiles | **native** | read in place | any | - | native | 124 | `test_automatmul_io.py::test_io_tiles[tile0-32-True]` |
-| 16x32 / 8x32 tiles, M <= 32, no batch | **native** | BANDS tiny-tile plans (16x32 without a plan: converted to 32x32; 8x32 without a plan: refused) | BANDS P=1 | - | native (M <= 32) | - | `test_automatmul_io.py::test_io_tiles[tile1-16-True]` |
-| 16x32 tiles, M > 32 or batched | **converted** | to_layout -> ROW_MAJOR -> TILE 32x32 | any | see 'Costs' | refused (tiny tiles above M = 32) | - | `test_automatmul_io.py::test_io_tiles[*-16, 32-64-converted]` |
+| 16x32 tiles up to 256 rows (batches folded); 8x32 tiles M <= 32, no batch | **native** | BANDS tiny-tile plans, one band; block-float 16x32 pages read into 64 B-aligned slots at the buffer's aligned page stride (NAT-4) (8x32 without an 8-row plan: refused) | BANDS P=1 | - | native (M <= 32) | - | `test_automatmul_io.py::test_io_tiles`, `::test_io_bfp_tiny_tiles` |
+| 16x32 tiles above 256 rows | **converted** (bf16) / **refused** (bf8 / bf4) | bf16: to_layout -> ROW_MAJOR -> TILE 32x32; block-float: ValueError (the retile's typecast returns wrong data on BH; the 1D / 2D programs read 32-row tiles only, NAT-5) | any | see 'Costs' | refused (tiny tiles above M = 32) | - | `test_automatmul_io.py::test_io_tiles[tile1-512-converted]` |
 | 8x32 tiles, M > 32, batched, or no 8-row plan for the weight | **refused** | ValueError: ttnn's device untilize returns wrong data for 8x32 tiles (measured), so no retile; pass 16x32 or 32x32 | - | - | refused | - | `test_automatmul_io.py::test_io_tiles[*-8, 32-128-refused]` |
 | tile width != 32 (32x16, ...) | **refused** | ValueError: tile width must be 32 (ttnn's device untilize is wrong for 32x16 tiles, measured) | - | - | refused | - | `test_automatmul_io.py::test_io_tiles[*-32, 16-32-refused]` |
 | rank 2 [M, K] | **native** | read in place | any | - | native | 1 | `test_automatmul_io.py::test_io_rank_batch[64x1024-*]` |
@@ -201,7 +211,7 @@ tuning, except batched second operands, the prefetcher (global_cb / sub_device_i
 | batched and L1 sharded | **native** | the view keeps the shard spec of the folded [B Mp, K] rows | L1S_GATHER / conversion route | 0 (view) | refused (leading dims must be 1) | 2 | `test_automatmul_io.py::test_io_batch_sharded` |
 | rank 1 | **refused** | ValueError: input must be [..., M, K] | - | - | refused | - | `-` |
 | M not a multiple of 32 (1, 7, 33, 100, 1000) | **native** | padded tile rows computed and dropped | any | - | native | 40 | `test_automatmul_io.py::test_io_unaligned_mn` |
-| transpose_a=True | **converted** | ttnn.transpose(-2, -1) into interleaved | any | QB2 M=32 2560x4096: +4.77; QB2 M=32 4096x2048: +5.91; QB2 M=512 2560x4096: +12.65; QB2 M=128 2048x3072: +6.92; GLX M=32 2560x4096: +4.83; GLX M=32 4096x2048: +6.29; GLX M=512 2560x4096: +13.28; GLX M=128 2048x3072: +7.77 | refused (no argument) | - | `test_automatmul_io.py::test_io_transpose_a` |
+| transpose_a=True | **native** (interleaved 32x32 input of one batch, interleaved output) / converted (sharded, tiny tiles, batched) | 1D / 2D: the tt in0 sender with swapped tile strides, each K block's tiles transposed in mm2d_compute (AMM_IN0_TR); otherwise ttnn.transpose(-2, -1) first | 1D / 2D | native: none (Galaxy pass a vs tt's best: 14.9 / 16.0 us M 32, 97.0 / 107.8 M 1024) | refused (no argument) | - | `test_automatmul_io.py::test_io_transpose_a` |
 
 ### Weight (in1)
 
@@ -213,7 +223,8 @@ tuning, except batched second operands, the prefetcher (global_cb / sub_device_i
 | ttnn DRAM WIDTH_SHARDED with a partial last shard (Llama-70B BH: 3584 as 8 x 480) | **native** | read in place: rows Wb tiles apart in every bank, the last bank's strips cut at the last column; a shape whose cut leaves strips of three widths is refused (ValueError naming prepare_weight, which converts it) | any | - | refused (TT_FATAL) | 2 | `test_automatmul.py::test_automatmul_uneven_dram_sharded_weight` |
 | ttnn DRAM interleaved, ceil(N/32) % 8 == 0 | **native** | read in place (bank-major column permutation undone by the writers) | any | - | native | 83 | `test_automatmul_io.py::test_io_weight_kinds[dram_i_n256]` |
 | ttnn DRAM interleaved, ceil(N/32) % 8 != 0 | **native** | read in place tile by tile through its TensorAccessor (NAT round 2: tt-metal's own read; natural column order) | 1D (M <= 512, also one row tile) / 2D (priced) | - | refused (same) | 6 | `test_automatmul_io.py::test_io_weight_tiles`, `::test_io_weight_kinds[dram_i_n1100]` |
-| ttnn weight in L1, ROW_MAJOR, float32, other tiles | **refused** | matmul: ValueError naming prepare_weight; prepare_weight converts once via the host | - | - | refused (prepare_weight refused too) | - | `test_automatmul_io.py::test_io_weight_kinds` |
+| ttnn weight in L1 (interleaved, WIDTH / BLOCK_SHARDED), float32 | **native** | read in place tile by tile through its TensorAccessor (1D / 2D); L1 bank serving priced (NAT-4) | 1D / 2D | - | refused (prepare_weight refused too) | - | `test_automatmul_io.py::test_io_weight_kinds`, `::test_io_weight_l1_fp32` |
+| ttnn weight L1 HEIGHT_SHARDED, ROW_MAJOR, other tiles | **refused** | ValueError (L1 HEIGHT_SHARDED: tt-metal refuses it in every config; automatmul's read gave PCC 0.017); ROW_MAJOR / other tiles: prepare_weight converts once via the host | - | - | refused | - | `test_automatmul_io.py::test_io_weight_l1_fp32[l1_hs-*]`, `::test_io_weight_kinds` |
 | transpose_b=True ([N, K] weight) | **native** | a plain DRAM-interleaved [N, K] ttnn weight is read in place (NAT round 2: tile indices swapped, each tile transposed in the unpacker); prepare_weight(device, w, transpose_b=True) makes a strip copy (BANDS) | 1D / 2D (in place); any (prepared) | see 'Costs' | refused (no argument) | 9 | `test_automatmul_io.py::test_io_transpose_b`, `::test_io_weight_tiles` |
 | batched weight [1, B, K, N], B > 1 (per head / per expert) | **native** | read in place by the batched mode (round 3): core (x, g) computes columns [x pcn, (x + 1) pcn) of batches [g bq, (g + 1) bq), its own in0 sender (SKIP_MCAST) and in1 sender-writer (tile by tile, tt-metal's batch loop) | batched (a 2D chunk with bq / bg) | - | refused | 14 | `test_automatmul_io.py::test_io_batched_weight; test_io_batched_dram_sharded_io` |
 | bfloat16 / bfloat8_b / bfloat4_b | **native** | stored as given | any | - | native | 124 | `test_automatmul.py::test_automatmul_precisions` |
@@ -236,7 +247,7 @@ tuning, except batched second operands, the prefetcher (global_cb / sub_device_i
 | DRAM block-sharded | **refused** | ValueError (ttnn does not support DRAM block sharding) | - | - | refused | - | `-` |
 | bfloat16 | **native** | packed by the kernels | any | - | native | 90 | `test_automatmul_io.py::test_io_dtypes[*-bf16-*]` |
 | float32 | **native** | the fp32 accumulator packed as is | any | QB2 M=32 2560x4096: +1.18; QB2 M=32 4096x2048: +0.28; QB2 M=512 2560x4096: +13.42; QB2 M=128 2048x3072: -0.2; GLX M=32 2560x4096: +1.08; GLX M=32 4096x2048: +0.31; GLX M=512 2560x4096: +12.48; GLX M=128 2048x3072: +0.51 | native | 3 | `test_automatmul_io.py::test_io_dtypes[*-fp32-*]` |
-| bfloat8_b | **native** | packed from the fp32 Dst by the kernels (cb_out Bfp8_b, 32x32 tiles; NAT); tiny tiles, or with a bias (added after the call): packed bf16, then typecast | any | - (IO: typecast, QB2 M=32 +1.7 .. +2.5, M=512 +15.3) | refused (ValueError) | 31 | `test_automatmul_io.py::test_io_dtypes[*-bf8-*]` |
+| bfloat8_b | **native** | packed from the fp32 Dst by the kernels (cb_out Bfp8_b; 32x32 tiles and, NAT-4, 16x32 tiles in 64 B-aligned slots); 8-row tiles, or with a bias (added after the call): packed bf16, then typecast | any | - (IO: typecast, QB2 M=32 +1.7 .. +2.5, M=512 +15.3) | refused (ValueError) | 31 | `test_automatmul_io.py::test_io_dtypes[*-bf8-*]`, `::test_io_bfp_tiny_out` |
 | bfloat4_b | **native** | as bfloat8_b (Bfp4_b) | any | - (IO: typecast, as bf8) | refused (ValueError) | - | `test_automatmul_io.py::test_io_dtypes[*-bf4-*]` |
 | dtype=None | **native** | the input's dtype, as ttnn.matmul (bf16 in -> bf16; bf8 in -> bf8 packed by the kernels) | any | - | bf16 always | 40 | `test_automatmul_io.py::test_io_dtypes[*-None-*]` |
 | ROW_MAJOR (program_config.untilize_out) | **converted** | to_layout after the call (Python) | any | see 'Costs' | ignored (no argument) | 2 | `-` |
@@ -255,7 +266,7 @@ tuning, except batched second operands, the prefetcher (global_cb / sub_device_i
 | compute_kernel_config (math_fidelity, fp32_dest_acc_en, packer_l1_acc, math_approx_mode) | **native** | fidelity: a plain weight's (a prepared weight's must match); fp32 accumulation always; the rest are the planner's choice | any | - | refused (TypeError: no argument) | 110 | `test_automatmul_io.py::test_io_compute_kernel_config` |
 | program_config (1D / 2D / DRAMSharded / ...), core_grid | **native** | accepted and ignored except fused_activation and untilize_out (automatmul plans the grid) | any | - | refused (TypeError: no argument) | 84 | `test_automatmul_io.py::test_io_program_config` |
 | global_cb (prefetcher) | **refused** | ValueError | - | - | refused (TypeError) | 10 | `test_automatmul_io.py::test_io_refusals` |
-| sub_device_id | **refused** | ValueError (the programs use the whole worker grid) | - | - | refused (TypeError) | 12 | `test_automatmul_io.py::test_io_refusals` |
+| sub_device_id | **native** | planned and run on the sub-device's worker rectangle (1D / 2D; the program translated to it; NAT-4); a non-rectangular sub-device: ValueError | 1D / 2D | - | refused (TypeError) | 12 | `test_automatmul_io.py::test_io_sub_device` |
 | trace capture and replay, program cache | **native** | plans cached per call signature; conversions are ttnn ops (traceable) | any | - | native | 124 | `test_automatmul_io.py::test_io_trace_and_cache` |
 | mesh device (any shape; SPMD) | **native** | one program per die; weights replicated / split by prepare_weight | any | - | native | 124 | `test_automatmul_io.py::test_io_mesh; test_automatmul.py::test_automatmul_mesh` |
 
@@ -418,8 +429,8 @@ The conversion ops alone (traced, us):
 | configuration | why |
 |---|---|
 | a runtime activation as in1 (attention bmm) | automatmul reads a weight; batched static weights are native (round 3) |
-| global_cb, sub_device_id | the programs use the whole worker grid (sub_device_id: tt-native on BH, NAT-7); the prefetcher's ring is another program shape (global_cb: tt-metal refuses a worker-sender global CB on BH) |
-| a plain ttnn weight not readable in place (L1, row-major, fp32, height-sharded / ND, another tile) | no hidden weight copy (DESIGN §2.2 / §2.22): `prepare_weight(device, w)` converts it once, the message says so |
+| global_cb | the prefetcher's ring is another program shape; tt-metal refuses a worker-sender global CB on BH (sub_device_id is native since NAT-4) |
+| a plain ttnn weight not readable in place (L1 HEIGHT_SHARDED, row-major, height-sharded / ND in DRAM, another tile) | no hidden weight copy (DESIGN §2.2 / §2.22): `prepare_weight(device, w)` converts it once, the message says so; an L1 HEIGHT_SHARDED weight is refused by tt-metal too (and its tile read gave wrong data) |
 | K % 32 != 0 | the strip layout is whole K tiles |
 | 8x32-tile inputs above M = 32 (or without an 8-row plan); tile width != 32 | ttnn's device untilize returns wrong data for 8x32 / 32x16 tiles (measured, DESIGN §4 IO-4), so no retile |
 | integer dtypes; rank-1 inputs | not a float matmul |
@@ -428,7 +439,7 @@ The conversion ops alone (traced, us):
 | output_tile other than the input's tile height x 32 | the kernels pack the input's tile height |
 | bias with activation="swiglu" | the bias would have to precede the pair fold |
 | a preallocated output whose shape is not `[..., M, N]` |  |
-| bf8 / bf4 activations in 16x32 / 8x32 tiles | the typecast to bf16 returned wrong data on BH; native needs unaligned block-float pages (NAT-5) |
+| bf8 / bf4 activations in 8x32 tiles; in 16x32 tiles above 256 rows | 8x32: tt-metal refuses them too; 16x32 above 256 rows: the 1D / 2D programs read 32-row tiles only and the retile's typecast returns wrong data on BH (NAT-5) |
 
 ## Collective entry points (owned by the GCL agent)
 

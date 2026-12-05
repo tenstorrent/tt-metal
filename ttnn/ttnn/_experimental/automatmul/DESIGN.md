@@ -5066,7 +5066,12 @@ bh-glx-110-a09u08, 75 W; `fp_model/nat/r4/cmp/cmp4.py`, every tt program-config 
   serving decomposition), the bank of a page from the allocator's L1 bank count (interleaved) or the shard map
   (`l1_shr` / `l1_shc`; `cost2d::in1_shape_l1`, `cost1d::l1_serve_us`), and its bytes count as NoC, not DRAM, energy in
   the clock fixed point. A float32 weight is WeightDtype::FP32 (4096 B tiles, Float32 CBs, unpacked to tf32 in SrcA as
-  tt-metal does); its math is priced with the bf16 tables (the fidelity phases are the same), its bytes through w.tb;
+  tt-metal does). In DRAM it is read as strips wherever its layout is one, as every other DRAM weight (interleaved with
+  ceil(N/32) % 8 == 0, tt-metal's own DRAM-sharded layout; round 4b, 771ebed044b): tile by tile it lost to tt-metal's
+  DRAM-sharded program on that program's own tensor (Galaxy, M 32 K = N = 2048: 48.8 vs 40.6 us), as strips BANDS reads
+  it at 35.8 (0.88; M 128 0.75; interleaved M 1024 2D strips 126.7 vs tt 130.8). Other float32 layouts (DRAM interleaved
+  with ceil(N/32) % 8 != 0, [N, K], height-sharded, a DS weight whose partial last shard leaves three strip widths) stay
+  tile by tile. Its math is priced with the bf16 tables (the fidelity phases are the same), its bytes through w.tb;
   the SrcA unpack of a 4 KB tile is taken as the bf16 tile's 17 cycles [A: the unpacker is datum-, not byte-bound for 1-2
   KB tiles (bf8 16, bf16 17); to be measured]. **An L1 HEIGHT_SHARDED weight is refused:** tt-metal refuses it in every
   program config on BH ("input B in L1 must be WIDTH_SHARDED", matmul_device_operation.cpp:2556; the default, 1D and
