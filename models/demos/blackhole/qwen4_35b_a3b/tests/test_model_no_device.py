@@ -677,13 +677,26 @@ def test_file_parts_host_weight_views():
     assert q.index_qk.shape == (640, 2048) and q.out.shape == (2048, 2048)
 
 
-def test_hc_wdtype_lever_default_off_and_validated(monkeypatch):
+def test_hc_wdtype_lever_default_on_and_validated(monkeypatch):
     from models.demos.blackhole.qwen4_35b_a3b.ttnn import model_build as mb
 
     monkeypatch.delenv("QWEN4_HC_WDTYPE", raising=False)
+    assert mb.hc_wdtype() == "bf8"  # L1 passed its gate (RESULT.md section 8): default ON
+    monkeypatch.setenv("QWEN4_HC_WDTYPE", "bf16")
     assert mb.hc_wdtype() == "bf16"
-    monkeypatch.setenv("QWEN4_HC_WDTYPE", "bf8")
-    assert mb.hc_wdtype() == "bf8"
     monkeypatch.setenv("QWEN4_HC_WDTYPE", "bf4")
     with pytest.raises(ValueError):  # allow-pytest.raises: only bf16 and bf8 are lever values
         mb.hc_wdtype()
+
+
+def test_best_options_default_and_env_overrides(monkeypatch):
+    for k in ("QWEN4_DEVICE_FEED", "QWEN4_EARLY_POSITIONS", "QWEN4_PLE_MODE"):
+        monkeypatch.delenv(k, raising=False)
+    o = M.ModelOptions.best()
+    assert (o.device_feed, o.early_positions, o.ple_mode) == (True, True, "mmap")
+    assert not M.ModelOptions().device_feed  # the class defaults stay off
+    monkeypatch.setenv("QWEN4_DEVICE_FEED", "0")
+    monkeypatch.setenv("QWEN4_PLE_MODE", "pread")
+    o = M.ModelOptions.best(context=64)
+    assert (o.device_feed, o.early_positions, o.ple_mode, o.context) == (False, True, "pread", 64)
+    assert M.ModelOptions.best(device_feed=True).device_feed  # a keyword beats the env

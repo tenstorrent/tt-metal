@@ -49,8 +49,9 @@ def layer_impl():
 
 
 def hc_wdtype() -> str:
-    """Precision lever L1 (default off): ``QWEN4_HC_WDTYPE=bf8`` casts the bf16 HC weight files to bfp8 at load (``gr_read`` wdtype)."""
-    value = os.environ.get("QWEN4_HC_WDTYPE", "bf16")
+    """Precision lever L1 (default ON, b5-model RESULT.md section 8 gate: dNLL +0.0001 CI [-0.0041, +0.0045], KL 0.0265, -0.62 ms/step): the bf16 HC
+    weight files are cast to bfp8 at load (``gr_read`` wdtype); ``QWEN4_HC_WDTYPE=bf16`` keeps them bf16."""
+    value = os.environ.get("QWEN4_HC_WDTYPE", "bf8")
     if value not in ("bf16", "bf8"):
         raise ValueError(f"QWEN4_HC_WDTYPE must be bf16 or bf8, got {value!r}")
     return value

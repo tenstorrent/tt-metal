@@ -37,15 +37,16 @@ def load(files):
     return tokens, hidden.permute(1, 0, 2).contiguous()
 
 
-def compare(hb, hl, head, tokens, chunk=256):
-    """hb / hl [32, S, H] -> per-position tensors [32, S-1]."""
+def compare(hb, hl, head, tokens, chunk=256, head_b=None):
+    """hb / hl [32, S, H] -> per-position tensors [32, S-1]; ``head_b`` = the LM head of the baseline side (default: the same head)."""
+    head_b = head if head_b is None else head_b
     users, S = hb.shape[0], hb.shape[1]
     tgt = tokens[:, 1:S].reshape(-1)
     keys = ("lp_b", "lp_l", "kl_lb", "kl_bl", "agree1", "overlap5", "top1_b", "top1_l", "top5_b", "top5_l")
     out = {k: [] for k in keys}
     fb, fl = hb[:, : S - 1].reshape(-1, hb.shape[-1]).float(), hl[:, : S - 1].reshape(-1, hl.shape[-1]).float()
     for lo in range(0, fb.shape[0], chunk):
-        lb, ll = F.linear(fb[lo : lo + chunk], head), F.linear(fl[lo : lo + chunk], head)
+        lb, ll = F.linear(fb[lo : lo + chunk], head_b), F.linear(fl[lo : lo + chunk], head)
         sb, sl = F.log_softmax(lb, -1), F.log_softmax(ll, -1)
         t = tgt[lo : lo + chunk, None]
         out["lp_b"].append(sb.gather(1, t).squeeze(1))
