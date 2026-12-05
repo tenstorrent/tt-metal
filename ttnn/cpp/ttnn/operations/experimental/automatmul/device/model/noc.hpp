@@ -39,6 +39,9 @@ inline constexpr double ATOM_TGT = 10.3, C_ATOM_ISS = 25.0, SMALL_PKT = 104.0;
 inline constexpr int N_VC_RESP = 4, N_VC_REQ = 4, K_RESP = 1, DOOR_KRESP = 1;
 inline constexpr double REQ_DOOR_ACC = 6.5;
 inline constexpr int N_REQ_VC = 4, REQ_VC_BUF = 16;
+// ISR-6: ttsim-private noc_perf.h (BH router, fitted to the RTL): a link with NOC_LOW credits in use sends on a VC only
+// once all of its credits are back; a credit is back NOC_CREDIT cycles after its flit left the next router
+inline constexpr int NOC_LOW = 48, NOC_CREDIT = 7;
 inline constexpr int ETH_Y = 1, ETH_PKT_FLITS = 65;
 inline constexpr std::array<XY, 8> EP_NOC0{{{0, 11}, {0, 2}, {0, 9}, {0, 5}, {9, 11}, {9, 3}, {9, 8}, {9, 6}}};
 inline constexpr std::array<XY, 8> EP_NOC1{{{0, 1}, {0, 10}, {0, 4}, {0, 7}, {9, 1}, {9, 10}, {9, 4}, {9, 7}}};

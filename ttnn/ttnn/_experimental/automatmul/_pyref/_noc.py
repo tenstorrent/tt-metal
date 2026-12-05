@@ -198,6 +198,14 @@ REQ_VC_BUF = _c("REQ_VC_BUF", 16, "requests", "PHYS",
                 "x 348 cycles; t3: onset between backlog 41.5 and 53.5, same plateau; P13's X through the door: "
                 "plateau 16.8 k = 48 = 3 x 16). Sim(vc_buf=16) predicts 3.3 / 5.8 k (t2 d 8 / 10), 1.9 / 5.8 k (t3 d 10 "
                 "/ 12), 14.5 / 17.3 k (p3 d 8 / 10). ttsim: 16 flits per VC")
+NOC_LOW = _c("NOC_LOW", 48, "credits", "PHYS",
+             "ttsim-private src/noc_perf.h NOC_LOW_THROUGHPUT (BH router, 'fitted to the BH RTL'): a link with 48 or more "
+             "credits in use (flits in the next router's input buffers of every VC, plus credits on their way back) sends "
+             "on a VC only once all of that VC's credits are back; = 3 x REQ_VC_BUF (P13's plateau 48 = 3 x 16). ISR-6: "
+             "three standing request queues on a link that a door's responses cross throttle that door (Galaxy c3)")
+NOC_CREDIT = _c("NOC_CREDIT", 7, "cycles", "PHYS",
+                "ttsim-private src/noc_perf.h NOC_CREDIT: a flit leaving a router to the router before it seeing the "
+                "credit back; a flit's credit loop on a link is L_HOP + NOC_CREDIT")
 
 
 def req_dateline(noc, rt):

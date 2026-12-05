@@ -856,9 +856,165 @@ double xchg_cycles(
     return wr + sig + rd + mc;
 }
 
+namespace {
+// ISR-6 (_cost_bands.standing_requests): request flits each NoC0 link holds while every door is backlogged, per
+// (VC, dateline) slot. A door's requests beyond REQ_DOOR_ACC fill its request tree from the door backwards (links in
+// order of distance, each split equally among the readers behind it that still have requests to place, REQ_VC_BUF per
+// slot); pass 2 caps a link pass 1 filled past NOC_LOW at NOC_LOW / slots per slot.
+using LinkKey = std::array<int, 4>;
+using SlotMap = std::map<std::pair<int, int>, double>;
+
+std::map<LinkKey, SlotMap> standing_requests(const WeightLayout& w, const Geometry& die, const Plan& pl) {
+    std::vector<std::pair<Core, uint32_t>> rd;
+    rd.reserve(pl.readers.size());
+    for (const auto& r : pl.readers) {
+        rd.emplace_back(r.core, r.bank);
+    }
+    const auto vcs = door_vcs(w, rd, 0);
+    struct Tree {
+        int vc = 0;
+        std::vector<double> q;
+        std::map<std::array<int, 6>, std::vector<int>> order;
+    };
+    std::vector<Tree> trees;
+    for (uint32_t b = 0; b < 8; ++b) {
+        Tree t;
+        int i = 0;
+        for (const auto& r : pl.readers) {
+            if (r.bank != b) {
+                continue;
+            }
+            const int64_t nblk = std::min<int64_t>({int64_t(C::DEPTH), int64_t(r.nb), int64_t(r.D)});
+            t.q.push_back(std::max(1.0, double(nblk * int64_t(r.blk)) / std::max(1.0, r.piece)));
+            const auto rt = noc::route(0, die.ph(r.core), noc::EP_NOC0[b]);
+            const auto dl = noc::req_dateline(0, rt);
+            std::vector<std::pair<noc::Link, int>> hops;
+            for (size_t k = 0; k < rt.size(); ++k) {
+                if (rt[k].kind == noc::Link::Hop) {
+                    hops.emplace_back(rt[k], dl[k]);
+                }
+            }
+            std::reverse(hops.begin(), hops.end());
+            for (size_t k = 0; k < hops.size(); ++k) {
+                const auto& l = hops[k].first;
+                t.order[{int(k), l.a.first, l.a.second, l.b.first, l.b.second, hops[k].second}].push_back(i);
+            }
+            ++i;
+        }
+        if (i == 0) {
+            continue;
+        }
+        t.vc = int(vcs.at(b));
+        trees.push_back(std::move(t));
+    }
+    const double buf = double(noc::REQ_VC_BUF);
+    auto run = [&](const std::map<LinkKey, double>& caps) {
+        std::map<LinkKey, SlotMap> cred;
+        for (const auto& t : trees) {
+            double back = 0.0;
+            for (double v : t.q) {
+                back += v;
+            }
+            back -= noc::REQ_DOOR_ACC;
+            std::vector<double> rem = t.q;
+            for (const auto& [key, us] : t.order) {
+                if (back <= 0) {
+                    break;
+                }
+                const LinkKey l{key[1], key[2], key[3], key[4]};
+                const auto it = caps.find(l);
+                double room = std::min(it != caps.end() ? it->second : buf, back);
+                std::vector<int> act;
+                for (int u : us) {
+                    if (rem[u] > 0) {
+                        act.push_back(u);
+                    }
+                }
+                double put = 0.0;
+                while (room > 0 && !act.empty()) {
+                    const double g = room / double(act.size());
+                    std::vector<int> nxt;
+                    for (int u : act) {
+                        const double x = std::min(g, rem[u]);
+                        rem[u] -= x;
+                        put += x;
+                        room -= x;
+                        if (rem[u] > 0) {
+                            nxt.push_back(u);
+                        }
+                    }
+                    if (nxt.size() == act.size()) {
+                        break;
+                    }
+                    act = std::move(nxt);
+                }
+                back -= put;
+                if (put > 0) {
+                    double& v = cred[l][{t.vc, key[5]}];
+                    v = std::min(buf, v + put);
+                }
+            }
+        }
+        return cred;
+    };
+    const auto c1 = run({});
+    std::map<LinkKey, double> cap2;
+    for (const auto& [l, sl] : c1) {
+        double tot = 0.0;
+        for (const auto& [k, v] : sl) {
+            tot += v;
+        }
+        if (tot > noc::NOC_LOW) {
+            cap2[l] = std::min(buf, double(noc::NOC_LOW) / double(sl.size()));
+        }
+    }
+    return run(cap2);
+}
+
+// ISR-6 (_cost_bands.credit_extra): extra AICLK cycles per bank. A response crossing NoC0 link l holds at most
+// W = NOC_LOW - (standing request flits on l) credits there before l turns to low-throughput mode: it streams at most
+// W flits per credit loop (L_HOP + NOC_CREDIT); below the bank's own pace its time grows to flits / rate.
+std::array<double, 8> credit_extra(
+    const WeightLayout& w, const Geometry& die, const Plan& pl, const std::array<double, 8>& ch_b, double f) {
+    const auto cred = standing_requests(w, die, pl);
+    const double tl = double(noc::L_HOP + noc::NOC_CREDIT);
+    std::array<double, 8> out{};
+    for (uint32_t b = 0; b < 8; ++b) {
+        double e = 0.0;
+        const double chc = ch_b[b] / f;
+        for (const auto& r : pl.readers) {
+            if (r.bank != b) {
+                continue;
+            }
+            const double fl = double(noc::flits(r.piece));
+            const double ln = r.piece / chc;
+            const double pace = fl / ln;
+            double rate = pace;
+            for (const auto& l : noc::route(0, noc::EP_NOC0[b], die.ph(r.core))) {
+                if (l.kind != noc::Link::Hop) {
+                    continue;
+                }
+                const auto it = cred.find(LinkKey{l.a.first, l.a.second, l.b.first, l.b.second});
+                if (it != cred.end() && !it->second.empty()) {
+                    double tot = 0.0;
+                    for (const auto& [k, v] : it->second) {
+                        tot += v;
+                    }
+                    rate = std::min(rate, std::max(1.0, double(noc::NOC_LOW) - tot) / tl);
+                }
+            }
+            if (rate < pace) {
+                e += double(int64_t(r.blk) * r.nb) / r.piece * (fl / rate - ln);
+            }
+        }
+        out[b] = e;
+    }
+    return out;
+}
+}  // namespace
+
 std::pair<std::array<double, 8>, std::array<double, 8>> channel_rates(
     const WeightLayout& w, const Geometry& die, const Plan& pl, double f) {
-    (void)w;
     double ch = pl.noc_w == 0 ? C::CH_GBPS : C::CH_GBPS_NOC1;
     ch = std::min(ch, C::EP_B_PER_CLK * f);
     std::array<double, 8> bank_b{};
@@ -915,6 +1071,15 @@ std::pair<std::array<double, 8>, std::array<double, 8>> channel_rates(
                 }
             }
             ch_b[b] = std::min(ch_b[b], tot / door * f);
+        }
+    }
+    if (pl.noc_w == 0 && !pl.readers.empty()) {
+        // ISR-6: a door whose responses cross a link held by other standing request queues streams slower there
+        const auto ext = credit_extra(w, die, pl, ch_b, f);
+        for (int b = 0; b < 8; ++b) {
+            if (ext[b] > 0) {
+                ch_b[b] = bank_b[b] / (bank_b[b] / ch_b[b] + ext[b] / f);
+            }
         }
     }
     double act_dram = 0.0;
