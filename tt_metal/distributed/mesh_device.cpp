@@ -1579,6 +1579,15 @@ const std::vector<int>& MeshDeviceImpl::coowner_ranks() const {
 }
 
 int MeshDeviceImpl::owner_rank(const MeshCoordinate& coord) const {
+    // get_fabric_node_id bounds-checks through a noexcept contains(), where MeshCoordinateRange::contains asserting on
+    // a rank mismatch would terminate instead of throw, so the rank is checked first.
+    TT_FATAL(
+        coord.dims() == shape().dims(),
+        "Mesh coordinate {} has {} dimensions, but mesh shape {} has {}",
+        coord,
+        coord.dims(),
+        shape(),
+        shape().dims());
     const auto fabric_node_id = get_fabric_node_id(coord);
     const auto& control_plane = metal_env().get_control_plane();
     const auto rank_of_binding = invert_global_logical_bindings(control_plane);

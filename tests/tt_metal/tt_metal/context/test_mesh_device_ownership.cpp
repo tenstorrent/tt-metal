@@ -24,6 +24,11 @@ TEST(MeshDeviceOwnership, CPU_SingleProcessOwnsEveryCoordinate) {
     for (const auto& coord : distributed::MeshCoordinateRange(mesh->shape())) {
         EXPECT_EQ(experimental::get_owner_rank(*mesh, coord), this_rank) << coord;
     }
+
+    // Coordinates outside the mesh, or with the wrong number of dimensions, throw rather than terminate.
+    EXPECT_ANY_THROW(experimental::get_owner_rank(*mesh, distributed::MeshCoordinate(0, 2)));
+    EXPECT_ANY_THROW(experimental::get_owner_rank(*mesh, distributed::MeshCoordinate(0)));
+    EXPECT_ANY_THROW(experimental::get_owner_rank(*mesh, distributed::MeshCoordinate(0, 0, 0)));
 }
 
 }  // namespace tt::tt_metal
