@@ -10,7 +10,7 @@
 // It runs the program as its child and passes it every signal the launcher sends. It connects to its PMIx server as a
 // tool for the whole run. Before the program starts it checks its host (kRankChecks) and waits for every rank's
 // result; if any rank failed, no program starts: the failed rank prints "[rank R] E<code> <NAME>: <message> ..." (codes
-// in rank_report_codes.def) and the job exits 1. Every failure is also sent, as a JSON report, to the guard. The
+// in rank_report.hpp) and the job exits 1. Every failure is also sent, as a JSON report, to the guard. The
 // program fails when it writes "failed <code> <reason>" to TT_RUN_RANK_FD (read at once), or ends non-zero without a
 // stop having reached it: the wrapper prints "[rank R] <reason> (on HOST, pid P); stopping the job (exit CODE)", which
 // tt-run reads, and tells every other wrapper (a PMIx event). Each writes "exit <rank> <code> <signal> <reason>" to its
@@ -62,6 +62,8 @@
 #include <thread>
 #include <vector>
 
+#include "rank_report_wire.hpp"
+
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <glob.h>
@@ -77,53 +79,19 @@ namespace {
 constexpr int kDumpBoundTicks = 100;  // 10 s: how long a crash may write its core dump before it is cut short
 constexpr double kCheckTimeoutS = 60.0;  // how long a rank waits for every other rank's host checks
 
-// What a rank reports, from rank_report_codes.def: its stop line's E<code>, and the report the guard passes to tt-run.
-enum class ReportCode : int {
-    NONE = 0,
-#define REPORT_CODE(code, name, message) name = (code),
-#include "rank_report_codes.def"
-#undef REPORT_CODE
-};
-struct CodeInfo {
-    ReportCode code;
-    const char* name;
-    const char* message;
-};
-constexpr CodeInfo kCodes[] = {
-#define REPORT_CODE(code, name, message) {ReportCode::name, #name, message},
-#include "rank_report_codes.def"
-#undef REPORT_CODE
-};
-
-// A rank's report: the code, its host, and the specifics (a port's state, a loader error).
-struct Report {
-    ReportCode code = ReportCode::NONE;
-    std::string host;
-    std::string detail;
-};
+using tt::tt_metal::distributed::multihost::encode_rank_report;
+using tt::tt_metal::distributed::multihost::rank_report_codes;
+using RankReport = tt::tt_metal::distributed::multihost::RankReport;
+using RankReportCode = tt::tt_metal::distributed::multihost::RankReportCode;
 
 // "E101 ROCE_NO_RDMA_PORT: no ACTIVE RDMA port with its verbs device (/dev/infiniband) [mlx5_0/1: DOWN]"
-std::string describe(const Report& r) {
-    const auto* c =
-        std::find_if(std::begin(kCodes), std::end(kCodes), [&](const CodeInfo& i) { return i.code == r.code; });
-    const std::string name = c != std::end(kCodes) ? std::string(c->name) + ": " + c->message : "?";
+std::string describe(const RankReport& r) {
+    const auto* c = std::find_if(
+        std::begin(rank_report_codes), std::end(rank_report_codes), [&](const auto& i) { return i.code == r.code; });
+    const std::string name =
+        c != std::end(rank_report_codes) ? std::string(c->name) + ": " + std::string(c->description) : "?";
     return "E" + std::to_string(static_cast<int>(r.code)) + " " + name +
            (r.detail.empty() ? "" : " [" + r.detail + "]");
-}
-
-std::string json_string(const std::string& s) {
-    std::string out = "\"";
-    for (const char c : s) {
-        if (c == '"' || c == '\\') {
-            out += '\\';
-            out += c;
-        } else if (static_cast<unsigned char>(c) < 0x20) {
-            out += ' ';
-        } else {
-            out += c;
-        }
-    }
-    return out + "\"";
 }
 
 #ifdef TT_RUN_RANK_HAS_PMIX
@@ -552,7 +520,7 @@ struct Job {
     std::mutex mu;
     std::condition_variable heard_more;  // a rank's checks or have-all came in
     std::vector<char> ended;             // the ranks whose program has ended
-    std::vector<Report> checks;  // every rank's host checks (the cross-check before any program starts)
+    std::vector<RankReport> checks;      // every rank's host checks (the cross-check before any program starts)
     std::vector<char> heard;     // the ranks whose checks are in
     std::vector<char> have_all;  // the ranks that have every rank's checks
 };
@@ -594,7 +562,7 @@ void on_peer(const std::string& what) {
         std::lock_guard<std::mutex> lock(g_job.mu);
         if (rank >= 0 && rank < static_cast<int>(g_job.checks.size())) {
             g_job.checks[rank] = {
-                static_cast<ReportCode>(code),
+                static_cast<RankReportCode>(code),
                 rest.substr(0, space),
                 space == std::string::npos ? "" : rest.substr(space + 1)};
             g_job.heard[rank] = 1;
@@ -786,14 +754,15 @@ void stop_job() {
 }
 
 // This rank's program failed: say so (tt-run reads the line), tell the other wrappers, and stop the job unless notify.
-void report(const std::string& how, int code, int sig, pid_t pid, Report what = {}) {
-    if (what.code == ReportCode::NONE) {  // the program's own failure
-        what = {sig != 0 ? ReportCode::PROGRAM_SIGNALED : ReportCode::PROGRAM_FAILED, host_name(), how};
+void report(const std::string& how, int code, int sig, pid_t pid, RankReport what = {}) {
+    if (what.code == RankReportCode::NONE) {  // the program's own failure
+        what = {sig != 0 ? RankReportCode::PROGRAM_SIGNALED : RankReportCode::PROGRAM_FAILED, host_name(), how};
     }
-    const std::string json = "{\"code\": " + std::to_string(static_cast<int>(what.code)) +
-                             ", \"rank\": " + std::to_string(g_job.me) + ", \"host\": " + json_string(what.host) +
-                             ", \"exit_code\": " + std::to_string(code) + ", \"signal\": " + std::to_string(sig) +
-                             ", \"detail\": " + json_string(what.detail) + ", \"message\": " + json_string(how) + "}";
+    what.rank = g_job.me;
+    what.exit_code = code;
+    what.signal = sig;
+    what.message = how;
+    const std::string json = encode_rank_report(what);
     g_reported = 1;
     g_job.reported = code;
     g_job.origin = how.find("MPI_ERR_PROC_FAILED") == std::string::npos;  // a dead peer's symptom is not the origin
@@ -889,7 +858,7 @@ bool on_roce() {
 
 // Whether this host can carry RoCE: an ACTIVE RDMA port whose own verbs device is in /dev/infiniband (tt-run's
 // RoceTransport.detect_nic), and UCX. The detail lists each port seen.
-Report roce_problem() {
+RankReport roce_problem() {
     std::vector<std::string> exposed;  // the NICs whose verbs device is in /dev/infiniband
     glob_t verbs{};
     if (::glob("/dev/infiniband/uverbs*", 0, nullptr, &verbs) == 0) {
@@ -918,20 +887,20 @@ Report roce_problem() {
     }
     ::globfree(&ports);
     if (!usable) {
-        return {ReportCode::ROCE_NO_RDMA_PORT, "", seen.empty() ? "no RDMA device" : seen};
+        return {RankReportCode::ROCE_NO_RDMA_PORT, "", seen.empty() ? "no RDMA device" : seen};
     }
     if (::dlopen("libucp.so.0", RTLD_LAZY | RTLD_LOCAL) == nullptr) {
         const char* why = ::dlerror();
-        return {ReportCode::ROCE_NO_UCX, "", why != nullptr ? why : "libucp.so.0"};
+        return {RankReportCode::ROCE_NO_UCX, "", why != nullptr ? why : "libucp.so.0"};
     }
     return {};
 }
 
 // The host checks every rank runs before its program starts; a new check is one row: when it applies, and what it
-// finds (ReportCode::NONE when the host is fine).
+// finds (RankReportCode::NONE when the host is fine).
 struct RankCheck {
     bool (*applies)();
-    Report (*problem)();
+    RankReport (*problem)();
 };
 constexpr RankCheck kRankChecks[] = {
     {on_roce, roce_problem},
@@ -943,20 +912,20 @@ bool any_check_applies() {
     return std::any_of(std::begin(kRankChecks), std::end(kRankChecks), [](const RankCheck& c) { return c.applies(); });
 }
 
-Report run_checks() {
+RankReport run_checks() {
     for (const RankCheck& check : kRankChecks) {
-        if (Report r = check.applies() ? check.problem() : Report{}; r.code != ReportCode::NONE) {
+        if (RankReport r = check.applies() ? check.problem() : RankReport{}; r.code != RankReportCode::NONE) {
             r.host = host_name();
             return r;
         }
     }
-    return {ReportCode::NONE, host_name(), ""};
+    return {RankReportCode::NONE, host_name(), ""};
 }
 
 // The cross-check: send this rank's checks to every rank and wait for all of theirs, waking as each comes in. Re-sent
 // every 200 ms, so a rank that connects late still gets them; "have-all" goes out as soon as this rank has every
 // rank's, and the wait ends once every rank has said it. False on a timeout.
-bool exchange(const Report& mine) {
+bool exchange(const RankReport& mine) {
     using Clock = std::chrono::steady_clock;
     const size_t n = g_job.checks.size();
     const std::string me = std::to_string(g_job.me);
@@ -1003,8 +972,8 @@ bool exchange(const Report& mine) {
 // Whether this rank may start its program: 0 when every rank's host checks passed, else 1 once this rank has said why
 // (a failed rank its own stop line, the lowest healthy rank one line naming them all). Without a PMIx connection only
 // this rank's own checks count.
-int cross_check(const Report& mine) {
-    std::vector<Report> all{mine};
+int cross_check(const RankReport& mine) {
+    std::vector<RankReport> all{mine};
     std::vector<char> heard{1};
     size_t me = 0;
     if (g_job.tool && g_job.me >= 0 && static_cast<size_t>(g_job.me) < g_job.checks.size()) {
@@ -1019,7 +988,7 @@ int cross_check(const Report& mine) {
     for (size_t r = 0; r < all.size(); ++r) {
         if (heard[r] == 0) {
             silent += (silent.empty() ? "" : ", ") + std::to_string(r);
-        } else if (all[r].code != ReportCode::NONE) {
+        } else if (all[r].code != RankReportCode::NONE) {
             failed += (failed.empty() ? "" : ", ") + std::string("rank ") + std::to_string(r) + " on " + all[r].host +
                       " E" + std::to_string(static_cast<int>(all[r].code));
         } else if (healthy == all.size()) {
@@ -1029,7 +998,7 @@ int cross_check(const Report& mine) {
     if (failed.empty() && silent.empty()) {
         return 0;
     }
-    if (mine.code != ReportCode::NONE) {
+    if (mine.code != RankReportCode::NONE) {
         report(describe(mine), 1, 0, ::getpid(), mine);
     } else if (me == healthy) {
         if (!failed.empty()) {
@@ -1037,7 +1006,7 @@ int cross_check(const Report& mine) {
                 stderr, "[rank %s] not starting the program: host checks failed: %s\n", rank_name(), failed.c_str());
         }
         if (!silent.empty()) {
-            const Report never{ReportCode::RANK_NEVER_CHECKED, host_name(), "ranks " + silent};
+            const RankReport never{RankReportCode::RANK_NEVER_CHECKED, host_name(), "ranks " + silent};
             report(describe(never), 1, 0, ::getpid(), never);
         }
     }
@@ -1117,7 +1086,7 @@ int main(int argc, char** argv) {
     if (const char* n = std::getenv("OMPI_COMM_WORLD_SIZE"); n != nullptr && std::atoi(n) > 0) {
         const auto size = static_cast<size_t>(std::atoi(n));
         g_job.ended.assign(size, 0);
-        g_job.checks.assign(size, Report{});
+        g_job.checks.assign(size, RankReport{});
         g_job.heard.assign(size, 0);
         g_job.have_all.assign(size, 0);
     }
@@ -1126,7 +1095,7 @@ int main(int argc, char** argv) {
     // job, the connection comes after the fork, while the program starts.
     const bool checking = any_check_applies();
     if (checking) {
-        const Report mine = run_checks();
+        const RankReport mine = run_checks();
         connect_tool(daemon);
         if (const int code = cross_check(mine); code != 0) {
             disconnect();

@@ -3221,12 +3221,12 @@ class TestRoceTransport:
     )
 
     def test_report_codes_mirror_tt_run_rank(self):
-        """ReportCode is tools/scaleout/src/rank_report_codes.def, code for code and name for name."""
+        """ReportCode is rank_report.hpp's code table, code for code and name for name."""
         from ttnn.distributed import ttrun as m
 
         root = Path(__file__).resolve().parents[3]
-        text = (root / "tools/scaleout/src/rank_report_codes.def").read_text()
-        codes = {name: int(code) for code, name in re.findall(r"^REPORT_CODE\((\d+), (\w+),", text, re.M)}
+        text = (root / "tt_metal/api/tt-metalium/mesh/multihost/rank_report.hpp").read_text()
+        codes = {name: int(code) for code, name in re.findall(r"^\s*X\((\d+), (\w+),", text, re.M)}
         assert codes == {c.name: c.value for c in m.ReportCode}, codes
 
     def test_a_report_reads_from_the_guard_or_the_stop_line(self):

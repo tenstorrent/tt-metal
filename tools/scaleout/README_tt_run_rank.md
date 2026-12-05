@@ -78,7 +78,7 @@ returns 137.
   and the job exits 1. The failed rank prints `[rank R] E101 ROCE_NO_RDMA_PORT: <message> [<detail>] (on HOST, pid P);
   stopping the job (exit 1)`, and the lowest healthy rank one line naming every failed rank. A rank never heard is
   reported as E601. Without a PMIx connection a rank checks only its own host.
-- **Report codes**: `src/rank_report_codes.def` lists every code a rank reports; the hundreds digit is the category (1
+- **Report codes**: `tt_metal/api/tt-metalium/mesh/multihost/rank_report.hpp` lists every code a rank reports; the hundreds digit is the category (1
   RoCE, 2 TCP, 3 system, 4 dependency, 5 program, 6 launch). Each report also goes, as a JSON object, to the guard,
   which writes it on its stdout for tt-run (`ttrun.py RankReport`); tt-run acts on the code, never on the text.
 - **A UCX rank gets its locked-memory limit**: with `UCX_TLS` set (tt-run `--transport roce`), the rank's soft

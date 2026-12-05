@@ -164,7 +164,7 @@ _STOP_LINE = re.compile(
 
 
 class Category(IntEnum):
-    """A report code's hundreds digit (tools/scaleout/src/rank_report_codes.def)."""
+    """A report code's hundreds digit (tt-metalium/mesh/multihost/rank_report.hpp)."""
 
     ROCE = 1
     TCP = 2
@@ -175,7 +175,7 @@ class Category(IntEnum):
 
 
 class ReportCode(IntEnum):
-    """What a rank's tt-run-rank reports; mirrors tools/scaleout/src/rank_report_codes.def (test_ttrun.py checks)."""
+    """What a rank's tt-run-rank reports; mirrors rank_report.hpp (test_ttrun.py checks)."""
 
     ROCE_NO_RDMA_PORT = 101
     ROCE_NO_UCX = 102

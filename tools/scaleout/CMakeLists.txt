@@ -363,11 +363,18 @@ if(ENABLE_DISTRIBUTED)
     endif()
     add_executable(tt-run-rank)
     target_sources(tt-run-rank PRIVATE src/tt_run_rank.cpp)
+    target_include_directories(
+        tt-run-rank
+        PRIVATE
+            ${Metalium_SOURCE_DIR}/tt_metal/api
+            ${Metalium_SOURCE_DIR}/tt_metal/distributed/multihost
+    )
     target_link_libraries(
         tt-run-rank
         PRIVATE
             Threads::Threads
             ${CMAKE_DL_LIBS}
+            nlohmann_json::nlohmann_json
     ) # the guard's stderr drain; UCX check
     set_target_properties(
         tt-run-rank
