@@ -11,6 +11,10 @@ step (reload_inputs each step: the text token, not the sampled one) and the step
 <out>/<case>_B<B>.pt in the scorer's TT format (positions, logits fp16, token_ids); score with
   python -m models.autoports.qwen_qwen4_35b_a3b.reference.accuracy.score REF.pt TT.pt --json out.json
 
+--build decode (B 1, the long-context discriminator): prefill only --build-p0 tokens, build the rest of the prompt by
+teacher-forced decode (device sampling, no logits read, except at the reference positions), then score as above;
+--dump-state PREFIX: the device state after the run (GDN conv / S per layer, QSA tensors, page table).
+
 --B 1: one row per case, cases one after another (slot 0). --B > 1 (mixed lengths): row i runs case
 cases[i % len(cases)] with its prompt extended by 37 * (i // len(cases)) text tokens, all rows decoded together;
 rows finish at different steps (idle rows: position -1); rows of the same case are scored together (positions
@@ -33,9 +37,11 @@ Run: SNAPSHOT=1 tools/devjob.sh gen_acc 7200 python -m models.autoports.qwen_qwe
 import argparse
 import os
 import time
+import types
 
 import torch
 
+import ttnn
 from models.autoports.qwen_qwen4_35b_a3b.tests.test_generator_e2e import Alloc, mstate, specs
 from models.autoports.qwen_qwen4_35b_a3b.tt import gen_core as GC
 from models.autoports.qwen_qwen4_35b_a3b.tt.generator import Qwen4Generator
@@ -92,18 +98,27 @@ def prefill_row(gen, B, row, slot, end):
     return lg
 
 
-def run_batch(gen, B, rows):
-    """rows: {slot: Row} -> teacher-forced decode until every row reaches its text end"""
+def run_batch(gen, B, rows, build_p0=None):
+    """rows: {slot: Row} -> teacher-forced decode until every row reaches its text end.
+    build_p0 (--build decode): prefill only the first build_p0 tokens, then build the context up to p0 by teacher-forced
+    decode with device sampling (no logits read) except at the reference positions (host logits, recorded); from
+    p0 - 1 on as the prefill-built run"""
     t0 = time.time()
     for s, r in rows.items():
-        lg = prefill_row(gen, B, r, s, r.p0)
-        r.record(r.p0 - 1, lg.float().reshape(-1))
+        if build_p0:
+            lg = prefill_row(gen, B, r, s, build_p0)
+            r.record(build_p0 - 1, lg.float().reshape(-1))
+        else:
+            lg = prefill_row(gen, B, r, s, r.p0)
+            r.record(r.p0 - 1, lg.float().reshape(-1))
     tp = time.time() - t0
     pt = torch.zeros(B, MAXB, dtype=torch.int32)
     for s, r in rows.items():
         pt[s] = r.pt[0]
     sp = None  # host sampling: logits read back every step
-    cur = {s: r.p0 for s, r in rows.items()}  # position of the token fed next
+    # --build decode: device sampling (greedy; the fed token is reloaded every step, the sampled one unused)
+    sp_dev = types.SimpleNamespace(temperature=[0.0] * B, top_k=[1] * B, top_p=[1.0] * B, seed=[1] * B)
+    cur = {s: (build_p0 if build_p0 else r.p0) for s, r in rows.items()}  # position of the token fed next
     steps, t1 = 0, time.time()
     while True:
         live = {s: p for s, p in cur.items() if p < len(rows[s].ids) - 1}
@@ -113,11 +128,13 @@ def run_batch(gen, B, rows):
         pos = torch.full((B,), -1, dtype=torch.int64)
         for s, p in live.items():
             tok[s, 0], pos[s] = rows[s].ids[p], p
-        h = gen.decode(tok, pos, pt, sp, reload_inputs=True, reload_page_table=steps == 0,
+        host = not build_p0 or any(p >= rows[s].p0 - 1 or p in rows[s].want for s, p in live.items())
+        h = gen.decode(tok, pos, pt, sp if host else sp_dev, reload_inputs=True, reload_page_table=steps == 0,
                        reload_sampling_params=False, reset_sampling_state=False)  # fmt: skip
         lg = h["logits"]
         for s, p in live.items():
-            rows[s].record(p, lg[s].float())
+            if lg is not None:
+                rows[s].record(p, lg[s].float())
             cur[s] = p + 1
         if steps < 3:  # teacher forcing relies on the head shifting the FED token into the n-gram context
             dev = gen.state.decode.get(0)
@@ -133,6 +150,18 @@ def run_batch(gen, B, rows):
     print(f"[gen_acc] B={B}: prefill {tp:.1f} s, {steps} decode steps {time.time() - t1:.1f} s", flush=True)
 
 
+def dump_state(gen, rows, path):
+    """GDN (conv, S) per layer on chip 0 and every QSA tensor per layer on every chip, + slot 0's page table row"""
+    st = gen.state
+    ttnn.synchronize_device(gen.mesh)
+    out = dict(gdn={L: st.read_gdn(L, 0) for L in st.gdn}, page_table=rows[0].pt.clone(),
+               positions={s: len(r.ids) for s, r in rows.items()})  # fmt: skip
+    out["qsa"] = {L: {k: st.read_qsa(L, k) for k in st.qsa[L] if isinstance(st.qsa[L][k], ttnn.Tensor)}
+                  for L in st.qsa}  # fmt: skip
+    torch.save(out, path)
+    print(f"[gen_acc] state dumped to {path}", flush=True)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--B", type=int, default=1)
@@ -146,6 +175,12 @@ def main():
         "(assistant) or the first N tokens (N: the system / user text after it is decoded and scored)",
     )
     ap.add_argument("--stride", type=int, default=37, help="--B > 1: prompt extension per extra row of a case")
+    ap.add_argument("--build", default="prefill", choices=["prefill", "decode"],
+                    help="decode: the prompt context is built by teacher-forced decode after a --build-p0 prefill "
+                    "(B 1; the long-context discriminator: decode-built vs prefill-built state)")  # fmt: skip
+    ap.add_argument("--build-p0", type=int, default=16)
+    ap.add_argument("--dump-state", default=None, help="after the run: .pt of the device state (B 1, slot 0): GDN "
+                    "conv / S per layer (chip 0), QSA tensors per layer (every chip) + the page table")  # fmt: skip
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
     cases = a.cases.split(",")
@@ -176,7 +211,9 @@ def main():
                 ext = (i // len(cases)) * a.stride if B > 1 else 0
                 # host RAM: the first row of a case records every position, the others every 16th (+ their prefill's)
                 rows[i] = Row(c, ids, pos, min(p0 + ext, len(ids) - 2), alloc, sub=1 if i < len(cases) else 16)
-            run_batch(gen, B, rows)
+            run_batch(gen, B, rows, build_p0=a.build_p0 if a.build == "decode" else None)
+            if a.dump_state:
+                dump_state(gen, rows, f"{a.dump_state}_{bcases[0]}.pt")
             for c in dict.fromkeys(bcases):
                 rs = [r for r in rows.values() if r.case == c]
                 seen, P, L = set(), [], []
