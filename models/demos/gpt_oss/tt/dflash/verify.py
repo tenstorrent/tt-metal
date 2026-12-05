@@ -208,8 +208,9 @@ class FusedVerify:
         #   transposed: the GPTQ-rounded native streams (GPT_OSS_DECODE_SPLIT_NATIVE: plain BFP4 bytes in transposed
         #               tiles; the union kernels read them with W_TRANSPOSED);
         #   split:      the exact top-1 expert layers (GPT_OSS_DECODE_SPLIT_RANKS, "split_r<k>", k > 0): exact MXFP4
-        #               split parts + a GPTQ-rounded part; the union experts that are some row's top-1 read the exact
-        #               parts (fused_decode/union.py split=True), the others the rounded part.
+        #               split parts + a GPTQ-rounded part; as one-user decode, each row reads its top-1 expert
+        #               exactly and its other experts rounded (fused_decode/union.py split=True: an exact and a
+        #               rounded union entry for an expert that is both).
         self.w_transposed, self.w_split = {}, {}
         for li, L in enumerate(self.layers):
             e = L.mlp.experts

@@ -297,4 +297,76 @@ inline void union_weights(
         }
     }
 }
+
+// Exact top-1 expert layers (MOE_EXACT_TOP1, GPT_OSS_DECODE_SPLIT_RANKS = 1): one-user decode reads each token's top-1
+// expert exactly and its other experts GPTQ-rounded, so the union holds an exact entry for every expert that is some
+// row's top-1 and a rounded entry for every expert some row routes to at ranks 2..topk; an expert that is both gets
+// both entries (exact first). Ascending by id otherwise. xmask bit i: entry i is exact. slot_x[id] / slot_r[id]: the
+// exact / rounded entry of expert id. At most rows * topk entries (one per routed pair).
+template <uint32_t topk, uint32_t rows>
+inline uint32_t union_ids_exact(
+    volatile tt_l1_ptr uint32_t* ids,
+    volatile tt_l1_ptr uint32_t* uni_w,
+    uint32_t* slot_x,
+    uint32_t* slot_r,
+    uint32_t& xmask) {
+    static_assert(rows * topk <= 32, "union_ids_exact: at most 32 union entries (the exact mask, the weight tile)");
+    uint32_t tmask = 0, rmask = 0;
+    for (uint32_t r = 0; r < rows; ++r) {
+        tmask |= 1u << ids[r * topk];
+        for (uint32_t j = 1; j < topk; ++j) {
+            rmask |= 1u << ids[r * topk + j];
+        }
+    }
+    uint16_t list[64];
+    uint32_t u = 0;
+    xmask = 0;
+    for (uint32_t m = tmask | rmask; m; m &= m - 1) {
+        const uint32_t e = __builtin_ctz(m);
+        if ((tmask >> e) & 1) {
+            slot_x[e] = u;
+            xmask |= 1u << u;
+            list[1 + u] = e;
+            ++u;
+        }
+        if ((rmask >> e) & 1) {
+            slot_r[e] = u;
+            list[1 + u] = e;
+            ++u;
+        }
+    }
+    list[0] = u;
+    list[1 + u] = 0;
+    const uint32_t uw = (u + 2) / 2;
+    for (uint32_t i = 0; i < uw; ++i) {
+        uni_w[i] = list[2 * i] | (static_cast<uint32_t>(list[2 * i + 1]) << 16);
+    }
+    return u;
+}
+
+// union_weights for union_ids_exact: row r's top-1 weight goes to its expert's exact entry, its other weights to their
+// experts' rounded entries (so each entry is read for exactly the rows that one-user decode reads that way)
+template <uint32_t topk, uint32_t rows>
+inline void union_weights_exact(
+    uint32_t u,
+    const uint32_t* slot_x,
+    const uint32_t* slot_r,
+    volatile tt_l1_ptr uint32_t* ids,
+    volatile tt_l1_ptr uint32_t* wq,
+    volatile tt_l1_ptr uint32_t* wts_w) {
+    const uint32_t ww = (u + 1) / 2;
+    for (uint32_t r = 0; r < rows; ++r) {
+        uint16_t wt[34];
+        for (uint32_t i = 0; i < 2 * ww; ++i) {
+            wt[i] = 0;
+        }
+        for (uint32_t j = 0; j < topk; ++j) {
+            const uint32_t id = ids[r * topk + j];
+            wt[j == 0 ? slot_x[id] : slot_r[id]] = static_cast<uint16_t>(wq[r * topk + j]);
+        }
+        for (uint32_t i = 0; i < ww; ++i) {
+            wts_w[16 * r + i] = wt[2 * i] | (static_cast<uint32_t>(wt[2 * i + 1]) << 16);
+        }
+    }
+}
 }  // namespace router_topk
