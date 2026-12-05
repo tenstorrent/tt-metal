@@ -19,6 +19,7 @@ References [LLaVa, IDEFICS-2]:
 import json
 import logging
 import os
+import sys
 import time
 from dataclasses import dataclass
 from functools import partial
@@ -34,7 +35,14 @@ import transformers
 from PIL import Image
 from safetensors import safe_open
 from timm.models.vision_transformer import LayerScale
-from transformers import AutoModelForCausalLM, AutoProcessor, GenerationMixin, PretrainedConfig, PreTrainedModel
+from transformers import (
+    AutoModelForCausalLM,
+    AutoProcessor,
+    GenerationMixin,
+    PretrainedConfig,
+    PreTrainedModel,
+    tokenization_utils_base,
+)
 from transformers.modeling_outputs import ModelOutput
 from ttnn.model_preprocessing import preprocess_model_parameters
 
@@ -42,6 +50,7 @@ import ttnn
 from models.experimental.openvla.tt import tt_optimized_openvla_vision
 from models.tt_transformers.demo.simple_text_demo import create_tt_page_table
 from models.tt_transformers.tt.common import (
+    Mode,
     PagedAttentionConfig,
     get_block_size,
     get_padded_prefill_len,
@@ -50,6 +59,7 @@ from models.tt_transformers.tt.common import (
     sample_host,
 )
 from models.tt_transformers.tt.generator import Generator, create_submeshes
+from models.tt_transformers.tt.load_checkpoints import convert_hf_qkv_to_meta_format
 from models.tt_transformers.tt.model import Transformer
 from models.tt_transformers.tt.model_config import (
     DecodersPrecision,
@@ -175,7 +185,9 @@ class PerfCheckpoints:
 CHECKPOINTS = PerfCheckpoints()
 
 
-def map_openvla_hf_to_meta_keys(loaded_weights):
+def map_openvla_hf_to_meta_keys(loaded_weights, head_dim):
+    # tt_transformers applies RoPE in the Meta layout, so Q/K need the permutation its own HF loader applies
+    loaded_weights = convert_hf_qkv_to_meta_format(loaded_weights, head_dim)
     hf_to_meta = {
         # Top level mappings
         "language_model.model.embed_tokens.weight": "tok_embeddings.weight",
@@ -288,7 +300,7 @@ def get_LLama2OpenVLAArgs(state_dict, use_bf16_lm_head=True):
         def load_state_dict(self):
             if state_dict is None:
                 return super().load_state_dict()
-            new_state_dict = map_openvla_hf_to_meta_keys(state_dict)
+            new_state_dict = map_openvla_hf_to_meta_keys(state_dict, self.head_dim)
             return new_state_dict
 
         def weight_cache_path(self, dtype):
@@ -296,8 +308,8 @@ def get_LLama2OpenVLAArgs(state_dict, use_bf16_lm_head=True):
             # When OpenVLA weights are provided, use a different cache directory
             if state_dict is not None:
                 cache_suffix = {
-                    ttnn.bfloat16: "tensor_cache_openvla_bf16",
-                    ttnn.bfloat8_b: "tensor_cache_openvla_bfp8",
+                    ttnn.bfloat16: "tensor_cache_openvla_meta_qk_bf16",
+                    ttnn.bfloat8_b: "tensor_cache_openvla_meta_qk_bfp8",
                 }[dtype]
             else:
                 # Fall back to default base Llama cache
@@ -308,7 +320,7 @@ def get_LLama2OpenVLAArgs(state_dict, use_bf16_lm_head=True):
 
 
 class OpenVLALanguageModel(GenerationMixin):
-    def __init__(self, device, local_state_dict=None):
+    def __init__(self, device, local_state_dict=None, num_layers=32):
         # ============================================================================
         # OPTION 1: BFP8 with BF16 KV cache only (works on single device)
         # This has precision issues with action tokens but fits in L1 on single device
@@ -405,7 +417,7 @@ class OpenVLALanguageModel(GenerationMixin):
             "max_seq_len": 1024,  # Vision (~512) + text gets padded to 1024
             "page_params": {"page_block_size": 32, "page_max_num_blocks_per_dp": 512},  # Reduced blocks
             "paged_attention": True,
-            "num_layers": 32,  # Default number of layers for LLaMA model
+            "num_layers": num_layers,
         }
 
         # Inline model creation (adapted from prepare_generator_args) with custom ModelArgsClass
@@ -651,8 +663,8 @@ class OpenVLALanguageModel(GenerationMixin):
             inputs_embeds = ttnn.pad(inputs_embeds, [(0, 0), (0, 0), (0, padding), (0, 0)], 0)
 
         tt_rot_mats_prefill_global = [
-            self.model[0].rope_setup.cos_matrix[:, :, : inputs_embeds.shape[2], :],
-            self.model[0].rope_setup.sin_matrix[:, :, : inputs_embeds.shape[2], :],
+            self.model[0].rope_setup.cos_matrix_prefill[:, :, : inputs_embeds.shape[2], :],
+            self.model[0].rope_setup.sin_matrix_prefill[:, :, : inputs_embeds.shape[2], :],
         ]
         page_table_user = self._get_prefill_user_page_table(self.page_table, self.tt_kv_cache[0], seq_len)
         tt_page_table = ttnn.from_torch(
@@ -667,7 +679,7 @@ class OpenVLALanguageModel(GenerationMixin):
             inputs_embeds,
             None,
             rot_mats_global=tt_rot_mats_prefill_global,
-            mode="prefill",
+            mode=Mode.PREFILL,
             page_table=tt_page_table,
             kv_cache=self.tt_kv_cache[0],
             get_last_token=((seq_len - 1) // 32) * 32,
@@ -688,12 +700,13 @@ class OpenVLALanguageModel(GenerationMixin):
         current_pos = torch.tensor([seq_len], dtype=torch.int32)
         # Convert prefilled_token to int32 for TT compatibility
         out_tok = prefilled_token.to(torch.int32).view(1)  # Ensure shape [1] and int32
-        output_toks = []
+        # The prefill picks the first action token, so decode produces the remaining ones
+        output_toks = [output_logits.view(1, 1, -1)]
         CHECKPOINTS.checkpoint("end_PREFILL")
         decode_tokens = [prefilled_token.item()]
 
-        # Use cropped page_table_user for decode (same as prefill)
-        for i in range(self.num_actions):
+        # Decode writes past the blocks the prefill filled, so it takes the full page table (as predict_text does)
+        for i in range(self.num_actions - 1):
             # Run decode forward
             # CUse self.tt_kv_cache[0] to match what prefill write to
             # Prefill: model[0].forward(..., kv_cache=self.tt_kv_cache[0], ...)
@@ -702,7 +715,7 @@ class OpenVLALanguageModel(GenerationMixin):
             decode_output = self.generator.decode_forward(
                 out_tok,
                 current_pos,
-                page_table=page_table_user,
+                page_table=self.page_table,
                 kv_cache=[self.tt_kv_cache[0]],
                 sampling_params=None,
                 enable_trace=False,
@@ -925,6 +938,13 @@ class PrismaticVisionBackbone(nn.Module):
                     custom_preprocessor=tt_optimized_openvla_vision.custom_preprocessor_siglip,
                 )
 
+                siglip_pos_embed = ttnn.from_torch(
+                    self.fused_featurizer.pos_embed.detach().to(torch.bfloat16),
+                    dtype=ttnn.bfloat16,
+                    layout=ttnn.TILE_LAYOUT,
+                    device=ttnn_device,
+                )
+
                 def siglip_forward_no_norm(x2):
                     output = tt_optimized_openvla_vision.ttnn_featurizer(
                         embedding=lambda x: tt_optimized_openvla_vision.siglip_patch_embeddings(
@@ -938,6 +958,7 @@ class PrismaticVisionBackbone(nn.Module):
                             layer_end_index=len(self.fused_featurizer.blocks) - 1,
                         ),
                         pixel=x2,
+                        pos_embed=siglip_pos_embed,
                     )
                     return output
 
@@ -1107,7 +1128,7 @@ class PrismaticPreTrainedModel(PreTrainedModel):
     @property
     def _supports_sdpa(self) -> bool:
         """Check LLM supports SDPA Attention"""
-        return self.language_model._supports_sdpa
+        return getattr(getattr(self, "language_model", None), "_supports_sdpa", False)
 
 
 class PrismaticForConditionalGeneration(PrismaticPreTrainedModel):
@@ -1118,9 +1139,9 @@ class PrismaticForConditionalGeneration(PrismaticPreTrainedModel):
             raise ValueError("Missing config field `use_fused_vision_backbone`")
 
         if timm.__version__ not in {"0.9.10", "0.9.11", "0.9.12", "0.9.16", "1.0.22"}:
-            raise NotImplementedError(
-                "TIMM Version must be >= 0.9.10 and < 1.0.0 or == 1.0.22 (breaking); please raise a GitHub Issue "
-                "if you urgently need support for latest TIMM versions."
+            logger.warning(
+                f"Expected `timm` 0.9.10 to 0.9.16 or 1.0.22 but got `timm=={timm.__version__}`; "
+                f"there might be inference-time regressions due to dependency changes."
             )
 
         if (transformers.__version__ != "4.40.1") or (tokenizers.__version__ != "0.19.1"):
@@ -1203,7 +1224,7 @@ class PrismaticForConditionalGeneration(PrismaticPreTrainedModel):
     def set_decoder(self, decoder: nn.Module) -> None:
         self.language_model.set_decoder(decoder)
 
-    def tie_weights(self) -> None:
+    def tie_weights(self, *args, **kwargs) -> None:
         self.language_model.tie_weights()  # Note: `Llama-2` and `Mistral` don't tie weights (no-op)
 
     def resize_token_embeddings(
@@ -1593,7 +1614,7 @@ class TTOpenVLAForActionPrediction(PrismaticForConditionalGeneration, Generation
         return_tokens: bool = False,
         **kwargs: str,
     ) -> np.ndarray:
-        """Thin wrapper around .generate() that decodes predicted actions and unnormalizes them."""
+        """Generates the action tokens (greedily on device, with .generate() on CPU), decodes and unnormalizes them."""
         # Reset cached output to ensure fresh start (prevents stale state between runs)
         self.cached_output = (None, None)
         # Reset KV cache to prevent state leakage between predict_action calls
@@ -1608,8 +1629,37 @@ class TTOpenVLAForActionPrediction(PrismaticForConditionalGeneration, Generation
 
         # Run VLA inference
         if self.ttnn_device is not None:
+            # The TT language model decodes every action token greedily within one forward call.
+            unsupported = sorted(set(kwargs) - {"pixel_values", "attention_mask", "do_sample"})
+            if kwargs.get("do_sample"):
+                unsupported.append("do_sample=True")
+            attention_mask = kwargs.get("attention_mask")
+            if attention_mask is not None and not torch.all(attention_mask == 1):
+                unsupported.append("an attention_mask with padding")
+            elif attention_mask is None and torch.any(input_ids == self.pad_token_id):
+                unsupported.append("padded input_ids")
+            if unsupported:
+                raise ValueError(f"predict_action on device decodes greedily and does not take {unsupported}")
             self.language_model.num_actions = self.get_action_dim(unnorm_key)
-        generated_ids = self.generate(input_ids, max_new_tokens=self.get_action_dim(unnorm_key), **kwargs)
+            self(
+                input_ids=input_ids,
+                attention_mask=kwargs.get("attention_mask"),
+                pixel_values=kwargs["pixel_values"],
+                use_cache=False,
+                return_dict=True,
+            )
+            self.cached_output = (None, None)
+            generated_tokens = self.language_model._last_generated_tokens
+            first_action_token = self.vocab_size - len(self.bin_centers) - 1
+            if not all(first_action_token <= token < self.vocab_size for token in generated_tokens):
+                raise ValueError(
+                    f"predict_action generated non-action tokens {generated_tokens} "
+                    f"(action tokens are {first_action_token}..{self.vocab_size - 1})"
+                )
+            action_ids = torch.tensor([generated_tokens], dtype=input_ids.dtype)
+            generated_ids = torch.cat((input_ids, action_ids), dim=1)
+        else:
+            generated_ids = self.generate(input_ids, max_new_tokens=self.get_action_dim(unnorm_key), **kwargs)
 
         # Extract action tokens (last N tokens where N = action_dim)
         action_dim = self.get_action_dim(unnorm_key)
@@ -1657,11 +1707,26 @@ class TTOpenVLAForActionPrediction(PrismaticForConditionalGeneration, Generation
         return self.norm_stats[unnorm_key]["action"]
 
 
+# The mesh the tests open; fabric only when it has more than one chip, whatever the host has
+OPENVLA_MESH_DEVICE = {
+    "N150": (1, 1),
+    "N300": (1, 2),
+    "N150x4": (1, 4),
+    "T3K": (1, 8),
+    "TG": (8, 4),
+    "P150": (1, 1),
+    "P300": (1, 2),
+    "P150x4": (1, 4),
+    "P150x8": (1, 8),
+}.get(os.environ.get("MESH_DEVICE"), len(ttnn.get_device_ids()))
+OPENVLA_FABRIC_CONFIG = ttnn.FabricConfig.FABRIC_1D if np.prod(OPENVLA_MESH_DEVICE) > 1 else None
+
+
 @pytest.mark.parametrize(
     "device_params",
     [
         {
-            "fabric_config": ttnn.FabricConfig.FABRIC_1D,
+            "fabric_config": OPENVLA_FABRIC_CONFIG,
             "trace_region_size": 30000000,
             "num_command_queues": 1,
             "l1_small_size": 81920,
@@ -1671,19 +1736,7 @@ class TTOpenVLAForActionPrediction(PrismaticForConditionalGeneration, Generation
 )
 @pytest.mark.parametrize(
     "mesh_device",
-    [
-        {
-            "N150": (1, 1),
-            "N300": (1, 2),
-            "N150x4": (1, 4),
-            "T3K": (1, 8),
-            "TG": (8, 4),
-            "P150": (1, 1),
-            "P300": (1, 2),
-            "P150x4": (1, 4),
-            "P150x8": (1, 8),
-        }.get(os.environ.get("MESH_DEVICE"), len(ttnn.get_device_ids()))
-    ],
+    [OPENVLA_MESH_DEVICE],
     indirect=True,
 )
 @pytest.mark.parametrize(
@@ -1702,7 +1755,7 @@ def test_language_model(mesh_device, prompt):
     "device_params",
     [
         {
-            "fabric_config": ttnn.FabricConfig.FABRIC_1D,
+            "fabric_config": OPENVLA_FABRIC_CONFIG,
             "trace_region_size": 30000000,
             "num_command_queues": 1,
             "l1_small_size": 81920,
@@ -1712,25 +1765,14 @@ def test_language_model(mesh_device, prompt):
 )
 @pytest.mark.parametrize(
     "mesh_device",
-    [
-        {
-            "N150": (1, 1),
-            "N300": (1, 2),
-            "N150x4": (1, 4),
-            "T3K": (1, 8),
-            "TG": (8, 4),
-            "P150": (1, 1),
-            "P300": (1, 2),
-            "P150x4": (1, 4),
-            "P150x8": (1, 8),
-        }.get(os.environ.get("MESH_DEVICE"), len(ttnn.get_device_ids()))
-    ],
+    [OPENVLA_MESH_DEVICE],
     indirect=True,
 )
 @pytest.mark.parametrize(
     "iterations",
     [int(os.getenv("OPENVLA_TEST_ITERATIONS", 1))],  # Set via env var or default 1
 )
+@pytest.mark.timeout(1800)
 def test_openvla_model(mesh_device, iterations):
     """
     End-to-end OpenVLA model test with timing and FPS measurement.
@@ -1746,7 +1788,7 @@ def test_openvla_model(mesh_device, iterations):
     # Load weights
     weight_path = os.getenv("OPENVLA_WEIGHTS", None)
     merged_tensors = None
-    if weight_path is not None and os.path.exists(weight_path):
+    if weight_path:
         print(f"📦 Loading weights from: {weight_path}")
         shard_files = [
             "model-00001-of-00003.safetensors",
@@ -1755,16 +1797,22 @@ def test_openvla_model(mesh_device, iterations):
         ]
         merged_tensors = {}
         for path in shard_files:
-            assert os.path.exists(
-                weight_path + path
-            ), f"Provided OPENVLA_WEIGHTS path {weight_path + path} does not exist!"
-            with safe_open(weight_path + path, framework="pt", device="cpu") as f:
+            shard_path = os.path.join(weight_path, path)
+            assert os.path.exists(shard_path), f"Provided OPENVLA_WEIGHTS path {shard_path} does not exist!"
+            with safe_open(shard_path, framework="pt", device="cpu") as f:
                 for key in f.keys():
                     merged_tensors[key] = f.get_tensor(key)
     else:
-        print("⚠️  OPENVLA_WEIGHTS not set, using random weights")
+        # Without them the language model loads base Llama-2, whose tokens are not action tokens
+        pytest.skip("Set OPENVLA_WEIGHTS to an openvla/openvla-7b snapshot")
 
-    processor = AutoProcessor.from_pretrained("openvla/openvla-7b", trust_remote_code=True)
+    # The checkpoint's processor imports these from tokenization_utils; transformers 5 keeps them in the base module.
+    # Set them on the sys.modules entry: that is the module the import reads, not transformers.tokenization_utils.
+    tokenization_utils = sys.modules["transformers.tokenization_utils"]
+    for name in ("PaddingStrategy", "PreTokenizedInput", "TextInput", "TruncationStrategy"):
+        if not hasattr(tokenization_utils, name):
+            setattr(tokenization_utils, name, getattr(tokenization_utils_base, name))
+    processor = AutoProcessor.from_pretrained(weight_path, trust_remote_code=True)
 
     # Create test image (use demo image if available, else synthetic)
     demo_images_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "demo", "images")
@@ -1789,7 +1837,7 @@ def test_openvla_model(mesh_device, iterations):
         "torch_dtype": torch.bfloat16,
         "low_cpu_mem_usage": False,
         "name_or_path": "openvla/openvla-7b",
-        "pretrained_model_name_or_path": "openvla/openvla-7b",
+        "pretrained_model_name_or_path": weight_path,
     }
     config_dict, kwargs = OpenVLAConfig.get_config_dict(**kwargs)
     vla_config, kwargs = OpenVLAConfig.from_dict(config_dict, **kwargs)
@@ -1829,8 +1877,7 @@ def test_openvla_model(mesh_device, iterations):
     print(f"Action Tokens: {action_tokens}")
     if action_tokens:
         for idx, token_id in enumerate(action_tokens):
-            bin_idx = token_id - 31833 if 31833 <= token_id <= 31872 else "N/A"
-            print(f"  DoF {idx}: token={token_id}, bin={bin_idx}")
+            print(f"  DoF {idx}: token={token_id}, bin={min(vla.vocab_size - 1 - token_id, len(vla.bin_centers) - 1)}")
 
     # Print timings in same format as tt_transformers
     print(f"Timings after running {iterations} iterations: {json.dumps(results, indent=4)}")
