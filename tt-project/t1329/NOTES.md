@@ -27,3 +27,27 @@ Next step, exactly:
    one more default-path job on that head, ponytail on that head, then push.
 3. After the landing: `ttp note "landed: <sha> ..."`, one `ttp note --to sulphur` per commit, bin/fasth3-gap-row,
    tp-commit of a.state/a.results/a.ran, `ttp obligation receipt o497`, result.json with the tables.
+
+## Added 06:57 PST: reads so far (for the hand-off table), and what else runs
+
+- Driver now 3c87b719e4bb: each clip record also has `waits` ([trace|sync, start, s, thread]): the request thread's time
+  inside `ttnn.execute_trace` and `ttnn.synchronize_device`. table1329.py prints, per forward of the denoise window:
+  time in trace calls, in syncs, and host time outside both (the beyond-list's host-against-device split of a forward).
+- `ttp checks --detach` started 06:54 PST on c03c0c2ef67d: result `ttp checks --result tt-project/state/runs/4827`.
+- `ttp slop --diff a7d5d4bbed62..HEAD`: "models: magic +2" only.
+- o496 (message id 3142, blur at 4 steps): nothing in this task's plan changed for it; the hand-off gives the seconds
+  these cuts free in the stream budget for an extra refine forward.
+
+Bucket reads (records: task 1249 job 474 rows-v1ts.txt, task 1316 job 720):
+- sound decode 0.32-0.37 s: the timing drivers of tasks 1249 and 1316 ran the sound decoder eagerly; with the trace kept
+  (serving keeps it) a replay is about 0.06 s. So the 10.01 s over-counts by about 0.32 s; no cut needed in the tree. `.snd` confirms.
+- decode read-back and join 0.43 s: the wait for the device to end the decode (finish pool), not host copying. No host
+  cut; task 913 found no same-output cut inside the decode. `.prof` (device_synced) confirms.
+- picture encode 0.166 s one pass, 0.36-0.40 s two passes: one encoder call per keyframe (4 calls with two passes). Cut: ab1329921b92.
+- set-up before the first forward 0.07 s: the `_denoise` preamble (schedulers, uploads). No cut found.
+- second-pass set-up 0.61 s: learned upscale 0.30-0.35 s (eager device net; proposal: trace it), hand-off rows + refine
+  noise + scale_noise 0.09-0.12 s (cut: c03c0c2ef67d draws the noise beside the first pass), refine preamble 0.1 s,
+  first full-size step 0.1-0.2 s over a steady forward, second picture encode 0.19 s (inside ab1329921b92).
+- beyond the list: the four forwards 7.52-7.58 s (host share: `waits`), text encode 0.44 s (kept by default per prompt +
+  picture hash, so a stream's clips with new pictures get no reuse; `.reuse` gives the repeat case, 0.018 s in task 1249),
+  upscaler trace (est. 0.2 s on two passes), the old drivers' noise hash on the timed path (est. 0.06-0.08 s over-count).
