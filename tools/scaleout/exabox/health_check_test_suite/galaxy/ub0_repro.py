@@ -15,16 +15,10 @@ otherwise: it never loads a galaxy with a tray missing. It logs KMD, firmware an
 and how cold the box is (a trip needs a cold start: the first open after a chassis power cycle, or >= 30 min with
 no process on the device), and warns loudly when the cold state is not confirmed.
 
-The default, --load ub0: set_fabric_config(FABRIC_1D_RING) before the open, so the open starts the fabric
+--load ub0 (the only load): set_fabric_config(FABRIC_1D_RING) before the open, so the open starts the fabric
 routers on the ethernet cores and they stay up for the whole run, but no CCL op is ever issued: the burst is bf16
-matmuls only (2048x8192 @ 8192x16384, replicated, all 32 chips). It is "fabric up and idle + matmul".
---load matmul: the same upload, 60 s idle and 30 s burst with NO fabric (no fabric config, no routers started),
-for a box whose inter-chip cabling is broken. The result JSON's "traffic" block says what ran.
---load allgather: the same ring fabric, then a burst of ttnn.all_gather CCL ops instead of matmuls (AG_VARIANTS
-below: the heaviest gathers the 4x8 mesh takes, back to back). Each variant runs once before the idle (its kernel
-compile, and any halving), so the burst after the idle is a sudden full load with nothing left to compile. A CCL op
-that does not finish within --ccl-op-timeout-s with every chip still on PCIe ends the run as CCL_HANG (exit 4),
-apart from a tray drop (exit 3).
+matmuls only (2048x8192 @ 8192x16384, replicated, all 32 chips). It is "fabric up and idle + matmul". The result
+JSON's "traffic" block says what ran.
 
 Every step prints  STRESS|<UTC ISO time>|message.  Every exit writes the --result JSON first.
 """
@@ -46,21 +40,17 @@ import time
 from datetime import datetime, timezone
 from chunk_sched import tray_of  # noqa: E402  the one tray_of, bus & 0xF0 -> tray 1-4
 
-EXIT_NO_TRIP, EXIT_ERROR, EXIT_REFUSED, EXIT_TRIP, EXIT_CCL_HANG = 0, 1, 2, 3, 4
+EXIT_NO_TRIP, EXIT_ERROR, EXIT_REFUSED, EXIT_TRIP = 0, 1, 2, 3
 EXIT_HELP = """exit codes:
   0  NO TRIP: the run completed and no chip left the bus
   1  ERROR: script or environment error, timeout of a phase, or interrupted (SIGINT/SIGTERM); no chip lost
   2  PREFLIGHT REFUSED: a chip or tray was missing (or would not answer) before any load; nothing was loaded
   3  TRIP: one or more chips left the bus (the result JSON names the first lost chip, its PCI address and tray)
-  4  CCL_HANG (--load allgather): a CCL op hung past its limit with every chip still on the bus; no tray drop
 
 The verdict, the first lost chip, timings, a clock/power summary and versions go to the --result JSON on every exit."""
 
 TRAYS, CHIPS_PER_TRAY = 4, 8
-CPLD_BUS = {1: 0x11, 2: 0x13, 3: 0x0D, 4: 0x0F}  # tray -> in-band tray CPLD I2C bus (addr 0x80); UBB0 0x11 and
-#                                                      UBB1 0x13 seen in drops, UBB2 0x0D, UBB3 0x0F
-CPLD_REGS = ("1e", "19")  # 0x1E alive byte (ff healthy, 00 dead), 0x19 VR power good (ff)
-LOSS_CAPTURE_MAX_S = 90  # on_loss captures (lspci, CPLD, SEL), each bounded by a timeout
+LOSS_CAPTURE_MAX_S = 90  # on_loss captures (lspci), each bounded by a timeout
 TEARDOWN_MAX_S = int(os.environ.get("UB0_TEARDOWN_MAX_S") or 60)  # clean-exit tt-metal teardown deadline
 LOST_AICLK = 100000  # tt_aiclk reads 0xFFFFFFFF (or fails) once a chip is gone
 IDLE_MHZ = 800  # cold idle AICLK; > 800 means the device ran recently
@@ -68,28 +58,9 @@ COLD_S = 1800  # 30 min with no process on the device
 MSG_SET_ASIC_HOST_FMAX = 0x23  # arg0 = MHz ceiling, arg1 bit0 = restore fw default
 # no args; at a normal exit tt-metal's atexit ~Cluster -> UMD LocalChip::close_device -> BlackholeDeviceFirmware::
 MSG_AICLK_GO_LONG_IDLE = 0x54  # set_clock_state(IDLE) sends it
-# per-load settings: the 4x8 mesh, the 2048x8192 @ 8192x16384 bf16 matmul, a 30 s burst; matmul has no fabric
-LOADS = {
-    "ub0": dict(m=2048, k=8192, n=16384, topo="ring", mesh="4x8"),
-    "matmul": dict(m=2048, k=8192, n=16384, topo="none", mesh="4x8"),
-    "allgather": dict(m=2048, k=8192, n=16384, topo="ring", mesh="4x8"),
-}
-# --load allgather: (name, cluster_axis, gather dim, per-chip input shape), run in turn, back to back. Why these are
-# the heaviest: each output is 2^30 bf16 elements = 2 GiB per chip. The cap is on the element count: 2^30 is half
-# of INT32_MAX (2^31 - 1), a margin for 32-bit volume/page maths. 2 GiB is not an int32 limit: as a byte count
-# (2^31) it is already one past INT32_MAX. So every op moves 1.75-1.97 GiB into each chip
-# over the ethernet fabric. The three cover both mesh axes (8-way rows, 4-way columns) and the full 32-way gather
-# across every chip. ttnn refuses cluster_axis=None on a 2D mesh with a 1D fabric, so full_32way is two chained
-# gathers on the same ring: 8-way along axis 1, then 4-way along axis 0 (64 MiB -> 512 MiB -> 2 GiB). Live DRAM per
-# chip: 832 MiB of inputs + one 2 GiB output and a 512 MiB step (freed after each op), well inside the 32 GiB of a
-# Blackhole chip. A variant whose first call runs out of DRAM (no chip lost) is halved, up to twice, then dropped;
-# any other first-call error drops it at once. The result JSON's burst.cut says what was cut.
-AG_VARIANTS = (
-    ("axis1_8way", 1, 3, (1, 1, 8192, 16384)),  # 256 MiB in -> [1,1,8192,131072] 2 GiB out
-    ("axis0_4way", 0, 2, (1, 1, 16384, 16384)),  # 512 MiB in -> [1,1,65536,16384] 2 GiB out
-    ("full_32way", None, 2, (1, 1, 2048, 16384)),
-)  # 64 MiB in -> axis 1, axis 0 -> [1,1,65536,16384] 2 GiB
-AG_WAYS = {1: 8, 0: 4, None: 32}
+# --load ub0's settings: the 4x8 mesh, the 2048x8192 @ 8192x16384 bf16 matmul; its fabric is FABRIC
+LOADS = {"ub0": dict(m=2048, k=8192, n=16384, mesh="4x8")}
+FABRIC = "FABRIC_1D_RING"
 # sysfs and /dev roots; the offline tests point these at a fake tree (tests/fakesys.py)
 SYS = os.environ.get("UB0_SYS_ROOT", "/sys")
 DEV = os.environ.get("UB0_DEV_ROOT", "/dev/tenstorrent")
@@ -199,7 +170,6 @@ def hwmon_power_w(cid):
 
 
 UNREAD_W = 1000.0  # a power1_input over 1e9 uW is an unreadable sample, never a chip's power
-UNREAD_C = 200.0  # a temp1_input at or over 200 C (all ones, 65535999 m-degC, while the ARC is not ready) is unreadable
 
 
 def count_unread(s, pci):
@@ -218,83 +188,6 @@ def unreadable_lines(stats):
 
 
 TELEM_COLS = ["utc", "dev", "pci", "tray", "aiclk_mhz", "power_w", "phase"]
-TELEM_FULL_COLS = ["current_a", "vcore_mv", "temp_c"]  # --telem-full: appended, so readers of the first 7 still work
-LINK_COLS = [
-    "utc",
-    "dev",
-    "pci",
-    "root_port",
-    "heartbeat",
-    "hb_still_s",
-    "rp_speed",
-    "rp_width",
-    "rp_dllla",
-    "rp_training",
-    "ep_node",
-    "phase",
-]
-
-
-def telem_full(cid, unread=None):
-    """--telem-full extras from the chip's hwmon: current (A), VCORE (mV), ASIC temperature (C); None if unreadable. A
-    temperature at or over UNREAD_C is unreadable: None, and unread() is called (the caller counts it per chip)."""
-    r = [hwmon(cid, "curr1_input", 1e3), hwmon(cid, "in0_input", 1), hwmon(cid, "temp1_input", 1e3)]
-    if r[2] is not None and r[2] >= UNREAD_C:
-        r[2] = None
-        if unread:
-            unread()
-    return r
-
-
-def heartbeat(cid):
-    """The ARC heartbeat counter (KMD sysfs tt_heartbeat, mode 444); None when unreadable or the chip is gone."""
-    v = read(os.path.join(tt_class(), f"tenstorrent!{cid}", "tt_heartbeat"))  # not sysfs(): missing would read 0
-    try:
-        v = int(v, 0)
-    except (TypeError, ValueError):
-        return None
-    return None if v == 0xFFFFFFFF else v
-
-
-PCIE_SPEED = {1: "2.5", 2: "5", 3: "8", 4: "16", 5: "32", 6: "64"}  # LnkSta current link speed code -> GT/s
-
-
-def lnksta(d):
-    """Link Status of the PCI function at sysfs dir d (a root port: host side, no chip traffic). From the config space's
-    PCIe capability when readable (root reads all of it; others get 64 bytes), so DLLLA and training are known; else from
-    the kernel's current_link_speed/width (also a live LnkSta read). dict(speed GT/s, width, dllla, training, src)."""
-    cfg = None
-    try:
-        with open(os.path.join(d, "config"), "rb") as f:
-            cfg = f.read(4096)
-    except OSError:
-        pass
-    if cfg and len(cfg) > 0x40:
-        ptr, seen = cfg[0x34] & 0xFC, set()
-        while 0x40 <= ptr < len(cfg) - 1 and ptr not in seen:
-            seen.add(ptr)
-            if cfg[ptr] == 0x10 and ptr + 0x14 <= len(cfg):
-                v = int.from_bytes(cfg[ptr + 0x12 : ptr + 0x14], "little")
-                if v == 0xFFFF:
-                    break  # the function itself does not answer
-                return dict(
-                    speed=PCIE_SPEED.get(v & 0xF, f"code{v & 0xF}"),
-                    width=(v >> 4) & 0x3F,
-                    dllla=(v >> 13) & 1,
-                    training=(v >> 11) & 1,
-                    src="config",
-                )
-            ptr = cfg[ptr + 1] & 0xFC
-    sp, w = read(os.path.join(d, "current_link_speed")), read(os.path.join(d, "current_link_width"))
-    try:
-        w = int(w)
-    except (TypeError, ValueError):
-        w = None
-    return dict(speed=(sp or "").split(" ")[0] or None, width=w, dllla=None, training=None, src="sysfs")
-
-
-def link_down(ls):
-    return not ls or ls.get("dllla") == 0 or not ls.get("width") or ls.get("speed") in (None, "Unknown")
 
 
 # ---------------------------------------------------------------- loss evidence (read-only; no write, no re-power)
@@ -305,47 +198,6 @@ def run_cmd(cmd, timeout):
     except (OSError, subprocess.SubprocessError):
         return None
     return p.stdout if p.returncode == 0 else None
-
-
-def ipmi(tool, args, timeout):
-    """One bounded ipmitool call through --ipmitool / --sel-ipmitool ('none': off)."""
-    if not tool or tool == "none":
-        return None
-    return run_cmd(tool.split() + args, timeout)
-
-
-def cpld_read(tool):
-    """Tray CPLD reg 0x1E (alive) and 0x19 (VR power good) of every tray: {tray: {"1e": "ff", "19": "ff"}}; None
-    where the read failed. Same in-band reads as run_repro.sh's cpld_dump (raw 0x06 0x52 <bus> 0x80 0x01 <reg>)."""
-    out = {}
-    for tray, bus in CPLD_BUS.items():
-        out[tray] = {}
-        for reg in CPLD_REGS:
-            s = ipmi(tool, ["raw", "0x06", "0x52", f"{bus:#04x}", "0x80", "0x01", "0x" + reg], 8)
-            out[tray][reg] = s.split()[0].lower() if s and s.split() else None
-    return out
-
-
-def sel_tail(tool, n=40):
-    """The last n BMC SEL lines (ipmitool sel elist last n), or None if the SEL could not be read."""
-    s = ipmi(tool, ["sel", "elist", "last", str(n)], 30)
-    return None if s is None else [ln.strip() for ln in s.splitlines() if ln.strip()]
-
-
-def load_sel_baseline(path):
-    """The once-a-run SEL read (--sel-baseline): its lines, or None when unread or empty (then no loss is a
-    CHIP_HANG and old FRB lines never count as new)."""
-    try:
-        with open(path) as f:
-            return [ln.strip() for ln in f if ln.strip()] or None
-    except (OSError, UnicodeDecodeError):
-        return None
-
-
-def sel_new(before, after):
-    """SEL lines in after whose record id was not in before (all of after if before was not read)."""
-    seen = {ln.split("|")[0].strip() for ln in before or []}
-    return [ln for ln in after or [] if ln.split("|")[0].strip() not in seen]
 
 
 def pci_dir(cid, pci):
@@ -401,7 +253,7 @@ def port_dir(rp, known):
 
 def aer_rose(now, pre):
     """AER counters of the port that are higher than at the start of the run. A port with no baseline (pre is None)
-    is unknown: no rise, so the loss is not a CHIP_HANG."""
+    is unknown: no rise."""
     if pre is None:
         return {}
     out = {}
@@ -413,68 +265,27 @@ def aer_rose(now, pre):
     return out
 
 
-def classify_loss(lost, ids, cpld, new_sel, sel_read, mmio, aer_up, lost_ports=None):
-    """CHIP_HANG, DROP or UNKNOWN. CHIP_HANG only when every sign of a single-chip
-    PCIe hang is there and nothing points at power: a UMD MMIO timeout, AER counters up on every lost chip's root
-    port, every tray CPLD alive (each lost tray reads ff/ff on reg 0x1E/0x19, no readable tray reads otherwise), the
-    SEL read both before the run and after the loss with no new FRB on a lost chip's UBB, and no whole tray lost.
-    DROP only when the evidence shows power or PCIe gone: a whole tray lost, a lost tray's CPLD reg 0x1E/0x19 read
-    not ff, or a new FRB on a lost chip's UBB. Everything else (an unread CPLD or SEL, no SEL baseline, a lost chip's
-    root port unknown or without an AER rise) is UNKNOWN: a chip that stopped answering is never called a drop for
-    want of a BMC read. All three are a loss: exit 3, and the ladder ends. aer_up: {root port: counters that rose};
-    lost_ports: {chip: root port or None}."""
-    trays = sorted({tray_of(ids[c]) for c in lost}, key=str)
+def classify_loss(lost, ids, mmio, aer_up, lost_ports=None):
+    """DROP or UNKNOWN. DROP only when the evidence shows power or PCIe gone: a whole tray lost. Everything else is
+    UNKNOWN: a chip that stopped answering is never called a drop without that evidence. Both are a loss: exit 3, and
+    the ladder ends. The basis also records the UMD MMIO timeout and the lost chips' root-port AER rises.
+    aer_up: {root port: counters that rose}; lost_ports: {chip: root port or None}."""
     per_tray = {}
     for c in lost:
         per_tray[tray_of(ids[c])] = per_tray.get(tray_of(ids[c]), 0) + 1
     in_tray = {t: sum(1 for p in ids.values() if tray_of(p) == t) for t in per_tray}
     whole = sorted((t for t, n in per_tray.items() if t is not None and n >= max(in_tray[t], 1)), key=str)
-    ubbs = [f"UBB{t - 1}_ASIC" for t in trays if isinstance(t, int)]
-    cpld = cpld or {}
-    bad = {t: v for t, v in cpld.items() if any(x not in (None, "ff") for x in v.values())}
-    frb = [ln for ln in new_sel or [] if "FRB" in ln and any(u in ln for u in ubbs)]
-    alive_ff = bool(ubbs) and all(
-        cpld.get(t) and all(x == "ff" for x in cpld[t].values()) for t in trays if isinstance(t, int)
-    )
     aer_up = aer_up or {}
     lost_ports = lost_ports if lost_ports is not None else {c: None for c in lost}
     no_aer = sorted(c for c in lost if not aer_up.get(lost_ports.get(c)))
     basis = dict(
         whole_trays_lost=whole,
-        cpld_not_ff={str(t): v for t, v in bad.items()},
-        lost_trays_cpld_ff=alive_ff,
-        sel_frb=frb,
-        sel_read=bool(sel_read),
         mmio_timeout=bool(mmio),
         root_port_aer_up=aer_up,
         lost_chips_without_aer_up=no_aer,
+        drop_evidence=["whole_tray_lost"] if whole else [],
     )
-    hang = (
-        bool(mmio) and bool(aer_up) and not no_aer and alive_ff and not bad and bool(sel_read) and not frb and not whole
-    )
-    basis["missing_for_chip_hang"] = [
-        w
-        for w, ok in (
-            ("mmio_timeout", bool(mmio)),
-            ("root_port_aer_up", bool(aer_up) and not no_aer),
-            ("cpld_alive", alive_ff and not bad),
-            ("sel_read", bool(sel_read)),
-            ("no_sel_frb", not frb),
-            ("not_whole_tray", not whole),
-        )
-        if not ok
-    ]
-    lost_bad = sorted((t for t in bad if t in trays), key=str)
-    basis["drop_evidence"] = [
-        w
-        for w, ok in (
-            ("whole_tray_lost", bool(whole)),
-            ("lost_tray_cpld_not_ff", bool(lost_bad)),
-            ("sel_frb", bool(frb)),
-        )
-        if ok
-    ]
-    return ("CHIP_HANG" if hang else "DROP" if basis["drop_evidence"] else "UNKNOWN"), basis
+    return ("DROP" if whole else "UNKNOWN"), basis
 
 
 # ---------------------------------------------------------------- preflight (read-only: sysfs and /proc)
@@ -559,11 +370,11 @@ def save_state(path, **kw):
         pass
 
 
-def cold_state(clocks, holding, up_s, last_use_age_s, watched_s):
+def cold_state(clocks, holding, up_s, last_use_age_s):
     """How cold the box is. clocks: chip -> tt_aiclk now. holding: pid -> cmd. up_s: host uptime. last_use_age_s:
-    seconds since this tool last used the device (None: no record). watched_s: seconds every chip was seen at
-    <= 800 MHz in a row (--wait-quiet-min). Returns dict(status=cold|likely_cold|unconfirmed|warm, reasons=[...])."""
-    warm, notes = [], []
+    seconds since this tool last used the device (None: no record). Returns dict(status=likely_cold|unconfirmed|warm,
+    reasons=[...])."""
+    warm = []
     hot = sorted(c for c, v in clocks.items() if v is not None and IDLE_MHZ < v < LOST_AICLK)
     if holding:
         warm.append(f"processes hold the device now: {holding}")
@@ -573,8 +384,6 @@ def cold_state(clocks, holding, up_s, last_use_age_s, watched_s):
         warm.append(f"this tool used the device {last_use_age_s / 60:.1f} min ago (< {COLD_S // 60} min)")
     if warm:
         return dict(status="warm", reasons=warm)
-    if watched_s is not None and watched_s >= COLD_S:
-        return dict(status="cold", reasons=[f"all chips at <= {IDLE_MHZ} MHz for {watched_s / 60:.1f} min in a row"])
     since_boot_only = last_use_age_s is None or (up_s is not None and last_use_age_s >= up_s)
     if up_s is not None and up_s < COLD_S and since_boot_only:
         return dict(
@@ -584,11 +393,8 @@ def cold_state(clocks, holding, up_s, last_use_age_s, watched_s):
                 "chassis (BMC) power cycle and nothing else opened the device since"
             ],
         )
-    if watched_s:
-        notes.append(f"all chips at <= {IDLE_MHZ} MHz for only {watched_s / 60:.1f} min")
-    else:
-        notes.append(f"all chips at <= {IDLE_MHZ} MHz now, but how long they have been quiet is not known")
-    notes.append("use --wait-quiet-min 31, or power-cycle the chassis, to get a confirmed cold start")
+    notes = [f"all chips at <= {IDLE_MHZ} MHz now, but how long they have been quiet is not known"]
+    notes.append("power-cycle the chassis to get a confirmed cold start")
     return dict(status="unconfirmed", reasons=notes)
 
 
@@ -627,38 +433,6 @@ def versions(ids):
 # ---------------------------------------------------------------- the run: watchdog, phase timeouts, one exit
 
 
-def pg_record(pid):
-    """Append "pgid starttime" of a start_new_session child to $TRAY_PGID_FILE (the caller reaps it)."""
-    f = os.environ.get("TRAY_PGID_FILE")
-    if not f:
-        return
-    try:
-        with open(f"/proc/{pid}/stat") as st:
-            start = st.read().rsplit(")", 1)[1].split()[19]
-        with open(f, "a") as out:
-            out.write(f"{pid} {start}\n")
-    except (OSError, IndexError):
-        pass
-
-
-def pg_term(pgid, grace_s=5.0):
-    """TERM a process group now, KILL it after grace_s (a daemon timer), so it never outlives a preemption."""
-
-    def kill():
-        try:
-            os.killpg(pgid, signal.SIGKILL)
-        except OSError:
-            pass
-
-    try:
-        os.killpg(pgid, signal.SIGTERM)
-    except OSError:
-        return
-    t = threading.Timer(grace_s, kill)
-    t.daemon = True
-    t.start()
-
-
 class Interrupted(BaseException):
     pass
 
@@ -667,9 +441,8 @@ def bursting(phase):
     return phase.partition("@")[0] == "burst"
 
 
-def sample_into(stats, ids, clocks, phase, burst_started, writer, full=False):
-    """One 1-s telemetry sample: a CSV row per chip and the pre_burst/burst/post_burst summary in stats. full: the
-    row also gets current, VCORE and temperature (--telem-full)."""
+def sample_into(stats, ids, clocks, phase, burst_started, writer):
+    """One 1-s telemetry sample: a CSV row per chip and the pre_burst/burst/post_burst summary in stats."""
     now = utc()
     cyc = phase.partition("@")[2]  # --cycles: cycle 2 on has pre_burst2 and burst2 (cyc_phase)
     bucket = (
@@ -695,8 +468,7 @@ def sample_into(stats, ids, clocks, phase, burst_started, writer, full=False):
             count_unread(s, pci)
             pw = None
         if writer:
-            tf = telem_full(c, lambda: count_unread(s, pci)) if full else []
-            writer.writerow([now, c, pci, tray_of(pci), clk, pw, phase] + tf)
+            writer.writerow([now, c, pci, tray_of(pci), clk, pw, phase])
         if clk is not None and clk < LOST_AICLK:
             clk_ok.append(clk)
         if pw is not None:
@@ -723,82 +495,19 @@ def first_loss_line(f):
     )
 
 
-class LinkPoll:
-    """--link-poll: every 1 s, each chip's ARC heartbeat (tt_heartbeat) and its root port's LnkSta, one CSV row per
-    chip. Gives the order of a hang: heartbeat still (ARC stuck), then the link down. While the run holds a hang
-    (hold=True) only the root ports are read (host side): no read reaches a chip until the snapshot is done."""
-
-    def __init__(self, path, ids, ports):
-        self.ids, self.ports = ids, ports  # ports: chip -> (root port name, its sysfs dir)
-        self.f = open(path, "w", newline="")
-        self.w = csv.writer(self.f, lineterminator="\n")
-        self.w.writerow(LINK_COLS)
-        self.f.flush()
-        self.last = {}  # chip -> (heartbeat value, time it last changed)
-
-    def poll(self, phase, hold=False):
-        now, t = utc(), time.time()
-        still, down = {}, []
-        for c, pci in self.ids.items():
-            rp, rpd = self.ports.get(c, (None, None))
-            hb, hs = None, None
-            if not hold:
-                hb = heartbeat(c)
-                prev = self.last.get(c)
-                if hb is not None and (prev is None or prev[0] != hb):
-                    self.last[c] = (hb, t)
-                elif prev is not None:
-                    hs = round(t - prev[1], 1)
-                    still[c] = hs
-            ls = lnksta(rpd) if rpd else None
-            if rpd and link_down(ls):
-                down.append(c)
-            ls = ls or {}
-            self.w.writerow(
-                [
-                    now,
-                    c,
-                    pci,
-                    rp,
-                    hb,
-                    hs,
-                    ls.get("speed"),
-                    ls.get("width"),
-                    ls.get("dllla"),
-                    ls.get("training"),
-                    int(os.path.exists(os.path.join(DEV, str(c)))),
-                    phase,
-                ]
-            )
-        self.f.flush()
-        return dict(utc=now, hb_still_s=still, link_down=down, hold=hold)
-
-    def close(self):
-        self.f.close()
-
-
-def sentinel_main(ids, poll_s, telem, shm, conn, lspci, ppid, full=False, link=None, ports=None):
+def sentinel_main(ids, poll_s, telem, shm, conn, lspci, ppid):
     """The chip watchdog and telemetry, in their own process (forked by start_watchdog before torch/ttnn load).
     A device call that holds the GIL blinds the watchdog thread (about 4.8 s inside open_mesh_device);
     this process keeps polling sysfs every --poll-s, writes the --telem rows, prints FIRST LOSS the moment a
     chip goes and captures that chip's root port link and AER at once, then hands the loss to the main process over
-    the pipe. It only reads sysfs and runs lspci; it exits when told to or when the main process is gone.
-    With --link-poll it also writes the 1 s heartbeat/LnkSta rows (LinkPoll). While shm hold is set (--hold-on-hang,
-    the snapshot is running) it reads no chip at all: only the root ports' LnkSta, every 1 s."""
+    the pipe. It only reads sysfs and runs lspci; it exits when told to or when the main process is gone."""
     signal.signal(signal.SIGINT, signal.SIG_IGN)  # the main process owns Ctrl-C / TERM handling
     signal.signal(signal.SIGTERM, signal.SIG_DFL)
     f = open(telem, "a", newline="") if telem else None
     w = csv.writer(f, lineterminator="\n") if f else None
-    lp = LinkPoll(link, ids, ports or {}) if link else None
     stats, last_t, last_ok, reported = {}, 0.0, None, False
     try:
         while not shm["stop"].value and os.getppid() == ppid:
-            if shm["hold"].value:
-                if lp and time.time() - last_t >= 1.0:
-                    last_t = time.time()
-                    conn.send(("link", lp.poll(shm["phase"].value.decode(errors="replace"), hold=True)))
-                time.sleep(poll_s)
-                continue
             clocks = {c: aiclk(c) for c in ids}
             phase, burst_t0 = shm["phase"].value.decode(errors="replace"), shm["burst"].value or None
             gone = [c for c in ids if not alive(c, clocks[c])]
@@ -815,20 +524,16 @@ def sentinel_main(ids, poll_s, telem, shm, conn, lspci, ppid, full=False, link=N
                 last_ok = time.time()
             if time.time() - last_t >= 1.0:
                 last_t = time.time()
-                sample_into(stats, ids, clocks, phase, burst_t0 is not None, w, full)
+                sample_into(stats, ids, clocks, phase, burst_t0 is not None, w)
                 if f:
                     f.flush()
                 conn.send(("stats", stats))
-                if lp:
-                    conn.send(("link", lp.poll(phase)))
             time.sleep(poll_s)
     except (OSError, ValueError, EOFError, BrokenPipeError):
         pass
     finally:
         if f:
             f.close()
-        if lp:
-            lp.close()
     os._exit(0)
 
 
@@ -851,7 +556,6 @@ class Run:
         self.stop_at = None  # monotonic time of the first SIGINT/SIGTERM
         self.phase, self.deadline = "start", None
         self.phase_t0 = time.monotonic()  # monotonic start of the current phase
-        self.op = None  # (name, monotonic deadline, started) of the CCL op in flight (allgather)
         self.t_start = time.time()
         import multiprocessing
 
@@ -860,16 +564,12 @@ class Run:
             phase=self.mp.Array("c", 64, lock=False),
             burst=self.mp.Value("d", 0.0, lock=False),
             stop=self.mp.Value("b", 0, lock=False),  # read by the sentinel process
-            hold=self.mp.Value("b", 0, lock=False),
-        )  # --hold-on-hang: snapshot running, read no chip
-        self.holding = False  # --hold-on-hang: a CCL hang is held and its snapshot is running
-        self.link_state = None  # the sentinel's last --link-poll summary (heartbeat still, links down)
+        )
         self.sp = self.sconn = None  # the sentinel process and our end of its pipe
         self._burst_t0 = None
         self.last_ok = None  # time of the last sweep with every chip present
         self.mesh = self.ttnn = None
-        self.fmax_set = False
-        self.close_ok = self.restore_ok = None  # set by close_quietly: False if the mesh close or fmax restore failed
+        self.close_ok = None  # set by close_quietly: False if the mesh close failed
         self.result = dict(
             verdict=None,
             exit_code=None,
@@ -908,7 +608,7 @@ class Run:
         if self.a.telem:
             self.csv_f = open(self.a.telem, "w", newline="")
             self.csv_w = csv.writer(self.csv_f, lineterminator="\n")
-            self.csv_w.writerow(TELEM_COLS + (TELEM_FULL_COLS if self.a.telem_full else []))
+            self.csv_w.writerow(TELEM_COLS)
             self.csv_f.flush()
         self.start_sentinel()
         self.wd = threading.Thread(target=self.watch, name="ub0-watchdog", daemon=True)
@@ -931,9 +631,6 @@ class Run:
                     wr,
                     self.a.lspci,
                     os.getpid(),
-                    self.a.telem_full,
-                    self.a.link_poll or None,
-                    {c: (rp, self.port_dirs.get(rp)) for c, rp in self.root_ports.items()},
                 ),
             )
             self.sp.start()
@@ -943,10 +640,7 @@ class Run:
                 self.csv_f.close()
                 self.csv_f = self.csv_w = None
             self.result["sentinel"] = dict(pid=self.sp.pid, started_utc=utc())
-            mark(
-                f"sentinel process {self.sp.pid} polls the chips every {self.a.poll_s}s and writes the telemetry"
-                + (f"; heartbeat/LnkSta every 1 s to {self.a.link_poll}" if self.a.link_poll else "")
-            )
+            mark(f"sentinel process {self.sp.pid} polls the chips every {self.a.poll_s}s and writes the telemetry")
         except Exception as e:
             self.sp = self.sconn = None
             self.result["sentinel"] = dict(error=f"{type(e).__name__}: {e}")
@@ -974,8 +668,6 @@ class Run:
                 kind, body = self.sconn.recv()
                 if kind == "stats":
                     self.stats = body
-                elif kind == "link":
-                    self.link_state = body
                 elif kind == "loss" and loss is None:
                     loss = body
         except (OSError, EOFError):
@@ -996,9 +688,6 @@ class Run:
         last_t = 0.0
         while not self.stop.is_set():
             try:
-                if self.holding:  # a held hang: its snapshot runs; no chip reads, no deadlines
-                    self.stop.wait(self.a.poll_s)
-                    continue
                 if self.sentinel_alive():  # it polls and samples; we read its messages
                     loss = self.drain()
                     if loss:
@@ -1021,12 +710,6 @@ class Run:
                 now = time.monotonic()
                 with self.lock:
                     phase, deadline = self.phase, self.deadline
-                with self.lock:
-                    op = self.op
-                if op is not None and now > op[1]:
-                    self.ccl_hang(op)  # does not return
-                if deadline is not None and now > deadline and self.a.load == "allgather" and phase == "burst":
-                    self.ccl_hang(op, overrun=(now - self.phase_t0, round(deadline - self.phase_t0)))
                 if deadline is not None and now > deadline:
                     self.abandoned = True
                     self.finish(
@@ -1049,15 +732,15 @@ class Run:
     def sample(self, clocks):
         with self.lock:
             phase = self.phase
-        sample_into(self.stats, self.ids, clocks, phase, self.burst_t0 is not None, self.csv_w, self.a.telem_full)
+        sample_into(self.stats, self.ids, clocks, phase, self.burst_t0 is not None, self.csv_w)
         if self.csv_f:
             self.csv_f.flush()
 
     def on_loss(self, gone, t_loss=None, detected_by="watchdog", capture=None, last_ok=None):
         """First chip(s) lost: log at once (tripcap.sh triggers on FIRST LOSS; the sentinel process prints it itself
         when it saw the loss), capture the lost chip's root port link and AER, wait --settle-s from the loss (the rest
-        of the tray follows), re-check the chips, read the tray CPLDs, the SEL and the lost chips' root-port AER again,
-        classify the loss (CHIP_HANG / DROP / UNKNOWN), log every lost chip, exit 3. Any loss is a TRIP, exit 3, even when
+        of the tray follows), re-check the chips, read the lost chips' root-port AER again, classify the loss
+        (DROP / UNKNOWN), log every lost chip, exit 3. Any loss is a TRIP, exit 3, even when
         every chip answers again after --settle-s (that is recorded as transient_chips, loss_confirmed false)."""
         t_loss = t_loss or time.time()
         with self.lock:
@@ -1093,15 +776,6 @@ class Run:
                 f"TRANSIENT LOSS: chip(s) {transient} answer again {self.a.settle_s}s after the first loss "
                 f"(still a TRIP: any loss is a drop)"
             )
-        cap["cpld"] = cpld_read(self.a.ipmitool)
-        sel = sel_tail(self.a.sel_ipmitool or self.a.ipmitool)
-        # no baseline: no line is known to be new (an old FRB must not read as this loss's drop)
-        cap["sel_new"] = (
-            sel_new(self.result.get("sel_pre"), sel)
-            if sel is not None and self.result.get("sel_pre") is not None
-            else None
-        )
-        sel_read = sel is not None and self.result.get("sel_pre") is not None  # no baseline: unknown, never CHIP_HANG
         # root-port AER again after the settle (the AER can land seconds after the loss); a rise in either
         # sample counts, on every lost chip's root port
         link, pre = cap["link"], self.result.get("aer_pre") or {}
@@ -1125,17 +799,12 @@ class Run:
                     for k, v in cnt.items():
                         d = aer_up.setdefault(rp, {}).setdefault(f, {})
                         d[k] = max(d.get(k, 0), v)
-        cls, basis = classify_loss(
-            lost, self.ids, cap["cpld"], cap["sel_new"], sel_read, self.result.get("mmio_timeout"), aer_up, ports
-        )
+        cls, basis = classify_loss(lost, self.ids, self.result.get("mmio_timeout"), aer_up, ports)
         mark(
-            f"loss class {cls}: whole trays lost {basis['whole_trays_lost'] or 'none'}, CPLD not ff "
-            f"{basis['cpld_not_ff'] or 'none'}, lost trays CPLD ff/ff {basis['lost_trays_cpld_ff']}, SEL FRB on lost "
-            f"tray {len(basis['sel_frb']) if sel_read else 'unread' if sel is None else 'no baseline'}, MMIO timeout "
+            f"loss class {cls}: whole trays lost {basis['whole_trays_lost'] or 'none'}, MMIO timeout "
             f"{basis['mmio_timeout']}, root ports {sorted(set(filter(None, ports.values())))} AER up "
             f"{aer_up or 'none'} (at loss {'+'.join(rise_at_loss) or 'unread'}, after settle "
             f"{'+'.join(rise_after) or 'unread'})"
-            + (f"; not CHIP_HANG for want of {basis['missing_for_chip_hang']}" if cls != "CHIP_HANG" else "")
             + (f"; DROP on {basis['drop_evidence']}" if cls == "DROP" else "")
         )
         mark(fail_line(lost, len(self.ids), trays, cls, [self.ids.get(c) for c in lost]))
@@ -1154,168 +823,6 @@ class Run:
         )
 
     # the one exit ------------------------------------------------------------------------------------------
-    def ccl_hang(self, op, error=None, overrun=None):
-        """A CCL op hung (or tt-metal timed it out) past its limit. A chip gone is a trip; else CCL_HANG, exit 4.
-        op: self.op, the (name, deadline, start) of the all_gather in flight, or None. overrun: (seconds, limit) when
-        the burst phase as a whole ran past its limit. Every chip is still on PCIe and a hung gather does not say
-        which chip stalled, so the line names the variant and its mesh axis, and says the chip is unknown.
-        Does not return: the device call may still be running, so it exits without closing the device."""
-        gone = [c for c in self.ids if not present(c)]
-        if gone:
-            self.on_loss(gone)  # does not return
-        self.abandoned = True
-        n = len(self.ids)
-        v = next((x for x in AG_VARIANTS if op and x[0] == op[0]), None)
-        s_in_op = round(time.monotonic() - op[2], 1) if op else None
-        if v:
-            what = f"op {ag_scope(v[0], v[1], v[2], self.a.mesh)} did not finish in {s_in_op:.0f}s"
-        elif op:
-            what = f"op {op[0]} did not finish in {s_in_op:.0f}s"
-        else:
-            what = "no all_gather in flight (op unknown)"
-        if overrun:
-            what += f"; the burst phase ran {overrun[0]:.0f}s, past its {overrun[1]}s limit"
-        line = f"CCL hang: chip unknown ({n}/{n} still on PCIe), {what}"
-        hang = dict(
-            op=op[0] if op else None,
-            cluster_axis=v[1] if v else None,
-            dim=v[2] if v else None,
-            s_in_op=s_in_op,
-            burst_phase_s=round(overrun[0], 1) if overrun else None,
-            phase=self.phase,
-            utc=utc(),
-            chips="unknown",
-            chips_present=n,
-            tt_metal_error=error,
-            line=line,
-        )
-        if self.a.hold_on_hang:
-            self.result["ccl_hang"] = hang
-            self.result["noc_snapshot"] = self.hang_snapshot(op[0] if op else "burst")  # a second caller waits there
-            gone = [c for c in self.ids if not present(c)]
-            if gone:  # the chip left the bus during the hold: a trip, snapshot kept in the result
-                mark(f"chip(s) {gone} gone after the hang snapshot: reporting the loss")
-                self.on_loss(gone, detected_by="after_hang_snapshot")  # does not return
-        self.finish("CCL_HANG", EXIT_CCL_HANG, ccl_hang=hang, error=line + (f"; {error}" if error else ""))
-
-    def hang_suspects(self):
-        """Chips for the snapshot's lspci: --suspect-pci, plus any chip whose heartbeat stood still >= 2 s or whose
-        root port link is down in the last --link-poll sample; every chip when none is known."""
-        ls, sus, why = self.link_state or {}, {}, []
-        for want in filter(None, (self.a.suspect_pci or "").split(",")):
-            want = want.strip().lower()
-            want = want if want.count(":") == 2 else "0000:" + want  # 02:00.0 -> 0000:02:00.0
-            for c, pci in self.ids.items():
-                if pci.lower() == want:
-                    sus[c] = "suspect-pci"
-        for c, st in (ls.get("hb_still_s") or {}).items():
-            if st is not None and st >= 2 and c in self.ids:
-                sus.setdefault(c, f"heartbeat still {st}s")
-        for c in ls.get("link_down") or []:
-            if c in self.ids:
-                sus.setdefault(c, "root port link down")
-        if not sus:
-            why.append("no suspect chip known (no --suspect-pci, no heartbeat stall or link down seen): every chip")
-            sus = {c: "all" for c in self.ids}
-        return sus, why
-
-    def hang_snapshot(self, what):
-        """--hold-on-hang: a CCL op hung with every chip on the bus. Keep the process (and the hang) alive and run
-        --snapshot-cmd (noc_snapshot.sh: lspci -vvv of the suspects' root ports and endpoints, dmesg tail, tt-triage
-        NOC0 then NOC1), each step under its own timeout, then hold --hang-hold-s more. No chip read from this process
-        or the sentinel meanwhile (shm hold), only root-port LnkSta. Returns the record for the result JSON."""
-        with self.lock:
-            busy = self.holding or self.finishing or self.trip_pending
-            if not busy:
-                self.holding = True
-        if busy:  # another path holds or reports already; it ends the process
-            threading.Event().wait()
-        self.shm["hold"].value = 1
-        t0 = time.time()
-        self.drain()
-        sus, why = self.hang_suspects()
-        base = os.path.dirname(os.path.abspath(self.a.result)) if self.a.result else os.getcwd()
-        d = self.a.snapshot_dir or os.path.join(
-            base, f"noc_snapshot_{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}"
-        )
-        pairs = [f"{self.root_ports.get(c) or ''}={self.ids[c]}" for c in sorted(sus)]
-        rec = dict(
-            dir=d,
-            op=what,
-            begin_utc=utc(t0),
-            suspects={
-                c: dict(pci=self.ids[c], root_port=self.root_ports.get(c), why=w) for c, w in sorted(sus.items())
-            },
-            notes=why,
-            link_state=self.link_state,
-            cmd=self.a.snapshot_cmd,
-            rc=None,
-        )
-        mark(
-            f"HOLD ON HANG: op {what} hung with {len(self.ids)}/{len(self.ids)} chips on PCIe; process {os.getpid()} "
-            f"stays alive, no reset. Snapshot to {d}: suspects {chip_list(sus)}"
-            + (
-                f" ({'; '.join(f'{c}: {w}' for c, w in sorted(sus.items()) if w != 'all')})"
-                if any(w != "all" for w in sus.values())
-                else ""
-            )
-        )
-        env = dict(os.environ, SNAP_TRIAGE_TIMEOUT_S=str(self.a.snapshot_timeout_s))
-        if self.a.lspci and self.a.lspci != "none":
-            env["SNAP_LSPCI"] = self.a.lspci
-        if self.a.triage:
-            env["SNAP_TRIAGE"] = self.a.triage
-        limit = 20 * len(pairs) + 40 + 2 * (self.a.snapshot_timeout_s + 15) + 40  # its steps' own timeouts, plus slack
-        p = None
-        try:
-            p = subprocess.Popen(
-                [*self.a.snapshot_cmd.split(), d, *pairs],
-                env=env,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                start_new_session=True,
-            )
-            self.snap_p = p
-            pg_record(p.pid)  # recorded so the caller's TERM trap reaps it too
-            timer = threading.Timer(limit, lambda: os.killpg(p.pid, signal.SIGKILL))
-            timer.daemon = True
-            timer.start()
-            for ln in p.stdout:
-                mark(ln.rstrip())
-            rec["rc"] = p.wait()
-            timer.cancel()
-            if rec["rc"] == -signal.SIGKILL:
-                rec["error"] = f"snapshot killed after {limit}s"
-        except BaseException as e:  # cannot start it, or interrupted: stop its process group, keep the record
-            rec["error"] = f"{type(e).__name__}: {str(e)[:200]}"
-            if p is not None and p.poll() is None:
-                try:
-                    os.killpg(p.pid, signal.SIGKILL)
-                except OSError:
-                    pass
-            if not isinstance(e, Exception):
-                raise
-        rec["steps"] = read_steps(os.path.join(d, "steps.tsv"))
-        rec["seconds"] = round(time.time() - t0, 1)
-        mark(
-            f"snapshot end rc {rec['rc']} in {rec['seconds']}s: "
-            + (", ".join(f"{st['step']} {st['rc']}" for st in rec["steps"]) or rec.get("error") or "no steps.tsv")
-        )
-        if self.a.hang_hold_s > 0:
-            end = time.monotonic() + self.a.hang_hold_s
-            mark(
-                f"holding the hang {self.a.hang_hold_s}s more (pid {os.getpid()}, no chip reads): attach "
-                "exalens / tt-triage by hand now"
-            )
-            while time.monotonic() < end:
-                time.sleep(min(60.0, max(0.0, end - time.monotonic())))
-                mark(f"holding, {max(0, end - time.monotonic()):.0f}s left")
-            rec["held_s"] = self.a.hang_hold_s
-        self.drain()
-        rec["link_state_end"] = self.link_state
-        return rec
-
     def finish(self, verdict, code, _no_wait=False, **extra):
         if not _no_wait and self.trip_pending:  # the watchdog is reporting a trip: let it exit
             threading.Event().wait(self.a.settle_s + LOSS_CAPTURE_MAX_S + 10)
@@ -1332,11 +839,7 @@ class Run:
             self.wd.join(timeout=2 * self.a.poll_s + 5)
         self.stop_sentinel()
         if verdict != "TRIP" and self.closed_cleanly():
-            skip = [
-                w
-                for w, ok in (("close failed", self.close_ok), ("fmax restore failed", self.restore_ok))
-                if ok is False
-            ]
+            skip = ["close failed"] if self.close_ok is False else []
             if skip:  # a device call failed: do not send it more messages
                 self.result["long_idle"] = "skipped: " + ", ".join(skip)
                 mark(f"GO_LONG_IDLE {self.result['long_idle']}")
@@ -1370,9 +873,7 @@ class Run:
                     )
                 )
             else:
-                word = dict(
-                    NO_TRIP="PASS", PREFLIGHT_REFUSED="REFUSED", DRY_RUN_OK="DRY-RUN-OK", CCL_HANG="CCL_HANG"
-                ).get(verdict, "ERROR")
+                word = dict(NO_TRIP="PASS", PREFLIGHT_REFUSED="REFUSED").get(verdict, "ERROR")
                 mark(
                     f"RESULT {word} verdict={verdict} exit={code}"
                     + (f" error={extra['error']}" if extra.get("error") else "")
@@ -1385,7 +886,7 @@ class Run:
             sys.stderr.flush()
         except (OSError, ValueError, RuntimeError):
             pass
-        if verdict != "TRIP" and self.closed_cleanly() and self.close_ok is not False and self.restore_ok is not False:
+        if verdict != "TRIP" and self.closed_cleanly() and self.close_ok is not False:
             self.teardown_exit(code)
         os._exit(code)
 
@@ -1422,13 +923,11 @@ class Run:
 
     # back to idle clock on a clean exit ----------------------------------------------------------------------
     def closed_cleanly(self):
-        """The device was used, no device call is left running (no hard exit, the mesh closed, fmax restored) and no
-        chip is lost."""
+        """The device was used, no device call is left running (no hard exit, the mesh closed) and no chip is lost."""
         return (
             bool(self.result.get("device_used"))
             and not self.abandoned
             and self.mesh is None
-            and not self.fmax_set
             and not self.trip_pending
             and all(present(c) for c in self.ids)
         )
@@ -1505,15 +1004,12 @@ class Run:
             self.finish("INTERRUPTED", EXIT_ERROR, error=f"second signal {name}: exiting at once")
         self.stop_at = time.monotonic()
         mark(f"{name} received: stopping (burst stops, mesh closes; hard exit in {self.a.stop_grace_s}s)")
-        snap = getattr(self, "snap_p", None)  # the snapshot runs in its own session: TERM it, KILL in 5 s
-        if snap is not None and snap.poll() is None:
-            pg_term(snap.pid)
         raise Interrupted(name)
 
     # cleanup when no chip was lost -------------------------------------------------------------------------
     def close_quietly(self, why):
-        """Close the mesh (if open) and restore fmax (if set), each under its own deadline. Either way the mesh and the
-        fmax are not touched again; close_ok/restore_ok record whether each step worked (finish() checks them)."""
+        """Close the mesh (if open) under its own deadline. Either way the mesh is not touched again; close_ok records
+        whether it worked (finish() checks it)."""
         if self.mesh is not None:
             self.set_phase("close", self.a.close_timeout_s)
             self.close_ok = False
@@ -1525,29 +1021,6 @@ class Run:
             except Exception as e:
                 mark(f"mesh close failed ({why}): {type(e).__name__}: {str(e)[:200]}")
             self.mesh = None
-        if self.fmax_set:
-            self.set_phase("fmax_restore", self.a.device_timeout_s)
-            self.restore_ok = False
-            try:
-                ok, arb, _ = set_fmax(0)
-                mark(f"fmax restored on {ok}/{len(self.ids)} chips; arb_max {arb}")
-                self.restore_ok = ok == len(self.ids)
-            except Exception as e:
-                mark(f"fmax restore failed ({why}): {type(e).__name__}: {str(e)[:200]}")
-            self.fmax_set = False
-
-
-def read_steps(path):
-    """noc_snapshot.sh's steps.tsv as [{step, rc, seconds, file}]; [] if missing."""
-    try:
-        with open(path) as f:
-            return [
-                dict(zip(("step", "rc", "seconds", "file"), ln.rstrip("\n").split("\t")))
-                for ln in f.readlines()[1:]
-                if ln.strip()
-            ]
-    except OSError:
-        return []
 
 
 def write_result(path, r):
@@ -1600,25 +1073,10 @@ def parse_args(argv=None):
         description=__doc__.split("\n\n")[0], epilog=EXIT_HELP, formatter_class=argparse.RawDescriptionHelpFormatter
     )
     ap.add_argument(
-        "--fmax",
-        type=int,
-        default=None,
-        help="AICLK ceiling in MHz for this run (restored at exit "
-        "unless a chip was lost); default: clock left as found",
-    )
-    ap.add_argument(
-        "--topo",
-        choices=("ring", "linear"),
-        default=None,
-        help="fabric of a load with one: ring (the default of ub0, allgather) or linear (FABRIC_1D), for a box "
-        "cabled without some wrap links",
-    )
-    ap.add_argument(
         "--load",
         choices=sorted(LOADS),
         default="ub0",
-        help="ub0 (default, the tested repro: fabric ring up but idle, matmul-only burst), matmul "
-        "(the same burst with no fabric at all) or allgather (ring fabric, all_gather CCL burst)",
+        help="ub0 (the only load: fabric ring up but idle, matmul-only burst)",
     )
     ap.add_argument("--idle-s", type=int, default=60, help="open-mesh idle before the burst (default 60)")
     ap.add_argument("--burst-s", type=int, default=30, help="burst length in s (default 30)")
@@ -1627,7 +1085,7 @@ def parse_args(argv=None):
         type=int,
         default=1,
         help="quiet + burst cycles in this one mesh open (default 1; "
-        "the bus-bar qb part's quiet-burst steps in one process; --load ub0 only)",
+        "the bus-bar qb part's quiet-burst steps in one process)",
     )
     ap.add_argument(
         "--heavy",
@@ -1668,25 +1126,12 @@ def parse_args(argv=None):
         "--result", default=None, help="result JSON path (default ./ub0_result_<host>_<UTC>.json; '' = none)"
     )
     ap.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="preflight and cold-state check only (sysfs reads), print the plan, no device open; "
-        "exit 0 if it would run, 2 if refused",
-    )
-    ap.add_argument(
-        "--wait-quiet-min",
-        type=float,
-        default=0,
-        help="before loading, wait until every chip has read <= 800 MHz for this many minutes in a row "
-        "(31 confirms a cold start); gives up (exit 2) after 2x this + 30 min",
-    )
-    ap.add_argument(
         "--state-file",
         default=os.environ.get("UB0_STATE", "/var/tmp/ub0_repro.state.json"),
         help="records when this tool last used the device, for the cold-state check ('' = none)",
     )
     g = ap.add_argument_group("timeouts and watchdog (a hung phase ends the run with exit 1, or 3 if chips are lost)")
-    g.add_argument("--device-timeout-s", type=int, default=120, help="per --fmax set/restore pass (default 120)")
+    g.add_argument("--device-timeout-s", type=int, default=120, help="GO_LONG_IDLE pass (default 120)")
     g.add_argument("--import-timeout-s", type=int, default=600, help="import torch + ttnn (default 600)")
     g.add_argument("--open-timeout-s", type=int, default=300, help="mesh open incl. fabric (default 300)")
     g.add_argument("--upload-timeout-s", type=int, default=600, help="weight/activation upload (default 600)")
@@ -1699,19 +1144,6 @@ def parse_args(argv=None):
     )
     g.add_argument("--close-timeout-s", type=int, default=120, help="mesh close (default 120)")
     g.add_argument(
-        "--ccl-op-timeout-s",
-        type=int,
-        default=60,
-        help="--load allgather: one all_gather op plus its "
-        "sync; past it with every chip present = CCL_HANG, exit 4 (default 60)",
-    )
-    g.add_argument(
-        "--ccl-first-op-timeout-s",
-        type=int,
-        default=600,
-        help="the same for each variant's first call, " "which compiles its kernels (default 600)",
-    )
-    g.add_argument(
         "--stop-grace-s",
         type=int,
         default=60,
@@ -1720,77 +1152,10 @@ def parse_args(argv=None):
     g.add_argument("--poll-s", type=float, default=0.25, help="watchdog chip poll period (default 0.25)")
     e = ap.add_argument_group("loss evidence (read-only; nothing here writes to a chip or a power path)")
     e.add_argument(
-        "--ipmitool",
-        default="none",
-        metavar="CMD",
-        help="in-band ipmitool command for the tray CPLD reads before the run and after a loss, e.g. "
-        "'timeout 15 sudo -n ipmitool' (run_repro.sh passes it); 'none' (default): no CPLD read, a loss "
-        "with no other drop evidence (a whole tray lost) is UNKNOWN",
-    )
-    e.add_argument(
-        "--sel-baseline",
-        default="",
-        metavar="FILE",
-        help="skip the per-run CPLD/SEL baseline reads (14-31 s); the SEL a loss is read against is FILE "
-        "('ipmitool sel elist last 40' taken once per run). The after-loss CPLD and SEL reads still run "
-        "with --ipmitool. FILE missing or empty: no SEL baseline, so the SEL neither shows nor rules out a drop",
-    )
-    e.add_argument(
-        "--sel-ipmitool",
-        default="",
-        metavar="CMD",
-        help="ipmitool command for the BMC SEL (default: --ipmitool; run_repro.sh passes lanplus when "
-        "BMC_HOST is set, IPMI_PASSWORD from the environment)",
-    )
-    e.add_argument(
         "--lspci",
         default="lspci",
         metavar="CMD",
         help="lspci command for the lost chip's root port right after a loss ('none': skip)",
-    )
-    h = ap.add_argument_group("hang debug (--load allgather; read-only: nothing here resets or writes to a chip)")
-    h.add_argument(
-        "--hold-on-hang",
-        action="store_true",
-        help="on CCL_HANG keep the process (and the hang) alive and run --snapshot-cmd first: lspci -vvv of "
-        "the suspects' root ports and endpoints, dmesg tail, tt-triage --noc-id=0 then 1; then exit 4 as "
-        "before. Turns on --telem-full and --link-poll auto. Ignored for --load ub0/matmul",
-    )
-    h.add_argument(
-        "--snapshot-cmd",
-        default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "noc_snapshot.sh"),
-        metavar="CMD",
-        help="the snapshot hook: CMD OUT_DIR ROOT_PORT=ENDPOINT... (default: noc_snapshot.sh " "beside this script)",
-    )
-    h.add_argument("--snapshot-dir", default="", help="snapshot output (default: noc_snapshot_<UTC> beside --result)")
-    h.add_argument("--snapshot-timeout-s", type=int, default=120, help="per tt-triage pass (default 120)")
-    h.add_argument(
-        "--triage",
-        default=os.environ.get("UB0_TRIAGE", ""),
-        metavar="CMD",
-        help="tt-triage command (default $UB0_TRIAGE, else the hook's own search: "
-        "$TT_METAL_HOME/tools/triage/triage.py, tt-triage on PATH)",
-    )
-    h.add_argument(
-        "--hang-hold-s",
-        type=int,
-        default=0,
-        help="after the snapshot, hold the hang this long for " "exalens/tt-triage by hand (default 0)",
-    )
-    h.add_argument(
-        "--suspect-pci",
-        default="",
-        metavar="BDF[,BDF]",
-        help="chips the snapshot's lspci always covers, e.g. 02:00.0 (with heartbeat-still and link-down "
-        "chips from --link-poll; every chip when none is known)",
-    )
-    h.add_argument("--telem-full", action="store_true", help="--telem rows also get current_a, vcore_mv, temp_c")
-    h.add_argument(
-        "--link-poll",
-        default="auto",
-        metavar="CSV",
-        help="1 s ARC heartbeat (tt_heartbeat) + root port LnkSta per chip to CSV; 'auto' (default): "
-        "<--telem stem>_link.csv with --hold-on-hang, else off; '' = off",
     )
     nm = ap.add_argument_group("numeric check (matmul loads only; never stops the load)")
     nm.add_argument(
@@ -1826,19 +1191,12 @@ def parse_args(argv=None):
     except ValueError as e:
         ap.error(str(e))
     a.heavy_act = (a.sfpu_act or SFPU_ACT) if a.sfpu_par else None  # heavy_op's fused epilogue (as chunk_load.py)
-    tp = a.topo
     for key, val in LOADS[a.load].items():
         setattr(a, key, val)
-    if tp and a.topo != "none":  # --topo overrides the load's fabric; a load with none keeps none
-        a.topo = tp
-    if os.environ.get("TRAY_NUMERIC", "1") == "0" or a.load == "allgather":
+    if os.environ.get("TRAY_NUMERIC", "1") == "0":
         a.numeric_every = -1
-    if a.cycles < 1 or (a.cycles > 1 and a.load == "allgather"):
-        ap.error(f"--cycles {a.cycles}: 1 or more, and 1 with --load allgather")
-    a.hold_on_hang = a.hold_on_hang and a.load == "allgather"
-    a.telem_full = a.telem_full or a.hold_on_hang
-    if a.link_poll == "auto":
-        a.link_poll = (os.path.splitext(a.telem)[0] + "_link.csv") if a.hold_on_hang and a.telem else ""
+    if a.cycles < 1:
+        ap.error(f"--cycles {a.cycles}: 1 or more")
     if a.result is None:
         a.result = f"ub0_result_{os.uname().nodename}_{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}.json"
     return a
@@ -1852,47 +1210,6 @@ def quiet_clock(run):
         run.qc = qcm.QuietClock(run.ids, say=mark)
         run.result["quiet_clock"] = run.qc.log
     return run.qc
-
-
-def wait_quiet(run, ids, minutes):
-    """Every chip at <= 800 MHz for `minutes` in a row; returns the seconds watched in a row. The clock check
-    first asks every chip above idle for its idle clock and waits for all to read <= 800 MHz, at most 5 min:
-    the quiet counts only from there. A chip it names in a QUIET FAIL (a finding) is not waited for again,
-    and the quiet goes on: no give-up, no refusal for a hot chip (the old minutes*2+30 min give-up is gone). A chip
-    that rises again during the count restarts it after a new clock check, once; a second rise is a QUIET WARN naming the
-    chips and the count goes on (so the wait is at most 2 clock checks and 2 counts)."""
-    RESTARTS = 1
-    need, qc = minutes * 60, quiet_clock(run)
-    mark(f"waiting for {minutes:g} min of every chip at <= {IDLE_MHZ} MHz in a row (cold state)")
-    qc.settle("cold quiet")
-    t0, restarts, last_log = time.monotonic(), 0, 0.0
-    while True:
-        clocks = {c: aiclk(c) for c in ids}
-        if any(not alive(c, clocks[c]) for c in ids):
-            return time.monotonic() - t0  # preflight re-checks and refuses
-        hot = [c for c, v in clocks.items() if v > IDLE_MHZ and c not in qc.stuck]
-        if hot and restarts < RESTARTS:
-            restarts += 1
-            mark(
-                f"chip(s) {hot} back above {IDLE_MHZ} MHz during the quiet: clock check again, quiet restarts "
-                f"({restarts}/{RESTARTS})"
-            )
-            qc.settle(f"cold quiet restart {restarts}")
-            t0 = time.monotonic()
-        elif hot and restarts == RESTARTS:
-            restarts += 1
-            named = ", ".join(f"{ids[c]} (tray {tray_of(ids[c])}) chip {c} {clocks[c]} MHz" for c in hot)
-            mark(
-                f"QUIET WARN cold quiet: chip(s) {named} rose above {IDLE_MHZ} MHz again after the restart; "
-                "the quiet goes on"
-            )
-        quiet = time.monotonic() - t0
-        if quiet >= need:
-            return quiet
-        if time.monotonic() - last_log >= 60:  # the broker reaps a job silent for 300 s
-            last_log = time.monotonic()
-            mark(f"quiet for {quiet / 60:.1f}/{minutes:g} min")
-        time.sleep(min(5.0, max(0.1, need - quiet)))
 
 
 def cyc_phase(name, cyc):
@@ -1949,34 +1266,20 @@ def guarded(run):
     try:
         body(run)
     except Interrupted as e:
-        if run.holding:  # stopped during a held hang: leave the device as it is
-            run.finish("INTERRUPTED", EXIT_ERROR, error=f"stopped by {e} while holding a CCL hang")
         if not run.trip_pending and not [c for c in ids if not present(c)]:
             run.close_quietly(f"after {e}")
         run.finish("INTERRUPTED", EXIT_ERROR, error=f"stopped by {e}")
     except BaseException as e:  # an op failing after a drop: let the watchdog report it if chips are gone
         err = f"{type(e).__name__}: {str(e)[:300]}"
         mark(f"exception {err}")
-        if run.holding:  # a held hang (its snapshot runs): no close, no more device calls
-            run.result["exception_during_hold"] = dict(utc=utc(), error=err)
-            threading.Event().wait()
         if "MMIO" in str(e) and "timeout" in str(e).lower():  # UMD "MMIO per-op timeout": classified on a loss
             run.result["mmio_timeout"] = dict(
                 utc=utc(), phase=run.phase, error=str(e)[:300], last_step=(run.result.get("steps") or [None])[-1]
             )
-            mark(
-                f"UMD MMIO timeout in phase {run.phase}: loss class (CHIP_HANG / DROP / UNKNOWN) follows if a chip is lost"
-            )
+            mark(f"UMD MMIO timeout in phase {run.phase}: loss class (DROP / UNKNOWN) follows if a chip is lost")
         if run.wd is not None and not run.trip_pending:
             time.sleep(a.settle_s + 1)  # the watchdog sees a loss within --poll-s and exits 3 itself
-        if (
-            a.load == "allgather"
-            and run.phase in ("warmup", "burst")
-            and "TIMEOUT" in str(e)
-            and "hang" in str(e).lower()
-        ):
-            run.ccl_hang(run.op, error=err)  # tt-metal's own op timeout; no return
-        if run.trip_pending:  # it is reporting one (CPLD/SEL reads take a while): let it exit
+        if run.trip_pending:  # it is reporting one: let it exit
             threading.Event().wait(a.settle_s + LOSS_CAPTURE_MAX_S)
         lost = [c for c in ids if not present(c)]
         if lost:
@@ -2528,54 +1831,9 @@ def heavy_op(a, ttnn, torch, mesh, x, w, cq1=None, fabric=True, cq_why=None):
     )
 
 
-def fabric_name(a):
-    return None if a.topo == "none" else "FABRIC_1D" if a.topo == "linear" else "FABRIC_1D_RING"
-
-
-def ag_desc(name, axis, dim, shape):
-    out = list(shape)
-    out[dim] *= AG_WAYS[axis]
-    call = (
-        f"all_gather(dim={dim}, cluster_axis={axis})"
-        if axis is not None
-        else f"all_gather(dim={dim}, cluster_axis=1) then all_gather(dim={dim}, cluster_axis=0)"
-    )
-    return (
-        f"{name}: {call} {list(shape)} {nbytes(shape) / 2**20:.0f} MiB -> "
-        f"{out} {nbytes(out) / 2**30:.2f} GiB per chip"
-    )
-
-
-def ag_scope(name, axis, dim, mesh):
-    """The variant and the mesh axis it gathers along, in words, for the CCL hang line."""
-    r, c = (int(x) for x in mesh.lower().split("x"))
-    where = {
-        0: f"{r}-way down each of the {c} columns",
-        1: f"{c}-way along each of the {r} rows",
-        None: f"{r * c}-way over all chips, axis 1 then axis 0,",
-    }[axis]
-    return f"{name} (cluster_axis {axis}, dim {dim}: {where} of the {mesh} mesh)"
-
-
-def nbytes(shape):
-    n = 2  # bf16
-    for v in shape:
-        n *= v
-    return n
-
-
 def traffic_plan(a):
     """What the run puts on the device, in words (logged, kept in the result)."""
-    fab = (
-        f"fabric {fabric_name(a)} set before the open (routers start on the ethernet cores, up all run)"
-        if fabric_name(a)
-        else "NO fabric (no fabric config, no routers started, no CCL possible)"
-    )
-    if a.load == "allgather":
-        return (
-            f"{fab}; burst {a.burst_s}s on all chips of the {a.mesh} mesh: bf16 DRAM ttnn.all_gather back to "
-            "back, in turn: " + "; ".join(ag_desc(*v) for v in AG_VARIANTS) + "; NO matmul"
-        )
+    fab = f"fabric {FABRIC} set before the open (routers start on the ethernet cores, up all run)"
     gap = (
         f"in bursts of {a.burst_steps} with {a.burst_gap_ms:g} ms pause after each"
         if a.burst_gap_ms > 0 and a.burst_steps > 0
@@ -2583,7 +1841,7 @@ def traffic_plan(a):
     )
     ccl = (
         "all_gather on in-box links in each step"
-        if "all_gather" in HEAVY_EXTRAS.get(a.heavy, ()) and fabric_name(a)
+        if "all_gather" in HEAVY_EXTRAS.get(a.heavy, ())
         else "NO CCL op"
     )
     return f"{fab}; burst {a.burst_s}s on all chips of the {a.mesh} mesh: --heavy {a.heavy} {gap}, {ccl}"
@@ -2593,25 +1851,14 @@ def body(run):
     a, ids = run.a, run.ids
     mark(
         f"start host={os.uname().nodename} chips={len(ids)} load={a.load} m={a.m} k={a.k} n={a.n} "
-        f"idle={a.idle_s}s burst={a.burst_s}s topo={a.topo} mesh={a.mesh} "
-        f"fmax={a.fmax}{' DRY-RUN' if a.dry_run else ''}"
+        f"idle={a.idle_s}s burst={a.burst_s}s mesh={a.mesh}"
     )
     mm = run.result["tt_mm_env"] = {k: v for k, v in sorted(os.environ.items()) if k.startswith("TT_MM_")}
     mark(f"mitigation env seen by this (the ttnn) process: {' '.join(f'{k}={v}' for k, v in mm.items()) or 'none'}")
     tr = run.result["traffic"] = dict(
-        load=a.load, plan=traffic_plan(a), fabric_config=fabric_name(a), fabric_init=False, matmuls=0
+        load=a.load, plan=traffic_plan(a), fabric_config=FABRIC, fabric_init=False, matmuls=0
     )
     mark(f"traffic plan: {tr['plan']}")
-    if a.hold_on_hang or a.telem_full or a.link_poll:
-        hd = run.result["hang_debug"] = dict(
-            hold_on_hang=a.hold_on_hang,
-            snapshot_cmd=a.snapshot_cmd,
-            triage=a.triage or None,
-            telem_full=a.telem_full,
-            link_poll=a.link_poll or None,
-            suspect_pci=a.suspect_pci or None,
-        )
-        mark("hang debug: " + " ".join(f"{k}={v}" for k, v in hd.items()))
     mark("trays: " + " ".join(f"{t}:{[c for c, p in ids.items() if tray_of(p) == t]}" for t in (1, 2, 3, 4)))
     v = run.result["versions"] = versions(ids)
     mark("versions: " + " ".join(f"{k}={'/'.join(x) if isinstance(x, list) else x}" for k, x in v.items()))
@@ -2619,12 +1866,6 @@ def body(run):
     # preflight: refuse before any load if a chip or tray is missing
     run.set_phase("preflight")
     problems = preflight(ids)
-    watched = None
-    if not problems and a.wait_quiet_min > 0 and not a.dry_run:
-        run.set_phase("wait_quiet")
-        watched = wait_quiet(run, ids, a.wait_quiet_min)
-        problems = preflight(ids)
-        mark(f"AICLK after the quiet: {clocks_line(ids)}")
     holding, hidden = holders()
     st = load_state(a.state_file) if a.state_file else {}
     last_end = st.get("last_end_epoch") or st.get("last_start_epoch")
@@ -2632,7 +1873,7 @@ def body(run):
         last_end = st["last_start_epoch"]
     up = uptime_s()
     clocks = {c: aiclk(c) for c in ids}
-    cold = cold_state(clocks, holding, up, time.time() - last_end if last_end else None, watched)
+    cold = cold_state(clocks, holding, up, time.time() - last_end if last_end else None)
     cold.update(
         uptime_s=up,
         last_use_by_this_tool_utc=utc(last_end) if last_end else None,
@@ -2643,9 +1884,7 @@ def body(run):
         ],
     )
     run.result["cold_state"] = cold
-    if cold["status"] == "cold":
-        mark(f"cold state: CONFIRMED ({'; '.join(cold['reasons'])})")
-    elif cold["status"] == "likely_cold":
+    if cold["status"] == "likely_cold":
         mark(f"cold state: LIKELY ({'; '.join(cold['reasons'])})")
     else:
         bar = "!" * 100
@@ -2665,26 +1904,6 @@ def body(run):
         mark("nothing was loaded. Recover the box first; a reset with a tray missing is allowed")
         run.finish("PREFLIGHT_REFUSED", EXIT_REFUSED, preflight_problems=problems)
     mark(f"preflight ok: {len(ids)}/{TRAYS * CHIPS_PER_TRAY} chips, {TRAYS} trays, all answering")
-    if a.dry_run:
-        mark(
-            f"DRY-RUN plan: {'fmax ' + str(a.fmax) + ' MHz, ' if a.fmax is not None else ''}open {a.mesh} mesh "
-            f"(fabric {a.topo}), upload, idle {a.idle_s}s, burst {a.burst_s}s of {a.load} "
-            f"(--heavy {a.heavy}, back to back); limits open {a.open_timeout_s}s, burst {a.burst_s + a.burst_grace_s}s"
-        )
-        run.finish("DRY_RUN_OK", EXIT_NO_TRIP)
-
-    if a.sel_baseline:  # the once-a-run SEL read: no per-try BMC wait
-        base = load_sel_baseline(a.sel_baseline)
-        run.result["sel_pre"] = base
-        mark(f"SEL baseline from {a.sel_baseline}: {len(base) if base else 'unread'} line(s); no CPLD baseline read")
-    elif a.ipmitool != "none" or a.sel_ipmitool:  # before the device is touched: the baseline a loss is read against
-        run.result["cpld_pre"] = cpld_read(a.ipmitool)
-        run.result["sel_pre"] = sel_tail(a.sel_ipmitool or a.ipmitool)
-        mark(
-            f"CPLD before the run (reg 0x1E/0x19 per tray): "
-            f"{ {t: '/'.join(str(v[r]) for r in CPLD_REGS) for t, v in run.result['cpld_pre'].items()} }; "
-            f"SEL {'read' if run.result['sel_pre'] is not None else 'unread'}"
-        )
     run.result["aer_pre"] = {}  # root port AER counters now, so a loss reads what rose in the run
     for c, pci in ids.items():
         d = pci_dir(c, pci)
@@ -2695,19 +1914,7 @@ def body(run):
     run.result["device_used"] = True
     save_state(a.state_file, last_start_utc=utc(), last_start_epoch=time.time())
     run.start_watchdog()
-    if a.fmax is not None:
-        run.set_phase("fmax_set", a.device_timeout_s)
-        run.fmax_set = bool(a.fmax)
-        ok, arb, per = set_fmax(a.fmax)
-        mark(f"fmax {a.fmax or 'stock'} sent to {ok}/{len(ids)} chips; arb_max readback {arb}")
-        mark(
-            f"arb_max per chip ({sum(v is not None for v in per.values())}/{len(ids)} read): "
-            + " ".join(f"{c}={'-' if v is None else v}" for c, v in sorted(per.items()))
-        )
-
     # the load: unchanged from the validated ub0 sequence
-    if a.load == "allgather":  # tt-metal's own op timeout, a backup behind the watchdog's per-op limit
-        os.environ.setdefault("TT_METAL_OPERATION_TIMEOUT_SECONDS", str(a.ccl_first_op_timeout_s + 60))
     run.set_phase("import", a.import_timeout_s)
     import torch
     import ttnn
@@ -2715,10 +1922,9 @@ def body(run):
     run.ttnn = ttnn
     mark("imports done")
     run.set_phase("mesh_open", a.open_timeout_s)
-    if a.topo != "none":
-        run.step_mark(f"fabric: set_fabric_config({fabric_name(a)}) called")
-        ttnn.set_fabric_config(getattr(ttnn.FabricConfig, fabric_name(a)))
-        run.step_mark(f"fabric: set_fabric_config({fabric_name(a)}) returned")
+    run.step_mark(f"fabric: set_fabric_config({FABRIC}) called")
+    ttnn.set_fabric_config(getattr(ttnn.FabricConfig, FABRIC))
+    run.step_mark(f"fabric: set_fabric_config({FABRIC}) returned")
     r, c = (int(v) for v in a.mesh.lower().split("x"))
     run.step_mark("UMD start: open_mesh_device called (UMD cluster start, then fabric routers come up)")
     cq_why, mesh = None, None
@@ -2739,8 +1945,8 @@ def body(run):
     run.step_mark("UMD start: open_mesh_device returned (fabric up)")
     mark(f"mesh open {tuple(mesh.shape)}")
     mark(f"AICLK after mesh open: {clocks_line(ids)}")  # measured: the open takes the chips to stock 1350 MHz
-    tr["fabric_init"] = a.topo != "none"
-    mark(f"traffic: fabric init {'done, ' + fabric_name(a) if tr['fabric_init'] else 'NOT done (no fabric)'}")
+    tr["fabric_init"] = True
+    mark(f"traffic: fabric init done, {FABRIC}")
 
     def upload(t):
         return ttnn.from_torch(
@@ -2752,8 +1958,6 @@ def body(run):
             mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
         )
 
-    if a.load == "allgather":
-        allgather_burst(run, ttnn, torch, mesh, upload, tr)  # does not return
     run.set_phase("upload", a.upload_timeout_s)
     torch.manual_seed(0)
     w_cpu = torch.randn(1, 1, a.k, a.n, dtype=torch.bfloat16) * 0.02
@@ -2785,9 +1989,7 @@ def body(run):
     def mm(xx=None):
         return ttnn.matmul(x if xx is None else xx, w)
 
-    hv, hflops, hdesc = heavy_op(
-        a, ttnn, torch, mesh, x, w, cq1=cq1, fabric=a.topo != "none", cq_why=cq_why
-    )  # the full-load op (lofi_all by default)
+    hv, hflops, hdesc = heavy_op(a, ttnn, torch, mesh, x, w, cq1=cq1, cq_why=cq_why)  # the full-load op (lofi_all by default)
     ttnn.synchronize_device(mesh)
     mark(f"heavy op: {hdesc}; inputs uploaded, no compute yet")
 
@@ -2909,132 +2111,6 @@ def numeric_report(run, nc):
             f"NUMERIC MISMATCH {c['pci']} (tray {c['tray'] or '?'}) chip {c['dev']}: {c['mismatched']}/{c['checks']} checks, "
             f"first at matmul {c['first_iter']}, max abs err {c['max_abs_err']}, NaN {c['nan']}, Inf {c['inf']}"
         )
-
-
-def allgather_burst(run, ttnn, torch, mesh, upload, tr):
-    """--load allgather: upload the AG_VARIANTS inputs, run each once (warm-up: compile, halving), idle, then
-    all_gather in turn for --burst-s. No return."""
-    a, ids = run.a, run.ids
-    run.set_phase("upload", a.upload_timeout_s)
-    torch.manual_seed(0)
-    var = [
-        dict(
-            name=nm,
-            axis=ax,
-            dim=d,
-            shape=list(sh),
-            x=upload(torch.randn(*sh, dtype=torch.bfloat16)),
-            ops=0,
-            gib_in=0.0,
-            first_s=None,
-        )
-        for nm, ax, d, sh in AG_VARIANTS
-    ]
-    ttnn.synchronize_device(mesh)
-    mark(
-        f"upload end ({sum(nbytes(v['shape']) for v in var) / 2**20:.0f} MiB of all_gather inputs per chip), "
-        "no CCL yet"
-    )
-    cut = []
-
-    def gather(v):
-        ttnn_kw = dict(dim=v["dim"], memory_config=ttnn.DRAM_MEMORY_CONFIG)
-        first = v["first_s"] is None
-        t0 = time.monotonic()
-        with run.lock:
-            run.op = (v["name"], t0 + (a.ccl_first_op_timeout_s if first else a.ccl_op_timeout_s), t0)
-        if v["axis"] is None:  # 32-way: axis 1 (8-way), then axis 0 (4-way) on its output
-            h = ttnn.all_gather(v["x"], cluster_axis=1, **ttnn_kw)
-            y = ttnn.all_gather(h, cluster_axis=0, **ttnn_kw)
-        else:
-            h, y = None, ttnn.all_gather(v["x"], cluster_axis=v["axis"], **ttnn_kw)
-        ttnn.synchronize_device(mesh)
-        if run.holding:  # the op ended late, after the watchdog called it a hang: a slow op, not a stuck one
-            run.result["op_completed_during_hold"] = dict(op=v["name"], utc=utc(), s=round(time.monotonic() - t0, 1))
-            mark(f"all_gather {v['name']} completed {time.monotonic() - t0:.1f}s after it began, during the hold")
-            threading.Event().wait()  # no more device calls; the hold path ends the run
-        with run.lock:
-            run.op = None
-        for t in (h, y):
-            if t is not None:
-                ttnn.deallocate(t)
-        v["ops"] += 1
-        v["gib_in"] += nbytes(v["shape"]) * (AG_WAYS[v["axis"]] - 1) / 2**30
-        if first:
-            v["first_s"] = round(time.monotonic() - t0, 2)
-            mark(f"first {ag_desc(v['name'], v['axis'], v['dim'], v['shape'])} end {v['first_s']}s")
-
-    def first_call(v):
-        """The variant's first call; out of DRAM with every chip present: halve it (twice at most), then drop it.
-        Any other error with every chip present (an API check, a bad shape) drops it at once."""
-        for tries in range(3):
-            try:
-                gather(v)
-                return True
-            except Exception as e:
-                if [c for c in ids if not present(c)] or ("TIMEOUT" in str(e) and "hang" in str(e).lower()):
-                    raise  # a loss or a hang: guarded() reports it, run.op still set
-                with run.lock:
-                    run.op = None
-                err = f"{type(e).__name__}: {(str(e).strip().splitlines() or [''])[0][:200]}"
-                ttnn.deallocate(v["x"])
-                if tries == 2 or not re.search(r"out of memory|not enough space|alloc", str(e), re.I):
-                    cut.append(f"{v['name']} dropped: {err}")
-                    mark(f"all_gather {v['name']} dropped after {tries + 1} failed first call(s): {err}")
-                    return False
-                v["shape"][2] //= 2
-                cut.append(f"{v['name']} halved to {v['shape']}: {err}")
-                mark(f"all_gather {v['name']} failed ({err}); retrying at {v['shape']}")
-                v["x"] = upload(torch.randn(*v["shape"], dtype=torch.bfloat16))
-                ttnn.synchronize_device(mesh)
-        return False
-
-    # warm-up before the idle: each variant's first call compiles its kernels (and is halved if it fails), so the
-    # burst after the idle is a sudden full load with no compile in its window. Limit: up to 3 first calls per
-    # variant, each within --ccl-first-op-timeout-s, plus a re-upload.
-    run.set_phase("warmup", 3 * len(var) * (a.ccl_first_op_timeout_s + 60))
-    mark(f"warm-up begin: each all_gather variant once ({len(var)}), before the idle")
-    var = [v for v in var if first_call(v)]
-    if not var:
-        raise RuntimeError("no all_gather variant ran: " + "; ".join(cut))
-    for v in var:  # the burst's counts start after the warm-up
-        v["ops"], v["gib_in"] = 0, 0.0
-    mark("warm-up end: " + " ".join(f"{v['name']}={v['first_s']}s" for v in var))
-    open_quiet(run, a.idle_s)
-    run.set_phase("burst", a.burst_s + a.burst_grace_s)
-    mark("burst begin (all_gather on all 32 chips at once, every variant compiled in the warm-up)")
-    t = run.burst_t0 = time.time()
-    n = 0
-    while time.time() - t < a.burst_s:
-        gather(var[n % len(var)])
-        n += 1
-        if n in (1, 10) or n % 25 == 0:
-            mark(f"all_gather {n} done {time.time() - t:.1f}s")
-    el = time.time() - t
-    gib = sum(v["gib_in"] for v in var)
-    per = {
-        v["name"]: dict(
-            ops=v["ops"],
-            cluster_axis=v["axis"],
-            dim=v["dim"],
-            in_shape=v["shape"],
-            in_mib=round(nbytes(v["shape"]) / 2**20),
-            out_gib=round(nbytes(v["shape"]) * AG_WAYS[v["axis"]] / 2**30, 2),
-            first_s=v["first_s"],
-        )
-        for v in var
-    }
-    mark(
-        f"burst end {n} all_gathers in {el:.1f}s ({gib:.0f} GiB into each chip, {gib / el:.1f} GiB/s per chip); "
-        + " ".join(f"{k}={x['ops']}" for k, x in per.items())
-        + (f"; cut: {'; '.join(cut)}" if cut else "")
-    )
-    run.result["burst"] = dict(
-        all_gathers=n, seconds=round(el, 2), gib_into_each_chip=round(gib, 1), variants=per, cut=cut
-    )
-    tr["all_gathers"] = n
-    mark(f"traffic: {n} all_gathers, 0 matmuls")
-    end_clean(run, [v["x"] for v in var])
 
 
 def end_clean(run, tensors):

@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import argparse
 import fcntl
-import importlib.util
 import json
 import os
 import shutil
@@ -985,15 +984,6 @@ class TestListedCase(unittest.TestCase):
     def test_an_unlisted_call_falls_back_to_lower_case(self):
         got = self.run_with(self.mixed(), lambda: self.common.raw_argv(0x06, 0x52, 0x0D, 0x40, 0x01, 0x99))
         self.assertEqual(got, ("0x06", "0x52", "0x0d", "0x40", "0x01", "0x99"))
-
-    def test_the_standalone_cpld_reader_sends_a_listed_spelling_on_every_tray(self):
-        spec = importlib.util.spec_from_file_location("ub0_repro_t", SUITE_DIR / "galaxy" / "ub0_repro.py")
-        ub0 = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(ub0)
-        got = self.run_with(self.mixed(), lambda: ub0.cpld_read("sudo -n ipmitool"))
-        self.assertEqual(self.denied, [])
-        self.assertEqual(sorted(got), [1, 2, 3, 4])
-        self.assertTrue(all(v is not None for regs in got.values() for v in regs.values()), got)
 
 
 class TestVcore(unittest.TestCase):

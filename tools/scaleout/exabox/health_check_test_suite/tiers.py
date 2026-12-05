@@ -290,7 +290,7 @@ def parts_plan(mode: str, **over) -> tuple[Step, ...]:
         return ("--parts", parts, "--cqs", "2", *n_, *burst, *(("--calib-reps", "1") if mode == "smoke" else ()))
 
     def ub0(q: int, b: int, *extra: str) -> tuple[str, ...]:
-        quiet = ("--wait-quiet-min", "0", "--idle-s", str(q), "--burst-s", str(b))
+        quiet = ("--idle-s", str(q), "--burst-s", str(b))
         out = ("--result", "{out}/result.json", "--telem", "{out}/telem.csv")
         return ("ub0_repro.py", "--load", "ub0", *burst, *extra, *quiet, *out)
 
