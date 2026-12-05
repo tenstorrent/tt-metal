@@ -714,7 +714,7 @@
     echo "===== all 5 sections passed ====="
   test_type: k3_transformer_suite
   # Per-section tokens retained: `-f test-type=<old token>` still selects this job.
-  test_tags: [kimi_k3, transformer, k3_transformer_depth, k3_chunked_prefill, k3_transformer_traced, kimi_k3_1, k31_depth_ladder, k3_multiuser]
+  test_tags: [kimi_k3, transformer, k3_transformer_depth, k3_chunked_prefill, k3_transformer_traced, kimi_k3_1, k31_depth_ladder, k3_multiuser, load_once]
   test_group: module
   skus:
     bh_sc1:
@@ -1012,7 +1012,7 @@
     glm_multiuser || exit $?
     echo "===== all 7 sections passed ====="
   test_type: glm_components_suite
-  test_tags: [glm_5_3, mla, determinism, block, mtp, moe, dsa_mla_glm, glm_prefill_block, glm_mtp, glm_moe, sparse_kv_dispatch, glm_multiuser]
+  test_tags: [glm_5_3, mla, determinism, block, mtp, moe, dsa_mla_glm, glm_prefill_block, glm_mtp, glm_moe, sparse_kv_dispatch, glm_multiuser, load_once]
   test_group: module
   skus:
     bh_sc1:

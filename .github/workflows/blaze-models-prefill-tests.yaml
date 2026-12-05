@@ -95,10 +95,10 @@ on:
         type: boolean
         default: false
         description: "Group: ring-joint SDPA perf + high-bandwidth all-gather / sparse KV dispatch perf"
-      moe_gate:
+      load_once:
         type: boolean
         default: false
-        description: "Cross-model: moe_gate"
+        description: "TEMP: load-once legs"
       platform:
         required: false
         type: choice
