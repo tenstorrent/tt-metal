@@ -121,3 +121,13 @@ decode's row gives the leaves' base). Stop a job that is no longer needed with
 
 Note 91b12970d2f94f6b sent 07:04 PST: the parts sum of task 1320 (x264 encode 0.120, sharpen 0.022 of the 0.329)
 and the tables' folder, as data for its export work.
+
+## Wake of 08:12 PST (run 4874): the under-use alarm, no result yet
+
+- Woken by the under-use alarm, not by a result: `extras1340b` asked for 4 cores and only waited for the task's
+  one CPU place. Stopped it and started the same two reads as `extras1340c` with `--idle-ok` and 1 core
+  (log and rc in `tt-project/state/runs/4874/`). Where the next step above says `runs/4865/extras1340b.log`,
+  read `runs/4874/extras1340c.log`.
+- `chain1340` (run 4845) is alive: own-text at 16 of 28 tiles at 08:13 PST, 155-180 s a tile: own-text ends about
+  08:50 PST, `rows-ramp-text.json` likely about 10:15 PST (conservative 10:45 PST). No new row since 07:50 PST.
+- The next step is unchanged: 'Next step (the wake)' above.
