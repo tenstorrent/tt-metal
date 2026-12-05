@@ -1057,13 +1057,16 @@ void kernel_main() {
                             static_assert(
                                 kPartK * kShardTileCols <= gate_up_reserve_tiles, "a K-part fits one reserve");
                             const uint32_t k0 = (core_index / num_producers) * kPartK;
+                            // a producer keeps its part (cb_mm, for its SwiGLU), a helper sends it (FE_CB_KSEND)
+                            const uint32_t part_cb_id = swiglu_core ? cb_mm_id : FE_CB_KSEND;
+                            CircularBuffer part_cb(part_cb_id);
                             w_cb.wait_front(gate_up_reserve_tiles);
 #ifdef FE_CUSTOM_MM
                             reconfig_full_operand(cb_weights_id, cb_input_id);
-                            pack_reconfig_data_format(cb_mm_id);
+                            pack_reconfig_data_format(part_cb_id);
                             custom_mm_block_init_short<false, CustomMmDestLayout::DefaultSplitAcc>(
-                                cb_input_id, cb_weights_id, cb_mm_id, kShardTileCols);
-                            mm_cb.reserve_back(kShardTileCols);
+                                cb_input_id, cb_weights_id, part_cb_id, kShardTileCols);
+                            part_cb.reserve_back(kShardTileCols);
                             tile_regs_acquire();
                             custom_mm_block<CustomMmDestLayout::DefaultSplitAcc, true>(
                                 cb_input_id, cb_weights_id, k0, 0, 0, kPartK, kShardTileCols);
@@ -1074,8 +1077,8 @@ void kernel_main() {
                             matmul_init(cb_input_id, cb_weights_id);
 #endif
                             reconfig_full_operand(cb_weights_id, cb_input_id);
-                            pack_reconfig_data_format(cb_mm_id);
-                            mm_cb.reserve_back(kShardTileCols);
+                            pack_reconfig_data_format(part_cb_id);
+                            part_cb.reserve_back(kShardTileCols);
                             tile_regs_acquire();
 #ifdef FE_GU_BLOCK
                             matmul_block_k(
@@ -1101,10 +1104,10 @@ void kernel_main() {
                             tile_regs_commit();
                             tile_regs_wait();
                             for (uint32_t n = 0; n < kShardTileCols; ++n) {
-                                pack_tile<true>(n, cb_mm_id, n);
+                                pack_tile<true>(n, part_cb_id, n);
                             }
                             tile_regs_release();
-                            mm_cb.push_back(kShardTileCols);
+                            part_cb.push_back(kShardTileCols);
                             w_cb.pop_front(gate_up_reserve_tiles);
 #elif defined(FE_CUSTOM_MM)
                             // gate -> dst [0, swiglu_tiles), up -> dst [swiglu_tiles, kShardTileCols) in one

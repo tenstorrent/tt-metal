@@ -419,11 +419,19 @@ ProgramDescriptor build_program_descriptor(
     // replica, and writes its top_k (key, id, score) candidates into slot c of the leader's cb_routing,
     // then bumps sem_router there.
     const uint32_t router_tiles = run_router ? num_weights / tt::constants::TILE_WIDTH : 0u;
-    const uint32_t num_router_cores = std::min(kRouterCores, router_tiles);
+    // The serial path broadcasts the input over the expert grid and the router row as one rectangle, so its router
+    // row is the expert grid's width (6 on Wormhole); the 6-expert path takes up to kRouterCores.
+    const uint32_t num_router_cores =
+        std::min(!parallel_experts && run_router && !input_replicated ? GRID_X : kRouterCores, router_tiles);
     auto router_tile_count = [&](uint32_t c) {
         return router_tiles / num_router_cores + (c < router_tiles % num_router_cores ? 1u : 0u);
     };
     const uint32_t router_max_tiles = run_router ? router_tile_count(0) : 0u;
+    // Wormhole's custom_mm runs high fidelity at ct_dim 1 (one column per call, as the router does) and an fp32 DEST:
+    // HiFi4 logits, and fp32 scores and rankings through the top-k (cb_rout), which a sigmoid router with a large
+    // correction bias needs (GLM: bias ~35, its 8th and 9th rankings ~2e-4 apart, far below bf16's spacing). Its
+    // scores and rankings (2 tiles per column) must then fit the fp32 DEST's 4 tiles.
+    const bool router_precise = run_router && device->arch() == tt::ARCH::WORMHOLE_B0 && 2u * router_max_tiles <= 4u;
     Buffer* router_weight_buffer = run_router ? tensor_args.router_weight->buffer() : nullptr;
     Buffer* router_bias_buffer = run_router ? tensor_args.router_bias->buffer() : nullptr;
     const uint32_t router_tile_bytes = run_router ? static_cast<uint32_t>(router_weight_buffer->page_size()) : 0u;
@@ -436,10 +444,9 @@ ProgramDescriptor build_program_descriptor(
     CoreRangeSet router_cores;
     if (run_router) {
         TT_FATAL(
-            parallel_experts && grid.y > GRID_Y && grid.x >= num_router_cores,
-            "fused_experts: router_weight needs the {}-expert path and a free grid row below its {}x{} grid for {} "
-            "router cores, got num_experts {} on a {}x{} grid",
-            kParallelExperts,
+            grid.y > GRID_Y && grid.x >= num_router_cores,
+            "fused_experts: router_weight needs a free grid row below its {}x{} grid for {} router cores, got "
+            "num_experts {} on a {}x{} grid",
             GRID_X,
             GRID_Y,
             num_router_cores,
@@ -783,8 +790,12 @@ ProgramDescriptor build_program_descriptor(
     // reuses it for the kOutTilesPerCore down-matmul tiles, so it is sized for whichever is larger. The
     // DEST tile the matmul produces has in0's face_r_dim (== the input tile's), so a pack writes
     // input_tile_hw datums per tile -- tiny at tiny input heights, full-sized at 32.
-    const tt::DataFormat mm_df = expert_custom_mm ? tt::DataFormat::Float16_b : tt::DataFormat::Float32;
-    const uint32_t mm_tile_bytes = input_tile_hw * (expert_custom_mm ? 2u : 4u);
+    // The Wormhole custom_mm keeps no split accumulators, so it accumulates in an fp32 DEST like matmul_tiles (a 16-bit
+    // DEST over K = 192 tiles inflated the output ~16%); Blackhole's split-acc finalize needs the 16-bit one.
+    const bool custom_mm_fp32_dest = expert_custom_mm && device->arch() == tt::ARCH::WORMHOLE_B0;
+    const bool fp32_mm = !expert_custom_mm || custom_mm_fp32_dest;
+    const tt::DataFormat mm_df = fp32_mm ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b;
+    const uint32_t mm_tile_bytes = input_tile_hw * (fp32_mm ? 4u : 2u);
     // Serial down block: serial_out_tiles (2S) tiles -- the core's S adjacent 64-column H slices in one DEST block.
     const uint32_t serial_out_tiles = parallel_experts ? kOutTilesPerCore : shards_per_core * kOutTilesPerCore;
     const uint32_t mm_cb_bytes = std::max(2u * swiglu_tiles_per_core, serial_out_tiles) * mm_tile_bytes;
@@ -959,7 +970,7 @@ ProgramDescriptor build_program_descriptor(
     // multiplies the whole K=H at ~14 us per expert (32-row tiles at TP8): ~60% of the op.
     // TT_FUSED_EXPERTS_KSPLIT=1 turns it off; a number caps it.
     uint32_t kspl = 1u;
-    if (!parallel_experts && persistent == nullptr && all_reduce == nullptr && !shared_slot && num_producers > 0u &&
+    if (!parallel_experts && persistent == nullptr && all_reduce == nullptr && num_producers > 0u &&
         swiglu_tiles_per_core == 1u) {
         kspl = serial_cores / num_producers;
         if (const char* env = std::getenv("TT_FUSED_EXPERTS_KSPLIT")) {
@@ -1327,6 +1338,9 @@ ProgramDescriptor build_program_descriptor(
 
     // The gate_up K-split's partials on a producer (see kspl): two expert slots of kspl - 1 [gate | up] fp32 parts.
     constexpr uint32_t cb_kpart = CBIndex::c_24;
+    // A helper's own partial on its way out (cb_mm is the compute's down-phase staging, which a later block's helper
+    // send would otherwise race for).
+    constexpr uint32_t cb_ksend = CBIndex::c_25;
     constexpr uint32_t sem_kpart_id = 7;
     constexpr uint32_t sem_kfree_id = 8;
     if (kspl > 1u) {
@@ -1335,6 +1349,16 @@ ProgramDescriptor build_program_descriptor(
             .core_ranges = all_cores,
             .format_descriptors = {{CBFormatDescriptor{
                 .buffer_index = cb_kpart,
+                .data_format = mm_df,
+                .page_size = mm_tile_bytes,
+                .tile = input_tile_desc,
+            }}},
+        });
+        desc.cbs.push_back(CBDescriptor{
+            .total_size = 2u * 2u * swiglu_tiles_per_core * mm_tile_bytes,
+            .core_ranges = all_cores,
+            .format_descriptors = {{CBFormatDescriptor{
+                .buffer_index = cb_ksend,
                 .data_format = mm_df,
                 .page_size = mm_tile_bytes,
                 .tile = input_tile_desc,
@@ -1494,13 +1518,14 @@ ProgramDescriptor build_program_descriptor(
                 .tile = input_tile_desc,
             }}},
         });
+        const uint32_t rout_tile_bytes = router_precise ? 2u * router_score_tile_bytes : router_score_tile_bytes;
         desc.cbs.push_back(CBDescriptor{
-            .total_size = 2u * router_max_tiles * router_score_tile_bytes,
+            .total_size = 2u * router_max_tiles * rout_tile_bytes,
             .core_ranges = router_cores,
             .format_descriptors = {{CBFormatDescriptor{
                 .buffer_index = cb_rout,
-                .data_format = tt::DataFormat::Float16_b,
-                .page_size = router_score_tile_bytes,
+                .data_format = router_precise ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b,
+                .page_size = rout_tile_bytes,
                 .tile = input_tile_desc,
             }}},
         });
@@ -2184,7 +2209,7 @@ ProgramDescriptor build_program_descriptor(
     }
     compute_desc.config = ComputeConfigDescriptor{
         .math_fidelity = expert_custom_mm ? MathFidelity::LoFi : tile_mm_fidelity,
-        .fp32_dest_acc_en = !expert_custom_mm,
+        .fp32_dest_acc_en = fp32_mm,
     };
     if (expert_custom_mm) {
         compute_desc.defines.emplace_back("FE_CUSTOM_MM", "1");
@@ -2571,10 +2596,17 @@ ProgramDescriptor build_program_descriptor(
         router_compute_desc.compile_time_args = {
             cb_rin, k_tiles, cb_rw, cb_rbias, router_tiles, cb_rout, num_router_cores, router_piece_tiles};
         // custom_mm, as in matmul_decode: LoFi only, and its split_acc finalization assumes a 16-bit DEST.
+        // router_precise: HiFi4 and an fp32 DEST (see its definition).
         router_compute_desc.config = ComputeConfigDescriptor{
-            .math_fidelity = MathFidelity::LoFi,
-            .fp32_dest_acc_en = false,
+            .math_fidelity = router_precise ? MathFidelity::HiFi4 : MathFidelity::LoFi,
+            .fp32_dest_acc_en = router_precise,
         };
+        if (router_precise) {
+            router_reader_desc.defines.emplace_back("FE_ROUTER_FP32_OUT", "1");
+        }
+        if (operation_attributes.router_sigmoid) {
+            router_compute_desc.defines.emplace_back("FE_ROUTER_SIGMOID", "1");
+        }
 
         const auto merge_noc = device->worker_core_from_logical_core(ids_sender);
         for (uint32_t c = 0; c < num_router_cores; ++c) {
@@ -3053,6 +3085,7 @@ ProgramDescriptor build_program_descriptor(
         kernel.defines.emplace_back("FE_KSPLIT", std::to_string(kspl) + "u");
         kernel.defines.emplace_back("FE_CB_KPART", std::to_string(static_cast<uint32_t>(cb_kpart)));
         kernel.defines.emplace_back("FE_CB_MM", std::to_string(static_cast<uint32_t>(cb_mm)));
+        kernel.defines.emplace_back("FE_CB_KSEND", std::to_string(static_cast<uint32_t>(cb_ksend)));
         kernel.defines.emplace_back("FE_SEM_KPART", std::to_string(sem_kpart_id));
         kernel.defines.emplace_back("FE_SEM_KFREE", std::to_string(sem_kfree_id));
         kernel.defines.emplace_back("FE_GROUP_EXPERTS", std::to_string(group_experts) + "u");

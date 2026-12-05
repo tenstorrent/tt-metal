@@ -270,8 +270,10 @@ def row_tile_mem(ctx, d: int) -> ttnn.MemoryConfig:
 
 
 def to_row(ctx, t: ttnn.Tensor) -> ttnn.Tensor:
-    """Row 0 of a [1, 1, 32, D] TILE tensor (any memory) -> the residual row layout."""
+    """Row 0 of a [1, 1, 32, D] TILE tensor (any memory), or a [1, 1, 1, D] ROW_MAJOR row -> the residual row layout."""
     d = t.shape[-1]
+    if t.layout == RM and t.shape[-2] == 1:
+        return ttnn.to_memory_config(t, row_mem(ctx, d))
     if t.memory_config().is_sharded():
         t = ttnn.to_memory_config(t, DRAM)
     r = ttnn.to_layout(ttnn.slice(t, (0, 0, 0, 0), (1, 1, 1, d)), RM, memory_config=DRAM)

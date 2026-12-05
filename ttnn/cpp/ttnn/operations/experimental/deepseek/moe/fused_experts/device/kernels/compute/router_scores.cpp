@@ -98,6 +98,13 @@ void kernel_main() {
         }
         custom_mm_block_uninit<layout>(cb_rout_id);
 
+#ifdef FE_ROUTER_SIGMOID
+        // score = sigmoid(logit) (DeepSeek V3 / GLM); the whole tile, the rows past the 1x32 ones are never packed.
+        sigmoid_tile_init();
+        for (uint32_t n = 0; n < n_tiles; ++n) {
+            sigmoid_tile(n);
+        }
+#else
         softplus_tile_init();
         for (uint32_t n = 0; n < n_tiles; ++n) {
             MATH(SFPU_UNARY_CALL(
@@ -121,6 +128,7 @@ void kernel_main() {
                 n,
                 VectorMode::R));
         }
+#endif
 
         add_binary_tile_init();
         for (uint32_t n = 0; n < n_tiles; ++n) {
