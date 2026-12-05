@@ -64,6 +64,8 @@ def main():
             "c8192_cs64": (8192, dict(consts=False, chunk_size=64)),
             "ours_c8192": (8192, dict(ours=True)),  # tt/gdn_chunk.py (Opts.gdn_fp32_state)
             "ours_c1024": (1024, dict(ours=True)),
+            "oursF_c8192": (8192, dict(ours="fused")),  # GdnChunkFp32.run_fused (one program, prep -> L1)
+            "oursF_c1024": (1024, dict(ours="fused")),
         }
         gdnc = None
         for name, (CL, kw) in V.items():
@@ -90,7 +92,7 @@ def main():
                     if use_c:
                         kw.update(eye=consts[0], tril=consts[1], ones=consts[2], masks=consts[3])
                     if ours:
-                        o, S1 = gdnc.run(q, k, v, g, b, S, consts)
+                        o, S1 = (gdnc.run_fused if ours == "fused" else gdnc.run)(q, k, v, g, b, S, consts)
                     else:
                         o, S1 = T.chunk_gated_delta_rule(q, k, v, g, b, scale=128**-0.5, initial_state=S,
                                                      output_final_state=True, chunk_size=cs, output_head_major=True,
@@ -119,14 +121,16 @@ def main():
             args += [up(d[n][sl][None].contiguous(), ttnn.float32) for n in ("g", "beta")]
             S = up(torch.zeros(1, 8, 128, 128), ttnn.float32)
             o1, f1 = gdnc.run(*args, S, consts)
+            o3, f3 = gdnc.run_fused(*args, S, consts)
             o2, f2 = T.chunk_gated_delta_rule(*args, scale=128**-0.5, initial_state=S, output_final_state=True,
                                               chunk_size=32, output_head_major=True, eye=consts[0], tril=consts[1],
                                               ones=consts[2], masks=consts[3])  # fmt: skip
             h = lambda t: ttnn.to_torch(ttnn.get_device_tensors(t)[0]).float()  # noqa: E731
-            r = dict(o=rel(h(o1), h(o2)), S=rel(h(f1), h(f2)))
+            r = dict(o=rel(h(o1), h(o2)), S=rel(h(f1), h(f2)), oF=rel(h(o3), h(o1)), SF=rel(h(f3), h(f1)))
+            print(f"one 2048 call, ours fused vs ours phased: o rel {r['oF']:.2e}, S rel {r['SF']:.2e}")
             print(f"one 2048 call, ours vs stock: o rel {r['o']:.2e}, S rel {r['S']:.2e}")
             res["ours_vs_stock_2048"] = r
-            ok = r["o"] < 1e-2
+            ok = r["o"] < 1e-2 and r["oF"] < 1e-2 and r["SF"] < 1e-2
             # padded call as prefill.py makes it: S = 1500 valid rows of 2048, g / beta zero past S, and g / beta
             # sliced from a 32-wide tensor (prefill: a = ab[..., 0:8]) so their tile padding holds other values
             Sv, Sp = 1500, 2048
@@ -149,11 +153,13 @@ def main():
                                                   chunk_size=32, output_head_major=True, eye=consts[0],
                                                   tril=consts[1], ones=consts[2], masks=consts[3])  # fmt: skip
                 o1h, o2h = h(o1).reshape(8, Sp, 128)[:, :Sv], h(o2).reshape(8, Sp, 128)[:, :Sv]
-                r = dict(dlm1=rd, o=rel(o1h, o2h), S=rel(h(f1), h(f2)))
+                o3, f3 = gdnc.run_fused(*args, S, consts)
+                o3h = h(o3).reshape(8, Sp, 128)[:, :Sv]
+                r = dict(dlm1=rd, o=rel(o1h, o2h), S=rel(h(f1), h(f2)), oF=rel(o3h, o1h), SF=rel(h(f3), h(f1)))
                 print(f"padded {Sv}/{Sp} garbage pad {garbage}: dlm1 rel vs torch {rd:.2e}, ours vs stock o rel "
-                      f"{r['o']:.2e}, S rel {r['S']:.2e}")  # fmt: skip
+                      f"{r['o']:.2e}, S rel {r['S']:.2e}; fused vs phased o rel {r['oF']:.2e}, S rel {r['SF']:.2e}")  # fmt: skip
                 res[f"padded_garbage{int(garbage)}"] = r
-                ok = ok and r["o"] < 1e-2 and rd < 1e-4
+                ok = ok and r["o"] < 1e-2 and rd < 1e-4 and r["oF"] < 1e-2 and r["SF"] < 1e-2
             print("PASS" if ok else "FAIL")
     finally:
         close_mesh(mesh)

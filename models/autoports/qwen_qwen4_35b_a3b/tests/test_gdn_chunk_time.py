@@ -64,6 +64,7 @@ def main():
             res["stock fused"] = timed(lambda: T.chunk_gated_delta_rule(q, k, v, g, b, **kw))
             res["stock phased"] = timed(lambda: T.chunk_gated_delta_rule(q, k, v, g, b, program_config=ph(), **kw))
             res["ours total"] = timed(lambda: gdnc.run(q, k, v, g, b, S0, consts))
+            res["ours fused"] = timed(lambda: gdnc.run_fused(q, k, v, g, b, S0, consts))
             prep = lambda: _T.chunk_gdn_prep(q, k, v, g, b, eye, tril, ones, masks, chunk_size=C, v_flat=True,  # noqa: E731
                                              HV=BH, qk_norm=True, scale=K**-0.5, qk_flat=True, Hk=HK)  # fmt: skip
             res["ours: prep prim"] = timed(prep)

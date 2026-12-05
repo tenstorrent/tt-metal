@@ -50,6 +50,7 @@ class GdnChunkFp32:
         self.cores = [(h, v, ttnn.CoreCoord((h % hpr) * NV + v, h // hpr)) for h in range(BH) for v in range(NV)]
         self.crs = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for _, _, c in self.cores])
         self.eyes = {}  # NC -> [BH, NC, 32, 32] identity tiles (fp32)
+        self._fgeo = {}  # NC -> fused geometry (run_fused)
 
     def _eye(self, NC):
         if NC not in self.eyes:
@@ -131,3 +132,168 @@ class GdnChunkFp32:
             cbs=cbs,
         )  # fmt: skip
         ttnn.generic_op(ins + [o, fs], prog)
+
+    # ------------------------------------------------------------------------------------------------ fused
+    # The op's FUSED program (chunk_gdn_fused_program_factory.cpp create_descriptor, mirrored 1:1) with our kernels:
+    # producer cores run prep and hand v_beta / nkd / q_decay / intra / k_dec_t / dl / t_inv to the receiver cores'
+    # L1 (no DRAM round trip); prep packs dl - 1 (GDN_DL_MINUS_ONE) and the scan adds ((dl - 1) I) @ S + kdec^T v_new
+    # onto the fp32 state in place. Geometry, placement and producer map from the op's own bound helpers.
+    def _fused_geometry(self, NC):
+        if NC in self._fgeo:
+            return self._fgeo[NC]
+        gx, gy, Vt = self.gx, self.gy, self.Vt
+        nv, np_, placement, nbuf, _, _, _, pnum = _T.chunk_gdn_fused_geometry(gx, gy, BH, NC, Vt)
+        if nv == 0:
+            self._fgeo[NC] = None
+            return None
+        rcv, prod = _T.chunk_gdn_fused_placement(gx, gy, BH, nv, np_, placement)
+        if placement == 2:
+            nph = _T.chunk_gdn_fused_pool_home_producers(gx, gy, BH, nv, np_)
+            num, den = pnum, np_
+        else:
+            nph, num, den = np_, 0, 1
+        P = len(prod)
+        nx = P - BH * nph
+        if nx == 0:
+            num, den = 0, 1
+        items, _owner = _T.chunk_gdn_fused_item_map(BH, NC, nph, nx, num, den)
+        assert sum(len(i) for i in items) == BH * NC, "fused map does not cover every (head, chunk) once"
+        n_init = [0] * BH
+        mask_words = (BH + 31) // 32
+        head_mask = [[0] * mask_words for _ in range(P)]
+        for p in range(P):
+            for h in sorted({h for h, _c in items[p]}):
+                head_mask[p][h // 32] |= 1 << (h % 32)
+                n_init[h] += 1
+        geo = dict(nv=nv, nbuf=nbuf, rcv=rcv, prod=prod, nph=nph, nx=nx, num=num, den=den, items=items,
+                   n_init=n_init, head_mask=head_mask)  # fmt: skip
+        self._fgeo[NC] = geo
+        return geo
+
+    def _xy(self, x, y):
+        c = self.mesh.worker_core_from_logical_core(ttnn.CoreCoord(x, y))
+        assert c.x < 256 and c.y < 256
+        return int(c.x) | (int(c.y) << 8)
+
+    def run_fused(self, q, k, v, g, beta, S0, consts=None):
+        """as run(), one program (the op's fused structure); falls back to run() when no fused geometry fits"""
+        Sp = q.shape[-2]
+        NC = Sp // C
+        geo = self._fused_geometry(NC)
+        if geo is None:
+            return self.run(q, k, v, g, beta, S0, consts)
+        s0 = ttnn.reshape(S0, (BH, K, V))
+        o = ttnn.empty([BH, NC * C, V], ttnn.float32, ttnn.TILE_LAYOUT, self.mesh, ttnn.DRAM_MEMORY_CONFIG)
+        fs = ttnn.empty([BH, K, V], ttnn.float32, ttnn.TILE_LAYOUT, self.mesh, ttnn.DRAM_MEMORY_CONFIG)
+        ttnn.generic_op([q, k, v, g, beta, s0, o, fs], self._fused_program(geo, NC, Sp, q, k, v, g, beta, s0, o, fs))
+        return o, ttnn.reshape(fs, (1, BH, K, V))
+
+    def _fused_program(self, geo, NC, Sp, q, k, v, g, beta, s0, o, fs):
+        Ct, Kt, Vt = 1, K // 32, self.Vt
+        NV, nbuf = geo["nv"], geo["nbuf"]
+        Vtl = Vt // NV
+        cc, ck, cv, kc = Ct * Ct, Ct * Kt, Ct * Vt, Kt * Ct
+        cvl, kvl = Ct * Vtl, Kt * Vtl
+        rcv = [ttnn.CoreCoord(x, y) for x, y in geo["rcv"]]
+        prod = [ttnn.CoreCoord(x, y) for x, y in geo["prod"]]
+        P, R = len(prod), len(rcv)
+        crs = lambda cs: ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in cs])  # noqa: E731
+        rcv_set, prod_set, union_set = crs(rcv), crs(prod), crs(rcv + prod)
+        f32, bf16 = ttnn.float32, ttnn.bfloat16
+        tsz = {f32: 4096, bf16: 2048}
+        cbs = []
+
+        def add_cb(on, idx, n, nb=1, fmt=f32):
+            cbs.append(ttnn.CBDescriptor(total_size=n * nb * tsz[fmt], core_ranges=on, format_descriptors=[
+                ttnn.CBFormatDescriptor(buffer_index=idx, data_format=fmt, page_size=tsz[fmt])]))  # fmt: skip
+
+        # (1) the 7 hand-off CBs + u (masks + credit words) on the union: same base address on both sides
+        for idx, n in ((CB_VBETA, cv), (CB_NKD, ck), (CB_QDECAY, ck), (CB_INTRA, cc), (CB_KDEC, kc), (CB_DL, 1),
+                       (CB_TINV, cc)):  # fmt: skip
+            add_cb(union_set, idx, n, nbuf)
+        CB_U, MASK_TILES = 17, 3
+        credit_off = MASK_TILES * 4096
+        add_cb(union_set, CB_U, MASK_TILES + 1)
+        # (2) prep CBs on the producers (the factory's sizes)
+        for idx, n, nb, fmt in ((0, ck, 2, bf16), (1, ck, 2, bf16), (2, cv, 2, bf16), (3, Ct, 2, f32), (4, Ct, 2, f32),
+                                (5, cc, 1, f32), (6, cc, 1, f32), (7, cc, 1, f32), (8, 1, 1, f32), (9, Ct, 1, f32),
+                                (10, Ct, 1, f32), (11, Ct + 1, 1, f32), (12, cc, 1, f32), (15, ck, 1, f32),
+                                (16, ck, 1, f32), (21, 1, 1, f32), (23, 1, 1, f32), (25, ck, 1, f32), (26, ck, 1, f32),
+                                (27, 1, 1, f32), (28, Ct, 1, f32), (29, 1, 1, f32), (30, cc, 1, f32),
+                                (31, 1, 1, f32)):  # fmt: skip
+            add_cb(prod_set, idx, n, nb, fmt)
+        # (3) scan CBs on the receivers at the V-slice width
+        for idx, n, nb in ((CB_S, kvl, 1), (CB_VNEW, cvl, 1), (CB_OUT, cvl, 2), (CB_S2, kvl, 1), (CB_OINTER, cvl, 1),
+                           (CB_FINAL, kvl, 1), (CB_EYE, 1, 1), (CB_S3, kvl, 1)):  # fmt: skip
+            add_cb(rcv_set, idx, n, nb)
+        SEM_READY, SEM_INIT, SEM_VALID = 0, 1, 2
+        sems = [ttnn.SemaphoreDescriptor(id=i, core_type=ttnn.CoreType.Worker, core_ranges=union_set, initial_value=0)
+                for i in range(SEM_VALID + nbuf)]  # fmt: skip
+        TAG = 0x47444E00 | 1
+        acc = lambda t: list(ttnn.TensorAccessorArgs(t).get_compile_time_args())  # noqa: E731
+        bits = lambda f: int(torch.tensor([f], dtype=torch.float32).view(torch.int32).item()) & 0xFFFFFFFF  # noqa: E731
+        prep_reader_ct = [Ct, Kt, Vt] + acc(q) + acc(k) + acc(v) + acc(g) + acc(beta) + [1, 1]
+        prep_compute_ct = [Ct, Kt, Vt, 1, bits(K**-0.5), bits(1e-6)]
+        fused_writer_ct = [Ct, Kt, Vt, SEM_VALID, SEM_INIT, nbuf, NV, CB_U, credit_off, 1, 0, TAG]
+        ct_scan = [Ct, Kt, Vtl, Vt]
+        receiver_ct = ct_scan + acc(s0) + [SEM_READY, SEM_VALID, SEM_INIT, CB_U, credit_off, nbuf, TAG]
+        scan_writer_ct = ct_scan + acc(o) + acc(fs)
+        # common runtime args: the producers' coords (receiver reader), per head the multicast rectangle + receivers
+        # (fused writer; the writer is on NOC_1 on Blackhole: rectangle from bottom-right to top-left)
+        producer_table = [0] * ((P + 1) // 2)
+        for p, c in enumerate(prod):
+            producer_table[p // 2] |= self._xy(c.x, c.y) << (16 * (p % 2))
+        head_words = 1 + (NV + 1) // 2
+        head_table = [0] * (BH * head_words)
+        rr, rc, rw = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+        pr, pc, pw = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+        s0a, oa, fsa = s0.buffer_address(), o.buffer_address(), fs.buffer_address()
+        for h in range(BH):
+            cs = rcv[h * NV : (h + 1) * NV]
+            tl = (min(c.x for c in cs), min(c.y for c in cs))
+            br = (max(c.x for c in cs), max(c.y for c in cs))
+            assert (br[0] - tl[0] + 1) * (br[1] - tl[1] + 1) == NV, "head receivers not a dense rectangle"
+            head_table[h * head_words] = self._xy(*br) | (self._xy(*tl) << 16)
+            for vv, c in enumerate(cs):
+                head_table[h * head_words + 1 + vv // 2] |= self._xy(c.x, c.y) << (16 * (vv % 2))
+                rr[c.x][c.y] = [h, vv, NC, s0a, geo["n_init"][h], 5400, BH, geo["nph"], geo["nx"], geo["num"],
+                                geo["den"], 0]  # fmt: skip
+                rc[c.x][c.y] = [NC]
+                rw[c.x][c.y] = [h, vv, NC, oa, fsa]
+        addrs = [t.buffer_address() for t in (q, k, v, g, beta)]
+        for p, c in enumerate(prod):
+            its = geo["items"][p]
+            n = len(its)
+            cfirst = its[0][1] if n else 0
+            pr[c.x][c.y] = [p, n] + addrs + [NC, BH, HK, BH, cfirst * 4050, geo["nph"], geo["nx"], geo["num"],
+                                             geo["den"], Sp, 4096, 4096, 0]  # fmt: skip
+            pc[c.x][c.y] = [n]
+            pw[c.x][c.y] = [p, n, BH, NC, geo["nph"], geo["nx"], geo["num"], geo["den"]] + geo["head_mask"][p]
+        hifi4 = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True,
+                                             math_approx_mode=False, dst_full_sync_en=False)  # fmt: skip
+        Os = ttnn._ttnn.operations.experimental.fabric_mux.KernelBuildOptLevel.Os
+
+        def kd(src, on, cta, rta, cfg, defines=(), crt=None, opt=None):
+            kw = dict(kernel_source=inline_source(os.path.join(KDIR, src)),
+                      source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE, core_ranges=on, compile_time_args=cta,
+                      defines=list(defines), runtime_args=rta, config=cfg)  # fmt: skip
+            if crt is not None:
+                kw["common_runtime_args"] = crt
+            if opt is not None:
+                kw["opt_level"] = opt
+            return ttnn.KernelDescriptor(**kw)
+
+        kernels = [
+            kd("dataflow/reader_chunk_gdn_prep.cpp", prod_set, prep_reader_ct, pr, ttnn.ReaderConfigDescriptor(),
+               [("GDN_FUSED_PRODUCER", "1")], opt=Os),
+            kd("compute/chunk_gdn_prep.cpp", prod_set, prep_compute_ct, pc, hifi4,
+               [("GDN_HOIST_RECONFIG", "1"), ("GDN_DL_MINUS_ONE", "1")]),
+            kd("dataflow/writer_chunk_gdn_fused.cpp", prod_set, fused_writer_ct, pw, ttnn.WriterConfigDescriptor(),
+               crt=head_table),
+            kd("dataflow/reader_chunk_gdn_scan.cpp", rcv_set, receiver_ct, rr, ttnn.ReaderConfigDescriptor(),
+               [("GDN_FUSED_RECEIVER", "1")], crt=producer_table),
+            kd("compute/chunk_gdn_scan.cpp", rcv_set, ct_scan, rc, hifi4),
+            kd("dataflow/writer_chunk_gdn_scan.cpp", rcv_set, scan_writer_ct, rw, ttnn.WriterConfigDescriptor()),
+        ]  # fmt: skip
+        assert len(prod) == P and len(rcv) == R
+        return ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs)

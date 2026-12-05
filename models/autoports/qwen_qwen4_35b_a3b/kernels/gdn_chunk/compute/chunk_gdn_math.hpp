@@ -3,7 +3,7 @@
 // qwen4 copy of ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/kernels (the phased scan),
 // with the state update in fp32: S += ((dl - 1) I) @ S + kdec^T @ v_new packed with L1 accumulation in place
 // (the stock (dl I) @ S cut S and dl to TF32 every chunk; tt/gdn_chunk.py, doc/PREFILL.md). The dl input is
-// (dl - 1) I, made by tt/gdn_chunk.py from g.
+// (dl - 1) I: made by tt/gdn_chunk.py from g (phased), or packed by prep under GDN_DL_MINUS_ONE (fused).
 //
 // Shared math functions for the chunk_gdn prep and scan compute kernels.
 // The kernel .cpp files are calling prep_chunk / scan_step below. CB ids are passed in as plain
@@ -238,6 +238,13 @@ inline void decay_all(
         if (i + 1 == Ct) {
             mul_binary_tile_init();
             sfpu_mul_dst(1, 3, 2);  // dl = decayfac_i * decay_exp_i = exp(g_sum)
+#ifdef GDN_DL_MINUS_ONE
+            // qwen4: the scan adds ((dl - 1) I) @ S to the fp32 state in place, so prep packs dl - 1, formed in fp32
+            // DST (dl near 1 on slow heads: the matrix engine's TF32 operands keep relative precision only on the
+            // small difference). Set by tt/gdn_chunk.py's fused program; the phased path forms it from g instead.
+            binop_with_scalar_tile_init();
+            add_unary_tile(2, 0xBF800000u);  // -1.0f
+#endif
         }
         tile_regs_commit();
         tile_regs_wait();

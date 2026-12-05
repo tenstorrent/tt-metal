@@ -96,6 +96,8 @@ class Opts:
         # the stock op's TF32 state decay drifts over long prompts (doc/PREFILL.md). On by default since the a1 rescore:
         # long KL 0.0576 -> 0.0177, top-1 87.6 -> 89.3 %, code unchanged; 32K +0.22 s. QWEN4_PF_OPTS=gdn_fp32_state=0 reverts
         self.gdn_fp32_state = True
+        # gdn_fp32_state as one program (the op's fused structure with our kernels, GdnChunkFp32.run_fused); opt-in
+        self.gdn_fused = False
         self.topology = ttnn.Topology.Linear
         for k, v in kw.items():
             assert hasattr(self, k), k
@@ -482,7 +484,11 @@ class Prefill:
 
             self.gdnc = GdnChunkFp32(self.mesh)
         gdn_rule = (
-            (lambda *t, **kw: self.gdnc.run(*t[:5], cs["S"], self.consts))
+            (
+                lambda *t, **kw: (self.gdnc.run_fused if self.o.gdn_fused else self.gdnc.run)(
+                    *t[:5], cs["S"], self.consts
+                )
+            )
             if self.o.gdn_fp32_state
             else ttnn.transformer.chunk_gated_delta_rule
         )
