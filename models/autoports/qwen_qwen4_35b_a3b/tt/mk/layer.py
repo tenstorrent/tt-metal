@@ -690,9 +690,11 @@ def build_qsa_layer(mesh, lw: QsaLayerWeights, B: int, stream: GrStream, qsa_t: 
     nmin = max(B, int(os.environ.get("QMK_QSA_MIN_CORES", 23)))  # QsaMk: at least one core per batch row
     if qsa_cores is None and len(cores) < nmin:
         cores = cores + b.rect_idle_cores([PRODUCER] + lanes + cores + rcores)[: nmin - len(cores)]
-    need = qsa_cores if qsa_cores is not None else nmin
+    # the hard minimum: QsaMk's one core per batch row (QMK_QSA_MIN_CORES is a wish: 64 = every core there is)
+    need = qsa_cores if qsa_cores is not None else B
     if len(cores) < need:
         raise ValueError(f"B={B}: {len(cores)} QSA cores (free + rect idle), needs {need}")
+    cores = cores[:64]
     # x split (XL1 ncores): the fp32 x [tr, 3200] over the first K QSA cores (100 tiles / K each, same address); the
     # lockstep L1 of x is 1/K (TR 32: 400 -> 20 KB per core)
     K = int(os.environ.get("QMK_QSA_XSPLIT", 0)) or (1 if tr <= 4 else 10 if tr <= 16 else 20)
