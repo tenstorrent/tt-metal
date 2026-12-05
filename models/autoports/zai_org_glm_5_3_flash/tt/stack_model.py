@@ -1725,12 +1725,7 @@ class StackBackend(ModelBackend):
             if not (0 <= src < rows and 0 <= dst < rows):
                 raise ValueError(f"DSA state copy {src} -> {dst}: a per-slot store of {rows} rows")
             n = _pages(t) // rows
-            units = None if upto is None else -(-int(upto) // self.DSA_UNIT)
-            if units is not None and kv.extra.get("dsa_shard") is not None:
-                # the sharded store holds a slot's LOCAL units: chip r owns ceil((U - r) / C) of [0, U); every chip
-                # copies the same ceil(U / C) (one program; the extra unit's rows are never selected)
-                units = -(-units // kv.extra["dsa_shard"][0])
-            m = n if units is None or not paged else min(n, units * 4)
+            m = self._dsa_move_tiles(kv, n, paged, None if upto is None else -(-int(upto) // self.DSA_UNIT))
             if m:
                 addr = int(t.buffer_address())
                 ops.append((1, addr, src * n, addr, dst * n, m, _pages_bytes(t), 0))
@@ -2060,16 +2055,29 @@ class StackBackend(ModelBackend):
         kv.extra["dsa_stage"] = ttnn.zeros((n, 1, 32, 32), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
                                            device=self.mesh, memory_config=DRAM)  # fmt: skip
 
+    def _dsa_move_tiles(self, kv: StackCache, per: int, paged: bool, units: Optional[int]) -> int:
+        """tiles of one slot's rows of a DSA tensor that a copy moves on every chip (per = the slot's tiles per chip;
+        _dsa_ops, the host export / import, the state snapshot): the whole slot, except a unit-paged store with `units`
+        set -- its first `units` units, which under GLM53_DSA_SHARD (unit u on chip u % C, local unit u // C) are the
+        first ceil(units / C) LOCAL units of every chip (chip r owns ceil((units - r) / C); the one unit past them on
+        some chips is never selected, as past a blob's units)"""
+        if not paged or units is None:
+            return int(per)
+        shard = kv.extra.get("dsa_shard")
+        c = int(shard[0]) if shard is not None else 1
+        return min(int(per), self.DSA_TILES_PER_UNIT * -(-int(units) // c))
+
     def _dsa_rounds(self, kv: StackCache, slot: int, units: Optional[int]) -> list:
         """the copy plan of slot's DSA rows: rounds of [(key, tensor tile0, tiles, staging tile0)], each round filling at
-        most the staging buffer; a unit-paged tensor moves its first `units` units (None: every unit of the slot)"""
+        most the staging buffer; a unit-paged tensor moves its first `units` units (None: every unit of the slot;
+        _dsa_move_tiles)"""
         cap = int(kv.extra["dsa_stage"].padded_shape[0])
         rounds, cur, used = [], [], 0
         for key, t, rows, paged in self._dsa_tensors(kv):
             if not 0 <= slot < rows:
                 raise ValueError(f"DSA export of slot {slot}: {key} has {rows} rows")
             per = _pages(t) // rows
-            n = per if not paged or units is None else min(per, 4 * int(units))
+            n = self._dsa_move_tiles(kv, per, paged, units)
             off = 0
             while off < n:
                 take = min(n - off, cap - used)
@@ -2265,7 +2273,7 @@ class StackBackend(ModelBackend):
             ):
                 if C > 1:  # unit order -> this cache's local units; tiles per chip = the copy plan's count
                     per = _pages(t) // int(rows)
-                    local = per if units is None else min(per, tpu * int(units))
+                    local = self._dsa_move_tiles(kv, per, True, units)  # (= the copy plan's tiles per chip)
                     v = dsa_unit_order_to_chips(v, C, local, tpu)
             elif int(v.shape[0]) not in (1, C):
                 raise ValueError(f"DSA blob {key}: {int(v.shape[0])} chip rows for a cache of {C} chips")
@@ -3378,7 +3386,7 @@ class StackBackend(ModelBackend):
                 if not 0 <= slot < rows:
                     raise ValueError(f"DSA snapshot of slot {slot}: {key} has {rows} rows")
                 per = _pages(t) // rows
-                n = per if not paged or units is None else min(per, 4 * int(units))
+                n = self._dsa_move_tiles(kv, per, paged, units)
                 if used + n > cap:
                     self.counters["state_snapshot_too_big"] = self.counters.get("state_snapshot_too_big", 0) + 1
                     return None

@@ -964,9 +964,11 @@ def pool_compact(src, table, dst, n_units: int, bound, tpp: int = 4, ncores: int
 
 
 def latents_rm_bounded(cache, table, out, n_blocks: int, bound, ncores: int = 32):
-    """GLM53_PF_LAT_BOUND: out [1, 1, T_local, 512] bf16 ROW_MAJOR <- the visible local blocks of the paged bf16 TILE
-    latent cache (local block lb = page table[lb]; visible: lb < BPU x the device word `bound`), untilized; blocks are
-    strided over the cores. kernels/prefill/latent_rm_{reader,compute,writer}.cpp"""
+    """out [1, 1, n_blocks x BLOCK, 512] bf16 ROW_MAJOR <- block lb of a paged bf16 TILE latent store (its page
+    table[lb], BLOCK x 512 per page), untilized, for lb < BPU x the device word `bound` (rows past it are not written);
+    blocks are strided over the cores. Callers: GLM53_PF_LAT_BOUND (the slot's visible LOCAL blocks of the cache through
+    its local table) and GLM53_PF_LAT_FUSED (the all-gathered window through lat_g2l, bound = every unit).
+    kernels/prefill/latent_rm_{reader,compute,writer}.cpp"""
     assert cache.dtype == BF16, cache.dtype
     tile_bytes = 2048
     tpr, trows = KV_LORA_W // TILE, BLOCK // TILE
@@ -1217,7 +1219,8 @@ class SparseCtx:
         # (Lever B-q -- score every row against the LOCAL pools, exact candidate merge, sparse_sdpa over the local slice
         # with (m, l) partials and a 64-head reduce-scatter -- needs a sparse_sdpa that emits (m, l): an op change.)
         self.shard = tpp.shard
-        self.pool_loc = self.pool_g2l = self.lat_g2l = None
+        self.pool_loc = self.pool_g2l = self.lat_g2l = self.lat_units_w = None
+        self.lat_fused = False
         if self.shard is not None:
             assert self.gather, (
                 "GLM53_DSA_SHARD: the sparse prefill reads the cache through the owner-aware tables "
@@ -1233,6 +1236,15 @@ class SparseCtx:
                                                           ttnn.int32, ttnn.ROW_MAJOR_LAYOUT))  # fmt: skip
             self.lat_g2l = ar("lat_g2l", t, lambda: put(sm.gather_table(t // BLOCK, self.t_local // BLOCK, DSH.UNIT // BLOCK),
                                                         ttnn.int32, ttnn.ROW_MAJOR_LAYOUT))  # fmt: skip
+            # GLM53_PF_LAT_FUSED (default 1): latents_rm un-permutes AND untilizes the all-gathered window in one
+            # latents_rm_bounded pass (the gathered pages through lat_g2l, bound = the window's unit count: every block)
+            # instead of page_gather into a T-sized TILE staging buffer + to_layout: the same rows, one DRAM pass less
+            self.lat_fused = (tpp.latent_dtype == BF16 and tpp.ndev > 1
+                              and os.environ.get("GLM53_PF_LAT_FUSED", "1") == "1")  # fmt: skip
+            if self.lat_fused:
+                assert t % DSH.UNIT == 0, f"GLM53_PF_LAT_FUSED: window {t} is not a whole number of units"
+                self.lat_units_w = ar("lat_units_w", t, lambda: put(torch.tensor([t // DSH.UNIT], dtype=torch.int32),
+                                                                    ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT))  # fmt: skip
         # GLM53_PF_IX_GATHER_BOUND=1 (stage 2 of the visible-pool bound; with GLM53_PF_IX_BOUND=1, whose score reads only
         # the pool tiles < the chip's vis_cols word): paged_pools compacts / gathers / un-permutes only the visible units
         self.gather_bound = (self.shard is not None and os.environ.get("GLM53_PF_IX_GATHER_BOUND", "0") == "1"
@@ -1401,10 +1413,23 @@ class SparseCtx:
     def latents_rm(self, cache, ci: ChunkInputs):
         """gather mode: the slot's latent rows 0 .. T - 1 in TOKEN order (paged cache -> contiguous), [1, 1, T, 512] bf16
         ROW_MAJOR: sparse_sdpa's key store (ids = token positions), 32 MiB at T = 32K; the caller frees it"""
+        tpp_ = (BLOCK // TILE) * (512 // TILE)
+        if self.lat_fused:  # this chip's local blocks -> every chip's -> global order, untilized in the same pass
+            assert cache.dtype == BF16, cache.dtype
+            loc = ttnn.empty((1, 1, self.t_local, 512), dtype=BF16, layout=ttnn.TILE_LAYOUT, device=self.tpp.mesh,
+                             memory_config=DRAM)  # fmt: skip
+            page_gather(cache, ci.user_table, loc, self.t_local // BLOCK, tpp_)
+            g = self.tpp.gather(loc, True)  # [1, 1, C x local rows, 512], block r = chip r
+            ttnn.deallocate(loc)
+            out = ttnn.empty((1, 1, self.t, 512), dtype=BF16, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.tpp.mesh,
+                             memory_config=DRAM)  # fmt: skip
+            grid = self.tpp.mesh.compute_with_storage_grid_size()  # every worker core (the blocks stride over them)
+            latents_rm_bounded(g, self.lat_g2l, out, self.t // BLOCK, self.lat_units_w, ncores=grid.x * grid.y)
+            ttnn.deallocate(g)
+            return out
         # the TILE staging buffer is transient (every page written by the gather): no per-window resident 32 MiB at 32K
         buf = ttnn.empty((1, 1, self.t, 512), dtype=self.tpp.latent_dtype, layout=ttnn.TILE_LAYOUT, device=self.tpp.mesh,
                          memory_config=DRAM)  # fmt: skip
-        tpp_ = (BLOCK // TILE) * (512 // TILE)
         if (
             self.shard is not None
         ):  # this chip's local blocks (ci.user_table = its LOCAL table) -> every chip's -> global
