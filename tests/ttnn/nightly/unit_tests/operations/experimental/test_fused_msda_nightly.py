@@ -56,12 +56,10 @@ def test_fused_msda_v2_bevformer_pillar_shape(device):
     _v2_bevformer_pillar_shape(device)
 
 
-@pytest.mark.timeout(300)
 def test_fused_msda_v1_repeated_calls_hit_program_cache(device):
     _v1_program_cache(device, "l1")
 
 
-@pytest.mark.timeout(300)
 def test_fused_msda_v2_repeated_calls_hit_program_cache(device):
     _v2_program_cache(device, 4)
 
@@ -103,7 +101,6 @@ def test_fused_msda_untilize_and_split_heads_feeds_fused_msda(device):
     _untilize_and_split_heads_feeds_fused_msda(device)
 
 
-@pytest.mark.timeout(300)
 def test_fused_msda_untilize_and_split_heads_repeated_calls_hit_program_cache(device):
     _head_major_program_cache(device, "l1")
 
