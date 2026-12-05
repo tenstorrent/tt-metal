@@ -39,3 +39,15 @@ RULE-MYSTIC.txt in /home/smarton/fasth3/private/blur-mystic (pass line a-f, unch
 - Order o497 (08:34 PST) changes no step; a passing arm goes to sulphur without the user's yes.
 - Update 08:33 PST: as-served rows (task 1345's export, raw and as8) under each raw row: in post1352.sh `arms`.
 - Ledger: #7406 data folder /home/smarton/fasth3/data/t1352, #7407 results folder, both end 2026-12-12.
+
+## 09:42 PST: the resume runs by itself (follow1352.sh)
+
+- `follow1352.sh` runs detached from run 4879 (log and rc: `tt-project/state/runs/4879/follow1352.log`, `.rc`). It waits
+  for chain `a` (job 006 is its last) and its post steps. If plan clips are then missing, the last job ended by the clock
+  (exit 7) or a preempt and at least one clip was kept, it runs chain `b`: ONE more 600 s job (the task's third and
+  last, `T1352_CAP=3`), same plan, kept clips skipped. No new arm. Otherwise it does nothing and says why in its log.
+- The wake's probe: `tt-project/harness/bin/ttp detach --check tt-project/state/runs/4879/follow1352.rc`.
+- At the wake: read `follow1352.log`, `a.state`, `b.state`, the job folder's `done` / `stopped`, then
+  `/home/smarton/fasth3/private/blur-mystic-1352/TABLE.txt`. If `done` is missing but the arms' clips exist:
+  `FORCE=1 tt-project/harness/bin/fasth3-cpu bash tt-project/t1352/post1352.sh v1tm025 all` detached. Do NOT start a
+  fourth job: what is missing after three goes into the hand-off as not run.
