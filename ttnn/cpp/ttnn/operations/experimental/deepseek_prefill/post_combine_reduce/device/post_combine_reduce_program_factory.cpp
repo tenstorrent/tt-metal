@@ -139,11 +139,12 @@ tt::tt_metal::ProgramDescriptor PostCombineReduceProgramFactory::create_descript
     // c_0: the reader fetches all of a token's expert rows under one NoC barrier and double-buffers
     // tokens, so reads overlap compute instead of paying a round trip per row. Only when two tokens'
     // rows fit in C0_BATCH_BUDGET_BYTES; wider rows (DeepSeek/Kimi 7168 x 8 experts) keep streaming one
-    // expert at a time to hold the L1 footprint. Row-indexed combine also streams: the reader zeroes
-    // its single c_0 slot once so slots it skips stay finite.
+    // expert at a time to hold the L1 footprint. Row-indexed combine batches the same way: the reader
+    // zeroes all of c_0 once, so a slot it skips holds zeros or an earlier real row (finite) either way
+    // (GPT-OSS 2880 x 4 experts: 48 KB, two tokens deep).
     constexpr uint32_t C0_BATCH_BUDGET_BYTES = 64 * 1024;
     const uint32_t token_rows_bytes = num_experts * slice_cb_tiles * tile_size;
-    const bool batch_experts = !row_indexed && 2 * token_rows_bytes <= C0_BATCH_BUDGET_BYTES;
+    const bool batch_experts = 2 * token_rows_bytes <= C0_BATCH_BUDGET_BYTES;
     const uint32_t experts_per_batch = batch_experts ? num_experts : 1;
     uint32_t combine_cb_size = batch_experts ? 2 * token_rows_bytes : slice_cb_tiles * tile_size;
     desc.cbs.push_back(tt::tt_metal::CBDescriptor{
@@ -290,12 +291,16 @@ tt::tt_metal::ProgramDescriptor PostCombineReduceProgramFactory::create_descript
         experts_per_batch,
     };
     tt::tt_metal::TensorAccessorArgs(combine_buffer).append_to(reader_compile_time_args);
-    // Row-indexed combine: flag, skip row, index page size, then the index accessor (combine's as a placeholder).
+    // Row-indexed combine: flag, skip row, index page size, table rows, c_0 pages, then the index accessor
+    // (combine's as a placeholder).
     auto* row_index_buffer = row_indexed ? row_index_opt->buffer() : combine_buffer;
     reader_compile_time_args.push_back(static_cast<uint32_t>(row_indexed ? 1 : 0));
     reader_compile_time_args.push_back(operation_attributes.skip_row);
     reader_compile_time_args.push_back(row_index_aligned_page_size);
     reader_compile_time_args.push_back(row_indexed ? static_cast<uint32_t>(combine_output.padded_shape()[0]) : 0);
+    // c_0's page count, which the reader zeroes up front: with one expert batching keeps two slots although
+    // experts_per_batch is 1, so the depth cannot be inferred from experts_per_batch.
+    reader_compile_time_args.push_back(row_indexed ? combine_cb_size / tile_size : 0);
     tt::tt_metal::TensorAccessorArgs(row_index_buffer).append_to(reader_compile_time_args);
 
     // Compute compile-time args. The skip-mode toggle is appended last so the
