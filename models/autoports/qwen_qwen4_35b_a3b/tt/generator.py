@@ -273,6 +273,9 @@ class Qwen4Generator:
         self.zero_src = ttnn.from_torch(torch.zeros(1, 1, 32, 1024), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT,
                                         device=self.mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG,
                                         mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh))  # fmt: skip
+        # QSA tail remap scratch (QWEN4_TAIL_REMAP_DEV): same shape / layout as a layer's tail [32, 512] fp32 row-major
+        self.tail_tmp = ttnn.zeros([32, 512], dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.mesh,
+                                   memory_config=ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
         t1 = time.time()
         self.dram_gb["state"] = _dram_gb(self.mesh)
         from models.autoports.qwen_qwen4_35b_a3b.tt import weight_cache as WC
@@ -390,6 +393,7 @@ class Qwen4Generator:
             # vLLM's zero_kv_cache_blocks programs (before the first request; no request holds a block yet)
             self.zero_blocks([1])
             self._clear_tails([0])  # its program (QWEN4_CLEAR_TAIL_ON_ADMIT); slot 0 holds no request yet
+            self._remap_tails_dev(list(range(32)))  # its programs (QWEN4_TAIL_REMAP_DEV); identity: no change
             ttnn.synchronize_device(self.mesh)
         finally:
             if park:
@@ -611,6 +615,19 @@ class Qwen4Generator:
             self.timing["prefill_rows"] += 1
             self.timing["prefill_s"] += time.time() - t0
 
+    def _remap_tails_dev(self, remap):
+        """slot i's QSA tail row <- old slot remap[i]'s, every QSA layer, by device page copies (row = page, 2048 B):
+        tail -> scratch (all 32 rows), scratch -> tail (rows remapped); one table page each, programs warmed"""
+        if getattr(self, "_tail_id", None) is None:  # identity table, kept (allocated at the warm-up, before capture)
+            self._tail_id = self.copier.table(None, torch.tensor([[r, 0, r, 0] for r in range(32)]))
+        tid = self._tail_id
+        tp = self.copier.table(None, torch.tensor([[int(j), 0, i, 0] for i, j in enumerate(remap)]))
+        for L in QSA_LAYERS:
+            tail = self.state.qsa[L]["tail"]
+            self.copier.copy(tail, self.tail_tmp, tid, 2048, 2048, 2048)
+            self.copier.copy(self.tail_tmp, tail, tp, 2048, 2048, 2048)
+        ttnn.deallocate(tp[0])
+
     def _clear_tails(self, slots):
         """zero the QSA tail rows of `slots` in every QSA layer: a device page copy from the zero source (tail
         [32, 512] fp32 row-major DRAM: page = one slot row, 2048 B); one table page for up to 64 slots, so one
@@ -732,15 +749,18 @@ class Qwen4Generator:
                                    for L in lset]  # fmt: skip
                             self.copier.arena_table(key, GC.xfer_table(lay, None))
                         self.copier.multi(self.copier.tables[key], GC.bases(slot_a=src, slot_b=dst))
-        # QSA tails [32, 512] per layer (host RMW)
-        for L in QL:
-            tails = self.state.read_qsa(L, "tail")
-            new = []
-            for t in tails:
-                t = t.reshape(32, -1).clone()
-                t[:n] = t[torch.as_tensor(remap)]
-                new.append(t)
-            self.state.qsa_stage.write(self.state.qsa[L], "tail", new)
+        # QSA tails [32, 512] per layer
+        if os.environ.get("QWEN4_TAIL_REMAP_DEV", "0") == "1":
+            self._remap_tails_dev(remap)
+        else:  # host RMW (suspected of corrupting device state: gen_tailfix)
+            for L in QL:
+                tails = self.state.read_qsa(L, "tail")
+                new = []
+                for t in tails:
+                    t = t.reshape(32, -1).clone()
+                    t[:n] = t[torch.as_tensor(remap)]
+                    new.append(t)
+                self.state.qsa_stage.write(self.state.qsa[L], "tail", new)
         if getattr(self, "ple", None) is not None:
             self._ring_rmw(remap=(remap + list(range(n, self.B)))[: self.B])
         rows = self.state.decode.get(0)
