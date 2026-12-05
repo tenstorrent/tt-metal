@@ -108,3 +108,18 @@ def test_isin_empty_elements_rejects_unfit_out(out_dtype, out_shape, message, ex
 
     with expect_error(RuntimeError, message):
         ttnn.experimental.isin(elements, test_elements, out=out)
+
+
+# An empty test_elements matches nothing: every element is False, or True with invert.
+@pytest.mark.parametrize("layout", [ttnn.ROW_MAJOR_LAYOUT, ttnn.TILE_LAYOUT])
+@pytest.mark.parametrize("invert", [False, True])
+def test_isin_empty_test_elements(layout, invert, device):
+    elements = torch.randint(0, 10, (7,), dtype=torch.int32)
+    test_elements = torch.zeros((0,), dtype=torch.int32)
+    elements_ttnn = ttnn.from_torch(elements, device=device, dtype=ttnn.int32, layout=layout)
+    test_elements_ttnn = ttnn.from_torch(test_elements, device=device, dtype=ttnn.int32, layout=layout)
+
+    ttnn_result = ttnn.experimental.isin(elements_ttnn, test_elements_ttnn, invert=invert)
+
+    assert ttnn_result.dtype == ttnn.uint32
+    assert torch.equal(ttnn.to_torch(ttnn_result) != 0, torch.isin(elements, test_elements, invert=invert))
