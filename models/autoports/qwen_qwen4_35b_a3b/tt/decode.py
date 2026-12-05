@@ -48,7 +48,10 @@ from models.autoports.qwen_qwen4_35b_a3b.tt.weight_cache import PLE_LAYER, load_
 def glue_cores(mesh, B: int, tiny: bool = False):
     """the GR glue cores every layer program uses (the first free cores outside the producer and the AR lanes)"""
     probe = MkBuilder(mesh, batch=B, tiny=tiny)
-    return free_cores(probe, [PRODUCER] + [tuple(c) for c in DEFAULT_LANES])[: Layout(B).NG]
+    cores = free_cores(probe, [PRODUCER] + [tuple(c) for c in DEFAULT_LANES])[: Layout(B).NG]
+    if len(cores) != Layout(B).NG:
+        raise ValueError(f"B={B}: {len(cores)} free cores for {Layout(B).NG} GR glue cores")
+    return cores
 
 
 class _NoPool(dict):

@@ -395,7 +395,10 @@ def capture_experts(ctx, mesh, rpb, name, gu, dn, wdtype, ks=2):
 def _free_cores(b, n):
     used = set(b.rect_cores) | {c for cs in b.roles.values() for c in cs} | {PRODUCER}
     gx, gy = b.grid
-    return [(x, y) for x in range(gx) for y in range(gy) if (x, y) not in used][:n]
+    cores = [(x, y) for x in range(gx) for y in range(gy) if (x, y) not in used][:n]
+    if len(cores) != n:
+        raise ValueError(f"{len(cores)} free cores, needs {n}")
+    return cores
 
 
 def capture_gr(ctx, mesh, rpb, name, w, wdtype, batch):

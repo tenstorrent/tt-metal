@@ -151,6 +151,11 @@ class RouterSelect(Stage):
         self.P = self.parts_req or next(p for p in (16, 8, 4, 2, 1) if B * p <= W or p == 1)
         if self.P > 1 and B * self.P > W:
             raise ValueError(f"{self.name}: {B} rows x {self.P} parts > {W} workers")
+        # every row has an owner (P = 1: worker w takes rows w, w + W, ...; P > 1: row w // P): fewer workers is
+        # slower, never a row nobody selects
+        rows = set(range(B)) if self.P == 1 and W > 0 else {w // self.P for w in range(min(W, B * self.P))}
+        if rows != set(range(B)):
+            raise ValueError(f"{self.name}: rows {sorted(set(range(B)) - rows)} have no router worker ({W} workers)")
         self.lg_sem = b.sem(self.mv.out.sem_key, self.cores)
         self.part_sem = {r: b.sem(("rt_part", self.name, r), self.cores) for r in ("nc", "br")}
         self.done_key = ("rt_done", self.name)
