@@ -53,3 +53,42 @@ again (`POST-DONE` in `tt-project/t1360/a.post.log`). Clips: `/home/smarton/fast
 Next step: read TABLE.txt sections T and S for arms f12-2p, f8d20-2p (and the optional ones) against f8-2p of the
 same job; seconds per clip from `out/v1t/run.log` (`T1360 kept` lines); write the answer (result.json `message`),
 `ttp obligation receipt o497`.
+
+## CARD: the card's settings beside what the reference arm runs (written 11:20 PST 12-05, run 4907)
+
+Sources, read as data on 11-29 and 12-02 (`tt-project/t1030/card.txt`, `tt-project/t1166/SOURCES-card.md`,
+`tt-project/t1037/NOTES.md`, `tt-project/t1062/RECIPE-table.txt`): the model card
+https://huggingface.co/TenStrip/10Eros-Max (README at commit a1da02c5) and the workflow it links,
+https://huggingface.co/LokkenJP/TenEros_Max_optimized_learned/tree/main/SampleWorkFlowTwoPassOptimized
+(`H3_Turbo_2Pass_ErosMax_v1_simple_v4b.json`). "Ours" = arm 2p as serving sends it for start-picture jobs (8+3 LCM).
+
+| setting | card / workflow (quote) | ours | difference |
+|---|---|---|---|
+| file | 10Eros_Max_8stepTurbo_v1.0_hybrid.safetensors (workflow: a quantised build of it) | the same file, unquantised (v1t) | none on the card file; the quantised build is no arm (ours is the original) |
+| shift | card: "12/3 shift"; workflow node MiniMaxH3SigmaShift 12, 3 | 12 video, 3 audio | same |
+| sampler | card v1.0: "Samples LCM/simple"; workflow: lcm in both passes | LCM both passes | same. Euler (card, beta7 line: "8 step Euler/Simple") = arm 2e: on disk for the start picture, in the job for streams (optional) |
+| small-pass steps | card: "8-12 steps"; workflow: 8; author, discussion 47: "9 should be the maximum ever needed and thats on LCM/beta." | 8 | 12 = arm f12-2p of the job |
+| small-pass grid | workflow: scheduler `simple` | the same grid to 5 digits (t1062 row 12) | same |
+| small-pass size | card: "First pass MP resolution around 0.4-0.6 will produce better quality"; workflow file's default 0.3 MP (its note: try 0.4 or 0.5) | 896x512 = 0.46 MP (scale 2/3) | inside the card's range. 0.3 MP is no arm: the card's own text puts the better quality at 0.4-0.6 |
+| upscaler | workflow: learned 2D latent upscaler node (sharpness 1) to 1 MP | the same learned upscaler file, to 1344x768 (1.03 MP) | same. Bicubic = arms 2b / 2q on disk: worse (P 0.573 / 0.613 against 0.390, seed 44) |
+| refine pass | workflow: 3 steps, `linear_quadratic`, denoise 0.3 (sigmas 0.813, 0.618, 0.347), lcm | 3 forwards, the same grid (`scheduler.refine_sigmas`), LCM | same. Our own probes, not named by the card: denoise 0.2 (job), 0.4 and 4 forwards (job, optional) |
+| guidance | workflow: BasicGuider (none); card: not stated | none | same |
+| attention | card: "10% VSA sparsity or 13% SLA sparsity on all blocks with start at 0.2" | dense (H3_SOL_ATTN=0), fidelity switches as served | no arm: sparse attention is the card's speed setting and approximates dense |
+| after the model | workflow: RTX Video Super Resolution x1.3, film grain 0.005, CRF 18 | none; export x264 veryfast crf 17 (web: + unsharp) | no arm: steps after the model, not model settings; the RTX step runs on NVIDIA cards only |
+| frames, rate | not stated on the card | 243 frames, 24 fps | - |
+
+## State at 11:21 PST 12-05 (run 4907)
+
+blx04 job 024 (the one job) left the line and started at about 11:19 PST (queued 11:00:58; log
+`/var/log/tt-device-broker/2026-12-05_190053_024.log`). The chain `chain1360a` (run 4895) is alive and runs
+`post1360.sh` after it, then ends: wait on `ttp detach --check tt-project/state/runs/4895/chain1360a.rc`.
+The CARD section above is written. No second job: the chain's cap is 1.
+
+Next step (run after the chain ends):
+1. `tail -4 tt-project/t1360/a.log`, `tail -3 tt-project/t1360/a.post.log` (POST-DONE). A failed job: its last 20 log
+   lines and first error line before any cause.
+2. `grep "T1360 kept" /home/smarton/fasth3/data/t1360/out/v1t/run.log` -> seconds per clip and the reconcile
+   (per-step x steps + stages = whole clip, residue named).
+3. TABLE.txt sections T, B, S and X: f12-2p, f8d20-2p (and f8d40-2p, f8r4-2p, f8-2e if rendered) against f8-2p of the
+   same job, seeds 42-44, the rule's four lines and the softness guard.
+4. ANSWER.txt in /home/smarton/fasth3/private/erosmax-wobble-seeds/, result.json `message`, `ttp obligation receipt o497`.
