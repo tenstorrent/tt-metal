@@ -66,6 +66,7 @@ if os.environ.get("QWEN4_GDN_PRESET") == "p3":
         "QWEN4_GDN_DEPTH_OUT": "3",
         "QWEN4_GDN_STATE_CHUNK": "4096",
         "QWEN4_GDN_STATE_SPLIT_TILES": "4",
+        "QWEN4_GDN_OUT_SPLIT_TILES": "4",
     }.items():
         os.environ.setdefault(_key, _value)
 # items of state buffered ahead of the compute (read side) and behind it (write side); env-gated, default as main
@@ -73,6 +74,9 @@ STATE_IN_WRITER = int(os.environ.get("QWEN4_GDN_STATE_IN_WRITER", "1"))  # the w
 DEPTH_IN = int(os.environ.get("QWEN4_GDN_DEPTH_IN", "3" if STATE_IN_WRITER else "1"))
 DEPTH_OUT = int(os.environ.get("QWEN4_GDN_DEPTH_OUT", "2"))
 SPLIT_TILES = int(os.environ.get("QWEN4_GDN_STATE_SPLIT_TILES", "0"))  # last tiles of each item's state, read on NoC 1
+OUT_SPLIT = int(
+    os.environ.get("QWEN4_GDN_OUT_SPLIT_TILES", "0")
+)  # last tiles of each item's new state, written on NoC 1
 EPS = 1.0e-6
 
 BF16, FP32 = ttnn.bfloat16, ttnn.float32
@@ -106,6 +110,7 @@ CBS = (
     (31, BF16, 4),
 )
 CB_SNEW, CB_OUTS = 24, 25
+CB_SNEW_B, CB_OUTS_B = 32, 33  # the NoC-1 part of the new state (OUT_SPLIT), aliased like CB_SNEW / CB_OUTS
 CB_STATE_B, CB_SMM_B = 20, 21  # the NoC-1 part of the state (SPLIT_TILES), same layout as CB_STATE / CB_SMM
 CB_STATE, CB_SMM = 7, 28  # one allocation: copy-only view (exact fp32 unpack) and matmul-operand view
 # fp32 CBs consumed only by copy_tile (exact unpack to DST); matmul, reduce and broadcast operands stay Default
@@ -300,6 +305,10 @@ def run(projected, older, newest, taps, constants, norm, recurrent, out):
         ), "QWEN4_GDN_STATE_SPLIT_TILES needs the chunked (sharded) state layout"
         assert STATE_IN_WRITER and 0 < SPLIT_TILES < STATE_TILES
         head_defines.append(("GDN_STATE_SPLIT_TILES", str(SPLIT_TILES)))
+    if OUT_SPLIT:  # the last OUT_SPLIT tiles of every item's new state are written by the reader RISC (NoC 1)
+        assert recurrent.memory_config().is_sharded() and 0 < OUT_SPLIT < STATE_TILES
+        assert (OUT_SPLIT * fp.TILE_BYTES[FP32]) % int(os.environ.get("QWEN4_GDN_STATE_CHUNK", "16384")) == 0
+        head_defines.append(("GDN_OUT_SPLIT_TILES", str(OUT_SPLIT)))
     if int(os.environ.get("QWEN4_GDN_CONV_BATCH", "0")):  # compute: the conv + SiLU in batches of 4 tiles
         defines.append(("GDN_CONV_BATCH", "1"))
         if int(os.environ.get("QWEN4_GDN_CONV_ABL", "0")):  # perf ablation only
@@ -343,7 +352,7 @@ def run(projected, older, newest, taps, constants, norm, recurrent, out):
     # the new state is read back by the compute (CB_SNEW) and drained by the writer (CB_OUTS): one allocation
     cbs.append(
         ttnn.CBDescriptor(
-            total_size=STATE_TILES * DEPTH_OUT * fp.TILE_BYTES[FP32],
+            total_size=(STATE_TILES - OUT_SPLIT) * DEPTH_OUT * fp.TILE_BYTES[FP32],
             core_ranges=cores,
             format_descriptors=[
                 ttnn.CBFormatDescriptor(buffer_index=CB_SNEW, data_format=FP32, page_size=fp.TILE_BYTES[FP32]),
@@ -351,6 +360,17 @@ def run(projected, older, newest, taps, constants, norm, recurrent, out):
             ],
         )
     )
+    if OUT_SPLIT:  # the same for the tiles the reader RISC writes
+        cbs.append(
+            ttnn.CBDescriptor(
+                total_size=OUT_SPLIT * DEPTH_OUT * fp.TILE_BYTES[FP32],
+                core_ranges=cores,
+                format_descriptors=[
+                    ttnn.CBFormatDescriptor(buffer_index=CB_SNEW_B, data_format=FP32, page_size=fp.TILE_BYTES[FP32]),
+                    ttnn.CBFormatDescriptor(buffer_index=CB_OUTS_B, data_format=FP32, page_size=fp.TILE_BYTES[FP32]),
+                ],
+            )
+        )
 
     def write_flags(w):
         lane, head = items[w.start]

@@ -74,7 +74,12 @@ constexpr uint32_t bf16_tile_bytes = 2048, fp32_tile_bytes = 4096, face_elements
 
 constexpr uint32_t state_chunk = GDN_STATE_CHUNK;
 constexpr bool state_head_major = GDN_STATE_HEAD_MAJOR;
-constexpr uint32_t cb_outs = 25;
+constexpr uint32_t cb_outs = 25, cb_outsb = 33;
+// the last GDN_OUT_SPLIT_TILES tiles of every item's new state are written here (NoC 1), see writer.cpp
+#ifndef GDN_OUT_SPLIT_TILES
+#define GDN_OUT_SPLIT_TILES 0
+#endif
+constexpr bool skip_state_write = GDN_ABLATE & 16;
 // the state item's index in the state tensor (see writer.cpp)
 constexpr uint32_t item_page(uint32_t lane, uint32_t head, uint32_t rows) {
     return state_head_major ? head * rows + lane : lane * value_heads + head;
@@ -528,6 +533,34 @@ void kernel_main() {
             CircularBuffer(cb_w).push_back(head_tiles);
         }
     }
+#if GDN_OUT_SPLIT_TILES
+    {
+        // the last GDN_OUT_SPLIT_TILES tiles of every item's new state, in item order as the compute hands them over
+        // (cb_outsb); the writer RISC (NoC 0) writes the others
+        constexpr uint32_t rows = get_compile_time_arg_val(0);
+        constexpr uint32_t split_tiles = GDN_OUT_SPLIT_TILES, first = head_state_tiles - split_tiles;
+        static_assert(
+            state_chunk && (split_tiles * fp32_tile_bytes) % state_chunk == 0,
+            "GDN_OUT_SPLIT_TILES needs chunked state");
+        for (uint32_t item = 0; item < items; ++item) {
+            const uint32_t lane = get_arg_val<uint32_t>(arg_items0 + 2 * item);
+            const uint32_t head = get_arg_val<uint32_t>(arg_items0 + 2 * item + 1);
+            CircularBuffer outsb(cb_outsb);
+            outsb.wait_front(split_tiles);
+            for (uint32_t c = 0; c < (skip_state_write ? 0 : split_tiles * fp32_tile_bytes / state_chunk); ++c) {
+                noc.async_write(
+                    outsb,
+                    state,
+                    state_chunk,
+                    {.offset_bytes = c * state_chunk},
+                    {.page_id =
+                         item_page(lane, head, rows) * head_state_tiles + first + c * (state_chunk / fp32_tile_bytes)});
+            }
+            noc.async_write_barrier();
+            outsb.pop_front(split_tiles);
+        }
+    }
+#endif
     if constexpr (GDN_STATE_WRITE_IN_READER) {
         // the new state of every item, in item order, as the compute hands it over (cb_outs)
         constexpr uint32_t rows = get_compile_time_arg_val(0);

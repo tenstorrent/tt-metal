@@ -34,6 +34,9 @@ def configure() -> None:
     """Select the p3 preset (a no-op unless ``QWEN4_GDN_P3=1``); call before ``gdn_step`` is first imported."""
     if not enabled():
         return
+    # 40 layers keep ~880 KB of persistent L1 per core (30 layers' conv ring + taps, the experts workspace): the preset's DEPTH_OUT=3
+    # (64 KB more output CB than the default) no longer fits next to it ("static CB region clashes with L1 buffers"); 2 is the default size
+    os.environ.setdefault("QWEN4_GDN_DEPTH_OUT", "2")
     os.environ.setdefault("QWEN4_GDN_PRESET", "p3")
     gs = sys.modules.get(GDN_STEP)
     if gs is not None and gs.SPLIT_TILES == 0:
