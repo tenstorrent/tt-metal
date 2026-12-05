@@ -68,6 +68,7 @@ def main():
     ap.add_argument("--golden-routes", type=int, default=None, help="timing: routes of this golden layer (repeated)")
     ap.add_argument("--variants", nargs="*", default=[], help="timing: only these variants (default all)")
     ap.add_argument("--no-host-trace", action="store_true", help="timing: skip the host / traced-replay split")
+    ap.add_argument("--host-prof", action="store_true", help="timing: cProfile of the eager rm_xrm call (host)")
     a = ap.parse_args()
     g = torch.Generator().manual_seed(0)
     # 256 routed experts + the shared one at slot 256 (as the decode MoE stage's tensor)
@@ -418,6 +419,21 @@ def main():
                     f"S {S}: rm_xrm eager {tm['rm_xrm']:.3f} ms = enqueue {enq:.3f} (host item schedule "
                     f"{tm['host_items']:.3f}); traced replay (device) {tm['trace']:.3f}, no_w_y {tm['trace_no_w_y']:.3f}"
                 )
+            if a.host_prof:  # where the eager call's host time goes (python plan, descriptors, dispatch)
+                import cProfile
+                import pstats
+
+                f_xrm()
+                ttnn.synchronize_device(mesh)
+                pr = cProfile.Profile()
+                pr.enable()
+                for _ in range(20):
+                    f_xrm()
+                pr.disable()
+                ttnn.synchronize_device(mesh)
+                print(f"S {S}: host profile of 20 eager rm_xrm calls (cumulative):")
+                pstats.Stats(pr).sort_stats("cumulative").print_stats(25)
+                pstats.Stats(pr).sort_stats("tottime").print_stats(15)
             rt = npad // 32
             cyc = {"lofi": 16, "hifi2": 32, "hifi3": 48, "hifi4": 64}[a.fid]
             fpu = rt * (64 * 8 + 4 * 64) * cyc / (110 * 1350e6) * 1e3
