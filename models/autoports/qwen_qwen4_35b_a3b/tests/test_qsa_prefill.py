@@ -673,6 +673,13 @@ def run_time(ttnn, mesh, args):
                          for c in args.sdpa_rows]  # fmt: skip
             variants += [(f"all kernels, SDPA K/V cut, chunks {qk}", dict(kslice=True, sdpa_chunks=qk))
                          for qk in args.sdpa_chunks]  # fmt: skip
+            # compute-limit bounds (outputs differ): which of FPU fidelity / DEST width / SFPU exp limits the stock op
+            variants += [
+                ("BOUND SDPA K/V cut, LoFi", dict(kslice=True, sdpa_ck=("LoFi", True))),
+                ("BOUND SDPA K/V cut, bf16 DEST (no fp32 acc)", dict(kslice=True, sdpa_ck=("HiFi2", False))),
+                ("BOUND SDPA K/V cut, LoFi + bf16 DEST", dict(kslice=True, sdpa_ck=("LoFi", False))),
+                ("BOUND SDPA K/V cut, exp approx", dict(kslice=True, bound={"sdpa_exp_approx": True})),
+            ]
         if args.bounds:  # timing bounds (outputs wrong): which part of select + mask / SDPA costs what
             variants += [("BOUND selt: no selection (mask tiles only)", dict(bound={"selt_phase": 1})),
                          ("BOUND selt: selection only (no mask tiles)", dict(bound={"selt_phase": 2})),
@@ -696,6 +703,7 @@ def run_time(ttnn, mesh, args):
                 fixed_mm, fine = kw.pop("fixed_mm", False), kw.pop("fine", False)
                 fastmask = kw.pop("fastmask", False)
                 kslice = kw.pop("kslice", False)
+                sdpa_ck = kw.pop("sdpa_ck", None)
                 if kw.pop("decode_w", False):
                     # built only for this variant: the decode builders hold L1 buffers (parked during prefill in the
                     # generator) that clash with the 32K selection CB; the gather cost does not depend on S
@@ -710,6 +718,10 @@ def run_time(ttnn, mesh, args):
                 qp.fine = qp.fine or fine
                 qp.fastmask = qp.fastmask or fastmask
                 qp.kslice = qp.kslice or kslice
+                if sdpa_ck is not None:
+                    qp.ck_sdpa = ttnn.init_device_compute_kernel_config(
+                        mesh.arch(), math_fidelity=getattr(ttnn.MathFidelity, sdpa_ck[0]), math_approx_mode=False,
+                        fp32_dest_acc_en=sdpa_ck[1], packer_l1_acc=False)  # fmt: skip
                 qp(3, xd, slot=0, pos0=0, S=S)  # compile / L1 fit check
             except Exception as e:  # noqa: BLE001  (a variant that does not fit is reported, the others still run)
                 print(f"S={S} [{name}]: FAILED to run: {str(e).splitlines()[0][:200]}")

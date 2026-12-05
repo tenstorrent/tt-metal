@@ -760,7 +760,8 @@ class QsaPrefill:
                 pm = pos0 + c0 + min((i + 1) * qc, S - c0 if S > c0 else 1) - 1
                 bm[0, 0, i, : pm // kc_ + 1] = 1
             pc = ttnn.SDPAProgramConfig(compute_with_storage_grid_size=ttnn.CoreCoord(self.gx, self.gy),
-                                        q_chunk_size=qc, k_chunk_size=kc_, exp_approx_mode=False)  # fmt: skip
+                                        q_chunk_size=qc, k_chunk_size=kc_,
+                                        exp_approx_mode=bool(self.bound.get("sdpa_exp_approx")))  # fmt: skip
             qq = ttnn.slice(q16, (0, 0, c0, 0), (1, 4, c0 + n, 256))
             if self.bound.get("sdpa") in ("causal", "nomask_full"):  # timing bounds only
                 o = ttnn.transformer.scaled_dot_product_attention(
