@@ -6,10 +6,14 @@ session's previous turn) vs cold (after /reset_prefix_cache), greedy, token ids 
   --synthetic N      : one synthetic multi-turn session grown to about N tokens (turn 1 sized so its cached prefix ends
                        on a 1024-multiple that is not a multiple of 8192; later turns cross the 32768 QSA bucket)
 
-Pass per request: token-identical, or the first divergence is a near-tie. At a divergence the same request is sent
-again warm and cold with logprobs (top 2; such requests sample on the host) and the top-1 / top-2 log-prob gap at that
-step is recorded on both; near-tie means both gaps < --tie-gap (0.5: the fp32 near-tie margin of REPORT's long-bucket
-rounding analysis). Every divergence is recorded. One json line per request to --out; exit 1 on any fail.
+Per turn: warm with logprobs (the hit at the previous turn's cached prefix), warm device-sampled (production path; its
+hit is this prompt's own cached prefix), cold device-sampled and cold with logprobs (each after /reset_prefix_cache).
+Logprob requests sample on the host (top 2 returned). Noise: at every step before the logprob pair diverges,
+|logprob_warm - logprob_cold| of the chosen token. Pass per pair (device ids and logprob ids): token-identical, or at
+the first divergence the top-1 / top-2 gap is < --tie-gap (0.1 nat) on both warm and cold AND not above 3 x the 99th
+percentile of the noise over the whole run (final verdict at the end). The 0.5 nat margin of REPORT's long-bucket
+analysis is reported alongside, not gated on. Every divergence is recorded. One json line per turn to --out (and a
+final summary line); exit 1 on any fail.
 """
 import argparse
 import json
@@ -25,12 +29,12 @@ ap.add_argument("--model", required=True)
 ap.add_argument("--traj", action="append", default=[])
 ap.add_argument("--synthetic", type=int, default=0, help="grow one synthetic session to about this many tokens")
 ap.add_argument("--max-tokens", type=int, default=128)
-ap.add_argument("--tie-gap", type=float, default=0.5)
+ap.add_argument("--tie-gap", type=float, default=0.1)
 ap.add_argument("--out", required=True)
 args = ap.parse_args()
 cli = httpx.Client(base_url=args.url, timeout=7200)
 outf = open(args.out, "a")
-fails, n_req, n_div = [], 0, 0
+fails, n_req = [], 0
 
 
 def reset():
@@ -62,50 +66,58 @@ def gap_at(lp, k):
     return top[0] - top[1] if len(top) > 1 else None
 
 
-def compare(name, messages, warm_ids, warm_u):
-    """cold run of the same request, then the verdict; the cache holds this request's prompt again afterwards"""
-    global n_req, n_div
+NOISE, DIVS = [], []  # per-step chosen-token |lp_w - lp_c| before divergence; one record per divergence
+
+
+def first_div(a, b):
+    k = next((i for i, (x, y) in enumerate(zip(a, b)) if x != y), None)
+    if k is None and len(a) != len(b):
+        k = min(len(a), len(b))
+    return k
+
+
+def run_turn(name, messages):
+    global n_req
+    lw_ids, lw = chat(messages, logprobs=True)  # warm: hit at the previous turn's cached prefix
+    w_ids, wu = chat(messages)  # warm, device-sampled (hit at this prompt's own cached prefix)
     reset()
-    cold_ids, cold_u = chat(messages)
+    c_ids, cu = chat(messages)  # cold, device-sampled
+    reset()
+    lc_ids, lc = chat(messages, logprobs=True)  # cold with logprobs; leaves this prompt cached for the next turn
     n_req += 1
-    k = next((i for i, (a, b) in enumerate(zip(warm_ids, cold_ids)) if a != b), None)
-    if k is None and len(warm_ids) != len(cold_ids):
-        k = min(len(warm_ids), len(cold_ids))
-    r = dict(name=name, prompt_tokens=warm_u["prompt"], cached_warm=warm_u["cached"], cached_cold=cold_u["cached"],
-             n_warm=len(warm_ids), n_cold=len(cold_ids), first_divergence=k)  # fmt: skip
-    ok = k is None
-    if k is not None:
-        n_div += 1
-        # the same request again with logprobs: warm (the cache holds the prompt from the cold run above: a hit at the
-        # same 1024-multiple as the warm run when the prompt continues the previous turn) and cold
-        lw = chat(messages, logprobs=True)
-        reset()
-        lc = chat(messages, logprobs=True)
-        gw, gc = gap_at(lw[1]["logprobs"], k), gap_at(lc[1]["logprobs"], k)
-        r.update(gap_warm=gw, gap_cold=gc, lp_warm_equal=lw[0] == warm_ids, lp_cold_equal=lc[0] == cold_ids,
-                 warm_tail=warm_ids[k : k + 8], cold_tail=cold_ids[k : k + 8])  # fmt: skip
-        ok = gw is not None and gc is not None and gw < args.tie_gap and gc < args.tie_gap
-        r["verdict"] = "near-tie" if ok else "DIVERGED"
-    r["ok"] = ok
-    if not ok:
-        fails.append(name)
+    r = dict(name=name, prompt_tokens=wu["prompt"], cached_warm_lp=lw["cached"], cached_warm=wu["cached"],
+             cached_cold=cu["cached"], n=len(w_ids), lp_matches_device_warm=lw_ids == w_ids,
+             lp_matches_device_cold=lc_ids == c_ids)  # fmt: skip
+    k_lp = first_div(lw_ids, lc_ids)
+    lpw, lpc = lw["logprobs"] or [], lc["logprobs"] or []
+    steps = len(lpw) if k_lp is None else k_lp
+    noise = [abs(lpw[i]["logprob"] - lpc[i]["logprob"]) for i in range(min(steps, len(lpw), len(lpc)))]
+    NOISE.extend(noise)
+    r.update(noise_max=max(noise) if noise else None, noise_steps=len(noise))
+    for tag, k in (("device", first_div(w_ids, c_ids)), ("logprob", k_lp)):
+        r[f"div_{tag}"] = k
+        if k is None:
+            continue
+        gw, gc = gap_at(lpw, k), gap_at(lpc, k)
+        DIVS.append(dict(turn=name, pair=tag, step=k, gap_warm=gw, gap_cold=gc,
+                         below_0p5=gw is not None and gc is not None and gw < 0.5 and gc < 0.5,
+                         warm_tail=(w_ids if tag == "device" else lw_ids)[k : k + 8],
+                         cold_tail=(c_ids if tag == "device" else lc_ids)[k : k + 8]))  # fmt: skip
+        r[f"gap_{tag}"] = (gw, gc)
     outf.write(json.dumps(dict(t=time.time(), **r)) + "\n")
     outf.flush()
-    print(f"[prefix_replay] {name}: {'PASS' if ok else 'FAIL'} {json.dumps(r)[:400]}", flush=True)
+    print(f"[prefix_replay] {name}: {json.dumps(r)[:400]}", flush=True)
 
 
 def run_session(name, turns):
-    """turns: message lists, each extending the previous; warm = right after the previous turn ran"""
+    """turns: message lists, each extending the previous; turn 0 primes the cache"""
     reset()
     for t, msgs in enumerate(turns):
-        warm_ids, warm_u = chat(msgs)
-        if t == 0:  # nothing to hit yet: this primes the cache
-            n0 = warm_u["prompt"]
-            print(f"[prefix_replay] {name} turn 0: {n0} prompt tokens (primes the cache)", flush=True)
+        if t == 0:
+            _, u = chat(msgs)
+            print(f"[prefix_replay] {name} turn 0: {u['prompt']} prompt tokens (primes the cache)", flush=True)
             continue
-        compare(f"{name}/turn{t}", msgs, warm_ids, warm_u)
-        # re-prime with the next turn's predecessor: compare() left this turn's prompt cached cold; that is the warm
-        # state for turn t + 1 as well (same prompt), so nothing more to do
+        run_turn(f"{name}/turn{t}", msgs)
 
 
 for path in args.traj:
@@ -145,7 +157,20 @@ if args.synthetic:
     print(f"[prefix_replay] synthetic session: prompt tokens per turn {[ntok(t) for t in turns]}", flush=True)
     run_session("synthetic", turns)
 
+srt = sorted(NOISE)
+p99 = srt[min(len(srt) - 1, int(0.99 * len(srt)))] if srt else None
+for d in DIVS:
+    gw, gc = d["gap_warm"], d["gap_cold"]
+    d["ok"] = (gw is not None and gc is not None and gw < args.tie_gap and gc < args.tie_gap
+               and p99 is not None and max(gw, gc) <= 3 * p99)  # fmt: skip
+    if not d["ok"]:
+        fails.append(f"{d['turn']}:{d['pair']}@{d['step']}")
+summ = dict(summary=True, turns=n_req, divergences=len(DIVS), noise_steps=len(srt), noise_p99=p99,
+            noise_max=srt[-1] if srt else None, tie_gap=args.tie_gap, divs=DIVS, fails=fails)  # fmt: skip
+outf.write(json.dumps(summ) + "\n")
+print(f"[prefix_replay] noise p99 {p99} max {srt[-1] if srt else None} over {len(srt)} steps; divergences: "
+      + json.dumps(DIVS)[:1500], flush=True)  # fmt: skip
 print(
-    f"[prefix_replay] {n_req} requests, {n_div} divergences, {'ALL PASS' if not fails else 'FAIL: ' + ','.join(fails)}"
+    f"[prefix_replay] {n_req} turns, {len(DIVS)} divergences, {'ALL PASS' if not fails else 'FAIL: ' + ','.join(fails)}"
 )
 sys.exit(1 if fails else 0)
