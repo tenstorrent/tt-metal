@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
-# PROVENANCE: verbatim copy of models/demos/blackhole/qwen38_flash_next/ttnn/fused/qsa_block/__init__.py at main 4ce3c493b43 (B2-QSA, Qwen4 bring-up); only this line was added. Qwen4 changes live in ../qsa_q4.
+# PROVENANCE: verbatim copy of models/demos/blackhole/qwen38_flash_next/ttnn/fused/qsa_block/__init__.py at main 4ce3c493b43 (B2-QSA, Qwen4 bring-up); only this line and the `..qsa_gr_read` import below (main: `..gr_read`; see qsa_gr_read/__init__.py) were changed. Qwen4 changes live in ../qsa_q4.
 
 """``qsa_block``: the QSA decode layer's norms, RoPE, cache updates and selection glue as ``generic_op`` programs.
 
@@ -17,7 +17,7 @@ import struct
 import ttnn
 
 from .. import program as fp
-from ..gr_read import CONST_COL_SCALAR, CONST_SCALER, NOC_PROBE, _reader, _stream, _writer
+from ..qsa_gr_read import CONST_COL_SCALAR, CONST_SCALER, NOC_PROBE, _reader, _stream, _writer
 from ..registry import BITWISE, FusedKernel, register
 
 NAME = "qsa_block"

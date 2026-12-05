@@ -142,10 +142,30 @@ class QsaShape:
         return max(self.pad_to, -(-(self.budget + self.ratio - 1) // TILE) * TILE)  # 2080
 
     @property
+    def kv_bytes(
+        self,
+    ):  # this chip's KV pool of one layer: users x ctx rows of [v | k] = 2 x head_dim bf16 (one kv head)
+        return self.users * self.ctx * 2 * self.head_dim * 2
+
+    @property
+    def index_bytes(
+        self,
+    ):  # compressed index keys of one layer: users x block_rows x idx_dim bf16 (+ the 32 KB-ish raw-key ring)
+        return self.users * self.block_rows * self.idx_dim * 2 + self.users * TILE * self.idx_dim * 2
+
+    @property
     def proj_width(self):
         return (
             (self.idx_heads + 1) * self.idx_dim + 2 * self.q_heads * self.head_dim + 2 * self.kv_heads * self.head_dim
         )  # 5248
+
+
+def block_offsets_host(s: QsaShape, row0: int) -> torch.Tensor:
+    """[32, budget] int64: row row0 + u holds user u's KV region start (u * ctx) + the 4 token offsets of every block; dead rows 0."""
+    offs = torch.zeros(TILE, s.budget, dtype=torch.int64)
+    for lane in range(s.users):
+        offs[row0 + lane] = lane * s.ctx + torch.arange(s.ratio).repeat(s.topk)
+    return offs
 
 
 class StepInputs:
@@ -319,11 +339,12 @@ class QsaChipStock:
         )
         # ---- constant rows of the selection chain
         u32, rm = ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT
-        offs = torch.zeros(TILE, s.budget, dtype=torch.int64)
-        for lane in range(s.users):
-            offs[row0 + lane] = lane * s.ctx + torch.arange(s.ratio).repeat(s.topk)
         self.block_offsets = ttnn.from_torch(
-            _u32(offs.reshape(1, 1, TILE, -1)), dtype=u32, layout=rm, device=dev, memory_config=DRAM
+            _u32(block_offsets_host(s, row0).reshape(1, 1, TILE, -1)),
+            dtype=u32,
+            layout=rm,
+            device=dev,
+            memory_config=DRAM,
         )
         self.sentinel_pad = ttnn.from_torch(
             _u32(torch.full((1, 1, TILE, self.topk_w - s.budget), SENT)),

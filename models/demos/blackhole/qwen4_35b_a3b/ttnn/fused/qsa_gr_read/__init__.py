@@ -1,7 +1,15 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 
-"""``gr_read``: the TP4 gated-residual read as three compute programs around the chain's two collectives.
+"""PRIVATE COPY of main's ``gr_read`` (models/demos/blackhole/qwen38_flash_next/ttnn/fused/gr_read at main 4ce3c493b43; B2-QSA, Qwen4 bring-up).
+
+Why a copy: ``qsa_block`` (verbatim copy of main's) imports the tile-stream plumbing ``_reader`` / ``_writer`` / ``_stream``, the constants and
+the ``noc_probe`` kernel from ``gr_read``; the b2-hcdense branch REPLACES ``ttnn/fused/gr_read`` by the Qwen4 hyper-connection read (different
+module contents, none of these names). This copy keeps them under a name nothing else uses (NAME ``qsa_gr_read``, kernels in ``qsa_gr_read/kernels``).
+Edits vs main: NAME, this docstring, and the trailing ``register(...)`` of the TP4 ``gr_read`` kernel is removed (it would clash with the registry name
+``gr_read`` of the hcdense module and is not used here). The remaining functions are unused dead weight kept to stay a verbatim copy.
+
+``gr_read``: the TP4 gated-residual read as three compute programs around the chain's two collectives.
 
 ``stats`` -> all_gather -> ``normalize_down`` -> all_gather_async -> ``low_rank_gate`` repeat the LLK sequence of
 ``Qwen38TTNNGatedResidual._read_composed`` on the same tiles, so the output is bitwise equal to the chain. Rows 1..32:
@@ -16,9 +24,8 @@ import struct
 import ttnn
 
 from .. import program as fp
-from ..registry import BITWISE, FusedKernel, register
 
-NAME = "gr_read"
+NAME = "qsa_gr_read"
 TP_SIZE = 4
 TP_AXIS = 1
 BRANCHES = 4
@@ -527,17 +534,3 @@ def gr_read_composed(module, residual):
     """The chain as written in ttnn/gr.py (the class method, whatever the instance resolved to)."""
 
     return type(module).read(module, residual)
-
-
-register(
-    FusedKernel(
-        name=NAME,
-        replaces="the GR read chain: FillPad, rms_norm_pre/post_all_gather, gamma multiply, down+inject linear, "
-        "to_memory_config x2, fast_reduce_nc x2, typecast, slice, silu, up linear, sigmoid, gate multiply, "
-        "2*sigmoid (18 programs per read, 96 reads per step; the two collectives stay)",
-        tolerance=BITWISE,
-        fused=gr_read_fused,
-        composed=gr_read_composed,
-        gate=None,  # needs the TP4 collectives; checked by the single-chip four-slice replica and the model gate
-    )
-)
