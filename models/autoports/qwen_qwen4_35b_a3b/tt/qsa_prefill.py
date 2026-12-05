@@ -110,14 +110,14 @@ class QsaPrefill:
         if os.environ.get("QSA_PF_OWN_W", "0") == "1":
             dense_src = None
         self.nobucket = os.environ.get("QSA_PF_NOBUCKET", "0") == "1"
-        #   QSA_PF_SPLIT=1    (opt-in until device-validated) each chip scores / selects its quarter of the tile-rows,
-        #                     the selection bits all-gathered, every chip the whole mask from them; default: every chip
-        #                     scores and selects every row (the indexer is replicated: 4x the work)
-        self.split = os.environ.get("QSA_PF_SPLIT", "0") == "1"
-        #   QSA_PF_FIXED_MM=1 (opt-in until device-validated) the projection / o_proj matmuls with one program config
-        #                     whose K blocking does not depend on the row count: every row's result is the same for any
-        #                     chunking / bucket (ttnn.linear's own choice depends on M: chunked != one-shot by 1 ulp)
-        self.fixed_mm = os.environ.get("QSA_PF_FIXED_MM", "0") == "1"
+        #   QSA_PF_SPLIT=0    every chip scores and selects every row (the indexer is replicated: 4x the work); default
+        #                     (validated qsa_pf_split2): each chip scores / selects its quarter of the tile-rows, the
+        #                     selection bits all-gathered, every chip the whole mask from them
+        self.split = os.environ.get("QSA_PF_SPLIT", "1") == "1"
+        #   QSA_PF_FIXED_MM=0 ttnn.linear's own program config (depends on M: chunked != one-shot, pad count changes real
+        #                     rows by 1 ulp); default (validated qsa_pf_split2): one program config whose K blocking does
+        #                     not depend on the row count (every row's result the same for any chunking / bucket)
+        self.fixed_mm = os.environ.get("QSA_PF_FIXED_MM", "1") == "1"
         # timing bounds only (wrong outputs): {"selt_phase": bit 0 no selection, bit 1 no mask tiles; "sdpa": "causal"
         # (is_causal, no mask) | "nomask_full" (no mask, not causal)}
         self.bound = bound or {}
