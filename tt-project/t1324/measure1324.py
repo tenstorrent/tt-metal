@@ -176,6 +176,10 @@ def do_post(src, names):
             continue
         rec = json.loads(p.read_text())
         if not rec.get("timed", True) or rec.get("warmup"):
+            dump = src / f"{name}.yuv"  # a warm-up render repeats seed 42 untimed: its record stays, its frames do not
+            if dump.exists() and str(dump.resolve()).startswith(DATA):
+                dump.unlink()
+                print("trim warm-up", dump.name, flush=True)
             continue
         t0 = time.time()
         w, h = rec["size"]
