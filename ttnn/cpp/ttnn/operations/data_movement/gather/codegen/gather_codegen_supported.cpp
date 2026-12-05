@@ -18,7 +18,7 @@ namespace ttnn::operations::data_movement::gather {
 namespace {
 
 // The one tile geometry the kernels implement. Every reader walks a fixed 2x2 grid of 16x16 faces
-// and make_tile_cb() leaves CBFormatDescriptor::tile unset, so the kernels address a 32x32 tile
+// and make_tile_dfb() leaves DataflowBufferSpec::tile_format_metadata unset, so the kernels address a 32x32 tile
 // whatever the tensor's spec claims. Tile::operator== compares shapes only, hence the explicit
 // transpose flags.
 bool has_default_tile(const Tensor& tensor) {
@@ -33,7 +33,7 @@ bool supported_execution_controls(
     const Tensor& input_tensor,
     const std::optional<tt::tt_metal::MemoryConfig>& memory_config,
     const std::optional<Tensor>& optional_output_tensor) {
-    // Every codegen kernel sizes its output CB and its per-tile transfer from the output tensor's
+    // Every codegen kernel sizes its output DFB and its per-tile transfer from the output tensor's
     // own aligned TILE page, which is only well-defined for a non-sharded interleaved buffer. Both
     // the requested memory config and a caller-supplied destination decide that placement, so both
     // are checked here.
@@ -51,10 +51,10 @@ bool supported_execution_controls(
     if (out.memory_config().is_sharded()) {
         return false;
     }
-    // A caller-supplied destination keeps its own spec through compute_output_specs(), so it -- not
-    // the input -- is what make_tile_cb() cuts the output CB page from and what the writer transfers
+    // A caller-supplied destination keeps its own spec through compute_output_specs(), so it, not
+    // the input, is what make_tile_dfb() cuts the output DFB page from and what the writer transfers
     // per tile. The readers emit a full 32x32 tile of elements at a stride derived from that page,
-    // and the L1 feasibility check budgets the output page as equal to the input page, so only the
+    // and the SRAM feasibility check budgets the output page as equal to the input page, so only the
     // spec the op would have created for itself is in contract.
     return out.layout() == Layout::TILE && out.dtype() == input_tensor.dtype() && has_default_tile(out);
 }
@@ -106,11 +106,11 @@ bool supported_by_codegen(const Tensor& input_tensor, int8_t dim, const Tensor& 
         return false;
     }
 
-    // Device-resource feasibility. Both dimension-scaled CB plans (row-buffered/tiled: Wt_input and
-    // gather_output_cb_tiles(Wt_index) tile pages; streaming: chunk_tiles input pages) scale down to the streaming
-    // floor, so a call is feasible exactly when that floor fits per-core L1. Only answerable with a
+    // Device-resource feasibility. Both dimension-scaled DFB plans (row-buffered/tiled: Wt_input and
+    // gather_output_dfb_tiles(Wt_index) tile pages; streaming: chunk_tiles input pages) scale down to the streaming
+    // floor, so a call is feasible exactly when that floor fits per-core SRAM. Only answerable with a
     // real device behind the tensors; the prim's validation step raises native's structural error
-    // for anything else. Measured against the device's static L1 window, never its live occupancy,
+    // for anything else. Measured against the device's static SRAM window, never its live occupancy,
     // which is what keeps this predicate's answer identical at the router and at validate.
     const bool on_device = input_tensor.storage_type() == StorageType::DEVICE &&
                            input_index_tensor.storage_type() == StorageType::DEVICE && input_tensor.is_allocated() &&
@@ -137,10 +137,10 @@ bool is_demoted(const Tensor& /*input_tensor*/, int8_t /*dim*/, const Tensor& /*
     // the tensor attributes, not as a shape-tuple carve-out.
     //
     // One in-scope configuration -- input [1,1,32,64], dim=-2, index [1,1,16,64], bfloat16, TILE --
-    // beats the native prim but sits below parity with the same descriptor replayed through
-    // generic_op, and is accepted rather than demoted. It post-transforms to Ht=2, Wt_input=1,
+    // beats the native prim but sits below parity with a generic_op replay of the same kernels,
+    // and is accepted rather than demoted. It post-transforms to Ht=2, Wt_input=1,
     // Wt_index=1, i.e. the smallest work the row-buffered factory can be given (two tile-rows, two
-    // cores), where the measured difference is fixed per-launch cost and not anything the descriptor
+    // cores), where the measured difference is fixed per-launch cost and not anything the factory
     // chooses. Demoting a case that beats native would route it to the slower path.
     return false;
 }

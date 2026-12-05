@@ -102,8 +102,8 @@ jobs:
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2 cachew: keep
         timeout-minutes: 20
         with:
-          fetch-depth: 0
-          fetch-tags: true
+          fetch-depth: 1
+          sparse-checkout: .github
 
       - name: Configure git safe.directory
         run: git config --global --add safe.directory ${{ github.workspace }}
@@ -293,7 +293,7 @@ jobs:
       contents: read
     container:
       # The ci-build image the clang-tidy jobs above already use: it has
-      # clang-tidy-20, cmake and ninja, so no extra image is needed.
+      # clang-tidy-23, cmake and ninja, so no extra image is needed.
       image: ${{ needs.resolve-docker-pull-refs.outputs.ci-build-docker-image }}
       volumes:
         - ${{ github.workspace }}:/work
