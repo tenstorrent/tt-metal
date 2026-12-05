@@ -104,7 +104,7 @@ struct SrcsUnary<MATH, LAYOUT, SfpuImpl::Sfpi> : SfpuSrcsUnaryOp<SrcsUnary<MATH,
  */
 template <typename Op>
 struct SfpuSrcsBinaryOp {
-    // True when the op's own instructions release the SrcS banks (SFPLOADMACRO).
+    // True when the op's own instructions release the SrcS banks (SFPLOADMACRO, or the SFPLOAD/SFPSTORE done bits).
     static constexpr bool hw_clears_valids = false;
     // True when the op has load() / op_store() phases and releases the SrcS read bank on its last load (done=1), so the
     // unpack of slice g+2 can be issued between the two phases of slice g.
@@ -137,24 +137,7 @@ struct SrcsBinary<MATH, LAYOUT, SfpuImpl::Sfpi> : SfpuSrcsBinaryOp<SrcsBinary<MA
 
     sfpi_inline static void calculate() {
         using Operand = SfpuOperand<SfpuReg::SrcS, SfpiFormat<LAYOUT, typename Layout::value_type>>;
-        // Two rows per iteration when the op is one instruction and the row count is even (SrcS stores are
-        // always plain NOINC); see calculate_binary_operands_two_rows.
-        constexpr bool two_rows = Layout::ops % 2 == 0 && detail::is_single_instruction_math<MATH>;
-        if constexpr (two_rows) {
-#pragma GCC unroll 8
-            for (int d = 0; d < Layout::ops; d += 2) {
-                calculate_binary_operands_two_rows<MATH>(
-                    Operand{Layout::in0 + d},
-                    Operand{Layout::in1 + d},
-                    Operand{Layout::out + d},
-                    Operand{Layout::in0 + d + 1},
-                    Operand{Layout::in1 + d + 1},
-                    Operand{Layout::out + d + 1});
-            }
-        } else {
-            calculate_binary_operands<MATH, Layout::ops>(
-                Operand{Layout::in0}, Operand{Layout::in1}, Operand{Layout::out});
-        }
+        calculate_binary_operands<MATH, Layout::ops>(Operand{Layout::in0}, Operand{Layout::in1}, Operand{Layout::out});
     }
 };
 
