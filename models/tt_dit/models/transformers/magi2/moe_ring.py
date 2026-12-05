@@ -81,7 +81,9 @@ MR = {"on": os.environ.get("MAGI2_R2_MRING", "0") == "1", "calls": 0,
       # separate cores: the accumulator of shard s starts at s + 1 and ends at s (own shard combined last, locally)
       "mlast": int(os.environ.get("MAGI2_MRING_MLAST", "0")),
       # separate combine cores' math fidelity (2: HiFi2, 3: HiFi3, else HiFi4)
-      "cfid": int(os.environ.get("MAGI2_MRING_CFID", "4"))}  # fmt: skip
+      "cfid": int(os.environ.get("MAGI2_MRING_CFID", "4")),
+      # separate combine cores: the two directions' items in arrival order
+      "dyn": int(os.environ.get("MAGI2_MRING_DYN", "0"))}  # fmt: skip
 SEM_X, SEM_AF, SEM_AB, SEM_Y, SEM_YDONE = 0, 1, 2, 3, 4
 CB_WSOFF, CB_RSCR = 12, 11
 CC_XRM, CC_W, CC_META, CC_SCR, CC_X, CC_OUT = 0, 1, 2, 3, 4, 16
@@ -207,7 +209,7 @@ def moe_ring(layout, x_heads: ttnn.Tensor, r2_all: ttnn.Tensor, xri: ttnn.Tensor
         c = {**c, "mt": MR["mt"]}  # (L1: the combine's buffers share the cores)
     if MR["emt"]:
         c = {**c, "mt": MR["emt"]}
-    key = ("mring", id(mesh), str(linear_fidelity()), split, MR["merged"], MR["cbuf"], MR["lag"], MR["prow0"], MR["pslow"], MR["crows"], pbuf is not None, MR["rsplit"], MR["mlast"], MR["cfid"], cst is not None, MR["hopg"], MR["ne"], MR["slots"], MR["ccols"], rc, MR["bank"], MR["fast"], int(bool(MR["stamp"])), hl, n, d, y_rows, pr, top_k, p_chunks,
+    key = ("mring", id(mesh), str(linear_fidelity()), split, MR["merged"], MR["cbuf"], MR["lag"], MR["prow0"], MR["pslow"], MR["crows"], pbuf is not None, MR["rsplit"], MR["mlast"], MR["cfid"], MR["dyn"], cst is not None, MR["hopg"], MR["ne"], MR["slots"], MR["ccols"], rc, MR["bank"], MR["fast"], int(bool(MR["stamp"])), hl, n, d, y_rows, pr, top_k, p_chunks,
            info.shape[-1], tuple(sorted((k, v) for k, v in c.items())), expert_kernel._layouts(io))  # fmt: skip
     hit = _PROGS.get(key)
     if hit is None:
@@ -302,6 +304,8 @@ def _build(layout, io, hl, n, d, r_rows, rf, pr, p_chunks, top_k, pack1, c, cst=
     rsplit = bool(MR["rsplit"]) and not merged and pbuf is None
     # a70 s24: each accumulator ends at its owner (own shard combined last): no final hop transfer
     mlast = bool(MR["mlast"]) and not merged and pbuf is None
+    # a70 s24: the combine cores take the two directions' items in arrival order (a late backward sum does not stall)
+    dyn = bool(MR["dyn"]) and not merged and pbuf is None and not mlast and not rsplit
     if crows:  # a70 s24: the combine on the grid rows below crows (next to the fabric), the experts on the others
         ylast = gy - nsend - split  # (the last column's work cores are its rows below the gate / senders)
         assert 0 < crows < ylast, (crows, ylast)
@@ -399,7 +403,7 @@ def _build(layout, io, hl, n, d, r_rows, rf, pr, p_chunks, top_k, pack1, c, cst=
         [("RC_CROWS", str(crows))] if crows else []) + (
         [("RC_PSPLIT", "1"), ("RC_WMETA_CB", "5"), ("RC_PDONE_SEM", "6")] if pbuf is not None else []) + (
         [("RC_RSPLIT", "1"), ("RC_RS_REQ", "7"), ("RC_RS_DONE", "8"), ("RC_RS_MB", "9")] if rsplit else []) + (
-        [("RC_MLAST", "1")] if mlast else [])  # fmt: skip
+        [("RC_MLAST", "1")] if mlast else []) + ([("RC_DYN", "1"), ("RC_WMETA_CB", "5")] if dyn else [])  # fmt: skip
     words = ring2.layout(hl)["words"]
     scr = 2 * (BF16_TILE + 512) + max(d * 2, F32_TILE) + 3 * 32 * top_k * 4 + hl * p_chunks * 512 + words * 4
     scr += maxt * 4 + 128
@@ -416,7 +420,7 @@ def _build(layout, io, hl, n, d, r_rows, rf, pr, p_chunks, top_k, pack1, c, cst=
         cb(ci[3], 1, ttnn.uint32, rounded(scr), cc),
         cb(ci[5], 2 * dt, ttnn.bfloat16, BF16_TILE, cc),
     ]
-    if pbuf is not None:  # the reader's per-op words to the writer
+    if pbuf is not None or dyn:  # the reader's per-op words to the writer
         cbs.append(cb(5, 64, ttnn.uint32, 32, cc))
     if not xshare:
         cbs.append(cb(ci[4], slots_k * dt, ttnn.bfloat16, BF16_TILE, cc))

@@ -48,11 +48,20 @@ void kernel_main() {
 #ifndef RC_PSPLIT
 #define RC_PSPLIT 0
 #endif
-#if RC_PSPLIT  // a70 s24 MoE ring, split combine (reader_r2rs.cpp): one meta word per op from the reader
+#ifndef RC_DYN
+#define RC_DYN 0
+#endif
+#if RC_PSPLIT || RC_DYN  // a70 s24 MoE ring, split combine / run-time item order (reader_r2rs.cpp): a meta word per op
     {
+#if RC_PSPLIT
         const auto pbuf_acc = TensorAccessor(buf_args, get_common_arg_val<uint32_t>(4 + 4 * L), TROW_BYTES);
-        CircularBuffer cbwm(RC_WMETA_CB);
         volatile tt_l1_ptr uint32_t* pdone = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(RC_PDONE_SEM));
+#else
+        const auto& pbuf_acc = buf_acc;
+        uint32_t pdone_dummy = 0;
+        uint32_t* pdone = &pdone_dummy;
+#endif
+        CircularBuffer cbwm(RC_WMETA_CB);
         uint32_t pcount = 0, items_done = 0;
         while (items_done < S * 2 * RC_C) {
             cbwm.wait_front(1);

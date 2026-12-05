@@ -148,7 +148,12 @@ void kernel_main() {
     EX_STORE_FENCE();
     *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(RC_RS_MB)) = list_l1 + RC_MAXT * 4;
 #endif
-#if RC_PSPLIT
+#ifndef RC_DYN
+#define RC_DYN 0
+#endif
+#if RC_PSPLIT || RC_DYN
+    // a70 s24 RC_DYN: the plain combine, but the items of the two directions picked at run time (the direction whose
+    // next item's sum has arrived first), so a late backward sum does not hold up the forward chain; writer per-op meta.
     // a70 s24 MoE ring, split combine: from hop 1 on each token tile is two ops. P: W @ Y of the hop (no sum) into
     // the partial buffer pbuf (as soon as the hop's y is written, not waiting for the accumulator); A: P + the arrived
     // sum (two K tiles with W = identity) into the ring buffer, run as soon as the sum arrived. So the accumulator chain
@@ -156,10 +161,12 @@ void kernel_main() {
     // gets one meta word per op (tt | item << 20 | P bit 28 | done-only bit 29) and counts its pbuf writes in the
     // semaphore RC_PDONE_SEM, which an A op waits for (its P landed). Hop 0 tiles: the plain combine (no sum).
     {
+#if RC_PSPLIT
         const uint32_t pbuf_addr = get_common_arg_val<uint32_t>(7);
         const auto pbuf_acc = TensorAccessor(buf_args, pbuf_addr, TROW_BYTES);
-        CircularBuffer cbwm(RC_WMETA_CB);
         volatile tt_l1_ptr uint32_t* pdone = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(RC_PDONE_SEM));
+#endif
+        CircularBuffer cbwm(RC_WMETA_CB);
         volatile tt_l1_ptr uint32_t* yready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(RC_YREADY_SEM));
         const auto wmeta = [&](uint32_t v) {
             cbwm.reserve_back(1);
@@ -175,7 +182,7 @@ void kernel_main() {
             cbm.push_back(1);
         };
         // W @ Y of entry e (C: hop 0, P: hops >= 1); the hop's y is written (yready checked by the caller)
-        const auto op_wy = [&](uint32_t e) {
+        const auto op_wy = [&](uint32_t e, bool sum) {  // (sum: the arrived sum as one more K tile, RC_DYN)
             const uint32_t tt = list[e] & 0xFFFFFu;
             const uint32_t h = tt / IX_T, t = tt % IX_T, c = r2::chunk_of(t);
             issue(tt, 0);
@@ -229,8 +236,9 @@ void kernel_main() {
                 }
             }
             const uint32_t kp = (npairs + 31) >> 5;
-            const uint32_t kt = kp == 0 ? 1 : kp;
-            push_meta(kt, (S == 1) ? 1 : 0);
+            const uint32_t kt = sum ? kp + 1 : (kp == 0 ? 1 : kp);
+            const uint32_t kpairs = sum ? kp : kt;
+            push_meta(kt, (list[e] >> 20) >= (S - 1) * 2 * RC_C ? 1 : 0);
             for (uint32_t z = 0; z < ZERO_BYTES / 4; ++z) {
                 reinterpret_cast<volatile tt_l1_ptr uint32_t*>(zero_l1)[z] = 0;
             }
@@ -243,7 +251,12 @@ void kernel_main() {
             cbx.reserve_back(kt * DT);
             const uint32_t x_l1 = cbx.get_write_ptr();
             const uint32_t x_lim = get_local_cb_interface(cb_x).fifo_limit, x_size = get_local_cb_interface(cb_x).fifo_size;
-            for (uint32_t tq = 0; tq < kt; ++tq) {
+            if (sum) {
+                uint32_t xs = x_l1 + kp * DT * 2048;
+                xs = xs >= x_lim ? xs - x_size : xs;
+                noc.async_read(buf_acc, CoreLocalMem<uint32_t>(xs), TROW_BYTES, {.page_id = tt}, {});
+            }
+            for (uint32_t tq = 0; tq < kpairs; ++tq) {
                 uint32_t xs = x_l1 + tq * DT * 2048;
                 xs = xs >= x_lim ? xs - x_size : xs;
                 const uint32_t j0 = tq * 32;
@@ -264,12 +277,68 @@ void kernel_main() {
                 volatile tt_l1_ptr uint32_t* wt = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(w_l1 + (j >> 5) * F32T);
                 wt[((ti >> 4) * 2 + (col >> 4)) * 256 + (ti & 15) * 16 + (col & 15)] = wbv[j];
             }
+            if (sum) {  // identity W for the sum's K tile
+                volatile tt_l1_ptr uint32_t* wt = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(w_l1 + kp * F32T);
+                for (uint32_t ti = 0; ti < 32; ++ti) {
+                    wt[((ti >> 4) * 2 + (ti >> 4)) * 256 + (ti & 15) * 16 + (ti & 15)] = 0x3F800000u;
+                }
+            }
             for (uint32_t tq = 0; tq < kt; ++tq) {
                 cbx.push_back(DT);
             }
             EX_STORE_FENCE();
             cbw.push_back(KTMAX);
         };
+#if RC_DYN
+        // per direction: the next item (i = k 2 RC + p, the direction's parts p in order, then the next step); entries
+        // of item i are list[istart[i] .. istart[i + 1])
+        uint32_t istart[ITEMS + 1];
+        {
+            uint32_t e = 0;
+            for (uint32_t i = 0; i <= ITEMS; ++i) {
+                while (e < count && (list[e] >> 20) < i) {
+                    ++e;
+                }
+                istart[i] = e;
+            }
+        }
+        uint32_t nxt[2] = {0, RC_C};
+        uint32_t ndone = 0;
+        while (ndone < ITEMS) {
+            invalidate_l1_cache();
+            int pick = -1;
+            for (uint32_t dir = 0; dir < 2; ++dir) {
+                const uint32_t i = nxt[dir];
+                if (i >= ITEMS) {
+                    continue;
+                }
+                const uint32_t k = i / (2 * RC_C), pp = i % (2 * RC_C) - dir * RC_C;
+                bool ok = *yready >= k + 1;
+                if (ok && k > 0) {
+                    volatile tt_l1_ptr uint32_t* ra =
+                        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(RC_READY_SEM + dir));
+                    ok = *ra >= (k - 1) * RC_C + pp + 1;
+                }
+                if (ok && (pick < 0 || i < nxt[pick])) {
+                    pick = (int)dir;
+                }
+            }
+            if (pick < 0) {
+                continue;
+            }
+            const uint32_t i = nxt[pick];
+            for (uint32_t e = istart[i]; e < istart[i + 1]; ++e) {
+                op_wy(e, i >= 2 * RC_C);
+                wmeta(list[e] & 0xFFFFFFFu);
+            }
+            wmeta((i << 20) | (1u << 29));
+            ++ndone;
+            const uint32_t pp = i % (2 * RC_C) - (uint32_t)pick * RC_C;
+            nxt[pick] = pp + 1 < RC_C ? i + 1 : i - pp + 2 * RC_C;
+        }
+        return;
+#endif
+#if RC_PSPLIT
         // A op of entry e: P (pbuf) + the arrived sum (ring buffer), identity weights
         const auto op_add = [&](uint32_t e) {
             const uint32_t tt = list[e] & 0xFFFFFu, i = list[e] >> 20;
@@ -308,7 +377,7 @@ void kernel_main() {
         } while (*yready < 1);
         for (uint32_t i = 0; i < 2 * RC_C; ++i) {
             for (; e < count && (list[e] >> 20) == i; ++e) {
-                op_wy(e);
+                op_wy(e, false);
                 wmeta(list[e]);
             }
             wmeta((i << 20) | (1u << 29));
@@ -341,7 +410,7 @@ void kernel_main() {
                 continue;
             }
             if (pe < count && *yready >= (list[pe] >> 20) / (2 * RC_C) + 1) {
-                op_wy(pe);
+                op_wy(pe, false);
                 wmeta((list[pe] & 0xFFFFFFFu) | (1u << 28));
                 ++pe;
                 ++ps;
@@ -349,6 +418,7 @@ void kernel_main() {
         }
         (void)ps;
         return;
+#endif
     }
 #endif
     for (uint32_t k = 0; k < count; ++k) {
