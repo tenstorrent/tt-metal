@@ -75,16 +75,8 @@ if [ -r /etc/resolv.conf ]; then
 fi
 
 # ── nydusd config (one dedicated nydusd per image, FUSE driver, registry backend) ──
-# nydusd v2.4.x explicitly calls reqwest's .no_proxy() when backend.config.proxy.url
-# is empty, ignoring HTTP_PROXY/HTTPS_PROXY env vars. Forward the runner's proxy
-# into nydusd's config so self-hosted runners behind an egress proxy can fetch blobs.
-PROXY_URL="${NYDUS_PROXY_URL:-${HTTPS_PROXY:-${https_proxy:-${HTTP_PROXY:-${http_proxy:-}}}}}"
-PROXY_JSON=""
-if [ -n "$PROXY_URL" ]; then
-  echo "Configuring nydusd backend proxy: ${PROXY_URL}"
-  PROXY_JSON=$(printf ',\n        "proxy": {\n          "url": "%s",\n          "fallback": false\n        }' "$PROXY_URL")
-fi
-
+# nydusd v2.3.x honors HTTP_PROXY/HTTPS_PROXY/NO_PROXY from the environment
+# (forwarded into containerd-nydus-grpc below) for both blob and auth requests.
 sudo tee "${CONF_DIR}/nydusd-config.fusedev.json" > /dev/null << EOF
 {
   "device": {
@@ -93,7 +85,7 @@ sudo tee "${CONF_DIR}/nydusd-config.fusedev.json" > /dev/null << EOF
       "config": {
         "timeout": 60,
         "connect_timeout": 10,
-        "retry_limit": 3${PROXY_JSON}
+        "retry_limit": 3
       }
     },
     "cache": {
@@ -217,23 +209,30 @@ SNAP_LOG="${ROOT}/logs/containerd-nydus-grpc.stdout.log"
 CTRD_LOG="${ROOT}/logs/containerd.log"
 
 # start_bg <pidfile> <logfile> <command...>: run a root daemon detached, record its pid.
-# All paths here are generated above (no spaces or quotes), so plain quoting is enough.
 start_bg() {
   local pidfile="$1" logfile="$2"
   shift 2
-  sudo -b sh -c "echo \$\$ > '${pidfile}'; exec $* >> '${logfile}' 2>&1 < /dev/null"
+  sudo -b sh -c 'echo $$ > "$1"; logfile="$2"; shift 2; exec "$@" >> "$logfile" 2>&1 < /dev/null' _ "$pidfile" "$logfile" "$@"
 }
+
+# Forward runner proxy env vars explicitly so sudo's env_reset cannot strip them.
+PROXY_ENV=()
+for var in HTTP_PROXY HTTPS_PROXY NO_PROXY http_proxy https_proxy no_proxy; do
+  if [ -n "${!var:-}" ]; then
+    PROXY_ENV+=("${var}=${!var}")
+  fi
+done
 
 # DOCKER_CONFIG lets the snapshotter (and nydusd via it) reuse the registry
 # credentials written by docker/login-action. Credentials are never echoed.
 start_bg "${STATE}/nydus.pid" "$SNAP_LOG" \
-  env "DOCKER_CONFIG=${DOCKER_CONFIG_DIR}" "PATH=${BIN}:/usr/sbin:/usr/bin:/sbin:/bin" \
+  env "DOCKER_CONFIG=${DOCKER_CONFIG_DIR}" "PATH=${BIN}:/usr/sbin:/usr/bin:/sbin:/bin" "${PROXY_ENV[@]}" \
   "${BIN}/containerd-nydus-grpc" --config "${CONF_DIR}/nydus-snapshotter.toml"
 wait_for_socket "$SNAP_SOCK" "nydus-snapshotter" "$SNAP_LOG"
 
 # PATH must contain BIN so containerd-shim-runc-v2 finds the pinned runc.
 start_bg "${STATE}/containerd.pid" "$CTRD_LOG" \
-  env "PATH=${BIN}:/usr/sbin:/usr/bin:/sbin:/bin" \
+  env "PATH=${BIN}:/usr/sbin:/usr/bin:/sbin:/bin" "${PROXY_ENV[@]}" \
   "${BIN}/containerd" --config "${CONF_DIR}/containerd.toml"
 wait_for_socket "$CTRD_SOCK" "containerd" "$CTRD_LOG"
 

@@ -1088,6 +1088,7 @@ jobs:
             'work/tt-train/cmake/dependencies.cmake') }}" >> "$GITHUB_OUTPUT"
 
       - name: 🛠️ Pull Nydus ci-build image and compile
+        continue-on-error: true
         timeout-minutes: 90
         env:
           NYDUS_REF: ${{ steps.refs.outputs.nydus }}

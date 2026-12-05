@@ -8,10 +8,14 @@
 #
 # shellcheck disable=SC2034  # variables are consumed by the sourcing script
 
-# https://github.com/dragonflyoss/nydus/releases/tag/v2.4.6
+# https://github.com/dragonflyoss/nydus/releases/tag/v2.3.4
 # nydus-static: nydusify, nydus-image, nydusd, nydusctl, nydus-overlayfs
-NYDUS_VERSION="v2.4.6"
-NYDUS_SHA256="0647336102a9fb50490100a0bd1a6fd1ea31e063108333f3109d1881b64b08a4"
+# Pinned to v2.3.4: v2.4.x explicitly calls reqwest::ClientBuilder::no_proxy()
+# on the direct client while hardcoding temp_disable_proxy=true for registry
+# auth token requests, which breaks on self-hosted runners behind an HTTP/HTTPS
+# egress proxy (and v2.4.x's hickory-dns rejects non-standard /etc/resolv.conf).
+NYDUS_VERSION="v2.3.4"
+NYDUS_SHA256="8e899fcf31c72d81bd1a166209b210711c5d5b4caeffb5fc90ffb46c4d139b2b"
 
 # https://github.com/containerd/nydus-snapshotter/releases/tag/v0.16.1
 # containerd-nydus-grpc (the proxy snapshotter plugin)
