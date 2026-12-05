@@ -425,7 +425,8 @@ from _ttml.models.llama import (
     create_cpp_llama_model,
 )
 
-from .safetensors_loader import load_from_safetensors
+from ..hf import HfTensor, HfTensors
+from .safetensors_loader import export_hf_checkpoint, export_hf_model, hf_layout, load_from_safetensors
 from .flops import calculate_flops_per_token
 
 __all__ = [
@@ -434,9 +435,14 @@ __all__ = [
     "CppLlamaConfig",
     "create_cpp_llama_model",
     # Python implementations
+    "HfTensor",
+    "HfTensors",
     "Llama",
     "LlamaConfig",
     "LlamaRopeScalingConfig",
     "calculate_flops_per_token",
+    "export_hf_checkpoint",
+    "export_hf_model",
+    "hf_layout",
     "load_from_safetensors",
 ]
