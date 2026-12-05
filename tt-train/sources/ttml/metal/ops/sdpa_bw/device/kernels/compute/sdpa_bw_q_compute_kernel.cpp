@@ -92,6 +92,14 @@ constexpr uint32_t cb_grad_scores = tt::CBIndex::c_11;        // Gradient w.r.t.
 constexpr uint32_t cb_u_scalar_row = tt::CBIndex::c_12;       // u_scalar per row
 constexpr uint32_t cb_grad_query = tt::CBIndex::c_13;         // Output: grad_Q
 constexpr uint32_t cb_u_scaler_output = tt::CBIndex::c_14;    // Output: u_scaler to DRAM for KV kernel
+constexpr uint32_t cb_u_exact = tt::CBIndex::c_19;            // FP32 partial sums of u (UnpackToDestFp32)
+constexpr uint32_t cb_u_lo = tt::CBIndex::c_20;               // their TF32 remainder
+constexpr uint32_t cb_p_mm = tt::CBIndex::c_21;               // P, default unpack mode, for P @ K
+constexpr uint32_t cb_pk_accum = tt::CBIndex::c_22;           // sum_j P_j K_j (UnpackToDestFp32)
+constexpr uint32_t cb_ds_default = tt::CBIndex::c_23;         // scratch for the dS row sums
+constexpr uint32_t cb_ds_sum = tt::CBIndex::c_24;             // running dS sum (UnpackToDestFp32)
+constexpr uint32_t cb_r = tt::CBIndex::c_25;                  // dS row sums in every column (UnpackToDestFp32)
+constexpr uint32_t inv_scaler_bits = INV_SCALER_BITS;         // 1 / scaler
 #ifdef HAS_GATE
 constexpr uint32_t cb_gate = tt::CBIndex::c_15;                     // Input: gate G
 constexpr uint32_t cb_grad_gate = tt::CBIndex::c_16;                // Output: grad_gate
@@ -129,7 +137,9 @@ FORCE_INLINE void process_single_row(uint32_t global_row_idx) {
         cb_mat_mul_reduction,
         v_tiles,
         scaler_bits,
-        cb_u_scaler_output);
+        cb_u_scaler_output,
+        cb_u_exact,
+        cb_u_lo);
 
 #ifdef HAS_GATE
     compute_gated_grad_output_and_grad_gate(
@@ -198,13 +208,22 @@ FORCE_INLINE void process_single_row(uint32_t global_row_idx) {
         // 2-arg pack_reconfig: skip reprogram if new PACK format matches the previously-configured one.
         pack_reconfig_data_format(cb_grad_query_accum, cb_attention_weights);
         pack_tile(matmul_accum_reg, cb_attention_weights);
+#ifndef SKIP_DS_ROW_CORRECTION
+        cb_reserve_back(cb_p_mm, onetile);
+        pack_reconfig_data_format(cb_attention_weights, cb_p_mm);
+        pack_tile(matmul_accum_reg, cb_p_mm);
+#endif
         tile_regs_release();
         cb_push_back(cb_attention_weights, onetile);
+#ifndef SKIP_DS_ROW_CORRECTION
+        cb_push_back(cb_p_mm, onetile);
+#endif
 
         compute_grad_attn_weights(
             cb_dp_grad_output, cb_value, v_tiles, cb_grad_attn_weights, cb_attention_weights, scaler_bits);
 
-        compute_grad_scores(cb_grad_attn_weights, cb_attention_weights, cb_u_scalar_row, scaler_bits, cb_grad_scores);
+        compute_grad_scores(
+            cb_grad_attn_weights, cb_attention_weights, cb_u_exact, scaler_bits, cb_grad_scores, cb_ds_sum, h == 0);
 
         update_grad_query(
             cb_grad_scores,
@@ -214,6 +233,11 @@ FORCE_INLINE void process_single_row(uint32_t global_row_idx) {
             block_size,
             /* do_accumulate */ (h > 0));
         cb_wait_front(cb_grad_query_accum, qk_tiles);
+#ifndef SKIP_DS_ROW_CORRECTION
+        // sum_j P_j K_j, for finalize_grad_query_row's row-sum correction.
+        update_grad_query(cb_p_mm, cb_key, cb_pk_accum, qk_tiles, block_size, /* do_accumulate */ (h > 0));
+        cb_wait_front(cb_pk_accum, qk_tiles);
+#endif
 
         cb_pop_front(cb_key, qk_tiles);
         cb_pop_front(cb_value, v_tiles);
@@ -221,13 +245,25 @@ FORCE_INLINE void process_single_row(uint32_t global_row_idx) {
         cb_pop_front(cb_grad_attn_weights, onetile);
     }
 
-    pack_tiles_to_output(cb_grad_query_accum, cb_grad_query, qk_tiles);
+    finalize_grad_query_row<inv_scaler_bits>(
+        cb_ds_sum,
+        cb_ds_default,
+        cb_u_lo,
+        cb_mat_mul_reduction,
+        cb_r,
+        cb_u_exact,
+        cb_u_scaler_output,
+        cb_grad_query_accum,
+        cb_pk_accum,
+        cb_grad_query,
+        qk_tiles);
 
 #ifdef HAS_GATE
     cb_pop_front(cb_gated_grad_output_local, v_tiles);
     cb_pop_front(cb_gate, v_tiles);
 #endif
     cb_pop_front(cb_u_scalar_row, onetile);
+    cb_pop_front(cb_u_exact, onetile);
     cb_pop_front(cb_intermediates, num_of_interm_tiles);
     cb_pop_front(cb_query, qk_tiles);
     cb_pop_front(cb_attn_output, v_tiles);

@@ -158,30 +158,58 @@ void update_cur_row_max_value(
 // Apply exp(scale * (score - max)) in place on Sk_chunk_t attention-weight tiles, and produce
 // the per-row partial chunk sum (sum over the Sk_chunk_t tiles) into cb_cur_exp_sum.
 //
+// score - max runs on the SFPU in FP32: the scores' FP32 copy (cb_exact_scores, UnpackToDestFp32,
+// packed alongside cb_attention_weights) is copied to DST at full FP32 and the row max is
+// column-broadcast into one more DST slot. cb_attention_weights keeps the default unpack mode
+// because FPU ops (the row-max reduce, the P @ V matmul) read it; the exp tiles overwrite it. The backward recomputes P
+// = exp(scale * score - lse) from FP32 scores, so the lse stored here must come from FP32 scores too: an FPU
+// sub_tiles_bcast_cols reads its operands at TF32 precision, which for scores of magnitude ~3e4 is off by up to ~16 (x
+// scale), and then the backward's P no longer sums to one and its gradients blow up.
+//
 // For Sk_chunk_t > 1 the chunk sum is built directly in L1 via the packer's L1-accumulate path:
 // the first exp tile overwrites cb_cur_exp_sum[0], subsequent tiles add to it. This avoids an
 // extra DST cycle (and an extra row-reduce CB) just to fold the per-tile partial sums together.
 //
-// DST budget: Sk_chunk_t registers are held live across sub_tiles_bcast_cols + exp_tile +
-// (two) pack passes. With fp32_dest_acc_en=true the DST has 4 tiles, so Sk_chunk_t <= 4.
+// DST budget: Sk_chunk_t score registers plus the broadcast max are held live across the pass.
+// With fp32_dest_acc_en=true the DST has 4 tiles, so Sk_chunk_t <= 3 (pick_sk_chunk_t caps it at 2).
 template <uint32_t scaler_fp32, uint32_t scaler_bf16, uint32_t Sk_chunk_t = 1U>
-void apply_exp_inplace_and_find_exp_sum(uint32_t cb_attention_weights, uint32_t cb_cur_max, uint32_t cb_cur_exp_sum) {
+void apply_exp_inplace_and_find_exp_sum(
+    uint32_t cb_attention_weights, uint32_t cb_exact_scores, uint32_t cb_cur_max, uint32_t cb_cur_exp_sum) {
+    static_assert(Sk_chunk_t + 1U <= 4U, "Sk_chunk_t score tiles plus the broadcast max must fit the FP32 DST");
+    constexpr uint32_t max_reg = Sk_chunk_t;
     cb_wait_front(cb_attention_weights, Sk_chunk_t);
+    cb_wait_front(cb_exact_scores, Sk_chunk_t);
     cb_wait_front(cb_cur_max, onetile);
 
-    reconfig_data_format(cb_attention_weights, cb_cur_max);
-    sub_bcast_cols_init(cb_attention_weights, cb_cur_max);
+    reconfig_data_format(cb_exact_scores, cb_cur_max);
+    copy_init(cb_exact_scores);
 
-    // Fused scale+exp: compute exp(scale * (score - max)) in a single SFPU pass.
-    // sdpa_exp_tile_scaled dispatches to the arch-appropriate path (WH sfpi mul or BH LREG12 fold).
     tile_regs_acquire();
     for (uint32_t n = 0; n < Sk_chunk_t; ++n) {
-        sub_tiles_bcast_cols(
-            cb_attention_weights, cb_cur_max, /* in0 tile_idx */ n, /* in1 tile_idx */ 0, /* dst_reg_idx */ n);
-        sdpa_exp_tile_scaled<scaler_fp32, scaler_bf16>(n);
+        copy_tile(cb_exact_scores, /* tile_idx */ n, /* dst_reg_idx */ n);
+    }
+    // Lightweight MOP reinit for unary_bcast<COL> (B2D path), safe inside the acquire block.
+    UNPACK((llk_unpack_A_init<BroadcastType::COL, false, EltwiseBinaryReuseDestType::NONE, false>(
+        false, false, cb_cur_max)));
+    MATH((llk_math_eltwise_unary_datacopy_init<ckernel::DataCopyType::B2D, DST_ACCUM_MODE, BroadcastType::COL>(
+        cb_cur_max)));
+    unary_bcast<BroadcastType::COL>(cb_cur_max, /* tile_idx */ 0, max_reg);
+
+    // exp(scale * (score - max)) after the FP32 subtraction, with the accurate FP32 exp: the backward recomputes P as
+    // exp(scale * score - lse) with the same exp on different arguments, and the fast bf16 exp's argument-dependent
+    // error (~0.2%) then makes P_bw differ from the forward's P (which O, and so u, comes from). Where the softmax is
+    // peaked and the scores large, the resulting nonzero row sums of dS = P (dP - u) dominate dQ.
+    for (uint32_t n = 0; n < Sk_chunk_t; ++n) {
+        sub_binary_tile_init();
+        sub_binary_tile(n, max_reg, n);
+        binop_with_scalar_tile_init();
+        mul_unary_tile(n, scaler_fp32);
+        exp_tile_init</* approx */ false>();
+        exp_tile</* approx */ false>(n);
     }
     tile_regs_commit();
 
+    cb_pop_front(cb_exact_scores, Sk_chunk_t);
     // In-place overwrite of cb_attention_weights. The CB is sized exactly Sk_chunk_t (no
     // double-buffering), so pop+reserve aliases to the same physical L1 slots.
     cb_pop_front(cb_attention_weights, Sk_chunk_t);
@@ -291,10 +319,15 @@ void update_exp_max_diff(uint32_t cb_prev_max_value, uint32_t cb_cur_max_value, 
         /* tile_idx */ 0,
         /* dst_reg_idx */ exp_max_diff_dst_idx);
 
-    // First-column scaled exp: exp(scale * (prev_max - cur_max)).
-    // Both max values are column vectors, so the result is a column vector —
-    // only column 0 has data. Process 4× fewer SFPU iterations than full-tile exp.
-    sdpa_exp_tile_first_column_scaled<scaler_fp32, scaler_bf16>(exp_max_diff_dst_idx);
+    // exp(scale * (prev_max - cur_max)) with the accurate FP32 exp, not the fast bf16 one: this factor rescales the
+    // running sum once per K chunk, and is exactly exp(0) whenever the row max did not move. The fast exp returns
+    // 1.0017 there (its polynomial's c0), so over n chunks the sum, and the stored lse, grew by 1.0017^n (~5% at 30
+    // chunks), and the backward's P = exp(scale * S - lse) came out that much too small. The max values are column
+    // vectors, so this runs once per row tile per chunk.
+    binop_with_scalar_tile_init();
+    mul_unary_tile(exp_max_diff_dst_idx, scaler_fp32);
+    exp_tile_init</* approx */ false>();
+    exp_tile</* approx */ false>(exp_max_diff_dst_idx);
     tile_regs_commit();
 
     tile_regs_wait();
@@ -440,30 +473,36 @@ void recip_tile_inplace(uint32_t cb_in_idx) {
     cb_push_back(cb_in_idx, onetile);
 }
 
-// Compute logsumexp = scale*max + log(sum_exp) and pack to output CB with column-0 masking.
-// Max is unscaled (raw QK^T max), so we multiply by scale to get the correct LSE.
-// Reads from cb_sum_exp (row-reduced) and cb_max WITHOUT consuming them.
-// cb_mask_tile should contain 1.0 in column 0 and 0.0 elsewhere (cb_matmul_reduce).
-// The lse tile is computed entirely in FP32 DST registers for maximum precision.
+// Compute logsumexp = scale*max + log(sum_exp) for every row and pack it to cb_out_lse with the value in every column.
+// The backward loads this tile with copy_tile at full FP32 (UnpackToDestFp32) instead of column-broadcasting a single
+// column: that broadcast passes through SrcB at TF32 precision, and lse is large (scale * max score, ~4e3 for
+// RadixArk's K3.1 drafter), where TF32 is off by up to ~2, so the backward's P = exp(scale*S - lse) was off by up to
+// e^2 per row. Here the row max (bf16, exact in TF32) and the row sum (only a ~5e-4 relative TF32 error, harmless
+// inside log) are column-broadcast into DST and lse is formed in FP32.
+// Max is unscaled (raw QK^T max), so it is multiplied by scale. Reads cb_sum_exp and cb_max WITHOUT consuming them.
 void compute_and_pack_lse(
-    uint32_t cb_sum_exp, uint32_t cb_max, uint32_t cb_out_lse, uint32_t cb_mask_tile, uint32_t scaler_bits) {
-    // mask_tile HW constraint: mask register must be idst_data + 1
+    uint32_t cb_sum_exp, uint32_t cb_max, uint32_t cb_out_lse, uint32_t /* cb_mask_tile */, uint32_t scaler_bits) {
     const uint32_t lse_reg = 0;
-    const uint32_t mask_reg = 1U;
-    const uint32_t max_reg = 2U;
+    const uint32_t max_reg = 1U;
 
     tile_regs_acquire();
 
     reconfig_data_format(cb_sum_exp, cb_sum_exp);
-    copy_init(cb_sum_exp);
-    copy_tile(cb_sum_exp, /* tile_idx */ 0, lse_reg);
+    UNPACK((llk_unpack_A_init<BroadcastType::COL, false, EltwiseBinaryReuseDestType::NONE, false>(
+        false, false, cb_sum_exp)));
+    MATH((llk_math_eltwise_unary_datacopy_init<ckernel::DataCopyType::B2D, DST_ACCUM_MODE, BroadcastType::COL>(
+        cb_sum_exp)));
+    unary_bcast<BroadcastType::COL>(cb_sum_exp, /* tile_idx */ 0, lse_reg);
 
     log_tile_init</* fast_and_approx */ false>();
     log_tile</* fast_and_approx */ false>(lse_reg);
 
-    reconfig_data_format_srca(/* old_cb_idx */ cb_sum_exp, /* new_cb_idx */ cb_max);
-    copy_init(/* new_cb_idx */ cb_max);
-    copy_tile(cb_max, /* tile_idx */ 0, max_reg);
+    reconfig_data_format(cb_max, cb_max);
+    UNPACK(
+        (llk_unpack_A_init<BroadcastType::COL, false, EltwiseBinaryReuseDestType::NONE, false>(false, false, cb_max)));
+    MATH(
+        (llk_math_eltwise_unary_datacopy_init<ckernel::DataCopyType::B2D, DST_ACCUM_MODE, BroadcastType::COL>(cb_max)));
+    unary_bcast<BroadcastType::COL>(cb_max, /* tile_idx */ 0, max_reg);
 
     // lse = scale * max + log(sum_exp)
     binop_with_scalar_tile_init();
@@ -471,13 +510,6 @@ void compute_and_pack_lse(
 
     add_binary_tile_init();
     add_binary_tile(max_reg, lse_reg, lse_reg);
-
-    reconfig_data_format_srca(/* old_cb_idx */ cb_max, /* new_cb_idx */ cb_mask_tile);
-    copy_init(/* new_cb_idx */ cb_mask_tile);
-    copy_tile(cb_mask_tile, /* tile_idx */ 0, mask_reg);
-
-    mask_tile_init();
-    mask_tile(lse_reg, mask_reg);
 
     tile_regs_commit();
 

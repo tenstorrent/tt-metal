@@ -216,8 +216,9 @@ std::pair<xt::xarray<float>, xt::xarray<float>> sdpa_grouped_naive_with_intermed
     xt::xarray<float> Out = xt::xarray<float>::from_shape({B, std::size_t(1), S, qD});
     std::fill(Out.begin(), Out.end(), 0.0F);
 
-    // Intermediates: (B, q_heads, S, 1) - logsumexp per head per sequence position
-    xt::xarray<float> Intermediates = xt::xarray<float>::from_shape({B, q_heads, S, std::size_t(1)});
+    // Intermediates: (B, q_heads, S, 32) - logsumexp replicated across all 32 columns
+    constexpr std::size_t kIntermediateWidth = 32U;
+    xt::xarray<float> Intermediates = xt::xarray<float>::from_shape({B, q_heads, S, kIntermediateWidth});
     std::fill(Intermediates.begin(), Intermediates.end(), 0.0F);
 
     auto group_of_head = [&](std::size_t h) -> std::size_t {
@@ -253,8 +254,11 @@ std::pair<xt::xarray<float>, xt::xarray<float>> sdpa_grouped_naive_with_intermed
                 for (std::size_t j = 0; j < S; ++j) denom += std::exp(scores_row[j] - rmax);
                 denom = std::max(denom, 1e-20F);
 
-                // Store intermediate: logsumexp = max + log(sum_exp)
-                Intermediates(b, h, i, 0) = rmax + std::log(denom);
+                // Store intermediate: logsumexp = max + log(sum_exp) replicated across all 32 columns
+                const float lse_val = rmax + std::log(denom);
+                for (std::size_t col = 0; col < 32U; ++col) {
+                    Intermediates(b, h, i, col) = lse_val;
+                }
 
                 // out_i[h] = sum_j softmax_ij * V[j]
                 for (std::size_t t = 0; t < Dh; ++t) {
@@ -325,8 +329,11 @@ std::pair<xt::xarray<float>, xt::xarray<float>> sdpa_split_heads_naive_with_inte
                 for (std::size_t j = 0; j < S; ++j) denom += std::exp(scores_row[j] - rmax);
                 denom = std::max(denom, 1e-20F);
 
-                // Store intermediate: logsumexp = max + log(sum_exp)
-                Intermediates(b, h, i, 0) = rmax + std::log(denom);
+                // Store intermediate: logsumexp = max + log(sum_exp) replicated across all 32 columns
+                const float lse_val = rmax + std::log(denom);
+                for (std::size_t col = 0; col < 32U; ++col) {
+                    Intermediates(b, h, i, col) = lse_val;
+                }
 
                 // out_i[h] = sum_j softmax_ij * V[j] - store in SPLIT format (B, H, S, Dh_v)
                 for (std::size_t t = 0; t < Dh_v; ++t) {
@@ -463,11 +470,9 @@ std::vector<ttnn::Tensor> composite_sdpa_fw(
     auto sum_exp = ttnn::sum(exp_qk_scaled, /* dim */ 3, /* keepdim */ true);
 
     // Build intermediates tensor with shape (B, H, S, 32)
-    // Format: logsumexp = max + log(sum_exp) at col 0, rest zero-padded
-    auto* device = query.device();
+    // Format: logsumexp = max + log(sum_exp) replicated across all 32 columns
     auto lse = ttnn::add(max_value, ttnn::log(sum_exp));  // (B, H, S, 1)
-    auto padded_zeros = core::zeros(ttnn::Shape{batch_num, heads, seq_len, 31U}, device, lse.dtype());
-    auto intermediates = ttnn::concat(std::vector<ttnn::Tensor>{lse, padded_zeros}, 3);
+    auto intermediates = ttnn::repeat(lse, ttnn::Shape{1U, 1U, 1U, 32U});
 
     auto attention_weights = ttml::metal::softmax(qk_scaled, /* axis */ 3);
 

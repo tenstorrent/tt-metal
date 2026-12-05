@@ -63,6 +63,10 @@ constexpr auto kCurMmOutCbIndex = tt::CBIndex::c_14;     // used for holding cur
 
 constexpr auto kOutputCbIndex = tt::CBIndex::c_15;
 constexpr auto kGateCbIndex = tt::CBIndex::c_16;
+// A second FP32 copy of the masked QK^T scores, UnpackToDestFp32: apply_exp_inplace_and_find_exp_sum copies it into
+// DST at full FP32 for the score - max subtraction. cb_attention_weights itself must stay in the default unpack mode,
+// since the FPU row-max reduce and the P @ V matmul read it.
+constexpr auto kExactScoresCbIndex = tt::CBIndex::c_17;
 
 constexpr uint32_t kNumScalerTiles = 1U;
 constexpr uint32_t kNumCausalMaskTiles = 2U;  // [0] = causal-diag pattern (0 kept / -1e9 masked),
@@ -86,15 +90,16 @@ const std::string kHasGateDefKey = "HAS_GATE";
 //   1. Must divide Ht (so the diagonal of the causal mask falls cleanly within a chunk,
 //      and so the reader never reads past the end of the sequence).
 //   2. Must fit DST under fp32_dest_acc_en=true (DST has 4 tiles): the chunked softmax
-//      holds Sk_chunk_t exp tiles live across one tile_regs cycle, so we cap at 4.
+//      holds Sk_chunk_t score tiles plus the broadcast row max live across one tile_regs cycle
+//      (apply_exp_inplace_and_find_exp_sum), so at most 3; as a power of two, 2.
 //   3. Larger chunks amortize softmax / correction overhead more, but consume L1
 //      proportionally for cb_key, cb_value, and cb_attention_weights.
 //
-// We pick the largest power-of-2 in {1, 2, 4} that divides Ht. Bumping past 4 would require
+// We pick the largest power-of-2 in {1, 2} that divides Ht. Bumping past that would require
 // either fp32_dest_acc_en=false (loses precision) or splitting the exp pass into multiple
 // DST cycles.
 uint32_t pick_sk_chunk_t(uint32_t Ht) {
-    constexpr uint32_t kMaxSkChunkT = 4U;
+    constexpr uint32_t kMaxSkChunkT = 2U;
     for (uint32_t c = kMaxSkChunkT; c > 1U; c /= 2U) {
         if (Ht % c == 0U) {
             return c;
@@ -405,6 +410,8 @@ tt::tt_metal::ProgramDescriptor SDPAForwardProgramFactory::create_descriptor(
     // through this CB for the softmax critical path (~20 ms regression).
     desc.cbs.push_back(make_cb_descriptor(
         all_cores, kAttentionWeightsCbIndex, precise_data_format, float32_single_tile_size_bytes, Sk_chunk_t));
+    desc.cbs.push_back(make_cb_descriptor(
+        all_cores, kExactScoresCbIndex, precise_data_format, float32_single_tile_size_bytes, Sk_chunk_t));
 
     desc.cbs.push_back(make_cb_descriptor(
         all_cores, kPrevMaxValueCbIndex, data_format, bfloat16_single_tile_size_bytes, kMaxValueHolderTiles));
@@ -428,8 +435,10 @@ tt::tt_metal::ProgramDescriptor SDPAForwardProgramFactory::create_descriptor(
     desc.cbs.push_back(
         make_cb_descriptor(all_cores, kCurMmOutCbIndex, precise_data_format, float32_single_tile_size_bytes, vWt));
 
+    // The output CB takes the output tensor's format: bf16 normally, FP32 with fp32_output.
+    const auto output_data_format = datatype_to_dataformat_converter(output.front().dtype());
     desc.cbs.push_back(
-        make_cb_descriptor(all_cores, kOutputCbIndex, data_format, bfloat16_single_tile_size_bytes, vWt));
+        make_cb_descriptor(all_cores, kOutputCbIndex, output_data_format, tt::tile_size(output_data_format), vWt));
 
     // -------------------------------------------------------------------------
     // 3) Create reader/writer kernels
@@ -558,6 +567,8 @@ tt::tt_metal::ProgramDescriptor SDPAForwardProgramFactory::create_descriptor(
         std::vector<tt::tt_metal::UnpackToDestMode> mode(NUM_CIRCULAR_BUFFERS, tt::tt_metal::UnpackToDestMode::Default);
         mode[kPrevMmOutCbIndex] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
         mode[kCurMmOutCbIndex] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
+        // The scores' FP32 copy: apply_exp_inplace_and_find_exp_sum subtracts the row max from them in FP32.
+        mode[kExactScoresCbIndex] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
         return mode;
     };
 
