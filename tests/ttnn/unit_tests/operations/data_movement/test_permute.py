@@ -907,6 +907,412 @@ def test_transpose_empty_to_sharded_output(device, expect_error):
 _BLOCK_FLOATS = (ttnn.bfloat8_b, ttnn.bfloat4_b)
 
 
+@pytest.mark.parametrize("dtype", _BLOCK_FLOATS)
+def test_permute_block_float_nonfinite_device_reference(device, dtype):
+    """Match device conversion of nonfinite values without a host conversion changing NaN signs."""
+    shape = (4, 1, 32, 32)
+    source = torch.ones(shape)
+    source[:, :, ::4, 0] = float("inf")
+    source[:, :, 1::4, 0] = float("-inf")
+    source[:, :, 2::4, 0] = float("nan")
+    config = ttnn.create_sharded_memory_config(shape, ttnn.CoreGrid(y=1, x=4), ttnn.ShardStrategy.HEIGHT)
+    x = ttnn.from_torch(source, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device, memory_config=config)
+    x16 = ttnn.typecast(x, ttnn.bfloat16)
+    y16 = ttnn.permute(x16, (3, 0, 1, 2), memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    reference = ttnn.typecast(y16, dtype)
+    y = ttnn.permute(x, (3, 0, 1, 2), memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    assert_exact(ttnn.to_torch(reference), ttnn.to_torch(y))
+
+
+@pytest.mark.parametrize("dtype", _BLOCK_FLOATS)
+def test_permute_block_float_interleaved_nonzero_padding(device, dtype):
+    """Retain the BF16 fallback for an interleaved input with nonzero padding."""
+    torch.manual_seed(67720)
+    source = torch.randint(4, 8, (4, 1, 32, 64)).float() / 4
+    x = ttnn.from_torch(source, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device)
+    config = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1)
+    y = ttnn.permute(x, (2, 0, 1, 3), memory_config=config, pad_value=1.0)
+    assert y.dtype == dtype and y.is_sharded()
+    assert_exact(ttnn.to_torch(x).permute(2, 0, 1, 3), ttnn.to_torch(y))
+    padded = ttnn.from_device(y).to_torch_with_padded_shape()
+    assert torch.all(padded[..., 1:, :] == 1.0)
+
+
+@pytest.mark.parametrize("dtype", _BLOCK_FLOATS)
+@pytest.mark.parametrize("dims", [(0, 1, 3, 2), (1, 0, 2, 3), (1, 0, 3, 2)])
+@pytest.mark.parametrize("sharded_input", [False, True])
+def test_permute_block_float_tile_invariant_dram_shards(device, dtype, dims, sharded_input):
+    """WH/CN must also derive DRAM shards on a one-dimensional bank grid."""
+    torch.manual_seed(67720)
+    source = torch.randint(4, 8, (4, 1, 32, 64)).float() / 4
+    config = ttnn.MemoryConfig(
+        ttnn.TensorMemoryLayout.BLOCK_SHARDED,
+        ttnn.BufferType.DRAM,
+        ttnn.ShardSpec(_core_grid(((0, 0), (1, 0))), (128, 32), ttnn.ShardOrientation.ROW_MAJOR),
+    )
+    x = ttnn.from_torch(
+        source,
+        dtype=dtype,
+        layout=ttnn.TILE_LAYOUT,
+        device=device,
+        memory_config=config if sharded_input else ttnn.DRAM_MEMORY_CONFIG,
+    )
+    output_config = (
+        None if sharded_input else ttnn.MemoryConfig(ttnn.TensorMemoryLayout.BLOCK_SHARDED, ttnn.BufferType.DRAM)
+    )
+    y = ttnn.permute(x, dims, memory_config=output_config)
+    assert y.dtype == dtype and y.layout == ttnn.TILE_LAYOUT
+    assert y.memory_config().memory_layout == ttnn.TensorMemoryLayout.BLOCK_SHARDED
+    assert y.memory_config().buffer_type == ttnn.BufferType.DRAM
+    assert_exact(ttnn.to_torch(x).permute(dims), ttnn.to_torch(y))
+
+
+@pytest.mark.parametrize("dtype", _BLOCK_FLOATS)
+@pytest.mark.parametrize("dims", [(0, 0, 1, 3), (0, 1, 1, 2), (0, 2, 2, 1)])
+def test_permute_sharded_block_float_rejects_repeated_dims(device, dtype, dims, expect_error):
+    shape = (4, 1, 32, 32)
+    config = ttnn.create_sharded_memory_config(shape, ttnn.CoreGrid(y=1, x=4), ttnn.ShardStrategy.HEIGHT)
+    x = ttnn.from_torch(torch.ones(shape), dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device, memory_config=config)
+    with expect_error(RuntimeError, "Invalid permutation: duplicate or out of range value"):
+        ttnn.permute(x, dims, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+
+
+@pytest.mark.parametrize("dtype", [ttnn.bfloat16, *_BLOCK_FLOATS])
+@pytest.mark.parametrize("buffer_type", [ttnn.BufferType.L1, ttnn.BufferType.DRAM])
+def test_permute_tiled_nd_shard_alignment(device, dtype, buffer_type):
+    """Moving a one-element batch shard to W merges four contiguous shards into one."""
+    torch.manual_seed(67720)
+    source = torch.randint(4, 8, (4, 1, 32, 32)).float() / 4
+    spec = ttnn.NdShardSpec(
+        ttnn.Shape([1, 1, 32, 32]),
+        _core_grid(((0, 0), (3, 0))),
+        ttnn.ShardOrientation.ROW_MAJOR,
+        ttnn.ShardDistributionStrategy.CONTIGUOUS_1D,
+    )
+    config = ttnn.MemoryConfig(buffer_type, spec)
+    x = ttnn.from_torch(source, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device, memory_config=config)
+    y = ttnn.permute(x, (2, 1, 3, 0))
+    assert y.dtype == dtype and y.layout == ttnn.TILE_LAYOUT
+    assert y.is_sharded() and y.memory_config().buffer_type == buffer_type
+    assert y.memory_config().nd_shard_spec is not None
+    assert_exact(ttnn.to_torch(x).permute(2, 1, 3, 0), ttnn.to_torch(y))
+
+
+@pytest.mark.parametrize("dtype", [ttnn.bfloat16, *_BLOCK_FLOATS])
+@pytest.mark.parametrize("input_buffer", [ttnn.BufferType.L1, ttnn.BufferType.DRAM])
+def test_permute_tiled_derive_dram_block_shards(device, dtype, input_buffer):
+    """A derived DRAM grid must name DRAM banks, including when the input is in L1."""
+    torch.manual_seed(67720)
+    source = torch.randint(4, 8, (4, 1, 64, 64)).float() / 4
+    if input_buffer == ttnn.BufferType.L1:
+        grid, shard_shape = _core_grid(((0, 0), (1, 1))), (128, 32)
+    else:
+        grid, shard_shape = _core_grid(((0, 0), (1, 0))), (256, 32)
+    config = ttnn.MemoryConfig(
+        ttnn.TensorMemoryLayout.BLOCK_SHARDED,
+        input_buffer,
+        ttnn.ShardSpec(grid, shard_shape, ttnn.ShardOrientation.ROW_MAJOR),
+    )
+    x = ttnn.from_torch(source, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device, memory_config=config)
+    y = ttnn.permute(
+        x, (2, 1, 3, 0), memory_config=ttnn.MemoryConfig(ttnn.TensorMemoryLayout.BLOCK_SHARDED, ttnn.BufferType.DRAM)
+    )
+    assert y.dtype == dtype and y.layout == ttnn.TILE_LAYOUT
+    assert y.memory_config().memory_layout == ttnn.TensorMemoryLayout.BLOCK_SHARDED
+    assert y.memory_config().buffer_type == ttnn.BufferType.DRAM
+    assert_exact(ttnn.to_torch(x).permute(2, 1, 3, 0), ttnn.to_torch(y))
+
+
+@pytest.mark.parametrize("dtype", _BLOCK_FLOATS)
+@pytest.mark.parametrize("kind", ["height", "width", "block", "nd_round_robin", "nd_contiguous"])
+@pytest.mark.parametrize("buffer_type", [ttnn.BufferType.L1, ttnn.BufferType.DRAM])
+@pytest.mark.parametrize("orientation", [ttnn.ShardOrientation.ROW_MAJOR, ttnn.ShardOrientation.COL_MAJOR])
+@pytest.mark.parametrize("dims", [(2, 0, 1, 3), (3, 0, 1, 2), (2, 1, 3, 0)])
+@pytest.mark.parametrize("sharded_output", [False, True])
+def test_permute_block_float_shard_placements(device, dtype, kind, buffer_type, orientation, dims, sharded_output):
+    """Copy, transpose and cross-tile regrouping with each shard layout and orientation."""
+    shape = (4, 1, 64, 64)
+    if kind.startswith("nd"):
+        grid = _core_grid(((0, 0), (3, 0)))
+        strategy = (
+            ttnn.ShardDistributionStrategy.ROUND_ROBIN_1D
+            if kind == "nd_round_robin"
+            else ttnn.ShardDistributionStrategy.CONTIGUOUS_1D
+        )
+        config = ttnn.MemoryConfig(
+            buffer_type,
+            ttnn.NdShardSpec(ttnn.Shape([1, 1, 32, 32]), grid, orientation, strategy),
+        )
+    else:
+        if kind == "height":
+            layout, shard_shape = ttnn.TensorMemoryLayout.HEIGHT_SHARDED, (64, 64)
+            grid = _core_grid(((0, 0), (3, 0)))
+        elif kind == "width":
+            layout, shard_shape = ttnn.TensorMemoryLayout.WIDTH_SHARDED, (256, 32)
+            grid = _core_grid(((0, 0), (1, 0)))
+        else:
+            layout = ttnn.TensorMemoryLayout.BLOCK_SHARDED
+            if buffer_type == ttnn.BufferType.L1:
+                grid, shard_shape = _core_grid(((0, 0), (1, 1))), (128, 32)
+            else:
+                grid = _core_grid(((0, 0), (1, 0)))
+                shard_shape = (256, 32) if orientation == ttnn.ShardOrientation.ROW_MAJOR else (128, 64)
+        config = ttnn.MemoryConfig(layout, buffer_type, ttnn.ShardSpec(grid, shard_shape, orientation))
+
+    torch.manual_seed(67720)
+    source = torch.randn(shape) * torch.pow(2.0, torch.arange(64).float() % 19 - 9).reshape(1, 1, 64, 1)
+    tensors = []
+    try:
+        x = ttnn.from_torch(
+            source,
+            dtype=dtype,
+            layout=ttnn.TILE_LAYOUT,
+            device=device,
+            memory_config=config,
+        )
+        tensors.append(x)
+        decoded = ttnn.to_torch(x)
+        expected = decoded.permute(dims).contiguous()
+        if dims[-1] != 3:
+            x16 = ttnn.from_torch(decoded, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+            tensors.append(x16)
+            y16 = ttnn.permute(x16, dims, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+            tensors.append(y16)
+            reference = ttnn.typecast(y16, dtype)
+            tensors.append(reference)
+            expected = ttnn.to_torch(reference)
+        y = ttnn.permute(x, dims, memory_config=None if sharded_output else ttnn.L1_MEMORY_CONFIG)
+        tensors.append(y)
+        assert y.dtype == dtype and y.layout == ttnn.TILE_LAYOUT
+        assert tuple(y.shape) == tuple(expected.shape)
+        if sharded_output:
+            assert y.is_sharded() and y.memory_config().buffer_type == buffer_type
+            if kind.startswith("nd"):
+                assert y.memory_config().nd_shard_spec is not None
+            else:
+                assert y.memory_config().memory_layout == config.memory_layout
+        else:
+            assert y.memory_config() == ttnn.L1_MEMORY_CONFIG
+        assert torch.equal(ttnn.to_torch(y), expected)
+        assert torch.equal(ttnn.to_torch(x), decoded)
+    finally:
+        for tensor in reversed(tensors):
+            ttnn.deallocate(tensor)
+
+
+@pytest.mark.parametrize("dtype", _BLOCK_FLOATS)
+@pytest.mark.parametrize("shape", [(4, 1, 64, 64), (4, 17, 33, 65), (4, 33, 17, 33)])
+@pytest.mark.parametrize("dims", list(itertools.permutations(range(4))))
+@pytest.mark.parametrize("output_memory_config", [None, ttnn.L1_MEMORY_CONFIG, ttnn.DRAM_MEMORY_CONFIG])
+def test_permute_sharded_block_float_all_permutations(device, dtype, shape, dims, output_memory_config):
+    """All 24 permutations, including N/C becoming W and the default sharded output (#67720)."""
+    padded_shape = (
+        *shape[:-2],
+        math.ceil(shape[-2] / 32) * 32,
+        math.ceil(shape[-1] / 32) * 32,
+    )
+    sharded = ttnn.create_sharded_memory_config(
+        shape=padded_shape,
+        core_grid=ttnn.CoreGrid(y=1, x=4),
+        strategy=ttnn.ShardStrategy.HEIGHT,
+    )
+    torch.manual_seed(67720)
+    source = torch.randn(shape) * torch.pow(2.0, torch.arange(shape[-2]).float() % 19 - 9).reshape(1, 1, -1, 1)
+    tensors = []
+    try:
+        x = ttnn.from_torch(
+            source,
+            dtype=dtype,
+            layout=ttnn.TILE_LAYOUT,
+            device=device,
+            memory_config=sharded,
+        )
+        tensors.append(x)
+        decoded = ttnn.to_torch(x)
+        expected = decoded.permute(dims).contiguous()
+        if dims[-1] != 3:
+            # Compare with one final device requantization after the BF16 permute.
+            # Keep the reference in DRAM so padded outputs do not exhaust L1.
+            x16 = ttnn.from_torch(decoded, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+            tensors.append(x16)
+            y16 = ttnn.permute(x16, dims, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+            tensors.append(y16)
+            assert torch.equal(ttnn.to_torch(y16), expected)
+            reference = ttnn.typecast(y16, dtype)
+            tensors.append(reference)
+            expected = ttnn.to_torch(reference)
+
+        y = ttnn.permute(x, dims, memory_config=output_memory_config)
+        tensors.append(y)
+        assert y.dtype == dtype and y.layout == ttnn.TILE_LAYOUT
+        assert tuple(y.shape) == tuple(expected.shape)
+        if output_memory_config is None:
+            assert y.memory_config().memory_layout == sharded.memory_layout
+            assert y.memory_config().buffer_type == sharded.buffer_type
+        else:
+            assert y.memory_config() == output_memory_config
+        assert torch.equal(ttnn.to_torch(y), expected)
+        padded = ttnn.from_device(y).to_torch_with_padded_shape()
+        assert torch.count_nonzero(padded[..., y.shape[-2] :, :]) == 0
+        assert torch.count_nonzero(padded[..., y.shape[-1] :]) == 0
+        assert torch.equal(ttnn.to_torch(x), decoded)
+    finally:
+        for tensor in reversed(tensors):
+            ttnn.deallocate(tensor)
+
+
+@pytest.mark.parametrize("dtype", _BLOCK_FLOATS)
+@pytest.mark.parametrize(
+    "shape",
+    [
+        (4, 1, 64, 64),
+        (4, 17, 32, 96),
+        (4, 32, 32, 64),
+        (4, 33, 32, 64),
+        (4, 33, 17, 33),
+        (4, 17, 33, 17),
+        (4, 1, 33, 65),
+        (1, 4, 65, 33),
+    ],
+)
+@pytest.mark.parametrize("dims", [(2, 0, 1, 3), (2, 1, 0, 3)])
+@pytest.mark.parametrize("output_memory_config", [ttnn.L1_MEMORY_CONFIG, ttnn.DRAM_MEMORY_CONFIG])
+def test_permute_sharded_block_float_preserves_width(device, dtype, shape, dims, output_memory_config):
+    """Preserve groups/padding across tile boundaries, including source reuse with singleton N or C (#67720)."""
+    padded_shape = (
+        *shape[:-2],
+        math.ceil(shape[-2] / 32) * 32,
+        math.ceil(shape[-1] / 32) * 32,
+    )
+    sharded = ttnn.create_sharded_memory_config(
+        shape=padded_shape,
+        core_grid=ttnn.CoreGrid(y=1, x=4),
+        strategy=ttnn.ShardStrategy.HEIGHT,
+    )
+    row_scale = torch.pow(2.0, torch.arange(shape[-2]).float() % 7 - 3).reshape(1, 1, shape[-2], 1)
+    # Repeat with new allocations and data, also exercising reuse of the cached program.
+    for seed in (67720, 67721):
+        torch.manual_seed(seed)
+        source = torch.randn(shape) * row_scale
+        x = ttnn.from_torch(
+            source,
+            dtype=dtype,
+            layout=ttnn.TILE_LAYOUT,
+            device=device,
+            memory_config=sharded,
+        )
+        y = None
+        try:
+            decoded = ttnn.to_torch(x)
+            expected = decoded.permute(dims).contiguous()
+            y = ttnn.permute(x, dims, memory_config=output_memory_config)
+            assert y.dtype == dtype
+            assert y.memory_config() == output_memory_config
+            assert y.layout == ttnn.TILE_LAYOUT
+            assert tuple(y.shape) == tuple(expected.shape)
+            assert torch.equal(ttnn.to_torch(y), expected)
+            padded = ttnn.from_device(y).to_torch_with_padded_shape()
+            assert torch.count_nonzero(padded[..., y.shape[-2] :, :]) == 0
+            assert torch.count_nonzero(padded[..., y.shape[-1] :]) == 0
+            assert x.memory_config() == sharded and x.dtype == dtype
+            assert torch.equal(ttnn.to_torch(x), decoded)
+        finally:
+            if y is not None:
+                ttnn.deallocate(y)
+            ttnn.deallocate(x)
+
+
+@pytest.mark.parametrize("dtype", _BLOCK_FLOATS)
+@pytest.mark.parametrize(
+    "shape",
+    [
+        (4, 1, 64, 64),
+        (4, 17, 17, 33),
+        (4, 33, 33, 64),
+        (4, 2, 1, 32),
+        (4, 1, 64, 2),
+        (4, 1, 33, 65),
+        (1, 4, 65, 33),
+    ],
+)
+@pytest.mark.parametrize("dims", [(3, 0, 1, 2), (3, 1, 0, 2)])
+@pytest.mark.parametrize("output_memory_config", [ttnn.L1_MEMORY_CONFIG, ttnn.DRAM_MEMORY_CONFIG])
+def test_permute_sharded_block_float_regroups_width(device, dtype, shape, dims, output_memory_config):
+    """Regroup exponents like device typecast, including mixed valid/padding groups (#67720)."""
+    padded_shape = (
+        *shape[:-2],
+        math.ceil(shape[-2] / 32) * 32,
+        math.ceil(shape[-1] / 32) * 32,
+    )
+    sharded = ttnn.create_sharded_memory_config(
+        shape=padded_shape,
+        core_grid=ttnn.CoreGrid(y=1, x=4),
+        strategy=ttnn.ShardStrategy.HEIGHT,
+    )
+    row_scale = torch.pow(2.0, torch.arange(shape[-2]).float() % 19 - 9).reshape(1, 1, shape[-2], 1)
+    for seed in (67720, 67721):
+        torch.manual_seed(seed)
+        source = torch.randn(shape) * row_scale
+        if shape == (4, 1, 64, 64):
+            # The selected values need a smaller exponent than their old groups.
+            # Taking max(source exponents) instead would lose the small increment.
+            increment = 1 / 64 if dtype == ttnn.bfloat8_b else 1 / 4
+            source[0] = 1 + increment
+            source[0, 0, ::2, :] = 4
+            source[0, 0, ::2, 0] = 1
+            # Halfway cases distinguish hardware rounding from host packing;
+            # negative values that quantize to zero must become positive zero.
+            row_values = torch.tensor(
+                [
+                    2,
+                    1 + increment,
+                    1 + 3 * increment,
+                    -1 - increment,
+                    -1 - 3 * increment,
+                    0,
+                    0.001,
+                    -0.001,
+                ]
+            )
+            source[1, 0] = row_values.repeat(8).unsqueeze(-1)
+            source[2] = 0
+
+        tensors = []
+        try:
+            x = ttnn.from_torch(
+                source,
+                dtype=dtype,
+                layout=ttnn.TILE_LAYOUT,
+                device=device,
+                memory_config=sharded,
+            )
+            tensors.append(x)
+            decoded = ttnn.to_torch(x)
+            expected = decoded.permute(dims).contiguous()
+            x16 = ttnn.typecast(x, ttnn.bfloat16)
+            tensors.append(x16)
+            y16 = ttnn.permute(x16, dims, memory_config=output_memory_config)
+            tensors.append(y16)
+            assert torch.equal(ttnn.to_torch(y16), expected)
+            reference = ttnn.typecast(y16, dtype)
+            tensors.append(reference)
+
+            y = ttnn.permute(x, dims, memory_config=output_memory_config)
+            tensors.append(y)
+            assert y.dtype == dtype and y.layout == ttnn.TILE_LAYOUT
+            assert y.memory_config() == output_memory_config
+            assert tuple(y.shape) == tuple(expected.shape)
+            assert torch.equal(ttnn.to_torch(y), ttnn.to_torch(reference))
+            padded = ttnn.from_device(y).to_torch_with_padded_shape()
+            assert torch.count_nonzero(padded[..., y.shape[-2] :, :]) == 0
+            assert torch.count_nonzero(padded[..., y.shape[-1] :]) == 0
+            assert x.memory_config() == sharded and x.dtype == dtype
+            assert torch.equal(ttnn.to_torch(x), decoded)
+        finally:
+            for tensor in reversed(tensors):
+                ttnn.deallocate(tensor)
+
+
 def _one_exponent_input(shape, seed=0):
     """Values in +-[1, 2) for a block float. They share one exponent, so values an op moves into another block of the
     tile come back exactly."""

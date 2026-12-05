@@ -43,10 +43,12 @@ void bind_permute(nb::module_& mod) {
                  - TILE, ROW_MAJOR
                * - UINT8
                  - ROW_MAJOR
-               * - BFLOAT8_B
+               * - BFLOAT8_B, BFLOAT4_B
                  - TILE
 
-            ``BFLOAT8_B`` is supported for interleaved tensors of rank 4 or less.
+            ``BFLOAT8_B`` and ``BFLOAT4_B`` support interleaved and sharded tensors with standard 32x32 tiles
+            and ``pad_value=0.0``. When the last dimension changes, values are regrouped under new shared exponents
+            and may be rounded again. For sharded inputs, preserving the last dimension preserves the logical input values.
 
             On Quasar, the input can also be an MX tensor (one of ``ttnn.MX_DTYPES``) in TILE layout. MX tensors are
             supported for any rank. Swapping N and C of a rank-4 tensor, and the identity permutation, run natively.

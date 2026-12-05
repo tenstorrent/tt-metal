@@ -17,6 +17,7 @@
 #include "permute_device_operation.hpp"
 #include "ttnn/device_operation.hpp"
 #include "ttnn/operations/data_movement/common/common.hpp"
+#include "ttnn/operations/data_movement/common/synthesize_output_shard_spec.hpp"
 #include "ttnn/operations/data_movement/transpose/device/transpose_utils.hpp"
 #include "ttnn/operations/copy/typecast/typecast.hpp"
 #include "ttnn/operations/core/core.hpp"
@@ -111,6 +112,23 @@ PermuteDeviceOperation::spec_return_value_t PermuteDeviceOperation::compute_outp
                 return input_tensor.nd_shard_spec()->shard_shape[dim];
             });
             nd_spec = nd_spec.with_shard_shape(Shape(std::move(shard_shape_vec)));
+            if (input_tensor.layout() == Layout::TILE) {
+                // A batch shard extent moved into H/W need not be tile aligned.
+                // Reuse the ND derivation to align it and keep CONTIGUOUS_1D's
+                // shard-count/grid invariant when that alignment merges shards.
+                ttsl::SmallVector<uint32_t> permuted_padded_shape(attributes.dims.size());
+                std::transform(
+                    attributes.dims.begin(), attributes.dims.end(), permuted_padded_shape.begin(), [&](auto dim) {
+                        return input_tensor.padded_shape()[dim];
+                    });
+                nd_spec = common::rescale_nd_shard_spec_for_output(
+                    nd_spec,
+                    Shape(std::move(permuted_padded_shape)),
+                    output_shape,
+                    input_tensor.dtype(),
+                    tt::tt_metal::PageConfig(input_tensor.layout()),
+                    output_mem_config.buffer_type());
+            }
         }
         // A non-ND input cannot have produced an ND config by defaulting, so this one came from
         // the caller and is already expressed in the output frame: honor it verbatim.
@@ -136,7 +154,8 @@ PermuteDeviceOperation::spec_return_value_t PermuteDeviceOperation::compute_outp
         // Adapt input shard spec only when input/output share the same shard layout.
         bool derived = false;
         if (input_tensor.is_sharded() && input_tensor.shard_spec().has_value() &&
-            input_tensor.memory_config().memory_layout() == output_mem_config.memory_layout()) {
+            input_tensor.memory_config().memory_layout() == output_mem_config.memory_layout() &&
+            input_tensor.memory_config().buffer_type() == output_mem_config.buffer_type()) {
             const auto& from_shape = input_tensor.padded_shape();
             auto vol_except_last = [](const auto& shape) {
                 return std::accumulate(shape.cbegin(), shape.cend() - 1, uint64_t{1}, std::multiplies<uint64_t>());
@@ -163,9 +182,20 @@ PermuteDeviceOperation::spec_return_value_t PermuteDeviceOperation::compute_outp
             }
         }
         if (!derived) {
-            // Generate a fresh shard spec for the permuted shape.
-            auto shard_spec = transpose::generate_transpose_shard_spec(
-                input_tensor, output_padded_shape, output_mem_config.memory_layout());
+            // DRAM banks form a one-dimensional grid; worker-core coordinates
+            // are only valid for L1 outputs.
+            auto shard_spec =
+                output_mem_config.buffer_type() == tt::tt_metal::BufferType::DRAM
+                    ? common::synthesize_output_shard_spec(
+                          {static_cast<uint32_t>(input_tensor.device()->num_dram_channels()), 1},
+                          output_padded_shape,
+                          output_mem_config.memory_layout(),
+                          {.input_orientation = input_tensor.shard_spec().has_value()
+                                                    ? std::optional{input_tensor.shard_spec()->orientation}
+                                                    : std::nullopt,
+                           .caller_tag = "Permute"})
+                    : transpose::generate_transpose_shard_spec(
+                          input_tensor, output_padded_shape, output_mem_config.memory_layout());
             output_mem_config =
                 MemoryConfig(output_mem_config.memory_layout(), output_mem_config.buffer_type(), shard_spec);
         }
