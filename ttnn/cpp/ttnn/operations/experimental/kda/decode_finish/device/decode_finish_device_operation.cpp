@@ -4,7 +4,7 @@
 
 #include "decode_finish_device_operation.hpp"
 #include "ttnn/device_operation.hpp"
-#include <tt-metalium/constants.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
 
 namespace ttnn::experimental::prim {
 

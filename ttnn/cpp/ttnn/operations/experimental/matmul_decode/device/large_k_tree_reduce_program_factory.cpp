@@ -4,9 +4,9 @@
 
 #include "matmul_decode_large_k_device_operation.hpp"
 #include "matmul_decode_device_operation.hpp"
-#include "tt-metalium/constants.hpp"
-#include "tt-metalium/core_coord.hpp"
-#include <tt-metalium/work_split.hpp>
+#include "tt-metalium/data_formats/tile_constants.hpp"
+#include "tt-metalium/vocabulary/core_coord.hpp"
+#include <tt-metalium/utils/work_split.hpp>
 
 #include <algorithm>
 #include <bit>

@@ -4,8 +4,8 @@
 
 #include "matmul_decode_large_k_device_operation.hpp"
 
-#include "tt-metalium/constants.hpp"
-#include "tt-metalium/work_split.hpp"
+#include "tt-metalium/data_formats/tile_constants.hpp"
+#include "tt-metalium/utils/work_split.hpp"
 #include "ttnn/device_operation.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
 

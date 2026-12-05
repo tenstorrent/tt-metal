@@ -9,7 +9,7 @@
 
 #include "matmul_decode_device_operation.hpp"
 #include "ttnn/tensor/tensor.hpp"
-#include <tt-metalium/mesh_coord.hpp>
+#include <tt-metalium/vocabulary/mesh_coord.hpp>
 
 // Descriptor-facing (nanobind-friendly) mirror of MatmulDecodeDeviceOperation, matching the
 // pattern ttnn::prim::MatmulDeviceOperation / MatmulParams / MatmulInputs use for the plain

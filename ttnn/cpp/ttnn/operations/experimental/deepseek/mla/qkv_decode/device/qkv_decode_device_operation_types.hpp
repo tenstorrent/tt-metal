@@ -8,7 +8,7 @@
 #include <vector>
 
 #include "ttnn/tensor/tensor.hpp"
-#include <tt-metalium/base_types.hpp>
+#include <tt-metalium/workload/specification/compute_modes.hpp>
 
 namespace ttnn::operations::experimental::deepseek::mla::qkv_decode {
 
