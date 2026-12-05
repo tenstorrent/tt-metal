@@ -5,6 +5,8 @@
 #include "ttnn/operations/transformer/sdpa/device/sparse_sdpa_device_operation.hpp"
 #include "ttnn/operations/transformer/sdpa/device/kernels/sparse_sdpa_common.hpp"
 #include "ttnn/operations/data_movement/common/common.hpp"
+#include <algorithm>
+#include <numeric>
 #include <tt-metalium/mesh/allocator.hpp>
 #include <tt-metalium/discovery/hal.hpp>
 #include <tt-metalium/workload/legacy/kernel_types.hpp>  // preferred_noc_for_dram_read
@@ -239,6 +241,28 @@ tt::tt_metal::ProgramDescriptor::CBDescriptors make_cbs(
     return {tt::tt_metal::hal::get_l1_alignment(), tt::tt_metal::hal::get_dram_alignment()};
 }
 
+// Each core's KV staging index (kv_stage::KvStage: staged run u lives on staging core u % cores). Picks of nearby rows
+// read consecutive runs; consecutive staging indices step through the row-major core list by a stride coprime with the
+// core count and longer than a grid row, so those runs sit on a diagonal rather than on neighbours in one row. Core 0
+// keeps index 0 (it plans and multicasts the staging).
+std::vector<uint32_t> staging_indices(const std::vector<CoreCoord>& cores) {
+    const auto n = static_cast<uint32_t>(cores.size());
+    uint32_t x0 = UINT32_MAX, x1 = 0;
+    for (const auto& c : cores) {
+        x0 = std::min<uint32_t>(x0, c.x);
+        x1 = std::max<uint32_t>(x1, c.x);
+    }
+    uint32_t stride = n > 0 ? x1 - x0 + 2 : 1;
+    while (std::gcd(stride, n) != 1) {
+        ++stride;
+    }
+    std::vector<uint32_t> index(n);
+    for (uint32_t s = 0; s < n; ++s) {
+        index[static_cast<uint64_t>(s) * stride % n] = s;
+    }
+    return index;
+}
+
 // CB bytes of a program, each CB rounded up as ProgramImpl::allocate_circular_buffers places it (at the DRAM
 // alignment, not the L1 one).
 uint64_t cb_footprint(const tt::tt_metal::ProgramDescriptor::CBDescriptors& cbs, uint64_t cb_align) {
@@ -408,6 +432,7 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
     const auto& core_grid = attrs.worker_core_grid;
     const auto cores = corerange_to_cores(core_grid, std::nullopt, /*row_wise=*/true);
     const uint32_t num_cores = cores.size();
+    const std::vector<uint32_t> stage_index = staging_indices(cores);
 
     const uint32_t n_chunks = topk / k_chunk;
     const Plan plan = select_plan(attrs, t);
@@ -657,7 +682,8 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
                 xy.x <= ks::COORD_MASK && xy.y <= ks::COORD_MASK,
                 "sparse_sdpa staging packs NoC coordinates in {} bits",
                 ks::COORD_BITS);
-            xy_words[i / ks::XY_PER_WORD] |= ks::xy_in_word(i, xy.x, xy.y);
+            const uint32_t s = stage_index[i];
+            xy_words[s / ks::XY_PER_WORD] |= ks::xy_in_word(s, xy.x, xy.y);
         }
         for (auto* kernel : {&reader_desc, &writer_desc}) {
             kernel->common_runtime_args.insert(kernel->common_runtime_args.end(), xy_words.begin(), xy_words.end());
@@ -698,7 +724,8 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
             }
         }
         for (auto* kernel : {&reader_desc, &writer_desc, &compute_desc}) {
-            kernel->emplace_runtime_args(core, {tok_start, tok_count, head_c0, tail_c1, prev_x, prev_y, i});
+            kernel->emplace_runtime_args(
+                core, {tok_start, tok_count, head_c0, tail_c1, prev_x, prev_y, stage_index[i]});
         }
     }
 
