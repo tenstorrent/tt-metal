@@ -155,6 +155,8 @@ class FuserConfig(TestConfig):
             )
 
     def generate_variant_hash(self):
+        from .kernel_generator import format_state
+
         NON_COMPILATION_ARGUMENTS = [
             "run_configs",
             "variant_id",
@@ -178,6 +180,8 @@ class FuserConfig(TestConfig):
             for field_name, value in self.__dict__.items()
             if field_name not in NON_COMPILATION_ARGUMENTS
         ]
+        # The generated sources depend on the formatter, so a warm artifacts dir must not reuse the other state's variant.
+        temp_str.append(format_state())
 
         self.variant_id = sha256(str(" | ".join(temp_str)).encode()).hexdigest()
 

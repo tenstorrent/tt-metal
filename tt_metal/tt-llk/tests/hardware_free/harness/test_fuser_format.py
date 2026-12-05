@@ -172,3 +172,158 @@ def test_cache_key_follows_the_kernel_text(tmp_path, monkeypatch):
     other, _ = _cached_build(tmp_path, monkeypatch, build, "int b;\n")
     assert sorted(first) == sorted(again)
     assert len(other) == 2
+
+
+def _variant_id(monkeypatch, tmp_path, state):
+    from fuser.fuser_config import FuserConfig
+
+    if state is None:
+        monkeypatch.delenv("LLK_FUSER_FORMAT", raising=False)
+    else:
+        monkeypatch.setenv("LLK_FUSER_FORMAT", state)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    config = SimpleNamespace(pipeline=[], same_fields="x")
+    FuserConfig.generate_variant_hash(config)
+    return config.variant_id
+
+
+def test_variant_id_follows_the_format_state(tmp_path, monkeypatch):
+    # One artifacts dir, one case, LLK_FUSER_FORMAT flipped: the second run must not reuse the first's variant.
+    pinned = _variant_id(monkeypatch, tmp_path, "0")
+    assert pinned == _variant_id(monkeypatch, tmp_path, "0")
+    assert pinned != _variant_id(monkeypatch, tmp_path, None)
+
+
+def _fake_formatter(tmp_path, name, version):
+    tool_dir = tmp_path / name
+    tool_dir.mkdir()
+    tool = tool_dir / "clang-format"
+    tool.write_text(
+        f'#!/bin/sh\nif [ "$1" = "--version" ]; then echo "clang-format version {version}"; exit 0; fi\n'
+        "echo '// formatted'; cat\n"
+    )
+    tool.chmod(tool.stat().st_mode | stat.S_IEXEC)
+    return tool_dir
+
+
+def _fused_build(tmp_path, monkeypatch, artefacts):
+    """One generate_and_build_test of a stub pipeline, device compile replaced by a file write."""
+    from fuser.fuser_config import FuserConfig
+    from fuser.kernel_generator import FusedKernelGenerator
+    from helpers.chip_architecture import ChipArchitecture
+    from helpers.test_config import CoverageBuild, ProfilerBuild, TestConfig
+
+    sources = []
+
+    def compile_part(self, name, command, source):
+        sources.append(self._kernel_sources[name])
+        Path(command[-1]).write_text(self._kernel_sources[name])
+
+    monkeypatch.setattr(TestConfig, "_compile_kernel_part", compile_part)
+    monkeypatch.setattr(
+        TestConfig, "_extra_src_include_flag_lists", lambda self: ([], [])
+    )
+    monkeypatch.setattr(
+        TestConfig,
+        "_argv",
+        staticmethod(lambda *parts: ["g++", "-x", "c++", "-", "-o", parts[-1][0]]),
+    )
+    for attr in (
+        "GXX",
+        "ARCH_COMPUTE",
+        "OPTIONS_ALL",
+        "OPTIONS_LINK",
+        "RISCV_SOURCES",
+        "LINKER_SCRIPTS",
+        "CODE_SHIFT",
+        "ENABLE_PERF_COUNTERS",
+        "DEVICE_PRINT_ENABLED",
+    ):
+        monkeypatch.setattr(TestConfig, attr, "", raising=False)
+    monkeypatch.setattr(TestConfig, "LINKER_SCRIPTS", tmp_path, raising=False)
+    monkeypatch.setattr(FuserConfig, "_kernel_source_include", lambda self: "")
+    monkeypatch.setattr(
+        FuserConfig, "_barrier_reservation_include", lambda self: "", raising=False
+    )
+    monkeypatch.setattr(TestConfig, "build_shared_artefacts", lambda self: None)
+    monkeypatch.setattr(
+        TestConfig, "resolve_compile_options", lambda self: ("", tmp_path / "l.ld", "")
+    )
+    monkeypatch.setattr(
+        FusedKernelGenerator, "generate_all", lambda self: {"math": "int f();\n"}
+    )
+    monkeypatch.setattr(TestConfig, "INFRA_TESTING", False)
+    monkeypatch.setattr(TestConfig, "ARTEFACTS_DIR", artefacts, raising=False)
+    monkeypatch.setattr(TestConfig, "SYNC_DIR", tmp_path / "sync", raising=False)
+    monkeypatch.setattr(TestConfig, "KERNEL_COMPONENTS", ["math"])
+    for attr in ("SHARED_OBJ_DIR", "PROFILER_SHARED_OBJ_DIR", "TESTS_WORKING_DIR"):
+        monkeypatch.setattr(TestConfig, attr, tmp_path, raising=False)
+    monkeypatch.setenv("LLK_HOME", str(tmp_path / "llk"))
+    (tmp_path / "sync").mkdir(exist_ok=True)
+
+    config = FuserConfig.__new__(FuserConfig)
+    config.global_config = SimpleNamespace(
+        architecture=ChipArchitecture.QUASAR,
+        regenerate_cpp=True,
+        profiler_enabled=False,
+    )
+    config.pipeline = []
+    config.same_fields = "x"
+    config.skip_build_header = True
+    config.coverage_build = CoverageBuild.No
+    config.profiler_build = ProfilerBuild.No
+    config.compile_time_formats = True
+    config.requires_vector_ext = False
+    config.requires_device_print = False
+    config.OPTIONS_ALL = ""
+    config.ARTEFACTS_DIR = artefacts
+    config.test_name = "fused/case.cpp"
+    config.generate_variant_hash()
+    done = artefacts / config.test_name / config.variant_id / ".build_complete"
+    existed = done.exists()
+    config.generate_and_build_test()
+    return config.variant_id, existed, done.exists(), sources
+
+
+def test_second_build_after_a_format_change_regenerates(tmp_path, monkeypatch):
+    # One artifacts dir: pinned off, then the default with a clang-format on PATH, then a newer clang-format.
+    artefacts = tmp_path / "artefacts"
+    monkeypatch.setenv("LLK_FUSER_FORMAT", "0")
+    first_id, first_existed, first_done, first_src = _fused_build(
+        tmp_path, monkeypatch, artefacts
+    )
+    monkeypatch.delenv("LLK_FUSER_FORMAT")
+    tool_dir = _fake_formatter(tmp_path, "host", "0")
+    monkeypatch.setenv("PATH", f"{tool_dir}:/usr/bin:/bin")
+    second_id, second_existed, second_done, second_src = _fused_build(
+        tmp_path, monkeypatch, artefacts
+    )
+    tool_dir = _fake_formatter(tmp_path, "upgraded", "1")
+    monkeypatch.setenv("PATH", f"{tool_dir}:/usr/bin:/bin")
+    third_id, third_existed, third_done, _ = _fused_build(
+        tmp_path, monkeypatch, artefacts
+    )
+    assert len({first_id, second_id, third_id}) == 3
+    assert (not third_existed) and third_done
+    assert (not first_existed) and first_done
+    assert (not second_existed) and second_done
+    assert not any("// formatted" in s for s in first_src)
+    assert all("// formatted" in s for s in second_src)
+
+
+def test_variant_id_follows_the_formatter_version(tmp_path, monkeypatch):
+    ids = []
+    for version in ("1", "2"):
+        tool_dir = _fake_formatter(tmp_path, f"v{version}", version)
+        monkeypatch.setenv("PATH", f"{tool_dir}:/usr/bin:/bin")
+        ids.append(_variant_id_on_path(monkeypatch))
+    assert ids[0] != ids[1]
+
+
+def _variant_id_on_path(monkeypatch):
+    from fuser.fuser_config import FuserConfig
+
+    monkeypatch.delenv("LLK_FUSER_FORMAT", raising=False)
+    config = SimpleNamespace(pipeline=[], same_fields="x")
+    FuserConfig.generate_variant_hash(config)
+    return config.variant_id
