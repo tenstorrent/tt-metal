@@ -259,6 +259,10 @@ Fused port measured (pf_gdnfused16b, 894b79e6c6f; Opts.gdn_fused, still opt-in):
 - Gate design lesson: test_gdn_state_long's L0 bound (0.007) fails for the shipped phased path too (0.0101, bf16
   projections, PRECISION.md), so a new GDN path is gated on equality with the shipped path's numbers (fused vs phased),
   not on that absolute bound; the bound itself stays unchanged.
+- Further GDN-prefill precision levers: none worth building (L21 CPU emulation, 32K long prompt, S rel vs fp32: shipped
+  0.0094, fp32 projection / conv outputs 0.0087, fp32 chunk core 0.0093; the error is the x bf16 / in_proj bf8 inputs,
+  shared with decode; the deep-layer prefill vs decode state gap comes in with the layer's input stream). Details:
+  PRECISION.md (f3512bb3b1f).
 - The first attempt (pf_gdnfused16) failed at its first step on ttnn.CoreType.Worker (no such member): the reason for
   tools/ttnn_names.py (static name check before any device job).
 Chunk invariance (tests/test_chunk_inv.py, long_B1[:2048], 512 vs 1024): rounding, not a defect.
