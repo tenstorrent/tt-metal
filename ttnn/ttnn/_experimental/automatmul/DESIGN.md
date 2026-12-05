@@ -5934,12 +5934,17 @@ Each gap gives the suspected mechanism and the probe that would settle it.
     (c3 measured 47.44 / 42.62 / 25.86 / 43.32 for bf16 HiFi4 M 64 / M 32, bf8 LoFi M 64, bf16 HiFi2 M 64; the model at
     the measured clock 51.85 / 49.25 / 36.47 / 50.09): ISR-8; no pick depends on it.
 - **ISR-10 (open, round 5, found by the ISR-9 check; from the ISR branch's BANDS pricing, not ISR-6): prepared strips,
-  bf16 HiFi4 K 3072 N 3072 M 32, DRAM I/O: the pick is c2 where c1 is faster.** Same die (a08u02, job 258126, amm only):
-  ISR-6 tree prepared strips c2 40.36 us vs b87056f's c1 39.80 (+1.4 %); the probe: c1 39.80 / c2 40.71 at 1.346 GHz,
-  priced c1 40.32 / c2 39.88; at the measured clock the cycle model gives c1 40.09 / c2 39.72 (c2 under-priced ~1 us: not
-  the clock). In place (no conversion) the same case is faster than b87056f (39.92 vs 41.05). M 128 c3 (both trees) read
-  +1.2-1.8 % vs b87056f in that back-to-back pair at 0.87 vs 0.83 GHz while job 258116 measured 57.4 at 0.95: the 75 W
-  limiter's run-to-run spread; needs an interleaved ABBA before a verdict.
+  bf16 HiFi4 K 3072 N 3072 M 32, DRAM I/O: the pick is c2 where c1 is faster; and M 128 c3 runs ~1 % slower than
+  b87056f.** Interleaved ABBA, b87056f vs this tree, same die (a08u02, job 258128, 8 pairs, fresh process each, P):
+  M 32 prepared strips c2 40.36 vs b87056f c1 39.82, +1.37 % (95 % CI +1.35 / +1.40 %); M 32 in place 0.973; M 64 in place
+  / strips 0.979 / 0.975; M 128 c3 (both trees) in place +0.80 % (CI +0.53 / +1.07), strips +1.07 % (CI +0.86 / +1.28) at
+  0.870 vs 0.826 GHz stamped (this tree ~6 % more cycles; mechanism open). Per-core L1 stamps of M 32 strips (job
+  258139, `fp_model/isr6/exa/258139`): c1 39.92 / c2 40.54 us; the weight streams end 38.0-38.6 (c1) and 38.3-39.1 us
+  (c2): c2's 768 requests of 2-4 KB per bank (c1: 144 of 16 KB) end ~0.4 us later (~0.9 cycles per request beyond
+  REQ_A_RD's 0.5); the tail from the last weight block to the last output write is ~1.1 us in both, where the model has
+  c1 1.35 / c2 0.97 (c1's output tail over-priced, c2's under). Priced (at the measured 1.346 GHz) c1 40.09 / c2 39.72 vs
+  measured 39.92 / 40.54. Both terms need their mechanism (per-request channel cost by request size in situ; the
+  output-write tail by writer count) before a price change; not changed this round.
 - **ISR-4: the swap variant with small strided pieces.** kv512_bf4 k2 swap (weights on NoC1) measures 10.89 vs 9.05
   unswapped and the model priced it 8.14 with REQ_A_RD on NoC1; NoC1 reads keep REQ_A_CYC 5 (no NoC1 measurement).
 
