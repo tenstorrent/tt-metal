@@ -16,13 +16,17 @@ to RESULT.md; kernels in ``kernels/`` (``mf_*``).
 
 Core roles on the 11 x 10 grid (``Layout``; NoC columns break after logical x = 6):
 
-* 64 **workers** (the 7 x 10 block minus 6 spare cores; worker c = K tile c of x).  NoC 1 kernel (``worker_weights``): streams
-  the worker's weights (8 router tiles, 4 gate + 4 up + scalar gate, 4 down; ``prepare_*``: DRAM-sharded so a worker's tiles are
-  contiguous), later (workers 0..31 = tokens) runs the top-8 + softmax of token c.  NoC 0 kernel (``worker_dm``): x tile,
-  x_rows, the 17 partial tiles to the reducers, the block tile.  Compute: the 17 partials, then the down product * gate.
-* 17 **reducers** at x = 7 / 8: sum the 64 partial tiles of one output tile (router logits 0..7, gate 8..11, up 12..15, scalar
-  gate 16); router tiles are scattered row by row to the token workers, the shared tiles go to the gather core.
-* the **gather core** (8, 7): silu(gate) * up and sigmoid(scalar gate), multicast to the worker rectangle.
+* 64 **workers** (the 7 x 10 block minus 6 spare cores), a 16 x 4 grid: worker (kg, ng) = K group kg (x tiles 4 kg .. 4 kg + 3) x
+  N group ng (output tiles ``NSET[ng]``: router 0..3, router 4..7, gate 8..11, up 12..15 + the scalar gate 16).  NoC 1 kernel
+  (``worker_weights``): streams the worker's weight tiles per output tile (``prepare_*``: DRAM-sharded so a worker's tiles are
+  contiguous), later (the 32 router workers = tokens) runs the top-8 + softmax of token c.  NoC 0 kernel (``worker_dm``): x tile
+  reads, x_rows (untilized by the compute kernel), the 4 or 5 partial tiles to the reducers (rotated order, sent as they are
+  packed), the block tile.  Compute: one partial per output tile (4 matmuls over the K group), then the down product * gate.
+* 17 **reducers**: sum the 16 K-group partials of one output tile in fp32 and apply the activation (silu on gate tiles, sigmoid on
+  the scalar gate); router tiles go to the **router-gather core** (one multicast of the 8 logit tiles to every token worker's ``lg``
+  landing buffer), the shared tiles go to the **gather core**: mid = silu(gate) * up on the FPU, one multicast to the rectangle.
+* every role set is a union of a few rectangles (``rects``): the dispatcher pays per core range, so the layout search minimises the
+  number of ranges (dispatch floor 20 -> 10 us), see ``F1F2_DESIGN.md``.
 
 Synchronisation is **flag in payload** only (no semaphores): see ``kernels/mf_common.h``.
 """
