@@ -21,8 +21,15 @@ from PIL import Image
 from models.experimental.kimi_k3_moonvit_v2.reference.checkpoint import CHECKPOINT_ENV
 from models.experimental.kimi_k3_moonvit_v2.reference.kimi_k3_vision_processing import KimiK3VisionProcessor
 from models.experimental.kimi_k3_moonvit_v2.service import format as media_format
-from models.experimental.kimi_k3_moonvit_v2.service.media import KimiK3Media, _stub_rows, tokenizer_source
+from models.experimental.kimi_k3_moonvit_v2.service.media import (
+    K3Image,
+    K3Video,
+    KimiK3Media,
+    _stub_rows,
+    tokenizer_source,
+)
 from models.experimental.kimi_k3_moonvit_v2.tests.common import MEDIA_CONFIG, MEDIA_PAD, random_array
+from models.experimental.kimi_k3_moonvit_v2.tt import video_prep
 from models.experimental.kimi_k3_moonvit_v2.tt.image_prep import pixels_to_patches
 from models.experimental.kimi_k3_moonvit_v2.tt.vision_model import check_output_rows
 
@@ -53,7 +60,7 @@ def test_prepare_matches_hf(processor, hw):
     _, h, w = grid_thws[0].tolist()
     assert (item.grid_h, item.grid_w) == (h // 2, w // 2)
     assert item.n_tokens == h * w // 4
-    assert media.placeholder_token_ids == {"image": MEDIA_PAD}
+    assert media.placeholder_token_ids == {"image": MEDIA_PAD, "video": MEDIA_PAD}
     assert (item.height, item.width) == hw
     assert media.stored_nbytes(item) == 16 + item.n_tokens * TEXT_HIDDEN * 2
 
@@ -101,7 +108,7 @@ def test_constructor_loads_the_tokenizer(expect_error):
 @pytest.mark.parametrize(
     "kind,array,message",
     [
-        ("video", random_array(28, 28), "does not accept video"),
+        ("audio", random_array(28, 28), "does not accept audio"),
         ("image", np.zeros((28, 28, 4), np.uint8), "RGB"),
         ("image", np.zeros((28, 28, 3), np.float32), "uint8"),
         ("image", np.zeros((28, 28), np.uint8), "uint8"),
@@ -113,6 +120,66 @@ def test_prepare_rejects(expect_error, kind, array, message):
         KimiK3Media(MEDIA_CONFIG).prepare(kind, array)
 
 
+@pytest.mark.parametrize(
+    "kind,array,fps,message",
+    [
+        ("video", np.zeros((2, 28, 28, 3), np.uint8), None, "needs its frame rate"),
+        ("video", random_array(28, 28), 8.0, r"\[N, height, width, 3\]"),
+        ("video", np.zeros((2, 28, 28, 3), np.uint8), 0.0, "positive frame rate"),
+        ("image", random_array(28, 28), 8.0, "fps is for a video"),
+    ],
+)
+def test_prepare_rejects_by_kind(expect_error, kind, array, fps, message):
+    """The kind decides the input: a video needs its frames as [N, H, W, 3] and their frame rate, an image no fps."""
+    with expect_error(ValueError, message):
+        KimiK3Media(MEDIA_CONFIG).prepare(kind, array, fps=fps)
+
+
+def test_prepare_video():
+    """A video item: its frames sampled, resized at the per-frame limit and chunked (video_prep.video_chunks), a grid
+    per chunk, and one slot for every chunk's tokens."""
+    media = KimiK3Media(MEDIA_CONFIG)
+    frames = np.stack([random_array(200, 300, seed=s) for s in range(10)])
+    item = media.prepare("video", frames, fps=10.0)
+    chunks, timestamps, plan = video_prep.video_chunks(frames, 10.0, media.config)
+    assert isinstance(item, K3Video)
+    assert len(item.chunks) == len(chunks) == 2
+    assert all(np.array_equal(a, b) for a, b in zip(item.chunks, chunks))
+    assert item.timestamps == tuple(timestamps) == ("00:00:00.000", "00:00:00.500")
+    assert (item.grid_h, item.grid_w) == (plan.frame.grid_h // 2, plan.frame.grid_w // 2)
+    assert (item.height, item.width) == (200, 300)
+    assert item.chunk_tokens == plan.chunk_tokens and item.n_tokens == 2 * plan.chunk_tokens
+    assert media.stored_nbytes(item) == 16 + item.n_tokens * TEXT_HIDDEN * 2
+
+
+def test_same_picture_as_image_and_as_video_frame():
+    """The kind decides the resize: a 4K picture as an image keeps 4x the patches it has as a video frame."""
+    media = KimiK3Media(MEDIA_CONFIG)
+    picture = np.zeros((2160, 3840, 3), np.uint8)
+    image = media.prepare("image", picture)
+    video = media.prepare("video", picture[None], fps=30.0)
+    assert isinstance(image, K3Image) and isinstance(video, K3Video)
+    assert (image.grid_h, image.grid_w) == (78, 138)
+    assert (video.grid_h, video.grid_w) == (49, 86)
+
+
+def test_video_expansion():
+    """<|media_begin|>video WxH<|media_content|>, each chunk's start time and its pads, then <|media_end|>: the pads
+    are the item's embeddings, chunk after chunk, and the rest is that text, tokenized."""
+    media = KimiK3Media(MEDIA_CONFIG)
+    frames = np.stack([random_array(200, 300, seed=s) for s in range(10)])
+    item = media.prepare("video", frames, fps=10.0)
+    runs = media.expansion(item)
+    assert [n for token, n in runs if token == MEDIA_PAD] == [item.chunk_tokens] * len(item.chunks)
+    assert all(n == 1 for token, n in runs if token != MEDIA_PAD)
+    text = media.tokenizer.decode([token for token, _ in runs])
+    want = "<|media_begin|>video 300x200<|media_content|>"
+    want += "".join(f"{ts}<|media_pad|>" for ts in item.timestamps) + "<|media_end|>"
+    assert text == want
+    # The pieces are tokenized on their own; here that is the same as the whole prompt tokenized at once.
+    assert [token for token, _ in runs] == media.tokenizer.encode(want)
+
+
 def test_prepare_takes_read_only_and_flipped_images():
     """prepare takes a read-only image, and a flipped or channel-swapped view like its copy."""
     media = KimiK3Media(MEDIA_CONFIG)
@@ -122,6 +189,18 @@ def test_prepare_takes_read_only_and_flipped_images():
     assert np.array_equal(media.prepare("image", read_only).pixels, media.prepare("image", image).pixels)
     for view in (image[::-1], image[:, ::-1], image[..., ::-1]):
         assert np.array_equal(media.prepare("image", view).pixels, media.prepare("image", view.copy()).pixels)
+
+
+def test_video_pickles_out_of_band():
+    """A video item's chunks go out of band too."""
+    media = KimiK3Media(MEDIA_CONFIG)
+    item = media.prepare("video", np.stack([random_array(224, 280, seed=s) for s in range(6)]), fps=8.0)
+    buffers = []
+    stream = pickle.dumps(item, protocol=5, buffer_callback=buffers.append)
+    assert len(stream) < 4096
+    back = pickle.loads(stream, buffers=buffers)
+    assert back.timestamps == item.timestamps and back.n_tokens == item.n_tokens
+    assert all(np.array_equal(a, b) for a, b in zip(back.chunks, item.chunks))
 
 
 def test_image_pickles_out_of_band():
@@ -305,8 +384,8 @@ def test_load_rejects_before_ttnn(expect_error, weights_path, mesh, options, mes
     media = KimiK3Media(MEDIA_CONFIG)
     with expect_error(ValueError, message):
         media.load(mesh, weights_path, "image", options)
-    with expect_error(ValueError, "does not accept video"):
-        media.load(mesh, weights_path, "video", options)
+    with expect_error(ValueError, "does not accept audio"):
+        media.load(mesh, weights_path, "audio", options)
 
 
 def test_stub_does_not_import_ttnn():
@@ -317,7 +396,8 @@ def test_stub_does_not_import_ttnn():
         f"media = KimiK3Media({MEDIA_CONFIG!r})\n"
         "media.load(None, '', 'image', {'stub_embeddings': True})\n"
         "item = media.prepare('image', np.zeros((30, 40, 3), np.uint8))\n"
-        "media.encode([item], [memoryview(bytearray(media.stored_nbytes(item)))])\n"
+        "video = media.prepare('video', np.zeros((5, 30, 40, 3), np.uint8), fps=8.0)\n"
+        "media.encode([item, video], [memoryview(bytearray(media.stored_nbytes(i))) for i in (item, video)])\n"
         "media.close()\n"
         "assert 'ttnn' not in sys.modules, 'ttnn imported'\n"
     )
@@ -352,5 +432,22 @@ def test_stub_encode_writes_a_value_prefill_reads():
     assert media_format.Header.read(fetched).kind == "image"
     rows = media_format.embeddings(fetched, TEXT_HIDDEN)
     (pads,) = [n for token, n in media.expansion(item) if token == MEDIA_PAD]
+    assert rows.shape == (pads, TEXT_HIDDEN) == (item.n_tokens, TEXT_HIDDEN)
+    assert np.array_equal(rows, _stub_rows(item, TEXT_HIDDEN))
+
+
+def test_stub_encode_writes_a_video_value_prefill_reads():
+    """A video's stored value: the video header, then one row per <|media_pad|> of its expansion, chunk after chunk."""
+    media = stub_media()
+    item = media.prepare("video", np.stack([random_array(56, 84, seed=s) for s in range(7)]), fps=8.0)
+    buf = memoryview(bytearray(media.stored_nbytes(item)))
+    media.encode([item], [buf])
+    media.close()
+
+    fetched = memoryview(bytes(buf))
+    assert media_format.Header.read(fetched).kind == "video"
+    assert bytes(fetched[:16]) == bytes([1]) + bytes(15)  # kind 1 ("video"), then zero padding
+    rows = media_format.embeddings(fetched, TEXT_HIDDEN)
+    pads = sum(n for token, n in media.expansion(item) if token == MEDIA_PAD)
     assert rows.shape == (pads, TEXT_HIDDEN) == (item.n_tokens, TEXT_HIDDEN)
     assert np.array_equal(rows, _stub_rows(item, TEXT_HIDDEN))
