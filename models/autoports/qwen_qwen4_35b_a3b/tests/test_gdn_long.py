@@ -6,6 +6,7 @@ state carried on device; S rel vs the fp32 reference (S_ref) and vs the referenc
 the op sees) at each checkpoint, per variant (call geometry, program, WY inverse, chunk size).
   SNAPSHOT=1 tools/devjob.sh gdn_long 1800 python -m models.autoports.qwen_qwen4_35b_a3b.tests.test_gdn_long
 """
+
 from __future__ import annotations
 
 import argparse
@@ -126,6 +127,33 @@ def main():
             print(f"one 2048 call, ours vs stock: o rel {r['o']:.2e}, S rel {r['S']:.2e}")
             res["ours_vs_stock_2048"] = r
             ok = r["o"] < 1e-2
+            # padded call as prefill.py makes it: S = 1500 valid rows of 2048, g / beta zero past S, and g / beta
+            # sliced from a 32-wide tensor (prefill: a = ab[..., 0:8]) so their tile padding holds other values
+            Sv, Sp = 1500, 2048
+            mk = torch.zeros(Sp, 1)
+            mk[:Sv] = 1
+            for garbage in (False, True):
+                gb = []
+                for n in ("g", "beta"):
+                    w = torch.randn(1, 1, Sp, 32) * 3 if garbage else torch.zeros(1, 1, Sp, 32)
+                    w[0, 0, :, :8] = d[n][:Sp] * mk
+                    t = ttnn.slice(up(w, ttnn.float32), [0, 0, 0, 0], [1, 1, Sp, 8])
+                    gb.append(ttnn.reshape(t, (1, Sp, 8)))
+                args = [up(d[n][:Sp][None].contiguous(), ttnn.bfloat16) for n in ("q", "k", "v")] + gb
+                dm = h(gdnc.dlm1(gb[0], Sp))  # [8, NC, 32, 32]
+                gs = (d["g"][:Sp] * mk).reshape(Sp // 32, 32, 8).sum(1).T  # [8, NC]
+                rd = rel(dm[..., 0, 0], torch.expm1(gs))
+                S = up(torch.zeros(1, 8, 128, 128), ttnn.float32)
+                o1, f1 = gdnc.run(*args, S, consts)
+                o2, f2 = T.chunk_gated_delta_rule(*args, scale=128**-0.5, initial_state=S, output_final_state=True,
+                                                  chunk_size=32, output_head_major=True, eye=consts[0],
+                                                  tril=consts[1], ones=consts[2], masks=consts[3])  # fmt: skip
+                o1h, o2h = h(o1).reshape(8, Sp, 128)[:, :Sv], h(o2).reshape(8, Sp, 128)[:, :Sv]
+                r = dict(dlm1=rd, o=rel(o1h, o2h), S=rel(h(f1), h(f2)))
+                print(f"padded {Sv}/{Sp} garbage pad {garbage}: dlm1 rel vs torch {rd:.2e}, ours vs stock o rel "
+                      f"{r['o']:.2e}, S rel {r['S']:.2e}")  # fmt: skip
+                res[f"padded_garbage{int(garbage)}"] = r
+                ok = ok and r["o"] < 1e-2 and rd < 1e-4
             print("PASS" if ok else "FAIL")
     finally:
         close_mesh(mesh)
