@@ -5945,6 +5945,22 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   c1 1.35 / c2 0.97 (c1's output tail over-priced, c2's under). Priced (at the measured 1.346 GHz) c1 40.09 / c2 39.72 vs
   measured 39.92 / 40.54. Both terms need their mechanism (per-request channel cost by request size in situ; the
   output-write tail by writer count) before a price change; not changed this round.
+  - Kernel bisection (coordinator; Galaxy a08u02, jobs 258157 / 258164, 4 interleaved passes, fresh process each, forced
+    plans, P us @ GHz; b87 = the b87056f tree, door = this tree, bank3 = this tree with the request VC = bank & 3 as
+    b87056f, nofast = this tree without the fast row loop). M128 c3 in place: b87 62.09 @ 0.836, bank3 62.20 @ 0.842,
+    door 62.49 @ 0.880, nofast 63.04 @ 0.911; M128 c3 strips: 62.21 / 62.35 / 62.73 / 63.11. The cost is the per-program
+    VC map (door_vcs): +0.6 / +0.8 % against b87056f, +0.2 % with bank & 3 (inside the passes' spread); fast_rows is not it
+    (removing it costs more, also on strips where it is never taken: code layout). The same map is worth 4 % elsewhere
+    (M32 in place c1: door 39.59 vs bank3 41.31 vs b87 41.09), so it stays; choosing the map per plan needs its cost on
+    plans like this one priced (mechanism not found: the 75 W limiter runs the door_vcs program 5 % faster in AICLK and
+    still 0.6 % slower in time). M32 strips: c1 b87 / bank3 / door 39.87 / 39.89 / 39.90, c2 40.95 / 40.78 / 40.57: the
+    kernels are equal (c1) or faster (c2); the loss is the pick (b87056f's planner c1 39.87, this tree's c2 40.56,
+    +1.7 %), i.e. the c2 / c1 price. In-situ request-size probe (M32 c1 strips, generic loop, pieces capped, P): 16 / 8 / 4
+    / 2 KB 39.89 / 39.92 / 40.13 / 43.05 us (0.3 / 0.8 cycles per added request at 8 / 4 KB; 2 KB is issue-bound at the
+    generic loop's 238 cycles per piece, priced). The c2 / c1 decomposition from the stamps: weight stream +0.45 us (624
+    more requests per bank at ~0.7 cycles each beyond REQ_A_RD), last-block-to-last-write tail c1 1.05 / c2 0.88 us
+    (priced 1.35 / 0.97), launch / period gap c1 ~0.34 / c2 ~0.68 us (110 vs 120 cores; fixed_us has no core term). Not
+    priced this round.
 - **ISR-4: the swap variant with small strided pieces.** kv512_bf4 k2 swap (weights on NoC1) measures 10.89 vs 9.05
   unswapped and the model priced it 8.14 with REQ_A_RD on NoC1; NoC1 reads keep REQ_A_CYC 5 (no NoC1 measurement).
 
