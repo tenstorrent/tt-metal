@@ -772,10 +772,10 @@ void bind_sdpa(nb::module_& mod) {
                 fall back to prefix zero to keep accesses in bounds; outputs from that invalid replay
                 must be discarded.
             circular_kv_cache (bool): The sliding KV cache is a circular buffer of whole chunk-sized
-                slabs (chunk group g lives in local slab g % n_slabs; the writer wraps host-side). The
+                slabs (chunk group g lives in local slab g % n_slabs; the writer wraps per row). The
                 slab count is derived on-device from the cache/Q geometry (>= 2 whole slabs required).
                 logical_n / kv_actual_isl stay TRUE ABSOLUTE values. Requires sliding_window_size +
-                kv_actual_isl with complete aligned groups. The metadata path is unsupported.
+                kv_actual_isl; rotated (unaligned) chunks are supported. The metadata path is unsupported.
                 Defaults to False.
             persistent_output_buffer_joint_k (ttnn.Tensor, optional): Persistent buffer for the
                 gathered joint K tensor [b x nhv x L x dv]. Allocated internally when omitted.

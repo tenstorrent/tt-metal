@@ -338,10 +338,8 @@ void validate_runtime_patched_scalars(const RingJointSDPAParams& args, const Rin
             kv_actual_isl,
             args.logical_n);
         if (args.circular_kv_cache) {
-            // Circular sliding KV: logical_n legitimately exceeds the physical capacity — the cache
-            // keeps only the newest chunk-group slabs (chunk group g in local slab g % n_slabs).
-            // Whole slabs are already required by the rotation checks; the per-dispatch alignment
-            // (logical_n on a ring-group boundary, one group per chunk) by the chunked sliding block.
+            // Circular sliding KV: logical_n exceeds the physical capacity; chunk group g lives in
+            // local slab g % n_slabs, and rotated (unaligned) chunks wrap per row like the writer.
             TT_FATAL(
                 tensor_args.kv_slab_count() >= 2,
                 "circular_kv_cache needs >= 2 slabs (current chunk + predecessor window slab). Got {}",
@@ -363,7 +361,7 @@ void validate_runtime_patched_scalars(const RingJointSDPAParams& args, const Rin
     }
 
     if (args.has_sliding_window() && tensor_args.is_chunked(args.kv_stripe_split) &&
-        (!kv_pad_rotation_active(args, tensor_args) || args.circular_kv_cache)) {
+        !kv_pad_rotation_active(args, tensor_args)) {
         const auto q_group_size = tensor_args.input_q.logical_shape()[2] * args.ring_size;
         // One complete group is enough: at logical_n == q_group_size device 0 clips its
         // window at token 0 and devices 1..R-1 consume predecessors within that group.
