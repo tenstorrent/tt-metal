@@ -24,9 +24,6 @@ REPO = Path(__file__).resolve().parents[7]
 os.chdir(REPO)
 sys.path.insert(0, str(REPO))
 OUT = Path("/home/ttuser/ssinghal/qwen4_program/b5/b5-model/logs")
-os.environ.setdefault(
-    "QWEN4_LAYER_IMPL", "/home/ttuser/ssinghal/wt/qwen4_layer0/models/demos/blackhole/qwen4_35b_a3b/ttnn/layer.py"
-)
 
 
 def _term(*_):
@@ -41,7 +38,7 @@ import ttnn  # noqa: E402
 from models.demos.blackhole.qwen4_35b_a3b.ttnn import model as M  # noqa: E402
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.hcdense_consts import CFG, SNAPSHOT  # noqa: E402
 
-ROOT = "/home/ttuser/ssinghal/qwen4_weights_dev/b5-model"
+ROOT = "/home/ttuser/ssinghal/qwen4_weights_dev/full_chain_1"
 
 
 def pcc(a, b) -> float:

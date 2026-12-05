@@ -11,6 +11,11 @@ Without it, 32 random prompts of ``--prompt-len`` ids are used. With the identit
 one, so the generated ids are NOT meaningful: the run measures the per-chip work. The ring mode (or the lockstep harness of
 tests/perf/model/run_model.py for correctness) gives the real TP4 data flow.
 
+Defaults = the best known config, every one overridable by flag or env: ``ModelOptions.best()`` (device_feed + early_positions + ple_mode=mmap;
+``QWEN4_DEVICE_FEED`` / ``QWEN4_EARLY_POSITIONS`` / ``QWEN4_PLE_MODE``), pipelined generate (``--sync`` or ``QWEN4_PIPELINED=0`` for the plain step),
+torch threads 1 (``--torch-threads`` / ``QWEN4_TORCH_THREADS``), HC weights bfp8 (``QWEN4_HC_WDTYPE=bf16`` for bf16), and the model_build / base
+flags (``QWEN4_MOE_FRONT``, ``QWEN4_EXPERTS_R1``, ``QWEN4_QSA_FAST``, ``QWEN4_GDN_P3``; all default ON).
+
 Reports: wall tok/s/user over the steady (trace replay) steps, a replay-only figure (back-to-back replays, no host feeds), and the
 first-call phase (eager + capture of up to 17 trace variants) separately.
 """
@@ -24,10 +29,6 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[5]
 sys.path.insert(0, str(REPO))
-# until the layer implementation of b4-layer0 is in the base branch, the default layer factory loads it from this file
-os.environ.setdefault(
-    "QWEN4_LAYER_IMPL", "/home/ttuser/ssinghal/wt/qwen4_layer0/models/demos/blackhole/qwen4_35b_a3b/ttnn/layer.py"
-)
 
 import torch  # noqa: E402
 
@@ -35,7 +36,7 @@ import ttnn  # noqa: E402
 from models.demos.blackhole.qwen4_35b_a3b.ttnn import model as M  # noqa: E402
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.hcdense_consts import CFG, SNAPSHOT  # noqa: E402
 
-ROOT = "/home/ttuser/ssinghal/qwen4_weights_dev/b5-model"  # converter output (<root>/<unit>/<tensor>/{manifest.json, chipK.tensorbin})
+ROOT = "/home/ttuser/ssinghal/qwen4_weights_dev/full_chain_1"  # converter output (<root>/<unit>/<tensor>/{manifest.json, chipK.tensorbin})
 
 
 def load_prompts(a):
@@ -76,7 +77,9 @@ def main():
         help="number of prompts (1..32; the batch is always 32 lanes, the rest feed token 0)",
     )
     ap.add_argument("--prompt-len", type=int, default=8)
-    ap.add_argument("--new-tokens", type=int, default=40)
+    ap.add_argument(
+        "--new-tokens", type=int, default=96, help="steady state starts after 36 steps (17 trace variants captured)"
+    )
     ap.add_argument("--prompts-file", default=None)
     ap.add_argument("--root", default=ROOT)
     ap.add_argument("--context", type=int, default=8192)
@@ -96,8 +99,22 @@ def main():
         help="converter chip slice (0..3) one chip runs without a ring: the experts differ per slice",
     )
     ap.add_argument("--ring", action="store_true", help="1x4 mesh + ttnn CCL hooks (written, NOT TESTED)")
+    ap.add_argument(
+        "--sync",
+        action="store_true",
+        help="plain step() decode instead of generate(pipelined=True) (env QWEN4_PIPELINED=0)",
+    )
+    ap.add_argument(
+        "--torch-threads",
+        type=int,
+        default=int(os.environ.get("QWEN4_TORCH_THREADS", "1")),
+        help="torch.set_num_threads (0 = leave): intra-op threads of the small host tensors thrash on a loaded box",
+    )
     ap.add_argument("--json", default=None, help="append the summary as one json line to this file")
     a = ap.parse_args()
+    if a.torch_threads:
+        torch.set_num_threads(a.torch_threads)
+    pipelined = not a.sync and os.environ.get("QWEN4_PIPELINED", "1") == "1"
 
     prompts = load_prompts(a)
     layer_ids = list(range(a.layers))
@@ -107,14 +124,17 @@ def main():
         hooks = M.RingHooks()
     else:
         mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 1), trace_region_size=a.trace_mb << 20)
-        hooks = M.Hooks()  # identity: the chip's own partial stands in for the reduced one
+        hooks = None  # identity (the chip's own partial stands in for the reduced one), SliceGatherHooks when the token is fed on the device
     try:
-        opts = M.ModelOptions(
+        opts = M.ModelOptions.best(
             context=a.context,
             split_trace=not a.fused_trace,
             use_trace=not a.no_trace,
             share_qsa_inputs=not a.no_share_qsa_inputs,
         )
+        if hooks is None:
+            hooks = M.SliceGatherHooks(a.chip) if opts.device_feed else M.Hooks()
+        pipelined = pipelined and opts.device_feed and opts.use_trace and not a.fused_trace
         model = M.Qwen4Model(
             mesh,
             CFG,
@@ -127,7 +147,7 @@ def main():
         )
         print(f"built {a.layers} layers in {model.build_s:.1f}s; {len(prompts)} prompts (lengths {sorted(set(map(len, prompts)))}), "
               f"{a.new_tokens} new tokens each, {model.variant_count()} trace variants", flush=True)  # fmt: skip
-        res = model.generate(prompts, a.new_tokens)
+        res = model.generate(prompts, a.new_tokens, pipelined=pipelined)
         t = res.timings()
         pos, rep = replay_only(model, len(res.steps) - 1) if not a.no_trace else (None, None)
         for u in range(min(4, len(prompts))):
@@ -137,7 +157,8 @@ def main():
         print(
             f"steps {t['steps']}: first-call phase (eager/capture) {t['eager_or_capture_steps']} steps, {t['eager_total_s']} s"
         )
-        summary = dict(chip=a.chip, layers=a.layers, users=len(prompts), ring=a.ring, trace=not a.no_trace, **t)
+        summary = dict(chip=a.chip, layers=a.layers, users=len(prompts), ring=a.ring, trace=not a.no_trace, pipelined=pipelined,
+                       device_feed=opts.device_feed, early_positions=opts.early_positions, ple_mode=opts.ple_mode, **t)  # fmt: skip
         if "steady_median_ms" in t:
             print(f"steady state ({t['steady_steps']} replayed steps): median {t['steady_median_ms']} ms, min {t['steady_min_ms']} ms "
                   f"-> {t['tok_s_user_wall']} tok/s/user (wall, incl. host feeds + token readback), {t['tok_s_user_wall'] * 32:.0f} tok/s total")  # fmt: skip

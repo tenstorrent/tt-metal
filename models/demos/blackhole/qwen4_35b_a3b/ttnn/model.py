@@ -75,6 +75,20 @@ class ModelOptions:
         True  # pread mode: posix_fadvise(WILLNEED) every row first (cold table; ~0.1 ms when the table is resident)
     )
 
+    @classmethod
+    def best(cls, **kw) -> "ModelOptions":
+        """The best known single-slice / ring decode config (b5-hostgap + the final validation): ``device_feed`` + ``early_positions`` + ``ple_mode=mmap``
+        (bit-identical to the plain step; pair with ``SliceGatherHooks`` or ``RingHooks`` and ``generate(pipelined=True)``). Every field stays
+        overridable: by keyword, or by env (``QWEN4_DEVICE_FEED`` / ``QWEN4_EARLY_POSITIONS`` = 0|1, ``QWEN4_PLE_MODE`` = pread|mmap).
+        The class defaults stay OFF (lockstep harness, tests with fakes)."""
+        import os
+
+        env = os.environ.get
+        kw.setdefault("device_feed", env("QWEN4_DEVICE_FEED", "1") == "1")
+        kw.setdefault("early_positions", env("QWEN4_EARLY_POSITIONS", "1") == "1")
+        kw.setdefault("ple_mode", env("QWEN4_PLE_MODE", "mmap"))
+        return cls(**kw)
+
 
 @dataclass(frozen=True)
 class StepCtx:

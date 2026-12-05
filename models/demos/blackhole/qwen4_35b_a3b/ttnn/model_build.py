@@ -48,6 +48,15 @@ def layer_impl():
         ) from e
 
 
+def hc_wdtype() -> str:
+    """Precision lever L1 (default ON, b5-model RESULT.md section 8 gate: dNLL +0.0001 CI [-0.0041, +0.0045], KL 0.0265, -0.62 ms/step): the bf16 HC
+    weight files are cast to bfp8 at load (``gr_read`` wdtype); ``QWEN4_HC_WDTYPE=bf16`` keeps them bf16."""
+    value = os.environ.get("QWEN4_HC_WDTYPE", "bf8")
+    if value not in ("bf16", "bf8"):
+        raise ValueError(f"QWEN4_HC_WDTYPE must be bf16 or bf8, got {value!r}")
+    return value
+
+
 # ------------------------------------------------------------------------------------------------ parts
 class _Embedding(eh.TokenEmbedding):
     """``TokenEmbedding`` over a table already on the device (the converter file), no upload."""
@@ -279,7 +288,7 @@ class ConverterLayer:
         self.L, self.index, self.cfg = L, spec.index, cfg
         unit = L.Unit(spec.index, b.weights_root)
         layout = b.shared.setdefault("gr_layout", L.grr.Layout(mesh))
-        self.hc = {w: L.Hc(mesh, unit, w, layout) for w in ("attn", "mlp")}
+        self.hc = {w: L.Hc(mesh, unit, w, layout, hc_wdtype()) for w in ("attn", "mlp")}
         if self.kind == "gdn":
             aux = ttnn.DRAM_MEMORY_CONFIG if os.environ.get("QWEN4_GDN_RING_DRAM") else ttnn.L1_MEMORY_CONFIG
             self.mix = L.GdnShard(mesh, unit, chip, aux=aux)
