@@ -911,6 +911,8 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
     _pdd: dict | None = None
     _pdd_active: tuple | None = None
     _latent_upscaler: LatentUpscaler | None = None  # built at load, only when `LOWRES_UPSCALER_ENV` names its file
+    # The `VAE_TILE_OVERLAP_32` jobs (latent frames, height, width) whose 32 px decode this pipeline has built.
+    _overlap_32_built: frozenset[tuple[int, int, int]] = frozenset()
     transformer_file: Path | None = None
 
     def __init__(
@@ -4351,19 +4353,36 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         """Set the video decode's tile overlap for the job about to decode (`vae_tile_overlap`). Every job sets it, so
         one job's overlap never reaches the next. `forwards` is a one-pass job's forward count, None after a low-res
         stage or a refine pass. A job with references is never listed: it decodes at the VAE's overlap unless
-        `H3_VAE_TILE_OVERLAP` is set."""
+        `H3_VAE_TILE_OVERLAP` is set.
+
+        A listed job's first decode on this pipeline builds its programs and stitch constants, unless the load's
+        warm-up did (`_warm_vae_decode_overlap_32`): a weights switch brings the list in after it. A replay of a
+        denoise trace captured before them could overwrite them, so the traces are released first, and each warm
+        length captures again at its next job."""
         ratio = self.vae_config.spatial_compression_ratio
-        self._vae.set_decode_tile_overlap(
-            vae_tile_overlap(
-                os.environ,
-                self._tile_overlap_weights() if reference_kinds is None else None,
-                keyframe_anchors,
-                num_latent_frames,
-                latent_width * ratio,
-                latent_height * ratio,
-                forwards,
-            )
+        height, width = latent_height * ratio, latent_width * ratio
+        overlap = vae_tile_overlap(
+            os.environ,
+            self._tile_overlap_weights() if reference_kinds is None else None,
+            keyframe_anchors,
+            num_latent_frames,
+            width,
+            height,
+            forwards,
         )
+        job = (num_latent_frames, height, width)
+        if (
+            overlap is not None
+            and VAE_TILE_OVERLAP_ENV not in os.environ
+            and job not in self._overlap_32_built
+            and self.trace_denoise  # a pipeline that traces no denoise has none to release, as in `_denoise`
+        ):
+            if os.environ.get(_RECAPTURE_KEEPS_AUDIO_ENV, "1") == "0":  # as a length's first job (`_denoise`)
+                self.release_traces()
+            else:
+                self._release_denoise_traces()
+            self._overlap_32_built |= {job}
+        self._vae.set_decode_tile_overlap(overlap)
 
     def _warm_vae_decode_overlap_32(self) -> None:
         """Decode each job `VAE_TILE_OVERLAP_32` lists for the loaded weights once at 32 px tile overlap, at its own
@@ -4379,6 +4398,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                 if len(y_lengths) * len(x_lengths) <= self.mesh_device.get_num_devices():  # as `_warm_vae_decode`
                     latents = torch.zeros(1, config.latent_channels, num_latents, height // ratio, width // ratio)
                     vae.decode(latents, output_type="yuv420")
+                    self._overlap_32_built |= {(num_latents, height, width)}
             finally:
                 vae.set_decode_tile_overlap(None)
 
