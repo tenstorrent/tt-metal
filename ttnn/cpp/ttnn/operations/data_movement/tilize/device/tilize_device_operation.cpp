@@ -310,6 +310,19 @@ TilizeDeviceOperation::spec_return_value_t TilizeDeviceOperation::compute_output
             operation_attributes.output_mem_config))};
 }
 
+ttsl::hash::hash_t TilizeDeviceOperation::compute_program_hash(
+    const operation_attributes_t& operation_attributes, const tensor_args_t& tensor_args) {
+    // On Quasar the default multi-core program runs one or two readers depending on the L1 that is free when it
+    // is built, so two calls with the same attributes and tensor specs can need different programs.
+    const bool second_reader_fits_l1 =
+        tensor_args.input_tensor.device()->arch() == tt::ARCH::QUASAR &&
+        std::holds_alternative<TilizeMultiCoreDefaultProgramFactory>(
+            select_program_factory(operation_attributes, tensor_args)) &&
+        TilizeMultiCoreDefaultProgramFactory::second_reader_fits_l1(operation_attributes, tensor_args);
+    return ttsl::hash::hash_objects_with_default_seed(
+        ttsl::hash::type_hash<TilizeDeviceOperation>, operation_attributes, tensor_args, second_reader_fits_l1);
+}
+
 TilizeDeviceOperation::program_factory_t TilizeDeviceOperation::select_program_factory(
     const TilizeDeviceOperation::operation_attributes_t& operation_attributes,
     const TilizeDeviceOperation::tensor_args_t& tensor_args) {

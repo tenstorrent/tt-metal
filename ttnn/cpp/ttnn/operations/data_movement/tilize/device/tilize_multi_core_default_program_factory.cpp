@@ -8,6 +8,7 @@
 
 #include "ttnn/operations/core/work_split/work_split_tilize.hpp"
 #include "ttnn/operations/data_movement/common/common.hpp"
+#include "ttnn/operations/core/program_cache_l1.hpp"
 
 #include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
@@ -22,6 +23,19 @@ using namespace tt::constants;
 using namespace tt::tt_metal;
 
 namespace ttnn::prim {
+
+bool TilizeMultiCoreDefaultProgramFactory::second_reader_fits_l1(
+    const TilizeParams& operation_attributes, const TilizeInputs& tensor_args) {
+    const auto& a = tensor_args.input_tensor;
+    const uint64_t tiles_per_block = tt::div_up(a.logical_shape()[-1], operation_attributes.tile.get_width());
+    const uint64_t input_block_bytes =
+        tiles_per_block * operation_attributes.tile.get_tile_size(datatype_to_dataformat_converter(a.dtype()));
+    const uint64_t output_block_bytes =
+        tiles_per_block *
+        operation_attributes.tile.get_tile_size(datatype_to_dataformat_converter(operation_attributes.output_dtype));
+    // Two input blocks in flight and the one-block output ring.
+    return 2 * input_block_bytes + output_block_bytes <= ttnn::operations::core::usable_program_l1_capacity(a.device());
+}
 
 ttnn::device_operation::ProgramArtifacts TilizeMultiCoreDefaultProgramFactory::create_program_artifacts(
     const TilizeParams& operation_attributes, const TilizeInputs& tensor_args, Tensor& tensor_return_value) {
@@ -94,7 +108,8 @@ ttnn::device_operation::ProgramArtifacts TilizeMultiCoreDefaultProgramFactory::c
     // those are busy a second block in flight only delays the block the compute kernel is waiting for, so a wide
     // block keeps one reader, and a DRAM input does so from a smaller block on. With two readers the compute
     // kernel is the limit, and a third or fourth reader adds only its start-up. Each reader's block is reserved in
-    // the input ring, which stays within half of the L1 the allocator leaves free.
+    // the input ring, so the second reader is also dropped when the larger ring does not fit the L1 that tensors
+    // leave free; one reader's rings are the size of the WH/BH ones.
     //
     // Batched writer: its barrier waits for the write acknowledgements, a short wait for an L1 output and a round
     // trip over a DRAM link otherwise, while the per-tile writer only waits for each tile to leave L1. One barrier
@@ -116,11 +131,8 @@ ttnn::device_operation::ProgramArtifacts TilizeMultiCoreDefaultProgramFactory::c
         const bool block_allows_second_reader = input_in_dram
                                                     ? ntiles_per_block <= max_block_tiles_for_second_reader_from_dram
                                                     : block_bytes <= max_block_bytes_for_second_reader;
-        // Two input blocks in flight and the one-block output ring.
-        const uint32_t ring_budget = ttnn::operations::data_movement::get_static_l1_space(a) / 2;
-        const bool l1_allows_second_reader = ring_budget / block_bytes >= 3;
         if (nblocks_per_core >= min_blocks_per_core_for_second_reader && block_allows_second_reader &&
-            l1_allows_second_reader) {
+            second_reader_fits_l1(operation_attributes, tensor_args)) {
             reader_threads = 2;
         }
         batched_writer = ntiles_per_block >= ((output_in_dram || reader_threads == 1) ? 8u : 2u);
