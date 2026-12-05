@@ -605,6 +605,24 @@ struct ManifestSerializer<L1At<T>> : detail::TypedContentSerializer<L1At<T>, con
 template <typename T>
 struct ManifestSerializer<StreamReg<T>> : detail::TypedContentSerializer<StreamReg<T>, content::StreamReg, T> {};
 
+// A ring buffer, as its content::L1. Reading fails unless its type names a packet header type: the reader picks the
+// slots' type from it.
+template <>
+struct ManifestSerializer<RingBuffer> {
+    static ManifestJson to_json(const RingBuffer& ring_buffer) {
+        return to_manifest_json(static_cast<const content::L1&>(ring_buffer));
+    }
+
+    static RingBuffer from_json(const visualizer::JsonValueReader& value) {
+        RingBuffer out{from_manifest_json<content::L1>(value)};
+        const auto on_header = []<typename Header>(std::type_identity<Header>) {};
+        if (!detail::visit_type_named(out.type, on_header, PacketHeaderTypes{})) {
+            value.fail("has type \"{}\", which isn't a packet header type", out.type);
+        }
+        return out;
+    }
+};
+
 // "0x" and 16 hex digits, such as "0x0000000012345678" (make_asic_id_text).
 template <>
 struct ManifestSerializer<HexU64> {

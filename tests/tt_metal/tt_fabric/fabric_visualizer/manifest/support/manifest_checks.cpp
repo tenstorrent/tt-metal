@@ -99,8 +99,8 @@ void expect_region_at(const json& manifest_json, const std::string& pointer, con
     if constexpr (is_l1_at_v<Region> || is_stream_reg_v<Region>) {
         EXPECT_EQ(region.type, get_manifest_type_name<typename Region::value_type>());
     } else {
-        static_assert(std::is_same_v<Region, content::L1>, "the walk gives only typed regions and ring buffers");
-        EXPECT_TRUE(pointer.ends_with("/ring_buffer")) << "only a ring buffer comes untyped";
+        static_assert(is_ring_buffer_v<Region>, "the walk gives only typed regions and ring buffers");
+        EXPECT_TRUE(pointer.ends_with("/ring_buffer")) << "only a ring buffer comes as a RingBuffer";
     }
 }
 

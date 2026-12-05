@@ -160,9 +160,30 @@ inline constexpr bool is_stream_reg_v = false;
 template <typename T>
 inline constexpr bool is_stream_reg_v<StreamReg<T>> = true;
 
+// A channel's ring buffer: its slots, each starting with the run's packet header (FabricInfo::packet_header). The run
+// picks the header type, so the model can't name it when it compiles; the region's `type` names it, and a reader picks
+// the type from there. The one region the model holds without its type in its own.
+struct RingBuffer : content::L1 {};
+
+template <typename M>
+inline constexpr bool is_ring_buffer_v = std::is_same_v<M, RingBuffer>;
+
+// Registers a ring buffer of `num_slots` slots, `slot_size` bytes apart from `address`, each starting with a `Header`,
+// under Header's registered name.
+template <typename Header>
+RingBuffer register_ring_buffer(uint32_t address, uint32_t num_slots, uint32_t slot_size) {
+    return RingBuffer{register_l1_region<Header>(address, num_slots, slot_size)};
+}
+
+// Whether M holds a region: anything built on content::L1 or content::StreamReg.
+template <typename M>
+inline constexpr bool is_region_content_v =
+    std::is_base_of_v<content::L1, M> || std::is_base_of_v<content::StreamReg, M>;
+
 // Calls on_region(member_name, region) for each L1At<T> member of `fields` that holds a region and each StreamReg<T>
 // member that holds a register, in declaration order, with the member as its type. A typed fields struct holds each as
-// a std::optional, null when the builder allocated none.
+// a std::optional, null when the builder allocated none. A member holding any other region, untyped or not optional,
+// fails to build, so no region is skipped.
 template <typename Fields, typename OnRegion>
 void for_each_region_member(const Fields& fields, OnRegion&& on_region) {
     reflect::for_each(
@@ -184,7 +205,15 @@ void for_each_region_member(const Fields& fields, OnRegion&& on_region) {
                     if (member.has_value()) {
                         on_region(reflect::member_name<index>(fields), *member);
                     }
+                } else {
+                    static_assert(
+                        !is_region_content_v<Value>,
+                        "A fields struct's region member is an std::optional<L1At<T>> or std::optional<StreamReg<T>>");
                 }
+            } else {
+                static_assert(
+                    !is_region_content_v<Member>,
+                    "A fields struct's region member is an std::optional<L1At<T>> or std::optional<StreamReg<T>>");
             }
         },
         fields);
@@ -495,7 +524,7 @@ struct SenderChannel {
     // Null when nothing feeds the channel.
     std::optional<SenderChannelProducer> producer;
     // Null when the channel has no slots.
-    std::optional<content::L1> ring_buffer;
+    std::optional<RingBuffer> ring_buffer;
     // What each ERISC is fed for the channel.
     ByErisc<SenderChannelFields> fields;
 };
@@ -517,7 +546,7 @@ struct ReceiverChannel {
     // or whose step forwards to no sibling.
     ByErisc<std::optional<uint32_t>> forwards_on_vc;
     // Null when the channel has no slots.
-    std::optional<content::L1> ring_buffer;
+    std::optional<RingBuffer> ring_buffer;
     // The peer's receiver channel at the same index, which the senders writing over Ethernet on its VC fill.
     ByErisc<PeerReceiverSlots> peer_receiver_slots;
     // What each ERISC is fed for the channel.
