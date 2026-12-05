@@ -26,7 +26,8 @@ writer rule and the split of blocks over cores and writers can go wrong:
 
 Tensor heights follow the device grid, so every case gives each core the stated number of blocks on the
 2-cluster CI grid (TT_METAL_CORE_GRID_OVERRIDE_TODEPRECATE="3,2") and on a full grid alike. On the CI grid
-every case, the wide ones included, takes this program and not the block program.
+every case, the wide ones included, takes this program and not the block program. Every case is skipped on other
+architectures.
 
 WHAT IT VALIDATES
 -----------------
@@ -49,6 +50,12 @@ pytestmark = pytest.mark.use_module_device
 
 TILE = 32
 L1_INTERLEAVED = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.INTERLEAVED, ttnn.BufferType.L1)
+
+
+@pytest.fixture(autouse=True)
+def _quasar_only(device):
+    if device.arch() != ttnn.device.Arch.QUASAR:
+        pytest.skip("the cases check program plans that only Quasar builds")
 
 
 def _random_input(shape, dtype):
