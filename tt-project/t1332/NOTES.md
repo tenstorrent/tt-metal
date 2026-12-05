@@ -50,8 +50,45 @@ Sigma 0.35 and 0.2 are not nodes: the nearest are 0.444 (node 30) and 0.279 (nod
 
 ## Jobs
 
-(filled in at the submit)
+Both submitted 06:56 PST through blx04's broker (blx04-submit.sh, preemptable, TIMEOUT 600; never 1200), each by its chain
+(chain1332.sh with chainlib's chain_job; a relaunch of the same chain adopts the job from its .state file).
 
-## Next step
+| chain | broker job | label | plan | max jobs | end marker |
+|---|---|---|---|---|---|
+| c1332q7a | 759 (first) | q7a | ex4fl-10-g31, -g30, -p3031 x seeds 44, 42, 43 (9 clips; each arm's first clip in a process is untimed) | 3 | tt-project/t1332/c1332q7a.done |
+| c1332q7ah | 760 (first) | q7ah | ex4fl-10-p31 x seeds 44, 42, 43 (3 clips) | 2 | tt-project/t1332/c1332q7ah.done |
 
-(filled in at the hand-off)
+- Chain logs: tt-project/t1332/<chain>.log, .state, .results, .ran. Broker logs: /var/log/tt-device-broker/2026-12-05_1456*_759.log, _760.log.
+- Clips: /home/smarton/fasth3/data/t1332/out/q7a and /out/q7ah as <label>-ex4fl-10-<arm>-s<seed>.{yuv,aud.npy,json} (the record is written last).
+- 07:14 PST: both still queued behind other projects' jobs; nothing rendered.
+- A failed job: quote the last 20 lines of its broker log and its first error line before naming a cause.
+
+## CPU post step (detached; no device)
+
+`post1332.sh loop` (ttp detach, name post1332 or post1332b; log and rc in the run folder of run 4831) makes a pass whenever a new
+clip is complete and a last pass once both chains ended, then writes /home/smarton/fasth3/private/blur-olderos/log/post.done.
+A pass (every step skips what is done; `post1332.sh pass` re-runs one by hand):
+1. measure1332.py export (a copy of task 1315's measure script): raw and sharpened mp4 of each new clip -> blur-olderos/clips/
+2. fur1332.sh: perframe.py rows, fur window -> blur-olderos/fur/, whole frame (`BOX= OUT=pf16`) -> blur-olderos/pf16/
+3. head1332.py -> head.jsonl; measure1332.py rows -> rows.jsonl; measure1332.py pair against task 1315's served clip of the seed -> pairs.jsonl
+4. sheet1332.py: crops/fur-new-s<seed>-f{8,24,120}.jpg (Console, served, g31, g30, p3031, h-p31), crops/fur-old-s<seed>-*.jpg
+   (Console, served, p31, p30, p28, e8), crops/fur-hifi-s<seed>-*.jpg (Console, h-sv, h-p30, h-e8, served sharpened, e8 sharpened);
+   first/first-s<seed>-<arm>.jpg (frames 0-11, served on top, arm below)
+5. furtable1332.py -> TABLE-FUR.txt and rows-fur.json (the judged view; TABLE-OLDEROS.txt is the whole-frame view of 06:20)
+
+Looks made so far (AI looks, no person; self-test sheets of seed 44 from task 1315's clips, blur-olderos/selftest/):
+- fur window at frame 24, 2x: Console's crop shows single strands on the chest fur; served, +1 forward from 0.279, the card's
+  8 Euler and hifi + forward from 0.444 show soft fur with no single strands; the served sharpened export has more contrast
+  but still no single strands. Console's pose differs (arm reaching left) but the fur stays inside the window.
+- frames 0-11, served on top and the forward from 0.279 below: same pose at frames 0-2, no jump on seed 44.
+
+## Next step (the wake)
+
+1. `ls tt-project/t1332/*.done`; `cat` them (rc); if a chain failed, read its broker log first (last 20 lines, first error line).
+2. Read /home/smarton/fasth3/private/blur-olderos/TABLE-FUR.txt (section 8 first: sigmas, start noise 'same', warnings none).
+3. Look at crops/fur-new-s{44,42,43}-f{8,24,120}.jpg and first/first-s*-*.jpg (F3 strands, F5 window, F6 pose jump at frames 1-2);
+   the old arms' sheets crops/fur-old-*, fur-hifi-* for the per-arm crop look.
+4. Judge every arm on F1-F6: raw export / with the sharpen only / not at all. VBench (fasth3-score) only for an arm that reaches F1 raw.
+5. Write the hand-off message (at most 30 lines), cells: olderos-read, rule, fl-served, web-served, fl-regrid-4, fl-p279-hifi,
+   fl-two-low, sharpen-measure, recommendation; unrunnable: fl-2p-4p3, fl-2p-3p1, fl-2p-card-sampler, web-2p-8p3 (NO2P).
+6. `ttp obligation receipt o496 "<evidence>"` once the message is checked. A note to sulphur only for an arm passing every row.

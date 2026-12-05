@@ -33,6 +33,8 @@ ARMS = [  # key, clip stem, cell and arm in TABLE-BLUR's time rows, what it is, 
     ("h-e8", "q7ah-ex4fl-10-e8", ("q7ah", "e8"), "the card's 8 forwards + higher-fidelity matmuls", "serving 8 forwards + a load switch"),
 ]
 
+NINE = ["  The judged view is the fur window: TABLE-FUR.txt beside this file (furtable1332.py) carries the hand-off's lines."]
+
 
 def sha(p):
     return hashlib.sha256(Path(p).read_bytes()).hexdigest()

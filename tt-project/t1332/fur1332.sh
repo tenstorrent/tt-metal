@@ -12,7 +12,7 @@ CPU=$T/harness/bin/fasth3-cpu
 CHAT=/home/smarton/chat-run
 PIC=$CHAT/chili/ex4-first.jpg
 B1=$CHAT/cb/b1
-BOX=${BOX:-100,330,320,240}
+BOX=${BOX-100,330,320,240}  # BOX= (empty) gives the whole-frame rows (the second view): OUT=pf16
 OUT=${OUT:-fur}
 export TZ=America/Los_Angeles
 mkdir -p "$R/$OUT" "$R/log"
@@ -31,6 +31,9 @@ for s in 44 42 43; do
     for x in "" .sharp; do
         for a in sv p31 p30 p28 e8; do one "$C/q7a-ex4fl-10-$a-s$s$x.mp4"; done
         for a in sv p30 e8; do one "$C/q7ah-ex4fl-10-$a-s$s$x.mp4"; done
+        # this task's own arms (coordinator update 06:35 PST): exports under this task's result folder
+        for a in g31 g30 p3031; do [ -f "$R/clips/q7a-ex4fl-10-$a-s$s$x.mp4" ] && one "$R/clips/q7a-ex4fl-10-$a-s$s$x.mp4"; done
+        [ -f "$R/clips/q7ah-ex4fl-10-p31-s$s$x.mp4" ] && one "$R/clips/q7ah-ex4fl-10-p31-s$s$x.mp4"
     done
 done
 say "tool sha256 at the end $(sha256sum "$CHAT/perframe.py" | cut -c1-64)"

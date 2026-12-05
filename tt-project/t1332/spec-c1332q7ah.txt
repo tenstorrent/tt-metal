@@ -1,0 +1,7 @@
+ID=t1332-c1332q7ah
+TASK=t1332
+CONFIG=t1332-q7ah
+TIMEOUT=600
+WORKDIR=/home/smarton/fasth3/data/t1332
+ENV=/home/smarton/fasth3/tt-metal/tt-project/t636/env636.yaml
+CMD=bash /home/smarton/fasth3/tt-metal/tt-project/t1332/run1332.sh q7ah 570 ex4fl-10-p31-s44,ex4fl-10-p31-s42,ex4fl-10-p31-s43 -
