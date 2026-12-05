@@ -12,6 +12,14 @@ the 1x1 explicit-axis case of ``tests/ttnn/nightly/unit_tests/operations/experim
 Geometry comes from ``Qwen4Config`` (``moe_layout``/``chip_slice``), the reference is the PKG-SKELETON oracle
 ``tt/moe.py`` (``Moe._routed`` restricted to this chip's experts and intermediate slice), routing scores use
 ``reference.router_topk``.
+
+Measured on chip 1 (trace replay, median; EP4, 64 experts, A = 41 active, BFP4, commit bd9506dc403; report in
+$PROGRAM/b2/b2-experts/RESULT.md): P0 (main's block) op 196.8 us / block 323.2 us; P1 best (``tail="lean"``,
+``route="pinned"``, ``sharded_out=True``, ``ohsd=8``, ``fp32_dest_acc_en=True``) op 190.3 us / block 217.2 us, i.e. 83.8 % /
+73.4 % of the 455 GB/s bound (74.5 % / 65.3 % of the 511.5 GB/s custom peak).  Op time = ~29 us + 3.97 us x A.  Only BFP4
+weights work (the ring program's weight CB is hard-coded Bfp4_b: bfp8 gives garbage without an error), the combine buffer
+must be zero-filled every call (the fast reduce does not mask unowned k slots), and ``fp32_dest_acc_en=True`` removes the
++4.5 % output gain of the default bf16 accumulation for ~0 us.
 """
 
 from __future__ import annotations
