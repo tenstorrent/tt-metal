@@ -26,6 +26,20 @@ if [ "$L" = srv ] && [ ! -e "$D/rows-note.sent" ]; then
   a=$(ls "$T"/rows/srv-ex4fl-10-f4-eu-s*.json 2>/dev/null | grep -c . || true)
   b=$(ls "$T"/rows/srv-ex4fl-10-f3r1-2e-s*.json 2>/dev/null | grep -c . || true)
   if [ "$a" -ge 10 ] && [ "$b" -ge 10 ]; then
+    # The per-seed head row first, as its own HEAD10: note (update of 05:40 PST 12-05; RULE-RATE A8).
+    if [ ! -e "$D/head10-note.sent" ]; then
+      more=$("$PY" -I -c 'import json, sys
+p = json.load(open(sys.argv[1]))["part4"]["3+1"]
+a, s = p["ducks_arm"], p["ducks_srv"]
+yn = "YES" if a > s else "NO"
+print("3 small + 1 full ducks on more seeds than as served: %s (%d of 10 against %d of 10); head row: %s" % (yn, a, s, p["verdict"]))' "$T/table.json" 2>/dev/null)
+      head=$(awk '/^STREAM PAIR/{p=1} /^SECONDS PER CLIP/{p=0} p' "$T/table.txt" | head -c 3000)
+      if [ -n "$more" ] && [ -n "$head" ] && ttp note "HEAD10: [task #1324](https://github.com/tenstorrent/tt-metal/tree/fasth3-opt/tt-project/t1324) stream pair, head row per seed on 10 seeds (hedgehog ex4, first + last picture, 10 s 1344x768, ErosMax v1t, Euler, blx04, tree f08d45a1ebf1; D = downward head shift, a duck at 3 px; T = head travel in frames 1-8), measured by the post step, not yet read by the worker. $more
+$head"; then
+        date -u +%FT%TZ > "$D/head10-note.sent"
+        echo "POST1324 HEAD10 note sent"
+      fi
+    fi
     body=$(awk '/^STREAM PAIR/{p=1} /^D PER SEED/{p=0} p' "$T/table.txt" | head -c 3300)
     if [ -n "$body" ] && ttp note "ROWS: [task #1324](https://github.com/tenstorrent/tt-metal/tree/fasth3-opt/tt-project/t1324) stream pair on 10 seeds (hedgehog ex4, first + last picture, 10 s 1344x768, ErosMax v1t, blx04, tree f08d45a1ebf1), measured by the post step, not yet read by the worker; table $T/table.txt
 $body"; then
