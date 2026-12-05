@@ -8,6 +8,7 @@
 
 #include "ttnn/common/queue_id.hpp"
 #include "ttnn/tensor/storage.hpp"
+#include "storage_checks.hpp"
 #include "ttnn/tensor/tensor.hpp"
 
 #include <algorithm>
@@ -80,6 +81,7 @@ TensorTopology replicated_over_mesh(const tt::tt_metal::distributed::MeshShape& 
 // is for a view whose spec places the shards where they are, but in other pages.
 std::shared_ptr<tt::tt_metal::distributed::MeshBuffer> create_view_buffer(
     const Tensor& source, const TensorSpec& spec, bool shards_from_spec = false) {
+    validate_reinterpretable(source.device_storage());
     const auto& source_buffer = source.device_storage().get_mesh_buffer();
     tt::tt_metal::distributed::DeviceLocalBufferConfig config = source_buffer.device_local_config();
     if (!is_sharded(config.sharding_args.buffer_layout())) {
@@ -539,12 +541,6 @@ Tensor view_device(const Tensor& input_tensor, const Shape& new_logical_shape, c
         return Tensor(std::move(view_storage));
     }
 
-    // A per-core allocated buffer has a different address on each core, and this view would take the mesh buffer's
-    // address, which it reports as 0.
-    TT_FATAL(
-        !tt::tt_metal::experimental::per_core_allocation::is_per_core_allocation(input_tensor.memory_config()),
-        "Reshaping a sharded ROW_MAJOR tensor with per-core allocation into a different last dimension is not "
-        "supported");
     auto view_mesh_buffer = ttnn::create_view_buffer(input_tensor, new_spec, /*shards_from_spec=*/true);
 
     ttnn::DeviceStorage view_storage(
