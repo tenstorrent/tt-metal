@@ -1,8 +1,54 @@
-STATUS: item=served B1 after the park_l1 fix: device prefill -> own-token decode (handoff4), then gpqa10_b1; generator prefill bucket padding leaks into real rows (pfpad bisect); a1 rerun; B=32 tie gate | started=2026-12-05T02:32Z | next=served B1 coherent -> gpqa10, accuracy a1 vs fp32, B=16/32 served | decode DRAM util @ b1 ctx32768: 0.28 (all-tie worst case; re-time pending). Traced 40 layers + head, ctx ~200: B1 5.87 ms (170 tok/s), B8 9.84, B16 12.76 (1254 tok/s), B32 24.05 ms (1331 tok/s, numerics not yet valid)
+STATUS: current item: generator prefill pad-count error (pfpad / pfmean: leak vs rounding variance), then gpqa10_b1 | started at: 2026-12-05T03:35Z | next item: a1 long/code rerun, B=32 tie gate + served B=8/16/32, GDN layer critical path | decode DRAM util @ b1 ctx32768: 0.28 (all-tie worst case; random-key re-time queued)
 
 # Qwen4-35B-A3B on QB2 (1x4 Blackhole, TP=4)
 
 (in progress)
+
+Versions: Claude Code 2.1.336, claude-opus-5-5, bringup-kit-v3.2, tt-metal base cc489da40e5, host qb2-120-p06t04,
+firmware 19.15.0.0. Run spec: run_spec.json (copy of bringup/run_spec.json).
+
+## 1. Decode: ms/step and DRAM utilization (traced, 40 fused layer programs + head, TP=4)
+| batch | ctx | ms/step | tok/s/user | tok/s total | DRAM floor ms | DRAM util | note |
+|---|---|---|---|---|---|---|---|
+| 1 | ~200 | 5.87 | 170 | 170 | | | |
+| 1 | 4096 | 6.18-6.38 | ~159 | ~159 | ~2.0 | ~0.32 | |
+| 1 | 32768 | 7.09 | 141 | 141 | ~2.0 | 0.28 | all-tie worst-case keys; random-key re-time queued |
+| 8 | ~200 | 9.84 | 102 | 813 | | | tie gate PASS |
+| 16 | ~200 | 12.76 | 78 | 1254 | | | tie gate PASS (arena) |
+| 32 | ~200 | 24.05 | 42 | 1331 | | | numerics invalid at time of measure (GR write B>16, fixed 9d229f88566); re-time pending |
+| any | 1048576 | | | | | | pending: KV pool holds 822K tokens/chip set at 1 slot |
+Gap by part, B=1 4K (per program, measured | floor): GDN layer 123-129 | 42 us (x30: ~2.5 ms over), QSA layer 205 | 43
+us (x10: ~1.6 ms over), PLE 60 | 11 us (replicated projections; design floor 47; K-split not built: ~35 us/step for ~5 h),
+head 310 | 268 us. Program boundaries ~0.2 us each (200 KB config window).
+
+## 2. Prefill: seconds and FPU utilization (doc/PREFILL.md)
+| length | s | tok/s | FPU floor s | FPU util |
+|---|---|---|---|---|
+| 4096 | 0.635 | 6447 | 0.0204 | 0.032 |
+| 32768 | 4.745 | 6906 | 0.166 | 0.035 |
+| 1048576 | not run | | 6.45 | |
+Gap by part at 32768 (profiled s | floor s): QSA 1.76 | 0.025 (70x; selection split 4a690bd1592 expected -0.48 s, being
+validated), MoE 1.46 | 0.054 (27x; experts kernel no-traffic floor 2.0 ms/pass vs FPU 0.72), GR 0.92 | 0.019 (48x; GR
+head kernel validated), GDN 0.49 | 0.060, CCL 0.44, router + shared 0.39 | 0.008, PLE 0.07.
+
+## 3. Served speed (vLLM)
+B=1 (serve_q4r_b1, before the park_l1 fix): 152 tok/s per user, TTFT 1.70 s (35-token prompt, park / restore and
+recapture included). B=8/16/32 served and speeds during evals: pending.
+
+## 4. Accuracy on the served path vs fp32
+Generator path B=1 teacher-forced, scored against the v1 emulation bounds (doc/PRECISION.md "Generator-path accuracy"):
+reasoning KL 0.029 / top-1 96.6%, code 0.013 / 97.9%, agentic 0.170 / 87.6% (model-written tokens 0.014 / 95.8%), all
+short buckets in bounds. Open defects: long bucket (32768-33066) top-1 87.6% vs bound 94.05%, flat over 299 steps
+(points at the 32K prefill state); code user category 82.95% vs 83.73% (one token of 88). Rerun after the prefill
+pad-count question is settled.
+
+## 5. Evals vs the card
+gpqa10 / swe-short: pending (held until served decode after a prefill was sound; fixed 556291403ab). gpqa198 / swe100:
+after hour 24.
+
+## Hours and cost (bringup/run_cost.py)
+At 03:30Z 12-05: $769 API-equivalent over 15.7 h (opus $755, sonnet $14). Per item: from the status line (format
+fixed 03:35Z so run_cost.py can attribute items).
 
 ## Choices (running list)
 - Weight precision v1: dense bf8, experts bf8, GR bf16, router bf16, LM head bf8. Basis (doc/PRECISION.md): the model
