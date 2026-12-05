@@ -5,7 +5,7 @@ import pytest
 import torch
 
 import ttnn
-from models.common.utility_functions import comp_pcc, run_for_blackhole
+from tt_py_test_utils_common.utility_functions import comp_pcc, run_for_blackhole
 from models.demos.deepseek_v3_d_p.tt.tt_ccl import get_num_links, per_axis_topology
 
 pytestmark = run_for_blackhole()

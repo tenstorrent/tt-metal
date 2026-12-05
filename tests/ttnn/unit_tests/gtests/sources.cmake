@@ -34,10 +34,10 @@ set(UNIT_TESTS_TTNN_BASIC_SOURCES
     test_generic_op_program_spec.cpp
     test_per_device_program_merge.cpp
     test_spec_per_device_run_args.cpp
+    test_spec_global_semaphores.cpp
     test_graph_add.cpp
     test_graph_basic.cpp
     test_levelized_graph.cpp
-    test_graph_capture_arguments_morehdot.cpp
     test_graph_capture_arguments_transpose.cpp
     test_graph_capture_arguments_untilize_with_unpadding.cpp
     test_graph_query_op_constraints.cpp
@@ -61,6 +61,7 @@ set(UNIT_TESTS_TTNN_BASIC_SOURCES
     test_relational_int.cpp
     test_relational_uint.cpp
     test_rsub_int.cpp
+    test_interleaved_to_sharded_partial_dram_output.cpp
     test_sort_prim_validation.cpp
     test_codegen_gates_unallocated.cpp
     test_sub_int.cpp

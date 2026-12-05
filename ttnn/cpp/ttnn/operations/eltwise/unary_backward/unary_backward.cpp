@@ -12,6 +12,7 @@
 #include <tt-metalium/data_formats/tile_constants.hpp>
 #include "ttnn/operations/data_movement/common/common.hpp"
 #include "ttnn/operations/eltwise/unary/unary.hpp"
+#include "ttnn/operations/eltwise/unary/common/unary_op_utils.hpp"
 #include "ttnn/operations/eltwise/binary/binary.hpp"
 #include "ttnn/operations/copy/typecast/typecast.hpp"
 #include "ttnn/operations/data_movement/permute/permute.hpp"
@@ -365,7 +366,7 @@ std::vector<std::optional<Tensor>> pow_bw(
     using ttnn::operations::unary::UnaryOpType;
     const float power_exponent = std::fabs(exponent - 1.0f);
     std::vector<EltwiseUnaryWithParam> power_ops;
-    if (static_cast<std::int32_t>(std::floor(power_exponent)) == power_exponent) {
+    if (ttnn::operations::unary::utils::is_int32_integer(power_exponent)) {
         const auto int_exponent = static_cast<std::int32_t>(power_exponent);
         if (int_exponent <= 3) {
             power_ops.emplace_back(UnaryOpType::POWER_ITERATIVE, static_cast<std::uint32_t>(int_exponent));
@@ -671,8 +672,8 @@ std::vector<Tensor> sigmoid_bw(
     std::vector<Tensor> grad_tensor;
     grad_tensor.reserve(1);
 
-    // Sharded configurations run on the fused device operation too: it either aliases the
-    // circular buffers to the shards (when every operand and the output are L1-sharded on the
+    // Sharded configurations run on the fused device operation too: it either borrows the shards
+    // as its dataflow buffers (when every operand and the output are L1-sharded on the
     // same grid and shape) or addresses every operand by logical page through TensorAccessor,
     // which is transparent to sharding. See the factory for the rule.
     const auto& output_memory_config = output_mem_config.value_or(input.memory_config());
