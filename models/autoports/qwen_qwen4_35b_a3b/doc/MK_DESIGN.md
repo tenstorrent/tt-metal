@@ -1236,4 +1236,22 @@ earlier in the same program); NCRISC waits, then releases the TRISC through a 1-
 - Bucketed round 1 (QSA_BUCKET, 4c647ab83de, off; estimate -20..-30 µs per layer at B=16 32K). While the owner
   gathers round 1, a contributor's first two segments counting-sort their key indices by round-1 digit (descending).
   The round-1 pass then reads only the threshold digit's bucket; the keys above it are the bucket prefix. Exact.
-  Not yet measured.
+  - Gates pass with the flag, alone and with QSA_VGEARLY=1 (qsa_bk, snapshot 5fb37f80aff): --tie at B=1/8/32 3K/33K,
+    --stale 4 at B=1/16, builder 23 --same at B=8/16, and layer list --same at B=8/16 33K (64 cores) and B=32 3K.
+    The B=32 33K layer-list case overflows on 32 cores (the guard's NaN rows, as expected).
+  - Measured on the layer core list, debug-ts, µs per layer, off -> on, two runs each:
+
+    | B, ctx | off | QSA_BUCKET=1 |
+    |---|---|---|
+    | B=1 4K | 95 | 98 |
+    | B=1 32K | 124 | 127 |
+    | B=8 4K (59 cores) | 182 | 189 |
+    | B=8 32K | 251 | 272 |
+    | B=16 4K (43 cores) | 293 | 303 |
+    | B=16 32K | 449 | 490 |
+
+  - Estimated -20..-30 at B=16 32K; measured +41 (the top-k ends at 329 vs 285). It is slower at every B. The
+    scatter starts when the last segment's round-1 bins leave, and the owner's pick and digit message are shorter
+    than the scatter. The scatter (one pass over every key, plus the 1024-bin prefix per segment) therefore sits on
+    the critical path in place of the plain pass and costs more than it. Stays off. Not explained: why B=16 32K pays
+    +41 when B=16 4K pays +10.
