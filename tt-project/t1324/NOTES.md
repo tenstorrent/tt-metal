@@ -171,3 +171,16 @@ Rule: /home/smarton/fasth3/private/head-dip-rate/RULE-RATE.txt (A1-A6). Result f
    seconds per forward and per clip. `named`: also `head -n 40 /home/smarton/fasth3/private/head-dip-rate/rows/step4d.txt`.
 3. Write the answer: ANSWER.md with sections 3 and 5 replaced by the M-E result (see the earlier 'Next step' block
    above for the wording per status), `ttp obligation receipt o497`, tp-commit, result.json done with all 9 cells.
+
+## Run 4873 (08:08-08:25 PST 12-05): the M-E result read, the final answer written, hand-off done
+- after1324c ended rc 0, status `not-named`. M-E (1120x640, Euler, 8 forwards, job 795): D per seed 42-51 =
+  1, 3, 0, 0, 0, 0, 1, 4, 0, 4 px; ducks on 3 of 10 (43, 49, 51) against S-E 3 of 10 (42, 43, 49: 18, 7, 15 px):
+  by RULE-RATE part 3 "no finding on 10 seeds", M-E is not named as the fix. Pose jump 0 of 10 (CLEAN; S-E 1, seed 42).
+  11.24 s a clip (11.00-12.18), 1.128 s a forward (S-E 0.613, F-E 1.837); host load 104.8 during the job.
+- Estimate, not measured: 3+1 stream with the 5/6 small pass = 7.10 + 3 x (1.128 - 0.633) = about 8.6 s (> 8.0 s).
+- Rows (d) (step4d.py) not run: no arm named. 4 of 5 jobs used (738, 740, 754, 795). No second start picture.
+- Look added: v1t seed 49 M-E row (AI, tiles; smooth, no flash); pose.html re-made 08:16 PST.
+- ANSWER.md is the final hand-off message. Follow-ups in result.json: the code task (small pass's start-picture
+  input the card's way, behind a switch, one 10-seed job) and the note for the two-pass stream task (Euler, not LCM).
+- Nothing of this task runs any more (chain c, after-b, after1324c all ended). Data: /home/smarton/fasth3/data/t1324
+  (14 G, ledger #7374) and the private folder (ledger #7363) are kept for the follow-up's same-noise comparison.
