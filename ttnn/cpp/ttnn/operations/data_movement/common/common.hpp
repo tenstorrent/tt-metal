@@ -43,6 +43,13 @@ inline bool requires_unpack_to_dest(tt::tt_metal::DataType dtype) {
            dtype == tt::tt_metal::DataType::UINT32;
 }
 
+// SrcA turns a BFLOAT16 NaN into inf and -0.0 into +0.0 (#67719); as UInt16 the same bits pass through unchanged.
+// Only for compute kernels that move data without arithmetic (tilize, transpose, untilize): never use it where the
+// FPU/SFPU does math on the values. Quasar has no UInt16 unpack, so it keeps Float16_b.
+inline tt::DataFormat bit_exact_compute_format(tt::DataFormat fmt, tt::ARCH arch) {
+    return fmt == tt::DataFormat::Float16_b && arch != tt::ARCH::QUASAR ? tt::DataFormat::UInt16 : fmt;
+}
+
 // Deprecated: use requires_unpack_to_dest(fmt) directly. Kept until all callers migrate.
 inline bool needs_fp32_unpack_to_dest(bool fp32_dest_acc_en, tt::tt_metal::DataType dtype) {
     return fp32_dest_acc_en && requires_unpack_to_dest(dtype);
