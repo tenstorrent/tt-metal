@@ -271,11 +271,19 @@ async def main():
     ap.add_argument("--extra-body", default="", help="JSON merged into the request body")
     ap.add_argument("--resume", action="store_true")
     ap.add_argument("--limit", type=int, default=0)
+    ap.add_argument(
+        "--records", default="", help="comma-separated Record IDs: run only these (e.g. rerun of answers cut at a cap)"
+    )
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
     tasks = load_rows(a.tasks)
     if a.limit:
         tasks = tasks[: a.limit]
+    if a.records:
+        want = [x for x in a.records.split(",") if x]
+        tasks = [t for t in tasks if t["record_id"] in want]
+        missing = set(want) - {t["record_id"] for t in tasks}
+        assert not missing, f"--records not in {a.tasks}: {sorted(missing)}"
     # clamp max_tokens to the server's context
     mlen = None
     try:
