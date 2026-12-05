@@ -36,6 +36,9 @@ python -c "import torch;print(torch.__file__)"   # must be tt-metal python_env's
 Never put the old `tenstorrent/vllm` fork or its bundled plugin on `PYTHONPATH`. Importing `vllm` imports `ttnn` (the
 plugin entry point); that does not open the boards. Anything that opens a device or serves still goes through
 `tools/devjob.sh`.
+Before queueing a device job, run `python tools/ttnn_names.py <the job's python files>` (no ttnn import, no device):
+it checks every ttnn name / enum member / mesh method the files and their model-folder imports use against the
+bindings, so a misspelled attribute fails in seconds on the host instead of costing a board slot.
 
 ## 3. Qwen4 tokenizer, reasoning parser, tool-call parser (verified on text)
 
