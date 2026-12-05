@@ -308,6 +308,7 @@ FORCE_INLINE void xp_io() {
         for (uint32_t i = 0; i < 8 * C::PTB / 4; ++i) {
             z[i] = 0;
         }
+        __asm__ volatile("fence" ::: "memory");  // the stores land before the NoC reads them (sent to other groups)
         cb_push_back(C::CB_Y, 8);
     }
     // group reduction (reduce-scatter): output tile c belongs to group c % groups; every group sends its partials of
