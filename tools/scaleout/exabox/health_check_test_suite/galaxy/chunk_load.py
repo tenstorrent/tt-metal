@@ -32,7 +32,7 @@ Utilization rows: "calib" (each part alone, synchronized: its measured device se
 launches/s, TFLOP/s per chip and DRAM/ETH/PCIe GB/s per chip derived from the measured launch rate and the parts'
 tensor sizes (not hardware counters). Beat protocol as h3shape_repro.py ("launch N", "done N", "verify K", "close").
 Each chunk row carries "load" (heavy op, run-ahead, checks queued, smaller heavy blocks, fallbacks);
-chunk_sched.report() makes one LOAD line per chunk from it and the tray power poll. Exit 0 clean, 4 numeric failure, 1 error (a chunk-end readback that raised too)."""
+chunk_sched.report() makes one LOAD line per chunk from it. Exit 0 clean, 4 numeric failure, 1 error (a chunk-end readback that raised too)."""
 import argparse
 import atexit
 import glob
@@ -224,14 +224,6 @@ ap.add_argument(
 )
 ap.add_argument("--rows", required=True)
 ap.add_argument("--beat", required=True)
-ap.add_argument(
-    "--fast-poll-s",
-    type=float,
-    default=float(os.environ.get("FLEET_FASTPOLL_S") or 4.0),
-    help="read each chip's power and current from sysfs every --fast-poll-ms for this long after each chunk "
-    "starts (the PEAK line's peaks); read-only, 0 = off",
-)
-ap.add_argument("--fast-poll-ms", type=float, default=float(os.environ.get("FLEET_FASTPOLL_MS") or 100.0))
 ap.add_argument(
     "--rw-after",
     type=int,
@@ -1644,15 +1636,6 @@ try:
             row(event="rf", k=k, start=round(t4, 3), end=round(time.time(), 3), **gr)
 
     rw_rows = []
-    FP = (
-        cs.FastPoll(
-            os.path.join(os.path.dirname(a.rows) or ".", "fastpoll.txt"),
-            window_s=a.fast_poll_s,
-            every=a.fast_poll_ms / 1000,
-        )
-        if a.fast_poll_s > 0
-        else None
-    )
     try:
         def chunk_row(**kw):  # each chunk's start row sets the --heavy-x window's end; quiets have none
             ev = kw.get("event")
@@ -1677,7 +1660,6 @@ try:
             extra=load,
             qc=qc,
             after=(rw_after if a.rw_after > 0 else None),
-            fast=FP,
             hang_stop=os.environ.get("HOLD_ACTIVE", "0") != "1",
         )
     # no close: the device is hung; --hold never gets here (hang_stop off), the chip stays for triage
@@ -1690,10 +1672,6 @@ try:
         )
         print("HANG EXIT " + str(h), flush=True)
         os._exit(3)
-    if FP is not None:  # the fast window's unreadable samples, one line per chip
-        FP.join()
-        for x in FP.unread_lines():
-            print(f"{time.strftime('%F %T')} {x}", flush=True)
     nbad = nerr = 0
     for r in [json.loads(x) for x in open(a.rows) if '"event": "verify"' in x]:
         nbad += sum(1 for c in r["chips"].values() if c.get("mismatched") or c.get("bad_parts"))
