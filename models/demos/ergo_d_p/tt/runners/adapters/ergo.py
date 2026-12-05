@@ -13,9 +13,12 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
 from models.demos.common.prefill.adapter import KvCaches, PrefillModelAdapter, PrefillRunParams
+
+if TYPE_CHECKING:
+    from models.demos.ergo_d_p.tt.kv_migration import WindowRings
 
 
 class ErgoModelConfig:
@@ -34,6 +37,7 @@ class ErgoModelConfig:
 @dataclass
 class ErgoKvCaches(KvCaches):
     caches: list
+    window: WindowRings
 
     def __getitem__(self, idx):
         return self.caches[idx]
@@ -59,7 +63,8 @@ class ErgoPrefillAdapter(PrefillModelAdapter):
         return Path(os.environ.get("PREFILL_TTNN_CACHE", self.ttnn_cache_default))
 
     def allocate_kv_cache(self, *, mesh_device, hf_config, params: PrefillRunParams) -> KvCaches:
-        """Global layers at full depth, local layers in two-chunk circular slabs."""
+        """Global layers at full depth, local layers in two-chunk circular slabs, plus their decode-format rings."""
+        from models.demos.ergo_d_p.tt.kv_migration import allocate_window_rings
         from models.demos.gpt_oss_d_p.tt.attention import allocate_kv_cache
 
         first = params.first_layer_idx
@@ -76,7 +81,7 @@ class ErgoPrefillAdapter(PrefillModelAdapter):
             sliding_window=hf_config.sliding_window,
             bank_aligned=True,
         )
-        return ErgoKvCaches([kv])
+        return ErgoKvCaches([kv], allocate_window_rings(mesh_device, kv, hf_config.sliding_window, params.sp_axis))
 
     def build_runtime(self, *, mesh_device, hf_config, params: PrefillRunParams):
         import ttnn

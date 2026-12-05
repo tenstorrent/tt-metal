@@ -3,13 +3,15 @@
 
 """Ergo single-rank chunked-prefill runtime for the common prefill runner.
 
-The KV cache, chunk inputs, compile warm-up, migration table and slot readback are GPT-OSS prefill's, whose
-cache layout Ergo shares (one kv head per TP column, block-cyclic over the SP rows), so this subclasses its
-runtime and swaps in the Ergo model, its RoPE table and its embedding. ``prefill_chunk`` writes the chunk's
-slot and real-token range into persistent device scalars the forward reads, so pad rows route to no expert.
-One chunk size per runtime: the MoE's router bias and dispatch buffers are built for it.
+The KV cache, chunk inputs, compile warm-up and slot readback are GPT-OSS prefill's, whose cache layout Ergo
+shares (one kv head per TP column, block-cyclic over the SP rows), so this subclasses its runtime and swaps in the
+Ergo model, its RoPE table and its embedding. ``prefill_chunk`` writes the chunk's slot and real-token range into
+persistent device scalars the forward reads, so pad rows route to no expert. One chunk size per runtime: the MoE's
+router bias and dispatch buffers are built for it.
 
-With the bounded cache the local layers hold two chunks in circular slabs, so a resume must keep its window in them.
+With the bounded cache the local layers hold two chunks in circular slabs. A resume must keep its window in them,
+and after every chunk the local layers' decode-format rings are rebuilt from the slabs before their completions are
+published, so a migration always copies rings that match the positions applied (``kv_migration``).
 """
 
 from typing import Optional
@@ -23,6 +25,7 @@ from models.demos.gpt_oss_d_p.tt.tt_prefill_runtime import TtPrefillRuntime
 from models.demos.gpt_oss_d_p.utils.general_utils import get_default_num_links
 
 from .checkpoint import ErgoCheckpoint
+from .kv_migration import build_kv_chunk_table, export_window_rings
 from .model import ErgoModel, allocate_chunk_metadata
 from .rope import build_indexed_rope
 
@@ -112,15 +115,20 @@ class ErgoPrefillRuntime(TtPrefillRuntime):
         if self.config.is_first_rank:
             ttnn.deallocate(input_tensor)
 
-        on_layer_complete = None
-        if self._layer_completion_sink is not None:
-            sink = self._layer_completion_sink
+        # Local layers of a bounded cache publish after their rings are rebuilt.
+        deferred = [i for i, (sliding, _, _) in enumerate(kv.layer_map) if sliding] if kv.bounded_sliding else []
+        sink = self._layer_completion_sink
+        first = self.config.first_layer_idx
 
-            def on_layer_complete(layer_idx: int) -> None:
-                # Migration reads KV outside this command queue; publish only device-complete layers.
-                ttnn.synchronize_device(self.mesh_device)
-                global_layer = self.config.first_layer_idx + layer_idx
-                sink.layers_completed(global_layer, global_layer + 1, slot_id, actual_start, actual_end)
+        def publish(layers: list[int]) -> None:
+            # Migration reads KV outside this command queue; publish only device-complete layers.
+            ttnn.synchronize_device(self.mesh_device)
+            for layer in layers:
+                sink.layers_completed(first + layer, first + layer + 1, slot_id, actual_start, actual_end)
+
+        def on_layer_complete(layer_idx: int) -> None:
+            if layer_idx not in deferred:
+                publish([layer_idx])
 
         out = self.model.prefill_forward(
             x,
@@ -129,9 +137,35 @@ class ErgoPrefillRuntime(TtPrefillRuntime):
             self.metadata,
             (slot_id, actual_start),
             skip_lm_head=skip_lm_head or not self.config.is_last_rank,
-            on_layer_complete=on_layer_complete,
+            on_layer_complete=on_layer_complete if sink is not None else None,
         )
+        if kv.bounded_sliding:
+            export_window_rings(
+                self.mesh_device, kv, kv_caches.window, self.model.ccl, slot=slot_id, end=actual_end, chunk=chunk_size
+            )
+            if sink is not None:
+                publish(deferred)
         if skip_lm_head and self.config.is_last_rank:
             out.deallocate(True)
             return None
         return out
+
+    def kv_migration_stages(self, kv_caches, first_layer_idx=None, num_my_layers=None):
+        """One ``KvCacheStage`` anchored on the global layers' K, for the runner's stage-layout gather."""
+        from models.demos.common.prefill.runners.migration import KvCacheStage
+
+        kv = self._resolve_kv(kv_caches)
+        first_layer_idx = self.config.first_layer_idx if first_layer_idx is None else int(first_layer_idx)
+        num_my_layers = self.config.num_layers if num_my_layers is None else int(num_my_layers)
+        return [KvCacheStage(int(kv.k.buffer_address()), first_layer_idx, num_my_layers)]
+
+    def build_kv_chunk_table(
+        self, kv_caches, path: str, *, first_layer_idx: int = 0, num_my_layers=None, stage_layouts=None
+    ) -> str:
+        """Serialize the 32-config table (``kv_migration.build_kv_chunk_table``) to ``path``; single rank only."""
+        assert stage_layouts is None or all(len(layout) == 1 for layout in stage_layouts), "Ergo prefill is one rank"
+        kv = self._resolve_kv(kv_caches)
+        assert kv.bounded_sliding, "the Ergo migration table addresses the bounded cache and its rings"
+        table = build_kv_chunk_table(self.mesh_device, kv, kv_caches.window, chunk=self.max_chunk_size)
+        ttnn.experimental.disaggregation.export_to_protobuf_file(table, path)
+        return path
