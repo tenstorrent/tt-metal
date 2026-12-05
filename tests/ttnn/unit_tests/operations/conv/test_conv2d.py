@@ -174,6 +174,48 @@ def test_conv_dram_config(
     )
 
 
+# Each case makes one activation reader's kernel row longer than the 8192 B Wormhole NoC burst, so that reader
+# has to read the row one stick at a time instead of coalescing it. Both fail to compile on the old kernels.
+# - height: the halo reader, 1024 channels x a 5-wide kernel = 10240 B per row.
+# - block: the 2D multicast readers. The input is split into 8 channel blocks, so 4864 channels give 608 per core:
+#   1216 B x a 7-wide kernel = 8512 B per row. A kernel taller than 1 row takes the reader's sliced path. Its
+#   inner dim is about 100K, too long to accumulate in bfloat16 within the PCC threshold, so it accumulates in fp32.
+@pytest.mark.parametrize("device_params", [{"l1_small_size": 16384}], indirect=True)
+@pytest.mark.parametrize(
+    "input_channels, input_height, input_width, kernel, shard_layout",
+    [
+        (1024, 1, 32, (1, 5), HS),
+        (4864, 8, 8, (3, 7), BS),
+    ],
+    ids=["height", "block"],
+)
+def test_conv_kernel_w_exceeds_noc_burst(
+    device, torch_tensor_map, input_channels, input_height, input_width, kernel, shard_layout
+):
+    run_conv(
+        device,
+        torch_tensor_map,
+        ttnn.MathFidelity.HiFi4,
+        ttnn.bfloat16,
+        ttnn.bfloat16,
+        1,
+        32,
+        input_channels,
+        input_height,
+        input_width,
+        kernel[0],
+        kernel[1],
+        1,
+        1,
+        (kernel[0] // 2, kernel[1] // 2),
+        None,
+        shard_layout=shard_layout,
+        input_dtype=ttnn.bfloat16,
+        has_bias=True,
+        fp32_accum=True,
+    )
+
+
 SliceHeight = ttnn.Conv2dDRAMSliceHeight
 SliceWidth = ttnn.Conv2dDRAMSliceWidth
 
