@@ -790,6 +790,55 @@ earlier in the same program); NCRISC waits, then releases the TRISC through a 1-
   B=32 must stay within noise (D1 also helps B=32 round 2, D2-D5 are B-independent or B=1-only).
 
 ## GDN layer critical path (owner: head/PLE agent; measurements only, changes go through the stage owners)
+- B=1 timeline from the stage ends (qmk agent, paper; idsval, snapshot e96245816ca, ids-first on, median over steps,
+  chip 0, µs from kernel start). Every stage waits on its predecessor's output, so the layer is one serial chain; the
+  gap from one stage's end to the next stage's end is that stage's own time after its input (no measured idle
+  between them beyond what is in each stage).
+
+  | segment | L0 (GDN) | L3 (QSA) | part | floor |
+  |---|---|---|---|---|
+  | start -> gr_norm_attn | 7.7 | 10.2 | GR glue (incl. program start) | - |
+  | attn_down / gr_mid / attn_up / gr_x | 7.4 / 2.2 / 6.0 / 2.8 | 7.3 / 2.2 / 6.0 / 2.8 | matvec / glue / matvec / glue | 4.2 (both reads) |
+  | in_proj (qkv_proj) after x | 13.5 | 13.4 | matvec | 13.1 (13.6) |
+  | gdn + o (QSA) | 11.9 | 50.5 | core | ~1 (state) / KV |
+  | out_proj | 5.2 | 5.0 | matvec | 4.3 |
+  | ar_attn | 2.7 | 2.8 | AR | - |
+  | gr_norm_mlp / mlp_down / gr_mid / mlp_up / gr_x | 5.8 / 7.3 / 2.2 / 6.0 / 2.8 | 5.7 / 7.2 / 2.2 / 5.9 / 2.8 | glue + matvecs | 4.2 |
+  | router / select / top-k (ids) | 3.6 / 2.7 / 1.0 | 3.5 / 2.8 / 1.4 | MoE route | 0.5 |
+  | experts after top-k | 22.9 | 22.3 | experts | 14.7 (incl. shared) |
+  | moe_ar | 7.4 | 7.5 | AR | - |
+  | layer | 121.1 | 161.5 | | ~42 (GDN) |
+
+  By part (L0): matvecs after x 49.0 (attn_down/up, in_proj, out_proj, mlp_down/up, router), GR glue 23.5, experts
+  22.9, GDN core 11.9, all-reduces 10.1, select / top-k 3.7.
+  - Where DRAM idles: the readers' weights (GR 4.3 + in_proj / out_proj 8.9 + router 0.3 = 13.5 MB, 26 µs) stream
+    from kernel start into the rings (24 x 400 KB = 9.6 MB in flight), so they are mostly in L1 before each x lands:
+    the matvecs after x are bound by the readers' unpack (~64 cycles per bf8 tile, ~100 per bf16 GR tile; LoFi =
+    HiFi4), not by DRAM. Evidence: in_proj 13.5 µs = 259 tiles x 64 cycles on each of 24 readers; the rpb 4 trial
+    (32 readers) moved in_proj 13.6 -> ~10 µs and mlp_down 6.2 µs lower, i.e. in proportion to the reader count. The
+    experts' 7.5 MB (15 µs) cannot start before the ids (90.8). So DRAM is busy ~42 of 121 µs; the longest idle
+    windows are 39.6-59.4 (GDN core, out_proj from the ring, ar_attn), 59.4-83.5 (the MLP GR read, its 2.1 MB long
+    in L1), 83.5-90.8 (router / select) and 113.7-121.1 (moe_ar). DRAM is not what limits B=1; the serial chain of
+    compute-bound matvecs and glue is.
+  - Fix 1 (owner: builder / matvec, qmk agent; after the rpb4 fix): spread the matvec compute over more cores.
+    Step a: rpb 4 (32 readers), trial -7.4 µs/layer (~0.3 ms/step), 2-3 h once the owner-state fault is fixed.
+    Step b: helper cores. Readers forward the weight tiles from their rings into helper cores' L1 before x lands
+    (the data is idle in L1 anyway), x is multicast to the helpers, and the stream-K reduction takes the extra
+    partials. Bound: the 49 µs of matvecs after x at ~3x the cores with ~1 µs fixed cost per matvec (7 matvecs):
+    ~23 µs, i.e. -15..-25 µs/layer at B=1 (-0.6..-1.0 ms/step; B=8 similar, the unpack cost per tile does not
+    depend on B with tiny tiles). Est 12-16 h. Risks: L1 on the QSA cores (808 KB in use on up to 64 cores), the
+    x multicast to more cores, more owner reductions per group.
+  - Fix 2 (owners: the GR glue split, all-reduce agent glue side / head agent reader side; listed, not taken
+    here): take the glue hops off the chain. gr_mid and gr_x (2.2 + 2.8 per read, 10 µs/layer) are hops between
+    two matvecs; the W_down owners can apply mid and multicast straight to the W_up readers, and the W_up owners
+    can write x straight to the next matvec's readers. The norms (7.7 at program start, 5.8 after ar_attn) can
+    take the partial sum of squares on the AR delivery cores. Bound -6..-10 µs/layer at B=1 (-0.25..-0.4 ms/step);
+    est 6-10 h.
+  - Not chosen: speculative expert prefetch (only the shared expert is known early: 0.84 MB, <= -1.6 µs); the
+    experts tail (22.9 vs 14.7; worked through above, B=1 is one block's serial chain); 2-layer programs to
+    prefetch across the program gap (DRAM is not the bound at B=1). integration's gaps_b1 (after swe100) measures
+    the gaps between programs and per part; this note covers only inside one layer program.
+  Hours: est 1 h, actual ~0.7 h (paper).
 - B=1 layer 2 (rpb 3, ring_kb 400): layer 122.4-122.8 µs = matvec after x 48.3 + GR glue 23 + experts after top-k
   22.6 + ARs 10.6 (moe_ar 7.6, ar_attn 3.0) + GDN core 11.7 + router/sel/top-k 5.2. Ruled out: bigger rings (flat),
   reader load balance (tight, <= 1.8 µs spread), matvec fidelity (LoFi = HiFi4: compute is the bf8 unpack and
