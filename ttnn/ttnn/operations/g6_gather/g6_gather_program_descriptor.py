@@ -44,6 +44,10 @@ MAX_ROWS_PER_GROUP = 8
 # starts the select earlier, but measured slower on c3 (fp32 R=8: F=2 38.4 us vs F=R 35.5 us; the
 # start-up read is not what binds), so it is parked disabled as a live knob.
 FIRST_GROUP_ROWS = 32
+# Regime B select split (Refinement 3): share of each group's select slots ((tile, face column)
+# pieces, or whole tiles at R = 32) the reader (NCRISC) selects and stores itself, right after
+# issuing the next group's reads; the writer (BRISC) does the rest. 0 = the writer selects all.
+READER_SELECT_SHARE = 0.5
 
 # CB slots (semantic names; one regime's pair exists per program).
 CB_INDEX = 0  # A: cb_index_seg, B: cb_index_rows
@@ -60,6 +64,7 @@ class G6GatherPlan:
     rows_per_group: int  # B: R (block extent: CB page rows, NoC piece rows)
     row_quantum: int  # B: Q (work-split unit rows, Q | R)
     first_group_rows: int  # B: F, cap on a core's first group (Q <= F <= R; F = R disables)
+    reader_select_slots: int  # B: select slots per group the reader owns (writer owns the rest)
     index_depth: int
     window_depth: int
     x_rows_depth: int
@@ -115,10 +120,18 @@ def _busiest_core_rows(grid, num_tile_rows, R):
 
 @lru_cache(maxsize=None)
 def compute_plan(
-    x_shape, idx_shape, e, grid, window_bytes, rows_per_group=None, row_quantum=None, first_group_rows=None
+    x_shape,
+    idx_shape,
+    e,
+    grid,
+    window_bytes,
+    rows_per_group=None,
+    row_quantum=None,
+    first_group_rows=None,
+    reader_select_slots=None,
 ) -> G6GatherPlan:
-    """The frozen plan. `rows_per_group` / `row_quantum` / `first_group_rows` force regime B's
-    R / Q / F (tuning and bench knobs); None = auto."""
+    """The frozen plan. `rows_per_group` / `row_quantum` / `first_group_rows` / `reader_select_slots`
+    force regime B's R / Q / F / reader select share (tuning and bench knobs); None = auto."""
     N, C, H, W = x_shape
     K = idx_shape[-1]
     assert window_bytes % 64 == 0, f"g6_gather: DRAM read window {window_bytes} must be a multiple of 64"
@@ -144,6 +157,7 @@ def compute_plan(
         R = 0
         Q = 0
         F = 0
+        reader_slots = 0
     else:
         S = 0
         spb = 0
@@ -183,6 +197,12 @@ def compute_plan(
         index_depth = _effective_depth(INDEX_DEPTH, max_groups)
         x_rows_depth = _effective_depth(X_ROWS_DEPTH, max_groups)
         window_depth = 0
+        num_slots = Kt if R == TILE_DIM else 2 * Kt
+        if reader_select_slots is None:
+            reader_slots = int(round(num_slots * READER_SELECT_SHARE))
+        else:
+            reader_slots = reader_select_slots
+        assert 0 <= reader_slots <= num_slots, f"g6_gather: reader_select_slots {reader_slots} not in [0, {num_slots}]"
         footprint = _footprint_b(R, W, K, e, index_depth, x_rows_depth)
 
     if footprint > L1_BUDGET:
@@ -197,6 +217,7 @@ def compute_plan(
         rows_per_group=R,
         row_quantum=Q,
         first_group_rows=F,
+        reader_select_slots=reader_slots,
         index_depth=index_depth,
         window_depth=window_depth,
         x_rows_depth=x_rows_depth,
@@ -227,7 +248,7 @@ def _cb(index, page_size, num_pages, dtype, cores):
 _DESCRIPTOR_CACHE = {}
 
 # Runtime-arg slots that carry buffer addresses (the only per-call values).
-_READER_X_ADDR, _READER_IDX_ADDR = 0, 1
+_READER_X_ADDR, _READER_IDX_ADDR, _READER_OUT_ADDR = 0, 1, 4
 _WRITER_OUT_ADDR = 0
 
 
@@ -262,17 +283,20 @@ def _build_program_descriptor(plan: G6GatherPlan, x, index, out) -> ttnn.Program
         plan.W,
         plan.row_quantum,
         plan.first_group_rows,
+        plan.reader_select_slots,
+        plan.x_rows_depth,
     ]
     reader_ct = list(common_ct)
     reader_ct.extend(ttnn.TensorAccessorArgs(x).get_compile_time_args())
     reader_ct.extend(ttnn.TensorAccessorArgs(index).get_compile_time_args())
+    reader_ct.extend(ttnn.TensorAccessorArgs(out).get_compile_time_args())
     writer_ct = list(common_ct)
     writer_ct.extend(ttnn.TensorAccessorArgs(out).get_compile_time_args())
 
     reader_rt = ttnn.RuntimeArgs()
     writer_rt = ttnn.RuntimeArgs()
     for cx, cy, start, count in assignment:
-        reader_rt[cx][cy] = [0, 0, start, count]  # addresses patched per call
+        reader_rt[cx][cy] = [0, 0, start, count, 0]  # addresses patched per call
         writer_rt[cx][cy] = [0, start, count]
 
     reader = ttnn.KernelDescriptor(
@@ -310,5 +334,6 @@ def create_program_descriptor(plan: G6GatherPlan, x, index, out) -> ttnn.Program
     for r_args, w_args in per_core_args:
         r_args[_READER_X_ADDR] = x_addr
         r_args[_READER_IDX_ADDR] = idx_addr
+        r_args[_READER_OUT_ADDR] = out_addr
         w_args[_WRITER_OUT_ADDR] = out_addr
     return pd

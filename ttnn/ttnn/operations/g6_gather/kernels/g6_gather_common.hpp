@@ -34,7 +34,9 @@ constexpr uint32_t tensor_k_tiles = get_compile_time_arg_val(9);
 constexpr uint32_t width = get_compile_time_arg_val(10);  // W (extent of x along dim)
 constexpr uint32_t row_quantum = get_compile_time_arg_val(11);  // B: q, rows per work unit (q | R)
 constexpr uint32_t first_group_rows = get_compile_time_arg_val(12);  // B: Q <= F <= R
-constexpr uint32_t num_common_ct_args = 13;
+constexpr uint32_t reader_select_slots = get_compile_time_arg_val(13);  // B: slots the reader selects
+constexpr uint32_t x_rows_depth = get_compile_time_arg_val(14);         // B: CB pages (groups in flight)
+constexpr uint32_t num_common_ct_args = 15;
 
 static_assert(elem_bytes == 2 || elem_bytes == 4, "g6_gather: element size must be 2 or 4 bytes");
 using elem_t = std::conditional_t<elem_bytes == 2, uint16_t, uint32_t>;
@@ -87,6 +89,100 @@ FORCE_INLINE uint32_t group_rows(uint32_t row, uint32_t row_end, uint32_t first_
 // Tile element offset of the first row of a row-group piece (face half fh, face column fc).
 FORCE_INLINE uint32_t piece_elem_off(uint32_t fh, uint32_t fc, uint32_t rr0) {
     return (fh * 2 + fc) * FACE_ELEMS + rr0 * FACE_DIM;
+}
+
+// ---- Regime B select (shared by writer and reader: the group's slots are split between them) ----
+// A "slot" is the unit of the select split and of the store: one (tile, face column) R-row piece
+// for R <= 16, one whole tile for R = 32. Every slot is self-contained in place: out slot s is
+// written from the byte start of idx slot s (stride idx_slot_stride_bytes, also for bf16), so the
+// two RISC-Vs never touch each other's idx words and can select their slot ranges concurrently.
+constexpr uint32_t num_select_slots = R == TILE_DIM ? tensor_k_tiles : 2 * tensor_k_tiles;
+constexpr uint32_t idx_slot_stride_bytes = R == TILE_DIM ? TILE_ELEMS * INDEX_BYTES : R * FACE_DIM * INDEX_BYTES;
+static_assert(reader_select_slots <= num_select_slots, "g6_gather: reader_select_slots exceeds the group's slots");
+
+// Compiler-only memory fence: no load/store is moved across it.
+FORCE_INLINE void compiler_fence() { asm volatile("" ::: "memory"); }
+
+// Element offset, inside one row of the resident row group, of x column i (already clamped).
+// The group holds [wt][fc][Rh rows][16]; for R <= 16 that collapses to (i & ~15) * R + (i & 15).
+FORCE_INLINE uint32_t group_col_off(uint32_t i) {
+    if constexpr (R <= FACE_DIM) {
+        return (i & ~(FACE_DIM - 1)) * R + (i & (FACE_DIM - 1));
+    } else {
+        return (i / TILE_DIM) * (R * TILE_DIM) + ((i / FACE_DIM) & 1) * (rows_per_half * FACE_DIM) +
+               (i & (FACE_DIM - 1));
+    }
+}
+
+// Selects one 16-wide face row: out[c] = x_row[col(clamp(idx[c]))].
+// Aliasing (in place, j*e <= j*4 from the slot start): all 16 idx (and x) loads precede the 16
+// stores; out[j..j+15] covers bytes [j*e, (j+16)*e), i.e. idx words < j+16, all read by then (rows
+// run in ascending j). The compiler fence pins that order, also for bf16, whose uint16-over-uint32
+// stores strict aliasing would otherwise let the compiler move.
+FORCE_INLINE void select_face_row(const elem_t* x_row, const uint32_t* idx, elem_t* out) {
+    elem_t v[FACE_DIM];
+#pragma GCC unroll 16
+    for (uint32_t c = 0; c < FACE_DIM; ++c) {
+        v[c] = x_row[group_col_off(clamp_index(idx[c]))];
+    }
+    compiler_fence();
+#pragma GCC unroll 16
+    for (uint32_t c = 0; c < FACE_DIM; ++c) {
+        out[c] = v[c];
+    }
+}
+
+// select_row_group over slots [s0, s1): out over the idx page in place, `rows` face rows per slot.
+// x and idx share the slot layout [tile][fc][R-row slot][16], so row rr of a slot reads x row rr
+// (at x_rows + rr*16 [+ half]) and the column offset is position-independent.
+FORCE_INLINE void select_slots(uint32_t x_l1, uint32_t idx_l1, uint32_t rows, uint32_t s0, uint32_t s1) {
+    const elem_t* x_rows = reinterpret_cast<const elem_t*>(x_l1);
+    for (uint32_t s = s0; s < s1; ++s) {
+        const uint32_t* idx = reinterpret_cast<const uint32_t*>(idx_l1 + s * idx_slot_stride_bytes);
+        elem_t* out = reinterpret_cast<elem_t*>(idx_l1 + s * idx_slot_stride_bytes);
+        if constexpr (R == TILE_DIM) {
+            constexpr uint32_t x_half_elems = 2 * FACE_ELEMS;  // second face-row half of a whole tile
+            for (uint32_t half = 0; half < num_halves; ++half) {
+                for (uint32_t fc = 0; fc < 2; ++fc) {
+                    const elem_t* x_row = x_rows + half * x_half_elems;
+                    for (uint32_t rr = 0; rr < FACE_DIM; ++rr) {
+                        select_face_row(x_row, idx, out);
+                        idx += FACE_DIM;
+                        out += FACE_DIM;
+                        x_row += FACE_DIM;
+                    }
+                }
+            }
+        } else {
+            const elem_t* x_row = x_rows;
+            for (uint32_t rr = 0; rr < rows; ++rr) {
+                select_face_row(x_row, idx, out);
+                idx += FACE_DIM;
+                out += FACE_DIM;
+                x_row += FACE_DIM;
+            }
+        }
+    }
+}
+
+// store_row_group over slots [s0, s1): one write per slot of the group's rows (from idx slot starts).
+template <typename Accessor>
+FORCE_INLINE void store_slots(
+    const Accessor& out_acc, uint32_t idx_l1, uint32_t row, uint32_t rows, uint32_t s0, uint32_t s1) {
+    const uint32_t row_tile = row / TILE_DIM;
+    for (uint32_t s = s0; s < s1; ++s) {
+        const uint32_t l1 = idx_l1 + s * idx_slot_stride_bytes;
+        if constexpr (R == TILE_DIM) {
+            noc_async_write(l1, out_acc.get_noc_addr(row_tile * tensor_k_tiles + s), TILE_ELEMS * elem_bytes);
+        } else {
+            const uint32_t fh = (row % TILE_DIM) / FACE_DIM;
+            const uint32_t rr0 = row % FACE_DIM;
+            noc_async_write(
+                l1,
+                out_acc.get_noc_addr(row_tile * tensor_k_tiles + s / 2, piece_elem_off(fh, s % 2, rr0) * elem_bytes),
+                rows * FACE_DIM * elem_bytes);
+        }
+    }
 }
 
 }  // namespace g6

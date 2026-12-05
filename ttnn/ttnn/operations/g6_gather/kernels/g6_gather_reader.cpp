@@ -18,11 +18,14 @@ void kernel_main() {
     const uint32_t idx_addr = get_arg_val<uint32_t>(1);
     const uint32_t unit_start = get_arg_val<uint32_t>(2);
     const uint32_t num_units = get_arg_val<uint32_t>(3);
+    const uint32_t out_addr = get_arg_val<uint32_t>(4);  // B: the reader stores its slot share
 
     constexpr auto x_args = TensorAccessorArgs<num_common_ct_args>();
     constexpr auto idx_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
     const auto x_acc = TensorAccessor(x_args, x_addr, TILE_ELEMS * elem_bytes);
     const auto idx_acc = TensorAccessor(idx_args, idx_addr, TILE_ELEMS * INDEX_BYTES);
+    [[maybe_unused]] constexpr auto out_args = TensorAccessorArgs<idx_args.next_compile_time_args_offset()>();
+    [[maybe_unused]] const auto out_acc = TensorAccessor(out_args, out_addr, TILE_ELEMS * elem_bytes);
 
     if constexpr (regime == REGIME_WINDOW_LOOKUP) {
         static_assert(window_bytes % NOC_DRAM_READ_ALIGNMENT_BYTES == 0, "window must be a DRAM read window");
@@ -72,9 +75,31 @@ void kernel_main() {
             done += nseg;
         }
     } else {
+        // split select: the reader selects and stores slots [0, reader_select_slots) of each group
+        // (the writer the rest, disjoint in place). With >= 2 pages in flight it does that for the
+        // previous group right after issuing this group's reads, so its select hides the read
+        // latency; the page it selects from is only refilled `x_rows_depth` groups later, after the
+        // reader itself is done with it. With one page it selects before reserving the next.
+        constexpr bool reader_selects = reader_select_slots > 0;
+        constexpr bool defer_select = x_rows_depth >= 2;
+        uint32_t prev_x_l1 = 0, prev_idx_l1 = 0, prev_row = 0, prev_rows = 0;
+        auto reader_select_prev = [&]() {
+            if constexpr (reader_selects) {
+                if (prev_rows != 0) {
+                    compiler_fence();
+                    select_slots(prev_x_l1, prev_idx_l1, prev_rows, 0, reader_select_slots);
+                    compiler_fence();
+                    store_slots(out_acc, prev_idx_l1, prev_row, prev_rows, 0, reader_select_slots);
+                    prev_rows = 0;
+                }
+            }
+        };
         const uint32_t row_first = unit_start * Q;
         const uint32_t row_end = (unit_start + num_units) * Q;
         for (uint32_t row = row_first; row < row_end;) {
+            if constexpr (!defer_select) {
+                reader_select_prev();
+            }
             const uint32_t rows = group_rows(row, row_end, row_first);
             const uint32_t row_tile = row / TILE_DIM;
             [[maybe_unused]] const uint32_t fh = (row % TILE_DIM) / FACE_DIM;
@@ -83,6 +108,11 @@ void kernel_main() {
             cb_reserve_back(cb_index, 1);
             uint32_t x_l1 = get_write_ptr(cb_x);
             uint32_t idx_l1 = get_write_ptr(cb_index);
+            const uint32_t x_page = x_l1;
+            const uint32_t idx_page = idx_l1;
+            if constexpr (reader_selects) {
+                noc_async_writes_flushed();  // the reader's stores out of this page have left L1
+            }
 
             // load_row_group: x (rows x W) and idx (rows x K) issued back to back, one barrier.
             // One read per (tile, face column) of `rows` face rows, into that pair's R-row slot.
@@ -120,10 +150,19 @@ void kernel_main() {
                     }
                 }
             }
+            if constexpr (defer_select) {
+                reader_select_prev();
+            }
             noc_async_read_barrier();
             cb_push_back(cb_x, 1);
             cb_push_back(cb_index, 1);
+            prev_x_l1 = x_page;
+            prev_idx_l1 = idx_page;
+            prev_row = row;
+            prev_rows = rows;
             row += rows;
         }
+        reader_select_prev();
+        noc_async_write_barrier();  // BB-03: the reader's stores complete before it returns
     }
 }
