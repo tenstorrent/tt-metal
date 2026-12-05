@@ -46,7 +46,6 @@ import time
 
 import chunk_sched as cs  # noqa: E402
 import link_pattern as lp  # noqa: E402
-import load_variant as lv  # noqa: E402
 import numeric_capture as nc  # noqa: E402
 import numeric_check as nck  # noqa: E402
 import pinpoint_verdict as pv  # noqa: E402
@@ -290,24 +289,14 @@ ap.add_argument(
     "still opens, every part runs on each chosen tray's own submesh (CCL inside it), other trays run no "
     "kernels; default every chip (FLEET_LOAD_TRAYS)",
 )
-ap.add_argument(
-    "--variant",
-    default=os.environ.get("FLEET_LOAD_VARIANT", ""),
-    help=f"dev load variant (load_variant.py): comma list of {', '.join(lv.VARIANTS + tuple(lv.ALIASES))}; a WARNING on every chunk",
-)
 a = ap.parse_args()
 try:
-    VAR = lv.parse(a.variant)
     ROT = cs.cols_rotation(a.heavy_cols_rotate, ub_heavy_cols(a))  # heavy tile columns per chunk
     a.heavy_cols = ROT[0]
     if a.sfpu_vote and len(set(ROT)) > 1:  # the vote's references are built once, from the first width
         raise ValueError("--sfpu-vote takes one heavy width: drop --heavy-cols-rotate or the vote")
 except ValueError as e:
     ap.error(str(e))
-lv.apply(a, VAR)
-if VAR:
-    print(lv.warning(VAR), flush=True)
-HS = lv.HostStress("host-stress" in VAR)
 a.heavy_act = a.sfpu_act if a.sfpu_par else None  # ub0_repro.heavy_op's fused epilogue
 try:
     TRAYS = tl.parse_trays(a.trays)  # None: every chip, the one 4x8 mesh as before
@@ -1072,7 +1061,6 @@ try:
         visible=os.environ.get("TT_VISIBLE_DEVICES", ""),
         warm_s=round(time.time() - t0, 1),
         **({"trays": TRAYS} if TRAYS else {}),
-        **({"variant": VAR, "variant_warning": lv.warning(VAR), "host_stress_n": HS.n if HS.on else 0} if VAR else {}),
     )
     row(event="verify", k=-1, start=round(v0, 3), end=round(time.time(), 3), chips=res0)
     # link data: launch 0's all-gathered z (axis 0) and a1 (axis 1) on every chip, bit for bit
@@ -1502,7 +1490,7 @@ try:
 
     def load(k):
         """The chunk row's "load": what ran and every way it fell short of the full back-to-back load."""
-        fb = [lv.warning(VAR)] if VAR else []
+        fb = []
         if "heavy" not in parts:
             fb.append("no heavy part (off: see part_off)")
         else:
@@ -1666,16 +1654,14 @@ try:
         else None
     )
     try:
-        hs_row0 = HS.row(row)  # host-stress rows (a no-op wrapper when off)
-
-        def hs_row(**kw):  # each chunk's start row sets the --heavy-x window's end; quiets have none
+        def chunk_row(**kw):  # each chunk's start row sets the --heavy-x window's end; quiets have none
             ev = kw.get("event")
             if ev == "start":
                 XT["end"] = kw["start"] + kw["chunk_s"]
                 gap.start()  # chunk k's first burst's on-time counts from its start row
             elif ev == "chunk":
                 XT["end"] = None
-            return hs_row0(**kw)
+            return row(**kw)
 
         total = cs.run(
             chunks_s,
@@ -1683,7 +1669,7 @@ try:
             step,
             sync,
             verify,
-            hs_row,
+            chunk_row,
             beat=beat,
             lead_s=lead,
             gate=gate,
@@ -1703,7 +1689,6 @@ try:
             msg=str(h),
         )
         print("HANG EXIT " + str(h), flush=True)
-        HS.stop()
         os._exit(3)
     if FP is not None:  # the fast window's unreadable samples, one line per chip
         FP.join()
@@ -1725,8 +1710,7 @@ try:
         **({"rw_failures": nrw} if rw_rows else {}),
     )
 finally:
-    with ss.closing():  # a TERM during the close, HS.stop() included, waits for it
-        HS.stop()
+    with ss.closing():  # a TERM during the close waits for it
         beat("close")
         for sm in SUBS:
             tt0.close_mesh_device(sm)

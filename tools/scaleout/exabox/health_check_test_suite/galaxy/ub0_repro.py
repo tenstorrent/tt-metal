@@ -1663,12 +1663,6 @@ def parse_args(argv=None):
         default=None,
         help="--sfpu-par 1's activation, <ttnn.UnaryOpType>[:<param>] (default " "SFPU_ACT, the accurate gelu)",
     )
-    ap.add_argument(
-        "--variant",
-        default=os.environ.get("FLEET_LOAD_VARIANT", ""),
-        help="dev load variant (load_variant.py): host-stress runs host workers for the "
-        "burst; no-gap comes as --burst-gap-ms 0; dram-mm stays out (lofi_all is the burst's link and PCIe traffic)",
-    )
     ap.add_argument("--telem", default="", help="CSV: per-chip aiclk and power every 1 s (sysfs only)")
     ap.add_argument(
         "--result", default=None, help="result JSON path (default ./ub0_result_<host>_<UTC>.json; '' = none)"
@@ -2806,7 +2800,6 @@ def body(run):
         # gap). The checked matmuls (alternating activations) go into the same stream and keep their outputs; they are read
         # back and compared after the burst's last synchronize. The heavy ops run in bursts of --burst-steps
         # with a --burst-gap-ms pause after each (BurstGap: its synchronize and sleep are the only ones inside the loop).
-        hs = burst_host_stress(a, mark)  # a dev variant's host workers; None on the standard load
         t = run.burst_t0 = time.time()
         run.result["burst_t0"], run.result["cycle"] = round(t, 3), cyc  # the burst a loss falls in
         pend = []  # (op n, activation k, output, s into the burst): read back after the burst
@@ -2849,7 +2842,6 @@ def body(run):
         ttnn.synchronize_device(mesh)  # the burst's only synchronize
         el = time.time() - t
         gap.end(nh, t + el)
-        hs_n = hs.stop() if hs else 0
         ns = 1 + sum(1 for p in pend if p[0] != 1)  # the small matmuls: op 1 and the checked ones
         tflops = (nh * hflops + ns * 2 * a.m * a.k * a.n) / el / 1e12
         mark(
@@ -2865,7 +2857,6 @@ def body(run):
             f"LOAD burst{cyc_tag(a, cyc)}: {nh} x {hdesc} ({ran}) back to back + {ns} checked {a.m}x{a.k} @ {a.k}x{a.n} matmuls; "
             f"{el:.1f}s, {tflops:.0f} TFLOP/s per chip, {gap.desc()}; {timing_text(gap.timing())}"
             + (f"; numeric readback after it {spent:.1f}s, {skipped} skipped" if nc else "")
-            + (f"; variant {a.variant}: host stress {hs_n} workers (started in {hs.start_s}s)" if hs else "")
         )
         run.result["burst"] = dict(
             matmuls=nh + ns,
@@ -2888,7 +2879,6 @@ def body(run):
             numeric_skipped=skipped,
             numeric_pending=len(pend),
             run_ahead=ra.desc(),
-            **({"variant": a.variant, "host_stress": hs_n, "host_stress_start_s": hs.start_s} if hs else {}),
         )
         tm += nh + ns
         if a.cycles > 1:
@@ -2897,21 +2887,6 @@ def body(run):
     if nc:
         numeric_report(run, nc)
     end_clean(run, (w, x) + ((y,) if y is not None else ()) + hv.tensors + ((xb,) if xb is not None else ()))
-
-
-def burst_host_stress(a, mark):
-    """FLEET_LOAD_VARIANT in a qb/step burst: its WARNING into the log; host workers started when host-stress is
-    in it. None on the standard load."""
-    if not getattr(a, "variant", ""):
-        return None
-    import load_variant as lv
-
-    vs = lv.parse(a.variant)
-    a.variant = ",".join(vs)
-    mark(lv.warning(vs))
-    hs = lv.HostStress("host-stress" in vs)
-    hs.start()
-    return hs if hs.on else None
 
 
 def numeric_report(run, nc):
