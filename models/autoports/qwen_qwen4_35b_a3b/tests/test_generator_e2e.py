@@ -184,6 +184,7 @@ def main():
         gen.capture()
         print(f"[gen_e2e] generator ready in {time.time() - t0:.0f} s")
         alloc = Alloc(a.nvb)
+        alloc_m = Alloc(a.nvb)  # case mix: block ids 1.. again (the earlier requests using them are done)
         P = len(ids)
         cuts = list(range(0, P, GC.VB)) + [P]
 
@@ -318,6 +319,35 @@ def main():
                 print(f"[gen_e2e] slots: slot {s_} {'PASS' if ok else 'FAIL'} {got}")
                 if not ok:
                     fails.append(f"slot {s_} != solo slot 0")
+        if "mix" in cases and "solo" in res and B >= 16:
+            # batch-content dependence: the solo request in slot 0 with 15 OTHER distinct requests decoding in slots
+            # 1..15 (300-token prompts: rotations of the golden text) vs alone (MoE expert union / QSA batch variance)
+            rows = {}
+            for s_ in range(1, B):
+                ids_s = (ids[100 * s_ :] + ids[: 100 * s_])[:300]
+                rq = Req(ids_s, alloc_m, B)
+                lg_s = prefill(gen, B, rq, s_, 0, len(ids_s), final=True)
+                rows[s_] = (rq, int(lg_s.argmax()), len(ids_s))
+            rm, lgm, _ = cold(0)
+            rows[0] = (rm, int(lgm.argmax()), P)
+            o_, _ = decode_run(gen, B, rows, a.steps)
+            got = [int(lgm.argmax())] + o_[0]
+            ok = got == res["solo"]
+            print(f"[gen_e2e] mix: slot 0 with 15 other requests {'PASS' if ok else 'FAIL'} {got}")
+            if not ok:
+                fails.append("mix: slot 0 output depends on the other 15 requests")
+        if "history" in cases and "solo" in res:
+            # the same request twice in a row in the same slot (state left by the previous occupant)
+            s_ = min(3, B - 1)
+            outs_h = []
+            for _ in range(2):
+                rh_, lgh_, _ = cold(s_)
+                o_, _ = decode_run(gen, B, {s_: (rh_, int(lgh_.argmax()), P)}, a.steps)
+                outs_h.append([int(lgh_.argmax())] + o_[s_])
+            ok = outs_h[0] == outs_h[1] == res["solo"]
+            print(f"[gen_e2e] history: slot {s_} twice {'PASS' if ok else 'FAIL'} {outs_h}")
+            if not ok:
+                fails.append("history: same slot twice differs")
         if "zero" in cases:
             # vLLM's zero_kv_cache_blocks with 1 / 3 / 11 blocks (11 = two table groups): no program compiled after
             # the warm-up, and the zeroed kv / kc pages read back zero
