@@ -32,8 +32,11 @@ void kernel_main() {
 #else
         const uint32_t mb = get_arg_val<uint32_t>(ARG_ITEMS + 3 * it + 2);
 #endif
-        // GU + swiglu
+        // GU + swiglu (PFXP_GU_STREAM: the reader pushes GU per K chunk and D per bank; the first row tile waits for
+        // each as it needs it, the later rows find them all in L1; same math order, so bitwise equal)
+#if !defined(PFXP_GU_STREAM)
         cb_wait_front(CB_W, KT * 8);
+#endif
 #if defined(PFXP_WACT)
         cb_wait_front(CB_WT, MB);
 #endif
@@ -59,6 +62,11 @@ void kernel_main() {
             tile_regs_acquire();
             matmul_block_init(CB_X, CB_W, 0, 8, 1, XC);
             for (uint32_t c = 0; c < KT / XC; c++) {
+#if defined(PFXP_GU_STREAM)
+                if (r == 0) {
+                    cb_wait_front(CB_W, (c + 1) * XC * 8);
+                }
+#endif
                 cb_wait_front(CB_X, XC);
                 for (uint32_t k = 0; k < XC; k++) {
                     matmul_block(CB_X, CB_W, k, (c * XC + k) * 8, 0, 0, 8, 1, XC);
@@ -98,7 +106,9 @@ void kernel_main() {
         cb_push_back(CB_ACT, MB * 4);
         // D
         cb_wait_front(CB_ACT, MB * 4);
+#if !defined(PFXP_GU_STREAM)
         cb_wait_front(CB_DW, 4 * NT);
+#endif
         pack_reconfig_data_format(CB_OUT);
 #if defined(PFXP_WACT)
         // weighted activations: D in groups of 8 output tiles, packed untilized (512-B row segments)
@@ -106,6 +116,11 @@ void kernel_main() {
         matmul_block_init(CB_ACT, CB_DW, 0, 8, 1, 4);
         for (uint32_t r = 0; r < mb; r++) {
             for (uint32_t g = 0; g < 8; g++) {
+#if defined(PFXP_GU_STREAM)
+                if (r == 0) {
+                    cb_wait_front(CB_DW, 32 * (g + 1));  // bank g: output columns 8g ..
+                }
+#endif
                 tile_regs_acquire();
                 for (uint32_t k = 0; k < 4; k++) {
                     matmul_block(CB_ACT, CB_DW, r * 4 + k, k * NT + 8 * g, 0, 0, 8, 1, 4);
@@ -125,6 +140,11 @@ void kernel_main() {
         for (uint32_t r = 0; r < mb; r++) {
             for (uint32_t g = 0; g < 16; g++) {
                 const uint32_t n0 = 8 * (g / 2) + 4 * (g % 2);
+#if defined(PFXP_GU_STREAM)
+                if (r == 0) {
+                    cb_wait_front(CB_DW, 32 * (g / 2 + 1));
+                }
+#endif
                 tile_regs_acquire();
                 matmul_block_init(CB_ACT, CB_DW, 0, 4, 1, 4);
                 for (uint32_t k = 0; k < 4; k++) {
@@ -152,6 +172,11 @@ void kernel_main() {
         matmul_block_init(CB_ACT, CB_DW, 0, 8, 1, 4);
         for (uint32_t r = 0; r < mb; r++) {
             for (uint32_t b = 0; b < 8; b++) {
+#if defined(PFXP_GU_STREAM)
+                if (r == 0) {
+                    cb_wait_front(CB_DW, 32 * (b + 1));
+                }
+#endif
                 tile_regs_acquire();
                 for (uint32_t k = 0; k < 4; k++) {
                     matmul_block(CB_ACT, CB_DW, r * 4 + k, k * NT + 8 * b, 0, 0, 8, 1, 4);

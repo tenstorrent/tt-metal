@@ -111,6 +111,25 @@ void kernel_main() {
         // GU: bank b = j + 4h: gate col j (tiles 0..31) / up col j (32..63) over K tiles 32h.. -> L1 [k][n]
         cb_reserve_back(CB_W, KT * 8);
         const uint32_t w = get_write_ptr(CB_W);
+#if defined(PFXP_GU_STREAM)
+        // in K order, pushed per chunk of XC K tiles (XC * 8 tiles): compute starts on chunk 0 while the rest lands.
+        // K tiles 16c .. 16c + 15 are tiles 16 (c % 2) .. of banks j + 4h, h = c / 2
+        static_assert(KT == 64 && XC == 16, "GU stream: 2 K chunks per bank half");
+        for (uint32_t c = 0; c < KT / XC; c++) {
+            const uint32_t h = c / 2;
+            for (uint32_t j = 0; j < 4; j++) {
+                const uint64_t src = get_noc_addr_from_bank_id<true>(j + 4 * h, eb);
+#if !defined(PFXP_PROBE_NOW)
+                for (uint32_t t = XC * (c % 2); t < XC * (c % 2 + 1); t++) {
+                    noc_async_read(src + t * W_TB, w + ((32 * h + t) * 8 + j) * W_TB, W_TB);
+                    noc_async_read(src + (32 + t) * W_TB, w + ((32 * h + t) * 8 + 4 + j) * W_TB, W_TB);
+                }
+#endif
+            }
+            noc_async_read_barrier();
+            cb_push_back(CB_W, XC * 8);
+        }
+#else
         for (uint32_t b = 0; b < 8; b++) {
             const uint32_t j = b % 4, h = b / 4;
             const uint64_t src = get_noc_addr_from_bank_id<true>(b, eb);
@@ -123,6 +142,7 @@ void kernel_main() {
         }
         noc_async_read_barrier();
         cb_push_back(CB_W, KT * 8);
+#endif
 #if !defined(PFXP_SPLIT)
 #if defined(PFXP_XRM)
         x_row(x_addr, rt0, dst_addr, get_write_ptr(CB_TOK));
@@ -145,9 +165,15 @@ void kernel_main() {
 #endif
                 }
             }
+#if defined(PFXP_GU_STREAM)  // pushed per bank (output columns 8b .. 8b + 7, all 4 K tiles: 32 tiles)
+            noc_async_read_barrier();
+            cb_push_back(CB_DW, 32);
+#endif
         }
+#if !defined(PFXP_GU_STREAM)
         noc_async_read_barrier();
         cb_push_back(CB_DW, 4 * NT);
+#endif
 #if defined(PFXP_RMOUT) && !defined(PFXP_WACT)
         row_weights(dst_addr, rt0, mb);
 #endif

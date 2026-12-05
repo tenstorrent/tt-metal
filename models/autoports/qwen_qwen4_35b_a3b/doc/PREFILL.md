@@ -249,6 +249,17 @@ Chunk invariance (tests/test_chunk_inv.py, long_B1[:2048], 512 vs 1024): roundin
 - S vs fp32 is the same for chunks 512 / 1024 / 2048 (L0 0.0158, L1 0.044, L2 0.0276).
 Hours: est 3-4, actual so far ~6.5 (model-folder copy ~1, gate and diagnosis ~1.5).
 
+### Experts kernel: weight reads overlapped with the math (Opts.xp_gus, PFXP_GU_STREAM; opt-in until gated)
+The host is not the gap (pf_val3, traced replay vs eager): 4K traced 2.30 ms vs eager 2.61, 8K 3.21 vs 3.52. The device
+time is the no-traffic time plus the DRAM time: 8K 1.59 + 1.68 = 3.27 ~ 3.21 (4K 1.06 + 1.05 = 2.11 ~ 2.30). Cause:
+per item, compute waits for the expert's whole GU (512 tiles) before its first matmul, and the reader issues GU in bank
+order with one barrier. Change: GU read in K order and pushed per 16-K-tile chunk, D pushed per bank; the item's first
+row tile waits for each chunk / bank as it reaches it. The math order is unchanged, so it is bitwise equal
+(test_prefill_xp: gu_stream_equal).
+Expected (est 1 h): 8K pass 3.21 -> ~2.2 ms (-1.0 ms x 160 calls = -0.16 s at 32K), 4K 2.30 -> ~1.6 (-0.03 s). Bound:
+the DRAM floor (1.68 / 1.05 ms); the next item's GU still waits for the CB (no double buffer: L1).
+Measured: pending (job pf_gdnfused16).
+
 ## Roofline per run_spec prefill length (pf_roof, HEAD 345dc451d08, one chunk, device PLE, all defaults)
 FPU floor: tools/roofline.py (busiest chip, 110 cores, 1350 MHz, HiFi2; the Floors table above). Time by part: a
 profiled run (device sync per stage, so the parts sum above the unprofiled total).
@@ -305,6 +316,8 @@ At 4096: experts path 0.255, GR + inject 0.177, QSA 0.129, GDN 0.080, CCL 0.067,
 | validation jobs, pad-count question, test fixes (bucket head=True, layer --bucket) | 0.5 | 1 |
 | GR head batching (G=4), per-option attribution, defaults flip, warm continuation probe | 1 | 1.5 |
 | GDN 32K state defect: references, emulation, op kernel fix, device validation, model-folder copy, chunk invariance | 3-4 | ~6.5 (open) |
+| GDN fused port (gdn_fused: stock fused structure with our kernels, dl - 1 in prep) | 3-4 | ~2 CPU so far (device gate pending) |
+| experts GU / D stream (xp_gus) | 1 | ~0.5 CPU so far (device gate pending) |
 
 ## QSA prefill attention (owner: QSA prefill agent; tt/qsa_prefill.py, tt/qsa_prefill_weights.py, kernels/prefill/qsa_pf_*, tests/test_qsa_prefill.py)
 - Call: `QsaPrefill(mesh, state)(L, x, slot=, pos0=, S=)` (or `qsa_prefill(L, x, slot=, pos0=, S=, state=, weights=)`),

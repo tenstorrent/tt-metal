@@ -98,6 +98,9 @@ class Opts:
         self.gdn_fp32_state = True
         # gdn_fp32_state as one program (the op's fused structure with our kernels, GdnChunkFp32.run_fused); opt-in
         self.gdn_fused = False
+        # experts kernel: GU pushed per K chunk, D per bank, so the math overlaps the weight reads (PFXP_GU_STREAM,
+        # bitwise equal); opt-in until gated
+        self.xp_gus = False
         self.topology = ttnn.Topology.Linear
         for k, v in kw.items():
             assert hasattr(self, k), k
@@ -287,7 +290,7 @@ class Prefill:
                     w["xp_bank"] = conv(w.pop("xp_gu"), w.pop("xp_dn"))
             conv.release()
             self.xpk = PfExperts(mesh, None, mb=self.o.xp_mb, fid=self.o.dense_fid, items_dram=self.o.xp_items_dram,
-                                 split=self.o.xp_split, wact=self.o.xp_wact)  # fmt: skip
+                                 split=self.o.xp_split, wact=self.o.xp_wact, gu_stream=self.o.xp_gus)  # fmt: skip
             self.xp_items = self.xpk.items_buffer() if self.o.xp_items_dram else None
             self.comb = PfCombine(mesh)
             self.combr = PfCombineRM(mesh)

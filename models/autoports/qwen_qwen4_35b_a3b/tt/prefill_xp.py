@@ -49,13 +49,14 @@ def bank_tensor(mesh, gus, dns, wdtype="bf8"):
 class PfExperts:
     IW = (1 + 3 * MAX_ITEMS + 15) // 16 * 16  # item-table words per core (items_dram)
 
-    def __init__(self, mesh, wt, *, slot=None, mb: int = 12, fid: str = "hifi4", wdtype: str = "bf8",items_dram: bool = False, split: bool = False, wact: bool = False):  # fmt: skip
+    def __init__(self, mesh, wt, *, slot=None, mb: int = 12, fid: str = "hifi4", wdtype: str = "bf8",items_dram: bool = False, split: bool = False, wact: bool = False, gu_stream: bool = False):  # fmt: skip
         """items_dram: the per-core item lists come from a DRAM table (fixed runtime args: traceable). split (xrm + rm
         only): RISC0 reads only the weights (GU, D, row weights; prefetched as the CBs free), RISC1 the x rows and
         the output rows (PFXP_SPLIT). wact (with split): the routing weight scales the activation rows before D (D in
-        8-tile groups, 512-B output row segments; PFXP_WACT)"""
+        8-tile groups, 512-B output row segments; PFXP_WACT). gu_stream: GU pushed per K chunk and D per bank, so the
+        math overlaps the weight reads (PFXP_GU_STREAM, bitwise equal)"""
         self.mesh, self.wt, self.mb, self.fid = mesh, wt, mb, fid
-        self.split, self.wact = split, wact
+        self.split, self.wact, self.gu_stream = split, wact, gu_stream
         self.items_dram = items_dram
         self.wfmt, self.wtb = WDT[wdtype]
         self.slot = slot or (lambda e: e)
@@ -175,6 +176,7 @@ class PfExperts:
             + ([("PFXP_SPLIT", "1")] if (self.split and xrm) else [])
             + ([("PFXP_WACT", "1")] if (self.split and xrm and self.wact) else [])
             + ([("PFXP_ITEMS_DRAM", "1"), ("PFXP_IW", str(self.IW))] if self.items_dram else [])
+            + ([("PFXP_GU_STREAM", "1")] if self.gu_stream else [])
         )
         kd = lambda src, cfg, extra=(): ttnn.KernelDescriptor(  # noqa: E731
             kernel_source=inline_source(os.path.join(KDIR, src)), source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,

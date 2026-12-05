@@ -231,6 +231,18 @@ def main():
             print(f"wact chip {c}: vs ref pcc {st['pcc']:.6f} rel {st['rel']:.2e} gain {st['gain']:.5f} (default vs "
                   f"ref rel {res[f'combr_chip{c}']['rel']:.2e}); vs default pcc {sd['pcc']:.7f} rel {sd['rel']:.2e}")  # fmt: skip
             ok &= st["pcc"] > 0.9999 and abs(st["gain"] - 1) < 2e-3
+        # GU pushed per K chunk, D per bank (PFXP_GU_STREAM) == wact, bitwise (fresh slab: rows it misses differ)
+        xpg = PfExperts(mesh, wt, mb=a.mb, fid=a.fid, items_dram=True, split=True, wact=True, gu_stream=True)
+        slr5 = ttnn.empty([1, 1, 8 * Sp + 32, H], ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG)
+        xpg.run(xa_t, plan, y=slr5, dst=tab3, rm=True, xrm=True, items=items)
+        out7 = combr.run(slr5, ysh_t)
+        same = all(torch.equal(ttnn.to_torch(t).reshape(Sp, H)[:S], ttnn.to_torch(u).reshape(Sp, H)[:S])
+                   for t, u in zip(ttnn.get_device_tensors(out7), ttnn.get_device_tensors(out6)))  # fmt: skip
+        res["gu_stream_equal"] = same
+        print(f"GU / D streamed per chunk / bank (PFXP_GU_STREAM) == wact: {same}")
+        ok &= same
+        ttnn.deallocate(out7)
+        ttnn.deallocate(slr5)
         ttnn.deallocate(out6)
         # the shared expert as bank slot 256 in the kernel (9th slab, weight 1) + its gate in the combine (PFC_SHG)
         gate = torch.rand(Sp, generator=g)
@@ -375,7 +387,8 @@ def main():
                   ("split_no_w", probe_s("PFXP_PROBE_NOW")), ("split_no_y", probe_s("PFXP_PROBE_NOY")),
                   ("split_no_w_y", probe_s("PFXP_PROBE_NOW,PFXP_PROBE_NOY")), ("wact", probe_w("")),
                   ("wact_no_w", probe_w("PFXP_PROBE_NOW")), ("wact_no_y", probe_w("PFXP_PROBE_NOY")),
-                  ("wact_no_w_y", probe_w("PFXP_PROBE_NOW,PFXP_PROBE_NOY")))  # fmt: skip
+                  ("wact_no_w_y", probe_w("PFXP_PROBE_NOW,PFXP_PROBE_NOY")), ("wact_gus", probe_w("PFXP_GU_STREAM")),
+                  ("wact_gus_no_y", probe_w("PFXP_GU_STREAM,PFXP_PROBE_NOY")))  # fmt: skip
             for nm, fn in vs:
                 if a.variants and nm not in a.variants:
                     continue

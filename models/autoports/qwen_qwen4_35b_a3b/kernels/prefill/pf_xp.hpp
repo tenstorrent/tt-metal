@@ -27,6 +27,9 @@
 // -DPFXP_ITEMS_DRAM (fixed args, traceable): x_addr, w_base, y_addr, dst_addr, items_addr, rank; the core's item list
 //    [n_items, (slot, rt0, mb) x n] is row `rank` (PFXP_IW words) of a uint32 ROW_MAJOR DRAM tensor. The reader DMAs it
 //    into CB_IT and pushes it (compute reads it with read_tile_value), the writer into CB_ITW.
+// -DPFXP_GU_STREAM: the reader pushes GU per K chunk (XC K tiles, read in K order) and D per bank; compute's first
+//    row tile of an item waits for each chunk / bank as it reaches it, so the math overlaps the expert's weight reads
+//    (otherwise each item waits for its whole 835 KB first). Same math order: bitwise equal to the default.
 #pragma once
 
 #include <cstdint>
