@@ -40,7 +40,9 @@ gh api -H "Accept: application/vnd.github.raw" "repos/${REPO}/contents/.github/l
 CODE=$(curl -s -g -o /dev/null -w '%{http_code}' \
   -H "Authorization: Bearer ${TEAM_TOKEN}" -H "Accept: application/vnd.github+json" \
   "https://api.github.com/orgs/tenstorrent/teams/${TEAM}/members/${ACTOR}")
+[ "$CODE" = 404 ] \
+  && result false "@${ACTOR} added the ${LABEL} label but is not in tenstorrent/${TEAM}, so the regression is not accepted."
 [ "$CODE" = 204 ] \
-  || result false "@${ACTOR} added the ${LABEL} label but is not in tenstorrent/${TEAM} (HTTP ${CODE}), so the regression is not accepted."
+  || result false "could not check whether @${ACTOR} is in tenstorrent/${TEAM} (HTTP ${CODE}; TEAM_TOKEN needs org read), so the regression is not accepted."
 
 result true "@${ACTOR} (tenstorrent/${TEAM}) accepted the LLK perf regression with the ${LABEL} label."
