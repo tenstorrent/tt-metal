@@ -170,6 +170,36 @@ class MiniMaxH3TurboPipeline(MiniMaxH3Pipeline):
     def _dit_weight_mode(self) -> str:
         return f"{super()._dit_weight_mode()}_{self.lora_path.stem}_{self._lora_digest[:12]}_x{self.lora_strength!r}"
 
+    def _host_adaln_sources(self) -> dict:
+        """The adapter's changes to the host adaLN inputs, added to the base weights in fp32 (no bf16 rounding):
+        LoRA deltas and dense adds on every block's adaln_proj and, for a plain Turbo file, the time embedder; for
+        HyperFlow, the two fused time embedders and the gate, as `_prepare_transformer` sets them on the device."""
+        num_layers = self.transformer_config["num_layers"]
+        prefixes = tuple(f"transformer_blocks.{i}.adaln_proj." for i in range(num_layers))
+        if self.hyperflow is None:
+            prefixes += ("time_embedder.",)
+        deltas = h3_host_deltas(str(self.lora_path), prefixes, scale=self.lora_strength)
+        for key, kind, tensor in iter_h3_dense_edits(str(self.lora_path), prefixes):
+            if kind == "add":  # after the LoRA delta at full weight, as `_read_safetensors` applies them
+                deltas[key] = deltas[key] + tensor.float() if key in deltas else tensor.float()
+        sources: dict = {"deltas": deltas}
+        if self.hyperflow is not None:
+            # Read, not assigned: `_prepare_transformer` builds the device two-time embedder while this is None.
+            states = self._time_embedder_states or self._fused_time_embedder_states()
+            sources.update(
+                time_embedder=states["time_embedder"],
+                endpoint_embedder=states["endpoint_time_embedder"],
+                gate=self.hyperflow.gate,
+            )
+        logger.info(
+            f"host adaLN: adapter {self.lora_path.name} changes {len(deltas)} adaLN/time-embedder weights"
+            f"{', hyperflow two-time' if self.hyperflow is not None else ''}"
+        )
+        return sources
+
+    def _serving_num_inference_steps(self) -> int:
+        return self.hyperflow.num_grid_points if self.hyperflow is not None else super()._serving_num_inference_steps()
+
     def _read_safetensors(self, subfolder: str) -> dict[str, torch.Tensor]:
         state = super()._read_safetensors(subfolder)
         if subfolder != self.transformer_subfolder:

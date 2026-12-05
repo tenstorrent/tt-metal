@@ -15,7 +15,12 @@ from loguru import logger
 import ttnn
 
 from ....models.vae.minimax_h3.conv_minimax_h3 import MiniMaxH3CausalConv3d
-from ....models.vae.minimax_h3.decoder_minimax_h3 import MiniMaxH3TransformerBlock, MiniMaxH3ViTDecoder3d, unpatchify
+from ....models.vae.minimax_h3.decoder_minimax_h3 import (
+    MiniMaxH3TransformerBlock,
+    MiniMaxH3ViTDecoder3d,
+    ViTDecoderConfig,
+    unpatchify,
+)
 from ....models.vae.minimax_h3.encoder_minimax_h3 import MiniMaxH3ResnetBlock3d
 from ....models.vae.minimax_h3.rope_minimax_h3 import (
     head_lane_permutation,
@@ -596,15 +601,21 @@ def test_decoder(mesh_device, num_layers):
         num_frames=LATENT_FRAMES,
         height=LATENT_H,
         width=LATENT_W,
-        in_channels=LATENT_CHANNELS,
-        out_channels=3,
-        num_layers=num_layers,
-        num_heads=NUM_HEADS,
-        head_dim=HEAD_DIM,
-        num_register_tokens=NUM_REGISTER_TOKENS,
-        rope_theta=ROPE_THETA,
-        rope_dim_ratio=ROPE_DIM_RATIO,
-        eps=EPS,
+        config=ViTDecoderConfig(
+            in_channels=LATENT_CHANNELS,
+            out_channels=3,
+            patch_size=16,
+            patch_size_t=4,
+            num_layers=num_layers,
+            num_heads=NUM_HEADS,
+            head_dim=HEAD_DIM,
+            num_register_tokens=NUM_REGISTER_TOKENS,
+            ffn_mult=4,
+            rope_theta=ROPE_THETA,
+            rope_dim_ratio=ROPE_DIM_RATIO,
+            rope_num_axes=3,
+            eps=EPS,
+        ),
         mesh_device=mesh_device,
     )
     tt_decoder.load_torch_state_dict(dict(reference.state_dict()))

@@ -86,13 +86,19 @@ class MiniMaxH3TransformerBlock(Module):
         dynamic_length: bool = False,
         norm_row_capacity: int | None = None,
         agmm_mode: AgmmMode | str | None = None,
+        matmul_profile: str | None = None,
         ff1_output_dtype: ttnn.DataType | None = None,
         vsa_config: MiniMaxH3VSAConfig | None = None,
+        host_modulation: bool = False,
+        sdpa_topology: ttnn.Topology | None = None,
     ) -> None:
         """`dynamic_length` freezes the ff1 / ff2 blockings and the one-hot gathers' blocking at construction, so
         no per-block program depends on the length; `norm_row_capacity` (per-device rows) sizes the fused norms, and
-        `agmm_mode` picks the all-gather matmul pins (`resolve_agmm_mode`). `ff1_output_dtype` is the dtype of the
-        feed-forward's ff1 -> ff2 intermediate (None: bfloat16)."""
+        `agmm_mode` picks the all-gather matmul pins (`resolve_agmm_mode`). `matmul_profile="image"` takes the
+        image-tuned all-gather-matmul pins (`IMAGE_AGMM_PINS`) where they exist. `ff1_output_dtype` is the dtype of
+        the feed-forward's ff1 -> ff2 intermediate (None: bfloat16). `host_modulation`: the modulation tables always come
+        from the caller (`forward(tables=...)`, computed on the host), so the block has no `adaln_proj` and never
+        loads it."""
         super().__init__()
 
         self.use_persistent_ccl_buffers = use_persistent_ccl_buffers
@@ -144,7 +150,9 @@ class MiniMaxH3TransformerBlock(Module):
             dynamic_length=dynamic_length,
             norm_row_capacity=norm_row_capacity,
             agmm_mode=agmm_mode,
+            matmul_profile=matmul_profile,
             vsa_config=vsa_config,
+            sdpa_topology=sdpa_topology,
         )
         self.norm2 = DistributedRMSNorm(
             embedding_dim=hidden_size,
@@ -176,6 +184,7 @@ class MiniMaxH3TransformerBlock(Module):
                     num_links=ccl_manager.num_links,
                     compute_kernel_config=self.mm_compute_kernel_config,
                     mode=agmm_mode,
+                    profile=matmul_profile,
                 )
             if self.tp_factor > 1 and ccl_manager.topology == ttnn.Topology.Ring:
                 self._mmrs_pin = pinned_mmrs_config(ffn_dim // self.tp_factor, hidden_size, grid)
@@ -198,19 +207,21 @@ class MiniMaxH3TransformerBlock(Module):
             ff2_compute_kernel_config=self.mm_compute_kernel_config,
             ff1_output_dtype=ff1_output_dtype,
         )
-        self.adaln_proj = ColParallelLinear(
-            time_embed_dim,
-            NUM_MODULATION_PARAMS * hidden_size * MODALITY_NUM,
-            bias=True,
-            mesh_device=mesh_device,
-            mesh_axis=self.tp_mesh_axis,
-            fsdp_mesh_axis=fsdp_mesh_axis,
-            ccl_manager=ccl_manager,
+        self.adaln_proj = (
+            None
+            if host_modulation
+            else ColParallelLinear(
+                time_embed_dim,
+                NUM_MODULATION_PARAMS * hidden_size * MODALITY_NUM,
+                bias=True,
+                mesh_device=mesh_device,
+                mesh_axis=self.tp_mesh_axis,
+                fsdp_mesh_axis=fsdp_mesh_axis,
+                ccl_manager=ccl_manager,
+            )
         )
         self._fold_norm_weight = os.environ.get("MINIMAX_H3_FOLD_NORM_WEIGHT", "1") == "1"
         self._eye_tables: dict[int, ttnn.Tensor] = {}
-        # `prepare_modulation`'s projection of every step's temb, row-major [steps * slots, adaLN width].
-        self._precomputed_adaln_projections: ttnn.Tensor | None = None
         # The dynamic-length modulation gathers: one-hot [rows, 32] @ table [32, hidden_local] through
         # minimal_matmul, whose program keeps only the M > N bit of the row count (fixed per selector kind).
         self._gather_config = None
@@ -243,6 +254,8 @@ class MiniMaxH3TransformerBlock(Module):
 
         weight = state.pop("adaln_proj.linear.weight", None)
         bias = state.pop("adaln_proj.linear.bias", None)
+        if self.adaln_proj is None:  # host modulation: the checkpoint's projection is not needed on device
+            return
         if weight is not None:
             state["adaln_proj.weight"] = _reorder_for_tp(weight)
         if bias is not None:
@@ -261,38 +274,21 @@ class MiniMaxH3TransformerBlock(Module):
         # silu at temb's precision, then cast to the projection's dtype -- the reference's
         # `self.linear(silu(temb).to(self.linear.weight.dtype))`. Casting here also keeps the
         # resulting tables bfloat16, so the bf16 one-hot gathers below reproduce their rows exactly.
+        if self.adaln_proj is None:
+            raise RuntimeError("host_modulation: this block has no adaln_proj; pass the host tables via forward(tables=)")
         activated = ttnn.silu(temb)
         if activated.dtype != ttnn.bfloat16:
             activated = ttnn.typecast(activated, ttnn.bfloat16)
         projected = self.adaln_proj(activated, compute_kernel_config=self.mm_compute_kernel_config)
         return ttnn.to_layout(projected, ttnn.ROW_MAJOR_LAYOUT)
 
-    def prepare_modulation(self, temb_steps: ttnn.Tensor) -> None:
-        """Project every denoising step's temb at once; a forward looks up its step's rows by `modulation_row_indices`.
-
-        `temb_steps` is [1, 1, rows, time_embed_dim], the rows of all steps (and any padding). temb depends on the
-        timesteps only, which the scheduler fixes before the first step, so one projection (and one FSDP gather of
-        the 2688 x 24192 weight a device) serves the whole denoise instead of one a step.
-        """
-        self.release_modulation()
-        projected = self._compute_adaln_projection(temb_steps)
-        self._precomputed_adaln_projections = ttnn.reshape(projected, (projected.shape[2], projected.shape[3]))
-
-    def release_modulation(self) -> None:
-        if self._precomputed_adaln_projections is not None:
-            ttnn.deallocate(self._precomputed_adaln_projections)
-            self._precomputed_adaln_projections = None
-
-    def _lookup_precomputed_adaln_projections(self, modulation_row_indices: ttnn.Tensor) -> ttnn.Tensor:
-        """Rows `modulation_row_indices` ([1, num_slots] uint32) of `prepare_modulation`'s table: what
-        `_compute_adaln_projection` returns for those steps' temb, by an embedding lookup (a copy, so bit-identical)."""
-        if self._precomputed_adaln_projections is None:
-            raise RuntimeError("modulation_row_indices needs prepare_modulation first")
-        return ttnn.embedding(modulation_row_indices, self._precomputed_adaln_projections, layout=ttnn.ROW_MAJOR_LAYOUT)
+    def modulation_tables(self, temb: ttnn.Tensor) -> list[ttnn.Tensor]:
+        """The six modulation tables for `temb` ([1, 1, num_slots, time_embed_dim]) on the device: what a forward
+        builds from `temb`, and the reference `HostAdaLN.tables` is checked against."""
+        return self._modulation_tables(self._compute_adaln_projection(temb))
 
     def _modulation_tables(self, projected: ttnn.Tensor) -> list[ttnn.Tensor]:
-        """Split a projection (`_compute_adaln_projection` or `_lookup_precomputed_adaln_projections`) into the six
-        per-(slot, modality) modulation tables.
+        """Split a projection (`_compute_adaln_projection`) into the six per-(slot, modality) modulation tables.
 
         Returns six [num_slots * MODALITY_NUM, hidden_local] tables, row `slot * MODALITY_NUM + modality`,
         matching the row order that `adaln_indices` addresses.
@@ -395,12 +391,12 @@ class MiniMaxH3TransformerBlock(Module):
         rope_sin: ttnn.Tensor,
         onehot: ttnn.Tensor | None = None,
         tilerow: tuple[ttnn.Tensor, ttnn.Tensor] | None = None,
-        modulation_row_indices: ttnn.Tensor | None = None,
+        tables: list[ttnn.Tensor] | None = None,
     ) -> ttnn.Tensor:
         """
         spatial_1BND: fractured N on SP, fractured hidden_size on TP
-        temb: [1, 1, num_slots, time_embed_dim], replicated, float32, projected into the adaLN tables.
-            Pass exactly one of `temb` and `modulation_row_indices`.
+        temb: [1, 1, num_slots, time_embed_dim], replicated, float32, projected into the adaLN tables. Pass exactly
+            one of `temb` and `tables`.
         adaln_indices: [1, 1, 1, N_local] integer row indices, fractured N on SP
         rope_cos/rope_sin: [1, 1, N_local, rotary_dim], fractured N on SP, replicated on TP
         logical_n: logical (unfractured) packed length as a [1, 1, 1, 1] uint32 device tensor.
@@ -408,21 +404,22 @@ class MiniMaxH3TransformerBlock(Module):
         onehot / tilerow: the shared one-hot gather matrix (built here when absent) and the `(tile_map, selector)`
             pair from `tilerow_tables`; without the pair the norms take the per-token gather.
 
-        modulation_row_indices: [1, num_slots] uint32, the rows of `prepare_modulation`'s projection to take the tables
-            from in place of projecting a `temb`: the transformer's `modulation_row_indices`, flattened.
+        tables: this block's six modulation tables for this step (from the host, `HostAdaLN.tables`); they replace
+            the projection of `temb` and its split.
 
         Returns the block output, fractured N on SP and hidden_size on TP.
         """
-        if (temb is None) == (modulation_row_indices is None):
-            raise ValueError("pass exactly one of temb and modulation_row_indices")
-        if modulation_row_indices is None:
-            projected = self._compute_adaln_projection(temb)
+        if (temb is None) == (tables is None):
+            raise ValueError("pass exactly one of temb and tables")
+        if tables is not None:
+            num_slots = tables[0].shape[-2] // MODALITY_NUM
         else:
-            projected = self._lookup_precomputed_adaln_projections(modulation_row_indices)
-        tables = self._modulation_tables(projected)
+            projected = self._compute_adaln_projection(temb)
+            num_slots = projected.shape[-2]
+            tables = self._modulation_tables(projected)
 
         if onehot is None:
-            onehot = self.onehot_table(adaln_indices, projected.shape[-2])
+            onehot = self.onehot_table(adaln_indices, num_slots)
 
         def modulation(param: int) -> ttnn.Tensor:
             return self._gather_rows(tables[param], onehot)

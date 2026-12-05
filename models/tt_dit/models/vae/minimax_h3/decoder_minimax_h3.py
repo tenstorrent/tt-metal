@@ -35,6 +35,8 @@ tile; attention sees q/k/v at the logical length, so the pad keys never enter a 
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 import torch
 
 import ttnn
@@ -88,6 +90,8 @@ class MiniMaxH3ViTAttention(Module):
         *,
         num_heads: int,
         head_dim: int,
+        rope_dim_ratio: float = 0.75,
+        sdpa_chunk: int = 192,
         eps: float = 1e-5,
         mesh_device: ttnn.MeshDevice,
         dtype: ttnn.DataType = ttnn.bfloat16,
@@ -96,6 +100,7 @@ class MiniMaxH3ViTAttention(Module):
         self.dim = dim
         self.num_heads = num_heads
         self.head_dim = head_dim
+        self.rope_dim_ratio = rope_dim_ratio
         self.eps = eps
         self.mesh_device = mesh_device
 
@@ -112,8 +117,8 @@ class MiniMaxH3ViTAttention(Module):
         # and 256 and above hang the sweep. SDPA is ~40 % of layer device time.
         self.sdpa_program_config = ttnn.SDPAProgramConfig(
             compute_with_storage_grid_size=mesh_device.compute_with_storage_grid_size(),
-            q_chunk_size=192,
-            k_chunk_size=192,
+            q_chunk_size=sdpa_chunk,
+            k_chunk_size=sdpa_chunk,
             exp_approx_mode=False,  # False is more correct, matching wan/ltx
             min_blocked_pack_tiles=2,
         )
@@ -138,7 +143,7 @@ class MiniMaxH3ViTAttention(Module):
     def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
         """Fuse q/k/v, permute the q/k lanes for RoPE, and flatten ``to_out.0``."""
         if "to_q.weight" in state:
-            permutation = head_lane_permutation(self.head_dim, 0.75)
+            permutation = head_lane_permutation(self.head_dim, self.rope_dim_ratio)
 
             def permute_heads(tensor: torch.Tensor) -> torch.Tensor:
                 # Rows are (head, lane); permute lanes within each head.
@@ -249,6 +254,8 @@ class MiniMaxH3TransformerBlock(Module):
         num_heads: int,
         head_dim: int,
         ffn_mult: int = 4,
+        rope_dim_ratio: float = 0.75,
+        sdpa_chunk: int = 192,
         eps: float = 1e-5,
         mesh_device: ttnn.MeshDevice,
         dtype: ttnn.DataType = ttnn.bfloat16,
@@ -257,7 +264,14 @@ class MiniMaxH3TransformerBlock(Module):
         # Weight-only RMSNorm: tt_dit defaults bias=True and every H3 norm has no bias.
         self.norm1 = RMSNorm(dim, norm_eps=eps, bias=False, mesh_device=mesh_device, dtype=dtype)
         self.attn = MiniMaxH3ViTAttention(
-            dim, num_heads=num_heads, head_dim=head_dim, eps=eps, mesh_device=mesh_device, dtype=dtype
+            dim,
+            num_heads=num_heads,
+            head_dim=head_dim,
+            rope_dim_ratio=rope_dim_ratio,
+            sdpa_chunk=sdpa_chunk,
+            eps=eps,
+            mesh_device=mesh_device,
+            dtype=dtype,
         )
         self.norm2 = RMSNorm(dim, norm_eps=eps, bias=False, mesh_device=mesh_device, dtype=dtype)
         inner = dim * ffn_mult
@@ -313,6 +327,26 @@ class MiniMaxH3TransformerBlock(Module):
         return _proj_add_residual(self.ff2, self.ff1(self.norm2(x)), x, self._ones_gate, self.mesh_device)
 
 
+@dataclass(frozen=True)
+class ViTDecoderConfig:
+    """The ViT decoder's architecture (`MiniMaxH3VaeConfig.vit_decoder` reads it from the checkpoint). The video VAE's
+    is a ViT3D (`rope_num_axes=3`, `patch_size_t=4`); H3-Image's a ViT2D (`rope_num_axes=2`, `patch_size_t=1`)."""
+
+    in_channels: int
+    out_channels: int
+    patch_size: int
+    patch_size_t: int
+    num_layers: int
+    num_heads: int
+    head_dim: int
+    num_register_tokens: int
+    ffn_mult: int
+    rope_theta: float
+    rope_dim_ratio: float
+    rope_num_axes: int
+    eps: float
+
+
 class MiniMaxH3ViTDecoder3d(Module):
     """Latent voxels to pixels: ``proj_in -> 36 blocks -> norm_out -> proj_out -> unpatchify``.
 
@@ -327,22 +361,18 @@ class MiniMaxH3ViTDecoder3d(Module):
         num_frames: int,
         height: int,
         width: int,
-        in_channels: int = 24,
-        out_channels: int = 3,
-        patch_size: int = 16,
-        patch_size_t: int = 4,
-        num_layers: int = 36,
-        num_heads: int = 32,
-        head_dim: int = 64,
-        num_register_tokens: int = 4,
-        ffn_mult: int = 4,
-        rope_theta: float = 100.0,
-        rope_dim_ratio: float = 0.75,
-        eps: float = 1e-5,
+        config: ViTDecoderConfig,
+        sdpa_chunk: int = 192,
         mesh_device: ttnn.MeshDevice,
         dtype: ttnn.DataType = ttnn.bfloat16,
     ) -> None:
+        """`sdpa_chunk` must tile the padded sequence (`padded_sequence_length`)."""
         super().__init__()
+        in_channels, out_channels = config.in_channels, config.out_channels
+        patch_size, patch_size_t = config.patch_size, config.patch_size_t
+        num_heads, head_dim, num_register_tokens = config.num_heads, config.head_dim, config.num_register_tokens
+        rope_dim_ratio, eps = config.rope_dim_ratio, config.eps
+        self.config = config
         dim = num_heads * head_dim
         self.dim = dim
         self.latent_shape = (num_frames, height, width)
@@ -366,12 +396,14 @@ class MiniMaxH3ViTDecoder3d(Module):
                     dim,
                     num_heads=num_heads,
                     head_dim=head_dim,
-                    ffn_mult=ffn_mult,
+                    ffn_mult=config.ffn_mult,
+                    rope_dim_ratio=rope_dim_ratio,
+                    sdpa_chunk=sdpa_chunk,
                     eps=eps,
                     mesh_device=mesh_device,
                     dtype=dtype,
                 )
-                for _ in range(num_layers)
+                for _ in range(config.num_layers)
             ]
         )
         self.norm_out = LayerNorm(dim, norm_eps=eps, bias=True, mesh_device=mesh_device)
@@ -389,8 +421,9 @@ class MiniMaxH3ViTDecoder3d(Module):
             num_suffix_tokens=self.seq_len - self.num_patches,
             attention_head_dim=head_dim,
             rope_dim_ratio=rope_dim_ratio,
-            theta=rope_theta,
+            theta=config.rope_theta,
             permuted=True,
+            num_axes=config.rope_num_axes,
         )
         self.rope_cos = Parameter(total_shape=[1, 1, self.seq_len, head_dim], device=mesh_device, dtype=dtype)
         self.rope_sin = Parameter(total_shape=[1, 1, self.seq_len, head_dim], device=mesh_device, dtype=dtype)
