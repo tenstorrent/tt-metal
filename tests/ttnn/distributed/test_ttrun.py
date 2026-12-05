@@ -671,8 +671,8 @@ class TestRankCpuBinding:
             ("cores", None, False, [], "", "needs --mesh-graph-descriptor"),
             (None, "1,2", False, [], "", "needs --mesh-graph-descriptor"),
             ("none", "1,2", True, [], "", "no effect with --rank-cpu-binding none"),
-            (None, None, True, ["--bind-to", "core"], "", "--bind-to in --mpi-args"),
-            (None, None, True, ["--oversubscribe"], "", "--oversubscribe stops Open MPI"),
+            (None, None, True, ["--bind-to", "core"], "", "--bind-to in --mpi-args would override"),
+            (None, None, True, ["--oversubscribe"], "", "--oversubscribe in --mpi-args would override"),
             (None, "1,2", True, [], "1", "TT_METAL_NUMA_BASED_AFFINITY=1"),
         ],
         ids=["cores_without_phase1", "exclude_without_phase1", "exclude_opted_out", "bind_to", "oversubscribe", "numa"],
@@ -684,13 +684,48 @@ class TestRankCpuBinding:
         with expect_error(click.UsageError, message):
             ttrun_module.resolve_rank_cpu_binding(binding, exclude, mpi_args, new_mode)
 
+    @pytest.mark.parametrize(
+        "mpi_args, environ, found",
+        [
+            (["--bind-to=none"], {}, "--bind-to in --mpi-args"),
+            (["-bind-to", "none"], {}, "-bind-to in --mpi-args"),
+            (["-oversubscribe"], {}, "-oversubscribe in --mpi-args"),
+            (["--map-by", "ppr:4:node"], {}, "--map-by in --mpi-args"),
+            (["--rankfile", "rf"], {}, "--rankfile in --mpi-args"),
+            (["-rf", "rf"], {}, "-rf in --mpi-args"),
+            (["--cpu-set", "0-3"], {}, "--cpu-set in --mpi-args"),
+            (["--mca", "hwloc_base_binding_policy", "none"], {}, "--mca hwloc_base_binding_policy in --mpi-args"),
+            (["--prtemca", "rmaps_default_mapping_policy", "slot"], {}, "--prtemca rmaps_default_mapping_policy"),
+            (["-x", "OMPI_MCA_rmaps_base_oversubscribe=1"], {}, "-x OMPI_MCA_rmaps_base_oversubscribe"),
+            ([], {"PRTE_MCA_hwloc_default_binding_policy": "none"}, "PRTE_MCA_hwloc_default_binding_policy in the env"),
+            (["--allow-run-as-root", "--mca", "btl", "self,tcp", "-x", "FOO"], {"OMPI_MCA_btl": "tcp"}, None),
+        ],
+        ids=[
+            "bind_to_equals",
+            "single_dash_bind_to",
+            "single_dash_oversubscribe",
+            "map_by",
+            "rankfile",
+            "rf",
+            "cpu_set",
+            "mca_binding",
+            "prte_mca_mapping",
+            "x_forwarded_mca",
+            "env_mca",
+            "harmless",
+        ],
+    )
+    def test_binding_override(self, mpi_args, environ, found):
+        override = ttrun_module.binding_override(mpi_args, environ)
+        assert (override is None) if found is None else override.startswith(found)
+
     def test_cli_rejects_a_run_it_cannot_bind_before_phase1(self, runner, temp_dir):
         mgd = temp_dir / "mgd.textproto"
         mgd.write_text("mesh")
         with patch.object(ttrun_module, "run_phase1_generate_rank_bindings") as phase1:
             result = runner.invoke(main, ["-m", str(mgd), "--mpi-args", "--oversubscribe", "--dry-run", "echo"])
         assert result.exit_code != 0
-        assert "--oversubscribe stops Open MPI" in result.output
+        assert "--oversubscribe in --mpi-args would override" in result.output
         phase1.assert_not_called()
 
     def test_invalid_exclude_is_rejected(self, runner, sample_rank_binding_yaml):
