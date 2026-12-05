@@ -404,7 +404,7 @@ def do_table():
         L.append(f"  {key}: mean {sc['mean']:.2f} s ({sc['min']:.2f}-{sc['max']:.2f}, {sc['clips']} clips){gap}; per forward {sc['per_forward']}")
         L.append("     parts: " + ", ".join(f"{k} {v:.2f}" for k, v in sc["parts"].items()) + f" = {sc['sum_of_parts']:.2f} s"
                  f" (decode's device part {sc['decode_device_s']:.2f} s; host load {sc['host_load1']})")  # fmt: skip
-    L += ["", "START-PICTURE ARMS, one pass of 8 forwards: D per seed (export|lossless), RULE-RATE parts 1-3",
+    L += ["", "D PER SEED, every arm (export|lossless), RULE-RATE parts 1-3; the start-picture arms (one pass of 8 forwards) are S-E, F-E, S-L, F-L and M-E",
           "  arm  | " + " | ".join(str(s) for s in SEEDS) + " | ducks"]
     for key in ("S-E", "F-E", "S-L", "F-L", "M-E", "M-L", "SRV", "3+1", "3+1 LCM"):
         arm = by.get(key, {})
