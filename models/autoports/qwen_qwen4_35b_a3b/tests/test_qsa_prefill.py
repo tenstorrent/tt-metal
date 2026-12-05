@@ -433,7 +433,9 @@ def run_padded(ttnn, mesh, args, L, hw, w, x, dsrc):
     g = torch.Generator().manual_seed(7)
     for N, B in ((1000, 1024), (3000, 4096)):
         ys, sels = [], []
-        for slot, rows in ((0, (N + 31) // 32 * 32), (1, B)):
+        # the unpadded reference at rows rounded to 128: the same SDPA chunks (128 / 256) as the bucket (3008 rows fall
+        # back to 32 / 128: another softmax accumulation order, 2 bf16 ulp in y)
+        for slot, rows in ((0, (N + 127) // 128 * 128), (1, B)):
             xc = torch.randn(rows, 2048, generator=g) * 3.0
             xc[:N] = x[:N]
             xd = ttnn.to_device(ttnn.from_torch(xc.reshape(1, 1, rows, 2048), dtype=ttnn.bfloat16,
@@ -466,7 +468,7 @@ def run_padded(ttnn, mesh, args, L, hw, w, x, dsrc):
     # 1024, 2048, 4096) into slot 1 vs one unpadded 3000-token call into slot 0
     N, chunks = 3000, (1024, 1024, 952)
     ys, sels = [], []
-    rows0 = (N + 31) // 32 * 32
+    rows0 = (N + 127) // 128 * 128  # the same SDPA chunks as the buckets (see above)
     xd = ttnn.from_torch(torch.cat([x[:N], torch.zeros(rows0 - N, 2048)]).reshape(1, 1, rows0, 2048),
                          dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh,
                          mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))  # fmt: skip
