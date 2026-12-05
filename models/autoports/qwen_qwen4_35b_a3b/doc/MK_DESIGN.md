@@ -889,11 +889,12 @@ earlier in the same program); NCRISC waits, then releases the TRISC through a 1-
   skipped); the first build was 141 s. Any change to GdnLayerWeights / QsaLayerWeights.load or a stage's weight layout
   makes load_layer raise StaleCache until rebuilt (`python -m ...tt.weight_cache build`).
   The cache is shared and follows HEAD: a device job from an older snapshot fails with StaleCache as soon as any
-  agent rebuilds it for a newer layout (2026-12-05: an A/B series pinned to 23f38ad9c4f ran its flag-off half at
-  14:01Z, the cache was rebuilt for a new pg_down layout, and the flag-on half failed at 15:38Z). So an A/B or gate
-  series (on vs off, tie gates) runs as ONE devjob on one current snapshot (a driver that runs the cases back to back
-  under the one board lock, e.g. snap_hd/hdbatch.py), not as separate jobs pinned to an old rev; separate jobs also
-  each wait for the (non-FIFO) lock and can straddle a cache rebuild.
+  agent rebuilds it for a newer layout. So an A/B or gate series (on vs off, tie gates) runs as ONE devjob on one
+  current snapshot (a driver that runs the cases back to back under the one board lock, e.g. snap_hd/hdbatch.py),
+  not as separate jobs pinned to an old rev; separate jobs also each wait for the (non-FIFO) lock and can straddle a
+  rebuild. The fingerprint (layout_probe) must not depend on env switches that only pick another cached variant: the
+  2026-12-05 NOFF failures (StaleCache 'pg_down.b1' in every QMK_GR_NOFF=1 job, first blamed on a cache rebuild)
+  were the bt 1 probe turning x_local under the flag; fixed in a6b60db0375 (the probe clears the GR layout switches).
 - GDN in the layer: in_perm (fp32 in_buf, w_in columns permuted: no reader scatter, ~4 us); GDN also on the reader
   rectangles' idle cores (MkBuilder.rect_idle_cores; the MoE router's cores reserved first). Tiny tiles at B = 1
   (TR 1): the GDN reader's 64-B chunks hold both bf16 face rows (fixed in f37c0c19428 / 76f19b7a1a5).
