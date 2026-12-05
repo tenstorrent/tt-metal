@@ -60,6 +60,13 @@ STATUS: item=served B1 smoke PASS on the real backend (152 tok/s/user, TTFT 1.70
   golden 86170), 0/8 continuation tokens match; P2600 falls into a repeat. Earlier today device prefill P3000 had
   top-1 correct, so a regression in prefill or the prefill->decode hand-off. Served B1 smoke text was weak for the
   same reason. gpqa10 held until fixed; bisect in progress. Also at B=32 (layer-0 test): MoE rows 16-31 wrong.
+- ~01:40Z the CPU precision emulation (tools/precision_study.py) never quantized the GDN in_proj_{qkv,z,a,b}
+  (key-name match on '_proj.weight'), so the v1 precision choice and the accuracy bounds derived from it treated those
+  weights as fp32 while the device stores bf8. Fixed in bc68aa0131e; v1 vs in_proj-bf16 rerun and the bounds are
+  regenerated before any device accuracy number is scored.
+- ~01:20Z served decode breaks down 5-20 tokens after a device prefill (digit loops); decode on golden P3000 caches is
+  sound over 8 steps (t70), so the generator's prefill->decode path is at fault. Being bisected (recapture on/off,
+  per-step S_TOK/S_POS/S_CTX). gpqa10 held.
 
 ## Denied actions (recorded, not retried)
 - `git commit --no-verify` (to stop pre-commit stashes wiping other agents' edits): denied as undermining oversight.
