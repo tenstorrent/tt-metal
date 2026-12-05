@@ -479,6 +479,14 @@ FORCE_INLINE void hd_topk() {
             qmk::sem_inc(get_arg_val<uint32_t>(MXY + 2 * m), get_arg_val<uint32_t>(MXY + 1 + 2 * m), C::IN_SEM);
         }
     }
+    if constexpr (R == 0 && C::LDRAM) {  // QMK_HEAD_LOGITS_DRAM: this core's logit tiles -> DRAM page n (host readback)
+        constexpr auto largs = TensorAccessorArgs<C::CT>();
+        const auto ld = TensorAccessor(largs, get_arg_val<uint32_t>(MXY + 2 * C::M), C::LTB);
+        const uint32_t nsl = (C::NTILE - rank + C::NT - 1) / C::NT;
+        for (uint32_t s = 0; s < nsl; ++s) {
+            noc_async_write_page(s * C::NT + rank, ld, lbuf + s * C::LTB);
+        }
+    }
     if constexpr (R == 1) {
         ready[1] = 1;  // NCRISC's flag reads are over
     }

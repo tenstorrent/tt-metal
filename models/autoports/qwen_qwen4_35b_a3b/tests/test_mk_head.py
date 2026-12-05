@@ -111,6 +111,12 @@ def check_greedy(prog, hd, stream, state, B, gold, l39, embed):
     prog.run()
     ttnn.synchronize_device(hd.stream.mesh)
     logits = torch.cat([HS.read_logits(hd, B, c) for c in range(HS.NCHIP)], 1)  # [B, VOCAB]
+    if hd.ldram is not None:  # QMK_HEAD_LOGITS_DRAM: the DRAM copy == the L1 logits, bitwise
+        l1 = torch.cat([HS.read_logits(hd, B, c, l1=True) for c in range(HS.NCHIP)], 1)
+        same = bool(torch.equal(logits.view(torch.int32), l1.view(torch.int32)))
+        print(f"  logits DRAM copy == L1: {same}", flush=True)
+        if not same:
+            ok = False
     for u in range(B):
         t = steps[u]
         g = gold["logits"][t + 1]

@@ -173,6 +173,9 @@ class _TopkMerge(Stage):
     def __init__(self, hd):
         self.hd, self.name = hd, "hd_topk"
 
+    def tensors(self):
+        return [self.hd.ldram] if self.hd.ldram is not None else []
+
     def calls(self, b):
         hd = self.hd
         mxy = [v for c in hd.merge for v in b.noc_xy(c)]
@@ -185,18 +188,22 @@ class _TopkMerge(Stage):
 
         tl = hd.tl.buffer_address() if hd.tl is not None else 0
 
+        ld = [hd.ldram.buffer_address()] if hd.ldram is not None else []  # at RT + 5 + 2 M
+
         def rt_t(chip, core):
-            return [rank[core], lb, fl, ib, tl] + mxy
+            return [rank[core], lb, fl, ib, tl] + mxy + ld
 
         def rt_m(chip, core):
             return [mrank[core], ib, cb, px, py]
 
         tc = dict(B=b.batch, TR=b.tr, NT=hd.nt, NTILE=VCHIP // TILE, M=hd.m, LTB=b.tr * TILE * 4, IN_SEM=hd.in_sem,
-                  SCR=hd.scr, NR=hd.nr, CB_TL=hd.cb_tl, TL_CB=int(hd.tl_cb))  # fmt: skip
+                  SCR=hd.scr, NR=hd.nr, CB_TL=hd.cb_tl, TL_CB=int(hd.tl_cb),
+                  LDRAM=int(hd.ldram is not None))  # fmt: skip
+        ct = list(ttnn.TensorAccessorArgs(hd.ldram).get_compile_time_args()) if hd.ldram is not None else []
         mc = dict(B=b.batch, TR=b.tr, NT=hd.nt, M=hd.m, IN_SEM=hd.in_sem, C_SEM=hd.c_sem, SCR=hd.scr)
         roles = ["hd"] + (["gr"] if hd.topk_on_glue else [])
         ks = ("br", "nc") + (("tr",) if hd.nr == 5 else ())
-        cl = [Call(r, k, "hd_topk", tc, rt=rt_t) for r in roles for k in ks]
+        cl = [Call(r, k, "hd_topk", tc, rt=rt_t, ct=ct) for r in roles for k in ks]
         return cl + [Call(r, k, "hd_merge", mc, rt=rt_m) for r in hd.mroles for k in ("br", "nc")]
 
 
@@ -304,6 +311,15 @@ def add_head(b, stream, mixer: GrWeights, lm_head: torch.Tensor, producer, cores
 
     with arena_exempt(b, tr < 32):
         hd.lbuf = b.l1_sharded(hd.tk, [tr, hd.nslots * TILE], "fp32", tile_rows=tr)
+    # QMK_HEAD_LOGITS_DRAM=1 (off by default): each top-k core's BRISC also copies its logit tiles (tile n = page n,
+    # [TR, 32] fp32) to a DRAM tensor [TR, VCHIP] per chip after its scan, for the host-sampling readback (read_logits
+    # one to_torch instead of the per-core L1 path; at TR 32 lbuf is an L1-arena slice). Cost: TR x 248 KB of DRAM
+    # writes per chip per step, overlapped with the merge / exchange.
+    hd.ldram = None
+    if os.environ.get("QMK_HEAD_LOGITS_DRAM", "0") == "1":
+        hd.ldram = ttnn.from_torch(torch.zeros(tr, VCHIP), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT,
+                                   tile=ttnn.Tile([tr, TILE]), device=b.mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                                   mesh_mapper=ttnn.ReplicateTensorToMesh(b.mesh))  # fmt: skip
     hd.flags = b.l1_sharded(hd.tk, [1, hd.nslots * 4], "u32")
     hd.nr = topk_riscs
     assert hd.nr in (2, 5)
@@ -359,8 +375,11 @@ def add_head(b, stream, mixer: GrWeights, lm_head: torch.Tensor, producer, cores
 
 # ---------------------------------------------------------------------------------------------------------------------
 # host readback helpers
-def read_logits(hd, B: int, chip: int) -> torch.Tensor:
-    """chip's logits slice [B, VCHIP] from the hd cores' L1 buffers"""
+def read_logits(hd, B: int, chip: int, l1: bool = False) -> torch.Tensor:
+    """chip's logits slice [B, VCHIP]: from the DRAM copy (QMK_HEAD_LOGITS_DRAM) unless l1, else from the hd cores'
+    L1 buffers"""
+    if hd.ldram is not None and not l1:
+        return ttnn.to_torch(ttnn.get_device_tensors(hd.ldram)[chip]).float()[:B]
     t = ttnn.to_torch(ttnn.get_device_tensors(hd.lbuf)[chip]).float()  # [nt * TR, wmax * 32] tile layout undone
     rows = t.shape[0] // hd.nt
     out = torch.zeros(B, VCHIP)
