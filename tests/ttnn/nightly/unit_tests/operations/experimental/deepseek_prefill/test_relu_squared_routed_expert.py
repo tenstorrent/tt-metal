@@ -65,11 +65,11 @@ def _weight(mesh_device, shape, scale):
     return w, _to_torch(mesh_device, w)
 
 
-def _expert_compute(mesh_device):
-    """Ergo's expert config: LoFi, exact SFPU, fp32 dest, packer L1 accumulation."""
+def _expert_compute(mesh_device, math_fidelity):
+    """Ergo's expert config: exact SFPU, fp32 dest, packer L1 accumulation."""
     return ttnn.init_device_compute_kernel_config(
         mesh_device.arch(),
-        math_fidelity=ttnn.MathFidelity.LoFi,
+        math_fidelity=math_fidelity,
         math_approx_mode=False,
         fp32_dest_acc_en=True,
         packer_l1_acc=True,
@@ -78,10 +78,11 @@ def _expert_compute(mesh_device):
 
 @pytest.mark.skipif(not is_blackhole(), reason="unified_routed_expert op is Blackhole-only")
 @pytest.mark.parametrize("x_layout, x_dtype", X_LAYOUTS)
+@pytest.mark.parametrize("math_fidelity", [ttnn.MathFidelity.LoFi, ttnn.MathFidelity.HiFi2], ids=["lofi", "hifi2"])
 @pytest.mark.parametrize(
     "mesh_device, device_params", SINGLE_CHIP_MESH_PARAMS, indirect=["mesh_device", "device_params"]
 )
-def test_relu_squared_routed_expert(mesh_device, device_params, x_layout, x_dtype):
+def test_relu_squared_routed_expert(mesh_device, device_params, x_layout, x_dtype, math_fidelity):
     """Every expert's rows match relu(x @ up)^2 @ down, with no gate weights passed."""
     torch.manual_seed(0)
     num_experts = len(COUNTS)
@@ -115,7 +116,7 @@ def test_relu_squared_routed_expert(mesh_device, device_params, x_layout, x_dtyp
         ups,
         downs,
         max_dispatched_tokens_per_expert=max_tokens,
-        compute_kernel_config=_expert_compute(mesh_device),
+        compute_kernel_config=_expert_compute(mesh_device, math_fidelity),
         activation=ttnn.RoutedExpertActivation.ReluSquared,
     )
     out_torch = _to_torch(mesh_device, out)
@@ -165,6 +166,6 @@ def test_gate_projs_must_match_activation(mesh_device, device_params, expect_err
             [up],
             [down],
             max_dispatched_tokens_per_expert=dim,
-            compute_kernel_config=_expert_compute(mesh_device),
+            compute_kernel_config=_expert_compute(mesh_device, ttnn.MathFidelity.LoFi),
             activation=activation,
         )
