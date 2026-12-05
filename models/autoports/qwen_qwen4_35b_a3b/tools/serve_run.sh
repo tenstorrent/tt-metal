@@ -63,6 +63,7 @@ qwen4)
   SERVED=${SERVED:-Qwen/Qwen4-35B-A3B}
   export TT_MODEL_CLASS_OVERRIDES=${TT_MODEL_CLASS_OVERRIDES:-Qwen4TTForCausalLM=models.autoports.qwen_qwen4_35b_a3b.tt.generator_vllm:Qwen4TTForCausalLM}
   ARCH_OVERRIDE='{"architectures":["Qwen4TTForCausalLM"]}'
+  MAXLEN_SET=${MAXLEN:-}
   MAXLEN=${MAXLEN:-32768}; MAXSEQS=${MAXSEQS:-16}; BLOCK=${BLOCK:-32}
   PREFIX_FLAG=${PREFIX_FLAG:---enable-prefix-caching}   # skeleton declares False -> plugin disables it (logged)
   export QWEN4_BACKEND=${QWEN4_BACKEND:-real}
@@ -71,7 +72,9 @@ qwen4)
     # window (worker_l1_size = 1536 KiB - 41888 - 200 KiB, QMK_KERNEL_CONFIG_KB default: no program-boundary gap), l1_small 24 KiB, 256 MiB trace region (42 programs)
     export TT_MESH_GRAPH_DESC_PATH=${TT_MESH_GRAPH_DESC_PATH:-$MODEL_DIR/tools/qb2_1x4_ring_mgd.textproto}
     TTCFG=${TTCFG:-'{"tt":{"sample_on_device_mode":"all","trace_mode":"decode_only","trace_region_size":268435456,"fabric_config":"FABRIC_2D_TORUS_X","worker_l1_size":1326176,"l1_small_size":24576}}'}
-    MAXSEQS=${MAXSEQS_REAL:-$MAXSEQS}; MAXLEN=${MAXLEN_REAL:-$MAXLEN}
+    # release max_model_len 172032: the served ceiling (QSA prefill select scratch L1; ctx168k_20261205T1325 served checks
+    # B=8 / 16 ALL PASS, DRAM measured at 172032). The card's 393K is not servable until QSA_PF_LONG passes its gates
+    MAXSEQS=${MAXSEQS_REAL:-$MAXSEQS}; MAXLEN=${MAXLEN_REAL:-${MAXLEN_SET:-172032}}
     PREFIX_FLAG=${PREFIX_FLAG_REAL:---no-enable-prefix-caching}   # QWEN4_PREFIX_CACHING=1 + --enable-prefix-caching once checked
   fi
   TTCFG=${TTCFG:-'{"tt":{"sample_on_device_mode":"all","trace_region_size":200000000,"fabric_config":"FABRIC_1D_RING"}}'}
