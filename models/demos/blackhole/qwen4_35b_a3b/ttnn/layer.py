@@ -142,8 +142,10 @@ class Hc:
 class GdnShard:
     """One chip-slice (head shard ``chip`` of 4) of the GDN mixer: in-projection -> ``gdn_step`` -> out-projection.
 
-    State per shard: fp32 recurrent ``[32, 8, 128, 128]`` (updated in place) and the 4-slot conv ring (L1), exactly as the
-    oracle's ``initial_state`` (zeros) unless ``init`` carries something else. The ring list rotates host-side every step
+    State per shard: fp32 recurrent ``[rows, 8, 128, 128]`` (updated in place) and the 4-slot conv ring (L1), exactly as the
+    oracle's ``initial_state`` (zeros) unless ``init`` carries something else. ``rows`` = the live users B (default the 32-row tile): the state,
+    the ring slots and ``gdn_step`` run on lanes 0..B-1 only; the output tile stays 32 rows and its dead rows are zero (the kernel never
+    writes them), so the out-projection of a dead row is exactly 0. The ring list rotates host-side every step
     (``phase = step % 4``); a trace is valid for one phase.
 
     Flags (one change per process, see tests/perf/layer): ``proj_direct`` = gdn_step reads the in-projection's sharded output
@@ -163,9 +165,12 @@ class GdnShard:
         init_state: torch.Tensor | None = None,
         in_chip: int | None = None,
         out_chip: int | None = None,
+        rows: int = ROWS,
     ):
         """``in_chip`` / ``out_chip``: take the in-/out-projection files of ANOTHER chip (mutation sanity: swapped slices)."""
-        self.mesh, self.chip = mesh, chip
+        if not 1 <= rows <= ROWS:
+            raise ValueError(f"GdnShard rows (live users) must be 1..{ROWS}, got {rows}")
+        self.mesh, self.chip, self.rows = mesh, chip, rows
         self.proj_direct, self.out_direct = proj_direct, out_direct
         rep = ttnn.ReplicateTensorToMesh(mesh)
         up = lambda t, dtype, mem=DRAM: ttnn.from_torch(  # noqa: E731
@@ -179,21 +184,28 @@ class GdnShard:
         na = up(unit.torch("gdn_neg_exp_A", chip).float().reshape(1, 1, 1, -1), ttnn.float32)
         self.constants = gs.constant_tiles(mesh, dt, na)
         self.norm = up(unit.torch("gdn_norm", chip).bfloat16().reshape(1, 1, 1, -1), ttnn.bfloat16)
-        self.ring = [up(torch.zeros(1, 1, ROWS, D.QKV_WIDTH), ttnn.bfloat16, aux) for _ in range(4)]
-        state = torch.zeros(ROWS, D.HEADS, D.HEAD_DIM, D.HEAD_DIM) if init_state is None else init_state
-        self.state = gdn_p3.alloc_state(mesh, ROWS, init_state) if gdn_p3.enabled() else up(state, ttnn.float32)
+        self.ring = [up(torch.zeros(1, 1, rows, D.QKV_WIDTH), ttnn.bfloat16, aux) for _ in range(4)]
+        state = torch.zeros(rows, D.HEADS, D.HEAD_DIM, D.HEAD_DIM) if init_state is None else init_state
+        self.state = gdn_p3.alloc_state(mesh, rows, init_state) if gdn_p3.enabled() else up(state, ttnn.float32)
         self.out_mc = self.w_out.act_mc if out_direct else out_mem
-        self.out = fp.allocate((1, 1, ROWS, D.VALUE_WIDTH), ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh, self.out_mc)
+        if rows == ROWS:
+            self.out = fp.allocate((1, 1, ROWS, D.VALUE_WIDTH), ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh, self.out_mc)
+        else:  # dead rows rows..31 are never written by gdn_step: zero them once (an uninitialised tile row could hold NaN / Inf)
+            self.out = ttnn.from_torch(
+                torch.zeros(1, 1, ROWS, D.VALUE_WIDTH), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh,
+                memory_config=self.out_mc,
+            )  # fmt: skip
 
     def reset(self, init_state: torch.Tensor | None = None):
-        state = torch.zeros(ROWS, D.HEADS, D.HEAD_DIM, D.HEAD_DIM) if init_state is None else init_state
+        rows = self.rows
+        state = torch.zeros(rows, D.HEADS, D.HEAD_DIM, D.HEAD_DIM) if init_state is None else init_state
         if gdn_p3.enabled():
-            gdn_p3.write_state(self.state, ROWS, init_state)
+            gdn_p3.write_state(self.state, rows, init_state)
         else:
             ttnn.copy_host_to_device_tensor(
                 ttnn.from_torch(state, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT), self.state
             )
-        zero = ttnn.from_torch(torch.zeros(1, 1, ROWS, D.QKV_WIDTH), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)
+        zero = ttnn.from_torch(torch.zeros(1, 1, rows, D.QKV_WIDTH), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)
         for slot in self.ring:
             ttnn.copy_host_to_device_tensor(zero, slot)
 
@@ -202,7 +214,7 @@ class GdnShard:
         return (
             gdn_p3.read_state(self.state)
             if gdn_p3.enabled()
-            else download(self.state, (ROWS, D.HEADS, D.HEAD_DIM, D.HEAD_DIM))
+            else download(self.state, (self.rows, D.HEADS, D.HEAD_DIM, D.HEAD_DIM))
         )
 
     def project(self, block, block_is_act: bool = False):
@@ -221,7 +233,15 @@ class GdnShard:
         """``gdn_step`` on the carried ring / state (``phase`` = decode position mod 4 selects the ring rotation); the gated
         output lands in ``self.out``; consumes ``proj``."""
         r = self.ring
-        gs.run(proj, [r[(phase + 1) % 4], r[(phase + 2) % 4], r[(phase + 3) % 4]], r[phase % 4], self.taps,
+        # B < 32 live users: the kernel derives its lane count from the projection's LOGICAL rows. ttnn.reshape with an explicit
+        # padded shape (32 rows kept) is a zero-copy view of the same tiles (reshape.cpp: volume-mismatch TILE view branch)
+        w = proj.shape[-1]
+        rows_view = (
+            proj
+            if self.rows == ROWS
+            else ttnn.reshape(proj, ttnn.Shape([1, 1, self.rows, w]), ttnn.Shape([1, 1, ROWS, w]))
+        )
+        gs.run(rows_view, [r[(phase + 1) % 4], r[(phase + 2) % 4], r[(phase + 3) % 4]], r[phase % 4], self.taps,
                self.constants, self.norm, self.state, self.out)  # fmt: skip
         ttnn.deallocate(proj)
 
@@ -382,10 +402,17 @@ class QsaShard:
     kv head h and its 8 q heads (the 4-head indexer is replicated); every other row of its partial is exactly zero, so the sum of the 4
     chip partials (= the all-reduce) is the full 32-user, 16-head mixer output.  ``ws`` = the shard's ``QsaWeights`` (norm gammas,
     config and the projection weight (dequantized converter file); the out-projection is the converter file itself (``Dense`` -> ``FileDense``).
+    B live users (``live`` rows 0..B-1 of the tile): pair p serves the live ones among its rows (``live_lanes``: 16 / 16 at B=32, B / 0 at B <= 16);
+    its other lanes are dead (exactly 0 out). The chain is flat in the lane count up to 16 live lanes, so the packing needs no balance.
     """
 
-    def __init__(self, mesh, ws, unit: Unit | None, chip: int, *, ctx=8320, users=16, chunk=96, pad=2112, kv_mode="row", files_chip: int | None = None,):  # fmt: skip
-        """``files_chip``: take the projection files of ANOTHER chip (mutation sanity: swapped slices)."""
+    @staticmethod
+    def live_lanes(pair: int, users: int, live_total: int) -> int:
+        """Live lanes of ``pair`` (rows ``users * pair ..``) when rows 0..``live_total``-1 hold the live users."""
+        return max(0, min(users, live_total - users * pair))
+
+    def __init__(self, mesh, ws, unit: Unit | None, chip: int, *, ctx=8320, users=16, chunk=96, pad=2112, kv_mode="row", files_chip: int | None = None, live_total: int | None = None,):  # fmt: skip
+        """``files_chip``: take the projection files of ANOTHER chip (mutation sanity: swapped slices). ``live_total``: B (default all rows)."""
         fc = chip if files_chip is None else files_chip
         self.chip, self.pair, self.head, self.row0 = chip, chip // 2, chip % 2, users * (chip // 2)
         self.perm_in = self.perm_out = None
@@ -413,6 +440,12 @@ class QsaShard:
                 packer_l1_acc=False,
             )
             self.row0 = 0
+        self.live = users if live_total is None else self.live_lanes(self.pair, users, live_total)
+        if QSA_CANONICAL_ROWS and self.live != users:
+            # the 1x4 mesh runs ONE program on every chip: pairs with different live-lane counts (B < 32 packs pair 0 first) are untested there
+            raise NotImplementedError(
+                f"QSA_CANONICAL_ROWS (1x4 mesh) needs the same live lanes on every pair; B={live_total} gives {self.live}/{users}"
+            )
         self.shape = qs.QsaShape.from_dims(ws.dims, users=users, ctx=ctx, pad_to=pad)
         self.chain = qs.QsaChipStock(
             mesh, ws, self.shape, self.row0, wdtype="bf8", sdpa_chunk=chunk, fused=True, mask_out=False, kv_mode=kv_mode,
@@ -430,7 +463,7 @@ class QsaShard:
 
     def set_pos(self, pos: int, cos, sin):
         """Refresh the position-dependent device inputs in place (outside a trace)."""
-        self.chain.set_inputs(qs.StepInputs(self.shape, self.row0, cos, sin).host(pos))
+        self.chain.set_inputs(qs.StepInputs(self.shape, self.row0, cos, sin, self.live).host(pos))
 
     def mixer(self, block):
         """block [1,1,32,2048] bf16 TILE (the HC-attn read output) -> this chip's PARTIAL [1,1,32,2048] bf16 DRAM."""

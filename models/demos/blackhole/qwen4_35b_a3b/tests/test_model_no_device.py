@@ -700,3 +700,83 @@ def test_best_options_default_and_env_overrides(monkeypatch):
     o = M.ModelOptions.best(context=64)
     assert (o.device_feed, o.early_positions, o.ple_mode, o.context) == (False, True, "pread", 64)
     assert M.ModelOptions.best(device_feed=True).device_feed  # a keyword beats the env
+
+
+# ------------------------------------------------------------------------------------------------ B live users (WP0 batch-configurable plumbing)
+def test_live_users_option_default_env_and_validation(monkeypatch):
+    monkeypatch.delenv("QWEN4_B", raising=False)
+    assert M.ModelOptions().live == M.ModelOptions().users == 32  # default = every lane live = today's behaviour
+    monkeypatch.setenv("QWEN4_B", "4")
+    assert M.ModelOptions().live == 4 and M.ModelOptions.best().live == 4
+    assert M.ModelOptions(live=8).live == 8  # a keyword beats the env
+    for bad in (0, 33, -1):
+        with pytest.raises(ValueError):  # allow-pytest.raises: --noconftest, no fixture
+            M.ModelOptions(live=bad)
+
+
+def test_generate_takes_at_most_live_prompts():
+    model, _ = make(live=4)
+    res = model.generate([[10], [20], [30], [40]], new_tokens=2)  # B = 4 live users, 28 dead lanes (token 0)
+    assert [t[0] for t in res.tokens] == [11, 21, 31, 41]
+    with pytest.raises(ValueError):  # allow-pytest.raises: run with --noconftest, the fixture is in the root conftest
+        model.generate([[1]] * 5, 1)
+
+
+def test_qsa_live_lanes_per_pair_packing():
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn import layer as L
+
+    live = L.QsaShard.live_lanes
+    assert [(live(0, 16, b), live(1, 16, b)) for b in (32, 24, 16, 8, 4, 1)] == [
+        (16, 16), (16, 8), (16, 0), (8, 0), (4, 0), (1, 0),
+    ]  # fmt: skip
+    for b in (4, 8, 16, 32):  # every live row is served by exactly one pair
+        assert live(0, 16, b) + live(1, 16, b) == b
+
+
+def _qsa_inputs(live, row0, users=16, pos=70):
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn import qsa_stock as qs
+
+    s = qs.QsaShape(2048, 8, 1, 256, 64, 4, 128, 4, 2048, users, 8320)
+    g = torch.Generator().manual_seed(0)
+    cos, sin = torch.randn(8320, 64, generator=g), torch.randn(8320, 64, generator=g)
+    return s, qs.StepInputs(s, row0, cos, sin, live).host(pos)
+
+
+def test_qsa_step_inputs_live_default_is_bit_identical_and_dead_lanes_are_zero_row():
+    for row0 in (0, 16):
+        s, full = _qsa_inputs(None, row0)
+        _, same = _qsa_inputs(16, row0)
+        assert all(torch.equal(full[k][0].float(), same[k][0].float()) for k in full)  # live = users: today's inputs
+    s, part = _qsa_inputs(4, 0)  # pair 0 at B = 4: lanes 0..3 live, rows 4..31 dead
+    keep = part["keep_bits"][0].reshape(32, -1)
+    fill = part["fill"][0].reshape(32, -1)
+    zero_row = s.ctx - 1
+    assert all(
+        (fill[r, 0] == zero_row) and (keep[r] == 0).all() for r in range(4, 32)
+    )  # exactly like the rows outside the pair
+    assert all(keep[r].any() and fill[r, 0] != zero_row for r in range(4))
+    assert part["row_mask"][0].reshape(32).tolist() == [1.0] * 4 + [0.0] * 28
+    _, idle = _qsa_inputs(0, 16)  # pair 1 at B = 4: no live lane at all
+    fill1 = idle["fill"][0].reshape(32, -1)
+    assert all(fill1[r, 0] == zero_row for r in range(32))
+    assert idle["row_mask"][0].reshape(32).abs().sum() == 0
+    # the per-lane pool writes of the dead in-range lanes stay in their own slots (no write into another user's region)
+    rows = part["mt_row"][0].reshape(32)
+    assert rows[:16].tolist() == [lane * s.ctx + 70 for lane in range(16)]
+
+
+def test_state_spec_gdn_rows_follow_live_users():
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn.state import StateSpec
+
+    full, b4 = StateSpec.from_config(CFG, users=32), StateSpec.from_config(CFG, users=32, live=4)
+    assert full.gdn[0].shape[0] == 32 and b4.gdn[0].shape[0] == 4
+    assert b4.gdn_layer_bytes < full.gdn_layer_bytes and b4.qsa_layer_bytes == full.qsa_layer_bytes
+    assert b4.gdn[1].shape == (1, 1, 4, CFG.per_chip(4).gdn.qkv_width)
+    assert StateSpec.from_config(CFG, users=32, live=32).total_bytes == full.total_bytes
+
+
+def test_live_users_bconfig_rows_tile_and_dead_rows():
+    for b, tile, dead in ((4, 4, 0), (8, 8, 0), (16, 16, 0), (32, 32, 0)):
+        c = M.ModelOptions(live=b).bconfig
+        assert (c.users, c.rows, c.rows_tile, c.dead_rows) == (b, b, tile, dead)
+    assert M.ModelOptions(live=4).bconfig.stock_mm_tile == 16  # stock DRAM-sharded matmul minimum
