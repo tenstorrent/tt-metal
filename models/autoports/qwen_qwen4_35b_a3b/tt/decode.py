@@ -18,6 +18,7 @@ time); the stream and the device state are the only data carried between program
 
 from __future__ import annotations
 
+import math
 import os
 import time
 
@@ -314,13 +315,54 @@ class DecodeStack:
             return ttnn.allocate_tensor_on_device(ttnn.Shape([1, nbytes // 4]), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT,
                                                   self.mesh, mc)  # fmt: skip
 
+        prof = os.environ.get("QWEN4_RESTORE_PROF", "0") == "1"
+        zcache = os.environ.get("QWEN4_RESTORE_ZERO_CACHE", "0") == "1"
+        pt = dict(
+            zeros=0.0,
+            place=0.0,
+            place_sync=0.0,
+            retries=0,
+            fillers=0,
+            n=len(recs),
+            zero_hits=0,
+            scratch_n=sum(1 for r in recs if r["host"] is None),
+        )
+        if prof:  # bytes per chip of scratch (zeros) vs persistent (saved contents) uploads
+
+            def _nb(r):
+                try:
+                    return int(math.prod(r["spec"][0])) * (
+                        4 if r["spec"][1] in (ttnn.float32, ttnn.uint32, ttnn.int32) else 2
+                    )
+                except Exception:  # noqa: BLE001
+                    return 0
+
+            pt["scratch_kb"] = sum(_nb(r) for r in recs if r["host"] is None) // 1024
+            pt["persist_kb"] = sum(_nb(r) for r in recs if r["host"] is not None) // 1024
         for r in sorted(recs, key=lambda r: -r["addr"]):
             shape, dt, lay, mc, tile = r["spec"]
+            t1 = _t.time()
             if r["host"] is None:  # scratch: zeros with the same tile / dtype
-                tdt = torch.int32 if dt in (ttnn.uint32, ttnn.int32) else torch.float32
-                kw = dict(tile=tile) if lay == ttnn.TILE_LAYOUT and tile is not None else {}
-                r["host"] = ttnn.from_torch(torch.zeros(list(shape), dtype=tdt), dtype=dt, layout=lay,
-                                            mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh), **kw)  # fmt: skip
+                # QWEN4_RESTORE_ZERO_CACHE=1: the same host zeros across park / restore cycles (same contents uploaded)
+                zkey = (
+                    id(self.mesh),
+                    tuple(int(x) for x in shape),
+                    str(dt),
+                    str(lay),
+                    str(tile) if tile is not None else None,
+                )
+                if zcache and zkey in _ZERO_HOST:
+                    r["host"] = _ZERO_HOST[zkey]
+                    pt["zero_hits"] += 1
+                else:
+                    tdt = torch.int32 if dt in (ttnn.uint32, ttnn.int32) else torch.float32
+                    kw = dict(tile=tile) if lay == ttnn.TILE_LAYOUT and tile is not None else {}
+                    r["host"] = ttnn.from_torch(torch.zeros(list(shape), dtype=tdt), dtype=dt, layout=lay,
+                                                mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh), **kw)  # fmt: skip
+                    if zcache:
+                        _ZERO_HOST[zkey] = r["host"]
+            t2 = _t.time()
+            pt["zeros"] += t2 - t1
             for _ in range(64):
                 t = ttnn.to_device(r["host"], self.mesh, memory_config=mc)
                 a = int(t.buffer_address())
@@ -330,10 +372,18 @@ class DecodeStack:
                 if a < r["addr"]:
                     raise RuntimeError(f"restore_l1: L1 at {r['addr']:#x} is taken (got {a:#x}): free every L1 buffer "
                                        "allocated after park_l1() first")  # fmt: skip
+                pt["retries"] += 1
                 fillers.append(filler(a - r["addr"]))
             else:
                 raise RuntimeError(f"restore_l1: could not place a tensor at {r['addr']:#x}")
             new[id(r["old"])] = t
+            pt["place"] += _t.time() - t2
+        pt["fillers"] = len(fillers)
+        if prof:  # separate the async uploads from the rest
+            t2s = _t.time()
+            ttnn.synchronize_device(self.mesh)
+            pt["place_sync"] = _t.time() - t2s
+        t3 = _t.time()
         for f in fillers:
             ttnn.deallocate(f, force=True)
         # the trace-allocation tracker flags buffers allocated while a trace exists; these ARE the trace's own buffers
@@ -342,11 +392,20 @@ class DecodeStack:
 
         for t in new.values():
             acknowledge_corruptible(t)
+        t4 = _t.time()
         _swap_refs(self, new)
+        t5 = _t.time()
         self._rebind_cbs()
+        t6 = _t.time()
         self._parked = None
         ttnn.synchronize_device(self.mesh)
         self.restore_s = _t.time() - t0
+        if prof:
+            pt.update(
+                dealloc_ack=t4 - t3, swap_refs=t5 - t4, rebind_cbs=t6 - t5, sync=_t.time() - t6, total=self.restore_s
+            )
+            print("[restore_l1] " + " ".join(f"{k} {v * 1e3:.1f}ms" if isinstance(v, float) else f"{k} {v}"
+                                             for k, v in pt.items()), flush=True)  # fmt: skip
         return self.restore_s
 
     def _rebind_cbs(self):
@@ -386,6 +445,9 @@ class DecodeStack:
         if self.tid is not None:
             ttnn.release_trace(self.mesh, self.tid)
             self.tid = None
+
+
+_ZERO_HOST = {}  # QWEN4_RESTORE_ZERO_CACHE: host zero tensors of parked scratch, by (shape, dtype, layout, tile)
 
 
 def _swap_refs(root, new: dict):
