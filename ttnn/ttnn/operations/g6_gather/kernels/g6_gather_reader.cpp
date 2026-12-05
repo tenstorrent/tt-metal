@@ -72,18 +72,19 @@ void kernel_main() {
             done += nseg;
         }
     } else {
-        for (uint32_t u = 0; u < num_units; ++u) {
-            const uint32_t unit = unit_start + u;
-            const uint32_t row_tile = unit / units_per_tile_row;
-            const uint32_t r0 = (unit % units_per_tile_row) * R;
-            [[maybe_unused]] const uint32_t fh = r0 / FACE_DIM;
-            [[maybe_unused]] const uint32_t rr0 = r0 % FACE_DIM;
+        const uint32_t row_end = (unit_start + num_units) * Q;
+        for (uint32_t row = unit_start * Q; row < row_end;) {
+            const uint32_t rows = group_rows(row, row_end);
+            const uint32_t row_tile = row / TILE_DIM;
+            [[maybe_unused]] const uint32_t fh = (row % TILE_DIM) / FACE_DIM;
+            [[maybe_unused]] const uint32_t rr0 = row % FACE_DIM;
             cb_reserve_back(cb_x, 1);
             cb_reserve_back(cb_index, 1);
             uint32_t x_l1 = get_write_ptr(cb_x);
             uint32_t idx_l1 = get_write_ptr(cb_index);
 
-            // load_row_group: x (R x W) and idx (R x K) issued back to back, one barrier.
+            // load_row_group: x (rows x W) and idx (rows x K) issued back to back, one barrier.
+            // One read per (tile, face column) of `rows` face rows, into that pair's R-row slot.
             if constexpr (R == TILE_DIM) {
                 for (uint32_t wt = 0; wt < tensor_w_tiles; ++wt) {
                     noc_async_read(x_acc.get_noc_addr(row_tile * tensor_w_tiles + wt), x_l1, TILE_ELEMS * elem_bytes);
@@ -95,14 +96,16 @@ void kernel_main() {
                     idx_l1 += TILE_ELEMS * INDEX_BYTES;
                 }
             } else {
+                const uint32_t x_bytes = rows * FACE_DIM * elem_bytes;
+                const uint32_t idx_bytes = rows * FACE_DIM * INDEX_BYTES;
                 for (uint32_t wt = 0; wt < tensor_w_tiles; ++wt) {
                     for (uint32_t fc = 0; fc < 2; ++fc) {
                         noc_async_read(
                             x_acc.get_noc_addr(
                                 row_tile * tensor_w_tiles + wt, piece_elem_off(fh, fc, rr0) * elem_bytes),
                             x_l1,
-                            x_piece_bytes);
-                        x_l1 += x_piece_bytes;
+                            x_bytes);
+                        x_l1 += x_slot_bytes;
                     }
                 }
                 for (uint32_t kt = 0; kt < tensor_k_tiles; ++kt) {
@@ -111,14 +114,15 @@ void kernel_main() {
                             idx_acc.get_noc_addr(
                                 row_tile * tensor_k_tiles + kt, piece_elem_off(fh, fc, rr0) * INDEX_BYTES),
                             idx_l1,
-                            idx_piece_bytes);
-                        idx_l1 += idx_piece_bytes;
+                            idx_bytes);
+                        idx_l1 += idx_slot_bytes;
                     }
                 }
             }
             noc_async_read_barrier();
             cb_push_back(cb_x, 1);
             cb_push_back(cb_index, 1);
+            row += rows;
         }
     }
 }

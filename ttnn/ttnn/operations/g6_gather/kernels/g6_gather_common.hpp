@@ -32,7 +32,8 @@ constexpr uint32_t rows_per_group = get_compile_time_arg_val(7);      // B: R
 constexpr uint32_t tensor_w_tiles = get_compile_time_arg_val(8);
 constexpr uint32_t tensor_k_tiles = get_compile_time_arg_val(9);
 constexpr uint32_t width = get_compile_time_arg_val(10);  // W (extent of x along dim)
-constexpr uint32_t num_common_ct_args = 11;
+constexpr uint32_t row_quantum = get_compile_time_arg_val(11);  // B: q, rows per work unit (q | R)
+constexpr uint32_t num_common_ct_args = 12;
 
 static_assert(elem_bytes == 2 || elem_bytes == 4, "g6_gather: element size must be 2 or 4 bytes");
 using elem_t = std::conditional_t<elem_bytes == 2, uint16_t, uint32_t>;
@@ -55,14 +56,26 @@ FORCE_INLINE uint32_t x_elem_byte_off(uint32_t p, uint32_t i) {
 }
 
 // ---- Regime B geometry ----
+// Work split and block are separate knobs: a core owns a contiguous range of q-row units (q sets
+// the balance), and walks it in row groups of up to R rows that never cross an R-aligned row
+// boundary (R sets the CB page and the NoC transfer: one piece of `rows * 16 * e` bytes per tile
+// face column). The CB page keeps the R-row stride, so only the group's row count is runtime.
 constexpr uint32_t R = rows_per_group == 0 ? 1 : rows_per_group;
-constexpr uint32_t units_per_tile_row = TILE_DIM / R;
+constexpr uint32_t Q = row_quantum == 0 ? 1 : row_quantum;
 constexpr uint32_t rows_per_half = R < FACE_DIM ? R : FACE_DIM;  // Rh
 constexpr uint32_t num_halves = R == TILE_DIM ? 2 : 1;
-constexpr uint32_t x_piece_bytes = rows_per_half * FACE_DIM * elem_bytes;
-constexpr uint32_t idx_piece_bytes = rows_per_half * FACE_DIM * INDEX_BYTES;
-constexpr uint32_t out_piece_bytes = rows_per_half * FACE_DIM * elem_bytes;
+constexpr uint32_t x_slot_bytes = rows_per_half * FACE_DIM * elem_bytes;  // one (tile, face column) slot
+constexpr uint32_t idx_slot_bytes = rows_per_half * FACE_DIM * INDEX_BYTES;
+constexpr uint32_t out_slot_bytes = rows_per_half * FACE_DIM * elem_bytes;
 static_assert(TILE_DIM % R == 0, "g6_gather: rows_per_group must divide 32");
+static_assert(R % Q == 0, "g6_gather: row_quantum must divide rows_per_group");
+static_assert(R < TILE_DIM || Q == TILE_DIM, "g6_gather: whole-tile row groups take whole-tile units");
+
+// Rows of the group starting at global row `row` (stops at the range end or the R-aligned boundary).
+FORCE_INLINE uint32_t group_rows(uint32_t row, uint32_t row_end) {
+    const uint32_t block_end = (row & ~(R - 1)) + R;
+    return (row_end < block_end ? row_end : block_end) - row;
+}
 
 // Tile element offset of the first row of a row-group piece (face half fh, face column fc).
 FORCE_INLINE uint32_t piece_elem_off(uint32_t fh, uint32_t fc, uint32_t rr0) {

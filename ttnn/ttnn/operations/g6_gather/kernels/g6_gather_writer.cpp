@@ -13,6 +13,73 @@
 
 using namespace g6;
 
+// Compiler-only memory fence: no load/store is moved across it.
+FORCE_INLINE void compiler_fence() { asm volatile("" ::: "memory"); }
+
+// Element offset, inside one row of the resident row group, of x column i (already clamped).
+// The group holds [wt][fc][Rh rows][16]; for R <= 16 that collapses to (i & ~15) * R + (i & 15).
+FORCE_INLINE uint32_t group_col_off(uint32_t i) {
+    if constexpr (R <= FACE_DIM) {
+        return (i & ~(FACE_DIM - 1)) * R + (i & (FACE_DIM - 1));
+    } else {
+        return (i / TILE_DIM) * (R * TILE_DIM) + ((i / FACE_DIM) & 1) * (rows_per_half * FACE_DIM) +
+               (i & (FACE_DIM - 1));
+    }
+}
+
+// Selects one 16-wide face row: out[c] = x_row[col(clamp(idx[c]))].
+// Aliasing (in place, j*e <= j*4): all 16 idx (and x) loads precede the 16 stores; out[j..j+15]
+// covers bytes [j*e, (j+16)*e), i.e. idx words < j+16, all read by then (rows run in ascending j).
+// The compiler fence pins that order, also for bf16, whose uint16-over-uint32 stores strict
+// aliasing would otherwise let the compiler move.
+FORCE_INLINE void select_face_row(const elem_t* x_row, const uint32_t* idx, elem_t* out) {
+    elem_t v[FACE_DIM];
+#pragma GCC unroll 16
+    for (uint32_t c = 0; c < FACE_DIM; ++c) {
+        v[c] = x_row[group_col_off(clamp_index(idx[c]))];
+    }
+    compiler_fence();
+#pragma GCC unroll 16
+    for (uint32_t c = 0; c < FACE_DIM; ++c) {
+        out[c] = v[c];
+    }
+}
+
+// select_row_group: out over the idx page in place, `rows` face rows per (tile, face column) slot.
+// x and idx/out share the slot layout [tile][fc][R-row slot][16], so row rr of the group reads x
+// row rr (at x_rows + rr*16 [+ half]) and the column offset is position-independent.
+FORCE_INLINE void select_row_group(const elem_t* x_rows, const uint32_t* idx, elem_t* out, uint32_t rows) {
+    if constexpr (R == TILE_DIM) {
+        constexpr uint32_t x_half_elems = 2 * FACE_ELEMS;  // second face-row half of a whole tile
+        for (uint32_t kt = 0; kt < tensor_k_tiles; ++kt) {
+            for (uint32_t half = 0; half < num_halves; ++half) {
+                for (uint32_t fc = 0; fc < 2; ++fc) {
+                    const elem_t* x_row = x_rows + half * x_half_elems;
+                    for (uint32_t rr = 0; rr < FACE_DIM; ++rr) {
+                        select_face_row(x_row, idx, out);
+                        idx += FACE_DIM;
+                        out += FACE_DIM;
+                        x_row += FACE_DIM;
+                    }
+                }
+            }
+        }
+    } else {
+        constexpr uint32_t slot_elems = R * FACE_DIM;
+        for (uint32_t slot = 0; slot < 2 * tensor_k_tiles; ++slot) {
+            const uint32_t* idx_row = idx + slot * slot_elems;
+            elem_t* out_row = out + slot * slot_elems;
+            const elem_t* x_row = x_rows;
+            for (uint32_t rr = 0; rr < rows; ++rr) {
+                select_face_row(x_row, idx_row, out_row);
+                idx_row += FACE_DIM;
+                out_row += FACE_DIM;
+                x_row += FACE_DIM;
+            }
+        }
+    }
+}
+
 void kernel_main() {
     const uint32_t out_addr = get_arg_val<uint32_t>(0);
     const uint32_t unit_start = get_arg_val<uint32_t>(1);
@@ -60,42 +127,26 @@ void kernel_main() {
             done += nseg;
         }
     } else {
-        constexpr uint32_t x_wt_elems = R * TILE_DIM;                    // elements of one tile column of the group
-        constexpr uint32_t x_half_elems = 2 * rows_per_half * FACE_DIM;  // one face-row half (R = 32 only)
-        constexpr uint32_t x_fc_elems = rows_per_half * FACE_DIM;        // one face column piece
-        for (uint32_t u = 0; u < num_units; ++u) {
-            const uint32_t unit = unit_start + u;
-            const uint32_t row_tile = unit / units_per_tile_row;
-            const uint32_t r0 = (unit % units_per_tile_row) * R;
-            [[maybe_unused]] const uint32_t fh = r0 / FACE_DIM;
-            [[maybe_unused]] const uint32_t rr0 = r0 % FACE_DIM;
+        const uint32_t row_end = (unit_start + num_units) * Q;
+        for (uint32_t row = unit_start * Q; row < row_end;) {
+            const uint32_t rows = group_rows(row, row_end);
+            const uint32_t row_tile = row / TILE_DIM;
+            [[maybe_unused]] const uint32_t fh = (row % TILE_DIM) / FACE_DIM;
+            [[maybe_unused]] const uint32_t rr0 = row % FACE_DIM;
             cb_wait_front(cb_x, 1);
             cb_wait_front(cb_index, 1);
-            volatile tt_l1_ptr elem_t* x_rows = reinterpret_cast<volatile tt_l1_ptr elem_t*>(get_read_ptr(cb_x));
+            compiler_fence();  // the NoC-landed rows are read through plain pointers from here on
             const uint32_t idx_l1 = get_read_ptr(cb_index);
-            volatile tt_l1_ptr uint32_t* idx = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(idx_l1);
-            volatile tt_l1_ptr elem_t* out = reinterpret_cast<volatile tt_l1_ptr elem_t*>(idx_l1);
+#ifndef G6_ABLATE_SELECT
+            select_row_group(
+                reinterpret_cast<const elem_t*>(get_read_ptr(cb_x)),
+                reinterpret_cast<const uint32_t*>(idx_l1),
+                reinterpret_cast<elem_t*>(idx_l1),
+                rows);
+#endif
+            compiler_fence();  // every out[j] store is issued before the NoC reads the page
 
-            // select_row_group: out[j] over idx[j] in place (j*e <= j*4; idx[j] read first).
-            uint32_t j = 0;
-            for (uint32_t kt = 0; kt < tensor_k_tiles; ++kt) {
-                for (uint32_t half = 0; half < num_halves; ++half) {
-                    for (uint32_t fc = 0; fc < 2; ++fc) {
-                        for (uint32_t rr = 0; rr < rows_per_half; ++rr) {
-                            const uint32_t row_base = half * x_half_elems + rr * FACE_DIM;
-                            for (uint32_t c = 0; c < FACE_DIM; ++c, ++j) {
-                                const uint32_t i = clamp_index(idx[j]);
-                                const uint32_t ic = i % TILE_DIM;
-                                out[j] = x_rows
-                                    [(i / TILE_DIM) * x_wt_elems + (ic / FACE_DIM) * x_fc_elems + row_base +
-                                     ic % FACE_DIM];
-                            }
-                        }
-                    }
-                }
-            }
-
-            // store_row_group
+            // store_row_group: one write per (tile, face column) of the group's rows.
             uint32_t l1 = idx_l1;
             if constexpr (R == TILE_DIM) {
                 for (uint32_t kt = 0; kt < tensor_k_tiles; ++kt) {
@@ -103,20 +154,22 @@ void kernel_main() {
                     l1 += TILE_ELEMS * elem_bytes;
                 }
             } else {
+                const uint32_t out_bytes = rows * FACE_DIM * elem_bytes;
                 for (uint32_t kt = 0; kt < tensor_k_tiles; ++kt) {
                     for (uint32_t fc = 0; fc < 2; ++fc) {
                         noc_async_write(
                             l1,
                             out_acc.get_noc_addr(
                                 row_tile * tensor_k_tiles + kt, piece_elem_off(fh, fc, rr0) * elem_bytes),
-                            out_piece_bytes);
-                        l1 += out_piece_bytes;
+                            out_bytes);
+                        l1 += out_slot_bytes;
                     }
                 }
             }
             noc_async_writes_flushed();
             cb_pop_front(cb_x, 1);
             cb_pop_front(cb_index, 1);
+            row += rows;
         }
     }
     noc_async_write_barrier();

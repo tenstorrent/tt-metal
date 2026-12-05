@@ -38,6 +38,8 @@ WINDOW_DEPTH = 2
 X_ROWS_DEPTH = 2
 MAX_LOOKUPS_PER_BLOCK = 2048
 ROW_GROUP_CHOICES = (32, 16, 8, 4, 2, 1)
+# Regime B block extent cap (rows per group when the work quantum is finer than a tile).
+MAX_ROWS_PER_GROUP = 16
 
 # CB slots (semantic names; one regime's pair exists per program).
 CB_INDEX = 0  # A: cb_index_seg, B: cb_index_rows
@@ -51,7 +53,8 @@ class G6GatherPlan:
     window_bytes: int
     segment_elems: int  # A: S
     segments_per_block: int  # A
-    rows_per_group: int  # B: R
+    rows_per_group: int  # B: R (block extent: CB page rows, NoC piece rows)
+    row_quantum: int  # B: Q (work-split unit rows, Q | R)
     index_depth: int
     window_depth: int
     x_rows_depth: int
@@ -96,8 +99,19 @@ def _split(grid, total_units):
     return num_cores, all_cores, tuple(assignment), max(n1, n2)
 
 
+def _busiest_core_rows(grid, num_tile_rows, R):
+    """Regime B balance metric: rows the busiest core selects with Q-row units (ceil(units/cores)*Q).
+
+    Ties go to the larger quantum (row ranges aligned to bigger row blocks).
+    """
+    total_units = num_tile_rows * (TILE_DIM // R)
+    return _split(grid, total_units)[3] * R
+
+
 @lru_cache(maxsize=None)
-def compute_plan(x_shape, idx_shape, e, grid, window_bytes) -> G6GatherPlan:
+def compute_plan(x_shape, idx_shape, e, grid, window_bytes, rows_per_group=None, row_quantum=None) -> G6GatherPlan:
+    """The frozen plan. `rows_per_group` / `row_quantum` force regime B's R / Q (tuning and bench
+    knobs); None = auto."""
     N, C, H, W = x_shape
     K = idx_shape[-1]
     assert window_bytes % 64 == 0, f"g6_gather: DRAM read window {window_bytes} must be a multiple of 64"
@@ -107,7 +121,6 @@ def compute_plan(x_shape, idx_shape, e, grid, window_bytes) -> G6GatherPlan:
     num_tile_rows = N * C * Ht
     if num_tile_rows * Wt >= 2**32 or num_tile_rows * Kt >= 2**32:
         raise ValueError("g6_gather: page id range exceeds uint32")
-    max_cores = grid[0] * grid[1]
     regime = select_regime(W, K, e, window_bytes)
 
     if regime == REGIME_WINDOW_LOOKUP:
@@ -122,20 +135,42 @@ def compute_plan(x_shape, idx_shape, e, grid, window_bytes) -> G6GatherPlan:
         x_rows_depth = 0
         footprint = spb * S * (INDEX_ELEM_BYTES * index_depth + window_bytes * window_depth)
         R = 0
+        Q = 0
     else:
         S = 0
         spb = 0
         R_min = max(1, window_bytes // (FACE_DIM * e))
-        candidates = [R for R in ROW_GROUP_CHOICES if R >= R_min and _footprint_b(R, W, K, e) <= L1_BUDGET]
-        if not candidates:
+        fits = [r for r in ROW_GROUP_CHOICES if r >= R_min and _footprint_b(r, W, K, e) <= L1_BUDGET]
+        if not fits:
             raise ValueError(
                 f"g6_gather: row group of {R_min} rows ({_footprint_b(R_min, W, K, e)} B) exceeds the L1 bound {L1_BUDGET} B"
             )
-        R = next((r for r in candidates if num_tile_rows * (TILE_DIM // r) >= max_cores), candidates[-1])
-        total_units = num_tile_rows * (TILE_DIM // R)
+        # Block extent R (CB page rows, NoC piece rows) and work quantum Q (balance) are separate
+        # knobs, Q | R. A whole-tile quantum implies a whole-tile group (R = Q = 32).
+        if rows_per_group is not None:
+            assert rows_per_group in fits, f"g6_gather: rows_per_group {rows_per_group} not in {fits}"
+        if rows_per_group == TILE_DIM:
+            q_choices = [TILE_DIM]
+        else:
+            q_choices = [q for q in fits if rows_per_group is None or q <= rows_per_group]
+        if row_quantum is not None:
+            assert row_quantum in q_choices, f"g6_gather: row_quantum {row_quantum} not in {q_choices}"
+            Q = row_quantum
+        else:
+            # The writer's per-row select is the critical path: minimize the busiest core's rows.
+            Q = min(q_choices, key=lambda q: (_busiest_core_rows(grid, num_tile_rows, q), -q))
+        if Q == TILE_DIM:
+            R = TILE_DIM
+        elif rows_per_group is not None:
+            R = rows_per_group
+        else:
+            R = max(r for r in fits if Q <= r <= min(FACE_DIM, MAX_ROWS_PER_GROUP))
+        total_units = num_tile_rows * (TILE_DIM // Q)
         num_cores, _, _, max_per_core = _split(grid, total_units)
-        index_depth = _effective_depth(INDEX_DEPTH, max_per_core)
-        x_rows_depth = _effective_depth(X_ROWS_DEPTH, max_per_core)
+        # Groups never cross an R-aligned row: a range of max_rows rows spans at most this many.
+        max_groups = -(-(max_per_core * Q) // R) + (1 if R > Q else 0)
+        index_depth = _effective_depth(INDEX_DEPTH, max_groups)
+        x_rows_depth = _effective_depth(X_ROWS_DEPTH, max_groups)
         window_depth = 0
         footprint = _footprint_b(R, W, K, e, index_depth, x_rows_depth)
 
@@ -149,6 +184,7 @@ def compute_plan(x_shape, idx_shape, e, grid, window_bytes) -> G6GatherPlan:
         segment_elems=S,
         segments_per_block=spb,
         rows_per_group=R,
+        row_quantum=Q,
         index_depth=index_depth,
         window_depth=window_depth,
         x_rows_depth=x_rows_depth,
@@ -212,6 +248,7 @@ def _build_program_descriptor(plan: G6GatherPlan, x, index, out) -> ttnn.Program
         plan.tensor_w_tiles,
         plan.tensor_k_tiles,
         plan.W,
+        plan.row_quantum,
     ]
     reader_ct = list(common_ct)
     reader_ct.extend(ttnn.TensorAccessorArgs(x).get_compile_time_args())
@@ -238,6 +275,7 @@ def _build_program_descriptor(plan: G6GatherPlan, x, index, out) -> ttnn.Program
         compile_time_args=writer_ct,
         runtime_args=writer_rt,
         config=ttnn.WriterConfigDescriptor(),
+        defines=[("G6_ABLATE_SELECT", "1")] if __import__("os").environ.get("G6_ABLATE_SELECT") else [],
     )
     return ttnn.ProgramDescriptor(kernels=[reader, writer], semaphores=[], cbs=cbs)
 

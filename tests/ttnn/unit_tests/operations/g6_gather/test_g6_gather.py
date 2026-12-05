@@ -177,3 +177,44 @@ def test_g6_gather_validation(device, case, expect_error):
         dim = 4
     with expect_error((ValueError, RuntimeError), ""):
         g6_gather(x, dim, idx)
+
+
+@pytest.mark.parametrize(
+    "dtype, rows_per_group, row_quantum",
+    [
+        (ttnn.float32, 1, 1),
+        (ttnn.float32, 8, 2),
+        (ttnn.float32, 16, 1),
+        (ttnn.float32, 32, 32),
+        (ttnn.bfloat16, 2, 2),
+        (ttnn.bfloat16, 16, 2),
+        (ttnn.bfloat16, 32, 32),
+    ],
+    ids=["fp32_R1_Q1", "fp32_R8_Q2", "fp32_R16_Q1", "fp32_R32", "bf16_R2_Q2", "bf16_R16_Q2", "bf16_R32"],
+)
+def test_g6_gather_row_group_knob(device, dtype, rows_per_group, row_quantum):
+    """Refinement 2: regime B's block extent R and work quantum Q are live knobs; every (R, Q) the plan
+    can pick stays bit-exact — short groups at range ends and R-boundaries (Q < R), the R <= 16 collapsed
+    column offset and the R = 32 two-half path of select_row_group — specials included."""
+    from ttnn.operations.g6_gather.g6_gather_program_descriptor import compute_plan, create_program_descriptor
+
+    x_shape, idx_shape = C3
+    x, index = make_inputs(x_shape, idx_shape, _TORCH[dtype], special=True)
+    x_dev, idx_dev = to_device(x, index, device, dtype)
+    auto = g6_gather_plan(x_dev, 3, idx_dev)
+    plan = compute_plan(
+        x_shape,
+        idx_shape,
+        auto.elem_bytes,
+        auto.grid,
+        auto.window_bytes,
+        rows_per_group=rows_per_group,
+        row_quantum=row_quantum,
+    )
+    assert plan.regime == "row_group_stream"
+    assert (plan.rows_per_group, plan.row_quantum) == (rows_per_group, row_quantum)
+    out = ttnn.allocate_tensor_on_device(
+        ttnn.Shape(list(idx_shape)), dtype, ttnn.TILE_LAYOUT, device, x_dev.memory_config()
+    )
+    out = ttnn.generic_op([x_dev, idx_dev, out], create_program_descriptor(plan, x_dev, idx_dev, out))
+    assert_bit_exact(out, reference(x, 3, index), idx_shape, dtype)

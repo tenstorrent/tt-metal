@@ -13,7 +13,7 @@ import torch
 import ttnn
 
 from ttnn.operations.g6_gather import g6_gather_plan
-from ttnn.operations.g6_gather.g6_gather_program_descriptor import create_program_descriptor
+from ttnn.operations.g6_gather.g6_gather_program_descriptor import compute_plan, create_program_descriptor
 
 CASES = {
     "c1_bf16": (((1, 1, 32, 2048), (1, 1, 32, 64)), ttnn.bfloat16, torch.bfloat16),
@@ -35,4 +35,25 @@ def test_bench(device, case):
         out = ttnn.allocate_tensor_on_device(ttnn.Shape(list(ks)), dt, ttnn.TILE_LAYOUT, device, x.memory_config())
         ttnn.generic_op([x, idx, out], create_program_descriptor(plan, x, idx, out))
     ttnn.synchronize_device(device)
-    print(f"PLAN {case}: {plan.regime} R={plan.rows_per_group} spb={plan.segments_per_block} cores={plan.num_cores}")
+    print(
+        f"PLAN {case}: {plan.regime} R={plan.rows_per_group} Q={plan.row_quantum} spb={plan.segments_per_block} cores={plan.num_cores}"
+    )
+
+
+@pytest.mark.parametrize("rows_per_group", [2, 4, 8, 16])
+@pytest.mark.parametrize("case", ["c3shape_bf16", "c3_fp32"])
+def test_bench_row_group(device, case, rows_per_group):
+    """Regime B block-extent sweep at the auto work quantum (Refinement 2 knob co-tuning)."""
+    (xs, ks), dt, tdt = CASES[case]
+    x = ttnn.from_torch(torch.randn(xs).to(tdt), dtype=dt, layout=ttnn.TILE_LAYOUT, device=device)
+    idx = ttnn.from_torch(
+        torch.randint(0, xs[-1], ks, dtype=torch.int32), dtype=ttnn.uint32, layout=ttnn.TILE_LAYOUT, device=device
+    )
+    auto = g6_gather_plan(x, 3, idx)
+    plan = compute_plan(xs, ks, auto.elem_bytes, auto.grid, auto.window_bytes, rows_per_group=rows_per_group)
+    out = ttnn.allocate_tensor_on_device(ttnn.Shape(list(ks)), dt, ttnn.TILE_LAYOUT, device, x.memory_config())
+    ttnn.generic_op([x, idx, out], create_program_descriptor(plan, x, idx, out))
+    ttnn.synchronize_device(device)
+    print(
+        f"PLAN {case}: R={plan.rows_per_group} Q={plan.row_quantum} units={plan.total_units} depth={plan.x_rows_depth}"
+    )
