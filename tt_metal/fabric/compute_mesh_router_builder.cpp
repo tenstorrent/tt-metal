@@ -395,7 +395,7 @@ std::unique_ptr<ComputeMeshRouterBuilder> ComputeMeshRouterBuilder::build(
                                                       ? static_cast<const InjectionPolicy&>(express_policy)
                                                       : static_cast<const InjectionPolicy&>(non_express_policy);
         const auto worker_channel_injects = [&](uint32_t vc) {
-            return builder_config::bubble_flow_control_enabled_on_vc(vc) && injection_policy.participates(vc) &&
+            return builder_config::bubble_flow_control_enabled_on_vc(vc, topology) && injection_policy.participates(vc) &&
                    injection_policy.worker_is_injection(vc);
         };
 
@@ -403,7 +403,7 @@ std::unique_ptr<ComputeMeshRouterBuilder> ComputeMeshRouterBuilder::build(
             uint32_t num_channels_in_vc = vc_shape.sender_counts[vc];
             // A policy answers whether a slot acquires a protected ring; whether that acquisition is
             // guarded is the separate question of which VCs realize bubble flow control.
-            auto vc_injection_flags = builder_config::bubble_flow_control_enabled_on_vc(vc)
+            auto vc_injection_flags = builder_config::bubble_flow_control_enabled_on_vc(vc, topology)
                                           ? compute_sender_channel_injection_flags(producer_slots, vc, injection_policy)
                                           : std::vector<bool>(producer_slots.sender_count(vc), false);
             if (vc == 0 && vc_shape.host_rdma_channel.has_value()) {

@@ -127,8 +127,7 @@ void validate(const LogicalGraph& graph, const WiringRules& rules, const Validat
     TT_THROW("fabric graph: {} validation problem(s):{}", problems.size(), all);
 }
 
-std::vector<std::string> first_level_ack_problems(
-    const LogicalGraph& graph, const RouterPredicate& vc0_first_level_ack) {
+std::vector<std::string> first_level_ack_problems(const LogicalGraph& graph, const RouterVcPredicate& first_level_ack) {
     std::vector<std::string> problems;
     for (const auto& e : graph.edges) {
         if (e.transport == Transport::Noc) {
@@ -136,25 +135,49 @@ std::vector<std::string> first_level_ack_problems(
         }
         const auto& sender = graph.channels[e.from];
         const auto& receiver = graph.channels[e.to];
-        if (sender.kind != ChannelKind::Sender || sender.vc != 0 || !vc0_first_level_ack(sender.router)) {
+        if (sender.kind != ChannelKind::Sender || !first_level_ack(sender.router, sender.vc)) {
             continue;
         }
         const auto& from = graph.routers[sender.router];
         const auto& to = graph.routers[receiver.router];
-        if (receiver.vc != 0) {
+        if (receiver.vc != sender.vc) {
             problems.push_back(fmt::format(
-                "{} VC0 {} waits for first-level ACKs but feeds {}'s VC{} receiver, which never sends them",
+                "{} VC{} {} waits for first-level ACKs but feeds {}'s VC{} receiver, which never sends them",
                 from.id,
+                sender.vc,
                 channel_name(sender),
                 to.id,
                 receiver.vc));
-        } else if (!vc0_first_level_ack(receiver.router)) {
+        } else if (!first_level_ack(receiver.router, receiver.vc)) {
             problems.push_back(fmt::format(
-                "{} VC0 {} waits for first-level ACKs but feeds {}, whose VC0 receiver doesn't send them",
+                "{} VC{} {} waits for first-level ACKs but feeds {}, whose VC{} receiver doesn't send them",
                 from.id,
+                sender.vc,
                 channel_name(sender),
-                to.id));
+                to.id,
+                receiver.vc));
         }
+    }
+    return problems;
+}
+
+std::vector<std::string> bubble_flow_control_ack_problems(
+    const LogicalGraph& graph,
+    const std::vector<bool>& enters_ring,
+    const RouterVcPredicate& runs_bubble_flow_control,
+    const RouterVcPredicate& first_level_ack) {
+    std::vector<std::string> problems;
+    for (ChannelIndex c = 0; c < graph.channels.size(); ++c) {
+        const auto& ch = graph.channels[c];
+        if (!enters_ring[c] || !runs_bubble_flow_control(ch.router, ch.vc) || first_level_ack(ch.router, ch.vc)) {
+            continue;
+        }
+        problems.push_back(fmt::format(
+            "{} VC{} {} enters a ring under bubble flow control, but VC{} has no first-level ACKs",
+            graph.routers[ch.router].id,
+            ch.vc,
+            channel_name(ch),
+            ch.vc));
     }
     return problems;
 }

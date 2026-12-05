@@ -219,17 +219,28 @@ GraphFabricBuildSession::GraphFabricBuildSession(FabricContext& fabric_context) 
     mark_ring_entries(channels, options, [&control_plane](const FabricNodeId& node) {
         return make_protected_ring_queries(control_plane, node);
     });
-    const auto vc0_first_level_ack = [&](RouterIndex r) {  // as the router builder decides it
+    // as the router builder decides them
+    const auto deadlock_avoidance = [&](RouterIndex r) {
         const auto& port = channels.logical.routers[r].port;
         return port.capability != EdgeCapability::INTERMESH &&
                fabric_context.need_deadlock_avoidance_support(
                    control_plane, port.node, control_plane.routing_direction_to_eth_direction(*port.direction));
     };
-    throw_if_any("first-level ACK", first_level_ack_problems(channels.logical, vc0_first_level_ack));
+    const auto runs_bubble_flow_control = [&](RouterIndex r, uint32_t vc) {
+        return deadlock_avoidance(r) && builder_config::bubble_flow_control_enabled_on_vc(vc, topology);
+    };
+    const auto first_level_ack = [&](RouterIndex r, uint32_t vc) {
+        return vc <= 1 && runs_bubble_flow_control(r, vc);  // ENABLE_FIRST_LEVEL_ACK_VC0 / _VC1
+    };
+    throw_if_any("first-level ACK", first_level_ack_problems(channels.logical, first_level_ack));
+    throw_if_any(
+        "bubble flow control ACKs",
+        bubble_flow_control_ack_problems(
+            channels.logical, channels.enters_ring, runs_bubble_flow_control, first_level_ack));
     const bool has_rings = topology == Topology::Ring || topology == Topology::Torus;
     throw_if_any(
         "bubble flow control", bubble_flow_control_problems(channels.logical, channels.enters_ring, [&](uint32_t vc) {
-            return has_rings && builder_config::bubble_flow_control_enabled_on_vc(vc);
+            return has_rings && builder_config::bubble_flow_control_enabled_on_vc(vc, topology);
         }));
 
     // physical: addresses from the stock allocator, then the legacy link pairings
