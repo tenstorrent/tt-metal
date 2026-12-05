@@ -32,3 +32,16 @@ Run 4842, 06:36 to about 06:55 PST 2026-12-05. No device job, no render, no tree
 
 ## Not done here
 - No closing receipt on o496 (its old Eros part runs in another task); progress recorded at 06:51 PST.
+
+## Cross-check with the chat's web clips (06:53 PST, rows already in pffur/)
+- Three-seed means at frames 0 1 2 3 4 5 6 8 12 16 24:
+  web ErosMax two passes 4+3 (em4) 1.06 1.67 1.67 1.76 1.71 1.63 1.46 1.48 1.81 1.89 1.90;
+  arm v1t 2p4 raw 1.11 1.00 1.12 1.10 1.33 1.20 1.35 1.56 1.79 1.83 2.01;
+  web ErosMax stream with the sharpen (sem) 1.14 1.92 1.92 2.10 2.00 1.83 1.80 1.74 1.82 1.88 2.10;
+  arm v1t sv sharpened 1.51 1.36 1.42 1.39 1.63 1.68 1.81 1.89 1.94 1.95 2.12;
+  web LightX2V (lx) 1.06 1.06 1.81 1.78 2.15 2.45 2.60 2.70 2.83 2.67 2.96.
+- From frame 8 on the web clips agree with the matching arms. At frames 1 to 5 the web clips read higher; every
+  web clip reads 1.06 at frame 0. Not explained here (page.json has no export settings): a follow-up in the hand-off.
+
+## Hand-off
+- result.json of run 4842 written about 06:55 PST: status done, the chat's answer in `message` (29 lines).
