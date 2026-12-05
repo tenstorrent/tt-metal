@@ -28,6 +28,7 @@ import torch.nn.functional as F
 import ttnn
 from models.demos.blackhole.qwen4_35b_a3b.reference import router_topk
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import experts_stock as es
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import moe_front as mf
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.hc_stock import (
     DTYPES,
     dm,
@@ -99,6 +100,11 @@ class BlockOpts:
     merge: str = "none"  # none | all (router|gate|up|scalar-gate in ONE matmul + slices)
     x_sharded: bool = False  # True: x already arrives in the matmul activation shard (the HC read emits it)
     gate_mode: str = "scale_out"  # scale_out: down output * sigmoid(s) ; scale_mid: (silu*up) * sigmoid(s), then down
+    fused_front: bool = (
+        False  # router + shared expert (+ x rows) as ONE program (ttnn/fused/moe_front); False = the stock chain
+    )
+    front_xrm: bool = True  # fused front: also write moe_compute's row-major x (False: the stock untilize stays)
+    front_partial: str = "bf16"  # fused front: dtype of the partial tiles the workers send (bf16 | fp32)
 
 
 def _fidelity(dtype_name: str, name: str | None = None):
@@ -187,6 +193,18 @@ class MoeBlock:
             mesh, ttnn.MathFidelity.HiFi4
         )  # softmax over 8 values: fp32 acc (bf16 dest: 0.012 abs error)
         self.last_routing = None
+        self.front = None  # the stock chain above stays built: it is the known-good fallback (``use_front`` switches)
+        if o.fused_front:
+            fo = mf.FrontOpts(
+                do_xrm=o.front_xrm,
+                router_dtype=o.router_dtype,
+                shared_dtype=o.shared_dtype,
+                partial_dtype=o.front_partial,
+                shared_fidelity=o.shared_fidelity,
+            )
+            weights = mf.upload_weights(mesh, w.router, w.sh_gate[a:b], w.sh_up[a:b], w.sh_sg, w.sh_down[:, a:b], fo)
+            self.front = mf.MoeFront(mesh, weights, experts.routing_l1, fo)
+        self.use_front = self.front is not None
 
     # --- pieces (each one timed alone by the bench)
     def reshard_x(self, x):
@@ -286,6 +304,8 @@ class MoeBlock:
     def block(self, x, keep_routing: bool = False, red=None):
         """x: [1,1,32,2048] TILE bf16 (DRAM or L1 interleaved).  -> the chip's partial [1,1,32,2048] bf16 DRAM.
         ``red`` given: skip the experts and add that persistent routed partial instead (times the overhead alone)."""
+        if self.use_front:
+            return self._block_fused(x, keep_routing, red)
         xs = x if self.opts.x_sharded else self.reshard_x(x)
         logits, g, u, s = self.projections(xs)
         r = self.route(logits)
@@ -307,6 +327,25 @@ class MoeBlock:
             ttnn.deallocate(t)
         if not self.opts.x_sharded:
             ttnn.deallocate(xs)
+        return out
+
+    def _block_fused(self, x, keep_routing: bool, red):
+        """The fused front: ONE program for router + shared (+ x rows); its outputs are persistent tensors (not deallocated)."""
+        f = self.front(x)
+        x_rows = f["x_rows"] if self.front.opts.do_xrm else self.x_rows(x)
+        r = dict(idx=f["idx"], scores=f["scores"], idx_l1=f["idx_l1"], scores_l1=f["scores_l1"])
+        own = ()
+        if red is None:
+            red = self.routed(x_rows, r)
+            own = (red,)
+        out = self.combine(red, f["shared"])
+        if keep_routing:
+            self.last_routing = (
+                ttnn.to_torch(r["idx"]).reshape(-1, self.geo.top_k).to(torch.int64),
+                ttnn.to_torch(r["scores"]).reshape(-1, self.geo.top_k).float(),
+            )
+        for t in own + (() if self.front.opts.do_xrm else (x_rows,)):
+            ttnn.deallocate(t)
         return out
 
 

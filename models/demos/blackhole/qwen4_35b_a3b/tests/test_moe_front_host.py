@@ -1,0 +1,340 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
+# SPDX-License-Identifier: Apache-2.0
+"""moe_front host tests (CPU only, no device): ``env -u TT_VISIBLE_DEVICES python -m pytest --noconftest <this file>``.
+The kernel header ``mf_topk8.h`` is compiled with g++ (-DMF_HOST) and driven through ctypes."""
+
+import ctypes
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+import torch
+
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused.moe_front import reference as ref
+
+KDIR = Path(__file__).resolve().parents[1] / "ttnn" / "fused" / "moe_front" / "kernels"
+
+
+@pytest.fixture(scope="module")
+def lib(tmp_path_factory):
+    gxx = shutil.which("g++")
+    if gxx is None:
+        pytest.skip("no g++")
+    so = tmp_path_factory.mktemp("mf") / "mf.so"
+    subprocess.run(
+        [
+            gxx,
+            "-std=c++17",
+            "-O1",
+            "-shared",
+            "-fPIC",
+            "-DMF_HOST",
+            "-Wall",
+            "-Werror",
+            str(KDIR / "mf_topk8_host.cpp"),
+            "-o",
+            str(so),
+        ],
+        check=True,
+    )
+    L = ctypes.CDLL(str(so))
+    L.mf_top8_softmax_256.argtypes = [ctypes.c_void_p] * 1 + [ctypes.c_uint32] + [ctypes.c_void_p] * 2
+    L.mf_top8_padded.argtypes = [ctypes.c_void_p] * 3
+    L.mf_bf16_key.argtypes = [ctypes.c_uint32]
+    L.mf_bf16_key.restype = ctypes.c_uint32
+    L.mf_ratio_bf16.argtypes = [ctypes.c_uint32, ctypes.c_uint32]
+    L.mf_ratio_bf16.restype = ctypes.c_uint32
+    L.mf_exp_neg_q24.argtypes = [ctypes.c_uint32]
+    L.mf_exp_neg_q24.restype = ctypes.c_uint32
+    return L
+
+
+def run_kernel(lib, logits):
+    lg = logits.to(torch.bfloat16).contiguous()
+    n = lg.shape[0]
+    bits = lg.view(torch.int16).contiguous()
+    ids = torch.zeros(n, 8, dtype=torch.int16)
+    sc = torch.zeros(n, 8, dtype=torch.int16)
+    lib.mf_top8_softmax_256(bits.data_ptr(), n, ids.data_ptr(), sc.data_ptr())
+    return ids.to(torch.int32) & 0xFFFF, sc.view(torch.bfloat16)
+
+
+def check_scores(sc, rsc):
+    """scores >= 1e-4: within 1 bf16 ulp; below: absolute 1e-6 (the Q24 fixed point flushes < 2^-24; they are < 1e-4 of
+    the dominant weight, far under the bf16 resolution of the weighted expert sum)."""
+    big = rsc.float() >= 1e-4
+    d = ulp_diff(sc, rsc)
+    assert int(d[big].max()) <= 1, f"max ulp diff {int(d[big].max())}"
+    assert float((sc.float() - rsc.float()).abs()[~big].max() if (~big).any() else 0.0) <= 1e-6
+    return float((d[big] == 0).float().mean())
+
+
+def ulp_diff(a, b):
+    ai = a.view(torch.int16).to(torch.int32)
+    bi = b.view(torch.int16).to(torch.int32)
+    return (ai - bi).abs()
+
+
+def test_key_transform_orders_all_bf16(lib):
+    allb = torch.arange(0, 65536, dtype=torch.int32).to(torch.int16).view(torch.bfloat16)
+    finite = torch.isfinite(allb.float())
+    keys = torch.tensor([lib.mf_bf16_key(int(b) & 0xFFFF) for b in range(65536)])
+    assert torch.equal(keys, ref.order_key(allb).to(torch.int64))
+    f = allb.float()[finite]
+    k = keys[finite]
+    order = torch.argsort(k)
+    fs = f[order]
+    assert bool((fs[1:] >= fs[:-1]).all())  # key order == float order (-0 < +0 included as equal floats)
+    nz = torch.tensor([lib.mf_bf16_key(0x8000), lib.mf_bf16_key(0x0000)])
+    assert nz[0] < nz[1]  # -0 sorts below +0
+
+
+@pytest.mark.parametrize("scale", [0.05, 1.0, 4.0, 30.0])
+def test_top8_ids_exact_and_scores_within_one_ulp(lib, scale):
+    g = torch.Generator().manual_seed(int(scale * 100))
+    logits = (torch.randn(512, 256, generator=g) * scale).to(torch.bfloat16)
+    ids, sc = run_kernel(lib, logits)
+    rid, rsc = ref.router_top8(logits)
+    assert torch.equal(ids, rid.to(torch.int32))
+    assert check_scores(sc, rsc) > 0.97
+
+
+def test_top8_ties_lower_id_first(lib):
+    logits = torch.zeros(4, 256, dtype=torch.bfloat16)
+    logits[0, :] = 1.0  # all tied -> ids 0..7
+    logits[1, 200:220] = 3.0  # 20 tied -> 200..207
+    logits[2, ::2] = 2.0
+    logits[2, 255] = 2.0  # 129 tied on the boundary -> 0,2,4,...,14
+    logits[3, 10] = -0.0
+    logits[3, 11] = 0.0  # +0 above -0, both above the all-negative rest
+    logits[3, :10] = -1.0
+    logits[3, 12:] = -1.0
+    ids, sc = run_kernel(lib, logits)
+    rid, rsc = ref.router_top8(logits)
+    assert torch.equal(ids, rid.to(torch.int32))
+    assert ids[0].tolist() == list(range(8))
+    assert ids[1].tolist() == list(range(200, 208))
+    assert ids[2].tolist() == list(range(0, 16, 2))
+    assert ids[3, :2].tolist() == [11, 10]
+    check_scores(sc, rsc)
+    assert torch.allclose(sc[0].float(), torch.full((8,), 0.125), atol=1e-6)  # uniform
+
+
+def test_top8_extreme_logits(lib):
+    logits = torch.randn(32, 256).to(torch.bfloat16)
+    logits[0, 5] = 1000.0  # one dominant expert: score ~1, the rest ~0
+    logits[1, :] = -3000.0
+    logits[1, 77] = -2999.0
+    logits[2, :8] = torch.tensor([60.0, 40.0, 20.0, 10.0, 5.0, 1.0, 0.0, -1.0])
+    ids, sc = run_kernel(lib, logits)
+    rid, rsc = ref.router_top8(logits)
+    assert torch.equal(ids, rid.to(torch.int32))
+    assert float(sc[0, 0]) == 1.0
+    check_scores(sc[1:], rsc[1:])
+
+
+def test_ratio_and_exp_primitives(lib):
+    for d in (0, 1, 4096, 8192, 40960, 24 << 12, 1 << 20):
+        want = 2**24 * torch.exp(torch.tensor(-min(d, 24 << 12) / 4096.0, dtype=torch.float64)).item()
+        got = lib.mf_exp_neg_q24(d)
+        assert abs(got - want) <= max(4.0, 3e-4 * want), (d, got, want)
+    g = torch.Generator().manual_seed(1)
+    for _ in range(2000):
+        S = int(torch.randint(2**24, 2**27, (1,), generator=g))
+        e = int(torch.randint(1, S + 1, (1,), generator=g))
+        got = lib.mf_ratio_bf16(e, S)
+        want = torch.tensor([e / S], dtype=torch.float32).to(torch.bfloat16).view(torch.int16).item() & 0xFFFF
+        assert abs(got - want) <= 1, (e, S, got, want)
+    assert lib.mf_ratio_bf16(0, 12345) == 0
+    assert lib.mf_ratio_bf16(777, 777) == 0x3F80  # 1.0
+
+
+def test_reference_matches_oracle_router():
+    from models.demos.blackhole.qwen4_35b_a3b.reference import router_topk
+
+    g = torch.Generator().manual_seed(3)
+    logits = (torch.randn(32, 256, generator=g) * 3).to(torch.bfloat16)
+    want, widx = router_topk(logits.float(), 8, True)
+    ids, sc = ref.router_top8(logits)
+    # torch.topk's tie order is unspecified (equal bf16 logits): compare the selected VALUES, and the scores by rank
+    assert torch.equal(torch.gather(logits, -1, ids), torch.gather(logits, -1, widx).to(torch.bfloat16))
+    assert torch.allclose(sc.float(), want.float(), atol=2e-3)
+
+
+def test_stream_routing_format():
+    idx = torch.tensor([[64, 65, 200, 1, 2, 3, 4, 5], [127, 64, 9, 8, 7, 6, 5, 4]])
+    sc = torch.full((2, 8), 0.125).to(torch.bfloat16)
+    ids, S = ref.stream_routing(64, 64, idx, sc)
+    assert ids.shape == (1, 128) and ids[0, 0] == 3
+    assert ids[0, 1:4].tolist() == [0, 1, 63]
+    assert S.shape == (64, 2) and float(S[63, 1]) == 0.125 and float(S[63, 0]) == 0.0
+    ids0, S0 = ref.stream_routing(64, 64, torch.zeros(2, 8, dtype=torch.long), sc)
+    assert ids0[0, 0] == 1 and ids0[0, 1] == 0 and float(S0.abs().sum()) == 0.0
+
+
+def test_padded_slot_layout_matches_contiguous(lib):
+    """The token workers read 8 slots of 80 B (64 B logits + 16 B flag tail): same ids / scores as the contiguous row."""
+    g = torch.Generator().manual_seed(9)
+    logits = (torch.randn(16, 256, generator=g) * 2).to(torch.bfloat16)
+    ids, sc = run_kernel(lib, logits)
+    for t in range(16):
+        pad = torch.full((8, 40), 0x7FFF, dtype=torch.int16)  # tail garbage must never be read
+        pad[:, :32] = logits[t].view(torch.int16).reshape(8, 32)
+        pad = pad.contiguous()
+        i2 = torch.zeros(8, dtype=torch.int16)
+        s2 = torch.zeros(8, dtype=torch.int16)
+        lib.mf_top8_padded(pad.data_ptr(), i2.data_ptr(), s2.data_ptr())
+        assert torch.equal(i2.to(torch.int32) & 0xFFFF, ids[t])
+        assert torch.equal(s2, sc[t].view(torch.int16))
+
+
+# ---------------------------------------------------------------- weight layouts + the kernels' indexing, emulated in torch
+
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import moe_front as mf  # noqa: E402
+
+
+def _tile(tensor, page):
+    """Page `page` (32 rows) of a [pages * 32, 32] tensor: what ``noc.async_read(..., {.page_id = page})`` returns."""
+    return tensor[page * 32 : (page + 1) * 32]
+
+
+def emulate_front(x, router, sh_gate, sh_up, sh_sg, sh_down):
+    """The dataflow of mf_worker_* / mf_red_* / mf_g_* on host, with the kernels' page indexing (c * 8 + n for the router,
+    c * 13 + [0..8] gate / up / scalar gate, c * 13 + 9 + k down) and bf16 rounding where the device packs bf16."""
+    wr = mf.prepare_router_weights(router)
+    ws = mf.prepare_shared_weights(sh_gate, sh_up, sh_sg, sh_down)
+    bf = lambda t: t.to(torch.bfloat16).float()  # noqa: E731
+    partial = torch.zeros(mf.NT, mf.WORKERS, 32, 32)  # [reducer n][worker c] = the page worker c sends to reducer n
+    for c in range(mf.WORKERS):
+        xc = x[:, 32 * c : 32 * (c + 1)]  # the worker's x tile (K tile c)
+        for n in range(mf.NR):
+            partial[n, c] = bf(xc @ _tile(wr, c * mf.NR + n))
+        for n in range(mf.NS):
+            partial[mf.NR + n, c] = bf(xc @ _tile(ws, c * mf.WS_PER_WORKER + n))
+    red = bf(partial.sum(1))  # reducers: fp32 sum of the 64 partials, one bf16 rounding
+    logits = torch.cat([red[n] for n in range(mf.NR)], dim=1)  # token t, experts 32 n + j
+    gate, up = red[mf.NR : mf.NR + mf.NG], red[mf.NR + mf.NG : mf.NR + mf.NG + mf.NU]
+    sg = red[mf.NR + mf.NG + mf.NU]
+    mid = [bf(torch.nn.functional.silu(gate[n]) * up[n]) for n in range(mf.NG)]
+    gatev = bf(torch.sigmoid(sg))
+    shared = torch.zeros(32, mf.HIDDEN)
+    for c in range(mf.WORKERS):
+        dn = bf(sum(mid[k] @ _tile(ws, c * mf.WS_PER_WORKER + mf.NS + k) for k in range(mf.NDN)))
+        shared[:, 32 * c : 32 * (c + 1)] = bf(dn * gatev[:, :1])
+    return logits, shared
+
+
+def test_prepared_weights_and_kernel_indexing_reproduce_the_front():
+    g = torch.Generator().manual_seed(5)
+    x = torch.randn(32, 2048, generator=g).to(torch.bfloat16).float()
+    r = (torch.randn(256, 2048, generator=g) * 2048**-0.5).to(torch.bfloat16).float()
+    sg_, su_ = [(torch.randn(128, 2048, generator=g) * 2048**-0.5).to(torch.bfloat16).float() for _ in range(2)]
+    sgate = (torch.randn(1, 2048, generator=g) * 2048**-0.5).to(torch.bfloat16).float()
+    sdown = (torch.randn(2048, 128, generator=g) * 128**-0.5).to(torch.bfloat16).float()
+    logits, shared = emulate_front(x, r, sg_, su_, sgate, sdown)
+    want_logits = x @ r.T
+    assert torch.allclose(logits, want_logits, atol=2e-2, rtol=2e-2)
+    ids, _ = ref.router_top8(logits)
+    wid, _ = ref.router_top8(want_logits)
+    agree = float((torch.sort(ids, -1).values == torch.sort(wid, -1).values).all(-1).float().mean())
+    assert agree >= 0.8, agree  # a layout bug gives ~0; bf16 partial rounding flips only near-ties
+    mid = torch.nn.functional.silu(x @ sg_.T) * (x @ su_.T)
+    want_shared = (mid @ sdown.T) * torch.sigmoid(x @ sgate.T)
+    err = (shared - want_shared).norm() / want_shared.norm()
+    assert err < 2e-2, float(err)
+
+
+def test_weight_layout_shapes_and_validation():
+    assert mf.prepare_router_weights(torch.zeros(256, 2048)).shape == (64 * 8 * 32, 32)
+    ws = mf.prepare_shared_weights(
+        torch.zeros(128, 2048), torch.zeros(128, 2048), torch.zeros(1, 2048), torch.zeros(2048, 128)
+    )
+    assert ws.shape == (64 * 13 * 32, 32)
+    with pytest.raises(ValueError):  # allow-pytest.raises: host tests run with --noconftest (no fixtures)
+        mf.prepare_router_weights(torch.zeros(255, 2048))
+    with pytest.raises(ValueError):  # allow-pytest.raises: host tests run with --noconftest (no fixtures)
+        mf.prepare_shared_weights(
+            torch.zeros(128, 2048), torch.zeros(128, 2048), torch.zeros(2048, 1), torch.zeros(2048, 128)
+        )
+    with pytest.raises(ValueError):  # allow-pytest.raises: host tests run with --noconftest (no fixtures)
+        mf.FrontOpts(part_chunk=7)
+    with pytest.raises(ValueError):  # allow-pytest.raises: host tests run with --noconftest (no fixtures)
+        mf.FrontOpts(routing_format="nope")
+
+
+def _noc(grid=(11, 10)):
+    return {(x, y): ((x + 1) if x <= 6 else (x + 3), y + 2) for x in range(grid[0]) for y in range(grid[1])}
+
+
+def test_layout_roles_and_rectangle():
+    lay = mf.Layout(_noc(), (10, 9))
+    assert (
+        len(lay.workers) == 64 and len(lay.reducers) == 17 and len(set(lay.workers + lay.reducers + [lay.gather])) == 82
+    )
+    assert lay.rect == (1, 2, 7, 11) and len(lay.token_workers) == 32
+    assert all(r[0] >= 7 for r in lay.reducers) and lay.gather[0] >= 7
+    broken = _noc()
+    broken[(3, 5)] = (50, 50)  # a gap inside the worker block
+    with pytest.raises(RuntimeError):  # allow-pytest.raises: host tests run with --noconftest (no fixtures)
+        mf.Layout(broken, (10, 9))
+    with pytest.raises(RuntimeError):  # allow-pytest.raises: host tests run with --noconftest (no fixtures)
+        mf.Layout(_noc(), (7, 3))  # drain inside a role
+
+
+def test_cb_ledger_balanced():
+    """Every CB of the deadlock review (F1F2_DESIGN.md s3): pages pushed == pages popped, nothing reserved above capacity."""
+    nt, nr = mf.NT, mf.NR
+    ledger = {  # name: (capacity pages, [(kernel, op, pages) per use])
+        "x": (1, [("dm", "push", 1), ("compute", "pop", 1)]),
+        "q": (
+            nt,
+            [
+                ("compute", "push", 8),
+                ("compute", "push", 8),
+                ("compute", "push", 1),
+                ("dm", "pop", 8),
+                ("dm", "pop", 8),
+                ("dm", "pop", 1),
+            ],
+        ),
+        "wr": (nr, [("weights", "push", nr), ("compute", "pop", nr)]),
+        "ws": (mf.NS, [("weights", "push", mf.NS), ("compute", "pop", mf.NS)]),
+        "wdn": (mf.NDN, [("weights", "push", mf.NDN), ("compute", "pop", mf.NDN)]),
+        "mid": (mf.MID_PAGES, [("dm", "push", mf.MID_PAGES), ("compute", "pop", mf.MID_PAGES)]),
+        "dn": (1, [("compute", "push", 1), ("compute", "pop", 1)]),
+        "out": (1, [("compute", "push", 1), ("dm", "pop", 1)]),
+        "part": (mf.WORKERS, [("red_reader", "push", mf.WORKERS), ("red_compute", "pop", mf.WORKERS)]),
+        "rs": (1, [("red_compute", "push", 1), ("red_writer", "pop", 1)]),
+        "gin": (mf.NS, [("g_reader", "push", mf.NS), ("g_compute", "pop", mf.NS)]),
+        "gout": (mf.MID_PAGES, [("g_compute", "push", mf.MID_PAGES), ("g_writer", "pop", mf.MID_PAGES)]),
+    }
+    for name, (cap, uses) in ledger.items():
+        pushed = sum(p for _k, op, p in uses if op == "push")
+        popped = sum(p for _k, op, p in uses if op == "pop")
+        assert pushed == popped, name
+        assert all(p <= cap for _k, _op, p in uses), name
+        assert pushed <= cap or name == "q", name  # q is a ring: 17 pages, used once
+
+
+# ---------------------------------------------------------------- JIT compile + plan checks on the mock device (own process)
+
+import os  # noqa: E402
+import sys  # noqa: E402
+
+MOCK_SCRIPT = Path(__file__).resolve().parent / "perf" / "moefront" / "mock_compile.py"
+MOCK_DESC = Path(
+    "/home/ttuser/ssinghal/main/tt-metal/tt_metal/third_party/umd/descriptors/cluster_descriptor_examples/blackhole_P150.yaml"
+)
+
+
+@pytest.mark.skipif(not MOCK_DESC.is_file(), reason="mock cluster descriptor not available")
+@pytest.mark.parametrize("flags", [[], ["do_shared=0", "do_xrm=0"], ["do_topk=0", "do_dbg=1"], ["partial_dtype=fp32"]])
+def test_kernels_compile_and_plan_is_consistent_on_the_mock_device(flags):
+    """All kernels JIT-compile and link; kernel / CB / runtime-arg / role consistency (mock_compile.check_plan).  No hardware."""
+    env = {k: v for k, v in os.environ.items() if k != "TT_VISIBLE_DEVICES"}
+    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[5]) + os.pathsep + env.get("PYTHONPATH", "")
+    r = subprocess.run([sys.executable, str(MOCK_SCRIPT), *flags], env=env, capture_output=True, text=True, timeout=900)
+    out = r.stdout + r.stderr
+    assert "PLAN PROBLEM" not in out, [ln for ln in out.splitlines() if "PLAN PROBLEM" in ln]
+    assert "COMPILED" in out, out[-3000:]
