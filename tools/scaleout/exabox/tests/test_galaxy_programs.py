@@ -85,21 +85,6 @@ class GalaxyPrograms(unittest.TestCase):
         self.assertEqual(nc.classify([first, [((0, 1), 2.5), ((3, 4), 7.0)], list(first)]), "transient")
         self.assertEqual(nc.classify([first, [], []]), "read-path")
 
-    def test_fault_cut_by_tray(self):
-        import load_line as ll
-
-        with tempfile.TemporaryDirectory() as d:
-            tel, faults = os.path.join(d, "c8.txt"), os.path.join(d, "fault_times.tsv")
-            with open(tel, "w") as f:
-                for t in (100, 110, 120):
-                    for b in ("0000:01:00.0", "0000:41:00.0", "0000:c1:00.0"):
-                        f.write(f"{t} {b} 50000 100000000\n")
-            with open(faults, "w") as f:
-                f.write("115\tTRAY DOWN tray 2 lost\n118\tHANG all_gather\n")
-            first, box = ll.fault_cut(tel, faults)
-        self.assertEqual(first, {"0000:41:00.0": 115.0, "0000:01:00.0": 118.0, "0000:c1:00.0": 118.0})
-        self.assertEqual(box, 115.0)
-
     def test_probe_target_bdf_keeps_the_bus(self):
         import exalens_probe as ep
 

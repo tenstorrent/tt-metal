@@ -405,8 +405,7 @@ the run before any stage (`tiers.stage_config`):
   readbacks); a chip that fails a chip-local part is not one, and a part that fails otherwise keeps `busbar_<name>`.
 - `busbar_parts`: `smoke`, `plain` or `full` (the tier's own mode when `--heavy-s`, `--heavy-n`, `--heavy-x-s`, `--burst-gap-ms` or `--trays` set its knobs from the command line), instead of `busbar_steps`: the tier's steps become the five parts of
   `tiers.parts_plan` for that mode (`qb`, `mix`, `step`, `heavy`, `code`); or an object of that `mode` and
-  `tiers.PART_KNOBS` (lengths, ops, trays, order with the hook steps' bare names and their `hook_s` seconds, and the load
-  top-up's `pre_ramp_s`, `pre_warm_s`, `topup_telem` and `topup_limits` for `mix` and `heavy`, which `chunk_load.py` runs only with `FLEET_TOPUP=1`). Each part step writes
+  `tiers.PART_KNOBS` (lengths, ops, trays, order with the hook steps' bare names and their `hook_s` seconds). Each part step writes
   `busbar_<name>.json` (`ok`, `hung`, `link_fault`, `fails`) before its `after` hook call.
 - `smoke`: `true` (also set by a `busbar_parts` mode of `smoke`) shortens a run to seconds without dropping a code
   path: the tier's pre-test resets become its first one and the retest is not run (the end reset stays), each bus-bar

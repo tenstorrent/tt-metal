@@ -319,10 +319,6 @@ class TestStageConfig(unittest.TestCase):
             {"shape": "h3-replay"},
             {"order": "pv", "hook_s": {"PV": 240}},  # a typo would make pv a 0 s step
             {"hook_s": {"pv": 240}},
-            {"pre_ramp_s": -1},
-            {"topup_telem": "t.txt", "pre_ramp_s": 30},  # the limits file is missing
-            {"topup_telem": "t.txt", "topup_limits": "l.txt"},  # no pre-ramp to measure
-            {"pre_warm_s": 30},  # the warm-up belongs to a pre-ramp
         ):
             with self.subTest(bad), self.assertRaises(ValueError):
                 parts_plan("plain", **bad)

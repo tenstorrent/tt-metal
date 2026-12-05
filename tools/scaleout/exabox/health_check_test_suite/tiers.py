@@ -187,16 +187,6 @@ PART_KNOBS = {
     "qb_n": (int, "qb: clock-checked quiet + burst cycles (2)"),
     "shape": (str, "mix: a tray-drop load shape (galaxy/drop_shapes.py); needs trays"),
     "shape_tray": (int, "mix: the tray shape aims at (2)"),
-    "pre_ramp_s": (
-        int,
-        "mix, heavy: seconds of full load before the first chunk, measured for the top-up, not counted (0: none)",
-    ),
-    "pre_warm_s": (int, "mix, heavy: more full load after the top-up is set, before the first chunk (0)"),
-    "topup_telem": (
-        str,
-        "mix, heavy: the C8 telemetry file the load top-up reads over the pre-ramp; needs topup_limits",
-    ),
-    "topup_limits": (str, "mix, heavy: the C8 limits file the load top-up reads (read only); needs topup_telem"),
     "hook_s": (dict, "each hook:<name> step's length in seconds, by name (0 if unset)"),
 }
 _NAME = re.compile(r"[A-Za-z0-9_]+")
@@ -217,8 +207,6 @@ def _knobs(over: dict) -> dict:
         ("gap_ms", 0),
         ("long_min", 1),
         ("qb_n", 1),
-        ("pre_ramp_s", 0),
-        ("pre_warm_s", 0),
     ):
         if k in ov and ov[k] < lo:
             raise ValueError(f"{k}: at least {lo} (got {ov[k]})")
@@ -231,10 +219,6 @@ def _knobs(over: dict) -> dict:
             ov[k] = ov[k].replace(" ", "").strip(",")
             if not ov[k] and k != "x_ops":
                 raise ValueError(f"{k}: empty")
-    if ("topup_telem" in ov) != ("topup_limits" in ov) or ("topup_telem" in ov and not ov.get("pre_ramp_s")):
-        raise ValueError("topup_telem and topup_limits come together and need a pre_ramp_s above 0")
-    if ov.get("pre_warm_s") and not ov.get("pre_ramp_s"):
-        raise ValueError("pre_warm_s is the warm-up of the pre-ramp: it needs a pre_ramp_s above 0")
     if "shape" in ov and "trays" not in ov:
         raise ValueError("shape runs parts on some trays only: it needs trays")
     if "trays" in ov and not all(t in ("1", "2", "3", "4") for t in ov["trays"].split(",")):
@@ -293,11 +277,6 @@ def parts_plan(mode: str, **over) -> tuple[Step, ...]:
     )
     env = {"TT_MM_THROTTLE_PERF": str(ov["mm_throttle"])} if "mm_throttle" in ov else None
     on_trays = ("--trays", ov["trays"]) if "trays" in ov else ()
-    pre = (ov.get("pre_ramp_s", 0), ov.get("pre_warm_s", 0))
-    # the load top-up retune of the pre-ramp: chunk_load.py runs it only with FLEET_TOPUP=1 in its environment
-    topup = (("--pre-ramp-s", str(pre[0]), "--pre-warm-s", str(pre[1])) if any(pre) else ()) + (
-        ("--topup-telem", ov["topup_telem"], "--topup-limits", ov["topup_limits"]) if "topup_telem" in ov else ()
-    )
     shape = ("--shape", ov["shape"], "--shape-tray", str(ov.get("shape_tray", 2))) if "shape" in ov else ()
     burst = (
         "--heavy",
@@ -323,7 +302,7 @@ def parts_plan(mode: str, **over) -> tuple[Step, ...]:
         return ("ub0_repro.py", "--load", "ub0", *burst, *extra, *quiet, *out)
 
     mins = ",".join(f"{c / 60:g}" for c in chunks)
-    mix = ("chunk_load.py", "--chunk-min", mins, *load("heavy,h3,mm,sfpu,dram,pcie"), *on_trays, *shape, *topup)
+    mix = ("chunk_load.py", "--chunk-min", mins, *load("heavy,h3,mm,sfpu,dram,pcie"), *on_trays, *shape)
     mix += ("--heavy-check-each", "1", "--heavy-cols-rotate", "512,511", "--rw-after", "1", "--rw-s", str(s(15)))
     mix += ("--rw-wall-s", str(rw), "--dbi-wall-s", str(dbi), "--l1-wall-s", str(l1), *(("--l1-full",) if full else ()))
     mix += ("--noc-wall-s", str(noc), "--rf-wall-s", str(rf), *rows)
@@ -333,7 +312,6 @@ def parts_plan(mode: str, **over) -> tuple[Step, ...]:
         f"{hv / 60:g}",
         *load("heavy"),
         *on_trays,
-        *topup,
         "--heavy",
         ops,
         "--sfpu-par",
@@ -345,9 +323,9 @@ def parts_plan(mode: str, **over) -> tuple[Step, ...]:
     q = 1 if mode == "smoke" else 10
     by = {
         "qb": Step("qb", q, "part", qn * (qq + qb), env, ub0(qq, qb, "--numeric-every", "-1", "--cycles", str(qn))),
-        "mix": Step("mix", q, "part", sum(pre) + sum(chunks) + gap * len(chunks) + rw + dbi + l1 + noc + rf, env, mix),
+        "mix": Step("mix", q, "part", sum(chunks) + gap * len(chunks) + rw + dbi + l1 + noc + rf, env, mix),
         "step": Step("step", q, "part", sq + sb, env, ub0(sq, sb, "--numeric-every", "500")),
-        "heavy": Step("heavy", q, "part", sum(pre) + hv + gap, env, heavy),
+        "heavy": Step("heavy", q, "part", hv + gap, env, heavy),
         "code": Step("code", q, "part", code + 25, argv=codes),
     }
     order = ov["order"].split(",") if "order" in ov else PARTS
