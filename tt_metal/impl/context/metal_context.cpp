@@ -39,6 +39,7 @@
 #include "debug/noc_debugging.hpp"
 #include "dispatch/topology.hpp"
 #include "dispatch/dispatch_core_common.hpp"
+#include "profiler/host_capture.hpp"
 #include "profiler/profiler_state_manager.hpp"
 #include <experimental/fabric/control_plane.hpp>
 #include <experimental/mock_device/mock_device.hpp>
@@ -362,7 +363,7 @@ void MetalContext::teardown() {
         dprint_server_.reset();
     }
 
-    if (!get_cluster().is_mock_or_emulated()) {
+    if (watcher_server_) {
         watcher_server_->detach_devices();
     }
     watcher_server_.reset();
@@ -376,6 +377,7 @@ void MetalContext::teardown() {
     if (profiler_state_manager_) {
         profiler_state_manager_.reset();
     }
+    host_capture::release(*this);
 
     teardown_dispatch_state();
 

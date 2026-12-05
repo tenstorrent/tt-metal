@@ -150,10 +150,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #endif
     // Every thread opens both zones even when it has no work here: the rendezvous waits for all four.
     // compute_kernel_hw_startup work: production runs it before the op's init, so it stays out of INIT.
-    if constexpr (!unpack_to_dest)
-    {
-        _llk_math_srcAB_hw_configure_<is_fp32_dest_acc_en>(static_cast<DataFormat>(formats.math), static_cast<DataFormat>(formats.math));
-    }
+    // llk_math_hw_configure runs for every form, unpack-to-DEST included.
+    _llk_math_srcAB_hw_configure_<is_fp32_dest_acc_en>(static_cast<DataFormat>(formats.math), static_cast<DataFormat>(formats.math));
     {
         START_PERF_MEASURE("INIT")
         if constexpr (!unpack_to_dest)

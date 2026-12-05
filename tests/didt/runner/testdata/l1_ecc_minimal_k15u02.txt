@@ -1,0 +1,11 @@
+2026-11-27 19:43:42.604 | critical |          Always | TT_THROW: Chip 9 core 11-7: BRISC halted on an L1 double-bit error at bank 31 row 13 (L1 0x1bf0) (program 0, L1 DBE count 1, L1 SBE count 2, ECC_CTRL 0x100203). Reopening the device releases it. (assert.hpp:104)
+E       RuntimeError: TT_THROW @ /home/local-syseng/mbezulj/tt-metal-pr67629/tt_metal/impl/debug/l1_ecc_halt.cpp:101: tt::exception
+E       info:
+E       Chip 9 core 11-7: BRISC halted on an L1 double-bit error at bank 31 row 13 (L1 0x1bf0) (program 0, L1 DBE count 1, L1 SBE count 2, ECC_CTRL 0x100203). Reopening the device releases it.
+E       backtrace:
+=========================== short test summary info ============================
+FAILED tests/didt/test_minimal_matmul.py::test_minimal_matmul[blackhole-bf16_HiFi2-galaxy] - RuntimeError: TT_THROW @ /home/local-syseng/mbezulj/tt-metal-pr67629/tt_metal/impl/debug/l1_ecc_halt.cpp:101: tt::exception
+info:
+Chip 9 core 11-7: BRISC halted on an L1 double-bit error at bank 31 row 13 (L1 0x1bf0) (program 0, L1 DBE count 1, L1 SBE count 2, ECC_CTRL 0x100203). Reopening the device releases it.
+backtrace:
+========================= 1 failed in 84.29s (0:01:24) =========================

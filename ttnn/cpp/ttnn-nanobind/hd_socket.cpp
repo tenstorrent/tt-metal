@@ -91,6 +91,64 @@ void py_module_types(nb::module_& mod) {
                     h2d_mode (H2DMode, optional): Transfer mode. Defaults to ``HOST_PUSH``.
             )doc")
         .def(
+            "__init__",
+            [](tt::tt_metal::distributed::H2DSocket* self,
+               tt::tt_metal::distributed::MeshDevice& mesh_device,
+               const tt::tt_metal::distributed::MeshCoreCoord& recv_core,
+               uint32_t fifo_size,
+               const ttnn::Tensor& l1_tensor,
+               uint32_t l1_offset,
+               tt::tt_metal::distributed::H2DMode h2d_mode) {
+                new (self) tt::tt_metal::distributed::H2DSocket(
+                    mesh_device, recv_core, fifo_size, l1_tensor.mesh_buffer(), l1_offset, h2d_mode);
+            },
+            nb::arg("mesh_device"),
+            nb::arg("recv_core"),
+            nb::arg("fifo_size"),
+            nb::arg("l1_tensor"),
+            nb::arg("l1_offset") = 0,
+            nb::arg("h2d_mode") = tt::tt_metal::distributed::H2DMode::HOST_PUSH,
+            // The socket keeps the tensor, and so its L1, alive.
+            nb::keep_alive<1, 5>(),
+            R"doc(
+                Construct an H2DSocket for a Tensix receiver inside a device tensor's L1.
+
+                Behaves as the standard constructor, except that the socket takes
+                ``H2DSocket.required_l1_size(mesh_device, fifo_size, h2d_mode)`` bytes at ``l1_offset`` of the
+                tensor's shard on recv_core: its config buffer at the start and, in HOST_PUSH, its data FIFO at the
+                next PCIe-aligned address. Nothing is allocated on the device, so one tensor can hold sockets on
+                several chips of the mesh, and sockets of either direction side by side on one core at different
+                offsets.
+
+                ``l1_tensor`` must be a sharded L1 tensor on ``mesh_device`` with a shard on recv_core's core,
+                allocated in lockstep or per core; ``ttnn.allocate_tensor_on_device`` with a one-core
+                ``HEIGHT_SHARDED`` L1 memory config reserves one. The socket holds the tensor; do not deallocate it
+                while the socket or any connector attached to it lives.
+
+                The metadata is written directly, not through a command queue, so earlier writes into the tensor
+                must complete first: allocate it unwritten, or synchronize the device after writing it.
+
+                All ranks sharing the mesh must construct the socket. Only the rank owning recv_core may write or
+                export it. recv_core must be a worker core, not a claimed service core.
+
+                Args:
+                    mesh_device (MeshDevice): The mesh device containing the target core.
+                    recv_core (MeshCoreCoord): The Tensix core that receives data.
+                    fifo_size (int): Size of the circular FIFO buffer in bytes. Must be non-zero and PCIe-aligned.
+                    l1_tensor (ttnn.Tensor): The tensor whose L1 holds the socket.
+                    l1_offset (int, optional): L1-aligned offset of the socket's region in the tensor's shard.
+                        Defaults to 0.
+                    h2d_mode (H2DMode, optional): Transfer mode. Defaults to ``HOST_PUSH``.
+            )doc")
+        .def_static(
+            "required_l1_size",
+            &tt::tt_metal::distributed::H2DSocket::required_l1_size,
+            nb::arg("mesh_device"),
+            nb::arg("fifo_size"),
+            nb::arg("h2d_mode") = tt::tt_metal::distributed::H2DMode::HOST_PUSH,
+            "Bytes an H2DSocket takes in a tensor's L1 shard: the config buffer, then in HOST_PUSH one PCIe "
+            "alignment of slack and the FIFO.")
+        .def(
             "get_page_size",
             &tt::tt_metal::distributed::H2DSocket::get_page_size,
             R"doc(
@@ -302,6 +360,56 @@ void py_module_types(nb::module_& mod) {
                         PCIe-aligned.
                     config_buffer_address (int): LIM address for the socket metadata.
             )doc")
+        .def(
+            "__init__",
+            [](tt::tt_metal::distributed::D2HSocket* self,
+               tt::tt_metal::distributed::MeshDevice& mesh_device,
+               const tt::tt_metal::distributed::MeshCoreCoord& sender_core,
+               uint32_t fifo_size,
+               const ttnn::Tensor& l1_tensor,
+               uint32_t l1_offset) {
+                new (self) tt::tt_metal::distributed::D2HSocket(
+                    mesh_device, sender_core, fifo_size, l1_tensor.mesh_buffer(), l1_offset);
+            },
+            nb::arg("mesh_device"),
+            nb::arg("sender_core"),
+            nb::arg("fifo_size"),
+            nb::arg("l1_tensor"),
+            nb::arg("l1_offset") = 0,
+            // The socket keeps the tensor, and so its L1, alive.
+            nb::keep_alive<1, 5>(),
+            R"doc(
+                Construct a D2HSocket for a Tensix sender whose config buffer sits inside a device tensor's L1.
+
+                Behaves as the standard constructor, except that the config buffer takes
+                ``D2HSocket.required_config_buffer_size(ttnn.get_l1_alignment())`` bytes at ``l1_offset`` of the
+                tensor's shard on sender_core, so nothing is allocated on the device. One tensor can hold sockets on
+                several chips of the mesh, and sockets of either direction side by side on one core at different
+                offsets.
+
+                ``l1_tensor`` must be a sharded L1 tensor on ``mesh_device`` with a shard on sender_core's core,
+                allocated in lockstep or per core. The socket holds the tensor; do not deallocate it while the socket
+                lives.
+
+                The metadata is written directly, not through a command queue, so earlier writes into the tensor
+                must complete first: allocate it unwritten, or synchronize the device after writing it.
+
+                Construction is not collective. Only the rank owning sender_core sets up the host side; on other
+                ranks the socket behaves as a non-owning socket.
+
+                Args:
+                    mesh_device (MeshDevice): The mesh device containing the sender core.
+                    sender_core (MeshCoreCoord): The Tensix core that sends data.
+                    fifo_size (int): Size of the circular FIFO buffer in bytes. Must be PCIe-aligned.
+                    l1_tensor (ttnn.Tensor): The tensor whose L1 holds the config buffer.
+                    l1_offset (int, optional): L1-aligned offset of the config buffer in the tensor's shard.
+                        Defaults to 0.
+            )doc")
+        .def_static(
+            "required_config_buffer_size",
+            &tt::tt_metal::distributed::D2HSocket::required_config_buffer_size,
+            nb::arg("l1_alignment"),
+            "Bytes a D2HSocket's config buffer takes in a tensor's L1 shard.")
         .def(
             "get_page_size",
             &tt::tt_metal::distributed::D2HSocket::get_page_size,
