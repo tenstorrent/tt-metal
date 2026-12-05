@@ -35,24 +35,23 @@ attention); the job proves it per seed: `<name>.rows.npy` of B against `<name>.s
 ## State and next step
 (this section is rewritten at each hand-off)
 
-03:40 PST 12-05:
-- Host checks done: `run1317.sh v1t check <plan> <optional>` ok, the collect mode (CPU only) collects `test_t1317`,
-  `ttp killscan` clean on the four scripts, box health / occupancy / change list read.
-- The one job: blx04 broker job 723, submitted 03:36 PST (the `LINE:` note is in), 600 s preemptable, by the chain
-  `dip` (`chain1317.sh dip v1t <plan> <optional> 1`), detached as `chain1317` of run 4802
-  (log `tt-project/state/runs/4802/chain1317.log`, rc `tt-project/state/runs/4802/chain1317.rc`; chain state
-  `tt-project/t1317/dip.state`, `dip.log`, and at the end `dip.done` with the job's rc and `dip.results`).
-  At the submit it stood second in the line, behind job 721 (task 1318, running) and job 722 (task 1316, stream cuts).
-  The chain writes one `WAIT20:` note itself if the job still waits 20 minutes after the submit (`dip.wait20.723`).
-- Plan (required, in order): `ex4s-10-f8-2e-s42` (C, with U), `ex4s-10-f8-2b-s42` (A), `ex4s-10-f8-se-s42` (B).
-  Optional, as time allows: `ex4s-10-f8-2b-s44`, `ex4s-10-f8-se-s44`, `ex4s-10-f8-sl-s44`, `ex4s-10-f8-2p-s44`,
-  `ex4s-10-f8-2q-s44`. Records in `/home/smarton/fasth3/data/t1317/out/v1t/` (`<name>.json`, `.error` on a failure).
-- Next step once the chain ended (`ttp detach --check tt-project/state/runs/4802/chain1317.rc` exits 0):
-  1. `cat tt-project/t1317/dip.done tt-project/t1317/dip.results`; a failed job: its last 20 log lines and first
-     error line (`tt-device-mcp logs 723 | tail -n 20`) before any cause is named. The cap is one job per fix of
-     the driver: a second job needs a fix first (`T1317_CAP=2`).
-  2. `tt-project/harness/bin/fasth3-cpu bash tt-project/t1317/post1317.sh` (exports, B check, rows, crops, table, page
-     in `/home/smarton/fasth3/private/head-dip`).
-  3. Read the rows by RULE-DIP.txt (R0 to R3), look at the 2x crops, write the hand-off (`message`, cells
-     two-pass-euler-bicubic-s42 and small-pass-euler-s42, the fix as a follow-up code task or the one next job),
-     then `ttp obligation receipt o498 "<evidence>"`.
+04:10 PST 12-05 (hand-off of run 4802, status done):
+- The one job ran: blx04 broker job 723 (03:42:12 PST start, 209.8 s on the device, exit 0), all 8 clips (the 3 required
+  and the 5 seed-44 arms), every record with no warnings. Clips and records: `/home/smarton/fasth3/data/t1317/out/v1t/`.
+- Post done (`post1317.sh`, rc 0, 03:53 PST): `/home/smarton/fasth3/private/head-dip/` holds `TABLE-DIP.txt`, `index.html`
+  (playable clips), `clips/`, `rows/`, `crops/` (2x fur crops, `sheet-s42.png`, `sheet-s44.png`), `head/` (strips and
+  head clips), `check.json`.
+- Reading by RULE-DIP.txt: **R1, the dip enters in the small pass.** Head dip D px (export = lossless frames):
+  C42 18, A42 (cell two-pass-euler-bicubic-s42) 14, B42 (cell small-pass-euler-s42) 18, U42 17; seed 44 Euler A44 0,
+  B44 0 (task 1280's R44 0); seed 44 LCM BL44 12, CL44 13, UL44 12, AL44 17. B's latent is byte-equal to the small-pass
+  latent of C and A (both seeds, both samplers). No arm removes the dip; no key goes to serving.
+- Information outside the rule (`onepass1317.py`, `rows/onepass-1191.json`, `ONEPASS-1191.txt` in the result folder):
+  task 1191's saved one-pass 1344x768 Euler clips of the same picture read D 0 at seed 42 (same first noise sha as this
+  job) and D 0 at seed 44 (no record file for seed 44, so its noise is not confirmed).
+- What the crops and strips show (read by the worker, no person has watched): in the ducking clips the hedgehog keeps
+  its eyes shut through frames 0-4 while the head sinks, then rises; in the others the eyes open by frame 2 and it rises
+  at once. The fixed fur window no longer holds the same fur at frames 12 and 24 (the character moves).
+- The fix: the job names the place (`_denoise_lowres` in `models/tt_dit/pipelines/minimax_h3/pipeline_minimax_h3.py`,
+  the 896x512 render), not the change; no small commit to name yet. The one next job (a follow-up in the hand-off, not
+  started): the dip rate over 10 seeds, one pass at 896x512 against 1344x768, Euler and LCM, and the small pass at 3/4.
+- No further device job belongs to this task (the spec says one job; the chain's cap is 1).
