@@ -49,6 +49,21 @@ def _cp(h):
             cum += db / 512e3
         print(f"CP {s.name:22s} {mx(rd, [k])}  {mx(rd, [32 + k])}  {mx(others, [k, 32 + k])}  {mb}  {cum:9.1f}",
               flush=True)  # fmt: skip
+    # per chip: every stage's last end from that chip's own first kernel start (chip clocks are not synchronised:
+    # compare gaps, e.g. all-reduce end - its producer's end: the chip with the largest gap waited for a later peer)
+    allm = h.prog.marks()
+    for chip in sorted(allm):
+        mc = allm[chip]
+        c0 = min(int(v[w]) for v in mc.values() for w in (96, 97) if int(v[w]) > 0)
+        ends = []
+        for s in b.stages:
+            if s.index not in h.mark_slot:
+                continue
+            k = h.mark_slot[s.index]
+            v = [int(x[o + k]) for x in mc.values() for o in (0, 32) if int(x[o + k]) > c0]
+            if v:
+                ends.append(f"{s.name} {(max(v) - c0) / L.AICLK:.1f}")
+        print(f"CPCHIP {chip}: " + "; ".join(ends), flush=True)
     return out
 
 
