@@ -531,6 +531,9 @@ static ttnn::device_operation::ProgramArtifacts create_program_batch_sharded_spe
                     },
             },
     };
+    // The readers read whole blocks of their inputs, padding pages included.
+    in0_reader.advanced_options.llk_debug_mode = tt::tt_metal::experimental::LLKDebugMode::DISABLE;
+    in1_writer.advanced_options.llk_debug_mode = tt::tt_metal::experimental::LLKDebugMode::DISABLE;
     if (bias_tensor.has_value()) {
         in1_writer.dfb_bindings.push_back(DFBBinding{
             .dfb_spec_name = BIAS_DFB,

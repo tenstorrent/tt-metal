@@ -13,6 +13,8 @@
 #include "api/debug/assert.h"
 #include "api/tensor/tensor_accessor_args.h"
 #include "api/tensor/tensor_binding_token.h"
+#include "internal/tensor/lta_layout.h"
+#include "llk_assert.h"
 
 // Forward declared from dataflow_api.h / compute/common.h
 template <typename T>
@@ -83,6 +85,11 @@ public:
         // NoC addresses), none of which carries the binding. Note it as both read and written; the slot is the binding
         // id a TensorAccessor built from the same token uses.
         tt_buf_rw::note_read_write<ADDR_CRTA_OFFSET>();
+#if defined(ENABLE_LLK_ASSERT)
+        // Any runtime accessor fields follow the base-address word, as for a TensorAccessor built from the token.
+        init_page_check<TensorAccessorArgs<CTA_OFFSET, ADDR_CRTA_OFFSET / sizeof(uint32_t) + 1>>(
+            token.bank_index_rta_offset_, tensor_accessor::detail::read_bank_index(token));
+#endif
     }
 
     // Construct from a Metal 2.0 per-node binding token.
@@ -103,6 +110,10 @@ public:
         // Op-to-op R/W inference keys a binding by its one address, which a per-node tensor doesn't have.
         // The accesses can't be attributed, so give up on the kernel rather than miss one.
         tt_buf_rw::note_opaque();
+#if defined(ENABLE_LLK_ASSERT)
+        init_page_check<typename tensor_accessor::PerNodeTensorBindingToken<CTA_OFFSET, ADDR_RTA_OFFSET>::args_t>(
+            token.bank_index_rta_offset_, tensor_accessor::detail::read_bank_index(token));
+#endif
     }
 
     // Construct from the "binding not present" token.
@@ -121,12 +132,17 @@ public:
      *
      * Watcher validates the addresses in debug builds.
      * When the region's size is known, the element is bounds-checked with ASSERT.
+     * In LLK debug mode, LLK_ASSERT checks that the element is in a page that holds tensor data.
      *
      * @param index Element index into the local region.
      * @return Reference to the element at the given index.
      */
     [[nodiscard]] T& operator[](uint32_t index) const {
         ASSERT(holds_elements(index, 1));
+#if defined(ENABLE_LLK_ASSERT)
+        LLK_ASSERT(
+            holds_tensor_data_at(index * sizeof(T)), "LocalTensorAccessor element is in a page with no tensor data");
+#endif
         return mem_[index];
     }
 
@@ -169,11 +185,18 @@ public:
     // - Operand: The LLKOperand type to return. (hint: use LLKOperandFrom<tensor::token>)
     //
     // When the region's size is known, ASSERTs that the region holds at least one tile of Operand.
+    // In LLK debug mode, the operand carries the region's page layout, so that LLK ops check each tile they touch.
     template <typename Operand>
     [[nodiscard]] Operand operand() const noexcept {
         // tile_stride_words is in 16-byte L1 words.
         ASSERT(!has_size() || tile_stride_words(Operand::descriptor) * 16 <= size_in_bytes_);
-        return Operand{(static_cast<uint32_t>(local_mem::detail::AddressAccess::address(mem_)) >> 4) - 1};
+        const uint32_t l1_address = (static_cast<uint32_t>(local_mem::detail::AddressAccess::address(mem_)) >> 4) - 1;
+#if defined(ENABLE_LLK_ASSERT)
+        if (checks_pages_) {
+            return Operand{l1_address, page_layout_, aligned_page_size_};
+        }
+#endif
+        return Operand{l1_address};
     }
 #endif
 
@@ -223,9 +246,61 @@ private:
         return num_elements <= num_region_elements && offset <= num_region_elements - num_elements;
     }
 
+#if defined(ENABLE_LLK_ASSERT)
+    // Turns on the page check of a sharded tensor described by `Args`, given the binding token's bank index offset
+    // and this node's bank index. Leaves it off for an interleaved tensor, or when the token has no bank index.
+    template <typename Args>
+    void init_page_check(uint32_t bank_index_rta_offset, uint32_t bank_index) noexcept {
+        if constexpr (Args::is_sharded) {
+            if (bank_index_rta_offset == tensor_accessor::kNoBankIndexRtaOffset || aligned_page_size_ == 0) {
+                return;
+            }
+            page_layout_ = make_lta_layout<Args>(bank_index);
+            checks_pages_ = true;
+        }
+    }
+
+    // Returns the page layout of the sharded tensor described by `Args` in the L1 region of the node with bank
+    // `bank_index`.
+    template <typename Args>
+    static tensor_accessor::LtaLayout make_lta_layout(uint32_t bank_index) noexcept {
+        const Args args{};
+        tensor_accessor::LtaLayout layout{
+            .rank = args.get_rank(),
+            .num_banks = args.get_num_banks(),
+            .bank_index = bank_index,
+            .is_shard_contiguous = args.resolve_shard_contiguous(),
+        };
+        for (uint32_t i = 0; i < layout.rank; ++i) {
+            if constexpr (Args::tensor_shape_is_crta) {
+                layout.tensor_shape_in_pages[i] = get_common_arg_val<uint32_t>(args.tensor_shape_crta_offset() + i);
+            } else {
+                layout.tensor_shape_in_pages[i] = kernel_compile_time_args[Args::TensorShapeCTAOffset + i];
+            }
+            if constexpr (Args::shard_shape_is_crta) {
+                layout.shard_shape_in_pages[i] = get_common_arg_val<uint32_t>(args.shard_shape_crta_offset() + i);
+            } else {
+                layout.shard_shape_in_pages[i] = kernel_compile_time_args[Args::ShardShapeCTAOffset + i];
+            }
+        }
+        return layout;
+    }
+
+    // Returns true if the page check is off, or the byte at `byte_offset` in the region is in a page that holds
+    // tensor data.
+    [[nodiscard]] bool holds_tensor_data_at(uint32_t byte_offset) const noexcept {
+        return !checks_pages_ || tensor_accessor::is_local_page_valid(page_layout_, byte_offset / aligned_page_size_);
+    }
+#endif
+
     CoreLocalMem<T> mem_;
     uint32_t size_in_bytes_;      // tensor_accessor::kNoRegionSize when not known
     uint32_t aligned_page_size_;  // 0 when not known
+#if defined(ENABLE_LLK_ASSERT)
+    // Invariant: when checks_pages_ is set, page_layout_ is the layout of the tensor's pages in this node's region.
+    bool checks_pages_ = false;
+    tensor_accessor::LtaLayout page_layout_{};
+#endif
 };
 
 // A LocalTensorAccessor names this node's L1 region of a tensor, so it can be either endpoint of a NoC transaction (DM
