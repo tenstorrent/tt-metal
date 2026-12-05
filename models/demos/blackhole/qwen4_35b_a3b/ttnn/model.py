@@ -399,6 +399,9 @@ class Qwen4Model:
             reduced = yield Seam("allreduce", i, "mlp", partial)
             R = layer.hc_write("mlp", reduced, R, coef)
         if st.head:
+            self.R_head = (
+                R  # the 4H residual after the last layer, BEFORE the final mixer (the MTP draft's hidden input)
+            )
             logits = p.head_logits(R)
             cand = p.tail(logits)
             gathered = yield Seam("candidate_gather", -1, "", cand)
