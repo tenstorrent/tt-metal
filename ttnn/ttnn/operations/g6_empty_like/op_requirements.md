@@ -28,7 +28,7 @@
   - c1–c3 DRAM: ≈7350 / 5750 / 5570, so op/stock 1.27 and op/bound 1.32.
   - c4 L1 WS: 43940 / 44989 / 41609, so op/stock 0.98 and op/bound 1.06.
 
-### [ ] Refinement 1 — Trim the remaining per-call host overhead on the perf-flagged c4 profile
+### [x] Refinement 1 — Trim the remaining per-call host overhead on the perf-flagged c4 profile
 
 **Type**: perf
 
@@ -66,3 +66,5 @@ Constraints:
 - No regression on the guard set: c1, c2 and c3 (DRAM interleaved), which also cover the second kernel-free path.
 - The golden suite is green: 22/22 supported_pass with `EVAL_CAPTURE_L1=0`.
 - The acceptance, baseline and refusal-stability tests pass.
+
+**Outcome**: host-ns per call (median of 500, `test_g6_empty_like_precision_baseline.py`, same session before/after): c4 43500 → ~42-44k (alloc-dominated, ±1.5 µs run drift that moves the bound too), op/stock 0.98 → 0.95–0.98 and op/bound 1.05 → 1.01; guard set c1/c2/c3 7540/7530/7539 → 6030/6009/6060 (op/stock 1.27 → 1.04, op/bound 1.32 → 1.07). Root cause was not the attribute reads but Python-level `enum.Enum.__hash__` (~0.19 µs × 4 per dict key) and `is_tensor_storage_on_device`; fixed with an `id()`-keyed verdict cache, a last-supported-`TensorSpec` equality fast path (C++ `__eq__`, ~60 ns), and the device check folded into the `device()` read the allocation needs. Remaining ~0.35 µs over bound on DRAM is the extra Python call level (entry → validate), the tuple return and one spec compare; stock itself sits ~0.15–0.2 µs over bound, so beating stock on DRAM would need inlining validate() into the entry point, which the registry model's `validate()` gate forbids. c4 (and c1–c3) are at op/bound ≈ 1.0–1.07: roofline reached, no further perf refinement warranted.

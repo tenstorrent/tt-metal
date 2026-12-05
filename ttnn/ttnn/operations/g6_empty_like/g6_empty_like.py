@@ -110,30 +110,67 @@ def _check_cell(spec):
 # large share of its cost (op_design.md, Perf lamps). The verdict depends only
 # on what the taggers read -- dtype, layout and the memory string (buffer type +
 # memory layout); no tagger reads the shape (the spec forbids a size/rank axis)
-# -- so it is cached under those four cheap enums. Every call still validates:
-# a miss runs the full tagger path once, a hit re-raises the cached refusal.
+# -- so it is cached per (dtype, layout, buffer_type, memory_layout). Every call
+# still validates: a miss runs the full tagger path once, a hit re-raises the
+# cached refusal.
+#
+# Cost (Refinement 1): these four are Python ``enum.Enum`` members, whose
+# ``__hash__`` is Python-level (~0.19 us each), so a tuple-of-enums dict key cost
+# ~0.65 us per call in hashing alone. Enum members are process-lifetime
+# singletons (``spec.dtype is spec.dtype``), so their ``id()`` is a stable,
+# collision-free identity: the key is the tuple of the four ids (C-level int
+# hashes). The enum objects themselves are kept in the value so the ids can
+# never be recycled while the entry exists.
 _VERDICTS = {}
+
+# Last-supported-spec fast path (Refinement 1). TensorSpec has a C++ content
+# ``__eq__`` (~60 ns) but an identity ``__hash__``, so it cannot key a dict; it
+# can, however, be compared against the most recent spec that passed the full
+# checks below. Spec equality implies equal rank, dtype, layout, buffer type and
+# memory layout -- everything the rank check and the per-cell verdict read -- so
+# an equal spec has the identical (supported) verdict. Only supported specs are
+# stored; any refusal, and any spec that differs, takes the full path. The spec
+# returned (and allocated from) is always the caller's own. (Before the first
+# supported call ``spec == None`` is simply False.)
+_last_supported_spec = None
 
 
 def validate(input_tensor):
-    """Raise for unsupported input; return input_tensor.spec (the entry point reuses it)."""
-    # Device / rank checks first so a host tensor never reaches memory_config().
-    if not ttnn.is_tensor_storage_on_device(input_tensor):
+    """Raise for unsupported input; return (input_tensor.spec, input_tensor.device()).
+
+    The entry point allocates from exactly these two reads, so each binding
+    crossing is paid once per call.
+    """
+    global _last_supported_spec
+    # Device check first so a host tensor never reaches the spec / memory config.
+    # A host-storage tensor has no device (``device()`` is None); the device is
+    # needed for the allocation anyway, so the check costs no extra crossing.
+    device = input_tensor.device()
+    if device is None:
         raise ValueError("g6_empty_like: input_tensor must be a device tensor")
     spec = input_tensor.spec
+    if spec == _last_supported_spec:
+        return spec, device
+
     rank = spec.shape.rank
     if rank != 4:
         raise ValueError(f"g6_empty_like: input_tensor must be rank 4, got rank {rank}")
 
     memory_config = spec.memory_config
-    key = (spec.dtype, spec.layout, memory_config.buffer_type, memory_config.memory_layout)
+    dtype = spec.dtype
+    layout = spec.layout
+    buffer_type = memory_config.buffer_type
+    memory_layout = memory_config.memory_layout
+    key = (id(dtype), id(layout), id(buffer_type), id(memory_layout))
     try:
-        refusal = _VERDICTS[key]
+        refusal = _VERDICTS[key][0]
     except KeyError:
-        refusal = _VERDICTS[key] = _check_cell(spec)
+        refusal = _check_cell(spec)
+        _VERDICTS[key] = (refusal, dtype, layout, buffer_type, memory_layout)
     if refusal is not None:
         raise type(refusal)(*refusal.args)
-    return spec
+    _last_supported_spec = spec
+    return spec, device
 
 
 # ---------------------------------------------------------------------------
@@ -142,7 +179,7 @@ def validate(input_tensor):
 
 
 def g6_empty_like(input_tensor):
-    spec = validate(input_tensor)
-    # One fresh allocation from x's own TensorSpec: placement (shard spec
-    # included) is x's by construction. Zero device programs.
-    return ttnn.allocate_tensor_on_device(spec, input_tensor.device())
+    spec, device = validate(input_tensor)
+    # One fresh allocation from x's own TensorSpec on x's device: placement
+    # (shard spec included) is x's by construction. Zero device programs.
+    return ttnn.allocate_tensor_on_device(spec, device)
