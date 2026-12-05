@@ -414,30 +414,6 @@ def vote(vals):
     return (w if c >= need else None), need
 
 
-def _inject(reads, bdf, at, kind, xy, cores, start, risc, rname, base):
-    """TRAY_INJECT (test-only, tray_inject.py): flips one code word in the target chip's read of the
-    target core (spec core= by NOC0 x,y, else the pass's first firmware core) in place, before the vote; returns
-    {chip: (word index, spec)} so the confirming re-read gets the same flip. {} and reads untouched when unset."""
-    import tray_inject as ti
-
-    hit = {}
-    for c in list(reads):
-        s = ti.want("N3", bdf[c]) if bdf.get(c) else None
-        if s is None or kind == "kernel":  # the kernel window judges only words found in a kernel section: never here
-            continue
-        first = next((k, x) for k, x, _r in cores[start:] + cores[:start] if k != "kernel")
-        if (at(c) != f"{s['core'][0]},{s['core'][1]}") if s["core"] else ((kind, xy) != first):
-            continue
-        j = next((j for j in range(len(reads[c])) if not (kind == "eth" and base + 4 * j in ETH_SKIP)), None)
-        if j is None:
-            continue
-        reads[c] = list(reads[c])
-        reads[c][j] = ti.flip_int(s, reads[c][j], 32)
-        ti.applied(s, core=tuple(int(v) for v in at(c).split(",")), where=f"{risc} {rname} addr {base + 4 * j:#x}")
-        hit[c] = (j, s)
-    return hit
-
-
 def not_judged(out, what, why):
     out(f"CODE INFO code readback not judged: {what}: {why}")
 
@@ -666,8 +642,6 @@ def run(
                     )
             if not reads:
                 continue
-            # TRAY_INJECT (test-only): one flipped code word in the target chip's read; a no-op when unset
-            flip = _inject(reads, bdf, at, kind, xy, cores, start, risc, rname, base)
             nw = min(len(w) for w in reads.values())
             dev_words = {}  # cid -> [(addr, got, expected, how)]
             elf = elfs.get(risc, {})
@@ -733,9 +707,6 @@ def run(
             for c, bad in dev_words.items():
                 try:
                     again = rd.block(byid[c], loc_of[(c, kind, xy)], base, size)
-                    if c in flip:  # TRAY_INJECT: the re-read holds the same flipped word (a stuck fault, not volatile)
-                        again = list(again)
-                        again[flip[c][0]] = reads[c][flip[c][0]]
                 except ReadTimeout:
                     dead.add(c)
                     msg = f"CODE WARN {name[c]} core {at(c)} {risc} {rname} re-read timeout; {len(bad)} deviating words not confirmed"

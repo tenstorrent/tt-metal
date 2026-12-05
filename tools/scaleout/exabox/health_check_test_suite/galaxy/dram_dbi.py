@@ -72,21 +72,6 @@ def pass_data(torch, table, nb, k):
     return torch.roll(table, shifts=k, dims=1)[pat].contiguous(), pat
 
 
-def inject(got, chips, k):
-    """got, or with TRAY_INJECT naming G3b and a chip a copy with one bit flipped in that chip's byte 0 (row 0: DRAM
-    bank 0, burst byte 0)."""
-
-    import tray_inject
-
-    got = list(got)
-    for i in range(len(got)):
-        s = tray_inject.want("G3b", chips.get(i, {}).get("pci"), k)
-        if s is not None:
-            tray_inject.applied(s, where="bank=0")
-            got[i] = tray_inject.flip_tensor(s, got[i], 0)
-    return got
-
-
 def window_file():
     """The per-host window run counter, outside the run dir (like N3's code readback cursor)."""
     d = f"/var/tmp/health-check-dram-window.{os.getuid()}.{socket.gethostname().split('.')[0]}.json"
@@ -122,9 +107,9 @@ def baddr(ttnn, t):
     return None
 
 
-def window_check(ttnn, torch, mesh, chips, w, nb=8, rows=WIN_ROWS, n=0, say=None):
+def window_check(ttnn, torch, mesh, chips, w, nb=8, rows=WIN_ROWS, say=None):
     """Full mode's 1 GB window w: filler of w windows, then `rows` pages seeded by w written to every chip's DRAM, read
-    back one chip at a time and compared byte for byte. n: the TRAY_INJECT compare count (G3b's passes before it).
+    back one chip at a time and compared byte for byte.
     Returns dict(window, mb, filler_mb, addr, end (per-bank offsets), chips={mesh index: dict(chip, bad (bytes),
     per_bank, first_bank, first_addr, xor)})."""
     D = ttnn.DRAM_MEMORY_CONFIG
@@ -171,9 +156,6 @@ def window_check(ttnn, torch, mesh, chips, w, nb=8, rows=WIN_ROWS, n=0, say=None
         ttnn.synchronize_device(mesh)
         for i, d in enumerate(ttnn.get_device_tensors(x)):  # one chip at a time: 1 GB of host memory, not 1 GB per chip
             g = ttnn.to_torch(d).contiguous().view(torch.uint8).reshape(rows, ROW_B)
-            s = window_inject(chips, i, n, w, a)
-            if s is not None:
-                g = s(g)
             c = st[str(i)] = dict(chips.get(i, {}), **window_compare(torch, g, gold, row_bank, nb, a))
             if not c["bad"]:
                 continue
@@ -210,20 +192,6 @@ def window_compare(torch, g, gold, row_bank, nb, a):
         first_addr=None if first is None else (a or 0) + (first[0] // nb) * ROW_B + first[1],
         xor=xor,
     )
-
-
-def window_inject(chips, i, n, w, a):
-    """TRAY_INJECT naming G3b and chip i: a function flipping one bit of the window readback's byte 0 (bank 0, the
-    window's first address), applied on the host copy before the compare; else None."""
-
-    import tray_inject
-
-    s = tray_inject.want("G3b", chips.get(i, {}).get("pci"), n)
-    if s is None:
-        return None
-    tray_inject._SEEN.discard((s["check"], s["bdf"]))  # the window's own applied line, even after the passes' one
-    tray_inject.applied(s, where=f"where=window window={w} bank=0 addr={'?' if a is None else hex(a)}")
-    return lambda g: tray_inject.flip_tensor(s, g, 0)
 
 
 def dbi_check(ttnn, torch, mesh, chips, wall_s, nb=8, hops=HOPS, beat=None, say=None, window=None):
@@ -284,7 +252,6 @@ def dbi_check(ttnn, torch, mesh, chips, wall_s, nb=8, hops=HOPS, beat=None, say=
                 ]
             finally:
                 ttnn.deallocate(x)
-            got = inject(got, chips, k)  # TRAY_INJECT: test-only flip of one chip's host copy, before the compare
             for i, g in enumerate(got):
                 s = st.setdefault(i, new())
                 s["passes"] += 1
@@ -325,7 +292,7 @@ def dbi_check(ttnn, torch, mesh, chips, wall_s, nb=8, hops=HOPS, beat=None, say=
         if beat:
             beat("dbi window")
         try:
-            win = window_check(ttnn, torch, mesh, chips, window, nb, n=k, say=say)
+            win = window_check(ttnn, torch, mesh, chips, window, nb, say=say)
         except Exception as e:  # noqa: BLE001  a window that could not run is a 'not checked' WARN, never a crash
             win = dict(window=window, error=f"{type(e).__name__}: {str(e)[:200]}")
             if say:

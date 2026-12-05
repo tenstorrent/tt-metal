@@ -1053,8 +1053,6 @@ try:
             for j, svr in enumerate(SV["ref"]):
                 for s, t in enumerate(svr):
                     sv_outs = [ttnn.to_torch(x) for x in ttnn.get_device_tensors(t)]
-                    # TRAY_INJECT (test-only): the target chip's read-back flipped in its core's shard; a no-op when unset
-                    sv_outs, _inj = nck.sfpu_inject(sv_outs, [c.get("pci") for c in chipinfo], g.x, sv_label(j, s))
                     bad = nck.sfpu_vote(torch, sv_outs, g.x)
                     for i, b in bad.items():
                         r = res0[str(i)]
@@ -1297,63 +1295,6 @@ try:
         w = w[0] if isinstance(w, list) else w
         return w.x, w.y
 
-    INJ, INJ_K = {}, set()  # TRAY_INJECT (test only): (part, output j, chip) -> the spec verify flipped; (chip, chunk)
-
-    def inj_check(p, j):
-        """TRAY_INJECT's check name for output j of part p: N5 the --heavy-x extra formats, DIDT the heavy chunk's
-        --heavy ops (--parts heavy), mix every part of a CCL-mix chunk."""
-        if p == "heavy" and j >= NMAIN:
-            return "N5"
-        return "DIDT" if p == "heavy" and a.parts.split(",") == ["heavy"] else "mix"
-
-    def inj_rc(x, y, H, W, elt=False):
-        """TRAY_INJECT (test only): (row, col) of the first element of an H x W output that core (x, y) of GRID computes
-        (chunk_sched.core_of); (0, 0) when that core computes none."""
-        gx, gy = GRID
-        mt, nt = -(-H // 32), -(-W // 32)
-        if elt:
-            q, nb = divmod(mt * nt, gx * gy)
-            ci = y * gx + x
-            tr, tc = divmod(ci * (q + 1) if ci < nb else nb * (q + 1) + (ci - nb) * q, nt)
-        else:
-            tr, tc = y * -(-mt // gy), x * -(-nt // gx)
-        r, c = tr * 32, tc * 32
-        return (r, c) if r < H and c < W and cs.core_of(r, c, H, W, GRID, elt)["core"] == [x, y] else (0, 0)
-
-    def inj_read(p, j, i, v, k):
-        """TRAY_INJECT (test only, tray_inject.py): chip i's read-back counter v of output j of part p at chunk k's
-        verify, one bit flipped when a spec names this check and chip (the first part and output compared, per chunk);
-        v itself otherwise (always with TRAY_INJECT unset)."""
-        import tray_inject
-
-        if not tray_inject.active():
-            return v
-        name = inj_check(p, j)
-        s = tray_inject.want(name, chipinfo[i].get("pci") or "", n=k)
-        if s is None or (i, k) in INJ_K:
-            return v
-        INJ_K.add((i, k))
-        INJ[(p, j, i)] = s
-        core = (
-            (s["core"] or (0, 0)) if p == "heavy" else None
-        )  # heavy's counter names a core (loc_probe); the rest none
-        h = HEAVY_OPS[j] if p == "heavy" and j < len(HEAVY_OPS) else None
-        tray_inject.applied(s, core=core, where=f"chunk {k + 1} {p}" + (f":{h}" if h else ""))
-        return tray_inject.flip_tensor(s, v, 0)
-
-    def inj_loc(p, j, i, c):
-        """TRAY_INJECT (test only): chip i's 2-D counter c with verify's flip in the spec's core (default 0,0), so the
-        FAIL line names that core; c itself when verify flipped nothing here."""
-        s = INJ.pop((p, j, i), None)
-        if s is None:
-            return c
-        import tray_inject
-
-        x, y = s["core"] or (0, 0)
-        h = HEAVY_OPS[j] if p == "heavy" and j < len(HEAVY_OPS) else None
-        r, col = inj_rc(x, y, int(c.shape[0]), int(c.shape[1]), h in HEAVY_ELTWISE)
-        return tray_inject.flip_tensor(s, c, r * int(c.shape[1]) + col)
-
     def loc_probe(p, t, res, j=0):
         """at the chunk-end verify only, for each chip whose part p counter was non-zero, read that
         chip's 2-D mismatch counter (heavy: the 16k x 16k one, before it is zeroed) or re-read the probe's got/want, and
@@ -1364,7 +1305,6 @@ try:
         for i in [i for i, r in res.items() if p in r["bad_parts"] and not r.get("loc")][:6]:
             try:
                 c = ttnn.to_torch(ttnn.get_device_tensors(t)[int(i)]).reshape(-1, t.shape[-1])
-                c = inj_loc(p, j, int(i), c)  # TRAY_INJECT (test only): verify's flip, in the spec's core
                 nz = torch.nonzero(c)
                 h = HEAVY_OPS[j] if p == "heavy" and j < len(HEAVY_OPS) else None
                 res[i]["loc"] = cs.add_phys(
@@ -1397,7 +1337,6 @@ try:
                 for j, t in enumerate(acc[p]):
                     rt, red = reduce(t, p != "heavy")
                     for i, v in enumerate(to_host(rt)):
-                        v = inj_read(p, j, i, v, k)  # TRAY_INJECT (test only): v itself unless a spec names this chip
                         r = res[str(i)]
                         try:  # one chip's bad counter stays on that chip (an inf here failed all 32)
                             # heavy under --heavy-check-each: up to HEAVY_CHECKS mismatching outputs per launch
@@ -1458,9 +1397,7 @@ try:
                 try:
                     rt, red = reduce(t)
                     bad = []
-                    # TRAY_INJECT (test-only): the target chip's counter read-back flipped; a no-op when unset
-                    hs, inj = nck.sfpu_inject(to_host(rt), [c.get("pci") for c in chipinfo], SV["gx"], lab)
-                    for i, v in enumerate(hs):
+                    for i, v in enumerate(to_host(rt)):
                         r = res[str(i)]
                         n, sat = cs.mismatch_count(v.max().item(), SV["n"].get((j, s), 0)) if v.numel() else (0, False)
                         if n:
@@ -1473,8 +1410,6 @@ try:
                         free(rt)
                     for i in bad[:6]:
                         cnt = ttnn.to_torch(ttnn.get_device_tensors(t)[i])
-                        if i in inj:  # TRAY_INJECT: the same flip in the counter the cores are read from
-                            cnt = nck.sfpu_flip(inj[i], cnt, SV["gx"])
                         res[str(i)].setdefault("sfpu", {})[lab] = nck.cores_from_counter(torch, cnt, SV["gx"])
                 except Exception as e:  # noqa: BLE001
                     if last:  # after the turn-off: say these counts were dropped, the heavy check stands

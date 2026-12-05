@@ -156,22 +156,6 @@ def mcfg(ttnn, kind, crs, R, C, n):
     return ttnn.MemoryConfig(lay, ttnn.BufferType.L1, ttnn.ShardSpec(crs, shape, ttnn.ShardOrientation.ROW_MAJOR))
 
 
-def inject(reads, chips, k, R, n, gx):
-    """With TRAY_INJECT naming N2 and a chip: one bit flipped in that chip's DRAM>L1h readback, in the first word of the
-    spec's core's height shard (default core 0,0), so the word's leg is 'DRAM>L1h bank b -> core x,y'."""
-
-    import tray_inject
-
-    for i in range(len(reads[1])):
-        s = tray_inject.want("N2", chips.get(i, {}).get("pci"), k)
-        if s is None:
-            continue
-        x, y = s["core"] or (0, 0)
-        e = (y * gx + x) % n
-        tray_inject.applied(s, core=(e % gx, e // gx), where="leg=DRAM>L1h")
-        reads[1][i] = tray_inject.flip_tensor(s, reads[1][i], e * (R // n) * reads[1][i].shape[1])
-
-
 def mc_senders(k, gx, gy):
     """Pass k's (row senders' column, column senders' row) and NOC (0 or 1): k's NOC alternates and the senders move on
     every second pass, so every sender column and row gets both NOCs, even grid sides included."""
@@ -230,22 +214,6 @@ def mc_expect(torch, h, k, gx, gy):
             src += [y * gx + cx, cy * gx + x, e]
             dst += [e, e, e]
     return exp, torch.tensor(src).reshape(-1, 1), torch.tensor(dst).reshape(-1, 1)
-
-
-def mc_inject(o, chips, k, gx):
-    """With TRAY_INJECT naming N2m and a chip: one bit flipped in the row-semaphore count that chip's spec core (default
-    core 0,0) recorded, so the semaphore check must name that chip and core."""
-
-    import tray_inject
-
-    for i in range(len(o)):
-        s = tray_inject.want("N2m", chips.get(i, {}).get("pci"), k)
-        if s is None:
-            continue
-        x, y = s["core"] or (0, 0)
-        e = (y * gx + x) % (o[i].shape[0] // 3)
-        tray_inject.applied(s, core=(e % gx, e // gx), where="leg=L1mc semaphore")
-        o[i] = tray_inject.flip_tensor(s, o[i], (3 * e + 2) * MCW)
 
 
 SETUP_ERRS = (AttributeError, ImportError, NotImplementedError, TypeError)
@@ -416,7 +384,6 @@ def a2a_check(ttnn, torch, mesh, chips, wall_s, nb=8, beat=None, say=None, k0=0)
                     pass
         if mc_fail:
             break
-        inject(reads, chips, k, R, n, gx)  # TRAY_INJECT: test-only flip of one chip's host copy, before the compare
         nchip = len(reads[0])
         prev = [None] * nchip
         bad_pass = set()
@@ -455,8 +422,6 @@ def a2a_check(ttnn, torch, mesh, chips, wall_s, nb=8, beat=None, say=None, k0=0)
         for si, (j, mco, mce) in enumerate(mcs):
             if si == 1:
                 m1 = time.monotonic()
-            if not si:
-                mc_inject(mco, chips, k, gx)  # TRAY_INJECT: test-only flip of one chip's semaphore count
             cx, cy, p = mc_senders(j, gx, gy)
             L = f"{MC} NOC{p}"
             diffs, sig = [], {}
