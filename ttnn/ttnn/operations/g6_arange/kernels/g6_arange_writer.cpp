@@ -48,6 +48,68 @@ inline uint32_t encode_float32(int64_t v) {
     return (sign << 31) | ((uint32_t)(e + 127) << 23) | (mant & 0x7FFFFFu);
 }
 
+inline uint32_t clz64(uint64_t m) {
+    const uint32_t hi = (uint32_t)(m >> 32);
+    return hi ? (uint32_t)__builtin_clz(hi) : 32u + (uint32_t)__builtin_clz((uint32_t)m);
+}
+
+// [va..vb]: first/last values of a monotone run (>= 2 values) of the ramp, |step| = astep with
+// ctz(astep) = tz_step. True iff every value of the run is nonzero, of one sign and one exponent, and
+// exactly representable in binary32; then bits(value k) = bits0 + k * delta (mod 2^32), which is the
+// RNE encode of each value (exact values need no rounding). Otherwise the caller falls back to
+// encode_float32 per element. (va and step both multiples of the ulp 2^(e-23) => all values exact.)
+inline bool linear_run(
+    int64_t va, int64_t vb, uint64_t astep, uint32_t tz_step, bool step_neg, uint32_t& bits0, uint32_t& delta) {
+    if (va == 0 || vb == 0 || ((va ^ vb) < 0)) {
+        return false;
+    }
+    const bool neg = va < 0;
+    const uint64_t ma = neg ? (uint64_t)0 - (uint64_t)va : (uint64_t)va;
+    const uint64_t mb = neg ? (uint64_t)0 - (uint64_t)vb : (uint64_t)vb;
+    const uint32_t e = 63u - clz64(ma);
+    if ((ma ^ mb) >= ma || (ma ^ mb) >= mb) {  // exponent crossing inside the run
+        return false;
+    }
+    uint32_t mant, dm;
+    if (e <= 23) {
+        mant = (uint32_t)ma << (23 - e);
+        dm = (uint32_t)astep << (23 - e);  // run span < 2^e  ->  dm < 2^23
+    } else {
+        const uint32_t sh = e - 23;
+        if (tz_step < sh || (ma & ((((uint64_t)1) << sh) - 1)) != 0) {
+            return false;  // some value needs rounding -> general path
+        }
+        mant = (uint32_t)(ma >> sh);
+        dm = (uint32_t)(astep >> sh);
+    }
+    bits0 = ((uint32_t)neg << 31) | ((e + 127u) << 23) | (mant & 0x7FFFFFu);
+    delta = (neg == step_neg) ? dm : (uint32_t)0 - dm;  // |v| grows iff sign(v) == sign(step)
+    return true;
+}
+
+// One N-word unit of a 32-bit linear ramp; x runs on (by reference) so the stores stay one in-order
+// sw/add chain. Fully unrolled, GCC interleaves sw/add at ~1 IPC (~2 cycles/element); recomputing the
+// base per unit lets GCC strength-reduce into out-of-address-order stores, which stall (measured,
+// perf_experiments/make_loop_tight v3 vs v6).
+template <uint32_t N>
+FORCE_INLINE void fill_linear_unit(uint32_t* w, uint32_t& x, uint32_t d) {
+#pragma GCC unroll 32
+    for (uint32_t k = 0; k < N; ++k) {
+        w[k] = x;
+        x += d;
+    }
+}
+
+// n words (a whole number of N-word units) of the 32-bit ramp x, x+d, ...
+template <uint32_t N>
+FORCE_INLINE void fill_linear(uint32_t* w, uint32_t n, uint32_t x, uint32_t d) {
+    uint32_t* const end = w + n;
+#pragma GCC unroll 1
+    for (; w != end; w += N) {
+        fill_linear_unit<N>(w, x, d);
+    }
+}
+
 }  // namespace
 
 void kernel_main() {
@@ -85,6 +147,13 @@ void kernel_main() {
     // int64 running value (wrapping uint64 arithmetic == two's-complement int64).
     uint64_t v = start + (uint64_t)first_unit * (uint64_t)unit_elems * step;
 
+    static_assert(unit_elems == 32, "make loop unrolls one 32-element unit");
+    const bool step_neg = (int64_t)step < 0;
+    const uint64_t astep = step_neg ? (uint64_t)0 - step : step;
+    const uint32_t tz_step = (uint32_t)__builtin_ctzll(astep);
+    const uint64_t step_unit_last = (uint64_t)(unit_elems - 1) * step;
+    const uint64_t step_unit = (uint64_t)unit_elems * step;
+
     uint32_t unit0 = first_unit;
     for (uint32_t block = 0; block < num_blocks; ++block) {
         const uint32_t this_units = (units_this_core - block * block_units) < block_units
@@ -101,15 +170,36 @@ void kernel_main() {
         }
         {
             DeviceZoneScopedN("make_values");
-            volatile tt_l1_ptr uint32_t* words = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(slot_addr);
-            for (uint32_t k = 0; k < block_elems; ++k) {
-                if constexpr (value_encoding == ENCODE_FLOAT32) {
-                    words[k] = encode_float32((int64_t)v);
+            uint32_t* words = reinterpret_cast<uint32_t*>(slot_addr);
+            if constexpr (value_encoding == ENCODE_FLOAT32) {
+                // Incremental encode (perf_experiments/f32_incremental_encode): the whole block, else
+                // each unit, as one exact same-sign same-exponent run (add + store per element);
+                // anything else takes the general int64 RNE encode per element.
+                uint32_t b0, d;
+                const uint64_t v_block_last = v + (uint64_t)(block_elems - 1) * step;
+                if (linear_run((int64_t)v, (int64_t)v_block_last, astep, tz_step, step_neg, b0, d)) {
+                    fill_linear<unit_elems>(words, block_elems, b0, d);
+                    v = v_block_last + step;
                 } else {
-                    words[k] = (uint32_t)v;
+                    for (uint32_t j = 0; j < this_units; ++j) {
+                        uint32_t* w = words + j * unit_elems;
+                        if (linear_run((int64_t)v, (int64_t)(v + step_unit_last), astep, tz_step, step_neg, b0, d)) {
+                            fill_linear_unit<unit_elems>(w, b0, d);
+                            v += step_unit;
+                        } else {
+                            for (uint32_t k = 0; k < unit_elems; ++k) {
+                                w[k] = encode_float32((int64_t)v);
+                                v += step;
+                            }
+                        }
+                    }
                 }
-                v += step;
+            } else {
+                // uint32 = low 32 bits of the int64 ramp: a wrapping 32-bit ramp is bit-identical.
+                fill_linear<unit_elems>(words, block_elems, (uint32_t)v, (uint32_t)step);
+                v += (uint64_t)block_elems * step;  // keep the int64 ramp for the next block
             }
+            asm volatile("" ::: "memory");  // plain L1 stores emitted before the NoC write reads the slot
         }
 
         // ---- store_block ----
