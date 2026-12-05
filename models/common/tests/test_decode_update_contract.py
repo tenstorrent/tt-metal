@@ -718,6 +718,8 @@ def test_gemma4_decode_restores_full_layer_page_tables_after_sequential_prefill(
         _prepare_decode_trace_variant=lambda **kwargs: decode("prepare", **kwargs),
         _apply_sampling_slot_remap=lambda remap: None,
         _install_per_layer_page_tables=ChunkedPrefillPageTableGuardMixin._install_per_layer_page_tables,
+        _deferred_decode_sampling_failed=False,
+        _pending_deferred_decode_sampling=None,
     )
     fake._clear_sequential_batch_page_tables = (
         lambda: ChunkedPrefillPageTableGuardMixin._clear_sequential_batch_page_tables(fake)
