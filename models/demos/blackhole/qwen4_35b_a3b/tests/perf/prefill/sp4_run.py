@@ -94,7 +94,14 @@ def main():
     ap.add_argument("--chips", default="0,1")
     ap.add_argument("--fabric", default="1d", choices=["1d", "ring"])
     ap.add_argument("--layer-ids", default="0,1,2,3")
-    ap.add_argument("--n", type=int, default=256)
+    ap.add_argument(
+        "--n",
+        default="256",
+        help="prompt length, or a comma list (one oracle pass over the longest; follow-up steps after the last)",
+    )
+    ap.add_argument(
+        "--repeat", type=int, default=1, help="SP4 prefills per n (the first compiles; the last one is the timing)"
+    )
     ap.add_argument("--chunk", type=int, default=128)
     ap.add_argument("--lane", type=int, default=0)
     ap.add_argument("--follow", type=int, default=8)
@@ -177,14 +184,19 @@ def main():
         driver = drv.PrefillDriver(
             backend, drv.SlotTable(LANE_USERS, 8192, 2), layer_types=ltypes, chunk=a.chunk, ple=ple, eos_token_id=eos
         )
-        prompt = prompt_tokens(a.n, a.seed, a.text)
+        ns = [int(x) for x in str(a.n).split(",")]
+        nmax = max(ns)
+        assert not a.tap_resid or len(ns) == 1, "--tap-resid needs a single --n"
+        prompt_full = prompt_tokens(
+            nmax, a.seed, a.text
+        )  # decode is causal: the first n tokens of the longest prompt ARE the n-token prompt
         lane = a.lane
         p3 = lambda: (
             int(model.layers[0].mix.state.shape[0]) == 8 if model.layers[0].kind == "gdn" else True
         )  # noqa: E731
 
-        def snap():
-            return ct.snapshot(model, lane, a.n, io.read, devices=k, qusers=16, p3=p3())
+        def snap(n):
+            return ct.snapshot(model, lane, n, io.read, devices=k, qusers=16, p3=p3())
 
         if a.isolation:
             assert a.qsa_mask and "," in a.qsa_mask, "--isolation needs --qsa-mask f0,f1,.."
@@ -194,9 +206,9 @@ def main():
                 os.environ[sp4_dev.QSA_MASK_ENV] = mode
                 model.reset_state()
                 io.sync()
-                res = driver.prefill_forward(prompt.tolist(), "r0", user=lane)
+                res = driver.prefill_forward(prompt_full.tolist(), "r0", user=lane)
                 io.sync()
-                pools[mode] = {kk: v for kk, v in snap().items() if kk.startswith("qsa_")}
+                pools[mode] = {kk: v for kk, v in snap(nmax).items() if kk.startswith("qsa_")}
                 if mode != "0":
                     na = ct.nonowner_max_abs(model, lane, io.read, k, owners=lambda d: flags[d] > 0.5)
                 driver.release("r0")
@@ -212,7 +224,8 @@ def main():
                 finite=bool(all(torch.isfinite(v).all() for v in pools[a.qsa_mask].values())))  # fmt: skip
             return
         # ------------------------------------------------------------------------------------------------ oracle
-        key = f"{a.chips.replace(',', '')}_L{'-'.join(map(str, layer_ids)) if len(layer_ids) < 8 else 'all'}_n{a.n}_s{a.seed}_lane{lane}"
+        # prefill by decode steps; ONE pass over the longest prompt snapshots every requested n (the follow-up steps run once, after the last one)
+        key = f"{a.chips.replace(',', '')}_L{'-'.join(map(str, layer_ids)) if len(layer_ids) < 8 else 'all'}_n{'-'.join(map(str, ns))}_s{a.seed}_lane{lane}"
         key += "_text" if a.text else ""
         cpath = Path(a.cache) / f"{key}.pt"
         oracle = None
@@ -224,16 +237,20 @@ def main():
                 t0 = time.time()
                 model.reset_state()
                 tok = None
+                snaps, firsts = {}, {}
                 tap_o: dict = {}
                 if a.tap_resid:
                     for li, layer in zip(model.layer_ids, model.layers):
                         layer.hc_write = _tap_wrap(layer.dec.hc_write, tap_o, li)
-                for t in range(a.n):
-                    r = model.step(lane_tokens(prompt[t], lane))
+                for t in range(nmax):
+                    r = model.step(lane_tokens(prompt_full[t], lane))
                     tok = int(r.tokens[lane])
-                    if t % 64 == 0 or t == a.n - 1:
+                    if t % 64 == 0 or t == nmax - 1:
                         rec(ev="oracle_step", t=t, secs=round(time.time() - t0, 1))
-                sn = snap()
+                    if t + 1 in ns and t + 1 != nmax:
+                        snaps[t + 1], firsts[t + 1] = snap(t + 1), tok
+                sn = snaps[nmax] = snap(nmax)
+                firsts[nmax] = tok
                 resid = None
                 if a.tap_resid:  # before the follow-up steps overwrite the tapped tensors
                     resid = {kk: _row(io.read(v, 0), lane) for kk, v in tap_o.items()}
@@ -241,79 +258,110 @@ def main():
                     for layer in model.layers:
                         del layer.__dict__["hc_write"]
                 toks, taps, resid_f = follow(model, tok, lane, a.follow, io, k, tap=a.tap_resid)
-                oracle = dict(snap=sn, first=tok, follow=toks, taps=taps, secs=time.time() - t0)
+                oracle = dict(
+                    snaps=snaps, firsts=firsts, snap=sn, first=tok, follow=toks, taps=taps, secs=time.time() - t0
+                )
                 if resid is not None:
                     oracle["resid"], oracle["resid_f"] = resid, resid_f
                 cpath.parent.mkdir(parents=True, exist_ok=True)
                 torch.save(oracle, cpath)
-                rec(ev="oracle", first=tok, follow=toks, secs=round(oracle["secs"], 1))
+                rec(ev="oracle", firsts=firsts, follow=toks, secs=round(oracle["secs"], 1))
+            oracle.setdefault("snaps", {nmax: oracle["snap"]})  # caches of the single-n format
+            oracle.setdefault("firsts", {nmax: oracle["first"]})
         # ------------------------------------------------------------------------------------------------ SP4 prefill
-        model.reset_state()
-        io.sync()
-        t0 = time.time()
-        tap_p: dict = {}
-        if a.tap_resid:
-            for li, layer in zip(model.layer_ids, ops.layers):
-                layer.hc_write = _tap_wrap_pf(layer.hc_write, tap_p, li)
         if a.profile:
             _install_profile(ops, rec)
-        res = driver.prefill_forward(prompt.tolist(), "r0", user=lane)
-        io.sync()
-        wall = time.time() - t0
-        rec(ev="prefill", first=res.first_token, n=res.n_tokens, wall_s=round(wall, 3), timings=res.timings, seams=seams.count,
-            stage_s=round(ops.t_stage, 3), tok_per_s=round(res.n_tokens / wall, 1), chunks=[c.n_real for c in res.chunks])  # fmt: skip
-        if a.tap_resid and oracle is not None and "resid" in oracle:
-            ch = res.chunks[-1]
-            m = ch.n_pad // k
-            owner, row = (ch.n_real - 1) // m, (ch.n_real - 1) % m
-            cmp_ = {}
-            for kk, v in tap_p.items():
-                x = _row(io.read(v, owner), row)
-                cmp_[f"{kk[0]}.{kk[1]}"] = [
-                    round(ct.pcc(x, oracle["resid"][kk]), 6),
-                    round(ct.gain(x, oracle["resid"][kk]), 5),
-                ]
-            rec(ev="resid_pcc_gain", items=cmp_)
-        if a.profile:
-            rec(ev="profile", ms={kk: round(v * 1e3, 2) for kk, v in sorted(ops.profile.items())})
-        sn = snap()
-        fl = sp4_dev.qsa_own_flags(os.environ.get(sp4_dev.QSA_MASK_ENV, "auto"), chips, lane // 16)
-        if fl is not None:  # masked pool writes: the chips that do not own the lane's pool must not have been touched
-            na = ct.nonowner_max_abs(model, lane, io.read, k, owners=lambda d: fl[d] > 0.5)
-            rec(
-                ev="nonowner_untouched",
-                ok=all(v == 0.0 for v in na.values()),
-                absmax=max(na.values(), default=0.0),
-                n=len(na),
-            )
-        if oracle is not None:
-            rep = ct.compare(sn, oracle["snap"])
-            summ = ct.summary(rep)
-            rec(ev="contract", ok=summ["ok"], kinds=summ["kinds"], missing=summ["missing"], first_ok=res.first_token == oracle["first"],
-                prefill_first=res.first_token, oracle_first=oracle["first"])  # fmt: skip
-            worst = sorted(((v.get("pcc", 1.0), kk) for kk, v in rep["items"].items()))[:12]
-            rec(ev="worst", items=[(round(p, 6), kk) for p, kk in worst])
-            # teacher-forced: the oracle's first token feeds both continuations (a random prompt has near-tied logits: the argmax may differ and
-            # would make the two continuations incomparable although the states agree)
-            toks, taps, resid_f = follow(model, oracle["first"], lane, a.follow, io, k, tap=a.tap_resid)
-            if resid_f is not None and "resid_f" in oracle:
+        for n in ns:
+            last = n == nmax
+            prompt = prompt_full[:n]
+            for rep_i in range(
+                a.repeat
+            ):  # repeats > 1: the first one pays the program compile, the last one is the timing
+                model.reset_state()
+                io.sync()
+                t0 = time.time()
+                tap_p: dict = {}
+                if a.tap_resid:
+                    for li, layer in zip(model.layer_ids, ops.layers):
+                        layer.hc_write = _tap_wrap_pf(layer.hc_write, tap_p, li)
+                res = driver.prefill_forward(prompt.tolist(), "r0", user=lane)
+                io.sync()
+                wall = time.time() - t0
+                rec(ev="prefill", n_req=n, rep=rep_i, first=res.first_token, n=res.n_tokens, wall_s=round(wall, 3), timings=res.timings,
+                    seams=seams.count, stage_s=round(ops.t_stage, 3), tok_per_s=round(res.n_tokens / wall, 1),
+                    chunks=[c.n_real for c in res.chunks])  # fmt: skip
+                if a.profile:
+                    rec(
+                        ev="profile",
+                        n_req=n,
+                        rep=rep_i,
+                        ms={kk: round(v * 1e3, 2) for kk, v in sorted(ops.profile.items())},
+                    )
+                    ops.profile.clear()
+                if rep_i + 1 < a.repeat:
+                    driver.release("r0")
+            if a.tap_resid and oracle is not None and "resid" in oracle:
+                ch = res.chunks[-1]
+                m = ch.n_pad // k
+                owner, row = (ch.n_real - 1) // m, (ch.n_real - 1) % m
+                cmp_ = {}
+                for kk, v in tap_p.items():
+                    x = _row(io.read(v, owner), row)
+                    cmp_[f"{kk[0]}.{kk[1]}"] = [
+                        round(ct.pcc(x, oracle["resid"][kk]), 6),
+                        round(ct.gain(x, oracle["resid"][kk]), 5),
+                    ]
+                rec(ev="resid_pcc_gain", items=cmp_)
+            sn = snap(n)
+            fl = sp4_dev.qsa_own_flags(os.environ.get(sp4_dev.QSA_MASK_ENV, "auto"), chips, lane // 16)
+            if (
+                fl is not None
+            ):  # masked pool writes: the chips that do not own the lane's pool must not have been touched
+                na = ct.nonowner_max_abs(model, lane, io.read, k, owners=lambda d: fl[d] > 0.5)
                 rec(
-                    ev="follow_resid_pcc_gain",
-                    items={
-                        f"{kk[0]}.{kk[1]}": [
-                            round(ct.pcc(v, oracle["resid_f"][kk]), 6),
-                            round(ct.gain(v, oracle["resid_f"][kk]), 5),
-                        ]
-                        for kk, v in resid_f.items()
-                    },
+                    ev="nonowner_untouched",
+                    n_req=n,
+                    ok=all(v == 0.0 for v in na.values()),
+                    absmax=max(na.values(), default=0.0),
+                    n=len(na),
                 )
-            same = [x == y for x, y in zip(toks, oracle["follow"])]
-            tap_pcc = [round(ct.pcc(x, y), 6) for x, y in zip(taps, oracle["taps"])]
-            rec(ev="follow", tokens=toks, oracle=oracle["follow"], same=same, n_same=sum(same), tap_pcc=tap_pcc)
-        else:
-            toks, _, _ = follow(model, res.first_token, lane, a.follow, io, k)
-            rec(ev="follow", tokens=toks)
-        driver.release("r0")
+            if oracle is not None:
+                rep = ct.compare(sn, oracle["snaps"][n])
+                summ = ct.summary(rep)
+                rec(ev="contract", n_req=n, ok=summ["ok"], kinds=summ["kinds"], missing=summ["missing"],
+                    first_ok=res.first_token == oracle["firsts"][n], prefill_first=res.first_token, oracle_first=oracle["firsts"][n])  # fmt: skip
+                worst = sorted(((v.get("pcc", 1.0), kk) for kk, v in rep["items"].items()))[:12]
+                rec(ev="worst", n_req=n, items=[(round(p, 6), kk) for p, kk in worst])
+                if last:
+                    # teacher-forced: the oracle's first token feeds both continuations (a random prompt has near-tied logits: the argmax may differ
+                    # and would make the two continuations incomparable although the states agree)
+                    toks, taps, resid_f = follow(model, oracle["first"], lane, a.follow, io, k, tap=a.tap_resid)
+                    if resid_f is not None and "resid_f" in oracle:
+                        rec(
+                            ev="follow_resid_pcc_gain",
+                            items={
+                                f"{kk[0]}.{kk[1]}": [
+                                    round(ct.pcc(v, oracle["resid_f"][kk]), 6),
+                                    round(ct.gain(v, oracle["resid_f"][kk]), 5),
+                                ]
+                                for kk, v in resid_f.items()
+                            },
+                        )
+                    same = [x == y for x, y in zip(toks, oracle["follow"])]
+                    tap_pcc = [round(ct.pcc(x, y), 6) for x, y in zip(taps, oracle["taps"])]
+                    rec(
+                        ev="follow",
+                        n_req=n,
+                        tokens=toks,
+                        oracle=oracle["follow"],
+                        same=same,
+                        n_same=sum(same),
+                        tap_pcc=tap_pcc,
+                    )
+            elif last:
+                toks, _, _ = follow(model, res.first_token, lane, a.follow, io, k)
+                rec(ev="follow", n_req=n, tokens=toks)
+            driver.release("r0")
         ok = True
     except BaseException as e:  # noqa: BLE001
         rec(ev="error", err=repr(e)[:600], tb=traceback.format_exc()[-1800:])
