@@ -108,17 +108,21 @@ void kernel_main() {
 
     const auto read_gate_up = [&](uint32_t e, uint32_t j) {
         cbgu.reserve_back(GU_TILES);
-        for (uint32_t k = 0; k < d_tiles; ++k) {
-            // [E, d, H]: a block's k rows are hidden_tiles apart; blocked [E, H / B, d, B]: the block is contiguous
-            const uint32_t page = blocked_gate_up ? ((e * (hidden_tiles / block_tiles) + j) * d_tiles + k) * block_tiles
-                                                  : (e * d_tiles + k) * hidden_tiles + j * block_tiles;
-            for (uint32_t h = 0; h < block_tiles; ++h) {
-                const uint32_t slot = (k * GU_WIDTH + 2 * h) * weight_tile_bytes;
-                noc.async_read(gate_acc, cbgu, weight_tile_bytes, {.page_id = page + h}, {.offset_bytes = slot});
-                noc.async_read(
-                    up_acc, cbgu, weight_tile_bytes, {.page_id = page + h}, {.offset_bytes = slot + weight_tile_bytes});
+        // gate's tiles, then up's: consecutive reads go to consecutive pages (DRAM banks) of one tensor
+        const auto read_half = [&](const auto& acc, uint32_t u) {
+            for (uint32_t k = 0; k < d_tiles; ++k) {
+                // [E, d, H]: a block's k rows are hidden_tiles apart; blocked [E, H / B, d, B]: the block is contiguous
+                const uint32_t page = blocked_gate_up
+                                          ? ((e * (hidden_tiles / block_tiles) + j) * d_tiles + k) * block_tiles
+                                          : (e * d_tiles + k) * hidden_tiles + j * block_tiles;
+                for (uint32_t h = 0; h < block_tiles; ++h) {
+                    const uint32_t slot = (k * GU_WIDTH + 2 * h + u) * weight_tile_bytes;
+                    noc.async_read(acc, cbgu, weight_tile_bytes, {.page_id = page + h}, {.offset_bytes = slot});
+                }
             }
-        }
+        };
+        read_half(gate_acc, 0);
+        read_half(up_acc, 1);
         noc.async_read_barrier();
         cbgu.push_back(GU_TILES);
     };
