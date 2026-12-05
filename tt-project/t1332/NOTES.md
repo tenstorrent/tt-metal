@@ -101,14 +101,45 @@ Looks made so far (AI looks, no person; self-test sheets of seed 44 from task 13
 - 07:28 PST: jobs 759 and 760 still queued, 2nd and 3rd behind running 757 (FastH3 task 1321) and 758 (another
   project). `WAIT20:` note sent.
 
-## Next step (the wake)
+## Run 4869 (07:40-08:15 PST 12-05): the read of the new arms, the verdict
 
-1. `ls tt-project/t1332/*.done`; `cat` them (rc); if a chain failed, read its broker log first (last 20 lines, first error line).
-2. Read /home/smarton/fasth3/private/blur-olderos/TABLE-FUR.txt (section 8 first: sigmas, start noise 'same', warnings none).
-3. Look at crops/fur-new-s{44,42,43}-f{8,24,120}.jpg and first/first-s*-*.jpg (F3 strands, F5 window, F6 pose jump at frames 1-2);
-   the old arms' sheets crops/fur-old-*, fur-hifi-* for the per-arm crop look.
-4. Judge every arm on F1-F6: raw export / with the sharpen only / not at all. VBench (fasth3-score) only for an arm that reaches F1 raw.
-5. Write the hand-off message (at most 30 lines), cells: olderos-read, rule, fl-served, web-served, fl-regrid-4, fl-p279-hifi,
-   fl-two-low, sharpen-measure, recommendation; unrunnable: fl-2p-4p3, fl-2p-3p1, fl-2p-card-sampler, web-2p-8p3 (NO2P).
-6. `ttp obligation receipt o496 "<evidence>"` once the message is checked. A note to sulphur only for an arm passing every row.
-7. The message's `web-served` cell comes from TABLE-WEB.txt (above); say the rows are serving's own export of the chat's clips.
+- Chains: `c1332q7a.done` 0, `c1332q7ah.done` 0. Broker job 759 (q7a: g31, g30, p3031, three seeds, 9 clips kept) ended 07:34 PST,
+  job 760 (q7ah: p31, three seeds, 3 clips kept) 07:36 PST. Post step ended 07:52 PST (`log/post.done`).
+  Table section 8: all 12 clips ran the planned sigmas, start noise the same as task 1315's, no warnings.
+- Table: `/home/smarton/fasth3/private/blur-olderos/TABLE-FUR.txt` (fur rule, the judged view; section 3 the whole-frame view).
+- **F1: no old Eros arm reaches the fur line 2.09 / 2.15 / 2.01 on the raw export.** Three-seed mean, frames 8 / 24 / 120, raw:
+  sv 1.20 / 1.45 / 1.13; p31 1.47 / 1.67 / 1.09; e8 1.52 / 1.62 / 1.29; h-sv 1.27 / 1.38 / 1.18; h-e8 1.67 / 1.63 / 1.41;
+  g31 1.56 / 1.91 / 1.17; g30 1.48 / 1.72 / 1.15; p3031 1.77 / 2.12 / 1.25; h-p31 1.72 / 1.85 / 1.18; Console 2.39 / 2.45 / 2.31.
+  With the sharpen only (never a pass by itself): e8, h-e8, p3031. h-p31 with the sharpen reads 2.98 / 3.28 / 2.01 (table rounds 120 to short 0.00
+  but prints miss: under 2.01 before rounding). g31 with the sharpen 2.66 / 3.25 / 1.88, served with the sharpen 1.96 / 2.37 / 1.84.
+- Nearest arm: p3031 (served's 4 forwards, then re-noise to 0.444 and 0.279: 6 forwards). Short 0.32 / 0.03 / 0.76 raw; whole-picture flicker
+  ratio 1.003 (F4 miss by 0.003), fur flicker 1.330 (under served's 1.407); luma -1.5 / -1.4 / -2.0 against served's -4.3 / -4.5 / -4.6;
+  head row as served (D 13 | 0 | 0); 12.78 s denoise + decode, 4.78 s over the 8.0 s stream budget.
+- The free arm: g31 (4 forwards on nodes 0 12 24 31 32, last step from sigma 0.279 instead of 0.799): 8.82 s against served's 8.83 s,
+  fur +30% at frames 8 and 24, whole-picture flicker 0.915 of served, luma -2.0 / -2.2 / -3.4. But its motion differs from served
+  (PSNR 24-26 dB) and on seed 44 the head sinks 24 px in frames 1-8 against served's 12: worse on the head row. Frame 120 unchanged (1.17).
+- Why old Eros ends soft (the causes the order names, each with its arm): last-step sigma is a part (g31: +30% at 8 and 24, nothing at 120);
+  more low-noise forwards add more (p3031) but not to the line; the card's own 8 Euler steps do not reach it either (e8 1.52 / 1.62 / 1.29);
+  precision is not it (h-sv 1.27 / 1.38 / 1.18 against 1.20 / 1.45 / 1.13); the refine pass cannot run on this file (NO2P).
+  Frame 120 reads 1.08-1.41 on every arm against Console's 2.31: the mid-clip softness is in the file, no step change moves it.
+- AI looks (no person has watched a clip), `crops/fur-new-s{44,42,43}-f{8,24,120}.jpg`, all nine sheets:
+  F3: Console's 2x crop shows single strands on the chest fur at all three frames on all three seeds. No old Eros arm does at any frame:
+  served is smooth plush; g31, p3031 and h-p31 show a little more chest texture at frames 8 and 24 (clumps, not strands); at frame 120
+  every old Eros arm is soft, eyes closed, and the arms are not told apart by eye.
+  F5: the subject stays in the window on all sheets; on old Eros the hedgehog sits further right and smaller, so the window holds more
+  smooth face and less chest fur than Console's: a part of the gap is content, not sharpness. Judged in place, not shifted.
+  F6 (`first/first-s44-*-g31.jpg`, `-p3031.jpg`): no pose jump at frames 1-2 on either. p3031 follows served frame by frame; g31 opens the
+  eyes about two frames later and the head sits lower (the head row above).
+- Stop condition met: no further old Eros job. No VBench (no arm reached F1 raw). No note to sulphur (no arm passes every row).
+- Choices left, for the coordinator to take to the chat as a proposal:
+  1. ErosMax in old Eros's place: the chat's ErosMax stream clip reads 1.74 / 2.10 / 2.21 in the fur window (serving's sharpen on) and
+     1.31 / 1.31 / 1.26 whole frame, flicker 1.117; old Eros's stream clip 1.22 / 1.34 / 1.09 and 0.94 / 0.93 / 0.79. Task 1328 has its arms.
+  2. The export sharpen on old Eros as served: 1.96 / 2.37 / 1.84 (short 0.13 / 0 / 0.17), fur flicker 1.577 against 1.407 raw, whole-frame
+     flicker 1.223 against 1.137: nearer, still under the line at 8 and 120, and more flicker.
+  3. g31 with the sharpen: 2.66 / 3.25 / 1.88 (short 0.13 at 120), fur flicker 1.483, whole-frame flicker 1.127 (under served's raw 1.137),
+     no time cost; open: the head row on seed 44 and that it changes the motion.
+  4. p3031 with the sharpen for web jobs only (not streams): 3.00 / 3.65 / 2.04, +3.9 s a clip.
+
+## Next step
+
+None: the task ended with run 4869. Data and frames stay until 2026-12-12 (ledger entries 7375 and 7385).
