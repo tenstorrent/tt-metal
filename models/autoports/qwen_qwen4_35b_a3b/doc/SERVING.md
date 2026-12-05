@@ -376,11 +376,12 @@ runs these (`capture` -> `_warm_prefill`, 6-23 s):
 Pad cost (TTFT): a chunk runs at the smallest bucket >= its length, and the pad rows are masked out of every state /
 KV write. In the worst case (129 tokens -> 512) the chunk does 4x the rows; at >= 1K tokens it is under 2x.
 
-INTERIM (REPORT choices), until the QSA prefill is fixed-shape everywhere:
-- After every prefill the generator re-captures the decode trace: 64 ms on device, included in TTFT.
-- tests/test_generator_e2e.py `--cases recapture` checks bitwise that a capture changes no slot state: PASS (gen_e2e11).
-- After every prefill: L1 allocated must equal the post-warm-up level exactly. DRAM / L1_SMALL may grow only in a
-  call that added program-cache entries; the new entries, bytes per entry and the total since warm-up are logged.
+After every prefill (`_after_prefill`): L1 allocated must equal the post-warm-up level exactly, the program-cache
+entry count must not grow (every prefill shape, QSA context buckets included, is warmed: qsa_pf_bk3 0 new entries),
+and DRAM / L1_SMALL must not grow. The interim re-capture of the decode trace after every prefill is removed (64 ms of
+TTFT; a bitwise no-op per `--cases recapture`, gen_e2e11, and handoff3 recapture on / off identical).
+`QWEN4_RECAPTURE_AFTER_PREFILL=1` restores it; `QWEN4_ALLOW_POSTWARM_COMPILE=1` (non-bucketed bisect runs only) logs
+new entries and re-captures instead of failing.
 
 Served B=1 (serve_q4r_b1, snapshot 0337450aaec): probe and served_check ALL PASS. 152 tok/s per user; TTFT 1.70 s
 for a 35-token prompt (L1 park / restore ~0.2 s and recapture included). Startup 67 s with a warm cache.

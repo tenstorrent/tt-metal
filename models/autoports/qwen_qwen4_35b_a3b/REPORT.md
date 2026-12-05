@@ -85,10 +85,12 @@ fixed 03:35Z so run_cost.py can attribute items).
   and 1.0 pt (reasoning) on top of v1 (gate: <= 0.5 pt; KL +0.003 / -0.004 passed). No outlier rows to keep in bf16.
 - Serving, prefill chunk lengths bucketed (128 / 512 / 1K / 2K / 4K / 8K; pad masked out of state / KV writes) and
   every bucket warmed before the decode trace capture, so prefill compiles nothing (and allocates no CCL semaphores)
-  after the capture. INTERIM, to be dropped once the QSA prefill is fixed-shape (context bucketing, scheduled with the
-  QSA prefill agent): the generator re-captures the decode trace after every prefill (capture records, executes
-  nothing: e2e --cases recapture checks slot state bitwise), and fails on any device-memory growth across a prefill
-  vs the post-warm-up level. Cost per prefill: recapture time in the TTFT numbers (SERVING.md 10).
+  after the capture. The QSA prefill is fixed-shape too (context buckets warmed; qsa_pf_bk3: 0 program-cache entries
+  after the warm-up over 18 chunks of every kind), so after every prefill the generator now fails on any new
+  program-cache entry and on any device-memory growth vs the post-warm-up level. The interim re-capture of the decode
+  trace after every prefill is removed (off by default; it was a bitwise no-op, gen_e2e11 / handoff3, and cost 64 ms
+  of TTFT; QWEN4_RECAPTURE_AFTER_PREFILL=1 restores it, QWEN4_ALLOW_POSTWARM_COMPILE=1 logs instead of failing for
+  non-bucketed bisect runs).
 - QSA prefill kv check (random weights): split into two exact checks instead of loosening the 1-ulp bound. The
   device's RMSNorm sums in SFPU REDUCE_ROW order, which torch cannot reproduce, so a few values land 1 ulp across a
   bf16 rounding boundary. Now (1) kv must be within 1 bf16 ulp of a reference that uses the device's own 1/rms, and
