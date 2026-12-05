@@ -57,3 +57,74 @@
 - Golden test progress: 20/20 passing.
 - Issues encountered: the Tracy profiler run occasionally emits no CSV, so the measurement script retries.
 - Tests added: none. The existing unit suite covers the new default path, including 1-page cores where writer 0 gets no units, and RM pages shorter than the unit.
+
+## Perf 1 — host cost per call (common runtime args), measured breakdown, 3-idea tournament
+- Date: 2026-12-05. Chip 3, Blackhole p150b, 110 worker cores. Base: commit 59bc498. Device ns = median of launches 2..12 of `DEVICE KERNEL DURATION [ns]` (Tracy, `--no-py-zones`). Host µs = `generated/meta/g6_ones/bench/host_breakdown.py` (no profiler; stock and op in the same process) unless marked "bench" (BENCH_HOST=1 under Tracy). Measured cells: c3 (160 tiles, PERF FOCUS) and c2 (1536 tiles). c1 and c4 are 4 tiles and 1 page; they are covered by the golden suite and listed only as a no-regression guard.
+- Instrumentation (permanent): `DeviceZoneScopedN` zones `writer_fill`, `writer_write` and `writer_barrier` in `g6_ones_writer.cpp`. `perf_instrumentation.hpp` does not exist in this tree. The zones run 3 times per RISC per launch, far from the 125-zone cap. The zones add about 40–90 ns of profiler cost, so the zoned baselines below are higher than the operator's unzoned numbers.
+
+### Measured breakdown (before)
+- Device, cumulative ablation (writes stubbed / fill stubbed / both stubbed, profiler on):
+  - c3: full 2506, no writes 601, no fill 2373, both 465 ns.
+  - c2: full 9679, no writes 954, no fill 9254, both 464 ns.
+  - Writes dominate: c3 ≈ 1.9 µs against a DRAM bound of 1.29 µs; c2 ≈ 8.8 µs against 6.20 µs. Fill is 130–450 ns. Launch overhead is fixed at about 465 ns.
+  - Zones on c3: fill 177 ns per RISC; write zone mean 1.29 µs, max 2.15 µs. Per-core span balance is 1.29 on c3 (50 cores write 2 pages, 60 write 1) and 1.42 on c2, where every core writes the same number of pages, so the c2 imbalance comes from NoC/DRAM contention.
+- Host per call, my measurement (the operator's figures confirmed):
+  - c3: 169.4 µs vs stock 74.1. Split: validate 2.4, allocate 6.5, `get_program_descriptor` cache hit 75.5, `generic_op` 65.2.
+  - c2: 177.8 µs vs stock 75.2. Split: descriptor hit 84.2, `generic_op` 69.5.
+  - Cause, from reading the source: on a cache hit the Python loop wrote dst_addr into 110 cores × 2 kernels of per-core runtime args. `generic_op` has no buffer bindings for raw uint32 args, so on a hit it takes the slow path `apply_descriptor_runtime_args`, which copies every per-core vector.
+- Ranked by headroom:
+  1. Host per-core runtime-arg patching (~140 µs of ~170).
+  2. Device writes (c3 1.47× the DRAM bound).
+  3. Host fixed cost (~20 µs).
+  4. Fill.
+
+### Portfolio and verdicts
+- **host_common_args** (operator candidate B): **WIN, graduated.**
+  - dst_addr becomes the only runtime arg, one *common* runtime arg per kernel. There are no per-core runtime args. Each core derives start_page, core_pages and block size from `get_relative_logical_x/y()` plus compile-time split constants (grid_x, n_g1, pages_g1, pages_g2, max_block_pages). These depend only on page count and grid, which are already in the cache key, so no extra kernel compiles.
+  - A host-only test checks that the in-kernel formula matches `split_work_to_cores` for 6 grids and page counts 1–599, 1536, 4096, 12345 and 65536.
+  - Host (subagent): c3 169→28 µs, c2 173→28 µs.
+  - A half-measure was also measured: keep the per-core vectors and move only dst_addr to common args. It gave 89 µs because `generic_op` still copies all 220 vectors. Not graduated.
+  - Device: c3 2491→2439, c2 9670→9592 (flat).
+- **host_fixed_trim** (operator candidate A): **WIN, partly graduated.**
+  - Graduated:
+    - (1) validate() resolves the device classes once and recognises `ttnn.DRAM_MEMORY_CONFIG` by identity: 2.85→1.09 µs on c3.
+    - (2) Allocate from a cached `ttnn.TensorSpec`: 6.7→6.2.
+    - (3) A per-call cache keyed on (device, shape, dtype, layout, grid, knobs) holds the spec and descriptor entry, so a repeat call skips the descriptor-key nanobind queries: about 4.1→1.2 µs on c1. The grid is still re-read on every call, so a reused `id(device)` cannot replay a stale core set.
+  - Measured, not graduated:
+    - (4) Calling the bound `.function` of `allocate_tensor_on_device` and `generic_op` directly saves about 2–3 µs, but it bypasses ttnn's FastOperation wrappers (logging, comparison mode, graph capture).
+    - (5) `custom_program_hash`: 64.3→63.3 µs, inside noise, and it adds aliasing risk.
+- **dev_unit_balance** (device; balance 512 B write units across cores instead of pages): **REGRESSION, not graduated.**
+  - c3: 2502→2985 ns (+19%). c2: 9753→9865 ns (flat).
+  - Controls with identical per-core page counts but different placement of the 2-page cores measured 2482–3139 ns. So c3 depends on where the traffic comes from on the grid (a row gradient on the NoC0 writer), not on how much the busiest core writes. The current split, with the heavy cores in the top rows, was the best arrangement measured.
+  - Its only win is c4 (770→637 ns, 1 page on 8 cores). That cell is too small to target this round, so the win is recorded but not taken.
+  - Domain: correct everywhere tested; measured regression wherever pages ≥ cores with uneven page counts.
+- operator candidate B: graduated - common runtime arg dst_addr, in-kernel split, no per-core runtime args - c3 device 2506 → 2433 ns, host 169.4 → 26.0 µs (plain) / 30.4 (bench); c2 device 9679 → 9784 ns (noise), host 177.8 → 25.2 µs.
+- operator candidate A: graduated (validate fast path, cached TensorSpec, per-call descriptor-entry cache; the wrapper bypass and custom_program_hash were not graduated) - included in the totals above; validate 2.4 → 2.0–2.2 µs, descriptor hit 75.5 → 2.9 µs on c3.
+
+### Graduation and domain
+- One path everywhere: per-core runtime-arg vectors, `_block_plan` and the per-hit patch loop are deleted. No carve-outs.
+- The only limit is structural. The in-kernel derivation assumes `ROW_WISE=True` and a split from core (0,0), which is the op's only configuration. The descriptor asserts this at build time, so a different setting fails loudly rather than giving wrong output.
+
+### Whole-op after (device ns zoned, before → after; host µs plain, op vs stock)
+| case | device ns | host µs per call (op / stock) | programs per call |
+|---|---|---|---|
+| c3 (focus) | 2506 → 2433 | 169.4 → 26.0 / 75.8 | 1 |
+| c2 | 9679 → 9784 (noise) | 177.8 → 25.2 / 73.5 | 1 |
+| c1 (guard) | 719 → 682 | 34.2 → 25.9 / 25.1 | 1 |
+| c4 (guard) | 769 → 727 | 31.1 → 26.4 / 15.9 | 1 |
+
+- Goal check: on c2 and c3 the op is now faster than stock ttnn.ones on device (stock, unzoned, from the operator's figures: 17.0 / 4.05 µs) and about 2.9× faster on host.
+- c1 is at stock's host time within noise. c4 stays about 10 µs above stock on host because stock launches no program there, while this op must launch exactly one (BB-01). c1 and c4 are 4 tiles and 1 page, below the measured-cell threshold.
+
+### Guard-set no-regression
+- Golden suite 20/20, including LOOSE_CASES[8] (one program, no rebuild) and LOOSE_CASES[10] (cache order).
+- Unit suite 88/88, including the 60-case layout matrix: bf16, fp32 and uint32 × TILE and ROW_MAJOR, with non-aligned and short RM pages. Output is bit-exact.
+- One kernel path × 2 layouts × DRAM interleaved; every representative (c1 to c4) is at or below its zoned baseline on device.
+
+### Helper bypasses
+| helper | kind | what was missing / hard | helper ns | raw ns | site |
+|---|---|---|---|---|---|
+| dataflow_kernel_lib::fill_l1_range<4> | capability | one volatile store per loop iteration with no unrolling; on c3 the fill is on the critical path ahead of every write (carried over from Refinement 3, unchanged this round) | ~0.2–0.4 µs slower per 4 KB (R3 measurement) | unrolled 8-way loop | g6_ones_writer.cpp:37 (fill_words_unrolled8), called at :124 |
+| no helper covers this (DRAM page writer from a constant L1 source) | capability | no kernel_lib dataflow helper writes pages to DRAM from a fixed source region; raw `noc_async_write` + `TensorAccessor` (unchanged this round) | n/a | n/a | g6_ones_writer.cpp (store loop) |
+
+No new bypass was added in Perf 1.
