@@ -1,0 +1,1 @@
+{"event":"test_run","status":"pass","tests":"test_g6_move.py (8, plain+dev), golden (9), MAX_CHUNK_BYTES in {S,3264,16}","perf_ns":{"above_half":433,"above_full":367},"ts":"2026-12-05T03:32:16+01:00"}
