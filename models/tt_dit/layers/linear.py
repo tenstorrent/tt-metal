@@ -731,8 +731,8 @@ class RowParallelLinear(Module):
     def forward_fused_addcmul(
         self,
         x: ttnn.Tensor | list[ttnn.Tensor],
-        addcmul_a: ttnn.Tensor,
-        addcmul_b: ttnn.Tensor,
+        addcmul_a: ttnn.Tensor | None = None,
+        addcmul_b: ttnn.Tensor | None = None,
         scalar: float = 1.0,
         *,
         compute_kernel_config=None,
@@ -742,7 +742,8 @@ class RowParallelLinear(Module):
     ) -> ttnn.Tensor:
         """Fused RowParallel matmul + reduce-scatter + addcmul at the RS final write step.
 
-        Computes: output = addcmul_a + scalar * rs_result * addcmul_b
+        Computes: output = addcmul_a + scalar * rs_result * addcmul_b, or rs_result alone when
+        addcmul_a and addcmul_b are not given.
 
         ``x`` may be a single tensor or a 2-element list ``[prefix, suffix]`` for fused concat over K.
         The weight must be per-segment tile-padded (see ``prepare_weight_for_concatenated_input``).
@@ -817,7 +818,7 @@ class RowParallelLinear(Module):
             barrier_semaphore=None if use_persistent_buffer else self.ccl_manager.get_barrier_semaphore(self.mesh_axis),
             using_persistent_buffers=use_persistent_buffer,
             optional_rs_output_tensor=rs_output_buffer,
-            fused_ternary_scalar=scalar,
+            fused_ternary_scalar=scalar if addcmul_a is not None else None,
             addcmul_input_tensor1=addcmul_a,
             addcmul_input_tensor2=addcmul_b,
             dtype=dtype,

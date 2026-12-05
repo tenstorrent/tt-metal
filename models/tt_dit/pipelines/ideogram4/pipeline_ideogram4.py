@@ -242,9 +242,9 @@ _PRESETS: dict[tuple[int, ...], dict] = {
     # The trace region its default resolutions need is unmeasured.
     (2, 4): {"tp": (2, 0), "sp": (4, 1), "num_links": 2, "topology": ttnn.Topology.Linear},
     # BH Galaxy 4x8, 2D torus Ring: TP4 (axis 0) x SP8 (axis 1). The four kept step traces of its
-    # default resolutions (the four 2K serving sizes) allocate 10.9 MB in each of the 8 DRAM banks
-    # (87 MB), which filled 87% of a 100 MB region (12.5 MB per bank; jobs 179862, 180015).
-    # trace_region_size is what the mesh must be opened with for them: 128 MB (16 MB per bank, 68% used).
+    # default resolutions (the four 2K serving sizes) allocate 14.3 MB in each of the 8 DRAM banks;
+    # the fused matmul + reduce-scatter in ff2 doubled them from 7.1 MB. trace_region_size is what the
+    # mesh must be opened with for them: 128 MB (16 MB per bank, 89% used).
     (4, 8): {
         "tp": (4, 0),
         "sp": (8, 1),

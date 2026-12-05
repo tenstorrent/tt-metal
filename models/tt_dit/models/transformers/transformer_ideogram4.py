@@ -9,7 +9,7 @@ import torch
 import ttnn
 
 from ...layers.embeddings import Embedding
-from ...layers.linear import ColParallelLinear, Linear
+from ...layers.linear import ColParallelLinear, Linear, RowParallelLinear
 from ...layers.module import Module, ModuleList
 from ...layers.normalization import DistributedRMSNorm, LayerNorm, RMSNorm
 from ...parallel.config import DiTParallelConfig
@@ -60,6 +60,16 @@ def _refill(table: ttnn.Tensor | None, new: ttnn.Tensor) -> ttnn.Tensor:
     return table
 
 
+# Ring SDPA (q_chunk, k_chunk) by (heads, rows) per device, swept on the 4x8 Blackhole Galaxy (5 heads,
+# 11x10 worker grid) over q in 64..256 and k in 128..512 at the serving sizes' rows per device.
+# 2304 rows (2048x2048) keeps the default (128, 256). Measured per call against the default:
+# 1632 rows (1360x2048) 1200 -> 1172 us, 1408 rows (2048x1152, 1152x2048) 948 -> 933 us.
+_RING_SDPA_CHUNKS = {
+    (5, 1632): (96, 256),
+    (5, 1408): (128, 384),
+}
+
+
 # RoPE is applied with ttnn.experimental.rotary_embedding_llama (the INTERLEAVED
 # adjacent-pair convention, rotate via the 32x32 transformation matrix). The reference
 # MRoPE is half-split; we permute Q/K channels + cos/sin into the interleaved layout
@@ -92,14 +102,12 @@ class Ideogram4TransformerBlock(Module):
         block norms are DistributedRMSNorm (cross-device stats via one small stats
         all-gather), which removes the AllGather-to-replicated that the old
         replicated-hidden residual forced after every RowParallel reduce-scatter.
-      * The four big matmuls are ColParallel: qkv/ff1 fracture their output on
-        heads/inner; o/ff2 fracture their OUTPUT on hidden (Wan's `to_out` scheme)
-        so the residual add lands on the fractured stream directly — no RowParallel
-        reduce-scatter + separate all-gather. On Linear topology (the loudbox) the
-        fractured-hidden input to each ColParallel matmul is all-gathered to
-        replicated first (`use_nonfused_agmm`), matching Wan's Linear path. The
-        Ring-only fused input-AG-matmul / MM+RS ops are NOT used here (SP axis size
-        4 on the (4,2) loudbox runs Linear, exactly as Wan does for axes <= 4).
+      * qkv/ff1 are ColParallel and fracture their output on heads/inner; o fractures
+        its OUTPUT on hidden (Wan's `to_out` scheme) so the residual add lands on the
+        fractured stream directly. Each ColParallel matmul's fractured input is gathered
+        inside the matmul on a Ring (the Galaxy), and by a separate all-gather first on
+        Linear (the loudbox), as Wan does. ff2 is ColParallel like o on Linear, and
+        RowParallel with the reduce-scatter fused into the matmul on a Ring.
       * AdaLN (scale_msa, gate_msa, scale_mlp, gate_mlp) is projected fractured on
         hidden (ColParallel-style interleave) so the 4 branches align with the
         fractured norm outputs / residual.
@@ -146,6 +154,9 @@ class Ideogram4TransformerBlock(Module):
         # The fused per-head QK-norm (dit_fused_distributed_rmsnorm) needs a CCLManager on
         # every config (it allocates a semaphore + stats buffer), including single device.
         assert ccl_manager is not None, "Ideogram4TransformerBlock requires a CCLManager"
+        # On a Ring the ColParallel matmuls gather their TP-fractured input inside the matmul
+        # (all_gather_minimal_matmul_async), overlapping the gather with compute.
+        self.fused_agmm = self.tp_factor > 1 and ccl_manager.topology == ttnn.Topology.Ring
 
         # Head padding for TP divisibility (18 heads is not mesh-friendly).
         self.padded_heads = padding_config.target_heads if padding_config is not None else num_heads
@@ -223,9 +234,10 @@ class Ideogram4TransformerBlock(Module):
 
         # --- SwiGLU MLP: w2(silu(w1(x)) * w3(x)) ---
         # ff1 (ColParallel, swiglu) fuses w1 (gate) + w3 (value) and fractures its
-        # inner output; ff2 (ColParallel) fractures its OUTPUT on hidden to match the
-        # fractured residual (Wan scheme). ff2's input (fractured on inner) is
-        # all-gathered to replicated under Linear topology before the matmul.
+        # inner output. On a Ring ff2 is RowParallel: it multiplies the local inner slice and
+        # reduce-scatters the hidden-wide partial sums inside the matmul, which moves 4608 columns
+        # instead of gathering 12288. Elsewhere ff2 is ColParallel on the all-gathered input.
+        # Either way its output is fractured on hidden, matching the residual.
         self.ff1 = ColParallelLinear(
             hidden_size,
             intermediate_size,
@@ -235,7 +247,7 @@ class Ideogram4TransformerBlock(Module):
             mesh_axis=self.tp_axis,
             ccl_manager=ccl_manager,
         )
-        self.ff2 = ColParallelLinear(
+        self.ff2 = (RowParallelLinear if self.fused_agmm else ColParallelLinear)(
             intermediate_size,
             hidden_size,
             bias=False,
@@ -274,8 +286,8 @@ class Ideogram4TransformerBlock(Module):
             exp_approx_mode=False,
             min_blocked_pack_tiles=2,
         )
-        # Ring SDPA (sequence parallel) reserves the last worker row for the CCL all-gather.
-        self.sdpa_worker_grid = (device_grid.x, device_grid.y - 1)
+        # Ring SDPA (sequence parallel) reserves the last worker column for the CCL all-gather.
+        self.sdpa_worker_grid = (device_grid.x - 1, device_grid.y)
         self._ring_sdpa_pc_cache = {}
         # ------------------------------------------------------------------
         # MIXED math fidelity (mirrors Wan2.2): HiFi2 for the heavy per-token
@@ -337,25 +349,25 @@ class Ideogram4TransformerBlock(Module):
         self._modulation: tuple[ttnn.Tensor, ...] | None = None
 
     def _get_ring_sdpa_program_config(self, local_seq_len):
-        """Ring-SDPA program config (fixed q_chunk=128).
+        """Ring-SDPA program config: the measured chunk sizes for this (heads, rows) per device,
+        else q_chunk=128, k_chunk=256.
 
-        NOTE: a standalone *plain*-SDPA micro-sweep suggested q_chunk=256 was ~1.3x
-        faster at long local seq (4352 @ 2048px). That does NOT hold for the production
-        ring_joint SDPA: its extra joint/CCL circular buffers push q_chunk=256 past L1
-        ("CBs grow to 1712656 B > 1572864 B max L1") and it fails at true 2048px. So we
-        keep the proven q_chunk=128 at every resolution (k_chunk=256, head_dim cap).
+        q_chunk=256 does not fit L1 next to ring SDPA's joint/CCL buffers at head_dim 256
+        ("CBs grow to 1712656 B > 1572864 B max L1"), nor does k_chunk=512 with q_chunk >= 96.
         """
-        qc = self.sdpa_q_chunk_size
-        pc = self._ring_sdpa_pc_cache.get(qc)
+        qc, kc = _RING_SDPA_CHUNKS.get(
+            (self.n_local_heads, local_seq_len), (self.sdpa_q_chunk_size, self.sdpa_k_chunk_size)
+        )
+        pc = self._ring_sdpa_pc_cache.get((qc, kc))
         if pc is None:
             pc = ttnn.SDPAProgramConfig(
                 compute_with_storage_grid_size=self.sdpa_worker_grid,
                 q_chunk_size=qc,
-                k_chunk_size=self.sdpa_k_chunk_size,
+                k_chunk_size=kc,
                 exp_approx_mode=False,
                 min_blocked_pack_tiles=2,
             )
-            self._ring_sdpa_pc_cache[qc] = pc
+            self._ring_sdpa_pc_cache[(qc, kc)] = pc
         return pc
 
     def _merge_qkv_for_tp(self, qkv_weight: torch.Tensor) -> torch.Tensor:
@@ -456,12 +468,23 @@ class Ideogram4TransformerBlock(Module):
 
         No-op when TP is disabled. Used to feed the fractured residual/norm output
         into a ColParallel matmul (which expects replicated input) under Linear
-        topology (`use_nonfused_agmm` — the Ring fused input-AG-matmul is not used
-        on the size-4 SP axis of the (4,2) loudbox).
+        topology (`use_nonfused_agmm`).
         """
         if self.tp_factor <= 1:
             return t
         return self.ccl_manager.all_gather_persistent_buffer(t, dim=2, mesh_axis=self.tp_axis, use_hyperparams=True)
+
+    def _col_parallel(self, linear: ColParallelLinear, x: ttnn.Tensor):
+        """A ColParallel matmul on a TP-fractured input: gathered inside the matmul on a Ring,
+        by a separate all-gather first otherwise."""
+        if self.fused_agmm:
+            return linear(
+                x,
+                compute_kernel_config=self.matmul_compute_kernel_config,
+                parallel_config=self.parallel_config,
+                force_transpose=False,
+            )
+        return linear(self._all_gather_hidden(x), compute_kernel_config=self.matmul_compute_kernel_config)
 
     def _block_norm(self, norm, x: ttnn.Tensor, dynamic_weight: ttnn.Tensor | None = None) -> ttnn.Tensor:
         """Apply a block RMSNorm. DistributedRMSNorm requires 4-D input, so unsqueeze
@@ -558,10 +581,11 @@ class Ideogram4TransformerBlock(Module):
         # ----------------- feed-forward sub-block -----------------
         # norm(x) * (1 + scale_mlp): (1 + scale_mlp) folded into the ffn_norm1 affine.
         ff_in = self._block_norm(self.ffn_norm1, x, dynamic_weight=one_plus_scale_mlp)
-        ff_in = self._all_gather_hidden(ff_in)  # fractured -> replicated for ColParallel ff1
-        ff_hidden = self.ff1(ff_in, compute_kernel_config=self.matmul_compute_kernel_config)  # fractured on inner
-        ff_hidden = self._all_gather_hidden(ff_hidden)  # inner fractured -> replicated for ColParallel ff2
-        ff_out = self.ff2(ff_hidden, compute_kernel_config=self.matmul_compute_kernel_config)  # fractured on hidden
+        ff_hidden = self._col_parallel(self.ff1, ff_in)  # fractured on inner
+        if self.fused_agmm:
+            ff_out = self.ff2.forward_fused_addcmul(ff_hidden, compute_kernel_config=self.matmul_compute_kernel_config)
+        else:
+            ff_out = self._col_parallel(self.ff2, ff_hidden)
         x = ttnn.addcmul(x, gate_mlp, self._block_norm(self.ffn_norm2, ff_out), value=1.0)
 
         return x
@@ -575,16 +599,13 @@ class Ideogram4TransformerBlock(Module):
         attn_mask: ttnn.Tensor | None,
         spatial_sequence_length: int | ttnn.Tensor,
     ) -> ttnn.Tensor:
-        # x arrives fractured on hidden; qkv is ColParallel and expects replicated
-        # input, so all-gather to replicated first (Linear-topology `use_nonfused_agmm`).
-        x = self._all_gather_hidden(x)
-        # qkv is ColParallel with chunks=3: replicated-hidden input -> three tensors each
+        # qkv is ColParallel with chunks=3: fractured-hidden input (gathered by _col_parallel) -> three tensors each
         # fractured on heads, [B, L/sp, n_local_heads*head_dim] = [q_local | k_local | v_local]
         # split on-device by the fused matmul. Unsqueeze to the [1, B, L/sp, F] layout the
         # fused QK-norm consumes. norm_q/k then norm each head over head_dim AND apply
         # interleaved RoPE in one op, emitting head-split [B, n_local_heads, L/sp, head_dim];
         # v is only head-split (no norm/RoPE).
-        q_f, k_f, v_f = self.qkv(x, compute_kernel_config=self.matmul_compute_kernel_config)
+        q_f, k_f, v_f = self._col_parallel(self.qkv, x)
         q_f = ttnn.unsqueeze(q_f, 0)
         k_f = ttnn.unsqueeze(k_f, 0)
         v_f = ttnn.unsqueeze(v_f, 0)
@@ -634,7 +655,8 @@ class Ideogram4TransformerBlock(Module):
                 mesh_device=self.mesh_device,
                 topology=self.ccl_manager.topology,
                 subdevice_id=self.ccl_manager.ccl_sub_device_id,
-                ccl_core_grid_offset=(0, self.sdpa_worker_grid[1]),
+                ccl_core_grid_offset=(self.sdpa_worker_grid[0], 0),
+                use_column_major_ccl=True,
             )  # [B, n_local_heads, L/sp, head_dim]
         else:
             if self.sp_factor > 1:
@@ -663,8 +685,7 @@ class Ideogram4TransformerBlock(Module):
         # o is ColParallel: all-gather the concatenated-heads activation to the full
         # (padded) inner dim, then matmul -> output FRACTURED on hidden, matching the
         # fractured residual. No RowParallel reduce-scatter + separate all-gather.
-        out = self._all_gather_hidden(out)  # heads fractured -> replicated padded_inner
-        out = self.o(out, compute_kernel_config=self.matmul_compute_kernel_config)  # fractured on hidden
+        out = self._col_parallel(self.o, out)  # fractured on hidden
         return out
 
 
