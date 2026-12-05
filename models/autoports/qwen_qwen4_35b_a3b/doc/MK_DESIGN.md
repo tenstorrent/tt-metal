@@ -1131,3 +1131,25 @@ earlier in the same program); NCRISC waits, then releases the TRISC through a 1-
   - Proposal: QMK_QSA_MIN_CORES = 64 (every available core) for B >= 8, 23 for B = 1. B = 2/4 are not measured.
     Expected per step (10 QSA layers): B=16 32K about -2.3 ms, B=16 4K -1.0, B=8 32K -1.6, B=32 32K -1.7.
   - The flag is build_qsa_layer's (integration). It goes default only after the traced tie gate at B = 8/16.
+- Built (6642691d607, ~2 h), both behind flags (devlog 20261205T114524_qsa_ef; gates PASS for each flag and for
+  both: --tie B=1/8/32 3K/33K, --stale 4 B=1/16, builder 23 --same B=8/16, layer-cfg --same B=8/16 33K and B=32 3K).
+  Layer core list (23 cores; B=32: 32), debug-ts, µs per layer, off -> flag:
+
+  | B, ctx | off | QSA_HLIST=64 | QSA_VGEARLY=1 | both |
+  |---|---|---|---|---|
+  | B=1 4K | 95 | 97 | 94 | 97 |
+  | B=1 32K | 124 | 126 | 124 | 126 |
+  | B=8 4K | 265 | 280 | 266 | 259 |
+  | B=8 32K | 413 | 421 | 390 | 406 |
+  | B=16 4K | 397 | 398 | 381 | 384 |
+  | B=16 32K | 676 | 678 | 658 | 659 |
+  | B=32 32K | 913 | 912 | 892 | 891 |
+
+  - QSA_VGEARLY (f): measured -22 (B=8 32K), -16/-18 (B=16 4K/32K), -21 (B=32 32K), 0 at B=1. Estimated -20/-22.
+    That is about -0.2 ms/step at B>=8.
+  - QSA_HLIST (e): measured ~0, estimated -30 to -75. The round-2 time is not the per-bin atomics. With lists
+    everywhere (HLIST=1), the B=16 32K h1->h2 drops 374 -> 361, but the top-k end does not move. B=1 is +10/+25 µs:
+    the owner sums ~1000 list entries serially. Round 2 at B>=8 is the contributors' NCRISC key passes
+    (~5700 keys per core at B=16 on 23 cores, one pass per round, the segments in turn) and the final selection
+    lists (tie reports -> sel 37 µs at B=16). Those scale down with more QSA cores (QMK_QSA_MIN_CORES 64). Stays
+    off.
