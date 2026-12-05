@@ -58,10 +58,9 @@ ttsl::hash::hash_t ReshapeViewDeviceOperation::compute_program_hash(
 
     // On Quasar the tiled program runs as many reader/writer pairs as the L1 free at build time allows, so two
     // calls with the same specs can need different programs.
-    const uint32_t tiled_pairs_fitting_l1 =
-        std::holds_alternative<ReshapeViewTiledProgramFactory>(program_factory) &&
-                tensor_args.input.device()->arch() == tt::ARCH::QUASAR
-            ? ReshapeViewTiledProgramFactory::max_pairs_fitting_l1(tensor_args.input)
+    const uint32_t tiled_max_pairs =
+        std::holds_alternative<ReshapeViewTiledProgramFactory>(program_factory)
+            ? ReshapeViewTiledProgramFactory::max_pairs(operation_attributes, tensor_args.input)
             : 0u;
 
     // don't hash on operation_attributes_t::recreate_mapping_tensor
@@ -75,7 +74,7 @@ ttsl::hash::hash_t ReshapeViewDeviceOperation::compute_program_hash(
                                                        : CoreRangeSet(CoreRange({0, 0}, {0, 0})),
         tensor_args,
         program_factory.index(),
-        tiled_pairs_fitting_l1);
+        tiled_max_pairs);
 }
 
 ttnn::Tensor reshape_view(
