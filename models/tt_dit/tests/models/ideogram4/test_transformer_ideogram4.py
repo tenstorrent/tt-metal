@@ -68,6 +68,13 @@ def _real_transformer_sd(num_layers: int) -> dict:
 _SP_TILE = 32
 
 
+def _step_index(device) -> ttnn.Tensor:
+    """Row 0 of the prepare_modulation tables, as the [1, 1] uint32 step index forward takes."""
+    return tensor.from_torch(
+        torch.zeros(1, 1, dtype=torch.int32), device=device, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT
+    )
+
+
 def _sp_padded_len(seq_len: int, sp_factor: int) -> int:
     if sp_factor == 1:
         return seq_len
@@ -284,7 +291,7 @@ def test_transformer_block(
             tt_x = bf16_tensor(x, device=submesh_device)
         tt_cos = bf16_tensor(cos4, device=submesh_device)
         tt_sin = bf16_tensor(sin4, device=submesh_device)
-    tt_adaln = bf16_tensor(adaln_input, device=submesh_device)
+    tt_block.prepare_modulation(bf16_tensor(adaln_input, device=submesh_device))
 
     # Block-diagonal segment mask (additive 0 / -inf). num_segments==1 => full attention.
     if num_segments == 1:
@@ -309,7 +316,7 @@ def test_transformer_block(
         tt_x,
         cos=tt_cos,
         sin=tt_sin,
-        adaln_input=tt_adaln,
+        step_index=_step_index(submesh_device),
         attn_mask=tt_attn_mask,
         spatial_sequence_length=seq_len,
     )
@@ -498,14 +505,17 @@ def test_transformer_model(
     _cos_il, _sin_il = rope_halfsplit_to_interleaved(
         cos.unsqueeze(1), sin.unsqueeze(1), config.emb_dim // config.num_heads
     )
+    cond_embed = tt_model.embed_text(
+        _seq_shard(llm_features, 1, padded_len, sp_factor, sp_axis, dev, dtype=ttnn.bfloat16),
+        _seq_shard(llm_token_mask, 1, padded_len, sp_factor, sp_axis, dev, dtype=ttnn.bfloat16),
+    ) + tt_model.embed_image_indicator(_seq_shard(image_idx, 1, padded_len, sp_factor, sp_axis, dev, dtype=ttnn.uint32))
+    tt_model.prepare_modulation(bf16_tensor(t_sin.unsqueeze(0), device=dev))
     tt_out = tt_model(
         x=_seq_shard(x, 1, padded_len, sp_factor, sp_axis, dev, dtype=ttnn.bfloat16),
-        llm_features=_seq_shard(llm_features, 1, padded_len, sp_factor, sp_axis, dev, dtype=ttnn.bfloat16),
-        t_sin=bf16_tensor(t_sin.unsqueeze(1), device=dev),
+        cond_embed=cond_embed,
+        step_index=_step_index(dev),
         cos=_seq_shard(_cos_il, 2, padded_len, sp_factor, sp_axis, dev, dtype=ttnn.bfloat16),
         sin=_seq_shard(_sin_il, 2, padded_len, sp_factor, sp_axis, dev, dtype=ttnn.bfloat16),
-        image_indicator_index=_seq_shard(image_idx, 1, padded_len, sp_factor, sp_axis, dev, dtype=ttnn.uint32),
-        llm_token_mask=_seq_shard(llm_token_mask, 1, padded_len, sp_factor, sp_axis, dev, dtype=ttnn.bfloat16),
         output_image_mask=_seq_shard(output_image_mask, 1, padded_len, sp_factor, sp_axis, dev, dtype=ttnn.bfloat16),
         attn_mask=None,
         spatial_sequence_length=seq_len,

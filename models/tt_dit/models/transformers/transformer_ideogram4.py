@@ -45,6 +45,21 @@ MATH_FIDELITY_HIFI2 = ttnn.MathFidelity.HiFi2
 MATH_FIDELITY_HIFI4 = ttnn.MathFidelity.HiFi4
 
 
+def _modulation_table(t: ttnn.Tensor) -> ttnn.Tensor:
+    """[1, steps, D] -> the [steps, D] row-major table ``ttnn.embedding`` reads one step's row from."""
+    return ttnn.reshape(ttnn.to_layout(t, ttnn.ROW_MAJOR_LAYOUT), (t.shape[1], t.shape[2]))
+
+
+def _refill(table: ttnn.Tensor | None, new: ttnn.Tensor) -> ttnn.Tensor:
+    """``new`` on the first fill; later fills copy into ``table`` so that its address, which a
+    captured trace has recorded, stays the same."""
+    if table is None:
+        return new
+    ttnn.copy(new, table)
+    ttnn.deallocate(new)
+    return table
+
+
 # RoPE is applied with ttnn.experimental.rotary_embedding_llama (the INTERLEAVED
 # adjacent-pair convention, rotate via the 32x32 transformation matrix). The reference
 # MRoPE is half-split; we permute Q/K channels + cos/sin into the interleaved layout
@@ -67,6 +82,9 @@ class Ideogram4TransformerBlock(Module):
         attn_out = attention(attention_norm1(x) * scale_msa, ...)
         x = x + gate_msa * attention_norm2(attn_out)
         x = x + gate_mlp * ffn_norm2(feed_forward(ffn_norm1(x) * scale_mlp))
+
+    The modulation (``mod`` through ``scale_* = 1 + scale_*``) depends on the timestep alone, so
+    ``prepare_modulation`` computes it for every step of a schedule and ``forward`` reads its step's row.
 
     Parallelism (Wan-style TP-fractured residual + ring sequence parallelism):
       * The residual stream stays FRACTURED on hidden (TP axis) and SHARDED on
@@ -314,6 +332,9 @@ class Ideogram4TransformerBlock(Module):
         # Cached 0-element "joint" for ring SDPA (self-attention has no joint tokens). Allocated
         # once here (not per-forward) so trace capture never hits ttnn.zeros' host-write path.
         self.dummy_joint = bf16_tensor(torch.zeros((1, self.n_local_heads, 0, self.head_dim)), device=mesh_device)
+        # (1 + scale_msa, tanh(gate_msa), 1 + scale_mlp, tanh(gate_mlp)) of every step, filled by
+        # prepare_modulation.
+        self._modulation: tuple[ttnn.Tensor, ...] | None = None
 
     def _get_ring_sdpa_program_config(self, local_seq_len):
         """Ring-SDPA program config (fixed q_chunk=128).
@@ -451,13 +472,35 @@ class Ideogram4TransformerBlock(Module):
         x = norm(x, dynamic_weight=dynamic_weight)
         return ttnn.squeeze(x, 0)
 
+    def prepare_modulation(self, adaln_input: ttnn.Tensor) -> None:
+        """Compute the AdaLN vectors of every denoising step at once, for ``forward`` to look up.
+
+        adaln_input: [1, steps, adaln_dim], one SiLU'd time conditioning per step. The vectors depend
+        on the timestep alone, so one call per schedule replaces a projection and its activations in
+        every step. Refills of the same number of steps write the tables in place.
+        """
+        # ColParallel adaln_modulation output is interleaved so chunk(4) gives each branch's local
+        # hidden-shard, aligned with the fractured norm outputs.
+        mod = self.adaln_modulation(adaln_input, compute_kernel_config=self.adaln_compute_kernel_config)
+        scale_msa, gate_msa, scale_mlp, gate_mlp = ttnn.chunk(mod, 4, -1)
+        # The reference applies `norm(x) * (1 + scale)`; forward folds (1 + scale) into the norm
+        # affine via dynamic_weight, so the table holds it with the 1 already added.
+        new = (
+            ttnn.add(scale_msa, 1.0),
+            ttnn.tanh(gate_msa, fast_and_approximate_mode=False),
+            ttnn.add(scale_mlp, 1.0),
+            ttnn.tanh(gate_mlp, fast_and_approximate_mode=False),
+        )
+        old = self._modulation or (None,) * len(new)
+        self._modulation = tuple(_refill(o, _modulation_table(n)) for o, n in zip(old, new))
+
     def forward(
         self,
         x: ttnn.Tensor,
         *,
         cos: ttnn.Tensor,
         sin: ttnn.Tensor,
-        adaln_input: ttnn.Tensor,
+        step_index: ttnn.Tensor,
         attn_mask: ttnn.Tensor | None = None,
         spatial_sequence_length: int | ttnn.Tensor | None = None,
     ) -> ttnn.Tensor:
@@ -469,7 +512,7 @@ class Ideogram4TransformerBlock(Module):
             cos, sin: [B, 1, L/sp, head_dim] rotary tables (rotate-half convention),
                 precomputed on host from Ideogram4MRoPE. Broadcast over heads; sharded
                 on sequence to match x when sp_factor > 1.
-            adaln_input: [B, 1, adaln_dim] (or [B, L, adaln_dim]) SiLU'd time cond.
+            step_index: [1, 1] uint32, the row of the ``prepare_modulation`` tables to apply.
             attn_mask: additive mask (0 = attend, -inf = block), built from segment ids.
                 None => full attention. Without SP: [B, 1, L, L]. With SP: sharded on the
                 query-row dim to [B, 1, L/sp, L] (full on keys); the masked-SP path
@@ -492,19 +535,15 @@ class Ideogram4TransformerBlock(Module):
             assert self.sp_factor == 1, "spatial_sequence_length is required when sequence-parallel (sp_factor > 1)"
             spatial_sequence_length = local_seq_len
 
-        # --- AdaLN: 4-branch, tanh gates, (1 + scale). Fractured on hidden (TP). ---
-        # ColParallel adaln_modulation output is interleaved so chunk(4) gives each
-        # branch's local hidden-shard, aligned with the fractured norm outputs.
-        mod = self.adaln_modulation(adaln_input, compute_kernel_config=self.adaln_compute_kernel_config)
-        scale_msa, gate_msa, scale_mlp, gate_mlp = ttnn.chunk(mod, 4, -1)
-        gate_msa = ttnn.tanh(gate_msa, fast_and_approximate_mode=False)
-        gate_mlp = ttnn.tanh(gate_mlp, fast_and_approximate_mode=False)
-        # The reference applies `norm(x) * (1 + scale)`. Rather than a separate elementwise
-        # multiply, fold (1 + scale) into the norm1 affine via dynamic_weight so the fused
-        # RMSNorm applies it in-op (fp32 internals). scale_* are per-sample [B, 1, hidden/tp],
-        # so (1 + scale) is a small tensor the norm multiplies its static weight by.
-        one_plus_scale_msa = ttnn.add(scale_msa, 1.0)
-        one_plus_scale_mlp = ttnn.add(scale_mlp, 1.0)
+        # --- AdaLN: this step's rows of the prepare_modulation tables, [1, 1, hidden/tp] each. ---
+        # A device-side row read rather than a Python index, so one trace serves every step.
+        # (1 + scale) is folded into the norm affine via dynamic_weight, so the fused RMSNorm
+        # applies it in-op (fp32 internals) rather than a separate elementwise multiply.
+        if self._modulation is None:
+            raise RuntimeError("Ideogram4TransformerBlock.forward needs prepare_modulation first")
+        one_plus_scale_msa, gate_msa, one_plus_scale_mlp, gate_mlp = (
+            ttnn.embedding(step_index, table, layout=ttnn.TILE_LAYOUT) for table in self._modulation
+        )
 
         # ----------------- attention sub-block -----------------
         # norm1(x): DistributedRMSNorm on fractured hidden (cross-device RMS stats), with the
@@ -663,8 +702,15 @@ class _FinalLayer(Module):
             packer_l1_acc=True,
         )
 
-    def forward(self, x: ttnn.Tensor, c: ttnn.Tensor) -> ttnn.Tensor:
+        self._scale: ttnn.Tensor | None = None
+
+    def prepare_modulation(self, c: ttnn.Tensor) -> None:
+        """Tabulate ``1 + adaln_modulation(silu(c))`` for every step's row of c ([1, steps, adaln_dim])."""
         scale = self.adaln_modulation(ttnn.silu(c), compute_kernel_config=self.hifi4_config) + 1.0
+        self._scale = _refill(self._scale, _modulation_table(scale))
+
+    def forward(self, x: ttnn.Tensor, step_index: ttnn.Tensor) -> ttnn.Tensor:
+        scale = ttnn.embedding(step_index, self._scale, layout=ttnn.TILE_LAYOUT)
         return self.linear(self.norm_final(x) * scale, compute_kernel_config=self.hifi4_config)
 
 
@@ -678,11 +724,15 @@ class Ideogram4Transformer(Module):
     ports. Forward mirrors the reference:
 
         x = input_proj(x * out_img_mask) * out_img_mask
-        llm = llm_cond_proj(llm_cond_norm(llm * llm_mask)) * llm_mask
-        h = x + llm + embed_image_indicator(is_image)
+        h = x + cond_embed
         adaln_input = silu(adaln_proj(t_embedding(t_sin)))
         for layer: h = layer(h, cos, sin, adaln_input, mask)
         out = final_layer(h, adaln_input)
+
+    where the caller builds ``cond_embed = embed_text(llm, llm_mask) + embed_image_indicator(is_image)``
+    once per prompt, and ``prepare_modulation`` computes everything that depends on ``t_sin`` once per
+    schedule; a forward reads its step's AdaLN vectors from those tables by ``step_index``. Neither
+    depends on the step's latent, so no step recomputes them.
 
     Parallelism is delegated to the blocks (Wan-style TP-fractured residual): the
     wrapper embeddings build h replicated on hidden, the model fractures it on the TP
@@ -784,16 +834,34 @@ class Ideogram4Transformer(Module):
             emb = torch.nn.functional.pad(emb, (0, 1))
         return emb
 
+    def prepare_modulation(self, t_sin: ttnn.Tensor) -> None:
+        """Compute every block's AdaLN vectors and the final layer's scale for a whole schedule.
+
+        t_sin: [1, steps, emb_dim], the ``sinusoidal_embedding`` of each step's timestep. ``forward``
+        reads row ``step_index``. Refills of the same number of steps write the tables in place.
+        """
+        adaln_input = ttnn.silu(self.adaln_proj(self.t_embedding(t_sin)))
+        for layer in self.layers:
+            layer.prepare_modulation(adaln_input)
+        self.final_layer.prepare_modulation(adaln_input)
+
+    def embed_text(self, llm_features: ttnn.Tensor, llm_token_mask: ttnn.Tensor) -> ttnn.Tensor:
+        """The text conditioning of each token, ``llm_cond_proj(llm_cond_norm(llm * mask)) * mask``.
+
+        llm_features: [B, n, llm_features_dim] Qwen3-VL features; llm_token_mask: [B, n, 1] bf16 (0/1).
+        Returns [B, n, emb_dim], zero where the mask is zero.
+        """
+        llm = self.llm_cond_norm(llm_features * llm_token_mask)
+        return self.llm_cond_proj(llm, compute_kernel_config=self.hifi4_config) * llm_token_mask
+
     def forward(
         self,
         *,
         x: ttnn.Tensor,
-        llm_features: ttnn.Tensor,
-        t_sin: ttnn.Tensor,
+        cond_embed: ttnn.Tensor,
+        step_index: ttnn.Tensor,
         cos: ttnn.Tensor,
         sin: ttnn.Tensor,
-        image_indicator_index: ttnn.Tensor,
-        llm_token_mask: ttnn.Tensor,
         output_image_mask: ttnn.Tensor,
         attn_mask: ttnn.Tensor | None = None,
         spatial_sequence_length: int | ttnn.Tensor | None = None,
@@ -802,25 +870,17 @@ class Ideogram4Transformer(Module):
 
         Host-precomputed device inputs (sharded on sequence for SP, replicated otherwise):
             x: [B, L/sp, in_channels] noise tokens.
-            llm_features: [B, L/sp, llm_features_dim] Qwen3-VL features.
-            t_sin: [B, 1, emb_dim] sinusoidal time embedding (per-sample).
+            cond_embed: [B, L/sp, emb_dim] ``embed_text`` plus ``embed_image_indicator`` of each token.
+            step_index: [1, 1] uint32, the row of the ``prepare_modulation`` tables to apply.
             cos, sin: [B, 1, L/sp, head_dim] MRoPE tables.
-            image_indicator_index: [B, L/sp] uint32 (1 = OUTPUT_IMAGE token, else 0).
-            llm_token_mask, output_image_mask: [B, L/sp, 1] bf16 (0/1).
+            output_image_mask: [B, L/sp, 1] bf16 (0/1).
             attn_mask: segment mask (see Ideogram4TransformerBlock.forward).
             spatial_sequence_length: logical full sequence length (required for SP).
 
         Returns [B, L/sp, in_channels] velocity (only OUTPUT_IMAGE positions are meaningful).
         """
         x = self.input_proj(x * output_image_mask, compute_kernel_config=self.hifi4_config) * output_image_mask
-
-        llm = self.llm_cond_norm(llm_features * llm_token_mask)
-        llm = self.llm_cond_proj(llm, compute_kernel_config=self.hifi4_config) * llm_token_mask
-
-        h = x + llm
-        h = h + self.embed_image_indicator(image_indicator_index)
-
-        adaln_input = ttnn.silu(self.adaln_proj(self.t_embedding(t_sin)))
+        h = x + cond_embed
 
         # Fracture the replicated-hidden residual on the TP axis (local slice, the
         # inverse of all-gather — no cross-device movement) so the block stack runs on
@@ -833,7 +893,7 @@ class Ideogram4Transformer(Module):
                 h,
                 cos=cos,
                 sin=sin,
-                adaln_input=adaln_input,
+                step_index=step_index,
                 attn_mask=attn_mask,
                 spatial_sequence_length=spatial_sequence_length,
             )
@@ -843,4 +903,4 @@ class Ideogram4Transformer(Module):
         if self.tp_factor > 1:
             h = self.ccl_manager.all_gather_persistent_buffer(h, dim=2, mesh_axis=self.tp_axis, use_hyperparams=True)
 
-        return self.final_layer(h, adaln_input)
+        return self.final_layer(h, step_index)
