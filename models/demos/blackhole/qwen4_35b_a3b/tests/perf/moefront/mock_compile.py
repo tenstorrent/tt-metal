@@ -41,11 +41,11 @@ def check_plan(plan, layout, opts):
             cb_by_index.setdefault(fd.buffer_index, []).append(cb)
     # (1) names, runtime-arg counts, CB coverage per kernel
     expect_args = {
-        "mf_worker_dm": 4 + 2 * (mf.NT if opts.do_shared else mf.NR),
-        "mf_worker_weights": 9,
+        "mf_worker_dm": 4 + 2 * (mf.NT if opts.do_shared else mf.NR) + 1,
+        "mf_worker_weights": 10,
         "mf_red_writer": 4 + 2 * mf.TOKENS,
         "mf_g_writer": 4,
-        "mf_red_reader": 0,
+        "mf_red_reader": 2,
         "mf_red_compute": 0,
         "mf_g_compute": 0,
         "mf_worker_compute": 0,
@@ -131,7 +131,7 @@ def main(argv):
         kw[k] = (
             v
             if k.endswith("dtype") or k in ("routing_format", "shared_fidelity")
-            else (int(v) if k == "part_chunk" else bool(int(v)))
+            else (float(v) if k == "part_delay_us" else (int(v) if k in ("part_chunk", "spin_limit") else bool(int(v))))
         )
     opts = mf.FrontOpts(**kw)
     dev = ttnn.open_device(device_id=int(os.environ.get("MF_MOCK_CHIP", "0")))
@@ -142,7 +142,14 @@ def main(argv):
         if noc != expected_rule:
             print("PLAN PROBLEM: device NoC map differs from the translated Blackhole layout", flush=True)
             os._exit(1)
-        drain = (10, 9)
+        try:  # the drain core moe_compute really uses on this (mock) device
+            real = mf.routing_l1_config(dev)
+            g0 = real.shard_spec.grid.ranges()[0].start
+            drain = (g0.x, g0.y)
+            print(f"drain core (get_moe_tilize_drain_core) = {drain}", flush=True)
+        except Exception as e:  # noqa: BLE001
+            drain = (10, 9)
+            print(f"drain core: get_moe_tilize_drain_core failed ({e!r}), using {drain}", flush=True)
         shard = ttnn.MemoryConfig(
             ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
             ttnn.BufferType.L1,
@@ -169,7 +176,7 @@ def main(argv):
         x = ttnn.from_torch(torch.randn(1, 1, 32, 2048), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev)
         t = dict(
             x=x, wr=w["wr"], ws=w["ws"], x_rows=front.x_rows, idx=front.idx, scores=front.scores, idx_l1=front.idx_l1,
-            scores_l1=front.scores_l1, out=front.shared, dbg=front.dbg,
+            scores_l1=front.scores_l1, out=front.shared, dbg=front.dbg, status=front.status,
         )  # fmt: skip
         _prog, plan = mf.build_program(opts, layout, t)
         problems, worst = check_plan(plan, layout, opts)

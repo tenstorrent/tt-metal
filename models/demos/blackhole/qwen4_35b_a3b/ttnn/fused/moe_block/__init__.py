@@ -105,6 +105,8 @@ class BlockOpts:
     )
     front_xrm: bool = True  # fused front: also write moe_compute's row-major x (False: the stock untilize stays)
     front_partial: str = "bf16"  # fused front: dtype of the partial tiles the workers send (bf16 | fp32)
+    front_spin_limit: int = 2_000_000  # fused front: total polls of one flag wait (a lost flag ends the kernel in ms)
+    front_part_delay_us: float = 4.0  # fused front: worker wait before its first partial send (trace-replay clear race)
 
 
 def _fidelity(dtype_name: str, name: str | None = None):
@@ -200,6 +202,8 @@ class MoeBlock:
                 router_dtype=o.router_dtype,
                 shared_dtype=o.shared_dtype,
                 partial_dtype=o.front_partial,
+                spin_limit=o.front_spin_limit,
+                part_delay_us=o.front_part_delay_us,
                 shared_fidelity=o.shared_fidelity,
             )
             weights = mf.upload_weights(mesh, w.router, w.sh_gate[a:b], w.sh_up[a:b], w.sh_sg, w.sh_down[:, a:b], fo)

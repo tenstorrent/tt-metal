@@ -10,9 +10,11 @@
 //   3  do_shared: wait the 5 pages multicast by the gather core (mid 0..3, sigmoid gate), hand them to the compute
 //   kernel,
 //      write the finished block tile c.
-// Named compile-time args: cb_x, cb_xs, cb_q, cb_part, cb_mid, cb_out, nt, part_page, mid_page, mid_pages, do_xrm,
-// do_shared. Compile-time args: TensorAccessorArgs(x), TensorAccessorArgs(x_rows), TensorAccessorArgs(out). Runtime
-// args: 0 x addr, 1 x_rows addr, 2 out addr, 3 c, 4.. (noc x, noc y) of the nt reducers.
+// A status record (timeouts, polls of the mid wait) goes to page c of the status tensor.
+// Named compile-time args: cb_x, cb_xs, cb_q, cb_part, cb_mid, cb_out, cb_sb, nt, part_page, mid_page, mid_pages,
+// do_xrm, do_shared, spin_limit, part_delay_cycles. Compile-time args: TensorAccessorArgs(x),
+// TensorAccessorArgs(x_rows), TensorAccessorArgs(out), TensorAccessorArgs(status). Runtime args: 0 x addr, 1 x_rows
+// addr, 2 out addr, 3 c, 4.. (noc x, noc y) of the nt reducers, then (4 + 2 nt) the status addr.
 
 #include <cstdint>
 
@@ -37,11 +39,15 @@ void kernel_main() {
     constexpr uint32_t mid_pages = get_named_compile_time_arg_val("mid_pages");
     constexpr bool do_xrm = get_named_compile_time_arg_val("do_xrm") != 0;
     constexpr bool do_shared = get_named_compile_time_arg_val("do_shared") != 0;
+    constexpr uint32_t cb_sb = get_named_compile_time_arg_val("cb_sb");
+    constexpr uint32_t spin_limit = get_named_compile_time_arg_val("spin_limit");
+    constexpr uint32_t part_delay = get_named_compile_time_arg_val("part_delay_cycles");
     constexpr uint32_t group_size[3] = {8, 8, 1};
     constexpr uint32_t ngroups = do_shared ? 3 : 1;  // router tiles only without the shared path
     constexpr auto x_args = TensorAccessorArgs<0>();
     constexpr auto xrows_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
     constexpr auto out_args = TensorAccessorArgs<xrows_args.next_compile_time_args_offset()>();
+    constexpr auto status_args = TensorAccessorArgs<out_args.next_compile_time_args_offset()>();
 
     const auto x_tensor = TensorAccessor(x_args, x_addr);
     const Noc noc;
@@ -53,6 +59,7 @@ void kernel_main() {
     DataflowBuffer out(cb_out);
     const uint32_t x_bytes = get_tile_size(cb_x);
 
+    const uint32_t t_start = get_timestamp_32b();
     x.reserve_back(1);
     if constexpr (do_shared) {
         mid.reserve_back(mid_pages);
@@ -71,17 +78,28 @@ void kernel_main() {
         // 63)
         xs.reserve_back(1);
         const volatile uint32_t* tile = reinterpret_cast<const volatile uint32_t*>(x.get_write_ptr());
-        volatile uint32_t* rows = reinterpret_cast<volatile uint32_t*>(xs.get_write_ptr());
+        const uint32_t rows_base =
+            (xs.get_write_ptr() + 63u) & ~63u;  // 64 B aligned L1 source for the DRAM writes (CB has 64 B slack)
+        volatile uint32_t* rows = reinterpret_cast<volatile uint32_t*>(rows_base);
         for (uint32_t r = 0; r < 32; ++r) {
             mf_tile_row_to_words(tile, r, rows + r * 16);
         }
         const auto xrows = TensorAccessor(xrows_args, xrows_addr);
         for (uint32_t r = 0; r < 32; ++r) {
-            noc.async_write(xs, xrows, 64, {.offset_bytes = r * 64}, {.page_id = r, .offset_bytes = c * 64});
+            noc.async_write(
+                CoreLocalMem<uint32_t>(rows_base + r * 64), xrows, 64, {}, {.page_id = r, .offset_bytes = c * 64});
         }
     }
     x.push_back(1);
 
+    {
+        // The receivers clear their flag tails at their own kernel start: the first partial must not land before that,
+        // whatever the go-signal skew between the core ranges (a clear after the flag arrived costs the receiver its
+        // whole wait budget).
+        DeviceZoneScopedN("wd_delay");
+        while (static_cast<uint32_t>(get_timestamp_32b() - t_start) < part_delay) {
+        }
+    }
     uint32_t n0 = 0;
     for (uint32_t g = 0; g < ngroups; ++g) {
         const uint32_t cnt = group_size[g];
@@ -106,10 +124,13 @@ void kernel_main() {
         n0 += cnt;
     }
 
+    MfWait mid_wait{0, 0};
     if constexpr (do_shared) {
         {
             DeviceZoneScopedN("wd_mid");
-            mf_wait_flags(mid.get_write_ptr(), mid_page, mid_pages);
+            mid_wait = mf_wait_flags(mid.get_write_ptr(), mid_page, mid_pages, spin_limit);
+            mf_clear_flags(
+                mid.get_write_ptr(), mid_page, mid_pages);  // consumed: leave the tails clean for the next launch
             mid.push_back(mid_pages);
         }
         DeviceZoneScopedN("wd_out");
@@ -118,6 +139,11 @@ void kernel_main() {
         noc.async_write(out, out_tensor, get_tile_size(cb_out), {.offset_bytes = 0}, {.page_id = c});
         noc.async_write_barrier();
         out.pop_front(1);
+    }
+    {
+        DataflowBuffer sb(cb_sb);
+        const auto status = TensorAccessor(status_args, get_arg_val<uint32_t>(4 + 2 * nt));
+        mf_write_status(noc, status, c, sb.get_write_ptr(), mid_wait, do_shared ? mid_pages : 0);
     }
     noc.async_write_barrier();
 }

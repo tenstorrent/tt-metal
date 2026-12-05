@@ -12,12 +12,16 @@ stages (each enables only what it checks; every stage with a device program laun
   full   everything on: idx / scores / x_rows / shared all checked, plus the L1 shards
   block  fused MoeBlock vs the stock MoeBlock and the oracle (PCC, output gain, top-8 agreement)   [needs the experts: heavy]
   perf   trace-replay time of the front alone and of the block overhead (experts skipped), stock vs fused
+Every stage but probe needs --noc-json (written by the probe rung on the same chip): the Layout is built from the cores' OWN
+coordinates, and the pre-launch check compares it with the host API.  After every launch the status tensor is read: a kernel that did
+not finish or a wait that spent its poll budget ends the run (SystemExit) before any output is judged.
 One JSON line per record into --out."""
 
 import argparse
 import json
 import os
 import subprocess
+import time
 
 import torch
 
@@ -41,8 +45,12 @@ ap.add_argument("--partial-dtype", default="bf16")
 ap.add_argument("--part-chunk", type=int, default=8)
 ap.add_argument("--shared-fidelity", default="HiFi4")
 ap.add_argument("--batches", type=int, default=2)  # x draws (s2 / full / block: 32 tokens each)
-ap.add_argument("--calls", type=int, default=2)  # eager launches per draw (the second one runs on warm caches)
+ap.add_argument(
+    "--calls", type=int, default=1
+)  # eager launches per draw (the ladder runs ONE: calls=1 before any trace)
 ap.add_argument("--router-scale", type=float, default=1.0)
+ap.add_argument("--spin-limit", type=int, default=2_000_000)  # polls one wait may spend in total (ms, not seconds)
+ap.add_argument("--part-delay-us", type=float, default=4.0)  # worker wait before its first partial send
 ap.add_argument(
     "--noc-json", default=""
 )  # probe: dump the logical -> NoC map here; s1..full: load it instead of probing
@@ -74,6 +82,22 @@ STAGE_OPTS = dict(
 def pcc(a, b):
     """bench_util.pcc returns 1.0 when a vector is all zeros: an unwritten (all-zero) device output must not look perfect."""
     return -1.0 if float(a.abs().max()) == 0.0 and float(b.abs().max()) != 0.0 else _pcc(a, b)
+
+
+def load_probed(path):
+    """The probe rung's map (cores' own my_x / my_y) -> {(x, y): (nx, ny)}."""
+    if not path or not os.path.isfile(path):
+        raise SystemExit(f"--noc-json {path!r} missing: run the probe rung on this chip first (it writes the file)")
+    return {tuple(int(v) for v in k.split(",")): tuple(v) for k, v in json.load(open(path)).items()}
+
+
+def status_gate(front, where):
+    """Read the status tensor of the launch just made; stop the run on a missing kernel or a spent wait budget."""
+    st = front.read_status()
+    rec(ev="status", where=where, **st)
+    if not st["ok"]:
+        raise SystemExit(f"ANOMALY: status of {where}: {st}")
+    return st
 
 
 def upload_x(mesh, x):
@@ -130,7 +154,10 @@ try:
             shared_dtype=a.shared_dtype,
             shared_fidelity=a.shared_fidelity,
             front_partial=a.partial_dtype,
+            front_spin_limit=a.spin_limit,
+            front_part_delay_us=a.part_delay_us,
         )
+        assert load_probed(a.noc_json) == mf.api_noc_map(mesh), "probed NoC map != host API map: do NOT run moe_front"
         blk = mb.MoeBlock(mesh, se, w, a.chip, mb.BlockOpts(fused_front=True, **common))
         xt = upload_x(mesh, torch.zeros(32, 2048).bfloat16())
 
@@ -153,8 +180,11 @@ try:
                 for mode in ("stock", "fused"):
                     blk.use_front = mode == "fused"
                     for _ in range(a.calls):
+                        blk.front.reset_status()
                         o = blk.block(xt, keep_routing=True)
                         ttnn.synchronize_device(mesh)
+                        if mode == "fused":
+                            status_gate(blk.front, f"block draw {d}")
                         got = host(o).reshape(-1, 2048)[:32]
                         ttnn.deallocate(o)
                     outs[mode] = (got, blk.last_routing)
@@ -202,11 +232,12 @@ try:
                 )
             blk.use_front = True
             rec(ev="front_alone", **trace_time(mesh, lambda: blk.front(xt), secs=1.0, min_windows=8))
+            status_gate(blk.front, "perf (last replayed launch)")
     else:
         o = STAGE_OPTS[a.stage]
         fopts = mf.FrontOpts(
             router_dtype=a.router_dtype, shared_dtype=a.shared_dtype, partial_dtype=a.partial_dtype, part_chunk=a.part_chunk,
-            shared_fidelity=a.shared_fidelity, **o,
+            shared_fidelity=a.shared_fidelity, spin_limit=a.spin_limit, part_delay_us=a.part_delay_us, **o,
         )  # fmt: skip
         w = mb.BlockWeights.random(cfg, seed=3, router_scale=a.router_scale)
         sh = (a.chip * 128, (a.chip + 1) * 128)
@@ -223,17 +254,32 @@ try:
             w.sh_down[:, sh[0] : sh[1]],
             fopts,
         )
+        routing_l1 = mf.routing_l1_config(mesh)
+        g0 = routing_l1.shard_spec.grid.ranges()[0].start
+        grid = mesh.compute_with_storage_grid_size()
+        layout = mf.Layout(load_probed(a.noc_json), (g0.x, g0.y), (grid.x, grid.y))  # the cores' own coordinates
         front = mf.MoeFront(
-            mesh, weights, mf.routing_l1_config(mesh), fopts
-        )  # checks every NoC coordinate before a launch
-        rec(ev="built", opts=fopts, layout_rect=front.layout.rect, drain=front.layout.drain)
+            mesh, weights, routing_l1, fopts, layout=layout
+        )  # checks every NoC coordinate against the host API before a launch
+        rec(
+            ev="built",
+            opts=fopts,
+            layout_rect=front.layout.rect,
+            drain=front.layout.drain,
+            gather=front.layout.gather,
+            reducers=front.layout.reducers,
+        )
         tot = dict(tokens=0, exact=0, tie=0, real=0)
         for d in range(a.batches):
             x = torch.randn(32, 2048, generator=torch.Generator().manual_seed(40 + d)).bfloat16()
             xt = upload_x(mesh, x)
             for call in range(a.calls):
+                front.reset_status()
+                t0 = time.perf_counter()
                 res = front(xt)
                 ttnn.synchronize_device(mesh)
+                rec(ev="launch", draw=d, call=call, wall_ms=1e3 * (time.perf_counter() - t0))
+                status_gate(front, f"{a.stage} draw {d} call {call}")
             xf = x.float()
             lg_ref = bf(xf @ wq.router.float().T)  # the router matmul on the device-format weights, bf16 logits
             r = dict(stage=a.stage, draw=d)

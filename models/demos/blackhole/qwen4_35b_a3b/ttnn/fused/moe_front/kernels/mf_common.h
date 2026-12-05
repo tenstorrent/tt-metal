@@ -24,7 +24,11 @@
 #include "api/tensor/noc_traits.h"
 
 constexpr uint32_t MF_FLAG_TAIL = 16;
-constexpr uint32_t MF_SPIN_LIMIT = 60000000u;
+// Status tensor pages (64 B each): worker dm kernel c -> c (0..63); token worker c -> MF_STATUS_TOKEN + c; reducer /
+// gather core id -> MF_STATUS_RED + id.
+constexpr uint32_t MF_STATUS_TOKEN = 128;
+constexpr uint32_t MF_STATUS_RED = 256;
+constexpr uint32_t MF_STATUS_PAGES = 288;
 
 FORCE_INLINE volatile uint32_t* mf_flag_word(uint32_t page_base, uint32_t page_bytes) {
     return reinterpret_cast<volatile uint32_t*>(page_base + page_bytes - MF_FLAG_TAIL);
@@ -42,25 +46,52 @@ FORCE_INLINE void mf_set_flags(uint32_t base, uint32_t page_bytes, uint32_t coun
     }
 }
 
-// Spin until the tails of the `count` pages starting at `base` all hold 1 (bounded; false = gave up).  Blackhole's RISC
-// L1 data cache is not coherent with NoC writes: every poll and the exit invalidate it (as the firmware's own semaphore
-// waits do), so the payload that precedes a flag is read fresh as well.
-FORCE_INLINE bool mf_wait_flags(uint32_t base, uint32_t page_bytes, uint32_t count) {
-    bool ok = true;
+// Result of one bounded wait: pages whose flag never arrived, polls spent (the whole call shares ONE budget).
+struct MfWait {
+    uint32_t timeouts;
+    uint32_t spins;
+};
+
+// Spin until the tails of the `count` pages starting at `base` all hold 1.  `budget` = the TOTAL number of polls of the
+// call (a lost flag costs the budget once, not once per page); pages still unflagged when it is spent are counted in
+// `timeouts` and the caller goes on with whatever landed.  Blackhole's RISC L1 data cache is not coherent with NoC
+// writes: every poll and the exit invalidate it (as the firmware's own semaphore waits do), so the payload that
+// precedes a flag is read fresh as well.
+FORCE_INLINE MfWait mf_wait_flags(uint32_t base, uint32_t page_bytes, uint32_t count, uint32_t budget) {
+    MfWait w{0, 0};
+    invalidate_l1_cache();
     for (uint32_t i = 0; i < count; ++i) {
         volatile uint32_t* flag = mf_flag_word(base + i * page_bytes, page_bytes);
-        uint32_t spins = 0;
-        invalidate_l1_cache();
         while (*flag != 1) {
             invalidate_l1_cache();
-            if (++spins > MF_SPIN_LIMIT) {
-                ok = false;
+            if (w.spins >= budget) {
+                ++w.timeouts;
                 break;
             }
+            ++w.spins;
         }
     }
     invalidate_l1_cache();
-    return ok;
+    return w;
+}
+
+// One 64 B status record per (kernel kind, core) into page `page` of the status tensor (uint32 rows of 16): [magic,
+// timeouts, spins, extra, 0 ...].  The host reads it after every launch: a wait that ran out of budget leaves its trace
+// here.  `scratch` is a CB region of >= 128 B (aligned up to 64 B here).  The caller's final write barrier covers the
+// write.
+template <typename Accessor>
+FORCE_INLINE void mf_write_status(
+    const Noc& noc, const Accessor& status, uint32_t page, uint32_t scratch, MfWait w, uint32_t extra) {
+    const uint32_t a = (scratch + 63u) & ~63u;
+    volatile uint32_t* p = reinterpret_cast<volatile uint32_t*>(a);
+    p[0] = 0x57A70001u;
+    p[1] = w.timeouts;
+    p[2] = w.spins;
+    p[3] = extra;
+    for (uint32_t i = 4; i < 16; ++i) {
+        p[i] = 0;
+    }
+    noc.async_write(CoreLocalMem<uint32_t>(a), status, 64, {}, {.page_id = page});
 }
 
 FORCE_INLINE void mf_send(

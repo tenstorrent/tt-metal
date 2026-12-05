@@ -10,10 +10,12 @@
 //   top-8
 //      + fixed-point softmax (mf_topk8.h), write token c's row of idx / scores to the drain-core L1 shards moe_compute
 //      reads and to the DRAM row-major tensors the fast reduce reads.
-// Named compile-time args: cb_wr, cb_ws, cb_wdn, cb_lg, cb_ob, wr_tiles, ws_tiles, wdn_tiles, lg_page, do_shared,
-// do_topk. Compile-time args: TensorAccessorArgs(wr), TensorAccessorArgs(ws), TensorAccessorArgs(idx dram),
-// TensorAccessorArgs(scores dram). Runtime args: 0 wr addr, 1 ws addr, 2 c, 3 idx dram addr, 4 scores dram addr, 5
-// drain noc x, 6 drain noc y, 7 idx l1 addr, 8 scores l1 addr.
+// Named compile-time args: cb_wr, cb_ws, cb_wdn, cb_lg, cb_ob, cb_sb, wr_tiles, ws_tiles, wdn_tiles, lg_page,
+// do_shared, do_topk, spin_limit. Compile-time args: TensorAccessorArgs(wr), TensorAccessorArgs(ws),
+// TensorAccessorArgs(idx dram), TensorAccessorArgs(scores dram), TensorAccessorArgs(status). Runtime args: 0 wr addr, 1
+// ws addr, 2 c, 3 idx dram addr, 4 scores dram addr, 5 drain noc x, 6 drain noc y, 7 idx l1 addr, 8 scores l1 addr, 9
+// status addr. A token worker leaves a status record (timeouts, polls of the logit wait) in page MF_STATUS_TOKEN + c of
+// the status tensor.
 
 #include <cstdint>
 
@@ -32,11 +34,14 @@ void kernel_main() {
     const uint32_t drain_y = get_arg_val<uint32_t>(6);
     const uint32_t idx_l1 = get_arg_val<uint32_t>(7);
     const uint32_t sc_l1 = get_arg_val<uint32_t>(8);
+    const uint32_t status_addr = get_arg_val<uint32_t>(9);
     constexpr uint32_t cb_wr = get_named_compile_time_arg_val("cb_wr");
     constexpr uint32_t cb_ws = get_named_compile_time_arg_val("cb_ws");
     constexpr uint32_t cb_wdn = get_named_compile_time_arg_val("cb_wdn");
     constexpr uint32_t cb_lg = get_named_compile_time_arg_val("cb_lg");
     constexpr uint32_t cb_ob = get_named_compile_time_arg_val("cb_ob");
+    constexpr uint32_t cb_sb = get_named_compile_time_arg_val("cb_sb");
+    constexpr uint32_t spin_limit = get_named_compile_time_arg_val("spin_limit");
     constexpr uint32_t wr_tiles = get_named_compile_time_arg_val("wr_tiles");
     constexpr uint32_t ws_tiles = get_named_compile_time_arg_val("ws_tiles");
     constexpr uint32_t wdn_tiles = get_named_compile_time_arg_val("wdn_tiles");
@@ -49,6 +54,7 @@ void kernel_main() {
     constexpr auto ws_args = TensorAccessorArgs<wr_args.next_compile_time_args_offset()>();
     constexpr auto idx_args = TensorAccessorArgs<ws_args.next_compile_time_args_offset()>();
     constexpr auto sc_args = TensorAccessorArgs<idx_args.next_compile_time_args_offset()>();
+    constexpr auto status_args = TensorAccessorArgs<sc_args.next_compile_time_args_offset()>();
 
     const Noc noc;
     DataflowBuffer lg(cb_lg);
@@ -104,23 +110,30 @@ void kernel_main() {
 
     if (token) {
         DeviceZoneScopedN("ww_topk");
-        mf_wait_flags(lg.get_write_ptr(), lg_page, slots);
+        const MfWait w = mf_wait_flags(lg.get_write_ptr(), lg_page, slots, spin_limit);
         uint16_t ids[8], vals[8], scores[8];
         mf::top8_slots<slots, lg_page / 4>(reinterpret_cast<const volatile uint32_t*>(lg.get_write_ptr()), ids, vals);
         mf::softmax8(vals, scores);
+        mf_clear_flags(lg.get_write_ptr(), lg_page, slots);  // consumed: leave the tails clean for the next launch
+        // Staging in the 192 B `ob`: idx at a 64 B aligned address, scores 64 B after it, so the DRAM writes below have
+        // a 64 B aligned L1 source (the DRAM pages sit at 64 B aligned addresses).
         DataflowBuffer ob(cb_ob);
-        volatile uint16_t* o = reinterpret_cast<volatile uint16_t*>(ob.get_write_ptr());
+        const uint32_t src = (ob.get_write_ptr() + 63u) & ~63u;
+        volatile uint16_t* o = reinterpret_cast<volatile uint16_t*>(src);
+        volatile uint16_t* os = reinterpret_cast<volatile uint16_t*>(src + 64);
         for (uint32_t j = 0; j < 8; ++j) {
             o[j] = ids[j];
-            o[8 + j] = scores[j];
+            os[j] = scores[j];
         }
-        const uint32_t src = ob.get_write_ptr();
         mf_send(noc, src, 16, drain_x, drain_y, idx_l1 + c * 16);
-        mf_send(noc, src + 16, 16, drain_x, drain_y, sc_l1 + c * 16);
+        mf_send(noc, src + 64, 16, drain_x, drain_y, sc_l1 + c * 16);
         const auto idx_t = TensorAccessor(idx_args, idx_addr);
         const auto sc_t = TensorAccessor(sc_args, sc_addr);
         noc.async_write(CoreLocalMem<uint32_t>(src), idx_t, 16, {}, {.page_id = c});
-        noc.async_write(CoreLocalMem<uint32_t>(src + 16), sc_t, 16, {}, {.page_id = c});
+        noc.async_write(CoreLocalMem<uint32_t>(src + 64), sc_t, 16, {}, {.page_id = c});
+        DataflowBuffer sb(cb_sb);
+        const auto status = TensorAccessor(status_args, status_addr);
+        mf_write_status(noc, status, MF_STATUS_TOKEN + c, sb.get_write_ptr(), w, 0);
         noc.async_write_barrier();
     }
 }

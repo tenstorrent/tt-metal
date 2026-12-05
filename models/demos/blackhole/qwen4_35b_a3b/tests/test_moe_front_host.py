@@ -273,13 +273,43 @@ def test_layout_roles_and_rectangle():
         len(lay.workers) == 64 and len(lay.reducers) == 17 and len(set(lay.workers + lay.reducers + [lay.gather])) == 82
     )
     assert lay.rect == (1, 2, 7, 11) and len(lay.token_workers) == 32
-    assert all(r[0] >= 7 for r in lay.reducers) and lay.gather[0] >= 7
+    assert all(7 <= r[0] <= 10 and 5 <= r[1] <= 9 for r in lay.reducers) and lay.gather[0] >= 7
+    assert len({r[0] for r in lay.reducers}) == 4  # P1: the partial exchange is spread over 4 NoC columns
+    assert lay.drain not in lay.reducers and lay.drain != lay.gather
+    for drain in mf.REDUCER_CELLS + [(8, 7)]:  # wherever the drain core falls in the right-hand block
+        lay = mf.Layout(_noc(), drain)
+        roles = lay.workers + lay.reducers + [lay.gather]
+        assert len(set(roles)) == 82 and drain not in roles
     broken = _noc()
     broken[(3, 5)] = (50, 50)  # a gap inside the worker block
     with pytest.raises(RuntimeError):  # allow-pytest.raises: host tests run with --noconftest (no fixtures)
         mf.Layout(broken, (10, 9))
-    with pytest.raises(RuntimeError):  # allow-pytest.raises: host tests run with --noconftest (no fixtures)
-        mf.Layout(_noc(), (7, 3))  # drain inside a role
+    for bad_drain in (
+        (0, 0),
+        (3, 5),
+        (6, 9),
+    ):  # inside the worker rectangle (worker or spare core): the mcast would hit it
+        with pytest.raises(RuntimeError, match="worker rectangle"):  # allow-pytest.raises: --noconftest
+            mf.Layout(_noc(), bad_drain)
+    with pytest.raises(RuntimeError, match="11 x 10"):  # allow-pytest.raises: host tests run with --noconftest
+        mf.Layout(_noc((10, 10)), (10, 9), (10, 10))
+
+
+def test_status_summary():
+    opts = mf.FrontOpts()
+    st = torch.zeros(mf.STATUS_PAGES, 16, dtype=torch.int64)
+    for kind, pages in mf.status_pages(opts).items():
+        for p in pages:
+            st[p, 0], st[p, 2] = mf.STATUS_MAGIC, 7
+    assert mf.summarize_status(st, opts)["ok"]
+    st[mf.STATUS_TOKEN + 3, 0] = 0  # a token worker that never finished
+    st[mf.STATUS_RED + 5, 1] = 2  # a reducer wait that ran out of budget
+    st[mf.STATUS_RED + mf.NT, 1] = 1  # the gather core too
+    r = mf.summarize_status(st, opts)
+    assert not r["ok"] and r["token"]["missing"] == [mf.STATUS_TOKEN + 3]
+    assert r["reducer"]["timeouts"] == 2 and r["gather"]["timeouts"] == 1 and r["worker"]["missing"] == []
+    pages = [p for v in mf.status_pages(opts).values() for p in v]
+    assert len(pages) == len(set(pages)) and max(pages) < mf.STATUS_PAGES  # the kinds never share a page
 
 
 def test_cb_ledger_balanced():
