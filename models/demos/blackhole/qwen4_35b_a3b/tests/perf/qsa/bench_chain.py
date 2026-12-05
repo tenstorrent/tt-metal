@@ -27,7 +27,10 @@ ap.add_argument("--reps", type=int, default=3)
 ap.add_argument("--secs", type=float, default=1.0)
 ap.add_argument("--prefix", type=int, default=1)
 ap.add_argument("--fused", type=int, default=0)
-ap.add_argument("--nomask", type=int, default=0)
+ap.add_argument(
+    "--nomask", type=int, default=1
+)  # dead lanes attend to a zero KV row: the out-proj rows are exactly 0 without the row-mask multiply
+ap.add_argument("--kv", default="row")
 a = ap.parse_args()
 torch.set_num_threads(8)
 w, cfg = qd.load_weights(3)
@@ -38,7 +41,16 @@ ws = w.chip_shard(geom, 0)
 shape = QsaShape.from_dims(ws.dims, users=U, ctx=a.cap, pad_to=a.pad)
 dev = open_dev(300)
 chain = QsaChipStock(
-    dev, ws, shape, 0, wdtype=a.wdtype, sdpa_chunk=a.chunk, fid_sdpa=a.fid, fused=bool(a.fused), mask_out=not a.nomask
+    dev,
+    ws,
+    shape,
+    0,
+    wdtype=a.wdtype,
+    sdpa_chunk=a.chunk,
+    fid_sdpa=a.fid,
+    fused=bool(a.fused),
+    mask_out=not a.nomask,
+    kv_mode=a.kv,
 )
 cos, sin = qd.rope_table_cfg(ws.dims, hist + 16)
 chain.load_history(

@@ -80,6 +80,8 @@ def selection_row(block_ids, sentinel_pad, block_offsets, row_keep_bits, row_fil
     return fp.run_program([*tensors[:-1], out], fp.program_descriptor(kernels, cbs=cbs))
 
 
+KV_ROW_WRITER = fp.kernel_source("qsa_q4", "kv_row_writer.cpp")
+RING_ROW_WRITER = fp.kernel_source("qsa_q4", "ring_row_writer.cpp")
 POST_ATTENTION_READER = fp.kernel_source("qsa_q4", "post_attention_reader.cpp")
 POST_ATTENTION_COMPUTE = fp.kernel_source("qsa_q4", "post_attention_compute.cpp")
 
@@ -121,3 +123,55 @@ def post_attention(attention, qg_ws, *, memory_config=None, qg_first: int = 0):
         [(c, [(qb.HEAD_TILES, h * qb.HEAD_TILES, 1, qb.HEAD_TILES)]) for h, c in enumerate(head_cores)],
     )
     return fp.run_program([attention, qg_ws, out], fp.program_descriptor([reader, compute, writer], cbs=cbs))
+
+
+def kv_row_stage(v_ws, row_index, kv_cache, *, lanes, v_first: int = 0):
+    """``qb.KVStage`` for ``main_tail(..., kv_stage=...)``: one core per lane in ``lanes`` (tile rows) writes the lane's packed [v | k] row
+    to cache row ``row_index[lane]`` (``row_index`` uint32 ROW_MAJOR [1, 1, 1, 32]); other lanes are not staged (their k / v are dropped).
+    Replaces main's staging tiles + 32-row slab write (``main_tail(..., staging, kv_cache)``) by one 1 KB row write per lane.
+    """
+
+    lanes = list(lanes)
+    cores = [qb.ttnn.CoreCoord(i % qb.LANE_COLUMNS, 2 + i // qb.LANE_COLUMNS) for i in range(len(lanes))]
+
+    def kernels(ctx):
+        acc = ctx["acc"]
+        return [
+            fp.reader_kernel(
+                KV_ROW_WRITER,
+                ctx["staging_set"],
+                [*acc(v_ws), *acc(row_index), *acc(kv_cache)],
+                [
+                    (
+                        core,
+                        [v_ws.buffer_address(), row_index.buffer_address(), kv_cache.buffer_address(), v_first, lane],
+                    )
+                    for core, lane in zip(cores, lanes)
+                ],
+            )
+        ]
+
+    return qb.KVStage(cores=cores, cb_descriptors=lambda all_set: [], kernels=kernels, io=[v_ws, row_index, kv_cache])
+
+
+def ring_write(projection, slot, ring, *, lanes, first_tile: int):
+    """In place: lane ``lanes[i]``'s raw index key (the 4 tiles of ``projection`` from ``first_tile``, row ``lane``) goes to slot ``slot[lane]`` of user i's ring
+    tiles (``ring`` [1, U, 32, 128] TILE, ``slot`` uint32 ROW_MAJOR [1, 1, 1, 32]). One core per lane, one program (replaces the 6-program
+    users-to-dim-1 + one-hot multiply / add update)."""
+
+    ttnn = qb.ttnn
+    lanes = list(lanes)
+    cores = [ttnn.CoreCoord(i % qb.LANE_COLUMNS, i // qb.LANE_COLUMNS) for i in range(len(lanes))]
+    core_set = qb._core_rows(cores)
+    acc = fp.accessor_args
+    kernel = fp.reader_kernel(
+        RING_ROW_WRITER,
+        core_set,
+        [*acc(projection), *acc(slot), *acc(ring)],
+        [
+            (core, [projection.buffer_address(), slot.buffer_address(), ring.buffer_address(), first_tile, lane, user])
+            for user, (core, lane) in enumerate(zip(cores, lanes))
+        ],
+    )
+    cbs = [fp.cb_descriptor(0, qb.BF16, qb.TILE_BF16, 5, core_set)]
+    return fp.run_program([projection, slot, ring], fp.program_descriptor([kernel], cbs=cbs))

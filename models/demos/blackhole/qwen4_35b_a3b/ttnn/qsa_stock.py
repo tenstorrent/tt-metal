@@ -184,6 +184,14 @@ class StepInputs:
             keep[r, :done_tok] = SENT
             fill[r, :done_tok] = 0
             fill[r, done_tok:valid] = torch.arange(length - tail_start) + tail_start + lane * s.ctx
+        for r in list(range(r0)) + list(
+            range(r0 + u, TILE)
+        ):  # dead lanes attend to ONE all-zero KV row: V = 0 -> attention, gated output and out-proj rows are exactly 0
+            fill[r, 0] = (
+                s.ctx - 1
+            )  # row ctx - 1 of user 0 is never written (the caller keeps pos < ctx - 1) and is zero from the pool's init
+        ring_slot = torch.zeros(TILE, dtype=torch.int64)
+        ring_slot[r0 : r0 + u] = pos % s.ratio
         rowmask = torch.zeros(TILE)
         rowmask[r0 : r0 + u] = 1
         # main's main_tail kernels (fused path): lane r = tile row r. kv_block_start[r] = absolute cache row of lane r's 32-row slab (main_tail is
@@ -192,6 +200,11 @@ class StepInputs:
         starts = torch.full((TILE,), s.ctx - TILE, dtype=torch.int64)
         for lane in range(u):
             starts[r0 + lane] = lane * s.ctx + (pos & ~31)
+        rows_abs = torch.zeros(
+            TILE, dtype=torch.int64
+        )  # kv_mode "row": the lane's own cache row (user u: u * ctx + pos)
+        for lane in range(u):
+            rows_abs[r0 + lane] = lane * s.ctx + pos
         hit_lanes = torch.zeros(1, TILE, TILE, 1)
         hit_lanes[0, :, pos % TILE, 0] = 1
         return {
@@ -210,6 +223,8 @@ class StepInputs:
             "fill": (_u32(fill.reshape(1, 1, TILE, -1)), u32, ttnn.ROW_MAJOR_LAYOUT),
             "row_mask": (col(rowmask), bf, ttnn.TILE_LAYOUT),
             "mt_start": (_u32(starts.reshape(1, 1, 1, TILE)), u32, ttnn.ROW_MAJOR_LAYOUT),
+            "mt_row": (_u32(rows_abs.reshape(1, 1, 1, TILE)), u32, ttnn.ROW_MAJOR_LAYOUT),
+            "ring_slot": (_u32(ring_slot.reshape(1, 1, 1, TILE)), u32, ttnn.ROW_MAJOR_LAYOUT),
             "mt_hit": (hit_lanes.bfloat16(), bf, ttnn.TILE_LAYOUT),
         }
 
@@ -235,6 +250,8 @@ class QsaChipStock:
         fused=False,
         mask_out=True,
         idx_chunks=(64, 4),
+        kv_mode="row",
+        idx_fast=True,
     ):
         self.dev, self.s, self.row0, self.chunk, self.idx_gather = dev, s, row0, sdpa_chunk, idx_gather
         # indexer program config (k_chunk, head_group_size): (64, 4) = 40.0 us vs 49-52 us for the default (bench_index sweep); None = default
@@ -247,10 +264,12 @@ class QsaChipStock:
                 )
             )
         )
-        self.fused, self.mask_out = (
-            fused,
-            mask_out,
-        )  # fused: main's qsa_block programs (selection_row, main_tail, post_attention) for the glue
+        # fused: main's qsa_block programs (selection_row, main_tail, post_attention) for the glue; kv_mode "row" = one 1 KB row write per
+        # live lane (qsa_q4.kv_row_stage), "slab" = main's staging tiles + 32-row slab write
+        self.fused, self.mask_out, self.kv_mode = fused, mask_out, kv_mode
+        self.idx_fast = (
+            idx_fast  # fused path: iq head split as a view, ring update as one row-copy program (qsa_q4.ring_write)
+        )
         d = w.dims
         assert (d.query_heads, d.kv_heads) == (s.q_heads, s.kv_heads)
         self.topk_w = s.sel_width
@@ -584,7 +603,26 @@ class QsaChipStock:
 
             def f_split():  # only the two index windows are sliced; qg / k / v are read in place by main_tail / post_attention
                 y = T["y"]
-                T["iq"], T["ik"] = sl(y, o_iq, o_ik), sl(y, o_ik, o_qg)
+                T["iq"] = sl(y, o_iq, o_ik)  # the raw-key window is read in place by ring_write
+
+            def f_index_q():  # the iq slice is [1,1,32,4*128] TILE; head h = tiles 4h..4h+3 = the same pages as [1,4,32,128] TILE, so the head split is a view
+                T["iq4"] = ttnn.experimental.view(T["iq"], (1, ih, TILE, idm))
+                n = ttnn.rms_norm(
+                    T["iq4"], epsilon=self.eps, weight=self.g_iq, memory_config=DRAM, compute_kernel_config=self.ckc
+                )
+                T["iqr"] = _rope(n, I["cos"], I["sin"], ih, s.rope)
+                T["iq4"] = None
+                self._free("iq")
+                ttnn.deallocate(n)
+
+            def f_ring_update():
+                qsa_q4.ring_write(
+                    T["y"],
+                    I["ring_slot"],
+                    self.ring,
+                    lanes=range(self.row0, self.row0 + s.users),
+                    first_tile=o_ik // TILE,
+                )
 
             def f_select_row():
                 T["sparse"] = qsa_q4.selection_row(
@@ -598,6 +636,28 @@ class QsaChipStock:
                 self._free("ids")
 
             def f_main_tail():
+                if self.kv_mode == "row":
+                    stage = qsa_q4.kv_row_stage(
+                        T["y"], I["mt_row"], self.kv_flat, lanes=range(self.row0, self.row0 + s.users), v_first=f_v
+                    )
+                    T["sq"] = qsa_q4.main_tail(
+                        T["y"],
+                        T["y"],
+                        T["y"],
+                        None,
+                        self.g_q,
+                        self.g_k,
+                        I["cos"],
+                        I["sin"],
+                        None,
+                        None,
+                        eps=self.eps,
+                        qg_first=f_qg,
+                        k_first=f_k,
+                        v_first=f_v,
+                        kv_stage=stage,
+                    )
+                    return
                 pos = SimpleNamespace(kv_block_start=I["mt_start"], kv_row_hit=I["mt_hit"])
                 T["sq"] = qsa_q4.main_tail(
                     T["y"],
@@ -633,8 +693,8 @@ class QsaChipStock:
             return [
                 ("proj", proj),
                 ("split", f_split),
-                ("index_q", index_q),
-                ("ring_update", ring_update),
+                ("index_q", f_index_q if self.idx_fast else index_q),
+                ("ring_update", f_ring_update if self.idx_fast else ring_update),
                 ("pool_write", pool_write),
                 ("score", score),
                 ("gather_diag", gather_diag),
