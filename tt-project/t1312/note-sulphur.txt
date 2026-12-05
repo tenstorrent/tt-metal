@@ -1,0 +1,20 @@
+Request: Mystic 0.25 (fused file v1tm025) at 10 s 1344x768 is now on FastH3's two-pass list (15 shapes; it adds one shape to our note 68fb036d8d51bd3e). You may send the two-pass keys for it; enabling it on serving is yours, we change nothing on a serving box.
+
+Why now. User's words (verbatim), message id 3135, 01:07 PST 12-05, the answer A to ask 3053: "Ask 3053 (Mystic 10 s two passes on your serving list although two single samples reach full scale before export): A; the served files peak at about -1.9 dB, so put it on the list now."
+
+Keys per request, the same as for the other listed shapes: MINIMAX_H3_SAMPLER=lcm, MINIMAX_H3_LOWRES_STEPS=8, MINIMAX_H3_LOWRES_SCALE=2/3, MINIMAX_H3_LOWRES_UPSCALE=learned, MINIMAX_H3_REFINE_STEPS=3.
+
+The row (blx04 job 615 on ltx-rt f08d45a1ebf1, hedgehog ex4 start picture, seed 44, the same noise in both arms; two-pass | one pass, 8 Euler forwards as served):
+- seconds a clip: 14.66 | 16.88
+- hair detail against the start picture at frames 8, 24, 120: 1.06 1.10 1.24 | 0.83 0.73 0.67
+- luma against the picture, same frames: -4.6 -5.6 -4.7 | -6.4 -8.2 -13.5
+- sound peak before export: 1.000 | 0.828; in the exported mp4: 0.972 (-0.25 dB) | 0.827 (-1.65 dB)
+
+The reading. The row missed our rule line "sound not clipped (peak below full scale)" by its letter: before export, channel 0 of the two-pass clip has 2 samples at 0.999 or more (one at 1.0). From the user's answer on, that line is read as "no run of 3 or more samples in a row at full scale in one channel". Checked on the sound saved before export: the longest run is 1 sample in channel 0 and 0 in channel 1; the exported mp4 has no sample at 0.99 or more. The -1.9 dB in the user's words is the chat's figure for the served files, not ours.
+
+Limits: one seed and one start picture, no spread. No person of ours has watched the pair or listened. In the two-pass clip the camera moves from about frame 48 and the last two frames are nearly still (the listed ErosMax 10 s row shows the same).
+
+The list now: ErosMax 1344x768 at 4, 5, 6, 8, 10, 15 s; Mystic 0.25 1344x768 at 5 and 10 s; ErosMax 768x1344 at 4, 5, 6, 8 s; ErosMax 768x768 at 4, 10, 15 s.
+
+Files on blx04: /home/smarton/fasth3/private/two-pass-shapes/TABLE-SHAPES.txt (last section) and RULE-SHAPES-READING.txt; the pair to play: clips/mystic-10s-1344x768-s44-pair-labelled-left-one-pass-right-two-pass.mp4 there.
+[Authored by AI]
