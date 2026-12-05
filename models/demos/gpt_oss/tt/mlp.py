@@ -313,8 +313,12 @@ class MLP:
             ttnn.deallocate(expert_indices)
             ttnn.deallocate(expert_weights)
             ttnn.deallocate(x)
-            expert_output = ttnn.slice(out, [0] * rank, [hidden_states.shape[i] for i in range(rank - 2)] + [S, H])
+            # the routed prefill returns [1, 1, rows, H] whatever the input rank: drop the padding rows, then give
+            # the input's shape back (every leading dim is 1, _routed_padded_rows)
+            expert_output = ttnn.slice(out, [0, 0, 0, 0], [1, 1, S, H])
             ttnn.deallocate(out)
+            if rank != 4:
+                expert_output = ttnn.reshape(expert_output, tuple(hidden_states.shape[i] for i in range(rank)))
             return expert_output
         if is_decode and self.dense_decode:
             # Batched decode (dense MoE): dense [tokens, experts] routing weights straight from the router.

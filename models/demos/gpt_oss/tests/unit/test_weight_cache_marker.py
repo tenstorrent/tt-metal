@@ -179,3 +179,14 @@ def test_read_only_and_old_markers(tmp_path, monkeypatch):
     a.mark_weight_cache_complete("bf8")  # logs a warning, writes nothing
     assert marker.read_text() == before
     assert not a.weight_cache_is_complete("bf8")
+
+
+@pytest.mark.parametrize("revision", ["main", "v1.0", "110a7d8d"])
+def test_hub_location_needs_commit_hash(revision, expect_error):
+    # the caches are named by the location as given: a branch, tag or short hash could move under the same name
+    from models.demos.gpt_oss.tt import weight_source
+
+    with expect_error(ValueError, "full commit hash"):
+        weight_source.resolve(f"hf://o/r@{revision}/experts")
+    sha = "110a7d8d43e2a0ec9ac12bea3f6b681e2c2d0961"
+    assert weight_source._parse(f"hf://o/r@{sha}/experts") == ("o/r", sha, "experts")
