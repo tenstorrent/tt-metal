@@ -246,6 +246,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
 #include "ckernel_buf_desc.h"
 #include "cpack_common.h"
+#include "llk_pack.h"
 #include "llk_pack_common.h"
 #include "llk_pack_untilize.h"
 #include "params.h"
@@ -262,6 +263,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const ckernel::TensorShape tensor_shape = TENSOR_SHAPE_FROM_PARAMS(params);
     // compute_kernel_hw_startup work: production runs it before the op's init, so it stays out of INIT.
     _llk_pack_hw_configure_<p_pacr::PACK0, is_fp32_dest_acc_en>(static_cast<DataFormat>(formats.pack_src), ckernel::ReluConfig::none());
+    // llk_pack_init: the one-tile pack MOP; pack_untilize_init then reprograms it in INIT.
+    ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_PACK0>(tensor_shape, L1_ADDRESS(buffer_Res[0]), formats.pack_dst);
+    _llk_pack_init_(ckernel::trisc::BFD_ID_PACK0, tensor_shape);
     {
         START_PERF_MEASURE("INIT")
         // Match WH/BH PACK_ISOLATE: no math↔pack handshake;

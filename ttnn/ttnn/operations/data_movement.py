@@ -335,6 +335,8 @@ def _golden_function(batch_id, input_tensor_a, input_tensor_b, *args, dim=0, **k
 
     output_tensor = input_tensor_a.clone()
     for source_index, target_index in enumerate(batch_id.flatten().tolist()):
+        if not 0 <= target_index < input_tensor_a.shape[dim]:
+            continue
         output_tensor.index_copy_(
             dim, torch.tensor([int(target_index)]), input_tensor_b.index_select(dim, torch.tensor([source_index]))
         )
