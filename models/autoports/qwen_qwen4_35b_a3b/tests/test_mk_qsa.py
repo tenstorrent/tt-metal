@@ -106,6 +106,7 @@ def make_runner(ttnn, mesh, st, t, w, args, B, num_blocks, max_blocks, max_pos):
             st.write(t, "x", [xd] * nd)
             st.run(t)
 
+        step.plan = (st.B, st.NC)  # the kernel's plan inputs (slots, QSA cores)
         return step, lambda: st.read(t, "out")[0].float()
 
     from models.autoports.qwen_qwen4_35b_a3b.tt.mk.builder import MkBuilder
@@ -144,6 +145,7 @@ def make_runner(ttnn, mesh, st, t, w, args, B, num_blocks, max_blocks, max_pos):
             return torch.cat([o, torch.zeros(32 - tr, 1024)])
         return st.read(t, "out")[0].float()
 
+    step.plan = (B, len(cores))
     return step, read_out
 
 
@@ -237,6 +239,7 @@ def layer_cfg_runner(ttnn, mesh, st, t, w, args, B, num_blocks, max_blocks, max_
 
     step.state = state
     step.l1 = [xbuf, obuf, xt]
+    step.plan = (B, len(cores))
     return step, read_out
 
 
@@ -248,7 +251,7 @@ def run_case(ttnn, mesh, st_cls, args, B, ctx, tie=False):
     need = (max_pos + 64 + BLOCK - 1) // BLOCK  # block_table's blocks per user
     max_blocks = (need + 15) // 16 * 16
     num_blocks = B * need + 16
-    from models.autoports.qwen_qwen4_35b_a3b.tt.mk.qsa_stage import paged_caches
+    from models.autoports.qwen_qwen4_35b_a3b.tt.mk.qsa_stage import paged_caches, qsa_step_fits, qsa_tile_rows
 
     caches = make_users(B, ctx, w, gen, tie, args.same)
     bt, _ = block_table(B, max_blocks, num_blocks, max_pos, gen)
@@ -276,6 +279,15 @@ def run_case(ttnn, mesh, st_cls, args, B, ctx, tie=False):
         if args.layer_cfg:  # the device's own qkv projection is the QSA input
             x = xs
         o_dev = read_out()[:B]
+        kb, knc = step.plan
+        if not qsa_step_fits(pos[0, :kb].tolist(), kb, knc):  # over MAXTR per score core: the guard's NaN rows
+            nan = bool(torch.isnan(o_dev).all().item())
+            print(f"B={B} ctx={ctx} step {s}: tile-row overflow (slots {kb}, {knc} cores, "
+                  f"{sum(qsa_tile_rows(int(p) + 1) for p in pos[0, :kb] if p >= 0)} rows): "
+                  f"guard {'NaN rows -> PASS' if nan else 'MISSING -> FAIL'}")  # fmt: skip
+            for v in list(t.values()) + list(getattr(step, "l1", [])):
+                ttnn.deallocate(v)
+            return nan
         if args.same and B > 1:  # batch invariance: identical rows -> bitwise identical outputs
             rv = (o_dev - o_dev[:1]).abs().amax(dim=1)
             if rv.max().item() != 0.0:

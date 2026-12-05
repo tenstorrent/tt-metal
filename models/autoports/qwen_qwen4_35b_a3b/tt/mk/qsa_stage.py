@@ -472,6 +472,36 @@ def paged_caches(users: list, bt: torch.Tensor, num_blocks: int, stale: float = 
     return kv.reshape(-1, 2048), kc, tail.reshape(32, 512)
 
 
+def qsa_score_cores(Bh: int, B: int, NC: int) -> int:
+    """Score cores NS of a step with Bh = 1 + the last active slot (qsa_common.hpp Plan::make: NC - hlp Bh)."""
+    hlp = 2 if (8 * Bh <= NC and NC >= 2 * Bh + B) else (1 if (4 * Bh <= NC and NC >= Bh + B) else 0)
+    return NC - hlp * Bh
+
+
+def qsa_tile_rows(n: int) -> int:
+    """Compressed-key tile rows of a user holding n tokens (0: dense, cg <= 512 groups)."""
+    cg = n // 4
+    return (cg + 31) // 32 if cg > 512 else 0
+
+
+def qsa_max_tile_rows(B: int, NC: int) -> int:
+    """Tile rows (sum of qsa_tile_rows over the active users) every step of a B-slot batch on NC QSA cores admits:
+    MAXTR per score core at the fewest score cores over the active spans. Over it, Plan::make caps the users' rows and
+    the step's QSA outputs are NaN (qsa_common.hpp err)."""
+    return MAXTR * min(qsa_score_cores(bh, B, NC) for bh in range(1, B + 1))
+
+
+def qsa_step_fits(pos, B: int, NC: int) -> bool:
+    """Exact check of one step (pos[i] < 0: inactive), as Plan::make does it."""
+    pos = [int(p) for p in pos][:B]
+    bh = max([i + 1 for i, p in enumerate(pos) if p >= 0], default=0)
+    if bh == 0:
+        return True
+    ns = qsa_score_cores(bh, B, NC)
+    tr = sum(qsa_tile_rows(p + 1) for p in pos if p >= 0)
+    return (tr + ns - 1) // ns <= MAXTR
+
+
 def unpage_selection(page_ids: torch.Tensor, bt_row: torch.Tensor) -> torch.Tensor:
     """KV page ids of one user -> group ids (inverse block table)."""
     inv = {}

@@ -167,6 +167,7 @@ struct UserPlan {
 struct Plan {
     uint32_t B, NC, TR, CH, P, cp, qp, qt, any_sparse;  // attention: cp chunks per partial, qp partials per core
     uint32_t Bh;   // 1 + the last active slot (slots are often mostly empty: helpers follow the active span, not B)
+    uint32_t err;  // the batch's tile rows exceed MAXTR per score core: rows capped, every output row NaN (fail loud)
     uint32_t hlp;  // helpers per user: 2 (Bh <= NC / 8): core NC - 1 - u runs user u's prologue part 2a (q, k row),
                    // core NC - 1 - Bh - u part 2b (v row, gates); 1 (Bh <= NC / 4): core NC - 1 - u both; 0: the
                    // owner does. Helpers score nothing (the score cores are [0, NC - hlp Bh)) and never are an owner
@@ -186,7 +187,6 @@ struct Plan {
             p.cg = p.n / GROUP;
             p.ntr = p.cg > TOPK_G ? (p.cg + 31) / 32 : 0;
             p.nch = !p.active() ? 0 : (p.sparse() ? TOPK_G / 8 + ((p.n % GROUP) ? 1 : 0) : (p.n + 31) / 32);
-            p.tr0 = TR;
             TR += p.ntr;
             CH += p.nch;
             any_sparse |= p.sparse();
@@ -194,6 +194,18 @@ struct Plan {
         }
         hlp = (8 * Bh <= NC && NC >= 2 * Bh + B) ? 2 : ((4 * Bh <= NC && NC >= Bh + B) ? 1 : 0);
         const uint32_t NS = NC - hlp * Bh;
+        // a score core holds at most MAXTR tile rows (keys / candidates / page-table scratch): over that, cap every
+        // user's rows at MAXTR NS / Bh (>= 16 = TOPK_G / 32 for NC >= B) so nothing overruns, and flag the step (the
+        // host admits only batches that fit: qsa_stage.qsa_max_tile_rows)
+        err = (TR + NS - 1) / NS > MAXTR ? 1 : 0;
+        const uint32_t cap = err ? MAXTR * NS / Bh : 0xFFFFFFFF;
+        TR = 0;
+        for (uint32_t i = 0; i < B; ++i) {
+            UserPlan& p = u[i];
+            p.ntr = p.ntr < cap ? p.ntr : cap;
+            p.tr0 = TR;
+            TR += p.ntr;
+        }
         qt = (TR + NS - 1) / NS;  // tile rows per score core (a prefix of the cores: contributors are consecutive)
         // attention: every user's chunk list is cut into partials of cp chunks from ITS OWN start (the last one
         // shorter), and the flattened partial list is split qp partials per core. A user's partials (their chunk

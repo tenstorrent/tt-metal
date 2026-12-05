@@ -1655,6 +1655,12 @@ __attribute__((noinline)) void nc_combine(Ctx& x, uint32_t u) {
     }
     noc_async_read_barrier();
     ocb_pop_front(CB_OUT, 8);
+    if (x.pl->err) {  // tile-row overflow (Plan::make): NaN rows, not a silently wrong selection
+        volatile tt_l1_ptr uint32_t* r = w32(x.scr + SCR_OROW);
+        for (uint32_t w = 0; w < 512; ++w) {
+            r[w] = 0x7FC07FC0u;
+        }
+    }
     if (x.a.osrc == 0) {
         wr(x.scr + SCR_OROW, x.out.get_noc_addr(u), 2048);
     } else {
