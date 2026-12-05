@@ -139,7 +139,7 @@ decode because park_l1 dropped persistent L1 tensors; fixed in 556291403ab.
 
 Every short-text bucket passes. Defects:
 - code, user category: top-1 82.95% vs bound 83.73% (n=88, so one token is 1.1 pt; one token short). KL passes.
-- long bucket: top-1 87.6% vs 94.05% (2 pt under the short buckets), and KL 0.058 vs 0.050. This is flat over the 299 steps
+- long bucket: top-1 87.6% vs bound 94.05% (8.4 pt under the short texts' pooled 96.05%; bound is within 2 pt), KL 0.058 vs 0.050. This is flat over the 299 steps
   (50-step windows: 80, 88, 92, 88, 84, 94%), i.e. no decode drift. The error is there from the first steps after the
   32K prefill, so it points at the state the long prefill writes (the generator's prefill logits are also off: KL 0.39
   at P200, 0.35 at P3000; under investigation by the generator agent).
