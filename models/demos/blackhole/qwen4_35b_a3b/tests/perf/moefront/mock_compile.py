@@ -47,7 +47,7 @@ def check_plan(plan, layout, opts):
         "mf_g_writer": 4,
         "mf_rg_writer": 4,
         "mf_red_reader": 2,
-        "mf_red_compute": 0,
+        "mf_red_compute": 1,
         "mf_g_compute": 0,
         "mf_worker_compute": 2,
     }
@@ -136,7 +136,7 @@ def main(argv):
             if k.endswith("dtype") or k in ("routing_format", "shared_fidelity")
             else (
                 float(v)
-                if k in ("part_delay_us", "shared_delay_us")
+                if k in ("part_delay_us", "shared_delay_us", "end_delay_us")
                 else (int(v) if k in ("part_chunk", "spin_limit") else bool(int(v)))
             )
         )

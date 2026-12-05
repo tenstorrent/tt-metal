@@ -19,6 +19,9 @@
 #include "mf_common.h"
 
 void kernel_main() {
+    if constexpr (get_named_compile_time_arg_val("noop") != 0) {  // debug: the dispatch floor of this program shape
+        return;
+    }
     const uint32_t n = get_arg_val<uint32_t>(0);
     const uint32_t dbg_addr = get_arg_val<uint32_t>(1);
     const uint32_t gx = get_arg_val<uint32_t>(2);

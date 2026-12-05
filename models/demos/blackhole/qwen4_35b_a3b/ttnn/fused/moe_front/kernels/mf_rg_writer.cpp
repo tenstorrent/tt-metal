@@ -17,6 +17,9 @@
 #include "mf_common.h"
 
 void kernel_main() {
+    if constexpr (get_named_compile_time_arg_val("noop") != 0) {  // debug: the dispatch floor of this program shape
+        return;
+    }
     constexpr uint32_t cb_gin = get_named_compile_time_arg_val("cb_gin");
     constexpr uint32_t cb_lg = get_named_compile_time_arg_val("cb_lg");
     constexpr uint32_t rs_page = get_named_compile_time_arg_val("rs_page");

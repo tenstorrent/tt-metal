@@ -20,8 +20,10 @@
 
 #ifdef MF_HOST
 #define MF_INLINE static inline
+#define MF_MEMBER inline
 #else
 #define MF_INLINE static inline __attribute__((always_inline))
+#define MF_MEMBER inline __attribute__((always_inline))
 #endif
 
 namespace mf {
@@ -36,52 +38,89 @@ MF_INLINE uint32_t bf16_key(uint32_t b) {
 
 MF_INLINE uint32_t key_bf16(uint32_t k) { return (k & 0x8000u) ? (k ^ 0x8000u) : (~k & 0xFFFFu); }
 
-// Insert (key k, id i) into the sorted 8 slots; the caller has checked k > kk[7] (strictly greater: earlier ids win
-// ties)
-MF_INLINE void top8_insert(uint32_t* kk, uint32_t* ii, uint32_t k, uint32_t i) {
-    uint32_t j = TOPK - 1;
-    while (j > 0 && kk[j - 1] < k) {
-        kk[j] = kk[j - 1];
-        ii[j] = ii[j - 1];
-        --j;
+// The running top-8 of a token: p[j] = (key << 16) | (0xFFFF - id), sorted descending, so one unsigned compare orders
+// by value and then by the LOWER id (ids arrive in ascending order: an equal key never beats an earlier one).  A value
+// can enter only if its packed word beats p[7].  `lo` / `span` are a one-subtract pre-filter on the raw bf16 bits
+// (b - lo < span): once the threshold key is positive (>= 0x8000) it is exactly "b is a positive value above the
+// threshold", before that every value is a candidate (lo = 0, span = 0x10000) and the packed compare decides.
+struct Top8 {
+    uint32_t p[TOPK];
+    uint32_t lo, span;
+
+    MF_MEMBER Top8() {
+        for (uint32_t j = 0; j < TOPK; ++j) {
+            p[j] = 0;
+        }
+        lo = 0;
+        span = 0x10000u;
     }
-    kk[j] = k;
-    ii[j] = i;
-}
+
+    MF_MEMBER void one(uint32_t b, uint32_t id) {
+        if (b - lo < span) {
+            const uint32_t v = (bf16_key(b) << 16) | (0xFFFFu - id);
+            if (v > p[TOPK - 1]) {
+                uint32_t j = TOPK - 1;
+                while (j > 0 && p[j - 1] < v) {
+                    p[j] = p[j - 1];
+                    --j;
+                }
+                p[j] = v;
+                const uint32_t tk = p[TOPK - 1] >> 16;
+                if (tk >= 0x8000u) {
+                    lo = tk - 0x7FFFu;
+                    span = 0x8000u - lo;
+                } else {
+                    lo = 0;
+                    span = 0x10000u;
+                }
+            }
+        }
+    }
+
+    // 16 bf16 values (8 words) of experts id .. id + 15
+    MF_MEMBER void run(const volatile uint32_t* w, uint32_t id) {
+        for (uint32_t i = 0; i < 8; ++i) {
+            const uint32_t word = w[i];
+            one(word & 0xFFFFu, id + 2 * i);
+            one(word >> 16, id + 2 * i + 1);
+        }
+    }
+
+    MF_MEMBER void result(uint16_t* ids, uint16_t* vals) const {
+        for (uint32_t j = 0; j < TOPK; ++j) {
+            ids[j] = static_cast<uint16_t>(0xFFFFu - (p[j] & 0xFFFFu));
+            vals[j] = static_cast<uint16_t>(key_bf16(p[j] >> 16));
+        }
+    }
+};
 
 // The top-8 of NSLOT x 32 bf16 values read in ascending expert order: slot s holds experts 32 s .. 32 s + 31 as 16
 // words at base + s * STRIDE_WORDS (STRIDE_WORDS = 16: one contiguous row; 20: 80 B slots whose last 16 B are a flag).
 // Output: ids / bf16 values sorted (value desc, id asc).
 template <uint32_t NSLOT, uint32_t STRIDE_WORDS>
 MF_INLINE void top8_slots(const volatile uint32_t* base, uint16_t* ids, uint16_t* vals) {
-    uint32_t kk[TOPK];
-    uint32_t ii[TOPK];
-    for (uint32_t j = 0; j < TOPK; ++j) {
-        kk[j] = 0;
-        ii[j] = 0xFFFFu;
-    }
-    uint32_t thr = 0;  // kk[TOPK - 1]
+    Top8 t;
     for (uint32_t s = 0; s < NSLOT; ++s) {
-        const volatile uint32_t* row = base + s * STRIDE_WORDS;
-        for (uint32_t w = 0; w < 16; ++w) {
-            const uint32_t word = row[w];
-            const uint32_t e = s * 32 + 2 * w;
-            const uint32_t ka = bf16_key(word & 0xFFFFu);
-            const uint32_t kb = bf16_key(word >> 16);
-            if (ka > thr) {
-                top8_insert(kk, ii, ka, e);
-                thr = kk[TOPK - 1];
-            }
-            if (kb > thr) {
-                top8_insert(kk, ii, kb, e + 1);
-                thr = kk[TOPK - 1];
-            }
-        }
+        t.run(base + s * STRIDE_WORDS, s * 32);
+        t.run(base + s * STRIDE_WORDS + 8, s * 32 + 16);
     }
-    for (uint32_t j = 0; j < TOPK; ++j) {
-        ids[j] = static_cast<uint16_t>(ii[j]);
-        vals[j] = static_cast<uint16_t>(key_bf16(kk[j]));
+    t.result(ids, vals);
+}
+
+// The same straight from NSLOT bf16 TILES (face layout, `tile_words` u32 apart): the row `r` of tile s = experts 32 s
+// .. 32 s + 31 is two runs of 16 values (faces (r >> 4) * 2 and + 1), element (r, c) = 16-bit word (r >> 4) * 512 + (c
+// >> 4)
+// * 256 + (r & 15) * 16 + (c & 15) of the tile.  No staging copy.
+template <uint32_t NSLOT>
+MF_INLINE void top8_tiles(
+    const volatile uint32_t* tiles, uint32_t tile_words, uint32_t r, uint16_t* ids, uint16_t* vals) {
+    Top8 t;
+    for (uint32_t s = 0; s < NSLOT; ++s) {
+        const volatile uint32_t* lo = tiles + s * tile_words + (r >> 4) * 256 + (r & 15) * 8;
+        t.run(lo, s * 32);
+        t.run(lo + 128, s * 32 + 16);
     }
+    t.result(ids, vals);
 }
 
 // bf16 -> signed fixed point with 12 fraction bits (|v| >= 2^13 saturates to +-2^29, |v| < 2^-12 is 0)

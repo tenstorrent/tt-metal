@@ -41,6 +41,7 @@ def lib(tmp_path_factory):
     L = ctypes.CDLL(str(so))
     L.mf_top8_softmax_256.argtypes = [ctypes.c_void_p] * 1 + [ctypes.c_uint32] + [ctypes.c_void_p] * 2
     L.mf_top8_padded.argtypes = [ctypes.c_void_p] * 3
+    L.mf_top8_tiles.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_void_p]
     L.mf_bf16_key.argtypes = [ctypes.c_uint32]
     L.mf_bf16_key.restype = ctypes.c_uint32
     L.mf_ratio_bf16.argtypes = [ctypes.c_uint32, ctypes.c_uint32]
@@ -189,6 +190,30 @@ def test_padded_slot_layout_matches_contiguous(lib):
         assert torch.equal(s2, sc[t].view(torch.int16))
 
 
+def test_top8_straight_from_tiles_matches_the_contiguous_rows(lib):
+    """The token workers read their row out of the 8 landed logit tiles (face layout, 2064 B pages with a flag tail)."""
+    g = torch.Generator().manual_seed(11)
+    logits = (torch.randn(32, 256, generator=g) * 2).to(torch.bfloat16)
+    logits[3, :] = 1.0  # all tied
+    logits[4, 100:130] = 2.5  # ties across a tile boundary
+    logits[5, :] = -2.0
+    logits[5, 250] = -1.0  # a negative threshold throughout
+    ids, sc = run_kernel(lib, logits)
+    page = 1032  # u16 per landing page: 1024 values + the 8-u16 tail
+    tiles = torch.full((8, page), 0x7FFF, dtype=torch.int16)  # tail garbage must never be read
+    for n in range(8):
+        t = logits[:, 32 * n : 32 * n + 32].view(torch.int16)  # [32 rows, 32 cols]
+        faces = t.reshape(2, 16, 2, 16).permute(0, 2, 1, 3).reshape(-1)  # (row half, col half, row, col)
+        tiles[n, :1024] = faces
+    tiles = tiles.contiguous()
+    for r in range(32):
+        i2 = torch.zeros(8, dtype=torch.int16)
+        s2 = torch.zeros(8, dtype=torch.int16)
+        lib.mf_top8_tiles(tiles.data_ptr(), page // 2, r, i2.data_ptr(), s2.data_ptr())
+        assert torch.equal(i2.to(torch.int32) & 0xFFFF, ids[r]), r
+        assert torch.equal(s2, sc[r].view(torch.int16)), r
+
+
 # ---------------------------------------------------------------- weight layouts + the kernels' indexing, emulated in torch
 
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import moe_front as mf  # noqa: E402
@@ -226,9 +251,11 @@ def emulate_front(x, router, sh_gate, sh_up, sh_sg, sh_down):
     assert len(seen) == mf.NT * mf.KG
     red = bf(partial.sum(1))  # reducers: fp32 sum of the 16 partials, one bf16 rounding
     logits = torch.cat([red[n] for n in range(mf.NR)], dim=1)  # token t, experts 32 n + j
-    gate, up = red[mf.NR : mf.NR + mf.NG], red[mf.NR + mf.NG : mf.NR + mf.NG + mf.NU]
-    sg = red[mf.NR + mf.NG + mf.NU]
-    mid = [bf(torch.nn.functional.silu(gate[n]) * up[n]) for n in range(mf.NG)]
+    # the reducers apply silu / sigmoid to the fp32 sum (one bf16 rounding after the activation)
+    gate = [bf(torch.nn.functional.silu(partial[mf.NR + n].sum(0))) for n in range(mf.NG)]
+    up = red[mf.NR + mf.NG : mf.NR + mf.NG + mf.NU]
+    sg = partial[mf.NR + mf.NG + mf.NU].sum(0)
+    mid = [bf(gate[n] * up[n]) for n in range(mf.NG)]
     gatev = bf(torch.sigmoid(sg))
     shared = torch.zeros(32, mf.HIDDEN)
     for c in range(mf.WORKERS):

@@ -17,6 +17,9 @@
 #include "ttnn/cpp/ttnn/kernel_lib/l1_helpers.hpp"
 
 void kernel_main() {
+    if constexpr (get_named_compile_time_arg_val("noop") != 0) {  // debug: the dispatch floor of this program shape
+        return;
+    }
     constexpr uint32_t cb_part = get_named_compile_time_arg_val("cb_part");
     constexpr uint32_t cb_zero = get_named_compile_time_arg_val("cb_zero");
     constexpr uint32_t cb_sb = get_named_compile_time_arg_val("cb_sb");

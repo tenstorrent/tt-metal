@@ -55,6 +55,11 @@ ap.add_argument(
 )  # ReadDeviceProfiler after every launch (needs TT_METAL_DEVICE_PROFILER=1)
 ap.add_argument("--spin-limit", type=int, default=2_000_000)  # polls one wait may spend in total (ms, not seconds)
 ap.add_argument("--part-delay-us", type=float, default=4.0)  # worker wait before its first partial send
+ap.add_argument("--empty", action="store_true")  # debug (with --noop): empty kernel sources
+ap.add_argument("--nocb", action="store_true")  # debug (with --noop): no CBs
+ap.add_argument("--noargs", action="store_true")  # debug (with --noop): no per-core runtime args
+ap.add_argument("--noop", action="store_true")  # debug: kernels return at once (dispatch floor)
+ap.add_argument("--end-delay-us", type=float, default=0.0)  # debug: spin at the end of every dm kernel
 ap.add_argument("--shared-delay-us", type=float, default=3.0)  # shared / down weight reads start this late
 ap.add_argument(
     "--noc-json", default=""
@@ -101,7 +106,7 @@ def status_gate(front, where):
     """Read the status tensor of the launch just made; stop the run on a missing kernel or a spent wait budget."""
     st = front.read_status()
     rec(ev="status", where=where, **st)
-    if not st["ok"]:
+    if not st["ok"] and not a.noop:
         raise SystemExit(f"ANOMALY: status of {where}: {st}")
     return st
 
@@ -243,7 +248,7 @@ try:
         o = STAGE_OPTS[a.stage]
         fopts = mf.FrontOpts(
             router_dtype=a.router_dtype, shared_dtype=a.shared_dtype, partial_dtype=a.partial_dtype, part_chunk=a.part_chunk,
-            shared_fidelity=a.shared_fidelity, spin_limit=a.spin_limit, part_delay_us=a.part_delay_us, shared_delay_us=a.shared_delay_us, **o,
+            shared_fidelity=a.shared_fidelity, spin_limit=a.spin_limit, part_delay_us=a.part_delay_us, shared_delay_us=a.shared_delay_us, end_delay_us=a.end_delay_us, noop=a.noop, noargs=a.noargs, empty=a.empty, nocb=a.nocb, **o,
         )  # fmt: skip
         w = mb.BlockWeights.random(cfg, seed=3, router_scale=a.router_scale)
         sh = (a.chip * 128, (a.chip + 1) * 128)
@@ -310,10 +315,10 @@ try:
                     finite=bool(torch.isfinite(lg_dev).all()),
                 )
                 if o["do_shared"]:
-                    g_ref, u_ref = bf(xf @ wq.sh_gate[sh[0] : sh[1]].float().T), bf(
-                        xf @ wq.sh_up[sh[0] : sh[1]].float().T
-                    )
-                    s_ref = bf(xf @ wq.sh_sg.float().T)
+                    # the reducers apply silu to the gate tiles and sigmoid to the scalar gate (dbg holds the activated tiles)
+                    g_ref = bf(torch.nn.functional.silu(xf @ wq.sh_gate[sh[0] : sh[1]].float().T))
+                    u_ref = bf(xf @ wq.sh_up[sh[0] : sh[1]].float().T)
+                    s_ref = bf(torch.sigmoid(xf @ wq.sh_sg.float().T))
                     base = mf.NR * 32
                     r.update(
                         gate_pcc=pcc(dbg[:, base : base + 128], g_ref),

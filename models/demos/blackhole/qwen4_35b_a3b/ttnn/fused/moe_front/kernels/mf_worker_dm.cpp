@@ -11,19 +11,19 @@
 //      landing CB of its reducer (page = tile + flag tail).  Each reducer receives exactly the 16 partials of its
 //      output tile. The destination order is rotated by kg so the 16 workers of an N group do not all hit the same
 //      reducer first.
-//   2b do_xrm: the row-major activation of moe_compute: read x tile xt = 4 kg + (c mod 4) again (the 4 workers of a K
-//   group cover the
-//      4 tiles), stage its 32 rows (64 B each, 64 B aligned) and write them into the RM rows (this core is idle while
-//      it waits for the multicast: off the critical path)
+//   1b do_xrm: the row-major activation of moe_compute: the compute kernel untilizes the 4 x tiles (32 rows x 256 B)
+//   into
+//      cb_xu; the 4 workers of a K group split the rows (worker ng: rows 8 ng .. 8 ng + 7) and write them as 256 B
+//      segments (column 256 kg) into the RM rows, while the partial matmul runs
 //   3  do_shared: wait the 5 pages multicast by the gather core (mid 0..3, sigmoid gate), hand them to the compute
 //   kernel,
 //      write the finished block tile c.
 // A status record (timeouts, polls of the mid wait) goes to page c of the status tensor.
-// Named compile-time args: cb_x, cb_q, cb_part, cb_mid, cb_out, cb_sb, cb_xr, cb_xs, part_page, mid_page, mid_pages,
+// Named compile-time args: cb_x, cb_q, cb_part, cb_mid, cb_out, cb_sb, cb_xu, part_page, mid_page, mid_pages,
 // do_shared, do_xrm, spin_limit, part_delay_cycles. Compile-time args: TensorAccessorArgs(x), TensorAccessorArgs(out),
 // TensorAccessorArgs(status), TensorAccessorArgs(x_rows). Runtime args: 0 x addr, 1 out addr, 2 c, 3 kg, 4 nw (partial
-// tiles of this worker, 0..5), 5 status addr, 6 x_rows addr, 7 x tile for the rows, 8.. (noc x, noc y) of the reducers
-// of the nw tiles.
+// tiles of this worker, 0..5), 5 status addr, 6 x_rows addr, 7 first x row of this worker (8 ng), 8.. (noc x, noc y) of
+// the reducers of the nw tiles.
 
 #include <cstdint>
 
@@ -32,6 +32,9 @@
 #include "mf_common.h"
 
 void kernel_main() {
+    if constexpr (get_named_compile_time_arg_val("noop") != 0) {  // debug: the dispatch floor of this program shape
+        return;
+    }
     const uint32_t x_addr = get_arg_val<uint32_t>(0);
     const uint32_t out_addr = get_arg_val<uint32_t>(1);
     const uint32_t c = get_arg_val<uint32_t>(2);
@@ -47,11 +50,11 @@ void kernel_main() {
     constexpr uint32_t mid_pages = get_named_compile_time_arg_val("mid_pages");
     constexpr bool do_shared = get_named_compile_time_arg_val("do_shared") != 0;
     constexpr uint32_t cb_sb = get_named_compile_time_arg_val("cb_sb");
-    constexpr uint32_t cb_xr = get_named_compile_time_arg_val("cb_xr");
-    constexpr uint32_t cb_xs = get_named_compile_time_arg_val("cb_xs");
+    constexpr uint32_t cb_xu = get_named_compile_time_arg_val("cb_xu");
     constexpr bool do_xrm = get_named_compile_time_arg_val("do_xrm") != 0;
     constexpr uint32_t spin_limit = get_named_compile_time_arg_val("spin_limit");
     constexpr uint32_t part_delay = get_named_compile_time_arg_val("part_delay_cycles");
+    constexpr uint32_t end_delay = get_named_compile_time_arg_val("end_delay_cycles");
     constexpr uint32_t kt = 4;  // K tiles of x per worker
     constexpr auto x_args = TensorAccessorArgs<0>();
     constexpr auto out_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
@@ -74,6 +77,8 @@ void kernel_main() {
     }
     if (nw > 0) {
         mf_set_flags(q.get_read_ptr(), part_page, nw);  // the compute kernel packs only the tile part of a partial page
+    }
+    if (nw > 0 || do_xrm) {
         DeviceZoneScopedN("wd_x");
         x.reserve_back(kt);
         for (uint32_t k = 0; k < kt; ++k) {
@@ -81,6 +86,19 @@ void kernel_main() {
         }
         noc.async_read_barrier();
         x.push_back(kt);
+    }
+
+    DataflowBuffer xu(cb_xu);
+    if constexpr (do_xrm) {
+        DeviceZoneScopedN("wd_xrm");
+        xu.wait_front(kt);
+        const auto xrows = TensorAccessor(xrows_args, get_arg_val<uint32_t>(6));
+        const uint32_t row0 = get_arg_val<uint32_t>(7);
+        const uint32_t src = xu.get_read_ptr();
+        for (uint32_t r = row0; r < row0 + 8; ++r) {
+            noc.async_write(
+                CoreLocalMem<uint32_t>(src + r * 256), xrows, 256, {}, {.page_id = r, .offset_bytes = kg * 256});
+        }
     }
 
     if (nw > 0) {
@@ -116,31 +134,6 @@ void kernel_main() {
         q.pop_front(nw);
     }
 
-    if constexpr (do_xrm) {
-        DeviceZoneScopedN("wd_xrm");
-        DataflowBuffer xr(cb_xr);
-        DataflowBuffer xs(cb_xs);
-        xr.reserve_back(1);
-        xs.reserve_back(1);
-        noc.async_read(x_tensor, xr, x_bytes, {.page_id = get_arg_val<uint32_t>(7)}, {.offset_bytes = 0});
-        noc.async_read_barrier();
-        const volatile uint32_t* tile = reinterpret_cast<const volatile uint32_t*>(xr.get_write_ptr());
-        const uint32_t rows_base = (xs.get_write_ptr() + 63u) & ~63u;  // 64 B aligned L1 source for the DRAM writes
-        volatile uint32_t* rows = reinterpret_cast<volatile uint32_t*>(rows_base);
-        for (uint32_t r = 0; r < 32; ++r) {
-            mf_tile_row_to_words(tile, r, rows + r * 16);
-        }
-        const auto xrows = TensorAccessor(xrows_args, get_arg_val<uint32_t>(6));
-        for (uint32_t r = 0; r < 32; ++r) {
-            noc.async_write(
-                CoreLocalMem<uint32_t>(rows_base + r * 64),
-                xrows,
-                64,
-                {},
-                {.page_id = r, .offset_bytes = get_arg_val<uint32_t>(7) * 64});
-        }
-    }
-
     MfWait mid_wait{0, 0};
     if constexpr (do_shared) {
         {
@@ -163,4 +156,12 @@ void kernel_main() {
         mf_write_status(noc, status, c, sb.get_write_ptr(), mid_wait, do_shared ? mid_pages : 0);
     }
     noc.async_write_barrier();
+    if constexpr (do_xrm) {
+        xu.pop_front(kt);  // the row writes have completed
+    }
+    if constexpr (end_delay > 0) {  // debug knob (FrontOpts.end_delay_us)
+        const uint32_t t_end = get_timestamp_32b();
+        while (static_cast<uint32_t>(get_timestamp_32b() - t_end) < end_delay) {
+        }
+    }
 }
