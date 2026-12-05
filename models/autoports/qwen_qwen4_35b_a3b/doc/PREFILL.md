@@ -147,21 +147,24 @@ inverse, not the program (fused == phased), not the call length (1024 / 8192 / 3
 Evidence: tests/gdn_long_ref.py (CPU: layer-0 inputs + fp32 / bf16-qkv reference states), tests/gdn_tf32_emul.py
 (CPU emulation of the scan's operand precision: exact 0, TF32 model 0.019 (head 2 0.025), S exact only 0.008, dl
 exact only 0.012, decay term exact 0.0007), tests/test_gdn_long.py (device, op fed the reference inputs).
-Fix (kernel-only, staged in /home/ubuntu/bringup/gdn_fix/ttnn/..., picked up by a process whose cwd is that tree, private
-TT_METAL_CACHE; patch scratchpad gdn_fix.diff): prep packs dl - 1 (formed in fp32 DST); the scan computes
-((dl - 1) I) @ S + kdec^T @ v_new in DST and packs it with L1 accumulation onto the fp32 state in place (cb_S, never
-popped between chunks; a 1-tile push / wait on cb_s2 orders the packs before the next chunk's reads); the writer
-reads the final state from cb_S after a 1-tile cb_final signal.
+Fix (validated first as a patched op in a private tree; the op-test job was denied, so the live ttnn tree is unchanged):
+prep packs dl - 1 (formed in fp32 DST); the scan computes ((dl - 1) I) @ S + kdec^T @ v_new in DST and packs it with
+L1 accumulation onto the fp32 state in place (cb_S, never popped between chunks; a 1-tile push / wait on cb_s2 orders
+the packs before the next chunk's reads); the writer reads the final state from cb_S after a 1-tile cb_final signal.
+Shipped in the model folder (20795524c86, Opts.gdn_fp32_state, off by default until gated): tt/gdn_chunk.py runs the
+op's prep prim (its dl is dropped), forms (dl - 1) I from g (sum per chunk, expm1, times an identity tile; ttnn ops in
+fp32), then our copy of the phased scan (kernels/gdn_chunk, plain reader, no multicast) via generic_op with inline
+kernel sources. Gate (job7): test_gdn_long stock vs ours, layer goldens 0/1/3, gengold P200/P3000, speed; then a1 long
+and the prefill-built 32K state check; then flip the default. Upstream op fix: REPORT "What was not done".
 | layer-0 S rel vs fp32 at 32K (device, op fed reference inputs) | stock | fix |
 |---|---|---|
 | all 8 heads (chip 0) | 0.0300 | 0.0040 |
 | head 2 | 0.038 | 0.0022 |
 | at 1K / 8K / 16K | 0.0085 / 0.0285 / 0.0206 | 0.0027 / 0.0033 / 0.0029 |
 With the fix: layer goldens 0/1/3 pass unchanged; speed 32K 4.081 vs 4.083 s (gdn profiled 0.443 vs 0.445), 4K
-0.569 vs 0.596 (all stages slower in that run; repeat pending). Pending: the op's unit tests stock vs fix, then the
-change in the live ttnn tree (REPORT: changed outside the model folder), then a1 long and the prefill-built 32K
-state check (generator: ref_gdn_long.py, bounds 0.007 / 0.023 / 0.021).
-Hours: est 3-4, actual so far ~3.
+0.569 vs 0.596 (all stages slower in that run; repeat pending). Numbers above are the patched op; the model-folder
+copy is to be checked against them in job7 (bounds for the prefill-built 32K state: 0.007 / 0.023 / 0.021).
+Hours: est 3-4, actual so far ~4 (model-folder copy ~1).
 
 ## Roofline per run_spec prefill length (pf_roof, HEAD 345dc451d08, one chunk, device PLE, all defaults)
 FPU floor: tools/roofline.py (busiest chip, 110 cores, 1350 MHz, HiFi2; the Floors table above). Time by part: a
@@ -218,7 +221,7 @@ At 4096: experts path 0.255, GR + inject 0.177, QSA 0.129, GDN 0.080, CCL 0.067,
 | GR head kernel (pf_grh) + GR middle kernel (pf_grm) + tests | 2 | 2.5 |
 | validation jobs, pad-count question, test fixes (bucket head=True, layer --bucket) | 0.5 | 1 |
 | GR head batching (G=4), per-option attribution, defaults flip, warm continuation probe | 1 | 1.5 |
-| GDN 32K state defect: references, emulation, op kernel fix, device validation | 3-4 | ~3 (open) |
+| GDN 32K state defect: references, emulation, op kernel fix, device validation, model-folder copy | 3-4 | ~4 (open) |
 
 ## QSA prefill attention (owner: QSA prefill agent; tt/qsa_prefill.py, tt/qsa_prefill_weights.py, kernels/prefill/qsa_pf_*, tests/test_qsa_prefill.py)
 - Call: `QsaPrefill(mesh, state)(L, x, slot=, pos0=, S=)` (or `qsa_prefill(L, x, slot=, pos0=, S=, state=, weights=)`),

@@ -175,3 +175,13 @@ fixed 03:35Z so run_cost.py can attribute items).
   buckets warmed before capture.
 - QSA prefill agent: killing its own queued devjob waiter (qsa_pf) was denied by the permission system; not retried,
   and not done on its behalf by another agent. The job stays queued.
+
+## What was not done
+- Upstream ttnn fix of chunk_gated_delta_rule's long-context state drift (for the ttnn owners). The scan decays the
+  state as (dl I) @ S on the matrix engine with TF32 sources, truncating S and dl (~1 on slow heads) every 32-token chunk.
+  Measured on device, layer-0 S rel vs fp32 after 32K tokens: stock 0.0300 (head 2 0.038), fixed 0.0040 (head 2 0.0022);
+  1K / 8K / 16K stock 0.0085 / 0.0285 / 0.0206 vs fixed 0.0027 / 0.0033 / 0.0029.
+  The fix: prep packs dl - 1; the scan adds ((dl - 1) I) @ S + kdec^T v_new onto the fp32 state with packer L1
+  accumulation. The patch against the op is not applied to the live tree (its op-test job was denied). This model
+  ships the same fix in its own kernel copy (kernels/gdn_chunk, tt/gdn_chunk.py, Opts.gdn_fp32_state); details
+  in doc/PREFILL.md.
