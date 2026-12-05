@@ -84,15 +84,19 @@ void kernel_main() {
     volatile tt_l1_ptr uint32_t* counts = table(0);
     volatile tt_l1_ptr uint32_t* offsets = table(1);
     volatile tt_l1_ptr uint32_t* global_id = table(2);
-    const expert_plan::Experts experts{.rows = table(3), .first = table(4), .tiles = table(5), .count = num_experts};
+    uint32_t* expert_rows = reinterpret_cast<uint32_t*>(routing_l1 + 3 * routing_stride);
+    uint32_t* expert_first = reinterpret_cast<uint32_t*>(routing_l1 + 4 * routing_stride);
+    uint32_t* expert_tiles = reinterpret_cast<uint32_t*>(routing_l1 + 5 * routing_stride);
     for (uint32_t e = 0; e < num_experts; ++e) {
         const uint32_t g = global_id[e];
         const uint32_t c = g < num_global_experts ? counts[g] : 0;
         const uint32_t rows = c < max_rows ? c : max_rows;
-        experts.rows[e] = rows;
-        experts.first[e] = g < num_global_experts ? offsets[g] : 0;
-        experts.tiles[e] = (rows + 31) >> 5;
+        expert_rows[e] = rows;
+        expert_first[e] = g < num_global_experts ? offsets[g] : 0;
+        expert_tiles[e] = (rows + 31) >> 5;
     }
+    const expert_plan::Experts experts{
+        .rows = expert_rows, .first = expert_first, .tiles = expert_tiles, .count = num_experts};
 
     const uint32_t me = get_absolute_logical_x() * grid_y + get_absolute_logical_y();
     cbplan.reserve_back(1);

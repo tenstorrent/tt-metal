@@ -28,10 +28,11 @@ constexpr uint32_t kUnitWords = 4;     // local expert, first output row, row ti
 constexpr uint32_t kWeightCost = 6;    // deal cost of one weight pass, in row tiles
 constexpr uint32_t kBalanceWeight = 20;
 
+// Tables in this RISC's L1, written by it (not by the NoC), so plain loads.
 struct Experts {
-    volatile tt_l1_ptr uint32_t* rows;   // valid rows of local expert e
-    volatile tt_l1_ptr uint32_t* first;  // its first output row
-    volatile tt_l1_ptr uint32_t* tiles;  // its row tiles
+    const uint32_t* rows;   // valid rows of local expert e
+    const uint32_t* first;  // its first output row
+    const uint32_t* tiles;  // its row tiles
     uint32_t count;
 };
 
