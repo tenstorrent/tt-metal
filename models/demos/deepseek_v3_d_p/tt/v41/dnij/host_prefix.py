@@ -31,6 +31,11 @@ ENV_DEFER = "DNIJ_RESTORE_DEFER"
 # round 5) and runs only the fabric gathers, slices and their writers. The cached shard is the very tensor a fresh upload of the
 # same host rows makes, and nothing writes to it (the gathers only read). 0 = off (as before). Fabric (gather) path only.
 ENV_DEVCACHE = "DNIJ_RESTORE_DEVCACHE_MIB"
+# DS41F-0178 (12-05) deferred capture: a computed chunk's capture used to read each KV source's rows back to the host INSIDE the chunk
+# (8 blocking to_torch from the write taps), so the host waited for the device mid-chunk and dispatch never ran ahead (captured encoder
+# chunks: issue 129 ms, sync 0 in serving). DNIJ_CAPTURE_DEFER=1: the tap keeps an on-device clone and the reads happen after the whole
+# chunk is issued. The bytes captured are the same rows (a device copy, then the same read). 0 = as before.
+ENV_CAPDEFER = "DNIJ_CAPTURE_DEFER"
 ENV_PROFILE = (
     "DNIJ_RESTORE_PROFILE"  # 1: fenced per-stage restore timings, one log line a restore (diagnosis only: adds syncs)
 )
@@ -253,6 +258,8 @@ class HostPrefix:
         self.active_end = {}
         self.pending = {}  # slot -> the last restored chunk's deferred window work (ENV_DEFER)
         self.deferred = {"dropped": 0, "materialized": 0}
+        self._capdefer = _flag(ENV_CAPDEFER, "0")
+        self.capture_dev = {}
         mib = int(os.environ.get(ENV_DEVCACHE, "0"))
         self.devcache = _DevCache(mib << 20) if mib > 0 else None
         self._devcache_logged = 0
@@ -310,7 +317,24 @@ class HostPrefix:
 
     def source(self, layer, kind, rows):
         if self.capture is not None:
-            self.capture[layer, kind] = ttnn.to_torch(ttnn.get_device_tensors(rows)[0]).clone()
+            if self._capdefer:
+                self.capture_dev[layer, kind] = ttnn.clone(
+                    rows, memory_config=ttnn.DRAM_MEMORY_CONFIG
+                )  # (device copy, DRAM; read after the chunk is issued)
+            else:
+                self.capture[layer, kind] = ttnn.to_torch(ttnn.get_device_tensors(rows)[0]).clone()
+
+    def _drain_capture(self, keep=True):
+        """ENV_CAPDEFER: read the deferred clones back (keep) or just free them (an error / abort)."""
+        try:
+            for k, t in self.capture_dev.items():
+                if keep and self.capture is not None:
+                    self.capture[k] = ttnn.to_torch(ttnn.get_device_tensors(t)[0]).clone()
+        finally:
+            for t in self.capture_dev.values():
+                if t.is_allocated():
+                    ttnn.deallocate(t)
+            self.capture_dev.clear()
 
     def abort(self, slot):
         self.pending.pop(slot, None)
@@ -374,6 +398,8 @@ class HostPrefix:
                 self.capture = {} if entry is None and self.store.no_chunks is None else None
                 self.flush(slot)
                 rt._compute(inp, kv, slot, start, end, last, burst_last)
+                if self.capture_dev:
+                    self._drain_capture()
                 if self.capture is not None:
                     st = rt.inner.state(kv.their, slot)
                     parts = [self.capture[i, k] for i in rt.sources for k in ("ckv", "key")]
@@ -387,6 +413,8 @@ class HostPrefix:
             self.chain[slot] = (end, h, stamp)
             return hit
         finally:
+            if self.capture_dev:
+                self._drain_capture(keep=False)
             self.capture = None
 
     def _upload_one(self, part):
