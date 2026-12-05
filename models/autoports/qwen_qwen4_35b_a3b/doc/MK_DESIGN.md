@@ -866,7 +866,19 @@ earlier in the same program); NCRISC waits, then releases the TRISC through a 1-
   B 1 uses x_local at RB 1 (gr_gsum_rb1: the K-group chunks' lane groups folded by two 4 x 4 transposes; QMK_GR_XL=1
   alone at B 1: PASS, layer 122.9 / 122.7). gr_x_local is the single source of the weight cache's key (QMK_GR_XL /
   QMK_GR_NOFF folded in): B 1 / 2 load the existing ng16x W_down variant (integration: no capture, no extra disk).
-  Open before a default flip: traced steps at B 1 / 8 / 16 (+ the cache-vs-checkpoint check of ng16x at RB 1 / 2).
+  TRIED AND REJECTED (2026-12-05, coordinator): stays off by default, no B <= 8 variant. ng16x cache vs checkpoint
+  capture at RB 1 / 2: bitwise equal. Traced 40 layers + head, steps 8, one snapshot (hdbatch_3, ec7b8c213e7):
+
+  | B | off us/step | on us/step | change | mean KL vs golden off -> on |
+  |---|---|---|---|---|
+  | 1 | 5855 | 5722 | -133 (-2.3 %) | 0.0060 -> 0.0088 (step 3: 0.0022 -> 0.0207) |
+  | 8 | 9066 | 8898 | -168 (-1.9 %) | 0.0085 -> 0.0244 (step 6: top-1 golden <eot> -> "\n", KL 0.014 -> 0.154) |
+  | 16 | 11368 | 11443 | +75 (+0.7 %) | 0.0055 -> 0.0058 |
+
+  Tie gate with NOFF on: B 8 20 accepted / 0 rejected (KL 5.3e-4), B 16 18 / 0 (KL 7.7e-4). Rejected: no gain at
+  B 16, and ~2 % at B 1 / 8 is not worth the visible KL rise (the S scale applied to the fp32 K-group partials after
+  W_down instead of to the n feed before it changes the rounding). The layer-program gain (-3.5 to -5.7 us) did not
+  carry into the traced step at B 16. Code kept behind the flag (glue side owned by the GDN decode agent).
 - Experts after top-k (a), B=1: weight stream ends 14.8 µs after top-k (floor 14.7, at floor), then a 7.7 µs serial
   chain. Bound ~-2 µs/layer: shared expert streamed during the router window (DRAM idle ~11.5 µs; -1.6) + HiFi3
   (-0.5, needs the KL check). Not started: (b) bounds larger.
