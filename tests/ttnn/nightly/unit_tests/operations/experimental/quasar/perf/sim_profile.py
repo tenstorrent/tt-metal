@@ -17,9 +17,9 @@ from dataclasses import dataclass, field
 KERNEL_ZONE_RE = re.compile(r"-KERNEL$")
 FW_ZONE_RE = re.compile(r"-FW$")
 # Capacity of the L1-only profiler buffer per RISC on Quasar: 250 optional markers (profiler_common.h), two per
-# zone. A RISC at the cap has dropped markers; the slack covers the firmware's own markers.
-ZONE_CAP_PER_RISC = 125
-ZONE_CAP_SLACK = 5
+# zone of any name. A RISC at the cap has dropped markers; the slack covers the firmware's own markers.
+MARKER_CAP_PER_RISC = 250
+MARKER_CAP_SLACK = 10
 
 
 @dataclass
@@ -82,6 +82,7 @@ def reduce_rows(rows):
     open_zones = {}
     kernel_bounds = []
     fw_bounds = []
+    markers = defaultdict(int)
     for r in rows:
         if len(r) < 12:
             continue
@@ -90,6 +91,8 @@ def reduce_rows(rows):
         ts = int(r[5])
         name = r[10].strip()
         kind = r[11].strip().upper()
+        if "START" in kind or "END" in kind:
+            markers[(core, risc)] += 1
         is_kernel = bool(KERNEL_ZONE_RE.search(name))
         is_fw = bool(FW_ZONE_RE.search(name))
         if not (is_kernel or is_fw):
@@ -121,7 +124,7 @@ def reduce_rows(rows):
     if fw_bounds:
         prof.fw_span = max(e for _, e in fw_bounds) - min(s for s, _ in fw_bounds)
     prof.n_cores = len({core for (core, _) in prof.riscs})
-    prof.overflow = [f"{c}:{r}" for (c, r), st in prof.riscs.items() if st.zones >= ZONE_CAP_PER_RISC - ZONE_CAP_SLACK]
+    prof.overflow = [f"{c}:{r}" for (c, r), n in markers.items() if n >= MARKER_CAP_PER_RISC - MARKER_CAP_SLACK]
     return prof
 
 

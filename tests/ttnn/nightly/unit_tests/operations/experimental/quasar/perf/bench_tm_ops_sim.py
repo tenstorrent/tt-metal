@@ -11,8 +11,9 @@ Each manifest case is {"op": "untilize", "shapes": [[1,1,32,2048], ...], "dtypes
 --dtypes picks which of them run (default bfloat16, the short run) and --memcfg where the tensors live (default
 DRAM). A case that names a single "dtype" or a "memcfg" is pinned to it and ignores the matching option. Each
 (case, dtype, memcfg) runs in its own process: shapes in one case share a process, cases do not, because a
-program-cache hit would replay the first variant's program. The parent exits 2 when any output was not exact, so
-a run doubles as a regression check. A simulator here is craq-sim (the internal full-chip
+program-cache hit would replay the first variant's program. The parent exits 2 when any output was not exact and
+3 when a case crashed, timed out or gave no kernel measurement, so a run doubles as a regression check. A
+simulator here is craq-sim (the internal full-chip
 simulator) or ttsim; the TSV's lifetime_by_risc column is each RISC's kernel lifetime as a fraction of the span,
 waits included, not a busy figure.
 """
@@ -43,6 +44,20 @@ def tile_count(shape):
     for d in shape[:-2]:
         batch *= d
     return batch * (-(-h // 32)) * (-(-w // 32))
+
+
+def bit_exact(out, golden):
+    """True when `out` has the reference's shape and bytes. The reference is first put in the output's type; that
+    only changes its type for the unsigned types the reference is not generated in, and a cast that would change a
+    value fails the check. Comparing bytes tells +0 from -0, which a value comparison does not."""
+    import torch
+
+    if tuple(out.shape) != tuple(golden.shape):
+        return False
+    reference = golden.to(out.dtype)
+    if not torch.equal(reference.to(golden.dtype), golden):
+        return False
+    return bool(torch.equal(out.contiguous().view(torch.uint8), reference.contiguous().view(torch.uint8)))
 
 
 # ---------------------------------------------------------------- child ----------------------------------------------
@@ -123,7 +138,7 @@ def run_child(case, out_path):
                 rows, offset = read_new_rows(log_path, offset)
                 prof = reduce_rows(rows)
                 yt = ttnn.to_torch(y)
-                exact = bool(torch.equal(yt.to(golden.dtype), golden))
+                exact = bit_exact(yt, golden)
                 maxdiff = float((yt.to(torch.float32) - golden.to(torch.float32)).abs().max()) if yt.numel() else 0.0
                 ntiles = tile_count(list(golden.shape))  # output tiles: the op moves the output, not the input
                 results.append(
@@ -196,6 +211,13 @@ def run_child(case, out_path):
     with open(out_path, "w") as f:
         for r in results:
             f.write(json.dumps(r) + "\n")
+    unmeasured = [
+        (r["shape"], r["run"], r.get("row_source", "no kernel zones")) for r in results if not r["span_cycles"]
+    ]
+    if unmeasured:
+        # The rows are on disk for inspection, but the case counts as failed: a result without a span is not one.
+        print(f"no kernel span for {len(unmeasured)} op runs: {unmeasured}", file=sys.stderr, flush=True)
+        sys.exit(3)
 
 
 # ---------------------------------------------------------------- parent ---------------------------------------------
@@ -260,6 +282,7 @@ def main():
             sys.path.insert(0, path)
     base_env = dict(os.environ)
     all_results = []
+    failed_cases = []
     for i, case in enumerate(cases):
         tag = f"{i:03d}_{case['op']}_{case.get('variant', 'mainline')}_{case['dtype']}_{case['memcfg'].lower()}"
         case_dir = os.path.join(out_dir, tag)
@@ -286,6 +309,8 @@ def main():
             )
             os.makedirs(env["TTSIM_PERF_TRACE_OUT"], exist_ok=True)
         child_out = os.path.join(case_dir, "results.jsonl")
+        if os.path.exists(child_out):
+            os.remove(child_out)  # an earlier run's rows must not stand in for a case that fails this time
         with open(os.path.join(case_dir, "env.txt"), "w") as f:
             for k in sorted(env):
                 if k.startswith(("TT_METAL", "TTSIM", "ARCH_NAME", "CHIP_ARCH")):
@@ -306,10 +331,12 @@ def main():
             rc = child.exitcode
         status = "ok" if rc == 0 else f"fail({rc})"
         print(f"[{tag}] {status} {time.time() - t0:.0f}s", flush=True)
-        if os.path.exists(child_out):
-            with open(child_out) as f:
-                for line in f:
-                    all_results.append(json.loads(line))
+        if rc != 0:
+            failed_cases.append(f"{tag}: {status}, see {os.path.join(case_dir, 'run.log')}")
+            continue
+        with open(child_out) as f:
+            for line in f:
+                all_results.append(json.loads(line))
     cols = [
         "op",
         "variant",
@@ -337,10 +364,14 @@ def main():
         for r in all_results:
             f.write("\t".join(json.dumps(r.get(c)) if not isinstance(r.get(c), str) else r[c] for c in cols) + "\n")
     print(f"wrote {args.out} ({len(all_results)} rows)")
-    inexact = [r for r in all_results if r.get("exact") is False]
+    for failure in failed_cases:
+        print(f"case failed, no rows written for it: {failure}", file=sys.stderr)
+    inexact = [r for r in all_results if r.get("exact") is not True]
     if inexact:
         print(f"{len(inexact)} rows were not bit-exact", file=sys.stderr)
         sys.exit(2)
+    if failed_cases:
+        sys.exit(3)
 
 
 if __name__ == "__main__":

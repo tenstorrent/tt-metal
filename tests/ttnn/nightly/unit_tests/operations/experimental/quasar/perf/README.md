@@ -2,7 +2,9 @@
 
 `bench_tm_ops_sim.py` runs each manifest case in its own process on a Quasar simulator, reads the device
 profiler after every op, checks the output bit for bit against PyTorch, and writes one TSV row per (shape, run).
-It exits 2 if any row was not exact, so it doubles as a regression check for the Quasar-only kernels of these ops.
+It exits 2 if any row was not exact and 3 if a case crashed, timed out or gave no kernel measurement, so it doubles
+as a regression check for the Quasar-only kernels of these ops. A failed case contributes no rows, and its log is
+named on stderr.
 
 Run it from the tt-metal root with the tree built and its venv active:
 
@@ -31,5 +33,6 @@ cluster's start. The host starts the clusters one by one under slow dispatch, so
 clusters which started late shared the memory links with fewer neighbours.
 `cyc_per_tile_per_cluster` is span times active clusters over output tiles;
 `lifetime_by_risc` is each RISC's kernel lifetime as a fraction of the span, waits included, which says which
-harts finished early and nothing about how busy one was; `exact` is the bit-exact check. Run 0 carries cold
+harts finished early and nothing about how busy one was; `exact` is true when the output has the reference's
+shape and bytes, so +0 and -0 differ. Run 0 carries cold
 caches and compiles; report run 1. `zones_report.py` prints per-zone statistics from a profiler CSV.
