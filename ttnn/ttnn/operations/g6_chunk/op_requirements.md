@@ -36,7 +36,7 @@
 
 **Generality queue: empty.** `TARGET − SUPPORTED = ∅` on every axis (dtype, layout, memory_config, alignment). `feature_spec.py` limits TARGET to the contract's production config (BB-22), and `INVALID = []`. No generality refinement can be filed, so under the 2:1 cadence the queue is perf only, on the flagged case.
 
-### [ ] Refinement 1 — Speed up the perf-flagged production chunk (c1)
+### [x] Refinement 1 — Speed up the perf-flagged production chunk (c1)
 
 **Type**: perf
 
@@ -69,3 +69,12 @@ Keep every knob single-source in `plan_work()` / host constants.
   - c1 stays bit-exact, and the golden suite is green (11/11 with `EVAL_CAPTURE_L1=0`).
   - There is no regression on the guard set. There is one kernel path × TILE × DRAM-interleaved, so the guard set is c2 (the other > 32-tile production case, 336 pages per core), c3 (80 tiles, launch-bound) and the dim −2 form of c1 (`d4 = 2`, `T = 8`; a different routing pattern).
 - **(b) Every lever is measured and reverted.** Every lever named above is measured, with before/after device-ns recorded in `changelog.md` and the incumbent's time noted. This establishes that c1 is at its practical DRAM bound.
+- **Outcome**: Every lever was measured on c1 and kept as a live host knob in `g6_chunk_program_descriptor.py`, defaulted to the Phase-0 behaviour.
+  - Default c1 is 85.9 µs, against 86.0 µs before (c2 337.5 µs, c3 1.34 µs, unchanged).
+  - Stock `ttnn.chunk` (the incumbent, two Slice ops) takes 100.2 µs on c1, 405 µs on c2 and 2.37 µs on c3. g6_chunk already beats it by 1.17×, 1.20× and 1.77×.
+  - `BANK_STAGGER` gave 86.0 µs; `WRITE_BLOCK_ROTATE = 8` gave 86.5 µs; both together (rotate 4) gave 86.6 µs.
+  - The block/depth sweep {8, 16, 32, 42, 84} × {1, 2, 3, 4} spanned 85.6–89.3 µs. None of these beat the 3% noise band.
+  - Ablation of c1: read-only took 48.8 µs (387 GB/s, NoC0) and write-only 62.9 µs (300 GB/s, NoC1). Both halves match the NoC estimator's 110-core interleaved DRAM ceilings (≈ 398 GB/s read on NoC0, ≈ 312 GB/s write on NoC1).
+  - NoC swap: writes on NoC0 took 106 µs and reads on NoC1 took 76.7 µs, so the default NoC assignment is the best one.
+  - **Bottleneck**: the DRAM / NoC endpoint ceiling for the combined read+write stream, 439 GB/s (86% of spec).
+  - **Not tried**: the read-trid window (L4). It is issue-side, the sibling op measured it flat, and the reader is not the binding half. Splitting writes over both NoCs would need DM_DYNAMIC_NOC, and NoC0 is already saturated by reads.

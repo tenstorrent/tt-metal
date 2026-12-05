@@ -26,3 +26,51 @@
   - `test_g6_chunk.py` (acceptance, by the planner);
   - `test_g6_chunk_precision_baseline.py`;
   - `test_g6_chunk_perf_bench.py` (profiler bench for the production cases).
+
+## Refinement 1 — Speed up the perf-flagged production chunk (c1)
+- **Date**: 2026-12-05
+- **What was done**: Added four live host knobs, single-source in `g6_chunk_program_descriptor.py` and resolved in `plan_work()`. All are defaulted to Phase-0 behaviour.
+  - **`BANK_STAGGER`**: each core's walk starts `walk_rotation()` pages into its own range and wraps, so core idx starts on DRAM bank idx % 8. It travels as a per-core RT arg `walk_rot`, and the reader and writer walk the identical order.
+  - **`WRITE_BLOCK_ROTATE`**: CT arg `write_rot`. The writer issues each block from a slot offset and wraps, which de-correlates the write bank from the read bank (q ≡ p mod 8 on c1).
+  - **`READER_NOC` / `WRITER_NOC`**: explicit NoC pinning.
+  - **Existing knobs swept**: `BLOCK_TILES` and `CB_DEPTH_BLOCKS`.
+  - **Writer refactor**: the carry cursor moved into a `PageCursor` struct, with wrap-aware `advance()` and `decode()`.
+  - Reused the existing reader, writer, CB and descriptor; no new kernel or program branch.
+- **Device perf, c1, Tracy, 3 calls each**:
+
+  | Variant | Device time (µs) |
+  |---|---|
+  | default (16/2) | 85.9 |
+  | stagger | 86.0 |
+  | write-rotate 8 | 86.5 |
+  | stagger + rotate 4 | 86.6 |
+  | 8/2 | 85.6 |
+  | 32/2 | 86.7 |
+  | 42/2 | 87.4 |
+  | 84/1 | 89.3 |
+  | 16/3 | 87.6 |
+  | 16/4 | 88.2 |
+  | 32/3 | 87.5 |
+  | 42/3 | 88.0 |
+
+  - Every variant is within or under the noise band.
+  - Guards under default, stagger, and stagger + rotate 4: c2 337–338 µs and c1 dim −2 86.3–87.4 µs, all flat.
+- **Incumbent `ttnn.chunk`**:
+
+  | Case | Device time | g6_chunk speedup |
+  |---|---|---|
+  | c1 | 100.2 µs (2 × Slice at ≈ 50 µs) | 1.17× |
+  | c2 | 405 µs | 1.20× |
+  | c3 | 2.37 µs | 1.77× |
+
+- **Ablation on c1**:
+  - Read-only: 48.8 µs (387 GB/s).
+  - Write-only: 62.9 µs (300 GB/s).
+  - Both: 86 µs (439 GB/s combined DRAM traffic).
+  - Writer on NoC0: 106 µs write-only. Reader on NoC1: 76.7 µs read-only. The default (read NoC0, write NoC1) is optimal.
+  - The NPE 110-core grid ceilings are ≈ 398 GB/s read on NoC0 and ≈ 312 GB/s write on NoC1, so both halves sit at their ceiling.
+  - The op is DRAM/NoC-endpoint bound at its practical bound.
+- **Accuracy achieved**: bit-exact (PCC = 1.0, relative RMS = 0). This holds on c1, c1 dim −2, c2, c3 and rank-3 (3, 96, 320) chunks 3 dim 1, under every knob combination swept.
+- **Golden test progress**: 11/11 passing (`EVAL_CAPTURE_L1=0`). Unit dir 47/47.
+- **Issues encountered**: None. The read-trid window (L4) was not tried: it is issue-side, the reader is not the binding half, and the sibling op measured it flat.
+- **Tests added**: `test_g6_chunk_perf_sweep.py` covers a knob-sweep and bit-exact check over all knobs (env `G6_SWEEP` / `G6_CASES`), plus the stock `ttnn.chunk` incumbent bench.

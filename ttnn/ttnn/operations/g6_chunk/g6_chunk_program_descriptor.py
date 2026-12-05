@@ -17,6 +17,11 @@ trip counts, CT arg ``block_tiles``) is derived from them in ``plan_work``:
     BLOCK_TILES      pages per CB slot / read barrier / write flush, clamped to the
                      largest per-core assignment
     CB_DEPTH_BLOCKS  blocks in flight in cb_page_stage (2 = double buffer)
+    BANK_STAGGER     rotate each core's walk start inside its own range so core idx starts
+                     on DRAM bank idx % num_banks (catalog `bank_stagger`); False = in order
+    READER_NOC / WRITER_NOC  NoC per data-movement kernel (None = config default)
+    WRITE_BLOCK_ROTATE  writer issues each block starting at this slot offset and wraps,
+                     de-correlating its DRAM bank from the reader's; 0 = in order
     grid             core grid the split spans (defaults to the full compute grid)
 
 Buffer addresses never enter CT args or the cache key; they travel as common runtime args
@@ -35,6 +40,12 @@ KERNEL_DIR = Path(__file__).parent / "kernels"
 # --- Blocking knobs (host constants) ---
 BLOCK_TILES = 16
 CB_DEPTH_BLOCKS = 2
+BANK_STAGGER = False
+WRITE_BLOCK_ROTATE = 0
+# NoC per data-movement RISC: None keeps the Reader/WriterConfigDescriptor default;
+# "NOC_0" / "NOC_1" pins it (reader stays on NCRISC, writer on BRISC).
+READER_NOC = None
+WRITER_NOC = None
 
 # --- Mechanism caps ---
 # Piece base addresses travel as writer common RT args (one word per piece). The design's
@@ -110,7 +121,23 @@ def plan_work(total_pages, grid):
         "core_pages_max": core_pages_max,
         "block_tiles": block_tiles,
         "cb_depth_blocks": CB_DEPTH_BLOCKS,
+        "bank_stagger": BANK_STAGGER,
+        "write_rot": WRITE_BLOCK_ROTATE if WRITE_BLOCK_ROTATE < block_tiles else 0,
     }
+
+
+def walk_rotation(core_idx, start_page, core_pages, num_banks, enabled):
+    """Pages to skip into [start_page, start_page + core_pages) before wrapping, so the
+    core's first page lands on bank core_idx % num_banks (interleaved page p -> bank p % nb)."""
+    if not enabled or core_pages == 0:
+        return 0
+    return ((core_idx - start_page) % num_banks) % core_pages
+
+
+def _dm_config(default_cls, processor, noc_name):
+    if noc_name is None:
+        return default_cls()
+    return ttnn.DataMovementConfigDescriptor(processor=processor, noc=getattr(ttnn.NOC, noc_name))
 
 
 def l1_footprint_bytes(block_tiles, cb_depth_blocks, page_size):
@@ -171,13 +198,15 @@ def build_program(input_tensor, pieces, chunks, d, grid=None) -> CachedProgram:
     num_cores = work["num_cores"]
     n_g1 = work["group_1"].num_cores()
     cores = ttnn.grid_to_cores(num_cores, grid.x, grid.y, True)
+    num_banks = ttnn.get_memory_view(device, ttnn.BufferType.DRAM).num_banks
     reader_rt = ttnn.RuntimeArgs()
     writer_rt = ttnn.RuntimeArgs()
     start_page = 0
     for idx, core in enumerate(cores):
         core_pages = work["pages_g1"] if idx < n_g1 else work["pages_g2"]
-        reader_rt[core.x][core.y] = [start_page, core_pages]
-        writer_rt[core.x][core.y] = [start_page, core_pages]
+        rot = walk_rotation(idx, start_page, core_pages, num_banks, work["bank_stagger"])
+        reader_rt[core.x][core.y] = [start_page, core_pages, rot]
+        writer_rt[core.x][core.y] = [start_page, core_pages, rot]
         start_page += core_pages
     assert start_page == geo["total_pages"], f"work split covers {start_page} of {geo['total_pages']} pages"
 
@@ -198,6 +227,7 @@ def build_program(input_tensor, pieces, chunks, d, grid=None) -> CachedProgram:
         geo["T"],
         geo["P"],
         geo["lt_last"],
+        work["write_rot"],
     ]
     writer_ct.extend(out_ct)
 
@@ -207,7 +237,7 @@ def build_program(input_tensor, pieces, chunks, d, grid=None) -> CachedProgram:
         compile_time_args=reader_ct,
         runtime_args=reader_rt,
         common_runtime_args=[0],
-        config=ttnn.ReaderConfigDescriptor(),
+        config=_dm_config(ttnn.ReaderConfigDescriptor, ttnn.DataMovementProcessor.RISCV_1, READER_NOC),
     )
     writer_kernel = ttnn.KernelDescriptor(
         kernel_source=str(KERNEL_DIR / "g6_chunk_writer.cpp"),
@@ -215,6 +245,6 @@ def build_program(input_tensor, pieces, chunks, d, grid=None) -> CachedProgram:
         compile_time_args=writer_ct,
         runtime_args=writer_rt,
         common_runtime_args=[0] * geo["P"],
-        config=ttnn.WriterConfigDescriptor(),
+        config=_dm_config(ttnn.WriterConfigDescriptor, ttnn.DataMovementProcessor.RISCV_0, WRITER_NOC),
     )
     return CachedProgram(reader_kernel, writer_kernel, [cb_page_stage], geo["P"])

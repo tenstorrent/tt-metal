@@ -12,6 +12,7 @@ Schema: `.claude/references/l1-footprint-discipline.md`. The regime is the flat-
 |--------|-------|---------------------------|
 | `BLOCK_TILES` | 16 (host constant) | design constant; knob range 8–64 |
 | `CB_DEPTH_BLOCKS` | 2 (host constant) | design constant; knob range 2–4 |
+| `BANK_STAGGER`, `WRITE_BLOCK_ROTATE`, `READER_NOC`, `WRITER_NOC` | order / NoC knobs only (Refinement 1) | They change no CB size and no DRAM traffic. |
 | `core_pages_max` | ≤ `ceil(total_pages / num_cores)` | split_work_to_cores. It enters only through `min(BLOCK_TILES, ·)`, so it never sizes a CB above `BLOCK_TILES`. |
 | page size | `x.buffer_page_size()`: 2048 B for a bf16 tile | layout TILE (SUPPORTED) |
 | `P` (common RT words, kernel-config region, not CB L1) | ≤ `MAX_PIECES = 256` (implementer: lowered from the design's 1024 — tt-metal's portable runtime-arg floor is `max_runtime_args = 341` words, `tt_metal/api/tt-metalium/kernel_types.hpp:50`) | host `ValueError` above the cap |
