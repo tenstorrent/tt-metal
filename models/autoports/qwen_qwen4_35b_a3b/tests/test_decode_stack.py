@@ -387,6 +387,18 @@ def run(args):
                                               [(ids[P - 2], ids[P - 1])] * B + [(0, 0)] * (32 - B),
                                               list(range(32)), [0.0] * 32, [32] * 32, [1.0] * 32))  # fmt: skip
             res["time_pos"] = tp
+        if args.distinct:  # every row a different token (B random positions of prefill_S4096: its routes' expert union)
+            pg = f"{GROOT}/prefill_S4096"
+            toks = json.load(open(f"{pg}/index.json"))["token_ids"]
+            g = torch.Generator().manual_seed(0)
+            pos = (torch.randperm(len(toks) - 2, generator=g)[:B] + 2).tolist()
+            sin = torch.load(f"{pg}/layer_00.pt", mmap=True, weights_only=False)["stream_in"]
+            ds.stream.set(sin[pos].float())
+            tp = args.time_pos if args.time_pos is not None else P
+            st.decode.set(HS.DecodeState.rows([toks[q] for q in pos] + [0] * (32 - B), [tp] * B + [0] * (32 - B),
+                                              [(toks[q - 2], toks[q - 1]) for q in pos] + [(0, 0)] * (32 - B),
+                                              list(range(32)), [0.0] * 32, [32] * 32, [1.0] * 32))  # fmt: skip
+            res["distinct"] = True
         # ---- timing (state keeps advancing: numbers only)
         n = args.time_iters
         ds.run()
@@ -450,6 +462,11 @@ def main():
         type=int,
         default=0,
         help="--park: a real prefill of this many rows (e.g. 1024) while parked, then the golden state",
+    )
+    p.add_argument(
+        "--distinct",
+        action="store_true",
+        help="timing: every row a different token (prefill_S4096 positions: the real expert union)",
     )
     p.add_argument("--gaps", action="store_true", help="device timeline per program (run with QMK_NO_POOL=1)")
     p.add_argument("--fill", action="store_true", help="--time-pos: random QSA caches up to it (timing only)")
