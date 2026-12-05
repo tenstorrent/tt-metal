@@ -1119,6 +1119,13 @@ def test_moe_r2_step_time(mesh_device):
         return _mm is not None
 
     for name in ab.split(","):
+        # ringx: "<config>_mt<k>" = the config with the expert kernel's row tiles per unit k (expert_kernel.CFG["mt"])
+        import re as _re0
+        from models.tt_dit.models.transformers.magi2 import expert_kernel as _ek
+
+        _mtm = _re0.search(r"_mt(\d+)$", name)
+        _ek.CFG["mt"] = int(_mtm.group(1)) if _mtm else int(os.environ.get("MAGI2_EXPK_MT", "12"))
+        full_name, name = name, _re0.sub(r"_mt\d+$", "", name)
         if (name != "off") != tmod.R2["on"]:  # switch: drop every layer's routed-expert weights, make the new ones
             for m in model.moes():
                 m._drop_fused()
@@ -1171,6 +1178,7 @@ def test_moe_r2_step_time(mesh_device):
         # combine columns, accumulator parts per direction, per-hop deals without a search, sender bank KB
         if _mr_apply(name):
             rsmod.RS["on"] = False
+        name = full_name
         calls = tmod.R2["calls"]
         try:  # a70 s24: a config that cannot build (e.g. L1) is logged and skipped
             _, out = step()  # warm-up (compile, weights on a switch)
@@ -1189,6 +1197,7 @@ def test_moe_r2_step_time(mesh_device):
             from models.tt_dit.models.transformers.magi2 import moe_ring as _mrb
 
             tmod.R2["time_ex"], tmod.R2["ex_log"] = True, []
+            tmod.R2["ex_diags"] = [int(v) for v in os.environ.get("MAGI2_RINGX_EXDIAGS", "").split(",") if v]
             _mrb.BENCH["on"], _mrb.BENCH["log"] = int(_mrb.MR["on"]), []
             _mrb.BENCH["diags"] = [int(v) for v in os.environ.get("MAGI2_RINGX_DIAGS", "1,2,3,4").split(",") if v]
             try:

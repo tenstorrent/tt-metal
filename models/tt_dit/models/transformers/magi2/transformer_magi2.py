@@ -1179,6 +1179,18 @@ class CoreMultiHeadMoE(Module):
             ttnn.synchronize_device(lay.mesh_device)
             _t1 = _time.perf_counter()
             R2.setdefault("ex_log", []).append(("experts", (_t1 - _t0) * 1e6))
+            for _dg in R2.get("ex_diags", []):  # ringx: the same call with expert_kernel diagnostics (wrong y, dropped)
+                _d0 = expert_kernel.CFG["diag"]
+                expert_kernel.CFG["diag"] = _dg
+                _t2 = _time.perf_counter()
+                _y2 = expert_kernel.routed_experts(x_rm, xri, info, gu, dn, n, hl * ring2.SLOTS, info=info,
+                                                  y_rows=ring2.y_rows(hl, n, self.top_k), fidelity=self.lp_expk_fidelity,
+                                                  act=self.lp_expk_act, xpack=4 if xrm in (4, 8) else 1)  # fmt: skip
+                ttnn.synchronize_device(lay.mesh_device)
+                R2["ex_log"].append((f"experts_diag{_dg}", (_time.perf_counter() - _t2) * 1e6))
+                expert_kernel.CFG["diag"] = _d0
+                ttnn.deallocate(_y2)
+            _t1 = _time.perf_counter()
         if sec:
             sec.mark("fused_experts")
         for t in (xri, x_rm):
