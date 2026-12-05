@@ -55,9 +55,9 @@ B_COLUMN = A_COLUMN + fp.TILE
 PROJECTION_WIDTH = B_COLUMN + fp.TILE
 STATE_TILES = 16
 # items of state buffered ahead of the compute (read side) and behind it (write side); env-gated, default as main
-STATE_IN_WRITER = int(os.environ.get("QWEN4_GDN_STATE_IN_WRITER", "0"))  # the writer RISC prefetches every item's state
+STATE_IN_WRITER = int(os.environ.get("QWEN4_GDN_STATE_IN_WRITER", "1"))  # the writer RISC prefetches every item's state
 DEPTH_IN = int(os.environ.get("QWEN4_GDN_DEPTH_IN", "3" if STATE_IN_WRITER else "1"))
-DEPTH_OUT = int(os.environ.get("QWEN4_GDN_DEPTH_OUT", "1"))
+DEPTH_OUT = int(os.environ.get("QWEN4_GDN_DEPTH_OUT", "2"))
 EPS = 1.0e-6
 
 BF16, FP32 = ttnn.bfloat16, ttnn.float32
@@ -70,7 +70,7 @@ CBS = (
     (4, BF16, 2),
     (5, FP32, 2),
     (6, BF16, 4),
-    (8, BF16, 1),
+    (8, BF16, 2),
     (9, FP32, 2),
     (10, BF16, 4),
     (11, BF16, 12),
@@ -80,12 +80,15 @@ CBS = (
     (15, FP32, 4),
     (16, FP32, 4),
     (17, FP32, 4),
-    (18, FP32, 1),
-    (19, FP32, 1),
+    (18, FP32, 2),
+    (19, FP32, 2),
     (22, FP32, 4),
     (23, FP32, 4),
     (26, BF16, 4),
     (27, FP32, 1),
+    (29, FP32, 2),
+    (30, BF16, 4),
+    (31, BF16, 4),
 )
 CB_SNEW, CB_OUTS = 24, 25
 CB_STATE, CB_SMM = 7, 28  # one allocation: copy-only view (exact fp32 unpack) and matmul-operand view
@@ -191,6 +194,8 @@ def run(projected, older, newest, taps, constants, norm, recurrent, out):
             max(w.count for w in work) <= DEPTH_IN
         ), f"QWEN4_GDN_STATE_IN_WRITER needs DEPTH_IN >= {max(w.count for w in work)}"
         head_defines.append(("GDN_STATE_IN_WRITER", "1"))
+    if os.environ.get("QWEN4_GDN_TRACE"):  # wall-clock stamps + DPRINT, see kernels/trace.h
+        head_defines.append(("GDN_TRACE", "1"))
     if int(os.environ.get("QWEN4_GDN_ABLATE", "0")):  # perf ablation bitmask, see kernels/reader.cpp
         head_defines.append(("GDN_ABLATE", os.environ["QWEN4_GDN_ABLATE"]))
     cbs = [fp.cb_descriptor(index, dtype, fp.TILE_BYTES[dtype], pages, cores) for index, dtype, pages in CBS]

@@ -29,6 +29,7 @@
 #include "api/compute/eltwise_unary/sqrt.h"
 #include "../../kernels/source_reciprocal.h"
 #include "api/compute/eltwise_unary/binop_with_scalar.h"
+#include "trace.h"
 
 using namespace ckernel;
 
@@ -38,19 +39,20 @@ constexpr uint32_t cb_mask = 8, cb_scaler = 9, cb_convsum = 10, cb_qkv = 11, cb_
 constexpr uint32_t cb_qrow = 15, cb_krow = 16, cb_kcol = 17, cb_beta = 18, cb_decay = 19;
 constexpr uint32_t cb_vread = 22, cb_deltab = 23, cb_snew = 24, cb_outs = 25, cb_outg = 26, cb_rs = 27;
 // the same L1 as cb_state, but unpacked through the source registers (matmul operand); cb_state itself is copy-only
-constexpr uint32_t cb_smm = 28;
+constexpr uint32_t cb_smm = 28, cb_gall = 29, cb_osend = 30,
+                   cb_om = 31;  // gall: [decay, beta] of every lane (rows), read by the reader
 // The gated norm reuses recurrence buffers of the same format and depth.
-constexpr uint32_t cb_obf = cb_convsum, cb_nrmw = cb_sq, cb_nrm = cb_unit, cb_sig = cb_vread, cb_sqo = cb_deltab;
+constexpr uint32_t cb_obf = cb_om, cb_nrmw = cb_sq, cb_nrm = cb_unit, cb_sig = cb_vread, cb_sqo = cb_deltab;
 
 // Perf ablation only (QWEN4_GDN_ABLATE bitmask, results are garbage): 32 conv+silu, 64 both l2 norms, 128 gate scalars,
-// 512 gated norm, 2048/4096/8192 recurrence: k read, update, q read-out replaced by CB bookkeeping with no math (the
-// reader/writer bits are in reader.cpp / writer.cpp).
+// 512 gated norm, 2048/4096/8192/16384 recurrence: k read, update, q read-out, all replaced by CB bookkeeping with no
+// math (the reader/writer bits are in reader.cpp / writer.cpp).
 #ifndef GDN_ABLATE
 #define GDN_ABLATE 0
 #endif
 constexpr bool abl_conv = GDN_ABLATE & 32, abl_l2 = GDN_ABLATE & 64, abl_gates = GDN_ABLATE & 128,
                abl_gnorm = GDN_ABLATE & 512, abl_p2 = GDN_ABLATE & 2048, abl_p3 = GDN_ABLATE & 4096,
-               abl_p4 = GDN_ABLATE & 8192;
+               abl_p4 = GDN_ABLATE & 8192, abl_rec = GDN_ABLATE & 16384;
 ALWI void fake_push(uint32_t cb, uint32_t n) {
     CircularBuffer(cb).reserve_back(n);
     CircularBuffer(cb).push_back(n);
@@ -112,14 +114,16 @@ ALWI void l2_norm(uint32_t base, uint32_t out_cb) {
     mul_init(cb_qkv, cb_qkv);
     pack_reconfig_data_format(cb_sq);
     CircularBuffer(cb_sq).reserve_back(head_tiles);
+    tile_regs_acquire();
     for (uint32_t t = 0; t < head_tiles; ++t) {
-        tile_regs_acquire();
-        mul_tiles(cb_qkv, cb_qkv, base + t, base + t, 0);
-        tile_regs_commit();
-        tile_regs_wait();
-        pack_tile(0, cb_sq);
-        tile_regs_release();
+        mul_tiles(cb_qkv, cb_qkv, base + t, base + t, t);
     }
+    tile_regs_commit();
+    tile_regs_wait();
+    for (uint32_t t = 0; t < head_tiles; ++t) {
+        pack_tile(t, cb_sq);
+    }
+    tile_regs_release();
     CircularBuffer(cb_sq).push_back(head_tiles);
 
     CircularBuffer(cb_sq).wait_front(head_tiles);
@@ -172,14 +176,16 @@ ALWI void l2_norm(uint32_t base, uint32_t out_cb) {
     mul_bcast_cols_init(cb_qkv, cb_stat);
     pack_reconfig_data_format(cb_unit);
     CircularBuffer(cb_unit).reserve_back(head_tiles);
+    tile_regs_acquire();
     for (uint32_t t = 0; t < head_tiles; ++t) {
-        tile_regs_acquire();
-        mul_tiles_bcast_cols(cb_qkv, cb_stat, base + t, 0, 0);
-        tile_regs_commit();
-        tile_regs_wait();
-        pack_tile(0, cb_unit);
-        tile_regs_release();
+        mul_tiles_bcast_cols(cb_qkv, cb_stat, base + t, 0, t);
     }
+    tile_regs_commit();
+    tile_regs_wait();
+    for (uint32_t t = 0; t < head_tiles; ++t) {
+        pack_tile(t, cb_unit);
+    }
+    tile_regs_release();
     CircularBuffer(cb_unit).push_back(head_tiles);
     CircularBuffer(cb_stat).pop_front(1);
 
@@ -188,27 +194,54 @@ ALWI void l2_norm(uint32_t base, uint32_t out_cb) {
     copy_init(cb_unit);
     pack_reconfig_data_format(out_cb);
     CircularBuffer(out_cb).reserve_back(head_tiles);
+    tile_regs_acquire();
     for (uint32_t t = 0; t < head_tiles; ++t) {
-        tile_regs_acquire();
-        copy_tile(cb_unit, t, 0);
-        tile_regs_commit();
-        tile_regs_wait();
-        pack_tile(0, out_cb);
-        tile_regs_release();
+        copy_tile(cb_unit, t, t);
     }
+    tile_regs_commit();
+    tile_regs_wait();
+    for (uint32_t t = 0; t < head_tiles; ++t) {
+        pack_tile(t, out_cb);
+    }
+    tile_regs_release();
     CircularBuffer(out_cb).push_back(head_tiles);
     CircularBuffer(cb_unit).pop_front(head_tiles);
 }
 
-// beta = bf16(sigmoid(b)) and decay = exp(neg_exp_A * softplus(a + dt_bias)) as full fp32 tiles.
-ALWI void gate_scalars() {
+// decay = exp(neg_exp_A * softplus(a + dt_bias)) and beta = bf16(sigmoid(b)) of every lane at once as full tiles (the
+// head's values are in column `head` of a / b); the reader copies one lane's element into the item's decay / beta
+// tiles.
+ALWI void gates_all() {
     CircularBuffer(cb_ab).wait_front(2);
     CircularBuffer(cb_dtna).wait_front(2);
+    CircularBuffer(cb_gall).reserve_back(2);
 
     tile_regs_acquire();
     reconfig_data_format_srca(cb_ab);
-    unary_bcast_init<BroadcastType::SCALAR>(cb_ab);
-    unary_bcast<BroadcastType::SCALAR>(cb_ab, 1, 0);
+    copy_init(cb_ab);
+    copy_tile(cb_ab, 0, 0);
+    reconfig_data_format_srca(cb_dtna);
+    copy_init(cb_dtna);
+    copy_tile(cb_dtna, 0, 1);
+    add_binary_tile_init();
+    add_binary_tile(0, 1, 0);
+    softplus_tile_init();
+    qwen38_softplus_tile(0, one_bits, one_bits, twenty_bits);
+    copy_tile(cb_dtna, 1, 1);
+    mul_binary_tile_init();
+    mul_binary_tile(0, 1, 0);
+    exp_tile_init<false>();
+    exp_tile<false>(0);
+    tile_regs_commit();
+    tile_regs_wait();
+    pack_reconfig_data_format(cb_gall);
+    pack_tile(0, cb_gall);
+    tile_regs_release();
+
+    tile_regs_acquire();
+    reconfig_data_format_srca(cb_ab);
+    copy_init(cb_ab);
+    copy_tile(cb_ab, 1, 0);
     sigmoid_tile_init<false>();
     sigmoid_tile<VectorMode::RC, false>(0);
     tile_regs_commit();
@@ -226,36 +259,11 @@ ALWI void gate_scalars() {
     copy_tile(cb_stat, 0, 0);
     tile_regs_commit();
     tile_regs_wait();
-    CircularBuffer(cb_beta).reserve_back(1);
-    pack_reconfig_data_format(cb_beta);
-    pack_tile(0, cb_beta);
-    CircularBuffer(cb_beta).push_back(1);
+    pack_reconfig_data_format(cb_gall);
+    pack_tile(0, cb_gall);
     tile_regs_release();
     CircularBuffer(cb_stat).pop_front(1);
-
-    tile_regs_acquire();
-    reconfig_data_format_srca(cb_ab);
-    unary_bcast_init<BroadcastType::SCALAR>(cb_ab);
-    unary_bcast<BroadcastType::SCALAR>(cb_ab, 0, 0);
-    reconfig_data_format_srca(cb_dtna);
-    copy_init(cb_dtna);
-    copy_tile(cb_dtna, 0, 1);
-    add_binary_tile_init();
-    add_binary_tile(0, 1, 0);
-    softplus_tile_init();
-    qwen38_softplus_tile(0, one_bits, one_bits, twenty_bits);
-    copy_tile(cb_dtna, 1, 1);
-    mul_binary_tile_init();
-    mul_binary_tile(0, 1, 0);
-    exp_tile_init<false>();
-    exp_tile<false>(0);
-    tile_regs_commit();
-    tile_regs_wait();
-    CircularBuffer(cb_decay).reserve_back(1);
-    pack_reconfig_data_format(cb_decay);
-    pack_tile(0, cb_decay);
-    CircularBuffer(cb_decay).push_back(1);
-    tile_regs_release();
+    CircularBuffer(cb_gall).push_back(2);
     CircularBuffer(cb_ab).pop_front(2);
     CircularBuffer(cb_dtna).pop_front(2);
 }
@@ -265,6 +273,28 @@ ALWI void gate_scalars() {
 // With g = decay: v_read = g (k S); delta_b = ((v - v_read) * mask) * beta; S_new = g S + k^T delta_b (one pass: copy,
 // SFPU multiply, matmul-accumulate, pack); o = (q S_new) * 128^-0.5.
 ALWI void recurrence(bool first, bool last) {
+    if constexpr (abl_rec) {  // perf ablation: the whole recurrence replaced by CB bookkeeping
+        CircularBuffer(cb_state).wait_front(head_state_tiles);
+        CircularBuffer(cb_decay).wait_front(1);
+        CircularBuffer(cb_beta).wait_front(1);
+        CircularBuffer(cb_mask).wait_front(1);
+        CircularBuffer(cb_krow).wait_front(head_tiles);
+        CircularBuffer(cb_qrow).wait_front(head_tiles);
+        CircularBuffer(cb_qkv).wait_front(head_tiles);
+        CircularBuffer(cb_outs).reserve_back(head_state_tiles);
+        CircularBuffer(cb_outs).push_back(head_state_tiles);
+        fake_push(cb_osend, head_tiles);
+        CircularBuffer(cb_state).pop_front(head_state_tiles);
+        CircularBuffer(cb_decay).pop_front(1);
+        CircularBuffer(cb_beta).pop_front(1);
+        CircularBuffer(cb_mask).pop_front(1);
+        if (last) {
+            CircularBuffer(cb_krow).pop_front(head_tiles);
+            CircularBuffer(cb_qrow).pop_front(head_tiles);
+            CircularBuffer(cb_qkv).pop_front(head_tiles);
+        }
+        return;
+    }
     CircularBuffer(cb_state).wait_front(head_state_tiles);
     CircularBuffer(cb_decay).wait_front(1);
     CircularBuffer(cb_beta).wait_front(1);
@@ -396,7 +426,7 @@ ALWI void recurrence(bool first, bool last) {
     CircularBuffer(cb_snew).wait_front(head_state_tiles);
     reconfig_data_format<SrcOrder::Reverse>(cb_qrow, cb_snew);
     matmul_init(cb_qrow, cb_snew);
-    pack_reconfig_data_format(cb_obf);
+    pack_reconfig_data_format(cb_osend);
     tile_regs_acquire();
     for (uint32_t j = 0; j < head_tiles; ++j) {
         for (uint32_t i = 0; i < (abl_p4 ? 1 : head_tiles); ++i) {
@@ -409,11 +439,11 @@ ALWI void recurrence(bool first, bool last) {
     }
     tile_regs_commit();
     tile_regs_wait();
-    CircularBuffer(cb_obf).reserve_back(head_tiles);
+    CircularBuffer(cb_osend).reserve_back(head_tiles);
     for (uint32_t j = 0; j < head_tiles; ++j) {
-        pack_tile(j, cb_obf);
+        pack_tile(j, cb_osend);
     }
-    CircularBuffer(cb_obf).push_back(head_tiles);
+    CircularBuffer(cb_osend).push_back(head_tiles);
     tile_regs_release();
     CircularBuffer(cb_snew).pop_front(head_state_tiles);
     CircularBuffer(cb_outs).push_back(head_state_tiles);  // same bytes as cb_snew: hands the new state to the writer
@@ -432,14 +462,16 @@ ALWI void gated_norm() {
     mul_init(cb_obf, cb_obf);
     pack_reconfig_data_format(cb_sqo);
     CircularBuffer(cb_sqo).reserve_back(head_tiles);
+    tile_regs_acquire();
     for (uint32_t j = 0; j < head_tiles; ++j) {
-        tile_regs_acquire();
-        mul_tiles(cb_obf, cb_obf, j, j, 0);
-        tile_regs_commit();
-        tile_regs_wait();
-        pack_tile(0, cb_sqo);
-        tile_regs_release();
+        mul_tiles(cb_obf, cb_obf, j, j, j);
     }
+    tile_regs_commit();
+    tile_regs_wait();
+    for (uint32_t j = 0; j < head_tiles; ++j) {
+        pack_tile(j, cb_sqo);
+    }
+    tile_regs_release();
     CircularBuffer(cb_sqo).push_back(head_tiles);
 
     CircularBuffer(cb_sqo).wait_front(head_tiles);
@@ -470,14 +502,16 @@ ALWI void gated_norm() {
     mul_bcast_cols_init(cb_obf, cb_rs);
     pack_reconfig_data_format(cb_nrm);
     CircularBuffer(cb_nrm).reserve_back(head_tiles);
+    tile_regs_acquire();
     for (uint32_t j = 0; j < head_tiles; ++j) {
-        tile_regs_acquire();
-        mul_tiles_bcast_cols(cb_obf, cb_rs, j, 0, 0);
-        tile_regs_commit();
-        tile_regs_wait();
-        pack_tile(0, cb_nrm);
-        tile_regs_release();
+        mul_tiles_bcast_cols(cb_obf, cb_rs, j, 0, j);
     }
+    tile_regs_commit();
+    tile_regs_wait();
+    for (uint32_t j = 0; j < head_tiles; ++j) {
+        pack_tile(j, cb_nrm);
+    }
+    tile_regs_release();
     CircularBuffer(cb_nrm).push_back(head_tiles);
     CircularBuffer(cb_rs).pop_front(1);
     CircularBuffer(cb_obf).pop_front(head_tiles);
@@ -487,14 +521,16 @@ ALWI void gated_norm() {
     mul_bcast_rows_init(cb_nrm, cb_w);
     pack_reconfig_data_format(cb_nrmw);
     CircularBuffer(cb_nrmw).reserve_back(head_tiles);
+    tile_regs_acquire();
     for (uint32_t j = 0; j < head_tiles; ++j) {
-        tile_regs_acquire();
-        mul_tiles_bcast_rows(cb_nrm, cb_w, j, j, 0);
-        tile_regs_commit();
-        tile_regs_wait();
-        pack_tile(0, cb_nrmw);
-        tile_regs_release();
+        mul_tiles_bcast_rows(cb_nrm, cb_w, j, j, j);
     }
+    tile_regs_commit();
+    tile_regs_wait();
+    for (uint32_t j = 0; j < head_tiles; ++j) {
+        pack_tile(j, cb_nrmw);
+    }
+    tile_regs_release();
     CircularBuffer(cb_nrmw).push_back(head_tiles);
     CircularBuffer(cb_nrm).pop_front(head_tiles);
 
@@ -503,15 +539,19 @@ ALWI void gated_norm() {
     sigmoid_tile_init<false>();
     pack_reconfig_data_format(cb_sig);
     CircularBuffer(cb_sig).reserve_back(head_tiles);
+    tile_regs_acquire();
     for (uint32_t j = 0; j < head_tiles; ++j) {
-        tile_regs_acquire();
-        copy_tile(cb_z, j, 0);
-        sigmoid_tile<VectorMode::RC, false>(0);
-        tile_regs_commit();
-        tile_regs_wait();
-        pack_tile(0, cb_sig);
-        tile_regs_release();
+        copy_tile(cb_z, j, j);
     }
+    for (uint32_t j = 0; j < head_tiles; ++j) {
+        sigmoid_tile<VectorMode::RC, false>(j);
+    }
+    tile_regs_commit();
+    tile_regs_wait();
+    for (uint32_t j = 0; j < head_tiles; ++j) {
+        pack_tile(j, cb_sig);
+    }
+    tile_regs_release();
     CircularBuffer(cb_sig).push_back(head_tiles);
     CircularBuffer(cb_z).pop_front(head_tiles);
 
@@ -543,7 +583,7 @@ ALWI void gated_norm() {
 void kernel_main() {
     const uint32_t items = get_arg_val<uint32_t>(0);
     compute_kernel_hw_startup(cb_s, cb_t, cb_convsum);
-    CircularBuffer(cb_scaler).wait_front(2);  // reader-built: tile 0 = 1.0 (sums), tile 1 = 1/128 (means)
+    GDN_STAMP(1);
 
     for (uint32_t item = 0; item < items; ++item) {
         const bool first = item == 0, last = item + 1 == items;
@@ -563,7 +603,9 @@ void kernel_main() {
             CircularBuffer(cb_p).pop_front(qkv_tiles);
             CircularBuffer(cb_s).pop_front(3 * qkv_tiles);
             CircularBuffer(cb_t).pop_front(4 * qkv_tiles);
+            GDN_STAMP(3);
 
+            CircularBuffer(cb_scaler).wait_front(2);  // reader-built: tile 0 = 1.0 (sums), tile 1 = 1/128 (means)
             CircularBuffer(cb_qkv).wait_front(2 * head_tiles);
             {
                 if constexpr (abl_l2) {
@@ -575,24 +617,24 @@ void kernel_main() {
                 }
             }
             CircularBuffer(cb_qkv).pop_front(2 * head_tiles);
-        }
-
-        {
+            GDN_STAMP(4);
             if constexpr (abl_gates) {
                 CircularBuffer(cb_ab).wait_front(2);
                 CircularBuffer(cb_dtna).wait_front(2);
-                fake_push(cb_beta, 1);
-                fake_push(cb_decay, 1);
+                fake_push(cb_gall, 2);
                 CircularBuffer(cb_ab).pop_front(2);
                 CircularBuffer(cb_dtna).pop_front(2);
             } else {
-                gate_scalars();
+                gates_all();
             }
+            GDN_STAMP(5);
         }
+
         {
             recurrence(first, last);
         }
-        {
+        GDN_STAMP(10 + item);
+        if (last) {  // the o rows of all the core's lanes were merged into cb_om by the writer
             if constexpr (abl_gnorm) {
                 CircularBuffer(cb_obf).wait_front(head_tiles);
                 CircularBuffer(cb_z).wait_front(head_tiles);
@@ -602,6 +644,8 @@ void kernel_main() {
             } else {
                 gated_norm();
             }
+            GDN_STAMP(20);
         }
     }
+    GDN_DUMP("C");
 }
