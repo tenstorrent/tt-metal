@@ -43,7 +43,7 @@ INPUT_TAGGERS = {
 # ---------------------------------------------------------------------------
 
 SUPPORTED = {
-    "dtype": [ttnn.bfloat16],
+    "dtype": [ttnn.bfloat16, ttnn.float32],
     "layout": [ttnn.TILE_LAYOUT],
     "alignment": ["tile_aligned"],
     "dim": [3],

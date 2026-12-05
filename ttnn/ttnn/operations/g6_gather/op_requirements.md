@@ -27,7 +27,7 @@
 - **Golden baseline**: 7 supported_pass, 3 xfail_expected (float32), 0 loud (+5 regression tests passing)
 - **Device ns**: c1 5.5 µs, c2 10.6 µs, c3-shape bf16 104 µs, c3 fp32 (pre-SUPPORTED) 90.3 µs
 
-### [ ] Refinement 1 — float32 input/result
+### [x] Refinement 1 — float32 input/result
 
 **Goal**: add `ttnn.float32` to `SUPPORTED["dtype"]`. This lands the full contract of the perf-flagged case (c3: x (1,1,1024,256) fp32, index (1,1,1024,256), TILE, DRAM interleaved, dim 3, no compute config) and is TARGET's only remaining gap. The kernels are already templated on `elem_bytes` (`elem_t` = `uint32_t` for fp32; regime A `S = 16`; regime B `R_min = 1`), and the verifier's precision baseline already shows the float32 program bit-exact on device for c3. So the expected work is the SUPPORTED change, plus proving the fp32-specific rules rather than assuming them:
 - the special-pattern case (−0.0, `0x00000001` subnormal, ±inf, `0x7FC00001` qNaN, `0x7F800001` sNaN) bit-exact. No path may touch an unpacker or packer, since fp32 there is cut to 19 bits.

@@ -12,3 +12,11 @@
   - L1 fix (verifier): buffer depths clamped to `min(depth, max blocks per core)`; c1/c2 CB footprint halved, device time unchanged.
   - Harness: `EVAL_CAPTURE_L1=1` disables the program cache for each test body, which breaks the golden trace case and hangs the next case. Escalated; not an op defect.
 - **Tests added**: test_g6_gather.py (planner), test_g6_gather_precision_baseline.py, _op_bench.py (device-ns bench, `--profile`)
+
+## Refinement 1 — float32 input/result
+- Date: 2026-12-05
+- What was done: added `ttnn.float32` to `SUPPORTED["dtype"]`. No kernel or program-descriptor change was needed: both kernels are already templated on `elem_bytes` (`elem_t` = `uint32_t`, regime A `S = window_bytes/e = 16`, regime B `R_min = 1`), the CB data formats come from `x.dtype`, and the select is a RISC-V integer load/store copy that never goes through the unpacker or packer, so the full 32 bits are kept. No compute config was added (there is no compute kernel). Nothing went into EXCLUSIONS. The bf16 programs are byte-identical to Phase 0 (same plan, same CT args, same kernels), so c1/c2/c3-shape bf16 device ns are unchanged by construction; not re-measured.
+- Accuracy achieved: bit-exact (0 differing bits, so PCC=1.0 and relative RMS=0) on c3 fp32 (1,1,1024,256)/K=256 (regime B), c3 fp32 special patterns (−0.0, 0x00000001 subnormal, ±inf, 0x7FC00001 qNaN, 0x7F800001 sNaN), and c1 fp32 (1,1,32,2048)/K=64 (regime A, S=16).
+- Golden test progress: 15/15 passing (`EVAL_CAPTURE_L1=0`). The 3 float32 cells (c3 cartesian + 2 fp32 loose cases) moved from xfail_expected to pass; all prior-passing cells still pass.
+- Issues encountered: None
+- Tests added: `test_g6_gather[c1_fp32_regimeA]` (BB-22, the one fp32 regime-A case, acceptance test only). `run_case` now also asserts that the plan reports `elem_bytes`, a footprint inside `L1_BUDGET` (BB-05), and regime A `S = max(16, window_bytes/e)`, for every regime-pinned case.

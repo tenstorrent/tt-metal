@@ -18,6 +18,7 @@ import ttnn
 
 from ttnn.operations.g6_gather import g6_gather, g6_gather_plan
 from ttnn.operations.g6_gather.g6_gather import SUPPORTED
+from ttnn.operations.g6_gather.g6_gather_program_descriptor import L1_BUDGET
 from ttnn.operations._op_contract import UnsupportedAxisValue
 
 _BITS = {torch.bfloat16: torch.int16, torch.float32: torch.int32}
@@ -87,7 +88,13 @@ def run_case(device, shapes, dtype, *, dim=3, low=0, special=False, regime=None,
             g6_gather(x_dev, dim, idx_dev)
         return
     if regime is not None:
-        assert g6_gather_plan(x_dev, dim, idx_dev).regime == regime
+        plan = g6_gather_plan(x_dev, dim, idx_dev)
+        assert plan.regime == regime
+        # BB-05: the plan reports its per-core footprint, inside the L1 bound, for this element size.
+        assert plan.elem_bytes == x_dev.element_size()
+        assert 0 < plan.footprint_bytes <= L1_BUDGET
+        if regime == "window_lookup":
+            assert plan.segment_elems == max(16, plan.window_bytes // plan.elem_bytes)
     out = g6_gather(x_dev, dim, idx_dev)
     assert_bit_exact(out, reference(x, 3, index), idx_shape, dtype)
     return x, x_dev, idx_dev, out
@@ -100,8 +107,9 @@ def run_case(device, shapes, dtype, *, dim=3, low=0, special=False, regime=None,
         (C2, ttnn.bfloat16, "window_lookup"),
         (C3, ttnn.bfloat16, "row_group_stream"),  # regime pin for Phase 0
         (C3, ttnn.float32, "row_group_stream"),  # refinement: refused until float32 is SUPPORTED
+        (C1, ttnn.float32, "window_lookup"),  # Refinement 1 (BB-22): regime A in fp32, S = 16
     ],
-    ids=["c1_bf16", "c2_bf16", "c3shape_bf16", "c3_fp32"],
+    ids=["c1_bf16", "c2_bf16", "c3shape_bf16", "c3_fp32", "c1_fp32_regimeA"],
 )
 def test_g6_gather(device, shapes, dtype, regime, expect_error):
     run_case(device, shapes, dtype, regime=regime, expect_error=expect_error)
