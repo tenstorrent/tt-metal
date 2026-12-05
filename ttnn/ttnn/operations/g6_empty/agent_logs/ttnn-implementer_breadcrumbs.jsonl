@@ -1,0 +1,1 @@
+{"event":"test_run","status":"pass","test":"tests/ttnn/unit_tests/operations/g6_empty/test_g6_empty.py + eval/golden_tests/g6_empty","result":"acceptance 20 passed 2 xfailed (c3 width_sharded, Phase 0 refusal); golden 19 passed 3 xfailed","ts":"2026-12-05T03:57:38+01:00"}
