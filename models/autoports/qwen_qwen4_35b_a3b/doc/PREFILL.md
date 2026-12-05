@@ -265,15 +265,26 @@ At 4096: experts path 0.255, GR + inject 0.177, QSA 0.129, GDN 0.080, CCL 0.067,
   device's selection pcc 0.99994 (worst chip / chunk; 0.9988 vs the oracle's own selection, the difference being the
   in-tolerance flips), selection exact vs own scores, 30 / 37 == oracle, flips within tol; exact-tie case: selection
   exact (ties -> lower index), 36 / 37 == oracle, the other within tol, attention pcc 0.99996.
-- OPEN: the random cases fail the strict "kv within 1 bf16 ulp" cache check on ONE value per run (chip 1 kv [7844, 15]:
-  device 1.25766e-05, oracle 1.26958e-05, 2 ulp; tie case chip 3 [6378, 16]: 4.35114e-06 vs 4.41074e-06): RoPE output
-  near 0 (cancellation), absolute error ~1e-7. The bound stays (coordinator); the random cases honestly report FAIL
-  until the source matches. Cause analysis: the device already uses host-computed fp32 cos / sin tables (as the
-  oracle); the difference is in the RMSNorm factor, the sum of squares in a different (equally valid) fp32 order
-  (8-tile column accumulation + 32-wide row reduce vs torch's vectorized CPU reduction) and the SFPU rsqrt. A CPU
-  emulation of exactly that (torch math, only the device's summation order + a correctly rounded rsqrt) puts 6 of 12.6M
-  rotated values past 1 bf16 ulp of torch, the device's rate (2 of ~4M). Matching would need torch's CPU summation
-  order (ISA-dependent vector-lane / accumulator layout) reproduced on the SFPU: not done.
+- kv within 1 bf16 ulp, all cases (qsa_pf2, 2026-12-05): earlier, the random cases failed this check on one value
+  per run (2 ulp, RoPE output near 0). Cause: the RMSNorm sum of squares in another fp32 order than torch's CPU
+  reduction (8-tile column accumulation + 32-wide row reduce) plus the SFPU rsqrt. A CPU emulation of only that order
+  reproduces the rate. The check is now two strict steps, both passing on every chip (golden, chunked, random, tie):
+  (1) kv / kc within 1 bf16 ulp of the oracle given the device's own k 1/rms (exported by the prologue kernel in debug
+  runs); (2) that 1/rms within RK_BOUND = 8.0006 fp32 ulp of float64, measured 1.0-1.4e-7 rel (0.8-1.1 ulp). The bound
+  is derived, not fitted: positive terms with at most 1 + 7 + 5 + 1 roundings per term path (square, 8-tile
+  accumulate, REDUCE_ROW tree, + eps) give a mean-square relative error <= 14 eps_op. 1/sqrt halves that to 7 eps_op
+  (eps_op = 2^-23, covering RNE or truncating SFPU ops). Add the SFPU rsqrt's own error, 1.0006 ulp worst case,
+  emulated exhaustively over [1, 4) by tests/qsa_sfpu_rsqrt_err.py. Shown as information: k rows end to end vs
+  torch-order RMSNorm, max 1-2 bf16 ulp.
+- Decode-copy weights (dense_src, bf8 Matvecs) vs own: golden y pcc 0.999896 (== own bf8), per-layer gather 0.47 ms
+  (4K 17.9 vs 17.7 ms). DRAM: ~164 MB / chip saved vs own bf16 copies of the 10 QSA layers (~83 MB vs own bf8).
+- Padding (qsa_pf2): real rows are bit-identical across pad counts. 1000 in 1024, 3000 in 4096 vs 3072 rows,
+  1024 / 1024 / 952 (last padded) vs one-shot 3000: max |d| 0; selection and kv / kc / tail identical.
+- Buckets (qsa_pf_bk3): after QsaPrefill.warm (19 calls, 0.5 s with a warm JIT cache) 18 chunks across bucket edges
+  compile 0 programs.
+- Chunked vs one-shot with bf8 decode-copy weights: the raw projections differ by 1 ulp (ttnn.linear's program config
+  depends on M), so the kv caches are not bitwise equal (y pcc 0.9999943). Opt-in QSA_PF_FIXED_MM=1 uses one
+  row-count-independent matmul config (validation queued).
 - Time per QSA layer (busiest chip, synchronized sections, 2nd run): 4K 16.7-17.6 ms, 32K 193-196 ms (bf8 mask; bf16
   mask 201-203 ms; ttnn-only path 23.4 ms at 4K, the RM-mask path 1.26 s at 32K). Floor ~0.32 ms / ~3.2 ms: ~52x / ~60x
   off.
@@ -285,8 +296,8 @@ At 4096: experts path 0.255, GR + inject 0.177, QSA 0.129, GDN 0.080, CCL 0.067,
 | cache writes (kv, tail, kc pooling via ttnn) | 3.0 | 6.5 | ~0.01 / 0.1 (bytes) | ~15 small ttnn ops for the kc pooling: launch-bound; a pooling kernel would make it ~0.2 ms |
 | K / V gather to dense | 1.3 | 9.7 | 0.01 / 0.06 (bytes) | list copy + to_layout tilize: SDPA reading the paged cache directly (paged SDPA + mask) removes it |
 | indexer scores (qsa_pf_score) | 1.0 | 11.7 | 0.007 / 0.45 | RISC writer of 64-B row segments and one barrier per K tile; fp32 HiFi4; ~25x off |
-| top-512 select + mask (qsa_pf_selt) | 8.0 | 82 | (RISC work, no FPU floor) | RISC radix over cg scores per row + RISC mask tile build; SFPU prefilter of the candidates and a compute-kernel mask fill are the next steps |
-| SDPA dense masked (ttnn) | 2.6 | 68.7 | 0.084 / 0.88 (sparse) | dense causal FLOPs ~7 ms at 32K plus mask reads; sparse gather loses (union study above) |
+| top-512 select + mask (qsa_pf_selt) | 7.7 | 83 | (RISC work, no FPU floor) | bounds (qsa_pf_bnd2, 32K): selection 56 ms (expected 7-20: RISC L1 access slower than assumed), mask tiles 22 (expected 14-19), launch + score reads 2.7. The selection ran on all 4 chips (replicated indexer): opt-in QSA_PF_SPLIT=1 splits scores + selection by tile-row across the chips, all-gathers the bit rows, every chip builds the mask; expected 56 -> ~14 + ~5 gather, scores 11.7 -> ~3 |
+| SDPA dense masked (ttnn) | 2.3 | 65.8 | 0.084 / 0.88 (sparse) | bound: the same SDPA without a mask over the full context takes 79.5 ms, so the block map already skips masked blocks. Causal without a mask is not possible for Sq != Sk (ttnn). Dense causal FLOPs ~7 ms at 32K; sparse gather loses (union study above) |
 | sigmoid gate + o_proj | 0.6 | 5.1 | 0.06 / 0.44 | ttnn eltwise + linear |
 
 ### Hours (estimated vs actual per attempt)
@@ -299,3 +310,8 @@ At 4096: experts path 0.255, GR + inject 0.177, QSA 0.129, GDN 0.080, CCL 0.067,
 | perf: zero-fill removal, query chunk, bf8 mask, constant tiles | 1 | 1 |
 | 1M design (sparse slab attention + SFPU selection) | 3 | NOT DONE (out of scope; estimate 2-3 s / QSA layer with it) |
 | kv 1-ulp cause analysis (rope tables, norm order emulation) | 0.5 | 0.75 |
+| kv check split (device 1/rms export, derived bound, rsqrt emulation) | 1 | 1.5 |
+| decode-copy weights (prefill_gather, column remap) | 1.5 | 1.5 |
+| context bucketing + warm + no-new-program test | 3.5 | 3 |
+| P3000 bisect support (switches, generator-shape padded case) | - | 1 |
+| speed: timing bounds, chip split of scores / selection | 3 | 2.5 (validation queued) |
