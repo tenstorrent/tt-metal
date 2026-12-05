@@ -427,8 +427,8 @@ def test_io_transpose_a(device, M, src):
 def test_io_transpose_b(device, src):
     """transpose_b (a [N, K] weight, DeepSeek's D-I weights): prepared once (prepare_weight(..., transpose_b=True)),
     then linear(..., transpose_b=True) as with ttnn.linear. NAT: a plain DRAM-interleaved [N, K] ttnn weight is read in
-    place (1D / 2D, swapped tile indices, tiles transposed in the unpacker); an L1 one is refused with the
-    prepare_weight fix; a transposed-prepared weight without transpose_b=True (and the reverse) is refused."""
+    place (1D / 2D, swapped tile indices, tiles transposed in the unpacker), and (NAT-4) an L1-interleaved one; a
+    transposed-prepared weight without transpose_b=True (and the reverse) is refused."""
     torch.manual_seed(0)
     K, N = K0, 768
     w_nk = torch.randn(N, K) / math.sqrt(K)
@@ -438,12 +438,9 @@ def test_io_transpose_b(device, src):
         t = ttnn.from_torch(w_nk, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, device=device,
                             memory_config=ttnn.L1_MEMORY_CONFIG if src == "ttnn_l1" else ttnn.DRAM_MEMORY_CONFIG)
         a0, a0_q = act(device, (1, 1, 32, K))
-        if src == "ttnn_l1":
-            with pytest.raises(ValueError, match="prepare_weight"):
-                amm.linear(a0, t, transpose_b=True)
-        else:
-            y0 = amm.linear(a0, t, transpose_b=True)
-            check("transpose_b:in_place", amm._raw_weight(t, None, True), y0, a0_q @ w_nk.T, shape=[1, 1, 32, N])
+        # (NAT-4: an L1-interleaved [N, K] weight is read in place too)
+        y0 = amm.linear(a0, t, transpose_b=True)
+        check(f"transpose_b:in_place:{src}", amm._raw_weight(t, None, True), y0, a0_q @ w_nk.T, shape=[1, 1, 32, N])
         w = amm.prepare_weight(device, t, transpose_b=True, math_fidelity="HiFi2")
     a, a_q = act(device, (1, 1, 32, K))
     y = amm.linear(a, w, transpose_b=True)

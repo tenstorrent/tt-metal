@@ -5084,7 +5084,25 @@ bh-glx-110-a09u08, 75 W; `fp_model/nat/r4/cmp/cmp4.py`, every tt program-config 
   built program (kernel / CB / semaphore core ranges, per-core runtime-arg cores, the address slots) by the origin
   after GRD's check. tt-metal anchors its 1D / 2D grid at the sub-device's start the same way and refuses its default
   config there. A non-rectangular sub-device is refused (tt-metal's 1D refuses it too).
-- **untilize_out and global_cb** stay converted / refused on tt-metal's own evidence (§4 NAT-7).
+- **untilize_out and global_cb** stay converted / refused on tt-metal's own evidence (§4 NAT-7), re-measured in round 4
+  on the BH Galaxy chip (`fp_model/nat/accept_probe.py`, `r4/results/glx4/accept.jsonl`): untilize_out in tt-metal's
+  1D config returns PCC 0.073 (automatmul's to_layout after the call: 0.99999); a global CB with a worker sender is a
+  TT_FATAL (matmul_device_operation.cpp:1283, the sender must be the prefetcher's DRAM core).
+- **16-row tiles up to 256 rows (NAT-4):** bf16 / bf8 / bf4 activations in 16x32 tiles are read natively by one BANDS
+  band up to 256 rows (batches folded); 8-row tiles stay at M <= 32. A block-float output in 16x32 tiles is packed into
+  64 B-aligned CB slots and written page by page (AMM_OUT_DSTRIDE), the activation's pages read into 64 B-aligned slots
+  (AMM_IN_DSTRIDE) from their buffer's aligned page stride (AMM_IN_PSTRIDE): with 544 B slots the DRAM reads landed
+  misaligned and returned garbage (BH Galaxy, PCC ~0; tt-metal's sender uses the DRAM-aligned tile size the same way).
+  The 2D / 1D / ROWS programs and the kept 2D rule never take 16-row tiles (32-row programs).
+- **L1-weight 1D pricing (L1W).** The first L1-weight price picked pcn 1 / ibw 32 / the tt sender on 64 slices (priced
+  9.78, measured 13.5; ABBA 1.014 of tt-metal's 13.31). Two mechanisms the L1 path lacked, both from existing terms:
+  the L1 banks' responses' busiest NoC0 link per K block (`cost1d::l1_resp_link_us`; placement-blind bank map, routes
+  east then south: 80 B/clk demanded at pcn 1, over-subscribed) and, while it is over-subscribed, the box's NoC1
+  landings (the in0 multicast and the in0 pages into the sender) slowed to LINK_B / 2 inside the slices' in1 windows
+  (§2.18 N6 / P5g: slowed multicasts landed at 26.6-30.8 B/clk; the sender-tile page landing assumed the same NIU path
+  [A]); and the L1 weight's bytes as NoC, not DRAM, activity in the clock fixed point. The pick moves to pcn 2 / ibw 16
+  / the amm sender, the sweep's measured best (9.30 us, 0.70 of tt-metal; `r4/results/glx4/price.jsonl` l1w). Not
+  fully derived: pcn 1 / ibw 32 is still priced 10.2 against 12.3-13.5 measured (§4 NAT-16).
 
 ### 2.25 The in-place weight reader: issue cost, door per-response gap, own-piece waits (ISR, 2026-12-04)
 
@@ -5463,7 +5481,17 @@ Each row gives the measured reason. "Off" means the code is still in the tree be
   - 1D at one row tile against BANDS (M 32; K x N 2560 x 4160, 4096 x 14336, 4096 x 2048, 2560 x 4096; L1 and DRAM io):
     1D measured 0.2 us faster (4096 x 14336) to 2.8 us slower than BANDS; 1D's price within -0.25 / +1.8 us, BANDS'
     within -0.9 / +0.6 us of the measurement. Too close for the prices to order them: not enabled (§2.24 round 2).
-- **NAT-10: shard-core port sharing in the native 2D route** (NAT-8's two under-prices): the in0 senders reading one
+- **NAT-10: shard-core port sharing in the native 2D route. Round 4 data, not closed** (BH Galaxy a09u08, 75 W,
+  `fp_model/nat/r4/price_probe.py` n10in / n10out, `r4/results/glx4/price.jsonl`; M 1024, K = N = 2048 bf8, plan 2D):
+  input side: L1 interleaved in 76.9 us (priced 75.6, 88 cores); width-sharded on 4 / 8 / 16 / 32 cores and block 8 x 4
+  / 4 x 8: the native 2D plan (tt sender, transposed, 64 cores, ibw 4) priced 104.5 for every shard count, measured
+  104.2 / 100.0 / 98.6 / 97.9 / 97.4 / 97.3: within 0-7 % above the measurement, the shard count's effect (6 % from 4 to
+  32 shard cores, the port share) not in the price but the plan is the same one, so the pick does not move. Output side
+  (L1 interleaved in, height-sharded out on 4 / 8 / 16 cores): priced 77.7 / 75.6 / 75.6, measured 102.9 / 100.0 /
+  93.3 (+20-33 %): the writers of a grid row into one shard core. Port time alone (the shard's bytes at LINK_B) is 8-15
+  us of the 16-26 us excess; the rest is the writers' per-subblock write barriers queueing at the shared destination
+  (not derived: needs per-writer stamps of the barrier waits). It does not move a pick (2D is the only native plan for
+  these outputs; tt-metal refuses height-sharded outputs at M 512+, §2.24 round 2). Original note: the in0 senders reading one
   shard core per K block (in0_shard_cap prices a per-sender share of LINK_B_CLK, which the measured +9.9 us shows is not
   the binding term) and the writers of a grid row into one output shard core. Price both as a per-K-block (per output
   block) port-time term: the bytes one shard core serves (receives) per block over LINK_B_CLK x f, in the in0 (writer)
@@ -5478,14 +5506,32 @@ Each row gives the measured reason. "Off" means the code is still in the tree be
   cores (priced 43.2), 43.5 at ibw 16; tt-metal's best 1D on the same [N, K] weight 47.2 (ibw 16, 120 cores): 0.94.
   trb_m32 (pcn 1, no convoy) 33.0 vs tt 33.3. The pricing (page-map bank loads per K block) was right once the order
   was; the matmul_block path costs nothing visible at M 32.
-- **NAT-12: 1D's core count for a tile-by-tile read is a near tie the model does not resolve.** The 62080-column head
+- **NAT-12: 1D's core count for a tile-by-tile read. Round 4: the pick is the measured best** (BH Galaxy a09u08,
+  `price_probe.py` n12, forced AMM_1D_PCN): M 32, K 5120, N 31040: the pick (97 cores, ibw 16) 446.2 us, every forced
+  slice width 452-474; N 62080: the pick (97 cores, pcn 20) 885.8, forced 886.9 (the same configuration) to 915.2. The
+  price is 2-4 % under the measurement and nearly flat (869-879) where the measurement spreads 3 %; the 47-core pick of
+  round 2 came from the tie rule, which the even bank spread for [K, N] avoids. The residual spread does not follow the
+  core count monotonically (54 cores 915, 61 902, 70 903, 81 915, 89 897, 97 886, 108 910, 115 901): run-to-run and
+  ibw effects of the same size, so no core-count mechanism is priced. Original note: The 62080-column head
   (M 32, K 5120, il) priced 867.8 us at 97 cores and 867.0 at 47 (0.1 % apart: the 1D tie rule then prefers fewer
   slices); measured 878.8 vs 925.7 on the same Galaxy chip (5 %). More cores issue the tile requests in parallel; the
   per-core request term (nreq_max x C_REQ_IN1) is not the binding one in either price. Measure the issue rate per
   core for one-tile requests at 40-100 cores and price it; until then cost1d keeps the even bank spread for [K, N]
   (which picked 97 cores) and uses the page-map bank loads only for [N, K].
 
-- **NAT-15: the batched mode's pick: CLOSED (round 3).** Mechanism: the stock in1 read (and the in0 sender with two
+- **NAT-15 residual (round 4): analysed, not landed.** Galaxy re-measurement after the round-3 kernel fix
+  (`r4/results/glx2/bmm.jsonl`): every batched row below tt-metal (wkv_b1 0.88 / 0.87, wkv_b2 0.92 / 0.96, 128-head
+  0.91 / 0.59, experts 0.79 / 0.61, interleaved / tt's batched DRAM-sharded I/O). The price's flatness across core
+  counts: a per-core event model of the three RISC loops in kernel order (`fp_model/nat/r4/an/batched_model2.py`, from
+  existing constants: the in1 reader's serial issue -> barrier -> push and its per-batch output write with a full ack
+  per subblock, the partials reload, the activation's NoC1 row link, read-ahead taken only when compute has freed the
+  slot) cuts the residual from median / max 0.16 / 1.0 to 0.08 / 0.29 on QB2 bt8 and 0.17 / 1.0 to 0.08 / 0.33 on the
+  Galaxy (bt7 the same). Picks: wkv_b1 +12 -> +9 % of the measured best, wkv_b2_all +8 -> +4 %, wkv_b2 unchanged, but
+  experts4_gu +0 -> +12 % (it measures 202 -> 234 us as ibw grows, which no existing term explains: request-queue depth
+  or DRAM row locality). Not landed while it regresses a shape; the C++ port (236 lines, plan_batched only) is in
+  `fp_model/nat/r4/an/plan_batched_nat16.diff`. Measurements that would settle it: experts G4 ibw 1 vs 15 with
+  AMM_SKIP_MM (data movement or not), then the block issue split around a barrier (queue depth vs locality); stamps of
+  the in0 prefetch taken / skipped and issue -> barrier cycles on wkv_b2 pcn4 G1 ibw1. Original note (round 3): Mechanism: the stock in1 read (and the in0 sender with two
   slots) waited for each block's reads before issuing the next, one read latency per block (L_RD_IN1 / L_PAGE_DRAM),
   during which the core had nothing at the channels; with every core on the same block schedule the channels idled
   with it. Measured: per extra K block +0.23-0.34 us on wkv_b2 / 128-head wkv_b2 (ibw 2 vs 4, the old kernel), the
@@ -5495,6 +5541,15 @@ Each row gives the measured reason. "Off" means the code is still in the tree be
   (0.90). Residual: the price is flat across core counts where the measurement is not (wkv_b1: 64 cores 8.1 us, 16
   cores 10.8, both priced ~6.8: the cores' own request streams and the channel time add rather than overlap there;
   not derived), so the pick is within 0-16 % of the measured best, all below tt-metal.
+- **NAT-16: the L1-weight 1D price, what is left (round 4).** With the response-link and contended-landing terms
+  (§2.24 round 4 L1W) the pick is the measured best, but pcn 1 / ibw 32 / tt (64 slices, 64 KB in0 blocks, a 12 x 6 box)
+  is still priced 10.2 against 12.3-13.5 measured (the same plan 12.3 and 13.5 in one session), and the pcn 1 amm rows
+  are priced 1.6-1.9 us over. Measurement: stamps of the per-block read barrier, credit wait, multicast flush and flag
+  of the tt chain from (11, 5) into the 12 x 6 box with and without the slices' 32-tile L1 reads, and at 12 x 3.
+- **NAT-17: sub_device_id decode is a near tie with tt-metal** (round 4, ABBA on the Galaxy: sub84_m32, 8 x 4
+  sub-device at (0, 0), M 32, K = N = 2048 bf8: automatmul 1D 32 slices 17.86 us vs tt-metal's 1D 8 x 2 / pcn 4 17.74,
+  1.005 [1.0045, 1.0063]). On a sub-device only 1D / 2D run (BANDS places by bank anchors); the 1D price there is 17 %
+  under its measurement (14.8 priced). Forced-config sweep: `price_probe.py` sub (§ NAT_HANDOVER §9).
 - **IO-5: in-place reads of any interleaved weight.** CLOSED (NAT round 2, §2.24): a DRAM-interleaved weight with
   ceil(N/32) % 8 != 0 (Qwen3.8 GDN N = 4120 / 4160, the 62080-column head) and a plain [N, K] weight with transpose_b
   (DeepSeek) are read in place tile by tile through the weight's TensorAccessor (1D / 2D: tt-metal's own read).

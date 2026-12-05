@@ -14,6 +14,7 @@
 #include <tt_stl/assert.hpp>
 
 #include "../amm_guard.hpp"
+#include "../amm_debug.hpp"
 #include "../amm_hw.hpp"
 #include "bands_geometry.hpp"
 #include "../model/cost_bands.hpp"
@@ -154,7 +155,8 @@ BandsProgram build_bands_program(
     const bool pair = hw::is_pair(epi.act);
     // (NAT-4: a block-float tile below 32 rows packs into a 64 B-aligned CB slot, as the input's: AMM_OUT_DSTRIDE)
     const uint32_t otb_raw = hw::out_tile_bytes(th, epi.odt);
-    const uint32_t otb = (otb_raw + 63) / 64 * 64;
+    // (debug hook TOUT=raw: the unaligned slot, for the block-float tiny-output probe)
+    const uint32_t otb = debug::get("TOUT") == std::optional<std::string>("raw") ? otb_raw : (otb_raw + 63) / 64 * 64;
     const auto wr = width_rings(widths, D, NB, kb, sh.spill, sh.KCB, Da);
     TT_FATAL(wr.has_value(), "automatmul BANDS: no common weight ring (D={}, NB={})", D, NB);
     const auto& Dw = wr->first;
@@ -596,6 +598,11 @@ BandsProgram build_bands_program(
             CoreCoord{c.first, c.second}, std::vector<uint32_t>{member ? 1u : 0u, mw != wa ? 1u : 0u, ks_role, ks - 1});
     }
     ck.defines = hw::fast_mm_defines(th);
+    if (otb_raw % 64 || debug::get("TOUT") == std::optional<std::string>("reconf")) {
+        // NAT-4: a block-float output in tiny tiles: the packer reconfigured to cb_out before the final pack in every
+        // path (SPILL 0 packed it on the hw-startup configuration and returned garbage at M 16)
+        ck.defines.emplace_back("AMM_OUT_RECONF", "1");
+    }
     const auto ad = hw::act_defines(epi.act, hw::act_half(epi.act, M, th));
     ck.defines.insert(ck.defines.end(), ad.begin(), ad.end());
     ck.defines.insert(ck.defines.end(), wslot_def.begin(), wslot_def.end());

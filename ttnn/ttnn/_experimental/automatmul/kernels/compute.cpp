@@ -187,6 +187,9 @@ inline void body() {
         bias_copy_out<W>(cb_in1, cb_in0, cb_part, cb_out, MR * W, OUTN);
 #else
         cb_reserve_back(cb_out, OUTN);
+#ifdef AMM_OUT_RECONF
+        pack_reconfig_data_format(cb_out);  // NAT-4: block-float tiny output (tile dims, exponent section) before the pack
+#endif
         AMM_RELU_ON();
         AMM_PACK_OUT(MR * W, cb_out);
         AMM_RELU_OFF();
