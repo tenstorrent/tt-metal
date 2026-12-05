@@ -1,39 +1,43 @@
 # Task 1334 notes (Mystic 0.25 two passes against TT Console's fur-window detail row)
 
-State at 06:53 PST 2026-12-05 (run 4833):
+State at 07:45 PST 2026-12-05 (run 4857): finished, hand-off written. No tree change (`no_push`).
 
-- Rule files (written before any clip of this task existed; never rewrite, only dated additions):
-  `/home/smarton/fasth3/private/blur-mystic/RULE-MYSTIC.txt` (whole frame, now the second view) and
-  `RULE-MYSTIC-ADD-1.txt` (the pass verdict: fur window BOX=100,330,320,240, MARGIN 16, raw export,
+- Rule files (each written before the clips it judges were read; never rewritten, only dated additions) in
+  `/home/smarton/fasth3/private/blur-mystic/`: `RULE-MYSTIC.txt` (06:07 PST, whole frame, the second view),
+  `RULE-MYSTIC-ADD-1.txt` (06:31 PST, the pass verdict: fur window BOX=100,330,320,240, MARGIN 16, raw export,
   three-seed mean at frames 8 / 24 / 120 at or above 2.09 / 2.15 / 2.01; sharpen-only = miss; strands look;
-  flicker; pose jump at frames 1-2; luma, head row, sound).
-- Step 0 (kept frames): only seed 44 of blx04 job 615 under `/home/smarton/fasth3/data/t1302/out/v1tm025/`
-  (two passes 8+3 and one pass 8 Euler); `/home/smarton/fasth3/data/t1312` does not exist.
-- Device job: blx04 job 750 (submitted 06:26 PST, 600 s, preemptable), queued first behind another project's
-  job 741 (its cap ends about 06:56 PST). Chain `chain1334a` (detached from run 4833: log
-  `tt-project/state/runs/4833/chain1334a.log`, rc file `chain1334a.rc`; state `t1334/a.state`, log `t1334/a.log`).
-  Plan `t1334/plan-a.txt`: C = start picture 8+3 (served), A = 8+4, F = first+last 4+3, dense one pass 8 Euler
-  for seeds 42, 43 (seed 44's dense clip is job 615's). Exit 7 = stopped, the chain resubmits it.
-- After the job the chain runs `post1334.sh a` (log `t1334/a.post.log`, steps in
-  `/home/smarton/fasth3/private/blur-mystic/log/post.log`): exports (raw and sharpened), rows, sheets, pairs,
-  `TABLE.txt`, then the mark `main.done` and one note with the fur-row arithmetic; then background stability
-  (`bg/rows.jsonl`, `bg.done`) and VBench (`vb/*.log`, `vb.done`) beside each other, the table rewritten after each.
-- Dry run (Console's clips, job 615's dense clip, task 1317's ErosMax clip): the table reproduces Console's fur
-  row 2.39 / 2.45 / 2.31, so `FURTOOL:` does not apply. The 3 px pose measure counts a jump on 3 of 3 Console
-  seeds (ordinary fast motion): report Console's and C's counts beside each arm's.
+  flicker; pose jump at frames 1-2; luma, head row, sound), `RULE-MYSTIC-ADD-2.txt` (07:25 PST, the Chili read).
+- Step 0 (kept frames): only seed 44 of blx04 job 615 under `/home/smarton/fasth3/data/t1302/out/v1tm025/`;
+  `/home/smarton/fasth3/data/t1312` does not exist.
+- Device job: blx04 job 750 (600 s, preemptable), completed exit 0, 14 clips kept under
+  `/home/smarton/fasth3/data/t1334/out/v1tm025` (ledger #7379, ends 2026-12-12): C = start picture 8+3 (served),
+  A = 8+4, F = first+last 4+3, D = one pass 8 Euler for seeds 42, 43 (seed 44's is job 615's). Seed 44's C clip is
+  job 615's clip again (crc32 30d86deb).
+- Rows: `TABLE.txt` (sections 1-11 and VERDICT ARITHMETIC), `rows.jsonl`, `pairs.jsonl`, sheets in `sheets/`,
+  playable pairs in `pairs/`, background rows in `bg/`. Chili read: `chili/CHILI.txt`, `chili/common.jsonl`,
+  `chili/sheets/`, tool outputs `chili/{pf-fur,pf-m16,pf-m0,first,bd}/` (scripts `chili1334.sh`, `chili1334.py`).
 
-Next step (a wake that reads and judges):
+Verdicts (fur line 2.09 / 2.15 / 2.01 on the raw export, 3-seed mean f8 / f24 / f120):
 
-1. `cat t1334/a.state; tail -5 t1334/a.log; tail -20 t1334/a.post.log`. Job failed: quote its last 20 log lines
-   and first error line before naming a cause.
-2. Read `/home/smarton/fasth3/private/blur-mystic/TABLE.txt` in parts (sections 1-12, then VERDICT ARITHMETIC).
-3. Look at the sheets in `/home/smarton/fasth3/private/blur-mystic/sheets/`: `window-s<seed>.jpg` (fur window,
-   2x, frames 8/24/120 beside Console), `crops-s<seed>.jpg`, `grid-s<seed>-f{8,24,120}.jpg`,
-   `sharp-s<seed>-f{8,24}.jpg`, `first12-A-s<seed>.jpg`, `first12-F-s<seed>.jpg`. Say it is an AI look.
-   Subject out of the window at a frame: shift by its offset, report both figures.
-4. Checks: seed 44's new 8+3 clip against job 615 (crc32 30d86deb, latent_sha256 74775ce74284f396);
-   `refine_video_sigmas` of the 8+4 arm; seconds from timed clips with the reconcile.
-5. Verdict per arm by RULE-MYSTIC-ADD-1.txt (passes on raw / with the sharpen only = miss / not at all), second
-   view by RULE-MYSTIC.txt. A miss: playable pairs in `pairs/`. A note to sulphur only for an arm passing a to f.
-6. `ttp obligation receipt o496 "<evidence>"` once the table and message are checked; `result.json` with `message`
-   (at most 25 lines, PST), `cells`, `no_push`.
+| arm | raw | sharpened | verdict | s per clip |
+| --- | --- | --- | --- | --- |
+| C 8+3 (served) | 1.06 / 1.46 / 2.06 | 1.71 / 2.38 / 3.51 | not at all (f8 misses even sharpened) | 13.96 |
+| A 8+4 | 1.11 / 1.55 / 2.31 | 1.79 / 2.54 / 4.03 | not at all | 15.91 |
+| F first+last 4+3 | 1.41 / 1.66 / 1.49 | 2.36 / 2.82 / 2.48 | with the sharpen only = miss | 11.77 |
+| D one pass 8 | 0.88 / 1.00 / 1.32 | 1.38 / 1.60 / 2.15 | reference, not an arm | 16.58 |
+| Console | 2.39 / 2.45 / 2.31 | | the line's source | |
+
+The look (AI, 2x crops, three seeds) agrees: Console shows single strands, no arm of ours does. No note to
+sulphur was due (no arm passes without the sharpen). Recommendation: ship nothing from this task.
+
+Chili read (07:20 PST Update): chat's rows reproduced exactly. Start-picture 8+3 flickers more than Chili on
+3 of 3 seeds (ratio 1.71 / 1.55 / 1.61); one pass 8 on 2 of 3 by the judged figure but not by the common still
+set (rough: differs by view); two passes widen the gap; first+last 4+3 reads below Chili (0.74 / 0.41 / 0.44).
+
+Faults found and fixed: `post1334.sh` `table()` used `$BASHPID` in a redirect (expands in the forked child), so
+its `mv` failed; fixed with a local temp name. The run that was already going kept the old function, so the table
+was re-run by hand (`python -I t1334/table1334.py > TABLE.txt.new && mv`).
+
+VBench: the list (`vb/list.txt`, 12 clips) ran through `fasth3-score --list` under a 45 min limit; blx04's four
+places were held by other tasks and its exabox job (258305) waited in Slurm's queue. Rows scored are the `VB`
+lines of `vb/*.log`; the list resumes where it stopped if started again. No verdict uses VBench.

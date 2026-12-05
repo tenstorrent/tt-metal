@@ -71,7 +71,7 @@ ours() { ls "$R"/clips/v1t*.mp4 2>/dev/null | grep -v '\.sharp\.mp4$'; }
 ours_sharp() { ls "$R"/clips/v1t*.sharp.mp4 2>/dev/null; }
 console() { for s in $SEEDS; do echo "$B1/ttc-s$s.mp4"; done; }
 have() { [ -s "$(clip "$1")" ]; }
-table() { "$PY" -I "$T/t1334/table1334.py" > "$R/TABLE.txt.tmp.$BASHPID" 2>> "$R/log/table.log" && mv "$R/TABLE.txt.tmp.$BASHPID" "$R/TABLE.txt" || { say "table failed (log/table.log)"; rm -f "$R/TABLE.txt.tmp.$BASHPID"; }; }
+table() { local tmp="$R/TABLE.txt.tmp.$$.$RANDOM"; "$PY" -I "$T/t1334/table1334.py" > "$tmp" 2>> "$R/log/table.log" && mv "$tmp" "$R/TABLE.txt" || { say "table failed (log/table.log)"; rm -f "$tmp"; }; }  # not $BASHPID in the redirect: it expands in the forked child
 
 main() {
     say "post $LABEL main: start"
