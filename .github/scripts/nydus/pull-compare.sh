@@ -12,6 +12,7 @@
 #   NYDUS_ROOT          state root from snapshotter-up.sh (default /var/lib/nydus-ci)
 #   NYDUS_BIN_DIR       bin dir (for nydusctl metrics; optional)
 #   DOCKER_BASELINE     "true" to also time `docker pull <standard-ref>` (default true)
+#   NERDCTL_RUN_ARGS    extra arguments passed to `nerdctl run` (e.g. -v, -w, -e)
 #   RESULTS_JSON        where to write the results (default ./nydus-pull-results.json)
 #   RESULT_LABEL        free-form label for the summary (e.g. image name / source)
 #
@@ -79,7 +80,13 @@ measure() {
   echo "::endgroup::"
 
   echo "::group::${mode}: run smoke command"
-  "$NERDCTL" --snapshotter "$snap" run --rm --net host --pull never "$ref" bash -lc "$SMOKE_CMD" || rc=$?
+  local extra_args=()
+  if [ -n "${NERDCTL_RUN_ARGS:-}" ]; then
+    # shellcheck disable=SC2206  # intentional word-splitting for caller-supplied flags
+    extra_args=(${NERDCTL_RUN_ARGS})
+  fi
+  "$NERDCTL" --snapshotter "$snap" run --rm --net host --pull never "${extra_args[@]}" \
+    "$ref" bash -lc "$SMOKE_CMD" || rc=$?
   t2=$(now_ms)
   rx2=$(rx_bytes)
   echo "::endgroup::"
@@ -110,12 +117,14 @@ measure "nydus-lazy" nydus "$NYDUS_REF" \
 
 echo "::group::nydusd metrics"
 if [ -n "${NYDUS_BIN_DIR:-}" ] && [ -x "${NYDUS_BIN_DIR}/nydusctl" ]; then
-  sudo find "${ROOT}/nydus" -name api.sock 2> /dev/null | while read -r sock; do
+  # Search only the socket dir; walking ${ROOT}/nydus descends into mounted FUSE
+  # snapshots and can make `find` exit non-zero under `set -o pipefail`.
+  sudo find "${ROOT}/nydus/socket" -name api.sock 2> /dev/null | while read -r sock; do
     echo "--- ${sock}"
     sudo "${NYDUS_BIN_DIR}/nydusctl" --sock "$sock" info || true
     sudo "${NYDUS_BIN_DIR}/nydusctl" --sock "$sock" metrics backend || true
     sudo "${NYDUS_BIN_DIR}/nydusctl" --sock "$sock" metrics cache || true
-  done
+  done || true
 fi
 echo "::endgroup::"
 
