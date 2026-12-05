@@ -47,16 +47,13 @@ bool is_dram_nd_sharded_by_tile_rows(const ttnn::Tensor& t) {
            shard_shape[-1] % tt::constants::TILE_WIDTH == 0;
 }
 
-// The program factory builds the kernels for LoFi and exact SFPU whatever the caller asks for,
-// and compute_kernel_config is not in the program hash (only its fp32_dest_acc_en is). Reject
-// any other setting instead of silently running LoFi.
+// The program factory builds the kernels for exact SFPU whatever the caller asks for, and only
+// fp32_dest_acc_en and math_fidelity of compute_kernel_config are in the program hash. Reject
+// approx mode instead of silently running exact.
 void validate_compute_kernel_config(const std::optional<ttnn::DeviceComputeKernelConfig>& config) {
     if (!config.has_value()) {
         return;
     }
-    TT_FATAL(
-        config->math_fidelity == tt::tt_metal::MathFidelity::LoFi,
-        "unified_routed_expert_ffn runs at LoFi only; pass math_fidelity=LoFi");
     TT_FATAL(!config->math_approx_mode, "unified_routed_expert_ffn needs math_approx_mode=False");
 }
 }  // namespace
@@ -507,6 +504,8 @@ ttnn::Tensor unified_routed_expert_moe(
             .fuse_bias = !gate_biases.empty(),
             .compute_kernel_config = compute_kernel_config,
             .fp32_dest_acc_en = compute_kernel_config.has_value() && compute_kernel_config->fp32_dest_acc_en,
+            .math_fidelity = compute_kernel_config.has_value() ? compute_kernel_config->math_fidelity
+                                                               : tt::tt_metal::MathFidelity::LoFi,
             .min_active_tokens = min_active_tokens,
             .max_active_tokens = max_active_tokens,
             .l1_end = l1_end,
