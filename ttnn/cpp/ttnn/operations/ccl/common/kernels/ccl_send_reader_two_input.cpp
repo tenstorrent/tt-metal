@@ -668,6 +668,7 @@ FORCE_INLINE void write_payload_then_advance_read_address(
                 l1_read_addr, safe_get_noc_addr(dest_noc_xy.x, dest_noc_xy.y, dest_addr), payload_size_bytes);
             l1_read_addr += payload_size_bytes;
         } break;
+        default: ASSERT(false); break;
     }
 }
 
