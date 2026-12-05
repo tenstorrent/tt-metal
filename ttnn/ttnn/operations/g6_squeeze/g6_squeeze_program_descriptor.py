@@ -1,0 +1,104 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+"""g6_squeeze program descriptor — R-copy-bank (op_design.md → Blocking Model).
+
+One CB (`cb_stage`), a reader (NCRISC/NoC0) and a writer (BRISC/NoC1) over the whole
+grid. The flat page sequence is enumerated in bank-major order q and split into
+contiguous q-ranges across cores; inside a core the range is cut into blocks of at
+most `block_pages` bank-local consecutive pages (one NoC read + one NoC write each).
+"""
+
+from pathlib import Path
+
+import ttnn
+
+KERNEL_DIR = Path(__file__).parent / "kernels"
+
+# ---- Blocking-model knobs (single source of truth) ----
+# L1 bytes the staging CB may use per core (BB-05 budget for the op is 1 347 776 B).
+STAGE_BUDGET_BYTES = 1 << 20
+# Slots in cb_stage: reader fills slot k+1 while writer drains slot k.
+STAGE_DEPTH = 2
+# Minimum number of blocks per core (Overlap lamp). 1 = design Phase 0: the coarsest
+# block (whole per-core share if it fits the stage budget).
+MIN_BLOCKS_PER_CORE = 1
+
+CB_STAGE = 0
+
+
+def _block_pages(pages_per_core_max: int, aligned_page: int) -> int:
+    by_budget = STAGE_BUDGET_BYTES // (STAGE_DEPTH * aligned_page)
+    by_share = -(-pages_per_core_max // MIN_BLOCKS_PER_CORE)
+    return max(1, min(by_share, by_budget))
+
+
+def create_program_descriptor(input_tensor: ttnn.Tensor, output_tensor: ttnn.Tensor) -> ttnn.ProgramDescriptor:
+    num_pages = input_tensor.buffer_num_pages()
+    aligned_page = input_tensor.buffer_aligned_page_size()
+    # Storage condition (validated) makes the page geometry identical on both sides.
+    assert output_tensor.buffer_num_pages() == num_pages
+    assert output_tensor.buffer_aligned_page_size() == aligned_page
+
+    grid = input_tensor.device().compute_with_storage_grid_size()
+    (
+        _num_cores,
+        all_cores,
+        core_group_1,
+        core_group_2,
+        pages_per_core_g1,
+        pages_per_core_g2,
+    ) = ttnn.split_work_to_cores(grid, num_pages, row_wise=True)
+
+    block_pages = _block_pages(max(pages_per_core_g1, pages_per_core_g2), aligned_page)
+
+    cb_stage = ttnn.CBDescriptor(
+        total_size=STAGE_DEPTH * block_pages * aligned_page,
+        core_ranges=all_cores,
+        format_descriptors=[
+            ttnn.CBFormatDescriptor(
+                buffer_index=CB_STAGE,
+                data_format=input_tensor.dtype,
+                page_size=aligned_page,
+            )
+        ],
+    )
+
+    # Contiguous bank-major q-ranges, cores in the split's row-wise order.
+    reader_rt = ttnn.RuntimeArgs()
+    writer_rt = ttnn.RuntimeArgs()
+    q_start = 0
+    for group, per_core in ((core_group_1, pages_per_core_g1), (core_group_2, pages_per_core_g2)):
+        if per_core == 0:
+            continue
+        for core in ttnn.corerange_to_cores(group, None, True):
+            reader_rt[core.x][core.y] = [q_start, per_core]
+            writer_rt[core.x][core.y] = [q_start, per_core]
+            q_start += per_core
+    assert q_start == num_pages
+
+    common_ct = [CB_STAGE, aligned_page, num_pages, block_pages]
+
+    reader_ct = list(common_ct)
+    reader_ct.extend(ttnn.TensorAccessorArgs(input_tensor).get_compile_time_args())
+    writer_ct = list(common_ct)
+    writer_ct.extend(ttnn.TensorAccessorArgs(output_tensor).get_compile_time_args())
+
+    reader = ttnn.KernelDescriptor(
+        kernel_source=str(KERNEL_DIR / "g6_squeeze_reader.cpp"),
+        core_ranges=all_cores,
+        compile_time_args=reader_ct,
+        runtime_args=reader_rt,
+        common_runtime_args=[input_tensor.buffer_address()],
+        config=ttnn.ReaderConfigDescriptor(),
+    )
+    writer = ttnn.KernelDescriptor(
+        kernel_source=str(KERNEL_DIR / "g6_squeeze_writer.cpp"),
+        core_ranges=all_cores,
+        compile_time_args=writer_ct,
+        runtime_args=writer_rt,
+        common_runtime_args=[output_tensor.buffer_address()],
+        config=ttnn.WriterConfigDescriptor(),
+    )
+
+    return ttnn.ProgramDescriptor(kernels=[reader, writer], semaphores=[], cbs=[cb_stage])
