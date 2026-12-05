@@ -41,6 +41,12 @@
 #include "models/autoports/qwen_qwen4_35b_a3b/kernels/stages/qsa_cbs.hpp"
 #include "models/autoports/qwen_qwen4_35b_a3b/kernels/stages/qsa_common.hpp"
 
+// QSA_OS (env QSA_OS, bit 1: TRISC): the stage's code optimized for size (kernel text / config window; the
+// GDN -> QSA program boundary waits for the config) instead of the kernel's default level
+#if defined(QSA_OS) && (QSA_OS & 1)
+#pragma GCC push_options
+#pragma GCC optimize("Os")
+#endif
 namespace qsa {
 
 constexpr uint32_t F_EPS = 0x358637BDu;         // 1e-6f
@@ -732,3 +738,6 @@ ALWI void qsa_trisc() {
 }
 
 }  // namespace qsa
+#if defined(QSA_OS) && (QSA_OS & 1)
+#pragma GCC pop_options
+#endif

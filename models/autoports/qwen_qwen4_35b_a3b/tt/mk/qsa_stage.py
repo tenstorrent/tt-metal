@@ -79,6 +79,8 @@ N_SEM = 7
 # top-k round-1 histogram reducers (qsa_common.hpp QSA_RED_MODE): 0 off, 1 two dependent pulls, 2 one pull per reducer,
 # 3 reducers push to the owner
 RED_MODE = int(os.environ.get("QSA_RED", "0"))
+# kernel text: the stage's code at -Os (qsa_compute.hpp / qsa_dm.hpp QSA_OS; bit 1 TRISC, bit 2 BRISC / NCRISC)
+OS_MASK = int(os.environ.get("QSA_OS", "0"))
 # W4: selection straight to the attention cores + Q read before barrier 2 (qsa_common.hpp QSA_W4)
 W4 = int(os.environ.get("QSA_W4", "1"))
 # CB_KVRM ring in chunks (qsa_common.hpp QSA_KVR): gathers double-buffered against the TRISC tilize
@@ -337,6 +339,7 @@ class QsaStage:
         defines += (
             [
                 ("QSA_RED_MODE", str(RED_MODE)),
+                ("QSA_OS", str(OS_MASK)),
                 ("QSA_W4", str(W4)),
                 ("QSA_KVR", str(KVR)),
                 ("QSA_SELORD", str(SELORD)),
@@ -618,6 +621,7 @@ def _make_qsa_mk():
             lines += [f"#define QSA_SEM_{k} {v}" for k, v in self.sem.items()]
             lines.append(f"#define QSA_KC_PAGES {kc_ring_pages(self.kc_pages)}")
             lines.append(f"#define QSA_RED_MODE {RED_MODE}")
+            lines.append(f"#define QSA_OS {OS_MASK}")
             lines.append(f"#define QSA_W4 {W4}")
             lines.append(f"#define QSA_KVR {KVR}")
             lines.append(f"#define QSA_SELORD {SELORD}")

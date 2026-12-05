@@ -21,6 +21,12 @@
 // in the top-k rounds at B=1; with the 96 KB kernel config window it is not needed)
 #define QSA_HOT __attribute__((noinline))
 
+// QSA_OS (env QSA_OS, bit 2: DM): the stage's code optimized for size (kernel text / config window; the
+// GDN -> QSA program boundary waits for the config) instead of the kernel's default level
+#if defined(QSA_OS) && (QSA_OS & 2)
+#pragma GCC push_options
+#pragma GCC optimize("Os")
+#endif
 namespace qsa {
 
 // scratch (CB_SCR) byte offsets
@@ -1537,3 +1543,6 @@ FORCE_INLINE void qsa_ncrisc(const DmArgs& args) {
 #endif  // COMPILE_FOR_NCRISC
 
 }  // namespace qsa
+#if defined(QSA_OS) && (QSA_OS & 2)
+#pragma GCC pop_options
+#endif
