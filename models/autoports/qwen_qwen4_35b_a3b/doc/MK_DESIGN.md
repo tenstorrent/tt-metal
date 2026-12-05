@@ -779,6 +779,16 @@ earlier in the same program); NCRISC waits, then releases the TRISC through a 1-
   -3.4 µs/layer at B=1 (gated by chip 0), -6.4 at B=8 (~0.14 / 0.26 ms/step over 40 layers; more if ar_attn pays
   the same in the stack). Next: sub-marks in far_mk (producer far_own wait, fabric round, reduce, result writes, the
   chip 0 vs chip 2 asymmetry), held until the B>=8 race is localised (owner: integration).
+- Open (owner: builder): program-start ring-fill straggler at the first read. The layer program's first matvec
+  (attn_down, W_down of the attention GR read) waits on the readers' cold weight stream: at B=8 one reader (a
+  different core each step: (8,1), (0,0), (1,0)) ends its weight reads late (CP rd_br_end 28.5 us; 39.0 when x arrives
+  5 us earlier with QMK_GR_NOFF=2, as the other readers race ahead), and its output gates attn_down (reader spread
+  11 us; 27 us with NOFF). The slow GR norm used to hide it. QMK_GR_NOFF=1 therefore skips the program's first read.
+- GR norm off the critical path (QMK_GR_NOFF, gr_stage / gr.hpp / gr_sfpu.hpp, off by default; needs x_local W_down):
+  the n feed is r (1 + w) before the r^2 reduction, gr_mid scales the 4 K-group partials by S (gr2_gsum_s). Gate PASS
+  (L0/L2 B 2/8, goldens, router ties, identical rows; pcc equal to the flag-off run). B=2 (NOFF=2, x_local forced):
+  x -> top-k -3.5 us/layer (mlp read -3.4, first read -0.4); B=8: mlp read -4.6, first read +8 (straggler above).
+  Open: RB=1 (B=1) gsum; the W_down x_local weight-cache variant at B=1/2 (integration) before traced numbers.
 - Experts after top-k (a), B=1: weight stream ends 14.8 µs after top-k (floor 14.7, at floor), then a 7.7 µs serial
   chain. Bound ~-2 µs/layer: shared expert streamed during the router window (DRAM idle ~11.5 µs; -1.6) + HiFi3
   (-0.5, needs the KL check). Not started: (b) bounds larger.
