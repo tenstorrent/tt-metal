@@ -116,14 +116,15 @@ class Opts:
         # the stock op's TF32 state decay drifts over long prompts (doc/PREFILL.md). On by default since the a1 rescore:
         # long KL 0.0576 -> 0.0177, top-1 87.6 -> 89.3 %, code unchanged; 32K +0.22 s. QWEN4_PF_OPTS=gdn_fp32_state=0 reverts
         self.gdn_fp32_state = True
-        # gdn_fp32_state as one program (the op's fused structure with our kernels, GdnChunkFp32.run_fused); opt-in
-        self.gdn_fused = False
+        # gdn_fp32_state as one program (the op's fused structure with our kernels, GdnChunkFp32.run_fused), for calls
+        # of >= gdn_fused_min rows. On by default after pf_gdnfused16b / pf_gdnspeed18 (accuracy = phased, 32K 4.235 ->
+        # 4.107 s); QWEN4_PF_OPTS=gdn_fused=0 reverts
+        self.gdn_fused = True
         # chunks end on absolute multiples of the chunk size (chunk_at(pos)): a resume at any position re-joins the cuts
         # of a cold run from 0, so prefix-cache hits give the same chunking (opt-in until validated)
         self.abs_cuts = False
-        self.gdn_fused_min = (
-            0  # with gdn_fused: fused only for calls of >= this many rows (short calls: phased is faster)
-        )
+        # with gdn_fused: fused only for calls of >= this many rows (measured crossover: phased is faster below 3072)
+        self.gdn_fused_min = 3072
         # experts kernel: GU pushed per K chunk, D per bank, so the math overlaps the weight reads (PFXP_GU_STREAM,
         # bitwise equal); opt-in until gated
         self.xp_gus = False
