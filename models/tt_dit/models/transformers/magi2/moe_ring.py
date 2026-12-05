@@ -91,7 +91,9 @@ MR = {"on": os.environ.get("MAGI2_R2_MRING", "0") == "1", "calls": 0,
       "stag": int(os.environ.get("MAGI2_MRING_STAG", "0")),
       # ringx: expert deals of whole experts (planner weight cost k, no per-call wauto choice; 0: expert_kernel's).
       # 257683: units of <= 6 row tiles make the expert kernel weight-read bound (12.2 vs 7.3 ms per call)
-      "wcost": int(os.environ.get("MAGI2_MRING_WCOST", "0"))}  # fmt: skip
+      "wcost": int(os.environ.get("MAGI2_MRING_WCOST", "0")),
+      # ringx: expert weight read order rotated per core (expert_kernel "rot"); weight blocks buffered (0: default)
+      "rot": int(os.environ.get("MAGI2_MRING_ROT", "0")), "wbuf": int(os.environ.get("MAGI2_MRING_WBUF", "0"))}  # fmt: skip
 # ringx bench: per moe_ring call, host-synchronized time of the program, then of each MR["diag"] variant in BENCH["diags"]
 # on the same inputs (outputs discarded) -> BENCH["log"] [(variant, us)]
 BENCH = {"on": 0, "diags": [], "log": []}
@@ -250,6 +252,10 @@ def _moe_ring_once(layout, x_heads: ttnn.Tensor, r2_all: ttnn.Tensor, xri: ttnn.
         c = {**c, "diag": MR["diag"]}
     if MR["wcost"]:
         c = {**c, "wauto": 0, "wcost": MR["wcost"]}
+    if MR["rot"]:
+        c = {**c, "rot": MR["rot"]}
+    if MR["wbuf"]:
+        c = {**c, "wbuf": MR["wbuf"]}
     if MR["stag"]:
         assert not MR["merged"] and (MR["hopg"] & 0xFE) == 0xFE, "stag: separate cores, a deal per hop"
     key = ("mring", id(mesh), str(linear_fidelity()), MR["stag"], split, MR["merged"], MR["cbuf"], MR["lag"], MR["prow0"], MR["pslow"], MR["crows"], pbuf is not None, MR["rsplit"], MR["mlast"], MR["cfid"], MR["dyn"], cst is not None, MR["hopg"], MR["ne"], MR["slots"], MR["ccols"], rc, MR["bank"], MR["fast"], int(bool(MR["stamp"])), hl, n, d, y_rows, pr, top_k, p_chunks,
