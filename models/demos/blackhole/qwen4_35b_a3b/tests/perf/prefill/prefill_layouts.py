@@ -35,7 +35,21 @@ sys.path.insert(0, str(Path(__file__).parent))
 import prefill_cost_model as pm  # noqa: E402
 
 D = pm.QWEN4
-HW = pm.HW
+HW = dict(
+    pm.HW
+)  # private copy: the ring-window fit must not move the older option model's (prefill_cost_model) calibrated constants
+
+
+def ring(kind, nbytes):
+    """pm.ring against this module's (ring-fitted) HW"""
+    fixed, bw, cal = HW["link_" + kind]
+    if kind == "ar":
+        return fixed + 1.5 * nbytes / bw * 1e6 + cal * 1e6
+    if kind == "rs":
+        return fixed + 0.75 * nbytes / bw * 1e6
+    return fixed + 3 * (nbytes / 4) / bw * 1e6  # ag
+
+
 OUT = pm.OUT
 GiB = 2**30
 
@@ -48,6 +62,9 @@ A2A_BYTES_FACTOR = 1.2  # all-to-all bytes time = 1.2 x the reduce-scatter bytes
 P2P_FIXED = 12.0  # us point-to-point hop between ring neighbours (ttnn.point_to_point class op) [E]
 PAIR_FIXED = {"ar": 16.1, "rs": 10.45, "ag": 6.87}  # us, 1x2 pair, flat from 4 KB to 128 KB [M] b0/ccl_p2_card0.jsonl
 PAIR_BW_FACTOR = 0.5  # a pair has one neighbour (2 eth channels) where the 4-ring has two: half the per-chip egress [E]
+A2A_VIA_AG = True  # allow the all-gather + slice implementation of a re-shard (decided from the ring window: stock all_to_all_async 11.6 GB/s vs all-gather 160 GB/s)
+A2A_VIA_AG_EXTRA_US = 10.0  # local head slice after the all-gather [E]
+MOE_A2A_ALLOWED = False  # deepseek-style dispatch / combine all-to-all for the MoE: not measured here (all_to_all_async is a different op): not a candidate
 MOE_CHIPS_HIT = 0.90  # P(a token needs a given remote EP4 chip) = 1 - (3/4)^8 = 0.90: all-to-all moves 0.9 of the all-gather bytes [C]
 GDN_COLS_FULL = 12544  # q|k|v|z|a|b columns of the fused GDN in-projection, all heads [C] (= 4 x 3136)
 GDN_STATE_BYTES = 32 * 128 * 128 * 4  # fp32 recurrent state of ONE layer and ONE user, all 32 value heads [C]
@@ -69,7 +86,7 @@ FREE_MARGIN_GIB = 0.5
 # ------------------------------------------------------------------------------------------------ one-chip E1 measurements (b6/e1/*.jsonl, e1_*.py)
 E1 = OUT / "e1"
 SCALE = dict(
-    dense=1.0, scan=1.0, sdpa=1.0, moe=1.0, moe_compute=1.0, hc_naive=0
+    dense=1.0, scan=1.0, sdpa=1.0, moe=1.0, moe_compute=1.0, moe_glue=1.0, hc_naive=0
 )  # sensitivity knobs; hc_naive=1 prices the HC glue as the measured stock-op chain
 
 
@@ -166,7 +183,10 @@ def sdpa_tf(units):
 STOCK128_US = (215.0, 3.97)
 UNIFIED_US = (22.65, 312.0, 0.055, 188.0)  # t = 22.65 A + max(312, 0.055 P - 188) us, +-7 % over the 12 measured points
 PACKED_US = (134.0, 3.97, 0.055)
-MOE_GLUE_US_PER_TOKEN = 0.15  # gather rows back into token order, weight, sum the k slots, per call token [E] (stock128 'block' already contains it)
+# Glue per call token [E], NOT measured: combine = gather rows back into token order, weight, sum the k slots (BW-bound: 36 KB per token at 460 GB/s = 0.08 us, 0.15 with launch gaps);
+# packing for the unified op = counts / offsets / row index with stock ops (the gpt-oss routed-prefill recipe: one-hot [C, k*E] fp32 matmuls + prefix + one-core scatter + gather:
+# ~0.3 us per token at k=8, E=256 from its tensor traffic and its published per-op times); the packed-routing kernel does the packing itself (stock128 'block' contains both)
+MOE_GLUE_US_PER_TOKEN = {"unified": 0.45, "packed": 0.15}
 
 STK = {  # this model's stacks: pm's three with the MoE tier made explicit (pm.STACKS keep 'large' for the older option model)
     "S0": dict(pm.STACKS["S0"]),  # stock ops today: 128-token moe_compute blocks, unfused glue
@@ -187,6 +207,44 @@ def _fixed(stack):
     return pm.FIXED_US["S1" if stack == "S1U" else stack]
 
 
+P2P_BW = None  # bytes/s of a point-to-point state hop once measured (ring window); None = the pair-link model
+
+
+def apply_ring_fit(path=OUT / "ring" / "fit.json"):
+    """override the [E] collective constants with the ring-window fit (fit_ring.py): ring AR / RS / AG fixed + slope, the 4-ring all-to-all, the pair
+    link, the point-to-point hop.  Mapping to the model forms:  ar = fixed + 1.5 B / bw;  rs = fixed + 0.75 B / bw;  ag = fixed + 0.75 B / bw (B = full tensor
+    bytes per chip);  a2a4 = fixed + factor x 0.75 B_held / bw_rs;  pair ar = fixed + B / (bw_rs x f), pair rs / ag = fixed + 0.5 B / (bw_rs x f).
+    """
+    global A2A_BYTES_FACTOR, PAIR_BW_FACTOR, P2P_FIXED, P2P_BW
+    if not path.exists():
+        return False
+    f = json.loads(path.read_text())
+    r = f.get("ring", {})
+    if all(k in r for k in ("ar", "rs", "ag")):
+        HW["link_ar"] = (r["ar"]["fixed_us"], 1.5e6 / r["ar"]["slope_us_per_byte"], 0.0)
+        HW["link_rs"] = (r["rs"]["fixed_us"], 0.75e6 / r["rs"]["slope_us_per_byte"], 0.0)
+        HW["link_ag"] = (r["ag"]["fixed_us"], 0.75e6 / r["ag"]["slope_us_per_byte"], 0.0)
+    a2a = [r[k] for k in ("a2a_W2048", "a2a_W8192") if k in r]
+    if a2a:
+        A2A_FIXED[4] = sum(v["fixed_us"] for v in a2a) / len(a2a)
+        A2A_BYTES_FACTOR = (sum(v["slope_us_per_byte"] for v in a2a) / len(a2a)) * HW["link_rs"][1] / 0.75e6
+    pr = f.get("pair", {})
+    fs = {k: pr[k] for k in ("ar", "rs", "ag") if k in pr}
+    for k, v in fs.items():
+        PAIR_FIXED[k] = v["fixed_us"]
+    if fs:
+        bw = HW["link_rs"][1]
+        facs = [1e6 / (fs["ar"]["slope_us_per_byte"] * bw)] if "ar" in fs else []
+        facs += [0.5e6 / (fs[k]["slope_us_per_byte"] * bw) for k in ("rs", "ag") if k in fs]
+        PAIR_BW_FACTOR = sum(facs) / len(facs)
+        A2A_FIXED[2] = A2A_FIXED[4] * 0.67
+    p = f.get("p2p_hop1")
+    if p:
+        P2P_FIXED = p["fixed_us"]
+        P2P_BW = 1e6 / p["slope_us_per_byte"]
+    return True
+
+
 LAYOUTS = {
     "L1 TP4": (1, 1, 4),
     "L3 SP2xTP2": (1, 2, 2),
@@ -204,19 +262,22 @@ def coll(kind: str, n: int, nbytes: float) -> float:
         return 0.0
     if n == 4:
         if kind == "a2a":
-            return A2A_FIXED[4] + A2A_BYTES_FACTOR * 0.75 * nbytes / HW["link_rs"][1] * 1e6
-        return pm.ring(kind, nbytes)
+            stock = A2A_FIXED[4] + A2A_BYTES_FACTOR * 0.75 * nbytes / HW["link_rs"][1] * 1e6
+            # re-shard as all-gather of the whole tensor + a local slice: n x the bytes but the all-gather runs 10x faster than the stock all_to_all_async (ring window)
+            via_ag = ring("ag", n * nbytes) + A2A_VIA_AG_EXTRA_US if A2A_VIA_AG else 1e18
+            return min(stock, via_ag)
+        return ring(kind, nbytes)
     assert n == 2
     bw = HW["link_rs"][1] * PAIR_BW_FACTOR
     if kind == "ar":
         return PAIR_FIXED["ar"] + 1.0 * nbytes / bw * 1e6
-    if kind == "a2a":
-        return A2A_FIXED[2] + 0.5 * nbytes / bw * 1e6
+    if kind == "a2a":  # all_to_all_async is Ring-only (not supported on a pair): all-gather + local slice
+        return PAIR_FIXED["ag"] + 0.5 * 2 * nbytes / bw * 1e6 + A2A_VIA_AG_EXTRA_US
     return PAIR_FIXED[kind] + 0.5 * nbytes / bw * 1e6
 
 
 def p2p_us(nbytes: float) -> float:
-    return P2P_FIXED + nbytes / (HW["link_rs"][1] * PAIR_BW_FACTOR) * 1e6
+    return P2P_FIXED + nbytes / (P2P_BW or HW["link_rs"][1] * PAIR_BW_FACTOR) * 1e6
 
 
 def wchip(full: float, chip4: float, tp: int) -> float:
@@ -380,14 +441,14 @@ def moe_layer(lay, o, st, Ug, tc, n_busy, users_call, comm_sub):
         per_call = (
             UNIFIED_US[0] * active
             + max(UNIFIED_US[1], UNIFIED_US[2] * pairs - UNIFIED_US[3])
-            + MOE_GLUE_US_PER_TOKEN * n_call
+            + MOE_GLUE_US_PER_TOKEN["unified"] * n_call * SCALE["moe_glue"]
         )
     else:  # packed
         rpe = pairs / max(active, 1.0)
         per_call = (
             PACKED_US[0]
             + active * max(PACKED_US[1], PACKED_US[2] * rpe * SCALE["moe_compute"])
-            + MOE_GLUE_US_PER_TOKEN * n_call
+            + MOE_GLUE_US_PER_TOKEN["packed"] * n_call * SCALE["moe_glue"]
         )
     routed = ncall * per_call * SCALE["moe"]
     pay = tok * H * 2.0
@@ -489,7 +550,7 @@ def options_for(lay, rs=None, pin=None):
     for r in (0, 1) if tp > 1 else (0,):
         if rs is not None and r != rs:
             continue
-        for moe in ("agrs", "a2a"):
+        for moe in ("agrs", "a2a") if MOE_A2A_ALLOWED else ("agrs",):
             for gm in {1: (4,), 2: (4, 2), 4: (4, 1)}[dp]:
                 if gm != 4 and moe == "a2a":
                     continue
@@ -603,6 +664,12 @@ def _perturbations():
         ("routed-expert call time x1.2", scale(SCALE, "moe", 1.2)),
         ("routed-expert call time x0.8", scale(SCALE, "moe", 0.8)),
         ("expert kernel compute x2 (packed tier only)", scale(SCALE, "moe_compute", 2.0)),
+        ("MoE glue x0.8", scale(SCALE, "moe_glue", 0.8)),
+        ("MoE glue x1.2", scale(SCALE, "moe_glue", 1.2)),
+        ("MoE glue x0.5", scale(SCALE, "moe_glue", 0.5)),
+        ("MoE glue x2", scale(SCALE, "moe_glue", 2.0)),
+        ("eth link bandwidth x0.8", scale_link(0.8)),
+        ("eth link bandwidth x1.2", scale_link(1.2)),
         ("eth link bandwidth x0.5", scale_link(0.5)),
         ("eth link bandwidth x1.5", scale_link(1.5)),
         ("GDN scan time x1.2", scale(SCALE, "scan", 1.2)),
@@ -618,12 +685,23 @@ def _perturbations():
         )
     )
     a2f = dict(A2A_FIXED)
+    a2b = A2A_BYTES_FACTOR
+
+    def old_a2a():  # the pre-ring-window assumption for the stock all_to_all_async: 30 us fixed, bytes = 1.2 x the reduce-scatter bytes (7-8x faster than measured)
+        A2A_FIXED.update({4: 30.0, 2: 20.0})
+        globals()["A2A_BYTES_FACTOR"] = 1.2
+
+    def old_a2a_undo():
+        A2A_FIXED.update(a2f)
+        globals()["A2A_BYTES_FACTOR"] = a2b
+
+    P.append(("stock all_to_all at the pre-window assumed speed (x8 faster)", old_a2a, old_a2a_undo))
+    P.append(("all-gather re-shard extra 10 -> 30 us per call", *setattr_pair("A2A_VIA_AG_EXTRA_US", 30.0)))
+    pbf = PAIR_BW_FACTOR
     P.append(
-        ("all-to-all fixed x3", lambda: A2A_FIXED.update({4: a2f[4] * 3, 2: a2f[2] * 3}), lambda: A2A_FIXED.update(a2f))
+        (f"pair-link bandwidth factor {pbf:.2f} (fitted) -> {pbf / 2:.2f}", *setattr_pair("PAIR_BW_FACTOR", pbf / 2))
     )
-    P.append(("all-to-all bytes factor 1.2 -> 2.0", *setattr_pair("A2A_BYTES_FACTOR", 2.0)))
-    P.append(("pair-link bandwidth factor 0.5 -> 0.25", *setattr_pair("PAIR_BW_FACTOR", 0.25)))
-    P.append(("pair-link bandwidth factor 0.5 -> 1.0", *setattr_pair("PAIR_BW_FACTOR", 1.0)))
+    P.append((f"pair-link bandwidth factor {pbf:.2f} (fitted) -> 1.0", *setattr_pair("PAIR_BW_FACTOR", 1.0)))
     g1 = pm.GAP["S1"]
     P.append(("S1 glue gap 1.3 -> 1.66", lambda: pm.GAP.__setitem__("S1", 1.66), lambda: pm.GAP.__setitem__("S1", g1)))
     ga = STK["S1"]["g_amort"]
@@ -682,14 +760,19 @@ STACK_VARIANTS = (
 )
 
 
+RING_FIT_APPLIED = (
+    apply_ring_fit()
+)  # at import: measured collectives replace the [E] constants when the ring window has run
+
+
 def run(write=True):
     lines, res = [], {}
     P = lines.append
     P(
-        "PREFILL layout shootout v2 (CPU model driven by one-chip MEASURED tables: dense matmul, GDN scan, SDPA hd256, MoE tiers, HC chain; ring comm still [E] until the 4-chip window)"
+        "PREFILL layout shootout v2 (CPU model driven by one-chip MEASURED tables: dense matmul, GDN scan, SDPA hd256, MoE tiers, HC chain; ring / pair collectives MEASURED in the 22:30 UTC 4-chip window: b6/ring/fit.json)"
     )
     P(
-        "inputs: b6/e1/*.jsonl [M]; prefill_cost_model.py constants [M]/[R]/[C]; unmeasured: all-to-all cost [E], pair-link bandwidth [E], GDN state hop [E], MoE glue 0.15 us/token [E], packed-routing kernel [E from measured parts]"
+        "inputs: b6/e1/*.jsonl [M]; prefill_cost_model.py constants [M]/[R]/[C]; [M4] b6/ring/*.jsonl (AR / RS / AG / all_to_all_async / point_to_point); unmeasured: MoE glue 0.45 (unified) / 0.15 (packed) us/token [E], packed-routing kernel [E from measured parts], head slice after the all-gather re-shard [E]"
     )
     P("")
     for stack, kern, label in STACK_VARIANTS:

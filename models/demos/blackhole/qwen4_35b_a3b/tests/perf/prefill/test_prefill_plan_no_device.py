@@ -87,7 +87,10 @@ def test_moe_tiers_order_and_measured_anchors():
     assert abs(uni(60, 10070) - 1771.5) / 1771.5 < 0.08  # unified op, 4096 tokens on 64 local experts
     assert abs(uni(230, 32768) - 6396.4) / 6396.4 < 0.08  # 256 local experts, 4096 tokens (DP4-replicated case)
     assert abs(uni(232, 262144) - 18964.3) / 18964.3 < 0.08
-    assert k[0] + 60 * max(k[1], k[2] * 168) < uni(60, 10070)  # packed routing beats the per-expert op at the same call
+    assert (
+        k[0] + 60 * max(k[1], k[2] * 168) + pl.MOE_GLUE_US_PER_TOKEN["packed"] * 4096
+        < uni(60, 10070) + pl.MOE_GLUE_US_PER_TOKEN["unified"] * 4096
+    )
 
 
 def test_layout_ranking_invariants():
@@ -101,3 +104,19 @@ def test_layout_ranking_invariants():
     assert d["free"] < 0
     d4 = pl.dram_check((1, 4, 1), next(pl.options_for((1, 4, 1), None, None)), "S1U", 32768, 1, 2048)
     assert d4["free"] > 5.0
+
+
+def test_ring_fit_reproduces_window_points_and_a2a_choice():
+    if not pl.RING_FIT_APPLIED:  # ring window files absent (a fresh checkout): nothing to check
+        return
+    for kind, nbytes, us in (
+        ("ar", 33554432, 519.2),
+        ("rs", 33554432, 306.3),
+        ("ag", 33554432, 218.5),
+    ):  # b6/ring/ring4.jsonl, 32 MB per-chip tensor
+        assert abs(pl.ring(kind, nbytes) - us) / us < 0.10
+    held = 17.0e6  # one 4096-token chunk of q|k|v|g|beta held per chip
+    stock = pl.A2A_FIXED[4] + pl.A2A_BYTES_FACTOR * 0.75 * held / pl.HW["link_rs"][1] * 1e6
+    assert 1300 < stock < 1700  # stock all_to_all_async at 11.6 GB/s of held bytes: ~1.5 ms
+    assert pl.coll("a2a", 4, held) < 0.5 * stock  # the all-gather based re-shard is chosen (>= 2x faster)
+    assert pl.coll("a2a", 2, held) > 0  # pair: all-gather based only (the stock op is Ring-only)
