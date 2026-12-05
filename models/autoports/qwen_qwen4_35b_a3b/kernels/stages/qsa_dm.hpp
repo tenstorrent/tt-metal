@@ -63,7 +63,11 @@ constexpr uint32_t KV_CAND = MAXK * 4;
 constexpr uint32_t KV_SELI = KV_CAND + MAXK * 2;
 constexpr uint32_t KV_OWN = KV_SELI + MAXK * 2;
 constexpr uint32_t KV_RED = KV_OWN + OWN_WORDS * 4;  // owner: the reducers' pulled bins (NRED x 64 words)
-static_assert((QSA_RED_ON ? KV_RED + NRED * 4 * (H1C + 32) : KV_RED) <= 16 * CHMAX * 2048, "KV scratch");
+#ifndef QSA_KV_PAGES
+#define QSA_KV_PAGES (16 * CHMAX)
+#endif
+static_assert(QSA_KV_PAGES >= 16 * CHMAX, "CB_KV");
+static_assert((QSA_RED_ON ? KV_RED + NRED * 4 * (H1C + 32) : KV_RED) <= QSA_KV_PAGES * 2048, "KV scratch");
 
 struct DmArgs {
     uint32_t me, NC, B;

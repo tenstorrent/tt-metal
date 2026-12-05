@@ -81,6 +81,7 @@ N_SEM = 7
 RED_MODE = int(os.environ.get("QSA_RED", "0"))
 # kernel text: the stage's code at -Os (qsa_compute.hpp / qsa_dm.hpp QSA_OS; bit 1 TRISC, bit 2 BRISC / NCRISC)
 OS_MASK = int(os.environ.get("QSA_OS", "0"))
+KV_PAGES = 16 * CHMAX + (16 if RED_MODE else 0)  # CB_KV (qsa_dm.hpp QSA_KV_PAGES: its scratch layout must fit)
 # W4: selection straight to the attention cores + Q read before barrier 2 (qsa_common.hpp QSA_W4)
 W4 = int(os.environ.get("QSA_W4", "1"))
 # CB_KVRM ring in chunks (qsa_common.hpp QSA_KVR): gathers double-buffered against the TRISC tilize
@@ -134,7 +135,8 @@ CB_GROUPS = [
     [("Q32", FP32, 4096, 8)],
     [("QI", FP32, 4096, 4)] + ([("P", FP32, 4096, CHMAX)] if DIET2 else []),
     [("G", FP32, 4096, 8)],
-    [("KV", BF16, 2048, 16 * CHMAX)],
+    # (+ 16 pages with the histogram reducers: the owner's KV_RED, 8 x 4.2 KB, past the 96 KB of DIET2's CHMAX 3)
+    [("KV", BF16, 2048, KV_PAGES)],
     [("MB", FP32, 4096, 1)],
     [("W01", FP32, 4096, 1)],
     [("LINV", FP32, 4096, 1)],
@@ -340,6 +342,7 @@ class QsaStage:
             [
                 ("QSA_RED_MODE", str(RED_MODE)),
                 ("QSA_OS", str(OS_MASK)),
+                ("QSA_KV_PAGES", str(KV_PAGES)),
                 ("QSA_W4", str(W4)),
                 ("QSA_KVR", str(KVR)),
                 ("QSA_SELORD", str(SELORD)),
@@ -622,6 +625,7 @@ def _make_qsa_mk():
             lines.append(f"#define QSA_KC_PAGES {kc_ring_pages(self.kc_pages)}")
             lines.append(f"#define QSA_RED_MODE {RED_MODE}")
             lines.append(f"#define QSA_OS {OS_MASK}")
+            lines.append(f"#define QSA_KV_PAGES {KV_PAGES}")
             lines.append(f"#define QSA_W4 {W4}")
             lines.append(f"#define QSA_KVR {KVR}")
             lines.append(f"#define QSA_SELORD {SELORD}")

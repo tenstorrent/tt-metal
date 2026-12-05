@@ -370,7 +370,7 @@ def time_case(ttnn, mesh, st_cls, B, ctx, loops, phases=False, grid=(8, 8), kc_c
     perm = torch.randperm(num_blocks, generator=gen)
     for u in range(B):
         bt[u, :nb_u] = perm[u * nb_u : (u + 1) * nb_u].int()
-    st = st_cls(mesh, num_blocks=num_blocks, max_blocks=max_blocks, max_pos=max_pos + 8, grid=grid, B=32)
+    st = st_cls(mesh, num_blocks=num_blocks, max_blocks=max_blocks, max_pos=max_pos + 8, grid=grid, B=min(32, grid[0] * grid[1]))  # fmt: skip
     nd = st.ndev
     kc = torch.randn(num_blocks * 32, 128, generator=gen)  # random compressed keys (scores)
     if kc_common:  # + a shared direction: scores cluster (same exponents: big top-k candidate sets, as real data)

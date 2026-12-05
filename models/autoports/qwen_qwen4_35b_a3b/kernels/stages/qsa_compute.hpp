@@ -46,6 +46,10 @@
 #if defined(QSA_OS) && (QSA_OS & 1)
 #pragma GCC push_options
 #pragma GCC optimize("Os")
+// the op bodies as real functions defined here (ALWI would inline them into kernel_main, outside this region)
+#define QSA_OP __attribute__((noinline))
+#else
+#define QSA_OP ALWI
 #endif
 namespace qsa {
 
@@ -187,7 +191,7 @@ ALWI void rope_tile(uint32_t d, uint32_t ci, uint32_t si) {
 
 // prologue part 1 (on the critical path to the score): indexer q (-> CB_QI) and, on a group completion, the
 // compressed key (-> CB_KC16). Leaves CB_ROPE (rows 0-4: cos / sin at pos) for part 2.
-ALWI void op_pix(bool completing, bool pop_rope) {
+QSA_OP void op_pix(bool completing, bool pop_rope) {
     tc_rewind(CB_TMP);
     cb_wait_front(CB_ROPE, 4);
     rmsnorm(CB_XIX, CB_WIX, 4, F_INV128, CB_TMP);
@@ -247,7 +251,7 @@ ALWI void op_pix(bool completing, bool pop_rope) {
 
 // prologue part 2 (overlaps the score / top-k when a user is sparse): q heads (-> CB_Q32), the k | v cache row
 // (-> CB_QK16 row 4, CB_V16 row 0), sigmoid(gate) (-> CB_G)
-ALWI void op_prest(uint32_t mask) {
+QSA_OP void op_prest(uint32_t mask) {
     tc_rewind(CB_TMP);
     if (mask & 1) {
         cb_wait_front(CB_ROPE, 4);
@@ -308,7 +312,7 @@ ALWI void op_prest(uint32_t mask) {
 }
 
 // n compressed-key tile rows, up to 4 per DST batch (never straddling the CB_KC ring end, as the BRISC fills it)
-ALWI void op_score(uint32_t n, uint32_t& kc_rd) {
+QSA_OP void op_score(uint32_t n, uint32_t& kc_rd) {
     cb_wait_front(CB_QIS, 4);
     uint32_t i = 0;
     while (i < n) {
@@ -376,7 +380,7 @@ ALWI void op_score(uint32_t n, uint32_t& kc_rd) {
     tts(1);
 }
 
-ALWI void op_attend(uint32_t nch, bool masked, bool popq) {
+QSA_OP void op_attend(uint32_t nch, bool masked, bool popq) {
 #if defined(QSA_DBG_NOCOMPUTE)
     // timing experiment only (wrong output): consume the gathered chunks, emit uninitialized partials
     cb_wait_front(CB_QA, 8);
@@ -557,7 +561,7 @@ ALWI void op_attend(uint32_t nch, bool masked, bool popq) {
     }
 }
 
-ALWI void op_combine(uint32_t nst) {
+QSA_OP void op_combine(uint32_t nst) {
     tc_rewind(CB_MST);  // (the NCRISC rewinds them too, before its push: qsa_ncrisc)
     tc_rewind(CB_LST);
     tc_rewind(CB_OST);
@@ -694,7 +698,7 @@ ALWI void op_combine(uint32_t nst) {
     cb_pop_front(CB_G, 8);
 }
 
-ALWI void qsa_trisc_loop() {
+QSA_OP void qsa_trisc_loop() {
     uint32_t kc_rd = 0;  // CB_KC ring position (tiles), as the BRISC's kc_wr
     for (;;) {
         cb_wait_front(CB_CMD, 1);
