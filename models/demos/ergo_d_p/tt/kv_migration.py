@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Ergo prefill's P/D KV export for the window-only cache: the local layers' rings and the migration table.
+"""Ergo prefill's P/D KV migration for the window-only cache: the local layers' rings and the migration table.
 
 The local (sliding) layers keep their KV in gpt-oss's bounded circular slabs, which hold the last two chunks spread
 block-cyclically over the SP rows. Decode keeps each local layer as a ring of ``window`` rows: row r holds the newest
@@ -11,6 +11,10 @@ rows other chips hold, and a sum reduce-scatter over the SP axis leaves ring row
 SP) on SP row c. The sum is exact (one nonzero term per element) and bfp8 -> bf16 -> bfp8 is lossless for whole rows,
 since a bfp8 tile shares exponents only within 16-element face rows. The ring tensor uses the cache's 32-row ND shard,
 so every 32 ring rows are one 4,352-byte chunk in one DRAM bank: the chunk the migration table points at.
+
+The import runs the other way before a chunk that resumes at P: the rings, whether this slot exported them or the KV
+manager loaded them, are all-gathered over SP and each chip gathers its slab rows from them (``ring_slab_rows``
+inverted), every slab row outside the window zeroed, so the slot's slabs hold exactly P's window.
 
 The table pairs config i with decode's config i: ``k_h0..k_h7`` and ``v_h0..v_h7`` hold the global layers at full
 depth, one strided row per (slot, layer) whose period is one chunk group; ``k_window_h0..7`` and ``v_window_h0..7``
@@ -159,6 +163,95 @@ def export_window_rings(
             cluster_axis=SP_AXIS,
         )
         packed.deallocate(True)
+
+
+def slab_ring_rows(end: int, sp: int, chunk_size: int, capacity: int, window: int) -> torch.Tensor:
+    """``[sp, capacity / sp]``: the ring row each slab row of SP row c holds, or -1; inverts ``ring_slab_rows``."""
+    rows = ring_slab_rows(end, sp, chunk_size, capacity, window)
+    inverse = torch.full((sp, capacity // sp), -1, dtype=torch.long)
+    for c in range(sp):
+        held = rows[c] >= 0
+        inverse[c, rows[c][held]] = torch.arange(window)[held]
+    return inverse
+
+
+def import_window_rings(
+    mesh_device: ttnn.MeshDevice,
+    kv: GptOssKVCache,
+    rings: WindowRings,
+    ccl: CCLManager,
+    *,
+    slot: int,
+    end: int,
+    chunk_size: int,
+) -> None:
+    """Rewrite ``slot``'s local-layer slabs from its rings at ``end``: ring rows in place, every other row zero."""
+    sp = mesh_device.shape[SP_AXIS]
+    n_local = kv.k_sliding.shape[0] // kv.num_users
+    cap_local = kv.sliding_capacity // sp
+    head_dim = kv.k_sliding.shape[-1]
+    zero_row = n_local * rings.window
+    source = slab_ring_rows(end, sp, chunk_size, kv.sliding_capacity, rings.window)
+    index = torch.where(
+        source[:, None, :] >= 0, source[:, None, :] + (torch.arange(n_local) * rings.window)[None, :, None], zero_row
+    )
+    shard_dims = [None, None]
+    shard_dims[SP_AXIS] = 0
+    index = ttnn.from_torch(
+        index.reshape(sp * n_local, cap_local).to(torch.int32),
+        dtype=ttnn.uint32,
+        device=mesh_device,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=tuple(mesh_device.shape), dims=shard_dims),
+    )
+    zeros = ttnn.from_torch(
+        torch.zeros(1, head_dim),
+        dtype=ttnn.bfloat16,
+        device=mesh_device,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
+    )
+    for cache, ring in ((kv.k_sliding, rings.k), (kv.v_sliding, rings.v)):
+        held = ttnn.slice(
+            ring, [slot, 0, 0, 0], [slot + 1, 1, zero_row // sp, head_dim], memory_config=ttnn.DRAM_MEMORY_CONFIG
+        )
+        wide = ttnn.typecast(held, ttnn.bfloat16)
+        held.deallocate(True)
+        gathered = ttnn.experimental.all_gather_async(
+            ttnn.reshape(wide, [n_local, 1, rings.window // sp, head_dim]),
+            dim=2,
+            cluster_axis=SP_AXIS,
+            mesh_device=mesh_device,
+            topology=ccl.topology,
+            multi_device_global_semaphore=ccl.get_ag_ping_pong_semaphore(),
+            num_links=ccl.num_links,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            barrier_semaphore=ccl.get_barrier_semaphore(),
+        )
+        wide.deallocate(True)
+        rows = ttnn.to_layout(gathered, ttnn.ROW_MAJOR_LAYOUT)
+        gathered.deallocate(True)
+        table = ttnn.concat([ttnn.reshape(rows, [zero_row, head_dim]), zeros], dim=0)
+        rows.deallocate(True)
+        picked = ttnn.embedding(index, table, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16)
+        table.deallocate(True)
+        image = ttnn.typecast(ttnn.reshape(picked, [n_local, 1, cap_local, head_dim]), cache.dtype)
+        picked.deallocate(True)
+        for layer in range(n_local):
+            slab = ttnn.slice(image, [layer, 0, 0, 0], [layer + 1, 1, cap_local, head_dim])
+            ttnn.experimental.deepseek_prefill.update_padded_kv_cache(
+                cache,
+                slab,
+                slot_idx=slot * n_local + layer,
+                layer_idx=0,
+                num_layers=1,
+                kv_actual_global=0,
+                cluster_axis=SP_AXIS,
+            )
+            slab.deallocate(True)
+        image.deallocate(True)
+    index.deallocate(True)
+    zeros.deallocate(True)
 
 
 def build_window_kv_chunk_table(
