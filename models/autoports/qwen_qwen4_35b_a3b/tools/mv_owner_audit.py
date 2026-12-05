@@ -1,0 +1,94 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+# SPDX-License-Identifier: Apache-2.0
+"""Paper audit (no device) for the matvec owner-state hazard (doc/MK_DESIGN.md, rpb 4): per reader of each layer /
+head program, an owner add followed by >= 1 complete-only matvec and then a matvec of another weight / output
+format. Mirrors Matvec._split (nc from 4/2/1 dividing nt, first without split) and the owner rule; models the
+replicated GR (x_local at B >= 8), in_proj / qkv_proj / out_proj / router, mix GR + lm_head. Not modelled: PLE,
+branch-sharded GR. Usage: python tools/mv_owner_audit.py"""
+
+
+def split(K, N, R, xg_nt=None):
+    kt, nt = K // 32, -(-N // 32)
+    cands = [c for c in (4, 2, 1) if nt % c == 0 and (xg_nt is None or xg_nt % c == 0)]
+    for nc in cands:
+        G = nt // nc
+        U = G * kt
+        rng = [(r * U // R, (r + 1) * U // R) for r in range(R)]
+        sp = any(a % kt or b % kt for a, b in rng)
+        if not sp or nc == 1:
+            break
+    cls = []
+    for a, b in rng:
+        kinds, u = set(), a
+        while u < b:
+            g, k0 = u // kt, u % kt
+            e = min(b, (g + 1) * kt)
+            kinds.add("complete" if k0 == 0 and e == (g + 1) * kt else ("owner" if k0 == 0 else "contrib"))
+            u = e
+        cls.append(kinds)
+    return cls
+
+
+def gr(xl, inject=True):
+    nd = 9 if inject else 8
+    down = (2048, 4 * nd * 32, nd) if xl else (8192, nd * 32 - (0 if inject else 0), None)
+    if not xl and inject:
+        down = (8192, 260, None)
+    if not xl and not inject:
+        down = (8192, 256, None)
+    return [("down", *down, "bf16", "fp32"), ("up", 256, 8192, None, "bf16", "fp32")]
+
+
+def layer(kind, xl):
+    p = [("attn_" + n, *a) for n, *a in gr(xl)]
+    p.append(
+        ("in_proj", 2048, 3088, None, "bf8", "bf16") if kind == "gdn" else ("qkv_proj", 2048, 2464, None, "bf8", "fp32")
+    )
+    p.append(("out_proj", 1024, 2048, None, "bf8", "bf16"))
+    p += [("mlp_" + n, *a) for n, *a in gr(xl)]
+    p.append(("router", 2048, 257, None, "bf16", "fp32"))
+    return p
+
+
+def head(xl):
+    return [("mix_" + n, *a) for n, *a in gr(xl, inject=False)] + [("lm_head", 2048, 62080, None, "bf8", "bf16")]
+
+
+def audit(prog, R):
+    cls = [split(K, N, R, x) for _, K, N, x, _, _ in prog]
+    hits = []
+    for r in range(R):
+        i = 0
+        while i < len(prog):
+            if "owner" in cls[i][r]:
+                j = i + 1
+                while j < len(prog) and cls[j][r] == {"complete"}:
+                    j += 1
+                if j > i + 1:  # >= 1 complete-only matvec after the owner add
+                    fmt = (prog[i + 1][4], prog[i + 1][5])
+                    for m in range(i + 2, len(prog)):
+                        if (prog[m][4], prog[m][5]) != fmt:
+                            hits.append(
+                                (
+                                    r,
+                                    prog[i][0],
+                                    [p[0] for p in prog[i + 1 : j]],
+                                    prog[m][0],
+                                    m < j or "owner" in cls[m][r] or "contrib" in cls[m][r],
+                                )
+                            )
+                            break
+                        if cls[m][r] != {"complete"}:
+                            break
+            i += 1
+    return hits
+
+
+for R, tag in ((24, "rpb3"), (32, "rpb4")):
+    for B, xl in ((1, False), (8, True), (16, True), (32, True)):
+        for name, prog in (("gdn", layer("gdn", xl)), ("qsa", layer("qsa", xl)), ("head", head(xl))):
+            h = audit(prog, R)
+            print(
+                f"{tag} B={B} {name:4s} x_local={int(xl)}: {len(h)} readers at risk"
+                + (f": {sorted({x[0] for x in h})} e.g. {h[0][1]} -> {h[0][2]} -> {h[0][3]}" if h else "")
+            )

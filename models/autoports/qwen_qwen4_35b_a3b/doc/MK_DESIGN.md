@@ -795,6 +795,21 @@ earlier in the same program); NCRISC waits, then releases the TRISC through a 1-
   x_land CB pointer / contents (or ring) different (a per-reader mark of the in_proj X_WAIT and a dump of x_land
   per reader right before in_proj, e.g. a program cut after gr_x_attn); test_mk_layer prints the bad column tiles
   and their readers (25c4a5f4147).
+  Lead (integration, 2026-12-05, paper; device check rpb4own pending): the 9 bad ranks are exactly the stream-K
+  OWNERS of the attention GR's W_down|W_inj matvec (8192 x 260: nt 9, only nc 1 fits, 9 groups of kt 256 over 32
+  readers: owner of group g = floor(32 g / 9) = 0, 3, 7, 10, 14, 17, 21, 24, 28). At rpb 3 its owners are 0, 2, 5,
+  ... 21 and pass: there W_up (256 x 8192) is split on every reader (16 owners, the rest contributors), at rpb 4 it is
+  complete-only (16 units of kt 8 per reader). So the failing sequence is owner add (copy of fp32_dest CB_OWN /
+  CB_INBOX PTR-row tiles + SFPU add) -> >= 1 complete-only matvec (attn_up, bf16) -> a matvec of another format
+  (in_proj / qkv_proj, bf8): state the owner path leaves is not restored by the next stage's reconfig_full_operand +
+  mm_init (the same calls attn_up already makes). Discriminator: QMK_GR_XL=1 moves the attn_down owners to 28 of 32
+  readers (all but 7, 15, 23, 31). Fix (builder, matvec.hpp): a full unpacker / math re-init after the owner path,
+  with a rpb 3 unit repro (owner -> complete-only bf16 -> bf8; mv_chain).
+  Audit of the default configs (tools/mv_owner_audit.py, paper): rpb 3 at B 1 / 8 / 16 / 32, GDN and QSA layers and
+  the head (mix GR + lm_head): NO reader has owner -> complete-only -> format change. Where it would bite: any rpb
+  (or matvec shape) that makes the GR W_up complete-only on a reader that owned in W_down: rpb 4 at every B (GDN /
+  QSA: every attn and mlp read; head at B 1); also any new matvec inserted after an owner-producing one. Not
+  modelled: PLE program, branch-sharded GR. Prefill does not use matvec.hpp (ttnn.matmul).
 - All-reduce latency in the layer (tests/time_ring_sweep.py QMK_PERCHIP=1: per chip, aligned on each chip's ar_attn
   end; layers 0 and 2, PASS). "moe_ar 7.6 vs ar_attn 3.0 µs" is a measurement artifact: in test_mk_layer chip c+1
   launches ~160 µs after chip c (chips 1-3 end out_proj 161 / 318 / 475 µs before their ar_attn result), so ar_attn
