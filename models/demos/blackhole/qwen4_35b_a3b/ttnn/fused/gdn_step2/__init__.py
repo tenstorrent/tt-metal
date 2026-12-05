@@ -161,15 +161,24 @@ def alloc_sel(mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG, values: torch.Tensor 
     )  # fmt: skip
 
 
+def _update_in_place(op, dst, other):
+    """``dst = op(dst, other)`` keeping ``dst``'s address (stock binary ops reject a preallocated output on row-major inputs: a fresh tensor
+    and a device copy; measured on chip, wp1_plumbing_smoke.py)."""
+    fresh = op(dst, other)
+    ttnn.copy(fresh, dst)
+    ttnn.deallocate(fresh)
+    return dst
+
+
 def commit_sel(sel, accept):
-    """After the verify: ``sel ^= accept`` (accept: uint32 ``[1, 1, 1, 32]``, 1 = the draft was accepted); stock op, written back into ``sel``."""
-    return ttnn.bitwise_xor(sel, accept, output_tensor=sel)
+    """After the verify: ``sel ^= accept`` (accept: uint32 ``[1, 1, 1, 32]``, 1 = the draft was accepted); stock ops, in place."""
+    return _update_in_place(ttnn.bitwise_xor, sel, accept)
 
 
 def reset_sel(sel, keep):
     """Lane (re)assignment: ``sel &= keep`` (keep: uint32 ``[1, 1, 1, 32]``, 0 for the lanes whose state is being replaced, then written
-    into slot 0 by ``write_state2``); stock op, in place."""
-    return ttnn.bitwise_and(sel, keep, output_tensor=sel)
+    into slot 0 by ``write_state2``); stock ops, in place."""
+    return _update_in_place(ttnn.bitwise_and, sel, keep)
 
 
 def ring_commit(ring, stage_a, stage_b, accept_mask):
