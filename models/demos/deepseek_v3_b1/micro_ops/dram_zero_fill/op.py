@@ -110,9 +110,11 @@ class DRAMZeroFill:
         return tensor
 
     @staticmethod
-    def op(output_tensor: ttnn.Tensor) -> ttnn.Tensor:
+    def op(output_tensor: ttnn.Tensor, first_page: int = 0, num_pages: int | None = None) -> ttnn.Tensor:
         """
-        Write zeros to every page of *output_tensor* on device.
+        Write zeros to every page of *output_tensor* on device -- or, with ``first_page`` / ``num_pages``, to the pages
+        [first_page, first_page + num_pages) only (per device: e.g. one user's contiguous batches of a slot-major cache,
+        tt-blaze DS41F-0178). The range travels as runtime args, so every range of one tensor shares one program.
 
         Args:
             output_tensor: A DRAM tensor previously allocated with
@@ -125,7 +127,12 @@ class DRAMZeroFill:
         # complete tensor row (including device alignment). TensorAccessor and noc_async_write_page
         # use this same page table, so no dtype-specific arithmetic or format conversion is needed.
         page_size = output_tensor.buffer_aligned_page_size()
-        total_pages = output_tensor.buffer_num_pages()
+        buffer_pages = output_tensor.buffer_num_pages()
+        total_pages = buffer_pages - int(first_page) if num_pages is None else int(num_pages)
+        if first_page < 0 or total_pages <= 0 or first_page + total_pages > buffer_pages:
+            raise ValueError(
+                f"DRAMZeroFill page range [{first_page}, {first_page + total_pages}) outside the buffer's {buffer_pages} pages"
+            )
 
         # Use the device's full compute grid.  The kernel partitions pages
         # across whatever rectangle it is given, so this adapts to harvested
@@ -175,7 +182,7 @@ class DRAMZeroFill:
             format_descriptors=[cb_format],
         )
 
-        ncrisc_common_runtime_args = [output_tensor.buffer_address()]
+        ncrisc_common_runtime_args = [output_tensor.buffer_address(), int(first_page)]
 
         kernel_desc = UnifiedKernelDescriptor(
             kernel_source=KERNEL_PATH,

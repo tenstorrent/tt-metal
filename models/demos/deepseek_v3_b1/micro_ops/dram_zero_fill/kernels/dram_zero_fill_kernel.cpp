@@ -25,6 +25,8 @@ void kernel_main() {
     uint32_t core_id = unified_kernels::linear_id_in_grid<true>(grid_start_x, grid_start_y, grid_end_x, grid_end_y);
 
     uint32_t buffer_addr = get_common_arg_val<uint32_t>(0);
+    // common arg 1: the first page of the range (0 = the whole tensor, as before); total_pages counts from it
+    uint32_t first_page = get_common_arg_val<uint32_t>(1);
     constexpr auto ta_args = TensorAccessorArgs<0>();
     auto accessor = TensorAccessor(ta_args, buffer_addr);
 
@@ -44,7 +46,7 @@ void kernel_main() {
     }
 
     for (uint32_t page_id = start_page; page_id < end_page; page_id++) {
-        noc_async_write_page(page_id, accessor, l1_addr);
+        noc_async_write_page(first_page + page_id, accessor, l1_addr);
     }
     noc_async_write_barrier();
 #endif

@@ -172,7 +172,7 @@ class V41KvExport:
         Single user: the whole-tensor ``zero_all``."""
         if self.num_users == 1:
             return self.zero_all()
-        self._zero_batches(slot, [name for name in self.tensors() if name != "zero"])
+        self._zero_pages(slot, [name for name in self.tensors() if name != "zero"])
 
     def zero_windows(self, slot: int) -> None:
         """Zero ONE user's window rings (``swa`` + ``win``) only: the state ``zero_slot`` leaves them in, for a prefix-reuse
@@ -184,7 +184,24 @@ class V41KvExport:
             DRAMZeroFill.op(self.swa)
             DRAMZeroFill.op(self.win)
             return
-        self._zero_batches(slot, ["swa", "win"])
+        self._zero_pages(slot, ["swa", "win"])
+
+    def _zero_pages(self, slot: int, names) -> None:
+        """One device zero-fill per tensor over the slot's pages (tt-blaze DS41F-0178, the 2-slot prefill): the per-user
+        batches are contiguous (slot-major, ``init_kvpe_cache``), so one user's rows are the page range [slot, slot + 1) x
+        pages / num_users of each tensor. Replaces ``_zero_batches``' 32-128-row writes (~21.5k device writes a request at two
+        users) with one DRAMZeroFill per tensor; ``DNIJ_ZERO_SLOT=rows`` keeps the old per-row path for an A/B."""
+        if os.environ.get("DNIJ_ZERO_SLOT", "pages") == "rows":
+            return self._zero_batches(slot, names)
+        from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import DRAMZeroFill
+
+        tensors = self.tensors()
+        for name in names:
+            t = tensors[name]
+            pages = int(t.buffer_num_pages())
+            assert int(t.shape[0]) % self.num_users == 0 and pages % self.num_users == 0, (name, list(t.shape), pages)
+            per = pages // self.num_users
+            DRAMZeroFill.op(t, first_page=slot * per, num_pages=per)
 
     def _zero_batches(self, slot: int, names) -> None:
         tensors = self.tensors()
