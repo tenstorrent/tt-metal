@@ -3160,10 +3160,13 @@ ProgramImpl::dataflow_buffers() const {
 
 std::shared_ptr<tt::tt_metal::experimental::dfb::detail::DataflowBufferImpl> ProgramImpl::get_dataflow_buffer(
     uint32_t dfb_id) const {
-    if (!this->dataflow_buffer_by_id_.contains(dfb_id)) {
-        TT_THROW("No dataflow buffer with id {} exists in Program {}", dfb_id, this->id);
-    }
-    return dataflow_buffer_by_id_.at(dfb_id);
+    const auto it = this->dataflow_buffer_by_id_.find(dfb_id);
+    TT_FATAL(
+        it != this->dataflow_buffer_by_id_.end(),
+        "No dataflow buffer with id {} exists in Program {}",
+        dfb_id,
+        this->id);
+    return it->second;
 }
 
 void ProgramImpl::apply_dfb_size_overrides(const std::vector<DfbSizeOverride>& overrides) {
