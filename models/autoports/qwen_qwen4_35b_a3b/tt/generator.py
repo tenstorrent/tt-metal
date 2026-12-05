@@ -315,8 +315,10 @@ class Qwen4Generator:
             for a in ("tile_src", "shard_tiles", "kt", "nt", "wdtype", "wt"):
                 assert getattr(lm, a, None) is not None, ("lm_head", a)
             dense.setdefault(39, {})["lm_head"] = lm
-            # QWEN4_PREFILL_DENSE_SKIP="router,lm_head": those parts load from the prefill cache instead (bisecting)
-            for k in filter(None, os.environ.get("QWEN4_PREFILL_DENSE_SKIP", "").split(",")):
+            # QWEN4_PREFILL_DENSE_SKIP="router,lm_head": those parts load from the prefill cache instead. Default mv_in
+            # (INTERIM, REPORT choices): the GDN in_proj gathered from the decode copy is wrong on the served stack
+            # (P3000 top-1 283 vs 248044, p3k_dense); prefill keeps its own in_proj copy until the gather is fixed
+            for k in filter(None, os.environ.get("QWEN4_PREFILL_DENSE_SKIP", "mv_in").split(",")):
                 for d in dense.values():
                     d.pop(k, None)
                     if k == "bank":
