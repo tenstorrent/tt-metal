@@ -32,17 +32,36 @@ def main():
     ap.add_argument("--chunk", type=int, default=8192)
     ap.add_argument("--layers", type=int, default=3)
     ap.add_argument("--out", default="")
+    ap.add_argument("--qsa", default="device", choices=["torch", "device"])
+    ap.add_argument("--dump", default="", help="save chip-0 states per layer (GDN S, conv hist) + last logits")
     a = ap.parse_args()
     ids = torch.tensor(torch.load(PROMPT, map_location="cpu", weights_only=False)["token_ids"][: a.len])
     ref = torch.load(REF, map_location="cpu")
     mesh = open_mesh()
     res = dict(len=a.len, chunk=a.chunk, opts=__import__("os").environ.get("QWEN4_PF_OPTS", ""))
     try:
-        pf = PF.Prefill(mesh, layers=range(a.layers), head=False)
-        carry, _ = pf.run(ids, chunk=a.chunk, logits=False)
+        qsa = None
+        qls = [L for L in range(a.layers) if L in PF.QSA_LAYERS]
+        if qls and a.qsa == "device":
+            from models.autoports.qwen_qwen4_35b_a3b.tt.device_state import DeviceState
+            from models.autoports.qwen_qwen4_35b_a3b.tt.qsa_prefill import QsaPrefill
+
+            st = DeviceState(mesh, B=1, max_ctx=a.len + 128, layers=qls)
+            qsa = QsaPrefill(mesh, st, layers=qls)
+        head = a.layers == 40
+        pf = PF.Prefill(mesh, layers=range(a.layers), head=head, qsa=qsa)
+        carry, lg = pf.run(ids, chunk=a.chunk, logits=head)
+        if a.dump:
+            c0 = lambda t: ttnn.to_torch(ttnn.get_device_tensors(t)[0]).float()  # noqa: E731
+            D = {L: dict(S=c0(cs["S"]).reshape(8, 128, 128), hist=c0(cs["hist"])) for L, cs in carry.gdn.items()}
+            D["logits"] = None if lg is None else torch.as_tensor(lg).float().flatten()
+            D["ple_conv"] = carry.ple_conv
+            torch.save(D, a.dump)
         ok = True
         for L in sorted(carry.gdn):
             S = ttnn.to_torch(ttnn.get_device_tensors(carry.gdn[L]["S"])[0]).float().reshape(8, 128, 128)
+            if L not in ref or a.len != 32768:
+                continue
             r = ref[L]["S"][:8].float()
             e, eT = rel(S, r), rel(S, r.transpose(-1, -2))
             heads = [round(rel(S[h], r[h]), 4) for h in range(8)]
