@@ -355,7 +355,11 @@ def table(blocks, J, L):
     o.append("  0..255 before comparing with the picture, so detail is in true units, the same scale as TABLE-SHAPES.txt's rows and as")
     o.append("  the fixed perframe.py. Luma offsets are in full-range grey levels. The window numbers and block shake are read on")
     o.append("  ffmpeg's grey conversion (window numbers 1.164, block figures 1.356 times stored-Y levels, both arms alike; used as")
-    o.append("  ratios). As a cross-check every export was also read with perframe.py as it is now, all arms in one run: perframe.txt.")
+    if (X / "perframe.txt").exists():
+        o.append("  ratios). As a cross-check every export was also read with perframe.py as it is now, all arms in one run: perframe.txt.")
+    else:
+        o.append("  ratios). A cross-check read of every export with perframe.py as it is now (all arms in one run, perframe.txt beside")
+        o.append("  this table) was still running when this table was written; no verdict uses it.")
     for p in ("/home/smarton/chat-run/perframe.py", "/home/smarton/chat-run/bands.py", "/home/smarton/chat-run/first.py",
               str(T.parent / "t1253" / "measure1253.py"), str(T / "measure1318.py")):
         o.append(f"  sha256 {sha(p)}  {p}")
@@ -368,15 +372,15 @@ def table(blocks, J, L):
     o.append(f"Looked at: {L.get('watched', 'not recorded')}")
     o.append("")
     o.append("=== SUMMARY (by the rule as written; one row per shape) ===")
-    o.append(f"{'shape':<14}{'seed 42':<26}{'seed 44':<26}{'seed 43':<26}{'mean of 3':<22}{'two | one (s, mean)':<21}{'one pass as served':<34}recommendation")
+    o.append(f"{'shape':<14}{'seed 42':<31}{'seed 44':<31}{'seed 43':<31}{'mean of 3':<22}{'two | one (s, mean)':<21}{'one pass as served':<37}recommendation")
     for b in blocks:
         m = b["mean"]
         mv = "-" if not m else ("PASS " + m["verdict"].split(":")[0] if m["pass"] else "MISS " + m["verdict"][7:])
         fl = [r["seed"] for r in b["rows"] if r.get("flips_as_served")]
         sw = sum(1 for r in b["rows"] if r.get("served") and r["served"]["verdict"].startswith("worse"))
         sv = f"worse on {sw} of 3" + (f", flips s{' s'.join(map(str, fl))}" if fl else "")
-        o.append(f"{label(b['cell']):<14}" + "".join(f"{short(r):<26}" for r in b["rows"]) + f"{mv:<22}"
-                 + (f"{m['two_s']:.2f} | {m['one_s']:.2f}" if m else "-").ljust(21) + f"{sv:<34}{b['recommendation']}")
+        o.append(f"{label(b['cell']):<14}" + "".join(f"{short(r):<31}" for r in b["rows"]) + f"{mv:<22}"
+                 + (f"{m['two_s']:.2f} | {m['one_s']:.2f}" if m else "-").ljust(21) + f"{sv:<37}{b['recommendation']}")
     o.append("")
     o.append("PASS = runs two-pass and is not worse than one pass by (iv); MISS = runs, worse than one pass (the measure is named).")
     o.append("One-seed rows of TABLE-SHAPES.txt (seed 44, tree 68ead95632ea; two-pass | one pass seconds, verdict):")

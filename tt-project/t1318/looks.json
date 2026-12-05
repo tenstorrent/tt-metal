@@ -28,7 +28,7 @@
   },
   "p768x1344-5s": {
    "recommendation": "keep on the list",
-   "note": "Misses on two of three seeds by the letter. Seed 42: detail at frame 24 (hair x0.76, edge x0.83) while the two-pass frame is still 2.14 times the picture's hair detail: one pass is further into the pan to the shelves at that frame (its luma -17.8 against -7.3), a difference of view, no blur seen. Seed 43: luma 2.3 and 2.9 grey levels further at frames 24 and 123 (bound 2) while its detail is above one pass at every frame: the two-pass camera is further into the darker shelves. The three-seed mean passes. No fault of the two-pass picture seen on the stills. By the letter alone it would come off.",
+   "note": "Misses on two of three seeds by the letter. Seed 42: detail at frame 24 (hair x0.76, edge x0.83) while the two-pass frame is still 2.14 times the picture's hair detail: one pass is further into the pan to the shelves at that frame (its luma -17.8 against -7.3), a difference of view, no blur seen. Seed 43: luma 2.3 and 2.9 grey levels further at frames 24 and 120 (bound 2) while its detail is above one pass at every frame: the two-pass camera is further into the darker shelves. The three-seed mean passes. No fault of the two-pass picture seen on the stills. By the letter alone it would come off.",
    "seeds": {
     "42": {
      "seam": false,

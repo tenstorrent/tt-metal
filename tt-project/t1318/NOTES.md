@@ -36,15 +36,23 @@ frames are gone.
 - 03:38 (order o496): rows use t1253/measure1253.py (Y as stored, true units), not perframe.py or bands.py; perframe.py
   as fixed is run on every export in one run as a cross-check (three-seeds/perframe.txt); tool hashes in the table.
 
-## State at 04:20 PST
+## State at the hand-off (04:15 PST 12-05, run 4803: done)
 - All 48 rows and 24 sharpened rows are in /home/smarton/fasth3/data/t1318/rows; sheets in three-seeds/crops.
 - looks.json holds the seam and look read of all 8 cells (still sheets only; nobody watched a clip play).
-- post1318c (`post1318.sh all`, ttp detach, run 4803) was still running first.py and perframe.py on the exports.
+- TABLE-3SEEDS.txt (written 04:12 PST), pairs.html and rows-3seeds.json are in
+  /home/smarton/fasth3/private/two-pass-shapes/three-seeds/; no clip missing.
 - Verdicts by the rule's letter: misses on p768x1344-4s (seed 43), p768x1344-5s (42, 43), sq768x768-15s (42, 43);
-  the other five cells pass on all three seeds, sq768x768-8s too (sound line by the reading).
+  the other five cells pass on all three seeds, sq768x768-8s too (sound line by the reading). Every three-seed mean
+  passes. Against one pass sharpened as served two passes read worse on 23 of 24 rows (18 of 19 passing rows flip).
+- Recommendation: keep the seven listed cells, add sq768x768-8s; by the letter alone the three cells with a miss
+  come off. The list change is the coordinator's.
+- post1318c (`post1318.sh all`, ttp detach) had finished first.py (first.txt, 72 lines) and was running perframe.py
+  (the cross-check, perframe.txt) at the hand-off; its last line removes the warm-up frames (out/v1t/*-w.yuv).
+- table1318f (ttp detach, `t1318/table-after-post.sh 2565290`) waits for post1318c to end and then runs
+  table1318.py again, so each row carries its perframe.py line. No verdict uses those lines; nobody has compared
+  them with the rows.
 
-## Next steps
-1. When state/runs/4803/post1318c.rc exists: `python3 -I t1318/table1318.py` (from tt-project/) writes
-   three-seeds/TABLE-3SEEDS.txt, pairs.html, rows-3seeds.json; it refuses while a look or recommendation is missing.
-2. tp-commit table1318.py, looks.json, NOTES.md; `ttp obligation receipt o497`; result.json with the 8 cells and the
-   chat message (no_push).
+## Left open
+- If state/runs/4803/table1318f.rc is not 0: run `python3 -I t1318/table1318.py` from tt-project/ once
+  three-seeds/perframe.txt exists (the table says the cross-check was still running until then).
+- Machine changes #7342 (data folder) and #7347 (result folder) on blx04 stay open until their end dates.
