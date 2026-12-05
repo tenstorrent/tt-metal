@@ -253,8 +253,8 @@ class DecodeStack:
 
     def park_l1(self, save: bool = True):
         """free every L1 tensor of the stack (prefill needs the L1). save: keep the contents that persist across steps
-        on the host (the stream r / mm and every small tensor <= 4 KB per shard: counters such as the PLE ring step;
-        the large ones are per-step scratch). restore_l1() re-allocates them at the same addresses (the captured trace
+        on the host (the stream r / mm, every small tensor <= 4 KB per shard: counters such as the PLE ring step, and
+        every tensor that is not pooled scratch, any size; the large pooled ones are per-step scratch). restore_l1() re-allocates them at the same addresses (the captured trace
         and the programs' runtime args stay valid)."""
         import time as _t
 
@@ -264,6 +264,11 @@ class DecodeStack:
         keep_ids = {id(self.stream.r)} | (
             {id(self.stream.mm)} if getattr(self.stream, "mm", None) is not None else set()
         )
+        # every L1 tensor that is not pooled scratch (layer.use_l1_pool: per-step, rewritten before it is read) is
+        # persistent and saved whatever its size: L1-resident weights (PLE glue weights below TR 8), the all-reduce
+        # lanes' buffers, rings / state kept across steps. QWEN4_PARK_SAVE_ALL=1: save every tensor (test switch)
+        pooled = {id(t) for t in self._pool_tensors()}
+        save_all = os.environ.get("QWEN4_PARK_SAVE_ALL") == "1"
         recs = []
         for t in ts:
             mc = t.memory_config()
@@ -272,7 +277,11 @@ class DecodeStack:
                 sb = int(shard[0]) * int(shard[1]) * int(t.element_size()) if shard is not None else 1 << 30
             except Exception:  # noqa: BLE001  (block-float: no element size; never small state)
                 sb = 1 << 30
-            host = ttnn.from_device(t) if save and (id(t) in keep_ids or sb <= 4096) else None
+            persist = id(t) in keep_ids or sb <= 4096 or id(t) not in pooled or save_all
+            host = ttnn.from_device(t) if save and persist else None
+            if save and persist and sb > 4096 and os.environ.get("QMK_PARK_LIST"):
+                print(f"[park] saved {list(t.shape)} {t.dtype} shard {list(shard) if shard else None}"
+                      f"{' (pooled)' if id(t) in pooled else ''}", flush=True)  # fmt: skip
             recs.append(dict(old=t, addr=int(t.buffer_address()), spec=(t.shape, t.dtype, t.layout, mc, t.tile),
                              host=host))  # fmt: skip
         ttnn.synchronize_device(self.mesh)

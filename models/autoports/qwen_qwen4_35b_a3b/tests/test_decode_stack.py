@@ -47,6 +47,28 @@ class _Done(Exception):
     pass
 
 
+def _park_prefill(mesh, st, ds):
+    """the generator's prefill (tt/generator.py: experts bank and GDN / router / lm_head dense weights gathered from
+    the decode stack's tensors, its own in_proj copy), for --park-prefill"""
+    import os
+
+    from models.autoports.qwen_qwen4_35b_a3b.tt import prefill as PF
+    from models.autoports.qwen_qwen4_35b_a3b.tt.device_state import QSA_LAYERS
+    from models.autoports.qwen_qwen4_35b_a3b.tt.prefill_ple import PleTableView
+    from models.autoports.qwen_qwen4_35b_a3b.tt.qsa_prefill import QsaPrefill
+
+    xp = {L: h.weights["moe_xp"] for L, h in ds.handles.items()}
+    dense = {}
+    for L, h in ds.handles.items():
+        if L not in QSA_LAYERS:
+            dense[L] = dict(mv_out=h.mv_out, router=h.moe.router, bank=xp[L], bank_experts=257)
+    dense.setdefault(39, {})["lm_head"] = ds.head.hd.lm
+    if os.environ.get("QMK_PARK_PF_OWN"):  # prefill with its own weight copies (no decode tensors shared)
+        xp = dense = None
+    return PF.Prefill(mesh, qsa=QsaPrefill(mesh, st), ple_dev=PleTableView(ds.ple_table), xp_banks=xp,
+                      dense_src=dense, opts=PF.Opts(xp="kernel"))  # fmt: skip
+
+
 def park_test(args, mesh, st, ds, gdir, B):
     """free-running decode (head on: the head writes the next input r and the decode rows) S steps, uninterrupted vs
     parked (park_l1, an L1-filling dummy that overwrites the stack's L1, restore_l1) after S // 2 steps: the logits and
@@ -67,9 +89,21 @@ def park_test(args, mesh, st, ds, gdir, B):
         ttnn.synchronize_device(mesh)
         ttnn.deallocate(junk)
 
+    pf = _park_prefill(mesh, st, ds) if args.park_prefill else None
+
+    def between():
+        """what runs while the stack is parked: L1 junk, or (--park-prefill) a real prefill chunk the generator's way
+        (slot 0, random tokens; reset() reloads the golden state after it, so only what the prefill leaves in the
+        stack's L1 / weights / programs can make the parked run differ)"""
+        if pf is None:
+            junk_l1()
+            return
+        pf.run(torch.randint(0, 1000, (args.park_prefill - 1,)), slot=0, chunk=args.park_prefill, logits=False)
+        ttnn.synchronize_device(mesh)
+
     # the generator's order: park (warmup prefill) BEFORE the stack's first run / capture
     ds.park_l1()
-    junk_l1()
+    between()
     ds.restore_l1()
     print("park test: parked + restored before the first run", flush=True)
     reset()
@@ -82,9 +116,14 @@ def park_test(args, mesh, st, ds, gdir, B):
         reset()
         rec = []
         for t in range(args.steps):
-            if parked and t == args.steps // 2:
+            if parked and pf is not None and t == 0:  # prefill between capture and replay, then the golden state
                 times["park_s"] = ds.park_l1()
-                junk_l1()
+                between()
+                times["restore_s"] = ds.restore_l1()
+                reset()
+            if parked and pf is None and t == args.steps // 2:
+                times["park_s"] = ds.park_l1()
+                between()
                 times["restore_s"] = ds.restore_l1()
             ds.replay(blocking=True)
             lg = torch.cat([HS.read_logits(ds.head.hd, B, c) for c in range(HS.NCHIP)], 1)
@@ -388,6 +427,12 @@ def main():
         "--tie-e2e",
         action="store_true",
         help="40 layers + head vs the fp32 reference that follows the device's near-tie router flips",
+    )
+    p.add_argument(
+        "--park-prefill",
+        type=int,
+        default=0,
+        help="--park: a real prefill of this many rows (e.g. 1024) while parked, then the golden state",
     )
     p.add_argument("--gaps", action="store_true", help="device timeline per program (run with QMK_NO_POOL=1)")
     p.add_argument("--fill", action="store_true", help="--time-pos: random QSA caches up to it (timing only)")
