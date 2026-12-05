@@ -1,4 +1,4 @@
-STATUS: current item: served B=16 (zero-blocks warm fix -> serve_b16 -> prefix caching) for swe-short and the long evals | started at: 2026-12-05T05:56Z | next item: prefill GDN TF32 state fix (32K accuracy), B=32 row defect (rows32o), gpqa198/swe100 at ~11:46Z | decode DRAM util @ b1 ctx32768: 0.30 (t77, random keys)
+STATUS: current item: served B=8/16 determinism (MoE IDDEAL fix 08b0a65801c validated -> served checks -> GO by 10:30Z) | started at: 2026-12-05T07:35Z | next item: gpqa198 at 11:46Z (B=8 if GO else B=1), prefill GDN fp32-state fix (pf_gdn8), B=32 uninitialized-L1 defect (poison32) | decode DRAM util @ b1 ctx32768: 0.30 (t77, random keys)
 
 # Qwen4-35B-A3B on QB2 (1x4 Blackhole, TP=4)
 
