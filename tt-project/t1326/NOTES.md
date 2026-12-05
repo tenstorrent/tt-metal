@@ -49,3 +49,11 @@ t813 and t958 (superseded), open tasks 890, 901, 915, 923-926. Tasks 1100 and hi
 - Links: `links.tsv` (every symlink in the data folder to depth 7). Open files: `open-now.txt` (/proc fd, cwd and maps
   of all processes at 05:29 PST: only t1124/venv-ref, t1306/cpu, t1324, t1257/jit-main, t1321/tmp, t1106/ref).
 - Reflink source: `t1209/extents1209.sh <t940 leaf> <sulphur leaf>` (read-only).
+
+## State at the hand-off
+- 05:42 PST: the folder reads 1104 G (tasks running beside this one keep writing; 196 G under the refusal).
+- `links.tsv` (3.7 MB), `tasks-all.txt` and `entries-fasth3.txt` (the ledger read of step 0) are on disk in this folder,
+  not committed: all three can be read again from the box.
+- Next room, if the folder nears the refusal again (each needs the coordinator's word, see the table):
+  t1060/dit_cache 115 G (named only by scripts of finished tasks numbered 1100 and higher), t940/jit and trees 5.4 G,
+  t1029/jit 13 G, t1094/jit 6 G; then the step 3 class (clips' frames and dumps, about 60 G in finished tasks below 1100).
