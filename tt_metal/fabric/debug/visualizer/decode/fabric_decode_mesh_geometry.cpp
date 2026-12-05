@@ -2,20 +2,16 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_route_view.hpp"
+#include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_mesh_geometry.hpp"
 
 #include <algorithm>
 #include <array>
 #include <bit>
 #include <string>
-#include <string_view>
-#include <utility>
-#include <variant>
 
 #include <fmt/format.h>
 #include <tt_stl/assert.hpp>
 
-#include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_fields.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_paths.hpp"
 
 namespace tt::tt_fabric::decode {
@@ -25,13 +21,13 @@ namespace {
 constexpr std::array<eth_chan_directions, 4> k_cardinal_directions{
     eth_chan_directions::EAST, eth_chan_directions::WEST, eth_chan_directions::NORTH, eth_chan_directions::SOUTH};
 
-// The index of `coord` in RouteMesh::chip_by_coord.
-size_t get_coord_index(const RouteMesh& mesh, MeshCoord coord) {
+// The index of `coord` in MeshGrid::chip_by_coord.
+size_t get_coord_index(const MeshGrid& mesh, MeshCoord coord) {
     return (size_t{coord.y} * mesh.num_columns) + coord.x;
 }
 
 // The cardinal directions that step from `coord` to another coordinate of `mesh`, one bit per direction.
-uint8_t find_step_directions(const RouteMesh& mesh, MeshCoord coord) {
+uint8_t find_step_directions(const MeshGrid& mesh, MeshCoord coord) {
     uint8_t directions = 0;
     for (const eth_chan_directions direction : k_cardinal_directions) {
         if (step_mesh_coord(mesh, coord, direction).has_value()) {
@@ -42,13 +38,13 @@ uint8_t find_step_directions(const RouteMesh& mesh, MeshCoord coord) {
 }
 
 // The mesh's shape and torus, with every chip the manifest lists placed at its mesh_coord.
-RouteMesh describe_route_mesh(const manifest::Mesh& mesh) {
+MeshGrid describe_mesh_grid(const manifest::Mesh& mesh) {
     TT_FATAL(
         mesh.shape.size() == 2,
         "Fabric decode: mesh {} has a {}-dimensional shape; routes are walked on 2D meshes",
         *mesh.mesh_id.value,
         mesh.shape.size());
-    RouteMesh out{
+    MeshGrid out{
         .mesh_id = mesh.mesh_id.value,
         .num_rows = mesh.shape[0],
         .num_columns = mesh.shape[1],
@@ -83,59 +79,6 @@ RouteMesh describe_route_mesh(const manifest::Mesh& mesh) {
     return out;
 }
 
-// The value `read_erisc_value` reads for each ERISC that runs receiver `channel`, which they must agree on. Null when
-// no ERISC runs it.
-template <typename ReadEriscValue>
-auto read_receiver_value(
-    const manifest::ReceiverChannel& channel,
-    std::string_view path,
-    std::string_view what,
-    const ReadEriscValue& read_erisc_value) -> std::optional<decltype(read_erisc_value(uint32_t{}))> {
-    std::optional<decltype(read_erisc_value(uint32_t{}))> value;
-    for (const uint32_t erisc : channel.serviced_by_eriscs) {
-        auto erisc_value = read_erisc_value(erisc);
-        TT_FATAL(
-            !value.has_value() || *value == erisc_value,
-            "Fabric decode: receiver channel {}'s ERISCs give it different {}",
-            path,
-            what);
-        value = std::move(erisc_value);
-    }
-    return value;
-}
-
-RouteReceiver describe_route_receiver(const manifest::ReceiverChannel& channel, std::string_view path) {
-    const std::optional<std::optional<uint32_t>> forwards_on =
-        read_receiver_value(channel, path, "forwarding VCs", [&](uint32_t erisc) {
-            return erisc < channel.forwards_on_vc.size() ? channel.forwards_on_vc[erisc] : std::nullopt;
-        });
-    const std::optional<bool> intermesh_ingress =
-        read_receiver_value(channel, path, "intermesh_ingress values", [&](uint32_t erisc) {
-            // Fed only on 2D fabric: false in 1D, and on an ERISC with no fields.
-            return erisc < channel.fields.size() && channel.fields[erisc].intermesh_ingress.value_or(false);
-        });
-    return RouteReceiver{
-        .forwards_on = forwards_on.value_or(std::nullopt), .intermesh_ingress = intermesh_ingress.value_or(false)};
-}
-
-RouteRouter describe_route_router(const manifest::RouterRef& ref, const manifest::Router& router) {
-    const std::string path = manifest::router_path(ref);
-    RouteRouter out{
-        .ref = ref,
-        .facing = find_router_facing(router),
-        .peer = router.link.peer,
-        .is_intermesh = router.link.edge_capability == EdgeCapability::INTERMESH,
-    };
-    for (uint32_t vc = 0; vc < router.channels.receivers.size(); ++vc) {
-        std::vector<RouteReceiver>& receivers = out.receivers.emplace_back();
-        for (uint32_t channel = 0; channel < router.channels.receivers[vc].size(); ++channel) {
-            const std::string channel_path = fmt::format("{}/channels/receivers/vc{}/ch{}", path, vc, channel);
-            receivers.push_back(describe_route_receiver(router.channels.receivers[vc][channel], channel_path));
-        }
-    }
-    return out;
-}
-
 }  // namespace
 
 eth_chan_directions find_router_facing(const manifest::Router& router) {
@@ -153,7 +96,7 @@ eth_chan_directions get_opposite_direction(eth_chan_directions direction) {
     }
 }
 
-std::optional<MeshCoord> step_mesh_coord(const RouteMesh& mesh, MeshCoord coord, eth_chan_directions direction) {
+std::optional<MeshCoord> step_mesh_coord(const MeshGrid& mesh, MeshCoord coord, eth_chan_directions direction) {
     const bool along_y = direction == eth_chan_directions::NORTH || direction == eth_chan_directions::SOUTH;
     const bool along_x = direction == eth_chan_directions::EAST || direction == eth_chan_directions::WEST;
     if (!along_y && !along_x) {
@@ -187,9 +130,9 @@ std::optional<MeshCoord> step_mesh_coord(const RouteMesh& mesh, MeshCoord coord,
     return along_y ? MeshCoord{.y = next, .x = coord.x} : MeshCoord{.y = coord.y, .x = next};
 }
 
-RouteView::RouteView(const manifest::ManifestFacts& facts) {
+MeshGeometry::MeshGeometry(const manifest::ManifestFacts& facts) {
     for (const manifest::Mesh& mesh : facts.meshes) {
-        meshes_.push_back(describe_route_mesh(mesh));
+        meshes_.push_back(describe_mesh_grid(mesh));
         for (const manifest::Chip& chip : mesh.chips) {
             const FabricNodeId node = manifest::get_fabric_node_id(mesh, chip);
             coord_by_chip_.emplace(node, MeshCoord{.y = chip.mesh_coord[0], .x = chip.mesh_coord[1]});
@@ -199,35 +142,24 @@ RouteView::RouteView(const manifest::ManifestFacts& facts) {
             }
             for (const manifest::Router& router : chip.local->routers) {
                 const manifest::RouterRef ref{.node = node, .key = router.key.value};
-                const size_t index = routers_.size();
-                const RouteRouter& route_router = routers_.emplace_back(describe_route_router(ref, router));
-                router_by_key_.emplace(std::tuple{ref.node, ref.key.direction, ref.key.routing_plane}, index);
-                const bool facing_is_new =
-                    router_by_facing_.emplace(std::tuple{ref.node, ref.key.routing_plane, route_router.facing}, index)
-                        .second;
-                TT_FATAL(
-                    facing_is_new,
-                    "Fabric decode: two routers of chip {} on routing plane {} face the same way, as {} does",
-                    manifest::chip_path(ref.node),
-                    ref.key.routing_plane,
-                    manifest::router_path(ref));
+                router_by_side_.emplace(std::tuple{node, ref.key.routing_plane, find_router_facing(router)}, ref);
             }
         }
     }
 }
 
-const RouteMesh* RouteView::find_mesh(MeshId mesh_id) const {
-    const auto mesh = std::ranges::find(meshes_, mesh_id, &RouteMesh::mesh_id);
+const MeshGrid* MeshGeometry::find_mesh(MeshId mesh_id) const {
+    const auto mesh = std::ranges::find(meshes_, mesh_id, &MeshGrid::mesh_id);
     return mesh == meshes_.end() ? nullptr : &*mesh;
 }
 
-std::optional<MeshCoord> RouteView::find_chip_coord(FabricNodeId chip) const {
+std::optional<MeshCoord> MeshGeometry::find_chip_coord(FabricNodeId chip) const {
     const auto coord = coord_by_chip_.find(chip);
     return coord == coord_by_chip_.end() ? std::nullopt : std::optional(coord->second);
 }
 
-std::optional<FabricNodeId> RouteView::find_chip_at(MeshId mesh_id, MeshCoord coord) const {
-    const RouteMesh* mesh = find_mesh(mesh_id);
+std::optional<FabricNodeId> MeshGeometry::find_chip_at(MeshId mesh_id, MeshCoord coord) const {
+    const MeshGrid* mesh = find_mesh(mesh_id);
     if (mesh == nullptr || coord.y >= mesh->num_rows || coord.x >= mesh->num_columns) {
         return std::nullopt;
     }
@@ -235,8 +167,8 @@ std::optional<FabricNodeId> RouteView::find_chip_at(MeshId mesh_id, MeshCoord co
     return chip_id.has_value() ? std::optional(FabricNodeId(mesh_id, *chip_id)) : std::nullopt;
 }
 
-std::optional<FabricNodeId> RouteView::find_next_chip(FabricNodeId chip, eth_chan_directions direction) const {
-    const RouteMesh* mesh = find_mesh(chip.mesh_id);
+std::optional<FabricNodeId> MeshGeometry::find_next_chip(FabricNodeId chip, eth_chan_directions direction) const {
+    const MeshGrid* mesh = find_mesh(chip.mesh_id);
     const std::optional<MeshCoord> coord = find_chip_coord(chip);
     if (mesh == nullptr || !coord.has_value()) {
         return std::nullopt;
@@ -245,7 +177,7 @@ std::optional<FabricNodeId> RouteView::find_next_chip(FabricNodeId chip, eth_cha
     return next.has_value() ? find_chip_at(chip.mesh_id, *next) : std::nullopt;
 }
 
-uint8_t RouteView::find_neighbor_directions(FabricNodeId chip) const {
+uint8_t MeshGeometry::find_neighbor_directions(FabricNodeId chip) const {
     uint8_t directions = 0;
     for (const eth_chan_directions direction : k_cardinal_directions) {
         if (find_next_chip(chip, direction).has_value()) {
@@ -255,15 +187,10 @@ uint8_t RouteView::find_neighbor_directions(FabricNodeId chip) const {
     return directions;
 }
 
-const RouteRouter* RouteView::find_router(const manifest::RouterRef& ref) const {
-    const auto index = router_by_key_.find(std::tuple{ref.node, ref.key.direction, ref.key.routing_plane});
-    return index == router_by_key_.end() ? nullptr : &routers_[index->second];
-}
-
-const RouteRouter* RouteView::find_receiving_router(
+std::optional<manifest::RouterRef> MeshGeometry::find_receiving_router(
     FabricNodeId chip, routing_plane_id_t routing_plane, eth_chan_directions facing) const {
-    const auto index = router_by_facing_.find(std::tuple{chip, routing_plane, facing});
-    return index == router_by_facing_.end() ? nullptr : &routers_[index->second];
+    const auto router = router_by_side_.find(std::tuple{chip, routing_plane, facing});
+    return router == router_by_side_.end() ? std::nullopt : std::optional(router->second);
 }
 
 }  // namespace tt::tt_fabric::decode

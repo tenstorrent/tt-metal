@@ -1,0 +1,65 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+//
+// SPDX-License-Identifier: Apache-2.0
+
+// The router stage: one router decoded from its capture in one walk of its regions. Each region is read as its type,
+// written as its `decoded`, counted in the router's coverage, and checked for the findings a region can have. Then the
+// router's analyses: activity and directions.
+
+#pragma once
+
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <vector>
+
+#include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_activity.hpp"
+#include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_capture.hpp"
+#include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_findings.hpp"
+#include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_interpret.hpp"
+#include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_router_analysis.hpp"
+#include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_model.hpp"
+
+namespace tt::tt_fabric::decode {
+
+// One region's `decoded` (make_decoded_region_json), and where it goes below its router's node.
+struct DecodedRegion {
+    // for_each_router_region's path, such as "fields/erisc0/edm_status".
+    std::string path;
+    json decoded;
+};
+
+// One arch area's `decoded` on one router core. The decoded file gives each router an l1_areas node, at the arch
+// block's keys, for it.
+struct DecodedArchArea {
+    // for_each_arch_area's name, such as "heartbeat".
+    std::string name;
+    json decoded;
+};
+
+// One router, decoded: only its own results. What needs other routers too is the rank's (DecodedRank).
+struct DecodedRouter {
+    manifest::RouterRef ref;
+    // Such as "M0/C7/E0".
+    std::string path;
+    // The router's manifest entry, in the facts the rank was decoded from.
+    const manifest::Router* router = nullptr;
+    // In for_each_router_region's order.
+    std::vector<DecodedRegion> regions;
+    // In for_each_arch_area's order.
+    std::vector<DecodedArchArea> arch_areas;
+    CaptureCoverage capture;
+    // Null when capture read nothing of the router. A router whose full read failed has one from its rounds.
+    std::optional<RouterActivityVerdict> activity;
+    // Null in 1D.
+    std::optional<std::vector<VcDirections>> directions;
+    // What decode found about the router: what capture recorded, then its regions', then its directions'. decode_rank
+    // moves them into the rank's findings.
+    std::vector<Finding> findings;
+};
+
+// Decodes one router from its capture: every region's and arch area's `decoded`, its coverage, its activity and
+// directions, and its findings. `rank` is the rank the capture's router is from.
+DecodedRouter decode_router(const RouterCapture& capture, const RankContext& rank);
+
+}  // namespace tt::tt_fabric::decode
