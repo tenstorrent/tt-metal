@@ -6067,8 +6067,13 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   the routes do not explain it (every column-0 reader's NoC1 responses cross the same column-0 / column-9 links; sums
   of hops 132-148 and the largest link sharing 20-24 flows for every row, `isr7` route table in the round-7 report).
   Physical row 11's lab advantage (90 vs 105-112 cycles per page, all rows reading) is not explained by its routes
-  either. Not priced; the arbitration at the doors / column merges under ff2's lockstep bank walk (every row's page
-  m Kt + k hits bank k % 8 at the same time, Kt % 8 = 0) is the next thing to probe.
+  either. Bank phase probe (exabox 258379, a08u02, same plan, both orders; kernel mod in isr7_probe.py: the in0 sender
+  walks its block's k from a per-row offset, same pages and CB contents): lockstep 410.82 / 410.72 us, row-staggered
+  (offset = NoC0 y % 8) 409.36 / 409.55, hashed phase 409.47 / 409.20 (-0.3 %); the block's column aggregate 118-119
+  -> 124-128 B/clk (hashed 114-126), but the row-dependent shares remain (cycles per page, rows 2 .. 11: lockstep 60-69
+  / 79-96 / 41, staggered 78-91 / 91-106 / 57-60): row 11 first, rows 2-4 next, rows 5-10 last, as before. So the
+  lockstep bank walk is not the mechanism. ISR-7e stays open (coordinator's call: a 0.5 % pick inside the band); the
+  staggered walk is not landed (no first-principles account of its 0.3 %).
 - **ISR-7b: the reload's own price.** In situ the fp32 reload costs 5.2 k / 13.7 k / 13.4 k cycles at 24 / 70 / 78
   tiles vs RELOAD_PTS' 3.2 k / 10.4 k / 11.6 k (lab points, MEAS_cp s4; above 32 tiles extrapolated), and the regular
   blocks are 3-4 % over; the bf16 reload is priced as fp32 - 113 per tile, so both formats carry the same absolute
