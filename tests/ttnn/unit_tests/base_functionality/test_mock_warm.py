@@ -69,16 +69,3 @@ def test_without_a_mock_the_failing_test_still_fails(tmp_path):
     assert result.returncode == 1, result.stdout[-3000:] + result.stderr[-3000:]
     assert "MOCK_WARM: inert" in result.stdout
     assert "1 failed" in result.stdout
-
-
-def test_the_driver_is_inert_with_fail_fast(tmp_path):
-    """With -x the real run may stop at its first failure, so the driver warms nothing (no capture, no warm)."""
-    (tmp_path / "pytest.ini").write_text("[pytest]\n")
-    (tmp_path / "test_passing.py").write_text("def test_passes():\n    pass\n")
-    env = dict(os.environ)
-    env.pop("TT_METAL_MOCK_CLUSTER_DESC_PATH", None)
-    command = [sys.executable, "-m", "pytest", str(tmp_path / "test_passing.py"), "-c", str(tmp_path / "pytest.ini")]
-    command += ["-p", "tests.plugins.mock_warm_driver", "-p", "no:cacheprovider", "-x"]
-    result = subprocess.run(command, cwd=REPO, env=env, capture_output=True, text=True, timeout=600)
-    assert result.returncode == 0, result.stdout[-3000:] + result.stderr[-3000:]
-    assert "MOCK_WARM_DRIVER: inert (-x / --maxfail" in result.stdout

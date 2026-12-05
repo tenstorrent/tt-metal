@@ -27,8 +27,7 @@ Options:
   --mock-warm-timeout=<s>        limit of the warm's tests (default 1200 s); its batched build then runs to its end,
                                  unless the tests do not stop within STOP_GRACE_S
   --mock-warm-job-timeout=<min>  the CI job's own timeout: without --mock-warm-timeout the limit is a third of it
-Inert in a process that already runs on a mock, on a simulator, in a pytest-xdist worker, with --collect-only, and with
--x / --maxfail (a real run that stops at its first failures leaves most of the warm's kernels unused).
+Inert in a process that already runs on a mock, on a simulator, in a pytest-xdist worker, and with --collect-only.
 """
 
 import json
@@ -90,8 +89,6 @@ def _inert_reason(config):
         return "pytest-xdist worker"
     if config.option.collectonly:
         return "--collect-only"
-    if config.option.maxfail:
-        return "-x / --maxfail: the real run may stop before the tests the warm builds for"
     return None
 
 
