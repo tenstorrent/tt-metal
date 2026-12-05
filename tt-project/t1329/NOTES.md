@@ -74,3 +74,5 @@ Bucket reads (records: task 1249 job 474 rows-v1ts.txt, task 1316 job 720):
 - Landed 07:36 PST 12-05: origin/ltx-rt a7d5d4bbed62..c03c0c2ef67d (ab1329921b92 keyframes in one encoder pass,
   c03c0c2ef67d refine noise beside the first pass). Landed note posted; notes to sulphur 75a7fd9e39477be2 (ab1329921b92,
   with the question on the traced sound decode) and 2fda3972184af264 (c03c0c2ef67d). Left: result.json of the run, receipt o497.
+
+- 07:58 PST 12-05: hand-off written (result.json of run 4853), receipt o497 recorded; a dated section with job 755's measured rows appended to /home/smarton/fasth3/private/stream-cuts/LIST.txt (copy before: ~/fasth3/data/t1329/notes/LIST.before-t1329.txt). Left: nothing in this task; follow-up: trace the learned upscaler.
