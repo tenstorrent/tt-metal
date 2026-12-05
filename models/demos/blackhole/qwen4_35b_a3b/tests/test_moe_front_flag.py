@@ -12,21 +12,21 @@ SET = lambda mp, **kv: [
 ]  # noqa: E731
 
 
-def test_default_is_front_on_r1_off(monkeypatch):
+def test_default_is_front_on_r1_on(monkeypatch):
     SET(monkeypatch, **{F.ENV: None, F.ENV + "_KEEP_STOCK": None, F.ENV_R1: None})
     o = F.block_opts()
-    assert F.enabled() and not F.r1_enabled() and o.fused_front and not o.r1 and not o.front_keep_stock
+    assert F.enabled() and F.r1_enabled() and o.fused_front and o.r1 and not o.front_keep_stock
 
 
 def test_flags_off_is_the_stock_block(monkeypatch):
-    SET(monkeypatch, **{F.ENV: "0", F.ENV_R1: None})
+    SET(monkeypatch, **{F.ENV: "0", F.ENV_R1: "0"})
     o = F.block_opts()
     assert not (F.enabled() or F.r1_enabled() or o.fused_front or o.r1)
     assert F.experts_fidelity("HiFi4") == "HiFi4"
 
 
 def test_front_on_is_fp32_front_without_the_stock_weights(monkeypatch):
-    SET(monkeypatch, **{F.ENV: "1", F.ENV + "_KEEP_STOCK": None, F.ENV_R1: None})
+    SET(monkeypatch, **{F.ENV: "1", F.ENV + "_KEEP_STOCK": None, F.ENV_R1: "0"})
     o = F.block_opts()
     assert o.fused_front and o.front_partial == "fp32" and not o.front_keep_stock and not o.r1
     SET(monkeypatch, **{F.ENV + "_KEEP_STOCK": "1"})

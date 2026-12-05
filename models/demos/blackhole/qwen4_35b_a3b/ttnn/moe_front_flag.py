@@ -37,7 +37,7 @@ def enabled() -> bool:
 
 
 def r1_enabled() -> bool:
-    return os.environ.get(ENV_R1, "0") == "1"
+    return os.environ.get(ENV_R1, "1") == "1"  # coordinator: R1 default ON (D-25); QWEN4_EXPERTS_R1=0 = stock tail
 
 
 def experts_fidelity(requested: str) -> str:
