@@ -388,7 +388,8 @@ def run(args):
                 kls.append(max(kl))
                 print(f"   head: top1 {top1[:4]} golden {int(gl.argmax())} next_token {int(fin['next_token'][t])}; "
                       f"KL(fp32 || dev) max over rows {max(kl):.4g}", flush=True)  # fmt: skip
-                ok &= all(v == int(gl.argmax()) for v in top1)
+                if not args.fill:  # --fill: the cache past P is random keys, so the golden does not apply
+                    ok &= all(v == int(gl.argmax()) for v in top1)
                 dm = 0.0  # each chip holds its own vocabulary slice: no cross-chip equality to check
             else:
                 out = ds.stream.get(0)
@@ -400,7 +401,12 @@ def run(args):
             print(f"t={t} {'trace' if traced else 'host '}: {'logits' if args.head else 'stream'} after layer {layers[-1]}: err {m[0]:.4g} pcc "
                   f"{m[1]:.6f} gain {m[2]:.5f} | chips differ {dm:.3g}", flush=True)  # fmt: skip
             ok &= dm == 0  # NaN compares unequal: fails
-        ok &= worst[1] > args.min_pcc
+            ok &= bool(torch.isfinite(out).all())  # also under --fill (no golden there)
+        if args.fill:
+            print("golden: not compared (--fill: random QSA caches past the prefill); checks kept: finite, chips agree",
+                  flush=True)  # fmt: skip
+        else:
+            ok &= worst[1] > args.min_pcc
         res.update(worst_err=worst[0], worst_pcc=worst[1], worst_gain_dev=worst[2])
         if kls:
             res.update(kl=kls)
