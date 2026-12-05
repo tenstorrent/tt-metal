@@ -246,6 +246,12 @@ class GdnShard:
 
 
 # ------------------------------------------------------------------------------------------------ MoE (one TP4 / EP4 shard)
+# B5-RINGLITE: ``moe_compute`` reads page ``linearized mesh coordinate`` of the expert mapping tensor and keeps the experts whose entry == that
+# coordinate, so on a mesh of N devices the tensor is ``[N, experts]`` (one page per device) with the owner's coordinate (any other value
+# elsewhere); the 1x1 form ``[1, experts]`` with 0 = local only works for device 0.  ``ttnn/mesh_slices.py`` sets this to a ``geo -> tensor`` function.
+EXPERT_MAPPING = None
+
+
 class FileExperts(es.StockExperts):
     """``StockExperts`` whose packed bfp4 weights are the converter files (``to_device`` of the host tensors, no repack).
 
@@ -276,6 +282,10 @@ class FileExperts(es.StockExperts):
         self.tt_w2 = ttnn.to_device(unit.host("experts_w2", chip), mesh, memory_config=w2_cfg)
         mapping = torch.ones(1, geo.global_experts, dtype=torch.int32)
         mapping[0, geo.local_lo : geo.local_lo + e] = 0
+        if (
+            EXPERT_MAPPING is not None
+        ):  # a multi-device mesh (b5-ringlite): one mapping page per device, see ``EXPERT_MAPPING``
+            mapping = EXPERT_MAPPING(geo)
         self.mapping = ttnn.from_torch(
             mapping, dtype=ttnn.uint16, layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh, memory_config=DRAM, mesh_mapper=rep
         )

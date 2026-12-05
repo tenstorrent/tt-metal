@@ -29,7 +29,18 @@ import dataclasses
 import gc
 from typing import Callable, Sequence
 
+import torch
+
 import ttnn
+
+
+def layer_impl():
+    """The module whose ``FileExperts`` builds the experts (ttnn/layer.py, via the model factory's loader)."""
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn import gdn_p3, model_build
+
+    gdn_p3.configure()  # the layer module imports gdn_step: the p3 preset has to be selected first (same as default_layer_factory)
+
+    return model_build.layer_impl()
 
 
 class UploadMismatch(RuntimeError):
@@ -43,7 +54,7 @@ def _sig(host, mc) -> tuple:
 class MeshSlices:
     """Record / replay of the host -> device uploads of per-slice builds on one mesh (see the module docstring)."""
 
-    def __init__(self, mesh, chips: Sequence[int]):
+    def __init__(self, mesh, chips: Sequence[int], topology=None):
         self.mesh, self.chips = mesh, tuple(int(c) for c in chips)
         if len(self.chips) != int(mesh.get_num_devices()):
             raise ValueError(f"{len(self.chips)} slices for a mesh of {mesh.get_num_devices()} devices")
@@ -54,12 +65,14 @@ class MeshSlices:
         self.stats = dict(uploads=0, passthrough=0)
         self._o_from_torch = self._o_to_device = None
         # the topology label a replicated upload carries (so the sharded uploads are indistinguishable for the stamping helpers)
-        probe = ttnn.from_torch(
-            __import__("torch").zeros(1, 1, 32, 32), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh,
-            mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
-        )  # fmt: skip
-        self.topology = probe.tensor_topology()
-        del probe
+        if topology is None:
+            probe = ttnn.from_torch(
+                torch.zeros(1, 1, 32, 32), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh,
+                mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
+            )  # fmt: skip
+            topology = probe.tensor_topology()
+            del probe
+        self.topology = topology
 
     # ---- patching ---------------------------------------------------------------------------------------------------------
     def install(self):
@@ -72,25 +85,42 @@ class MeshSlices:
         self._o_from_torch, self._o_to_device = ttnn.from_torch, ttnn.to_device
         ttnn.from_torch, ttnn.to_device = self._from_torch, self._to_device
         if len(self.chips) > 1:
-            et.PER_DEVICE_LOCAL_LO = [es.Geo.from_config(CFG, ep=4, chip=c).local_lo for c in self.chips]
+            los = [es.Geo.from_config(CFG, ep=4, chip=c).local_lo for c in self.chips]
+            et.PER_DEVICE_LOCAL_LO = los
+            n = len(self.chips)
+
+            def expert_mapping(
+                geo,
+            ):  # [N, E] int32: page r (read by device r) holds the owner coordinate of this device's experts
+                m = torch.full((n, geo.global_experts), 255, dtype=torch.int32)
+                m[:, geo.local_lo : geo.local_lo + geo.local_experts] = los.index(geo.local_lo)
+                return m
+
+            layer_impl().EXPERT_MAPPING = expert_mapping
             # gr_read.noc_map reads its probe with a plain to_torch (no composer: fails on a mesh); qsa_gr_read.noc_map is the same probe with a
             # per-device read and a cross-device equality check: the maps are identical (S1b), reuse it.
             gr_read._NOC_MAPS[id(self.mesh)] = qsa_gr_read.noc_map(self.mesh)
         return self
 
     def uninstall(self):
-        from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import experts_tail as et
-
+        """Restore ttnn.from_torch / to_device. The per-device experts_tail programs stay (they are built at CALL time): ``reset_programs``."""
         if self._o_from_torch is not None:
             ttnn.from_torch, ttnn.to_device = self._o_from_torch, self._o_to_device
             self._o_from_torch = self._o_to_device = None
+
+    @staticmethod
+    def reset_programs():
+        from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import experts_tail as et
+
         et.PER_DEVICE_LOCAL_LO = None
+        layer_impl().EXPERT_MAPPING = None
 
     def __enter__(self):
         return self.install()
 
     def __exit__(self, *exc):
         self.uninstall()
+        self.reset_programs()
 
     # ---- the two patched entry points ---------------------------------------------------------------------------------------
     @staticmethod
