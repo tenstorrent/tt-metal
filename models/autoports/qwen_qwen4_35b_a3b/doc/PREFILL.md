@@ -254,7 +254,8 @@ Fused port measured (pf_gdnfused16b, 894b79e6c6f; Opts.gdn_fused, still opt-in):
 - Prefill speed (pf_gdnspeed18, test_prefill_speed, all calls fused vs phased): 32K (chunk 8192) 4.235 -> 4.107 s
   (7738 -> 7978 tok/s, FPU util 3.92% -> 4.05%; expected -0.23 s, got -0.13 s); 4K 0.604 -> 0.581 s (expected
   -0.04, got -0.023); 1K suffix at ctx 8192 0.449 -> 0.493 s (slower, as the crossover says; with min 3072 that call
-  stays phased). Flip (gdn_fused True + min 3072) in its own commit after swe100 launches.
+  stays phased). Flipped (gdn_fused True + min 3072) in its own commit, 8cf91218aed (swe100 pinned to 69ab8274e74;
+  QWEN4_PF_OPTS=gdn_fused=0 reverts); the first post-swe100 served_check runs on it (fail: revert first).
 - Gate design lesson: test_gdn_state_long's L0 bound (0.007) fails for the shipped phased path too (0.0101, bf16
   projections, PRECISION.md), so a new GDN path is gated on equality with the shipped path's numbers (fused vs phased),
   not on that absolute bound; the bound itself stays unchanged.
