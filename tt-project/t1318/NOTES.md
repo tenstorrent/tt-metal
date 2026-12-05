@@ -21,15 +21,30 @@ frames are gone.
 - blx04-submit.sh, chain1318.sh: submit and chain (copy of t1302's chain; task cap 4 jobs; one WAIT20 note a job).
 - Clips: /home/smarton/fasth3/data/t1318/out/v1t/<v1t-token>.yuv/.aud.npy/.json, renders.jsonl, progress.jsonl.
 
-## Jobs (times PST, 12-05)
-- chain a (ttp detach chain1318a, run 4803): job 716 submitted 02:58, behind ltx-host's job 715.
-- chain b (ttp detach chain1318b, run 4803): job 717 submitted 02:59, behind 716.
-- Chain state: a.state/a.log/a.results/a.ran/a.done (and b.*) in this folder; a.done holds the chain's exit (0 ok).
+## Jobs (times PST, 12-05; the cap of 4 is used up: no further job)
+- job 716 (began 03:01, exit 0, 444 s): the four 768x1344 cells, both arms, three seeds.
+- job 717 (exit 7 = the planned stop by the clock, 459 s): kept 768x768 10 s one pass; its 4 s and 8 s copies are in
+  out/v1t-job717/ (json and sound only; their frames were removed once job 721 was good).
+- job 719 (exit 0, 318 s): 768x768 10 s two-pass and 15 s both arms.
+- job 721 (began 03:33, exit 0, 217 s): 768x768 4 s and 8 s both arms (re-render).
+- Each job's log has one error-level line (mesh_partition ... already shards dim 0) in its first warm-up clip, no traceback.
+
+## Coordinator updates acted on
+- 02:45: sound line read by RULE-SHAPES-READING.txt (no run of 3 samples at full scale); cell sq768x768-8s added.
+- 03:17: one pass is served with unsharp=5:5:0.5 and two-pass is not: every one-pass row also measured sharpened
+  (rows/<cell>-s<seed>-sharp.json, pairs "...one-pass-sharpened-as-served..."); the table says where the result flips.
+- 03:38 (order o496): rows use t1253/measure1253.py (Y as stored, true units), not perframe.py or bands.py; perframe.py
+  as fixed is run on every export in one run as a cross-check (three-seeds/perframe.txt); tool hashes in the table.
+
+## State at 04:20 PST
+- All 48 rows and 24 sharpened rows are in /home/smarton/fasth3/data/t1318/rows; sheets in three-seeds/crops.
+- looks.json holds the seam and look read of all 8 cells (still sheets only; nobody watched a clip play).
+- post1318c (`post1318.sh all`, ttp detach, run 4803) was still running first.py and perframe.py on the exports.
+- Verdicts by the rule's letter: misses on p768x1344-4s (seed 43), p768x1344-5s (42, 43), sq768x768-15s (42, 43);
+  the other five cells pass on all three seeds, sq768x768-8s too (sound line by the reading).
 
 ## Next steps
-1. When a.done and b.done exist: read a.results and b.results; `ls /home/smarton/fasth3/data/t1318/out/v1t/*.json | wc -l`
-   must be 64 (48 timed + 16 warm-ups); any *.error file is a failed clip.
-2. Run post1318.sh (measure through harness/bin/fasth3-cpu): exports to
-   /home/smarton/fasth3/private/two-pass-shapes/three-seeds/clips, rows, pairs, crops, page, TABLE-3SEEDS.txt.
-3. Judge per RULE-SHAPES.txt per seed and in the mean; write the table, the page, the hand-off (result.json with
-   cells and the chat message), `ttp obligation receipt o497`.
+1. When state/runs/4803/post1318c.rc exists: `python3 -I t1318/table1318.py` (from tt-project/) writes
+   three-seeds/TABLE-3SEEDS.txt, pairs.html, rows-3seeds.json; it refuses while a look or recommendation is missing.
+2. tp-commit table1318.py, looks.json, NOTES.md; `ttp obligation receipt o497`; result.json with the 8 cells and the
+   chat message (no_push).

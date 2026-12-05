@@ -1,0 +1,199 @@
+{
+ "watched": "The worker of task 1318 (an AI) looked at still-frame sheets only: the last 8 frames of every clip of both arms on all three seeds (crops/<cell>-end3.png), the opening frames of p768x1344-4s and sq768x768-15s (-open3.png), the window sheets of p768x1344-5s and sq768x768-10s (-win3.png), the hair crops of p768x1344-5s (-hair3.png) and the enlarged end frames of p768x1344-4s seed 44. No person has watched any of these clips play and the worker did not play them: shimmer or flicker in motion is not judged by eye here, and the look entries say what the stills show.",
+ "cells": {
+  "p768x1344-4s": {
+   "recommendation": "keep on the list",
+   "note": "Misses on seed 43 by the luma line at frame 24 only (two passes -14.6, one pass -9.2 grey levels against the picture; 5.4 further, bound 2). Both arms are mid-pan from the sign to the shelves at that frame and show different views; at the last frame the same seed is 10.7 closer than one pass and its detail is above one pass at every frame. No fault of the two-pass picture seen on the stills. By the letter alone (a miss on a seed takes the shape off, as on the one-seed table) it would come off.",
+   "seeds": {
+    "42": {
+     "seam": false,
+     "text_still": false,
+     "leaves_still": false,
+     "look": "both arms clean on the last 8 frames; the arms pan from the sign to the shelves at different times, so later frames show different views"
+    },
+    "44": {
+     "seam": false,
+     "seam_note": "right columns above the inside p99: looked at enlarged over the last 8 frames (crops/p768x1344-4s-s44-end.png); the rabbit lies at the right edge of the two-pass frame, no column line: no seam",
+     "text_still": false,
+     "leaves_still": false,
+     "look": "both arms clean on the last 8 frames"
+    },
+    "43": {
+     "seam": false,
+     "text_still": false,
+     "leaves_still": false,
+     "look": "at frame 24 both arms are mid-pan; the two-pass frame shows a different part of the wall and shelves than the one-pass frame, which is where the luma line misses; no brightness fault seen on the frame"
+    }
+   }
+  },
+  "p768x1344-5s": {
+   "recommendation": "keep on the list",
+   "note": "Misses on two of three seeds by the letter. Seed 42: detail at frame 24 (hair x0.76, edge x0.83) while the two-pass frame is still 2.14 times the picture's hair detail: one pass is further into the pan to the shelves at that frame (its luma -17.8 against -7.3), a difference of view, no blur seen. Seed 43: luma 2.3 and 2.9 grey levels further at frames 24 and 123 (bound 2) while its detail is above one pass at every frame: the two-pass camera is further into the darker shelves. The three-seed mean passes. No fault of the two-pass picture seen on the stills. By the letter alone it would come off.",
+   "seeds": {
+    "42": {
+     "seam": false,
+     "text_still": false,
+     "leaves_still": false,
+     "look": "last 8 frames clean in both arms; at frame 24 the one-pass frame has pulled back to the shelves (more fine leaves) and the two-pass frame is nearer the start view: the detail miss at frame 24 is a difference of view, not blur seen on the frame"
+    },
+    "44": {
+     "seam": false,
+     "text_still": false,
+     "leaves_still": false,
+     "look": "both arms clean; similar sharpness on the hair crops at frame 8"
+    },
+    "43": {
+     "seam": false,
+     "text_still": false,
+     "leaves_still": false,
+     "look": "both arms clean on the last 8 frames and on the hair and window crops; views differ between the arms from frame 24 on"
+    }
+   }
+  },
+  "p768x1344-6s": {
+   "recommendation": "keep on the list",
+   "note": "Passes on all three seeds. Supporting figure, no bound: block shake is 7.0 times one pass on seed 43 and 2.8 times on seed 44; on seed 43 the one-pass clip barely moves (block step median 0.3 grey levels a frame against 4.4 for two passes), so the ratio compares a near-still clip with a moving one. Not judged by eye in motion.",
+   "seeds": {
+    "42": {
+     "seam": false,
+     "text_still": false,
+     "leaves_still": false,
+     "look": "both arms clean on the last 8 frames"
+    },
+    "44": {
+     "seam": false,
+     "text_still": false,
+     "leaves_still": false,
+     "look": "both arms clean on the last 8 frames"
+    },
+    "43": {
+     "seam": false,
+     "text_still": false,
+     "leaves_still": false,
+     "look": "both arms clean on the last 8 frames"
+    }
+   }
+  },
+  "p768x1344-8s": {
+   "recommendation": "keep on the list",
+   "note": "Passes on all three seeds (better on seed 42, same on 44 and 43). Supporting figure, no bound: block shake 3.4 times one pass on seed 44. Not judged by eye in motion.",
+   "seeds": {
+    "42": {
+     "seam": false,
+     "text_still": false,
+     "leaves_still": false,
+     "look": "both arms clean on the last 8 frames"
+    },
+    "44": {
+     "seam": false,
+     "text_still": false,
+     "leaves_still": false,
+     "look": "both arms clean on the last 8 frames"
+    },
+    "43": {
+     "seam": false,
+     "text_still": false,
+     "leaves_still": false,
+     "look": "both arms clean on the last 8 frames"
+    }
+   }
+  },
+  "sq768x768-10s": {
+   "recommendation": "keep on the list",
+   "note": "Passes on all three seeds: better in hair and edge detail on each.",
+   "seeds": {
+    "42": {
+     "seam": false,
+     "text_still": false,
+     "leaves_still": false,
+     "look": "both arms clean on the last 8 frames; camera and characters move under both windows"
+    },
+    "44": {
+     "seam": false,
+     "text_still": false,
+     "leaves_still": false,
+     "look": "both arms clean on the last 8 frames; camera and characters move under both windows"
+    },
+    "43": {
+     "seam": false,
+     "text_still": false,
+     "leaves_still": false,
+     "look": "both arms clean on the last 8 frames; camera and characters move under both windows"
+    }
+   }
+  },
+  "sq768x768-15s": {
+   "recommendation": "keep on the list",
+   "note": "Misses on two of three seeds by the letter. Seed 42: luma 3.9 grey levels further at frame 120 (bound 2): the one-pass clip still holds the sign view of the start picture there (hair detail 1.01 of the picture's, luma -2.9) while the two-pass clip has moved to the shelves (hair 1.84, luma -6.8): a difference of view. Seed 43: edge detail x0.83 and luma 2.3 further at frame 24, against a one-pass clip that has rewritten the sign to new sharp text at frames 24 and 120. On both seeds the one-pass clip is the one with a fault a viewer would name (text printed over the sign on seed 42 at frame 24, the sign rewritten on seed 43); the two-pass clips keep the sign as in the picture. The three-seed mean passes (better: hair detail). By the letter alone it would come off.",
+   "seeds": {
+    "42": {
+     "seam": false,
+     "text_still": false,
+     "leaves_still": false,
+     "look": "last 8 frames clean in both arms; the one-pass clip has garbled text printed over the sign at frame 24, the two-pass clip keeps the sign as in the picture"
+    },
+    "44": {
+     "seam": false,
+     "text_still": false,
+     "leaves_still": false,
+     "look": "both arms clean; one pass holds the sign view until frame 120, two passes has moved to the shelves by then"
+    },
+    "43": {
+     "seam": false,
+     "text_still": false,
+     "leaves_still": false,
+     "look": "last 8 frames clean in both arms; the one-pass clip shows the sign rewritten to new text at frames 24 and 120, the two-pass clip keeps the sign at frame 24 and has moved to the shelves by frame 120"
+    }
+   }
+  },
+  "sq768x768-4s": {
+   "recommendation": "keep on the list",
+   "note": "Passes on all three seeds: better in hair and edge detail on each (hair x1.34 to x1.48), luma closer to the picture or level. It costs more than twice the one pass's time (mean 6.40 against 2.92 s); the two-pass seconds spread from 5.70 to 7.15 over the seeds under the host's load.",
+   "seeds": {
+    "42": {
+     "seam": false,
+     "text_still": false,
+     "leaves_still": false,
+     "look": "both arms clean on the last 8 frames; mouths and ears move from frame to frame"
+    },
+    "44": {
+     "seam": false,
+     "text_still": false,
+     "leaves_still": false,
+     "look": "both arms clean on the last 8 frames"
+    },
+    "43": {
+     "seam": false,
+     "text_still": false,
+     "leaves_still": false,
+     "look": "both arms clean on the last 8 frames"
+    }
+   }
+  },
+  "sq768x768-8s": {
+   "recommendation": "add to the list",
+   "note": "Passes on all three seeds: hair and edge detail above one pass at frames 8, 24 and 191 on every seed, luma never more than 1.9 grey levels further. The sound line passes by the reading of RULE-SHAPES-READING.txt: seed 44's two-pass sound has one single sample at full scale in each channel (no run of 3); seeds 42 and 43 have none. Supporting figure only: block shake 4.7 times the one pass's on seed 43.",
+   "seeds": {
+    "42": {
+     "seam": false,
+     "text_still": false,
+     "leaves_still": false,
+     "look": "last 8 frames (f184-f191) on the end sheet: no band, line, frozen or repeated frame, flash or garbage in either arm"
+    },
+    "44": {
+     "seam": false,
+     "seam_note": "flag 'right columns above the inside p99' looked at on the end sheet: the rabbit sits at the right edge, no vertical line or band",
+     "text_still": false,
+     "leaves_still": false,
+     "look": "last 8 frames (f184-f191) on the end sheet: no band, line, frozen or repeated frame, flash or garbage in either arm"
+    },
+    "43": {
+     "seam": false,
+     "text_still": false,
+     "leaves_still": false,
+     "look": "last 8 frames (f184-f191) on the end sheet: no band, line, frozen or repeated frame, flash or garbage in either arm"
+    }
+   }
+  }
+ }
+}
