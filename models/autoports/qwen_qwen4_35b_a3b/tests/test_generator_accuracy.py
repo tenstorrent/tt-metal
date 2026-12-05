@@ -190,6 +190,8 @@ def main():
                     help="decode: the prompt context is built by teacher-forced decode after a --build-p0 prefill "
                     "(B 1; the long-context discriminator: decode-built vs prefill-built state)")  # fmt: skip
     ap.add_argument("--build-p0", type=int, default=16)
+    ap.add_argument("--record-range", type=int, nargs=2, default=None, help="long case: also record every position in "
+                    "[A, B) (host logits there; for scoring against a full-position reference)")  # fmt: skip
     ap.add_argument("--dump-only", action="store_true", help="stop each case after its --dump-state (no scoring)")
     ap.add_argument("--dump-at", type=int, default=None, help="long case: prompt p0 = P (state after tokens 0 .. P - 1 "
                     "with --dump-state), and stop after the decode step at P (its logits recorded = position P)")  # fmt: skip
@@ -227,6 +229,10 @@ def main():
                 ext = (i // len(cases)) * a.stride if B > 1 else 0
                 # host RAM: the first row of a case records every position, the others every 16th (+ their prefill's)
                 rows[i] = Row(c, ids, pos, min(p0 + ext, len(ids) - 2), alloc, sub=1 if i < len(cases) else 16)
+            if a.record_range:
+                for r in rows.values():
+                    if r.case == "long":
+                        r.want |= set(range(*a.record_range))
             run_batch(
                 gen,
                 B,
