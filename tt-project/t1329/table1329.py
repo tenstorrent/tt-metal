@@ -49,6 +49,19 @@ def row(r):
             out["later refine forward"] = st.mean(steps[small + 1 :])
     if ends:
         out["after the last forward"] = r["render_s"] - ends[-1]
+    waits = [w for w in r.get("waits") or [] if w[3] == "MainThread"]
+    if waits and ends:  # the request thread inside the denoise window: in trace replay calls, in device syncs, outside both
+        t0, n = r["to_denoise_s"], len(ends)
+        inside = [w for w in waits if t0 <= w[1] < ends[-1]]
+        for kind in ("trace", "sync"):
+            out[f"denoise window, per forward: in {kind} calls"] = sum(w[2] for w in inside if w[0] == kind) / n
+            out[f"denoise window, per forward: {kind} calls"] = sum(w[0] == kind for w in inside) / n
+        out["denoise window, per forward: host outside both"] = (ends[-1] - t0 - sum(w[2] for w in inside)) / n
+        after = [w for w in waits if w[1] >= ends[-1]]
+        out["after the last forward: in trace calls"] = sum(w[2] for w in after if w[0] == "trace")
+        out["after the last forward: in sync calls"] = sum(w[2] for w in after if w[0] == "sync")
+        before = [w for w in waits if w[1] < t0]
+        out["before the first forward: in trace + sync calls"] = sum(w[2] for w in before)
     for k in DECODE:
         v = (r.get("decode_profile") or {}).get(k)
         if isinstance(v, (int, float)):

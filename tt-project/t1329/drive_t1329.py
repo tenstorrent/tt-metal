@@ -256,9 +256,10 @@ def test_t1329(mesh_device):
     })  # fmt: skip
     assert weights == getattr(policy, FILES[MODEL]), weights
 
-    req, held, clock, draws, calls, first = {}, {}, {"t0": 0.0}, [], [], {}
+    req, held, clock, draws, calls, first, waits = {}, {}, {"t0": 0.0}, [], [], {}, []
     build0, draw0, dense0 = pipeline._build_schedulers, pm.draw_request_latents, pipeline._is_sol_dense_step
     decode0, capture0 = pipeline._decode_video, ttnn.begin_trace_capture
+    waits0 = {"sync": ttnn.synchronize_device, "trace": ttnn.execute_trace}
     refine0 = pipeline._refine_schedulers
 
     def refine():
@@ -286,6 +287,20 @@ def test_t1329(mesh_device):
                 "video": hashlib.sha256(out[1].float().numpy().tobytes()).hexdigest()[:16],
                 "audio": hashlib.sha256(out[2].float().numpy().tobytes()).hexdigest()[:16]})  # fmt: skip
         return out
+
+    def waited(kind):  # the host thread's time inside a trace replay call or a device sync: [kind, start, s, thread]
+        fn = waits0[kind]
+
+        def call(*a, **kw):
+            t1 = time.perf_counter()
+            try:
+                return fn(*a, **kw)
+            finally:
+                if len(waits) < 4000:
+                    waits.append([kind, round(t1 - clock["t0"], 4), round(time.perf_counter() - t1, 5),
+                                  threading.current_thread().name[:12]])  # fmt: skip
+
+        return call
 
     def timed(attr):
         fn = getattr(pipeline, attr)
@@ -340,6 +355,7 @@ def test_t1329(mesh_device):
 
     pipeline._build_schedulers, pm.draw_request_latents, pipeline._is_sol_dense_step = build, draw, dense_step
     pipeline._decode_video, ttnn.begin_trace_capture = decode, capture
+    ttnn.synchronize_device, ttnn.execute_trace = waited("sync"), waited("trace")
     pipeline._refine_schedulers = refine
     timed0 = {attr: timed(attr) for attr in TIMED if hasattr(pipeline, attr)}  # after the hooks above, so a call's time holds its hook's
     stopped, errors, ran = [], [], []
@@ -393,6 +409,7 @@ def test_t1329(mesh_device):
         held.clear()
         draws.clear()
         calls.clear()
+        waits.clear()
         variant(c["variant"])
         clock["hash"] = c["warmup"]
         vae.last_decode_profile = None
@@ -436,7 +453,7 @@ def test_t1329(mesh_device):
             "step_s": [round(y - x, 3) for x, y in zip([start, *steps], steps)],
             "sections_s": {n: round(sum(m[1::2]) - sum(m[0::2]), 3) for n, m in marks.items() if len(m) % 2 == 0},
             "decode_profile": _numbers(getattr(vae, "last_decode_profile", None)), "host": host, "log": lines[:80],
-            "variant": c["variant"], "block": c["block"], "calls": list(calls), "stamped": stamped[:60],
+            "variant": c["variant"], "block": c["block"], "calls": list(calls), "waits": list(waits), "stamped": stamped[:60],
             "step_end_s": [round(x - t, 3) for x in steps], "noise_draws": list(draws),
             "trace_audio": bool(pipeline.trace_audio), "vae_profile": bool(vae.profile), "host_end": _host(),
         }  # fmt: skip
@@ -540,6 +557,7 @@ def test_t1329(mesh_device):
             setattr(pipeline, attr, fn)
         pipeline._build_schedulers, pm.draw_request_latents, pipeline._is_sol_dense_step = build0, draw0, dense0
         pipeline._decode_video, ttnn.begin_trace_capture = decode0, capture0
+        ttnn.synchronize_device, ttnn.execute_trace = waits0["sync"], waits0["trace"]
         pipeline._refine_schedulers = refine0
         variant("new")
     # an optional clip the clock cut is not worth one more job (the task's cap is 4 jobs): only the plan's clips count
