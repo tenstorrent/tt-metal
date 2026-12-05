@@ -967,7 +967,7 @@ class CoreMultiHeadMoE(Module):
         self.compute = hifi4(dev)  # router / 0/1 selections (exact)
         # routed expert matmuls: the lossless linear fidelity (a74: HiFi2, MAGI2_HIFI4=1 HiFi4; lower fidelity in the
         # low-precision configuration); fused_precise: the fused op's precise mode at that fidelity
-        self.expert_compute = linear_compute(dev)
+        self.expert_compute = linear_compute(dev, experts=True)
         self.fused_precise = self.expert_compute
         self.bf8_experts = False  # low-precision configuration: gathered expert weights in bfloat8_b
         self._consts: dict = {}
@@ -2245,6 +2245,7 @@ class MultiHeadMoELayer(Module):
         dev = layout.mesh_device
         self.pre_norm = MultiModalityRMSNorm(HIDDEN, num_modality=3, mesh_device=dev)
         self.split_linear = MagiLinear(HIDDEN, HIDDEN, layout=layout, mode="col")
+        self.split_linear.set_router_input()  # session 24: HiFi4 with MAGI2_SPLIT_HIFI4=1 (the router's input)
         self.merge_linear = MagiLinear(HIDDEN, HIDDEN, layout=layout, mode="row")
         self.moe_mlp = CoreMultiHeadMoE(layout, **moe_kwargs)
         kw = dict(layout=layout, mode="col", segments=[shared] * 2, out_perm=deinterleave_perm(2 * shared))
