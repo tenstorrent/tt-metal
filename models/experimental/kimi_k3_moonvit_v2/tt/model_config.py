@@ -14,6 +14,7 @@ prep and the CPU tests can use it.
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple
@@ -31,15 +32,42 @@ IN_PATCH_LIMIT = 65536
 # `in_patch_limit` is not a hard cap on it: the processor applies the limit to the image's whole
 # patches before the resize, which rounds them down, and pads to 28 px after it.
 MAX_PROCESSOR_PATCHES = 67320
+# Video: the processor resizes each frame to `in_patch_limit_each_frame`
+# and the encoder attends over chunks of `temporal_merge_kernel_size` frames at once, so one chunk is one
+# sequence. The largest frame grid is 496x36, from a 489x7081 frame (found by searching every frame size
+# up to 20,000 px a side; rounded down and padded as above), so the largest chunk, 71,424 patches, is
+# larger than the largest image.
+IN_PATCH_LIMIT_EACH_FRAME = 16384
+TEMPORAL_MERGE_KERNEL_SIZE = 4
+# The rest of the processor's video keys (`preprocessor_config.json`; `tt/video_prep.py`): a video's patch budget,
+# the rate frames are sampled at, the frame cap (none) and how each chunk's start time is written.
+IN_PATCH_LIMIT_VIDEO = 655360
+SAMPLE_FPS = 8.0
+MAX_NUM_FRAMES_EACH_VIDEO = None
+MAX_FRAMES_PER_VIDEO = 640
+MIN_CHUNK_TOKENS = 39
+TIMESTAMP_MODE = "hh:mm:ss.fff"
+MAX_FRAME_PATCHES = 17856
+MAX_CHUNK_PATCHES = TEMPORAL_MERGE_KERNEL_SIZE * MAX_FRAME_PATCHES  # 71,424
 # The layout the model targets: the padded sequence, RING_MAX_PATCHES rows, split over a ring of
-# RING_SIZE chips. The padded length is MAX_PROCESSOR_PATCHES rounded up to what `resolve_parallel`
-# accepts (a multiple of RING_SIZE * merge area * 32), so every image the processor makes fits. One
+# RING_SIZE chips. The padded length is the larger of MAX_PROCESSOR_PATCHES and MAX_CHUNK_PATCHES
+# rounded up to RING_ROW_MULTIPLE, so every image the processor makes, and every video chunk, fits. One
 # device without the split runs at most one ring chip's share of it, ONE_DEVICE_MAX_PATCHES rows.
 RING_SIZE = 4
 # Default `MoonViTConfig.merge_kernel_size`, defined here so the row multiple can use it.
 MERGE_KERNEL_SIZE = (2, 2)
-_ROW_MULTIPLE = RING_SIZE * MERGE_KERNEL_SIZE[0] * MERGE_KERNEL_SIZE[1] * 32
-RING_MAX_PATCHES = -(-MAX_PROCESSOR_PATCHES // _ROW_MULTIPLE) * _ROW_MULTIPLE  # 67,584
+# Ring attention's Q and K chunk sizes, in rows (`vision_attention.py`).
+Q_CHUNK_SIZE = 192
+K_CHUNK_SIZE = 512
+# Each chip's share of the padded length is a whole number of 32-row tiles after the merge of t frames
+# of 2x2 windows, for every t of a chunk (what `resolve_parallel` checks for one frame, and
+# `TT_Patch_Merger` for t), and of both attention chunks.
+RING_ROW_MULTIPLE = RING_SIZE * math.lcm(
+    *(MERGE_KERNEL_SIZE[0] * MERGE_KERNEL_SIZE[1] * 32 * t for t in range(1, TEMPORAL_MERGE_KERNEL_SIZE + 1)),
+    Q_CHUNK_SIZE,
+    K_CHUNK_SIZE,
+)
+RING_MAX_PATCHES = -(-max(MAX_PROCESSOR_PATCHES, MAX_CHUNK_PATCHES) // RING_ROW_MULTIPLE) * RING_ROW_MULTIPLE  # 73,728
 ONE_DEVICE_MAX_PATCHES = RING_MAX_PATCHES // RING_SIZE
 
 
@@ -56,6 +84,9 @@ class MoonViTConfig:
     attn_bias: bool = False
     linear_bias: bool = False
     patch_embed_proj_bias: bool = False
+    # `init_pos_emb_time`: the frames of the fixed sin-cos time embedding, and so the most frames one grid
+    # (a video chunk) can have.
+    pos_emb_time: int = 4
     rope_theta: float = 10000.0
     # Upstream norms use nn.RMSNorm(eps=None), i.e. finfo(bf16).eps for bf16 activations.
     norm_eps: float = 2.0**-7
@@ -64,7 +95,8 @@ class MoonViTConfig:
     max_side_patches: int = 512
     in_patch_limit: int = IN_PATCH_LIMIT
     # Device row count: every image is padded to `max_patches` rows, and ring attention masks the
-    # padding. The default holds every grid the processor makes; a grid over it is rejected.
+    # padding. The default holds every grid the processor makes, and the largest video chunk
+    # (`MAX_CHUNK_PATCHES`); a grid over it is rejected.
     max_patches: int = RING_MAX_PATCHES
     # Patch merger (`sd2_tpool`): each 2x2 window of patches becomes one token.
     merge_kernel_size: tuple[int, int] = MERGE_KERNEL_SIZE
@@ -148,29 +180,33 @@ class MoonViTConfig:
             attn_bias=vc.get("attn_bias", d.attn_bias),
             linear_bias=vc.get("linear_bias", d.linear_bias),
             patch_embed_proj_bias=vc.get("patch_embed_proj_bias", d.patch_embed_proj_bias),
+            pos_emb_time=vc.get("init_pos_emb_time", d.pos_emb_time),
             merge_kernel_size=tuple(vc.get("merge_kernel_size", d.merge_kernel_size)),
             text_hidden_size=vc.get("text_hidden_size", d.text_hidden_size),
             projector_norm_eps=vc.get("projector_ln_eps", d.projector_norm_eps),
         )
 
 
-def check_grid(grid_thws: torch.Tensor, config: MoonViTConfig) -> tuple[int, int]:
-    """Validate a `grid_thws` of one still image and return its (h, w) in patches.
+def check_grid(grid_thws: torch.Tensor, config: MoonViTConfig) -> tuple[int, int, int]:
+    """Validate a `grid_thws` of one still image (t = 1) or one video chunk of t frames and return its
+    (t, h, w), h and w in patches.
 
-    One image per call; no packing and no video. The processor pads images to a multiple of
-    `merge_kernel_size * patch_size` (28 px), so h and w are multiples of the merge kernel.
+    One grid per call; no packing. A chunk has at most `pos_emb_time` frames, all the same size. The
+    processor pads images and frames to a multiple of `merge_kernel_size * patch_size` (28 px), so h and w
+    are multiples of the merge kernel.
     """
     if tuple(grid_thws.shape) != (1, 3):
-        raise ValueError(f"one image per call, got grid_thws {grid_thws.tolist()}")
+        raise ValueError(f"one grid per call, got grid_thws {grid_thws.tolist()}")
     t, h, w = grid_thws[0].tolist()
-    if t != 1:
-        raise ValueError(f"video is not supported, got t={t}")
+    if not 1 <= t <= config.pos_emb_time:
+        raise ValueError(f"t={t} frames: a grid has 1 to {config.pos_emb_time}")
     kh, kw = config.merge_kernel_size
     if h < kh or w < kw or h % kh or w % kw:
         raise ValueError(f"grid {h}x{w} is not a positive multiple of the {kh}x{kw} merge kernel")
-    if h > config.max_side_patches or w > config.max_side_patches or h * w > config.max_patches:
-        raise ValueError(f"grid {h}x{w} exceeds {config.max_side_patches} per side or {config.max_patches} patches")
-    return h, w
+    if h > config.max_side_patches or w > config.max_side_patches or t * h * w > config.max_patches:
+        grid = f"{h}x{w}" if t == 1 else f"{t}x{h}x{w}"
+        raise ValueError(f"grid {grid} exceeds {config.max_side_patches} per side or {config.max_patches} patches")
+    return t, h, w
 
 
 class VisionParallel(NamedTuple):
@@ -237,8 +273,9 @@ class Matmul2DBlocks(NamedTuple):
 
 
 # Picked by sweeping block sizes on one Blackhole chip (12x10 worker grid) at each layer's
-# production shape: one ring chip's share of `RING_MAX_PATCHES` rows (a quarter of that for the
-# projector), with each layer's kernel config and with its input and output in DRAM or L1 as in the
+# production shape at the time: one ring chip's share of a 67,584-row padded length, 16,896 rows (a
+# quarter of that for the projector; `RING_MAX_PATCHES` is now 73,728, 18,432 rows a chip), with each
+# layer's kernel config and with its input and output in DRAM or L1 as in the
 # model (`vision_block.py`): wqkv and fc0 read their norm's output from L1, and wo and fc1 write theirs to
 # L1. An L1 tensor and the matmul's circular buffers share each core's L1, which caps the block sizes
 # those four can use. Subblocks hold at most 4 tiles: fp32 accumulation halves the destination
