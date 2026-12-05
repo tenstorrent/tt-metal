@@ -83,6 +83,18 @@ def main():
             print(f"after warm(): {name}: program cache entries {n0} -> {n1}")
             ok &= n1 == n0
             n0 = n1
+        # a prefix-cache resume (continuation chunks at a nonzero position; with Opts.abs_cuts a short first chunk)
+        for cut, n, chunk in ((300, 1700, 512), (1000, 2000, 2048)):
+            c, _ = pfb.run(ids_all[:cut], chunk=chunk, slot=1, logits=False)
+            c, _ = pfb.run(ids_all[cut:n], carry=c, chunk=chunk, slot=1, logits=False)
+            chs = [s for s, _ in pfb.timing["chunks"][-4:]]
+            c.release()
+            ttnn.synchronize_device(mesh)
+            n1 = mesh.num_program_cache_entries()
+            print(f"after warm(): resume at {cut} to {n} in chunks of {chunk} (abs_cuts {int(pfb.o.abs_cuts)}, last "
+                  f"chunks {chs}): program cache entries {n0} -> {n1}")  # fmt: skip
+            ok &= n1 == n0
+            n0 = n1
     finally:
         close_mesh(mesh)
     print("PASS" if ok else "FAIL")
