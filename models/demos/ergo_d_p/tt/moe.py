@@ -250,6 +250,7 @@ class ErgoMoE:
             max_dispatched_tokens_per_expert=self.max_tokens,
             compute_kernel_config=self.expert_compute,
             activation=ttnn.RoutedExpertActivation.ReluSquared,
+            intermediate_dtype=ttnn.bfloat16,
         )
         return ttnn.experimental.deepseek_prefill.routed_expert_rms_norm(
             out,
