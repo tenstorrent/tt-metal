@@ -389,6 +389,7 @@ class Qwen4Generator:
             carry.release()
             # vLLM's zero_kv_cache_blocks programs (before the first request; no request holds a block yet)
             self.zero_blocks([1])
+            self._clear_tails([0])  # its program (QWEN4_CLEAR_TAIL_ON_ADMIT); slot 0 holds no request yet
             ttnn.synchronize_device(self.mesh)
         finally:
             if park:
@@ -611,16 +612,14 @@ class Qwen4Generator:
             self.timing["prefill_s"] += time.time() - t0
 
     def _clear_tails(self, slots):
-        """zero the QSA tail rows of `slots` in every QSA layer (host read-modify-write, as the slot remap)"""
+        """zero the QSA tail rows of `slots` in every QSA layer: a device page copy from the zero source (tail
+        [32, 512] fp32 row-major DRAM: page = one slot row, 2048 B); one table page for up to 64 slots, so one
+        program (warmed in _warm_prefill). (A host read-modify-write here corrupted the batch: gen_tailfix mix.)"""
         t0 = time.time()
-        idx = torch.as_tensor(slots)
+        tbl = self.copier.table(None, torch.tensor([[0, 0, int(s_), 0] for s_ in slots]))
         for L in QSA_LAYERS:
-            new = []
-            for t in self.state.read_qsa(L, "tail"):
-                t = t.reshape(32, -1).clone()
-                t[idx] = 0
-                new.append(t)
-            self.state.qsa_stage.write(self.state.qsa[L], "tail", new)
+            self.copier.copy(self.zero_src, self.state.qsa[L]["tail"], tbl, 2048, 4096, 2048)
+        ttnn.deallocate(tbl[0])
         self.timing["tail_clear_s"] = self.timing.get("tail_clear_s", 0.0) + time.time() - t0
 
     def _keep_ple(self, block, carry):

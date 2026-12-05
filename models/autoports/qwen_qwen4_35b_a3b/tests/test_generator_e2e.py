@@ -355,14 +355,7 @@ def main():
             s_ = min(3, B - 1)
             outs_t = []
             for _ in range(2):
-                for L in QSA_LAYERS:
-                    tails = gen.state.read_qsa(L, "tail")
-                    new_t = []
-                    for t in tails:
-                        t = t.reshape(32, -1).clone()
-                        t[s_] = 0
-                        new_t.append(t)
-                    gen.state.qsa_stage.write(gen.state.qsa[L], "tail", new_t)
+                gen._clear_tails([s_])  # device page copy (the host RMW corrupted the batch)
                 rh_, lgh_, _ = cold(s_)
                 o_, _ = decode_run(gen, B, {s_: (rh_, int(lgh_.argmax()), P)}, a.steps)
                 outs_t.append([int(lgh_.argmax())] + o_[s_])
