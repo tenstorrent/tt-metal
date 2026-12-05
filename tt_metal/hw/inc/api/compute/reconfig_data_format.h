@@ -580,7 +580,7 @@ ALWI void pack_reconfig_data_format_cb2(const A& old_cb, const B& new_cb) {
 #define PACK_RECONFIG_ID(cb)                                                                                      \
     (__builtin_constant_p(::ckernel::pack_reconfig_cb_id(cb)) ? ::ckernel::pack_reconfig_cb_id(cb)               \
                                                                : ::ckernel::PACK_RECONFIG_CB_NONE)
-// The second template argument marks the output of each reconfigure for the pack (llk_pack_out_set): 256 + its
+// The second template argument marks the output of each reconfigure for the pack (llk_pack_live_one_format): 256 + its
 // id, 256 + 0xFF for a run-time one. A qualified call still expands to a name.
 #define PACK_RECONFIG_MARK(cb)                                                  \
     (0 * sizeof(::ckernel::packer::llk_pack_out_set<                            \
