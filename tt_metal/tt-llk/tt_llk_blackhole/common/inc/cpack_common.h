@@ -430,6 +430,14 @@ struct llk_pack_lofi_api
 {
     static constexpr bool value = false;
 };
+
+// Specialized from the kernel's DEST mode and CB formats (llk_pack_common_api.h): fp32 DEST, in0 at 32 bit and an in1 that is not.
+template <int api>
+struct llk_pack_in0_only32
+{
+    static constexpr bool value = false;
+};
+
 // Specialized from the kernel's CB formats (llk_pack_common_api.h): in0 or in1 is 32 bit, which the unpackers read at twice the
 // bytes of a 16-bit operand.
 template <int api>
@@ -491,6 +499,15 @@ template <int N, std::uint32_t dep>
 constexpr bool llk_pack_shape_marked(...)
 {
     return false;
+}
+
+// A LoFi fp32 DEST matmul whose in0 alone is 32 bit binds on its pack (a 32-bit output at the 32-bit rate), and
+// unpacker A, which an early release costs L1 grants, reads a 16-bit in1.
+template <std::uint32_t dep>
+constexpr bool llk_pack_matmul_pack_bound()
+{
+    return llk_pack_lofi_api<dep * 0 + 1>::value && llk_pack_in0_only32<dep * 0 + 1>::value && llk_pack_matmul_kernel<dep>() &&
+           !llk_pack_norm_api<dep * 0 + 1>::value;
 }
 
 // A custom matmul (no MOP) at LoFi with a 32-bit operand or output keeps the early release: its math does not wait on it there.
@@ -759,6 +776,16 @@ inline constexpr bool pack_fast_tilize_linked = false;
 // delays the release.
 template <int tag>
 inline constexpr bool pack_main_release = false;
+template <std::uint32_t dep>
+constexpr bool llk_pack_main_release()
+{
+    return pack_main_release<static_cast<int>(dep * 0 + 1)> || pack_main_release<static_cast<int>(dep * 0 + 2)> ||
+           pack_main_release<static_cast<int>(dep * 0 + 3)>;
+}
+// Set by the compute API (llk_pack_common_api.h) and the tests' pack API shim. Where set, every half-sync release keeps main's
+// order unless it passes word bit 3; where not set (direct LLK calls) the early offset applies.
+template <DstSync>
+inline constexpr bool pack_release_after_push = false;
 // Some CB of the kernel unpacks to DEST (LLK_UNPACK_TO_DEST_ANY, the JIT's pack-thread define); without it, assume one does.
 // The test shim defines it after this header, so llk_pack_block_tile.h sets it again; the use reads it through its template
 // argument, which takes that later value.
@@ -958,6 +985,8 @@ constexpr bool llk_pack_pre_format(const unsigned char f)
     return llk_pack_out32(f) || IS_BFP_FORMAT(f);
 }
 
+// Marks the output CB of each compute API pack_tile call as the kernel is parsed (pack.h): completing llk_pack_out_set<N> makes
+// llk_pack_out_used(llk_pack_out_tag<N>) callable. N: the CB id when a constant, 0xFF for a run-time one, 0xFE for a pack_block.
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wnon-template-friend"
 template <int>
@@ -1023,6 +1052,15 @@ struct llk_pack_copy_api
 {
     static constexpr bool value = false;
 };
+
+// Such a kernel keeps main's late pack start: the word-form destination write and the DEST offset after the drain, as its
+// pack runs while its unpacker reads the next tile.
+template <std::uint32_t dep>
+constexpr bool llk_pack_copy(const bool is_fp32_dest_acc_en)
+{
+    return !is_fp32_dest_acc_en && llk_pack_copy_api<static_cast<int>(dep * 0 + 1)>::value;
+}
+
 // Specialized where the kernel's formats are known (llk_pack_block_tile.h): whether output cb is block float or 32 bit.
 template <int api>
 struct llk_pack_pre_format_api

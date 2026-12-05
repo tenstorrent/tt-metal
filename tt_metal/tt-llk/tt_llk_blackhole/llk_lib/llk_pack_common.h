@@ -47,6 +47,52 @@ inline void _llk_packer_set_math_semaphore_()
     t6_semaphore_get<WaitRes>(semaphore::MATH_PACK); // Indicate that packer is done and header is written into L1
 }
 
+// The early offset write is one RMWCIB of the offset's second byte: a WRCFG holds the config unit the other threads share for two
+// cycles, which delays a math re-init in the same window (a moe gate combine). Fast untilize moves the GPR offsets.
+static_assert((DEST_REGISTER_HALF_SIZE & 0xff) == 0 && (DEST_REGISTER_HALF_SIZE >> 8) <= 0xf, "the DEST half offset is in bits 8-11");
+constexpr std::uint32_t PACK_DEST_OFFSET_B1_MASK = 0xf;
+
+// ttsim does not model the cfg read of RMWCIB on the offset register and aborts there: it writes the offset from the GPRs.
+#if defined(TT_METAL_TTSIM)
+inline constexpr bool llk_pack_offset_rmw_modeled = false;
+#else
+inline constexpr bool llk_pack_offset_rmw_modeled = true;
+#endif
+
+// One SyncHalf release with the half known at compile time: the ZEROACC and WRCFG words are fixed, so the RISC computes none.
+template <bool is_fp32_dest_acc_en, bool clear_dest, std::uint32_t half, bool offset_first, bool offset_nops, bool offset_by_gpr = true>
+inline void _llk_pack_dest_half_done_()
+{
+    constexpr std::uint32_t next_half_gpr = half ? p_gpr_pack::DEST_OFFSET_LO : p_gpr_pack::DEST_OFFSET_HI;
+    if constexpr (offset_first && !offset_by_gpr)
+    {
+        TTI_RMWCIB1(PACK_DEST_OFFSET_B1_MASK, half ? 0 : DEST_REGISTER_HALF_SIZE >> 8, DEST_TARGET_REG_CFG_PACK_SEC0_Offset_ADDR32);
+    }
+    else if constexpr (offset_first)
+    {
+        TTI_WRCFG(next_half_gpr, p_cfg::WRCFG_32b, DEST_TARGET_REG_CFG_PACK_SEC0_Offset_ADDR32);
+    }
+    if constexpr (clear_dest)
+    {
+        TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::PACK);
+        TTI_ZEROACC(p_zeroacc::CLR_HALF, is_fp32_dest_acc_en, 0, ADDR_MOD_1, half);
+        _llk_packer_set_math_semaphore_<p_stall::NONE>();
+    }
+    else
+    {
+        _llk_packer_set_math_semaphore_<p_stall::PACK>();
+    }
+    if constexpr (!offset_first)
+    {
+        TTI_WRCFG(next_half_gpr, p_cfg::WRCFG_32b, DEST_TARGET_REG_CFG_PACK_SEC0_Offset_ADDR32);
+        if constexpr (offset_nops)
+        {
+            TTI_DMANOP;
+            TTI_DMANOP;
+        }
+    }
+}
+
 /**
  * @brief Finish a destination-register section: wait for pack, optionally clear dest, and release math.
  *
@@ -62,36 +108,123 @@ inline void _llk_packer_set_math_semaphore_()
 // Wait for all writes to complete in L1 (header + data)
 // Tell math it can write again
 // Clear dest only when clear_dest is true
-template <DstSync Dst, bool is_fp32_dest_acc_en, bool clear_dest = true>
+template <DstSync Dst, bool is_fp32_dest_acc_en, bool clear_dest = true, std::uint32_t words = 0>
 inline void _llk_pack_dest_section_done_()
 {
-    if constexpr (clear_dest)
+    constexpr bool offset_nops = (words & 1) == 0;
+    constexpr bool by_branch   = (words & 2) != 0;
+    // words bit 2: main's release whatever the kernel's traits (fast tilize, whose uninit waits on the last tilize MOP).
+    constexpr bool main_order  = (words & 4) != 0;
+    // words bit 3: the release keeps the early next-half offset (tilize_block passes it). Where pack_release_after_push is set
+    // (compute API, pack API shim) every other half-sync release keeps main's order; where it is not (direct LLK calls) the
+    // early offset applies.
+    constexpr bool after_pacr  = (words & 8) != 0 || !pack_release_after_push<Dst>;
+    // The packer takes the DEST offset when it accepts a PACR, so the next half's offset goes ahead of the drain wait, except with
+    // fp32 DEST and an unpack to DEST, or an unpack-bound matmul (llk_pack_late_start), where the earlier pack start contends
+    // with the unpackers for L1; a pack-bound matmul takes it there too. Kernels whose math waits on the release keep main's order
+    // (pack_main_release).
+    constexpr bool pack_bound   = ckernel::packer::llk_pack_matmul_pack_bound<static_cast<std::uint32_t>(Dst)>();
+    constexpr bool offset_first = Dst == DstSync::SyncHalf && !pack_size_mode<Dst> && !main_order && after_pacr && !ckernel::packer::llk_pack_main_release<static_cast<std::uint32_t>(Dst)>() &&
+                                  (pack_bound || !((is_fp32_dest_acc_en && pack_reconfig_u2d<Dst>) ||
+                                                   ckernel::packer::llk_pack_late_start<static_cast<std::uint32_t>(Dst)>(is_fp32_dest_acc_en) ||
+                                                   ckernel::packer::llk_pack_copy<static_cast<std::uint32_t>(Dst)>(is_fp32_dest_acc_en)));
+    constexpr bool offset_by_gpr = pack_fast_untilize_linked<Dst> || !llk_pack_offset_rmw_modeled;
+    if constexpr (Dst == DstSync::SyncHalf && by_branch)
     {
-        TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::PACK); // wait for pack to finish
-
-        if constexpr (Dst == DstSync::SyncFull)
+        if (dest_offset_id == 0)
         {
-            TTI_ZEROACC(p_zeroacc::CLR_ALL, is_fp32_dest_acc_en, 0, ADDR_MOD_1, 0);
+            _llk_pack_dest_half_done_<
+                is_fp32_dest_acc_en,
+                clear_dest,
+                0,
+                offset_first,
+                offset_nops,
+                offset_by_gpr>();
         }
         else
         {
-            static_assert(Dst == DstSync::SyncHalf);
-            TT_ZEROACC(p_zeroacc::CLR_HALF, is_fp32_dest_acc_en, 0, ADDR_MOD_1, dest_offset_id % 2);
+            _llk_pack_dest_half_done_<
+                is_fp32_dest_acc_en,
+                clear_dest,
+                1,
+                offset_first,
+                offset_nops,
+                offset_by_gpr>();
         }
-
-        // Tell math that it can write again
-        _llk_packer_set_math_semaphore_<p_stall::NONE>();
+        flip_packer_dest_offset_id();
+    }
+    else if constexpr (offset_first)
+    {
+        const std::uint32_t done_half = dest_offset_id % 2;
+        flip_packer_dest_offset_id();
+        // Arithmetic pick of the next half's offset: a branch on the parity here lets GCC duplicate the loop body per half
+        if constexpr (offset_by_gpr)
+        {
+            TT_WRCFG(
+                p_gpr_pack::DEST_OFFSET_HI - (p_gpr_pack::DEST_OFFSET_HI - p_gpr_pack::DEST_OFFSET_LO) * done_half,
+                p_cfg::WRCFG_32b,
+                DEST_TARGET_REG_CFG_PACK_SEC0_Offset_ADDR32);
+        }
+        else
+        {
+            TT_RMWCIB1(PACK_DEST_OFFSET_B1_MASK, (DEST_REGISTER_HALF_SIZE >> 8) * (1 - done_half), DEST_TARGET_REG_CFG_PACK_SEC0_Offset_ADDR32);
+        }
+        if constexpr (clear_dest)
+        {
+            TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::PACK);
+            TT_ZEROACC(p_zeroacc::CLR_HALF, is_fp32_dest_acc_en, 0, ADDR_MOD_1, done_half);
+            _llk_packer_set_math_semaphore_<p_stall::NONE>();
+        }
+        else
+        {
+            _llk_packer_set_math_semaphore_<p_stall::PACK>();
+        }
+    }
+    else if constexpr (Dst == DstSync::SyncHalf && !offset_nops)
+    {
+        if constexpr (clear_dest)
+        {
+            TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::PACK);
+            TT_ZEROACC(p_zeroacc::CLR_HALF, is_fp32_dest_acc_en, 0, ADDR_MOD_1, dest_offset_id % 2);
+            _llk_packer_set_math_semaphore_<p_stall::NONE>();
+        }
+        else
+        {
+            _llk_packer_set_math_semaphore_<p_stall::PACK>();
+        }
+        flip_packer_dest_offset_id();
+        TT_WRCFG(get_packer_dest_offset_index(), p_cfg::WRCFG_32b, DEST_TARGET_REG_CFG_PACK_SEC0_Offset_ADDR32);
     }
     else
     {
-        // Without ZEROACC, block SEMGET itself until PACK has finished reading DST.
-        _llk_packer_set_math_semaphore_<p_stall::PACK>();
-    }
+        if constexpr (clear_dest)
+        {
+            TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::PACK); // wait for pack to finish
 
-    if constexpr (Dst == DstSync::SyncHalf)
-    {
-        flip_packer_dest_offset_id();
-        select_packer_dest_registers<Dst>();
+            if constexpr (Dst == DstSync::SyncFull)
+            {
+                TTI_ZEROACC(p_zeroacc::CLR_ALL, is_fp32_dest_acc_en, 0, ADDR_MOD_1, 0);
+            }
+            else
+            {
+                static_assert(Dst == DstSync::SyncHalf);
+                TT_ZEROACC(p_zeroacc::CLR_HALF, is_fp32_dest_acc_en, 0, ADDR_MOD_1, dest_offset_id % 2);
+            }
+
+            // Tell math that it can write again
+            _llk_packer_set_math_semaphore_<p_stall::NONE>();
+        }
+        else
+        {
+            // Without ZEROACC, block SEMGET itself until PACK has finished reading DST.
+            _llk_packer_set_math_semaphore_<p_stall::PACK>();
+        }
+
+        if constexpr (Dst == DstSync::SyncHalf)
+        {
+            flip_packer_dest_offset_id();
+            select_packer_dest_registers<Dst>();
+        }
     }
 }
 
