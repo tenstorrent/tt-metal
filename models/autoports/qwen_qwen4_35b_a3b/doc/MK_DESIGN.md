@@ -1401,6 +1401,28 @@ earlier in the same program); NCRISC waits, then releases the TRISC through a 1-
     (W4's selection-to-attention-core path, today B=1 only, for B>1). This takes the owner part 2 (22 µs) and
     barrier 2 off the gather start. The gathers themselves run at ~275 GB/s against 512 (122 vs 66): with a
     deeper KVR ring, a further -20..-30 at most.
+  - Measured (qsa_ur, devlog 20261205T192402_qsa_ur, flags off / on in one job). Fix 1 is QSA_UNROLL
+    (1cd6a8fb0b3) and fix 2 is QSA_EARLYATT (83399fe5900). Both stay off.
+    - Gates: all PASS for U, E and U+E: --tie B=1/8/32 3K/33K, --stale B=1/16, builder 23 --same B=8/16, layer list
+      --same B=8/16 33K (64 cores) and B=32 3K/30K. The poisoned steps (QSA_POISON, 5f3dbfcd5e1: ready words,
+      selection lists and owner stacks) also PASS with the flags off, with E, and with U+E, at B=8/16/32. The
+      traced tie gate with U+E passes at B=8/16/32 (0 of 320 rows unlike row 0; B=32 flags off the same).
+    - Traced 40 layers + head, distinct tokens, µs/step (run 1 / run 2):
+
+      | B, ctx | off | U | E | U+E |
+      |---|---|---|---|---|
+      | B=8 4K | 12423 / 12424 | 12425 / 12425 | 12391 / 12392 | 12392 / 12663 |
+      | B=8 32K | 13765 / 13765 | 13834 / 13832 | 13705 / 13707 | 13776 / 13774 |
+      | B=16 4K | 17163 / 17159 | 17188 / 17488 | 17439 / 17441 | 17466 / 17462 |
+      | B=16 32K | 19688 / 19973 | 19849 / 19852 | 19929 / 19929 | 20104 / 20097 |
+
+    - U: estimated -0.2..-0.28 ms/step at B=16 32K. Measured 0 to +0.07 at B=8 and ~0 to +0.3 at B=16. The
+      probe-build top-k end does not move (B=16 32K 285.1 -> 285.4 µs), so the round-1 pass was not load-latency
+      bound as assumed, or the compiler already overlapped the loads. The ~24 cycles per key are elsewhere: the
+      per-segment message waits and the histogram increments. Not explained further.
+    - E: estimated -0.2..-0.4 ms/step at B=16 32K. Measured -0.03 / -0.06 at B=8 and +0.28 / +0.1..+0.24 at B=16.
+      The probe-build gathers do not end earlier (418 -> 422 at B=16 32K): the attention cores still wait on the
+      last users' readiness. The ready-word polling and the per-user signalling cost more than barrier 2 at B=16.
   - Not chosen: more score cores at B=16 (43 is every core the layer has free; 64 would cut the pass and the
     reads by 1/3 but needs the GR / router placement to give up cores); a fused score + threshold pass (the
     threshold needs every user's histogram first: it is the round trip it would remove, ~5 µs).
