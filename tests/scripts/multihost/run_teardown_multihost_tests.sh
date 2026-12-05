@@ -388,7 +388,8 @@ if run_group teardown-sanity-ttmetal; then
     H1=${rank_hosts[-1]}
     rankfile=""
     PY="${TT_SANITY_PYTHON:-python3}"
-    PROBE="$ROOT/tests/ttnn/distributed/teardown_sanity/mesh_probe.py"
+    python_mesh=("$PY" "$ROOT/tests/ttnn/distributed/teardown_sanity/test_teardown_sanity.py" --mesh)
+    cpp_mesh="$ROOT/build/test/tt_metal/distributed/teardown_mesh_probe"
     BINDING="$ROOT/tests/tt_metal/distributed/config/dual_bh_galaxy_rank_binding.yaml"
     MAPPING="$ROOT/tt_metal/third_party/tt-cluster-descriptors/blackhole/dual_glx_2.5d_torus/dual_glx_2.5d_torus_cluster_desc_mapping.yaml"
 
@@ -400,6 +401,9 @@ if run_group teardown-sanity-ttmetal; then
     PIDDIR=$(mktemp -d /tmp/teardown_ctx_XXXXXXXX) || exit 1
     trap 'for h in "${rank_hosts[@]}"; do remote_sh "$h" "rm -rf $PIDDIR"; done; rm -rf "$PIDDIR"; rm -f "$rankfile"' EXIT
     rank_hostnames=()
+    for host in "${rank_hosts[@]}"; do
+      remote_sh "$host" "test -x '$cpp_mesh'" || { echo "Missing native mesh test on $host: $cpp_mesh" >&2; exit 1; }
+    done
     for host in "$H0" "$H1"; do
       kernel_name=$(remote_sh "$host" hostname) || exit 1
       rank_hostnames+=("$kernel_name")
@@ -457,8 +461,10 @@ if run_group teardown-sanity-ttmetal; then
         [ -r \"\$file\" ] || continue
         pid=\$(cat \"\$file\")
         case \"\$pid\" in ''|*[!0-9]*) continue;; esac
-        if grep -aq 'mesh_prob[e]\.py' /proc/\"\$pid\"/cmdline 2>/dev/null; then
+        if grep -zFxq 'PROBE_PIDDIR=$PIDDIR' /proc/\"\$pid\"/environ 2>/dev/null; then
           echo \"\$pid\"
+        elif [ \"\$?\" -gt 1 ] && [ -d /proc/\"\$pid\" ]; then
+          exit 1
         fi
       done"
     }
@@ -511,37 +517,37 @@ if run_group teardown-sanity-ttmetal; then
     echo "=== rank 0 on $H0, rank 1 on $H1; tt-run=${ttrun_cmd[*]}"
 
     # Healthy completion.
-    run_context none "${context_launch[@]}" "$PY" "$PROBE"
+    run_context none "${context_launch[@]}" "$cpp_mesh"
     check "clean" 0 "" "" "outcome=clean exit=0"
 
     # Signals at the launcher and at rank 1 while a collective is pending.
-    PROBE_COLL=send_no_recv run_context INT "${context_launch[@]}" "$PY" "$PROBE"
+    PROBE_COLL=send_no_recv run_context INT "${context_launch[@]}" "$cpp_mesh"
     check "ctrl_c_at_ttrun" 130 "0 1" "" "outcome=stopped exit=130"
 
-    PROBE_COLL=send_no_recv run_context TERM "${context_launch[@]}" "$PY" "$PROBE"
+    PROBE_COLL=send_no_recv run_context TERM "${context_launch[@]}" "$cpp_mesh"
     check "sigterm_at_ttrun" 143 "0 1" "" "outcome=stopped exit=143"
 
-    PROBE_COLL=barrier_slow PROBE_SLOW_S=60 run_context rank1:TERM "${context_launch[@]}" "$PY" "$PROBE"
+    PROBE_COLL=send_no_recv run_context rank1:TERM "${context_launch[@]}" "$cpp_mesh"
     check "sigterm_to_remote_rank" 143 "0 1" "1 exited with code 143"
 
     # Python failures and fatal signals at rank 1.
-    PROBE_SCENARIO=exit1 run_context none "${context_launch[@]}" "$PY" "$PROBE"
+    PROBE_SCENARIO=exit1 run_context none "${context_launch[@]}" "${python_mesh[@]}"
     check "sys_exit_1_on_remote_rank" 1 "0 1" "1 Python exception SystemExit: 1"
 
-    PROBE_SCENARIO=raise run_context none "${context_launch[@]}" "$PY" "$PROBE"
+    PROBE_SCENARIO=raise run_context none "${context_launch[@]}" "${python_mesh[@]}"
     check "exception_on_remote_rank" 1 "0 1" "1 Python exception RuntimeError"
 
-    PROBE_SCENARIO=sigkill run_context none "${context_launch[@]}" "$PY" "$PROBE"
+    PROBE_SCENARIO=sigkill run_context none "${context_launch[@]}" "$cpp_mesh"
     check "remote_rank_sigkilled" 137 "0" "1 killed by signal 9"
 
-    PROBE_SCENARIO=segv run_context none "${context_launch[@]}" "$PY" "$PROBE"
+    PROBE_SCENARIO=segv run_context none "${context_launch[@]}" "$cpp_mesh"
     check "remote_rank_segfault" 139 "0" "1 killed by signal 11"
 
-    PROBE_SCENARIO=ignore_sigterm PROBE_COLL=barrier run_context INT+INT "${context_launch[@]}" "$PY" "$PROBE"
+    PROBE_SCENARIO=ignore_sigterm PROBE_COLL=barrier run_context INT+INT "${context_launch[@]}" "$cpp_mesh"
     check "remote_rank_stuck_second_ctrl_c" 130 "0" "" "job forced down.*second SIGINT"
 
     # a peer hangs in a collective on the remote host: the operation timeout (P16) stops the job from rank 0
-    PROBE_COLL=allgather_skip run_context none "${context_launch[@]}" "$PY" "$PROBE" --operation-timeout 15
+    PROBE_COLL=allgather_skip run_context none "${context_launch[@]}" "$cpp_mesh" --operation-timeout 15
     check "remote_rank_hangs_operation_timeout" 1 "0 1" "0 all_gather did not complete"
 
     [ "$FAIL" -eq 0 ] && echo "=== teardown context multihost: all cases passed" || echo "=== teardown context multihost: FAILURES above"

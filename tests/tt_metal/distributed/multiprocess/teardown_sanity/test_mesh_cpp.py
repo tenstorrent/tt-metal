@@ -6,7 +6,7 @@ Two C++ ranks (``rank_probe.cpp`` built as ``teardown_mesh_probe``) under tt-run
 mesh with ``MeshDevice::create`` (the control plane's distributed init: discovery, the fabric-config check, the
 topology solve, the exchange; no kernels), one injected fault per row: a death or a stop inside open, a shape,
 fabric or descriptor conflict, a failure or a death with the mesh open. The teardown must be initiated from inside
-tt-metal, with no Python above it. The same rows run from ttnn in tests/ttnn/distributed/teardown_sanity/test_mesh_py.py.
+tt-metal, with no Python above it. test_teardown_sanity.py covers Python exception unwinding through mesh close.
 
 Run: pytest tests/tt_metal/distributed/multiprocess/teardown_sanity/test_mesh_cpp.py -v (a tree built with
 BUILD_TESTS, the python environment; the rows skip when the probe is not built).
@@ -22,9 +22,26 @@ from pathlib import Path
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from rows_common import *  # noqa: E402,F401,F403 - the harness, the checks and the helpers
-from rows_common import probe_fixture  # noqa: E402
-from sanity_rank_rows import conflict_mapping  # noqa: E402
+from sanity_common import (  # noqa: E402
+    DEADLINE_END,
+    DEADLINE_HANG,
+    ROOT,
+    clean,
+    ended,
+    fault_delivered,
+    legacy_cmd,
+    nonzero,
+    run_case,
+)
+from teardown_common import (  # noqa: E402
+    closed,
+    conflict_mapping,
+    probe_fixture,
+    reached,
+    stopped_at_ttrun,
+    stopped_by,
+    tore_down,
+)
 
 PROBE_BIN = ROOT / "build/test/tt_metal/distributed/teardown_mesh_probe"
 _probe = probe_fixture(PROBE_BIN)
@@ -183,4 +200,31 @@ def test_survivor_tears_down_ulfm():
     )
     ended(r)
     tore_down(r, ranks=(0,), reason="SIGTERM")
+    clean(r)
+
+
+def test_abort_core_dump():
+    """An abort with core dumps enabled must release the peer and end within the job's 20-second budget."""
+    program = [
+        "bash",
+        "-c",
+        'ulimit -Sc "$(ulimit -Hc)" && exec "$@"',
+        "rank",
+        str(PROBE_BIN),
+        "--operation-timeout",
+        "4",
+    ]
+    r = run_case(
+        "abort_with_core",
+        {"PROBE_SCENARIO": "abort"},
+        DEADLINE_END,
+        cmd=legacy_cmd(rank_program=program),
+    )
+    ended(r)
+    stopped_by(r, 1, "killed by signal 6", 134)
+    # tt-run's own job time (launch to the end of the job), not the harness wall clock, which also counts tt-run's and
+    # the ranks' start-up on a loaded runner.
+    m = re.search(r"job end: .* elapsed=([0-9.]+)s", r.log)
+    assert m, r.log[-2000:]
+    assert float(m.group(1)) < 20, f"P8: the aborting rank's core dump held the job for {m.group(1)} s\n{r.log[-2000:]}"
     clean(r)

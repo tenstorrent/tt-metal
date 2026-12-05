@@ -7,7 +7,7 @@ per row. What the rank side must do, with no Python above it: a signal is seen (
 wait in flight throws, the uncaught exception reaches ``std::terminate`` and ``teardown``); a failure (an uncaught
 exception, ``exit(n)``, ``abort(n)``) writes the failed word to the wrapper and reaches ``teardown`` with the right
 code; a peer's death or exit is delivered as an exception; a wait past the operation timeout fails the rank.
-The same rows run from Python in tests/ttnn/distributed/teardown_sanity/test_context_py.py.
+Python binding and interpreter behavior are covered in test_teardown_sanity.py.
 
 Run: pytest tests/tt_metal/distributed/multiprocess/teardown_sanity/test_context_cpp.py -v (a tree built with
 BUILD_TESTS, the python environment; the rows skip when the probe is not built).
@@ -23,8 +23,28 @@ from pathlib import Path
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from rows_common import *  # noqa: E402,F401,F403 - the harness, the checks and the helpers
-from rows_common import probe_fixture  # noqa: E402
+from sanity_common import (  # noqa: E402
+    DEADLINE_END,
+    DEADLINE_HANG,
+    ROOT,
+    clean,
+    ended,
+    fault_delivered,
+    legacy_cmd,
+    nonzero,
+    run_case,
+)
+from teardown_common import (  # noqa: E402
+    _both_ranks_were_in_the_collective,
+    probe_fixture,
+    rank_checkpoints,
+    rank_saw,
+    rc_contains,
+    reached,
+    stopped_at_ttrun,
+    stopped_by,
+    tore_down,
+)
 
 PROBE_BIN = ROOT / "build/test/tt_metal/distributed/teardown_context_probe"
 _probe = probe_fixture(PROBE_BIN)
@@ -402,4 +422,94 @@ def test_ctrl_z_pauses_and_resumes():
     ended(r)
     assert r.exit == 0 and "outcome=clean exit=0" in r.log, str(r)
     reached(r, 0, "main_exit")
+    clean(r)
+
+
+def test_dead_peer_barrier():
+    """Rank 1 is SIGKILLed before a barrier. Its wrapper (tt-run-rank) stops the job in its place: rank 0 leaves the
+    barrier on the SIGTERM, enters teardown, and tt-run returns 137 naming rank 1."""
+    r = run_case("dead_peer_barrier", {"PROBE_COLL": "barrier_dead_peer"}, DEADLINE_END)
+    ended(r)
+    stopped_by(r, 1, "was killed by signal 9 (SIGKILL)", 137)
+    tore_down(r, ranks=(0,))
+    clean(r)
+
+
+def test_dead_peer_recv():
+    """Rank 1 is SIGKILLed before rank 0's recv: rank 0 leaves the recv on the SIGTERM and tears down; 137, rank 1."""
+    r = run_case("dead_peer_recv", {"PROBE_COLL": "recv_dead_peer"}, DEADLINE_END)
+    ended(r)
+    stopped_by(r, 1, "was killed by signal 9 (SIGKILL)", 137)
+    tore_down(r, ranks=(0,))
+    clean(r)
+
+
+def test_sigkill_before_init():
+    """Rank 1 is SIGKILLed before the context exists: its wrapper stops the job, rank 0 leaves MPI_Init's wait."""
+    r = run_case("sigkill_before_init", {"PROBE_SCENARIO": "sigkill", "PROBE_PHASE": "before_init"}, DEADLINE_HANG)
+    ended(r)
+    assert r.exit == 137 and "[rank 1] " in r.log, str(r)
+    clean(r)
+
+
+def test_ctrl_c_in_init():
+    """SIGINT at tt-run while rank 0 waits in MPI_Init for a rank 1 that starts 75 s late: nothing may be left."""
+    r = run_case(
+        "ctrl_c_in_init",
+        {"PROBE_START_DELAY_S": "75", "PROBE_START_DELAY_RANK": "1"},
+        DEADLINE_END + 30,
+        launcher_signal=signal.SIGINT,
+        launcher_ready=(0, "import_done"),  # rank 0 is up and about to block in init waiting for the late rank 1
+        signal_after=5.0,
+    )
+    fault_delivered(r)
+    ended(r)
+    clean(r)
+
+
+def test_job_timeout():
+    """The job deadline interrupts the pending send and barrier on both ranks."""
+    r = run_case(
+        "send_no_recv+job_timeout20",
+        {"PROBE_COLL": "send_no_recv"},
+        DEADLINE_END + 60,
+        cmd=legacy_cmd(ttrun_extra=("--job-timeout", "20")),
+    )
+    ended(r)
+    assert r.exit == 241, str(r)
+    _both_ranks_were_in_the_collective(r)
+    tore_down(r)
+    assert "the job reached its --job-timeout of 20 s: sent SIGTERM to all ranks" in r.log, r.log[-3000:]
+    assert "outcome=stopped exit=241" in r.log and "job forced down" not in r.log, r.log[-3000:]
+    clean(r)
+
+
+def test_prte_timeout():
+    """PRRTE's own deadline forces a stop. Both ranks enter teardown and tt-run preserves exit 241."""
+    r = run_case(
+        "send_no_recv+prte_timeout20", {"PROBE_COLL": "send_no_recv"}, DEADLINE_END + 20, cmd=legacy_cmd("--timeout 20")
+    )
+    ended(r)
+    assert r.exit == 241, str(r)
+    _both_ranks_were_in_the_collective(r)
+    tore_down(r)
+    assert "PRRTE --timeout from --mpi-args" in r.log and "outcome=forced exit=241" in r.log, r.log[-3000:]
+    clean(r)
+
+
+def test_launcher_killed_no_session_dir():
+    """kill -9 of prterun while the ranks sit in a collective: tt-run ends the orphaned ranks and, since prterun's exit
+    path never ran, removes its session directory under /tmp itself (P25, #65121). Nothing may be left, directories
+    included."""
+    r = run_case(
+        "launcher_killed",
+        {"PROBE_COLL": "send_no_recv"},
+        DEADLINE_END,
+        launcher_ready=(0, "coll_ready"),
+        signal_after=3.0,
+        kill_launcher=True,
+    )
+    fault_delivered(r)
+    ended(r)
+    nonzero(r)
     clean(r)

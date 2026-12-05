@@ -1,103 +1,286 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
-"""Teardown sanity, level 1, Python: the DistributedContext alone, no device.
+"""Teardown sanity for ttnn's Python API.
 
-Two ttnn ranks under tt-run on the CPU (the mock cluster descriptor is set but no mesh is opened), one injected
-fault per row: a signal, a failure, a dead peer, a timeout. What must hold: the rank's own teardown line
-(``[rank R] teardown initiated: <reason>; exiting with code C``), the wrapper's stop line with the reason,
-tt-run's code and origin, and nothing left on the host. The rank program is ``context_probe.py``; the mesh rows
-are ``test_mesh_py.py``; the raw-MPI and tt-run rows are tests/tt_metal/distributed/multiprocess/teardown_sanity.
-
-Run: pytest tests/ttnn/distributed/teardown_sanity/test_context_py.py -v (a built tree, the python environment).
+Run this file with pytest for the context and mock-mesh tests. For cases that
+need a separate process per rank, tt-run executes this file as a script.
+Pass --mesh to exercise exception unwinding through ttnn.close_mesh_device().
 """
 
 from __future__ import annotations
 
+import argparse
+import math
 import os
 import re
 import signal
+import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
+from textwrap import dedent
 
+
+# Workload executed by tt-run on each rank.
+def mark(msg: str) -> None:
+    print(f"[probe r={RANK} pid={os.getpid()} t={time.time() - T0:.3f}] {msg}", flush=True)
+
+
+def env(k: str, d: str) -> str:
+    v = os.environ.get(k)
+    return v if v else d
+
+
+def _touch(name: str) -> None:
+    """Let the parent signal this rank after it reaches the selected phase."""
+    d = os.environ.get("PROBE_PIDDIR")
+    if d:
+        open(os.path.join(d, f"rank_{RANK}.{name}"), "w").close()
+
+
+def inject_after_open() -> None:
+    if not is_victim() or SCENARIO in ("clean", "slow_exit"):
+        return
+    time.sleep(DELAY_MS / 1000.0)
+    mark(f"victim acting: {SCENARIO} at after_open")
+    if SCENARIO == "raise":
+        raise RuntimeError("injected failure at after_open")  # the Python exception path: unwinds, atexit runs
+    if SCENARIO == "exit_nofinalize":
+        os._exit(1)
+    if SCENARIO == "sigkill":
+        os.kill(os.getpid(), signal.SIGKILL)
+    if SCENARIO == "ignore_sigterm":
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)  # also replaces the context's C-level handler: nothing reacts
+        mark("ignoring SIGTERM")
+    if SCENARIO == "exit1":
+        sys.exit(1)  # P26: no exception, so no hook fires; the atexit finalize fences on the peers
+    if SCENARIO == "exit0":
+        sys.exit(0)  # P27: no error anywhere; the finalize fence and the peers' collective wait on each other
+    if SCENARIO == "sigint":
+        # P23: a SIGINT to this rank only (a user interrupts one pid). Python's default handler raises
+        # KeyboardInterrupt in the main thread at the next bytecode, so the sleep below is where it lands.
+        os.kill(os.getpid(), signal.SIGINT)
+        time.sleep(5)
+        mark("sigint did not raise KeyboardInterrupt")
+    if SCENARIO == "fork_helper":
+        # P24: a helper the rank forked (a compile worker, a profiler capture) that ignores SIGTERM and
+        # outlives the rank. The rank then goes on and exits cleanly: on an abort prterun kills the rank's whole
+        # process group, helper included, so the gap is the clean exit, where prterun only reaps the rank. Its
+        # stdio goes to /dev/null so the row measures who ends the helper, not the launcher waiting on a pipe the
+        # helper inherited (that second shape is noted in the plan).
+        helper = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(600)",
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        mark(f"helper forked pid={helper.pid}; the rank goes on and exits cleanly")
+
+
+def is_victim() -> bool:
+    return VICTIM == -1 or RANK == VICTIM
+
+
+def timed(label: str, fn) -> None:
+    """Run one call and print what it returned; on error either propagate (exit non-zero) or record and go on."""
+    t = time.time()
+    mark(f"{label}_enter")
+    try:
+        r = fn()
+        mark(f"{label}_rc=SUCCESS dt={time.time() - t:.3f}" + (f" value={r!r}"[:80] if r is not None else ""))
+    except BaseException as e:  # noqa: BLE001 - the error shape is the measurement
+        mark(f"{label}_rc={type(e).__name__}: {str(e).splitlines()[0][:120]} dt={time.time() - t:.3f}")
+        if ON_ERROR == "exit":
+            raise
+
+
+def rank_main() -> None:
+    """The rank's whole life: context init, (the mesh open), the fault and the collectives, (the close), exit."""
+    global RANK
+    if pid_dir := os.environ.get("PROBE_PIDDIR"):
+        Path(pid_dir).mkdir(parents=True, exist_ok=True)
+        (Path(pid_dir) / f"rank_{RANK}.pid").write_text(str(os.getpid()))
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--operation-timeout", metavar="SECONDS", type=float)
+    parser.add_argument("--mesh", action="store_true")
+    args = parser.parse_args()
+    timeout = args.operation_timeout
+    if timeout is not None and (not math.isfinite(timeout) or timeout < 0):
+        parser.error("--operation-timeout requires a finite nonnegative duration")
+
+    mark(f"start scenario={SCENARIO} victim={VICTIM} coll={COLL} on_error={ON_ERROR} ppid={os.getppid()}")
+    import ttnn  # noqa: E402
+
+    mark("import_done")
+    ttnn.init_distributed_context()
+    RANK = int(ttnn.distributed_context_get_rank())
+    mark(f"ctx_init rank={RANK} size={int(ttnn.distributed_context_get_size())}")
+    timed("barrier_init", ttnn.distributed_context_barrier)
+
+    # ---- open: the control plane's distributed init (the mesh probe only) ----
+    rows, cols = int(env("PROBE_MESH_ROWS", "8")), int(env("PROBE_MESH_COLS", "4"))
+    if is_victim() and env("PROBE_MESH_SHAPE_VICTIM", ""):
+        rows, cols = (int(x) for x in env("PROBE_MESH_SHAPE_VICTIM", "").split("x"))
+    t = time.time()
+    mark(f"open_enter shape={rows}x{cols}" + ("" if args.mesh else " (no mesh)"))
+    mesh = ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(rows, cols)) if args.mesh else None
+    mark(f"open_done dt={time.time() - t:.3f}")
+    timed("barrier_open", ttnn.distributed_context_barrier)
+
+    # ---- the collectives section ----
+    # The fault and the collectives run inside try/finally so the mesh is closed on every way out, the failing rank's
+    # included and a SIGTERM's: ttnn turns SIGTERM into SystemExit (P28), and the finally is what a real rank program's
+    # `with` block does.
+    def barrier():
+        ttnn.distributed_context_barrier(timeout_seconds=timeout)
+
+    try:
+        inject_after_open()
+        _touch("coll_ready")  # past open; the parent can now signal while the ranks enter the deadlocking collective
+        if SCENARIO == "ignore_sigterm" and is_victim():
+            mark("stuck: sleeping 600 s with SIGTERM ignored")
+            time.sleep(600)
+        if COLL == "barrier":
+            timed("coll_barrier", barrier)
+        elif COLL == "barrier_skip":
+            if is_victim():
+                mark("coll_skip: victim skips the barrier, sleeps 10 s")
+                time.sleep(10)
+            else:
+                timed("coll_barrier", barrier)
+        elif COLL == "send_no_recv":
+            if is_victim():
+                timed(
+                    "coll_send_1MB_to_0",
+                    lambda: ttnn.distributed_context_send_bytes(b"x" * 1_000_000, 0, 7, timeout_seconds=timeout),
+                )
+            else:
+                timed("coll_barrier", ttnn.distributed_context_barrier)
+        elif COLL == "recv_bad_rank_peer_barrier":
+            # rank 0's receive from a rank that does not exist raises at once; with PROBE_ON_ERROR=exit nothing catches
+            # it, so the exception unwinds into the finally's close while every other rank waits in a barrier
+            if RANK == 0:
+                timed("coll_recv_8B_from_rank5_nonexistent", lambda: ttnn.distributed_context_recv_bytes(8, 5, 7))
+            else:
+                timed("coll_barrier", barrier)
+        elif COLL == "split_peer_raises":
+            # the victim raises while every other rank is inside a communicator split (MPI_Comm_split, a blocking
+            # collective with no non-blocking form): the split must still be left on the stop
+            if is_victim():
+                time.sleep(1)
+                mark("victim acting: raise while the peers are in split")
+                raise RuntimeError("injected failure while the peers are in split")
+            timed("coll_split", lambda: ttnn.distributed_context_split(0, RANK, timeout_seconds=timeout))
+        elif COLL == "allgather_skip":
+            if is_victim():
+                mark("coll_skip: victim skips the all_gather, sleeps 30 s")
+                time.sleep(30)
+            else:
+                timed(
+                    "coll_allgather_int", lambda: ttnn.distributed_context_allgather_int(RANK, timeout_seconds=timeout)
+                )
+        elif COLL == "barrier_slow":
+            if is_victim():
+                slow = float(env("PROBE_SLOW_S", "4"))
+                mark(f"coll_slow: victim joins the barrier {slow} s late (a legitimately slow peer, not a hang)")
+                time.sleep(slow)
+            timed("coll_barrier", barrier)
+        elif COLL == "recv_no_send":
+            if RANK == 0:
+                timed(
+                    f"coll_recv_16B_from_{VICTIM}",
+                    lambda: ttnn.distributed_context_recv_bytes(16, VICTIM, 7, timeout_seconds=timeout),
+                )
+            elif is_victim():
+                mark("coll_recv_no_send: victim never sends, goes to close")
+        elif COLL == "sleep":
+            if not is_victim():
+                mark("coll_sleep: sleeping 60 s in own code, no collective")
+                time.sleep(60)
+
+    finally:
+        t = time.time()
+        mark("close_enter")
+        if args.mesh:
+            ttnn.close_mesh_device(mesh)
+        mark(f"close_done dt={time.time() - t:.3f}")
+    timed("barrier_close", ttnn.distributed_context_barrier)
+    if SCENARIO == "slow_exit" and is_victim():
+        # A rank that is still busy after the others have finished and exited 0 (a slow driver teardown, a log flush):
+        # nothing may stop or kill the job meanwhile.
+        slow = float(env("PROBE_SLOW_S", "15"))
+        mark(f"slow_exit: still working {slow} s after the others finished")
+        time.sleep(slow)
+    mark("main_exit")
+
+
+if __name__ == "__main__":
+    T0 = time.time()
+    RANK = int(os.environ.get("TT_RUN_RANK", os.environ.get("OMPI_COMM_WORLD_RANK", "-1")))
+    SCENARIO = env("PROBE_SCENARIO", "clean")
+    VICTIM = int(env("PROBE_VICTIM", "1"))
+    COLL = env("PROBE_COLL", "barrier")
+    DELAY_MS = int(env("PROBE_DELAY_MS", "300"))
+    ON_ERROR = env("PROBE_ON_ERROR", "exit")
+    rank_main()
+    sys.exit(0)
+
+
+# Python API and process teardown tests (pytest controller).
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[4] / "tests/tt_metal/distributed/multiprocess/teardown_sanity"))
-from rows_common import *  # noqa: E402,F401,F403 - the harness, the checks and the helpers
-from rows_common import _both_ranks_were_in_the_collective, _session_dirs, _singleton, probe_fixture  # noqa: E402
+from sanity_common import (  # noqa: E402
+    DEADLINE_END,
+    DEADLINE_HANG,
+    PYTHON,
+    ROOT,
+    _session_dirs,
+    clean,
+    ended,
+    fault_delivered,
+    legacy_cmd,
+    mpirun_path,
+    nonzero,
+    run_case,
+)
+from teardown_common import (  # noqa: E402
+    CONFLICT_DESC,
+    _singleton,
+    closed,
+    probe_fixture,
+    rank_saw,
+    rc_contains,
+    reached,
+    stopped_at_ttrun,
+    stopped_by,
+    tore_down,
+)
 
-_probe = probe_fixture(Path(__file__).resolve().parent / "context_probe.py")
+_probe = probe_fixture(Path(__file__))
+
+
+def run_python_ranks(name: str, code: str, *, ttrun_extra=()):
+    cmd = legacy_cmd(ttrun_extra=ttrun_extra, rank_program=[PYTHON, "-c", dedent(code)])
+    return run_case(name, {}, DEADLINE_END, cmd=cmd)
 
 
 def test_clean():
-    """Control: both ranks open the mock galaxy, one barrier, close, exit 0, nothing left."""
-    r = run_case("clean", {}, DEADLINE_END)
+    """Both Python ranks can initialize and complete a barrier."""
+    r = run_python_ranks("clean", "import ttnn; ttnn.init_distributed_context(); ttnn.distributed_context_barrier()")
     ended(r)
     assert r.exit == 0, str(r)
     clean(r)
 
 
-def test_dead_peer_barrier():
-    """Rank 1 is SIGKILLed before a barrier. Its wrapper (tt-run-rank) stops the job in its place: rank 0 leaves the
-    barrier on the SIGTERM, closes its mesh, and tt-run returns 137 naming rank 1."""
-    r = run_case("dead_peer_barrier", {"PROBE_COLL": "barrier_dead_peer"}, DEADLINE_END)
-    ended(r)
-    stopped_by(r, 1, "was killed by signal 9 (SIGKILL)", 137)
-    tore_down(r, ranks=(0,))
-    clean(r)
-
-
-def test_dead_peer_recv():
-    """Rank 1 is SIGKILLed before rank 0's recv: rank 0 leaves the recv on the SIGTERM and closes; 137, rank 1."""
-    r = run_case("dead_peer_recv", {"PROBE_COLL": "recv_dead_peer"}, DEADLINE_END)
-    ended(r)
-    stopped_by(r, 1, "was killed by signal 9 (SIGKILL)", 137)
-    tore_down(r, ranks=(0,))
-    clean(r)
-
-
-def test_job_timeout():
-    """A send nobody receives under tt-run's --job-timeout 20: at 20 s tt-run sends SIGTERM to every rank (graceful;
-    the force only after the stop grace), both ranks leave their wait, close their mesh, and tt-run returns 241.
-
-    The timeout is longer than the ttnn import on a loaded runner, and the row checks that both ranks were past
-    open when the clock fired, so it is the deadlock that was ended and not the start-up."""
-    r = run_case(
-        "send_no_recv+job_timeout20",
-        {"PROBE_COLL": "send_no_recv"},
-        DEADLINE_END + 60,
-        cmd=legacy_cmd(ttrun_extra=("--job-timeout", "20")),
-    )
-    ended(r)
-    assert r.exit == 241, str(r)
-    _both_ranks_were_in_the_collective(r)
-    tore_down(r)  # the --job-timeout is graceful: both ranks leave the collective on SIGTERM and close their mesh
-    assert "the job reached its --job-timeout of 20 s: sent SIGTERM to all ranks" in r.log, r.log[-3000:]
-    assert "outcome=stopped exit=241" in r.log and "job forced down" not in r.log, r.log[-3000:]
-    clean(r)
-
-
-def test_prte_timeout():
-    """The same deadlock under PRRTE's own clock (--mpi-args "--timeout 20"), passed to the launcher unchanged: at
-    20 s PRRTE ends every rank itself (SIGTERM, SIGKILL 250 ms later) and tt-run reports the job as forced, 241.
-    The SIGTERM still reaches the rank's handler first: both ranks leave their wait and close their mesh inside
-    PRRTE's window, so even the launcher's own kill path ends with the devices closed."""
-    r = run_case(
-        "send_no_recv+prte_timeout20", {"PROBE_COLL": "send_no_recv"}, DEADLINE_END + 20, cmd=legacy_cmd("--timeout 20")
-    )
-    ended(r)
-    assert r.exit == 241, str(r)
-    _both_ranks_were_in_the_collective(r)
-    tore_down(r)
-    assert "PRRTE --timeout from --mpi-args" in r.log and "outcome=forced exit=241" in r.log, r.log[-3000:]
-    clean(r)
-
-
 def test_exit_nofinalize():
     """Rank 1 calls os._exit(1) with the mesh open (no atexit, no hook): its wrapper stops the job, rank 0 closes."""
-    r = run_case(
-        "exit_nofinalize_after_open", {"PROBE_SCENARIO": "exit_nofinalize", "PROBE_PHASE": "after_open"}, DEADLINE_END
-    )
+    r = run_case("exit_nofinalize_after_open", {"PROBE_SCENARIO": "exit_nofinalize"}, DEADLINE_END)
     ended(r)
     stopped_by(r, 1, "exited with code 1", 1)
     tore_down(r, ranks=(0,))
@@ -105,18 +288,46 @@ def test_exit_nofinalize():
 
 
 def test_invalid_rank():
-    """A receive from a rank that does not exist raises at once; the job goes on and ends."""
-    r = run_case("recv_bad_rank", {"PROBE_COLL": "recv_bad_rank", "PROBE_ON_ERROR": "continue"}, DEADLINE_END)
+    """An invalid source rank raises RuntimeError and the context remains usable."""
+    r = run_python_ranks(
+        "recv_bad_rank",
+        """
+        import ttnn
+
+        ttnn.init_distributed_context()
+        if int(ttnn.distributed_context_get_rank()) == 0:
+            try:
+                ttnn.distributed_context_recv_bytes(8, 5, 7)
+            except RuntimeError as error:
+                assert "MPI_ERR_RANK" in str(error)
+            else:
+                raise AssertionError("receive accepted an invalid rank")
+        ttnn.distributed_context_barrier()
+        """,
+    )
     ended(r)
-    rc_contains(r, 0, "RuntimeError")
+    assert r.exit == 0, str(r)
     clean(r)
 
 
 def test_use_before_init():
-    """A collective before init_distributed_context raises 'not initialized' instead of crashing or hanging."""
-    r = run_case("use_before_init", {"PROBE_SCENARIO": "use_before_init", "PROBE_ON_ERROR": "continue"}, DEADLINE_END)
+    """Calling the barrier before initialization raises, then initialization succeeds."""
+    r = run_python_ranks(
+        "use_before_init",
+        """
+        import ttnn
+
+        try:
+            ttnn.distributed_context_barrier()
+        except RuntimeError as error:
+            assert "not initialized" in str(error)
+        else:
+            raise AssertionError("barrier succeeded before initialization")
+        ttnn.init_distributed_context()
+        ttnn.distributed_context_barrier()
+        """,
+    )
     ended(r)
-    rc_contains(r, 1, "not initialized")
     assert r.exit == 0, str(r)
     clean(r)
 
@@ -146,14 +357,6 @@ def test_send_timeout():
     clean(r)
 
 
-def test_sigkill_before_init():
-    """Rank 1 is SIGKILLed before the context exists: its wrapper stops the job, rank 0 leaves MPI_Init's wait."""
-    r = run_case("sigkill_before_init", {"PROBE_SCENARIO": "sigkill", "PROBE_PHASE": "before_init"}, DEADLINE_HANG)
-    ended(r)
-    assert r.exit == 137 and "[rank 1] " in r.log, str(r)
-    clean(r)
-
-
 def test_ctrl_c_in_deadlock():
     """SIGINT at tt-run while the ranks sit in the send/barrier deadlock: every rank gets SIGTERM, leaves its polled
     wait, closes its mesh and exits; tt-run returns 130."""
@@ -171,21 +374,6 @@ def test_ctrl_c_in_deadlock():
     clean(r)
 
 
-def test_ctrl_c_in_init():
-    """SIGINT at tt-run while rank 0 waits in MPI_Init for a rank 1 that starts 75 s late: nothing may be left."""
-    r = run_case(
-        "ctrl_c_in_init",
-        {"PROBE_START_DELAY_S": "75", "PROBE_START_DELAY_RANK": "1"},
-        DEADLINE_END + 30,
-        launcher_signal=signal.SIGINT,
-        launcher_ready=(0, "import_done"),  # rank 0 is up and about to block in init waiting for the late rank 1
-        signal_after=5.0,
-    )
-    fault_delivered(r)
-    ended(r)
-    clean(r)
-
-
 def test_sigterm_at_ttrun():
     """SIGTERM at tt-run (scancel of the job step, a CI timeout): as Ctrl-C, exit 143."""
     r = run_case(
@@ -199,52 +387,6 @@ def test_sigterm_at_ttrun():
     fault_delivered(r)
     ended(r)
     stopped_at_ttrun(r, signal.SIGTERM)
-    clean(r)
-
-
-def test_solve_rank_killed():
-    r = run_case(
-        "solve_rank_killed",
-        {},
-        DEADLINE_HANG,
-        cmd=solve_cmd(),
-        phase1_kill=True,
-    )
-    fault_delivered(r)  # the phase-1 (generate_rank_bindings) process really was found and killed
-    ended(r)
-    nonzero(r)
-    clean(r)
-
-
-def test_unsat_mgd():
-    """A quad-galaxy descriptor asked of the dual-galaxy mock: phase 1 cannot place it and must end non-zero."""
-    r = run_case(
-        "unsat_mgd",
-        {},
-        DEADLINE_HANG,
-        cmd=solve_cmd(mgd=MGD_QUAD),
-    )
-    ended(r)
-    nonzero(r)
-    clean(r)
-
-
-def test_launch_timeout_ends_stalled_mpi_init():
-    """Rank 1's program starts but delays importing ttnn, leaving rank 0 inside MPI_Init_thread."""
-    from ttnn.distributed.ttrun import CheckpointState, ReportCode
-
-    r = run_case(
-        "late_rank_init_timeout",
-        {"PROBE_START_DELAY_S": "30", "PROBE_START_DELAY_RANK": "1", "TT_RUN_STOP_GRACE_S": "5"},
-        DEADLINE_END,
-        cmd=legacy_cmd(ttrun_extra=("--launch-timeout", "10")),
-    )
-    ended(r)
-    assert "[rank 1] up" in r.log, r.log[-3000:]
-    observed = [(p.rank, p.checkpoint_state) for p in rank_checkpoints(r.log, ReportCode.MPI_INITIALIZATION)]
-    assert observed == [(0, CheckpointState.ENTERED)], r.log[-3000:]
-    assert "MPI_Init_thread did not finish within --launch-timeout 10 s (ranks 0 on " in r.log, r.log[-3000:]
-    assert r.exit == 242, str(r)
     clean(r)
 
 
@@ -276,21 +418,6 @@ def test_recv_timeout():
     ended(r)
     rc_contains(r, 0, "recv did not complete within 4 s")
     stopped_by(r, 0, "recv did not complete within 4 s", 1)
-    clean(r)
-
-
-def test_slow_collective_ok():
-    """The timeout must fire only on a hang, not on a legitimately slow collective. Rank 1 joins the barrier 4 s late
-    with the operation timeout at 30 s: the barrier completes and the job exits 0. A per-call timeout that is too eager
-    would tear this down, so this gate guards against that."""
-    r = run_case(
-        "slow_collective_ok",
-        {"PROBE_COLL": "barrier_slow", "PROBE_SLOW_S": "2"},
-        DEADLINE_END,
-        cmd=[*legacy_cmd(), "--operation-timeout", "5"],
-    )
-    ended(r)
-    assert r.exit == 0, str(r)
     clean(r)
 
 
@@ -368,7 +495,7 @@ def test_helper_outlives_rank():
     tt-run's session sweep found it (launch host only) and turned the clean job into exit 1. P24: the rank's own exit
     path ends the process group it leads (SIGTERM, a grace, SIGKILL) before MPI_Finalize, so the job is clean and exit 0
     without the launcher or tt-run having to sweep."""
-    r = run_case("helper_outlives_rank", {"PROBE_SCENARIO": "fork_helper", "PROBE_PHASE": "after_open"}, DEADLINE_END)
+    r = run_case("helper_outlives_rank", {"PROBE_SCENARIO": "fork_helper"}, DEADLINE_END)
     ended(r)
     clean(r)
     assert "process(es) of its job alive" not in r.log, (
@@ -422,24 +549,6 @@ def test_helper_ended_by_rank_without_ttrun(tmp_path):
     clean(r)
 
 
-def test_launcher_killed_no_session_dir():
-    """kill -9 of prterun while the ranks sit in a collective: tt-run ends the orphaned ranks and, since prterun's exit
-    path never ran, removes its session directory under /tmp itself (P25, #65121). Nothing may be left, directories
-    included."""
-    r = run_case(
-        "launcher_killed",
-        {"PROBE_COLL": "send_no_recv"},
-        DEADLINE_END,
-        launcher_ready=(0, "coll_ready"),
-        signal_after=3.0,
-        kill_launcher=True,
-    )
-    fault_delivered(r)
-    ended(r)
-    nonzero(r)
-    clean(r)
-
-
 def test_context_sweeps_stale_launcher_dir(tmp_path):
     """P25, the fail-safe inside the rank: tt-run's sweep (#65121) reaches the launch host only. A launcher killed on a
     remote host leaves its session directory where only the next job's ranks can see it, so a launched rank's context
@@ -485,7 +594,7 @@ def test_early_exit0_hangs_peer():
     With the default unbounded wait, the job needs an external stop."""
     r = run_case(
         "exit0_after_open",
-        {"PROBE_SCENARIO": "exit0", "PROBE_PHASE": "after_open"},
+        {"PROBE_SCENARIO": "exit0"},
         DEADLINE_HANG,
         cmd=[*legacy_cmd(), "--operation-timeout", "4"],
     )
@@ -518,7 +627,7 @@ def test_bare_launch_dead_rank_leaves_no_shm():
     default itself before MPI_Init instead of relying on tt-run's launch line."""
     cmd = legacy_cmd()
     cmd.insert(cmd.index(PYTHON), "--bare")
-    r = run_case("bare_dead_rank", {"PROBE_SCENARIO": "sigkill", "PROBE_PHASE": "after_open"}, DEADLINE_END, cmd=cmd)
+    r = run_case("bare_dead_rank", {"PROBE_SCENARIO": "sigkill"}, DEADLINE_END, cmd=cmd)
     ended(r)
     nonzero(r)
     clean(r)
@@ -543,7 +652,7 @@ def test_stuck_rank_is_forced(how):
     forced: on a second Ctrl-C by tt-run (the launcher kills every rank), or when the stop grace expires by rank 1's
     own wrapper (its --stop-grace is 2 s below tt-run's, so it fires first: SIGKILL to rank 1, the devices-may-need-a-
     reset line, and prterun ends the job). tt-run returns 130 either way."""
-    env = {"PROBE_SCENARIO": "ignore_sigterm", "PROBE_PHASE": "after_open", "PROBE_COLL": "barrier"}
+    env = {"PROBE_SCENARIO": "ignore_sigterm", "PROBE_COLL": "barrier"}
     if how == "grace_expired":
         env["TT_RUN_STOP_GRACE_S"] = "4"
     r = run_case(
@@ -579,18 +688,6 @@ def test_default_wait_ignores_operation_timeout_env():
     ended(r)
     assert r.exit == 0, str(r)
     rank_saw(r, 0, "coll_barrier_rc=SUCCESS")
-    clean(r)
-
-
-def test_uncaught_cxx_exception_stops_the_job():
-    """An uncaught C++ exception on rank 1 (a std::runtime_error with no handler, the way a TT_FATAL escapes C++
-    code): the terminate handler stops the job instead of aborting, rank 0 leaves its barrier on the SIGTERM and closes
-    its mesh; tt-run returns 1 naming rank 1 and the exception."""
-    r = run_case("cxx_throw", {"PROBE_SCENARIO": "cxx_throw", "PROBE_PHASE": "after_open"}, DEADLINE_END)
-    ended(r)
-    stopped_by(r, 1, "uncaught C++ exception: injected C++ failure", 1)
-    tore_down(r, ranks=(0,))
-    tore_down(r, ranks=(1,), reason="uncaught C++ exception")
     clean(r)
 
 
@@ -646,7 +743,6 @@ def test_peer_exit_notify_is_an_exception():
         "py_peer_exit_notify",
         {
             "PROBE_SCENARIO": "exit1",
-            "PROBE_PHASE": "after_open",
             "PROBE_COLL": "recv_no_send",
             "PROBE_ON_ERROR": "continue",
         },
@@ -665,24 +761,34 @@ def test_peer_exit_notify_survivors_recover():
     """--on-peer-exit notify, the recovery: rank 1 exits 1, rank 0's barrier raises PeerExitError, rank 0 calls
     ttnn.distributed_context_revoke_and_shrink() (ULFM: the world becomes the survivors) and its next barrier works
     on the shrunken world; it exits 0. Nothing is stopped or forced."""
-    r = run_case(
+    r = run_python_ranks(
         "py_peer_exit_recover",
-        {
-            "PROBE_SCENARIO": "exit1",
-            "PROBE_PHASE": "after_open",
-            "PROBE_COLL": "recover",
-            "PROBE_ON_ERROR": "continue",
-        },
-        DEADLINE_END,
-        cmd=[*legacy_cmd(ttrun_extra=("--on-peer-exit", "notify")), "--operation-timeout", "5"],
+        """
+        import sys
+        import ttnn
+
+        ttnn.init_distributed_context()
+        rank = int(ttnn.distributed_context_get_rank())
+        ttnn.distributed_context_barrier()
+        if rank == 1:
+            sys.exit(1)
+        try:
+            ttnn.distributed_context_barrier(timeout_seconds=5)
+        except ttnn.PeerExitError:
+            ttnn.distributed_context_revoke_and_shrink()
+        else:
+            raise AssertionError("the barrier did not report rank 1's exit")
+        assert int(ttnn.distributed_context_get_size()) == 1
+        assert int(ttnn.distributed_context_get_rank()) == 0
+        ttnn.distributed_context_barrier(timeout_seconds=5)
+        print("rank 0 completed the barrier after shrink", flush=True)
+        """,
+        ttrun_extra=("--on-peer-exit", "notify"),
     )
     ended(r)
     assert "the job goes on" in r.log, r.log[-3000:]
-    rc_contains(r, 0, "PeerExitError")
-    assert "did not complete within 5 s" not in r.log, r.log[-3000:]
-    rank_saw(r, 0, "recover_size=1 rank=0")
-    rank_saw(r, 0, "coll_barrier_after_shrink_rc=SUCCESS")
-    reached(r, 0, "main_exit")
+    assert any(line.endswith("rank 0 completed the barrier after shrink") for line in r.log.splitlines()), r.log[-3000:]
+    assert r.exit == 1 and "origin=rank 1 on " in r.log, r.log[-3000:]
     assert "stopping the job" not in r.log and "forced" not in r.log, r.log[-3000:]
     clean(r)
 
@@ -696,7 +802,7 @@ def test_exit0_with_peer_in_own_code_is_forced_at_the_clock():
     wrapper after the stop grace. Either way the job ends 143."""
     r = run_case(
         "py_exit0_peer_sleeps",
-        {"PROBE_SCENARIO": "exit0", "PROBE_PHASE": "after_open", "PROBE_COLL": "sleep", "TT_RUN_STOP_GRACE_S": "4"},
+        {"PROBE_SCENARIO": "exit0", "PROBE_COLL": "sleep", "TT_RUN_STOP_GRACE_S": "4"},
         DEADLINE_END,
         launcher_signal=signal.SIGTERM,
         launcher_ready=(0, "coll_ready"),
@@ -707,4 +813,88 @@ def test_exit0_with_peer_in_own_code_is_forced_at_the_clock():
     assert "sent SIGTERM to all ranks" in r.log, r.log[-3000:]
     tore_down(r, ranks=(0,))
     assert r.exit == 143, str(r)
+    clean(r)
+
+
+# Python exceptions during mock-mesh close.
+def run_mesh_case(name, env, deadline):
+    cmd = legacy_cmd(rank_program=[PYTHON, __file__, "--mesh"])
+    return run_case(name, env, deadline, cmd=cmd)
+
+
+def test_invalid_rank_uncaught_stops_the_job():
+    """The same receive from a rank that does not exist, but nothing catches it: the RuntimeError unwinds into the
+    mesh close, the close stops the job, rank 1 leaves the barrier it was in on the SIGTERM and closes, and tt-run
+    returns 1 naming rank 0 and the MPI error."""
+    r = run_mesh_case("recv_bad_rank_uncaught", {"PROBE_COLL": "recv_bad_rank_peer_barrier"}, DEADLINE_END)
+    ended(r)
+    stopped_by(r, 0, "Python exception RuntimeError: MPI_Irecv", 1)
+    assert "MPI_ERR_RANK" in r.log, r.log[-3000:]
+    tore_down(r, ranks=(1,))
+    tore_down(r, ranks=(0,), reason="Python exception RuntimeError")
+    clean(r)
+
+
+def test_raise_while_peer_in_split():
+    """Rank 1 raises while rank 0 is inside a communicator split (the one context call with no non-blocking form,
+    used by every mesh open and by the control plane): rank 0 must still leave it on the SIGTERM, close its mesh and
+    exit, so the job ends with 1 naming rank 1 instead of rank 0 sitting in MPI_Comm_split until the force."""
+    r = run_mesh_case("raise_while_peer_in_split", {"PROBE_COLL": "split_peer_raises"}, DEADLINE_END)
+    ended(r)
+    stopped_by(r, 1, "Python exception RuntimeError: injected failure while the peers are in split", 1)
+    reached(r, 0, "coll_split_enter")
+    tore_down(r, ranks=(0,))
+    tore_down(r, ranks=(1,), reason="Python exception")
+    clean(r)
+
+
+def test_raise_after_open():
+    """Rank 1 raises after open: on the way out its finally closes the mesh, and that close stops the job first (the
+    exception is in flight), so rank 0 leaves its barrier on the SIGTERM and closes too, instead of rank 1's close
+    waiting on rank 0. tt-run returns 1 naming rank 1 and the exception."""
+    r = run_mesh_case("raise_after_open", {"PROBE_SCENARIO": "raise"}, DEADLINE_END)
+    ended(r)
+    stopped_by(r, 1, "Python exception RuntimeError: injected failure at after_open", 1)
+    tore_down(r, ranks=(0,))
+    tore_down(r, ranks=(1,), reason="Python exception")
+    clean(r)
+
+
+def test_bad_shape():
+    """Rank 1 asks for a mesh the descriptor cannot hold: the shape check in open is a TT_FATAL (a C++ exception,
+    raised in Python as RuntimeError, its message several lines long) on every rank. The job is stopped with code 1,
+    and tt-run reads the wrapper's one-line stop line and names the rank, not prterun's banner."""
+    r = run_mesh_case("bad_shape_rank1", {"PROBE_MESH_SHAPE_VICTIM": "9x9"}, DEADLINE_END)
+    ended(r)
+    m = re.search(
+        r"\[rank (\d+)\] Python exception RuntimeError: TT_FATAL.*"
+        r"ranks disagree on the requested mesh shape.* \(on \S+, pid \d+\); stopping the job \(exit 1\)",
+        r.log,
+    )
+    assert m, f"no one-line stop line for the TT_FATAL\n{r.log[-3000:]}"
+    assert r.exit == 1 and f"origin=rank {m.group(1)} on" in r.log and "outcome=failed exit=1" in r.log, str(r)
+    assert "the launcher then killed the other ranks" not in r.log and "job forced down" not in r.log, r.log[-3000:]
+    clean(r)
+
+
+def test_sigint_one_rank():
+    """SIGINT reaches rank 1 only (a user interrupts one pid): KeyboardInterrupt. P23: it stops the job with 130 (from
+    the mesh close it unwinds through), so the peer leaves its collective and closes."""
+    r = run_mesh_case("sigint_one_rank", {"PROBE_SCENARIO": "sigint"}, DEADLINE_END)
+    ended(r)
+    stopped_by(r, 1, "Python exception KeyboardInterrupt", 130)
+    tore_down(r, ranks=(0,))
+    tore_down(r, ranks=(1,), reason="Python exception")
+    clean(r)
+
+
+def test_exit1_stops_the_job():
+    """Rank 1 calls sys.exit(1) after open, the way click or a script's error return does. P26: sys.exit stops the job
+    at the call (SIGTERM to every rank), then the SystemExit unwinds through the finally that closes the mesh. Every
+    rank closes and leaves together; tt-run returns 1 naming rank 1."""
+    r = run_mesh_case("exit1_after_open", {"PROBE_SCENARIO": "exit1"}, DEADLINE_END)
+    ended(r)
+    stopped_by(r, 1, "Python exception SystemExit: 1", 1)
+    tore_down(r, ranks=(0,))
+    tore_down(r, ranks=(1,), reason="Python exception")
     clean(r)

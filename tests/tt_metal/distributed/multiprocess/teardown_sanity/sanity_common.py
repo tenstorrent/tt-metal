@@ -27,9 +27,7 @@ import pytest
 
 HERE = Path(__file__).resolve().parent
 ROOT = Path(os.environ.get("TT_METAL_HOME", HERE.parents[4]))
-PROBE: Path | None = (
-    None  # the rank program (a .py file or a built binary); each suite sets it (rows_common.probe_fixture)
-)
+RANK_PROGRAM: list[str] = []  # Set by each rank suite’s teardown_common fixture.
 # A mock Blackhole dual galaxy: two ranks, no device (CPU only). The suite targets Blackhole, so it uses a
 # blackhole mock everywhere; the same descriptor + mapping pairing is already validated by the BH dual-galaxy rows
 # of the fabric CPU-only lane. This is a mock topology for the control plane to parse — the teardown behaviour it
@@ -172,7 +170,7 @@ def _parse(out: str) -> tuple:
 # ---------------------------------------------------------------------------------------------------------------
 # launching
 # ---------------------------------------------------------------------------------------------------------------
-def legacy_cmd(mpi_extra: str = "", mapping: Path = MAPPING, ttrun_extra: tuple = ()) -> list:
+def legacy_cmd(mpi_extra: str = "", mapping: Path = MAPPING, ttrun_extra: tuple = (), *, rank_program=None) -> list:
     """tt-run in legacy mode: the rank binding and the mock descriptor per rank, no solve. ``ttrun_extra`` are tt-run's
     own options (``--job-timeout``, ...); ``mpi_extra`` goes to the launcher through ``--mpi-args``."""
     return [
@@ -186,17 +184,8 @@ def legacy_cmd(mpi_extra: str = "", mapping: Path = MAPPING, ttrun_extra: tuple 
         str(mapping),
         "--mpi-args",
         ("--allow-run-as-root --oversubscribe " + mpi_extra).strip(),
-        *probe_program(),
+        *(RANK_PROGRAM if rank_program is None else rank_program),
     ]
-
-
-def probe_program() -> list:
-    """The rank program the suite set: a Python probe under PYTHON, a built C++ probe by itself (skip if not built)."""
-    if str(PROBE).endswith(".py"):
-        return [PYTHON, str(PROBE)]
-    if not os.access(PROBE, os.X_OK):
-        pytest.skip(f"{PROBE} is not built (BUILD_TESTS)")
-    return [str(PROBE)]
 
 
 MPI_PREFIX = os.environ.get("TT_SANITY_MPI_PREFIX", "")

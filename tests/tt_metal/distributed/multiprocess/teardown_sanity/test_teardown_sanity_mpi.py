@@ -109,7 +109,7 @@ def test_ttrun_mpi_args_timeout_is_prrtes_own():
     reason="P1 for a raw MPI program: a rank that calls exit(1) runs its own atexit MPI_Finalize, which is collective "
     "and waits on the peers in their barrier, so the job rides the --timeout wall clock (241). Neither tt-run nor its "
     "rank wrapper can end a rank that is still alive; tt-metal ranks stop the job from their exit instead "
-    "(tests/ttnn/distributed/teardown_sanity/test_mesh_py.py::test_exit1_stops_the_job).",
+    "(tests/ttnn/distributed/teardown_sanity/test_teardown_sanity.py::test_exit1_stops_the_job).",
     strict=True,
 )
 def test_ttrun_error_exit_fails_fast_not_hang():
@@ -831,4 +831,50 @@ def test_mpi_delivers_proc_failed_ulfm():
     confirms this build provides it."""
     r = run_case("mpi_delivers_proc_failed", {**NP, "PROBE_SCENARIO": "victim_sigkill"}, DEADLINE_END, cmd=mpi_cmd())
     ended(r)
+    clean(r)
+
+
+def solve_cmd(mpi_extra: str = "", mgd: Path = MGD) -> list:
+    """tt-run in new mode: phase 1 (generate_rank_bindings on the mock descriptors) then the ranks."""
+    return [
+        TTRUN,
+        "--transport",
+        "tcp",
+        "--mesh-graph-descriptor",
+        str(mgd),
+        "--mock-cluster-rank-binding",
+        str(MAPPING),
+        "--mpi-args",
+        ("--allow-run-as-root --oversubscribe " + mpi_extra).strip(),
+        "--force-rediscovery",
+        "/bin/true",
+    ]
+
+
+def test_solve_rank_killed():
+    r = run_case(
+        "solve_rank_killed",
+        {},
+        DEADLINE_HANG,
+        cmd=solve_cmd(),
+        phase1_kill=True,
+    )
+    fault_delivered(r)  # the phase-1 (generate_rank_bindings) process really was found and killed
+    ended(r)
+    nonzero(r)
+    clean(r)
+
+
+def test_unsat_mgd():
+    """A quad-galaxy descriptor asked of the dual-galaxy mock: phase 1 cannot place it and must end non-zero."""
+    r = run_case(
+        "unsat_mgd",
+        {},
+        DEADLINE_HANG,
+        cmd=solve_cmd(
+            mgd=ROOT / "tt_metal/fabric/mesh_graph_descriptors/32x4_quad_bh_galaxy_torus_xy_graph_descriptor.textproto"
+        ),
+    )
+    ended(r)
+    nonzero(r)
     clean(r)

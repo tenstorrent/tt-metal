@@ -23,33 +23,33 @@ rank has exited. The orderly device close is the next step (`tt_metal/distribute
 
 | ending | what happens | tt-run returns | rows |
 |---|---|---|---|
-| Ctrl-C / SIGTERM at tt-run | SIGTERM to every rank through job control; every rank detects it | 130 / 143 | `test_ttrun_stop[ctrl_c, sigterm]`, `test_context_py.py::test_ctrl_c_in_deadlock`, `test_sigterm_at_ttrun` |
+| Ctrl-C / SIGTERM at tt-run | SIGTERM to every rank through job control; every rank detects it | 130 / 143 | `test_ttrun_stop[ctrl_c, sigterm]`, `test_teardown_sanity.py::test_ctrl_c_in_deadlock`, `test_sigterm_at_ttrun` |
 | no `tt-run-rank` (not in the build tree, not on PATH) | a warning at the start; the job runs unwrapped and unguarded, a stop is forced through the launcher with the device warning, and SIGUSR1/2, SIGALRM, SIGTSTP and SIGCONT still reach the ranks through prterun (SIGQUIT and SIGWINCH cannot). (Built, `tt-run-rank` takes PMIx from the ULFM install, else the Open MPI tt-metal finds, else the distribution's libpmix; with none it still wraps and guards, and stops are forced the same way.) | 130 | `test_ttrun_stop[ctrl_c_no_helper]`, `test_ttrun.py::test_run_launcher_passes_signals_through_the_launcher_without_a_signal_tool` |
 | a rank killed, aborting or exiting non-zero | its wrapper stops the job; tt-run names the rank and returns its code | 128 + signal / the code | `test_ttrun_dead_rank`, `test_ttrun_abort_ends` |
 | the daemon on a host dies (a killed `prted`, a lost node) | each rank's wrapper there sees its daemon gone and stops its rank (SIGTERM, SIGKILL 10 s later); prterun ends the job but exits 0, so tt-run fails it, naming the host | 1 | `multihost_remote_daemon_death` (SC4), `test_ttrun.py::test_rank_wrapper_stops_its_rank_when_its_daemon_dies` |
-| the job reaches tt-run's `--job-timeout N` (off by default) | SIGTERM to every rank at N s, as for Ctrl-C | 241 | `test_ttrun_hang_timeout`, `test_context_py.py::test_job_timeout` |
-| `--mpi-args "--timeout N"` | PRRTE's own clock, passed to it unchanged: tt-run warns at the start; at N s PRRTE kills every rank at once, tt-run says the job was forced; with tt-metal ranks the SIGTERM still lets each rank close its mesh inside PRRTE's 250 ms | 241 | `test_ttrun_mpi_args_timeout_is_prrtes_own`, `test_context_py.py::test_prte_timeout` |
+| the job reaches tt-run's `--job-timeout N` (off by default) | SIGTERM to every rank at N s, as for Ctrl-C | 241 | `test_ttrun_hang_timeout`, `test_context_cpp.py::test_job_timeout` |
+| `--mpi-args "--timeout N"` | PRRTE's own clock, passed to it unchanged: tt-run warns at the start; at N s PRRTE kills every rank at once, tt-run says the job was forced; with tt-metal ranks both context ranks report entering teardown | 241 | `test_ttrun_mpi_args_timeout_is_prrtes_own`, `test_context_cpp.py::test_prte_timeout` |
 | Ctrl-C (or SIGTERM) a second time | forces at once: SIGINT to the launcher (prterun runs with SIGTERM blocked), which kills every rank still running (SIGTERM, then SIGKILL 250 ms later), with a warning to run `tt-smi -r` | 128 + the first signal | `test_ttrun.py::test_run_launcher_stops_the_ranks_with_sigterm[second_signal]` |
 | ranks still running when the stop grace runs out | forced the same way, with the same warning | 128 + the signal | `test_ttrun.py::test_run_launcher_stops_the_ranks_with_sigterm[grace_expired]` |
-| tt-run itself killed (SIGKILL, an abort, a crash) | tt-run cannot act; its guard (`tt-run-rank --guard`, started next to the launcher in a session of its own) sees tt-run gone and stops the job as tt-run would: SIGTERM to every rank, the grace, then the force; with tt-metal ranks, every rank closes its mesh (`test_context_py.py::test_ttrun_killed_ranks_tear_down`) | (tt-run is gone) | `test_ttrun_killed_stops_the_ranks`, `test_ttrun.py::test_rank_wrapper_guard_stops_the_job_when_tt_run_dies`, `test_context_py.py::test_ttrun_killed_ranks_tear_down` |
+| tt-run itself killed (SIGKILL, an abort, a crash) | tt-run cannot act; its guard (`tt-run-rank --guard`, started next to the launcher in a session of its own) sees tt-run gone and stops the job as tt-run would: SIGTERM to every rank, the grace, then the force; with tt-metal ranks, every rank closes its mesh (`test_teardown_sanity.py::test_ttrun_killed_ranks_tear_down`) | (tt-run is gone) | `test_ttrun_killed_stops_the_ranks`, `test_ttrun.py::test_rank_wrapper_guard_stops_the_job_when_tt_run_dies`, `test_teardown_sanity.py::test_ttrun_killed_ranks_tear_down` |
 | SIGQUIT, SIGUSR1, SIGUSR2, SIGALRM, SIGWINCH, SIGCONT at tt-run | passed on to every rank unchanged (job control, then each rank's wrapper); the job goes on. A rank with no handler for it dies of it, and its wrapper stops the job as for any killed rank: SIGUSR1, SIGUSR2 and SIGALRM end a Python rank by default, so Slurm's `--signal=USR1@60` warning ends a job whose ranks do not handle SIGUSR1. A burst (a window being resized) goes once, and a stop that arrives meanwhile is acted on first | the job's own | `test_ttrun_passes_signals_on[SIGUSR1, SIGQUIT]`, `test_ttrun.py::test_run_launcher_passes_other_signals_on_to_the_ranks` (every signal) |
-| Ctrl-Z (SIGTSTP) at tt-run | passed on to every rank, which pauses; then tt-run pauses itself. `fg` / `bg` resumes tt-run, which passes the SIGCONT on and the ranks resume | the job's own | `test_ttrun_ctrl_z_pauses_and_resumes_the_ranks`, `test_context_py.py::test_ctrl_z_pauses_and_resumes_the_job` |
+| Ctrl-Z (SIGTSTP) at tt-run | passed on to every rank, which pauses; then tt-run pauses itself. `fg` / `bg` resumes tt-run, which passes the SIGCONT on and the ranks resume | the job's own | `test_ttrun_ctrl_z_pauses_and_resumes_the_ranks`, `test_teardown_sanity.py::test_ctrl_z_pauses_and_resumes_the_job` |
 | a remote host without the MPI / PMIx install | PRRTE cannot start its daemon there (`prted` fails to load): tt-run ends the job at once, "host HOST cannot take part: its MPI daemon could not start ('...libpmix.so.2...'). No rank ran. Install Open MPI and PMIx on HOST at the same version as the launch host, or fix PATH and LD_LIBRARY_PATH for ssh logins there". Reproduced with a stand-in launch agent (`agents/`, PRRTE's `plm_ssh_agent`) | 127 | `test_remote_host_without_pmix_fails_fast`, `test_remote_host_through_agent_runs` |
 | a remote host whose daemon never completes the launch | The guard checks the wrappers' `up` reports against `--launch-timeout` (120 s by default, 0 off). On a timeout it sends a structured report to tt-run, which stops the job and names the missing ranks. `--job-timeout` also bounds the launch | 242 (241 at `--job-timeout`) | `test_remote_daemon_never_completes_the_launch_ends_at_the_launch_clock`, `test_remote_daemon_never_starts_ends_at_the_clock`, `test_ttrun.py::test_run_launcher_startup_guard` |
-| both rank programs start, but one stalls inside `MPI_Init_thread` | The guard uses the original `--launch-timeout` deadline while MPI initialization is pending | 242 | `test_context_cpp.py::test_launch_timeout_ends_stalled_mpi_init`, `test_context_py.py::test_launch_timeout_ends_stalled_mpi_init`, `test_ttrun.py::test_run_launcher_startup_guard[shared_budget]` |
+| both rank programs start, but one stalls inside `MPI_Init_thread` | The guard uses the original `--launch-timeout` deadline while MPI initialization is pending | 242 | `test_context_cpp.py::test_launch_timeout_ends_stalled_mpi_init`, `test_ttrun.py::test_run_launcher_startup_guard[shared_budget]` |
 | both ranks report a C++ application checkpoint | The wrapper attaches rank and host and preserves quoted and multiline detail | 0 | `test_context_cpp.py::test_application_checkpoint` |
 | the checkout, the build or the Python environment is missing on a host | the wrapper's exec of the program fails: its stop line is "cannot run PROGRAM: No such file or directory ... stopping the job (exit 127)", the other ranks are stopped. When `tt-run-rank` itself is missing there, prterun's own banner comes instead and tt-run turns it into "host HOST cannot take part: the program could not be started there (EXE: ...) while starting rank N ... Sync the checkout, the build (tt-run-rank) and the Python environment on HOST" | 127 / 183 | `test_program_missing_on_a_host_stops_the_job`, `test_ttrun.py::test_run_launcher_names_a_host_that_cannot_take_part` |
 | a host with another Open MPI version | tt-run forwards the launch host's version (`TT_RUN_LAUNCH_MPI`, from `mpirun --version`); every wrapper prints its host's libmpi and PMIx versions (`[rank N] mpi: Open MPI vX, PMIx Y (on HOST)`) and, when they differ, a hard warning naming both; tt-run repeats it once per host. The job goes on: a mixed install is unsupported and may fail or hang later, but it is not stopped | the job's own | `test_host_with_another_open_mpi_warns_and_runs`, `test_remote_host_through_agent_runs` (no warning when they match) |
 | SIGHUP at tt-run (its terminal closed, an ssh session dropped) | ignored for tt-run's whole run (before Phase 1, between the phases, at the end too): the job keeps running under tt-run, which logs `SIGHUP received … stop it with kill -INT <pid>`; tmux or screen keep the output too | the job's own | `test_ttrun_hangup_keeps_the_job`, `test_ttrun.py::test_run_launcher_keeps_the_job_on_a_hangup` |
-| an uncaught C++ exception in a rank | `std::terminate` leaves as a failed rank (`fail_rank`, exit 1) instead of aborting, and its wrapper stops the job: the other ranks leave their waits on the SIGTERM and close their mesh; tt-run names the rank | 1 | `test_context_py.py::test_uncaught_cxx_exception_stops_the_job` |
-| a Python exception, `sys.exit(n)`, a TT_FATAL raised in Python, `abort(n)` in a rank | the failing rank marks itself failed in the mesh close the exception unwinds through (or in the excepthook, if nothing closes) and goes through teardown; its wrapper stops the job and every other rank tears down on the SIGTERM | the rank's code, rank named | `test_mesh_py.py` (`test_exit1_stops_the_job`, `test_raise_after_open`, `test_bad_shape`, `test_sigint_one_rank`, `test_unsat_mgd`) |
-| a receive from a rank that does not exist, uncaught | `MPI_ERR_RANK` is raised at once (an argument error, nothing on the wire); the exception unwinds into the mesh close, which fails the rank; the peer leaves its barrier on the SIGTERM | 1, rank named | `test_mesh_py.py::test_invalid_rank_uncaught_stops_the_job` (caught: `test_invalid_rank`) |
-| a rank raises while its peer is inside `split` or `create_sub_context` | the two blocking communicator calls (no non-blocking form in MPI) run on a helper thread and are polled like every other wait, so the peer leaves them on the SIGTERM | 1, rank named | `test_mesh_py.py::test_raise_while_peer_in_split` |
-| SIGTERM to one rank (kill, scancel of one task) | that rank tears down (exit 143) and its wrapper stops the job; every rank tears down | 143, rank named | `test_context_py.py::test_sigterm_runs_close` |
-| a rank hung in a collective, then Ctrl-C | its polled wait leaves on the SIGTERM; it tears down like the others | 130 | `test_context_py.py::test_ctrl_c_in_deadlock` |
-| a rank that does not react to the SIGTERM (a device wait) | the others tear down; tt-run forces on a second Ctrl-C or after the stop grace, with the `tt-smi -r` warning | 130 | `test_context_py.py::test_stuck_rank_is_forced[*]` |
-| a tt-metal rank SIGKILLed or segfaulting | its wrapper stops the job in its place and stays up while the others tear down | 128 + signal, rank named | `test_mesh_py.py` (`test_sigkill_with_mesh_open_stops_the_job`, `test_segfault_stops_the_job`, `test_dead_peer_*`) |
-| clean, one rank exits 0 while another still works | nothing: an exit 0 starts no stop; the job waits for the others | 0 | `test_context_py.py::test_clean_exit_waits_for_a_slow_rank` |
+| an uncaught C++ exception in a rank | `std::terminate` leaves as a failed rank (`fail_rank`, exit 1) instead of aborting, and its wrapper stops the job: the other ranks leave their waits on the SIGTERM and close their mesh; tt-run names the rank | 1 | `test_context_cpp.py::test_failure_stops_the_job[uncaught_exception]` |
+| a Python exception, `sys.exit(n)`, a TT_FATAL raised in Python, `abort(n)` in a rank | the failing rank marks itself failed in the mesh close the exception unwinds through (or in the excepthook, if nothing closes) and goes through teardown; its wrapper stops the job and every other rank tears down on the SIGTERM | the rank's code, rank named | `test_teardown_sanity.py` (`test_exit1_stops_the_job`, `test_raise_after_open`, `test_bad_shape`, `test_sigint_one_rank`) |
+| a receive from a rank that does not exist, uncaught | `MPI_ERR_RANK` is raised at once (an argument error, nothing on the wire); the exception unwinds into the mesh close, which fails the rank; the peer leaves its barrier on the SIGTERM | 1, rank named | `test_teardown_sanity.py::test_invalid_rank_uncaught_stops_the_job` (caught: `test_invalid_rank`) |
+| a rank raises while its peer is inside `split` or `create_sub_context` | the two blocking communicator calls (no non-blocking form in MPI) run on a helper thread and are polled like every other wait, so the peer leaves them on the SIGTERM | 1, rank named | `test_teardown_sanity.py::test_raise_while_peer_in_split` |
+| SIGTERM to one rank (kill, scancel of one task) | that rank tears down (exit 143) and its wrapper stops the job; every rank tears down | 143, rank named | `test_teardown_sanity.py::test_sigterm_runs_close` |
+| a rank hung in a collective, then Ctrl-C | its polled wait leaves on the SIGTERM; it tears down like the others | 130 | `test_teardown_sanity.py::test_ctrl_c_in_deadlock` |
+| a rank that does not react to the SIGTERM (a device wait) | the others tear down; tt-run forces on a second Ctrl-C or after the stop grace, with the `tt-smi -r` warning | 130 | `test_teardown_sanity.py::test_stuck_rank_is_forced[*]` |
+| a tt-metal rank SIGKILLed or segfaulting | its wrapper stops the job in its place and stays up while the others tear down | 128 + signal, rank named | `test_mesh_cpp.py::test_death_with_mesh_open` |
+| clean, one rank exits 0 while another still works | nothing: an exit 0 starts no stop; the job waits for the others | 0 | `test_teardown_sanity.py::test_clean_exit_waits_for_a_slow_rank` |
 | a process still exiting after the launcher returned | waited for up to the grace after a clean finish (not at all after a stop: it already had the grace), then SIGTERM, then SIGKILL 10 s later; a zombie counts as ended. Only a stop (Ctrl-C, SIGTERM) ends the wait early: any other signal at tt-run meanwhile is passed on to it (Ctrl-Z pauses it with SIGSTOP, its process group being orphaned) and the wait goes on | 0 if it exits in time | `test_ttrun.py` (`TestJobOwnership`) |
 | clean | normal finalize | 0 | `test_ttrun_clean` |
 
@@ -70,15 +70,6 @@ Slurm that signals the whole cgroup, `pkill -TERM -u`, a container stop) does no
 tt-run passes `--mca mpi_ft_enable 1` with the wrapper: without it Open MPI aborts a rank whose peer's TCP socket
 closes before the stop reaches it. A raw MPI program (no tt-metal context) that exits non-zero while still inside
 `MPI_Finalize` cannot be seen by the wrapper (`test_ttrun_error_exit_fails_fast_not_hang`, a strict xfail).
-
-TODO([#64546](https://github.com/tenstorrent/tt-metal/pull/64546)): left to the rank side, each a strict xfail in the tt-metal rank suite (`test_context_py.py`)
-that turns red (XPASS) when it is fixed:
-- a failing rank stops the job itself (a Python exception, `sys.exit(1)`, a worker thread's exception, a TT_FATAL
-  raised in Python, an uncaught C++ exception), and every other rank tears down on the SIGTERM;
-- the ranks of a job whose tt-run was killed tear down on the guard's SIGTERM;
-- a barrier (or any collective) a peer never joins hangs forever today: a per-collective timeout, so it fails on its
-  own and stops the job;
-- a pause (Ctrl-Z) longer than a per-collective operation timeout must not fail the collective it paused.
 
 ---
 
@@ -154,19 +145,13 @@ SIGTERM to the survivors, `test_peer_dead_ulfm_leaves_as_stopped`), and, when th
 node, `test_peer_dead_with_its_wrapper_is_named_by_the_survivor`), through ULFM alone: the survivor's wait gets
 `MPI_ERR_PROC_FAILED`, waits 2 s for a signal that never comes, then fails naming the dead world ranks.
 
-*Does a tt-metal rank leave a job that stops, and does a rank that fails end the job?* Each level tests one layer,
-from C++ and from Python separately, so a red row says which layer broke. A row never reaches past its level.
+| Suite | Behavior it owns | Rank program |
+|---|---|---|
+| `test_context_cpp.py` | MPI initialization, signals during native waits, per-call deadlines, failure reporting, peer exit and communicator recovery | `teardown_context_probe` |
+| `test_mesh_cpp.py` | Failure during mesh open, descriptor and fabric conflicts, shutdown with a mesh open, fatal signals and core dumps | `teardown_mesh_probe` |
+| `test_teardown_sanity.py` | Python API calls, `PeerExitError` recovery, interpreter cleanup, and exceptions that unwind through mesh close (`SystemExit`, `KeyboardInterrupt`, `RuntimeError`) | Direct Python calls for API checks. For coordinated fault tests, tt-run executes the same file as the rank program, with `--mesh` for mesh cases. |
 
-| level | what it is | C++ suite (probe) | Python suite (probe) |
-|---|---|---|---|
-| 1, context | `DistributedContext` alone, no device: a signal is seen, the wait in flight throws, a failure writes the failed word, every way out reaches `teardown()` with the right code, a peer's death or exit is delivered, the clocks | `test_context_cpp.py` (`rank_probe.cpp` as `teardown_context_probe`) | `tests/ttnn/distributed/teardown_sanity/test_context_py.py` (`context_probe.py`) |
-| 2, mesh | a mock `MeshDevice` open on the dual galaxy (the control plane's collectives inside open, the close path, shape / fabric / descriptor conflicts): the teardown is initiated from inside tt-metal and from ttnn | `test_mesh_cpp.py` (`rank_probe.cpp` as `teardown_mesh_probe`) | `tests/ttnn/distributed/teardown_sanity/test_mesh_py.py` (`mesh_probe.py`) |
-
-The two probes of a language take the same knobs (`PROBE_SCENARIO`, `PROBE_COLL`, `PROBE_PHASE`, ...) and print the
-same markers, so the harness (`sanity_common.py`) and the checks (`rows_common.py`: the teardown line, the wrapper's
-stop line, the markers) serve all four suites. Placing a row: if it needs a mesh to mean anything it is level 2; if
-it is about tt-run, prterun or the wrapper rather than the rank it is Part 1; everything else is level 1. The C++
-probes are built with the tests (`BUILD_TESTS`) into `build/test/tt_metal/distributed/`; their rows skip without them.
+Both C++ executables build from `rank_probe.cpp` with `BUILD_TESTS`. A rank exits or receives an actual signal in the destructive cases. Its parent pytest process remains alive to check the launcher's exit code, the surviving rank's behavior and cleanup. `sanity_common.py` launches and observes jobs. `teardown_common.py` selects rank programs and shares the teardown assertions.
 
 ### Group G — raw-MPI expectation gate
 `test_mpi_delivers_proc_failed_ulfm` (in `test_teardown_sanity_mpi.py`): under ULFM a dead rank is delivered to the
@@ -174,7 +159,7 @@ survivors as a process failure, which the rank side's polled waits rely on.
 
 ### Group H — DistributedContext teardown with a mock mesh
 
-The `teardown-sanity-ttmetal` group launches two Python ranks through tt-run. Each case checks the launcher exit code and looks for surviving probe processes on the selected hosts.
+The `teardown-sanity-ttmetal` group launches two ranks through tt-run. Eight cases run the native mesh executable. The two Python cases exercise `sys.exit(1)` and exception unwinding after mesh open. Each case checks the launcher exit code and looks for surviving probe processes on the selected hosts.
 
 | Case | Behavior checked |
 |---|---|
@@ -191,7 +176,10 @@ The `teardown-sanity-ttmetal` group launches two Python ranks through tt-run. Ea
 From a built checkout with the tt-metal Python environment and Open MPI available, each command runs independently.
 
 ```bash
-# Run all applicable cases with two local workload ranks.
+# Run the Python teardown suite.
+pytest tests/ttnn/distributed/teardown_sanity/test_teardown_sanity.py -p no:benchmark
+
+# Run all applicable launcher and rank cases with two local workload ranks.
 ./tests/scripts/multihost/run_teardown_multihost_tests.sh
 
 # Run only the launcher cases, one workload rank per listed host.

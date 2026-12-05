@@ -1,14 +1,14 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 // SPDX-License-Identifier: Apache-2.0
 //
-// The C++ rank program of the teardown sanity, the twin of tests/ttnn/distributed/teardown_sanity/probe_common.py:
+// C++ rank program for teardown tests:
 // one tt-metal rank on the DistributedContext with one injected fault, so the rank side of a job stop can be checked
 // from C++ as it is from Python. Built twice (tests/tt_metal/distributed/CMakeLists.txt):
 //   teardown_context_probe   level 1: the context alone, no device (PROBE_MESH off)
 //   teardown_mesh_probe      level 2: a mock MeshDevice open around the collectives (PROBE_MESH on)
-// Same knobs as the Python probe (PROBE_SCENARIO, PROBE_VICTIM, PROBE_PHASE, PROBE_COLL, PROBE_DELAY_MS,
+// Fault settings (PROBE_SCENARIO, PROBE_VICTIM, PROBE_PHASE, PROBE_COLL, PROBE_DELAY_MS,
 // PROBE_ON_ERROR, PROBE_SLOW_S, PROBE_MESH_ROWS/COLS, PROBE_MESH_SHAPE_VICTIM, PROBE_FABRIC_RANK, PROBE_PIDDIR),
-// same markers ("[probe r=R pid=P t=T] ...") and marker files, so the harness in sanity_common.py reads both alike.
+// with markers ("[probe r=R pid=P t=T] ...") and marker files for the parent harness.
 // Arguments: --operation-timeout SECONDS, --open-delay SECONDS (mesh probe's victim rank).
 //   scenarios: clean | mesh_open | throw | exit1 | exit0 | exit_nofinalize | abort_n | abort | sigkill | segv | sigint
 //              | hang | ignore_sigterm | slow_exit

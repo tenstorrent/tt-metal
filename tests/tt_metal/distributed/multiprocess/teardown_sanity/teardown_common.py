@@ -1,51 +1,55 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
-"""What the two Python suites of the teardown sanity share: the harness import (sanity_common, next to the
-raw-MPI rows), the per-rank checks (the teardown line, the wrapper's stop line, the markers) and the probe
-fixture that points the harness at the suite's rank program."""
+"""Shared pytest fixtures and assertions for C++ and Python teardown tests."""
 
 from __future__ import annotations
 
 import os
 import re
-import signal
-import sys
-import tempfile
 from pathlib import Path
 
 import pytest
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))  # sanity_common, next to this file
-sys.path.insert(
-    0, str(Path(__file__).resolve().parents[5] / "tests/ttnn/distributed/teardown_sanity")
-)  # sanity_rank_rows
-import sanity_common  # noqa: E402
+import sanity_common
+from sanity_common import DEADLINE_END, MAPPING, PYTHON, Result, run_case
 
-from sanity_common import (
-    _session_dirs,
-    DEADLINE_END,
-    DEADLINE_HANG,
-    clean,
-    ended,
-    fault_delivered,
-    legacy_cmd,
-    mpirun_path,
-    nonzero,
-    run_case,
-    PYTHON,
-    ROOT,
+# a one-galaxy Blackhole descriptor: as rank 1's descriptor it disagrees with rank 0's; alone it is a mock with no device
+CONFLICT_DESC = (
+    "tt_metal/third_party/tt-cluster-descriptors/blackhole/single_bh_galaxy_clus_desc/single_bh_galaxy_clus_desc.yaml"
 )
-from sanity_rank_rows import CONFLICT_DESC, MGD_QUAD, conflict_mapping, rc_contains, solve_cmd  # noqa: E402
 
 
-def probe_fixture(path: Path):
+def conflict_mapping(tmp: Path) -> Path:
+    """The dual-galaxy mapping with rank 1's descriptor replaced by a different Blackhole machine: two ranks that
+    disagree."""
+    text = MAPPING.read_text()
+    lines = [(f'  1: "{CONFLICT_DESC}"' if line.strip().startswith('1: "') else line) for line in text.splitlines()]
+    p = tmp / "conflict_mapping.yaml"
+    p.write_text("\n".join(lines) + "\n")
+    return p
+
+
+def rc_contains(r: Result, rank: int, needle: str) -> None:
+    """Rank ``rank`` reported an error line containing ``needle`` (the harness keeps each rank's non-success lines)."""
+    lines = r.rcs.get(rank, [])
+    assert any(
+        needle in x for x in lines
+    ), f"rank {rank} did not report {needle!r}; it reported {lines}\n{r.log[-3000:]}"
+
+
+def probe_fixture(path: Path, *args: str):
     """An autouse fixture that points the harness at this suite's rank program before every row (two suites may
     share one pytest session)."""
 
     @pytest.fixture(autouse=True)
-    def _probe():
-        sanity_common.PROBE = path
-        yield
+    def _probe(monkeypatch):
+        if path.suffix == ".py":
+            command = [PYTHON, str(path), *args]
+        elif os.access(path, os.X_OK):
+            command = [str(path), *args]
+        else:
+            pytest.skip(f"{path} is not built (BUILD_TESTS)")
+        monkeypatch.setattr(sanity_common, "RANK_PROGRAM", command)
 
     return _probe
 
