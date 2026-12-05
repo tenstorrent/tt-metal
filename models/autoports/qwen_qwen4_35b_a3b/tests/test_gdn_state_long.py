@@ -57,6 +57,7 @@ def main():
             D = {L: dict(S=c0(cs["S"]).reshape(8, 128, 128), hist=c0(cs["hist"])) for L, cs in carry.gdn.items()}
             D["logits"] = None if lg is None else torch.as_tensor(lg).float().flatten()
             D["ple_conv"] = carry.ple_conv
+            D["ple_ctx"] = carry.ple_ctx
             torch.save(D, a.dump)
         ok = True
         for L in sorted(carry.gdn):
