@@ -194,8 +194,14 @@ class Matvec(Stage):
     headers = ("stages/matvec.hpp",)
 
     def __init__(self, name, w, xfeed: XFeed, *, wdtype="bf8", out_dtype="bf16", out=None, fidelity=None,
-                 nc: int | None = None, layout: str = "contig", kgroups: int = 1, x_local: bool = False):  # fmt: skip
+                 nc: int | None = None, layout: str = "contig", kgroups: int = 1, x_local: bool = False,
+                 x_pre: dict | None = None):  # fmt: skip
         self.name, self.xfeed = name, xfeed
+        # x_pre (GR "mid on the W_up readers", gr_stage QMK_GR_MIDRD): x = bf16(silu(sum_g d_g / 4)) formed on every
+        # reader from the W_down partials in L1 instead of an x_land epoch: dict(land = the fp32 [TR, 32]-tile L1 tensor
+        # on the readers (tile g nd + k), out = the W_down OutL1 (its semaphore / per-core target), dg, nd). xfeed only
+        # gives K (not an x_land user)
+        self.x_pre = x_pre
         self.w = w if isinstance(w, (list, tuple)) else None
         self.w1 = w if not isinstance(w, (list, tuple)) else None
         self.wdtype, self.out_dtype = wdtype, out_dtype
@@ -289,9 +295,24 @@ class Matvec(Stage):
                     self.contrib[r] = (own, base + i)
                 self.owner[own] = (b.sem_add("mv_red", rd.cores[own], len(others)), len(others))
         # x epoch bookkeeping
-        b.state["x"]["users"][self.xfeed.epoch].append(self)
         tr = b.tr
-        self.cb_x = b.cb_index("x_land")
+        if self.x_pre is None:
+            b.state["x"]["users"][self.xfeed.epoch].append(self)
+            self.cb_x = b.cb_index("x_land")
+        else:
+            xp = self.x_pre
+            if self.kgroups > 1:
+                raise ValueError(f"{self.name}: x_pre with kgroups")
+            if self.kt > xp["nd"]:
+                raise ValueError(f"{self.name}: x_pre: K tiles {self.kt} > landed tiles per group {xp['nd']}")
+            self.cb_x = b.cb("mv_xpre", rd.cores, "bf16", self.kt, tile_rows=tr)
+            self.cb_d = b.cb_tensor("mv_d", rd.cores, "fp32", tile_rows=tr, fp32_dest=True)
+            b.bind_cb("mv_d", xp["land"])
+            self.d_sem = b.sem(xp["out"].sem_key, rd.cores)
+            tg = {xp["out"].targets[tuple(c)] for c in rd.cores}
+            if len(tg) != 1:
+                raise ValueError(f"{self.name}: x_pre: readers wait for different W_down counts {tg}")
+            self.d_tgt = tg.pop()
         b.state.setdefault("rings", set()).add(self.wdtype)
         self.cb_w = b.cb(("ring", self.wdtype), rd.cores, self.wdtype, 3 * self.ch)
         self.cb_part = b.cb("mv_part", rd.cores, "fp32", 2, tile_rows=b.ptr)
@@ -391,6 +412,9 @@ class Matvec(Stage):
         cap = max(per // self.tb, req["pages"])
         req["pages"] = cap
         b.cb_reqs["mv_inbox"]["pages"] = max(1, max(b.state.get("inbox_slots", {}).values(), default=1))
+        if self.x_pre is not None:  # its own CB_X: popped by itself
+            self.x_wait, self.x_pop = False, True
+            return
         users = b.state["x"]["users"][self.xfeed.epoch]
         self.x_wait = users[0] is self
         self.x_pop = users[-1] is self
@@ -406,7 +430,7 @@ class Matvec(Stage):
     def calls(self, b: MkBuilder):
         rd = b.readers
         cap = b.cb_reqs[("ring", self.wdtype)]["pages"]
-        xcap = b.state["x"]["kmax"] // TILE
+        xcap = b.state["x"]["kmax"] // TILE if self.x_pre is None else self.kt
         rank = {c: r for r, c in enumerate(rd.cores)}
         waddr = self.wt.buffer_address()
         tr = b.tr
@@ -428,6 +452,12 @@ class Matvec(Stage):
                         CB_OWN=self.cb_own, CB_INBOX=self.cb_inbox, HW_A=self.cb_x, HW_B=self.cb_w, HW_OUT=self.cb_out,
                         PTR=b.ptr, XG_NT=(1 << 16) if self.x_local else (self.xg_nt or self.nt),
                         REINIT=int(os.environ.get("QMK_MV_REINIT", "0")))  # fmt: skip
+        xp_c = {}
+        if self.x_pre is not None:  # (absent otherwise: the default path's consts / generated code are unchanged)
+            dn = self.x_pre["dg"] * self.x_pre["nd"]
+            xp_c = dict(X_PRE=1, CB_D=self.cb_d, DN=dn, DG=self.x_pre["dg"], ND=self.x_pre["nd"])
+            c_consts.update(xp_c)
+            xp_c = dict(xp_c, D_SEM=self.d_sem, D_TGT=self.d_tgt)
         out = self.out
         if isinstance(out, OutDram):
             gstride = 0
@@ -479,6 +509,7 @@ class Matvec(Stage):
                          XCAP=xcap, CB_PART=self.cb_part, CB_OUT=self.cb_out, CB_INBOX=self.cb_inbox,
                          RED_SEM=self.red_sem, PART_TB=ptb, OUT_TB=otb, NC=self.nc, KT=self.kt, OUT_MODE=mode,
                          NDEST=ndest, DEST_SEM=dsem, GSTRIDE=gstride)  # fmt: skip
+        io_consts.update(xp_c)
         return [
             Call("readers", "br", "mv_stream", s_consts, rt=rt_stream),
             Call("readers", "tr", "mv_compute", c_consts, rt=rt_comp),
