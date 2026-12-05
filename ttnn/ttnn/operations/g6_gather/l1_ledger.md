@@ -29,16 +29,18 @@ B: whole W). Exactly one regime's CBs are allocated in a program.
 | `R` (`rows_per_group`) | `R_min ≤ R ≤ 32`, `32 % R == 0` | host plan |
 | `K` (B only) | `2*R*K*4 + 2*R*W*e ≤ L1_BUDGET` | `fits_B(R)`; refusal (ValueError) when false at `R_min` |
 | `W` (B only) | same | same; B only selected when `K*window_bytes > W*e` |
-| depths | 2 each | host constants |
+| depths | `min(2, max blocks per core)` each (A: `index_depth`, `window_depth`; B: `index_depth`, `x_rows_depth`) | host constants `INDEX_DEPTH`/`WINDOW_DEPTH`/`X_ROWS_DEPTH` = 2, clamped in `compute_plan` (verifier fix: a second buffer only buys overlap when the core has a second block) |
 | `L1_BUDGET` | 1347776 B | BB-05 |
 
 ## Total per-core footprint
 
 - **A:** `segments_per_block * S * (4*index_depth + window_bytes*window_depth)` — scales with the
   K-block knob only; independent of W, H, N, C. Max (cap): `2048*(4*2 + 64*2)` = 278528 B.
-  c1: 1 segment × 32 × 136 = 4352 B; c2: ≤ 2 segments = 8704 B.
+  c1 and c2 have one block per core, so the depths clamp to 1: c1: 1 segment × 32 × 68 = 2176 B;
+  c2: 2 segments × 32 × 68 = 4352 B (were 4352 / 8704 B at depth 2).
 - **B:** `R*K*4*index_depth + R*W*e*x_rows_depth` — scales with R (H-block knob), K and W.
-  c3 fp32, R = 8: `8*256*4*2 + 8*256*4*2` = 32768 B; R = 4: 16384 B. c3 shape bf16, R = 8 (or 4): ≤ 24576 B.
+  c3 fp32 on the 110-core BH grid, R = 8 (128 units, ≤ 2 per core, depth 2): `8*256*4*2 + 8*256*4*2`
+  = 32768 B. c3 shape bf16, R = 8: 24576 B.
 
 Every golden INPUT is far below `L1_BUDGET`.
 

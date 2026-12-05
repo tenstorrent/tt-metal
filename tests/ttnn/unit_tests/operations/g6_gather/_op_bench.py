@@ -1,0 +1,38 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Device-time bench for g6_gather (run with scripts/run_safe_pytest.sh --profile --no-py-zones).
+
+Production cases only (BB-22). float32 c3 is dispatched through the plan + descriptor directly
+while float32 is outside SUPPORTED, so its device time is known before the refinement lands.
+Measurement only — correctness lives in test_g6_gather.py.
+"""
+
+import pytest
+import torch
+import ttnn
+
+from ttnn.operations.g6_gather import g6_gather_plan
+from ttnn.operations.g6_gather.g6_gather_program_descriptor import create_program_descriptor
+
+CASES = {
+    "c1_bf16": (((1, 1, 32, 2048), (1, 1, 32, 64)), ttnn.bfloat16, torch.bfloat16),
+    "c2_bf16": (((1, 1, 32, 32768), (1, 1, 32, 128)), ttnn.bfloat16, torch.bfloat16),
+    "c3shape_bf16": (((1, 1, 1024, 256), (1, 1, 1024, 256)), ttnn.bfloat16, torch.bfloat16),
+    "c3_fp32": (((1, 1, 1024, 256), (1, 1, 1024, 256)), ttnn.float32, torch.float32),
+}
+
+
+@pytest.mark.parametrize("case", list(CASES))
+def test_bench(device, case):
+    (xs, ks), dt, tdt = CASES[case]
+    x = ttnn.from_torch(torch.randn(xs).to(tdt), dtype=dt, layout=ttnn.TILE_LAYOUT, device=device)
+    idx = ttnn.from_torch(
+        torch.randint(0, xs[-1], ks, dtype=torch.int32), dtype=ttnn.uint32, layout=ttnn.TILE_LAYOUT, device=device
+    )
+    plan = g6_gather_plan(x, 3, idx)
+    for _ in range(3):
+        out = ttnn.allocate_tensor_on_device(ttnn.Shape(list(ks)), dt, ttnn.TILE_LAYOUT, device, x.memory_config())
+        ttnn.generic_op([x, idx, out], create_program_descriptor(plan, x, idx, out))
+    ttnn.synchronize_device(device)
+    print(f"PLAN {case}: {plan.regime} R={plan.rows_per_group} spb={plan.segments_per_block} cores={plan.num_cores}")

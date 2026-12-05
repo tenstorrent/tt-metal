@@ -70,8 +70,13 @@ def select_regime(W, K, e, window_bytes):
     return REGIME_WINDOW_LOOKUP if K * window_bytes <= W * e else REGIME_ROW_GROUP_STREAM
 
 
-def _footprint_b(R, W, K, e):
-    return R * K * INDEX_ELEM_BYTES * INDEX_DEPTH + R * W * e * X_ROWS_DEPTH
+def _footprint_b(R, W, K, e, index_depth=INDEX_DEPTH, x_rows_depth=X_ROWS_DEPTH):
+    return R * K * INDEX_ELEM_BYTES * index_depth + R * W * e * x_rows_depth
+
+
+def _effective_depth(depth, max_blocks_per_core):
+    """A second buffer only buys overlap when a core has a second block to fetch."""
+    return max(1, min(depth, max_blocks_per_core))
 
 
 @lru_cache(maxsize=None)
@@ -111,7 +116,11 @@ def compute_plan(x_shape, idx_shape, e, grid, window_bytes) -> G6GatherPlan:
         total_units = num_tile_rows * Kt * (TILE_ELEMS // S)
         num_cores, _, _, max_per_core = _split(grid, total_units)
         spb = max(1, min(max_per_core, MAX_LOOKUPS_PER_BLOCK // S))
-        footprint = spb * S * (INDEX_ELEM_BYTES * INDEX_DEPTH + window_bytes * WINDOW_DEPTH)
+        max_blocks = -(-max_per_core // spb)
+        index_depth = _effective_depth(INDEX_DEPTH, max_blocks)
+        window_depth = _effective_depth(WINDOW_DEPTH, max_blocks)
+        x_rows_depth = 0
+        footprint = spb * S * (INDEX_ELEM_BYTES * index_depth + window_bytes * window_depth)
         R = 0
     else:
         S = 0
@@ -124,8 +133,11 @@ def compute_plan(x_shape, idx_shape, e, grid, window_bytes) -> G6GatherPlan:
             )
         R = next((r for r in candidates if num_tile_rows * (TILE_DIM // r) >= max_cores), candidates[-1])
         total_units = num_tile_rows * (TILE_DIM // R)
-        num_cores, _, _, _ = _split(grid, total_units)
-        footprint = _footprint_b(R, W, K, e)
+        num_cores, _, _, max_per_core = _split(grid, total_units)
+        index_depth = _effective_depth(INDEX_DEPTH, max_per_core)
+        x_rows_depth = _effective_depth(X_ROWS_DEPTH, max_per_core)
+        window_depth = 0
+        footprint = _footprint_b(R, W, K, e, index_depth, x_rows_depth)
 
     if footprint > L1_BUDGET:
         raise ValueError(f"g6_gather: L1 footprint {footprint} B exceeds the bound {L1_BUDGET} B")
@@ -137,9 +149,9 @@ def compute_plan(x_shape, idx_shape, e, grid, window_bytes) -> G6GatherPlan:
         segment_elems=S,
         segments_per_block=spb,
         rows_per_group=R,
-        index_depth=INDEX_DEPTH,
-        window_depth=WINDOW_DEPTH,
-        x_rows_depth=X_ROWS_DEPTH,
+        index_depth=index_depth,
+        window_depth=window_depth,
+        x_rows_depth=x_rows_depth,
         num_tile_rows=num_tile_rows,
         tensor_w_tiles=Wt,
         tensor_k_tiles=Kt,
@@ -160,7 +172,18 @@ def _cb(index, page_size, num_pages, dtype, cores):
     )
 
 
-def create_program_descriptor(plan: G6GatherPlan, x, index, out) -> ttnn.ProgramDescriptor:
+# BB-07: the program description is built once per call signature. The cache key is the frozen
+# plan (shapes, element size, grid, alignment -> every CT arg, CB and core range) plus the dtype
+# (CB data format); index dtype/layout and the DRAM-interleaved placement of all three tensors are
+# fixed by validate(). On a hit only the three buffer addresses in the runtime args are rewritten.
+_DESCRIPTOR_CACHE = {}
+
+# Runtime-arg slots that carry buffer addresses (the only per-call values).
+_READER_X_ADDR, _READER_IDX_ADDR = 0, 1
+_WRITER_OUT_ADDR = 0
+
+
+def _build_program_descriptor(plan: G6GatherPlan, x, index, out) -> ttnn.ProgramDescriptor:
     _, all_cores, assignment, _ = _split(plan.grid, plan.total_units)
     e = plan.elem_bytes
 
@@ -196,14 +219,11 @@ def create_program_descriptor(plan: G6GatherPlan, x, index, out) -> ttnn.Program
     writer_ct = list(common_ct)
     writer_ct.extend(ttnn.TensorAccessorArgs(out).get_compile_time_args())
 
-    x_addr = x.buffer_address()
-    idx_addr = index.buffer_address()
-    out_addr = out.buffer_address()
     reader_rt = ttnn.RuntimeArgs()
     writer_rt = ttnn.RuntimeArgs()
     for cx, cy, start, count in assignment:
-        reader_rt[cx][cy] = [x_addr, idx_addr, start, count]
-        writer_rt[cx][cy] = [out_addr, start, count]
+        reader_rt[cx][cy] = [0, 0, start, count]  # addresses patched per call
+        writer_rt[cx][cy] = [0, start, count]
 
     reader = ttnn.KernelDescriptor(
         kernel_source=str(KERNEL_DIR / "g6_gather_reader.cpp"),
@@ -220,3 +240,25 @@ def create_program_descriptor(plan: G6GatherPlan, x, index, out) -> ttnn.Program
         config=ttnn.WriterConfigDescriptor(),
     )
     return ttnn.ProgramDescriptor(kernels=[reader, writer], semaphores=[], cbs=cbs)
+
+
+def create_program_descriptor(plan: G6GatherPlan, x, index, out) -> ttnn.ProgramDescriptor:
+    """The cached descriptor of (plan, dtype) with this call's buffer addresses patched in."""
+    key = (plan, x.dtype)
+    cached = _DESCRIPTOR_CACHE.get(key)
+    if cached is None:
+        pd = _build_program_descriptor(plan, x, index, out)
+        reader_args = pd.kernels[0].runtime_args
+        writer_args = pd.kernels[1].runtime_args
+        cores = [(cx, cy) for cx, cy, _, _ in _split(plan.grid, plan.total_units)[2]]
+        cached = (pd, [(reader_args[cx][cy], writer_args[cx][cy]) for cx, cy in cores])
+        _DESCRIPTOR_CACHE[key] = cached
+    pd, per_core_args = cached
+    x_addr = x.buffer_address()
+    idx_addr = index.buffer_address()
+    out_addr = out.buffer_address()
+    for r_args, w_args in per_core_args:
+        r_args[_READER_X_ADDR] = x_addr
+        r_args[_READER_IDX_ADDR] = idx_addr
+        w_args[_WRITER_OUT_ADDR] = out_addr
+    return pd

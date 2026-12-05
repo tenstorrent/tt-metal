@@ -1,0 +1,69 @@
+# Operation Requirements: g6_gather
+
+## Definition
+- **Formula**: `out[n, c, h, k] = x[n, c, h, idx[n, c, h, k]]`, dim = 3 (dim = -1 canonicalizes to 3); every output value is a bit-identical copy of an element of x.
+- **PyTorch Reference**: `torch.gather(x.view(int_t), 3, idx.to(torch.int64)).view(x.dtype)` with `int_t` = int16 (bf16) / int32 (fp32). Uses the integer view so bf16 NaN payloads survive; see `eval/golden_tests/g6_gather/helpers.py::pytorch_g6_gather`.
+- **Import Path**: `from ttnn.operations.g6_gather import g6_gather`
+- **Function Signature**: `g6_gather(input_tensor: ttnn.Tensor, dim: int, index: ttnn.Tensor) -> ttnn.Tensor`. x: (N, C, H, W) TILE DRAM-interleaved; index: (N, C, H, K) uint32 TILE DRAM-interleaved; result: (N, C, H, K), dtype of x, TILE, DRAM interleaved.
+
+## Phases
+
+> **Non-regression rule**: Every refinement must pass all tests from prior phases.
+> **Drift signal**: XPASS-strict failures mean the implementer added support but forgot to update SUPPORTED. The implementer fixes by updating SUPPORTED.
+> **Checkbox protocol**: Implementer marks `[x]` when the refinement is complete and all tests pass, `[~]` when real work landed but at least one named axis value is deferred (treated as completed by the queue, surfaced as partial), `[ ]` only when nothing usable was produced.
+> **Refinement ID + follow-up naming (mandatory — the runner parses this)**: Primary refinements are `Refinement N` (e.g. `Refinement 1`, `Refinement 2`). When you ship `[~]` partial and file the sharper follow-up the partial-tick protocol requires, name it by appending a lowercase letter to the parent's number: `Refinement 1b`, `Refinement 1c`, … (never `Refinement 1.5`, `Refinement 1 (follow-up)`, or a fresh number). Order follow-ups immediately after their parent so the queue runs them before later refinements — a partial's remaining-blocker follow-up must be picked next, not leapfrogged. The runner's parser matches exactly `Refinement \d+[a-z]?`; any other shape is invisible to the queue and silently skipped.
+
+> **Golden runs**: until the eval harness fixes the L1-capture/trace clash (see `verification_report.md` → "Harness finding"), grade with `EVAL_CAPTURE_L1=0 eval/eval_test_runner.sh eval/golden_tests/g6_gather/ <dir>`. With the default, the c2 trace case fails and hangs the next case, whatever the op does.
+
+### [x] Phase 0 — Core Implementation
+
+- **SUPPORTED dtype**: [bfloat16]
+- **SUPPORTED layout**: [TILE]
+- **SUPPORTED shape-derived axes**: alignment = tile_aligned only
+- **SUPPORTED op-specific axes**: dim ∈ {3} (after `dim % 4`; -1 accepted)
+- **Cores**: full grid via `split_work_to_cores(row_wise=True)` (c1 64 cores = all 64 segments; c2 and c3 110 cores)
+- **Regimes**: A "window_lookup" (c1, c2) and B "row_group_stream" (c3 shape), selected by `K*window_bytes ≤ W*e`
+- **Compute config**: none (no compute kernel; nothing is computed)
+- **Golden baseline**: 7 supported_pass, 3 xfail_expected (float32), 0 loud (+5 regression tests passing)
+- **Device ns**: c1 5.5 µs, c2 10.6 µs, c3-shape bf16 104 µs, c3 fp32 (pre-SUPPORTED) 90.3 µs
+
+### [ ] Refinement 1 — float32 input/result
+
+**Goal**: add `ttnn.float32` to `SUPPORTED["dtype"]`. This lands the full contract of the perf-flagged case (c3: x (1,1,1024,256) fp32, index (1,1,1024,256), TILE, DRAM interleaved, dim 3, no compute config) and is TARGET's only remaining gap. The kernels are already templated on `elem_bytes` (`elem_t` = `uint32_t` for fp32; regime A `S = 16`; regime B `R_min = 1`), and the verifier's precision baseline already shows the float32 program bit-exact on device for c3. So the expected work is the SUPPORTED change, plus proving the fp32-specific rules rather than assuming them:
+- the special-pattern case (−0.0, `0x00000001` subnormal, ±inf, `0x7FC00001` qNaN, `0x7F800001` sNaN) bit-exact. No path may touch an unpacker or packer, since fp32 there is cut to 19 bits.
+- a float32 run of regime A, the windows path with `S = 16` (`window_bytes/e`). Use an fp32 version of the c1 shape inside the acceptance test only (BB-22: one case, because the regime is otherwise unexercised in fp32). This cell is not added to the golden suite.
+- the plan's fp32 footprint inside BB-05 and reported through `g6_gather_plan`.
+
+**Implementation skill**: /numeric-formats-metal
+
+**Verifier notes**: Only the dtype part of the skill applies. There's no compute kernel, so `compute_kernel_config`, `fp32_dest_acc_en`, fidelity and `UnpackToDestFp32` do **not** apply: do not add a compute config (the prompt forbids it). There are no block formats in TARGET, so nothing goes to EXCLUSIONS. The refinement is deliberately small and stands alone because TARGET has no other gap to bundle it with. It must land first: Refinements 2 and 3 measure and optimize exactly this fp32 config, never a bf16 stand-in. The acceptance test's `c3_fp32` and `special_values[c3_fp32]` cases switch from "expect UnsupportedAxisValue" to a bit-exact check automatically once SUPPORTED holds float32.
+
+**Done when**: `verify_supported` shows the 3 float32 cells (c3 cartesian and the two fp32 loose cases) in `supported_pass`, with 0 in every loud category. The acceptance suite passes, including the fp32 regime-A case. Device ns of c1, c2 and c3-shape bf16 are unchanged.
+
+### [ ] Refinement 2 — Balance and slim the regime-B select on the perf-flagged c3 fp32 profile
+
+**Type**: perf
+
+**Goal**: `feature_spec.LOOSE_CASES[0]` flags c3 as the mandatory perf target: float32, TILE, DRAM interleaved, x (1,1,1024,256), index (1,1,1024,256), K = W = 256, exact gate. Its goal is to beat the incumbent and come within 1.35× of the hardware bound. The case moves 2 MiB of reads and 1 MiB of writes, so the DRAM floor is roughly 7–8 µs; reconcile that with `/perf-ceiling-dm` before claiming a ratio. It runs at **90.3 µs** today. The bf16 zone data shows the writer's scalar select (one RISC-V load/store per output, ~34 cycles per lookup, 262144 lookups) is the critical path, against ~9.5 µs for the reader. This phase takes the cheap levers on that select:
+- **core balance**: R = 8 gives 128 units on 110 cores, so 18 cores do 2 units (max/avg ≈ 1.7). The fp32 `R_min` is 1, so a finer R (e.g. 1–2 → 1024/512 units) evens the load. Check the `max/p50` of the BRISC kernel span before and after (`/perf-measure` "is the work EVEN?"). This is a knob-turn on `rows_per_group` (and on the occupancy rule in `compute_plan`). Block size trades per-unit fixed cost against balance, so co-tune it with `x_rows_depth`/`index_depth` (more units per core is when depth 2 starts to overlap).
+- **per-lookup instruction cost**: `select_row_group` recomputes `i / 32`, `i % 32`, the face column and the row base per element through `volatile` pointers. Hoist the per-row and per-`kt` terms. Read idx and x through non-volatile pointers after `cb_wait_front` (the data has landed). Unroll the 16-wide face row. Precompute the column offset from `i` with shifts and masks only.
+
+Draw levers from the T1/T2 entries of `ttnn/ttnn/operations/examples/master.md` and the design's perf lamps ("selection CPU cost (B, c3)", "overlap (B)"). No SUPPORTED change.
+
+**Verifier notes**: depends on Refinement 1 (the target config must be in SUPPORTED). Keep the in-place aliasing invariants (`j*e ≤ j*4`; idx[j] read before out[j] is written) and the `min(i, W-1)` clamp. The select must stay an integer copy. Refinement 3 builds on the per-lookup cost this phase reaches, so record the cycles per lookup.
+
+**Done when**: device ns on c3 fp32 improves measurably from 90.3 µs, with the exact gate still bit-exact (incl. the fp32 special-pattern case). The golden suite stays green. No regression across the config-spanning guard set: c1 bf16 (regime A, 1 block/core), c2 bf16 (regime A, wide W) and c3-shape bf16 (regime B, bf16).
+
+### [ ] Refinement 3 — Spread the regime-B select over more RISC-Vs on the perf-flagged c3 fp32 profile
+
+**Type**: perf
+
+**Goal**: the same flagged target (c3 fp32, `LOOSE_CASES[0]`, goal ≤ 1.35× of the ~7–8 µs data-movement bound). After Refinement 2, one RISC-V per core still does all 262144/110 lookups while the reader is idle for most of the kernel. Reaching ~10 µs needs a per-core select budget of only a few cycles per lookup, which one RISC can't hit. Restructure regime B so the select runs in parallel:
+- split each row group's lookups between the writer (BRISC) and the reader (NCRISC). The reader selects its half after issuing the next unit's reads, the design lamp "split each row group's lookups between writer and reader". This needs a CB/semaphore hand-over so the writer stores only after both halves land.
+- optionally, a compute kernel whose three TRISCs run integer L1 loads/stores on further slices. It must stay a pure integer copy that never touches the unpacker or packer, to preserve fp32 and NaN bits.
+
+Pick and verify the split from `ttnn/ttnn/operations/examples/master.md` (`split_reader` for splitting one RISC's work across NCRISC+BRISC; `double_buffer` for overlap). This is a ⭐⭐⭐-class restructure and is the whole phase. No SUPPORTED change.
+
+**Verifier notes**: depends on Refinement 2. It's a scheme change inside one core (a new intra-core hand-over), not a cross-core one: no mcast, and x is still read once (prompt rule: no row band read per core that uses it). BB-03: every hand-over completes before kernels return. BB-06: three repeat runs bit-identical (an early hand-over gives a run-to-run difference). BB-04: the kernel image must still fit with profiler zones on.
+
+**Done when**: device ns on c3 fp32 improves measurably over the Refinement 2 result, toward ≤ 1.35× of the reconciled bound. Bit-exact under the exact gate (incl. specials and three repeat runs). Golden suite green. No regression on the guard set (c1 bf16, c2 bf16, c3-shape bf16).

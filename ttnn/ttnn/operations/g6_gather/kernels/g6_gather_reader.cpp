@@ -26,8 +26,7 @@ void kernel_main() {
 
     if constexpr (regime == REGIME_WINDOW_LOOKUP) {
         static_assert(window_bytes % NOC_DRAM_READ_ALIGNMENT_BYTES == 0, "window must be a DRAM read window");
-        static_assert(
-            regime != REGIME_WINDOW_LOOKUP || FACE_ELEMS % seg_div == 0, "a segment must lie within one face");
+        static_assert(FACE_ELEMS % seg_div == 0, "a segment must lie within one face");
         for (uint32_t done = 0; done < num_units;) {
             const uint32_t nseg = (num_units - done) < segments_per_block ? (num_units - done) : segments_per_block;
             const uint32_t g0 = unit_start + done;
