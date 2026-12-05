@@ -51,3 +51,21 @@ RULE-MYSTIC.txt in /home/smarton/fasth3/private/blur-mystic (pass line a-f, unch
   `/home/smarton/fasth3/private/blur-mystic-1352/TABLE.txt`. If `done` is missing but the arms' clips exist:
   `FORCE=1 tt-project/harness/bin/fasth3-cpu bash tt-project/t1352/post1352.sh v1tm025 all` detached. Do NOT start a
   fourth job: what is missing after three goes into the hand-off as not run.
+
+## 11:20 PST: ended (run 4900)
+
+- Jobs: 994 failed (exit 7 at the 600 s limit, no clip: cold weight load and kernel compiles); 006 completed (exit 0, 09:26 to
+  10:19 PST), 15 clips kept. Chain `b` did not run (two blx04 jobs in all). Post steps ended 11:04 PST. Nothing of this task runs.
+- TABLE.txt rebuilt 11:11 PST (290 lines, sha256 252d802188524058) after two fixes in table1352.py (commit 243c5d242cc7):
+  an arm with only its block's first clip has no steady mean (d-euler-small); the U decode ran inside the pipeline call on the
+  refine 0.4 clips, so it is taken off their seconds (rule ADD-3: outside the timed parts; both figures printed).
+- Flicker source (section 0, through 512p, three-seed mean): S 2.78, U 2.75, C 2.84, D 1.90; E 0.95; small pass 94%, upscaler
+  -4%, refine +10%. Same stage on each seed and on the one-still-set view. Made in the small pass. FIRST note sent 11:11 PST.
+- Arms: none passes lines a to f. a-4p3 fur 1.25/1.29/1.74, flicker 2.10, 11.20 s, luma -5.0 at frame 120, head duck on seed 42.
+  b-refine04 fur 0.99/1.33/1.94, flicker 2.87, 14.10 s. c-refine05 fur 1.04/1.11/1.69, flicker 2.67, 14.40 s, no head duck.
+  d-euler-small seed 44 only (not judged): flicker 2.04, sign text 1.51, luma -13.5 at frame 120 against C.
+- AI looks: crops-s{44,42,43}.jpg (no arm shows single strands at frames 8 and 24; Console does), first12-c-r0.5-s44.jpg,
+  first12-a-4+3-s42.jpg.
+- Not rendered: d-euler-small seeds 42 and 43, d-refine025, e-euler-both. No note to sulphur (no arm passes).
+- Model cards: only task 1094's read of the card's workflow file is on record, no URL: written as an assumption.
+- Order o497 (11:11 PST update) changed no step.
