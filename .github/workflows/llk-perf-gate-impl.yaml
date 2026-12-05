@@ -133,6 +133,11 @@ on:
           event to read it from. Labels the report only.
         required: false
         type: string
+      promote_on_pass:
+        description: "On a pass, upload the measured run to the warehouse as the pinned baseline"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   actions: read
@@ -157,6 +162,7 @@ jobs:
         # the 15 minutes an ubuntu-slim job gets. The warehouse step fetches the history it needs.
         with:
           sparse-checkout: |
+            .github/actions/upload-data-via-sftp
             .github/scripts
             tt_metal/tt-llk/perf
             tt_metal/tt-llk/tests/python_tests/helpers/perf
@@ -731,6 +737,7 @@ jobs:
           esac
 
       - name: Gate verdict
+        id: verdict
         if: always()
         env:
           ARCH: ${{ inputs.arch }}
@@ -802,6 +809,51 @@ jobs:
           KIND=pass
           echo "✅ No regressions detected"
           cat perf_gate_report.md
+          echo "promote=${{ inputs.promote_on_pass }}" >> "$GITHUB_OUTPUT"
+
+      - name: Download the measured shards
+        if: steps.verdict.outputs.promote == 'true'
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          pattern: perf-data-${{ inputs.arch }}-*
+          path: promote_in
+          run-id: ${{ inputs.perf_run_id || github.run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Make the measured run the pinned baseline
+        if: steps.verdict.outputs.promote == 'true'
+        run: |
+          pip install pyarrow
+          mkdir -p generated/llk_perf
+          python3 - <<'PYTHON'
+          import glob
+          import pyarrow as pa
+          import pyarrow.parquet as pq
+          from datetime import datetime
+
+          paths = sorted(glob.glob("promote_in/**/*.parquet", recursive=True))
+          table = pa.concat_tables([pq.read_table(p) for p in paths], promote_options="permissive")
+          (arch,) = set(table.column("arch").to_pylist())
+          (workflow_run_id,) = {r.split("-", 1)[0] for r in table.column("run_id").to_pylist()}
+          earliest = min(t for t in table.column("timestamp").to_pylist() if t)
+          run_id = f"baseline-{datetime.fromisoformat(earliest):%Y%m%d}-{workflow_run_id}-{arch}"
+          for column, value in (("run_id", run_id), ("timestamp", earliest), ("pipeline", "baseline")):
+              table = table.set_column(
+                  table.schema.get_field_index(column), column, pa.array([value] * table.num_rows, type=pa.string())
+              )
+          pq.write_table(table, f"generated/llk_perf/llk_perf_{run_id}.parquet", compression="zstd")
+          print(f"{run_id}: {len(paths)} shards, {table.num_rows} rows")
+          PYTHON
+          command -v sftp >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq openssh-client; }
+
+      - name: Upload the new baseline
+        if: steps.verdict.outputs.promote == 'true'
+        uses: ./.github/actions/upload-data-via-sftp
+        with:
+          ssh-private-key: ${{ secrets.SFTP_LLK_PERF_WRITER_KEY }}
+          sftp-batchfile: .github/actions/upload-data-via-sftp/llk_perf_batchfile.txt
+          username: "llk-perf-run-writer"
+          hostname: "s-dbd4b8a190fa40a4b.server.transfer.us-east-2.amazonaws.com"
 
       - name: Upload the gate verdict
         if: always()

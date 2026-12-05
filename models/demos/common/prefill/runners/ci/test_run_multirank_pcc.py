@@ -84,6 +84,11 @@ elif name.startswith("mpirun"):
     os.environ["TEST_MPI_HOST"] = args[args.index("--host") + 1] if "--host" in args else ""
     os.environ["OMPI_COMM_WORLD_RANK"] = "0"
     os.environ["TEST_MPI_NP"] = args[args.index("-np") + 1] if "-np" in args else "1"
+    # Placed by a rankfile instead: one rank per line, as mpirun counts them.
+    map_by = args[args.index("--map-by") + 1] if "--map-by" in args else ""
+    if map_by.startswith("rankfile:file="):
+        wdir = Path(args[args.index("--wdir") + 1]) if "--wdir" in args else Path.cwd()
+        os.environ["TEST_MPI_NP"] = str(len((wdir / map_by.split("=", 1)[1]).read_text().splitlines()))
     if "bash" in args:
         sys.exit(shell_command())
     index = next(i for i, arg in enumerate(args) if arg.endswith("python3"))
@@ -110,9 +115,19 @@ elif args and args[0].endswith("ttrun.py"):
             # One mesh on one host.
             lines = ["rank 0=%s slot=0\n" % args[args.index("--hosts") + 1].split(",")[0]]
             (rankfile.parent / "rank_bindings.yaml").write_text("rank_bindings: []\n")
+        elif args[args.index("--mesh-graph-descriptor") + 1].endswith("sc4_4x4_rr_mgd.textproto"):
+            # Eight meshes: an in-Galaxy one on each host, then a seam one on it and the next host (12 ranks).
+            hosts = args[args.index("--hosts") + 1].split(",")
+            ranks = [r for i, h in enumerate(hosts) for r in (h, h, hosts[(i + 1) % len(hosts)])]
+            lines = ["rank %d=%s slot=%d\n" % (i, host, ranks[:i].count(host)) for i, host in enumerate(ranks)]
+            (rankfile.parent / "rank_bindings.yaml").write_text("rank_bindings: []\n")
         else:
             lines = ["rank %d=worker%d slot=0\n" % (i, i) for i in range(4)]
         rankfile.write_text("".join(lines))
+    # tt-run forwards no PREFILL_* variable to its ranks: drop the caller's measurement knobs, so a knob reaches the
+    # runner only if the launch exports it.
+    for knob in ("PREFILL_PP_LAYER_COUNTS", "PREFILL_USE_TRACE"):
+        os.environ.pop(knob, None)
     sys.exit(shell_command())
 elif args and args[0].endswith("gen_pipeline_binding.py"):
     record("probe")
@@ -188,6 +203,8 @@ elif args[:1] == ["-m"] and args[1].endswith("prefill_producer"):
             continue
         verdict = {"rank": rank, "ok": True, "min_pcc": 0.99, "threshold": threshold,
                    "slots_checked": 1, "per_cache": {"kvpe": 0.99}}
+        if str(rank) in os.environ.get("TEST_MTP_RANKS", "").split(","):
+            verdict["per_cache"]["mtp0.kvpe"] = 0.99
         if rank == last:
             if mode == "false":
                 verdict["ok"] = False
@@ -314,6 +331,7 @@ class MultirankPccHarnessTests(unittest.TestCase):
             "models/demos/common/prefill/runners/topology_configuration/pipeline_prefill_intragalaxy_2x4x4_sp1_mgd.textproto",
             "models/demos/common/prefill/runners/topology_configuration/ci/sc4_4x4_sp1_mgd.textproto",
             "models/demos/common/prefill/runners/topology_configuration/ci/sc1_4x4_rr_mgd.textproto",
+            "models/demos/common/prefill/runners/topology_configuration/ci/sc4_4x4_rr_mgd.textproto",
         ):
             (metal / path).parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(REPO / path, metal / path)
@@ -530,7 +548,7 @@ class MultirankPccHarnessTests(unittest.TestCase):
     KIMI_REQUEST_LEN = {"kimi_k3": 1049600, "kimi_k3_1": 1049600}
     KIMI_4X4_USERS = {"kimi_k3": "127", "kimi_k3_1": "100"}
     # Packed holds more per forward (four chunks), so it fits fewer slots than the one-chunk run, not just one fewer.
-    KIMI_K31_PACKED_USERS = "95"
+    KIMI_K31_PACKED_USERS = "90"
     KIMI_8X4_USERS = {"kimi_k3": "100", "kimi_k3_1": "76"}
     KIMI_4X4_SP_AXIS = {"kimi_k3": 1, "kimi_k3_1": 0}
 
@@ -657,6 +675,102 @@ class MultirankPccHarnessTests(unittest.TestCase):
             "glm53", config="sc1", args=["--variant", "mtp_kv_share"], extra_env={"TEST_TPS": ""}
         )
         self.assertNotIn("TPS GATE", result.stdout + result.stderr)
+
+    def test_a_stage_split_and_an_eager_run_reach_the_runner_only(self):
+        """Stage balancing runs a config with its own split and untraced: both knobs reach every runner rank (tt-run
+        forwards no PREFILL_*), and the config's other settings stay."""
+        knobs = {"PREFILL_PP_LAYER_COUNTS": "8,10,10,10,10,10,10,10", "PREFILL_USE_TRACE": "0"}
+        result, records = self.run_harness(
+            "glm53", config="sc4_rr", hosts=self.SC4_HOSTS, extra_env=knobs, args=["--variant", "mtp_kv_share"]
+        )
+        # (the stub's PCC records carry no MTP caches, so the MTP variant's PCC gate fails here; the env is the point)
+        self.assertIn("resolved shape for glm53_mtp_kv_share/sc4_rr", result.stdout)
+        # (the harness's ranks inherit the caller's env; tt-run's do not: the launch must export each knob itself)
+        launch = " ".join(self.one_record(records, "runner_launch")["args"])
+        for key, value in knobs.items():
+            self.assertIn(f"export {key}={value};", launch)
+        runner = self.one_record(records, "runner")["env"]
+        self.assertEqual(runner["PREFILL_STAGE_HOSTS"], "1,2,1,2,1,2,1,2")
+        for key, value in knobs.items():
+            self.assertEqual(runner[key], value)
+
+    def test_the_callers_trace_setting_wins_over_the_models_own(self):
+        """mistral4's RUNNER_ENV exports PREFILL_USE_TRACE=1 itself: the caller's eager run is exported after it."""
+        result, records = self.run_harness("mistral4", extra_env={"PREFILL_USE_TRACE": "0"})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.one_record(records, "runner")["env"]["PREFILL_USE_TRACE"], "0")
+
+    def test_a_malformed_split_or_trace_setting_stops_before_launch(self):
+        for key, value in (
+            ("PREFILL_PP_LAYER_COUNTS", "8,10,,10"),
+            ("PREFILL_PP_LAYER_COUNTS", "8 10"),
+            ("PREFILL_PP_LAYER_COUNTS", "0,78"),
+            ("PREFILL_USE_TRACE", "yes"),
+            ("PREFILL_USE_TRACE", "1; rm -rf x"),
+        ):
+            with self.subTest(key=key, value=value):
+                result, records = self.run_harness("mistral4", extra_env={key: value})
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertIn(key, result.stderr)
+                self.assertFalse([r for r in records if r["kind"] == "runner_launch"])
+
+    def test_the_mtp_gate_wants_exactly_the_last_stages_ranks(self):
+        """The MTP level runs on the last stage: on SC4 [RING,RING] that stage is ranks 10 and 11 (two hosts); both,
+        and no other rank, must report mtp caches."""
+        for mtp_ranks, passes in (("10,11", True), ("11", False), ("10", False), ("9,10,11", False), ("", False)):
+            with self.subTest(mtp_ranks=mtp_ranks):
+                result, _ = self.run_harness(
+                    "glm53",
+                    config="sc4_rr",
+                    hosts=self.SC4_HOSTS,
+                    extra_env={"TEST_MTP_RANKS": mtp_ranks},
+                    args=["--variant", "mtp_kv_share"],
+                )
+                out = result.stdout + result.stderr
+                if passes:
+                    self.assertIn("PCC GATE PASS", out)
+                else:
+                    self.assertIn("PCC GATE FAIL: expected mtp caches on exactly the last stage's ranks", out)
+
+    def test_the_mtp_gate_on_single_host_stages_wants_only_the_last_rank(self):
+        """GLM-5.3 MTP on sc1: four single-host stages, so only rank 3 may report mtp caches."""
+        for mtp_ranks, passes in (("3", True), ("2,3", False)):
+            with self.subTest(mtp_ranks=mtp_ranks):
+                result, records = self.run_harness(
+                    "glm53", config="sc1", extra_env={"TEST_MTP_RANKS": mtp_ranks}, args=["--variant", "mtp_kv_share"]
+                )
+                self.assertEqual(self.one_record(records, "producer")["env"]["TEST_MPI_NP"], "4")
+                out = result.stdout + result.stderr
+                self.assertIn("PCC GATE PASS" if passes else "PCC GATE FAIL: expected mtp caches", out)
+
+    def test_kimi_k3_1_sc4_rr_is_eight_ring_ring_stages_on_twelve_ranks(self):
+        """sc4_rr: sc4's eight 4x4 stages on the [RING,RING] carve, the seam stages on two hosts each. SP moves to mesh
+        axis 1, so the probe checks that axis's cache; layer acks keep the manifest's D2H transport, packed or not, and
+        each producer rank follows its runner rank's host."""
+        for variant in ([], ["--variant", "packed"]):
+            with self.subTest(variant=variant):
+                result, records = self.run_harness("kimi_k3_1", config="sc4_rr", hosts=self.SC4_HOSTS, args=variant)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                launch = self.one_record(records, "runner_launch")["args"]
+                self.assertTrue(
+                    launch[launch.index("--mesh-graph-descriptor") + 1].endswith("ci/sc4_4x4_rr_mgd.textproto")
+                )
+                runner = self.one_record(records, "runner")["env"]
+                manifest = "kimi_k3_1_packed.json" if variant else "kimi_k3_1.json"
+                self.assertTrue(runner["PREFILL_MANIFEST"].endswith(f"manifests/{manifest}"))
+                self.assertEqual(runner["PREFILL_STAGE_HOSTS"], "1,2,1,2,1,2,1,2")
+                self.assertEqual(runner["PREFILL_FABRIC_MODE"], "2d_torus_xy")
+                self.assertEqual(runner["PREFILL_FUSED_RMSNORM"], "0")
+                self.assertNotIn("PREFILL_LAYER_ACK_D2H", runner)
+                self.assertEqual(runner["PREFILL_SP_AXIS"], "1")
+                self.assert_kimi_4x4_cache_check(result, records, "kimi_k3_1", 1)
+                producer_mpi = [r for r in records if r["kind"] == "mpi" and "prefill_producer" in r["args"][-1]]
+                mpi_args = producer_mpi[0]["args"]
+                self.assertIn("rankfile:file=generated/ttrun/producer_rankfile", mpi_args)
+                producer = self.one_record(records, "producer")["env"]
+                self.assertEqual(producer["PREFILL_STAGE_HOSTS"], "1,2,1,2,1,2,1,2")
+                self.assertEqual(producer["PREFILL_PRODUCER_CHUNKS"], "410")
+                self.assertIn("PCC GATE PASS", result.stdout)
 
     def test_kimi_k3_1_packed_refuses_the_8x4_configs(self):
         """On the 8x4 layout's 5120-token chunks kimi_k3_1_packed.json's budget (10240) packs two, not the four
@@ -1069,6 +1183,42 @@ class MultirankPccHarnessTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("TPS GATE FAIL", result.stdout + result.stderr)
         self.assertEqual(reasons, [])
+
+    def misses_file(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        return Path(directory.name) / "perf_misses"
+
+    def test_a_listed_perf_miss_lets_the_next_launch_run(self):
+        # The miss still fails the job (its last step reads the list) and still marks it non-retryable.
+        misses = self.misses_file()
+        result, reasons = self.failure_records(
+            extra_env={"TEST_TPS": "10000", "PREFILL_EXPECTED_TPS": "17000", "PREFILL_PERF_MISSES": str(misses)}
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("TPS GATE FAIL", result.stdout + result.stderr)
+        self.assertEqual(len(reasons), 1, reasons)
+        self.assertRegex(misses.read_text(), r"^mistral4_\S+: perf gate rc=[1-9]")
+
+    def test_a_perf_miss_is_listed_only_when_everything_else_passed(self):
+        cases = {
+            "runner failure": {"runner_rc": 17},
+            "pcc failure": {"verdict": "false"},
+        }
+        for name, kwargs in cases.items():
+            with self.subTest(name):
+                misses = self.misses_file()
+                result, _ = self.run_harness(
+                    "mistral4",
+                    extra_env={
+                        "TEST_TPS": "10000",
+                        "PREFILL_EXPECTED_TPS": "17000",
+                        "PREFILL_PERF_MISSES": str(misses),
+                    },
+                    **kwargs,
+                )
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertFalse(misses.exists(), misses.read_text() if misses.exists() else "")
 
     def test_perf_gate_pass_records_nothing(self):
         result, reasons = self.failure_records(extra_env={"TEST_TPS": "17000", "PREFILL_EXPECTED_TPS": "17500"})

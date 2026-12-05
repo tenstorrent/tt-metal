@@ -52,13 +52,7 @@ on:
         type: string
         default: ""
     secrets:
-      DATA_API_ROLE:
-        required: true
-      DATA_API_ROUTE_BASE:
-        required: true
       SLACK_BOT_TOKEN:
-        required: false
-      RUNNER_FAILURE_SCAN_CHANNEL:
         required: false
 
 permissions:
@@ -66,8 +60,19 @@ permissions:
   contents: read
   id-token: write
 
+env:
+  # Repo variables (Settings > Secrets and variables > Actions > Variables).
+  # Not secrets, kept out of the public source.
+  # Data-team API route for CI job data (datacentral api-access route 5).
+  DATA_API_ROLE: ${{ vars.RUNNER_FAILURE_DATA_API_ROLE }}
+  DATA_API_ROUTE_BASE: ${{ vars.RUNNER_FAILURE_DATA_API_ROUTE_BASE }}
+  # Slack channel ID for #runner-failure-vibe-alerts.
+  RUNNER_FAILURE_SCAN_CHANNEL: ${{ vars.RUNNER_FAILURE_SCAN_CHANNEL }}
+
 jobs:
   report:
+    # Runs only from main: Slack posting uses SLACK_BOT_TOKEN.
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -89,7 +94,7 @@ jobs:
       - name: Configure AWS credentials
         uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4.3.1
         with:
-          role-to-assume: ${{ secrets.DATA_API_ROLE }}
+          role-to-assume: ${{ env.DATA_API_ROLE }}
           aws-region: us-east-2
 
       - name: Build runner report
@@ -98,7 +103,7 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
           TARGET_RUNNER_NAME: ${{ inputs.runner_name }}
           HOURS: ${{ inputs.hours || '24' }}
-          RUNNER_FAILURE_API_BASE_URL: ${{ secrets.DATA_API_ROUTE_BASE }}
+          RUNNER_FAILURE_API_BASE_URL: ${{ env.DATA_API_ROUTE_BASE }}
           TRIGGERING_FAILURES_JSON: ${{ inputs.triggering_failures_json }}
           ENRICHMENT_JOBS_JSON: ${{ inputs.enrichment_jobs_json }}
           RUN_ENRICHMENT: ${{ inputs.run_enrichment }}
@@ -131,7 +136,7 @@ jobs:
         if: always() && hashFiles('out/runner_failure_report.json') != ''
         env:
           SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
-          DEFAULT_SLACK_CHANNEL: ${{ secrets.RUNNER_FAILURE_SCAN_CHANNEL }}
+          DEFAULT_SLACK_CHANNEL: ${{ env.RUNNER_FAILURE_SCAN_CHANNEL }}
           POST_TO_SLACK: ${{ inputs.post_to_slack }}
           TARGET_RUNNER_NAME: ${{ inputs.runner_name }}
           TRIGGERING_FAILURES_JSON: ${{ inputs.triggering_failures_json }}

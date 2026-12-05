@@ -10,9 +10,16 @@
 #include "../grid_sample_reader_common.hpp"
 // experimental headers already included via grid_sample_reader_common.hpp
 #include "experimental/kernel_args.h"
+#include "api/scratchpad.h"
+#include "api/tensor/local_tensor_accessor.h"
 
 // GRID_INTERLEAVED is defined when the grid tensor is interleaved (read here page by page through
-// tensor::grid); it is absent when the grid is sharded (read in place from the borrowed dfb::grid).
+// tensor::grid into the private scratch::grid_stick); it is absent when the grid is sharded (read in place
+// from the local grid shard).
+//
+// No DFBs: on Quasar a data-movement kernel cannot bind a DFB as both producer and consumer, and these
+// writers are the only kernels. The output shard is written in place through tensor::output, and the
+// zeroed fill stick lives in the private scratch::fill.
 
 // Process single grid point for nearest neighbor - adapted from common utilities
 template <
@@ -23,19 +30,19 @@ template <
     uint32_t input_height,
     uint32_t input_width,
     uint32_t input_stick_nbytes,
-    uint32_t output_dfb_id,
     typename TensorAccessor,
     typename GridPtrType,
-    typename OutputDFB>
+    typename Output,
+    typename FillSrc>
 ALWI void process_grid_point_nearest(
     Noc noc,
     GridPtrType grid_ptr,
     uint32_t grid_idx,
     const TensorAccessor& input_tensor_accessor,
     uint32_t batch_offset,
-    OutputDFB output_dfb,
+    const Output& output,
     uint32_t output_write_offset,
-    uint32_t fill_stick_addr) {
+    const FillSrc& fill) {
     // Compute scaling factors to match prepare_grid.cpp
     constexpr float input_height_f = float(input_height);
     constexpr float input_width_f = float(input_width);
@@ -101,18 +108,12 @@ ALWI void process_grid_point_nearest(
         const uint32_t input_stick_index = batch_offset + (nearest_h * input_width) + nearest_w;
         noc.async_read(
             input_tensor_accessor,
-            output_dfb,
+            output,
             input_stick_nbytes,
             {.page_id = input_stick_index},
             {.offset_bytes = output_write_offset});
     } else {
-        UnicastEndpoint self_ep;
-        noc.async_read(
-            self_ep,
-            output_dfb,
-            input_stick_nbytes,
-            experimental::local_addr(fill_stick_addr, noc.get_noc_id()),
-            {.offset_bytes = output_write_offset});
+        noc.async_read(fill, output, input_stick_nbytes, {}, {.offset_bytes = output_write_offset});
     }
 }
 
@@ -181,20 +182,35 @@ void kernel_main() {
     // Calculate starting batch from global grid stick position
     const uint32_t starting_batch = global_grid_stick_start / grid_hw;
 
-    // Get local grid data base address (already in L1)
-    DataflowBuffer grid_dfb(dfb::grid);
-    DataflowBuffer output_dfb(dfb::out);
-    DataflowBuffer fill_dfb(dfb::fill);
     Noc noc;
+    const LocalTensorAccessor<uint32_t> output(tensor::output);
 
-    const uint32_t l1_grid_base_addr = grid_dfb.get_write_ptr();
+#ifdef GRID_INTERLEAVED
+    // Landing area for one grid stick at a time.
+    const Scratchpad<uint16_t> grid_stick(scratch::grid_stick);
+    const uint32_t l1_grid_base_addr = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&grid_stick[0]));
+#else
+    // This core's grid shard, read in place. The host or another core wrote it over the NoC, which bypasses
+    // the DM cache on Quasar, so hold a lock over the whole shard: acquiring it invalidates stale lines.
+    const LocalTensorAccessor<uint16_t> grid_shard(tensor::grid);
+    const auto grid_shard_lock =
+        grid_shard.scoped_lock(0, grid_nsticks_per_core * grid_stick_nbytes / sizeof(uint16_t));
+    const uint32_t l1_grid_base_addr = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&grid_shard[0]));
+#endif
 
     // Process each grid stick assigned to this core
     uint32_t grid_stick_idx = 0;
     uint32_t l1_grid_addr = l1_grid_base_addr;
 
-    uint32_t fill_stick_addr = fill_dfb.get_write_ptr();
-    zero_out_page(noc, fill_dfb);
+    // Zeroed stick copied in for out-of-range samples. The stores go through the DM cache on Quasar; releasing
+    // the lock writes them back before the NoC reads the stick.
+    const Scratchpad<uint32_t> fill(scratch::fill);
+    {
+        const auto fill_lock = fill.scoped_lock(0, input_stick_nbytes / sizeof(uint32_t));
+        for (uint32_t i = 0; i < input_stick_nbytes / sizeof(uint32_t); i++) {
+            fill[i] = 0;
+        }
+    }
 
     // For split reader: track grid point index starting from reader_id
     uint32_t in_grid_row_idx = 0;
@@ -223,8 +239,10 @@ void kernel_main() {
 
 #ifdef GRID_INTERLEAVED
         noc.async_read(
-            grid_tensor_accessor, grid_dfb, grid_stick_nbytes, {.page_id = grid_stick_idx + start_page_id}, {});
+            grid_tensor_accessor, grid_stick, grid_stick_nbytes, {.page_id = grid_stick_idx + start_page_id}, {});
         noc.async_read_barrier();
+        // The NoC wrote the stick behind the DM cache: invalidate it before reading it.
+        const auto grid_stick_lock = grid_stick.scoped_lock(0, grid_stick_nbytes / sizeof(uint16_t));
 #endif
         uint32_t output_write_offset =
             grid_stick_idx * grid_batching_factor * input_stick_nbytes + in_grid_row_idx * input_stick_nbytes;
@@ -238,25 +256,18 @@ void kernel_main() {
                 align_corners,
                 input_height,
                 input_width,
-                input_stick_nbytes,
-                dfb::out>(
+                input_stick_nbytes>(
                 noc,
                 grid_stick_ptr,
                 in_grid_row_idx,
                 input_tensor_accessor,
                 batch_offset,
-                output_dfb,
+                output,
                 output_write_offset,
-                fill_stick_addr);
+                fill);
         } else {
             // Padding stick beyond valid batches - write zeros
-            UnicastEndpoint self_ep;
-            noc.async_read(
-                self_ep,
-                output_dfb,
-                input_stick_nbytes,
-                experimental::local_addr(fill_stick_addr, noc.get_noc_id()),
-                {.offset_bytes = output_write_offset});
+            noc.async_read(fill, output, input_stick_nbytes, {}, {.offset_bytes = output_write_offset});
         }
 
         // Always advance once after processing
