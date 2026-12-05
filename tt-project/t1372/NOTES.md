@@ -29,3 +29,20 @@ Goal: an arm that keeps the background on hedgehog ex4 start-picture clips (10 s
    tables per the 14:59 update, pairs into /home/smarton/fasth3/private/bg-kept/t1372/, verdict by RULE-BG part 5 and
    (Mystic) RULE-MYSTIC-ADD-1 + the 14.10 s line.
 2. ROWS note, answer, result.json (message = the full answer), obligation o497 receipt.
+
+## Readings of RULE-BG part 5 lines c, d, f, fixed 2026-12-05 15:59 PST (before any arm clip of this task existed: chain b was still held on the broker update, no job submitted)
+- The rule file is not touched. These are the readings table1372.py prints; they are the stricter of the two ways the lines can be read.
+- c (fur detail, head window BOX=100,330,320,240 MARGIN=16, raw export, frames 8 / 24 / 120, three-seed mean): the arm is worse at a frame when its mean is at or under 0.97 of the served arm's mean. One worse frame = line c missed.
+- d (still-pixel flicker, three-seed mean): worse when the arm's mean is 1.03 or more of the served arm's. Read on the head window AND on the whole frame (MARGIN=16; task 1361's table used the whole frame). The arm holds d only if it holds on both. Sign-text flicker (first.py) is given beside, not judged for RULE-BG.
+- f (perframe luma at frames 8 / 24 / 120, three-seed mean): darker when the arm is more than 2.0 grey levels under the served arm at a frame. Read on the head window AND on the whole frame; holds only on both.
+- e: seeds with head D >= 3 px (measure1334.py rows) on the arm, not more than on the served arm.
+- a: kept_min per seed at or above 0.59 / 0.57 / 0.78 (seeds 42 / 43 / 44) and no clip REPAINTED; b and the class: an AI look at the strips (frames 0 / 60 / 121 / 182 / 242) and the sign sheets.
+- Mystic arms also by RULE-MYSTIC-ADD-1 a to f as written and the 14.10 s line of RULE-MYSTIC-ADD-3.
+- Chest-fur window BOX=270,520,120,90 is given beside (coordinator update of 14:59 PST), not judged by the rule.
+
+## State 2026-12-05 15:59 PST
+- Commit b5bd554c5a96 holds the job scripts. Chain all1372 runs detached (run 4942): b (v1t: f4-2m, f4-2e, f6-2p), then lx (v1nm025 + LightX2V: f4-eu, f4-2p, f4-2m), then hf (v1nm025 + HyperFlow: f8-eu, and f8-2p-s44 as the refusal record). It holds each submit until the broker build reads 15168ba2 or 16:30 PST.
+- v1nm025 H3 folder built on CPU (worst AdaLN refit error 8.01e-04). Sulphur note a66af44abfed37c6. Ledger change #7453.
+- Post step: post1372.sh <label> (the chain runs it after each job), table1372.py, fin1372.sh (detached as fin1372: waits for all1372.rc, runs both posts, sha256 of v1nm025).
+- Results: /home/smarton/fasth3/private/bg-kept/t1372/{erosmax4,mystic}/TABLE.txt, sheets/, pairs in /home/smarton/fasth3/private/bg-kept/t1372/pairs/.
+- Next step on wake: read b/lx/hf.results and both TABLE.txt, look at sheets/strip-s*.jpg and top-s*.jpg, judge, write the ROWS note, the answer and result.json. Spend of tasks 1109 1110 1111 1112 1361 1372 still to read.
