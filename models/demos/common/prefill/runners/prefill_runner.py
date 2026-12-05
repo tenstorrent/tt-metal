@@ -1856,6 +1856,18 @@ def _serve_request(
         + (f"(owns scheduler shm {ack_shm_name})" if stage == master_stage else "(subordinate -> master)")
     )
 
+    # DFlash 2 raw tap export (PREFILL_DFLASH_TAPS): one D2H stream service for this stage's tap layers, recorded into
+    # the capture. Its reader (dflash_prefill/tap_reader.py) attaches from another process.
+    tap_export = None
+    if os.environ.get("PREFILL_DFLASH_TAPS", "").strip():
+        from models.demos.deepseek_v3_d_p.tt.dflash_prefill.tap_export import DFlashTapExport
+
+        if getattr(runtime, "set_dflash_tap_export", None) is None:
+            raise RuntimeError(f"PREFILL_DFLASH_TAPS is set but runtime {type(runtime).__name__} cannot export taps")
+        tap_export = DFlashTapExport.from_env(runtime, mesh_device, stage=stage)
+        if tap_export is not None:
+            runtime.set_dflash_tap_export(tap_export)
+
     migration_endpoint = setup_kv_chunk_table(
         runtime,
         kv_caches,
