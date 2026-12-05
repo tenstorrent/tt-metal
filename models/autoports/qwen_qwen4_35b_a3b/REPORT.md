@@ -105,6 +105,40 @@ served_check after it (gdnx_val, B=16): ALL PASS. TTFT of 16 simultaneous prompt
 tok/s, per user 64.9 tok/s. B=1 TTFT 0.66 s, 73 tok/s. served_check's total_tok_s includes that TTFT; steady aggregate
 at 16 running was 560-660 tok/s in gpqa198, before this fix.
 
+Prefix caching (default on since 49d925e03f0, QWEN4_PREFIX_CACHING, vLLM mamba_cache_mode align). A hit resumes the
+prefill from the GDN / PLE state vLLM keeps at the prompt's last 1024-token block (the prompt's prefill is split there).
+- pfx_val2 (B=16, max_model_len 172032, 14:03-14:36Z, rev 095379093f2): probe hit (3072 of 3080 cached, cold output
+  equal after reset), served_check ALL PASS (reuse == cold with 2048 cached, batched == solo), gpqa10 9/10 (scan clean).
+  Align mode gives each running request one more state block per GDN group (715 vs 705 blocks at first: DRAM OOM at
+  warm-up); the measured pool now gives those up (e785a64b477): 567296 tokens at B=16, 667 blocks, measured headroom
+  0.544 GB.
+- **Replay gate FAILED: 4 of 26 turns.** tools/prefix_replay.py: each turn of two recorded SWE trajectories (swe_hard 15,
+  swe_smoke 11 calls) and a synthetic session (21.9K / 31.1K / 40.3K, hits at 21504 / 30720) warm vs cold (after
+  /reset_prefix_cache), greedy, 128 tokens. Gate (coordinator): token-identical, or the first divergence at a top-1 /
+  top-2 gap < 0.1 nat warm and cold and <= 3 x p99 of the warm / cold chosen-token logprob noise (p99 0.061, max 0.25
+  nat over 1873 steps). 21 turns token-identical; 5 diverge:
+  | turn | prompt / hit | step | gap warm | gap cold | gate |
+  |---|---|---|---|---|---|
+  | xarray turn 2 | 2321 / 1024 | 14 | 0.076 | 0.061 | pass |
+  | xarray turn 5 | 4265 / 3072 | 1 | 0.339 | 0.348 | FAIL |
+  | xarray turn 14 | 6329 / 5120 | 63 | 0.596 | 0.219 | FAIL |
+  | requests turn 2 | 2244 / 1024 | 16 | 0.038 | 0.137 | FAIL |
+  | synthetic turn 1 | 31112 / 21504 | 0 | 0.139 | 1.069 | FAIL |
+  (Against the 0.5 nat margin of the long-bucket analysis, 3 of the 5 are below it on both sides.)
+- Cause: chunk-boundary dependence, not the hit. Prefill.run cuts chunks every 8192 rows from the start position, so a
+  warm request (resuming at the hit) and a cold one (from 0) are cut at different positions, and the prefill output
+  depends on the chunking at rounding level, amplified by MoE near-ties (known limit below). In synthetic turn 1 the
+  two warm runs that share a chunk path (hits at 21504 and at 30720, the latter's block written through the former)
+  are token-identical; cold is the odd one. tests/test_prefix_hit_exact.py (pfx_exact, 14:44Z, rev 579158fa6cb) proves
+  the hit path exact: same prompt and chunk boundaries, block hand-off (request A ends at C, request B resumes at C from
+  its block in another slot, A's attention blocks) vs the carry continuing in memory (one request, checkpoint at C):
+  last-token logits, GDN and PLE state at C and at the end, and QSA kv / kc of every block bitwise equal, at C 3072
+  (end 4265) and 21504 (end 31112).
+- Decision (coordinator): the hit path adds no error class; warm and cold differ only by chunk boundaries, which cold
+  serving already has between prompts of different lengths. Caching flipped on for swe100, where it removes most of the
+  re-prefill (each agent call re-sends its whole conversation). The gate's thresholds are unchanged and its failure stays
+  on record.
+
 Eval wall time, estimate before launch vs actual:
 | eval | estimate | actual |
 |---|---|---|
@@ -285,6 +319,12 @@ fixed 03:35Z so run_cost.py can attribute items).
   and not done on its behalf by another agent. The job stays queued.
 
 ## What was not done
+- Prefill chunk cuts at absolute multiples of 8192 (not from the start position): cold prefill would then not depend on
+  where a prompt starts, narrowing warm vs cold prefix-cache differences (the vLLM cut at the last cached block remains).
+  Estimate 1-2 h with validation (chunk_at / Prefill.run, QSA buckets for the shorter first chunk, served checks).
+- restore_l1 fast path (QWEN4_RESTORE_FAST, d1c623433b2): served FAST_CHECK ALL PASS at B=8 / 16 (0 asserts, swap_refs
+  132 -> 3-5 ms); park test B=1/16/32 and the timing run pending, default still off. Next: cached CB descriptors
+  (rebind ~85 ms -> tens of ms).
 - Upstream ttnn fix of chunk_gated_delta_rule's long-context state drift (for the ttnn owners). The scan decays the
   state as (dl I) @ S on the matrix engine with TF32 sources, truncating S and dl (~1 on slow heads) every 32-token chunk.
   Measured on device, layer-0 S rel vs fp32 after 32K tokens: stock 0.0300 (head 2 0.038), fixed 0.0040 (head 2 0.0022);
