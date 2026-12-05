@@ -278,7 +278,7 @@ class ConverterLayer:
             self.mix.chain.inp = inp
         self.moe_shard = L.MoeShard(mesh, unit, cfg, chip)
         share_experts_workspace(b, self.moe_shard.se)
-        moe_front_flag.share_outputs(b, self.moe_shard.blk.front)
+        moe_front_flag.share_outputs(b, self.moe_shard.blk)
 
     def hc_read(self, which, R):
         return self.hc[which].read(R)

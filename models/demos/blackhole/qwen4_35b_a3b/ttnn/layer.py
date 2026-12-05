@@ -346,7 +346,7 @@ class MoeShard:
         self.bw = block_weights_from_files(cfg, unit, chip)
         self.se = FileExperts(
             mesh, self.geo, unit, chip if experts_chip is None else experts_chip,
-            math_fidelity=getattr(ttnn.MathFidelity, experts_fidelity),
+            math_fidelity=getattr(ttnn.MathFidelity, moe_front_flag.experts_fidelity(experts_fidelity)),
         )  # fmt: skip
         self.blk = mb.MoeBlock(mesh, self.se, self.bw, chip, moe_front_flag.block_opts())
 

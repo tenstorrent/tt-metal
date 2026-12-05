@@ -25,7 +25,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[7]
 os.chdir(REPO)
 sys.path.insert(0, str(REPO))
-ROOT = "/home/ttuser/ssinghal/qwen4_weights_dev/b5-model"
+ROOT = "/home/ttuser/ssinghal/qwen4_weights_dev/full_chain_1"  # chain-order QSA store (wconv2)
 
 
 def _term(*_):
@@ -96,6 +96,7 @@ def run(a):
         ev="args",
         **vars(a),
         front=F.enabled(),
+        r1=F.r1_enabled(),
         keep_stock=os.environ.get(F.ENV + "_KEEP_STOCK"),
         visible=os.environ.get("TT_VISIBLE_DEVICES"),
     )
@@ -150,14 +151,14 @@ def run(a):
         e, t = res["eager"], res["traced"]
         same = dict(tokens=torch.equal(e["tokens"], t["tokens"]), cands=torch.equal(e["cands"], t["cands"]))
         rec(ev="eager_vs_traced", **same, ok=all(same.values()))
-    rec(ev="status_summary", front=F.enabled(), bad=len(bad_all))
-    torch.save(dict(args=vars(a), front=F.enabled(), res=res), a.out)
+    rec(ev="status_summary", front=F.enabled(), r1=F.r1_enabled(), bad=len(bad_all))
+    torch.save(dict(args=vars(a), front=F.enabled(), r1=F.r1_enabled(), res=res), a.out)
     rec(ev="saved", path=a.out)
 
 
 def cmp(a):
     x, y = torch.load(a.a, weights_only=False), torch.load(a.b, weights_only=False)
-    print(f"A = {a.a} (front={x['front']})   B = {a.b} (front={y['front']})")
+    print(f"A = {a.a} (front={x['front']}, r1={x.get('r1')})   B = {a.b} (front={y['front']}, r1={y.get('r1')})")
     for mode in x["res"]:
         if mode not in y["res"]:
             continue

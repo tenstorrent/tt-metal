@@ -28,6 +28,7 @@ import torch.nn.functional as F
 import ttnn
 from models.demos.blackhole.qwen4_35b_a3b.reference import router_topk
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import experts_stock as es
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import experts_tail as et
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import moe_front as mf
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.hc_stock import (
     DTYPES,
@@ -107,6 +108,8 @@ class BlockOpts:
     front_partial: str = "bf16"  # fused front: dtype of the partial tiles the workers send (bf16 | fp32)
     front_spin_limit: int = 2_000_000  # fused front: total polls of one flag wait (a lost flag ends the kernel in ms)
     front_part_delay_us: float = 2.5  # fused front: worker wait before its first partial send (trace-replay clear race)
+    r1: bool = False  # b2-experts R1: ONE fused routed tail (ownership mask, trim, weighted sum, + the shared partial) instead of fill + reduce + combine add; needs LoFi experts
+    r1_trim: float = 1 / 0.9910  # undoes LoFi's 0.991 output gain (b2-experts P3.3)
     front_keep_stock: bool = True  # fused front: keep the stock chain built (the ``use_front`` fallback); False: do not upload its weights (DRAM x1, not x2)
 
 
@@ -197,6 +200,9 @@ class MoeBlock:
             mesh, ttnn.MathFidelity.HiFi4
         )  # softmax over 8 values: fp32 acc (bf16 dest: 0.012 abs error)
         self.last_routing = None
+        self.tail = (
+            et.RoutedTail(mesh, g, trim=o.r1_trim, with_shared=True) if o.r1 else None
+        )  # persistent ``out``: never deallocate
         self.front = None  # the stock chain above stays built: it is the known-good fallback (``use_front`` switches)
         if o.fused_front:
             fo = mf.FrontOpts(
@@ -304,6 +310,12 @@ class MoeBlock:
         se.x, se.idx, se.scores, se._idx_l1, se._scores_l1 = x_rows, r["idx"], r["scores"], r["idx_l1"], r["scores_l1"]
         return se.block()
 
+    def routed_fused(self, x_rows, r, shared):
+        """R1: the experts package + the fused tail (routed + shared in one op) on the device-built routing -> the tail's persistent output."""
+        se = self.se
+        se.x, se.idx, se.scores, se._idx_l1, se._scores_l1 = x_rows, r["idx"], r["scores"], r["idx_l1"], r["scores_l1"]
+        return se.block_fused(self.tail, shared)
+
     def combine(self, routed, shared):
         return ttnn.add(routed, shared, memory_config=ttnn.DRAM_MEMORY_CONFIG, dtype=ttnn.bfloat16)
 
@@ -318,12 +330,16 @@ class MoeBlock:
         ttnn.deallocate(logits)
         sh = self.shared_partial(g, u, s)
         x_rows = self.x_rows(x)  # moe_compute's RM activation: part of the overhead even when the experts are skipped
-        if red is None:
-            red = self.routed(x_rows, r)
-            own = (red, x_rows)
-        else:
+        if red is None and self.tail is not None:
+            out = self.routed_fused(x_rows, r, sh)
             own = (x_rows,)
-        out = self.combine(red, sh)
+        else:
+            if red is None:
+                red = self.routed(x_rows, r)
+                own = (red, x_rows)
+            else:
+                own = (x_rows,)
+            out = self.combine(red, sh)
         if keep_routing:
             self.last_routing = (
                 ttnn.to_torch(r["idx"]).reshape(-1, self.geo.top_k).to(torch.int64),
@@ -341,10 +357,13 @@ class MoeBlock:
         x_rows = f["x_rows"] if self.front.opts.do_xrm else self.x_rows(x)
         r = dict(idx=f["idx"], scores=f["scores"], idx_l1=f["idx_l1"], scores_l1=f["scores_l1"])
         own = ()
-        if red is None:
-            red = self.routed(x_rows, r)
-            own = (red,)
-        out = self.combine(red, f["shared"])
+        if red is None and self.tail is not None:
+            out = self.routed_fused(x_rows, r, f["shared"])
+        else:
+            if red is None:
+                red = self.routed(x_rows, r)
+                own = (red,)
+            out = self.combine(red, f["shared"])
         if keep_routing:
             self.last_routing = (
                 ttnn.to_torch(r["idx"]).reshape(-1, self.geo.top_k).to(torch.int64),
