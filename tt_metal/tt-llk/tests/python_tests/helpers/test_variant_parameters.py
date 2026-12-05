@@ -605,10 +605,10 @@ class SFPU_TEST_ITERATIONS(TemplateParameter):
     A macro because sfpu_operations_quasar.h falls back on ``#ifndef``, like RAND_SEED.
     """
 
-    iterations: int = 8
+    sfpu_test_iterations: int = 8
 
     def convert_to_cpp(self) -> str:
-        return f"#define SFPU_TEST_ITERATIONS {self.iterations}"
+        return f"#define SFPU_TEST_ITERATIONS {self.sfpu_test_iterations}"
 
 
 @dataclass
