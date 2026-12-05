@@ -105,11 +105,12 @@ The rest of `fabric` is what FabricContext derived from the settings:
 **L1** (`arch.l1`): the HAL's `BASE` area on an active Ethernet core, its address and size. On Wormhole that stops 32
 bytes short of the core's 256 KB, which UMD keeps for its L1 barrier.
 
-**L1 areas** (`arch.l1_areas`). The model's `ArchArea` enum names every area, and `ArchAreas` (a `ByEnum<ArchArea, ...>`)
-holds one optional region per enumerator. `describe_arch_area(hal, area)` describes each in a `switch` with no `default`, so a new
-enumerator fails the build until it has a case; the writer, the reader and `for_each_arch_area`
-(`fabric_manifest_regions.hpp`) loop over the enum, so they need no edit. Each area is an L1 region, registered with
-the type it holds and its location from the HAL or fabric (TYPE_REGISTRY.md's "Where regions are registered"):
+**L1 areas** (`arch.l1_areas`). `ArchAreas` holds one typed region per area, an `L1At<T>` with the type the area holds.
+The areas every architecture has are plain members; the rest are optional, and null when the architecture doesn't have
+them. `describe_arch_areas(hal)` fills every member, and a `static_assert` on the struct's member count fails the build
+until a new member is described there. The writer, the reader and `for_each_arch_area` (`fabric_manifest_regions.hpp`)
+reflect over the struct, so they need no edit. Each area's location comes from the HAL or fabric (TYPE_REGISTRY.md's
+"Where regions are registered"):
 
 | Area | From |
 | --- | --- |
@@ -126,7 +127,7 @@ A HAL area (`describe_hal_l1_area<T>`) must hold a whole number of its type, and
 iterations, and `magic_mask` picks out the magic.
 
 **Multi-sampled areas.** Describe marks two areas for capture to read in each of its rounds as well as in its full read
-(`mark_multi_sampled`, in `describe_arch_area`), each with its role ([FORMAT.md](FORMAT.md), "Shapes that repeat"):
+(`mark_multi_sampled`, in `describe_arch_areas`), each with its role ([FORMAT.md](FORMAT.md), "Shapes that repeat"):
 
 | Area | Role | Why |
 | --- | --- | --- |

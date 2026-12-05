@@ -126,21 +126,21 @@ struct StreamReg {
 
 }  // namespace content
 
-// Registers an L1 region of `num_elements` Ts, `element_size` bytes apart from `address`, under T's registered name.
-template <typename T>
-content::L1 register_l1_region(uint32_t address, uint32_t num_elements = 1, uint32_t element_size = sizeof(T)) {
-    return {
-        .address = address,
-        .num_elements = num_elements,
-        .element_size = element_size,
-        .type = std::string(get_manifest_type_name<T>())};
-}
-
 // A field that points to an L1 region holding element(s) of type T.
 template <typename T>
 struct L1At : content::L1 {
     using value_type = T;
 };
+
+// Registers an L1 region of `num_elements` Ts, `element_size` bytes apart from `address`, under T's registered name.
+template <typename T>
+L1At<T> register_l1_region(uint32_t address, uint32_t num_elements = 1, uint32_t element_size = sizeof(T)) {
+    return L1At<T>{content::L1{
+        .address = address,
+        .num_elements = num_elements,
+        .element_size = element_size,
+        .type = std::string(get_manifest_type_name<T>())}};
+}
 
 // A field that points to a stream register holding a value of type T.
 template <typename T>
@@ -306,7 +306,7 @@ constexpr CreditCounterIndexedBy credit_counter_indexed_by(CreditCounterArray ar
 // A router's L1 credit counter arrays, each one region, by CreditCounterArray, shared by every VC that uses counter
 // credits. Whose sender channel each element belongs to is fixed by the array (credit_counter_indexed_by). Active when
 // any of the router's ERISCs is fed VC<n>_USES_COUNTER_CREDITS.
-using L1CreditCounters = ByEnum<CreditCounterArray, content::L1>;
+using L1CreditCounters = ByEnum<CreditCounterArray, L1At<uint32_t>>;
 
 // A core's coordinates on its chip.
 struct CoreCoordinates {
@@ -601,8 +601,9 @@ struct Router {
     ByErisc<RouterFields> fields;
     // The RISCs the router's kernel runs on.
     ByErisc<Erisc> eriscs;
-    // The L1 past the channel buffers. Null when the router has no leftover L1. Never active: nothing is placed there.
-    std::optional<content::L1> leftover_l1;
+    // The L1 past the channel buffers, as raw bytes. Null when the router has no leftover L1. Never active: nothing is
+    // placed there.
+    std::optional<L1At<std::byte>> leftover_l1;
 };
 
 // How the chip's routers sync at startup through their local_sync words, as the router kernels are fed it
@@ -676,31 +677,28 @@ struct Mesh {
     KeyedList<Chip> chips;
 };
 
-// An L1 area on every router core that the architecture fixes, rather than the builder allocates. The manifest keys
-// each in the arch block's l1_areas by its lower_enum_name, such as "routing_table". Adding one here adds it to the
-// writer, the reader and for_each_arch_area; describe_arch_area's switch fails the build until it's described. Every
-// router core writes each of them, so an arch area is always active: a region only some routers write is described on
-// the router.
-enum class ArchArea : uint8_t {
+// The L1 areas on every router core that the architecture fixes, rather than the builder allocates, each as its type.
+// The manifest keys each in the arch block's l1_areas by its member name, in this order. Adding one here adds it to the
+// writer, the reader and for_each_arch_area; describe_arch_areas fails the build until it's described. Every router
+// core writes each of them, so an arch area is always active: a region only some routers write is described on the
+// router.
+struct ArchAreas {
     // The word the router kernel writes its heartbeat to (HeartbeatProtocol). Multi-sampled as LOOP_HEARTBEAT.
-    HEARTBEAT,
+    L1At<uint32_t> heartbeat;
     // Multi-sampled as FABRIC_TELEMETRY.
-    FABRIC_TELEMETRY,
-    ROUTING_TABLE,
+    L1At<FabricTelemetry> fabric_telemetry;
+    L1At<routing_l1_info_t> routing_table;
     // Only on architectures with an Ethernet firmware mailbox.
-    ETH_FW_MAILBOX,
+    std::optional<L1At<uint32_t>> eth_fw_mailbox;
     // Base firmware's link status words, where the HAL gives an address for them (not on Wormhole).
-    BASE_FW_PORT_STATUS,
-    BASE_FW_TRAIN_STATUS,
-    BASE_FW_RETRAIN_COUNT,
-    BASE_FW_RX_LINK_UP,
-    BASE_FW_POSTCODE,
+    std::optional<L1At<uint32_t>> base_fw_port_status;
+    std::optional<L1At<uint32_t>> base_fw_train_status;
+    std::optional<L1At<uint32_t>> base_fw_retrain_count;
+    std::optional<L1At<uint32_t>> base_fw_rx_link_up;
+    std::optional<L1At<uint32_t>> base_fw_postcode;
 };
 
-// The region of each ArchArea on a router core. An area is null when the architecture doesn't have it.
-using ArchAreas = ByEnum<ArchArea, std::optional<content::L1>>;
-
-// How the router kernel writes its heartbeat word (ArchArea::HEARTBEAT): magic | its 16-bit iteration count, every
+// How the router kernel writes its heartbeat word (ArchAreas::heartbeat): magic | its 16-bit iteration count, every
 // period_iters main-loop iterations.
 struct HeartbeatProtocol {
     uint32_t magic = 0;

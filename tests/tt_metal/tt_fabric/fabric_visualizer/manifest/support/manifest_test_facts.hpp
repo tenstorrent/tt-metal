@@ -22,7 +22,7 @@
 namespace tt::tt_fabric::manifest {
 
 // A uint32_t at `address`.
-content::L1 word_at(uint32_t address);
+L1At<uint32_t> word_at(uint32_t address);
 
 // A channel's ring buffer of `num_slots` slots, each starting with the run's packet header.
 content::L1 ring_buffer_at(uint32_t address, uint32_t num_slots);

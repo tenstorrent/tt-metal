@@ -30,15 +30,12 @@
 #include "tt_metal/fabric/fabric_builder_context.hpp"
 #include "tt_metal/fabric/fabric_context.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_model.hpp"
-#include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_names.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_paths.hpp"
 
 #include "../support/manifest_checks.hpp"
 
 namespace tt::tt_fabric::visualizer_tests {
 namespace {
-
-using manifest::lower_enum_name;
 
 const FabricBuilderContext& builder_context() { return control_plane().get_fabric_context().get_builder_context(); }
 
@@ -195,22 +192,17 @@ void check_host_clears(const manifest::ManifestFacts& facts) {
 // Base firmware's link status words exist on Blackhole and not on Wormhole, and where base firmware has a heartbeat
 // word, the router's heartbeat is that word.
 void check_arch(const manifest::ManifestFacts& facts) {
-    using manifest::ArchArea;
     const auto& hal = tt::tt_metal::MetalContext::instance().hal();
-    const auto& areas = facts.arch.l1_areas;
+    const manifest::ArchAreas& areas = facts.arch.l1_areas;
     const bool is_blackhole = BaseFabricFixture::arch_ == tt::ARCH::BLACKHOLE;
-    for (const ArchArea area :
-         {ArchArea::BASE_FW_PORT_STATUS,
-          ArchArea::BASE_FW_TRAIN_STATUS,
-          ArchArea::BASE_FW_RETRAIN_COUNT,
-          ArchArea::BASE_FW_RX_LINK_UP,
-          ArchArea::BASE_FW_POSTCODE}) {
-        EXPECT_EQ(areas.get(area).has_value(), is_blackhole) << lower_enum_name(area);
-    }
+    EXPECT_EQ(areas.base_fw_port_status.has_value(), is_blackhole) << "base_fw_port_status";
+    EXPECT_EQ(areas.base_fw_train_status.has_value(), is_blackhole) << "base_fw_train_status";
+    EXPECT_EQ(areas.base_fw_retrain_count.has_value(), is_blackhole) << "base_fw_retrain_count";
+    EXPECT_EQ(areas.base_fw_rx_link_up.has_value(), is_blackhole) << "base_fw_rx_link_up";
+    EXPECT_EQ(areas.base_fw_postcode.has_value(), is_blackhole) << "base_fw_postcode";
     const uint32_t base_fw_heartbeat = hal.get_eth_fw_mailbox_val(tt::tt_metal::FWMailboxMsg::HEARTBEAT);
     if (base_fw_heartbeat != 0) {
-        ASSERT_TRUE(areas.get(ArchArea::HEARTBEAT).has_value());
-        EXPECT_EQ(areas.get(ArchArea::HEARTBEAT)->address, base_fw_heartbeat);
+        EXPECT_EQ(areas.heartbeat.address, base_fw_heartbeat);
     }
 }
 

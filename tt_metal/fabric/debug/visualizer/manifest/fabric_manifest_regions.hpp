@@ -12,12 +12,15 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <variant>
 #include <vector>
 
 #include <enchantum/enchantum.hpp>
 #include <fmt/format.h>
+#include <reflect>
 #include <tt_stl/overloaded.hpp>
+#include <tt_stl/reflection.hpp>
 
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_model.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_names.hpp"
@@ -39,11 +42,11 @@ void visit_typed_field_regions(
     }
 }
 
-// Calls `on_region` for `l1` at `path`, when the region exists.
-template <typename OnRegion>
-void visit_optional_l1(std::string_view path, const std::optional<content::L1>& l1, OnRegion& on_region) {
+// Calls `on_region` for `l1` at `path`, as its content::L1, when the region exists.
+template <typename Region, typename OnRegion>
+void visit_optional_l1(std::string_view path, const std::optional<Region>& l1, OnRegion& on_region) {
     if (l1.has_value()) {
-        on_region(path, *l1);
+        on_region(path, static_cast<const content::L1&>(*l1));
     }
 }
 
@@ -58,7 +61,7 @@ template <typename OnRegion>
 void for_each_router_region(const Router& router, OnRegion&& on_region) {
     for (const CreditCounterArray array : enchantum::values<CreditCounterArray>) {
         const std::string path = fmt::format("credit_counters/{}", lower_enum_name(array));
-        on_region(std::string_view(path), router.credit_counters.get(array));
+        on_region(std::string_view(path), static_cast<const content::L1&>(router.credit_counters.get(array)));
     }
     for (size_t vc = 0; vc < router.channels.senders.size(); ++vc) {
         const ByChannel<SenderChannel>& senders = router.channels.senders[vc];
@@ -87,14 +90,22 @@ void for_each_router_region(const Router& router, OnRegion&& on_region) {
     detail::visit_optional_l1("leftover_l1", router.leftover_l1, on_region);
 }
 
-// Calls `on_area(name, const content::L1&)` for every ArchArea the architecture has, in ArchArea's order, which is the
-// order the writer writes them. `name` is the area's key in the arch block's l1_areas, its lower_enum_name, such as
+// Calls `on_area(name, const content::L1&)` for every area the architecture has, in ArchAreas' member order, which is
+// the order the writer writes them. `name` is the area's key in the arch block's l1_areas, its member name, such as
 // "heartbeat" or "routing_table". The manifest describes these areas once, but every router core has its own copy.
 template <typename OnArea>
 void for_each_arch_area(const Arch& arch, OnArea&& on_area) {
-    for (const ArchArea area : enchantum::values<ArchArea>) {
-        detail::visit_optional_l1(lower_enum_name(area), arch.l1_areas.get(area), on_area);
-    }
+    reflect::for_each(
+        [&](auto index) {
+            const std::string_view name = reflect::member_name<index>(arch.l1_areas);
+            const auto& area = reflect::get<index>(arch.l1_areas);
+            if constexpr (ttsl::is_specialization_v<std::remove_cvref_t<decltype(area)>, std::optional>) {
+                detail::visit_optional_l1(name, area, on_area);
+            } else {
+                on_area(name, static_cast<const content::L1&>(area));
+            }
+        },
+        arch.l1_areas);
 }
 
 }  // namespace tt::tt_fabric::manifest
