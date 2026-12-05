@@ -52,7 +52,7 @@ def main():
     ids = torch.tensor(torch.load(PROMPT, map_location="cpu", weights_only=False)["token_ids"][:N])
     mesh = open_mesh()
     try:
-        pf = PF.Prefill(mesh, layers=range(a.layers), head=False)
+        pf = PF.Prefill(mesh, layers=range(a.layers), head=True)  # head: the embedding table
         recs = []
         for ch in a.chunks:
             rec = {}

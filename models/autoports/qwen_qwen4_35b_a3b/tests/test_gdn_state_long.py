@@ -49,8 +49,8 @@ def main():
 
             st = DeviceState(mesh, B=1, max_ctx=a.len + 128, layers=qls)
             qsa = QsaPrefill(mesh, st, layers=qls)
-        head = a.layers == 40
-        pf = PF.Prefill(mesh, layers=range(a.layers), head=head, qsa=qsa)
+        head = a.layers == 40  # logits only for the whole model; the head weights load anyway (the embedding)
+        pf = PF.Prefill(mesh, layers=range(a.layers), head=True, qsa=qsa)
         carry, lg = pf.run(ids, chunk=a.chunk, logits=head)
         if a.dump:
             c0 = lambda t: ttnn.to_torch(ttnn.get_device_tensors(t)[0]).float()  # noqa: E731
