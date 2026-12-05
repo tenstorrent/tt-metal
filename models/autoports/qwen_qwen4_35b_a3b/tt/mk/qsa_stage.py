@@ -81,6 +81,7 @@ RED_MODE = int(os.environ.get("QSA_RED", "0"))
 W4 = int(os.environ.get("QSA_W4", "1"))
 # CB_KVRM ring in chunks (qsa_common.hpp QSA_KVR): gathers double-buffered against the TRISC tilize
 KVR = int(os.environ.get("QSA_KVR", "2"))
+SELORD = int(os.environ.get("QSA_SELORD", "1"))
 assert 1 <= KVR <= CHMAX, KVR
 W2 = int(os.environ.get("QSA_W2", "0"))
 KEEPQ = int(
@@ -282,6 +283,7 @@ class QsaStage:
                 ("QSA_RED_MODE", str(RED_MODE)),
                 ("QSA_W4", str(W4)),
                 ("QSA_KVR", str(KVR)),
+                ("QSA_SELORD", str(SELORD)),
                 ("QSA_DIET2", str(DIET2)),
             ]
             + [(f"QSA_CBOFF_{k}", str(v)) for k, v in CB_OFF.items()]
@@ -557,6 +559,7 @@ def _make_qsa_mk():
             lines.append(f"#define QSA_RED_MODE {RED_MODE}")
             lines.append(f"#define QSA_W4 {W4}")
             lines.append(f"#define QSA_KVR {KVR}")
+            lines.append(f"#define QSA_SELORD {SELORD}")
             lines.append(f"#define QSA_DIET2 {DIET2}")
             lines += [f"#define QSA_CBOFF_{k} {v}" for k, v in CB_OFF.items()]
             lines.append(f"#define QSA_W2 {W2}")

@@ -1216,6 +1216,7 @@ QSA_HOT void nc_score(Ctx& x) {
             // in key order (a bitmap over the segment's keys in SCR_TL, free after the rounds): the owner's list is
             // then in group order whatever the contributor split (seli holds the rounds' picks round by round, the
             // tie quota comes last), so a user's chunks hold the same groups in every slot (batch invariance)
+#if QSA_SELORD
             uint32_t* bm = reinterpret_cast<uint32_t*>(x.scr + SCR_TL);
             const uint32_t nw = (s.nkeys + 31) / 32;
             for (uint32_t w = 0; w < nw; ++w) {
@@ -1234,6 +1235,12 @@ QSA_HOT void nc_score(Ctx& x) {
                     }
                 }
             }
+#else
+            for (uint32_t j = 0; j < ntot; ++j) {
+                const uint32_t idx = j < s.nsel ? seli[s.koff + j] : cand[s.koff + (j - s.nsel)];
+                o[j] = bts[s.trl + idx / 32] * PAGES_PER_BLOCK + (idx % 32);
+            }
+#endif
             wr(st, x.core(s.u, dst), 4 * ntot);
             if (p.w4()) {  // ... and straight into the attention cores' SCR_SELL (chunk kk = i / 8 on core kk / cp)
                 for (uint32_t i = off; i < off + ntot;) {

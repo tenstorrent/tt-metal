@@ -106,6 +106,10 @@ constexpr bool QSA_RED_ON = QSA_RED_MODE != 0;
 #endif
 // KEEPQ (define QSA_KEEPQ, env QSA_KEEPQ): a core's consecutive partials of one user share one Q read (B > 1)
 // CB_KVRM ring in chunks (env QSA_KVR, default 2): chunk j + QSA_KVR is gathered once chunk j is tilized
+// selection list in key order (batch invariance; env QSA_SELORD=0: the old contributor order, for bisecting)
+#ifndef QSA_SELORD
+#define QSA_SELORD 1
+#endif
 #ifndef QSA_KVR
 #define QSA_KVR 2
 #endif
