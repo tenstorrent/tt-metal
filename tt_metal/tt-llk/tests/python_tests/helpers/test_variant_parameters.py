@@ -599,6 +599,19 @@ class SFPU_COMPUTE_API_KERNELS(TemplateParameter):
 
 
 @dataclass
+class SFPU_TEST_ITERATIONS(TemplateParameter):
+    """Quasar unary harness: SFPU iterations per face (llk_defs ``SFPU_ITERATIONS`` when omitted).
+
+    A macro because sfpu_operations_quasar.h falls back on ``#ifndef``, like RAND_SEED.
+    """
+
+    iterations: int = 8
+
+    def convert_to_cpp(self) -> str:
+        return f"#define SFPU_TEST_ITERATIONS {self.iterations}"
+
+
+@dataclass
 class SFPU_POWER_ITERATIVE_EXPONENT(TemplateParameter):
     """Exponent for power_iterative on Quasar; ``power_iterative_runtime`` has the harness pass it
     through a volatile, so the kernel takes its runtime-exponent path."""
