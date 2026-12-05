@@ -95,7 +95,7 @@ FORCE_INLINE void glu(uint32_t gate, uint32_t up, uint32_t out) {
     SFPU_BINARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
-        ckernel::sfpu::calculate_routed_expert_glu,
+        calculate_routed_expert_glu,
         (8, SWIGLU_OAI),
         gate,
         up,
