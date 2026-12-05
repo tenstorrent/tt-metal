@@ -2541,9 +2541,11 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
             "fixed_max needs the plain non-causal streaming ring path (fp32_dest_acc_en=false, separate V, no "
             "chunked prefill, K split, segmented accumulation or sliding window)");
         TT_FATAL(
-            input_tensor_q.dtype() == DataType::BFLOAT16 && gathered_input_tensor_k.dtype() == DataType::BFLOAT16 &&
-                gathered_input_tensor_v.dtype() == DataType::BFLOAT16 && output_tensor.dtype() == DataType::BFLOAT16,
-            "fixed_max needs bf16 Q / K / V / output");
+            input_tensor_q.dtype() == DataType::BFLOAT16 && output_tensor.dtype() == DataType::BFLOAT16 &&
+                (gathered_input_tensor_k.dtype() == DataType::BFLOAT16 ||
+                 gathered_input_tensor_k.dtype() == DataType::BFLOAT8_B) &&
+                gathered_input_tensor_v.dtype() == gathered_input_tensor_k.dtype(),
+            "fixed_max needs bf16 Q / output and bf16 or bf8 K / V");
         TT_FATAL(c >= 0.0f && c < 88.0f, "fixed_max {} out of range [0, 88)", c);
         defines["SDPA_FIXED_MAX"] = std::to_string(std::bit_cast<uint32_t>(c));
         // Diagnostic A/B (not in the program hash, like TT_SDPA_RING_ABLATE): P@V row groups interleaved into the

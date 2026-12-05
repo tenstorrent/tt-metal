@@ -1250,12 +1250,19 @@ static void sdpa_inner_loop_step(
     const uint32_t fx_out_cb = (save_out_cb != INVALID_CB) ? save_out_cb : cur.out;
     uint32_t fx_next_group = 0;
     [[maybe_unused]] const bool fx_interleave = kSdpaFixedMaxInterleave && !is_last_iter;
+    // bf8 K / V (bf16 Q, P, output, sums): the fixed path's unpacks switch formats explicitly (with all-bf16 inputs
+    // the formats never change and these compile away).
+    [[maybe_unused]] constexpr bool fx_kv8 = sdpa_unpack_format_changed<cb_qkt_im, cb_v_in>() ||
+                                             sdpa_unpack_format_changed<cb_qkt_im, cb_kt_in>();
     // Generic lambda: instantiated only where called (fixed_max branches), not for every SDPA config.
     [[maybe_unused]] auto fx_pv_group = [&](auto g) {
         static_assert(Sq_chunk_t % fx_qktv_h == 0, "fixed-max P@V: whole row groups");
         static_assert(vDHt % qktv_subblock_w == 0, "vDHt must be evenly divisible by qktv_subblock_w");
         constexpr uint32_t v_num_subblocks = vDHt / qktv_subblock_w;
         CircularBuffer(cb_qkt_im).wait_front((g + 1) * fx_qktv_h * KT_stride);
+        if constexpr (fx_kv8) {
+            reconfig_data_format(cb_v_in, cb_qkt_im);  // srcA V, srcB P
+        }
         sdpa_pv_mm_setup(cb_qkt_im, cb_v_in, false, qktv_subblock_w, fx_qktv_h, KT_stride);
         configure_row_pack_width(fx_out_cb, qktv_subblock_w);
         uint32_t v_index_offset = 0;
@@ -1274,6 +1281,9 @@ static void sdpa_inner_loop_step(
                 KT_stride,
                 /*skip_pack_configure=*/true);
             v_index_offset += qktv_subblock_w;
+        }
+        if constexpr (fx_kv8) {
+            reconfig_data_format(cb_qkt_im, cb_qkt_im);  // bf16 copies / normalize from here
         }
         if (!is_first_iter) {
             PACK((llk_pack_reconfig_l1_acc(1)));
@@ -1410,6 +1420,9 @@ static void sdpa_inner_loop_step(
             }
             if constexpr (uses_lightweight_mask) {
                 if (stamp) {
+                    if constexpr (fx_kv8) {
+                        reconfig_data_format(cb_qkt_im, cb_qkt_im);  // the mask / copy unpacks read bf16
+                    }
                     begin_mask_l1_accumulate<false>(cb_qkt_im, cb_mask_in);
                     apply_lightweight_mask_streaming<
                         KT_stride,

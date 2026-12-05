@@ -706,7 +706,15 @@ void RingJointSDPADeviceOperation::validate_on_program_cache_miss(
 
     const auto dtype = input_tensor_q.dtype();
     if ((!args.is_causal && !is_chunked) || args.is_cross) {
+        // bf16 Q with bf8 K / V (and gathered buffers) is allowed: each input CB has its own data format (as on the
+        // causal path). Joint tensors still must match Q.
+        const bool mixed_kv8 = dtype == DataType::BFLOAT16 && !has_joint_tensors &&
+                               gathered_input_tensor_k.dtype() == DataType::BFLOAT8_B;
         for (const auto& tensor : sdpa_input_tensors) {
+            if (mixed_kv8 && &tensor != &sdpa_input_tensors.front()) {
+                TT_FATAL(tensor.dtype() == DataType::BFLOAT8_B, "With bf8 K, K / V tensors must all be bf8");
+                continue;
+            }
             TT_FATAL(
                 tensor.dtype() == dtype,
                 "All tensors must have the same dtype. Expected {}, got {}",
