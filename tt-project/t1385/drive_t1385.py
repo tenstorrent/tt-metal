@@ -58,7 +58,7 @@ JOB = os.environ.get("T1385_JOB", "")
 PLAN = [t for t in os.environ.get("T1385_PLAN", "").split(",") if t]
 OPT = [t for t in os.environ.get("T1385_OPT", "").split(",") if t]
 LOAD_KEYS = tuple(os.environ.get("T1385_LOAD_KEYS", "").split())
-MODEL = {"srv": "v1t", "p2": "v1t", "p3": "v1tm025", "w2": "v1t", "w3": "v1tm025", "x2": "v1t", "x3": "v1tm025", "y2": "v1t", "y3": "v1tm025", "z2": "v1t", "z3": "v1tm025", "v2": "v1t", "v3": "v1tm025", "n2": "v1t"}[LABEL]
+MODEL = {"srv": "v1t", "p2": "v1t", "p3": "v1tm025", "w2": "v1t", "w3": "v1tm025", "x2": "v1t", "x3": "v1tm025", "y2": "v1t", "y3": "v1tm025", "z2": "v1t", "z3": "v1tm025", "v2": "v1t", "v3": "v1tm025", "n2": "v1t", "c2": "v1t"}[LABEL]
 PDD = False
 REFINE = 3
 TWO_PASS = {"MINIMAX_H3_SAMPLER": "lcm", "MINIMAX_H3_LOWRES_STEPS": "8", "MINIMAX_H3_LOWRES_SCALE": "2/3",
@@ -83,14 +83,16 @@ ARMS = {
     "st31one": (3, {"MINIMAX_H3_SAMPLER": "euler", "MINIMAX_H3_PROMPT_REUSE": "0", "MINIMAX_H3_LOWRES_STEPS": "3",
                     "MINIMAX_H3_LOWRES_SCALE": "2/3", "MINIMAX_H3_LOWRES_UPSCALE": "learned",
                     "MINIMAX_H3_REFINE_STEPS": "1", policy.PROMPT_KEYFRAMES_ENV: "1"}, 3 + 1, 2, None),
+    # the off switch on the first+last one pass of 4 forwards (label c2, where that job is text-only by default)
+    "st4one": (4, {"MINIMAX_H3_SAMPLER": "euler", "MINIMAX_H3_PROMPT_REUSE": "0", policy.PROMPT_KEYFRAMES_ENV: "1"}, 4, 1, None),
 }
-LAST_ARMS = ("fl", "st31u", "st4u", "st31one")  # first+last requests
+LAST_ARMS = ("fl", "st31u", "st4u", "st31one", "st4one")  # first+last requests
 # shape: (seconds, width, height, start picture)
 SHAPES = {"10": (10, 1344, 768, "first.png"), "5": (5, 1344, 768, "first.png"), "10p": (10, 768, 1344, "first-768x1344.png")}
 # the arms whose request, key unset, is text-only by default on the label's head
-TEXT_DEFAULT = {"p2": ("unset",), "p3": ("unset",), "w2": ("unset", "e4u", "st31u", "st4u"), "w3": ("unset",), "x2": ("unset",), "x3": ("unset",), "y2": ("unset", "e4u", "st31u", "st4u"), "y3": ("unset",), "z2": ("unset",), "z3": ("unset",), "n2": ("unset", "st31u")}
+TEXT_DEFAULT = {"p2": ("unset",), "p3": ("unset",), "w2": ("unset", "e4u", "st31u", "st4u"), "w3": ("unset",), "x2": ("unset",), "x3": ("unset",), "y2": ("unset", "e4u", "st31u", "st4u"), "y3": ("unset",), "z2": ("unset",), "z3": ("unset",), "n2": ("unset", "st31u"), "c2": ("unset", "st31u", "st4u")}
 # the shapes a label's default holds at, where it is not every shape (z3: Mystic's cell is 10 s 1344x768 alone)
-TEXT_SHAPES = {"z3": ("10", "5"), "n2": ("10", "5")}  # n2: ErosMax at 1344x768 alone too
+TEXT_SHAPES = {"z3": ("10", "5"), "n2": ("10", "5"), "c2": ("10", "5")}  # n2: ErosMax at 1344x768 alone too
 TREE_4X8 = (18944, 20224, 21760, 23296, 25088, 26880, 28928, 31232, 33536, 36096, 38912, 41984, 45312, 48896, 52736,
             56832, 61184, 66048)  # fmt: skip
 LADDER = tuple(sorted(set(TREE_4X8) | set(range(20480, 70000, 2048)) | {76800, 77824, 120320}))

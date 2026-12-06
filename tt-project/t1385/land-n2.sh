@@ -37,7 +37,7 @@ jobs=$(awk '$2 == "job" {print $3}' $D/n2.state | sort -u | tr '\n' ' '); J=${jo
 loads=$(grep -h '"kind": "load"' $R/out/n2/setup.jsonl 2>/dev/null | wc -l)
 other=$(grep -h '"kind": "load"' $R/out/n2/setup.jsonl 2>/dev/null | grep -vc "\"commit\": \"$HEAD\"")
 [ "$loads" -ge 1 ] && [ "$other" = 0 ] || stop 3 "the job's load records do not all name $HEAD ($loads loads, $other on another commit)"
-$ROOT/tt-project/harness/bin/fasth3-cpu python3 $D/spot1385.py n2 > $EV/head-n2-spot.out 2>&1
+$ROOT/tt-project/harness/bin/fasth3-cpu $ROOT/python_env/bin/python $D/spot1385.py n2 > $EV/head-n2-spot.out 2>&1
 SPOT=$R/out/n2/SPOT.txt
 [ -s $SPOT ] || stop 3 "no $SPOT: $(tail -2 $EV/head-n2-spot.out | tr '\n' ' ' | cut -c1-300)"
 cp $SPOT $EV/head-n2-SPOT.txt
@@ -99,7 +99,7 @@ if [ ${#t1} -lt 3950 ] && [ ${#t3} -lt 3950 ]; then
   post sulphur-n1 $T note --reply 1261d57c3d748af4 "$t1" > $EV/sulphur-n1.out 2>&1
   post sulphur-d3 $T note --reply 1261d57c3d748af4 "$t3" > $EV/sulphur-d3.out 2>&1
 else say "a note to sulphur is too long"; bad=1; fi
-post o497-n2 $T obligation progress o497 "task #1385: ErosMax first+last 3 + 1 job at 10 s 1344x768 text-only by default landed as $L/${d3:0:12}, the ErosMax 8 + 3 start-picture default narrowed to 1344x768 as $L/${n1:0:12} ($now); head test blx04 job $J; open: first+last one pass 4 and 4 + 3 start picture wait for task #1380's motion rows"
+post o497-n2 $T obligation progress o497 "task #1385: ErosMax first+last 3 + 1 job at 10 s 1344x768 text-only by default landed as $L/${d3:0:12}, the ErosMax 8 + 3 start-picture default narrowed to 1344x768 as $L/${n1:0:12} ($now); head test blx04 job $J; open: first+last one pass 4 (task #1380's rows hold since 00:24 PST 12-06) follows as its own commit; the 4 + 3 start picture waits for task #1380's motion row"
 unit landed "landed ${n1:0:12} and ${d3:0:12} at $now"
 say "posted: $(tr '\n' ' ' < $EV/posted-n2.txt)"
 [ $bad = 0 ] || exit 6

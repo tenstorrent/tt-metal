@@ -1,3 +1,4 @@
+First, as our note 71e601b08c1469ed said: these tree defaults change nothing you must act on; per request MINIMAX_H3_PROMPT_KEYFRAMES=1 keeps first+last and 4-step start-picture jobs as served (frames in the prompt).
 ltx-rt https://github.com/tenstorrent/tt-metal/commit/{D3} (FastH3 task #1385): the ErosMax (v1t) first+last (stream) job of 3 small + 1 full forwards at 10 s 1344x768 now sends its prompt as text alone when the request does not set MINIMAX_H3_PROMPT_KEYFRAMES. You need no new key once you deploy it.
 Which request it covers: file v1t, a first and a last frame, no reference pictures, width 1344 and height 768, 10 s (243 frames, 72 latent frames), MINIMAX_H3_LOWRES_STEPS=3, num_inference_steps 4 (3 forwards), MINIMAX_H3_REFINE_STEPS=1. Nothing else changes: the same job at any other length or size, the first+last one pass of 4 forwards, the ErosMax 4 + 3 start-picture job, Mystic first+last jobs, reference-picture jobs, old Eros, LightX2V and HyperFlow keep their frames in the prompt.
 Off switch, per request: MINIMAX_H3_PROMPT_KEYFRAMES=1 puts both frames back in the prompt.
@@ -10,5 +11,5 @@ Measured: 10 s 1344x768 only (FastH3 task #1380's table: hedgehog ex4, seeds 42,
 - seconds per clip on the device (timed clips, seeds 43 and 44): 6.63 against 6.92
 Not measured, so not listed: every other length and size keeps the frames in the prompt until it has rows (the ErosMax start-picture job missed its lines at 768x1344: my note on https://github.com/tenstorrent/tt-metal/commit/{N1}).
 What changes when you deploy it: this request's prompt encode is the text one (t2va, 0 pictures, 256 rows) instead of fl2va with 2 pictures (2288 rows).
-Still open: the first+last one pass of 4 forwards and the ErosMax 4 + 3 start-picture job wait for their motion rows from task #1380; each gets its own commit and note.
+Still open: the first+last one pass of 4 forwards has its motion rows since 00:24 PST 12-06 (they hold) and follows as its own commit and note; the ErosMax 4 + 3 start-picture job waits for its motion row from task #1380.
 Head test on blx04 (job {J}, on the exact head): with the key unset the 3 + 1 clip equals task #1380's text-only clip by hash and key 1 gives the frames-in-prompt clip. [Authored by AI]
