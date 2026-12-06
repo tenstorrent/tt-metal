@@ -2759,20 +2759,32 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             f"{num_inference_steps} steps, anchors={keyframe_anchors or '()'}"
         )
 
+        # Both schedules. Built here rather than after the layout because the keyframe step below needs
+        # `scale_noise`, which takes its `t` at face value and works before `set_timesteps` -- but they
+        # are set up fully so there is only one place that decides the schedule.
+        scheduler, audio_scheduler = self._build_schedulers(num_inference_steps)
+
+        # A low-res first stage runs on a frame job only when the request names it (`LOWRES_DEFAULTS` are text
+        # cells). Ahead of a refine pass it may run every forward of the request: the card's two-pass recipe.
+        forwards = scheduler.num_inference_steps
+        lowres = (
+            bool(keyframes)
+            and LOWRES_STEPS_ENV in os.environ
+            and self._lowres_stage(forwards, num_latent_frames, latent_height, latent_width)
+        )
+        two_pass = (forwards, refine_steps(os.environ)) if isinstance(lowres, tuple) and lowres[0] == forwards else None
+
         # 2. Text (plus the vision block, for fl2va). A request that sends its prompt as text alone
-        # (`policy.PROMPT_KEYFRAMES_ENV`) encodes, and reuses, the text request's prompt.
-        text_only = bool(keyframes) and not prompt_keyframes(os.environ)
+        # (`policy.PROMPT_KEYFRAMES_ENV`, `policy.PROMPT_TEXT_ONLY`) encodes, and reuses, the text request's prompt.
+        text_only = bool(keyframes) and not prompt_keyframes(
+            os.environ, self._lowres_weights(), keyframe_anchors, num_latent_frames, width, height, two_pass
+        )
         if text_only:
             self._log("text-only prompt: the keyframes condition the clip through their VAE rows alone")
         with self._track_cache_misses(on_event, "encoder"):
             prompt_embeds, text_token_tags = self._encode_request_prompt(
                 "t2va" if text_only else flavor, prompt, [] if text_only else keyframes
             )
-
-        # Both schedules. Built here rather than after the layout because the keyframe step below needs
-        # `scale_noise`, which takes its `t` at face value and works before `set_timesteps` -- but they
-        # are set up fully so there is only one place that decides the schedule.
-        scheduler, audio_scheduler = self._build_schedulers(num_inference_steps)
 
         # All noise for the request, off one generator, in the reference's draw order: conditioning
         # first, then video, then audio. The reference spreads these across two blocks -- the keyframe
@@ -2805,12 +2817,8 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             # lengths unless one tile already covers the axis, and at 1344x768 neither does. So one
             # `(1, 256, 256)` encoder serves all 28 tiles, which is one wave on a 32-device mesh.
             with self._track_cache_misses(on_event, "vae_encode"):
-                # A low-res first stage runs on a frame job only when the request names it (`LOWRES_DEFAULTS`
-                # are text cells). Its forwards see the canvas frames shrunk to their own size and encoded
+                # A low-res first stage's forwards see the canvas frames shrunk to their own size and encoded
                 # there, under the low frequencies of the same conditioning noise: no further draw.
-                lowres = LOWRES_STEPS_ENV in os.environ and self._lowres_stage(
-                    scheduler.num_inference_steps, num_latent_frames, latent_height, latent_width
-                )
                 small = []
                 if isinstance(lowres, tuple):
                     size = lowres[1:]

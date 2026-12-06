@@ -314,7 +314,16 @@ def test_a_frame_job_runs_the_stage_on_its_lowres_condition_rows(monkeypatch, an
 
 
 def _frame_request(
-    monkeypatch, env, last_frame=False, seed=5, weights=None, size=(1344, 768), seconds=10, log=None, in_stage=None
+    monkeypatch,
+    env,
+    last_frame=False,
+    seed=5,
+    weights=None,
+    size=(1344, 768),
+    seconds=10,
+    log=None,
+    in_stage=None,
+    forwards=4,
 ):
     """A 10 s 4-forward 1344x768 request with a start frame (and a last one) through `__call__` on a stand-in model:
     the sizes each encode was given, the layout, rows and keyword arguments of each `_denoise` stage, and the
@@ -365,7 +374,7 @@ def _frame_request(
         width=size[0],
         height=size[1],
         num_frames=get_num_frames(seconds),
-        num_inference_steps=5,
+        num_inference_steps=forwards + 1,
         seed=seed,
     )
     return encoded, stages, len(draws)
@@ -417,6 +426,32 @@ def test_a_frame_request_with_an_unknown_prompt_form_is_refused_before_its_encod
     with expect_error(ValueError, "MINIMAX_H3_PROMPT_KEYFRAMES is '0' or '1'"):
         _frame_request(monkeypatch, {PROMPT_KEYFRAMES_ENV: "text"})
     assert prompts == []
+
+
+@pytest.mark.parametrize(
+    ("change", "text_only"),
+    [
+        ({}, True),
+        ({"env": {PROMPT_KEYFRAMES_ENV: "1"}}, False),  # the off switch
+        ({"last_frame": True}, False),
+        ({"weights": None}, False),
+        ({"seconds": 5}, False),
+        ({"size": (768, 1344)}, False),
+        ({"forwards": 6, "env": {LOWRES_STEPS_ENV: "6"}}, False),
+        ({"env": {LOWRES_STEPS_ENV: "4"}}, False),  # 4 + 4 + 3: the first pass leaves forwards for full size
+        ({"env": {REFINE_STEPS_ENV: "2"}}, False),
+        ({"env": {REFINE_STEPS_ENV: "0"}}, False),  # one pass
+    ],
+)
+def test_only_the_listed_start_frame_job_sends_its_prompt_as_text_alone_by_default(monkeypatch, change, text_only):
+    """`PROMPT_TEXT_ONLY`: ErosMax v1t, a start frame, 10 s 1344x768, the two-pass recipe at 8 + 3 forwards."""
+    monkeypatch.setattr(ttnn, "deallocate", lambda tensor: None)  # the prompt is a stand-in
+    prompts = _prompt_encodes(monkeypatch)
+    job = {"weights": EROS_MAX_V1_TURBO, "forwards": 8} | change
+    env = {LOWRES_STEPS_ENV: "8", LOWRES_SCALE_ENV: "2/3", REFINE_STEPS_ENV: "3"} | job.pop("env", {})
+    _frame_request(monkeypatch, env, **job)
+
+    assert [flavor for flavor, _frames in prompts] == ["t2va" if text_only else "fl2va"]
 
 
 @pytest.mark.parametrize("last_frame", [False, True])

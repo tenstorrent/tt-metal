@@ -221,16 +221,41 @@ def policy_anchors(keyframe_anchors: Sequence[str]) -> tuple[str, ...]:
 #: A request with a start or a last frame shows each frame to the prompt encoder ahead of its text, as the base model's
 #: own code does, and conditions the clip on the frame's VAE rows. `MINIMAX_H3_PROMPT_KEYFRAMES=0` sends its prompt as
 #: text alone, the request of the 10Eros-Max card's ComfyUI workflow: the frames reach the clip through their VAE rows
-#: only. Read per request; `1`, or unset, keeps the frames in the prompt.
+#: only. Read per request; `1` keeps the frames in the prompt (the off switch of `PROMPT_TEXT_ONLY`). Unset,
+#: `prompt_keyframes` picks per job.
 PROMPT_KEYFRAMES_ENV = "MINIMAX_H3_PROMPT_KEYFRAMES"
 
+#: The start-frame jobs whose prompt is text alone when the env is unset: per transformer file (header digest), each
+#: `(seconds, width, height, low-res forwards, refine forwards)` of the card's two-pass recipe, judged against the
+#: frames-in-prompt request from the same noise on three seeds (background kept, still-pixel flicker, fur detail,
+#: motion). Every other frame job keeps its frames in the prompt.
+PROMPT_TEXT_ONLY: Mapping[str, tuple[tuple[int, int, int, int, int], ...]] = {
+    EROS_MAX_V1_TURBO: ((10, 1344, 768, 8, 3),),
+}
 
-def prompt_keyframes(env: Mapping[str, str]) -> bool:
-    """Whether a frame job's prompt encode sees its keyframes: what `MINIMAX_H3_PROMPT_KEYFRAMES` says, else yes."""
-    asked = env.get(PROMPT_KEYFRAMES_ENV, "1")
-    if asked not in ("0", "1"):
-        raise ValueError(f"{PROMPT_KEYFRAMES_ENV} is '0' or '1', got {asked!r}")
-    return asked == "1"
+
+def prompt_keyframes(
+    env: Mapping[str, str],
+    weights: str | None,
+    keyframe_anchors: Sequence[str],
+    num_latent_frames: int,
+    width: int,
+    height: int,
+    two_pass: tuple[int, int] | None,
+) -> bool:
+    """Whether a frame job's prompt encode sees its keyframes: what `MINIMAX_H3_PROMPT_KEYFRAMES` says, else yes
+    unless `PROMPT_TEXT_ONLY` lists the start-frame job for `weights`. `two_pass` is the forwards of a job's low-res
+    first pass and of its refine pass when the first pass runs every forward of the request, None for any other job."""
+    asked = env.get(PROMPT_KEYFRAMES_ENV)
+    if asked is not None:
+        if asked not in ("0", "1"):
+            raise ValueError(f"{PROMPT_KEYFRAMES_ENV} is '0' or '1', got {asked!r}")
+        return asked == "1"
+    if policy_anchors(keyframe_anchors) != ("first",) or two_pass is None:
+        return True
+    job = (num_latent_frames, width, height, *two_pass)
+    cells = PROMPT_TEXT_ONLY.get(weights, ())
+    return not any((video_latent_num_frames(get_num_frames(s)), w, h, f, r) == job for s, w, h, f, r in cells)
 
 
 def sol_ref_job_kind(reference_kinds: Sequence[str] | None, keyframe_anchors: Sequence[str]) -> str:
