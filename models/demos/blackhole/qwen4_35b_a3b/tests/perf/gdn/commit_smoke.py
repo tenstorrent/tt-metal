@@ -238,9 +238,17 @@ def stock_chain(layers, flags_dev):
 
 TIMES = {}
 FLOOR_US = 5.3  # D-81: stock program floor
+EXPECTED_US = {
+    4: 1300.0,
+    8: 1600.0,
+    16: 2300.0,
+    32: 3300.0,
+}  # D-85 expected saved us of the batched commit over the where chain (estimates of RESULT.md)
 
 
 def timed(fn, rows, tag):
+    fn()  # warm: the programs must be in the program cache before a capture (no binary loads during a trace)
+    ttnn.synchronize_device(mesh)
     tid = ttnn.begin_trace_capture(mesh, cq_id=0)
     fn()
     ttnn.end_trace_capture(mesh, tid, cq_id=0)
@@ -280,6 +288,9 @@ try:
         commit.set_accept(pats["all_reject"])  # the same program: the flags are data
         ttnn.synchronize_device(mesh)
         timed(commit.run, rows, "gdn_commit_all_reject")
+        commit.set_accept(pats["all_accept"])  # ring only: no state unit at all
+        ttnn.synchronize_device(mesh)
+        timed(commit.run, rows, "gdn_commit_all_accept")
         acc = pats["alpha75"]
         m2 = tile_up(torch.from_numpy(acc.astype(np.float32)).reshape(1, 1, rows, 1).bfloat16(), DRAM)
         m1s = tile_up(torch.from_numpy(1 - acc.astype(np.float32)).reshape(1, rows, 1, 1).bfloat16(), DRAM)
@@ -289,7 +300,10 @@ try:
         saved = TIMES[(rows, "stock_where_chain")] - TIMES[(rows, "gdn_commit_alpha75")]
         rec(ev="gain", rows=rows, layers=args.layers, replay_us_off=round(TIMES[(rows, "stock_where_chain")], 1),
             replay_us_on=round(TIMES[(rows, "gdn_commit_alpha75")], 1), saved_us=round(saved, 1), programs_removed=removed,
-            product_us=round(removed * FLOOR_US, 1), ratio=round(saved / (removed * FLOOR_US), 2))  # fmt: skip
+            product_us=round(removed * FLOOR_US, 1), ratio=round(saved / (removed * FLOOR_US), 2),
+            expected_us=EXPECTED_US.get(rows), frac_of_expected=round(saved / EXPECTED_US[rows], 2) if rows in EXPECTED_US else None)  # fmt: skip
+        # D-85: expected = kernel us of the removed programs + 1.5 us x removed - kernel us added (chain 1.4 / 1.77 / 2.58 / 4.0 ms - 0.09 / 0.17 / 0.31 / 0.65 ms
+        # of the batched program); merge gate = measured >= 50 % of expected
 finally:
     if args.digests and DIGESTS_NEW:
         json.dump(DIGESTS, open(args.digests, "w"))
