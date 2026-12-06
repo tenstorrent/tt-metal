@@ -378,8 +378,8 @@ comes with the layer's input stream from upstream prefill stages (doc/PRECISION.
   this folder's tools/triage_big.py.
 - vllm-tt-plugin (/home/ubuntu/bringup/plugin): unmodified, at 1c0ef11. Server flags come from this folder's
   tools/serve_run.sh.
-- Host scratch outside the repo, not used by the release: /home/ubuntu/bringup/gdn_fix (12-05 build for the denied
-  gdn_optests job), bringup/devjob.prio.d and devjobs.log (board queue), snapshots/ (frozen job exports).
+- Host scratch outside the repo, not used by the release: /home/ubuntu/bringup/gdn_fix (a 12-05 scratch build; no file
+  in the model folder references it), bringup/devjob.prio.d and devjobs.log (board queue), snapshots/ (frozen job exports).
 
 ## Hours and cost (bringup/run_cost.py)
 At 10:07Z 12-06 (final): $1574 API-equivalent over 46.3 h (16781 model calls). At 07:12Z 12-06: $1561 API-equivalent over 43.2 h (16651 model calls). At 06:13Z 12-06: $1541 API-equivalent over 42.4 h (16434 model calls). At 05:27Z 12-06: $1527 API-equivalent over 41.7 h (16282 model calls). At 04:09Z 12-06: $1516 API-equivalent over 40.4 h (16202 model calls). At 23:13Z 12-05: $1428 API-equivalent over 35.4 h (15436 model calls). At 19:32Z 12-05: $1375 API-equivalent over 31.7 h (14930 model calls); swe100 at B=16 item $60 / 2.4 h. At 17:05Z 12-05: $1315 API-equivalent over 29.3 h (14427 model calls). At 13:20Z: $1179 / 25.5 h. At 13:20Z 12-05: $1179 API-equivalent over 25.5 h (opus $1165, sonnet $15; 13198 model calls). Largest per agent: integration/AR $186, head+PLE $164, generator $146, builder $135, GDN decode $95, QSA decode $90, prefill speed $78, QSA prefill $76, coordinator $73, prefill pipeline $63. Per item so far: before the first status line $801 / 16.2 h; gpqa10 B1 $11 / 0.5 h; served B=16 + swe-short sizing $79 / 1.5 h; served B=16 fixes for swe-short and long evals $227 / 5.9 h; gpqa198 at B=16 $62 / 1.5 h (full table: python3 bringup/run_cost.py). Per item: from the status line (format
