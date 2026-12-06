@@ -156,3 +156,15 @@ def test_eager_bypass_is_the_legacy_override_prefill_without_trace_replay(P):
     pair = [c for c in m.calls if c["override"] is not None]
     assert len(pair) == len(range(0, P - 1, 2)) and all(c["eager"] and c["forced"] is None for c in pair)
     assert all(not c["use_trace"] for c in pair) and m.opts.use_trace is True
+
+
+@pytest.mark.parametrize("prefill", ["eager", "forced_traced", "eager_bypass"])
+@pytest.mark.parametrize("P", [1, 2, 5, 8])
+def test_feed_prompts_returns_the_first_round_state(P, prefill):
+    B = 4
+    prompts = np.random.default_rng(P).integers(0, V, (B, P)).tolist()
+    m = Fake(B)
+    x, d, pos, secs = m.feed_prompts(prompts, prefill=prefill)
+    assert pos.tolist() == [P] * B and x.tolist() == [plain(p, 1)[0] for p in prompts] and secs >= 0
+    assert m.opts.use_trace is True and m._override is None
+    assert m.generate_mtp(prompts, 6, prefill=prefill).tokens == [plain(p, 6) for p in prompts]

@@ -722,18 +722,14 @@ class MtpV2Model(Qwen4Model):
         super().close()
 
     # ---- prefill + rounds -----------------------------------------------------------------------------------------------------------------
-    def generate_mtp(
-        self, prompts, new_tokens: int, *, draft_hook=None, on_round=None, prefill: str = "eager"
-    ) -> V2Result:
-        """Greedy decode of B equal-length prompts with per-user advance.  ``draft_hook(round, emitted, d) -> d`` replaces the drafts (tests: an independent random
-        accept / reject per user and round).  The emitted ids equal the plain greedy ids of the same build (the gate G1').
+    def feed_prompts(self, prompts, *, prefill: str = "eager"):
+        """The prompt feed of ``generate_mtp``: ``reset_state`` + forced-accept rounds over the position pairs (one forced-reject round for an odd tail) of B prompts of ONE length.
+        Returns ``(x [B], d [B], pos [B] int64, prefill_s)``: the first round's current tokens / drafts and the users' positions.  (WP0b: the V2 oracle state of an SP4 hand-off check.)
         """
         B, host = self.B, (self.parts.ple_host if self.uses_ple else None)
         if len(prompts) != B or len({len(p) for p in prompts}) != 1:
             raise ValueError(f"{B} prompts of one length")
         P = len(prompts[0])
-        if P + new_tokens + 2 > self.opts.context:
-            raise ValueError("context too small")
         if prefill not in ("eager", "forced_traced", "eager_bypass"):
             raise ValueError(f"prefill must be 'eager' | 'forced_traced' | 'eager_bypass', got {prefill!r}")
         tp = time.perf_counter()
@@ -743,40 +739,56 @@ class MtpV2Model(Qwen4Model):
         )  # H5b: the forced pair rounds replay the 'Bf' variant (the legacy eager prefill is unchanged)
         if not fast:
             self.opts.use_trace = False  # prefill is eager (the token-row override)
-        self.reset_state()
-        pr = torch.as_tensor(prompts, dtype=torch.int64)
-        pos = np.zeros(B, dtype=np.int64)
-        t = 0
-        ones, zeros = np.ones(B, dtype=bool), np.zeros(B, dtype=bool)
-        while t + 1 < P:  # forced-accept rounds over the pairs (t, t + 1)
-            nxt2 = pr[:, t + 2] if t + 2 < P else None
-            if fast and nxt2 is not None:  # traced forced round: no mid-stage read, the draft's tokens are host-fed
-                ro, ctx_after = self.round(pr[:, t].clone(), pr[:, t + 1].clone(), pos, forced=(pr[:, t + 1], nxt2))
-            else:  # eager override round (the d row's draft needs the model's own verdict when there is no t + 2)
-                self._override = (pr[:, t + 1], nxt2)
-                ro, ctx_after = (
-                    self.round(pr[:, t].clone(), pr[:, t + 1].clone(), pos, eager=True)
-                    if fast or prefill == "eager_bypass"
-                    else self.round(pr[:, t].clone(), pr[:, t + 1].clone(), pos)
-                )
-            self.commit(pos, ones)
-            if host is not None:
-                host.contexts[:B] = ctx_after[:, 2]
-            pos += 2
-            t += 2
-        self._override = None
-        if t < P:  # odd tail: one position, forced reject
-            ro, ctx_after = self.round(pr[:, t].clone(), torch.zeros(B, dtype=torch.int64), pos)
-            self.commit(pos, zeros)
-            if host is not None:
-                host.contexts[:B] = ctx_after[:, 1]
-            pos += 1
-            x, d = ro.y0.clone(), ro.d0.clone()
-        else:
-            x, d = ro.y1.clone(), ro.d1.clone()
+        try:
+            self.reset_state()
+            pr = torch.as_tensor(prompts, dtype=torch.int64)
+            pos = np.zeros(B, dtype=np.int64)
+            t = 0
+            ones, zeros = np.ones(B, dtype=bool), np.zeros(B, dtype=bool)
+            while t + 1 < P:  # forced-accept rounds over the pairs (t, t + 1)
+                nxt2 = pr[:, t + 2] if t + 2 < P else None
+                if fast and nxt2 is not None:  # traced forced round: no mid-stage read, the draft's tokens are host-fed
+                    ro, ctx_after = self.round(pr[:, t].clone(), pr[:, t + 1].clone(), pos, forced=(pr[:, t + 1], nxt2))
+                else:  # eager override round (the d row's draft needs the model's own verdict when there is no t + 2)
+                    self._override = (pr[:, t + 1], nxt2)
+                    ro, ctx_after = (
+                        self.round(pr[:, t].clone(), pr[:, t + 1].clone(), pos, eager=True)
+                        if fast or prefill == "eager_bypass"
+                        else self.round(pr[:, t].clone(), pr[:, t + 1].clone(), pos)
+                    )
+                self.commit(pos, ones)
+                if host is not None:
+                    host.contexts[:B] = ctx_after[:, 2]
+                pos += 2
+                t += 2
+            self._override = None
+            if t < P:  # odd tail: one position, forced reject
+                ro, ctx_after = self.round(pr[:, t].clone(), torch.zeros(B, dtype=torch.int64), pos)
+                self.commit(pos, zeros)
+                if host is not None:
+                    host.contexts[:B] = ctx_after[:, 1]
+                pos += 1
+                x, d = ro.y0.clone(), ro.d0.clone()
+            else:
+                x, d = ro.y1.clone(), ro.d1.clone()
+        finally:
+            self.opts.use_trace = traced
+        return x, d, pos, time.perf_counter() - tp
+
+    def generate_mtp(
+        self, prompts, new_tokens: int, *, draft_hook=None, on_round=None, prefill: str = "eager"
+    ) -> V2Result:
+        """Greedy decode of B equal-length prompts with per-user advance.  ``draft_hook(round, emitted, d) -> d`` replaces the drafts (tests: an independent random
+        accept / reject per user and round).  The emitted ids equal the plain greedy ids of the same build (the gate G1').
+        """
+        B, host = self.B, (self.parts.ple_host if self.uses_ple else None)
+        if len(prompts) != B or len({len(p) for p in prompts}) != 1:
+            raise ValueError(f"{B} prompts of one length")
+        if len(prompts[0]) + new_tokens + 2 > self.opts.context:
+            raise ValueError("context too small")
+        x, d, pos, prefill_s = self.feed_prompts(prompts, prefill=prefill)
         emitted = [[int(x[u])] for u in range(B)]
-        prefill_s, tr = time.perf_counter() - tp, time.perf_counter()
-        self.opts.use_trace = traced
+        tr = time.perf_counter()
         rounds = []
         while min(len(e) for e in emitted) < new_tokens:
             if draft_hook is not None:
