@@ -190,8 +190,8 @@ uint32_t flat_schedule_max_experts(uint32_t experts_per_chip);
 uint32_t flat_schedule_page_bytes(uint32_t experts_per_chip);
 // - one schedule scratch buffer (CB 7 holds four, two a data-movement RISC: expert_schedule.hpp schedule_scratch): the
 //   counts row (4 B a global expert) then the ids (4 B a local expert), each rounded up to 64 B, in the first power of
-//   two from 512 B that holds both.
-uint32_t flat_schedule_scratch_bytes(uint32_t global_experts, uint32_t experts_per_chip);
+//   two from 512 B that holds both. `dram_alignment` is the device's DRAM read alignment.
+uint32_t flat_schedule_scratch_bytes(uint32_t global_experts, uint32_t experts_per_chip, uint32_t dram_alignment);
 
 // Builds the plan for the mesh device's chips (all of them laid out as its first local chip, as the program is).
 FlatRoutedExpertPlan make_flat_routed_expert_plan(
