@@ -67,6 +67,34 @@ def read_perf_zone_names_from_elf(elf_dir: Path) -> list[str] | None:
     return [INIT_MARKER, TILE_LOOP_MARKER]  # zone 0 = INIT, zone 1 = TILE_LOOP
 
 
+def read_launch_counters(
+    counted_zones, launch_token, run_type, run_index, counter_results, family_results
+):
+    """Append the readout of one counting launch to the result lists, tagged with its run index."""
+    # A counted zone without its readout raises (counters.py) and fails the test instead of leaving a blank window.
+    if TestConfig.counted_zones_address() is None:
+        return  # ttsim: no launch word, nothing counts
+    launch_counters = read_counters(
+        location=TestConfig.TENSIX_LOCATION,
+        zones=counted_zones,
+        token=launch_token,
+    )
+    launch_counters["run_index"] = run_index
+    counter_results.append(launch_counters)
+    # The RISC-V monitor and tile counters take no part in the Tensix metrics: they only reach the raw counters CSV.
+    launch_families = read_family_counters(
+        location=TestConfig.TENSIX_LOCATION,
+        zones=counted_zones,
+        token=launch_token,
+        run_type=run_type,
+        # The launch rows are read once per run, in the TILE_LOOP launch the timing comes from.
+        tile_counters=bool(counted_zones & COUNT_TILE_LOOP),
+    )
+    if not launch_families.empty:
+        launch_families["run_index"] = run_index
+        family_results.append(launch_families)
+
+
 # All perf run types in canonical order. Tests that exercise the full pipeline
 # pass this; a test may still pass a subset (e.g. [MATH_ISOLATE]) when that is
 # all it can measure.
@@ -987,28 +1015,14 @@ class PerfConfig(TestConfig):
     def _read_counters_of_launch(
         self, variant_counter_results, run_index, variant_family_results
     ):
-        # A counted zone without its readout raises (counters.py) and fails the test instead of leaving a blank window.
-        if TestConfig.counted_zones_address() is None:
-            return  # ttsim: no launch word, nothing counts
-        counter_results = read_counters(
-            location=TestConfig.TENSIX_LOCATION,
-            zones=self.counted_zones,
-            token=self.launch_token,
+        read_launch_counters(
+            self.counted_zones,
+            self.launch_token,
+            self.current_run_type,
+            run_index,
+            variant_counter_results,
+            variant_family_results,
         )
-        counter_results["run_index"] = run_index
-        variant_counter_results.append(counter_results)
-        # The RISC-V monitor and tile counters take no part in the Tensix metrics: they only reach the raw counters CSV.
-        family_results = read_family_counters(
-            location=TestConfig.TENSIX_LOCATION,
-            zones=self.counted_zones,
-            token=self.launch_token,
-            run_type=self.current_run_type,
-            # The launch rows are read once per run, in the TILE_LOOP launch the timing comes from.
-            tile_counters=bool(self.counted_zones & COUNT_TILE_LOOP),
-        )
-        if not family_results.empty:
-            family_results["run_index"] = run_index
-            variant_family_results.append(family_results)
 
     def run(self, perf_report: PerfReport, run_count=1):
         if not self.run_configs:

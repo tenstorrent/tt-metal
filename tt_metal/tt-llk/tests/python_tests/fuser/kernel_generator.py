@@ -14,6 +14,7 @@ from filelock import FileLock
 from helpers.chip_architecture import ChipArchitecture
 
 from .fuser_config import FuserConfig
+from .l1_operation import counter_scope
 from .pipeline_plan import PlannedBlock
 
 FUSED_TESTS_DIR = Path("sources/fused_tests")
@@ -106,8 +107,18 @@ class SfpuKernelGenerator:
         self.config = config
 
     def generate(self) -> str:
-        if self.config.global_config.architecture != ChipArchitecture.QUASAR:
+        global_config = self.config.global_config
+        if global_config.architecture != ChipArchitecture.QUASAR:
             return ""
+
+        # Every counter scope is a four-thread rendezvous, so this thread opens the same ones in the same order.
+        scopes = ""
+        if global_config.profiler_enabled:
+            for op in self.config.pipeline:
+                for name in ("INIT", "TILE_LOOP"):
+                    scopes += (
+                        f"{{\n{counter_scope(global_config, op.stage_id, name)}}}\n"
+                    )
 
         return (
             f"\n"
@@ -115,6 +126,7 @@ class SfpuKernelGenerator:
             f"\n"
             f"void run_kernel([[maybe_unused]] const volatile struct RuntimeParams& params)\n"
             f"{{\n"
+            f"{scopes}"
             f"}}\n"
             f"\n"
             f"#endif\n"
@@ -165,10 +177,17 @@ class FusedKernelGenerator:
 
         kernels = self.generate_all()
 
+        global_config = self.config.global_config
         profiler_include = ""
-        if self.config.global_config.profiler_enabled:
+        if global_config.profiler_enabled:
             profiler_include += '#include "profiler.h"\n'
             profiler_include += '#include "perf.h"\n'
+            if global_config.architecture == ChipArchitecture.QUASAR:
+                profiler_include += '#include "counters.h"\n'
+                profiler_include += (
+                    "constexpr auto PERF_RUN_TYPE = "
+                    f"PerfRunType::{global_config.perf_run_type.name};\n"
+                )
 
         if self.config.global_config.architecture == ChipArchitecture.QUASAR:
             operands = ""
