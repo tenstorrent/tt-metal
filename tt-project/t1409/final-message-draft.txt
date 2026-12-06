@@ -1,0 +1,16 @@
+Mystic at 4 steps, start-picture job at 10 s 1344x768: 4 small + 3 full Euler forwards with the prompt as text alone (H4x) against one pass of 4 as served.
+
+Does H4x hold on the motion scene? No, not as a default. Orbit (woman and yak, seeds 42-44), H4x against as served, line by line:
+- O1 still-pixel brightness at frame 120: -1.27 against 1.17 grey levels, one seed lower by more than 2.0. Miss.
+- O2 fur detail at frame 120: cannot be decided (the tracked window leaves the fur). At frames 8 and 24 H4x keeps 0.875 and 0.817 of the picture's detail against 0.654 and 0.608.
+- O3 flicker: x1.047 in the detail window (bar x1.03) and x1.17 over the whole frame, beside x1.11 motion. Miss.
+- O4 background kept from the start picture: 0.236 against 0.279 (seed 42: 0.237 against 0.356); no cell swims. Miss.
+- O5 motion: x1.11. Holds.
+- O6 faces: whole in both. Holds.
+- O7 near-copy frames: at most 0.41% of frames. Holds.
+- O8 VBench dynamic_degree: 1, 1, 1 against 1, 1, 1. Holds.
+It costs 10.57 s a clip against 9.52 s. On the still hedgehog scene of task #1407 it does hold: fur flicker 1.96 against 2.93, brightness at frame 120 -1.33 against -8.40, background kept 0.430 against 0.229.
+
+What went to sulphur: one note at 08:33 PST (bc30b22aadccd0fe), both parts as candidates for its own A/B, not a default change. Part 1 is H4x for the start-picture job: its request keys, the upscaler load key with size and sha256, the lowest ltx-rt commit that runs it (3170ed33b257), the off switch, the hedgehog and orbit rows with the three missed lines, and the pairs. Part 2 is the text job below.
+
+Closer-face rows (Mystic text job, market scene, seeds 6-8, same noise): one pass of 4 as served garbles the eyes on seed 6 (frame 180) and seed 8 (frames 116-124 and 180). 4 small + 3 full Euler keeps them whole on all three seeds; seed 7 is whole in both. The LCM version of 4 + 3 keeps them too. It costs about +1.0 s a clip (10.11-10.90 s against 9.01-9.16 s). VBench means are near equal (subject 0.957 / 0.954, background 0.964 / 0.954, imaging 0.745 / 0.756, smoothness 0.993 / 0.994, dynamic 1 / 1). Limits: 3 seeds, an AI look only, our own prompt.

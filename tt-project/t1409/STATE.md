@@ -18,7 +18,13 @@ Out now (run 5092):
   ex4-10-H4x-s42,ex4-10-H4u-s42,ex4-10-H14u-s42 - 2), blx04 job 329 submitted 09:32:51 PST, chain log t1409/hdt2.log,
   probe `/home/smarton/fasth3/tt-metal/tt-project/harness/bin/ttp detach --check /home/smarton/fasth3/tt-metal/tt-project/state/runs/5092/hdt1409b.rc`.
   This is the task's 3rd and last blx04 job (cap 3: 306, 326, 329). Do not start another chain.
-- ponytail lane on 74d30a3909cd: state/runs/5092/ponytail.json.
+- DONE 09:36 PST: `ttp checks` 4 of 4 passed on 74d30a3909cd (state/runs/5092/checks.log).
+- DONE: ponytail lane on 74d30a3909cd: pass (state/runs/5092/ponytail.json), one note left as is: the comment's
+  'background kept is lower on one seed of three (0.24 against 0.36)'; rows per seed 0.237/0.356, 0.229/0.243,
+  0.243/0.237, mean 0.236/0.279 (the commit message gives the mean). No amend: it would cost a 4th device job.
+- DONE: self-check of the new row through policy.prompt_keyframes, 19 cases pass (state/runs/5092/selfcheck.py).
+- Draft of the chat answer: t1409/final-message-draft.txt (add the ltx-rt paragraph with the landed sha).
+- Job 329 was still queued at 09:38 PST behind ltx-host's job 328 (another tenant; never preempt).
 
 Next, in order:
 a. hdt1409b.rc there: from the project root `python_env/bin/python -I -B tt-project/t1409/judge-hdt.py`
