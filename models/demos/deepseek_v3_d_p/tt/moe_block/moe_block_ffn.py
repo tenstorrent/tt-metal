@@ -533,6 +533,24 @@ class TtMoEBlockFfn:
             return hit
         shared_key = self._shared_key(head_key, routed_key)
         shared = _SHARED_WEIGHTS.get(shared_key) if shared_key is not None else None
+        if shared_key is not None and (shared is None or shared[0] is not self.mesh):  # TEMP diagnostic
+            same = [k for k in _SHARED_WEIGHTS if k[2] == shared_key[2]]
+            names = ("mesh", "cache", "layer", "adapter", "dims", "options", "head", "routed")
+            if shared is not None:
+                logger.warning(f"[share-diag] layer {self.layer_idx}: entry for another mesh object")
+            if not same:
+                logger.warning(f"[share-diag] layer {self.layer_idx}: no entry for this layer ({len(_SHARED_WEIGHTS)} held)")
+            for k in same:
+                parts = []
+                for i, (a, b) in enumerate(zip(k, shared_key)):
+                    if a == b:
+                        continue
+                    if names[i] == "routed":
+                        da, db = dict(a), dict(b)
+                        parts += [f"routed.{f}: {str(da.get(f))[:120]} -> {str(db.get(f))[:120]}" for f in db if da.get(f) != db.get(f)]
+                    else:
+                        parts.append(f"{names[i]}: {str(a)[:120]} -> {str(b)[:120]}")
+                logger.warning(f"[share-diag] layer {self.layer_idx} miss vs held: " + "; ".join(parts))
         if shared is not None and shared[0] is self.mesh:
             hit = shared[1]
             self._heads[head_key], self._w_up = hit.head, hit.w_up
