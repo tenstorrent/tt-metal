@@ -24,7 +24,8 @@ Out now (run 5092):
   0.243/0.237, mean 0.236/0.279 (the commit message gives the mean). No amend: it would cost a 4th device job.
 - DONE: self-check of the new row through policy.prompt_keyframes, 19 cases pass (state/runs/5092/selfcheck.py).
 - Draft of the chat answer: t1409/final-message-draft.txt (add the ltx-rt paragraph with the landed sha).
-- Job 329 was still queued at 09:38 PST behind ltx-host's job 328 (another tenant; never preempt).
+- Job 329 started 09:40 PST (ltx-host's job 328 ended by itself). ltx-rt tip re-fetched 09:42 PST: still 71afe9c2c8b1.
+- A waiting result.json is written in state/runs/5092 (cells so far); overwrite it with the final one.
 
 Next, in order:
 a. hdt1409b.rc there: from the project root `python_env/bin/python -I -B tt-project/t1409/judge-hdt.py`
