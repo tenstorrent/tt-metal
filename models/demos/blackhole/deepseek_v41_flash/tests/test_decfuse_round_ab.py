@@ -77,6 +77,19 @@ class _ProgCount:
         ttnn.begin_trace_capture, ttnn.end_trace_capture = begin, end
 
 
+def _progs(pc, t):
+    """programs of the round (tid), verify (tid_a) and tail (tid_b / tid_b1 / tid_b2) traces of one bucket (-1: unknown)."""
+    out = {}
+    for nm in ("tid", "tid_a", "tid_b", "tid_b1", "tid_b2"):
+        if t.get(nm) is None:
+            continue
+        try:
+            out[nm] = pc.n.get(int(t[nm]), -1)
+        except Exception as e:  # noqa: BLE001 (bookkeeping only)
+            out[nm] = f"? {type(e).__name__}"
+    return out
+
+
 def _host(x):
     if torch.is_tensor(x):
         return x.clone()
@@ -153,7 +166,7 @@ def test_decfuse_round_ab(mesh_device):
         # that trace's freed scratch memory and be overwritten by its replays)
         snaps = r.snaps
         bucket = r.cur_bucket
-        progs = {v: {nm: pc.n.get(int(tr[v][k][bucket][nm]), -1) for nm in ("tid", "tid_a", "tid_b", "tid_b1", "tid_b2") if tr[v][k][bucket].get(nm) is not None} for v in ("off", "on")}
+        progs = {v: _progs(pc, tr[v][k].get(bucket, {})) for v in ("off", "on")}
         ref, walls, checks = None, {"off": [], "on": []}, []
 
         def bind(v):
