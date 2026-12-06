@@ -1,0 +1,7 @@
+PAIR 5 seed 42: clip z3-ex4-5-zero-s42 is not kept: not read
+PAIR 10p seed 42: clip z3-ex4-10p-zero-s42 is not kept: not read
+HEAD ex4-10-unset-s43: crc32 43354526 latent 3f92cfd66036bc9d EQUALS 43354526 3f92cfd66036bc9d (task 1380's text arm, job 156); prompt t2va with 0 pictures; 29.139 s; warnings []
+HEAD ex4-10-one-s43: crc32 9fa0b903 latent c6da4fddaeca9a62 EQUALS 9fa0b903 c6da4fddaeca9a62 (task 1380's tree arm, job 156); prompt fl2va with 1 pictures; 16.741 s; warnings []
+HEAD ex4-5-unset-s42: crc32 50662afb latent 70d0ad4fa3843589 EQUALS w3's text-only clip 50662afb 70d0ad4fa3843589; prompt t2va with 0 pictures; 14.275 s; warnings []
+HEAD ex4-10p-unset-s42: crc32 0051cd6c latent e0baea999b42963d EQUALS w3's frames-in-prompt clip 0051cd6c e0baea999b42963d; prompt fl2va with 1 pictures; 16.459 s; warnings []
+SPOT z3: no pair read

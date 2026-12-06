@@ -56,3 +56,43 @@ pictures the two spot shapes with one seed) and says the others are not measured
 Addition, 20:49 PST 12-05: the first line's time is wrong by eight minutes. The text above was written and committed
 at 20:47 PST 12-05 (tp-commit ae9ce3ca6439, sha256 72f2284e237bac6f56f7ed953e375a7f08ac81f83b4e76de80336146c34db760);
 nothing else changes.
+
+== Addition, 22:38 PST 12-05: the readable portrait pair (pair 2), written before any of its clips ==
+Why: the first portrait pair (hedgehog ex4 centre-cropped to 768x1344, seed 42) reads nothing: the crop cuts the
+prompted hedgehog out and all four clips become a new shot within 2 s. 'ErosMax holds at portrait' and 'Mystic misses
+at portrait' are withdrawn (coordinator, 22:28 PST 12-05). This pair replaces it.
+Picture: case ex1 of /home/smarton/chat-int/deploy/monitor/mode_matrix_inputs (first.jpg, 1920x1088, sha256
+320ecb394639...), fitted as serving does (PIL RGB, LANCZOS cover scale, centre crop) to 768x1344: staged as
+/home/smarton/fasth3/data/t1385/frames/ex1-first-768x1344.png, sha256 c3c2693b2c1e... (the same code gives the staged
+ex4 portrait picture pixel for pixel). Looked at before the choice (an AI look at the six cases' centre crops,
+/home/smarton/fasth3/data/t1385/pp2/cases-portrait.png): in ex1 the prompted owl stands whole inside the frame, the
+car is in it but for its right edge, and the store sign and front fill the top; ex4, ex5 and ex6 lose their subject,
+ex3 has black bars, ex2 keeps its man but his head sits in the background band.
+Prompt: case ex1's own, the "Generated video:" half as the chat's matrix sends it, 1336 characters, sha256
+7a25fef858ea..., not cut: it names the store front, the owl, the car, the awning and the doors, all in the frame, and a
+"steady, static wide shot".
+Clips: per model one blx04 job on ltx-rt ef206bbfd4a5 (the landed head): 10 s 768x1344, two passes 8 + 3 LCM as served,
+seeds 42 and 43, MINIMAX_H3_PROMPT_KEYFRAMES=0 (text alone) against =1 (the tree's request, picture in the prompt)
+from the same noise: 4 clips a job. ErosMax v1t: label v2. Mystic v1tm025: label v3.
+Windows (x0, y0, size in the 768x1344 frame; sheet /home/smarton/fasth3/private/blur-textonly/portrait/pair2-windows.png):
+  background band: the top 45% of the frame (bgkept.py's own band): the store sign and front, the owl and car below it
+  still window 1, store name letters: BOX (96, 128, 192)
+  still window 2, MARKET sign text: BOX (288, 288, 192)
+  detail window, the owl: BOX (224, 928, 192) (a row, not a line: the owl moves)
+Export: flicker and detail are read on the frames the device's decode wrote (the driver's raw yuv420p file, luma plane,
+no codec in between). bgkept.py reads a lossless x264 file (qp 0) made from the same frames.
+Measures: K = bgkept.py's kept_min. W = first.py's `static` measure on a still window (mean |f[t+1]-f[t]| over frames
+24..last, each frame pair's mean step removed), grey levels. Detail = mean |luma - its 3x3 box blur| in the owl
+window at frames 0, 24, 120 and the last, beside the start picture's. Seconds a clip from the job's own records.
+Lines, per model. Text-only holds at portrait when on BOTH seeds:
+  (a) no text-only clip is repainted where the tree-request clip keeps the scene. Read as an AI look at strips of
+      frames at 0/25/50/75/100% of each clip: repainted = by 25% or later the store front, sign and owl of the start
+      picture are no longer the scene; kept = they are.
+  (b) K of the text-only clip is not lower than the tree-request clip's by more than 3% (K_text >= 0.97 x K_tree)
+  (c) W of the text-only clip is not higher than the tree-request clip's by more than 3% on each of the two still
+      windows (W_text <= 1.03 x W_tree)
+  not readable: on a seed both arms are repainted. Then no verdict and no commit for that model; the sheet says so.
+What follows (coordinator, 22:28 PST): ErosMax holds: nothing changes. ErosMax misses: its text-only default is
+narrowed to 1344x768 in one small commit. Mystic holds: its text-only default is widened to every start-picture size
+in one small commit. Mystic misses: it stays at 1344x768. A miss is reported with its numbers.
+No TT Console row exists for this picture.
