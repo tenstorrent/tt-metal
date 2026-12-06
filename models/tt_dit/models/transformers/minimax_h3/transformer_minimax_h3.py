@@ -46,6 +46,20 @@ _DYNAMIC_AG_WORKERS_PER_LINK = 4
 # every task but ref2va has a smaller one and keeps the padding as one window.
 PROMPT_PAD_WINDOWS = 64
 PROMPT_PAD_CUT_MIN_CAP = 16384
+# The refiner runs at the prompt rounded up to this many rows, not at the cap: ref2va's 61,440-row cap
+# cost a ~5 GB transient (activations and all-gather buffers) for a ~17k-row prompt, which a fragmented
+# heap on a fresh worker could not place. A handful of rungs keeps the program count small.
+PROMPT_REFINE_RUNG = 8192
+
+
+def prompt_refine_rows(prompt_rows: int, prompt_cap: int, traced: bool) -> int:
+    """Rows the refiner runs at: the prompt rounded up to a `PROMPT_REFINE_RUNG`, at most the cap.
+
+    A traced request keeps the cap, so its captured programs stay independent of prompt length.
+    """
+    if traced:
+        return prompt_cap
+    return min(prompt_cap, -(-max(prompt_rows, 1) // PROMPT_REFINE_RUNG) * PROMPT_REFINE_RUNG)
 
 
 def prompt_window_bounds(prompt_len: int, prompt_cap: int) -> list[int]:
@@ -317,7 +331,7 @@ class MiniMaxH3Transformer3DModel(Module):
         # the first request, never freed (eviction skips non-weights). Static prefix written once per request.
         self._source_table: ttnn.Tensor | None = None
         self._static_prefix_rows = 0
-        self._pending_prefix: list[ttnn.Tensor] | None = None
+        self._pending_prefix: list[tuple[ttnn.Tensor, int]] | None = None
         self._prompt_windows_state = StateTensor()
         self.parallel_config = parallel_config
         self.tp_mesh_axis = parallel_config.tensor_parallel.mesh_axis
@@ -481,14 +495,16 @@ class MiniMaxH3Transformer3DModel(Module):
             if stream is not None and stream.shape[2] % tile:
                 raise ValueError(f"{name} capacity {stream.shape[2]} must be a multiple of TILE ({tile})")
 
-        # Padding before the refiner, not after, keeps its programs independent of prompt length.
-        if prompt_1BLP.shape[2] < prompt_cap:
-            prompt_1BLP = pad_single(prompt_1BLP, dim=2, back=prompt_cap - prompt_1BLP.shape[2])
+        # Padding before the refiner, not after, keeps its programs independent of prompt length within a
+        # rung. The rows from `refine_rows` to the cap are never read, so the table skips them.
+        refine_rows = prompt_refine_rows(max(prompt_len, prompt_1BLP.shape[2]), prompt_cap, traced)
+        if prompt_1BLP.shape[2] < refine_rows:
+            prompt_1BLP = pad_single(prompt_1BLP, dim=2, back=refine_rows - prompt_1BLP.shape[2])
         prompt_windows = None
-        if prompt_len < prompt_cap:
+        if prompt_len < refine_rows:
             self._prompt_windows_state.update(
                 from_torch(
-                    torch.tensor(prompt_window_bounds(prompt_len, prompt_cap), dtype=torch.int32),
+                    torch.tensor(prompt_window_bounds(prompt_len, refine_rows), dtype=torch.int32),
                     device=self.mesh_device,
                     dtype=ttnn.uint32,
                     layout=ttnn.Layout.ROW_MAJOR,
@@ -498,19 +514,23 @@ class MiniMaxH3Transformer3DModel(Module):
             )
             prompt_windows = self._prompt_windows_state.value
         refined = self.token_refiner(self.context_embedder(prompt_1BLP), cu_window_seqlens=prompt_windows)
-        segments = [refined]
+        # (segment, first table row): the condition streams start at the cap whatever rows the refiner ran at.
+        segments = [(refined, 0)]
+        row = prompt_cap
         if condition_video_1BKC is not None:
-            segments.append(self.proj_in(condition_video_1BKC))
+            segments.append((self.proj_in(condition_video_1BKC), row))
+            row += condition_video_1BKC.shape[2]
         if condition_audio_1BKC is not None:
-            segments.append(self.audio_proj_in(condition_audio_1BKC))
+            segments.append((self.audio_proj_in(condition_audio_1BKC), row))
+            row += condition_audio_1BKC.shape[2]
         # ROW_MAJOR is what `ttnn.embedding` reads (a TILE table would be untilized every step).
         # The segments are written into the persistent source table by the first `forward` of the
         # request, which is where the audio/video capacities -- and so the table size -- are known.
         if self._pending_prefix:
-            for segment in self._pending_prefix:
+            for segment, _ in self._pending_prefix:
                 ttnn.deallocate(segment)
-        self._pending_prefix = [ttnn.to_layout(segment, ttnn.ROW_MAJOR_LAYOUT) for segment in segments]
-        self._static_prefix_rows = sum(segment.shape[2] for segment in self._pending_prefix)
+        self._pending_prefix = [(ttnn.to_layout(segment, ttnn.ROW_MAJOR_LAYOUT), at) for segment, at in segments]
+        self._static_prefix_rows = row
 
     def _write_source_rows(self, segment_1BRC: ttnn.Tensor, row: int) -> int:
         """Write a ``[1, 1, rows, C]`` ROW_MAJOR segment into the source table at ``row``; return the next row."""
@@ -615,9 +635,8 @@ class MiniMaxH3Transformer3DModel(Module):
         total_rows = self._static_prefix_rows + audio_rows.shape[2] + video_rows.shape[2]
         self._ensure_source_table(total_rows, audio_rows.shape[3], audio_rows.dtype)
         if self._pending_prefix is not None:
-            row = 0
-            for segment in self._pending_prefix:
-                row = self._write_source_rows(segment, row)
+            for segment, at in self._pending_prefix:
+                self._write_source_rows(segment, at)
                 ttnn.deallocate(segment)
             self._pending_prefix = None
         row = self._write_source_rows(audio_rows, self._static_prefix_rows)

@@ -100,7 +100,7 @@ from ...models.transformers.minimax_h3.adaln_tilerow import DEFAULT_MAX_MIXED_TI
 from ...models.transformers.minimax_h3.agmm_config import AgmmMode
 from ...models.transformers.minimax_h3.attention_minimax_h3 import prepare_rope_tables
 from ...models.transformers.minimax_h3.length_classes import uncovered_class_lengths
-from ...models.transformers.minimax_h3.transformer_minimax_h3 import MiniMaxH3Transformer3DModel
+from ...models.transformers.minimax_h3.transformer_minimax_h3 import MiniMaxH3Transformer3DModel, prompt_refine_rows
 from ...models.transformers.minimax_h3.vsa_prepass import MiniMaxH3VSAConfig, VSAPrepass
 from ...models.vae.minimax_h3.latent_upscaler_minimax_h3 import LatentUpscaler, chip_shapes
 from ...models.vae.minimax_h3.vae_minimax_h3 import MiniMaxH3Vae, MiniMaxH3VaeConfig
@@ -3825,17 +3825,18 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         )
 
     def _warm_prompt_pad(self, spec: ttnn.TensorSpec, lengths: Sequence[int]) -> None:
-        """Compile the transformer's pad of the prompt to its cap at every padded prompt length in
-        `lengths`, strictly before trace capture.
+        """Compile the transformer's pad of the prompt to its refiner rows at every padded prompt length
+        in `lengths`, strictly before trace capture.
 
         `prepare_static_sources` pads before the token refiner and the pad program is keyed on its
         input length, which the warmup generations do not visit exhaustively. `spec` is a real
-        encoder output's, so the warmed programs are the served ones; a length at the cap is not
-        padded.
+        encoder output's, so the warmed programs are the served ones; a length at its refiner rows is
+        not padded.
         """
         cap = self.arena_caps.prompt
         for length in lengths:
-            if length >= cap:
+            target = prompt_refine_rows(length, cap, traced=self.trace_denoise)
+            if length >= target:
                 continue
             rows = ttnn.allocate_tensor_on_device(
                 ttnn.Shape((1, 1, length, spec.shape[-1])),
@@ -3844,7 +3845,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                 self.mesh_device,
                 spec.memory_config,
             )
-            ttnn.deallocate(pad_single(rows, dim=2, back=cap - length))
+            ttnn.deallocate(pad_single(rows, dim=2, back=target - length))
             ttnn.deallocate(rows)
 
     def _warm_vision_merge(self, seq_lens: Sequence[int], tower_sizes: Sequence[int]) -> None:
