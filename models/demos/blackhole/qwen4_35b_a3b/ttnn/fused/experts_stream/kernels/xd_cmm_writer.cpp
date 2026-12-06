@@ -16,6 +16,9 @@
 #include <stdint.h>
 
 #include "api/dataflow/dataflow_api.h"
+#ifdef XS_ROUTE_DEV
+#include "xs_route.h"
+#endif
 
 #ifndef ROWS
 #error "ROWS (the in0 tile height) must be defined"
@@ -48,12 +51,19 @@ void kernel_main() {
 
     const auto s_act = TensorAccessor(act_args, act_addr, tiny_bytes);
     const auto s_out = TensorAccessor(out_args, out_addr, tiny_bytes);
-    const auto s_ids = TensorAccessor(ids_args, ids_addr, ids_page_bytes);
 
     cb_reserve_back(cb_ids, 1);
     const uint32_t ids_l1 = get_write_ptr(cb_ids);
+#ifdef XS_ROUTE_DEV  // K2a R-A1: extra runtime args [drain_x, drain_y, local_lo, scores_addr] after the 4 above
+    xs_route::issue<ROWS>(
+        ids_l1, get_arg_val<uint32_t>(4), get_arg_val<uint32_t>(5), ids_addr, get_arg_val<uint32_t>(7));
+    noc_async_read_barrier();
+    xs_route::decode<ROWS, XS_E_LOCAL>(ids_l1, get_arg_val<uint32_t>(6));
+#else
+    const auto s_ids = TensorAccessor(ids_args, ids_addr, ids_page_bytes);
     noc_async_read(s_ids.get_noc_addr(0), ids_l1, ids_page_bytes);
     noc_async_read_barrier();
+#endif
     uint32_t num_sel = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(ids_l1)[0];
     if (num_sel > XS_MAX_ACTIVE) {
         num_sel = XS_MAX_ACTIVE;

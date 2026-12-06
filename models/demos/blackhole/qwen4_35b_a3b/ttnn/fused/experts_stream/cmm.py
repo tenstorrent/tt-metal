@@ -15,6 +15,8 @@ Layouts (all short tiles = ``rows * 64`` B: face 0 [rows, 16] | face 1 [rows, 16
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 import torch
 
 import ttnn
@@ -35,9 +37,53 @@ ROWS_OK = (
 )  # rows = 1: the x gather's second face piece (32 B) is not 64 B aligned to its L1 slot (sim UndefinedBehavior in noc_cmd_ctrl: read alignment)
 
 
-def _defines(rows: int, experts: int):
-    """ROWS, the active-count clamp and the expert-id clamp (audit 2 E4: an id >= XS_E_LOCAL reads expert 0 with a zero scale)."""
-    return [("ROWS", str(rows)), ("XS_MAX_ACTIVE", str(MAX_ACTIVE)), ("XS_E_LOCAL", str(experts))]
+ROUTE_PAGE_BYTES = (
+    1536  # xs_route.h kPageBytes: the ids page + the raw idx / score rows + the rank table of the device-side decode
+)
+
+
+def _defines(rows: int, experts: int, route: "Route | None" = None):
+    """ROWS, the active-count clamp and the expert-id clamp (audit 2 E4: an id >= XS_E_LOCAL reads expert 0 with a zero scale);
+    XS_ROUTE_DEV with a ``route`` (the ids / scale rows are decoded on device from moe_front's idx / scores shards)."""
+    d = [("ROWS", str(rows)), ("XS_MAX_ACTIVE", str(MAX_ACTIVE)), ("XS_E_LOCAL", str(experts))]
+    return d + [("XS_ROUTE_DEV", "1")] if route else d
+
+
+@dataclass(frozen=True)
+class Route:
+    """K2a R-A1: where the device finds the routing. ``idx`` [1, T, 8] uint16 and ``scores`` [1, T, 8] bf16: one-core L1 shards of the
+    SAME core (moe_front's ``idx_l1`` / ``scores_l1``), row-major; the kernels read the first ``rows`` rows. ``local_lo`` = the first
+    global expert id of this chip's slice (the slice is contiguous). The host ids / scores tensors of the call are then unused.
+    """
+
+    idx: object
+    scores: object
+    local_lo: int
+    drain_x: int
+    drain_y: int
+
+    @property
+    def tensors(self):
+        return [self.idx, self.scores]
+
+
+def make_route(mesh, idx_l1, scores_l1, local_lo: int) -> Route:
+    """Check the two shards (dtype, layout, one common core, 16 B rows) and take the drain core's NoC coordinates from the host API."""
+    assert idx_l1.dtype == ttnn.uint16 and scores_l1.dtype == ttnn.bfloat16, (idx_l1.dtype, scores_l1.dtype)
+    cores = []
+    for name, t in (("idx", idx_l1), ("scores", scores_l1)):
+        mc = t.memory_config()
+        assert (
+            mc.buffer_type == ttnn.BufferType.L1 and t.layout == ttnn.ROW_MAJOR_LAYOUT
+        ), f"{name}: not an L1 row-major shard"
+        assert tuple(t.shape)[-1] == 8, f"{name}: the last dim is the router's top-8, got {tuple(t.shape)}"
+        grid = mc.shard_spec.grid.ranges()
+        assert len(grid) == 1 and grid[0].start == grid[0].end, f"{name}: the shard must sit on ONE core"
+        assert tuple(mc.shard_spec.shape)[1] == 8, f"{name}: shard row = 8 picks (16 B), got {mc.shard_spec.shape}"
+        cores.append((grid[0].start.x, grid[0].start.y))
+    assert cores[0] == cores[1], f"idx and scores shards on different cores {cores}"
+    c = mesh.worker_core_from_logical_core(ttnn.CoreCoord(*cores[0]))
+    return Route(idx_l1, scores_l1, local_lo, int(c.x), int(c.y))
 
 
 def identity_tile(mesh):
@@ -130,7 +176,7 @@ class GateUpStreamCmm(_BankStreamOp):
     def weight_rows(self, experts: int) -> int:
         return experts * 2 * self.P * self.kt * TILE
 
-    def check_tensors(self, x, ids, scores, weights, ident, act):
+    def check_tensors(self, x, ids, scores, weights, ident, act, route=None):
         R = self.rows
         _need(x, "x", ttnn.bfloat16, ttnn.TILE_LAYOUT, (TILE, self.hidden))
         _need(ids, "ids", ttnn.uint16, ttnn.ROW_MAJOR_LAYOUT, (IDS_PAGE_BYTES // 2,))
@@ -139,9 +185,10 @@ class GateUpStreamCmm(_BankStreamOp):
         _need(act, "act", ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, (MAX_ACTIVE * self.it, R * TILE))
         assert weights.dtype == ttnn.bfloat4_b, f"weights: dtype {weights.dtype} != bfloat4_b"
 
-    def __call__(self, x, ids, scores, weights, ident, act):
+    def __call__(self, x, ids, scores, weights, ident, act, route: Route | None = None):
         self.check_tensors(x, ids, scores, weights, ident, act)
         R, tiny = self.rows, self.rows * 64
+        ids_page = ROUTE_PAGE_BYTES if route else IDS_PAGE_BYTES
         cb_x, cb_w, cb_idx, cb_meta, cb_ids, cb_scr, cb_sc, cb_id, cb_act = 0, 1, 2, 3, 4, 5, 6, 7, 16
         short = [R, TILE]
         # audit 2 E5: init_short(cb_sc, cb_id) re-uses the unpack configuration of init_short(cb_x, cb_w) (no reconfig), so the swapped pair MUST have the
@@ -151,9 +198,9 @@ class GateUpStreamCmm(_BankStreamOp):
         cbs = [
             self._cb(cb_x, *x_fmt, self.kt, tile=short),
             self._cb(cb_w, *w_fmt, 3 * self.kt),
-            self._cb(cb_idx, ttnn.uint16, IDS_PAGE_BYTES, 1),
+            self._cb(cb_idx, ttnn.uint16, ids_page, 1),
             self._cb(cb_meta, ttnn.bfloat16, 64, 1, tile=[1, TILE]),
-            self._cb(cb_ids, ttnn.uint16, IDS_PAGE_BYTES, 1),
+            self._cb(cb_ids, ttnn.uint16, ids_page, 1),
             self._cb(cb_scr, ttnn.bfloat16, 64 * MAX_ACTIVE, 1),
             self._cb(cb_sc, *x_fmt, self.score_depth, tile=short),
             self._cb(cb_id, *w_fmt, 1),
@@ -170,21 +217,30 @@ class GateUpStreamCmm(_BankStreamOp):
             ), f"cb {i}: page {f.page_size} tile height {f.tile.height} != {tiny} / {R}"
         reader_rt, writer_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
         for core, bank, r, vc in self.assignments:
+            idx_a = route.idx.buffer_address() if route else ids.buffer_address()
+            sc_a = route.scores.buffer_address() if route else scores.buffer_address()
+            rd_x, wr_x = [], []  # XS_ROUTE_DEV extra runtime args (xs_route.h)
+            if route:
+                rd_x, wr_x = [route.drain_x, route.drain_y, route.local_lo, sc_a], [
+                    route.drain_x,
+                    route.drain_y,
+                    route.local_lo,
+                ]
             reader_rt[core.x][core.y] = [
                 weights.buffer_address(),
-                ids.buffer_address(),
+                idx_a,
                 bank,
                 vc,
                 r * 2 * self.pairs * self.col_bytes,
-            ]
+            ] + rd_x
             writer_rt[core.x][core.y] = [
                 x.buffer_address(),
                 act.buffer_address(),
-                ids.buffer_address(),
-                scores.buffer_address(),
+                idx_a,
+                sc_a,
                 ident.buffer_address(),
                 bank * self.P + r * self.pairs,
-            ]
+            ] + wr_x
         reader_ct = [
             cb_w,
             cb_idx,
@@ -203,7 +259,7 @@ class GateUpStreamCmm(_BankStreamOp):
             writer_ct += ttnn.TensorAccessorArgs(t).get_compile_time_args()
         compute_ct = [cb_x, cb_w, cb_meta, cb_sc, cb_id, cb_act, self.kt, self.pairs]
         dm = ttnn.DataMovementConfigDescriptor
-        defs = _defines(R, self.experts)
+        defs = _defines(R, self.experts, route)
         kernels = [
             ttnn.KernelDescriptor(
                 kernel_source=str(KERNEL_DIR / "xg_reader.cpp"),
@@ -233,7 +289,7 @@ class GateUpStreamCmm(_BankStreamOp):
             ),
         ]
         program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
-        return ttnn.generic_op([weights, x, ids, scores, ident, act], program)
+        return ttnn.generic_op([weights, x, ids, scores, ident, *(route.tensors if route else []), act], program)
 
 
 class DownStreamCmm(_BankStreamOp):
@@ -279,17 +335,18 @@ class DownStreamCmm(_BankStreamOp):
         _need(out, "out", ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, (self.ht, R * TILE))
         assert weights.dtype == ttnn.bfloat4_b, f"weights: dtype {weights.dtype} != bfloat4_b"
 
-    def __call__(self, act, ids, weights, out):
+    def __call__(self, act, ids, weights, out, route: Route | None = None):
         self.check_tensors(act, ids, weights, out)
         R, tiny = self.rows, self.rows * 64
+        ids_page = ROUTE_PAGE_BYTES if route else IDS_PAGE_BYTES
         cb_act, cb_w, cb_idx, cb_meta, cb_ids, cb_out = 0, 1, 2, 3, 4, 16
         short = [R, TILE]
         cbs = [
             self._cb(cb_act, ttnn.bfloat16, tiny, 2 * self.kt, tile=short),
             self._cb(cb_w, ttnn.bfloat4_b, BFP4_TILE_BYTES, self.num_buffers * self.kt),
-            self._cb(cb_idx, ttnn.uint16, IDS_PAGE_BYTES, 1),
+            self._cb(cb_idx, ttnn.uint16, ids_page, 1),
             self._cb(cb_meta, ttnn.bfloat16, 64, 1, tile=[1, TILE]),
-            self._cb(cb_ids, ttnn.uint16, IDS_PAGE_BYTES, 1),
+            self._cb(cb_ids, ttnn.uint16, ids_page, 1),
             self._cb(cb_out, ttnn.bfloat16, tiny, self.cols, tile=short),
         ]
         for i, cb in ((cb_act, cbs[0]), (cb_out, cbs[5])):
@@ -299,19 +356,23 @@ class DownStreamCmm(_BankStreamOp):
             ), f"cb {i}: page {f.page_size} tile height {f.tile.height} != {tiny} / {R}"
         reader_rt, writer_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
         for core, bank, r, vc in self.assignments:
+            idx_a = route.idx.buffer_address() if route else ids.buffer_address()
+            x_args = []  # XS_ROUTE_DEV extra runtime args (xs_route.h)
+            if route:
+                x_args = [route.drain_x, route.drain_y, route.local_lo, route.scores.buffer_address()]
             reader_rt[core.x][core.y] = [
                 weights.buffer_address(),
-                ids.buffer_address(),
+                idx_a,
                 bank,
                 vc,
                 r * self.cols * self.col_bytes,
-            ]
+            ] + x_args
             writer_rt[core.x][core.y] = [
                 act.buffer_address(),
                 out.buffer_address(),
-                ids.buffer_address(),
+                idx_a,
                 (self.ht // self.banks) * bank + r * self.cols,
-            ]
+            ] + x_args
         reader_ct = [
             cb_w,
             cb_idx,
@@ -330,7 +391,7 @@ class DownStreamCmm(_BankStreamOp):
             writer_ct += ttnn.TensorAccessorArgs(t).get_compile_time_args()
         compute_ct = [cb_act, cb_w, cb_meta, cb_out, self.kt, self.cols]
         dm = ttnn.DataMovementConfigDescriptor
-        defs = _defines(R, self.experts)
+        defs = _defines(R, self.experts, route)
         kernels = [
             ttnn.KernelDescriptor(
                 kernel_source=str(KERNEL_DIR / "xd_reader.cpp"),
@@ -360,4 +421,4 @@ class DownStreamCmm(_BankStreamOp):
             ),
         ]
         program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
-        return ttnn.generic_op([weights, act, ids, out], program)
+        return ttnn.generic_op([weights, act, ids, *(route.tensors if route else []), out], program)

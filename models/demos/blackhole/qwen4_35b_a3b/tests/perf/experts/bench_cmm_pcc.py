@@ -56,6 +56,20 @@ ap.add_argument(
     help="simulator: keep this worker column unused (11 = emulate the 11-wide harvested chip on the 12-wide sim)",
 )
 ap.add_argument(
+    "--route",
+    default="host",
+    choices=["host", "dev", "both"],
+    help="host: ids / scores built by stream_routing (the shipped pass 2). dev: decoded on device from moe_front-style idx / scores L1 shards (K2a R-A1). both: host, then dev, and the act / out bits of the two must be equal",
+)
+ap.add_argument(
+    "--real_routing",
+    default="",
+    help="a .pt with route_idx {layer: [steps, users, 8]}: real-text routings, 4 chips' local slices in turn",
+)
+ap.add_argument(
+    "--routings", type=int, default=44, help="with --real_routing: this many real routings, then 4 synthetic edge cases"
+)
+ap.add_argument(
     "--time",
     type=int,
     default=0,
@@ -74,6 +88,48 @@ def rec(**k):
     fo.flush()
 
 
+def real_cases(path, R, n, geo):
+    """n real-text routings (route_idx [steps, users, 8] of random layers / steps / R consecutive users; scores = softmax of sorted random
+    logits) on the 4 chips' slices in turn, then 4 synthetic edge cases: nothing local, a zero-score local pick (not active), every row the
+    same 8 local experts (duplicates across rows), the most distinct local experts R rows can pick."""
+    d = torch.load(path, mmap=True, weights_only=False)
+    layers = sorted(d["route_idx"])
+    g = torch.Generator().manual_seed(7)
+
+    def sc(logits):
+        return torch.softmax(logits.sort(dim=-1, descending=True).values, dim=-1).to(torch.bfloat16)
+
+    out = []
+    for i in range(n):
+        ri = d["route_idx"][layers[int(torch.randint(len(layers), (1,), generator=g))]]
+        step, u0 = int(torch.randint(ri.shape[0], (1,), generator=g)), int(
+            torch.randint(ri.shape[1] - R + 1, (1,), generator=g)
+        )
+        chip = i % 4
+        out.append(
+            (
+                f"real{i}_c{chip}",
+                ri[step, u0 : u0 + R].to(torch.int32),
+                sc(torch.randn(R, 8, generator=g) * 2),
+                64 * chip,
+            )
+        )
+    lo, E = geo.local_lo, geo.local_experts
+    nonlocal_ = torch.arange(8) + lo + E  # ids above the slice (global_experts = 256 >= lo + E + 8 for chip 1)
+    out.append(("edge_none_local", nonlocal_.repeat(R, 1).to(torch.int32), sc(torch.randn(R, 8, generator=g)), lo))
+    z = torch.arange(8).repeat(R, 1) + lo
+    zs = sc(torch.randn(R, 8, generator=g))
+    zs[0, 3] = 0.0  # expert lo + 3 stays active through the other rows
+    zs[:, 5] = 0.0  # expert lo + 5: every pick has score 0 -> not active
+    out.append(("edge_zero_score", z.to(torch.int32), zs, lo))
+    out.append(
+        ("edge_same8", (torch.arange(8) * 7 + lo).repeat(R, 1).to(torch.int32), sc(torch.randn(R, 8, generator=g)), lo)
+    )
+    allp = (torch.randperm(E, generator=g)[: R * 8] + lo).reshape(R, 8)
+    out.append(("edge_max_distinct", allp.to(torch.int32), sc(torch.randn(R, 8, generator=g)), lo))
+    return out
+
+
 if a.kernel_dir:
     import pathlib
 
@@ -87,7 +143,7 @@ mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 1), trace_region_size=96 << 20)
 rep = ttnn.ReplicateTensorToMesh(mesh)
 rec(ev="open", actives=a.actives, readers=a.readers)
 rc = 0
-SAVED, MISMATCH = [], []
+SAVED, MISMATCH, ROUTE_MISMATCH = [], [], []
 try:
     R, H, I = a.rows, geo.hidden, geo.inter
     w0, w1, w2 = es.slice_weights(geo, *es.make_weights(geo, seed=0))
@@ -187,6 +243,46 @@ try:
 
     ids_t = up(torch.zeros(1, 128, dtype=torch.int32), ttnn.uint16, ttnn.ROW_MAJOR_LAYOUT)
     sc_t = up(torch.zeros(geo.local_experts, 32), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT)
+    route = None
+    if (
+        a.route != "host"
+    ):  # moe_front-style routing shards: [1, 32, 8] uint16 / bf16, ONE core (not one of the op cores)
+        busy = {(c.x, c.y) for c, *_ in list(gu.assignments) + list(dn.assignments)}
+        drain = next(
+            ttnn.CoreCoord(x, y) for x in range(12) for y in range(10) if (x, y) not in busy and x != a.exclude_col
+        )
+        l1cfg = ttnn.MemoryConfig(
+            ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+            ttnn.BufferType.L1,
+            ttnn.ShardSpec(ttnn.CoreRangeSet({ttnn.CoreRange(drain, drain)}), [32, 8], ttnn.ShardOrientation.ROW_MAJOR),
+        )
+
+        def l1_up(t, dtype):
+            return ttnn.from_torch(
+                t, dtype=dtype, layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh, memory_config=l1cfg, mesh_mapper=rep
+            )
+
+        idx_l1 = l1_up(torch.zeros(1, 32, 8, dtype=torch.int32), ttnn.uint16)
+        sc_l1 = l1_up(torch.zeros(1, 32, 8), ttnn.bfloat16)
+        route = cmm.make_route(mesh, idx_l1, sc_l1, geo.local_lo)
+
+        def set_route(idx, scores, lo):
+            """rows >= len(idx): junk picks (local, non-zero score): the kernels must read only the live rows"""
+            gj = torch.Generator().manual_seed(11)
+            full_i = (lo + torch.randint(0, geo.local_experts, (32, 8), generator=gj)).to(torch.int32)
+            full_s = torch.rand(32, 8, generator=gj).to(torch.bfloat16) + 0.5
+            full_i[: idx.shape[0]], full_s[: idx.shape[0]] = idx, scores
+            for dst, src, dt in (
+                (idx_l1, full_i.reshape(1, 32, 8), ttnn.uint16),
+                (sc_l1, full_s.reshape(1, 32, 8), ttnn.bfloat16),
+            ):
+                ttnn.copy_host_to_device_tensor(
+                    ttnn.from_torch(src, dtype=dt, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=rep), dst
+                )
+
+            return dataclasses.replace(route, local_lo=lo)
+
+    rk = {}  # extra kwargs of the main (oracle-checked) calls
     rec(ev="ready", gu_cores=len(gu.assignments), dn_cores=len(dn.assignments), dn_cols=dn.cols)
     q0, q1, q2 = (es.quantize_like_device(w[0], ttnn.bfloat4_b) for w in (w0, w1, w2))
     ref = torch.load(a.ref) if a.ref else None
@@ -195,8 +291,14 @@ try:
     geo_r = dataclasses.replace(
         geo, tokens=R
     )  # routing of the R live rows only: exactly n distinct local experts (n <= 8 R)
-    cases = [(f"active{n}",) + es.route_active(g, geo_r, n) for n in [int(v) for v in a.actives.split(",") if v]]
-    for name, idx, scores in cases:
+    if a.real_routing:
+        cases = real_cases(a.real_routing, R, a.routings, geo)
+    else:
+        cases = [
+            (f"active{n}",) + es.route_active(g, geo_r, n) + (geo.local_lo,)
+            for n in [int(v) for v in a.actives.split(",") if v]
+        ]
+    for name, idx, scores, lo in cases:
         x = torch.randn(32, H, generator=g).to(torch.bfloat16)
         if not a.no_junk:
             x[R:] = (torch.randn(32 - R, H, generator=g) * 50).to(
@@ -204,7 +306,7 @@ try:
             )  # never read: junk must not change a live row
         else:
             x[R:] = 0
-        ids, S = xs.stream_routing(geo.local_lo, geo.local_experts, idx, scores)  # S [E_local, R]
+        ids, S = xs.stream_routing(lo, geo.local_experts, idx, scores)  # S [E_local, R]
         S32 = torch.zeros(geo.local_experts, 32, dtype=torch.bfloat16)
         S32[:, :R] = S
         if (
@@ -218,6 +320,9 @@ try:
         ):
             ttnn.copy_host_to_device_tensor(ttnn.from_torch(src, dtype=dt, layout=lay, mesh_mapper=rep), dst)
         A = int(ids[0, 0])
+        if route:
+            rt_case = set_route(idx, scores, lo)
+            rk = {"route": rt_case} if a.route == "dev" else {}
         if a.bad_id >= 0:
             assert a.bad_id < A, "--bad_id must name an active slot"
             ids[0, 1 + a.bad_id] = 9999
@@ -230,7 +335,7 @@ try:
                 poison()
             if dirty:
                 dirty()
-            gu(x_t, ids_t, sc_t, w_gu, ident, act_t)
+            gu(x_t, ids_t, sc_t, w_gu, ident, act_t, **rk)
             ttnn.synchronize_device(mesh)
             act_pages = ttnn.to_torch(act_t).float().reshape(xs.MAX_ACTIVE * (I // 32), R * 32)
             row = dict(ev="cmm_pcc", case=name, call=rpt, active=A)
@@ -248,6 +353,13 @@ try:
                 )
                 got = cmm.short_pages_to_rows(act_pages[j * (I // 32) : (j + 1) * (I // 32)], R)
                 fin &= bool(torch.isfinite(got).all())
+                if (
+                    float(ref_act.abs().max()) == 0.0
+                ):  # an all-zero oracle (no local pick has a score): the output must be exactly zero
+                    assert float(got.abs().max()) == 0.0, f"slot {j}: act is not zero for an all-zero oracle"
+                    pa.append(1.0)
+                    ga.append(1.0)
+                    continue
                 pa.append(es.pcc(got, ref_act))
                 ga.append(float((got * ref_act).sum() / (ref_act * ref_act).sum()))
             row.update(
@@ -263,7 +375,7 @@ try:
                     poison()
                 if dirty:
                     dirty()
-                dn(act_t, ids_t, w_dn, out_t)
+                dn(act_t, ids_t, w_dn, out_t, **rk)
                 ttnn.synchronize_device(mesh)
                 out_pages = ttnn.to_torch(out_t).float().reshape(H // 32, R * 32)
                 got = cmm.short_pages_to_rows(out_pages, R)
@@ -283,13 +395,29 @@ try:
                         .float()
                     )
                     ref_out += mid @ q2[e].float()
+                zero_ref = float(ref_out.abs().max()) == 0.0
+                if zero_ref:
+                    assert float(got.abs().max()) == 0.0, "out is not zero for an all-zero oracle"
                 row.update(
-                    out_pcc=round(es.pcc(got, ref_out), 5),
-                    out_gain=round(float((got * ref_out).sum() / (ref_out * ref_out).sum()), 4),
+                    out_pcc=1.0 if zero_ref else round(es.pcc(got, ref_out), 5),
+                    out_gain=1.0 if zero_ref else round(float((got * ref_out).sum() / (ref_out * ref_out).sum()), 4),
                     out_finite=bool(torch.isfinite(got).all()),
                     out_rel_l2=round(float((got - ref_out).norm() / ref_out.norm().clamp_min(1e-30)), 5),
                 )
                 bits.append(out_pages.to(torch.bfloat16).view(torch.int16).clone())
+            if a.route == "both":
+                gu(x_t, ids_t, sc_t, w_gu, ident, act_t, route=rt_case)
+                ttnn.synchronize_device(mesh)
+                act2 = ttnn.to_torch(act_t).float().reshape(xs.MAX_ACTIVE * (I // 32), R * 32)
+                same = torch.equal(act2[: A * (I // 32)].to(torch.bfloat16).view(torch.int16), bits[0])
+                if a.stage == "both":
+                    dn(act_t, ids_t, w_dn, out_t, route=rt_case)
+                    ttnn.synchronize_device(mesh)
+                    out2 = ttnn.to_torch(out_t).float().reshape(H // 32, R * 32)
+                    same &= torch.equal(out2.to(torch.bfloat16).view(torch.int16), bits[1])
+                row.update(route_dev_equal=bool(same), A=A)
+                if not same:
+                    ROUTE_MISMATCH.append(name)
             SAVED.append(bits)
             if ref is not None:
                 same = len(ref) > len(SAVED) - 1 and all(torch.equal(u, v) for u, v in zip(bits, ref[len(SAVED) - 1]))
@@ -313,6 +441,9 @@ try:
             assert row["act_finite"] and (row["act_pcc_min"] is None or row["act_pcc_min"] > 0.999), f"anomaly: {row}"
             if a.stage == "both":
                 assert row["out_finite"] and row["out_pcc"] > 0.999, f"anomaly: {row}"
+    if a.route == "both":
+        rec(ev="route_dev_vs_host", compared=len(SAVED), mismatch=ROUTE_MISMATCH)
+        assert SAVED and not ROUTE_MISMATCH, f"device-decoded routing differs from the host routing: {ROUTE_MISMATCH}"
     if a.save:
         torch.save(SAVED, a.save)
     if ref is not None:  # audit 2 E8: no event (not an empty "no mismatch") when nothing was compared

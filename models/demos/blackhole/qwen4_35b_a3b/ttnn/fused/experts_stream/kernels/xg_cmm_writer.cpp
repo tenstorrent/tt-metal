@@ -24,6 +24,9 @@
 #include <stdint.h>
 
 #include "api/dataflow/dataflow_api.h"
+#ifdef XS_ROUTE_DEV
+#include "xs_route.h"
+#endif
 
 #ifndef ROWS
 #error "ROWS (the in0 tile height) must be defined"
@@ -77,13 +80,23 @@ void kernel_main() {
 
     const auto s_x = TensorAccessor(x_args, x_addr, x_tile_bytes);
     const auto s_act = TensorAccessor(act_args, act_addr, tiny_bytes);
+#ifndef XS_ROUTE_DEV
     const auto s_ids = TensorAccessor(ids_args, ids_addr, ids_page_bytes);
+#endif
+#ifndef XS_ROUTE_DEV
     const auto s_scores = TensorAccessor(scores_args, scores_addr, score_row_bytes);
+#endif
     const auto s_ident = TensorAccessor(ident_args, ident_addr, ident_bytes);
 
     cb_reserve_back(cb_ids, 1);
     const uint32_t ids_l1 = get_write_ptr(cb_ids);
+#ifdef XS_ROUTE_DEV  // K2a R-A1: ids + scale rows decoded on device from moe_front's idx / scores shards (xs_route.h);
+                     // ids_addr / scores_addr are the L1 shard addresses, extra runtime args [drain_x, drain_y,
+                     // local_lo]
+    xs_route::issue<ROWS>(ids_l1, get_arg_val<uint32_t>(6), get_arg_val<uint32_t>(7), ids_addr, scores_addr);
+#else
     noc_async_read(s_ids.get_noc_addr(0), ids_l1, ids_page_bytes);
+#endif
 
     cb_reserve_back(cb_id, 1);
     noc_async_read(s_ident.get_noc_addr(0), get_write_ptr(cb_id), ident_bytes);
@@ -98,6 +111,9 @@ void kernel_main() {
     cb_push_back(cb_x, kx);
     cb_push_back(cb_id, 1);
 
+#ifdef XS_ROUTE_DEV
+    xs_route::decode<ROWS, XS_E_LOCAL>(ids_l1, get_arg_val<uint32_t>(8));
+#endif
     volatile tt_l1_ptr uint16_t* ids = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(ids_l1);
     uint32_t num_sel = ids[0];
     if (num_sel > XS_MAX_ACTIVE) {
@@ -106,11 +122,15 @@ void kernel_main() {
 
     cb_reserve_back(cb_scr, 1);
     const uint32_t scr = get_write_ptr(cb_scr);
+#ifdef XS_ROUTE_DEV
+    xs_route::fill_scores<ROWS, XS_E_LOCAL>(ids_l1, get_arg_val<uint32_t>(8), scr, score_row_bytes, num_sel);
+#else
     for (uint32_t j = 0; j < num_sel; ++j) {
         const uint32_t eid = ids[1 + j] < XS_E_LOCAL ? ids[1 + j] : 0;  // audit 2 E4 (the readers clamp the same way)
         noc_async_read(s_scores.get_noc_addr(eid), scr + j * score_row_bytes, score_row_bytes);
     }
     noc_async_read_barrier();
+#endif
     for (uint32_t j = 0; j < num_sel;
          ++j) {  // an out-of-range id contributes nothing: its scale is zero, so its act tiles are zero
         if (ids[1 + j] >= XS_E_LOCAL) {
