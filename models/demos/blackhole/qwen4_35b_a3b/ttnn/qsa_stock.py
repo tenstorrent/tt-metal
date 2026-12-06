@@ -25,6 +25,7 @@ import torch
 
 import ttnn
 from models.demos.blackhole.qwen4_35b_a3b.ttnn import ksplit as ksp
+from models.demos.blackhole.qwen4_35b_a3b.ttnn import qsa_flag
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.hc_stock import (  # dm = main's decode_matmul.py loaded in place
     DTYPES,
     dm,
@@ -185,15 +186,15 @@ class StepInputs:
         """``live`` = how many of this chip's ``s.users`` users (lanes of rows row0.. when ``rows_per_user`` = 1) hold a real user (default all). The other
         lanes of the program are dead like the rows outside it: they attend to the one all-zero KV row, so their attention / gated / out-proj rows are
         exactly 0 (their KV / ring writes land in their own private pool slots, which no live user reads).
-        ``rows_per_user`` = 2 (MTP k=1): user u owns the ADJACENT lanes (tile rows) row0 + 2u (row 0, position n) and row0 + 2u + 1 (row 1, position n + 1);
+        ``rows_per_user`` = 2 (MTP k=1): user u owns the ADJACENT lanes (tile rows) row0 + 2u (row 0, position n) and row0 + 2u + 1 (row 1, position n + 1)
+        (3 / 4 = MTP k = 2 / 3 with ``QWEN4_QSA_ROWS34=1``: lanes row0 + rpu * u + r, position n + r);
         ``host_lanes`` takes one position per live lane, ``host(pos)`` = rows at pos, pos + 1."""
         self.s, self.row0, self.cos, self.sin = s, row0, cos_tab, sin_tab
         self.live = s.users if live is None else live
         self.rpu = rows_per_user
         if not 0 <= self.live <= s.users:
             raise ValueError(f"live users {self.live} outside 0..{s.users}")
-        if self.rpu not in (1, 2) or s.users * self.rpu > TILE:
-            raise ValueError(f"rows_per_user 1|2 with at most {TILE} lanes, got {self.rpu} x {s.users}")
+        qsa_flag.check_rows_per_user(self.rpu, s.users, TILE)
 
     def host(self, pos: int) -> dict[str, tuple[torch.Tensor, object, object]]:
         """name -> (torch tensor, ttnn dtype, layout). ``pos`` = position of the token being decoded (context length pos+1)."""
@@ -399,8 +400,7 @@ class QsaChipStock:
         # of USERS (KV regions, index caches, rings, wide-score segments), the chain's lanes (tile rows) are ``self.nl`` = users x rows_per_user
         self.rpu = rows_per_user
         self.nl = s.users * rows_per_user
-        if rows_per_user not in (1, 2) or self.nl > TILE:
-            raise ValueError(f"rows_per_user 1|2 with at most {TILE} lanes, got {rows_per_user} x {s.users}")
+        qsa_flag.check_rows_per_user(rows_per_user, s.users, TILE)
         if rows_per_user != 1 and not (fused and idx_tail and kv_mode == "row"):
             raise ValueError(
                 "rows_per_user > 1 needs the fused chain with idx_tail and kv_mode 'row' (the legacy ring / pool / slab ops are per-user)"
@@ -637,10 +637,7 @@ class QsaChipStock:
         ttnn.copy_host_to_device_tensor(ttnn.from_torch(idx, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT), self.idx)
 
     # ------------------------------------------------------------------ the chain
-    row_order: tuple = (
-        0,
-        1,
-    )  # MTP index passes; (1, 0) = the WRONG order, only for the ordering mutation sanity (run_mtp_pcc --mutate 1)
+    row_order: tuple | None = None  # MTP index passes, None = rows 0 .. rpu - 1 in order; (1, 0) = the WRONG order, only for the ordering mutation sanity (run_mtp_pcc --mutate 1)
     tap: tuple = ()  # names whose value is copied to host (self.dbg) before they are freed (PCC debugging; never in a trace)
 
     def _free(self, *names):
@@ -927,10 +924,11 @@ class QsaChipStock:
                 if self.rpu == 1:
                     T["iqr"] = qsa_q4.index_tail4(*args, lanes=range(self.row0, self.row0 + s.users), heads=ih, **kw)
                     return
-                # MTP k=1: a user's two rows share its ring / compressed cache, so they run in TWO programs (row 0 lanes with the index query, then row 1
-                # lanes): row 0 completes its block before row 1's key enters the ring, row 1 pools a ring that holds row 0's key (block edge, 1 case in 4)
+                # MTP: a user's rows share its ring / compressed cache, so they run in rpu programs (row 0 lanes with the index query, then row 1, 2, 3
+                # lanes): row r completes its block before row r + 1's key enters the ring, row r + 1 pools a ring that holds row r's key (block edge: up to
+                # 2 blocks per round at ratio 4)
                 users = range(s.users)
-                for row in self.row_order:
+                for row in self.row_order or range(self.rpu):
                     lanes = [self.row0 + self.rpu * u + row for u in users]
                     out = qsa_q4.index_tail4(*args, lanes=lanes, user_of=users, heads=ih, query=row == 0, **kw)
                     if row == 0:

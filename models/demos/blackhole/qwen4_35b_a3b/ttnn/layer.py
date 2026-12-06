@@ -502,6 +502,9 @@ class QsaShard:
     (balanced), per-lane positions via ``set_lane_pos`` (or ``set_pos(n, ...)`` = every user at n, n + 1). Rollback = the caller simply does not advance a
     user's position. Chain cost (layer 3, 8K, FAST set): 268.5 us at 8 users x 2 lanes (16 lanes/pair), 243.9 at 4 x 2, 241.1 at 2 x 2; the plain chain 262.6 at
     16 lanes, 240.5 at 8, 237.7 at 4: lanes, not users, set the sdpa time (dead lanes are free), so balance the users over the two pairs.
+    MTP k = 2 / 3 (D-69, ``QWEN4_QSA_ROWS34=1``, ``rows_per_user`` 3 / 4): same layout with k + 1 adjacent rows per user, ``lane_row`` = ``block * pair + rpu * u + r`` (``block`` =
+    ``users * rpu``), ``set_lane_pos`` takes k + 1 positions per live user (n .. n + k), ``users`` per pair = 16 // rpu (5 / 4) so a pair's lanes are <= 16 and B <= ``max_users``
+    (10 / 8); the index pass is one index_tail4 program per row (+13.4 us per layer per extra row), everything else is per lane and unchanged.
     """
 
     @staticmethod
@@ -531,6 +534,17 @@ class QsaShard:
         return n_live if 0 < n_live < users else users
 
     @staticmethod
+    def lane_row(users: int, rpu: int, pair: int, user: int, row: int, canonical: bool = False) -> int:
+        """Tile row of (``user`` of ``pair``, ``row``) in the lanes layout: ``block * pair + rpu * user + row`` with ``block = users * rpu`` (``users`` = the constructor's users per
+        pair); ``canonical`` (1x4 mesh, row0 = 0 chain on every device) drops the pair term."""
+        return rpu * user + row + (0 if canonical else users * rpu * pair)
+
+    @staticmethod
+    def max_users(rpu: int) -> int:
+        """Most real users B of a lanes round (two pairs of <= 16 lanes, rows 16 p ..): B <= 2 * (16 // rpu) = 16 / 10 / 8 at rows_per_user 2 / 3 / 4 (MTP k = 1 / 2 / 3)."""
+        return 2 * (ROWS // 2 // rpu)
+
+    @staticmethod
     def live_lanes(pair: int, users: int, live_total: int) -> int:
         """Live lanes of ``pair`` (rows ``users * pair ..``) when rows 0..``live_total``-1 hold the live users."""
         return max(0, min(users, live_total - users * pair))
@@ -548,6 +562,12 @@ class QsaShard:
         users = self.chain_users(chip // 2, users, live_total, live_users, qsa_flag.live_lanes_on())
         lanes = self.lanes = users * rows_per_user  # chain lanes (tile rows of this pair's chain)
         self.chip, self.pair, self.head, self.row0 = chip, chip // 2, chip % 2, self.block * (chip // 2)
+        if (
+            rows_per_user > 2 and self.row0 + lanes > ROWS
+        ):  # D-69 (QWEN4_QSA_ROWS34): the pair's lanes must fit the 32-row tile (users x rpu <= 16 per pair)
+            raise ValueError(
+                f"pair {self.pair}: lanes {self.row0}..{self.row0 + lanes - 1} outside the {ROWS}-row tile"
+            )
         self.global_row0 = (
             self.row0
         )  # first tile row of this pair's lanes in the full tile (row0 is 0 after the canonical-rows permutation)

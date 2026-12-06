@@ -115,3 +115,25 @@ def test_index_tail4_query_only_pairs(mesh, users, heads, query):
         lanes=range(users), heads=heads, index_q_first=0, index_k_first=16, query=query,
     )  # fmt: skip
     assert tuple(out.shape) == (1, 1 if not query else heads, 32, 128)
+
+
+@pytest.mark.parametrize("users,rpu", [(5, 3), (4, 4), (2, 4), (1, 3)])
+def test_index_tail4_rows34_programs(mesh, users, rpu):
+    """D-69 (rows_per_user 3 / 4): one index_tail4 program per row (row 0 with the index query, the others query-less) over the lanes ``rpu * u + row``, ring / cache
+    users ``u``: every launch builds and compiles (kernels are the unchanged qsa_q4 copies: ``cache_base = lane - user`` is any non-negative integer).
+    """
+    pos = SimpleNamespace(
+        kv_block_start=up(mesh, u32t(torch.full((1, 1, 1, 32), 100)), U32, RM),
+        kv_row_hit=up(mesh, torch.zeros(1, 32, 32, 1).bfloat16(), BF, TILE),
+    )
+    y = up(mesh, torch.randn(1, 1, 32, Y_WIDTH).bfloat16(), BF, TILE)
+    g = up(mesh, torch.ones(1, 1, 1, 128).bfloat16(), BF, TILE)
+    t64 = lambda: up(mesh, torch.randn(1, 1, 32, 64).bfloat16(), BF, TILE)
+    ring = up(mesh, torch.zeros(1, users, 32, 128).bfloat16(), BF, TILE)
+    cache = up(mesh, torch.zeros(users, 1, 64, 128).bfloat16(), BF, TILE)
+    for row in range(rpu):
+        out = qsa_q4.index_tail4(
+            y, pos, g, g, t64(), t64(), t64(), t64(), ring, cache,
+            lanes=[rpu * u + row for u in range(users)], user_of=range(users), heads=4, query=row == 0,
+        )  # fmt: skip
+        assert tuple(out.shape) == (1, 4 if row == 0 else 1, 32, 128)

@@ -8,12 +8,14 @@ the live lanes' non-zero bytes into a persistent zero-initialised sparse query).
 ``QWEN4_QSA_SDPA_FID=HiFi2`` (default HiFi4): sparse_sdpa math fidelity (-3 us per layer, attn PCC -2e-5).
 ``QWEN4_QSA_KSPLIT=1`` (default OFF; F-QSA a): sparse_sdpa K-split (ksplit.py: 544-wide KV row with a ones column, sink merge folded into post_attention);
 ``QWEN4_QSA_KSPLIT_K`` overrides the per-lane-count K table.  Off = the chain options and every plain token are unchanged.
+``QWEN4_QSA_ROWS34=1`` (default OFF; D-69): ``rows_per_user`` 3 / 4 (MTP k = 2 / 3) in ``QsaShard`` / ``QsaChipStock`` / ``StepInputs``.
 """
 
 import os
 
 ENV, ENV_FID, ENV_KSPLIT = "QWEN4_QSA_FAST", "QWEN4_QSA_SDPA_FID", "QWEN4_QSA_KSPLIT"
 ENV_LIVE = "QWEN4_QSA_LIVE_LANES"
+ENV_ROWS34 = "QWEN4_QSA_ROWS34"
 
 
 def ksplit_on() -> bool:
@@ -25,6 +27,18 @@ def live_lanes_on() -> bool:
     Alone it is a K = 1 lever (chain 262.6 us at 16 lanes, 240.5 at 8, 237.7 at 4): the K-split gate runs with it ON in both flag states to isolate the K-split.
     """
     return ksplit_on() or os.environ.get(ENV_LIVE, "0") == "1"
+
+
+def max_rows_per_user() -> int:
+    """``QWEN4_QSA_ROWS34=1`` (default OFF; D-69): ``rows_per_user`` 3 / 4 (MTP k = 2 / 3: k + 1 rows per user, one index_tail4 program per row) are accepted; off = 1 | 2 only."""
+    return 4 if os.environ.get(ENV_ROWS34, "0") == "1" else 2
+
+
+def check_rows_per_user(rpu: int, users: int, lane_cap: int) -> None:
+    if rpu not in range(1, max_rows_per_user() + 1) or users * rpu > lane_cap:
+        raise ValueError(
+            f"rows_per_user 1|2{'|3|4' if max_rows_per_user() > 2 else ''} with at most {lane_cap} lanes, got {rpu} x {users}"
+        )
 
 
 def chain_options() -> dict:
