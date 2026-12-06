@@ -155,6 +155,36 @@ AGMM_PINS: dict[tuple[int, int], dict[AgmmMode, dict[tuple[int, int], AgmmLayerP
 }
 
 
+class AgmmClassPin(NamedTuple):
+    """One length class's all-gather matmul program: the (M, K, N) blocking, the worker grid (orientation, size and
+    ring workers per link) and the subblock."""
+
+    blocking: tuple[int, int, int]
+    transposed: bool
+    grid: tuple[int, int]
+    workers_per_link: int
+    subblock: tuple[int, int] = (2, 2)
+
+
+# MiniMax-H3-Image overrides of the (video-tuned) pins above, per (K, N) and length class. Swept on a 4x8 BH Galaxy
+# with test_matmul_sweep_image_minimax_h3.py over traffic-weighted image row counts per device (short: 544, 1056,
+# 2112, 2560, 2976, 4608 -- 2K/4K text to image and edits; long: 7168, 9216, 14336 -- many-reference edits) and
+# adopted only where no row count got more than 3% slower than the video pin (one program serves every length in a
+# class): ff1 short -20.5% weighted, to_out long -12.3%. ff1 long was re-swept at a DP4 4x2 replica's rows (-6.0%);
+# its K block is half the (6, 6, 14) candidate's, whose circular buffers overran L1 on the many-reference warm-up.
+IMAGE_AGMM_PINS: dict[tuple[int, int], dict[str, AgmmClassPin]] = {
+    (5376, 7168): {
+        "short": AgmmClassPin((4, 7, 10), transposed=False, grid=(12, 9), workers_per_link=6),
+        "long": AgmmClassPin((8, 3, 14), transposed=True, grid=(12, 9), workers_per_link=6),
+    },
+    (7168, 1344): {
+        "long": AgmmClassPin((2, 28, 4), transposed=False, grid=(12, 9), workers_per_link=5),
+    },
+}
+IMAGE_AGMM_PINS_NUM_LINKS = 2  # the link count the image layouts were swept (and are valid) for
+MATMUL_PROFILES = (None, "image")
+
+
 class AgmmPin(NamedTuple):
     """Frozen all-gather-matmul program of one layer at one length class, as the linear's kwargs."""
 
@@ -209,10 +239,14 @@ def agmm_pins(
     num_links: int,
     compute_kernel_config: ttnn.WormholeComputeKernelConfig,
     mode: AgmmMode | str | None = None,
+    profile: str | None = None,
 ) -> dict[str, AgmmPin]:
     """The AGMM program of a `(K, N)` layer per length class in `mode` (`resolve_agmm_mode`): the mode's pin for
     the layer, else its ACCURATE pin. `compute_kernel_config` is the caller's, with the pin's Dst accumulation.
-    Classes with the same blocking share one pin."""
+    With `profile="image"` on Blackhole, a class's `IMAGE_AGMM_PINS` entry replaces its blocking and worker layout.
+    Classes with the same program share one pin."""
+    if profile not in MATMUL_PROFILES:
+        raise ValueError(f"unknown matmul profile {profile!r}; expected one of {MATMUL_PROFILES}")
     device_grid = compute_grid_key(full_grid)
     if device_grid not in AGMM_PINS:
         raise ValueError(f"dynamic_length has no pinned AGMM blockings for the {device_grid} compute grid")
@@ -224,19 +258,28 @@ def agmm_pins(
     grid = agmm_worker_grid(full_grid, layer.transpose_core_grid, num_links)
     # in0 senders group along the M-parallel axis (grid.x transposed, grid.y not) into `num_links` groups.
     in0_axis = grid.x if layer.transpose_core_grid else grid.y
-    workers = math.ceil(in0_axis / num_links)
+    default_workers = math.ceil(in0_axis / num_links)
+    # The image pins were swept on Blackhole's grid at 2 links (their workers_per_link split the sender axis into
+    # exactly two groups, which the op asserts against num_links); elsewhere every profile is the mode's pin.
+    image = profile == "image" and device_grid == BLACKHOLE_COMPUTE_GRID and num_links == IMAGE_AGMM_PINS_NUM_LINKS
+    overrides = IMAGE_AGMM_PINS.get((k, n), {}) if image else {}
     compute_kernel_config = _with_fp32_dest_acc(compute_kernel_config, layer.fp32_dest_acc_en)
-    pins: dict[tuple, AgmmPin] = {}
-    keys: dict[str, tuple] = {}
+    pins: dict[AgmmClassPin, AgmmPin] = {}
+    programs: dict[str, AgmmClassPin] = {}
     for name, blocking in layer.blockings.items():
-        subblock = layer.subblock[name] if isinstance(layer.subblock, dict) else layer.subblock
-        key = keys[name] = (blocking, subblock)
-        if key not in pins:
-            m_block, k_block, n_block = blocking
-            subblock_h, subblock_w = subblock
+        program = overrides.get(name)
+        if program is None:
+            subblock = layer.subblock[name] if isinstance(layer.subblock, dict) else layer.subblock
+            program = AgmmClassPin(blocking, layer.transpose_core_grid, (grid.x, grid.y), default_workers, subblock)
+        if program.grid[0] > full_grid.x or program.grid[1] > full_grid.y:
+            raise ValueError(f"AGMM grid {program.grid} exceeds the device grid {(full_grid.x, full_grid.y)}")
+        programs[name] = program
+        if program not in pins:
+            m_block, k_block, n_block = program.blocking
+            subblock_h, subblock_w = program.subblock
             if m_block % subblock_h or n_block % subblock_w:
                 raise ValueError(
-                    f"AGMM blocking {blocking} of (K, N)={(k, n)} does not tile by {subblock_h}x{subblock_w}"
+                    f"AGMM blocking {program.blocking} of (K, N)={(k, n)} does not tile by {subblock_h}x{subblock_w}"
                 )
             config = ttnn.MinimalMatmulConfig(
                 M_block_size=m_block,
@@ -244,11 +287,10 @@ def agmm_pins(
                 N_block_size=n_block,
                 subblock_h=subblock_h,
                 subblock_w=subblock_w,
-                compute_with_storage_grid_size=grid,
+                compute_with_storage_grid_size=ttnn.CoreCoord(*program.grid),
             )
-            pins[key] = AgmmPin(config, workers, layer.transpose_core_grid, compute_kernel_config)
-    return {name: pins[key] for name, key in keys.items()}
-
+            pins[program] = AgmmPin(config, program.workers_per_link, program.transposed, compute_kernel_config)
+    return {name: pins[program] for name, program in programs.items()}
 
 def agmm_kwargs(
     pins: dict[str, AgmmPin] | None, k: int, n: int, rows: int, compute_kernel_config: ttnn.WormholeComputeKernelConfig
