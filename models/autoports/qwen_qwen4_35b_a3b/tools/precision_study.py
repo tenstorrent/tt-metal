@@ -166,7 +166,7 @@ def main():
     ckpt = Checkpoint()
     table = ckpt.ngram_table()
     head = M.Head(cfg, ckpt)
-    long_ = a.text in ("long", "long2")
+    long_ = a.text in ("long", "long2", "long3")
     assert long_ or a.phase == "all"
     P0, chunk, keep = 0, 1 << 30, None
     if long_:
@@ -178,7 +178,8 @@ def main():
         chunk = 8192
         if a.phase == "prompt":
             P = MR.LONG_PROMPT
-            ids = texts.long2_prompt(P)[0] if a.text == "long2" else texts.long_chat(P, 0)[0]
+            ids = (texts.long2_prompt(P)[0] if a.text == "long2" else texts.long3_prompt(P)[0] if a.text == "long3"
+                   else texts.long_chat(P, 0)[0])  # fmt: skip
             ids = torch.tensor(ids)
             keep = torch.cat([MR.long_early(), torch.tensor([P - 1])])
             os.makedirs(sdir, exist_ok=True)

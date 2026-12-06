@@ -324,6 +324,39 @@ def long2_chat(n_prompt, n_resp=None):
     return ids + resp, cats + [2] * len(resp)
 
 
+LONG3_RESPONSE = os.path.join(os.path.dirname(__file__), "data", "long3_response.json")
+LONG3_Q = "Explain how these modules fit together, then point out the parts you would refactor and why."
+
+
+def long3_prompt(n_prompt):
+    """Third long text (disjoint from long / long2): click then jinja2 modules with an explain-and-refactor request;
+    exactly n_prompt tokens, the tail with the generation prompt kept. Returns (ids, cats)."""
+    import glob as _g
+
+    files = sorted(_g.glob(f"{SITE}/click/*.py")) + sorted(_g.glob(f"{SITE}/jinja2/*.py"))
+    body = ""
+    for p in files:
+        if len(body) > 6 * n_prompt:
+            break
+        body += ("\n\n" if body else "") + f"### {os.path.relpath(p, SITE)}\n```python\n{_read(p)}\n```"
+    prompt, pcats = encode_chat([{"role": "user", "content": LONG3_Q + "\n\n" + body}], add_generation_prompt=True)
+    assert len(prompt) >= n_prompt, len(prompt)
+    tail = 8
+    head = n_prompt - tail
+    return prompt[:head] + prompt[-tail:], pcats[:head] + pcats[-tail:]
+
+
+def long3_chat(n_prompt, n_resp=None):
+    """long3_prompt(n_prompt) + the port's own greedy continuation (frozen in reference/data/long3_response.json)"""
+    import json
+
+    ids, cats = long3_prompt(n_prompt)
+    fr = json.load(open(LONG3_RESPONSE))
+    assert fr["prompt_ids"] == ids, "long3 prompt changed since the response was frozen"
+    resp = fr["response_ids"][:n_resp]
+    return ids + resp, cats + [2] * len(resp)
+
+
 ACCURACY_CASES = {
     "reasoning": reasoning_chat,
     "code": code_chat,

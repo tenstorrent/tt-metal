@@ -35,7 +35,7 @@ from .. import texts  # noqa: E402
 from ..weights import Checkpoint  # noqa: E402
 
 LONG_PROMPT, LONG_RESP, LONG_SAMPLES = 32768, 300, 256
-LONG_CASES = ("long", "long2")
+LONG_CASES = ("long", "long2", "long3")
 
 
 def long_early():
@@ -47,6 +47,8 @@ def case_tokens(name):
         ids, cats = texts.long_chat(LONG_PROMPT, LONG_RESP)
     elif name == "long2":
         ids, cats = texts.long2_chat(LONG_PROMPT)
+    elif name == "long3":
+        ids, cats = texts.long3_chat(LONG_PROMPT)
     else:
         ids, cats = texts.ACCURACY_CASES[name]()
     ids, cats = torch.tensor(ids), torch.tensor(cats, dtype=torch.uint8)
@@ -70,7 +72,8 @@ def run(name, chunk, phase="all"):
     P0 = 0  # first position this run computes
     if phase == "prompt":
         assert name in LONG_CASES
-        ids, _ = texts.long2_prompt(LONG_PROMPT) if name == "long2" else texts.long_chat(LONG_PROMPT, 0)
+        ids, _ = (texts.long2_prompt(LONG_PROMPT) if name == "long2" else texts.long3_prompt(LONG_PROMPT)
+                  if name == "long3" else texts.long_chat(LONG_PROMPT, 0))  # fmt: skip
         ids = torch.tensor(ids)
         positions = torch.cat([long_early(), torch.tensor([LONG_PROMPT - 1])])
         os.makedirs(sdir, exist_ok=True)

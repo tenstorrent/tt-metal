@@ -52,9 +52,9 @@ def main():
         json.dump(d, open(f"{a.tt}/{c}_B{a.B}_score.json", "w"), indent=1)
         if c == "long":
             continue
-        if c == "long2" and not os.path.exists(f"{V1}/{c}_dense8_exp8_gr16.pt"):
+        if c in ("long2", "long3") and not os.path.exists(f"{V1}/{c}_dense8_exp8_gr16.pt"):
             continue
-        if c != "long2":
+        if c not in ("long2", "long3"):
             short.append(d["overall"])
         sub = f"{a.tt}/{c}_v1_subset.pt"
         subset(f"{V1}/{c}_dense8_exp8_gr16.pt", tt, sub)
@@ -75,7 +75,7 @@ def main():
                 )
                 if not ok:
                     defects.append(name)
-    longs = [c for c in ("long", "long2") if c in cases and os.path.exists(f"{a.tt}/{c}_B{a.B}.pt")]
+    longs = [c for c in ("long", "long2", "long3") if c in cases and os.path.exists(f"{a.tt}/{c}_B{a.B}.pt")]
     if longs and short:
         n = sum(s["n"] for s in short)
         kl = sum(s["kl_mean"] * s["n"] for s in short) / n
@@ -100,10 +100,10 @@ def main():
             pk, pt = sum(s["kl_mean"] * s["n"] for s in ss) / m, sum(s["top1"] * s["n"] for s in ss) / m
             ok = pk <= 1.25 * kl and pt >= t1 - 0.02
             rows.append(
-                (f"long+long2 bkt {k}", m, pk, float("nan"), pt, kl, t1, 1.25 * kl, t1 - 0.02, ok)
+                (f"{'+'.join(longs)} bkt {k}", m, pk, float("nan"), pt, kl, t1, 1.25 * kl, t1 - 0.02, ok)
             )  # p95 does not pool
             if not ok:
-                defects.append(f"long+long2 {k}")
+                defects.append(f"{'+'.join(longs)} {k}")
     print("| row | n | KL mean | KL p95 | top-1 | v1 KL | v1 top-1 | KL bound | top-1 bound | |")
     print("|---|---|---|---|---|---|---|---|---|---|")
     for r in rows:
