@@ -17,6 +17,7 @@ from helpers.test_config import TestConfig
 from helpers.test_variant_parameters import (
     CRK_TILE_DIMM,
     MATH_FIDELITY,
+    MATMUL_ROW_MOP,
     NUM_FACES,
     THROTTLE_LEVEL,
     TILE_COUNT,
@@ -36,6 +37,15 @@ NARROWED_BLOCKS = [
     ((4, 1), (3, 1)),
     ((4, 2), (3, 2)),
     ((3, 2), (3, 1)),
+]
+# the row MOP's row length and DEST stride follow a narrowed call
+NARROWED_ROW_MOP_BLOCKS = [
+    ((1, 8), (1, 7)),
+    ((1, 8), (1, 5)),
+    ((2, 4), (2, 3)),
+    ((4, 2), (3, 2)),
+    ((8, 1), (5, 1)),
+    ((1, 4), (1, 1)),
 ]
 
 
@@ -82,6 +92,7 @@ def _configuration(
             MATH_FIDELITY(fidelity),
             THROTTLE_LEVEL(0),
             MATMUL_INIT_BLOCK(init_rt, init_ct, pack_result),
+            *([MATMUL_ROW_MOP()] if row_mop else []),
         ],
         runtimes=[NUM_FACES(), TILE_COUNT(rt * ct), CRK_TILE_DIMM(ct, rt, KT_DIM)],
         variant_stimuli=StimuliConfig(
@@ -128,6 +139,20 @@ def test_matmul_narrowed_block(formats, blocks, fidelity, row_mop=False):
         input_B_format=formats.input_format,
     )
     assert passed_test(expected, result, formats.output_format)
+
+
+@skip_for_wormhole
+@skip_for_quasar
+@parametrize_smoke(
+    lambda formats, blocks, fidelity: _alternate(
+        NARROWED_ROW_MOP_BLOCKS, blocks, fidelity
+    ),
+    formats=input_output_formats([DataFormat.Float16_b]),
+    blocks=NARROWED_ROW_MOP_BLOCKS,
+    fidelity=[MathFidelity.LoFi, MathFidelity.HiFi4],
+)
+def test_matmul_narrowed_block_row_mop(formats, blocks, fidelity):
+    test_matmul_narrowed_block(formats, blocks, fidelity, row_mop=True)
 
 
 @skip_for_wormhole
