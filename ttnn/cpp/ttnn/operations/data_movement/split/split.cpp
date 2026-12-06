@@ -39,8 +39,10 @@ std::vector<Tensor> split_last_dim_two_chunks_tiled(const Tensor& input_tensor, 
     const uint32_t collapsed = logical[0] * logical[1];
     const ttnn::Shape logical_collapsed({1u, collapsed, logical[2], logical[3]});
     const ttnn::Shape padded_collapsed({1u, collapsed, padded[2], padded[3]});
+    // Collapse is a zero-copy view: keep the input config so a differing output config
+    // is applied by prim::split instead of paying for a pre-split to_memory_config copy.
     const Tensor reshaped_tensor =
-        ttnn::reshape_on_device(input_tensor, logical_collapsed, padded_collapsed, mem_config);
+        ttnn::reshape_on_device(input_tensor, logical_collapsed, padded_collapsed, input_tensor.memory_config());
 
     auto part_reshaped = impl_split_last_dim_two_chunks_tiled(reshaped_tensor, mem_config);
 
