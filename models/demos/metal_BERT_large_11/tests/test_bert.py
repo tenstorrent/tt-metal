@@ -106,7 +106,7 @@ def run_bert_question_and_answering_inference(
     tt_embedding = tt_bert_model.model_embedding(**tt_embedding_inputs)
     tt_out = tt_bert_model(tt_embedding, tt_attention_mask).cpu()
 
-    tt_untilized_output = tt_out.to(ttnn.ROW_MAJOR_LAYOUT).to_torch().reshape(batch, 1, seq_len, -1).to(torch.float32)
+    tt_untilized_output = tt_out.to_torch().reshape(batch, 1, seq_len, -1).to(torch.float32)
 
     tt_start_logits = tt_untilized_output[..., :, 0].squeeze(1)
     tt_end_logits = tt_untilized_output[..., :, 1].squeeze(1)

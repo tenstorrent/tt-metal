@@ -132,9 +132,7 @@ def run_bert_question_and_answering_inference_squadv2(
                 # tt_output = tt_bert_model(*tt_batch)
                 tt_output = tt_bert_model(tt_embedding, tt_attention_mask).cpu()
 
-                tt_output = (
-                    tt_output.to(ttnn.ROW_MAJOR_LAYOUT).to_torch().reshape(BATCH_SIZE, 1, seq_len, -1).to(torch.float32)
-                )
+                tt_output = tt_output.to_torch().reshape(BATCH_SIZE, 1, seq_len, -1).to(torch.float32)
                 references = batch[1]
                 question = batch[2]
                 context = batch[3]
@@ -300,7 +298,7 @@ def run_bert_question_and_answering_inference(
     profiler.start("processing_output_to_string")
 
     # convert TT Tensor returned from GS device to Torch tensor
-    tt_untilized_output = tt_out.to(ttnn.ROW_MAJOR_LAYOUT).to_torch().reshape(batch, 1, seq_len, -1).to(torch.float32)
+    tt_untilized_output = tt_out.to_torch().reshape(batch, 1, seq_len, -1).to(torch.float32)
     # extract logits for start and end of answer string
     tt_start_logits = tt_untilized_output[..., :, 0].squeeze(1)
     tt_end_logits = tt_untilized_output[..., :, 1].squeeze(1)
