@@ -1,0 +1,20 @@
+{
+  "eval/golden_tests/g6_zeros_like/test_golden.py::test_op[1x12x128x128-new_output-dtype=FLOAT32]": {
+    "dtype": "FLOAT32"
+  },
+  "eval/golden_tests/g6_zeros_like/test_golden.py::test_op[1x12x128x128-into_optional-dtype=FLOAT32]": {
+    "dtype": "FLOAT32"
+  },
+  "eval/golden_tests/g6_zeros_like/test_golden.py::test_op[5x1x32x256-new_output-dtype=BFLOAT8_B]": {
+    "dtype": "BFLOAT8_B"
+  },
+  "eval/golden_tests/g6_zeros_like/test_golden.py::test_op_loose[1x12x128x128-new_output-dtype=FLOAT32]": {
+    "dtype": "FLOAT32"
+  },
+  "eval/golden_tests/g6_zeros_like/test_golden.py::test_op_loose[1x12x128x128-into_optional-dtype=FLOAT32]": {
+    "dtype": "FLOAT32"
+  },
+  "eval/golden_tests/g6_zeros_like/test_golden.py::test_op_loose[5x1x32x256-new_output-dtype=BFLOAT8_B]": {
+    "dtype": "BFLOAT8_B"
+  }
+}
