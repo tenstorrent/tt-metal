@@ -1,0 +1,2 @@
+{"event":"test_run","status":"pass","tests":"unit g6_zeros (101+15 dirty) + golden 19/19","refinement":7,"ts":"2026-12-06T14:58:27+01:00"}
+{"event":"friction","what":"none","ts":"2026-12-06T14:59:09+01:00"}
