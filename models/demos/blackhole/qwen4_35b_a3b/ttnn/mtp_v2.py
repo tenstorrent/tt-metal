@@ -585,6 +585,8 @@ class MtpV2Model(Qwen4Model):
             if self.v2.mutate_ring:
                 raise ValueError("the ring mutation sanity needs the per-layer commit (unset QWEN4_GDN_COMMIT)")
             self.committer.set_accept(acc)
+            if steps <= 3:
+                phase("commit_accept_uploaded", n=steps - 1)
         if self.ple_lane is not None:
             if self._write0_pos is None or not np.array_equal(
                 self._write0_pos, np.asarray(pos)
