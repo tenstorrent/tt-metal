@@ -700,6 +700,16 @@ TABLE = {
         "glued path, q chunk 32 on the dynamic glued call (88 cores). Bit-identical (each score is one row's products "
         "and head sum in the same order on any q chunk). Other row counts keep the cap of 64",
     ),
+    "INDEXER_QK_FIDELITY": Setting(
+        "lofi",
+        ("lofi", "hifi2"),
+        "IL.0 (overseer 2026-12-06, IZ.1 ranking; DS41-520): the plain indexers' ring score (TtIndexer only: the "
+        "candidate source and the re-index layers keep ATTN_FIDELITY) at MathFidelity.LoFi, fp32 DEST as before, "
+        "operand order unchanged (keys in srcA keep 4 explicit mantissa bits: NOT bit-identical; the qk products and "
+        "the gate multiply both at LoFi). Read per call (call-time, bringup/hooks.py batch_call_settings; one load "
+        "serves both). IZ.1: 256 rows q chunk 128 0.943 -> 0.836 ms a call at 131072, 6.414 -> 5.228 at 1024000. "
+        "hifi2 = the path before (ATTN_FIDELITY, tt/common.attn_compute_config)",
+    ),
     "INDEXER_BLOCK_SELECT": Setting(
         "on",
         ("on", "off"),

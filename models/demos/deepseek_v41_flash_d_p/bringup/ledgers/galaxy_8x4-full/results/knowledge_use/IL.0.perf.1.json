@@ -1,0 +1,70 @@
+{
+ "used": [
+  {
+   "id": "DS41-520",
+   "how": "LoFi in today's operand order is inexact: judged by top-512 overlap vs the CPU native score and the 8192 check, not bytes; scoped to TtIndexer (the kind IZ.1 measured)",
+   "traced": null,
+   "cited": false
+  },
+  {
+   "id": "DS41-519",
+   "how": "probe at the shipped q chunk 128 / 110 score cores (256 rows), the config LoFi pays at",
+   "traced": false,
+   "cited": false
+  },
+  {
+   "id": "DS41-523",
+   "how": "probe test imports no other probe module (own _words copy), so the call-time switch is not lost",
+   "traced": false,
+   "cited": false
+  },
+  {
+   "id": "K-30",
+   "how": "decode calls built from 0/1 operands and power-of-two gates so HiFi2 is exact; explains why LoFi truncates the srcA keys",
+   "traced": false,
+   "cited": false
+  },
+  {
+   "id": "DS41-505",
+   "how": "judged 1M by device-clock device ms and b2b walls together, not rt device ms alone",
+   "traced": false,
+   "cited": false
+  }
+ ],
+ "contradicted": [],
+ "missing": [
+  "how to score a CPU reference for the keys_gathered ring score (block-cyclic buffer order): added DS41-525",
+  "gate --check --unit does not refuse without a pays probe record (the brief says it does); it started the unit"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "n/a",
+   "evidence": "no padding or inflated work: a compute-config switch only; same shapes, same program config"
+  }
+ ],
+ "cited_only": [
+  "DS41-525"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "IL.0",
+  "role": "perf",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-06T20:51:33",
+  "head": "000e3306980",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/hooks.py",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/IL.0.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/IL.0.perf.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/probes/IL.0.json",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_il0_qk_lofi_probe.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/indexer.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/settings.py"
+  ]
+ }
+}

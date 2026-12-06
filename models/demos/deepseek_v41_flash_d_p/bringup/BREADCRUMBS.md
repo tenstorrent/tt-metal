@@ -1896,3 +1896,53 @@ in-program (L1 words and a program semaphore); no host table, no runtime arg cha
   no test-side slicing, nothing new on the model path.
 - Host-only mock check of the chain (fake runtime, no device): slots / starts / write_starts as above.
 - Re-run: `PYTHONPATH=$PWD python -m models.demos.common.bringup gate RB.1 --spec $BRINGUP_SPEC --check`.
+
+## IL.0 (perf, 2026-12-06): the plain indexer's ring score at LoFi (INDEXER_QK_FIDELITY, a config)
+
+- Bytes: NOT identical by design. LoFi with today's operand order truncates the keys in srcA to 4 explicit mantissa
+  bits (DS41-520, K-30) and the gate multiply runs at LoFi too (the compute config is the whole kernel's). Judged by
+  the noise floor (rule 14), never by bit identity. Determinism (same path, same bytes) still required.
+- Scope: TtIndexer (the plain enc_source indexers) only, class flag QK_LOFI; TtCandidateIndexer (layer 20's block
+  selection) and TtReindexer keep ATTN_FIDELITY (their selections at LoFi are unmeasured; IZ.1 measured the plain
+  kind's config).
+- Expected saving (before measuring; IZ.1's op numbers at 256 rows, q chunk 128, the current default): 0.943 -> 0.836
+  ms a call at 131072, 6.414 -> 5.228 at 1024000. Per 8192-token chunk (3 plain score calls, IQ.1's count): device
+  -0.3 ms at 131072, -3.6 ms at 1024000; 50k ~-0.1. Host 0 (same launches, same args; the config object picked per
+  call from two built at load). Wall: the score is on the device-bound path at 1M (WD.2), so ~the device figure there.
+- Check plan (iteration time): no full load for the accuracy probe: the held model's TtIndexer objects only (0 loads,
+  op-level: tests/perf/test_il0_qk_lofi_probe.py, random q / keys / gates, the CPU native score over the decoded key
+  order). Then test_chunk8192_reference (the frozen 8192 check) before any ladder.
+- What changed: setting INDEXER_QK_FIDELITY ("lofi" default / "hifi2" the path before; call-time: hooks
+  batch_call_settings + batch_call_apply's refresh). tt/indexer.py: qk_lofi(); TtIndexer builds both compute configs
+  at load (_score_ckc_hifi = attn_compute_config, _score_ckc_lofi = the same at MathFidelity.LoFi) and score_ckc is a
+  property picking one per call; class flag QK_LOFI (TtIndexer True, TtCandidateIndexer / TtReindexer False). Every
+  ring-score call site (TtIndexer.scores, packed_glued's static and dynamic calls) already reads ix.score_ckc.
+- Accuracy (step 1, cheap): tests/perf/test_il0_qk_lofi_probe.py on the held model (0 loads). The keys_gathered
+  buffer is block-cyclic, so the probe first decodes the key order on the device (keys = bits of the row, q one-hot
+  heads, gates 2^h: 3 exact HiFi2 calls -> 24 bits a column), then scores random q / keys against the CPU at fp32.
+  Top-512 overlap vs native: 131072 lofi 0.849 / hifi2 0.853 (official 0.794, limit 0.587); 1024000 0.813 / 0.814
+  (official 0.748, limit 0.497); lofi vs hifi2 0.972 / 0.960; score rel vs the device-format CPU lofi 0.043 / hifi2
+  0.0049. LoFi deterministic. test_chunk8192_reference (gate unit, on): all 146 err_* / top5 within limits, worst
+  0.63 x limit (L07 last), final hidden 0.141 / 0.135 (limits 0.259 / 0.242), top5 1.0; within 0.3 % of IQ.1's values.
+- Probe (verdict pays, results/probes/IL.0.json): op 131072 1.170 -> 1.036 ms a call, 1024000 8.660 -> 6.261. Model
+  (measure --part test, change on, one load; off = results/RB.1.json + the RB.1 4x2k 262k re-run): 1024000 device
+  -3.5..-4.0 ms a chunk in every packing (single served -4.2), steady b2b walls -5.6..-6.8 (single served 110.2 ->
+  103.5), resumed b2b -3.0..-9.7 except 4x2k +0.5 (device -4.05); 262144 device -0.4..-2.1; 131072 / 51200 device
+  -0.1..-0.7, walls within their spread. 4x2k resumed b2b at 262144 / 51200 is bimodal on both sides (RB.1's own run
+  163.7, on 166.2, device 84.85 -> 84.72): host-side wall noise, not this change. Strict no-rebuild 9/9, 0 builds after
+  warm-up, served isolation 0 mismatches (on / off / fb sides).
+- Gotcha: an op probe of the keys_gathered ring score cannot score its CPU reference in buffer order (block-cyclic
+  layout + invP remap); decode the order on the device (DS41-525). A `timeout` around `gate --check --unit` killed
+  only the client: the unit kept running on the resident runner and was filed.
+- Per-chunk values (rule 20): none. The fidelity is a program attribute from a setting (two configs built at load,
+  both hashed once); no runtime args, no host tables, no new launches.
+- Core map (rule 18): unchanged: ring_indexer_score's score (matmul) cores within max_grid 11 x 10 = 110, the gather
+  workers past it (or none with keys_gathered).
+- Bytes: differ from hifi2 by design (not a timing-only change); determinism holds (lofi twice: equal bytes).
+- Re-run: `<walls env> IL0_N=6 scripts/run_safe_pytest.sh --run-all --no-precompile
+  models/demos/deepseek_v41_flash_d_p/tests/perf/test_il0_qk_lofi_probe.py` (resident submit); model cells
+  `PYTHONPATH=$PWD python -m models.demos.common.bringup.orchestrator measure --task IL.0 --part test`; gate
+  `PYTHONPATH=$PWD python -m models.demos.common.bringup gate IL.0 --spec $BRINGUP_SPEC --check`.
+- `gate IL.0 --check`: PASS (319 metrics ok: determinism_max_abs_diff 0, the 8192 reference, packed fast tier, deep
+  sweep, strict no-rebuild, every wall rung, skip positions, served isolation; F339 reach: 3 changed functions,
+  reached by the fast tier, deep sweep and served isolation).

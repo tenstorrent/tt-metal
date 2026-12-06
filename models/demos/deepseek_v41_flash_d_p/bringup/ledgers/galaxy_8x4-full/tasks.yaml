@@ -1986,7 +1986,7 @@ tasks:
       at the model''s shapes (131k and 1M) and the 8192 accuracy check (test_chunk8192_reference: every err_* within its noise
       floor, top-5); if any limit fails, record no_gain with the numbers and STOP (the exact operand-swap variant IL.1 is
       the follow-up). 2. only if accuracy holds: the full-model on side (ladder cells 50k / 128k / 256k / 1M, every packing
-      + single, one load) and record the probe; no off side (owner: today''s ladder is measured, results in /scratch/dnijemcevic/iq1_on/IQ.1.json).
+      + single, one load) and record the probe; no off side (owner: today''s ladder is measured: results/RB.1.json, steady and resumed both back to back; 4x2k 262k re-run /scratch/dnijemcevic/rb1_4x2k_262k/RB.1.json).
       3. then gate --check. Owner rules (every one binding): at most 110 cores of a chip run matmul at the same time, nothing
       else capped; every Python-built program the change adds is a native C++ TTNN op (NATIVE_PORT_RULES.md), never a prepared
       program; serving never rebuilds (test_no_rebuild 0 builds) and no per-chunk host derivation; tt-d-gen contract unchanged;
