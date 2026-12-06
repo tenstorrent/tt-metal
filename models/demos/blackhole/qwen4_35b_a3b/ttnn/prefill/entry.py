@@ -194,12 +194,14 @@ def flip_n(cells: list[tuple[int, float, float]]) -> str:
 
 
 def _feed_plain(model, prompts, io) -> float:
-    """The decode feed of ``Qwen4Model.generate`` for equal-length prompts: n teacher-forced steps (traced when the model is), seconds to the state after the prompt."""
+    """The decode feed of ``Qwen4Model.generate`` for equal-length prompts: ``reset_state`` + n teacher-forced steps (traced when the model is), seconds to the state after the prompt.  The reset is INSIDE
+    the timing: ``generate`` pays it before the feed and ``prefill_batch`` (SP4) pays it inside its own timing (an earlier version excluded it here: ``feed_s`` of the 09:17-09:34Z sweeps is short by ``reset_s``).
+    """
     import torch
 
-    model.reset_state()
     cur = torch.zeros(model.opts.users, dtype=torch.int64)
     t0 = time.perf_counter()
+    model.reset_state()
     for pos in range(len(prompts[0])):
         for u, x in enumerate(prompts):
             cur[u] = int(x[pos])
@@ -301,6 +303,12 @@ def ttft_sweep(
     for n in ns:
         prompts = [[rng.randrange(1000, 150000) for _ in range(n)] for _ in range(B)]
         r = dict(ev="ttft_cell", kind="v2" if v2 else "plain", B=B, n=n)
+        t_r = time.perf_counter()
+        model.reset_state()
+        _sync(io)
+        r["reset_s"] = round(
+            time.perf_counter() - t_r, 3
+        )  # the fixed per-batch cost both routes pay (SP4 inside prefill_batch, the feed inside generate)
         if v2:
             if cold is None:
                 cold = model.feed_prompts(prompts, prefill="forced_traced")[3]

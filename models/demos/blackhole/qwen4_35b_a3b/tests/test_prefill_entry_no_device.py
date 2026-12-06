@@ -279,7 +279,7 @@ class WinDriver(FakeDriver):
 def test_ttft_sweep_window_is_abba_with_an_equal_decode_window_after_each_state():
     m, recs = WinModel(), []
     out = entry.ttft_sweep(m, WinDriver(m), None, [4, 8], window=8, rec=lambda **k: recs.append(k))
-    assert recs == out and [r["n"] for r in out] == [4, 8]
+    assert recs == out and [r["n"] for r in out] == [4, 8] and all(r["reset_s"] >= 0 for r in out)
     assert m.windows == [
         ("feed", 8, 8),
         ("sp4", 8, 8),
