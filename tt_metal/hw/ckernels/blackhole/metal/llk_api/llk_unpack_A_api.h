@@ -175,6 +175,30 @@ inline void llk_unpack_A_block(
         StateDiscard<std::uint32_t>(start_tile_index),
         StateDiscard<std::uint32_t>(ntiles)));
 
+    // A size-mode kernel keeps main's per-tile loop.
+    if constexpr (
+        !LLK_SIZE_MODE && (BType == BroadcastType::NONE) && !acc_to_dest &&
+        (binary_reuse_dest == EltwiseBinaryReuseDestType::NONE)) {
+        // Two or more four-face tiles take one handshake, as the math thread decides.
+        if constexpr (DST_ACCUM_MODE && unpack_to_dest) {
+            if (ntiles >= 2 &&
+                should_unpack_to_dest(unpack_to_dest, unpack_src_format[operand_id], unpack_dst_format[operand_id]) &&
+                get_operand_num_faces(operand_id) == 4) {
+                WAYPOINT("UPAW");
+                _llk_unpack_A_block_<BType, acc_to_dest, binary_reuse_dest, unpack_to_dest, DST_ACCUM_MODE>(
+                    address,
+                    ntiles,
+                    offset_address,
+                    unpack_src_format[operand_id],
+                    unpack_dst_format[operand_id],
+                    4,
+                    get_operand_face_r_dim(operand_id));
+                WAYPOINT("UPAD");
+                return;
+            }
+        }
+    }
+
     for (std::uint32_t tile_index = start_tile_index; tile_index < start_tile_index + ntiles; tile_index++) {
         WAYPOINT("UPAW");
         _llk_unpack_A_<
