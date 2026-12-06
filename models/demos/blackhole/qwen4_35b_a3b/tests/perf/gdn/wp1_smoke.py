@@ -67,7 +67,8 @@ GATE = 0.99998
 OUT = f"/home/ttuser/ssinghal/qwen4_program/b2/b2-gdn/logs/{args.label}.jsonl"
 os.makedirs(os.path.dirname(OUT), exist_ok=True)
 fo = open(OUT, "a")
-signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+# on the simulator a hang sits in the ttsim C++ spin where a Python-level handler never runs: keep SIGTERM's default (kernel-delivered) action there
+signal.signal(signal.SIGTERM, signal.SIG_DFL if os.environ.get("TT_METAL_SIMULATOR") else (lambda *_: sys.exit(143)))
 
 
 def rec(**k):
