@@ -1,0 +1,68 @@
+== t697 511MB top: analysis700 chain names_blx06 out_base out_base2 out_base8k out_cold out_names  newest: 2026-11-20
+deleted t697
+== t636 442MB top: out_on out_r3off out_r3on r4cmp T636_COMMIT tmp  newest: 2026-11-13
+deleted t636
+== t648 441MB top: dit_cache killed637_out_turbo_on out_e2e_on out_eros_off_a out_eros_off_b out_eros_on_a out_eros_on_b out_release_on  newest: 2026-11-14
+deleted t648
+== t634 374MB top: out_e23off out_e23on out_e25off out_e25on out_unit r3_out_e23off r3_out_e23on r3_out_e25off  newest: 2026-11-13
+deleted t634
+== t959 344MB top: dit_cache land out_ab out_ab2 out_c2 out_eros2 tmp  newest: 2026-11-28
+deleted t959
+== t962 336MB top: chain973 out tmp  newest: 2026-11-28
+deleted t962
+== t774 322MB top: dit_cache out_ab_f158 out_ab_f243 pick_f158 posttest summary_c3.txt tmp  newest: 2026-11-28
+deleted t774
+== t811 275MB top: out tmp  newest: 2026-11-27
+deleted t811
+== t650 182MB top: COMMIT_t645 COMMIT_t650 COMMIT_t650-3528 ENV_e25g-cache ENV_e25s-cache out_e25g-cache out_e25g-fix out_e25s-3528  newest: 2026-11-14
+deleted t650
+== t793 167MB top: out out_alt out_exa tmp  newest: 2026-11-27
+deleted t793
+== t701 156MB top: out_base out_cold out_cold2 out_new out_new703 out_new713 out_t716_ab out_t716_ab2  newest: 2026-11-20
+deleted t701
+== t955 146MB top: dit_cache out tmp  newest: 2026-11-28
+deleted t955
+== t645 86MB top: out_e23s out_e25g out_e25s out_e25soff out_unit T645_COMMIT tmp  newest: 2026-11-13
+deleted t645
+== t659 78MB top: out_e2e_fixed out_flow_base out_flow_fixed T659_COMMIT tmp  newest: 2026-11-14
+deleted t659
+== t778 64MB top: freeze.txt t778.bundle  newest: 2026-11-27
+deleted t778
+== t773 59MB top: build gate.json jit.copied jitcopy.log out_dump-158-city out_dump-158-kitchen out_time-158 out_time-243  newest: 2026-11-27
+deleted t773
+== t720 57MB top: cmp out_ffup out_qkv out_ring  newest: 2026-11-20
+deleted t720
+== t647 57MB top: build647b.log out_e2e out_repro T647_COMMIT tmp  newest: 2026-11-14
+deleted t647
+== t744 55MB top: cmp out_base out_cold out_land  newest: 2026-11-23
+deleted t744
+== t874 36MB top: fit874.json fit874_try.json percore_mprofg.json replay_s5l24_24_-1_after.pkl replay_s5l24_24_1_after.pkl replay_s5l24_24_-1.pkl replay_s5l24_24_1.pkl twohead874.jsonl  newest: 2026-11-28
+deleted t874
+== t897 29MB top: out out.job925 tmp  newest: 2026-11-28
+deleted t897
+== t856 27MB top: out tmp  newest: 2026-11-27
+deleted t856
+== t906 26MB top: out tmp  newest: 2026-11-28
+deleted t906
+== t985 25MB top: after-land.done chain985 dit_cache out tmp  newest: 2026-11-28
+deleted t985
+== t725 19MB top: cmp out_cap  newest: 2026-11-20
+deleted t725
+== t709 19MB top: out_e2e  newest: 2026-11-20
+deleted t709
+== t748 18MB top: out_hifi2 out_lofi0 out_lofi2 t748-instrumentation.patch  newest: 2026-11-21
+deleted t748
+== t864 15MB top: out tmp  newest: 2026-11-28
+deleted t864
+== t794 15MB top: out tmp  newest: 2026-11-27
+deleted t794
+== t873 11MB top: ab generated home kern873.tgz masks pack tmp  newest: 2026-11-28
+deleted t873
+== t757 2MB top: check-runs.json cr1.hdr cr1.json cr2.json  newest: 2026-11-23
+deleted t757
+== t851 1MB top: blend-bench-1.txt blend-bench-2-scratch.txt blend-bench-3-variants.txt blend-bench-4-10s.txt  newest: 2026-11-27
+deleted t851
+== t849 1MB top: vb  newest: 2026-11-27
+deleted t849
+== t929 0MB top: out tmp  newest: 
+deleted t929
