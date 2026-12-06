@@ -60,6 +60,21 @@ class MiniMaxM3BlockConfig(MiniMaxM3Config):
     ROUTED_EXPERT_ACTIVATION = "swigluoai"
 
 
+class MistralLarge4BlockConfig:
+    """Mistral Large 4's MoE as the block runs it (the checkpoint's config.json): 128 experts, top-4 of softmax scores
+    renormalized x 1.0 (one group: the block's Softmax score), routed experts and the one shared expert I 6144 at H 6144,
+    SiLU-GLU."""
+
+    NUM_ROUTED_EXPERTS = 128
+    NUM_EXPERTS_PER_TOKEN = 4
+    EMB_SIZE = 6144
+    MOE_INTERMEDIATE_SIZE = 6144
+    SHARED_EXPERT_INTERMEDIATE_SIZE = 6144
+    ROUTE_SCALE = 1.0
+    NUM_EXPERT_GROUPS = 1
+    SCORE_FUNC = "softmax"
+
+
 def _bf16_experts(n, hidden, inter, g):
     """n experts, bf16, 1/sqrt(fan-in) (test_prefill_block's random MoE weights)."""
     hs, ds = hidden**-0.5, inter**-0.5
@@ -227,6 +242,45 @@ def _m3_reference(x, sd):
     return acc + glu(x @ shared["gate_proj"].float().T, x @ shared["up_proj"].float().T) @ shared["down_proj"].float().T
 
 
+def _ml4_weights(chips):
+    """Random bf16 weights; the routed experts one chip's worth repeated on every chip (128 distinct experts of
+    3 x 6144 x 6144 would take the host ~29 GB), the router bias zero (Mistral Large 4 has none)."""
+    K = MistralLarge4BlockConfig
+    g = torch.Generator().manual_seed(4)
+    E, epc = K.NUM_ROUTED_EXPERTS, K.NUM_ROUTED_EXPERTS // chips
+    gate = _bf16_gate(E, K.EMB_SIZE, g)
+    gate["e_score_correction_bias"] = torch.zeros(E, dtype=torch.float32)
+    pool = _bf16_experts(epc, K.EMB_SIZE, K.MOE_INTERMEDIATE_SIZE, g)
+    shared = _bf16_experts(1, K.EMB_SIZE, K.SHARED_EXPERT_INTERMEDIATE_SIZE, g)[0]
+    return {
+        "gate_weights": gate,
+        "routed_expert_weights": [pool[e % epc] for e in range(E)],
+        "shared_expert_weights": shared,
+    }
+
+
+def _ml4_reference(x, sd):
+    """Mistral Large 4's MoE in fp32 (reference/mistral_large_4/hf_oracle.py MistralLarge4TextTopkRouter, one group):
+    softmax over every expert's logit, top-4, renormalized x ROUTE_SCALE; experts down(silu(gate) * up); plus the
+    shared expert the same."""
+    K = MistralLarge4BlockConfig
+    gate, routed, shared = sd["gate_weights"], sd["routed_expert_weights"], sd["shared_expert_weights"]
+    x = x.float()
+    scores = (x @ gate["weight"].float().T).softmax(-1)
+    w, ids = scores.topk(K.NUM_EXPERTS_PER_TOKEN, dim=-1)
+    w = w / w.sum(-1, keepdim=True) * K.ROUTE_SCALE
+
+    def glu(p, v):
+        return torch.nn.functional.silu(v @ p["gate_proj"].float().T) * (v @ p["up_proj"].float().T)
+
+    acc = torch.zeros_like(x)
+    for e in torch.unique(ids).tolist():
+        tok, kk = (ids == e).nonzero(as_tuple=True)
+        r = routed[e]
+        acc.index_add_(0, tok, (glu(r, x[tok]) @ r["down_proj"].float().T) * w[tok, kk].unsqueeze(1))
+    return acc + glu(shared, x) @ shared["down_proj"].float().T
+
+
 # The last seeded state dict built, by (model, chips): GLM-5.3's 256 distinct experts take ~65 s of host randn, so the
 # cases of one process share it. Read-only after it is built: the adapter and the host references only read it.
 _STATE_DICT_CACHE: dict = {}
@@ -277,6 +331,7 @@ MODELS = {
     "kimi_k3_1": BlockModel("kimi_k3_1", KimiK31Config, _k3_weights, _k3_reference, pcc=0.965),
     "dsv41_flash": BlockModel("dsv41_flash", DeepSeekV41FlashConfig, _dsv41_weights, _dsv41_reference, pcc=0.98),
     "minimax_m3": BlockModel("minimax_m3", MiniMaxM3BlockConfig, _m3_weights, _m3_reference, pcc=0.98, layer=3),
+    "mistral_large_4": BlockModel("mistral_large_4", MistralLarge4BlockConfig, _ml4_weights, _ml4_reference, pcc=0.98),
 }
 
 

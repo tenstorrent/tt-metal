@@ -165,6 +165,10 @@ CASES = [
     BlockCase("kimi_k3", "xy4-sp1", 10240, chunks=((0, 0, 2560), (1, 2560, 4160), (2, 0, 640), (3, 6400, 7680))),
     BlockCase("kimi_k3", "xy4-sp1", 10240),
     BlockCase("kimi_k3_1", "xy4-sp1", 2560),
+    # Mistral Large 4 (one Galaxy, 8x4): the Softmax router and I 6144 (16-column units, a one-expert gate/up ring); a
+    # full chunk and a partial one resumed mid-slab
+    BlockCase("mistral_large_4", "8x4", 5120),
+    BlockCase("mistral_large_4", "8x4", 5120, pad=(9024, 9024 + 3000)),
 ]
 
 
