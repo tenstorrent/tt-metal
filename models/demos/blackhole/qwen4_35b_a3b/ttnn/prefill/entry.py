@@ -286,11 +286,12 @@ def _replay_us(model, pos: int) -> float | None:
 
 
 def ttft_sweep(
-    model, driver, io, ns, *, seed: int = 0, v2: bool | None = None, v2_eager_max: int = 128, window: int = 0, diag: bool = False, rec=print
+    model, driver, io, ns, *, seed: int = 0, v2: bool | None = None, v2_eager_max: int = 128, window: int = 0, diag: bool = False, dup: int = 0, rec=print
 ) -> list[dict]:  # fmt: skip
     """Per prompt length n (B = the model's live users, equal-length random token ids): seconds of SP4 (``prefill_batch``, serial users) vs the decode feed (plain: n traced steps;
     V2: ``feed_prompts`` traced forced rounds = H5b, and the eager feed for n <= ``v2_eager_max``).  The FIRST feed is cold (trace capture, one per process) and is reported
     separately (``feed_cold_s``).  One record per n through ``rec``; returns them.
+    ``dup`` = K > 0: every n runs twice in the same process, first with random prompts (``dup`` = 0, the control) then with only K distinct prompts (lane u = prompt u % K, ``dup`` = K).
     ``window`` > 0 (plain only): per n the order is feed, SP4, SP4, feed (ABBA: ``feed_s`` / ``feed_s2``, ``sp4_s`` / ``sp4_s2``) and after EACH state an equal decode window of ``window`` pipelined
     steps from position n with the same fixed tokens (``win_feed_ms`` / ``win_sp4_ms``: [first, second], None where the variants are not all captured yet): the steady decode cost after the SP4
     hand-off vs after the decode feed at identical positions, in one process (``win_delta_pct`` = SP4 vs feed, mean of the two); ``rep_feed_us`` / ``rep_sp4_us``: the device-only replay figure at the
@@ -300,9 +301,15 @@ def ttft_sweep(
     v2 = hasattr(model, "feed_prompts") if v2 is None else v2
     B, rng = model.B if v2 else model.opts.live, random.Random(seed)
     out, cold = [], None
-    for n in ns:
+    for n, k in [(n, k) for n in ns for k in ((0, dup) if dup else (0,))]:
         prompts = [[rng.randrange(1000, 150000) for _ in range(n)] for _ in range(B)]
+        if (
+            k
+        ):  # only ``dup`` distinct prompts, lane u = prompts[u % dup]: every lane live, little lane diversity (H1 vs H2 of the post-SP4 decode gap); k = 0 is the random control of the same n
+            prompts = [prompts[u % k] for u in range(B)]
         r = dict(ev="ttft_cell", kind="v2" if v2 else "plain", B=B, n=n)
+        if dup:
+            r["dup"] = k
         t_r = time.perf_counter()
         model.reset_state()
         _sync(io)

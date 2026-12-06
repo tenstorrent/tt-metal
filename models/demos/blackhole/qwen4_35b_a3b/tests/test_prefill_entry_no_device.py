@@ -304,6 +304,26 @@ def test_ttft_sweep_window_is_abba_with_an_equal_decode_window_after_each_state(
     )  # window = 0: the old sweep, unchanged
 
 
+def test_ttft_sweep_dup_runs_a_random_control_then_lane_u_gets_prompt_u_mod_k():
+    m, seen = WinModel(), []
+    drv = WinDriver(m)
+    orig = drv.prefill_forward
+    drv.prefill_forward = lambda tokens, rid, *, user: (
+        seen.append((user, tuple(tokens))),
+        orig(tokens, rid, user=user),
+    )[1]
+    recs = []
+    entry.ttft_sweep(m, drv, None, [8], window=8, dup=2, rec=lambda **k: recs.append(k))
+    assert [r["dup"] for r in recs] == [0, 2] and len(
+        seen
+    ) == 4 * USERS  # control then dup cell, two SP4 arms each, all lanes
+    ctrl, dup = seen[: 2 * USERS], seen[2 * USERS :]
+    by_lane = lambda s: {u: {t for uu, t in s if uu == u} for u in range(USERS)}  # noqa: E731
+    assert len({t for _, t in ctrl}) == USERS  # random prompts: every lane its own
+    d = by_lane(dup)
+    assert all(len(v) == 1 for v in d.values()) and all(d[u] == d[u % 2] for u in range(USERS)) and d[0] != d[1]
+
+
 def test_ttft_sweep_diag_adds_the_host_step_window_and_the_trace_identity():
     m, recs = WinModel(), []
     entry.ttft_sweep(m, WinDriver(m), None, [4, 8], window=8, diag=True, rec=lambda **k: recs.append(k))

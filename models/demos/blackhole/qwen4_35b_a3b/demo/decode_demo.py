@@ -52,7 +52,14 @@ def ttft_sweep(a, model, driver, io):
                 f.write(json.dumps(k) + "\n")
 
     entry.ttft_sweep(
-        model, driver, io, [int(x) for x in a.ttft_sweep.split(",")], window=a.ttft_window, diag=a.ttft_diag, rec=rec
+        model,
+        driver,
+        io,
+        [int(x) for x in a.ttft_sweep.split(",")],
+        window=a.ttft_window,
+        diag=a.ttft_diag,
+        dup=a.ttft_dup,
+        rec=rec,
     )
 
 
@@ -288,6 +295,12 @@ def main():
         type=int,
         default=0,
         help="--ttft-sweep (plain): ABBA (feed, sp4, sp4, feed) with an equal pipelined decode window of this many steps after each state, per n: the steady decode cost after the SP4 hand-off vs the decode feed",
+    )
+    ap.add_argument(
+        "--ttft-dup",
+        type=int,
+        default=0,
+        help="--ttft-sweep: every n also runs with only this many distinct prompts (lane u gets prompt u % K: all lanes live, little lane diversity), after a random-prompt control of the same n in the same process",
     )
     ap.add_argument(
         "--ttft-diag",
