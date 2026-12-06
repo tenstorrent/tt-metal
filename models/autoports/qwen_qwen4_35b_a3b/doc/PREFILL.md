@@ -355,6 +355,17 @@ once per expert 302 MB, weighted slab writes 302 MB, weights 215 MB) = 1.6 ms at
 110 readers, vs FPU 0.8 ms at HiFi4; measured 3.5 ms profiled: bound without precision trades ~-0.08 s at 32K. Built
 instead: (a) moe_overlap, bound ~-0.2 s at 32K, and (b) moe_dev_plan (no host tables / items / uploads; helps the short
 served suffix most: the host plan is ~13% of a 2K suffix at 4K context), bound beyond (a) ~0.15-0.25 s at 32K.
+- (a) moe_overlap REJECTED (pf_moeovl21, 52c203997b9, 2026-12-06 02:18Z): logits bitwise equal in every case, gain
+  within noise: 32K 3.901 -> 3.882 s, 4K 0.567 -> 0.562, 2K suffix at ctx 8192 0.519 -> 0.517, 1K suffix 0.438 ->
+  0.451 (reps spread ~0.01-0.02 s). The host top-8 wait is not on the critical path at these sizes (pf_prof23: moe.route
+  0.181 s at 32K is mostly the device topk + read, not the host). Stays off; the code stays opt-in.
+- Op-level profile (pf_prof23, d3cb7c9d01c; 32K plain 3.882 s, profiled 5.035 s): qsa 1.213, moe.experts 0.554, ccl
+  0.476, gr.head 0.302, inject 0.262, gr (tail) 0.250, gdn.core 0.227, moe.combine 0.217, moe.tables 0.185, moe.route
+  0.181, gdn.conv_gates 0.144, gdn.in_proj 0.143, moe.items 0.135, gr.w_down 0.132, gr.w_up 0.130, gr.mid 0.099,
+  gdn.norm_gate 0.082, ple 0.080, moe.shared 0.079, gdn.out_proj 0.073. 2K suffix at ctx 8192 (plain 0.521 s, profiled
+  0.620): moe.experts 0.080, qsa 0.075, gr.head 0.044, moe.tables 0.041, ccl 0.038, inject 0.036, moe.items 0.034.
+  GR step B bound from it (gr.w_up + tail 0.38 s at 32K, of which the u round trip and n rewrite): ~-0.1 s, as
+  estimated; not built (board window).
 
 ## Op table (ms per layer, profiled with a device sync per stage: 32768 tokens one chunk | 2048 at 4096 context)
 | op | 32K | 2K | floor 32K | why not fused / next |
@@ -392,12 +403,12 @@ served suffix most: the host plan is ~13% of a 2K suffix at 4K context), bound b
 | GDN 32K state defect: references, emulation, op kernel fix, device validation, model-folder copy, chunk invariance | 3-4 | ~6.5 (open) |
 | GDN fused port (gdn_fused: stock fused structure with our kernels, dl - 1 in prep) | 3-4 | ~3 (2 CPU + 2 device jobs, one lost to a bad enum name) |
 | experts GU / D stream (xp_gus) | 1 | ~1 (rejected: bitwise equal, not faster) |
-| MoE fix 1a: moe_overlap (non-blocking top-8 read, device work queued before the host wait) | 1-1.5 | ~0.7 (device gate pf_moeovl21 pending) |
+| MoE fix 1a: moe_overlap (non-blocking top-8 read, device work queued before the host wait) | 1-1.5 | ~0.9 (rejected: bitwise equal, gain within noise) |
 | MoE fix 1b: moe_dev_plan (PfPlan kernel, host mock == host tables / items bitwise) | 4-5 | ~1.5 CPU so far (device gate pf_moeovl21 pending) |
 | MoE fix 1c (experts kernel efficiency): bounded on paper, not built (DRAM-bound: ~820 MB / chip / 8192-token call) | 0.3 | 0.3 |
 | warm bucket cap (test_generator_accuracy max_seq_len 4096) | 0.3 | 0.3 |
 | GR fix 2 step A: gr_inj (inject folded into the GR head, PFGH_INJ) | 2 | ~0.8 CPU so far (device gate pf_grinj22 pending) |
-| op-level profile marks (gr.* / gdn.*) + profile job | 0.3 | 0.2 (job pf_prof23 pending) |
+| op-level profile marks (gr.* / gdn.*) + profile job | 0.3 | 0.3 |
 
 ## QSA prefill attention (owner: QSA prefill agent; tt/qsa_prefill.py, tt/qsa_prefill_weights.py, kernels/prefill/qsa_pf_*, tests/test_qsa_prefill.py)
 - Call: `QsaPrefill(mesh, state)(L, x, slot=, pos0=, S=)` (or `qsa_prefill(L, x, slot=, pos0=, S=, state=, weights=)`),
