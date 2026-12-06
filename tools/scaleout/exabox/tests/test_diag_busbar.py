@@ -34,7 +34,7 @@ from diag.model import FAIL, PASS, SKIP, WARN, Phase  # noqa: E402
 from diag.verdict import ROWS, verdict_lines  # noqa: E402
 from test_diag_resets import fake_sysfs  # noqa: E402
 from test_diag_sensors import SensorCase  # noqa: E402
-from tiers import BUSBAR_STEPS, TIERS, Step, parts_plan, select_stages  # noqa: E402
+from tiers import BUSBAR_STEPS, TIERS, Step, select_stages  # noqa: E402
 
 REAL_RUN = subprocess.run
 STORED_VDD_MIN = busbar.stored_vdd_min  # the stage tests stub it
@@ -85,11 +85,7 @@ class BusbarCase(SensorCase):
 
     def run_stage(self, steps, hook=None, **kw):
         phase = Phase(name="busbar")
-        pin = getattr(self, "pinpoint", [])
-        with mock.patch.object(busbar, "numeric_pinpoint", lambda *a, **k: pin):  # the pinpoint opens the devices
-            busbar.run_busbar(
-                self.dir, steps, phase, sensors.Bmc(), hook, False, self.dir / "logs", self.sys, 0.02, **kw
-            )
+        busbar.run_busbar(self.dir, steps, phase, sensors.Bmc(), hook, False, self.dir / "logs", self.sys, 0.02, **kw)
         return phase, {c.name: c for c in phase.checks}
 
 
@@ -97,29 +93,17 @@ STEPS = (Step("burst1", 0, "didt", 1), Step("chunk1m", 0, "max_util", 1))
 
 
 class TestSteps(unittest.TestCase):
-    def test_modes_share_load_kinds_and_plain_fits_30_min(self):
+    def test_modes_share_load_kinds_and_plain_is_a_few_minutes(self):
         kinds = {m: {s.load for s in sts} for m, sts in BUSBAR_STEPS.items()}
         self.assertEqual(kinds["smoke"], kinds["plain"])
-        self.assertEqual(kinds["plain"], kinds["full"])
         total = {m: sum(s.quiet_s + s.load_s for s in sts) for m, sts in BUSBAR_STEPS.items()}
-        self.assertLessEqual(total["plain"], 1800)
-        self.assertGreater(total["full"], total["plain"])
-        self.assertTrue(all(s.load in busbar.LOADS for sts in BUSBAR_STEPS.values() for s in sts))
-
-    def test_modes_differ_in_length_and_in_the_full_only_walls(self):
-        total = {m: sum(s.load_s for s in parts_plan(m)) for m in BUSBAR_STEPS}
-        self.assertLess(total["smoke"], 120)
+        self.assertLessEqual(total["plain"], 300)
         self.assertLess(total["smoke"], total["plain"])
-        self.assertLess(total["plain"], total["full"])
-        mix = {m: parts_plan(m)[1].argv for m in BUSBAR_STEPS}
-        self.assertIn("--l1-full", mix["full"])
-        self.assertNotIn("--l1-full", mix["plain"])
-        self.assertEqual(mix["plain"][mix["plain"].index("--chunk-min") + 1], "1,2,3,4")
-        self.assertEqual(mix["full"][mix["full"].index("--chunk-min") + 1], "1,2,3,25")
+        self.assertTrue(all(s.load in busbar.LOADS for sts in BUSBAR_STEPS.values() for s in sts))
 
     def test_tiers_and_stage_order(self):
         self.assertEqual(
-            (TIERS["daily"].load_mode, TIERS["weekly"].load_mode, TIERS["full"].load_mode), ("smoke", "plain", "full")
+            (TIERS["daily"].load_mode, TIERS["weekly"].load_mode, TIERS["full"].load_mode), ("smoke", "plain", "plain")
         )
         self.assertEqual(select_stages(TIERS["weekly"], "reset,busbar,end").load_mode, "plain")
         self.assertEqual(select_stages(TIERS["weekly"], "reset,end").load_mode, "")
@@ -152,35 +136,11 @@ class TestSteps(unittest.TestCase):
         self.assertEqual(flags - sensors.TRIPS, {"VIN_UV_WARN", "VIN_UV_FAULT"})
 
 
-class TestPartsPlan(unittest.TestCase):
-    def test_each_mode_plans_the_five_parts_on_galaxy_programs(self):
-        for mode in BUSBAR_STEPS:
-            with self.subTest(mode):
-                steps = parts_plan(mode)
-                self.assertEqual([s.name for s in steps], ["qb", "mix", "step", "heavy", "code"])
-                self.assertTrue(all(s.load == "part" and busbar.part_ok(s.argv) for s in steps))
-                self.assertTrue(all(s.load_s > 0 for s in steps))
-        self.assertEqual(
-            [s.argv[0] for s in parts_plan("plain")],
-            ["ub0_repro.py", "chunk_load.py", "ub0_repro.py", "chunk_load.py", "exalens_probe.py"],
-        )
-
-    def test_a_part_writes_only_into_its_own_out_directory(self):
-        for st in parts_plan("full"):
-            outs = [a for a in st.argv if "{out}" in a]
-            self.assertTrue(all(a.startswith("{out}/") for a in outs), st.name)
-
-    def test_unknown_mode_is_refused(self):
-        with self.assertRaises(ValueError):
-            parts_plan("sustained")
-
-
 class PartCase(BusbarCase):
     def setUp(self):
         super().setUp()
         self.galaxy = self.dir / "galaxy"
         self.galaxy.mkdir()
-        (self.galaxy / "chunk_sched.py").symlink_to(busbar.GALAXY_DIR / "chunk_sched.py")  # link_fault judges by it
         p = mock.patch.object(busbar, "GALAXY_DIR", self.galaxy)
         p.start()
         self.addCleanup(p.stop)
@@ -236,68 +196,19 @@ class TestPartRunner(PartCase):
         self.assertNotIn("setup_error", by["busbar_p1"].data)
         self.assertIn("NUMERIC FAIL 81:00.0", by["busbar_p1"].details)
 
-    def test_the_readback_lines_join_the_log_and_can_fail_the_step(self):
-        step = self.prog("prog.py", "print('ok')")
-        lines = ["QUIET FAIL tray 3: chip(s) not at idle clock", "NUMERIC PASS tray 1"]
-        with mock.patch.object(busbar, "readback_lines", lambda argv, out, gdir=None: lines):
-            _, by = self.run_stage((step,))
-        self.assertEqual(by["busbar_p1"].status, FAIL)
-        self.assertIn("QUIET FAIL tray 3", by["busbar_p1"].details)
-        self.assertEqual(by["busbar_p1"].data["fails"], [lines[0]])
-        self.assertEqual((self.dir / "logs" / "busbar_p1.log").read_text().splitlines()[-2:], lines)
-
-    def test_an_unreadable_report_is_a_line_and_not_a_finding(self):
-        out = self.dir / "o"
-        out.mkdir()
-        (out / "rows.jsonl").write_text("")
-        with mock.patch.object(busbar.subprocess, "run", side_effect=subprocess.TimeoutExpired("x", 1)):
-            lines = busbar.readback_lines(("chunk_load.py",), out)
-        self.assertEqual(len(lines), 1)
-        self.assertIn("readback report not read", lines[0])
-        self.assertFalse(busbar.FAIL_LINE.search(lines[0]))
-
-    def test_numeric_report_reads_a_result_with_no_numeric_section(self):
-        out = self.dir / "o"
-        out.mkdir()
-        (out / "result.json").write_text("{}")
-        with mock.patch.object(busbar, "GALAXY_DIR", Path(busbar.__file__).resolve().parents[1] / "galaxy"):
-            lines = busbar.readback_lines(("ub0_repro.py",), out)
-        self.assertEqual(len(lines), 1)
-        self.assertTrue(lines[0].startswith("NUMERIC: not checked"))
-
-
-VERIFY = lambda **chips: json.dumps(
-    {"event": "verify", "k": 0, "chips": {k: {"bad_parts": v, "mismatched": len(v)} for k, v in chips.items()}}
-)
-
 
 class TestLinkFault(PartCase):
-    """A failed part is a link fault when its CCL parts alone mismatch or its own last lines carry a CCL error."""
+    """A failed part is a link fault when its own last lines carry a CCL error."""
 
-    def run_part(self, rows=(), say="", rc=1):
-        body = (
-            "import json, os, sys\n"
-            f"d = os.path.dirname(sys.argv[2]); os.makedirs(d, exist_ok=True)\n"
-            f"open(os.path.join(d, 'rows.jsonl'), 'w').write({chr(10).join(rows)!r})\n"
-            f"print({say!r}); sys.exit({rc})"
-        )
-        _, by = self.run_stage((self.prog("prog.py", body),))
+    def run_part(self, say="", rc=1):
+        _, by = self.run_stage((self.prog("prog.py", f"import sys\nprint({say!r}); sys.exit({rc})"),))
         return by
 
-    def test_ccl_parts_alone_in_the_chunk_end_verify_are_a_link_fault(self):
-        by = self.run_part([VERIFY(a=["h3"], b=["h3", "h3-ref"]), VERIFY(a=[], b=["h3-ref"])])
+    def test_a_ccl_error_in_the_last_lines_is_a_link_fault(self):
+        by = self.run_part(say="Timed out while waiting for active ethernet core")
         self.assertEqual(by["busbar_link_fault"].status, FAIL)
         self.assertEqual(by["busbar_link_fault"].ip, "eth")
         self.assertNotIn("busbar_p1", by)
-
-    def test_a_chip_local_part_is_a_numeric_fault_not_a_link_fault(self):
-        by = self.run_part([VERIFY(a=["h3", "numeric"]), VERIFY(a=["h3"])])
-        self.assertEqual(by["busbar_p1"].status, FAIL)
-        self.assertNotIn("busbar_link_fault", by)
-
-    def test_a_ccl_error_in_the_last_lines_counts_beside_a_chip_local_part(self):
-        by = self.run_part([VERIFY(a=["mm"])], say="Timed out while waiting for active ethernet core")
-        self.assertIn("busbar_link_fault", by)
 
     def test_a_logged_line_or_a_plain_error_is_not(self):
         for say in ("2026 | info | Timed out while waiting for active ethernet core", "ValueError: bad shape"):
@@ -585,10 +496,10 @@ class TestStage(BusbarCase):
         _, by = self.run_stage(STEPS[:1])
         self.assertEqual(by["busbar_pcie_link"].parts, [format_bdf(BDFS[1])])
 
-    def test_power_virus_slot(self):
-        pv = (Step("power_virus", 0, "power_virus", 5),)
+    def test_a_hook_load_slot(self):
+        pv = (Step("pv", 0, "hook:pv", 5),)
         _, by = self.run_stage(pv)
-        self.assertEqual(by["busbar_power_virus"].status, SKIP)
+        self.assertEqual(by["busbar_pv"].status, SKIP)
         hook = self.dir / "hook.sh"
         hook.write_text(
             f'#!/bin/sh\n[ "$1" = load ] || exit 0\necho "$@" "$(pwd)" "$HC_HOOK_LOAD" > {self.dir}/hook.args\n'
@@ -598,11 +509,11 @@ class TestStage(BusbarCase):
         self.addCleanup(os.chdir, os.getcwd())
         os.chdir(self.dir.parent)  # a relative --hook still runs once the loads' cwd is the tt-metal root
         _, by = self.run_stage(pv, hook=f"{self.dir.name}/hook.sh")
-        self.assertEqual(by["busbar_power_virus"].status, PASS)
+        self.assertEqual(by["busbar_pv"].status, PASS)
         args = (self.dir / "hook.args").read_text().split()
-        self.assertEqual(args, ["load", "power_virus", "5", str(self.dir / "logs"), str(self.dir), "power_virus"])
-        _, by = self.run_stage((Step("power_virus", 0, "power_virus", 5, env={"RC": "3"}),), hook=str(hook))
-        self.assertEqual(by["busbar_power_virus"].status, FAIL)
+        self.assertEqual(args, ["load", "pv", "5", str(self.dir / "logs"), str(self.dir), "pv"])
+        _, by = self.run_stage((Step("pv", 0, "hook:pv", 5, env={"RC": "3"}),), hook=str(hook))
+        self.assertEqual(by["busbar_pv"].status, FAIL)
 
     def test_a_hook_load_runs_by_name_with_the_step_env_and_its_rc_judges_it(self):
         _, by = self.run_stage((Step("heavy", 0, "hook:heavy", 7),))
@@ -662,31 +573,6 @@ class TestStage(BusbarCase):
         with self.assertRaises(ValueError):
             busbar.call_hook("true", "stage-done", "x", "-", self.dir, False)
         self.assertEqual(busbar.call_hook("true", "stage-end", "x", PASS, self.dir, False), 0)
-
-    def test_numeric_pinpoint_returns_only_its_pinpoint_lines(self):
-        run = mock.Mock(stdout="noise\nNUMERIC-PINPOINT 0000:46:00.0 tray 1 component=dram hits 3/5 (x)\n")
-        with mock.patch.object(busbar.subprocess, "run", return_value=run) as r:
-            out = busbar.numeric_pinpoint(self.dir, {"0000:46:00.0": "bad"}, self.dir / "pin")
-        self.assertEqual(len(out), 1)
-        self.assertEqual(r.call_count, 2)
-        with mock.patch.object(busbar.subprocess, "run", side_effect=OSError):
-            self.assertEqual(busbar.numeric_pinpoint(self.dir, {"0000:46:00.0": "bad"}, self.dir / "pin"), [])
-
-    def test_chunk_of_reads_the_chunk_from_the_rows(self):
-        rows = self.dir / "rows.jsonl"
-        rows.write_text(
-            "".join(
-                json.dumps(r) + "\n"
-                for r in (
-                    {"event": "setup", "chunks": 3},
-                    {"event": "chunk", "k": 0},
-                    {"event": "chunk", "k": 1},
-                    {"event": "chunk", "k": 2},
-                )
-            )
-        )
-        self.assertEqual(busbar.chunk_of(rows), {"chunk": 3, "chunks": 3})
-        self.assertEqual(busbar.chunk_of(self.dir / "none.jsonl"), {})
 
     def test_a_boot_exactly_at_the_legs_end_is_still_during_it(self):
         leg = {"leg": "chunk25m", "run": str(self.dir / "logs"), "boot_id": "boot-old", "until": 1_000_000.0}

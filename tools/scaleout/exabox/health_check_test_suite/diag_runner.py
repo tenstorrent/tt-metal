@@ -88,7 +88,7 @@ from diag.sys_triage import SYS_TRIAGE_BIN, run_sys_triage  # noqa: E402
 from diag.triage import TRIAGE_DIR_ENV, TRIAGE_SUBDIR, default_triage_dir, run_triage  # noqa: E402
 from diag.verdict import attribute_causes, verdict_lines  # noqa: E402
 from tiers import (  # noqa: E402
-    default_steps,
+    BUSBAR_STEPS,
     DEPRECATED_TIER_ALIASES,
     SMOKE_S,
     TIERS,
@@ -98,20 +98,18 @@ from tiers import (  # noqa: E402
 )
 
 
-def _with_trays(args, chosen) -> str:
-    """The stage config text with --trays applied: to the caller's busbar_parts when it names one, else to the parts
-    inside the tier's own bus-bar steps. It needs a tier with a bus-bar load and no busbar_steps of the caller's."""
+def _with_trays(args) -> str:
+    """The stage config text with --trays added to the argv of each of the caller's "part" steps (a part program that
+    loads chosen trays takes --trays). It needs busbar_steps with a part step; the in-tree loads use every tray."""
     cfg = json.loads(args.stage_config.read_text()) if args.stage_config else {}
     if args.trays is not None:
-        knobs = {"trays": args.trays}
-        if not chosen.load_mode or "busbar_steps" in cfg:
-            raise ValueError("--trays: need a tier with a bus-bar load and no busbar_steps")
-        if bp := cfg.get("busbar_parts"):
-            cfg["busbar_parts"] = {**({"mode": bp} if isinstance(bp, str) else bp), **knobs}
-        else:
-            cfg["busbar_steps"] = [
-                {**s._asdict(), "argv": list(s.argv)} for s in default_steps(chosen.load_mode, **knobs)
-            ]
+        if not all(t in ("1", "2", "3", "4") for t in args.trays.split(",")):
+            raise ValueError(f"--trays: tray numbers 1-4, comma-separated (got {args.trays!r})")
+        parts = [s for s in cfg.get("busbar_steps") or () if isinstance(s, dict) and s.get("load") == "part"]
+        if not parts:
+            raise ValueError("--trays: need a stage config whose busbar_steps has a part step")
+        for s in parts:
+            s["argv"] = [*s.get("argv", ()), "--trays", args.trays]
     return json.dumps(cfg)
 
 
@@ -249,7 +247,7 @@ def build_diag_arg_parser() -> argparse.ArgumentParser:
         metavar="SCRIPT",
         help="Called as SCRIPT <event> <step> <status> <outdir>, synchronously, at each event of "
         "diag.common.HOOK_EVENTS: stage-start and stage-end around each stage, before, load and after for "
-        "the bus-bar steps (before rc 1 skips a step; no hook: a hook load, power_virus or hook:<name>, is a "
+        "the bus-bar steps (before rc 1 skips a step; no hook: a hook load, hook:<name>, is a "
         "SKIP), after at a reset that leaves chips missing.",
     )
     ap.add_argument(
@@ -261,7 +259,8 @@ def build_diag_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument(
         "--trays",
         metavar="V",
-        help="The bus-bar parts' load only these trays, 1-4 comma-separated (busbar_parts knob trays).",
+        help="Load only these trays, 1-4 comma-separated: --trays V added to each part step of the stage config's "
+        "busbar_steps.",
     )
     ap.add_argument("--output", type=Path, default=Path("diag_report.json"))
     ap.add_argument("--snapshot-out", type=Path, default=Path("/tmp/diag_snapshot.json"))
@@ -735,7 +734,7 @@ def run_diag(
             busbar_phase.add(Check(name="busbar", status=SKIP, details="--skip-tests"))
         else:
             _start("busbar")
-            steps = cfg.get("busbar_steps") or default_steps(plan.load_mode)
+            steps = cfg.get("busbar_steps") or BUSBAR_STEPS[plan.load_mode]
             _guarded(
                 busbar_phase,
                 "busbar",
@@ -1056,7 +1055,7 @@ def main() -> int:
     args = ap.parse_args()
     chosen = TIERS[DEPRECATED_TIER_ALIASES.get(args.tier, args.tier)]
     try:
-        cfg = stage_config(_with_trays(args, chosen)) if args.stage_config or args.trays is not None else None
+        cfg = stage_config(_with_trays(args)) if args.stage_config or args.trays is not None else None
     except (OSError, ValueError) as e:
         ap.error(str(e))
     if args.stage_order is not None:
@@ -1067,7 +1066,7 @@ def main() -> int:
     if cfg and "busbar_steps" in cfg and not chosen.load_mode:  # a load that would silently not run
         loaded = ", ".join(n for n, t in TIERS.items() if t.load_mode)
         ap.error(
-            f"--stage-config busbar_steps/busbar_parts: tier {args.tier}"
+            f"--stage-config busbar_steps: tier {args.tier}"
             f"{' with --stage-order ' + args.stage_order if args.stage_order is not None else ''} "
             f"does not run the bus-bar stage (tiers: {loaded})"
         )

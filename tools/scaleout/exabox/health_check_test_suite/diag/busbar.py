@@ -7,8 +7,6 @@ with the trays' HSCs polled throughout (HEALTH_CHECK.md, "Bus-bar stage"). A los
 writes its name and boot_id to LEG_FILE, which a reboot keeps, so the next run can say the host rebooted during it."""
 from __future__ import annotations
 
-import functools
-import importlib.util
 import json
 import os
 import re
@@ -57,10 +55,7 @@ PCC_RE = re.compile(r"Device (\d+) PCC: (?!1\.0\b)(\S+)")
 XCHIP_RE = re.compile(r"Device (\d+) output differs from the other chips")
 SYNC_RE = re.compile(r"(Start|End) sync device id: (\d+)")
 SYS = Path("/sys")
-GALAXY_DIR = SUITE_DIR / "galaxy"  # the programs of a "part" step (tiers.parts_plan)
-READBACKS = ("chunk_sched.py", "numeric_report.py")  # the readback programs a galaxy_dir needs too
-READBACK_S = 60  # each readback report's own bound
-PINPOINT_S = 300  # the numeric pinpoint's own time budget after a numeric FAIL
+GALAXY_DIR = SUITE_DIR / "galaxy"  # the default directory of a "part" step's program (a caller's galaxy_dir)
 TAIL_LINES = 40  # the part's own last lines, where a CCL error shows
 ETH_TIMEOUT = r"Timed out while waiting for active ethernet core"
 CCL_ERR = re.compile(
@@ -133,18 +128,18 @@ def _pcie_bw(tt_metal: Path, s: int) -> tuple[list[str], dict]:
     return [str(binary), "--gtest_filter=*PCIeReadBandwidth:*PCIeWriteBandwidthSweep"], {}
 
 
-# Each load: (tt_metal, seconds) -> (command, extra env). "power_virus" and "hook:<name>" are the hook's; "part" is the
-# step's own argv (part_cmd).
+# Each load: (tt_metal, seconds) -> (command, extra env). "hook:<name>" is the hook's; "part" is the step's own argv
+# (part_cmd).
 LOADS: dict[str, Callable[[Path, int], tuple[list[str], dict]] | None] = dict(
-    didt=_didt, max_util=_max_util, allgather=_allgather, pcie_bw=_pcie_bw, power_virus=None, part=None
+    didt=_didt, max_util=_max_util, allgather=_allgather, pcie_bw=_pcie_bw, part=None
 )
 HOOK_LOAD_RE = re.compile(r"hook:([a-z0-9_]+)")
 
 
 def hook_load(load: str) -> str | None:
-    """The hook's name for a load the hook runs ("power_virus", "hook:<name>"), else None."""
+    """The hook's name for a load the hook runs ("hook:<name>"), else None."""
     m = HOOK_LOAD_RE.fullmatch(load)
-    return m.group(1) if m else ("power_virus" if load == "power_virus" else None)
+    return m.group(1) if m else None
 
 
 IP_BY_LOAD = {"pcie_bw": "pcie", "allgather": "eth"}
@@ -178,97 +173,6 @@ def part_cmd(tt_metal: Path, argv: tuple[str, ...], out: Path, gdir: Path | None
     return [resolve_triage_python(tt_metal), str(Path(gdir or GALAXY_DIR) / argv[0]), *args], {}
 
 
-def readback_lines(argv: tuple[str, ...], out: Path, gdir: Path | None = None) -> list[str]:
-    """The per-chip lines of a part's readbacks, which its log does not print: chunk_sched's report of its rows (NUMERIC,
-    QUIET, CHUNK and L1 FAIL by BDF and tray) and, for a ub0_repro.py part, numeric_report's of its result."""
-    cmds = []
-    if (out / "rows.jsonl").is_file():
-        cmds.append(["chunk_sched.py", "report", str(out / "rows.jsonl")])
-    if argv[0] == "ub0_repro.py" and (out / "result.json").is_file():
-        cmds.append(["numeric_report.py", str(out / "result.json")])
-    lines: list[str] = []
-    for c in cmds:
-        try:
-            r = subprocess.run(
-                [sys.executable, str(Path(gdir or GALAXY_DIR) / c[0]), *c[1:]],
-                capture_output=True,
-                text=True,
-                timeout=READBACK_S,
-            )
-            lines += r.stdout.splitlines()
-        except (
-            OSError,
-            subprocess.SubprocessError,
-        ) as e:  # an unreadable row file is no finding: the rc still judges it
-            lines.append(f"readback report not read: {e!r}")
-    return lines
-
-
-def _chunk_sched(gdir: Path | None = None):
-    """``gdir``'s chunk_sched, the module whose report judges these rows (it imports only the standard library)."""
-    return _load_sched(Path(gdir or GALAXY_DIR) / "chunk_sched.py")
-
-
-@functools.cache
-def _load_sched(path: Path):
-    """Loaded once per path: chunk_sched puts its own directory on sys.path each time it loads."""
-    spec = importlib.util.spec_from_file_location(f"chunk_sched_{abs(hash(str(path)))}", path)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
-
-
-def _rows(path: Path) -> list[dict]:
-    """The JSON rows of a part's rows.jsonl (none when it is missing); a line that is not a row is skipped."""
-    out = []
-    for ln in path.read_text(errors="replace").splitlines() if path.is_file() else ():
-        try:
-            r = json.loads(ln)
-        except ValueError:
-            continue
-        if isinstance(r, dict):
-            out.append(r)
-    return out
-
-
-def chunk_of(rows: Path, gdir: Path | None = None, numeric: bool = False) -> dict:
-    """{"chunk": k, "chunks": n} (1-based) from chunk_sched's rows of the part: the first chunk whose verify read a chip
-    wrong when ``numeric``, else the chunk the load was in when it stopped; {} for a step with no chunk rows."""
-    sched, rs = _chunk_sched(gdir), _rows(rows)
-    n = sched.nchunks(rs)
-    firsts = [c["first_chunk"] for c in sched.numeric([r for r in rs if r.get("event") == "verify"]).values()]
-    ks = [k for k in firsts if k is not None] if numeric else []
-    ks = ks or [r["k"] for r in rs if r.get("event") == "chunk" and isinstance(r.get("k"), int)][-1:]
-    return {"chunk": min(ks) + 1, "chunks": n} if ks and n else {}
-
-
-def numeric_pinpoint(tt_metal: Path, bad: dict[str, str], out: Path, gdir: Path | None = None) -> list[str]:
-    """After a numeric FAIL: numeric_pinpoint.py narrows each failing chip's fault to a unit, core and k/N
-    (the load's step has ended, the devices are free); its NUMERIC-PINPOINT lines, [] when it cannot run."""
-    g = Path(gdir or GALAXY_DIR)
-    out.mkdir(parents=True, exist_ok=True)
-    numeric, result = out / "numeric.txt", out / "pinpoint.json"
-    numeric.write_text("".join(f"NUMERIC FAIL {b} (tray ?): {why}\n" for b, why in bad.items()))
-    py = resolve_triage_python(tt_metal)
-    try:
-        subprocess.run(
-            [py, str(g / "numeric_pinpoint.py"), "--numeric", str(numeric), "--result", str(result)],
-            capture_output=True,
-            text=True,
-            timeout=PINPOINT_S + READBACK_S,
-            cwd=g,
-        )
-        r = subprocess.run(
-            [sys.executable, str(g / "pinpoint_verdict.py"), "report", str(numeric), "-", str(result)],
-            capture_output=True,
-            text=True,
-            timeout=READBACK_S,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return []
-    return [ln for ln in r.stdout.splitlines() if ln.startswith("NUMERIC-PINPOINT ")]
-
-
 def ccl_error(lines: list[str]) -> bool:
     """True when a CCL or hang error (not a logged info line) is in *lines*."""
     return any((CCL_ERR.search(ln) or HANG_ERR.search(ln)) and not LOG_LEVEL.search(ln) for ln in lines)
@@ -278,16 +182,6 @@ def hardware_error(lines: list[str]) -> bool:
     """True when *lines* hold an ethernet timeout or a hang error (not a logged info line): evidence of a fault that a
     crash of the test does not produce, unlike a traceback or a TT_THROW line, which a setup error comes with too."""
     return any(HARDWARE_ERR.search(ln) and not LOG_LEVEL.search(ln) for ln in lines)
-
-
-def rows_link_fault(rows: Path, gdir: Path | None = None) -> bool:
-    """True when chunk_sched's per-chip numeric over a failed part step's rows names CCL parts alone on every chip that
-    mismatched. A chip that fails a chip-local part, or mismatches with no part named, is a numeric fault and spreads h3
-    to the others; a plain error is not a link fault."""
-    sched = _chunk_sched(gdir)
-    verifies = [r for r in _rows(rows) if r.get("event") == "verify"]
-    bad = [c for c in sched.numeric(verifies).values() if c["parts"] or c["mismatched"]]
-    return bool(bad) and all(c["parts"] and c["parts"] <= sched.CCL_PARTS for c in bad)
 
 
 def _add(phase: Phase, name: str, status: str, details: str, **kw) -> None:
@@ -516,15 +410,8 @@ def _run_steps(tt_metal, steps, phase, poll, hook, stop, logs_dir, sys_root, gdi
                 cmd, env, st.load_s + BRINGUP_S + HANG_GRACE_S, log_path, stop, cwd, STOP_GRACE_S, tick
             )
         text = log_path.read_text(errors="replace") if log_path.exists() else ""
-        part_fails, tail = [], text.splitlines()[-TAIL_LINES:]  # the tail before the readbacks join the log
-        if (
-            st.argv and status != "stopped"
-        ):  # the readbacks join the log, where numeric_faults and the judgment read them
-            extra = readback_lines(st.argv, logs_dir / st.name, gdir)
-            if extra and log_path.exists():
-                with open(log_path, "a") as f:
-                    f.writelines(ln + "\n" for ln in extra)
-                text += "".join(ln + "\n" for ln in extra)
+        part_fails, tail = [], text.splitlines()[-TAIL_LINES:]
+        if st.argv and status != "stopped":  # a part's own '<WORD> FAIL' lines
             part_fails = [ln.strip() for ln in text.splitlines() if FAIL_LINE.search(ln)]
         data = {"load": st.load, "seconds": round(time.time() - t0)}
         if proc is not None:
@@ -536,7 +423,6 @@ def _run_steps(tt_metal, steps, phase, poll, hook, stop, logs_dir, sys_root, gdi
         if status == "hang":
             capture_events(phase, False, logs_dir, datetime.fromtimestamp(t0, timezone.utc))
             chip = hung_chip(text, bdfs)
-            data.update(chunk_of(logs_dir / st.name / "rows.jsonl", gdir))
             kill_process_group(proc, STOP_GRACE_S)
             why = f"{chip or 'a chip'} hung in {st.name}, access stopped -> CHIP/BOARD (log {log_path})"
             _add(phase, BUSBAR_HANG, FAIL, why, data=data, parts=[chip] if chip else [], ip="asic")
@@ -548,10 +434,8 @@ def _run_steps(tt_metal, steps, phase, poll, hook, stop, logs_dir, sys_root, gdi
             call_hook(hook, "after", st.name, "stopped", logs_dir, False, tt_metal)
             break
         bad, fault = numeric_faults(text, bdfs), False
-        failed = bool(status != "ok" or part_fails)
-        rows_fault = bool(st.argv) and failed and rows_link_fault(logs_dir / st.name / "rows.jsonl", gdir)
         # a hardware finding wins over a setup error; a hook's load has no command of ours
-        hw = name or status == "ok" or bad or part_fails or hardware_error(tail) or rows_fault
+        hw = name or status == "ok" or bad or part_fails or hardware_error(tail)
         gap = None if hw else setup_gap(cmd, proc, text)
         if gap:
             why = f"{st.load} could not run: {gap}"
@@ -563,15 +447,13 @@ def _run_steps(tt_metal, steps, phase, poll, hook, stop, logs_dir, sys_root, gdi
             data["vdd_min_mv"] = {b: vmin[b] for b in bad if b in vmin}
             at = "; ".join(f"{b} AICLK {data['aiclk_mhz'].get(b, '?')} MHz, vdd_min {vmin.get(b, '?')} mV" for b in bad)
             why = f"{', '.join(bad)} wrong output in {st.name} ({at}): {next(iter(bad.values()))}"
-            data.update(chunk_of(logs_dir / st.name / "rows.jsonl", gdir, numeric=True))
-            data["pinpoint"] = [] if stop.is_set() else numeric_pinpoint(tt_metal, bad, logs_dir / st.name, gdir)
             _add(phase, BUSBAR_NUMERIC, FAIL, why, data=data, parts=sorted(bad), ip="asic")
         else:
             ok = status == "ok" and not part_fails
             why = f"{st.load} {data['seconds']} s" + ("" if ok else f", failed (log {log_path})")
             if part_fails:
                 data["fails"], why = part_fails[:20], f"{st.name}: {part_fails[0]}"
-            fault = not ok and (rows_fault or bool(st.argv) and ccl_error(tail))
+            fault = not ok and bool(st.argv) and ccl_error(tail)
             if fault:
                 _add(
                     phase,

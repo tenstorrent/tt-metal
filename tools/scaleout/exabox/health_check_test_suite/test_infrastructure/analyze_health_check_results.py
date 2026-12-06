@@ -126,7 +126,7 @@ DETAIL_RICH = {
 }
 
 # every bus-bar check (diag/busbar.py BUSBAR: a step's own check, its hang/numeric/link faults) names its chips
-# or step; a prefix, since the step names come from the tier's BUSBAR_STEPS or busbar_parts.
+# or step; a prefix, since the step names come from the tier's BUSBAR_STEPS or the caller's busbar_steps.
 BUSBAR_PREFIX = "busbar_"
 
 # numeric forensic checks: dropped from checks_fact, folded into runs rollups.

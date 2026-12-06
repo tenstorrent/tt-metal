@@ -106,7 +106,7 @@ HOOK_EVENTS = {
     "stage-start": "before each stage: reset, tests, busbar, end, eth (step: the stage); rc ignored",
     "stage-end": "after each stage (status: its worst check); rc ignored",
     "before": "before each bus-bar step's quiet; rc 1 skips the step",
-    "load": "runs a bus-bar step whose load is the hook's (power_virus, hook:<name>; status: seconds; "
+    "load": "runs a bus-bar step whose load is the hook's (hook:<name>; status: seconds; "
     "env: HC_HOOK_LOAD=<name> plus the step's env); rc 0 is a pass",
     "after": "after each bus-bar step (status: pass/fail/skip/stopped) and a reset leaving chips missing; rc ignored",
 }

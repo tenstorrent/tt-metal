@@ -39,12 +39,11 @@ TIERS.
 from __future__ import annotations
 
 import json
-import re
 from pathlib import Path
 from dataclasses import dataclass, replace
 from typing import NamedTuple
 
-from diag.busbar import LOADS, READBACKS, hook_load, part_ok
+from diag.busbar import LOADS, hook_load, part_ok
 from diag.device_tests import BENCHES, DIDT_RUNNERS, PYTESTS, TESTS
 from diag.links import CABLE_PORTS, FAMILY_PORTS
 from diag.resets import RESET_FLAGS
@@ -142,196 +141,19 @@ class Step(NamedTuple):
     argv: tuple = ()  # load "part": a galaxy/ program and its args; {out} is the step's own output directory
 
 
-def _chunks(*mins: int) -> tuple[Step, ...]:
-    return tuple(Step(f"chunk{m}m", 10, "max_util", 60 * m) for m in mins)
-
-
-# Two bursts, max load in growing chunks, a step load, the CCL mix, the PCIe bandwidth reads, then the --hook power
-# virus. Plain is under 1800 s of quiet + load; full is longer; smoke runs each load for seconds.
-_BURSTS = (Step("burst1", 60, "didt", 30), Step("burst2", 60, "didt", 30))
-_TAIL = (
-    Step("step", 10, "didt", 90),
+# The short in-tree plan: a DIDT burst, one max-util chunk, the CCL mix and the PCIe bandwidth reads, a few minutes.
+# A caller's longer loads and galaxy programs come through its stage config busbar_steps. Smoke runs each for seconds.
+_PLAN = (
+    Step("burst", 60, "didt", 30),
+    Step("chunk1m", 10, "max_util", 60),
     Step("ccl", 10, "allgather", 120),
     Step("pcie_bw", 10, "pcie_bw", 0),
-    Step("power_virus", 10, "power_virus", 240),
 )
 BUSBAR_STEPS: dict[str, tuple[Step, ...]] = {
-    "smoke": tuple(Step(s.name, 1, s.load, 5 if s.load_s else 0) for s in (_BURSTS[0], *_chunks(1), *_TAIL)),
-    "plain": (*_BURSTS, *_chunks(1, 2, 3, 4), *_TAIL),
-    "full": (
-        *_BURSTS,
-        *_chunks(1, 2, 3),
-        Step("chunk25m", 60, "max_util", 1500),
-        Step("chunk1m_after", 60, "max_util", 60),
-        *_TAIL,
-    ),
+    "smoke": tuple(Step(s.name, 1, s.load, 5 if s.load_s else 0) for s in _PLAN),
+    "plain": _PLAN,
 }
-
-DIDT_OPS = "16k_hifi2,16k_bf8_lofi"
-DIDT_X_OPS = "16k_hifi4,16k_bfp4_lofi,16k_bf8_hifi2,16k_bfp4_hifi3,8k_fp32_hifi4,8k_int32_eltwise"
 SMOKE_S = 2
-PARTS = ("qb", "mix", "step", "heavy", "code")
-# parts_plan()'s knobs (a caller's --stage-config busbar_parts object): name -> (type, what it sets). Unset: the plan as is.
-PART_KNOBS = {
-    "heavy_s": (int, "heavy: seconds of DIDT ops"),
-    "ops": (str, "heavy: the DIDT ops, comma-separated"),
-    "x_s": (int, "heavy: seconds at the end that also run the extra DIDT ops (0: none)"),
-    "x_ops": (str, "heavy: the extra DIDT ops, comma-separated"),
-    "heavy_n": (int, "mix, heavy: heavy ops per launch"),
-    "gap_ms": (int, "qb, mix, step, heavy: pause after each burst of heavy ops, ms"),
-    "trays": (str, "mix, heavy: load only these trays, 1-4 comma-separated"),
-    "mm_throttle": (int, "qb, mix, step, heavy: matmul di/dt throttle, TT_MM_THROTTLE_PERF 1-5"),
-    "order": (str, "the steps in order, comma-separated, each once; a name outside PARTS is a hook:<name> step"),
-    "chunks": (str, "mix: chunk minutes, comma-separated (full: the last one is full's long chunk)"),
-    "long_min": (int, "mix: minutes of full's last chunk (25)"),
-    "qb_n": (int, "qb: clock-checked quiet + burst cycles (2)"),
-    "hook_s": (dict, "each hook:<name> step's length in seconds, by name (0 if unset)"),
-}
-_NAME = re.compile(r"[A-Za-z0-9_]+")
-
-
-def _knobs(over: dict) -> dict:
-    """parts_plan()'s set knobs, checked: a ValueError names the first bad one."""
-    if unknown := set(over) - set(PART_KNOBS):
-        raise ValueError(f"unknown knob {', '.join(sorted(unknown))}; expected: {', '.join(PART_KNOBS)}")
-    ov = {k: v for k, v in over.items() if v is not None}
-    for k, v in ov.items():
-        if not isinstance(v, PART_KNOBS[k][0]) or isinstance(v, bool):
-            raise ValueError(f"{k}: a {PART_KNOBS[k][0].__name__} (got {v!r})")
-    for k, lo in (
-        ("heavy_s", 1),
-        ("heavy_n", 1),
-        ("x_s", 0),
-        ("gap_ms", 0),
-        ("long_min", 1),
-        ("qb_n", 1),
-    ):
-        if k in ov and ov[k] < lo:
-            raise ValueError(f"{k}: at least {lo} (got {ov[k]})")
-    if ov.get("mm_throttle", 1) not in range(1, 6):
-        raise ValueError(f"mm_throttle: 1-5 (got {ov['mm_throttle']})")
-    for k in ("ops", "x_ops", "trays", "order", "chunks"):
-        if k in ov:
-            ov[k] = ov[k].replace(" ", "").strip(",")
-            if not ov[k] and k != "x_ops":
-                raise ValueError(f"{k}: empty")
-    if "trays" in ov and not all(t in ("1", "2", "3", "4") for t in ov["trays"].split(",")):
-        raise ValueError(f"trays: tray numbers 1-4, comma-separated (got {ov['trays']!r})")
-    for k in ("ops", "x_ops"):
-        if k in ov and not all(_NAME.fullmatch(o) for o in ov[k].split(",") if o):
-            raise ValueError(f"{k}: op names (letters, digits, _), comma-separated (got {ov[k]!r})")
-    if "order" in ov:
-        names = ov["order"].split(",")
-        if not all(_NAME.fullmatch(n) for n in names) or len(set(names)) != len(names):
-            raise ValueError(
-                f"order: step names (letters, digits, _), each once, comma-separated (got {ov['order']!r})"
-            )
-    if "chunks" in ov:
-        try:
-            ok = all(float(m) > 0 for m in ov["chunks"].split(","))
-        except ValueError:
-            ok = False
-        if not ok:
-            raise ValueError(f"chunks: minutes above 0, comma-separated (got {ov['chunks']!r})")
-    hs = ov.get("hook_s", {})
-    if not all(isinstance(n, str) and isinstance(v, int) and not isinstance(v, bool) and v >= 0 for n, v in hs.items()):
-        raise ValueError(f"hook_s: step name to seconds >= 0 (got {hs!r})")
-    hooks = {n for n in ov.get("order", "").split(",") if n not in PARTS}
-    if set(hs) - hooks:
-        raise ValueError(f"hook_s: {sorted(set(hs) - hooks)} not a hook step in order")
-    return ov
-
-
-def parts_plan(mode: str, **over) -> tuple[Step, ...]:
-    """The bus-bar parts of the galaxy/ programs for *mode* (a key of BUSBAR_STEPS): qb (clock-checked quiet and burst
-    cycles), mix (the chunked CCL, heavy, matmul, SFPU, DRAM and PCIe load with the walls after its chunks), step (one
-    burst, its numeric read after it), heavy (DIDT ops, each output checked) and code (a code readback, no load).
-    *over* is PART_KNOBS; its order may put hook:<name> steps among the parts."""
-    if mode not in BUSBAR_STEPS:
-        raise ValueError(f"unknown mode {mode!r}; expected one of: {', '.join(BUSBAR_STEPS)}")
-    ov = _knobs(over)
-    full = mode == "full"
-
-    def s(plain: int, full_s: int | None = None) -> int:
-        return min(SMOKE_S, plain) if mode == "smoke" else full_s if full and full_s is not None else plain
-
-    qq, qb, gap, qn = s(60), s(30), s(10), ov.get("qb_n", 2)
-    cm = [round(float(m) * 60) for m in ov["chunks"].split(",")] if "chunks" in ov else [60, 120, 180, 240]
-    # a given chunk list already holds full's last chunk
-    last = s(cm[-1]) if "chunks" in ov else s(cm[-1], 60 * ov.get("long_min", 25))
-    chunks = (*(s(c) for c in cm[:-1]), last)
-    dbi, l1, noc, rf, rw = s(10, 120), s(12, 60), s(5, 100), s(3, 15), s(35)
-    sq, sb, hv = s(10), s(90), ov.get("heavy_s", s(90, 750))
-    xs, code = min(ov.get("x_s", s(10, 750)), hv), {"smoke": 1, "plain": 5, "full": 60}[mode]
-    ops, x_ops, n, gap_ms = (
-        ov.get("ops", DIDT_OPS),
-        ov.get("x_ops", DIDT_X_OPS),
-        ov.get("heavy_n", 16),
-        ov.get("gap_ms", 50),
-    )
-    env = {"TT_MM_THROTTLE_PERF": str(ov["mm_throttle"])} if "mm_throttle" in ov else None
-    on_trays = ("--trays", ov["trays"]) if "trays" in ov else ()
-    burst = (
-        "--heavy",
-        "lofi_all",
-        "--burst-gap-ms",
-        str(gap_ms),
-        "--burst-steps",
-        "8",
-        "--sfpu-par",
-        "1",
-        "--sfpu-act",
-        "gelu:1",
-    )
-    rows = ("--gap-s", str(gap), "--rows", "{out}/rows.jsonl", "--beat", "{out}/beat")
-
-    def load(parts: str) -> tuple[str, ...]:
-        n_ = ("--heavy-n", str(n), "--heavy-pcie-mb", "16", "--pcie-every", "1")
-        return ("--parts", parts, "--cqs", "2", *n_, *burst, *(("--calib-reps", "1") if mode == "smoke" else ()))
-
-    def ub0(q: int, b: int, *extra: str) -> tuple[str, ...]:
-        quiet = ("--idle-s", str(q), "--burst-s", str(b))
-        out = ("--result", "{out}/result.json", "--telem", "{out}/telem.csv")
-        return ("ub0_repro.py", "--load", "ub0", *burst, *extra, *quiet, *out)
-
-    mins = ",".join(f"{c / 60:g}" for c in chunks)
-    mix = ("chunk_load.py", "--chunk-min", mins, *load("heavy,h3,mm,sfpu,dram,pcie"), *on_trays)
-    mix += ("--heavy-check-each", "1", "--heavy-cols-rotate", "512,511", "--rw-after", "1", "--rw-s", str(s(15)))
-    mix += ("--rw-wall-s", str(rw), "--dbi-wall-s", str(dbi), "--l1-wall-s", str(l1), *(("--l1-full",) if full else ()))
-    mix += ("--noc-wall-s", str(noc), "--rf-wall-s", str(rf), *rows)
-    heavy = (
-        "chunk_load.py",
-        "--chunk-min",
-        f"{hv / 60:g}",
-        *load("heavy"),
-        *on_trays,
-        "--heavy",
-        ops,
-        "--sfpu-par",
-        "0",
-    )
-    heavy += ("--heavy-check-each", "1", "--sfpu-vote", "1", "--heavy-x", x_ops, "--heavy-x-s", str(xs), *rows)
-    codes = ("exalens_probe.py", "--code", "--budget-s", str(code), "--scope", mode)
-    codes += ("--cursor-file", "{out}/cursor", "--out", "{out}/result.json")
-    q = 1 if mode == "smoke" else 10
-    by = {
-        "qb": Step("qb", q, "part", qn * (qq + qb), env, ub0(qq, qb, "--numeric-every", "-1", "--cycles", str(qn))),
-        "mix": Step("mix", q, "part", sum(chunks) + gap * len(chunks) + rw + dbi + l1 + noc + rf, env, mix),
-        "step": Step("step", q, "part", sq + sb, env, ub0(sq, sb, "--numeric-every", "500")),
-        "heavy": Step("heavy", q, "part", hv + gap, env, heavy),
-        "code": Step("code", q, "part", code + 25, argv=codes),
-    }
-    order = ov["order"].split(",") if "order" in ov else PARTS
-    if bad := [m for m in order if m not in by and not hook_load(f"hook:{m}")]:
-        raise ValueError(f"order: {', '.join(bad)} neither a part nor a hook step name (a-z, 0-9, _)")
-    return tuple(by.get(m) or Step(m, q, f"hook:{m}", ov.get("hook_s", {}).get(m, 0)) for m in order)
-
-
-def default_steps(mode: str, **knobs) -> tuple[Step, ...]:
-    """The bus-bar steps a tier runs by default: BUSBAR_STEPS[mode], then the galaxy programs' parts of
-    parts_plan(mode, **knobs) (named part_<name>, as `step` is also a BUSBAR_STEPS name). A caller's stage config
-    busbar_steps/busbar_parts replaces them."""
-    return (*BUSBAR_STEPS[mode], *(s._replace(name=f"part_{s.name}") for s in parts_plan(mode, **knobs)))
 
 
 _WEEKLY = Tier(
@@ -406,7 +228,7 @@ TIERS: dict[str, Tier] = {
         retest=tuple("gddr_act_all" if t == "gddr_act_c3" else t for t in _WEEKLY.retest),
         sys_triage=True,
         eth_status=True,
-        load_mode="full",
+        load_mode="plain",
     ),
     # Data collection before a BMC reboot. No resets and no tests: a reset
     # would wipe the state the triage, QSFP and sys-triage phases are there to
@@ -514,7 +336,6 @@ def smoke_cut(tier: Tier) -> Tier:
 
 STAGE_CONFIG_KEYS = (
     "busbar_steps",
-    "busbar_parts",
     "pair_s",
     "sweep_s",
     "cable_layouts",
@@ -552,10 +373,9 @@ def _cable_layouts_ok(v) -> bool:
 
 def stage_config(text: str) -> dict:
     """--stage-config's JSON object: a caller's knobs as data, each key optional (HEALTH_CHECK.md, "Stage config").
-    busbar_steps (a list of Step fields) replaces the tier's bus-bar steps; busbar_parts ("smoke", "plain" or "full",
-    or an object of that "mode" and parts_plan()'s PART_KNOBS) replaces them with parts_plan() of that mode; galaxy_dir
-    (a directory) holds the part programs in place of galaxy/, for a caller that keeps its own copies. smoke (true or
-    false; true whenever busbar_parts' mode is "smoke") is the smoke knob: run_diag then takes the tier through
+    busbar_steps (a list of Step fields) replaces the tier's bus-bar steps; a step of load "part" runs its argv, a
+    program in galaxy_dir and its args; galaxy_dir (a directory) holds the caller's part programs in place of galaxy/.
+    smoke (true or false) is the smoke knob: run_diag then takes the tier through
     smoke_cut(), caps each bus-bar quiet at SMOKE_S, and runs the links stage's tests for their first round only.
     A key or value it does not know is a ValueError, so a typo stops the run before any stage."""
     cfg = json.loads(text)
@@ -565,11 +385,10 @@ def stage_config(text: str) -> dict:
     num = lambda v: isinstance(v, (int, float)) and not isinstance(v, bool) and v >= 0  # noqa: E731
     gdir = cfg.get("galaxy_dir")
     if gdir is not None:
-        if isinstance(gdir, str) and all((Path(gdir) / f).is_file() for f in READBACKS):
-            # absolute: the parts and the readbacks run from here
+        if isinstance(gdir, str) and Path(gdir).is_dir():  # absolute: the parts run from here
             gdir = cfg["galaxy_dir"] = str(Path(gdir).resolve())
         else:
-            bad.append(f"galaxy_dir (a directory of the part programs, with {', '.join(READBACKS)})")
+            bad.append("galaxy_dir (a directory of the part programs)")
             gdir = None
     if "busbar_steps" in cfg:
         if not cfg["busbar_steps"] or not isinstance(cfg["busbar_steps"], list):
@@ -590,26 +409,6 @@ def stage_config(text: str) -> dict:
             if not (isinstance(env, dict) and all(isinstance(x, str) for kv in env.items() for x in kv)):
                 bad.append(f"busbar_steps {st.name} env (str to str)")
         bad += [f"busbar_steps names repeat: {names}"] if len(set(map(str, names))) < len(names) else []
-    if "busbar_parts" in cfg:
-        bp = cfg.pop("busbar_parts")
-        mode, knobs = (bp, {}) if isinstance(bp, str) else (bp.get("mode"), bp) if isinstance(bp, dict) else (None, {})
-        if mode == "smoke":
-            cfg.setdefault("smoke", True)
-        if "busbar_steps" in cfg or not isinstance(mode, str) or mode not in BUSBAR_STEPS:
-            bad.append(
-                f"busbar_parts (one of {', '.join(BUSBAR_STEPS)}, or an object of its mode and knobs; not with busbar_steps)"
-            )
-        else:
-            try:
-                cfg["busbar_steps"] = parts_plan(mode, **{k: v for k, v in knobs.items() if k != "mode"})
-                steps = cfg["busbar_steps"]
-                bad += [
-                    f"busbar_parts {st.name}: {st.argv[0]} not in galaxy_dir"
-                    for st in steps
-                    if not part_ok(st.argv, gdir)
-                ]
-            except ValueError as e:
-                bad.append(f"busbar_parts {e}")
     bad += [] if cfg.get("known_dropped_tray") in (None, 1, 2, 3, 4) else ["known_dropped_tray (1-4)"]
     for k in ("pair_s", "sweep_s"):
         bad += [] if num(cfg.get(k, 0)) else [f"{k} (a number >= 0)"]

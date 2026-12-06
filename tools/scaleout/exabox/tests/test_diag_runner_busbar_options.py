@@ -1,61 +1,57 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 #
 # SPDX-License-Identifier: Apache-2.0
-"""diag_runner's own bus-bar option --trays maps to the busbar_parts knob trays."""
+"""diag_runner's own bus-bar option --trays adds --trays to each part step of the caller's busbar_steps."""
 from __future__ import annotations
 
 import json
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "health_check_test_suite"))
 
 import diag_runner  # noqa: E402
-import tiers  # noqa: E402
 
-LOADED = next(n for n, t in tiers.TIERS.items() if t.load_mode == "full")
-
-
-def _steps(*argv):
-    ap = diag_runner.build_diag_arg_parser()
-    args = ap.parse_args(["--tier", LOADED, *argv])
-    cfg = tiers.stage_config(diag_runner._with_trays(args, tiers.TIERS[LOADED]))
-    return args, cfg
+LOADED = next(n for n, t in diag_runner.TIERS.items() if t.load_mode)
+STEPS = [
+    {"name": "burst", "quiet_s": 1, "load": "didt", "load_s": 5},
+    {"name": "part_heavy", "quiet_s": 1, "load": "part", "load_s": 5, "argv": ["fabric_repro.py", "--x"]},
+]
 
 
-def _flat(steps):
-    return [a for s in steps for a in s.argv]
+def _with_trays(cfg, *argv):
+    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+        json.dump(cfg, f)
+    args = diag_runner.build_diag_arg_parser().parse_args(["--tier", LOADED, "--stage-config", f.name, *argv])
+    try:
+        return json.loads(diag_runner._with_trays(args))
+    finally:
+        Path(f.name).unlink()
 
 
 class RunnerOptionTests(unittest.TestCase):
     def test_the_option_is_in_the_runners_own_parser(self):
-        text = (Path(diag_runner.__file__)).read_text()
-        self.assertIn('"--trays"', text)
         self.assertTrue(any("--trays" in a.option_strings for a in diag_runner.build_diag_arg_parser()._actions))
 
-    def test_the_option_sets_the_parts(self):
-        _, cfg = _steps("--trays", "1,2")
-        flat = _flat(cfg["busbar_steps"])
-        self.assertIn("--trays", flat)
-        self.assertEqual(flat[flat.index("--trays") + 1], "1,2")
-
-    def test_the_option_keeps_the_tiers_other_steps_and_part_names(self):
-        _, cfg = _steps("--trays", "1,2")
-        names = [st.name for st in cfg["busbar_steps"]]
-        self.assertEqual(names, [st.name for st in tiers.default_steps(LOADED)])
-        self.assertIn("part_heavy", names)
-        self.assertTrue({s.name for s in tiers.BUSBAR_STEPS[LOADED]} <= set(names))
+    def test_the_option_goes_to_the_part_steps_only(self):
+        steps = _with_trays({"busbar_steps": STEPS}, "--trays", "1,2")["busbar_steps"]
+        self.assertEqual(steps[1]["argv"], ["fabric_repro.py", "--x", "--trays", "1,2"])
+        self.assertNotIn("argv", steps[0])
 
     def test_no_option_leaves_the_config_alone(self):
-        args = diag_runner.build_diag_arg_parser().parse_args(["--tier", LOADED])
-        self.assertEqual(json.loads(diag_runner._with_trays(args, tiers.TIERS[LOADED])), {})
+        self.assertEqual(_with_trays({"busbar_steps": STEPS}), {"busbar_steps": STEPS})
 
-    def test_a_tier_without_a_load_refuses_it(self):
-        quiet = next(n for n, t in tiers.TIERS.items() if not t.load_mode)
-        args = diag_runner.build_diag_arg_parser().parse_args(["--tier", quiet, "--trays", "1"])
+    def test_no_part_step_refuses_it(self):
         with self.assertRaises(ValueError):
-            diag_runner._with_trays(args, tiers.TIERS[quiet])
+            _with_trays({"busbar_steps": STEPS[:1]}, "--trays", "1")
+        with self.assertRaises(ValueError):
+            _with_trays({}, "--trays", "1")
+
+    def test_a_bad_tray_refuses_it(self):
+        with self.assertRaises(ValueError):
+            _with_trays({"busbar_steps": STEPS}, "--trays", "5")
 
 
 if __name__ == "__main__":

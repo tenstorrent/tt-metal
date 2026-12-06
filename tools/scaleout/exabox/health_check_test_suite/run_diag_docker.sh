@@ -146,8 +146,8 @@ Forwarded to run_diag.sh (see its --help, and diag_runner.py --help, for detail)
       --snapshot-out PATH    In-container path for the raw tt-smi snapshot
                              (default: <output-dir>/diag_snapshot.json)
 
-  Anything after \`--\` is passed to run_diag.sh untouched: the galaxy load's
-  overrides, for one (\`weekly -- --trays 1,2\`).
+  Anything after \`--\` is passed to run_diag.sh untouched, for one
+  (\`weekly -- --stage-config FILE\`).
 
   --output is not forwardable: it is the bind mount this script manages. Note
   that it also wants a *file* path, not a directory — \`--output output/\` is

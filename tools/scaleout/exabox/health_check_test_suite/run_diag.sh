@@ -116,9 +116,9 @@ Forwarded options (see diag_runner.py --help for details):
   --tt-metal-path PATH   Override tt-metal repo root (for unit_tests_deployment binary)
   --output PATH          Write JSON report to PATH (default: ./diag_report.json)
   --triage-dir PATH      Triage scripts dir (default: \$HC_TRIAGE_DIR, else tools/scaleout/kmd_triage)
-  --trays LIST           Galaxy load (daily, weekly, full): load only these trays. Not given: every tray
-  --stage-config FILE    The galaxy load's knobs (heavy seconds and ops, trays, throttle) as
-                         a JSON object; HEALTH_CHECK.md "Stage config" lists them
+  --trays LIST           Bus-bar load: --trays LIST added to each part step of the stage config
+  --stage-config FILE    The caller's knobs (bus-bar steps, galaxy_dir, ...) as a JSON object;
+                         HEALTH_CHECK.md "Stage config" lists them
   --skip-triage          Skip the post-test reset and the triage phase
   --triage-gating        Let triage FAILs gate the run (default: held at WARN)
   --skip-eth-status      Skip the ETH status read

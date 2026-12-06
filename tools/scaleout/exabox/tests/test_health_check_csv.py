@@ -69,8 +69,8 @@ class TestTestsPhaseRows(unittest.TestCase):
         import tiers
         from diag import busbar
 
-        steps = {s.name for m in tiers.BUSBAR_STEPS for s in tiers.default_steps(m)}  # every step a tier can run
-        names = {busbar.BUSBAR + s for s in (*steps, *tiers.PARTS)}
+        steps = {s.name for m in tiers.BUSBAR_STEPS.values() for s in m}  # every step a tier can run
+        names = {busbar.BUSBAR + s for s in (*steps, "part_heavy")}  # and a caller's part step
         names |= {v for k, v in vars(busbar).items() if k.startswith("BUSBAR_") and isinstance(v, str)}
         busbar_phase = Phase(name="busbar")
         for name in sorted(names):

@@ -34,11 +34,9 @@ sys.path.insert(0, str(SUITE_DIR))
 from diag import resets  # noqa: E402
 from tiers import (
     BUSBAR_STEPS,
-    default_steps,
     DEPRECATED_TIER_ALIASES,
     TIERS,
     Step,
-    parts_plan,
     select_stages,
     smoke_cut,
     stage_config,
@@ -210,47 +208,21 @@ class TestStageConfig(unittest.TestCase):
         self.assertEqual((cfg["end_delay_s"], cfg["known_dropped_tray"], cfg["i2c_lock"]), (60, 3, "/run/lock/i2c"))
         self.assertEqual(stage_config("{}"), {})
 
-    def test_busbar_parts_takes_a_mode_or_its_knobs(self):
-        for mode in ("smoke", "plain", "full"):
-            want = {"busbar_steps": parts_plan(mode)}
-            want |= {"smoke": True} if mode == "smoke" else {}
-            self.assertEqual(stage_config('{"busbar_parts": "%s"}' % mode), want)
-        cfg = stage_config('{"busbar_parts": {"mode": "full", "heavy_s": 90, "order": "heavy,pv"}}')
-        self.assertEqual(cfg["busbar_steps"], parts_plan("full", heavy_s=90, order="heavy,pv"))
-        mix = next(s for s in parts_plan("plain", chunks="1,2") if s.name == "mix")
-        self.assertEqual(mix.argv[mix.argv.index("--chunk-min") + 1], "1,2")
-        steps = parts_plan("plain", heavy_s=90, chunks="1,2", gap_ms=50, mm_throttle=3, order="mix,pv,heavy")
-        self.assertEqual([s.name for s in steps], ["mix", "pv", "heavy"])
-        pv, heavy = steps[1:]
-        self.assertEqual((pv.load, pv.argv, pv.load_s), ("hook:pv", (), 0))
-        self.assertEqual(parts_plan("plain", order="pv", hook_s={"pv": 240})[0].load_s, 240)
-        self.assertEqual(heavy.env, {"TT_MM_THROTTLE_PERF": "3"})
-        self.assertGreaterEqual(heavy.load_s, 90)
-        self.assertEqual(parts_plan("plain", mm_throttle=3)[-1].env or {}, {})  # code has no matmul to throttle
-        for bad in (
-            '{"busbar_parts": {"mode": "plain", "nope": 1}}',
-            '{"busbar_parts": {"heavy_s": 9}}',
-            '{"busbar_parts": {"mode": []}}',
-            '{"busbar_parts": "plain", "busbar_steps": [{"name": "a", "quiet_s": 0, "load": "didt", "load_s": 1}]}',
-        ):
-            with self.subTest(bad), self.assertRaises(ValueError):
-                stage_config(bad)
+    def test_a_part_step_names_a_program_and_its_args(self):
         cfg = stage_config(
-            '{"busbar_steps": [{"name": "p", "quiet_s": 0, "load": "part", "load_s": 5, "argv": ["chunk_load.py", "-x"]}]}'
+            '{"busbar_steps": [{"name": "p", "quiet_s": 0, "load": "part", "load_s": 5, "argv": ["fabric_repro.py", "-x"]}]}'
         )
-        self.assertEqual(cfg["busbar_steps"], (Step("p", 0, "part", 5, argv=("chunk_load.py", "-x")),))
+        self.assertEqual(cfg["busbar_steps"], (Step("p", 0, "part", 5, argv=("fabric_repro.py", "-x")),))
+        with self.assertRaises(ValueError):  # the parts plan moved to the caller
+            stage_config('{"busbar_parts": "plain"}')
 
     def test_galaxy_dir_names_the_part_programs(self):
         with tempfile.TemporaryDirectory() as tmp:
-            with self.assertRaises(ValueError):  # its programs are not there
-                stage_config(f'{{"galaxy_dir": "{tmp}", "busbar_parts": "plain"}}')
-            for f in ("ub0_repro.py", "chunk_load.py", "exalens_probe.py"):
-                (Path(tmp) / f).write_text("")
-            with self.assertRaises(ValueError):  # no readback programs
-                stage_config(f'{{"galaxy_dir": "{tmp}"}}')
-            for f in ("chunk_sched.py", "numeric_report.py"):
-                (Path(tmp) / f).write_text("")
-            cfg = stage_config(f'{{"galaxy_dir": "{tmp}", "busbar_parts": "plain"}}')
+            step = '{"name": "p", "quiet_s": 0, "load": "part", "load_s": 5, "argv": ["mine.py"]}'
+            with self.assertRaises(ValueError):  # its program is not there
+                stage_config(f'{{"galaxy_dir": "{tmp}", "busbar_steps": [{step}]}}')
+            (Path(tmp) / "mine.py").write_text("")
+            cfg = stage_config(f'{{"galaxy_dir": "{tmp}", "busbar_steps": [{step}]}}')
             self.assertEqual(cfg["galaxy_dir"], str(Path(tmp).resolve()))
             cwd = os.getcwd()
             try:  # a relative dir is made absolute: the parts run from tt_metal, not from here
@@ -266,33 +238,14 @@ class TestStageConfig(unittest.TestCase):
     def test_bad_parts_are_refused(self):
         part = '{"name": "p", "quiet_s": 0, "load": "%s", "load_s": 5, "argv": %s}'
         for bad in (
-            '{"busbar_parts": "sustained"}',
-            '{"busbar_parts": 3}',
-            '{"busbar_parts": ["plain"]}',
-            '{"busbar_parts": "plain", "busbar_steps": [%s]}' % (part % ("part", '["chunk_load.py"]')),
             '{"busbar_steps": [%s]}' % (part % ("part", "[]")),
             '{"busbar_steps": [%s]}' % (part % ("part", '["no_such.py"]')),
             '{"busbar_steps": [%s]}' % (part % ("part", '["../tiers.py"]')),
-            '{"busbar_steps": [%s]}' % (part % ("part", '["chunk_load.py", 3]')),
-            '{"busbar_steps": [%s]}' % (part % ("didt", '["chunk_load.py"]')),
+            '{"busbar_steps": [%s]}' % (part % ("part", '["fabric_repro.py", 3]')),
+            '{"busbar_steps": [%s]}' % (part % ("didt", '["fabric_repro.py"]')),
         ):
             with self.subTest(bad), self.assertRaises(ValueError):
                 stage_config(bad)
-
-    def test_a_bad_knob_or_order_is_refused(self):
-        for bad in (
-            {"heavy_s": -1},
-            {"chunks": 2},
-            {"chunks": "0"},
-            {"nope": 1},
-            {"order": "qb,qb"},
-            {"order": "a-b"},
-            {"trays": "5"},
-            {"order": "pv", "hook_s": {"PV": 240}},  # a typo would make pv a 0 s step
-            {"hook_s": {"pv": 240}},
-        ):
-            with self.subTest(bad), self.assertRaises(ValueError):
-                parts_plan("plain", **bad)
 
     def test_start_clear_faults_is_a_flag_and_hook_captures_is_gone(self):
         self.assertIs(stage_config('{"start_clear_faults": true}')["start_clear_faults"], True)
@@ -328,20 +281,9 @@ class TestStageConfig(unittest.TestCase):
         phase, cfg = end_open.call_args.args[2], end_open.call_args.args[1]
         self.assertEqual((phase.name, cfg["end_dbi_wall_s"]), ("post_test_reset", 3))
 
-    def test_smoke_calibrates_each_load_part_once_and_other_modes_keep_the_default(self):
-        for mode in ("smoke", "plain", "full"):
-            loads = [st.argv for st in parts_plan(mode) if st.argv and st.argv[0] == "chunk_load.py"]
-            self.assertEqual(len(loads), 2, mode)
-            for argv in loads:
-                if mode == "smoke":
-                    self.assertEqual(argv[argv.index("--calib-reps") + 1], "1")
-                else:
-                    self.assertNotIn("--calib-reps", argv, mode)
-
     def test_smoke_is_derived_from_the_smoke_parts_or_given_directly(self):
-        self.assertTrue(stage_config('{"busbar_parts": {"mode": "smoke", "heavy_s": 5}}')["smoke"])
         self.assertTrue(stage_config('{"smoke": true}')["smoke"])
-        self.assertNotIn("smoke", stage_config('{"busbar_parts": {"mode": "plain"}}'))
+        self.assertNotIn("smoke", stage_config("{}"))
         with self.assertRaises(ValueError):
             stage_config('{"smoke": "yes"}')
 
@@ -568,7 +510,7 @@ class TestStageConfig(unittest.TestCase):
         self.assertEqual(run_busbar.call_args.args[1], (Step("mu", 5, "max_util", 60),))
         with mock.patch.object(diag_runner, "run_busbar") as run_busbar:
             run_weekly()
-        self.assertEqual(run_busbar.call_args.args[1], default_steps(TIERS["weekly"].load_mode))
+        self.assertEqual(run_busbar.call_args.args[1], BUSBAR_STEPS[TIERS["weekly"].load_mode])
 
     def test_live_end_delay_sleeps_end_delay_s(self):
         import diag_runner
@@ -750,17 +692,14 @@ class TestFirmwareReads(unittest.TestCase):
         self.assertEqual([c["name"] for c in report["phases"]["tests"]["checks"]], ["firmware_reads"])
 
 
-class TestBusbarParts(unittest.TestCase):
-    def test_every_loaded_tier_runs_the_galaxy_parts_by_default(self):
-        from tiers import PARTS, parts_plan
-
-        for name, tier in TIERS.items():
-            if not tier.load_mode:
-                continue
-            steps = default_steps(tier.load_mode)
-            self.assertEqual(steps[: len(BUSBAR_STEPS[tier.load_mode])], BUSBAR_STEPS[tier.load_mode])
-            self.assertEqual([s.name for s in steps[-len(PARTS) :]], [f"part_{p}" for p in PARTS], name)
-            self.assertEqual([s.argv for s in steps[-len(PARTS) :]], [s.argv for s in parts_plan(tier.load_mode)])
+class TestBusbarPlan(unittest.TestCase):
+    def test_the_in_tree_plan_is_short_and_runs_in_tree_loads_only(self):
+        plain = BUSBAR_STEPS["plain"]
+        self.assertEqual([s.load for s in plain], ["didt", "max_util", "allgather", "pcie_bw"])
+        self.assertLessEqual(sum(s.quiet_s + s.load_s for s in plain), 300)
+        self.assertEqual([s.name for s in BUSBAR_STEPS["smoke"]], [s.name for s in plain])
+        self.assertTrue(all(s.load_s <= 5 for s in BUSBAR_STEPS["smoke"]))
+        self.assertLessEqual({t.load_mode for t in TIERS.values()} - {None}, set(BUSBAR_STEPS))
 
 
 if __name__ == "__main__":
