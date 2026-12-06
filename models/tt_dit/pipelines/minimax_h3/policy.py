@@ -225,18 +225,21 @@ def policy_anchors(keyframe_anchors: Sequence[str]) -> tuple[str, ...]:
 #: `prompt_keyframes` picks per job.
 PROMPT_KEYFRAMES_ENV = "MINIMAX_H3_PROMPT_KEYFRAMES"
 
-#: The frame jobs whose prompt is text alone when the env is unset, each at one size and every length: per transformer
-#: file (header digest), each `((width, height), anchors, low-res forwards, forwards, refine forwards)` a request asks
-#: for, low-res 0 for one pass. Every other frame job keeps its frames in the prompt. Each was judged against the
-#: frames-in-prompt request from the same noise at 10 s 1344x768 on three seeds (background kept, still-pixel flicker,
-#: fur detail, motion) and at 5 s on one seed; no other length is measured. Mystic 0.25's is listed for its flicker at
-#: 10 s, cut by over 60% on three seeds, though two lines miss there: the background is kept on 1 of 3 seeds (on none
-#: with the frames in the prompt) and the head fur at frame 120 falls 18%. Neither is listed at 768x1344: on a second
-#: picture and two seeds there, Mystic's text-only clip kept less background than its frames-in-prompt clip on both
-#: seeds, and ErosMax's kept half as much and flickered twice as much on one.
-PROMPT_TEXT_ONLY: Mapping[str, tuple[tuple[tuple[int, int], tuple[str, ...], int, int, int], ...]] = {
-    EROS_MAX_V1_TURBO: (((1344, 768), ("first",), 8, 8, 3),),
-    EROS_MAX_V1_TURBO_MYSTIC_025: (((1344, 768), ("first",), 8, 8, 3),),
+#: The frame jobs whose prompt is text alone when the env is unset: per transformer file (header digest), each
+#: `((width, height), seconds, anchors, low-res forwards, forwards, refine forwards)` a request asks for, low-res 0 for
+#: one pass and `seconds` None for every length. Every other frame job keeps its frames in the prompt. Each was judged
+#: against the frames-in-prompt request from the same noise at 10 s 1344x768 on three seeds (background kept,
+#: still-pixel flicker, fur detail, motion), the start-frame jobs at 5 s on one seed too; no other length is measured.
+#: ErosMax's job with a start and a last frame (3 + 1 forwards, Euler) is level with its frames-in-prompt clip there
+#: (background kept, last frame within 0.2 dB) with 23% less flicker on the fur, and is listed at that length alone.
+#: Mystic 0.25's is listed for its flicker at 10 s, cut by over 60% on three seeds, though two lines miss there: the
+#: background is kept on 1 of 3 seeds (on none with the frames in the prompt) and the head fur at frame 120 falls 18%.
+#: Neither start-frame job is listed at 768x1344: on a second picture and two seeds there, Mystic's text-only clip
+#: kept less background than its frames-in-prompt clip on both seeds, and ErosMax's kept half as much and flickered
+#: twice as much on one.
+PROMPT_TEXT_ONLY: Mapping[str, tuple[tuple[tuple[int, int], int | None, tuple[str, ...], int, int, int], ...]] = {
+    EROS_MAX_V1_TURBO: (((1344, 768), None, ("first",), 8, 8, 3), ((1344, 768), 10, ("first", "last"), 3, 3, 1)),
+    EROS_MAX_V1_TURBO_MYSTIC_025: (((1344, 768), None, ("first",), 8, 8, 3),),
 }
 
 
@@ -246,17 +249,23 @@ def prompt_keyframes(
     keyframe_anchors: Sequence[str],
     recipe: tuple[int, int, int],
     size: tuple[int, int],
+    num_latent_frames: int,
 ) -> bool:
     """Whether a frame job's prompt encode sees its keyframes: what `MINIMAX_H3_PROMPT_KEYFRAMES` says, else yes
-    unless `PROMPT_TEXT_ONLY` lists `size` (width, height), the job's anchors and `recipe` for `weights`. `recipe` is
-    the forwards the request asks for (low-res first pass, whole request, refine pass), so a shape whose first pass
-    cannot run follows its request."""
+    unless `PROMPT_TEXT_ONLY` lists `size` (width, height), the clip's length, the job's anchors and `recipe` for
+    `weights`. `recipe` is the forwards the request asks for (low-res first pass, whole request, refine pass), so a
+    shape whose first pass cannot run follows its request."""
     asked = env.get(PROMPT_KEYFRAMES_ENV)
     if asked is not None:
         if asked not in ("0", "1"):
             raise ValueError(f"{PROMPT_KEYFRAMES_ENV} is '0' or '1', got {asked!r}")
         return asked == "1"
-    return (size, policy_anchors(keyframe_anchors), *recipe) not in PROMPT_TEXT_ONLY.get(weights, ())
+    job = (size, policy_anchors(keyframe_anchors), *recipe)
+    return not any(
+        (listed_size, *listed) == job
+        and (seconds is None or video_latent_num_frames(get_num_frames(seconds)) == num_latent_frames)
+        for listed_size, seconds, *listed in PROMPT_TEXT_ONLY.get(weights, ())
+    )
 
 
 def sol_ref_job_kind(reference_kinds: Sequence[str] | None, keyframe_anchors: Sequence[str]) -> str:

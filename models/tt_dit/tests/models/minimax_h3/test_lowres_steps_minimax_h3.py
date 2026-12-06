@@ -449,10 +449,15 @@ def _asks(lowres, refine):
         ({"env": _asks(8, 2)}, False),
         ({"env": _asks(8, 0)}, False),
         ({"forwards": 4, "env": {}}, False),  # one pass
-        # A start and a last frame, and every other file.
+        # A start and a last frame: 3 + 1 forwards at 10 s 1344x768 alone.
+        ({"last_frame": True, "forwards": 3, "env": _asks(3, 1)}, True),
+        ({"last_frame": True, "forwards": 3, "env": _asks(3, 1), "seconds": 5}, False),
+        ({"last_frame": True, "forwards": 3, "env": _asks(3, 1), "seconds": 15}, False),
+        ({"last_frame": True, "forwards": 3, "env": {PROMPT_KEYFRAMES_ENV: "1"} | _asks(3, 1)}, False),
+        ({"last_frame": True, "forwards": 3, "env": _asks(3, 1), "size": (768, 1344)}, False),
         ({"last_frame": True}, False),
-        ({"last_frame": True, "forwards": 3, "env": _asks(3, 1)}, False),
-        ({"last_frame": True, "forwards": 4, "env": {}}, False),
+        ({"last_frame": True, "forwards": 4, "env": {}}, False),  # one pass
+        ({"forwards": 3, "env": _asks(3, 1)}, False),  # a start frame alone
         # Mystic 0.25 on v1t, the same job.
         ({"weights": EROS_MAX_V1_TURBO_MYSTIC_025}, True),
         ({"weights": EROS_MAX_V1_TURBO_MYSTIC_025, "seconds": 5}, True),
@@ -460,6 +465,7 @@ def _asks(lowres, refine):
         ({"weights": EROS_MAX_V1_TURBO_MYSTIC_025, "size": (768, 1344)}, False),
         ({"weights": EROS_MAX_V1_TURBO_MYSTIC_025, "forwards": 4, "env": _asks(4, 3)}, False),
         ({"weights": EROS_MAX_V1_TURBO_MYSTIC_025, "last_frame": True}, False),
+        ({"weights": EROS_MAX_V1_TURBO_MYSTIC_025, "last_frame": True, "forwards": 3, "env": _asks(3, 1)}, False),
         ({"weights": EROS_MAX_BETA7_FIX1}, False),
         ({"weights": None}, False),
     ],
