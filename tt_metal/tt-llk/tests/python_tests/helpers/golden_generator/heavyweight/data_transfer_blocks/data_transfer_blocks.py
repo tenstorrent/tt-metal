@@ -16,7 +16,7 @@ architecture is a set of those units passed in here.
 See `README.md` for what each block models and why.
 """
 
-from typing import FrozenSet, Optional, Tuple, Union
+from typing import FrozenSet, Optional, Sequence, Tuple, Union
 
 import torch
 from helpers.chip_architecture import ChipArchitecture
@@ -273,9 +273,14 @@ class DataTransferBlocks:
         """Whether a multiply on `in_format` decomposes into fidelity phases."""
         return self.arch.fpu.models_fidelity(in_format)
 
-    def fpu_phases(self, math_fidelity: MathFidelity) -> range:
+    def fpu_phases(
+        self,
+        math_fidelity: MathFidelity,
+        srcA_format: Optional[DataFormat] = None,
+        srcB_format: Optional[DataFormat] = None,
+    ) -> Sequence[int]:
         """The phase indices a multiply at `math_fidelity` runs."""
-        return self.arch.fpu.phases(math_fidelity)
+        return self.arch.fpu.phases(math_fidelity, srcA_format, srcB_format)
 
     def fpu_operand_halves(
         self, srcA: torch.Tensor, srcB: torch.Tensor, phase: int
