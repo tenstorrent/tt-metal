@@ -33,6 +33,9 @@ CB_OUT = 16
 
 SEM_A = 0
 SEM_B = 1
+# Relay mode only: count of the second half of the B strip, and the source word of a sender's count.
+SEM_B_ALT = 2
+SEM_B_STAGING = 3
 
 # L1 left for circular buffers once kernels, stacks and firmware are placed.
 L1_CB_BUDGET_BYTES = 1200 * 1024
@@ -99,6 +102,18 @@ class R16Plan:
     @property
     def reuse(self):
         return self.block == (2, 2)
+
+    @property
+    def relay(self):
+        """Regions 2 tiles tall and 8 wide: the B strip is 4x the A strip.
+
+        One multicast per NoC is all a core can take in, so B on one NoC limits such a region.
+        In relay mode B is sharded in two halves per region column, with one sender on each NoC,
+        and A is passed core to core along the row by unicast writes.
+        """
+        return (
+            self.r_dim == 1 and self.p_dim == 4 and self.col_blocks == 1 and self.regions_x >= 2 and self.regions_y >= 2
+        )
 
     @property
     def src_rows_per_mvmul(self):
@@ -196,20 +211,51 @@ def _core_layout(plan, grid_x):
     return [(i % grid_x, i // grid_x) for i in range(plan.num_cores)]
 
 
-def input_memory_configs(device, m, n, k, max_cores=None, fp32_dest_acc_en=False):
+def _owners(plan):
+    """Cores holding the A strips (one per region row) and the B strips (one per region column)."""
+    return [(0, u) for u in range(plan.regions_y)], [(v, 0) for v in range(plan.regions_x)]
+
+
+def _relay_owners(plan):
+    """Relay mode: A strip owners, and B half-strip owners in shard order (two per region column).
+
+    B halves sit at the two ends of their column: the first half on row 0, sent on NoC 1, the
+    second on the last row, sent on NoC 0. A sender's NoC is tied up by its multicast, so the last
+    row passes A along on NoC 1 and every other row on NoC 0, each in that NoC's own direction;
+    the chain of the last row therefore starts at the other end.
+    """
+    last = plan.regions_y - 1
+    a_cores = [(0, u) for u in range(last)] + [(plan.regions_x - 1, last)]
+    b_cores = [(v, y) for v in range(plan.regions_x) for y in (0, last)]
+    return a_cores, b_cores
+
+
+def input_memory_configs(device, m, n, k, max_cores=None, fp32_dest_acc_en=False, relay=False):
     """L1 memory configs that put every operand strip on its multicast sender, or None.
 
-    With these configs no operand tile is read before it is multicast. They exist when the
-    regions fill whole grid rows: A strips then sit on grid column 0 and B strips on grid row 0.
+    With these configs no operand tile is read before it is sent. They exist when the regions
+    fill whole grid rows: A strips then sit on grid column 0 and B strips on grid row 0.
+
+    relay asks for the relay placement instead (see R16Plan.relay and _relay_owners); r16_matmul
+    runs in relay mode when it is given tensors placed that way. None if the plan cannot relay.
     """
     grid = device.compute_with_storage_grid_size()
     plan = make_plan(m, n, k, min(max_cores or grid.x * grid.y, grid.x * grid.y), grid.x, fp32_dest_acc_en)
     if plan.regions_x != grid.x and plan.regions_y != 1:
         return None
-    a_grid = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, plan.regions_y - 1))])
-    b_grid = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(plan.regions_x - 1, 0))])
+    if relay and not plan.relay:
+        return None
+    if relay:
+        # Shards follow the order of the core list.
+        a_grid, b_grid = (
+            ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(*core), ttnn.CoreCoord(*core)) for core in cores])
+            for cores in _relay_owners(plan)
+        )
+    else:
+        a_grid = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, plan.regions_y - 1))])
+        b_grid = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(plan.regions_x - 1, 0))])
     a_shard = [plan.region_rows * TILE_DIM, k]
-    b_shard = [k, plan.region_cols * TILE_DIM]
+    b_shard = [k, plan.region_cols * TILE_DIM // (2 if relay else 1)]
     row_major = ttnn.ShardOrientation.ROW_MAJOR
     return (
         ttnn.MemoryConfig(
@@ -302,6 +348,41 @@ def _strip_args(device, groups, noc, owners):
     return args
 
 
+def _relay_args(device, plan):
+    """Per-core strip arguments in relay mode, in the layout _strip_args gives.
+
+    A: [has next core, owns the strip, 0, next core x, y, 0, 0].
+    B: [sends a half, 1, cores of the column, column rectangle as its NoC wants it].
+    """
+    last = plan.regions_y - 1
+    a_cores, b_cores = _relay_owners(plan)
+    a_args, b_args = {}, {}
+    for y in range(plan.regions_y):
+        # The chain follows its NoC: x upwards on NoC 0, downwards on NoC 1.
+        chain = [(x, y) for x in range(plan.regions_x)]
+        if y == last:
+            chain.reverse()
+        assert chain[0] == a_cores[y]
+        for core, after in zip(chain, chain[1:] + [None]):
+            there = device.worker_core_from_logical_core(ttnn.CoreCoord(*after)) if after else None
+            a_args[core] = [
+                int(after is not None),
+                int(core == chain[0]),
+                0,
+                *((there.x, there.y) if after else (0, 0)),
+                0,
+                0,
+            ]
+    for x in range(plan.regions_x):
+        p_lo = device.worker_core_from_logical_core(ttnn.CoreCoord(x, 0))
+        p_hi = device.worker_core_from_logical_core(ttnn.CoreCoord(x, last))
+        for y in range(plan.regions_y):
+            # NoC 1, used by all rows but the last, takes its rectangle end-first.
+            bounds = [p_lo.x, p_lo.y, p_hi.x, p_hi.y] if y == last else [p_hi.x, p_hi.y, p_lo.x, p_lo.y]
+            b_args[(x, y)] = [int((x, y) in b_cores), 1, plan.regions_y, *bounds]
+    return a_args, b_args
+
+
 def build_program(a, b, c, plan, math_fidelity, device, preload=False, max_cores=None):
     """Build the ProgramDescriptor.
 
@@ -317,8 +398,10 @@ def build_program(a, b, c, plan, math_fidelity, device, preload=False, max_cores
     m, n, k = plan.mt * TILE_DIM, plan.nt * TILE_DIM, plan.kt * TILE_DIM
     fp32 = plan.fp32_dest_acc_en
     sharded = input_memory_configs(device, m, n, k, max_cores, fp32) or (None, None)
-    a_owners = _strip_owners(a, sharded[0], [(0, u) for u in range(plan.regions_y)])
-    b_owners = _strip_owners(b, sharded[1], [(v, 0) for v in range(plan.regions_x)])
+    relayed = input_memory_configs(device, m, n, k, max_cores, fp32, relay=True)
+    relay = relayed is not None and (a.memory_config(), b.memory_config()) == relayed
+    a_owners = _strip_owners(a, sharded[0], _owners(plan)[0])
+    b_owners = _strip_owners(b, sharded[1], _owners(plan)[1])
     out_config = output_memory_config(device, m, n, k, max_cores, fp32)
     out_in_place = out_config is not None and c.memory_config() == out_config
     out_defines = [("R16_OUT_IN_PLACE", "1")] if out_in_place else []
@@ -326,57 +409,90 @@ def build_program(a, b, c, plan, math_fidelity, device, preload=False, max_cores
         plan = replace(plan, a_chunk_kt=_chunk_kt(plan.kt, ROW_PAIR_TILES * plan.g_dim, OWNED_CHUNK_TILES))
     if b_owners:
         plan = replace(plan, b_chunk_kt=_chunk_kt(plan.kt, COMBO_COL_TILES * plan.c_dim, OWNED_CHUNK_TILES))
-    a_mcast = _strip_args(device, a_groups, ttnn.NOC.NOC_0, a_owners)
-    b_mcast = _strip_args(device, b_groups, ttnn.NOC.NOC_1, b_owners)
+    if relay:
+        plan = replace(plan, a_chunk_kt=1, b_chunk_kt=1)
+        a_mcast, b_mcast = _relay_args(device, plan)
+    else:
+        a_mcast = _strip_args(device, a_groups, ttnn.NOC.NOC_0, a_owners)
+        b_mcast = _strip_args(device, b_groups, ttnn.NOC.NOC_1, b_owners)
 
-    a_rt = ttnn.RuntimeArgs()
-    b_rt = ttnn.RuntimeArgs()
+    a_rt, b_rt = {}, {}
     compute_rt = ttnn.RuntimeArgs()
     for i, (x, y) in enumerate(coords):
         row0 = (i // plan.regions_x) * plan.region_rows
         col0 = (i % plan.regions_x) * plan.region_cols
-        a_rt[x][y] = [a.buffer_address(), row0, *a_mcast[(x, y)]]
-        b_rt[x][y] = [b.buffer_address(), col0, *b_mcast[(x, y)], c.buffer_address(), row0]
+        a_rt[(x, y)] = [a.buffer_address(), row0, *a_mcast[(x, y)]]
+        b_rt[(x, y)] = [b.buffer_address(), col0, *b_mcast[(x, y)], c.buffer_address(), row0]
         # A core that owns a strip computes from the tensor in place: [A strip address, B strip address].
-        owns_a = a_mcast[(x, y)][:2] == [1, 1]
-        owns_b = b_mcast[(x, y)][:2] == [1, 1]
+        # In relay mode the first core of a chain owns A, and every core, senders too, gets B in its CB.
+        owns_a = a_mcast[(x, y)][1] == 1 if relay else a_mcast[(x, y)][:2] == [1, 1]
+        owns_b = b_mcast[(x, y)][:2] == [1, 1] and not relay
         compute_rt[x][y] = [a.buffer_address() if owns_a else 0, b.buffer_address() if owns_b else 0]
 
-    a_ct = [CB_A, SEM_A, plan.kt, plan.row_blocks, plan.g_dim, plan.a_chunk_kt]
+    a_ct = [CB_A, SEM_A, plan.kt, plan.row_blocks, plan.g_dim, plan.a_chunk_kt, int(relay)]
     a_ct.extend(ttnn.TensorAccessorArgs(a).get_compile_time_args())
-    b_ct = [
-        CB_B,
-        CB_OUT,
-        SEM_B,
-        plan.kt,
-        plan.row_blocks,
-        plan.col_blocks,
-        plan.g_dim,
-        plan.c_dim,
-        plan.b_chunk_kt,
-        plan.nt,
-    ]
-    b_ct.extend(ttnn.TensorAccessorArgs(b).get_compile_time_args())
-    b_ct.extend(ttnn.TensorAccessorArgs(c).get_compile_time_args())
 
-    kernels = [
+    def b_ct(relay_half):
+        args = [
+            CB_B,
+            CB_OUT,
+            SEM_B,
+            plan.kt,
+            plan.row_blocks,
+            plan.col_blocks,
+            plan.g_dim,
+            plan.c_dim,
+            plan.b_chunk_kt,
+            plan.nt,
+            relay_half,
+            SEM_B_ALT,
+            SEM_B_STAGING,
+        ]
+        args.extend(ttnn.TensorAccessorArgs(b).get_compile_time_args())
+        args.extend(ttnn.TensorAccessorArgs(c).get_compile_time_args())
+        return args
+
+    def mover(source, processor, noc, where, compile_time_args, runtime_args, defines=()):
+        """One data-movement kernel on the cores (x, y) for which where(x, y) holds."""
+        on = [core for core in coords if where(*core)]
+        on_args = ttnn.RuntimeArgs()
+        for x, y in on:
+            on_args[x][y] = runtime_args[(x, y)]
+        return ttnn.KernelDescriptor(
+            kernel_source=f"{KERNEL_DIR}/{source}",
+            core_ranges=ttnn.CoreRangeSet(
+                [ttnn.CoreRange(ttnn.CoreCoord(*core), ttnn.CoreCoord(*core)) for core in on]
+            ),
+            compile_time_args=compile_time_args,
+            defines=list(defines),
+            runtime_args=on_args,
+            config=ttnn.DataMovementConfigDescriptor(processor=processor, noc=noc),
+        )
+
+    ncrisc, brisc = ttnn.DataMovementProcessor.RISCV_1, ttnn.DataMovementProcessor.RISCV_0
+    noc0, noc1 = ttnn.NOC.NOC_0, ttnn.NOC.NOC_1
+    everywhere = lambda x, y: True
+    if relay:
+        # See _relay_owners: the last row sends its B half on NoC 0 and passes A along on NoC 1.
+        last = plan.regions_y - 1
+        last_row = lambda x, y: y == last
+        other_rows = lambda x, y: y != last
+        movers = [
+            mover("r16_reader_a.cpp", ncrisc, noc0, other_rows, a_ct, a_rt),
+            mover("r16_reader_a.cpp", ncrisc, noc1, last_row, a_ct, a_rt),
+            mover("r16_reader_b_writer.cpp", brisc, noc1, other_rows, b_ct(1), b_rt, out_defines),
+            mover("r16_reader_b_writer.cpp", brisc, noc0, last_row, b_ct(2), b_rt, out_defines),
+        ]
+    else:
         # A strip on NCRISC over NoC 0; B strip and the output on BRISC over NoC 1, so the two
         # operand streams of a core never share a link.
-        ttnn.KernelDescriptor(
-            kernel_source=f"{KERNEL_DIR}/r16_reader_a.cpp",
-            core_ranges=cores,
-            compile_time_args=a_ct,
-            runtime_args=a_rt,
-            config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_0),
-        ),
-        ttnn.KernelDescriptor(
-            kernel_source=f"{KERNEL_DIR}/r16_reader_b_writer.cpp",
-            core_ranges=cores,
-            compile_time_args=b_ct,
-            defines=out_defines,
-            runtime_args=b_rt,
-            config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_1),
-        ),
+        movers = [
+            mover("r16_reader_a.cpp", ncrisc, noc0, everywhere, a_ct, a_rt),
+            mover("r16_reader_b_writer.cpp", brisc, noc1, everywhere, b_ct(0), b_rt, out_defines),
+        ]
+
+    kernels = [
+        *movers,
         ttnn.KernelDescriptor(
             kernel_source=f"{KERNEL_DIR}/r16_compute.cpp",
             core_ranges=cores,
@@ -413,7 +529,8 @@ def build_program(a, b, c, plan, math_fidelity, device, preload=False, max_cores
         if out_in_place
         else _cb(CB_OUT, TILES_PER_COMBO * plan.g_dim * plan.c_dim, cores),
     ]
-    semaphores = [ttnn.SemaphoreDescriptor(id=sem, core_ranges=cores, initial_value=0) for sem in (SEM_A, SEM_B)]
+    semaphore_ids = (SEM_A, SEM_B, SEM_B_ALT, SEM_B_STAGING) if relay else (SEM_A, SEM_B)
+    semaphores = [ttnn.SemaphoreDescriptor(id=sem, core_ranges=cores, initial_value=0) for sem in semaphore_ids]
     return ttnn.ProgramDescriptor(kernels=kernels, semaphores=semaphores, cbs=cbs)
 
 

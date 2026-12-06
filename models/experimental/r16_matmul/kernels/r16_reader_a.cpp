@@ -17,7 +17,9 @@ void kernel_main() {
     constexpr uint32_t row_blocks = get_compile_time_arg_val(3);
     constexpr uint32_t g_dim = get_compile_time_arg_val(4);
     constexpr uint32_t chunk_kt = get_compile_time_arg_val(5);
-    constexpr auto a_args = TensorAccessorArgs<6>();
+    // Relay mode: the strip is passed core to core along the row. See r16_strip.hpp.
+    constexpr bool relay = get_compile_time_arg_val(6) != 0;
+    constexpr auto a_args = TensorAccessorArgs<7>();
 
     constexpr uint32_t rows_per_block = 2 * g_dim;
     constexpr uint32_t chunks_per_block = kt_dim / chunk_kt;
@@ -34,8 +36,12 @@ void kernel_main() {
         const uint32_t row = rows_per_block * (chunk / chunks_per_block) + piece;
         return row * kt_dim + (chunk % chunks_per_block) * chunk_kt;
     };
-    // A is M x K, so its tile rows are kt_dim pages long, like the strip's.
-    r16_move_strip(a_args, args, shape, piece_offset, [&](uint32_t chunk, uint32_t piece, uint32_t t) {
-        return args.first_tile * kt_dim + piece_offset(chunk, piece) + t;
-    });
+    if constexpr (relay) {
+        r16_chain_strip(args, shape, piece_offset);
+    } else {
+        // A is M x K, so its tile rows are kt_dim pages long, like the strip's.
+        r16_move_strip(a_args, args, shape, piece_offset, [&](uint32_t chunk, uint32_t piece, uint32_t t) {
+            return args.first_tile * kt_dim + piece_offset(chunk, piece) + t;
+        });
+    }
 }

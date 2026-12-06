@@ -142,3 +142,136 @@ inline void r16_move_strip(
     }
     noc_async_write_barrier();
 }
+
+// Relay mode, for regions much wider than tall: the B strip is several times the A strip and one
+// multicast stream per NoC is all a core can take in (a second one on the same NoC would meet
+// the first at every core, on the only multicast virtual channel kernels have).
+//   - B travels as two halves, each multicast down the column by its own sender on its own NoC.
+//   - A, the small strip, is passed core to core along the row by unicast writes, which use
+//     another virtual channel class and interleave with the multicast at each core.
+
+// One half of a strip that is multicast in two halves. The sender is part of its own rectangle
+// (loopback), so every core ends up with the whole strip in its CB, in strip order.
+// A chunk counts as arrived when both halves have delivered it.
+//
+// dest_offset(chunk, piece)   -> tile offset of the piece within the strip
+// source_offset(chunk, piece) -> tile offset of the piece within the sender's shard
+template <typename DestOffset, typename SourceOffset>
+inline void r16_move_split_strip(
+    const R16StripArgs& args,
+    const R16StripShape& shape,
+    uint32_t half,
+    uint32_t other_semaphore_id,
+    uint32_t staging_semaphore_id,
+    DestOffset dest_offset,
+    SourceOffset source_offset) {
+    const uint32_t tile_bytes = get_tile_size(shape.cb);
+    const uint32_t piece_bytes = shape.tiles_per_piece * tile_bytes;
+    const uint32_t tiles_per_chunk = 2 * shape.pieces * shape.tiles_per_piece;
+    const uint32_t strip_addr = get_write_ptr(shape.cb);
+    volatile tt_l1_ptr uint32_t* counts[2] = {
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(shape.semaphore_id)),
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(other_semaphore_id)),
+    };
+
+    uint32_t pushed = 0;
+    auto push_arrived = [&](bool wait) {
+        while (pushed < shape.num_chunks) {
+            if (wait) {
+                noc_semaphore_wait_min(counts[0], pushed + 1);
+                noc_semaphore_wait_min(counts[1], pushed + 1);
+            } else if (*counts[0] <= pushed || *counts[1] <= pushed) {
+                return;
+            }
+            cb_push_back(shape.cb, tiles_per_chunk);
+            ++pushed;
+        }
+    };
+
+    if (args.is_sender) {
+        auto mcast_addr = [&](uint32_t l1_addr) {
+            return get_noc_multicast_addr(args.x_start, args.y_start, args.x_end, args.y_end, l1_addr);
+        };
+        // The count's source must be in L1 and must not be the word it lands in on this core.
+        volatile tt_l1_ptr uint32_t* staging =
+            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(staging_semaphore_id));
+        const uint32_t count_addr = reinterpret_cast<uint32_t>(counts[half]);
+        for (uint32_t chunk = 0; chunk < shape.num_chunks; ++chunk) {
+            for (uint32_t p = 0; p < shape.pieces; ++p) {
+                noc_async_write_multicast_loopback_src(
+                    args.tensor_addr + source_offset(chunk, p) * tile_bytes,
+                    mcast_addr(strip_addr + dest_offset(chunk, p) * tile_bytes),
+                    piece_bytes,
+                    args.num_dests,
+                    true);
+            }
+            // Bookkeeping goes here, while the data is on its way: the count has to wait for it anyway.
+            push_arrived(false);
+            noc_semaphore_set(staging, chunk + 1);
+            noc_async_write_multicast_loopback_src(
+                reinterpret_cast<uint32_t>(staging),
+                mcast_addr(count_addr),
+                sizeof(uint32_t),
+                args.num_dests,
+                chunk + 1 < shape.num_chunks);
+        }
+    }
+    push_arrived(true);
+    noc_async_write_barrier();
+}
+
+// A strip passed along a chain of cores. The first core owns the strip and computes from it in
+// place; every other core receives a chunk, passes it on, then hands it to compute.
+// In args, is_sender says there is a next core and x_start, y_start are its NoC coordinates.
+//
+// A hop costs the time to resend a chunk, so the calls are kept short: one destination and one
+// packet size are set up once, and the count goes out as an inline write, which carries its
+// value in the command and needs no source word. Requests of one NIU on one virtual channel
+// leave in the order they were issued, so the count still follows its data.
+template <typename PieceOffset>
+inline void r16_chain_strip(const R16StripArgs& args, const R16StripShape& shape, PieceOffset piece_offset) {
+    const uint32_t tile_bytes = get_tile_size(shape.cb);
+    const uint32_t piece_bytes = shape.tiles_per_piece * tile_bytes;
+    const uint32_t tiles_per_chunk = shape.pieces * shape.tiles_per_piece;
+    const uint32_t strip_addr = get_write_ptr(shape.cb);
+    volatile tt_l1_ptr uint32_t* count =
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(shape.semaphore_id));
+
+    if (args.is_sender) {
+        const uint64_t next_core = get_noc_addr(args.x_start, args.y_start, 0);
+        noc_async_write_one_packet_set_state(next_core, piece_bytes);
+        noc_inline_dw_write_set_state(next_core | reinterpret_cast<uint32_t>(count));
+    }
+    auto pass_on_data = [&](uint32_t chunk, uint32_t source_addr) {
+        for (uint32_t p = 0; p < shape.pieces; ++p) {
+            const uint32_t offset = piece_offset(chunk, p) * tile_bytes;
+            noc_async_write_one_packet_with_state(source_addr + offset, strip_addr + offset);
+        }
+    };
+    auto pass_on_count = [&](uint32_t chunk) {
+        // Template arguments: keep the address, count the request, not posted, new value.
+        noc_inline_dw_write_with_state<false, true, false, false, true>(chunk + 1);
+    };
+
+    if (args.source_is_local) {
+        cb_push_back(shape.cb, shape.num_chunks * tiles_per_chunk);
+        for (uint32_t chunk = 0; args.is_sender && chunk < shape.num_chunks; ++chunk) {
+            pass_on_data(chunk, args.tensor_addr);
+            pass_on_count(chunk);
+        }
+    } else {
+        for (uint32_t chunk = 0; chunk < shape.num_chunks; ++chunk) {
+            noc_semaphore_wait_min(count, chunk + 1);
+            // Pass on first: the cores further along the chain are the last to start. This core's
+            // own bookkeeping fits in while the data is on its way.
+            if (args.is_sender) {
+                pass_on_data(chunk, strip_addr);
+            }
+            cb_push_back(shape.cb, tiles_per_chunk);
+            if (args.is_sender) {
+                pass_on_count(chunk);
+            }
+        }
+    }
+    noc_async_write_barrier();
+}

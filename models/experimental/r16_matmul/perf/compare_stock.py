@@ -167,6 +167,17 @@ def r16_candidates(device, a, b, fidelity, fp32, dtypes):
         yield "L1 sharded", lambda: r16_matmul(
             a_l1, b_l1, math_fidelity=fidelity, fp32_dest_acc_en=fp32, memory_config=out_config
         )
+    relayed = input_memory_configs(device, m, n, k, None, fp32, relay=True)
+    if relayed is not None:
+        # Both placements of the operands do not fit in L1 together.
+        if configs is not None:
+            a_l1.deallocate()
+            b_l1.deallocate()
+        a_relay, b_relay = to_device(device, a, relayed[0], dtypes[0]), to_device(device, b, relayed[1], dtypes[1])
+        out_config = output_memory_config(device, m, n, k, None, fp32)
+        yield "L1 sharded, relay", lambda: r16_matmul(
+            a_relay, b_relay, math_fidelity=fidelity, fp32_dest_acc_en=fp32, memory_config=out_config
+        )
 
 
 def run_case(device, m, n, k, fidelity_name, runs, quick, verbose, fp32, bfp8):

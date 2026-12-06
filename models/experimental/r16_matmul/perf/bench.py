@@ -98,14 +98,14 @@ def summarize(run, flops, freq_mhz):
     }
 
 
-def run_case(device, m, n, k, fidelity_name, mem, runs, max_cores, with_stock, preload, fp32, bfp8):
+def run_case(device, m, n, k, fidelity_name, mem, runs, max_cores, with_stock, preload, fp32, bfp8, relay):
     """Run one case. Returns the record that report() needs once the profiler log exists."""
     fidelity = getattr(ttnn.MathFidelity, fidelity_name)
     mem_config = ttnn.L1_MEMORY_CONFIG if mem == "l1" else ttnn.DRAM_MEMORY_CONFIG
     a_config = b_config = mem_config
     out_config = mem_config
     if mem in ("sharded", "sharded-in"):
-        a_config, b_config = input_memory_configs(device, m, n, k, max_cores, fp32)
+        a_config, b_config = input_memory_configs(device, m, n, k, max_cores, fp32, relay)
         mem_config = ttnn.DRAM_MEMORY_CONFIG
         out_config = output_memory_config(device, m, n, k, max_cores, fp32) if mem == "sharded" else mem_config
     grid = device.compute_with_storage_grid_size()
@@ -229,6 +229,7 @@ def main():
     parser.add_argument("--breakdown", action="store_true", help="print per-RISC zone timing of the last R16 run")
     parser.add_argument("--fp32", action="store_true", help="accumulate in float32 Dst (both ops)")
     parser.add_argument("--bfp8", choices=("", "a", "b", "ab"), default="", help="operands given as bfloat8_b")
+    parser.add_argument("--relay", action="store_true", help="relay placement of the inputs (narrow regions)")
     args = parser.parse_args()
     if os.environ.get("TT_METAL_DEVICE_PROFILER") != "1":
         raise SystemExit("set TT_METAL_DEVICE_PROFILER=1")
@@ -253,6 +254,7 @@ def main():
                     args.preload,
                     args.fp32,
                     args.bfp8,
+                    args.relay,
                 )
             )
     finally:

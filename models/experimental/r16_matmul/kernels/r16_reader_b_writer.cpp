@@ -25,33 +25,62 @@ void kernel_main() {
     };
     constexpr uint32_t chunk_kt = get_compile_time_arg_val(8);
     constexpr uint32_t n_cols = get_compile_time_arg_val(9);
-    constexpr auto b_args = TensorAccessorArgs<10>();
-
-    // The strip goes out column block by column block, the order compute consumes it in: the
-    // first Dst blocks then wait only for the columns they use.
-    constexpr uint32_t strip_cols = grid.region_cols();
-    constexpr uint32_t block_cols = 2 * grid.c_dim;
-    constexpr uint32_t chunks_per_block = kt_dim / chunk_kt;
-    constexpr R16StripShape shape{
-        .cb = cb_b,
-        .num_chunks = grid.col_blocks * chunks_per_block,
-        .pieces = chunk_kt,
-        .tiles_per_piece = block_cols,
-        .semaphore_id = semaphore_id,
-    };
+    // Relay mode: 0 is off; 1 + h means the strip travels as two halves and a sender here sends
+    // half h. See r16_strip.hpp.
+    constexpr uint32_t relay_half = get_compile_time_arg_val(10);
+    constexpr uint32_t alt_semaphore_id = get_compile_time_arg_val(11);
+    constexpr uint32_t staging_semaphore_id = get_compile_time_arg_val(12);
+    constexpr auto b_args = TensorAccessorArgs<13>();
+    // The halves are halves of one column block: compute then waits for both, chunk by chunk.
+    static_assert(relay_half == 0 || grid.col_blocks == 1);
 
     const R16StripArgs args(0);
 
-    auto k_tile = [](uint32_t chunk, uint32_t piece) { return (chunk % chunks_per_block) * chunk_kt + piece; };
-    auto first_col = [](uint32_t chunk) { return (chunk / chunks_per_block) * block_cols; };
-    r16_move_strip(
-        b_args,
-        args,
-        shape,
-        [&](uint32_t chunk, uint32_t piece) { return k_tile(chunk, piece) * strip_cols + first_col(chunk); },
-        [&](uint32_t chunk, uint32_t piece, uint32_t t) {
-            return k_tile(chunk, piece) * n_cols + args.first_tile + first_col(chunk) + t;
-        });
+    if constexpr (relay_half != 0) {
+        constexpr uint32_t half = relay_half - 1;
+        constexpr uint32_t strip_cols = grid.region_cols();
+        constexpr uint32_t half_cols = strip_cols / 2;
+        constexpr R16StripShape shape{
+            .cb = cb_b,
+            .num_chunks = kt_dim / chunk_kt,
+            .pieces = chunk_kt,
+            .tiles_per_piece = half_cols,
+            .semaphore_id = semaphore_id,
+        };
+        // A sender's shard is its half alone: [k tile][half_cols column tiles].
+        r16_move_split_strip(
+            args,
+            shape,
+            half,
+            alt_semaphore_id,
+            staging_semaphore_id,
+            [](uint32_t chunk, uint32_t piece) { return (chunk * chunk_kt + piece) * strip_cols + half * half_cols; },
+            [](uint32_t chunk, uint32_t piece) { return (chunk * chunk_kt + piece) * half_cols; });
+    } else {
+        // The strip goes out column block by column block, the order compute consumes it in: the
+        // first Dst blocks then wait only for the columns they use.
+        constexpr uint32_t strip_cols = grid.region_cols();
+        constexpr uint32_t block_cols = 2 * grid.c_dim;
+        constexpr uint32_t chunks_per_block = kt_dim / chunk_kt;
+        constexpr R16StripShape shape{
+            .cb = cb_b,
+            .num_chunks = grid.col_blocks * chunks_per_block,
+            .pieces = chunk_kt,
+            .tiles_per_piece = block_cols,
+            .semaphore_id = semaphore_id,
+        };
+
+        auto k_tile = [](uint32_t chunk, uint32_t piece) { return (chunk % chunks_per_block) * chunk_kt + piece; };
+        auto first_col = [](uint32_t chunk) { return (chunk / chunks_per_block) * block_cols; };
+        r16_move_strip(
+            b_args,
+            args,
+            shape,
+            [&](uint32_t chunk, uint32_t piece) { return k_tile(chunk, piece) * strip_cols + first_col(chunk); },
+            [&](uint32_t chunk, uint32_t piece, uint32_t t) {
+                return k_tile(chunk, piece) * n_cols + args.first_tile + first_col(chunk) + t;
+            });
+    }
 
 #ifndef R16_OUT_IN_PLACE
     constexpr auto c_args = TensorAccessorArgs<decltype(b_args)::next_compile_time_args_offset()>();

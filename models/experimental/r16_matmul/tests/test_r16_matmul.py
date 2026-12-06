@@ -183,6 +183,51 @@ def test_bfp8_operands(device, m, n, k, max_cores, placement, bfp8, fidelity):
     assert _worst_tile_pcc(out.float(), ref) > PCC_BAR[fidelity]
 
 
+@pytest.mark.parametrize("k", [64, 1024])
+@pytest.mark.parametrize(
+    "a_dtype, b_dtype",
+    [(ttnn.bfloat16, ttnn.bfloat16), (ttnn.bfloat8_b, ttnn.bfloat8_b), (ttnn.bfloat8_b, ttnn.bfloat16)],
+    ids=["bf16", "bfp8", "mixed"],
+)
+@pytest.mark.parametrize("fidelity", [ttnn.MathFidelity.LoFi, ttnn.MathFidelity.HiFi2], ids=lambda f: f.name)
+def test_relay_mode(device, k, a_dtype, b_dtype, fidelity):
+    """Regions 2 tiles tall and 8 wide with the relay placement: B in two halves, A passed along rows.
+
+    The previous run leaves 2s in every strip and the checked run sends 1s, so a read of a chunk
+    that has not arrived, on any core of a chain, shows as a wrong element.
+    """
+    m, n = 512, 2048
+    a_config, b_config = input_memory_configs(device, m, n, k, relay=True)
+    out_config = output_memory_config(device, m, n, k)
+
+    def run(value):
+        ta, tb = (
+            ttnn.from_torch(
+                torch.full(shape, value), dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device, memory_config=config
+            )
+            for shape, dtype, config in (((1, 1, m, k), a_dtype, a_config), ((1, 1, k, n), b_dtype, b_config))
+        )
+        return ttnn.to_torch(r16_matmul(ta, tb, math_fidelity=fidelity, memory_config=out_config)).float()
+
+    run(2.0)
+    out = run(1.0)
+    assert torch.equal(out, torch.full_like(out, float(k)))
+
+    torch.manual_seed(k)
+    ta, tb = (
+        ttnn.from_torch(torch.randn(shape), dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device, memory_config=config)
+        for shape, dtype, config in (((1, 1, m, k), a_dtype, a_config), ((1, 1, k, n), b_dtype, b_config))
+    )
+    ref = ttnn.to_torch(ta).float() @ ttnn.to_torch(tb).float()
+    out = ttnn.to_torch(r16_matmul(ta, tb, math_fidelity=fidelity, memory_config=out_config))
+    assert _worst_tile_pcc(out.float(), ref) > PCC_BAR[fidelity]
+
+
+def test_relay_placement_only_for_narrow_regions(device):
+    assert input_memory_configs(device, 1024, 1024, 1024, relay=True) is None
+    assert input_memory_configs(device, 512, 2048, 1024, relay=True) is not None
+
+
 def test_bfp8_leaves_unpackers_usable(device):
     """bfloat8_b unpacking moves the unpackers' tile offsets; ttnn.matmul needs them back at 0."""
     torch.manual_seed(0)

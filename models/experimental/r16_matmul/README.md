@@ -75,6 +75,15 @@ Two schedules:
 - Other inputs: the sender reads each chunk first, then multicasts it.
 - The chunk count follows the data through the same NoC command buffer.
 
+Relay mode, for regions 2 tiles tall and 8 wide (`input_memory_configs(..., relay=True)`):
+
+- There the B strip is 4x the A strip, and a core can take one multicast per NoC.
+- B is sharded in two halves per region column, on rows 0 and 7 of the column.
+- Each half has its own sender and its own NoC; both include the sender (loopback).
+- A is passed core to core along the row by unicast writes, on the NoC the row's B sender leaves free.
+- Unicast uses another channel class, so it shares a core's link with the multicast.
+- Opt-in: it helps where delivery was the limit and costs start-up time where it was not.
+
 ## Roofline
 
 Per core, useful FLOPs, 1 GHz. `python models/experimental/r16_matmul/roofline.py --m 1024 --n 1024 --k 1024`
@@ -107,13 +116,13 @@ All numbers are TFLOP/s. bfloat16 Dst:
 | 2048x2048x512 | HiFi2 | 131.1 | 23.6 | 26.9 | 70.5 | 43.7 | 119.2 |
 | 2048x2048x512 | LoFi | 262.1 | 24.8 | 27.5 | 71.0 | 44.9 | 161.2 |
 | 512x2048x1024 | HiFi4 | 65.5 | 27.9 | 28.8 | 41.1 | 25.8 | 61.4 |
-| 512x2048x1024 | HiFi2 | 131.1 | 27.9 | 28.6 | 42.0 | 26.2 | 99.8 |
+| 512x2048x1024 | HiFi2 | 131.1 | 27.9 | 28.6 | 42.0 | 26.1 | 102.9 (relay) |
 
 | R16 / best stock | HiFi4 | HiFi3 | HiFi2 | LoFi |
 |---|---|---|---|---|
 | L1, 1024x1024x1024 | 1.25x | 1.41x | 1.77x | 2.18x |
 | L1, 2048x2048x512 | 1.18x | - | 1.69x | 2.27x |
-| L1, 512x2048x1024 | 1.49x | - | 2.38x | - |
+| L1, 512x2048x1024 | 1.49x | - | 2.45x | - |
 | DRAM, 1024x1024x1024 | 1.26x | 1.28x | 1.26x | 1.27x |
 | DRAM, 2048x2048x512 | 1.56x | - | 1.63x | 1.63x |
 | DRAM, 512x2048x1024 | 0.90x | - | 0.91x | - |
@@ -126,10 +135,22 @@ bfloat8_b operands (`--bfp8 ab`), bfloat16 result, L1:
 | 1024x1024x1024 | HiFi2 | 131.1 | 87.4 | 120.4 | 1.38x | 92% |
 | 2048x2048x512 | LoFi | 262.1 | 110.0 | 221.3 | 2.01x | 84% |
 | 2048x2048x512 | HiFi2 | 131.1 | 93.7 | 120.8 | 1.29x | 92% |
-| 512x2048x1024 | LoFi | 262.1 | 68.4 | 159.7 | 2.34x | 61% |
+| 512x2048x1024 | LoFi | 262.1 | 68.7 | 185.5 (relay) | 2.70x | 71% |
 | 512x2048x1024 | HiFi2 | 131.1 | 67.4 | 117.2 | 1.74x | 89% |
 
 - DRAM, bfloat8_b: 1.42x, 1.65x to 1.73x, and 1.00x for the three shapes.
+
+Relay mode against the normal placement, 512x2048x1024, L1:
+
+| Operands | Fidelity | Normal | Relay | Change |
+|---|---|---|---|---|
+| bfloat8_b | LoFi | 159.4 | 185.5 | +16% |
+| bfloat8_b | HiFi2 | 117.2 | 110.7 | -6% |
+| bfloat16 | LoFi | 100.6 | 110.6 | +10% |
+| bfloat16 | HiFi2 | 99.7 | 102.9 | +3% |
+| bfloat16 | HiFi4 | 61.4 | 58.5 | -5% |
+
+- With the NoC out of the way (operands preloaded) the first row would reach about 216.
 - Only B as bfloat8_b, LoFi: 176 (1024x1024x1024) and 193 (2048x2048x512) TFLOP/s.
 - LoFi results equal `ttnn.matmul` bit for bit on the same DRAM or L1 tensors.
 
@@ -201,7 +222,10 @@ FPU utilisation = MVMUL count / cycles. The hardware FPU counter matches the MVM
 - LoFi, bfloat16, reuse: unpack-bound. 64 B per MVMUL needed, 64 B/cycle available, less set-up time.
 - LoFi, bfloat16, 64 cores: also NoC-bound. A core needs 64 B/cycle, two NoCs bring 50.
 - 512x2048x1024: NoC-bound. The B strip is 4x the A strip and uses one NoC.
-  - bfloat8_b lifts it for HiFi2; LoFi stays at 83% of its NoC target (193 TFLOP/s).
+  - bfloat8_b lifts it for HiFi2. Relay mode lifts part of it for LoFi.
+  - Relay mode: a chain hop shares its link with a B multicast and gets about half of it.
+  - So a hop costs about 400 cycles (bfloat16); the last core of a row starts 1.9K to 2.6K late.
+  - Relay mode: one NoC carries half of B and all of A, the other half of B alone.
 
 ## Hardware findings
 
@@ -214,6 +238,10 @@ FPU utilisation = MVMUL count / cycles. The hardware FPU counter matches the MVM
 - Dst carriage return: `SETRWC` with C_TO_CR marks the current row, `INCRWC` with CR_D returns to it.
 - 31 `TT_MVMUL` built at run time cost 870 cycles on a TRISC; as `TTI_` constants about 50.
 - A lower output CB index starts TRISC kernels 80 cycles earlier and BRISC 56 later.
+- Kernels have one multicast virtual channel; a linked multicast holds it on its whole tree.
+- A path-reserve broadcast refused 2 or more hops away hangs the NoC (ISA doc).
+- So two multicast streams must not meet at a core on one NoC. Unicast may: other channel class.
+- Shards are placed in the order of the core list given to `CoreRangeSet`.
 - `UNPACR_NOP` with SET_DVALID on a bank the FPU still holds: deadlock.
 - SET_DVALID acts about 2 rows before the previous UNPACR ends.
 - It needs `STALLWAIT(STALL_UNPACK, UNPACKx | SRCx_CLR)` first.
@@ -243,6 +271,7 @@ FPU utilisation = MVMUL count / cycles. The hardware FPU counter matches the MVM
 | `perf/bench.py --breakdown` | Start, end and length of every RISC zone over cores. Finds the limiter. |
 | `--fp32` on both | float32 Dst on both ops. |
 | `--bfp8 a`, `b` or `ab` on both | Operands as bfloat8_b on both ops. |
+| `bench.py --relay` | Relay placement. `compare_stock.py` tries it by itself. |
 | `roofline.py --dtype bfloat8_b` | Targets for bfloat8_b operands. |
 | `perf/fp32_glitch_repro.py` | One wrong float32 accumulation, on `ttnn.matmul` and R16. |
 | `TT_METAL_PROFILE_PERF_COUNTERS=1` with bench | Hardware FPU counter per core; checks the MVMUL count. |
@@ -270,6 +299,7 @@ run; `test_no_operand_read_before_arrival` does.
 - M and N multiples of 64, K a multiple of 32, K <= 2016.
 - Per-core L1 holds both strips: `(2R + 2P) * K/32` tiles, plus shards on sender cores.
 - No-read, no-write path needs regions that fill whole grid rows.
+- Relay mode: only regions 2 tiles tall and 8 wide on a full grid; choose it per case.
 - LoFi is unpack-bound and NoC-bound with bfloat16 operands; use bfloat8_b.
 - bfloat8_b: a strip is at most 963 tiles (16-bit frame offset). The L1 budget keeps it lower.
 - bfloat16 Dst: less accurate than stock with `packer_l1_acc=True` for long K.
@@ -283,7 +313,8 @@ run; `test_no_operand_read_before_arrival` does.
 - Start-up: put A owners where the go signal arrives first. Needs a sender inside its rectangle.
 - Pack: finish one combo of the second row pair early (about 100 more cycles).
 - bfloat4_b operands and bfloat8_b output.
-- Narrow regions: send part of the B strip on NoC 0.
+- Relay mode: uneven B halves (5 + 3 tiles) would balance the NoCs; shards must be equal.
+- Relay mode for tall regions (A the large strip).
 - DRAM inputs: read on one NoC while multicasting on the other. Not measured.
 - Several Dst blocks, HiFi2 and up: half-Dst blocks so pack overlaps the next block's math.
 - Smaller first chunk: about 160 cycles off start-up.
