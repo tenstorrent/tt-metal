@@ -24,32 +24,44 @@ void ttnn_linear_backward(
     const autograd::TensorPtr& weight,
     const autograd::TensorPtr& bias,
     const autograd::TensorPtr& out) {
+    const bool tensor_needs_grad = tensor->get_requires_grad();
+    const bool weight_needs_grad = weight->get_requires_grad();
+    const bool bias_needs_grad = bias != nullptr && bias->get_requires_grad();
+    if (!tensor_needs_grad && !weight_needs_grad && !bias_needs_grad) {
+        return;
+    }
+
     const auto& tensor_value = tensor->get_value();
     auto volume_without_features =
         tensor_value.logical_volume() / static_cast<uint64_t>(tensor_value.logical_shape()[-1]);
-    auto reshaped_tensor = ttnn::reshape(
-        tensor_value, ttnn::Shape({static_cast<uint32_t>(volume_without_features), tensor_value.logical_shape()[-1]}));
 
     auto reshaped_grad = ttnn::reshape(
         out->get_grad(),
         ttnn::Shape({static_cast<uint32_t>(volume_without_features), out->get_grad().logical_shape()[-1]}));
-    auto reshaped_weight_grad =
-        ttnn_fixed::matmul(reshaped_grad, reshaped_tensor, /* transpose_a */ true, /* transpose_b */ false);
-    auto reshaped_tensor_grad =
-        ttnn_fixed::matmul(reshaped_grad, weight->get_value(), /* transpose_a */ false, /* transpose_b */ false);
-    if (bias) {
+    // Skip any backward op whose target does not require a gradient (e.g. a frozen weight or data input);
+    // add_grad would discard the result anyway.
+    if (weight_needs_grad) {
+        auto reshaped_tensor = ttnn::reshape(
+            tensor_value,
+            ttnn::Shape({static_cast<uint32_t>(volume_without_features), tensor_value.logical_shape()[-1]}));
+        auto reshaped_weight_grad =
+            ttnn_fixed::matmul(reshaped_grad, reshaped_tensor, /* transpose_a */ true, /* transpose_b */ false);
+        auto weight_grad = ttnn::reshape(reshaped_weight_grad, weight->get_value().logical_shape());
+        core::distributed::label_grad_like_parameter_shards(weight->get_value(), weight_grad);
+        weight->add_grad(weight_grad);
+    }
+    if (tensor_needs_grad) {
+        auto reshaped_tensor_grad =
+            ttnn_fixed::matmul(reshaped_grad, weight->get_value(), /* transpose_a */ false, /* transpose_b */ false);
+        auto tensor_grad = ttnn::reshape(reshaped_tensor_grad, tensor_value.logical_shape());
+        tensor->add_grad(tensor_grad);
+    }
+    if (bias_needs_grad) {
         auto reshaped_bias_grad = ttnn_fixed::sum_over_dim(reshaped_grad, /* axis */ 0);
         auto bias_grad = ttnn::reshape(reshaped_bias_grad, bias->get_value().logical_shape());
         core::distributed::label_grad_like_parameter_shards(bias->get_value(), bias_grad);
         bias->add_grad(bias_grad);
     }
-    auto weight_grad = ttnn::reshape(reshaped_weight_grad, weight->get_value().logical_shape());
-    core::distributed::label_grad_like_parameter_shards(weight->get_value(), weight_grad);
-
-    auto tensor_grad = ttnn::reshape(reshaped_tensor_grad, tensor_value.logical_shape());
-
-    tensor->add_grad(tensor_grad);
-    weight->add_grad(weight_grad);
 }
 
 void moreh_linear_backward(
@@ -57,35 +69,45 @@ void moreh_linear_backward(
     const autograd::TensorPtr& weight,
     const autograd::TensorPtr& bias,
     const autograd::TensorPtr& out) {
-    auto tensor_grad = ttnn::empty_like(tensor->get_value());
-    auto weight_grad = ttnn::empty_like(weight->get_value());
+    const bool tensor_needs_grad = tensor->get_requires_grad();
+    const bool weight_needs_grad = weight->get_requires_grad();
+    const bool bias_needs_grad = bias != nullptr && bias->get_requires_grad();
+    if (!tensor_needs_grad && !weight_needs_grad && !bias_needs_grad) {
+        return;
+    }
 
     auto res = ttnn::moreh_linear_backward(
         out->get_grad(),
         tensor->get_value(),
         weight->get_value(),
-        /* are required outputs */ std::vector<bool>{true, true, bias != nullptr},
+        /* are required outputs */ std::vector<bool>{tensor_needs_grad, weight_needs_grad, bias_needs_grad},
         bias != nullptr ? std::optional<ttnn::Tensor>(bias->get_value()) : std::optional<ttnn::Tensor>(std::nullopt),
-        tensor_grad,
-        weight_grad,
-        bias ? std::optional<ttnn::Tensor>(ttnn::empty_like(bias->get_value()))
-             : std::optional<ttnn::Tensor>(std::nullopt),
+        tensor_needs_grad ? std::optional<ttnn::Tensor>(ttnn::empty_like(tensor->get_value())) : std::nullopt,
+        weight_needs_grad ? std::optional<ttnn::Tensor>(ttnn::empty_like(weight->get_value())) : std::nullopt,
+        bias_needs_grad ? std::optional<ttnn::Tensor>(ttnn::empty_like(bias->get_value())) : std::nullopt,
         /* input_grad_mem_config */ std::nullopt,
         /* weight_grad_mem_config */ std::nullopt,
         /* bias_grad_mem_config */ std::nullopt,
         /* compute_kernel_config */ core::ComputeKernelConfig::matmul());
 
-    if (!res[0].has_value()) {
-        throw std::runtime_error("Tensor gradient is not available");
+    if (tensor_needs_grad) {
+        if (!res[0].has_value()) {
+            throw std::runtime_error("Tensor gradient is not available");
+        }
+        tensor->add_grad(res[0].value());
     }
-    tensor->add_grad(res[0].value());
 
-    if (!res[1].has_value()) {
-        throw std::runtime_error("Weight gradient is not available");
+    if (weight_needs_grad) {
+        if (!res[1].has_value()) {
+            throw std::runtime_error("Weight gradient is not available");
+        }
+        weight->add_grad(res[1].value());
     }
-    weight->add_grad(res[1].value());
 
-    if (res[2].has_value()) {
+    if (bias_needs_grad) {
+        if (!res[2].has_value()) {
+            throw std::runtime_error("Bias gradient is not available");
+        }
         bias->add_grad(res[2].value());
     }
 }
