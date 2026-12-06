@@ -503,8 +503,8 @@ MeshGraph dual_2x4(bool z) {
         // Z ports are numbered per chip from chip 0 (2 per chip): mesh 0 chips 4..7 = Z 8..15.
         const port_id_t src = z ? port_id_t{RoutingDirection::Z, 8 + k} : port_id_t{RoutingDirection::S, k};
         const port_id_t dst = z ? port_id_t{RoutingDirection::Z, k} : port_id_t{RoutingDirection::N, k};
-        connections.emplace_back(std::pair{0u, src}, std::pair{1u, dst}, k);
-        connections.emplace_back(std::pair{1u, dst}, std::pair{0u, src}, k);
+        connections.emplace_back(std::pair{MeshId{0}, src}, std::pair{MeshId{1}, dst}, k);
+        connections.emplace_back(std::pair{MeshId{1}, dst}, std::pair{MeshId{0}, src}, k);
     }
     mesh_graph.load_intermesh_connections(connections);
     return mesh_graph;
