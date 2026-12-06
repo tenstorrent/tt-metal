@@ -49,6 +49,7 @@ void kernel_main() {
             shape,
             a_read_semaphore_id,
             b_args,
-            b_strip.shape(cb_b, b_read_semaphore_id));
+            b_strip.shape(cb_b, b_read_semaphore_id),
+            b_from_tensor ? get_arg_val<uint32_t>(R16StripArgs::COUNT + R16ReadArgs::COUNT) : 0);
     }
 }

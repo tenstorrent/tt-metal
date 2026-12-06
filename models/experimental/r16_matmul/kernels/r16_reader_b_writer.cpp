@@ -48,6 +48,13 @@ void kernel_main() {
     static_assert(relay_half == 0 || grid.col_blocks == 1);
 
     const R16StripArgs args(0);
+    // The column block this core's region starts with. An in-place output is not written out, so
+    // its regions all start with the first.
+#ifdef R16_OUT_IN_PLACE
+    [[maybe_unused]] constexpr R16FirstColBlockZero first_col_block;
+#else
+    const uint32_t first_col_block = get_arg_val<uint32_t>(R16StripArgs::COUNT + R16ReadArgs::COUNT + 6);
+#endif
 
     if constexpr (relay_half != 0) {
         constexpr uint32_t half = relay_half - 1;
@@ -84,7 +91,8 @@ void kernel_main() {
             b_strip.shape(cb_b, semaphore_id),
             b_read_semaphore_id,
             a_args,
-            a_strip.shape(cb_a, a_read_semaphore_id));
+            a_strip.shape(cb_a, a_read_semaphore_id),
+            first_col_block);
     }
 
 #ifndef R16_OUT_IN_PLACE
@@ -107,7 +115,7 @@ void kernel_main() {
     const auto c = TensorAccessor(c_args, c_addr);
     const uint32_t tile_bytes = get_tile_size(cb_out);
     for (uint32_t index = 0; index < grid.num_blocks(); ++index) {
-        const R16Block block = grid.block(index);
+        const R16Block block = grid.block(index, first_col_block);
         // The output's pages are dealt round robin over the banks. Tiles go out bank by bank, and
         // each writer starts at a place of its own in that order (first): writers then aim at
         // different banks at any time. The order is worked out while compute is still busy.

@@ -198,7 +198,8 @@ def make_plan(m, n, k, max_cores, grid_x=8, fp32_dest_acc_en=False, grid_y=8, sh
     region columns, and the plan always fits the grid if any does.
     For unsharded operands regions are 2, 4 or 8 tiles wide. Wider ones, or 6 tiles, are taken
     only when no such plan fits the grid and the wider plan costs no more to feed: from and to
-    DRAM they are otherwise slower (measured: N of 1536, 12% to 24%; M of 256, up to 37%).
+    DRAM they otherwise gain nothing on the whole (measured: N of 1536, 10% slower to 15% faster;
+    M of 256, up to 20% slower).
     """
     for name, dim, multiple in (("M", m, ROW_PAIR_TILES), ("N", n, COMBO_COL_TILES), ("K", k, 1)):
         if dim % (TILE_DIM * multiple):
@@ -482,6 +483,30 @@ def _write_turns(device, coords, to_dram, plan):
     return turns
 
 
+def _first_col_blocks(plan, num_banks):
+    """Per region column, the column block its cores start with when C is written to DRAM.
+
+    DRAM deals the pages of C round robin over its banks, and a bank takes in far less than the
+    writers send. When a tile row of C is a whole number of rounds, a tile's bank follows from its
+    column alone: regions that all start with their first column block can then all be writing
+    the same few banks (N of 3072 in regions 12 tiles wide: 4 banks of 12). Each region column
+    therefore starts with the column block whose banks the columns before it use least.
+    """
+    if plan.nt % num_banks:
+        return [0] * plan.regions_x
+    block_cols = COMBO_COL_TILES * plan.c_dim
+    load = [0] * num_banks
+    starts = []
+    for column in range(plan.regions_x):
+        first_col = column * plan.region_cols
+        banks = lambda start: [(first_col + start * block_cols + tile) % num_banks for tile in range(block_cols)]
+        start = min(range(plan.col_blocks), key=lambda start: max(load[bank] for bank in banks(start)))
+        for bank in banks(start):
+            load[bank] += 1
+        starts.append(start)
+    return starts
+
+
 def _read_split(plan, a_from_tensor, b_from_tensor, in_dram):
     """(a, b): of every 8 tiles of an unsharded A (B) strip, the number read on NoC 0; the rest go on NoC 1.
 
@@ -581,11 +606,17 @@ def build_program(a, b, c, plan, math_fidelity, device, preload=False):
     in_dram = ttnn.BufferType.DRAM in (a.memory_config().buffer_type, b.memory_config().buffer_type)
     split = _read_split(plan, *from_tensor, in_dram)
     a_rt, b_rt = {}, {}
-    write_turns = _write_turns(device, coords, c.memory_config().buffer_type == ttnn.BufferType.DRAM, plan)
+    to_dram = c.memory_config().buffer_type == ttnn.BufferType.DRAM
+    write_turns = _write_turns(device, coords, to_dram, plan)
+    dram_grid = device.dram_grid_size()
+    first_col_blocks = _first_col_blocks(plan, dram_grid.x * dram_grid.y) if to_dram else [0] * plan.regions_x
     compute_rt = ttnn.RuntimeArgs()
     for i, (x, y) in enumerate(coords):
         row0 = (i // plan.regions_x) * plan.region_rows
         col0 = (i % plan.regions_x) * plan.region_cols
+        # Only for the kernels that read it: an argument more for each kernel costs the fully
+        # sharded program about 45 cycles (1024x1024x1024 LoFi).
+        first_col_block = [first_col_blocks[i % plan.regions_x]]
         # A sender that does not own its strip reads it together with the core's other mover
         # kernel: A's kernel on NoC 0, B's on NoC 1. A kernel that sends a strip it owns has one
         # transaction open for the whole strip and cannot read: the other kernel then reads all.
@@ -596,14 +627,17 @@ def build_program(a, b, c, plan, math_fidelity, device, preload=False):
         a_kernel_reads_b = not relay and b_strip[:2] == [1, 0] and b_eighths > 0
         a_rt[(x, y)] = [a.buffer_address(), row0, *a_strip]
         a_rt[(x, y)] += [a_eighths, b.buffer_address(), col0, int(a_kernel_reads_b), b_eighths]
+        a_rt[(x, y)] += first_col_block if from_tensor[1] else []
         b_rt[(x, y)] = [b.buffer_address(), col0, *b_strip]
         b_rt[(x, y)] += [b_eighths, a.buffer_address(), row0, int(b_kernel_reads_a), a_eighths]
         b_rt[(x, y)] += [c.buffer_address(), row0, *write_turns[(x, y)]]
+        b_rt[(x, y)] += [] if out_in_place else first_col_block
         # A core that owns a strip computes from the tensor in place: [A strip address, B strip address].
         # In relay mode the first core of a chain owns A, and every core, senders too, gets B in its CB.
         owns_a = a_mcast[(x, y)][1] == 1 if relay else a_mcast[(x, y)][:2] == [1, 1]
         owns_b = b_mcast[(x, y)][:2] == [1, 1] and not relay
-        compute_rt[x][y] = [a.buffer_address() if owns_a else 0, b.buffer_address() if owns_b else 0]
+        strips = [a.buffer_address() if owns_a else 0, b.buffer_address() if owns_b else 0]
+        compute_rt[x][y] = strips + ([] if out_in_place else first_col_block)
 
     a_ct = [CB_A, SEM_A, plan.kt, plan.row_blocks, plan.g_dim, plan.a_chunk_kt, int(relay)]
     a_ct.extend([CB_B, SEM_A_READ, SEM_B_READ, plan.col_blocks, plan.c_dim, plan.b_chunk_kt, plan.nt])

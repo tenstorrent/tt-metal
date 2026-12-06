@@ -10,6 +10,7 @@
 struct R16Block {
     uint32_t index;
     uint32_t row_block;
+    // Place in the order the region's column blocks are worked through, not in the region.
     uint32_t col_block;
     uint32_t first_row_pair;
     uint32_t first_col_pair;
@@ -35,12 +36,25 @@ struct R16BlockGrid {
     // Both Src registers have two banks, so two row pairs and two column pairs can stay loaded.
     constexpr bool reuse() const { return g_dim == 2 && c_dim == 2; }
 
+    // Column block of the region that is worked through as number `order`, when the region
+    // starts with column block `first` and wraps round.
+    constexpr uint32_t col_block_at(uint32_t order, uint32_t first) const {
+        if (first == 0) {
+            return order;
+        }
+        return order + first < col_blocks ? order + first : order + first - col_blocks;
+    }
+
     // Blocks run column block by column block: the A strip arrives row block by row block, and
     // only the first column block has to wait for it.
-    constexpr R16Block block(uint32_t index) const {
+    // first_col_block: the column block the region starts with. The host gives the regions of
+    // different columns different ones where they would otherwise all write the same DRAM banks
+    // at any time.
+    constexpr R16Block block(uint32_t index, uint32_t first_col_block) const {
         const uint32_t col_block = index / row_blocks;
         const uint32_t row_block = index % row_blocks;
-        return {index, row_block, col_block, row_block * g_dim, col_block * c_dim, g_dim, c_dim};
+        const uint32_t first_col_pair = col_block_at(col_block, first_col_block) * c_dim;
+        return {index, row_block, col_block, row_block * g_dim, first_col_pair, g_dim, c_dim};
     }
 
     // Row pair and column pair of a combo, in the order the combos occupy Dst.

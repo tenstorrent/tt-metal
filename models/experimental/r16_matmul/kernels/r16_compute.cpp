@@ -415,12 +415,17 @@ void kernel_main() {
     UNPACK((r16_unpack_init(cb_a, cb_b, strips)));
     MATH((r16_math_init<grid.c_dim, grid.combos(), grid.reuse()>()));
 
+    // The column block this core's region starts with. An in-place output is not written out, so
+    // its regions all start with the first.
 #ifdef R16_OUT_IN_PLACE
+    constexpr uint32_t first_col_block = 0;
     cb_reserve_back(cb_out, grid.region_rows() * grid.region_cols());
+#else
+    const uint32_t first_col_block = get_arg_val<uint32_t>(2);
 #endif
 
     for (uint32_t index = 0; index < grid.num_blocks(); ++index) {
-        [[maybe_unused]] const R16Block block = grid.block(index);
+        [[maybe_unused]] const R16Block block = grid.block(index, first_col_block);
         tile_regs_acquire();
 
 #ifdef TRISC_UNPACK
@@ -446,10 +451,10 @@ void kernel_main() {
             };
             if constexpr (grid.reuse()) {
                 constexpr uint32_t main_steps = steps_per_block - tail_steps;
-                wait_operands(grid.block(0), 0);
-                r16_unpack_reuse_first_half(strips, grid.block(0), 0, 0);
+                wait_operands(grid.block(0, first_col_block), 0);
+                r16_unpack_reuse_first_half(strips, grid.block(0, first_col_block), 0, 0);
                 for (uint32_t b = 0; b < grid.num_blocks(); ++b) {
-                    const R16Block at = grid.block(b);
+                    const R16Block at = grid.block(b, first_col_block);
                     // Loads a0 and b0 of the step after `step`: the first slabs it needs.
                     auto load_ahead = [&](uint32_t step) {
                         if (step + 1 < steps_per_block) {
@@ -458,8 +463,8 @@ void kernel_main() {
                             }
                             r16_unpack_reuse_first_half(strips, at, (step + 1) / 2, (step + 1) & 1);
                         } else if (b + 1 < grid.num_blocks()) {
-                            wait_operands(grid.block(b + 1), 0);
-                            r16_unpack_reuse_first_half(strips, grid.block(b + 1), 0, 0);
+                            wait_operands(grid.block(b + 1, first_col_block), 0);
+                            r16_unpack_reuse_first_half(strips, grid.block(b + 1, first_col_block), 0, 0);
                         }
                     };
                     for (uint32_t step = 0; step < main_steps; ++step) {
@@ -485,7 +490,7 @@ void kernel_main() {
                 }
             } else {
                 for (uint32_t step = 0; step < grid.num_blocks() * steps_per_block; ++step) {
-                    const R16Block at = grid.block(step / steps_per_block);
+                    const R16Block at = grid.block(step / steps_per_block, first_col_block);
                     const uint32_t kt = (step % steps_per_block) / 2;
                     const uint32_t kh = step & 1;
                     if (kh == 0) {

@@ -7,6 +7,7 @@ import torch
 
 import ttnn
 from models.experimental.r16_matmul.r16_matmul import (
+    _first_col_blocks,
     input_memory_configs,
     make_plan,
     output_memory_config,
@@ -33,9 +34,10 @@ def _run(device, m, n, k, fidelity, placement, max_cores=None, seed=0, fp32=Fals
     a_config = b_config = out_config = ttnn.DRAM_MEMORY_CONFIG
     if placement == "l1":
         a_config = b_config = out_config = ttnn.L1_MEMORY_CONFIG
-    elif placement == "sharded":
+    elif placement in ("sharded", "sharded_in"):
         a_config, b_config = input_memory_configs(device, m, n, k, max_cores, fp32)
-        out_config = output_memory_config(device, m, n, k, max_cores, fp32)
+        if placement == "sharded":
+            out_config = output_memory_config(device, m, n, k, max_cores, fp32)
     ta = ttnn.from_torch(a, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device, memory_config=a_config)
     tb = ttnn.from_torch(b, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device, memory_config=b_config)
     out = ttnn.to_torch(
@@ -322,6 +324,35 @@ def test_wide_regions(device, m, n, k, placement):
     out_config = output_memory_config(device, m, n, k) if placement in ("sharded", "out_sharded") else dram
     out = _ones_after_twos(device, m, n, k, fidelity, a_config, b_config, out_config)
     assert torch.equal(out, torch.full_like(out, float(k)))
+
+
+@pytest.mark.parametrize(
+    "m, n, k, starts",
+    [
+        (1024, 3072, 256, [0, 1, 2, 0, 1, 2, 0, 1]),  # regions 12 tiles wide: every one covers all 12 banks
+        (1536, 1536, 256, [0, 0, 1, 1, 2, 2, 0, 0]),  # 6 tiles wide: two regions cover the banks
+        (1024, 1024, 1024, [0] * 8),  # a tile row is not a whole number of bank rounds
+    ],
+)
+def test_first_col_blocks(m, n, k, starts):
+    assert _first_col_blocks(make_plan(m, n, k, 64, sharded=True), 12) == starts
+
+
+@pytest.mark.parametrize(
+    "m, n, k",
+    [
+        (1024, 3072, 96),  # three column blocks of four combos, written in turns
+        (3072, 3072, 64),  # three row blocks too
+        (512, 3072, 160),  # one row pair per block
+        (1536, 1536, 96),  # blocks of one combo, no turns
+    ],
+)
+@pytest.mark.parametrize("placement", ["dram", "sharded_in"])
+@pytest.mark.parametrize("fidelity", [ttnn.MathFidelity.LoFi, ttnn.MathFidelity.HiFi4], ids=lambda f: f.name)
+def test_regions_start_with_other_col_blocks(device, m, n, k, placement, fidelity):
+    """C to DRAM with N a multiple of the bank count: region columns start with different column blocks."""
+    out, ref = _run(device, m, n, k, fidelity, placement)
+    assert _worst_tile_pcc(out, ref) > PCC_BAR[fidelity]
 
 
 def test_relay_placement_only_for_narrow_regions(device):

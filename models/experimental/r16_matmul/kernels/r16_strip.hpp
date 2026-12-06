@@ -53,6 +53,8 @@ struct R16AStrip {
     constexpr R16StripShape shape(uint32_t cb, uint32_t semaphore_id) const {
         return {cb, row_blocks * chunks_per_block(), rows_per_block(), chunk_kt, semaphore_id};
     }
+    // The chunk that is delivered as number `chunk`: A strips go out in layout order.
+    constexpr uint32_t chunk_at(uint32_t chunk, uint32_t /*first_col_block*/) const { return chunk; }
     constexpr uint32_t piece_offset(uint32_t chunk, uint32_t piece) const {
         const uint32_t row = rows_per_block() * (chunk / chunks_per_block()) + piece;
         return row * kt_dim + (chunk % chunks_per_block()) * chunk_kt;
@@ -66,7 +68,8 @@ struct R16AStrip {
 
 // The B strip, [k tile][column tile 0..2C-1], and its chunks: chunk_kt k tiles of one column
 // block, one piece per k tile. The strip goes out column block by column block, the order compute
-// consumes it in: the first Dst blocks then wait only for the columns they use.
+// consumes it in: the first Dst blocks then wait only for the columns they use. It starts with
+// the column block the region starts with (R16BlockGrid::block) and wraps round.
 struct R16BStrip {
     uint32_t kt_dim;
     uint32_t col_blocks;
@@ -80,6 +83,14 @@ struct R16BStrip {
     constexpr R16StripShape shape(uint32_t cb, uint32_t semaphore_id) const {
         return {cb, col_blocks * chunks_per_block(), chunk_kt, block_cols(), semaphore_id};
     }
+    // The chunk that is delivered as number `chunk` when the strip starts with first_col_block.
+    constexpr uint32_t chunk_at(uint32_t chunk, uint32_t first_col_block) const {
+        if (first_col_block == 0) {
+            return chunk;
+        }
+        const uint32_t at = chunk + first_col_block * chunks_per_block();
+        return at < col_blocks * chunks_per_block() ? at : at - col_blocks * chunks_per_block();
+    }
     constexpr uint32_t k_tile(uint32_t chunk, uint32_t piece) const {
         return (chunk % chunks_per_block()) * chunk_kt + piece;
     }
@@ -91,6 +102,13 @@ struct R16BStrip {
     constexpr uint32_t page_of(uint32_t first_tile, uint32_t chunk, uint32_t piece, uint32_t t) const {
         return k_tile(chunk, piece) * n_cols + first_tile + first_col(chunk) + t;
     }
+};
+
+// The column block the regions start with in a program where none starts elsewhere. A type and
+// not a value: the code that takes it then compiles to what it would be without the choice,
+// which a constant passed down through the movers' lambdas does not.
+struct R16FirstColBlockZero {
+    constexpr operator uint32_t() const { return 0; }
 };
 
 // Runtime arguments of a mover kernel after R16StripArgs: who reads a strip that its sender does
@@ -129,6 +147,7 @@ struct R16ReadArgs {
 // delays the start of all kernels of the core by about a cycle per 7 bytes.
 //
 // strip: R16AStrip or R16BStrip, a compile-time value so that its layout arithmetic folds.
+// chunk: in delivery order; first_col_block says which chunk of the layout that is.
 template <auto strip, typename Tensor>
 __attribute__((noinline)) void r16_read_chunk(
     const Tensor& tensor,
@@ -137,19 +156,21 @@ __attribute__((noinline)) void r16_read_chunk(
     uint32_t first_tile,
     uint32_t noc0_eighths,
     uint32_t first_trid,
-    uint32_t chunk) {
+    uint32_t chunk,
+    uint32_t first_col_block) {
     if (chunk >= shape.num_chunks) {
         return;
     }
     const uint32_t tile_bytes = get_tile_size(shape.cb);
     noc_async_read_set_trid(first_trid + (chunk & 1));
+    const uint32_t at = strip.chunk_at(chunk, first_col_block);
     uint32_t index = chunk * shape.pieces * shape.tiles_per_piece;
     for (uint32_t p = 0; p < shape.pieces; ++p) {
-        const uint32_t l1_addr = strip_addr + strip.piece_offset(chunk, p) * tile_bytes;
+        const uint32_t l1_addr = strip_addr + strip.piece_offset(at, p) * tile_bytes;
         for (uint32_t t = 0; t < shape.tiles_per_piece; ++t, ++index) {
             if (((index & 7) < noc0_eighths) == (noc_index == 0)) {
                 noc_async_read(
-                    tensor.get_noc_addr(strip.page_of(first_tile, chunk, p, t)), l1_addr + t * tile_bytes, tile_bytes);
+                    tensor.get_noc_addr(strip.page_of(first_tile, at, p, t)), l1_addr + t * tile_bytes, tile_bytes);
             }
         }
     }
@@ -268,7 +289,9 @@ inline void r16_move_strip(
 // read_semaphore_id: on a sender, the chunks of the strip that the core's other kernel has read.
 // idle_reads: idle() issues reads. They would never leave while a transaction of this kernel is
 // open, so a sender then closes its transaction after every chunk.
-template <bool from_tensor, auto strip, typename TensorArgs, typename Idle>
+// first_col_block: the column block a B strip starts with, a uint32_t or R16FirstColBlockZero;
+// an A strip ignores it.
+template <bool from_tensor, auto strip, typename TensorArgs, typename Idle, typename FirstColBlock>
 inline void r16_move_own_strip(
     const R16StripArgs& args,
     uint32_t noc0_eighths,
@@ -277,8 +300,11 @@ inline void r16_move_own_strip(
     uint32_t read_semaphore_id,
     uint32_t trid,
     Idle idle,
-    bool idle_reads) {
-    auto piece_offset = [](uint32_t chunk, uint32_t piece) { return strip.piece_offset(chunk, piece); };
+    bool idle_reads,
+    FirstColBlock first_col_block) {
+    auto piece_offset = [first_col_block](uint32_t chunk, uint32_t piece) {
+        return strip.piece_offset(strip.chunk_at(chunk, first_col_block), piece);
+    };
     if constexpr (from_tensor) {
         if (args.is_sender && !args.source_is_local) {
             const auto tensor = TensorAccessor(tensor_args, args.tensor_addr);
@@ -288,7 +314,8 @@ inline void r16_move_own_strip(
             volatile tt_l1_ptr uint32_t* other_kernel_chunks =
                 reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(read_semaphore_id));
             auto read = [&](uint32_t chunk) {
-                r16_read_chunk<strip>(tensor, shape, strip_addr, args.first_tile, noc0_eighths, trid, chunk);
+                r16_read_chunk<strip>(
+                    tensor, shape, strip_addr, args.first_tile, noc0_eighths, trid, chunk, first_col_block);
             };
             read(0);
             read(1);
@@ -323,13 +350,15 @@ inline void r16_move_own_strip(
 // own_shape.semaphore_id: where chunk counts of the own strip arrive.
 // other_shape.semaphore_id: the chunks of the other strip that this kernel has read.
 // reads_arg: index of the first R16ReadArgs runtime argument.
+// first_col_block: the column block the core's B strip starts with.
 template <
     bool own_from_tensor,
     bool other_from_tensor,
     auto own,
     auto other,
     typename OwnTensorArgs,
-    typename OtherTensorArgs>
+    typename OtherTensorArgs,
+    typename FirstColBlock>
 inline void r16_move_and_read(
     const R16StripArgs& args,
     uint32_t reads_arg,
@@ -337,12 +366,13 @@ inline void r16_move_and_read(
     const R16StripShape& own_shape,
     uint32_t own_read_semaphore_id,
     const OtherTensorArgs& other_tensor_args,
-    const R16StripShape& other_shape) {
+    const R16StripShape& other_shape,
+    FirstColBlock first_col_block) {
     constexpr uint32_t own_trid = 1;
     constexpr uint32_t other_trid = 3;
     if constexpr (!own_from_tensor && !other_from_tensor) {
         r16_move_own_strip<false, own>(
-            args, 0, own_tensor_args, own_shape, own_read_semaphore_id, own_trid, [] {}, false);
+            args, 0, own_tensor_args, own_shape, own_read_semaphore_id, own_trid, [] {}, false, first_col_block);
         return;
     }
     const R16ReadArgs reads(reads_arg);
@@ -362,7 +392,8 @@ inline void r16_move_and_read(
                     reads.other_first_tile,
                     reads.other_noc0_eighths,
                     other_trid,
-                    chunk);
+                    chunk,
+                    first_col_block);
             }
         };
         uint32_t chunk = 0;
@@ -382,13 +413,22 @@ inline void r16_move_and_read(
             own_read_semaphore_id,
             own_trid,
             read_other,
-            num_chunks != 0);
+            num_chunks != 0,
+            first_col_block);
         while (chunk < num_chunks) {
             read_other();
         }
     } else {
         r16_move_own_strip<own_from_tensor, own>(
-            args, reads.noc0_eighths, own_tensor_args, own_shape, own_read_semaphore_id, own_trid, [] {}, false);
+            args,
+            reads.noc0_eighths,
+            own_tensor_args,
+            own_shape,
+            own_read_semaphore_id,
+            own_trid,
+            [] {},
+            false,
+            first_col_block);
     }
     // The transaction id stays in the command buffer; later programs expect none.
     noc_async_read_set_trid(0);

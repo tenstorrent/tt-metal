@@ -83,7 +83,7 @@ Two schedules:
     - Thin shapes (2048x128) run on fewer cores, with no reads.
   - Unsharded operands: regions 2, 4 or 8 tiles wide.
     - A wider plan only if no such plan fits and the wider one costs no more to feed.
-    - Otherwise wider regions are slower from and to DRAM.
+    - Otherwise wider regions gain nothing from and to DRAM on the whole.
   - `r16_matmul` takes the sharded plan when a tensor is placed as the config helpers ask.
 - Each strip has one sender. It multicasts the strip once: A on NoC 0, B on NoC 1.
 - Strips go out row block by row block (A) and column block by column block (B).
@@ -98,6 +98,10 @@ Two schedules:
   - Two chunks are kept on their way. A chunk is multicast once both shares have landed.
 - Output to DRAM, 16-tile blocks: cores of a grid column write in turns, one unicast channel per bank.
   - Blocks of 4 or 8 tiles are written by all cores at once: a turn costs more than it saves.
+- Output to DRAM, a tile row of C a multiple of the 12 banks (N of 1536, 3072):
+  - A tile's bank then follows from its column alone.
+  - Region columns start with different column blocks, so that they write different banks.
+  - The B strip, compute and the writer of a region column all follow that order.
 - The chunk count follows the data through the same NoC command buffer.
 
 Relay mode, for regions 2 tiles tall and 8 wide (`input_memory_configs(..., relay=True)`):
@@ -201,7 +205,6 @@ float32 Dst (`--fp32`), L1:
 |---|---|---|---|
 | 768x768x512 | 36 | 24.5 | 61.5 |
 | 768x1024x512 | 48 | 30.2 | 81.8 |
-| 1536x1536x256 | 48 | 26.8 | 71.2 |
 | 1280x1280x256 | 25 | 21.0 | 43.1 |
 | 640x640x512 | 25 | 18.7 | 42.9 |
 | 256x1024x1024 | 32 | 22.8 | 45.9 |
@@ -210,7 +213,7 @@ float32 Dst (`--fp32`), L1:
 | 1536x1536x256 | 48 / 64 | 26.4 | 88.9 |
 | 512x1536x1024 | 48 / 64 | 37.4 | 96.4 |
 | 1024x2560x256 | 64 | 25.8 | 90.0 |
-| 3072x3072x256 | 64 | 23.9 | 114.2 |
+| 3072x3072x256 | 64 | 32.4 | 114.2 |
 | 1024x4096x256 | 64 | 29.7 | 110.2 |
 | 2048x4096x256 | 64 | 34.0 | 113.8 |
 | 2048x128x512 | 64 / 16 | 7.6 | 23.2 |
@@ -401,13 +404,11 @@ run; `test_no_operand_read_before_arrival` does.
 - Output writes start only when the writer's kernel has moved its whole strip.
   - Wide regions with several column blocks would gain from writing earlier.
 - Unsharded plans that do not fit the grid (very thin shapes) run unevenly: 2048x128x512.
-- Unsharded operands, N of 3072: 1024x3072x256 and 640x3072x256 lost 8% to 21% on DRAM.
-  - DRAM writes are slower there (116 against 165 to 177 B/cycle); cause not confirmed.
+- Unsharded operands, N of 1536: the 64-core plan would win from K of 512 up, and lose at 256.
+  - Measured on DRAM against the 48-core plan in use: +3% to +15%, and -3% to -10%.
 - Unsharded operands, 512x4096x256 and 640x4096x256: -5% to -8% at HiFi2, +13% to +17% at HiFi4.
 - DRAM output in turns for small blocks too, where regions have many: 4096x512x256 HiFi4 lost 9%.
 - DRAM inputs: start-up. The larger NCRISC kernel costs about 450 cycles (see hardware facts).
 - Several Dst blocks, HiFi2 and up: half-Dst blocks so pack overlaps the next block's math.
 - Smaller first chunk: about 160 cycles off start-up.
 - Larger K: stream K in chunks, accumulate with the packer in L1.
-- DRAM output with N of 1536 or 3072: start each grid column at a different column block.
-  - All region columns now write the same 4 of 12 banks at once (not confirmed).
