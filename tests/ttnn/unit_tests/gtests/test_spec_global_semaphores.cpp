@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <optional>
 #include <stdexcept>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -336,19 +337,21 @@ TEST_F(SpecGlobalSemaphoresTest, CustomSpmdOverrideMayBindItsOwnSemaphore) { run
 TEST_F(SpecGlobalSemaphoresTest, MeshOverrideMayBindItsOwnSemaphore) { run_override_owned<MeshOverrideFactory>(); }
 
 // A recorded command list replays the parked semaphore's address, so it keeps the semaphore allocated until the list
-// is deallocated, even after the program cache that parked it is cleared.
+// is destroyed, even after the program cache that parked it is cleared.
 TEST_F(SpecGlobalSemaphoresTest, CommandListKeepsParkedSemaphoreAlive) {
     const GlobalSemaphore caller = make_semaphore();
     const Attrs attrs{.global_semaphores = {caller}};
     const Args args = input();
-    ttnn::command_list::CommandListBuilder builder(*mesh_device_);
-    {
-        auto recording = builder.record_scope();
-        (void)ttnn::device_operation::launch<GlobalSemaphoreOp<MeshFactory>>(attrs, args);
-    }
+    // The builder also holds op-owned resources, so it is destroyed before the program cache is cleared.
+    ttnn::command_list::CommandList command_list = [&] {
+        ttnn::command_list::CommandListBuilder builder(*mesh_device_);
+        {
+            auto recording = builder.record_scope();
+            (void)ttnn::device_operation::launch<GlobalSemaphoreOp<MeshFactory>>(attrs, args);
+        }
+        return builder.build(ttnn::QueueId{0});
+    }();
     const tt::tt_metal::DeviceAddr parked_address = parked_semaphore<MeshFactory>(attrs).address();
-    ttnn::command_list::CommandList command_list = builder.build(ttnn::QueueId{0});
-    builder.deallocate();
     mesh_device_->clear_program_cache();
 
     command_list.enqueue(/*blocking=*/true);
@@ -359,8 +362,10 @@ TEST_F(SpecGlobalSemaphoresTest, CommandListKeepsParkedSemaphoreAlive) {
         return mesh_device_->allocator()->get_statistics(tt::tt_metal::BufferType::L1).total_allocated_bytes;
     };
     const size_t l1_held = l1_allocated();
-    command_list.deallocate();
-    EXPECT_LT(l1_allocated(), l1_held) << "The list should hold the parked semaphore until it is deallocated";
+    {
+        [[maybe_unused]] const ttnn::command_list::CommandList released = std::move(command_list);
+    }
+    EXPECT_LT(l1_allocated(), l1_held) << "The list should hold the parked semaphore until it is destroyed";
 }
 
 // The caller's GlobalSemaphores are bound by position, so a hit must supply as many as the miss did.
