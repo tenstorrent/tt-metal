@@ -10,6 +10,9 @@
 // interface: every later consumer inherits them, so they are taken from the kernel's own vocabulary
 // rather than any one op's locals, and are not renamed once a consumer exists. SFPU_OP_CHAIN_0, when
 // defined, is expanded once per tile between the copy into Dest and the pack.
+//
+// Quasar only: SFPU_OP_CHAIN_0 may name SfpuOps on Dest next to the *_tile calls. With SFPU_ROUTE_SRCS the
+// kernel instead runs the op SFPU_OP_TAG_0 on SrcS, from dfb::in to dfb::out, with no chain and no pack_tile.
 
 #include <cstdint>
 #include "api/compute/common.h"
@@ -21,9 +24,18 @@
 #include "api/compute/eltwise_unary/rpow.h"
 #include "api/compute/eltwise_unary/rdiv.h"
 #include "api/compute/eltwise_unary/fill.h"
+#ifdef ARCH_QUASAR
+#include "api/compute/experimental/sfpu.h"
+#endif
 #include "api/dataflow/dataflow_buffer.h"
 #include "experimental/kernel_args.h"
 #include "dram_read.hpp"
+
+#ifdef ARCH_QUASAR
+// The DFB ids as constants for Dest<>, Unpack<> and Pack<>.
+constexpr uint32_t in_id = dfb::in;
+constexpr uint32_t out_id = dfb::out;
+#endif
 
 void kernel_main() {
     uint32_t num_tiles = get_arg(args::num_tiles);
@@ -31,6 +43,21 @@ void kernel_main() {
     DataflowBuffer dfb_in(dfb::in);
     DataflowBuffer dfb_out(dfb::out);
 
+#ifdef SFPU_ROUTE_SRCS
+    using Op = SfpuOp<SFPU_OP_TAG_0, SfpuReg::SrcS, Unpack<in_id>, Pack<out_id>>;
+    Op::init();
+    for (uint32_t i = 0; i < num_tiles; ++i) {
+        dfb_in.wait_front(1);
+        dfb_out.reserve_back(1);
+
+        Op::unpack(dfb_in);
+        Op::pack(dfb_out);
+        Op::tile();
+
+        dfb_in.pop_front(1);
+        dfb_out.push_back(1);
+    }
+#else
     compute_kernel_hw_startup(dfb::in, dfb::out);
     copy_init(dfb::in);
 #ifdef PACK_RELU_CONFIG
@@ -62,4 +89,5 @@ void kernel_main() {
             tile_regs_release();
         }
     });
+#endif
 }

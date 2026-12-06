@@ -63,8 +63,9 @@ and the emulator.**
   `5a3f5aece3a` found 140 such cases. Three stages moved them, each in the native gate:
   - the OpConfig chain ops: rsub, bias_gelu and hypot in bf16; the logical ops, ldexp, logaddexp, logaddexp2,
     squared_difference and pow in bf16 and fp32; divide in fast and approximate mode; and remainder with a scalar b;
-  - the other output format: fp32 in with a bf16 out (a TYPECAST post activation rounds to nearest even), and bf16 in
-    with an fp32 out (a 32-bit DST) for the ops whose chain is validated with it;
+  - the other output format: fp32 in with a bf16 out (a TYPECAST post activation rounds to nearest even; plain add
+    on SrcS or mixed has none, and packer 1 narrows its result), and bf16 in with an fp32 out (a 32-bit DST) for the
+    ops whose chain is validated with it;
   - the MX classes: an activation on a, b or the result, fp32 at either end, another MX format out, and a bf16 or fp32
     scalar with an MX output.
 - **The Metal 2.0 factory is fenced on Quasar.** `matches_metal_v2_slice` returns false there unless
