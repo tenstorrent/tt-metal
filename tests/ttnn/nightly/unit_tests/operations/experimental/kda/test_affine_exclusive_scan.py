@@ -14,12 +14,12 @@ import ttnn
 from tt_py_test_utils_common.utility_functions import run_for_blackhole, skip_with_llk_assert, skip_with_watcher
 from tests.ttnn.nightly.unit_tests.operations.experimental.kda import kda_performance_model_test_utils as perf_model
 from tests.ttnn.profiling.realtime_profiler_utils import profile_realtime_program
-from tests.ttnn.unit_tests.operations.experimental.kda.kda_test_utils import (
-    assert_accurate,
-    assert_bit_identical,
+from models.demos.deepseek_v3_d_p.tests.kda.kda_test_utils import (
     collect_accuracy_and_determinism_results,
-    assert_equal,
+    height_sharded_memory_config,
+    make_actual_start,
 )
+from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_accurate, assert_equal
 
 from tests.ttnn.nightly.unit_tests.operations.experimental.kda.recurrent_chunk_scan_test_utils import (
     device_protocol,
@@ -28,10 +28,6 @@ from tests.ttnn.nightly.unit_tests.operations.experimental.kda.recurrent_chunk_s
     initial_state,
     pack_summary_slots,
     to_device,
-)
-from tests.ttnn.unit_tests.operations.experimental.kda.kda_test_utils import (
-    height_sharded_memory_config,
-    make_actual_start,
 )
 
 pytestmark = [
@@ -319,12 +315,12 @@ def test_affine_exclusive_scan_contract_and_trace(
         pcc_threshold=0.999,
         nrmse_threshold=0.0006,
     )
-    assert_bit_identical(actual, ttnn.to_torch(traced), name="trace replay")
+    assert_equal(actual, ttnn.to_torch(traced), name="trace replay", bitwise=True)
     after = ttnn.to_torch(summaries_tt)
-    assert_bit_identical(snapshots[0][0], after[0], name="head slot immutability")
+    assert_equal(snapshots[0][0], after[0], name="head slot immutability", bitwise=True)
     if slots == 2:
         assert torch.isnan(after[1]).all(), "the NaN tail slot must stay untouched"
-    assert_bit_identical(snapshots[1], ttnn.to_torch(state_tt), name="initial_state immutability")
+    assert_equal(snapshots[1], ttnn.to_torch(state_tt), name="initial_state immutability", bitwise=True)
     ttnn.release_trace(device, trace_id)
 
 
@@ -433,10 +429,11 @@ def test_affine_exclusive_scan_default_compute_config_matches_explicit_defaults(
         *device_inputs, case.groups_per_head, compute_kernel_config=explicit_config, actual_start=zero_actual_start
     )
     assert device.num_program_cache_entries() == entries
-    assert_bit_identical(
+    assert_equal(
         ttnn.to_torch(implicit),
         ttnn.to_torch(explicit),
         name="implicit vs explicit compute defaults",
+        bitwise=True,
     )
 
 
