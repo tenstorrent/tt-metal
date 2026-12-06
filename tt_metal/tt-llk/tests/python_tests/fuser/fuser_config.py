@@ -154,32 +154,19 @@ class FuserConfig(TestConfig):
                 "pack-thread SFPU requires a stable math format throughout a 16-bit Dst pipeline"
             )
 
-    def generate_variant_hash(self):
-        NON_COMPILATION_ARGUMENTS = [
-            "run_configs",
-            "variant_id",
-            "runtime_arguments_struct",
-            "runtime_format",
-            "passed_templates",
-            "passed_runtimes",
-            "current_run_type",
-            "temp_elfs",
-            "pipeline",
-            "pipeline_plans",
-            "global_config",
-            "operand_registry",
-            "_kernel_sources",
-            # Host-side determinism-check opt-out; does not affect the compiled kernel.
-            "expected_nondeterministic",
-        ]
+    # The test hash keys code shift, asserts, counters and search dirs; these fields are keyed below or not compiled.
+    VARIANT_HASH_SKIP = (
+        "runtime_arguments_struct",
+        "pipeline",
+        "pipeline_plans",
+        "global_config",
+        "operand_registry",
+        "_kernel_sources",
+    )
 
-        temp_str = [
-            str(value)
-            for field_name, value in self.__dict__.items()
-            if field_name not in NON_COMPILATION_ARGUMENTS
-        ]
-
-        self.variant_id = sha256(str(" | ".join(temp_str)).encode()).hexdigest()
+    def _variant_hash_inputs(self):
+        # The perf kernel compiles the loop count in.
+        return [f"loop_factor={self.global_config.loop_factor}"]
 
     def generate_and_build_test(self):
         from .kernel_generator import FusedKernelGenerator
