@@ -116,7 +116,8 @@ GLM_L1_SMALL_SIZE = GLM53Config.L1_SMALL_SIZE
 
 
 def _glm_payload():
-    """GLM's fabric payload: TtMoe's, raised to one combine row of GLM's MoE, the MoE block (tt/moe_impl.py)."""
+    """GLM's fabric payload, the runner's: TtMoe's through moe_block_fabric_payload_size (GLM's MoE is the MoE block,
+    tt/moe_impl.py: its split row's payload, 6208 B)."""
     return moe_block_fabric_payload_size(GLM53Config, moe_fabric_payload(GLM53Config))
 
 
@@ -1678,7 +1679,7 @@ def test_mistral4_prefill_transformer_chunked_no_pcc(
         pytest.param(
             (4, 4),
             torus_xy_device_params(
-                fabric_payload_size=moe_fabric_payload(GLM53Config),
+                fabric_payload_size=_glm_payload(),
                 l1_small_size=GLM_L1_SMALL_SIZE,
                 trace_region_size=GLM_TRACE_REGION_SIZE,
             ),
@@ -3237,7 +3238,7 @@ def test_ds_prefill_transformer_chunked_no_pcc(
         pytest.param(
             (4, 4),
             torus_xy_device_params(
-                fabric_payload_size=moe_fabric_payload(GLM53Config),
+                fabric_payload_size=_glm_payload(),
                 l1_small_size=GLM_L1_SMALL_SIZE,
                 trace_region_size=GLM_TRACE_REGION_SIZE,
             ),
