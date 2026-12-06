@@ -84,3 +84,47 @@ Mystic 8+3 s43: tree 9fa0b903/c6da4fddaeca9a62; text 43354526/3f92cfd66036bc9d.
 - Next: when both chains ended and every hash equals: `ttp push --detach` from the worktree (if ltx-rt moved: rebase,
   new head files, re-test), a `landed:` note per commit, one note to sulphur per commit (reply to 1261d57c3d748af4),
   `ttp obligation progress o497`, result.json. E2-E4: a `followups` entry unless their motion rows are in and hold.
+
+## State at 22:40 PST 12-05 (run 5006): head test passed, push queued
+
+- Head ef206bbfd4a5 (D2 on D1 3c7abf8888f2 on ltx-rt 8f7435b42188). blx04 job 198 (z2, ErosMax): 5 of 5 HEAD lines
+  EQUALS; job 199 (z3, Mystic): 4 of 4 EQUALS (`/home/smarton/fasth3/data/t1385/out/z{2,3}/SPOT.txt`, copied to
+  `evidence/` by the after-push job). `ttp checks` passed on the head (run 5006 checks5). Review: pass, 0 findings.
+- `ttp push --detach` at 22:26 PST: marker `tt-project/state/pushes/t1385-20261206-062623-273370.json`.
+- Detached `after1385` (run 5006): `afterpush1385.sh` waits for the push, then posts the two `landed:` notes, the two
+  notes to sulphur (`notes/sulphur-d1.txt`, `notes/sulphur-d2.txt`, replies to 1261d57c3d748af4), o497 progress, and
+  writes `evidence/landed.txt` and `evidence/posted.txt` (one key per post done; a rerun posts only what is missing).
+- Left for a later commit (D3): E2 `(("first",), 4, 4, 3)`, E3 `(("first", "last"), 3, 3, 1)`, E4
+  `(("first", "last"), 0, 4, 0)` in `PROMPT_TEXT_ONLY[EROS_MAX_V1_TURBO]` (rows and tests are on branch `t1385-full`,
+  commit cbfd1b181c06), once task 1380's `ROWS motion ero4|st31|st4` are posted and hold by G2 of
+  RULE-WIDER-2026-12-05.txt. At 22:30 PST the three TABLE.txt files under
+  `/home/smarton/fasth3/private/blur-textonly/{ero4,st31,st4}/` had 1 to 3 of 6 dynamic_degree scores each.
+
+## State at 22:50 PST 12-05 (run 5006): D1 + D2 landed; the readable portrait pair is in line
+
+- Landed 22:31 PST 12-05 with the tested shas: D1 3c7abf8888f2 (ErosMax 8+3 start picture text-only at every length
+  and size), D2 ef206bbfd4a5 (Mystic v1tm025 8+3 start picture text-only at 1344x768); ltx-rt tip ef206bbfd4a5.
+  `landed:` notes, notes to sulphur 880d7989373164c1 (ErosMax, with the portrait correction) and 954e6dc12372768f
+  (Mystic), `ROWS sulphur-note portrait-correction` and o497 progress are posted (`evidence/posted.txt`).
+- Coordinator update of 22:28 PST (step 3): a readable portrait pair per model. Rule: the addition of 22:38 PST in
+  `RULE-WIDER-2026-12-05.txt` (picture case ex1, the owl; windows; lines a, b, c). Windows sheet:
+  `/home/smarton/fasth3/private/blur-textonly/portrait/pair2-windows.png`.
+- Jobs: chains `chain1385v2` (label v2, ErosMax v1t, job 213) and `chain1385v3` (label v3, Mystic v1tm025, job 214),
+  submitted 22:39 PST, each `ex1-10p-zero-s42,ex1-10p-one-s42,ex1-10p-zero-s43,ex1-10p-one-s43` on tree-ef206bbfd4a5.
+  Probe: `tt-project/t1385/wait-pair2.sh` (exit 0 once both rc files exist in run 5006's folder).
+- Next step, exactly:
+  1. `tt-project/harness/bin/fasth3-cpu /home/smarton/fasth3/tt-metal/python_env/bin/python -I tt-project/t1385/pair2_1385.py`
+     (writes `pair2-TABLE.txt` and `pair2-v2-strips.png`, `pair2-v3-strips.png` under
+     `/home/smarton/fasth3/private/blur-textonly/portrait/`, and `evidence/pair2-TABLE.txt`). A job that failed: quote
+     its last 20 log lines and first error line (`out/<label>/run.log`) before naming a cause.
+  2. Look at the two strips sheets (an AI look): per clip repainted or kept (line a).
+  3. Post `ROWS portrait-pair2` (per clip repainted or kept, K with its window, W per still window with the export
+     named, seconds a clip, picture and windows, sheet paths, "no TT Console row exists for this picture").
+  4. By the lines: ErosMax holds: nothing. ErosMax misses: one small commit moving its 8+3 row to
+     `PROMPT_TEXT_ONLY_AT` with (1344, 768). Mystic holds: one small commit moving its row into `PROMPT_TEXT_ONLY`
+     (every size). Mystic misses: nothing. Both arms repainted on a seed: no commit, say so with the sheet.
+     A commit: CPU tests by exact id, `ttp checks --target origin/ltx-rt`, slop, size check, ponytail on the exact
+     head, device test on the exact head (new labels need drive_t1385.py, run1385.sh and chain1385.sh entries first),
+     `ttp push --detach`, `landed:` note, note to sulphur (`ttp note --reply 1261d57c3d748af4`).
+  5. D3 (ErosMax 4+3 start picture, first+last 3+1 and one pass 4) still waits for task 1380's `ROWS motion`.
+- Job count: 15 of the cap of 18 in chain1385.sh after jobs 213 and 214.

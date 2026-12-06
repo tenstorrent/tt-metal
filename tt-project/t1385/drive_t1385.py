@@ -58,12 +58,12 @@ JOB = os.environ.get("T1385_JOB", "")
 PLAN = [t for t in os.environ.get("T1385_PLAN", "").split(",") if t]
 OPT = [t for t in os.environ.get("T1385_OPT", "").split(",") if t]
 LOAD_KEYS = tuple(os.environ.get("T1385_LOAD_KEYS", "").split())
-MODEL = {"srv": "v1t", "p2": "v1t", "p3": "v1tm025", "w2": "v1t", "w3": "v1tm025", "x2": "v1t", "x3": "v1tm025", "y2": "v1t", "y3": "v1tm025", "z2": "v1t", "z3": "v1tm025"}[LABEL]
+MODEL = {"srv": "v1t", "p2": "v1t", "p3": "v1tm025", "w2": "v1t", "w3": "v1tm025", "x2": "v1t", "x3": "v1tm025", "y2": "v1t", "y3": "v1tm025", "z2": "v1t", "z3": "v1tm025", "v2": "v1t", "v3": "v1tm025"}[LABEL]
 PDD = False
 REFINE = 3
 TWO_PASS = {"MINIMAX_H3_SAMPLER": "lcm", "MINIMAX_H3_LOWRES_STEPS": "8", "MINIMAX_H3_LOWRES_SCALE": "2/3",
             "MINIMAX_H3_LOWRES_UPSCALE": "learned", "MINIMAX_H3_REFINE_STEPS": str(REFINE),
-            "MINIMAX_H3_PROMPT_REUSE": "0", **({"H3_SOL_DENSE_JOB": "1"} if LABEL in ("p3", "w3", "x3", "y3", "z3") else {})}  # fmt: skip
+            "MINIMAX_H3_PROMPT_REUSE": "0", **({"H3_SOL_DENSE_JOB": "1"} if LABEL in ("p3", "w3", "x3", "y3", "z3", "v3") else {})}  # fmt: skip
 # arm: (forwards asked, request switches, forwards that run, noise draws, PDD node the refine forward starts from)
 ARMS = {
     "unset": (8, TWO_PASS, 8 + REFINE, 2, None),
@@ -153,7 +153,7 @@ def _sha(path):
 
 
 def clip_of(token):
-    m = re.fullmatch(r"(ex4)-(%s)-(%s)-s(\d+)" % ("|".join(sorted(SHAPES, key=len, reverse=True)), "|".join(ARMS)), token)
+    m = re.fullmatch(r"(ex4|ex1)-(%s)-(%s)-s(\d+)" % ("|".join(sorted(SHAPES, key=len, reverse=True)), "|".join(ARMS)), token)
     assert m, f"bad plan token {token}"
     case, shape, arm, seed = m.group(1), m.group(2), m.group(3), int(m.group(4))
     dur, width, height, picture = SHAPES[shape]
@@ -403,7 +403,7 @@ def test_t1385(mesh_device):
         keys, notes = {}, {}
         for k, f in c["files"].items():
             notes[k] = {"from": Path(f).name, "sha256": _sha(f),
-                        "why": "case ex4's pictures of the chat's mode_matrix_inputs, fitted to the clip's size (tasks 1315, 1327)"}  # fmt: skip
+                        "why": f"case {c['case']}'s pictures of the chat's mode_matrix_inputs, fitted to the clip's size (tasks 1315, 1327)"}  # fmt: skip
             keys[k] = Image.open(f).convert("RGB")
         env = dict(c["env"])
         two, ran_forwards = "MINIMAX_H3_LOWRES_STEPS" in env, c["ran"]

@@ -1,0 +1,6 @@
+t1385 STATE, 22:50 PST 12-05 (run 5006)
+landed: D1 3c7abf8888f2 + D2 ef206bbfd4a5 on ltx-rt at 22:31 PST; notes posted.
+running: portrait pair 2, blx04 jobs 213 (v2 ErosMax) and 214 (v3 Mystic), chains chain1385v2 / chain1385v3.
+probe: tt-project/t1385/wait-pair2.sh
+next: pair2_1385.py -> look at strips -> ROWS portrait-pair2 -> step 4 commit if the lines say so (NOTES.md, last section).
+open: D3 waits for task 1380's ROWS motion ero4|st31|st4 (branch t1385-full, cbfd1b181c06).
