@@ -23,6 +23,8 @@ void bind_uniform_operation(nb::module_& mod) {
             input (ttnn.Tensor): The tensor that provides the shape for the generated uniform tensor.
             from (float32): The lower bound of the uniform distribution. Defaults to 0.
             to (float32): The upper bound of the uniform distribution. Defaults to 1.
+            seed (int, optional): Each value is a function of the seed and the element's position, so a seed reproduces
+                the same tensor whatever the core grid. 0 draws a fresh random seed. Defaults to 0.
 
         Keyword args:
             memory_config (ttnn.MemoryConfig, optional): Memory configuration for the operation. Defaults to `None`.
