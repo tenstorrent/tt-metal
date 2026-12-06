@@ -1154,6 +1154,49 @@
    "PL.8#test_determinism": "PASS"
   }
  },
+ "PL.9": {
+  "attempts": 0,
+  "duration_s": 793.3,
+  "history": [
+   {
+    "reused": [
+     "PL.9#test_determinism"
+    ],
+    "s": 793.3,
+    "status": "PASS",
+    "t": "2026-12-06T16:10:27"
+   }
+  ],
+  "last_run": "2026-12-06T16:10:23",
+  "log": "/scratch/dnijemcevic/bringup/deepseek_v41_flash_d_p/runs/galaxy_8x4-full/run1/logs/PL.9.log",
+  "rc": 0,
+  "reason": [],
+  "stamp": {
+   "reused": [
+    "PL.9#test_determinism"
+   ],
+   "units": {
+    "PL.9#test_determinism": "69e22c28988191de",
+    "PL.9#test_packed_walls": "48a9916156317047",
+    "PL.9#test_packed_walls.2.0": "9e839d5e5ff3061b",
+    "PL.9#test_packed_walls.3.0": "ca276f201264eb84",
+    "PL.9#test_packed_walls.4.0": "b381c7b4013858fc",
+    "PL.9#test_packed_walls.5.0": "168bb45e9eccc5d9",
+    "PL.9#test_packed_walls.6.0": "103c9173e7a8542f"
+   }
+  },
+  "started": "2026-12-06T15:57:09",
+  "status": "PASS",
+  "units": {
+   "PL.9#test_determinism": "PASS",
+   "PL.9#test_packed_walls": "PASS",
+   "PL.9#test_packed_walls.2.0": "PASS",
+   "PL.9#test_packed_walls.3.0": "PASS",
+   "PL.9#test_packed_walls.4.0": "PASS",
+   "PL.9#test_packed_walls.5.0": "PASS",
+   "PL.9#test_packed_walls.6.0": "PASS"
+  }
+ },
  "WD.1": {
   "agent": {
    "defs": {
