@@ -362,6 +362,73 @@ class GdnShard:
             ttnn.deallocate(both)
         return res
 
+    # ---- WP6 (MTP k >= 2): k + 1 rows per user, roles seq = [A, B, C, W1 .. W(k+1)], snapshots S1 .. Sk (``ttnn/mtp_k.py`` documents the semantics) -----------------
+    def enable_vk(self, vk):
+        """``vk`` = ``mtp_vk.VkCtx``.  Allocates the scratch roles W2 .. W(k+1) (DRAM, like W2 of V2) and the snapshots S2 .. Sk (S1 = ``enable_rows2``'s ``snap``)."""
+        self.enable_rows2(vk.rs, vk.out2)
+        self.vk, self.k = vk, vk.k
+        z = lambda: ttnn.from_torch(  # noqa: E731
+            torch.zeros(1, 1, self.rows, D.QKV_WIDTH), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.mesh, memory_config=DRAM
+        )  # fmt: skip
+        self.wk = [z() for _ in range(vk.k)]  # W2 .. W(k+1)
+        self.snaps = [self.snap] + [
+            gdn_p3.alloc_state(self.mesh, self.rows)
+            if gdn_p3.enabled()
+            else ttnn.from_torch(
+                torch.zeros(self.rows, D.HEADS, D.HEAD_DIM, D.HEAD_DIM),
+                dtype=ttnn.float32,
+                layout=ttnn.TILE_LAYOUT,
+                device=self.mesh,
+                memory_config=DRAM,
+                mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh),
+            )  # fmt: skip
+            for _ in range(vk.k - 1)
+        ]  # S1 .. Sk
+
+    def _seq(self):
+        a, b, c, w1 = self.ring
+        return [a, b, c, w1] + self.wk
+
+    def mixer_vk(self, block):
+        """k + 1 rows per user (row j of user u in lane j B + u): step j reads ``seq[j .. j+2]``, writes ``seq[j+3]``; the state after row j is copied to S_{j+1} (j < k); the d rows
+        of group j are moved to lanes 0..B-1 (``up_j``) and the outputs merged back (``down_j``).  After the call the state is S_{k+1}, the roles are un-committed.
+        """
+        seq = self._seq()
+        k, rs = self.k, self.vk.rs
+        proj = self.project(block)
+        projs = [rs.up(j, proj) for j in range(1, k + 1)]  # rows of group j -> lanes 0..B-1
+        self._run(proj, seq[0:3], seq[3])
+        both = self.out
+        for j in range(1, k + 1):
+            ttnn.copy(self.state, self.snaps[j - 1])  # S_j: the state after row j - 1
+            self._run(projs[j - 1], seq[j : j + 3], seq[j + 3], out=self.out2)
+            lo = rs.down(j, self.out2)
+            nxt = ttnn.add(both, lo, memory_config=self.out_mc)
+            ttnn.deallocate(lo)
+            if both is not self.out:
+                ttnn.deallocate(both)
+            both = nxt
+        res = self.out_project(both)
+        if both is not self.out and not self.out_direct:
+            ttnn.deallocate(both)
+        return res
+
+    def commit_vk(self):
+        """Interim where-chain (``mtp_k.chain_ring`` / ``chain_state`` are its host model): ring A' B' C' in place, in this order, then the state.  Masks: ``vk.ge[m]`` = (adv >= m) [1,1,B,1],
+        ``vk.eq[m]`` = (adv == m) [1,B,1,1] (derived on device from the per-lane advance index before the layers, ``VkCtx.derive_masks``).
+        """
+        seq, k, vk = self._seq(), self.k, self.vk
+        for dst, base in (
+            (seq[0], 1),
+            (seq[1], 2),
+            (seq[2], 3),
+        ):  # A' <- seq[1 + (adv - 1)], B' <- seq[2 + (adv - 1)], C' <- seq[3 + (adv - 1)]
+            ttnn.where(vk.ge[2], seq[base + 1], seq[base], output_tensor=dst)
+            for m in range(3, k + 2):
+                ttnn.where(vk.ge[m], seq[base + m - 1], dst, output_tensor=dst)
+        for m in range(1, k + 1):
+            ttnn.where(vk.eq[m], self.snaps[m - 1], self.state, output_tensor=self.state)
+
     def commit(self):
         """Per lane: advanced 1 (mask ``m_adv2`` = 0): roles (t-3, t-2, t-1) <- (B, C, W1), state S1; advanced 2: (C, W1, W2), state S2 (stays)."""
         a, b, c, w1 = self.ring
