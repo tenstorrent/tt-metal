@@ -260,7 +260,31 @@ def _trace_sig(model, pos0: int, steps: int) -> str:
     return hashlib.md5(repr(ids).encode()).hexdigest()[:10]
 
 
-def _arm(model, io, n: int, window: int, diag: bool) -> dict:
+def stage_replay_us(model, pos: int, reps: int = 20, windows: int = 5) -> dict | None:
+    """Device-only us per replay of EACH stage trace (A = the layers before the PLE layer, P = PLE, B = the rest + the head) at ``pos``: ``reps`` back-to-back replays of one stage handle, median of
+    ``windows``.  Localizes a whole-step replay gap to a layer range.  None when a stage variant of ``pos`` is not captured (or the model has no stages).
+    """
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn.model import phases
+
+    ctx = phases(model.cfg, pos)
+    out = {}
+    for st in model.stages:
+        handle = model._traces.get(st.key(ctx))
+        if handle is None:
+            return None
+        wins = []
+        for _ in range(windows):
+            model.driver.sync()
+            t0 = time.perf_counter()
+            for _ in range(reps):
+                model.driver.replay(handle[0], blocking=False)
+            model.driver.sync()
+            wins.append((time.perf_counter() - t0) / reps * 1e6)
+        out[st.name] = round(sorted(wins)[len(wins) // 2], 2)
+    return out or None
+
+
+def _arm(model, io, n: int, window: int, diag: bool, stages: bool = False) -> dict:
     """The measurements after ONE loaded state: the pipelined window (``win_ms``); with ``diag`` also a short non-pipelined step window (wall + host ms), then the trace signature of every position run
     and the device-only replay figure (``rep_us``) at the last position (the replay rewrites that position's state, so it runs last).
     """
@@ -274,6 +298,8 @@ def _arm(model, io, n: int, window: int, diag: bool) -> dict:
         last = n + window + STEP_WIN - 1 if sw else last
         out["sig"] = _trace_sig(model, n, last - n + 1)
     out["rep_us"] = _replay_us(model, last)
+    if stages:
+        out["stg_us"] = stage_replay_us(model, last)  # after rep_us: the same position, the same state
     return out
 
 
@@ -286,7 +312,7 @@ def _replay_us(model, pos: int) -> float | None:
 
 
 def ttft_sweep(
-    model, driver, io, ns, *, seed: int = 0, v2: bool | None = None, v2_eager_max: int = 128, window: int = 0, diag: bool = False, dup: int = 0, rec=print
+    model, driver, io, ns, *, seed: int = 0, v2: bool | None = None, v2_eager_max: int = 128, window: int = 0, diag: bool = False, dup: int = 0, stages: bool = False, rec=print
 ) -> list[dict]:  # fmt: skip
     """Per prompt length n (B = the model's live users, equal-length random token ids): seconds of SP4 (``prefill_batch``, serial users) vs the decode feed (plain: n traced steps;
     V2: ``feed_prompts`` traced forced rounds = H5b, and the eager feed for n <= ``v2_eager_max``).  The FIRST feed is cold (trace capture, one per process) and is reported
@@ -297,6 +323,7 @@ def ttft_sweep(
     hand-off vs after the decode feed at identical positions, in one process (``win_delta_pct`` = SP4 vs feed, mean of the two); ``rep_feed_us`` / ``rep_sp4_us``: the device-only replay figure at the
     window's last position right after each window (None where unavailable).  ``diag`` (with ``window``): per state also ``STEP_WIN`` non-pipelined ``step`` calls (``diag_feed`` / ``diag_sp4``: per window
     step_wall_ms, step_host_ms = the host side of a step, sig = trace identity of every position run) and ``sig_same`` = every window of the cell used the same traces.
+    ``stages`` (with ``window``): per state also ``stage_replay_us`` at the window's last position (``stg_feed`` / ``stg_sp4``: per arm {A, P, B: us per stage replay}).
     """
     v2 = hasattr(model, "feed_prompts") if v2 is None else v2
     B, rng = model.B if v2 else model.opts.live, random.Random(seed)
@@ -334,12 +361,16 @@ def ttft_sweep(
                         fs.append(round(_feed_plain(model, prompts, io), 3))
                     else:
                         ss.append(round(prefill_batch(model, prompts, driver=driver, io=io, mode_="sp4", strict=True).prefill_s, 3))  # fmt: skip
-                    arms[kind].append(_arm(model, io, n, window, diag))
+                    arms[kind].append(_arm(model, io, n, window, diag, stages))
                 fw, sw = [a["win_ms"] for a in arms["feed"]], [a["win_ms"] for a in arms["sp4"]]
                 r.update(
                     feed_s=fs[0], feed_s2=fs[1], sp4_s=ss[0], sp4_s2=ss[1], window=window, win_feed_ms=fw, win_sp4_ms=sw,
                     rep_feed_us=[a.get("rep_us") for a in arms["feed"]], rep_sp4_us=[a.get("rep_us") for a in arms["sp4"]],
                 )  # fmt: skip
+                if stages:
+                    r.update(
+                        stg_feed=[a.get("stg_us") for a in arms["feed"]], stg_sp4=[a.get("stg_us") for a in arms["sp4"]]
+                    )
                 if diag:
                     keep = ("step_wall_ms", "step_host_ms", "sig")
                     r.update({f"diag_{k}": [{x: a.get(x) for x in keep} for a in v] for k, v in arms.items()})

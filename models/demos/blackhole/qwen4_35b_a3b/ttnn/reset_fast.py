@@ -13,6 +13,7 @@ import os
 import ttnn
 
 ENV = "QWEN4_RESET"
+METHOD_ENV = "QWEN4_RESET_METHOD"  # "copy": always zeros_like + copy (gate R measures what the fallback costs); anything else: fill first
 STATS = {"fill": 0, "zeros_like_copy": 0, "fallback": 0}
 _method: dict = {}  # (dtype, layout, memory config) -> the method that worked
 
@@ -24,7 +25,7 @@ def device() -> bool:
 def zero_(t) -> str:
     """Zero the existing device tensor ``t`` in place without any host tensor; returns the method used."""
     key = (str(t.dtype), str(t.layout), repr(t.memory_config()))
-    if _method.get(key, "fill") == "fill":
+    if os.environ.get(METHOD_ENV) != "copy" and _method.get(key, "fill") == "fill":
         try:
             ttnn.fill(t, 0.0, output_tensor=t)
             _method[key] = "fill"

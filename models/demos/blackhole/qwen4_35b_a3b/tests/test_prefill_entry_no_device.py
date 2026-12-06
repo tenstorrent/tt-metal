@@ -340,3 +340,38 @@ def test_ttft_sweep_diag_adds_the_host_step_window_and_the_trace_identity():
         d["step_wall_ms"] for d in b["diag_sp4"]
     ] == [16.5, 16.5]
     assert b["rep_feed_us"] == [14000.0, 14000.0] and b["rep_sp4_us"] == [14100.0, 14100.0]
+
+
+class StageModel(WinModel):
+    """WinModel with the A | P | B stage traces and a driver that records which handle is replayed."""
+
+    def __init__(self):
+        super().__init__()
+        self.stages = [SimpleNamespace(name=n, key=lambda ctx, n=n: (n,)) for n in "APB"]
+        self._traces = {(n,): (f"h{n}", None) for n in "APB"}
+        self.replayed = []
+        self.driver = SimpleNamespace(sync=lambda: None, replay=lambda h, blocking=False: self.replayed.append(h))
+
+
+def test_stage_replay_times_each_stage_trace_back_to_back(monkeypatch):
+    monkeypatch.setattr(M, "phases", lambda cfg, pos: None)
+    m = StageModel()
+    out = entry.stage_replay_us(m, 10, reps=3, windows=2)
+    assert list(out) == ["A", "P", "B"] and all(v >= 0 for v in out.values())
+    assert m.replayed == ["hA"] * 6 + ["hP"] * 6 + ["hB"] * 6  # one stage at a time, reps x windows each
+    del m._traces[("P",)]
+    assert entry.stage_replay_us(m, 10) is None  # a missing variant: no figure, no partial dict
+    assert entry.stage_replay_us(WinModel(), 10) is None  # no stages
+
+
+def test_ttft_sweep_stages_records_the_stage_replay_per_arm(monkeypatch):
+    monkeypatch.setattr(M, "phases", lambda cfg, pos: None)
+    m, recs = StageModel(), []
+    entry.ttft_sweep(m, WinDriver(m), None, [8], window=8, stages=True, rec=lambda **k: recs.append(k))
+    (r,) = recs
+    assert len(r["stg_feed"]) == len(r["stg_sp4"]) == 2 and all(
+        list(a) == ["A", "P", "B"] for a in r["stg_feed"] + r["stg_sp4"]
+    )
+    recs.clear()
+    entry.ttft_sweep(m, WinDriver(m), None, [8], window=8, rec=lambda **k: recs.append(k))
+    assert "stg_feed" not in recs[0]  # off by default

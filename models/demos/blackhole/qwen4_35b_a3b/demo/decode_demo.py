@@ -59,8 +59,24 @@ def ttft_sweep(a, model, driver, io):
         window=a.ttft_window,
         diag=a.ttft_diag,
         dup=a.ttft_dup,
+        stages=a.ttft_stages,
         rec=rec,
     )
+
+
+def reset_gate(a, model, driver, io):
+    """``--reset-gate N``: chip gate R (ttnn/prefill/reset_gate.py); rc 11 when the verdict fails (a clean verdict failure, not a crash)."""
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn.prefill import reset_gate as rg
+
+    def rec(**k):
+        print(json.dumps(k), flush=True)
+        if a.json:
+            with open(a.json, "a") as f:
+                f.write(json.dumps(k) + "\n")
+
+    v = rg.run(model, driver, io, a.reset_gate, rec=rec)
+    model.close()
+    raise SystemExit(0 if v["pass"] else 11)
 
 
 def load_prompts(a):
@@ -223,6 +239,8 @@ def run_mtp_v2(a, mesh, prompts, ms=None, hooks=None, sp4=False):
             ttft_sweep(a, model, driver, io)
             model.close()
             return
+        if a.reset_gate:
+            reset_gate(a, model, driver, io)
         pf = entry.prefill_batch(
             model,
             prompts,
@@ -300,7 +318,19 @@ def main():
         "--ttft-dup",
         type=int,
         default=0,
-        help="--ttft-sweep: every n also runs with only this many distinct prompts (lane u gets prompt u % K: all lanes live, little lane diversity), after a random-prompt control of the same n in the same process",
+        help="--ttft-sweep: every n also runs with only this many distinct prompts (lane u gets prompt u %% K: all lanes live, little lane diversity), after a random-prompt control of the same n in the same process",
+    )
+    ap.add_argument(
+        "--ttft-stages",
+        action="store_true",
+        help="--ttft-window: per state also the device-only replay time of each stage trace (A | P | B) at the window's last position",
+    )
+    ap.add_argument(
+        "--reset-gate",
+        type=int,
+        default=0,
+        metavar="N",
+        help="chip gate R for QWEN4_RESET=device (prompt length N, plain model, --prefill sp4 --ring): host vs device vs device-copy reset on the same buffers: timings, state digests, buffer addresses, tokens; rc 11 on a failed verdict",
     )
     ap.add_argument(
         "--ttft-diag",
@@ -403,8 +433,8 @@ def main():
     )  # auto = SP4 iff min(len) >= 12 x B (entry.floor); the batch decides inside prefill_batch
     if sp4 and not a.ring:
         raise SystemExit("--prefill sp4|auto needs --ring (the 1x4 mesh)")
-    if a.ttft_sweep and entry.mode(a.prefill) != "sp4":
-        raise SystemExit("--ttft-sweep needs --prefill sp4")
+    if (a.ttft_sweep or a.reset_gate) and entry.mode(a.prefill) != "sp4":
+        raise SystemExit("--ttft-sweep / --reset-gate need --prefill sp4")
 
     prompts = load_prompts(a)
     from models.demos.blackhole.qwen4_35b_a3b.ttnn import gdn_p3
@@ -470,6 +500,8 @@ def main():
                 ttft_sweep(a, model, driver, io)
                 model.close()
                 return
+            if a.reset_gate:
+                reset_gate(a, model, driver, io)
             pf = entry.prefill_batch(
                 model,
                 prompts,

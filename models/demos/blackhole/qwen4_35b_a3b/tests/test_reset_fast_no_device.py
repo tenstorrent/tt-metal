@@ -170,3 +170,12 @@ def test_reset_state_syncs_the_driver_only_in_device_mode(monkeypatch):
     monkeypatch.setenv(reset_fast.ENV, "device")
     Qwen4Model.reset_state(m)
     assert synced == [1]
+
+
+def test_forced_copy_method_skips_fill_without_caching_a_fallback(ops, monkeypatch):
+    log, _ = ops
+    monkeypatch.setenv(reset_fast.METHOD_ENV, "copy")
+    assert reset_fast.zero_(T("a")) == "zeros_like_copy" and ("fill", "a") not in log
+    assert reset_fast.STATS["fallback"] == 0 and not reset_fast._method  # a measurement mode, not a refusal
+    monkeypatch.delenv(reset_fast.METHOD_ENV)
+    assert reset_fast.zero_(T("b")) == "fill"
