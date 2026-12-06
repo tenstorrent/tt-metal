@@ -60,7 +60,7 @@ MATMUL_FORMATS = input_output_formats(
     ]
 )
 DEST_SYNC_MODES = [DestSync.Half, DestSync.Full]
-# math_matmul_test.cpp never configures stochastic rounding, so perf holds it at No and does
+# matmul_test.cpp never configures stochastic rounding, so perf holds it at No and does
 # not sweep it.
 STOCHASTIC_ROUNDING_MODES = [StochasticRounding.No]
 PERF_MATMUL_CONFIG_AXES = tuple(
@@ -282,7 +282,7 @@ def test_perf_math_matmul(
     )
 
     configuration = PerfConfig(
-        "sources/math_matmul_test.cpp",
+        "sources/matmul_test.cpp",
         formats,
         run_types=ALL_PERF_RUN_TYPES,
         templates=[
@@ -290,6 +290,11 @@ def test_perf_math_matmul(
             DEST_SYNC(matmul_config.dest_sync),
             THROTTLE_LEVEL(throttle),
             MATMUL_ROW_MOP(row_mop),
+            # 128 is 8× faster than the original 1024 and within 0.2% of its
+            # TILE_LOOP mean/median/max on a WH card (counters off).  Every
+            # variant still exceeds MOP_LOOP_MAX (127) so the mop_loops()
+            # factoring path remains exercised.
+            LOOP_FACTOR(128),
         ],
         runtimes=[
             DEST_INDEX(matmul_config.dst_index),
@@ -321,11 +326,6 @@ def test_perf_math_matmul(
                 matmul_config.tile_dimensions.in1_tile_r_dim,
                 matmul_config.tile_dimensions.in1_tile_c_dim,
             ),
-            # 128 is 8× faster than the original 1024 and within 0.2% of its
-            # TILE_LOOP mean/median/max on a WH card (counters off).  Every
-            # variant still exceeds MOP_LOOP_MAX (127) so the mop_loops()
-            # factoring path remains exercised.
-            LOOP_FACTOR(128),
         ],
         variant_stimuli=StimuliConfig(
             None,

@@ -85,10 +85,26 @@ TINY_TILES_MATMUL_COMBINATIONS += sweep_matmul_tile_shape_pairs(
 )
 
 
+def _not_covered_elsewhere(matmul_config) -> bool:
+    """Stochastic rounding off with no transpose is the plain matmul: test_matmul
+    checks those full tiles and test_math_matmul those tiny tiles."""
+    return (
+        matmul_config.stochastic_rnd != StochasticRounding.No
+        or matmul_config.face_layout_config.unpack_transpose_faces != Transpose.No
+    )
+
+
+UNPACK_MATMUL_COMBINATIONS = [
+    config
+    for config in MATMUL_COMBINATIONS + TINY_TILES_MATMUL_COMBINATIONS
+    if _not_covered_elsewhere(config)
+]
+
+
 @pytest.mark.nightly
 @parametrize(
     math_fidelity=ALL_MATH_FIDELITIES,
-    matmul_config=MATMUL_COMBINATIONS + TINY_TILES_MATMUL_COMBINATIONS,
+    matmul_config=UNPACK_MATMUL_COMBINATIONS,
 )
 def test_unpack_matmul(
     math_fidelity,

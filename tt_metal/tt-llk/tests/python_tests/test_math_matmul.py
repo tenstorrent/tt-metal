@@ -411,7 +411,7 @@ def run_math_matmul(
 
     def make_config(mop_per_row):
         return TestConfig(
-            "sources/math_matmul_test.cpp",
+            "sources/matmul_test.cpp",
             formats,
             templates=[
                 STOCHASTIC_ROUNDING(matmul_config.stochastic_rnd),
@@ -420,11 +420,11 @@ def run_math_matmul(
                 MATMUL_ROW_MOP(mop_per_row),
                 DEST_SYNC(matmul_config.dest_sync),
                 PERF_RUN_TYPE(PerfRunType.L1_TO_L1),
+                LOOP_FACTOR(1),
             ],
             runtimes=[
                 TILE_COUNT(matmul_config.tile_dimensions.tile_cnt),
                 NUM_BLOCKS(num_blocks),
-                LOOP_FACTOR(1),
                 NUM_TILES_IN_BLOCK(num_tiles_in_block),
                 NUM_FACES(num_faces, num_faces_in0, num_faces_in1),
                 UNPACK_TRANS_FACES(transpose),

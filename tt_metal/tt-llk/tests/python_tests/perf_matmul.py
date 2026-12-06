@@ -10,13 +10,10 @@ from helpers.llk_params import (
     ALL_MATH_FIDELITIES,
     DestAccumulation,
     DestSync,
-    Transpose,
 )
 from helpers.matmul_sweep import (
-    PERF_RING_TILES,
     dest_corner_mn,
-    generate_tile_dims,
-    unpack_matmul_fits_perf_ring,
+    matmul_fits_l1,
 )
 from helpers.param_config import (
     flat_axes,
@@ -24,21 +21,12 @@ from helpers.param_config import (
     max_dest_tiles,
     parametrize,
 )
-from helpers.perf.core import ALL_PERF_RUN_TYPES, PerfConfig
-from helpers.stimuli_config import StimuliConfig
-from helpers.test_variant_parameters import (
-    CRK_TILE_DIMM,
-    DEST_SYNC,
-    LOOP_FACTOR,
-    MATH_FIDELITY,
-    NUM_FACES,
-    THROTTLE_LEVEL,
-    TILE_COUNT,
-    UNPACK_TRANS_FACES,
-)
+from helpers.perf.core import ALL_PERF_RUN_TYPES
+from test_matmul import _run_matmul_test
 
-# Cold start, functional-max inner dim, and reuse/bandwidth.
-KT_DIMS = [1, 4, 32]
+# Long K only: perf_math_matmul times kt 1 and 4 through the same kernel. kt=32 is
+# perf-only, and only the shapes whose matrices fit in L1 are swept.
+KT_DIMS = [32]
 DEST_SYNC_MODES = [DestSync.Half, DestSync.Full]
 
 
@@ -50,7 +38,6 @@ def generate_dest_corner_combinations(max_tiles: int, kt_dims=KT_DIMS) -> List[t
         )
         for mt_dim, nt_dim in dest_corner_mn(max_tiles)
         for kt_dim in kt_dims
-        if unpack_matmul_fits_perf_ring(mt_dim, nt_dim, kt_dim)
     ]
 
 
@@ -94,6 +81,12 @@ def matmul_combos(
         for matrix_a, matrix_b in dimensions[
             _max_tiles(format, accumulation, dest_sync)
         ]
+        if matmul_fits_l1(
+            format,
+            matrix_a[0] // TILE_DIM,
+            matrix_b[1] // TILE_DIM,
+            matrix_a[1] // TILE_DIM,
+        )
     ]
 
 
@@ -131,47 +124,16 @@ def test_perf_matmul(
     kt_dim,
     math_fidelity,
 ):
-    # Calculate all matmul dimensions using helper function
-    dims = generate_tile_dims(
-        (
-            [rt_dim * TILE_DIM, kt_dim * TILE_DIM],
-            [kt_dim * TILE_DIM, ct_dim * TILE_DIM],
-        )
-    )
-
-    variant_tile_count = dims.rt_dim * dims.ct_dim * dims.kt_dim
-    # PERF_ADDRESS rings are PERF_RING_TILES (tests/helpers/include/perf.h).
-    # Cap L1 stimuli so K=32 dest-fill Float32 does not overflow Tensix L1.
-    # Unpack MOP occupancy is filtered in generate_dest_corner_combinations.
-    stimuli_tiles = min(variant_tile_count, PERF_RING_TILES)
-
-    configuration = PerfConfig(
-        "sources/matmul_test.cpp",
+    _run_matmul_test(
+        math_fidelity,
         formats,
+        dest_acc,
+        ct_dim,
+        rt_dim,
+        kt_dim,
+        dest_sync,
+        is_perf=True,
+        perf_report=perf_report,
         run_types=ALL_PERF_RUN_TYPES,
-        templates=[
-            MATH_FIDELITY(math_fidelity),
-            DEST_SYNC(dest_sync),
-            THROTTLE_LEVEL(),
-        ],
-        runtimes=[
-            UNPACK_TRANS_FACES(Transpose.No),
-            NUM_FACES(),
-            LOOP_FACTOR(64),
-            TILE_COUNT(variant_tile_count),
-            CRK_TILE_DIMM(dims.ct_dim, dims.rt_dim, dims.kt_dim),
-        ],
-        variant_stimuli=StimuliConfig(
-            None,
-            formats.input_format,
-            None,
-            formats.input_format,
-            formats.output_format,
-            tile_count_A=stimuli_tiles,
-            tile_count_B=stimuli_tiles,
-            tile_count_res=min(dims.rt_dim * dims.ct_dim, PERF_RING_TILES),
-        ),
-        dest_acc=dest_acc,
+        loop_factor=64,
     )
-
-    configuration.run(perf_report)

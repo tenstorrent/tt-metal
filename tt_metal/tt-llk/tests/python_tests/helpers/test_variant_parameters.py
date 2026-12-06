@@ -1837,7 +1837,9 @@ class INPUT_DIMENSIONS(RuntimeParameter):
 
 
 @dataclass
-class LOOP_FACTOR(RuntimeParameter):
+class LOOP_FACTOR(TemplateParameter, RuntimeParameter):
+    """Passed in ``templates`` it is a constexpr; in ``runtimes`` a RuntimeParams field."""
+
     loop_factor: int = 1
 
     def convert_to_cpp(self) -> str:

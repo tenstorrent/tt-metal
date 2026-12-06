@@ -246,6 +246,25 @@ def _one_sided_constants(mine, theirs):
     return drop
 
 
+def _one_sided_duplicates(mine, theirs):
+    """{module: columns only I have there that repeat a column both sides have, row by row}."""
+    theirs_values = _module_values(theirs)
+    drop = {}
+    for module in {m for m, _ in _module_values(mine)}:
+        rows = pd.concat(
+            [f[f[MODULE_COL] == module] for f in mine], ignore_index=True
+        ).dropna(axis=1, how="all")
+        cols = [c for c in _config_cols(rows.columns) if c != MODULE_COL]
+        shared = [c for c in cols if (module, c) in theirs_values]
+        # A count column scales the raw cycles, so it stays even where it repeats another column.
+        for col in cols:
+            if col in COUNT_COLUMNS or (module, col) in theirs_values:
+                continue
+            if any(rows[col].astype(str).equals(rows[o].astype(str)) for o in shared):
+                drop.setdefault(module, set()).add(col)
+    return drop
+
+
 def _fill_count(frames, module, col):
     for frame in frames:
         rows = frame[MODULE_COL] == module
@@ -265,8 +284,18 @@ def _drop_one_sided_constants(cur_frames, base_frames):
     A count column (``loop_factor``, ``tile_cnt``) is not dropped: it scales the
     raw cycles. The side without it gets 1, the value helpers/perf/core.py assumes,
     so ``loop_factor=32`` against a test that never looped stays unmatched.
+
+    A column only one side has that repeats a column both sides have (the same
+    value on every row) is dropped too: it varies with its twin, so it cannot
+    tell points apart, yet it would still rewrite every key.
     """
     for mine, theirs in ((cur_frames, base_frames), (base_frames, cur_frames)):
+        duplicates = _one_sided_duplicates(mine, theirs)
+        for module, cols in duplicates.items():
+            for frame in mine:
+                rows = frame[MODULE_COL] == module
+                for col in cols & set(frame.columns):
+                    frame[col] = frame[col].astype(object).mask(rows)
         for module, cols in _one_sided_constants(mine, theirs).items():
             for col in cols & COUNT_COLUMNS:
                 _fill_count(theirs, module, col)
