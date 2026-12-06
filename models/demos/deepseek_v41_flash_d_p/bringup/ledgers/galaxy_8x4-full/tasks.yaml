@@ -6415,7 +6415,7 @@ tasks:
     change:
       INDEXER_QK_FIDELITY: lofi
   deps:
-  - AC.1
+  - AC.1P
   paths:
   - models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md
   - models/demos/deepseek_v41_flash_d_p/bringup/REMOVED.md
@@ -6594,7 +6594,7 @@ tasks:
     metrics: {}
 - id: AC.1
   title: 'OWNER 2026-12-06: checkpoint check before the LoFi work: 5120 accuracy (rung last, every layer vs its noise floor), determinism, and bit identity
-    at 5120 / 8192 vs bt_cc1 (gate only)'
+    at 5120 vs bt_cc1 (gate only)'
   step: perf
   role: fix
   precheck: true
@@ -6607,8 +6607,7 @@ tasks:
     cmd: BRINGUP_CHUNK=5120 BRINGUP_RUNG=last scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/common/bringup/tests/test_ladder.py && BRINGUP_CHUNK=5120
       scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/common/bringup/tests/test_determinism.py && BRINGUP_CHUNK=5120 scripts/run_safe_pytest.sh
       --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_determinism.py && BRINGUP_CHUNK=5120 CROSS_LABEL=bt_ac1_5120 CROSS_REF_LABEL=bt_cc1_5120
-      scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_cross_branch.py && BRINGUP_CHUNK=8192 CROSS_LABEL=bt_ac1_8192
-      CROSS_REF_LABEL=bt_cc1_8192 scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_cross_branch.py
+      scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_cross_branch.py
     metrics:
       err_layer_L*: <= limit
       err_state_*_L*: <= limit
@@ -6618,6 +6617,22 @@ tasks:
       cross_branch_mismatch_*: == 0
       cross_branch_repeat_mismatch_*: == 0
       cross_branch_compared_*: '> 0'
+  brief:
+    prior_work: VF.1, VX.1, VX.1P
+    details: Gate only. A failure goes to the overseer.
+- id: AC.1P
+  title: 'OWNER 2026-12-06: checkpoint check: bit identity at 8192 vs bt_cc1_8192 (gate only)'
+  step: perf
+  role: fix
+  precheck: true
+  device: true
+  ab_mode: none
+  deps:
+  - AC.1
+  paths: []
+  gate:
+    cmd: BRINGUP_CHUNK=8192 CROSS_LABEL=bt_ac1_8192 CROSS_REF_LABEL=bt_cc1_8192 scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_cross_branch.py
+    metrics: {}
   brief:
     prior_work: VF.1, VX.1, VX.1P
     details: Gate only. A failure goes to the overseer.
