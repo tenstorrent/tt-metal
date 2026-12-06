@@ -1,0 +1,153 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Ergo prefill attention: GQA 64 q / 8 kv heads, head_dim 128, per-head QK RMSNorm, no biases, no sinks.
+
+The mesh is GPT-OSS prefill's: TP=8 on the columns (8 q heads and the 1 kv head they share per chip) and
+SP=4 on the rows. The fused ``wqkv`` is regrouped per chip so a column slice holds its 8 q heads, then its
+k head, then its v head. Sliding layers (window 512) apply interleaved RoPE after the norms; global layers
+use no position embedding and full causal attention. K (after norm and RoPE) and V go into the block-cyclic
+SP cache, and every chunk attends through the cache-backed ring SDPA, which carries the sliding halo across
+chips and chunks.
+"""
+
+import torch
+
+import ttnn
+from models.demos.gpt_oss_d_p.tt.attention.dense_sp import dense_sp_attention
+from models.demos.gpt_oss_d_p.tt.attention.kv_cache import GptOssKVCache, write_kv_chunk
+from models.demos.gpt_oss_d_p.tt.attention.operations import apply_rope, concat_heads, split_qkv_heads_prefill
+from models.demos.gpt_oss_d_p.utils.general_utils import get_cache_file_name
+
+SDPA_CHUNK = 128
+
+
+def _norm_weight(weight: torch.Tensor) -> torch.Tensor:
+    return weight.float().reshape(1, 1, 1, -1)
+
+
+class ErgoAttention:
+    def __init__(self, mesh_device, config, state_dict, layer_idx, ccl_manager, mesh_config, cache_path):
+        self.mesh_device = mesh_device
+        self.config = config
+        self.layer_idx = layer_idx
+        self.ccl = ccl_manager
+        self.mesh_config = mesh_config
+        self.is_global = config.is_global(layer_idx)
+        self.sliding_window = None if self.is_global else config.sliding_window
+        tp = mesh_config.tp
+        hd = config.head_dim
+        q_heads, kv_heads = config.num_attention_heads, config.num_key_value_heads
+        assert kv_heads == tp, f"one kv head per TP chip: {kv_heads} kv heads, TP={tp}"
+        self.local_heads = q_heads // tp
+
+        wqkv = wo = q_norm = k_norm = None
+        if state_dict:
+            w = state_dict["attention.wqkv.weight"]
+            q, k, v = w.split([q_heads * hd, kv_heads * hd, kv_heads * hd], dim=0)
+            per_chip = [torch.cat([q.chunk(tp)[c], k.chunk(tp)[c], v.chunk(tp)[c]], dim=0).T for c in range(tp)]
+            wqkv = torch.cat(per_chip, dim=-1)[None, None]
+            wo = state_dict["attention.wo.weight"].T.contiguous()[None, None]
+            q_norm = _norm_weight(state_dict["attention.q_norm.weight"])
+            k_norm = _norm_weight(state_dict["attention.k_norm.weight"])
+
+        self.wqkv = ttnn.as_tensor(
+            wqkv,
+            device=mesh_device,
+            dtype=ttnn.bfloat8_b,
+            layout=ttnn.TILE_LAYOUT,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mesh_mapper=mesh_config.column_parallel(mesh_device),
+            cache_file_name=get_cache_file_name(cache_path, "wqkv"),
+        )
+        self.wo = ttnn.as_tensor(
+            wo,
+            device=mesh_device,
+            dtype=ttnn.bfloat8_b,
+            layout=ttnn.TILE_LAYOUT,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mesh_mapper=mesh_config.row_parallel(mesh_device),
+            cache_file_name=get_cache_file_name(cache_path, "wo"),
+        )
+        self.q_norm, self.k_norm = (
+            ttnn.as_tensor(
+                t,
+                device=mesh_device,
+                dtype=ttnn.bfloat16,
+                layout=ttnn.TILE_LAYOUT,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                cache_file_name=get_cache_file_name(cache_path, name),
+            )
+            for t, name in ((q_norm, "q_norm"), (k_norm, "k_norm"))
+        )
+        self.norm_compute = ttnn.init_device_compute_kernel_config(
+            mesh_device.arch(), math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True
+        )
+        grid = mesh_device.compute_with_storage_grid_size()
+        # One column stays free for the ring CCL workers.
+        self.sdpa_program = ttnn.SDPAProgramConfig(
+            compute_with_storage_grid_size=ttnn.CoreCoord(grid.x - 1, grid.y),
+            q_chunk_size=SDPA_CHUNK,
+            k_chunk_size=SDPA_CHUNK,
+            exp_approx_mode=False,
+        )
+        self.sdpa_compute = ttnn.init_device_compute_kernel_config(
+            mesh_device.arch(), math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=False
+        )
+
+    def __call__(self, x, rope_mats, transformation_mat, kv_cache: GptOssKVCache, slot, cache_layer, cached_len):
+        """One SP chunk ``x`` [1, 1, chunk/SP, hidden] -> attention output, all-reduced over TP."""
+        seq_local = x.shape[-2]
+        sp = self.mesh_config.sp
+        xqkv = ttnn.linear(x, self.wqkv, dtype=ttnn.bfloat16)
+        q, k, v = split_qkv_heads_prefill(xqkv, self.local_heads, 1)
+        xqkv.deallocate(True)
+        q_normed = ttnn.rms_norm(
+            q, weight=self.q_norm, epsilon=self.config.rms_norm_eps, compute_kernel_config=self.norm_compute
+        )
+        k_normed = ttnn.rms_norm(
+            k, weight=self.k_norm, epsilon=self.config.rms_norm_eps, compute_kernel_config=self.norm_compute
+        )
+        q.deallocate(True)
+        k.deallocate(True)
+        q, k = q_normed, k_normed
+        if not self.is_global:
+            axis = self.mesh_config.sp_axis
+            q_rot = apply_rope(q, rope_mats, transformation_mat, kv_actual_global=cached_len, cluster_axis=axis)
+            k_rot = apply_rope(k, rope_mats, transformation_mat, kv_actual_global=cached_len, cluster_axis=axis)
+            q.deallocate(True)
+            k.deallocate(True)
+            q, k = q_rot, k_rot
+
+        write_kv_chunk(
+            kv_cache, k, v, slot_idx=slot, layer_idx=cache_layer, kv_actual=cached_len, sp_axis=self.mesh_config.sp_axis
+        )
+        k.deallocate(True)
+        v.deallocate(True)
+        cache_k, cache_v, batch_idx, capacity, bounded = kv_cache.layer_view(slot, cache_layer)
+        assert capacity > seq_local * sp, "the cache-backed ring SDPA needs a cache longer than one chunk"
+        out = dense_sp_attention(
+            q,
+            cache_k,
+            cache_v,
+            kv_actual=cached_len,
+            logical_n=cached_len + seq_local * sp,
+            n_kv=self.config.num_key_value_heads,
+            cache_global=capacity,
+            head_dim=self.config.head_dim,
+            mesh_device=self.mesh_device,
+            ccl_manager=self.ccl,
+            program_config=self.sdpa_program,
+            compute_kernel_config=self.sdpa_compute,
+            scale=self.config.head_dim**-0.5,
+            cluster_axis=self.mesh_config.sp_axis,
+            sliding_window_size=self.sliding_window,
+            circular_kv_cache=bounded,
+            slot_idx=batch_idx,
+        )
+        q.deallocate(True)
+        heads = concat_heads(out)
+        out.deallocate(True)
+        partial = ttnn.matmul(heads, self.wo, dtype=ttnn.bfloat16)
+        heads.deallocate(True)
+        return self.mesh_config.allreduce(partial, self.ccl, axis=self.mesh_config.tp_axis)

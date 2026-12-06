@@ -1,0 +1,10 @@
+{
+  "env": {
+    "PREFILL_MODEL": "ergo_d_p",
+    "PREFILL_FABRIC_MODE": "1d_ring",
+    "PREFILL_SP": "4",
+    "PREFILL_TP": "8",
+    "PREFILL_LAYER_ACK_D2H": "0",
+    "PREFILL_MAX_SEQ_LEN": "1049600"
+  }
+}
