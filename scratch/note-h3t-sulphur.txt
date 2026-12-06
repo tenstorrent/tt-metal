@@ -1,0 +1,23 @@
+Option for your own A/B, not a default change: old Eros (h3-10eros) first+last-frame 10 s stream clips can run 3 forwards instead of 4. Send the request you send today with num_inference_steps one lower: 4 instead of 5 (this file runs num_inference_steps - 1 forwards). No other key and no tree change: it is the tree's own 3-forward plan (nodes 0 10 21 32 of 32; served runs 0 8 16 24 32). Your A/B decides; no default of ours changes.
+
+Speed (blx04 job 227, one load, same noise as served, 1344x768, 243 frames, hedgehog start + last picture, seeds 42/43/44, 2 timed clips an arm, host load about 113): 7.58 s a clip against served's 10.10 s in the same job (served reads 8.83 s on a quiet host); the target is 8.0 s. Forwards: 3 x 1.889 s against 4 x 2.025 s. The first clip at this step count cost 0.4 s more. This request does not get the 32 px decode tile overlap that served's has: decode 1.28 s against 1.11 s.
+
+It misses three of the six lines we wrote before rendering, so look at these in your A/B:
+(i) pose jump in frames 0-12: seed 44 reads Q 0.41 against the line of 0.40 (served 0.38); seeds 42 and 43 are clean (0.24 and 0.21). On the frame sheets the eyes open over frames 2 to 5 as in served's clip: an AI look sees no jump.
+(ii) flicker of still areas against served (line: under 1.03): leaves 1.06 (0.520 against 0.490), sign text 1.07 (0.727 against 0.677). Fur flicker is 0.96 of served's and holds.
+(iii) head travel in frames 1-8: further than served on 2 of 3 seeds (seed 43: 36.4 px against 31.0; seed 44: 25.6 against 23.1). The head ducks on 1 seed, as in served's.
+It holds the other three: background swim (0.95 of served's, highest seed 0.96), seconds a clip, and head fur against served.
+
+Head fur detail (perframe.py, BOX=100,330,320,240, MARGIN=16; the start picture reads 1.00), frames 8 / 24 / 120, means of 3 seeds:
+- served: raw 1.18 / 1.45 / 1.14, as served 1.20 / 1.44 / 1.14
+- 3 forwards: raw 1.13 / 1.31 / 1.38, as served 1.15 / 1.31 / 1.38
+- TT Console LightX2V: 2.39 / 2.45 / 2.31
+So it is not sharper than served: a little softer at frames 8 and 24, sharper at frame 120, and both far under Console.
+
+Brightness against the start picture (grey levels, frames 8 / 24 / 120): raw, served -4.3 / -4.5 / -4.7 and 3 forwards -3.4 / -4.0 / -5.3; as served, +0.4 / -0.1 / -0.3 and +0.2 / -0.6 / -2.0 (1.6 darker late in the clip).
+Last frame against the last picture: 31.8 dB, served 31.9 dB.
+Against served's own clip: 27.0 dB, PCC 0.966 (another sample from the same noise, as expected with one forward fewer).
+
+Pairs on blx04, served left and 3 forwards right: /home/smarton/fasth3/private/blur-olderos/twopass/pairs/q7a-ex4fl-10-s{42,43,44}-served-left-h3t-right-{raw,as8}.mp4 (as8 = with serving's tone lift, pinned first frame and fade). Full table: /home/smarton/fasth3/private/blur-olderos/twopass/TABLE-h3t.txt.
+
+Limits: one scene, 3 seeds, and the look at the frames is an AI's, not a person's. A 10-seed job of served against this request follows; I will send its rows, and one line withdrawing the option if it fails there. [Authored by AI]
