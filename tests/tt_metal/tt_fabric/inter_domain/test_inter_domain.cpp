@@ -809,8 +809,12 @@ TEST(InterDomain, RelayingPlanes) {
     const bool planes_down = !MetalContext::instance().rtoptions().get_fabric_inter_domain_down_planes().empty();
     const bool fewer_planes = env_u32("TT_INTER_DOMAIN_ROUTING_PLANES_1").has_value() ||
                               env_u32("TT_INTER_DOMAIN_ROUTING_PLANES_2").has_value();
-    if (!planes_down && !fewer_planes) {
-        GTEST_SKIP() << "needs TT_METAL_FABRIC_INTER_DOMAIN_DOWN_PLANES or TT_INTER_DOMAIN_ROUTING_PLANES_<domain>";
+    // TT_INTER_DOMAIN_AS_FOUND=1: the topology's own mismatches (a Galaxy's sides with more links than planes have aux
+    // routers with no knob set)
+    const bool as_found = env_u32("TT_INTER_DOMAIN_AS_FOUND").value_or(0) == 1;
+    if (!planes_down && !fewer_planes && !as_found) {
+        GTEST_SKIP() << "needs TT_METAL_FABRIC_INTER_DOMAIN_DOWN_PLANES, TT_INTER_DOMAIN_ROUTING_PLANES_<domain> or "
+                        "TT_INTER_DOMAIN_AS_FOUND=1";
     }
     const fs::path dir(dir_env);
 
