@@ -59,3 +59,18 @@ See the end of this file.
 3. ANSWER.txt in the private folder; tp-commit NOTES; ttp obligation receipt o496 and o497.
 4. result.json done: message = the chat answer (PST, task links, no person watched the clips), spends above,
    no_push, followups (background-stability tool /home/smarton/fasth3/private/background-stability/TOOL in any quality spec).
+
+## Final state (run 4969, 2026-12-05 18:10 PST): task ended at the reading
+- still1377 finished rc=0 (5 windows of 5). TABLE-DECODE.txt, by RULE-DECODE (sha checked, unchanged):
+  OVERALL "cannot be decided": only scene ex4 counts (text S 0.34, leaves S 0.26, both latent-carried); the picked
+  windows of ex2 and ex6 move (m 34-42) and the clips show no pulse there (R 1.03-1.25), so they are not counted.
+- Lean, beside the rule's word: latent-carried. The VAE alone makes P 0.116-0.184 grey levels (R 1.36-1.51) from an
+  exactly still video in all 5 windows; the hedgehog clip carries P 0.537 / 0.577, 3-4 times that. With the VAE's
+  share removed, R' = (L - P_still) / plain = 1.53 text / 1.93 leaves.
+- No second still-background scene is on disk (every lossless start-picture clip in the task data folders is ex4), so
+  the rule cannot be decided from disk. Deciding it: one lossless ErosMax start-picture clip of a second scene with a
+  still background (a device render, not this task's), then `encstill1377.py` (add the scene to SCENES; about 12 min CPU).
+- ROWS note posted 17:58 PST (877 chars). Pairs made by pairs1377.sh (C25 and A375, seeds 42-44; 18 files) in
+  /home/smarton/fasth3/private/erosmax-pulse-filter/pairs/. Answer: /home/smarton/fasth3/private/erosmax-pulse-filter/ANSWER.txt.
+- Not done: VBench (no arm passed the first pass), latent-time smoothing LZ25 / LZ50 (stopped, no row read).
+- Nothing detached is left running. No device job, no ssh, no push.
