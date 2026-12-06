@@ -1,0 +1,21 @@
+{
+  "supported": {
+    "dtype": [
+      "FLOAT32",
+      "BFLOAT16",
+      "BFLOAT8_B",
+      "BFLOAT4_B",
+      "UINT8",
+      "UINT16",
+      "UINT32",
+      "INT8",
+      "INT32"
+    ],
+    "layout": [
+      "TILE",
+      "ROW_MAJOR"
+    ]
+  },
+  "exclusions": [],
+  "invalid": []
+}
