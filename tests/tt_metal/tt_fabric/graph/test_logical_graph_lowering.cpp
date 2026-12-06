@@ -340,6 +340,67 @@ TEST(FabricGraphValidation, RejectsUnwiredTransit) {
     }));
 }
 
+TEST(FabricGraphValidation, FirstLevelAcksNeedAnAckingReceiver) {
+    auto [ports, g, rules] = lower(metal_mgd("single_bh_galaxy_torus_xy_graph_descriptor.textproto"), k2D);
+    EXPECT_TRUE(first_level_ack_problems(g, [](RouterIndex) { return true; }).empty());
+    // one receiver that doesn't ack: every VC0 sender into it is flagged
+    const auto quiet = *g.find_router("m0.c5.E.p0");
+    const auto problems = first_level_ack_problems(g, [&](RouterIndex r) { return r != quiet; });
+    size_t vc0_senders_across = 0;
+    for (ChannelIndex c : g.channels_of(*g.routers[quiet].peer, ChannelKind::Sender)) {
+        vc0_senders_across += g.channels[c].vc == 0 ? 1 : 0;
+    }
+    ASSERT_GT(vc0_senders_across, 0u);
+    ASSERT_EQ(problems.size(), vc0_senders_across);
+    EXPECT_NE(problems[0].find("doesn't send them"), std::string::npos) << problems[0];
+    // a VC0 sender into another VC's receiver is flagged
+    const auto sender = g.channels_of(*g.find_router("m0.c5.W.p0"), ChannelKind::Sender).front();
+    for (auto& e : g.edges) {
+        if (e.from == sender && e.transport == Transport::Eth) {
+            g.channels[e.to].vc = 1;
+        }
+    }
+    const auto vc = first_level_ack_problems(g, [](RouterIndex) { return true; });
+    ASSERT_FALSE(vc.empty());
+    EXPECT_NE(vc[0].find("VC1 receiver, which never sends them"), std::string::npos) << vc[0];
+}
+
+TEST(FabricGraphValidation, BubbleFlowControlNeedsRingEntries) {
+    auto [ports, g, rules] = lower(metal_mgd("single_bh_galaxy_torus_xy_graph_descriptor.textproto"), k2D);
+    const auto on_vc0 = [](uint32_t vc) { return vc == 0; };
+    // no sender marked as a ring entry: turns and workers into the rings are flagged
+    EXPECT_FALSE(bubble_flow_control_problems(g, std::vector<bool>(g.channels.size(), false), on_vc0).empty());
+    const std::vector<bool> every_sender_enters(g.channels.size(), true);
+    EXPECT_TRUE(bubble_flow_control_problems(g, every_sender_enters, on_vc0).empty());
+    // a channel feeding a lower VC is flagged
+    const auto& e = *std::find_if(g.edges.begin(), g.edges.end(), [&](const LogicalEdge& x) {
+        return g.channels[x.from].kind == ChannelKind::Sender;
+    });
+    g.channels[e.from].vc = 1;
+    const auto down = bubble_flow_control_problems(g, every_sender_enters, on_vc0);
+    ASSERT_EQ(down.size(), 1u);
+    EXPECT_NE(down[0].find("a lower VC"), std::string::npos) << down[0];
+}
+
+TEST(FabricGraphValidation, ChannelBuffersDontOverlap) {
+    const auto [ports, g, rules] = lower(metal_mgd("single_bh_galaxy_torus_xy_graph_descriptor.textproto"), k2D);
+    constexpr size_t stride = 4096;  // each channel's buffer starts here after the last; one slot per channel
+    const auto pg = lower_to_physical(lower_to_channels(g, Topology::Torus), [](const auto& sender_counts) {
+        RouterChannelLayout layout;
+        size_t next = 0;
+        for (size_t vc = 0; vc < sender_counts.size(); ++vc) {
+            for (size_t i = 0; i < sender_counts[vc]; ++i, next += stride) {
+                layout.senders[vc].push_back({.base_address = next, .num_slots = 1});
+            }
+            layout.receivers[vc].push_back({.base_address = next, .num_slots = 1});
+            next += stride;
+        }
+        return layout;
+    });
+    EXPECT_TRUE(buffer_overlaps(pg, stride).empty());
+    EXPECT_FALSE(buffer_overlaps(pg, stride + 1).empty());  // each slot spills into the next buffer
+}
+
 TEST(FabricGraphValidation, ChannelLimits) {
     const auto [ports, g, rules] = lower(metal_mgd("single_bh_galaxy_mesh_graph_descriptor.textproto"), k2D);
     // Interior router: worker + 3 producers = 4 VC0 senders (stock 2D shape).
@@ -714,7 +775,11 @@ const RingQueries kNoRingQueries = [](const FabricNodeId&) { return ProtectedRin
 TEST(FabricGraphRouterInputs, TorusRingEntries) {
     const WiringOptions torus{.topology = Topology::Torus};
     auto cg = lower_to_channels(
-        lower(metal_path("tests/tt_metal/tt_fabric/custom_mesh_descriptors/bh_galaxy_2x16_torus_xy_mesh_graph_descriptor.textproto"), torus).graph,
+        lower(
+            metal_path("tests/tt_metal/tt_fabric/custom_mesh_descriptors/"
+                       "bh_galaxy_2x16_torus_xy_mesh_graph_descriptor.textproto"),
+            torus)
+            .graph,
         Topology::Torus);
     legacy_stock_sender_counts(cg, torus);
     mark_ring_entries(cg, torus, kNoRingQueries);

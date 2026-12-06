@@ -635,7 +635,7 @@ def _glm_pretrained_weights(config, model_dir, layer_idx, is_moe):
     [
         pytest.param(
             (8, 4),
-            # (GLM-5.3's MoE is the MoE block - tt/moe_impl.py: a fabric payload of one combine row)
+            # (GLM-5.3's MoE is the MoE block - tt/moe_impl.py: the payload the runner opens with)
             torus_xy_device_params(
                 fabric_payload_size=moe_block_fabric_payload_size(GLM53Config, moe_fabric_payload(GLM53Config)),
                 worker_l1_size=ttnn._ttnn.device.DEFAULT_WORKER_L1_SIZE,
@@ -665,7 +665,7 @@ def _glm_pretrained_weights(config, model_dir, layer_idx, is_moe):
         pytest.param(
             (2, 4),
             fabric2d_device_params(
-                fabric_payload_size=moe_fabric_payload(GLM53Config),
+                fabric_payload_size=moe_block_fabric_payload_size(GLM53Config, moe_fabric_payload(GLM53Config)),
                 worker_l1_size=ttnn._ttnn.device.DEFAULT_WORKER_L1_SIZE,
             ),
             1,
@@ -676,7 +676,7 @@ def _glm_pretrained_weights(config, model_dir, layer_idx, is_moe):
         pytest.param(
             (4, 4),
             torus_xy_device_params(
-                fabric_payload_size=moe_fabric_payload(GLM53Config),
+                fabric_payload_size=moe_block_fabric_payload_size(GLM53Config, moe_fabric_payload(GLM53Config)),
                 worker_l1_size=ttnn._ttnn.device.DEFAULT_WORKER_L1_SIZE,
             ),
             2,
