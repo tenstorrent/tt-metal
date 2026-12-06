@@ -7,8 +7,12 @@ Tracks device buffer allocations made while traces are active, to catch
 buffers that would be silently corrupted on trace replay.
 
 Controlled by environment variables:
-  TT_METAL_TRACE_ALLOC_TRACKING=1       Enable accounting and fail when unsafe
+  TT_METAL_TRACE_ALLOC_TRACKING=MODE    Enable accounting and fail when unsafe
                                          buffers survive until execute_trace.
+                                         MODE is 1 (or all): every buffer
+                                         allocated after a capture counts; or
+                                         overlap: only buffers that overlap
+                                         memory the capture used count.
   TT_METAL_TRACE_ALLOC_TRACEBACKS=1     With accounting enabled, capture Python
                                          allocation stacks and analyze referrers.
   TT_METAL_TRACE_ALLOC_REFERRER_DEPTH=N Maximum referrer traversal depth
@@ -34,6 +38,7 @@ from ttnn._ttnn.operations.trace import (
     remove_unsafe_tracked_id,
     trace_allocation_diagnostics_enabled,
     trace_allocation_tracking_enabled,
+    trace_allocation_tracking_mode,
 )
 
 
@@ -55,6 +60,7 @@ def _env_nonnegative_int(name: str, default: int) -> int:
 # reading the environment independently, so TTNN and Metal cannot disagree. Referrer depth is Python-only.
 TRACE_ALLOC_TRACKING = trace_allocation_tracking_enabled()
 TRACE_ALLOC_DIAGNOSTICS = trace_allocation_diagnostics_enabled()
+TRACE_ALLOC_OVERLAP = trace_allocation_tracking_mode() == "overlap"
 TRACE_ALLOC_REFERRER_DEPTH = (
     _env_nonnegative_int("TT_METAL_TRACE_ALLOC_REFERRER_DEPTH", 10) if TRACE_ALLOC_DIAGNOSTICS else 10
 )
@@ -154,10 +160,17 @@ class TraceAllocationTracker:
 
         live_unsafe = set(live_unsafe_map.keys())
 
-        parts = [
-            f"Found {len(live_unsafe)} device buffer(s) still alive before "
-            f"trace replay. These will be corrupted on replay.\n"
-        ]
+        # In overlap mode each context also says where the buffer is, e.g. "ttnn.neg; L1 [0x1000, 0x1800), ...".
+        if TRACE_ALLOC_OVERLAP:
+            parts = [
+                f"Found {len(live_unsafe)} device buffer(s) still alive before replay of trace {int(trace_id)} "
+                f"in memory its capture used. These will be corrupted on replay.\n"
+            ]
+        else:
+            parts = [
+                f"Found {len(live_unsafe)} device buffer(s) still alive before "
+                f"trace replay. These will be corrupted on replay.\n"
+            ]
 
         for buf_id in sorted(live_unsafe):
             ctx = live_unsafe_map.get(buf_id, "")

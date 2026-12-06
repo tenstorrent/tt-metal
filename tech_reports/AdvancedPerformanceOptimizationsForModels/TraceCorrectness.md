@@ -74,6 +74,10 @@ Two example scenarios:
 
 The checker cannot account for these scenarios, as the host doesn't know whether a previously dispatched replay is still ongoing on device. When using tracing with concurrent work on different subdevices, careful code analysis needs to be performed to establish that no overlap is possible.
 
+### Circular buffers at replay
+
+Replay rewrites the statically allocated circular buffers of every captured program. Enqueuing a program checks that its circular buffers do not reach an L1 buffer, but replaying a trace does not enqueue its programs again. So replay checks this itself, always, with or without the trace allocation checker: while an L1 buffer allocated after the capture sits below the end of the trace's circular-buffer region, `ttnn.execute_trace` raises `Replaying trace 0 would overwrite the L1 buffer at 0x1c800 ...` instead of overwriting it. L1 buffers alive at the end of the capture belong to the trace or sit above the region, so they never trigger it. The check covers lockstep L1 buffers; per-core L1 buffers (`TT_METAL_ALLOCATOR_MODE_HYBRID`) and programs with circular buffers on service cores are not checked at replay.
+
 ### Using the trace allocation checker
 
 The trace allocation checker is built into TT-NN and does not require a special build. It is disabled by default. To enable the safety check, set the following environment variable before starting Python:
@@ -84,7 +88,7 @@ TT_METAL_TRACE_ALLOC_TRACKING=1 python your_program.py
 
 The environment variables are read once while TT-NN starts up, so they must be set before `import ttnn`. Changing them from Python after importing TT-NN has no effect.
 
-Once a trace has been captured, the checker accounts for subsequent device-buffer allocations for that trace. Immediately before `ttnn.execute_trace`, it checks whether any buffers unsafe for the requested trace are still alive. If it finds candidates, it runs Python garbage collection and checks again. If unsafe buffers remain, `ttnn.execute_trace` raises a `RuntimeError` instead of replaying the trace and potentially corrupting them. Buffers that have already been released are removed from the accounting automatically.
+Once a trace has been captured, the checker accounts for subsequent device-buffer allocations for that trace. Immediately before `ttnn.execute_trace`, it checks whether any buffers unsafe for the requested trace are still alive. If it finds candidates, it runs Python garbage collection and checks again. If unsafe buffers remain, `ttnn.execute_trace` raises a `RuntimeError` instead of replaying the trace and potentially corrupting them. Buffers that have already been released are removed from the accounting automatically. The replay itself runs the same check, so C++ callers and code that bypasses `ttnn.execute_trace` get an error too (`Replaying trace 0 would overwrite 2 live buffer(s) allocated after its capture: ...`), without the garbage collection retry and the diagnostics.
 
 Accounting is kept separately for each `(sub-device manager, trace ID)` pair. Trace IDs are interpreted under the currently active sub-device manager, so the manager used to capture a trace must also be active when the trace is ended, executed, or released. For example, given `capture(trace_a)`, `allocate(x)`, then `capture(trace_b)` under one manager, `x` is unsafe when executing `trace_a` but safe when executing `trace_b`, because it was already present in the allocator when `trace_b` was captured. An allocation made after both captures is unsafe for both traces.
 
@@ -107,7 +111,7 @@ The checker supports these environment variables:
 
 | Environment variable | Default | Effect |
 | --- | --- | --- |
-| `TT_METAL_TRACE_ALLOC_TRACKING` | Disabled | Set to `1` to account for unsafe allocations and validate them before trace replay. |
+| `TT_METAL_TRACE_ALLOC_TRACKING` | Disabled | Set to `1` (or `all`) to account for unsafe allocations and validate them before trace replay, or to `overlap` for [overlap mode](#overlap-mode). `0` disables it; any other value is an error. |
 | `TT_METAL_TRACE_ALLOC_TRACEBACKS` | Disabled | Set to `1`, together with tracking, to capture Python allocation tracebacks and analyze live Python referrers when validation fails. This has additional runtime and memory cost. |
 | `TT_METAL_TRACE_ALLOC_REFERRER_DEPTH` | `10` | Maximum number of container and object-attribute levels traversed by referrer analysis. It must be a non-negative integer and is used only when diagnostics are enabled. |
 | `TT_METAL_TRACE_ALLOC_SKIP_PROGRAM_CACHE` | Disabled | Set to `1`, together with tracking, to exclude buffers allocated for program-cache entries from accounting. |
@@ -145,6 +149,21 @@ with trace_allocation_tracker.corruptible_allocation_scope(device):
 ```
 
 Use `corruptible_allocation_scope` sparingly: every device allocation made inside it is excluded, including implicit allocations and program-cache allocations. Neither acknowledgment prevents corruption; it only tells the checker that the program is prepared for it. The program must still overwrite an acknowledged input before use and copy an acknowledged output to safe storage before another trace can overwrite it.
+
+#### Overlap mode
+
+By default the checker is conservative: every buffer allocated after a capture is unsafe for that trace, wherever it landed. That is the right default for a single model, which can allocate everything it keeps before its first capture. It is too coarse when several independent workloads share one device in one process (for example two models served from one process, taking turns): every buffer one of them keeps that was allocated after the other's capture is reported, including its own trace outputs and every program compiled after the other's capture.
+
+`TT_METAL_TRACE_ALLOC_TRACKING=overlap` narrows the accounting to buffers that can actually be overwritten. While a trace is captured, the allocator records the per-bank address ranges of every buffer allocated during the capture (the trace's intermediates and outputs, whether freed during the capture or not). After the capture, a new buffer is unsafe for that trace only if its range overlaps those addresses for the same buffer type. (L1 that the trace's circular buffers use is covered by the [replay check](#circular-buffers-at-replay), in every mode.) The error names the trace, each buffer, its buffer type and its address range:
+
+```
+Found 1 device buffer(s) still alive before replay of trace 0 in memory its capture used. These will be corrupted on replay.
+Buffer 16 [op: ttnn.to_device; DRAM [0x594680, 0x594e80), 2048 B per bank]
+```
+
+Released traces stop counting, and acknowledgments work as in the default mode.
+
+Overlap mode misses one case that the default mode catches: a buffer that existed before the capture and that the trace writes in place (its persistent outputs, a KV cache, an input it updates), freed while the trace is live, with a new buffer allocated into its memory. The capture did not allocate that memory, so overlap mode does not count the new buffer, and replay overwrites it. The default mode counts every buffer allocated after the capture, so it reports it. Keep such buffers allocated while the trace is live, or use the default mode. Per-core L1 allocations (`TT_METAL_ALLOCATOR_MODE_HYBRID`) have no single address range: when allocated after a capture they stay unsafe for every trace, as in the default mode, and when allocated during a capture they are not part of its recorded memory.
 
 The checker detects live allocations that could overlap addresses used by a captured trace. It does not validate other trace requirements, such as complete warmup, correct cache keys, stable shapes, or correct selection among multiple captured control-flow paths.
 

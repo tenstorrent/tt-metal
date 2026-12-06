@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -19,6 +20,11 @@ namespace tt::tt_metal {
 bool trace_allocation_tracking_enabled();
 bool trace_allocation_diagnostics_enabled();
 bool trace_allocation_skip_program_cache_enabled();
+
+// TT_METAL_TRACE_ALLOC_TRACKING: unset or 0 is Disabled, 1 or "all" is All (every buffer allocated after a capture
+// counts against that trace), "overlap" is Overlap (only buffers that overlap memory the capture used count).
+enum class TraceAllocationTrackingMode : std::uint8_t { Disabled, All, Overlap };
+TraceAllocationTrackingMode trace_allocation_tracking_mode();
 
 // Allocation contexts with this prefix identify program-cache-owned buffers, which
 // TT_METAL_TRACE_ALLOC_SKIP_PROGRAM_CACHE excludes from unsafe-allocation accounting.
