@@ -23,6 +23,7 @@
 // a ttnn kernel's plain matmul_block_init / matmul_block: none of the harness's unpack and math opt-ins, the compute API's direction
 #undef MATMUL_REUSE_DIR
 #undef MATMUL_PHASE_ELIDE
+#undef MATMUL_FORM_KEYS
 #undef MATMUL_TRUE_MAIN
 #undef MATMUL_BLOCK
 #undef MATMUL_KEY_IN0
@@ -35,6 +36,8 @@
 #undef MATMUL_ROW_MOP
 #undef MATMUL_ROW_END_FOLD
 #undef MATMUL_STREAM_NARROW
+#undef MATMUL_STREAM_Z
+#undef MATMUL_UNPACK_TTSYNC
 #undef MATMUL_UNPACK_TTSYNC_EXCL
 #undef MATMUL_TTSYNC_BLOCK
 #undef MATMUL_PROD_KEYS
@@ -471,6 +474,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
 }
 
 #endif
+// zone markers of the other threads keep their line numbers
+#line 165
 
 #ifdef LLK_TRISC_MATH
 
