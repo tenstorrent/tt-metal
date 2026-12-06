@@ -52,12 +52,12 @@ NODES = {"sv": "0 8 16 24 32", "a31": "3 small + 1 full", "b41": "4 small + 1 fu
          "f24t": "3 small + 1 full from node 24, text-only", "h3t": "one pass, 3 forwards on nodes 0 10 21 32",
          "h3a": "one pass, 3 forwards on nodes 0 12 24 32", "h3b": "one pass, 3 forwards on nodes 0 14 28 32",
          "h3c": "one pass, 3 forwards on nodes 0 8 24 32", "h3o": "nodes 0 10 21 32 with the 32 px decode tile overlap",
-         "h3tt": "nodes 0 10 21 32, text-only"}
+         "h3tt": "nodes 0 10 21 32, text-only", "h3co": "nodes 0 8 24 32 with the 32 px decode tile overlap"}
 TWO = ("a31", "b41", "a31t")  # a small stage, the learned upscale and a refine pass
 LOW = ("f24", "f24t")  # a small stage, the learned upscale and the request's own last step at full size (no refine pass)
 # the cut arm of 12-05 23:00 PST: one pass at full size, 3 forwards (job 227, with svr); h3c, h3o and h3tt are the
 # arms of the 10-seed job of 12-06 (RULE-2P.txt, addition of 01:20 PST)
-ONE3 = ("h3t", "h3a", "h3b", "h3c", "h3o", "h3tt")
+ONE3 = ("h3t", "h3a", "h3b", "h3c", "h3o", "h3tt", "h3co")  # h3co: RULE-H3C10.txt
 SPEED = TWO + LOW + ONE3  # the arms that are read against 8.0 s and the blur line
 FACE = (240, 328, 224, 208)  # x, y, w, h: the head window of RULE-DIP.txt (task 1324's pose1324.py HEAD)
 ARM = os.environ.get("T1388_ARM") or "a31"
@@ -474,7 +474,9 @@ def cmd_table():
             "h3b": "cut arm: one pass at full size, 3 Euler forwards on nodes 0 14 28 32 (set by the driver in the request)",
             "h3c": "cut arm: one pass at full size, 3 Euler forwards on nodes 0 8 24 32 (set by the driver in the request)",
             "h3o": "arm h3t (nodes 0 10 21 32) with the decode's 32 px tile overlap (H3_VAE_TILE_OVERLAP=32 for the clip)",
-            "h3tt": "arm h3t (nodes 0 10 21 32) with the text-only prompt (MINIMAX_H3_PROMPT_KEYFRAMES=0)"}[ARM]
+            "h3tt": "arm h3t (nodes 0 10 21 32) with the text-only prompt (MINIMAX_H3_PROMPT_KEYFRAMES=0)",
+            "h3co": "arm h3c (nodes 0 8 24 32, set by the driver in the request) with the decode's 32 px tile overlap "
+                    "(H3_VAE_TILE_OVERLAP=32 for the clip)"}[ARM]
     w(f"Task 1388 (orders o496, o497): old Eros (h3-10eros, file q7a), arm {ARM} against served.")
     w(f"Hedgehog ex4, first+last frame, 10 s (243 frames), 1344x768, seeds {' '.join(map(str, SEEDS))}; one blx04 job,")
     w("one model load, every arm with the tree's own request (one thing changes per arm).")
@@ -508,7 +510,7 @@ def cmd_table():
     wn = {s: (record(ARM, s) or {}).get("warnings") for s in SEEDS}
     w("  the driver's warnings on the arm's records: " + ("; ".join(f"seed {s}: {', '.join(v)}" for s, v in wn.items() if v) or "none"))
     if ARM in ONE3:
-        if ARM == "h3o":
+        if ARM in ("h3o", "h3co"):
             w("Decode: served's request gets the tree's 32 px tile overlap (97b1dfc1ca7c); the 3-forward request is not on that")
             w("list (64 px). This arm's clips ran with H3_VAE_TILE_OVERLAP=32 set for the clip (the record's request_env: %s),"
               % json.dumps(r0.get("request_env")))
@@ -522,9 +524,10 @@ def cmd_table():
           f"{len(r0.get('noise_sha256') or [])} noise draw(s), small forwards {r0.get('lowres_forwards')}")
         w("  request: served's with num_inference_steps 4 (3 forwards) and no other key" + (
             "." if ARM == "h3t" else "; plus the decode setting above." if ARM == "h3o" else
+            "; plus the decode setting above; the nodes are set by the driver in the request (main_pdd_nodes)." if ARM == "h3co" else
             "; plus MINIMAX_H3_PROMPT_KEYFRAMES=0." if ARM == "h3tt" else
             "; the nodes are set by the driver in the request (main_pdd_nodes): serving has no key for"))
-        if ARM not in ("h3t", "h3o", "h3tt"):
+        if ARM not in ("h3t", "h3o", "h3tt", "h3co"):
             w("  them, so this arm on serving would need a tree change (a plan for 3 forwards on these nodes).")
     elif ARM in SPEED:
         w("Decode: served's request gets the tree's 32 px tile overlap (97b1dfc1ca7c); the two-pass request does not (64 px),")
@@ -848,7 +851,7 @@ def cmd_table():
                 {"tx": "another prompt", "a31t": "another step grid and prompt", "f24": "another size for 3 forwards",
                  "f24t": "another size for 3 forwards and another prompt", "h3t": "3 forwards instead of 4",
                  "h3a": "3 forwards instead of 4", "h3b": "3 forwards instead of 4", "h3c": "3 forwards instead of 4",
-                 "h3o": "3 forwards instead of 4", "h3tt": "3 forwards instead of 4 and another prompt"}.get(ARM, "another step grid")) +
+                 "h3o": "3 forwards instead of 4", "h3co": "3 forwards instead of 4", "h3tt": "3 forwards instead of 4 and another prompt"}.get(ARM, "another step grid")) +
                               "reported, not a drop"))
     w("")
 

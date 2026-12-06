@@ -12,6 +12,7 @@ background), side by side from verdict-h3o.json and verdict-h3t-3seeds.json (h3t
 Usage: seam1388.py [SEED...]   (default 42 43 44). Prints the row (the caller keeps it as SEAM-h3o.txt) and writes
 rows/seam-h3o.json.
 """
+import os
 import json
 import pathlib
 import sys
@@ -21,7 +22,9 @@ import numpy as np
 OUT = pathlib.Path("/home/smarton/fasth3/data/t1388/out/q7a")
 G = pathlib.Path("/home/smarton/fasth3/private/blur-olderos/twopass")
 W, H = 1344, 768
-A, B = "h3t", "h3o"
+# SEAM_A / SEAM_B: another pair (h3c / h3co, RULE-H3C10.txt); SEAM_VA / SEAM_VB: the pair's verdict files
+A, B = os.environ.get("SEAM_A", "h3t"), os.environ.get("SEAM_B", "h3o")
+VA, VB = os.environ.get("SEAM_VA", "verdict-h3t-3seeds.json"), os.environ.get("SEAM_VB", "verdict-h3o.json")
 
 
 def stem(arm, s):
@@ -121,21 +124,21 @@ def short(x):
 
 
 def tables():
-    va = G / "verdict-h3t-3seeds.json"
-    vb = G / "verdict-h3o.json"
+    va = G / VA
+    vb = G / VB
     if not va.exists() or not vb.exists():
         print("tables: %s or %s is missing" % (va.name, vb.name))
         return
     a, b = json.loads(va.read_text()), json.loads(vb.read_text())
-    print("Rows of both arms against the same served clips (job 179's, seeds %s / %s):" % (a.get("seeds"), b.get("seeds")))
+    print("Rows of both arms against the same served clips (seeds %s / %s):" % (a.get("seeds"), b.get("seeds")))
     for key, what in (("d", "head fur raw, frames 8 / 24 / 120"), ("j", "blur line"), ("c1", "fur flicker"),
                       ("c2", "fur flicker, second window"), ("f", "leaves flicker"), ("e1_raw", "brightness raw"),
                       ("e1_as8", "brightness as served"), ("a1", "head ducks"), ("a2", "head travels further"),
                       ("b", "pose"), ("bgstab", "background against served"), ("last", "last frame dB")):
         xa = {k: v for k, v in (a.get(key) or {}).items() if k not in ("console", "line")} if isinstance(a.get(key), dict) else a.get(key)
         xb = {k: v for k, v in (b.get(key) or {}).items() if k not in ("console", "line")} if isinstance(b.get(key), dict) else b.get(key)
-        print("  %s (%s):\n      h3t %s\n      h3o %s" % (key, what, short(xa)[:260], short(xb)[:260]))
-    for name, v in (("h3t", a), ("h3o", b)):
+        print("  %s (%s):\n      %s %s\n      %s %s" % (key, what, A, short(xa)[:260], B, short(xb)[:260]))
+    for name, v in ((A, a), (B, b)):
         six = v.get("six") or {}
         print("  six conditions %s: misses %s; flicker ratios %s; pose jumps %s" % (
             name, six.get("misses"), short(six.get("flicker_ratios")), six.get("pose_jumps")))
@@ -146,13 +149,14 @@ def tables():
 
 def main():
     seeds = [int(x) for x in sys.argv[1:]] or [42, 43, 44]
-    print("Seam row: h3o (32 px decode tile overlap) against h3t (64 px), old Eros 10 s first+last, 3 forwards on nodes 0 10 21 32")
+    print("Seam row: %s (32 px decode tile overlap) against %s (64 px), old Eros 10 s first+last, 3 forwards on nodes %s" % (
+        B, A, "0 8 24 32" if A == "h3c" else "0 10 21 32"))
     rows = [r for r in (one(s) for s in seeds) if r]
     if rows:
         print("all seeds: latents %s; luma PSNR min %.2f mean %.2f dB; PCC min %.5f" % (
             "equal" if all(r["latent_equal"] for r in rows) else "NOT all equal",
             min(r["psnr_y"] for r in rows), sum(r["psnr_y"] for r in rows) / len(rows), min(r["pcc_y"] for r in rows)))
-        (G / "rows" / "seam-h3o.json").write_text(json.dumps(rows, indent=1))
+        (G / "rows" / ("seam-%s.json" % B)).write_text(json.dumps(rows, indent=1))
     tables()
 
 

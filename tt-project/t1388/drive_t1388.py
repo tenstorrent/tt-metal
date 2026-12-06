@@ -114,14 +114,16 @@ ARMS = {
     # served old Eros has (the tree reads the key at every job). h3tt: h3t with the prompt as text alone.
     "h3c": (3, {}, 3, 1, None),
     "h3o": (3, {"H3_VAE_TILE_OVERLAP": "32"}, 3, 1, None),
+    # h3c with the 32 px decode tile overlap (coordinator's word of 03:20 PST 12-06, RULE-H3C10.txt): the seam row
+    "h3co": (3, {"H3_VAE_TILE_OVERLAP": "32"}, 3, 1, None),
     "h3tt": (3, {"MINIMAX_H3_PROMPT_KEYFRAMES": "0"}, 3, 1, None),
 }
 TWO = {"2p4": ("v1t", "v1tb"), "a31": ("q7a",), "b41": ("q7a",), "a31t": ("q7a",)}  # two-pass arms and the labels that load the upscaler
 LOW = {"f24": ("q7a",), "f24t": ("q7a",)}  # arms with a low-res first stage and no refine pass (the upscaler is loaded)
-OLD_EROS_ENV = ("a31", "b41", "tx", "a31t", "f24", "f24t", "h3o", "h3tt")  # the old-Eros arms that set request switches
+OLD_EROS_ENV = ("a31", "b41", "tx", "a31t", "f24", "f24t", "h3o", "h3tt", "h3co")  # the old-Eros arms that set request switches
 # main-pass nodes of the file's 32-interval grid for the re-grid arms (served: 0, 8, 16, 24, 32)
 MAIN = {"g31": [0, 12, 24, 31, 32], "g30": [0, 12, 24, 30, 32], "g16": [0, 8, 16, 31, 32], "g24": [0, 8, 24, 31, 32],
-        "h3a": [0, 12, 24, 32], "h3b": [0, 14, 28, 32], "h3c": [0, 8, 24, 32]}  # fmt: skip
+        "h3a": [0, 12, 24, 32], "h3b": [0, 14, 28, 32], "h3c": [0, 8, 24, 32], "h3co": [0, 8, 24, 32]}  # fmt: skip
 TREE_4X8 = (18944, 20224, 21760, 23296, 25088, 26880, 28928, 31232, 33536, 36096, 38912, 41984, 45312, 48896, 52736,
             56832, 61184, 66048)  # fmt: skip
 LADDER = tuple(sorted(set(TREE_4X8) | set(range(20480, 70000, 2048)) | {76800, 77824, 120320}))
