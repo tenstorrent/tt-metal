@@ -491,6 +491,20 @@ fixed 03:35Z so run_cost.py can attribute items).
   id % 3, so IDDEAL keeps batch invariance without its group imbalance; estimate 6-8 h with the tie / SAME / NEIGHBORS
   gates): not done, it waited on rpb 4 (the shared CB_OUT overrun, fixed opt-in by OUT_ALIGN 2026-12-06) and the
   budget ran out. Bound: at most the IDDEAL cost it would remove, 0.45-0.77 ms/step (2-5 %, B=8/16 traced, above).
+- Matvec fix 1b, more compute cores for the B=1 matvec chain (doc/MK_DESIGN.md "Fix 1b design"). Not done: the
+  build condition was that rpb 4 land by ~01:00Z on 12-06. The rpb 4 fault's root cause was found at 02:26Z
+  (CB_OUT NC-block overrun, fix fa830f81800 opt-in QMK_MV_OUT_ALIGN). Its gates and the traced rpb 4 stack
+  measurement, which decides 1b, were still queued. Two forms:
+  - (i) rpb 5 / 6, i.e. 40 / 48 readers. No new data path. Est 3-5 h after rpb 4: lanes and role placement, the
+    owner and CB_OUT audits at the new R, gates.
+    Expected gain [estimate from probe marks, single-layer program]: -5..-11 us/layer at B=1 beyond rpb 4, about
+    -0.2..-0.45 ms/step. That assumes the rpb 3 -> 4 efficiency holds (-7.4 us/layer measured in-program for +33 %
+    readers). B=32 would keep rpb 3 / 4: past ~24-33 readers DRAM contention binds, and rpb 6 leaves QSA no
+    idle-core slack.
+  - (ii) Forwarding helper cores: readers forward ring tiles to idle cores before x lands. Est 12-16 h. Expected
+    gain [estimate from marks]: -15..-25 us/layer at B=1 (-0.6..-1.0 ms/step) for 1b and rpb 4 together.
+  - Both bounds come from in-program stage marks. The AR slice-idx fix was predicted at 1.4 ms/step from the same
+    kind of marks and measured 0.17 ms/step traced, so the traced gain may be several times smaller.
 
 ## Known limits
 - One decode bucket per server (= max_num_seqs): a B=32 server serves light load at the B=32 step cost (one user 43.5 tok/s vs 84 on a B=8 server). For latency-sensitive single-user serving, launch with max_num_seqs 8 or 16.
