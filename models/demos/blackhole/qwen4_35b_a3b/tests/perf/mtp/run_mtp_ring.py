@@ -35,6 +35,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import numpy as np  # noqa: E402
 import run_mtp_v2 as H  # noqa: E402  (single-chip WP2b harness: batch_prompts, spreads, run_plain, run_g1; SIGTERM -> exit 143)
 import torch  # noqa: E402
+from cells_util import parse_cells  # noqa: E402
 
 import ttnn  # noqa: E402
 from models.demos.blackhole.qwen4_35b_a3b.ttnn import mesh_slices as msl  # noqa: E402
@@ -391,6 +392,29 @@ def run_loop(mesh, a):
     m.close()
 
 
+# ------------------------------------------------------------------------------------------------ cells
+def run_cells(mesh, a):
+    """ONE device open, several cells (a device open costs host memory: D-190): each cell rebuilds the model at its own B / pair users and closes it, then the next starts.
+    ``g1`` = ``H.run_g1`` (G1' against ``--ref``), ``loop`` = ``run_loop`` ([wall] rows and the [replay-only] round of one process).
+    """
+    for mode, B, pu in parse_cells(a.cells, a.live, a.pair_users):
+        a.live, a.pair_users = B, pu
+        emit(
+            ev="cell_start",
+            cell=mode,
+            live=B,
+            pair_users=pu,
+            dup_prompt=bool(a.dup_prompt),
+            t=time.strftime("%FT%TZ", time.gmtime()),
+        )
+        if mode == "g1":
+            H.run_g1(mesh, a, builder=make_builder(mesh, a))
+        else:
+            run_loop(mesh, a)
+        emit(ev="cell_done", cell=mode, live=B, t=time.strftime("%FT%TZ", time.gmtime()))
+        ttnn.synchronize_device(mesh)
+
+
 # ------------------------------------------------------------------------------------------------ experts
 def run_experts(mesh, a):
     from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import experts_stock as es
@@ -606,7 +630,8 @@ def run_hostbench(mesh, a):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument(
-        "mode", choices=["probe", "smoke", "plain", "g1", "loop", "experts", "dup", "dupv2", "arprobe", "hostbench"]
+        "mode",
+        choices=["probe", "smoke", "plain", "g1", "loop", "experts", "dup", "dupv2", "arprobe", "hostbench", "cells"],
     )
     ap.add_argument("--layers", type=int, default=4)
     ap.add_argument(
@@ -628,6 +653,16 @@ def main():
         type=int,
         default=0,
         help="V2 only: users per QSA pair (default B // 2). B = 1 or odd B needs ceil(B / 2) (B = 1: --pair-users 1, pair 1 runs dead lanes); B = 1 or odd B without it is a ValueError",
+    )
+    ap.add_argument(
+        "--dup-prompt",
+        action="store_true",
+        help="g1 / loop: every user gets prompt 0 and its reference is dup32 row 16 * pair (B = 2 dup prompt = the B = 1 cost proxy: the SPMD programs and the routed experts are those of B = 1)",
+    )
+    ap.add_argument(
+        "--cells",
+        default="",
+        help="mode 'cells': several cells in ONE device open, e.g. g1@2,g1@4 or g1@2,loop@2 (mode@B, optionally mode@B/users-per-pair); each cell builds its own model and closes it",
     )
     ap.add_argument("--context", type=int, default=8192)
     ap.add_argument("--prompt-len", type=int, default=32)
@@ -683,6 +718,8 @@ def main():
             run_dupv2(mesh, a)
         elif a.mode == "loop":
             run_loop(mesh, a)
+        elif a.mode == "cells":
+            run_cells(mesh, a)
         else:
             run_experts(mesh, a)
     finally:

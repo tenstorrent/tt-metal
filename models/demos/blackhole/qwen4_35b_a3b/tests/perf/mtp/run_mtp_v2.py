@@ -23,6 +23,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[7]
 os.chdir(REPO)
 sys.path.insert(0, str(REPO))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 ROOT = "/home/ttuser/ssinghal/qwen4_weights_dev/full_chain_1"
 ACC = Path("/home/ttuser/ssinghal/qwen4_program/b5/b5-model/acc")
 
@@ -38,6 +39,7 @@ faulthandler.register(
 
 import numpy as np  # noqa: E402
 import torch  # noqa: E402
+from cells_util import ref_rows  # noqa: E402
 
 import ttnn  # noqa: E402
 from models.demos.blackhole.qwen4_35b_a3b.ttnn import model as M  # noqa: E402
@@ -90,6 +92,15 @@ def gsm_group(variant: str, g: int, B: int):
 
 
 def batch_prompts(a, batch):
+    ps = _batch_prompts(a, batch)
+    if getattr(
+        a, "dup_prompt", False
+    ):  # --dup-prompt: every user gets prompt 0 (B = 2 dup prompt = the B = 1 cost proxy: same experts, same SPMD programs)
+        ps = [ps[0]] * a.live
+    return ps
+
+
+def _batch_prompts(a, batch):
     if batch == "random":
         g = torch.Generator().manual_seed(a.seed)
         return torch.randint(0, CFG.vocab_size, (a.live, a.prompt_len), generator=g).tolist()
@@ -146,7 +157,10 @@ def run_g1(mesh, a, builder=None):
             "pair_dup"
         ):  # ring: rows u (pair 0) and 16 + u (pair 1) carry prompt u; V2 user u sits on pair u // (B / 2)
             h = m.h  # users per pair (B // 2, or the explicit pair_users of B = 1 / odd B)
-            naive, ref = ref[:B], [ref[16 * (u // h) + u] for u in range(B)]
+            dup = getattr(a, "dup_prompt", False)
+            naive, ref = ref[:B], [ref[r] for r in ref_rows(B, h, dup)]
+            if dup:
+                naive = [naive[0]] * B
         for name, p_ok in (("forced", a.p_correct), ("forced_lo", 0.25), ("forced_hi", 0.9), ("own", None)):
             rng = np.random.default_rng(a.seed + len(name))
 
