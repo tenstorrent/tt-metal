@@ -1,0 +1,1269 @@
+tasks:
+- id: OP.1
+  title: 'OWNER-delegated perf (EG.1 recommendation): gather_engine, chunk_program (OWNED_SEND, DERIVE) and layer_send each
+    built as ONE mesh program (per-device runtime args merged, as the MoE''s merge_chip_workload) instead of 32 per-chip programs
+    a call'
+  step: perf
+  role: perf
+  device: true
+  ab_mode: full
+  ab_rungs:
+  - last
+  ab:
+    env:
+      FABRIC_PROGRAMS: per_chip
+    change:
+      FABRIC_PROGRAMS: mesh
+  deps:
+  - EG.1
+  paths:
+  - models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/REMOVED.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/repo_map.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/hooks.py
+  - models/demos/deepseek_v41_flash_d_p/bringup/results/fork_calls.json
+  - models/demos/deepseek_v41_flash_d_p/tt
+  - models/demos/deepseek_v41_flash_d_p/tests
+  - ttnn/ttnn/bringup
+  - ttnn/cpp/ttnn-nanobind
+  - tests/ttnn/unit_tests/operations
+  - models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/OP.1_report.md
+  gate:
+    cmd: BRINGUP_CHUNK=8192 scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_chunk8192_reference.py
+      && BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on
+      DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on
+      DS41_POS_DYNAMIC=on BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode scripts/run_safe_pytest.sh --run-all --no-precompile
+      models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_fast_tier.py && BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on
+      DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on
+      DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on DS41_POS_DYNAMIC=on BRINGUP_POS_TOKENS=agentic_cc
+      DS41_DECODER_SKIP=decode scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_deep_sweep.py
+      && NO_REBUILD_PACKED_STRICT=1 BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on
+      DS41_PACKED_HOST_FAST=on DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on
+      DS41_PACKED_GLUED_DYNAMIC=on DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode
+      scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_no_rebuild.py &&
+      BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on
+      DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on
+      DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode LADDER_POS=51200,131072,262144,1024000
+      LADDER_CASES=1x8k scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_walls.py
+      && BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on
+      DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on
+      DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode LADDER_POS=51200,131072,262144,1024000
+      LADDER_CASES=4x2k scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_walls.py
+      && BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on
+      DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on
+      DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode LADDER_POS=51200,131072,262144,1024000
+      LADDER_CASES=4x1792s scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_walls.py
+      && BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on
+      DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on
+      DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode LADDER_POS=51200,131072,262144,1024000
+      LADDER_CASES=8x1k scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_walls.py
+      && BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on
+      DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on
+      DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode SKIP_POS=51200,1024000
+      scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_skip_positions.py
+    metrics:
+      err_layer_L*: <= limit
+      err_final_hidden*: <= limit
+      top5_overlap*: '>= limit'
+      no_rebuild_pass_*: == 1
+      program_builds_after_warmup_*: == 0
+      ladder_lanes*_tok_s_p*: '> 0'
+      ladder_lanes*_resumed_wall_ms_p*: '> 0'
+      steady_tok_s_p*: '> 0'
+      resumed_tok_s_p*: '> 0'
+  brief:
+    prior_work: results/EG.1_report.md (sections 1, 2, 4 and the recommendation); ttnn/ttnn/bringup/ds41/moe_block/common/chip_program.cpp
+      merge_chip_workload; ttnn::merge_per_device_program_descriptors (#65124); DS41-225
+    details: 'EG.1: four ds41 ops in the hot paths still build 32 per-chip programs a call, differing only in runtime-arg
+      values (chip index, port peers, fabric channels, connection words). Implement ONE shared "merge per chip into one mesh
+      program" factory step (as the MoE''s merge_chip_workload / main''s merge_per_device_program_descriptors) and use it
+      in, in this order of value: chunk_program OWNED_SEND (packed < 393k, early host 0.4-0.9 ms a chunk), the gather engine
+      region / drain (0.4-0.7 early, 0.8-1.6 total), chunk_program DERIVE (0.26-0.41), layer_send''s three kinds (0.15-0.38
+      early, 1.0-2.5 total). Kernels unchanged where EG.1 says so; per-chip values stay per-device runtime args. Expected:
+      -0.8..-1.7 ms host in layers 0-2 a packed chunk (wall where host-bound), -2.6..-4.2 ms host in total; single path -0.6..-0.9
+      ms at 1M. Bytes identical (a fork unit test per op: the merged program byte-equal to the per-chip programs on every
+      chip; the deep sweep / fast tier compare served caches). One switch FABRIC_PROGRAMS (per_chip = today, default until
+      accepted; mesh = merged) in tt/settings.py, read per call (hooks). Serving never rebuilds: one program per (op, geometry)
+      as today, warmed for both switch values. Rules: do not touch the MoE; at most 110 cores matmul at once; native C++.
+      Iterate on the resident runner; run only the tests you add and the model-level checks. Report results/OP.1_report.md:
+      host ms per op kind before / after, calls a chunk, walls / device per packing and position, steady and resumed, single
+      path at 51,200 / 1,024,000.'
+- id: OP.2
+  title: 'OWNER-delegated (OP.1 follow-up): is 1x8k really slower with FABRIC_PROGRAMS=mesh? Interleaved check, and if so
+    which merged op, kept per-chip on the one-segment path'
+  step: perf
+  role: fix
+  precheck: false
+  device: true
+  ab_mode: none
+  deps:
+  - OP.1
+  paths:
+  - models/demos/deepseek_v41_flash_d_p/tt
+  - models/demos/deepseek_v41_flash_d_p/tests
+  - models/demos/deepseek_v41_flash_d_p/bringup/hooks.py
+  - models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/OP.2_report.md
+  gate:
+    cmd: NO_REBUILD_PACKED_STRICT=1 BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on
+      DS41_PACKED_HOST_FAST=on DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on
+      DS41_PACKED_GLUED_DYNAMIC=on DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode
+      scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_no_rebuild.py &&
+      BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on
+      DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on
+      DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode LADDER_POS=51200,131072,262144,1024000
+      LADDER_CASES=1x8k scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_walls.py
+    metrics:
+      no_rebuild_pass_*: == 1
+      program_builds_after_warmup_*: == 0
+      ladder_lanes*_tok_s_p*: '> 0'
+  brief:
+    prior_work: results/OP.1_report.md; runs/run1/ab/OP.1/table.md
+    details: 'OP.1 (FABRIC_PROGRAMS=mesh, accepted) wins on every multi-segment packing (orchestrator A/B 23 of 24 cells up,
+      +0.2..+2.4k tok/s), but its single-wall A/B shows 1x8k lower in 7 of 8 cells (-0.4..-2.2k tok/s, walls +0.7..+2.2 ms)
+      and OP.1''s interleaved survey did not cover 1x8k. On the resident runner (one load), run an interleaved ABBA of 1x8k
+      (steady and resumed, 51,200 / 131,072 / 262,144 / 1,024,000, >= 12 chunks a side a cell) with FABRIC_PROGRAMS per_chip
+      vs mesh, plus the per-op host and device time of the merged kinds 1x8k runs (layer_send WINDOW_FUSED / SNAP_ONCE, gather_engine
+      at >= 917k). If 1x8k is confirmed slower (median and a majority of pairs), find the op and add a per-path choice (one-segment
+      chunks keep that op per-chip; a setting in tt/settings.py read per call, both programs warmed; bytes identical). If
+      it is noise, change nothing. Report results/OP.2_report.md. Rules: do not touch the MoE; native C++; serving never rebuilds.'
+- id: DT.1
+  title: 'OWNER 2026-12-04 (serving rule): the gather engine''s per-chunk table and the packed gather plan''s per-chunk values
+    derived on the device from the chunk header (static rows written once at warm-up), no per-chunk host derivation'
+  step: perf
+  role: perf
+  device: true
+  ab_mode: full
+  ab_rungs:
+  - last
+  ab:
+    env:
+      GATHER_TABLE_SOURCE: host
+    change:
+      GATHER_TABLE_SOURCE: device
+  deps:
+  - PL.6
+  paths:
+  - models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/REMOVED.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/repo_map.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/hooks.py
+  - models/demos/deepseek_v41_flash_d_p/bringup/results/fork_calls.json
+  - models/demos/deepseek_v41_flash_d_p/tt
+  - models/demos/deepseek_v41_flash_d_p/tests
+  - ttnn/ttnn/bringup
+  - ttnn/cpp/ttnn-nanobind
+  - tests/ttnn/unit_tests/operations
+  - models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/DT.1_report.md
+  gate:
+    cmd: BRINGUP_CHUNK=8192 scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_chunk8192_reference.py
+      && BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on
+      DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on
+      DS41_POS_DYNAMIC=on BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode scripts/run_safe_pytest.sh --run-all --no-precompile
+      models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_fast_tier.py && BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on
+      DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on
+      DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on DS41_POS_DYNAMIC=on BRINGUP_POS_TOKENS=agentic_cc
+      DS41_DECODER_SKIP=decode scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_deep_sweep.py
+      && NO_REBUILD_PACKED_STRICT=1 BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on
+      DS41_PACKED_HOST_FAST=on DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on
+      DS41_PACKED_GLUED_DYNAMIC=on DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode
+      scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_no_rebuild.py &&
+      BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on
+      DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on
+      DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode LADDER_POS=524288,1024000
+      LADDER_CASES=1x8k scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_walls.py
+      && BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on
+      DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on
+      DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode LADDER_POS=524288,1024000
+      LADDER_CASES=4x2k scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_walls.py
+      && BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on
+      DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on
+      DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode LADDER_POS=524288,1024000
+      LADDER_CASES=8x1k scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_walls.py
+      && BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on
+      DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on
+      DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode SKIP_POS=917504,1024000
+      scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_skip_positions.py
+    metrics:
+      err_layer_L*: <= limit
+      err_final_hidden*: <= limit
+      top5_overlap*: '>= limit'
+      no_rebuild_pass_*: == 1
+      program_builds_after_warmup_*: == 0
+      ladder_lanes*_tok_s_p*: '> 0'
+      steady_tok_s_p*: '> 0'
+      resumed_tok_s_p*: '> 0'
+  brief:
+    prior_work: 'tt/single_gather.py:150-185 and tt/gather_hide.py (~1097): the engine table built in Python every chunk;
+      tt/gather_engine.py write_table / write_table_staged; ttnn.bringup.ds41.chunk_program DERIVE and tt/glued_derive.py
+      (the model''s per-chunk tables derived on the device from the header); results/GE.2_report.md, results/OP.1_report.md'
+    details: 'OWNER 2026-12-04: "why aren''t these tables built on the device". Serving rule: no host-side per-chunk derivation
+      of tables, indices or masks. Today the gather engine''s table is rebuilt in Python every chunk (one row a history source:
+      buffer address, stride, axis, page, destinations, ready bit, quantum, mcast, and the row count h); only h (from the
+      chunk / segment starts) changes per chunk, the rest is fixed by the model geometry. The packed path''s gather-hide plan
+      (gather_hide.py) likewise turns the segment starts into per-chunk values on the host. Make both device-derived: write
+      the static rows once at warm-up (per plan shape, a bounded set), and derive every per-chunk value (h, piece sizes, region
+      assignments that depend on the segment starts) on the device from the chunk header already on the device, as chunk_program
+      DERIVE does for the glued tables (extend that op or a ds41 op with a derive kind; native C++; runtime args only, no
+      program per history; serving never rebuilds). If a plan decision cannot be made on the device without a per-chunk program,
+      say so with the evidence and make the minimum on the host (a few scalars), not a table. Switch GATHER_TABLE_SOURCE (host
+      = today, default until accepted; device). Bytes identical (the engine''s table read back equal to the host-built one
+      on every chip for the gate''s cases; served caches via deep sweep / fast tier). Expected: host -0.3..-0.5 ms a chunk
+      where the engine runs; rule compliance. Rules: do not touch the MoE; at most 110 cores matmul at once. Report results/DT.1_report.md.'
+- id: FIX.50
+  title: 'OWNER 2026-12-05: slot-isolation failure with the gather engine at every history (EA.1): root cause, shipped-path
+    exposure, fix with a permanent test'
+  step: overseer_fix
+  role: overseer
+  precheck: false
+  deps:
+  - DT.1
+  gate:
+    cmd: BRINGUP_TASK=DT.1 BRINGUP_CHUNK=8192 scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_chunk8192_reference.py
+      && BRINGUP_TASK=DT.1 BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on
+      DS41_PACKED_HOST_FAST=on DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on
+      DS41_PACKED_GLUED_DYNAMIC=on DS41_POS_DYNAMIC=on BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode scripts/run_safe_pytest.sh
+      --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_fast_tier.py && BRINGUP_TASK=DT.1
+      BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on
+      DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on
+      DS41_POS_DYNAMIC=on BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode scripts/run_safe_pytest.sh --run-all --no-precompile
+      models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_deep_sweep.py && BRINGUP_TASK=DT.1 NO_REBUILD_PACKED_STRICT=1
+      BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on
+      DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on
+      DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode scripts/run_safe_pytest.sh
+      --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_no_rebuild.py && BRINGUP_TASK=DT.1 BRINGUP_CHUNK=8192
+      DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on DS41_PACKED_LANE_BALANCE=on
+      DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on DS41_POS_DYNAMIC=on
+      DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode LADDER_POS=524288,1024000 LADDER_CASES=1x8k
+      scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_walls.py
+      && BRINGUP_TASK=DT.1 BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on
+      DS41_PACKED_HOST_FAST=on DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on
+      DS41_PACKED_GLUED_DYNAMIC=on DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode
+      LADDER_POS=524288,1024000 LADDER_CASES=4x2k scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_walls.py
+      && BRINGUP_TASK=DT.1 BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on
+      DS41_PACKED_HOST_FAST=on DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on
+      DS41_PACKED_GLUED_DYNAMIC=on DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode
+      LADDER_POS=524288,1024000 LADDER_CASES=8x1k scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_walls.py
+      && BRINGUP_TASK=DT.1 BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on
+      DS41_PACKED_HOST_FAST=on DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on
+      DS41_PACKED_GLUED_DYNAMIC=on DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode
+      SKIP_POS=917504,1024000 scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_skip_positions.py
+    metrics:
+      err_layer_L*: <= limit
+      err_final_hidden*: <= limit
+      top5_overlap*: '>= limit'
+      no_rebuild_pass_*: == 1
+      program_builds_after_warmup_*: == 0
+      ladder_lanes*_tok_s_p*: '> 0'
+      steady_tok_s_p*: '> 0'
+      resumed_tok_s_p*: '> 0'
+  device: true
+  paths:
+  - models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/REMOVED.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/repo_map.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/hooks.py
+  - models/demos/deepseek_v41_flash_d_p/bringup/results/fork_calls.json
+  - models/demos/deepseek_v41_flash_d_p/tt
+  - models/demos/deepseek_v41_flash_d_p/tests
+  - ttnn/ttnn/bringup
+  - ttnn/cpp/ttnn-nanobind
+  - tests/ttnn/unit_tests/operations
+  - models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/DT.1_report.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results
+  brief:
+    details: 'OWNER 2026-12-05 (top priority): a change meant to move only timing changed outputs. EA.1 (GATHER_ENGINE_ALWAYS=on:
+      the gather engine at every history, packed and single, with DT.1''s device-derived table) made test_packed_fast_tier''s
+      slot-isolation check fail with out_mm == 12 (12 segment outputs differ from their alone runs). EA.1''s code is IN THE
+      TREE, uncommitted: it is the reproducer, keep it. Read results/EA.1_report.md, BREADCRUMBS and the EA.1 known-issues
+      entry first. Do: (1) reproduce on the resident runner (one load) and locate exactly which segments / layers / tensors
+      differ, at which histories and packings (fast tier cases), and which engine piece (keys, history, tails) carries the
+      wrong rows; (2) FIRST answer whether the SHIPPED path (GATHER_ENGINE_ALWAYS=off, engine on when the chunk''s LONGEST
+      segment >= GATHER_ENGINE_MIN_HIST 393216) can reach the same code: build a mixed chunk with one segment at >= 393216
+      and the others short (e.g. 51,200 / 131,072 / 0-history fresh segments, steady and resumed, 4x2k and 8x1k and 4x1792s),
+      engine on as it ships, and run the slot-isolation comparison (every segment vs its alone run, served caches, acks, bystanders)
+      and a prompt-leakage check on it; report the result to the overseer immediately in BREADCRUMBS / known_issues if it
+      fails; (3) find the root cause (engine table ranges for short / zero histories, DT.1 derive ranges, piece clearing for
+      hi <= lo, owned-group lane maps, templates, tails at short histories, ...), fix it in the right place (native C++ where
+      it is the op), and add a PERMANENT test that fails on the bug (mixed long + short segments with the engine on, and the
+      always-on case) to the tests the packed gates run; (4) re-run the failing fast tier with EA.1''s switch on, and the
+      shipped default. Bytes must be identical to the alone runs. Report results/FIX_engine_isolation_report.md (create it):
+      the differing tensors, the root cause, the shipped-path exposure (yes / no, with the evidence), the fix and the test.
+      Rules: do not touch the MoE; native C++; serving never rebuilds; no fork regression suites; never revert EA.1''s change
+      to make a test pass. REPRODUCER: EA.1 was closed in the ledger only so this fix can run (F213: a fix never runs before
+      an undecided perf pick); its change is NOT in the tree. Apply it first: git apply /scratch/dnijemcevic/bringup/deepseek_v41_flash_d_p/pending/ea1_always_on.patch
+      and copy pending/ea1_untracked/models/demos/deepseek_v41_flash_d_p/tests/perf/test_ea1_ab.py into place (EA.1''s report:
+      results/EA.1_report.md). Keep GATHER_ENGINE_ALWAYS with default off in your commit; after the fix, run the fast tier
+      with it ON and with the shipped default and report both (always-on is re-measured as its own pick afterwards).'
+    gate_tasks:
+    - DT.1
+- id: VX.1
+  title: 'Identity check of the pushed head and later picks at 5120: cross-branch vs bt_cc1_5120 (gate only)'
+  step: perf
+  role: fix
+  precheck: true
+  device: true
+  ab_mode: none
+  deps:
+  - EA.1
+  paths: []
+  gate:
+    cmd: BRINGUP_CHUNK=5120 CROSS_LABEL=bt_vx1_5120 CROSS_REF_LABEL=bt_cc1_5120 scripts/run_safe_pytest.sh --run-all --no-precompile
+      models/demos/deepseek_v41_flash_d_p/tests/test_cross_branch.py
+    metrics:
+      cross_branch_mismatch_*: == 0
+      cross_branch_repeat_mismatch_*: == 0
+      cross_branch_compared_*: '> 0'
+  brief:
+    prior_work: CU.4
+    details: 'Gate only (identity expected: every pick since cf295ecbd1b claims identical bytes). A failure goes to the overseer.'
+- id: VX.1P
+  title: 'Identity check at 8192: cross-branch vs bt_cc1_8192 (gate only)'
+  step: perf
+  role: fix
+  precheck: true
+  device: true
+  ab_mode: none
+  deps:
+  - VX.1
+  paths: []
+  gate:
+    cmd: BRINGUP_CHUNK=8192 CROSS_LABEL=bt_vx1_8192 CROSS_REF_LABEL=bt_cc1_8192 scripts/run_safe_pytest.sh --run-all --no-precompile
+      models/demos/deepseek_v41_flash_d_p/tests/test_cross_branch.py
+    metrics:
+      cross_branch_mismatch_*: == 0
+      cross_branch_repeat_mismatch_*: == 0
+      cross_branch_compared_*: '> 0'
+  brief:
+    prior_work: CU.4P
+    details: Gate only (identity expected). A failure goes to the overseer.
+- id: WD.1
+  role: fix
+  step: perf
+  device: true
+  precheck: false
+  ab_mode: none
+  deps:
+  - VX.1P
+  title: 'Overseer 2026-12-05: where a chunk''s time goes now: the 10-12.5 ms of wall over device time, and the largest non-MoE
+    device sections, ranked as picks by expected saving a chunk (investigation; report)'
+  brief:
+    details: 'PL.5 (e0cfb7a6127, layers 0-20, agentic_cc, steady): every packing pays 10-12.5 ms of wall over device time,
+      flat in segments and history: 4x2k 131072 wall 93.3 / device 80.8 / exposed host 12.5; 8x1k 94.5 / 81.8 / 12.7; 1x8k
+      93.1 / 80.6 / 12.5; at 1024000 4x2k 115.9 / 104.7 / 11.2, 1x8k 113.8 / 103.5 / 10.3. That is 10-13 % of the chunk and
+      the largest item outside the MoE. (1) Split it, at 4x2k, 8x1k and 1x8k, 131072 and 1024000, steady and resumed, on the
+      resident runner (one load, the gate''s packed env): first state exactly how the ladder computes device ms (op kernel
+      sum, or first-to-last span, slowest chip) and therefore what ''exposed host'' contains; then with device-clock stamps
+      (GZ.1''s method, results/PK.2_report.md section 3; never the per-op device profiler) and host timestamps: host work
+      before the first op of the chunk (header, begin_chunk / begin_packed, uploads), device idle gaps between programs per
+      layer (which layers are host-bound and by how much: layers 0-2 are known host-bound, DS41-495 / KT.1), the end of the
+      chunk (readback, acks, served writes, sync), and the dispatch gaps between back-to-back ops on a device-bound layer.
+      Name every exposed ms with its cause. (2) From the plain profile''s per-op rows (BRINGUP_PROFILE_OPS, the same run),
+      break down the largest non-MoE sections at 4x2k 131072: attention (24.5 ms), attn_residual + ffn_residual (5.0 + 4.2
+      ms), indexer + topk (4.1 + 1.3), compressor (2.5), engram (2.5): per op, core count, whether it is compute-, DRAM- or
+      CCL-bound, and what a fusion / layout / core-grid change would save. (3) Report a ranked list of concrete picks with
+      expected saving a chunk on 4x2k / 4x1792s / 8x1k and the single served path (steady and resumed), the evidence, the
+      agent-hour estimate (from comparable picks in this run: OP.1 ~6 h, RS.1 ~1.5 h), and the risk to the owner''s rules
+      (serving never rebuilds, no per-chunk host derivation, tt-d-gen contract, 110 matmul cores at a time, native C++ ops,
+      determinism). Do not touch the MoE (experts section): owner word needed; you may state its share. No model change in
+      this task: measurement and report only (tests/perf may gain a probe test). Measure on the resident runner, one load.'
+    prior_work: 'results/PL.5 (supervision.md 12-04 23:08), results/PK.2_report.md (stamps method, exposure by send), results/PK8.1_report.md
+      (exposed host flat 2-8 segments), results/EG.1_report.md (per-chip launch survey), results/OP.1_report.md, known_issues
+      DS41-298 (exposed host was engram stalls once), DS41-309 (the rt profiler slows the host ~22 ms: never judge gaps from
+      an rt-profiled run), DS41-489 / 495 / 497 / 499 / 500.'
+  paths:
+  - models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/WD.1_report.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md
+  - models/demos/deepseek_v41_flash_d_p/tests/perf
+  gate:
+    cmd: scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/common/bringup/selftest/test_fork_scope.py
+    metrics: {}
+- id: MP.2
+  title: 'OWNER 2026-12-05 (''try it''): mhc_post''s tail work: a faster SFPU stream mix and a shorter serial root tail (MP.1''s
+    remaining ~0.6-0.8 ms a chunk)'
+  step: perf
+  role: perf
+  device: true
+  ab_mode: full
+  ab_rungs:
+  - last
+  ab:
+    env:
+      MHC_POST_TAIL: v1
+    change:
+      MHC_POST_TAIL: v2
+  deps:
+  - HS.2
+  paths:
+  - models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/REMOVED.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/repo_map.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/hooks.py
+  - models/demos/deepseek_v41_flash_d_p/bringup/results/fork_calls.json
+  - models/demos/deepseek_v41_flash_d_p/tt
+  - models/demos/deepseek_v41_flash_d_p/tests
+  - ttnn/ttnn/bringup
+  - ttnn/cpp/ttnn-nanobind
+  - tests/ttnn/unit_tests/operations
+  - models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/MP.2_report.md
+  gate:
+    cmd: BRINGUP_CHUNK=8192 scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_chunk8192_reference.py
+      && BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on
+      DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on
+      DS41_POS_DYNAMIC=on BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode scripts/run_safe_pytest.sh --run-all --no-precompile
+      models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_fast_tier.py && BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on
+      DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on
+      DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on DS41_POS_DYNAMIC=on BRINGUP_POS_TOKENS=agentic_cc
+      DS41_DECODER_SKIP=decode scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_deep_sweep.py
+      && NO_REBUILD_PACKED_STRICT=1 BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on
+      DS41_PACKED_HOST_FAST=on DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on
+      DS41_PACKED_GLUED_DYNAMIC=on DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode
+      scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_no_rebuild.py &&
+      BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on
+      DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on
+      DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode LADDER_POS=51200,131072,262144,1024000
+      LADDER_CASES=1x8k scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_walls.py
+      && BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on
+      DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on
+      DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode LADDER_POS=51200,131072,262144,1024000
+      LADDER_CASES=4x2k scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_walls.py
+      && BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on
+      DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on
+      DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode LADDER_POS=51200,131072,262144,1024000
+      LADDER_CASES=4x1792s scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_walls.py
+      && BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on
+      DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on
+      DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode LADDER_POS=51200,131072,262144,1024000
+      LADDER_CASES=8x1k scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_walls.py
+      && BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on
+      DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on
+      DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode SKIP_POS=51200,1024000
+      scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_skip_positions.py
+    metrics:
+      err_layer_L*: <= limit
+      err_final_hidden*: <= limit
+      top5_overlap*: '>= limit'
+      no_rebuild_pass_*: == 1
+      program_builds_after_warmup_*: == 0
+      ladder_lanes*_tok_s_p*: '> 0'
+      ladder_lanes*_resumed_wall_ms_p*: '> 0'
+      steady_tok_s_p*: '> 0'
+      resumed_tok_s_p*: '> 0'
+  brief:
+    prior_work: 'results/MP.1_report.md and results/probes/MP.1.json (zone probe: units'' DRAM phase in grid-row order, the
+      last unit''s SFPU mix ~23 us, the serial root tail ~24 us: partials wait, c_root 7-11, Sinkhorn c_hc 6.6, rstd send
+      / layout, norm, y write; attn: fabric sends ~55 us after the last y write, DS41-355); known_issues DS41-354 (stats program
+      near the kernel-config limit), DS41-463.'
+    details: 'The owner accepted MP.1''s remaining estimate (~15-20 us a call x 40 calls = ~0.6-0.8 ms a chunk) as worth trying.
+      Cut (1) the last unit''s SFPU stream mix (~23 us: fewer passes, overlap with the DRAM phase of the other unit, or FPU
+      where it is a matmul) and (2) the serial root tail (~24 us: overlap the partials wait with the Sinkhorn / rstd, fewer
+      handshakes, start the y write earlier), behind MHC_POST_TAIL (old v1, new v2) in tt/settings.py. The DRAM read order
+      is not the target (MP.1: NoC swap / row windows did not help). Probe first (F340): the zone probe at op level on and
+      off for the attn and ffn calls, then a short model-level on/off; record it with core.probe; stop as no_gain if the op
+      saving is under ~10 us a call. fp32 accumulation and the stats outputs stay; bit-identical is the expectation, say if
+      the stats order changes. Owner rules (every one binding): at most 110 cores of a chip run matmul at the same time, nothing
+      else capped; every Python-built program the change adds is a native C++ TTNN op (NATIVE_PORT_RULES.md), never a prepared
+      program; serving never rebuilds (test_no_rebuild 0 builds) and no per-chunk host derivation; tt-d-gen contract unchanged;
+      determinism first; do NOT touch the MoE (experts). State up front whether the change keeps bytes identical; if it is
+      meant to and any output, served cache or isolation check differs, that is a bug to locate and fix (never drop it). Prompt-leakage
+      / slot-isolation tests are mandatory and must reach the changed code (F339: the packed fast tier and deep sweep, engine-forced
+      runs included). The switch is call-time (both sides in one load). Measure on the resident runner. WD.1 found the chips''
+      clock drops 2-4 % under load (DS41-505): judge by walls and device-clock stamps, never by rt device ms alone; report
+      steady AND resumed, 4x2k, 4x1792s, 8x1k and the single served entry, at 131072 and 1024000 at least. Run only the tests
+      you add and the model-level checks (no fork regression suites on the 8x4).'
+  isolation_reach:
+  - models.demos.deepseek_v41_flash_d_p.tt.residual:TtHcResidual.__call__
+  - models.demos.deepseek_v41_flash_d_p.tt.residual:TtHcResidual.fused
+  - models.demos.deepseek_v41_flash_d_p.tt.engram_add:TtEngramAdd.add
+- id: HS.3
+  title: 'OWNER 2026-12-05: HS.2''s overlap (ids download || setup + layer 0 launches) with the engram worker''s whole chain
+    in one GIL-free C++ call'
+  step: perf
+  role: perf
+  device: true
+  ab_mode: full
+  ab_rungs:
+  - last
+  ab:
+    env:
+      IDS_READ_ASYNC: 'off'
+    change:
+      IDS_READ_ASYNC: 'on'
+  deps:
+  - HS.2
+  paths:
+  - models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/REMOVED.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/repo_map.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/hooks.py
+  - models/demos/deepseek_v41_flash_d_p/bringup/results/fork_calls.json
+  - models/demos/deepseek_v41_flash_d_p/tt
+  - models/demos/deepseek_v41_flash_d_p/tests
+  - ttnn/ttnn/bringup
+  - ttnn/cpp/ttnn-nanobind
+  - tests/ttnn/unit_tests/operations
+  - models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/HS.3_report.md
+  gate:
+    cmd: BRINGUP_CHUNK=8192 scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_chunk8192_reference.py
+      && BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on
+      DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on
+      DS41_POS_DYNAMIC=on BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode scripts/run_safe_pytest.sh --run-all --no-precompile
+      models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_fast_tier.py && BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on
+      DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on
+      DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on DS41_POS_DYNAMIC=on BRINGUP_POS_TOKENS=agentic_cc
+      DS41_DECODER_SKIP=decode scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_deep_sweep.py
+      && NO_REBUILD_PACKED_STRICT=1 BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on
+      DS41_PACKED_HOST_FAST=on DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on
+      DS41_PACKED_GLUED_DYNAMIC=on DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode
+      scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_no_rebuild.py &&
+      BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on
+      DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on
+      DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode LADDER_POS=51200,131072,262144,1024000
+      LADDER_CASES=1x8k scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_walls.py
+      && BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on
+      DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on
+      DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode LADDER_POS=51200,131072,262144,1024000
+      LADDER_CASES=4x2k scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_walls.py
+      && BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on
+      DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on
+      DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode LADDER_POS=51200,131072,262144,1024000
+      LADDER_CASES=4x1792s scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_walls.py
+      && BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on
+      DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on
+      DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode LADDER_POS=51200,131072,262144,1024000
+      LADDER_CASES=8x1k scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_walls.py
+      && BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on
+      DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on
+      DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode SKIP_POS=51200,1024000
+      scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_skip_positions.py
+      && BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on
+      DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on
+      DS41_POS_DYNAMIC=on BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode DS41_ENGRAM_TABLE=resident scripts/run_safe_pytest.sh
+      --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_served_isolation.py
+    metrics:
+      err_layer_L*: <= limit
+      err_final_hidden*: <= limit
+      top5_overlap*: '>= limit'
+      no_rebuild_pass_*: == 1
+      program_builds_after_warmup_*: == 0
+      ladder_lanes*_tok_s_p*: '> 0'
+      ladder_lanes*_resumed_wall_ms_p*: '> 0'
+      steady_tok_s_p*: '> 0'
+      resumed_tok_s_p*: '> 0'
+  brief:
+    prior_work: 'results/HS.2_report.md and results/probes/HS.2.json (the overlap worked: layer 0 0.9-1.3 ms earlier; but
+      the worker''s new Python steps -- event wait, to_torch, ids un-shuffle, tails -- each re-took the GIL while the main
+      thread launched layer 0, so layer 1''s engram wait grew 2-4 ms and 131k walls were 0.2-2.7 ms slower); HS.2''s code
+      was reverted: rebuild the overlap from its report; tt/engram_host_cpp.py / csrc/engram_host.cpp (the HOST_HIDE job is
+      already one C++ call, one GIL release: hash, gather, tiling); tt/packed_device.ids_from_input, tt/runners/adapter._host_ids
+      / _host_ids_packed; model.begin_packed.'
+    details: 'Rebuild HS.2''s overlap (the main thread enqueues the ids read non-blocking and goes straight on to the setup
+      and layer 0''s launches; only the engram worker needs the ids), and this time the worker''s WHOLE chain runs inside
+      the C++ job with ONE GIL release: wait for the read''s completion, read the ids from the host buffer, un-shuffle them
+      to natural order, set the slot tails / id history, hash, gather, tile into the staging; no torch op, no Python step
+      between the read''s completion and the staged rows (engram_host_cpp''s rule: each torch op re-takes the GIL). If waiting
+      on the read''s completion from C++ needs a ttnn hook, find the GIL-free way (an event / completion flag the C++ can
+      block on; or the main thread hands the completed host buffer pointer after the setup, without blocking itself earlier).
+      Bytes identical. ORDER (owner, binding): quick accuracy check (minutes); the full-model 10-round wall on/off probe with
+      device-clock stamps (layer 0 earlier, layer 1''s engram wait not longer, the chunk ending earlier), 4x2k / 8x1k / single
+      at 131072 and 1024000; a probe that finds your change''s own fixable cost fixes it and probes again; record the probe;
+      then STOP (no gate --check: if it pays, the orchestrator''s A/B is the full ladder and the accept gate runs full accuracy
+      once). Owner rules (every one binding): at most 110 cores of a chip run matmul at the same time, nothing else capped;
+      every Python-built program the change adds is a native C++ TTNN op (NATIVE_PORT_RULES.md), never a prepared program;
+      serving never rebuilds (test_no_rebuild 0 builds) and no per-chunk host derivation; tt-d-gen contract unchanged; determinism
+      first; do NOT touch the MoE (experts). State up front whether the change keeps bytes identical; if it is meant to and
+      any output, served cache or isolation check differs, that is a bug to locate and fix (never drop it). Prompt-leakage
+      / slot-isolation tests are mandatory and must reach the changed code (F339: the packed fast tier and deep sweep, engine-forced
+      runs included). The switch is call-time (both sides in one load). Measure on the resident runner. WD.1 found the chips''
+      clock drops 2-4 % under load (DS41-505): judge by walls and device-clock stamps, never by rt device ms alone; report
+      steady AND resumed, 4x2k, 4x1792s, 8x1k and the single served entry, at 131072 and 1024000 at least. Run only the tests
+      you add and the model-level checks (no fork regression suites on the 8x4).'
+  isolation_reach:
+  - models.demos.deepseek_v41_flash_d_p.tt.model:TtDS41Model.begin_packed
+- id: HS.4
+  title: 'OWNER 2026-12-05 (finish the CPU part): the chunk setup before layer 0 in C++ (per-segment bookkeeping + the chunk
+    object in one call) and the single path''s embedding from the device ids'
+  step: perf
+  role: perf
+  device: true
+  ab_mode: full
+  ab_rungs:
+  - last
+  ab:
+    env:
+      HOST_SETUP_CPP: 'off'
+    change:
+      HOST_SETUP_CPP: 'on'
+  deps:
+  - PL.8
+  paths:
+  - models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/REMOVED.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/repo_map.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/hooks.py
+  - models/demos/deepseek_v41_flash_d_p/bringup/results/fork_calls.json
+  - models/demos/deepseek_v41_flash_d_p/tt
+  - models/demos/deepseek_v41_flash_d_p/tests
+  - ttnn/ttnn/bringup
+  - ttnn/cpp/ttnn-nanobind
+  - tests/ttnn/unit_tests/operations
+  - models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/HS.4_report.md
+  gate:
+    cmd: BRINGUP_CHUNK=8192 scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_chunk8192_reference.py
+      && BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on
+      DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on
+      DS41_POS_DYNAMIC=on BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode scripts/run_safe_pytest.sh --run-all --no-precompile
+      models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_fast_tier.py && BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on
+      DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on
+      DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on DS41_POS_DYNAMIC=on BRINGUP_POS_TOKENS=agentic_cc
+      DS41_DECODER_SKIP=decode scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_deep_sweep.py
+      && NO_REBUILD_PACKED_STRICT=1 BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on
+      DS41_PACKED_HOST_FAST=on DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on
+      DS41_PACKED_GLUED_DYNAMIC=on DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode
+      scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_no_rebuild.py &&
+      BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on
+      DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on
+      DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode LADDER_POS=51200,131072,262144,1024000
+      LADDER_CASES=1x8k scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_walls.py
+      && BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on
+      DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on
+      DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode LADDER_POS=51200,131072,262144,1024000
+      LADDER_CASES=4x2k scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_walls.py
+      && BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on
+      DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on
+      DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode LADDER_POS=51200,131072,262144,1024000
+      LADDER_CASES=4x1792s scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_walls.py
+      && BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on
+      DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on
+      DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode LADDER_POS=51200,131072,262144,1024000
+      LADDER_CASES=8x1k scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_walls.py
+      && BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on
+      DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on
+      DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode SKIP_POS=51200,1024000
+      scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_skip_positions.py
+      && BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on
+      DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on
+      DS41_POS_DYNAMIC=on BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode DS41_ENGRAM_TABLE=resident scripts/run_safe_pytest.sh
+      --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_served_isolation.py
+    metrics:
+      err_layer_L*: <= limit
+      err_final_hidden*: <= limit
+      top5_overlap*: '>= limit'
+      no_rebuild_pass_*: == 1
+      program_builds_after_warmup_*: == 0
+      ladder_lanes*_tok_s_p*: '> 0'
+      ladder_lanes*_resumed_wall_ms_p*: '> 0'
+      steady_tok_s_p*: '> 0'
+      resumed_tok_s_p*: '> 0'
+  brief:
+    prior_work: 'results/HS.3_report.md and results/probes/HS.3.json (the ids read now overlaps the setup; the engram worker
+      chain is one GIL-free C++ call); results/WD.1_report.md 1a (setup host ms 4x2k / 8x1k 131k: begin_packed per segment
+      0.45 / 0.75 = note_tokens 0.16 / 0.26 + begin_chunk 0.28 / 0.49; PackedChunk build + bind 0.52 / 0.63, 0.72 / 0.91 at
+      1M; device ids 0.10; embed 0.36; glue ~0.2; single: embed 1.33 ms, host ids -> device, 1.63 at 1M); ~/bringup_backups/hs1_backup_20261205/hs1.patch
+      (HS.1, rejected: it rewrote begin_packed in Python, _begin_packed_v2; it did NOT port it to C++ and the pre-layer-0
+      time did not move: do not repeat that); tt/model.py begin_packed / begin_chunk / note_tokens / embed (ServerIds: the
+      packed path''s embedding reads the engine''s device ids); tt/runners/adapter.py (the single served entry).'
+    details: 'Goal: the host time between the chunk''s entry and layer 0''s first launch, now that the ids read overlaps it
+      (HS.3). (1) First stamp it on the full model (one load, steady + resumed, 4x2k / 8x1k / single at 131072): every piece''s
+      host ms from the entry to layer 0''s launch, so the port covers what is actually slow (Python logic vs ttnn calls inside
+      it). (2) Port the per-segment bookkeeping (note_tokens / take_engram_tail / begin_chunk''s per-segment fields) and the
+      PackedChunk build + bind to ONE C++ call for all segments (nanobind, native rule), built once for the fixed maximum
+      segment count at warm-up, each chunk only filling runtime values (OWNER: no build or cache per layout shape). (3) The
+      single served path''s embedding from the engine''s device ids (as the packed path''s ServerIds), not host ids uploaded
+      per chunk. Behind HOST_SETUP_CPP (old off, new on), call-time. Bytes identical. ORDER (owner, binding): quick accuracy
+      check (minutes); the perf probe on the FULL model (one load, 10 seeded-random off/on rounds, synced AND back to back,
+      4x2k / 8x1k / 4x1792s / single at 131072 and 1024000, steady and resumed), with stamps showing layer 0 launches earlier;
+      a probe that finds your change''s own fixable cost fixes it and probes again; record the probe (no_gain under ~0.5 ms
+      median); then STOP (no gate --check). Owner rules (every one binding): at most 110 cores of a chip run matmul at the
+      same time, nothing else capped; every Python-built program the change adds is a native C++ TTNN op (NATIVE_PORT_RULES.md),
+      never a prepared program; serving never rebuilds (test_no_rebuild 0 builds) and no per-chunk host derivation; tt-d-gen
+      contract unchanged; determinism first; do NOT touch the MoE (experts). State up front whether the change keeps bytes
+      identical; if it is meant to and any output, served cache or isolation check differs, that is a bug to locate and fix
+      (never drop it). Prompt-leakage / slot-isolation tests are mandatory and must reach the changed code (F339: the packed
+      fast tier and deep sweep, engine-forced runs included). The switch is call-time (both sides in one load). Measure on
+      the resident runner. WD.1 found the chips'' clock drops 2-4 % under load (DS41-505): judge by walls and device-clock
+      stamps, never by rt device ms alone; report steady AND resumed, 4x2k, 4x1792s, 8x1k and the single served entry, at
+      131072 and 1024000 at least. Run only the tests you add and the model-level checks (no fork regression suites on the
+      8x4).'
+  isolation_reach:
+  - models.demos.deepseek_v41_flash_d_p.tt.model:TtDS41Model.begin_packed
+- id: IT.1
+  role: fix
+  step: perf
+  device: true
+  precheck: false
+  ab_mode: none
+  deps: []
+  title: 'Overseer 2026-12-05 (HS.3 gate, F339): an isolation / prompt-leakage test through the SERVED entries with the engine''s
+    device input (packed prefill_packed and single prefill_chunk with prev_token_ids), so HS.3''s served-path code is exercised'
+  paths:
+  - models/demos/deepseek_v41_flash_d_p/tests/packed/test_served_isolation.py
+  - models/demos/deepseek_v41_flash_d_p/tests/packed
+  - models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/IT.1_report.md
+  gate:
+    cmd: BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on
+      DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on
+      DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode scripts/run_safe_pytest.sh
+      --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_served_isolation.py
+    metrics: {}
+  brief:
+    prior_work: 'HS.3''s accept gate (orchestrator.log, ''isolation reach''): not reached by the isolation tests: tt/packed_device.ids_from_input,
+      tt/ids_read.py (PendingIds.get, resolve), tt/model.py TtDS41Model._chain_job / embed (device ids) / DS41DeviceState.note_tokens
+      / to_torch, tt/engram.py TtEngramRows.chain_stage / upload. tests/packed/test_packed_fast_tier.py (the isolation method:
+      bystanders, per-slot outputs, served caches, acks, max |diff| 0; ISOLATION_TEST = True); tests/perf/test_hs3_ids_chain_probe.py
+      (how the served entries are driven with device input: prefill_packed, prefill_chunk with prev_token_ids); F339 / F341
+      in models/demos/common/bringup/dev/BREADCRUMBS.md.'
+    details: 'Write ONE new test file models/demos/deepseek_v41_flash_d_p/tests/packed/test_served_isolation.py with ISOLATION_TEST
+      = True (and BATCH_SHARED like its neighbours) that checks slot isolation / prompt leakage THROUGH THE SERVED ENTRIES
+      with the engine''s device input, with HS.3''s change on (IDS_READ_ASYNC=on, the default in the tree): packed chunks
+      via prefill_packed mixing several requests (different texts, different histories incl. short ones, lanes >= 1) and the
+      single served entry (prefill_chunk with prev_token_ids), several chunks back to back (no sync between them) and synced.
+      Each segment''s outputs, served caches and acks must equal the same request run alone (bystander check, as the fast
+      tier), max |diff| 0, and no program builds after warm-up. Keep it to a few minutes of device time (short histories are
+      enough; the change does not depend on history length). Test code only: no model change. If the test finds a mismatch,
+      that is HS.3''s bug: STOP and report it (do not fix the model here). Run it once on the resident runner (gate --check);
+      done.'
+- id: IT.2
+  role: fix
+  step: perf
+  device: true
+  precheck: false
+  ab_mode: none
+  deps:
+  - IT.1
+  title: 'Overseer 2026-12-05 (HS.3 gate, F339): the served isolation test on layers 0-20 with the resident engram table (where
+    HS.3''s C++ chain runs) and with IDS_READ_ASYNC off and on'
+  paths:
+  - models/demos/deepseek_v41_flash_d_p/tests/packed/test_served_isolation.py
+  - models/demos/deepseek_v41_flash_d_p/tests/packed
+  - models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/IT.2_report.md
+  gate:
+    cmd: BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on
+      DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on
+      DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode scripts/run_safe_pytest.sh
+      --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_served_isolation.py
+    metrics: {}
+  brief:
+    prior_work: 'results/IT.1.json (the test as it is: 26 segments, 27 served calls, 0 mismatches, run with DS41_ENGRAM_TABLE=resident);
+      HS.3''s F339 misses (orchestrator.log 22:46, ''isolation reach''): TtDS41Model._chain_job, TtEngramRows.chain_stage
+      / upload run only with the RESIDENT engram table (settings ENGRAM_TABLE test=''mmap'': tests default to mmap, owner
+      2026-10-28); the blocking fallbacks run only with IDS_READ_ASYNC=off: packed_device.ids_from_input, ids_read.PendingIds.get
+      / resolve, model.embed''s host-ids branch, DS41DeviceState.note_tokens / to_torch.'
+    details: 'Change models/demos/deepseek_v41_flash_d_p/tests/packed/test_served_isolation.py (test code only) so that: (1)
+      it is an executed-layers test (BATCH_LAYERS = "executed", layers 0-20 under DECODER_SKIP=decode, as test_packed_walls
+      / test_no_rebuild: a full 40-layer model plus the ~189 GiB resident table does not fit host RAM) and its gate runs with
+      DS41_ENGRAM_TABLE=resident, so HS.3''s staged C++ chain (_chain_job, chain_stage, upload) runs; (2) it runs every check
+      with IDS_READ_ASYNC=on AND with IDS_READ_ASYNC=off (call-time, one load), so both the new path and the blocking fallbacks
+      are exercised; each side''s segments vs the same requests alone, bystanders, served caches, acks, max |diff| 0, 0 builds
+      after warm-up. Keep ISOLATION_TEST = True. Keep the device time to a few minutes. A mismatch is HS.3''s bug: STOP and
+      report it. Run your gate --check once; done.'
+- id: BB.1
+  role: fix
+  step: perf
+  device: true
+  precheck: false
+  ab_mode: none
+  deps:
+  - HS.3
+  title: 'OWNER 2026-12-05: the ladders'' steady wall measured BACK TO BACK (consecutive chunks of one request, no sync between
+    them: the engine''s pattern), next to today''s synced steady wall'
+  paths:
+  - models/demos/deepseek_v41_flash_d_p/tests/packed/ladder_common.py
+  - models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_walls.py
+  - models/demos/deepseek_v41_flash_d_p/tests/test_skip_positions.py
+  - models/demos/deepseek_v41_flash_d_p/tests/perf
+  - models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/BB.1_report.md
+  gate:
+    cmd: BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on
+      DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on
+      DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode LADDER_POS=131072,1024000
+      LADDER_CASES=4x2k scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_walls.py
+      && BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on
+      DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on
+      DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode SKIP_ENTRY=both
+      SKIP_POS=131072,1024000 scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_skip_positions.py
+    metrics:
+      ladder_lanes*_tok_s_p*: '> 0'
+      ladder_lanes*_b2b_tok_s_p*: '> 0'
+      steady_tok_s_p*: '> 0'
+      b2b_tok_s_p*: '> 0'
+  brief:
+    prior_work: 'results/probes/HS.3.json and tests/perf/test_hs3_ids_chain_probe.py (its b2b measurement: two consecutive
+      chunks without a sync); tests/packed/ladder_common.py, test_packed_walls.py, test_skip_positions.py (the synced steady
+      / resumed walls); results/agentx_ladder_20261119.md (the ladder''s method)'
+    details: 'OWNER: the ladder''s steady number is measured back to back from now on (the engine runs a request''s chunks
+      back to back), keeping the synced steady wall beside it for continuity and the profiled device ms. In test_packed_walls
+      (every packing) and test_skip_positions (the single served entry): a back-to-back steady measurement = N consecutive
+      chunks of the same requests (each segment at its next position, fresh positions every timed chunk, the carry path),
+      no sync between them, one sync at the end, wall / N; median over the same timed runs as today. Record it as new metrics
+      (e.g. ladder_lanes<case>_b2b_wall_ms_p<h>, _b2b_tok_s_p<h>; single: b2b_wall_ms_p<h>, b2b_tok_s_p<h>), and keep every
+      existing metric name unchanged (synced steady and resumed stay as they are). Resumed stays one chunk (the first after
+      a prefix-cache hit). No model change. Keep the added test time small (a few extra chunks a cell). Check: 0 program builds
+      after warm-up, determinism of outputs unaffected (the test only times). Run the gate''s small cells once; no other device
+      runs.'
+- id: PL.7
+  title: 'PL.7: OWNER 2026-12-03: full perf ladders after the PK.1 fixes, for the perf artifact: every 8192 packing (1x8k,
+    2x4k, 4x2k, 4x1792s, 6x1k3, 8x1k) steady AND resumed, 50k..1M (gate only, layers 0-20) (with back-to-back steady, BB.1)'
+  step: perf
+  role: fix
+  precheck: true
+  device: true
+  ab_mode: none
+  deps:
+  - BB.1
+  paths: []
+  gate:
+    cmd: BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on
+      DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on
+      DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode LADDER_POS=51200,131072,139264,262144,524288,786432,1024000
+      LADDER_CASES=1x8k scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_walls.py
+      && BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on
+      DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on
+      DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode LADDER_POS=51200,131072,139264,262144,524288,786432,1024000
+      LADDER_CASES=2x4k scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_walls.py
+      && BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on
+      DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on
+      DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode LADDER_POS=51200,131072,139264,262144,524288,786432,1024000
+      LADDER_CASES=4x2k scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_walls.py
+      && BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on
+      DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on
+      DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode LADDER_POS=51200,131072,139264,262144,524288,786432,1024000
+      LADDER_CASES=4x1792s scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_walls.py
+      && BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on
+      DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on
+      DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode LADDER_POS=51200,131072,139264,262144,524288,786432,1024000
+      LADDER_CASES=6x1k3 scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_walls.py
+      && BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on
+      DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on
+      DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode LADDER_POS=51200,131072,139264,262144,524288,786432,1024000
+      LADDER_CASES=8x1k scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_walls.py
+    metrics:
+      ladder_lanes*_tok_s_p*: '> 0'
+      ladder_lanes*_resumed_wall_ms_p*: '> 0'
+  brief:
+    prior_work: PL.5, BB.1
+    details: Gate only. A failure goes to the overseer.
+- id: FIX.51
+  title: 'ladder_common._engram_ms: tolerate HS.3''s non-numeric engram_times entries (PL.7S crashed at 256k+)'
+  step: overseer_fix
+  role: overseer
+  precheck: false
+  deps:
+  - BB.1
+  gate:
+    cmd: BRINGUP_TASK=BB.1 BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on
+      DS41_PACKED_HOST_FAST=on DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on
+      DS41_PACKED_GLUED_DYNAMIC=on DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode
+      SKIP_ENTRY=both SKIP_POS=131072,1024000 scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_skip_positions.py
+    metrics:
+      steady_tok_s_p*: '> 0'
+      b2b_tok_s_p*: '> 0'
+  device: true
+  paths:
+  - models/demos/deepseek_v41_flash_d_p/tests/packed/ladder_common.py
+  - models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_walls.py
+  - models/demos/deepseek_v41_flash_d_p/tests/test_skip_positions.py
+  - models/demos/deepseek_v41_flash_d_p/tests/perf
+  - models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/BB.1_report.md
+  - models/demos/deepseek_v41_flash_d_p/tests/packed
+  brief:
+    details: 'PL.7S (single 8192 ladder) failed at 262144 and above: tests/packed/ladder_common.py:730 _engram_ms does float(x)
+      over model.engram_times[layer] values, and HS.3''s C++ chain now records tuple entries there (TypeError: float() argument
+      must be ... not ''tuple''; log runs/run1/logs/PL.7S.log, test_skip_positions._single_split). Fix the helper only (test
+      code): sum only numeric entries (or read the chain''s stage times correctly), keep the output format. No model change.
+      Check with the smallest run that reaches _single_split (test_skip_positions at one position >= 262144), then stop. PL.7S
+      then re-runs its failed unit.'
+    gate_tasks:
+    - BB.1
+    claim:
+      units:
+      - BB.1#test_skip_positions
+      selftests: []
+- id: PL.7S
+  title: 'PL.7S: OWNER 2026-12-03: full perf ladder after the PK.1 fixes, one 8192 request on the single path (served entry,
+    and private for continuity), steady AND resumed, 50k..1M (gate only, layers 0-20) (with back-to-back steady, BB.1)'
+  step: perf
+  role: fix
+  precheck: true
+  device: true
+  ab_mode: none
+  deps:
+  - PL.7
+  - FIX.51
+  paths: []
+  gate:
+    cmd: BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on
+      DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on
+      DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode SKIP_ENTRY=both
+      SKIP_POS=51200,131072,139264,262144,524288,786432,1024000 scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_skip_positions.py
+    metrics:
+      steady_tok_s_p*: '> 0'
+      resumed_tok_s_p*: '> 0'
+  brief:
+    prior_work: PL.5S, BB.1
+    details: Gate only. A failure goes to the overseer.
+- id: PL.8
+  title: 'PL.8: OWNER 2026-12-03: full perf ladder after the PK.1 fixes, one 5120-token request a 5120 chunk (served entry,
+    and private for continuity), steady AND resumed, 50k..1M (gate only, layers 0-20) (with back-to-back steady, BB.1)'
+  step: perf
+  role: fix
+  precheck: true
+  device: true
+  ab_mode: none
+  deps:
+  - PL.7S
+  paths: []
+  gate:
+    cmd: BRINGUP_CHUNK=5120 DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode
+      SKIP_ENTRY=both SKIP_POS=51200,131072,139264,262144,524288,786432,1024000 scripts/run_safe_pytest.sh --run-all --no-precompile
+      models/demos/deepseek_v41_flash_d_p/tests/test_skip_positions.py
+    metrics:
+      steady_tok_s_p*: '> 0'
+      resumed_tok_s_p*: '> 0'
+  brief:
+    prior_work: PL.6, BB.1
+    details: Gate only. A failure goes to the overseer.
+- id: IT.3
+  role: fix
+  step: perf
+  device: true
+  precheck: false
+  ab_mode: none
+  deps:
+  - IT.2
+  title: 'Overseer 2026-12-06 (HS.3 gate, F339): the served isolation test also through HS.3''s fallback branches (a non-glued
+    packed chunk, a chunk without engram layers, the single entry without device ids, the engram-tail state readout)'
+  paths:
+  - models/demos/deepseek_v41_flash_d_p/tests/packed/test_served_isolation.py
+  - models/demos/deepseek_v41_flash_d_p/tests/packed
+  - models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/IT.3_report.md
+  gate:
+    cmd: BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on
+      DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on
+      DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode scripts/run_safe_pytest.sh
+      --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_served_isolation.py
+    metrics: {}
+  brief:
+    prior_work: 'results/IT.2.json (the served isolation test, layers 0-20, resident table, IDS_READ_ASYNC off / on: 0 mismatches);
+      HS.3''s last F339 misses (gate --continue 2026-12-05 23:51): tt/ids_read.py PendingIds.get and resolve (begin_packed
+      takes the ids from a PendingIds when the chunk is NOT glued or has no engram layers: model.py ~1690); tt/model.py TtDS41Model.embed
+      lines ~1995-1997 (resolve(tokens) when no device ids are handed in); DS41DeviceState.to_torch''s engram_tail branch
+      (~413: wait_engram then the tail, the state readout).'
+    details: 'Extend tests/packed/test_served_isolation.py (test code only; keep everything IT.2 checks) with sides that reach
+      those four functions under IDS_READ_ASYNC=on, each checked for isolation exactly as today (each segment vs the same
+      request alone, bystanders, served caches, acks, max |diff| 0, 0 builds): a packed chunk in the non-glued layout (PACKED_GLUED
+      off for that side if it is call-time; else the smallest way the tree allows), a run where the engram layers are not
+      among the executed layers if the subset allows it (else say so), the single entry fed host tokens with a PendingIds
+      (no device ids), and a state readout (to_torch) after a chunk with the engram tail. If a side cannot be reached without
+      a load-time change, say so with evidence instead of forcing it. A mismatch is HS.3''s bug: STOP and report. Keep the
+      device time to ~10 minutes. Run your gate --check once; done.'
+- id: IZ.1
+  role: fix
+  step: perf
+  device: true
+  precheck: false
+  ab_mode: none
+  deps:
+  - MP.2
+  title: 'Overseer 2026-12-06: where the ring indexer score''s time goes inside its kernel (22 ms a chunk at 1M, the largest
+    non-MoE op): zone-timed probe, then ranked fixes (investigation; report)'
+  brief:
+    prior_work: 'results/IS.1_report.md (the head sum is already an FPU eltwise MAC; the FPU-matmul head sum was slower; inference:
+      per-head per-tile sequencing bounds the op: DEST acquire / release, relu pack, CB handshakes, matmul <-> eltwise reconfigure
+      with a packer STALLWAIT for STACC_RELU per batch; 1 x 1 out matmul blocks with kt = 4); results/WD.1_report.md section
+      2 (1.09 ms a call at 131k, 7.39 at 1M, ~27-31 % of HiFi2 peak; 3 calls a chunk); known_issues DS41-508; ttnn/ttnn/bringup/ds41/indexer_score/device/kernels/compute_indexer_score.cpp
+      (matmul_relu_pass, mul_accum_chunk, set_matmul_mode / set_mul_mode), the reader / writer kernels and ring_indexer_score_dsa_program_factory.cpp
+      (grid: query groups x key bands, q / k multicast); the full-key-range-per-group schedule (future tiles computed then
+      masked).'
+    details: 'Measure, do not guess: put DeviceZoneScopedN zone markers in the compute kernel (per phase: qk matmul pass,
+      relu pack, mul phase, reconfigure / pack-relu switch, block-max reduce) and in the reader (key DRAM / ring waits) of
+      ttnn.bringup.ds41.ring_indexer_score, and time ONE call at the model''s shapes at 131072 and 1024000 (op level, the
+      resident runner, minutes; the device profiler with zones on this one op only). Report per phase: cycles per score tile,
+      share of the call, and whether the reader keeps up (cores waiting on keys). Then rank concrete fixes by expected saving
+      a chunk at 131k and 1M (e.g. several heads per DEST acquire, fewer reconfigures per batch, bigger matmul blocks, skipping
+      future tiles per group, the reader / ring overlap), each with the evidence and an agent-hour estimate. Owner rules:
+      110 matmul cores at a time, native C++, determinism, the scores may move only within the indexer''s top-k overlap gates.
+      No model change in this task (zone markers only in a probe build or behind a compile flag, removed or off by default
+      after). Measure on the resident runner.'
+  paths:
+  - models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/IZ.1_report.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md
+  - models/demos/deepseek_v41_flash_d_p/tests/perf
+  gate:
+    cmd: scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/common/bringup/selftest/test_fork_scope.py
+    metrics: {}
+- id: IQ.1
+  title: 'Overseer 2026-12-06 (IZ.1 fix 1): the ring indexer score at 256 rows a chip on all 110 score cores (q chunk 128
+    instead of 64): measured bit-identical, -1.0 ms a call at 1M (~-3 ms a chunk)'
+  step: perf
+  role: perf
+  device: true
+  ab_mode: full
+  ab_rungs:
+  - last
+  ab:
+    env:
+      INDEXER_QCHUNK256: '64'
+    change:
+      INDEXER_QCHUNK256: '128'
+  deps:
+  - IZ.1
+  paths:
+  - models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/REMOVED.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/repo_map.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/hooks.py
+  - models/demos/deepseek_v41_flash_d_p/bringup/results/fork_calls.json
+  - models/demos/deepseek_v41_flash_d_p/tt
+  - models/demos/deepseek_v41_flash_d_p/tests
+  - ttnn/ttnn/bringup
+  - ttnn/cpp/ttnn-nanobind
+  - tests/ttnn/unit_tests/operations
+  - models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/IQ.1_report.md
+  gate:
+    cmd: BRINGUP_CHUNK=8192 scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_chunk8192_reference.py
+      && BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on
+      DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on
+      DS41_POS_DYNAMIC=on BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode scripts/run_safe_pytest.sh --run-all --no-precompile
+      models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_fast_tier.py && BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on
+      DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on
+      DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on DS41_POS_DYNAMIC=on BRINGUP_POS_TOKENS=agentic_cc
+      DS41_DECODER_SKIP=decode scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_deep_sweep.py
+      && NO_REBUILD_PACKED_STRICT=1 BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on
+      DS41_PACKED_HOST_FAST=on DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on
+      DS41_PACKED_GLUED_DYNAMIC=on DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode
+      scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_no_rebuild.py &&
+      BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on
+      DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on
+      DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode LADDER_POS=51200,131072,262144,1024000
+      LADDER_CASES=1x8k scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_walls.py
+      && BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on
+      DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on
+      DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode LADDER_POS=51200,131072,262144,1024000
+      LADDER_CASES=4x2k scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_walls.py
+      && BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on
+      DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on
+      DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode LADDER_POS=51200,131072,262144,1024000
+      LADDER_CASES=4x1792s scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_walls.py
+      && BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on
+      DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on
+      DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode LADDER_POS=51200,131072,262144,1024000
+      LADDER_CASES=8x1k scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_walls.py
+      && BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on
+      DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on
+      DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode SKIP_POS=51200,1024000
+      scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_skip_positions.py
+      && BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on
+      DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on
+      DS41_POS_DYNAMIC=on BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode DS41_ENGRAM_TABLE=resident scripts/run_safe_pytest.sh
+      --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_served_isolation.py
+    metrics:
+      err_layer_L*: <= limit
+      err_final_hidden*: <= limit
+      top5_overlap*: '>= limit'
+      no_rebuild_pass_*: == 1
+      program_builds_after_warmup_*: == 0
+      ladder_lanes*_tok_s_p*: '> 0'
+      ladder_lanes*_resumed_wall_ms_p*: '> 0'
+      steady_tok_s_p*: '> 0'
+      resumed_tok_s_p*: '> 0'
+  brief:
+    prior_work: 'results/IZ.1_report.md (zone-timed ring_indexer_score: ~7,000 cycles a score tile; qk matmul at its HiFi2
+      floor 58 %; gate MAC 19 %; mode switch 7.4 %; block max 7 % at 1M; reader keeps up; 256 rows a chip lights 88 of 110
+      score cores; K-30 bit budget: q bfp4 in srcA and keys bfp8 in srcB fit LoFi exactly); results/IS.1_report.md; known_issues
+      DS41-117 (Q_CHUNK cap 64), DS41-508.'
+    details: 'IZ.1 measured (op level, model shapes): q chunk 128 for the 256-row score configs lights 110 score cores instead
+      of 88: -0.08 ms a call at 131k, -1.01 at 1M, 0 differing bytes at both positions, L1 fits. Make it the 256-row default
+      behind INDEXER_QCHUNK256 (old 64, new 128) in tt/settings.py: tt/indexer.py score_cfg''s Q_CHUNK cap (DS41-117) and
+      the packed / glued paths'' configs; lane ranges must stay whole q chunks (true for chip-aligned 256-row lanes, PB.9G;
+      the 32-row ranges of PB.7C keep 32). Bytes identical is required (IZ.1 measured it): any differing byte is a bug. Probe
+      (F340): op level at 131k / 1M, then the full model on / off (one load, 10 seeded rounds, synced and back to back, 4x2k
+      / 8x1k / single at 131072 and 1024000); quick accuracy first; stop as no_gain under ~0.5 ms a chunk at 1M. Owner rules
+      (every one binding): at most 110 cores of a chip run matmul at the same time, nothing else capped; every Python-built
+      program the change adds is a native C++ TTNN op (NATIVE_PORT_RULES.md), never a prepared program; serving never rebuilds
+      (test_no_rebuild 0 builds) and no per-chunk host derivation; tt-d-gen contract unchanged; determinism first; do NOT
+      touch the MoE (experts). State up front whether the change keeps bytes identical; if it is meant to and any output,
+      served cache or isolation check differs, that is a bug to locate and fix (never drop it). Prompt-leakage / slot-isolation
+      tests are mandatory and must reach the changed code (F339: the packed fast tier and deep sweep, engine-forced runs included).
+      The switch is call-time (both sides in one load). Measure on the resident runner. WD.1 found the chips'' clock drops
+      2-4 % under load (DS41-505): judge by walls and device-clock stamps, never by rt device ms alone; report steady AND
+      resumed, 4x2k, 4x1792s, 8x1k and the single served entry, at 131072 and 1024000 at least. Run only the tests you add
+      and the model-level checks (no fork regression suites on the 8x4).'
+  isolation_reach:
+  - models.demos.deepseek_v41_flash_d_p.tt.indexer:TtIndexer.scores
+  - models.demos.deepseek_v41_flash_d_p.tt.packed_glued:GluedCall._index
+- id: PL.9
+  title: 'PL.9: full ladder of the current head (after HS.3, HS.4, MP.2, IQ.1), as PL.7'
+  step: perf
+  role: fix
+  precheck: true
+  device: true
+  ab_mode: none
+  deps:
+  - IQ.1
+  paths: []
+  gate:
+    cmd: BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on
+      DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on
+      DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode LADDER_POS=139264,524288,786432
+      LADDER_CASES=1x8k scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_walls.py
+      && BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on
+      DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on
+      DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode LADDER_POS=51200,131072,139264,262144,524288,786432,1024000
+      LADDER_CASES=2x4k scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_walls.py
+      && BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on
+      DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on
+      DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode LADDER_POS=139264,524288,786432
+      LADDER_CASES=4x2k scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_walls.py
+      && BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on
+      DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on
+      DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode LADDER_POS=139264,524288,786432
+      LADDER_CASES=4x1792s scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_walls.py
+      && BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on
+      DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on
+      DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode LADDER_POS=51200,131072,139264,262144,524288,786432,1024000
+      LADDER_CASES=6x1k3 scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_walls.py
+      && BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on
+      DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on
+      DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode LADDER_POS=139264,524288,786432
+      LADDER_CASES=8x1k scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_walls.py
+    metrics:
+      ladder_lanes*_tok_s_p*: '> 0'
+      ladder_lanes*_resumed_wall_ms_p*: '> 0'
+  brief:
+    prior_work: PL.7
+    details: Gate only. A failure goes to the overseer.
+- id: PL.9S
+  title: 'PL.9S: full ladder of the current head (after HS.3, HS.4, MP.2, IQ.1), as PL.7S'
+  step: perf
+  role: fix
+  precheck: true
+  device: true
+  ab_mode: none
+  deps:
+  - PL.9
+  paths: []
+  gate:
+    cmd: BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on
+      DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on
+      DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode SKIP_ENTRY=both
+      SKIP_POS=131072,139264,262144,524288,786432 scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_skip_positions.py
+    metrics:
+      steady_tok_s_p*: '> 0'
+      resumed_tok_s_p*: '> 0'
+  brief:
+    prior_work: PL.7S
+    details: Gate only. A failure goes to the overseer.
+- id: PL.10
+  title: 'PL.10: full ladder of the current head (after HS.3, HS.4, MP.2, IQ.1), as PL.8'
+  step: perf
+  role: fix
+  precheck: true
+  device: true
+  ab_mode: none
+  deps:
+  - PL.9S
+  paths: []
+  gate:
+    cmd: BRINGUP_CHUNK=5120 DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode
+      SKIP_ENTRY=both SKIP_POS=51200,131072,139264,262144,524288,786432,1024000 scripts/run_safe_pytest.sh --run-all --no-precompile
+      models/demos/deepseek_v41_flash_d_p/tests/test_skip_positions.py
+    metrics:
+      steady_tok_s_p*: '> 0'
+      resumed_tok_s_p*: '> 0'
+  brief:
+    prior_work: PL.8
+    details: Gate only. A failure goes to the overseer.
+- id: WD.2
+  role: fix
+  step: perf
+  device: true
+  precheck: false
+  ab_mode: none
+  deps:
+  - PL.10
+  title: 'Overseer 2026-12-06 (owner: for the perf page): WD.1''s chunk time split and per-op non-MoE sections re-measured
+    on the current head (4x2k, 131072 and 1024000)'
+  brief:
+    prior_work: 'results/WD.1_report.md (method: tests/perf/test_wd1_chunk_time.py, wd1_tables.py; sections 1 and 2), results/PL.9.json
+      (this head''s ladder device sections)'
+    details: 'Re-run WD.1''s measurement on the current head (HS.3, HS.4, MP.2, IQ.1 in), 4x2k steady at 131072 and 1024000,
+      one load on the resident runner: the wall split (host-bound prefix, layer 0-2 idle, dispatch gaps L3-L20, clock deficit,
+      end sync) from the device-clock stamps, and the per-op rows of the non-MoE sections (attention parts, mhc_post residuals,
+      indexer score / top-k, compressor, engram) with ms a chunk, from the same run. Write results/WD.2_report.md with the
+      same two tables as WD.1 sections 1 and 2 plus a column ''WD.1'' for comparison. Measurement and report only; no model
+      change. Use the existing tests (WD1_* env); keep the device time to ~15 minutes.'
+  paths:
+  - models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/WD.2_report.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md
+  - models/demos/deepseek_v41_flash_d_p/tests/perf
+  gate:
+    cmd: scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/common/bringup/selftest/test_fork_scope.py
+    metrics: {}
+- id: AC.1
+  title: 'OWNER 2026-12-06: checkpoint check before the LoFi work: 5120 accuracy (rung last, every layer vs its noise floor),
+    determinism, and bit identity at 5120 vs bt_cc1 (gate only)'
+  step: perf
+  role: fix
+  precheck: true
+  device: true
+  ab_mode: none
+  deps:
+  - WD.2
+  paths: []
+  gate:
+    cmd: BRINGUP_CHUNK=5120 BRINGUP_RUNG=last scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/common/bringup/tests/test_ladder.py
+      && BRINGUP_CHUNK=5120 scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/common/bringup/tests/test_determinism.py
+      && BRINGUP_CHUNK=5120 scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_determinism.py
+      && BRINGUP_CHUNK=5120 CROSS_LABEL=bt_ac1_5120 CROSS_REF_LABEL=bt_cc1_5120 scripts/run_safe_pytest.sh --run-all --no-precompile
+      models/demos/deepseek_v41_flash_d_p/tests/test_cross_branch.py
+    metrics:
+      err_layer_L*: <= limit
+      err_state_*_L*: <= limit
+      err_final_hidden*: <= limit
+      top5_overlap*: '>= limit'
+      determinism_max_abs_diff*: == 0
+      cross_branch_mismatch_*: == 0
+      cross_branch_repeat_mismatch_*: == 0
+      cross_branch_compared_*: '> 0'
+  brief:
+    prior_work: VF.1, VX.1, VX.1P
+    details: Gate only. A failure goes to the overseer.
+- id: AC.1P
+  title: 'OWNER 2026-12-06: checkpoint check: bit identity at 8192 vs bt_cc1_8192 (gate only)'
+  step: perf
+  role: fix
+  precheck: true
+  device: true
+  ab_mode: none
+  deps:
+  - AC.1
+  paths: []
+  gate:
+    cmd: BRINGUP_CHUNK=8192 CROSS_LABEL=bt_ac1_8192 CROSS_REF_LABEL=bt_cc1_8192 scripts/run_safe_pytest.sh --run-all --no-precompile
+      models/demos/deepseek_v41_flash_d_p/tests/test_cross_branch.py
+    metrics: {}
+  brief:
+    prior_work: VF.1, VX.1, VX.1P
+    details: Gate only. A failure goes to the overseer.

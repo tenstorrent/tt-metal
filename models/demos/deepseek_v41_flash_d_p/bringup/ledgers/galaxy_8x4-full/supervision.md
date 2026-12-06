@@ -372,3 +372,4 @@ Next: PL.2 (5120 single), CU.3, CU.3P.
 - 17:2x OWNER: resumed == back to back too (tt-d-gen proved it). RB.1 pending (scratchpad rb1.py): resumed timed back to back behind another request's chunk, steady b2b, synced steady dropped; its gate is the full ladder of the current head with these columns. Applied when AC.1P stops; IL.0 after RB.1.
 - 17:3x Pages: steady = back to back only (perf v1796577570-def1, mainlining v1796577662-edcd; provenance had no steady numbers). Resumed back to back comes with RB.1.
 - 17:3x OWNER: measure only one of 128k / 136k: 139264 dropped from the ladders from RB.1 on (the 4x2k 136k dip: b2b 88.0 vs 89.5k at 128k, within the 136k cell's 14 ms wall spread, different runs: noise).
+- 17:4x AC.1P PASS -> 9f9b856521e (identity at 8192 vs bt_cc1_8192). Checkpoint holds at 5120 and 8192. RB.1 added (resumed back to back; ladder without 139264); IL.0 after it. Pushing; resumed --until IL.0.
