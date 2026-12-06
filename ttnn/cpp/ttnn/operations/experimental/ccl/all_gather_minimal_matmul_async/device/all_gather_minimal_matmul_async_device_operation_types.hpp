@@ -64,6 +64,10 @@ struct AllGatherMinimalMatmulAsyncParams {
     // Input blocks reach their whole row or column of the matmul grid in one NoC multicast instead of a core-to-core
     // relay. Independent of the fabric config.
     bool use_mcast = false;
+    // The last chunk gets the fused SwiGLU epilogue: its weight columns are tile-pair-interleaved [gate|up] and its
+    // output is half as wide. The chunks before it form N group A, it forms group B, and each N core computes an
+    // equal share of both (grouped N split).
+    bool swiglu_last_chunk = false;
 
     // Gather in1 instead of in0. The caller passes the whole in0, [M, K], and a shard of in1, [K / ring_size, N], and
     // gets in0 @ gathered(in1), [M, N]. Inside the op the two tensors trade places: input_tensor, the one the op
@@ -101,7 +105,8 @@ struct AllGatherMinimalMatmulAsyncParams {
         std::optional<bool> transpose_core_grid = std::nullopt,
         bool use_mcast = false,
         bool gather_in1 = false,
-        bool transpose_b = false) :
+        bool transpose_b = false,
+        bool swiglu_last_chunk = false) :
         config(config),
         fused_activation(std::move(fused_activation)),
         output_mem_config(std::move(output_mem_config)),
@@ -129,6 +134,7 @@ struct AllGatherMinimalMatmulAsyncParams {
         fuse_swiglu(fuse_swiglu),
         transpose_core_grid(transpose_core_grid),
         use_mcast(use_mcast),
+        swiglu_last_chunk(swiglu_last_chunk),
         gather_in1(gather_in1),
         transpose_b(transpose_b) {}
 
@@ -154,6 +160,7 @@ struct AllGatherMinimalMatmulAsyncParams {
         "transpose_b",
         "fused_activation",
         "output_dtype",
+        "swiglu_last_chunk",
         // Selects DST_SYNC_MODE and the other compile-time compute settings.
         "compute_kernel_config");
 
@@ -179,6 +186,7 @@ struct AllGatherMinimalMatmulAsyncParams {
             this->transpose_b,
             this->fused_activation,
             this->output_dtype,
+            this->swiglu_last_chunk,
             this->compute_kernel_config);
     }
 };
