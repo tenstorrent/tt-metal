@@ -130,6 +130,11 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
 #endif
 // zone markers of the other threads keep their line numbers
+#ifdef MATMUL_ROW_END_FOLD
+constexpr bool matmul_row_end_fold_k = true;
+#else
+constexpr bool matmul_row_end_fold_k = false;
+#endif
 // Wormhole and Quasar take main's template arguments: the row MOP, in1 order, reuse direction and fold parameters are Blackhole's
 #line 146
 
@@ -162,6 +167,11 @@ inline void negate_on_sfpu_invariants(const int iterations)
 #ifndef MATMUL_KEY_IN0
 #define MATMUL_KEY_IN0 DataFormat::Invalid
 #define MATMUL_KEY_IN1 DataFormat::Invalid
+#endif
+#if defined(ARCH_BLACKHOLE) && defined(MATMUL_IN1_ALT)
+constexpr int matmul_in1_order = 1;
+#else
+constexpr int matmul_in1_order = 0;
 #endif
 #if defined(ARCH_BLACKHOLE) && defined(MATMUL_ROW_MOP)
 constexpr bool matmul_row_mop = true;
