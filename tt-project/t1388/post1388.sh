@@ -28,7 +28,7 @@ SEEDS=${POST_SEEDS:-42 43 44}
 ARMS=${POST_ARMS:-a31 b41 tx}
 export TZ=America/Los_Angeles T1388_SEEDS="$SEEDS"
 mkdir -p "$G/clips" "$G/pairs" "$G/log" "$G/crops" "$G/first" "$G/stills" "$G/rows" "$G/vb" "$G/pf/fur" "$G/pf/whole" "$G/pf/chest" "$G/bg" "$G/tmp"
-say() { echo "post1388 $(date '+%H:%M:%S PST'): $*"; }
+say() { echo "post1388 $(TZ=America/Los_Angeles date '+%H:%M:%S PST'): $*"; }
 M() { "$CPU" "$PY" -I "$D/measure1388.py" "$@"; } # the arm comes from T1388_ARM
 
 seed() { # TT Console's perframe rows (task 1357's), copied once; nothing of them is computed here
@@ -40,7 +40,7 @@ seed() { # TT Console's perframe rows (task 1357's), copied once; nothing of the
             [ -e "$G/pf/$v/$(basename "$f")" ] || cp --reflink=auto "$f" "$G/pf/$v/" || return 1
         done
     done
-    date '+%H:%M:%S PST' > "$G/log/seeded"
+    TZ=America/Los_Angeles date '+%H:%M:%S PST' > "$G/log/seeded"
     say "TT Console's rows copied from grid10: $(ls "$G"/pf/*/ttc-s*.txt 2> /dev/null | wc -l) files"
 }
 
@@ -84,22 +84,19 @@ wait20() { # the note the task owes when a job of a chain has waited over 20 min
         at=$(stat -c %Y "$f"); now=$(date +%s)
         [ $((now - at)) -gt $((20 * 60)) ] || continue
         "$TTP" note "WAIT20: task 1388's blx04 job $id (chain $c, old Eros two passes, one 600 s job) has waited $(((now - at) / 60)) min in the broker's queue behind other jobs; nothing is wrong on our side, the CPU post step runs meanwhile and the job starts when the broker frees the device." \
-            && date '+%H:%M:%S PST' > "$G/log/wait20.$id"
+            && TZ=America/Los_Angeles date '+%H:%M:%S PST' > "$G/log/wait20.$id"
     done
 }
 
-scores() { # one VBench list (five dimensions, raw exports) for served and every arm, started once per seed set
-    local a c n k
+scores() { # VBench (five dimensions, raw exports) for served and every arm, started once per arm set and seed set;
+    # vb1388.sh puts the dynamic_degree rows in lists of at most 3 clips (coordinator, 12-05 22:15 PST)
+    local a k
     k=$(echo "$ARMS" | tr ' ' '_')-$(echo "$SEEDS" | tr ' ' '_')
-    [ -e "$G/vb/list-$k.txt" ] && return 0
+    if [ -e "$G/vb/list-$k.txt" ] || [ -e "$G/log/score-$k.pid" ]; then return 0; fi
     for a in sv $ARMS; do have "$a" raw || return 0; done
-    for a in sv $ARMS; do for c in $(all "$a" raw); do n=$(basename "$c" .mp4); echo "$c $n subject_consistency,background_consistency,imaging_quality $G/vb/$n.q.log"; done; done > "$G/vb/list-$k.tmp"
-    for a in sv $ARMS; do for c in $(all "$a" raw); do n=$(basename "$c" .mp4); echo "$c $n dynamic_degree $G/vb/$n.dd.log"; done; done >> "$G/vb/list-$k.tmp"
-    for a in sv $ARMS; do for c in $(all "$a" raw); do n=$(basename "$c" .mp4); echo "$c $n motion_smoothness $G/vb/$n.ms.log"; done; done >> "$G/vb/list-$k.tmp"
-    mv "$G/vb/list-$k.tmp" "$G/vb/list-$k.txt"
-    "$T/harness/bin/fasth3-score" --list "$G/vb/list-$k.txt" > "$G/log/score-$k.log" 2>&1 &
+    "$D/vb1388.sh" "$k" "sv $ARMS" "$SEEDS" > "$G/log/score-$k.log" 2>&1 &
     echo $! > "$G/log/score-$k.pid"
-    say "scoring started: $(wc -l < "$G/vb/list-$k.txt") rows (log/score-$k.log)"
+    say "scoring started (log/score-$k.log)"
 }
 
 noise_ok() { # the arm's start noise is as the rule asks on every seed rendered so far; a seed that differs stops the arm's rows
@@ -202,13 +199,13 @@ case ${1:-pass} in
             sleep 60
         done
         say "device chains ended (marker $MARK: $(cat "$MARK" 2> /dev/null)); $(count) clips"
-        date '+%H:%M:%S PST' > "$G/log/rows-$TAG.done"
+        TZ=America/Los_Angeles date '+%H:%M:%S PST' > "$G/log/rows-$TAG.done"
         for f in "$G"/log/score-*.pid; do
             [ -e "$f" ] || continue
             wait "$(cat "$f")" 2> /dev/null
         done
         pass
-        date '+%H:%M:%S PST' > "$G/log/post-$TAG.done"
+        TZ=America/Los_Angeles date '+%H:%M:%S PST' > "$G/log/post-$TAG.done"
         ;;
     *) echo "usage: post1388.sh pass | loop <marker file> <tag>" >&2; exit 2 ;;
 esac

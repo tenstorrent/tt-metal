@@ -47,11 +47,16 @@ RULE = Path("/home/smarton/fasth3/private/blur-olderos/RULE-GRID10.txt")
 CHAT = Path("/home/smarton/chat-run")
 PIC = CHAT / "chili/ex4-first.jpg"
 SEEDS = [int(x) for x in (os.environ.get("T1388_SEEDS") or "42 43 44").split()]
-NODES = {"sv": "0 8 16 24 32", "a31": "3 small + 1 full", "b41": "4 small + 1 full", "tx": "one pass, text-only"}
-TWO = ("a31", "b41")
+NODES = {"sv": "0 8 16 24 32", "a31": "3 small + 1 full", "b41": "4 small + 1 full", "tx": "one pass, text-only",
+         "a31t": "3 small + 1 full, text-only", "f24": "3 small + 1 full from node 24",
+         "f24t": "3 small + 1 full from node 24, text-only"}
+TWO = ("a31", "b41", "a31t")  # a small stage, the learned upscale and a refine pass
+LOW = ("f24", "f24t")  # a small stage, the learned upscale and the request's own last step at full size (no refine pass)
+SPEED = TWO + LOW  # the arms that are read against 8.0 s and the blur line
+FACE = (240, 328, 224, 208)  # x, y, w, h: the head window of RULE-DIP.txt (task 1324's pose1324.py HEAD)
 ARM = os.environ.get("T1388_ARM") or "a31"
-if ARM not in ("a31", "b41", "tx"):
-    sys.exit(f"T1388_ARM must be a31, b41 or tx, not {ARM}")
+if ARM not in NODES or ARM == "sv":
+    sys.exit(f"T1388_ARM must be one of {' '.join(k for k in NODES if k != 'sv')}, not {ARM}")
 ARMS = ("sv", ARM)
 OLD = "g" + "31"  # the table text below still names task 1357's arm; it is replaced by ARM when written
 W, H = 1344, 768
@@ -123,11 +128,21 @@ def cmd_noise():
         if ARM in TWO:
             # the records' first noise hash is the full-size draw (the small pass resizes it), so it equals served's
             # on the same seed; the seed is judged when it does and the two two-pass arms drew the same noise
-            twin = draw(record("b41" if ARM == "a31" else "a31", s))
-            row["twin"] = None if twin is None else twin == n[ARM]
+            other = record("b41" if ARM == "a31" else "a31", s)
+            if ARM == "a31t":  # arm D draws twice like arm A: both hashes must equal arm A's of the seed
+                twin, mine = (other or {}).get("noise_sha256"), (r[ARM] or {}).get("noise_sha256")
+            else:
+                twin, mine = draw(other), n[ARM]
+            row["twin"] = None if not twin else twin == mine
             row["eq_sv"] = bool(n["sv"]) and n["sv"] == n[ARM]
             row["same"] = row["eq_sv"] and row["twin"] is not False
             row["refine_nodes"] = (r[ARM] or {}).get("refine_pdd_nodes_ran")
+        if ARM in LOW:
+            # arms F and G draw once, at full size: the hash must be served's; the full-size forward runs the file's
+            # own last step
+            row["draws"] = len((r[ARM] or {}).get("noise_sha256") or [])
+            row["last_nodes"] = (r[ARM] or {}).get("pdd_nodes_last_stage")
+            row["same"] = row["same"] and row["draws"] == 1
         h = record("sv", s, here=True)
         if h and r["sv"]:
             row["sv_here"] = {k: h.get(k) == r["sv"].get(k) for k in ("latent_sha256", "crc32", "weights")}
@@ -329,6 +344,20 @@ def cmd_sheets(seeds):
                     sh.tag(d, (at[0] + 6, at[1] + 6), f"{name}  seed {s}  frame {FR[j]}  2x  raw export")
             sheet.save(dst, quality=93)
             print("fur sheet", dst, sheet.size, flush=True)
+        dst = G / "crops" / f"q7a-{ARM}-s{s}-face-f4-7-2x.jpg"
+        if not dst.exists():
+            pick = (4, 5, 6, 7)
+            cols = [("served", clip("sv", s)), (ARM, clip(ARM, s))]
+            cell, pad = (FACE[2] * 2, FACE[3] * 2), 4
+            sheet = Image.new("RGB", (len(pick) * (cell[0] + pad), len(cols) * (cell[1] + pad)), "white")
+            d = ImageDraw.Draw(sheet)
+            for i, (name, c) in enumerate(cols):
+                for j, im in enumerate(sh.frames(c, FACE, pick)):
+                    at = (j * (cell[0] + pad), i * (cell[1] + pad))
+                    sheet.paste(im.resize(cell, Image.NEAREST), at)
+                    sh.tag(d, (at[0] + 6, at[1] + 6), f"{name}  seed {s}  frame {pick[j]}  2x  raw export")
+            sheet.save(dst, quality=93)
+            print("face sheet", dst, sheet.size, flush=True)
         dst = G / "first" / f"q7a-{ARM}-s{s}-frames0-11.jpg"
         if not dst.exists():
             sh.cmd_first(dst, clip("sv", s), clip(ARM, s))
@@ -411,7 +440,11 @@ def cmd_table():
     r0 = record(ARM, SEEDS[0]) or {}
     what = {"a31": "two passes, 3 small forwards (896x512) + learned upscale + 1 full-size forward",
             "b41": "two passes, 4 small forwards (896x512) + learned upscale + 1 full-size forward",
-            "tx": "one pass as served (4 Euler forwards) with the text-only prompt (MINIMAX_H3_PROMPT_KEYFRAMES=0)"}[ARM]
+            "tx": "one pass as served (4 Euler forwards) with the text-only prompt (MINIMAX_H3_PROMPT_KEYFRAMES=0)",
+            "a31t": "arm D: two passes, 3 small forwards (896x512) + learned upscale + 1 full-size forward, text-only prompt",
+            "f24": "arm F: 3 small forwards (896x512) on nodes 0 8 16 + learned upscale + re-noise to node 24 + the file's own last "
+                   "step at full size",
+            "f24t": "arm G: arm F with the text-only prompt (MINIMAX_H3_PROMPT_KEYFRAMES=0)"}[ARM]
     w(f"Task 1388 (orders o496, o497): old Eros (h3-10eros, file q7a), arm {ARM} against served.")
     w(f"Hedgehog ex4, first+last frame, 10 s (243 frames), 1344x768, seeds {' '.join(map(str, SEEDS))}; one blx04 job,")
     w("one model load, every arm with the tree's own request (one thing changes per arm).")
@@ -420,7 +453,12 @@ def cmd_table():
     w("hash (below), but their frames differ (about 46 dB on seed 43), since the decode of this job on ltx-rt changed")
     w("after task 1357's tree (97b1dfc1ca7c: 32 px tile overlap on old Eros 10 s 1344x768 first+last-frame jobs).")
     w(f"{ARM} = {what}.")
-    if ARM in TWO:
+    if ARM in ("a31t", "f24", "f24t"):
+        w("Served's side for this arm on seeds 42 43 44 is job 179's own served clips (same tree commit, same weights file),")
+        w("reused by the coordinator's order of 21:55 PST 12-05; the arm's seconds come from another process and host load.")
+    wn = {s: (record(ARM, s) or {}).get("warnings") for s in SEEDS}
+    w("  the driver's warnings on the arm's records: " + ("; ".join(f"seed {s}: {', '.join(v)}" for s, v in wn.items() if v) or "none"))
+    if ARM in SPEED:
         w("Decode: served's request gets the tree's 32 px tile overlap (97b1dfc1ca7c); the two-pass request does not (64 px),")
         w("so the arm's decode is about 0.17 s longer and differs from served's by that too (seconds table below).")
     if ARM in TWO:
@@ -430,6 +468,17 @@ def cmd_table():
         w("  request keys: MINIMAX_H3_LOWRES_STEPS=%s MINIMAX_H3_LOWRES_SCALE=2/3 MINIMAX_H3_LOWRES_UPSCALE=learned" % ARM[1])
         w("  MINIMAX_H3_REFINE_STEPS=1 MINIMAX_H3_REFINE_DENOISE=0.1 (0.1 picks node 31, sigma 0.28; the default 0.3 picks")
         w("  node 26, sigma 0.73); load key MINIMAX_H3_LOWRES_UPSCALER=<upscaler file>. Euler steps (LCM is refused for this file).")
+        if ARM == "a31t":
+            w("  and MINIMAX_H3_PROMPT_KEYFRAMES=0 (the prompt as text alone).")
+    if ARM in LOW:
+        w(f"  its record of seed {SEEDS[0]}: small-stage nodes {r0.get('main_pdd_nodes') or r0.get('pdd_main_nodes')}, the full-size forward on nodes "
+          f"{(r0.get('pdd_nodes_last_stage') or {}).get('video')}, small size {r0.get('lowres_latent')}, "
+          f"{len(r0.get('step_s') or [])} forwards, {len(r0.get('noise_sha256') or [])} noise draw(s)")
+        w("  request keys: served's 4-forward request with MINIMAX_H3_LOWRES_STEPS=3 MINIMAX_H3_LOWRES_SCALE=2/3")
+        w("  MINIMAX_H3_LOWRES_UPSCALE=learned and no refine key%s; load key MINIMAX_H3_LOWRES_UPSCALER=<upscaler file>."
+          % ("; MINIMAX_H3_PROMPT_KEYFRAMES=0 (the prompt as text alone)" if ARM == "f24t" else ""))
+        w("  Euler steps. The third small forward ends clean; the upscaled latent is re-noised to node 24 (video sigma 0.799)")
+        w("  with the request's own full-size noise, then steps 24 -> 32.")
     w(f"Rules: {RULE} sha256 {sha(RULE)} (unchanged)")
     w(f"       {RULE2} sha256 {sha(RULE2)} (written 12-05 20:48 PST, before any clip; dated addition 21:27 PST on served's side)")
     w(f"perframe.py sha256 {sha(CHAT / 'perframe.py')}  (BOX={FUR_BOX} MARGIN=16 for the head-window fur row)")
@@ -449,7 +498,10 @@ def cmd_table():
     w("")
     if ARM in TWO:
         w("Start noise (records' noise_sha256, video/audio; the first hash is the full-size draw, which the small pass")
-        w("resizes), served against g31, and the two two-pass arms (a31, b41) against each other:")
+        w("resizes), served against g31, and " + ("both of arm D's draws against arm A's (a31, job 179):" if ARM == "a31t" else
+                                                    "the two two-pass arms (a31, b41) against each other:"))
+    elif ARM in LOW:
+        w("Start noise (records' noise_sha256, video/audio; one draw, at full size), served against g31:")
     else:
         w("Start noise (records' noise_sha256, video/audio), served against g31:")
     for s in SEEDS:
@@ -458,9 +510,12 @@ def cmd_table():
             w(f"  seed {s}: a clip is missing; the seed is not judged")
             continue
         if ARM in TWO:
-            w(f"  seed {s}: {n[ARM]['video']}/{n[ARM]['audio']}  {'same as served' if n.get('eq_sv') else 'DIFFERS from served: not judged'}; " + {None: "the other two-pass arm has no clip", True: "same in a31 and b41",
-                                                                 False: "DIFFERS between a31 and b41: not judged"}[n.get("twin")]
+            w(f"  seed {s}: {n[ARM]['video']}/{n[ARM]['audio']}  {'same as served' if n.get('eq_sv') else 'DIFFERS from served: not judged'}; " + {None: "the other two-pass arm has no clip", True: "both draws same as a31's" if ARM == "a31t" else "same in a31 and b41",
+                                                                 False: "DIFFERS from a31's draws: not judged" if ARM == "a31t" else "DIFFERS between a31 and b41: not judged"}[n.get("twin")]
               + f"; refine nodes {n.get('refine_nodes')}")
+        elif ARM in LOW:
+            w(f"  seed {s}: {n[ARM]['video']}/{n[ARM]['audio']}  {'same as served' if n['sv'] == n[ARM] else 'DIFFERS from served: not judged'}; "
+              f"{n.get('draws')} draw(s){'' if n.get('draws') == 1 else ': not judged'}; full-size forward's nodes {n.get('last_nodes')}")
         else:
             w(f"  seed {s}: {n['sv']['video']}/{n['sv']['audio']}  {'same in both arms' if n['same'] else 'DIFFERS: not judged'}"
               + ("" if "job759" not in n else ("; as job 759" if n["job759"] else "; NOT job 759's")))
@@ -705,7 +760,8 @@ def cmd_table():
         w("  mean %.1f dB (lowest %.1f), PCC mean %.3f (lowest %.3f): %s" % (
             mean(ps), min(ps), mean(pc), min(pc),
             "pass" if fp else "a first-pass MISS, as expected of %s (two different samples from one noise); " % (
-                "another prompt" if ARM == "tx" else "another step grid") +
+                {"tx": "another prompt", "a31t": "another step grid and prompt", "f24": "another size for 3 forwards",
+                 "f24t": "another size for 3 forwards and another prompt"}.get(ARM, "another step grid")) +
                               "reported, not a drop"))
     w("")
 
@@ -751,7 +807,7 @@ def cmd_table():
     verdict["seconds"] = {a: {k: (round(v, 3) if isinstance(v, float) else v) for k, v in sec[a].items()}
                           for a in sec if sec[a]}
     served = sec["sv"] or sec["sv57"]
-    if ARM in TWO:
+    if ARM in SPEED:
         i = None if not sec[ARM] else sec[ARM]["clip"] <= 8.0
         verdict["i"] = {"holds": i, "clip_s": sec[ARM] and sec[ARM]["clip"]}
         w("  (i) RULE-2P: g31 at or under 8.0 s a clip: %s%s" % (word(i), "" if not sec[ARM] else " (%.2f s; served %s s)" % (
@@ -762,7 +818,46 @@ def cmd_table():
         w("  (C) RULE-2P: g31's seconds lower than served's: %s%s" % (word(cs), "" if cs is None else " (%.2f s against %.2f s, %+.2f s; gap to 8.0 s %+.2f)" % (
             sec[ARM]["clip"], served["clip"], sec[ARM]["clip"] - served["clip"], sec[ARM]["clip"] - 8.0)))
     w("")
-    lines = ["a1", "a2", "b", "c1", "c2", "d", "e1_raw", "e1_as8", "f", "g", "h"] + (["i", "j"] if ARM in TWO else ["cs"])
+    if ARM in SPEED:
+        # the coordinator's six conditions (RULE-2P's addition of 12-05 22:08 PST): whether the arm goes on to the 10-seed job
+        six, b_ = {}, verdict["b"]
+        jumps = sorted(set(b_[ARM]) | set(b_["seen_on_sheets"]))
+        six["i"] = None if not seeds_ok or miss_b else not jumps
+        r_fur, r_leaf = verdict["c1"]["ratio"], verdict["f"]["ratio"]
+        unit = {a: None if not ff_["fur", a] or None in fur[a, "raw"] else ff_["fur", a] / mean(fur[a, "raw"]) for a in ARMS}
+        fur_ok = None if r_fur is None else (r_fur < 1.03 or (None not in unit.values() and unit[ARM] <= unit["sv"]))
+        six["ii"] = None if None in (fur_ok, r_leaf, rt) or verdict["c1"]["holds"] is None or verdict["f"]["holds"] is None else (
+            fur_ok and r_leaf < 1.03 and rt < 1.03)
+        lim = max(1, 3 * len(SEEDS) // 10)
+        six["iii"] = None if verdict["a1"]["holds"] is None else (cnt[ARM] <= cnt["sv"] + 1 and len(further) <= lim)
+        six["iv"] = None if len(rb) < len(SEEDS) else max(rb) <= 1.03
+        six["v"] = verdict["i"]["holds"]
+        low_ = [None if None in (x, y) else y - x for x, y in zip(fur["sv", "raw"], fur[ARM, "raw"])]
+        six["vi"] = None if None in low_ or not seeds_ok else min(low_) >= -0.3
+        fl = [r_fur, r_leaf, rt]
+        verdict["six"] = {"holds": six, "all": len(seeds_ok) == len(SEEDS) and all(v is True for v in six.values()),
+                          "open": [k for k, v in six.items() if v is None], "misses": [k for k, v in six.items() if v is False],
+                          "pose_jumps": jumps, "flicker_ratios": {"fur": r_fur, "leaves": r_leaf, "text": rt},
+                          "flicker_mean": None if None in fl else mean(fl), "fur_flicker_per_unit": unit,
+                          "ducks": {"served": cnt["sv"], ARM: cnt[ARM]}, "further": further, "further_limit": lim,
+                          "bgstab_max": max(rb) if rb else None, "clip_s": verdict["i"]["clip_s"], "head_fur_minus_served": low_}
+        w("Six conditions for the 10-seed job (RULE-2P, addition of 12-05 22:08 PST; the blur line (j) does not hold an arm back)")
+        w("  (i) no pose jump on any seed: %s (measure: %s; seen on the sheets: %s)" % (
+            word(six["i"]), " ".join(map(str, b_[ARM])) or "none", " ".join(map(str, b_["seen_on_sheets"])) or ("none" if look else "sheets not read yet")))
+        w("  (ii) flicker ratios against served under 1.03: fur %s, leaves %s, sign text %s; fur flicker per unit of fur detail g31 %s"
+          " against served's %s (1.096 in job 179's table; accepted for fur when not above it): %s" % (
+              fmt(r_fur, "%.3f"), fmt(r_leaf, "%.3f"), fmt(rt, "%.3f"), fmt(unit[ARM], "%.3f"), fmt(unit["sv"], "%.3f"), word(six["ii"])))
+        w("  (iii) head ducks on %d seeds against served's %d (at most one more), travels further on %d (at most %d of %d): %s" % (
+            cnt[ARM], cnt["sv"], len(further), lim, len(SEEDS), word(six["iii"])))
+        w("  (iv) background swim, g31 / served, at most 1.03 on every seed: highest %s: %s" % (fmt(max(rb) if rb else None, "%.3f"), word(six["iv"])))
+        w("  (v) seconds a clip at or under 8.0: %s: %s" % (fmt(verdict["i"]["clip_s"]), word(six["v"])))
+        w("  (vi) head fur not lower than served's by more than 0.3 at frames 8 / 24 / 120: g31 - served %s: %s" % (
+            " / ".join(fmt(x, "%+.2f") for x in low_), word(six["vi"])))
+        w("  all six: %s; mean of the three flicker ratios (the tie-break) %s" % (
+            "HOLD" if verdict["six"]["all"] else ("open: " + " ".join(verdict["six"]["open"]) if not verdict["six"]["misses"]
+                                                  else "MISS " + " ".join(verdict["six"]["misses"])), fmt(verdict["six"]["flicker_mean"], "%.3f")))
+        w("")
+    lines = ["a1", "a2", "b", "c1", "c2", "d", "e1_raw", "e1_as8", "f", "g", "h"] + (["i", "j"] if ARM in SPEED else ["cs"])
     state = {k: verdict[k]["holds"] for k in lines}
     verdict["judged_seeds"] = seeds_ok
     verdict["all_hold"] = len(seeds_ok) == len(SEEDS) and all(v is True for v in state.values())
