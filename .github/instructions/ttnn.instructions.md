@@ -10,7 +10,8 @@ excludeAgent: "cloud-agent"
 
 - **Python truthiness on enum values is a silent bug**: nanobind-exposed C++ enums with a zero-valued first member (e.g., `WORKER == 0`, `ROW == 0`) are falsy in Python. Using `if value:` to detect "was this argument provided" silently ignores explicitly-passed zero-valued enum members. Use `if value is not None:` instead.
 - **Shard spec consistency between input and output**: when an op derives coordinates (core grids, padding) from its input tensor's ShardSpec but writes to an output with a different ShardSpec, the mismatch silently produces wrong results. Validate that input and output shard specs are compatible or explicitly handle divergence.
-- **Hardcoded alignment values**: never hardcode alignment constants (e.g., `32`, `16`). Use HAL accessors (`hal::get_dram_alignment()`, `hal::get_l1_alignment()`) and `round_up`. Hardcoded values break silently when alignment requirements change across architectures.
+- **No new `hal::` queries in `ttnn/`**: do not call the free functions in `tt-metalium/discovery/hal.hpp` (`hal::get_l1_alignment()`, `hal::get_dram_alignment()`, `hal::get_arch()`, `hal::get_num_dataflow_buffers()`, `hal::get_max_worker_l1_unreserved_size()`, `hal::get_eps()`/`get_nan()`/`get_inf()`, `hal::get_arch_name()`). They read the process-default `MetalContext`, which is wrong for a device opened from another MetalEnv. Read the device's properties instead: `tt::tt_metal::experimental::get_device_properties(device).node_local_mem_alignment()` (also `.dram_alignment()`, `.arch()`, `.num_dataflow_buffers()`, `.max_worker_node_local_mem_unreserved_size()`, `.sfpu_eps()`), from `<tt-metalium/experimental/mesh_device_properties.hpp>`. Pass `device` down from the op's program factory or `tensor.device()`, don't go back to the default context. `hal::get_pcie_alignment()`, `get_noc_max_burst_size_bytes()` and the erisc queries have no device form yet and remain allowed.
+- **Hardcoded alignment values**: never hardcode alignment constants (e.g., `32`, `16`). Read the alignment from the device's properties (see above) and use `round_up`. Hardcoded values break silently when alignment requirements change across architectures.
 - **Frozen runtime arguments after descriptor migration**: when migrating from `override_runtime_arguments` to `ProgramDescriptor`, raw computed values (e.g., `buffer->address() + offset`) are not auto-patched on cache hits. Only positions registered as `Buffer*` bindings get re-patched. Any derived address must be registered as a `DynamicRuntimeArg` or recomputed on each dispatch.
 
 ## 🟡 IMPORTANT
@@ -36,7 +37,7 @@ excludeAgent: "cloud-agent"
 ## Review Checklist
 
 - [ ] No Python truthiness checks on values that could be zero-valued enums — use `is not None`
-- [ ] Alignment values from HAL, not hardcoded
+- [ ] No new `hal::` queries in `ttnn/`; alignment and arch come from the op's device properties, not hardcoded
 - [ ] No debug prints or leftover debugging artifacts
 - [ ] No magic numbers — all literals named or derived
 - [ ] Shard specs validated for input/output compatibility
