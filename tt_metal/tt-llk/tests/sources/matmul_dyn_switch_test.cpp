@@ -188,7 +188,12 @@ constexpr bool matmul_row_end_fold_k = false;
 #define MATMUL_KEY_IN0 DataFormat::Invalid
 #define MATMUL_KEY_IN1 DataFormat::Invalid
 #endif
+// Wormhole and Quasar take main's template arguments: the tile MOP, reuse direction and fold parameters are Blackhole's
+#ifdef ARCH_BLACKHOLE
+#define MATMUL_DEST_DONE_ARGS dest_sync, is_fp32_dest_acc_en, next_op_sets_base, false
+#else
 #define MATMUL_DEST_DONE_ARGS dest_sync, is_fp32_dest_acc_en
+#endif
 #ifdef ARCH_BLACKHOLE
 #define MATMUL_MATH_DEFAULT_ARGS MATMUL_FIDELITY, THROTTLE_LEVEL, false, false, matmul_reuse_dir_k, matmul_row_end_fold_k
 #define MATMUL_MATH_DEFAULT_INIT_ARGS MATMUL_FIDELITY, THROTTLE_LEVEL, false, false, 0, false, false, matmul_reuse_dir_k, matmul_row_end_fold_k
@@ -301,6 +306,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 {
                     DYN_MATMUL(j);
                 }
+                    [[maybe_unused]] constexpr bool next_op_sets_base = !is_fp32_dest_acc_en;
                     _llk_math_dest_section_done_<MATMUL_DEST_DONE_ARGS>();
             }
         }
