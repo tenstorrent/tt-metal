@@ -33,6 +33,7 @@ import torch
 
 import ttnn
 from models.demos.blackhole.qwen4_35b_a3b import gdn_dims as D
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import gdn_commit
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.model import Qwen4Model, Seam, StepCtx
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.mtp import MtpDraft
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.mtp_rows import ROWS, RoundOut, RowShift, shift_matrices
@@ -344,6 +345,11 @@ class MtpV2Model(Qwen4Model):
         self.v2 = V2Ctx(self.mesh, B, self.h, self.build.shared, pairs=pairs, dead_rows=o.v2_dead_rows)
         for layer in self.layers:
             layer.enable_v2(self.v2)
+        self.committer = None  # F-GDN: ONE program commits every GDN layer's ring roles and state (QWEN4_GDN_COMMIT=1; unrun on a device)
+        if gdn_commit.enabled():
+            self.committer = gdn_commit.GdnCommit(
+                [layer.mix for layer in self.layers if layer.kind == "gdn"], self.mesh
+            )
         self.draft = (draft_factory or MtpDraft)(self.build, self.parts)
         self.draft.layer.enable_v2(self.v2)
         if self.v2.dead_rows == "moe":
@@ -487,14 +493,22 @@ class MtpV2Model(Qwen4Model):
 
     # ---- commit ---------------------------------------------------------------------------------------------------------------------------
     def _commit_body(self):
-        for layer in self.layers:
-            layer.commit_v2()
+        if self.committer is not None:
+            self.committer.run()
+        else:
+            for layer in self.layers:
+                layer.commit_v2()
         if self.ple_lane is not None:
             self.ple_lane.commit()
 
     def commit(self, pos, acc):
         """Per-lane commit of the round just run: ``acc`` [B] bool (advanced 2), ``pos`` [B] = the round's positions.  One trace once traces are on."""
-        self.v2.set_accept(np.asarray(acc))
+        if self.committer is None:
+            self.v2.set_accept(np.asarray(acc))
+        else:
+            if self.v2.mutate_ring:
+                raise ValueError("the ring mutation sanity needs the per-layer commit (unset QWEN4_GDN_COMMIT)")
+            self.committer.set_accept(acc)
         if self.ple_lane is not None:
             self.ple_lane.set_writes(pos, acc)
         if self.opts.use_trace and self.driver is not None:
