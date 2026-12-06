@@ -1,4 +1,52 @@
 {
+ "AC.1": {
+  "attempts": 1,
+  "duration_s": 487.9,
+  "history": [
+   {
+    "s": 22.0,
+    "status": "FAIL",
+    "t": "2026-12-06T17:02:22"
+   },
+   {
+    "status": "STOPPED",
+    "t": "2026-12-06T17:02:23"
+   },
+   {
+    "attempt": null,
+    "from": "STOPPED",
+    "role": null,
+    "status": "RESUMED",
+    "t": "2026-12-06T17:02:47"
+   },
+   {
+    "s": 487.9,
+    "status": "PASS",
+    "t": "2026-12-06T17:15:49"
+   }
+  ],
+  "last_run": "2026-12-06T17:15:45",
+  "log": "/scratch/dnijemcevic/bringup/deepseek_v41_flash_d_p/runs/galaxy_8x4-full/run1/logs/AC.1.log",
+  "rc": 0,
+  "reason": [],
+  "stamp": {
+   "reused": [],
+   "units": {
+    "AC.1#test_cross_branch": "4133c2904bc3f45a",
+    "AC.1#test_determinism": "592afa5c965d7a6b",
+    "AC.1#test_determinism.3.0": "ef36b06c1d7632d4",
+    "AC.1#test_ladder": "62a5d5ab36d5da5d"
+   }
+  },
+  "started": "2026-12-06T17:07:37",
+  "status": "PASS",
+  "units": {
+   "AC.1#test_cross_branch": "PASS",
+   "AC.1#test_determinism": "PASS",
+   "AC.1#test_determinism.3.0": "PASS",
+   "AC.1#test_ladder": "PASS"
+  }
+ },
  "AS.1": {
   "ab_pending": null,
   "agent": {
