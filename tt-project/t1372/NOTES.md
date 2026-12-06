@@ -58,3 +58,49 @@ Goal: an arm that keeps the background on hedgehog ex4 start-picture clips (10 s
   still exits 1 on sulphur's pause (ends 18:00 PST at the latest; its probe on installed.sha passes already).
   The chain waits on that check and submits nothing before it passes.
 - Wait: `ttp detach --check tt-project/state/runs/4962/fin1372.rc`. Next step unchanged (see State 15:59 PST).
+
+## State 2026-12-05 17:47 PST (run 4965, after the 17:25 PST update: part B first, then part A's chains)
+- Part B post step rerun (the 16:47 table had 1 of 3 seeds of the 6+3 arm: post1372.sh skips a clip whose .json is
+  under a minute old). Rerun rc 0 at 17:36 PST: 15 clips measured, none failed. Table:
+  /home/smarton/fasth3/private/bg-kept/t1372/erosmax4/TABLE.txt; strips and top sheets in its sheets/; pairs in
+  /home/smarton/fasth3/private/bg-kept/t1372/pairs/ (PAIRS.txt).
+- Part B judged (RULE-BG part 5; strips and the f242 top sheets looked at, an AI look; they show what the numbers show):
+  NO ErosMax 4-step two-pass arm holds line a on 3 of 3 seeds (needs 0.59 / 0.57 / 0.78 on s42 / s43 / s44).
+  - served 4+3 LCM: 0.24 / 0.19 / 0.63; REPAINTED s42 (from 121), s43 (182, 242); s44 plants over the sign's lower line.
+  - Euler small + LCM refine (f4-2m): 0.26 / 0.25 / 0.50; REPAINTED on all three (s42 later than served, at 182;
+    s44's sign replaced by a plant wall). c MISS 0.85 / 0.89 / 0.93 of served; d whole frame MISS 1.12; 11.0-11.9 s.
+  - Euler both (f4-2e): 0.20 / 0.24 / 0.50; same look as f4-2m. c MISS 0.76 / 0.92 (f120 1.08 holds); d whole frame
+    MISS 1.16; 10.8 s.
+  - 6+3 LCM (f6-2p): 0.21 / 0.13 / 0.84; KEPT only s44 (sign readable at 121 and 242); REPAINTED s42 (from 121),
+    s43 (at 242). c f24 MISS 0.95; d MISS 1.51 head, 1.47 whole frame; 12.9 s.
+  - one pass 4 Euler (reference row only): 0.54 / 0.61 / 0.56; scene kept on s42 and s43 with a push-in, s44's sign
+    text rewritten in place; blurry (fur 0.62-0.66 of served), flicker 1.42x; 9.4 s.
+  - TT Console LightX2V: 0.64 / 0.62 / 0.84 KEPT 3 of 3, fur 2.39 / 2.45 / 2.31.
+- ROWS note for part B posted 17:37 PST (917 characters, 17 over the update's 900 cap; not re-posted).
+  Obligation o497 progress 17:37 PST (next due by 19:37 PST).
+- VBench not run on part B's arms: each misses line a, none is proposed, and the ship-don't-study limit holds.
+- Next lever for part B (for the answer): the repaint comes with the 896x512 first pass, whatever the sampler, at 4
+  or 6 small steps. (i) task 1361's rows: served ErosMax 8+3 keeps 0.66 / 0.63 / 0.83 on these seeds, about 13.3 s
+  by this task's step times (8 x 0.72 + 3 x 1.89 + 1.9 s stages), +2.1 s over 4+3; 7+3 untested. (ii) serving's own
+  12-05 steps-4 clips keep s42 and s44 (0.69, 0.84) on tree a7d5d4bbed62, which is 4 commits AHEAD of our render tree
+  f08d45a1ebf1 (d38be857ad21 reference encoder bf16 + encoders evicted before denoise; 988af3f8762d and 1f60777b73a1
+  the 8-bit chunk cross-fade; a7d5d4bbed62 a test stand-in) and gets the picture through the front door: a same-noise
+  pair of the two trees is 2 broker jobs, no code; at best 2 of 3 (s43 repaints in serving's clip too).
+- Part A: blx04 job 115 (lx.1, 17:26-17:37 PST) spent its clock on the label's one-time weight build and ended
+  exit 7 by design: "T1372 v1nm025lx: stopped by the clock or a signal (rc 124): resumable"; first error line
+  "FAILED ...drive_t1372_v1nm025lx_job.py::test_t1372[blackhole-4x8] - Failed: Timeout (>555.0s) from pytest-timeout".
+  0 clips; the leaf is on disk (/home/smarton/fasth3/data/t1372/dit_cache-v1nm025/minimax-h3/
+  transformer_resident_adaln_minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16_97b775707bb5_x1.0). After it the broker's own
+  gate held the device (5 chips left at the busy clock), reset the mesh (job 119) and checked the fabric (job 120);
+  released 17:40 PST. The chain's two submits in that window were refused by blx04-submit.sh's check and retried.
+- No relaunch was needed: all1372 (run 4962) is alive and submitted lx.2 = blx04 job 122 at 17:41 PST (place 2,
+  behind job 116 of tt-project-dev and job 117 of sulphur; its LINE: note is posted). hf follows; hf.1 will also
+  spend its clock on its own weight build (exit 7 by design, then the broker's reset), hf.2 renders.
+- Spend before this run: task 1109 $60.78, 1110 $51.37, 1111 $7.51, 1112 $48.54, 1361 $39.94, 1372 $18.87.
+- Wait: `ttp detach --check tt-project/state/runs/4962/fin1372.rc` (fin1372 runs both post steps after all1372 ends,
+  writes /home/smarton/fasth3/data/t1372/v1nm025.sha256 and spend.txt).
+- On wake: read lx.results and hf.results, /home/smarton/fasth3/private/bg-kept/t1372/mystic/TABLE.txt and its
+  sheets; judge part A (RULE-BG part 5, RULE-MYSTIC-ADD-1, the 14.10 s line; say whether the Mystic look is there);
+  ROWS note for part A (count the characters BEFORE posting, at most 900); the sulphur recipe note only if an arm
+  holds; if none holds, the Mystic author's own setup as one arm; if HyperFlow 8 one pass keeps and no LightX2V arm
+  holds, name the refine-pass code follow-up; the final message with both tables; `ttp obligation receipt o497`.
