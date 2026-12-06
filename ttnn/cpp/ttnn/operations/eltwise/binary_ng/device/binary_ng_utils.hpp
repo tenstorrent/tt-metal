@@ -179,6 +179,10 @@ inline bool any_memory_config_sharded(std::initializer_list<const MemoryConfig*>
     return false;
 }
 
+inline bool inputs_are_row_major(Layout layout_a, const std::optional<Layout>& layout_b) {
+    return layout_a == Layout::ROW_MAJOR && layout_b.value_or(Layout::ROW_MAJOR) == Layout::ROW_MAJOR;
+}
+
 ttnn::Shape compute_broadcasted_output(const ttnn::Shape& shape_a, const ttnn::Shape& shape_b);
 
 MemoryConfig compute_mem_config_actual(const ttnn::Tensor& input_tensor_a, const ttnn::Shape& shape_b);

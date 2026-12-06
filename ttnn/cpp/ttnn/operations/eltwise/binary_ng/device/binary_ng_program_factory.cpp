@@ -135,14 +135,10 @@ bool should_use_row_major_path(
     const BinaryNgDeviceOperation::operation_attributes_t& operation_attributes,
     const std::optional<Tensor>& b,
     const bool has_sharding) {
-    if (operation_attributes.input_layout_a != Layout::ROW_MAJOR ||
-        operation_attributes.output_layout != Layout::ROW_MAJOR || has_sharding) {
-        return false;
-    }
-    if (b.has_value()) {
-        return operation_attributes.input_layout_b == Layout::ROW_MAJOR;
-    }
-    return true;
+    return inputs_are_row_major(
+               operation_attributes.input_layout_a,
+               b.has_value() ? std::optional{operation_attributes.input_layout_b} : std::nullopt) &&
+           operation_attributes.output_layout == Layout::ROW_MAJOR && !has_sharding;
 }
 
 uint32_t get_shards_per_width(const ShardSpec& shard_spec, TensorMemoryLayout memory_layout) {
