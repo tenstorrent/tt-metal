@@ -79,6 +79,7 @@ Tensor untilize_with_unpadding(
     const std::optional<MemoryConfig>& memory_config,
     bool use_multicore,
     const std::optional<CoreRangeSet>& sub_core_grids) {
+    operations::data_movement::validate_sub_core_grids_not_empty(sub_core_grids);
     // UInt8 needs 32-bit Dest on WH/BH.
     bool fp32_dest_acc_en = operations::data_movement::requires_32bit_dest(input_tensor.dtype());
 
@@ -195,8 +196,8 @@ Tensor untilize_with_unpadding(
             input_tensor.tensor_topology());
     }
 
-    auto input_cb_data_format = tt::tt_metal::datatype_to_dataformat_converter(input_tensor.dtype());
-    auto output_cb_data_format = tt::tt_metal::datatype_to_dataformat_converter(output_dtype);
+    auto input_cb_data_format = tt::tt_metal::cb_dataformat_for(input_tensor.dtype());
+    auto output_cb_data_format = tt::tt_metal::cb_dataformat_for(output_dtype);
     uint32_t input_single_tile_size = tt::tile_size(input_cb_data_format);
     uint32_t output_single_tile_size = tt::tile_size(output_cb_data_format);
 

@@ -144,12 +144,22 @@ class ChunkPlan:
     physical: int  # padded length passed to the backend (multiple of MODEL_PREFILL_ALIGN)
 
 
-# GLM53_PF_TAIL_SPLIT=auto's per-key cost table (bucket: start=ms, ...; ...): the BH Galaxy 8x4 prefill key bench at SEQ 1 M
-# (chain_pf1m_2 pf1m_bench / pf1m_bench_1k, 2026-11-14, median of 5 replays); GLM53_PF_SPLIT_COSTS overrides it per system
+# GLM53_PF_TAIL_SPLIT=auto's per-key cost table (bucket: start=ms, ...; ...): the BH Galaxy 8x4 prefill key bench at SEQ
+# 1 M on the galaxy defaults it prices -- GLM53_PF_SPARSE_RESHARD=a2a and the 1 M window ladder
+# (galaxy_defaults.SPARSE_T); re-bench when either changes (test_mk_e2e GLM53_MK_PF_BENCH=5: median of 5
+# device-synced replays of each window's last chunk). A step per captured rung T: a piece starting at s runs on the
+# smallest T >= s + bucket (start 0 = the dense key). One 8,192 replay costs less than 4 x 2,048 at every window, so a
+# full 8,192 chunk stays whole. GLM53_PF_SPLIT_COSTS overrides it per system
 _PF_SPLIT_COSTS_DEFAULT = (
-    "1024:0=225.0,261120=431.4,523264=554.1,785408=679.6,1047552=802.5;"
-    "2048:0=334.0,260096=608.6,522240=739.3,784384=871.9,1046528=1000.9;"
-    "8192:0=1849.9,253952=1910.6,516096=2115.4,778240=2318.1,1040384=2525.6"
+    "1024:0=226.9,1=252.0,31744=252.0,31745=267.1,64512=267.1,64513=283.6,97280=283.6,97281=297.5,130048=297.5,"
+    "130049=328.6,195584=328.6,195585=359.8,261120=359.8,261121=486.7,523264=486.7,523265=612.0,785408=612.0,"
+    "785409=733.7,1047552=733.7;"
+    "2048:0=327.3,1=354.7,30720=354.7,30721=370.8,63488=370.8,63489=388.0,96256=388.0,96257=405.1,129024=405.1,"
+    "129025=437.9,194560=437.9,194561=469.3,260096=469.3,260097=601.4,522240=601.4,522241=734.1,784384=734.1,"
+    "784385=865.5,1046528=865.5;"
+    "8192:0=1213.8,1=1210.9,24576=1210.9,24577=1236.8,57344=1236.8,57345=1264.3,90112=1264.3,90113=1288.8,"
+    "122880=1288.8,122881=1337.5,188416=1337.5,188417=1383.6,253952=1383.6,253953=1582.2,516096=1582.2,"
+    "516097=1788.7,778240=1788.7,778241=1994.4,1040384=1994.4"
 )
 
 
@@ -966,6 +976,15 @@ def spec_sampled_verify(env=os.environ) -> bool:
     return env.get("GLM53_SPEC_SAMPLED", "0") == "1"
 
 
+def spec_device_mask(env=os.environ) -> bool:
+    """GLM53_SPEC_DEVICE_MASK=1 (default off; vllm-tt-plugin SPEC_DECODE_CONTRACT.md 4j, supports_spec_device_mask): the
+    sampled verify head (GLM53_SPEC_SAMPLED) takes a per-row vocab mask, its OWN mask pages in the decode head's layout
+    (tt/spec_mtp.py head_clone(mask=True); kernels/mk/topk.hpp MK_TOPK_MASK in the verify program), so a speculative step
+    can draw every verify column of a structured-output / token-filtered row from the masked target. Needs the decode
+    head's mask (GLM53_DEVICE_GRAMMAR, StackBackend: MkHead(mask=True)); the MTP draft heads stay unmasked."""
+    return env.get("GLM53_SPEC_DEVICE_MASK", "0") == "1"
+
+
 def spec_partial(env=os.environ) -> bool:
     """GLM53_SPEC_PARTIAL=1 (default off; GLM53_SPEC_MULTI only): the multi-user step serves any non-empty subset of
     its G group bases. An inactive group (its base without a live request: plain position -1 at the bootstrap) keeps
@@ -975,16 +994,20 @@ def spec_partial(env=os.environ) -> bool:
     return spec_multi_groups(env) > 0 and env.get("GLM53_SPEC_PARTIAL", "0") == "1"
 
 
-def spec_step_caps(K: int, drafter: str, head_sample: bool, head_topk: int, env=os.environ) -> dict:
+def spec_step_caps(K: int, drafter: str, head_sample: bool, head_topk: int, env=os.environ,
+                   head_mask: bool = False) -> dict:  # fmt: skip
     """the capabilities of the speculative step a backend builds with its decode IO (tt/spec_mtp.py SpecMTP: groups,
-    samples, partial) from the build knobs and the plain head -- known BEFORE the step exists: the served adapter
-    declares spec_ids_are_sampled at its init, before vLLM's allocate_kv_cache builds the step. K 0: no step. samples:
-    GLM53_SPEC_SAMPLED with the MTP drafter on a sampling plain head (top-k > 1); partial: GLM53_SPEC_PARTIAL (G > 0)"""
+    samples, partial, token_masks) from the build knobs and the plain head -- known BEFORE the step exists: the served
+    adapter declares spec_ids_are_sampled at its init, before vLLM's allocate_kv_cache builds the step. K 0: no step.
+    samples: GLM53_SPEC_SAMPLED with the MTP drafter on a sampling plain head (top-k > 1); partial: GLM53_SPEC_PARTIAL
+    (G > 0); token_masks: GLM53_SPEC_DEVICE_MASK on a sampled verify whose plain head carries the vocab mask
+    (head_mask: GLM53_DEVICE_GRAMMAR's MkHead(mask=True))"""
     if int(K) <= 0:
-        return dict(groups=0, samples=False, partial=False)
+        return dict(groups=0, samples=False, partial=False, token_masks=False)
     G = spec_multi_groups(env)
     samples = spec_sampled_verify(env) and drafter == "mtp" and bool(head_sample) and int(head_topk) > 1
-    return dict(groups=G, samples=bool(samples), partial=bool(G) and spec_partial(env))
+    masks = bool(samples) and bool(head_mask) and spec_device_mask(env)
+    return dict(groups=G, samples=bool(samples), partial=bool(G) and spec_partial(env), token_masks=masks)
 
 
 _M64 = (1 << 64) - 1
@@ -1031,6 +1054,27 @@ def spec_sampler_pages(K: int, groups: int, slots, params_rows, rng_rows, Ls: di
             par[r] = torch.as_tensor(params_rows[s]).reshape(-1)[:4].to(torch.int64)
             rng[r] = torch.tensor(spec_verify_row_state(base, j, int(Ls[s])), dtype=torch.int64)
     return par, rng
+
+
+def spec_verify_mask_rows(K: int, slots, masks: dict) -> dict:
+    """GLM53_SPEC_DEVICE_MASK: one speculative step's token mask -> the verify head's constrained rows. masks = {group
+    base: {column j: packed words}} (vLLM's bitmask packing: bit t % 32 of word t // 32 allows token t); the user on
+    slots[u] (the step's group bases; the single-user step: (0,)) has its column j on verify row u (K + 1) + j, the
+    layout spec_sampler_pages gives the sampled verify's rows -> {verify row: words}. A slot that is not one of the
+    step's bases, a column outside 0..K or a row past the head's 32 raises."""
+    g, slots, out = int(K) + 1, [int(s) for s in slots], {}
+    for s, cols in masks.items():
+        if int(s) not in slots:
+            raise ValueError(f"token mask for slot {int(s)}: not a speculating user's base {slots}")
+        u = slots.index(int(s))
+        for j, words in cols.items():
+            if not 0 <= int(j) < g:
+                raise ValueError(f"token mask column {int(j)} of slot {int(s)} outside the verify's columns 0..{K}")
+            r = u * g + int(j)
+            if r >= 32:
+                raise ValueError(f"token mask verify row {r} past the head's 32 rows")
+            out[r] = words
+    return out
 
 
 def spec_verify_masks(K: int, groups: int, wv: int, active) -> torch.Tensor:
@@ -1904,10 +1948,11 @@ class Glm53Generator(_ReadinessGenerator):
 
         GLM53_PF_TAIL_SPLIT = auto: EVERY chunk of the call is split into b-row pieces exactly when the pieces' summed
         cost (_split_cost_ms at each piece's own start) is below the chunk's natural bucket at its start -- the long-
-        context term (the indexer key read / latent gather over the cached context) is paid once per replay, so at a
-        ~1 M offset 3 x 2,048 rows (~3.0 s) lose to one 8,192 replay (~2.5 s) while near the start of the window the
-        pieces win (2 x 2,048 at 64 K ~0.8 s vs 8,192 ~1.9 s). Served AgentX warm turns (uncached suffix p50 ~2.4 K at
-        offsets p50 ~65 K) are the target. The estimated saving is counted in prefill_split_ms_saved."""
+        context term (the indexer key read / latent gather over the cached context) is paid once per replay, so deep
+        into the window a few small pieces lose to one large replay while near its start they win (the prices:
+        _PF_SPLIT_COSTS_DEFAULT); a full 8,192-token chunk stays whole at every window. Short uncached suffixes at
+        moderate offsets (served AgentX warm turns) are the target. The estimated saving is counted in
+        prefill_split_ms_saved."""
         auto, k = pf_tail_split_mode()
         tpp = getattr(self.backend, "tpp", None)
         if (not auto and k < 2) or not plans or tpp is None or len(tpp.buckets) < 2:
@@ -2210,17 +2255,22 @@ class Glm53Generator(_ReadinessGenerator):
         state_snap: Optional[int] = None,
         snap_at: Optional[int] = None,
         mm: Optional[tuple] = None,
+        cut_snap: Optional[int] = None,
     ):
         """Chunked prefill of one user into `slot`: plan, pad, run, slice. Returns logits [n, V] (all), [1, V] (last)
         or the first token sampled on device (int) when `sample` is given and host sampling is off; with `no_head`
         (an intermediate chunk of a longer prompt: its token would be discarded) no chunk produces logits or samples
         and it returns None. Updates the slot's cache length and decode-token state.
         `state_src`: the snapshot entry the first chunk starts from (a prefix-cache attach at start_pos > 0);
-        `state_snap`: the entry that also receives the state after the last chunk (a prefix-cache snapshot).
+        `state_snap`: the entry that also receives the state after the last chunk (a prefix-cache snapshot);
+        `cut_snap` (with `snap_at`): the entry that receives the state at the cut snap_at, written by the planned chunk
+        that carries it (the in-pass prefix snapshot, GLM53_PF_KDA_SNAPSHOT).
         `mm`: (positions [m] absolute, rows [m, hidden]) -- the prompt's image feature rows; the rows inside
         [start_pos, start_pos + n) replace those positions' token embeddings (mm_chunk_ids, per planned chunk), the
         others are ignored. Such a prompt runs chunk by chunk (no layer-major group)."""
         n = int(ids.numel())
+        if cut_snap is not None and not (snap_at is not None and start_pos < int(snap_at) <= start_pos + n):
+            raise ValueError(f"cut_snap: the cut {snap_at} outside the prefill ({start_pos}, {start_pos + n}]")
         mm = self._mm_rows(mm, start_pos, n)
         in_trace = bool(getattr(self.backend, "prefill_state_io", False))
         if state_src is not None and not in_trace:  # plain DMA before the chunk (no in-trace state I/O)
@@ -2284,6 +2334,8 @@ class Glm53Generator(_ReadinessGenerator):
             if snap_at is not None and pl.start < int(snap_at) <= pl.start + pl.n_valid:
                 sio["snap_at"] = int(snap_at)  # one-replay store: this chunk also writes the KDA state at the cut
                 self.counters["kda_snapshot_chunks"] = self.counters.get("kda_snapshot_chunks", 0) + 1
+                if cut_snap is not None:  # ... and the snapshot entry takes it (the in-pass prefix snapshot)
+                    sio["cut_snap"] = int(cut_snap)
             out = self.backend.prefill_chunk(
                 chunk,
                 kv_cache=b.kv_cache,
@@ -2423,6 +2475,7 @@ class Glm53Generator(_ReadinessGenerator):
         head_rows: Optional[Sequence[bool]] = None,
         snapshot_at: Optional[dict] = None,
         mm_rows: Optional[dict] = None,
+        snapshot_cut: Optional[dict] = None,
         **kwargs: Any,
     ):
         """Low level: prefill `tokens [B, P_padded]` (real lengths `prompt_lens`) into fixed slots (`empty_slots`, or
@@ -2443,6 +2496,11 @@ class Glm53Generator(_ReadinessGenerator):
         the row's page table); `snapshot_after[i]` = the entry that receives row i's state after this chunk (its end
         must be a snapshot boundary). Both ride inside the prefill trace on backends with `prefill_state_io`, else
         they are plain device copies around the chunk; neither row joins a batched admission.
+        `snapshot_cut[i]` = (entry, cut) (GLM53_PF_KDA_SNAPSHOT, a `kda_checkpoint_in_replay` backend): the entry that
+        receives row i's state at the absolute position `cut` inside this chunk (start_pos[i] < cut <= start_pos[i] +
+        prompt_lens[i], a multiple of the continuation alignment) instead of at its end -- written by the replay of the
+        planned chunk that carries the cut (the in-pass prefix snapshot: no separate replay ends there); never with
+        snapshot_after / snapshot_at on the same row; such a row runs the per-user path.
         `head_rows[i]` False (chunk pipelining, doc/ttnn/09-vllm/chunk_pipelining.md): the same head-less row as
         `sample_rows[i]` False, also without `sampling_params` (its result row is then zero logits).
         `mm_rows[i]` = (positions [m] absolute, rows [m, hidden] bf16): row i's image feature rows (its rows inside
@@ -2519,6 +2577,20 @@ class Glm53Generator(_ReadinessGenerator):
                 raise ValueError(f"snapshot_after row {i}: snapshot entry {ent} outside [0, {n_entries})")
             if skip[i]:
                 pass  # an intermediate chunk may well end on a boundary: its state is a valid snapshot
+        snapshot_cut = {int(k): (int(v[0]), int(v[1])) for k, v in (snapshot_cut or {}).items()}
+        for i, (ent, cut) in snapshot_cut.items():
+            if not 0 <= i < batch or not 0 <= ent < n_entries:
+                raise ValueError(f"snapshot_cut row {i}: snapshot entry {ent} outside [0, {n_entries})")
+            if not starts[i] < cut <= starts[i] + lens[i] or cut % self.backend.continuation_align:
+                raise ValueError(
+                    f"snapshot_cut row {i}: the cut {cut} is not a multiple of {self.backend.continuation_align} "
+                    f"inside the chunk ({starts[i]}, {starts[i] + lens[i]}]"
+                )
+            if i in snapshot_after or (snapshot_at and snapshot_at.get(i)) or return_all_logits:
+                raise ValueError(f"snapshot_cut row {i}: one snapshot per row (not with snapshot_after / snapshot_at / "
+                                 "return_all_logits)")  # fmt: skip
+            if not getattr(self.backend, "kda_checkpoint_in_replay", False):
+                raise ValueError("snapshot_cut needs a kda_checkpoint_in_replay backend (GLM53_PF_KDA_SNAPSHOT)")
         page_table = torch.as_tensor(page_table)
         self._write_page_rows(
             b,
@@ -2535,8 +2607,9 @@ class Glm53Generator(_ReadinessGenerator):
             raise ValueError("return_all_logits and head_rows are exclusive")
         done = {}
         # one-replay store A rows (snapshot_at: a storing row's KDA checkpoint cut inside its chunk) bypass the packed and
-        # batched groups too: their replays write no per-segment snapshot, so the export would find none
-        snaps = {int(k) for k, v in (snapshot_at or {}).items() if v}
+        # batched groups too: their replays write no per-segment snapshot, so the export would find none (and so do the
+        # in-pass prefix snapshot rows, snapshot_cut)
+        snaps = {int(k) for k, v in (snapshot_at or {}).items() if v} | set(snapshot_cut)
         caps = getattr(self.backend, "prefill_packed_caps", lambda: {})() or {}
         if (sampling_params is not None and not return_all_logits and not self.host_sampling and batch >= 2
                 and caps.get("continuation") and caps.get("no_head")):  # fmt: skip
@@ -2589,6 +2662,9 @@ class Glm53Generator(_ReadinessGenerator):
                 if not getattr(self.backend, "kda_checkpoint_in_replay", False):
                     raise ValueError("snapshot_at needs a kda_checkpoint_in_replay backend (GLM53_PF_KDA_SNAPSHOT)")
                 sio["snap_at"] = int(snapshot_at[i])
+            if i in snapshot_cut:  # the in-pass prefix snapshot: the entry takes row i's state at the cut
+                sio["cut_snap"], sio["snap_at"] = snapshot_cut[i]
+                self.counters["prefix_cut_snapshots"] = self.counters.get("prefix_cut_snapshots", 0) + 1
             if i in snapshot_after:
                 self.counters["prefix_snapshots"] = self.counters.get("prefix_snapshots", 0) + 1
             if skip[i]:  # an intermediate chunk: no head, no sample (the slot's RNG does not advance)
@@ -2855,8 +2931,19 @@ class Glm53Generator(_ReadinessGenerator):
             mode = "greedy" if all(b.slots[s].params.is_greedy for s in want) else "sample"
         elif not read_from_device:
             raise ValueError("read_from_device=False needs sampling_params (device-resident tokens)")
+        # GLM53_DEVICE_GRAMMAR: token_mask {r: packed words} constrains row r of the decoded rows (`slots`, or their
+        # live subset under reload_inputs=False) for this step only
+        token_mask = kwargs.get("token_mask")
+        if token_mask:
+            if mode is None:
+                raise ValueError("token_mask applies to a device-sampled step (sampling_params)")
+            self.backend.set_token_mask({rows[int(r)]: w for r, w in token_mask.items()})
         live = list(want)
-        out = self._decode_step(b, live, enable_trace=enable_trace, mode=mode, read_tokens=read_from_device)
+        try:
+            out = self._decode_step(b, live, enable_trace=enable_trace, mode=mode, read_tokens=read_from_device)
+        finally:
+            if token_mask:
+                self.backend.clear_token_mask()
         mark("decode_step")
         if tm is not None:
             bc = getattr(
@@ -2945,15 +3032,21 @@ class Glm53Generator(_ReadinessGenerator):
         runs before vLLM allocates the cache), else none"""
         sp = getattr(self.backend, "spec", None)
         if sp is not None:
-            return dict(samples=bool(getattr(sp, "samples", False)), partial=bool(getattr(sp, "partial", False)))
+            return dict(samples=bool(getattr(sp, "samples", False)), partial=bool(getattr(sp, "partial", False)),
+                        token_masks=bool(getattr(sp, "token_masks", False)))  # fmt: skip
         fn = getattr(self.backend, "spec_build_caps", None)
-        return dict(fn()) if fn is not None else dict(samples=False, partial=False)
+        return dict(fn()) if fn is not None else dict(samples=False, partial=False, token_masks=False)
 
     def spec_samples(self) -> bool:
         """the speculative step's verify head draws every candidate column from the device sampler under the row's own
         temperature / top-k / top-p / seed (the served adapter's spec_ids_are_sampled, GLM53_SPEC_SAMPLED): the built
         step's ``samples``, before it exists the build-time capability (_spec_caps)"""
         return bool(self._spec_caps().get("samples", False))
+
+    def spec_token_masks(self) -> bool:
+        """GLM53_SPEC_DEVICE_MASK: the speculative step's verify head takes a per-row vocab mask (spec_step(token_mask=)):
+        the built step's ``token_masks``, before it exists the build-time capability (_spec_caps)"""
+        return bool(self._spec_caps().get("token_masks", False))
 
     def spec_partial_groups(self) -> bool:
         """the multi-user step serves any non-empty subset of its G group bases (an inactive group's verify rows skipped
@@ -3170,22 +3263,27 @@ class Glm53Generator(_ReadinessGenerator):
         self.counters["spec_enters"] = self.counters.get("spec_enters", 0) + 1
         return out
 
-    def spec_step(self, kv_cache, page_row: Optional[torch.Tensor] = None) -> dict:
+    def spec_step(self, kv_cache, page_row: Optional[torch.Tensor] = None, token_mask: Optional[dict] = None) -> dict:
         """one speculative step (verify + accept + draft, ONE trace replay) -> the record: n accepted drafts, the
         committed tokens a[0..n], the next drafts; slot 0's cache length += n + 1. page_row: slot 0's page-table row
-        when the caller's changed (it must cover the K+1 verify positions)"""
-        return self.spec_step_collect(self.spec_step_submit(kv_cache, page_row=page_row))
+        when the caller's changed (it must cover the K+1 verify positions). token_mask: spec_step_submit's"""
+        return self.spec_step_collect(self.spec_step_submit(kv_cache, page_row=page_row, token_mask=token_mask))
 
-    def spec_step_submit(self, kv_cache, page_row: Optional[torch.Tensor] = None) -> SpecPending:
+    def spec_step_submit(self, kv_cache, page_row: Optional[torch.Tensor] = None,
+                         token_mask: Optional[dict] = None) -> SpecPending:  # fmt: skip
         """spec_step's device half: the step's replay and the non-blocking read of its record (the backend spec step's
         read_async -> (pending, events); one without it reads blocking) -> the handle spec_step_collect completes. Slot
         0's bookkeeping (cache length, token rows) waits for the collect; every speculation entry point collects an
-        outstanding step first (_spec_settle), so a caller that never collects still sees a consistent slot."""
+        outstanding step first (_spec_settle), so a caller that never collects still sees a consistent slot.
+        token_mask (GLM53_SPEC_DEVICE_MASK; {group base: {column j: packed words}}, the single-user step's base 0):
+        those verify columns draw only from the tokens their words allow, for this ONE step -- the verify head's mask
+        pages written ahead of the replay, its flags cleared behind it (_spec_replay); the MTP drafts stay unmasked"""
         b = self._binding(kv_cache)
         self._spec_settle(b)
         sp = self.backend.spec
         if getattr(b, "spec", None) is None:
             raise RuntimeError("spec_step without spec_enter")
+        mask_rows = self._spec_mask_rows(sp, token_mask)  # (refused before anything is written)
         if self.spec_groups():  # GLM53_SPEC_MULTI: page_row = {slot: row} (the users whose rows changed)
             K, bases = int(sp.K), sorted(b.spec["groups"])  # (GLM53_SPEC_PARTIAL: the entered subset)
             L = {s: int(b.slots[s].seq_len) for s in bases}
@@ -3194,7 +3292,7 @@ class Glm53Generator(_ReadinessGenerator):
                                       {int(s): L[int(s)] + K + 1 for s in page_row})  # fmt: skip
             if any(L[s] + 2 * K + 1 > self._spec_limit(b) for s in bases):
                 raise ValueError(f"speculative step at lengths {L}: the next step's positions pass the context")
-            sp.step()
+            self._spec_replay(sp, mask_rows)
             read_async = getattr(sp, "read_async", None)
             pending, events = read_async() if callable(read_async) else (sp.read(), [])
             b.spec_pending = h = SpecPending(binding=b, L=L, pending=pending, events=list(events))
@@ -3205,12 +3303,37 @@ class Glm53Generator(_ReadinessGenerator):
             self._write_page_rows(b, {0: page_row}, {0: L + sp.K + 1})
         if L + 2 * sp.K + 1 > self._spec_limit(b):
             raise ValueError(f"speculative step at length {L}: the next step's positions pass the context")
-        sp.step()
+        self._spec_replay(sp, mask_rows)
         read_async = getattr(sp, "read_async", None)
         pending, events = read_async() if callable(read_async) else (sp.read(), [])
         b.spec_pending = h = SpecPending(binding=b, L=L, pending=pending, events=list(events))
         self.counters["spec_readback_async"] = self.counters.get("spec_readback_async", 0) + int(bool(events))
         return h
+
+    def _spec_mask_rows(self, sp, token_mask) -> Optional[dict]:
+        """spec_step_submit's token_mask -> the verify head's rows (spec_verify_mask_rows over the current step's K and
+        bases), None without one; a step whose verify head has no mask raises"""
+        if not token_mask:
+            return None
+        if not getattr(sp, "token_masks", False):
+            raise RuntimeError(
+                "token_mask: the speculative step's verify head carries no vocab mask (GLM53_SPEC_DEVICE_MASK=1 with "
+                "GLM53_SPEC_SAMPLED=1 and GLM53_DEVICE_GRAMMAR=1 builds it)"
+            )
+        return spec_verify_mask_rows(int(sp.K), self.spec_slots(), token_mask)
+
+    def _spec_replay(self, sp, mask_rows: Optional[dict]) -> None:
+        """one speculative step's replay; mask_rows ({verify row: words}): written into the verify head's mask pages
+        ahead of it and its flags cleared behind it, both on the command queue, so only this step is constrained"""
+        if not mask_rows:
+            sp.step()
+            return
+        sp.set_token_mask(mask_rows)
+        try:
+            sp.step()
+        finally:
+            sp.clear_token_mask()
+        self.counters["spec_masked_steps"] = self.counters.get("spec_masked_steps", 0) + 1
 
     def spec_step_chain(self, kv_cache, m: int, page_row=None) -> list:
         """GLM53_SPEC_STEPS_PER_CALL (the served adapter's fused_sample verify): up to m speculative steps back to back
