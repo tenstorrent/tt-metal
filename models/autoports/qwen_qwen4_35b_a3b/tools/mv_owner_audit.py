@@ -79,7 +79,7 @@ def gr(xl, inject=True, sh=False):
 def layer(kind, xl, sh=False):
     p = [("attn_" + n, *a) for n, *a in gr(xl, sh=sh)]
     p.append(
-        ("in_proj", 2048, 3088, None, "bf8", "bf16") if kind == "gdn" else ("qkv_proj", 2048, 2464, None, "bf8", "fp32")
+        ("in_proj", 2048, 3088, None, "bf8", "fp32") if kind == "gdn" else ("qkv_proj", 2048, 3200, None, "bf8", "fp32")
     )
     p.append(("out_proj", 1024, 2048, None, "bf8", "bf16"))
     p += [("mlp_" + n, *a) for n, *a in gr(xl, sh=sh)]
@@ -89,7 +89,7 @@ def layer(kind, xl, sh=False):
 
 def head(xl, sh=False):
     return [("mix_" + n, *a) for n, *a in gr(xl, inject=False, sh=sh)] + [
-        ("lm_head", 2048, 62080, None, "bf8", "bf16"),
+        ("lm_head", 2048, 62080, None, "bf8", "fp32"),
         ("hd_xchg", 512, 2048, None, "bf8", "bf16"),
     ]
 
