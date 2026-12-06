@@ -33,6 +33,9 @@ TEST_F(QuasarMeshDeviceSingleCardFixture, QuasarTraceSingleReplay) {
         GTEST_SKIP() << "This test can only be run under the simulator or emulator. "
                         "Set TT_METAL_SIMULATOR or TT_METAL_EMULE_MODE=1.";
     }
+    if (!MetalContext::instance().rtoptions().get_fast_dispatch()) {
+        GTEST_SKIP() << "This test can only run in fast dispatch mode. Unset TT_METAL_SLOW_DISPATCH_MODE.";
+    }
 
     auto mesh_device = devices_[0];
     const NodeCoord node{0, 0};
@@ -94,6 +97,9 @@ TEST_F(QuasarMeshDeviceSingleCardFixture, QuasarTraceMultipleReplays) {
     if (!MetalContext::instance().rtoptions().is_simulator_or_emulated()) {
         GTEST_SKIP() << "This test can only be run under the simulator or emulator. "
                         "Set TT_METAL_SIMULATOR or TT_METAL_EMULE_MODE=1.";
+    }
+    if (!MetalContext::instance().rtoptions().get_fast_dispatch()) {
+        GTEST_SKIP() << "This test can only run in fast dispatch mode. Unset TT_METAL_SLOW_DISPATCH_MODE.";
     }
 
     auto mesh_device = devices_[0];
@@ -164,6 +170,9 @@ TEST_F(QuasarMeshDeviceSingleCardFixture, QuasarTraceDFBSizeOverride) {
     if (!MetalContext::instance().rtoptions().is_simulator_or_emulated()) {
         GTEST_SKIP() << "This test can only be run under the simulator or emulator. "
                         "Set TT_METAL_SIMULATOR or TT_METAL_EMULE_MODE=1.";
+    }
+    if (!MetalContext::instance().rtoptions().get_fast_dispatch()) {
+        GTEST_SKIP() << "This test can only run in fast dispatch mode. Unset TT_METAL_SLOW_DISPATCH_MODE.";
     }
 
     auto mesh_device = devices_[0];
@@ -290,6 +299,9 @@ TEST_F(QuasarMultiCQMeshDeviceSingleCardFixture, QuasarTraceMultipleReplaysAcros
     if (!MetalContext::instance().rtoptions().is_simulator_or_emulated()) {
         GTEST_SKIP() << "This test can only be run under the simulator or emulator. "
                         "Set TT_METAL_SIMULATOR or TT_METAL_EMULE_MODE=1.";
+    }
+    if (!MetalContext::instance().rtoptions().get_fast_dispatch()) {
+        GTEST_SKIP() << "This test can only run in fast dispatch mode. Unset TT_METAL_SLOW_DISPATCH_MODE.";
     }
 
     auto mesh_device = devices_[0];

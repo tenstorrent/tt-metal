@@ -10,6 +10,8 @@
 #include <cstdlib>
 #include <tt-metalium/data_formats/bfloat16.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/workload/program.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
 #include <tt-metalium/execution/slow_dispatch.hpp>
 #include <cstdint>
 #include <cstring>
@@ -25,7 +27,6 @@
 #include <tt-metalium/vocabulary/core_coord.hpp>
 #include <tt-metalium/workload/legacy/kernel_types.hpp>
 #include <tt-logger/tt-logger.hpp>
-#include <tt-metalium/workload/program.hpp>
 #include <tt_stl/span.hpp>
 #include <tt-umd/types/xy_pair.hpp>
 #include "tt_metal/impl/dispatch/slow_dispatch.hpp"
@@ -46,15 +47,21 @@ struct hlk_args_t {
 }  // namespace unary_datacopy
 
 TEST_F(UnitMeshFixture, DramCopySticksMultiCore) {
+    {
+        const CoreCoord grid = this->device().compute_with_storage_grid_size();
+        if (grid.x < 2 || grid.y < 2) {
+            GTEST_SKIP() << "Needs a compute grid of at least 2x2 (the test uses a 2x2 core range); this device has "
+                         << grid.x << "x" << grid.y << ".";
+        }
+    }
     bool pass = true;
 
     try {
-        tt_metal::Program program = tt_metal::CreateProgram(this->device());
         auto num_cores_c = 2;
         auto num_cores_r = 2;
         CoreCoord start_core = {0, 0};
         CoreCoord end_core = {(std::size_t)start_core.x + num_cores_c - 1, (std::size_t)start_core.y + num_cores_r - 1};
-        CoreRange all_cores(start_core, end_core);
+        NodeRange all_cores(start_core, end_core);
 
         int num_sticks = 4;
         int num_elements_in_stick = 512;
@@ -81,12 +88,29 @@ TEST_F(UnitMeshFixture, DramCopySticksMultiCore) {
                 core_to_l1_addr[core] = l1_b0->address();
             }
         }
-        auto unary_reader_kernel = tt_metal::CreateKernel(
-            program,
-            "tests/tt_metal/tt_metal/test_kernels/dataflow/dram_copy_sticks.cpp",
-            all_cores,
-            tt_metal::DataMovementConfig{
-                .processor = tt_metal::DataMovementProcessor::RISCV_1, .noc = tt_metal::NOC::RISCV_1_default});
+        const KernelSpecName UNARY_READER{"unary_reader"};
+        KernelSpec unary_reader_spec{
+            .unique_id = UNARY_READER,
+            .source = "tests/tt_metal/tt_metal/test_kernels/dataflow/dram_copy_sticks.cpp",
+            .num_threads = 1,
+            .runtime_arg_schema =
+                {.runtime_arg_names =
+                     {"l1_buffer_addr", "dram_buffer_src_addr", "bank_id", "num_sticks", "stick_size"}},
+            .hw_config =
+                DataMovementHardwareConfig{
+                    .config_1xx =
+                        DataMovementHardwareConfig::DataMovement1XXConfig{
+                            .processor = tt_metal::DataMovementProcessor::RISCV_1,
+                            .noc = tt_metal::NOC::RISCV_1_default,
+                        },
+                },
+        };
+        ProgramSpec spec{
+            .name = "dram_copy_sticks_multi_core",
+            .kernels = {unary_reader_spec},
+            .work_units = {{.name = "main", .kernels = {UNARY_READER}, .target_nodes = all_cores}},
+        };
+        tt_metal::Program program = Program(this->device(), spec);
 
         ////////////////////////////////////////////////////////////////////////////
         //                      Compile Application
@@ -101,21 +125,24 @@ TEST_F(UnitMeshFixture, DramCopySticksMultiCore) {
 
         std::cout << "Num cores " << num_cores_r * num_cores_c << std::endl;
         uint32_t core_index = 0;
+        ProgramRunArgs::KernelRunArgs reader_run_args{.kernel = UNARY_READER};
         for (int i = start_core.y; i < start_core.y + num_cores_r; i++) {
             for (int j = start_core.x; j < start_core.x + num_cores_c; j++) {
                 CoreCoord core = {(std::size_t)j, (std::size_t)i};
-                tt_metal::SetRuntimeArgs(
-                    program,
-                    unary_reader_kernel,
+                AddRuntimeArgsForNode(
+                    reader_run_args.runtime_arg_values,
                     core,
-                    {core_to_l1_addr.at(core),
-                    dram_buffer_src_addr + (core_index * stick_size),
-                    0,
-                    (std::uint32_t) 1,
-                    (std::uint32_t) stick_size});
+                    {{"l1_buffer_addr", core_to_l1_addr.at(core)},
+                     {"dram_buffer_src_addr", dram_buffer_src_addr + (core_index * stick_size)},
+                     {"bank_id", 0u},
+                     {"num_sticks", (std::uint32_t)1},
+                     {"stick_size", (std::uint32_t)stick_size}});
                 core_index++;
             }
         }
+        ProgramRunArgs params;
+        params.kernel_run_args = {reader_run_args};
+        program.set_program_run_args(params);
 
         LaunchProgram(this->device(), std::move(program));
         // std::vector<uint32_t> result_vec;
