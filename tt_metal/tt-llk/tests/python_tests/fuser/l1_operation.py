@@ -28,21 +28,20 @@ from .sfpu_node import SfpuNode
 if TYPE_CHECKING:
     from .fuser_config import GlobalConfig
 
-# Zone ids the host never counts: counters.h fixes INIT=0 and TILE_LOOP=1.
-UNCOUNTED_ZONE_IDS = {"INIT": 2, "TILE_LOOP": 3}
+# The zones that open a counter scope (counters.h fixes INIT=0 and TILE_LOOP=1).
+UNCOUNTED_ZONE_NAMES = ("INIT", "TILE_LOOP")
 
 
 def counter_scope(config: "GlobalConfig", stage_id: int, name: str) -> str:
     if stage_id == config.counted_stage:
         return f'MEASURE_PERF_COUNTERS("{name}")\n'
-    return (
-        "const llk_perf::perf_counter_scoped<PERF_RUN_TYPE> "
-        f"perf_counter_other_stage({UNCOUNTED_ZONE_IDS[name]}u);\n"
-    )
+    return "const llk_perf::perf_counter_rendezvous<PERF_RUN_TYPE> perf_counter_other_stage;\n"
 
 
 def _opens_counter_scope(config: "GlobalConfig", name: str) -> bool:
-    return config.architecture == ChipArchitecture.QUASAR and name in UNCOUNTED_ZONE_IDS
+    return (
+        config.architecture == ChipArchitecture.QUASAR and name in UNCOUNTED_ZONE_NAMES
+    )
 
 
 @dataclass

@@ -12,6 +12,7 @@ The fuser modules pick their parser by CHIP_ARCH at import, so this runs only in
 import os
 import re
 from hashlib import sha256
+from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
@@ -56,17 +57,15 @@ MAIN_NON_COMPILATION_ARGUMENTS = [
     "expected_nondeterministic",
 ]
 
+OTHER_STAGE_SCOPE = r"perf_counter_rendezvous<PERF_RUN_TYPE>\s+perf_counter_other_stage"
 COUNTER_SCOPE = re.compile(
-    r'MEASURE_PERF_COUNTERS\("(INIT|TILE_LOOP)"\)'
-    r"|perf_counter_scoped<PERF_RUN_TYPE>\s+perf_counter_other_stage\((\d+)u\)"
+    r'MEASURE_PERF_COUNTERS\("(INIT|TILE_LOOP)"\)|' + OTHER_STAGE_SCOPE + ";"
 )
 SCOPE_THEN_ZONE = re.compile(
-    r'(MEASURE_PERF_COUNTERS\("(?:INIT|TILE_LOOP)"\)'
-    r"|perf_counter_scoped<PERF_RUN_TYPE>\s+perf_counter_other_stage\(\d+u\));?\s*"
+    r'(MEASURE_PERF_COUNTERS\("(?:INIT|TILE_LOOP)"\)|' + OTHER_STAGE_SCOPE + r");?\s*"
     r'ZONE_SCOPED\("(\w+)"\)'
 )
 FIXED_ZONE_ID = {"INIT": 0, "TILE_LOOP": 1}
-OTHER_STAGE_ZONE = {2: "INIT", 3: "TILE_LOOP"}
 
 
 def load_case(name):
@@ -113,10 +112,10 @@ def generate(sandbox, config, run_type, counted_stage=1, profiler=True):
 
 
 def scope_sequence(source):
-    """(zone id) of every counter scope, in source order."""
+    """(zone id) of every counter scope, in source order; None for a stage's rendezvous-only scope."""
     ids = []
-    for zone, other in COUNTER_SCOPE.findall(source):
-        ids.append(FIXED_ZONE_ID[zone] if zone else int(other))
+    for zone in COUNTER_SCOPE.findall(source):
+        ids.append(FIXED_ZONE_ID[zone] if zone else None)
     return ids
 
 
@@ -124,7 +123,7 @@ def expected_sequence(stage_count, counted_stage):
     ids = []
     for stage in range(1, stage_count + 1):
         counted = stage == counted_stage
-        ids += [0 if counted else 2, 1 if counted else 3]
+        ids += [0, 1] if counted else [None, None]
     return ids
 
 
@@ -149,12 +148,10 @@ def test_counter_scopes_match_on_all_four_threads(sandbox, name, stage_count, ru
             zones = SCOPE_THEN_ZONE.findall(source)
             # the scope opens its own zone: same id, same name, right before ZONE_SCOPED
             assert len(zones) == 2 * stage_count, thread
+            assert [zone for _, zone in zones] == ZONE_NAMES * stage_count, thread
             for scope, zone in zones:
                 if "MEASURE" in scope:
                     assert f'("{zone}")' in scope, (thread, scope, zone)
-                else:
-                    zid = int(re.search(r"\((\d+)u\)", scope).group(1))
-                    assert OTHER_STAGE_ZONE[zid] == zone, (thread, scope, zone)
             assert source.count('ZONE_SCOPED("INIT")') == stage_count
             assert source.count('ZONE_SCOPED("TILE_LOOP")') == stage_count
             # UNINIT stays a plain zone
@@ -163,6 +160,54 @@ def test_counter_scopes_match_on_all_four_threads(sandbox, name, stage_count, ru
             )
             assert source.count("MEASURE_PERF_COUNTERS") == 2
             assert source.count("perf_counter_other_stage") == 2 * (stage_count - 1)
+
+
+@pytest.mark.parametrize("run_type", RUN_TYPES, ids=lambda rt: rt.name)
+def test_uncounted_stages_open_only_the_rendezvous_object(sandbox, run_type):
+    config = load_case("reconfigure")
+    config.operand_registry.allocate_l1_addresses()
+    stage_count = len(config.pipeline)
+    assert stage_count == 3
+
+    for counted_stage in range(1, stage_count + 1):
+        for thread, source in generate(
+            sandbox, config, run_type, counted_stage
+        ).items():
+            assert "perf_counter_scoped" not in source, (thread, counted_stage)
+            assert not re.search(r"perf_counter_other_stage\(", source), thread
+            declared = re.findall(
+                r"const llk_perf::perf_counter_rendezvous<PERF_RUN_TYPE> "
+                r"perf_counter_other_stage;",
+                source,
+            )
+            assert len(declared) == 2 * (stage_count - 1), (thread, counted_stage)
+
+
+def counters_header_struct(name):
+    """The body of one struct in counters.h, from its declaration to its closing brace."""
+    text = (
+        Path(__file__).resolve().parents[2] / "helpers/include/counters.h"
+    ).read_text()
+    start = text.index(f"struct {name}\n")
+    body = text[start : text.index("\n};\n", start)]
+    assert body, name
+    return body
+
+
+def test_rendezvous_object_has_no_counter_work():
+    body = counters_header_struct("perf_counter_rendezvous")
+    assert body.count("llk_barrier::rendezvous(") == 2
+    assert "exit_barrier_for(RUN_TYPE)" in body
+    for counter_work in (
+        "read_",
+        "freeze",
+        "arm_",
+        "counts(",
+        "pending",
+        "reader_here",
+        "riscv",
+    ):
+        assert counter_work not in body, counter_work
 
 
 @pytest.mark.parametrize("run_type", RUN_TYPES, ids=lambda rt: rt.name)

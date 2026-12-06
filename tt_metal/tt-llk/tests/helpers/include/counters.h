@@ -817,6 +817,33 @@ struct perf_counter_scoped
         ckernel::fence_compiler();
     }
 };
+
+// A stage the launch never counts: only the zone's rendezvous, so read_last_zone still reads the last counted zone.
+template <PerfRunType RUN_TYPE>
+struct perf_counter_rendezvous
+{
+    perf_counter_rendezvous(const perf_counter_rendezvous&)            = delete;
+    perf_counter_rendezvous(perf_counter_rendezvous&&)                 = delete;
+    perf_counter_rendezvous& operator=(const perf_counter_rendezvous&) = delete;
+    perf_counter_rendezvous& operator=(perf_counter_rendezvous&&)      = delete;
+
+    inline __attribute__((always_inline)) perf_counter_rendezvous()
+    {
+        ckernel::fence_compiler();
+        llk_barrier::rendezvous(llk_barrier::is_action_thread());
+        ckernel::fence_compiler();
+    }
+
+    inline __attribute__((always_inline)) ~perf_counter_rendezvous()
+    {
+        ckernel::fence_compiler();
+        if constexpr (exit_barrier_for(RUN_TYPE))
+        {
+            llk_barrier::rendezvous(llk_barrier::is_action_thread());
+        }
+        ckernel::fence_compiler();
+    }
+};
 #endif // LLK_PROFILER
 
 #if !defined(LLK_PROFILER) && defined(PERF_COUNTERS_COMPILED)
