@@ -487,6 +487,10 @@ fixed 03:35Z so run_cost.py can attribute items).
   +0.147, qsa_ctx; doc/MK_DESIGN.md QSA). It would also cut ~3/4 of the score and top-k key work per chip, which
   NOKC does not measure; at most ~3/4 of the 4K -> 32K growth, ~1.9 ms/step at B=16 and ~4.4 at B=32 32K, less the
   per-round merge latency [estimate, not bounded by an ablation].
+- MoE intra-expert split (each routed expert's columns dealt over the 3 reader groups instead of whole experts by
+  id % 3, so IDDEAL keeps batch invariance without its group imbalance; estimate 6-8 h with the tie / SAME / NEIGHBORS
+  gates): not done, it waited on rpb 4 (the shared CB_OUT overrun, fixed opt-in by OUT_ALIGN 2026-12-06) and the
+  budget ran out. Bound: at most the IDDEAL cost it would remove, 0.45-0.77 ms/step (2-5 %, B=8/16 traced, above).
 
 ## Known limits
 - One decode bucket per server (= max_num_seqs): a B=32 server serves light load at the B=32 step cost (one user 43.5 tok/s vs 84 on a B=8 server). For latency-sensitive single-user serving, launch with max_num_seqs 8 or 16.
