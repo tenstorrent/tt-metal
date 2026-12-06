@@ -1,21 +1,12 @@
-# task 1402 state (updated 02:50 PST 2026-12-06)
+# task 1402 state (03:17 PST 12-06)
 
-Rule: /home/smarton/fasth3/private/blur-textonly/mystic-fullfile/scene2/RULE-SCENE2.txt (01:52 PST, before any clip). R below = that folder.
-Scenes: A = ex6 (woman and yak, prompted orbit), B = ex1 (FreshMart store front, still camera). Seeds 42, 43, 44.
-Both arms rendered on tree 4357e651603e (origin/ltx-rt), one model load a job:
-- served arm (v1tm025, 8 small + 3 full LCM, text-only): blx04 job 252, exit 0, 6 clips under /home/smarton/fasth3/data/t1402/out/mys
-- recipe arm (v1nm025 + LightX2V v1.3 at 1.0, 4 small + 3 full LCM, tree request) and third arm (the same, text-only):
-  blx04 job 253, exit 0, 12 clips under /home/smarton/fasth3/data/t1402/out/lxf
-Chain files: tt-project/t1402/mys.* and lxf.* (state, log, results, done), spec-mys.txt, spec-lxf.txt.
-
-Done: rule-first, renders-served, renders-recipe, s43-read (R/s43/ROWS-s43.txt, note posted 02:42 PST).
-Running detached under run 5043:
-- post1402 (bash tt-project/t1402/post1402.sh A, then B): exports, measures, pairs, crops, strips, tables
-  R/ROWS-A.txt and R/ROWS-B.txt. Log and rc: tt-project/state/runs/5043/post1402.{log,rc}. A rerun resumes.
-- vb1402 (bash tt-project/t1402/vb1402.sh): VBench on scene A's 6 as-served clips of the two rule arms; writes
-  R/ROWS-A-vbench.txt, posts the note ROWS mystic-scene2-vbench itself, then R/vb-A.done.
-
-Next: when R/ROWS-A.txt and R/ROWS-B.txt exist, read LINES / VERDICT / SECONDS, look at R/crops and R/look, post the
-notes ROWS mystic-scene2 A and B. Both HOLD: note to sulphur (ttp note --reply 98c26b059f3a0765) and the note
-ROWS sulphur-note mystic-scene2. A miss or NOT DECIDED: no note to sulphur, no further arm, the line and numbers go
-to the coordinator. Then ttp obligation receipt o497, result.json.
+- Rule: /home/smarton/fasth3/private/blur-textonly/mystic-fullfile/scene2/RULE-SCENE2.txt, written 01:52 PST before any clip.
+- Renders done: blx04 job 252 (served Mystic, 6 clips), blx04 job 253 (recipe and third arm, 12 clips), tree 4357e651603e.
+- Scene A (ex6): MISSES line (a) brightness. /home/smarton/fasth3/private/blur-textonly/mystic-fullfile/scene2/ROWS-A.txt line 73. Note posted 02:58 PST.
+- Scene B (ex1): MISSES lines (a), (b), (d). /home/smarton/fasth3/private/blur-textonly/mystic-fullfile/scene2/ROWS-B.txt line 67. Note posted 03:10 PST.
+- Hedgehog seed 43 read: /home/smarton/fasth3/private/blur-textonly/mystic-fullfile/scene2/s43/ROWS-s43.txt. Note posted 02:42 PST.
+- End condition in force: both scenes miss, so no note to sulphur and no further arm. The coordinator decides.
+- Obligation o497 receipt filed about 03:12 PST.
+- VBench on scene A: detached vb1402 (run 5043), exabox Slurm CPU jobs 259587, 259596, 259598, 259608. 0 of 12 scores at 03:15 PST.
+  It posts its own note and writes /home/smarton/fasth3/private/blur-textonly/mystic-fullfile/scene2/vb-A.done. It decides nothing in the rule.
+- Hand-off: tt-project/t1402/final1402.py waiting (written 03:17 PST). Left: final1402.py done once vb-A.done exists.
