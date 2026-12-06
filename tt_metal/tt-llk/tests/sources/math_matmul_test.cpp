@@ -372,14 +372,18 @@ void run_kernel(RUNTIME_PARAMETERS params)
                         _llk_math_eltwise_unary_sfpu_params_(negate_on_sfpu_invariants, DST_INDEX + sfpu_tile, VectorMode::RC, 8);
                     }
 #endif
-#if defined(ARCH_BLACKHOLE) && defined(MATMUL_FORM_KEYS)
+#if defined(ARCH_BLACKHOLE) && defined(MATMUL_FORM_KEYS) && !defined(MATMUL_UNFUSED_POST)
                     // main's form ends its section as main does: the fused post and the skipped base write are for the cells the table gives another form
                     [[maybe_unused]] constexpr bool matmul_main_math_form =
                         ckernel::matmul_default_form<MATH_FIDELITY, dest_sync, is_fp32_dest_acc_en, matmul_kt_key, MATMUL_OUT_FORMAT>() == '.';
 #else
                     [[maybe_unused]] constexpr bool matmul_main_math_form = false;
 #endif
+#if defined(MATMUL_KEEP_FLIP_WRITE)
+                    [[maybe_unused]] constexpr bool next_op_sets_base = false;
+#else
                     [[maybe_unused]] constexpr bool next_op_sets_base = !is_fp32_dest_acc_en && !matmul_main_math_form;
+#endif
 #if MATMUL_MAIN_ROW_MOP
                     _llk_math_dest_section_done_<MATMUL_RM_DEST_DONE_ARGS>();
 #else
