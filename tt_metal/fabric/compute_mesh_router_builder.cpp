@@ -773,6 +773,10 @@ void ComputeMeshRouterBuilder::connect_inter_domain_scatter(ComputeMeshRouterBui
     erisc_builder_->inter_domain_scatter_ = true;
 }
 
+void ComputeMeshRouterBuilder::connect_inter_domain_receive_relay(ComputeMeshRouterBuilder& owner) {
+    erisc_builder_->setup_inter_domain_receive_relay(*owner.erisc_builder_);
+}
+
 void ComputeMeshRouterBuilder::establish_connections_to_router(ComputeMeshRouterBuilder& downstream_router) {
     // Establish VC connections between this router and the specified downstream router
     // This function does NOT iterate through targets - it connects to the single downstream_router passed in.

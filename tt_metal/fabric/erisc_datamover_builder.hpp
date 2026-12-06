@@ -644,6 +644,27 @@ private:
     void setup_inter_domain_relay(
         FabricEriscDatamoverBuilder& target, uint32_t absolute_channel_id, uint32_t vc_relative_channel_id);
 
+    // Scenario 4: an aux router (a live link on a plane its chip has no domain router on) hands everything its VC2
+    // receiver takes to the receive relay of a same-side router owning a plane: that router's VC0 receiver channel,
+    // idle on an inter-domain router (its peer sends only into VC2). Where that channel is, as the aux's receive
+    // relay loop takes it.
+    struct InterDomainReceiveRelay {
+        uint32_t noc_x = 0;
+        uint32_t noc_y = 0;
+        uint32_t first_slot_addr = 0;
+        uint32_t num_slots = 0;
+    };
+    std::optional<InterDomainReceiveRelay> inter_domain_receive_relay_;
+    // The owner's side: the aux router feeding its receive relay, which it credits.
+    struct InterDomainReceiveRelayed {
+        uint32_t aux_noc_x = 0;
+        uint32_t aux_noc_y = 0;
+    };
+    std::optional<InterDomainReceiveRelayed> inter_domain_receive_relayed_;
+
+    // This (aux) router's VC2 receiver relays into `owner`'s receive relay.
+    void setup_inter_domain_receive_relay(FabricEriscDatamoverBuilder& owner);
+
     // Shared helper for setting up VC connections
     // upstream_vc_idx: VC of this router's receiver channel
     // downstream_vc_idx: VC of downstream router's sender channel

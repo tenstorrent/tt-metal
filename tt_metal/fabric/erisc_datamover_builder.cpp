@@ -2165,6 +2165,35 @@ void FabricEriscDatamoverBuilder::setup_inter_domain_relay(
         .vc_relative_channel = vc_relative_channel_id};
 }
 
+void FabricEriscDatamoverBuilder::setup_inter_domain_receive_relay(FabricEriscDatamoverBuilder& owner) {
+    TT_FATAL(
+        inter_domain_ && owner.inter_domain_,
+        "fabric router {} chan {}: a receive relay runs between inter-domain routers",
+        local_fabric_node_id,
+        my_eth_channel);
+    TT_FATAL(
+        !inter_domain_receive_relay_.has_value() && !owner.inter_domain_receive_relayed_.has_value(),
+        "inter-domain router {} chan {}: one receive relay per aux router and per owner",
+        local_fabric_node_id,
+        my_eth_channel);
+    auto* const owner_allocator =
+        dynamic_cast<tt::tt_fabric::FabricStaticSizedChannelsAllocator*>(owner.config.channel_allocator.get());
+    TT_FATAL(owner_allocator != nullptr, "a receive relay needs the static channel allocator");
+    // the owner's VC0 receiver channel (channel 0)
+    inter_domain_receive_relay_ = InterDomainReceiveRelay{
+        .noc_x = static_cast<uint32_t>(owner.get_noc_x()),
+        .noc_y = static_cast<uint32_t>(owner.get_noc_y()),
+        .first_slot_addr = static_cast<uint32_t>(owner_allocator->get_receiver_channel_base_address(0, 0)),
+        .num_slots = static_cast<uint32_t>(owner_allocator->get_receiver_channel_number_of_slots(0, 0))};
+    TT_FATAL(
+        inter_domain_receive_relay_->num_slots > 0,
+        "inter-domain router {} chan {}: the owner's VC0 receiver channel has no slots for a receive relay",
+        local_fabric_node_id,
+        my_eth_channel);
+    owner.inter_domain_receive_relayed_ = InterDomainReceiveRelayed{
+        .aux_noc_x = static_cast<uint32_t>(get_noc_x()), .aux_noc_y = static_cast<uint32_t>(get_noc_y())};
+}
+
 void FabricEriscDatamoverBuilder::setup_downstream_vc_connection(
     FabricDatamoverBuilderBase* downstream_builder,
     uint32_t upstream_vc_idx,

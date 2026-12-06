@@ -239,6 +239,11 @@ void GraphFabricBuilder::connect_routers() {
             }
             continue;
         }
+        if (is_receive_relay(g, g.channels[e.to])) {
+            // scenario 4: an aux router's VC2 receiver into a same-side owner's receive relay (validated by the graph)
+            builder_of(up).connect_inter_domain_receive_relay(builder_of(down));
+            continue;
+        }
         if (g.routers[up].port.plane != g.routers[down].port.plane) {
             // a live perimeter router landing on its scatter partner's plane (validated by the graph)
             builder_of(up).connect_inter_domain_scatter(builder_of(down), graph_.index_in_vc[e.to]);

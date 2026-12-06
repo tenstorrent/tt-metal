@@ -26,6 +26,11 @@ bool is_relay_sender(const LogicalGraph& graph, const LogicalChannel& channel) {
            *channel.from == graph.routers.at(channel.router).port.direction;
 }
 
+bool is_receive_relay(const LogicalGraph& graph, const LogicalChannel& channel) {
+    return channel.kind == ChannelKind::Receiver && channel.vc == 0 &&
+           graph.routers.at(channel.router).port.capability == EdgeCapability::INTERDOMAIN;
+}
+
 std::optional<RouterIndex> LogicalGraph::find_router(std::string_view id) const {
     for (RouterIndex r = 0; r < routers.size(); ++r) {
         if (routers[r].id == id) {

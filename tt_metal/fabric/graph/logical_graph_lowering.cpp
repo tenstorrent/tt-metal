@@ -250,6 +250,13 @@ private:
                 return g_.routers[a].port.plane < g_.routers[b].port.plane;
             });
             for (size_t k = 0; k < std::min(owners.size(), aux.size()); ++k) {
+                // scenario 4 (#65599): the aux router's VC2 receiver hands everything it receives to the owner's
+                // receive relay (its otherwise idle VC0 receiver), which lands and forwards it on the owner's plane
+                if (const auto aux_rx = g_.receiver(aux[k], 2)) {
+                    const ChannelIndex relay_rx =
+                        add_channel(LogicalChannel{.router = owners[k], .vc = 0, .kind = ChannelKind::Receiver});
+                    g_.edges.push_back(LogicalEdge{.from = *aux_rx, .to = relay_rx, .transport = Transport::Noc});
+                }
                 auto [slot, fresh] = forwarding_.try_emplace({aux[k], 0, side.second}, 0);
                 if (!fresh) {
                     continue;  // takes a relay already

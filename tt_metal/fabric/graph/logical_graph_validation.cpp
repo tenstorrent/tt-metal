@@ -10,6 +10,7 @@
 #include "tt_metal/fabric/builder/router_wiring_rules.hpp"
 
 #include <algorithm>
+#include <algorithm>
 #include <map>
 #include <optional>
 #include <set>
@@ -164,6 +165,21 @@ std::vector<std::string> find_problems(
         }
     }
 
+    // whether a domain router (not an inter-domain one) routes this plane on this chip
+    const auto plane_has_domain_router = [&](const Port& port) {
+        return std::any_of(g.routers.begin(), g.routers.end(), [&](const LogicalRouter& r) {
+            return r.port.node == port.node && r.port.plane == port.plane &&
+                   r.port.capability != EdgeCapability::INTERDOMAIN;
+        });
+    };
+    // receive relay -> the aux receivers feeding it (scenario 4: exactly one)
+    std::map<ChannelIndex, size_t> receive_relay_feeds;
+    for (ChannelIndex c = 0; c < g.channels.size(); ++c) {
+        if (is_receive_relay(g, g.channels[c])) {
+            receive_relay_feeds[c] = 0;
+        }
+    }
+
     for (const auto& e : g.edges) {
         if (e.transport != Transport::Noc) {
             continue;
@@ -173,6 +189,20 @@ std::vector<std::string> find_problems(
         const auto& up = g.routers[from.router].port;
         const auto& down = g.routers[to.router].port;
         const std::string what = where(e.from) + " -> " + where(e.to);
+        if (is_receive_relay(g, to)) {
+            // scenario 4: a live aux router's VC2 receiver into the receive relay of a same-side router owning a plane
+            const bool from_aux = from.kind == ChannelKind::Receiver && from.vc == 2 &&
+                                  up.capability == EdgeCapability::INTERDOMAIN && !up.relay_plane &&
+                                  !plane_has_domain_router(up);
+            if (!from_aux || down.relay_plane || !plane_has_domain_router(down) || up.node != down.node ||
+                up.direction != down.direction || up.plane == down.plane) {
+                problems.push_back(
+                    what + ": a receive relay takes only a same-side aux router's VC2 receiver, into a router owning "
+                           "a plane");
+            }
+            receive_relay_feeds[e.to]++;
+            continue;
+        }
         if (from.kind == ChannelKind::Sender && !up.relay_plane) {
             // a split: from a live perimeter router owning a plane into the relay sender of a same-side aux router
             // (a live one whose plane has no domain router)
@@ -217,6 +247,18 @@ std::vector<std::string> find_problems(
             problems.push_back(what + ": noc edge changes VC");
         } else if (!rules.wires(up, down, from.vc) && !is_folded_corner_turn(g, rules, from.router, to.router, from.vc)) {
             problems.push_back(what + ": the wiring rules don't wire this");
+        }
+    }
+
+    for (const auto& [relay, feeds] : receive_relay_feeds) {
+        if (feeds != 1) {
+            problems.push_back(
+                where(relay) + ": a receive relay takes one aux router, found " + std::to_string(feeds));
+        }
+        // with live links on the lowest planes, a side never has both a down link on a routed plane and an aux link:
+        // a router taking a receive relay neither takes a relay nor scatters
+        if (partner_plane.contains(g.channels[relay].router)) {
+            problems.push_back(where(relay) + ": a router taking a receive relay also scatters");
         }
     }
 
@@ -297,7 +339,9 @@ std::vector<std::string> bubble_flow_control_problems(
         const bool into_relay_sender = e.transport == Transport::Noc && from.kind == ChannelKind::Sender &&
                                        graph.routers[to.router].port.capability == EdgeCapability::INTERDOMAIN &&
                                        is_relay_sender(graph, to);
-        if (to.vc < from.vc && !into_relay_sender) {
+        // A receive relay sits on VC0's receiver slot but carries VC2 arrivals: it lands and forwards them on VC2.
+        const bool into_receive_relay = e.transport == Transport::Noc && is_receive_relay(graph, to);
+        if (to.vc < from.vc && !into_relay_sender && !into_receive_relay) {
             problems.push_back(fmt::format(
                 "{} VC{} {} feeds {}'s VC{}: a lower VC",
                 graph.routers[from.router].id,

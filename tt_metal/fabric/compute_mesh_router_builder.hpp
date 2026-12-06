@@ -103,6 +103,12 @@ public:
     void connect_inter_domain_scatter(ComputeMeshRouterBuilder& downstream, uint32_t channel);
 
     /**
+     * This inter-domain router is an aux router (scenario 4): its VC2 receiver hands everything it takes to `owner`'s
+     * receive relay (a same-side router owning a plane), which lands and forwards it on that plane.
+     */
+    void connect_inter_domain_receive_relay(ComputeMeshRouterBuilder& owner);
+
+    /**
      * Settings two routers on one chip share for their link pairing: the NoC VC both use, and the
      * core placement for link `link_idx` of `num_links`.
      */

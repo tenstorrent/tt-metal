@@ -1485,7 +1485,19 @@ TEST(FabricGraphScatter, ValidationRejectsLandingOffThePartnerPlane) {
 
 // ---------------------------------------------------------------- routing plane mismatch, scenarios 3 and 4
 
-TEST(FabricGraphSplit, OwnerSplitsOntoAuxAndAuxLandsOnlyLocally) {
+// The NoC edges out of `router`'s VC2 receiver: (the channel each reaches, its router)
+std::vector<ChannelIndex> vc2_receiver_noc_edges(const LogicalGraph& g, RouterIndex router) {
+    std::vector<ChannelIndex> out;
+    const auto rx = g.receiver(router, 2);
+    for (const auto& e : g.edges) {
+        if (rx && e.from == *rx && e.transport == Transport::Noc) {
+            out.push_back(e.to);
+        }
+    }
+    return out;
+}
+
+TEST(FabricGraphSplit, OwnerSplitsOntoAuxAndAuxRelaysIntoTheOwner) {
     // chip 0's N side has three live links; the domain routes on planes 0 and 1: plane 2's router is an aux router
     const auto [ports, g, rules] = lower_with_perimeter(chip0_north({true, true, true}));
     const auto aux = *g.find_router("m0.c0.N.p2");
@@ -1501,8 +1513,104 @@ TEST(FabricGraphSplit, OwnerSplitsOntoAuxAndAuxLandsOnlyLocally) {
     }
     EXPECT_EQ(splits, g.channels_of(owner, ChannelKind::Sender).size());
     EXPECT_TRUE(sends_on_its_link(g, "m0.c0.N.p0")) << "the owner still sends over its own link";
-    EXPECT_EQ(vc2_turns_out(g, "m0.c0.N.p2"), 0u) << "scenario 4: the aux router lands only for its own chip";
+    // scenario 4: the aux router's VC2 receiver turns into no domain router; it hands everything to the owner's receive
+    // relay, which lands it on plane 0
+    const auto out = vc2_receiver_noc_edges(g, aux);
+    ASSERT_EQ(out.size(), 1u);
+    EXPECT_EQ(g.channels[out[0]].router, owner);
+    EXPECT_TRUE(is_receive_relay(g, g.channels[out[0]]));
     EXPECT_TRUE(find_problems(g, *rules, ValidationLimits{}).empty());
+}
+
+// Whether some validation problem mentions `text`
+bool mentions(const std::vector<std::string>& problems, std::string_view text) {
+    return std::any_of(problems.begin(), problems.end(), [&](const std::string& p) {
+        return p.find(text) != std::string::npos;
+    });
+}
+
+// chip 0 with one link each to three peers (its N, S and W sides) and three links to chip 7, which take its Z side
+std::vector<UnusedLink> chip0_z_side_of_three() {
+    return {
+        unused(0, 2, 101),
+        unused(0, 3, 102),
+        unused(0, 4, 103),
+        unused(0, 8, 7),
+        unused(0, 9, 7),
+        unused(0, 10, 7)};
+}
+
+TEST(FabricGraphReceiveRelay, AuxOnAZSideRelaysIntoTheOwner) {
+    // a Z side routes only with VC1 (the stock Z boundary router); the domain routes on planes 0 and 1, so plane 2's
+    // router on Z is an aux router, and its VC2 receiver hands everything to plane 0's owner on Z
+    const auto [ports, g, rules] = lower_with_perimeter(chip0_z_side_of_three(), /*with_vc1=*/true);
+    const auto aux = g.find_router("m0.c0.Z.p2");
+    const auto owner = g.find_router("m0.c0.Z.p0");
+    ASSERT_TRUE(aux.has_value() && owner.has_value());
+    const auto out = vc2_receiver_noc_edges(g, *aux);
+    ASSERT_EQ(out.size(), 1u);
+    EXPECT_EQ(g.channels[out[0]].router, *owner);
+    EXPECT_TRUE(is_receive_relay(g, g.channels[out[0]]));
+    EXPECT_TRUE(find_problems(g, *rules, ValidationLimits{}).empty());
+}
+
+TEST(FabricGraphReceiveRelay, AuxOnACardinalSideRelaysIntoTheOwner) {
+    for (const bool with_vc1 : {false, true}) {
+        const auto [ports, g, rules] = lower_with_perimeter(chip0_north({true, true, true}), with_vc1);
+        const auto out = vc2_receiver_noc_edges(g, *g.find_router("m0.c0.N.p2"));
+        ASSERT_EQ(out.size(), 1u) << "with_vc1=" << with_vc1;
+        EXPECT_EQ(g.channels[out[0]].router, *g.find_router("m0.c0.N.p0"));
+        EXPECT_TRUE(is_receive_relay(g, g.channels[out[0]]));
+        EXPECT_TRUE(find_problems(g, *rules, ValidationLimits{}).empty()) << "with_vc1=" << with_vc1;
+    }
+}
+
+TEST(FabricGraphReceiveRelay, NoAuxNoReceiveRelay) {
+    // as many live links as planes: no aux router, so no receive relay
+    const auto [ports, g, rules] = lower_with_perimeter(chip0_north({true, true}));
+    for (const auto& ch : g.channels) {
+        EXPECT_FALSE(is_receive_relay(g, ch));
+    }
+}
+
+TEST(FabricGraphReceiveRelay, ValidationRejectsAReceiveRelayFromAnOwner) {
+    auto [ports, g, rules] = lower_with_perimeter(chip0_north({true, true, true}));
+    // the relay edge's source moved from the aux router's VC2 receiver to plane 1's (an owner's)
+    for (auto& e : g.edges) {
+        if (is_receive_relay(g, g.channels[e.to])) {
+            e.from = *g.receiver(*g.find_router("m0.c0.N.p1"), 2);
+        }
+    }
+    EXPECT_TRUE(mentions(find_problems(g, *rules, ValidationLimits{}), "a receive relay takes only"));
+}
+
+TEST(FabricGraphReceiveRelay, ValidationRejectsTwoFeedsIntoOneReceiveRelay) {
+    auto [ports, g, rules] = lower_with_perimeter(chip0_north({true, true, true}));
+    std::optional<LogicalEdge> relay;
+    for (const auto& e : g.edges) {
+        if (is_receive_relay(g, g.channels[e.to])) {
+            relay = e;
+        }
+    }
+    ASSERT_TRUE(relay.has_value());
+    g.edges.push_back(*relay);
+    EXPECT_TRUE(mentions(find_problems(g, *rules, ValidationLimits{}), "a receive relay takes one aux router, found 2"));
+}
+
+TEST(FabricGraphReceiveRelay, ValidationRejectsAReceiveRelayAcrossSides) {
+    // an aux router on chip 0's Z side relaying into an owner on its N side
+    auto [ports, g, rules] = lower_with_perimeter(chip0_z_side_of_three(), /*with_vc1=*/true);
+    const auto n_owner = g.find_router("m0.c0.N.p0");
+    ASSERT_TRUE(n_owner.has_value());
+    const ChannelIndex n_relay = g.channels.size();
+    g.channels.push_back(LogicalChannel{.router = *n_owner, .vc = 0, .kind = ChannelKind::Receiver});
+    g.routers[*n_owner].channels.push_back(n_relay);
+    for (auto& e : g.edges) {
+        if (is_receive_relay(g, g.channels[e.to]) && e.to != n_relay) {
+            e.to = n_relay;
+        }
+    }
+    EXPECT_TRUE(mentions(find_problems(g, *rules, ValidationLimits{}), "a receive relay takes only"));
 }
 
 // With VC1, the owner splits its VC1 senders too, onto the aux router's relay sender (VC0)
