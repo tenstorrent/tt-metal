@@ -114,6 +114,12 @@ def main():
         help="F-1/F-5: zero the ones columns of every row >= hist after load_history (the model flow: reset zeroes the pool)",
     )
     ap.add_argument("--seed", type=int, default=1)
+    ap.add_argument(
+        "--tailfuse",
+        type=int,
+        default=0,
+        help="D-116 (c): both chains with tail_fuse (index_tail4 + main_tail_live in one program); compare with a --save-dir run without it",
+    )
     ap.add_argument("--out", default=None)
     ap.add_argument("--save-dir", default=None, help="sim run: save the per-step outputs of both chains (.pt)")
     ap.add_argument(
@@ -121,6 +127,8 @@ def main():
     )
     a = ap.parse_args()
     a.probe = a.probe or a.probe_only  # --probe-only is the R0 run: it always probes
+    if a.tailfuse:
+        FAST["tail_fuse"] = True
     torch.set_num_threads(4)
     w, cfg = qd.load_weights(a.layer)
     geom = cfg.per_chip(4).qsa
@@ -165,12 +173,13 @@ def main():
                 pos = a.hist + t
                 live = outs[t][:U]
                 dead = torch.cat([outs[t][U:]])
+                dead_max = float(dead.abs().max()) if dead.numel() else 0.0  # 32 users: no dead rows
                 row = torch.cat([o[t][4][:, 0], o[t][3][:, 0]], -1).float()  # [V | K] of the oracle's new row
                 kv_pcc = qd.pcc(ksp.strip_ones(pool)[:, pos], row)
                 okk = (
                     qd.pcc(live, o[t][0].float()) > 0.9995
                     and qd.pcc(flats[t][:U], o[t][1].float()) > 0.9995
-                    and float(dead.abs().max()) == 0.0
+                    and dead_max == 0.0
                     and bool(torch.isfinite(outs[t]).all())
                     and float(live.abs().max())
                     > 0.0  # audit 2 F2-5: an all-zero chain output never passes (qd.pcc is zero-norm safe now, this is the explicit gate)
@@ -184,7 +193,7 @@ def main():
                 ok &= bool(okk)
                 summary(rung="R5", chain=name, users=U, k=kk, hist=a.hist, step=t, pos=pos, ok=int(okk),
                         pcc_out=round(qd.pcc(live, o[t][0].float()), 6), pcc_attn=round(qd.pcc(flats[t][:U], o[t][1].float()), 6),
-                        pcc_kv_row=round(kv_pcc, 6), dead_absmax=float(dead.abs().max()), nan=int(torch.isnan(outs[t]).any()),
+                        pcc_kv_row=round(kv_pcc, 6), dead_absmax=dead_max, nan=int(torch.isnan(outs[t]).any()),
                         out_absmax=round(float(live.abs().max()), 4), wire_dmax=chain.wires[t]["dmax"] if chain.ks else "na",
                         wire_nmax=chain.wires[t]["nmax"] if chain.ks else "na")  # fmt: skip
             if margins:
@@ -209,7 +218,12 @@ def main():
                         rep["sink"] - rep["min"], 2
                     ),  # lower line: must stay <= 75 (ksplit.EXP_UNDERFLOW)
                 )
-            summary(rung="R5", chain=name, users=U, k=kk, hist=a.hist, built_and_ran_s=round(time.time() - t0, 1))
+            if (
+                a.tailfuse
+            ):  # every step must have run the merged program (a silent fallback to the two programs would make the A/B vacuous)
+                ok &= chain.tail_fused_runs == a.steps
+            summary(rung="R5", chain=name, users=U, k=kk, hist=a.hist, built_and_ran_s=round(time.time() - t0, 1),
+                    tailfuse=a.tailfuse, tail_fused_runs=chain.tail_fused_runs)  # fmt: skip
             chain.close()
         if "ks" in res:
             for t in range(a.steps):
