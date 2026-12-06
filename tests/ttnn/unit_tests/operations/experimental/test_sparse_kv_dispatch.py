@@ -29,6 +29,7 @@ from models.demos.deepseek_v3_d_p.tests.measure.trace import TracedStep
 from models.demos.deepseek_v3_d_p.tests.sparse_mla.sparse_mla_mesh import detect_num_devices
 from models.demos.deepseek_v3_d_p.tt.mla.sparse_kv_dispatch import dispatch_grids
 from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import create_fabric_router_config, moe_fabric_payload_size
+from models.demos.deepseek_v3_d_p.tt.moe_impl import moe_block_fabric_payload_size
 from models.demos.deepseek_v3_d_p.utils.smbus_telemetry import require_high_power
 
 # A chip's query rows of a GLM-5.3 5120-token chunk, which is also the cache's block (stripe chunk): 160 on the Galaxy
@@ -43,7 +44,10 @@ _TORUS_XY = {
     "reliability_mode": ttnn.FabricReliabilityMode.RELAXED_INIT,
     "l1_small_size": 2048,
     "trace_region_size": 64 * 1024 * 1024,
-    "fabric_router_config": create_fabric_router_config(max_payload_size=moe_fabric_payload_size(GLM53Config)),
+    # (GLM-5.3's MoE is the MoE block: the payload the runner opens with, moe_impl.moe_block_fabric_payload_size)
+    "fabric_router_config": create_fabric_router_config(
+        max_payload_size=moe_block_fabric_payload_size(GLM53Config, moe_fabric_payload_size(GLM53Config))
+    ),
 }
 
 # every 2D fabric the dispatch supports

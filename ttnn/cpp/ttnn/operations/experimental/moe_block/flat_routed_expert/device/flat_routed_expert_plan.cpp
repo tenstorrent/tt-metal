@@ -20,7 +20,7 @@
 
 #include <fmt/format.h>
 #include "ttnn/operations/ccl/common/host/mesh_chip_exchange.hpp"
-#include <tt-metalium/discovery/hal.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
 #include <tt-metalium/mesh/allocator.hpp>
 #include <tt-metalium/experimental/device.hpp>
 #include <tt-metalium/workload/legacy/kernel_types.hpp>
@@ -220,10 +220,11 @@ uint32_t flat_schedule_page_bytes(uint32_t experts_per_chip) {
     return 32 * flat_schedule_max_experts(experts_per_chip);
 }
 
-uint32_t flat_schedule_scratch_bytes(uint32_t global_experts, uint32_t experts_per_chip) {
+uint32_t flat_schedule_scratch_bytes(uint32_t global_experts, uint32_t experts_per_chip, uint32_t dram_alignment) {
     // (the rows are read from DRAM: each read's L1 destination at the DRAM read alignment)
-    const uint32_t align = tt::tt_metal::hal::get_dram_alignment();
-    auto up = [align](uint32_t bytes) { return (bytes + align - 1) / align * align; };
+    auto up = [dram_alignment](uint32_t bytes) {
+        return (bytes + dram_alignment - 1) / dram_alignment * dram_alignment;
+    };
     const uint32_t need = up(4 * global_experts) + up(4 * experts_per_chip);
     uint32_t bytes = 512;
     while (bytes < need) {
@@ -846,7 +847,10 @@ FlatRoutedExpertPlan make_plan(
     const uint32_t gu_bytes = p.pack_cb_offset + al(kBf16TileBytes);
     // (CBs 6 / 7, as the program factory sizes them: schedule_page_bytes, 4 x schedule_scratch_bytes)
     p.schedule_page_bytes = flat_schedule_page_bytes(p.experts_per_chip);
-    p.dynamic_counts_bytes = 4 * flat_schedule_scratch_bytes(p.global_experts, p.experts_per_chip);
+    p.dynamic_counts_bytes = 4 * flat_schedule_scratch_bytes(
+                                     p.global_experts,
+                                     p.experts_per_chip,
+                                     tt::tt_metal::experimental::get_device_properties(mesh_device).dram_alignment());
     p.static_l1_bytes = 0;  // (every CB is in the arena)
     TT_FATAL(gu_bytes <= budget, "flat_routed_expert: gate/up core arena does not fit");
     for (uint32_t t : kSuperBlockTiles) {

@@ -22,6 +22,7 @@
 
 #include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt-metalium/discovery/hal.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/utils/math.hpp>
 
@@ -380,9 +381,10 @@ std::optional<all_gather_walk::WalkGeometry> compute_walk_geometry(
     uint32_t packet_size,
     bool reads_output) {
     const auto& input_spec = input_tensor.tensor_spec();
-    auto read_alignment = [](const tt::tt_metal::TensorSpec& spec) {
-        return spec.memory_config().is_dram() ? tt::tt_metal::hal::get_dram_alignment()
-                                              : tt::tt_metal::hal::get_l1_alignment();
+    const auto device_properties = tt::tt_metal::experimental::get_device_properties(*input_tensor.device());
+    auto read_alignment = [&device_properties](const tt::tt_metal::TensorSpec& spec) {
+        return spec.memory_config().is_dram() ? device_properties.dram_alignment()
+                                              : device_properties.node_local_mem_alignment();
     };
     // Page sizes are UNALIGNED (content) sizes.
     const uint32_t input_page_size = input_spec.compute_page_size_bytes();
@@ -394,7 +396,7 @@ std::optional<all_gather_walk::WalkGeometry> compute_walk_geometry(
     // Every source is read at unit offsets into a unit-aligned slot, so the unit must be a multiple of each source's
     // read alignment (else BH reads (src & ~63) | (dst & 63)) and of the NOC write alignment (the L1 alignment).
     const uint32_t unit_bytes = std::lcm(
-        std::lcm(tt::tt_metal::hal::get_l1_alignment(), read_alignment(input_spec)),
+        std::lcm(device_properties.node_local_mem_alignment(), read_alignment(input_spec)),
         reads_output ? read_alignment(output_spec) : 1u);
     uint32_t in_page_units = 0;
     uint32_t out_page_units = 0;
