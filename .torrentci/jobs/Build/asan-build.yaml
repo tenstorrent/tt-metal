@@ -58,16 +58,16 @@ jobs:
       - id: cpm-cache
         kind: shell
         shell:
+          # Bash is the default step shell, so a failing cat or sha256sum fails the step instead of hashing empty input.
           run:
-            # Key the CPM source cache on every file that declares a CPM dependency. The step
-            # shell is /bin/sh, which has no pipefail, so the pipeline runs under bash.
+            # Key the CPM source cache on every file that declares a CPM dependency.
             - >-
-              bash -o pipefail -c 'cat cmake/CPM.cmake third_party/CMakeLists.txt third_party/*.patch
+              cat cmake/CPM.cmake third_party/CMakeLists.txt third_party/*.patch
               tt_metal/third_party/CMakeLists.txt tt_metal/third_party/tracy/cmake/CPM.cmake
               tt_metal/third_party/tracy/cmake/vendor.cmake tt_metal/third_party/umd/cmake/CPM.cmake
               tt_metal/third_party/umd/third_party/CMakeLists.txt tt-train/cmake/CPM.cmake
-              tt-train/cmake/dependencies.cmake tt-train/sources/examples/mnist_mlp/CMakeLists.txt
-              | sha256sum | cut -d" " -f1 > /tmp/cpm-deps.sha256'
+              tt-train/cmake/dependencies.cmake
+              | sha256sum | cut -d' ' -f1 > /tmp/cpm-deps.sha256
             - >-
               if [ ! -f .cpmcache/.deps.sha256 ]; then echo "CPM cache: miss";
               elif cmp -s .cpmcache/.deps.sha256 /tmp/cpm-deps.sha256; then
@@ -77,6 +77,7 @@ jobs:
       - id: configure
         kind: shell
         shell:
+          # Bash is the default step shell, so a failing stage in the pipelines below fails the step.
           run:
             - >-
               configure() { ./build_metal.sh --build-dir build --build-type ASan
@@ -93,8 +94,8 @@ jobs:
             - if [ -f /tmp/cpm-unchanged ]; then exit 0; fi
             - find .cpmcache -name .git -prune -exec rm -rf {} +
             - >-
-              find .cpmcache -type l -exec sh -c 'for l; do
-              t=$(readlink -f "$l") && rm "$l" && cp -rL "$t" "$l" || true; done' _ {} +
+              find .cpmcache -type l -print0 | while IFS= read -r -d '' l; do
+              t=$(readlink -f "$l") && rm "$l" && cp -rL "$t" "$l" || true; done
             - find .cpmcache -type l -delete
             - >-
               find .cpmcache -type f -size +0 -printf '%S %p\n' | awk '$1 < 1 {sub(/^[^ ]+ /, ""); print}'

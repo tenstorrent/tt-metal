@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+import math
+
 import pytest
 
 
@@ -39,6 +41,96 @@ def test_metrics_sidecar_splits_the_config_suffix_with_its_layout(tmp_path, monk
         _publish_json({"num_chunks": 1}, name)
         rec = json.loads((tmp_path / "perf_json" / f"{name}.json").read_text())
         assert (rec["model"], rec["config"]) == (model, config)
+
+
+def test_perf_summary_and_gate_name_what_ran(tmp_path, monkeypatch):
+    import json
+    import sys
+
+    from models.demos.common.prefill.runners.ci import perf_gate
+    from models.demos.common.prefill.runners.ci.summarize_ci_run import _perf_metrics, _setup_from_logs
+
+    # Each runner rank's start-up line, verbatim as prefill_runner.py prints it and mpirun tags it in an SC4 job
+    # (one rank per stage, so host_rank 0); the last stage is shorter.
+    logs = tmp_path / "ranklogs"
+    logs.mkdir()
+    (logs / "stdout").write_text(
+        "".join(
+            f"[1,{r}]<stdout>: [pp rank {r}/8] stage={r}/8 host_rank=0 mesh=(4, 4) "
+            f"layers=[{12 * r}, {min(12 * r + 12, 93)}) is_first={r == 0} is_last={r == 7} "
+            "chunk_size=2560 forward_chunks=4 max_seq_len=1064960 num_users=87 sp=4 tp=4 sp_axis=1 traced=1\n"
+            for r in range(8)
+        )
+    )
+    setup = _setup_from_logs(logs)
+    assert setup == (
+        "8 stages x [4,4] (SP4 on mesh axis 1, TP4), 93 layers as 12+12+12+12+12+12+12+9, 87 slots, "
+        "2560-token chunks, 4 per forward (packed), traced"
+    )
+    lines, rec = _perf_metrics(_packed_spans(40, 4, 0.2, tail_s=0.2), 2560, 8, {39}, chunks_per_forward=4, setup=setup)
+    assert lines[1] == f"run: {setup}"
+    assert rec["setup"] == setup
+
+    summaries = tmp_path / "summaries"
+    monkeypatch.setenv("PREFILL_SUMMARIES", str(summaries))
+    monkeypatch.delenv("CI_FAILURE_RECORDS", raising=False)
+    perf_json = tmp_path / "kimi_k3_1_packed_sc4.json"
+    perf_json.write_text(json.dumps(rec))
+    label = next(iter(rec["throughput_tok_s"]))
+    table = tmp_path / "baselines.json"
+    table.write_text(
+        json.dumps(
+            {
+                "margin": {"throughput_tok_s": 0.05},
+                "baselines": {
+                    "kimi_k3_1": {
+                        "sc4_packed": {"probe": label, "8kw": {"throughput_tok_s": rec["throughput_tok_s"][label]}}
+                    }
+                },
+            }
+        )
+    )
+    args = [str(perf_json), "--table", str(table), "--model", "kimi_k3_1", "--config", "sc4_packed", "--power", "8kw"]
+    monkeypatch.setattr(sys, "argv", ["perf_gate.py", *args])
+    assert perf_gate.main() == 0
+    gate = (summaries / "perf" / "kimi_k3_1_packed_sc4_gate.md").read_text().splitlines()
+    assert gate[2] == f"run: {setup}; baseline kimi_k3_1/sc4_packed on the 8kw power class"
+
+
+# Without a baseline the gate only reports, so it must check that the whole request retired: a run cut short reports a
+# shallow rate that would otherwise pass. Runs the summarizer and the gate as CI does (--real-chunks 40).
+@pytest.mark.parametrize("retired, rc", [(40, 0), (12, 1)])
+def test_unbaselined_gate_fails_a_run_cut_short(tmp_path, monkeypatch, retired, rc):
+    import json
+    import sys
+
+    from models.demos.common.prefill.runners.ci import perf_gate, summarize_ci_run
+
+    monkeypatch.delenv("CI_FAILURE_RECORDS", raising=False)
+    summaries = tmp_path / "summaries"
+    monkeypatch.setenv("PREFILL_SUMMARIES", str(summaries))
+    logs = tmp_path / "ranklogs"
+    logs.mkdir()
+    (logs / "stderr").write_text(
+        "".join(
+            f"[producer] CHUNK_RETIRE slot=0 start={c * 2560} end={(c + 1) * 2560} first={begin:.3f} "
+            f"retire={end:.3f} warmup=0 acks=24\n"
+            for c, (begin, end, _) in enumerate(_packed_spans(retired, 4, 0.2, tail_s=0.2))
+        )
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["summarize_ci_run.py", "--ranklogs", str(logs), "--real-chunks", "40", "--chunk-size", "2560"]
+        + ["--pipeline-ranks", "8", "--chunks-per-forward", "4", "--summary-name", "run_sc4"],
+    )
+    summarize_ci_run.main()
+    table = tmp_path / "baselines.json"
+    table.write_text(json.dumps({"margin": {}, "baselines": {}}))
+    perf_json = summaries / "perf_json" / "run_sc4.json"
+    args = [str(perf_json), "--table", str(table), *"--model run --config sc4 --power 8kw --require 1".split()]
+    monkeypatch.setattr(sys, "argv", ["perf_gate.py", *args])
+    assert perf_gate.main() == rc
 
 
 def _packed_spans(num_chunks, chunks_per_forward, forward_s, tail_s):
@@ -126,13 +218,15 @@ def _pipeline_logs(
     bounded=False,
     ack_every=1,
     drain_ms=0.0,
+    tail_ms=(),
 ):
     """Runner and producer log lines of a pipeline whose stage k takes layer_ms[k][i] ms for its layer i.
 
     All forwards are queued at the start. A forward reaches stage k handoff_ms after stage k-1 finishes it; when
     bounded, stage k also waits for stage k+1 to take its previous forward. A stage acks every ack_every layers, or
     with batched_acks all at once, drain_ms apart. A forward in `split` acks the layers either side of
-    the stage 0/1 boundary in one message."""
+    the stage 0/1 boundary in one message. tail_ms: the last stage's auxiliary tail (an MTP level), one ack per entry
+    past the last trunk layer, each that many ms after the previous."""
     sizes = [len(costs) for costs in layer_ms]
     bounds = [sum(sizes[:k]) for k in range(len(sizes) + 1)]
     lines = [
@@ -155,6 +249,10 @@ def _pipeline_logs(
                     acks.append((bounds[k] + i + 1 - ((i % ack_every) + 1), bounds[k] + i + 1, t))
             if batched_acks:
                 acks += [(bounds[k] + i, bounds[k] + i + 1, t + i * drain_ms / 1000.0) for i in range(len(costs))]
+            if k == len(layer_ms) - 1:
+                for j, ms in enumerate(tail_ms):
+                    t += ms / 1000.0
+                    acks.append((bounds[-1] + j, bounds[-1] + j + 1, t))
             done[k] = t
             arrived = t + handoff_ms / 1000.0
         if f in split:
@@ -232,6 +330,32 @@ def test_stages_that_ack_together_have_no_chunk_time(tmp_path, monkeypatch):
     assert set(sidecar["chunk_time_curve_ms"]) == {None}
 
 
+# A [RING,RING] seam stage runs on two hosts, one rank each, both logging the stage's layers: it is one stage, timed
+# once (counting it per rank summed its work twice: GLM-5.3 SC4 [RING,RING] 1M chunk_time read 724 ms, not 492).
+@pytest.mark.parametrize("stage_field", [True, False])
+def test_a_stage_on_two_ranks_counts_once(tmp_path, stage_field):
+    from models.demos.common.prefill.runners.ci.summarize_ci_run import _setup_from_logs, _stage_ranges
+
+    logs = _pipeline_logs(tmp_path / "logs", _uniform([100.0, 120.0, 90.0], [12, 12, 9]))
+    log = logs / "log"
+    ranks = [(0, 0, 12), (1, 12, 24), (1, 12, 24), (2, 24, 33)]  # (stage, lo, hi): stage 1 on ranks 1 and 2
+    head = []
+    for r, (stage, lo, hi) in enumerate(ranks):
+        tag = f"stage={stage}/3 host_rank={int(r == 2)} " if stage_field else ""
+        head.append(
+            f"[1,{r}]<stdout>: [pp rank {r}/4] {tag}mesh=(4, 4) layers=[{lo}, {hi}) is_first={r == 0} "
+            f"is_last={r == 3} chunk_size=2560 forward_chunks=1 max_seq_len=1064960 num_users=55 sp=4 tp=4 "
+            "sp_axis=1 traced=1\n"
+        )
+    log.write_text("".join(head) + "".join(l for l in log.read_text().splitlines(True) if "[pp rank" not in l))
+    assert _stage_ranges(logs) == [(0, 12), (12, 24), (24, 33)]
+    rec = _measure(logs)
+    assert rec["chunk_time_ms"]["@100k"] == pytest.approx(310.0, abs=0.5)
+    assert rec["stage_ms"]["@100k"] == pytest.approx([100.0, 120.0, 90.0], abs=0.5)
+    assert "33 layers as 12+12+9" in _setup_from_logs(logs)
+    assert _setup_from_logs(logs).startswith("3 stages on 4 ranks x [4,4]")
+
+
 # Packed stage times are per chunk; a short final forward is divided by its own chunk count.
 def test_packed_stage_times_are_per_chunk(tmp_path):
     from models.demos.common.prefill.runners.ci.summarize_ci_run import _spans_from_logs, _stage_ranges, _stage_times
@@ -283,3 +407,71 @@ def test_scaling_report_shows_an_unmeasured_probe_as_missing_and_drops_an_unmeas
     assert [row[0] for row in rows] == ["throughput @1M"]
     unmeasured = {"chunk_time_ms": {"@1M": None}, "throughput_tok_s": {"@1M": 22788.0}}
     assert [row[0] for row in _rows(unmeasured, unmeasured)] == ["throughput @1M"]
+
+
+# The last stage's time covers its auxiliary tail (an MTP level acks once per decode level, past the last trunk
+# layer): trunk's last ack -> tail's last ack, once, however many tail acks.
+@pytest.mark.parametrize("tail_ms", [(), (6.0,), (2.0, 2.0, 2.0)])
+def test_the_last_stage_includes_its_auxiliary_tail_once(tmp_path, tail_ms):
+    rec = _measure(_pipeline_logs(tmp_path / "logs", _uniform([100.0, 90.0], [12, 9]), tail_ms=tail_ms))
+    assert rec["stage_ms"]["@100k"] == pytest.approx([100.0, 90.0 + sum(tail_ms)], abs=0.5)
+    assert rec["chunk_time_ms"]["@100k"] == pytest.approx(190.0 + sum(tail_ms), abs=0.5)
+
+
+# Packed: the tail is divided by the forward's chunks like the trunk, a short final forward by its own count.
+def test_a_packed_forward_divides_its_tail_by_its_chunks(tmp_path):
+    from models.demos.common.prefill.runners.ci.summarize_ci_run import _spans_from_logs, _stage_ranges, _stage_times
+
+    logs = _pipeline_logs(
+        tmp_path / "logs", _uniform([120.0, 100.0], [12, 12]), num_chunks=38, chunks_per_forward=4, tail_ms=(4.0, 4.0)
+    )
+    rec = _measure(logs, 38, 4)
+    assert rec["stage_ms"]["@95k"] == pytest.approx([30.0, 27.0], abs=0.2)
+    per_forward = _stage_times(_spans_from_logs(logs, 38), _stage_ranges(logs), 4)
+    assert per_forward[37][0] == pytest.approx([60.0, 54.0], abs=0.2)  # chunks 36 and 37
+
+
+# A last stage whose trunk acks as a batch stays unmeasured: the tail does not make it measurable.
+def test_a_tail_does_not_time_a_batch_acked_stage(tmp_path):
+    logs = _pipeline_logs(tmp_path / "logs", _uniform([120.0, 100.0], [12, 12]), batched_acks=True, tail_ms=(5.0,))
+    rec = _measure(logs)
+    assert math.isnan(rec["stage_ms"]["@100k"][-1])
+
+
+def _rank_lines(ranks, tags):
+    """Runner start-up lines for ranks [(stage, lo, hi)]; tags[r]: that rank's 'stage=s/n host_rank=h ' or ''."""
+    return "".join(
+        f"[1,{r}]<stdout>: [pp rank {r}/{len(ranks)}] {tags[r]}mesh=(4, 4) layers=[{lo}, {hi}) is_first={r == 0} "
+        f"is_last={r == len(ranks) - 1} chunk_size=2560 forward_chunks=1 max_seq_len=1064960 num_users=55 sp=4 "
+        "tp=4 sp_axis=1 traced=1\n"
+        for r, (_stage, lo, hi) in enumerate(ranks)
+    )
+
+
+# A stage split is trusted only when it is consistent: every rank line names its stage or none does, and every
+# declared stage has a rank.
+@pytest.mark.parametrize(
+    "tags, ok",
+    [
+        (
+            ["stage=0/3 host_rank=0 ", "stage=1/3 host_rank=0 ", "stage=1/3 host_rank=1 ", "stage=2/3 host_rank=0 "],
+            True,
+        ),
+        (["stage=0/3 host_rank=0 ", "", "stage=1/3 host_rank=1 ", "stage=2/3 host_rank=0 "], False),  # mixed
+        (
+            ["stage=0/4 host_rank=0 ", "stage=1/4 host_rank=0 ", "stage=1/4 host_rank=1 ", "stage=2/4 host_rank=0 "],
+            False,
+        ),
+        (
+            ["stage=0/3 host_rank=0 ", "stage=1/3 host_rank=0 ", "stage=1/4 host_rank=1 ", "stage=2/3 host_rank=0 "],
+            False,
+        ),
+    ],
+)
+def test_an_inconsistent_stage_split_is_not_trusted(tmp_path, tags, ok):
+    from models.demos.common.prefill.runners.ci.summarize_ci_run import _stage_ranges
+
+    (tmp_path / "logs").mkdir()
+    ranks = [(0, 0, 12), (1, 12, 24), (1, 12, 24), (2, 24, 33)]
+    (tmp_path / "logs" / "log").write_text(_rank_lines(ranks, tags))
+    assert _stage_ranges(tmp_path / "logs") == ([(0, 12), (12, 24), (24, 33)] if ok else [])

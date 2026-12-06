@@ -50,18 +50,18 @@ extern "C" __attribute__((noinline, used)) void reference_run_runtime_interfaces
         1 /*Last*/);
 }
 
-extern "C" __attribute__((noinline, used)) void run_runtime_address_modifier(const std::uint8_t address_modifier)
+extern "C" __attribute__((noinline, used)) void run_runtime_address_modifier(const hal::AddressModifier address_modifier)
 {
     pack::Packer0.transfer({.address_modifier = address_modifier, .dest_access = pack::DestAccess::Strided});
 }
 
-extern "C" __attribute__((noinline, used)) void reference_run_runtime_address_modifier(const std::uint8_t address_modifier)
+extern "C" __attribute__((noinline, used)) void reference_run_runtime_address_modifier(const hal::AddressModifier address_modifier)
 {
     TT_PACR(
         0 /*CfgContext*/,
         0 /*RowPadZero*/,
         1 /*DstAccessMode*/,
-        address_modifier,
+        static_cast<std::uint32_t>(address_modifier) /*AddrMode*/,
         0 /*AddrCntContext*/,
         0 /*ZeroWrite*/,
         0 /*ReadIntfSel*/,
@@ -76,7 +76,7 @@ extern "C" __attribute__((noinline, used)) void reference_run_runtime_address_mo
 extern "C" __attribute__((noinline, used)) std::uint32_t encode_runtime_row(const bool concat, const bool last)
 {
     return pack::Packer0.operation().transfer({
-        .address_modifier = 1,
+        .address_modifier = hal::AddressModifier::AddrMod1,
         .dest_access      = pack::DestAccess::Strided,
         .concatenation    = concat ? pack::Concatenation::Append : pack::Concatenation::NewRow,
         .boundary         = last ? pack::TileBoundary::Last : pack::TileBoundary::NotLast,
@@ -106,7 +106,7 @@ extern "C" __attribute__((noinline, used)) std::uint32_t reference_encode_runtim
 // Invalid runtime operands must trap before the instruction is issued; valid
 // boundaries must not trap.
 
-extern "C" void check_runtime_address_modifier(const std::uint8_t address_modifier)
+extern "C" void check_runtime_address_modifier(const hal::AddressModifier address_modifier)
 {
     pack::Packer0.transfer({.address_modifier = address_modifier});
 }
@@ -116,7 +116,7 @@ extern "C" void check_runtime_address_modifier(const std::uint8_t address_modifi
 
 extern "C" void reject_invalid_address_modifier()
 {
-    pack::Packer0.transfer({.address_modifier = 4});
+    pack::Packer0.transfer({.address_modifier = hal::AddressModifier::AddrMod4});
 }
 
 // ASSERT-LABEL: <reject_invalid_address_modifier>:
@@ -145,7 +145,7 @@ extern "C" void reject_unsupported_interfaces()
 
 extern "C" void accept_runtime_boundaries()
 {
-    pack::Packer0.transfer({.address_modifier = 3, .interfaces = pack::ReadInterfaces::Row1And3});
+    pack::Packer0.transfer({.address_modifier = hal::AddressModifier::AddrMod3, .interfaces = pack::ReadInterfaces::Row1And3});
     pack::Packer0.transfer({.interfaces = pack::ReadInterfaces::All, .boundary = pack::TileBoundary::Last});
 }
 

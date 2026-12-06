@@ -4,11 +4,10 @@
 
 """Quasar-native binary_ng: proof that the native factory ran, and that it computed the predicted answer.
 
-Routing is read from the inspector's kernels.yaml, which names the kernel SOURCES actually bound. That
-is the only observable that separates the two factories at this stage -- they are a mechanical copy of
-each other, so cycles, values and the active-core set are identical by construction. The native tests
-compare bits with the bf16 oracles; the fallback test uses the shared _run helper (golden + PCC floor +
-constant-output guard).
+On Quasar the native factory is the only factory of the default path: the Metal 2.0 factory is fenced, so a program
+that the native gate refuses raises. So an op that returns ran native, and the native tests check its output, not its
+route: they compare bits with the bf16 oracles. The Metal 2.0 factory runs only with TTNN_QSR_NATIVE=0;
+test_fallback_factory_is_engaged checks that, from the kernel sources in the inspector's kernels.yaml.
 
 The native factory is the default on Quasar, and TTNN_QSR_NATIVE=0 turns it off. The tests read that state
 from the environment rather than parametrize it: the program cache resolves the factory from a cached index, so
@@ -18,12 +17,12 @@ test_fallback_factory_is_engaged runs in a process with TTNN_QSR_NATIVE=0. Off Q
 Every TTNN_QSR_* tuning knob left unset takes the rule's value (resolve_native_config in
 binary_ng_utils.cpp): 4 compute threads; where the operands move over the NoC, a reader thread per compute
 thread and the writer threads that the 6 DM cores leave, and one of each where they are borrowed. The batch size is
-the max batch size, the tiles that a DST section holds: 8 on the FPU kernel, 4 on the SFPU kernel (2 in fp32). The
-DM kernels move one batch per barrier, in rings of two batches per thread, and the compute runs batches of that size
-where each compute thread owns one tile counter of each ring. Every compute batch is exact. The tests in this process
-use DRAM tensors. Each test predicts its output from its configuration: the tests in this process from the
-invocation's knobs, the arms from their own. A test that predicts wrong output is a strict expected failure, and it
-passes only on exactly the predicted wrong tiles.
+the max batch size, the tiles that a DST section holds: 8 on the FPU kernel, 4 on the SFPU kernel (2 in fp32) and 2 on
+its where branch. The DM kernels move one batch per barrier, in rings of two batches per thread, and the compute runs
+batches of that size where each compute thread owns one tile counter of each ring. Every compute batch is exact. The
+tests in this process use DRAM tensors unless a case names L1. Each test predicts its output from its
+configuration: the tests in this process from the invocation's knobs, the arms from their own. A test that predicts
+wrong output is a strict expected failure, and it passes only on exactly the predicted wrong tiles.
 """
 
 import json
@@ -38,11 +37,16 @@ import torch
 
 import ttnn
 from tests.ttnn.nightly.unit_tests.operations.experimental.quasar.binary_ng_quasar_test_utils import (
+    _ULP,
     _add_goldens,
+    _fpu_add_bf16,
+    _fpu_aligned_sum,
     _matches_none,
     _run,
+    _sfpu_square_bf16,
     bound_kernel_sources,
 )
+from tests.ttnn.utils_for_testing import assert_with_pcc
 from tt_py_test_utils_common.utility_functions import is_quasar
 
 # The benchmark shape: 32x40 tiles = 1280 tiles, ~40/core on the Quasar simulator's 8x4 worker grid.
@@ -211,22 +215,9 @@ def test_native_output_matches_the_prediction(device):
         raise _WrongOutput("32x40 tiles: wrong as predicted")
 
 
-@pytest.mark.skipif(not _native_enabled(), reason="native factory off: TTNN_QSR_NATIVE=0, or not Quasar")
-def test_native_factory_is_engaged(device):
-    """The benchmark add binds the three kernels_qsr sources and no kernels_dfb source.
-
-    Routing only: test_native_output_matches_the_prediction checks the values of the same add.
-    """
-    _add_returning_operands(device)
-    sources = bound_kernel_sources()
-    qsr = [s for s in sources if "kernels_qsr/" in s]
-    dfb = [s for s in sources if "kernels_dfb/" in s]
-    assert len(qsr) == 3, f"expected 3 kernels_qsr sources, got {qsr}"
-    assert dfb == [], f"native run still bound kernels_dfb sources: {dfb}"
-
-
 @pytest.mark.skipif(_native_enabled(), reason="negative control runs with TTNN_QSR_NATIVE=0")
 def test_fallback_factory_is_engaged(device):
+    """With TTNN_QSR_NATIVE=0 the Metal 2.0 factory runs the benchmark add: it binds the three kernels_dfb sources."""
     assert is_quasar() == (device.arch() == ttnn.device.Arch.QUASAR), "ttnn.get_arch_name() disagrees with the device"
     _run_benchmark_add(device)
     sources = bound_kernel_sources()
@@ -293,14 +284,14 @@ _NATIVE_ARMS = [(1, 1, 1), (4, 4, 2), (1, 4, 4), (4, 4, 1), (2, 4, 2), (2, 1, 2)
 # The child is a fixed script. Its parameters arrive as data in the environment (ARM_TILE_COUNTS, JSON),
 # never spliced into the source.
 _ARM_SRC = """
-import hashlib, json, os, pathlib, sys
+import hashlib, json, os, sys
 import torch, ttnn
 from tests.ttnn.nightly.unit_tests.operations.experimental.quasar.binary_ng_quasar_test_utils import (
     _add_goldens, _matches_none)
 
 TILE_COUNTS = json.loads(os.environ["ARM_TILE_COUNTS"])
 
-mismatches, failures = [], []
+mismatches = []
 device = ttnn.open_device(device_id=0)
 try:
     for tiles in TILE_COUNTS:
@@ -323,21 +314,12 @@ try:
 finally:
     ttnn.close_device(device)
 
-root = pathlib.Path(os.environ.get("TT_METAL_LOGS_PATH") or os.environ.get("TT_METAL_HOME") or os.getcwd())
-sources = [ln.split("source:", 1)[1].strip()
-           for ln in (root / "generated" / "inspector" / "kernels.yaml").read_text().splitlines()
-           if "source:" in ln]
-if [s for s in sources if "kernels_dfb/" in s]:
-    failures.append("fell back to kernels_dfb, so this arm proved nothing")
-if not [s for s in sources if "kernels_qsr/" in s]:
-    failures.append("bound no kernels_qsr sources")
-
-if failures or mismatches:
+if mismatches:
     print("FAIL")
-    for f in failures + mismatches:
-        print("  " + f)
-    # 2 means only the output is wrong: every op ran and routed as expected.
-    sys.exit(1 if failures else 2)
+    for m in mismatches:
+        print("  " + m)
+    # 2 means only the output is wrong: every op ran. A crash or a refusal exits 1.
+    sys.exit(2)
 print("OK over {} shapes".format(len(TILE_COUNTS)))
 """
 
@@ -356,9 +338,9 @@ def _run_arm(tile_counts, knobs, timeout):
 def _check_arm(p, what, expect_wrong=None):
     """Pass on exit 0, raise _WrongOutput on the predicted wrong output, and fail the test on anything else.
 
-    The arm scripts exit 2 only when every op completed and routed as expected and the output is wrong.
-    An expected-failure marker restricted to _WrongOutput therefore cannot hide a crash, a hang, a
-    refusal or a fallback. expect_wrong maps the label of each shape the prediction gets wrong to the
+    The arm scripts exit 2 only when every op completed, every check of its program passed and the output is
+    wrong. An expected-failure marker restricted to _WrongOutput therefore cannot hide a crash, a hang or a
+    refusal. expect_wrong maps the label of each shape the prediction gets wrong to the
     number of output tiles a modeled defect leaves wrong. Only exactly those counts raise
     _WrongOutput, so a new defect, or a shape that is wrong where the prediction is 0, fails the test.
     """
@@ -400,21 +382,8 @@ def _parent_prediction(tiles):
     "tiles", [pytest.param(t, marks=_expectation_marks(_parent_prediction(t))) for t in _RAGGED_TILE_COUNTS], ids=str
 )
 def test_native_uneven_tile_counts_match_the_prediction(device, tiles):
-    before = set(bound_kernel_sources())
     got, goldens = _add_one_row(device, tiles, seed=tiles)
-    wrong_as_predicted = _matches_prediction(got, goldens, _parent_prediction(tiles), f"{tiles} tiles")
-
-    # Without this the test is a false green: the shape could have been rejected by some OTHER gate
-    # condition, silently run the single-threaded fallback, and pass. Assert on THIS op's new bindings,
-    # not the whole file -- sources accumulate for the life of the process, so a sibling module that
-    # legitimately binds kernels_dfb (bcast, scalar, resnet_add) would otherwise fail this test for an
-    # unrelated reason when the directory runs together.
-    new_sources = [s for s in bound_kernel_sources() if s not in before]
-    assert [
-        s for s in new_sources if "kernels_qsr/" in s
-    ], f"{tiles} tiles bound no new native kernels (new bindings: {new_sources})"
-    assert [s for s in new_sources if "kernels_dfb/" in s] == [], f"{tiles} tiles fell back to kernels_dfb"
-    if wrong_as_predicted:
+    if _matches_prediction(got, goldens, _parent_prediction(tiles), f"{tiles} tiles"):
         raise _WrongOutput(f"{tiles} tiles: wrong as predicted")
 
 
@@ -542,7 +511,7 @@ def test_native_tiles_per_cycle_above_stride_one():
     """
     knobs = {"TTNN_QSR_TILES_PER_CYCLE": "8"}
     cases = [_anchored((f"l1_{t}", "l1", None, None, (32, t * 32)), None, "") for t in (288, 2080)]
-    p = _run_shard_arm([case[0] for case in cases], expect="qsr", timeout=900, knobs=knobs)
+    p = _run_shard_arm([case[0] for case in cases], timeout=900, knobs=knobs)
     _check_arm(p, "a compute batch of 8 on the L1 NoC path", expect_wrong=_expect_wrong(cases, knobs))
 
 
@@ -664,7 +633,7 @@ def test_native_knob_guards_refuse(arm):
     """
     _, knobs, message, *cases = arm
     if cases:
-        p = _run_shard_arm(cases[0], expect="qsr", timeout=300, knobs=knobs)
+        p = _run_shard_arm(cases[0], timeout=300, knobs=knobs)
     else:
         p = _run_arm([32], knobs=knobs, timeout=300)
     assert p.returncode != 0, f"{arm[0]}: the factory ran instead of refusing:\n{p.stdout}"
@@ -810,29 +779,27 @@ def _config_params(configs, cases):
 # borrows from L1, and whether its reader skips pad slots. The child checks it on an entry's first run, as it checks
 # "modes", from the JIT files of the one binary_ng reader and writer. No JIT file records the shard width or the stride.
 
-# Same shape as _ARM_SRC: a fixed child script, parameters as JSON in the environment. ARM_EXPECT names the factory
-# every op in the child must have bound: "qsr" for native, "dfb" for the fallback. The strategy "l1" or "dram" places a
-# tensor interleaved, and then the shard shape and range are None. The strategies "dram_height", "dram_width" and
-# "dram_block" shard it over all DRAM banks, and then the range is None. A shard entry may carry a sixth element, a dict
-# of options: "out" gives the output its own placement (otherwise it takes the inputs'), "b" does the same for b,
+# Same shape as _ARM_SRC: a fixed child script, parameters as JSON in the environment. The strategy "l1" or "dram"
+# places a tensor interleaved, and then the shard shape and range are None. The strategies "dram_height", "dram_width"
+# and "dram_block" shard it over all DRAM banks, and then the range is None. A shard entry may carry a sixth element, a
+# dict of options: "out" gives the output its own placement (otherwise it takes the inputs'), "b" does the same for b,
 # "output_tensor" supplies a preallocated output with its own placement, "in_place" adds b into a with add_, "grid" (x0,
 # y0, x1, y1) runs the op on that sub-core grid, "op" runs "subtract", "multiply", "divide", "maximum", "minimum" or
 # "multiply_fast" (multiply in fast and approximate mode) instead of add, "dtype": "float32" runs it on fp32 operands
 # and output (with "op" add, subtract, multiply, divide, maximum or minimum, and "act" None, "lhs", "rhs" or "relu"),
 # and "act" chains SQUARE on a ("lhs"), on b ("rhs"), on both ("both") or on the result ("post"), a lone RELU on the
-# result ("relu"), RELU on a ("relu_lhs"), or SQUARE on a and RELU on the result ("relu_chain"). "out" may also be
-# None, so that the op derives the output's memory config, or
-# "height_specless", an L1 height-sharded config without a shard spec, which the op completes; then "resolved_out" names
-# the placement the output must take. A placement in an option may add a fourth element, "col", for column-major shard
-# order. For a broadcast, "a_shape" and "b_shape" give a or b its own shape, and the entry's shape is the output's;
-# "modes" lists the [A_MODE, B_MODE, A_OUTER_BCAST, B_OUTER_BCAST] that the op's compute kernel must be built with,
-# all 0 for a dense program, read from the kernel's JIT defines. "scalar" runs tensor-scalar: b is that Python float,
-# which reaches the kernel in the operands' format. It takes no "maximum" or "minimum": the op sends a scalar to those
-# through the unary clamp, never to binary_ng. An entry's tensors stay alive until the last later entry that
-# repeats its spec has run, so the repeat lands at new addresses and must hit the program cache; the other entries'
-# tensors are freed, so that many cases fit in L1 one after another. With ARM_EXPECT_NEOS or ARM_EXPECT_DMS (and the
-# device profiler on), every cluster must show that many Neos running the compute, or DM cores running a reader or
-# writer thread; ARM_EXPECT_CORES names how many clusters must report.
+# result ("relu"), RELU on a ("relu_lhs"), or SQUARE on a and RELU on the result ("relu_chain"). "out" may also be None,
+# so that the op derives the output's memory config, or "height_specless", an L1 height-sharded config without a shard
+# spec, which the op completes; then "resolved_out" names the placement the output must take. A placement in an option
+# may add a fourth element, "col", for column-major shard order. For a broadcast, "a_shape" and "b_shape" give a or b
+# its own shape, and the entry's shape is the output's; "modes" lists the [A_MODE, B_MODE, A_OUTER_BCAST, B_OUTER_BCAST]
+# that the op's compute kernel must be built with, all 0 for a dense program, read from the kernel's JIT defines.
+# "scalar" runs tensor-scalar: b is that Python float, which reaches the kernel in the operands' format. It takes no
+# "maximum" or "minimum": the op sends a scalar to those through the unary clamp, never to binary_ng. An entry's tensors
+# stay alive until the last later entry that repeats its spec has run, so the repeat lands at new addresses and must hit
+# the program cache; the other entries' tensors are freed, so that many cases fit in L1 one after another. With
+# ARM_EXPECT_NEOS or ARM_EXPECT_DMS (and the device profiler on), every cluster must show that many Neos running the
+# compute, or DM cores running a reader or writer thread; ARM_EXPECT_CORES names how many clusters must report.
 _SHARD_ARM_SRC = """
 import collections, csv, json, os, pathlib, sys
 import torch, ttnn
@@ -840,7 +807,6 @@ from tests.ttnn.nightly.unit_tests.operations.experimental.quasar.binary_ng_quas
     _FPU_ADD_ROUNDINGS, _ULP, _matches_none, _truncate_to_bf16)
 
 SHARDS = json.loads(os.environ["ARM_SHARDS"])
-EXPECT = os.environ["ARM_EXPECT"]
 EXPECT_NEOS = int(os.environ.get("ARM_EXPECT_NEOS", "0"))
 EXPECT_DMS = int(os.environ.get("ARM_EXPECT_DMS", "0"))
 EXPECT_CORES = int(os.environ.get("ARM_EXPECT_CORES", "0"))
@@ -1071,19 +1037,6 @@ try:
 finally:
     ttnn.close_device(device)
 
-sources = [ln.split("source:", 1)[1].strip()
-           for ln in (root / "generated" / "inspector" / "kernels.yaml").read_text().splitlines()
-           if "source:" in ln]
-# Every binary_ng kernel tree counts, so a kernel source from any tree but kernels_qsr/ and kernels_dfb/
-# fails the check.
-binary_ng = [s for s in sources if "/binary_ng/device/kernels" in s]
-qsr = [s for s in binary_ng if "kernels_qsr/" in s]
-dfb = [s for s in binary_ng if "kernels_dfb/" in s]
-other = len(binary_ng) - len(qsr) - len(dfb)
-if EXPECT == "qsr" and (dfb or other or not qsr):
-    failures.append("expected every op on kernels_qsr, bound qsr={} dfb={} other={}".format(len(qsr), len(dfb), other))
-if EXPECT == "dfb" and (qsr or other or not dfb):
-    failures.append("expected every op on kernels_dfb, bound qsr={} dfb={} other={}".format(len(qsr), len(dfb), other))
 if EXPECT_NEOS or EXPECT_DMS:
     # A Neo ran the compute on a core when one of its TRISCs recorded a kernel zone there, and a DM core
     # ran a reader or writer thread when it recorded one.
@@ -1109,7 +1062,7 @@ if failures or mismatches:
     print("FAIL")
     for f in failures + mismatches:
         print("  " + f)
-    # 2 means only the output is wrong: every op ran and routed as expected.
+    # 2 means only the output is wrong: every op ran, and every check of its program passed.
     sys.exit(1 if failures else 2)
 print("OK over {} shards".format(len(SHARDS)))
 """
@@ -1123,7 +1076,7 @@ def _with_walk(entry, c):
     return (*entry[:5], {**opts, "walk": entry[5]["walks"][c]})
 
 
-def _run_shard_arm(shards, expect, timeout, knobs=None):
+def _run_shard_arm(shards, timeout, knobs=None):
     """Run one configuration of _SHARD_ARM_SRC in its own process.
 
     Inherited TTNN_QSR_* variables are stripped, as in _run_arm, so the arm runs exactly `knobs` and the
@@ -1144,7 +1097,6 @@ def _run_shard_arm(shards, expect, timeout, knobs=None):
         {
             "TTNN_QSR_NATIVE": "1",
             "ARM_SHARDS": json.dumps(list(shards)),
-            "ARM_EXPECT": expect,
             **(knobs or {}),
         }
     )
@@ -1167,7 +1119,7 @@ def test_native_borrowed_shards_match_the_prediction(name, knobs):
     A wrong credit count hangs into the timeout, credits on the wrong counter fail the bit comparison,
     and a cached program that keeps the first call's shard addresses fails the repeat.
     """
-    p = _run_shard_arm(_BORROWED_SHARDS, expect="qsr", timeout=900, knobs=knobs)
+    p = _run_shard_arm(_BORROWED_SHARDS, timeout=900, knobs=knobs)
     _check_arm(p, f"borrowed shards, {name}", expect_wrong=_expect_wrong(_BORROWED_SHARD_CASES, knobs))
 
 
@@ -1179,7 +1131,7 @@ def test_native_borrowed_uneven_shards_are_bit_exact(name, knobs):
     Every role processes the full shard's tile count. Roles that disagree on a boundary cluster's count
     hang into the timeout.
     """
-    p = _run_shard_arm(_UNEVEN_SHARDS, expect="qsr", timeout=900, knobs=knobs)
+    p = _run_shard_arm(_UNEVEN_SHARDS, timeout=900, knobs=knobs)
     _check_arm(p, f"uneven shards, {name}")
 
 
@@ -1193,7 +1145,7 @@ def test_native_borrowed_indivisible_shards_stay_native(name, knobs):
     rings. At 1,1,1 every shard divides, and 9 and 10 tiles leave a remainder after one compute batch of 8. At
     the rule, height_67 runs two full batches of 8 in each compute thread before its tail block.
     """
-    p = _run_shard_arm(_SMALL_SHARDS, expect="qsr", timeout=900, knobs=knobs)
+    p = _run_shard_arm(_SMALL_SHARDS, timeout=900, knobs=knobs)
     _check_arm(p, f"indivisible shards, {name}")
 
 
@@ -1205,11 +1157,10 @@ def test_native_borrowed_indivisible_shards_use_every_compute_thread(shard):
     The rule's compute count is 4. The borrowed part keeps the largest multiple of 4, which is none below 4
     tiles, and the leftover tiles go through owned rings of one entry per compute thread. A factory that
     drops to fewer compute threads instead fails the Neo count, which the child reads from the device
-    profiler; wrong output or a fallback fails as usual.
+    profiler; wrong output fails as usual.
     """
     p = _run_shard_arm(
         [shard],
-        expect="qsr",
         timeout=900,
         knobs={**_PROFILED_BATCH_1, "TT_METAL_DEVICE_PROFILER": "1", "ARM_EXPECT_NEOS": "4"},
     )
@@ -1227,7 +1178,6 @@ def test_native_borrowed_mismatched_output_borrows_only_the_inputs():
     """
     p = _run_shard_arm(
         _MISMATCHED_SHARDS,
-        expect="qsr",
         timeout=900,
         knobs={
             **_PROFILED_BATCH_1,
@@ -1255,7 +1205,7 @@ def test_native_borrowed_tiles_per_cycle_above_stride_one():
     compute batch of 8, and its output is exact: the binary unpack steps a batch by the ring stride (#61774).
     """
     knobs = {"TTNN_QSR_TILES_PER_CYCLE": "8"}
-    p = _run_shard_arm(_BATCHED_BORROWED_SHARDS, expect="qsr", timeout=900, knobs=knobs)
+    p = _run_shard_arm(_BATCHED_BORROWED_SHARDS, timeout=900, knobs=knobs)
     _check_arm(
         p, "a compute batch of 8 on a borrowed shard", expect_wrong=_expect_wrong(_BATCHED_BORROWED_CASES, knobs)
     )
@@ -1330,9 +1280,7 @@ def test_native_l1_interleaved_is_bit_exact(name, knobs):
     Credits on the wrong counter or a slice read at the wrong offset fail the bit comparison, and a cached
     program that keeps the first call's slice addresses fails the repeat.
     """
-    p = _run_shard_arm(
-        _L1_INTERLEAVED + _L1_INTERLEAVED_NOC + _L1_INTERLEAVED_PARTIAL, expect="qsr", timeout=900, knobs=knobs
-    )
+    p = _run_shard_arm(_L1_INTERLEAVED + _L1_INTERLEAVED_NOC + _L1_INTERLEAVED_PARTIAL, timeout=900, knobs=knobs)
     _check_arm(p, f"L1-interleaved, {name}")
 
 
@@ -1344,7 +1292,7 @@ def test_native_l1_interleaved_matches_the_rule_prediction(name, knobs):
     The rule runs the FPU kernel at a compute batch of 8 at ring stride 4, which is exact. The NoC cases
     split their tiles over the worker clusters as usual.
     """
-    p = _run_shard_arm([case[0] for case in _L1_INTERLEAVED_RULE_CASES], expect="qsr", timeout=900, knobs=knobs)
+    p = _run_shard_arm([case[0] for case in _L1_INTERLEAVED_RULE_CASES], timeout=900, knobs=knobs)
     _check_arm(p, f"L1-interleaved, {name}", expect_wrong=_expect_wrong(_L1_INTERLEAVED_RULE_CASES, knobs))
 
 
@@ -1355,13 +1303,12 @@ def test_native_l1_interleaved_borrows_in_place(case, cores, threads):
     """L1-interleaved operands whose tile count per cluster divides by 4 must be borrowed, and run 1,4,1, with
     no thread knob set or with 4,4,2 set.
 
-    The borrowed and the NoC path bind the same kernel sources, so the routing check cannot tell them
-    apart. The thread counts can: a borrowed program runs one reader and one writer thread whatever is set,
-    and the NoC path runs four and two. The child reads the DM cores and the Neos from the device profiler.
+    The borrowed and the NoC path bind the same kernel sources, so the sources cannot tell them apart. The
+    thread counts can: a borrowed program runs one reader and one writer thread whatever is set, and the NoC
+    path runs four and two. The child reads the DM cores and the Neos from the device profiler.
     """
     p = _run_shard_arm(
         [case],
-        expect="qsr",
         timeout=900,
         knobs={
             **(_threads(4, 4, 2) if threads == "R4C4W2" else {}),
@@ -1387,7 +1334,6 @@ def test_native_l1_interleaved_keeps_the_noc_path(case, cores):
     """
     p = _run_shard_arm(
         [case],
-        expect="qsr",
         timeout=900,
         knobs={
             **_PROFILED_BATCH_1,
@@ -1418,7 +1364,6 @@ def test_native_l1_interleaved_borrows_beside_dram(case, dms, cores):
     """
     p = _run_shard_arm(
         [case],
-        expect="qsr",
         timeout=900,
         knobs={
             **_PROFILED_BATCH_1,
@@ -1506,7 +1451,7 @@ def test_native_dram_sharded_matches_the_prediction(name, knobs):
     A page read from the wrong bank or offset fails the bit comparison, and a cached program that keeps the
     first call's addresses fails the repeat.
     """
-    p = _run_shard_arm(_DRAM_SHARDED, expect="qsr", timeout=900, knobs=knobs)
+    p = _run_shard_arm(_DRAM_SHARDED, timeout=900, knobs=knobs)
     _check_arm(p, f"DRAM-sharded, {name}", expect_wrong=_expect_wrong(_DRAM_SHARDED_CASES, knobs))
 
 
@@ -1528,7 +1473,6 @@ def test_native_dram_sharded_spreads_over_the_worker_grid(case):
     """
     p = _run_shard_arm(
         [case],
-        expect="qsr",
         timeout=900,
         knobs={
             **_PROFILED_BATCH_1,
@@ -1820,11 +1764,11 @@ _MIXED_CONFIGS = {
 def test_native_mixed_layouts_match_the_prediction(name, knobs):
     """Every mix of placements must run native and give the predicted output.
 
-    The fallback binds kernels_dfb, so a refusing gate fails the routing check. A tile read or written in
+    A refusing gate makes the op raise, which fails the arm. A tile read or written in
     the wrong order, or a borrowed ring paired with a NoC ring of another size in the wrong order, fails the
     comparison, which is exact. A cached program that keeps the first call's addresses fails the repeat.
     """
-    p = _run_shard_arm([case[0] for case in _MIXED_CASES], expect="qsr", timeout=1800, knobs=knobs)
+    p = _run_shard_arm([case[0] for case in _MIXED_CASES], timeout=1800, knobs=knobs)
     _check_arm(p, f"mixed layouts, {name}", expect_wrong=_expect_wrong(_MIXED_CASES, knobs))
 
 
@@ -1874,7 +1818,7 @@ def test_native_other_ops_match_the_prediction(name, knobs):
     """subtract, multiply and divide must run native in every kind of mix, and maximum and minimum in two of them, and
     give the predicted output, exactly as each kernel rounds (OPS in _SHARD_ARM_SRC), so a wrong op define or DST slot
     fails."""
-    p = _run_shard_arm([case[0] for case in _OP_CASES], expect="qsr", timeout=1800, knobs=knobs)
+    p = _run_shard_arm([case[0] for case in _OP_CASES], timeout=1800, knobs=knobs)
     _check_arm(
         p, f"subtract, multiply, divide, maximum and minimum, {name}", expect_wrong=_expect_wrong(_OP_CASES, knobs)
     )
@@ -1896,7 +1840,7 @@ _OP_TAIL_SHARDS = [
 def test_native_other_ops_on_the_tail_rings_are_bit_exact(name, knobs):
     """subtract, multiply and divide must stay native and exact where a shard's last tiles go through the tail
     rings."""
-    p = _run_shard_arm(_OP_TAIL_SHARDS, expect="qsr", timeout=900, knobs=knobs)
+    p = _run_shard_arm(_OP_TAIL_SHARDS, timeout=900, knobs=knobs)
     _check_arm(p, f"subtract, multiply and divide on the tail rings, {name}")
 
 
@@ -1955,7 +1899,7 @@ def test_native_activations_match_the_prediction(name, knobs):
     the rounded result. A self-loop ring too small for its compute threads fails the program, and a tail ring
     beside an activation fails to compile.
     """
-    p = _run_shard_arm([case[0] for case in _ACT_CASES], expect="qsr", timeout=1800, knobs=knobs)
+    p = _run_shard_arm([case[0] for case in _ACT_CASES], timeout=1800, knobs=knobs)
     _check_arm(p, f"activations, {name}", expect_wrong=_expect_wrong(_ACT_CASES, knobs))
 
 
@@ -2007,7 +1951,7 @@ def test_native_fp32_ops_match_the_prediction(name, knobs):
     The oracle is torch's fp32 result, within _ULP. A batch larger than a
     32-bit DST section holds overwrites the section the packer reads.
     """
-    p = _run_shard_arm([case[0] for case in _FP32_CASES], expect="qsr", timeout=1800, knobs=knobs)
+    p = _run_shard_arm([case[0] for case in _FP32_CASES], timeout=1800, knobs=knobs)
     _check_arm(p, f"fp32 ops, {name}", expect_wrong=_expect_wrong(_FP32_CASES, knobs))
 
 
@@ -2015,7 +1959,7 @@ def test_native_fp32_ops_match_the_prediction(name, knobs):
 @pytest.mark.parametrize("name, knobs", list(_FP32_TAIL_CONFIGS.items()), ids=list(_FP32_TAIL_CONFIGS))
 def test_native_fp32_on_the_tail_rings_match_the_oracle(name, knobs):
     """fp32 ops must stay native and match the fp32 oracle where a shard's last tiles go through the tail rings."""
-    p = _run_shard_arm(_FP32_TAIL_SHARDS, expect="qsr", timeout=900, knobs=knobs)
+    p = _run_shard_arm(_FP32_TAIL_SHARDS, timeout=900, knobs=knobs)
     _check_arm(p, f"fp32 ops on the tail rings, {name}")
 
 
@@ -2023,7 +1967,7 @@ def test_native_fp32_on_the_tail_rings_match_the_oracle(name, knobs):
 @pytest.mark.parametrize("name, knobs", _config_params(_ACT_CONFIGS, _FP32_ACT_CASES))
 def test_native_fp32_activations_match_the_prediction(name, knobs):
     """Activations on fp32 operands must run native and give the predicted output."""
-    p = _run_shard_arm([case[0] for case in _FP32_ACT_CASES], expect="qsr", timeout=1800, knobs=knobs)
+    p = _run_shard_arm([case[0] for case in _FP32_ACT_CASES], timeout=1800, knobs=knobs)
     _check_arm(p, f"fp32 activations, {name}", expect_wrong=_expect_wrong(_FP32_ACT_CASES, knobs))
 
 
@@ -2282,7 +2226,7 @@ def test_native_outer_broadcast_matches_the_oracle(name, knobs):
     A wrong stride or a cursor that drifts reads another tile and fails the exact comparison. A broadcast operand that
     the anchor borrowed for its memory config would read its own shards in place of the output's tiles.
     """
-    p = _run_shard_arm(_OUTER + _OUTER_FP32, expect="qsr", timeout=1800, knobs=knobs)
+    p = _run_shard_arm(_OUTER + _OUTER_FP32, timeout=1800, knobs=knobs)
     _check_arm(p, f"outer-dim broadcast, {name}")
 
 
@@ -2448,7 +2392,7 @@ def test_native_row_broadcast_matches_the_oracle(name, knobs):
     An expansion that missed a tile, a staging ring read at the wrong index, or an init left over from the expansion
     gives the binary op another row, and fails the exact comparison.
     """
-    p = _run_shard_arm(_ROW, expect="qsr", timeout=1800, knobs=knobs)
+    p = _run_shard_arm(_ROW, timeout=1800, knobs=knobs)
     _check_arm(p, f"row broadcast, {name}")
 
 
@@ -2732,7 +2676,7 @@ def test_native_held_broadcast_matches_the_oracle(name, knobs):
     the binary op another row or slab, and fails the exact comparison. A pad slot beside a held operand would hide a
     change; the uneven shard must take the NoC path and stay exact.
     """
-    p = _run_shard_arm(_HELD, expect="qsr", timeout=1800, knobs=knobs)
+    p = _run_shard_arm(_HELD, timeout=1800, knobs=knobs)
     _check_arm(p, f"held broadcast, {name}")
 
 
@@ -2744,7 +2688,7 @@ def test_native_value_broadcast_matches_the_oracle(name, knobs):
     A fill that the compute cannot see, an entry popped early, or a Neo with no tiles that skips its entry gives
     stale data or hangs.
     """
-    p = _run_shard_arm(_VALUE + _VALUE_FP32, expect="qsr", timeout=1800, knobs=knobs)
+    p = _run_shard_arm(_VALUE + _VALUE_FP32, timeout=1800, knobs=knobs)
     _check_arm(p, f"value broadcast, {name}")
 
 
@@ -2852,7 +2796,7 @@ _MIXED_BCAST = [
 @pytest.mark.parametrize("name, knobs", list(_PAIRING_CONFIGS.items()), ids=list(_PAIRING_CONFIGS))
 def test_native_mixed_broadcast_matches_the_oracle(name, knobs):
     """Both mixes must run native on both kernels, with a ROW operand beside a held one, and give the oracle's bits."""
-    p = _run_shard_arm(_MIXED_BCAST, expect="qsr", timeout=1800, knobs=knobs)
+    p = _run_shard_arm(_MIXED_BCAST, timeout=1800, knobs=knobs)
     _check_arm(p, f"mixed broadcast, {name}")
 
 
@@ -2921,7 +2865,7 @@ _SCALAR_OP = (
 @pytest.mark.parametrize("name, knobs", list(_BCAST_CONFIGS.items()), ids=list(_BCAST_CONFIGS))
 def test_native_tensor_scalar_matches_the_oracle(name, knobs):
     """Tensor-scalar must run native, in bf16 and fp32, with the reader's fill, and give the oracle's bits."""
-    p = _run_shard_arm(_SCALAR_OP, expect="qsr", timeout=1800, knobs=knobs)
+    p = _run_shard_arm(_SCALAR_OP, timeout=1800, knobs=knobs)
     _check_arm(p, f"tensor-scalar, {name}")
 
 
@@ -3127,7 +3071,7 @@ def test_native_filled_broadcast_matches_the_oracle(name, knobs):
     A missed fill leaves one row, column or element of the tile, and a fill that the compute cannot see leaves the
     bytes that the NoC wrote: either fails the exact comparison.
     """
-    p = _run_shard_arm(_FILLED, expect="qsr", timeout=1800, knobs=knobs)
+    p = _run_shard_arm(_FILLED, timeout=1800, knobs=knobs)
     _check_arm(p, f"filled broadcast, {name}")
 
 
@@ -3201,7 +3145,6 @@ def test_native_mixed_layouts_route_by_the_anchor(case, dms, cores):
     """
     p = _run_shard_arm(
         [case],
-        expect="qsr",
         timeout=900,
         knobs={
             **_PROFILED_BATCH_1,
@@ -3229,7 +3172,6 @@ def test_native_rule_follows_a_set_compute_count():
     """
     p = _run_shard_arm(
         [_DRAM_128],
-        expect="qsr",
         timeout=900,
         knobs={
             "TTNN_QSR_COMPUTE_THREADS": "2",
@@ -3244,9 +3186,10 @@ def test_native_rule_follows_a_set_compute_count():
 
 
 # Each case: the knobs, and the values each part of the settings line must name with their sources. Every case's
-# output must be exact. The line has five parts: every operand over the NoC, the output borrowed beside an input
-# that moves, the inputs borrowed beside an output that moves, all of them borrowed, and the SFPU kernel over the
-# NoC. With no knob set, the rule runs the FPU kernel at 8 and the SFPU kernel at 4 and 2, at every ring stride.
+# output must be exact. The line has six parts: every operand over the NoC, the output borrowed beside an input
+# that moves, the inputs borrowed beside an output that moves, all of them borrowed, the SFPU kernel over the NoC,
+# and its where branch over the NoC. Each case checks all six. With no knob set, the rule runs the FPU kernel at 8,
+# the SFPU kernel at 4 and 2, and its where branch at 2 (3 DST slots per tile), at every ring stride.
 # C = 1 alone gives 1,1,1 by the rule. R = 2 beside C = 1 makes each compute thread own two tile counters of the
 # input rings, so the rule's compute batch drops to 1 where the inputs move.
 _NOC_SHAPE = "the operands move over the NoC"
@@ -3254,6 +3197,7 @@ _OUTPUT_SHAPE = "the output is borrowed and an input moves"
 _INPUTS_SHAPE = "the inputs are borrowed and the output moves"
 _ALL_SHAPE = "all of them are borrowed"
 _SFPU_SHAPE = "the SFPU kernel runs over the NoC"
+_WHERE_BRANCH_SHAPE = "the where branch of the SFPU kernel runs over the NoC"
 _LOG_CASES = {
     "W1-n1": (
         {"TTNN_QSR_WRITER_THREADS": "1", **_COMPUTE_BATCH_1},
@@ -3273,6 +3217,7 @@ _LOG_CASES = {
                 "tiles_per_cycle=1 (TTNN_QSR_TILES_PER_CYCLE) in a 16-bit DST",
                 "tiles_per_cycle=1 (TTNN_QSR_TILES_PER_CYCLE) in a 32-bit DST",
             ],
+            _WHERE_BRANCH_SHAPE: ["tiles_per_cycle=1 (TTNN_QSR_TILES_PER_CYCLE)"],
         },
     ),
     "rule": (
@@ -3293,6 +3238,7 @@ _LOG_CASES = {
                 "entries_per_thread=8 (rule) dm_batch=4 (rule) tiles_per_cycle=4 (rule) in a 16-bit DST",
                 "entries_per_thread=4 (rule) dm_batch=2 (rule) tiles_per_cycle=2 (rule) in a 32-bit DST",
             ],
+            _WHERE_BRANCH_SHAPE: ["entries_per_thread=4 (rule) dm_batch=2 (rule) tiles_per_cycle=2 (rule)"],
         },
     ),
     "C1": (
@@ -3303,6 +3249,7 @@ _LOG_CASES = {
             _INPUTS_SHAPE: ["R=1 W=1 (rule) tiles_per_cycle=8 (rule)"],
             _ALL_SHAPE: ["R=1 W=1 tiles_per_cycle=8 (rule)"],
             _SFPU_SHAPE: ["tiles_per_cycle=4 (rule) in a 16-bit DST", "tiles_per_cycle=2 (rule) in a 32-bit DST"],
+            _WHERE_BRANCH_SHAPE: ["tiles_per_cycle=2 (rule)"],
         },
     ),
     "R2C1": (
@@ -3318,6 +3265,7 @@ _LOG_CASES = {
             _INPUTS_SHAPE: ["R=1 W=1 (rule) tiles_per_cycle=8 (rule)"],
             _ALL_SHAPE: ["R=1 W=1 tiles_per_cycle=8 (rule)"],
             _SFPU_SHAPE: ["tiles_per_cycle=1 (rule) in a 16-bit DST", "tiles_per_cycle=1 (rule) in a 32-bit DST"],
+            _WHERE_BRANCH_SHAPE: ["tiles_per_cycle=1 (rule)"],
         },
     ),
 }
@@ -3344,51 +3292,60 @@ def test_native_tuning_log_names_each_source(name):
     assert not missing, f"the native settings line lacks {missing}:\n{line}"
 
 
+def _check_refused(p, what):
+    """The arm raised the "not supported" error: the native gate refused its op, and no other factory took it."""
+    assert p.returncode not in (0, 2), f"{what}: the op ran, the gate should refuse it\n{p.stdout}"
+    assert re.search(
+        _NOT_SUPPORTED, p.stdout + p.stderr
+    ), f"{what} failed for another reason:\n{p.stdout}\n{p.stderr[-2000:]}"
+
+
 @pytest.mark.skipif(not _native_enabled(), reason="native factory off: TTNN_QSR_NATIVE=0, or not Quasar")
-def test_native_illegal_thread_knobs_fall_back():
-    """Set thread counts that break a ring's STRIDED ratio must send the op to the fallback factory.
+def test_native_illegal_thread_knobs_raise():
+    """Set thread counts that break a ring's STRIDED ratio make the native gate refuse the op, and the op raises.
 
     R = 3 beside C = 4 gives the input rings max(R, C) % min(R, C) = 1, which the DFB host refuses. The gate
-    checks the ratio on the NoC path's counts, so the op runs on the Metal 2.0 factory, and runs right.
+    checks the ratio on the NoC path's counts. On Quasar no other factory takes the op.
     """
-    p = _run_shard_arm([_DRAM_128], expect="dfb", timeout=900, knobs=_threads(3, 4, 2))
-    _check_arm(p, "R=3 beside C=4")
+    p = _run_shard_arm([_DRAM_128], timeout=900, knobs=_threads(3, 4, 2))
+    _check_refused(p, "R=3 beside C=4")
 
 
 @pytest.mark.skipif(not _native_enabled(), reason="native factory off: TTNN_QSR_NATIVE=0, or not Quasar")
-def test_native_col_operand_with_more_readers_than_computes_falls_back():
-    """A COL operand beside more reader than compute threads must send the op to the fallback factory.
+def test_native_col_operand_with_more_readers_than_computes_raises():
+    """A COL operand beside more reader than compute threads makes the native gate refuse the op, and the op raises.
 
     A held operand needs each compute thread to own one tile counter of its input ring, so R = 4 beside C = 2 fails the
-    gate's R <= C check, and the bf16 op runs on the Metal 2.0 factory, and runs right. The same shape with a full b
-    stays native at those knobs, so only the COL operand's program leaves the native factory. The COL entry drops its
-    modes and its walk, which the fallback's kernels do not define.
+    gate's R <= C check. The same shape with a full b stays native at those knobs, so only the COL operand's program
+    is refused.
     """
     col_b = next(entry for entry in _HELD if entry[0] == "col_b")
     col = (*col_b[:5], {key: value for key, value in col_b[5].items() if key not in ("modes", "walk")})
     dense = ("col_b_dense", *col_b[1:5])
     knobs = _threads(4, 2, 2)
-    p = _run_shard_arm([col], expect="dfb", timeout=900, knobs=knobs)
-    _check_arm(p, "a COL operand at R=4 beside C=2")
-    p = _run_shard_arm([dense], expect="qsr", timeout=900, knobs=knobs)
+    p = _run_shard_arm([col], timeout=900, knobs=knobs)
+    _check_refused(p, "a COL operand at R=4 beside C=2")
+    p = _run_shard_arm([dense], timeout=900, knobs=knobs)
     _check_arm(p, "a full b at R=4 beside C=2")
 
 
 @pytest.mark.skipif(not _native_enabled(), reason="native factory off: TTNN_QSR_NATIVE=0, or not Quasar")
-def test_native_value_and_scalar_with_more_readers_than_computes_fall_back():
-    """A VALUE b or a scalar beside more reader than compute threads must send the op to the fallback factory.
+def test_native_value_and_scalar_with_more_readers_than_computes_raise():
+    """A VALUE b or a scalar beside more reader than compute threads makes the native gate refuse the op, and the op
+    raises.
 
     A VALUE operand needs each compute thread to own one tile counter of its input ring, as a held operand does, and a
-    scalar runs as VALUE. So R = 4 beside C = 2 fails the gate's R <= C check, and each op runs on the Metal 2.0
-    factory, and runs right. The entries drop their modes and their walk, which the fallback's kernels do not define.
+    scalar runs as VALUE. So R = 4 beside C = 2 fails the gate's R <= C check. Each entry runs in its own arm, because
+    the first refusal ends an arm.
     """
     picked = [
         next(entry for entry in _VALUE if entry[0] == "value_b"),
         next(entry for entry in _SCALAR_OP if entry[0] == "scalar/add"),
     ]
-    entries = [(*entry[:5], {k: v for k, v in entry[5].items() if k not in ("modes", "walk")}) for entry in picked]
-    p = _run_shard_arm(entries, expect="dfb", timeout=900, knobs=_threads(4, 2, 2))
-    _check_arm(p, "a VALUE b and a scalar at R=4 beside C=2")
+    for entry in picked:
+        trimmed = (*entry[:5], {k: v for k, v in entry[5].items() if k not in ("modes", "walk")})
+        p = _run_shard_arm([trimmed], timeout=900, knobs=_threads(4, 2, 2))
+        _check_refused(p, f"{entry[0]} at R=4 beside C=2")
 
 
 # Every broadcast table, for the no-device checks below.
@@ -3506,3 +3463,880 @@ def test_native_prediction_tables_cover_their_cases():
     ), f"height_67 gives each compute thread {per_thread} tiles, not 2 or more batches of {_RULE_TILES_PER_CYCLE}"
     for table_name, table in (("_OP_TAIL_SHARDS", _OP_TAIL_SHARDS), ("_FP32_TAIL_SHARDS", _FP32_TAIL_SHARDS)):
         assert any(entry[0].startswith("height_67/") for entry in table), f"height_67 is not in {table_name}"
+
+
+# --- Ops with an activation chain, and pow ----------------------------------------------------------------------------
+#
+# OpConfig lowers each of these ops to the FPU or the SFPU kernel with an activation chain on a, on b or on the result.
+# In bf16 rsub, the logical ops, ldexp, logaddexp, logaddexp2, squared_difference, bias_gelu and hypot run the FPU
+# kernel, and so does divide in fast and approximate mode. In fp32 rsub, the logical ops, ldexp, logaddexp, logaddexp2
+# and squared_difference run the SFPU kernel. pow, atan2 and the compares run the SFPU kernel with no chain, in both
+# formats. Each case clears the program cache, so that it builds its own program, and compares the output with a model
+# of the chain on the operands as the device holds them.
+#
+# The model of each step: the FPU adds and subtracts as _fpu_add_bf16 says, and multiplies with rounding to nearest
+# even. In bf16 the SFPU square drops the low 16 bits of its fp32 product. NEG, NEZ and EXP2 of an integer are exact,
+# so the logical ops and ldexp are exact. In fp32 the SFPU adds, subtracts and multiplies with rounding to nearest
+# even. A step that approximates (SQRT, EXP, LOG, EXP2, LOG2, GELU, RECIP) takes the device's own unary op on the
+# model's input to that step: the unary op runs the same SFPU function in its own program, so the model holds the
+# binary op's chain to it bit for bit. A compare writes 1 or 0, so it is exact. pow and atan2 are each one SFPU function
+# with no unary twin: each is held to its measured bound against torch on the device operands.
+
+_CHAIN_SHAPE = (12 * 32, 24 * 32)  # 288 tiles, 9 per cluster: one full FPU batch and a short one, two SFPU batches
+_CHAIN_B_SHAPE = {"tt": _CHAIN_SHAPE, "row": (1, 24 * 32), "col": (12 * 32, 1), "scalar": (1, 1)}
+# "ragged": a shape that is not a multiple of 32, so the last tile row and column hold padding.
+_RAGGED_SHAPE = (100, 200)
+
+
+def _chain_memory_config(form):
+    """The memory config of a, b and the output. "l1_height": L1 height shards of 72 tiles on 4 clusters, which the
+    native factory borrows (72 divides by its 4 compute threads, so no tail ring runs). Else DRAM interleaved."""
+    if form != "l1_height":
+        return ttnn.DRAM_MEMORY_CONFIG
+    return ttnn.create_sharded_memory_config(
+        (3 * 32, 24 * 32),
+        core_grid=ttnn.CoreRangeSet({ttnn.CoreRange((0, 0), (0, 3))}),
+        strategy=ttnn.ShardStrategy.HEIGHT,
+        use_height_and_width_as_shard_shape=True,
+    )
+
+
+_CHAIN_SCALAR = {"signed": 0.75, "logical": 1.0, "ldexp": 2.0, "div": 1.25, "cmp": 0.5}
+# pow's bound: the largest ULP distance from torch.pow on the device operands, on Quasar (ttsim v1.16.0).
+_POW_ULP = {"bfloat16": 1, "float32": 3}
+# atan2's bound: the largest ULP distance from torch.atan2 on the device operands, on Quasar (ttsim v1.17.0).
+_ATAN2_ULP = {"bfloat16": 2, "float32": 3}
+_COMPARES = {"eq": torch.eq, "ne": torch.ne, "lt": torch.lt, "le": torch.le, "gt": torch.gt, "ge": torch.ge}
+
+
+def _chain_operands(domain, a_shape, b_shape):
+    """a and b of a domain, from a fixed seed."""
+    gen = torch.Generator().manual_seed(7)
+    uniform = lambda shape, lo, hi: torch.rand(shape, generator=gen) * (hi - lo) + lo
+    a, b = uniform(a_shape, -4, 4), uniform(b_shape, -4, 4)
+    if domain == "logical":
+        # About half of each operand is zero, so every truth-table row occurs.
+        a = torch.where(torch.rand(a_shape, generator=gen) < 0.5, 0.0, a)
+        b = torch.where(torch.rand(b_shape, generator=gen) < 0.5, 0.0, b)
+    elif domain == "ldexp":
+        b = torch.randint(-4, 5, b_shape, generator=gen).float()
+    elif domain == "div":
+        b = torch.where(torch.rand(b_shape, generator=gen) < 0.5, -1.0, 1.0) * uniform(b_shape, 0.5, 4)
+    elif domain == "pow":
+        a, b = uniform(a_shape, 0.25, 4), uniform(b_shape, 0.25, 2)
+    elif domain == "cmp":
+        # Halves in [-2, 2], each moved by -2^-20, 0 or 2^-20: in fp32 about one pair in 27 is equal, and the pairs that
+        # differ only below bit 16 fail a compare of truncated operands. bf16 rounds most of them back to the halves.
+        # The scalar 0.5 is one of the values.
+        a = torch.randint(-4, 5, a_shape, generator=gen).float() / 2
+        b = torch.randint(-4, 5, b_shape, generator=gen).float() / 2
+        a = a + torch.randint(-1, 2, a_shape, generator=gen).float() * 2**-20
+        b = b + torch.randint(-1, 2, b_shape, generator=gen).float() * 2**-20
+    return a, b
+
+
+def _device_unary(device, op, x, dtype):
+    """The device's unary op on x, which the format holds exactly."""
+    t = ttnn.from_torch(x, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    return ttnn.to_torch(op(t)).float()
+
+
+def _gelu(t):
+    return ttnn.gelu(t, fast_and_approximate_mode=False)
+
+
+def _chain_model(device, op, dtype, a, b):
+    """The output of `op` as its chain computes it, from the device operands a and b (float32 tensors that the format
+    holds exactly), as a tensor in the output's torch format."""
+    fp32 = dtype == ttnn.float32
+    tdt = torch.float32 if fp32 else torch.bfloat16
+    unary = lambda fn, x: _device_unary(device, fn, x.to(tdt).float(), dtype)
+    if op in ("logical_and", "logical_or", "logical_xor"):
+        x, y = a != 0, b != 0
+        return {"logical_and": x & y, "logical_or": x | y, "logical_xor": x ^ y}[op].to(tdt)
+    if op == "ldexp":
+        return (a.double() * torch.exp2(b.double())).to(tdt)
+    if op in _COMPARES:
+        return _COMPARES[op](a, b).to(tdt)
+    if fp32:
+        if op == "rsub":
+            return b - a
+        if op == "squared_difference":
+            d = a - b
+            return d * d
+        exp, log = (ttnn.exp2, ttnn.log2) if op == "logaddexp2" else (ttnn.exp, ttnn.log)
+        return unary(log, unary(exp, a) + unary(exp, b)).to(tdt)
+    if op == "rsub":
+        return _fpu_add_bf16(-a, b)
+    if op == "squared_difference":
+        return _sfpu_square_bf16(_fpu_add_bf16(a, -b).float()).to(tdt)
+    if op == "hypot":
+        return unary(ttnn.sqrt, _fpu_add_bf16(_sfpu_square_bf16(a), _sfpu_square_bf16(b)).float()).to(tdt)
+    if op in ("logaddexp", "logaddexp2"):
+        exp, log = (ttnn.exp2, ttnn.log2) if op == "logaddexp2" else (ttnn.exp, ttnn.log)
+        return unary(log, _fpu_add_bf16(unary(exp, a), unary(exp, b)).float()).to(tdt)
+    if op == "bias_gelu":
+        return unary(_gelu, _fpu_add_bf16(a, b).float()).to(tdt)
+    if op == "divide_fast":
+        return (a * unary(ttnn.reciprocal, b)).to(tdt)
+    raise ValueError(op)
+
+
+# op -> (the ttnn.experimental.quasar function, its extra arguments, the operand domain)
+_CHAIN_OPS = {
+    "rsub": ("rsub", {}, "signed"),
+    "logical_and": ("logical_and", {}, "logical"),
+    "logical_or": ("logical_or", {}, "logical"),
+    "logical_xor": ("logical_xor", {}, "logical"),
+    "ldexp": ("ldexp", {}, "ldexp"),
+    "logaddexp": ("logaddexp", {}, "signed"),
+    "logaddexp2": ("logaddexp2", {}, "signed"),
+    "squared_difference": ("squared_difference", {}, "signed"),
+    "bias_gelu": ("bias_gelu", {}, "signed"),
+    "hypot": ("hypot", {}, "signed"),
+    "divide_fast": ("divide", {"fast_and_approximate_mode": True}, "div"),
+    "pow": ("pow", {}, "pow"),
+    "atan2": ("atan2", {}, "signed"),
+    **{op: (op, {}, "cmp") for op in _COMPARES},
+}
+# The model takes exp, log, sqrt, gelu and the reciprocal from the device's own unary ops, so it cannot see a wrong one.
+# torch checks these ops' results: by PCC, and by a bound that also sees a constant scale or offset. Measured on ttsim
+# v1.17.0, bf16 needs atol 0.011 at rtol 2^-6, and fp32 no atol at rtol 1e-5.
+_TORCH_CHAIN_TOL = {"bfloat16": (2**-6, 0.03), "float32": (1e-4, 1e-5)}
+_TORCH_CHAINS = {
+    "logaddexp": torch.logaddexp,
+    "logaddexp2": torch.logaddexp2,
+    "hypot": torch.hypot,
+    "bias_gelu": lambda a, b: torch.nn.functional.gelu(a + b),
+    "divide_fast": lambda a, b: a / b,
+}
+_ALL_FORMS = ("tt", "ts", "row", "col", "scalar")
+_NO_SCALAR = ("tt", "row", "col", "scalar")
+# (op, dtype, forms). A form is "tt" (b has a's shape), "ts" (b is a Python scalar), the subtile broadcast of b ("row",
+# "col" or "scalar"), "inplace" (tt through the op's in-place form, which writes the result into a), "l1_height" (tt
+# on borrowed L1 shards) or "ragged" (tt on _RAGGED_SHAPE). The two placement forms run on ops with a chain on a, on b
+# and on the result (logaddexp, hypot, logical_xor) and on squared_difference in fp32. Each compare takes its own
+# predicate, operand order or inversion in the SFPU compare, so each runs tt in both formats. lt also runs every form of
+# b, eq also runs with a Python scalar b, and ge also runs in place in bf16.
+_CHAIN_TABLE = [
+    ("rsub", "bfloat16", _ALL_FORMS),
+    ("logical_and", "bfloat16", _ALL_FORMS),
+    ("logical_or", "bfloat16", _ALL_FORMS + ("inplace",)),
+    ("logical_xor", "bfloat16", _ALL_FORMS),
+    ("ldexp", "bfloat16", _ALL_FORMS),
+    ("logaddexp", "bfloat16", _ALL_FORMS + ("l1_height", "ragged")),
+    ("logaddexp2", "bfloat16", _ALL_FORMS),
+    ("squared_difference", "bfloat16", _ALL_FORMS),
+    ("bias_gelu", "bfloat16", _NO_SCALAR),
+    ("hypot", "bfloat16", _NO_SCALAR + ("l1_height", "ragged")),
+    ("divide_fast", "bfloat16", _ALL_FORMS),
+    ("pow", "bfloat16", _NO_SCALAR),
+    ("atan2", "bfloat16", _NO_SCALAR),
+    ("lt", "bfloat16", _ALL_FORMS),
+    ("eq", "bfloat16", ("tt", "ts")),
+    ("ne", "bfloat16", ("tt",)),
+    ("le", "bfloat16", ("tt",)),
+    ("gt", "bfloat16", ("tt",)),
+    ("ge", "bfloat16", ("tt", "inplace")),
+    ("rsub", "float32", _ALL_FORMS),
+    ("logical_and", "float32", _ALL_FORMS),
+    ("logical_or", "float32", _ALL_FORMS),
+    ("logical_xor", "float32", _ALL_FORMS + ("l1_height", "ragged")),
+    ("ldexp", "float32", _ALL_FORMS),
+    ("logaddexp", "float32", _ALL_FORMS),
+    ("logaddexp2", "float32", _ALL_FORMS),
+    ("squared_difference", "float32", _ALL_FORMS + ("inplace", "l1_height", "ragged")),
+    ("pow", "float32", _NO_SCALAR),
+    ("atan2", "float32", _NO_SCALAR),
+    ("lt", "float32", _ALL_FORMS),
+    ("eq", "float32", ("tt", "ts")),
+    ("ne", "float32", ("tt",)),
+    ("le", "float32", ("tt",)),
+    ("gt", "float32", ("tt",)),
+    ("ge", "float32", ("tt",)),
+]
+_CHAIN_CASES = [(op, dtype, form) for op, dtype, forms in _CHAIN_TABLE for form in forms]
+
+
+@pytest.mark.skipif(not _native_enabled(), reason="native factory off: TTNN_QSR_NATIVE=0, or not Quasar")
+@pytest.mark.parametrize("op, dtype, form", _CHAIN_CASES, ids=["-".join(case) for case in _CHAIN_CASES])
+def test_native_op_chains_match_the_model(device, op, dtype, form):
+    """The op runs native, and its output equals the model of its chain (pow and atan2: within a measured bound)."""
+    device.disable_and_clear_program_cache()
+    device.enable_program_cache()
+    fn_name, extra, domain = _CHAIN_OPS[op]
+    dtype_tt = getattr(ttnn, dtype)
+    memory_config = _chain_memory_config(form)
+    cfg = dict(dtype=dtype_tt, layout=ttnn.TILE_LAYOUT, device=device, memory_config=memory_config)
+    if form == "ragged":
+        a, b = _chain_operands(domain, _RAGGED_SHAPE, _RAGGED_SHAPE)
+    else:
+        a, b = _chain_operands(domain, _CHAIN_SHAPE, _CHAIN_B_SHAPE.get(form, _CHAIN_SHAPE))
+    ta = ttnn.from_torch(a, **cfg)
+    a_held = ttnn.to_torch(ta).float()
+    if form == "ts":
+        tb = _CHAIN_SCALAR[domain]
+        b_held = torch.full((1, 1), tb).to(torch.float32 if dtype == "float32" else torch.bfloat16).float()
+    else:
+        tb = ttnn.from_torch(b, **cfg)
+        b_held = ttnn.to_torch(tb).float()
+    if form == "inplace":
+        getattr(ttnn.experimental.quasar, fn_name + "_")(ta, tb, **extra)
+        out = ta
+    else:
+        out = getattr(ttnn.experimental.quasar, fn_name)(ta, tb, memory_config=memory_config, **extra)
+    got = ttnn.to_torch(out)
+    a_full, b_full = torch.broadcast_tensors(a_held, b_held)
+    if op in ("pow", "atan2"):
+        fn, ulp = (torch.pow, _POW_ULP) if op == "pow" else (torch.atan2, _ATAN2_ULP)
+        golden = fn(a_full.double(), b_full.double()).to(got.dtype)
+        differ = _matches_none(got, [golden], ulp[dtype])
+    else:
+        differ = _matches_none(got, [_chain_model(device, op, dtype_tt, a_full, b_full)])
+    assert int(differ.sum()) == 0, f"{int(differ.sum())} of {differ.numel()} elements differ from the model"
+    if op in _TORCH_CHAINS:
+        ref = _TORCH_CHAINS[op](a_full.double(), b_full.double()).float()
+        assert_with_pcc(ref, got.float(), 0.999)
+        rtol, atol = _TORCH_CHAIN_TOL[dtype]
+        assert torch.allclose(
+            got.float(), ref, rtol=rtol, atol=atol
+        ), f"max |got - torch| {(got.float() - ref).abs().max()}"
+
+
+# remainder with a Python scalar reaches binary_ng only with an activation or a dtype; else it runs the unary remainder.
+# It runs the SFPU kernel's remainder_binary_tile, which is exact on these operands (as the Metal 2.0 factory's was in
+# the census), so the model is torch.remainder on the device operands, rounded to the dtype. The divisor is negative, so
+# every result is at most 0: a RELU on the result leaves zeros, and a dropped RELU leaves negative values.
+_REMAINDER_SCALAR = -1.25
+_REMAINDER_ACTS = {
+    "relu_post": ({"activations": [ttnn.UnaryWithParam(ttnn.UnaryOpType.RELU)]}, lambda a: a, torch.relu),
+    "relu_a": ({"input_tensor_a_activations": [ttnn.UnaryWithParam(ttnn.UnaryOpType.RELU)]}, torch.relu, lambda r: r),
+}
+
+
+@pytest.mark.skipif(not _native_enabled(), reason="native factory off: TTNN_QSR_NATIVE=0, or not Quasar")
+@pytest.mark.parametrize("act", list(_REMAINDER_ACTS))
+@pytest.mark.parametrize("dtype", ["bfloat16", "float32"])
+def test_native_remainder_scalar_matches_torch(device, dtype, act):
+    """remainder with a scalar and an activation runs native, and equals torch.remainder on the device operands."""
+    device.disable_and_clear_program_cache()
+    device.enable_program_cache()
+    kwargs, pre, post = _REMAINDER_ACTS[act]
+    dtype_tt = getattr(ttnn, dtype)
+    a, _ = _chain_operands("signed", _CHAIN_SHAPE, _CHAIN_SHAPE)
+    ta = ttnn.from_torch(
+        a, dtype=dtype_tt, layout=ttnn.TILE_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG
+    )
+    a_held = ttnn.to_torch(ta).double()
+    out = ttnn.experimental.quasar.remainder(ta, _REMAINDER_SCALAR, **kwargs)
+    got = ttnn.to_torch(out)
+    golden = post(torch.remainder(pre(a_held), _REMAINDER_SCALAR)).to(got.dtype)
+    differ = _matches_none(got, [golden])
+    assert int(differ.sum()) == 0, f"{int(differ.sum())} of {differ.numel()} elements differ from torch.remainder"
+
+
+# --- A program that the native gate refuses raises --------------------------------------------------------------------
+#
+# On Quasar the native factory is the only factory of the default path. A program that the native gate refuses raises
+# the "not supported" error, also where the Metal 2.0 factory would take it. Each case is a class that the Metal 2.0
+# factory admits but computes wrong or cannot build on Quasar, and that the native gate refuses.
+
+# The message of the factory selection when no factory takes an op (a regular expression).
+_NOT_SUPPORTED = r"binary op \w+ is not supported for a DataType::"
+# name -> (the op, the input dtype, the output dtype or None for the input's, b a "tensor" or a Python "scalar", a's
+# shape; b's is (64, 64))
+_REFUSED_CASES = {
+    # The Metal 2.0 factory computes these wrong: hypot in every element (up to 24,875 ULP), bias_gelu near a zero
+    # result, and the widening logaddexp, logaddexp2 and bias_gelu by up to 1.9e9 ULP.
+    "hypot-float32": ("hypot", "float32", None, "tensor", (64, 64)),
+    "bias_gelu-float32": ("bias_gelu", "float32", None, "tensor", (64, 64)),
+    "logaddexp-bfloat16-to-float32": ("logaddexp", "bfloat16", "float32", "tensor", (64, 64)),
+    "logaddexp2-bfloat16-to-float32": ("logaddexp2", "bfloat16", "float32", "tensor", (64, 64)),
+    "bias_gelu-bfloat16-to-float32": ("bias_gelu", "bfloat16", "float32", "tensor", (64, 64)),
+    # The Metal 2.0 factory cannot build this on Quasar: remainder beside a tensor b.
+    "remainder-bfloat16": ("remainder", "bfloat16", None, "tensor", (64, 64)),
+    # In fp32 the reader fills a broadcast a, and only the six base ops are validated on a filled a. The Metal 2.0
+    # factory refuses this class on Quasar too.
+    "rsub-float32-row_a": ("rsub", "float32", None, "tensor", (1, 64)),
+}
+
+
+@pytest.mark.skipif(not _native_enabled(), reason="native factory off: TTNN_QSR_NATIVE=0, or not Quasar")
+@pytest.mark.parametrize("name", list(_REFUSED_CASES))
+def test_native_refused_op_raises(device, expect_error, name):
+    """An op that the native gate refuses raises the "not supported" error."""
+    op, dtype, out_dtype, b_form, a_shape = _REFUSED_CASES[name]
+    cfg = dict(
+        dtype=getattr(ttnn, dtype), layout=ttnn.TILE_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG
+    )
+    ta = ttnn.from_torch(torch.rand(a_shape) + 0.5, **cfg)
+    tb = ttnn.from_torch(torch.rand((64, 64)) + 0.5, **cfg) if b_form == "tensor" else 1.5
+    kwargs = {"dtype": getattr(ttnn, out_dtype)} if out_dtype else {}
+    with expect_error(RuntimeError, _NOT_SUPPORTED):
+        getattr(ttnn.experimental.quasar, op)(ta, tb, **kwargs)
+
+
+# --- bf16 and fp32 output formats -------------------------------------------------------------------------------------
+#
+# The native factory writes fp32 operands' result as bf16, and bf16 operands' result as fp32, where the chain allows it.
+# A narrowing output (fp32 in, bf16 out) runs the fp32 program, then a TYPECAST post activation on the SFPU, which
+# rounds to nearest even. A widening output (bf16 in, fp32 out) runs the whole program with a 32-bit DST: the FPU then
+# keeps its aligned sum unrounded, and the SFPU keeps its fp32 result. A widening output is admitted only where the
+# chain has no approximate SFPU step, so not for logaddexp, logaddexp2, bias_gelu, hypot or pow;
+# test_native_refused_op_raises checks the refusal for logaddexp, logaddexp2 and bias_gelu. Each case compares its
+# output with the model of its chain. The operands and the output
+# have different tile sizes (4,096 B and 2,048 B), so add (FPU) and multiply (SFPU) also run at the placements that
+# borrow an operand or move it in its own pages.
+
+# divide's bound in each output format, from _ULP: production's 1 ULP in bf16; in fp32 the Quasar SFPU divide is 2 ULP
+# from torch, wider than production's bound.
+_FORMAT_DIVIDE_ULP = {"bfloat16": _ULP[ttnn.bfloat16]["divide"], "float32": _ULP[ttnn.float32]["divide"]}
+
+
+def _format_model(device, op, a, b, out_dtype):
+    """The output of `op` from the device operands a and b (float32 tensors that the input format holds exactly), in
+    the output's torch format. fp32 in: the fp32 chain, then rounded to bf16. bf16 in: the chain with a 32-bit DST."""
+    widening = out_dtype == "float32"
+    if op in ("logical_and", "logical_or", "logical_xor"):
+        x, y = a != 0, b != 0
+        result = {"logical_and": x & y, "logical_or": x | y, "logical_xor": x ^ y}[op].float()
+    elif op == "ldexp":
+        result = (a.double() * torch.exp2(b.double())).float()
+    elif op in ("add", "subtract", "rsub"):
+        x, y = {"add": (a, b), "subtract": (a, -b), "rsub": (-a, b)}[op]
+        result = _fpu_aligned_sum(x, y) if widening else x + y
+    elif op == "multiply":
+        result = a * b
+    elif op == "divide":
+        result = a / b  # held to _FORMAT_DIVIDE_ULP, not exact
+    elif op == "remainder":
+        result = torch.remainder(a.double(), b.double()).float()
+    elif op == "squared_difference":
+        d = _fpu_aligned_sum(a, -b) if widening else a - b
+        result = d * d
+    elif op in _COMPARES:
+        result = _COMPARES[op](a, b).float()
+    elif op in ("logaddexp", "logaddexp2"):
+        exp, log = (ttnn.exp2, ttnn.log2) if op == "logaddexp2" else (ttnn.exp, ttnn.log)
+        result = _device_unary(
+            device,
+            log,
+            _device_unary(device, exp, a, ttnn.float32) + _device_unary(device, exp, b, ttnn.float32),
+            ttnn.float32,
+        )
+    else:
+        raise ValueError(op)
+    return result.to(torch.float32 if widening else torch.bfloat16)
+
+
+def _dram_width_shards(device, shard_shape):
+    """Width shards over every DRAM bank. The shard grid of a DRAM tensor is in DRAM-bank coordinates."""
+    g = device.dram_grid_size()
+    banks = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(g.x - 1, g.y - 1))})
+    spec = ttnn.ShardSpec(banks, shard_shape, ttnn.ShardOrientation.ROW_MAJOR)
+    return ttnn.MemoryConfig(ttnn.TensorMemoryLayout.WIDTH_SHARDED, ttnn.BufferType.DRAM, spec)
+
+
+# placement -> (shape, the memory configs of a, b and the output, built on the device).
+# l1: the native factory borrows each operand's slice of its L1 bank, a and the output with different page sizes.
+# l1_height_33: shards of 33 tiles on two clusters: 32 borrowed and 1 through the tail rings; the second shard holds 32
+#   real tiles.
+# dram_width: DRAM shards over the NoC.
+# mixed: a and the output borrow their L1 slices, and b moves over the NoC from its DRAM pages.
+_FORMAT_PLACEMENTS = {
+    "l1": (_CHAIN_SHAPE, lambda d: (ttnn.L1_MEMORY_CONFIG,) * 3),
+    "l1_height_33": (
+        (65 * 32, 32),
+        lambda d: (
+            ttnn.create_sharded_memory_config(
+                (33 * 32, 32),
+                core_grid=ttnn.CoreRangeSet({ttnn.CoreRange((0, 0), (0, 1))}),
+                strategy=ttnn.ShardStrategy.HEIGHT,
+                use_height_and_width_as_shard_shape=True,
+            ),
+        )
+        * 3,
+    ),
+    "dram_width": (_CHAIN_SHAPE, lambda d: (_dram_width_shards(d, [12 * 32, 12 * 32]),) * 3),
+    "mixed": (_CHAIN_SHAPE, lambda d: (ttnn.L1_MEMORY_CONFIG, ttnn.DRAM_MEMORY_CONFIG, ttnn.L1_MEMORY_CONFIG)),
+}
+
+_RELU = [ttnn.UnaryWithParam(ttnn.UnaryOpType.RELU)]
+# (op, input dtype, output dtype, form, activation). A form is one of _CHAIN_TABLE's (tt, ts, row, col, scalar) or a
+# placement of _FORMAT_PLACEMENTS. The activation is a RELU on "a", "b", "ab" or the result ("post"), or none ("").
+_FORMAT_CASES = (
+    [(op, "float32", "bfloat16", "tt", "") for op in ("add", "subtract", "multiply", "divide", "logical_and")]
+    + [
+        (op, "float32", "bfloat16", "tt", "")
+        for op in ("logical_or", "logical_xor", "ldexp", "logaddexp", "logaddexp2")
+    ]
+    + [(op, "float32", "bfloat16", "tt", "") for op in ("squared_difference", "rsub", "lt", "eq")]
+    + [(op, "float32", "bfloat16", "tt", pre) for op in ("add", "multiply") for pre in ("a", "b", "ab")]
+    + [("add", "float32", "bfloat16", "tt", "post")]
+    + [(op, "float32", "bfloat16", "ts", pre) for op in ("add", "subtract", "multiply") for pre in ("", "a")]
+    + [(op, "float32", "bfloat16", "ts", "") for op in ("divide", "remainder")]
+    + [(op, "float32", "bfloat16", form, "") for op in ("add", "multiply") for form in ("row", "col", "scalar")]
+    + [(op, "bfloat16", "float32", "tt", "") for op in ("add", "subtract", "rsub", "multiply", "divide")]
+    + [(op, "bfloat16", "float32", "tt", "") for op in ("logical_and", "logical_or", "logical_xor", "ldexp")]
+    + [(op, "bfloat16", "float32", "tt", "") for op in ("squared_difference", "lt", "eq")]
+    + [(op, "bfloat16", "float32", form, "") for op in ("add", "multiply") for form in ("ts", "row", "col", "scalar")]
+    + [(op, "bfloat16", "float32", "ts", "") for op in ("divide", "remainder")]
+    + [("logical_and", "bfloat16", "float32", "row", "")]
+    + [
+        (op, i, o, placement, "")
+        for op in ("add", "multiply")
+        for i, o in (("float32", "bfloat16"), ("bfloat16", "float32"))
+        for placement in _FORMAT_PLACEMENTS
+    ]
+)
+_FORMAT_DOMAIN = {
+    "logical_and": "logical",
+    "logical_or": "logical",
+    "logical_xor": "logical",
+    "ldexp": "ldexp",
+    "divide": "div",
+    "remainder": "div",
+    "lt": "cmp",
+    "eq": "cmp",
+}
+
+
+@pytest.mark.skipif(not _native_enabled(), reason="native factory off: TTNN_QSR_NATIVE=0, or not Quasar")
+@pytest.mark.parametrize(
+    "op, in_dtype, out_dtype, form, pre",
+    _FORMAT_CASES,
+    ids=["-".join([op, i, "to", o, f] + ([f"relu_{p}"] if p else [])) for op, i, o, f, p in _FORMAT_CASES],
+)
+def test_native_output_formats_match_the_model(device, op, in_dtype, out_dtype, form, pre):
+    """The op runs native with the other output format, and its output equals the model of its chain (divide: within
+    its bound)."""
+    device.disable_and_clear_program_cache()
+    device.enable_program_cache()
+    domain = _FORMAT_DOMAIN.get(op, "signed")
+    if form in _FORMAT_PLACEMENTS:
+        shape, memory = _FORMAT_PLACEMENTS[form]
+        a_mem, b_mem, out_mem = memory(device)
+        a, b = _chain_operands(domain, shape, shape)
+    else:
+        a_mem = b_mem = out_mem = ttnn.DRAM_MEMORY_CONFIG
+        a, b = _chain_operands(domain, _CHAIN_SHAPE, _CHAIN_B_SHAPE["tt" if form == "ts" else form])
+    cfg = dict(dtype=getattr(ttnn, in_dtype), layout=ttnn.TILE_LAYOUT, device=device)
+    ta = ttnn.from_torch(a, memory_config=a_mem, **cfg)
+    a_held = ttnn.to_torch(ta).float()
+    if form == "ts":
+        tb = _CHAIN_SCALAR[domain]
+        b_held = torch.full((1, 1), tb).to(torch.float32 if in_dtype == "float32" else torch.bfloat16).float()
+    else:
+        tb = ttnn.from_torch(b, memory_config=b_mem, **cfg)
+        b_held = ttnn.to_torch(tb).float()
+    kwargs = {"dtype": getattr(ttnn, out_dtype), "memory_config": out_mem}
+    if "a" in pre:
+        kwargs["input_tensor_a_activations"] = _RELU
+        a_held = torch.relu(a_held)
+    if "b" in pre:
+        kwargs["input_tensor_b_activations"] = _RELU
+        b_held = torch.relu(b_held)
+    if pre == "post":
+        kwargs["activations"] = _RELU
+    out = getattr(ttnn.experimental.quasar, op)(ta, tb, **kwargs)
+    got = ttnn.to_torch(out)
+    assert got.dtype == (torch.float32 if out_dtype == "float32" else torch.bfloat16), f"the output is {got.dtype}"
+    a_full, b_full = torch.broadcast_tensors(a_held, b_held)
+    golden = _format_model(device, op, a_full, b_full, out_dtype)
+    if pre == "post":
+        golden = torch.relu(golden)
+    differ = _matches_none(got, [golden], _FORMAT_DIVIDE_ULP[out_dtype] if op == "divide" else 0)
+    assert int(differ.sum()) == 0, f"{int(differ.sum())} of {differ.numel()} elements differ from the model"
+
+
+# Special values through each conversion, written as raw bits where a float cannot be typed. Narrowing: add(a, 0) with
+# fp32 a, so the TYPECAST rounds a itself: Inf, NaN, the largest fp32 value (it rounds up to the bf16 Inf), exact bf16
+# ties to even down and up, values just above and below a tie, fp32 subnormals and the zeros. Widening: bf16 a and b
+# with Inf, NaN and zeros beside finite values, through the FPU's aligned sum in a 32-bit DST.
+_F32_BITS = [
+    0x7F800000,  # +Inf
+    0xFF800000,  # -Inf
+    0x7FC00000,  # NaN
+    0x7F7FFFFF,  # the largest fp32 value
+    0x3F808000,  # 1 + 2^-8: a tie, rounds down to the even 1.0
+    0x3F818000,  # 1 + 3 * 2^-8: a tie, rounds up to the even 1 + 2^-6
+    0x3F808001,  # just above a tie
+    0x3F807FFF,  # just below a tie
+    0x00000001,  # the smallest fp32 subnormal
+    0x80400000,  # a negative fp32 subnormal
+    0x00000000,  # +0
+    0x80000000,  # -0
+    0x3FC00000,  # 1.5
+    0xC0000000,  # -2
+]
+_BF16_SPECIAL = [math.inf, -math.inf, math.nan, 0.0, -0.0, 1.5, -2.0, 3.0e38, -1.0e-38, 7.0]
+
+
+def _special_tile(values, dtype):
+    """One 32x32 tile: `values`, repeated to fill it."""
+    n = 32 * 32
+    reps = -(-n // len(values))
+    return torch.tensor((values * reps)[:n], dtype=dtype).reshape(32, 32)
+
+
+# Quasar flushes the fp32 subnormal that bf16 can hold (0x80400000) to zero on the narrowing path, where torch keeps
+# it: the indices of the tile that hold it, as measured on ttsim v1.16.0. The other subnormal rounds to zero in both.
+_NARROWING_SPECIAL_WRONG = [i for i in range(32 * 32) if _F32_BITS[i % len(_F32_BITS)] == 0x80400000]
+_SUBNORMAL_FLUSH = pytest.mark.xfail(
+    raises=_WrongOutput,
+    strict=True,
+    reason="Quasar flushes an fp32 subnormal to zero on the narrowing path; torch keeps it in bf16",
+)
+
+
+@pytest.mark.skipif(not _native_enabled(), reason="native factory off: TTNN_QSR_NATIVE=0, or not Quasar")
+@pytest.mark.parametrize("direction", [pytest.param("narrowing", marks=_SUBNORMAL_FLUSH), "widening"])
+def test_native_output_formats_special_values(device, direction):
+    """Special values through the output conversion run native, and equal the model; NaN matches NaN, zero signs are
+    ignored. The narrowing case differs on exactly the predicted elements (_NARROWING_SPECIAL_WRONG)."""
+    device.disable_and_clear_program_cache()
+    device.enable_program_cache()
+    if direction == "narrowing":
+        a = _special_tile([v - (1 << 32) if v >= 1 << 31 else v for v in _F32_BITS], torch.int32).view(torch.float32)
+        b = torch.zeros_like(a)
+        in_dtype, out_dtype = ttnn.float32, ttnn.bfloat16
+    else:
+        a = _special_tile(_BF16_SPECIAL, torch.float32)
+        b = torch.roll(a, 1, dims=1)
+        in_dtype, out_dtype = ttnn.bfloat16, ttnn.float32
+    cfg = dict(dtype=in_dtype, layout=ttnn.TILE_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    ta, tb = ttnn.from_torch(a, **cfg), ttnn.from_torch(b, **cfg)
+    a_held, b_held = ttnn.to_torch(ta).float(), ttnn.to_torch(tb).float()
+    out = ttnn.experimental.quasar.add(ta, tb, dtype=out_dtype)
+    got = ttnn.to_torch(out)
+    golden = (a_held + b_held).to(torch.bfloat16) if direction == "narrowing" else _fpu_aligned_sum(a_held, b_held)
+    wrong = torch.nonzero(_matches_none(got, [golden]).flatten()).flatten().tolist()
+    predicted = _NARROWING_SPECIAL_WRONG if direction == "narrowing" else []
+    assert wrong == predicted, f"{len(wrong)} elements differ from the model, the prediction is {len(predicted)}"
+    if wrong:
+        raise _WrongOutput(f"{len(wrong)} elements differ, as predicted")
+
+
+# --- where with two tensors and one scalar ----------------------------------------------------------------------------
+#
+# ttnn.experimental.quasar.where runs where(c, s, t) (WHERE_TST) and where(c, t, s) (WHERE_TTS), two tensors (the
+# condition c and the value t) and one scalar s, on the native factory: the SFPU kernel copies c and t into DST, fills s
+# into a third DST slot, and selects. The native gate admits where with a bf16 c, t and output of one shape, each
+# interleaved in L1 or DRAM. The host rounds s to bf16, to nearest even, as torch does. where selects a value and
+# computes none, so the model is torch.where on the device operands, exact. The form of three tensors (TTT) and the form
+# of one tensor and two scalars (TSS) run the mainline ttnn.where; the OFT test_where runs them through this entry.
+
+# 1312 tiles: 41 per cluster on the NoC path, so the four compute threads take 11, 10, 10 and 10 tiles, in batches of 2
+# and a last batch of 1.
+_WHERE_SHAPE = (32 * 32, 41 * 32)
+# placement -> (the memory config of c, of t, and the memory_config argument; None passes none)
+_WHERE_PLACEMENTS = {
+    "l1": (ttnn.L1_MEMORY_CONFIG, ttnn.L1_MEMORY_CONFIG, ttnn.L1_MEMORY_CONFIG),
+    "dram": (ttnn.DRAM_MEMORY_CONFIG, ttnn.DRAM_MEMORY_CONFIG, ttnn.DRAM_MEMORY_CONFIG),
+    # With no memory_config the output takes t's memory config, as the mainline ttnn.where does.
+    "mixed": (ttnn.DRAM_MEMORY_CONFIG, ttnn.L1_MEMORY_CONFIG, None),
+}
+# The bf16 bit patterns of the special-value case: +0, -0, +inf, -inf, NaN, 1.5, -2, the largest finite value, the
+# smallest subnormals of both signs, the largest subnormal, the smallest normal and 1.0. c takes them in order, and t
+# takes them one element later, so each value is a condition, a selected value and a value not selected.
+_WHERE_SPECIAL_BITS = [
+    0x0000,
+    0x8000,
+    0x7F80,
+    0xFF80,
+    0x7FC0,
+    0x3FC0,
+    0xC000,
+    0x7F7F,
+    0x0001,
+    0x8001,
+    0x007F,
+    0x0080,
+    0x3F80,
+]
+# The scalar of the random and special cases: bf16 holds 2.5 exactly, and -inf is itself special.
+_WHERE_SCALAR = {"random": 2.5, "special": -math.inf}
+# The scalars that the host's rounding to bf16 changes. 1/3 rounds up to 0x3EAB. 1 + 2^-8 is a tie that rounds down
+# to the even 1.0, and 1 + 3 * 2^-8 a tie that rounds up to the even 1 + 2^-6. Truncation gives 0x3EAA, 1.0 and
+# 1 + 2^-7, and rounding a tie away from zero gives 1 + 2^-7 for the first tie.
+_WHERE_ROUNDED_SCALARS = (1 / 3, 1 + 2**-8, 1 + 3 * 2**-8)
+# (form, placement, kind). Every placement runs random operands. The special values and the rounded scalars run in
+# DRAM: the placement changes only where the operands sit, not the copy, the fill, the select or the pack.
+_WHERE_CASES = [
+    ("tst", "l1", "random"),
+    ("tst", "dram", "random"),
+    ("tst", "mixed", "random"),
+    ("tts", "l1", "random"),
+    ("tts", "dram", "random"),
+    ("tts", "mixed", "random"),
+    ("tst", "dram", "special"),
+    ("tts", "dram", "special"),
+    ("tst", "dram", "rounding"),
+    ("tts", "dram", "rounding"),
+]
+# Measured on ttsim v1.17.0 with the mainline where(c, t, f), which runs the same where LLK: Quasar's where reads a
+# condition as true where its sign bit is set or its exponent is not 0, so -0 and a negative subnormal select the true
+# value and a positive subnormal the false value, where torch reads -0 as false and every subnormal as true; and the
+# copy into DST flushes a subnormal value to the zero of its sign, which torch keeps. The special case differs from
+# torch on exactly the elements that this model predicts (_where_special_wrong).
+_WHERE_SPECIAL_XFAIL = pytest.mark.xfail(
+    raises=_WrongOutput,
+    strict=True,
+    reason="Quasar where reads -0 and a negative subnormal condition as true and a positive subnormal one as false, "
+    "and flushes subnormal values",
+)
+
+
+def _where_operands(kind, seed=0):
+    """c and t as float32 tensors that bf16 holds exactly. The random c is 0 in about half of its elements and a random
+    normal value of either sign elsewhere."""
+    if kind == "special":
+        n = 64 * 64
+        bits = torch.tensor([_WHERE_SPECIAL_BITS[i % len(_WHERE_SPECIAL_BITS)] for i in range(n)], dtype=torch.int32)
+        c = bits.to(torch.int16).view(torch.bfloat16).float().reshape(64, 64)
+        return c, torch.roll(c, 1, dims=-1)
+    shape = _WHERE_SHAPE if kind == "random" else (64, 64)
+    g = torch.Generator().manual_seed(seed)
+    c = torch.where(torch.rand(shape, generator=g) > 0.5, torch.randn(shape, generator=g), torch.zeros(shape))
+    t = torch.randn(shape, generator=g)
+    return c.to(torch.bfloat16).float(), t.to(torch.bfloat16).float()
+
+
+def _where_special_wrong(form, s):
+    """The flat indices of the special case where Quasar's where differs from torch's, by the model above."""
+    c_bits = _where_operands("special")[0].to(torch.bfloat16).view(torch.int16).to(torch.int32) & 0xFFFF
+    t_bits = torch.roll(c_bits, 1, dims=-1)
+    s_bits = int(torch.tensor(s, dtype=torch.float32).to(torch.bfloat16).view(torch.int16)) & 0xFFFF
+    torch_true = (c_bits & 0x7FFF) != 0
+    quasar_true = ((c_bits & 0x8000) != 0) | ((c_bits & 0x7F80) != 0)
+    t_flushed = torch.where((t_bits & 0x7F80) == 0, t_bits & 0x8000, t_bits)
+    if form == "tst":
+        want = torch.where(torch_true, s_bits, t_bits)
+        got = torch.where(quasar_true, s_bits, t_flushed)
+    else:
+        want = torch.where(torch_true, t_bits, s_bits)
+        got = torch.where(quasar_true, t_flushed, s_bits)
+    nan = lambda b: ((b & 0x7F80) == 0x7F80) & ((b & 0x007F) != 0)
+    zero = lambda b: (b & 0x7FFF) == 0
+    same = (want == got) | (nan(want) & nan(got)) | (zero(want) & zero(got))
+    return torch.nonzero(~same.flatten()).flatten().tolist()
+
+
+@pytest.mark.skipif(not _native_enabled(), reason="native factory off: TTNN_QSR_NATIVE=0, or not Quasar")
+@pytest.mark.parametrize(
+    "form, placement, kind",
+    [pytest.param(*case, marks=_WHERE_SPECIAL_XFAIL if case[2] == "special" else ()) for case in _WHERE_CASES],
+    ids=["-".join(case) for case in _WHERE_CASES],
+)
+def test_native_where_with_a_scalar_is_exact(device, form, placement, kind):
+    """where with two tensors and one scalar runs native, and equals torch.where on the device operands, with the scalar
+    rounded to bf16 to nearest even, exactly. NaN matches NaN, and zero signs are ignored. The output takes the
+    memory_config argument, else t's memory config. The rounding case runs its three scalars one after another. The
+    special case differs on exactly the predicted elements (_where_special_wrong)."""
+    device.disable_and_clear_program_cache()
+    device.enable_program_cache()
+    c_mem, t_mem, out_mem = _WHERE_PLACEMENTS[placement]
+    c, t = _where_operands(kind)
+    cfg = dict(dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    tc = ttnn.from_torch(c, memory_config=c_mem, **cfg)
+    tt_ = ttnn.from_torch(t, memory_config=t_mem, **cfg)
+    c_held, t_held = ttnn.to_torch(tc).float(), ttnn.to_torch(tt_).float()
+    kwargs = {} if out_mem is None else {"memory_config": out_mem}
+    scalars = _WHERE_ROUNDED_SCALARS if kind == "rounding" else (_WHERE_SCALAR[kind],)
+    for s in scalars:
+        args = (tc, s, tt_) if form == "tst" else (tc, tt_, s)
+        out = ttnn.experimental.quasar.where(*args, **kwargs)
+        assert out.memory_config() == (out_mem or t_mem), f"the output took {out.memory_config()}"
+        got = ttnn.to_torch(out)
+        s_held = torch.tensor(s, dtype=torch.float32).to(torch.bfloat16).float()
+        golden = torch.where(c_held != 0, s_held, t_held) if form == "tst" else torch.where(c_held != 0, t_held, s_held)
+        wrong = torch.nonzero(_matches_none(got, [golden.to(got.dtype)]).flatten()).flatten().tolist()
+        predicted = _where_special_wrong(form, s) if kind == "special" else []
+        assert wrong == predicted, f"scalar {s}: {len(wrong)} elements differ, the prediction is {len(predicted)}"
+    if wrong:
+        raise _WrongOutput(f"{len(wrong)} elements differ, as predicted")
+
+
+# name -> (the dtype of c, the dtype of t, c's shape, t's shape, the memory config of all three: "dram" or
+# "height_sharded"). Each is a class of where with a scalar that the native gate refuses.
+_WHERE_REFUSED_CASES = {
+    "float32": ("float32", "float32", (64, 64), (64, 64), "dram"),
+    "bfloat8_b": ("bfloat8_b", "bfloat8_b", (64, 64), (64, 64), "dram"),
+    "c-float32-t-bfloat16": ("float32", "bfloat16", (64, 64), (64, 64), "dram"),
+    "t-row": ("bfloat16", "bfloat16", (64, 64), (1, 64), "dram"),
+    "c-row": ("bfloat16", "bfloat16", (1, 64), (64, 64), "dram"),
+    "outer-dim": ("bfloat16", "bfloat16", (2, 64, 64), (1, 64, 64), "dram"),
+    "height-sharded": ("bfloat16", "bfloat16", (64, 64), (64, 64), "height_sharded"),
+}
+
+
+def _where_refused_memory_config(placement):
+    if placement == "dram":
+        return ttnn.DRAM_MEMORY_CONFIG
+    grid = ttnn.CoreRangeSet({ttnn.CoreRange((0, 0), (1, 0))})
+    return ttnn.create_sharded_memory_config(
+        (32, 64), core_grid=grid, strategy=ttnn.ShardStrategy.HEIGHT, use_height_and_width_as_shard_shape=True
+    )
+
+
+@pytest.mark.skipif(not _native_enabled(), reason="native factory off: TTNN_QSR_NATIVE=0, or not Quasar")
+@pytest.mark.parametrize("form", ["tst", "tts"])
+@pytest.mark.parametrize("name", list(_WHERE_REFUSED_CASES))
+def test_native_where_refused_raises(device, expect_error, name, form):
+    """where with a scalar outside the gate's slice raises the "not supported" error."""
+    c_dtype, t_dtype, c_shape, t_shape, placement = _WHERE_REFUSED_CASES[name]
+    mem = _where_refused_memory_config(placement)
+    tc = ttnn.from_torch(
+        torch.rand(c_shape), dtype=getattr(ttnn, c_dtype), layout=ttnn.TILE_LAYOUT, device=device, memory_config=mem
+    )
+    tt_ = ttnn.from_torch(
+        torch.rand(t_shape), dtype=getattr(ttnn, t_dtype), layout=ttnn.TILE_LAYOUT, device=device, memory_config=mem
+    )
+    args = (tc, 1.5, tt_) if form == "tst" else (tc, tt_, 1.5)
+    with expect_error(RuntimeError, _NOT_SUPPORTED):
+        ttnn.experimental.quasar.where(*args)
+
+
+# The compute batch of where: each tile takes three DST slots, so a 16-bit DST section of 8 slots holds 2 tiles. A set
+# batch of 4, which the other SFPU ops run, is refused with its message; a set batch of 2 runs on _WHERE_SHAPE, where
+# each compute thread runs batches of 2, and is exact. The child is a fixed script, as _ARM_SRC: native_tuning() reads
+# the knobs once per process.
+_WHERE_ARM_SRC = """
+import torch, ttnn
+from tests.ttnn.nightly.unit_tests.operations.experimental.quasar.binary_ng_quasar_test_utils import _matches_none
+
+device = ttnn.open_device(device_id=0)
+try:
+    cfg = dict(dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    g = torch.Generator().manual_seed(0)
+    c = (torch.rand((32 * 32, 41 * 32), generator=g) > 0.5).float()
+    t = torch.randn((32 * 32, 41 * 32), generator=g)
+    tc, tt_ = ttnn.from_torch(c, **cfg), ttnn.from_torch(t, **cfg)
+    c_held, t_held = ttnn.to_torch(tc).float(), ttnn.to_torch(tt_).float()
+    got = ttnn.to_torch(ttnn.experimental.quasar.where(tc, 2.5, tt_))
+    golden = torch.where(c_held != 0, torch.tensor(2.5), t_held).to(got.dtype)
+    differ = int(_matches_none(got, [golden]).sum())
+finally:
+    ttnn.close_device(device)
+print("RAN, {} elements differ".format(differ))
+"""
+_WHERE_BATCH_ARMS = [
+    (
+        "batch-4",
+        "4",
+        "tiles_per_cycle=4 (TTNN_QSR_TILES_PER_CYCLE) exceeds 2, the most the SFPU where kernel runs in a ",
+    ),
+    ("batch-2", "2", None),
+]
+
+
+@pytest.mark.skipif(not _native_enabled(), reason="native factory off: TTNN_QSR_NATIVE=0, or not Quasar")
+@pytest.mark.parametrize("arm", _WHERE_BATCH_ARMS, ids=[a[0] for a in _WHERE_BATCH_ARMS])
+def test_native_where_batch_fits_the_dst(arm):
+    """A where batch above 2 tiles in a 16-bit DST is refused with its message; a batch of 2 runs and is exact."""
+    _, batch, message = arm
+    env = {k: v for k, v in os.environ.items() if not k.startswith("TTNN_QSR_")}
+    env.update({"TTNN_QSR_NATIVE": "1", "TTNN_QSR_TILES_PER_CYCLE": batch})
+    p = subprocess.run([sys.executable, "-c", _WHERE_ARM_SRC], env=env, capture_output=True, text=True, timeout=300)
+    if message is None:
+        assert p.returncode == 0 and "RAN, 0 elements differ" in p.stdout, f"{p.stdout}\n{p.stderr[-2000:]}"
+    else:
+        assert p.returncode != 0, f"the factory ran instead of refusing:\n{p.stdout}"
+        assert message in p.stdout + p.stderr, f"refused for another reason:\n{p.stdout}\n{p.stderr[-2000:]}"
+
+
+# The program cache of where. The scalar is in the program hash and is a runtime arg of the compute kernel, and a cache
+# hit sets only the tensor bindings again. So a new scalar must build a new program, and the same scalar again, beside
+# new tensors, must reuse its program and stay exact.
+@pytest.mark.skipif(not _native_enabled(), reason="native factory off: TTNN_QSR_NATIVE=0, or not Quasar")
+def test_native_where_program_cache_keys_on_the_scalar(device):
+    """where(c, s, t) with s = 2.5, then -1.5 on the same tensors, then 2.5 on new tensors: the first two build a
+    program each, the third reuses the first one's program, and each output equals torch.where on its device
+    operands."""
+    device.disable_and_clear_program_cache()
+    device.enable_program_cache()
+    cfg = dict(dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    first, second = _where_operands("rounding", seed=0), _where_operands("rounding", seed=1)
+    # Every leg's tensors stay alive to the end, so the third leg's new tensors cannot take the first leg's addresses.
+    alive = []
+    for s, (c, t), new_programs in ((2.5, first, 1), (-1.5, first, 1), (2.5, second, 0)):
+        tc, tt_ = ttnn.from_torch(c, **cfg), ttnn.from_torch(t, **cfg)
+        c_held, t_held = ttnn.to_torch(tc).float(), ttnn.to_torch(tt_).float()
+        entries = device.num_program_cache_entries()
+        out = ttnn.experimental.quasar.where(tc, s, tt_)
+        alive += [tc, tt_, out]
+        built = device.num_program_cache_entries() - entries
+        assert built == new_programs, f"scalar {s}: built {built} programs, expected {new_programs}"
+        got = ttnn.to_torch(out)
+        golden = torch.where(c_held != 0, torch.tensor(s), t_held).to(got.dtype)
+        differ = int(_matches_none(got, [golden]).sum())
+        assert differ == 0, f"scalar {s}: {differ} of {got.numel()} elements differ"
+
+
+@pytest.mark.skipif(not _native_enabled(), reason="native factory off: TTNN_QSR_NATIVE=0, or not Quasar")
+@pytest.mark.parametrize("form", ["tst", "tts"])
+def test_native_where_takes_an_int_scalar(device, form):
+    """A Python int scalar is the float of the same value: where(c, -3, t) and where(c, t, -3) equal torch.where on the
+    device operands with -3.0, exactly. NaN matches NaN, and zero signs are ignored."""
+    cfg = dict(dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    c, t = _where_operands("rounding")
+    tc, tt_ = ttnn.from_torch(c, **cfg), ttnn.from_torch(t, **cfg)
+    c_held, t_held = ttnn.to_torch(tc).float(), ttnn.to_torch(tt_).float()
+    s = -3
+    out = ttnn.experimental.quasar.where(*((tc, s, tt_) if form == "tst" else (tc, tt_, s)))
+    got = ttnn.to_torch(out)
+    s_held = torch.tensor(float(s))
+    golden = torch.where(c_held != 0, s_held, t_held) if form == "tst" else torch.where(c_held != 0, t_held, s_held)
+    differ = int(_matches_none(got, [golden.to(got.dtype)]).sum())
+    assert differ == 0, f"{differ} of {got.numel()} elements differ"
+
+
+# where on L1 operands whose slices the native factory borrows. Bank k of an L1-interleaved tensor holds its pages
+# k, k + 32, k + 64, ..., so 512 tiles leave 16 in each of the 32 banks, which the four compute threads divide: each
+# cluster computes its slices in place, 4 tiles per compute thread in batches of 2. The 1312-tile cases above leave 41
+# tiles per bank, which 4 does not divide, so they move every operand over the NoC.
+_WHERE_BORROWED_SHAPE = (16 * 32, 32 * 32)
+# placement -> (the memory config of c, of t, and of a preallocated output; None passes none). "l1" borrows c, t and
+# the output; "mixed" reads c from DRAM and borrows t and the output; "l1-preallocated" borrows an output_tensor too.
+_WHERE_BORROWED_PLACEMENTS = {
+    "l1": (ttnn.L1_MEMORY_CONFIG, ttnn.L1_MEMORY_CONFIG, None),
+    "mixed": (ttnn.DRAM_MEMORY_CONFIG, ttnn.L1_MEMORY_CONFIG, None),
+    "l1-preallocated": (ttnn.L1_MEMORY_CONFIG, ttnn.L1_MEMORY_CONFIG, ttnn.L1_MEMORY_CONFIG),
+}
+_WHERE_BORROWED_CASES = [(form, placement) for form in ("tst", "tts") for placement in _WHERE_BORROWED_PLACEMENTS]
+
+
+@pytest.mark.skipif(not _native_enabled(), reason="native factory off: TTNN_QSR_NATIVE=0, or not Quasar")
+@pytest.mark.parametrize(
+    "form, placement", _WHERE_BORROWED_CASES, ids=["-".join(case) for case in _WHERE_BORROWED_CASES]
+)
+def test_native_where_on_borrowed_l1_slices_is_exact(device, form, placement):
+    """where with two tensors and one scalar, on L1 operands whose slices the factory borrows, equals torch.where on the
+    device operands, with the scalar rounded to bf16, exactly. NaN matches NaN, and zero signs are ignored. The output
+    takes t's memory config, and a preallocated output is the tensor that where writes."""
+    device.disable_and_clear_program_cache()
+    device.enable_program_cache()
+    c_mem, t_mem, out_mem = _WHERE_BORROWED_PLACEMENTS[placement]
+    shape = _WHERE_BORROWED_SHAPE
+    g = torch.Generator().manual_seed(2)
+    c = torch.where(torch.rand(shape, generator=g) > 0.5, torch.randn(shape, generator=g), torch.zeros(shape))
+    t = torch.randn(shape, generator=g)
+    cfg = dict(dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    tc = ttnn.from_torch(c, memory_config=c_mem, **cfg)
+    tt_ = ttnn.from_torch(t, memory_config=t_mem, **cfg)
+    c_held, t_held = ttnn.to_torch(tc).float(), ttnn.to_torch(tt_).float()
+    s = 2.5
+    kwargs = {}
+    if out_mem is not None:
+        kwargs["output_tensor"] = ttnn.from_torch(torch.zeros(shape), memory_config=out_mem, **cfg)
+    out = ttnn.experimental.quasar.where(*((tc, s, tt_) if form == "tst" else (tc, tt_, s)), **kwargs)
+    if out_mem is not None:
+        assert out.buffer_address() == kwargs["output_tensor"].buffer_address(), "where did not write output_tensor"
+    assert out.memory_config() == t_mem, f"the output took {out.memory_config()}"
+    got = ttnn.to_torch(out)
+    s_held = torch.tensor(s)
+    golden = torch.where(c_held != 0, s_held, t_held) if form == "tst" else torch.where(c_held != 0, t_held, s_held)
+    # Count the differing elements outside the assert: pytest's explanation of two long index lists takes minutes.
+    wrong = torch.nonzero(_matches_none(got, [golden.to(got.dtype)]).flatten()).flatten()
+    differ = int(wrong.numel())
+    assert differ == 0, f"{differ} of {got.numel()} elements differ; the first: {wrong[:20].tolist()}"

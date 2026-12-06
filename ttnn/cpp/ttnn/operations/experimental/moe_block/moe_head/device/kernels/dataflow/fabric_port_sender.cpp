@@ -342,15 +342,20 @@ void process_row_block(uint32_t block, const FabricPortSenderArgs& args) {
                         uint32_t step_tile,
                         uint32_t packet_tiles,
                         uint32_t) {
+                        // (the polls between x packets once a packet group, and still while waiting for x - not before
+                        // every packet: a K3 carve chunk sends 360 packets a port, K3 carve 5k ~35 us of moe_head)
+                        const bool group_start = unflushed_packets == 0;
                         // (chunks: router done may come while the gather runs - the reduce-scatter of chunk 0 goes
                         // out after chunk 1's x; one chunk: after it - no blocking header between the x packets, it
                         // cost K3 640 ~3 us of gather)
-                        if (row_chunks > 1 && !router_done_told) {
+                        if (group_start && row_chunks > 1 && !router_done_told) {
                             invalidate_l1_cache();
                             poll_router_done();
                         }
                         if constexpr (router_logits_first) {
-                            poll_interleaved_sends();  // (GLM-type: the logits ahead of the x gather)
+                            if (group_start) {
+                                poll_interleaved_sends();  // (logits_first: ready logits go before each packet group)
+                            }
                             while (!cb_pages_available_at_front(0, tiles_per_packet * (unflushed_packets + 1))) {
                                 poll_interleaved_sends();
                             }

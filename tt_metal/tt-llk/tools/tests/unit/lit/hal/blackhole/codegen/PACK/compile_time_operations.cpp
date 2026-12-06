@@ -39,7 +39,7 @@ extern "C" __attribute__((noinline, used)) void transfer_defaults()
 extern "C" __attribute__((noinline, used)) void transfer_every_option()
 {
     pack::Packer0.transfer<pack::Transfer {
-        .address_modifier = 3,
+        .address_modifier = hal::AddressModifier::AddrMod3,
         .interfaces       = pack::ReadInterfaces::Row1And3,
         .datum_override   = pack::DatumOverride::Zero,
         .dest_access      = pack::DestAccess::Strided,
@@ -77,10 +77,11 @@ extern "C" __attribute__((noinline, used)) void transfer_read_interfaces()
 extern "C" __attribute__((noinline, used)) void transfer_tilize_rows()
 {
     pack::Packer0.transfer<pack::Transfer {.interfaces = pack::ReadInterfaces::Row0And2, .concatenation = pack::Concatenation::Append}>();
-    pack::Packer0
-        .transfer<pack::Transfer {.address_modifier = 1, .interfaces = pack::ReadInterfaces::Row0And2, .concatenation = pack::Concatenation::Append}>();
+    pack::Packer0.transfer<pack::Transfer {
+        .address_modifier = hal::AddressModifier::AddrMod1, .interfaces = pack::ReadInterfaces::Row0And2, .concatenation = pack::Concatenation::Append}>();
     pack::Packer0.transfer<pack::Transfer {.interfaces = pack::ReadInterfaces::Row1And3, .concatenation = pack::Concatenation::Append}>();
-    pack::Packer0.transfer<pack::Transfer {.address_modifier = 2, .interfaces = pack::ReadInterfaces::Row1And3, .boundary = pack::TileBoundary::Last}>();
+    pack::Packer0.transfer<pack::Transfer {
+        .address_modifier = hal::AddressModifier::AddrMod2, .interfaces = pack::ReadInterfaces::Row1And3, .boundary = pack::TileBoundary::Last}>();
 }
 
 // CHECK-LABEL: <transfer_tilize_rows>:
@@ -98,7 +99,7 @@ extern "C" __attribute__((noinline, used)) void store_encoded_transfers(std::uin
 {
     constexpr auto packer = pack::Packer0.operation();
     words[0]              = packer.transfer<pack::Transfer {.interfaces = pack::ReadInterfaces::Row0To1, .boundary = pack::TileBoundary::Last}>();
-    words[1]              = packer.transfer({.address_modifier = 2, .dest_access = pack::DestAccess::Strided});
+    words[1]              = packer.transfer({.address_modifier = hal::AddressModifier::AddrMod2, .dest_access = pack::DestAccess::Strided});
 }
 
 extern "C" __attribute__((noinline, used)) void reference_store_encoded_transfers(std::uint32_t* words)
@@ -137,7 +138,7 @@ extern "C" __attribute__((noinline, used)) void store_mop_transfers(std::uint32_
     constexpr auto packer = pack::Packer0.operation();
     pack::Transfer transfer {.interfaces = pack::ReadInterfaces::Row0, .datum_override = pack::DatumOverride::Zero};
     words[0]                  = packer.transfer(transfer);
-    transfer.address_modifier = 1;
+    transfer.address_modifier = hal::AddressModifier::AddrMod1;
     transfer.boundary         = pack::TileBoundary::Last;
     words[1]                  = packer.transfer(transfer);
 }
@@ -175,7 +176,8 @@ extern "C" __attribute__((noinline, used)) void reference_store_mop_transfers(st
 // A template transfer issues the same immediate as production's TTI_PACR.
 extern "C" __attribute__((noinline, used)) void issue_template_transfer()
 {
-    pack::Packer0.transfer<pack::Transfer {.address_modifier = 1, .interfaces = pack::ReadInterfaces::Row0To2, .dest_access = pack::DestAccess::Strided}>();
+    pack::Packer0.transfer<pack::Transfer {
+        .address_modifier = hal::AddressModifier::AddrMod1, .interfaces = pack::ReadInterfaces::Row0To2, .dest_access = pack::DestAccess::Strided}>();
 }
 
 extern "C" __attribute__((noinline, used)) void reference_issue_template_transfer()

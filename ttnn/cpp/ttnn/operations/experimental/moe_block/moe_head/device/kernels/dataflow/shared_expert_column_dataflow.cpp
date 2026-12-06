@@ -201,7 +201,8 @@ struct ColumnDataflowArgs {
     uint32_t router_destination_counter(uint32_t call_row_tile) const {
         return router_destination_table[3 * call_row_tile + 2];
     }
-    uint32_t gate_up_pass_width(uint32_t pass) const { return gate_up_pass_width_table[pass]; }
+    // (a pass word: width | latent tiles << 8)
+    uint32_t gate_up_pass_width(uint32_t pass) const { return gate_up_pass_width_table[pass] & 0xFF; }
     uint32_t down_pass_width(uint32_t pass) const { return down_pass_width_table[pass]; }
     uint32_t row_noc_y(uint32_t row_index) const { return row_noc_y_table[row_index]; }
     uint32_t shard_order(uint32_t rank) const { return shard_order_table[rank]; }
@@ -834,10 +835,12 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, uint32_t&
             }
             const uint32_t slot_address = args.w_in_address + w_slot_of(send_round) * w_slot_tiles * w_tile_bytes,
                            w_valid_word = args.w_valid_words + (send_round & 3) * 16;
+            noc_async_writes_flushed();  // (the last send's valid word - flushed lazily - out before this send's)
             *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(w_valid_word) = send_round + 1;
             // (hand-rolled, not kernel_lib's McastArgs pipe: its send() / receive() block, credit a round at a time and
             // pick the sender by round % NUM_SENDERS; this NCRISC polls in one loop (W prefetch, RS arrivals, y
-            // writes), credits w_slots slots ahead, sends block w from row w % engine_rows, rotates the valid word)
+            // writes), credits w_slots slots ahead, sends block w from row w % engine_rows, rotates the valid word. The
+            // valid word's multicast is not flushed here: before the next send writes its valid word)
             noc_async_write_multicast_loopback_src(
                 args.w_own_address + send_offset * w_tile_bytes,
                 get_noc_multicast_addr(
@@ -848,7 +851,7 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, uint32_t&
                     slot_address),
                 w_tiles * w_tile_bytes,
                 engine_rows);
-            noc_async_writes_flushed();
+            noc_async_writes_flushed();  // (the block out before its valid word)
             noc_semaphore_set_multicast_loopback_src(
                 w_valid_word,
                 get_noc_multicast_addr(
@@ -858,7 +861,6 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, uint32_t&
                     args.column_top_noc_y,
                     get_semaphore(w_valid_semaphore_id + w_slot_of(send_round))),
                 engine_rows);
-            noc_async_writes_flushed();
             if (send_round >= w_slots) {
                 ++slot_reuses[w_slot_of(send_round)];
             }

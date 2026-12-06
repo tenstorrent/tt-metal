@@ -453,7 +453,7 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
                 u32(((core_x * engine_rows + core_y) / num_dram_banks) * sizing.w_own_tiles * sizing.w_tile_bytes),
                 (core_x * engine_rows + core_y) % num_dram_banks};
             add(ncrisc_args, router_logits_args);
-            add(ncrisc_args, sizing.gate_up_pass_widths[core_x]);
+            add(ncrisc_args, sizing.gate_up_pass_words(core_x));
             add(ncrisc_args, sizing.down_pass_widths[core_x]);
             add(ncrisc_args,
                 Args{
@@ -537,7 +537,6 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
         // (the latent's all-to-all, the other values 0 without it)
         {names::kLatentEnabled, latent},
         {names::kLatentCb, latent ? kLatentCb : 0},
-        {names::kSharedExpertGateUpPasses, latent ? sizing.gate_up_passes_without_latent : 0},
         {names::kLatentMaxColumnTiles, latent ? sizing.max_latent_column_tiles : 0},
         {names::kLatentPages, latent ? sizing.latent_pages : 0},
         {names::kLatentReadyCb, latent ? kLatentReadyCb : 0},

@@ -19,23 +19,25 @@ namespace pack = hal::pack;
 
 static_assert(pack::is_valid(pack::Transfer {}));
 static_assert(pack::is_valid(pack::Transfer {
-    .address_modifier = 3,
+    .address_modifier = hal::AddressModifier::AddrMod3,
     .interfaces       = pack::ReadInterfaces::Row1And3,
     .datum_override   = pack::DatumOverride::Zero,
     .dest_access      = pack::DestAccess::Strided,
     .concatenation    = pack::Concatenation::Append,
     .boundary         = pack::TileBoundary::Last,
 }));
-static_assert(!pack::is_valid(pack::Transfer {.address_modifier = 4}));
+static_assert(!pack::is_valid(pack::Transfer {.address_modifier = hal::AddressModifier::AddrMod4}));
 // Only the read-interface masks the Blackhole ISA supports are valid; 0b1111 is ReadInterfaces::Row0To3.
 static_assert(!pack::is_valid(pack::Transfer {.interfaces = static_cast<pack::ReadInterfaces>(0b0110)}));
 static_assert(pack::is_valid(pack::Transfer {.interfaces = static_cast<pack::ReadInterfaces>(0b1111)}));
 
 // The runtime encoder is also usable in constant expressions.
 static_assert(
-    pack::Packer0.operation().transfer({.address_modifier = 2, .interfaces = pack::ReadInterfaces::Row0, .boundary = pack::TileBoundary::Last}) ==
+    pack::Packer0.operation().transfer(
+        {.address_modifier = hal::AddressModifier::AddrMod2, .interfaces = pack::ReadInterfaces::Row0, .boundary = pack::TileBoundary::Last}) ==
     pack::Packer0.operation()
-        .transfer<pack::Transfer {.address_modifier = 2, .interfaces = pack::ReadInterfaces::Row0, .boundary = pack::TileBoundary::Last}>());
+        .transfer<pack::Transfer {
+            .address_modifier = hal::AddressModifier::AddrMod2, .interfaces = pack::ReadInterfaces::Row0, .boundary = pack::TileBoundary::Last}>());
 static_assert(pack::Packer0.operation().transfer<pack::Transfer {.boundary = pack::TileBoundary::Last}>() == TT_OP_PACR(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1));
 
 //--- invalid-address-modifier.cpp
@@ -45,7 +47,7 @@ namespace pack = hal::pack;
 
 void issue()
 {
-    pack::Packer0.transfer<pack::Transfer {.address_modifier = 4}>();
+    pack::Packer0.transfer<pack::Transfer {.address_modifier = hal::AddressModifier::AddrMod4}>();
 }
 
 // INVALID_ADDRESS_MODIFIER: error: static assertion failed: invalid PACR data-transfer options
@@ -67,7 +69,7 @@ void issue()
 
 namespace pack = hal::pack;
 
-constexpr auto operation = pack::Packer0.operation().transfer<pack::Transfer {.address_modifier = 4}>();
+constexpr auto operation = pack::Packer0.operation().transfer<pack::Transfer {.address_modifier = hal::AddressModifier::AddrMod4}>();
 // INVALID_ENCODE: error: static assertion failed: invalid PACR data-transfer options
 
 //--- runtime-address-modifier.cpp
@@ -76,8 +78,8 @@ constexpr auto operation = pack::Packer0.operation().transfer<pack::Transfer {.a
 namespace pack = hal::pack;
 
 // Constant evaluation of the runtime encoder rejects invalid options without a static_assert.
-constexpr auto operation = pack::Packer0.operation().transfer({.address_modifier = 4});
-// RUNTIME_ADDRESS_MODIFIER: in 'constexpr' expansion of 'hal::detail::require({{.*}}"PACR address modifier must be in [0, 3]"))'
+constexpr auto operation = pack::Packer0.operation().transfer({.address_modifier = hal::AddressModifier::AddrMod4});
+// RUNTIME_ADDRESS_MODIFIER: in 'constexpr' expansion of 'hal::detail::require({{.*}}"PACR address modifier must be AddrMod0 to AddrMod3"))'
 // RUNTIME_ADDRESS_MODIFIER: error: '__builtin_trap()' is not a constant expression
 
 //--- runtime-interfaces.cpp

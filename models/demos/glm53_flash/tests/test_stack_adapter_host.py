@@ -65,6 +65,7 @@ from models.autoports.zai_org_glm_5_3_flash.tt.generator import (
     spec_sampled_verify,
     spec_sampler_pages,
     spec_step_caps,
+    spec_verify_mask_rows,
     spec_verify_masks,
     spec_verify_row_state,
     spec_widths,
@@ -125,6 +126,7 @@ def test_module_imports_without_ttnn():
         "confirms_prefix_cache_hits",
         "supports_async_spec_decode",
         "supports_spec_decode",
+        "supports_spec_device_mask",
         "supports_device_grammar",
         "supports_compact_host_logits",
         "supports_selective_host_readback",
@@ -183,6 +185,7 @@ class _MockStackBackend(ModelBackend):
     width_bucketed_decode = False
     samples_in_decode_trace = True
     copy_slot_keeps_sampler_rng = True
+    supports_token_mask = True  # (StackBackend: the head built with the vocab mask, GLM53_DEVICE_GRAMMAR)
     layer_kinds = ("dense_kda",)
     mm_extra_rows = 64  # MM_ROWS
 
@@ -197,6 +200,8 @@ class _MockStackBackend(ModelBackend):
         self.releases: list = []
         self.decodes = 0
         self.prepared = (False, False)
+        self.token_mask: dict = {}  # GLM53_DEVICE_GRAMMAR: slot -> packed words for the next decode only
+        self.mask_calls: list = []
 
     # ---- state ownership
     def allocate_kv_cache(self, *, max_batch, max_seq_len, num_blocks=None):
@@ -238,6 +243,16 @@ class _MockStackBackend(ModelBackend):
 
     def release_slot(self, kv, slot):
         self.releases.append(slot)
+
+    # ---- GLM53_DEVICE_GRAMMAR (StackBackend.set_token_mask / clear_token_mask): a constrained row draws its argmax among
+    # the ids its mask allows (equal logits: the lowest id, as the device top-K's tie break)
+    def set_token_mask(self, rows):
+        self.token_mask = {int(s): torch.as_tensor(w).clone() for s, w in rows.items()}
+        self.mask_calls.append(("set", sorted(self.token_mask)))
+
+    def clear_token_mask(self):
+        self.token_mask = {}
+        self.mask_calls.append(("clear",))
 
     def stage_mm_rows(self, rows):
         assert 1 <= int(rows.shape[0]) <= self.mm_extra_rows, tuple(rows.shape)
@@ -297,6 +312,9 @@ class _MockStackBackend(ModelBackend):
             assert blk > 0, f"slot {s}: position {p} maps to block {blk} (null / unmapped)"
             st.append(int(tok[s]))
             nxt = (int(tok[s]) + 1) % VOCAB
+            if s in self.token_mask:
+                allowed = [i for i in range(VOCAB) if (int(self.token_mask[s][i // 32]) >> (i % 32)) & 1]
+                nxt = nxt if nxt in allowed else allowed[0]
             logits[s, nxt] = 1.0
             sampled[s] = nxt
         io.logits.t = logits
@@ -831,7 +849,7 @@ def test_zz_no_ttnn_was_imported_by_the_suite():
     assert "ttnn" not in sys.modules
 
 
-def test_sampled_rows_take_the_device_route():
+def test_sampled_rows_take_the_device_route(monkeypatch):
     """With the device sampler (the default construction) a sampled row -- temperature 1.0 / top-p 0.95 and no top-k,
     GLM's generation config -- is passed to the generator on the device route instead of refused. A decode layout
     change (the plugin's reset_sampling_state) re-seeds only a request not seeded yet: a continuing seeded request
@@ -866,6 +884,135 @@ def test_sampled_rows_take_the_device_route():
                       kv_cache=kv, sampling_params=rows, reload_inputs=True, reload_page_table=False,
                       reload_sampling_params=True, reset_sampling_state=True)  # fmt: skip
     assert gen.counters["seed_writes"] == w0 + 1 and gen._binding(kv).slots[0].rng_seed == (5,)
+
+    # GLM53_DEVICE_GRAMMAR (vllm-tt-plugin DEVICE_GRAMMAR_CONTRACT.md): a structured row's step is held at
+    # decode_forward(defer_device_sampling=True) -- nothing reaches the backend -- and sample_deferred_decode runs it with
+    # the row's grammar mask in the sampling head, cleared after the step; the next ordinary step is unconstrained
+    ad.enable_device_grammar()  # GLM53_DEVICE_GRAMMAR off: left disabled, the plugin keeps host sampling
+    assert ad.device_grammar_enabled is False
+    # the mask pages' layout (StackBackend.set_token_mask): chip r's page i = bitmask word 152 r + i at TP32 (W 4,864),
+    # one column per head row; the TP padding of the vocabulary (words 4,840..4,863) disallowed
+    from models.autoports.zai_org_glm_5_3_flash.tt.sampling import mask_pages_host
+
+    words = torch.arange(4840, dtype=torch.int64)  # word i = i: where each word lands is visible
+    pages, flags = mask_pages_host({3: words}, 32, 4864)
+    assert tuple(pages.shape) == (32 * 152, 32) and flags[0].tolist() == [0, 0, 0, 1] + [0] * 28
+    assert int(pages[152 * 5 + 2, 3]) == 152 * 5 + 2 and int(pages[152 * 31 + 7, 3]) == 152 * 31 + 7
+    assert int(pages[152 * 31 + 151, 3]) == 0 and int(pages[:, 0].abs().sum()) == 0
+    with expect_error(ValueError, "outside"):
+        mask_pages_host({32: words}, 32, 4864)
+    monkeypatch.setattr(gvs, "DEVICE_GRAMMAR", True)
+    ad, backend, gen, kv = _adapter()
+    p = _prompt(10, 1)
+    out = ad.prefill_forward(_history([p]), page_table=_table([_blocks(0, 10)], 1), kv_cache=kv, prompt_lens=[10],
+                             start_pos=[0], empty_slots=[0], sampling_params=_greedy(1))  # fmt: skip
+    tok = int(out[0][0, 0])
+    kw = dict(page_table=_table([_blocks(0, 14)], B), kv_cache=kv, enable_trace=True, read_from_device=False,
+              reload_inputs=True)  # fmt: skip
+    toks, pos = torch.tensor([[tok], [0], [0], [0]], dtype=torch.int32), torch.tensor([10, -1, -1, -1])
+    with expect_error(RuntimeError, "enable_device_grammar"):
+        ad.decode_forward(toks, pos, defer_device_sampling=True, **kw)
+    ad.enable_device_grammar()
+    assert ad.device_grammar_enabled is True
+    decodes = backend.decodes
+    held = ad.decode_forward(toks, pos, defer_device_sampling=True, **kw)
+    assert backend.decodes == decodes and backend.mask_calls == []  # held: nothing ran
+    with expect_error(RuntimeError, "pending"):
+        ad.decode_forward(toks, pos, sampling_params=_greedy(B), **kw)
+    with expect_error(RuntimeError, "second deferred"):
+        ad.decode_forward(toks, pos, defer_device_sampling=True, **kw)
+    with expect_error(RuntimeError, "release_request while a deferred decode is pending"):
+        ad.release_request(0)
+    with expect_error(RuntimeError, "propose_draft_tokens while a deferred decode is pending"):
+        ad.propose_draft_tokens(1, torch.zeros(B, 2, dtype=torch.int32), torch.full((B, 2), -1), torch.ones(B))
+    assert gen.live_slots(kv) == [0] and backend.decodes == decodes  # (refused: nothing released, nothing ran)
+    allowed = (tok + 5) % VOCAB  # the grammar forbids the model's pick (tok + 1)
+    bm = torch.full((B, -(-VOCAB // 32)), -1, dtype=torch.int32)  # all -1: an unconstrained row
+    bm[0] = 0
+    bm[0, allowed // 32] = 1 << (allowed % 32)
+    ids = ad.process_decode_output_host(
+        ad.sample_deferred_decode(held, sampling_params=_greedy(B), grammar_bitmask=bm), is_tokens=True
+    )
+    assert ids.reshape(-1).tolist() == [allowed, 0, 0, 0]
+    assert backend.decodes == decodes + 1 and backend.mask_calls == [("set", [0]), ("clear",)]
+    nxt = ad.process_decode_output_host(_decode(ad, kv, [allowed, 0, 0, 0], [11, -1, -1, -1], [_blocks(0, 14)]),
+                                        is_tokens=True)  # fmt: skip
+    assert nxt.reshape(-1).tolist()[0] == (allowed + 1) % VOCAB  # unconstrained again
+    assert kv.state[0] == p + [tok, allowed]
+    # a resident chain step (reload_inputs=False: the decode layout did not change) is held and masked the same way
+    allowed2 = (allowed + 9) % VOCAB
+    held = ad.decode_forward(torch.zeros(B, 1, dtype=torch.int32), torch.full((B,), -1, dtype=torch.int32),
+                             page_table=None, kv_cache=kv, enable_trace=True, read_from_device=False,
+                             reload_inputs=False, defer_device_sampling=True)  # fmt: skip
+    bm2 = torch.full((B, -(-VOCAB // 32)), -1, dtype=torch.int32)
+    bm2[0] = 0
+    bm2[0, allowed2 // 32] = 1 << (allowed2 % 32)
+    ids = ad.process_decode_output_host(
+        ad.sample_deferred_decode(held, sampling_params=_greedy(B), grammar_bitmask=bm2), is_tokens=True
+    )
+    assert ids.reshape(-1).tolist()[0] == allowed2
+    assert backend.mask_calls[-2:] == [("set", [0]), ("clear",)]
+    assert kv.state[0] == p + [tok, allowed, (allowed + 1) % VOCAB]
+    # a constrained row that allows no token is refused, and the adapter stays failed (the plugin poisons the runner)
+    held = ad.decode_forward(torch.tensor([[allowed2], [0], [0], [0]], dtype=torch.int32),
+                             torch.tensor([13, -1, -1, -1]), defer_device_sampling=True, **kw)  # fmt: skip
+    bm[0] = 0
+    with expect_error(ValueError, "allows no token"):
+        ad.sample_deferred_decode(held, sampling_params=_greedy(B), grammar_bitmask=bm)
+    with expect_error(RuntimeError, "failed earlier"):
+        ad.decode_forward(toks, pos, defer_device_sampling=True, **kw)
+    with expect_error(RuntimeError, "failed earlier"):  # every later call, not only the deferred route
+        ad.decode_forward(toks, pos, sampling_params=_greedy(B), **kw)
+    with expect_error(RuntimeError, "failed earlier"):
+        ad.prefill_forward(_history([p]), page_table=_table([_blocks(1, 10)], 1), kv_cache=kv, prompt_lens=[10],
+                           start_pos=[0], empty_slots=[1], sampling_params=_greedy(1))  # fmt: skip
+
+    # the rows' mapping: two live requests under a 2-cycle remap (plugin row 0 -> generator slot 1): each plugin row's
+    # mask constrains its own request, on the held reload step and on the resident chain step after it (whose live
+    # slots, sorted [0, 1], differ from the plugin's row order [1, 0])
+    def bit(x):  # (bit x % 32 of an int32 word)
+        return (1 << (x % 32)) - (1 << 32 if x % 32 == 31 else 0)
+
+    ad, backend, gen, kv = _adapter()
+    ad.enable_device_grammar()
+    pa, pb = _prompt(10, 1), _prompt(20, 30)
+    out = ad.prefill_forward(_history([pa, pb]), page_table=_table([_blocks(0, 10), _blocks(1, 20)], 2), kv_cache=kv,
+                             prompt_lens=[10, 20], start_pos=[0, 0], empty_slots=[0, 1], sampling_params=_greedy(2))  # fmt: skip
+    ta, tb = int(out[0][0, 0]), int(out[0][1, 0])
+    held = ad.decode_forward(torch.tensor([[tb], [ta], [0], [0]], dtype=torch.int32), torch.tensor([20, 10, -1, -1]),
+                             page_table=_table([_blocks(1, 22), _blocks(0, 12)], B), kv_cache=kv, enable_trace=True,
+                             read_from_device=False, slot_remap=torch.tensor([1, 0, 2, 3], dtype=torch.int32),
+                             reload_inputs=True, reload_page_table=False, reload_sampling_params=True,
+                             reset_sampling_state=True, defer_device_sampling=True)  # fmt: skip
+    xa, xb = (ta + 7) % VOCAB, (tb + 11) % VOCAB  # what each request's grammar allows
+    bm = torch.full((B, -(-VOCAB // 32)), -1, dtype=torch.int32)
+    bm[0], bm[1] = 0, 0
+    bm[0, xb // 32], bm[1, xa // 32] = bit(xb), bit(xa)  # plugin row 0 = request b, row 1 = request a
+    ids = ad.process_decode_output_host(
+        ad.sample_deferred_decode(held, sampling_params=_greedy(B), grammar_bitmask=bm), is_tokens=True
+    )
+    assert ids.reshape(-1).tolist()[:2] == [xb, xa] and ad._alias[:2] == [1, 0]
+    assert kv.state[1] == pb + [tb] and kv.state[0] == pa + [ta]
+    ya, yb = (xa + 3) % VOCAB, (xb + 5) % VOCAB
+    held = ad.decode_forward(torch.zeros(B, 1, dtype=torch.int32), torch.full((B,), -1, dtype=torch.int32),
+                             page_table=None, kv_cache=kv, enable_trace=True, read_from_device=False,
+                             reload_inputs=False, defer_device_sampling=True)  # fmt: skip
+    bm = torch.full((B, -(-VOCAB // 32)), -1, dtype=torch.int32)
+    bm[0], bm[1] = 0, 0
+    bm[0, yb // 32], bm[1, ya // 32] = bit(yb), bit(ya)
+    ids = ad.process_decode_output_host(
+        ad.sample_deferred_decode(held, sampling_params=_greedy(B), grammar_bitmask=bm), is_tokens=True
+    )
+    assert ids.reshape(-1).tolist()[:2] == [yb, ya]
+    assert backend.mask_calls == [("set", [0, 1]), ("clear",), ("set", [0, 1]), ("clear",)]
+    # a bitmask of another width (or dtype) than ceil(V / 32) int32 words is refused, not cut or zero-filled
+    held = ad.decode_forward(torch.zeros(B, 1, dtype=torch.int32), torch.full((B,), -1, dtype=torch.int32),
+                             page_table=None, kv_cache=kv, enable_trace=True, read_from_device=False,
+                             reload_inputs=False, defer_device_sampling=True)  # fmt: skip
+    with expect_error(ValueError, "int32"):
+        ad.sample_deferred_decode(
+            held, sampling_params=_greedy(B), grammar_bitmask=torch.zeros(B, 3, dtype=torch.int32)
+        )
 
 
 def test_device_top_k_follows_the_head_gather(monkeypatch):
@@ -1019,6 +1166,31 @@ class _MockPrefixBackend(_MockStackBackend):
 
 class _MockPrefix1Backend(_MockPrefixBackend):
     snapshot_entries = 1
+
+
+class _MockPrefixCutBackend(_MockPrefixBackend):
+    """+ the TP prefill's in-replay cut state (GLM53_PF_KDA_SNAPSHOT: ``kda_checkpoint_in_replay``): the chunk that
+    carries the cut ``snap_at`` with ``cut_snap`` hands that entry the slot's state AT the cut -- the tokens it consumed
+    through snap_at -- in the same replay. ``cut_wrong`` (the negative control): the chunk's END state instead, what a
+    snapshot_after on the whole last pass would hold"""
+
+    kda_checkpoint_in_replay = True
+    cut_wrong = False
+
+    def __init__(self, max_batch: int):
+        super().__init__(max_batch)
+        self.cuts: list = []  # (slot, chunk_start, n_valid, snap_at, cut_snap) of every chunk that wrote a cut snapshot
+
+    def prefill_chunk(self, tokens, *, kv_cache, slot, chunk_start, n_valid, logits_rows, sample=None, io=None,
+                      snap_at=None, cut_snap=None, **kw):  # fmt: skip
+        out = super().prefill_chunk(tokens, kv_cache=kv_cache, slot=slot, chunk_start=chunk_start, n_valid=n_valid,
+                                    logits_rows=logits_rows, sample=sample, io=io, **kw)  # fmt: skip
+        if cut_snap is not None:
+            assert snap_at is not None and chunk_start < snap_at <= chunk_start + n_valid, (snap_at, chunk_start)
+            self.cuts.append((slot, chunk_start, n_valid, snap_at, cut_snap))
+            st = kv_cache.state[slot]
+            kv_cache.state[self.max_batch + cut_snap] = list(st if self.cut_wrong else st[:snap_at])
+        return out
 
 
 def _prefix_adapter(monkeypatch, backend_cls=None):
@@ -1184,6 +1356,12 @@ def test_prefix_cache_holds_lru_and_eviction_fallbacks(monkeypatch):
     # ---- GLM53_STACK_PREFIX_EXACT (grid 512 here, min gain 128): F's last chunk [512, 700) ends off the grid and off
     #      the 128 boundary -> split at 640: [512, 640) head-less with the snapshot at 640 (superseding F's 512 tail),
     #      then [640, 700) sampled; the next turn (vLLM proposes its full 64-token blocks, 640) attaches at 640
+    # the default min gain (GLM53_STACK_PREFIX_EXACT_MIN unset): a last chunk whose last 128 boundary gains 1,023
+    # tokens over the chunk's start stays whole, one that gains 1,024 splits there (grid 8,192: no grid boundary inside)
+    if "GLM53_STACK_PREFIX_EXACT_MIN" not in os.environ:
+        n_splits, pc.exact, backend.prefill_chunk_tokens = pc.stats["exact_splits"], True, 8192
+        assert pc.exact_splits([1025], [2100]) == {} and pc.exact_splits([1024], [2100]) == {0: 2048}
+        pc.stats["exact_splits"] = n_splits
     backend.prefill_chunk_tokens, pc.exact, pc.exact_min = 512, True, 128
     f = _prompt(700, 91)
     row_f = [1 + 3 * BPS + 12 + j for j in range(-(-len(f) // BLOCK_SIZE))]  # unused blocks of request 3's pool
@@ -1299,7 +1477,483 @@ def test_prefix_cache_holds_lru_and_eviction_fallbacks(monkeypatch):
     _prefill_steps(ad, kv, h, _blocks(1, len(h)), slot=3, ends=[128, len(h)])
     assert list(pc.store.entries) == [pc.store.key(h, 128)] and pc.stats["snapshots_skipped"] == 1
     assert ad.confirm_prefix_cache_hit(q, [], 256) == 0  # the aborted request's hit is gone: vLLM is told so
+
+    # ---- GLM53_STACK_PREFIX_CUT (+ GLM53_PF_KDA_SNAPSHOT): the exact split's snapshot inside the last pass. F's last
+    #      chunk [512, 700) runs as ONE replay (the split above: [512, 640) + [640, 700), 3 replays for F; here 2) whose
+    #      pass hands the entry the state at 640 (snapshot_cut); the store registers it at 640 exactly as the split's
+    #      (key, pages, the 512 tail superseded). G's uncut [384, 700) cuts at 640 too. F's next turn attaches at 640
+    #      and equals its cold prefill (state, first token). Under the knob GLM53_STACK_PREFIX_EXACT_MIN defaults to 128
+    monkeypatch.setattr(gvs, "PREFIX_CUT", True)
+    ad_x = _prefix_adapter(monkeypatch)[0]  # without the exact split (the cuts' only source) the knob is idle: built
+    assert ad_x.prefix.cut and not ad_x.prefix.exact
+    monkeypatch.setattr(gvs, "PREFIX_EXACT", True)
+    with expect_error(ValueError, "GLM53_STACK_PREFIX_CUT=1 needs the TP prefill"):
+        _prefix_adapter(monkeypatch)  # no in-replay cut state on the backend: refused when the cache is built
+    monkeypatch.setattr(gvs, "PREFIX_CACHE", True)
+    # the launch's stack-side settings (prefix_cut_env): the keys the environment does not name; nothing with the knob
+    # off or without the exact split (no cut: the cut scan would run in every replay for no snapshot)
+    both = {"GLM53_STACK_PREFIX_CUT": "1", "GLM53_PF_KDA_SNAPSHOT": "1"}
+    assert gvs.prefix_cut_env({}) == both and gvs.prefix_cut_env({"GLM53_PF_KDA_SNAPSHOT": "0"}) == {
+        "GLM53_STACK_PREFIX_CUT": "1"
+    }
+    monkeypatch.setattr(gvs, "PREFIX_EXACT", False)
+    assert gvs.prefix_cut_env({}) == {} and not gvs.prefix_cut_active()
+    monkeypatch.setattr(gvs, "PREFIX_EXACT", True)
+    monkeypatch.setattr(gvs, "PREFIX_CUT", False)
+    assert gvs.prefix_cut_env({}) == {}
+    monkeypatch.setattr(gvs, "PREFIX_CUT", True)
+    with expect_error(ValueError, "GLM53_STACK_PREFIX_CUT=1 needs GLM53_PF_KDA_SNAPSHOT=1"):
+        monkeypatch.delenv("GLM53_STACK_PREFIX_CUT", raising=False)  # (the launch sets it: removed again below)
+        monkeypatch.setenv("GLM53_PF_KDA_SNAPSHOT", "0")  # an explicit 0 under the knob
+        GLM53StackForCausalLM.initialize_vllm_model(None, None, B, SEQ)  # ... and before the build on a launch
+    assert os.environ.pop("GLM53_STACK_PREFIX_CUT") == "1"  # the launch set the stack-side knob before it refused
+    monkeypatch.delenv("GLM53_PF_KDA_SNAPSHOT")
+    root = Path(__file__).resolve().parents[4]
+    # the import-time defaults per environment: PREFIX_CUT / PREFIX_EXACT_MIN / the keys prefix_cut_env sets. On for the
+    # 8x4 served exact split (128); off with an explicit CUT=0 or KDA_SNAPSHOT=0, another mesh, no exact split, a
+    # non-op KDA scan, a non-TP prefill or the PMK chain on the KDA attention (GLM53_PF_MODE=pmk / GLM53_PMK_LAYERS > 0,
+    # GLM53_PMK_SLOTS naming attn: auto by default) (1,024); an explicit EXACT_MIN or knob value wins; an explicit CUT=1
+    # without the exact split sets nothing
+    code = (
+        "import importlib, os, sys\nfrom models.demos.glm53_flash.tt import generator_vllm_stack as g\n"
+        "off = g.PREFIX_EXACT_MIN\nos.environ['GLM53_STACK_PREFIX_CUT'] = '1'\n"
+        "print('EXACT_MIN', off, importlib.reload(g).PREFIX_EXACT_MIN, 'ttnn' in sys.modules)\n"
+        "def at(**kw):\n"
+        "    for k in [k for k in os.environ if k.startswith('GLM53_')]:\n"
+        "        del os.environ[k]\n"
+        "    os.environ.update({'GLM53_' + k: v for k, v in kw.items()})\n"
+        "    m = importlib.reload(g)\n"
+        "    return f'{int(m.PREFIX_CUT)}/{m.PREFIX_EXACT_MIN}/{len(m.prefix_cut_env())}'\n"
+        "S = dict(MESH_SHAPE='8,4', STACK_PREFIX='1', STACK_PREFIX_EXACT='1')\n"
+        "print('DEFAULTS', at(**S), at(**S, STACK_PREFIX_CUT='0'), at(**S, PF_KDA_SNAPSHOT='0'), "
+        "at(**S, STACK_PREFIX_EXACT_MIN='2048'), at(**S, STACK_PREFIX_CUT='1', PF_KDA_SNAPSHOT='1'), "
+        "at(**S, PF_KDA_SNAPSHOT='1'), at(**{**S, 'MESH_SHAPE': '1,8'}), at(MESH_SHAPE='8,4', STACK_PREFIX='1'), "
+        "at(**S, PF_KDA_SCAN='pmk'), at(**S, STACK_PREFILL='decode'), at(**S, PF_MODE='pmk'), "
+        "at(**S, PF_MODE='pmk', PMK_SLOTS='ffn'), at(**S, PMK_LAYERS='4'), at(**S, PMK_LAYERS='4', PMK_SLOTS='none'), "
+        "at(MESH_SHAPE='8,4', STACK_PREFIX='1', STACK_PREFIX_CUT='1'), 'ttnn' in sys.modules)"
+    )
+    env = {**{k: v for k, v in os.environ.items() if not k.startswith("GLM53_")}, "PYTHONPATH": str(root)}
+    r = subprocess.run(
+        [sys.executable, "-c", code], cwd=str(root), env=env, capture_output=True, text=True, timeout=300
+    )
+    assert "EXACT_MIN 1024 128 False" in r.stdout, (r.stdout[-500:], r.stderr[-2000:])  # knob off: the 1,024 default
+    assert (
+        "DEFAULTS 1/128/2 0/1024/0 0/1024/0 1/2048/2 1/128/0 1/128/1 0/1024/0 0/1024/0 0/1024/0 0/1024/0 "
+        "0/1024/0 1/128/2 0/1024/0 1/128/2 1/128/0 False" in r.stdout
+    ), (r.stdout[-500:], r.stderr[-2000:])
+    ad, backend, gen, kv = _prefix_adapter(monkeypatch, _MockPrefixCutBackend)
+    pc = ad.prefix
+    assert pc.cut
+    backend.prefill_chunk_tokens, pc.exact, pc.exact_min, pc.head = 512, True, 128, 128
+    fc = _prompt(700, 91)
+    row_fc = _blocks(3, len(fc))
+    n, nc = len(backend.state_io), len(backend.chunks)
+    first_fc = _prefill_steps(ad, kv, fc, row_fc, slot=3, ends=[512, len(fc)])
+    g = ad._alias[3]
+    e640 = pc.store.entries[pc.store.key(fc, 640)]
+    assert [c_[:3] for c_ in backend.chunks[nc:]] == [(g, 0, 512), (g, 512, 188)]  # 2 replays: no [640, 700) one
+    assert [r[1:] for r in backend.state_io[n:]] == [(0, None, 0), (512, None, None)]  # 512 snapshot_after; 640 cut
+    assert backend.cuts == [(g, 512, 188, 640, e640.device_entry)] and kv.state[B + e640.device_entry] == fc[:640]
+    assert e640.n_tokens == 640 and list(e640.pages) == row_fc[:10] and pc.store.key(fc, 512) not in pc.store.entries
+    assert kv.state[g] == fc and first_fc == (fc[-1] + 1) % VOCAB and pc.tail[g] == pc.store.key(fc, 640)
+    assert pc.stats["exact_splits"] == pc.stats["exact_cuts"] == 1 and gen.counters["prefix_cut_snapshots"] == 1
+    ad.release_request(3)
+    # F's next turn (vLLM proposes its 10 full blocks): attaches the in-pass snapshot at 640; == its cold prefill
+    f2 = fc[:640] + _prompt(30, 95)
+    assert ad.confirm_prefix_cache_hit(f2, [], 640) == 640
+    row_f2 = row_fc[:10] + _blocks(0, len(f2))[10:]
+    out = ad.prefill_forward(_history([f2]), page_table=_table([row_f2], 1), kv_cache=kv, prompt_lens=[len(f2)],
+                             start_pos=[640], empty_slots=[0], sampling_params=_greedy(1))  # fmt: skip
+    g2 = ad._alias[0]
+    assert backend.state_io[-1] == (g2, 640, e640.device_entry, None) and pc.stats["attaches"] == 1
+    out_c = ad.prefill_forward(_history([f2]), page_table=_table([_blocks(2, len(f2))], 1), kv_cache=kv,
+                               prompt_lens=[len(f2)], start_pos=[0], empty_slots=[1], sampling_params=_greedy(1))  # fmt: skip
+    assert (
+        kv.state[g2] == kv.state[ad._alias[1]] == f2
+        and int(out[0][0, 0]) == int(out_c[0][0, 0]) == (f2[-1] + 1) % VOCAB
+    )
+    assert pc.stats["snapshots_skipped"] >= 1 and len(backend.cuts) == 1  # the cold f2's 640 is registered already
+    ad.release_request(0)
+    ad.release_request(1)
+    # G: [0, 384) (snapshot at 384), then the uncut [384, 700) -> cut at 640 in its one replay
+    gq = _prompt(700, 37)
+    nc = len(backend.chunks)
+    _prefill_steps(ad, kv, gq, [1 + 16 + j for j in range(-(-len(gq) // BLOCK_SIZE))], slot=3, ends=[384, len(gq)])
+    g = ad._alias[3]
+    assert [c_[1:3] for c_ in backend.chunks[nc:]] == [(0, 384), (384, 316)]
+    assert backend.cuts[-1][:4] == (g, 384, 316, 640)
+    assert kv.state[B + backend.cuts[-1][4]] == gq[:640] and pc.stats["exact_cuts"] == 2
+    ad.release_request(3)
+    # the generator's refusals (no state touched): a cut outside its chunk, two snapshots on one row, no cut state
+    hist, tbl = _history([gq]), _table([_blocks(1, len(gq))], 1)
+    with expect_error(ValueError, "snapshot_cut row 0: the cut 704"):
+        gen.prefill_forward(
+            hist, page_table=tbl, kv_cache=kv, prompt_lens=[700], empty_slots=[1], snapshot_cut={0: (0, 704)}
+        )
+    with expect_error(ValueError, "one snapshot per row"):
+        gen.prefill_forward(hist, page_table=tbl, kv_cache=kv, prompt_lens=[700], empty_slots=[1],
+                            snapshot_cut={0: (0, 640)}, snapshot_after={0: 1})  # fmt: skip
+    backend.kda_checkpoint_in_replay = False
+    with expect_error(ValueError, "snapshot_cut needs a kda_checkpoint_in_replay backend"):
+        gen.prefill_forward(
+            hist, page_table=tbl, kv_cache=kv, prompt_lens=[700], empty_slots=[1], snapshot_cut={0: (0, 640)}
+        )
+    # negative control: an entry that takes the pass's END state (700 tokens) at 640 is caught by the next turn
+    ad, backend, gen, kv = _prefix_adapter(monkeypatch, _MockPrefixCutBackend)
+    backend.cut_wrong, backend.prefill_chunk_tokens, ad.prefix.exact, ad.prefix.exact_min = True, 512, True, 128
+    _prefill_steps(ad, kv, fc, row_fc, slot=3, ends=[512, len(fc)])
+    ad.release_request(3)
+    assert ad.confirm_prefix_cache_hit(f2, [], 640) == 640
+    with expect_error(AssertionError, "state holds 700 tokens, chunk starts at 640"):
+        ad.prefill_forward(_history([f2]), page_table=_table([row_f2], 1), kv_cache=kv, prompt_lens=[len(f2)],
+                           start_pos=[640], empty_slots=[0], sampling_params=_greedy(1))  # fmt: skip
+    # the device side (a stub-ttnn child): the bounded cut scan per KDA rank, kda_prefill_tp's extra scan + conv
+    # history into the cut scratch (knob off: the served calls only), TPPrefill.prefill's copy of the cut scratches +
+    # the DSA rows below the cut behind the replay, StackBackend.prefill_chunk's pass-through; the DSA rings AT the cut
+    # (GLM53_STACK_PREFIX_CUT: the ring-rows rule, the ring cut scratch written by the per-request program and copied
+    # instead of the slot's pass-end ring == a prefill ended at P bitwise on torch stand-ins, the forward's arming)
+    _stub_child(_CUT_CHILD, "CUT_OK")
     assert "ttnn" not in sys.modules
+
+
+_CUT_CHILD = r"""
+import sys
+from types import SimpleNamespace
+from unittest import mock
+
+import torch
+
+sys.modules["ttnn"] = mock.MagicMock()  # prefill_tp / stack_model module-level ttnn imports; every op below is a mock
+import ttnn  # noqa: E402
+
+from models.autoports.zai_org_glm_5_3_flash.tt import prefill_tp as PT  # noqa: E402
+from models.autoports.zai_org_glm_5_3_flash.tt import stack_model as STM  # noqa: E402
+from models.autoports.zai_org_glm_5_3_flash.tt.config import DENSE_KDA, SPARSE_DSA  # noqa: E402
+
+
+def refused(fn, err=ValueError):
+    try:
+        fn()
+    except err:
+        return True
+    return False
+
+
+# ---- 1. the bounded cut scan's interval per KDA rank. kda chronology.hpp derive / derive_interval, mirrored: every rank
+#         of the mesh's axis 0 holds the WHOLE chunk; under kda_cut_bounds each runs exactly the cut's rows / 32 first
+#         chunks of it; the served unbounded scan (start 0) gives every rank its whole chunk; a replicated [0, rows)
+#         bound (the negative control) leaves every rank but 0 with no valid row -- its cut state never written
+def derive(start, rank, parts, rows):
+    return dict(first=(start // rows) % parts, head=rows - start % rows, split=parts > 1 and start % rows != 0,
+                valid=rows)
+
+
+def derive_interval(start, end, rank, parts, rows):
+    t, length = derive(start, rank, parts, rows), end - start
+    if parts == 1:
+        t["valid"] = length
+        return t
+    step = (rank + parts - t["first"]) % parts
+    tail_begin = t["head"] + (parts - 1) * rows
+    if step == 0:
+        t["valid"] = min(length, t["head"]) + max(0, length - tail_begin)
+    else:
+        begin = t["head"] + (step - 1) * rows
+        t["valid"] = 0 if length <= begin else min(length - begin, rows)
+    return t
+
+
+for c, rows, ranks in ((1024, 32, 8), (1024, 640, 8), (2048, 1280, 8), (8192, 8192, 8), (2048, 640, 1), (1024, 96, 4)):
+    starts, ends = PT.kda_cut_bounds(c, rows, ranks)
+    assert len(starts) == len(ends) == ranks
+    for r in range(ranks):
+        t = derive_interval(starts[r], ends[r], r, ranks, c)
+        assert t["valid"] == rows and not t["split"] and (ranks == 1 or t["first"] == r), (c, rows, r, t)
+        assert derive(0, r, ranks, c)["valid"] == c
+    if ranks > 1:
+        assert [derive_interval(0, rows, r, ranks, c)["valid"] for r in range(ranks)] == [rows] + [0] * (ranks - 1)
+assert all(refused(lambda a=a: PT.kda_cut_bounds(*a)) for a in ((1024, 0, 8), (1024, 48, 8), (1024, 1056, 8)))
+assert PT.kda_snap_rows(1664, 1024, 700, 1024) == (True, 640) and PT.kda_snap_rows(None, 1024, 700, 1024) == (False, 32)
+
+# ---- 2. kda_prefill_tp: knob off = the served calls only; snap = ONE more recurrent_chunk_scan with the served call's
+#         prepared inputs and entry state, bounded by the per-rank words, and the conv history at the cut's fp32 end
+#         (_cut_history), both written into the cut scratch (after the served state into the scratch)
+conv_history, cut_history = PT._conv_history, PT._cut_history  # (the real ones: part 2b)
+kops = ttnn.experimental.kda
+kops.qkv_causal_conv1d_silu.return_value = ("q", "k", "v")
+kops.prepare_chunk_recurrence.return_value = ("vb", "kd", "qd", "intra", "kdt", "fd", "tinv")
+scans, hist, writes = [], [], []
+kops.recurrent_chunk_scan.side_effect = lambda *a, **k: (scans.append((a, k)), ("y%d" % len(scans), "S%d" % len(scans)))[1]
+PT.pf_mm = lambda ds, x, **k: mock.MagicMock()
+PT._conv_history = lambda qkv, carry, rows, end: (hist.append(end), "carry@" + end)[1]
+PT._cut_history = lambda qkv, rows, end: (hist.append("cut@" + end), "carry@" + end)[1]
+ttnn.reshape.side_effect = lambda t, shape, *a: t if isinstance(t, str) else mock.MagicMock()
+kda = SimpleNamespace(h=2, d=128, width=256, ds_qkv=None, ds_lowrank=None, _pf=lambda *a: "gate", w_gb=None,
+                      ckc_fp32="ckc32", _decay=lambda f: mock.MagicMock(), read_slot=lambda st, s: ("carry0", "s0"),
+                      row_ids=mock.MagicMock(), taps_prefill=(), conv_program=None, zero_u32="ZERO", ckc_kda=None,
+                      o_norm=None, eps=1e-6, ds_o=None, write_slot=lambda st, s, c_, r_: writes.append((st, s, c_, r_)))
+x = SimpleNamespace(shape=(1, 1, 64, 4096))
+PT.kda_prefill_tp(kda, x, "scratch", "VE", "VEF", scan="op")
+assert len(scans) == 1 and "actual_end" not in scans[0][1] and scans[0][1]["actual_start"] == "ZERO"
+assert hist == ["VEF"] and writes == [("scratch", 0, "carry@VEF", "S1")], writes
+scans.clear(), hist.clear(), writes.clear()
+PT.kda_prefill_tp(kda, x, "scratch", "VE", "VEF", scan="op", snap=("SEU", "cut_scratch", "SSU", "SEF"))
+assert len(scans) == 2 and scans[1][0] == scans[0][0] and scans[0][0][:7] == ("vb", "kd", "qd", "intra", "kdt",
+                                                                             scans[0][0][5], "tinv")
+assert "actual_end" not in scans[0][1] and scans[0][1]["actual_start"] == "ZERO"
+assert scans[1][1]["actual_start"] == "SSU" and scans[1][1]["actual_end"] == "SEU" and scans[1][1]["groups_per_head"] == 1
+assert scans[1][1]["tail_entry_states"] is scans[0][1]["tail_entry_states"]
+assert hist == ["VEF", "cut@SEF"] and writes == [("scratch", 0, "carry@VEF", "S1"), ("cut_scratch", 0, "carry@SEF", "S2")]
+assert refused(lambda: PT.kda_prefill_tp(kda, x, "scratch", "VE", "VEF", scan="grouped", snap=("a", "b", "c", "d")),
+               AssertionError)
+
+# ---- 2b. _cut_history == _conv_history bitwise at every cut (>= 32 rows: no predecessor row), on torch ops standing in
+#          for ttnn's (exact 0 / 1 selections, fp32 accumulation, a select); negative control: a 2-row end needs the
+#          predecessor carry, which only _conv_history reads
+bf = torch.bfloat16
+T_ = SimpleNamespace(
+    slice=lambda t, a, b: t[tuple(slice(x, y) for x, y in zip(a, b))], reshape=lambda t, sh: t.reshape(sh),
+    eq=lambda a, b: (a == b).float(), add=lambda a, b: a + b, lt=lambda a, b: (a < b).float(),
+    concat=lambda ts, dim: torch.cat(ts, dim=dim), typecast=lambda t, dt: t.to(bf if dt is PT.BF16 else torch.float32),
+    matmul=lambda a, b, **k: (a.float() @ b.float()).to(bf), to_layout=lambda t, lay, **k: t,
+    where=lambda c, a, b: torch.where(c != 0, a, b), deallocate=lambda t: None, TILE_LAYOUT=0, ROW_MAJOR_LAYOUT=1)
+real_ttnn, PT.ttnn = PT.ttnn, T_
+g_ = torch.Generator().manual_seed(7)
+qkv, carry0 = torch.randn(1, 1, 64, 12, generator=g_).to(bf), torch.randn(1, 3, 12, generator=g_).to(bf)
+rows_f = torch.arange(64, dtype=torch.float32).reshape(1, 1, 64, 1)
+for end in (32, 64):
+    e_f = torch.full((1, 1, 1, 1), float(end))
+    a_, b_ = cut_history(qkv, rows_f, e_f), conv_history(qkv, carry0, rows_f, e_f)
+    assert a_.dtype == b_.dtype == bf and torch.equal(a_.view(torch.int16), b_.view(torch.int16)), end
+    assert torch.equal(a_.reshape(3, 12), qkv[0, 0, end - 3 : end]), end
+e_f = torch.full((1, 1, 1, 1), 2.0)
+assert not torch.equal(cut_history(qkv, rows_f, e_f), conv_history(qkv, carry0, rows_f, e_f))
+PT.ttnn = real_ttnn
+
+# ---- 3. TPPrefill.prefill: with cut_snap the cut scratches (S pages / conv row of every KDA layer) + the slot's DSA rows
+#         of the units below the cut + every prefill indexer's ring cut scratch (GLM53_STACK_PREFIX_CUT: the ring AT the
+#         cut, in place of the slot's ring = the pass's end) go to the entry's virtual slot right BEHIND the replay that
+#         wrote them; a ring no prefill indexer writes moves from the slot; knob off (no cut): the served write + replay
+#         only; a cut its chunk does not carry / no GLM53_PF_KDA_SNAPSHOT / sparse_dsa layers without the ring cut:
+#         refused before any device work
+order = []
+
+
+def T(addr, shape):
+    return SimpleNamespace(shape=shape, padded_shape=shape, buffer_address=lambda a=addr: a)
+
+
+lay = [SimpleNamespace(kind=DENSE_KDA, scratch=SimpleNamespace(S=T(0x10, (1, 2, 128, 128)), C=T(0x11, (1, 3, 32, 768))),
+                       cut_scratch=SimpleNamespace(S=T(0x20, (1, 2, 128, 128)), C=T(0x21, (1, 3, 32, 768)))),
+       SimpleNamespace(kind=SPARSE_DSA, mla=SimpleNamespace(idx=SimpleNamespace(ring=T(0x400, (11, 1, 32, 256)),
+                                                                                 ring_cut=T(0x500, (1, 1, 32, 256)))))]
+states = [[(T(0x100 + c_, (4, 2, 128, 128)), T(0x200 + c_, (1, 3, 32, 768))), None] for c_ in range(3)]
+
+
+def dsa_ops(kv, dst, src, upto=None):  # StackBackend._dsa_ops' records: a pooled-key store (64 tiles a slot: the units
+    # < upto), the sparse_dsa indexer's ring (0x400) and a ring no prefill indexer writes (0x600)
+    m = 64 if upto is None else -(-upto // 128) * 4
+    return [(1, 0x300, src * 64, 0x300, dst * 64, m, 2048, 0), (1, 0x400, src * 8, 0x400, dst * 8, 8, 2048, 0),
+            (1, 0x600, src * 8, 0x600, dst * 8, 8, 2048, 0)]
+
+
+tp = object.__new__(PT.TPPrefill)
+tp.b = SimpleNamespace(chunk=4, slot_ops=SimpleNamespace(run=lambda ops: order.append(("ops", list(ops)))),
+                       _dsa_ops=dsa_ops, snapshot_has_mtp=lambda: False)
+tp.kv, tp.layers, tp.start_align, tp.max_batch, tp.slot_rows = SimpleNamespace(states=states, extra={}), lay, 64, 8, 11
+tp.kda_snapshot, tp.sio, tp.counters, tp.mtp_mode, tp.nohead, tp.traces_nh = True, object(), dict(slot_ops=0), "", False, {}
+tp.dsa, tp.ring_cut, tp._mtp_ix = True, True, None
+tp.plan, tp.bucket_for, tp._sparse = (lambda s, n: (1024, 0)), (lambda n, sparse=False: 1024), (lambda s, n: False)
+tp._check_window = lambda *a: None
+tp.replay = lambda c, t=0, head=True: order.append(("replay", c))
+
+
+def write_inputs(c, tokens, **k):
+    order.append(("write", k.get("snap_at"), k.get("state_snap")))
+    return k.get("snap_at") is not None and not PT.ci_carry_missed(k["chunk_start"], k["n_valid"], k["snap_at"])
+
+
+tp.write_inputs = write_inputs
+tok = torch.zeros(1024, dtype=torch.int64)
+assert tp.prefill(tok, slot=5, chunk_start=1024, n_valid=700) == 1024
+assert order == [("write", None, None), ("replay", 1024)] and tp.kv.extra == {}  # knob off: no cut, no copies
+order.clear()
+tp.prefill(tok, slot=5, chunk_start=1024, n_valid=700, snap_at=1664, cut_snap=2)  # entry 2 = virtual slot 10
+ops = [(1, 0x20, 0, 0x102, 2 * 32, 32, 4096, 0), (2, 0x21, 0, 0x202, 0, 72, 2048, 2),
+       (1, 0x300, 5 * 64, 0x300, 10 * 64, 52, 2048, 0),  # the pooled keys of the 13 units below the cut, from the slot
+       (1, 0x500, 0, 0x400, 10 * 8, 8, 2048, 0),  # the ring from the ring cut scratch (not slot 5's)
+       (1, 0x600, 5 * 8, 0x600, 10 * 8, 8, 2048, 0)]  # a ring no prefill indexer writes: from the slot
+assert order == [("write", 1664, None), ("replay", 1024), ("ops", ops)], order
+assert tp.kv.extra["kda_snap_at"] == (5, 1664) and tp.counters["kda_cut_snapshots"] == 1
+assert tp.state_ops(5, into_scratch=False)[:2] == [(1, 0x10, 0, 0x101, 32, 32, 4096, 0), (2, 0x11, 0, 0x201, 0, 72, 2048, 1)]
+assert refused(lambda: tp.state_ops(5, into_scratch=True, cut=True), AssertionError)
+tp.prefill(tok, slot=5, chunk_start=2048, n_valid=700)  # the next replay rewrites the cut scratches: the tag goes
+assert tp.kv.extra["kda_snap_at"] is None and tp.counters["kda_cut_snapshots"] == 1
+# the MTP layer's indexer (GLM53_SPEC_MTP_SPARSE; its ring is the 0x600 record here): when the snapshot moves the MTP
+# state (snapshot_has_mtp) _mtp_ring_cut gives it a ring cut scratch and the entry takes the MTP ring from that scratch;
+# otherwise it has none and the record keeps the slot as its source
+for has in (True, False):
+    tp.b.snapshot_has_mtp = lambda h=has: h
+    tp._mtp_ix = SimpleNamespace(ring=T(0x600, (11, 1, 32, 256)),
+                                 ring_cut=T(0x700, (1, 1, 32, 256)) if tp._mtp_ring_cut() else None)  # fmt: skip
+    mtp = (1, 0x700, 0, 0x600, 10 * 8, 8, 2048, 0) if has else (1, 0x600, 5 * 8, 0x600, 10 * 8, 8, 2048, 0)
+    got = tp._cut_dsa_ops(10, 5, 1664)
+    assert got == ops[2:4] + [mtp], (has, got)
+tp.ring_cut, tp.b.snapshot_has_mtp = False, (lambda: True)
+assert tp._mtp_ring_cut() is False
+tp.ring_cut = True
+tp.b.snapshot_has_mtp, tp._mtp_ix = (lambda: False), None
+order.clear()
+assert refused(lambda: tp.prefill(tok, slot=5, chunk_start=1024, n_valid=700, snap_at=3072, cut_snap=2))
+tp.kda_snapshot = False
+assert refused(lambda: tp.prefill(tok, slot=5, chunk_start=1024, n_valid=700, snap_at=1664, cut_snap=2))
+tp.kda_snapshot, tp.ring_cut = True, False  # sparse_dsa layers without GLM53_STACK_PREFIX_CUT: no ring at the cut
+assert refused(lambda: tp.prefill(tok, slot=5, chunk_start=1024, n_valid=700, snap_at=1664, cut_snap=2))
+assert order == []
+
+# ---- 4. StackBackend.prefill_chunk -> _prefill_chunk_tp -> TPPrefill.prefill: cut_snap passes through (and only when
+#         given: the knob-off call is the served one); the decode-step prefill refuses it
+got = []
+sb = object.__new__(STM.StackBackend)
+kvo = SimpleNamespace(extra={})
+sb.tpp = SimpleNamespace(kv=kvo, sio=object(), nohead_ready=lambda s, n: True,
+                         prefill=lambda tokens, **k: (got.append(k), 1024)[1])
+sb._mtp_prefill_chunk = lambda *a: None
+sb.counters = dict(prefill_tokens=0)
+kw = dict(kv_cache=kvo, slot=5, chunk_start=1024, n_valid=700, logits_rows="none", io="io")
+sb.prefill_chunk(tok, snap_at=1664, cut_snap=2, **kw)
+sb.prefill_chunk(tok, **kw)
+assert got[0]["cut_snap"] == 2 and got[0]["snap_at"] == 1664 and "cut_snap" not in got[1], got
+sb.tpp = None
+assert refused(lambda: sb.prefill_chunk(tok, snap_at=1664, cut_snap=2, **kw))
+
+# ---- 5. the DSA ring AT the cut (GLM53_STACK_PREFIX_CUT): the slot's ring is the one the same pass rewrote for its
+#         END, so an entry that copied it would differ from a prefill ended at P in every sparse_dsa layer's ring
+#   5a. dsa_ring_rows == the chunk-end ring-rows rule written out inline (knob off: the same ring rows); at the cut it
+#       selects what a chunk that ended at P writes (positions P-4..P-1), not the pass end's
+def ring_rows_inline(chunk_start, n_valid, c):  # the chunk-end ring rows, written out
+    end = chunk_start + n_valid
+    rr = torch.full((1, 32), c, dtype=torch.int32)
+    base = 4 * (end // 4)
+    for j in range(4):
+        pos = base + j if base + j < end else base - 4 + j
+        if 0 <= pos - chunk_start < n_valid:
+            rr[0, j] = pos - chunk_start
+    return rr
+
+
+for c in (128, 1024, 2048, 8192):
+    for s0 in (0, 128, 32768):
+        for n in {1, 2, 3, 4, 5, 127, 128, c // 2 + 3, c - 1, c}:
+            assert torch.equal(PT.dsa_ring_rows(s0, s0 + n, n, c), ring_rows_inline(s0, n, c)), (c, s0, n)
+cut_rows = PT.dsa_ring_rows(32768, 34304, 34304 - 32768, 2048)  # the gate: A's tail [32768, 34467), P 34304
+assert torch.equal(cut_rows, ring_rows_inline(32768, 34304 - 32768, 2048))  # == B_ref's last piece [32768, 34304)
+assert cut_rows[0, :4].tolist() == [1532, 1533, 1534, 1535] and bool((cut_rows[0, 4:] == 2048).all())
+assert ring_rows_inline(32768, 34467 - 32768, 2048)[0, :4].tolist() == [1696, 1697, 1698, 1695]  # the pass end's
+
+
+#   5b. the replay's ring writes on torch stand-ins -- the REAL write_ring / _ring_src / _ring_to / _cut_dsa_ops, with
+#       page_gather and SlotOps as tile-page copies: A's pass [s, e) carrying the cut P writes the ring cut scratch,
+#       _cut_dsa_ops copies it into the entry, which then equals B_ref's slot ring after its chunk [s, P) bitwise; the
+#       slot's ring (a copy from the slot, the negative control) does not; a batched program (_ring_cut_now False) and
+#       knob off (no scratch / no input) write the served ring only
+class Buf:  # a TILE-layout DRAM tensor [rows, 1, 32, 256]: page p = row p // 8, column tile p % 8
+    def __init__(self, addr, t):
+        self.t, self.addr, self.shape, self.padded_shape = t, addr, tuple(t.shape), tuple(t.shape)
+
+    def buffer_address(self):
+        return self.addr
+
+    def page(self, p):
+        return self.t[p // 8, 0, :, (p % 8) * 32 : (p % 8 + 1) * 32]
+
+
+def page_gather(src, table, dst, n_pages, tiles_per_page, ncores=16, scatter=False, **k):
+    assert scatter and tiles_per_page == 1 and n_pages == PT.RING_TILES == 8
+    for i in range(n_pages):  # scatter: dst page table[i] <- src tile i
+        dst.page(int(table[0, i])).copy_(src[0, 0, :, i * 32 : (i + 1) * 32])
+
+
+T5 = SimpleNamespace(**vars(T_))
+T5.pad = lambda t, pads, value: torch.nn.functional.pad(t, (pads[1][0], pads[1][1], pads[0][0], pads[0][1]), value=value)
+T5.embedding = lambda idx, table, layout=None, dtype=None: table[idx.long()]
+real_pg, PT.page_gather, PT.ttnn = PT.page_gather, page_gather, T5
+s, c, P, e = 1024, 512, 1024 + 256, 1024 + 299  # e as 34,467: the pass ends inside a pool, its ring rows wrap
+KG = torch.randn(e + 64, 256, generator=g_)  # every position's [k | g] (fp32, as _kg_rm)
+
+
+def kg_pass(start, n_valid):  # one replay's [k | g] rows: its valid rows' positions, garbage padding rows
+    rows = torch.randn(c, 256, generator=g_) * 100
+    rows[:n_valid] = KG[start : start + n_valid]
+    return rows.reshape(1, 1, c, 256)
+
+
+ring, scr = Buf(0x400, torch.zeros(11, 1, 32, 256, dtype=bf)), Buf(0x500, torch.zeros(1, 1, 32, 256, dtype=bf))
+bufs = {0x400: ring, 0x500: scr}
+pages = lambda slot: torch.arange(8).reshape(1, -1) + 8 * slot  # noqa: E731
+ix = object.__new__(PT.DsaIndexer)
+ix.ring, ix.ring_cut = ring, scr
+ix.tpp = SimpleNamespace(_ring_cut_now=True, ring_cut_pages=torch.arange(8).reshape(1, -1))
+SA, SR, ENT = 0, 2, 8  # A's slot, B_ref's slot, pool entry 0 (virtual slot 8)
+ix.write_ring(kg_pass(s, e - s), SimpleNamespace(ring_rows=PT.dsa_ring_rows(s, e, e - s, c), ring_pages=pages(SA),
+                                                  cut_ring_rows=PT.dsa_ring_rows(s, P, P - s, c)), c)  # fmt: skip
+tp5 = object.__new__(PT.TPPrefill)
+tp5.layers, tp5._mtp_ix, tp5.kv = [SimpleNamespace(kind=SPARSE_DSA, mla=SimpleNamespace(idx=ix))], None, None
+tp5.b = SimpleNamespace(_dsa_ops=lambda kv, dst, src, upto=None: [(1, 0x400, src * 8, 0x400, dst * 8, 8, 2048, 0)])
+
+
+def slot_ops(ops):  # SlotOps kind 1: n pages from (src, page) to (dst, page)
+    for kind, sa, so, da, do_, n, nbytes, _ in ops:
+        assert kind == 1 and nbytes == 2048
+        for k in range(n):
+            bufs[da].page(do_ + k).copy_(bufs[sa].page(so + k).clone())
+
+
+cut_ops = tp5._cut_dsa_ops(ENT, SA, P)
+assert cut_ops == [(1, 0x500, 0, 0x400, ENT * 8, 8, 2048, 0)], cut_ops
+slot_ops(cut_ops)
+# B_ref: a prefill that ENDED at P -- its last chunk [s, P) in the same bucket (other padding rows), no cut
+ci_r = SimpleNamespace(ring_rows=PT.dsa_ring_rows(s, P, P - s, c), ring_pages=pages(SR),
+                       cut_ring_rows=torch.full((1, 32), c))  # fmt: skip
+ix.write_ring(kg_pass(s, P - s), ci_r, c)
+i16 = lambda t: t.contiguous().view(torch.int16)  # noqa: E731
+ref = ring.t[SR]
+assert torch.equal(i16(ring.t[ENT]), i16(ref)), "the in-pass entry's ring != the ring of a prefill ended at P"
+assert torch.equal(ref[0, :4], KG[P - 4 : P].to(bf)) and not bool(ref[0, 4:].any())  # rows 0..3 = positions P-4..P-1
+assert torch.equal(ring.t[SA][0, :4], KG[[e - 3, e - 2, e - 1, e - 4]].to(bf))  # the slot: the pass end's ring ...
+assert not torch.equal(i16(ring.t[SA]), i16(ref))  # ... which a copy from the slot would put into the entry
+calls = []
+PT.page_gather = lambda src, table, dst, *a, **k: calls.append(dst.addr)
+ix.tpp._ring_cut_now = False  # a batched / packed program (never carries a cut)
+ix.write_ring(kg_pass(s, P - s), ci_r, c)
+ix.tpp._ring_cut_now = True
+ix.write_ring(kg_pass(s, P - s), SimpleNamespace(ring_rows=ci_r.ring_rows, ring_pages=ci_r.ring_pages,
+                                                  cut_ring_rows=None), c)  # fmt: skip  # knob off: no input
+ix.ring_cut = None  # knob off: no scratch
+ix.write_ring(kg_pass(s, P - s), ci_r, c)
+assert tp5._cut_dsa_ops(ENT, SA, P) == [(1, 0x400, SA * 8, 0x400, ENT * 8, 8, 2048, 0)]  # no scratch: the slot's
+ix.ring_cut = scr
+ix.write_ring(kg_pass(s, P - s), ci_r, c)  # armed: the served write + the cut's
+assert calls == [0x400, 0x400, 0x400, 0x400, 0x500], calls
+PT.page_gather, PT.ttnn = real_pg, real_ttnn
+
+# ---- 6. TPPrefill.forward (the per-request program, captured per bucket) arms the ring cut write around its layers and
+#         the MTP fill and disarms it before the head; knob off: never armed
+seen = []
+tf = object.__new__(PT.TPPrefill)
+tf.ring_cut, tf._ring_cut_now, tf.sio, tf._probe, tf.persistent, tf.mtp_mode = True, False, None, {}, set(), "trace"
+tf.layers = [SimpleNamespace(L=3), SimpleNamespace(L=7)]
+tf.chunk_inputs, tf.mode, tf.pad_inputs, tf.embed = (lambda c: "ci"), (lambda c: "sp"), (lambda k, r: None), (lambda ci: "x")
+tf.layer = lambda li, x, ci, sp: (seen.append(("layer", li, tf._ring_cut_now)), x)[1]
+tf._mtp_fill = lambda x, c, sp, ci: seen.append(("mtp", tf._ring_cut_now))
+tf.forward(1024, head=False)
+assert seen == [("layer", 0, True), ("layer", 1, True), ("mtp", True)] and tf._ring_cut_now is False, seen
+seen.clear()
+tf.ring_cut = False
+tf.forward(1024, head=False)
+assert seen == [("layer", 0, False), ("layer", 1, False), ("mtp", False)] and tf._ring_cut_now is False, seen
+print("CUT_OK")
+"""
 
 
 class _MockHostTierBackend(_MockPrefixBackend):
@@ -2072,7 +2726,32 @@ def test_mm_encoder_selection():
 # ------------------------------------------------------------------------------------------ Stage 17 M0: the spec loop
 # Glm53Generator.generate_batch(spec_k=K) over a CPU stand-in of the backend's speculative step (tt/spec_mtp.py SpecMTP's
 # host contract: set_page_table / enter / step / read / leave + StackBackend.arm_mtp_prefill / disarm_mtp_prefill).
-class _MockSpec:
+class _VerifyHeadMask:
+    """the verify head's own vocab mask on a spec mock (tt/spec_mtp.py SpecMTP.set_token_mask / clear_token_mask,
+    GLM53_SPEC_DEVICE_MASK; built only where token_masks is True): verify row r (user u's column j = u (K + 1) + j)
+    takes the model's pick when its mask allows it, else the lowest id the mask allows (the device top-K's tie break
+    over the mock's equal logits)"""
+
+    token_masks = False
+
+    def set_token_mask(self, rows) -> None:
+        assert self.token_masks, "set_token_mask on a verify head built without the vocab mask"
+        self.vmask = {int(r): torch.as_tensor(w).clone() for r, w in rows.items()}
+        self.__dict__.setdefault("vmask_calls", []).append(("set", sorted(self.vmask)))
+
+    def clear_token_mask(self) -> None:
+        self.vmask = {}
+        self.__dict__.setdefault("vmask_calls", []).append(("clear",))
+
+    def _vpick(self, row: int, nxt: int) -> int:
+        w = getattr(self, "vmask", {}).get(int(row))
+        if w is None:
+            return nxt
+        allowed = [t for t in range(VOCAB) if (int(w[t // 32]) >> (t % 32)) & 1]
+        return nxt if nxt in allowed else allowed[0]
+
+
+class _MockSpec(_VerifyHeadMask):
     """The speculative step of the lone user in slot 0 on the mock: the bootstrap drafts K tokens after the next input;
     a step "verifies" [bonus, d1..dK] with the mock model (a_j = (row j + 1) % V, kernels/spec/spec_ctl.cpp ACCEPT: n =
     the longest prefix with a_(j-1) == d_j), the slot's state ledger takes the committed rows b, d1..dn, the bonus a_n
@@ -2111,7 +2790,7 @@ class _MockSpec:
         pt = getattr(getattr(io, "page_table", None), "t", None)
         if pt is not None and pt.dim() == 2 and int(pt.shape[1]) > (c + 2 * self.K) // BLOCK_SIZE:
             assert int(pt[0, (c + 2 * self.K) // BLOCK_SIZE]) != 0, f"step at {c}: position {c + 2 * self.K} unmapped"
-        a = [(r + 1) % VOCAB for r in rows]
+        a = [self._vpick(j, (r + 1) % VOCAB) for j, r in enumerate(rows)]
         n = 0
         for j in range(1, self.K + 1):
             if a[j - 1] != rows[j]:
@@ -2551,7 +3230,7 @@ def test_spec_refusals():
 
 
 # ------------------------------------------------------------------- GLM53_SPEC_MULTI: the multi-user step (batch 2)
-class _MockSpecMulti:
+class _MockSpecMulti(_VerifyHeadMask):
     """tt/spec_mtp.py SpecMTP with groups = G (the fixed-G step, doc/perf/mtp_multi_user_design.md section 6) on the
     mock: user u lives in slot u (K + 1) (its group base); the bootstrap / step / leave of _MockSpec per group (spec_ctl
     SPEC_GROUPS: c_u from the base row's position, the bonus to the base token row, one record per user, group order),
@@ -2598,7 +3277,7 @@ class _MockSpecMulti:
             c = prev["c"] + prev["n"] + 1
             rows = [int(io.tokens.t[s])] + self._drafts[s]
             assert len(st) == c, f"user {u}: verify at {c}, its state holds {len(st)} tokens"
-            a = [(r + 1) % VOCAB for r in rows]
+            a = [self._vpick(u * (self.K + 1) + j, (r + 1) % VOCAB) for j, r in enumerate(rows)]
             n = 0
             for j in range(1, self.K + 1):
                 if a[j - 1] != rows[j]:
@@ -2854,12 +3533,31 @@ def test_spec_multi_refusals_and_room(monkeypatch):
     # allocate_kv_cache builds the step (backend.spec None) -> the capability of the step the backend WILL build
     # (spec_build_caps = spec_step_caps, SpecMTP's own flags); once the cache built it, the built step's flags
     env = {"GLM53_SPEC_MULTI": "1", "GLM53_SPEC_MULTI_USERS": "2", "GLM53_SPEC_SAMPLED": "1", "GLM53_SPEC_PARTIAL": "1"}
-    assert spec_step_caps(1, "mtp", True, 10, env) == dict(groups=2, samples=True, partial=True)
-    assert spec_step_caps(0, "mtp", True, 10, env) == dict(groups=0, samples=False, partial=False)  # (no step)
+    assert spec_step_caps(1, "mtp", True, 10, env) == dict(groups=2, samples=True, partial=True, token_masks=False)
+    # (no step)
+    assert spec_step_caps(0, "mtp", True, 10, env) == dict(groups=0, samples=False, partial=False, token_masks=False)
     assert not any(spec_step_caps(1, d, s, k, env)["samples"] for d, s, k in (("none", True, 10), ("mtp", False, 10),
                                                                               ("mtp", True, 1)))  # fmt: skip
     assert spec_step_caps(3, "mtp", True, 10, {**env, "GLM53_SPEC_MULTI": "0"}) == dict(groups=0, samples=True,
-                                                                                     partial=False)  # fmt: skip
+                                                                                     partial=False,
+                                                                                     token_masks=False)  # fmt: skip
+    # GLM53_SPEC_DEVICE_MASK: the verify head's own vocab mask -- only a sampled verify over a masked decode head
+    # (GLM53_DEVICE_GRAMMAR's MkHead(mask=True): head_mask)
+    menv = {**env, "GLM53_SPEC_DEVICE_MASK": "1"}
+    assert spec_step_caps(1, "mtp", True, 10, menv, head_mask=True)["token_masks"] is True
+    assert not any(spec_step_caps(1, d, sm, k, e, head_mask=hm)["token_masks"]
+                   for d, sm, k, e, hm in (("mtp", True, 10, menv, False), ("mtp", True, 10, env, True),
+                                           ("mtp", False, 10, menv, True), ("none", True, 10, menv, True),
+                                           ("mtp", True, 10, {**menv, "GLM53_SPEC_SAMPLED": "0"}, True)))  # fmt: skip
+    assert spec_step_caps(0, "mtp", True, 10, menv, head_mask=True)["token_masks"] is False
+    # the verify head's rows of a step's mask: user u (slots[u]) column j = verify row u (K + 1) + j
+    w = torch.arange(2)
+    assert sorted(spec_verify_mask_rows(1, (0, 2), {2: {0: w, 1: w}, 0: {1: w}})) == [1, 2, 3]
+    assert sorted(spec_verify_mask_rows(3, (0,), {0: {0: w, 3: w}})) == [0, 3]
+    with expect_error(ValueError, "not a speculating user's base"):
+        spec_verify_mask_rows(1, (0, 2), {1: {0: w}})
+    with expect_error(ValueError, "outside the verify's columns"):
+        spec_verify_mask_rows(1, (0, 2), {0: {2: w}})
     nb = mb * SEQ // BLOCK_SIZE + mb
     for built_greedy in (False, True):
         be2 = (_MockSpecMultiBackend if built_greedy else _MockSpecMultiSampledBackend)(mb, K, G)
@@ -3009,6 +3707,16 @@ def test_spec_plan_for_the_lone_user():
     assert spec_plan_for(16, 15, T, dict(menv, GLM53_SPEC_STEPS_PER_CALL="2")).effective_k == 7
     assert isinstance(spec_plan_for(4, 15, T, dict(e4, GLM53_STACK_VLLM_SPEC_ASYNC="1")), T["SpecReject"])
     assert spec_plan_for(4, 3, T, dict(env, GLM53_SPEC_STEPS_PER_CALL="1")).accept_modes == ("argmax_ids",)
+    # GLM53_SPEC_DEVICE_MASK (supports_spec_device_mask; needs GLM53_SPEC_SAMPLED and GLM53_DEVICE_GRAMMAR): with M > 1
+    # argmax_ids beside fused_sample (the plugin's token-masked verify: one argmax_ids device step); M 1: argmax_ids
+    mk = dict(e4, GLM53_SPEC_SAMPLED="1", GLM53_DEVICE_GRAMMAR="1", GLM53_SPEC_DEVICE_MASK="1")
+    assert gvs.spec_device_mask_enabled(mk) and not gvs.spec_device_mask_enabled(dict(mk, GLM53_STACK_VLLM_SPEC="0"))
+    assert spec_plan_for(4, 15, T, mk).accept_modes == ("fused_sample", "argmax_ids")
+    assert spec_plan_for(16, 15, T, dict(mk, GLM53_SPEC_MULTI="1")).accept_modes == ("fused_sample", "argmax_ids")
+    assert spec_plan_for(4, 3, T, dict(mk, GLM53_SPEC_STEPS_PER_CALL="1")).accept_modes == ("argmax_ids",)
+    for k in ("GLM53_SPEC_SAMPLED", "GLM53_DEVICE_GRAMMAR", "GLM53_SPEC_DEVICE_MASK"):
+        assert spec_plan_for(4, 15, T, dict(mk, **{k: "0"})).accept_modes == ("fused_sample",), k
+    assert GLM53StackForCausalLM.model_capabilities["supports_spec_device_mask"] is gvs.SPEC_DEVICE_MASK is False
     assert gvs.spec_plugin_k(3, 1) == 3 and gvs.spec_plugin_k(1, 4) == 7
     ids, counts, n = gvs.fused_sample_block([dict(n=1, a=[5, 6, 9]), dict(n=0, a=[7, 1, 1])], 2, 4, 8, -1)
     assert n == 3 and counts.tolist() == [1, 1, 3, 1] and ids[2].tolist() == [5, 6, 7] + [-1] * 5
@@ -3019,10 +3727,10 @@ def test_spec_plan_for_the_lone_user():
         gvs.fused_sample_block([dict(n=1, a=[5, 6]), dict(n=0, a=[7, 1])], 0, 4, 2, -1)
 
 
-def _spec_adapter(K: int = 3, good=lambda step: 3, backend_cls=None):
+def _spec_adapter(K: int = 3, good=lambda step: 3, backend_cls=None, **kw):
     backend = (backend_cls or _MockSpecBackend)(B, K, good)
     gen = Glm53Generator(backend, tokenizer=SimpleNamespace(stop_token_ids=()), max_batch=B, max_seq_len=SEQ)
-    ad = GLM53StackForCausalLM(gen, B, SEQ, spec=True)
+    ad = GLM53StackForCausalLM(gen, B, SEQ, spec=True, **kw)
     kv = ad.allocate_kv_cache((NUM_BLOCKS, 1, BLOCK_SIZE, LATENT_DIM), torch.bfloat16, 45)
     ad.warmup_model_prefill(kv_cache=kv, enable_trace=True, can_sample_on_device=True)
     ad.warmup_model_decode(kv_cache=kv, enable_trace=True, max_batch_size=B, num_blocks=BPS, can_sample_on_device=True)
@@ -3284,6 +3992,7 @@ def test_served_spec_lone_user_flow(monkeypatch):
     assert stream == [(prompt[-1] + 1 + i) % VOCAB for i in range(len(stream))]
     ad.release_request(0)  # released while speculating: abort, no leave
     assert backend.spec.counters.get("aborts") == 1 and getattr(gen._binding(kv), "spec", None) is None
+    _served_masked_lone(monkeypatch)
     _served_chain_lone(monkeypatch)
     _served_chain_lone(monkeypatch, sharded=True)
     assert "ttnn" not in sys.modules
@@ -3390,6 +4099,7 @@ def test_served_spec_multi_user_flow(monkeypatch):
         pb_ += 1
     assert sb == want(pb, sb)
     _served_alt_flow()
+    _served_masked_multi(monkeypatch)
     _served_chain_multi(monkeypatch)
     assert "ttnn" not in sys.modules
 
@@ -3968,6 +4678,380 @@ def _drain(ad, out):
     h, events = ad.read_decode_output(out, async_read=True)
     assert events == []
     return ad.process_decode_output_host(h, is_tokens=True)
+
+
+# ------------------------------------------------------------------- GLM53_SPEC_DEVICE_MASK: the token-masked verify
+class _MockSpecMaskedDeferred(_SampledVerifyPages, _MockSpecDeferred):
+    pass
+
+
+class _MaskedBuild:
+    """GLM53_SPEC_DEVICE_MASK on a sampled spec mock backend: the step built with the decode IO has the verify head's
+    own vocab mask (token_masks), the deferred record read with ``deferred`` (GLM53_STACK_VLLM_SPEC_ASYNC), and the
+    build-time caps the adapter's init reads (StackBackend.spec_build_caps)"""
+
+    deferred = False
+
+    def allocate_decode_io(self, kv):
+        io = super().allocate_decode_io(kv)
+        if self.deferred:
+            self.spec = _MockSpecMaskedDeferred(self, self.K, self.good)
+        self.spec.token_masks = True
+        return io
+
+    def spec_build_caps(self) -> dict:
+        return dict(samples=True, partial=False, token_masks=True)
+
+
+class _MockSpecMaskedBackend(_MaskedBuild, _MockSpecSampledBackend):
+    pass
+
+
+class _MockSpecMaskedAsyncBackend(_MaskedBuild, _MockSpecSampledBackend):
+    deferred = True
+
+
+class _MockSpecMultiMaskedBackend(_MaskedBuild, _MockSpecMultiSampledBackend):
+    pass
+
+
+def _words(allowed) -> torch.Tensor:
+    """one column of a packed token mask (vLLM's int32 bitmask words) allowing exactly the ids `allowed`"""
+    w = torch.zeros(-(-VOCAB // 32), dtype=torch.int64)
+    for t in allowed:
+        w[int(t) // 32] |= 1 << (int(t) % 32)
+    return (((w & 0xFFFFFFFF) ^ 0x80000000) - 0x80000000).to(torch.int32)
+
+
+def _masked_verify(ad, kv, rows: dict, table, K: int, *, W: int | None = None, walk=None, between=None):
+    """one token-masked verify as the plugin drives it (SPEC_DECODE_CONTRACT.md 4j): rows = plugin row -> (committed
+    token, its position, the submitted drafts, {column: allowed ids}); decode_forward(spec_mode="argmax_ids",
+    defer_device_sampling=True, read_from_device=False) holds it (nothing runs), ``between(held, tok, pos, nv)`` runs
+    while it is held, sample_deferred_decode(the sampling params, the mask -- None when no column is constrained -- and
+    the walk's counts ``walk``, default the submitted ones) runs it -> (the verify's ids, the walk's (committed, counts)).
+    A row's drafts past its count: position -1 (the plugin's padding); W: the block's width (default 1 + K)"""
+    W = 1 + K if W is None else W
+    tok = torch.zeros(B, W, dtype=torch.int32)
+    pos = torch.full((B, W), -1, dtype=torch.int32)
+    nv = torch.zeros(B, dtype=torch.int32)
+    dr = torch.full((B, W - 1), PLACEHOLDER_TOKEN_ID, dtype=torch.int32)
+    bm = torch.full((B, W, -(-VOCAB // 32)), -1, dtype=torch.int32)
+    for i, (t, p, d, cols) in rows.items():
+        tok[i, 0], pos[i, 0] = t, p
+        for j, x in enumerate(d):
+            tok[i, 1 + j], pos[i, 1 + j], dr[i, j] = x, p + 1 + j, x
+        nv[i] = len(d)
+        for j, allowed in cols.items():
+            bm[i, j] = _words(allowed)
+    held = ad.decode_forward(tok, pos, page_table=table, kv_cache=kv, enable_trace=True, read_from_device=False,
+                             num_valid_drafts=nv, accepted_counts=torch.ones(B, dtype=torch.int32),
+                             spec_mode="argmax_ids", reload_inputs=True, defer_device_sampling=True)  # fmt: skip
+    assert ad._deferred is held
+    if between is not None:
+        between(held, tok, pos, nv)
+    nvw = nv if walk is None else torch.as_tensor(walk, dtype=torch.int32)
+    vo = ad.sample_deferred_decode(held, sampling_params=_greedy(B), num_valid_drafts=nvw,
+                                   grammar_bitmask=bm if any(c for *_r, c in rows.values()) else None)  # fmt: skip
+    assert ad._deferred is None and vo.spec_mode == "argmax_ids"
+    ids = vo.argmax_ids
+    if isinstance(ids, gvs.SpecReadback):  # (GLM53_STACK_VLLM_SPEC_ASYNC: the unread verify, as an immediate one's)
+        ids = _drain(ad, ids)
+    return ids, accept_greedy_walk(ids, dr[:, : int(ids.shape[1]) - 1], nvw)
+
+
+def _masked_start(ad, kv, K: int, Kp: int | None = None):
+    """a lone greedy request prefilled, one ordinary decode, the bootstrap's proposal -> (prompt, table, stream, the
+    next input's position, the K drafts)"""
+    prompt, table = _prompt(100, 7), _table([_blocks(0, 400)], B)
+    out, _ = ad.prefill_forward(_history([prompt]), page_table=table, kv_cache=kv, prompt_lens=[100], start_pos=[0],
+                                empty_slots=[0], sampling_params=_greedy(1))  # fmt: skip
+    stream = [int(out[0, 0])]
+    ids = ad.decode_forward(torch.tensor([[stream[-1]], [0], [0], [0]]), torch.tensor([100, -1, -1, -1]),
+                            page_table=table, kv_cache=kv, sampling_params=_greedy(B))  # fmt: skip
+    stream.append(int(ids[0, 0]))
+    Kp = K if Kp is None else Kp
+    do = ad.propose_draft_tokens(Kp, *_block({0: ([stream[-1]], 101)}, Kp))
+    assert do.num_valid.tolist() == [K, 0, 0, 0]
+    return prompt, table, stream, 101, [int(v) for v in do.draft_token_ids[0, :K].tolist()]
+
+
+def _served_masked_lone(monkeypatch):
+    """GLM53_SPEC_DEVICE_MASK on the lone-user served path (vllm-tt-plugin #380, SPEC_DECODE_CONTRACT.md 4j; the mock's
+    pick at a constrained column: its model token if allowed, else the lowest allowed id). The held verify runs nothing
+    and refuses another decode / verify / prefill; sampled, it runs ONE device step with each constrained column on
+    verify row j (the head's mask set ahead, cleared behind), the walk accepts what the device accepted:
+      A  column 0 allows its draft, column 1 a token other than draft 2 -> the step commits [d1, x];
+      B  the plugin walks the row with no draft (num_valid_drafts 0 at sampling) and column 0 forbids draft 1 -> still
+         the fused step (the device's walk stops at 0 too), a column past the walk that allows nothing is never read;
+      C  walked with no draft but column 0 allows draft 1 -> the ordinary decode of column 0 under its mask (the decode
+         head's), the speculation left; the next proposal re-enters;
+      D  the scheduler cut the drafts to 1 at the grammar (columns 2.. padding) and column 1 forbids draft 2 -> fused;
+      E  no column constrained (grammar_bitmask None) -> the plain fused step, no mask written.
+    Every stream token is the model's next token except the forced ones; the slot ledger holds exactly the committed
+    stream. Then: the init / hold refusals, the latching ones (each on its own adapter), the async readback and a
+    GLM53_SPEC_STEPS_PER_CALL = 3 launch: its masked verify is one device step (no chain), fused_sample chains after"""
+    monkeypatch.setenv("GLM53_SPEC_STEPS_PER_CALL", "1")
+    sampled0, K = gvs.SPEC_SAMPLED, 3
+    ad0, *_ = _spec_adapter(K)  # (no GLM53_SPEC_DEVICE_MASK)
+    tz, pz = torch.zeros(B, 1 + K, dtype=torch.int32), torch.full((B, 1 + K), -1, dtype=torch.int32)
+    with expect_error(RuntimeError, "declares no supports_spec_device_mask"):
+        ad0.decode_forward(tz, pz, num_valid_drafts=torch.zeros(B, dtype=torch.int32), spec_mode="argmax_ids",
+                           defer_device_sampling=True, read_from_device=False)  # fmt: skip
+    with expect_error(RuntimeError, "needs the sampled verify"):  # (GLM53_SPEC_SAMPLED off)
+        _spec_adapter(K, backend_cls=_MockSpecMaskedBackend, spec_device_mask=True)
+    monkeypatch.setattr(gvs, "SPEC_SAMPLED", True)
+    be = _MockSpecSampledBackend(B, K)
+    be.spec_build_caps = lambda: dict(samples=True, partial=False, token_masks=False)
+    with expect_error(RuntimeError, "carries no vocab mask"):  # (a verify head built without it)
+        GLM53StackForCausalLM(Glm53Generator(be, tokenizer=SimpleNamespace(stop_token_ids=()), max_batch=B,
+                                             max_seq_len=SEQ), B, SEQ, spec=True, spec_device_mask=True)  # fmt: skip
+    be.spec_build_caps = lambda: dict(samples=True, partial=False, token_masks=True)  # (declared, then built without)
+    ad1 = GLM53StackForCausalLM(Glm53Generator(be, tokenizer=SimpleNamespace(stop_token_ids=()), max_batch=B,
+                                               max_seq_len=SEQ), B, SEQ, spec=True, spec_device_mask=True)  # fmt: skip
+    with expect_error(RuntimeError, "no masked verify head"):
+        ad1.allocate_kv_cache((NUM_BLOCKS, 1, BLOCK_SIZE, LATENT_DIM), torch.bfloat16, 45)
+
+    ad, backend, gen, kv = _spec_adapter(K, backend_cls=_MockSpecMaskedBackend, spec_device_mask=True)
+    sp, b = backend.spec, gen._binding(kv)
+    assert ad.spec_device_mask and gen.spec_token_masks() and sp.samples
+    prompt, table, stream, pos, d = _masked_start(ad, kv, K)
+
+    def step(cols, *, drafts=None, walk=None, between=None):
+        """one masked verify of the lone row -> (its ids, the committed tokens, the block for the next proposal)"""
+        nonlocal pos
+        ids, (committed, counts) = _masked_verify(ad, kv, {0: (stream[-1], pos, d if drafts is None else drafts, cols)},
+                                                  table, K, walk=walk, between=between)  # fmt: skip
+        new = [int(v) for v in committed[0, : int(counts[0])].tolist()]
+        blk = _block({0: (new, pos + 1)}, K)  # (the first committed token sits after the verified one)
+        stream.extend(new)
+        pos += len(new)
+        return ids, new, blk
+
+    def held_refusals(held, tok, pos_, nv):
+        s0 = sp.counters["steps"]
+        with expect_error(RuntimeError, "pending"):
+            ad.decode_forward(tok, pos_, page_table=table, kv_cache=kv, sampling_params=_greedy(B), num_valid_drafts=nv,
+                              spec_mode="argmax_ids")  # fmt: skip
+        with expect_error(RuntimeError, "second deferred"):
+            ad.decode_forward(tok, pos_, page_table=table, kv_cache=kv, num_valid_drafts=nv, spec_mode="argmax_ids",
+                              defer_device_sampling=True, read_from_device=False)  # fmt: skip
+        with expect_error(RuntimeError, "pending"):
+            ad.prefill_forward(_history([_prompt(10, 3)]), page_table=_table([_blocks(1, 10)], 1), kv_cache=kv,
+                               prompt_lens=[10], start_pos=[0], empty_slots=[1], sampling_params=_greedy(1))  # fmt: skip
+        with expect_error(ValueError, "not the pending"):  # (a stale payload: the held one stays, nothing latches)
+            ad.sample_deferred_decode(object(), sampling_params=_greedy(B))
+        with expect_error(RuntimeError, "propose_draft_tokens while a deferred decode is pending"):
+            ad.propose_draft_tokens(K, *_block({0: ([int(tok[0, 0])], int(pos_[0, 0]))}, K))
+        with expect_error(RuntimeError, "release_request while a deferred decode is pending"):
+            ad.release_request(0)
+        assert gen.live_slots(kv) == [0] and getattr(b, "spec", None) is not None  # (refused: nothing released / left)
+        assert sp.counters["steps"] == s0 and ad._deferred is held and not ad._device_grammar_failed
+
+    # refusals at the hold: nothing held, nothing latched
+    kw = dict(page_table=table, kv_cache=kv, num_valid_drafts=torch.zeros(B, dtype=torch.int32),
+              read_from_device=False, defer_device_sampling=True)  # fmt: skip
+    with expect_error(ValueError, "argmax_ids verify"):
+        ad.decode_forward(tz, pz, spec_mode="fused_sample", **kw)
+    with expect_error(ValueError, "reloads its inputs"):
+        ad.decode_forward(tz, pz, spec_mode="argmax_ids", reload_inputs=False, **kw)
+    with expect_error(ValueError, "at sample_deferred_decode"):
+        ad.decode_forward(tz, pz, spec_mode="argmax_ids", sampling_params=_greedy(B), **kw)
+    assert ad._deferred is None and not ad._device_grammar_failed
+    steps0, f0 = sp.counters["steps"], ad.spec_stats["fused"]
+    # A: draft 1 accepted under its mask, column 1 forced off draft 2
+    x = (d[1] + 9) % VOCAB
+    ids, new, blk = step({0: [d[0]], 1: [x]}, between=held_refusals)
+    assert ids[0].tolist() == [d[0], x, d[2], (d[2] + 1) % VOCAB] and new == [d[0], x] and ad._spec_n == 1
+    assert sp.vmask_calls == [("set", [0, 1]), ("clear",)] and sp.vmask == {}
+    assert sp.counters["steps"] == steps0 + 1 and ad.spec_stats["fused"] == f0 + 1 and ad.spec_stats["masked"] == 1
+    d = [int(v) for v in ad.propose_draft_tokens(K, *blk).draft_token_ids[0].tolist()]
+    assert d == [(x + 1 + j) % VOCAB for j in range(K)]  # (the device's drafts after the forced token)
+    # B: walked with no draft, column 0 forbids draft 1 (column 2 allows nothing: past the walk, never read)
+    y = (stream[-1] + 20) % VOCAB
+    ids, new, blk = step({0: [y], 2: []}, walk=[0, 0, 0, 0])
+    assert new == [y] and ad._spec_n == 0 and ad.spec_stats["fallback"] == 0 and ad.spec_stats["masked"] == 2
+    assert sp.vmask_calls[2:] == [("set", [0]), ("clear",)]
+    d = [int(v) for v in ad.propose_draft_tokens(K, *blk).draft_token_ids[0].tolist()]
+    # C: walked with no draft, column 0 allows draft 1 -> the ordinary decode of column 0, masked on the decode head
+    m0 = len(backend.mask_calls)
+    ids, new, blk = step({0: [d[0], (d[0] + 30) % VOCAB]}, walk=[0, 0, 0, 0])
+    assert tuple(ids.shape) == (B, 1) and new == [d[0]] and getattr(b, "spec", None) is None
+    assert backend.mask_calls[m0:] == [("set", [0]), ("clear",)] and len(sp.vmask_calls) == 4
+    assert ad.spec_stats["fallback"] == 1 and ad.spec_stats["masked_fallback"] == 1
+    do = ad.propose_draft_tokens(K, *blk)  # (re-entered: the bootstrap's drafts)
+    d = [int(v) for v in do.draft_token_ids[0].tolist()]
+    assert do.num_valid.tolist() == [K, 0, 0, 0] and ad.spec_stats["enters"] == 2
+    # D: the scheduler cut the drafts to 1 at the grammar, column 1 forbids draft 2 -> fused
+    z = (d[1] + 3) % VOCAB
+    ids, new, blk = step({1: [z]}, drafts=d[:1])
+    assert new == [d[0], z] and ad._spec_n == 1 and ad.spec_stats["masked"] == 3 and ad.spec_stats["fallback"] == 1
+    assert sp.vmask_calls[4:] == [("set", [1]), ("clear",)]
+    d = [int(v) for v in ad.propose_draft_tokens(K, *blk).draft_token_ids[0].tolist()]
+    # E: no column constrained -> the plain fused step, all K accepted (the mock's drafts are right), no mask written
+    ids, new, blk = step({})
+    assert new == d + [(d[-1] + 1) % VOCAB] and len(sp.vmask_calls) == 6 and ad.spec_stats["masked"] == 3
+    assert gen.counters["spec_masked_steps"] == 3
+    assert kv.state[0] == prompt + stream[:-1]  # the slot consumed exactly the committed stream
+    forced = {x, y, z}
+    assert all(t == (u + 1) % VOCAB or t in forced for u, t in zip(stream, stream[1:]))
+
+    # refusals at the sampling: each latches its adapter (no further decode or prefill)
+    def latched(cols, walk=None, **sample_kw):
+        a, be2, g2, kv2 = _spec_adapter(K, backend_cls=_MockSpecMaskedBackend, spec_device_mask=True)
+        _p, t2, st2, p2, d2 = _masked_start(a, kv2, K)
+        tok2, pos2 = torch.zeros(B, 1 + K, dtype=torch.int32), torch.full((B, 1 + K), -1, dtype=torch.int32)
+        tok2[0] = torch.tensor([st2[-1]] + d2, dtype=torch.int32)
+        pos2[0] = torch.arange(p2, p2 + 1 + K)
+        nv2 = torch.tensor([K, 0, 0, 0], dtype=torch.int32)
+        held = a.decode_forward(tok2, pos2, page_table=t2, kv_cache=kv2, num_valid_drafts=nv2, spec_mode="argmax_ids",
+                                read_from_device=False, defer_device_sampling=True)  # fmt: skip
+        bm = torch.full((B, 1 + K, -(-VOCAB // 32)), -1, dtype=torch.int32)
+        for j, allowed in cols.items():
+            bm[0, j] = _words(allowed)
+        kw2 = dict(sampling_params=_greedy(B), grammar_bitmask=bm, num_valid_drafts=nv2 if walk is None else walk)
+        kw2.update(sample_kw)
+        s0 = be2.spec.counters["steps"]
+        a.sample_deferred_decode(held, **kw2)  # (raises)
+        return a, be2, s0
+
+    for cols, walk, extra, err in (
+        ({1: []}, None, {}, r"allows no token at \(row, column\) \[\[0, 1\]\]"),
+        ({}, torch.tensor([K + 1, 0, 0, 0]), {}, "num_valid_drafts"),
+        ({}, None, dict(grammar_bitmask=torch.zeros(B, 1 + K, 3, dtype=torch.int32)), r"int32 \[4, 4, 2\]"),
+        ({}, None, dict(grammar_bitmask=torch.zeros(B, 1 + K, 2, dtype=torch.int64)), "int32"),
+        ({}, None, dict(sampling_params=None), "needs sampling_params"),
+    ):
+        box = {}
+        with expect_error(ValueError, err):
+            box["r"] = latched(cols, walk, **extra)
+        assert "r" not in box
+    # (the adapter of the last refusal) -- rebuilt to look at it: the refusal ran nothing and every later call fails
+    a, be2, g2, kv2 = _spec_adapter(K, backend_cls=_MockSpecMaskedBackend, spec_device_mask=True)
+    _p, t2, st2, p2, d2 = _masked_start(a, kv2, K)
+    s0 = be2.spec.counters["steps"]
+    with expect_error(ValueError, "allows no token"):
+        _masked_verify(a, kv2, {0: (st2[-1], p2, d2, {0: []})}, t2, K)
+    assert be2.spec.counters["steps"] == s0 and a._device_grammar_failed and a._deferred is None
+    with expect_error(RuntimeError, "failed earlier"):
+        a.decode_forward(torch.tensor([[st2[-1]], [0], [0], [0]]), torch.tensor([p2, -1, -1, -1]), page_table=t2,
+                         kv_cache=kv2, sampling_params=_greedy(B))  # fmt: skip
+    with expect_error(RuntimeError, "failed earlier"):
+        a.prefill_forward(_history([_prompt(10, 3)]), page_table=_table([_blocks(1, 10)], 1), kv_cache=kv2,
+                          prompt_lens=[10], start_pos=[0], empty_slots=[1], sampling_params=_greedy(1))  # fmt: skip
+
+    # GLM53_STACK_VLLM_SPEC_ASYNC: the sampled verify is unread (a SpecReadback), drained as an immediate one's
+    backend = _MockSpecMaskedAsyncBackend(B, K, lambda step: 3)
+    gen = Glm53Generator(backend, tokenizer=SimpleNamespace(stop_token_ids=()), max_batch=B, max_seq_len=SEQ)
+    ad = GLM53StackForCausalLM(gen, B, SEQ, spec=True, spec_async=True, spec_device_mask=True)
+    kv = ad.allocate_kv_cache((NUM_BLOCKS, 1, BLOCK_SIZE, LATENT_DIM), torch.bfloat16, 45)
+    ad.warmup_model_prefill(kv_cache=kv, enable_trace=True, can_sample_on_device=True)
+    ad.warmup_model_decode(kv_cache=kv, enable_trace=True, max_batch_size=B, num_blocks=BPS, can_sample_on_device=True)
+    _p, table, stream, pos, d = _masked_start(ad, kv, K)
+    x = (d[0] + 7) % VOCAB
+    ids, (committed, counts) = _masked_verify(ad, kv, {0: (stream[-1], pos, d, {0: [x]})}, table, K)
+    assert ids[0, 0] == x and int(counts[0]) == 1 and ad.spec_stats["deferred"] == 1
+    assert backend.spec.counters["async_reads"] == 1 and backend.spec.vmask_calls == [("set", [0]), ("clear",)]
+
+    # GLM53_SPEC_STEPS_PER_CALL = 3 (effective_k 11): the masked argmax_ids verify is one device step (no chain), the
+    # unmasked fused_sample verifies chain as before
+    monkeypatch.setenv("GLM53_SPEC_STEPS_PER_CALL", "3")
+    Kp = gvs.spec_plugin_k(K, 3)
+    ad, backend, gen, kv = _spec_adapter(K, backend_cls=_MockSpecMaskedBackend, spec_device_mask=True)
+    _p, table, stream, pos, d = _masked_start(ad, kv, K, Kp)
+    s0, c0 = backend.spec.counters["steps"], gen.counters.get("spec_chains", 0)
+    x = (d[1] + 9) % VOCAB
+    ids, (committed, counts) = _masked_verify(ad, kv, {0: (stream[-1], pos, d, {0: [d[0]], 1: [x]})}, table, K,
+                                              W=1 + Kp)  # fmt: skip
+    assert tuple(ids.shape) == (B, 1 + Kp) and committed[0, :2].tolist() == [d[0], x] and int(counts[0]) == 2
+    assert backend.spec.counters["steps"] == s0 + 1 and gen.counters.get("spec_chains", 0) == c0
+    do = ad.propose_draft_tokens(Kp, *_block({0: ([d[0], x], pos + 1)}, Kp))
+    stream += [d[0], x]
+    pos += 2
+    d = [int(v) for v in do.draft_token_ids[0, :K].tolist()]
+    acc, counts = _fused_verify(ad, kv, Kp, {0: (stream[-1], pos, d)}, _table([_blocks(0, 400)], B))
+    assert backend.spec.counters["steps"] == s0 + 4 and gen.counters["spec_chains"] == c0 + 1
+    monkeypatch.setenv("GLM53_SPEC_STEPS_PER_CALL", "1")
+    monkeypatch.setattr(gvs, "SPEC_SAMPLED", sampled0)  # (the flows after this one: greedy verify heads)
+
+
+def _served_masked_multi(monkeypatch):
+    """GLM53_SPEC_DEVICE_MASK with GLM53_SPEC_MULTI (G 2, K 1: bases 0 / 2): plugin row i's column j lands on verify
+    row u (K + 1) + j of its user u -- user A's column 1 (row 1) and user B's column 0 (row 2) forced; A accepts its
+    draft and commits the forced bonus, B rejects its draft at the forced column; an unmasked verify after it. Then the
+    walk cut on one user (the lone user's B and C): A walked with no draft while B walks its K --
+      a  A's column 0 forbids its draft -> still the fused step (A's device walk stops at 0), only A's row masked;
+      b  A's column 0 allows its draft -> the ordinary decode of column 0, both live rows under their column-0 masks on
+         the decode head (generator slots 0 and 2); the next proposal re-enters both users"""
+    sampled0 = gvs.SPEC_SAMPLED
+    monkeypatch.setattr(gvs, "SPEC_SAMPLED", True)
+    K, G = 1, 2
+    backend = _MockSpecMultiMaskedBackend(B, K, G, lambda step: K)
+    gen = Glm53Generator(backend, tokenizer=SimpleNamespace(stop_token_ids=()), max_batch=B, max_seq_len=SEQ)
+    ad = GLM53StackForCausalLM(gen, B, SEQ, spec=True, spec_device_mask=True)
+    kv = ad.allocate_kv_cache((NUM_BLOCKS, 1, BLOCK_SIZE, LATENT_DIM), torch.bfloat16, 45)
+    ad.warmup_model_prefill(kv_cache=kv, enable_trace=True, can_sample_on_device=True)
+    ad.warmup_model_decode(kv_cache=kv, enable_trace=True, max_batch_size=B, num_blocks=BPS, can_sample_on_device=True)
+    assert ad.spec_multi_capable and gen.spec_slots() == (0, 2) and gen.spec_token_masks()
+    pa, pb = _prompt(100, 7), _prompt(90, 20)
+    table = _table([_blocks(0, 400), _blocks(1, 400)], B)
+    sa, sb = [], []
+    for i, (p, s_) in enumerate(((pa, sa), (pb, sb))):
+        out, _ = ad.prefill_forward(_history([p]), page_table=table[i : i + 1], kv_cache=kv, prompt_lens=[len(p)],
+                                    start_pos=[0], empty_slots=[i], sampling_params=_greedy(1))  # fmt: skip
+        s_.append(int(out[0, 0]))
+    ids = ad.decode_forward(torch.tensor([[sa[-1]], [sb[-1]], [0], [0]]), torch.tensor([100, 90, -1, -1]),
+                            page_table=table, kv_cache=kv, sampling_params=_greedy(B))  # fmt: skip
+    sa.append(int(ids[0, 0]))
+    sb.append(int(ids[1, 0]))
+    pa_, pb_ = 101, 91
+    do = ad.propose_draft_tokens(K, *_block({0: ([sa[-1]], pa_), 1: ([sb[-1]], pb_)}, K))
+    da, db = ([int(v) for v in do.draft_token_ids[i].tolist()] for i in (0, 1))
+    xa, xb = (da[0] + 11) % VOCAB, (db[0] + 13) % VOCAB
+    ids, (committed, counts) = _masked_verify(ad, kv, {0: (sa[-1], pa_, da, {1: [xa]}), 1: (sb[-1], pb_, db, {0: [xb]})},
+                                              table, K)  # fmt: skip
+    assert backend.spec.vmask_calls == [("set", [1, 2]), ("clear",)] and ad.spec_stats["masked"] == 1
+    na, nb = ([int(v) for v in committed[i, : int(counts[i])].tolist()] for i in (0, 1))
+    assert na == [da[0], xa] and nb == [xb] and ad._spec_n == {0: 1, 2: 0}
+    do = ad.propose_draft_tokens(K, *_block({0: (na, pa_ + 1), 1: (nb, pb_ + 1)}, K))
+    sa += na
+    sb += nb
+    pa_, pb_ = pa_ + len(na), pb_ + len(nb)
+    da, db = ([int(v) for v in do.draft_token_ids[i].tolist()] for i in (0, 1))
+    ids, (committed, counts) = _verify(ad, kv, K, {0: (sa[-1], pa_, da), 1: (sb[-1], pb_, db)}, table)
+    assert counts[:2].tolist() == [K + 1, K + 1] and len(backend.spec.vmask_calls) == 2  # (unmasked: nothing written)
+
+    def commit(committed, counts):
+        """both users' committed tokens into their streams -> the next proposal's drafts (A's, B's)"""
+        nonlocal pa_, pb_
+        na, nb = ([int(v) for v in committed[i, : int(counts[i])].tolist()] for i in (0, 1))
+        do = ad.propose_draft_tokens(K, *_block({0: (na, pa_ + 1), 1: (nb, pb_ + 1)}, K))
+        assert do.num_valid.tolist() == [K, K, 0, 0]
+        sa.extend(na)
+        sb.extend(nb)
+        pa_, pb_ = pa_ + len(na), pb_ + len(nb)
+        return ([int(v) for v in do.draft_token_ids[i].tolist()] for i in (0, 1))
+
+    da, db = commit(committed, counts)
+    # a: A walked with no draft and its column 0 forbids its draft, B walks its K -> fused
+    f0, fb0, xa = ad.spec_stats["fused"], ad.spec_stats["fallback"], (da[0] + 17) % VOCAB
+    ids, (committed, counts) = _masked_verify(ad, kv, {0: (sa[-1], pa_, da, {0: [xa]}), 1: (sb[-1], pb_, db, {})},
+                                              table, K, walk=[0, K, 0, 0])  # fmt: skip
+    assert ad.spec_stats["fused"] == f0 + 1 and ad.spec_stats["fallback"] == fb0 and ad.spec_stats["masked"] == 2
+    assert backend.spec.vmask_calls[2:] == [("set", [0]), ("clear",)] and ad._spec_n == {0: 0, 2: K}
+    assert counts[:2].tolist() == [1, K + 1] and int(committed[0, 0]) == xa and int(committed[1, 0]) == db[0]
+    da, db = commit(committed, counts)
+    # b: A walked with no draft and its column 0 allows its draft -> the ordinary decode of column 0, both rows masked
+    yb, m0 = (db[0] + 21) % VOCAB, len(backend.mask_calls)
+    ids, (committed, counts) = _masked_verify(ad, kv, {0: (sa[-1], pa_, da, {0: [da[0], (da[0] + 30) % VOCAB]}),
+                                                       1: (sb[-1], pb_, db, {0: [yb]})}, table, K, walk=[0, K, 0, 0])  # fmt: skip
+    assert tuple(ids.shape) == (B, 1) and ids[:2, 0].tolist() == [da[0], yb]
+    assert backend.mask_calls[m0:] == [("set", [0, 2]), ("clear",)] and len(backend.spec.vmask_calls) == 4
+    assert ad.spec_stats["fallback"] == fb0 + 1 and ad.spec_stats["masked_fallback"] == 1
+    assert getattr(gen._binding(kv), "spec", None) is None and ad.spec_stats["enters"] == 1
+    commit(committed, counts)  # (the proposal re-enters both users: K drafts each)
+    assert ad.spec_stats["enters"] == 2
+    assert kv.state[0] == pa + sa[:-1] and kv.state[2] == pb + sb[:-1]  # (each slot consumed its committed stream)
+    monkeypatch.setattr(gvs, "SPEC_SAMPLED", sampled0)
 
 
 def test_spec_async_capability_knob():
@@ -4855,7 +5939,7 @@ def test_prefill_tail_split_pieces(monkeypatch):
     assert [p.n_valid for p in out] == [2048, 2048, 54] and gen.counters["prefill_tail_splits"] == 1
     covers(c64, out)
     assert gen.counters["prefill_split_ms_saved"] > 0
-    c1m = chunk(1040384, 4150)  # 3 x 2,048 at ~1 M (~3.0 s) lose to one 8,192 replay (~2.5 s)
+    c1m = chunk(1040384, 4150)  # 3 x 2,048 at ~1 M lose to one 8,192 replay (_PF_SPLIT_COSTS_DEFAULT)
     assert gen._tail_split([c1m]) == [c1m] and gen.counters["prefill_tail_splits"] == 1
     assert gen._tail_split([chunk(65536, 2000)]) == [chunk(65536, 2000)]  # (fits the smallest bucket: whole)
     out = gen._tail_split([c64, chunk(69686, 4150, off=4157)])  # auto: every chunk of the call
@@ -4907,6 +5991,10 @@ def test_prefill_tail_split_pieces(monkeypatch):
     assert replays(out) == [1024, 2048, 2048] and sum(p.n_valid for p in out) == 4150
     assert g3._tail_split([chunk(65536, 1000)]) == [chunk(65536, 1000)]  # (fits the smallest bucket: whole)
     assert g3._tail_split([c1m]) == [c1m]
+    # a full 8,192-token chunk stays one 8,192 replay at every window: cold / continuation chunks at 0, 64 K and 120 K
+    for s in (0, 65536, 122880):
+        assert g3._tail_split([chunk(s, 8192)]) == [chunk(s, 8192)]
+        assert g3._split_cost_ms(8192, s) < 4 * g3._split_cost_ms(2048, s)
     assert "ttnn" not in sys.modules
 
 
