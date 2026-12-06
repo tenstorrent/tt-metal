@@ -30,6 +30,7 @@ Wormhole B0, n150, 64 cores. Numbers are TFLOP/s or cycles at 1 GHz unless said 
 | B15 | Sharded LoFi 152 to 145; all kernels started 600 cycles late | Reading code made the NCRISC kernel 6.5 KB (H45) | No reading code compiled when all strips are owned; one copy of the read function | benchmark only |
 | B16 | All output tiles wrong for regions of 3 or 6 row pairs that are not 2x2 blocks: 6 of the 100 shapes of the test grid (M of 384, 768 or 1536 with some N, e.g. 1536x512, 768x768, 384x2048); no error raised; present since the first commit | The planner chose Dst blocks of 3 combos; compute steps Dst by 1024 / combos rows, which needs 1, 2 or 4 | Planner restricted; `static_assert` in the compute kernel | `test_shape_grid` (fails on the old planner), `test_region_shapes` (192x64x64, 1536x512x96) |
 | B17 | DRAM output, regions of several 16-tile blocks: run time 52K to 90K cycles for the same program (1536x1536x256 on 6x8 regions) | Two write turns per grid column stall each other when a core's next block is not packed yet | One turn per column: 46K, steady | benchmark only; 4 invocations each |
+| B18 | Plans whose regions do not fill 8 columns were laid out row-major: strip groups in several rectangles, each strip read 2 to 6 times, no sharded configs offered | Layout did not use a sub-rectangle of the grid | Region (y, x) on core (x, y) when the regions fit | `test_plan_choice`, sharded sweep of 155 shapes |
 
 - B3 was hidden by warm runs: strip memory still held the same operands.
 - B6 leaves the device wrong without a hang. Recovery: board reset, or one clean R16 run.
@@ -140,6 +141,7 @@ Wormhole B0, n150, 64 cores. Numbers are TFLOP/s or cycles at 1 GHz unless said 
 | O22 | L1 interleaved output: every core starts its tiles at another place in the bank order | 1024^3 HiFi4 on L1: 43.3 to 44.5 |
 | O23 | Stream blocks of one row pair (G = 1) instead of 2 or 4 | DRAM 2048x512x1024: HiFi2 34.3 to 46.6, LoFi 34.3 to 46.1, HiFi4 34.1 to 37.3; 2048x512x512 LoFi 27.1 to 35.1; L1 interleaved +19% to +33%; sharded LoFi and HiFi2 +2% to +3%, HiFi4 equal |
 | O24 | DRAM write turns: one per column (was two), and only for 16-tile blocks | steady run time (B17); 512x512x1024 27.2 to 29.2; 512x1024x1024 33.5 to 39.2 |
+| O25 | Regions laid out as a sub-rectangle of the grid when they fit; sharded configs offered for every such plan | DRAM, same plan: 384x384x1024 7.7 to 19.6, 512x256x1024 8.0 to 16.6, 1024x768x512 14.0 to 29.7 |
 
 ## 4. Tried or analysed, and dropped
 

@@ -224,8 +224,20 @@ def make_plan(m, n, k, max_cores, grid_x=8, fp32_dest_acc_en=False):
     return max(plans, key=lambda p: (p.num_cores, p.regions_x == grid_x, -p.src_rows_per_mvmul))
 
 
-def _core_layout(plan, grid_x):
-    """Region (y, x) of C runs on core index y * regions_x + x, laid out row-major on the grid."""
+def _in_grid(plan, grid_x, grid_y):
+    """The regions fit the core grid as they are: region (y, x) on core (x, y)."""
+    return plan.regions_x <= grid_x and plan.regions_y <= grid_y
+
+
+def _core_layout(plan, grid_x, grid_y):
+    """Core of every region of C, region (0, 0) first, then along a region row.
+
+    Region (y, x) runs on core (x, y) when the regions fit the grid that way: a region row is
+    then one core row and a region column one core column, so every strip group is one rectangle.
+    Otherwise the regions fill the grid row-major and strip groups can fall apart into several.
+    """
+    if _in_grid(plan, grid_x, grid_y):
+        return [(x, y) for y in range(plan.regions_y) for x in range(plan.regions_x)]
     return [(i % grid_x, i // grid_x) for i in range(plan.num_cores)]
 
 
@@ -252,14 +264,14 @@ def input_memory_configs(device, m, n, k, max_cores=None, fp32_dest_acc_en=False
     """L1 memory configs that put every operand strip on its multicast sender, or None.
 
     With these configs no operand tile is read before it is sent. They exist when the regions
-    fill whole grid rows: A strips then sit on grid column 0 and B strips on grid row 0.
+    fit the grid (see _core_layout): A strips then sit on grid column 0 and B strips on grid row 0.
 
     relay asks for the relay placement instead (see R16Plan.relay and _relay_owners); r16_matmul
     runs in relay mode when it is given tensors placed that way. None if the plan cannot relay.
     """
     grid = device.compute_with_storage_grid_size()
     plan = make_plan(m, n, k, min(max_cores or grid.x * grid.y, grid.x * grid.y), grid.x, fp32_dest_acc_en)
-    if plan.regions_x != grid.x and plan.regions_y != 1:
+    if not _in_grid(plan, grid.x, grid.y):
         return None
     if relay and not plan.relay:
         return None
@@ -292,7 +304,7 @@ def output_memory_config(device, m, n, k, max_cores=None, fp32_dest_acc_en=False
     """
     grid = device.compute_with_storage_grid_size()
     plan = make_plan(m, n, k, min(max_cores or grid.x * grid.y, grid.x * grid.y), grid.x, fp32_dest_acc_en)
-    if plan.regions_x != grid.x and plan.regions_y != 1:
+    if not _in_grid(plan, grid.x, grid.y):
         return None
     c_grid = ttnn.CoreRangeSet(
         [ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(plan.regions_x - 1, plan.regions_y - 1))]
@@ -448,7 +460,7 @@ def build_program(a, b, c, plan, math_fidelity, device, preload=False, max_cores
     preload makes compute wait for all operand tiles first; it is for timing the kernel alone.
     """
     grid = device.compute_with_storage_grid_size()
-    coords = _core_layout(plan, grid.x)
+    coords = _core_layout(plan, grid.x, grid.y)
     cores = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(x, y), ttnn.CoreCoord(x, y)) for x, y in coords])
 
     # Cores of one region row share an A strip; cores of one region column share a B strip.

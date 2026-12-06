@@ -71,6 +71,9 @@ Two schedules:
 
 - A core owns `2R x 2P` tiles of C. It needs an A strip and a B strip.
 - Cores of a region row share an A strip. Cores of a region column share a B strip.
+- Region (y, x) runs on core (x, y) when the regions fit the 8x8 grid.
+  - A strip group is then one core row or column: one sender, the strip read once.
+  - A plan that does not fit fills the grid row-major; strip groups fall apart, strips are read again.
 - Each strip has one sender. It multicasts the strip once: A on NoC 0, B on NoC 1.
 - Strips go out row block by row block (A) and column block by column block (B).
 - Receivers hold whole strips, so nothing back-pressures.
@@ -322,7 +325,7 @@ run; `test_no_operand_read_before_arrival` does.
 - bfloat16 or bfloat8_b operands; bfloat16 output.
 - M and N multiples of 64, K a multiple of 32, K <= 2016.
 - Per-core L1 holds both strips: `(2R + 2P) * K/32` tiles, plus shards on sender cores.
-- No-read, no-write path needs regions that fill whole grid rows.
+- No-read, no-write path needs regions that fit the grid.
 - Relay mode: only regions 2 tiles tall and 8 wide on a full grid; choose it per case.
 - LoFi is unpack-bound and NoC-bound with bfloat16 operands; use bfloat8_b.
 - bfloat8_b: a strip is at most 963 tiles (16-bit frame offset). The L1 budget keeps it lower.
