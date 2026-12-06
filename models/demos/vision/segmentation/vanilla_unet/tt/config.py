@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import Dict, Optional, Tuple
 
 import ttnn
+from models.demos.vision.segmentation.vanilla_unet.tt.common import NUM_LEVELS, num_levels_from_env
 from models.tt_cnn.tt.builder import (
     AutoShardedStrategyConfiguration,
     Conv2dConfiguration,
@@ -105,6 +106,11 @@ class TtUNetConfigBuilder:
         self.input_width = input_width
         self.batch_size = batch_size
         self.features = init_features
+        # Below the full depth the untrained decoder amplifies the LoFi error of encoders 1-3 until
+        # the output misses the reference, so those encoders run at HiFi2 there.
+        self.encoder_math_fidelity = (
+            ttnn.MathFidelity.HiFi2 if num_levels_from_env() < NUM_LEVELS else ttnn.MathFidelity.LoFi
+        )
 
         l1_input_core_grid = ttnn.CoreRangeSet(
             {
@@ -133,6 +139,7 @@ class TtUNetConfigBuilder:
                 self.in_channels,
                 self.features,
                 self.parameters["encoder1"][0],
+                math_fidelity=self.encoder_math_fidelity,
                 sharding_strategy=HeightShardedStrategyConfiguration(act_block_h_override=15 * 32),
                 enable_act_double_buffer=True,
                 enable_weights_double_buffer=True,
@@ -143,6 +150,7 @@ class TtUNetConfigBuilder:
                 self.features,
                 self.features,
                 self.parameters["encoder1"][1],
+                math_fidelity=self.encoder_math_fidelity,
                 activation_dtype=ttnn.bfloat8_b,
                 output_dtype=ttnn.bfloat8_b,
                 sharding_strategy=HeightShardedStrategyConfiguration(act_block_h_override=6 * 32),
@@ -157,6 +165,7 @@ class TtUNetConfigBuilder:
                 self.features,
                 self.features * 2,
                 self.parameters["encoder2"][0],
+                math_fidelity=self.encoder_math_fidelity,
                 sharding_strategy=HeightShardedStrategyConfiguration(act_block_h_override=2 * 32),
                 enable_act_double_buffer=True,
                 enable_weights_double_buffer=True,
@@ -167,6 +176,7 @@ class TtUNetConfigBuilder:
                 self.features * 2,
                 self.features * 2,
                 self.parameters["encoder2"][1],
+                math_fidelity=self.encoder_math_fidelity,
                 deallocate_activation=False,
                 sharding_strategy=HeightShardedStrategyConfiguration(act_block_h_override=2 * 32),
                 enable_act_double_buffer=True,
@@ -180,6 +190,7 @@ class TtUNetConfigBuilder:
                 self.features * 2,
                 self.features * 4,
                 self.parameters["encoder3"][0],
+                math_fidelity=self.encoder_math_fidelity,
                 sharding_strategy=HeightShardedStrategyConfiguration(act_block_h_override=2 * 32),
                 enable_act_double_buffer=True,
                 enable_weights_double_buffer=True,
@@ -190,6 +201,7 @@ class TtUNetConfigBuilder:
                 self.features * 4,
                 self.features * 4,
                 self.parameters["encoder3"][1],
+                math_fidelity=self.encoder_math_fidelity,
                 sharding_strategy=HeightShardedStrategyConfiguration(act_block_h_override=2 * 32),
                 enable_act_double_buffer=True,
                 enable_weights_double_buffer=True,
