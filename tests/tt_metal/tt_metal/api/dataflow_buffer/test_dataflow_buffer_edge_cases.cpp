@@ -1282,6 +1282,11 @@ TEST_F(UnitMeshFixture, A1Blocked_DMTensixDM_BLOCKED_2B_blk4_impl) {
 TEST_F(UnitMeshFixture, A1Blocked_DMTensixDM_ALL_2B_blk4_impl) {
     run_a1_blocked_pipeline(this->device(), DFBAccessPattern::ALL, 2, 4, 16, /*implicit=*/true);
 }
+// One DRAM page per tile: with more than one DRAM bank the input ring is bank-major and copy_tile looks each tile up.
+TEST_F(UnitMeshFixture, A1Blocked_DMTensixDM_BLOCKED_1B_blk4_impl_entry_pages) {
+    run_a1_blocked_pipeline(
+        this->device(), DFBAccessPattern::BLOCKED, 1, 4, 16, /*implicit=*/true, /*block_pages=*/false);
+}
 
 // 1 DM producer -> 2 or 4 Tensix consumers -> DM, for each producer/consumer pattern; the output must equal the input.
 // RUN WITH TT_METAL_WATCHER=1: these tests skip without the watcher.
@@ -1309,6 +1314,30 @@ TEST_F(UnitMeshFixture, A1Fanout_DMTensixDM_BLOCKED_1Bx4_blk4) {
 TEST_F(UnitMeshFixture, A1Fanout_DMTensixDM_BLOCKED_1Bx2_blk4_impl) {
     run_a1_fanout_blocked_pipeline(this->device(), 2, 4, 16, /*implicit=*/true);
 }
+// One DRAM page per tile: with more than one DRAM bank the input ring is bank-major, and every STRIDED Tensix consumer
+// but the first starts part-way into the producer's block.
+TEST_F(UnitMeshFixture, A1Fanout_DMTensixDM_STRIDED_1Bx2_blk4_impl) {
+    run_a1_fanout_blocked_pipeline(
+        this->device(),
+        2,
+        4,
+        16,
+        /*implicit=*/true,
+        DFBAccessPattern::STRIDED,
+        DFBAccessPattern::BLOCKED,
+        /*block_pages=*/false);
+}
+TEST_F(UnitMeshFixture, A1Fanout_DMTensixDM_STRIDED_1Bx4_blk4_impl) {
+    run_a1_fanout_blocked_pipeline(
+        this->device(),
+        4,
+        4,
+        16,
+        /*implicit=*/true,
+        DFBAccessPattern::STRIDED,
+        DFBAccessPattern::BLOCKED,
+        /*block_pages=*/false);
+}
 
 // DM -> Tensix BLOCKED producers -> DM ALL consumers, with the Tensix side packing real data.
 // Every consumer must see every block in order; the expected output is computed by the helper.
@@ -1323,6 +1352,16 @@ TEST_F(UnitMeshFixture, TensixBlockedOut_DMTensixDM_2Bx2A_blk4) {
 }
 TEST_F(UnitMeshFixture, TensixBlockedOut_DMTensixDM_2Bx1A_blk4) {
     run_tensix_blocked_out_pipeline(this->device(), /*P=*/2, /*C=*/1, /*block_size=*/4, /*num_entries=*/16);
+}
+// Same with implicit-sync BLOCKED DM consumers. With more than one DRAM bank the output ring is bank-major, so the
+// Tensix packers write each tile to the entry the ring keeps for it.
+TEST_F(UnitMeshFixture, TensixBlockedOut_DMTensixDM_1Bx2B_blk4_impl) {
+    run_tensix_blocked_out_pipeline(
+        this->device(), /*P=*/1, /*C=*/2, /*block_size=*/4, /*num_entries=*/16, /*implicit=*/true);
+}
+TEST_F(UnitMeshFixture, TensixBlockedOut_DMTensixDM_2Bx2B_blk4_impl) {
+    run_tensix_blocked_out_pipeline(
+        this->device(), /*P=*/2, /*C=*/2, /*block_size=*/4, /*num_entries=*/16, /*implicit=*/true);
 }
 
 namespace {
@@ -1590,6 +1629,85 @@ TEST_F(UnitMeshFixture, BootClearDisarmsStaleClient0ProducerPairs) {
         // Do not leave the stale pairs armed for later tests.
         run_remapper_probe(this->device(), kRemapperProbeClear, kStaleDmProducerPairs);
     }
+}
+
+// Implicit-sync BLOCKED DM producers read in0 and in1, one DRAM page per tile. With more than one DRAM bank, a block
+// with more tiles than the device has DRAM banks is out of page order, and matmul_block looks each tile up.
+TEST_F(UnitMeshFixture, MatmulBlock_DMTensixDM_rt2ct2kt2_impl) {
+    run_matmul_block_pipeline(this->device(), /*rt=*/2, /*ct=*/2, /*kt=*/2, /*num_blocks=*/2, /*implicit=*/true);
+}
+TEST_F(UnitMeshFixture, MatmulBlock_DMTensixDM_rt4ct2kt2_impl) {
+    run_matmul_block_pipeline(this->device(), /*rt=*/4, /*ct=*/2, /*kt=*/2, /*num_blocks=*/2, /*implicit=*/true);
+}
+TEST_F(UnitMeshFixture, MatmulBlock_DMTensixDM_rt2ct4kt2_impl) {
+    run_matmul_block_pipeline(this->device(), /*rt=*/2, /*ct=*/4, /*kt=*/2, /*num_blocks=*/2, /*implicit=*/true);
+}
+TEST_F(UnitMeshFixture, MatmulBlock_DMTensixDM_rt1ct1kt4_impl) {
+    run_matmul_block_pipeline(this->device(), /*rt=*/1, /*ct=*/1, /*kt=*/4, /*num_blocks=*/2, /*implicit=*/true);
+}
+// With 2 DRAM banks only one operand is out of page order: in0 (4-tile blocks) in the first test, in1 in the second.
+TEST_F(UnitMeshFixture, MatmulBlock_DMTensixDM_rt2ct1kt2_impl) {
+    run_matmul_block_pipeline(this->device(), /*rt=*/2, /*ct=*/1, /*kt=*/2, /*num_blocks=*/2, /*implicit=*/true);
+}
+TEST_F(UnitMeshFixture, MatmulBlock_DMTensixDM_rt1ct2kt2_impl) {
+    run_matmul_block_pipeline(this->device(), /*rt=*/1, /*ct=*/2, /*kt=*/2, /*num_blocks=*/2, /*implicit=*/true);
+}
+// The in0 block has 16 tiles, more than the 12 DRAM banks of Quasar silicon; the in1 block has 8.
+TEST_F(UnitMeshFixture, MatmulBlock_DMTensixDM_rt4ct2kt4_impl) {
+    run_matmul_block_pipeline(this->device(), /*rt=*/4, /*ct=*/2, /*kt=*/4, /*num_blocks=*/2, /*implicit=*/true);
+}
+TEST_F(UnitMeshFixture, MatmulBlock_DMTensixDM_rt2ct2kt2_impl_transpose) {
+    run_matmul_block_pipeline(
+        this->device(), /*rt=*/2, /*ct=*/2, /*kt=*/2, /*num_blocks=*/2, /*implicit=*/true, /*transpose=*/true);
+}
+// Tiny tiles (in0 16x32 or in1 32x16) and transposed in1 tiles: the unpacker replays a recorded image for each one.
+// rt=2 and rt=4 (with ct=2) cover both orders in which the unpacker loads in0 and in1 tiles.
+TEST_F(UnitMeshFixture, MatmulBlock_DMTensixDM_rt2ct2kt2_impl_tiny_in0) {
+    run_matmul_block_pipeline(
+        this->device(), /*rt=*/2, /*ct=*/2, /*kt=*/2, /*num_blocks=*/2, /*implicit=*/true, /*transpose=*/false, 16);
+}
+TEST_F(UnitMeshFixture, MatmulBlock_DMTensixDM_rt4ct2kt2_impl_tiny_in0) {
+    run_matmul_block_pipeline(
+        this->device(), /*rt=*/4, /*ct=*/2, /*kt=*/2, /*num_blocks=*/2, /*implicit=*/true, /*transpose=*/false, 16);
+}
+TEST_F(UnitMeshFixture, MatmulBlock_DMTensixDM_rt2ct2kt2_impl_tiny_in1) {
+    run_matmul_block_pipeline(
+        this->device(), /*rt=*/2, /*ct=*/2, /*kt=*/2, /*num_blocks=*/2, /*implicit=*/true, /*transpose=*/false, 32, 16);
+}
+TEST_F(UnitMeshFixture, MatmulBlock_DMTensixDM_rt4ct2kt2_impl_tiny_in1) {
+    run_matmul_block_pipeline(
+        this->device(), /*rt=*/4, /*ct=*/2, /*kt=*/2, /*num_blocks=*/2, /*implicit=*/true, /*transpose=*/false, 32, 16);
+}
+TEST_F(UnitMeshFixture, MatmulBlock_DMTensixDM_rt4ct2kt2_impl_transpose) {
+    run_matmul_block_pipeline(
+        this->device(), /*rt=*/4, /*ct=*/2, /*kt=*/2, /*num_blocks=*/2, /*implicit=*/true, /*transpose=*/true);
+}
+TEST_F(UnitMeshFixture, MatmulBlock_DMTensixDM_rt2ct2kt2_impl_tiny_in0_transpose) {
+    run_matmul_block_pipeline(
+        this->device(), /*rt=*/2, /*ct=*/2, /*kt=*/2, /*num_blocks=*/2, /*implicit=*/true, /*transpose=*/true, 16);
+}
+// Explicit sync keeps both rings in page order: the control cases.
+TEST_F(UnitMeshFixture, MatmulBlock_DMTensixDM_rt2ct2kt2) {
+    run_matmul_block_pipeline(this->device(), /*rt=*/2, /*ct=*/2, /*kt=*/2, /*num_blocks=*/2, /*implicit=*/false);
+}
+TEST_F(UnitMeshFixture, MatmulBlock_DMTensixDM_rt4ct2kt4) {
+    run_matmul_block_pipeline(this->device(), /*rt=*/4, /*ct=*/2, /*kt=*/4, /*num_blocks=*/1, /*implicit=*/false);
+}
+TEST_F(UnitMeshFixture, MatmulBlock_DMTensixDM_rt2ct2kt2_tiny_in0) {
+    run_matmul_block_pipeline(
+        this->device(), /*rt=*/2, /*ct=*/2, /*kt=*/2, /*num_blocks=*/2, /*implicit=*/false, /*transpose=*/false, 16);
+}
+TEST_F(UnitMeshFixture, MatmulBlock_DMTensixDM_rt2ct2kt2_tiny_in1) {
+    run_matmul_block_pipeline(
+        this->device(),
+        /*rt=*/2,
+        /*ct=*/2,
+        /*kt=*/2,
+        /*num_blocks=*/2,
+        /*implicit=*/false,
+        /*transpose=*/false,
+        32,
+        16);
 }
 
 }  // namespace tt::tt_metal

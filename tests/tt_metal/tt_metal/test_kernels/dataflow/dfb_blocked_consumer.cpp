@@ -14,6 +14,7 @@
 void kernel_main() {
     constexpr uint32_t num_entries_per_consumer = get_arg(args::num_entries_per_consumer);
     constexpr uint32_t block_size = get_arg(args::block_size);
+    constexpr uint32_t entries_per_page = get_arg(args::entries_per_page);
     constexpr uint32_t implicit_sync = get_arg(args::implicit_sync);
 
     const uint32_t chunk_offset = get_arg(args::chunk_offset);
@@ -35,7 +36,8 @@ void kernel_main() {
         }
         if constexpr (implicit_sync) {
 #ifdef ARCH_QUASAR
-            noc.async_write<NocOptions::TXN_ID>(dfb, tensor_accessor, {}, {.page_id = block_base_page / block_size});
+            noc.async_write<NocOptions::TXN_ID>(
+                dfb, tensor_accessor, {}, {.page_id = block_base_page / entries_per_page});
 #endif
         } else {
             // Pages are written one at a time: an interleaved tensor's block is not contiguous in DRAM.
