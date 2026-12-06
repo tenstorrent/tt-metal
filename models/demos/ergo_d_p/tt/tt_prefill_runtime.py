@@ -75,6 +75,22 @@ class ErgoPrefillRuntime(TtPrefillRuntime):
             for cs in self.chunk_sizes
         }
 
+    def compile(self, kv_caches: Optional[ErgoKvCaches] = None) -> None:
+        """The base warm-up, then the window import a KV-manager load triggers."""
+        super().compile(kv_caches)
+        kv = self._resolve_kv(kv_caches)
+        if kv.bounded_sliding:
+            import_window_rings(
+                self.mesh_device,
+                kv,
+                kv_caches.rings,
+                self.model.ccl,
+                slot=0,
+                end=self.ring_end[0],
+                chunk_size=self.max_chunk_size,
+            )
+            ttnn.synchronize_device(self.mesh_device)
+
     def _embed_tokens(self, tokens: ttnn.Tensor) -> ttnn.Tensor:
         return self.model.embed(tokens)
 
