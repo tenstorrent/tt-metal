@@ -51,6 +51,7 @@
 #include "ops/rope_op.hpp"
 #include "ops/sampling_op.hpp"
 #include "ops/scaled_dot_product_attention.hpp"
+#include "ops/split_op.hpp"
 #include "ops/swiglu_op.hpp"
 #include "ops/swiglu_packed_op.hpp"
 #include "ops/unary_ops.hpp"
@@ -560,6 +561,17 @@ void py_module(nb::module_& m) {
             },
             nb::arg("tensor"),
             nb::arg("shape"));
+        py_reshape.def(
+            "split",
+            &ttml::ops::split,
+            nb::arg("tensor"),
+            nb::arg("sizes"),
+            nb::arg("dim") = 0,
+            "Split a tensor (rank >= 1) into contiguous chunks of positive `sizes` along `dim` (negative dim counts "
+            "from the end; sizes must sum to shape[dim], raising ValueError otherwise). Backward reconstructs the "
+            "input "
+            "gradient with a single concat (filling zeros for any unused chunk). On a device mesh, split works per "
+            "shard and keeps the Shard(dim) label; gather first for a global split along a sharded dim.");
     }
 
     {
