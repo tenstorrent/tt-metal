@@ -97,3 +97,17 @@ Run 4972: about $5.3 at the hand-off (18:30 PST). Stop at $12 of task spend.
 4. One `ttp note "ROWS ..."` (<= 900 chars): own / lz25 / lz50 text rows, leaves row, head ghost share, both MISS.
 5. tp-commit NOTES.md; `ttp obligation receipt o497 "<evidence>"`; result.json `done` with `message`, `cells`
    (lz25, lz50, answer), `no_push`, `tried`, spend from `ttp task FastH3 show 1383 --json`.
+
+## Run 4989 (12-05 20:04-20:20 PST): the read is finished, task done
+- The 20:00 PST update (leaves1383.py uncommitted): it was already committed as 36fac8dd87f2; `tp-commit --check`
+  at 20:05 PST listed nothing.
+- latc1383 ended rc 0 (20:04 PST). TABLE-LATENT-B.txt: leaves lz50 against the device decode R 2.28 -> 1.61,
+  plain 0.46 -> 1.64, F 0.65 -> 2.06, N_next 0.90 -> 1.30: MISS. Head (moving) lz50: PSNR 23.0 dB, PCC 0.926,
+  edge 0.67, hair 1.69, ghost share 0.307 (c0 0.679, c_prev 0.141, c_next 0.160; rms after fit 14.1 of 17.7).
+  2x crops (an AI look, frames 29, 72, 93): doubled spikes and eyebrow, colour faults in the eye; leaves frame
+  close to the reference, a little softer.
+- ANSWER-LATENT.txt has the LEAVES AND HEAD section and the new files. ROWS note posted 20:15 PST (897 chars).
+- Verdict: lz25 MISS, lz50 MISS by the rule's LATENT SPACE section (sha256 9c28fc9a..., unchanged at 20:05 PST).
+  No arm holds: no device pair, no place in the tree, nothing built. No follow-up from this task.
+- Nothing of this task still runs (lat1383, latb1383, latc1383 all ended). No device job, no ssh, no push.
+- Spend: $8.76 recorded before this run, about $1.5 in it: about $10.3 for the task.
