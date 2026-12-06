@@ -8,6 +8,7 @@
 // so this header includes only <cstdint>/<array> and uses no std::optional or device intrinsics.
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 
 namespace tt::tt_fabric::yukon {
@@ -49,13 +50,39 @@ struct __attribute__((packed)) FWWriteDMADescriptor {
 };
 static_assert(sizeof(FWWriteDMADescriptor) == 24, "FWWriteDMADescriptor must be exactly 24 bytes");
 
+// One sender (a worker DM) with a dedicated inbound queue at the router (owner decision R14). The router knows the
+// sender only from which queue a request arrived on; this record holds where its credits and slot returns go.
 struct WorkerRecord {
     uint8_t noc_x;
     uint8_t noc_y;
-    uint32_t txn_counter_base;
+    uint32_t txn_counter_base;  // sender L1: MEM_FABRIC_TXN_COUNTERS_BASE(sender risc id)
     uint16_t first_slot;
     uint8_t num_slots;
+    uint32_t free_slots_addr;  // sender L1: its YukonWorkerConnectionL1::free_slots, bumped once per freed slot
 };
+
+// Static worker->router connection record, one per sender DM at MEM_YUKON_WORKER_CONN_BASE(risc id) in the worker's
+// L1. The host fills every field but free_slots (zeroed) before launch; the router NoC-atomic-increments free_slots.
+struct YukonWorkerConnectionL1 {
+    uint32_t valid;  // kYukonWorkerConnectionValid once filled
+    uint16_t router_noc_x;
+    uint16_t router_noc_y;
+    uint32_t slot_base;        // router L1: this sender's first dedicated slot
+    uint32_t num_slots;        // dedicated slots
+    uint32_t free_slots;       // written by the router only (NoC atomic target: kept 16 B aligned)
+    uint32_t slot_size;        // bytes per slot
+    uint32_t publish_counter;  // router L1, 16 B aligned: incremented once per published header
+    uint32_t reserved;
+};
+static_assert(sizeof(YukonWorkerConnectionL1) == 32, "must match MEM_YUKON_WORKER_CONN_STRIDE");
+static_assert(offsetof(YukonWorkerConnectionL1, free_slots) % 16 == 0, "TT-sim atomics need 16 B aligned targets");
+// Router-side publish counters, one per sender, each on its own 16 B NoC word (TT-sim atomics need word 0).
+constexpr uint32_t kPublishCounterStride = 16;
+constexpr uint32_t kYukonWorkerConnectionValid = 0x59434F4E;  // "YCON"
+
+// Inbound slots (all senders' dedicated queues together) the DE router kernel is built for; the host builder sizes
+// per-sender queues to fit.
+constexpr uint32_t kDeRouterMaxInboundSlots = 128;
 
 // Peer masks name fabric nodes (bit i = node i). This maps each node to the DMA queue that reaches it (descriptor
 // `target`) and to the address-table module used for BAR translation, and names the node this router runs on.

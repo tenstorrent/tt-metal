@@ -19,6 +19,17 @@
 #include "tt_metal/fabric/hw/inc/linear/api.h"
 #include "tt_metal/fabric/hw/inc/tt_fabric_api.h"
 #include "tt_metal/fabric/hw/inc/yukon/router_types.hpp"
+#if defined(YUKON_FABRIC_WORKER)
+#include "tt_metal/fabric/hw/inc/yukon/yukon_worker_sender.hpp"
+#endif
+
+// The link a worker publishes through. Yukon (AllToAll on the Quasar DE router) builds define YUKON_FABRIC_WORKER and
+// publish to a dedicated per-DM router queue (owner decision R14); every other build keeps the EDM sender.
+#if defined(YUKON_FABRIC_WORKER)
+using FabricPullSender = tt::tt_fabric::yukon::YukonWorkerSender;
+#else
+using FabricPullSender = tt::tt_fabric::WorkerToFabricEdmSender;
+#endif
 
 namespace fabric_api = tt::tt_fabric::linear::experimental;
 
@@ -140,7 +151,7 @@ public:
             auto* packet_header = &request->routes[r];
             set_mcast_range<topology>(packet_header, route.routes[r]);
             packet_header->noc_send_type = tt::tt_fabric::NOC_UNICAST_WRITE;
-            request->direction[r] = route.routes[r].direction;
+            request->direction[r] = route_direction<topology>(route.routes[r]);
         }
     }
 
@@ -207,7 +218,7 @@ public:
             // Header-only: size_bytes stays 0, which is what tells the
             // router there is nothing to fetch.
             packet_header->noc_send_type = tt::tt_fabric::NOC_UNICAST_ATOMIC_INC;
-            request->direction[r] = route.routes[r].direction;
+            request->direction[r] = route_direction<topology>(route.routes[r]);
         }
     }
 
@@ -257,6 +268,16 @@ private:
     }
 
     static constexpr uint8_t kMaxDirections = 4;  // eth_chan_directions E/W/N/S
+
+    // A peer route names no direction (nothing forwards); its requests all go to one link.
+    template <tt::tt_fabric::Topology topology>
+    static uint8_t route_direction(const McastRoute<topology>& route) {
+        if constexpr (tt::tt_fabric::is_2D_topology(topology) || tt::tt_fabric::is_forwarding_topology(topology)) {
+            return route.direction;
+        } else {
+            return 0;
+        }
+    }
     static constexpr uint8_t kNoChannel = 0xff;
 
     template <tt::tt_fabric::Topology topology>
@@ -286,8 +307,11 @@ private:
 
     // The link in `direction`, built once and cached. Nothing is opened, so
     // there is no handshake state to keep and no close.
-    tt::tt_fabric::WorkerToFabricEdmSender& sender_for(uint8_t direction) {
+    FabricPullSender& sender_for(uint8_t direction) {
         ASSERT(direction < kMaxDirections);
+#if defined(YUKON_FABRIC_WORKER)
+        direction = 0;  // one dedicated queue per DM, whatever the route says
+#endif
         if (!sender_valid_[direction]) {
             build_sender(direction);
             sender_valid_[direction] = true;
@@ -296,6 +320,11 @@ private:
     }
 
     void build_sender(uint8_t direction) {
+#if defined(YUKON_FABRIC_WORKER)
+        // AllToAll has no directions: every route goes to this DM's dedicated router queue.
+        (void)direction;
+        senders_[direction].init_from_connection_record();
+#else
         auto* connection_info =
             reinterpret_cast<tt_l1_ptr tensix_fabric_connections_l1_info_t*>(MEM_TENSIX_FABRIC_CONNECTIONS_BASE);
 
@@ -338,6 +367,7 @@ private:
             /*local_buffer_index_addr=*/conn->buffer_index_semaphore_id,
             static_cast<uint32_t>(conn->worker_free_slots_stream_id),
             StreamId{std::numeric_limits<uint32_t>::max()});
+#endif
     }
 
     PreparedTransaction prepare_transaction(FabricDataflowBuffer& payload, uint32_t source_read_completion_count) {
@@ -360,7 +390,12 @@ private:
     static void validate_payload_fits(const Sender& sender, const FabricDataflowBuffer& payload, uint32_t size_bytes) {
         // A short send is fine; sending more than the entry holds is not.
         ASSERT(size_bytes > 0 && size_bytes <= payload.get_entry_size());
+#if defined(YUKON_FABRIC_WORKER)
+        // Header-only publish: the router pulls the payload, so only the header occupies the slot.
+        ASSERT(sizeof(tt::tt_fabric::YukonPacketHeader) <= sender.buffer_size_bytes);
+#else
         ASSERT(size_bytes + sizeof(PACKET_HEADER_TYPE) <= sender.buffer_size_bytes);
+#endif
     }
 
     void finish_header_publication() const {
@@ -371,7 +406,7 @@ private:
 
     uint8_t noc_id_ = tt::tt_fabric::get_fabric_worker_noc();
 
-    tt::tt_fabric::WorkerToFabricEdmSender senders_[kMaxDirections] = {};
+    FabricPullSender senders_[kMaxDirections] = {};
     bool sender_valid_[kMaxDirections] = {};
 };
 

@@ -5,6 +5,7 @@
 #include "tt_metal/fabric/yukon/yukon_router_builder.hpp"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstring>
 #include <span>
 #include <string>
@@ -26,20 +27,27 @@ namespace exp = tt::tt_metal::experimental;
 constexpr uint32_t kAlign = 64;
 constexpr uint32_t kHeaderSlotBytes = 64;
 constexpr uint32_t kMaxSlotsPerWorker = 8;
-constexpr uint32_t kRouterVarargs = 11;
+constexpr uint32_t kRouterVarargs = 10;
 // RouterCore object (staging, tracker, pool bookkeeping); the kernel checks sizeof(Core) against it.
 constexpr uint32_t kRouterCoreStorageBytes = 64 * 1024;
 constexpr uint32_t kSoftDmaVarargs = 4;
 constexpr const char* kRouterKernel = "tt_metal/fabric/impl/kernels/yukon/yukon_fabric_router.cpp";
 constexpr const char* kSoftDmaKernel = "tt_metal/fabric/impl/kernels/yukon/yukon_soft_dma.cpp";
 
-// Worker L1 layout, relative to the unreserved base.
-constexpr uint32_t kWorkerSlotFreeOffset = 0;
-constexpr uint32_t kWorkerTxnCountersOffset = kAlign;
-constexpr uint32_t kWorkerScratchOffset = kWorkerTxnCountersOffset + 16 * 4;
+// First worker L1 offset (from the unreserved base) the caller may use on cores that run no program buffers.
 constexpr uint32_t kWorkerUserOffset = 4096;
+// Matches MEM_FABRIC_TXN_COUNTERS_STRIDE (16 ids x 4 B) in the Quasar dev_mem_map.
+constexpr uint32_t kTxnCountersStride = 16 * 4;
 
 uint32_t align_up(uint32_t v) { return (v + kAlign - 1) / kAlign * kAlign; }
+
+uint32_t tensix_l1_addr(tt::tt_metal::HalL1MemAddrType type) {
+    return tt::tt_metal::MetalContext::instance().hal().get_dev_addr(tt::tt_metal::HalProgrammableCoreType::TENSIX, type);
+}
+
+uint32_t tensix_l1_size(tt::tt_metal::HalL1MemAddrType type) {
+    return tt::tt_metal::MetalContext::instance().hal().get_dev_size(tt::tt_metal::HalProgrammableCoreType::TENSIX, type);
+}
 
 uint32_t unreserved_base() {
     return tt::tt_metal::MetalContext::instance().hal().get_dev_addr(
@@ -78,7 +86,7 @@ DeLayout make_de_layout(uint32_t base, uint32_t num_workers, uint32_t slots_per_
     l.status = take(sizeof(ErrorStatusBlock));
     l.config = take(sizeof(RouterConfig));
     l.workers = take(sizeof(WorkerRecord) * num_workers);
-    l.published = take(sizeof(uint32_t) * num_workers);
+    l.published = take(kPublishCounterStride * num_workers);
     l.table = take(sizeof(AddressTable));
     l.shared = take(sizeof(SoftDmaShared));
     l.pool = take(sizeof(DescriptorPoolStorage));
@@ -124,6 +132,8 @@ AddressTable make_mock_address_table(uint32_t num_modules) {
 
 ClusterOfNoc mock_cluster_of_noc(MockModuleAxis) { return single_cluster; }
 
+std::map<std::string, std::string> yukon_worker_defines() { return {{"YUKON_FABRIC_WORKER", "1"}}; }
+
 YukonRouterBuildResult build_yukon_router(
     tt::tt_metal::IDevice* device, MockModuleAxis axis, uint32_t num_modules, bool common_queue_enabled) {
     TT_FATAL(
@@ -132,13 +142,25 @@ YukonRouterBuildResult build_yukon_router(
         num_modules);
     const uint32_t per_module = cores_per_module(device, axis);
     TT_FATAL(per_module >= 2, "Yukon mock: a module needs a DE and at least one worker");
-    const uint32_t num_workers = per_module - 1;
+    // R14: every sender DM gets a dedicated router queue. The Metal 2.0 DM solver does not tell the host which DM a
+    // worker kernel lands on, so each worker core gets one queue per DM (indexed by RISC id, like the per-RISC
+    // transaction counter banks).
+    const uint32_t conn_region = tensix_l1_addr(tt::tt_metal::HalL1MemAddrType::YUKON_WORKER_CONNECTIONS);
+    const uint32_t txn_region = tensix_l1_addr(tt::tt_metal::HalL1MemAddrType::FABRIC_TXN_COUNTERS);
+    const uint32_t dms_per_core =
+        tensix_l1_size(tt::tt_metal::HalL1MemAddrType::YUKON_WORKER_CONNECTIONS) / sizeof(YukonWorkerConnectionL1);
+    TT_FATAL(conn_region != 0 && txn_region != 0 && dms_per_core > 0, "Yukon: arch has no worker connection region");
+    const uint32_t num_worker_cores = per_module - 1;
+    const uint32_t num_workers = num_worker_cores * dms_per_core;
+    TT_FATAL(num_workers <= 0xFF, "Yukon mock: {} senders exceed the router's worker id range", num_workers);
 
     const uint32_t base = unreserved_base();
     // Size slots first from a fixed budget, then lay out with that count.
     constexpr uint32_t kInboundBudget = 16 * 1024;
-    const uint32_t slots =
-        std::min(kMaxSlotsPerWorker, pick_slots_per_worker(kInboundBudget, num_workers, kHeaderSlotBytes));
+    const uint32_t slots = std::min(
+        {kMaxSlotsPerWorker,
+         pick_slots_per_worker(kInboundBudget, num_workers, kHeaderSlotBytes),
+         kDeRouterMaxInboundSlots / num_workers});
     TT_FATAL(slots > 0, "Yukon mock: no inbound slots fit");
     const DeLayout l = make_de_layout(base, num_workers, slots);
     TT_FATAL(
@@ -197,28 +219,47 @@ YukonRouterBuildResult build_yukon_router(
         de.noc = device->worker_core_from_logical_core(de.logical);
 
         std::vector<WorkerRecord> records(num_workers);
-        for (uint32_t w = 0; w < num_workers; w++) {
+        for (uint32_t c = 0; c < num_worker_cores; c++) {
             YukonWorkerConnection conn{};
-            conn.logical = module_core(axis, m, w + 1);
+            conn.logical = module_core(axis, m, c + 1);
             conn.noc = device->worker_core_from_logical_core(conn.logical);
             conn.router_noc = de.noc;
-            conn.slots_per_worker = slots;
-            conn.first_slot_addr = l.inbound + w * slots * kHeaderSlotBytes;
-            conn.published_addr = l.published + w * sizeof(uint32_t);
-            conn.slot_free_addr = base + kWorkerSlotFreeOffset;
-            conn.txn_counter_base = base + kWorkerTxnCountersOffset;
-            conn.scratch_addr = base + kWorkerScratchOffset;
-            zero_l1(device, conn.logical, base, kWorkerUserOffset);
-            records[w] = WorkerRecord{
-                .noc_x = static_cast<uint8_t>(conn.noc.x),
-                .noc_y = static_cast<uint8_t>(conn.noc.y),
-                .txn_counter_base = conn.txn_counter_base,
-                .first_slot = static_cast<uint16_t>(w * slots),
-                .num_slots = static_cast<uint8_t>(slots),
-            };
+            std::vector<YukonWorkerConnectionL1> conn_records(dms_per_core);
+            for (uint32_t risc = 0; risc < dms_per_core; risc++) {
+                const uint32_t w = c * dms_per_core + risc;
+                conn_records[risc] = YukonWorkerConnectionL1{
+                    .valid = kYukonWorkerConnectionValid,
+                    .router_noc_x = static_cast<uint16_t>(de.noc.x),
+                    .router_noc_y = static_cast<uint16_t>(de.noc.y),
+                    .slot_base = l.inbound + w * slots * kHeaderSlotBytes,
+                    .num_slots = slots,
+                    .free_slots = 0,
+                    .slot_size = kHeaderSlotBytes,
+                    .publish_counter = static_cast<uint32_t>(l.published + w * kPublishCounterStride),
+                    .reserved = 0,
+                };
+                records[w] = WorkerRecord{
+                    .noc_x = static_cast<uint8_t>(conn.noc.x),
+                    .noc_y = static_cast<uint8_t>(conn.noc.y),
+                    .txn_counter_base = txn_region + risc * kTxnCountersStride,
+                    .first_slot = static_cast<uint16_t>(w * slots),
+                    .num_slots = static_cast<uint8_t>(slots),
+                    .free_slots_addr = static_cast<uint32_t>(
+                        conn_region + risc * sizeof(YukonWorkerConnectionL1) +
+                        offsetof(YukonWorkerConnectionL1, free_slots)),
+                };
+            }
+            TT_FATAL(
+                tt::tt_metal::detail::WriteToDeviceL1(
+                    device,
+                    conn.logical,
+                    conn_region,
+                    std::span<const uint8_t>(
+                        reinterpret_cast<const uint8_t*>(conn_records.data()),
+                        conn_records.size() * sizeof(YukonWorkerConnectionL1))),
+                "Yukon builder: L1 write failed");
             de.workers.push_back(conn);
         }
-
         RouterConfig config{};
         config.routes = routes;
         config.routes.local_node = static_cast<uint8_t>(m);
@@ -253,7 +294,6 @@ YukonRouterBuildResult build_yukon_router(
             l.teardown,
             l.published,
             l.pool,
-            base + kWorkerSlotFreeOffset,
             l.core,
             kRouterCoreStorageBytes};
         dma_args.advanced_options.runtime_varargs[de.logical] = {l.shared, l.bounce, l.table, l.teardown};

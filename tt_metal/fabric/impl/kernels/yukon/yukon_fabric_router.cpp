@@ -9,9 +9,11 @@
 // Every CPU access to memory that another agent writes (worker NoC writes, the mock engine, the host) goes through
 // the uncached L1 alias, so no data-cache maintenance is needed.
 //
-// Inbound protocol: worker w owns slots_per_worker 64 B slots at inbound_base + (w * slots_per_worker + s) * 64 and
-// fills them in order. After its header write has landed it increments published[w] (router L1). The router returns a
-// slot by incrementing the worker's slot-free counter (worker L1, same address on every worker).
+// Inbound protocol (owner decision R14): every sender DM w has a dedicated queue of slots_per_worker 64 B slots at
+// inbound_base + (w * slots_per_worker + s) * 64, which it fills in order (YukonWorkerSender). After its header write
+// has landed it NoC-atomic-increments published[w] (router L1). The router returns a slot by NoC-atomic-incrementing
+// the sender's free-slot counter (WorkerRecord::free_slots_addr) and returns credits to the sender's own transaction
+// counter bank (WorkerRecord::txn_counter_base = MEM_FABRIC_TXN_COUNTERS_BASE(sender risc id)).
 //
 // Runtime args (positional varargs):
 //   0: RouterConfig L1 address
@@ -20,11 +22,10 @@
 //   3: SoftDmaShared L1 address
 //   4: ErrorStatusBlock L1 address
 //   5: teardown flag L1 address (non-zero = exit)
-//   6: published counters L1 address (uint32_t[num_workers])
+//   6: published counters L1 address (num_workers counters, kPublishCounterStride apart)
 //   7: DescriptorPoolStorage L1 address
-//   8: slot-free counter L1 address on the workers
-//   9: RouterCore storage L1 address (router-local; too large for kernel globals)
-//  10: RouterCore storage size in bytes
+//   8: RouterCore storage L1 address (router-local; too large for kernel globals)
+//   9: RouterCore storage size in bytes
 
 #include <cstdint>
 #include <new>
@@ -44,7 +45,7 @@ T* uncached(uint32_t l1_addr) {
 }
 
 constexpr uint32_t kSlotBytes = 64;
-// Most workers one router serves: 8 modules' worth of a TT-sim module (at most 7 workers each, rounded up).
+// Most senders one router serves: a TT-sim module has at most 7 worker cores, each with up to 8 sender DMs.
 constexpr uint32_t kMaxRouterWorkers = kMaxModules * 8;
 
 // Quasar NoC address layout (NOC_XY_ADDR): [l1 : NOC_ADDR_LOCAL_BITS][x : 6][y : 6].
@@ -62,11 +63,10 @@ struct DeInbound {
     const RouterConfig* config;
     const WorkerRecord* workers;
     volatile uint32_t* published;
-    uint32_t slot_free_addr;
     uint32_t consumed[kMaxRouterWorkers] = {};
 
     bool peek(uint8_t worker, const volatile YukonPacketHeader*& hdr) {
-        if (published[worker] == consumed[worker]) {
+        if (published[worker * (kPublishCounterStride / sizeof(uint32_t))] == consumed[worker]) {
             return false;
         }
         const uint32_t slot = worker * config->slots_per_worker + consumed[worker] % config->slots_per_worker;
@@ -76,7 +76,7 @@ struct DeInbound {
     void release(uint8_t worker) {
         consumed[worker]++;
         const WorkerRecord& w = workers[worker];
-        noc_semaphore_inc(get_noc_addr(w.noc_x, w.noc_y, slot_free_addr), 1);
+        noc_semaphore_inc(get_noc_addr(w.noc_x, w.noc_y, w.free_slots_addr), 1);
     }
 };
 
@@ -102,7 +102,7 @@ struct DeStatus {
     }
 };
 
-using Core = RouterCore<SoftDmaBackend, DeInbound, DeCredits, DeStatus>;
+using Core = RouterCore<SoftDmaBackend, DeInbound, DeCredits, DeStatus, kDeRouterMaxInboundSlots>;
 
 }  // namespace
 
@@ -115,12 +115,11 @@ void kernel_main() {
     const auto* teardown = uncached<const volatile uint32_t>(get_arg_val<uint32_t>(5));
     auto* published = uncached<volatile uint32_t>(get_arg_val<uint32_t>(6));
     auto* pool_storage = uncached<DescriptorPoolStorage>(get_arg_val<uint32_t>(7));
-    const uint32_t slot_free_addr = get_arg_val<uint32_t>(8);
-    const uint32_t core_storage_addr = get_arg_val<uint32_t>(9);
-    const uint32_t core_storage_bytes = get_arg_val<uint32_t>(10);
+    const uint32_t core_storage_addr = get_arg_val<uint32_t>(8);
+    const uint32_t core_storage_bytes = get_arg_val<uint32_t>(9);
 
     SoftDmaBackend backend(shared);
-    DeInbound inbound{config, workers, published, slot_free_addr};
+    DeInbound inbound{config, workers, published};
     DeCredits credits{workers};
     DeStatus status{status_block};
 

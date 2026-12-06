@@ -19,14 +19,17 @@
 #include <tt-metalium/experimental/metal2_host_api/program.hpp>
 
 #include "tt_metal/tt_metal/common/device_fixture.hpp"
+#include <tt-metalium/experimental/fabric/fabric_edm_types.hpp>
 #include "tt_metal/fabric/yukon/yukon_router_builder.hpp"
+#include "fabric/fabric_edm_packet_header.hpp"
 
 namespace {
 
 using namespace tt::tt_metal;
 using namespace tt::tt_fabric::yukon;
 
-constexpr const char* kWorkerKernel = "tests/tt_metal/tt_fabric/yukon/kernels/yukon_test_worker.cpp";
+constexpr const char* kProducerKernel = "tests/tt_metal/tt_fabric/yukon/kernels/yukon_test_producer.cpp";
+constexpr const char* kSenderKernel = "tests/tt_metal/tt_fabric/yukon/kernels/yukon_test_sender.cpp";
 
 class YukonRouterSim : public QuasarMeshDeviceSingleCardFixture, public ::testing::WithParamInterface<MockModuleAxis> {
 protected:
@@ -64,60 +67,80 @@ TEST_P(YukonRouterSim, UnicastWrite) {
 
     const YukonWorkerConnection& src = build.modules[0].workers[0];
     const YukonWorkerConnection& dst = build.modules[1].workers[0];
-    const uint32_t src_addr = build.worker_user_base;
     const uint32_t dst_addr = build.worker_user_base + 2 * kBytes;
-
     std::vector<uint32_t> pattern(kBytes / sizeof(uint32_t));
     for (uint32_t i = 0; i < pattern.size(); i++) {
-        pattern[i] = 0xA5000000u | i;
+        pattern[i] = 0xA5000000u | i;  // yukon_test_producer.cpp fills the DFB entry with the same pattern
     }
-    write_words(dev, src.logical, src_addr, pattern);
     write_words(dev, dst.logical, dst_addr, std::vector<uint32_t>(pattern.size(), 0));
 
-    experimental::KernelSpec worker_spec{
-        .unique_id = experimental::KernelSpecName{"yukon_test_worker"},
-        .source = std::filesystem::path(kWorkerKernel),
+    // Worker: a producer fills one payload DFB entry; the sender sends it through Fabric (pull_all_gather's shape).
+    namespace m2 = experimental;
+    const m2::DFBSpecName kPayloadDfb{"payload"};
+    const m2::ScratchpadSpecName kRequests{"fabric_requests"};
+    const auto defines = yukon_worker_defines();
+    m2::KernelSpec producer{
+        .unique_id = m2::KernelSpecName{"yukon_test_producer"},
+        .source = std::filesystem::path(kProducerKernel),
         .num_threads = 1,
-        .hw_config = experimental::DataMovementGen2Config{},
+        .hw_config = m2::DataMovementGen2Config{},
     };
-    std::vector<uint32_t> worker_args = {
-        static_cast<uint32_t>(src.router_noc.x),
-        static_cast<uint32_t>(src.router_noc.y),
-        src.first_slot_addr,
-        src.slots_per_worker,
-        src.published_addr,
-        src.slot_free_addr,
-        src.txn_counter_base,
-        src.scratch_addr,
-        src_addr,
-        kBytes,
+    producer.dfb_bindings = {m2::ProducerOf(kPayloadDfb, "payload")};
+    producer.compile_time_args = {{"num_bytes", kBytes}};
+    m2::KernelSpec sender{
+        .unique_id = m2::KernelSpecName{"yukon_test_sender"},
+        .source = std::filesystem::path(kSenderKernel),
+        .num_threads = 1,
+        .hw_config = m2::DataMovementGen2Config{.disable_dfb_implicit_sync_for = {kPayloadDfb}},
+    };
+    sender.dfb_bindings = {m2::ConsumerOf(kPayloadDfb, "payload")};
+    sender.scratchpad_bindings = {{.scratchpad_spec_name = kRequests, .accessor_name = "fabric_requests"}};
+    sender.compile_time_args = {{"num_bytes", kBytes}};
+    for (const auto& [k, v] : defines) {
+        sender.compiler_options.defines[k] = v;
+    }
+    std::vector<uint32_t> sender_args = {
+        /*peer_mask=*/0b11u,  // includes the local node; the Fabric API strips it
+        /*self_node=*/0u,
         static_cast<uint32_t>(dst.noc.x),
         static_cast<uint32_t>(dst.noc.y),
         dst_addr,
-        /*peer_mask=*/0b10u,
         build.teardown_addr,
         kModules,
     };
     for (const auto& de : build.modules) {
-        worker_args.push_back(static_cast<uint32_t>(de.noc.x));
-        worker_args.push_back(static_cast<uint32_t>(de.noc.y));
+        sender_args.push_back(static_cast<uint32_t>(de.noc.x));
+        sender_args.push_back(static_cast<uint32_t>(de.noc.y));
     }
-    worker_spec.advanced_options.num_runtime_varargs = worker_args.size();
+    sender.advanced_options.num_runtime_varargs = sender_args.size();
 
-    experimental::ProgramSpec spec{.name = "yukon_unicast_write"};
+    m2::ProgramSpec spec{.name = "yukon_unicast_write"};
     spec.kernels = build.kernels;
-    spec.kernels.push_back(worker_spec);
+    spec.kernels.push_back(producer);
+    spec.kernels.push_back(sender);
+    spec.dataflow_buffers = {{
+        .unique_id = kPayloadDfb,
+        .entry_size = kBytes,
+        .num_entries = 2,
+        .data_format_metadata = tt::DataFormat::Float16_b,  // raw bytes; the format is only metadata
+    }};
+    spec.scratchpads = {{
+        .unique_id = kRequests,
+        .size_per_node = sizeof(tt::tt_fabric::FabricPullRequestSet<
+                                tt::tt_fabric::YukonPacketHeader,
+                                tt::tt_fabric::fabric_max_routes<tt::tt_fabric::Topology::AllToAll>>),
+    }};
     spec.work_units = build.work_units;
-    spec.work_units.push_back(experimental::WorkUnitSpec{
-        .name = "worker", .kernels = {worker_spec.unique_id}, .target_nodes = src.logical});
-    Program program = experimental::MakeProgramFromSpec(*mesh_device, spec);
+    spec.work_units.push_back(m2::WorkUnitSpec{
+        .name = "worker", .kernels = {producer.unique_id, sender.unique_id}, .target_nodes = src.logical});
 
-    experimental::ProgramRunArgs params;
+    Program program = m2::MakeProgramFromSpec(*mesh_device, spec);
+    m2::ProgramRunArgs params;
     params.kernel_run_args = build.run_args;
-    experimental::KernelRunArgs worker_run{.kernel = worker_spec.unique_id};
-    worker_run.advanced_options.runtime_varargs[src.logical] = worker_args;
-    params.kernel_run_args.push_back(worker_run);
-    experimental::SetProgramRunArgs(program, params);
+    m2::KernelRunArgs sender_run{.kernel = sender.unique_id};
+    sender_run.advanced_options.runtime_varargs[src.logical] = sender_args;
+    params.kernel_run_args.push_back(sender_run);
+    m2::SetProgramRunArgs(program, params);
 
     distributed::MeshWorkload workload;
     workload.add_program(distributed::MeshCoordinateRange(mesh_device->shape()), std::move(program));

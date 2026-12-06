@@ -56,6 +56,8 @@ enum class HalL1MemAddrType : uint8_t {
     ETH_FW_MAILBOX,
     TENSIX_FABRIC_CONNECTIONS,
     FABRIC_CONNECTION_LOCK,
+    FABRIC_TXN_COUNTERS,      // Pull-fabric per-RISC transaction counter banks (Quasar)
+    YUKON_WORKER_CONNECTIONS,  // Yukon per-RISC worker->router connection records (Quasar)
     COUNT  // Keep this last so it always indicates number of enum options
 };
 

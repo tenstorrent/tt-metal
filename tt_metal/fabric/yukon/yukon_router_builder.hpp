@@ -17,6 +17,8 @@
 #pragma once
 
 #include <cstdint>
+#include <map>
+#include <string>
 #include <vector>
 
 #include <tt-metalium/core_coord.hpp>
@@ -34,17 +36,12 @@ class IDevice;
 
 namespace tt::tt_fabric::yukon {
 
-// Per-worker addresses a worker kernel needs to publish requests to its module's router.
+// A worker core of a mocked module. Its sender DMs find their router queues in the host-filled connection records
+// at MEM_YUKON_WORKER_CONN_BASE(risc id) (owner decision R14); kernels need only yukon_worker_defines().
 struct YukonWorkerConnection {
     tt::tt_metal::CoreCoord logical;
     tt::tt_metal::CoreCoord noc;
     tt::tt_metal::CoreCoord router_noc;
-    uint32_t first_slot_addr;   // router L1
-    uint32_t slots_per_worker;
-    uint32_t published_addr;    // router L1
-    uint32_t slot_free_addr;    // worker L1
-    uint32_t txn_counter_base;  // worker L1, MEM_FABRIC_MAX_TRANSACTION_IDS words
-    uint32_t scratch_addr;      // worker L1, one 64 B header
 };
 
 struct YukonModuleDe {
@@ -64,6 +61,9 @@ struct YukonRouterBuildResult {
     std::vector<tt::tt_metal::experimental::WorkUnitSpec> work_units;
     std::vector<tt::tt_metal::experimental::KernelRunArgs> run_args;
 };
+
+// Compiler defines a worker kernel that includes fabric_pull.hpp needs to publish to the Yukon router.
+std::map<std::string, std::string> yukon_worker_defines();
 
 // Maximum modules the mock supports on the chip for the axis (8 columns or 4 rows on the TT-sim grid).
 uint32_t max_mock_modules(tt::tt_metal::IDevice* device, MockModuleAxis axis);
