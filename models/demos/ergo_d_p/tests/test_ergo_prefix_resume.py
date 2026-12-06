@@ -5,15 +5,17 @@
 
 Multi-turn prefix reuse keeps whole 64-token KV blocks, so a follow-up turn's first chunk starts inside a chunk.
 A full-depth cache's slot 0 prefills the prompt ``[0, N)`` in one request; slot 1 of the adapter's window-only cache
-(local layers in two-chunk circular slabs) resumes it at ``P``. Its state at ``P`` is either its own (it prefilled
-``[0, P)``) or loaded: slot 0 of the window-only cache prefills ``[0, P)`` while slot 1 serves another session past
-``P``, then slot 0's global KV and rings are copied into slot 1 as a KV-manager load does, so the resume must rebuild
-the local slabs from the rings and see none of the other session's KV. Every chunk goes through the runtime's
+(local layers in two-chunk circular slabs) resumes it at ``P``. Its state at ``P`` is either its own (it prefilled ``[0,
+P)``) or loaded: slot 0 of the window-only cache prefills ``[0, P)`` while slot 1 serves another session past ``P``,
+then slot 0's global KV and rings are copied into slot 1 as a KV-manager load does, so the resume must rebuild the local
+slabs from the rings and see none of the other session's KV. A third start is the engine's clamp: slot 1 prefills ``[0,
+P + 576)`` and resumes at the chunk boundary ``P`` below its own end, as a last chunk moved back to fit the cache does,
+so the slabs (not the rings, which end at ``P + 576``) must serve it. Every chunk goes through the runtime's
 ``prefill_chunk``, its tokens rotated by its start as the H2D connector sends them. Every layer's output, the global
 layers' K/V over all ``N`` positions and the local layers' exported rings (the newest ``window`` positions, decode's
-format) must equal slot 0's bit for bit; each ring must also equal its slab rows exactly, and the teacher-forced
-argmax on the continuation must agree everywhere. The prompt is a prefix of the TTFT document and the other session
-reads the document further on; the cache slots run interleaved so only the not-yet-compared rows stay on host.
+format) must equal slot 0's bit for bit; each ring must also equal its slab rows exactly, and the teacher-forced argmax
+on the continuation must agree everywhere. The prompt is a prefix of the TTFT document and the other session reads the
+document further on; the cache slots run interleaved so only the not-yet-compared rows stay on host.
 """
 
 import json
@@ -40,8 +42,9 @@ from models.demos.ergo_d_p.tt.kv_migration import SP_AXIS, ring_slab_rows
 from models.demos.ergo_d_p.tt.tt_prefill_runtime import ErgoPrefillRuntime
 from models.demos.gpt_oss_d_p.tt.tt_prefill_runtime import TtPrefillRuntimeConfig
 
-# 26, 113 and 1026 KV blocks: inside chunk 0, chunk 1 and chunk 12, on SP rows 1, 1 and 3.
-RESUME_STARTS = [1664, 7232, 65664]
+# Resumes 26, 113 and 1026 KV blocks in: inside chunk 0, chunk 1 and chunk 12, on SP rows 1, 1 and 3.
+CASES = [(mode, p) for mode in ("loaded", "own") for p in (1664, 7232, 65664)] + [("clamped", 10240)]
+CLAMP_OVERHANG = 576
 CONTINUATION = 6000
 FULL, RESUMED = 0, 1
 DONOR = 0
@@ -77,10 +80,10 @@ def _pcc(stats: torch.Tensor) -> float:
 
 @pytest.mark.parametrize("mesh_device", [MESH_SHAPE], indirect=True)
 @pytest.mark.parametrize("device_params", [DEVICE_PARAMS], indirect=True)
-@pytest.mark.parametrize("resume_at", RESUME_STARTS, ids=[f"resume-{p}" for p in RESUME_STARTS])
-@pytest.mark.parametrize("loaded", [True, False], ids=["loaded-over-other-session", "own-state"])
+@pytest.mark.parametrize("mode, resume_at", CASES, ids=[f"{mode}-{p}" for mode, p in CASES])
 @pytest.mark.timeout(3600)
-def test_resume_mid_chunk(mesh_device, device_params, resume_at, loaded):
+def test_resume_mid_chunk(mesh_device, device_params, mode, resume_at):
+    loaded = mode == "loaded"
     config = ErgoConfig.from_model_dir(MODEL_DIR)
     rows, cols = tuple(mesh_device.shape)
     n = resume_at + CONTINUATION
@@ -139,22 +142,24 @@ def test_resume_mid_chunk(mesh_device, device_params, resume_at, loaded):
         return [(a, min(a + CHUNK_SIZE, end)) for a in range(begin, end, CHUNK_SIZE)]
 
     prefix_slot = DONOR if loaded else RESUMED
+    prefix_end = resume_at + CLAMP_OVERHANG if mode == "clamped" else resume_at
     plans = {
-        FULL: [(FULL, *c) for c in chunks(0, n)],
-        RESUMED: [(prefix_slot, *c) for c in chunks(0, resume_at)] + [(RESUMED, *c) for c in chunks(resume_at, n)],
+        FULL: [(FULL, a, b, b) for a, b in chunks(0, n)],
+        RESUMED: [(prefix_slot, a, b, min(b, resume_at)) for a, b in chunks(0, prefix_end)]
+        + [(RESUMED, a, b, b) for a, b in chunks(resume_at, n)],
     }
     pending = {slot: [(torch.empty(0, dtype=torch.long), None)] * num_layers for slot in plans}
     hidden_stats = torch.zeros(num_layers, 7, dtype=torch.float64)
     top5 = {slot: torch.full((n - 1 - resume_at, 5), -1, dtype=torch.long) for slot in plans}
 
-    def step(slot, slot_id, start, end):
+    def step(slot, slot_id, start, end, recorded):
         window = padded[start : start + CHUNK_SIZE]
         inp = runtime.make_chunk_input(rotate_chunk_tokens(window, start, rows))
         logits = runtime.prefill_chunk(
             inp, caches[slot], slot_id=slot_id, actual_start=start, actual_end=end, skip_lm_head=end <= resume_at
         )
         positions = torch.tensor(rotated_chunk_positions(start, rows, CHUNK_SIZE // rows)).flatten()
-        real = positions < end
+        real = positions < recorded
         for layer, out in enumerate(captured):
             held_pos, held = pending[slot][layer]
             out = out[real]
@@ -222,10 +227,10 @@ def test_resume_mid_chunk(mesh_device, device_params, resume_at, loaded):
     covered = {slot: 0 for slot in plans}
     while plans[FULL] or plans[RESUMED]:
         slot = min((s for s in plans if plans[s]), key=lambda s: (covered[s], s))
-        slot_id, start, end = plans[slot].pop(0)
+        slot_id, start, end, recorded = plans[slot].pop(0)
         if loaded and slot == RESUMED and start == resume_at:
             load(DONOR, RESUMED)
-        step(slot, slot_id, start, end)
+        step(slot, slot_id, start, end, recorded)
         covered[slot] = end
         compare_ready()
     ttnn.synchronize_device(mesh_device)
@@ -276,7 +281,7 @@ def test_resume_mid_chunk(mesh_device, device_params, resume_at, loaded):
         scores = [_pcc(hidden_stats[layer]), _pcc(kv_stats["k"][layer]), _pcc(kv_stats["v"][layer])]
         errors = [hidden_stats[layer, 6].item(), kv_stats["k"][layer, 6].item(), kv_stats["v"][layer, 6].item()]
         logger.info(
-            f"[ergo-pf] resume@{resume_at} loaded={loaded} L{layer} window-only vs full-depth recompute over {n} "
+            f"[ergo-pf] resume@{resume_at} {mode} L{layer} window-only vs full-depth recompute over {n} "
             f"positions: output pcc={scores[0]:.6f} k pcc={scores[1]:.6f} v pcc={scores[2]:.6f} "
             f"max_abs_err={errors[0]:.4g}/{errors[1]:.4g}/{errors[2]:.4g}"
         )
@@ -288,7 +293,7 @@ def test_resume_mid_chunk(mesh_device, device_params, resume_at, loaded):
     top5_hit = {slot: (top5[slot] == target[:, None]).any(-1).float().mean().item() for slot in plans}
     agree = (top5[FULL][:, 0] == top5[RESUMED][:, 0]).float().mean().item()
     logger.info(
-        f"[ergo-pf] resume@{resume_at} loaded={loaded} teacher-forced on [{resume_at}, {n - 1}): "
+        f"[ergo-pf] resume@{resume_at} {mode} teacher-forced on [{resume_at}, {n - 1}): "
         f"full top1={top1[FULL]:.4f} top5={top5_hit[FULL]:.4f} | resumed top1={top1[RESUMED]:.4f} "
         f"top5={top5_hit[RESUMED]:.4f} | argmax agreement={agree:.4f}"
     )
