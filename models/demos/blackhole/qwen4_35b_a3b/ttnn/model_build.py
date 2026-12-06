@@ -344,7 +344,7 @@ class ConverterLayer:
         ec = os.environ.get(
             "QWEN4_EXPERTS_CHIP"
         )  # diagnostics: routed-expert files of ANOTHER chip (slice-0 timing investigation)
-        self.moe_shard = L.MoeShard(mesh, unit, cfg, chip, experts_chip=int(ec) if ec else None)
+        self.moe_shard = L.MoeShard(mesh, unit, cfg, chip, experts_chip=int(ec) if ec else None, live=b.opts.live)
         share_experts_workspace(b, self.moe_shard.se)
         moe_front_flag.share_outputs(b, self.moe_shard.blk)
 

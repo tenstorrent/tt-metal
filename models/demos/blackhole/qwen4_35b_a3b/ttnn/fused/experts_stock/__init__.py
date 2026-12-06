@@ -505,6 +505,8 @@ class StockExperts:
         g = self.geo
         combine = self._moe_compute(self._idx_l1, self._scores_l1)
         flat = ttnn.reshape(combine, (g.top_k * g.tokens, g.hidden))
+        if getattr(tail, "fold_live", 0):  # F-MOE b-fold: the tail's reader builds the act tiles from the RM rows
+            return tail(flat, self._idx_l1, self._scores_l1, shared)
         tiled = ttnn.tilize(flat, memory_config=self.tile_mem, use_multicore=True)
         return tail(tiled, self._idx_l1, self._scores_l1, shared)
 

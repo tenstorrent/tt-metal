@@ -10,6 +10,9 @@ front runs, in one command queue): ``QWEN4_MOE_FRONT_KEEP_STOCK=1`` keeps the st
 ``QWEN4_EXPERTS_R1=1`` (default off; independent of the front) replaces fill + fast reduce + combine add by the ONE fused tail op (``fused/experts_tail``, the
 shared partial is folded in) and runs the experts in LoFi with the 1/0.991 gain trim; the tail's persistent output (= the block partial) is shared
 by the layers of a model.
+
+``QWEN4_R1_FOLD=1`` (default OFF; needs R1 and B <= 8 live users, ``QWEN4_B``): the tail's reader builds its act tiles from the B live rows of the RM
+combine buffer, so the ``ttnn.tilize`` program between ``moe_compute`` and the tail is gone (F-MOE b-fold; dead rows get the shared partial only).
 """
 
 from __future__ import annotations
@@ -21,6 +24,8 @@ from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import moe_block as mb
 
 ENV = "QWEN4_MOE_FRONT"
 ENV_R1 = "QWEN4_EXPERTS_R1"
+ENV_FOLD = "QWEN4_R1_FOLD"
+FOLD_MAX_LIVE = 8
 OUTPUTS = (
     "idx",
     "scores",
@@ -40,14 +45,22 @@ def r1_enabled() -> bool:
     return os.environ.get(ENV_R1, "1") == "1"  # coordinator: R1 default ON (D-25); QWEN4_EXPERTS_R1=0 = stock tail
 
 
+def fold_live(live) -> int:
+    """F-MOE b-fold (``QWEN4_R1_FOLD=1``, default OFF; needs R1): B live rows for the R1 reader to build its act tiles from, 0 = off.
+    Only B <= 8 (the shard-core fan-in of the small reads grows with B; B = 32 keeps the tilize op)."""
+    if os.environ.get(ENV_FOLD, "0") != "1" or not r1_enabled() or live is None or not 1 <= live <= FOLD_MAX_LIVE:
+        return 0
+    return live
+
+
 def experts_fidelity(requested: str) -> str:
     """R1 needs LoFi experts (the fused tail trims LoFi's 0.991 gain); an explicit non-default request is kept."""
     return "LoFi" if r1_enabled() and requested == "HiFi4" else requested
 
 
-def block_opts() -> mb.BlockOpts:
-    """The ``BlockOpts`` of one ``MoeShard``'s block."""
-    kw = dict(r1=r1_enabled())
+def block_opts(live=None) -> mb.BlockOpts:
+    """The ``BlockOpts`` of one ``MoeShard``'s block (``live`` = the model's live users B, for ``QWEN4_R1_FOLD``)."""
+    kw = dict(r1=r1_enabled(), r1_fold=fold_live(live))
     if enabled():
         kw.update(
             fused_front=True, front_partial="fp32", front_keep_stock=os.environ.get(ENV + "_KEEP_STOCK", "0") == "1"

@@ -110,6 +110,7 @@ class BlockOpts:
     front_part_delay_us: float = 2.5  # fused front: worker wait before its first partial send (trace-replay clear race)
     r1: bool = False  # b2-experts R1: ONE fused routed tail (ownership mask, trim, weighted sum, + the shared partial) instead of fill + reduce + combine add; needs LoFi experts
     r1_trim: float = 1 / 0.9910  # undoes LoFi's 0.991 output gain (b2-experts P3.3)
+    r1_fold: int = 0  # F-MOE b-fold: B live rows (1..8) = the R1 reader builds its act tiles from the RM combine rows, no tilize op; 0 = off (needs r1)
     front_keep_stock: bool = True  # fused front: keep the stock chain built (the ``use_front`` fallback); False: do not upload its weights (DRAM x1, not x2)
 
 
@@ -201,7 +202,9 @@ class MoeBlock:
         )  # softmax over 8 values: fp32 acc (bf16 dest: 0.012 abs error)
         self.last_routing = None
         self.tail = (
-            et.RoutedTail(mesh, g, trim=o.r1_trim, with_shared=True) if o.r1 else None
+            et.RoutedTail(mesh, g, trim=o.r1_trim, with_shared=True, fold_live=o.r1_fold if o.r1 else 0)
+            if o.r1
+            else None
         )  # persistent ``out``: never deallocate
         self.front = None  # the stock chain above stays built: it is the known-good fallback (``use_front`` switches)
         if o.fused_front:
