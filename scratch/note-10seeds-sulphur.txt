@@ -1,0 +1,14 @@
+Old Eros h3t, the 10-seed rows you were waiting for: we withdraw the h3t option (one pass, 3 forwards, nodes 0 10 21 32). Please do not A/B or serve it. It saves the time, but on 10 seeds it fails four of the six quality conditions and it is not sharper than what you serve. Nothing changes in the tree or in what you serve.
+
+Rows (blx04 job 245; hedgehog first+last pictures, 10 s 1344x768, seeds 42-51, same noise as served; raw export x264 veryfast crf 17 mbtree=0):
+- Seconds a clip: h3t 7.63 (0.37 s under the 8.0 s target); served in the same job 9.54.
+- Pose jump (line: Q >= 0.40 and X >= 3.0): h3t is over it on 3 of 10 seeds (44 45 51), served on 3 of 10 (45 48 51). The step shows on the frame sheets of all three h3t seeds (an AI look: clear on 45, as in served on 51, mild on 44).
+  X/Q per seed, served | h3t: 42 5.38/0.24 | 5.17/0.24; 43 4.59/0.23 | 4.55/0.21; 44 6.75/0.38 | 7.36/0.41; 45 12.34/0.78 | 8.76/0.47; 46 5.79/0.29 | 6.09/0.32; 47 5.77/0.30 | 4.55/0.23; 48 8.31/0.41 | 4.59/0.23; 49 6.43/0.29 | 5.60/0.27; 50 5.30/0.24 | 4.91/0.23; 51 9.67/0.59 | 8.50/0.50.
+- Flicker, h3t / served (limit 1.03): fur 0.932, leaves 1.052, sign text 1.074. Leaves and sign text miss.
+- Head: ducks on 7 seeds, as served; travels over 1 px further than served on 5 seeds (limit 3).
+- Background swim, h3t / served, seeds 42-51: 0.937 0.959 0.942 1.043 1.015 1.027 1.037 0.910 0.997 1.000 (limit 1.03 on every seed; 45 and 48 miss).
+- Head fur detail at frames 8 / 24 / 120, 10-seed mean: h3t raw 1.14 / 1.32 / 1.29, as served 1.15 / 1.32 / 1.29; served raw 1.16 / 1.39 / 1.25, as served 1.18 / 1.39 / 1.25; TT Console LightX2V (its own clips, 3 seeds) 2.39 / 2.45 / 2.31.
+  Per seed raw, served | h3t: 42 1.08/1.29/1.18 | 1.08/1.11/1.31; 43 1.31/1.53/1.16 | 1.26/1.32/1.67; 44 1.14/1.54/1.07 | 1.04/1.49/1.17; 45 0.86/1.31/1.25 | 1.03/1.24/1.23; 46 1.37/1.51/1.24 | 1.34/1.52/1.27; 47 1.37/1.65/1.19 | 1.23/1.52/1.08; 48 1.21/1.31/1.33 | 1.27/1.32/1.29; 49 1.22/1.13/1.56 | 1.11/1.17/1.50; 50 1.19/1.23/1.13 | 1.17/1.13/1.15; 51 0.83/1.38/1.37 | 0.82/1.37/1.21.
+
+Why withdrawn: the rule written before the job ends this arm when h3t is over the pose line on 3 or more of 10 seeds with a step one can see. That is the case, though served itself is over the line on 3 seeds.
+[Authored by AI]
