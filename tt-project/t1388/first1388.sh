@@ -10,6 +10,7 @@
 #     vb    ErosMax two passes (2p4) seed 42 on ltx-rt 2e9396fa9340
 #     vh    the same on the head 8f7435b42188: its clip must equal vb's by hash
 #     q10a  arm a31 on seeds 45-51;  q10b  arm b41 on seeds 45-51 (the better arm of RULE-2P.txt only)
+#           each with sv on seeds 45-51 in the same job: served is measured at the same tree and decode
 T=/home/smarton/fasth3/tt-metal/tt-project
 D=$T/t1388
 W=${1:?name}; shift
@@ -22,8 +23,8 @@ for c in "$@"; do
         q3) set -- q7a "$(plan a31 42 43 44),$(plan b41 42 43 44),$(plan tx 42 43 44),$(plan sv 42 43 44)" - 2 ;;
         vb) set -- v1tb "$(plan 2p4 42)" - 2 ;;
         vh) set -- v1t "$(plan 2p4 42)" - 2 ;;
-        q10a) set -- q7a "$(plan a31 45 46 47 48 49 50 51)" - 2 ;;
-        q10b) set -- q7a "$(plan b41 45 46 47 48 49 50 51)" - 2 ;;
+        q10a) set -- q7a "$(plan a31 45 46 47 48 49 50 51),$(plan sv 45 46 47 48 49 50 51)" - 2 ;;
+        q10b) set -- q7a "$(plan b41 45 46 47 48 49 50 51),$(plan sv 45 46 47 48 49 50 51)" - 2 ;;
         *) echo "unknown chain $c" >&2; rc=1; continue ;;
     esac
     if [ "$(cat "$D/$n.done" 2> /dev/null)" != 0 ]; then
