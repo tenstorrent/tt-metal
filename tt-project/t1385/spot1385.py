@@ -34,6 +34,14 @@ EXPECT = {"w2": EROS,
                  "ex4-10-one-s43": ("9fa0b903", "c6da4fddaeca9a62", "task 1380's tree arm, job 156")},
           "w3": {"ex4-10-unset-s43": ("43354526", "3f92cfd66036bc9d", "task 1380's text arm, job 156"),
                  "ex4-10-one-s43": ("9fa0b903", "c6da4fddaeca9a62", "task 1380's tree arm, job 156")}}
+# y2 and y3: the full head rebased onto ltx-rt 8f7435b42188 (f4984e219a90), the same checks as on the full head
+EXPECT["y2"] = {k: EROS[k] for k in ("ex4-10-unset-s43", "ex4-10-one-s43", "ex4-10-e4u-s42", "ex4-10-st31u-s42", "ex4-10-st4u-s42")}
+EXPECT["y3"] = EXPECT["w3"]
+# z2 and z3: the landing head 9039ff49a1e4 on ltx-rt 8f7435b42188. ErosMax: 8+3 start picture text-only at every shape, every
+# other frame job with its frames in the prompt. Mystic: text-only at 10 s 1344x768 alone.
+EXPECT["z2"] = {k: EROS[k] for k in ("ex4-10-unset-s43", "ex4-10-one-s43")} | {
+    "ex4-10-e4u-s42": ("edfc7da1", "94391f2993dc526a", "4+3 LCM with the frames in the prompt, job 190 on the reduced head")}
+EXPECT["z3"] = EXPECT["w3"]
 
 
 def rec(label, token):
@@ -126,16 +134,20 @@ def main():
         p = (r.get("prompt") or [{}])[0]
         lines.append(f"HEAD {token}: crc32 {r['crc32']} latent {r['latent_sha256']} {'EQUALS' if eq else 'DIFFERS FROM'} {crc} {lat} "
                      f"({what}); prompt {p.get('ran')} with {p.get('pictures_in_prompt')} pictures; {r['render_s']} s; warnings {r['warnings']}")
-    twin = {"x2": "w2", "x3": "w3"}.get(label)  # the reduced head's unset clips against the full head's text-only clips
+    # a head's unset clips at the spot shapes against the full head's clips: its text-only clips, or (z3: Mystic's cell is 10 s
+    # 1344x768 alone) its frames-in-prompt clips
+    twin, arm = {"x2": ("w2", "zero"), "x3": ("w3", "zero"), "y2": ("w2", "zero"), "y3": ("w3", "zero"), "z2": ("w2", "zero"),
+                 "z3": ("w3", "one")}.get(label, (None, None))
+    kind = "text-only" if arm == "zero" else "frames-in-prompt"
     for shape in ("5", "10p") if twin else ():
-        r, t = rec(label, f"ex4-{shape}-unset-s42"), rec(twin, f"ex4-{shape}-zero-s42")
+        r, t = rec(label, f"ex4-{shape}-unset-s42"), rec(twin, f"ex4-{shape}-{arm}-s42")
         if r is None or t is None:
-            lines.append(f"HEAD ex4-{shape}-unset-s42: {'not kept' if r is None else twin + ' has no text-only clip'}")
+            lines.append(f"HEAD ex4-{shape}-unset-s42: {'not kept' if r is None else twin + ' has no ' + kind + ' clip'}")
             continue
         eq = (r["crc32"], r["latent_sha256"]) == (t["crc32"], t["latent_sha256"])
         p = (r.get("prompt") or [{}])[0]
         lines.append(f"HEAD ex4-{shape}-unset-s42: crc32 {r['crc32']} latent {r['latent_sha256']} {'EQUALS' if eq else 'DIFFERS FROM'} "
-                     f"{twin}'s text-only clip {t['crc32']} {t['latent_sha256']}; prompt {p.get('ran')} with "
+                     f"{twin}'s {kind} clip {t['crc32']} {t['latent_sha256']}; prompt {p.get('ran')} with "
                      f"{p.get('pictures_in_prompt')} pictures; {r['render_s']} s; warnings {r['warnings']}")
     lines.append("SPOT " + label + ": " + ("no pair read" if not verdicts else "; ".join(f"{s} {'holds' if v else 'MISSES'}" for s, v in verdicts)))
     text = "\n".join(lines) + "\n"
