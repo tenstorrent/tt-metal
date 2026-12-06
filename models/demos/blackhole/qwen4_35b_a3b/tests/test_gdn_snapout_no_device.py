@@ -539,13 +539,18 @@ def test_taps_packed_l1_and_kernel_pieces():
 
 
 def test_taps_packed_keeps_the_original_taps():
-    # the packed tensor is gdn_step-only: run() builds a NEW list for the reader and never touches the caller's taps, and nothing outside gdn_step (the prefill, the model layers) uses it
+    # the packed tensor is gdn_step-only: run() builds a NEW list for the reader and never touches the caller's taps; only the decode layer (layer.py GdnShard, once at load, flag-gated) builds it, never the prefill
     src = (Path(gs.__file__).parent / "__init__.py").read_text()
     assert "taps = [packed_taps, *taps[1:]]" in src and "taps.append" not in src and "taps[0] =" not in src
     root = Path(gs.__file__).parents[2]  # ttnn/
     users = [
         p.name for p in root.rglob("*.py") if "fused/gdn_step" not in p.as_posix() and "pack_taps" in p.read_text()
     ]
-    assert users == [], users
+    assert users == ["layer.py"], users
+    layer_src = (root / "layer.py").read_text()
+    assert (
+        "if gs.taps_packed_enabled() else None" in layer_src
+        and 'rows_kw["packed_taps"] = self.packed_taps' in layer_src
+    )
     for name in ("gdn_prefill.py", "layer.py"):
         assert "gdn_conv_taps" in (root / name).read_text()  # still read from the original weights

@@ -324,3 +324,77 @@ def test_write_masks_split_matches_the_old_pair(monkeypatch):
     ring.uploads.clear()
     ring.set_write0(pos)  # the round feeds only row 0's mask early
     assert [b for b, _ in ring.uploads] == ["w0"] and torch.equal(ring.uploads[0][1], ref0)
+
+
+# ---- QWEN4_V2_READ0: device 0's rows only, the identity check every N-th round ------------------------------------------------------------------
+def _read0_model(cadence, rows_verdict, rows_draft, steps=0):
+    m = _model(rows_verdict, rows_draft)
+    calls = []
+    v0, d0 = torch.as_tensor(rows_verdict)[0], torch.as_tensor(rows_draft)[0]
+    m.parts = SimpleNamespace(
+        read_tokens_all=lambda row: (
+            calls.append("all"),
+            torch.as_tensor(rows_verdict if row == "verdict" else rows_draft),
+        )[1],
+        read_dev0_async=lambda ts: (calls.append("dev0"), ts)[1],
+        read_dev0_finish=lambda p: [v0, d0],
+    )
+    m.check_chips, m.async_read, m.read0, m.stats = True, False, cadence, dict(steps=steps)
+    return m, calls
+
+
+def test_read0_off_is_the_full_check_every_round():
+    v = torch.arange(32).repeat(4, 1)
+    for steps in (0, 3, 4, 17):
+        m, calls = _read0_model(0, v, v + 1, steps)
+        y, d = m._read_verdict_rows()
+        assert calls == ["all", "all"] and torch.equal(y, v[0]) and torch.equal(d, v[0] + 1)
+
+
+def test_read0_cadence_first_three_and_every_nth_round():
+    v = torch.arange(32).repeat(4, 1)
+    full = [s for s in range(40) if _read0_model(8, v, v + 1, s)[0]._full_check_round()]
+    assert full == [0, 1, 2, 8, 16, 24, 32]
+    m, calls = _read0_model(8, v, v + 1, steps=5)
+    y, d = m._read_verdict_rows()
+    assert (
+        calls == ["dev0"] and torch.equal(y, v[0]) and torch.equal(d, v[0] + 1)
+    )  # no device-wise read at all in between
+
+
+def test_read0_a_divergent_chip_is_caught_on_a_full_round_and_at_the_end():
+    v = torch.arange(32).repeat(4, 1)
+    bad = v.clone()
+    bad[3, 5] += 1
+    m, _ = _read0_model(8, bad, v, steps=5)
+    m._read_verdict_rows()  # in between: device 0's rows only, the divergence is not looked for
+    m.stats["steps"] = 8
+    with pytest.raises(ChipMismatch):  # allow-pytest.raises: run with --noconftest
+        m._read_verdict_rows()
+    m.stats["steps"] = 9
+    with pytest.raises(ChipMismatch):  # allow-pytest.raises: run with --noconftest
+        m.final_chip_check()
+
+
+def test_read0_falls_back_to_full_reads_when_the_device_0_read_fails():
+    v = torch.arange(32).repeat(4, 1)
+    m, calls = _read0_model(8, v, v + 1, steps=5)
+
+    def boom(ts):
+        raise RuntimeError("no single-device D2H")
+
+    m.parts.read_dev0_async = boom
+    y, d = m._read_verdict_rows()
+    assert m.read0 == 0 and calls == ["all", "all"] and torch.equal(y, v[0])
+
+
+def test_read0_env_parsing(monkeypatch):
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn import mtp_v2
+
+    monkeypatch.delenv("QWEN4_V2_READ0", raising=False)
+    assert mtp_v2.read0_cadence() == 0
+    monkeypatch.setenv("QWEN4_V2_READ0", "16")
+    assert mtp_v2.read0_cadence() == 16
+    monkeypatch.setenv("QWEN4_V2_READ0", "-1")
+    with pytest.raises(ValueError):  # allow-pytest.raises: run with --noconftest
+        mtp_v2.read0_cadence()

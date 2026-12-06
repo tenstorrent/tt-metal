@@ -60,6 +60,60 @@ def _live_default() -> int:
     return int(os.environ.get("QWEN4_B", USERS))
 
 
+# D-148: the levers whose ring window (v2_0645, S1) was bit-identical to the plain-ring reference are ON by default through ``ModelOptions.best()`` and the demo (the demo / server path); the raw class
+# defaults, every test and every other script stay OFF.  Each is overridable to 0 by its env var.  K-split (``QWEN4_QSA_KSPLIT``) is NOT in the set: it is not bit-identical.
+LEVER_DEFAULTS = (
+    ("QWEN4_GDN_SNAPOUT", "1"),
+    ("QWEN4_GDN_COMMIT", "1"),
+    ("QWEN4_GDN_DEPTH_IN_ITEMS", "1"),
+    ("QWEN4_GDN_OUTLINE", "2"),
+    ("QWEN4_GDN_TAPS_PACKED", "1"),
+    ("QWEN4_QSA_TAILFUSE", "1"),
+    ("QWEN4_HC_GATE_ROWS", "1"),
+    ("QWEN4_MF_DEAD_FOLD", "1"),
+    (
+        "QWEN4_V2_READ0",
+        "8",
+    ),  # D-162: the V2 verdict / draft rows come from device 0 only; the 4-device identity check runs on rounds 0..2, every 8th round and at the end of generate (mismatch aborts)
+)
+K1_LEVERS = frozenset(
+    {"QWEN4_GDN_SNAPOUT", "QWEN4_GDN_COMMIT", "QWEN4_HC_GATE_ROWS", "QWEN4_MF_DEAD_FOLD", "QWEN4_V2_READ0"}
+)  # the k = 1 round's levers (``QWEN4_MTP_K`` 2 | 3 is a different round: left alone)
+# D-151: HC read absorb + R in L1 (F-HC; bit-identical) only for the batches whose L1 margin passes the 8,192 B rule: B <= 16 (136,256 / 70,720 B with DEPTH_IN_ITEMS, rung 0), NOT B = 32 (5,184 B).
+HC_LEVERS = (("QWEN4_HC_ABSORB", "1"), ("QWEN4_HC_R_L1", "1"))
+HC_LEVER_NAMES = tuple(n for n, _ in HC_LEVERS)
+HC_MAX_LIVE = 16
+_PRINTED: set = set()
+
+
+def apply_lever_defaults(live: int | None = None) -> tuple:
+    """``os.environ.setdefault`` of ``LEVER_DEFAULTS`` (an explicit value, 0 included, always wins), plus ``HC_LEVERS`` when the live batch ``live`` (default env ``QWEN4_B``, else 32) is <= 16 and
+    ``QWEN4_GDN_DEPTH_IN_ITEMS`` is on (R in L1 needs the freed state-in CBs).  Skipped: the k = 1 levers when ``QWEN4_MTP_K`` is 2 | 3, ``QWEN4_GDN_TAPS_PACKED`` when the p3 preset is off
+    (``QWEN4_GDN_P3=0``: packed taps need it).  Idempotent; call before the model is built (the demo does, ``ModelOptions.best()`` does).  Prints the on-set once per process; returns it.
+    """
+    env = os.environ
+    live = int(env.get("QWEN4_B", USERS)) if live is None else int(live)
+    k1 = env.get("QWEN4_MTP_K", "1") == "1"
+    for name, value in LEVER_DEFAULTS:
+        if (name in K1_LEVERS and not k1) or (name == "QWEN4_GDN_TAPS_PACKED" and env.get("QWEN4_GDN_P3", "1") != "1"):
+            continue
+        env.setdefault(name, value)
+    if live <= HC_MAX_LIVE and env.get("QWEN4_GDN_DEPTH_IN_ITEMS") == "1":
+        for name, value in HC_LEVERS:
+            env.setdefault(name, value)
+    on = tuple(f"{n}={env[n]}" for n, _ in (*LEVER_DEFAULTS, *HC_LEVERS) if env.get(n, "0") != "0")
+    key = (live, on)
+    if key not in _PRINTED:
+        _PRINTED.add(key)
+        note = (
+            "  [HC_ABSORB / HC_R_L1: plain decode only; on the MTP V2 round they stay inert until QWEN4_V2_ABSORB=1 (ported into MtpV2Model._stage_body, ring G1' + A/B pending)]"
+            if any(n.startswith("QWEN4_HC_") and n.split("=")[0] in HC_LEVER_NAMES for n in on)
+            else ""
+        )
+        print(f"levers on (B={live}, D-148/D-151; env NAME=0 opts out): {' '.join(on) or 'none'}{note}", flush=True)
+    return on
+
+
 @dataclass
 class ModelOptions:
     users: int = USERS  # rows of the carrier tile (the residual / every kernel is 32 rows wide)
@@ -127,9 +181,13 @@ class ModelOptions:
         """The best known single-slice / ring decode config (b5-hostgap + the final validation): ``device_feed`` + ``early_positions`` + ``ple_mode=mmap``
         (bit-identical to the plain step; pair with ``SliceGatherHooks`` or ``RingHooks`` and ``generate(pipelined=True)``). Every field stays
         overridable: by keyword, or by env (``QWEN4_DEVICE_FEED`` / ``QWEN4_EARLY_POSITIONS`` = 0|1, ``QWEN4_PLE_MODE`` = pread|mmap).
-        The class defaults stay OFF (lockstep harness, tests with fakes)."""
+        The class defaults stay OFF (lockstep harness, tests with fakes).  Also turns the D-148 lever set on (``LEVER_DEFAULTS``, env ``NAME=0`` opts out).
+        """
         import os
 
+        apply_lever_defaults(
+            kw.get("live")
+        )  # D-148 / D-151: the bit-identical levers (``LEVER_DEFAULTS``; the HC pair for B <= 16) are on unless their env var says 0
         env = os.environ.get
         kw.setdefault("device_feed", env("QWEN4_DEVICE_FEED", "1") == "1")
         kw.setdefault("early_positions", env("QWEN4_EARLY_POSITIONS", "1") == "1")
@@ -777,7 +835,11 @@ class GenerateResult:
             med = steady[len(steady) // 2]
             out.update(steady_steps=len(steady), steady_median_ms=round(med * 1e3, 3), steady_min_ms=round(steady[0] * 1e3, 3),
                        steady_host_median_ms=round(host[len(host) // 2] * 1e3, 3),
+                       steady_q1_ms=round(steady[len(steady) // 4] * 1e3, 3), steady_q3_ms=round(steady[(3 * len(steady)) // 4] * 1e3, 3),
                        tok_s_user_wall=round(1.0 / med, 2))  # fmt: skip
+            out["steady_walls_ms"] = [
+                round(x * 1e3, 3) for x in (s.wall_s for s in self.steps if s.traced)
+            ]  # in step order (the wall protocol pools them over processes)
         return out
 
 
