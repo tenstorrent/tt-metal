@@ -149,3 +149,8 @@ Goal: an arm that keeps the background on hedgehog ex4 start-picture clips (10 s
    (subject_consistency, background_consistency, imaging_quality; motion_smoothness for served, lx4x2, lx4x2m).
 2. Write the VBench sentence (each arm beside served; say which is worse) to tmp/vb.txt, run assemble.sh.
 3. `ttp obligation receipt o497`, result.json done with final.md as `message`.
+
+## VBench reading, fixed 2026-12-05 19:20 PST (before any score of this task existed: 0 VB lines, job 259179 running)
+An arm is "worse" on a dimension when its three-seed mean is more than 0.01 under the row it is set beside (0-1
+scale). Rows beside: the served Mystic 8+3 clips for every arm; LightX2V one pass (full-resolution steps, same
+weights) for the two 4+3 arms. tt-project/t1372/vb1372.py <vb log dir> <out file> prints the table and the sentence.
