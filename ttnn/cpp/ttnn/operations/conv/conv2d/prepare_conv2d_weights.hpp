@@ -233,6 +233,28 @@ struct Conv2dWeightsBiasPrepConfig {
     }
 };
 
+// The configuration prepare_conv_weights derives for these arguments; conv_config.weights_dtype must be set.
+Conv2dWeightsBiasPrepConfig get_conv_weights_prep_config(
+    const ttnn::MemoryConfig& input_memory_config,
+    Layout input_layout,
+    uint32_t in_channels,
+    uint32_t out_channels,
+    uint32_t batch_size,
+    uint32_t input_height,
+    uint32_t input_width,
+    std::array<uint32_t, 2> kernel_size,
+    std::array<uint32_t, 2> stride,
+    std::variant<std::array<uint32_t, 2>, std::array<uint32_t, 4>> padding,
+    std::array<uint32_t, 2> dilation,
+    bool has_bias,
+    uint32_t groups,
+    MeshDevice* device,
+    DataType input_dtype,
+    const std::optional<const DataType>& output_dtype,
+    const std::optional<const Conv2dConfig>& conv_config_,
+    const std::optional<const DeviceComputeKernelConfig>& compute_config_,
+    const std::optional<const Conv2dSliceConfig>& dram_slice_config_);
+
 std::pair<ttnn::Tensor, std::optional<ttnn::Tensor>> prepare_conv_weights_biases_and_move_to_device(
     const ttnn::Tensor& weight_tensor,
     const std::optional<const ttnn::Tensor>& bias_tensor,

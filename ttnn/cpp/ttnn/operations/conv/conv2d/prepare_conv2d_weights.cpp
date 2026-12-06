@@ -1722,6 +1722,54 @@ std::pair<ttnn::Tensor, std::optional<ttnn::Tensor>> prepare_conv_weights_biases
     return {weight_tensor_prepared, bias_tensor_prepared};
 }
 
+Conv2dWeightsBiasPrepConfig get_conv_weights_prep_config(
+    const ttnn::MemoryConfig& input_memory_config,
+    Layout input_layout,
+    uint32_t in_channels,
+    uint32_t out_channels,
+    uint32_t batch_size,
+    uint32_t input_height,
+    uint32_t input_width,
+    std::array<uint32_t, 2> kernel_size,
+    std::array<uint32_t, 2> stride,
+    std::variant<std::array<uint32_t, 2>, std::array<uint32_t, 4>> padding,
+    std::array<uint32_t, 2> dilation,
+    const bool has_bias,
+    uint32_t groups,
+    MeshDevice* device,
+    DataType input_dtype,
+    const std::optional<const DataType>& output_dtype,
+    const std::optional<const Conv2dConfig>& conv_config_,
+    const std::optional<const DeviceComputeKernelConfig>& compute_config_,
+    const std::optional<const Conv2dSliceConfig>& dram_slice_config_) {
+    TT_FATAL(
+        conv_config_.has_value() && conv_config_->weights_dtype.has_value(),
+        "get_conv_weights_prep_config requires conv_config.weights_dtype to be set.");
+    Conv2dConfig conv_config = conv_config_.value();
+    DeviceComputeKernelConfig compute_config = compute_config_.value_or(
+        get_conv_default_compute_kernel_config(device, input_dtype, conv_config.weights_dtype.value()));
+    return setup_conv_prep_config(
+        input_memory_config,
+        input_layout,
+        in_channels,
+        out_channels,
+        batch_size,
+        input_height,
+        input_width,
+        kernel_size,
+        stride,
+        padding,
+        dilation,
+        has_bias,
+        groups,
+        device,
+        conv_config,
+        compute_config,
+        input_dtype,
+        output_dtype,
+        dram_slice_config_);
+}
+
 ttnn::Tensor prepare_conv_weights(
     const ttnn::Tensor& weight_tensor,
     const ttnn::MemoryConfig& input_memory_config,
@@ -1763,10 +1811,7 @@ ttnn::Tensor prepare_conv_weights(
         conv_config.weights_dtype = weight_tensor.dtype();
     }
 
-    DeviceComputeKernelConfig compute_config = compute_config_.value_or(
-        get_conv_default_compute_kernel_config(device, input_dtype, conv_config.weights_dtype.value()));
-    // Use common setup function to get configuration parameters
-    Conv2dWeightsBiasPrepConfig params = setup_conv_prep_config(
+    Conv2dWeightsBiasPrepConfig params = get_conv_weights_prep_config(
         input_memory_config,
         input_layout,
         in_channels,
@@ -1781,10 +1826,10 @@ ttnn::Tensor prepare_conv_weights(
         has_bias,
         groups,
         device,
-        conv_config,
-        compute_config,
         input_dtype,
         output_dtype,
+        conv_config,
+        compute_config_,
         dram_slice_config_);
 
     // Use internal API to prepare weights
