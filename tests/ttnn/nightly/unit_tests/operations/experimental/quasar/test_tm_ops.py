@@ -1020,7 +1020,7 @@ def test_quasar_untilize_with_unpadding_l1_output_reserved_in_budget(device, inp
     in_tile_bytes = bf16_tile_bytes if input_dtype == ttnn.bfloat16 else bf8_tile_bytes
     info = ttnn._ttnn.reports.get_device_info(device)
     num_banks = info.l1_num_banks
-    l1_alignment, dram_alignment = ttnn.get_l1_alignment(), ttnn.get_dram_alignment()
+    l1_alignment, dram_alignment = ttnn.get_l1_alignment(device), ttnn.get_dram_alignment(device)
 
     def align(value, alignment):
         return -(-value // alignment) * alignment
