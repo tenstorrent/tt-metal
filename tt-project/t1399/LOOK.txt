@@ -1,0 +1,45 @@
+
+RAW ROWS AGAINST THE RECORDS (checked before the rule was applied)
+  The raw rows above equal the tables on record: recipe = the tree arm of
+  /home/smarton/fasth3/private/blur-textonly/mystic-fullfile/TABLE.txt (task 1386, blx04 job 175): head-window perframe output
+  byte-identical to its pf-fur files, whole-frame equal to its pf-m16, first.py and kept_min equal; text = the text arm of
+  /home/smarton/fasth3/private/blur-textonly/mystic/TABLE.txt (task 1380, blx04 job 156): head detail 1.32 1.44 1.27 / 1.53 1.63 1.27 /
+  1.28 1.79 1.87 and kept_min 0.536 0.596 0.292 equal; TT Console rows equal both tables.
+  Feeding serving's steps the clip whole or as runs of 9 frames gives equal frames (runs-check.json).
+
+THE LOOK (an AI look by the worker of task 1399, not a person's; both arms as served)
+  crops/head-s42.png head-s43.png head-s44.png: 2x head window, rows recipe / text / console, columns picture, frame 8, 24, 120.
+  look/f120-s42.png f120-s43.png f120-s44.png: frame 120 whole frame, left recipe as served, right text-only as served.
+  Head crops: in both arms the window holds the hedgehog's head and fur at frames 8, 24 and 120 (the head sits a little to
+    the right by frame 120 in both), so the fur score is read on the same subject in both arms. Fur sharpness looks alike in
+    the two arms. Nothing looks dark in the recipe's crops. The recipe keeps what is behind the head (sign, pots, shelf,
+    flowers) on all three seeds; text-only at frame 120 has a repainted background in the window on seeds 42 and 44 (seed 43
+    keeps it). TT Console's fur is busier and its character is redrawn (large teeth, other eyes).
+  Frame 120, whole frame:
+    seed 42: the recipe keeps the scene (Greenfield sign, price tag, poster, shelf); text-only moves and enlarges the sign,
+      changes the shelf and the price-tag text and looks brighter and washed out.
+    seed 43: both keep the scene; the recipe is a little darker (the row says 2.9 levels).
+    seed 44: the recipe keeps the scene; text-only replaces the whole back wall with shelves of potted plants (the sign is
+      gone) and is brighter.
+
+WHAT THE VERDICT DOES NOT SAY
+  - Seed 43 at frame 120 is the one seed that misses in both frame-120 brightness cells: the recipe is 2.9 levels (whole
+    frame) and 3.0 levels (head window) darker than text-only as served. The rule asks for 2 of 3 seeds, so it holds.
+  - Against the picture at frame 120 the recipe as served ends 1.7 levels under (head -2.5); text-only as served ends 2.5
+    above (head -1.4): serving's lift of +4 is held on the whole clip, while text-only's raw clip comes back by itself.
+    TT Console's own file ends 1.1 under (head -3.1).
+  - Serving's lift is measured once per clip from frames 0-16 and held: recipe +2 / +4 / +3, text-only +4 / +4 / +4. It
+    corrects the first frames (both arms within 0.5 level of the picture at frames 8 and 24, whole frame) and cannot follow
+    a drift that comes later.
+  - Limits: one scene, 3 seeds, an AI look; serving's export re-created on CPU from its code at 66e8fd30c, not a served job;
+    TT Console's export is its own.
+  - Slips in RULE-ASSERVED.txt (the file is not rewritten): its header says 01:08 PST, it was written at 01:06:57; it says
+    serving's steps "as read from HEAD", the commit used is github/main 66e8fd30c because the checkout's HEAD (53b0d6c,
+    12-02) is stale; (c) names first.py, the two flickers are perframe.py's first line.
+  - The task's spec says the pin fades over 8 frames; serving's code has PIN_HANDOFF_FRAMES = 4 (frames 1-3 faded).
+
+SECONDS a clip (on record, blx04, the pipeline call; nothing timed here)
+  recipe (4 small + 3 full forwards): 11.42 s (seed 44) and 14.48 s (seed 43, host loaded), timed mean 12.45 s, job 175 of task 1386.
+  served text-only (8 small + 3 full): 14.94 s and 14.24 s, timed mean 14.59 s, job 156 of task 1380.
+  Steady forwards on record: small 0.69 s, full 1.88 s, so the recipe runs 4 small forwards fewer, about 2.8 s a clip.
+  Different jobs with a loaded host: a pair to read, not a serving figure.
