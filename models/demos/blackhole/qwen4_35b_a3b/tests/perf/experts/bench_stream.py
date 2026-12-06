@@ -30,6 +30,11 @@ ap.add_argument(
     "--cases", type=int, default=0, help="gu_pcc: only the first N routing cases (0 = all; the simulator is slow)"
 )
 ap.add_argument("--calls", type=int, default=2, help="gu_pcc: calls per routing case")
+ap.add_argument(
+    "--pcc_active",
+    default="",
+    help="gu_pcc: instead of the routing cases, exactly A active local experts for each A in this comma list",
+)
 ap.add_argument("--reps", type=int, default=10)
 ap.add_argument("--windows", type=int, default=12)
 ap.add_argument("--out", required=True)
@@ -115,7 +120,13 @@ try:
 
     if a.mode == "gu_pcc":
         q0, q1 = es.quantize_like_device(w0[0], ttnn.bfloat4_b), es.quantize_like_device(w1[0], ttnn.bfloat4_b)
-        for name, idx, scores in es.routing_cases(geo)[: a.cases or None]:
+        gcase = torch.Generator().manual_seed(3)
+        cases_pcc = (
+            [(f"active{n}",) + es.route_active(gcase, geo, n) for n in [int(v) for v in a.pcc_active.split(",") if v]]
+            if a.pcc_active
+            else es.routing_cases(geo)[: a.cases or None]
+        )
+        for name, idx, scores in cases_pcc:
             x = torch.randn(32, geo.hidden).to(torch.bfloat16)
             ids, S = set_inputs(x, idx, scores)
             A = int(ids[0, 0])
