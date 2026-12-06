@@ -95,6 +95,12 @@ def _run_conv(
     raw_in_ch,
     core_grid=None,
 ):
+    """bfloat8_b (``"bfp8"``, and the model's weights) runs as the ``TTNN_GRAPH_OPS_BF8_AS_*`` stand-in when one
+    is set (see ``op_utils.bf8_dtype``); on Quasar a bfloat8_b case without one is an expected failure. Every
+    case has bfloat8_b weights, so on Quasar every case needs a switch."""
+    w_dt = "bfp8"  # the model's folded-BN weights
+    U.xfail_bf8_on_quasar(in_dt, out_dt, w_dt)
+    in_dtype, out_dtype, w_dtype = U.bf8_dtype(in_dt), U.bf8_dtype(out_dt), U.bf8_dtype(w_dt)
     src_ch = raw_in_ch if raw_in_ch else in_ch
     x_nchw = torch.randn(n, src_ch, h, w, dtype=torch.float32)
     if raw_in_ch:  # stem: RGB zero-padded to 16 channels
@@ -111,12 +117,12 @@ def _run_conv(
     # The model feeds the stem a ROW_MAJOR bf16 image and every later conv a DRAM TILE tensor.
     x_flat = x_nchw.permute(0, 2, 3, 1).reshape(1, 1, n * h * w, in_ch).contiguous()
     layout = ttnn.ROW_MAJOR_LAYOUT if raw_in_ch else ttnn.TILE_LAYOUT
-    tt_input = U.to_tt(x_flat, mesh, dtype=U.DTYPES[in_dt], layout=layout)
+    tt_input = U.to_tt(x_flat, mesh, dtype=in_dtype, layout=layout)
     tt_weight = ttnn.from_torch(weight, dtype=ttnn.float32)
     tt_bias = ttnn.from_torch(bias, dtype=ttnn.float32)
 
     conv_config = ttnn.Conv2dConfig(
-        weights_dtype=ttnn.bfloat8_b,
+        weights_dtype=w_dtype,
         shard_layout=shard,
         activation=ttnn.UnaryWithParam(ttnn.UnaryOpType.RELU) if relu else None,
         act_block_h_override=act_block_h,
@@ -137,7 +143,7 @@ def _run_conv(
         packer_l1_acc=False,
     )
 
-    tt_out, [tt_out_h, tt_out_w] = ttnn.conv2d(
+    tt_out, [tt_out_h, tt_out_w] = U.op("conv2d")(
         input_tensor=tt_input,
         weight_tensor=tt_weight,
         bias_tensor=tt_bias,
@@ -154,7 +160,7 @@ def _run_conv(
         input_width=w,
         conv_config=conv_config,
         compute_config=compute_config,
-        dtype=U.DTYPES[out_dt],
+        dtype=out_dtype,
         return_output_dim=True,
     )
     assert (tt_out_h, tt_out_w) == (out_h, out_w), f"conv output dims {(tt_out_h, tt_out_w)} != torch {(out_h, out_w)}"

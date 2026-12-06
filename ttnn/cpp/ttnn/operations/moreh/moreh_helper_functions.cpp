@@ -6,14 +6,17 @@
 #include "moreh_helper_functions.hpp"
 
 #include <enchantum/enchantum.hpp>
+#include <algorithm>
 #include <numeric>
 #include <utility>
 
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/work_split.hpp>
-#include <tt-metalium/math.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/utils/work_split.hpp>
+#include <tt-metalium/utils/math.hpp>
 
-#include "tt-metalium/hal.hpp"
+#include "ttnn/operations/data_movement/copy/copy.hpp"
+#include "ttnn/operations/data_movement/reshape_view/reshape.hpp"
+#include "ttnn/operations/reduction/generic/generic_reductions.hpp"
 
 namespace ttnn::operations {
 
@@ -95,6 +98,7 @@ std::tuple<uint32_t, CoreRangeSet, CoreRangeSet, CoreRangeSet, uint32_t, uint32_
 
 [[maybe_unused]] KernelHandle CreateReadKernel(
     Program& program,
+    tt::ARCH arch,
     const std::string& file_name,
     const std::variant<CoreCoord, CoreRange, CoreRangeSet>& core_spec,
     const std::vector<uint32_t>& compile_args,
@@ -105,13 +109,14 @@ std::tuple<uint32_t, CoreRangeSet, CoreRangeSet, CoreRangeSet, uint32_t, uint32_
         core_spec,
         tt_metal::DataMovementConfig{
             .processor = tt_metal::DataMovementProcessor::RISCV_1,
-            .noc = tt::tt_metal::detail::preferred_noc_for_dram_read(hal::get_arch()),
+            .noc = tt::tt_metal::detail::preferred_noc_for_dram_read(arch),
             .compile_args = compile_args,
             .defines = std::move(defines)});
 }
 
 [[maybe_unused]] KernelHandle CreateWriteKernel(
     Program& program,
+    tt::ARCH arch,
     const std::string& file_name,
     const std::variant<CoreCoord, CoreRange, CoreRangeSet>& core_spec,
     const std::vector<uint32_t>& compile_args,
@@ -122,7 +127,7 @@ std::tuple<uint32_t, CoreRangeSet, CoreRangeSet, CoreRangeSet, uint32_t, uint32_
         core_spec,
         tt_metal::DataMovementConfig{
             .processor = tt_metal::DataMovementProcessor::RISCV_0,
-            .noc = tt::tt_metal::detail::preferred_noc_for_dram_write(hal::get_arch()),
+            .noc = tt::tt_metal::detail::preferred_noc_for_dram_write(arch),
             .compile_args = compile_args,
             .defines = std::move(defines)});
 }
@@ -468,6 +473,36 @@ ttsl::SmallVector<int64_t> get_dim(
         }
     }
     return dims;
+}
+
+Tensor sum_with_moreh_shape(
+    const Tensor& input,
+    const ttsl::SmallVector<int64_t>& dims,
+    bool keepdim,
+    const std::optional<Tensor>& output,
+    const std::optional<MemoryConfig>& memory_config,
+    const std::optional<DeviceComputeKernelConfig>& compute_kernel_config) {
+    const auto& input_shape = input.logical_shape();
+    const int rank = static_cast<int>(input_shape.rank());
+    ttsl::SmallVector<int> sum_dims;
+    for (const auto d : dims) {
+        sum_dims.push_back(static_cast<int>(d < 0 ? d + rank : d));
+    }
+    const auto reduced = ttnn::sum(input, sum_dims, /*keepdim=*/true, memory_config, compute_kernel_config);
+
+    if (output.has_value()) {
+        ttnn::assign(ttnn::reshape(reduced, output->logical_shape()), *output);
+        return *output;
+    }
+    ttsl::SmallVector<uint32_t> shape;
+    for (int i = 0; i < rank; ++i) {
+        const bool is_reduced = std::find(sum_dims.begin(), sum_dims.end(), i) != sum_dims.end();
+        if (is_reduced && !keepdim && i < rank - 2) {
+            continue;
+        }
+        shape.push_back(is_reduced ? 1 : input_shape[i]);
+    }
+    return ttnn::reshape(reduced, ttnn::Shape(std::move(shape)));
 }
 
 std::tuple<uint32_t, uint32_t, uint32_t> extract_spatial_dims(const ttnn::Shape& shape) {

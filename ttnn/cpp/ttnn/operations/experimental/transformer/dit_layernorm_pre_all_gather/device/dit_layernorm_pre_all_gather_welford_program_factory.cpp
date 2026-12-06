@@ -4,13 +4,14 @@
 
 #include "dit_layernorm_pre_all_gather_device_operation.hpp"
 
-#include <tt-metalium/work_split.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/tensor_accessor_args.hpp>
-#include <tt-metalium/program_descriptors.hpp>
+#include <tt-metalium/utils/work_split.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
 
 #include "ttnn/distributed/types.hpp"
+#include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 
 using uint32_t = std::uint32_t;
 using namespace tt::constants;
@@ -18,11 +19,23 @@ using namespace tt::tt_metal;
 
 namespace ttnn::experimental::prim {
 
-tt::tt_metal::ProgramDescriptor PreAllGatherWelfordProgramFactory::create_descriptor(
+ttnn::device_operation::ProgramArtifacts PreAllGatherWelfordProgramFactory::create_program_artifacts(
     const DitLayernormPreAllGatherParams& operation_attributes,
     const DitLayernormPreAllGatherInputs& tensor_args,
     Tensor& output) {
+    const KernelSpecName READER{"reader"};
+    const KernelSpecName WRITER{"writer"};
+    const KernelSpecName COMPUTE{"compute"};
+    const DFBSpecName INP_DFB{"inp"};
+    const DFBSpecName X2_DFB{"x2"};
+    const DFBSpecName OUT_DFB{"out"};
+    const TensorParamName INPUT_PARAM{"input"};
+    const TensorParamName OUTPUT_PARAM{"output"};
+    const TensorParamName RECIP_PARAM{"recip"};
+
     const auto& a = tensor_args.input;
+    const auto& input_mesh = a.mesh_tensor();
+    const auto& output_mesh = output.mesh_tensor();
     const auto& shape = a.padded_shape();
     const uint32_t W = a.logical_shape()[-1];
     const uint32_t padded_W = shape[-1], H = shape[-2];
@@ -60,48 +73,40 @@ tt::tt_metal::ProgramDescriptor PreAllGatherWelfordProgramFactory::create_descri
          num_tile_rows_per_core_group_1,
          num_tile_rows_per_core_group_2] = tt::tt_metal::split_work_to_cores(grid_size, num_tile_rows, true);
 
-    std::vector<uint32_t> reader_compile_time_args = {
-        block_size,
-    };
-    tt::tt_metal::TensorAccessorArgs(a.buffer()).append_to(reader_compile_time_args);
-
-    std::vector<uint32_t> writer_compile_time_args = {output_tiles_per_row};
-    tt::tt_metal::TensorAccessorArgs(output.buffer()).append_to(writer_compile_time_args);
-
-    std::vector<uint32_t> compute_args = {Wt, W, block_size};
-
     const auto* compute_kernel_file =
         "ttnn/cpp/ttnn/operations/experimental/transformer/dit_layernorm_pre_all_gather/device/kernels/compute/"
         "layernorm_pre_allgather_welford.cpp";
 
-    const auto& recip_tensor = tensor_args.recip_tensor;
-    const uint32_t reciprocal_CB_size_bytes = recip_tensor.buffer()->aligned_size_per_bank();
-    constexpr tt::DataFormat reciprocal_cb_data_format = tt::DataFormat::Float32;
-
-    ////////////////////////////////////////////////////////////////////////////
-    //                      Build ProgramDescriptor
-    ////////////////////////////////////////////////////////////////////////////
-    ProgramDescriptor program_descriptor;
+    // The reciprocal LUT is read in place from the reciprocals tensor's local L1 shard.
+    const auto& recip_mesh = tensor_args.recip_tensor.mesh_tensor();
 
     // Reader kernel
-    KernelDescriptor reader_kernel_desc;
-    reader_kernel_desc.kernel_source =
-        "ttnn/cpp/ttnn/operations/experimental/transformer/dit_layernorm_pre_all_gather/device/kernels/dataflow/"
-        "reader_layernorm_preallgather_dit.cpp";
-    reader_kernel_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    reader_kernel_desc.core_ranges = all_cores;
-    reader_kernel_desc.compile_time_args = std::move(reader_compile_time_args);
-    reader_kernel_desc.config = ReaderConfigDescriptor{};
+    KernelSpec reader_spec{
+        .unique_id = READER,
+        .source =
+            "ttnn/cpp/ttnn/operations/experimental/transformer/dit_layernorm_pre_all_gather/device/kernels/dataflow/"
+            "reader_layernorm_preallgather_dit.cpp",
+        .dfb_bindings = {DFBBinding{
+            .dfb_spec_name = INP_DFB, .accessor_name = "inp", .endpoint_type = DFBEndpointType::PRODUCER}},
+        .tensor_bindings = {TensorBinding{.tensor_parameter_name = INPUT_PARAM, .accessor_name = "src"}},
+        .compile_time_args = {{"input_block_size", block_size}},
+        .runtime_arg_schema = {.runtime_arg_names = {"NCHt", "Wt", "tile_offset"}},
+        .hw_config = ttnn::create_reader_datamovement_config(/*disable_dfb_implicit_sync_for_all=*/true),
+    };
 
     // Writer kernel
-    KernelDescriptor writer_kernel_desc;
-    writer_kernel_desc.kernel_source =
-        "ttnn/cpp/ttnn/operations/experimental/transformer/dit_layernorm_pre_all_gather/device/kernels/dataflow/"
-        "writer_layernorm_preallgather_dit.cpp";
-    writer_kernel_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    writer_kernel_desc.core_ranges = all_cores;
-    writer_kernel_desc.compile_time_args = std::move(writer_compile_time_args);
-    writer_kernel_desc.config = WriterConfigDescriptor{};
+    KernelSpec writer_spec{
+        .unique_id = WRITER,
+        .source =
+            "ttnn/cpp/ttnn/operations/experimental/transformer/dit_layernorm_pre_all_gather/device/kernels/dataflow/"
+            "writer_layernorm_preallgather_dit.cpp",
+        .dfb_bindings = {DFBBinding{
+            .dfb_spec_name = OUT_DFB, .accessor_name = "out", .endpoint_type = DFBEndpointType::CONSUMER}},
+        .tensor_bindings = {TensorBinding{.tensor_parameter_name = OUTPUT_PARAM, .accessor_name = "dst"}},
+        .compile_time_args = {{"output_block_size", output_tiles_per_row}},
+        .runtime_arg_schema = {.runtime_arg_names = {"num_rows", "tile_offset"}},
+        .hw_config = ttnn::create_writer_datamovement_config(/*disable_dfb_implicit_sync_for_all=*/true),
+    };
 
     // Float32 input on the welford path requires fp32_dest_acc_en=true as a prerequisite for
     // UnpackToDestFp32 (set below). UnpackToDestFp32 is what bypasses the unpacker's
@@ -114,50 +119,57 @@ tt::tt_metal::ProgramDescriptor PreAllGatherWelfordProgramFactory::create_descri
         "compute kernel config; otherwise precision is silently lost in the unpacker format "
         "conversion.");
 
+    ComputeHardwareConfig compute_hw_config{
+        .fpu_math_fidelity = math_fidelity,
+        .sfpu_precision_mode = math_approx_mode ? Precision::Approximate : Precision::Precise,
+        .enable_32_bit_dest = fp32_dest_acc_en,
+        .double_buffer_dest = !dst_full_sync_en,
+    };
+
     // For Float32 input with fp32_dest_acc_en, force unpack-to-dest in fp32 mode so the
     // unpacker writes full fp32 to DEST instead of routing through SrcA which would downcast
     // to TF32 (10 mantissa bits). Without this, the Welford recurrence sees TF32-truncated
     // inputs and catastrophically loses precision when |mean| >> std.
-    std::vector<tt::tt_metal::UnpackToDestMode> unpack_to_dest_mode(
-        NUM_CIRCULAR_BUFFERS, tt::tt_metal::UnpackToDestMode::Default);
     const bool welford_unpack_fp32_active = (in_data_format == tt::DataFormat::Float32 && fp32_dest_acc_en);
     if (welford_unpack_fp32_active) {
-        unpack_to_dest_mode[static_cast<uint32_t>(tt::CBIndex::c_0)] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
+        compute_hw_config.unpack_modes.emplace(INP_DFB, UnpackMode::UnpackToDest);
     }
 
-    // Intermediate scratch CB (c_1) holds data only for the final transpose operation,
+    // Intermediate scratch DFB (x2) holds data only for the final transpose operation,
     // so its format mirrors out_data_format. When both that format is Float32 and DEST
-    // is in fp32 mode, force fp32 unpack on c_1 too so the read-back doesn't truncate to
-    // TF32. For non-fp32 outputs the final pack to c_14 truncates anyway, so unpacking to
+    // is in fp32 mode, force fp32 unpack on x2 too so the read-back doesn't truncate to
+    // TF32. For non-fp32 outputs the final pack to out truncates anyway, so unpacking to
     // fp32 would not be useful.
     if (out_data_format == tt::DataFormat::Float32 && fp32_dest_acc_en) {
-        unpack_to_dest_mode[static_cast<uint32_t>(tt::CBIndex::c_1)] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
+        compute_hw_config.unpack_modes.emplace(X2_DFB, UnpackMode::UnpackToDest);
     }
 
-    // Argument to gate the post-transpose welford state re-establishment in the kernel,
-    // which is only needed when unpacking to fp32.
-    KernelDescriptor::NamedCompileTimeArgs compute_named_args = {
-        {"welford_unpack_fp32_active", welford_unpack_fp32_active ? 1u : 0u},
+    // Compute kernel
+    KernelSpec compute_spec{
+        .unique_id = COMPUTE,
+        .source = compute_kernel_file,
+        .compiler_options = {.opt_level = KernelBuildOptLevel::O3},
+        .dfb_bindings =
+            {DFBBinding{.dfb_spec_name = INP_DFB, .accessor_name = "inp", .endpoint_type = DFBEndpointType::CONSUMER},
+             DFBBinding{.dfb_spec_name = X2_DFB, .accessor_name = "x2", .endpoint_type = DFBEndpointType::PRODUCER},
+             DFBBinding{.dfb_spec_name = X2_DFB, .accessor_name = "x2", .endpoint_type = DFBEndpointType::CONSUMER},
+             DFBBinding{.dfb_spec_name = OUT_DFB, .accessor_name = "out", .endpoint_type = DFBEndpointType::PRODUCER}},
+        .tensor_bindings = {TensorBinding{.tensor_parameter_name = RECIP_PARAM, .accessor_name = "recip"}},
+        // welford_unpack_fp32_active gates the post-transpose welford state re-establishment in the kernel,
+        // which is only needed when unpacking to fp32.
+        .compile_time_args =
+            {{"Wt", Wt},
+             {"W", W},
+             {"block_size", block_size},
+             {"welford_unpack_fp32_active", welford_unpack_fp32_active ? 1u : 0u}},
+        .runtime_arg_schema = {.runtime_arg_names = {"NCHt"}},
+        .hw_config = std::move(compute_hw_config),
     };
 
-    // Compute kernel
-    KernelDescriptor compute_kernel_desc;
-    compute_kernel_desc.kernel_source = compute_kernel_file;
-    compute_kernel_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    compute_kernel_desc.core_ranges = all_cores;
-    compute_kernel_desc.compile_time_args = std::move(compute_args);
-    compute_kernel_desc.named_compile_time_args = std::move(compute_named_args);
-    compute_kernel_desc.config = ComputeConfigDescriptor{
-        .math_fidelity = math_fidelity,
-        .fp32_dest_acc_en = fp32_dest_acc_en,
-        .dst_full_sync_en = dst_full_sync_en,
-        .unpack_to_dest_mode = unpack_to_dest_mode,
-        .math_approx_mode = math_approx_mode};
-
     // Build runtime args per core
-    reader_kernel_desc.runtime_args.reserve(num_cores);
-    writer_kernel_desc.runtime_args.reserve(num_cores);
-    compute_kernel_desc.runtime_args.reserve(num_cores);
+    KernelRunArgs reader_run_args{.kernel = READER};
+    KernelRunArgs writer_run_args{.kernel = WRITER};
+    KernelRunArgs compute_run_args{.kernel = COMPUTE};
 
     uint32_t curr_row = 0;
     for (uint32_t i = 0; i < num_cores; ++i) {
@@ -175,62 +187,65 @@ tt::tt_metal::ProgramDescriptor PreAllGatherWelfordProgramFactory::create_descri
         uint32_t in_tile_offset = curr_row * Wt;
         uint32_t out_tile_offset = curr_row * output_tiles_per_row;
 
-        reader_kernel_desc.emplace_runtime_args(core, {a.buffer(), num_tile_rows_per_core, Wt, in_tile_offset});
-        compute_kernel_desc.emplace_runtime_args(core, {num_tile_rows_per_core});
-        writer_kernel_desc.emplace_runtime_args(core, {output.buffer(), num_tile_rows_per_core, out_tile_offset});
+        AddRuntimeArgsForNode(
+            reader_run_args.runtime_arg_values,
+            core,
+            {{"NCHt", num_tile_rows_per_core}, {"Wt", Wt}, {"tile_offset", in_tile_offset}});
+        AddRuntimeArgsForNode(compute_run_args.runtime_arg_values, core, {{"NCHt", num_tile_rows_per_core}});
+        AddRuntimeArgsForNode(
+            writer_run_args.runtime_arg_values,
+            core,
+            {{"num_rows", num_tile_rows_per_core}, {"tile_offset", out_tile_offset}});
 
         curr_row += num_tile_rows_per_core;
     }
 
-    program_descriptor.kernels.push_back(std::move(reader_kernel_desc));
-    program_descriptor.kernels.push_back(std::move(writer_kernel_desc));
-    program_descriptor.kernels.push_back(std::move(compute_kernel_desc));
-
     ////////////////////////////////////////////////////////////////////////////
-    //                      Build CBDescriptors
+    //                      Build DataflowBufferSpecs
     ////////////////////////////////////////////////////////////////////////////
-    // c_in0 -> a
-    program_descriptor.cbs.push_back(CBDescriptor{
-        .total_size = in0_tiles * in_single_tile_size,
-        .core_ranges = all_cores,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = static_cast<uint8_t>(tt::CBIndex::c_0),
-            .data_format = in_data_format,
-            .page_size = in_single_tile_size}}}});
+    // inp -> a
+    DataflowBufferSpec inp_dfb{
+        .unique_id = INP_DFB,
+        .entry_size = in_single_tile_size,
+        .num_entries = in0_tiles,
+        .data_format_metadata = in_data_format};
 
-    // Intermediate scratch for the post-Welford transpose round-trip (CB 1). Used only for
-    // the last transpose operation before copying data into the output CB, which is why its
+    // Intermediate scratch for the post-Welford transpose round-trip (x2). Used only for
+    // the last transpose operation before copying data into the output DFB, which is why its
     // data format is tied to the output format. Anything wider would waste SRAM and gain no
     // precision (the read-back unpack truncates to TF32 unless the output is Float32, in
-    // which case UnpackToDestFp32 above preserves it).
-    program_descriptor.cbs.push_back(CBDescriptor{
-        .total_size = in0_tiles * out_single_tile_size,
-        .core_ranges = all_cores,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = static_cast<uint8_t>(tt::CBIndex::c_1),
-            .data_format = out_data_format,
-            .page_size = out_single_tile_size}}}});
+    // which case UnpackToDest above preserves it).
+    DataflowBufferSpec x2_dfb{
+        .unique_id = X2_DFB,
+        .entry_size = out_single_tile_size,
+        .num_entries = in0_tiles,
+        .data_format_metadata = out_data_format};
 
-    // Output (CB 14)
-    program_descriptor.cbs.push_back(CBDescriptor{
-        .total_size = out0_tiles * out_single_tile_size,
-        .core_ranges = all_cores,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = static_cast<uint8_t>(tt::CBIndex::c_14),
-            .data_format = out_data_format,
-            .page_size = out_single_tile_size}}}});
+    // Output
+    DataflowBufferSpec out_dfb{
+        .unique_id = OUT_DFB,
+        .entry_size = out_single_tile_size,
+        .num_entries = out0_tiles,
+        .data_format_metadata = out_data_format};
 
-    // Reciprocal LUT (CB 2) - sharded, with backing buffer
-    program_descriptor.cbs.push_back(CBDescriptor{
-        .total_size = reciprocal_CB_size_bytes,
-        .core_ranges = all_cores,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = static_cast<uint8_t>(tt::CBIndex::c_2),
-            .data_format = reciprocal_cb_data_format,
-            .page_size = reciprocal_CB_size_bytes}}},
-        .buffer = recip_tensor.buffer()});
+    ProgramSpec spec{
+        .name = "dit_layernorm_pre_all_gather_welford",
+        .kernels = {std::move(reader_spec), std::move(writer_spec), std::move(compute_spec)},
+        .dataflow_buffers = {std::move(inp_dfb), std::move(x2_dfb), std::move(out_dfb)},
+        .tensor_parameters =
+            {TensorParameter{.unique_id = INPUT_PARAM, .spec = input_mesh.tensor_spec()},
+             TensorParameter{.unique_id = OUTPUT_PARAM, .spec = output_mesh.tensor_spec()},
+             TensorParameter{.unique_id = RECIP_PARAM, .spec = recip_mesh.tensor_spec()}},
+        .work_units = {WorkUnitSpec{.name = "main", .kernels = {READER, WRITER, COMPUTE}, .target_nodes = all_cores}},
+    };
 
-    return program_descriptor;
+    ProgramRunArgs run_args;
+    run_args.kernel_run_args = {std::move(reader_run_args), std::move(writer_run_args), std::move(compute_run_args)};
+    run_args.tensor_args.emplace(INPUT_PARAM, input_mesh);
+    run_args.tensor_args.emplace(OUTPUT_PARAM, output_mesh);
+    run_args.tensor_args.emplace(RECIP_PARAM, recip_mesh);
+
+    return ttnn::device_operation::ProgramArtifacts{.spec = std::move(spec), .run_params = std::move(run_args)};
 }
 
 }  // namespace ttnn::experimental::prim
