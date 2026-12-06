@@ -252,6 +252,9 @@ void py_module(nb::module_& m) {
         py_optimizer_base.def("zero_grad", &OptimizerBase::zero_grad, "Zero out gradient");
         py_optimizer_base.def("step", &OptimizerBase::step, "Step function");
         py_optimizer_base.def("get_state_dict", &OptimizerBase::get_state_dict, "Get state dictionary");
+        py_optimizer_base.def("get_steps", &OptimizerBase::get_steps, "Number of optimizer steps taken");
+        py_optimizer_base.def(
+            "set_steps", &OptimizerBase::set_steps, nb::arg("steps"), "Set the number of optimizer steps taken");
         py_optimizer_base.def(
             "set_state_dict",
             [](OptimizerBase& self, const nb::dict& dict) { self.set_state_dict(state_dict_from_py(dict)); },

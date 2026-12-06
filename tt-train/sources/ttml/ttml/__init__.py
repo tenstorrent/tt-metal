@@ -19,8 +19,28 @@ try:
     # Ensure _ttml is also visible as a submodule of this package for relative imports
     sys.modules[__name__ + "._ttml"] = _ttml
 
-except ImportError:
-    from . import _ttml
+except ImportError as orig:
+    # A missing build-dir _ttml, or a stale one that fails to load (a pip install plus a leftover .pth), falls back
+    # to the _ttml this package ships. A packaged install never has a top-level _ttml, so when orig is just that
+    # "not found", it carries no diagnostic value: raise the fallback's own error instead, so a broken packaged
+    # extension's real cause (an undefined symbol, a missing dependency) isn't replaced by this misleading message.
+    # Otherwise orig is the build-dir _ttml's own load error (the dev layout, which ships no packaged fallback), so
+    # raise that.
+    try:
+        from . import _ttml
+    except ImportError:
+        if isinstance(orig, ModuleNotFoundError) and orig.name == "_ttml":
+            raise
+        raise orig from None
+    # The packaged extension registers itself and its submodules as ttml._ttml.*, but the subpackages import them as
+    # _ttml.*, so alias them under the top-level name too.
+    sys.modules.update(
+        {
+            name[len(__name__) + 1 :]: module
+            for name, module in list(sys.modules.items())
+            if name == f"{__name__}._ttml" or name.startswith(f"{__name__}._ttml.")
+        }
+    )
 
 # --- Top-level symbols from _ttml ---
 from ._ttml import NamedParameters
