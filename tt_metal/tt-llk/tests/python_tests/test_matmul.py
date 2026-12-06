@@ -382,6 +382,169 @@ def test_matmul(
         golden_tensor, res_tensor, formats.output_format
     ), "Assert against golden failed"
 
+
+# The math thread's row MOP (one MOP per reuse row, Blackhole only) on every block shape, fidelity and DEST mode.
+ROW_MOP_COMBINATIONS = generate_format_aware_matmul_combinations(
+    input_output_formats(
+        [DataFormat.Float16_b, DataFormat.Float32, DataFormat.Bfp8_b], same=True
+    ),
+    DEST_ACC_MODES,
+)
+
+
+@skip_for_wormhole
+@pytest.mark.nightly
+@pytest.mark.llk_sweep
+@parametrize(
+    math_fidelity=[
+        MathFidelity.LoFi,
+        MathFidelity.HiFi2,
+        MathFidelity.HiFi3,
+        MathFidelity.HiFi4,
+    ],
+    **flat_axes(MATMUL_AXIS_NAMES, ROW_MOP_COMBINATIONS),
+)
+def test_matmul_row_mop(math_fidelity, formats, dest_acc, ct_dim, rt_dim, kt_dim):
+    test_matmul(math_fidelity, formats, dest_acc, ct_dim, rt_dim, kt_dim, row_mop=True)
+
+
+# The unpack's row base addresses through GPRs and WRCFG under Auto TTSync (Blackhole only) on every block shape; full
+# sync also runs it with the 8-bit stream.
+@skip_for_wormhole
+@pytest.mark.nightly
+@pytest.mark.llk_sweep
+@parametrize(
+    math_fidelity=[MathFidelity.LoFi, MathFidelity.HiFi2],
+    **flat_axes(MATMUL_AXIS_NAMES, ROW_MOP_COMBINATIONS),
+    dest_sync=[DestSync.Half, DestSync.Full],
+)
+def test_matmul_unpack_ttsync(
+    math_fidelity, formats, dest_acc, ct_dim, rt_dim, kt_dim, dest_sync
+):
+    test_matmul(
+        math_fidelity,
+        formats,
+        dest_acc,
+        ct_dim,
+        rt_dim,
+        kt_dim,
+        unpack_ttsync=True,
+        dest_sync=dest_sync,
+    )
+
+
+@skip_for_wormhole
+@pytest.mark.nightly
+@pytest.mark.llk_sweep
+@parametrize(
+    math_fidelity=[MathFidelity.LoFi, MathFidelity.HiFi2],
+    **flat_axes(MATMUL_AXIS_NAMES, ROW_MOP_COMBINATIONS),
+    dest_sync=[DestSync.Half, DestSync.Full],
+)
+def test_matmul_unpack_ttsync_excl(
+    math_fidelity, formats, dest_acc, ct_dim, rt_dim, kt_dim, dest_sync
+):
+    test_matmul(
+        math_fidelity,
+        formats,
+        dest_acc,
+        ct_dim,
+        rt_dim,
+        kt_dim,
+        unpack_ttsync=True,
+        dest_sync=dest_sync,
+        unpack_ttsync_excl=True,
+    )
+
+
+# in1 transposed tile by tile (SDPA's Q K^T), with the per-tile MOP and with the row MOP.
+TRANSPOSE_DIMS_16 = [
+    ([32, 32], [32, 32]),  # 1x1, k 1
+    ([32, 64], [64, 256]),  # 1x8, k 2
+    ([64, 128], [128, 128]),  # 2x4, k 4
+    ([256, 64], [64, 32]),  # 8x1, k 2 (in0 streamed)
+    ([64, 32], [32, 64]),  # 2x2, k 1
+]
+TRANSPOSE_DIMS_32 = [
+    ([32, 32], [32, 32]),
+    ([32, 64], [64, 128]),  # 1x4, k 2
+    ([64, 128], [128, 64]),  # 2x2, k 4
+    ([128, 64], [64, 32]),  # 4x1, k 2
+]
+TRANSPOSE_COMBINATIONS = [
+    (fmt, acc, dims_B[1] // TILE_DIM, dims_A[0] // TILE_DIM, dims_A[1] // TILE_DIM)
+    for fmt in input_output_formats(
+        [DataFormat.Float16_b, DataFormat.Float32], same=True
+    )
+    for acc in DEST_ACC_MODES
+    if not (fmt.input_format == DataFormat.Float32 and acc == DestAccumulation.No)
+    for dims_A, dims_B in (
+        TRANSPOSE_DIMS_32 if acc == DestAccumulation.Yes else TRANSPOSE_DIMS_16
+    )
+]
+
+
+@skip_for_wormhole
+@pytest.mark.nightly
+@pytest.mark.llk_sweep
+@parametrize(
+    math_fidelity=[MathFidelity.LoFi, MathFidelity.HiFi2, MathFidelity.HiFi4],
+    **flat_axes(MATMUL_AXIS_NAMES, TRANSPOSE_COMBINATIONS),
+    row_mop=[False, True],
+)
+def test_matmul_transpose(
+    math_fidelity, formats, dest_acc, ct_dim, rt_dim, kt_dim, row_mop
+):
+    test_matmul(
+        math_fidelity,
+        formats,
+        dest_acc,
+        ct_dim,
+        rt_dim,
+        kt_dim,
+        row_mop=row_mop,
+        transpose=True,
+    )
+
+
+# Full-sync DEST blocks with rows of more than 8 streamed tiles, run in both config contexts (kt_dim 2): the unpack
+# MOP's zmask must cover the whole row.
+FULL_SYNC_FORMATS = input_output_formats(
+    [DataFormat.Float16_b, DataFormat.Bfp8_b], same=True
+)
+FULL_SYNC_BLOCKS = [
+    ((rt * 32, kt * 32), (kt * 32, ct * 32))
+    for rt, ct, kt in [(1, 16, 2), (16, 1, 2), (2, 8, 2), (8, 2, 2), (4, 4, 2)]
+]
+
+
+# Wormhole's unpack AB matmul MOP zmask covers 8 tiles in config context 1, short of the 16-tile rows here.
+# Smoke pairs LoFi with Float16_b and HiFi2 with Bfp8_b on every block, the nightly runs the rest.
+@skip_for_wormhole
+@parametrize_smoke(
+    lambda math_fidelity, formats, dims: (math_fidelity == MathFidelity.LoFi)
+    == (formats == FULL_SYNC_FORMATS[0]),
+    math_fidelity=[MathFidelity.LoFi, MathFidelity.HiFi2],
+    formats=FULL_SYNC_FORMATS,
+    dims=FULL_SYNC_BLOCKS,
+)
+def test_matmul_full_sync(math_fidelity, formats, dims):
+    torch_format = format_dict[formats.output_format]
+    input_A_dimensions = list(dims[0])
+    input_B_dimensions = list(dims[1])
+
+    sfpu_false_spec = StimuliSpec.uniform(low=0.0, high=1.0)
+    src_A, tile_cnt_A, src_B, tile_cnt_B = generate_stimuli(
+        stimuli_format_A=formats.input_format,
+        input_dimensions_A=input_A_dimensions,
+        stimuli_format_B=formats.input_format,
+        input_dimensions_B=input_B_dimensions,
+        spec_A=sfpu_false_spec,
+        spec_B=sfpu_false_spec,
+    )
+
+    matmul_dims = generate_tile_dims((input_A_dimensions, input_B_dimensions))
+
     generate_golden = get_golden_generator(MatmulGolden)
     golden_tensor = generate_golden(
         src_A,
@@ -390,7 +553,6 @@ def test_matmul(
         math_fidelity,
         input_A_dimensions=input_A_dimensions,
         input_B_dimensions=input_B_dimensions,
-        # Golden cannot model FPU strided for tilized data computation, so we tilize output after computation
         tilize=True,
         input_A_format=formats.input_format,
         input_B_format=formats.input_format,
@@ -404,7 +566,6 @@ def test_matmul(
             src_B, dimensions=input_B_dimensions, stimuli_format=formats.input_format
         )
     else:
-        # BFP8 format requires special handling for tilization
         tilized_A = src_A
         tilized_B = src_B
 
@@ -414,8 +575,38 @@ def test_matmul(
         templates=[
             MATH_FIDELITY(math_fidelity),
             PERF_RUN_TYPE(PerfRunType.L1_TO_L1),
-            DEST_SYNC(),
+            DEST_SYNC(DestSync.Full),
             THROTTLE_LEVEL(),
+            *MATMUL_STREAM_NARROW.for_block(
+                formats,
+                DestAccumulation.No,
+                DestSync.Full,
+                matmul_dims.ct_dim,
+                matmul_dims.rt_dim,
+                math_fidelity=math_fidelity,
+            ),
+            *MATMUL_K_LOOP.for_block(
+                formats,
+                DestAccumulation.No,
+                math_fidelity,
+                matmul_dims.ct_dim,
+                matmul_dims.rt_dim,
+                matmul_dims.kt_dim,
+            ),
+            *MATMUL_ROW_END_FOLD.for_block(matmul_dims.ct_dim, matmul_dims.rt_dim),
+            *MATMUL_FORM_KEYS.for_block(
+                formats, matmul_dims.kt_dim, matmul_dims.ct_dim, matmul_dims.rt_dim
+            ),
+            MATMUL_PACK_BLOCK(
+                matmul_pack_form(
+                    formats,
+                    DestSync.Full,
+                    math_fidelity,
+                    matmul_dims.rt_dim,
+                    matmul_dims.ct_dim,
+                    matmul_dims.kt_dim,
+                )
+            ),
         ],
         runtimes=[
             NUM_FACES(),
@@ -434,8 +625,7 @@ def test_matmul(
             tile_count_B=tile_cnt_B,
             tile_count_res=matmul_dims.output_tile_cnt,
         ),
-        dest_acc=dest_acc,
-        boot_mode=boot_mode,
+        dest_acc=DestAccumulation.No,
     )
 
     res_from_L1 = configuration.run().result
@@ -449,6 +639,36 @@ def test_matmul(
     assert passed_test(
         golden_tensor, res_tensor, formats.output_format
     ), "Assert against golden failed"
+
+
+# The 8-bit stream (Blackhole, full sync with a 16-bit DEST) on every block shape.
+STREAM_NARROW_COMBINATIONS = generate_format_aware_matmul_combinations(
+    [
+        fmt
+        for fmt in MATMUL_FORMATS
+        if fmt.input_format == DataFormat.Bfp8_b and not is_dest_acc_needed(fmt)
+    ],
+    [DestAccumulation.No],
+)
+
+
+@skip_for_wormhole
+@pytest.mark.nightly
+@pytest.mark.llk_sweep
+@parametrize(
+    math_fidelity=[MathFidelity.LoFi, MathFidelity.HiFi2],
+    **flat_axes(MATMUL_AXIS_NAMES, STREAM_NARROW_COMBINATIONS),
+)
+def test_matmul_stream_narrow(math_fidelity, formats, dest_acc, ct_dim, rt_dim, kt_dim):
+    test_matmul(
+        math_fidelity,
+        formats,
+        dest_acc,
+        ct_dim,
+        rt_dim,
+        kt_dim,
+        dest_sync=DestSync.Full,
+    )
 
 
 # A dynamic throttle change between k steps (matmul_dyn_switch_test.cpp: even steps run the form of the init, odd ones the
