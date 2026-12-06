@@ -46,6 +46,8 @@ ProgramDescriptor MorehClipGradNormStep1Operation::create_descriptor(
     //                      Device Setup
     ////////////////////////////////////////////////////////////////////////////
     auto* device = tmp_pow_sum.device();
+    auto [math_fidelity, math_approx_mode, fp32_dest_acc_en, packer_l1_acc, dst_full_sync_en] =
+        get_compute_kernel_config_args(device->arch(), operation_attributes.compute_kernel_config);
 
     ////////////////////////////////////////////////////////////////////////////
     //                         Parameters Setup
@@ -96,77 +98,37 @@ ProgramDescriptor MorehClipGradNormStep1Operation::create_descriptor(
     const uint32_t im4_t = 1;  // exp(log(|x|) * decimal)
     const uint32_t im5_t = 1;  // |x|^p * exp(log(|x|) * decimal)
 
-    const auto cb_data_format = datatype_to_dataformat_converter(tmp_pow_sum.dtype());
-    const uint32_t cb_tile_size = tile_size(cb_data_format);
+    // The reader copies gradient tiles as they are and the writer copies the result tile to tmp_pow_sum, so those
+    // CBs take the tensors' formats. With fp32 dest accumulation everything in between is fp32, the per-lane sum
+    // of |x|^p included. The reader writes the masks as bf16.
+    const auto input_data_format = datatype_to_dataformat_converter(inputs.at(0).dtype());
+    const auto output_data_format = datatype_to_dataformat_converter(tmp_pow_sum.dtype());
+    const auto intermed_data_format = fp32_dest_acc_en ? tt::DataFormat::Float32 : input_data_format;
+    const auto mask_data_format = tt::DataFormat::Float16_b;
 
     ProgramDescriptor desc;
 
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = in0_t * cb_tile_size,
-        .core_ranges = core_group_1,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = tt::CBIndex::c_0, .data_format = cb_data_format, .page_size = cb_tile_size}}},
-    });  // input(==x)
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = in1_t * cb_tile_size,
-        .core_ranges = core_group_1,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = tt::CBIndex::c_1, .data_format = cb_data_format, .page_size = cb_tile_size}}},
-    });  // one
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = in2_t * cb_tile_size,
-        .core_ranges = core_group_1,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = tt::CBIndex::c_2, .data_format = cb_data_format, .page_size = cb_tile_size}}},
-    });  // decimal
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = in3_t * cb_tile_size,
-        .core_ranges = core_group_1,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = tt::CBIndex::c_3, .data_format = cb_data_format, .page_size = cb_tile_size}}},
-    });  // mask_h_w
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = out0_t * cb_tile_size,
-        .core_ranges = core_group_1,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = tt::CBIndex::c_16, .data_format = cb_data_format, .page_size = cb_tile_size}}},
-    });  // output(==y)
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = im0_t * cb_tile_size,
-        .core_ranges = core_group_1,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = tt::CBIndex::c_24, .data_format = cb_data_format, .page_size = cb_tile_size}}},
-    });  // |x|
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = im1_t * cb_tile_size,
-        .core_ranges = core_group_1,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = tt::CBIndex::c_25, .data_format = cb_data_format, .page_size = cb_tile_size}}},
-    });  // |x|^p
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = im2_t * cb_tile_size,
-        .core_ranges = core_group_1,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = tt::CBIndex::c_26, .data_format = cb_data_format, .page_size = cb_tile_size}}},
-    });  // Add[|x|^p * exp(log(|x|) * decimal)]
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = im3_t * cb_tile_size,
-        .core_ranges = core_group_1,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = tt::CBIndex::c_27, .data_format = cb_data_format, .page_size = cb_tile_size}}},
-    });  // log(|x|)
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = im4_t * cb_tile_size,
-        .core_ranges = core_group_1,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = tt::CBIndex::c_28, .data_format = cb_data_format, .page_size = cb_tile_size}}},
-    });  // exp(log(|x|) * decimal)
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = im5_t * cb_tile_size,
-        .core_ranges = core_group_1,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = tt::CBIndex::c_29, .data_format = cb_data_format, .page_size = cb_tile_size}}},
-    });  // |x|^p * exp(log(|x|) * decimal)
+    auto add_cb = [&](tt::CBIndex buffer_index, uint32_t cb_tiles, tt::DataFormat data_format) {
+        const uint32_t page_size = tile_size(data_format);
+        desc.cbs.push_back(CBDescriptor{
+            .total_size = cb_tiles * page_size,
+            .core_ranges = core_group_1,
+            .format_descriptors = {{CBFormatDescriptor{
+                .buffer_index = buffer_index, .data_format = data_format, .page_size = page_size}}},
+        });
+    };
+
+    add_cb(tt::CBIndex::c_0, in0_t, input_data_format);      // input(==x)
+    add_cb(tt::CBIndex::c_1, in1_t, intermed_data_format);   // one
+    add_cb(tt::CBIndex::c_2, in2_t, intermed_data_format);   // decimal
+    add_cb(tt::CBIndex::c_3, in3_t, mask_data_format);       // mask_h_w
+    add_cb(tt::CBIndex::c_16, out0_t, output_data_format);   // output(==y)
+    add_cb(tt::CBIndex::c_24, im0_t, intermed_data_format);  // |x|
+    add_cb(tt::CBIndex::c_25, im1_t, intermed_data_format);  // |x|^p
+    add_cb(tt::CBIndex::c_26, im2_t, intermed_data_format);  // Add[|x|^p * exp(log(|x|) * decimal)]
+    add_cb(tt::CBIndex::c_27, im3_t, intermed_data_format);  // log(|x|)
+    add_cb(tt::CBIndex::c_28, im4_t, intermed_data_format);  // exp(log(|x|) * decimal)
+    add_cb(tt::CBIndex::c_29, im5_t, intermed_data_format);  // |x|^p * exp(log(|x|) * decimal)
 
     ////////////////////////////////////////////////////////////////////////////
     //                      DataMovementKernel SetUp
@@ -206,7 +168,15 @@ ProgramDescriptor MorehClipGradNormStep1Operation::create_descriptor(
         {"REDUCE_OP", "PoolType::SUM"},
         {"REDUCE_DIM", "ReduceDim::REDUCE_SCALAR"},
     };
-    compute_desc.config = ComputeConfigDescriptor{};
+    if (fp32_dest_acc_en) {
+        compute_desc.defines.emplace_back("FP32_DEST_ACC_EN", "1");
+    }
+    compute_desc.config = ComputeConfigDescriptor{
+        .math_fidelity = math_fidelity,
+        .fp32_dest_acc_en = fp32_dest_acc_en,
+        .dst_full_sync_en = dst_full_sync_en,
+        .math_approx_mode = math_approx_mode,
+    };
     compute_desc.runtime_args.reserve(num_cores_to_be_used);
 
     ////////////////////////////////////////////////////////////////////////////

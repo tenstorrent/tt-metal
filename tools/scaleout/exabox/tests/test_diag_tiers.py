@@ -40,6 +40,17 @@ def tier_arms(script: str) -> list[set[str]]:
     return [set(m.group(1).split("|")) for m in TIER_ARM_RE.finditer(text) if "daily" in m.group(1)]
 
 
+class TestDidtRunnerTiers(unittest.TestCase):
+    def test_daily_runs_the_daily_config_last(self):
+        self.assertEqual(TIERS["daily"].tests[-1], "didt_runner_daily")
+
+    def test_weekly_and_full_run_the_weekly_config(self):
+        for tier in ("weekly", "full"):
+            with self.subTest(tier):
+                self.assertIn("didt_runner_weekly", TIERS[tier].tests)
+                self.assertNotIn("didt_runner_daily", TIERS[tier].tests)
+
+
 class TestShellWrappersAgree(unittest.TestCase):
     def test_run_diag_accepts_every_tier(self):
         arms = tier_arms("run_diag.sh")
@@ -72,6 +83,9 @@ class TestShellWrappersAgree(unittest.TestCase):
 
     def test_only_flash_prints_the_eth_summary(self):
         self.assertEqual({name for name, tier in TIERS.items() if tier.eth_summary}, {"flash"})
+
+    def test_every_tier_ends_with_the_erisc_debug_dump(self):
+        self.assertEqual({name for name, tier in TIERS.items() if not tier.erisc_debug}, set())
 
     def test_run_health_check_tier_choices(self):
         # parse_args() builds and parses in one go, so read the call instead.
@@ -115,6 +129,30 @@ class TestDiagRunnerCli(unittest.TestCase):
                         skip_sys_triage=True,
                     )
                 self.assertEqual(report["tier"], new)
+
+    def test_skip_flags_skip_the_retest(self):
+        from diag_runner import run_diag
+
+        for flag in ("skip_reset", "skip_tests"):
+            with self.subTest(flag), tempfile.TemporaryDirectory() as tmp:
+                d = Path(tmp)
+                with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                    _rc, report = run_diag(
+                        "weekly",
+                        input_snapshot=d / "missing.json",
+                        output=d / "report.json",
+                        snapshot_out=d / "snapshot.json",
+                        dry_run=True,
+                        skip_triage=True,
+                        skip_qsfp_tests=True,
+                        skip_sys_triage=True,
+                        # Dry run still resolves tt-smi for the resets it prints.
+                        tt_smi_path="/usr/bin/true",
+                        **{flag: True},
+                    )
+                retest = report["phases"]["retest"]
+                self.assertEqual(retest["status"], "SKIP")
+                self.assertEqual([c["name"] for c in retest["checks"]], ["retest"])
 
     def test_docker_wrapper_feature_probe_still_matches(self):
         # run_diag_docker.sh greps diag_runner.py for this flag to tell an image

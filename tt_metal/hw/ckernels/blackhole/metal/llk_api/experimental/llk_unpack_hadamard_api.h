@@ -13,7 +13,7 @@
 // base with the H_16 tile's L1 address. Call once during init, after
 // llk_unpack_hw_configure. H_16 must stay resident at this address for
 // the program's lifetime. Operand order: operandA = h16, operandB = input.
-// Preconditions: h16 is a single bf16 face; the input has the same format.
+// Preconditions: h16 is one full 16x16 bf16 face; the input has the same format.
 // The input's tile shape is not checked: the unpack reads the first
 // HADAMARD_H128_INPUT_DATUMS datums at the input address in L1 order.
 inline void llk_unpack_hadamard_h128_init(
@@ -21,7 +21,10 @@ inline void llk_unpack_hadamard_h128_init(
     SAN_HOOK(unsupported());
     const std::uint32_t operandA_id = get_operand_id(operandA);  // h16
     const std::uint32_t operandB_id = get_operand_id(operandB);  // input
-    LLK_ASSERT(get_operand_num_faces(operandA_id) == 1, "Hadamard H128 unpack requires single-face h16 operand");
+    // A CB face is always FACE_C_DIM wide, so the face height is the only dimension to check.
+    LLK_ASSERT(
+        get_operand_num_faces(operandA_id) == 1 && get_operand_face_r_dim(operandA_id) == FACE_R_DIM,
+        "Hadamard H128 unpack requires h16 to be a single full 16x16 face");
     LLK_ASSERT(
         get_operand_src_format(operandA_id) == (std::uint32_t)DataFormat::Float16_b,
         "Hadamard H128 math is bf16-only; h16 must be bfloat16");

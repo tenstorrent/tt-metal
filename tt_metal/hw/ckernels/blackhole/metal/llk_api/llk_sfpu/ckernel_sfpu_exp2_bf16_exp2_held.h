@@ -54,7 +54,7 @@ inline void exp2_held_reduce_tail() {
     TTI_SFP_STOCH_RND(
         sfpi::SFPSTOCHRND_RND_EVEN,
         0,
-        p_sfpu::LREG0,
+        p_sfpu::LCONST_0,
         p_sfpu::LREG0,
         p_sfpu::LREG0,
         sfpi::SFPSTOCHRND_MOD1_FP32_TO_FP16B);
