@@ -16,7 +16,7 @@ end=$(( $(date +%s) + ${POSTWAIT_MAX_S:-10800} ))
 fails=0
 last=
 while :; do
-  ttp detach --check "$R/tt-project/state/runs/4981/t1380b.rc" >/dev/null 2>&1; list=$?
+  ttp detach --check "${LISTRC:-$R/tt-project/state/runs/4981/t1380b.rc}" >/dev/null 2>&1; list=$?
   out=$(python3 -I tt-project/t1380/motionpost1380.py --all --post 2>&1); rc=$?
   [ "$out" != "$last" ] && { echo "$(now) (exit $rc)"; echo "$out" | tail -n 12 | cut -c1-300; last=$out; }
   for s in st31 st4 ero4; do

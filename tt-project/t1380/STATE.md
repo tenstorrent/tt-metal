@@ -1,5 +1,5 @@
 # t1380 STATE (read only this on a wake; never open NOTES.md, tables, logs or JSON whole; no Read tool on them)
-Updated 22:11 PST 12-05 (run 5012; the 22:05 PST update: read the scoring state, post `RATE:`, hand off waiting on t1380post2).
+Updated 22:27 PST 12-05 (run 5014; the 22:19 PST update: 13 unscored clips resubmitted as three lists, post job restarted).
 BT=/home/smarton/fasth3/private/blur-textonly  OUT=/home/smarton/fasth3/data/t1380/out  D=tt-project/t1380
 Host clock is UTC: every time for people from `TZ=America/Los_Angeles date '+%H:%M PST'`.
 ## Done (all checked; figures in $BT/ANSWER.txt, sha256 f3369e22... in $BT/ANSWER.sha256)
@@ -18,21 +18,22 @@ Host clock is UTC: every time for people from `TZ=America/Los_Angeles date '+%H:
   https://github.com/tenstorrent/tt-metal/commit/3170ed33b257 . My text-only clips used the driver's own request of that form.
 - `ttp obligation progress o496/o497` sent 20:29 PST (next by 22:29 PST). Mystic pair moved to task 1386; job 156 unmeasured.
 ## Running (take over, relaunch nothing blind; never signal a scoring process)
-- `t1380b` (run 4981; child post1380b.sh runs `fasth3-score --list $BT/shapes-dd.txt`): dd of the 18 shape clips ->
-  $BT/{st31,st4,ero4}/vb/*.dd.log. 22:09 PST: st31 1/6, st4 0/6, ero4 0/6; TT Console's 3 clips scored (dd 1/0/0). Exabox job
-  259280 (24 min asked) ended rc=75 with 1 of 18; the list's ONE retry is job 259306 (30 min, ends by 22:14 PST, scores about
-  4 min later); st31 tree s43 on a blx04 place. A dd clip: about 1390 s on exabox, over 1580 s on blx04. `RATE:` sent 22:10 PST.
-  If the retry leaves clips out, t1380post2 exits 3: relaunch as under `Per-shape` (first job rc=75, then the retry: 55 min).
-## Per-shape motion rows (the 21:20 PST update; nothing else until the last shape is posted)
-- Detached `t1380post2` (run 5008, $D/postwait1380.sh; log tt-project/state/runs/5008/t1380post2.log, `tail -c 1500`) posts each
-  shape the minute its 6 scores are in, model-free. Ends 0 = all three posted, 5 = a rule line misses (not sent: word that note
-  by hand), 6 = note too long, 4 = ttp failed, 3 = the list ended and a shape lacks scores, 7 = its 3 h deadline.
-- Per shape: sulphur reply to 225e7f3275c94fe1, then `ROWS motion <shape>` and `ROWS sulphur-note <shape>`; markers
-  $BT/<shape>/{sulphur-note,motion-note,sulphur-note-row}.posted. Print only: python3 -I $D/motionpost1380.py <shape>.
-- List ended and a shape lacks scores: only `ttp detach t1380c --idle-ok "waits on exabox Slurm jobs" --
-  tt-project/harness/bin/fasth3-score --list $BT/shapes-dd.txt` (scored clips are skipped); then bash $D/motionpost1380.sh.
+- 22:16 PST: exabox job 259306 (16 clips at once, 30 min) scored 3 and stopped 13 at 1757 s (the three that ended took
+  1723-1755 s); t1380post2 ended 3. Scores then: st31 3/6, st4 1/6, ero4 1/6 (all 0.0). Fix: harness commit d8899920
+  (fasth3-score-exabox: a dynamic_degree batch asks 30 min at once). Node bh-glx-120-a06u08 is drained: two nodes usable.
+- Detached `t1380e` (run 5014, $D/score1380e.sh): one `fasth3-score --exabox --list $BT/<shape>/vb/list-dd3.txt` a shape
+  (st31 3 clips, st4 5, ero4 5; logs $BT/<shape>/vb/score-dd3.log, `tail -c 500`), started st31, st4, ero4. Its own log:
+  tt-project/state/runs/5014/t1380e.log. A dd clip: about 1390 s with up to 6 at once. Expected: st31 22:50, ero4 23:00,
+  st4 23:15 PST. `RATE:` note sent with the job ids.
+- Detached `t1380post3` (run 5014, $D/postwait1380.sh with LISTRC=runs/5014/t1380e.rc): posts each shape the minute its 6
+  scores are in, model-free (sulphur reply to 225e7f3275c94fe1, `ROWS motion <shape>`, `ROWS sulphur-note <shape>`; markers
+  $BT/<shape>/{sulphur-note,motion-note,sulphur-note-row}.posted). Ends 0 = all three posted, 5 = a rule line misses (not
+  sent: word that note by hand), 6 = note too long, 4 = ttp failed, 3 = the calls ended and a shape lacks scores, 7 = 3 h.
+  Print only: python3 -I $D/motionpost1380.py <shape>.
+- If it ends 3: read `tail -c 500` of each score-dd3.log; relaunch only `ttp detach t1380f --idle-ok "waits on exabox Slurm
+  jobs" -- bash $D/score1380e.sh` (scored clips are skipped) and the post job with LISTRC on the new rc file.
 ## Next (after the last shape is posted; details of each item: `git log -p -1 -- tt-project/t1380/STATE.md` shows the old text)
-1. `ROWS motion console` (dd 1/0/0: the score is not at its floor for every clip of this scene); `python_env/bin/python -I
+1. (`ROWS motion console` posted 22:23 PST: dd 1/0/0.) `python_env/bin/python -I
    $D/table1380.py $BT/t10 > $BT/t10/TABLE.txt.tmp && mv` it over TABLE.txt (the shape tables are refreshed by the post).
 2. $BT/ANSWER.txt: replace the row `dynamic degree (VBench)  scoring at 20:30 PST ...` in FURTHER SHAPES (dated addition),
    add TT Console's dd to MOTION; sha256sum -> ANSWER.sha256. M3 has no dd line: dd is reported beside it.
