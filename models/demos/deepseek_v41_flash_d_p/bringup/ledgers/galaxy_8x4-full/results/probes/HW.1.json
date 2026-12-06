@@ -1,0 +1,81 @@
+{
+ "task": "HW.1",
+ "attempt": 1,
+ "key": "872fa205a82c5f08",
+ "verdict": "no_gain",
+ "evidence": "IV.1 interleaved probe, 131072, 4x2k / 8x1k / single x steady / resumed, 21 rounds, 5 variants in seeded random order, one load, 0 builds (630 runs). ENGRAM_POOL_AFFINITY=on (the engram threads and every other unpinned thread fenced off tt-metal's 32 pinned chip-worker CPUs 0-31, main thread alone on CPU 63): pooled stall rate 23.8 -> 15.1 %, but the paired median on - off is +0.49 ms on average (per cell +0.06 / +1.03 / +0.34 / +1.65 / +0.58 / -0.72, CIs mostly across 0), the per-cell means move -1.2 / +0.3 / +0.1 / +2.0 / +0.7 / -3.4 ms (no consistent gain), and lookup_pack's median rises 3.96 -> 4.84 ms (the pool on the SMT siblings of the workers). pool (engram threads only): stalls 18.3 %, median +0.56, lookup_pack 4.96. HOST_HIDE_THREADS 12 / 8: +3.7 / +7.5 ms, lookup_pack 6.8 / 9.4, pooled stalls 39 / 73 %. The slow layer-call windows (L2 / L7 / L8 / L14 > median + 3 ms) stay: 46 % of runs off, 39 % on, the same excess (4.1 vs 4.6 ms a run): the host CPU windows are not engram threads colliding with the pinned workers. Device span per chunk (stamps) equal within 1 ms.",
+ "op": [
+  {
+   "case": "engram lookup_pack median (C++ hash+gather, every job), 131072",
+   "off_ms": 3.96,
+   "on_ms": 4.84
+  },
+  {
+   "case": "engram lookup_pack, HOST_HIDE_THREADS 12 vs 24 (off)",
+   "off_ms": 3.96,
+   "on_ms": 6.79
+  }
+ ],
+ "model": [
+  {
+   "cell": "4x2k steady 131072 b2b",
+   "off": {
+    "wall_ms": 90.22,
+    "device_ms": 94.27
+   },
+   "on": {
+    "wall_ms": 90.39,
+    "device_ms": 94.54
+   }
+  },
+  {
+   "cell": "8x1k steady 131072 b2b",
+   "off": {
+    "wall_ms": 91.26,
+    "device_ms": 95.51
+   },
+   "on": {
+    "wall_ms": 92.05,
+    "device_ms": 96.31
+   }
+  },
+  {
+   "cell": "single steady 131072 b2b",
+   "off": {
+    "wall_ms": 88.51,
+    "device_ms": 92.42
+   },
+   "on": {
+    "wall_ms": 88.86,
+    "device_ms": 92.65
+   }
+  },
+  {
+   "cell": "4x2k resumed 131072 round",
+   "off": {
+    "wall_ms": 178.9,
+    "device_ms": 186.75
+   },
+   "on": {
+    "wall_ms": 179.71,
+    "device_ms": 187.69
+   }
+  },
+  {
+   "cell": "single resumed 131072 round",
+   "off": {
+    "wall_ms": 180.78,
+    "device_ms": 188.74
+   },
+   "on": {
+    "wall_ms": 180.3,
+    "device_ms": 188.31
+   }
+  }
+ ],
+ "tests": [
+  "models/demos/deepseek_v41_flash_d_p/tests/perf/test_hw1_affinity.py"
+ ],
+ "written": "2026-12-06T23:11:15",
+ "report": "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/HW.1_report.md"
+}

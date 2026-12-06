@@ -1993,3 +1993,34 @@ in-program (L1 words and a program semaphore); no host table, no runtime arg cha
 - Per-chunk values (rule 20): none touched (timing harness only; positions shift as before, 64 x run mod 16).
 - Also fixed 3 repo_map paths (the iv1 test files) to full paths.
 - Re-run: `PYTHONPATH=$PWD python -m models.demos.common.bringup gate MS.1 --spec $BRINGUP_SPEC --check`.
+
+## HW.1 (perf, IV.1 fix 3): host thread placement vs the DS41-527 CPU windows
+- Mechanism found before coding (the live resident process, /proc/<pid>/task):
+  - tt-metal pins one dispatch worker per chip to one CPU each: 32 busy workers on CPUs 0-31 (utime 1000-1700 ticks each); 32 more pinned on 32-63 never run.
+  - The 24 engram pool threads, the chain thread, the engram worker and ~250 other threads float over 0-63 (Cpus_allowed 0-63).
+  - The host is an EPYC 9354P: 1 socket, 32 cores, SMT siblings c / c+32, 8 CCDs of 4 cores, each CCD with its own 32 MB L3.
+  - So a floating engram thread that lands on a busy worker's CPU shares it with that worker. The worker waits up to an EEVDF slice (3 ms on 6.8). Every mesh op waits for all 32 workers, and the main thread spins meanwhile (user CPU, 0 switches).
+  - That matches IV.1 3b: ops take ~3 ms instead of ~0.05, the main thread is on CPU at 3.79 GHz with no switches, and it happens only while the 24-thread lookups run.
+- Change: `ENGRAM_POOL_AFFINITY` = on / pool / off (call-time; tt/host_affinity.py; tt/csrc/engram_host.cpp `set_affinity` / `thread_ids`):
+  - BUSY = the CPUs of threads pinned to one CPU that have run (tt-metal's chip workers).
+  - MAIN = one CPU outside BUSY, its core's sibling not in the pool.
+  - POOL = the rest.
+  - `pool` places the engram threads on POOL. `on` also puts the dispatching thread on MAIN and moves every other multi-CPU thread to POOL. `off` = the committed path.
+  - Everything is read from the live process (rule 15); a 2x2 box gets MAIN 63, POOL 4-62 minus 31.
+- `HOST_HIDE_THREADS` is now read per chunk (model._hide_threads property; a test's assignment still wins), so the probe can switch 24 / 12 / 8 in one load.
+- Expected saving (before measuring): the stall runs (28 %, +10.7 ms a chunk) mostly gone, so about -3 ms a chunk on the b2b mean and the median's cluster flips gone. The steady median: 0..-1 ms. Device time: 0 (host only). lookup_pack median: equal or lower (the pool no longer competes with spinning workers).
+- Probe needs the held layers 0-20 (not 0-2): the windows land in layer calls 2 / 8 / 14 while layer 14's and the later engram jobs run, so a 0-2 subset has none. The resident model already holds 0-20 (0 loads).
+- Quick accuracy probe (host, no device): /tmp/hw1/acc_check.py. pack + tile bytes are identical under every mask and at 8 / 12 / 24 threads; thread placement touches no data.
+- Probe (resident, one load, held layers 0-20; `tests/perf/test_hw1_affinity.py`):
+  - Design: 131072, cases 4x2k / 8x1k / single, steady and resumed, 21 rounds, variants off / on / pool / t12 / t8 interleaved (seeded), 630 runs, 0 builds.
+  - Live check: the placement read busy = CPUs 0-31, main = 63, pool = 32-62; `on` moved ~230 threads; `off` restored them.
+  - Result: **no_gain**. `on` lowers pooled stalls 23.8 -> 15.1 %, but the paired median is +0.49 ms, lookup_pack 3.96 -> 4.84 ms, and the slow layer-call windows stay (39 vs 46 % of runs).
+  - 12 / 8 threads: +3.7 / +7.5 ms (DS41-532 / DS41-533).
+  - Probe record: results/probes/HW.1.json. Report: results/HW.1_report.md.
+- Gotchas:
+  - A wrapper test around test_iv1_interleave needs its own `@pytest.mark.timeout`: pytest-timeout's 300 s default killed the first submit.
+  - SCHED_IDLE / nice cannot be reverted (RLIMIT_NICE 0, DS41-534), so they cannot be A/B'd within one load.
+  - The per-run IV1 lines go to resident/logs/<id>.run0.log, not server.log.
+- No gate --check, accuracy suites or ladder were run (the probe said no_gain; owner order 2026-12-05). The orchestrator reverts the change.
+- Per-chunk values (rule 20): none. The placement is a per-process host setting, applied when the mode changes (a settings read and a compare per chunk); no device input or program changes.
+- Re-run: see results/HW.1_report.md "Re-run".

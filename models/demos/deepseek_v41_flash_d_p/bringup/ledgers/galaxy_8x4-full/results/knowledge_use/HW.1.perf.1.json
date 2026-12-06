@@ -1,0 +1,72 @@
+{
+ "used": [
+  {
+   "id": "DS41-527",
+   "how": "the target: its stall definition (q25 + 5 ms), its windows in layer calls 2 / 8 / 14 and its 'pool threads / pinning A/B' fix are what test_hw1_affinity measures",
+   "traced": true,
+   "cited": true
+  },
+  {
+   "id": "DS41-530",
+   "how": "judged interleaved over 21 rounds in seeded order, with the stall rate and paired differences, not ladder medians",
+   "traced": null,
+   "cited": false
+  },
+  {
+   "id": "DS41-413",
+   "how": "swept only below 24 threads (12 / 8): more than 24 was already measured not to pay",
+   "traced": true,
+   "cited": false
+  },
+  {
+   "id": "DS41-531",
+   "how": "reported q25 / mean / stall rate beside the medians, since the b2b median sits at a cluster edge",
+   "traced": null,
+   "cited": false
+  }
+ ],
+ "contradicted": [],
+ "missing": [
+  "tt-metal pins one dispatch worker per chip to one CPU (tt_metal/impl/threading/thread_pool.cpp set_worker_affinity; CPUs 0-31 on the Galaxy host) while every other model thread floats: no entry said where the host threads run",
+  "the engram jobs record no start / upload timestamps (only their durations and the main thread's wait), so a host window cannot be placed against an upload",
+  "the Galaxy host's CPU topology (EPYC 9354P, 32 cores, SMT c / c+32, 8 CCDs with 32 MB L3 each)"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "n/a",
+   "evidence": "host thread placement only; nothing padded or inflated"
+  }
+ ],
+ "cited_only": [
+  "DS41-532",
+  "DS41-533",
+  "DS41-534"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "HW.1",
+  "role": "perf",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-06T23:13:24",
+  "head": "fc0c8ba04d4",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/hooks.py",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/HW.1_report.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/HW.1.perf.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/probes/HW.1.json",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/hw1_tables.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_hw1_affinity.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_iv1_interleave.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/csrc/engram_host.cpp",
+   "models/demos/deepseek_v41_flash_d_p/tt/engram_host_cpp.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/host_affinity.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/model.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/settings.py"
+  ]
+ }
+}
