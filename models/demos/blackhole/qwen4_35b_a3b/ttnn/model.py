@@ -754,7 +754,11 @@ class GenerateResult:
             med = steady[len(steady) // 2]
             out.update(steady_steps=len(steady), steady_median_ms=round(med * 1e3, 3), steady_min_ms=round(steady[0] * 1e3, 3),
                        steady_host_median_ms=round(host[len(host) // 2] * 1e3, 3),
+                       steady_q1_ms=round(steady[len(steady) // 4] * 1e3, 3), steady_q3_ms=round(steady[(3 * len(steady)) // 4] * 1e3, 3),
                        tok_s_user_wall=round(1.0 / med, 2))  # fmt: skip
+            out["steady_walls_ms"] = [
+                round(x * 1e3, 3) for x in (s.wall_s for s in self.steps if s.traced)
+            ]  # in step order (the wall protocol pools them over processes)
         return out
 
 

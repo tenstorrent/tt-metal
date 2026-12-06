@@ -165,6 +165,8 @@ class GdnShard:
     as is (no to_memory_config); ``out_direct`` = gdn_step writes straight into the out-projection's activation shard;
     ``aux`` = placement of ring / taps (L1 is the b2-gdn final config)."""
 
+    packed_taps = None  # E1 (QWEN4_GDN_TAPS_PACKED): set in __init__; the class default keeps shards built without __init__ (host test fakes) on the plain taps
+
     def __init__(
         self,
         mesh,
@@ -198,6 +200,9 @@ class GdnShard:
         self.w_out = Lin(mesh, unit.host("gdn_out", chip if out_chip is None else out_chip), "bf8", nc=16, readers=2)
         taps = unit.torch("gdn_conv_taps", chip).bfloat16().reshape(4, D.QKV_WIDTH)
         self.taps = [up(taps[i].reshape(1, 1, 1, -1), ttnn.bfloat16, aux) for i in range(4)]
+        self.packed_taps = (
+            gs.pack_taps(self.taps) if gs.taps_packed_enabled() else None
+        )  # E1 (QWEN4_GDN_TAPS_PACKED=1, default off): once at load, never inside a trace capture; the original taps stay (prefill, other paths)
         dt = up(unit.torch("gdn_dt_bias", chip).float().reshape(1, 1, 1, -1), ttnn.float32)
         na = up(unit.torch("gdn_neg_exp_A", chip).float().reshape(1, 1, 1, -1), ttnn.float32)
         self.constants = gs.constant_tiles(mesh, dt, na)
@@ -303,6 +308,8 @@ class GdnShard:
             state_out is not None
         ):  # L-A (QWEN4_GDN_SNAPOUT): the new state goes to another tensor; the default call is unchanged
             rows_kw["recurrent_out"] = state_out
+        if self.packed_taps is not None:  # E1 (QWEN4_GDN_TAPS_PACKED)
+            rows_kw["packed_taps"] = self.packed_taps
         if in_row_base is not None:  # L-B (QWEN4_GDN_ROWBASE)
             rows_kw["in_row_base"] = in_row_base
         if out_row_base is not None:

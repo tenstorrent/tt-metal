@@ -197,7 +197,9 @@ def run_mtp_v2(a, mesh, prompts, ms=None, hooks=None):
     steady = [b - x for x, b in zip(stamps, stamps[1:])][4:]
     if opts.use_trace and steady:
         med = statistics.median(steady)
-        out.update(round_wall_median_ms=round(med * 1e3, 3), tok_s_user_wall=round(tpr / med, 2))
+        q = statistics.quantiles(steady, n=4, method="inclusive") if len(steady) > 1 else [med] * 3
+        out.update(round_wall_median_ms=round(med * 1e3, 3), tok_s_user_wall=round(tpr / med, 2), steady_rounds=len(steady),
+                   round_wall_q1_ms=round(q[0] * 1e3, 3), round_wall_q3_ms=round(q[2] * 1e3, 3), round_walls_ms=[round(x * 1e3, 3) for x in steady])  # fmt: skip
     if opts.use_trace and model._cm is not None:
         rnd, com, rnd_min, com_min = model.round_us(with_min=True)
         ms_tot = (rnd + com) / 1e3

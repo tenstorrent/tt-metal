@@ -466,6 +466,19 @@ def test_generate_teacher_forcing_and_dead_lanes():
         model.generate([[1]], 10**6)
 
 
+def test_timings_report_the_iqr_and_the_raw_walls():
+    """The wall protocol (D-141) pools the per-step walls of several processes: quartiles + the raw list, in step order, replayed steps only."""
+    from types import SimpleNamespace as NS
+
+    steps = [NS(wall_s=0.5, host_s=0.4, traced=False)] + [
+        NS(wall_s=(10 + i) * 1e-3, host_s=1e-3, traced=True) for i in (8, 0, 4, 2, 6, 1, 3, 5, 7)
+    ]
+    t = M.GenerateResult(tokens=[], steps=steps).timings()
+    assert t["steady_steps"] == 9 and t["steady_median_ms"] == 14.0
+    assert t["steady_q1_ms"] == 12.0 and t["steady_q3_ms"] == 16.0
+    assert t["steady_walls_ms"] == [18.0, 10.0, 14.0, 12.0, 16.0, 11.0, 13.0, 15.0, 17.0]
+
+
 # ------------------------------------------------------------------------------------------------ b5-hostgap levers
 def test_early_positions_written_once_behind_the_previous_step():
     model, log = make(split=True, trace=True, early_positions=True)
