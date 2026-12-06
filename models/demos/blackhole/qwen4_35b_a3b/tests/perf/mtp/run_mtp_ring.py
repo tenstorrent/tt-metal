@@ -384,6 +384,7 @@ def run_loop(mesh, a):
         row["ple_resident"] = resident
         row["loop_epoch_s"] = loop_t
         if steady:
+            row["wall_per_round_ms_min"] = round(min(steady) * 1e3, 3)
             row["wall_per_round_ms_p90_max"] = [
                 round(sorted(steady)[int(0.9 * len(steady))] * 1e3, 3),
                 round(max(steady) * 1e3, 3),
@@ -391,9 +392,10 @@ def run_loop(mesh, a):
         out.append(row)
         emit(**row)
     m.phase_s = None
-    rnd, com = m.round_us(reps=a.reps, windows=a.windows)
+    rnd, com, rnd_min, com_min = m.round_us(reps=a.reps, windows=a.windows, with_min=True)
     tot = (rnd + com) / 1e3
     emit(ev="loop_replay_only", dead_rows=m.v2.dead_rows, live=B, layers=a.layers, round_us=round(rnd, 1), commit_us=round(com, 1), total_ms=round(tot, 3),
+         total_ms_min=round((rnd_min + com_min) / 1e3, 3),
          tok_s_user_at_batch_acceptance={r["batch"]: round(r["tokens_per_round_per_user"] / tot * 1e3, 2) for r in out})  # fmt: skip
     m.close()
 
