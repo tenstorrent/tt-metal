@@ -65,6 +65,7 @@ PDD = MODEL == "q7a"
 REFINE = 3
 OLD_EROS_2P = {"MINIMAX_H3_LOWRES_SCALE": "2/3", "MINIMAX_H3_LOWRES_UPSCALE": "learned", "MINIMAX_H3_REFINE_STEPS": "1",
                "MINIMAX_H3_REFINE_DENOISE": "0.1"}  # fmt: skip
+OLD_EROS_LOW = {"MINIMAX_H3_LOWRES_STEPS": "3", "MINIMAX_H3_LOWRES_SCALE": "2/3", "MINIMAX_H3_LOWRES_UPSCALE": "learned"}  # fmt: skip
 TWO_PASS = {"MINIMAX_H3_SAMPLER": "lcm", "MINIMAX_H3_LOWRES_STEPS": "4", "MINIMAX_H3_LOWRES_SCALE": "2/3",
             "MINIMAX_H3_LOWRES_UPSCALE": "learned", "MINIMAX_H3_REFINE_STEPS": str(REFINE)}  # fmt: skip
 # arm: (forwards asked, request switches, forwards that run, noise draws, PDD node or nodes the refine forwards start from)
@@ -94,9 +95,17 @@ ARMS = {
     "a31": (3, {**OLD_EROS_2P, "MINIMAX_H3_LOWRES_STEPS": "3"}, 4, 2, None),
     "b41": (4, {**OLD_EROS_2P, "MINIMAX_H3_LOWRES_STEPS": "4"}, 5, 2, None),
     "tx": (4, {"MINIMAX_H3_PROMPT_KEYFRAMES": "0"}, 4, 1, None),
+    # the coordinator's arms of 21:55 PST 12-05. a31t: a31 with the prompt as text alone. f24: served's 4-forward
+    # request with a low-res first stage of 3 and no refine pass: 3 small forwards on the file's nodes 0, 8, 16 (the
+    # third fuses to clean), the learned upscale, re-noise to node 24 (sigma 0.799) with the request's own
+    # full-size noise, one full-size forward 24 -> 32. f24t: f24 with the prompt as text alone.
+    "a31t": (3, {**OLD_EROS_2P, "MINIMAX_H3_LOWRES_STEPS": "3", "MINIMAX_H3_PROMPT_KEYFRAMES": "0"}, 4, 2, None),
+    "f24": (4, OLD_EROS_LOW, 4, 1, None),
+    "f24t": (4, {**OLD_EROS_LOW, "MINIMAX_H3_PROMPT_KEYFRAMES": "0"}, 4, 1, None),
 }
-TWO = {"2p4": ("v1t", "v1tb"), "a31": ("q7a",), "b41": ("q7a",)}  # two-pass arms and the labels that load the upscaler
-OLD_EROS_ENV = ("a31", "b41", "tx")  # the old-Eros arms that set request switches
+TWO = {"2p4": ("v1t", "v1tb"), "a31": ("q7a",), "b41": ("q7a",), "a31t": ("q7a",)}  # two-pass arms and the labels that load the upscaler
+LOW = {"f24": ("q7a",), "f24t": ("q7a",)}  # arms with a low-res first stage and no refine pass (the upscaler is loaded)
+OLD_EROS_ENV = ("a31", "b41", "tx", "a31t", "f24", "f24t")  # the old-Eros arms that set request switches
 # main-pass nodes of the file's 32-interval grid for the re-grid arms (served: 0, 8, 16, 24, 32)
 MAIN = {"g31": [0, 12, 24, 31, 32], "g30": [0, 12, 24, 30, 32], "g16": [0, 8, 16, 31, 32], "g24": [0, 8, 24, 31, 32]}
 TREE_4X8 = (18944, 20224, 21760, 23296, 25088, 26880, 28928, 31232, 33536, 36096, 38912, 41984, 45312, 48896, 52736,
@@ -174,6 +183,7 @@ def clip_of(token):
     assert not PDD or not env or arm in OLD_EROS_ENV, f"{token}: not an arm for a PDD file"
     assert (arm in OLD_EROS_ENV) <= PDD, f"{token}: an old-Eros arm"
     assert arm not in TWO or LABEL in TWO[arm], f"{token}: the two-pass arm runs under {TWO.get(arm)} (the upscaler is a load switch)"
+    assert arm not in LOW or LABEL in LOW[arm], f"{token}: the low-res arm runs under {LOW.get(arm)} (the upscaler is a load switch)"
     fr = os.environ["T1388_FRAMES"]
     return {"name": f"{LABEL}-{token}", "token": token, "case": case, "dur": 10, "kind": "first+last",
             "frames": policy.get_num_frames(10), "forwards": forwards, "env": dict(env), "ran": ran, "draws": draws,
@@ -198,7 +208,7 @@ def test_t1388(mesh_device):
     for k in LOAD_KEYS:
         assert k in os.environ, f"load switch {k} is not set"
     assert os.environ.get("H3_SOL_ATTN") == "0", "serving loads these modes with H3_SOL_ATTN=0"
-    two_pass = any(c["arm"] in TWO for c, _ in clips)
+    two_pass = any(c["arm"] in TWO or c["arm"] in LOW for c, _ in clips)
     if two_pass:
         assert Path(os.environ["MINIMAX_H3_LOWRES_UPSCALER"]).exists(), "no upscaler file"
     switches = {k: v for k, v in sorted(os.environ.items()) if k.startswith(("MINIMAX_H3_", "H3_", "LTX_", "T1388_", "TT_DIT_"))}
@@ -381,7 +391,7 @@ def test_t1388(mesh_device):
                         "why": "case ex4's %s.jpg of the chat's mode_matrix_inputs, fitted to 1344x768" % k.replace("_image", "").replace("image", "first")}  # fmt: skip
             keys[k] = Image.open(f).convert("RGB")
         env = {**({} if PDD else {"MINIMAX_H3_LOWRES_STEPS": "0"}), **c["env"]}
-        two, ran_forwards = c["arm"] in TWO, c["ran"]
+        two, lowonly, ran_forwards = c["arm"] in TWO, c["arm"] in LOW, c["ran"]
         for k in REQUEST_KEYS:
             os.environ.pop(k, None)
         os.environ.update(env)
@@ -402,6 +412,8 @@ def test_t1388(mesh_device):
             end = time.perf_counter()
             logger.remove(sink)
             state["node"] = state["main"] = None
+            if PDD and pipeline._pdd_active is not None:  # the nodes of the request's last stage
+                req["pdd_nodes_last_stage"] = {m: [int(x) for x in v] for m, v in pipeline._pdd_active[0].items()}
             for k in REQUEST_KEYS:
                 os.environ.pop(k, None)
             if PDD:  # serving's load value, back after an arm that set it for its clip
@@ -444,13 +456,18 @@ def test_t1388(mesh_device):
         if two and (not low or int(low.group(1)) != forwards or not any("learned latent upscale" in x for x in lines)
                     or not any("refine pass" in x for x in lines)):
             warnings.append("the log does not show the low-res stage, the learned upscale and the refine pass")
-        if not two and low:
+        if lowonly and (not low or (int(low.group(1)), int(low.group(2))) != (int(env["MINIMAX_H3_LOWRES_STEPS"]), forwards)
+                        or not any("learned latent upscale" in x for x in lines) or any("refine pass" in x for x in lines)):
+            warnings.append("the log does not show the low-res stage of the arm, the learned upscale and no refine pass")
+        if lowonly and req.get("pdd_nodes_last_stage", {}).get("video") != [24, 32]:
+            warnings.append(f"the full-size forward's nodes: {req.get('pdd_nodes_last_stage')}")
+        if not two and not lowonly and low:
             warnings.append("a low-res stage ran in the one-pass clip")
         if len(req.get("noise_sha256", [])) != c["draws"]:
             warnings.append(f"{len(req.get('noise_sha256', []))} noise draws")
         if (env.get("MINIMAX_H3_SAMPLER") == "lcm") != any("sampler: lcm" in x for x in lines):
             warnings.append("the log's sampler line does not match the arm")
-        if (c["arm"] == "tx") != any("text-only prompt" in x for x in lines):
+        if (env.get("MINIMAX_H3_PROMPT_KEYFRAMES") == "0") != any("text-only prompt" in x for x in lines):
             warnings.append("the log's text-only prompt line does not match the arm")
         if two and PDD and req.get("refine_pdd_nodes_ran", {}).get("video") != [31, 32]:
             warnings.append(f"the refine forward's nodes: {req.get('refine_pdd_nodes_ran')}")
@@ -489,7 +506,7 @@ def test_t1388(mesh_device):
 
     def need_of(c):  # warm forwards about 2 s each; a process's first clip, an arm's first clip and new shapes cost more
         cold = (0.0 if ran or errors else 45.0) + (0.0 if warmed.get(c["arm"]) else 12.0)
-        if c["arm"] in TWO and not any(warmed.get(a) for a in TWO):
+        if c["arm"] in (*TWO, *LOW) and not any(warmed.get(a) for a in (*TWO, *LOW)):
             cold += 70.0  # the small shape's programs and traces, the upscaler's, the refine forward's
         if LABEL in ("v1tm", "q7ah") and not ran:
             cold += 60.0  # matmul programs this build's cache may not hold

@@ -11,6 +11,9 @@
 #                (OFF_ENV): MINIMAX_H3_LOWRES_STEPS=0 and H3_SOL_ATTN=0, plus the learned upscaler's file (a load
 #                switch); its DiT cache leaf is serving's, linked read only. Arms: a31 (3 small + 1 full), b41 (4 small
 #                + 1 full), tx (served's one pass, MINIMAX_H3_PROMPT_KEYFRAMES=0), sv (as served)
+#                and, from RULE-2P.txt's addition of 12-05 22:08 PST: a31t (a31 with MINIMAX_H3_PROMPT_KEYFRAMES=0),
+#                f24 (served's request with 3 small forwards and the learned upscale, the last forward at full
+#                size from the file's node 24, no refine pass) and f24t (f24 with MINIMAX_H3_PROMPT_KEYFRAMES=0)
 #          v1t   ErosMax, /home/sulphur/models/v1/v1t.safetensors, with serving's load switches for h3-10eros-max:
 #                H3_SOL_ATTN=0 and BASE_MATMUL_ENV, plus the upscaler's file; arm 2p4 (4 small + 3 full, LCM) on the head
 #          v1tb  the same on ltx-rt 2e9396fa9340: the clip the head's must equal by hash
