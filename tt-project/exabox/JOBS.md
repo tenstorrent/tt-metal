@@ -293,8 +293,10 @@ bh-glx-120-a07u08 first while it is idle or runs a job of ours: it takes our CPU
 | 259312 | bh-glx-110-a02u14 | bh_sc36_6 | cpu | 12-05 22:04:28 PST | 12-05 22:33:48 PST | FAILED rc=75 | t1388 scoring 36 clips |
 | 259324 | bh-glx-110-a08u14 | bh_110a_sc16 | cpu | 12-05 22:24:23 PST | 12-05 22:47:36 PST | COMPLETED rc=0 | t1380 scoring 3 clips |
 | 259326 | bh-glx-110-a08u14 | bh_110a_sc16 | cpu | 12-05 22:47:37 PST | - | RUNNING exit=0:0 | t1380 scoring 5 clips |
-| 259327 | bh-glx-110-a02u14 | bh_sc36_6 | cpu | 12-05 22:33:48 PST | - | RUNNING exit=0:0 | t1388 scoring 3 clips |
-| 259328 | bh-glx-110-a02u14 | bh_sc36_6 | cpu | never started | - | PENDING exit=0:0 | t1380 scoring 5 clips |
+| 259327 | bh-glx-110-a02u14 | bh_sc36_6 | cpu | 12-05 22:33:48 PST | 12-05 22:56:56 PST | COMPLETED rc=0 | t1388 scoring 3 clips |
+| 259328 | bh-glx-110-a02u14 | bh_sc36_6 | cpu | 12-05 22:56:56 PST | - | RUNNING exit=0:0 | t1380 scoring 5 clips |
 | 259329 | bh-glx-110-a08u14 | bh_110a_sc16 | cpu | never started | - | PENDING exit=0:0 | t1388 scoring 12 clips |
 | 259413 | bh-glx-110-a02u14 | bh_sc36_6 | cpu | never started | - | PENDING exit=0:0 | t1388 scoring 3 clips |
 | 259416 | bh-glx-110-a08u14 | bh_110a_sc16 | cpu | never started | - | PENDING exit=0:0 | t1388 scoring 3 clips |
+| 259420 | bh-glx-110-a08u14 | bh_110a_sc16 | cpu | never started | - | PENDING exit=0:0 | t1388 scoring 18 clips |
+| 259421 | bh-glx-110-a02u14 | bh_sc36_6 | cpu | never started | - | PENDING exit=0:0 | t1388 scoring 3 clips |
