@@ -1,0 +1,23 @@
+2026-11-29 03:00:55.991 | WARNING  | tt_py_test_utils_common.aiclk_control:_set_telemetry_interval:178 - VF sweep: pyluwen is not installed, telemetry stays at the firmware default (100 ms); readbacks are slower
+2026-11-29 03:00:55.991 | INFO     | tt_py_test_utils_common.op_test_base:run_op_test:527 - VF sweep: AICLK [800, 1350] MHz x VDD offsets [0, 25, 50] mV, 100 iterations each (600 in total), determinism check every 50
+2026-11-29 03:02:08.596 | INFO     | tt_py_test_utils_common.op_test_base:_set_sweep_clock:564 - VF sweep: reference outputs: AICLK forced to 800 MHz, telemetry AICLK [800] MHz on all 1 devices, VCORE 725-725 mV
+2026-11-29 03:02:23.102 | INFO     | tt_py_test_utils_common.op_test_base:_set_sweep_clock:564 - VF sweep: step 1/6 (iterations 0-99): AICLK forced to 800 MHz, telemetry AICLK [800] MHz on all 1 devices, VCORE 724-724 mV
+2026-11-29 03:02:30.313 | INFO     | tt_py_test_utils_common.aiclk_control:set_vdd:407 - VF sweep: VCORE setpoint corrected for the telemetry offset: device 0 749 -> 735 mV (read 763 mV)
+2026-11-29 03:02:30.715 | INFO     | tt_py_test_utils_common.op_test_base:_set_sweep_vdd:575 - VF sweep: step 2/6 (iterations 100-199): VDD forced to firmware VCORE +25 mV (targets 749-749 mV), VCORE readback 750-750 mV
+2026-11-29 03:02:38.004 | INFO     | tt_py_test_utils_common.aiclk_control:set_vdd:407 - VF sweep: VCORE setpoint corrected for the telemetry offset: device 0 774 -> 761 mV (read 787 mV)
+2026-11-29 03:02:38.407 | INFO     | tt_py_test_utils_common.op_test_base:_set_sweep_vdd:575 - VF sweep: step 3/6 (iterations 200-299): VDD forced to firmware VCORE +50 mV (targets 774-774 mV), VCORE readback 775-775 mV
+2026-11-29 03:02:46.112 | INFO     | tt_py_test_utils_common.op_test_base:_set_sweep_clock:564 - VF sweep: step 4/6 (iterations 300-399): AICLK forced to 1350 MHz, telemetry AICLK [1350] MHz on all 1 devices, VCORE 821-821 mV
+2026-11-29 03:02:51.299 | INFO     | tt_py_test_utils_common.aiclk_control:set_vdd:407 - VF sweep: VCORE setpoint corrected for the telemetry offset: device 0 846 -> 835 mV (read 857 mV)
+2026-11-29 03:02:51.701 | INFO     | tt_py_test_utils_common.op_test_base:_set_sweep_vdd:575 - VF sweep: step 5/6 (iterations 400-499): VDD forced to firmware VCORE +25 mV (targets 846-846 mV), VCORE readback 845-845 mV
+2026-11-29 03:02:56.813 | INFO     | tt_py_test_utils_common.aiclk_control:set_vdd:407 - VF sweep: VCORE setpoint corrected for the telemetry offset: device 0 871 -> 860 mV (read 882 mV)
+2026-11-29 03:02:57.215 | INFO     | tt_py_test_utils_common.op_test_base:_set_sweep_vdd:575 - VF sweep: step 6/6 (iterations 500-599): VDD forced to firmware VCORE +50 mV (targets 871-871 mV), VCORE readback 870-870 mV
+2026-11-29 03:03:02.048 | INFO     | tt_py_test_utils_common.op_test_base:_log_sweep_summary:839 - VF sweep summary. VCORE set = idle readback after the clock / VDD was set (+0 = firmware voltage); during step = min/median/max over every telemetry update of the step, workload and host-side checks alike (the minimum VCORE and maximum TDC / temperature are the loaded values):
+  AICLK   800 MHz VDD +  0 mV dev 0 | ND 0/2 [0%-66%] | VCORE set 724 mV | during step VCORE 690/692/725 mV, temp 29.4/39.1/40.9 C, TDC 27/190/198 A, TDP 19/132/139 W | 68 updates, clock held in 68
+  AICLK   800 MHz VDD + 25 mV dev 0 | ND 0/2 [0%-66%] | VCORE set 750 mV | during step VCORE 714/715/750 mV, temp 31.6/41.7/43.2 C, TDC 30/200/206 A, TDP 22/143/148 W | 68 updates, clock held in 68
+  AICLK   800 MHz VDD + 50 mV dev 0 | ND 0/2 [0%-66%] | VCORE set 775 mV | during step VCORE 738/740/775 mV, temp 33.3/44.1/45.6 C, TDC 31/208/216 A, TDP 24/154/161 W | 68 updates, clock held in 68
+  AICLK  1350 MHz VDD +  0 mV dev 0 | ND 0/2 [0%-66%] | VCORE set 821 mV | during step VCORE 755/760/821 mV, temp 35.5/51.9/57.0 C, TDC 43/308/365 A, TDP 35/232/281 W | 48 updates, clock held in 48 | FW would throttle (tdp x31)
+  AICLK  1350 MHz VDD + 25 mV dev 0 | ND 0/2 [0%-66%] | VCORE set 845 mV | during step VCORE 777/781/846 mV, temp 37.8/55.9/60.7 C, TDC 46/372/380 A, TDP 38/289/303 W | 47 updates, clock held in 47 | FW would throttle (tdp x33)
+  AICLK  1350 MHz VDD + 50 mV dev 0 | ND 0/2 [0%-66%] | VCORE set 870 mV | during step VCORE 800/813/870 mV, temp 39.8/58.6/64.4 C, TDC 49/388/401 A, TDP 42/312/335 W | 48 updates, clock held in 48 | FW would throttle (tdp x32)
+VF sweep result, worst device per point (k/n failed checks [95 % interval]):
+2026-11-29 03:03:03.105 | INFO     | tt_py_test_utils_common.op_test_base:run_op_test:550 - VF sweep: released the forced AICLK and VDD on devices [0]
+======================== 1 passed in 132.88s (0:02:12) =========================

@@ -29,6 +29,7 @@
 #include <optional>
 #include <unordered_set>
 #include <vector>
+#include <map>
 #include <fmt/format.h>
 
 #include "tt_metal/fabric/builder/fabric_static_sized_channels_allocator.hpp"
@@ -116,7 +117,7 @@ void validate_router_config(tt::ARCH arch, const std::unordered_map<std::string,
             (is_2d && arg("VC2_USES_COUNTER_CREDITS") != 0 &&
              (vc2_forwards || (vc2_sender_channels == 1 && arg("DISABLE_RX_CH2_FORWARDING") != 0))),
         "VC2 is supported as neighbour exchange on 2D routers, or forwarding on inter-domain fabrics");
-    TT_FATAL(!vc2_forwards || (!has_vc1 && !udm_mode && !tensix_mux_mode), "VC2 forwards on single-mesh fabrics only");
+    TT_FATAL(!vc2_forwards || (!udm_mode && !tensix_mux_mode), "VC2 forwards on fabrics without UDM or the mux");
     TT_FATAL(
         arg("ENABLE_FIRST_LEVEL_ACK_VC1") == 0 && arg("ENABLE_FIRST_LEVEL_ACK_VC2") == 0,
         "first-level acks on VC1 / VC2 are not supported");
@@ -141,6 +142,100 @@ void validate_router_config(tt::ARCH arch, const std::unordered_map<std::string,
     TT_FATAL(
         local_tensix_connections == 0 || tensix_mux_mode || udm_mode,
         "local Tensix connections are supported in mux mode and UDM only");
+}
+
+// No two credit or bookkeeping regions of a router may overlap, nor the far receivers it writes into, nor two roles
+// share a stream register (the pinned dual-use ids in fabric_stream_assignment.hpp excepted). Channel buffers: the
+// graph's.
+void validate_router_resources(
+    const std::unordered_map<std::string, uint32_t>& named_args,
+    const RouterChannelLayout& peer_layout,
+    const FabricEriscDatamoverConfig& config,
+    const FabricNodeId& node,
+    uint32_t eth_chan) {
+    const size_t slot_bytes = named_args.at("CHANNEL_BUFFER_SIZE");
+    struct Region {
+        std::string name;
+        size_t begin, end;
+    };
+    const auto overlaps = [&](std::vector<Region> regions, const char* what) {
+        std::sort(regions.begin(), regions.end(), [](const auto& a, const auto& b) { return a.begin < b.begin; });
+        for (size_t i = 1; i < regions.size(); ++i) {
+            TT_FATAL(
+                regions[i].begin >= regions[i - 1].end,
+                "router {} chan {}: {} {} [{:#x}, {:#x}) overlaps {} [{:#x}, {:#x})",
+                node,
+                eth_chan,
+                what,
+                regions[i].name,
+                regions[i].begin,
+                regions[i].end,
+                regions[i - 1].name,
+                regions[i - 1].begin,
+                regions[i - 1].end);
+        }
+    };
+    std::vector<Region> local;
+    // each counter array is sized by the router config (by topology), so take its stride from the config
+    const size_t counters = config.to_sender_channel_remote_completion_counters_base_addr -
+                            config.to_sender_channel_remote_ack_counters_base_addr;
+    for (const char* name :
+         {"TO_SENDER_REMOTE_ACK_COUNTERS_BASE_ADDR",
+          "TO_SENDER_REMOTE_COMPLETION_COUNTERS_BASE_ADDR",
+          "LOCAL_RECEIVER_ACK_COUNTERS_BASE_ADDR",
+          "LOCAL_RECEIVER_COMPLETION_COUNTERS_BASE_ADDR"}) {
+        local.push_back({name, named_args.at(name), named_args.at(name) + counters});
+    }
+    for (const char* name :
+         {"HANDSHAKE_ADDR",
+          "TERMINATION_SIGNAL_ADDR",
+          "EDM_LOCAL_SYNC_PTR_ADDR",
+          "EDM_STATUS_PTR_ADDR",
+          "EDM_LOCAL_TENSIX_SYNC_PTR_ADDR",
+          "NOTIFY_WORKER_OF_READ_COUNTER_UPDATE_SRC_ADDR"}) {
+        if (const auto it = named_args.find(name); it != named_args.end() && it->second != 0) {
+            local.push_back({name, it->second, it->second + FabricEriscDatamoverConfig::field_size});
+        }
+    }
+    if (config.inter_domain_ctrl_address != 0) {
+        local.push_back(
+            {"inter-domain control",
+             config.inter_domain_ctrl_address,
+             config.inter_domain_ctrl_address + sizeof(InterDomainRouterControl)});
+    }
+    local.push_back(
+        {"sender bookkeeping", config.sender_channels_bookkeeping_start, config.sender_channels_bookkeeping_end});
+    overlaps(std::move(local), "L1");
+    std::vector<Region> far;
+    for (size_t vc = 0; vc < builder_config::MAX_NUM_VCS; ++vc) {
+        for (size_t c = 0; c < peer_layout.receivers[vc].size(); ++c) {
+            const auto& r = peer_layout.receivers[vc][c];
+            if (r.num_slots != 0) {
+                far.push_back(
+                    {fmt::format("far vc{} receiver {}", vc, c),
+                     r.base_address,
+                     r.base_address + r.num_slots * slot_bytes});
+            }
+        }
+    }
+    overlaps(std::move(far), "far L1");
+    std::map<uint32_t, std::vector<std::string>> streams;
+    for (const auto& [name, id] : named_args) {
+        if (name.ends_with("_STREAM_ID") && id < StreamRegAssignments::num_eth_stream_registers) {
+            streams[id].push_back(name);
+        }
+    }
+    for (auto& [id, names] : streams) {
+        std::sort(names.begin(), names.end());
+        TT_FATAL(
+            names.size() == 1 || id == StreamRegAssignments::Scratch::eth_retrain_link_sync_stream_id ||
+                id == StreamRegAssignments::Scratch::multi_risc_teardown_sync_stream_id,
+            "router {} chan {}: stream register {} serves {}",
+            node,
+            eth_chan,
+            id,
+            names);
+    }
 }
 
 // Returns true when fabric 2-ERISC should be considered enabled for builders.
@@ -282,8 +377,11 @@ FabricEriscDatamoverConfig::FabricEriscDatamoverConfig(const FabricContext& fabr
     const bool is_2D_routing = is_2D_topology(topology);
     // Allocate L1 addresses for global max sender channels so layout is stable across all configs
     uint32_t num_sender_channels =
-        is_2D_routing ? builder_config::num_max_sender_channels : builder_config::get_sender_channel_count(false);
-    uint32_t num_downstream_edms = builder_config::get_downstream_edm_count(is_2D_routing);
+        is_2D_routing ? builder_config::get_max_sender_channel_count(rtoptions.get_fabric_inter_domain())
+                      : builder_config::get_sender_channel_count(false);
+    // VC2 forwards exactly when inter-domain is on (FabricBuilderContext)
+    uint32_t num_downstream_edms =
+        builder_config::get_downstream_edm_count(is_2D_routing, rtoptions.get_fabric_inter_domain());
     // Global
     size_t next_l1_addr = erisc_l1_unreserved_base;
 
@@ -875,6 +973,8 @@ FabricEriscDatamoverBuilder::FabricEriscDatamoverBuilder(
     if (graph_inputs != nullptr) {
         inter_domain_ = graph_inputs->inter_domain;
         on_domain_edge_ = graph_inputs->on_domain_edge;
+        vc2_domain_ = graph_inputs->vc2_domain;
+        link_peer_ = graph_inputs->link_peer;
     }
 
     TT_FATAL(
@@ -1033,6 +1133,8 @@ MasterRouterCandidate FabricEriscDatamoverBuilder::describe_master_router_candid
 FabricEriscDatamoverBuilder::CompileTimeArgs FabricEriscDatamoverBuilder::get_compile_time_args(
     uint32_t risc_id) const {
     TT_ASSERT(inter_domain_ || this->local_fabric_node_id != this->peer_fabric_node_id);
+    const uint32_t max_sender_channels = builder_config::get_max_sender_channel_count(
+        fabric_context_.get_builder_context().get_intermesh_vc_config().vc2_forwards);
 
     // Tie break policy for selecting the handshake master:
     // 1. If both nodes are on the same mesh, compare chip_ids
@@ -1112,7 +1214,9 @@ FabricEriscDatamoverBuilder::CompileTimeArgs FabricEriscDatamoverBuilder::get_co
     PeerLayout peer = NullPeerLayout{};
     if (!inter_domain_) {
         const auto [link_peer_node, link_peer_chan] =
-            control_plane.get_connected_mesh_chip_chan_ids(this->local_fabric_node_id, this->my_eth_channel);
+            link_peer_
+                ? *link_peer_
+                : control_plane.get_connected_mesh_chip_chan_ids(this->local_fabric_node_id, this->my_eth_channel);
         peer = fabric_context.get_builder_context().get_peer_router_channel_layout(link_peer_node, link_peer_chan);
     }
     const RouterChannelLayout peer_layout =
@@ -1141,6 +1245,20 @@ FabricEriscDatamoverBuilder::CompileTimeArgs FabricEriscDatamoverBuilder::get_co
         vc2_forwards ? this->receiver_channel_to_downstream_adapter->get_downstream_edm_count_for_vc(2) : 0;
     const uint32_t vc2_downstream_edm_size = std::max<uint32_t>(
         1, std::bit_width(this->receiver_channel_to_downstream_adapter->get_downstream_edm_mask_for_vc(2)));
+    // The kernel takes the downstream teardown semaphores in VC order (VC0's, then VC1's, then VC2's): one past the
+    // allocated ones is an unwritten -1, and zeroing it hangs the router at init
+    const uint32_t num_teardown_semaphores = builder_config::get_downstream_edm_count(
+        fabric_context.is_2D_routing_enabled(),
+        fabric_context.get_builder_context().get_intermesh_vc_config().vc2_forwards);
+    TT_FATAL(
+        num_vc0_downstream_edms + num_vc1_downstream_edms + num_vc2_downstream_edms <= num_teardown_semaphores,
+        "Router on eth channel {} has {} + {} + {} downstream routers (VC0 + VC1 + VC2), more than the {} teardown "
+        "semaphores",
+        this->my_eth_channel,
+        num_vc0_downstream_edms,
+        num_vc1_downstream_edms,
+        num_vc2_downstream_edms,
+        num_teardown_semaphores);
 
     auto actual_sender_channels_vc0 = actual_sender_channels_per_vc_.has_value()
                                           ? actual_sender_channels_per_vc_.value()[0]
@@ -1164,7 +1282,8 @@ FabricEriscDatamoverBuilder::CompileTimeArgs FabricEriscDatamoverBuilder::get_co
     auto is_worker_channel = [&](size_t channel_id) -> bool {
         const size_t vc2_first = actual_sender_channels_vc0 + actual_sender_channels_vc1;
         return channel_id == get_worker_connected_sender_channel() || is_host_rdma_channel(channel_id) ||
-               (actual_sender_channels_vc2 > 0 && channel_id == vc2_first);
+               (actual_sender_channels_vc2 > 0 && channel_id == vc2_first &&
+                !fabric_context.get_builder_context().get_intermesh_vc_config().vc2_forwards);
     };
     auto should_force_internal_sender_skip = [&](size_t channel_id) -> bool {
         if (channel_id >= num_sender_channels || channel_trimming_overrides_.has_value()) {
@@ -1209,8 +1328,9 @@ FabricEriscDatamoverBuilder::CompileTimeArgs FabricEriscDatamoverBuilder::get_co
         vc0_trim_fast_path_usable && vc0_trim_fast_path_info_->terminal_or_source_only;
     const bool base_enable_deadlock_avoidance =
         !this->is_inter_mesh && fabric_context.need_deadlock_avoidance_support(control_plane, this->local_fabric_node_id, this->direction_);
-    const bool final_enable_deadlock_avoidance =
-        base_enable_deadlock_avoidance && !vc0_is_terminal_or_source_only_after_trim;
+    const bool vc1_forwards = actual_sender_channels_vc1 > 0;
+    const bool final_enable_deadlock_avoidance = deadlock_avoidance_after_trim(
+        base_enable_deadlock_avoidance, vc0_is_terminal_or_source_only_after_trim, vc1_forwards);
     const bool final_enable_first_level_ack_vc0 = final_enable_deadlock_avoidance;
     TT_FATAL(
         !(this->udm_mode && final_enable_deadlock_avoidance),
@@ -1219,53 +1339,39 @@ FabricEriscDatamoverBuilder::CompileTimeArgs FabricEriscDatamoverBuilder::get_co
         this->local_fabric_node_id,
         this->my_eth_channel);
 
-    // Bubble flow control requires the downstream receiver to hold at least two slots: an injection
-    // channel only sends when it sees that many free, so a single-slot receiver stalls it forever.
-    // Nothing in the allocator guarantees this -- its smallest buffer-slot option gives one slot -- so
-    // check it per VC, and only where bubble flow control is actually enabled.
-    // The same far receiver's depth sets the free slots this router's injection channels send with.
-    uint32_t bubble_flow_control_injection_min_free_slots = 0;
+    // Bubble flow control, per VC: each VC's injection threshold comes from its own far receiver.
+    std::array<uint32_t, builder_config::MAX_NUM_VCS> bubble_flow_control_injection_min_free_slots{};
+    const bool inter_domain_fabric = fabric_context.get_builder_context().get_intermesh_vc_config().inter_domain;
     if (final_enable_deadlock_avoidance) {
-        constexpr uint32_t k_bfc_protected_receiver_min_slots =
-            builder_config::bubble_flow_control_protected_receiver_min_slots;
-        constexpr size_t k_bfc_vc = 0;  // v1 enables bubble flow control on VC0 only
-        static_assert(
-            builder_config::bubble_flow_control_enabled_on_vc(k_bfc_vc),
-            "The protected-receiver slot check must inspect a VC that actually runs bubble flow control");
         constexpr size_t k_receiver_channel = 0;
-        const size_t remote_slots = peer_layout.receivers[k_bfc_vc].at(k_receiver_channel).num_slots;
-        TT_FATAL(
-            remote_slots >= k_bfc_protected_receiver_min_slots,
-            "Bubble flow control is enabled on VC{} but its downstream receiver has only {} buffer slot(s); at least "
-            "{} are required or injection channels can never send. The channel allocator selected a buffer-slot "
-            "option too small for this configuration, so either the available channel buffering must grow or bubble "
-            "flow control must not be enabled here.",
-            k_bfc_vc,
-            remote_slots,
-            k_bfc_protected_receiver_min_slots);
-        bubble_flow_control_injection_min_free_slots = builder_config::bubble_flow_control_injection_min_free_slots(
-            static_cast<uint32_t>(remote_slots), config.arch);
-        log_debug(
-            tt::LogFabric,
-            "Fabric node {}, Ethernet channel {}: bubble flow control injection sends with {} of {} far VC{} "
-            "receiver slots free",
-            this->local_fabric_node_id,
-            this->my_eth_channel,
-            bubble_flow_control_injection_min_free_slots,
-            remote_slots,
-            k_bfc_vc);
+        for (size_t vc = 0; vc < builder_config::MAX_NUM_VCS; ++vc) {
+            if (!builder_config::bubble_flow_control_enabled_on_vc(vc, inter_domain_fabric) ||
+                peer_layout.receivers[vc].empty()) {
+                continue;
+            }
+            const size_t remote_slots = peer_layout.receivers[vc].at(k_receiver_channel).num_slots;
+            TT_FATAL(
+                remote_slots >= builder_config::bubble_flow_control_protected_receiver_min_slots,
+                "Bubble flow control is enabled on VC{} but its downstream receiver has only {} buffer slot(s); at "
+                "least {} are required or injection channels can never send.",
+                vc,
+                remote_slots,
+                builder_config::bubble_flow_control_protected_receiver_min_slots);
+            bubble_flow_control_injection_min_free_slots[vc] =
+                builder_config::bubble_flow_control_injection_min_free_slots(
+                    static_cast<uint32_t>(remote_slots), config.arch);
+        }
     }
     // Preserve the existing explicit single-sender behavior, allow the same
     // fast path when trimming collapses a wider VC0 router to the worker-only
     // shape, and optionally enable a terminal-only speedy receiver when the
     // host has already proven that the exact peer on this link is the
     // matching worker-only source router.
-    const bool enable_speedy_vc0 =
-        !express_routing_enabled &&
-        vc0_speedy_path_enabled(
-            actual_sender_channels_vc0,
-            base_enable_deadlock_avoidance,
-            vc0_trim_fast_path_info_.value_or(Vc0TrimFastPathInfo{}));
+    const bool enable_speedy_vc0 = !express_routing_enabled && !final_enable_deadlock_avoidance &&
+                                   vc0_speedy_path_enabled(
+                                       actual_sender_channels_vc0,
+                                       base_enable_deadlock_avoidance,
+                                       vc0_trim_fast_path_info_.value_or(Vc0TrimFastPathInfo{}));
 
     // ===== Build named compile-time args (all non-pool/channel-mapping args) =====
     std::unordered_map<std::string, uint32_t> named_args;
@@ -1316,7 +1422,7 @@ FabricEriscDatamoverBuilder::CompileTimeArgs FabricEriscDatamoverBuilder::get_co
     }
 
     // --- Max channel counts (always global max — instance counts use NUM_SENDER/RECEIVER_CHANNELS) ---
-    named_args["MAX_NUM_SENDER_CHANNELS"] = static_cast<uint32_t>(builder_config::num_max_sender_channels);
+    named_args["MAX_NUM_SENDER_CHANNELS"] = max_sender_channels;
     named_args["MAX_NUM_RECEIVER_CHANNELS"] = static_cast<uint32_t>(builder_config::num_max_receiver_channels);
     named_args["MAX_NUM_VCS"] = static_cast<uint32_t>(builder_config::MAX_NUM_VCS);
 
@@ -1334,21 +1440,30 @@ FabricEriscDatamoverBuilder::CompileTimeArgs FabricEriscDatamoverBuilder::get_co
         named_args["VC2_DOWNSTREAM_EDM_SIZE"] = vc2_downstream_edm_size;
         named_args["OPEN_DOWNSTREAM_VC2_CONNECTIONS"] = 1;
     }
+    if (vc2_domain_) {
+        named_args["VC2_DOMAIN_Y"] = vc2_domain_->y;
+        named_args["VC2_DOMAIN_X"] = vc2_domain_->x;
+        named_args["VC2_DOMAIN_Y_SIZE"] = vc2_domain_->rows;
+        named_args["VC2_DOMAIN_X_SIZE"] = vc2_domain_->cols;
+        named_args["VC2_DOMAIN_FACING"] = static_cast<uint32_t>(vc2_domain_->facing);
+        uint32_t routers = 0;
+        for (size_t d = 0; d < vc2_domain_->routers.size(); ++d) {
+            routers |= static_cast<uint32_t>(vc2_domain_->routers[d]) << (4 * d);
+        }
+        named_args["VC2_DOMAIN_ROUTERS"] = routers;
+        named_args["VC2_DOMAIN_TRANSLATES"] = vc2_domain_->translates ? 1 : 0;
+    }
     named_args["WAIT_FOR_HOST_SIGNAL"] = static_cast<uint32_t>(this->wait_for_host_signal ? 1 : 0);
     named_args["SWITCH_INTERVAL"] = static_cast<uint32_t>(this->firmware_context_switch_interval);
     named_args["ETH_TXQ_SEQ_UPDATE_TIMEOUT"] = this->eth_txq_seq_update_timeout;
     named_args["FUSE_RECEIVER_FLUSH_AND_COMPLETION_PTR"] = this->fuse_receiver_flush_and_completion_ptr;
     named_args["ENABLE_DEADLOCK_AVOIDANCE"] = final_enable_deadlock_avoidance ? 1 : 0;
     if (final_enable_deadlock_avoidance) {
-        named_args["BUBBLE_FLOW_CONTROL_INJECTION_SENDER_CHANNEL_MIN_FREE_SLOTS"] =
-            bubble_flow_control_injection_min_free_slots;
+        named_args["BUBBLE_FLOW_CONTROL_INJECTION_SENDER_CHANNEL_MIN_FREE_SLOTS_VC0"] =
+            bubble_flow_control_injection_min_free_slots[0];
+        named_args["BUBBLE_FLOW_CONTROL_INJECTION_SENDER_CHANNEL_MIN_FREE_SLOTS_VC1"] =
+            bubble_flow_control_injection_min_free_slots[1];
     }
-    // VC1 and VC2 together on a ring or torus axis (deadlock avoidance) have not been brought up.
-    TT_FATAL(
-        !(final_enable_deadlock_avoidance && num_receiver_channels == builder_config::num_max_receiver_channels),
-        "VC1 + VC2 on ring/torus routers is not supported yet: router at fabric node {}, Ethernet channel {}",
-        this->local_fabric_node_id,
-        this->my_eth_channel);
     named_args["ENABLE_SPEEDY_VC0"] = enable_speedy_vc0 ? 1 : 0;
     named_args["IS_INTERMESH_ROUTER"] = this->is_inter_mesh;
     named_args["IS_HANDSHAKE_SENDER"] = is_handshake_master;
@@ -1387,7 +1502,7 @@ FabricEriscDatamoverBuilder::CompileTimeArgs FabricEriscDatamoverBuilder::get_co
     named_args["LOCAL_RELAY_NUM_BUFFERS"] = this->udm_mode ? this->local_tensix_relay_num_buffers : 0;
 
     // --- Sender channel connection info addresses (always emit MAX entries) ---
-    for (size_t i = 0; i < builder_config::num_max_sender_channels; i++) {
+    for (size_t i = 0; i < max_sender_channels; i++) {
         named_args[fmt::format("LOCAL_SENDER_CH_{}_CONN_INFO_ADDR", i)] =
             static_cast<uint32_t>(config.sender_channels_worker_conn_info_base_address[i]);
     }
@@ -1400,7 +1515,7 @@ FabricEriscDatamoverBuilder::CompileTimeArgs FabricEriscDatamoverBuilder::get_co
         static_cast<uint32_t>(config.notify_worker_of_read_counter_update_src_address);
 
     // --- Channel servicing flags (always emit MAX entries) ---
-    for (size_t i = 0; i < builder_config::num_max_sender_channels; i++) {
+    for (size_t i = 0; i < max_sender_channels; i++) {
         named_args[fmt::format("IS_SENDER_CHANNEL_{}_SERVICED", i)] =
             static_cast<uint32_t>(this->is_sender_channel_serviced_[risc_id][i]);
     }
@@ -1480,14 +1595,14 @@ FabricEriscDatamoverBuilder::CompileTimeArgs FabricEriscDatamoverBuilder::get_co
     }
 
     // --- Sender channel per-channel arrays (always emit MAX entries; 0 for unused) ---
-    for (size_t i = 0; i < builder_config::num_max_sender_channels; i++) {
+    for (size_t i = 0; i < max_sender_channels; i++) {
         const bool has_static_peer =
             (i < num_sender_channels) ? this->sender_channel_connection_liveness_check_disable_array[i] : false;
         named_args[fmt::format("SENDER_CH_{}_LIVE_CHECK_SKIP", i)] =
             (i < num_sender_channels) ? static_cast<uint32_t>(has_static_peer || should_force_internal_sender_skip(i))
                                       : 0;
     }
-    for (size_t i = 0; i < builder_config::num_max_sender_channels; i++) {
+    for (size_t i = 0; i < max_sender_channels; i++) {
         // Gate the bringup wait on trimming: a trimmed sender channel is never stepped, so it must
         // not wait for its upstream receiver to open the connection (a fully-trimmed receiver never
         // opens). Safe because a serviced static sender implies its upstream receiver forwarded
@@ -1500,7 +1615,7 @@ FabricEriscDatamoverBuilder::CompileTimeArgs FabricEriscDatamoverBuilder::get_co
                                             this->is_sender_channel_serviced_[risc_id][i])
                                       : 0;
     }
-    for (size_t i = 0; i < builder_config::num_max_sender_channels; i++) {
+    for (size_t i = 0; i < max_sender_channels; i++) {
         named_args[fmt::format("SENDER_CH_{}_WORKER_CONNECTION_SEMAPHORE_ADDR", i)] =
             (i < num_sender_channels && is_worker_channel(i))
                 ? static_cast<uint32_t>(config.sender_channels_connection_semaphore_address[i])
@@ -1508,17 +1623,17 @@ FabricEriscDatamoverBuilder::CompileTimeArgs FabricEriscDatamoverBuilder::get_co
     }
     // Which sender channel positions are worker channels (is_worker_channel above), whether or not trimming services
     // them. LIVE_CHECK_SKIP is the connection protocol, which differs from the role on a channel trimming forces on.
-    for (size_t i = 0; i < builder_config::num_max_sender_channels; i++) {
+    for (size_t i = 0; i < max_sender_channels; i++) {
         named_args[fmt::format("SENDER_CH_{}_IS_WORKER_CHANNEL", i)] =
             (i < num_sender_channels) ? static_cast<uint32_t>(is_worker_channel(i)) : 0;
     }
-    for (size_t i = 0; i < builder_config::num_max_sender_channels; i++) {
+    for (size_t i = 0; i < max_sender_channels; i++) {
         named_args[fmt::format("SENDER_CH_{}_IS_INJECTION", i)] =
             (i < num_sender_channels)
                 ? static_cast<uint32_t>(this->sender_channel_is_traffic_injection_channel_array.at(i))
                 : 0;
     }
-    for (size_t i = 0; i < builder_config::num_max_sender_channels; i++) {
+    for (size_t i = 0; i < max_sender_channels; i++) {
         named_args[fmt::format("SENDER_CH_{}_ACK_NOC_ID", i)] =
             (i < num_sender_channels) ? static_cast<uint32_t>(config.sender_channel_ack_noc_ids[i]) : 0;
     }
@@ -1527,7 +1642,7 @@ FabricEriscDatamoverBuilder::CompileTimeArgs FabricEriscDatamoverBuilder::get_co
     using NocCmdBuf = FabricEriscDatamoverConfig::NocCmdBuf;
     const bool rd_cmd_buf_unused_by_receiver =
         !should_risc_service_receiver_channels(config.arch, config.num_riscv_cores, risc_id);
-    for (size_t i = 0; i < builder_config::num_max_sender_channels; i++) {
+    for (size_t i = 0; i < max_sender_channels; i++) {
         NocCmdBuf ack_cmd_buf = config.sender_channel_ack_cmd_buf_ids[i];
         if (i < num_sender_channels && is_host_rdma_channel(i)) {
             ack_cmd_buf = rd_cmd_buf_unused_by_receiver ? NocCmdBuf::RD_CMD_BUF : NocCmdBuf::WR_CMD_BUF;
@@ -1749,6 +1864,7 @@ FabricEriscDatamoverBuilder::CompileTimeArgs FabricEriscDatamoverBuilder::get_co
     ct_args.push_back(0xabaddad9);
 
     validate_router_config(config.arch, named_args);
+    validate_router_resources(named_args, peer_layout, config, local_fabric_node_id, my_eth_channel);
     return {std::move(ct_args), std::move(named_args)};
 }
 
@@ -1775,31 +1891,17 @@ FabricRouterDiagnosticBufferMap FabricEriscDatamoverConfig::get_telemetry_and_me
 }
 
 std::vector<uint32_t> FabricEriscDatamoverBuilder::get_runtime_args() const {
-    std::vector<uint32_t> rt_args = {
-        static_cast<uint32_t>(this->sender_channels_connection_semaphore_id[0]),
-        static_cast<uint32_t>(this->sender_channels_connection_semaphore_id[1]),
-        static_cast<uint32_t>(this->sender_channels_connection_semaphore_id[2]),
-        static_cast<uint32_t>(this->sender_channels_connection_semaphore_id[3]),
-        static_cast<uint32_t>(this->sender_channels_connection_semaphore_id[4]),
-        static_cast<uint32_t>(this->sender_channels_connection_semaphore_id[5]),
-        static_cast<uint32_t>(this->sender_channels_connection_semaphore_id[6]),
-        static_cast<uint32_t>(this->sender_channels_connection_semaphore_id[7]),
-        static_cast<uint32_t>(this->sender_channels_connection_semaphore_id[8]),  // 9th channel for Z routers
-        static_cast<uint32_t>(this->sender_channels_connection_semaphore_id[9]),  // 10th channel for VC2
-
-        static_cast<uint32_t>(this->downstream_vcs_sender_channel_buffer_index_semaphore_id[0]),
-        static_cast<uint32_t>(this->downstream_vcs_sender_channel_buffer_index_semaphore_id[1]),
-        static_cast<uint32_t>(this->downstream_vcs_sender_channel_buffer_index_semaphore_id[2]),
-        static_cast<uint32_t>(this->downstream_vcs_sender_channel_buffer_index_semaphore_id[3]),
-        static_cast<uint32_t>(this->downstream_vcs_sender_channel_buffer_index_semaphore_id[4]),
-        static_cast<uint32_t>(this->downstream_vcs_sender_channel_buffer_index_semaphore_id[5]),
-        static_cast<uint32_t>(this->downstream_vcs_sender_channel_buffer_index_semaphore_id[6]),
-        static_cast<uint32_t>(this->downstream_vcs_sender_channel_buffer_index_semaphore_id[7]),
-        static_cast<uint32_t>(
-            this->downstream_vcs_sender_channel_buffer_index_semaphore_id[8]),  // 9th channel for Z routers
-        static_cast<uint32_t>(
-            this->downstream_vcs_sender_channel_buffer_index_semaphore_id[9]),  // 10th channel for VC2
-    };
+    // the device reads MAX_NUM_SENDER_CHANNELS of each: the fabric's ceiling
+    const uint32_t max_sender_channels = builder_config::get_max_sender_channel_count(
+        fabric_context_.get_builder_context().get_intermesh_vc_config().vc2_forwards);
+    std::vector<uint32_t> rt_args;
+    rt_args.reserve(2 * max_sender_channels);
+    for (uint32_t i = 0; i < max_sender_channels; i++) {
+        rt_args.push_back(static_cast<uint32_t>(this->sender_channels_connection_semaphore_id[i]));
+    }
+    for (uint32_t i = 0; i < max_sender_channels; i++) {
+        rt_args.push_back(static_cast<uint32_t>(this->downstream_vcs_sender_channel_buffer_index_semaphore_id[i]));
+    }
 
     // Pack VC0 runtime args
     receiver_channel_to_downstream_adapter->pack_inbound_channel_rt_args(0, rt_args);
@@ -1822,7 +1924,7 @@ std::vector<uint32_t> FabricEriscDatamoverBuilder::get_runtime_args() const {
     // Pack downstream teardown semaphores (always send MAX_NUM_SENDER_CHANNELS for compatibility).
     // The array is sized max_downstream_edms which may be smaller than num_max_sender_channels,
     // so clamp the index to avoid out-of-bounds reads (indices beyond the array get sentinel -1).
-    for (uint32_t i = 0; i < builder_config::num_max_sender_channels; i++) {
+    for (uint32_t i = 0; i < max_sender_channels; i++) {
         if (i < builder_config::max_downstream_edms) {
             args_pt2.push_back(this->receiver_channels_downstream_teardown_semaphore_id[i].value_or(-1));
         } else {
@@ -1907,7 +2009,8 @@ FabricEriscDatamoverBuilder FabricEriscDatamoverBuilder::build(
     } else {
         const bool is_2D_routing = fabric_context.is_2D_routing_enabled();
 
-        uint32_t num_downstream_edms = builder_config::get_downstream_edm_count(is_2D_routing);
+        uint32_t num_downstream_edms = builder_config::get_downstream_edm_count(
+            is_2D_routing, fabric_context.get_builder_context().get_intermesh_vc_config().vc2_forwards);
 
         for (uint32_t i = 0; i < num_downstream_edms; i++) {
             receiver_channels_downstream_flow_control_semaphore_id[i] = 0;
