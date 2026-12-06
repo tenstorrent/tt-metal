@@ -216,11 +216,18 @@ def run_equal(a, rec, model, io, driver, chips):
     for l in lanes:  # R_head holds the LAST user's tile only: the per-user tap rows were read right after each prefill
         for d in range(k):
             snaps[l][f"r_head_tap@{d}"] = taps[l][d]
+    nonown = (
+        {}
+    )  # BEFORE the follow decode: B=32 decode steps write every lane's pool slot on every chip, only the masked SP4 hand-off leaves non-owner chips at 0
+    for l in lanes:
+        fl = sp4_dev.qsa_own_flags(os.environ.get(sp4_dev.QSA_MASK_ENV, "auto"), chips, l // 16)
+        nonown[l] = (
+            ct.nonowner_max_abs(model, l, io.read, k, owners=lambda d, fl=fl: fl[d] > 0.5) if fl is not None else {}
+        )
     toks, fmarg, ftaps, frows = decode_steps(model, io, orc["first"], F, force={l: orc["follow"][l] for l in lanes})
     ok = True
     for l in lanes:
-        fl = sp4_dev.qsa_own_flags(os.environ.get(sp4_dev.QSA_MASK_ENV, "auto"), chips, l // 16)
-        na = ct.nonowner_max_abs(model, l, io.read, k, owners=lambda d, fl=fl: fl[d] > 0.5) if fl is not None else {}
+        na = nonown[l]
         rep = ct.compare(snaps[l], orc["snaps"][l], profile)
         summ = ct.summary(rep)
         cls1 = sr.classify_flips([marg[l]], [orc["first_m"][l]], [res[l]], [orc["first"][l]])[0]
