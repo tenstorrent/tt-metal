@@ -356,6 +356,13 @@ def test_d81_gain_event_and_program_counts():
         ksp.programs_per_layer(1, 2) == 28 and ksp.programs_per_layer(1, 2, tail_fused=True) == 27
     )  # plain B=4 before the key-less pairs
     assert ksp.programs_per_layer(2, 8, tail_fused=True) == 14
+    assert (
+        ksp.programs_per_layer(2, 8, one_index=True) == 14
+        and ksp.programs_per_layer(2, 8, tail_fused=True, one_index=True) == 13
+    )
+    assert (
+        ksp.programs_per_layer(3, 8, one_index=True) == 14 and ksp.programs_per_layer(1, 8, one_index=True) == 14
+    )  # K1 folds the rows into one program
 
 
 def test_d85_expected_saved_us():
@@ -497,6 +504,17 @@ def test_flag_off_is_unchanged(monkeypatch):
         assert QsaShard.chain_users(0, users, live_total, live_users, qsa_flag.live_lanes_on()) == users
     monkeypatch.setenv(qsa_flag.ENV_LIVE, "1")  # LIVE_LANES alone shrinks the pool but does not turn the K-split on
     assert qsa_flag.live_lanes_on() and not qsa_flag.ksplit_on() and "ksplit" not in qsa_flag.chain_options()
+
+
+def test_one_index_flag_default_off(monkeypatch):
+    """K1 (``QWEN4_QSA_ONE_INDEX``): default OFF, no chain option; on = ``one_index`` in the chain options and nothing else changes."""
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn import qsa_flag
+
+    monkeypatch.delenv(qsa_flag.ENV_ONE_INDEX, raising=False)
+    off = qsa_flag.chain_options()
+    assert not qsa_flag.one_index_on() and "one_index" not in off
+    monkeypatch.setenv(qsa_flag.ENV_ONE_INDEX, "1")
+    assert qsa_flag.one_index_on() and qsa_flag.chain_options() == dict(off, one_index=True)
 
 
 # ---- audit 2 (D-99): F2-1 tripwire / zero-norm pcc, F2-2 dummy-row guards ---------------------------------------------------------------------------------------

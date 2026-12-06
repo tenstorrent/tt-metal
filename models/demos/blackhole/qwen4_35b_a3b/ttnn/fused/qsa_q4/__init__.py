@@ -464,6 +464,7 @@ def index_tail4(
     user_of=None,
     query: bool = True,
     first_row: int = 0,
+    rows_per_user: int = 1,
     build_only: bool = False,
 ):
     """``qsa_block.index_tail`` for this chip: ``heads`` index query heads (pair j < heads takes head j of the query window) and the raw-key ring / pooled
@@ -473,14 +474,20 @@ def index_tail4(
     ``ring`` [1, U, 32, 128], ``compressed_cache`` [U, 1, 32k, 128] are indexed by the USER (lane - lanes[0]); ``position.kv_block_start`` is the uint32 [1,1,1,32] vector of
     the FULL position P of every tile row (qsa_q4 kernels read it with one 128 B read; main's kernels need P & ~31 plus 32 one-hot tiles), ``position.kv_row_hit`` is only passed
     for main's argument layout (shape-checked by ``qb._position_inputs``, never read). main's kernels are used unchanged except three copies in qsa_q4/kernels that take two
-    more runtime args (cache_base, out_first); the semaphore / CB protocol is main's, replicated on ``heads`` query pairs (each pair only talks to its own rope core).
+    more runtime args (ring_user, out_first); the semaphore / CB protocol is main's, replicated on ``heads`` query pairs (each pair only talks to its own rope core).
 
     MTP (lane = (user, row)): ``user_of`` (default ``lane - lanes[0]``) is the ring / cache USER of every lane in ``lanes`` (which then need not be consecutive):
-    the per-core ``cache_base`` runtime arg is ``lane - user``, so ONE ring / cache serves several lanes of different programs. A user's two rows must NOT be in
+    the per-core ``ring_user`` runtime arg is the lane's user, so ONE ring / cache serves several lanes of different programs. A user's two rows must NOT be in
     one program (their ring read-modify-write and cache row would race): call this once for the row-0 lanes (``query=True``) and once for the row-1 lanes
     (``query=False``: no index query, the returned ``[1, 1, rows, 128]`` tensor is dummy and the caller frees it); the program order is the ordering the two-row
     block edge needs (row 0 completes its block before row 1's key enters the ring; row 1 sees row 0's key). ``ring`` / ``compressed_cache`` then hold
     ``max(user_of) + 1 >= len(lanes)`` users.
+
+    K1 (``rows_per_user`` r > 1, one program for all rows of a user): ``lanes[j]`` is the FIRST tile row of user j and the pair of user j runs the r CONSECUTIVE lanes
+    ``lanes[j] .. lanes[j] + r - 1`` one after the other (rows in order, so row k completes its block before row k + 1's key enters the ring; ``user_of`` defaults to
+    ``range(users)``). The r lanes share the user's ring / compressed cache; the norm reader reads the ring from DRAM for the first lane only, lane k + 1 patches its key row
+    into the ring tiles of lane k that are still in the CB (the ring write of lane k may not have landed), the writers drain in order, each lane barriered. ``query`` and
+    ``heads`` are as for r = 1 (the query is computed once, for all tile rows, by the pairs j < heads). Replaces the r programs of the MTP chain.
 
     ``lanes=()`` (D-69 fix S, draft passes): ALL pairs are key-less query-only pairs (lane_count 0, do_query 1 = the protocol of the pairs ``j >= users`` above): the program computes
     the ``heads`` index query heads of every tile row and touches neither the ring nor the compressed cache (they are only passed along).
@@ -496,13 +503,20 @@ def index_tail4(
         raise ValueError(
             "index_tail4 without lanes needs query=True (all pairs key-less: the query-only program of the draft passes)"
         )
+    rpu = int(rows_per_user)
+    if not 1 <= rpu <= 4:
+        raise ValueError(f"rows_per_user must be 1 .. 4 (one ring slot per row), got {rows_per_user}")
     if user_of is None:
-        if users and lanes != list(range(lanes[0], lanes[0] + users)):
-            raise ValueError("lanes must be consecutive tile rows")
+        if users and lanes != list(range(lanes[0], lanes[0] + rpu * users, rpu)):
+            raise ValueError("lanes must be consecutive tile rows (rows_per_user apart)")
         user_of = list(range(users))
     user_of = list(user_of)
     if len(user_of) != users or len(set(user_of)) != users or (users and min(user_of) < 0):
         raise ValueError(f"user_of must give one distinct ring / cache user per lane, got {user_of} for lanes {lanes}")
+    if users and max(lanes) + rpu > fp.rows_of(projection):
+        raise ValueError(f"lanes {lanes} x rows_per_user {rpu} run past the {fp.rows_of(projection)} tile rows")
+    if rpu > 1 and any(b - a < rpu for a, b in zip(sorted(lanes), sorted(lanes)[1:])):
+        raise ValueError(f"the {rpu} lanes of two users overlap: lanes {lanes}")
     pool = (
         max(users, max(user_of) + 1) if users else int(ring.shape[1])
     )  # no lanes: ring / cache are only passed along (never read or written)
@@ -558,14 +572,13 @@ def index_tail4(
     eps_bits = qb._bits(eps)
     acc = fp.accessor_args
     xy = lambda c: coords[(c.x, c.y)]
-    base = [lane - user for lane, user in zip(lanes, user_of)]  # per pair: ring / cache user = lane - base
-    pairs = range(npairs)  # pair j: lane lanes[j], 1 lane (none for j >= users), query head j when j < heads
+    pairs = range(npairs)  # pair j: rpu lanes from lanes[j] (none for j >= users), query head j when j < heads
     q = lambda j: int(query and j < heads)
     lane_of = (
         lambda j: lanes[j] if j < users else (lanes[0] if users else 0)
     )  # key-less pairs: placeholder, never read (lane_count 0)
-    count = lambda j: int(j < users)
-    base_of = lambda j: base[j] if j < users else (base[0] if users else 0)
+    count = lambda j: rpu if j < users else 0  # pair j runs lanes lane_of(j) .. + count(j) - 1, all of user user_of[j]
+    base_of = lambda j: user_of[j] if j < users else (user_of[0] if users else 0)  # ring / cache user of pair j
     kernels = [
         fp.reader_kernel(
             INDEX_TAIL["reader_norm"],
