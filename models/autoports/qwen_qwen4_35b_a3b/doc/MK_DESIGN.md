@@ -946,6 +946,20 @@ earlier in the same program); NCRISC waits, then releases the TRISC through a 1-
   rpb 4. Next: test_matvec_relay_chain (bdc48c760a8; each x its own epoch through the producer, the B=1 GR shapes)
   and integration's rpb4own (QMK_GR_XL 0 vs 1: does the bad set follow the owners at all).
   Hours on 1a: est 2-3 h, actual ~2.5 h so far.
+  ROOT CAUSE (2026-12-06, mv_relay 23:51Z + mv_relay2 02:26Z, test_matvec_relay_chain): CB_OUT ("mv_out", one
+  8-page CB per out dtype shared by every matvec) receives NC tiles per segment that starts a group (complete or
+  owner). An NC-tile block never wraps inside a CB, so a reader that enters an NC 2 / 4 matvec at an offset that is
+  not a multiple of NC packs the block past the CB's end into the next L1 region. In the layer: the attn_down owners
+  leave an odd offset, attn_up (NC 4 at rpb 4; split NC 1 at rpb 3) overwrites the next region = the next matvec's
+  prefetched ring chunk -> the first in_proj / qkv segment on exactly those readers is garbage. Bisect at rpb 4
+  (relay chains): owners -> NC 4 -> bf8 BAD (gr, nogr), B NC 1 clean, A without owners clean, owners -> bf8 clean,
+  owners -> NC 2 -> NC 4 BAD inside the NC 4 matvec (its block's tiles 2-3 on one reader); everything clean at rpb 3.
+  The hw re-init (REINIT) could not help (memory, not state). Fix (fa830f81800, opt-in QMK_MV_OUT_ALIGN=1 until its
+  gates pass, 6e012cc0fcb): after each matvec the TRISC pushes and the NCRISC (mv_io, far_mv_io) pops pad =
+  (-pushed) mod 4 pages, computed locally from u0, u1, KT, NC. Latent at rpb 3 as well (any unaligned offset at an
+  NC 2 / 4 matvec); integration audits the defaults with the offset rule. Gates: mv_align (relay / owner chains,
+  test_mk_matvec, layers L2 / L3 B 1 / 8 at rpb 4 and 3), then ties B 1 / 8 / 32, then the flip and a traced rpb 4
+  stack measurement (decides 1b). Hours on 1a: est 2-3 h, actual ~4 h.
   Audit of the default configs (tools/mv_owner_audit.py, paper): rpb 3 at B 1 / 8 / 16 / 32, GDN and QSA layers and
   the head (mix GR + lm_head): NO reader has owner -> complete-only -> format change. Where it would bite: any rpb
   (or matvec shape) that makes the GR W_up complete-only on a reader that owned in W_down: rpb 4 at every B (GDN /
