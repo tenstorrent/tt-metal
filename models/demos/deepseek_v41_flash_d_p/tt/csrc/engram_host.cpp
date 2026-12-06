@@ -930,6 +930,202 @@ uintptr_t chain_start(
     return reinterpret_cast<uintptr_t>(j);
 }
 
+// HS.4 (HOST_SETUP_CPP=on): a chunk's host setup before layer 0 in ONE call for every segment, then the chain (above)
+// started: the un-shuffle map ``src`` (single: the server's row order of the chunk's start; packed: each segment's
+// model rows from its engine rows), every engram layer's tail before the chunk for every item (fresh: dead; window: the
+// engine's ids before the start, tt-d-gen's prefill_token_window, compressed as take_engram_tail; history: the slot's
+// ids before the start, as note_tail; carried: a copy of the slot's tail) into ``tails`` [2, n_layers, n_items,
+// tail_len] (0: before, 1: the one the chain writes, the slot's from now on), the id-history notes, the chain's tails
+// table and the first engram layer's job table (as TtDS41Model._chain_plan builds them in Python). ``items`` [n, 13]
+// int64: (key, nat offset, rows, valid (-1: up to the first id outside the vocabulary), mode (0 fresh, 1 carried,
+// 2 window, 3 history), history address (0: none), start, prev count, prev ids x3, history note (1: write the
+// chunk's ids into the history at start), engine offset). ``carry`` [n_layers, n_items] uint64 tail addresses
+// (carried items only; 0 elsewhere). Returns the chain handle, or 0 with ``bad`` (an id outside the vocabulary in
+// a window / history tail) set; nothing is started then.
+namespace {
+
+constexpr int kItemW = 13;
+
+}  // namespace
+
+py::tuple chunk_setup(
+    uintptr_t wait_fn,
+    uintptr_t wait_arg,
+    uintptr_t rows_p,
+    int64_t n_rows,
+    int64_t w,
+    int64_t chunk,
+    int64_t pad,
+    uintptr_t nat,
+    uintptr_t src_p,
+    int64_t src_kind,
+    int64_t sp,
+    int64_t src_start,
+    int64_t src_valid,
+    uintptr_t items_p,
+    int64_t n_items,
+    uintptr_t carry_p,
+    uintptr_t tails_p,
+    int64_t n_layers,
+    int64_t job_on,
+    uintptr_t tiles_p,
+    int64_t chunk_rows,
+    uintptr_t token_map,
+    uintptr_t mult,
+    uintptr_t primes,
+    uintptr_t offsets,
+    int64_t tail_len,
+    int64_t vocab,
+    int64_t m,
+    int64_t heads,
+    int64_t pad_id,
+    int64_t dead,
+    uintptr_t packed,
+    int64_t num_rows,
+    int64_t row_bytes,
+    int threads) {
+    const auto t0 = std::chrono::steady_clock::now();
+    const int64_t* items = reinterpret_cast<const int64_t*>(items_p);
+    const int64_t* tmap = reinterpret_cast<const int64_t*>(token_map);
+    const uint64_t* carry = reinterpret_cast<const uint64_t*>(carry_p);
+    int64_t* tails = reinterpret_cast<int64_t*>(tails_p);
+    int64_t* src = reinterpret_cast<int64_t*>(src_p);
+    const int64_t k = tail_len;
+    int64_t bad = 0;
+    // the un-shuffle map
+    if (src_kind == 0) {  // single: AttentionGeometry.server_rows(start) inverted (natural row d <- its read index)
+        const int64_t intra = src_start % w, c_start = (src_start / w) % sp;
+        for (int64_t r = 0; r < sp; ++r) {
+            const int64_t q = ((r - c_start) % sp + sp) % sp;
+            for (int64_t j = 0; j < w; ++j) {
+                const int64_t d = q == 0 ? (j < w - intra ? j : chunk - w + j) : q * w - intra + j;
+                src[d] = r * w + j;
+            }
+        }
+        for (int64_t d = std::max<int64_t>(0, src_valid); d < chunk; ++d) {
+            src[d] = -1;
+        }
+    } else {  // packed: each item's model rows [off, off + rows) from engine rows [eng, eng + rows)
+        std::fill(src, src + chunk, int64_t{-1});
+        for (int64_t i = 0; i < n_items; ++i) {
+            const int64_t* it = items + i * kItemW;
+            for (int64_t t = 0; t < it[2]; ++t) {
+                src[it[1] + t] = it[12] + t;
+            }
+        }
+    }
+    // the tails before (every layer: the same compressed ids; the slot's own tail per layer when carried)
+    const int64_t per_layer = n_items * k;
+    for (int64_t i = 0; i < n_items; ++i) {
+        const int64_t* it = items + i * kItemW;
+        const int64_t mode = it[4], start = it[6];
+        std::vector<int64_t> t(k, dead);
+        if (mode == 2 && start > 0) {
+            const int64_t np = std::min<int64_t>(it[7], 3);
+            const int64_t n = std::min(np, k);
+            for (int64_t q = 0; q < n; ++q) {
+                const int64_t id = it[8 + (np - n) + q] & 0xFFFFFFFFLL;
+                if (id == 0xFFFFFFFFLL) {
+                    continue;
+                }
+                if (id >= vocab) {
+                    ++bad;
+                    continue;
+                }
+                t[k - n + q] = tmap[id];
+            }
+        } else if (mode == 3 && start > 0) {
+            const int64_t* h = reinterpret_cast<const int64_t*>(it[5]);
+            const int64_t a = std::max<int64_t>(0, start - k);
+            for (int64_t p = a; p < start; ++p) {
+                const int64_t id = h[p];
+                if (id < 0 || id >= vocab) {
+                    ++bad;
+                    continue;
+                }
+                t[k - (start - p)] = tmap[id];
+            }
+        }
+        for (int64_t l = 0; l < n_layers; ++l) {
+            int64_t* dst = tails + l * per_layer + i * k;
+            if (mode == 1 && start > 0) {
+                std::memcpy(dst, reinterpret_cast<const int64_t*>(carry[l * n_items + i]), k * sizeof(int64_t));
+            } else {
+                std::copy(t.begin(), t.end(), dst);
+            }
+        }
+    }
+    if (bad) {
+        return py::make_tuple(uintptr_t{0}, bad, 0.0);
+    }
+    auto* j = new ChainJob();
+    j->wait_fn = wait_fn;
+    j->wait_arg = wait_arg;
+    j->rows = table<uintptr_t>(rows_p, n_rows);
+    j->w = w;
+    j->src = src;
+    j->chunk = chunk;
+    j->pad = pad;
+    j->nat = reinterpret_cast<int64_t*>(nat);
+    const int64_t new_base = n_layers * per_layer;
+    for (int64_t i = 0; i < n_items; ++i) {
+        const int64_t* it = items + i * kItemW;
+        if (it[11]) {
+            j->hist.insert(j->hist.end(), {it[5], it[6], it[1], it[2]});
+        }
+    }
+    for (int64_t l = 0; l < n_layers; ++l) {  // (layer, then item order: _chain_plan's)
+        for (int64_t i = 0; i < n_items; ++i) {
+            const int64_t* it = items + i * kItemW;
+            const int64_t valid = it[3];
+            const int64_t n = valid < 0 ? chunk - it[1] : valid;
+            j->tails.insert(
+                j->tails.end(),
+                {it[1],
+                 n,
+                 valid,
+                 static_cast<int64_t>(reinterpret_cast<uintptr_t>(tails + l * per_layer + i * k)),
+                 static_cast<int64_t>(reinterpret_cast<uintptr_t>(tails + new_base + l * per_layer + i * k))});
+        }
+    }
+    if (job_on) {
+        for (int64_t i = 0; i < n_items; ++i) {
+            const int64_t* it = items + i * kItemW;
+            const int64_t valid = it[3];
+            const int64_t v = valid < 0 ? chunk - it[1] : valid;
+            if (v) {
+                j->segs.insert(
+                    j->segs.end(),
+                    {static_cast<int64_t>(reinterpret_cast<uintptr_t>(j->nat + it[1])),
+                     v,
+                     valid,
+                     static_cast<int64_t>(reinterpret_cast<uintptr_t>(tails + i * k)),
+                     int64_t{0},
+                     it[1]});
+            }
+        }
+        j->tiles = chunk_rows > 0 ? table<uintptr_t>(tiles_p, chunk_rows / 32) : std::vector<uintptr_t>();
+        j->chunk_rows = chunk_rows;
+    }
+    j->tmap = tmap;
+    j->mult = reinterpret_cast<const int64_t*>(mult);
+    j->primes = reinterpret_cast<const int64_t*>(primes);
+    j->offsets = reinterpret_cast<const int64_t*>(offsets);
+    j->tail_len = tail_len;
+    j->vocab = vocab;
+    j->m = m;
+    j->heads = heads;
+    j->pad_id = pad_id;
+    j->dead = dead;
+    j->packed = reinterpret_cast<const uint8_t*>(packed);
+    j->num_rows = num_rows;
+    j->row_bytes = row_bytes;
+    j->threads = threads;
+    const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+    chain_thread().submit(j);
+    return py::make_tuple(reinterpret_cast<uintptr_t>(j), int64_t{0}, us);
+}
+
 // Waits for a chain (the GIL released; any thread, any number of times) -> (wait rc, bad ids, bad rows, the first
 // segment whose tail differs or -1, wait us, prep us, hash us, gather us, and the job's start, the read's completion
 // and the job's end as steady_clock us).
@@ -1035,6 +1231,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, mod) {
     mod.def("engram_job", &engram_job);  // (releases the GIL itself: it builds its result tuple after)
     mod.def("engram_glued_job", &engram_glued_job);  // (likewise)
     mod.def("chain_start", &chain_start);            // (HS.3: returns at once; the GIL kept)
+    mod.def("chunk_setup", &chunk_setup);            // (HS.4: the setup + chain start; the GIL kept)
     mod.def("chain_wait", &chain_wait);              // (releases the GIL itself while it waits)
     mod.def("chain_free", &chain_free);
     mod.def("steady_us", &steady_us);

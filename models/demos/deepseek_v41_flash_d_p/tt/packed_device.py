@@ -608,16 +608,20 @@ def ids_from_input(mesh, inp, desc):
     return _nat_from_rows(mesh, desc, got)
 
 
-def pending_ids_from_input(mesh, inp, desc):
+def pending_ids_from_input(mesh, inp, desc, cpp: bool = False):
     """HS.3 (IDS_READ_ASYNC=on): ``ids_from_input`` without a wait: column 0's reads and a mesh event enqueued
     (tt/ids_read.PendingIds). Its un-shuffle map is ``_nat_from_rows`` of the reads' flat indices (it only moves
-    values), so the chain makes the same natural-order ids."""
+    values), so the chain makes the same natural-order ids. HS.4 ``cpp`` (HOST_SETUP_CPP=on, a glued chunk): no map
+    here; begin_packed's C++ call writes it (each segment's model rows from its engine rows, desc.model_ids')."""
     import torch
 
     from .ids_read import PendingIds
 
     sp = int(mesh.shape[SP_AXIS])
     w = int(desc.chunk) // sp
+    if cpp:
+        assert getattr(desc, "glued", False), "HS.4: the C++ map is a glued chunk's"
+        return PendingIds(mesh, inp, None, PAD, w, sp_axis=SP_AXIS, tp_axis=TP_AXIS, chunk=int(desc.chunk))
     src = _nat_from_rows(mesh, desc, torch.arange(sp * w, dtype=torch.int64))
     src[src == PAD] = -1
     return PendingIds(mesh, inp, src, PAD, w, sp_axis=SP_AXIS, tp_axis=TP_AXIS)

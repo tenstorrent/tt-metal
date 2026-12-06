@@ -330,10 +330,20 @@ class DS41PrefillRuntime:
         async_ids = self._ids_async()
         if async_ids:
             model.wait_engram()
-        if prev_token_ids is not None:
+        # HS.4 (HOST_SETUP_CPP=on): the tails (window or history), the history note, the un-shuffle map and the chain
+        # in one C++ call at begin_chunk's top (model._setup_plan); the PendingIds is made without its map
+        from ..ids_read import host_setup_on
+
+        cpp = async_ids and host_setup_on()
+        if prev_token_ids is not None and not cpp:
             st.take_engram_tail(prev_token_ids)
-        notes = None
-        if async_ids:
+        notes = setup = None
+        if cpp:
+            from ..ids_read import PendingIds
+
+            ids = PendingIds(self.mesh_device, inp, None, PAD_ID, self.geo.w, chunk=self.geo.chunk)
+            setup = {"valid": run_end - start, "prev": prev_token_ids}
+        elif async_ids:
             ids = self._pending_ids(inp, start, run_end)
             if prev_token_ids is None:
                 st.note_tail(start)  # (the history before start: no id of this chunk)
@@ -343,7 +353,7 @@ class DS41PrefillRuntime:
             if prev_token_ids is None:
                 st.note_tokens(ids, start, run_end)
         # (P.30 / P.31: False skips the decoder; None = not told, every layer. P.51: write_start = global_write_start)
-        model.begin_chunk(ids, start, last=last, write_start=write_start, ids_notes=notes)
+        model.begin_chunk(ids, start, last=last, write_start=write_start, ids_notes=notes, setup=setup)
         # POS_DYNAMIC=on (MB.2): the embedding's natural-order ids made on the device from the engine's input (no second
         # upload; the readback above stays for the engram hash and the slot's id history)
         dev_ids = None
@@ -589,7 +599,17 @@ class DS41PrefillRuntime:
 
         if self._ids_async():
             self.model.wait_engram()  # (the previous chunk's jobs write the slots' tails and history: done first)
-            return pending_ids_from_input(self.mesh_device, inp, descriptor)
+            from ..ids_read import host_setup_on
+
+            # HS.4 (HOST_SETUP_CPP=on): a glued chunk's map is made by begin_packed's one C++ call (model._setup_plan)
+            from ..packed_device import as_run_desc
+
+            cpp = (
+                host_setup_on()
+                and getattr(descriptor, "glued", False)
+                and as_run_desc(descriptor, self.mesh_device) is descriptor  # (begin_packed runs this very layout)
+            )
+            return pending_ids_from_input(self.mesh_device, inp, descriptor, cpp=cpp)
         return ids_from_input(self.mesh_device, inp, descriptor)
 
     def prefill_packed(self, input_tensor, kv_cache, descriptor, *, d2h_service=None, metadata_msg=None, acks=True):

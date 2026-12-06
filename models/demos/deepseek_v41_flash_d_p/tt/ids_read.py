@@ -25,9 +25,12 @@ import ttnn
 
 
 class PendingIds:
-    def __init__(self, mesh, inp, src: torch.Tensor, pad: int, w: int, sp_axis: int = 0, tp_axis: int = 1):
+    def __init__(
+        self, mesh, inp, src: torch.Tensor | None, pad: int, w: int, sp_axis: int = 0, tp_axis: int = 1, chunk=None
+    ):
         """``inp``: the engine input (uint32 [SP, 1, >= w] a mesh row, replicated over TP); ``src`` [chunk] int64:
-        natural row d's flat index r w + j in column 0's reads (row r's first ``w`` ids), -1 for ``pad``."""
+        natural row d's flat index r w + j in column 0's reads (row r's first ``w`` ids), -1 for ``pad``. HS.4
+        (HOST_SETUP_CPP=on): None with ``chunk``: the map is made by ``start_setup``'s C++ call (an empty buffer)."""
         assert sp_axis == 0 and tp_axis == 1, (sp_axis, tp_axis)
         sp, tp = int(mesh.shape[sp_axis]), int(mesh.shape[tp_axis])
         dev = ttnn.get_device_tensors(inp)
@@ -42,9 +45,13 @@ class PendingIds:
         for b in self._bufs:
             assert b.is_contiguous() and b.numel() * b.element_size() >= 4 * w, (b.shape, b.dtype, w)
         self.rows = np.array([b.data_ptr() for b in self._bufs], dtype=np.uint64)
-        self.w, self.pad = int(w), int(pad)
-        self.src = src.contiguous()
-        assert self.src.dtype == torch.int64 and int(self.src.max()) < sp * w, (self.src.dtype, sp, w)
+        self.w, self.pad, self._sp = int(w), int(pad), sp
+        self.src_ready = src is not None  # (HS.4: False until start_setup's C++ call wrote the map)
+        if src is None:  # HS.4: written by start_setup (tt/csrc/engram_host.cpp chunk_setup) before the chain reads it
+            self.src = torch.empty(int(chunk), dtype=torch.int64)
+        else:
+            self.src = src.contiguous()
+            assert self.src.dtype == torch.int64 and int(self.src.max()) < sp * w, (self.src.dtype, sp, w)
         self.nat = torch.empty(self.src.numel(), dtype=torch.int64)
         self._wait = ttnn._ttnn.events.mesh_event_wait_handle(self._ev)
         self._chain = None
@@ -64,6 +71,7 @@ class PendingIds:
 
         with self._lock:
             assert self._chain is None, "the chain of these ids runs already"
+            assert self.src_ready, "HS.4: a PendingIds without its map runs through start_setup only"
             assert hasher is not None or not (tails or job), "tails / a layer job need the hasher"
             keep = list(keep) + [self._hs, self._ev, self._bufs]
             self._chain = start_chain(
@@ -82,6 +90,37 @@ class PendingIds:
                 keep,
             )
 
+    def start_setup(self, src_geo, items, carry, n_layers, hasher, layer, job=None, threads=None, keep=()):
+        """HS.4 (HOST_SETUP_CPP=on), main thread: the chunk's host setup and the chain in one C++ call
+        (tt/engram_host_cpp.setup_chain; ``src_geo`` (0, start, valid) single / (1, 0, 0) packed) -> the tails
+        [2, n_layers, n_items, tail_len] (before; the ones the chain writes)."""
+        from .engram_host_cpp import setup_chain
+
+        with self._lock:
+            assert self._chain is None, "the chain of these ids runs already"
+            assert not self.src_ready, "HS.4: start_setup writes the map itself (a PendingIds made without src)"
+            kind, a, b = src_geo
+            keep = list(keep) + [self._hs, self._ev, self._bufs]
+            self._chain, tails = setup_chain(
+                self._wait,
+                self.rows,
+                self.w,
+                self.src,
+                self.nat,
+                self.pad,
+                (int(kind), int(self._sp) if kind == 0 else 0, int(a), int(b)),
+                items,
+                carry,
+                n_layers,
+                hasher,
+                layer,
+                job,
+                threads,
+                keep,
+            )
+            self.src_ready = True
+        return tails
+
     def wait(self) -> dict:
         """The chain's times (waits for it; the GIL released once)."""
         if self._chain is None:
@@ -92,6 +131,13 @@ class PendingIds:
         """The chunk's natural-order ids [chunk] int64 (waits for the chain)."""
         self.wait()
         return self.nat
+
+
+def host_setup_on() -> bool:
+    """HS.4 HOST_SETUP_CPP=on (call-time): the serving chunk's host setup in one C++ call (tt/model._setup_plan)."""
+    from .settings import settings
+
+    return settings.get("HOST_SETUP_CPP") == "on"
 
 
 def resolve(tokens):

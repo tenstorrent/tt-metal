@@ -1185,6 +1185,17 @@ TABLE = {
         "engram worker only waits for it (one GIL release) and uploads. off = one blocking read before any of it (the "
         "old path). The same ids, history, tails and rows either way (host only)",
     ),
+    "HOST_SETUP_CPP": Setting(
+        "on",
+        ("on", "off"),
+        "HS.4 (OWNER 2026-12-05), read per chunk (CALL-TIME: a held model takes the run's value through "
+        "hooks.batch_call_apply), with IDS_READ_ASYNC=on only: a serving chunk's host setup before layer 0. on = the "
+        "ids' un-shuffle map, every segment's engram tails (take_engram_tail / note_tail), the slots' id-history notes "
+        "and the C++ chain's tables and start in ONE C++ call for all segments (tt/csrc/engram_host.cpp chunk_setup, "
+        "tt/model._setup_plan). off = the same work in Python (adapter._pending_ids / packed_device._nat_from_rows, "
+        "DS41DeviceState.take_engram_tail / note_tail, model._chain_plan + PendingIds.start; the old path). The same "
+        "ids, history, tails and rows either way (host only)",
+    ),
     "GATHER_ENGINE_ALWAYS": Setting(
         "off",
         ("on", "off"),

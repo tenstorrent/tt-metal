@@ -1284,8 +1284,13 @@ class TtDS41Model:
         write_start: int | None = None,
         engram: bool = True,
         ids_notes: list | None = None,
+        setup: dict | None = None,
     ) -> None:
-        """``ids_notes`` (HS.3, IDS_READ_ASYNC=on, ``tokens`` a tt/ids_read.PendingIds): the slots' id-history writes
+        """``setup`` (HS.4, HOST_SETUP_CPP=on, ``tokens`` a PendingIds made without its map): {"valid": the chunk's
+        computed rows, "prev": the engine's prev_token_ids or None (then the slot's id history gives the tails and
+        takes the chunk's ids)}: the tails, the history note, the map and the chain in one C++ call (_setup_plan)
+        instead of take_engram_tail / note_tail and _chain_plan.
+        ``ids_notes`` (HS.3, IDS_READ_ASYNC=on, ``tokens`` a tt/ids_read.PendingIds): the slots' id-history writes
         (state, ids offset, rows, start) the engram chain does once the ids landed (note_tokens' id part).
         ``engram`` (PB.3, PACKED=on): False = begin_packed's per-segment call (the engram rows of the whole packed
         chunk are begun once after, _begin_engram_packed). The host input of every engram layer: hash the chunk's ids (pad past actual_end skipped, DS41-26) with the
@@ -1313,7 +1318,15 @@ class TtDS41Model:
             # are allocated after the setup, where the off path allocates them). The previous chunk's jobs first: they
             # write this slot's tails.
             self.wait_engram()
-            plan = self._chain_plan(tokens, [(0, 0, None, self.state, start)], ids_notes or (), single=True)
+            if setup is not None:  # HS.4: one C++ call (the tails from the engine's window or the slot's history)
+                st, prev = self.state, setup.get("prev")
+                assert st is not None, "HOST_SETUP_CPP: the chunk's slot state (model.state)"
+                v = int(setup["valid"])
+                mode, note = ("window", 0) if prev is not None else ("history", 1)
+                item = (0, 0, v, -1, mode, st, int(start), prev, note, 0)
+                plan = self._setup_plan(tokens, [item], single=True, src_geo=(0, int(start), v))
+            else:
+                plan = self._chain_plan(tokens, [(0, 0, None, self.state, start)], ids_notes or (), single=True)
         if engram and self._packed is not None:  # (PB.3: a single-request chunk after a packed one)
             self.end_packed()
         g = int(start) if write_start is None else int(write_start)
@@ -1618,6 +1631,65 @@ class TtDS41Model:
         )
         return plan
 
+    def _setup_plan(self, pending, items: list, single: bool, src_geo: tuple) -> dict:
+        """HS.4 (HOST_SETUP_CPP=on), main thread, before the chunk's setup: _chain_plan (and the tails / history notes /
+        un-shuffle map the callers made before it in Python: take_engram_tail, note_tail, adapter._pending_ids,
+        packed_device._nat_from_rows) in ONE C++ call for every item (tt/ids_read.PendingIds.start_setup ->
+        tt/csrc/engram_host.cpp chunk_setup). ``items``: per request of the chunk (key, nat offset, rows, valid (-1:
+        up to the first id outside the vocabulary), tail mode ("fresh", "window": ``prev`` the engine's ids before the
+        start, "history": the slot's ids before the start, "carried": the slot's tail), slot state, start, prev,
+        history note (1: the chunk's ids into the slot's history at start), engine offset of its first row).
+        Every engram layer's tail before is the same compressed ids (one token map; carried: each layer's own tail)
+        and the slot takes the tail the chain writes, as _chain_plan. -> the same plan (_begin_engram_chain /
+        _begin_engram_glued consume it)."""
+        import numpy as np
+
+        from .engram_host_cpp import ITEM_W, MODE
+
+        n = pending.numel()
+        layers = list(self.engram)
+        first = layers[0]
+        rows0 = self.engram[first]
+        assert all(self.engram[i].hasher.token_map is rows0.hasher.token_map for i in layers), "one token map"
+        assert rows0.hasher.tail_len <= 3, rows0.hasher.tail_len
+        m = len(items)
+        arr = np.zeros((m, ITEM_W), dtype=np.int64)
+        carry, keep = None, []
+        for j, (key, off, rows, valid, mode, st, start, prev, note, eng) in enumerate(items):
+            h = 0
+            if mode == "history" or note:
+                ht = st.ensure_history()
+                h = ht.data_ptr()
+                keep.append(ht)
+            pv = [] if prev is None else [int(x) & 0xFFFFFFFF for x in list(prev)[-3:]]
+            arr[j] = (key, off, rows, valid, MODE[mode], h, start, len(pv), *(pv + [0] * (3 - len(pv))), note, eng)
+            if mode == "carried" and start > 0:
+                if carry is None:
+                    carry = np.zeros((len(layers), m), dtype=np.uint64)
+                for li, i in enumerate(layers):
+                    t = st.tail[i].long().contiguous()
+                    keep.append(t)
+                    carry[li, j] = t.data_ptr()
+        job = host = p = None
+        if items and first in self._engram_full and rows0._packed is not None:
+            p = rows0.upload_pieces(n, single=single)
+            host, tiles = rows0.chain_stage(n, p)
+            job = (tiles, n, rows0.packed)
+        self._ids_pending = pending
+        tails = pending.start_setup(
+            src_geo, arr, carry, len(layers), rows0.hasher, first, job, self._hide_threads, keep=keep
+        )
+        k = int(tails.shape[-1])
+        old, new = tails[0].reshape(-1, k).unbind(0), tails[1].reshape(-1, k).unbind(0)
+        by = {}
+        for li, i in enumerate(layers):
+            for j, it in enumerate(items):
+                o, w = old[li * m + j], new[li * m + j]
+                by[(i, it[0])] = (o, w)
+                if it[5] is not None:
+                    it[5].tail[i] = w
+        return {"pending": pending, "ids": pending.nat, "tails": by, "first": first, "host": host, "pieces": p}
+
     def _first_job(self, plan: dict, i: int, dev, job: tuple) -> tuple:
         """HS.3: the first engram layer's worker job: wait for the chain and upload what it staged (_chain_job), or the
         chain first and then the job as before (_after_chain: no resident table / no TP-sharded rows)."""
@@ -1697,7 +1769,20 @@ class TtDS41Model:
             assert desc.prefill_end == settings.get("PREFILL_END"), (desc.prefill_end, settings.get("PREFILL_END"))
             assert desc.tile_aligned(), "PACKED_GLUED: every segment's model rows whole tiles (block-aligned starts)"
         plan = None
-        if pending is not None:  # HS.3: the chain starts before the segments' setup (its plan is host only)
+        if (
+            pending is not None and not pending.src_ready
+        ):  # HS.4 (HOST_SETUP_CPP=on): tails, notes, map and chain in C++
+            items = []
+            for lane, s in desc.live():
+                st = states[lane]
+                assert st is not None, f"lane {lane}: no slot state"
+                run_end = prefill_end(s.end)
+                if run_end <= s.start:
+                    continue
+                v = run_end - s.start
+                items.append((lane, desc.lane_off(lane), v, v, "history", st, int(s.start), None, 1, desc.in_off(lane)))
+            plan = self._setup_plan(pending, items, single=False, src_geo=(1, 0, 0))
+        elif pending is not None:  # HS.3: the chain starts before the segments' setup (its plan is host only)
             items, hist = [], []
             for lane, s in desc.live():
                 st = states[lane]

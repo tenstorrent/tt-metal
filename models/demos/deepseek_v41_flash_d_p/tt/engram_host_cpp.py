@@ -535,3 +535,83 @@ def start_chain(
         _threads(threads),
     )
     return Chain(handle, keep)
+
+
+ITEM_W = 13  # chunk_setup's item row (tt/csrc/engram_host.cpp)
+MODE = {"fresh": 0, "carried": 1, "window": 2, "history": 3}
+
+
+def setup_chain(
+    wait: tuple,
+    rows: np.ndarray,
+    w: int,
+    src: torch.Tensor,
+    nat: torch.Tensor,
+    pad: int,
+    src_geo: tuple,
+    items: np.ndarray,
+    carry: np.ndarray | None,
+    n_layers: int,
+    hasher,
+    layer: int,
+    job=None,
+    threads=None,
+    keep: list | None = None,
+):
+    """HS.4 (HOST_SETUP_CPP=on): a chunk's host setup and its chain start in ONE C++ call (tt/csrc/engram_host.cpp
+    chunk_setup): the un-shuffle map into ``src`` (``src_geo``: (0, sp, start, valid) single, the server's order of the
+    start; (1, 0, 0, 0) packed, each item's engine rows), every engram layer's tail before the chunk for every item and
+    the tail it leaves, the id-history notes, the first engram layer's job (``job``: (tile-row addresses, chunk rows,
+    the resident table) or None), then the chain (start_chain's). ``items`` [n, ITEM_W] int64 (chunk_setup's rows);
+    ``carry`` [n_layers, n] uint64 tail addresses of carried items (or None). -> (Chain, tails [2, n_layers, n,
+    tail_len] int64: 0 the tails before, 1 the tails the chain writes)."""
+    from models.demos.deepseek_v41_flash_d_p.reference.ngram import DEAD
+
+    chunk = int(nat.numel())
+    k = hasher.tail_len
+    n = int(items.shape[0])
+    tails = torch.empty((2, n_layers, n, k), dtype=torch.int64)
+    tmap, mult, primes, offsets = _hash_consts(hasher, layer)
+    if job is not None:
+        tiles, chunk_rows, packed = job
+        job_args = (1, tiles.ctypes.data, int(chunk_rows))
+        pk = (packed.ctypes.data, packed.shape[0], packed.shape[1])
+    else:
+        tiles = packed = None
+        job_args = (0, 0, 0)
+        pk = (0, 0, 0)
+    handle, bad, _us = build().chunk_setup(
+        int(wait[0]),
+        int(wait[1]),
+        rows.ctypes.data,
+        rows.size,
+        int(w),
+        chunk,
+        int(pad),
+        nat.data_ptr(),
+        src.data_ptr(),
+        *src_geo,
+        items.ctypes.data,
+        n,
+        0 if carry is None else carry.ctypes.data,
+        tails.data_ptr(),
+        int(n_layers),
+        *job_args,
+        tmap.ctypes.data,
+        mult.ctypes.data,
+        primes.ctypes.data,
+        offsets.ctypes.data,
+        k,
+        int(tmap.shape[0]),
+        hasher.max_ngram_size,
+        hasher.n_heads,
+        int(hasher.pad_id),
+        int(DEAD),
+        *pk,
+        _threads(threads),
+    )
+    assert bad == 0, f"token id outside the vocabulary ({bad} tail reads)"
+    keep = list(keep or ()) + [rows, src, nat, items, tails, tmap, mult, primes, offsets]
+    if job is not None:
+        keep += [tiles, packed]
+    return Chain(handle, keep), tails
