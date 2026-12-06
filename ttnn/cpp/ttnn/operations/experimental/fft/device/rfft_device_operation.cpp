@@ -15,9 +15,21 @@ constexpr bool is_pow2_rfft_op(uint32_t n) { return n != 0u && (n & (n - 1u)) ==
 }  // namespace
 
 RfftDeviceOperation::program_factory_t RfftDeviceOperation::select_program_factory(
-    const operation_attributes_t&, const tensor_args_t&) {
-    // Only one factory in v1 (SPL-backed rfft).  Future radix-4 / bf16 /
-    // inverse variants would branch here based on attrs + tensor shape.
+    const operation_attributes_t&, const tensor_args_t& args) {
+    // Phase 2f-D: on BH at N_logical=4096, route to the fused rfft-r4
+    // factory (PASS A r4 butterflies + PASS B SFPU unscramble, writer
+    // UNCHANGED).  Everything else stays on the Phase 2c r2 rfft path.
+    //
+    // BH-only because the combined CB count (~42) overflows WH's 32-slot
+    // limit (see notes/18-phase2f-bh-unblocked.md).  N_logical=8192 on BH
+    // and all WH rfft stays on SinglePassLargeRfftFactory until the
+    // Phase 2f-E widen lands.
+    const auto& input = args.input_real;
+    const auto* device = input.device();
+    const uint32_t N_logical = static_cast<uint32_t>(input.padded_shape()[-1]);
+    if (device != nullptr && device->arch() == tt::ARCH::BLACKHOLE && N_logical == 4096u) {
+        return SinglePassLargeRfftR4Factory{};
+    }
     return SinglePassLargeRfftFactory{};
 }
 

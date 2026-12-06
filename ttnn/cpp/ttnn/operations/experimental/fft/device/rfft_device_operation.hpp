@@ -20,6 +20,7 @@
 
 #include "rfft_device_operation_types.hpp"
 #include "single_pass_large_rfft_factory.hpp"
+#include "single_pass_large_rfft_r4_factory.hpp"
 
 namespace ttnn::experimental::prim {
 
@@ -34,7 +35,8 @@ struct RfftDeviceOperation {
     // Only one factory for now.  variant used anyway so the plumbing
     // mirrors FFTDeviceOperation and lifts cleanly to a future radix-4 /
     // bf16 / inverse factory.
-    using program_factory_t = std::variant<SinglePassLargeRfftFactory>;
+    using program_factory_t =
+        std::variant<SinglePassLargeRfftFactory, SinglePassLargeRfftR4Factory>;
 
     static program_factory_t select_program_factory(const operation_attributes_t&, const tensor_args_t&);
     static void validate_on_program_cache_miss(const operation_attributes_t&, const tensor_args_t&);
