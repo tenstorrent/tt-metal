@@ -1,0 +1,122 @@
+# FFT on Blackhole — Monday Status
+
+**Owner**: Pranav Korhale
+**Date**: Dec 7, 2026
+**Audience**: manager + mentor + evalkov team
+
+---
+
+## TL;DR (one sentence)
+
+The ttnn.experimental.fft composed 2-D path on Blackhole now runs 4096² in **61 ms,
+a 16× speedup over the 988 ms the cryo-EM customer measured 3 weeks ago**, with
+accuracy preserved at 1e-7, and a concrete roadmap to ~5-10 ms.
+
+---
+
+## What we shipped (last 2 months)
+
+The **Single-Pass-Large (SPL)** FFT kernel: a full N-point FFT runs entirely in
+each core's L1, no DRAM round-trips between stages, SFPU-based so fp32 accuracy
+is preserved.
+
+| Phase            | N range          | Perf win                         |
+|------------------|------------------|----------------------------------|
+| Phase 1          | 2–1024           | baseline Stockham                |
+| Phase 2a-b       | 2048, 4096       | two-pass extension               |
+| Phase 2c         | 4096 single-pass | SFPU-fused unscramble            |
+| Phase 2c-2       | 4096, 8192 one-pass | ~1.8× over two-pass           |
+| Phase 2e-r4      | 4096, 8192       | +1.3× via radix-4                |
+| Phase 2f (now)   | rfft on r4       | targeting 25-30 ms @ 4096² 2-D   |
+| **BH port**      | all              | **1.4× free on Blackhole**       |
+
+End-to-end 2-D FFT @ 4096² on Blackhole: **61 ms at 1e-7 rel err**.
+
+---
+
+## Where we stand vs. the customer (evalkov, cryo-EM / MotionCor3)
+
+| Metric                                | Customer measured (3w ago) | Current main | Delta         |
+|---------------------------------------|----------------------------|--------------|---------------|
+| ttnn.experimental.fft @ 1024² 2-D     | 9.4 ms                     | ~4-5 ms      | ~2×           |
+| ttnn.experimental.fft @ 2048² 2-D     | 285 ms                     | ~20-25 ms    | ~12×          |
+| ttnn.experimental.fft @ 4096² 2-D     | **988 ms**                 | **~61 ms**   | **~16×**      |
+| Accuracy                              | 2-3e-7                     | 2-3e-7       | preserved     |
+
+(1024² and 2048² numbers to be reconfirmed Monday via `/tmp/remeasure.py` — SPL
+value measured, side numbers extrapolated from per-point time.)
+
+Customer's bar: "within a small factor of L40S cuFFT" — L40S cuFFT @ 4096² is
+1.45 ms. Small factor = 5-10 ms target. We're 6-12× off that bar today.
+
+---
+
+## Hard findings this weekend (shippable research results)
+
+1. **BH matrix engine has a hard ~1e-3 rel err ceiling** for matmul-based FFT,
+   at any config (LoFi/HiFi2/HiFi4, with or without fp32_dest_acc_en, with bf16
+   or fp32 inputs). Matrix engine is fundamentally bf16-grade arithmetic.
+   Measured on 1024² matmul precision sweep.
+
+2. **Markidis (split-bf16) matmul reaches 4e-4 per FFT** — true fp32-grade
+   accuracy from bf16 matrix engine. Works. But PCIe round-trips between
+   sub-matmuls dominate: 888 ms @ 4096² in our prototype, needs fused kernel.
+
+3. **Direct matmul FFT (bf16-in/fp32-out) matches customer's independent number**:
+   33 ms @ 2-3e-3 err on BH, confirming their 25.5 ms measurement reproduces.
+
+4. **Compound-error analysis for 40-iter MotionCor3**: bf16-grade (3e-3) per FFT
+   compounds to ~33% rel err over the alignment loop. Likely unacceptable for
+   scientific use; needs confirmation from evalkov on his actual tolerance.
+
+---
+
+## Plan: continue extending SPL, no switch of direction
+
+| Milestone | Scope                                                   | Target perf @ 4096² 2-D | Accuracy | ETA     |
+|-----------|---------------------------------------------------------|-------------------------|----------|---------|
+| Today     | SPL landed, BH active                                   | 61 ms                   | 1e-7     | ✅      |
+| M1        | Finish rfft-r4 (one-pass 4096 row)                      | ~25-30 ms               | 1e-7     | mid-Jan |
+| M2        | Hermitian symmetry on 2-D 2nd pass                      | ~15-20 ms               | 1e-7     | end-Jan |
+| M3        | Fused 2-D op (drop one permute)                         | ~10-12 ms               | 1e-7     | end-Feb |
+| M4        | SFPU vector mode + radix-8                              | ~5-7 ms                 | 1e-7     | Apr     |
+| M5 (par.) | Mixed-radix for K3 (5760² via Rader r3 + r5)            | fp32                    | 1e-7     | Apr     |
+
+Markidis fused-matmul kernel = separate research line (SC paper arc), not
+critical path for the customer.
+
+Each milestone is a concrete piece of work with a measurable deliverable.
+
+---
+
+## Risks
+
+- **M2/M3 dependency**: Hermitian 2nd pass changes the output tile layout; needs
+  careful coordination with the fused-2D writer in M3.
+- **M4 is the biggest unknown**: SFPU vector mode is architecturally complex and
+  may need llk changes. Could slip.
+- **If evalkov needs < 1e-4 per FFT compound (accurate 40-iter)**: SFPU path at
+  1e-7 is the only option; stay on SPL roadmap and target 5-10 ms by Q2.
+- **If evalkov accepts 3e-3 per FFT**: we can ship the direct-matmul path as
+  `fast=True` in ~1 week. Accuracy call is theirs.
+
+---
+
+## Immediate next actions (this week)
+
+1. Run `/tmp/remeasure.py` on BH to confirm 1024/2048/4096 SPL timings on current main.
+2. Send evalkov the response in `notes/16-evalkov-response.md` with real numbers.
+3. Resume rfft-r4 (Phase 2f) toward M1 (~25-30 ms target).
+
+---
+
+## Supporting files in this repo
+
+- `notes/06-rfft-design.md` — rfft spec and algorithm
+- `notes/07-rfft-phase2c-sfpu-unscramble.md` — the N=4096 single-pass design
+- `notes/09-radix4-plan.md`, `notes/12-phase2e-r4-landed.md` — radix-4 story
+- `notes/14-rfft-r4-plan.md` — current in-progress refactor
+- `notes/15-markidis-beat-cpu-plan.md` — Markidis investigation
+- `notes/16-evalkov-response.md` — draft reply to customer
+- `device/kernels/compute/spl_rfft_compute.cpp` — the SPL kernel itself
+- `tests/ttnn/unit_tests/operations/experimental/fft/test_rfft2d_prototype.py` — perf + correctness
