@@ -14,6 +14,8 @@ positions < 2^24), gathers the 128 B cos / sin rows of the positions from the co
 Covers the compact replicated tables only (DSV41_ROPE_COMPACT=1, DSV41_ROPE_SHARD=0: the rel8 production setting); anything else, T > 32,
 or a position tensor in another layout falls back to the stock build (logged once per reason).
 Trace-safe: positions come from the device tensor; runtime args carry buffer addresses and page ranges only.
+DSV41_FUSE_STEP_STATE=2 keeps the outputs per step-state object and rewrites only the position-dependent pages after the first build
+(same values; for consumers that only read the step-state tensors, which is every consumer in this tree).
 """
 
 import os
@@ -32,7 +34,13 @@ _LOGGED = set()
 
 
 def enabled():
-    return os.environ.get("DSV41_FUSE_STEP_STATE", "0") == "1"
+    return os.environ.get("DSV41_FUSE_STEP_STATE", "0") in ("1", "2")
+
+
+def persistent():
+    """DSV41_FUSE_STEP_STATE=2: the outputs are persistent per step-state object; the first build writes every page, later builds only
+    the pages that depend on the positions (two rope tile columns per rope output, ent, valid, nvalid): ~5x fewer page writes."""
+    return os.environ.get("DSV41_FUSE_STEP_STATE", "0") == "2"
 
 
 def n_cores_default():
@@ -91,7 +99,10 @@ def out_spec(T, name):
     }[name]
 
 
-def pages(kind, T, wt):
+def pages(kind, T, wt, rope_only=False):
+    """pages the kernel walks for one output (rope_only: the last two tile columns of the rope outputs)."""
+    if rope_only and kind in (K_ROPE_USER, K_ROPE_ROWS):
+        return 2 * T if kind == K_ROPE_USER else 2
     return {K_ROPE_USER: T * wt, K_ROPE_ROWS: wt, K_ENT: 1, K_VALID: 1, K_NVALID: T}[kind]
 
 
@@ -152,15 +163,24 @@ def build(ss, pos, n_cores=None):
     T, r = int(ss.T), int(ss.ratio)
     mesh = pos.device()
     outs = outputs(T, r, ss.with_indexer, ss.per_user_valid)
-    tens = {}
-    for name, *_ in outs:
-        shp, dt, lay = out_spec(T, name)
-        tens[name] = ttnn.allocate_tensor_on_device(ttnn.Shape(shp), dt, lay, mesh, ttnn.DRAM_MEMORY_CONFIG)
+    key = (T, r, ss.with_indexer, ss.per_user_valid)
+    keep = getattr(ss, "_fss_bufs", None) if persistent() else None
+    rope_only = keep is not None and keep.get("key") == key
+    if rope_only:
+        tens = keep["tens"]  # written in full by an earlier build: only the position-dependent pages change
+    else:
+        tens = {}
+        for name, *_ in outs:
+            shp, dt, lay = out_spec(T, name)
+            tens[name] = ttnn.allocate_tensor_on_device(ttnn.Shape(shp), dt, lay, mesh, ttnn.DRAM_MEMORY_CONFIG)
+        if persistent():
+            # (allocated by the eager compile pass of the runner, before any trace capture; held here for the object's lifetime)
+            ss._fss_bufs = {"key": key, "tens": tens}
     desc, total = [], 0
     for name, kind, wt, cbits, table, neg, pset in outs:
         t = tens[name]
         desc += [t.buffer_address(), t.buffer_page_size(), kind, wt, cbits, table, neg, pset]
-        total += pages(kind, T, wt)
+        total += pages(kind, T, wt, rope_only)
     grid = mesh.compute_with_storage_grid_size()
     per = split(total, min(n_cores or n_cores_default(), grid.x * grid.y))
     cores = [(i % grid.x, i // grid.x) for i in range(len(per))]
@@ -176,7 +196,7 @@ def build(ss, pos, n_cores=None):
     for (x, y), (first, cnt) in zip(cores, per):
         rt[x][y] = [pos.buffer_address(), C.buffer_address(), S.buffer_address(), first, cnt] + desc
     log2r = {0: 0, 1: 0, 2: 1}[r]
-    ct = [T, r, log2r, len(outs), CB_SCRATCH, C.buffer_page_size(), SCRATCH_BYTES]
+    ct = [T, r, log2r, len(outs), CB_SCRATCH, C.buffer_page_size(), SCRATCH_BYTES, 1 if rope_only else 0]
     kd = ttnn.KernelDescriptor(
         kernel_source=os.path.join(KDIR, "ss_build.cpp"),
         source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
@@ -195,7 +215,7 @@ def build(ss, pos, n_cores=None):
     )
     prog = ttnn.ProgramDescriptor(kernels=[kd], semaphores=[], cbs=[cb])
     # program inputs other than runtime-arg VALUES (addresses, page ranges and the output descriptors are re-applied from this
-    # descriptor on a cache hit): the compile-time args (T, ratio, outputs) and the core split
+    # descriptor on a cache hit): the compile-time args (T, ratio, outputs, rope-only) and the core split
     prog.custom_program_hash = (_TAG << 40) | (hash((tuple(ct), len(per), grid.x, total)) & ((1 << 40) - 1))
     ttnn.generic_op([pos, C, S] + [tens[n] for n, *_ in outs], prog)
     st = {"pos": pos}

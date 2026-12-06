@@ -17,7 +17,9 @@
 // zero-initialised build buffers whose data rows are overwritten per page (no per-page zeroing).
 // Tile layout (bf16, 32x32): 4 faces of 16x16, face = (row/16)*2 + col/16, element offset in face (row%16)*16 + col%16.
 //
-// Compile-time args: 0 T, 1 r, 2 log2(r), 3 number of outputs, 4 scratch CB, 5 table page bytes (128), 6 scratch bytes
+// Compile-time args: 0 T, 1 r, 2 log2(r), 3 number of outputs, 4 scratch CB, 5 table page bytes (128), 6 scratch bytes,
+//                    7 rope only (1: the outputs are persistent and their constant pages already written, so only the
+//                    two rope tile columns of each rope output, ent, valid and nvalid are walked; DSV41_FUSE_STEP_STATE=2)
 // Runtime args: 0 pos addr, 1 C table addr, 2 S table addr, 3 first global page, 4 page count,
 //               5 + 8k: output k = {addr, page bytes, kind, width tiles, const bf16 bits, table, negate, position set}
 // SS_BROKEN_MATH: gi = pos and ent = pos (S2 must fail). SS_BROKEN_NOPUSH: waits on semaphore 0 forever (S3 hang).
@@ -87,6 +89,7 @@ void kernel_main() {
     constexpr uint32_t NOUT = get_compile_time_arg_val(3);
     constexpr uint32_t cb_scr = get_compile_time_arg_val(4);
     constexpr uint32_t TAB_PAGE = get_compile_time_arg_val(5);
+    constexpr uint32_t ROPE_ONLY = get_compile_time_arg_val(7);
     static_assert(T >= 1 && T <= 32, "one tile row of users");
 
     const uint32_t pos_addr = get_arg_val<uint32_t>(0);
@@ -160,13 +163,25 @@ void kernel_main() {
         const uint32_t table = get_arg_val<uint32_t>(a + 5);
         const bool neg = get_arg_val<uint32_t>(a + 6) != 0;
         const uint32_t set = get_arg_val<uint32_t>(a + 7);
-        const uint32_t n = kind == K_ROPE_USER ? T * wt : kind == K_ROPE_ROWS ? wt : kind == K_NVALID ? T : 1;
+        const uint32_t n = kind == K_ROPE_USER ? (ROPE_ONLY ? T * 2 : T * wt)
+                           : kind == K_ROPE_ROWS ? (ROPE_ONLY ? 2 : wt)
+                           : kind == K_NVALID    ? T
+                                                 : 1;
+        if (g + n <= first) {  // none of this output's pages is this core's
+            g += n;
+            continue;
+        }
         const InterleavedAddrGen<true> og = {.bank_base_address = addr, .page_size = page};
-        for (uint32_t p = 0; p < n; ++p, ++g) {
+        for (uint32_t q = 0; q < n; ++q, ++g) {
             if (g < first || done >= count) {
                 continue;
             }
             ++done;
+            // page id: rope-only walks the last two tile columns (wt - 2, wt - 1) of every user / of the rows tile row
+            const uint32_t p = !ROPE_ONLY             ? q
+                               : kind == K_ROPE_USER ? (q >> 1) * wt + wt - 2 + (q & 1)
+                               : kind == K_ROPE_ROWS ? wt - 2 + q
+                                                     : q;
             if (kind == K_ROPE_USER || kind == K_ROPE_ROWS) {
                 const uint32_t j = kind == K_ROPE_USER ? p % wt : p;
                 const uint32_t u0 = kind == K_ROPE_USER ? p / wt : 0;

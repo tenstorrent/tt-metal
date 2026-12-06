@@ -10,7 +10,7 @@ one process. Per runner, alternating off / on DECFUSE_ALT times from the same re
     round; compared bit for bit with the first off arm (off vs off shows run-to-run determinism);
   - time: unprofiled replay wall of M (the greedy round), A (verify) and B (accept + commit + drafter), median of 3 x 20 replays after 3 warm ones.
 Programs per trace = device-operation ids issued inside its capture. Results: FD_OUT/decfuse_ab.json and DECFUSE_AB lines.
-Env: DECFUSE_FLAGS (comma list of flags switched on in the ON arm, default both), DECFUSE_ALT (alternations, default 3), DECFUSE_HOSTS_FILE
+Env: DECFUSE_FLAGS (comma list of flags switched on in the ON arm, NAME or NAME=VALUE, default both at 1), DECFUSE_ALT (alternations, default 3), DECFUSE_HOSTS_FILE
 (when set: '<host> decfuse <ts> TIMED start/end ...' lines around the timing loops), plus the FD_* variables of test_fusedec_round_prof.py.
 """
 
@@ -52,7 +52,8 @@ def _timed(what, end=False):
 
 def _set_flags(on):
     for f in FLAGS:
-        os.environ[f] = "1" if on else "0"
+        name, _, val = f.partition("=")  # NAME or NAME=VALUE (the value the ON arm sets; default 1)
+        os.environ[name] = (val or "1") if on else "0"
 
 
 class _ProgCount:

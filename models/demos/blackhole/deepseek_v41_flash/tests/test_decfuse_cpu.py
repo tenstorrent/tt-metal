@@ -271,11 +271,13 @@ def _bf16_from_bits(b):
     return torch.tensor([b], dtype=torch.int16).view(torch.bfloat16)[0]
 
 
-def _mirror(pos, C, S, T, r, with_indexer, per_user_valid, n_cores):
-    """ss_build.cpp's integer maths and page walk (per core: pages [first, first + count) of the module's output list)."""
+def _mirror(pos, C, S, T, r, with_indexer, per_user_valid, n_cores, prev=None):
+    """ss_build.cpp's integer maths and page walk (per core: pages [first, first + count) of the module's output list).
+    prev: the outputs of an earlier build (logical form) -> rope-only walk over them (DSV41_FUSE_STEP_STATE=2)."""
     log2r = {0: 0, 1: 0, 2: 1}[r]
+    rope_only = prev is not None
     outs = FSS.outputs(T, r, with_indexer, per_user_valid)
-    total = sum(FSS.pages(k, T, wt) for _, k, wt, *_ in outs)
+    total = sum(FSS.pages(k, T, wt, rope_only) for _, k, wt, *_ in outs)
     per = FSS.split(total, n_cores)
     pl = [int(v) for v in pos]
     idx = pl
@@ -287,7 +289,11 @@ def _mirror(pos, C, S, T, r, with_indexer, per_user_valid, n_cores):
     res = {}
     for name, kind, wt, *_ in outs:
         shp, dt, lay = FSS.out_spec(T, name)
-        if kind in (FSS.K_ROPE_USER, FSS.K_ROPE_ROWS):
+        if rope_only:
+            res[name] = prev[name].reshape(T, -1).clone() if kind in (FSS.K_ROPE_USER, FSS.K_ROPE_ROWS) else None
+            if kind == FSS.K_NVALID:
+                res[name] = torch.full((T,), float("nan"), dtype=torch.float32)
+        elif kind in (FSS.K_ROPE_USER, FSS.K_ROPE_ROWS):
             res[name] = torch.full((T, wt * 32), float("nan"), dtype=torch.bfloat16)  # logical rows x width
         elif kind == FSS.K_NVALID:
             res[name] = torch.full((T,), float("nan"), dtype=torch.float32)
@@ -297,14 +303,19 @@ def _mirror(pos, C, S, T, r, with_indexer, per_user_valid, n_cores):
     for first, count in per:
         g, done = 0, 0
         for name, kind, wt, cbits, table, neg, pset in outs:
-            n = FSS.pages(kind, T, wt)
-            for p in range(n):
+            n = FSS.pages(kind, T, wt, rope_only)
+            for q in range(n):
                 if g < first or done >= count:
                     g += 1
                     continue
                 written[g] += 1
                 done += 1
                 g += 1
+                p = q
+                if rope_only and kind == FSS.K_ROPE_USER:
+                    p = (q >> 1) * wt + wt - 2 + (q & 1)
+                elif rope_only and kind == FSS.K_ROPE_ROWS:
+                    p = wt - 2 + q
                 if kind in (FSS.K_ROPE_USER, FSS.K_ROPE_ROWS):
                     j = p % wt if kind == FSS.K_ROPE_USER else p
                     users = [p // wt] if kind == FSS.K_ROPE_USER else list(range(T))
@@ -368,3 +379,26 @@ def test_step_state_mirror_vs_stock(T, r):
             assert set(got) == set(ref) - {"pos"}
             for k in got:
                 assert torch.equal(_bits(got[k]), _bits(ref[k])), (k, T, r, cores)
+
+
+@pytest.mark.parametrize("T", SERVED_T)
+@pytest.mark.parametrize("r", [0, 1, 2])
+def test_step_state_mirror_rope_only(T, r):
+    """DSV41_FUSE_STEP_STATE=2: a full build at one set of positions, then rope-only builds over the same outputs at new positions
+    reproduce the stock build of the new positions (the constant pages never depend on the positions)."""
+    P = 1048832
+    g = torch.Generator().manual_seed(100 + T * 10 + r)
+    C = torch.randn(P, 64, generator=g).to(torch.bfloat16)
+    S = torch.randn(P, 64, generator=g).to(torch.bfloat16)
+    S[::5] = 0.0
+    p0 = torch.randint(0, P, (T,), generator=g, dtype=torch.int32)
+    full = _mirror(p0, C, S, T, r, True, True, 64)
+    for step in range(3):
+        p1 = torch.randint(0, P, (T,), generator=g, dtype=torch.int32)
+        p1[0] = step  # positions 0..2: the gi clamp and sin = 0 rows
+        ref = _stock_ref(p1, C, S, T, r, True, True)
+        for cores in (1, 64):
+            got = _mirror(p1, C, S, T, r, True, True, cores, prev=full)
+            for k in got:
+                assert torch.equal(_bits(got[k]), _bits(ref[k])), (k, T, r, cores, step)
+        full = got

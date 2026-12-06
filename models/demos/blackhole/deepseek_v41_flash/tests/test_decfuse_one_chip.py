@@ -8,6 +8,7 @@ step_state: ``DSV41PagedStepState.build`` with compact [P, 64] tables at the rel
     ratio 1 kinds at T = 4 / 6 / 8 / 12 / 16 / 24 (B=4 / 8 / 16, k = 3 / 5), positions from a [T, 32] int32 ctrl tensor exactly as the spec decoder slices them, flag off vs on.
 Every output compared bit for bit (bf16 / fp32 as integer views: catches -0.0 vs +0.0). Then each variant is captured K times in one trace and
 replayed (DECFUSE_REPS replays after a warm one): per-call time = replay wall / K; outputs of the replayed trace compared with the eager ones.
+step_state also times DSV41_FUSE_STEP_STATE=2 (persistent outputs, rope-only rewrites after a full build at other positions).
 Env: DECFUSE_K (calls per trace, default 32), DECFUSE_REPS (default 20), DECFUSE_ONLY (swiglu / step_state), DECFUSE_SS_CORES (comma list of fused
 core counts timed, default 32,64), DECFUSE_OUT (json results).
 """
@@ -292,6 +293,24 @@ def test_step_state_one_chip(mesh_device):
                     replay_ok &= all(_same(tr_f[k], st_s[k])[0] for k in keys)
                     ttnn.release_trace(md, tid_f)
                 os.environ.pop("DSV41_FUSE_STEP_STATE_CORES", None)
+                # DSV41_FUSE_STEP_STATE=2: a full build at other positions writes the persistent outputs, then rope-only builds here
+                ss2 = _ss(md, rope, T, ratio)
+                pos_b = _pos_dev(md, _positions(T, n, P_MAX, seed=T * 7 + ratio + 1000), "ctrl")
+                os.environ["DSV41_FUSE_STEP_STATE"] = "2"
+                ss2.build(pos_b)
+                st_p = ss2.build(pos)
+                d2 = {k: _same(st_s[k], st_p[k]) for k in keys}
+                t_p, tr_p, tid_p, p_p = _trace_time(md, lambda: ss2.build(pos))
+                rep2 = all(_same(tr_p[k], st_s[k])[0] for k in keys)
+                ttnn.release_trace(md, tid_p)
+                row.update(
+                    persist_bitexact=all(v[0] for v in d2.values()),
+                    persist_diffs={k: v[1] for k, v in d2.items() if not v[0]},
+                    persist_replay_equal=rep2,
+                    persist_us=round(t_p * 1e3, 2),
+                    persist_programs=p_p,
+                )
+                ok_all &= row["persist_bitexact"] and rep2
                 os.environ["DSV41_FUSE_STEP_STATE"] = "0"
                 row["replay_equal"] = replay_ok
                 ok_all &= replay_ok
