@@ -104,12 +104,32 @@ def ring_rows(slots: list[torch.Tensor], n: int, lane: int, ring: int, count: in
     return torch.stack(out).float()
 
 
-def snapshot(model, lane: int, n: int, read: Callable, devices: int = 4, qusers: int = 16, p3: bool = True) -> dict:
+def ring_rows_roles(slots: list[torch.Tensor], lane: int) -> torch.Tensor:
+    """V2 (per-user advance) conv ring: the roles ``ring[0..2]`` ARE the rows of tokens n-3, n-2, n-1 at a round boundary (no rotation), see ``GdnShard.enable_v2``."""
+    return torch.stack([slots[j].reshape(-1, slots[j].shape[-1])[lane] for j in range(CONV_HALO)]).float()
+
+
+def qsa_pool_users(model, read: Callable) -> int | None:
+    """Pool users of the QSA chain as allocated (dim 1 of the kv pool of the first QSA layer): 16 (plain B = 32), 8 (V2, ``users // 4`` per pair) or the live users per pair (K-split pool)."""
+    for layer in model.layers:
+        if layer.kind != "gdn":
+            return int(ksp.strip_ones(read(layer.mix.chain.kv, 0)).shape[1])
+    return None
+
+
+def snapshot(
+    model, lane: int, n: int, read: Callable, devices: int = 4, qusers: int = 16, p3: bool = True, *, v2: bool = False, pool_users: int | None = None
+) -> dict:  # fmt: skip
     """The checklist items of ONE lane of a decode ``Qwen4Model`` (see the module docstring).  ``model.layers[i]`` are ``ConverterLayer``s
     (``.kind``, ``.mix``), ``model.parts.ple`` the PLE block (ring mode), ``model.R_head`` the tap, ``model.parts.ple_host`` the host contexts.
+
+    ``v2`` (WP0b, an ``MtpV2Model`` build, state at a round boundary): ``qusers`` = users PER PAIR (B / 2, ``users_of_pair``), ``pool_users`` = the pool slots as allocated (None = ``qusers``,
+    ``qsa_pool_users``); the GDN conv ring is role-keyed (``ring[0..2]`` = tokens n-3 .. n-1); the PLE ring is ``model.ple_lane.ring`` [9,4,32,2048] (slot t mod 9); ``position`` = n
+    (the V2 model keeps no position counter).
     """
     snap: dict = {}
     pair, qslot = lane // qusers, lane % qusers
+    pu = qusers if pool_users is None else pool_users
     for li, layer in zip(model.layer_ids, model.layers):
         for d in range(devices):
             if layer.kind == "gdn":
@@ -120,22 +140,38 @@ def snapshot(model, lane: int, n: int, read: Callable, devices: int = 4, qusers:
                 snap[f"gdn_state[{li}]@{d}"] = (
                     raw.reshape(8, -1, 128, 128)[:, lane] if p3 else raw.reshape(-1, 8, 128, 128)[lane]
                 ).clone()
-                snap[f"gdn_conv_ring[{li}]@{d}"] = ring_rows([read(x, d) for x in s.ring], n, lane, GDN_RING, CONV_HALO)
+                slots = [read(x, d) for x in s.ring]
+                snap[f"gdn_conv_ring[{li}]@{d}"] = (
+                    ring_rows_roles(slots, lane) if v2 else ring_rows(slots, n, lane, GDN_RING, CONV_HALO)
+                )
             else:
                 if d // 2 != pair:  # this chip serves the other pair's users
                     continue
                 ch = layer.mix.chain
-                kv = ksp.strip_ones(read(ch.kv, d))  # [1, qusers, ctx, 2hd] (the K-split pool's ones columns dropped)
-                snap[f"qsa_kv_rows[{li}]@{d}"] = kv.reshape(qusers, -1, kv.shape[-1])[qslot, :n].float()
-                idx = read(ch.idx, d)  # [qusers, 1, blocks, 128]
-                snap[f"qsa_index_keys[{li}]@{d}"] = idx.reshape(qusers, -1, idx.shape[-1])[
+                kv = ksp.strip_ones(
+                    read(ch.kv, d)
+                )  # [1, pool users, ctx, 2hd] (the K-split pool's ones columns dropped)
+                snap[f"qsa_kv_rows[{li}]@{d}"] = kv.reshape(pu, -1, kv.shape[-1])[qslot, :n].float()
+                idx = read(ch.idx, d)  # [pool users, 1, blocks, 128]
+                snap[f"qsa_index_keys[{li}]@{d}"] = idx.reshape(pu, -1, idx.shape[-1])[
                     qslot, : n // INDEX_RATIO
                 ].float()
-                ring = read(ch.ring, d)  # [1, qusers, 32, 128]
-                snap[f"qsa_index_ring[{li}]@{d}"] = ring.reshape(qusers, -1, ring.shape[-1])[qslot].float()
+                ring = read(ch.ring, d)  # [1, pool users, 32, 128]
+                snap[f"qsa_index_ring[{li}]@{d}"] = ring.reshape(pu, -1, ring.shape[-1])[qslot].float()
     ple = getattr(model.parts, "ple", None)
+    lane_ring = getattr(model, "ple_lane", None) if v2 else None
     for d in range(devices):
-        if ple is not None and getattr(ple, "slots", None):
+        if lane_ring is not None:
+            ring9 = read(
+                lane_ring.ring, d
+            )  # [9,4,32,2048]: slot t mod 9 = the normalized conv row of token t (per-lane slot, V2)
+            slots = [ring9[s : s + 1] for s in range(PLE_SLOTS)]
+            rows = [
+                torch.zeros(4, 2048) if t < 0 else slots[t % PLE_SLOTS].reshape(4, -1, 2048)[:, lane].float()
+                for t in range(n - PLE_SLOTS, n)
+            ]
+            snap[f"ple_ring@{d}"] = torch.stack(rows)
+        elif ple is not None and getattr(ple, "slots", None):
             slots = [read(x, d) for x in ple.slots]  # each [1,4,32,2048]
             rows = [
                 torch.zeros(4, 2048) if t < 0 else slots[t % PLE_SLOTS].reshape(4, -1, 2048)[:, lane].float()
@@ -148,17 +184,17 @@ def snapshot(model, lane: int, n: int, read: Callable, devices: int = 4, qusers:
     host = getattr(model.parts, "ple_host", None)
     if host is not None:
         snap["ple_host_tail"] = host.contexts[lane].copy()
-    snap["position"] = int(model.pos)
+    snap["position"] = n if v2 else int(model.pos)
     return snap
 
 
 def nonowner_max_abs(
-    model, lane: int, read: Callable, devices: int = 4, qusers: int = 16, owners: Callable | None = None
-) -> dict:
+    model, lane: int, read: Callable, devices: int = 4, qusers: int = 16, owners: Callable | None = None, pool_users: int | None = None
+) -> dict:  # fmt: skip
     """Largest |value| in the QSA pool slot (kv / idx / ring) of ``lane % qusers`` on every device that must NOT hold the lane's pool (``owners(d)`` False;
     default: the chips of the other pair).  After ``reset_state`` + a masked SP4 prefill all of them are exactly 0."""
     owners = owners or (lambda d: d // 2 == lane // qusers)
-    qslot, out = lane % qusers, {}
+    qslot, out, pu = lane % qusers, {}, (qusers if pool_users is None else pool_users)
     for li, layer in zip(model.layer_ids, model.layers):
         if layer.kind == "gdn":
             continue
@@ -167,7 +203,7 @@ def nonowner_max_abs(
             if owners(d):
                 continue
             for name, t in (("kv", ch.kv), ("idx", ch.idx), ("ring", ch.ring)):
-                x = ksp.strip_ones(read(t, d)).float().reshape(qusers, -1)[qslot]
+                x = ksp.strip_ones(read(t, d)).float().reshape(pu, -1)[qslot]
                 out[f"{name}[{li}]@{d}"] = float(x.abs().max())
     return out
 

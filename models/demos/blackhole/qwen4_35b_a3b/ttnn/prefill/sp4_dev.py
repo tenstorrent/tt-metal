@@ -383,11 +383,12 @@ class LayerPF:
 
 def gdn_hand_off(gp: GdnPrefill, carry, shard, lane: int, pos: int, mesh):
     """Mesh form of ``GdnPrefill.hand_off`` (device ops only: ``ttnn.to_torch`` of a mesh tensor has no composer-less path): the fp32 state into the
-    head-major state's lane, the three raw rows into ring slots ``t % 4`` of tokens ``pos-3 .. pos-1``."""
+    head-major state's lane, the three raw rows into ring slots ``t % 4`` of tokens ``pos-3 .. pos-1`` (a V2 shard, ``enable_v2``: the ROLES ``ring[0..2]``
+    = tokens pos-3 .. pos-1, ``GdnShard.enable_v2``)."""
     rows = shard.rows
     gp.write_lane(carry.state, shard.state, rows, lane)
     for j in range(GDN_HALO):
-        slot = shard.ring[(pos - GDN_HALO + j) % 4]
+        slot = shard.ring[j if getattr(shard, "v2", None) is not None else (pos - GDN_HALO + j) % 4]
         h = int(slot.shape[2])
         sel = torch.zeros(1, 1, h, 1)
         sel[0, 0, lane, 0] = 1.0
@@ -424,7 +425,13 @@ class PleView:
 
     def hand_off(self, window, binding, n: int) -> dict:
         p = self.model.parts
-        plem.handoff_lane(p.ple.slots, window, binding.user, n, self.model.mesh)
+        lane_ring = getattr(
+            self.model, "ple_lane", None
+        )  # an MtpV2Model keeps its PLE ring in ONE tensor [9,4,32,2048] (per-lane slots), not in ``ple.slots``
+        if lane_ring is not None:
+            plem.handoff_lane_ring(lane_ring.ring, window, binding.user, n, self.model.mesh)
+        else:
+            plem.handoff_lane(p.ple.slots, window, binding.user, n, self.model.mesh)
         tail = getattr(self, "prompt_tail", [])
         p.ple_host.reset(binding.user, tail)
         return {"ple_ring": "9 slots", "ple_host_tail": list(tail)}

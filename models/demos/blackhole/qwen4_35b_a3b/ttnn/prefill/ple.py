@@ -192,3 +192,16 @@ def handoff_lane(slots, tail, lane: int, total_tokens: int, mesh):
         ttnn.copy(new, slot)
         _free(row, row_t, put, kept, new)
     _free(keep, onehot)
+
+
+def handoff_lane_ring(ring, tail, lane: int, total_tokens: int, mesh):
+    """``handoff_lane`` for a decode ring that is ONE tensor ``[9,4,32,2048]`` (``mtp_v2.PleLaneRing.ring``, slot t mod 9 = token t): the 9 slots are sliced out, ``handoff_lane``
+    fills lane ``lane`` of them (other lanes keep their rows), and the stack is copied back in place."""
+    slots = [
+        ttnn.slice(ring, (s, 0, 0, 0), (s + 1, BRANCHES, int(ring.shape[2]), HIDDEN), memory_config=DRAM)
+        for s in range(STATE_SLOTS)
+    ]
+    handoff_lane(slots, tail, lane, total_tokens, mesh)
+    new = ttnn.concat(slots, dim=0, memory_config=DRAM)
+    ttnn.copy(new, ring)
+    _free(new, *slots)
