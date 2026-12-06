@@ -116,4 +116,22 @@ inline void calculate_sub_uint32([[maybe_unused]] std::uint32_t scalar) {
     unary_uint32_binop_with_scalar_is_not_supported_on_quasar();
 }
 
+// Integer multiply by a scalar is not implemented on Quasar. As above, the Compute API keeps mul_unary_tile_int32 /
+// mul_unary_tile_uint32 on every arch; a kernel that calls one fails to build.
+[[gnu::error("mul_unary_tile_int32 / mul_unary_tile_uint32 are not supported on Quasar")]] void
+unary_int_mul_with_scalar_is_not_supported_on_quasar();
+
+template <bool APPROXIMATION_MODE>
+inline void mul_int32_unary_init() {}
+
+template <bool APPROXIMATION_MODE, int ITERATIONS>
+inline void calculate_mul_int32([[maybe_unused]] std::uint32_t scalar) {
+    unary_int_mul_with_scalar_is_not_supported_on_quasar();
+}
+
+template <bool APPROXIMATION_MODE, int ITERATIONS>
+inline void calculate_mul_uint32([[maybe_unused]] std::uint32_t scalar) {
+    unary_int_mul_with_scalar_is_not_supported_on_quasar();
+}
+
 }  // namespace ckernel::sfpu
