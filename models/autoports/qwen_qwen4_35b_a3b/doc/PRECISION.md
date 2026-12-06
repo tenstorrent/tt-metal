@@ -239,3 +239,16 @@ Per-token stages of pf, fp32 ops applied to the device's own stage inputs (scrat
 L1 / 10 / 11 / 15 / 17 / 20 / 27 / 37 (not where the builds separate). So the builds separate in the sequence-mixing
 blocks of L21 (GDN), L22 (GDN), L23 (QSA), then the gap is carried, not grown. Not the GR / inject / MoE stages; not
 the L21 GDN prefill op on fp32 inputs (above, <= 0.0094).
+
+Hybrid builds of `long` (hyb_long, 0e072380419, 12-05 23:52Z; prefill to P0, teacher-forced decode for the rest of the
+32K prompt; one scorer, bound 0.0137 / 96.04 %, n 299):
+| build | KL | top-1 |
+|---|---|---|
+| prefill all (exp approx on, l2exp_pf) | 0.0158 | 93.98 % |
+| decode the last 1024 (P0 31744) | 0.0164 | 93.31 % |
+| decode the last 8192 (P0 24576) | 0.0151 | 92.64 % |
+| decode the last 16384 (P0 16384) | 0.0158 | 91.97 % |
+| decode all but 16 (p16_decbuild) | 0.0146 | 94.31 % |
+No trend with the decoded range (spread 92.0-94.3 %, ~1.5 SE at n 299), and the fully decode-built context fails the same
+bound. "long alone" is not a prefill defect: every build of this text is below the long rule at n 299; long2 and the
+pooled long + long2 row pass. No fix (rule: recovery only with the whole prompt decoded -> no fix; here not even then).
