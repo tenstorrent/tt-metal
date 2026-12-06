@@ -295,8 +295,8 @@ inline void _llk_unpack_A_init_(
     LLK_ASSERT(BType != BroadcastType::COL || num_faces == 4, "Unary Broadcast Column requires num_faces == 4 (32x32 only)");
     LLK_ASSERT(transpose_of_faces == 0 || face_r_dim == 16, "Partial faces are not supported for transpose datacopy, face_r_dim must be 16 rows");
     LLK_ASSERT(transpose_of_faces == 0 || num_faces == 4 || num_faces == 1, "Transpose requires num_faces == 4 or 1 (32x32 and 16x16 only)");
-    // Within-face transpose with 32-bit unpack to dest gives wrong output on every tile shape; the
-    // compute API transposes within faces on the math thread instead.
+    // Within-face transpose with 32-bit unpack to dest gives wrong output on every tile shape;
+    // transpose_init transposes within faces on the math thread instead.
     LLK_ASSERT(
         within_face_16x16_transpose == 0 || !should_unpack_to_dest(unpack_to_dest, unpack_src_format, unpack_dst_format),
         "Within-face transpose is not supported with unpack to dest; use transpose_dest on the math thread");
