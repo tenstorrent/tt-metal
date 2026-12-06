@@ -235,20 +235,54 @@ class _CallPlan:
     program: object  # _pd.CachedProgram, or None for a zero-volume output (nothing to write, no program)
 
 
-def _output(input_tensor, optional_tensor, spec, keep_input_topology):
+# Perf 1: the nanobind functions behind ttnn.allocate_tensor_on_device / ttnn.generic_op. Their FastOperation
+# wrappers cost ~1 us each per call; when the wrapper would take its fast path anyway (fast runtime mode, no
+# comparison mode, no logging, no python-io graph recording) the op calls the function directly, which is
+# exactly what the wrapper would run. Otherwise it goes through the wrapper.
+# The op module is imported while ttnn itself is still initializing, so these are looked up on first use.
+_wrapped = None  # (allocate, allocate_fn, generic_op, generic_op_fn, config, is_python_io_recording_enabled)
+
+
+def _ttnn_entry_points():
+    global _wrapped
+    if _wrapped is None:
+        _wrapped = (
+            ttnn.allocate_tensor_on_device,
+            ttnn.allocate_tensor_on_device.function,
+            ttnn.generic_op,
+            ttnn.generic_op.function,
+            ttnn.CONFIG,
+            ttnn.graph.is_python_io_recording_enabled,
+        )
+    return _wrapped
+
+
+def _wrappers_bypassable() -> bool:
+    config, recording = _ttnn_entry_points()[4:]
+    return (
+        config.enable_fast_runtime_mode
+        and not config.enable_comparison_mode
+        and not config.enable_logging
+        and not recording()
+    )
+
+
+def _output(input_tensor, optional_tensor, spec, keep_input_topology, raw=False):
     if optional_tensor is not None:
         return optional_tensor
-    output_tensor = ttnn.allocate_tensor_on_device(spec, input_tensor.device())
+    allocate, allocate_fn = _ttnn_entry_points()[0:2]
+    output_tensor = (allocate_fn if raw else allocate)(spec, input_tensor.device())
     # A fresh allocation gets the device's full mesh topology; native's has the input's on most forms.
     if keep_input_topology:
         output_tensor.update_tensor_topology(input_tensor.tensor_topology())
     return output_tensor
 
 
-def _launch(output_tensor, program):
+def _launch(output_tensor, program, raw=False):
     if program is not None:  # None: zero volume, nothing to write (native launches no program either)
         # The output is the only io tensor: the input's buffer is never bound to the program.
-        ttnn.generic_op([output_tensor], program.descriptor_for(output_tensor))
+        generic_op, generic_op_fn = _ttnn_entry_points()[2:4]
+        (generic_op_fn if raw else generic_op)([output_tensor], program.descriptor_for(output_tensor))
     return output_tensor
 
 
@@ -283,6 +317,31 @@ def _check_optional(input_tensor, optional_tensor, call: _CallPlan):
         _validate_structure(input_tensor, optional_tensor, form)  # raises with the mismatching attribute
 
 
+class _Recent:
+    """The most recent signature (Perf 1): a repeated call is matched by identity / equality on the objects the
+    call already holds, with no key tuple built. Equal input spec covers shape, padded shape, dtype, layout,
+    memory config and tile; the device is compared by identity and the overrides by value."""
+
+    __slots__ = ("device", "spec", "overrides", "knobs", "call")
+
+    def __init__(self, device, spec, overrides, knobs, call):
+        self.device = device
+        self.spec = spec
+        self.overrides = overrides
+        self.knobs = knobs
+        self.call = call
+
+
+_recent = None
+
+
+def _run_memoized(tensor, optional_tensor, call: _CallPlan):
+    raw = _wrappers_bypassable()
+    if optional_tensor is not None:
+        _check_optional(tensor, optional_tensor, call)
+    return _launch(_output(tensor, optional_tensor, call.spec, call.keep_input_topology, raw), call.program, raw)
+
+
 def g6_zeros_like(
     tensor: ttnn.Tensor = None,
     *,
@@ -294,6 +353,18 @@ def g6_zeros_like(
     input_tensor: ttnn.Tensor = None,
 ) -> ttnn.Tensor:
     """ttnn.zeros_like's call signature (`tensor` positional or keyword; `input_tensor=` also taken)."""
+    global _recent
+    recent = _recent
+    if recent is not None and input_tensor is None and device is None and isinstance(tensor, ttnn.Tensor):
+        if (
+            recent.overrides == (dtype, layout, memory_config)
+            and tensor.spec == recent.spec
+            and ttnn.is_tensor_storage_on_device(tensor)
+            and tensor.device() is recent.device
+            and recent.knobs == _pd.knobs()
+        ):
+            return _run_memoized(tensor, optional_tensor, recent.call)
+
     if (tensor is None) == (input_tensor is None):
         raise TypeError("g6_zeros_like: pass exactly one input tensor (positional, tensor= or input_tensor=)")
     if tensor is None:
@@ -304,6 +375,7 @@ def g6_zeros_like(
 
     if not _is_device_tensor(tensor):
         validate(tensor)  # raises: the input must be a device tensor
+    knobs = _pd.knobs()
     key = (
         tensor.device().id(),
         tensor.dtype,
@@ -312,16 +384,15 @@ def g6_zeros_like(
         dtype,
         layout,
         memory_config,
-        _pd.knobs(),
+        knobs,
     )
     spec = tensor.spec
     entries = _call_cache.get(key)
     if entries is not None:
         for entry_spec, call in entries:
             if entry_spec == spec:
-                if optional_tensor is not None:
-                    _check_optional(tensor, optional_tensor, call)
-                return _launch(_output(tensor, optional_tensor, call.spec, call.keep_input_topology), call.program)
+                _recent = _Recent(tensor.device(), spec, (dtype, layout, memory_config), knobs, call)
+                return _run_memoized(tensor, optional_tensor, call)
 
     form = validate(tensor, optional_tensor=optional_tensor, dtype=dtype, layout=layout, memory_config=memory_config)
     output_tensor, call = _first_call(tensor, optional_tensor, form)
@@ -331,4 +402,5 @@ def g6_zeros_like(
     if len(entries) >= _CALL_CACHE_SIZE:
         entries.clear()
     entries.append((spec, call))
+    _recent = _Recent(tensor.device(), spec, (dtype, layout, memory_config), knobs, call)
     return output_tensor
