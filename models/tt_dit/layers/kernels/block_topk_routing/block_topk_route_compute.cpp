@@ -32,7 +32,8 @@
 //
 // Compile-time args: 0 H, 1 NBPT, 2 NBGT, 3 DT, 4 KT, 5 MC, 6 NX, 7 NY, 8 UNITS, 9 COARSE, 10 SCALE (fp32 bits),
 // 11 RT (32-row tile rows per shard), 12 PC (column tiles per chunk of p),
-// 13 NCORES (the cores that take units, the first NCORES in row-major order), then the pool compute's.
+// 13 NCORES (the cores that take units, the first NCORES in row-major order), 14 DIAGONAL (each Q block also keeps its
+// own block; the writer's), then the pool compute's.
 
 #include <cstdint>
 
@@ -128,7 +129,7 @@ void kernel_main() {
     static_assert(NBPT > 0);
 
     compute_kernel_hw_startup(cb_q, cb_k, cb_s);
-    block_pool::pool<14>();
+    block_pool::pool<15>();
 
     const uint32_t ci = static_cast<uint32_t>(get_absolute_logical_y()) * NX + get_absolute_logical_x();
     const uint32_t unit_start = ci * UNITS / NCORES;

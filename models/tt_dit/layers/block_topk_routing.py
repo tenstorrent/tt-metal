@@ -23,7 +23,8 @@ run two phases on every core but the senders:
 Global padded block ``s * nb_pad + b`` is block ``b`` of shard ``s``. A scored Q block keeps every candidate block
 whose fp32 score reaches its k-th largest candidate score (ties at the k-th value are all kept) plus every exempt
 block; an unscored Q block keeps every block (a dense row) when it holds a real token, and nothing when it is a
-pad block.
+pad block. With ``force_diagonal`` every Q block also keeps its own block ``s * nb_pad + b`` (cube sparse attention);
+on a pad block that column holds no token, so the attention op drops it.
 
 ``update`` writes a request's geometry and ``k`` into buffers whose shapes depend only on the constructor
 arguments, in place when traced, so one capture replays for every request; the sort always runs ``k_max`` wide.
@@ -82,7 +83,9 @@ class RoutingRequest:
     k: int
 
 
-def torch_reference(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, request: RoutingRequest) -> dict:
+def torch_reference(
+    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, request: RoutingRequest, *, force_diagonal: bool = False
+) -> dict:
     """The math of the device op on shards ``[S, H, rows, D]``.
 
     Returns ``q_bar``, ``k_bar``, ``v_bar`` ([S, H, nb_pad, D], bf16-rounded block means), ``scores``
@@ -122,6 +125,9 @@ def torch_reference(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, request: 
     kept |= exempt
     unscored = ~request.scored[:, None, :].expand(kept.shape[:3])
     kept[unscored] = (request.counts > 0)[:, None, :, None].expand_as(kept)[unscored]
+    if force_diagonal:
+        for s in range(S):
+            kept[s, :, torch.arange(nb_pad), s * nb_pad + torch.arange(nb_pad)] = True
 
     probs = torch.softmax(scores.masked_fill(~real, -float("inf")) / math.sqrt(D), dim=-1)
     coarse = torch.einsum("shbc,hcd->shbd", probs, v_glob)
@@ -149,8 +155,10 @@ class BlockTopKRouting:
         rows: int,
         k_max: int,
         math_fidelity=ttnn.MathFidelity.HiFi4,
+        force_diagonal: bool = False,
     ) -> None:
         assert rows % TILE == 0 and head_dim % TILE == 0, (rows, head_dim)
+        self.force_diagonal = force_diagonal
         self.mesh_device = mesh_device
         self.ccl_manager = ccl_manager
         self.sp_axis = sp_axis
@@ -449,7 +457,7 @@ class BlockTopKRouting:
         if total(PC) > L1_CB_BUDGET:
             raise ValueError(f"block_topk_route circular buffers need {total(PC)} B of L1 (> {L1_CB_BUDGET})")
         sizes += chunk_sizes(PC)
-        ct = [H, NBPT, NBGT, DT, KT, MC, nx, ny, units, int(coarse), scale, RT, PC, ncores]
+        ct = [H, NBPT, NBGT, DT, KT, MC, nx, ny, units, int(coarse), scale, RT, PC, ncores, int(self.force_diagonal)]
         reader_ct = ct + self._accessor_args(*ins) + pool_ct + self._accessor_args(x, x, x, self.pool_counts.value)
         writer_ct = ct + self._accessor_args(*outs) + pool_ct + self._accessor_args(q_bar, kv_g)
         cbs = [self._cb(i, n, cores, TILE_BYTES_FP32 if dt == f32 else TILE_BYTES_BF16, dt) for i, n, dt in sizes]

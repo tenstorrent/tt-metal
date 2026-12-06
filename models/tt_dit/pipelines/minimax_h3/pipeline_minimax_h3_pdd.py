@@ -72,7 +72,7 @@ class MiniMaxH3PDDPipeline(MiniMaxH3Pipeline):
                 f"VSA runs {VSA_TILE_TOKENS}-token tiles over the target video only; the export was trained on "
                 f"{self.pdd.vsa_tile_size}-token tiles with reference videos kept at {self.pdd.vsa_ref_keep_rate}"
             )
-            if self.vsa_config.sparsity != self.pdd.vsa_sparsity:
+            if self.vsa_config.coarse and self.vsa_config.sparsity != self.pdd.vsa_sparsity:
                 logger.warning(
                     f"VSA sparsity {self.vsa_config.sparsity} overrides the export's {self.pdd.vsa_sparsity}"
                 )
@@ -122,11 +122,12 @@ class MiniMaxH3PDDPipeline(MiniMaxH3Pipeline):
         for head, params in self._pdd_head_states[0].items():
             for name, tensor in params.items():
                 state[f"{head}.{name}"] = tensor
-        if self.vsa_config is None:
+        if self.vsa_config is None or not self.vsa_config.coarse:
             gates = [key for key in state if key.endswith(_GATE_SUFFIX)]
             for key in gates:
                 del state[key]
-            logger.warning(f"PDD export without vsa_config: {len(gates)} trained VSA gates dropped, attention is dense")
+            how = "attention is dense" if self.vsa_config is None else "cube sparse attention has no coarse branch"
+            logger.warning(f"PDD export: {len(gates)} trained VSA gates dropped, {how}")
         return state
 
     def _dit_weight_mode(self) -> str:
