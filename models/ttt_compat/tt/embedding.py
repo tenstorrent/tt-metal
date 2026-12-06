@@ -40,29 +40,29 @@ class Embedding(LightweightModule):
     def update(self, *, embed_tokens: ttnn.Tensor) -> None:
         """In-place replace the embedding table via ``ttnn.copy``.
 
-        HF-format input (see ``LLAMA_WEIGHT_TRANSFER.md``): ``embed_tokens`` is
+        HF-format input (see ``WEIGHT_TRANSFER.md``): ``embed_tokens`` is
         ``model.embed_tokens.weight``, shape ``(1, 1, vocab_size, hidden_size)``,
         bf16, TILE, DRAM-interleaved, replicated.
 
         No vocab padding: the assert requires ``vocab_size == padded_vocab_size``
         (always true for Llama-3.2-1B-Instruct); padding would need extending.
 
-        Single-device-only: ``self.weights``' ``(None, 3)`` sharding is a no-op
-        on a 1x1 mesh; a multi-device mesh needs a ``ttnn.mesh_partition(dim=3,
-        cluster_axis=1)`` before the copy. Buffer address is preserved so any
-        captured trace stays valid.
+        ``self.weights`` is ``(None, 3)``-sharded: on a 1 x N mesh each device
+        holds all vocab rows and its chunk of the hidden columns. A vocab-sharded
+        input (from a TP vocab-parallel embedding) is all-gathered on its rows
+        first; then ``ttnn.mesh_partition(dim=3, cluster_axis=1)`` keeps each
+        device's columns. Buffer address is preserved so any captured trace
+        stays valid.
         """
-        assert self.num_devices == 1, (
-            f"Embedding.update for num_devices > 1 is not yet implemented "
-            f"(got num_devices={self.num_devices}); the multi-device path "
-            "needs a ttnn.mesh_partition(dim=3, cluster_axis=1) into the "
-            "(None, 3)-sharded buffer before copy."
-        )
         assert self.vocab_size == self.padded_vocab_size, (
             f"Embedding.update requires self.vocab_size == self.padded_vocab_size "
             f"(got {self.vocab_size} vs {self.padded_vocab_size}); "
             "padding the embedding table is not yet supported."
         )
+        if embed_tokens.shape[-2] < self.vocab_size:
+            embed_tokens = ttnn.all_gather(embed_tokens, 2, cluster_axis=1)
+        if self.num_devices > 1:
+            embed_tokens = ttnn.mesh_partition(embed_tokens, dim=3, cluster_axis=1)
 
         copy_to_buffer(embed_tokens, self.weights, self._dtype)
 

@@ -295,9 +295,10 @@ class Transformer(LightweightModule):
         hf_rope: bool = False,
     ) -> None:
         """In-place replace every weight from an HF-keyed dict of on-device 4D
-        ttnn tensors (replicated, DRAM-interleaved, TILE, bf16). Keys follow HF
-        safetensors naming; shapes are HF Linear/gamma/embedding wrapped in two
-        leading unit dims.
+        ttnn tensors (DRAM-interleaved, TILE, bf16; replicated, or on a 1 x N TP
+        mesh each device's chunk, as WEIGHT_TRANSFER.md §3 describes). Keys follow
+        HF safetensors naming; shapes are per device: the HF shape wrapped in two
+        leading unit dims, with the shard dim divided by the TP size for a sharded key.
 
         Strict by construction: every required key must be present (missing ->
         ``KeyError``) and every provided key consumed by exactly one leaf
@@ -316,6 +317,21 @@ class Transformer(LightweightModule):
         Every existing buffer keeps its device allocation, so captured traces
         and the prefetcher's recorded addresses stay valid.
         """
+        if self.args.num_devices > 1:
+            unsupported = [
+                name
+                for name, used in (
+                    ("Galaxy", self.args.is_galaxy),
+                    ("the fused all-gather matmul", self.args.use_fused_all_gather_matmul),
+                    ("padded attention heads", self.args.unpadded_n_kv_heads != self.args.n_kv_heads),
+                )
+                if used
+            ]
+            if unsupported:
+                raise NotImplementedError(
+                    f"Transformer.update_weights on {self.args.num_devices} devices does not support "
+                    f"{', '.join(unsupported)}"
+                )
         unconsumed = set(hf_state_dict.keys())
 
         def consume(key: str) -> ttnn.Tensor:

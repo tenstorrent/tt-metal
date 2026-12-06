@@ -5,6 +5,7 @@
 #include "mesh_device.hpp"
 
 #include "hostdevcommon/common_values.hpp"
+#include "ttnn/device.hpp"
 #include "ttnn/distributed/api.hpp"
 #include "ttnn/distributed/types.hpp"
 
@@ -19,7 +20,9 @@ MeshDevice::MeshDevice(
         DEFAULT_L1_SMALL_SIZE,
         DEFAULT_TRACE_REGION_SIZE,
         num_command_queues,
-        tt::tt_metal::DispatchCoreConfig{},
+        // The type ttnn.open_mesh_device picks: ETH on N300 and T3K, where WORKER runs out of dispatch cores for
+        // two command queues.
+        tt::tt_metal::DispatchCoreConfig{ttnn::device::create_cluster_aware_dispatch_config().get_dispatch_core_type()},
         /*offset=*/std::nullopt,
         /*physical_device_ids=*/device_ids)) {
     assert(m_mesh_device);

@@ -14,8 +14,15 @@ from typing import Any, Deque, Dict, Iterator, List, Optional, Tuple
 import ttnn
 
 from ..distributed import exit_on_error
-from .transport import duplicate_distributed_context, recv_frame, recv_weight_dict, send_frame, send_weight_dict
-from .weight_bridge import _manifest_entries, _validate_source_tensor
+from .transport import duplicate_distributed_context, recv_frame, send_frame
+from .weight_wire import (
+    build_manifest,
+    entry_messages,
+    local_shape,
+    read_manifest,
+    receive_entries,
+    validate_source_tensor,
+)
 
 # Tags are matched only within this bridge's own communicator, so they cannot collide with other MPI traffic.
 _TAG_MANIFEST_LEN, _TAG_MANIFEST_BODY, _TAG_WEIGHT_LEN, _TAG_WEIGHT_BODY = 0, 1, 2, 3
@@ -121,6 +128,7 @@ class ThreadedWeightBridge:
         self._events: List[Any] = []
         self._read_events: List[Any] = []
         self._pads: Optional[Dict[str, ttnn.Tensor]] = None
+        self._manifest: Optional[dict] = None
         self._recv_pads: Optional[List[Dict[str, ttnn.Tensor]]] = None
 
     @classmethod
@@ -158,7 +166,7 @@ class ThreadedWeightBridge:
 
     def send_weights(self, weights: Dict[str, ttnn.Tensor], version: int) -> None:
         for k in sorted(weights):
-            _validate_source_tensor(k, weights[k])
+            validate_source_tensor(k, weights[k])
         with self._cv:
             if self._closed:
                 raise RuntimeError("ThreadedWeightBridge.send_weights called after close")
@@ -167,6 +175,8 @@ class ThreadedWeightBridge:
             self._ensure_send_pads(weights)
             for k in sorted(weights):
                 ttnn.copy(weights[k], self._pads[k])
+            # From the source tensors: the send pads carry no shard label.
+            self._manifest = build_manifest(weights, self._mesh.shape, weight_version=int(version))
             self._events = [ttnn.record_event(self._mesh, 0)]
             self._version, self._pending = int(version), True
             self._cv.notify_all()
@@ -218,17 +228,10 @@ class ThreadedWeightBridge:
             return self._pending
 
     def _send_pads(self) -> None:
-        keys = sorted(self._pads)
-        manifest = {"weight_version": self._version, "entries": _manifest_entries(self._pads, keys)}
-        self._send_blob(json.dumps(manifest).encode("utf-8"), _TAG_MANIFEST_LEN, _TAG_MANIFEST_BODY)
-        send_weight_dict(
-            self._ctx.send, self._pads, self._read_device0, self._peer_rank, _TAG_WEIGHT_LEN, _TAG_WEIGHT_BODY
-        )
-
-    def _read_device0(self, pad: ttnn.Tensor):
-        host = ttnn.from_device(ttnn.get_device_tensors(pad)[0], blocking=False, queue_id=1)
-        ttnn.event_synchronize(ttnn.record_event(self._mesh, 1))
-        return ttnn.to_torch(host)
+        self._send_blob(json.dumps(self._manifest).encode("utf-8"), _TAG_MANIFEST_LEN, _TAG_MANIFEST_BODY)
+        for entry in self._manifest["entries"]:
+            for blob in entry_messages(self._pads[entry["key"]], entry, cq_id=1):
+                self._send_blob(blob, _TAG_WEIGHT_LEN, _TAG_WEIGHT_BODY)
 
     def _send_blob(self, blob: bytes, len_tag: int, body_tag: int) -> None:
         send_frame(self._ctx.send, blob, self._peer_rank, len_tag, body_tag)
@@ -236,11 +239,11 @@ class ThreadedWeightBridge:
     def _receiver_loop(self) -> None:
         with exit_on_error():
             while (body := self._recv_blob(_TAG_MANIFEST_LEN, _TAG_MANIFEST_BODY)) is not None:
-                manifest = json.loads(body.decode("utf-8"))
+                manifest = read_manifest(body, self._submeshes)
                 with self._cv:
                     while self._pending:
                         self._cv.wait()
-                self._recv_into_pads(manifest["entries"])
+                self._recv_into_pads(manifest)
                 with _capture_lock:
                     events = [ttnn.record_event(submesh, 1) for submesh in self._submeshes]
                 with self._cv:
@@ -254,31 +257,27 @@ class ThreadedWeightBridge:
     def _recv_blob(self, len_tag: int, body_tag: int) -> Optional[bytes]:
         return recv_frame(self._ctx.recv, self._peer_rank, len_tag, body_tag)
 
-    def _recv_into_pads(self, entries: List[dict]) -> None:
+    def _recv_into_pads(self, manifest: dict) -> None:
         if self._recv_pads is None:
             with _capture_lock:
                 self._recv_pads = [
                     {
                         e["key"]: ttnn.allocate_tensor_on_device(
-                            ttnn.Shape(e["shape"]),
+                            ttnn.Shape(local_shape(e)),
                             getattr(ttnn.DataType, e["dtype"]),
                             getattr(ttnn.Layout, e["layout"]),
                             submesh,
                             ttnn.DRAM_MEMORY_CONFIG,
                         )
-                        for e in entries
+                        for e in manifest["entries"]
                     }
                     for submesh in self._submeshes
                 ]
         with _capture_lock:
             for event in self._read_events:
                 ttnn.wait_for_event(1, event)
-        for e, tensor in recv_weight_dict(self._ctx.recv, entries, self._peer_rank, _TAG_WEIGHT_LEN, _TAG_WEIGHT_BODY):
-            host = ttnn.from_torch(
-                tensor,
-                dtype=getattr(ttnn.DataType, e["dtype"]),
-                layout=getattr(ttnn.Layout, e["layout"]),
-            )
-            for pads in self._recv_pads:
+        recv = lambda: self._recv_blob(_TAG_WEIGHT_LEN, _TAG_WEIGHT_BODY)
+        for e, hosts in receive_entries(manifest, recv, self._submeshes):
+            for pads, host in zip(self._recv_pads, hosts):
                 with _capture_lock:
                     ttnn.copy_host_to_device_tensor(host, pads[e["key"]], cq_id=1)
