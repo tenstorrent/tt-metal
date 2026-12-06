@@ -275,8 +275,21 @@ Status: matvec / broadcast / experts stages built on it (tt/mk/matvec.py, tt/mk/
   only; C::ABL compile-time, so each mask is its own JIT build; one "[abl] ..." line per process when set; served
   paths call abl.assert_off): 1 all SFPU math, 2 recurrence pass1 / pass2 math, 4 reader input scatter, 8 state DMA
   (read + write back), 16 conv / gate math (gdn_pre conv / silu / g / beta, gdn_prep, gdn_norm). Every CB wait / push
-  / pop, barrier and semaphore is kept. Recurrence bound = 10, all GDN-internal = 31. Per-bit test_mk_layer deltas
-  and the traced 40-layer bounds: below when measured (gdn_abl).
+  / pop, barrier and semaphore is kept. Recurrence bound = 10, all GDN-internal = 31.
+  Measured (gdn_abl, snapshot 338c9a93a51, 2026-12-06; gate ABL 0: test_mk_layer L0 B 1 / 8 tiny PASS, 120.5 / 199.2
+  us). Per bit, test_mk_layer L0 B 1 tiny (gdn stage end / layer, us; base 50.8 / 120.5; FAIL vs golden expected,
+  none hung): 1 47.8 / 117.9 (-3.0 / -2.6, FAIL); 2 49.7 / 119.6 (-1.1, FAIL); 4 50.8 / 120.8 (no-op: the layer
+  build uses IN_PERM, which bit 4 does not gate; PASS); 8 50.7 / 120.4 (-0.1: state DMA hidden at B 1, FAIL); 16
+  49.7 / 119.3 (-1.1, FAIL). The GDN stage spans in_proj end 39.6 -> 50.8 (11.2 us) but all its math is ~3 us: the
+  rest is input / output latency and sync.
+  Traced test_decode_stack 40 layers (us/step; base / 10 recurrence / 16 conv-gate / 31 all):
+  B 1 4K 6035 / 5975 / 6020 / 5918 -> GDN-internal work is ~0.12 ms (2 %) of B 1's 6.0 ms (agrees with 30 GDN
+  layers x ~3 us). B 1 32K 6479 / 6325 / 6808 / 6706; B 16 4K 12778 / 12226 / 13034 / 11697; B 16 32K 14671 /
+  16471 / 17275 / 15948; B 32 4K base 21794, 8 21562 (-0.23 ms), 10 21574 (-0.22 ms).
+  Caveat: with a bit set the GDN output is garbage, and data-dependent downstream stages change cost (MoE expert
+  selection: distinct experts at B >= 8; QSA block selection at 32K), so only B 1 4K is a clean bound; the 32K and
+  B >= 16 cells (several slower than base) are confounded. A clean bound there needs the routing / selection pinned
+  (e.g. a QMK_ABL_MOE / QSA bit that fixes top-k), not more GDN bits. Verdict: GDN internals are not a B 1 lever.
 
 ## Gated-residual stages (tt/mk/gr_stage.py, kernels/stages/gr.hpp + gr_sfpu.hpp; owner: GDN/GR stages)
 v2 (flat glue + gathered feeds). API (frozen; layer.py, head_stage.py, the PLE / layer tests use it):
