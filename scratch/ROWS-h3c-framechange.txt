@@ -1,0 +1,17 @@
+ROWS olderos-h3c-framechange: h3c changes a little less from frame to frame than served, on all 10 seeds, and most of that drop is flicker, not motion. Mean absolute luma change between consecutive frames (frames 1-242, raw export, same noise per seed), served | h3c | ratio: whole frame (inside MARGIN=16) 1.645 | 1.518 | 0.92; head window (BOX=100,330,320,240) 4.501 | 4.091 | 0.91. Against the frame one second earlier (t and t-24, where flicker counts little): whole 8.096 | 7.747 | 0.96; head 20.757 | 20.175 | 0.97. For scale: h3c's still-pixel fur flicker reads 0.901 of served's in the 10-seed table.
+AI look (mine, not a person's) at frames 0, 60, 120, 180, 242 of seeds 47 and 50, the two clips whose dynamic_degree went 1 (served) to 0 (h3c): both arms show the same poses and positions at every one of the five frames (hedgehog arms out, hands to face, arms out again; rabbit turns, leans to the hose reel, stands with arms open), the camera is still in both. I see no less movement of subject or camera in h3c.
+What dynamic_degree is (VBench's code): 0 or 1 per clip; 1 when at least 20 of the 80 pairs of every third frame have a top-5% optical flow above 18 px. A clip near that line flips on a few percent less flow.
+Per seed, served h3c ratio (whole | head | whole 1 s | head 1 s):
+42   | 1.595 1.492 0.93 | 4.553 4.008 0.88 | 8.284 7.842 0.95 | 20.485 19.700 0.96
+43   | 1.601 1.482 0.93 | 4.243 3.921 0.92 | 7.629 7.356 0.96 | 19.727 19.507 0.99
+44   | 1.643 1.522 0.93 | 4.086 3.733 0.91 | 8.495 8.026 0.94 | 20.461 19.683 0.96
+45   | 1.790 1.599 0.89 | 4.857 4.377 0.90 | 8.082 7.842 0.97 | 20.627 20.563 1.00
+46   | 1.564 1.429 0.91 | 4.365 3.845 0.88 | 7.642 7.357 0.96 | 19.661 18.781 0.96
+47   | 1.659 1.493 0.90 | 4.428 3.912 0.88 | 7.958 7.671 0.96 | 21.024 20.120 0.96
+48   | 1.737 1.627 0.94 | 4.550 4.286 0.94 | 8.361 8.056 0.96 | 21.229 21.003 0.99
+49   | 1.732 1.600 0.92 | 4.922 4.578 0.93 | 8.456 7.976 0.94 | 21.410 20.633 0.96
+50   | 1.551 1.475 0.95 | 4.694 4.203 0.90 | 7.806 7.540 0.97 | 20.987 20.265 0.97
+51   | 1.578 1.456 0.92 | 4.311 4.042 0.94 | 8.244 7.805 0.95 | 21.962 21.492 0.98
+mean | 1.645 1.518 0.92 | 4.501 4.091 0.91 | 8.096 7.747 0.96 | 20.757 20.175 0.97
+seeds with the arm below served: whole 10/10, head 10/10, whole_1s 10/10, head_1s 10/10
+Files: /home/smarton/fasth3/private/blur-olderos/twopass/FRAMECHANGE-h3c.txt, rows /home/smarton/fasth3/private/blur-olderos/twopass/rows/framechange-h3c.jsonl. Strips (served on top): /home/smarton/fasth3/private/blur-olderos/twopass/stills/framechange-h3c-s47.png, /home/smarton/fasth3/private/blur-olderos/twopass/stills/framechange-h3c-s50.png. Pairs (served left, h3c right, same noise, raw): /home/smarton/fasth3/private/blur-olderos/twopass/pairs/q7a-ex4fl-10-s47-served-left-h3c-right-raw.mp4, /home/smarton/fasth3/private/blur-olderos/twopass/pairs/q7a-ex4fl-10-s50-served-left-h3c-right-raw.mp4. Motion scores so far, served | h3c: 8 of 10 | 5 of 10 in; the motion row follows at 07:30 PST at the latest.
