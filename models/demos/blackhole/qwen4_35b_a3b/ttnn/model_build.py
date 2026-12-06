@@ -26,6 +26,7 @@ from models.demos.blackhole.qwen4_35b_a3b.ttnn import embedding_head as eh
 from models.demos.blackhole.qwen4_35b_a3b.ttnn import gdn_direct, gdn_p3, moe_front_flag
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.hc_stock import HCStock
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.hcdense_consts import SNAPSHOT
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.phase_log import phase
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.weights import Unit
 
 DRAM = ttnn.DRAM_MEMORY_CONFIG
@@ -154,9 +155,11 @@ class FileParts:
                 from models.demos.blackhole.qwen4_35b_a3b.ttnn.ple_host import PleHostLookup, PleTable
 
                 table = PleTable.open(SNAPSHOT, mode=o.ple_mode, advise=o.ple_advise)
+                phase("ple_warm_start")
                 self.ple_warm_info = (
                     table.warm() if o.ple_warm else None
                 )  # WP7a: {"before", "after", "secs"} of the page-cache residency
+                phase("ple_warm_done", **(self.ple_warm_info or {}))
                 self.ple_host = PleHostLookup(table, lanes=o.users)
         self._resolved = False
 

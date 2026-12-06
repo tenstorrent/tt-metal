@@ -12,6 +12,7 @@
 """
 
 import argparse
+import faulthandler
 import json
 import os
 import signal
@@ -31,6 +32,9 @@ def _term(*_):
 
 
 signal.signal(signal.SIGTERM, _term)
+faulthandler.register(
+    signal.SIGTERM, all_threads=True, chain=True
+)  # a window step killed by its timeout dumps every thread's Python stack into the log first (where it was stuck)
 
 import numpy as np  # noqa: E402
 import torch  # noqa: E402
@@ -40,6 +44,7 @@ from models.demos.blackhole.qwen4_35b_a3b.ttnn import model as M  # noqa: E402
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.hcdense_consts import CFG  # noqa: E402
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.mtp_v2 import MtpV2Model  # noqa: E402
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.mtp_vk import MtpVkModel  # noqa: E402
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.phase_log import phase  # noqa: E402
 
 
 def emit(**kw):
@@ -56,8 +61,10 @@ def build(mesh, a, lanes: bool, **opt_kw):
     )  # fmt: skip
     ids = [int(i) for i in a.layer_ids.split(",") if i != ""] if a.layer_ids is not None else list(range(a.layers))
     t0 = time.time()
+    phase("construct_start", lanes=lanes, layers=len(ids), live=a.live)
     cls = (MtpV2Model if a.k == 1 else MtpVkModel) if lanes else M.Qwen4Model
     m = cls(mesh, CFG, a.root, chip=a.chip, layer_ids=ids, options=opts, hooks=M.SliceGatherHooks(a.chip))
+    phase("construct_done")
     emit(
         ev="built",
         lanes=lanes,

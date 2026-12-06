@@ -39,6 +39,7 @@ from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import gdn_commit
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.model import Qwen4Model, Seam, StepCtx
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.mtp import MtpDraft
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.mtp_rows import ROWS, RoundOut, RowShift, shift_matrices
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.phase_log import phase
 
 logger = logging.getLogger(__name__)
 DRAM = ttnn.DRAM_MEMORY_CONFIG
@@ -336,7 +337,9 @@ class MtpV2Model(Qwen4Model):
 
     def __init__(self, *a, draft_factory=None, **kw):
         """``draft_factory(build, parts) -> MtpDraft`` (default ``MtpDraft``; a mesh passes ``mesh_slices.draft_factory(ms)`` so the draft layer has per-device slice weights)."""
+        phase("v2_init_start")
         super().__init__(*a, **kw)
+        phase("v2_base_model_built")
         o = self.opts
         if not o.mtp_lanes:
             raise ValueError("MtpV2Model needs ModelOptions(mtp_lanes=True)")
@@ -365,12 +368,15 @@ class MtpV2Model(Qwen4Model):
         self.v2 = V2Ctx(self.mesh, B, self.h, self.build.shared, pairs=pairs, dead_rows=o.v2_dead_rows)
         for layer in self.layers:
             layer.enable_v2(self.v2)
+        phase("v2_enabled")
         self.committer = None  # F-GDN: ONE program commits every GDN layer's ring roles and state (QWEN4_GDN_COMMIT=1; unrun on a device)
         if gdn_commit.enabled():
             self.committer = gdn_commit.GdnCommit(
                 [layer.mix for layer in self.layers if layer.kind == "gdn"], self.mesh
             )
+            phase("gdn_commit_constructed", layers=self.committer.layers)
         self.draft = (draft_factory or MtpDraft)(self.build, self.parts)
+        phase("v2_draft_built")
         self.draft.layer.enable_v2(self.v2)
         if self.v2.dead_rows == "moe":
             self.draft.block_hook = self.v2.fill_dead
@@ -479,6 +485,8 @@ class MtpV2Model(Qwen4Model):
         """One verify round: x [B] current tokens, d [B] drafts, pos [B] the position of every user's x.  Nothing is committed yet (``commit`` next).  Returns
         ``(RoundOut, ctx_after)``."""
         t0 = time.perf_counter()
+        if self.stats["steps"] < 3:
+            phase("round_start", n=self.stats["steps"])
         if (
             self._pending
         ):  # audit 3 (Q8): exactly one commit per round, enforced here because a replayed trace never runs Python
@@ -528,6 +536,8 @@ class MtpV2Model(Qwen4Model):
         self._ph("read_wait", tp)
         self.stats["steps"] += 1
         self._pending = True
+        if self.stats["steps"] <= 3:
+            phase("round_done", n=self.stats["steps"] - 1, wall_ms=round((time.perf_counter() - t0) * 1e3, 1))
         return RoundOut(y[:B], y[B : 2 * B], dd[:B], dd[B : 2 * B], time.perf_counter() - t0, all(flags)), ctx_after
 
     def _read_rows_checked(self, pending=None):
@@ -566,6 +576,8 @@ class MtpV2Model(Qwen4Model):
         if not self._pending:
             raise RuntimeError("MtpV2Model.commit: no uncommitted round (a commit is not idempotent)")
         self._pending = False
+        if self.stats["steps"] <= 3:
+            phase("commit_start", n=self.stats["steps"] - 1, committer=self.committer is not None)
         if self.committer is None:
             self.v2.set_accept(np.asarray(acc))
         else:
@@ -582,9 +594,12 @@ class MtpV2Model(Qwen4Model):
         tp = self._ph("accept_masks", tp)
         if self.opts.use_trace and self.driver is not None:
             if self._cm is None:
+                phase("commit_eager_start")
                 self._commit_body()  # eager (compile), a real commit
                 self.driver.sync()
+                phase("commit_eager_done")
                 self._cm, _ = self.driver.capture(self._commit_body)  # records only
+                phase("commit_captured")
             else:
                 self.driver.replay(self._cm, blocking=False)
                 self._ph("commit_launch", tp)
