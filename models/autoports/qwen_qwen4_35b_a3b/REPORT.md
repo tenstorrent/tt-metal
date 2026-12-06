@@ -487,10 +487,14 @@ fixed 03:35Z so run_cost.py can attribute items).
   +0.147, qsa_ctx; doc/MK_DESIGN.md QSA). It would also cut ~3/4 of the score and top-k key work per chip, which
   NOKC does not measure; at most ~3/4 of the 4K -> 32K growth, ~1.9 ms/step at B=16 and ~4.4 at B=32 32K, less the
   per-round merge latency [estimate, not bounded by an ablation].
-- MoE intra-expert split (each routed expert's columns dealt over the 3 reader groups instead of whole experts by
-  id % 3, so IDDEAL keeps batch invariance without its group imbalance; estimate 6-8 h with the tie / SAME / NEIGHBORS
-  gates): not done, it waited on rpb 4 (the shared CB_OUT overrun, fixed opt-in by OUT_ALIGN 2026-12-06) and the
-  budget ran out. Bound: at most the IDDEAL cost it would remove, 0.45-0.77 ms/step (2-5 %, B=8/16 traced, above).
+- MoE intra-expert split (the expert work dealt to the 3 reader groups by tile instead of whole experts by id % 3, so
+  IDDEAL keeps batch invariance without its group imbalance; estimate 5-7 h with the tie / SAME / NEIGHBORS gates):
+  not done, it waited on rpb 4 (the shared CB_OUT overrun, fixed opt-in by OUT_ALIGN 2026-12-06) and the budget ran
+  out. Design (builder): per chip an expert's intermediate is 4 tiles, so a fixed 2/1/1 tile split loads the busiest
+  group with 50 % (worse than id % 3, ~39 % of the union at B=8); rotating, tile t of expert e to group (4e + t) % 3,
+  keeps every group within one tile of 4 x union / 3 and stays content-independent (batch invariant). Bound: at most
+  the IDDEAL cost it removes, 0.45-0.77 ms/step (2-5 %, B=8/16 traced, above); expected ~-0.35..-0.7 ms/step
+  [estimate: less a per-expert slice overhead not bounded].
 - Matvec fix 1b, more compute cores for the B=1 matvec chain (doc/MK_DESIGN.md "Fix 1b design"). Not done: the
   build condition was that rpb 4 land by ~01:00Z on 12-06. The rpb 4 fault's root cause was found at 02:26Z
   (CB_OUT NC-block overrun, fix fa830f81800 opt-in QMK_MV_OUT_ALIGN). Its gates and the traced rpb 4 stack
