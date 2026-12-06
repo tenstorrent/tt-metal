@@ -219,6 +219,9 @@
   "top5_overlap": 1.0,
   "top5_overlap_limit": 0.994286
  },
+ "AC.1P": {
+  "determinism_max_abs_diff": 0.0
+ },
  "PL.10": {
   "resumed_tok_s_p1024000_private_tagentic_cc": 62012.4,
   "resumed_tok_s_p1024000_tagentic_cc": 62871.5,
