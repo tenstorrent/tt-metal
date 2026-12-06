@@ -205,6 +205,20 @@ def check_gate_rows(mode: str, B: int, warn: bool = True) -> None:
         )
 
 
+def check_absorb_fits(chain_on: bool) -> None:
+    """Audit-2 F1: the V2 round with the absorbed HC chain AND R' in L1 (``QWEN4_HC_R_L1=1``) fits only with ``QWEN4_GDN_DEPTH_IN_ITEMS=1``.  The L1 above the GDN step CBs has 2,112 B left in the V2
+    round (133,184 B with DEPTH), one R' is 6,144 B per bank: without DEPTH the first GDN step after the first absorbed read throws a static-CB clash (loud, costs a window slot): ValueError at build.
+    """
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn import model_build
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused.gdn_step import DEPTH_IN_ITEMS_ENV, depth_in_items_enabled
+
+    if chain_on and model_build.R_MEM is not model_build.DRAM and not depth_in_items_enabled():
+        raise ValueError(
+            f"QWEN4_V2_ABSORB=1 with QWEN4_HC_R_L1=1 needs {DEPTH_IN_ITEMS_ENV}=1 (the V2 round leaves 2,112 B above the GDN step CBs, one R' is 6,144 B per bank: "
+            f"static-CB clash at the first GDN step): set {DEPTH_IN_ITEMS_ENV}=1 or unset QWEN4_HC_R_L1"
+        )
+
+
 def dead_fill_matrices(B: int) -> tuple[torch.Tensor, torch.Tensor]:
     """``(fill, down_fill)`` 0/1 [32, 32]: ``fill @ x`` = x on rows < 2B, row 0 on the dead rows 2B..31; ``down_fill @ x`` = ``RowShift.down`` (rows 0..B-1 -> B..2B-1) plus row 0 on the dead rows."""
     if not 1 <= B < ROWS // 2:
@@ -466,10 +480,14 @@ class MtpV2Model(Qwen4Model):
         """``draft_factory(build, parts) -> MtpDraft`` (default ``MtpDraft``; a mesh passes ``mesh_slices.draft_factory(ms)`` so the draft layer has per-device slice weights)."""
         phase("v2_init_start")
         o0 = kw.get("options")
+        self.v2_absorb = (
+            v2_absorb_on()
+        )  # audit-2 F6: ONE read per model build (eager passes and captures of a stage must agree; an env flip mid-process changes nothing)
         if o0 is not None and o0.mtp_lanes:
             check_gate_rows(
                 o0.v2_dead_rows, o0.live
             )  # before the layers are built (the gate flag is read at layer build)
+            check_absorb_fits(o0.hc_absorb and self.v2_absorb)  # (F1) before the build as well
         super().__init__(*a, **kw)
         phase("v2_base_model_built")
         o = self.opts
@@ -548,8 +566,8 @@ class MtpV2Model(Qwen4Model):
         if st.name == "P":
             R = self._ple(R)
         chain = HcChain(
-            self.opts.hc_absorb and v2_absorb_on() and all(hasattr(l, "hc_read_absorbed") for l in self.layers)
-        )  # QWEN4_HC_ABSORB + QWEN4_V2_ABSORB: the write rides on the next read
+            self.opts.hc_absorb and self.v2_absorb and all(hasattr(l, "hc_read_absorbed") for l in self.layers)
+        )  # QWEN4_HC_ABSORB + QWEN4_V2_ABSORB (read once at construction): the write rides on the next read
         for i in st.layers:
             if st.name == "ALL" and st.ple and i in self.cfg.ple_layers:
                 R = self._ple(chain.flush(R))

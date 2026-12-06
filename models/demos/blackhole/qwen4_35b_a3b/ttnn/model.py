@@ -51,6 +51,7 @@ import torch
 from models.demos.blackhole.qwen4_35b_a3b.config import LINEAR, Qwen4Config
 from models.demos.blackhole.qwen4_35b_a3b.ttnn import page_cache
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.bconfig import pair_users
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.hc_chain import HcChain
 
 USERS = 32  # one tile row of decode users
 
@@ -482,45 +483,24 @@ class Qwen4Model:
         pk = (
             {"pack": pack} if pack else {}
         )  # the mixers hand the all-reduce the packed payload (the consumers detect it by its width)
-        pend = None  # (layer, which, reduced, coef): a write deferred into the next read (``hc_absorb``); R is the residual BEFORE it
-        priv = [
-            None
-        ]  # the R the last absorbed read of this chain returned: private to the chain, only THAT object may be updated in place by the next absorbed read (R in L1)
-
-        def read(layer, which, R, pend):  # -> block, coef, R (the residual the read saw: R' when a write was absorbed)
-            if pend is None:
-                block, coef = layer.hc_read(which, R)
-                return block, coef, R
-            out = layer.hc_read_absorbed(which, R, pend[2], pend[3], **({"inplace": True} if R is priv[0] else {}))
-            priv[0] = out[2]
-            return out
-
-        def flush(R, pend):  # a pending write must be a program before anything else touches the residual
-            priv[0] = None
-            return R if pend is None else pend[0].hc_write(pend[1], pend[2], R, pend[3])
-
+        chain = HcChain(
+            absorb
+        )  # ONE implementation of the absorb / in-place privacy rule (also the V2 round body, ``mtp_v2``)
         for i in ids:
             if st.name == "ALL" and st.ple and i in self.cfg.ple_layers:
-                R, pend = flush(R, pend), None
+                R = chain.flush(R)
                 R, _ = p.ple.step(self.ple_rows, R, phase=ctx.ple_phase)
             layer = self.layers[self.layer_ids.index(i)]
             lc = StepCtx(ctx.pos, ctx.gdn_phase, ctx.ple_phase, i)
-            block, coef, R = read(layer, "attn", R, pend)
+            block, coef, R = chain.read(layer, "attn", R)
             partial = layer.mixer(block, lc, **pk)
             reduced = yield Seam("allreduce", i, "attn", partial)
-            if absorb:
-                pend = (layer, "attn", reduced, coef)
-            else:
-                R = layer.hc_write("attn", reduced, R, coef)
-            block, coef, R = read(layer, "mlp", R, pend)
+            R = chain.write(layer, "attn", reduced, R, coef)
+            block, coef, R = chain.read(layer, "mlp", R)
             partial = layer.moe(block, lc, **pk)
             reduced = yield Seam("allreduce", i, "mlp", partial)
-            if absorb:
-                pend = (layer, "mlp", reduced, coef)
-            else:
-                pend = None
-                R = layer.hc_write("mlp", reduced, R, coef)
-        R, pend = flush(R, pend), None
+            R = chain.write(layer, "mlp", reduced, R, coef)
+        R = chain.flush(R)
         if st.head:
             self.R_head = (
                 R  # the 4H residual after the last layer, BEFORE the final mixer (the MTP draft's hidden input)
