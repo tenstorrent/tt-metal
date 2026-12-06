@@ -61,7 +61,7 @@ PCC_BAR = {
         (64, 128, 96, 1),  # two combos
         (64, 256, 96, 1),  # four combos: Dst full with one row pair
         (128, 128, 64, 1),  # two row pairs interleaved in one Dst block
-        (256, 64, 64, 1),  # four row pairs interleaved
+        (256, 64, 64, 1),  # four row pairs: four Dst blocks of one combo
         (256, 256, 128, 1),  # several Dst blocks in sequence
         (192, 64, 64, 1),  # three row pairs
         (1536, 512, 96, 64),  # the same on the full grid

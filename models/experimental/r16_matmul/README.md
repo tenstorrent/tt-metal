@@ -46,12 +46,16 @@ Two schedules:
 
 | | Reuse | Stream |
 |---|---|---|
-| Block | 4x4 tiles (`G = C = 2`) | any other `G`, `C` |
+| Block | 4x4 tiles (`G = C = 2`) | 2 rows x 2, 4 or 8 tiles (`G = 1`) |
 | Loaded at once | 2 A slabs and 2 B slabs: both banks of both Src registers | 1 A slab, B slabs pass through |
-| Unpacks per k step | each slab once: 4 | `G * (1 + C)` |
+| Unpacks per k step | each slab once: 4 | `1 + C` |
 | Src rows per MVMUL | 2 | `2 * (1 + C) / C` |
 | Combo order | (a0 b0) (a0 b1) (a1 b1) (a1 b0) | row pair by row pair |
 
+- Stream blocks take one row pair, never more.
+  - Rows of A are then used block after block: a block starts on a part of the A strip.
+  - Its result is written while the next blocks are computed.
+  - Tall regions on DRAM: 34 to 46 TFLOP/s for 2048x512x1024 against blocks of 4 row pairs.
 - A block has 1, 2 or 4 combos; Dst cannot be stepped in thirds.
 - Reuse: A slabs are a two-bank FIFO on SrcB.
 - Reuse: b0 stays in its SrcA bank for the first and the last combo.
@@ -175,6 +179,7 @@ float32 Dst (`--fp32`), L1:
 - Stock is far faster on L1 than on DRAM. Compare against its L1 numbers.
 - DRAM: both ops are bound by reading and writing DRAM; fidelity matters little.
 - Interleaved L1 operands and output, R16: 61 (LoFi), 58 (HiFi2), 44 (HiFi4) for 1024x1024x1024.
+- Tall, 2048x512x1024 on DRAM: R16 46.6 (HiFi2), 37.3 (HiFi4); best stock 22.1 and 22.0.
 - Run-to-run spread is under 3% on both sides (min and max are in the tool output).
 - Not swept for stock: other grids, 1D multicast, sharded in1, in1 in DRAM with in0 in L1.
 
@@ -328,7 +333,8 @@ run; `test_no_operand_read_before_arrival` does.
 - bfloat4_b operands and bfloat8_b output.
 - Relay mode: uneven B halves (5 + 3 tiles) would balance the NoCs; shards must be equal.
 - Relay mode for tall regions (A the large strip).
-- DRAM inputs, tall regions: A multicast on NoC 1, so that A is the strip read on NoC 0.
+- Output writes start only when the writer's kernel has moved its whole strip.
+  - Wide regions with several column blocks would gain from writing earlier.
 - DRAM inputs: start-up. The larger NCRISC kernel costs about 450 cycles (see hardware facts).
 - Several Dst blocks, HiFi2 and up: half-Dst blocks so pack overlaps the next block's math.
 - Smaller first chunk: about 160 cycles off start-up.

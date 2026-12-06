@@ -153,8 +153,11 @@ def _block_shape(r_dim, p_dim, fp32_dest_acc_en=False):
     """Dst block shape (G, C) for a region of r_dim row pairs x p_dim column pairs.
 
     2 x 2 is preferred: it is the only shape whose slabs all fit the Src banks at once; it needs
-    the 16-tile bfloat16 Dst. Otherwise the widest block that fits Dst, then as many row pairs
-    as still fit.
+    the 16-tile bfloat16 Dst. Otherwise one row pair and the widest block that fits Dst.
+
+    One row pair, not several: the rows of A are then used block after block, so a block starts
+    on a fraction of the A strip and its result is written while the next ones are computed.
+    Columns are different: a block needs its whole share of B from its first k step.
 
     A block has 1, 2 or 4 combos: compute steps Dst by a whole fraction of itself per combo and
     has to be back at its start after the last one.
@@ -162,8 +165,7 @@ def _block_shape(r_dim, p_dim, fp32_dest_acc_en=False):
     dst_combos = DST_COMBOS_FP32 if fp32_dest_acc_en else DST_COMBOS_BF16
     if dst_combos == 4 and r_dim % 2 == 0 and p_dim % 2 == 0:
         return 2, 2
-    c_dim = max(c for c in (1, 2, 4) if c <= dst_combos and p_dim % c == 0)
-    return max(g for g in (1, 2, 4) if g * c_dim <= dst_combos and r_dim % g == 0), c_dim
+    return 1, max(c for c in (1, 2, 4) if c <= dst_combos and p_dim % c == 0)
 
 
 def _tail_steps(plan, math_fidelity, a_dtype, b_dtype):
