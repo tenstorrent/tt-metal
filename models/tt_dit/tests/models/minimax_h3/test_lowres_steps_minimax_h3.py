@@ -45,6 +45,7 @@ from ....pipelines.minimax_h3.pipeline_minimax_h3_turbo import MiniMaxH3TurboPip
 from ....pipelines.minimax_h3.policy import (
     EROS_MAX_V1_TURBO,
     MINIMAX_H3_DURATIONS_S,
+    PROMPT_KEYFRAMES_ENV,
     REFINE_STEPS_ENV,
     SolSchedule,
     get_num_frames,
@@ -381,6 +382,41 @@ def test_a_frame_request_that_does_not_ask_for_the_stage_runs_as_before(monkeypa
     assert layout.num_condition_video_rows == frames * 24 * 42 and video.shape[0] == (frames + 72) * 24 * 42
     assert not kwargs["after_lowres"] and kwargs["sol_first_step"] == 0
     assert draws == frames + 2  # each frame's conditioning noise, the video's, the audio's
+
+
+def _prompt_encodes(monkeypatch):
+    """Stands in for the request's prompt encode: the flavor and keyframe sizes each one was given."""
+    prompts = []
+
+    def encode(pipeline, flavor, prompt, keyframes):
+        prompts.append((flavor, [k.size for k in keyframes]))
+        return None, torch.ones(7, dtype=torch.long)
+
+    monkeypatch.setattr(pipeline_minimax_h3.MiniMaxH3Pipeline, "_encode_request_prompt", encode)
+    monkeypatch.delenv(PROMPT_KEYFRAMES_ENV, raising=False)
+    return prompts
+
+
+@pytest.mark.parametrize("asked", [None, "1", "0"])
+@pytest.mark.parametrize("last_frame", [False, True])
+def test_a_frame_request_sends_its_prompt_as_text_alone_only_when_asked(monkeypatch, asked, last_frame):
+    """`MINIMAX_H3_PROMPT_KEYFRAMES=0` keeps the frames out of the prompt encode, which is then a text request's;
+    their VAE encode, the layout's condition rows and the noise draws are the request's either way."""
+    prompts = _prompt_encodes(monkeypatch)
+    env = {} if asked is None else {PROMPT_KEYFRAMES_ENV: asked}
+    encoded, ((layout, _video, _kwargs),), draws = _frame_request(monkeypatch, env, last_frame)
+    frames = 1 + last_frame
+
+    assert prompts == [("t2va", []) if asked == "0" else ("fl2va", [(1344, 768)] * frames)]
+    assert encoded == [[(1344, 768)] * frames]
+    assert layout.num_condition_video_rows == frames * 24 * 42 and draws == frames + 2
+
+
+def test_a_frame_request_with_an_unknown_prompt_form_is_refused_before_its_encode(monkeypatch, expect_error):
+    prompts = _prompt_encodes(monkeypatch)
+    with expect_error(ValueError, "MINIMAX_H3_PROMPT_KEYFRAMES is '0' or '1'"):
+        _frame_request(monkeypatch, {PROMPT_KEYFRAMES_ENV: "text"})
+    assert prompts == []
 
 
 @pytest.mark.parametrize("last_frame", [False, True])

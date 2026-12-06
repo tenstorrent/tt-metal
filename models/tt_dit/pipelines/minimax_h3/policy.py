@@ -218,6 +218,21 @@ def policy_anchors(keyframe_anchors: Sequence[str]) -> tuple[str, ...]:
     return tuple(a for a in keyframe_anchors if a != "first_hold")
 
 
+#: A request with a start or a last frame shows each frame to the prompt encoder ahead of its text, as the base model's
+#: own code does, and conditions the clip on the frame's VAE rows. `MINIMAX_H3_PROMPT_KEYFRAMES=0` sends its prompt as
+#: text alone, the request of the 10Eros-Max card's ComfyUI workflow: the frames reach the clip through their VAE rows
+#: only. Read per request; `1`, or unset, keeps the frames in the prompt.
+PROMPT_KEYFRAMES_ENV = "MINIMAX_H3_PROMPT_KEYFRAMES"
+
+
+def prompt_keyframes(env: Mapping[str, str]) -> bool:
+    """Whether a frame job's prompt encode sees its keyframes: what `MINIMAX_H3_PROMPT_KEYFRAMES` says, else yes."""
+    asked = env.get(PROMPT_KEYFRAMES_ENV, "1")
+    if asked not in ("0", "1"):
+        raise ValueError(f"{PROMPT_KEYFRAMES_ENV} is '0' or '1', got {asked!r}")
+    return asked == "1"
+
+
 def sol_ref_job_kind(reference_kinds: Sequence[str] | None, keyframe_anchors: Sequence[str]) -> str:
     """The job kind `SOL_DEFAULT_ON_REF` is keyed by. `reference_kinds` is each reference's kind for a reference job,
     None for the others; `keyframe_anchors` is `first` or `last` per keyframe of an image job. The reference entries

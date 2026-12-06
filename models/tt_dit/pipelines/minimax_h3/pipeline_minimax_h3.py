@@ -178,6 +178,7 @@ from .policy import (
     decodable_canvases,
     get_num_frames,
     image_keyframe_anchors,
+    prompt_keyframes,
     refine_denoise,
     refine_steps,
     sampler,
@@ -2758,9 +2759,15 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             f"{num_inference_steps} steps, anchors={keyframe_anchors or '()'}"
         )
 
-        # 2. Text (plus the vision block, for fl2va).
+        # 2. Text (plus the vision block, for fl2va). A request that sends its prompt as text alone
+        # (`policy.PROMPT_KEYFRAMES_ENV`) encodes, and reuses, the text request's prompt.
+        text_only = bool(keyframes) and not prompt_keyframes(os.environ)
+        if text_only:
+            self._log("text-only prompt: the keyframes condition the clip through their VAE rows alone")
         with self._track_cache_misses(on_event, "encoder"):
-            prompt_embeds, text_token_tags = self._encode_request_prompt(flavor, prompt, keyframes)
+            prompt_embeds, text_token_tags = self._encode_request_prompt(
+                "t2va" if text_only else flavor, prompt, [] if text_only else keyframes
+            )
 
         # Both schedules. Built here rather than after the layout because the keyframe step below needs
         # `scale_noise`, which takes its `t` at face value and works before `set_timesteps` -- but they
