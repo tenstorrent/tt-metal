@@ -210,8 +210,8 @@ inline void alt_pack_tile([[maybe_unused]] const std::uint32_t fmt, const std::u
     _llk_pack_<dest_sync, fp32, ckernel::PackMode::Default, false, alt_rmw || !(fp32 && unpack_to_dest)>(tile, addr);
 }
 
-// llk_pack_block's form for the first block after a reconfigure: llk_pack_reconf_form's rows for the pair formats.
-// Columns: half sync 16 and 32 bit DEST, full sync 16 and 32 bit.
+// llk_pack_block's form for the first block after a reconfigure: llk_pack_reconf_form's rows for the pair formats
+// (mirrored in test_pack_block_form.py). Columns: half sync 16 and 32 bit DEST, full sync 16 and 32 bit.
 constexpr char alt_reconf_form[2][3][4][17] = {
     {
         {"TTBTBTBTBBBBBBBB", "TTBTBBBBBBBBBBBB", "TTBBBBBBBBBBBBBB", "TTBBBBBBBBBBBBBB"}, // Bfp8_b
