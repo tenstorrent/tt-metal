@@ -35,6 +35,22 @@ if TYPE_CHECKING:
     import torch
 
 
+def _spatial_presets(ctx: VaeContext) -> tuple[VaeContext, VaeContext]:
+    """The spatial sharding of ``ctx`` (tall) and the same with H and W swapped (wide)."""
+    wide = replace(
+        ctx, h_mesh_axis=ctx.w_mesh_axis, h_factor=ctx.w_factor, w_mesh_axis=ctx.h_mesh_axis, w_factor=ctx.h_factor
+    )
+    return replace(ctx), wide
+
+
+def _use_spatial(ctx: VaeContext, preset: VaeContext) -> None:
+    """Copy the spatial fields of ``preset`` into ``ctx``, which the blocks read at call time."""
+    ctx.h_mesh_axis = preset.h_mesh_axis
+    ctx.h_factor = preset.h_factor
+    ctx.w_mesh_axis = preset.w_mesh_axis
+    ctx.w_factor = preset.w_factor
+
+
 # https://github.com/black-forest-labs/flux2/blob/6bb103559da75b67d75bf77cebba0027ba412ebc/src/flux2/autoencoder.py#L271
 class Flux2VaeDecoder(Module):
     """The FLUX.2 VAE decoder.
@@ -118,14 +134,7 @@ class Flux2VaeDecoder(Module):
         self.bn_eps = 1e-4
 
         self._ctx = ctx
-        self.tall_context = replace(ctx)
-        self.wide_context = replace(
-            ctx,
-            h_mesh_axis=ctx.w_mesh_axis,
-            h_factor=ctx.w_factor,
-            w_mesh_axis=ctx.h_mesh_axis,
-            w_factor=ctx.h_factor,
-        )
+        self.tall_context, self.wide_context = _spatial_presets(ctx)
 
         # The pipeline traces the decoder at every image size, and each keeps its own conv config
         # tensors, which would not fit in L1_SMALL.
@@ -152,10 +161,7 @@ class Flux2VaeDecoder(Module):
 
         Eager only: a trace captured under one context must not be replayed under the other.
         """
-        self._ctx.h_mesh_axis = preset.h_mesh_axis
-        self._ctx.h_factor = preset.h_factor
-        self._ctx.w_mesh_axis = preset.w_mesh_axis
-        self._ctx.w_factor = preset.w_factor
+        _use_spatial(self._ctx, preset)
 
     def _inv_normalize(self, z: ttnn.Tensor) -> ttnn.Tensor:
         s = ttnn.sqrt(self.bn_running_var.data + self.bn_eps)
@@ -208,7 +214,12 @@ class Flux2VaeDecoder(Module):
 
 # https://github.com/black-forest-labs/flux2/blob/6bb103559da75b67d75bf77cebba0027ba412ebc/src/flux2/autoencoder.py#L189
 class Flux2VaeEncoder(Module):
-    """The FLUX.2 VAE encoder, producing the mean of the latent distribution."""
+    """The FLUX.2 VAE encoder, producing the mean of the latent distribution.
+
+    ``tall_context``, ``wide_context`` and ``use_context`` are the decoder's. A stride-2 downsample needs an
+    even band per chip; before one that would get an odd band, ``forward`` gathers the activation and runs the
+    remaining layers with no spatial split, then restores the context.
+    """
 
     def __init__(
         self,
@@ -269,6 +280,7 @@ class Flux2VaeEncoder(Module):
 
         self._z_channels = z_channels
         self._ctx = ctx
+        self.tall_context, self.wide_context = _spatial_presets(ctx)
 
         configure_conv2d(self, config_tensors_in_dram=True)
 
@@ -285,6 +297,10 @@ class Flux2VaeEncoder(Module):
             state, conv_out_prefix="conv_out.", quant_conv_prefix="quant_conv.", latent_channels=self._z_channels
         )
 
+    def use_context(self, preset: VaeContext) -> None:
+        """Make ``preset`` (``tall_context`` or ``wide_context``) the spatial sharding of later calls."""
+        _use_spatial(self._ctx, preset)
+
     def forward(self, x: ttnn.Tensor) -> ttnn.Tensor:
         """Encode an image into the mean of its latent distribution.
 
@@ -295,17 +311,32 @@ class Flux2VaeEncoder(Module):
         Returns:
             The latent mean of shape (B, H / 8, W / 8, z_channels), replicated.
         """
-        x = self.conv_in.forward(x)
+        preset = replace(self._ctx)
+        try:
+            x = self.conv_in.forward(x)
 
-        for block in self.down_blocks:
-            x = block.forward(x)
+            for block in self.down_blocks:
+                for resnet in block.resnets:
+                    x = resnet.forward(x)
+                if block.downsampler is not None:
+                    x = self._unsplit_if_odd_band(x)
+                    x = block.downsampler.forward(x)
 
-        x = self.mid_block.forward(x)
+            x = self.mid_block.forward(x)
 
-        x = self.conv_norm_out.forward(x)
+            x = self.conv_norm_out.forward(x)
 
-        if self._ctx.ccl_manager is not None and self._ctx.tp_axis is not None:
-            x = self._ctx.ccl_manager.all_gather(x, dim=-1, mesh_axis=self._ctx.tp_axis, use_hyperparams=True)
+            if self._ctx.ccl_manager is not None and self._ctx.tp_axis is not None:
+                x = self._ctx.ccl_manager.all_gather(x, dim=-1, mesh_axis=self._ctx.tp_axis, use_hyperparams=True)
 
-        x = self.conv_out.forward(x)
-        return _all_gather_hw(self._ctx, x)
+            x = self.conv_out.forward(x)
+            return _all_gather_hw(self._ctx, x)
+        finally:
+            _use_spatial(self._ctx, preset)
+
+    def _unsplit_if_odd_band(self, x: ttnn.Tensor) -> ttnn.Tensor:
+        ctx = self._ctx
+        if (ctx.h_factor > 1 and x.shape[1] % 2) or (ctx.w_factor > 1 and x.shape[2] % 2):
+            x = _all_gather_hw(ctx, x)
+            _use_spatial(ctx, replace(ctx, h_mesh_axis=None, h_factor=1, w_mesh_axis=None, w_factor=1))
+        return x

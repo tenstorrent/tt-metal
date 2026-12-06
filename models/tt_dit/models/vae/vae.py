@@ -42,7 +42,7 @@ class VaeContext:
     The H/W mesh axes must differ from ``tp_axis``.
 
     Not frozen: a model may switch the spatial fields of the context its blocks share between calls
-    (see ``Flux2VaeDecoder.use_context``), so blocks read them at call time.
+    (see ``Flux2VaeDecoder.use_context`` and ``Flux2VaeEncoder.forward``), so blocks read them at call time.
     """
 
     device: ttnn.MeshDevice
@@ -411,6 +411,11 @@ class VaeConv2d(Module):
                 out_mesh_axis=out_mesh_axis,
                 ccl_manager=ctx.ccl_manager,
             )
+
+    @property
+    def padding(self) -> tuple[int, int, int, int]:
+        """The (top, bottom, left, right) padding of the whole image, before any halo split."""
+        return self._padding
 
     def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
         rename_substate(state, "", "inner")
@@ -872,7 +877,7 @@ class _VaeSpatialGroupNorm(Module):
         # 2-D SP: gather the non-cluster spatial dim of the activations, not both.
         self._gather_w = h_sp and w_sp
         # Both fixed at construction: a context switch must keep the set of sharded mesh axes, as
-        # swapping H and W sharding on one axis does.
+        # swapping H and W sharding on one axis does, or drop the spatial split altogether.
         self.inner = DistributedGroupNorm(
             num_groups=num_groups,
             num_channels=num_channels,
@@ -900,16 +905,21 @@ class _VaeSpatialGroupNorm(Module):
         if x.layout != ttnn.TILE_LAYOUT:
             x = ttnn.to_layout(x, ttnn.TILE_LAYOUT)
 
-        if self._gather_w:
+        split = self._ctx.h_factor > 1 or self._ctx.w_factor > 1
+        gather_w = self._gather_w and split
+        if gather_w:
             assert self._ctx.ccl_manager is not None
             x = self._ctx.ccl_manager.all_gather(x, dim=2, mesh_axis=self._ctx.w_mesh_axis, use_hyperparams=True)
 
+        # With no split every chip holds the same activation; the fused op merges identical stats exactly.
         if x.shape[1] * x.shape[2] % ttnn.TILE_SIZE == 0:
             x = self.inner.forward(x, compute_kernel_config=self._compute_kernel_config)
-        else:
+        elif split:
             x = self._forward_gathered(x)
+        else:
+            x = self._masked_group_norm(x)
 
-        if self._gather_w:
+        if gather_w:
             original_layout = x.layout
             if x.layout != ttnn.ROW_MAJOR_LAYOUT:
                 x = ttnn.to_layout(x, ttnn.ROW_MAJOR_LAYOUT)
@@ -926,7 +936,13 @@ class _VaeSpatialGroupNorm(Module):
         inner = self.inner
         dim = 1 if self._ctx.h_factor > 1 else 2
         x = self._ctx.ccl_manager.all_gather(x, dim=dim, mesh_axis=inner.cluster_axis, use_hyperparams=True)
+        x = self._masked_group_norm(x)
+        x = ttnn.to_layout(x, ttnn.ROW_MAJOR_LAYOUT)
+        x = ttnn.mesh_partition(x, dim=dim, cluster_axis=inner.cluster_axis, memory_config=x.memory_config())
+        return ttnn.to_layout(x, ttnn.TILE_LAYOUT)
 
+    def _masked_group_norm(self, x: ttnn.Tensor) -> ttnn.Tensor:
+        inner = self.inner
         n, h, w, c = x.shape
         core_grid = self._gathered_core_grids.get((n, h * w))
         if core_grid is None:
@@ -954,11 +970,7 @@ class _VaeSpatialGroupNorm(Module):
             output_layout=ttnn.TILE_LAYOUT,
             compute_kernel_config=self._compute_kernel_config,
         )
-        x = _apply_activation_fn(x.reshape([n, h, w, c]), inner.fused_activation or inner.activation_fn)
-
-        x = ttnn.to_layout(x, ttnn.ROW_MAJOR_LAYOUT)
-        x = ttnn.mesh_partition(x, dim=dim, cluster_axis=inner.cluster_axis, memory_config=x.memory_config())
-        return ttnn.to_layout(x, ttnn.TILE_LAYOUT)
+        return _apply_activation_fn(x.reshape([n, h, w, c]), inner.fused_activation or inner.activation_fn)
 
 
 def _norm(
