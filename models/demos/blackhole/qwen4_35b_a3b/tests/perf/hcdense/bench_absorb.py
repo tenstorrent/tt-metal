@@ -86,6 +86,7 @@ for layer in [int(x) for x in args.layers.split(",")]:
 
             a, b = trace_time(dev, chain, **kw), trace_time(dev, absorbed, **kw)
             r.update(write_plus_read_us=a["median_us"], write_plus_read_min=a["min_us"], absorbed_us=b["median_us"], absorbed_min=b["min_us"],
-                     saved_us=round(a["median_us"] - b["median_us"], 2))  # fmt: skip
+                     saved_us=round(a["median_us"] - b["median_us"], 2), programs_removed=1,
+                     ratio_vs_5p3=round((a["median_us"] - b["median_us"]) / 5.3, 2))  # fmt: skip
         emit(**r)
 ttnn.close_mesh_device(dev)

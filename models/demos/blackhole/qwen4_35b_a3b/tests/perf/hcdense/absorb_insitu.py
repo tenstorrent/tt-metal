@@ -18,6 +18,7 @@ import hashlib
 import json
 import os
 import signal
+import statistics
 import sys
 import time
 from pathlib import Path
@@ -40,6 +41,11 @@ from models.demos.blackhole.qwen4_35b_a3b.ttnn import model as M  # noqa: E402
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.hcdense_consts import CFG  # noqa: E402
 
 ROOT = "/home/ttuser/ssinghal/qwen4_weights_dev/full_chain_1"
+# Program-count budget (B6-FUSION D-81): programs removed per step by the lever and the stock floor per program.  ABSORB: 78 of the 80 HC writes
+# (the write before the PLE step and the one before the head stay).  PACK removes none (pack_copy / the packing writer REPLACE an existing copy / writer):
+# a payload lever, its saving is the all-reduce time on the ring, which this single-chip session does not have.
+PROGRAMS_REMOVED = {"QWEN4_HC_ABSORB": 78, "QWEN4_AR_PACK": 0}
+FLOOR_US = 5.3
 
 
 def run_one(mesh, root, chip, layers, steps, seed, traced):
@@ -187,7 +193,18 @@ def main():
             )
             ok &= good
             emit(ev="verdict", B=b, ok=good, sha_off=sha(res[("traced", "0")], n), **v)
-            emit(ev="gain", B=b, replay_us_off=us["0"], replay_us_on=us["1"])
+            saved = statistics.median(us["0"]) - statistics.median(us["1"])
+            removed = PROGRAMS_REMOVED.get(a.lever, 0)
+            emit(
+                ev="gain",
+                B=b,
+                replay_us_off=us["0"],
+                replay_us_on=us["1"],
+                saved_us=round(saved, 1),
+                programs_removed=removed,
+                product_us=round(removed * FLOOR_US, 1),
+                ratio=round(saved / (removed * FLOOR_US), 2) if removed else None,  # merge gate: >= 0.5, or explained
+            )
     finally:
         ttnn.close_mesh_device(mesh)
     emit(ev="done", ok=ok)
