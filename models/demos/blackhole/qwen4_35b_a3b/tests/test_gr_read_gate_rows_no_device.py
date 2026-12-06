@@ -145,3 +145,27 @@ def test_mtp_v2_model_refuses_before_building_layers(monkeypatch, expect_error):
     ) as e:  # the fake Qwen4Model leaves the model half-built: any later error is fine, a gate-rows refusal is not
         assert "v2_dead_rows='ple'" not in str(e)
     assert built == [1]
+
+
+@pytest.mark.parametrize(
+    "mode, B, flag, warns",
+    [
+        ("off", 4, "1", True),  # dead rows route junk through the MoE: one warning line, no error
+        ("off", 16, "1", False),  # B = 16: no dead rows
+        ("off", 4, None, False),  # flag off
+        ("moe", 4, "1", False),
+    ],
+)
+def test_gate_rows_warns_for_off_dead_rows(monkeypatch, caplog, mode, B, flag, warns):
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn import mtp_v2
+
+    monkeypatch.delenv("QWEN4_HC_GATE_ROWS", raising=False)
+    if flag is not None:
+        monkeypatch.setenv("QWEN4_HC_GATE_ROWS", flag)
+    with caplog.at_level("WARNING", logger=mtp_v2.logger.name):
+        mtp_v2.check_gate_rows(mode, B)  # never raises for off
+        mtp_v2.check_gate_rows(mode, B, warn=False)  # the V2Ctx backstop is silent
+    msgs = [r.getMessage() for r in caplog.records if "QWEN4_HC_GATE_ROWS" in r.getMessage()]
+    assert len(msgs) == (1 if warns else 0)
+    if warns:
+        assert "v2_dead_rows='off'" in msgs[0] and "perf only" in msgs[0] and "\n" not in msgs[0]
