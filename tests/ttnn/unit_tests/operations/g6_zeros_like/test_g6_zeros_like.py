@@ -241,16 +241,11 @@ def _height_sharded_l1():
 # Refinement 6: tile-unaligned and rank-0/1 TILE inputs are legal now (test_g6_zeros_like_ttnn_calls.py).
 _INVALID_CALLS = {
     "input_on_host": lambda d: (_fp32_host(), None),
-    "input_height_sharded": lambda d: (_fp32(d, memory_config=_height_sharded_l1()), None),
     "optional_shape": lambda d: (_fp32(d), _fp32(d, shape=(1, 12, 128, 64))),
     "optional_dtype": lambda d: (_fp32(d), _to_device(torch.zeros(FP32_SHAPE), d, ttnn.bfloat16)),
     "optional_layout": lambda d: (_fp32(d), _fp32(d, layout=ttnn.ROW_MAJOR_LAYOUT)),
     "optional_l1_interleaved": lambda d: (_fp32(d), _fp32(d, memory_config=ttnn.L1_MEMORY_CONFIG)),
     "optional_on_host": lambda d: (_fp32(d), _fp32_host()),
-    "input_row_major_height_sharded": lambda d: (
-        _fp32(d, layout=ttnn.ROW_MAJOR_LAYOUT, memory_config=_height_sharded_l1()),
-        None,
-    ),
     "optional_row_major_shape": lambda d: (
         _fp32(d, shape=(1, 3, 2560), layout=ttnn.ROW_MAJOR_LAYOUT),
         _fp32(d, shape=(1, 3, 2048), layout=ttnn.ROW_MAJOR_LAYOUT),
@@ -332,22 +327,23 @@ def test_row_major_bank_run_uses_chunk_floor(device):
     assert pd.plan(_fp32(device)).zero_scratch_bytes == 4096
 
 
-# Refinement 5: native zeros_like launches no device program for every ROW_MAJOR call (host fill +
-# to_device / copy_to_device), and one program for every TILE call. g6_zeros_like must match that exactly:
-# no program on the host-written forms (output identical to native's), its own program everywhere else.
+# Refinement 5 matched native's program count (none on the host-written ROW_MAJOR forms). Refinement 7: no
+# form is host-written any more; every form, ROW_MAJOR and sharded included, launches exactly one program.
 _PROGRAM_FORMS = {
-    "rm_bf16_1x3x2560_dram": (((1, 3, 2560), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, ttnn.DRAM_MEMORY_CONFIG), 0),
-    "rm_bf16_1x3x2560_l1": (((1, 3, 2560), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, ttnn.L1_MEMORY_CONFIG), 0),
-    "rm_fp32_rank1_dram": (((3000,), ttnn.float32, ttnn.ROW_MAJOR_LAYOUT, ttnn.DRAM_MEMORY_CONFIG), 0),
-    "rm_bf16_1x3x7_dram": (((1, 3, 7), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, ttnn.DRAM_MEMORY_CONFIG), 0),
+    "rm_bf16_1x3x2560_dram": (((1, 3, 2560), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, ttnn.DRAM_MEMORY_CONFIG), 1),
+    "rm_bf16_1x3x2560_l1": (((1, 3, 2560), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, ttnn.L1_MEMORY_CONFIG), 1),
+    "rm_fp32_rank1_dram": (((3000,), ttnn.float32, ttnn.ROW_MAJOR_LAYOUT, ttnn.DRAM_MEMORY_CONFIG), 1),
+    "rm_bf16_1x3x7_dram": (((1, 3, 7), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, ttnn.DRAM_MEMORY_CONFIG), 1),
     "tile_fp32_rank3_dram": (((12, 128, 128), ttnn.float32, ttnn.TILE_LAYOUT, ttnn.DRAM_MEMORY_CONFIG), 1),
     "tile_bf8_5x1x32x256_l1": (((5, 1, 32, 256), ttnn.bfloat8_b, ttnn.TILE_LAYOUT, ttnn.L1_MEMORY_CONFIG), 1),
+    "tile_fp32_height_sharded_l1": ((FP32_SHAPE, ttnn.float32, ttnn.TILE_LAYOUT, _height_sharded_l1()), 1),
+    "rm_fp32_height_sharded_l1": ((FP32_SHAPE, ttnn.float32, ttnn.ROW_MAJOR_LAYOUT, _height_sharded_l1()), 1),
 }
 
 
 @pytest.mark.parametrize("with_optional_tensor", [False, True], ids=["new_output", "into_optional"])
 @pytest.mark.parametrize("form", list(_PROGRAM_FORMS))
-def test_host_written_forms_launch_no_program(device, form, with_optional_tensor):
+def test_every_form_launches_one_program(device, form, with_optional_tensor):
     (shape, dtype, layout, memory_config), want_programs = _PROGRAM_FORMS[form]
     torch.manual_seed(SEED)
     x = _to_device(torch.randn(shape), device, dtype, layout=layout, memory_config=memory_config)
@@ -360,7 +356,7 @@ def test_host_written_forms_launch_no_program(device, form, with_optional_tensor
     ttnn.synchronize_device(device)
     out = g6_zeros_like(x, optional_tensor=optional)
     ttnn.synchronize_device(device)
-    # A program launch always builds a program-cache entry on a cleared cache; a host write never does.
+    # A program launch always builds a program-cache entry on a cleared cache; a host write never does (none left).
     assert device.num_program_cache_entries() == want_programs
     if optional is not None:
         assert out.buffer_address() == optional.buffer_address()

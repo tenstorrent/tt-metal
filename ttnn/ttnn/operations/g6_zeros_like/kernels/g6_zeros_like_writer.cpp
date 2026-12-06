@@ -10,6 +10,10 @@
 //      banks, so each page is its own write.
 //   B: an in-bank run start_page + k * B, k < num_pages, B = the bank count; those pages are contiguous
 //      bytes in one bank, written in zero_scratch_bytes chunks from the same scratch.
+// A sharded output (CT arg shard_stride = N != 0) takes neither: the runtime args are a first shard id and a
+// shard count, the core's shards are first + k * N, and each shard (contiguous bytes at the output
+// accessor's get_shard_noc_addr) is written straight from MEM_ZEROS. On an L1 output the host puts shard k
+// on its own core, so the writes are local.
 //
 // Two zero sources (CT arg head_pages picks the split):
 //   - the firmware MEM_ZEROS region (MEM_ZEROS_SIZE bytes, zero in every core's L1): the first head_pages
@@ -157,6 +161,20 @@ FORCE_INLINE void store_zero_bank_run(
     }
 }
 
+// Sharded output: shards range.start_page + k * shard_stride, k < range.num_pages, whole (padding pages of a
+// partial shard included: they are allocated to it). A shard's pages are contiguous from its base address.
+template <uint32_t shard_stride, typename Accessor>
+FORCE_INLINE void store_zero_shards(
+    const Noc& noc, const Accessor& output, uint32_t page_size, const PageRange& range) {
+    DeviceZoneScopedN("g6zl-issue-writes");
+    const uint32_t shard_bytes = output.dspec().shard_volume() * page_size;
+    uint32_t shard = range.start_page;
+    for (uint32_t k = 0; k < range.num_pages; ++k, shard += shard_stride) {
+        ASSERT(shard < output.dspec().num_shards());
+        write_zeros_from_mem_zeros(noc, output.get_shard_noc_addr(shard, 0, noc.get_noc_id()), shard_bytes);
+    }
+}
+
 FORCE_INLINE void drain_writes(const Noc& noc) {
     DeviceZoneScopedN("g6zl-write-barrier");
     // Every write of the kernel (DRAM or L1 destination) is an ordinary NoC write; this waits for all acks.
@@ -171,7 +189,8 @@ void kernel_main() {
     constexpr uint32_t zero_scratch_bytes = get_compile_time_arg_val(2);
     constexpr uint32_t bank_run_stride = get_compile_time_arg_val(3);
     constexpr uint32_t head_pages = get_compile_time_arg_val(4);
-    constexpr auto output_args = TensorAccessorArgs<5>();
+    constexpr uint32_t shard_stride = get_compile_time_arg_val(5);
+    constexpr auto output_args = TensorAccessorArgs<6>();
     // The DRAM zero overload streams min(page_size, NOC_MAX_BURST_SIZE) bytes from the scratch per burst.
     static_assert(zero_scratch_bytes >= page_size);
     // A bank-run chunk ends on a page boundary, so a ragged last chunk is still whole pages.
@@ -182,27 +201,33 @@ void kernel_main() {
     ASSERT(cb_zero_page.get_tile_size() == page_size);
 
     PageRange range;
-    uint32_t first_scratch_page = 0;
-    const auto output = [&] {
-        if constexpr (head_pages == 0) {
-            return zero_page_fill_and_setup(noc, cb_zero_page, output_args, page_size, zero_scratch_bytes, range);
-        } else {
-            const auto accessor = setup(output_args, page_size, range);
-            first_scratch_page = range.num_pages < head_pages ? range.num_pages : head_pages;
-            store_zero_head<bank_run_stride>(noc, accessor, page_size, range, first_scratch_page);
-            if (first_scratch_page < range.num_pages) {
-                zero_page_fill(noc, cb_zero_page, zero_scratch_bytes);
-            }
-            return accessor;
-        }
-    }();
-
-    // The block is the core's whole page range or bank run: the zero source is constant in its extent.
-    if constexpr (bank_run_stride != 0) {
-        store_zero_bank_run<zero_scratch_bytes, bank_run_stride>(
-            noc, output, cb_zero_page, page_size, range, first_scratch_page);
+    if constexpr (shard_stride != 0) {
+        const auto output = setup(output_args, page_size, range);
+        store_zero_shards<shard_stride>(noc, output, page_size, range);
+        drain_writes(noc);
     } else {
-        store_zero_block(noc, output, cb_zero_page, page_size, range, first_scratch_page);
+        uint32_t first_scratch_page = 0;
+        const auto output = [&] {
+            if constexpr (head_pages == 0) {
+                return zero_page_fill_and_setup(noc, cb_zero_page, output_args, page_size, zero_scratch_bytes, range);
+            } else {
+                const auto accessor = setup(output_args, page_size, range);
+                first_scratch_page = range.num_pages < head_pages ? range.num_pages : head_pages;
+                store_zero_head<bank_run_stride>(noc, accessor, page_size, range, first_scratch_page);
+                if (first_scratch_page < range.num_pages) {
+                    zero_page_fill(noc, cb_zero_page, zero_scratch_bytes);
+                }
+                return accessor;
+            }
+        }();
+
+        // The block is the core's whole page range or bank run: the zero source is constant in its extent.
+        if constexpr (bank_run_stride != 0) {
+            store_zero_bank_run<zero_scratch_bytes, bank_run_stride>(
+                noc, output, cb_zero_page, page_size, range, first_scratch_page);
+        } else {
+            store_zero_block(noc, output, cb_zero_page, page_size, range, first_scratch_page);
+        }
+        drain_writes(noc);
     }
-    drain_writes(noc);
 }

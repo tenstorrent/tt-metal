@@ -8,8 +8,9 @@ dtype overrides of test_sort / test_creation / test_cumsum, the tile-unaligned a
 test_cumsum / test_cumprod / test_sort, integer inputs, plus the other call forms ttnn takes (tensor=
 keyword, optional_tensor, layout and memory_config overrides, zero volume). Each output is compared with
 ttnn.zeros_like on the same input: shape, padded shape, dtype, layout, memory config, topology, the bytes,
-the returned buffer (optional_tensor), and whether a device program runs (native host-writes most forms;
-this op must launch a program exactly where native does, so it is never slower than stock in device time).
+the returned buffer (optional_tensor), and the programs launched: Refinement 7, every form with a nonzero
+volume is written by exactly one program of this op (native host-writes most forms; this op never does),
+a zero-volume form launches none. Sharded outputs (height / width / block, L1 and DRAM) included.
 """
 
 import pytest
@@ -20,6 +21,24 @@ from ttnn.operations.g6_zeros_like import g6_zeros_like
 
 T, RM = ttnn.TILE_LAYOUT, ttnn.ROW_MAJOR_LAYOUT
 DRAM, L1 = ttnn.DRAM_MEMORY_CONFIG, ttnn.L1_MEMORY_CONFIG
+
+
+def _sharded(shape, strategy, y, x, layout=T):
+    return ttnn.create_sharded_memory_config(
+        shape, core_grid=ttnn.CoreGrid(y=y, x=x), strategy=strategy, use_height_and_width_as_shard_shape=False
+    )
+
+
+def _dram_height_sharded(shard_shape, num_banks=8):
+    grid = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(num_banks - 1, 0))])
+    return ttnn.MemoryConfig(
+        ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+        ttnn.BufferType.DRAM,
+        ttnn.ShardSpec(grid, shard_shape, ttnn.ShardOrientation.ROW_MAJOR),
+    )
+
+
+HS, WS, BS = ttnn.ShardStrategy.HEIGHT, ttnn.ShardStrategy.WIDTH, ttnn.ShardStrategy.BLOCK
 
 # id: (shape, input dtype, input layout, kwargs)
 CALLS = {
@@ -60,6 +79,44 @@ CALLS = {
     "rm_rank0_fp32": ((), ttnn.float32, RM, dict()),
     "tile_to_l1": ((64, 64), ttnn.bfloat16, T, dict(memory_config=L1)),
     "zero_volume_tile": ((0, 64), ttnn.bfloat16, T, dict()),
+    # Refinement 7: sharded outputs (native host-writes them; this op writes each shard on device).
+    "height_sharded_l1_bf16": (
+        (1, 1, 256, 64),
+        ttnn.bfloat16,
+        T,
+        dict(memory_config=_sharded((1, 1, 256, 64), HS, 1, 8)),
+    ),
+    "width_sharded_l1_fp32": (
+        (1, 1, 64, 256),
+        ttnn.float32,
+        T,
+        dict(memory_config=_sharded((1, 1, 64, 256), WS, 1, 8)),
+    ),
+    "block_sharded_l1_bf16": (
+        (1, 1, 128, 256),
+        ttnn.bfloat16,
+        T,
+        dict(memory_config=_sharded((1, 1, 128, 256), BS, 4, 8)),
+    ),
+    "block_sharded_l1_bf8b": (
+        (1, 1, 128, 256),
+        ttnn.bfloat16,
+        T,
+        dict(dtype=ttnn.bfloat8_b, memory_config=_sharded((1, 1, 128, 256), BS, 4, 8)),
+    ),
+    "height_sharded_l1_rm_bf16": (
+        (1, 1, 64, 64),
+        ttnn.bfloat16,
+        RM,
+        dict(memory_config=_sharded((1, 1, 64, 64), HS, 1, 2)),
+    ),
+    "height_sharded_dram_bf16": ((1, 1, 256, 64), ttnn.bfloat16, T, dict(memory_config=_dram_height_sharded((32, 64)))),
+    "height_sharded_dram_uneven_uint32": (
+        (1, 1, 224, 64),
+        ttnn.uint32,
+        T,
+        dict(memory_config=_dram_height_sharded((32, 64))),
+    ),
 }
 
 
@@ -115,14 +172,15 @@ def test_ttnn_call_matches_native(device, case, call_form):
 
     native_optional = prefilled() if call_form == "optional_tensor" else None
     native_kwargs = dict(kwargs, optional_tensor=native_optional) if native_optional is not None else kwargs
-    native, native_programs = _programs_launched(device, lambda: ttnn.zeros_like(x, **native_kwargs))
+    native, _ = _programs_launched(device, lambda: ttnn.zeros_like(x, **native_kwargs))
 
     assert ttnn.is_tensor_storage_on_device(ours)
     for attr in ("shape", "padded_shape", "dtype", "layout"):
         assert getattr(ours, attr) == getattr(native, attr), f"{attr}: {getattr(ours, attr)} != {getattr(native, attr)}"
     assert ours.memory_config() == native.memory_config()
     assert str(ours.tensor_topology()) == str(native.tensor_topology())
-    assert ours_programs == native_programs, f"programs launched: ours {ours_programs}, native {native_programs}"
+    want_programs = 0 if ours.logical_volume() == 0 else 1
+    assert ours_programs == want_programs, f"programs launched: ours {ours_programs}, want {want_programs}"
 
     if ours.logical_volume() == 0:
         return

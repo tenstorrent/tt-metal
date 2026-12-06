@@ -213,3 +213,44 @@
   - `test_g6_zeros_like_perf.py::test_profile_ttnn_calls_vs_stock`.
   - `shim/g6_zeros_like_shim.py`.
   - `test_validation_errors` drops the now-legal tile-unaligned and rank-1 cases.
+
+## Refinement 7 — No host write: every output of g6_zeros_like is written by a device program
+- Date: 2026-12-06
+- What was done:
+  - Deleted `_native_writes_from_host`, `_host_zeros`, `_host_zeros_like`, the host-zeros cache and the `torch` import. Every call with a device now runs this op's one device program: ROW_MAJOR outputs, integer dtypes, bfloat4_b, dtype and layout changes, small tensors, and both call forms (new output, `optional_tensor`). A zero-volume output launches nothing.
+  - Sharded outputs (height, width and block; L1 and DRAM; 2D shard spec) are accepted now. Validate refuses only a shard spec with no 2D `shard_spec`.
+    - New plan regime `shard_local`: core k of N writes shards k, k+N, ...
+    - Each shard is contiguous bytes at the output TensorAccessor's `get_shard_noc_addr`, written from `MEM_ZEROS`.
+    - L1: the shard-grid cores in shard order, so every write is local. DRAM: worker cores.
+    - Kernel: one new CT arg `shard_stride` (0 = interleaved). The accessor args moved to CT index 6, and an `if constexpr` branch calls `store_zero_shards`.
+    - Program-cache key: carries the memory config and padded shape for sharded outputs only.
+  - Topology now mirrors stock's per-form rule: the input's topology everywhere, except stock's own dtype-override device path (TILE→TILE interleaved bf8b), which keeps the fresh allocation's.
+  - Host time: a per-signature memo (`_call_cache`). The key is device, dtype, layout, memory config, the dtype/layout/memory_config kwargs and `pd.knobs()`; the input spec is matched by `==`.
+    - A repeat call skips validate() and the plan, so it is only allocate + patch the address + `generic_op`.
+    - optional_tensor is checked with one spec compare, falling back to the full check on a mismatch.
+    - `pd.knobs()` is now the single tuple of tunables, shared by both cache keys.
+  - Reused: the writer kernel, the descriptor, the interleaved plans and the program cache.
+  - Added: the `shard_local` plan and kernel branch, `_CallPlan` and the memo, `get_cached_program`, `knobs()`.
+- Accuracy achieved: bit-exact (every byte 0, equal to stock's) on all 40 ttnn call forms × 3 call styles, sharded included. PCC = 1.0; relative RMS undefined (all-zero reference).
+- A/B vs stock (`test_ab_host_written_forms_vs_stock`): device kernel ns for ours; host us is call-to-done, median of 50.
+  - Qwen 2244/2246, RM bf16 (1,3,2560): 487 ns, 1 program.
+    - New output: 53.8 us vs stock 34.8 us.
+    - Into optional_tensor: 36.2 us vs 24.9 us.
+  - bf16→uint16: 401 ns; 55 / 36 us vs 35 / 24 us (new / optional).
+  - bf16→bf4b: 451 ns; 56 / 36 us vs 37 / 27 us.
+  - RM fp32 (1,12,128,128): 2079 ns; 85 / 63 us vs 96 / 87 us. Ours wins.
+  - Height-sharded L1 fp32: 2950 ns vs stock's own program at 4160 ns; 71 / 40 us vs 121 / 91 us. Ours wins.
+  - Refinement 2 forms unchanged: TILE fp32 DRAM 2040 ns, bf8b 532 ns.
+  - Slower than stock: the small formerly host-written forms, by 11–19 us of host time per call.
+    - The kernel costs 0.4–0.5 us, so the gap is not the kernel. `generic_op` alone costs 8.2 us of host time, as much as stock's whole host write. The program's dispatch and completion round trip adds about 10 us.
+    - The memo cut Qwen new-output from 77 to 54 us. Closing the rest needs a cheaper dispatch than `generic_op` (a cached C++ factory, or trace).
+- Golden test progress: 14/14.
+- Issues encountered: stock's topology on host-written dtype overrides is the input's `[1]`, not a fresh `[1,1]`; mirrored.
+- Tests added:
+  - `test_g6_zeros_like_ttnn_calls.py`:
+    - The program-count assertion is now 1, or 0 for zero volume.
+    - 7 sharded cases: height, width and block L1; block bf8b; RM height-sharded; DRAM height-sharded, even and uneven.
+  - `test_g6_zeros_like.py`:
+    - `test_every_form_launches_one_program` (was `..._launch_no_program`): RM forms expect 1 program; TILE and RM height-sharded L1 forms added.
+    - The sharded-input refusals were dropped from `test_validation_errors`.
+  - `test_g6_zeros_like_perf.py::test_ab_host_written_forms_vs_stock`.

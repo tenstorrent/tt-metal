@@ -12,6 +12,10 @@ program. Two regimes decide what a core owns:
 - `page_split_local_zero`: a contiguous range of the folded page index; one write per page.
 - `bank_run_coalesced` (DRAM only): a run of consecutive in-bank pages of one DRAM bank (page ids b, b + B, b + 2B, ...
   with B banks), which are contiguous bytes; written in scratch-sized chunks.
+- `shard_local` (sharded output, Refinement 7): core k of N writes shards k, k + N, k + 2N, ...; a shard is
+  contiguous bytes at the output accessor's get_shard_noc_addr, written straight from the firmware zero
+  region. An L1 output runs on its shard-grid cores in shard order, so each core zeroes its own shard (a
+  local write); a DRAM-sharded output spreads its shards over worker cores.
 """
 
 from __future__ import annotations
@@ -87,6 +91,8 @@ class Plan:
     page_size: int
     zero_scratch_bytes: int
     head_pages: int  # kernel CT arg: MEM_ZEROS_HEAD_PAGES clamped to the longest range
+    # shard_local: kernel CT arg, the shard-id step between a core's shards (= participating cores); 0 otherwise.
+    shard_stride: int
     all_cores: ttnn.CoreRangeSet
     cores: tuple  # tuple[CorePlan, ...]
 
@@ -242,10 +248,59 @@ def _is_dram(tensor) -> bool:
     return tensor.memory_config().buffer_type == ttnn.BufferType.DRAM
 
 
+def _is_sharded(tensor) -> bool:
+    return tensor.memory_config().memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED
+
+
+def _num_shards(tensor) -> int:
+    """Shards of a 2D (legacy) shard spec over the output's physical 2D shape (all dims but the last folded)."""
+    shard_h, shard_w = tensor.memory_config().shard_spec.shape
+    padded = list(tensor.padded_shape)
+    width = padded[-1] if padded else 1
+    height = 1
+    for d in padded[:-1]:
+        height *= d
+    return -(-height // shard_h) * -(-width // shard_w)
+
+
+def _shard_plan(tensor, page_size) -> Plan:
+    num_shards = _num_shards(tensor)
+    memory_config = tensor.memory_config()
+    if memory_config.buffer_type == ttnn.BufferType.L1:
+        # The shard grid's cores in shard order: shard k lives on core k, so every write is local.
+        shard_spec = memory_config.shard_spec
+        row_wise = shard_spec.orientation == ttnn.ShardOrientation.ROW_MAJOR
+        cores = ttnn.corerange_to_cores(shard_spec.grid, row_wise=row_wise)[:num_shards]
+    else:
+        _, core_range_set = _participating_cores(tensor.device(), num_shards)
+        cores = ttnn.corerange_to_cores(core_range_set, row_wise=ROW_WISE)
+    stride = len(cores)
+    plans = tuple(
+        CorePlan(core=core, start_page=k, num_pages=len(range(k, num_shards, stride)), page_stride=stride, bank=None)
+        for k, core in enumerate(cores)
+    )
+    return Plan(
+        regime="shard_local",
+        num_pages=tensor.buffer_num_pages(),
+        page_size=page_size,
+        zero_scratch_bytes=page_size,  # unused in shard_local: every byte comes from the firmware zero region
+        head_pages=0,
+        shard_stride=stride,
+        all_cores=ttnn.CoreRangeSet([ttnn.CoreRange(c.core, c.core) for c in plans]),
+        cores=plans,
+    )
+
+
 def plan(tensor) -> Plan:
-    """Work split for a tensor with the output's spec. Every page in [0, P) lands on exactly one core."""
-    num_pages = tensor.buffer_num_pages()
+    """Work split for a tensor with the output's spec. Every page in [0, P) lands on exactly one core.
+
+    shard_local plans list shard ids instead of pages (start_page = first shard, num_pages = shard count,
+    page_stride = shard-id step); every shard in [0, num_shards) lands on exactly one core.
+    """
     page_size = tensor.buffer_aligned_page_size()
+    if _is_sharded(tensor):
+        return _shard_plan(tensor, page_size)
+    num_pages = tensor.buffer_num_pages()
     device = tensor.device()
     _, core_range_set = _participating_cores(device, num_pages)
 
@@ -279,15 +334,35 @@ def plan(tensor) -> Plan:
         page_size=page_size,
         zero_scratch_bytes=scratch_pages * page_size,
         head_pages=head_pages,
+        shard_stride=0,
         all_cores=all_cores,
         cores=tuple(cores),
+    )
+
+
+def knobs():
+    """Every tunable this module's plan reads: part of every cache key built on a plan."""
+    return (
+        NUM_CORES_CAP,
+        ROW_WISE,
+        REGIME,
+        BANK_ASSIGNMENT,
+        WRITER_PROCESSOR,
+        WRITER_NOC,
+        ZERO_SCRATCH_PAGES,
+        MIN_BANK_RUN_CHUNK_BYTES,
+        MEM_ZEROS_HEAD_PAGES,
     )
 
 
 def cache_key(tensor):
     device = tensor.device()
     grid = device.compute_with_storage_grid_size()
+    # A sharded accessor carries the tensor and shard shapes and the bank list in its CT args; the shard
+    # spec and the padded shape key them. Interleaved keys stay shape-free (one program per page count).
+    sharded = (str(tensor.memory_config()), tuple(tensor.padded_shape)) if _is_sharded(tensor) else None
     return (
+        sharded,
         "g6_zeros_like",
         tensor.buffer_num_pages(),
         tensor.buffer_aligned_page_size(),
@@ -298,15 +373,7 @@ def cache_key(tensor):
         grid.x,
         grid.y,
         _num_dram_banks(device),
-        NUM_CORES_CAP,
-        ROW_WISE,
-        REGIME,
-        BANK_ASSIGNMENT,
-        WRITER_PROCESSOR,
-        WRITER_NOC,
-        ZERO_SCRATCH_PAGES,
-        MIN_BANK_RUN_CHUNK_BYTES,
-        MEM_ZEROS_HEAD_PAGES,
+        knobs(),
     )
 
 
@@ -341,7 +408,7 @@ def build(output_tensor) -> CachedProgram:
         ],
     )
 
-    writer_ct_args = [CB_ZERO_PAGE, p.page_size, zero_scratch_bytes, p.bank_run_stride, p.head_pages]
+    writer_ct_args = [CB_ZERO_PAGE, p.page_size, zero_scratch_bytes, p.bank_run_stride, p.head_pages, p.shard_stride]
     writer_ct_args.extend(ttnn.TensorAccessorArgs(output_tensor).get_compile_time_args())
 
     writer_rt_args = ttnn.RuntimeArgs()
@@ -362,10 +429,14 @@ def build(output_tensor) -> CachedProgram:
 _PROGRAM_CACHE: dict = {}
 
 
-def get_program_descriptor(output_tensor) -> ttnn.ProgramDescriptor:
+def get_cached_program(output_tensor) -> CachedProgram:
     key = cache_key(output_tensor)
     program = _PROGRAM_CACHE.get(key)
     if program is None:
         program = build(output_tensor)
         _PROGRAM_CACHE[key] = program
-    return program.descriptor_for(output_tensor)
+    return program
+
+
+def get_program_descriptor(output_tensor) -> ttnn.ProgramDescriptor:
+    return get_cached_program(output_tensor).descriptor_for(output_tensor)

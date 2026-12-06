@@ -177,7 +177,7 @@ Rules: the output must equal native ttnn's output exactly (values, shape, padded
 
 **Outcome**: 104/104 ttnn unit-test calls answered with 0 refusals under the shim (`shim/g6_zeros_like_shim.py`); no native zeros_like call and no fallback left. Stock's split is mirrored: it host-writes most forms (ROW_MAJOR, integer dtypes, float dtype changes, layout changes, bf4b), so this op host-writes those too with its own host tensor (0 programs on both sides: a tie by construction). It runs its own device program where stock runs one, faster than stock on every such form measured (device ns, median of 12, ours vs stock): production TILE fp32 DRAM 2110 vs 5024, L1 2055 vs 2311; new forms 391–17452 vs 1016–43854 (1.3–3.1x). Remaining headroom: the 1-tile forms (~400 ns) are fixed per-launch cost; nothing to try here.
 
-### [ ] Refinement 7 — No host write: every output of g6_zeros_like is written by a device program
+### [x] Refinement 7 — No host write: every output of g6_zeros_like is written by a device program
 
 **Type**: feature
 
@@ -189,3 +189,24 @@ Rules: the output must equal native ttnn's output exactly (values, shape, padded
 - `grep -n "from_torch\|copy_host_to_device\|to_device\|torch.zeros" ttnn/ttnn/operations/g6_zeros_like/*.py` finds nothing except the host tensor returned when `device is None`.
 - The unit and golden tests that asserted zero programs for the host-written forms now assert exactly one program (or none for zero volume); the golden suite, the unit tests and `test_g6_zeros_like_ttnn_calls.py` (every call form of ttnn's own tests, sharded included) pass on a healthy chip.
 - The A/B against stock on the production scenarios (Qwen 2244, 2246) is measured in device kernel duration per call, programs per call and host time per call; list every case that is slower than stock and fix it in this refinement (stock's host-written forms launch no program, so the device time of such a case cannot tie: compare its host time per call and keep it as low as the device program allows).
+
+**Outcome**: every form launches exactly one program of this op (none for zero volume). There is no host write left: `_host_zeros*`, `_native_writes_from_host`, the host cache and `torch` are gone. Sharded outputs (height, width and block, L1 and DRAM) use the new `shard_local` regime.
+
+A/B vs stock, median of 50 calls, call-to-done host us (sync after every call); ours ns is device kernel time:
+
+| Form | Ours ns | Ours us | Stock us (stock 0 programs) |
+|---|---|---|---|
+| Qwen 2244/2246 RM bf16 (1,3,2560), new | 487 | 53.8 | 34.8 |
+| Qwen 2244/2246 RM bf16 (1,3,2560), into optional | 487 | 36.2 | 24.9 |
+| bf16→uint16 (1,1,32,64) | 401 | 55 / 36 | 35 / 24 |
+| bf16→bf4b (64,64) | 451 | 56 / 36 | 37 / 27 |
+| RM fp32 (1,12,128,128) | 2079 | 85 / 63 | 96 / 87 (ours wins) |
+| height-sharded L1 fp32 (1,12,128,128) | 2950 | 71 / 40 | 121 / 91 (stock runs a 4160 ns program; ours wins) |
+
+The interleaved TILE production forms keep their Refinement 2 speed: fp32 2040 ns, bf8b 532 ns.
+
+Slower than stock: the small host-written forms, by about 11–19 us per call. The cause is the device program floor, not the kernel (0.4–0.5 us):
+- `ttnn.generic_op` costs 8.2 us of host time alone, as much as stock's entire host write (8 us).
+- A program's dispatch and completion round trip adds about 10 us over an idle sync.
+
+Python overhead was cut: a per-signature memo skips validate and the plan on repeat calls, and optional_tensor is checked by one spec compare. Qwen new-output went from 77 to 54 us call-to-done, and the no-sync host time is 15 us (into optional) vs stock's 8 us. Closing the rest needs a cheaper dispatch than generic_op (a cached C++ program factory, or trace), which is outside this op file.

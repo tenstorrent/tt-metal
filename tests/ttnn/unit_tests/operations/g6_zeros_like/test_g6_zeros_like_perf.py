@@ -285,3 +285,78 @@ def test_profile_ttnn_calls_vs_stock(device, case):
             ttnn.synchronize_device(device)
             ttnn.deallocate(out)
     ttnn.ReadDeviceProfiler(device)
+
+
+# Refinement 7: the forms stock fills on the host (no program) and this op now writes with one device program.
+# Host time per call (median of AB_CALLS, sync after each call, i.e. call-to-done) and programs per call for
+# ours and stock; under --profile the device kernel duration of ours lands in the ops CSV (stock has none).
+AB_CALLS = 50
+_HS8 = lambda shape: ttnn.create_sharded_memory_config(  # noqa: E731
+    shape, core_grid=ttnn.CoreGrid(y=1, x=8), strategy=ttnn.ShardStrategy.HEIGHT
+)
+HOST_WRITTEN_FORMS = {
+    # Qwen 2244 / 2246.
+    "qwen_rm_bf16_1x3x2560_dram": ((1, 3, 2560), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, ttnn.DRAM_MEMORY_CONFIG, {}),
+    "rm_fp32_1x12x128x128_dram": ((1, 12, 128, 128), ttnn.float32, ttnn.ROW_MAJOR_LAYOUT, ttnn.DRAM_MEMORY_CONFIG, {}),
+    "tile_bf16_to_uint16_1x1x32x64": (
+        (1, 1, 32, 64),
+        ttnn.bfloat16,
+        ttnn.TILE_LAYOUT,
+        ttnn.DRAM_MEMORY_CONFIG,
+        dict(dtype=ttnn.uint16),
+    ),
+    "tile_bf16_to_bf4b_64x64": (
+        (64, 64),
+        ttnn.bfloat16,
+        ttnn.TILE_LAYOUT,
+        ttnn.DRAM_MEMORY_CONFIG,
+        dict(dtype=ttnn.bfloat4_b),
+    ),
+    "tile_fp32_hs_l1_1x12x128x128": ((1, 12, 128, 128), ttnn.float32, ttnn.TILE_LAYOUT, _HS8((1, 12, 128, 128)), {}),
+}
+
+
+def _host_us_per_call(device, fn):
+    import time
+
+    out = fn()  # compile / warm caches
+    ttnn.synchronize_device(device)
+    samples = []
+    for _ in range(AB_CALLS):
+        t0 = time.perf_counter()
+        out = fn()
+        ttnn.synchronize_device(device)
+        samples.append((time.perf_counter() - t0) * 1e6)
+    samples.sort()
+    return samples[len(samples) // 2]
+
+
+@pytest.mark.parametrize("with_optional_tensor", [False, True], ids=["new_output", "into_optional"])
+@pytest.mark.parametrize("form", list(HOST_WRITTEN_FORMS))
+def test_ab_host_written_forms_vs_stock(device, form, with_optional_tensor):
+    shape, dtype, layout, memory_config, kwargs = HOST_WRITTEN_FORMS[form]
+    x = ttnn.from_torch(torch.ones(shape), dtype=dtype, layout=layout, device=device, memory_config=memory_config)
+    out_dtype = kwargs.get("dtype", dtype)
+    target = (
+        ttnn.from_torch(torch.ones(shape), dtype=out_dtype, layout=layout, device=device, memory_config=memory_config)
+        if with_optional_tensor
+        else None
+    )
+    results = {}
+    for side, fn in (("ours", g6_zeros_like), ("stock", ttnn.zeros_like)):
+        call = lambda: fn(x, optional_tensor=target, **kwargs)  # noqa: E731
+        ttnn.synchronize_device(device)
+        device.clear_program_cache()
+        call()
+        ttnn.synchronize_device(device)
+        programs = device.num_program_cache_entries()
+        results[side] = (programs, _host_us_per_call(device, call))
+    line = (
+        f"AB {form} {'optional' if with_optional_tensor else 'new'}: "
+        f"ours {results['ours'][0]} prog {results['ours'][1]:.1f} us | stock {results['stock'][0]} prog {results['stock'][1]:.1f} us"
+    )
+    print(line)
+    os.makedirs("generated", exist_ok=True)
+    with open("generated/g6_zeros_like_r7_ab.txt", "a") as f:
+        f.write(line + "\n")
+    ttnn.ReadDeviceProfiler(device)

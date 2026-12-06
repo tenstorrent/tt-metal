@@ -48,3 +48,9 @@ Total per tier:
 ## Refinement 4 note
 
 ROW_MAJOR and L1-interleaved outputs reuse the single `cb_zero_page`; no CB added. L1-interleaved outputs always take `page_split_local_zero` (bank runs are DRAM-only). Model form (1,3,2560) bf16 RM DRAM: 3 pages of 5120 B on 3 cores, each written whole from `MEM_ZEROS` (head), so the scratch is never filled; DRAM crossings: output 1 write, input 0.
+
+**Refinement 7 (sharded outputs, `shard_local`).** No CB added. A sharded output's shards are written straight from the firmware `MEM_ZEROS` region through the output accessor's `get_shard_noc_addr`. The `cb_zero_page` scratch is never filled in this regime; it is still allocated at one page (`zero_scratch_bytes = page_size`) because the kernel's CB object is unconditional.
+
+For an L1-sharded output, core k writes shard k: a local write into its own shard, so the bytes do not cross the NoC to another core. A DRAM-sharded output spreads its shards over up to `NUM_CORES_CAP` worker cores.
+
+DRAM crossings: output 1 write (DRAM-sharded) or 0 (L1-sharded); input 0.
