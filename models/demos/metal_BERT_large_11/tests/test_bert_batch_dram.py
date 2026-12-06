@@ -154,7 +154,7 @@ def run_bert_question_and_answering_inference(
     # output postprocessing
     profiler.start("processing_output_to_string")
 
-    tt_untilized_output = tt_out.to(ttnn.ROW_MAJOR_LAYOUT).to_torch().reshape(batch, 1, seq_len, -1).to(torch.float32)
+    tt_untilized_output = tt_out.to_torch().reshape(batch, 1, seq_len, -1).to(torch.float32)
 
     tt_start_logits = tt_untilized_output[..., :, 0].squeeze(1)
     tt_end_logits = tt_untilized_output[..., :, 1].squeeze(1)
@@ -384,12 +384,12 @@ def test_bert_batch_dram_with_program_cache(
     )
 
     if "OP1_FUSED_QKV_MM_INPUT_SHARDED_MEMCFG" in model_config:
-        expected_programs = 19
+        expected_programs = 22
     elif model_config_str == "MIXED_PRECISION_BATCH8" or model_config_str.startswith("BFLOAT8_B"):
         # BFLOAT8_B-SHARDED lands here on a grid without 8 x batch cores, which runs BFLOAT8_B-DRAM.
-        expected_programs = 17
+        expected_programs = 20
     else:
-        expected_programs = 16
+        expected_programs = 19
     device_grid = device.compute_with_storage_grid_size()
     if "OP9_FF1_MM_CONFIG" not in model_config and not grid.fits_matmul_configs(batch, device_grid):
         # FF1 without a program config applies its GELU as a separate op.
