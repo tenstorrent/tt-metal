@@ -14,6 +14,7 @@ Weights are bfp8 like the replicated version: per chip 1/8 of the bytes (4.7 MB 
 import torch
 
 import ttnn
+from models.demos.blackhole.deepseek_v41_flash.tt import fused_swiglu_glue as _sg
 from models.demos.blackhole.deepseek_v41_flash.tt.shared_expert_v2 import TILE, _cfg1d
 
 
@@ -93,13 +94,18 @@ class DSV41SharedExpertColTP:
             **({"program_config": pc} if pc else {}),
         )
         gu = ttnn.linear(h, self.w01, **kw(self.pc1, self.mid_dtype))
-        g, u = gu[:, :, :, : self.ic], gu[:, :, :, self.ic :]
-        act = ttnn.multiply(
-            g,
-            u,
-            input_tensor_a_activations=self.act_a,
-            input_tensor_b_activations=self.act_b,
-            dtype=self.mid_dtype,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-        )
+        if _sg.enabled() and _sg.applies(gu, self.ic, self.mid_dtype):
+            act = _sg.swiglu_glue(
+                gu, self.ic, self.limit
+            )  # DSV41_FUSE_SWIGLU_GLUE=1: the 3 programs below as one, bit-identical
+        else:
+            g, u = gu[:, :, :, : self.ic], gu[:, :, :, self.ic :]
+            act = ttnn.multiply(
+                g,
+                u,
+                input_tensor_a_activations=self.act_a,
+                input_tensor_b_activations=self.act_b,
+                dtype=self.mid_dtype,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
         return ttnn.linear(act, self.w2, **kw(self.pc2, self.out_dtype))
