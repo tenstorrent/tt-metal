@@ -960,6 +960,13 @@ earlier in the same program); NCRISC waits, then releases the TRISC through a 1-
   NC 2 / 4 matvec); integration audits the defaults with the offset rule. Gates: mv_align (relay / owner chains,
   test_mk_matvec, layers L2 / L3 B 1 / 8 at rpb 4 and 3), then ties B 1 / 8 / 32, then the flip and a traced rpb 4
   stack measurement (decides 1b). Hours on 1a: est 2-3 h, actual ~4 h.
+  STATUS (12-06 05:30Z, coordinator decision): OUT_ALIGN stays opt-in (QMK_MV_OUT_ALIGN=0 default). The CB_OUT audit
+  with the release shapes finds every matvec at nc 1 at rpb 3, B 1 / 8 / 16 / 32. So the default has no overrun, and
+  ALIGN would only add dummy pages there. Its tie gate (tie_align: rpb 3 ties B 1 / 8 / 32 with ALIGN=1) was cancelled
+  to give the board to the hang investigation. The flip is pending its ties at rpb 3 and rpb 4. rpb 4 is NOT done: it
+  needs ALIGN=1, the ties at rpb 4 (~50 min of board with rpb 3) and the traced 40-layer measurement that decides it
+  and 1b. mv_align (chains / test_mk_matvec / layers L2-L3 B 1 / 8 at rpb 3 and 4, ALIGN=1) and mv_default
+  (test_mk_matvec, ALIGN unset) results: see below when they land.
   Audit of the default configs (tools/mv_owner_audit.py, paper): rpb 3 at B 1 / 8 / 16 / 32, GDN and QSA layers and
   the head (mix GR + lm_head): NO reader has owner -> complete-only -> format change. Where it would bite: any rpb
   (or matvec shape) that makes the GR W_up complete-only on a reader that owned in W_down: rpb 4 at every B (GDN /

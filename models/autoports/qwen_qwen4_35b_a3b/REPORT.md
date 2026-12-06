@@ -495,6 +495,13 @@ fixed 03:35Z so run_cost.py can attribute items).
   keeps every group within one tile of 4 x union / 3 and stays content-independent (batch invariant). Bound: at most
   the IDDEAL cost it removes, 0.45-0.77 ms/step (2-5 %, B=8/16 traced, above); expected ~-0.35..-0.7 ms/step
   [estimate: less a per-expert slice overhead not bounded].
+- rpb 4 (32 matvec readers per chip instead of 24; in-program trial -7.4 us/layer at B=1, ~0.3 ms/step [estimate
+  from marks]) and the QMK_MV_OUT_ALIGN flip. Not done. The rpb 4 fault is fixed in code (fa830f81800: CB_OUT left at
+  a multiple of 4 pages after every matvec), but the fix stays opt-in (default off). At the rpb 3 default every
+  matvec is nc 1, so no CB_OUT block can overrun (paper audit, B 1 / 8 / 16 / 32) and the fix would be a no-op there.
+  The flip is pending its tie gates at rpb 3 and rpb 4 (40 layers + head, B 1 / 8 / 32, est ~50 min of board). rpb 4
+  also needs a traced 40-layer measurement (est ~30 min of board). That board time went to the served-hang
+  investigation (coordinator decision, 12-06).
 - Matvec fix 1b, more compute cores for the B=1 matvec chain (doc/MK_DESIGN.md "Fix 1b design"). Not done: the
   build condition was that rpb 4 land by ~01:00Z on 12-06. The rpb 4 fault's root cause was found at 02:26Z
   (CB_OUT NC-block overrun, fix fa830f81800 opt-in QMK_MV_OUT_ALIGN). Its gates and the traced rpb 4 stack
