@@ -300,14 +300,27 @@ private:
                     !pool_.acquire(dest_queue, slot)) {
                     // Unreachable when configured correctly: the expander and pool must agree on static fields and
                     // the gate above guarantees a free slot.
-                    fail(RouterStatus::BadConfig, queue, config_.routes.module_of_node[node], e.worker, h.transaction_id, 0);
+                    fail(
+                        RouterStatus::BadConfig,
+                        queue,
+                        config_.routes.module_of_node[node],
+                        e.worker,
+                        h.transaction_id,
+                        0);
                     return false;
                 }
-                pool_.write_dynamic(dest_queue, slot, d.src_addr, d.dest_addr, d.transfer_size, d.end_data_in_desc != 0);
+                pool_.write_dynamic(
+                    dest_queue, slot, d.src_addr, d.dest_addr, d.transfer_size, d.end_data_in_desc != 0);
                 backend_.submit(dest_queue, pool_.slot_ref(dest_queue, slot));
                 tracker_.push(dest_queue, {e.worker, h.transaction_id, last, e.counted, false});
                 if (pool_.outstanding(dest_queue) != tracker_.outstanding(dest_queue)) {
-                    fail(RouterStatus::BadConfig, queue, config_.routes.module_of_node[node], e.worker, h.transaction_id, 1);
+                    fail(
+                        RouterStatus::BadConfig,
+                        queue,
+                        config_.routes.module_of_node[node],
+                        e.worker,
+                        h.transaction_id,
+                        1);
                     return false;
                 }
                 e.expander.advance_for(node);

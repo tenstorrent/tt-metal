@@ -150,8 +150,8 @@ uint32_t configure_yukon_mesh_node(
     // module device_idx, and its worker the module's first worker core (the DE takes the module's first core).
     // The mask names peers by fabric node id, which the router's node-route table maps to DMA queues.
     const uint32_t yukon_modules = args.num_devices;
-    const auto router =
-        pull_all_gather::build_gather_router(mesh_device->get_device(sender_device_coord), kYukonMockAxis, yukon_modules);
+    const auto router = pull_all_gather::build_gather_router(
+        mesh_device->get_device(sender_device_coord), kYukonMockAxis, yukon_modules);
     pull_all_gather::add_gather_router(program_spec, run_args, router);
     const auto& module = router.modules.at(device_idx);
     node.worker = module.workers.at(0).logical;
@@ -169,14 +169,11 @@ uint32_t configure_yukon_mesh_node(
             continue;
         }
         TT_FATAL(
-            static_cast<uint32_t>(peer.chip_id) < 32,
-            "Peer mask holds 32 nodes; node {} does not fit",
-            peer.chip_id);
+            static_cast<uint32_t>(peer.chip_id) < 32, "Peer mask holds 32 nodes; node {} does not fit", peer.chip_id);
         peer_mask |= (1u << static_cast<uint32_t>(peer.chip_id));
     }
     TT_FATAL(
-        static_cast<uint32_t>(std::popcount(peer_mask)) == args.peer_count(),
-        "Mask must name every peer exactly once");
+        static_cast<uint32_t>(std::popcount(peer_mask)) == args.peer_count(), "Mask must name every peer exactly once");
     node.route_args = pull_all_gather::peer_route_args(peer_mask, static_cast<uint32_t>(my_node.chip_id));
     return yukon_modules;
 }
@@ -265,8 +262,8 @@ PullAllGatherFactory::cached_program_t PullAllGatherFactory::create_at(
             "pull_all_gather over a ttnn mesh with Topology::AllToAll needs a per-device Yukon DE router builder, "
             "which does not exist yet (only the single-chip TT-sim mock; use make_yukon_mock_gather_program)");
         // Not reached until then; kept compiled for that builder.
-        yukon_modules = configure_yukon_mesh_node(
-            args, sender_device_coord, mesh_device, device_idx, program_spec, run_args, node);
+        yukon_modules =
+            configure_yukon_mesh_node(args, sender_device_coord, mesh_device, device_idx, program_spec, run_args, node);
     } else {
         node.route_args = forwarding_route_args(args, sender_device_coord, input_tensor, config.topology);
     }

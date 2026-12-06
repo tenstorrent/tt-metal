@@ -112,16 +112,14 @@ struct FabricMcastRouteArgs {
 // AllToAll requests carry the 64B Yukon header; the forwarding topologies keep
 // the routed PACKET_HEADER_TYPE.
 template <tt::tt_fabric::Topology topology>
-using FabricPacketHeader = std::conditional_t<
-    topology == tt::tt_fabric::Topology::AllToAll,
-    tt::tt_fabric::YukonPacketHeader,
-    PACKET_HEADER_TYPE>;
+using FabricPacketHeader = std::
+    conditional_t<topology == tt::tt_fabric::Topology::AllToAll, tt::tt_fabric::YukonPacketHeader, PACKET_HEADER_TYPE>;
 
 // A pointer to the caller's request set, sized for this topology. The set lives
 // in the worker's scratchpad, so the worker owns the storage and its lifetime.
 template <tt::tt_fabric::Topology topology>
-using FabricRequestRef =
-    volatile tt::tt_fabric::FabricPullRequestSet<FabricPacketHeader<topology>, tt::tt_fabric::fabric_max_routes<topology>>*;
+using FabricRequestRef = volatile tt::tt_fabric::
+    FabricPullRequestSet<FabricPacketHeader<topology>, tt::tt_fabric::fabric_max_routes<topology>>*;
 
 // A header-only request makes the local DE copy one payload page out of worker
 // L1 and forward the normal header+payload packet. Nothing is opened: link
@@ -165,7 +163,8 @@ public:
         FabricDataflowBuffer& payload,
         uint64_t remote_noc_address,
         uint32_t size_bytes) {
-        static_assert(!kIsYukonHeader<PacketHeader> || kFabricPullYukonWorker, "Yukon requests need YUKON_FABRIC_WORKER");
+        static_assert(
+            !kIsYukonHeader<PacketHeader> || kFabricPullYukonWorker, "Yukon requests need YUKON_FABRIC_WORKER");
         ASSERT(request->used > 0);
 
         // One transaction covering every route: the DFB read pointer advances
@@ -222,7 +221,8 @@ public:
         uint64_t remote_noc_address,
         uint32_t value,
         bool flush) {
-        static_assert(!kIsYukonHeader<PacketHeader> || kFabricPullYukonWorker, "Yukon requests need YUKON_FABRIC_WORKER");
+        static_assert(
+            !kIsYukonHeader<PacketHeader> || kFabricPullYukonWorker, "Yukon requests need YUKON_FABRIC_WORKER");
         ASSERT(request->used > 0);
         ASSERT(is_atomic_aligned(remote_noc_address));
 
@@ -290,7 +290,8 @@ public:
     template <tt::tt_fabric::Topology topology>
     void set_fused_write_atomic_multicast_state(
         FabricRequestRef<topology> request, const FabricMcastRouteArgs<topology>& route) {
-        static_assert(topology == tt::tt_fabric::Topology::AllToAll, "fused write+atomic is a pull-fabric (AllToAll) op");
+        static_assert(
+            topology == tt::tt_fabric::Topology::AllToAll, "fused write+atomic is a pull-fabric (AllToAll) op");
         set_multicast_state<topology>(
             request, route, tt::tt_fabric::NOC_FUSED_UNICAST_ATOMIC_INC, source_read_completions(route));
     }
@@ -442,7 +443,8 @@ private:
         } else {
             // The router never decrements for the local node, so it is excluded here or the worker would wait forever.
             ASSERT(route.routes[0].self_node < tt::tt_fabric::yukon::kMaxFabricNodes);
-            return peers_count(tt::tt_fabric::yukon::remote_node_mask(route.routes[0].peer_mask, route.routes[0].self_node));
+            return peers_count(
+                tt::tt_fabric::yukon::remote_node_mask(route.routes[0].peer_mask, route.routes[0].self_node));
         }
     }
 
@@ -481,7 +483,8 @@ private:
             // dword is free to carry the mask itself. The DE turns each set bit
             // into one SWQ on that peer's target queue.
             ASSERT(route.self_node < tt::tt_fabric::yukon::kMaxFabricNodes);
-            packet_header->to_chip_peer_multicast(tt::tt_fabric::yukon::remote_node_mask(route.peer_mask, route.self_node));
+            packet_header->to_chip_peer_multicast(
+                tt::tt_fabric::yukon::remote_node_mask(route.peer_mask, route.self_node));
         }
     }
 

@@ -384,7 +384,9 @@ TEST(Expander, SplitBoundaries) {
         size_t chunks;
     };
     const Case cases[] = {
-        {NOC_UNICAST_ATOMIC_INC, 0, 1}, {NOC_UNICAST_WRITE, 4352, 1}, {NOC_UNICAST_WRITE, 4353, 2},
+        {NOC_UNICAST_ATOMIC_INC, 0, 1},
+        {NOC_UNICAST_WRITE, 4352, 1},
+        {NOC_UNICAST_WRITE, 4353, 2},
         {NOC_UNICAST_WRITE, 13056, 3},
     };
     for (const auto& c : cases) {
@@ -669,7 +671,8 @@ TEST(Expander, UnsupportedOpcodeRejected) {
 TEST(Expander, TransactionIdOutOfRangeRejected) {
     const auto t = MakeFullTable();
     for (const NocSendType type : {NOC_UNICAST_WRITE, NOC_FUSED_UNICAST_ATOMIC_INC, NOC_UNICAST_SCATTER_WRITE}) {
-        for (const uint8_t txn : {uint8_t(yukon::kMaxTransactionIds - 1), uint8_t(yukon::kMaxTransactionIds), uint8_t(0xFF)}) {
+        for (const uint8_t txn :
+             {uint8_t(yukon::kMaxTransactionIds - 1), uint8_t(yukon::kMaxTransactionIds), uint8_t(0xFF)}) {
             ZeroedHeader s;
             MakeWrite(s.get(), 64, 0b10);
             s.get().noc_send_type = type;
@@ -1080,8 +1083,8 @@ struct FakeBackend {
         return n;
     }
     void submit(uint8_t queue, const yukon::FWWriteDMADescriptor& d) {
-        const bool full = unacked[queue] >= yukon::kDmaQueueDepth &&
-                          (!common_enabled || spilled() >= yukon::kCommonQueueDepth);
+        const bool full =
+            unacked[queue] >= yukon::kDmaQueueDepth && (!common_enabled || spilled() >= yukon::kCommonQueueDepth);
         if (full) {
             stalls++;
         }
@@ -1205,8 +1208,8 @@ struct RouterFixture {
         core(config, table, TestClusterOfNoc, DecodeNoc, backend, inbound, credits, status, pool_storage) {}
 
     // Saturates `queue` the way real traffic does: `n` filler descriptors from a core of their own (one multi-chunk
-    // request on `worker`'s channel) that stay in flight until free_queue(). Fillers owe no credit to tests (FakeCredits
-    // drops them) and are hidden from tags_on(). Call before queueing the traffic under test.
+    // request on `worker`'s channel) that stay in flight until free_queue(). Fillers owe no credit to tests
+    // (FakeCredits drops them) and are hidden from tags_on(). Call before queueing the traffic under test.
     void saturate(uint8_t queue, uint32_t n = yukon::kDmaQueueDepth, uint8_t worker = 3) {
         auto& h = inbound.push(worker);
         MakeWrite(h, static_cast<uint16_t>(n * yukon::kMaxChunkBytes), 1u << queue);
@@ -1456,9 +1459,9 @@ TEST(RouterCore, OrderingKeyedBySourceCore) {
 TEST(RouterCore, PerWorkerOrderAcrossWorkers) {
     RouterFixture<> f;
     f.saturate(2, yukon::kDmaQueueDepth - 1);  // one free slot on queue 2
-    f.write(0, 1u << 2, 0x100, 1);  // w1 (worker A)
-    f.write(0, 1u << 2, 0x200, 2);  // w2 (worker A)
-    f.write(1, 1u << 2, 0x300, 3);  // w3 (worker B)
+    f.write(0, 1u << 2, 0x100, 1);             // w1 (worker A)
+    f.write(0, 1u << 2, 0x200, 2);             // w2 (worker A)
+    f.write(1, 1u << 2, 0x300, 3);             // w3 (worker B)
     for (int i = 0; i < 10; i++) {
         EXPECT_TRUE(f.core.step());
         f.backend.complete(2);  // free queue 2 one descriptor at a time
@@ -1923,7 +1926,8 @@ struct MockEnv {
         table.atomics_offset = 1ull << 50;
         for (uint32_t m = 0; m < yukon::kMaxModules; m++) {
             for (uint32_t c = 0; c < yukon::kMaxClustersPerModule; c++) {
-                table.base[m][c] = (1ull << 44) + (uint64_t(m) * yukon::kMaxClustersPerModule + c) * yukon::kMockCoreWindowSpan;
+                table.base[m][c] =
+                    (1ull << 44) + (uint64_t(m) * yukon::kMaxClustersPerModule + c) * yukon::kMockCoreWindowSpan;
             }
         }
         shared.module_axis = yukon::MockModuleAxis::Column;
@@ -1960,7 +1964,7 @@ TEST(SoftDma, SubmitStallsWhenFull) {
             auto* x = static_cast<Ctx*>(c);
             x->calls++;
             ASSERT_LT(x->calls, 1000u) << "submit never unstalled";
-            if (x->calls >= 3) {  // the engine only starts running on the third spin
+            if (x->calls >= 3) {    // the engine only starts running on the third spin
                 x->engine->step();  // retires one descriptor of queue 2 and moves the common head into the freed slot
                 bool e;
                 x->backend->poll_completion(2, e);  // router consumes the completion, freeing a queue slot
@@ -2263,7 +2267,7 @@ TEST(SoftDmaDecode, Misses) {
     uint8_t m, x, y;
     uint32_t l1;
     bool a;
-    EXPECT_FALSE(yukon::mock_decode_bar(t, 0x1000, m, x, y, l1, a));                                   // below
+    EXPECT_FALSE(yukon::mock_decode_bar(t, 0x1000, m, x, y, l1, a));                                     // below
     EXPECT_FALSE(yukon::mock_decode_bar(t, (1ull << 44) + yukon::kMockCoreWindowSpan, m, x, y, l1, a));  // past end
     // Window of an invalid module (all bases equal here, so use a table where only module 3 is valid).
     t.valid_module_mask = 0b1000;
@@ -2415,9 +2419,7 @@ TEST(RouterOverSoftDma, SlowQueueWithCommonQueueNeverStalls) {
     EXPECT_EQ(r.env.shared.mock_fault, 0u);
     std::vector<std::pair<uint8_t, uint8_t>> credits = r.credits.decrements;
     std::sort(credits.begin(), credits.end());
-    EXPECT_EQ(
-        credits,
-        (std::vector<std::pair<uint8_t, uint8_t>>{{0, 1}, {0, 4}, {1, 2}, {1, 3}}));
+    EXPECT_EQ(credits, (std::vector<std::pair<uint8_t, uint8_t>>{{0, 1}, {0, 4}, {1, 2}, {1, 3}}));
 }
 
 }  // namespace

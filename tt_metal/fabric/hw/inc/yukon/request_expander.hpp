@@ -249,7 +249,9 @@ private:
 
     bool is_scatter() const { return header_->noc_send_type == NOC_UNICAST_SCATTER_WRITE; }
 
-    uint32_t segment_count() const { return is_scatter() ? header_->command_fields.unicast_scatter_write.chunk_count : 1; }
+    uint32_t segment_count() const {
+        return is_scatter() ? header_->command_fields.unicast_scatter_write.chunk_count : 1;
+    }
 
     uint64_t segment_noc_address(uint32_t i) const {
         switch (header_->noc_send_type) {
@@ -333,7 +335,8 @@ private:
     // an empty chunk are rejected (BadOpcode); a 0-byte fused write+atomic is accepted and sends only the atomic.
     RouterStatus validate_op() const {
         switch (header_->noc_send_type) {
-            case NOC_UNICAST_WRITE: return header_->payload_size_bytes == 0 ? RouterStatus::BadOpcode : RouterStatus::Ok;
+            case NOC_UNICAST_WRITE:
+                return header_->payload_size_bytes == 0 ? RouterStatus::BadOpcode : RouterStatus::Ok;
             case NOC_UNICAST_INLINE_WRITE:
             case NOC_UNICAST_ATOMIC_INC:
             case NOC_FUSED_UNICAST_ATOMIC_INC: return RouterStatus::Ok;

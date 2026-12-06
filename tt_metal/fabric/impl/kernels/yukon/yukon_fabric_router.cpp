@@ -11,9 +11,10 @@
 //
 // Inbound protocol (owner decision R14): every sender DM w has a dedicated queue of slots_per_worker 64 B slots
 // (kInboundSlotBytes) at inbound_base + (w * slots_per_worker + s) * 64, which it fills in order (YukonWorkerSender).
-// After its header write has landed it NoC-atomic-increments published[w] (router L1). The router returns a slot by NoC-atomic-incrementing
-// the sender's free-slot counter (WorkerRecord::free_slots_addr) and returns credits to the sender's own transaction
-// counter bank (WorkerRecord::txn_counter_base = MEM_FABRIC_TXN_COUNTERS_BASE(sender risc id)).
+// After its header write has landed it NoC-atomic-increments published[w] (router L1). The router returns a slot by
+// NoC-atomic-incrementing the sender's free-slot counter (WorkerRecord::free_slots_addr) and returns credits to the
+// sender's own transaction counter bank (WorkerRecord::txn_counter_base = MEM_FABRIC_TXN_COUNTERS_BASE(sender risc
+// id)).
 //
 // Runtime args (positional varargs):
 //   0: RouterConfig L1 address
@@ -85,7 +86,8 @@ struct DeCredits {
     const WorkerRecord* workers;
     void decrement(uint8_t worker, uint8_t txn_id) {
         const WorkerRecord& w = workers[worker];
-        noc_semaphore_inc(get_noc_addr(w.noc_x, w.noc_y, txn_counter_addr(w.txn_counter_base, txn_id)), static_cast<uint32_t>(-1));
+        noc_semaphore_inc(
+            get_noc_addr(w.noc_x, w.noc_y, txn_counter_addr(w.txn_counter_base, txn_id)), static_cast<uint32_t>(-1));
     }
 };
 
@@ -135,8 +137,8 @@ void kernel_main() {
         return;
     }
 
-    auto* core = new (reinterpret_cast<void*>(static_cast<uintptr_t>(core_storage_addr))) Core(
-        *config, *table, single_cluster, decode_noc_addr, backend, inbound, credits, status, *pool_storage);
+    auto* core = new (reinterpret_cast<void*>(static_cast<uintptr_t>(core_storage_addr)))
+        Core(*config, *table, single_cluster, decode_noc_addr, backend, inbound, credits, status, *pool_storage);
     // Teardown drains: keep serving until everything published so far is done, so header-only ops (which owe the
     // worker no credit) are not dropped. A halted router (step() false) exits at once.
     while (core->step()) {

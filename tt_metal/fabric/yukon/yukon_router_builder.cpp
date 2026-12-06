@@ -42,11 +42,13 @@ constexpr uint32_t kWorkerUserOffset = 4096;
 uint32_t align_up(uint32_t v) { return (v + kAlign - 1) / kAlign * kAlign; }
 
 uint32_t tensix_l1_addr(tt::tt_metal::HalL1MemAddrType type) {
-    return tt::tt_metal::MetalContext::instance().hal().get_dev_addr(tt::tt_metal::HalProgrammableCoreType::TENSIX, type);
+    return tt::tt_metal::MetalContext::instance().hal().get_dev_addr(
+        tt::tt_metal::HalProgrammableCoreType::TENSIX, type);
 }
 
 uint32_t tensix_l1_size(tt::tt_metal::HalL1MemAddrType type) {
-    return tt::tt_metal::MetalContext::instance().hal().get_dev_size(tt::tt_metal::HalProgrammableCoreType::TENSIX, type);
+    return tt::tt_metal::MetalContext::instance().hal().get_dev_size(
+        tt::tt_metal::HalProgrammableCoreType::TENSIX, type);
 }
 
 uint32_t unreserved_base() {
@@ -171,8 +173,7 @@ YukonRouterBuildResult build_yukon_router(
          kDeRouterMaxInboundSlots / num_workers});
     TT_FATAL(slots > 0, "Yukon mock: no inbound slots fit");
     const DeLayout l = make_de_layout(base, num_workers, slots);
-    TT_FATAL(
-        l.end <= device->l1_size_per_core(), "Yukon mock: DE layout ends at {:#x}, past L1", l.end);
+    TT_FATAL(l.end <= device->l1_size_per_core(), "Yukon mock: DE layout ends at {:#x}, past L1", l.end);
 
     YukonRouterBuildResult result{};
     result.axis = axis;
