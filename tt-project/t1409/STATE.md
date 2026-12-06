@@ -27,13 +27,16 @@ Out now (run 5092):
 - Job 329 started 09:40 PST (ltx-host's job 328 ended by itself). ltx-rt tip re-fetched 09:42 PST: still 71afe9c2c8b1.
 - A waiting result.json is written in state/runs/5092 (cells so far); overwrite it with the final one.
 
+HEAD TEST PASSED on 74d30a3909cd: blx04 job 329 (09:40-09:42 PST, exit 0): H4x and H4u crc32 b0de2b74, latent
+65f2acbb26b678a5, t2va, 0 pictures, 7 forwards; H14u crc32 5b046453, fl2va, 1 picture. ROWS head-test note posted.
+PUSH STARTED 09:42:57 PST: `ttp push --detach`, marker
+/home/smarton/fasth3/tt-metal/tt-project/state/pushes/t1409-20261206-174257-2367357.json (log beside it), probe
+`/home/smarton/fasth3/tt-metal/tt-project/harness/bin/ttp push --result <marker>`.
+
 Next, in order:
-a. hdt1409b.rc there: from the project root `python_env/bin/python -I -B tt-project/t1409/judge-hdt.py`
-   (T1409_HDT PASS or FAIL; rc 3 = a record missing: read the job log's last 20 lines and first error line).
-   Confirm the job ran on 74d30a3909cd (out/hd/run.log `SHA=` line) and H4u crc32 = H4x crc32 (b0de2b74 on the old head).
-   Post `ROWS mystic-h4x head-test` for the new head with the job id and the three rows.
-b. PASS and checks passed and ponytail pass: `git fetch origin ltx-rt`; tip still 71afe9c2c8b1 -> in the worktree
-   `SKIP=check-models-do-not-import-tests ttp push --detach`. Tip moved -> the job cap is used up: hand off and say so.
-   Then `ttp note "landed: <sha> <one line>"`, `ttp obligation receipt o497 ...`, hand off done with every cell.
-c. FAIL: no push; say what differs, hand off with the cell not landed.
-d. Before any hand-off: tp-commit every tracked tt-project/ file changed; `tp-commit --check` lists none of mine.
+a. Push result 0 (pushed): `git fetch origin ltx-rt`, read the landed sha (the head is on the tip, so 74d30a3909cd
+   unless the tip moved and ttp push rebased), `ttp note "landed: <sha> ..."`, `ttp obligation receipt o497 "..."`,
+   then `python_env/bin/python -I -B tt-project/state/runs/5092/finalize.py pushed "$(cat tt-project/state/runs/5092/head-test-row.txt)" <sha>`
+   (in a later run: copy finalize.py and the old result.json's content into the new run dir first).
+b. Push result 3/4/5/2/6: read the log's tail; 5 or 75 -> waiting; 4 -> name the failing check; no new device job.
+c. Before any hand-off: tp-commit every tracked tt-project/ file changed; `tp-commit --check` lists none of mine.
