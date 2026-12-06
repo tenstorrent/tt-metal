@@ -22,8 +22,10 @@ import torch.nn.functional as F
 
 import ttnn
 from models.demos.blackhole.qwen4_35b_a3b.checkpoint import Qwen4Checkpoint
+from models.demos.blackhole.qwen4_35b_a3b.tests.perf.prefill.k1_routing import make_routing
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import experts_stock as es
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import moe_block as mb
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import moe_pack
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.hcdense_consts import SNAPSHOT
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.prefill import moe as pm
 
@@ -39,6 +41,16 @@ ap.add_argument("--pcc", action="store_true")
 ap.add_argument("--perf", action="store_true")
 ap.add_argument(
     "--device", action="store_true", help="also the device pack (glue=device); refused unless K1_PACK_AUDITED=1"
+)
+ap.add_argument(
+    "--routing",
+    default="real",
+    help="real (the router on the real tokens) | random | skew90 | nonlocal | one_expert | sentinel (k1_routing.py: synthetic top-8 ids)",
+)
+ap.add_argument(
+    "--poison",
+    action="store_true",
+    help="NaN-fill the DRAM the device glue's [M,H] tensors reuse (never-written rows must not matter)",
 )
 ap.add_argument("--random", action="store_true", help="random weights (no checkpoint)")
 ap.add_argument("--out", default=None)
@@ -88,14 +100,18 @@ x_host = real.repeat(-(-a.T // real.shape[0]), 1)[: a.T].clone()
 
 if a.device and os.environ.get("K1_PACK_AUDITED") != "1":
     sys.exit(
-        "--device runs moe_pack's gather kernel (cross-core sync): needs the independent audit; set K1_PACK_AUDITED=1 after it"
+        "--device runs moe_pack's gather kernel (cross-core sync): audited SAFE TO SMOKE-RUN; set K1_PACK_AUDITED=1 for smoke runs only"
     )
+
+# the host / fused references run the upstream ops on host-packed routing; the fused combine reads the 256-entry skip table by expert id (a sentinel id would read past
+# it) and an empty-routing chip is untested there: those routings run the device glue against the torch oracle only
+use_host = a.routing not in ("nonlocal", "sentinel")
 
 mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 1), trace_region_size=512 << 20)
 try:
     t0 = time.time()
     moe = pm.PrefillMoe(mesh, cfg, bw, ew, a.chip, pm.PrefillMoeOpts(mode="unified", glue="host"))
-    rec(ev="built", mode=moe.mode, secs=round(time.time() - t0, 1))
+    rec(ev="built", mode=moe.mode, routing=a.routing, secs=round(time.time() - t0, 1))
     up = lambda t: ttnn.from_torch(  # noqa: E731
         t.reshape(1, 1, *t.shape[-2:]),
         dtype=ttnn.bfloat16,
@@ -105,31 +121,65 @@ try:
     )
     rd = lambda t: ttnn.to_torch(t).float().reshape(-1, t.shape[-1])  # noqa: E731
     x = up(x_host)
+    geo = moe.geo
     r = moe.route(x)
+    if (
+        a.routing != "real"
+    ):  # synthetic router output (ids uint16 TILE, scores bf16 TILE), the experts and the oracle see it
+        ids_s, sc_s = make_routing(a.routing, a.T, geo.local_lo)
+        r = pm.Routing(
+            ttnn.from_torch(
+                sc_s.reshape(1, 1, a.T, 8),
+                dtype=ttnn.bfloat16,
+                layout=ttnn.TILE_LAYOUT,
+                device=mesh,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            ),
+            ttnn.from_torch(
+                ids_s.reshape(1, 1, a.T, 8).to(torch.int32),
+                dtype=ttnn.uint16,
+                layout=ttnn.TILE_LAYOUT,
+                device=mesh,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            ),
+            a.T,
+        )
     idx_dev = ttnn.to_torch(r.idx).reshape(-1, 8)[: a.T].to(torch.int64)
     sc_dev = ttnn.to_torch(r.scores).reshape(-1, 8)[: a.T].float()
-    geo = moe.geo
+
+    def poison():  # two NaN [M, H] bf16 tensors (the pack buffer and the unified op's table), freed again: the next allocations reuse that DRAM
+        m = moe_pack.LocalRoutedGather.capacity(a.T, 8, geo.local_experts)
+        ps = [
+            ttnn.from_torch(torch.full((m, 2048), float("nan"), dtype=torch.bfloat16), dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+            for _ in range(2)
+        ]  # fmt: skip
+        ttnn.synchronize_device(mesh)
+        for t_ in ps:
+            ttnn.deallocate(t_)
 
     def routed(glue):
         moe.glue = glue
+        if a.poison and glue == "device":
+            poison()
         return moe.routed(x, r)
 
     if a.pcc:
-        host = rd(routed("host"))[: a.T]
         q = [es.quantize_like_device(w, ttnn.bfloat4_b) for w in ew]
         scores_t = sc_dev.to(torch.bfloat16)
         ref_q = es.reference_partial(x_host, idx_dev.to(torch.int32), scores_t, *q, geo)
         ref_o = es.reference_partial(x_host, idx_dev.to(torch.int32), scores_t, *ew, geo)
-        counts = torch.bincount(
-            (idx_dev - geo.local_lo)[(idx_dev >= geo.local_lo) & (idx_dev < geo.local_lo + 64)], minlength=64
-        )
+        loc = (idx_dev >= geo.local_lo) & (idx_dev < geo.local_lo + 64)
+        counts = torch.bincount((idx_dev - geo.local_lo)[loc], minlength=64)
         rec(ev="routing", local_pairs=int(counts.sum()), active=int((counts > 0).sum()), busiest=int(counts.max()))
-        rec(
-            ev="routed_host",
-            pcc_dev_weights=round(es.pcc(host, ref_q), 5),
-            pcc_orig=round(es.pcc(host, ref_o), 5),
-            gain=round(float((host * ref_q).sum() / (ref_q * ref_q).sum()), 5),
-        )
+        host = fused = None
+        if use_host:
+            host = rd(routed("host"))[: a.T]
+            rec(
+                ev="routed_host",
+                pcc_dev_weights=round(es.pcc(host, ref_q), 5),
+                pcc_orig=round(es.pcc(host, ref_o), 5),
+                gain=round(float((host * ref_q).sum() / (ref_q * ref_q).sum()), 5),
+            )
         sh = moe.shared(x)
         wq = bw.device_view()
         wq = mb.BlockWeights(*(t.float() for t in (wq.router, wq.sh_gate, wq.sh_up, wq.sh_down, wq.sh_sg)))
@@ -142,28 +192,45 @@ try:
         )[
             : a.T
         ]  # noqa: E731
-        for glue in ["fused"] + (["device"] if a.device else []):
+        for glue in (["fused"] if use_host else []) + (["device"] if a.device else []):
             o = routed(glue)
             got = rd(o)[: a.T]
             ttnn.synchronize_device(mesh)
             blk = blk_of(o)
-            o2 = routed(glue)
-            got2 = rd(o2)[: a.T]
+            got2 = rd(routed(glue))[: a.T]
+            extra = {}
+            if host is not None:
+                extra.update(
+                    vs_host_pcc=round(es.pcc(got, host), 6),
+                    vs_host_bit_equal=bool(torch.equal(got, host)),
+                    vs_host_equal_frac=round(float((got == host).float().mean()), 4),
+                    vs_host_max_abs=float((got - host).abs().max()),
+                )
+            if glue == "device" and fused is not None:  # same unified-op math, same combine op: bit-equal expected
+                extra.update(
+                    vs_fused_bit_equal=bool(torch.equal(got, fused)),
+                    vs_fused_equal_frac=round(float((got == fused).float().mean()), 4),
+                    vs_fused_max_abs=float((got - fused).abs().max()),
+                )
+            if glue == "fused":
+                fused = got
             rec(
                 ev="routed_" + glue,
+                routing=a.routing,
+                poison=a.poison and glue == "device",
                 pcc_dev_weights=round(es.pcc(got, ref_q), 5),
                 pcc_orig=round(es.pcc(got, ref_o), 5),
                 gain=round(float((got * ref_q).sum() / (ref_q * ref_q).sum()), 5),
                 block_pcc_dev_weights=round(es.pcc(blk, ref_q + sref), 5),
-                vs_host_pcc=round(es.pcc(got, host), 6),
-                vs_host_bit_equal=bool(torch.equal(got, host)),
-                vs_host_equal_frac=round(float((got == host).float().mean()), 4),
-                vs_host_max_abs=float((got - host).abs().max()),
+                absmax=float(got.abs().max()),
+                all_zero=bool((got == 0).all()),
+                ref_all_zero=bool((ref_q == 0).all()),
                 repeat_equal=bool(torch.equal(got, got2)),
                 finite=bool(torch.isfinite(got).all()),
+                **extra,
             )
     if a.perf:
-        for glue in ("host", "fused"):
+        for glue in ("host", "fused") if use_host else ():
             moe.glue = glue
             for _ in range(2):
                 ttnn.deallocate(moe.routed(x, r))
@@ -186,7 +253,7 @@ try:
             )
             moe.prof = None
         # trace replay of the DEVICE ops alone: the host pack is made once and kept (counts / offsets / row index / rowpos or kpos)
-        for glue in ("host", "fused"):
+        for glue in ("host", "fused") if use_host else ():
             moe.glue = glue
             pk = moe.host_pack(r, a.T)
             ttnn.synchronize_device(mesh)
@@ -206,9 +273,24 @@ try:
                 us_per_token=round(med / a.T, 3),
                 replay_equals_eager=replay_equal,
             )
-        if a.device:
+        rec(
+            ev="l1_check",
+            idx=str(r.idx.memory_config().buffer_type),
+            scores=str(r.scores.memory_config().buffer_type),
+            x=str(x.memory_config().buffer_type),
+        )  # no persistent L1 tensors (audit T3)
+        if (
+            a.device
+        ):  # only after k1_pack_smoke.py's trace gate passed: the full device path, eager twice (miss, hit) then replay
             moe.glue = "device"
-            first_ms, med, mn, mx = es.time_trace(mesh, lambda: moe.routed(x, r), reps=a.reps, windows=a.windows)
+            ref = rd(routed("device"))[: a.T]
+            rd2 = rd(routed("device"))[: a.T]
+            (first_ms, med, mn, mx), tid, outs = es.time_trace(
+                mesh, lambda: moe.routed(x, r), reps=a.reps, windows=a.windows, keep_trace=True
+            )
+            ttnn.execute_trace(mesh, tid, cq_id=0, blocking=True)
+            replay_equal = all(torch.equal(rd(o)[: a.T], ref) for o in outs)
+            ttnn.release_trace(mesh, tid)
             rec(
                 ev="perf",
                 part="device_full_trace",
@@ -216,6 +298,8 @@ try:
                 median_us=round(med, 1),
                 min_us=round(mn, 1),
                 us_per_token=round(med / a.T, 3),
+                replay_equals_eager=replay_equal,
+                eager_repeat_equal=bool(torch.equal(ref, rd2)),
             )
 finally:
     ttnn.close_mesh_device(mesh)
