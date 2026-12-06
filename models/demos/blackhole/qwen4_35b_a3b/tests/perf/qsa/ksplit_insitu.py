@@ -13,6 +13,7 @@ later run on another commit proves that plain tokens did not move).
 
     chips.sh run b2-qsa -- timeout -s TERM 1500 python ksplit_insitu.py --out X.jsonl                        (K-split: QWEN4_QSA_KSPLIT)
     chips.sh run b2-qsa -- timeout -s TERM 1500 python ksplit_insitu.py --lever QWEN4_QSA_TAILFUSE --removed-per-layer 1 --removed-kernel-us-per-layer 13.7   ((c): est = 13.7 + 1.5 = 15.2 us per QSA layer)
+    chips.sh run b2-qsa -- timeout -s TERM 2400 python ksplit_insitu.py --lever QWEN4_QSA_LIVE_LANES --configs mtp2,mtp4,mtp8 --pos0 0,2100,8100 --est-by-config mtp2=12.2,mtp4=10.5,mtp8=7.0   (stage C: LIVE_LANES alone; est = the E2 score fit, [E]; ONE device process, all cells inside)
 Lone smoke: ``--layers 4 --configs mtp4 --repeat 1 --steps 4`` (one QSA layer; programs_removed / est scale with the QSA layers of the slice)."""
 
 import argparse
@@ -157,9 +158,13 @@ def main():
     ap.add_argument("--context", type=int, default=8192)
     ap.add_argument(
         "--pos0",
-        type=int,
-        default=2100,
-        help="start position (the census runs at pos 23: the sparse_sdpa is 17.9 us there; the K-split gate needs >= 2100, the full top-k; 0 = the no-regression run at the census context)",
+        default="2100",
+        help="start position, or a comma list run in ONE device process (stage C: --pos0 0,2100,8100 = shallow / 2K / 8K; the census runs at pos 23: the sparse_sdpa is 17.9 us there; the K-split gate needs >= 2100, the full top-k; 0 = the no-regression run at the census context)",
+    )
+    ap.add_argument(
+        "--est-by-config",
+        default=None,
+        help="per-config estimate per QSA layer in us, e.g. mtp2=12.2,mtp4=10.5,mtp8=7.0 (LIVE_LANES alone, D-85 [E]); overrides --est-us-per-layer for the named configs",
     )
     ap.add_argument(
         "--no-live-lanes",
@@ -204,48 +209,58 @@ def main():
     qsa_layers = sum(CFG.layer_types[i] != "linear_attention" for i in range(a.layers))
     mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 1), trace_region_size=512 << 20)
     ok = True
+    est_cfg = dict(kv.split("=") for kv in a.est_by_config.split(",")) if a.est_by_config else {}
+    pos_list = [int(x) for x in str(a.pos0).split(",")]
     try:
-        for name in a.configs.split(","):
-            kind, live = parse_cfg(name)
-            lanes = lanes_per_chip(kind, live)
-            rpu = 2 if kind == "mtp" else 1
-            res, us = {}, {"0": [], "1": []}
-            for flag in [f for _ in range(a.repeat) for f in ("0", "1")]:
-                saved = os.environ.get(a.lever)
-                os.environ[a.lever] = flag
-                os.environ["QWEN4_B"] = str(live)
-                t0 = time.time()
-                try:
-                    r = run_mtp(mesh, a, live, mtp) if kind == "mtp" else run_plain(mesh, a, live)
-                finally:
-                    os.environ.pop(a.lever, None) if saved is None else os.environ.__setitem__(a.lever, saved)
-                    gc.collect()
-                res.setdefault(flag, []).append(r)
-                us[flag].append(r["us"])
-                emit(ev="run", config=name, lanes_per_chip=lanes, pos0=a.pos0, lever=a.lever, flag=flag, layers=a.layers, qsa_layers=qsa_layers,
-                     k=ksp.pick_k(lanes), replay_us=round(r["us"], 1), commit_us=r["commit_us"], finite=r["finite"],
-                     secs=round(time.time() - t0, 1), sha=sha(r["tokens"]))  # fmt: skip
-            off, on = res["0"], res["1"]
-            good = (
-                all(r["finite"] for rs in res.values() for r in rs) and len({sha(r["tokens"]) for r in off}) == 1
-            )  # flag OFF is deterministic
-            ok &= good
-            emit(ev="verdict", config=name, ok=good, timing_only=1, sha_off=sha(off[0]["tokens"]), off_repeat_equal=len({sha(r["tokens"]) for r in off}) == 1,
-                 token_agreement_on_vs_off=agree(off[0]["tokens"], on[0]["tokens"]), finite=all(r["finite"] for rs in res.values() for r in rs))  # fmt: skip
-            if a.removed_kernel_us_per_layer is not None:  # D-85 rule
-                est_layer = ksp.expected_saved_us(
-                    a.removed_kernel_us_per_layer, a.removed_per_layer, a.added_kernel_us_per_layer
-                )
-            else:
-                est_layer = (
-                    a.est_us_per_layer if a.est_us_per_layer is not None else ksp.EST_US_PER_LAYER.get(lanes, 0.0)
-                )
-            before = ksp.programs_per_layer(rpu, lanes // rpu)
-            removed_layer = a.removed_per_layer
-            emit(ev="gain", config=name, lever=a.lever, lanes_per_chip=lanes, k=ksp.pick_k(lanes), qsa_layers=qsa_layers,
-                 programs_per_layer_before=before, programs_per_layer_after=before - removed_layer,
-                 programs_step_before=before * qsa_layers, programs_step_after=(before - removed_layer) * qsa_layers,
-                 **ksp.gain_event(us["0"], us["1"], removed_layer * qsa_layers, est_us=round(est_layer * qsa_layers, 1) or None))  # fmt: skip
+        for (
+            pos0
+        ) in (
+            pos_list
+        ):  # ONE device process for every cell (D-190): all positions x configs x flags inside the one open mesh
+            a.pos0 = pos0
+            for name in a.configs.split(","):
+                kind, live = parse_cfg(name)
+                lanes = lanes_per_chip(kind, live)
+                rpu = 2 if kind == "mtp" else 1
+                res, us = {}, {"0": [], "1": []}
+                for flag in [f for _ in range(a.repeat) for f in ("0", "1")]:
+                    saved = os.environ.get(a.lever)
+                    os.environ[a.lever] = flag
+                    os.environ["QWEN4_B"] = str(live)
+                    t0 = time.time()
+                    try:
+                        r = run_mtp(mesh, a, live, mtp) if kind == "mtp" else run_plain(mesh, a, live)
+                    finally:
+                        os.environ.pop(a.lever, None) if saved is None else os.environ.__setitem__(a.lever, saved)
+                        gc.collect()
+                    res.setdefault(flag, []).append(r)
+                    us[flag].append(r["us"])
+                    emit(ev="run", config=name, lanes_per_chip=lanes, pos0=a.pos0, lever=a.lever, flag=flag, layers=a.layers, qsa_layers=qsa_layers,
+                         k=ksp.pick_k(lanes), replay_us=round(r["us"], 1), commit_us=r["commit_us"], finite=r["finite"],
+                         secs=round(time.time() - t0, 1), sha=sha(r["tokens"]))  # fmt: skip
+                off, on = res["0"], res["1"]
+                good = (
+                    all(r["finite"] for rs in res.values() for r in rs) and len({sha(r["tokens"]) for r in off}) == 1
+                )  # flag OFF is deterministic
+                ok &= good
+                emit(ev="verdict", config=name, pos0=pos0, ok=good, timing_only=1, sha_off=sha(off[0]["tokens"]), off_repeat_equal=len({sha(r["tokens"]) for r in off}) == 1,
+                     token_agreement_on_vs_off=agree(off[0]["tokens"], on[0]["tokens"]), finite=all(r["finite"] for rs in res.values() for r in rs))  # fmt: skip
+                if a.removed_kernel_us_per_layer is not None:  # D-85 rule
+                    est_layer = ksp.expected_saved_us(
+                        a.removed_kernel_us_per_layer, a.removed_per_layer, a.added_kernel_us_per_layer
+                    )
+                elif name in est_cfg:
+                    est_layer = float(est_cfg[name])
+                else:
+                    est_layer = (
+                        a.est_us_per_layer if a.est_us_per_layer is not None else ksp.EST_US_PER_LAYER.get(lanes, 0.0)
+                    )
+                before = ksp.programs_per_layer(rpu, lanes // rpu)
+                removed_layer = a.removed_per_layer
+                emit(ev="gain", config=name, pos0=pos0, lever=a.lever, lanes_per_chip=lanes, k=ksp.pick_k(lanes), qsa_layers=qsa_layers,
+                     programs_per_layer_before=before, programs_per_layer_after=before - removed_layer,
+                     programs_step_before=before * qsa_layers, programs_step_after=(before - removed_layer) * qsa_layers,
+                     **ksp.gain_event(us["0"], us["1"], removed_layer * qsa_layers, est_us=round(est_layer * qsa_layers, 1) or None))  # fmt: skip
     finally:
         ttnn.close_mesh_device(mesh)
     emit(ev="done", ok=ok)

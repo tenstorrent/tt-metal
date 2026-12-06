@@ -247,3 +247,123 @@ def test_qsa_shard_single_chip_feed_matches_reference(full, monkeypatch):
         want = 21 if rnd == 0 or full else 8
         assert len(fed) == want
         assert_same(si.host_lanes(lp[16 : 16 + live * rpu]), fed)
+
+
+# ---- stage C / K4: the K-split virtual-row tables built straight from the templates (no 4x ``ksplit_host``) ---------------------------------------
+KS_POSITIONS = POSITIONS + [6, 7, 8, 9, 31, 255, 256, 257, 511, 512, 1000, 2040, 2041, 2042, 2043]
+
+
+def ks_case(live, rpu, k, row0, ctx):
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn import ksplit as ksp
+
+    users = live  # LIVE_LANES / K-split: the pool is the live users
+    cos, sin = tables(ctx)
+    s = qs.QsaShape(2048, 8, 1, 256, 64, 4, 128, 4, 2048, users, ctx, 2112)
+    si = qs.StepInputs(s, row0, cos, sin, live, rpu)
+    ks = ksp.KSplit(k, live * rpu)
+    me = SimpleNamespace(ks=ks, row0=row0, s=s)
+    return si, ks, me
+
+
+@pytest.mark.parametrize("ctx", [8320, 4224])
+@pytest.mark.parametrize("row0", [0, 16])
+@pytest.mark.parametrize(
+    "live,rpu,k",
+    [
+        (1, 2, 16),
+        (1, 2, 32),
+        (2, 2, 8),
+        (2, 2, 16),
+        (2, 2, 2),
+        (4, 2, 8),
+        (4, 2, 4),
+        (8, 2, 4),
+        (4, 1, 16),
+        (8, 1, 8),
+        (16, 1, 4),
+        (3, 2, 8),
+        (1, 1, 2),
+    ],
+)
+def test_ksplit_tables_bit_exact(ctx, row0, live, rpu, k):
+    """``LaneTables(..., ks=)`` == ``QsaChipStock.ksplit_host(StepInputs.host_lanes(...))`` bit for bit (``keep_bits`` / ``fill`` of the virtual rows incl. the F-1 dummy keys of the empty
+    splits), every other table unchanged; positions at the block / top-k budget edges and random ones, per-lane (rpu 2: row 1 = row 0 + 1).
+    """
+    if row0 + live * rpu > 32:
+        pytest.skip("lanes outside the tile")
+    si, ks, me = ks_case(live, rpu, k, row0, ctx)
+    fast = LaneTables(si, used_inputs(chain(seg_mask=True, mask_out=False)), ks=ks)
+    rng = np.random.default_rng(live * 1000 + rpu * 100 + k)
+    valid = [p for p in KS_POSITIONS if p < ctx - 2]
+    for trial in range(30):
+        base = (
+            rng.choice(valid, size=live).tolist() if trial % 3 else rng.integers(0, ctx - 2, size=live).tolist()
+        )  # per USER position, row r of the user at + r
+        lp = [int(base[i // rpu]) + i % rpu for i in range(live * rpu)]
+        host = si.host_lanes(lp)
+        ref = qs.QsaChipStock.ksplit_host(me, host)
+        got = fast(lp)
+        assert getattr(got, "ks_ready", False) and set(got) <= set(ref)
+        assert qs.QsaChipStock.ksplit_host(me, got) is got  # passed through, not converted twice
+        for name in ("keep_bits", "fill"):
+            assert tuple(got[name][0].shape) == (1, 1, ks.rows, ks.cols), name
+        assert_same(ref, got)
+
+
+def test_ksplit_tables_reject_geometries_they_do_not_cover():
+    si, ks, me = ks_case(4, 2, 8, 0, 8320)
+    with pytest.raises(ValueError, match="K-split tables need"):  # allow-pytest.raises: run with --noconftest
+        LaneTables(si, SUPPORTED, ks=ks.__class__(8, 2))  # pool lanes != live lanes
+    s = qs.QsaShape(2048, 8, 1, 256, 64, 4, 128, 4, 2048, 4, 8320)  # pad_to 0: selection width 2080
+    cos, sin = tables(8320)
+    with pytest.raises(ValueError, match="K-split tables need"):  # allow-pytest.raises: run with --noconftest
+        LaneTables(qs.StepInputs(s, 0, cos, sin, 4, 2), SUPPORTED, ks=ks)
+
+
+def test_qsa_shard_ksplit_feed_builds_the_virtual_tables_once_per_pair():
+    """1x4 mesh feed of a K-split chain: after the first (reference) feed only the used tables are re-fed, the virtual-row tables come from the templates (no ``ksplit_host`` conversion runs),
+    and the first feed converts each distinct pair dict ONCE (not once per device)."""
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn import layer as L
+
+    live, rpu, users, ctx = 2, 2, 2, 8320  # LIVE_LANES pool: 2 users x 2 rows = 4 lanes per pair
+    cos, sin = tables(ctx)
+    si_shape = qs.QsaShape(2048, 8, 1, 256, 64, 4, 128, 4, 2048, users, ctx, 2112)
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn import ksplit as ksp
+
+    ks = ksp.KSplit(8, users * rpu)
+    calls = []
+    me = SimpleNamespace(ks=ks, row0=0, s=si_shape)
+
+    def counted(h):
+        out = qs.QsaChipStock.ksplit_host(me, h)
+        if out is not h:  # a real conversion (a ``Ready`` dict passes through)
+            calls.append(id(h))
+        return out
+
+    shard = L.QsaShard.__new__(L.QsaShard)
+    shard.live, shard.rpu, shard.row0, shard.lanes, shard.perm_in = live, rpu, 0, users * rpu, "perm"
+    shard.block = 4
+    shard.shape = si_shape
+    shard.chain = chain(inp={}, ks=ks, ksplit_host=counted)
+    pd, pairs = FakePerDevice(), [0, 0, 1, 1]
+    si = qs.StepInputs(si_shape, 0, cos, sin, live, rpu)
+    pos = np.array([5, 2100, 100, 2047])
+    lp = [int(pos[i // 2]) + i % 2 for i in range(4)] + [0] * 4  # block 4 per pair (pair 1 at rows 4..7)
+    full = lambda pos: [
+        int(pos[(i % 4) // 2 + 2 * (i // 4)]) + (i % 4) % 2 if i < 8 else 0 for i in range(32)
+    ]  # noqa: E731
+    shard.set_lane_pos(full(pos), cos, sin, pd, pairs)
+    assert len(calls) == 2 and len(set(calls)) == 2  # the first feed: once per distinct pair dict
+    calls.clear()
+    pos2 = pos + np.array([1, 2, 1, 2])
+    shard.set_lane_pos(full(pos2), cos, sin, pd, pairs)
+    assert calls == []  # later feeds: the virtual tables are built directly
+    names = {next(k for k, v in shard.chain.inp.items() if v == dev) for dev, _ in pd.feeds}
+    assert names == set(used_inputs(shard.chain)) and {"keep_bits", "fill"} <= names
+    for (dev, per_device), name in zip(
+        pd.feeds, [next(k for k, v in shard.chain.inp.items() if v == d) for d, _ in pd.feeds]
+    ):
+        for d, pair in enumerate(pairs):
+            lpp = full(pos2)[4 * pair : 4 * pair + 4]
+            ref = qs.QsaChipStock.ksplit_host(me, si.host_lanes(lpp))[name]
+            assert torch.equal(host_view((per_device[d], ref[1], ref[2])), host_view(ref)), (name, d)

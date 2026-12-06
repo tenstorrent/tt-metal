@@ -677,7 +677,9 @@ class QsaChipStock:
         """The step inputs of ``StepInputs.host`` / ``host_lanes`` for the K-split chain: the selection tables ``keep_bits`` / ``fill`` become the
         [1,1,rows,2048/k+64] tables of the virtual rows (identity when the chain is not K-split). Every lane must be live (the pool has no dead lanes).
         """
-        if self.ks is None:
+        if self.ks is None or getattr(
+            host, "ks_ready", False
+        ):  # ``host_feed.Ready``: the virtual-row tables were built directly
             return host
         out = dict(host)
         keep, fill = (host[n][0].reshape(TILE, -1).to(torch.int64) for n in ("keep_bits", "fill"))

@@ -997,14 +997,29 @@ class QsaShard:
             return si.host_lanes
         if self._fast_tables is None or self._fast_tables[0] != id(cos):
             names = host_feed.used_inputs(self.chain)
-            self._fast_tables = (id(cos), None if names is None else host_feed.LaneTables(si, names))
+            ks = getattr(
+                self.chain, "ks", None
+            )  # K-split chain: the virtual-row selection tables are built straight from the templates (stage C / K4)
+            fast = None
+            if names is not None:
+                try:
+                    fast = host_feed.LaneTables(si, names, ks=ks)
+                except (
+                    ValueError
+                ):  # K-split geometry the vectorised builder does not cover (dead pool lanes, pad != 2112): the reference path + ``ksplit_host``
+                    fast = None
+            self._fast_tables = (id(cos), fast)
         return self._fast_tables[1] or si.host_lanes
 
     def _feed_devices(self, hosts, pd):
         """``hosts[d]`` = ``StepInputs`` dict of device d (name -> (torch, dtype, layout)): in place (created on the first call, like ``QsaChipStock.set_inputs``)."""
         inp = self.chain.inp
+        split: dict = {}  # one ``ksplit_host`` per distinct host dict (the 1x4 mesh feeds 2 pairs to 4 devices)
+        for h in hosts:
+            if id(h) not in split:
+                split[id(h)] = self.chain.ksplit_host(h)
         hosts = [
-            self.chain.ksplit_host(h) for h in hosts
+            split[id(h)] for h in hosts
         ]  # K-split chain: selection tables of the virtual rows (identity otherwise)
         for name in hosts[0]:
             items = [h[name] for h in hosts]
