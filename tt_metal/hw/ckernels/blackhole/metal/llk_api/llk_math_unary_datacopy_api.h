@@ -7,7 +7,18 @@
 #include <cstdint>
 #include "llk_math_common_api.h"
 #include "llk_math_eltwise_unary_datacopy.h"
+#include "llk_size_mode.h"
 #include "sanitizer/api.h"
+
+// The math thread's unpack to dest handshake is the unpack API's (LLK_U2D_MAIN_HANDSHAKE)
+template <>
+struct u2d_math_risc_ack<false> {
+    static constexpr bool value = LLK_U2D_MAIN_HANDSHAKE;
+};
+template <>
+struct u2d_math_risc_ack<true> {
+    static constexpr bool value = LLK_U2D_MAIN_HANDSHAKE;
+};
 
 /*************************************************************************
  * LLK ELTWISE UNARY DATACOPY
