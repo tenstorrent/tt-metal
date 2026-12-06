@@ -1,0 +1,62 @@
+{
+ "status": "done",
+ "summary": "Served Mystic pair (v1tm025, 8 small + 3 full LCM, hedgehog ex4, seeds 42 / 43 / 44, same noise), tree request against text-only prompt: background kept lowest 0.16 / 0.24 / 0.20 against 0.54 / 0.60 / 0.29, fur flicker 5.02 against 1.86, head fur at frame 120 2.02 against 1.65, 14.78 against 14.59 s a clip; by the rule written first the kept and fur lines miss, flicker, time and sound hold. Motion: {MOTION} {NOTES} Step 1b (text-only on Mystic 0.25 + the full ErosMax file + LightX2V, 4 small + 3 full, LCM; blx04 job 175 of 20:29 PST 12-05, six clips, same noise by hash, the tree arm equal to task #1372's clips by latent hash): background kept, lowest, tree request 0.85 / 0.83 / 0.85, text-only 0.86 / 0.85 / 0.86 (TT Console 0.64 / 0.63 / 0.84), so the numbers of line a of RULE-BG part 5 hold on 3 of 3 seeds in both arms; head fur at frames 8 / 24 / 120 text-only 1.31 / 1.30 / 1.69 against served Mystic's 1.06 / 1.46 / 2.06, so line c misses at frames 24 and 120. The other rows, the look and the note ROWS mystic-fullfile-textonly were in work when this hand-off was written (table /home/smarton/fasth3/private/blur-textonly/mystic-fullfile/TABLE.txt); its dynamic_degree scores are being scored. Step 1c (seed 44's sign swap) is left for the follow-up under the $30 budget stop.\nThe Mystic author's own setup is on paper (note ROWS mystic-author-plan): base H3 + LightX2V at 0.75 + Mystic V5 at 1.0, 12 steps, one pass, no upscaler, text-only prompt. The coordinator decided at 20:40 PST 12-05 that no device job runs for it now. Budget: stopped at the $30 stop (the harness's $15.56 before run 4998 plus that run's meter).",
+ "message": "Text-only prompt on served Mystic (v1tm025, start picture, 8 small + 3 full, LCM, hedgehog ex4, 10 s 1344x768, seeds 42 / 43 / 44, same noise by hash; the clips are blx04 job 156 of task #1380, raw tree frames):\n- Background kept, lowest: tree request 0.16 / 0.24 / 0.20, text-only 0.54 / 0.60 / 0.29 (TT Console 0.64 / 0.63 / 0.84). The rule's line (0.59 / 0.57 / 0.78) holds on 1 of 3 seeds: a large gain, not a full fix. Seed 44 swaps the wall sign for a plant shelf by frame 60.\n- Flicker fur / sign text / leaves, three-seed mean: 5.02 / 4.21 / 4.90 down to 1.86 / 1.56 / 0.93 (TT Console 2.07 / 0.82 / 0.47).\n- Head fur against the start picture at frames 8 / 24 / 120: 1.05 / 1.43 / 2.02 against 1.34 / 1.48 / 1.65 (TT Console 2.39 / 2.45 / 2.31). Frame 120 is 18% lower, which misses the fur line; the tree clip's head is 23 grey levels darker than the picture there, text-only's 5.\n- Seconds a clip: 14.59 against 14.78 (served line 13.96; the host was loaded during the job).\n- Motion: {MOTION}\nBy the rule written first (/home/smarton/fasth3/private/blur-textonly/mystic/RULE-MYSTIC-TEXTONLY.txt): the background and fur lines miss; flicker, time and sound hold. {NOTES}\nStep 1b (text-only on Mystic 0.25 + the full ErosMax file + LightX2V, 4 small + 3 full, LCM; blx04 job 175 of 20:29 PST 12-05, six clips, same noise by hash, the tree arm equal to task #1372's clips by latent hash): background kept, lowest, tree request 0.85 / 0.83 / 0.85, text-only 0.86 / 0.85 / 0.86 (TT Console 0.64 / 0.63 / 0.84), so the numbers of line a of RULE-BG part 5 hold on 3 of 3 seeds in both arms; head fur at frames 8 / 24 / 120 text-only 1.31 / 1.30 / 1.69 against served Mystic's 1.06 / 1.46 / 2.06, so line c misses at frames 24 and 120. The other rows, the look and the note ROWS mystic-fullfile-textonly were in work when this hand-off was written (table /home/smarton/fasth3/private/blur-textonly/mystic-fullfile/TABLE.txt); its dynamic_degree scores are being scored. Step 1c (seed 44's sign swap) is left for the follow-up under the $30 budget stop.\nThe Mystic author's own setup is on paper (note ROWS mystic-author-plan): base H3 + LightX2V at 0.75 + Mystic V5 at 1.0, 12 steps, one pass, no upscaler, text-only prompt. The coordinator decided at 20:40 PST 12-05 that no device job runs for it now.\nFiles: /home/smarton/fasth3/private/blur-textonly/mystic/TABLE.txt, /home/smarton/fasth3/private/blur-textonly/mystic/LOOK-MYSTIC.txt, and the same-noise pairs /home/smarton/fasth3/private/blur-textonly/mystic/pairs/mystic-tree-vs-text-s42.mp4, -s43.mp4, -s44.mp4 (tree left, text-only right).",
+ "no_push": "look-only work, no tree change",
+ "artifacts": [
+  "/home/smarton/fasth3/private/blur-textonly/mystic/TABLE.txt",
+  "/home/smarton/fasth3/private/blur-textonly/mystic/LOOK-MYSTIC.txt",
+  "/home/smarton/fasth3/private/blur-textonly/mystic/RULE-MYSTIC-TEXTONLY.txt",
+  "/home/smarton/fasth3/private/blur-textonly/mystic/pairs/mystic-tree-vs-text-s42.mp4",
+  "/home/smarton/fasth3/private/blur-textonly/mystic/pairs/mystic-tree-vs-text-s43.mp4",
+  "/home/smarton/fasth3/private/blur-textonly/mystic/pairs/mystic-tree-vs-text-s44.mp4",
+  "/home/smarton/fasth3/tt-metal/tt-project/t1386/NOTES.md",
+  "/home/smarton/fasth3/tt-metal/tt-project/t1386/motion1386.sh",
+  "/home/smarton/fasth3/tt-metal/tt-project/t1386/drive_t1386.py",
+  "/home/smarton/fasth3/tt-metal/tt-project/t1386/chain1386.sh",
+  "/home/smarton/fasth3/tt-metal/tt-project/t1386/lxtext.state",
+  "/home/smarton/fasth3/tt-metal/tt-project/t1386/motion1386.sh",
+  "/home/smarton/fasth3/tt-metal/tt-project/t1386/onpass1386.sh",
+  "/home/smarton/fasth3/private/blur-textonly/mystic-fullfile/TABLE.txt",
+  "/home/smarton/fasth3/tt-metal/tt-project/t1386/post1386b.sh",
+  "/home/smarton/fasth3/tt-metal/tt-project/t1386/table1386b.py",
+  "/home/smarton/fasth3/tt-metal/tt-project/t1386/mkhandoff1386.py"
+ ],
+ "metrics": {
+  "kept_min_mean_tree": 0.202,
+  "kept_min_mean_textonly": 0.475,
+  "kept_min_textonly_s42_s43_s44": "0.536 / 0.596 / 0.292",
+  "fur_flicker_mean_tree": 5.02,
+  "fur_flicker_mean_textonly": 1.86,
+  "head_fur_f120_tree": 2.02,
+  "head_fur_f120_textonly": 1.65,
+  "seconds_clip_tree": 14.78,
+  "seconds_clip_textonly": 14.59,
+  "rule_lines_missed": "B (kept, 1 of 3 seeds), F (head fur at frame 120, -18.5%)",
+  "step1b_blx04_job": "175, ended 0, six clips",
+  "step1b_clip_records": "6 of 6",
+  "rule_sha256": "87b6808f34c1524b40b8fbb243391e350672ebe426e5724e088cc7fa18f5d131",
+  "dynamic_degree": "in the message's motion line",
+  "step1b_kept_min_tree_s42_s43_s44": "0.845 / 0.832 / 0.851",
+  "step1b_kept_min_textonly_s42_s43_s44": "0.858 / 0.848 / 0.861"
+ },
+ "tried": [
+  {
+   "title": "text-only prompt on served Mystic (v1tm025, 8 small + 3 full LCM)",
+   "outcome": "kept",
+   "result": "kept_min 0.54 / 0.60 / 0.29 against 0.16 / 0.24 / 0.20; flicker -63% to -81%; misses the kept line on 2 of 3 seeds and head fur at frame 120; a proposal to the coordinator, nothing landed"
+  }
+ ],
+ "context_gaps": [
+  "The pair of step 1 had already been rendered by task #1380 as blx04 job 156; the update did not say so.",
+  "The $30 stop leaves no room for step 1b's read, its motion rows and step 1c after the 20:02 and 20:15 PST additions.",
+  "Whether the tree's kept prompt copy (MINIMAX_H3_PROMPT_REUSE) is keyed on the prompt text alone was not read; the driver now switches it off per clip and the follow-up checks the hashes.",
+  "Whether a waiting hand-off's followups are filed was not known; the light wake is told not to file the continue entry twice."
+ ],
+ "followups": [
+  {
+   "title": "continue: step 1c (seed 44's sign swap on served Mystic text-only) and the motion rows of step 1b of task #1386",
+   "spec": "Continue task #1386 (order o497, model issues of the H3 models as served; exceptions #3283 and #3131 cover Mystic clips). Look-only work: no code change, nothing pushed (no_push). State and files: tt-project/t1386/NOTES.md (sections of run 4998), tables /home/smarton/fasth3/private/blur-textonly/mystic/TABLE.txt (served Mystic pair) and /home/smarton/fasth3/private/blur-textonly/mystic-fullfile/TABLE.txt (step 1b), rule file /home/smarton/fasth3/private/blur-textonly/mystic/RULE-MYSTIC-TEXTONLY.txt (never rewritten; dated additions only: chmod u+w, append, chmod a-w, sha256 logged in RULE-MYSTIC-TEXTONLY.sha256). Read tables and logs capped, never whole.\n(1) Motion rows of step 1b: the six dynamic_degree scores of blx04 job 175's clips come from the list /home/smarton/fasth3/private/blur-textonly/mystic-fullfile/vb/list-dd.txt (logs beside it, `VB {json}` lines; started detached as dd1386b in run 4998). When six are in, post `ROWS mystic-fullfile-motion` (at most 900 chars): per-seed values of both arms, the means, the line of -0.10 on the three-seed mean, plainly if the score sits at its floor, and whether each clip shows the prompted action. If logs are missing and nothing runs, start the list again (it resumes): `ttp detach --idle-ok \"waits on exabox Slurm jobs\" <name> -- tt-project/harness/bin/fasth3-score --list <list>`.\n(2) If NOTES.md does not say the note `ROWS mystic-fullfile-textonly` is out, finish step 1b's read first: `bash tt-project/t1386/post1386b.sh all` (table1386b.py), look at strips and crops, then the note with holds or misses per line a to f of RULE-BG part 5 (/home/smarton/fasth3/private/bg-kept/RULE-BG.txt) on 3 of 3 seeds against served Mystic's row (kept_min 0.204 / 0.248 / 0.200, head fur 1.06 / 1.46 / 2.06, fur flicker 5.01, sign text 4.17, head luma -5.6 / -5.8 / -22.4, head duck on 2 seeds), TT Console's rows beside.\n(3) Step 1c, the coordinator's order of 20:10 PST 12-05 (verbatim): \"seed 44's early sign swap. First from the clips on disk, CPU only (`fasth3-cpu`): the frame at which the wall sign starts to change in the text-only clip (per-frame kept, or the sign window's difference against frame 0), one line. Then at most one blx04 job (broker only through your own blx04-submit.sh, `--preemptable`, 600 s, never 1200), seed 44 only, same noise, arms batched in one model load, to say which of two things decides it: the start picture's keyframe strength or noise level (one arm stronger), or the first small steps (one arm with the small pass changed as the tree's existing switches or your driver's hooks allow). An arm with no existing switch is skipped and named; no code. Write a dated rule line first: an arm holds if seed 44's kept_min reaches your rule file's line for that seed with head fur and flicker no worse than the text-only clip (a change counts from 3%). Note `ROWS mystic-s44-swap`. End condition: that one job; no further arm; the $30 stop stays.\"\nClips of the pair (read only): /home/smarton/fasth3/data/t1380/out/mys/mys-ex4s-10-f8r3l-{tree,text}-s44.yuv (blx04 job 156 of task #1380). Served Mystic = /home/sulphur/models/v1/v1tm025.safetensors (read only), start picture, 8 small + 3 full, LCM, text-only prompt (driver hook, or MINIMAX_H3_PROMPT_KEYFRAMES=0 on ltx-rt commit 3170ed33b257). Driver files: tt-project/t1386/drive_t1386.py, run1386.sh, chain1386.sh <unit> with spec-<unit>.txt, blx04-submit.sh; device-lint before the submit; chain launched with `ttp detach --idle-ok \"waits on the blx04 broker\" <name> -- ...`. Data under /home/smarton/fasth3/data/t1386 (blx04 ledger entry 7476). Rows as for the pair (bgkept.py, perframe.py head BOX=100,330,320,240 MARGIN=16, flicker; python3 -I), seconds a clip.\nBudget: task #1386 stopped at its $30 stop; the coordinator sets this hop's budget."
+  }
+ ]
+}
