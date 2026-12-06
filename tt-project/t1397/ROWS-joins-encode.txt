@@ -1,0 +1,169 @@
+ROWS joins-encode (task 1397, run 5030, 2026-12-06 PST). CPU only: no render, no device job, no code change.
+Question: is the frame change at the VAE chunk starts of our HyperFlow and LightX2V start-picture clips above
+TT Console's once both sides are read under the same encode?
+
+VERDICT by the rule written first (/home/smarton/fasth3/private/decode-joins/RULE-ENCODE.txt, written 00:38 PST,
+before any re-encode; its header says 00:42, the file time is 00:38): THE MODEL'S OWN UNDER ONE EXPORT, not ours.
+  Ours at TT Console's settings is more than 25% above TT Console on 2 of 3 seeds in no window, for neither model.
+  It rests on 3 seeds in the auto-still window and on 1 seed (44) in the two fixed windows. Same result against
+  TT Console as it is and against its second generation, and with our 244-frame and 243-frame re-encodes.
+  First-pass misses, reported and not dropped: seed 44 in the fixed windows (join ratio over, one seed) and
+  LightX2V seed 43 in the auto-still window (join ratio +32 to +37%).
+
+Measure: joins.py of task 1394 unchanged (tt-project/state/runs/5023/joins/joins.py). d[t] = mean |Y[t+1]-Y[t]| in a
+window for t >= 24; join ratio = mean d over the 5 fade frames after a chunk start / median d; chunk-start ratio =
+d of the one step into the chunk (17k-1 > 17k) / median d. A cell below is "join / chunk-start"; (x.xxx) = the
+chunk step in grey levels (second view, not counted). Windows: sign (1150,300,192), leaves (0,270,192), auto-still
+(the median over the 192x192 grid windows that are still, median <= 0.25, and textured on both clips), whole frame
+(second view). A seed counts in a window only when both clips are still there (median <= 0.25 grey levels).
+
+Exports (every row names one):
+  E1  TT Console as it is: x264 core 163 r3060, preset superfast + tune film, crf 23, 3 B-frames, 1.41-1.75 Mbit/s,
+      generation 1 (the files as fetched, 243 frames).
+  E2  TT Console second generation: E1 files through E1's settings once more, 1.51-1.78 Mbit/s, generation 2.
+  E3  ours as served: x264 veryfast crf 17, no B-frames, 3.40-4.46 Mbit/s, generation 1 (243 frames).
+  E4  ours at TT Console's settings: E3 files through E1's settings, 1.72-2.22 Mbit/s, generation 2. Two encodes:
+      244 frames (ffmpeg's default frame sync repeats the first frame; made first, the rule's rows) and 243 frames
+      (-vsync 0). Options read back from the files equal TT Console's except threads (ours 4, TT Console 24).
+  E4' task 1394's re-encode of the same clips (its section C): same options, threads 12.
+  L / L-ttc / L-c17 / L-c17-ttc: the encoder-only control: a lossless clip as it is; straight to E1's settings
+      (1.46 Mbit/s, generation 1); straight to crf 17 without B-frames (4.0 Mbit/s, generation 1); crf 17 then E1's
+      settings (1.8-1.9 Mbit/s, generation 2).
+
+TABLE 1. Fixed windows, seed 44 (the only seed where TT Console's windows are still: its medians on seeds 42 and 43
+are 1.34 / 0.79 grey levels in the sign window and 0.62 / 0.37 in the leaves window, ours 0.06-0.08).
+  clip, export                                   sign                  leaves                against E1 (join, step)
+  TT Console as it is            E1              1.56 / 1.96 (0.238)   1.52 / 2.49 (0.234)   -
+  TT Console second generation   E2              1.49 / 1.42 (0.133)   1.37 / 1.92 (0.146)   sign -4% -28%; leaves -10% -23%
+  HyperFlow ours as served       E3              1.93 / 3.23 (0.463)   2.18 / 3.20 (0.356)   other export: not compared
+  HyperFlow at TTC's settings    E4 244 frames   1.99 / 1.88 (0.145)   2.14 / 1.75 (0.114)   sign +28% -4%; leaves +41% -30%
+  HyperFlow at TTC's settings    E4 243 frames   1.95 / 1.79 (0.141)   2.34 / 1.90 (0.114)   sign +25% -8%; leaves +54% -24%
+  HyperFlow, task 1394's encode  E4'             1.80 / 1.74           1.99 / 1.74           sign +15% -11%; leaves +31% -30%
+  LightX2V ours as served        E3              1.88 / 3.37 (0.493)   1.96 / 2.96 (0.339)   other export: not compared
+  LightX2V at TTC's settings     E4 244 frames   2.26 / 2.25 (0.173)   2.36 / 1.80 (0.111)   sign +45% +15%; leaves +56% -28%
+  LightX2V at TTC's settings     E4 243 frames   2.29 / 2.20 (0.169)   2.36 / 1.79 (0.110)   sign +47% +12%; leaves +55% -28%
+  LightX2V, task 1394's encode   E4'             2.21 / 2.17           2.55 / 1.92           sign +42% +11%; leaves +68% -23%
+  Against E2 (TT Console second generation), E4 244 frames: HyperFlow sign +34% +33%, leaves +56% -9%; LightX2V
+  sign +52% +59%, leaves +72% -6%. One seed counts, so the rule cannot say 'ours' from these windows.
+  Seeds 42 and 43, not counted (TT Console's windows move): TT Console E1 sign 0.95 / 1.00 and 0.98 / 1.13, leaves
+  1.06 / 1.38 and 1.22 / 1.74; HyperFlow E4 sign 1.92 / 1.90 and 1.88 / 1.80, leaves 2.50 / 2.13 and 1.94 / 1.47;
+  LightX2V E4 seed 43 sign 2.28 / 1.87, leaves 2.23 / 1.51 (LightX2V seed 42's own windows move: 0.91 / 1.14).
+
+TABLE 2. Auto-still window, all three seeds count (windows that qualify: HyperFlow 12, 19, 55; LightX2V 7, 19, 55).
+  clip, export                            seed 42               seed 43               seed 44
+  TT Console as it is            E1       1.62 / 3.18 (0.528)   1.67 / 3.54 (0.500)   2.52 / 3.82 (0.376)
+  TT Console second generation   E2       1.53 / 2.59 (0.474)   1.63 / 3.11 (0.465)   2.36 / 3.34 (0.293)
+  HyperFlow ours as served       E3       1.67 / 2.60 (0.203)   1.67 / 2.82 (0.191)   1.91 / 2.90 (0.442)
+  HyperFlow at TTC's settings    E4 244   1.86 / 2.41 (0.119)   1.75 / 2.06 (0.099)   2.05 / 1.95 (0.159)
+    against E1                            +14% -24%             +5% -42%              -19% -49%     over on 0 of 3
+    against E2                            +22% -8%              +8% -34%              -13% -41%     over on 0 of 3
+  HyperFlow at TTC's settings    E4 243   1.85 / 2.39           1.76 / 2.06           2.10 / 2.00   over on 0 of 3
+  TT Console E1 in LightX2V's windows     1.96 / 3.64 (0.534)   1.67 / 3.54 (0.500)   2.52 / 3.82 (0.376)
+  LightX2V ours as served        E3       1.63 / 3.91 (0.671)   2.09 / 5.13 (0.437)   2.05 / 3.91 (0.480)
+  LightX2V at TTC's settings     E4 244   1.64 / 2.73 (0.461)   2.23 / 3.87 (0.219)   2.31 / 3.26 (0.234)
+    against E1                            -16% -25%             +33% +9%  OVER        -8% -15%      over on 1 of 3
+    against E2                            -16% -20%             +37% +25% OVER        -2% -2%       over on 1 of 3
+  LightX2V at TTC's settings     E4 243   1.63 / 2.78           2.20 / 3.82 OVER      2.32 / 3.29   over on 1 of 3
+
+Whole frame, seed 44 (second view): TT Console E1 1.40 / 1.37; HyperFlow E3 1.17 / 1.18, E4 1.21 / 1.04;
+LightX2V E4 1.70 / 1.64 (its picture moves more: median 0.69 against 0.94).
+
+TABLE 3. Encoder-only control: one lossless clip through the encoders (ErosMax 8+3 of task 1380, raw yuv
+1344x768, 243 frames, three seeds; not a HyperFlow or LightX2V clip: no lossless 1344x768 clip of those is on disk).
+  export      seed 42 sign / leaves        seed 43                      seed 44 (step in grey levels, sign)
+  L           1.49/2.03   1.64/2.43        1.49/2.07   1.64/2.33        1.48/1.96   1.63/2.29   (1.158, median 0.591)
+  L-ttc       2.10/3.82   2.08/3.68        2.07/3.92   1.84/2.89        2.12/3.58   1.89/2.89   (0.465, median 0.130)
+  L-c17       2.27/5.08   2.61/5.81        2.32/5.14   2.63/5.10        2.27/4.59   2.32/4.25   (0.948, median 0.206)
+  L-c17-ttc   2.04/3.69   1.94/3.31        2.06/3.61   2.04/3.11        2.33/3.48   2.13/2.68   (0.434, median 0.125)
+  The encoder alone moves the ratio: to TT Console's settings join +12 to +43%, chunk start +24 to +89%; to crf 17
+  without B-frames join +42 to +60%, chunk start +86 to +150%. It removes the grain of a still window (the median)
+  more than the step. A second generation against straight to TT Console's settings: join -7 to +13%, chunk start
+  -10 to +8%. Whole frame stays at 1.01-1.05 / 1.02-1.21.
+  At 448x256 (HyperFlow as served, lossless mkv of task 1124, 124 frames; its windows move, medians 1.9 and 1.1):
+  L 1.80/2.50 and 1.82/2.45; L-ttc 2.77/3.86 and 3.02/2.93; L-c17 1.99/2.90 and 1.90/2.47; L-c17-ttc 1.93/2.43
+  and 2.34/1.64.
+  Other things that move a ratio with nothing changed in the decode: the encoder's thread count up to about 10%
+  (threads 12 against 4; threads 1 reads the same as 4), 244 against 243 frames a few percent (largest: HyperFlow
+  seed 44 leaves join 2.14 > 2.34), TT Console's own second generation -2 to -10% join and -12 to -28% chunk start.
+
+FRAME TYPES at the chunk starts (frame-types.txt; 13 chunk starts a clip, decode frames 34..238).
+  No clip has a keyframe at a chunk start: every clip has one I-frame, its first frame. A keyframe explains no ratio.
+  TT Console E1: 69-72% B-frames, B at 12-13 of 13 chunk starts. E2: 54-67% B, B at 9-10 of 13.
+  Ours E3: all P-frames. Ours E4: 51-66% B, B at 6-11 of 13 chunk starts (HyperFlow 8, 6, 9; LightX2V 11, 10, 8);
+  the 243-frame and one-thread encodes have the same letters at the chunk starts.
+  Control: L-ttc 73-74% B, B at 10-11 of 13; L-c17 all P; L-c17-ttc 67-69% B, B at 9-11 of 13; 448x256 L-ttc B at 6
+  of 6, L-c17-ttc B at 5 of 6.
+
+ALIGNMENT (aligncheck.py). Our six served mp4s hold 243 frames, as TT Console's do. ffmpeg's default frame sync
+repeats their first frame in a full decode (244 frames), so joins.py's OFF=1 is right for them, and task 1394's
+"one frame apart" is that repeat. The numbers of task 1394 do not change.
+
+THE LOOK (an AI look, not a person's): frame-difference strips, seed 44, chunk starts at frames 68 and 153, windows
+sign and leaves, gain 16, six rows (E1, E2, HyperFlow E4, LightX2V E4, HyperFlow E3, LightX2V E3):
+  /home/smarton/fasth3/private/decode-joins/strips-1397-s44-F68-sign.png    strips-1397-s44-F68-leaves.png
+  /home/smarton/fasth3/private/decode-joins/strips-1397-s44-F153-sign.png   strips-1397-s44-F153-leaves.png
+  Cell means in grey levels: two plain steps | the chunk step | five fade steps.
+  F68 sign    TT Console E1   0.06 0.07 | 0.11 | 0.12 0.13 0.10 0.09 0.10     E2 0.02 0.02 | 0.08 | 0.06 0.07 0.06 0.11 0.09
+              HyperFlow E4    0.06 0.04 | 0.11 | 0.11 0.08 0.25 0.13 0.13     LightX2V E4 0.03 0.03 | 0.10 | 0.08 0.07 0.13 0.08 0.11
+              HyperFlow E3    0.11 0.12 | 0.45 | 0.33 0.19 0.22 0.26 0.39     LightX2V E3 0.02 0.06 | 0.47 | 0.24 0.15 0.29 0.26 0.41
+  F68 leaves  TT Console E1   0.03 0.04 | 0.13 | 0.13 0.11 0.08 0.07 0.08     E2 0.01 0.02 | 0.09 | 0.06 0.03 0.05 0.07 0.04
+              HyperFlow E4    0.05 0.04 | 0.12 | 0.12 0.09 0.24 0.15 0.12     LightX2V E4 0.03 0.03 | 0.03 | 0.06 0.10 0.17 0.13 0.11
+              HyperFlow E3    0.05 0.08 | 0.41 | 0.22 0.19 0.23 0.24 0.33     LightX2V E3 0.02 0.03 | 0.28 | 0.17 0.14 0.28 0.33 0.35
+  F153 sign   TT Console E1   0.04 0.21 | 0.27 | 0.25 0.21 0.34 0.27 0.26     E2 0.06 0.09 | 0.16 | 0.19 0.14 0.28 0.18 0.17
+              HyperFlow E4    0.05 0.10 | 0.15 | 0.12 0.09 0.27 0.31 0.21     LightX2V E4 0.05 0.10 | 0.18 | 0.16 0.10 0.27 0.28 0.32
+              HyperFlow E3    0.13 0.07 | 0.44 | 0.36 0.14 0.23 0.29 0.37     LightX2V E3 0.10 0.08 | 0.55 | 0.39 0.21 0.25 0.24 0.42
+  F153 leaves TT Console E1   0.09 0.17 | 0.19 | 0.14 0.15 0.21 0.21 0.18     E2 0.11 0.09 | 0.17 | 0.12 0.09 0.18 0.11 0.11
+              HyperFlow E4    0.03 0.08 | 0.08 | 0.06 0.10 0.27 0.31 0.13     LightX2V E4 0.04 0.08 | 0.08 | 0.08 0.10 0.26 0.27 0.22
+              HyperFlow E3    0.05 0.08 | 0.31 | 0.18 0.18 0.29 0.26 0.33     LightX2V E3 0.06 0.07 | 0.31 | 0.18 0.23 0.27 0.29 0.29
+  What the strips show: under the matched encode (E4 against E1) both sides show the same thing: sparse block-shaped
+  specks and thin edge outlines that step up at the chunk start and carry on through the fade. The chunk-step cell
+  is 0.03-0.18 on ours against 0.11-0.27 on TT Console (0.08-0.17 on its second generation). Ours is brightest two
+  to three frames into the fade (0.24-0.31; TT Console 0.10-0.34). No pattern that only ours has. The look agrees
+  with the rows.
+  Ours as served (E3) has a much brighter step cell (0.28-0.55 against 0.02-0.13 just before it), but no TT Console
+  clip exists at that export, and the control shows crf 17 without B-frames keeps the step (0.95 of 1.16 grey
+  levels) while it removes the grain around it, where TT Console's settings keep 0.47. That is the export.
+
+CONCLUSION. Under one export the chunk-start step of our HyperFlow and LightX2V clips is the model's own, not ours:
+with our six morning clips re-encoded at TT Console's x264 settings, ours is more than 25% above TT Console on 0 of 3
+seeds (HyperFlow) and 1 of 3 (LightX2V, seed 43, join ratio only) in the one window that counts all three seeds, and
+TT Console's own clips step at the same frames (seed 44: chunk-start ratio 1.96 in the sign window, 2.49 in the
+leaves window, against 1.79-1.88 and 1.75-1.90 for HyperFlow and 2.20-2.25 and 1.79-1.80 for LightX2V). In grey
+levels the step of ours is below TT Console's under that export (0.11-0.17 against 0.23-0.24). The fixed windows
+count on seed 44 only; there the join ratio of ours is 25 to 56% above TT Console's (15 to 68% with task 1394's
+encode): a first-pass miss on one seed, which the rule cannot turn into 'ours' and which is smaller than what the
+encoder alone does to a lossless clip (+12 to +150%). mp4 rows cannot settle a decode difference smaller than that.
+What is left is in task 1394's lossless rows, not in these: ltx-rt as served reads 1.80 / 1.82 (sign / leaves)
+against 1.62 / 1.65 with the speed defaults off, +11% / +10%, one clip (HyperFlow seed 44, 448x256), inside the 25%
+margin; with the speed defaults off ltx-rt is at the authors' CPU decode (+5% / -2%) and at tt-metal main (+3% / -1%).
+
+PROPOSALS for the coordinator (nothing here is started):
+  1. Rest the decode-join work against TT Console as "the model's own under one export". The line stays open until
+     the coordinator and the chat have these rows.
+  2. Only if the 10-11% of as served against speed defaults off should be settled: three device jobs, one clip each,
+     HyperFlow seed 44, 10 s 1344x768, same noise, lossless frames kept: ltx-rt as served, ltx-rt with the speed
+     defaults off, tt-metal main. A built tt-metal main tree is on disk: tt-project/worktrees/t1205-main at
+     ef845e9eb28a (main of 2026-12-01, build/lib present); the tree task 1124 used (worktrees/t1108-main, same
+     commit) is gone. Three seeds would be nine jobs. The condition for this step (ours more than 25% above on 2 of
+     3 seeds) is not met.
+  3. An observation for serving, not tested for detail loss: what a viewer gets from our export (crf 17, no
+     B-frames) is a chunk step of 0.34-0.49 grey levels on still areas; the same clips at TT Console's export read
+     0.11-0.17.
+
+PULSE: is the ErosMax sign-text pulse of tasks 1360, 1377, 1383 and 1391 this same chunk-start step? YES for its
+largest beats, by task 1394's records (the same frames); the pulse also beats, smaller, at the three latent-frame
+starts inside each chunk, which are not chunk starts: tt-project/state/runs/5023/joins/D-erosmax.txt, ErosMax 8+3 lossless 1344x768,
+sign window, seeds 42 / 43 / 44, change against the median by position in the 17-frame chunk:
+  step into the chunk's frame 1 (phase 0)   2.27 / 2.35 / 2.28
+  latent-frame starts 4, 8, 12 frames on     1.77 / 1.79 / 1.76,  1.56 / 1.58 / 1.53,  1.40 / 1.41 / 1.39
+  step into the next chunk (phase 16)       2.03 / 2.07 / 1.96
+  every other frame                         0.94 to 1.29 (latent-frame starts 1.74-1.78 against 1.08-1.09 elsewhere)
+  The pulse is the 4-frame beat at latent-frame starts, and its two largest beats are the chunk-start step and the
+  step after it. Task 1394 says the same in ROWS-decode-joins.txt line 42, tt-project/t1394/STATE.md line 48 and
+  run 5023's progress.md line 6. Limit: task 1394 read the frames from task 1380's lossless ErosMax clips; it did
+  not re-read the clips of those four tasks one by one.
+
+FILES: tt-project/t1397/table-out.txt (244-frame encodes) and table-out-p243.txt (243-frame), frame-types.txt,
+rows-joins.txt, rows-joins2.txt, options-check.txt, probe.txt, probe2.txt; scripts enc.sh, enc2.sh, rows.sh,
+rows2.sh, step2.sh, grid.py, table.py, strips.py, strips.sh, aligncheck.py, ftypes.py. The re-encoded clips
+(/home/smarton/fasth3/data/t1397) are deleted at hand-off; enc.sh and enc2.sh remake them.

@@ -1,0 +1,47 @@
+# label | OFF | path | W H (raw yuv only) | export (encoder, crf, B-frames, generation)
+ttc-s42 | 0 | /home/smarton/chat-run/cb/b1/ttc-s42.mp4 | | x264 superfast film crf23 B3, gen 1 (TT Console's own)
+ttc-s43 | 0 | /home/smarton/chat-run/cb/b1/ttc-s43.mp4 | | x264 superfast film crf23 B3, gen 1 (TT Console's own)
+ttc-s44 | 0 | /home/smarton/chat-run/cb/b1/ttc-s44.mp4 | | x264 superfast film crf23 B3, gen 1 (TT Console's own)
+ttc-s42.gen2 | 0 | /home/smarton/fasth3/data/t1397/enc/ttc-s42.gen2.mp4 | | x264 superfast film crf23 B3, gen 2 (after its own crf23 B3)
+ttc-s43.gen2 | 0 | /home/smarton/fasth3/data/t1397/enc/ttc-s43.gen2.mp4 | | x264 superfast film crf23 B3, gen 2 (after its own crf23 B3)
+ttc-s44.gen2 | 0 | /home/smarton/fasth3/data/t1397/enc/ttc-s44.gen2.mp4 | | x264 superfast film crf23 B3, gen 2 (after its own crf23 B3)
+hf-s42 | 1 | /home/smarton/chat-run/cb/b1/hf-s42.mp4 | | x264 veryfast crf17 B0, gen 1 (as served)
+hf-s43 | 1 | /home/smarton/chat-run/cb/b1/hf-s43.mp4 | | x264 veryfast crf17 B0, gen 1 (as served)
+hf-s44 | 1 | /home/smarton/chat-run/cb/b1/hf-s44.mp4 | | x264 veryfast crf17 B0, gen 1 (as served)
+lx-s42 | 1 | /home/smarton/chat-run/cb/b1/lx-s42.mp4 | | x264 veryfast crf17 B0, gen 1 (as served)
+lx-s43 | 1 | /home/smarton/chat-run/cb/b1/lx-s43.mp4 | | x264 veryfast crf17 B0, gen 1 (as served)
+lx-s44 | 1 | /home/smarton/chat-run/cb/b1/lx-s44.mp4 | | x264 veryfast crf17 B0, gen 1 (as served)
+hf-s42.ttc | 1 | /home/smarton/fasth3/data/t1397/enc/hf-s42.ttc.mp4 | | x264 superfast film crf23 B3, gen 2 (after crf17 B0)
+hf-s43.ttc | 1 | /home/smarton/fasth3/data/t1397/enc/hf-s43.ttc.mp4 | | x264 superfast film crf23 B3, gen 2 (after crf17 B0)
+hf-s44.ttc | 1 | /home/smarton/fasth3/data/t1397/enc/hf-s44.ttc.mp4 | | x264 superfast film crf23 B3, gen 2 (after crf17 B0)
+lx-s42.ttc | 1 | /home/smarton/fasth3/data/t1397/enc/lx-s42.ttc.mp4 | | x264 superfast film crf23 B3, gen 2 (after crf17 B0)
+lx-s43.ttc | 1 | /home/smarton/fasth3/data/t1397/enc/lx-s43.ttc.mp4 | | x264 superfast film crf23 B3, gen 2 (after crf17 B0)
+lx-s44.ttc | 1 | /home/smarton/fasth3/data/t1397/enc/lx-s44.ttc.mp4 | | x264 superfast film crf23 B3, gen 2 (after crf17 B0)
+em-s42.L | 0 | /home/smarton/fasth3/data/t1380/out/full/full-ex4-10-text-s42.yuv | 1344 768 | lossless raw yuv, gen 0
+em-s43.L | 0 | /home/smarton/fasth3/data/t1380/out/full/full-ex4-10-text-s43.yuv | 1344 768 | lossless raw yuv, gen 0
+em-s44.L | 0 | /home/smarton/fasth3/data/t1380/out/full/full-ex4-10-text-s44.yuv | 1344 768 | lossless raw yuv, gen 0
+em-s42.L-ttc | 0 | /home/smarton/fasth3/data/t1397/enc/em-s42.L-ttc.mp4 | | x264 superfast film crf23 B3, gen 1 (from lossless)
+em-s43.L-ttc | 0 | /home/smarton/fasth3/data/t1397/enc/em-s43.L-ttc.mp4 | | x264 superfast film crf23 B3, gen 1 (from lossless)
+em-s44.L-ttc | 0 | /home/smarton/fasth3/data/t1397/enc/em-s44.L-ttc.mp4 | | x264 superfast film crf23 B3, gen 1 (from lossless)
+em-s42.L-c17 | 0 | /home/smarton/fasth3/data/t1397/enc/em-s42.L-c17.mp4 | | x264 veryfast crf17 B0, gen 1 (from lossless)
+em-s43.L-c17 | 0 | /home/smarton/fasth3/data/t1397/enc/em-s43.L-c17.mp4 | | x264 veryfast crf17 B0, gen 1 (from lossless)
+em-s44.L-c17 | 0 | /home/smarton/fasth3/data/t1397/enc/em-s44.L-c17.mp4 | | x264 veryfast crf17 B0, gen 1 (from lossless)
+em-s42.L-c17-ttc | 0 | /home/smarton/fasth3/data/t1397/enc/em-s42.L-c17-ttc.mp4 | | x264 superfast film crf23 B3, gen 2 (lossless > crf17 B0 > this)
+em-s43.L-c17-ttc | 0 | /home/smarton/fasth3/data/t1397/enc/em-s43.L-c17-ttc.mp4 | | x264 superfast film crf23 B3, gen 2 (lossless > crf17 B0 > this)
+em-s44.L-c17-ttc | 0 | /home/smarton/fasth3/data/t1397/enc/em-s44.L-c17-ttc.mp4 | | x264 superfast film crf23 B3, gen 2 (lossless > crf17 B0 > this)
+hfs448.L | 0 | /home/smarton/fasth3/data/t1124/look2/hf.s-ex4-s44.lossless.mkv | | lossless x264 mkv 448x256, gen 0
+hfs448.L-ttc | 0 | /home/smarton/fasth3/data/t1397/enc/hfs448.L-ttc.mp4 | | x264 superfast film crf23 B3, gen 1 (from lossless)
+hfs448.L-c17 | 0 | /home/smarton/fasth3/data/t1397/enc/hfs448.L-c17.mp4 | | x264 veryfast crf17 B0, gen 1 (from lossless)
+hfs448.L-c17-ttc | 0 | /home/smarton/fasth3/data/t1397/enc/hfs448.L-c17-ttc.mp4 | | x264 superfast film crf23 B3, gen 2 (lossless > crf17 B0 > this)
+hf-s44.ttc-th1 | 1 | /home/smarton/fasth3/data/t1397/enc/hf-s44.ttc-th1.mp4 | | x264 superfast film crf23 B3 threads 1, gen 2 (after crf17 B0)
+hf-s44.ttc-drop1 | 0 | /home/smarton/fasth3/data/t1397/enc/hf-s44.ttc-drop1.mp4 | | x264 superfast film crf23 B3, gen 2, first frame dropped
+lx-s44.ttc-drop1 | 0 | /home/smarton/fasth3/data/t1397/enc/lx-s44.ttc-drop1.mp4 | | x264 superfast film crf23 B3, gen 2, first frame dropped
+# label | OFF | path | W H (raw yuv only) | export (encoder, crf, B-frames, generation)
+hf-s42.ttc-p243 | 0 | /home/smarton/fasth3/data/t1397/enc/hf-s42.ttc-p243.mp4 | | x264 superfast film crf23 B3, gen 2 (after crf17 B0), 243 frames passed through
+hf-s43.ttc-p243 | 0 | /home/smarton/fasth3/data/t1397/enc/hf-s43.ttc-p243.mp4 | | x264 superfast film crf23 B3, gen 2 (after crf17 B0), 243 frames passed through
+hf-s44.ttc-p243 | 0 | /home/smarton/fasth3/data/t1397/enc/hf-s44.ttc-p243.mp4 | | x264 superfast film crf23 B3, gen 2 (after crf17 B0), 243 frames passed through
+lx-s42.ttc-p243 | 0 | /home/smarton/fasth3/data/t1397/enc/lx-s42.ttc-p243.mp4 | | x264 superfast film crf23 B3, gen 2 (after crf17 B0), 243 frames passed through
+lx-s43.ttc-p243 | 0 | /home/smarton/fasth3/data/t1397/enc/lx-s43.ttc-p243.mp4 | | x264 superfast film crf23 B3, gen 2 (after crf17 B0), 243 frames passed through
+lx-s44.ttc-p243 | 0 | /home/smarton/fasth3/data/t1397/enc/lx-s44.ttc-p243.mp4 | | x264 superfast film crf23 B3, gen 2 (after crf17 B0), 243 frames passed through
+hf-s44.ttc-drop1.m1 | -1 | /home/smarton/fasth3/data/t1397/enc/hf-s44.ttc-drop1.mp4 | | x264 superfast film crf23 B3, gen 2, decode frames 1..242 (read with OFF -1)
+lx-s44.ttc-drop1.m1 | -1 | /home/smarton/fasth3/data/t1397/enc/lx-s44.ttc-drop1.mp4 | | x264 superfast film crf23 B3, gen 2, decode frames 1..242 (read with OFF -1)

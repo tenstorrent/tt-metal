@@ -1,0 +1,259 @@
+ROW ttc-s42                | x264 superfast film crf23 B3, gen 1 (TT Console's own) | 1344x768 n=243 off=0 | whole  | median  1.577 | join(17k..17k+4)  1.46 | rest  1.19 | chunk step(17k-1>17k)  1.58 | late(17k+9..15, no latent start)  1.10 | peak phase  4  1.62 | lat4  1.34 other  1.24
+HEAD ttc-s42                d[0..3] whole 2.518 0.366 1.806 3.298
+PROF ttc-s42                whole  1.58 1.40 1.49 1.22 1.62 1.32 1.40 1.17 1.27 0.99 1.12 1.13 0.93 0.97 1.09 1.32 1.58
+ROW ttc-s42                | x264 superfast film crf23 B3, gen 1 (TT Console's own) | 1344x768 n=243 off=0 | sign   | median  1.339 | join(17k..17k+4)  0.95 | rest  1.02 | chunk step(17k-1>17k)  1.00 | late(17k+9..15, no latent start)  0.97 | peak phase  6  1.35 | lat4  0.91 other  1.02
+PROF ttc-s42                sign   0.75 0.83 1.03 0.96 1.19 1.34 1.35 1.02 0.76 0.72 0.88 1.14 0.94 0.98 1.07 1.03 1.00
+ROW ttc-s42                | x264 superfast film crf23 B3, gen 1 (TT Console's own) | 1344x768 n=243 off=0 | leaves | median  0.621 | join(17k..17k+4)  1.06 | rest  1.09 | chunk step(17k-1>17k)  1.38 | late(17k+9..15, no latent start)  1.13 | peak phase 11  1.48 | lat4  1.01 other  1.10
+PROF ttc-s42                leaves 1.17 1.26 1.13 0.88 0.82 0.75 0.87 1.17 1.28 1.17 1.35 1.48 0.76 0.73 0.84 1.21 1.38
+ROW ttc-s43                | x264 superfast film crf23 B3, gen 1 (TT Console's own) | 1344x768 n=243 off=0 | whole  | median  1.227 | join(17k..17k+4)  1.13 | rest  1.48 | chunk step(17k-1>17k)  1.32 | late(17k+9..15, no latent start)  1.48 | peak phase  8  1.91 | lat4  1.47 other  1.35
+HEAD ttc-s43                d[0..3] whole 2.396 0.341 2.509 3.209
+PROF ttc-s43                whole  1.22 1.15 1.14 0.93 1.23 1.21 1.50 1.46 1.91 1.72 1.82 1.57 1.51 1.28 1.28 1.22 1.32
+ROW ttc-s43                | x264 superfast film crf23 B3, gen 1 (TT Console's own) | 1344x768 n=243 off=0 | sign   | median  0.791 | join(17k..17k+4)  0.98 | rest  1.04 | chunk step(17k-1>17k)  1.13 | late(17k+9..15, no latent start)  0.96 | peak phase  6  1.58 | lat4  0.93 other  1.05
+PROF ttc-s43                sign   0.71 0.76 0.94 1.15 1.39 1.56 1.58 0.90 0.62 0.65 0.76 1.16 1.03 1.02 1.12 1.03 1.13
+ROW ttc-s43                | x264 superfast film crf23 B3, gen 1 (TT Console's own) | 1344x768 n=243 off=0 | leaves | median  0.370 | join(17k..17k+4)  1.22 | rest  1.06 | chunk step(17k-1>17k)  1.74 | late(17k+9..15, no latent start)  1.00 | peak phase 16  1.74 | lat4  1.04 other  1.13
+PROF ttc-s43                leaves 1.36 1.41 1.27 1.13 0.89 0.67 0.83 1.52 1.34 1.23 1.39 0.92 0.55 0.49 0.76 1.22 1.74
+ROW ttc-s44                | x264 superfast film crf23 B3, gen 1 (TT Console's own) | 1344x768 n=243 off=0 | whole  | median  0.939 | join(17k..17k+4)  1.40 | rest  1.34 | chunk step(17k-1>17k)  1.37 | late(17k+9..15, no latent start)  1.24 | peak phase  6  1.75 | lat4  1.49 other  1.32
+HEAD ttc-s44                d[0..3] whole 2.108 0.272 2.272 3.088
+PROF ttc-s44                whole  1.25 1.34 1.56 1.13 1.75 1.35 1.75 1.26 1.74 1.40 1.49 1.29 1.26 1.26 1.03 0.97 1.37
+ROW ttc-s44                | x264 superfast film crf23 B3, gen 1 (TT Console's own) | 1344x768 n=243 off=0 | sign   | median  0.122 | join(17k..17k+4)  1.56 | rest  0.91 | chunk step(17k-1>17k)  1.96 | late(17k+9..15, no latent start)  0.62 | peak phase 16  1.96 | lat4  1.21 other  1.07
+PROF ttc-s44                sign   1.53 1.27 1.60 1.55 1.87 1.48 1.27 1.07 1.02 0.69 0.58 0.47 0.48 0.40 0.47 1.13 1.96
+ROW ttc-s44                | x264 superfast film crf23 B3, gen 1 (TT Console's own) | 1344x768 n=243 off=0 | leaves | median  0.094 | join(17k..17k+4)  1.52 | rest  1.12 | chunk step(17k-1>17k)  2.49 | late(17k+9..15, no latent start)  0.91 | peak phase 16  2.49 | lat4  1.23 other  1.24
+PROF ttc-s44                leaves 1.64 1.45 1.63 1.37 1.50 1.22 1.12 1.30 1.05 0.88 1.14 1.14 0.77 0.44 0.73 1.13 2.49
+ROW ttc-s42.gen2           | x264 superfast film crf23 B3, gen 2 (after its own crf23 B3) | 1344x768 n=243 off=0 | whole  | median  1.575 | join(17k..17k+4)  1.44 | rest  1.18 | chunk step(17k-1>17k)  1.55 | late(17k+9..15, no latent start)  1.09 | peak phase  4  1.61 | lat4  1.34 other  1.23
+HEAD ttc-s42.gen2           d[0..3] whole 2.455 0.343 1.716 3.344
+PROF ttc-s42.gen2           whole  1.56 1.36 1.46 1.21 1.61 1.30 1.38 1.15 1.26 0.99 1.10 1.11 0.93 0.98 1.08 1.30 1.55
+ROW ttc-s42.gen2           | x264 superfast film crf23 B3, gen 2 (after its own crf23 B3) | 1344x768 n=243 off=0 | sign   | median  1.342 | join(17k..17k+4)  0.91 | rest  1.00 | chunk step(17k-1>17k)  0.97 | late(17k+9..15, no latent start)  0.96 | peak phase  6  1.30 | lat4  0.90 other  1.00
+PROF ttc-s42.gen2           sign   0.73 0.78 0.97 0.93 1.18 1.30 1.30 1.00 0.77 0.74 0.87 1.09 0.94 1.00 1.05 0.99 0.97
+ROW ttc-s42.gen2           | x264 superfast film crf23 B3, gen 2 (after its own crf23 B3) | 1344x768 n=243 off=0 | leaves | median  0.611 | join(17k..17k+4)  1.02 | rest  1.08 | chunk step(17k-1>17k)  1.33 | late(17k+9..15, no latent start)  1.13 | peak phase 11  1.43 | lat4  1.03 other  1.07
+PROF ttc-s42.gen2           leaves 1.13 1.20 1.08 0.85 0.84 0.73 0.84 1.12 1.32 1.21 1.32 1.43 0.83 0.81 0.85 1.16 1.33
+ROW ttc-s43.gen2           | x264 superfast film crf23 B3, gen 2 (after its own crf23 B3) | 1344x768 n=243 off=0 | whole  | median  1.237 | join(17k..17k+4)  1.10 | rest  1.47 | chunk step(17k-1>17k)  1.26 | late(17k+9..15, no latent start)  1.47 | peak phase  8  1.88 | lat4  1.44 other  1.33
+HEAD ttc-s43.gen2           d[0..3] whole 2.179 0.262 2.613 3.262
+PROF ttc-s43.gen2           whole  1.18 1.12 1.11 0.89 1.20 1.24 1.48 1.43 1.88 1.74 1.79 1.53 1.49 1.31 1.26 1.20 1.26
+ROW ttc-s43.gen2           | x264 superfast film crf23 B3, gen 2 (after its own crf23 B3) | 1344x768 n=243 off=0 | sign   | median  0.783 | join(17k..17k+4)  0.94 | rest  1.05 | chunk step(17k-1>17k)  1.09 | late(17k+9..15, no latent start)  0.98 | peak phase  5  1.68 | lat4  0.91 other  1.05
+PROF ttc-s43.gen2           sign   0.68 0.74 0.91 1.09 1.31 1.68 1.58 0.79 0.65 0.79 0.80 1.12 1.04 1.12 1.09 0.98 1.09
+ROW ttc-s43.gen2           | x264 superfast film crf23 B3, gen 2 (after its own crf23 B3) | 1344x768 n=243 off=0 | leaves | median  0.360 | join(17k..17k+4)  1.14 | rest  1.10 | chunk step(17k-1>17k)  1.60 | late(17k+9..15, no latent start)  1.05 | peak phase 16  1.60 | lat4  1.02 other  1.14
+PROF ttc-s43.gen2           leaves 1.29 1.38 1.24 0.92 0.83 0.90 0.93 1.44 1.33 1.39 1.35 0.78 0.61 0.69 0.85 1.27 1.60
+ROW ttc-s44.gen2           | x264 superfast film crf23 B3, gen 2 (after its own crf23 B3) | 1344x768 n=243 off=0 | whole  | median  0.884 | join(17k..17k+4)  1.44 | rest  1.41 | chunk step(17k-1>17k)  1.36 | late(17k+9..15, no latent start)  1.30 | peak phase  6  1.84 | lat4  1.55 other  1.38
+HEAD ttc-s44.gen2           d[0..3] whole 2.049 0.259 2.244 3.058
+PROF ttc-s44.gen2           whole  1.28 1.37 1.62 1.17 1.80 1.43 1.84 1.31 1.82 1.48 1.57 1.36 1.32 1.34 1.08 0.99 1.36
+ROW ttc-s44.gen2           | x264 superfast film crf23 B3, gen 2 (after its own crf23 B3) | 1344x768 n=243 off=0 | sign   | median  0.094 | join(17k..17k+4)  1.49 | rest  0.94 | chunk step(17k-1>17k)  1.42 | late(17k+9..15, no latent start)  0.71 | peak phase  4  1.74 | lat4  1.21 other  1.07
+PROF ttc-s44.gen2           sign   1.49 1.33 1.57 1.35 1.74 1.64 1.31 1.09 1.10 0.90 0.76 0.52 0.56 0.59 0.59 0.88 1.42
+ROW ttc-s44.gen2           | x264 superfast film crf23 B3, gen 2 (after its own crf23 B3) | 1344x768 n=243 off=0 | leaves | median  0.076 | join(17k..17k+4)  1.37 | rest  1.16 | chunk step(17k-1>17k)  1.92 | late(17k+9..15, no latent start)  1.01 | peak phase 16  1.92 | lat4  1.17 other  1.24
+PROF ttc-s44.gen2           leaves 1.51 1.39 1.60 1.13 1.20 1.59 1.21 1.23 1.08 1.14 1.33 1.24 0.90 0.68 0.83 0.86 1.92
+ROW hf-s42                 | x264 veryfast crf17 B0, gen 1 (as served) | 1344x768 n=244 off=1 | whole  | median  0.629 | join(17k..17k+4)  1.92 | rest  1.58 | chunk step(17k-1>17k)  2.18 | late(17k+9..15, no latent start)  1.38 | peak phase  8  2.61 | lat4  2.04 other  1.57
+HEAD hf-s42                 d[0..3] whole 0.000 2.719 3.166 2.972
+PROF hf-s42                 whole  2.26 1.83 2.11 1.46 1.95 1.36 1.75 1.43 2.61 1.74 1.47 1.67 1.35 1.03 0.90 1.48 2.18
+ROW hf-s42                 | x264 veryfast crf17 B0, gen 1 (as served) | 1344x768 n=244 off=1 | sign   | median  0.144 | join(17k..17k+4)  1.91 | rest  1.06 | chunk step(17k-1>17k)  3.29 | late(17k+9..15, no latent start)  0.68 | peak phase 16  3.29 | lat4  1.87 other  1.14
+PROF hf-s42                 sign   2.32 1.35 1.58 1.70 2.67 1.10 0.84 0.86 1.51 0.80 0.73 0.77 1.05 0.62 0.61 0.57 3.29
+ROW hf-s42                 | x264 veryfast crf17 B0, gen 1 (as served) | 1344x768 n=244 off=1 | leaves | median  0.128 | join(17k..17k+4)  1.97 | rest  1.07 | chunk step(17k-1>17k)  2.85 | late(17k+9..15, no latent start)  0.69 | peak phase 16  2.85 | lat4  1.82 other  1.18
+PROF hf-s42                 leaves 1.85 1.34 2.01 2.01 2.68 1.10 1.03 0.84 2.04 1.20 0.72 0.71 0.78 0.46 0.44 0.63 2.85
+ROW hf-s43                 | x264 veryfast crf17 B0, gen 1 (as served) | 1344x768 n=244 off=1 | whole  | median  0.842 | join(17k..17k+4)  1.23 | rest  1.46 | chunk step(17k-1>17k)  1.41 | late(17k+9..15, no latent start)  1.45 | peak phase 11  1.73 | lat4  1.50 other  1.36
+HEAD hf-s43                 d[0..3] whole 0.000 1.468 2.866 3.406
+PROF hf-s43                 whole  1.12 1.03 1.30 1.15 1.60 1.40 1.46 1.19 1.71 1.59 1.68 1.73 1.59 1.33 1.32 1.07 1.41
+ROW hf-s43                 | x264 veryfast crf17 B0, gen 1 (as served) | 1344x768 n=244 off=1 | sign   | median  0.148 | join(17k..17k+4)  1.87 | rest  0.99 | chunk step(17k-1>17k)  3.15 | late(17k+9..15, no latent start)  0.62 | peak phase 16  3.15 | lat4  1.80 other  1.08
+PROF hf-s43                 sign   2.28 1.25 1.64 1.61 2.64 1.10 0.80 0.78 1.45 0.76 0.71 0.70 0.91 0.53 0.52 0.53 3.15
+ROW hf-s43                 | x264 veryfast crf17 B0, gen 1 (as served) | 1344x768 n=244 off=1 | leaves | median  0.103 | join(17k..17k+4)  2.09 | rest  1.10 | chunk step(17k-1>17k)  3.19 | late(17k+9..15, no latent start)  0.62 | peak phase 16  3.19 | lat4  1.86 other  1.25
+PROF hf-s43                 leaves 1.88 1.34 2.05 2.35 2.89 1.19 1.25 1.16 1.71 0.83 0.63 0.61 1.03 0.53 0.47 0.65 3.19
+ROW hf-s44                 | x264 veryfast crf17 B0, gen 1 (as served) | 1344x768 n=244 off=1 | whole  | median  0.840 | join(17k..17k+4)  1.17 | rest  1.44 | chunk step(17k-1>17k)  1.18 | late(17k+9..15, no latent start)  1.26 | peak phase  6  1.92 | lat4  1.58 other  1.30
+HEAD hf-s44                 d[0..3] whole 0.000 2.437 0.372 3.488
+PROF hf-s44                 whole  1.18 0.90 1.12 0.99 1.73 1.62 1.92 1.59 1.85 1.75 1.58 1.42 1.58 1.05 0.89 0.87 1.18
+ROW hf-s44                 | x264 veryfast crf17 B0, gen 1 (as served) | 1344x768 n=244 off=1 | sign   | median  0.143 | join(17k..17k+4)  1.93 | rest  1.04 | chunk step(17k-1>17k)  3.23 | late(17k+9..15, no latent start)  0.68 | peak phase 16  3.23 | lat4  1.94 other  1.11
+PROF hf-s44                 sign   2.51 1.24 1.64 1.59 2.74 1.00 0.82 0.77 1.51 0.87 0.73 0.69 1.07 0.57 0.62 0.60 3.23
+ROW hf-s44                 | x264 veryfast crf17 B0, gen 1 (as served) | 1344x768 n=244 off=1 | leaves | median  0.111 | join(17k..17k+4)  2.18 | rest  1.37 | chunk step(17k-1>17k)  3.20 | late(17k+9..15, no latent start)  0.97 | peak phase 16  3.20 | lat4  2.09 other  1.47
+PROF hf-s44                 leaves 1.97 1.53 2.26 2.25 2.96 1.14 1.40 1.43 1.88 0.93 1.12 1.68 1.61 0.69 0.75 0.64 3.20
+ROW lx-s42                 | x264 veryfast crf17 B0, gen 1 (as served) | 1344x768 n=244 off=1 | whole  | median  1.191 | join(17k..17k+4)  1.78 | rest  1.48 | chunk step(17k-1>17k)  1.64 | late(17k+9..15, no latent start)  1.36 | peak phase  0  2.10 | lat4  1.87 other  1.48
+HEAD lx-s42                 d[0..3] whole 0.000 4.996 0.745 4.233
+PROF lx-s42                 whole  2.10 1.59 1.81 1.37 2.07 1.41 2.04 1.24 1.82 1.09 1.58 1.34 1.49 1.23 1.48 1.43 1.64
+ROW lx-s42                 | x264 veryfast crf17 B0, gen 1 (as served) | 1344x768 n=244 off=1 | sign   | median  1.772 | join(17k..17k+4)  0.92 | rest  1.04 | chunk step(17k-1>17k)  1.28 | late(17k+9..15, no latent start)  0.99 | peak phase  5  1.38 | lat4  0.89 other  1.04
+PROF lx-s42                 sign   0.83 1.00 0.92 0.85 1.02 1.38 1.14 1.00 0.75 0.83 1.08 1.06 0.97 0.99 1.19 0.79 1.28
+ROW lx-s42                 | x264 veryfast crf17 B0, gen 1 (as served) | 1344x768 n=244 off=1 | leaves | median  0.670 | join(17k..17k+4)  1.12 | rest  1.06 | chunk step(17k-1>17k)  1.59 | late(17k+9..15, no latent start)  1.03 | peak phase 16  1.59 | lat4  1.17 other  1.05
+PROF lx-s42                 leaves 1.29 1.19 1.01 0.92 1.20 1.04 0.81 0.95 1.41 1.08 1.04 1.32 0.77 0.90 0.80 1.03 1.59
+ROW lx-s43                 | x264 veryfast crf17 B0, gen 1 (as served) | 1344x768 n=244 off=1 | whole  | median  0.903 | join(17k..17k+4)  1.39 | rest  1.39 | chunk step(17k-1>17k)  1.78 | late(17k+9..15, no latent start)  1.36 | peak phase 16  1.78 | lat4  1.61 other  1.33
+HEAD lx-s43                 d[0..3] whole 0.000 3.986 0.422 3.590
+PROF lx-s43                 whole  1.76 0.99 1.59 1.00 1.65 1.06 1.46 1.21 1.59 1.26 1.66 1.36 1.45 1.27 1.29 1.32 1.78
+ROW lx-s43                 | x264 veryfast crf17 B0, gen 1 (as served) | 1344x768 n=244 off=1 | sign   | median  0.159 | join(17k..17k+4)  1.90 | rest  0.92 | chunk step(17k-1>17k)  2.96 | late(17k+9..15, no latent start)  0.50 | peak phase 16  2.96 | lat4  1.65 other  1.07
+PROF lx-s43                 sign   2.01 1.66 1.54 1.70 2.63 1.24 0.90 0.94 1.35 0.74 0.59 0.48 0.68 0.41 0.39 0.41 2.96
+ROW lx-s43                 | x264 veryfast crf17 B0, gen 1 (as served) | 1344x768 n=244 off=1 | leaves | median  0.116 | join(17k..17k+4)  1.98 | rest  1.06 | chunk step(17k-1>17k)  2.99 | late(17k+9..15, no latent start)  0.65 | peak phase 16  2.99 | lat4  1.59 other  1.25
+PROF lx-s43                 leaves 1.52 1.34 1.93 2.22 2.95 1.16 1.33 1.42 1.27 1.11 0.76 0.70 0.72 0.40 0.43 0.48 2.99
+ROW lx-s44                 | x264 veryfast crf17 B0, gen 1 (as served) | 1344x768 n=244 off=1 | whole  | median  0.744 | join(17k..17k+4)  1.65 | rest  1.43 | chunk step(17k-1>17k)  1.82 | late(17k+9..15, no latent start)  1.32 | peak phase  2  2.09 | lat4  1.73 other  1.43
+HEAD lx-s44                 d[0..3] whole 0.000 2.861 0.560 3.773
+PROF lx-s44                 whole  1.68 1.42 2.09 1.26 1.81 1.17 1.56 1.30 1.95 1.31 1.74 1.45 1.48 1.11 1.28 1.03 1.82
+ROW lx-s44                 | x264 veryfast crf17 B0, gen 1 (as served) | 1344x768 n=244 off=1 | sign   | median  0.147 | join(17k..17k+4)  1.88 | rest  0.99 | chunk step(17k-1>17k)  3.37 | late(17k+9..15, no latent start)  0.57 | peak phase 16  3.37 | lat4  1.68 other  1.12
+PROF lx-s44                 sign   2.07 1.37 1.63 1.72 2.69 1.31 0.93 0.90 1.29 0.71 0.67 0.59 0.75 0.52 0.48 0.44 3.37
+ROW lx-s44                 | x264 veryfast crf17 B0, gen 1 (as served) | 1344x768 n=244 off=1 | leaves | median  0.114 | join(17k..17k+4)  1.96 | rest  0.91 | chunk step(17k-1>17k)  2.96 | late(17k+9..15, no latent start)  0.52 | peak phase 16  2.96 | lat4  1.49 other  1.14
+PROF lx-s44                 leaves 1.52 1.42 1.92 2.25 2.77 1.22 1.03 0.85 1.27 0.87 0.54 0.56 0.51 0.37 0.39 0.41 2.96
+ROW hf-s42.ttc             | x264 superfast film crf23 B3, gen 2 (after crf17 B0) | 1344x768 n=244 off=1 | whole  | median  0.570 | join(17k..17k+4)  1.99 | rest  1.64 | chunk step(17k-1>17k)  2.06 | late(17k+9..15, no latent start)  1.47 | peak phase  8  2.69 | lat4  2.06 other  1.65
+HEAD hf-s42.ttc             d[0..3] whole 0.058 2.597 3.038 2.724
+PROF hf-s42.ttc             whole  2.28 1.97 2.19 1.54 1.94 1.42 1.86 1.52 2.69 1.85 1.56 1.78 1.30 1.11 0.94 1.60 2.06
+ROW hf-s42.ttc             | x264 superfast film crf23 B3, gen 2 (after crf17 B0) | 1344x768 n=244 off=1 | sign   | median  0.079 | join(17k..17k+4)  1.92 | rest  0.94 | chunk step(17k-1>17k)  1.90 | late(17k+9..15, no latent start)  0.76 | peak phase  4  2.67 | lat4  1.62 other  1.11
+PROF hf-s42.ttc             sign   1.76 1.60 1.67 1.95 2.67 1.10 0.83 0.77 1.22 0.78 0.66 0.54 0.92 0.91 0.82 0.85 1.90
+ROW hf-s42.ttc             | x264 superfast film crf23 B3, gen 2 (after crf17 B0) | 1344x768 n=244 off=1 | leaves | median  0.062 | join(17k..17k+4)  2.50 | rest  1.35 | chunk step(17k-1>17k)  2.13 | late(17k+9..15, no latent start)  1.10 | peak phase  4  3.07 | lat4  2.22 other  1.52
+PROF hf-s42.ttc             leaves 2.33 2.07 2.46 2.61 3.07 1.35 1.38 1.24 2.85 1.90 0.90 0.84 0.68 1.00 0.78 1.16 2.13
+ROW hf-s43.ttc             | x264 superfast film crf23 B3, gen 2 (after crf17 B0) | 1344x768 n=244 off=1 | whole  | median  0.792 | join(17k..17k+4)  1.20 | rest  1.48 | chunk step(17k-1>17k)  1.23 | late(17k+9..15, no latent start)  1.51 | peak phase 11  1.80 | lat4  1.45 other  1.38
+HEAD hf-s43.ttc             d[0..3] whole 0.074 1.340 2.747 3.151
+PROF hf-s43.ttc             whole  1.04 1.03 1.28 1.14 1.55 1.45 1.52 1.25 1.66 1.65 1.74 1.80 1.57 1.39 1.37 1.12 1.23
+ROW hf-s43.ttc             | x264 superfast film crf23 B3, gen 2 (after crf17 B0) | 1344x768 n=244 off=1 | sign   | median  0.080 | join(17k..17k+4)  1.88 | rest  0.96 | chunk step(17k-1>17k)  1.80 | late(17k+9..15, no latent start)  0.75 | peak phase  4  3.01 | lat4  1.75 other  1.07
+PROF hf-s43.ttc             sign   1.86 1.30 1.77 1.52 3.01 1.08 1.02 0.96 1.22 0.83 0.73 0.60 1.00 0.80 0.69 0.85 1.80
+ROW hf-s43.ttc             | x264 superfast film crf23 B3, gen 2 (after crf17 B0) | 1344x768 n=244 off=1 | leaves | median  0.058 | join(17k..17k+4)  1.94 | rest  1.12 | chunk step(17k-1>17k)  1.47 | late(17k+9..15, no latent start)  0.76 | peak phase  4  2.86 | lat4  1.74 other  1.24
+PROF hf-s43.ttc             leaves 1.63 1.50 1.81 1.98 2.86 1.21 1.94 1.69 1.63 0.79 0.60 0.64 0.93 0.79 0.76 0.96 1.47
+ROW hf-s44.ttc             | x264 superfast film crf23 B3, gen 2 (after crf17 B0) | 1344x768 n=244 off=1 | whole  | median  0.746 | join(17k..17k+4)  1.21 | rest  1.54 | chunk step(17k-1>17k)  1.04 | late(17k+9..15, no latent start)  1.38 | peak phase  6  2.11 | lat4  1.62 other  1.39
+HEAD hf-s44.ttc             d[0..3] whole 0.068 2.314 0.162 3.215
+PROF hf-s44.ttc             whole  1.14 0.94 1.18 1.06 1.77 1.77 2.11 1.76 1.94 1.93 1.73 1.55 1.64 1.15 0.96 0.95 1.04
+ROW hf-s44.ttc             | x264 superfast film crf23 B3, gen 2 (after crf17 B0) | 1344x768 n=244 off=1 | sign   | median  0.077 | join(17k..17k+4)  1.99 | rest  1.01 | chunk step(17k-1>17k)  1.88 | late(17k+9..15, no latent start)  0.77 | peak phase  4  2.53 | lat4  1.73 other  1.17
+PROF hf-s44.ttc             sign   1.83 1.23 2.30 2.13 2.53 1.20 0.86 0.99 1.59 1.03 0.62 0.62 1.02 0.75 0.77 0.80 1.88
+ROW hf-s44.ttc             | x264 superfast film crf23 B3, gen 2 (after crf17 B0) | 1344x768 n=244 off=1 | leaves | median  0.065 | join(17k..17k+4)  2.14 | rest  1.59 | chunk step(17k-1>17k)  1.75 | late(17k+9..15, no latent start)  1.33 | peak phase  3  2.72 | lat4  1.99 other  1.68
+PROF hf-s44.ttc             leaves 1.55 1.64 2.32 2.72 2.51 1.29 1.90 2.26 2.05 1.09 1.47 2.42 1.88 0.94 1.21 0.83 1.75
+ROW lx-s42.ttc             | x264 superfast film crf23 B3, gen 2 (after crf17 B0) | 1344x768 n=244 off=1 | whole  | median  1.166 | join(17k..17k+4)  1.76 | rest  1.46 | chunk step(17k-1>17k)  1.47 | late(17k+9..15, no latent start)  1.35 | peak phase  4  2.05 | lat4  1.83 other  1.46
+HEAD lx-s42.ttc             d[0..3] whole 0.000 5.015 0.650 4.178
+PROF lx-s42.ttc             whole  2.04 1.53 1.81 1.40 2.05 1.39 2.01 1.22 1.78 1.10 1.58 1.30 1.46 1.23 1.48 1.45 1.47
+ROW lx-s42.ttc             | x264 superfast film crf23 B3, gen 2 (after crf17 B0) | 1344x768 n=244 off=1 | sign   | median  1.743 | join(17k..17k+4)  0.91 | rest  1.01 | chunk step(17k-1>17k)  1.14 | late(17k+9..15, no latent start)  0.98 | peak phase  5  1.32 | lat4  0.87 other  1.02
+PROF lx-s42.ttc             sign   0.77 0.97 0.95 0.87 1.00 1.32 1.05 1.06 0.75 0.80 1.05 1.05 0.96 0.97 1.19 0.80 1.14
+ROW lx-s42.ttc             | x264 superfast film crf23 B3, gen 2 (after crf17 B0) | 1344x768 n=244 off=1 | leaves | median  0.637 | join(17k..17k+4)  1.05 | rest  1.03 | chunk step(17k-1>17k)  1.28 | late(17k+9..15, no latent start)  1.03 | peak phase  8  1.31 | lat4  1.09 other  1.02
+PROF lx-s42.ttc             leaves 1.11 1.11 1.00 0.93 1.12 1.02 0.82 0.93 1.31 1.12 1.05 1.22 0.81 0.86 0.90 1.03 1.28
+ROW lx-s43.ttc             | x264 superfast film crf23 B3, gen 2 (after crf17 B0) | 1344x768 n=244 off=1 | whole  | median  0.804 | join(17k..17k+4)  1.47 | rest  1.49 | chunk step(17k-1>17k)  1.69 | late(17k+9..15, no latent start)  1.49 | peak phase  0  1.85 | lat4  1.68 other  1.43
+HEAD lx-s43.ttc             d[0..3] whole 0.484 3.327 0.324 3.326
+PROF lx-s43.ttc             whole  1.85 1.05 1.70 1.07 1.69 1.17 1.61 1.29 1.64 1.38 1.84 1.47 1.52 1.39 1.43 1.46 1.69
+ROW lx-s43.ttc             | x264 superfast film crf23 B3, gen 2 (after crf17 B0) | 1344x768 n=244 off=1 | sign   | median  0.078 | join(17k..17k+4)  2.28 | rest  1.02 | chunk step(17k-1>17k)  1.87 | late(17k+9..15, no latent start)  0.77 | peak phase  4  2.65 | lat4  1.60 other  1.33
+PROF lx-s43.ttc             sign   1.98 1.91 2.28 2.62 2.65 1.85 1.21 0.94 1.24 1.07 0.96 0.57 0.60 0.59 0.57 0.84 1.87
+ROW lx-s43.ttc             | x264 superfast film crf23 B3, gen 2 (after crf17 B0) | 1344x768 n=244 off=1 | leaves | median  0.067 | join(17k..17k+4)  2.22 | rest  1.16 | chunk step(17k-1>17k)  1.51 | late(17k+9..15, no latent start)  0.88 | peak phase  4  2.79 | lat4  1.52 other  1.46
+PROF lx-s43.ttc             leaves 1.57 1.85 2.23 2.73 2.79 1.78 1.85 1.81 1.08 1.56 1.07 0.62 0.74 0.54 0.70 0.77 1.51
+ROW lx-s44.ttc             | x264 superfast film crf23 B3, gen 2 (after crf17 B0) | 1344x768 n=244 off=1 | whole  | median  0.685 | join(17k..17k+4)  1.70 | rest  1.48 | chunk step(17k-1>17k)  1.64 | late(17k+9..15, no latent start)  1.39 | peak phase  2  2.20 | lat4  1.75 other  1.48
+HEAD lx-s44.ttc             d[0..3] whole 0.066 2.642 0.502 3.708
+PROF lx-s44.ttc             whole  1.71 1.48 2.20 1.31 1.82 1.22 1.63 1.36 1.99 1.37 1.84 1.52 1.51 1.18 1.35 1.11 1.64
+ROW lx-s44.ttc             | x264 superfast film crf23 B3, gen 2 (after crf17 B0) | 1344x768 n=244 off=1 | sign   | median  0.077 | join(17k..17k+4)  2.26 | rest  0.98 | chunk step(17k-1>17k)  2.25 | late(17k+9..15, no latent start)  0.67 | peak phase  4  2.94 | lat4  1.69 other  1.25
+PROF lx-s44.ttc             sign   2.06 1.70 2.12 2.53 2.94 1.55 1.28 0.85 1.10 0.69 0.66 0.61 0.77 0.66 0.62 0.79 2.25
+ROW lx-s44.ttc             | x264 superfast film crf23 B3, gen 2 (after crf17 B0) | 1344x768 n=244 off=1 | leaves | median  0.062 | join(17k..17k+4)  2.36 | rest  0.91 | chunk step(17k-1>17k)  1.80 | late(17k+9..15, no latent start)  0.65 | peak phase  4  2.97 | lat4  1.56 other  1.27
+PROF lx-s44.ttc             leaves 1.74 1.89 2.33 2.92 2.97 1.53 1.25 0.90 1.07 0.80 0.67 0.47 0.56 0.58 0.61 0.78 1.80
+ROW em-s42.L               | lossless raw yuv, gen 0      | 1344x768 n=243 off=0 | whole  | median  1.259 | join(17k..17k+4)  0.99 | rest  1.07 | chunk step(17k-1>17k)  1.22 | late(17k+9..15, no latent start)  1.00 | peak phase  8  1.46 | lat4  1.27 other  0.98
+HEAD em-s42.L               d[0..3] whole 2.203 1.788 1.681 1.817
+PROF em-s42.L               whole  1.21 0.86 0.87 0.80 1.21 0.94 1.01 1.00 1.46 1.11 1.09 1.10 1.19 0.88 0.91 0.91 1.22
+ROW em-s42.L               | lossless raw yuv, gen 0      | 1344x768 n=243 off=0 | sign   | median  0.577 | join(17k..17k+4)  1.49 | rest  1.14 | chunk step(17k-1>17k)  2.03 | late(17k+9..15, no latent start)  0.95 | peak phase  0  2.27 | lat4  1.75 other  1.09
+PROF em-s42.L               sign   2.27 1.29 1.08 1.08 1.77 1.00 0.98 0.96 1.56 0.97 0.96 0.95 1.40 0.94 0.95 0.94 2.03
+ROW em-s42.L               | lossless raw yuv, gen 0      | 1344x768 n=243 off=0 | leaves | median  0.410 | join(17k..17k+4)  1.64 | rest  1.18 | chunk step(17k-1>17k)  2.43 | late(17k+9..15, no latent start)  0.92 | peak phase  0  2.67 | lat4  2.02 other  1.10
+PROF em-s42.L               leaves 2.67 1.25 1.10 1.16 2.07 0.96 0.93 0.98 1.77 0.92 0.89 0.97 1.58 0.89 0.88 0.98 2.43
+ROW em-s43.L               | lossless raw yuv, gen 0      | 1344x768 n=243 off=0 | whole  | median  1.224 | join(17k..17k+4)  1.04 | rest  1.08 | chunk step(17k-1>17k)  1.38 | late(17k+9..15, no latent start)  1.04 | peak phase  8  1.43 | lat4  1.32 other  0.99
+HEAD em-s43.L               d[0..3] whole 2.016 1.519 1.382 0.911
+PROF em-s43.L               whole  1.30 0.88 0.96 0.81 1.25 0.83 0.81 0.93 1.43 1.05 1.07 1.10 1.31 1.00 0.98 1.05 1.38
+ROW em-s43.L               | lossless raw yuv, gen 0      | 1344x768 n=243 off=0 | sign   | median  0.580 | join(17k..17k+4)  1.49 | rest  1.15 | chunk step(17k-1>17k)  2.07 | late(17k+9..15, no latent start)  0.95 | peak phase  0  2.35 | lat4  1.78 other  1.09
+PROF em-s43.L               sign   2.35 1.20 1.07 1.08 1.79 0.99 0.98 0.97 1.58 0.97 0.97 0.96 1.41 0.94 0.95 0.95 2.07
+ROW em-s43.L               | lossless raw yuv, gen 0      | 1344x768 n=243 off=0 | leaves | median  0.413 | join(17k..17k+4)  1.64 | rest  1.19 | chunk step(17k-1>17k)  2.32 | late(17k+9..15, no latent start)  0.93 | peak phase  0  2.60 | lat4  2.02 other  1.10
+PROF em-s43.L               leaves 2.60 1.25 1.12 1.17 2.10 0.96 0.94 0.99 1.80 0.93 0.90 0.98 1.61 0.89 0.89 0.98 2.32
+ROW em-s44.L               | lossless raw yuv, gen 0      | 1344x768 n=243 off=0 | whole  | median  1.194 | join(17k..17k+4)  1.05 | rest  1.01 | chunk step(17k-1>17k)  1.19 | late(17k+9..15, no latent start)  0.97 | peak phase  8  1.39 | lat4  1.30 other  0.94
+HEAD em-s44.L               d[0..3] whole 1.861 1.885 0.785 0.940
+PROF em-s44.L               whole  1.33 0.96 1.02 0.80 1.18 0.77 0.84 0.86 1.39 0.91 0.98 1.08 1.31 0.99 0.95 0.89 1.19
+ROW em-s44.L               | lossless raw yuv, gen 0      | 1344x768 n=243 off=0 | sign   | median  0.591 | join(17k..17k+4)  1.48 | rest  1.13 | chunk step(17k-1>17k)  1.96 | late(17k+9..15, no latent start)  0.95 | peak phase  0  2.28 | lat4  1.74 other  1.08
+PROF em-s44.L               sign   2.28 1.24 1.07 1.07 1.76 0.99 0.99 0.96 1.53 0.96 0.97 0.95 1.39 0.94 0.95 0.94 1.96
+ROW em-s44.L               | lossless raw yuv, gen 0      | 1344x768 n=243 off=0 | leaves | median  0.417 | join(17k..17k+4)  1.63 | rest  1.19 | chunk step(17k-1>17k)  2.29 | late(17k+9..15, no latent start)  0.94 | peak phase  0  2.64 | lat4  2.02 other  1.10
+PROF em-s44.L               leaves 2.64 1.21 1.11 1.16 2.06 0.95 0.94 0.99 1.80 0.95 0.91 0.99 1.61 0.90 0.89 0.99 2.29
+ROW em-s42.L-ttc           | x264 superfast film crf23 B3, gen 1 (from lossless) | 1344x768 n=243 off=0 | whole  | median  1.044 | join(17k..17k+4)  0.98 | rest  1.18 | chunk step(17k-1>17k)  1.14 | late(17k+9..15, no latent start)  1.16 | peak phase  8  1.49 | lat4  1.19 other  1.10
+HEAD em-s42.L-ttc           d[0..3] whole 1.965 1.985 1.754 1.944
+PROF em-s42.L-ttc           whole  1.06 0.92 0.97 0.87 1.09 1.09 1.18 1.15 1.49 1.31 1.29 1.28 1.13 1.00 1.04 1.04 1.14
+ROW em-s42.L-ttc           | x264 superfast film crf23 B3, gen 1 (from lossless) | 1344x768 n=243 off=0 | sign   | median  0.126 | join(17k..17k+4)  2.10 | rest  1.05 | chunk step(17k-1>17k)  3.82 | late(17k+9..15, no latent start)  0.71 | peak phase 16  3.82 | lat4  1.83 other  1.21
+PROF em-s42.L-ttc           sign   3.54 2.15 1.40 1.44 1.93 1.02 0.80 0.81 1.14 0.68 0.55 0.50 0.73 0.53 0.81 1.21 3.82
+ROW em-s42.L-ttc           | x264 superfast film crf23 B3, gen 1 (from lossless) | 1344x768 n=243 off=0 | leaves | median  0.086 | join(17k..17k+4)  2.08 | rest  1.06 | chunk step(17k-1>17k)  3.68 | late(17k+9..15, no latent start)  0.74 | peak phase 16  3.68 | lat4  1.75 other  1.24
+PROF em-s42.L-ttc           leaves 3.53 1.87 1.60 1.49 1.87 1.21 0.97 0.86 1.02 0.72 0.66 0.53 0.59 0.52 0.83 1.17 3.68
+ROW em-s43.L-ttc           | x264 superfast film crf23 B3, gen 1 (from lossless) | 1344x768 n=243 off=0 | whole  | median  1.046 | join(17k..17k+4)  0.99 | rest  1.14 | chunk step(17k-1>17k)  1.31 | late(17k+9..15, no latent start)  1.17 | peak phase  8  1.36 | lat4  1.20 other  1.07
+HEAD em-s43.L-ttc           d[0..3] whole 1.642 1.537 1.422 0.829
+PROF em-s43.L-ttc           whole  1.12 0.90 1.03 0.82 1.09 0.89 0.86 1.01 1.36 1.17 1.20 1.22 1.24 1.11 1.10 1.19 1.31
+ROW em-s43.L-ttc           | x264 superfast film crf23 B3, gen 1 (from lossless) | 1344x768 n=243 off=0 | sign   | median  0.130 | join(17k..17k+4)  2.07 | rest  1.11 | chunk step(17k-1>17k)  3.92 | late(17k+9..15, no latent start)  0.80 | peak phase 16  3.92 | lat4  1.93 other  1.23
+PROF em-s43.L-ttc           sign   3.75 1.95 1.30 1.37 1.99 1.03 0.83 0.78 1.10 0.70 0.63 0.60 0.88 0.66 1.04 1.18 3.92
+ROW em-s43.L-ttc           | x264 superfast film crf23 B3, gen 1 (from lossless) | 1344x768 n=243 off=0 | leaves | median  0.095 | join(17k..17k+4)  1.84 | rest  0.95 | chunk step(17k-1>17k)  2.89 | late(17k+9..15, no latent start)  0.71 | peak phase 16  2.89 | lat4  1.49 other  1.13
+PROF em-s43.L-ttc           leaves 2.81 1.73 1.50 1.43 1.74 1.12 0.94 0.76 0.89 0.71 0.59 0.54 0.54 0.57 0.89 0.96 2.89
+ROW em-s44.L-ttc           | x264 superfast film crf23 B3, gen 1 (from lossless) | 1344x768 n=243 off=0 | whole  | median  1.013 | join(17k..17k+4)  1.01 | rest  1.04 | chunk step(17k-1>17k)  1.02 | late(17k+9..15, no latent start)  1.06 | peak phase  8  1.30 | lat4  1.16 other  1.00
+HEAD em-s44.L-ttc           d[0..3] whole 1.479 1.952 0.741 0.895
+PROF em-s44.L-ttc           whole  1.13 1.00 1.12 0.82 0.98 0.80 0.90 0.91 1.30 0.98 1.07 1.20 1.22 1.09 1.05 0.96 1.02
+ROW em-s44.L-ttc           | x264 superfast film crf23 B3, gen 1 (from lossless) | 1344x768 n=243 off=0 | sign   | median  0.130 | join(17k..17k+4)  2.12 | rest  1.03 | chunk step(17k-1>17k)  3.58 | late(17k+9..15, no latent start)  0.70 | peak phase  0  3.69 | lat4  1.84 other  1.20
+PROF em-s44.L-ttc           sign   3.69 2.00 1.36 1.57 1.96 1.06 0.94 0.84 1.00 0.65 0.59 0.54 0.73 0.51 0.73 1.20 3.58
+ROW em-s44.L-ttc           | x264 superfast film crf23 B3, gen 1 (from lossless) | 1344x768 n=243 off=0 | leaves | median  0.086 | join(17k..17k+4)  1.89 | rest  0.98 | chunk step(17k-1>17k)  2.89 | late(17k+9..15, no latent start)  0.71 | peak phase  0  2.94 | lat4  1.53 other  1.17
+PROF em-s44.L-ttc           leaves 2.94 1.73 1.60 1.48 1.69 1.17 1.09 0.91 0.92 0.75 0.61 0.60 0.57 0.52 0.78 1.01 2.89
+ROW em-s42.L-c17           | x264 veryfast crf17 B0, gen 1 (from lossless) | 1344x768 n=243 off=0 | whole  | median  1.174 | join(17k..17k+4)  1.00 | rest  1.13 | chunk step(17k-1>17k)  1.34 | late(17k+9..15, no latent start)  1.06 | peak phase  8  1.49 | lat4  1.24 other  1.04
+HEAD em-s42.L-c17           d[0..3] whole 2.185 2.067 1.847 2.013
+PROF em-s42.L-c17           whole  1.11 0.91 0.92 0.84 1.22 1.02 1.08 1.05 1.49 1.22 1.18 1.17 1.14 0.92 0.95 0.93 1.34
+ROW em-s42.L-c17           | x264 veryfast crf17 B0, gen 1 (from lossless) | 1344x768 n=243 off=0 | sign   | median  0.204 | join(17k..17k+4)  2.27 | rest  1.15 | chunk step(17k-1>17k)  5.08 | late(17k+9..15, no latent start)  0.56 | peak phase 16  5.08 | lat4  2.27 other  1.24
+PROF em-s42.L-c17           sign   3.35 2.36 1.16 1.44 3.07 1.11 0.81 0.73 1.67 0.77 0.63 0.61 1.03 0.45 0.51 0.42 5.08
+ROW em-s42.L-c17           | x264 veryfast crf17 B0, gen 1 (from lossless) | 1344x768 n=243 off=0 | leaves | median  0.135 | join(17k..17k+4)  2.61 | rest  1.26 | chunk step(17k-1>17k)  5.81 | late(17k+9..15, no latent start)  0.62 | peak phase 16  5.81 | lat4  2.45 other  1.41
+PROF em-s42.L-c17           leaves 3.83 2.34 1.66 1.81 3.46 1.39 0.86 0.71 1.62 0.91 0.57 0.62 0.95 0.52 0.49 0.59 5.81
+ROW em-s43.L-c17           | x264 veryfast crf17 B0, gen 1 (from lossless) | 1344x768 n=243 off=0 | whole  | median  1.141 | join(17k..17k+4)  1.04 | rest  1.13 | chunk step(17k-1>17k)  1.52 | late(17k+9..15, no latent start)  1.10 | peak phase 16  1.52 | lat4  1.29 other  1.04
+HEAD em-s43.L-c17           d[0..3] whole 1.831 1.684 1.483 0.911
+PROF em-s43.L-c17           whole  1.22 0.92 1.02 0.83 1.25 0.88 0.83 0.95 1.43 1.13 1.14 1.16 1.27 1.05 1.03 1.09 1.52
+ROW em-s43.L-c17           | x264 veryfast crf17 B0, gen 1 (from lossless) | 1344x768 n=243 off=0 | sign   | median  0.205 | join(17k..17k+4)  2.32 | rest  1.20 | chunk step(17k-1>17k)  5.14 | late(17k+9..15, no latent start)  0.61 | peak phase 16  5.14 | lat4  2.42 other  1.25
+PROF em-s43.L-c17           sign   3.81 2.03 1.21 1.45 3.14 1.19 0.85 0.76 1.73 0.82 0.64 0.65 1.07 0.53 0.53 0.47 5.14
+ROW em-s43.L-c17           | x264 veryfast crf17 B0, gen 1 (from lossless) | 1344x768 n=243 off=0 | leaves | median  0.139 | join(17k..17k+4)  2.63 | rest  1.19 | chunk step(17k-1>17k)  5.10 | late(17k+9..15, no latent start)  0.60 | peak phase 16  5.10 | lat4  2.45 other  1.36
+PROF em-s43.L-c17           leaves 3.75 2.27 1.68 1.98 3.55 1.40 0.91 0.70 1.64 0.93 0.59 0.66 0.93 0.54 0.40 0.46 5.10
+ROW em-s44.L-c17           | x264 veryfast crf17 B0, gen 1 (from lossless) | 1344x768 n=243 off=0 | whole  | median  1.118 | join(17k..17k+4)  1.04 | rest  1.02 | chunk step(17k-1>17k)  1.21 | late(17k+9..15, no latent start)  0.99 | peak phase  8  1.35 | lat4  1.23 other  0.97
+HEAD em-s44.L-c17           d[0..3] whole 1.659 2.135 0.790 0.936
+PROF em-s44.L-c17           whole  1.18 1.00 1.08 0.81 1.14 0.79 0.86 0.85 1.35 0.94 1.01 1.12 1.24 1.02 0.97 0.88 1.21
+ROW em-s44.L-c17           | x264 veryfast crf17 B0, gen 1 (from lossless) | 1344x768 n=243 off=0 | sign   | median  0.207 | join(17k..17k+4)  2.27 | rest  1.13 | chunk step(17k-1>17k)  4.59 | late(17k+9..15, no latent start)  0.56 | peak phase 16  4.59 | lat4  2.30 other  1.21
+PROF em-s44.L-c17           sign   3.39 2.19 1.21 1.45 3.17 1.18 0.87 0.84 1.68 0.69 0.66 0.59 1.04 0.48 0.45 0.48 4.59
+ROW em-s44.L-c17           | x264 veryfast crf17 B0, gen 1 (from lossless) | 1344x768 n=243 off=0 | leaves | median  0.144 | join(17k..17k+4)  2.32 | rest  1.07 | chunk step(17k-1>17k)  4.25 | late(17k+9..15, no latent start)  0.55 | peak phase 16  4.25 | lat4  2.18 other  1.21
+PROF em-s44.L-c17           leaves 3.20 1.87 1.61 1.77 3.19 1.31 0.89 0.70 1.51 0.91 0.52 0.56 0.89 0.46 0.38 0.48 4.25
+ROW em-s42.L-c17-ttc       | x264 superfast film crf23 B3, gen 2 (lossless > crf17 B0 > this) | 1344x768 n=243 off=0 | whole  | median  1.055 | join(17k..17k+4)  0.98 | rest  1.18 | chunk step(17k-1>17k)  1.15 | late(17k+9..15, no latent start)  1.16 | peak phase  8  1.50 | lat4  1.20 other  1.09
+HEAD em-s42.L-c17-ttc       d[0..3] whole 1.941 1.919 1.868 2.053
+PROF em-s42.L-c17-ttc       whole  1.04 0.92 0.95 0.88 1.11 1.09 1.17 1.14 1.50 1.31 1.29 1.28 1.13 0.99 1.05 1.02 1.15
+ROW em-s42.L-c17-ttc       | x264 superfast film crf23 B3, gen 2 (lossless > crf17 B0 > this) | 1344x768 n=243 off=0 | sign   | median  0.121 | join(17k..17k+4)  2.04 | rest  1.09 | chunk step(17k-1>17k)  3.69 | late(17k+9..15, no latent start)  0.75 | peak phase 16  3.69 | lat4  1.79 other  1.24
+PROF em-s42.L-c17-ttc       sign   3.00 2.27 1.33 1.53 2.10 1.11 0.92 0.79 1.26 0.72 0.71 0.68 0.82 0.57 0.84 0.96 3.69
+ROW em-s42.L-c17-ttc       | x264 superfast film crf23 B3, gen 2 (lossless > crf17 B0 > this) | 1344x768 n=243 off=0 | leaves | median  0.091 | join(17k..17k+4)  1.94 | rest  1.05 | chunk step(17k-1>17k)  3.31 | late(17k+9..15, no latent start)  0.78 | peak phase 16  3.31 | lat4  1.67 other  1.20
+PROF em-s42.L-c17-ttc       leaves 3.23 1.75 1.42 1.51 1.77 1.16 0.98 0.79 1.09 0.85 0.74 0.60 0.59 0.61 0.83 1.02 3.31
+ROW em-s43.L-c17-ttc       | x264 superfast film crf23 B3, gen 2 (lossless > crf17 B0 > this) | 1344x768 n=243 off=0 | whole  | median  1.061 | join(17k..17k+4)  1.00 | rest  1.14 | chunk step(17k-1>17k)  1.32 | late(17k+9..15, no latent start)  1.16 | peak phase  8  1.37 | lat4  1.21 other  1.07
+HEAD em-s43.L-c17-ttc       d[0..3] whole 1.602 1.653 1.435 0.848
+PROF em-s43.L-c17-ttc       whole  1.10 0.90 1.05 0.85 1.12 0.90 0.85 1.01 1.37 1.16 1.20 1.22 1.24 1.10 1.09 1.18 1.32
+ROW em-s43.L-c17-ttc       | x264 superfast film crf23 B3, gen 2 (lossless > crf17 B0 > this) | 1344x768 n=243 off=0 | sign   | median  0.133 | join(17k..17k+4)  2.06 | rest  1.07 | chunk step(17k-1>17k)  3.61 | late(17k+9..15, no latent start)  0.75 | peak phase 16  3.61 | lat4  1.80 other  1.23
+PROF em-s43.L-c17-ttc       sign   3.06 1.85 1.54 1.68 2.18 1.10 0.90 0.79 1.13 0.63 0.80 0.58 0.85 0.53 0.82 1.12 3.61
+ROW em-s43.L-c17-ttc       | x264 superfast film crf23 B3, gen 2 (lossless > crf17 B0 > this) | 1344x768 n=243 off=0 | leaves | median  0.092 | join(17k..17k+4)  2.04 | rest  1.06 | chunk step(17k-1>17k)  3.11 | late(17k+9..15, no latent start)  0.78 | peak phase 16  3.11 | lat4  1.60 other  1.27
+PROF em-s43.L-c17-ttc       leaves 2.62 1.85 1.78 1.86 2.11 1.27 1.01 0.90 1.05 0.75 0.87 0.66 0.66 0.54 0.72 1.14 3.11
+ROW em-s44.L-c17-ttc       | x264 superfast film crf23 B3, gen 2 (lossless > crf17 B0 > this) | 1344x768 n=243 off=0 | whole  | median  1.022 | join(17k..17k+4)  1.03 | rest  1.04 | chunk step(17k-1>17k)  1.02 | late(17k+9..15, no latent start)  1.06 | peak phase  8  1.30 | lat4  1.17 other  1.00
+HEAD em-s44.L-c17-ttc       d[0..3] whole 1.414 2.090 0.741 0.879
+PROF em-s44.L-c17-ttc       whole  1.10 1.01 1.16 0.86 1.04 0.81 0.90 0.91 1.30 0.97 1.07 1.20 1.22 1.08 1.05 0.97 1.02
+ROW em-s44.L-c17-ttc       | x264 superfast film crf23 B3, gen 2 (lossless > crf17 B0 > this) | 1344x768 n=243 off=0 | sign   | median  0.125 | join(17k..17k+4)  2.33 | rest  1.06 | chunk step(17k-1>17k)  3.48 | late(17k+9..15, no latent start)  0.72 | peak phase 16  3.48 | lat4  1.86 other  1.30
+PROF em-s44.L-c17-ttc       sign   3.06 2.19 1.95 1.90 2.55 1.26 0.90 0.83 1.10 0.65 0.64 0.53 0.79 0.53 0.72 1.26 3.48
+ROW em-s44.L-c17-ttc       | x264 superfast film crf23 B3, gen 2 (lossless > crf17 B0 > this) | 1344x768 n=243 off=0 | leaves | median  0.089 | join(17k..17k+4)  2.13 | rest  0.95 | chunk step(17k-1>17k)  2.68 | late(17k+9..15, no latent start)  0.72 | peak phase 16  2.68 | lat4  1.49 other  1.24
+PROF em-s44.L-c17-ttc       leaves 2.48 1.89 2.07 2.06 2.16 1.28 0.99 0.80 0.84 0.72 0.59 0.55 0.52 0.51 0.69 1.26 2.68
+ROW hfs448.L               | lossless x264 mkv 448x256, gen 0 | 448x256 n=124 off=0 | whole  | median  2.054 | join(17k..17k+4)  1.34 | rest  1.03 | chunk step(17k-1>17k)  2.00 | late(17k+9..15, no latent start)  0.89 | peak phase 16  2.00 | lat4  1.58 other  0.99
+HEAD hfs448.L               d[0..3] whole 5.092 3.834 3.584 3.236
+PROF hfs448.L               whole  1.92 1.17 1.06 0.98 1.62 0.76 0.72 0.74 1.42 0.82 0.83 0.85 1.36 0.77 0.91 1.13 2.00
+ROW hfs448.L               | lossless x264 mkv 448x256, gen 0 | 448x256 n=124 off=0 | sign   | median  1.912 | join(17k..17k+4)  1.80 | rest  1.28 | chunk step(17k-1>17k)  2.50 | late(17k+9..15, no latent start)  0.96 | peak phase  0  2.93 | lat4  2.37 other  1.15
+PROF hfs448.L               sign   2.93 1.24 1.24 1.23 2.47 0.95 0.96 0.97 2.09 0.96 0.96 0.98 2.02 0.94 0.97 0.97 2.50
+ROW hfs448.L               | lossless x264 mkv 448x256, gen 0 | 448x256 n=124 off=0 | leaves | median  1.140 | join(17k..17k+4)  1.82 | rest  1.25 | chunk step(17k-1>17k)  2.45 | late(17k+9..15, no latent start)  0.94 | peak phase  0  2.77 | lat4  2.26 other  1.16
+PROF hfs448.L               leaves 2.77 1.41 1.31 1.31 2.43 0.97 0.92 0.97 2.05 0.95 0.93 0.97 1.84 0.92 0.92 0.98 2.45
+ROW hfs448.L-ttc           | x264 superfast film crf23 B3, gen 1 (from lossless) | 448x256 n=124 off=0 | whole  | median  1.434 | join(17k..17k+4)  1.45 | rest  0.98 | chunk step(17k-1>17k)  2.13 | late(17k+9..15, no latent start)  0.89 | peak phase 16  2.13 | lat4  1.41 other  1.03
+HEAD hfs448.L-ttc           d[0..3] whole 3.374 3.231 3.034 2.680
+PROF hfs448.L-ttc           whole  1.84 1.35 1.23 1.25 1.63 0.66 0.64 0.71 1.12 0.78 0.81 0.85 1.08 0.70 0.92 1.29 2.13
+ROW hfs448.L-ttc           | x264 superfast film crf23 B3, gen 1 (from lossless) | 448x256 n=124 off=0 | sign   | median  0.871 | join(17k..17k+4)  2.77 | rest  1.13 | chunk step(17k-1>17k)  3.86 | late(17k+9..15, no latent start)  0.57 | peak phase  0  4.24 | lat4  3.09 other  1.17
+PROF hfs448.L-ttc           sign   4.24 1.59 1.83 2.36 4.07 0.46 0.58 0.85 2.29 0.57 0.43 0.68 1.93 0.51 0.47 0.74 3.86
+ROW hfs448.L-ttc           | x264 superfast film crf23 B3, gen 1 (from lossless) | 448x256 n=124 off=0 | leaves | median  0.396 | join(17k..17k+4)  3.02 | rest  1.02 | chunk step(17k-1>17k)  2.93 | late(17k+9..15, no latent start)  0.73 | peak phase  4  4.00 | lat4  2.23 other  1.42
+PROF hfs448.L-ttc           leaves 2.85 2.67 2.66 3.08 4.00 0.87 0.62 0.97 1.41 0.77 0.75 0.76 0.95 0.57 0.56 0.97 2.93
+ROW hfs448.L-c17           | x264 veryfast crf17 B0, gen 1 (from lossless) | 448x256 n=124 off=0 | whole  | median  1.702 | join(17k..17k+4)  1.38 | rest  0.99 | chunk step(17k-1>17k)  2.15 | late(17k+9..15, no latent start)  0.84 | peak phase 16  2.15 | lat4  1.47 other  1.00
+HEAD hfs448.L-c17           d[0..3] whole 3.884 3.547 3.264 2.855
+PROF hfs448.L-c17           whole  1.81 1.25 1.16 1.10 1.64 0.79 0.71 0.69 1.27 0.79 0.78 0.80 1.17 0.70 0.86 1.11 2.15
+ROW hfs448.L-c17           | x264 veryfast crf17 B0, gen 1 (from lossless) | 448x256 n=124 off=0 | sign   | median  1.424 | join(17k..17k+4)  1.99 | rest  1.18 | chunk step(17k-1>17k)  2.90 | late(17k+9..15, no latent start)  0.77 | peak phase  0  2.94 | lat4  2.40 other  1.12
+PROF hfs448.L-c17           sign   2.94 1.37 1.44 1.47 2.88 0.98 0.85 0.85 2.01 0.81 0.78 0.82 1.86 0.73 0.74 0.72 2.90
+ROW hfs448.L-c17           | x264 veryfast crf17 B0, gen 1 (from lossless) | 448x256 n=124 off=0 | leaves | median  0.870 | join(17k..17k+4)  1.90 | rest  0.91 | chunk step(17k-1>17k)  2.47 | late(17k+9..15, no latent start)  0.54 | peak phase  4  2.69 | lat4  1.86 other  1.00
+PROF hfs448.L-c17           leaves 2.15 1.52 1.60 1.66 2.69 1.08 0.82 0.60 1.55 0.67 0.61 0.62 1.19 0.46 0.43 0.47 2.47
+ROW hfs448.L-c17-ttc       | x264 superfast film crf23 B3, gen 2 (lossless > crf17 B0 > this) | 448x256 n=124 off=0 | whole  | median  1.527 | join(17k..17k+4)  1.35 | rest  0.96 | chunk step(17k-1>17k)  1.89 | late(17k+9..15, no latent start)  0.87 | peak phase 16  1.89 | lat4  1.28 other  1.01
+HEAD hfs448.L-c17-ttc       d[0..3] whole 3.368 3.423 3.230 2.848
+PROF hfs448.L-c17-ttc       whole  1.62 1.25 1.12 1.21 1.57 0.85 0.75 0.71 1.05 0.82 0.81 0.79 0.95 0.72 0.91 1.18 1.89
+ROW hfs448.L-c17-ttc       | x264 superfast film crf23 B3, gen 2 (lossless > crf17 B0 > this) | 448x256 n=124 off=0 | sign   | median  1.184 | join(17k..17k+4)  1.93 | rest  0.91 | chunk step(17k-1>17k)  2.43 | late(17k+9..15, no latent start)  0.56 | peak phase  4  2.94 | lat4  2.00 other  0.97
+PROF hfs448.L-c17-ttc       sign   2.56 1.23 1.24 1.86 2.94 1.08 0.86 0.55 1.48 0.71 0.61 0.51 1.17 0.53 0.50 0.48 2.43
+ROW hfs448.L-c17-ttc       | x264 superfast film crf23 B3, gen 2 (lossless > crf17 B0 > this) | 448x256 n=124 off=0 | leaves | median  0.526 | join(17k..17k+4)  2.34 | rest  0.93 | chunk step(17k-1>17k)  1.64 | late(17k+9..15, no latent start)  0.69 | peak phase  4  3.51 | lat4  1.63 other  1.25
+PROF hfs448.L-c17-ttc       leaves 1.67 2.03 2.02 2.67 3.51 1.57 1.38 0.91 1.10 0.94 0.79 0.54 0.57 0.75 0.50 0.63 1.64
+ROW hf-s44.ttc-th1         | x264 superfast film crf23 B3 threads 1, gen 2 (after crf17 B0) | 1344x768 n=244 off=1 | whole  | median  0.746 | join(17k..17k+4)  1.21 | rest  1.54 | chunk step(17k-1>17k)  1.03 | late(17k+9..15, no latent start)  1.38 | peak phase  6  2.11 | lat4  1.62 other  1.39
+HEAD hf-s44.ttc-th1         d[0..3] whole 0.068 2.314 0.162 3.215
+PROF hf-s44.ttc-th1         whole  1.14 0.94 1.18 1.06 1.77 1.77 2.11 1.76 1.94 1.93 1.73 1.55 1.64 1.15 0.96 0.95 1.03
+ROW hf-s44.ttc-th1         | x264 superfast film crf23 B3 threads 1, gen 2 (after crf17 B0) | 1344x768 n=244 off=1 | sign   | median  0.077 | join(17k..17k+4)  1.99 | rest  1.01 | chunk step(17k-1>17k)  1.88 | late(17k+9..15, no latent start)  0.77 | peak phase  4  2.53 | lat4  1.73 other  1.17
+PROF hf-s44.ttc-th1         sign   1.83 1.23 2.30 2.13 2.53 1.20 0.86 0.99 1.59 1.03 0.62 0.62 1.02 0.75 0.77 0.80 1.88
+ROW hf-s44.ttc-th1         | x264 superfast film crf23 B3 threads 1, gen 2 (after crf17 B0) | 1344x768 n=244 off=1 | leaves | median  0.065 | join(17k..17k+4)  2.14 | rest  1.59 | chunk step(17k-1>17k)  1.75 | late(17k+9..15, no latent start)  1.33 | peak phase  3  2.72 | lat4  1.99 other  1.68
+PROF hf-s44.ttc-th1         leaves 1.55 1.64 2.32 2.72 2.51 1.29 1.90 2.26 2.05 1.09 1.47 2.42 1.88 0.94 1.21 0.83 1.75
+ROW hf-s44.ttc-drop1       | x264 superfast film crf23 B3, gen 2, first frame dropped | 1344x768 n=242 off=0 | whole  | median  0.744 | join(17k..17k+4)  1.33 | rest  1.49 | chunk step(17k-1>17k)  1.14 | late(17k+9..15, no latent start)  1.32 | peak phase  5  2.07 | lat4  1.44 other  1.44
+HEAD hf-s44.ttc-drop1       d[0..3] whole 0.176 3.301 3.381 3.243
+PROF hf-s44.ttc-drop1       whole  0.94 1.18 1.06 1.78 1.78 2.07 1.81 1.94 1.93 1.74 1.56 1.64 1.15 0.97 0.95 1.04 1.14
+ROW hf-s44.ttc-drop1       | x264 superfast film crf23 B3, gen 2, first frame dropped | 1344x768 n=242 off=0 | sign   | median  0.079 | join(17k..17k+4)  1.83 | rest  1.03 | chunk step(17k-1>17k)  1.74 | late(17k+9..15, no latent start)  0.92 | peak phase  3  2.52 | lat4  1.02 other  1.33
+PROF hf-s44.ttc-drop1       sign   1.12 2.22 2.07 2.52 1.22 0.82 0.93 1.54 0.96 0.58 0.62 1.01 0.80 0.74 0.77 1.78 1.74
+ROW hf-s44.ttc-drop1       | x264 superfast film crf23 B3, gen 2, first frame dropped | 1344x768 n=242 off=0 | leaves | median  0.066 | join(17k..17k+4)  2.04 | rest  1.41 | chunk step(17k-1>17k)  1.45 | late(17k+9..15, no latent start)  1.60 | peak phase  2  2.62 | lat4  1.22 other  1.70
+PROF hf-s44.ttc-drop1       leaves 1.51 2.23 2.62 2.51 1.31 0.77 0.91 2.02 1.08 1.48 2.47 1.88 0.97 1.21 0.81 1.74 1.45
+ROW lx-s44.ttc-drop1       | x264 superfast film crf23 B3, gen 2, first frame dropped | 1344x768 n=242 off=0 | whole  | median  0.675 | join(17k..17k+4)  1.63 | rest  1.54 | chunk step(17k-1>17k)  1.73 | late(17k+9..15, no latent start)  1.52 | peak phase  1  2.24 | lat4  1.33 other  1.64
+HEAD lx-s44.ttc-drop1       d[0..3] whole 0.240 3.688 3.511 2.960
+PROF lx-s44.ttc-drop1       whole  1.50 2.24 1.33 1.84 1.24 1.67 1.41 2.02 1.40 1.86 1.55 1.53 1.19 1.37 1.13 1.67 1.73
+ROW lx-s44.ttc-drop1       | x264 superfast film crf23 B3, gen 2, first frame dropped | 1344x768 n=242 off=0 | sign   | median  0.078 | join(17k..17k+4)  2.13 | rest  1.00 | chunk step(17k-1>17k)  2.02 | late(17k+9..15, no latent start)  0.92 | peak phase  3  2.93 | lat4  1.12 other  1.39
+PROF lx-s44.ttc-drop1       sign   1.64 2.22 2.34 2.93 1.52 1.20 0.79 1.09 0.69 0.63 0.56 0.78 0.66 0.60 0.79 2.16 2.02
+ROW lx-s44.ttc-drop1       | x264 superfast film crf23 B3, gen 2, first frame dropped | 1344x768 n=242 off=0 | leaves | median  0.056 | join(17k..17k+4)  2.52 | rest  1.03 | chunk step(17k-1>17k)  2.06 | late(17k+9..15, no latent start)  0.89 | peak phase  2  3.28 | lat4  1.29 other  1.52
+PROF lx-s44.ttc-drop1       leaves 2.07 2.42 3.28 3.19 1.60 1.44 0.95 1.15 0.85 0.73 0.55 0.65 0.64 0.65 0.81 1.93 2.06

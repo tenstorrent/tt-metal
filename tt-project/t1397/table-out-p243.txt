@@ -1,0 +1,154 @@
+== every clip: join ratio / chunk-start ratio (median frame change in grey levels) per window
+CLIP ttc-s42            n=243 off=0 | sign 0.95 / 1.00 (med 1.339, step 1.340 gl) | leaves 1.06 / 1.38 (med 0.621, step 0.856 gl) | whole 1.46 / 1.58 (med 1.577, step 2.494 gl)
+CLIP ttc-s43            n=243 off=0 | sign 0.98 / 1.13 (med 0.791, step 0.894 gl) | leaves 1.22 / 1.74 (med 0.370, step 0.644 gl) | whole 1.13 / 1.32 (med 1.227, step 1.616 gl)
+CLIP ttc-s44            n=243 off=0 | sign 1.56 / 1.96 (med 0.122, step 0.238 gl) | leaves 1.52 / 2.49 (med 0.094, step 0.234 gl) | whole 1.40 / 1.37 (med 0.939, step 1.291 gl)
+CLIP ttc-s42.gen2       n=243 off=0 | sign 0.91 / 0.97 (med 1.342, step 1.301 gl) | leaves 1.02 / 1.33 (med 0.611, step 0.811 gl) | whole 1.44 / 1.55 (med 1.575, step 2.439 gl)
+CLIP ttc-s43.gen2       n=243 off=0 | sign 0.94 / 1.09 (med 0.783, step 0.856 gl) | leaves 1.14 / 1.60 (med 0.360, step 0.577 gl) | whole 1.10 / 1.26 (med 1.237, step 1.558 gl)
+CLIP ttc-s44.gen2       n=243 off=0 | sign 1.49 / 1.42 (med 0.094, step 0.133 gl) | leaves 1.37 / 1.92 (med 0.076, step 0.146 gl) | whole 1.44 / 1.36 (med 0.884, step 1.206 gl)
+CLIP hf-s42             n=244 off=1 | sign 1.91 / 3.29 (med 0.144, step 0.474 gl) | leaves 1.97 / 2.85 (med 0.128, step 0.364 gl) | whole 1.92 / 2.18 (med 0.629, step 1.373 gl)
+CLIP hf-s43             n=244 off=1 | sign 1.87 / 3.15 (med 0.148, step 0.466 gl) | leaves 2.09 / 3.19 (med 0.103, step 0.328 gl) | whole 1.23 / 1.41 (med 0.843, step 1.187 gl)
+CLIP hf-s44             n=244 off=1 | sign 1.93 / 3.23 (med 0.143, step 0.463 gl) | leaves 2.18 / 3.20 (med 0.111, step 0.356 gl) | whole 1.17 / 1.18 (med 0.840, step 0.990 gl)
+CLIP lx-s42             n=244 off=1 | sign 0.92 / 1.28 (med 1.772, step 2.266 gl) | leaves 1.12 / 1.59 (med 0.670, step 1.068 gl) | whole 1.78 / 1.64 (med 1.191, step 1.949 gl)
+CLIP lx-s43             n=244 off=1 | sign 1.90 / 2.96 (med 0.160, step 0.473 gl) | leaves 1.98 / 2.99 (med 0.116, step 0.345 gl) | whole 1.39 / 1.78 (med 0.903, step 1.612 gl)
+CLIP lx-s44             n=244 off=1 | sign 1.88 / 3.37 (med 0.146, step 0.493 gl) | leaves 1.96 / 2.96 (med 0.115, step 0.339 gl) | whole 1.65 / 1.82 (med 0.744, step 1.352 gl)
+CLIP hf-s42.ttc         n=244 off=1 | sign 1.92 / 1.90 (med 0.079, step 0.150 gl) | leaves 2.50 / 2.13 (med 0.062, step 0.131 gl) | whole 1.99 / 2.06 (med 0.570, step 1.174 gl)
+CLIP hf-s43.ttc         n=244 off=1 | sign 1.88 / 1.80 (med 0.080, step 0.144 gl) | leaves 1.94 / 1.47 (med 0.058, step 0.086 gl) | whole 1.20 / 1.23 (med 0.792, step 0.975 gl)
+CLIP hf-s44.ttc         n=244 off=1 | sign 1.99 / 1.88 (med 0.077, step 0.145 gl) | leaves 2.14 / 1.75 (med 0.065, step 0.114 gl) | whole 1.21 / 1.04 (med 0.746, step 0.772 gl)
+CLIP lx-s42.ttc         n=244 off=1 | sign 0.91 / 1.14 (med 1.743, step 1.991 gl) | leaves 1.05 / 1.28 (med 0.637, step 0.817 gl) | whole 1.76 / 1.47 (med 1.166, step 1.712 gl)
+CLIP lx-s43.ttc         n=244 off=1 | sign 2.28 / 1.87 (med 0.078, step 0.146 gl) | leaves 2.23 / 1.51 (med 0.067, step 0.101 gl) | whole 1.47 / 1.69 (med 0.804, step 1.363 gl)
+CLIP lx-s44.ttc         n=244 off=1 | sign 2.26 / 2.25 (med 0.077, step 0.173 gl) | leaves 2.36 / 1.80 (med 0.062, step 0.111 gl) | whole 1.70 / 1.64 (med 0.685, step 1.124 gl)
+CLIP em-s42.L           n=243 off=0 | sign 1.49 / 2.03 (med 0.577, step 1.171 gl) | leaves 1.64 / 2.43 (med 0.410, step 0.995 gl) | whole 0.99 / 1.22 (med 1.259, step 1.541 gl)
+CLIP em-s43.L           n=243 off=0 | sign 1.49 / 2.07 (med 0.580, step 1.201 gl) | leaves 1.64 / 2.33 (med 0.413, step 0.961 gl) | whole 1.04 / 1.38 (med 1.224, step 1.689 gl)
+CLIP em-s44.L           n=243 off=0 | sign 1.48 / 1.96 (med 0.591, step 1.158 gl) | leaves 1.63 / 2.29 (med 0.417, step 0.954 gl) | whole 1.05 / 1.19 (med 1.194, step 1.417 gl)
+CLIP em-s42.L-ttc       n=243 off=0 | sign 2.10 / 3.82 (med 0.126, step 0.481 gl) | leaves 2.08 / 3.68 (med 0.086, step 0.317 gl) | whole 0.98 / 1.14 (med 1.044, step 1.194 gl)
+CLIP em-s43.L-ttc       n=243 off=0 | sign 2.07 / 3.92 (med 0.130, step 0.508 gl) | leaves 1.84 / 2.89 (med 0.095, step 0.274 gl) | whole 0.99 / 1.31 (med 1.046, step 1.371 gl)
+CLIP em-s44.L-ttc       n=243 off=0 | sign 2.12 / 3.58 (med 0.130, step 0.465 gl) | leaves 1.89 / 2.89 (med 0.086, step 0.248 gl) | whole 1.01 / 1.02 (med 1.013, step 1.032 gl)
+CLIP em-s42.L-c17       n=243 off=0 | sign 2.27 / 5.08 (med 0.203, step 1.033 gl) | leaves 2.61 / 5.81 (med 0.135, step 0.783 gl) | whole 1.00 / 1.34 (med 1.174, step 1.576 gl)
+CLIP em-s43.L-c17       n=243 off=0 | sign 2.32 / 5.14 (med 0.205, step 1.053 gl) | leaves 2.63 / 5.10 (med 0.139, step 0.707 gl) | whole 1.04 / 1.52 (med 1.141, step 1.731 gl)
+CLIP em-s44.L-c17       n=243 off=0 | sign 2.27 / 4.59 (med 0.206, step 0.948 gl) | leaves 2.32 / 4.25 (med 0.144, step 0.612 gl) | whole 1.04 / 1.21 (med 1.118, step 1.353 gl)
+CLIP em-s42.L-c17-ttc   n=243 off=0 | sign 2.04 / 3.69 (med 0.121, step 0.448 gl) | leaves 1.94 / 3.31 (med 0.091, step 0.300 gl) | whole 0.98 / 1.15 (med 1.055, step 1.212 gl)
+CLIP em-s43.L-c17-ttc   n=243 off=0 | sign 2.06 / 3.61 (med 0.133, step 0.480 gl) | leaves 2.04 / 3.11 (med 0.092, step 0.287 gl) | whole 1.00 / 1.32 (med 1.061, step 1.399 gl)
+CLIP em-s44.L-c17-ttc   n=243 off=0 | sign 2.33 / 3.48 (med 0.125, step 0.434 gl) | leaves 2.13 / 2.68 (med 0.089, step 0.238 gl) | whole 1.03 / 1.02 (med 1.022, step 1.037 gl)
+CLIP hfs448.L           n=124 off=0 | sign 1.80 / 2.50 (med 1.912, step 4.776 gl) | leaves 1.82 / 2.45 (med 1.140, step 2.789 gl) | whole 1.34 / 2.00 (med 2.054, step 4.118 gl)
+CLIP hfs448.L-ttc       n=124 off=0 | sign 2.77 / 3.86 (med 0.871, step 3.362 gl) | leaves 3.02 / 2.93 (med 0.396, step 1.161 gl) | whole 1.45 / 2.13 (med 1.434, step 3.048 gl)
+CLIP hfs448.L-c17       n=124 off=0 | sign 1.99 / 2.90 (med 1.424, step 4.124 gl) | leaves 1.90 / 2.47 (med 0.870, step 2.151 gl) | whole 1.38 / 2.15 (med 1.702, step 3.653 gl)
+CLIP hfs448.L-c17-ttc   n=124 off=0 | sign 1.93 / 2.43 (med 1.184, step 2.871 gl) | leaves 2.34 / 1.64 (med 0.526, step 0.864 gl) | whole 1.35 / 1.89 (med 1.527, step 2.889 gl)
+CLIP hf-s44.ttc-th1     n=244 off=1 | sign 1.99 / 1.88 (med 0.077, step 0.145 gl) | leaves 2.14 / 1.75 (med 0.065, step 0.114 gl) | whole 1.21 / 1.03 (med 0.746, step 0.772 gl)
+CLIP hf-s44.ttc-drop1   n=242 off=0 | sign 1.83 / 1.74 (med 0.079, step 0.138 gl) | leaves 2.04 / 1.45 (med 0.066, step 0.095 gl) | whole 1.33 / 1.14 (med 0.744, step 0.849 gl)
+CLIP lx-s44.ttc-drop1   n=242 off=0 | sign 2.13 / 2.02 (med 0.078, step 0.157 gl) | leaves 2.52 / 2.06 (med 0.056, step 0.116 gl) | whole 1.63 / 1.73 (med 0.675, step 1.168 gl)
+CLIP hf-s42.ttc-p243    n=243 off=0 | sign 1.91 / 1.89 (med 0.080, step 0.150 gl) | leaves 2.52 / 2.14 (med 0.061, step 0.131 gl) | whole 1.99 / 2.07 (med 0.568, step 1.174 gl)
+CLIP hf-s43.ttc-p243    n=243 off=0 | sign 1.89 / 1.82 (med 0.079, step 0.144 gl) | leaves 1.95 / 1.48 (med 0.058, step 0.086 gl) | whole 1.22 / 1.25 (med 0.780, step 0.974 gl)
+CLIP hf-s44.ttc-p243    n=243 off=0 | sign 1.95 / 1.79 (med 0.079, step 0.141 gl) | leaves 2.34 / 1.90 (med 0.060, step 0.114 gl) | whole 1.21 / 1.03 (med 0.746, step 0.772 gl)
+CLIP lx-s42.ttc-p243    n=243 off=0 | sign 0.91 / 1.15 (med 1.742, step 1.996 gl) | leaves 1.06 / 1.27 (med 0.632, step 0.800 gl) | whole 1.78 / 1.48 (med 1.157, step 1.711 gl)
+CLIP lx-s43.ttc-p243    n=243 off=0 | sign 2.23 / 1.85 (med 0.082, step 0.151 gl) | leaves 2.14 / 1.58 (med 0.068, step 0.107 gl) | whole 1.49 / 1.71 (med 0.792, step 1.358 gl)
+CLIP lx-s44.ttc-p243    n=243 off=0 | sign 2.29 / 2.20 (med 0.077, step 0.169 gl) | leaves 2.36 / 1.79 (med 0.062, step 0.110 gl) | whole 1.71 / 1.65 (med 0.680, step 1.123 gl)
+CLIP hf-s44.ttc-drop1.m1 n=242 off=-1 | sign 1.92 / 1.78 (med 0.079, step 0.141 gl) | leaves 2.06 / 1.74 (med 0.066, step 0.114 gl) | whole 1.21 / 1.04 (med 0.744, step 0.772 gl)
+CLIP lx-s44.ttc-drop1.m1 n=242 off=-1 | sign 2.22 / 2.16 (med 0.078, step 0.168 gl) | leaves 2.59 / 1.93 (med 0.056, step 0.109 gl) | whole 1.73 / 1.67 (med 0.675, step 1.126 gl)
+
+== rule cells: ours at TT Console's settings (.ttc-p243) against TT Console (as it is; second generation)
+CELL hf s42 sign   vs ttc as-is | NOT counted (med ours 0.080 ttc 1.339) | ttc 0.95 / 1.00 | ours@ttc 1.91 / 1.89 | ours crf17 1.91 / 3.29 | join +102% step +89% | OVER | step gl ttc 1.340 ours@ttc 0.150 crf17 0.474 | plain gl ttc 1.298 ours@ttc 0.060 | med gl ttc 1.339 ours@ttc 0.080
+CELL hf s43 sign   vs ttc as-is | NOT counted (med ours 0.079 ttc 0.791) | ttc 0.98 / 1.13 | ours@ttc 1.89 / 1.82 | ours crf17 1.87 / 3.15 | join +93% step +61% | OVER | step gl ttc 0.894 ours@ttc 0.144 crf17 0.466 | plain gl ttc 0.757 ours@ttc 0.060 | med gl ttc 0.791 ours@ttc 0.079
+CELL hf s44 sign   vs ttc as-is | counts (med ours 0.079 ttc 0.122) | ttc 1.56 / 1.96 | ours@ttc 1.95 / 1.79 | ours crf17 1.93 / 3.23 | join +25% step -8% | within | step gl ttc 0.238 ours@ttc 0.141 crf17 0.463 | plain gl ttc 0.076 ours@ttc 0.059 | med gl ttc 0.122 ours@ttc 0.079
+WINDOW hf sign   vs ttc as-is | seeds counted 1 | over 25% on 0 | cannot say
+CELL hf s42 leaves vs ttc as-is | NOT counted (med ours 0.061 ttc 0.621) | ttc 1.06 / 1.38 | ours@ttc 2.52 / 2.14 | ours crf17 1.97 / 2.85 | join +138% step +55% | OVER | step gl ttc 0.856 ours@ttc 0.131 crf17 0.364 | plain gl ttc 0.703 ours@ttc 0.068 | med gl ttc 0.621 ours@ttc 0.061
+CELL hf s43 leaves vs ttc as-is | NOT counted (med ours 0.058 ttc 0.370) | ttc 1.22 / 1.74 | ours@ttc 1.95 / 1.48 | ours crf17 2.09 / 3.19 | join +60% step -15% | OVER | step gl ttc 0.644 ours@ttc 0.086 crf17 0.328 | plain gl ttc 0.371 ours@ttc 0.044 | med gl ttc 0.370 ours@ttc 0.058
+CELL hf s44 leaves vs ttc as-is | counts (med ours 0.060 ttc 0.094) | ttc 1.52 / 2.49 | ours@ttc 2.34 / 1.90 | ours crf17 2.18 / 3.20 | join +54% step -24% | OVER | step gl ttc 0.234 ours@ttc 0.114 crf17 0.356 | plain gl ttc 0.086 ours@ttc 0.086 | med gl ttc 0.094 ours@ttc 0.060
+WINDOW hf leaves vs ttc as-is | seeds counted 1 | over 25% on 1 | cannot say
+CELL hf s42 auto   vs ttc as-is | counts (12 grid windows) | ttc 1.62 / 3.18 | ours@ttc 1.85 / 2.39 | ours crf17 1.67 / 2.60 | join +14% step -25% | within | step gl ttc 0.528 ours@ttc 0.119 crf17 0.203 | plain gl ttc 0.171 ours@ttc 0.036 | med gl ttc 0.186 ours@ttc 0.047
+CELL hf s43 auto   vs ttc as-is | counts (19 grid windows) | ttc 1.67 / 3.54 | ours@ttc 1.76 / 2.06 | ours crf17 1.67 / 2.82 | join +5% step -42% | within | step gl ttc 0.500 ours@ttc 0.099 crf17 0.191 | plain gl ttc 0.118 ours@ttc 0.034 | med gl ttc 0.138 ours@ttc 0.045
+CELL hf s44 auto   vs ttc as-is | counts (55 grid windows) | ttc 2.52 / 3.82 | ours@ttc 2.10 / 2.00 | ours crf17 1.91 / 2.90 | join -17% step -48% | within | step gl ttc 0.376 ours@ttc 0.159 crf17 0.442 | plain gl ttc 0.112 ours@ttc 0.098 | med gl ttc 0.119 ours@ttc 0.092
+WINDOW hf auto   vs ttc as-is | seeds counted 3 | over 25% on 0 | within
+MODEL hf vs ttc as-is: not ours
+
+CELL hf s42 sign   vs ttc gen2  | NOT counted (med ours 0.080 ttc 1.342) | ttc 0.91 / 0.97 | ours@ttc 1.91 / 1.89 | ours crf17 1.91 / 3.29 | join +109% step +95% | OVER | step gl ttc 1.301 ours@ttc 0.150 crf17 0.474 | plain gl ttc 1.283 ours@ttc 0.060 | med gl ttc 1.342 ours@ttc 0.080
+CELL hf s43 sign   vs ttc gen2  | NOT counted (med ours 0.079 ttc 0.783) | ttc 0.94 / 1.09 | ours@ttc 1.89 / 1.82 | ours crf17 1.87 / 3.15 | join +101% step +67% | OVER | step gl ttc 0.856 ours@ttc 0.144 crf17 0.466 | plain gl ttc 0.769 ours@ttc 0.060 | med gl ttc 0.783 ours@ttc 0.079
+CELL hf s44 sign   vs ttc gen2  | counts (med ours 0.079 ttc 0.094) | ttc 1.49 / 1.42 | ours@ttc 1.95 / 1.79 | ours crf17 1.93 / 3.23 | join +31% step +27% | OVER | step gl ttc 0.133 ours@ttc 0.141 crf17 0.463 | plain gl ttc 0.066 ours@ttc 0.059 | med gl ttc 0.094 ours@ttc 0.079
+WINDOW hf sign   vs ttc gen2  | seeds counted 1 | over 25% on 1 | cannot say
+CELL hf s42 leaves vs ttc gen2  | NOT counted (med ours 0.061 ttc 0.611) | ttc 1.02 / 1.33 | ours@ttc 2.52 / 2.14 | ours crf17 1.97 / 2.85 | join +146% step +61% | OVER | step gl ttc 0.811 ours@ttc 0.131 crf17 0.364 | plain gl ttc 0.690 ours@ttc 0.068 | med gl ttc 0.611 ours@ttc 0.061
+CELL hf s43 leaves vs ttc gen2  | NOT counted (med ours 0.058 ttc 0.360) | ttc 1.14 / 1.60 | ours@ttc 1.95 / 1.48 | ours crf17 2.09 / 3.19 | join +71% step -8% | OVER | step gl ttc 0.577 ours@ttc 0.086 crf17 0.328 | plain gl ttc 0.380 ours@ttc 0.044 | med gl ttc 0.360 ours@ttc 0.058
+CELL hf s44 leaves vs ttc gen2  | counts (med ours 0.060 ttc 0.076) | ttc 1.37 / 1.92 | ours@ttc 2.34 / 1.90 | ours crf17 2.18 / 3.20 | join +71% step -1% | OVER | step gl ttc 0.146 ours@ttc 0.114 crf17 0.356 | plain gl ttc 0.077 ours@ttc 0.086 | med gl ttc 0.076 ours@ttc 0.060
+WINDOW hf leaves vs ttc gen2  | seeds counted 1 | over 25% on 1 | cannot say
+CELL hf s42 auto   vs ttc gen2  | counts (13 grid windows) | ttc 1.53 / 2.59 | ours@ttc 1.87 / 2.39 | ours crf17 1.67 / 2.60 | join +22% step -8% | within | step gl ttc 0.474 ours@ttc 0.118 crf17 0.198 | plain gl ttc 0.173 ours@ttc 0.035 | med gl ttc 0.191 ours@ttc 0.047
+CELL hf s43 auto   vs ttc gen2  | counts (19 grid windows) | ttc 1.63 / 3.11 | ours@ttc 1.76 / 2.06 | ours crf17 1.67 / 2.82 | join +8% step -34% | within | step gl ttc 0.465 ours@ttc 0.099 crf17 0.191 | plain gl ttc 0.126 ours@ttc 0.034 | med gl ttc 0.141 ours@ttc 0.045
+CELL hf s44 auto   vs ttc gen2  | counts (55 grid windows) | ttc 2.36 / 3.34 | ours@ttc 2.10 / 2.00 | ours crf17 1.91 / 2.90 | join -11% step -40% | within | step gl ttc 0.293 ours@ttc 0.159 crf17 0.442 | plain gl ttc 0.102 ours@ttc 0.098 | med gl ttc 0.106 ours@ttc 0.092
+WINDOW hf auto   vs ttc gen2  | seeds counted 3 | over 25% on 0 | within
+MODEL hf vs ttc gen2: not ours
+
+CELL lx s42 sign   vs ttc as-is | NOT counted (med ours 1.742 ttc 1.339) | ttc 0.95 / 1.00 | ours@ttc 0.91 / 1.15 | ours crf17 0.92 / 1.28 | join -4% step +14% | within | step gl ttc 1.340 ours@ttc 1.996 crf17 2.266 | plain gl ttc 1.298 ours@ttc 1.704 | med gl ttc 1.339 ours@ttc 1.742
+CELL lx s43 sign   vs ttc as-is | NOT counted (med ours 0.082 ttc 0.791) | ttc 0.98 / 1.13 | ours@ttc 2.23 / 1.85 | ours crf17 1.90 / 2.96 | join +127% step +64% | OVER | step gl ttc 0.894 ours@ttc 0.151 crf17 0.473 | plain gl ttc 0.757 ours@ttc 0.059 | med gl ttc 0.791 ours@ttc 0.082
+CELL lx s44 sign   vs ttc as-is | counts (med ours 0.077 ttc 0.122) | ttc 1.56 / 1.96 | ours@ttc 2.29 / 2.20 | ours crf17 1.88 / 3.37 | join +47% step +12% | OVER | step gl ttc 0.238 ours@ttc 0.169 crf17 0.493 | plain gl ttc 0.076 ours@ttc 0.051 | med gl ttc 0.122 ours@ttc 0.077
+WINDOW lx sign   vs ttc as-is | seeds counted 1 | over 25% on 1 | cannot say
+CELL lx s42 leaves vs ttc as-is | NOT counted (med ours 0.632 ttc 0.621) | ttc 1.06 / 1.38 | ours@ttc 1.06 / 1.27 | ours crf17 1.12 / 1.59 | join +0% step -8% | within | step gl ttc 0.856 ours@ttc 0.800 crf17 1.068 | plain gl ttc 0.703 ours@ttc 0.664 | med gl ttc 0.621 ours@ttc 0.632
+CELL lx s43 leaves vs ttc as-is | NOT counted (med ours 0.068 ttc 0.370) | ttc 1.22 / 1.74 | ours@ttc 2.14 / 1.58 | ours crf17 1.98 / 2.99 | join +75% step -9% | OVER | step gl ttc 0.644 ours@ttc 0.107 crf17 0.345 | plain gl ttc 0.371 ours@ttc 0.058 | med gl ttc 0.370 ours@ttc 0.068
+CELL lx s44 leaves vs ttc as-is | counts (med ours 0.062 ttc 0.094) | ttc 1.52 / 2.49 | ours@ttc 2.36 / 1.79 | ours crf17 1.96 / 2.96 | join +55% step -28% | OVER | step gl ttc 0.234 ours@ttc 0.110 crf17 0.339 | plain gl ttc 0.086 ours@ttc 0.041 | med gl ttc 0.094 ours@ttc 0.062
+WINDOW lx leaves vs ttc as-is | seeds counted 1 | over 25% on 1 | cannot say
+CELL lx s42 auto   vs ttc as-is | counts (7 grid windows) | ttc 1.96 / 3.64 | ours@ttc 1.63 / 2.78 | ours crf17 1.63 / 3.91 | join -16% step -23% | within | step gl ttc 0.534 ours@ttc 0.465 crf17 0.671 | plain gl ttc 0.145 ours@ttc 0.173 | med gl ttc 0.159 ours@ttc 0.162
+CELL lx s43 auto   vs ttc as-is | counts (19 grid windows) | ttc 1.67 / 3.54 | ours@ttc 2.20 / 3.82 | ours crf17 2.09 / 5.13 | join +32% step +8% | OVER | step gl ttc 0.500 ours@ttc 0.222 crf17 0.437 | plain gl ttc 0.118 ours@ttc 0.040 | med gl ttc 0.138 ours@ttc 0.058
+CELL lx s44 auto   vs ttc as-is | counts (55 grid windows) | ttc 2.52 / 3.82 | ours@ttc 2.32 / 3.29 | ours crf17 2.05 / 3.91 | join -8% step -14% | within | step gl ttc 0.376 ours@ttc 0.238 crf17 0.480 | plain gl ttc 0.112 ours@ttc 0.077 | med gl ttc 0.119 ours@ttc 0.093
+WINDOW lx auto   vs ttc as-is | seeds counted 3 | over 25% on 1 | within
+MODEL lx vs ttc as-is: not ours
+
+CELL lx s42 sign   vs ttc gen2  | NOT counted (med ours 1.742 ttc 1.342) | ttc 0.91 / 0.97 | ours@ttc 0.91 / 1.15 | ours crf17 0.92 / 1.28 | join -0% step +18% | within | step gl ttc 1.301 ours@ttc 1.996 crf17 2.266 | plain gl ttc 1.283 ours@ttc 1.704 | med gl ttc 1.342 ours@ttc 1.742
+CELL lx s43 sign   vs ttc gen2  | NOT counted (med ours 0.082 ttc 0.783) | ttc 0.94 / 1.09 | ours@ttc 2.23 / 1.85 | ours crf17 1.90 / 2.96 | join +137% step +69% | OVER | step gl ttc 0.856 ours@ttc 0.151 crf17 0.473 | plain gl ttc 0.769 ours@ttc 0.059 | med gl ttc 0.783 ours@ttc 0.082
+CELL lx s44 sign   vs ttc gen2  | counts (med ours 0.077 ttc 0.094) | ttc 1.49 / 1.42 | ours@ttc 2.29 / 2.20 | ours crf17 1.88 / 3.37 | join +53% step +55% | OVER | step gl ttc 0.133 ours@ttc 0.169 crf17 0.493 | plain gl ttc 0.066 ours@ttc 0.051 | med gl ttc 0.094 ours@ttc 0.077
+WINDOW lx sign   vs ttc gen2  | seeds counted 1 | over 25% on 1 | cannot say
+CELL lx s42 leaves vs ttc gen2  | NOT counted (med ours 0.632 ttc 0.611) | ttc 1.02 / 1.33 | ours@ttc 1.06 / 1.27 | ours crf17 1.12 / 1.59 | join +4% step -5% | within | step gl ttc 0.811 ours@ttc 0.800 crf17 1.068 | plain gl ttc 0.690 ours@ttc 0.664 | med gl ttc 0.611 ours@ttc 0.632
+CELL lx s43 leaves vs ttc gen2  | NOT counted (med ours 0.068 ttc 0.360) | ttc 1.14 / 1.60 | ours@ttc 2.14 / 1.58 | ours crf17 1.98 / 2.99 | join +88% step -1% | OVER | step gl ttc 0.577 ours@ttc 0.107 crf17 0.345 | plain gl ttc 0.380 ours@ttc 0.058 | med gl ttc 0.360 ours@ttc 0.068
+CELL lx s44 leaves vs ttc gen2  | counts (med ours 0.062 ttc 0.076) | ttc 1.37 / 1.92 | ours@ttc 2.36 / 1.79 | ours crf17 1.96 / 2.96 | join +72% step -7% | OVER | step gl ttc 0.146 ours@ttc 0.110 crf17 0.339 | plain gl ttc 0.077 ours@ttc 0.041 | med gl ttc 0.076 ours@ttc 0.062
+WINDOW lx leaves vs ttc gen2  | seeds counted 1 | over 25% on 1 | cannot say
+CELL lx s42 auto   vs ttc gen2  | counts (7 grid windows) | ttc 1.95 / 3.41 | ours@ttc 1.63 / 2.78 | ours crf17 1.63 / 3.91 | join -16% step -18% | within | step gl ttc 0.485 ours@ttc 0.465 crf17 0.671 | plain gl ttc 0.143 ours@ttc 0.173 | med gl ttc 0.157 ours@ttc 0.162
+CELL lx s43 auto   vs ttc gen2  | counts (19 grid windows) | ttc 1.63 / 3.11 | ours@ttc 2.20 / 3.82 | ours crf17 2.09 / 5.13 | join +35% step +23% | OVER | step gl ttc 0.465 ours@ttc 0.222 crf17 0.437 | plain gl ttc 0.126 ours@ttc 0.040 | med gl ttc 0.141 ours@ttc 0.058
+CELL lx s44 auto   vs ttc gen2  | counts (55 grid windows) | ttc 2.36 / 3.34 | ours@ttc 2.32 / 3.29 | ours crf17 2.05 / 3.91 | join -2% step -1% | within | step gl ttc 0.293 ours@ttc 0.238 crf17 0.480 | plain gl ttc 0.102 ours@ttc 0.077 | med gl ttc 0.106 ours@ttc 0.093
+WINDOW lx auto   vs ttc gen2  | seeds counted 3 | over 25% on 1 | within
+MODEL lx vs ttc gen2: not ours
+
+== encoder-only control (lossless clip through the encoders): join / chunk-start ratio
+CTRL em-s42.L           | sign 1.49 / 2.03 (med 0.577, step 1.171 gl, plain 0.549 gl) | leaves 1.64 / 2.43 (med 0.410, step 0.995 gl, plain 0.377 gl) | whole 0.99 / 1.22 (med 1.259, step 1.541 gl, plain 1.260 gl)
+CTRL em-s42.L-ttc       | sign 2.10 / 3.82 (med 0.126, step 0.481 gl, plain 0.090 gl) | leaves 2.08 / 3.68 (med 0.086, step 0.317 gl, plain 0.064 gl) | whole 0.98 / 1.14 (med 1.044, step 1.194 gl, plain 1.211 gl)
+CTRL em-s42.L-c17       | sign 2.27 / 5.08 (med 0.203, step 1.033 gl, plain 0.115 gl) | leaves 2.61 / 5.81 (med 0.135, step 0.783 gl, plain 0.083 gl) | whole 1.00 / 1.34 (med 1.174, step 1.576 gl, plain 1.245 gl)
+CTRL em-s42.L-c17-ttc   | sign 2.04 / 3.69 (med 0.121, step 0.448 gl, plain 0.091 gl) | leaves 1.94 / 3.31 (med 0.091, step 0.300 gl, plain 0.070 gl) | whole 0.98 / 1.15 (med 1.055, step 1.212 gl, plain 1.220 gl)
+CTRL em-s43.L           | sign 1.49 / 2.07 (med 0.580, step 1.201 gl, plain 0.554 gl) | leaves 1.64 / 2.33 (med 0.413, step 0.961 gl, plain 0.385 gl) | whole 1.04 / 1.38 (med 1.224, step 1.689 gl, plain 1.274 gl)
+CTRL em-s43.L-ttc       | sign 2.07 / 3.92 (med 0.130, step 0.508 gl, plain 0.104 gl) | leaves 1.84 / 2.89 (med 0.095, step 0.274 gl, plain 0.067 gl) | whole 0.99 / 1.31 (med 1.046, step 1.371 gl, plain 1.221 gl)
+CTRL em-s43.L-c17       | sign 2.32 / 5.14 (med 0.205, step 1.053 gl, plain 0.125 gl) | leaves 2.63 / 5.10 (med 0.139, step 0.707 gl, plain 0.083 gl) | whole 1.04 / 1.52 (med 1.141, step 1.731 gl, plain 1.255 gl)
+CTRL em-s43.L-c17-ttc   | sign 2.06 / 3.61 (med 0.133, step 0.480 gl, plain 0.099 gl) | leaves 2.04 / 3.11 (med 0.092, step 0.287 gl, plain 0.072 gl) | whole 1.00 / 1.32 (med 1.061, step 1.399 gl, plain 1.230 gl)
+CTRL em-s44.L           | sign 1.48 / 1.96 (med 0.591, step 1.158 gl, plain 0.563 gl) | leaves 1.63 / 2.29 (med 0.417, step 0.954 gl, plain 0.392 gl) | whole 1.05 / 1.19 (med 1.194, step 1.417 gl, plain 1.153 gl)
+CTRL em-s44.L-ttc       | sign 2.12 / 3.58 (med 0.130, step 0.465 gl, plain 0.091 gl) | leaves 1.89 / 2.89 (med 0.086, step 0.248 gl, plain 0.061 gl) | whole 1.01 / 1.02 (med 1.013, step 1.032 gl, plain 1.072 gl)
+CTRL em-s44.L-c17       | sign 2.27 / 4.59 (med 0.206, step 0.948 gl, plain 0.115 gl) | leaves 2.32 / 4.25 (med 0.144, step 0.612 gl, plain 0.080 gl) | whole 1.04 / 1.21 (med 1.118, step 1.353 gl, plain 1.107 gl)
+CTRL em-s44.L-c17-ttc   | sign 2.33 / 3.48 (med 0.125, step 0.434 gl, plain 0.090 gl) | leaves 2.13 / 2.68 (med 0.089, step 0.238 gl, plain 0.064 gl) | whole 1.03 / 1.02 (med 1.022, step 1.037 gl, plain 1.080 gl)
+CTRL hfs448.L           | sign 1.80 / 2.50 (med 1.912, step 4.776 gl, plain 1.844 gl) | leaves 1.82 / 2.45 (med 1.140, step 2.789 gl, plain 1.076 gl) | whole 1.34 / 2.00 (med 2.054, step 4.118 gl, plain 1.819 gl)
+CTRL hfs448.L-ttc       | sign 2.77 / 3.86 (med 0.871, step 3.362 gl, plain 0.496 gl) | leaves 3.02 / 2.93 (med 0.396, step 1.161 gl, plain 0.289 gl) | whole 1.45 / 2.13 (med 1.434, step 3.048 gl, plain 1.278 gl)
+CTRL hfs448.L-c17       | sign 1.99 / 2.90 (med 1.424, step 4.124 gl, plain 1.092 gl) | leaves 1.90 / 2.47 (med 0.870, step 2.151 gl, plain 0.473 gl) | whole 1.38 / 2.15 (med 1.702, step 3.653 gl, plain 1.430 gl)
+CTRL hfs448.L-c17-ttc   | sign 1.93 / 2.43 (med 1.184, step 2.871 gl, plain 0.659 gl) | leaves 2.34 / 1.64 (med 0.526, step 0.864 gl, plain 0.364 gl) | whole 1.35 / 1.89 (med 1.527, step 2.889 gl, plain 1.333 gl)
+
+== second views
+VIEW hf-s44.ttc         | sign 1.99 / 1.88 (med 0.077) | leaves 2.14 / 1.75 (med 0.065) | whole 1.21 / 1.04 (med 0.746)
+VIEW hf-s44.ttc-th1     | sign 1.99 / 1.88 (med 0.077) | leaves 2.14 / 1.75 (med 0.065) | whole 1.21 / 1.03 (med 0.746)
+VIEW hf-s44.ttc-p243    | sign 1.95 / 1.79 (med 0.079) | leaves 2.34 / 1.90 (med 0.060) | whole 1.21 / 1.03 (med 0.746)
+VIEW hf-s44.ttc-drop1.m1 | sign 1.92 / 1.78 (med 0.079) | leaves 2.06 / 1.74 (med 0.066) | whole 1.21 / 1.04 (med 0.744)
+VIEW hf-s44.ttc-drop1   | sign 1.83 / 1.74 (med 0.079) | leaves 2.04 / 1.45 (med 0.066) | whole 1.33 / 1.14 (med 0.744)
+VIEW lx-s44.ttc         | sign 2.26 / 2.25 (med 0.077) | leaves 2.36 / 1.80 (med 0.062) | whole 1.70 / 1.64 (med 0.685)
+VIEW lx-s44.ttc-p243    | sign 2.29 / 2.20 (med 0.077) | leaves 2.36 / 1.79 (med 0.062) | whole 1.71 / 1.65 (med 0.680)
+VIEW lx-s44.ttc-drop1.m1 | sign 2.22 / 2.16 (med 0.078) | leaves 2.59 / 1.93 (med 0.056) | whole 1.73 / 1.67 (med 0.675)
+VIEW lx-s44.ttc-drop1   | sign 2.13 / 2.02 (med 0.078) | leaves 2.52 / 2.06 (med 0.056) | whole 1.63 / 1.73 (med 0.675)
+VIEW hf-s42.ttc         | sign 1.92 / 1.90 (med 0.079) | leaves 2.50 / 2.13 (med 0.062) | whole 1.99 / 2.06 (med 0.570)
+VIEW hf-s42.ttc-p243    | sign 1.91 / 1.89 (med 0.080) | leaves 2.52 / 2.14 (med 0.061) | whole 1.99 / 2.07 (med 0.568)
+VIEW hf-s43.ttc         | sign 1.88 / 1.80 (med 0.080) | leaves 1.94 / 1.47 (med 0.058) | whole 1.20 / 1.23 (med 0.792)
+VIEW hf-s43.ttc-p243    | sign 1.89 / 1.82 (med 0.079) | leaves 1.95 / 1.48 (med 0.058) | whole 1.22 / 1.25 (med 0.780)
+VIEW lx-s42.ttc         | sign 0.91 / 1.14 (med 1.743) | leaves 1.05 / 1.28 (med 0.637) | whole 1.76 / 1.47 (med 1.166)
+VIEW lx-s42.ttc-p243    | sign 0.91 / 1.15 (med 1.742) | leaves 1.06 / 1.27 (med 0.632) | whole 1.78 / 1.48 (med 1.157)
+VIEW lx-s43.ttc         | sign 2.28 / 1.87 (med 0.078) | leaves 2.23 / 1.51 (med 0.067) | whole 1.47 / 1.69 (med 0.804)
+VIEW lx-s43.ttc-p243    | sign 2.23 / 1.85 (med 0.082) | leaves 2.14 / 1.58 (med 0.068) | whole 1.49 / 1.71 (med 0.792)
+
+== 17-phase profile, sign window (phase 16 = chunk step, 0..4 = fade)
+PROF ttc-s44            1.53 1.27 1.60 1.55 1.87 1.48 1.27 1.07 1.02 0.69 0.58 0.47 0.48 0.40 0.47 1.13 1.96
+PROF ttc-s44.gen2       1.49 1.33 1.57 1.35 1.74 1.64 1.31 1.09 1.10 0.90 0.76 0.52 0.56 0.59 0.59 0.88 1.42
+PROF hf-s44             2.51 1.24 1.64 1.59 2.74 1.00 0.82 0.77 1.51 0.87 0.73 0.69 1.07 0.57 0.62 0.60 3.23
+PROF hf-s44.ttc         1.83 1.23 2.30 2.13 2.53 1.20 0.86 0.99 1.59 1.03 0.62 0.62 1.02 0.76 0.77 0.80 1.88
+PROF hf-s44.ttc-p243    1.84 1.19 2.19 2.10 2.44 1.17 0.83 0.96 1.54 0.99 0.60 0.62 0.96 0.80 0.77 0.77 1.79
+PROF lx-s44             2.07 1.37 1.63 1.72 2.69 1.31 0.93 0.91 1.29 0.71 0.67 0.59 0.75 0.52 0.48 0.44 3.37
+PROF lx-s44.ttc         2.06 1.70 2.12 2.52 2.94 1.55 1.28 0.85 1.10 0.69 0.66 0.61 0.77 0.66 0.62 0.79 2.25
+PROF lx-s44.ttc-p243    2.04 1.70 2.21 2.57 2.98 1.57 1.32 0.84 1.05 0.70 0.66 0.60 0.77 0.66 0.64 0.76 2.20
+PROF em-s44.L           2.28 1.25 1.07 1.07 1.75 0.99 0.99 0.96 1.53 0.96 0.97 0.95 1.39 0.94 0.95 0.94 1.96
+PROF em-s44.L-ttc       3.69 2.00 1.36 1.56 1.96 1.06 0.94 0.84 1.00 0.65 0.59 0.54 0.73 0.51 0.73 1.20 3.58
+PROF em-s44.L-c17       3.39 2.19 1.21 1.45 3.17 1.18 0.87 0.84 1.68 0.69 0.66 0.59 1.04 0.48 0.45 0.48 4.59
+PROF em-s44.L-c17-ttc   3.06 2.19 1.95 1.90 2.55 1.26 0.90 0.83 1.10 0.65 0.65 0.53 0.79 0.53 0.72 1.26 3.48

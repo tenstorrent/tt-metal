@@ -1,0 +1,9 @@
+# label | OFF | path | W H (raw yuv only) | export (encoder, crf, B-frames, generation)
+hf-s42.ttc-p243 | 0 | /home/smarton/fasth3/data/t1397/enc/hf-s42.ttc-p243.mp4 | | x264 superfast film crf23 B3, gen 2 (after crf17 B0), 243 frames passed through
+hf-s43.ttc-p243 | 0 | /home/smarton/fasth3/data/t1397/enc/hf-s43.ttc-p243.mp4 | | x264 superfast film crf23 B3, gen 2 (after crf17 B0), 243 frames passed through
+hf-s44.ttc-p243 | 0 | /home/smarton/fasth3/data/t1397/enc/hf-s44.ttc-p243.mp4 | | x264 superfast film crf23 B3, gen 2 (after crf17 B0), 243 frames passed through
+lx-s42.ttc-p243 | 0 | /home/smarton/fasth3/data/t1397/enc/lx-s42.ttc-p243.mp4 | | x264 superfast film crf23 B3, gen 2 (after crf17 B0), 243 frames passed through
+lx-s43.ttc-p243 | 0 | /home/smarton/fasth3/data/t1397/enc/lx-s43.ttc-p243.mp4 | | x264 superfast film crf23 B3, gen 2 (after crf17 B0), 243 frames passed through
+lx-s44.ttc-p243 | 0 | /home/smarton/fasth3/data/t1397/enc/lx-s44.ttc-p243.mp4 | | x264 superfast film crf23 B3, gen 2 (after crf17 B0), 243 frames passed through
+hf-s44.ttc-drop1.m1 | -1 | /home/smarton/fasth3/data/t1397/enc/hf-s44.ttc-drop1.mp4 | | x264 superfast film crf23 B3, gen 2, decode frames 1..242 (read with OFF -1)
+lx-s44.ttc-drop1.m1 | -1 | /home/smarton/fasth3/data/t1397/enc/lx-s44.ttc-drop1.mp4 | | x264 superfast film crf23 B3, gen 2, decode frames 1..242 (read with OFF -1)
