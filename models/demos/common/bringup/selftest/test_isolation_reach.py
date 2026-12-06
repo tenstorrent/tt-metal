@@ -100,6 +100,20 @@ def test_a_raise_only_hunk_needs_its_function_reached(sandbox):
     assert res.reused == ["A.1"]  # kept with its hits
 
 
+def test_an_unrun_branch_of_a_reached_function_is_a_note_not_a_failure(sandbox):
+    """F344 (owner 2026-12-06, DeepSeek-V4.1 IQ.1): a changed branch only a non-default setting takes, inside a
+    function the isolation test enters, is reported; the gate passes. A function never entered still fails."""
+    toy(sandbox)
+    edit(sandbox, "def reached(x):\n", "def reached(x):\n    if x < -100:\n        return 0\n")
+    sandbox.git("add", "-A")
+    sandbox.git("commit", "-q", "-m", "branch")
+    edit(sandbox, "        return 0\n", "        return -1\n")
+    led = sandbox.tasks(task("A.1", RUN, paths=[TOY]))
+    res = run_gate(sandbox.spec, led, "A.1")
+    assert res.verdict == "PASS", res.summary()
+    assert any("note:" in ln and "branch not run" in ln for ln in res.lines), res.summary()
+
+
 def test_a_gate_with_no_isolation_unit_fails(sandbox):
     toy(sandbox)
     edit(sandbox, "return x + 1", "return 1 + x")

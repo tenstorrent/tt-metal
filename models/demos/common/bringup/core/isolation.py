@@ -274,7 +274,14 @@ def judge(spec, task: dict, p: dict, got: dict, units: list[tuple[str, str]]) ->
             for fn, lns in by_fn.items():
                 n += 1
                 if not got_f & set(lns):
-                    missed.append(f"{f}:{fn} (lines {a}-{max(a, b)})")
+                    # F344 (owner 2026-12-06, IQ.1: 1.5 h of gate re-run for a branch only a non-default setting takes):
+                    # a changed branch of a function the isolation tests DID enter is reported, not failed; a changed
+                    # function they never enter still fails
+                    body = {ln for ln, q in lines.items() if q == fn}
+                    if got_f & body:
+                        notes.append(f"{f}:{fn} (lines {a}-{max(a, b)}): branch not run by the isolation tests")
+                    else:
+                        missed.append(f"{f}:{fn} (lines {a}-{max(a, b)})")
     if p["native"]:
         if not p["reach"]:
             missed.append(
@@ -308,6 +315,7 @@ def judge(spec, task: dict, p: dict, got: dict, units: list[tuple[str, str]]) ->
     verdict = "FAIL: " if missed else ""
     out = [f"{head}: {verdict}{n} changed function(s); isolation units {', '.join(iso)} ({len(set(tests))} test(s))"]
     out += [f"    WAIVED (owner, tests.isolation_waivers: {w.get('why', '')}): {m}" for m in waived]
+    out += [f"    note: {m}" for m in notes]
     if missed:
         out += [f"    not reached: {m}" for m in missed]
         out.append("    add an isolation test that reaches it (ISOLATION_TEST = True in its file) to the gate")

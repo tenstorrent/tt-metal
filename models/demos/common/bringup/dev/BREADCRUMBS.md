@@ -3425,3 +3425,10 @@ folder, and every op it forks, copies to extend or copies to use as-is is create
   issue, and the fix job its gate needed (FIX.52) was never placed: `resume --only FIX.52` said "nothing left to run".
   `decided_picks` now skips an accepted pick whose status is FAIL (it waits for a fix, not for its application).
   Selftest: `test_perf_ab.py::test_a_fix_is_placed_while_an_accepted_pick_waits_on_its_failed_gate`.
+
+## F344: an unrun branch of a reached function is a note, not a gate failure (owner 2026-12-06, DeepSeek-V4.1 IQ.1)
+- IQ.1's gate passed every metric, then F339 failed it on one else-branch of GluedCall._index_dynamic that only a
+  non-default setting (HISTORY_FORMAT=bf16) takes; the agent's code change for it re-ran the whole gate (~1.5 h).
+  core/isolation.judge now reports a changed hunk whose function the isolation tests entered (other lines hit) as
+  "note: ... branch not run by the isolation tests"; a changed function they never enter still fails.
+  Selftest: test_isolation_reach.py::test_an_unrun_branch_of_a_reached_function_is_a_note_not_a_failure.
