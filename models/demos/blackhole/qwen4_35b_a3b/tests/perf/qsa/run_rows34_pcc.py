@@ -61,6 +61,12 @@ def main():
     ap.add_argument("--head", type=int, default=0)
     ap.add_argument("--cap", type=int, default=8320)
     ap.add_argument("--seed", type=int, default=1)
+    ap.add_argument(
+        "--tailfuse",
+        type=int,
+        default=0,
+        help="D-116 (c): the ROWS chain with tail_fuse (index_tail4 row program 0 + main_tail_live in one program); the plain control stays unfused",
+    )
     ap.add_argument("--save-dir", default=None, help="sim run: save the rows chain outputs of every round (.pt)")
     ap.add_argument(
         "--compare-dir", default=None, help="silicon run: bit-compare the rows chain outputs with the saved sim outputs"
@@ -82,10 +88,10 @@ def main():
     ok = True
     try:
 
-        def build(rows, split):
+        def build(rows, split, fuse=False):
             ch = QsaChipStock(
                 dev, ws, shape, 0, wdtype="bf8", sdpa_chunk=96, mask_out=False, kv_mode="row", rows_per_user=rows,
-                ksplit=bool(split), **FAST,
+                ksplit=bool(split), tail_fuse=fuse, **FAST,
             )  # fmt: skip
             ch.tap = ("sparse", "flat")
             blocks = qd.pool_blocks(case["raw"], cos, sin, ws.index_k_norm, ws.eps)
@@ -99,7 +105,9 @@ def main():
             return ch
 
         t0 = time.time()
-        plain, rows = build(1, 0), build(rpu, a.ksplit)  # plain K = 1 control first, as in the K-split rungs
+        plain, rows = build(1, 0), build(
+            rpu, a.ksplit, bool(a.tailfuse)
+        )  # plain K = 1 control first, as in the K-split rungs
         if a.row_order:
             rows.row_order = tuple(int(x) for x in a.row_order.split(","))
         kk = rows.ks.k if rows.ks else 1
@@ -184,6 +192,10 @@ def main():
             )
             ok &= bool(good)
             res.update({f"bit_{k}": int(v) for k, v in bits.items()})
+            if a.tailfuse:  # the merged program ran in every round (a silent fallback would make the check vacuous)
+                good &= rows.tail_fused_runs == t + 1
+                res["tail_fused_runs"] = rows.tail_fused_runs
+            ok &= bool(good)
             res.update(pcc_rows_vs_plain=",".join(pccs), ok=int(good))
             if a.save_dir:
                 Path(a.save_dir).mkdir(parents=True, exist_ok=True)

@@ -15,8 +15,12 @@
                                    alternating A/B: --only R0,RN,RR,RN2,RR2 -> snapout_saved_us_* (D-85 expected 12.8 us per layer at B = 4)
   RW / RX [pre, gdn_step A, (copy,) gdn_step B with in/out row bases, post]  L-B alone / on top of L-A (no shift.up / shift.down / add); --only R0,RN,RW,RN2,RW2 -> rowbase_saved_us_RN_RW
                                    (D-85 expected 9.0 us per layer at B = 4), --only R0,RR,RX,RR2,RX2 -> the increment over L-A
+  RO1 / RO2 (+ b) = RN / RN2 built with QWEN4_GDN_OUTLINE=1 / 2 (TRISC binary shrink, bit-identical; --only R0,RN,RO2,RN2,RO2b -> outline_saved_us_L2_*; analytic ~0.17 us per KB)
+  RT / RT2 (+ RTR / RTR2 on top of L-A) = RN / RN2 (RR / RR2) built with QWEN4_GDN_TAPS_PACKED=1 (E1: the 4 taps of the item's 12 conv tiles as one packed image read; --only R0,RN,RT,RN2,RT2 -> taps_saved_us_*)
   RD / RD2 = RN / RN2 built with QWEN4_GDN_DEPTH_IN_ITEMS=1 (state-in CBs sized by the busiest core's items: host-only, no kernel change, expected 0 us);
                                    alternating A/B: --only R0,RN,RD,RN2,RD2 -> depth_saved_us_* (informational; the gain is L1 headroom: 131,072 B per core at B <= 8)
+  RE<n> / RE<n>b = RN / RN2 built with QWEN4_GDN_EARLY_SIG=n (L-C, sigmoid(z) of n z tiles at kernel start; both gdn_step calls of the chain):
+                                   alternating A/B: --only R0,RN,RE2,RN2,RE2b -> earlysig_saved_us_n2_* (n = 1..4; plan: ~5 us per layer at B = 4, gate >= 2.5)
   RS [pre, up, gdn_step2, down, add, commit_step, post]                    both outcomes (sel ^= accept + ring fix-up always run)
   RSn [RS without commit_step]
   up / down = the 0/1 row-shift matmuls (x rows 0..B-1 | d rows B..2B-1 -> two B-lane projections, outputs merged back), common to both paths;
@@ -258,22 +262,62 @@ class Shard:
         ttnn.deallocate(partial)
 
 
-def with_depth_items(unit):
-    """The unit with ``QWEN4_GDN_DEPTH_IN_ITEMS=1`` for the time its programs are built (the flag is read at every ``gdn_step.run``)."""
+def with_env(var, value, unit):
+    """The unit with ``var=value`` for the time its programs are built (``gdn_step.run`` reads these flags at every call)."""
 
     def run(s):
-        old = os.environ.get(gs.DEPTH_IN_ITEMS_ENV)
-        os.environ[gs.DEPTH_IN_ITEMS_ENV] = "1"
+        old = os.environ.get(var)
+        os.environ[var] = value
         try:
             return unit(s)
         finally:
             if old is None:
-                os.environ.pop(gs.DEPTH_IN_ITEMS_ENV, None)
+                os.environ.pop(var, None)
             else:
-                os.environ[gs.DEPTH_IN_ITEMS_ENV] = old
+                os.environ[var] = old
 
     return run
 
+
+def with_depth_items(unit):
+    return with_env(gs.DEPTH_IN_ITEMS_ENV, "1", unit)
+
+
+def with_early_sig(n, unit):
+    return with_env("QWEN4_GDN_EARLY_SIG", str(n), unit)
+
+
+# QWEN4_GDN_ABLATE masks of the step-0 zone sweep (reader.cpp / writer.cpp / compute.cpp): 1 taps, 2 slots, 4 state read, 8 newest-slot write, 16 state write, 32 conv + silu, 64 l2 norms, 128 gates,
+# 256 a/b/z reads, 512 gated norm, 1024 projection reads, 2048 / 4096 / 8192 / 16384 recurrence (k read, update, q read-out, all) ; combos: 224 = front-end compute, 20 = state IO,
+# 1027 = conv input reads, 30720 = whole recurrence, 31456 = all compute zones; floor split: 32503 = 31456|1027|20, 32759 = 32503|256, 32767 = every bit
+ABLATE_MASKS = (
+    1,
+    2,
+    4,
+    8,
+    16,
+    32,
+    64,
+    128,
+    256,
+    512,
+    1024,
+    2048,
+    4096,
+    8192,
+    16384,
+    224,
+    20,
+    1027,
+    30720,
+    31456,
+    32503,
+    32759,
+    32767,
+    31476,
+    31484,
+    32483,
+)
 
 UNITS = {
     "S": lambda s: (s.sep(),),
@@ -292,6 +336,28 @@ UNITS = {
     "RR2": lambda s: (s.pre(), s.redirect(), s.post()),
     "RD": with_depth_items(lambda s: (s.pre(), s.naive(), s.post())),  # RN with the depth = items state CBs
     "RD2": with_depth_items(lambda s: (s.pre(), s.naive(), s.post())),
+    **{
+        f"RO{lvl}{w}": with_env("QWEN4_GDN_OUTLINE", str(lvl), lambda s: (s.pre(), s.naive(), s.post()))
+        for lvl in (1, 2)
+        for w in ("", "b")
+    },  # TRISC binary shrink: RN with QWEN4_GDN_OUTLINE=lvl (RO<lvl>b = the second window of the alternating A/B)
+    "RT": with_env(
+        "QWEN4_GDN_TAPS_PACKED", "1", lambda s: (s.pre(), s.naive(), s.post())
+    ),  # E1: RN with the packed tap image (one read per item)
+    "RT2": with_env("QWEN4_GDN_TAPS_PACKED", "1", lambda s: (s.pre(), s.naive(), s.post())),
+    "RTR": with_env("QWEN4_GDN_TAPS_PACKED", "1", lambda s: (s.pre(), s.redirect(), s.post())),  # E1 on top of L-A
+    "RTR2": with_env("QWEN4_GDN_TAPS_PACKED", "1", lambda s: (s.pre(), s.redirect(), s.post())),
+    "RRD": with_depth_items(lambda s: (s.pre(), s.redirect(), s.post())),  # RR (L-A) with the depth = items state CBs
+    "RRD2": with_depth_items(lambda s: (s.pre(), s.redirect(), s.post())),
+    **{
+        f"RE{n}{w}": with_early_sig(n, lambda s: (s.pre(), s.naive(), s.post()))
+        for n in (1, 2, 3, 4)
+        for w in ("", "b")
+    },  # L-C: RN with QWEN4_GDN_EARLY_SIG=n (RE<n>b = a second window for the alternating A/B)
+    **{
+        f"RA{bit}": with_env("QWEN4_GDN_ABLATE", str(bit), lambda s: (s.pre(), s.naive(), s.post()))
+        for bit in ABLATE_MASKS
+    },  # step 0: RN with QWEN4_GDN_ABLATE=bit (results are GARBAGE, timing only): zone us per layer = RN - RA<bit>
     "RW": lambda s: (s.pre(), s.rowbase(False), s.post()),  # L-B alone (state copy kept)
     "RX": lambda s: (s.pre(), s.rowbase(True), s.post()),  # L-A + L-B
     "RW2": lambda s: (s.pre(), s.rowbase(False), s.post()),
@@ -386,10 +452,55 @@ try:
     for a, b in (
         ("RN", "RD"),
         ("RN2", "RD2"),
+        ("RR", "RRD"),
+        ("RR2", "RRD2"),
     ):  # depth = items A/B windows: delta per layer = default - depth_in_items (expected 0)
         if {a, b} <= set(res):
             summary[f"depth_saved_us_{a}_{b}"] = round(res[a]["median_us"] - res[b]["median_us"], 2)
             summary[f"depth_saved_min_us_{a}_{b}"] = round(res[a]["min_us"] - res[b]["min_us"], 2)
+    base = [res[n]["median_us"] for n in ("RN", "RN2") if n in res]
+    base_min = [res[n]["min_us"] for n in ("RN", "RN2") if n in res]
+    if (
+        base
+    ):  # step 0: zone us per layer (the V2 chain: both gdn_step calls) = stock - ablated, stock = mean of the RN windows around the ablated ones
+        zones = {}
+        for name in res:
+            if name.startswith("RA"):
+                zones[name[2:]] = dict(
+                    zone_us=round(sum(base) / len(base) - res[name]["median_us"], 2),
+                    zone_min_us=round(sum(base_min) / len(base_min) - res[name]["min_us"], 2),
+                    ablated_us=res[name]["median_us"],
+                )
+        if zones:
+            summary["ablate_stock_us"] = round(sum(base) / len(base), 2)
+            summary["ablate_zones"] = zones
+    for n in (
+        1,
+        2,
+        3,
+        4,
+    ):  # L-C windows: saved_us per layer (both gdn_step calls of the naive chain) = default - early sigmoid of n tiles
+        for a, b in (("RN", f"RE{n}"), ("RN2", f"RE{n}b")):
+            if {a, b} <= set(res):
+                summary[f"earlysig_saved_us_n{n}_{a}"] = round(res[a]["median_us"] - res[b]["median_us"], 2)
+                summary[f"earlysig_saved_min_us_n{n}_{a}"] = round(res[a]["min_us"] - res[b]["min_us"], 2)
+    for a, b in (
+        ("RN", "RT"),
+        ("RN2", "RT2"),
+        ("RR", "RTR"),
+        ("RR2", "RTR2"),
+    ):  # E1 windows: saved_us per layer = default - packed taps (RN -> RT alone, RR -> RTR on top of L-A); D-85 analytic 4.5, gate >= 2.3
+        if {a, b} <= set(res):
+            summary[f"taps_saved_us_{a}_{b}"] = round(res[a]["median_us"] - res[b]["median_us"], 2)
+            summary[f"taps_saved_min_us_{a}_{b}"] = round(res[a]["min_us"] - res[b]["min_us"], 2)
+    for lvl in (
+        1,
+        2,
+    ):  # TRISC binary shrink windows: saved_us per layer = default - outlined (D-85 analytic: ~0.17 us per KB of TRISC binary)
+        for a, b in (("RN", f"RO{lvl}"), ("RN2", f"RO{lvl}b")):
+            if {a, b} <= set(res):
+                summary[f"outline_saved_us_L{lvl}_{a}"] = round(res[a]["median_us"] - res[b]["median_us"], 2)
+                summary[f"outline_saved_min_us_L{lvl}_{a}"] = round(res[a]["min_us"] - res[b]["min_us"], 2)
     if {"R0", "RS"} <= set(res):
         summary["step2_layer_us"] = round(res["RS"]["median_us"] - res["R0"]["median_us"], 2)
     if "RB" in res:

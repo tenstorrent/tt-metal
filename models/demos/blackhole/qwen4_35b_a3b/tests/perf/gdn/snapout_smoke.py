@@ -156,7 +156,7 @@ stock, redir = Seq(False), Seq(True)
 rec(
     ev="open", label=args.label, args=vars(args), preset=os.environ.get("QWEN4_GDN_PRESET"), p3=gdn_p3.enabled(),
     split=gs.SPLIT_TILES, out_split=gs.OUT_SPLIT, depth_in=gs.DEPTH_IN, depth_out=gs.DEPTH_OUT,
-    depth_in_items=gs.depth_in_items_enabled(),
+    depth_in_items=gs.depth_in_items_enabled(), early_sig=gs.early_sig_tiles(), taps_packed=gs.taps_packed_enabled(),
     kernel_dir=os.environ.get("QWEN4_GDN_KERNEL_DIR"), mutant=args.mutant,
 )  # fmt: skip
 rec(

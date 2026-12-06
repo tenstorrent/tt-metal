@@ -22,6 +22,12 @@ ap.add_argument("--steps", type=int, default=8)
 ap.add_argument("--chip", type=int, default=0)
 ap.add_argument("--seed", type=int, default=0)
 ap.add_argument("--root", default="/home/ttuser/ssinghal/qwen4_weights_dev/full_chain_1")
+ap.add_argument(
+    "--tailfuse",
+    type=int,
+    default=0,
+    help="D-116 (c): QWEN4_QSA_TAILFUSE=1 (the tokens / candidates must equal the flag-off line)",
+)
 a = ap.parse_args()
 for k in (
     "QWEN4_QSA_KSPLIT",
@@ -29,8 +35,13 @@ for k in (
     "QWEN4_QSA_KSPLIT_X",
     "QWEN4_QSA_LIVE_LANES",
     "QWEN4_QSA_MARGIN_PROBE",
+    "QWEN4_QSA_ROWS34",
+    "QWEN4_QSA_DRAFT_SCRATCH",
+    "QWEN4_QSA_TAILFUSE",
 ):
     os.environ.pop(k, None)  # the check is of the DEFAULT path
+if a.tailfuse:
+    os.environ["QWEN4_QSA_TAILFUSE"] = "1"
 os.environ["QWEN4_B"] = str(a.live)
 os.chdir(a.repo)
 sys.path.insert(0, a.repo)
@@ -65,6 +76,8 @@ try:
             cand=hashlib.sha1(torch.stack(cand).numpy().tobytes()).hexdigest()[:16],
             first=tk[0],
         )
-    print("PLAIN_SHA " + json.dumps(dict(repo=a.repo, live=a.live, steps=a.steps, **out)), flush=True)
+    print(
+        "PLAIN_SHA " + json.dumps(dict(repo=a.repo, live=a.live, steps=a.steps, tailfuse=a.tailfuse, **out)), flush=True
+    )
 finally:
     ttnn.close_mesh_device(mesh)

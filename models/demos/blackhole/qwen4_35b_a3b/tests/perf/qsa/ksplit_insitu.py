@@ -12,7 +12,7 @@ the verdict reports the token agreement and finiteness; the flag-OFF runs must b
 later run on another commit proves that plain tokens did not move).
 
     chips.sh run b2-qsa -- timeout -s TERM 1500 python ksplit_insitu.py --out X.jsonl                        (K-split: QWEN4_QSA_KSPLIT)
-    chips.sh run b2-qsa -- timeout -s TERM 1500 python ksplit_insitu.py --lever QWEN4_QSA_TAILFUSE --removed-per-layer 1 --est-us-per-layer 15   ((c), when built)
+    chips.sh run b2-qsa -- timeout -s TERM 1500 python ksplit_insitu.py --lever QWEN4_QSA_TAILFUSE --removed-per-layer 1 --removed-kernel-us-per-layer 13.7   ((c): est = 13.7 + 1.5 = 15.2 us per QSA layer)
 Lone smoke: ``--layers 4 --configs mtp4 --repeat 1 --steps 4`` (one QSA layer; programs_removed / est scale with the QSA layers of the slice)."""
 
 import argparse
