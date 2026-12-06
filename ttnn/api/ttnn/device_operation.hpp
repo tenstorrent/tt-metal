@@ -29,6 +29,7 @@
 #include <tt-metalium/experimental/inspector.hpp>
 #include <tt-metalium/experimental/program_preparation.hpp>
 #include <internal/graph_function_abort.hpp>
+#include <internal/mesh_device.hpp>
 #include <type_traits>
 #include "ttnn/mesh_device_operation_adapter.hpp"
 #include "ttnn/operation_concepts.hpp"
@@ -477,7 +478,8 @@ CachedProgramFactory create_mesh_workload(
     return std::move(*created);
 }
 
-// Helper for creating and caching a mesh workload
+// Helper for creating and caching a mesh workload. A workload that is not cached is held by the current command queue
+// until the device has finished it, as it owns what its program factory allocated for it.
 template <DeviceOperationConcept mesh_device_operation_t, typename UseWorkload>
 void create_and_cache_mesh_workload(
     const typename mesh_device_operation_t::operation_attributes_t& operation_attributes,
@@ -487,6 +489,11 @@ void create_and_cache_mesh_workload(
     tt::tt_metal::program_cache::detail::ProgramCache& program_cache,
     const ProgramCacheKey& program_key,
     const UseWorkload& use_workload) {
+    // A NO_DISPATCH graph capture holds nothing, and the selected queue may not exist on this device.
+    if (!graph_capture_blocks_dispatch()) {
+        tt::tt_metal::internal::release_completed_workloads(
+            *mesh_device, ttnn::core::current_mesh_command_queue(*mesh_device));
+    }
     auto created = create_mesh_workload<mesh_device_operation_t>(
         operation_attributes, tensor_args, tensor_return_value, mesh_device);
     // Cached only after this use returns, so a use that throws leaves the cache unchanged.
@@ -499,6 +506,12 @@ void create_and_cache_mesh_workload(
     bool should_cache = program_cache.is_enabled() && !graph_capture_blocks_dispatch();
     if (should_cache) {
         program_cache.insert(program_key, std::move(created));
+    } else if (!graph_capture_blocks_dispatch()) {
+        tt::tt_metal::internal::hold_until_complete(
+            *mesh_device,
+            ttnn::core::current_mesh_command_queue(*mesh_device),
+            get_cached_workload<mesh_device_operation_t>(created),
+            std::move(created));
     }
 }
 
@@ -565,8 +578,9 @@ ProgramCacheLookup look_up_program_cache(
 }
 
 // Passes the operation's mesh workload to `use_workload`: on a hit, the cached workload with this invocation's runtime
-// arguments applied; on a miss, a newly created workload, which is cached once `use_workload` returns. The second
-// argument is the workload's shared variables when a spec adapter built it, else nullptr.
+// arguments applied; on a miss, a newly created workload, which is cached once `use_workload` returns unless the
+// program cache is disabled or graph capture blocks dispatch (see create_and_cache_mesh_workload). The second argument
+// is the workload's shared variables when a spec adapter built it, else nullptr.
 template <DeviceOperationWithMeshDeviceAdapter mesh_device_operation_t, typename UseWorkload>
 void use_mesh_workload(
     const typename mesh_device_operation_t::operation_attributes_t& operation_attributes,

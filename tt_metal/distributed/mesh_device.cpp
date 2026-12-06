@@ -20,6 +20,7 @@
 #include <tt-metalium/experimental/dispatch_context.hpp>
 #include <tt-metalium/experimental/inspector.hpp>
 #include <tt-metalium/execution/distributed.hpp>
+#include <tt-metalium/utils/program_cache.hpp>
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -1236,6 +1237,15 @@ bool MeshDeviceImpl::close_impl(MeshDevice* pimpl_wrapper) {
             device->set_smc_dispatch_telemetry_slow_dispatch_enabled(false);
         }
 
+        {
+            // Not freed here: the queue destructors below first wait for in-flight work, and freeing buffers while the
+            // devices are still initialized hangs on multihost meshes using the hybrid allocator (see the program cache
+            // below).
+            auto lock = lock_api();
+            for (auto& command_queue : mesh_command_queues_) {
+                command_queue->take_held_workloads_nolock(closed_held_workloads_);
+            }
+        }
         mesh_command_queues_.clear();
     }
 
@@ -1455,13 +1465,26 @@ void MeshDeviceImpl::load_sub_device_manager(SubDeviceManagerId sub_device_manag
         !::tt::tt_metal::experimental::DispatchContext::get().is_fast_dispatch_session_active(),
         "Sub-device managers are not supported with manual Fast Dispatch: a session opened with "
         "DispatchContext::initialize_fast_dispatch is active.");
+    if (sub_device_manager_id != get_active_sub_device_manager_id()) {
+        drain_held_workloads_nolock();
+    }
     sub_device_manager_tracker_->load_sub_device_manager(sub_device_manager_id);
 }
 void MeshDeviceImpl::clear_loaded_sub_device_manager() {
     auto lock = lock_api();
     TT_FATAL(!command_list_builder_active_, "Cannot clear the sub-device manager while a CommandListBuilder is active");
     validate_sub_device_manager_tracker();
+    if (get_active_sub_device_manager_id() != get_default_sub_device_manager_id()) {
+        drain_held_workloads_nolock();
+    }
     sub_device_manager_tracker_->clear_loaded_sub_device_manager();
+}
+void MeshDeviceImpl::drain_held_workloads_nolock() {
+    // Neither caller has waited for these workloads: switching sub-device managers drains only the stall group, and
+    // not at all on the last command queue, and quiesce's wait_for_completion does nothing in slow dispatch.
+    for (auto& command_queue : mesh_command_queues_) {
+        command_queue->drain_held_workloads_nolock();
+    }
 }
 
 CoreCoord MeshDeviceImpl::dram_grid_size() const {
@@ -2126,6 +2149,11 @@ void MeshDeviceImpl::quiesce_internal() {
     }
     for (size_t cq_id = 0; cq_id < mesh_command_queues_.size(); ++cq_id) {
         mesh_command_queues_[cq_id]->wait_for_completion(/*reset_launch_msg_state=*/cq_id == launch_msg_reset_cq);
+    }
+    {
+        // Resetting the queues' events below would invalidate the held workloads' completion events.
+        auto lock = lock_api();
+        drain_held_workloads_nolock();
     }
     for (auto& command_queue : mesh_command_queues_) {
         command_queue->finish_and_reset_in_use();
