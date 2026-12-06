@@ -839,7 +839,6 @@ inline void matmul_configure_mop_throttled(
  * @param transpose: Non-zero to transpose in1 faces during the multiply.
  * @param ct_dim: Number of column tiles in the output block.
  * @param rt_dim: Number of row tiles in the output block.
- * @tparam tile_mop, in1_order, tiny_16_rows, end_fold, reuse_dir, row_end_fold, key_ct, key_rt, bias_write: Reserved, not read yet.
  * @note Asserts the in0 x in1 pair with @ref matmul_supports_tensor_shapes (when LLK asserts are on).
  * @note On the unpack thread, pair with @ref _llk_unpack_AB_matmul_init_ which feeds SrcA/SrcB.
  * @note @ref _llk_math_matmul_ runs the configured matmul with matching template args (with the row MOP, also this
@@ -929,6 +928,113 @@ inline void _llk_math_matmul_init_(
     math::_configure_default_zero_flag_state_();
 }
 
+// The throttle switch of a running kernel (matmul_block_math_dynamic_throttle) re-programs only what the throttled MOP changes. The
+// throttled and the other form share ADDR_MOD_0, 1, 2 and 4 and the zero flag state, and the throttled MOP leaves ADDR_MOD_3 and 7, so
+// the switch writes ADDR_MOD_5, the replay buffer and the MOP (ADDR_MOD_6 is the matmul call's). Only the throttle switch calls these;
+// the inits above are unchanged.
+
+// ADDR_MOD_5 of matmul_configure_addrmod
+template <MathFidelity math_fidelity, int THROTTLE_LEVEL, bool row_form>
+inline void matmul_configure_addrmod_switch()
+{
+    constexpr std::uint32_t fidelity_increment = is_high_fidelity(math_fidelity) ? 1 : 0;
+    if constexpr (!row_form)
+    {
+        addr_mod_t {
+            .srca     = {.incr = 0, .clr = 1, .cr = 1},
+            .srcb     = {.incr = 0, .clr = 1, .cr = 1},
+            .dest     = {.incr = 0, .clr = 1, .cr = 1},
+            .fidelity = {.incr = fidelity_increment, .clr = 0},
+        }
+            .set_no_bias(ADDR_MOD_5);
+    }
+}
+
+// matmul_configure_mop for a throttle switch
+template <MathFidelity math_fidelity, int in1_order, bool end_fold, std::uint32_t reuse_dir>
+inline void matmul_configure_mop_switch(
+    const std::uint32_t ct_dim,
+    const std::uint32_t rt_dim,
+    const std::uint32_t in0_tile_r_dim,
+    const std::uint32_t in0_tile_c_dim,
+    const std::uint32_t in1_tile_r_dim,
+    const std::uint32_t in1_tile_c_dim,
+    const bool partial_face)
+{
+    matmul_configure_mop<math_fidelity, false>(ct_dim, rt_dim, in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face);
+}
+
+/**
+ * @brief Re-initialize the matmul for a throttle switch, writing only what the throttled form and the other form differ in.
+ *
+ * Programs ADDR_MOD_5, the replay buffer and the MOP of the form switched to; ADDR_MOD_6 is the matmul call's.
+ *
+ * @tparam math_fidelity: Math fidelity, values = <LoFi/HiFi2/HiFi3/HiFi4>
+ * @tparam THROTTLE_LEVEL: Throttle level of the form switched to; 0 for the unthrottled form.
+ * @tparam row_mop, tile_mop, in1_order, tiny_16_rows, end_fold, reuse_dir, row_end_fold, key_ct, key_rt, bias_write: Form
+ *         selectors, as for @ref _llk_math_matmul_init_ and its MOP arms.
+ * @param in0_tensor_shape, in1_tensor_shape: Tile shapes of the operands (in0 loaded to SrcB, in1 to SrcA).
+ * @param transpose: Operand transpose flag.
+ * @param ct_dim: Block width in tiles.
+ * @param rt_dim: Block height in tiles.
+ * @note Run @ref _llk_math_matmul_init_ for the other form with the same operands first, and do not rewrite ADDR_MOD_0, 1, 2
+ *       or 4 between the two inits: this function leaves them as that init set them.
+ */
+template <
+    MathFidelity math_fidelity,
+    int THROTTLE_LEVEL      = 0,
+    bool row_mop            = false,
+    bool tile_mop           = false,
+    int in1_order           = 0,
+    bool tiny_16_rows       = false,
+    bool end_fold           = false,
+    std::uint32_t reuse_dir = 0,
+    bool row_end_fold       = false,
+    std::uint32_t key_ct    = 0,
+    std::uint32_t key_rt    = 0,
+    bool bias_write         = false>
+inline void _llk_math_matmul_init_switch_(
+    const ckernel::TensorShape in0_tensor_shape = ckernel::DEFAULT_TENSOR_SHAPE,
+    const ckernel::TensorShape in1_tensor_shape = ckernel::DEFAULT_TENSOR_SHAPE,
+    const std::uint32_t transpose               = 0,
+    const std::uint32_t ct_dim                  = 1,
+    const std::uint32_t rt_dim                  = 1)
+{
+    // the shapes were checked by the _llk_math_matmul_init_ this switch follows (same operands)
+    const std::uint32_t in0_tile_r_dim = in0_tensor_shape.total_row_dim();
+    const std::uint32_t in0_tile_c_dim = in0_tensor_shape.total_col_dim();
+    const std::uint32_t in1_tile_r_dim = in1_tensor_shape.total_row_dim();
+    const std::uint32_t in1_tile_c_dim = in1_tensor_shape.total_col_dim();
+    const bool partial_face            = in0_tensor_shape.face_r_dim < FACE_R_DIM;
+    // this arm has no row MOP: a row MOP kernel that switched back would keep the tile MOP loaded
+    static_assert(!matmul_runs_row_mop<THROTTLE_LEVEL, row_mop>(), "the throttle switch has no row MOP arm");
+    // the tile forms do not read the transpose
+    static_cast<void>(transpose);
+    matmul_configure_addrmod_switch<math_fidelity, THROTTLE_LEVEL, false>();
+    if constexpr (THROTTLE_LEVEL > 0)
+    {
+        // The throttled replay sequence is written for full 32x32 tiles and wedges the math thread on any
+        // other geometry; throttling is only a throughput cap, so those tiles take the unthrottled MOP.
+        if (matmul_throttle_supports_tile(in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face))
+        {
+            matmul_configure_mop_throttled<math_fidelity, THROTTLE_LEVEL>(
+                ct_dim, rt_dim, in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face);
+            math::matmul_mop_throttle_level = THROTTLE_LEVEL;
+        }
+        else
+        {
+            matmul_configure_mop<math_fidelity, false>(ct_dim, rt_dim, in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face);
+            math::matmul_mop_throttle_level = 0;
+        }
+    }
+    else
+    {
+        matmul_configure_mop_switch<math_fidelity, in1_order, false, reuse_dir>(ct_dim, rt_dim, in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face);
+        math::matmul_mop_throttle_level = 0;
+    }
+    math::reset_counters(p_setrwc::SET_ABD_F);
+}
+
 /**
  * @brief Uninitialize/cleanup after matmul operations, restoring any modified state to defaults.
  *
@@ -954,7 +1060,6 @@ inline void _llk_math_matmul_uninit_()
  * @param k_steps: Number of consecutive inner-dimension (K) steps to accumulate into the same output block, one
  *        unpacked in0/in1 set (one @ref _llk_unpack_AB_matmul_ call) per step. Equivalent to k_steps calls with
  *        k_steps = 1; with the row MOP and a single reuse row the DEST offset is then written once for all steps.
- * @tparam tile_mop, reuse_dir, row_end_fold, half_base: Reserved, not read yet.
  * @note Call @ref _llk_math_matmul_init_ with matching template args before this
  *       function, and @ref _llk_math_matmul_uninit_ after it to restore modified state. With the row MOP,
  *       ct_dim and rt_dim must also match the init.
