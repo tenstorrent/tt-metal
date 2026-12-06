@@ -61,6 +61,33 @@ def classify_pytest(log_text: str, expected_passed: int) -> Result:
     return Result(Status.PASS, f"{passed} passed")
 
 
+def determinism_runs(log_text: str) -> int | None:
+    """Eager runs on test_mla_chunked_prefill's last determinism pass line, or None without one."""
+    found = re.findall(r"Chunked prefill determinism: (\d+) eager runs", log_text)
+    return int(found[-1]) if found else None
+
+
+def determinism_failures(log_text: str) -> list[str]:
+    """test_mla_chunked_prefill's per-(user, iter) failure lines, once each: pytest prints the pytest.fail text with
+    an `E` prefix in the traceback and bare in the -rA summary."""
+    found = re.findall(r"^(?:E\s+)?(user \d+ iter \d+: .*differ on chips .*?)\s*$", log_text, re.MULTILINE)
+    return list(dict.fromkeys(found))
+
+
+def determinism_device_ids(lines: list[str]) -> dict[int, list[str]]:
+    """Device id -> what differed on it ("eager runs", "replays", "traced vs eager"), from those lines'
+    `<what> differ on chips [..] (device ids [..])` parts."""
+    found: dict[int, list[str]] = {}
+    for line in lines:
+        for what, ids in re.findall(
+            r"(?:^|; |: )([a-z ]+?) differ on chips \[[^\]]*\] \(device ids \[([\d, ]*)\]\)", line
+        ):
+            for d in map(int, re.findall(r"\d+", ids)):
+                if what not in found.setdefault(d, []):
+                    found[d].append(what)
+    return dict(sorted(found.items()))
+
+
 TAIL_BYTES = 8 << 20
 
 

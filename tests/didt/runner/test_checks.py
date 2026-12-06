@@ -11,6 +11,9 @@ from tests.didt.runner.checks import (
     child_failure,
     classify_pytest,
     collected_node_ids,
+    determinism_device_ids,
+    determinism_failures,
+    determinism_runs,
     gddr_edc,
     gddr_result,
     loop_seconds,
@@ -187,3 +190,29 @@ def test_loop_seconds_without_iteration_lines(tmp_path):
     (tmp_path / "log").write_text("Device 27: Timeout waiting for dispatch\n")
     assert loop_seconds(tmp_path / "log") is None
     assert loop_seconds(tmp_path / "missing") is None
+
+
+MLA_PASS = (
+    "2026-12-03 10:00:00.000 | SUCCESS  | models.demos.deepseek_v3_d_p.tests.test_mla:_run_chunked_prefill:921 - "
+    "✓ Chunked prefill determinism: {} eager runs, 10 replays and traced vs eager identical for every forward "
+    "(1 iter(s) x 1 user(s))\n"
+)
+
+
+def test_determinism_runs():
+    assert determinism_runs(MLA_PASS.format(10) + MLA_PASS.format(2500)) == 2500
+    assert determinism_runs("=== 1 passed in 9s ===") is None
+
+
+def test_determinism_failures_with_and_without_the_e_prefix():
+    line = "user 0 iter 0: eager runs differ on chips [3, 17] (device ids [11, 25]); replays differ on chips [3] (device ids [11])"
+    log = (
+        "E           Failed: Chunked prefill is not deterministic:\n"
+        f"E           {line}\n"
+        "E           eager last run chip 3: 12/5242880 elements differ, max |diff| 1.0e+00\n"
+        "FAILED models/x.py::t[p] - Failed: Chunked prefill is not deterministic:\n"
+        f"{line}\n"
+    )
+    assert determinism_failures(log) == [line]
+    assert determinism_device_ids(determinism_failures(log)) == {11: ["eager runs", "replays"], 25: ["eager runs"]}
+    assert determinism_device_ids(["user 0 iter 0: eager runs differ on chips [3]"]) == {}

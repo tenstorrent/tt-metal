@@ -26,6 +26,9 @@ from .checks import (
     classify_gtest,
     classify_pytest,
     collected_node_ids,
+    determinism_device_ids,
+    determinism_failures,
+    determinism_runs,
     gddr_edc,
     gddr_result,
     gtest_listed,
@@ -39,7 +42,7 @@ from .checks import (
     sweep_skipped_windows,
 )
 from .chips import Chip, by_dev
-from .config import Config, Fallback, StepCfg
+from .config import MLA_REPS_OPT, Config, Fallback, StepCfg, opt_value
 from .devices import (
     core_sweep_devices,
     identity,
@@ -319,12 +322,8 @@ class SweepRun:
 
 
 def _iterations(opts: list[str]) -> int | None:
-    for i, o in enumerate(opts):
-        if o.startswith(ITER_OPT + "="):
-            return int(o.split("=", 1)[1])
-        if o == ITER_OPT and i + 1 < len(opts):
-            return int(opts[i + 1])
-    return None
+    value = opt_value(opts, ITER_OPT)
+    return None if value is None else int(value)
 
 
 class Runner:
@@ -625,6 +624,19 @@ class Runner:
                 if skipped and (throw := logged_throw(text)):
                     why += f"; {throw}"
                 r = Result(Status.FAIL, why)
+        if step.check == "mla_determinism":
+            want = int(opt_value(step.opts, MLA_REPS_OPT))
+            got = determinism_runs(text)
+            if r.status == Status.PASS and got != want:
+                found = "no determinism line" if got is None else f"the line says {got}"
+                r = Result(Status.FAIL, f"passed without the {want}-run determinism line ({found})")
+            elif r.status != Status.PASS:
+                lines = determinism_failures(text)
+                differs = determinism_device_ids(lines)
+                devices = [{**identity(d, chips), "differs": what} for d, what in differs.items()]
+                whys = {d: f"{', '.join(what)} differ" for d, what in differs.items()}
+                return Result(r.status, r.reason, r.details + lines), devices, [], whys
+            return r, [], [], {}
         if r.status == Status.PASS:
             return r, [], [], {}
         if step.check == "nd_report":
