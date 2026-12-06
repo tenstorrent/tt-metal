@@ -3,8 +3,10 @@
 """Per-tile packs on output A alternating with output B, the two of different format and packer input width, with the compute API's
 default pack inits (pack_api_shim.h) after every reconfigure: hw_configure keeps the default program live, inits skip what is live
 (pack_strides_width for the strides, pack_mop_dirty for the MOP). Init modes: n none, l one-tile, c counted one-tile, z zero-output then
-one-tile, m two-tile then one-tile, s counted with the address modes and strides skipped (SDPA streaming's refresh). Checked against
-the golden (A: output of the even blocks, B: output of the odd blocks).
+one-tile, m two-tile then one-tile, s counted with the address modes and strides skipped (SDPA streaming's refresh), r and R the
+compute API's reconfigure of a constant and a run-time output with no init; u2d: a Float32 input unpacked to DEST (half sync, fp32
+DEST), where a 32-bit output keeps the gated reconfigure and the others wait for the unpacker. Checked against the golden (A: output
+of the even blocks, B: output of the odd blocks).
 """
 
 import pytest
@@ -58,7 +60,7 @@ PAGE = {F32: 4096, B8: 1088, F16B: 2048}
 # (output A, output B): bf16, f32 and bfp8 outputs of different widths, both orders
 PAIRS = [(F16B, F32), (F32, F16B), (B8, F32), (B8, F16B), (F16B, B8)]
 TILES = [1, 2]
-MODES = ["n", "l", "c", "z", "m", "s"]
+MODES = ["n", "l", "c", "z", "m", "s", "r", "R"]
 
 
 def _golden(src, fmt, first_tile, tiles):
