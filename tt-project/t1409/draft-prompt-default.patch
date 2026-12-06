@@ -1,0 +1,38 @@
+diff --git a/models/tt_dit/pipelines/minimax_h3/policy.py b/models/tt_dit/pipelines/minimax_h3/policy.py
+index c3cf35f28eb9..573344e7a55b 100644
+--- a/models/tt_dit/pipelines/minimax_h3/policy.py
++++ b/models/tt_dit/pipelines/minimax_h3/policy.py
+@@ -248,6 +248,9 @@ LOWRES_UPSCALE_ENV = "MINIMAX_H3_LOWRES_UPSCALE"
+ #: Mystic 0.25's 8 + 3 start-frame job is listed for its flicker at 10 s, cut by over 60% on three seeds, though two
+ #: lines miss there: the background is kept on 1 of 3 seeds (on none with the frames in the prompt) and the head fur
+ #: at frame 120 falls 18%.
++#: Mystic 0.25's start-frame job of 4 + 3 forwards (Euler) is listed at that length alone, judged against one pass of 4
++#: with the frame in the prompt on a still scene and an orbit: brightness at frame 120, flicker, background and
++#: motion hold on both, with 33% less flicker on the fur of the still scene.
+ #: Neither 8 + 3 start-frame job is listed at 768x1344: on a second picture and two seeds there, Mystic's text-only
+ #: clip kept less background than its frames-in-prompt clip on both seeds, and ErosMax's kept half as much and
+ #: flickered twice as much on one.
+@@ -258,7 +261,10 @@ PROMPT_TEXT_ONLY: Mapping[str, tuple[tuple[tuple[int, int], int | None, tuple[st
+         ((1344, 768), 10, ("first", "last"), 3, 3, 1, "euler"),
+         ((1344, 768), 10, ("first", "last"), 0, 4, 0, "euler"),
+     ),
+-    EROS_MAX_V1_TURBO_MYSTIC_025: (((1344, 768), None, ("first",), 8, 8, 3, "lcm"),),
++    EROS_MAX_V1_TURBO_MYSTIC_025: (
++        ((1344, 768), None, ("first",), 8, 8, 3, "lcm"),
++        ((1344, 768), 10, ("first",), 4, 4, 3, "euler"),
++    ),
+ }
+ #: The low-res first pass of every two-pass job in `PROMPT_TEXT_ONLY`: its `MINIMAX_H3_LOWRES_SCALE` and its
+ #: `MINIMAX_H3_LOWRES_UPSCALE`.
+diff --git a/models/tt_dit/tests/models/minimax_h3/test_lowres_steps_minimax_h3.py b/models/tt_dit/tests/models/minimax_h3/test_lowres_steps_minimax_h3.py
+index 5929819954bd..f903dbf96847 100644
+--- a/models/tt_dit/tests/models/minimax_h3/test_lowres_steps_minimax_h3.py
++++ b/models/tt_dit/tests/models/minimax_h3/test_lowres_steps_minimax_h3.py
+@@ -511,6 +511,7 @@ def _asks(lowres, refine, sampler="lcm"):
+         ({"weights": EROS_MAX_V1_TURBO_MYSTIC_025, "env": _asks(8, 3, "euler")}, False),
+         ({"weights": EROS_MAX_V1_TURBO_MYSTIC_025, "size": (768, 1344)}, False),
+         ({"weights": EROS_MAX_V1_TURBO_MYSTIC_025, "forwards": 4, "env": _asks(4, 3)}, False),
++        ({"weights": EROS_MAX_V1_TURBO_MYSTIC_025, "forwards": 4, "env": _asks(4, 3, "euler")}, True),  # at 10 s
+         ({"weights": EROS_MAX_V1_TURBO_MYSTIC_025, "last_frame": True}, False),
+         ({"weights": EROS_MAX_V1_TURBO_MYSTIC_025, "last_frame": True, "forwards": 3, "env": _asks(3, 1, None)}, False),
+         ({"weights": EROS_MAX_V1_TURBO_MYSTIC_025, "last_frame": True, "forwards": 4, "env": {}}, False),

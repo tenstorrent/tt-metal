@@ -1,0 +1,7 @@
+ID=t1409-mys
+TASK=t1409
+CONFIG=t1409-mys
+TIMEOUT=600
+WORKDIR=/home/smarton/fasth3/data/t1409
+ENV=/home/smarton/fasth3/tt-metal/tt-project/t636/env636.yaml
+CMD=bash /home/smarton/fasth3/tt-metal/tt-project/t1409/run1409.sh mys 570 ex6-10-H14-s42,ex6-10-H4x-s42,ex6-10-H14-s43,ex6-10-H4x-s43,ex6-10-H14-s44,ex6-10-H4x-s44,face-10-A1-s6,face-10-A2-s6,face-10-Fe-s6,face-10-A1-s7,face-10-A2-s7,face-10-Fe-s7,face-10-A1-s8,face-10-A2-s8,face-10-Fe-s8,alley-10-Fe-s7,alley-10-Fe-s8 -

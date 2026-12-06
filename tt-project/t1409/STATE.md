@@ -1,7 +1,11 @@
-# Task 1409 state (keep short)
-- Rule: /home/smarton/fasth3/private/mystic-h4x/RULE-H4X.txt sha256 634ae0b2ba2f82d381ca872e9ec953231dd86e30b33f3cfc23d83192c02f12e9 (note 07:16 PST 12-06).
-- Served shape read from serving github/main ba2d18afce02 (copy data/t1409/ref/h3.py).
-- Tree for the clips: origin/ltx-rt tip 71afe9c2c8b117ff101fdb7cd53a928335fcd8b8 (data/t1409/tree-71afe9c2c8b1), build of task 1140.
-- Plan (plan.txt, 17 clips, label mys): 6 orbit (ex6 H14/H4x seeds 42-44), 9 face (A1/A2/Fe seeds 6-8), 2 alley Fe (seeds 7, 8).
-- Chain `mys` = chain1409.sh mys mys <plan> - 2 (at most 2 jobs). Results: mys.results, mys.done; clips: data/t1409/out/mys.
-- Head test (only if Part O holds): label hd, hd.commit = the land head, plan ex4-10-H4x-s42,ex4-10-H4u-s42,ex4-10-H14-s42,ex4-10-H14u-s42.
+# Task 1409 state (times PST, 2026-12-06)
+- 07:16 rule sha256 634ae0b2... noted before any clip; serving read at github/main ba2d18afce02.
+- 07:22 blx04 job 306 (label mys, ltx-rt 71afe9c2c8b1): completed exit 0, 17 clips under /home/smarton/fasth3/data/t1409/out/mys. Noise equal per seed.
+- 07:23 post step (post1409.sh export near orbit pairs facerows judge) -> /home/smarton/fasth3/private/mystic-h4x/{clips,meas,rows,pairs}.
+- 07:24 dynamic_degree list of H4x's 3 orbit clips started (detached vb1409; exabox Slurm job 259813 on bh-glx-110-a08u14, 30 min; logs in private/mystic-h4x/vb/).
+- 07:45 looks done (rows/look.json, rows/faces-look.txt), judge re-run: VERDICT MISS: O1, O3, O4; cannot be decided: O2 at frame 120, O1's tracked-DET cell; O8 waits for the scoring.
+- 07:35 note ROWS mystic-h4x orbit posted; 07:37 note ROWS mystic-h4x faces posted (texts in rows/note-orbit.txt, rows/note-faces.txt).
+- MISS branch of the spec: no sulphur note, no commit, no push. The worktree draft is reverted; it is kept as t1409/draft-prompt-default.patch
+  (policy.py row + test row; the test row fails on the base policy: 1 failed, 57 passed; 58 pass with it). Its comment text says the lines hold on the orbit: rewrite it before any landing.
+Next (only if O8 is not in yet): read `grep -h "^VB" /home/smarton/fasth3/private/mystic-h4x/vb/*.dd.log`, add "O8": [a, b, c] to rows/look.json,
+  `bash t1409/post1409.sh judge`, post note `ROWS mystic-h4x motion`, note the exabox job's end, file the obligation receipt o497, hand off.
