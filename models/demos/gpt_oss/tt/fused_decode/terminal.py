@@ -23,6 +23,7 @@ straight into the decode token input (tt_out_tok). The candidate ids are exact: 
 the union of the per-core (or per-row) top-32s, and the merges and the greedy pick order ties by the lowest vocab id.
 """
 
+
 import torch
 from loguru import logger
 
@@ -30,6 +31,7 @@ import ttnn
 from models.common.sampling.generator import SamplingGenerator
 from models.common.sampling.tt_sampling import TTSampling
 
+from ..weight_source import dense_rounded_tag
 from .boundary import KERNEL_DIR
 from .config import (
     DECODE_GREEDY_SAMPLER,
@@ -98,7 +100,10 @@ class DecodeTerminal:
             layouts,
             rows,
             LM_HEAD_DECODE_WEIGHT_DTYPE,
-            _cache_name(tensor_cache_path, f"lm_head.weight_stream_{dt}_vd{self.vd}_b{banks}"),
+            _cache_name(
+                tensor_cache_path,
+                f"lm_head.weight_stream_{dt}_vd{self.vd}_b{banks}" + dense_rounded_tag(),
+            ),
         )
 
         replicate = ttnn.ReplicateTensorToMesh(mesh_device)
