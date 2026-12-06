@@ -1,0 +1,153 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+
+# SPDX-License-Identifier: Apache-2.0
+
+"""TT language model (ReLU² FFN, layer 0, prefill) and its KV cache against the official model's capture on one
+Blackhole P100."""
+
+from dataclasses import replace
+
+import pytest
+import torch
+from loguru import logger
+
+import ttnn
+from models.experimental.alpamayo2_edge.common.sampling import MAX_NEW_TOKENS
+from models.experimental.alpamayo2_edge.common.weights import load_weights
+from models.experimental.alpamayo2_edge.tests._util import checkpoint_only, pcc
+from models.experimental.alpamayo2_edge.validation.cases import PCC
+from models.experimental.alpamayo2_edge.tt.model_config import LM_FFN_DTYPE
+from models.experimental.alpamayo2_edge.tt.text import AlpamayoCache, ReluSquaredFeedForward, TtLanguageModel
+from models.tt_dit.utils import tensor
+from models.tt_dit.utils.check import assert_quality
+from models.tt_dit.utils.substate import substate
+
+
+@pytest.fixture(scope="module")
+def layer0_state(model_dir) -> dict:
+    """The LM's embedding and layer 0, in our keys, for the single-layer tests."""
+    return TtLanguageModel.convert_state(load_weights(model_dir, "vlm.model.language_model.", num_layers=1), head={})
+
+
+def test_relu2_ffn(device, cfg, layer0_state, blocks):
+    x, golden = blocks["lm_ffn"]["x"], blocks["lm_ffn"]["out"]
+
+    ffn = ReluSquaredFeedForward(cfg.text.hidden, cfg.text.mlp, device=device, dtype=LM_FFN_DTYPE)
+    ffn.load_torch_state_dict(substate(layer0_state, "layers.0.ff"))
+    out = tensor.to_torch(ffn.forward(tensor.from_torch(x, device=device)))
+    assert out.shape == golden.shape
+    assert_quality(golden, out, pcc=PCC)
+
+
+@pytest.mark.timeout(1500)
+def test_text_layer(device, cfg, layer0_state, sample_inputs, blocks):
+    """Layer 0 on random hidden states, fed through `forward` as all-vision rows so the real prefill path runs; the
+    official golden is its LM forward cut to layer 0, with the same causal mask and M-RoPE."""
+    tcfg = replace(cfg.text, layers=1)
+    hidden, golden = blocks["lm_layer0"]["x"], blocks["lm_layer0"]["out"]
+    position_ids = blocks["lm_layer0"]["position_ids"]
+    seq = position_ids.shape[-1]
+
+    config = replace(TtLanguageModel.config_from(tcfg), final_norm=False, final_linear=False)
+    model = TtLanguageModel(config, device=device)
+    # The model is built without the final norm and head, so their tensors are not loaded.
+    model.load_torch_state_dict({k: v for k, v in layer0_state.items() if not k.startswith("final_norm.")})
+    out = model.forward(
+        tensor.from_torch(sample_inputs.input_ids, device=device, dtype=ttnn.uint32),
+        positions=tensor.from_torch(position_ids.float(), device=device, dtype=ttnn.float32),
+        vision_embeds=tensor.from_torch(hidden[0], device=device),
+        vision_mask=tensor.from_torch(torch.ones(1, seq), device=device),
+        skip_final_linear=True,
+    )
+    out = tensor.to_torch(out)
+    assert out.shape == golden.shape
+    logger.info(f"layer 0 PCC {pcc(golden, out) * 100:.4f} %")
+    assert_quality(golden, out, pcc=PCC)
+
+
+@pytest.mark.timeout(1500)
+def test_prefill(device, cfg, sample_inputs, official):
+    inputs = sample_inputs
+    seq = inputs.input_ids.shape[1]
+    last = cfg.text.layers - 1
+    golden = {
+        "vision": official["vision"],
+        "logits": official["logits"][:1],
+        "k": {layer: official["k"][layer][:, :, :seq] for layer in (0, last)},
+        "v": {layer: official["v"][layer][:, :, :seq] for layer in (0, last)},
+    }
+    image_rows = inputs.input_ids == cfg.tokens.image
+    logger.info(f"S={seq}, {golden['vision'].shape[0]} vision rows, {cfg.text.layers} layers")
+
+    model = TtLanguageModel.from_checkpoint(cfg, device=device)
+    cache = AlpamayoCache(
+        device=device,
+        size=AlpamayoCache.size_for(seq, max_new_tokens=MAX_NEW_TOKENS, action_rows=cfg.action.n_waypoints),
+        batch_size=1,
+    )
+
+    logits = model.prefill(
+        tensor.from_torch(inputs.input_ids, device=device, dtype=ttnn.uint32),
+        positions=tensor.from_torch(inputs.position_ids.float(), device=device, dtype=ttnn.float32),
+        vision_embeds=tensor.from_torch(golden["vision"], device=device),
+        vision_mask=tensor.from_torch(image_rows, device=device),
+        cache=cache,
+    )
+    logits = tensor.to_torch(logits).float()
+    assert logits.shape == (1, cfg.text.vocab)
+    logger.info(
+        f"last-token logits PCC {pcc(golden['logits'], logits) * 100:.4f} %, "
+        f"argmax tt {int(logits.argmax())} official {int(golden['logits'].argmax())}"
+    )
+
+    assert int(tensor.to_torch(cache.position)[0]) == seq
+    results = {}
+    for layer in golden["k"]:
+        k, v = (tensor.to_torch(t) for t in cache.layer_kv(layer))
+        assert k.shape == v.shape == (1, cfg.text.kv_heads, cache.size, cfg.text.head_dim)
+        for name, actual, expected in (("K", k, golden["k"][layer]), ("V", v, golden["v"][layer])):
+            results[f"{name}{layer}"] = (expected, actual[:, :, :seq])
+            logger.info(f"layer {layer} {name} PCC {pcc(expected, actual[:, :, :seq]) * 100:.4f} %")
+
+    assert_quality(golden["logits"], logits, pcc=PCC)
+    for expected, actual in results.values():
+        assert_quality(expected, actual, pcc=PCC)
+
+
+# Weight-independent.
+@checkpoint_only
+def test_cache_from_kv(device, cfg):
+    tcfg = cfg.text
+    rows = 100
+    generator = torch.Generator().manual_seed(0)
+    k = [torch.randn(1, tcfg.kv_heads, rows, tcfg.head_dim, generator=generator) for _ in range(2)]
+    v = [torch.randn(1, tcfg.kv_heads, rows, tcfg.head_dim, generator=generator) for _ in range(2)]
+    size = AlpamayoCache.size_for(rows, max_new_tokens=MAX_NEW_TOKENS, action_rows=cfg.action.n_waypoints)
+    cache = AlpamayoCache.from_kv(k, v, size=size, device=device)
+    assert cache.size == size and cache.batch_size == 1
+    assert int(tensor.to_torch(cache.position)[0]) == rows
+
+    for layer in range(2):
+        for actual, expected in zip(cache.layer_kv(layer), (k[layer], v[layer])):
+            assert actual.dtype == ttnn.bfloat16 and actual.layout == ttnn.TILE_LAYOUT
+            actual = tensor.to_torch(actual)
+            assert actual.shape == (1, tcfg.kv_heads, size, tcfg.head_dim)
+            assert torch.equal(actual[:, :, :rows], expected.bfloat16())
+            assert not actual[:, :, rows:].any()
+
+    repeated = cache.repeat_to(3)
+    assert repeated.batch_size == 3 and repeated.size == size
+    assert tensor.to_torch(repeated.position).tolist() == [rows] * 3
+    for layer in range(2):
+        for actual, source in zip(repeated.layer_kv(layer), cache.layer_kv(layer)):
+            assert torch.equal(tensor.to_torch(actual), tensor.to_torch(source).expand(3, -1, -1, -1))
+
+
+# Weight-independent.
+@checkpoint_only
+def test_cache_rejects_bad_sizes(device, cfg, expect_error):
+    shape = (1, cfg.text.kv_heads, 200, cfg.text.head_dim)
+    with expect_error(ValueError, "multiple of 64"):
+        AlpamayoCache(device=device, size=100, batch_size=1)
+    with expect_error(ValueError, "cannot hold"):
+        AlpamayoCache.from_kv([torch.zeros(shape)], [torch.zeros(shape)], size=192, device=device)
