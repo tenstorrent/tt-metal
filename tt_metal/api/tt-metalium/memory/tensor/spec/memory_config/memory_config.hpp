@@ -31,6 +31,9 @@ struct PrepopulatedShardSpecs;
 class MemoryConfig final {
 public:
     MemoryConfig();  // Interleaved DRAM
+
+    /// Creates a config with the given layout, buffer type and shard spec, and default other settings. Throws if an
+    /// INTERLEAVED layout comes with a shard spec.
     explicit MemoryConfig(
         TensorMemoryLayout memory_layout,
         BufferType buffer_type = BufferType::DRAM,
