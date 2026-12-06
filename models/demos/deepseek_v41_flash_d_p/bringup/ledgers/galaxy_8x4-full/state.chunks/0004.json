@@ -1197,6 +1197,39 @@
    "PL.9#test_packed_walls.6.0": "PASS"
   }
  },
+ "PL.9S": {
+  "attempts": 0,
+  "duration_s": 193.0,
+  "history": [
+   {
+    "reused": [
+     "PL.9S#test_determinism"
+    ],
+    "s": 193.0,
+    "status": "PASS",
+    "t": "2026-12-06T16:18:41"
+   }
+  ],
+  "last_run": "2026-12-06T16:18:37",
+  "log": "/scratch/dnijemcevic/bringup/deepseek_v41_flash_d_p/runs/galaxy_8x4-full/run1/logs/PL.9S.log",
+  "rc": 0,
+  "reason": [],
+  "stamp": {
+   "reused": [
+    "PL.9S#test_determinism"
+   ],
+   "units": {
+    "PL.9S": "653cfbeea9f20165",
+    "PL.9S#test_determinism": "69e22c28988191de"
+   }
+  },
+  "started": "2026-12-06T16:15:24",
+  "status": "PASS",
+  "units": {
+   "PL.9S": "PASS",
+   "PL.9S#test_determinism": "PASS"
+  }
+ },
  "WD.1": {
   "agent": {
    "defs": {
