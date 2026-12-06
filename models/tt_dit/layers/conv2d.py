@@ -440,8 +440,10 @@ class Conv2d(Module):
         self.ccl_manager = ccl_manager
         self.use_barrier = use_barrier
 
-        # (batch, height, width, num_slices, padding) -> device (weight, bias) prepared for that input.
-        self._prepared: dict[tuple, tuple[ttnn.Tensor, ttnn.Tensor | None]] = {}
+        # Preparation config -> device (weight, bias) prepared under it.
+        self._prepared: dict[ttnn.Conv2dWeightsBiasPrepConfig, tuple[ttnn.Tensor, ttnn.Tensor | None]] = {}
+        # (batch, height, width, num_slices, padding, input memory config, layout, dtype) -> preparation config.
+        self._prep_configs: dict[tuple, ttnn.Conv2dWeightsBiasPrepConfig] = {}
 
     @classmethod
     def from_torch(
@@ -478,6 +480,7 @@ class Conv2d(Module):
             if bias is not None:
                 ttnn.deallocate(bias)
         self._prepared.clear()
+        self._prep_configs.clear()
 
     def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
         self._release_prepared()
@@ -549,36 +552,37 @@ class Conv2d(Module):
             config_tensors_in_dram=self.config_tensors_in_dram,
         )
 
-        # The prepared layout depends on the input size, the slice config and the padding, which a caller
-        # may change between calls. The input memory config, layout and dtype also reach
-        # prepare_conv_weights but are not in the key: this assumes each Conv2d instance always gets
-        # inputs with the same memory config, layout and dtype.
-        prepared_key = (b, h, w, num_slices, self.padding)
+        base_kwargs = {
+            "in_channels": in_channels,
+            "out_channels": out_channels,
+            "batch_size": b,
+            "input_height": h,
+            "input_width": w,
+            "kernel_size": self.kernel_size,
+            "stride": self.stride,
+            "padding": self.padding,
+            "dilation": self.dilation,
+            "groups": 1,
+            "device": self.mesh_device,
+            "conv_config": conv_config,
+        }
+        weight_kwargs = {
+            "input_memory_config": x.memory_config(),
+            "input_layout": x.get_layout(),
+            "has_bias": self.bias is not None,
+            "input_dtype": x.dtype,
+            "slice_config": slice_config,
+            **base_kwargs,
+        }
+        input_key = (b, h, w, num_slices, self.padding, x.memory_config(), x.get_layout(), x.dtype)
+        prepared_key = self._prep_configs.get(input_key)
+        if prepared_key is None:
+            prepared_key = ttnn.get_conv_weights_prep_config(**weight_kwargs)
+            self._prep_configs[input_key] = prepared_key
         prepared_weight, prepared_bias = self._prepared.get(prepared_key, (None, None))
         if prepared_weight is None:
-            base_kwargs = {
-                "in_channels": in_channels,
-                "out_channels": out_channels,
-                "batch_size": b,
-                "input_height": h,
-                "input_width": w,
-                "kernel_size": self.kernel_size,
-                "stride": self.stride,
-                "padding": self.padding,
-                "dilation": self.dilation,
-                "groups": 1,
-                "device": self.mesh_device,
-                "conv_config": conv_config,
-            }
             prepared_weight = ttnn.prepare_conv_weights(
-                weight_tensor=self.weight.data,
-                weights_format="OIHW",
-                input_memory_config=x.memory_config(),
-                input_layout=x.get_layout(),
-                has_bias=self.bias is not None,
-                input_dtype=x.dtype,
-                slice_config=slice_config,
-                **base_kwargs,
+                weight_tensor=self.weight.data, weights_format="OIHW", **weight_kwargs
             )
             prepared_weight = ttnn.to_device(prepared_weight, self.mesh_device)
             if self.bias is not None:
