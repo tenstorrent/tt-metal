@@ -12,6 +12,7 @@ from __future__ import annotations
 import sys
 import tempfile
 import unittest
+from dataclasses import asdict
 from pathlib import Path
 
 TESTS_DIR = Path(__file__).resolve().parent
@@ -24,6 +25,7 @@ from diag.galaxy import TRAY_TO_UBB_NIBBLE, expected_bdf, format_bdf  # noqa: E4
 from diag.model import FAIL, PASS, SKIP, WARN, Phase  # noqa: E402
 from diag.naming import chip  # noqa: E402
 from diag.snapshot_checks import _thermal_and_telemetry  # noqa: E402
+from diag.verdict import verdict_lines  # noqa: E402
 
 
 def all_bdfs():
@@ -171,12 +173,14 @@ class TestAer(unittest.TestCase):
             root = Path(t)
             self._sysfs(root, "0000:02:00.0", corr=3, nonfatal=0, fatal=1)
             self._sysfs(root, "0000:05:00.0", vendor="0x8086", corr=9)
-            self.assertEqual(read_aer_totals(root), {"0000:02:00.0": {"corr": 3, "nonfatal": 0, "fatal": 1}})
+            self.assertEqual(
+                read_aer_totals(root), {"0000:02:00.0": {"corr": 3, "rxerr": 0, "nonfatal": 0, "fatal": 1}}
+            )
 
     def test_unreadable_counter_is_left_out(self):
         with tempfile.TemporaryDirectory() as t:
             self._sysfs(Path(t), "0000:02:00.0", corr=3)
-            self.assertEqual(read_aer_totals(Path(t)), {"0000:02:00.0": {"corr": 3}})
+            self.assertEqual(read_aer_totals(Path(t)), {"0000:02:00.0": {"corr": 3, "rxerr": 0}})
 
     def test_no_change_passes(self):
         a = {"0000:02:00.0": {"corr": 5, "nonfatal": 0, "fatal": 0}}
@@ -263,6 +267,64 @@ class TestAer(unittest.TestCase):
 
     def test_uncorrectable_errors_still_fail_with_counters_missing(self):
         self.assertEqual(aer_check({"0000:02:00.0": {"fatal": 1}}, 1.0, 2, {"0000:03:00.0": ["corr"]}).status, FAIL)
+
+    BDF = "0000:c7:00.0"  # tray 3
+
+    def _run(self, *windows, rxerr=True):
+        """aer_check over *windows* of ``(minutes, new correctable errors)`` on one chip, all receiver errors or none."""
+        ws = [(m / 60, {self.BDF: {"corr": n, "rxerr": n if rxerr else 0}} if n else {}) for m, n in windows]
+        new = {self.BDF: {"corr": sum(n for _, n in windows), "rxerr": sum(n for _, n in windows) if rxerr else 0}}
+        return aer_check(new, sum(m for m, _ in windows) / 60, 32, windows=ws)
+
+    def test_a_steady_rate_over_the_whole_run_fails_with_the_pcie_repair_line(self):
+        # 17.1/h over a 31.6 min run is 9 receiver errors, however the resets split the run.
+        for windows in (
+            ((31.6, 9),),
+            ((10.5, 3), (10.5, 3), (10.6, 3)),
+            ((10.5, 5), (10.5, 2), (10.6, 2)),
+            ((18.0, 7), (13.6, 2)),
+            ((25.0, 7), (6.6, 0)),
+        ):
+            with self.subTest(windows=windows):
+                c = self._run(*windows)
+                self.assertEqual(c.status, FAIL)
+                self.assertIn("not a one-off burst", c.details)
+                self.assertEqual(list(c.data["repeated"]), [self.BDF])
+                p = Phase(name="pcie_aer")
+                p.add(c)
+                p.rollup()
+                lines = verdict_lines({"phases": {"pcie_aer": asdict(p)}})
+                fault = next(x for x in lines if x.startswith("Fault 1:"))
+                self.assertIn(f"{self.BDF} (UBB3/U7)", fault)
+                self.assertIn("  Repair: reseat UBB3's host PCIe cable", lines[lines.index(fault) + 1])
+
+    def test_over_the_rate_in_two_windows_fails_whatever_the_errors(self):
+        self.assertEqual(self._run((10, 4), (10, 0), (10, 3), rxerr=False).status, FAIL)
+
+    def test_a_one_off_burst_then_quiet_warns(self):
+        for rxerr in (True, False):
+            with self.subTest(rxerr=rxerr):
+                c = self._run((5, 10), (26.6, 0), rxerr=rxerr)
+                self.assertEqual(c.status, WARN)
+                self.assertEqual(c.data["repeated"], {})
+
+    def test_a_burst_then_too_few_to_keep_the_rate_warns(self):
+        self.assertEqual(self._run((10, 8), (21.6, 1)).status, WARN)
+
+    def test_a_window_needs_repeat_min_errors_to_count(self):
+        self.assertEqual(self._run((6, 2), (6, 2), rxerr=False).status, WARN)
+
+    def test_a_steady_rate_of_other_correctable_errors_in_one_window_warns(self):
+        self.assertEqual(self._run((31.6, 9), rxerr=False).status, WARN)
+
+    def test_the_window_keeps_a_window_per_reset(self):
+        reads = iter([{self.BDF: {"corr": n, "rxerr": n}} for n in (0, 3, 0, 3)])
+        w = AerWindow(lambda: next(reads))
+        w.mark()
+        w.rebase()
+        c = w.check()
+        self.assertEqual([d for _, d in w.windows], [{self.BDF: {"corr": 3, "rxerr": 3}}] * 2)
+        self.assertEqual(c.status, FAIL)
 
 
 if __name__ == "__main__":
