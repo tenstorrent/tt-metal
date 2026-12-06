@@ -359,6 +359,13 @@ served suffix most: the host plan is ~13% of a 2K suffix at 4K context), bound b
   within noise: 32K 3.901 -> 3.882 s, 4K 0.567 -> 0.562, 2K suffix at ctx 8192 0.519 -> 0.517, 1K suffix 0.438 ->
   0.451 (reps spread ~0.01-0.02 s). The host top-8 wait is not on the critical path at these sizes (pf_prof23: moe.route
   0.181 s at 32K is mostly the device topk + read, not the host). Stays off; the code stays opt-in.
+- (b) moe_dev_plan NOT flipped (pf_moeplan21b, 2026-12-06 05:48Z, same-snapshot baselines): plan == host tables /
+  items bitwise (12 upload cases uint32 / uint16, 2 topk + all_gather cases); logits bitwise equal everywhere. Speed:
+  2K suffix at ctx 8192 0.509 -> 0.471 s (-0.035, > 2x spread), but 32K 3.857 -> 5.32 / 5.68 s (+1.5-1.8 s) and the
+  1K suffix 0.433 -> 0.526 / 0.674 / 0.678 s, slower each rep. The plan kernel alone is no faster than the host plan
+  (Sp 8192: 2.44 vs 1.22 ms; Sp 1024: 1.12 vs 1.03 ms). Lead (not debugged): the dev path allocates per call
+  (ttnn.empty table, weight upload, all_gather output); the growth over reps points at DRAM fragmentation or queue
+  serialization. Stays opt-in.
 - Op-level profile (pf_prof23, d3cb7c9d01c; 32K plain 3.882 s, profiled 5.035 s): qsa 1.213, moe.experts 0.554, ccl
   0.476, gr.head 0.302, inject 0.262, gr (tail) 0.250, gdn.core 0.227, moe.combine 0.217, moe.tables 0.185, moe.route
   0.181, gdn.conv_gates 0.144, gdn.in_proj 0.143, moe.items 0.135, gr.w_down 0.132, gr.w_up 0.130, gr.mid 0.099,
@@ -404,7 +411,7 @@ served suffix most: the host plan is ~13% of a 2K suffix at 4K context), bound b
 | GDN fused port (gdn_fused: stock fused structure with our kernels, dl - 1 in prep) | 3-4 | ~3 (2 CPU + 2 device jobs, one lost to a bad enum name) |
 | experts GU / D stream (xp_gus) | 1 | ~1 (rejected: bitwise equal, not faster) |
 | MoE fix 1a: moe_overlap (non-blocking top-8 read, device work queued before the host wait) | 1-1.5 | ~0.9 (rejected: bitwise equal, gain within noise) |
-| MoE fix 1b: moe_dev_plan (PfPlan kernel, host mock == host tables / items bitwise) | 4-5 | ~1.5 CPU so far (device gate pf_moeovl21 pending) |
+| MoE fix 1b: moe_dev_plan (PfPlan kernel, host mock == host tables / items bitwise) | 4-5 | ~2 (not flipped: 32K +1.5 s, 1K suffix degrades per rep; 2K suffix -0.035 s) |
 | MoE fix 1c (experts kernel efficiency): bounded on paper, not built (DRAM-bound: ~820 MB / chip / 8192-token call) | 0.3 | 0.3 |
 | warm bucket cap (test_generator_accuracy max_seq_len 4096) | 0.3 | 0.3 |
 | GR fix 2 step A: gr_inj (inject folded into the GR head, PFGH_INJ) | 2 | ~0.8 CPU so far (device gate pf_grinj22 pending) |
