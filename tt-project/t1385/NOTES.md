@@ -1,46 +1,45 @@
-# Task 1385: per-request key for a text-only prompt on H3 frame requests
+# Task #1385 notes (state at 21:20 PST 12-05, run 4993)
 
-State of 20:15 PST 2026-12-05 (run 4977). Times PST.
+## Landed
+- Piece 1, the key `MINIMAX_H3_PROMPT_KEYFRAMES` (0 text-only, 1 frames in the prompt, unset = per-job default): ltx-rt 3170ed33b257.
+- Piece 2, text-only default for ErosMax v1t start picture 10 s 1344x768 8+3: ltx-rt 2e9396fa9340 (about 20:25 PST). Note to sulphur 3ec73887bb21cca3.
 
-## Piece 1 (the key): LANDED
-- Commit 3170ed33b25739852fdc01e2ad2d18bf046d89a6 on origin/ltx-rt (19:53 PST), `landed:` note posted.
-- Key `MINIMAX_H3_PROMPT_KEYFRAMES`: 0 = text-only prompt, 1 = frames in the prompt, unset = frames in the prompt
-  (piece 2: text-only for the listed cell only). Read per request in the pipeline `__call__`.
-- Device test, blx04 job 157 (head 3170ed33b257), cell = ErosMax v1t, ex4 start picture, 10 s 1344x768, 8 small + 3 full:
-  unset-s43 8bcb13ab/3c55131015720f8d (cold), unset-s44 a1b1961e/7c84733e30954915 14.456 s,
-  unset-s42 ecad9bf0/91b112e038af43a6 14.480 s, zero-s43 59241e14/1f62b68aeae61fb1 15.608 s (first text-only),
-  zero-s44 6d72ec85/c1dbfe1f22ca0615 14.219 s, zero-s42 ec926b4f/c5de0d1a4bd345af 14.187 s, one-s43 = unset-s43.
-  Before 14.47 s, after 14.20 s.
-- Notes to sulphur: 1abafec173d8d733 (the commit) and 307405f2f38c4677 (reply to its d7d2c6c25edb459b, with the Mystic rows).
-- Evidence copies in the run folder: out/ponytail-p1.json, out/checks-p1.json, out/checks-p1.log.
+## Open: the wider default (coordinator updates of 20:37 and 20:51 PST 12-05)
+Text-only by default per model and recipe at every start-picture length and size. Gate: `RULE-WIDER-2026-12-05.txt`
+(never rewrite; dated additions only). Recipes E1 ErosMax 8+3, E2 ErosMax 4+3, E3 first+last 3+1 Euler, E4 first+last
+one pass 4 Euler, M1 Mystic 8+3 LCM.
 
-## Piece 2 (text-only by default for the cell): READY, NOT PUSHED
-- Head 2e9396fa93401a5417cbdcd59b87b8f5cd665f2c (push branch and local branch `t1385-p2`), parent 3170ed33b257.
-  89 added lines. Ponytail review pass, `ttp checks` 4 passed, CPU test file 100 passed, slop clean.
-  Base failing proof: 1 failed, 9 passed (tree /tmp/t1385-p2base, test
-  `test_only_the_listed_start_frame_job_sends_its_prompt_as_text_alone_by_default`).
-- Neighbour shapes on the landed head, blx04 job 166 (key unset): fl-s43 1de86237/5d4763b2a68c66f4 (fl2va, 2 pictures),
-  s6-s43 05363d28/ba20fbc16736102f (fl2va, 1 picture, 14.417 s), r2-s43 822f2c40/73401b11328ee783 (fl2va, 13.512 s).
-- Chain k2b (detached `chain1385c`, label p2, blx04 job 171 submitted 20:09 PST): plan unset-s43, fl-s43, s6-s43,
-  r2-s43, one-s43, unset-s44, unset-s42, optional zero-s43. Done check:
-  `ttp detach --check tt-project/state/runs/4977/chain1385c.rc`. Rows: /home/smarton/fasth3/data/t1385/out/p2/renders.jsonl.
-  Expected: unset-s43 = 59241e14/1f62b68aeae61fb1 as `t2va` with 0 pictures; unset-s44 = 6d72ec85/c1dbfe1f22ca0615;
-  unset-s42 = ec926b4f/c5de0d1a4bd345af; one-s43 = 8bcb13ab/3c55131015720f8d (`fl2va`); zero-s43 = 59241e14;
-  fl, s6, r2 = job 166's hashes with `fl2va`.
+Two candidate heads, both one commit on origin/ltx-rt 2e9396fa9340, in worktree `tt-project/worktrees/t1385`:
+- C  = cbfd1b181c0697501755c3c9daf9992f8ab06487 (task branch and `t1385-full`): E1-E4 + M1. CPU 111 passed. Message /tmp/t1385-msg-wider.txt.
+- C' = 306431f78be2f24da158e7f611895aebe371b2eb (`t1385-reduced`): E1 wider + M1 only. CPU 110 passed. Message /tmp/t1385-msg-reduced.txt.
 
-## Gate for piece 2
-- Task 1380's rule file /home/smarton/fasth3/private/blur-textonly/RULE-TEXTONLY.txt, addition of 19:08 PST (M1):
-  (a) dynamic_degree of text-only not lower by more than 0.10 on the three-seed mean; (b) the look finds the prompted action.
-- 20:09 PST: (b) holds 3 of 3; (a) open: t10/vb/srv-ex4-10-text-s43.dd.log and srv-ex4-10-tree-s44.dd.log empty
-  (exabox job 259214 running); the other four scores are 0.0.
-- Coordinator, 20:02 PST: hand off `waiting` until a note starting `ROWS motion` exists in task 1380's newest run
-  folder, or 90 minutes; the Mystic cell gets no default. Probe: tt-project/t1385/wait-rows.sh (deadline 21:42 PST).
+Head tests on blx04 (chains detached from run 4993; files `{w2,w3,x2,x3}.{log,results,state,done}` here; clips under
+/home/smarton/fasth3/data/t1385/out/<label>):
+- w2 (v1t on C): job 180. w3 (v1tm025 on C): job 181. x2 (v1t on C'): job 182. x3 (v1tm025 on C'): submitted by its chain once the task has under 3 jobs in line.
+- Probe: `tt-project/t1385/wait-wider.sh <epoch>`.
 
-## Next step
-1. Read task 1380's `ROWS motion` note and the two dd logs; read k2b's rows against the expected hashes.
-2. Rows hold and origin/ltx-rt still 3170ed33b257: size check, `ttp push`, `ttp note "landed: <sha> ..."`, the second
-   note to sulphur (cell, key values, off switch `MINIMAX_H3_PROMPT_KEYFRAMES=1`, warm remark, rows, pairs path
-   /home/smarton/fasth3/private/blur-textonly/t10/pairs), `ttp obligation receipt o497`.
-   ltx-rt moved: rebase, redo review, checks and the device test (1 spare job in the cap of 4).
-3. Rows miss or the coordinator says no: hand off piece 1 done with a follow-up for piece 2; reset the push branch to
-   3170ed33b257 and restore ponytail.json and checks.* from the out/*-p1.* copies.
+## Next step, at the wake
+1. `cd /home/smarton/fasth3/tt-metal && tt-project/harness/bin/fasth3-cpu python_env/bin/python -I tt-project/t1385/spot1385.py w2 | cut -c1-520`,
+   the same for w3, x2, x3. Read LINE (holds or MISSES per spot shape), HEAD (hash checks), warnings, fall-backs to one pass.
+   x labels: 10 s clips against the expected hashes, 5 s and portrait unset clips must EQUAL the w label's text-only clips;
+   x2's e4u clip must run fl2va and differ from 93342498.
+2. Post `ROWS spot-pairs <model>` and, in the same run, one note per start-picture recipe whose motion row is in to sulphur:
+   `ttp note --reply 225e7f3275c94fe1 "<text> [Authored by AI]"` (model, mode, step count and two-pass keys, key value 0,
+   spot rows of both arms, each rule line, shapes not measured, pair files). Put the note id in the ROWS line.
+3. Motion rows: Mystic posted when `/home/smarton/fasth3/private/blur-textonly/mystic/motion-note.posted` exists
+   (note-motion.txt there reads 0.00 on all six clips, line holds). ErosMax E2-E4: task 1380 posts `ROWS motion <shape>`
+   after `/home/smarton/fasth3/private/blur-textonly/shapes.dd.done` (its wake: that file or 22:10 PST); dd logs in
+   `.../{ero4,st31,st4}/vb/*.dd.log`. Line -0.10; one-clip miss goes ahead and is reported (`ROWS motion-one-clip <recipe>`); two or more: not pushed.
+4. Choose the head: all rows in and holding -> C. E2-E4 motion out, Mystic posted -> C' now, E2-E4 later as a commit
+   tree-identical to C (`git checkout t1385-full -- .`; C's device test then covers it by tree hash). Mystic not ready or
+   its spot pair misses -> an ErosMax-only head (new build, new head test). ErosMax spot pair misses -> no push, rows posted.
+5. On the chosen head: point the task branch at it, `ttp slop --diff`, `ttp checks --target origin/ltx-rt`, ponytail review
+   (opus subagent, skill tt-ponytail-review) -> `$TTP_RUN_DIR/ponytail.json` pass, `ttp push --detach`,
+   `ttp note "landed: <sha> ..."`, one note to sulphur per commit as a reply to 1261d57c3d748af4 naming every shape,
+   the off switch (key = 1), rows, shapes measured and not, Mystic's two missed lines (B and F).
+6. `ttp obligation progress o497` every 2 h; `ttp obligation receipt o497` when all is landed and checked.
+
+## Expected hashes (crc32 / latent_sha256)
+ErosMax 10 s 1344x768 8+3: unset or zero s43 59241e14/1f62b68aeae61fb1; one s43 8bcb13ab/3c55131015720f8d.
+ErosMax text arm s42: e4u 93342498/9752fa7027b812fd; st31u 532f0538/d7f1e3afc05b332f; st4u c0bed629/1119efda2649a6c3.
+Mystic 8+3 s43: tree 9fa0b903/c6da4fddaeca9a62; text 43354526/3f92cfd66036bc9d.
