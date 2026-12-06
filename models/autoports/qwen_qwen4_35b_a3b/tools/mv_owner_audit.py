@@ -7,6 +7,41 @@ replicated GR (x_local at B >= 8), in_proj / qkv_proj / out_proj / router, mix G
 branch-sharded GR (GrStream(sharded=True), not the stack default) are modelled too. Usage: python tools/mv_owner_audit.py"""
 
 
+def geometry(K, N, R, xg_nt=None):
+    """(nc, kt, per-reader unit ranges) as Matvec._split"""
+    kt, nt = K // 32, -(-N // 32)
+    cands = [c for c in (4, 2, 1) if nt % c == 0 and (xg_nt is None or xg_nt % c == 0)]
+    for nc in cands:
+        G = nt // nc
+        U = G * kt
+        rng = [(r * U // R, (r + 1) * U // R) for r in range(R)]
+        if not any(a % kt or b % kt for a, b in rng) or nc == 1:
+            break
+    return nc, kt, rng
+
+
+def out_align_audit(prog, R, cap=8):
+    """CB_OUT offsets (the rpb 4 cause, MK_DESIGN): one CB_OUT of `cap` pages per output dtype, shared by every matvec
+    of the program; a reader pushes NC pages per segment that starts a group (complete or owner: ceil(u1 / kt) -
+    ceil(u0 / kt)); an NC-page block never wraps, so a block that starts at page p with p + NC > cap is packed past
+    the CB's end (an NC > 1 matvec entered at an offset not a multiple of NC). Returns [(reader, matvec, entry offset,
+    nc)] for the first straddling block per reader and matvec (old code, QMK_MV_OUT_ALIGN=0)."""
+    off = [dict() for _ in range(R)]
+    hits = []
+    for name, K, N, x, _wd, od in prog:
+        nc, kt, rng = geometry(K, N, R, x)
+        for r, (a, b) in enumerate(rng):
+            o = off[r].get(od, 0)
+            blocks = -(-b // kt) - -(-a // kt)
+            for k in range(blocks):  # NC-page blocks: a block from pos p straddles the end when p + nc > cap
+                p = (o + k * nc) % cap
+                if p + nc > cap:
+                    hits.append((r, name, o, nc))
+                    break
+            off[r][od] = (o + nc * blocks) % cap
+    return hits
+
+
 def split(K, N, R, xg_nt=None):
     kt, nt = K // 32, -(-N // 32)
     cands = [c for c in (4, 2, 1) if nt % c == 0 and (xg_nt is None or xg_nt % c == 0)]
@@ -113,4 +148,14 @@ for R, tag in ((24, "rpb3"), (32, "rpb4")):
             print(
                 f"{tag} B={B} {name:7s} x_local={int(xl)}: {len(h)} readers at risk"
                 + (f": {sorted({x[0] for x in h})} e.g. {h[0][1]} -> {h[0][2]} -> {h[0][3]}" if h else "")
+            )
+            a_ = out_align_audit(prog, R)
+            print(
+                f"{tag} B={B} {name:7s} x_local={int(xl)}: CB_OUT overruns {len(a_)}"
+                + (
+                    f": readers {sorted({x[0] for x in a_})}, matvecs {sorted({(x[1], x[3]) for x in a_})}, "
+                    f"offsets {sorted({x[2] for x in a_})}"
+                    if a_
+                    else ""
+                )
             )

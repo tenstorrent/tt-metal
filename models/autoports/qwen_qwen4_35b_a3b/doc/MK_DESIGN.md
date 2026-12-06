@@ -974,6 +974,12 @@ earlier in the same program); NCRISC waits, then releases the TRISC through a 1-
   pre-swe100 window. Next: the builder's bisect of the state the owner path leaves (which unpacker / math config
   reconfig_full_operand + mm_init does not rewrite), then the full re-init fix with an rpb 3 unit test. The mv_chain
   harness defect comes first, so it can serve as that test.
+  CB_OUT audit (integration, 2026-12-06, tools/mv_owner_audit.py out_align_audit; the builder's cause, fa830f81800):
+  one 8-page CB_OUT per output dtype shared by every matvec of a program, NC pages pushed per segment that starts a
+  group, an NC-page block straddling the CB's end = overrun. Old code (QMK_MV_OUT_ALIGN=0): rpb 3 has NO overrun in
+  any program (GDN / QSA / head / PLE, replicated and branch-sharded GR) at B 1 / 8 / 16 / 32. rpb 4 B=1 GDN overruns
+  exactly readers 0, 3, 7, 10, 14, 17, 21, 24, 28 (attn_up / mlp_up NC 4 from offset 1 / 2): the observed bad set, so
+  the model matches the device; at rpb 4 B >= 8 every reader overruns (GDN / QSA attn_up, mlp_up; head mix_up).
 - All-reduce latency in the layer (tests/time_ring_sweep.py QMK_PERCHIP=1: per chip, aligned on each chip's ar_attn
   end; layers 0 and 2, PASS). "moe_ar 7.6 vs ar_attn 3.0 µs" is a measurement artifact: in test_mk_layer chip c+1
   launches ~160 µs after chip c (chips 1-3 end out_proj 161 / 318 / 475 µs before their ar_attn result), so ar_attn
