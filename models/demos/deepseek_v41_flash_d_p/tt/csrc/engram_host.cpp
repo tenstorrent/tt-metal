@@ -19,6 +19,7 @@
 #include <climits>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
 #include <functional>
@@ -536,6 +537,115 @@ py::tuple engram_job(
     return py::make_tuple(r_valid, r_bad_ids, r_bad_rows, tail_ok, hash_us, tile_us);
 }
 
+namespace {
+
+struct GluedOut {
+    int64_t bad_ids = 0, bad_rows = 0, bad_tail = -1;
+    double hash_us = 0, tile_us = 0;
+};
+
+// engram_glued_job's work (the caller holds no GIL): see engram_glued_job. ``valid`` < 0 in a segment row: up to the
+// first id outside the vocabulary of its n rows (TtEngramRows._valid; IDS_READ_ASYNC's chain, a single chunk).
+GluedOut glued_core(
+    const int64_t* segs,
+    int64_t n_segs,
+    int64_t chunk_rows,
+    const uintptr_t* tiles,
+    const int64_t* tmap,
+    const int64_t* mult,
+    const int64_t* primes,
+    const int64_t* offsets,
+    int64_t tail_len,
+    int64_t vocab,
+    int64_t m,
+    int64_t heads,
+    int64_t pad_id,
+    int64_t dead,
+    const uint8_t* packed,
+    int64_t num_rows,
+    int64_t row_bytes,
+    int threads) {
+    GluedOut r;
+    const auto t0 = std::chrono::steady_clock::now();
+    const int64_t slots = (m - 1) * heads;
+    // every row's hashed table rows (-1: a row no segment hashes -> zero bytes, as tile_block's rid < 0)
+    std::vector<int64_t> h(static_cast<size_t>(chunk_rows * slots), -1);
+    std::vector<HashArgs> args;
+    std::vector<std::pair<int64_t, int64_t>> tasks;  // (segment, 256-row block)
+    args.reserve(static_cast<size_t>(n_segs));
+    for (int64_t k = 0; k < n_segs; ++k) {
+        const int64_t* row = segs + 6 * k;
+        const int64_t* ids = reinterpret_cast<const int64_t*>(row[0]);
+        const int64_t n = row[1], off = row[5];
+        int64_t valid = row[2];
+        if (valid < 0) {
+            valid = n;
+            for (int64_t t = 0; t < n; ++t) {
+                if (ids[t] < 0 || ids[t] >= vocab) {
+                    valid = t;
+                    break;
+                }
+            }
+        }
+        valid = std::max<int64_t>(0, std::min(valid, n));
+        const int64_t* tail = reinterpret_cast<const int64_t*>(row[3]);
+        // the new tail: [tail | token_map[ids[valid - tail_len : valid]]][-tail_len:] (checked when wanted)
+        if (row[4]) {
+            std::vector<int64_t> comp(tail, tail + tail_len);
+            for (int64_t t = std::max<int64_t>(0, valid - tail_len); t < valid; ++t) {
+                comp.push_back(ids[t] >= 0 && ids[t] < vocab ? tmap[ids[t]] : dead);
+            }
+            const int64_t* want = reinterpret_cast<const int64_t*>(row[4]);
+            if (!std::equal(comp.end() - tail_len, comp.end(), want) && r.bad_tail < 0) {
+                r.bad_tail = k;
+            }
+        }
+        args.push_back(HashArgs{
+            ids,
+            tail,
+            tmap,
+            mult,
+            primes,
+            offsets,
+            valid,
+            tail_len,
+            vocab,
+            m,
+            heads,
+            pad_id,
+            dead,
+            h.data() + off * slots,
+            num_rows});
+        for (int64_t b = 0; b < (valid + kHashBlock - 1) / kHashBlock; ++b) {
+            tasks.emplace_back(k, b);
+        }
+    }
+    std::atomic<int64_t> bad{0}, bad_rows{0};
+    pool().parallel_for(static_cast<int64_t>(tasks.size()), threads, [&](int64_t i) {
+        const int64_t n = hash_block(args[tasks[i].first], tasks[i].second, bad_rows);
+        if (n) {
+            bad += n;
+        }
+    });
+    r.bad_ids = bad.load();
+    r.bad_rows = bad_rows.load();
+    const auto t1 = std::chrono::steady_clock::now();
+    if (r.bad_ids == 0 && r.bad_rows == 0) {
+        TileArgs ta{packed, num_rows, row_bytes, h.data(), slots, chunk_rows, 32, {}};
+        ta.outs.reserve(static_cast<size_t>(chunk_rows / 32));
+        for (int64_t j = 0; j < chunk_rows / 32; ++j) {
+            ta.outs.push_back(reinterpret_cast<uint8_t*>(tiles[j]));
+        }
+        run_tile(ta, threads, /*checked=*/true);
+    }
+    const auto t2 = std::chrono::steady_clock::now();
+    r.hash_us = std::chrono::duration<double, std::micro>(t1 - t0).count();
+    r.tile_us = std::chrono::duration<double, std::micro>(t2 - t1).count();
+    return r;
+}
+
+}  // namespace
+
 // ENGRAM_GLUED_ONECALL=on (EH.1): TtEngramRows.fill_tp_glued's host work for a WHOLE glued chunk in one call (one GIL
 // release): ``segs`` [n_segs, 6] int64 rows (ids address (int64, contiguous), rows n, valid rows, tail address, the
 // tail it must leave (address, 0: unchecked), model row offset); every segment's valid rows hashed with its own tail
@@ -563,81 +673,306 @@ py::tuple engram_glued_job(
     int64_t num_rows,
     int64_t row_bytes,
     int threads) {
-    int64_t r_bad_ids = 0, r_bad_rows = 0, r_bad_tail = -1;
-    double hash_us = 0, tile_us = 0;
+    GluedOut r;
     {
         py::gil_scoped_release nogil;
-        const auto t0 = std::chrono::steady_clock::now();
-        const int64_t* segs = reinterpret_cast<const int64_t*>(segs_p);
-        const int64_t* tmap = reinterpret_cast<const int64_t*>(token_map);
-        const int64_t slots = (m - 1) * heads;
-        // every row's hashed table rows (-1: a row no segment hashes -> zero bytes, as tile_block's rid < 0)
-        std::vector<int64_t> h(static_cast<size_t>(chunk_rows * slots), -1);
-        std::vector<HashArgs> args;
-        std::vector<std::pair<int64_t, int64_t>> tasks;  // (segment, 256-row block)
-        args.reserve(static_cast<size_t>(n_segs));
-        for (int64_t k = 0; k < n_segs; ++k) {
-            const int64_t* r = segs + 6 * k;
-            const int64_t* ids = reinterpret_cast<const int64_t*>(r[0]);
-            const int64_t n = r[1], valid = std::max<int64_t>(0, std::min(r[2], r[1])), off = r[5];
-            const int64_t* tail = reinterpret_cast<const int64_t*>(r[3]);
-            // the new tail: [tail | token_map[ids[valid - tail_len : valid]]][-tail_len:] (checked when wanted)
-            if (r[4]) {
-                std::vector<int64_t> comp(tail, tail + tail_len);
-                for (int64_t t = std::max<int64_t>(0, valid - tail_len); t < valid; ++t) {
-                    comp.push_back(ids[t] >= 0 && ids[t] < vocab ? tmap[ids[t]] : dead);
-                }
-                const int64_t* want = reinterpret_cast<const int64_t*>(r[4]);
-                if (!std::equal(comp.end() - tail_len, comp.end(), want) && r_bad_tail < 0) {
-                    r_bad_tail = k;
-                }
-            }
-            (void)n;
-            args.push_back(HashArgs{
-                ids,
-                tail,
-                tmap,
-                reinterpret_cast<const int64_t*>(mult),
-                reinterpret_cast<const int64_t*>(primes),
-                reinterpret_cast<const int64_t*>(offsets),
-                valid,
-                tail_len,
-                vocab,
-                m,
-                heads,
-                pad_id,
-                dead,
-                h.data() + off * slots,
-                num_rows});
-            for (int64_t b = 0; b < (valid + kHashBlock - 1) / kHashBlock; ++b) {
-                tasks.emplace_back(k, b);
-            }
-        }
-        std::atomic<int64_t> bad{0}, bad_rows{0};
-        pool().parallel_for(static_cast<int64_t>(tasks.size()), threads, [&](int64_t i) {
-            const int64_t n = hash_block(args[tasks[i].first], tasks[i].second, bad_rows);
-            if (n) {
-                bad += n;
-            }
-        });
-        r_bad_ids = bad.load();
-        r_bad_rows = bad_rows.load();
-        const auto t1 = std::chrono::steady_clock::now();
-        if (r_bad_ids == 0 && r_bad_rows == 0) {
-            const uintptr_t* tiles = reinterpret_cast<const uintptr_t*>(tiles_p);
-            TileArgs ta{
-                reinterpret_cast<const uint8_t*>(packed), num_rows, row_bytes, h.data(), slots, chunk_rows, 32, {}};
-            ta.outs.reserve(static_cast<size_t>(chunk_rows / 32));
-            for (int64_t j = 0; j < chunk_rows / 32; ++j) {
-                ta.outs.push_back(reinterpret_cast<uint8_t*>(tiles[j]));
-            }
-            run_tile(ta, threads, /*checked=*/true);
-        }
-        const auto t2 = std::chrono::steady_clock::now();
-        hash_us = std::chrono::duration<double, std::micro>(t1 - t0).count();
-        tile_us = std::chrono::duration<double, std::micro>(t2 - t1).count();
+        r = glued_core(
+            reinterpret_cast<const int64_t*>(segs_p),
+            n_segs,
+            chunk_rows,
+            reinterpret_cast<const uintptr_t*>(tiles_p),
+            reinterpret_cast<const int64_t*>(token_map),
+            reinterpret_cast<const int64_t*>(mult),
+            reinterpret_cast<const int64_t*>(primes),
+            reinterpret_cast<const int64_t*>(offsets),
+            tail_len,
+            vocab,
+            m,
+            heads,
+            pad_id,
+            dead,
+            reinterpret_cast<const uint8_t*>(packed),
+            num_rows,
+            row_bytes,
+            threads);
     }
-    return py::make_tuple(r_bad_ids, r_bad_rows, r_bad_tail, hash_us, tile_us);
+    return py::make_tuple(r.bad_ids, r.bad_rows, r.bad_tail, r.hash_us, r.tile_us);
+}
+
+// ---------------------------------------------------------------------------------------------- IDS_READ_ASYNC (HS.3)
+// A chunk's engram host chain on ONE native thread, no Python on the way: wait for the ids read (the main thread
+// enqueued column 0's reads and a mesh event behind them, then went on to the setup and layer 0's launches), the ids
+// from the reads' host buffers into natural order, the slots' id history, every engram layer's new tail, and the first
+// engram layer's hash + TILE gather into its staging (glued_core). The Python engram worker only waits for it (one GIL
+// release) and uploads. The thread is started once and lives as long as the process; jobs run in submission order.
+namespace {
+
+using WaitFn = int (*)(const void*);
+
+struct ChainJob {
+    // the read's completion: wait_fn(wait_arg) blocks until the mesh event completed (0) or the wait raised (1)
+    uintptr_t wait_fn = 0, wait_arg = 0;
+    // the ids: src[d] (d < chunk) = the flat index r w + j of natural row d in column 0's reads (row r's uint32 ids at
+    // rows[r]), -1: ``pad``. -> nat [chunk] int64
+    std::vector<uintptr_t> rows;
+    int64_t w = 0, chunk = 0, pad = 0;
+    const int64_t* src = nullptr;
+    int64_t* nat = nullptr;
+    // the slots' id history: [n, 4] (history address (int64), start, nat offset, rows)
+    std::vector<int64_t> hist;
+    // every new tail: [n, 5] (nat offset, rows, valid (-1: up to the first id outside the vocabulary), the tail before
+    // (address), the tail it leaves (address, written))
+    std::vector<int64_t> tails;
+    // the first engram layer's job (glued_core): segment rows [n, 6], tile-row addresses; none when chunk_rows == 0
+    std::vector<int64_t> segs;
+    std::vector<uintptr_t> tiles;
+    int64_t chunk_rows = 0;
+    // the hasher's constants and the resident table
+    const int64_t *tmap = nullptr, *mult = nullptr, *primes = nullptr, *offsets = nullptr;
+    int64_t tail_len = 0, vocab = 0, m = 0, heads = 0, pad_id = 0, dead = 0;
+    const uint8_t* packed = nullptr;
+    int64_t num_rows = 0, row_bytes = 0;
+    int threads = 1;
+    // results
+    int wait_rc = 0;
+    GluedOut out;
+    double wait_us = 0, prep_us = 0;
+    std::chrono::steady_clock::time_point t_start, t_landed, t_done;
+    std::atomic<uint32_t> done{0};
+};
+
+void run_chain(ChainJob& j) {
+    const auto t0 = std::chrono::steady_clock::now();
+    if (j.wait_fn) {
+        j.wait_rc = reinterpret_cast<WaitFn>(j.wait_fn)(reinterpret_cast<const void*>(j.wait_arg));
+    }
+    j.t_landed = std::chrono::steady_clock::now();
+    j.wait_us = std::chrono::duration<double, std::micro>(j.t_landed - t0).count();
+    if (j.wait_rc != 0) {
+        return;
+    }
+    // natural order (uint32 -> int64, as to_torch(..).to(int64) & 0xFFFFFFFF)
+    for (int64_t d = 0; d < j.chunk; ++d) {
+        const int64_t s = j.src[d];
+        j.nat[d] = s < 0 ? j.pad : static_cast<int64_t>(reinterpret_cast<const uint32_t*>(j.rows[s / j.w])[s % j.w]);
+    }
+    for (size_t k = 0; k + 4 <= j.hist.size(); k += 4) {
+        int64_t* h = reinterpret_cast<int64_t*>(j.hist[k]);
+        std::memcpy(h + j.hist[k + 1], j.nat + j.hist[k + 2], static_cast<size_t>(j.hist[k + 3]) * sizeof(int64_t));
+    }
+    for (size_t k = 0; k + 5 <= j.tails.size(); k += 5) {
+        const int64_t* ids = j.nat + j.tails[k];
+        const int64_t n = j.tails[k + 1];
+        int64_t valid = j.tails[k + 2];
+        if (valid < 0) {
+            valid = n;
+            for (int64_t t = 0; t < n; ++t) {
+                if (ids[t] < 0 || ids[t] >= j.vocab) {
+                    valid = t;
+                    break;
+                }
+            }
+        }
+        valid = std::max<int64_t>(0, std::min(valid, n));
+        const int64_t* tail = reinterpret_cast<const int64_t*>(j.tails[k + 3]);
+        std::vector<int64_t> comp(tail, tail + j.tail_len);
+        for (int64_t t = std::max<int64_t>(0, valid - j.tail_len); t < valid; ++t) {
+            comp.push_back(ids[t] >= 0 && ids[t] < j.vocab ? j.tmap[ids[t]] : j.dead);
+        }
+        int64_t* new_tail = reinterpret_cast<int64_t*>(j.tails[k + 4]);
+        std::copy(comp.end() - j.tail_len, comp.end(), new_tail);
+    }
+    const auto t1 = std::chrono::steady_clock::now();
+    j.prep_us = std::chrono::duration<double, std::micro>(t1 - j.t_landed).count();
+    if (!j.tiles.empty()) {  // (a job with no segment writes every row zero, as glued_job)
+        j.out = glued_core(
+            j.segs.data(),
+            static_cast<int64_t>(j.segs.size() / 6),
+            j.chunk_rows,
+            j.tiles.data(),
+            j.tmap,
+            j.mult,
+            j.primes,
+            j.offsets,
+            j.tail_len,
+            j.vocab,
+            j.m,
+            j.heads,
+            j.pad_id,
+            j.dead,
+            j.packed,
+            j.num_rows,
+            j.row_bytes,
+            j.threads);
+    }
+}
+
+class ChainThread {
+public:
+    void submit(ChainJob* j) {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (!started_) {
+                std::thread(&ChainThread::loop, this).detach();  // (lives as long as the process)
+                started_ = true;
+            }
+            q_.push_back(j);
+        }
+        cv_.notify_one();
+    }
+
+private:
+    void loop() {
+        for (;;) {
+            ChainJob* j;
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_.wait(lk, [&] { return !q_.empty(); });
+                j = q_.front();
+                q_.erase(q_.begin());
+            }
+            j->t_start = std::chrono::steady_clock::now();
+            run_chain(*j);
+            j->t_done = std::chrono::steady_clock::now();
+            j->done.store(1, std::memory_order_release);
+            futex_wake_all(&j->done);
+        }
+    }
+
+    static void futex_wake_all(std::atomic<uint32_t>* addr) {
+        syscall(SYS_futex, reinterpret_cast<uint32_t*>(addr), FUTEX_WAKE_PRIVATE, INT_MAX, nullptr, nullptr, 0);
+    }
+
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::vector<ChainJob*> q_;
+    bool started_ = false;
+};
+
+ChainThread& chain_thread() {
+    static ChainThread* t = new ChainThread();  // (never destroyed, as the pool)
+    return *t;
+}
+
+template <typename T>
+std::vector<T> table(uintptr_t p, int64_t n) {
+    const T* b = reinterpret_cast<const T*>(p);
+    return n > 0 ? std::vector<T>(b, b + n) : std::vector<T>();
+}
+
+}  // namespace
+
+// Starts a chunk's chain (see above) on the chain thread and returns its handle at once (the GIL kept: the caller
+// only copies the small tables). Every address must stay valid until chain_wait returned (the Python wrapper holds
+// the objects). ``hist`` [n_hist, 4], ``tails`` [n_tails, 5], ``segs`` [n_segs, 6] int64; ``rows`` [n_rows] and
+// ``tiles`` [chunk_rows / 32] uint64 addresses.
+uintptr_t chain_start(
+    uintptr_t wait_fn,
+    uintptr_t wait_arg,
+    uintptr_t rows_p,
+    int64_t n_rows,
+    int64_t w,
+    uintptr_t src,
+    int64_t chunk,
+    int64_t pad,
+    uintptr_t nat,
+    uintptr_t hist_p,
+    int64_t n_hist,
+    uintptr_t tails_p,
+    int64_t n_tails,
+    uintptr_t segs_p,
+    int64_t n_segs,
+    uintptr_t tiles_p,
+    int64_t chunk_rows,
+    uintptr_t token_map,
+    uintptr_t mult,
+    uintptr_t primes,
+    uintptr_t offsets,
+    int64_t tail_len,
+    int64_t vocab,
+    int64_t m,
+    int64_t heads,
+    int64_t pad_id,
+    int64_t dead,
+    uintptr_t packed,
+    int64_t num_rows,
+    int64_t row_bytes,
+    int threads) {
+    auto* j = new ChainJob();
+    j->wait_fn = wait_fn;
+    j->wait_arg = wait_arg;
+    j->rows = table<uintptr_t>(rows_p, n_rows);
+    j->w = w;
+    j->src = reinterpret_cast<const int64_t*>(src);
+    j->chunk = chunk;
+    j->pad = pad;
+    j->nat = reinterpret_cast<int64_t*>(nat);
+    j->hist = table<int64_t>(hist_p, 4 * n_hist);
+    j->tails = table<int64_t>(tails_p, 5 * n_tails);
+    j->segs = table<int64_t>(segs_p, 6 * n_segs);
+    j->tiles = chunk_rows > 0 ? table<uintptr_t>(tiles_p, chunk_rows / 32) : std::vector<uintptr_t>();
+    j->chunk_rows = chunk_rows;
+    j->tmap = reinterpret_cast<const int64_t*>(token_map);
+    j->mult = reinterpret_cast<const int64_t*>(mult);
+    j->primes = reinterpret_cast<const int64_t*>(primes);
+    j->offsets = reinterpret_cast<const int64_t*>(offsets);
+    j->tail_len = tail_len;
+    j->vocab = vocab;
+    j->m = m;
+    j->heads = heads;
+    j->pad_id = pad_id;
+    j->dead = dead;
+    j->packed = reinterpret_cast<const uint8_t*>(packed);
+    j->num_rows = num_rows;
+    j->row_bytes = row_bytes;
+    j->threads = threads;
+    chain_thread().submit(j);
+    return reinterpret_cast<uintptr_t>(j);
+}
+
+// Waits for a chain (the GIL released; any thread, any number of times) -> (wait rc, bad ids, bad rows, the first
+// segment whose tail differs or -1, wait us, prep us, hash us, gather us, and the job's start, the read's completion
+// and the job's end as steady_clock us).
+py::tuple chain_wait(uintptr_t handle) {
+    auto* j = reinterpret_cast<ChainJob*>(handle);
+    {
+        py::gil_scoped_release nogil;
+        while (j->done.load(std::memory_order_acquire) == 0) {
+            futex_wait(&j->done, 0);
+        }
+    }
+    auto us = [](std::chrono::steady_clock::time_point t) {
+        return std::chrono::duration<double, std::micro>(t.time_since_epoch()).count();
+    };
+    return py::make_tuple(
+        j->wait_rc,
+        j->out.bad_ids,
+        j->out.bad_rows,
+        j->out.bad_tail,
+        j->wait_us,
+        j->prep_us,
+        j->out.hash_us,
+        j->out.tile_us,
+        us(j->t_start),
+        us(j->t_landed),
+        us(j->t_done));
+}
+
+// Waits for a chain (GIL released) and frees it; the handle is invalid after.
+void chain_free(uintptr_t handle) {
+    auto* j = reinterpret_cast<ChainJob*>(handle);
+    {
+        py::gil_scoped_release nogil;
+        while (j->done.load(std::memory_order_acquire) == 0) {
+            futex_wait(&j->done, 0);
+        }
+    }
+    delete j;
+}
+
+// steady_clock now in us (the chain's time base; probes only).
+double steady_us() {
+    return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
 void pack(
@@ -699,5 +1034,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, mod) {
     mod.def("pack", &pack, nogil);
     mod.def("engram_job", &engram_job);  // (releases the GIL itself: it builds its result tuple after)
     mod.def("engram_glued_job", &engram_glued_job);  // (likewise)
+    mod.def("chain_start", &chain_start);            // (HS.3: returns at once; the GIL kept)
+    mod.def("chain_wait", &chain_wait);              // (releases the GIL itself while it waits)
+    mod.def("chain_free", &chain_free);
+    mod.def("steady_us", &steady_us);
     mod.def("set_spin_us", [](int64_t us) { pool().spin_us.store(us); });
 }

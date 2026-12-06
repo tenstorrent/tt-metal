@@ -390,3 +390,148 @@ def pack_into(w: torch.Tensor, s: torch.Tensor, out, threads: int | None = None)
     assert out.strides[1] == 1 and out.flags.writeable, out.strides
     base = out.ctypes.data
     _pack(w, s, base, out.strides[0], base + g, out.strides[0], threads)
+
+
+class Chain:
+    """HS.3 (IDS_READ_ASYNC=on): a chunk's engram chain running on the C++ chain thread (``start_chain``). ``wait()``
+    waits for it with the GIL released once (any thread, any number of times) and raises on a failed read or a bad
+    id / row; ``keep`` holds every object whose address the chain reads or writes until it is freed."""
+
+    def __init__(self, handle: int, keep: list):
+        self._h, self._keep, self._res = handle, keep, None
+
+    def wait(self) -> dict:
+        if self._res is None:
+            rc, bad_ids, bad_rows, bad_tail, wait_us, prep_us, hash_us, tile_us, t0, t1, t2 = build().chain_wait(
+                self._h
+            )
+            assert rc == 0, "the ids read's mesh event wait failed (the completion-queue reader raised)"
+            assert bad_ids == 0, f"token id outside the vocabulary ({bad_ids} reads)"
+            assert bad_rows == 0, f"engram row out of range ({bad_rows} ids)"
+            assert bad_tail < 0, ("segment", bad_tail, "leaves another tail than the chain wrote")
+            self._res = {
+                "ids_wait": wait_us / 1e3,
+                "ids_prep": prep_us / 1e3,
+                "hash": hash_us / 1e3,
+                "lookup_pack": tile_us / 1e3,
+                "chain_t": (t0, t1, t2),  # (steady_clock us: the job's start, the read's completion, its end)
+            }
+        return self._res
+
+    def __del__(self):
+        h, self._h = getattr(self, "_h", None), None
+        if h is not None:
+            build().chain_free(h)  # (waits for it first: the addresses it uses stay alive until then)
+
+
+def _i64(rows, width: int) -> np.ndarray:
+    a = np.ascontiguousarray(np.asarray(rows, dtype=np.int64).reshape(-1, width))
+    return a
+
+
+def start_chain(
+    wait: tuple,
+    rows: np.ndarray,
+    w: int,
+    src: torch.Tensor,
+    nat: torch.Tensor,
+    pad: int,
+    hist: list,
+    tails: list,
+    hasher,
+    layer: int,
+    job=None,
+    threads=None,
+    keep: list | None = None,
+) -> Chain:
+    """HS.3: start a chunk's chain (tt/csrc/engram_host.cpp chain_start) and return at once. ``wait``: (wait function,
+    event) addresses (ttnn mesh_event_wait_handle; (0, 0): no wait); ``rows``: uint64 addresses of column 0's read
+    buffers (uint32, ``w`` ids used a row); ``src`` [chunk] int64: natural row d's flat index r w + j (-1: ``pad``);
+    ``nat`` [chunk] int64 (written); ``hist``: (history int64 tensor, start, nat offset, rows); ``tails``: (nat offset,
+    rows, valid or -1, the tail before (int64 [tail_len]), the tail it leaves (int64 [tail_len], written)); ``job``:
+    None or the first engram layer's (segment rows [(ids, n, valid or -1, tail, want or None, offset)], tile-row
+    addresses (tile_ptrs), chunk rows, the resident table); its hash constants: ``hasher`` / ``layer``."""
+    from models.demos.deepseek_v41_flash_d_p.reference.ngram import DEAD
+
+    chunk = int(nat.numel())
+    assert src.dtype == torch.int64 and src.is_contiguous() and src.numel() == chunk, (src.dtype, src.shape)
+    assert nat.dtype == torch.int64 and nat.is_contiguous(), nat.dtype
+    assert rows.dtype == np.uint64 and rows.flags.c_contiguous, rows.dtype
+    keep = list(keep or ()) + [rows, src, nat]
+    h_tab = []
+    for t, start, off, n in hist:
+        assert t.dtype == torch.int64 and t.is_contiguous() and start + n <= t.numel() and off + n <= chunk
+        h_tab.append((t.data_ptr(), int(start), int(off), int(n)))
+        keep.append(t)
+    t_tab = []
+    for off, n, valid, old, new in tails:
+        for x in (old, new):
+            assert x.dtype == torch.int64 and x.is_contiguous() and x.numel() == hasher.tail_len, (x.dtype, x.shape)
+        assert off + n <= chunk, (off, n, chunk)
+        t_tab.append((int(off), int(n), -1 if valid is None else int(valid), old.data_ptr(), new.data_ptr()))
+        keep += [old, new]
+    if hasher is None:  # (the ids only: no tail, no layer job)
+        assert not t_tab and job is None, "tails / a layer job need the hasher"
+        z = np.zeros(1, dtype=np.int64)
+        tmap = mult = primes = offsets = z
+        hc = (0, 1, 2, 1, 0)  # (tail_len, vocab, m, heads, pad_id: never read)
+    else:
+        tmap, mult, primes, offsets = _hash_consts(hasher, layer)
+        hc = (hasher.tail_len, int(tmap.shape[0]), hasher.max_ngram_size, hasher.n_heads, int(hasher.pad_id))
+    keep += [tmap, mult, primes, offsets]
+    hist_a, tails_a = _i64(h_tab, 4), _i64(t_tab, 5)
+    if job is not None:
+        segs, tiles, chunk_rows, packed = job
+        assert tiles.dtype == np.uint64 and tiles.size * 32 == chunk_rows, (tiles.size, chunk_rows)
+        assert packed.dtype == np.uint8 and packed.strides == (packed.shape[1], 1), packed.strides
+        s_tab, end = [], 0
+        for ids, n, valid, tail, want, off in sorted(segs, key=lambda x: x[5]):
+            assert ids.dtype == torch.int64 and ids.is_contiguous() and ids.numel() >= n, (ids.dtype, ids.shape, n)
+            assert tail.dtype == torch.int64 and tail.is_contiguous() and tail.numel() == hasher.tail_len
+            assert off >= end and off + n <= chunk_rows and off % 32 == 0, ("segments overlap", off, n, end)
+            end = off + n
+            s_tab.append(
+                (
+                    ids.data_ptr(),
+                    int(n),
+                    -1 if valid is None else int(valid),
+                    tail.data_ptr(),
+                    0 if want is None else want.data_ptr(),
+                    int(off),
+                )
+            )
+            keep += [ids, tail] + ([] if want is None else [want])
+        segs_a = _i64(s_tab, 6)
+        keep += [tiles, packed]
+        job_args = (segs_a.ctypes.data, len(s_tab), tiles.ctypes.data, int(chunk_rows))
+        pk = (packed.ctypes.data, packed.shape[0], packed.shape[1])
+    else:
+        segs_a = _i64([], 6)
+        job_args = (segs_a.ctypes.data, 0, 0, 0)
+        pk = (0, 0, 0)
+    keep += [hist_a, tails_a, segs_a]
+    handle = build().chain_start(
+        int(wait[0]),
+        int(wait[1]),
+        rows.ctypes.data,
+        rows.size,
+        int(w),
+        src.data_ptr(),
+        chunk,
+        int(pad),
+        nat.data_ptr(),
+        hist_a.ctypes.data,
+        len(h_tab),
+        tails_a.ctypes.data,
+        len(t_tab),
+        *job_args,
+        tmap.ctypes.data,
+        mult.ctypes.data,
+        primes.ctypes.data,
+        offsets.ctypes.data,
+        *hc,
+        int(DEAD),
+        *pk,
+        _threads(threads),
+    )
+    return Chain(handle, keep)

@@ -12,6 +12,7 @@
 #include <nanobind/stl/optional.h>
 #include <nanobind/stl/shared_ptr.h>
 #include <nanobind/stl/string.h>
+#include <nanobind/stl/pair.h>
 #include <nanobind/stl/vector.h>
 
 #include "ttnn/common/queue_id.hpp"
@@ -22,6 +23,22 @@ using namespace tt::tt_metal;
 // NOLINTBEGIN(bugprone-unused-raii)
 
 namespace ttnn::events {
+
+namespace {
+
+// event_synchronize behind a plain C signature, for native code that waits on a mesh event off the Python thread (no
+// GIL): the caller passes the MeshEvent address from ``mesh_event_wait_handle``. Returns 0 when the event completed,
+// 1 when the wait raised (the completion-queue reader failed).
+int mesh_event_synchronize_c(const void* event) noexcept {
+    try {
+        event_synchronize(*static_cast<const MeshEvent*>(event));
+        return 0;
+    } catch (...) {
+        return 1;
+    }
+}
+
+}  // namespace
 
 void py_module_types(nb::module_& mod) {
     nb::class_<MeshEvent>(mod, "MeshEvent")
@@ -70,6 +87,25 @@ void py_module(nb::module_& mod) {
                 cq_id (int): The Command Queue on which the barrier is being issued.
                 mesh_event (MeshEvent): The Command Queue will stall until this event is completed.
             )doc");
+
+    mod.def(
+        "mesh_event_wait_handle",
+        [](const MeshEvent& event) {
+            return std::make_pair(
+                reinterpret_cast<uintptr_t>(&mesh_event_synchronize_c), reinterpret_cast<uintptr_t>(&event));
+        },
+        nb::arg("mesh_event"),
+        R"doc(
+            A GIL-free wait on a mesh event for native code: (address of ``int fn(const void* event)``, address of
+            this event). ``fn(event)`` blocks like ``event_synchronize`` (a host poll, no device command) and returns
+            0 when the event completed, 1 when the wait raised. The event object must outlive every call.
+
+            Args:
+                mesh_event (MeshEvent): The mesh event to wait on.
+
+            Returns:
+                Tuple[int, int]: (function address, event address).
+        )doc");
 
     mod.def(
         "event_synchronize",

@@ -797,6 +797,36 @@ class TtEngramRows:
         times["upload"] = (time.perf_counter() - t0) * 1e3
         return times
 
+    def chain_stage(self, chunk: int, p: int = 1):
+        """HS.3 (IDS_READ_ASYNC=on, resident table): the staging of a ``chunk``-row upload in ``p`` pieces and its
+        tile-row addresses in model order (``stage_tp_glued``'s, made once a staging) -> (mesh host tensor(s), uint64
+        addresses): the first engram layer's job in the C++ chain (tt/ids_read.PendingIds.start) writes them, as
+        engram_host_cpp.glued_job does."""
+        from . import engram_host_cpp
+
+        assert self._packed is not None, "the chain's layer job: the resident table"
+        q = chunk // int(self.mesh.get_num_devices())
+        host, views, outs = self._staging_tp(q, p)
+        key = (id(outs), "tileptrs")
+        hit = self._lane_outs.get(key)
+        if hit is None or hit[0] is not outs:  # (the same cache entry stage_tp_glued makes)
+            per = (q // p) // 32
+            rows = [o[j * (o.size // per) : (j + 1) * (o.size // per)] for o in outs for j in range(per)]
+            hit = self._lane_outs[key] = (outs, engram_host_cpp.tile_ptrs(rows), rows)
+        return host, hit[1]
+
+    @staticmethod
+    def upload(host, dev) -> float:
+        """The staged rows to the device rows (``fill_tp`` / ``fill_tp_glued``'s upload: one copy, or one a piece) ->
+        ms."""
+        t0 = time.perf_counter()
+        if isinstance(dev, list):  # (each below the pinned-write threshold: non-blocking writes, ``upload_pieces``)
+            for h_, d in zip(host, dev):
+                _COPY_TO_DEVICE(h_, d)
+        else:
+            _COPY_TO_DEVICE(host, dev)  # (GIL released for the copy)
+        return (time.perf_counter() - t0) * 1e3
+
     def stage_tp_glued(self, segs: list, chunk: int, p: int = 1, threads=None):
         """``fill_tp_glued``'s host part: the glued chunk's rows into the staging of ``p`` upload pieces -> (the
         staging's mesh host tensor(s), per phase ms). ENGRAM_GLUED_ONECALL=on (EH.1, C++ with the resident table):

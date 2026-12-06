@@ -263,6 +263,26 @@ class DS41PrefillRuntime:
         nat[end - start :] = PAD_ID
         return nat
 
+    def _ids_async(self) -> bool:
+        """HS.3 IDS_READ_ASYNC=on (read per chunk): the ids read without a wait on the main thread (tt/ids_read), the
+        engram chain in one C++ job; only with engram layers loaded (the engram chain is what waits for it)."""
+        from ..settings import settings
+
+        return settings.get("IDS_READ_ASYNC") == "on" and self.model._engram_pool is not None
+
+    def _pending_ids(self, inp, start: int, end: int):
+        """HS.3: _host_ids enqueued (column 0's reads + a mesh event on CQ 0, no wait); the un-shuffle map made from
+        the load-time server order as _host_ids applies it (natural row d <- its read index; -1 past ``end``)."""
+        import torch
+
+        from ..ids_read import PendingIds
+
+        g = self.geo
+        src = torch.empty(g.chunk, dtype=torch.int64)
+        src[g.server_rows(start).reshape(-1)] = torch.arange(g.sp * g.w, dtype=torch.int64)
+        src[end - start :] = -1
+        return PendingIds(self.mesh_device, inp, src, PAD_ID, g.w)
+
     def _run(
         self,
         inp,
@@ -304,13 +324,26 @@ class DS41PrefillRuntime:
             last = False
         # The engram tails for this chunk: the engine's ids before it (prefill_token_window, the served path: no id
         # history kept per slot), else (an engine sending none) from this slot's own history of what it was fed.
+        # HS.3 (IDS_READ_ASYNC=on): the read enqueued, no wait; the slot's id history, the engram tails and the first
+        # engram layer's rows are made by the C++ chain once the ids landed (the previous chunk's jobs, which write
+        # this slot's tails and history, are done first)
+        async_ids = self._ids_async()
+        if async_ids:
+            model.wait_engram()
         if prev_token_ids is not None:
             st.take_engram_tail(prev_token_ids)
-        ids = self._host_ids(inp, start, run_end)
-        if prev_token_ids is None:
-            st.note_tokens(ids, start, run_end)
+        notes = None
+        if async_ids:
+            ids = self._pending_ids(inp, start, run_end)
+            if prev_token_ids is None:
+                st.note_tail(start)  # (the history before start: no id of this chunk)
+                notes = [(st, 0, run_end - start, start)]
+        else:
+            ids = self._host_ids(inp, start, run_end)
+            if prev_token_ids is None:
+                st.note_tokens(ids, start, run_end)
         # (P.30 / P.31: False skips the decoder; None = not told, every layer. P.51: write_start = global_write_start)
-        model.begin_chunk(ids, start, last=last, write_start=write_start)
+        model.begin_chunk(ids, start, last=last, write_start=write_start, ids_notes=notes)
         # POS_DYNAMIC=on (MB.2): the embedding's natural-order ids made on the device from the engine's input (no second
         # upload; the readback above stays for the engram hash and the slot's id history)
         dev_ids = None
@@ -549,9 +582,14 @@ class DS41PrefillRuntime:
         return make_input(self.mesh_device, descriptor, ids_per_lane)
 
     def _host_ids_packed(self, inp, descriptor):
-        """Engine input (lane-natural order) -> the chunk's ids (tt/packed_device.ids_from_input)."""
-        from ..packed_device import ids_from_input
+        """Engine input (lane-natural order) -> the chunk's ids (tt/packed_device.ids_from_input). HS.3
+        (IDS_READ_ASYNC=on): a tt/ids_read.PendingIds of them (packed_device.pending_ids_from_input; the engram chain
+        waits for it)."""
+        from ..packed_device import ids_from_input, pending_ids_from_input
 
+        if self._ids_async():
+            self.model.wait_engram()  # (the previous chunk's jobs write the slots' tails and history: done first)
+            return pending_ids_from_input(self.mesh_device, inp, descriptor)
         return ids_from_input(self.mesh_device, inp, descriptor)
 
     def prefill_packed(self, input_tensor, kv_cache, descriptor, *, d2h_service=None, metadata_msg=None, acks=True):

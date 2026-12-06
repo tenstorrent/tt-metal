@@ -1152,6 +1152,7 @@ def batch_call_settings(env=None) -> tuple:
     # FABRIC_PROGRAMS (OP.1: tt/settings.fabric_mesh, read per fabric-op call, refreshed likewise)
     # GATHER_TABLE_SOURCE (DT.1: tt/gather_engine.table_on_device, read per engine chunk, refreshed likewise)
     # GATHER_ENGINE_ALWAYS (EA.1: tt/gather_engine.always, read per chunk, refreshed likewise)
+    # IDS_READ_ASYNC (HS.3: tt/runners/adapter._run / prefill_packed, read per chunk, refreshed likewise)
     return (
         "PREFILL_END",
         "PACKED",
@@ -1183,6 +1184,7 @@ def batch_call_settings(env=None) -> tuple:
         "FABRIC_PROGRAMS",
         "GATHER_TABLE_SOURCE",
         "GATHER_ENGINE_ALWAYS",
+        "IDS_READ_ASYNC",
     ) + (() if skip == "replay128" else ("DECODER_SKIP",))
 
 
@@ -1211,6 +1213,7 @@ def batch_call_apply(model) -> None:
         _settings.snap["FABRIC_PROGRAMS"] = _settings._read("FABRIC_PROGRAMS")  # OP.1: likewise
         _settings.snap["GATHER_TABLE_SOURCE"] = _settings._read("GATHER_TABLE_SOURCE")  # DT.1: likewise
         _settings.snap["GATHER_ENGINE_ALWAYS"] = _settings._read("GATHER_ENGINE_ALWAYS")  # EA.1: likewise
+        _settings.snap["IDS_READ_ASYNC"] = _settings._read("IDS_READ_ASYNC")  # HS.3: likewise
     # (CU.1: the WA.3 / QB.1 held-model copy uploads, woa_ensure / wqb_ensure, went with WOA_BANK=off and
     # WQB_BANK_COPIES=both)
     want = _settings.get("DECODER_SKIP")

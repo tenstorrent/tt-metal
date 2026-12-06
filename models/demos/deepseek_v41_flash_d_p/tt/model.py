@@ -314,9 +314,20 @@ class DS41DeviceState:
         """Host, before ``begin_chunk``: the chunk's real ids [start, end) into this slot's id history, and every
         engram layer's tail = the compressed ids of the 3 positions before ``start`` (a follow-up turn starts inside
         the slot's earlier prompt, so the tail its last chunk left is not this chunk's)."""
+        self.ensure_history()[start:end] = tokens.reshape(-1)[: end - start].long()
+        self.note_tail(start)
+
+    def ensure_history(self) -> torch.Tensor:
+        """This slot's id history (int64 [max_seq], made on first use)."""
         if self.history is None:
             self.history = torch.zeros(self.max_seq, dtype=torch.int64)
-        self.history[start:end] = tokens.reshape(-1)[: end - start].long()
+        return self.history
+
+    def note_tail(self, start: int) -> None:
+        """``note_tokens``' tail part (HS.3, IDS_READ_ASYNC=on: the main thread does it before the ids landed; it reads
+        only the history before ``start``): every engram layer's tail = the compressed ids of the 3 positions before
+        ``start``."""
+        self.ensure_history()
         for i, rows in self.model.engram.items():
             t = rows.new_tail()
             last = self.history[max(0, start - t.shape[0]) : start]
@@ -399,6 +410,7 @@ class DS41DeviceState:
             elif n == "candidates":
                 out[n] = self._index_rows(layer, length, self.cands, self.cands_prefix, cfg.cand_topk_blocks, True)
             elif n == "engram_tail":
+                self.model.wait_engram()  # (HS.3: IDS_READ_ASYNC=on writes the tail in the engram chain)
                 out[n] = self.tail[layer].clone()
         return out
 
@@ -1015,6 +1027,7 @@ class TtDS41Model:
         # the main thread dispatches; take_engram_rows waits for its layer's job. engram_times: per layer the last
         # chunk's host ms (hash, lookup / pack, wrap, upload on the worker; wait = what the main thread still waited)
         self._engram_jobs = {}
+        self._ids_pending = None  # HS.3 (IDS_READ_ASYNC=on): the chunk's tt/ids_read.PendingIds (its C++ chain)
         self._engram_pool = None
         if self.engram:  # (ENGRAM_ASYNC=on, its only value since CU.1)
             from concurrent.futures import ThreadPoolExecutor
@@ -1270,8 +1283,11 @@ class TtDS41Model:
         replay: bool = False,
         write_start: int | None = None,
         engram: bool = True,
+        ids_notes: list | None = None,
     ) -> None:
-        """``engram`` (PB.3, PACKED=on): False = begin_packed's per-segment call (the engram rows of the whole packed
+        """``ids_notes`` (HS.3, IDS_READ_ASYNC=on, ``tokens`` a tt/ids_read.PendingIds): the slots' id-history writes
+        (state, ids offset, rows, start) the engram chain does once the ids landed (note_tokens' id part).
+        ``engram`` (PB.3, PACKED=on): False = begin_packed's per-segment call (the engram rows of the whole packed
         chunk are begun once after, _begin_engram_packed). The host input of every engram layer: hash the chunk's ids (pad past actual_end skipped, DS41-26) with the
         active slot's tail, look the rows up (memory-mapped) and send them to the device once. Also empties the
         active slot's ChunkMemo (INDEXER_GLUE=on, P.16; FIX.5): every run of a chunk builds its shared tensors
@@ -1289,6 +1305,15 @@ class TtDS41Model:
         below it are an encoder replay: no history-cache row (compressed KV, index keys, layer 20's caches) below it is
         written, layer 20's KV head does not run on a chunk wholly below it, and the chunk is a replay (every window
         truncated at ``start``, as ``replay``) when it starts below it."""
+        from .ids_read import PendingIds
+
+        plan = None
+        if engram and self.engram and isinstance(tokens, PendingIds):
+            # HS.3 (IDS_READ_ASYNC=on): the chain starts before the setup below (its plan is host only; the device rows
+            # are allocated after the setup, where the off path allocates them). The previous chunk's jobs first: they
+            # write this slot's tails.
+            self.wait_engram()
+            plan = self._chain_plan(tokens, [(0, 0, None, self.state, start)], ids_notes or (), single=True)
         if engram and self._packed is not None:  # (PB.3: a single-request chunk after a packed one)
             self.end_packed()
         g = int(start) if write_start is None else int(write_start)
@@ -1332,9 +1357,12 @@ class TtDS41Model:
             return
         if not self.engram:
             return
-        self.wait_engram()  # a job of the last chunk whose layer did not run: done before its tensor is freed
+        if plan is None:
+            self.wait_engram()  # a job of the last chunk whose layer did not run: done before its tensor is freed
         assert tokens is not None, "begin_chunk needs the chunk's host ids (the engram hash)"
         assert self._engram_pool is not None  # (ENGRAM_ASYNC=on: CU.1 removed the synchronous loop)
+        if plan is not None:
+            return self._begin_engram_chain(plan, start)
         return self._begin_engram_async(tokens, start)
 
     def _window_policy(self, st: DS41DeviceState, start: int, replay: bool) -> None:
@@ -1542,6 +1570,104 @@ class TtDS41Model:
                 self._engram_pending[i] = job
         self._hide_trigger = None if first is None else first + self._hide_defer
 
+    def _chain_plan(self, pending, items: list, hist_notes, single: bool) -> dict:
+        """HS.3 (IDS_READ_ASYNC=on), main thread, before the chunk's setup: the C++ chain's host-only plan, then its
+        start (tt/ids_read.PendingIds.start). ``items``: per request of the chunk (key, ids offset, valid (None: up to
+        the first id outside the vocabulary, the single chunk's pad), slot state or None, start); ``hist_notes``: the
+        slots' id-history writes (state, ids offset, rows, start). Per engram layer and item: the tail before (the
+        slot's, a fresh one at start 0) and a new tensor the chain writes the tail it leaves into (the slot's tail from
+        now on). The first engram layer's rows (the resident table, TP-sharded rows) are staged by the chain into the
+        staging of its upload pieces (``single``: upload_pieces(single=True), the single chunk's; else the packed
+        chunk's). -> the plan _begin_engram_chain / _begin_engram_glued consume."""
+        n = pending.numel()
+        ids = pending.nat  # (written by the chain; read only by the jobs queued after the chain's)
+        tails, by, first = [], {}, None
+        for i, rows in self.engram.items():
+            first = i if first is None else first
+            for key, off, valid, st, start in items:
+                v = n if valid is None else int(valid)
+                old = (rows.new_tail() if start == 0 or st is None else st.tail[i]).long().clone().contiguous()
+                new = torch.empty(rows.hasher.tail_len, dtype=torch.int64)
+                tails.append((off, n - off if valid is None else v, valid, old, new))
+                if st is not None:
+                    st.tail[i] = new
+                by[(i, key)] = (old, new)
+        hist = [(st.ensure_history(), start, off, k) for st, off, k, start in hist_notes]
+        plan = {"pending": pending, "ids": ids, "tails": by, "first": first, "host": None, "pieces": None}
+        layer_job = None
+        if items and first is not None and first in self._engram_full and self.engram[first]._packed is not None:
+            rows = self.engram[first]
+            p = rows.upload_pieces(n, single=single)
+            host, tiles = rows.chain_stage(n, p)
+            segs = []
+            for key, off, valid, st, start in items:
+                v = n - off if valid is None else int(valid)
+                if v:
+                    segs.append((ids[off : off + v], v, valid, by[(first, key)][0], None, off))
+            layer_job = (segs, tiles, n, rows.packed)
+            plan.update(host=host, pieces=p)
+        self._ids_pending = pending
+        pending.start(
+            hist,
+            tails,
+            None if first is None else self.engram[first].hasher,
+            first,
+            layer_job,
+            self._hide_threads,
+            keep=[] if layer_job is None else [layer_job],
+        )
+        return plan
+
+    def _first_job(self, plan: dict, i: int, dev, job: tuple) -> tuple:
+        """HS.3: the first engram layer's worker job: wait for the chain and upload what it staged (_chain_job), or the
+        chain first and then the job as before (_after_chain: no resident table / no TP-sharded rows)."""
+        pending = plan["pending"]
+        if plan["host"] is not None and i == plan["first"]:
+            assert (len(dev) if isinstance(dev, list) else 1) == plan["pieces"], ("upload pieces moved", plan["pieces"])
+            return (self._chain_job, pending, plan["host"], dev)
+        return (self._after_chain, pending, *job)
+
+    def _begin_engram_chain(self, plan: dict, start: int) -> None:
+        """HS.3 (IDS_READ_ASYNC=on), a single chunk: _begin_engram_async with the chain running (_chain_plan): this
+        thread allocates every layer's device rows (the same order); the first engram layer's worker job waits for the
+        chain and uploads its staged rows; the later layers' jobs (fill_tp on the chain's ids and tails, as before) run
+        after it on the one worker thread (FIFO)."""
+        n = plan["pending"].numel()
+        ids = plan["ids"]
+        first = None
+        for i, rows in self.engram.items():
+            tail, new_tail = plan["tails"][(i, 0)]
+            _free(self._engram_dev.pop(i, None))
+            th = self._hide_threads
+            if i in self._engram_full:
+                dev = rows.allocate_tp(n, rows.upload_pieces(n, single=True))
+                job = (rows.fill_tp, dev, ids, tail, None, new_tail, th)
+            else:
+                dev = rows.allocate(n)
+                job = (rows.fill, dev, ids, tail, None, new_tail, th, True)
+            self._engram_dev[i] = dev
+            if first is None:
+                first = i
+                self._engram_jobs[i] = self._engram_pool.submit(*self._first_job(plan, i, dev, job))
+            else:
+                self._engram_pending[i] = job
+        self._hide_trigger = None if first is None else first + self._hide_defer
+
+    @staticmethod
+    def _chain_job(pending, host, dev) -> dict:
+        """HS.3, engram worker: the first engram layer's job: wait for the chain (one GIL release), then the upload."""
+        times = dict(pending.wait())
+        times["upload"] = TtEngramRows.upload(host, dev)
+        return times
+
+    @staticmethod
+    def _after_chain(pending, fn, *args) -> dict:
+        """HS.3, engram worker: a first job the chain does not stage (no resident table / no TP-sharded rows): the
+        chain first, then the job as before."""
+        times = dict(pending.wait())
+        times.update(fn(*args))
+        return times
+
     # ------------------------------------------------------------------ PACKED=on (PB.3, tt/packed_device.py)
     def begin_packed(self, desc, tokens: torch.Tensor, states: list, last: bool | None = None, inp=None) -> None:
         """PB.3 (PACKED=on): begin a packed chunk. ``desc``: tt/packed.ChunkDescriptor (lanes of desc.lane_rows rows);
@@ -1552,18 +1678,38 @@ class TtDS41Model:
         layer (_begin_engram_packed). ``model.layer`` then runs the packed layer (layer_packed) until end_packed (or the
         next begin_chunk / begin_packed)."""
         from .attention import prefill_end
+        from .ids_read import PendingIds
         from .packed_device import FIELDS, PackedChunk, SegRun
 
         assert self.tail_of is None and not self.replay, "PACKED=on: no decoder tail"
         assert int(desc.chunk) == self.chunk, (desc.chunk, self.chunk)
         self.end_packed()
         self.wait_engram()  # (a job of the last chunk whose layer did not run)
-        ids = tokens.reshape(-1).long()
-        assert ids.numel() == self.chunk, (ids.numel(), self.chunk)
         glued = getattr(desc, "glued", False)  # PB.7 (PACKED_GLUED=on): segments back to back (tt/packed.GluedChunk)
+        # HS.3 (IDS_READ_ASYNC=on): ``tokens`` a PendingIds: the id history, the tails and the first engram layer's
+        # rows made by the C++ chain (a glued chunk with engram layers; anything else takes the ids here)
+        pending = tokens if isinstance(tokens, PendingIds) and glued and self.engram else None
+        if isinstance(tokens, PendingIds) and pending is None:
+            tokens = tokens.get()
+        ids = pending.nat if pending is not None else tokens.reshape(-1).long()
+        assert ids.numel() == self.chunk, (ids.numel(), self.chunk)
         if glued:
             assert desc.prefill_end == settings.get("PREFILL_END"), (desc.prefill_end, settings.get("PREFILL_END"))
             assert desc.tile_aligned(), "PACKED_GLUED: every segment's model rows whole tiles (block-aligned starts)"
+        plan = None
+        if pending is not None:  # HS.3: the chain starts before the segments' setup (its plan is host only)
+            items, hist = [], []
+            for lane, s in desc.live():
+                st = states[lane]
+                assert st is not None, f"lane {lane}: no slot state"
+                run_end = prefill_end(s.end)
+                if run_end <= s.start:
+                    continue
+                off = desc.lane_off(lane)
+                st.note_tail(s.start)  # (the tails now: the history before s.start; the id history in the chain)
+                hist.append((st, off, run_end - s.start, s.start))
+                items.append((lane, off, run_end - s.start, st, s.start))
+            plan = self._chain_plan(pending, items, hist, single=False)
         lr = None if glued else desc.lane_rows
         segs, idle = [], []
         for lane, s in desc.live():
@@ -1573,11 +1719,12 @@ class TtDS41Model:
             if run_end <= s.start:  # (PREFILL_END=cap: nothing below cap: its snapshot at cap and its acks only)
                 # DS41-446 (PK8.1): its engram tails as of run_end (a fresh 1-token request in a reused slot would keep
                 # the previous occupant's tails; note_tokens of no ids: history untouched, tails from history < run_end)
-                st.note_tokens(ids[:0], run_end, run_end)
+                st.note_tail(run_end)  # (= note_tokens of no ids: the history untouched)
                 idle.append(SegRun(lane, s, st, run_end))
                 continue
             off = desc.lane_off(lane) if glued else lane * lr
-            st.note_tokens(ids[off : off + (run_end - s.start if glued else lr)], s.start, run_end)
+            if plan is None:  # (HS.3: the chain's plan noted the tails and the history)
+                st.note_tokens(ids[off : off + (run_end - s.start if glued else lr)], s.start, run_end)
             self.state = st
             self.begin_chunk(None, s.start, last=last, write_start=s.gws, engram=False)
             segs.append(SegRun(lane, s, st, run_end, {f: getattr(self, f) for f in FIELDS}))
@@ -1591,7 +1738,10 @@ class TtDS41Model:
         self._packed = pk
         if segs:
             pk.enter(segs[0])
-        if self.engram and segs:
+        if plan is not None:
+            if segs:  # (no segment computes: the chain only waits for the read, as the off path begins no rows)
+                self._begin_engram_glued(ids, desc, segs, plan)
+        elif self.engram and segs:
             if glued:
                 self._begin_engram_glued(ids, desc, segs)
             else:
@@ -1639,10 +1789,14 @@ class TtDS41Model:
                 self._engram_pending[i] = job
         self._hide_trigger = None if first is None else first + self._hide_defer
 
-    def _begin_engram_glued(self, ids: torch.Tensor, desc, segs: list) -> None:
+    def _begin_engram_glued(self, ids: torch.Tensor, desc, segs: list, plan: dict | None = None) -> None:
         """PB.7 (PACKED_GLUED=on): _begin_engram_packed for a glued chunk: every engram layer's rows in one host job
         (TtEngramRows.fill_tp_glued: each segment hashed with its own slot's tail over its own model rows, which may
-        start inside a chip's share; the tail pad zero)."""
+        start inside a chip's share; the tail pad zero).
+        HS.3 (``plan``: _chain_plan's, the chain running; ``ids`` its ``nat``): every segment's ids are views of it and
+        its tails the plan's (the tail before, the one the chain writes); the first engram layer's worker job waits for
+        the chain and uploads its staged rows (_first_job), the later layers' jobs (fill_tp_glued, as before) run after
+        it on the one worker thread (FIFO)."""
         assert self._engram_pool is not None and self._host_hide, "PACKED=on: ENGRAM_ASYNC=on with HOST_HIDE=on"
         assert all(i in self._engram_full for i in self.engram), "PACKED=on: the TP-sharded engram rows (HOST_HIDE)"
         by_lane = {r.lane: r for r in segs}
@@ -1653,11 +1807,15 @@ class TtDS41Model:
                 r = by_lane.get(k)
                 off, v = desc.lane_off(k), (0 if r is None else r.run_end - r.start)
                 if r is not None:
-                    lid = ids[off : off + v].contiguous()
-                    tail = rows.new_tail() if r.start == 0 else r.state.tail[i]
-                    tail = tail.long().clone().contiguous()
-                    new_tail = rows.next_tail(lid, tail, v)
-                    r.state.tail[i] = new_tail
+                    lid = ids[off : off + v]  # (a contiguous view of a 1-D tensor)
+                    if plan is not None:  # (HS.3: the tail before and the one the chain writes, the slot's already)
+                        tail, new_tail = plan["tails"][(i, k)]
+                    else:
+                        tail = rows.new_tail() if r.start == 0 else r.state.tail[i]
+                        tail = tail.long().clone().contiguous()
+                        lid = lid.contiguous()
+                        new_tail = rows.next_tail(lid, tail, v)
+                        r.state.tail[i] = new_tail
                     jobs.append((off, lid, tail, new_tail.long().contiguous()))
                 pad = (desc.ext(k) - v) if getattr(desc, "align", 0) else 0
                 if pad:  # (PB.9G: a segment's last chip past its rows, an idle segment's chip: zero rows, as the tail)
@@ -1670,6 +1828,8 @@ class TtDS41Model:
             job = (rows.fill_tp_glued, dev, jobs, self.chunk, self._hide_threads)
             if first is None:
                 first = i
+                if plan is not None:
+                    job = self._first_job(plan, i, dev, job)
                 self._engram_jobs[i] = self._engram_pool.submit(*job)
             else:
                 self._engram_pending[i] = job
@@ -1718,10 +1878,14 @@ class TtDS41Model:
         self._hide_trigger = None
 
     def wait_engram(self) -> None:
-        """ENGRAM_ASYNC=on: every engram job of this chunk done (its rows enqueued on CQ 0)."""
+        """ENGRAM_ASYNC=on: every engram job of this chunk done (its rows enqueued on CQ 0); HS.3: the chunk's C++ chain
+        too (the slots' id history and tails are complete after it)."""
         self._submit_pending()
         for i in list(self._engram_jobs):
             self._wait_job(i)
+        pending, self._ids_pending = self._ids_pending, None
+        if pending is not None:
+            self.engram_times["ids"] = pending.wait()
 
     def _wait_job(self, layer: int) -> None:
         if layer in self._engram_pending:  # HOST_HIDE=on: reached before its trigger layer (a shorter layer list)
@@ -1733,6 +1897,8 @@ class TtDS41Model:
         times = job.result()
         times["wait"] = (time.perf_counter() - t0) * 1e3
         self.engram_times[layer] = times
+        if "ids_wait" in times:  # (HS.3: the chain's times, with the layer job that waited for it)
+            self.engram_times["ids"] = times
 
     def prefetch_history(self) -> None:
         """HISTORY_GATHER_HIDE=on (P.75; STATIC_TABLES=off, HISTORY_GATHER=rows): every gathered source's history
@@ -1826,7 +1992,9 @@ class TtDS41Model:
             )
             return self._embed_rest(e)
         if dev_ids is None:
-            dev_ids = self._host_emb_ids(tokens)
+            from .ids_read import resolve
+
+            dev_ids = self._host_emb_ids(resolve(tokens))  # (HS.3: a PendingIds waits for its chain here)
         e = ttnn.bringup.ds41.embedding(
             dev_ids, self.embed_w, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16, memory_config=DRAM, max_grid=dm_grid()
         )

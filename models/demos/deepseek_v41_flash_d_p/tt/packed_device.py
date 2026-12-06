@@ -596,8 +596,6 @@ def ids_from_input(mesh, inp, desc):
     of mesh column 0's rows (the serving path's one readback a chunk, as the adapter's _host_ids)."""
     import torch
 
-    from .attention import prefill_end
-
     sp, tp = int(mesh.shape[SP_AXIS]), int(mesh.shape[TP_AXIS])
     dev = ttnn.get_device_tensors(inp)
     w = int(desc.chunk) // sp  # (PB.7C: a glued chunk's input carries its header after each row's ids)
@@ -607,6 +605,31 @@ def ids_from_input(mesh, inp, desc):
         got = torch.cat([ttnn.to_torch(h).reshape(-1)[:w].to(torch.int64) & 0xFFFFFFFF for h in hs])
     else:
         got = torch.cat([ttnn.to_torch(dev[r * tp]).reshape(-1)[:w].to(torch.int64) & 0xFFFFFFFF for r in range(sp)])
+    return _nat_from_rows(mesh, desc, got)
+
+
+def pending_ids_from_input(mesh, inp, desc):
+    """HS.3 (IDS_READ_ASYNC=on): ``ids_from_input`` without a wait: column 0's reads and a mesh event enqueued
+    (tt/ids_read.PendingIds). Its un-shuffle map is ``_nat_from_rows`` of the reads' flat indices (it only moves
+    values), so the chain makes the same natural-order ids."""
+    import torch
+
+    from .ids_read import PendingIds
+
+    sp = int(mesh.shape[SP_AXIS])
+    w = int(desc.chunk) // sp
+    src = _nat_from_rows(mesh, desc, torch.arange(sp * w, dtype=torch.int64))
+    src[src == PAD] = -1
+    return PendingIds(mesh, inp, src, PAD, w, sp_axis=SP_AXIS, tp_axis=TP_AXIS)
+
+
+def _nat_from_rows(mesh, desc, got):
+    """Column 0's engine rows back to back (int64, ``w`` ids a row) -> the chunk's natural-order ids
+    (``ids_from_input``)."""
+    import torch
+
+    from .attention import prefill_end
+
     rd = as_run_desc(desc, mesh)
     if routed(desc, rd):  # the input is the run layout's: its model rows -> ``desc``'s rows (lane-natural / glued)
         nat = torch.full((desc.chunk,), PAD, dtype=torch.int64)
