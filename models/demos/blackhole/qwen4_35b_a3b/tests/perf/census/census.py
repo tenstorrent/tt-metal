@@ -189,8 +189,11 @@ class Census:
                     t = self.model.parts.read_all(layer.moe_shard.blk.front.idx)
                     ids = t.reshape(t.shape[0], -1, 8).to(torch.int64)[0].numpy()
                     live = ids[: self.B]
-                    local = lambda x: int(((x >= 0) & (x < 64)).sum())  # noqa: E731  (this chip's expert ids: [0, 64))
-                    self.expert_rows.append(dict(layer=layer_id, all_rows=local(np.unique(ids)), live_rows=local(np.unique(live)), union_all=int(np.unique(ids).size), union_live=int(np.unique(live).size)))  # fmt: skip
+                    local = lambda x, lo=0: int(
+                        ((x >= lo) & (x < lo + 64)).sum()
+                    )  # noqa: E731  (a chip's expert ids: [lo, lo + 64), chip 0 = [0, 64))
+                    ua, ul = np.unique(ids), np.unique(live)
+                    self.expert_rows.append(dict(layer=layer_id, all_rows=local(ua), live_rows=local(ul), union_all=int(ua.size), union_live=int(ul.size), chips_all=[local(ua, lo) for lo in (0, 64, 128, 192)], chips_live=[local(ul, lo) for lo in (0, 64, 128, 192)]))  # fmt: skip
                 except Exception as e:  # noqa: BLE001 - diagnostics must not stop the census
                     if not self.expert_rows or "error" not in self.expert_rows[-1]:
                         self.expert_rows.append(dict(layer=layer_id, error=f"{type(e).__name__}: {e}"))
@@ -302,7 +305,7 @@ def run_eager():
             emit(ev="experts", B=A.live, layers=len(er), errors=[r for r in c.expert_rows if "error" in r][:1],
                  mean_active_all_rows=round(float(np.mean([r["all_rows"] for r in er])), 2) if er else None,
                  mean_active_live_rows=round(float(np.mean([r["live_rows"] for r in er])), 2) if er else None,
-                 max_active_all_rows=max((r["all_rows"] for r in er), default=None), union_all_mean=round(float(np.mean([r["union_all"] for r in er])), 2) if er else None,
+                 max_active_all_rows=max((r["all_rows"] for r in er), default=None), mean_active_per_chip_all=[round(float(np.mean([r["chips_all"][c] for r in er])), 2) for c in range(4)] if er else None, mean_active_per_chip_live=[round(float(np.mean([r["chips_live"][c] for r in er])), 2) for c in range(4)] if er else None, union_all_mean=round(float(np.mean([r["union_all"] for r in er])), 2) if er else None,
                  per_layer=er)  # fmt: skip
         emit(ev="eager_done", B=A.live, programs=len(c.rows), rest_programs=len(rest), secs=round(time.time() - t0, 1), mismatch=c.mismatch, host=c.copies, traced=res.traced,
              by_stage={st: sum(1 for r in c.rows if r["stage"] == st) for st in "APB"})  # fmt: skip
