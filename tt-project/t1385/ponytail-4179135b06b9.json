@@ -1,0 +1,15 @@
+{
+ "head": "4179135b06b9cabac839b0e9d3d9e554b7ff13e2",
+ "verdict": "pass",
+ "findings": [
+  {
+   "severity": "nit",
+   "file": "models/tt_dit/pipelines/minimax_h3/policy.py",
+   "line": 240,
+   "what": "Older than this change: 'Mystic 0.25's is listed...' now follows the sentence about start+last-frame jobs, so it can be read as saying Mystic's start+last job is listed (it is not). Say 'Mystic 0.25's 8 + 3 start-frame job'. Not fixed on this head (a comment only; named as a follow-up)."
+  }
+ ],
+ "reviewer": "fresh subagent, model opus, skill tt-ponytail-review 0.2.1969 (agent a124685b9ac53c137)",
+ "range": "origin/ltx-rt (4357e651603ed59f4ca6ff6b0b06889b5209ca1d)..4179135b06b9cabac839b0e9d3d9e554b7ff13e2, three commits: dc555e2584fb, 0e6792c7c708, 4179135b06b9",
+ "summary": "Checked the three commits against their messages: each new table row's size, seconds, anchors, recipe and sampler match the measured rows, and the comment percentages match. Both findings of the earlier failed review are fixed: the 4 + 3 row is LCM-only and the lookup now includes the sampler (unset counts as Euler, which is what sampler() runs with SAMPLER_LCM_DEFAULT empty), and _frame_request clears MINIMAX_H3_REFINE_STEPS. The tests cover the other sampler, unset sampler, other lengths and sizes, other recipes and anchors, Mystic and other weights, and the off switch, and would fail if either new row or the sampler check were removed. Ran the given CPU command: 320 passed. Not checked: device runs, other suites, and which low-res scale the 4 + 3 row was measured at (the table ignores the scale by its existing design)."
+}

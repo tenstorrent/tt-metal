@@ -1,18 +1,21 @@
 #!/bin/bash
-# Task 1385: land the head of the first+last one-pass-4 default (commit c) once its gates pass, then post the
-# `landed:` note, the note to sulphur and the o497 progress. Every gate is a file or hash compare; any miss ends
-# the job with nothing pushed and the reason in land-c.out, for a model run to judge.
+# Task 1385: land the head of three commits once its gates pass: K (the table reads the sampler), c (the ErosMax
+# first+last one pass of 4 forwards) and e (the ErosMax start-frame job of 4 + 3 forwards), then post a `landed:`
+# note and a note to sulphur for each commit and the o497 progress. Every gate is a file or hash compare; any miss
+# ends the job with nothing pushed and the reason in land-c.out, for a model run to judge.
 #   ttp detach land1385c --idle-ok "waits on the blx04 broker, the checks queue and the push queue" -- bash land-c.sh <run dir>
 # The head is /home/smarton/fasth3/data/t1385/c2.head, its base c.base beside this script; the head test is chain
-# c2 (detached as chain1385c2 of <run dir>), the checks are checks9 of <run dir>.
+# c2 (detached as chain1385c2 of <run dir>), the checks are checks10 of <run dir>.
 # Exit 0: landed and posted. 3: the head test did not pass. 4: another gate missed (checks, review, ltx-rt moved,
 # worktree). 5: the push ended without landing. 6: landed, a post failed. Nothing is pushed on 3 and 4.
 set -u
 ROOT=/home/smarton/fasth3/tt-metal; T=$ROOT/tt-project/harness/bin/ttp
 D=$ROOT/tt-project/t1385; W=$ROOT/tt-project/worktrees/t1385; EV=$D/evidence; R=/home/smarton/fasth3/data/t1385
 RUN=$1; HEAD=$(cat $R/c2.head); BASE=$(cat $D/c.base)
-S="minimax_h3: the ErosMax first+last one pass of 4 forwards at 10 s 1344x768 sends its prompt as text alone"
-NEED="ex4-10-st4u-s42 ex4-10-st4one-s42 ex4-10-st31u-s42 ex4-10-unset-s43"
+SK="minimax_h3: a frame job sends its prompt as text alone by default only under the sampler it was measured with"
+SC="minimax_h3: the ErosMax first+last one pass of 4 forwards at 10 s 1344x768 sends its prompt as text alone"
+SE="minimax_h3: the ErosMax start-frame job of 4 + 3 forwards at 10 s 1344x768 sends its prompt as text alone"
+NEED="ex4-10-st4u-s42 ex4-10-st4one-s42 ex4-10-e4u-s42 ex4-10-e4one-s42 ex4-10-st31u-s42 ex4-10-unset-s43"
 OUT=$D/land-c.out; mkdir -p $EV
 say() { echo "$(TZ=America/Los_Angeles date '+%H:%M PST %m-%d') $*" | tee -a $OUT; }
 unit() { $T progress report result --key "t1385-c-$1" "$2" > /dev/null 2>&1 || true; }
@@ -52,13 +55,13 @@ for k in $NEED; do
   [ "$(grep -c "^HEAD $k: .* EQUALS " $SPOT)" = 1 ] || stop 3 "no EQUALS line for $k: $(grep "^HEAD $k:" $SPOT | head -1 | cut -c1-200)"
 done
 eq=$(grep -c '^HEAD .* EQUALS ' $SPOT)
-say "head test passed: blx04 job $J on $HEAD, 4 of 4 required clips equal by hash ($eq HEAD lines EQUALS)"
-unit headtest "blx04 job $J on ${HEAD:0:12}: 4 of 4 required clips equal by hash ($eq HEAD lines EQUALS)"
+say "head test passed: blx04 job $J on $HEAD, 6 of 6 required clips equal by hash ($eq HEAD lines EQUALS)"
+unit headtest "blx04 job $J on ${HEAD:0:12}: 6 of 6 required clips equal by hash ($eq HEAD lines EQUALS)"
 
 # 2. the other gates
-while [ ! -e $RUN/checks9.rc ]; do sleep 30; done
-[ "$(cat $RUN/checks9.rc)" = 0 ] || stop 4 "ttp checks ended rc=$(cat $RUN/checks9.rc): $(grep -E 'FAIL|failed|refus' $RUN/checks9.log | tail -2 | cut -c1-200 | tr '\n' ' ')"
-grep -q "clean checkout of ${HEAD:0:12}" $RUN/checks9.log || stop 4 "checks9 did not run on ${HEAD:0:12}"
+while [ ! -e $RUN/checks10.rc ]; do sleep 30; done
+[ "$(cat $RUN/checks10.rc)" = 0 ] || stop 4 "ttp checks ended rc=$(cat $RUN/checks10.rc): $(grep -E 'FAIL|failed|refus' $RUN/checks10.log | tail -2 | cut -c1-200 | tr '\n' ' ')"
+grep -q "clean checkout of ${HEAD:0:12}" $RUN/checks10.log || stop 4 "checks10 did not run on ${HEAD:0:12}"
 python3 - "$RUN/ponytail.json" "$HEAD" <<'PY' || stop 4 "ponytail.json does not name $HEAD with verdict pass"
 import json, sys
 d = json.load(open(sys.argv[1])); sys.exit(0 if d.get("head") == sys.argv[2] and d.get("verdict") == "pass" else 1)
@@ -68,10 +71,12 @@ cd $W || stop 4 "no worktree"
 git fetch -q origin ltx-rt || stop 4 "git fetch failed"
 tip=$(git rev-parse origin/ltx-rt)
 [ "$tip" = "$BASE" ] || stop 4 "ltx-rt moved to $tip: rebase, a new head test"
-[ "$(git rev-list --count origin/ltx-rt..HEAD)" = 1 ] || stop 4 "the head is not one commit on ltx-rt"
+[ "$(git log --reverse --format=%s origin/ltx-rt..HEAD)" = "$SK
+$SC
+$SE" ] || stop 4 "the head is not the three commits K, c, e on ltx-rt"
 added=$(git diff --numstat origin/ltx-rt...HEAD | awk '{s += $1} END {print s + 0}')
 [ "$added" -lt 400 ] || stop 4 "$added added lines"
-say "gates passed: checks rc 0 on the head, review pass, ltx-rt at ${BASE:0:12}, $added added lines"
+say "gates passed: checks rc 0 on the head, review pass, ltx-rt at ${BASE:0:12}, three commits, $added added lines"
 
 # 3. the push
 if [ ! -s $EV/push-c.marker ]; then
@@ -87,23 +92,29 @@ marker=$(cat $EV/push-c.marker)
 while :; do $T push --result "$marker" --pushed > /dev/null 2>&1; r=$?; [ $r = 1 ] || break; sleep 20; done
 [ $r = 0 ] || stop 5 "the push ended without landing (rc=$r): $($T push --result "$marker" 2>&1 | tail -6 | tr '\n' ' ' | cut -c1-500)"
 git fetch -q origin ltx-rt
-c=$(git log -40 --format='%H %s' origin/ltx-rt | grep -F "$S" | head -1 | cut -d' ' -f1)
-[ -n "$c" ] || stop 5 "pushed, but the subject is not on ltx-rt"
+sha() { git log -40 --format='%H %s' origin/ltx-rt | grep -F "$1" | head -1 | cut -d' ' -f1; }
+k=$(sha "$SK"); c=$(sha "$SC"); e=$(sha "$SE")
+[ ${#k} = 40 ] && [ ${#c} = 40 ] && [ ${#e} = 40 ] || stop 5 "pushed, but a subject is not on ltx-rt (K '$k', c '$c', e '$e')"
 now=$(TZ=America/Los_Angeles date '+%H:%M PST %m-%d')
-echo "c $c landed $now tip $(git rev-parse origin/ltx-rt) job $J" > $EV/landed-c.txt
-say "landed: c ${c:0:12}"
+echo "K $k c $c e $e landed $now tip $(git rev-parse origin/ltx-rt) job $J" > $EV/landed-c.txt
+say "landed: K ${k:0:12}, c ${c:0:12}, e ${e:0:12}"
+unit landed "landed K ${k:0:12}, c ${c:0:12}, e ${e:0:12} at $now"
 
-# 4. the posts, each once (posted-c.txt)
+# 4. the posts, each once (posted-c.txt); a note the harness answers with "not sent" is not posted
 bad=0
-post() { k=$1; shift; grep -qx "$k" $EV/posted-c.txt 2>/dev/null && return 0
-  if "$@"; then echo "$k" >> $EV/posted-c.txt; else say "post $k failed"; bad=1; fi; }
+post() { key=$1; shift; grep -qx "$key" $EV/posted-c.txt 2>/dev/null && return 0
+  o=$("$@" 2>&1); prc=$?; echo "$o" > $EV/post-$key.out
+  if [ $prc = 0 ] && ! echo "$o" | grep -q "not sent"; then echo "$key" >> $EV/posted-c.txt
+  else say "post $key failed (rc=$prc): $(echo "$o" | tail -1 | cut -c1-240)"; bad=1; fi; }
 L=https://github.com/tenstorrent/tt-metal/commit
-post landed-c $T note "landed: ${c:0:12} $L/${c:0:12} ErosMax (v1t) first+last one pass of 4 forwards at 10 s 1344x768, its measured cell, sends its prompt as text alone when the key is unset; every other length, size and one-pass forward count keeps the frames in the prompt; MINIMAX_H3_PROMPT_KEYFRAMES=1 is the off switch (task #1385; rows from task #1380's st4 table: background kept 0.755 against 0.755, fur flicker 0.99 against 1.07, last frame 29.19 against 29.25 dB; head test blx04 job $J on the exact head, 4 of 4 required clips equal by hash)"
-t=$(sed "s#{C}#${c:0:12}#g; s#{J}#$J#g" $D/notes/sulphur-c.txt)
-if [ ${#t} -lt 3950 ]; then
-  post sulphur-c $T note --reply 1261d57c3d748af4 "$t" > $EV/sulphur-c.out 2>&1
-else say "the note to sulphur is too long"; bad=1; fi
-post o497-c $T obligation progress o497 "task #1385: ErosMax first+last one pass of 4 forwards at 10 s 1344x768 text-only by default landed as $L/${c:0:12} ($now); head test blx04 job $J; open: the ErosMax 4 + 3 start picture waits for task #1380's motion row"
-unit landed "landed ${c:0:12} at $now"
+post landed-k $T note "landed: ${k:0:12} $L/${k:0:12} the table of frame jobs that send their prompt as text alone by default now reads the sampler too: the ErosMax and Mystic 8 + 3 start-frame jobs are text-only by default under LCM alone, the ErosMax first+last 3 + 1 job under Euler alone, each as measured; the other sampler keeps the frames in the prompt (task #1385; head test blx04 job $J on the head ${HEAD:0:12})"
+post landed-c $T note "landed: ${c:0:12} $L/${c:0:12} ErosMax (v1t) first+last one pass of 4 forwards (Euler) at 10 s 1344x768, its measured cell, sends its prompt as text alone when the key is unset; every other length, size, forward count and LCM keep the frames in the prompt; MINIMAX_H3_PROMPT_KEYFRAMES=1 is the off switch (task #1385; rows from task #1380's st4 table: background kept 0.755 against 0.755, fur flicker 0.99 against 1.07, last frame 29.19 against 29.25 dB; head test blx04 job $J on the head ${HEAD:0:12})"
+post landed-e $T note "landed: ${e:0:12} $L/${e:0:12} ErosMax (v1t) start-frame job of 4 + 3 forwards (LCM) at 10 s 1344x768, its measured cell, sends its prompt as text alone when the key is unset; every other length, size, split and Euler keep the frame in the prompt; MINIMAX_H3_PROMPT_KEYFRAMES=1 is the off switch (task #1385; rows from task #1380's ero4 table: background kept 0.816 against 0.348, fur flicker 1.03 against 1.48, sign text 0.45 against 0.92, dynamic degree 0.00 on both; head test blx04 job $J on the exact head, 6 of 6 required clips equal by hash)"
+for n in k c e; do
+  t=$(sed "s#{K}#$k#g; s#{C}#$c#g; s#{E}#$e#g; s#{J}#$J#g" $D/notes/sulphur-$n.txt)
+  if [ ${#t} -lt 3950 ]; then post sulphur-$n $T note --reply 30225d0c51b1b8e0 "$t"
+  else say "the note sulphur-$n is too long (${#t})"; bad=1; fi
+done
+post o497-c $T obligation progress o497 "task #1385: landed on ltx-rt at $now: $L/${k:0:12} (the text-only table reads the sampler), $L/${c:0:12} (ErosMax first+last one pass of 4 forwards at 10 s 1344x768 text-only by default) and $L/${e:0:12} (ErosMax start-frame 4 + 3 at 10 s 1344x768 text-only by default: background kept 0.816 against 0.348, fur flicker 30% lower); head test blx04 job $J on the exact head, 6 of 6 required clips equal by hash"
 say "posted: $(tr '\n' ' ' < $EV/posted-c.txt)"
 [ $bad = 0 ] || exit 6

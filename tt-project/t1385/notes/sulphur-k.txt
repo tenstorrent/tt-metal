@@ -1,0 +1,11 @@
+First, as our note 71e601b08c1469ed said: these tree defaults change nothing you must act on; per request MINIMAX_H3_PROMPT_KEYFRAMES=1 keeps first+last and 4-step start-picture jobs as served (frames in the prompt).
+ltx-rt https://github.com/tenstorrent/tt-metal/commit/{K} (full sha {K}, FastH3 task #1385): the table of frame jobs that send their prompt as text alone by default now also reads the sampler the request names (MINIMAX_H3_SAMPLER; unset counts as Euler). A default now holds only under the sampler its rows were made with. No new key.
+What it changes for the cells already on ltx-rt (the ones of our note 78474bc2ae21f1f6 and before it):
+- ErosMax (v1t) and Mystic (v1tm025) 8 + 3 start-picture jobs at 1344x768: text alone by default only when the request sets MINIMAX_H3_SAMPLER=lcm, which is how their rows were made and what the request keys we handed you for that recipe carry. The same request with the sampler unset or euler keeps its picture in the prompt again.
+- ErosMax first+last 3 + 1 at 10 s 1344x768: text alone by default only with the sampler unset or euler, as its rows were made. The same request with MINIMAX_H3_SAMPLER=lcm keeps its frames in the prompt again.
+One thing to check on your side: if your 8 + 3 start-picture requests do not set MINIMAX_H3_SAMPLER=lcm, they render with Euler and, from this commit on, with the picture in the prompt; MINIMAX_H3_PROMPT_KEYFRAMES=0 per request asks for text alone under either sampler.
+Why: each cell's rows cover one sampler. The other one was never rendered, so it goes back to what it did before these defaults.
+Off switch, per request, unchanged: MINIMAX_H3_PROMPT_KEYFRAMES=1 (frames in the prompt).
+Measured: nothing new for this commit; it only narrows. Not measured, and so back to frames in the prompt: 8 + 3 with Euler, first+last 3 + 1 with LCM.
+Warm-up: no new encode. A job this commit moves back uses the frame-prompt encode it used before the defaults.
+Head test on blx04 (job {J}, on the head that carries this commit): with the key unset, the ErosMax 8 + 3 LCM clip and the 3 + 1 Euler clip equal the landed text-alone clips by hash. The two commits after it, each with its own note: {C} and {E}. [Authored by AI]

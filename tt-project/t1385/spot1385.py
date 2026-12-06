@@ -50,11 +50,13 @@ EXPECT["n2"] = {k: EROS[k] for k in ("ex4-10-unset-s43", "ex4-10-one-s43", "ex4-
     "ex4-10-e4u-s42": ("edfc7da1", "94391f2993dc526a", "4+3 LCM with the frames in the prompt, job 190 on the reduced head"),
     "ex4-10-st4u-s42": ("254d770c", "5ea5300ce0197711", "first+last one pass 4 with the frames in the prompt, job z2's clip on head 9039ff49a1e4")}
 
-# c2: the head of commit (c) on ltx-rt with N1 and D3. ErosMax: as n2, and the first+last one pass of 4 forwards (Euler) text-only
-# at 10 s 1344x768 with `1` as its off switch; 4+3 LCM still with its frames in the prompt.
-EXPECT["c2"] = {k: EROS[k] for k in ("ex4-10-st4u-s42", "ex4-10-st31u-s42", "ex4-10-unset-s43", "ex4-10-one-s43")} | {
+# c2: the head 4179135b06b9 on ltx-rt 4357e651603e (the sampler in the table, then two cells). ErosMax: as n2, and at 10 s
+# 1344x768 the first+last one pass of 4 forwards (Euler) and the start-picture 4 + 3 LCM job text-only, each with `1` as
+# its off switch.
+EXPECT["c2"] = {k: EROS[k] for k in ("ex4-10-st4u-s42", "ex4-10-st31u-s42", "ex4-10-unset-s43", "ex4-10-one-s43",
+                                     "ex4-10-e4u-s42")} | {
     "ex4-10-st4one-s42": ("254d770c", "5ea5300ce0197711", "first+last one pass 4 with the frames in the prompt, job 225's key-unset clip on head 4357e651603e"),
-    "ex4-10-e4u-s42": ("edfc7da1", "94391f2993dc526a", "4+3 LCM with the frames in the prompt, job 190 on the reduced head")}
+    "ex4-10-e4one-s42": ("edfc7da1", "94391f2993dc526a", "4+3 LCM with the frames in the prompt, job 190 on the reduced head")}
 
 
 def rec(label, token):
