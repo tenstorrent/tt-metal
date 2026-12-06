@@ -112,6 +112,37 @@ def pick_k(lanes: int, default: int | None = None) -> int:
 
 
 # --------------------------------------------------------------------------------------------------------------------------------------------
+# D-81 program-count budget (B6-FUSION): the in-situ gain report in the format of hcdense's absorb_insitu.py
+# --------------------------------------------------------------------------------------------------------------------------------------------
+FLOOR_US = 5.3  # stock program floor (B6-FUSION)
+EST_US_PER_LAYER = {
+    2: 58.0,
+    4: 44.2,
+    8: 28.3,
+}  # K-split estimate per QSA layer by lanes per chip (b2-tinytile bench: U = 2 / 4 / 8); absent = 0
+
+
+def programs_per_layer(rows_per_user: int = 1, users: int = 8, tail_fused: bool = False) -> int:
+    """Programs of one QSA layer of the FAST chain (RESULT.md census): 14; MTP (rows_per_user 2) runs the second index_tail program (+1); the plain
+    chain with fewer than 4 users per chip used the 28-program stock tail before the key-less query pairs; (c) index_tail || main_tail_live: -1.
+    K-split changes no count (the merge lives in post_attention)."""
+    n = 14 + (rows_per_user - 1) + (14 if rows_per_user == 1 and users < 4 else 0)
+    return n - int(tail_fused)
+
+
+def gain_event(off_us: list, on_us: list, programs_removed: int, est_us: float | None = None) -> dict:
+    """The merge-gate numbers of a lever from the replay-only medians of its flag-off / flag-on runs: ``ratio`` = saved_us / (programs_removed x 5.3 us)
+    (None when no program is removed: a kernel-time lever), ``ratio_vs_est`` = saved_us / the estimate (gate >= 0.5)."""
+    med = lambda v: sorted(v)[len(v) // 2]  # noqa: E731
+    saved = med(off_us) - med(on_us)
+    product = programs_removed * FLOOR_US
+    return dict(
+        replay_us_off=off_us, replay_us_on=on_us, saved_us=round(saved, 1), programs_removed=programs_removed, product_us=round(product, 1),
+        ratio=round(saved / product, 2) if programs_removed else None, est_us=est_us, ratio_vs_est=round(saved / est_us, 2) if est_us else None,
+    )  # fmt: skip
+
+
+# --------------------------------------------------------------------------------------------------------------------------------------------
 # selection tables
 # --------------------------------------------------------------------------------------------------------------------------------------------
 def split_tables(keep: torch.Tensor, fill: torch.Tensor, row0: int, ks: KSplit) -> tuple[torch.Tensor, torch.Tensor]:

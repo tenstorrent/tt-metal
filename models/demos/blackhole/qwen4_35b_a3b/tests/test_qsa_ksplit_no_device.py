@@ -331,3 +331,24 @@ def test_strip_ones_and_sink_env(monkeypatch):
     assert ksp.sink_x() == ksp.SINK_X
     monkeypatch.setenv(ksp.ENV_X, "55")
     assert ksp.sink_x() == 55.0
+
+
+def test_d81_gain_event_and_program_counts():
+    # D-81 report format (absorb_insitu.py): saved_us / (removed x 5.3 us); K-split removes none -> ratio None, ratio_vs_est gates it
+    g = ksp.gain_event([100.0, 102.0, 101.0], [60.0, 61.0, 59.0], 0, est_us=80.0)
+    assert (g["saved_us"], g["programs_removed"], g["product_us"], g["ratio"], g["ratio_vs_est"]) == (
+        41.0,
+        0,
+        0.0,
+        None,
+        0.51,
+    )
+    g = ksp.gain_event([200.0], [150.0], 10)
+    assert (g["saved_us"], g["product_us"], g["ratio"]) == (50.0, 53.0, 0.94)
+    assert (
+        ksp.programs_per_layer(1, 8) == 14 and ksp.programs_per_layer(2, 2) == 15
+    )  # MTP: the row-1 index_tail program
+    assert (
+        ksp.programs_per_layer(1, 2) == 28 and ksp.programs_per_layer(1, 2, tail_fused=True) == 27
+    )  # plain B=4 before the key-less pairs
+    assert ksp.programs_per_layer(2, 8, tail_fused=True) == 14
