@@ -570,3 +570,61 @@ def test_variant_hash_ignores_launch_state(sandbox, monkeypatch):
         config.launch_token = 7
         config.generate_variant_hash()
         assert config.variant_id == fresh
+
+
+# --- review round: Quasar-only counters and the operand L1 bound ---------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "architecture", [ChipArchitecture.WORMHOLE, ChipArchitecture.BLACKHOLE]
+)
+def test_counters_flag_changes_nothing_off_quasar(sandbox, monkeypatch, architecture):
+    monkeypatch.setattr(TestConfig, "ENABLE_PERF_COUNTERS", True)
+    monkeypatch.setattr(TestConfig, "DUMP_PERF_COUNTERS", True)
+    config = load_case("conv_two_stage")
+    config.global_config.architecture = architecture
+    device = Device(config, monkeypatch)
+    run_all_run_types(config, device, run_count=2)
+
+    assert [b.stage for b in device.builds] == [1] * len(RUN_TYPES)
+    assert {x.counted_zones for x in device.launches} == {0}
+    assert device.readouts == []
+    # the timing report is still written: no counters part is waited for
+    assert sorted(p.name for p in (sandbox / "perf_data").glob("*.csv")) == [
+        "conv_two_stage_fused_test.master.csv",
+        "conv_two_stage_fused_test.master.post.csv",
+    ]
+
+
+def size_operands(monkeypatch, config, last_end):
+    """Every operand gets the same size, so the last one ends at last_end."""
+    from fuser.operand import Operand, OperandRegistry
+
+    size = (last_end - OperandRegistry.DEFAULT_L1_START_ADDRESS) // len(
+        config.operand_registry.operands
+    )
+    monkeypatch.setattr(Operand, "calculate_l1_size", lambda operand: size)
+    return OperandRegistry.DEFAULT_L1_START_ADDRESS + size * len(
+        config.operand_registry.operands
+    )
+
+
+@pytest.mark.parametrize("counters", [False, True])
+def test_operands_stay_below_the_counters_region(sandbox, monkeypatch, counters):
+    monkeypatch.setattr(TestConfig, "ENABLE_PERF_COUNTERS", counters)
+    config = load_case("conv_two_stage")
+    Device(config, monkeypatch)
+    # Inside the operand space the registry allows, but over the counters region.
+    size_operands(monkeypatch, config, TestConfig.PERF_COUNTERS_BASE_ADDR + 0x400)
+    with pytest.raises(  # allow-pytest.raises: no expect_error fixture in LLK suite
+        ValueError, match="not enough space"
+    ):
+        config.run_perf_test(PerfRunType.L1_TO_L1, 1, session_id=SESSION)
+
+
+def test_operands_ending_at_the_counters_region_fit(sandbox, monkeypatch):
+    config = load_case("conv_two_stage")
+    Device(config, monkeypatch)
+    end = size_operands(monkeypatch, config, TestConfig.PERF_COUNTERS_BASE_ADDR)
+    assert end <= TestConfig.PERF_COUNTERS_BASE_ADDR
+    config.run_perf_test(PerfRunType.L1_TO_L1, 1, session_id=SESSION)

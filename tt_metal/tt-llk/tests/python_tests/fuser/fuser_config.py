@@ -255,7 +255,10 @@ class FuserConfig(TestConfig):
         self.global_config.perf_run_type = run_type
         self.global_config.sentinel = FuserSentinel()
 
-        counters = TestConfig.ENABLE_PERF_COUNTERS
+        counters = (
+            TestConfig.ENABLE_PERF_COUNTERS
+            and self.global_config.architecture == ChipArchitecture.QUASAR
+        )
         stages = range(1, len(self.pipeline) + 1) if counters else [1]
 
         def select_stage(stage):
@@ -267,7 +270,10 @@ class FuserConfig(TestConfig):
             )
             self.generate_variant_hash()
 
-        self.operand_registry.allocate_l1_addresses()
+        # The counters region starts where the operand space ends.
+        self.operand_registry.allocate_l1_addresses(
+            end_address=TestConfig.PERF_COUNTERS_BASE_ADDR
+        )
 
         if self.BUILD_MODE in [BuildMode.PRODUCE, BuildMode.DEFAULT]:
             for stage in stages:
@@ -324,7 +330,7 @@ class FuserConfig(TestConfig):
 
         if counters:
             # INIT counts in launches of its own; their timing is not used.
-            count_launches(COUNT_INIT, 0)
+            count_launches(COUNT_INIT, first_run_index=0)
             # One run index per stage occurrence: the metrics average over stages x runs like the timing.
             for stage in stages[1:]:
                 select_stage(stage)
@@ -361,7 +367,8 @@ class FuserConfig(TestConfig):
         ]
         # ttsim has no counter readout, so no run type writes a counters part there.
         dump_counters = (
-            TestConfig.DUMP_PERF_COUNTERS
+            counters
+            and TestConfig.DUMP_PERF_COUNTERS
             and TestConfig.counted_zones_address() is not None
         )
         report_lock = FileLock(parts_dir / "report.lock")
