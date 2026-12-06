@@ -11,9 +11,11 @@ router bias and dispatch buffers are built for it.
 
 With the bounded cache the local layers hold two chunks in circular slabs. After every chunk the local layers'
 decode-format rings are rebuilt from the slabs before their completions are published, so a migration always copies
-rings that match the positions applied (``kv_migration``). The rings are the slot's local state: a chunk that starts
-at P > 0 first rewrites the slot's slabs from them, since the KV manager may have loaded another session's state at P
-(store read, decode pull, slot copy) without telling prefill, and only the rings hold it.
+rings that match the positions applied (``kv_migration``). The KV manager may load a slot's state at P (store read,
+decode pull, slot copy) without telling prefill, and then only the rings hold P's window. So a chunk that starts at
+P > 0 keeps the slabs only when the rings still equal an export of them at the end of the slot's last chunk: its own
+continuation, or a last chunk the engine moved back below that end to fit the cache. Otherwise it rebuilds the slabs
+from the rings.
 """
 
 from typing import Optional
@@ -28,7 +30,7 @@ from models.demos.gpt_oss_d_p.tt.tt_prefill_runtime import TtPrefillRuntime
 from models.demos.gpt_oss_d_p.utils.general_utils import get_default_num_links
 
 from .checkpoint import ErgoCheckpoint
-from .kv_migration import build_window_kv_chunk_table, export_window_rings, import_window_rings
+from .kv_migration import build_window_kv_chunk_table, export_window_rings, import_window_rings, rings_hold_slabs
 from .model import ErgoModel, allocate_chunk_metadata
 from .rope import build_indexed_rope
 from .runners.adapters.ergo import ErgoKvCaches
@@ -57,6 +59,7 @@ class ErgoPrefillRuntime(TtPrefillRuntime):
             expert_dtype=c.expert_weight_dtype,
         )
         self.metadata = allocate_chunk_metadata(self.mesh_device)
+        self.ring_end = {}
         self.model_built = True
 
     def _build_indexed_rope(self) -> None:
@@ -99,15 +102,16 @@ class ErgoPrefillRuntime(TtPrefillRuntime):
         kv = self._resolve_kv(kv_caches)
         assert 0 <= slot_id < kv.num_users, f"slot_id {slot_id} out of range [0, {kv.num_users})"
         if kv.bounded_sliding and actual_start > 0:
-            import_window_rings(
-                self.mesh_device,
-                kv,
-                kv_caches.rings,
-                self.model.ccl,
-                slot=slot_id,
-                end=actual_start,
-                chunk_size=chunk_size,
-            )
+            rings, ccl, end = kv_caches.rings, self.model.ccl, self.ring_end.get(slot_id)
+            own = end is not None and actual_start <= end
+            if own and rings_hold_slabs(self.mesh_device, kv, rings, ccl, slot=slot_id, end=end, chunk_size=chunk_size):
+                assert (
+                    end - kv.sliding_capacity + self.hf_config.sliding_window - 1 <= actual_start
+                ), f"slot {slot_id} resumes at {actual_start} but its slabs end at {end} ({kv.sliding_capacity} tokens)"
+            else:
+                import_window_rings(
+                    self.mesh_device, kv, rings, ccl, slot=slot_id, end=actual_start, chunk_size=chunk_size
+                )
         write_chunk_metadata(
             self.metadata,
             (slot_id, actual_start, actual_end),
@@ -154,6 +158,7 @@ class ErgoPrefillRuntime(TtPrefillRuntime):
                 end=actual_end,
                 chunk_size=chunk_size,
             )
+            self.ring_end[slot_id] = actual_end
             if sink is not None:
                 publish(deferred)
         if skip_lm_head and self.config.is_last_rank:

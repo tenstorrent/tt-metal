@@ -12,15 +12,18 @@ SP) on SP row c. The sum is exact (one nonzero term per element) and bfp8 -> bf1
 since a bfp8 tile shares exponents only within 16-element face rows. The ring tensor uses the cache's 32-row ND shard,
 so every 32 ring rows are one 4,352-byte chunk in one DRAM bank: the chunk the migration table points at.
 
-The import runs the other way before a chunk that resumes at P: the rings, whether this slot exported them or the KV
-manager loaded them, are all-gathered over SP and each chip gathers its slab rows from them (``ring_slab_rows``
-inverted), every slab row outside the window zeroed, so the slot's slabs hold exactly P's window.
+The KV manager can also load a slot's rings (store read, decode pull, slot copy) without telling prefill. A chunk that
+resumes at P therefore first checks, on device, whether the rings still equal an export of the slabs at the end of the
+slot's last chunk; if not, they were loaded with P's window and the import runs the export backwards: the rings are
+all-gathered over SP and each chip gathers its slab rows from them (``ring_slab_rows`` inverted), every slab row outside
+the window zeroed, so the slot's slabs hold exactly P's window and nothing of a previous occupant.
 
 The table pairs config i with decode's config i: ``k_h0..k_h7`` and ``v_h0..v_h7`` hold the global layers at full
 depth, one strided row per (slot, layer) whose period is one chunk group; ``k_window_h0..7`` and ``v_window_h0..7``
 hold the local layers' rings as ``window``-token snapshots.
 """
 
+from collections.abc import Iterator
 from dataclasses import dataclass
 
 import torch
@@ -95,7 +98,7 @@ def ring_slab_rows(end: int, sp: int, chunk_size: int, capacity: int, window: in
     return torch.stack([torch.where(owner == c, row, -1) for c in range(sp)])
 
 
-def export_window_rings(
+def _rings_from_slabs(
     mesh_device: ttnn.MeshDevice,
     kv: GptOssKVCache,
     rings: WindowRings,
@@ -104,8 +107,8 @@ def export_window_rings(
     slot: int,
     end: int,
     chunk_size: int,
-) -> None:
-    """Rebuild ``slot``'s local-layer rings from its slabs for positions applied up to ``end``."""
+) -> Iterator[tuple[ttnn.Tensor, ttnn.Tensor]]:
+    """Yield ``(ring, rows)`` for K then V: ``slot``'s ring rows at ``end`` rebuilt from its slabs, valid until next."""
     sp = mesh_device.shape[SP_AXIS]
     n_local = kv.k_sliding.shape[0] // kv.num_users
     cap_local = kv.sliding_capacity // sp
@@ -153,16 +156,51 @@ def export_window_rings(
         held.deallocate(True)
         packed = ttnn.typecast(mine, ring.dtype)
         mine.deallocate(True)
-        ttnn.experimental.deepseek_prefill.update_padded_kv_cache(
-            ring,
-            ttnn.reshape(packed, [1, 1, n_local * rings.window // sp, head_dim]),
-            slot_idx=slot,
-            layer_idx=0,
-            num_layers=1,
-            kv_actual_global=0,
-            cluster_axis=SP_AXIS,
-        )
+        yield ring, ttnn.reshape(packed, [1, 1, n_local * rings.window // sp, head_dim])
         packed.deallocate(True)
+
+
+def export_window_rings(
+    mesh_device: ttnn.MeshDevice,
+    kv: GptOssKVCache,
+    rings: WindowRings,
+    ccl: CCLManager,
+    *,
+    slot: int,
+    end: int,
+    chunk_size: int,
+) -> None:
+    """Rebuild ``slot``'s local-layer rings from its slabs for positions applied up to ``end``."""
+    for ring, rows in _rings_from_slabs(mesh_device, kv, rings, ccl, slot=slot, end=end, chunk_size=chunk_size):
+        ttnn.experimental.deepseek_prefill.update_padded_kv_cache(
+            ring, rows, slot_idx=slot, layer_idx=0, num_layers=1, kv_actual_global=0, cluster_axis=SP_AXIS
+        )
+
+
+def rings_hold_slabs(
+    mesh_device: ttnn.MeshDevice,
+    kv: GptOssKVCache,
+    rings: WindowRings,
+    ccl: CCLManager,
+    *,
+    slot: int,
+    end: int,
+    chunk_size: int,
+) -> bool:
+    """Whether ``slot``'s rings still equal an export of its slabs at ``end``: nothing has loaded them since."""
+    marker = None
+    for ring, rows in _rings_from_slabs(mesh_device, kv, rings, ccl, slot=slot, end=end, chunk_size=chunk_size):
+        held = ttnn.slice(
+            ring, [slot, 0, 0, 0], [slot + 1, *list(rows.shape)[1:]], memory_config=ttnn.DRAM_MEMORY_CONFIG
+        )
+        differs = ttnn.ne(rows, held, dtype=ttnn.bfloat16)
+        held.deallocate(True)
+        worst = ttnn.max(differs)
+        differs.deallocate(True)
+        if marker is not None:
+            worst = ttnn.maximum(marker, worst)
+        marker = worst
+    return all(ttnn.to_torch(chip).max().item() == 0 for chip in ttnn.get_device_tensors(marker))
 
 
 def slab_ring_rows(end: int, sp: int, chunk_size: int, capacity: int, window: int) -> torch.Tensor:
