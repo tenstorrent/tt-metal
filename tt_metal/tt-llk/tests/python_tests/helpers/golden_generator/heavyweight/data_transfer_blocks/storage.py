@@ -204,6 +204,36 @@ _FLOAT_LAYOUT = {
 }
 
 
+#: The output FTZ floor per format, copied from the existing golden rather than
+#: imported, so changing one does not silently move the other. Float16's entry
+#: is its smallest *subnormal*, reproduced as found. Absent formats take 1e-37.
+_OUTPUT_FTZ_THRESHOLD = {
+    DataFormat.Float32: float(torch.finfo(torch.float32).tiny),
+    DataFormat.Float16_b: float(torch.finfo(torch.bfloat16).tiny),
+    DataFormat.Float16: 2.0**-24,
+}
+_DEFAULT_OUTPUT_FTZ_THRESHOLD = 1e-37
+
+
+def flush_output_subnormals(
+    values: torch.Tensor, out_format: DataFormat
+) -> torch.Tensor:
+    """Zero subnormal-magnitude results, the last thing a run does.
+
+    The block-float codec rounds a zero datum up to the smallest magnitude its
+    shared exponent can hold, so a block near the floor comes back holding
+    ~5.9e-39 where Dest held 0. No packer flushes that itself, so it lands here
+    and covers every output format. Integers have no subnormals.
+    """
+    if out_format.is_integer():
+        return values
+    threshold = _OUTPUT_FTZ_THRESHOLD.get(out_format, _DEFAULT_OUTPUT_FTZ_THRESHOLD)
+    wide = values.float()
+    return torch.where(wide.abs() < threshold, torch.zeros_like(wide), wide).to(
+        values.dtype
+    )
+
+
 def flush_subnormals(
     values: torch.Tensor, dtype: Optional[torch.dtype] = None
 ) -> torch.Tensor:
@@ -370,10 +400,13 @@ def truncate_to_l1_lattice(
 ) -> Optional[torch.Tensor]:
     """Quantize toward zero onto `l1_format`'s lattice, or None if unmodelled.
 
-    Used for a packer that truncates where the codec would round, so the
-    codec's own conversion afterwards has nothing left to round. Returns None
-    for formats with no lattice here: the MX family, and the block floats,
-    which go through :func:`round_to_block_lattice` instead.
+    For a packer that truncates where the codec would round, leaving the codec
+    no rounding to do. Spacing only, so it never clamps, but moving toward zero
+    still lands every Fp8_e4m3 datum in (448, 480) on 448. Range is the codec's
+    call from 480 up, the first lattice point past the maximum, where it
+    overflows to NaN rather than saturating.
+    Returns None for the MX family and the block floats, which go through
+    :func:`round_to_block_lattice`.
     """
     keep = L1_MANTISSA_BITS.get(l1_format)
     if keep is None:
