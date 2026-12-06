@@ -251,6 +251,7 @@ FPU utilisation = MVMUL count / cycles. The hardware FPU counter matches the MVM
   - On NoC 1: up the DRAM tile's column first. All readers share the two DRAM columns.
 - Reads from DRAM, 64 cores: about 130 B/cycle on NoC 0, 70 on NoC 1, 190 on both; DRAM gives 264.
 - Writes to DRAM: 140 to 200 B/cycle on NoC 1, 54 on NoC 0.
+  - A bank takes 2 KB tiles at about 17 B/cycle, not the 22 of large writes.
 - The NCRISC kernel is copied to its instruction memory at every launch.
   - All kernels of the core start about 1 cycle later per 7 bytes of it.
 - `UNPACR_NOP` with SET_DVALID on a bank the FPU still holds: deadlock.
@@ -326,7 +327,6 @@ run; `test_no_operand_read_before_arrival` does.
 - bfloat4_b operands and bfloat8_b output.
 - Relay mode: uneven B halves (5 + 3 tiles) would balance the NoCs; shards must be equal.
 - Relay mode for tall regions (A the large strip).
-- DRAM output: one write turn per bank instead of per column. Now 140 to 200 of 264 B/cycle.
 - DRAM inputs, tall regions: A multicast on NoC 1, so that A is the strip read on NoC 0.
 - DRAM inputs: start-up. The larger NCRISC kernel costs about 450 cycles (see hardware facts).
 - Several Dst blocks, HiFi2 and up: half-Dst blocks so pack overlaps the next block's math.
