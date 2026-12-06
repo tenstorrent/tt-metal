@@ -10,6 +10,7 @@
 
 #include "ttnn-nanobind/small_vector_caster.hpp"
 #include "ttnn-nanobind/bind_function.hpp"
+#include "ttnn/operations/data_movement/reshape_view/reshape_common.hpp"
 #include "ttnn/operations/data_movement/view/view.hpp"
 #include "ttnn/types.hpp"
 
@@ -17,8 +18,32 @@ namespace ttnn::operations::data_movement {
 
 namespace {
 
-ttnn::Tensor view_shape_vector_wrapper(const ttnn::Tensor& input_tensor, const ttsl::SmallVector<int32_t>& shape) {
+// A TILE input padded past the next tile multiple has padding rows between its slices, which no view that changes
+// the second-to-last dim can skip, so such a view would read padding as values. The docstring leaves it out; reject
+// it at the Python entry, without changing ttnn::view for the ops that call it internally.
+void check_tile_padding(const ttnn::Tensor& tensor, const ttnn::Shape& shape) {
+    const auto& logical = tensor.logical_shape();
+    if (logical.rank() < 2 || shape.rank() < 2 || shape[-2] == logical[-2]) {
+        return;
+    }
+    TT_FATAL(
+        !operations::data_movement::detail::is_padded_past_next_tile(tensor),
+        "view can't change the second-to-last dimension of a TILE tensor padded past the next tile multiple, but "
+        "shape {} padded to {} would become {}",
+        logical,
+        tensor.padded_shape(),
+        shape);
+}
+
+ttnn::Tensor view_shape_wrapper(const ttnn::Tensor& input_tensor, const ttnn::Shape& shape) {
+    check_tile_padding(input_tensor, shape);
     return ttnn::view(input_tensor, shape);
+}
+
+ttnn::Tensor view_shape_vector_wrapper(const ttnn::Tensor& input_tensor, const ttsl::SmallVector<int32_t>& shape) {
+    const auto inferred = operations::data_movement::detail::infer_dims_for_reshape(input_tensor, shape);
+    check_tile_padding(input_tensor, inferred);
+    return ttnn::view(input_tensor, inferred);
 }
 
 }  // namespace
@@ -26,25 +51,33 @@ ttnn::Tensor view_shape_vector_wrapper(const ttnn::Tensor& input_tensor, const t
 void bind_view(nb::module_& mod) {
     const auto* doc =
         R"doc(
-        This is a 0 cost view operation that returns the same tensor that was passed to it but with a new shape
-
-        Note: The following conditions must be met:
-            * the memory is stored on the device
-            * the last dimension must not change
-            * In Tiled the second last two dimensions must not change OR there is no padding on the second last dimension
+        Returns a tensor with a new shape that shares the input tensor's device buffer, without copying or moving data.
 
         Args:
-            * input_tensor: Input Tensor.
-            * shape: New shape of tensor.
+            input_tensor (ttnn.Tensor): the input tensor, on device, in ROW_MAJOR layout or in TILE layout with 32x32 tiles.
+            shape (ttnn.Shape or List[int]): the new shape. It must have the input's number of elements and the input's last dimension. For a TILE input, its second-to-last dimension must be the input's, or a multiple of 32 in both the input and `shape`; it must be the input's when the input is padded past the next multiple of 32 in either of its last two dimensions, as ``ttnn.tilize_with_val_padding`` can give. As a list or tuple, one dimension may be `-1`; its size is inferred from the other dimensions.
 
         Returns:
-            ttnn.Tensor: a reference to the input tensor but with the new shape.
+            ttnn.Tensor: the output tensor, with the new shape, the input's dtype and layout, and the input's memory layout, buffer type and shard spec. It holds the input's values in the same row-major order, in the input's device buffer.
 
-        Example:
+        Note:
+            Supported dtypes and layouts:
 
-            >>> tensor = ttnn.from_torch(torch.rand(2, 1, 1, 1, 4, dtype=torch.bfloat16), device=device)
-            >>> output = ttnn.view(tensor, (2, 1, 4))
+            .. list-table::
+               :header-rows: 1
 
+               * - Dtypes
+                 - Layouts
+               * - BFLOAT16, FLOAT32, INT32, UINT32, UINT16, UINT8
+                 - TILE, ROW_MAJOR
+               * - BFLOAT8_B, BFLOAT4_B
+                 - TILE
+
+            On Blackhole, the input can also be an ``FP8_E4M3`` tensor in ROW_MAJOR layout.
+
+        Memory Support:
+            - Interleaved: DRAM and L1
+            - Sharded: HEIGHT_SHARDED, WIDTH_SHARDED and BLOCK_SHARDED in L1; a sharded input needs a `shape` of rank 2 or more
         )doc";
 
     ttnn::bind_function<"view">(
@@ -53,9 +86,6 @@ void bind_view(nb::module_& mod) {
         // Bind first overload: view(Tensor, ttsl::SmallVector<int32_t>)
         ttnn::overload_t(&view_shape_vector_wrapper, nb::arg("input_tensor"), nb::arg("shape")),
         // Bind second overload: view(Tensor, ttsl::SmallVector<int32_t>)
-        ttnn::overload_t(
-            nb::overload_cast<const ttnn::Tensor&, const ttnn::Shape&>(&ttnn::view),
-            nb::arg("input_tensor"),
-            nb::arg("shape")));
+        ttnn::overload_t(&view_shape_wrapper, nb::arg("input_tensor"), nb::arg("shape")));
 }
 }  // namespace ttnn::operations::data_movement
