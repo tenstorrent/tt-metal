@@ -1797,6 +1797,40 @@ tasks:
       checks (no fork regression suites on the 8x4).'
   isolation_reach:
   - models.demos.deepseek_v41_flash_d_p.tt.model:TtDS41Model.begin_packed
+- id: IV.1
+  role: fix
+  step: perf
+  device: true
+  precheck: false
+  ab_mode: none
+  deps:
+  - IL.0
+  title: 'OWNER 2026-12-06: before IL.0 (plain LoFi, committed 070741bdbe0) stands: is any 128k / 51k cell really slower, and where does the resumed back-to-back
+    variance come from (investigation; report)'
+  brief:
+    details: 'IL.0''s ladder vs RB.1 at 131072 (results/IL.0.json vs results/RB.1.json): resumed b2b 4x1792s 83.0 -> 78.6k tok/s (wall 91.0 -> 96.1, pair
+      spread ~19 ms both), 4x2k 82.7 -> 80.6, steady 4x2k / 8x1k -1.2..-1.3 %, 51200 steady -1.1..-3.5 %; device ms flat (indexer section -0.23..-0.28 ms
+      everywhere, others +-0.1..1 ms incl. the untouched experts). Owner: not to stand without investigation. (1) Settle it with an INTERLEAVED same-load
+      comparison: INDEXER_QK_FIDELITY is call-time; on the resident runner, one load, the gate''s packed env, alternate hifi2 / lofi chunk by chunk (ABAB...,
+      >= 20 per side) at 51200 and 131072 for 4x2k, 4x1792s, 8x1k and the single served entry, steady b2b AND resumed b2b; report per side median, IQR,
+      a bootstrap 95 % CI of the difference, and the device ms per section (device-clock stamps; never the per-op device profiler). This is not a carbon
+      copy of RB.1: separate loads cannot resolve a 1-5 % wall difference, interleaving can. (2) If any cell is really slower with lofi, find the cause
+      (which section, host or device, why) and say how to fix it; if a fix is needed, state it exactly (it becomes a fix task). (3) The resumed back-to-back
+      measurement''s variance: pair spreads 15-24 ms at 131072, and bimodal 2x outliers at 262144 (RB.1 4x2k resumed b2b 163.7 ms with pair walls 188-680
+      ms; IL.0 1x8k resumed b2b 40.8k tok/s): find where the time goes in the slow pairs (host stalls, GIL, engram, the replay''s KV read, a sync, throttling)
+      using host timestamps and device-clock stamps, and say whether it is the measurement (fix the ladder: e.g. more runs, a warm-up) or a real serving
+      hiccup (then a fix task with evidence). No model change in this task: measurement and report only (tests/perf may gain a probe test). Do not touch
+      the MoE. Measure on the resident runner, one load. Write results/IV.1_report.md (short: tables + conclusions).'
+    prior_work: 'results/IL.0.json, results/RB.1.json, /scratch/dnijemcevic/rb1_4x2k_262k/RB.1.json (4x2k 262k re-run: resumed b2b 96.6 ms), results/WD.1_report.md
+      (clock drops 2-4 % under load, DS41-505), results/RB.1_report.md (resumed b2b method).'
+  paths:
+  - models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/IV.1_report.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md
+  - models/demos/deepseek_v41_flash_d_p/tests/perf
+  gate:
+    cmd: scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/common/bringup/selftest/test_fork_scope.py
+    metrics: {}
 - id: IL.1
   title: 'Overseer 2026-12-06 (IZ.1 fix 2): the indexer score''s qk matmul at LoFi, exactly (q bfp4 in srcA, keys bfp8 in
     srcB, relu tiles packed bf16): estimated -1.9 ms a call at 1M on top of IQ.1 (lower bound measured -1.2)'
@@ -1812,7 +1846,7 @@ tasks:
     change:
       INDEXER_QK_LOFI: 'on'
   deps:
-  - IL.0
+  - IV.1
   paths:
   - models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md
   - models/demos/deepseek_v41_flash_d_p/bringup/REMOVED.md
