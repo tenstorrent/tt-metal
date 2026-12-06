@@ -14,6 +14,10 @@
 // own worker kernels. Workers publish requests with the protocol described in yukon_fabric_router.cpp, using the
 // addresses in YukonWorkerConnection.
 //
+// Teardown is host-issued only (there is no runtime connect or teardown handshake, and workers never tear the router
+// down): once the host has seen every worker finish, it calls raise_yukon_router_teardown(). The router then drains
+// what was published and exits, and the mock DMA exits after it, which lets the program complete.
+//
 // Inbound slot sizing (deviation from the design's "largest of 32..1 slots per worker that fits router L1"):
 //   slots_per_worker = min(8,
 //                          largest of {32..1} with num_workers * slots * (64 B inbound slot + staging entry) within
@@ -64,7 +68,7 @@ struct YukonRouterBuildResult {
     MockModuleAxis axis;
     std::vector<YukonModuleDe> modules;
     uint32_t status_addr;                // DE L1, ErrorStatusBlock
-    uint32_t teardown_addr;              // DE L1, non-zero = router and mock DMA exit once drained
+    uint32_t teardown_addr;              // DE L1, host-written only: non-zero = router and mock DMA exit once drained
     uint32_t shared_addr;                // DE L1, SoftDmaShared
     uint32_t worker_user_base;           // first worker L1 address free for the caller
     uint32_t worker_txn_counters_addr;   // worker L1: every sender DM's transaction counter bank
@@ -91,6 +95,10 @@ YukonRouterBuildResult build_yukon_router(
 
 RouterStatus read_yukon_router_status(
     tt::tt_metal::IDevice* device, const YukonRouterBuildResult& build, uint32_t module);
+
+// Host-issued teardown: writes every module's teardown flag. Call only after every worker of the program is done
+// publishing (the router drains what was published, then exits; a request published later would be lost).
+void raise_yukon_router_teardown(tt::tt_metal::IDevice* device, const YukonRouterBuildResult& build);
 
 // Mock DMA sticky fault word (0 = none) for the module.
 uint32_t read_yukon_mock_fault(tt::tt_metal::IDevice* device, const YukonRouterBuildResult& build, uint32_t module);

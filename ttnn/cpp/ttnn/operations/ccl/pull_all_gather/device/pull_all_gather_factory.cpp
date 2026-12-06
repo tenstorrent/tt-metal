@@ -135,6 +135,9 @@ std::vector<uint32_t> forwarding_route_args(
 // create_at() refuses Topology::AllToAll with a TT_FATAL before calling this: the only Yukon DE router builder is the
 // single-chip TT-sim mock (see the TT_FATAL there). Kept compiled so the mesh path is ready for a per-device DE
 // builder; the mocked-module gather that does run is pull_all_gather::make_yukon_mock_gather_program.
+// Router teardown is host-issued only (workers never raise it): such a builder must also give each sender a done word
+// (GatherNode::done_addr, which add_gather_node requires for AllToAll) and the op a host step that polls the done words
+// and calls raise_yukon_router_teardown(); this op path has neither yet, which is another reason it is unreachable.
 // Builds this device's router into the program, fills `node`'s Yukon fields and returns the module count.
 uint32_t configure_yukon_mesh_node(
     const PullAllGatherParams& args,
@@ -155,8 +158,6 @@ uint32_t configure_yukon_mesh_node(
     pull_all_gather::add_gather_router(program_spec, run_args, router);
     const auto& module = router.modules.at(device_idx);
     node.worker = module.workers.at(0).logical;
-    node.router_noc = module.noc;
-    node.router_teardown_addr = router.teardown_addr;
 
     // Every peer, named by fabric node id -- the mask means the same set of devices whichever device sends it,
     // which is why it names nodes rather than the DE's queue indices. Our own bit stays clear: our replica is
@@ -253,8 +254,9 @@ PullAllGatherFactory::cached_program_t PullAllGatherFactory::create_at(
 
     if (config.topology == Topology::AllToAll) {
         // The only Yukon DE router builder today is the TT-sim mock, which places every module on one chip. Built
-        // per mesh device, it would start N router/mock-DMA pairs on this chip with only one sender to tear them
-        // down (the program would never complete), and its "peers" would be same-chip modules, not other devices.
+        // per mesh device, it would start N router/mock-DMA pairs on this chip that only a host teardown ends (the
+        // op has no host step to issue it, so the program would never complete), and its "peers" would be
+        // same-chip modules, not other devices.
         // Refuse until a real per-device DE builder exists; the mocked-module gather is
         // pull_all_gather::make_yukon_mock_gather_program. configure_yukon_mesh_node() stays compiled for that builder.
         TT_FATAL(
@@ -300,8 +302,9 @@ void PullAllGatherFactory::override_runtime_arguments(
         const auto& shared_vars = cached_workload.shared_variables.at(coordinate_range);
 
         if (shared_vars.yukon_modules != 0) {
-            // The last run tore the router down and left its counters advanced: re-arm its L1 state. Its layout is a
-            // pure function of the device and module count, so the cached kernels and args still match.
+            // The last run's host-issued teardown left the router's teardown flag set and its counters advanced:
+            // re-arm its L1 state. Its layout is a pure function of the device and module count, so the cached
+            // kernels and args still match.
             pag::build_gather_router(
                 mesh_device->get_device(coordinate_range.start_coord()), kYukonMockAxis, shared_vars.yukon_modules);
         }

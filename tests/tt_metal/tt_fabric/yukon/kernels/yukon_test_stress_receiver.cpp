@@ -10,7 +10,7 @@
 //   (b) atomics: once the source's semaphore reads a, all of its first a * atomic_every writes have landed (the
 //       semaphore is read before the slots are checked).
 //   Corruption: a word that is neither 0 (not landed) nor the expected value.
-// Then it reports done to the coordinator (yukon_test_stress_sender.cpp).
+// Then it reports done to the coordinator's done counter, which the host polls before raising router teardown.
 //
 // Runtime args: buf_base, sem_base, src_mask, coord_noc_x, coord_noc_y, done_l1, result_l1.
 // Result (words at result_l1): [0] 1 = all sources complete, 2 = gave up (no progress), [1] order violations,

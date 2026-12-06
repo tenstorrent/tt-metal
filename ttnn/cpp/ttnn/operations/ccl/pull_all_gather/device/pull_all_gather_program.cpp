@@ -120,7 +120,7 @@ std::vector<uint32_t> peer_route_args(uint32_t peer_mask, uint32_t self_node) {
 }
 
 std::vector<uint32_t> sender_runtime_args(const GatherConfig& config, const GatherNode& node) {
-    //   device_idx, num_peers | route block | sem addr, x, y | AllToAll: router x, y, teardown addr
+    //   device_idx, num_peers | route block | sem addr, x, y | AllToAll: done addr
     TT_FATAL(
         node.route_args.size() == route_arg_words(config.topology),
         "Route block is {} words, the sender reads {}",
@@ -132,11 +132,7 @@ std::vector<uint32_t> sender_runtime_args(const GatherConfig& config, const Gath
         args.end(),
         {node.barrier_sem_addr, static_cast<uint32_t>(node.barrier_noc.x), static_cast<uint32_t>(node.barrier_noc.y)});
     if (config.topology == Topology::AllToAll) {
-        args.insert(
-            args.end(),
-            {static_cast<uint32_t>(node.router_noc.x),
-             static_cast<uint32_t>(node.router_noc.y),
-             node.router_teardown_addr});
+        args.push_back(node.done_addr);
     }
     return args;
 }
@@ -160,6 +156,9 @@ void add_gather_node(
     TT_FATAL(node.barrier_sem_addr % 16 == 0, "NoC atomics only hit word 0 of a 16 B block");
     const ChunkGeometry& g = config.geometry;
     const bool all_to_all = config.topology == Topology::AllToAll;
+    TT_FATAL(
+        !all_to_all || node.done_addr != 0,
+        "AllToAll: the sender needs a done word for the host to poll before it raises router teardown");
 
     const m2::DFBSpecName payload_dfb{named("payload", node)};
     const m2::KernelSpecName producer_name{named("pull_all_gather_producer", node)};
@@ -267,7 +266,8 @@ GatherNode yukon_module_node(
     uint32_t module,
     const tt::tt_metal::MeshTensor& input,
     const tt::tt_metal::MeshTensor& output,
-    uint32_t barrier_sem_addr) {
+    uint32_t barrier_sem_addr,
+    uint32_t done_addr) {
     const uint32_t num_modules = static_cast<uint32_t>(router.modules.size());
     TT_FATAL(module < num_modules, "Module {} of {}", module, num_modules);
     const YukonModuleDe& de = router.modules[module];
@@ -284,8 +284,7 @@ GatherNode yukon_module_node(
         .route_args = peer_route_args(all_modules & ~(1u << module), module),
         .barrier_sem_addr = barrier_sem_addr,
         .barrier_noc = de.workers[0].noc,
-        .router_noc = de.noc,
-        .router_teardown_addr = router.teardown_addr,
+        .done_addr = done_addr,
     };
 }
 
@@ -295,7 +294,8 @@ tt::tt_metal::Program make_yukon_mock_gather_program(
     const GatherConfig& config,
     std::span<const tt::tt_metal::MeshTensor* const> inputs,
     std::span<const tt::tt_metal::MeshTensor* const> outputs,
-    uint32_t barrier_sem_addr) {
+    uint32_t barrier_sem_addr,
+    uint32_t done_addr) {
     TT_FATAL(config.topology == Topology::AllToAll, "The Yukon mock gather is an AllToAll gather");
     const size_t num_modules = router.modules.size();
     TT_FATAL(
@@ -319,11 +319,21 @@ tt::tt_metal::Program make_yukon_mock_gather_program(
     add_gather_router(spec, run_args, router);
     for (uint32_t m = 0; m < num_modules; m++) {
         add_gather_node(
-            spec, run_args, config, yukon_module_node(router, m, *inputs[m], *outputs[m], barrier_sem_addr));
+            spec, run_args, config, yukon_module_node(router, m, *inputs[m], *outputs[m], barrier_sem_addr, done_addr));
     }
     tt::tt_metal::Program program = m2::MakeProgramFromSpec(mesh_device, spec);
     m2::SetProgramRunArgs(program, run_args);
     return program;
+}
+
+std::vector<std::pair<tt::tt_metal::CoreCoord, uint32_t>> yukon_gather_done_words(
+    const YukonRouterBuildResult& router, uint32_t done_addr) {
+    std::vector<std::pair<tt::tt_metal::CoreCoord, uint32_t>> out;
+    for (const YukonModuleDe& de : router.modules) {
+        TT_FATAL(!de.workers.empty(), "Yukon module has no worker core");
+        out.emplace_back(de.workers[0].logical, done_addr);
+    }
+    return out;
 }
 
 }  // namespace ttnn::operations::ccl::pull_all_gather

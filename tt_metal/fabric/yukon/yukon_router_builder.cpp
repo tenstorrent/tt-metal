@@ -337,6 +337,12 @@ RouterStatus read_yukon_router_status(
     return block.halted != 0 ? block.status : RouterStatus::Ok;
 }
 
+void raise_yukon_router_teardown(tt::tt_metal::IDevice* device, const YukonRouterBuildResult& build) {
+    for (const YukonModuleDe& de : build.modules) {
+        write_l1(device, de.logical, build.teardown_addr, uint32_t{1});
+    }
+}
+
 uint32_t read_yukon_mock_fault(tt::tt_metal::IDevice* device, const YukonRouterBuildResult& build, uint32_t module) {
     std::vector<uint8_t> bytes(sizeof(uint32_t));
     TT_FATAL(

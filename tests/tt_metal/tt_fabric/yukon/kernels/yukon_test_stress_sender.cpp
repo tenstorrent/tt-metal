@@ -4,11 +4,12 @@
 
 // OrderingStress sender: multicasts num_writes sequence-numbered writes of varying size to every peer in peer_mask
 // (layout in yukon_test_stress_common.hpp), with an atomic inc after every atomic_every writes, all published without
-// waiting for completions. Then drains its credits and reports done to the coordinator. The coordinator (one sender)
-// raises teardown on every pretend DE once every sender and receiver has reported.
+// waiting for completions. Then drains its credits and reports done to the coordinator's done counter. The host polls
+// that counter and raises router teardown once every sender and receiver has reported; workers never tear the router
+// down.
 //
 // Runtime args: peer_mask, self_node, src, dst_noc_x, dst_noc_y, buf_base, sem_base, coord_noc_x, coord_noc_y,
-// done_l1, is_coordinator, total_done, teardown_addr, num_des, (x, y) per DE.
+// done_l1.
 
 #include <cstdint>
 
@@ -35,10 +36,6 @@ void kernel_main() {
     const uint32_t coord_x = get_arg_val<uint32_t>(i++);
     const uint32_t coord_y = get_arg_val<uint32_t>(i++);
     const uint32_t done_l1 = get_arg_val<uint32_t>(i++);
-    const uint32_t is_coordinator = get_arg_val<uint32_t>(i++);
-    const uint32_t total_done = get_arg_val<uint32_t>(i++);
-    const uint32_t teardown_addr = get_arg_val<uint32_t>(i++);
-    const uint32_t num_des = get_arg_val<uint32_t>(i++);
 
     using RequestSet =
         tt::tt_fabric::FabricPullRequestSet<FabricPacketHeader<kTopology>, tt::tt_fabric::fabric_max_routes<kTopology>>;
@@ -68,21 +65,9 @@ void kernel_main() {
         payload.finish();
     }
 
-    // Every publish has reached the router before this sender reports done (and so before any teardown).
+    // Every publish has reached the router before this sender reports done (and so before the host can raise
+    // teardown).
     noc_async_atomic_barrier();
     noc_semaphore_inc(get_noc_addr(coord_x, coord_y, done_l1), 1);
-    noc_async_atomic_barrier();
-    if (is_coordinator == 0) {
-        return;
-    }
-    volatile uint32_t* done =
-        reinterpret_cast<volatile uint32_t*>(static_cast<uintptr_t>(done_l1) + MEM_L1_UNCACHED_BASE);
-    while (*done < total_done) {
-    }
-    for (uint32_t d = 0; d < num_des; d++) {
-        const uint32_t x = get_arg_val<uint32_t>(i++);
-        const uint32_t y = get_arg_val<uint32_t>(i++);
-        noc_semaphore_inc(get_noc_addr(x, y, teardown_addr), 1);
-    }
     noc_async_atomic_barrier();
 }

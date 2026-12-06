@@ -10,7 +10,8 @@
 //   0: SoftDmaShared L1 address
 //   1: bounce buffer L1 address (>= kMaxChunkBytes)
 //   2: AddressTable L1 address
-//   3: teardown flag L1 address (non-zero = exit once the router has exited and every queue is empty)
+//   3: teardown flag L1 address (written by the host only; non-zero = exit once the router has exited and every queue
+//      is empty)
 //
 // Descriptor convention: end_data_in_desc == 1 carries a 32-bit value in the low 32 bits of src_addr. If the
 // destination decodes into the atomics window it is a semaphore increment by that value, otherwise an inline dword

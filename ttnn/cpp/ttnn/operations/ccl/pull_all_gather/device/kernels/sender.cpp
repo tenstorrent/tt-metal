@@ -91,7 +91,7 @@ FabricMcastRouteArgs<topology> build_mcast_route(std::size_t& arg_idx, bool incl
 }
 
 void kernel_main() {
-    //   device_idx, num_peers | route block | sem addr, x, y | AllToAll: router x, y, teardown addr
+    //   device_idx, num_peers | route block | sem addr, x, y | AllToAll: done addr
     // Route block: num_routes + kMaxRoutes * 7 route words, or (AllToAll) peer mask + own node id.
     std::size_t runtime_arg_index = 0;
     const uint32_t device_idx = get_arg_val<uint32_t>(runtime_arg_index++);
@@ -210,16 +210,14 @@ void kernel_main() {
     noc.async_write_barrier();
 
     if constexpr (topology == tt::tt_fabric::Topology::AllToAll) {
-        // This program runs our router too. Every request is published;
-        // finish() waits for the router's credit on every source read. Then
-        // raise its teardown: it and its DMA engine exit once drained. Peers'
-        // requests to us go through their own routers.
-        const uint32_t router_noc_x = get_arg_val<uint32_t>(runtime_arg_index++);
-        const uint32_t router_noc_y = get_arg_val<uint32_t>(runtime_arg_index++);
-        const uint32_t router_teardown_addr = get_arg_val<uint32_t>(runtime_arg_index++);
+        // This program runs our router too, and only the host tears it down
+        // (workers never do). Every request is published; finish() waits for
+        // the router's credit on every source read. Then set our local done
+        // word: the host polls it on every participant, raises router
+        // teardown, and the router and its DMA engine exit once drained.
+        const uint32_t done_addr = get_arg_val<uint32_t>(runtime_arg_index++);
         payload.finish();
         noc_async_atomic_barrier();  // our publish atomics have reached the router
-        noc_semaphore_inc(get_noc_addr(router_noc_x, router_noc_y, router_teardown_addr), 1);
-        noc_async_atomic_barrier();
+        *reinterpret_cast<volatile uint32_t*>(static_cast<uintptr_t>(done_addr) + MEM_L1_UNCACHED_BASE) = 1;
     }
 }

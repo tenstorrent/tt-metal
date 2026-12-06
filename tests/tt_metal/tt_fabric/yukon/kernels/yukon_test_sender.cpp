@@ -3,8 +3,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Drives the real pull-fabric worker API (Fabric over the Yukon dedicated-queue sender) toward the peer nodes in
-// peer_mask, waits for the router's credits (FabricDataflowBuffer::finish), then raises teardown on every pretend DE
-// with a NoC atomic.
+// peer_mask, waits for the router's credits (FabricDataflowBuffer::finish), then sets its local done word to 1. The
+// host polls the done word and only then raises router teardown; workers never tear the router down.
 //
 // Compile arg `mode`:
 //   kModeWrites       num_writes writes of num_bytes, entry e -> dst_l1 + e * num_bytes.
@@ -24,7 +24,7 @@
 //                     then the remaining num_writes - aux1 writes; afterwards sets the local word aux0 + 16 to 1. The
 //                     final drain returns only once every transaction counter is zero (the host clears them).
 //
-// Runtime args: peer_mask, self_node, dst_noc_x, dst_noc_y, dst_l1, teardown_addr, aux0, aux1, num_des, (x, y) per DE.
+// Runtime args: peer_mask, self_node, dst_noc_x, dst_noc_y, dst_l1, done_l1 (local word, host-polled), aux0, aux1.
 
 #include <cstdint>
 
@@ -66,10 +66,9 @@ void kernel_main() {
     const uint32_t dst_x = get_arg_val<uint32_t>(i++);
     const uint32_t dst_y = get_arg_val<uint32_t>(i++);
     const uint32_t dst_l1 = get_arg_val<uint32_t>(i++);
-    const uint32_t teardown_addr = get_arg_val<uint32_t>(i++);
+    const uint32_t done_l1 = get_arg_val<uint32_t>(i++);
     const uint32_t aux0 = get_arg_val<uint32_t>(i++);
     const uint32_t aux1 = get_arg_val<uint32_t>(i++);
-    const uint32_t num_des = get_arg_val<uint32_t>(i++);
 
     using RequestSet =
         tt::tt_fabric::FabricPullRequestSet<FabricPacketHeader<kTopology>, tt::tt_fabric::fabric_max_routes<kTopology>>;
@@ -166,12 +165,8 @@ void kernel_main() {
         payload.finish();  // returns once the router has credited every peer's source read
     }
 
-    // Every publish has reached its router before teardown; routers drain what was published before exiting.
+    // Every publish has reached the router before the host can see done (and so before it raises teardown); the
+    // router drains what was published before exiting.
     noc_async_atomic_barrier();
-    for (uint32_t d = 0; d < num_des; d++) {
-        const uint32_t x = get_arg_val<uint32_t>(i++);
-        const uint32_t y = get_arg_val<uint32_t>(i++);
-        noc_semaphore_inc(get_noc_addr(x, y, teardown_addr), 1);
-    }
-    noc_async_atomic_barrier();
+    *uncached<uint32_t>(done_l1) = 1;
 }

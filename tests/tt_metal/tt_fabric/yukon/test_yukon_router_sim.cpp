@@ -88,6 +88,45 @@ void clear_words(IDevice* dev, const CoreCoord& core, uint32_t addr, uint32_t by
 // from the bottom of unreserved L1, 16 B apart where they are NoC atomic targets.
 uint32_t local_words(IDevice* dev) { return dev->l1_size_per_core() - 64 * 1024; }
 
+// yukon_test_sender.cpp's done word, on the sender core: clear of the other local words.
+uint32_t sender_done_addr(IDevice* dev) { return local_words(dev) + 4096; }
+
+// A word the host polls to learn a worker is done: `core`'s L1 word at `addr` reaches at least `at_least`.
+struct DoneWord {
+    CoreCoord core;
+    uint32_t addr;
+    uint32_t at_least = 1;
+};
+
+// Host polls before giving up on the done words (every host read also advances the simulator).
+constexpr uint32_t kDonePollLimit = 20000000;
+
+// The one host-teardown path every test uses. Teardown is host-issued only: workers never tear the router down. The
+// program (enqueued non-blocking; in slow dispatch it cannot complete while the routers run) runs until every done
+// word has been reached, then the host raises every module's router teardown and waits for the program: the routers
+// drain what was published and exit, then the mock DMAs.
+void finish_with_host_teardown(
+    distributed::MeshDevice& mesh, const YukonRouterBuildResult& build, const std::vector<DoneWord>& done) {
+    IDevice* dev = mesh.get_devices()[0];
+    auto all_done = [&] {
+        for (const DoneWord& w : done) {
+            if (read_words(dev, w.core, w.addr, sizeof(uint32_t))[0] < w.at_least) {
+                return false;
+            }
+        }
+        return true;
+    };
+    bool finished = false;
+    for (uint32_t i = 0; i < kDonePollLimit && !finished; i++) {
+        finished = all_done();
+    }
+    // On a timeout, still raise teardown so whatever was published drains; a worker that is truly stuck then keeps
+    // the program from completing.
+    EXPECT_TRUE(finished) << "workers never reported done";
+    raise_yukon_router_teardown(dev, build);
+    distributed::Finish(mesh.mesh_command_queue());
+}
+
 // Descriptors the mock DMA of `module` has completed on DMA queue `queue` (one per chunk / header-only op).
 uint32_t read_mock_completions(IDevice* dev, const YukonRouterBuildResult& build, uint32_t module, uint32_t queue) {
     const uint32_t addr =
@@ -139,16 +178,6 @@ public:
     }
     void set_options(uint32_t module, const YukonMockOptions& options) {
         set_yukon_mock_options(dev_, build_, module, options);
-    }
-
-    // (x, y) of every pretend DE, for teardown.
-    std::vector<uint32_t> de_args() const {
-        std::vector<uint32_t> out;
-        for (const auto& de : build_.modules) {
-            out.push_back(static_cast<uint32_t>(de.noc.x));
-            out.push_back(static_cast<uint32_t>(de.noc.y));
-        }
-        return out;
     }
 
     // A producer filling a payload DFB and a Fabric sender draining it, on every core in `args` (pull_all_gather's
@@ -220,15 +249,22 @@ public:
         spec_.kernels.push_back(std::move(k));
     }
 
-    void launch(bool blocking) {
+    // Enqueues the program without waiting: it completes only after finish() raises router teardown.
+    void start() {
         Program program = m2::MakeProgramFromSpec(*mesh_, spec_);
         m2::SetProgramRunArgs(program, params_);
         distributed::MeshWorkload workload;
         workload.add_program(distributed::MeshCoordinateRange(mesh_->shape()), std::move(program));
-        distributed::EnqueueMeshWorkload(mesh_->mesh_command_queue(), workload, blocking);
+        distributed::EnqueueMeshWorkload(mesh_->mesh_command_queue(), workload, /*blocking=*/false);
     }
 
-    void wait() { distributed::Finish(mesh_->mesh_command_queue()); }
+    // Waits for `done`, raises router teardown from the host and waits for the program (finish_with_host_teardown).
+    void finish(const std::vector<DoneWord>& done) { finish_with_host_teardown(*mesh_, build_, done); }
+
+    void run(const std::vector<DoneWord>& done) {
+        start();
+        finish(done);
+    }
 
     void expect_healthy() const {
         for (uint32_t m = 0; m < build_.modules.size(); m++) {
@@ -302,18 +338,18 @@ NodeArgs sender_node_args(const SimRun& run, const SenderConfig& c, uint32_t dst
         static_cast<uint32_t>(dst.noc.x),
         static_cast<uint32_t>(dst.noc.y),
         dst_addr,
-        run.build().teardown_addr,
+        sender_done_addr(run.dev()),
         c.aux0,
         c.aux1,
-        static_cast<uint32_t>(run.build().modules.size()),
     };
-    for (uint32_t v : run.de_args()) {
-        args.push_back(v);
-    }
     return {{src.logical, args}};
 }
 
+// The done word of the add_test_sender() worker.
+DoneWord sender_done(const SimRun& run) { return {run.worker(0, 0).logical, sender_done_addr(run.dev())}; }
+
 void add_test_sender(SimRun& run, const SenderConfig& c, uint32_t dst_addr) {
+    clear_words(run.dev(), run.worker(0, 0).logical, sender_done_addr(run.dev()), 16);
     const uint32_t producer_entries = c.producer_entries != 0 ? c.producer_entries : c.num_writes;
     run.add_sender(
         kSenderKernel,
@@ -350,7 +386,7 @@ SenderRun run_sender(
     const uint32_t clear_bytes = std::max(kDstClearBytes, num_writes * kBytes + 16);  // writes + trailing semaphore
     clear_words(run.dev(), dst.logical, dst_addr, clear_bytes);
     add_test_sender(run, c, dst_addr);
-    run.launch(/*blocking=*/true);
+    run.run({sender_done(run)});
     run.expect_healthy();
     return {run.dev(), dst.logical, dst_addr, pattern_words(0, num_writes, kBytes)};
 }
@@ -424,7 +460,7 @@ TEST_P(YukonRouterSim, MulticastAllPeers) {
     }
     clear_words(run.dev(), run.worker(0, 0).logical, log_addr, 64);
     add_test_sender(run, c, dst_addr);
-    run.launch(/*blocking=*/true);
+    run.run({sender_done(run)});
     run.expect_healthy();
 
     const auto want = pattern_words(0, 1, kMcastBytes);
@@ -496,7 +532,7 @@ TEST_P(YukonRouterSim, WritesThenAtomicOrdering) {
            static_cast<uint32_t>(src.noc.y),
            ack_addr,
            result_addr}}});
-    run.launch(/*blocking=*/true);
+    run.run({sender_done(run)});
     run.expect_healthy();
 
     const auto result = read_words(run.dev(), dst.logical, result_addr, 24);
@@ -520,7 +556,7 @@ TEST_P(YukonRouterSim, SplitLargeWrite) {
     const uint32_t dst_addr = run.build().worker_user_base;
     clear_words(run.dev(), dst.logical, dst_addr, kEntryBytes + 64);
     add_test_sender(run, c, dst_addr);
-    run.launch(/*blocking=*/true);
+    run.run({sender_done(run)});
     run.expect_healthy();
 
     const auto words = pattern_words(0, 1, kEntryBytes);
@@ -540,7 +576,7 @@ TEST_P(YukonRouterSim, SplitLargeWrite) {
 
 // The mock reports an error on its 3rd completion (write 3 of 5, which it then does not perform). The host polls the
 // router's status until SwqError, then lets the sender publish writes 4 and 5: the halted router must not deliver
-// them. Finally the host clears the sender's undrainable transaction counters so it can exit.
+// them. Finally the host clears the sender's undrainable transaction counters so it can exit, and tears down.
 TEST_P(YukonRouterSim, InjectedSwqErrorFailStops) {
     constexpr uint32_t kWrites = 5;
     constexpr uint32_t kBeforeError = 3;
@@ -561,7 +597,7 @@ TEST_P(YukonRouterSim, InjectedSwqErrorFailStops) {
     clear_words(run.dev(), dst.logical, dst_addr, kWrites * kBytes);
     clear_words(run.dev(), src.logical, gate_addr, 32);
     add_test_sender(run, c, dst_addr);
-    run.launch(/*blocking=*/false);
+    run.start();
 
     // Every host read also advances the simulator.
     auto poll = [&](auto&& done) {
@@ -593,10 +629,10 @@ TEST_P(YukonRouterSim, InjectedSwqErrorFailStops) {
             << "write " << e + 1 << " must not be delivered";
     }
 
-    // Release the sender (its failed and unsent transactions never get credits) and the DEs; the mock exits on
-    // teardown, the halted router already has.
+    // Release the sender (its failed and unsent transactions never get credits), then the DEs through the host
+    // teardown: the mock exits on it, the halted router already has.
     clear_words(run.dev(), src.logical, run.build().worker_txn_counters_addr, run.build().worker_txn_counters_bytes);
-    run.wait();
+    run.finish({sender_done(run)});
     EXPECT_EQ(read_yukon_router_status(run.dev(), run.build(), 0), RouterStatus::SwqError);
 }
 
@@ -667,14 +703,7 @@ TEST_P(YukonRouterSim, OrderingStress) {
                 static_cast<uint32_t>(coordinator.noc.x),
                 static_cast<uint32_t>(coordinator.noc.y),
                 scratch,
-                src == 0 ? 1u : 0u,
-                total_done,
-                run.build().teardown_addr,
-                kModules,
             };
-            for (uint32_t v : run.de_args()) {
-                args.push_back(v);
-            }
             sender_args.push_back({sender.logical, args});
         }
     }
@@ -692,7 +721,8 @@ TEST_P(YukonRouterSim, OrderingStress) {
         kStressReceiverKernel,
         {{"num_writes", kWrites}, {"atomic_every", kAtomicEvery}},
         receiver_args);
-    run.launch(/*blocking=*/true);
+    // Every sender and receiver increments the coordinator's done counter when it is finished.
+    run.run({{coordinator.logical, scratch, total_done}});
     run.expect_healthy();
 
     for (uint32_t m = 0; m < kModules; m++) {
@@ -808,6 +838,8 @@ TEST_P(YukonRouterSim, PullAllGather3Modules) {
     }
     const GlobalSemaphore barrier = CreateGlobalSemaphore(&mesh, CoreRangeSet(sem_cores), 0, BufferType::L1);
     ASSERT_EQ(barrier.address() % 16, 0u) << "NoC atomics only hit word 0 of a 16 B block";
+    // Each sender's done word, which the host polls before it raises router teardown.
+    const GlobalSemaphore done = CreateGlobalSemaphore(&mesh, CoreRangeSet(sem_cores), 0, BufferType::L1);
 
     const pag::GatherConfig config{
         .topology = tt::tt_fabric::Topology::AllToAll,
@@ -824,11 +856,17 @@ TEST_P(YukonRouterSim, PullAllGather3Modules) {
         in_ptrs.push_back(&inputs[m]);
         out_ptrs.push_back(&outputs[m]);
     }
+    const auto done_addr = static_cast<uint32_t>(done.address());
     Program program = pag::make_yukon_mock_gather_program(
-        mesh, router, config, in_ptrs, out_ptrs, static_cast<uint32_t>(barrier.address()));
+        mesh, router, config, in_ptrs, out_ptrs, static_cast<uint32_t>(barrier.address()), done_addr);
     distributed::MeshWorkload workload;
     workload.add_program(distributed::MeshCoordinateRange(mesh.shape()), std::move(program));
-    distributed::EnqueueMeshWorkload(mesh.mesh_command_queue(), workload, /*blocking=*/true);
+    distributed::EnqueueMeshWorkload(mesh.mesh_command_queue(), workload, /*blocking=*/false);
+    std::vector<DoneWord> done_words;
+    for (const auto& [core, addr] : pag::yukon_gather_done_words(router, done_addr)) {
+        done_words.push_back({core, addr});
+    }
+    finish_with_host_teardown(mesh, router, done_words);
 
     for (uint32_t m = 0; m < kModules; m++) {
         EXPECT_EQ(read_yukon_router_status(dev, router, m), RouterStatus::Ok) << "module " << m;

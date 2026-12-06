@@ -10,13 +10,15 @@
 // DFB from the participant's input block, the sender multicasts each entry to every peer's output replica (and to its
 // own, include_self), then a completion atomic, then waits on the barrier. With Topology::AllToAll the sender
 // publishes to the Yukon router (owner decision R14), which this program also runs: build_gather_router() is the
-// factory's router step.
+// factory's router step. Router teardown is host-issued only: each AllToAll sender sets its done word once all its
+// requests are credited, and the host, after seeing every participant's done word, calls raise_yukon_router_teardown().
 
 #pragma once
 
 #include <cstdint>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <tt-metalium/core_coord.hpp>
@@ -72,10 +74,9 @@ struct GatherNode {
     std::vector<uint32_t> route_args;        // forwarding_route_args() / peer_route_args()
     uint32_t barrier_sem_addr = 0;           // 16 B aligned (NoC atomic target)
     tt::tt_metal::CoreCoord barrier_noc;     // this participant's barrier core (NoC coordinates)
-    // AllToAll only: the router this participant publishes to, and its teardown word. The sender raises teardown once
-    // all its requests are published; the router and mock DMA exit when drained.
-    tt::tt_metal::CoreCoord router_noc;
-    uint32_t router_teardown_addr = 0;
+    // AllToAll only: L1 word on `worker` (16 B aligned, 0 before the run) that the sender sets to 1 once every request
+    // it published has been credited. The host polls it on every participant before it raises router teardown.
+    uint32_t done_addr = 0;
 };
 
 // Route block words in the sender's runtime args.
@@ -113,23 +114,32 @@ void add_gather_router(
     const tt::tt_fabric::yukon::YukonRouterBuildResult& router);
 
 // The gather node of mocked module `module`: node id = module index, worker = the module's first worker core,
-// barrier on that core, peers = every other module.
+// barrier and done word on that core, peers = every other module.
 GatherNode yukon_module_node(
     const tt::tt_fabric::yukon::YukonRouterBuildResult& router,
     uint32_t module,
     const tt::tt_metal::MeshTensor& input,
     const tt::tt_metal::MeshTensor& output,
-    uint32_t barrier_sem_addr);
+    uint32_t barrier_sem_addr,
+    uint32_t done_addr);
 
 // AllToAll on TT-sim: every participant is a mocked module of one chip, so the whole gather is one program: the
 // router build plus one gather node per module. inputs[m] / outputs[m] belong to module m; every output must sit at
-// the same L1 address on its module's cores.
+// the same L1 address on its module's cores. The program never completes on its own: the router runs until the host
+// raises its teardown. Enqueue it non-blocking, poll yukon_gather_done_words() until every word reads 1, then call
+// raise_yukon_router_teardown(device, router) and wait for the program.
 tt::tt_metal::Program make_yukon_mock_gather_program(
     tt::tt_metal::distributed::MeshDevice& mesh_device,
     const tt::tt_fabric::yukon::YukonRouterBuildResult& router,
     const GatherConfig& config,
     std::span<const tt::tt_metal::MeshTensor* const> inputs,
     std::span<const tt::tt_metal::MeshTensor* const> outputs,
-    uint32_t barrier_sem_addr);
+    uint32_t barrier_sem_addr,
+    uint32_t done_addr);
+
+// The done words of make_yukon_mock_gather_program's participants: (worker core, L1 address) per module. Each reads
+// 1 once that module's sender is done; clear them to 0 before the run.
+std::vector<std::pair<tt::tt_metal::CoreCoord, uint32_t>> yukon_gather_done_words(
+    const tt::tt_fabric::yukon::YukonRouterBuildResult& router, uint32_t done_addr);
 
 }  // namespace ttnn::operations::ccl::pull_all_gather

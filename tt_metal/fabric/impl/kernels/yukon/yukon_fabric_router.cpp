@@ -22,7 +22,8 @@
 //   2: AddressTable L1 address
 //   3: SoftDmaShared L1 address
 //   4: ErrorStatusBlock L1 address
-//   5: teardown flag L1 address (non-zero = exit once idle; see RouterCore::idle)
+//   5: teardown flag L1 address (written by the host only, never by workers; non-zero = exit once idle; see
+//      RouterCore::idle)
 //   6: published counters L1 address (num_workers counters, kPublishCounterStride apart)
 //   7: DescriptorPoolStorage L1 address
 //   8: RouterCore storage L1 address (router-local; too large for kernel globals)
