@@ -328,14 +328,14 @@ class TestStage(BusbarCase):
         self.assertNotIn("busbar_chunk1m", by)
 
     def test_reboot_during_a_leg_is_a_power_fail(self):
-        during = (FAIL, "host rebooted during chunk25m -> POWER: PSU/feed, see SEL")
+        during = (FAIL, "host rebooted during chunk1m -> POWER: PSU/feed, see SEL")
         for until, want in (
             (None, during),  # a leg file with no end
             (time.time() + 3600, during),  # booted before the leg's end
-            (1, (WARN, "host booted after chunk25m's window; see SEL")),  # booted after it
+            (1, (WARN, "host booted after chunk1m's window; see SEL")),  # booted after it
         ):
             with self.subTest(until=until):
-                leg = {"leg": "chunk25m", "run": str(self.dir / "logs"), "boot_id": "boot-old"}
+                leg = {"leg": "chunk1m", "run": str(self.dir / "logs"), "boot_id": "boot-old"}
                 (self.dir / "leg.json").write_text(json.dumps({**leg, **({} if until is None else {"until": until})}))
                 c = self.run_stage(STEPS)[1]["busbar_reboot"]
                 self.assertEqual((c.status, c.details), want)
@@ -575,7 +575,7 @@ class TestStage(BusbarCase):
         self.assertEqual(busbar.call_hook("true", "stage-end", "x", PASS, self.dir, False), 0)
 
     def test_a_boot_exactly_at_the_legs_end_is_still_during_it(self):
-        leg = {"leg": "chunk25m", "run": str(self.dir / "logs"), "boot_id": "boot-old", "until": 1_000_000.0}
+        leg = {"leg": "chunk1m", "run": str(self.dir / "logs"), "boot_id": "boot-old", "until": 1_000_000.0}
         (self.dir / "leg.json").write_text(json.dumps(leg))
         with mock.patch.object(busbar, "boot_time", lambda: 1_000_000.0):
             c = self.run_stage(STEPS)[1]["busbar_reboot"]

@@ -292,7 +292,7 @@ def check_last_boot(phase: Phase, logs_dir: Path) -> None:
             why = f"host booted after {name}'s window; see SEL"
             _add(phase, BUSBAR_REBOOT, WARN, why, data=leg, ip="other")
         elif leg.get("run") != str(logs_dir):
-            why = f"host rebooted during {name} of an earlier run (carried over, not this run's power virus); see SEL"
+            why = f"host rebooted during {name} of an earlier run (carried over, not this run's load); see SEL"
             _add(phase, BUSBAR_REBOOT, WARN, why, data=leg, ip="other")
         else:
             why = f"host rebooted during {name} -> POWER: PSU/feed, see SEL"
