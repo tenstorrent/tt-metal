@@ -281,6 +281,17 @@ class FileParts:
             out.append(a.float().reshape(a.shape[0], -1)[:, : self.users].long())
         return out
 
+    def read_dev0_async(self, tensors):
+        """``QWEN4_V2_READ0``: as ``read_all_async`` but the D2H of device 0's copy only (one event on the mesh)."""
+        hosts = [ttnn.from_device(ttnn.get_device_tensors(t)[0] if self.multi else t, blocking=False) for t in tensors]
+        return hosts, ttnn.record_event(self.mesh, 0)
+
+    def read_dev0_finish(self, pending) -> list[torch.Tensor]:
+        """int64 ``[users]`` per tensor of ``read_dev0_async``."""
+        hosts, event = pending
+        ttnn.event_synchronize(event)
+        return [ttnn.to_torch(h).float().reshape(-1)[: self.users].long() for h in hosts]
+
     # ---- lagged token read (decode_pipelined): enqueue the D2H after the launches, wait on an event later
     def read_tokens_async(self, token_row):
         host = ttnn.from_device(token_row, blocking=False)

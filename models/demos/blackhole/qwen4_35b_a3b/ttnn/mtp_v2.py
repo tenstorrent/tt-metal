@@ -103,6 +103,14 @@ def lane_positions(pos, B: int, h: int) -> list[int]:
 DEAD_ROW_MODES = ("off", "ple", "moe")
 
 
+def read0_cadence() -> int:
+    """``QWEN4_V2_READ0=N`` (default 0 = off): read the verdict / draft rows of device 0 only; the 4-device identity check (``ChipMismatch``) runs on rounds 0..2, every N-th round and at the end."""
+    n = int(os.environ.get("QWEN4_V2_READ0", "0"))
+    if n < 0:
+        raise ValueError(f"QWEN4_V2_READ0 must be >= 0 (the full-check cadence in rounds), got {n}")
+    return n
+
+
 def effective_dead_rows(mode: str, B: int) -> str:
     """``mode`` validated; "off" when there are no dead rows (2 B == 32: B = 16)."""
     if mode not in DEAD_ROW_MODES:
@@ -412,6 +420,7 @@ class MtpV2Model(Qwen4Model):
         self.async_read = (
             os.environ.get("QWEN4_V2_ASYNC_READ", "1") == "1"
         )  # WP7a: one async D2H of both rows instead of two blocking reads (=0: the old reads)
+        self.read0 = read0_cadence()
         self.v2 = V2Ctx(self.mesh, B, self.h, self.build.shared, pairs=pairs, dead_rows=o.v2_dead_rows)
         for layer in self.layers:
             layer.enable_v2(self.v2)
@@ -566,28 +575,59 @@ class MtpV2Model(Qwen4Model):
         ctx = StepCtx(0, 0, 0)  # no variant depends on a position
         flags = [self._run_stage(st, ctx)[1] for st in self.stages]
         tp = self._ph("stages_launch", tp)
-        pending = None
-        if (
-            self.check_chips and self.async_read
-        ):  # the D2H of both rows queues behind the stage launches: one wake-up instead of two blocking reads
-            try:
-                pending = self.parts.read_all_async((self.token_row, self.draft.draft_row))
-            except (
-                Exception
-            ) as e:  # noqa: BLE001 - an API problem must not cost the round: fall back to the blocking reads for good
-                self.async_read = False
-                logger.warning("async verdict read unavailable (%s: %s): blocking reads", type(e).__name__, e)
-        if self.check_chips:
-            y, dd = self._read_rows_checked(pending)
-        else:
-            y = self.parts.read_tokens(self.token_row, self._cand, self.chip)
-            dd = self.parts.read_tokens(self.draft.draft_row, self.draft.cand, self.chip)
+        y, dd = self._read_verdict_rows()
         self._ph("read_wait", tp)
         self.stats["steps"] += 1
         self._pending = True
         if self.stats["steps"] <= 3:
             phase("round_done", n=self.stats["steps"] - 1, wall_ms=round((time.perf_counter() - t0) * 1e3, 1))
         return RoundOut(y[:B], y[B : 2 * B], dd[:B], dd[B : 2 * B], time.perf_counter() - t0, all(flags)), ctx_after
+
+    def _read_verdict_rows(self):
+        """The round's verdict + draft rows on the host: every device's copy compared (``ChipMismatch``), or device 0's only on the ``QWEN4_V2_READ0`` rounds in between."""
+        y = None
+        if (
+            self.check_chips and not self._full_check_round()
+        ):  # QWEN4_V2_READ0: device 0's rows only, the 4-device identity check runs every N-th round
+            try:
+                y, dd = self.parts.read_dev0_finish(self.parts.read_dev0_async((self.token_row, self.draft.draft_row)))
+            except (
+                Exception
+            ) as e:  # noqa: BLE001 - an API problem must not cost the round: back to the full check for good
+                self.read0, y = 0, None
+                logger.warning("QWEN4_V2_READ0: device-0 read unavailable (%s: %s): full reads", type(e).__name__, e)
+        if y is None:
+            pending = None
+            if (
+                self.check_chips and self.async_read
+            ):  # the D2H of both rows queues behind the stage launches: one wake-up instead of two blocking reads
+                try:
+                    pending = self.parts.read_all_async((self.token_row, self.draft.draft_row))
+                except (
+                    Exception
+                ) as e:  # noqa: BLE001 - an API problem must not cost the round: fall back to the blocking reads for good
+                    self.async_read = False
+                    logger.warning("async verdict read unavailable (%s: %s): blocking reads", type(e).__name__, e)
+            if self.check_chips:
+                y, dd = self._read_rows_checked(pending)
+            else:
+                y = self.parts.read_tokens(self.token_row, self._cand, self.chip)
+                dd = self.parts.read_tokens(self.draft.draft_row, self.draft.cand, self.chip)
+        return y, dd
+
+    read0 = (
+        0  # QWEN4_V2_READ0 cadence N (0 = off); a class default: the Vk subclass and host-test fakes never run __init__
+    )
+
+    def _full_check_round(self) -> bool:
+        """True when this round reads (and compares) the rows of every device: always without ``QWEN4_V2_READ0``, else rounds 0..2 and every N-th."""
+        steps = self.stats["steps"]
+        return not self.read0 or steps < 3 or steps % self.read0 == 0
+
+    def final_chip_check(self):
+        """One full identity check of the last verdict / draft rows (``QWEN4_V2_READ0``: the rounds in between read device 0 only); the rows survive the commit."""
+        if getattr(self, "check_chips", False) and self.read0:  # (host tests drive generate_mtp on fakes)
+            self._read_rows_checked(None)
 
     def _read_rows_checked(self, pending=None):
         """The verdict (``token_row``) and draft (``draft_row``) rows of every device: they come from the gathered head, so all devices must hold the same ids, else
@@ -744,4 +784,5 @@ class MtpV2Model(Qwen4Model):
             if on_round is not None:
                 on_round(rounds[-1], ro)
             pos = pos + adv
+        self.final_chip_check()
         return V2Result([e[:new_tokens] for e in emitted], rounds, prefill_s, time.perf_counter() - tr)
